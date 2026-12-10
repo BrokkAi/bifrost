@@ -4,10 +4,9 @@
 //! This is one caller's query. Package membership stays in SQLite; the source
 //! halves, candidate export halves and compiled bridges die with the query.
 
-/// Registered native incompleteness label; readers share this value.
-pub const GO_IMPORT_INCOMPLETE: &str = "go-import-incomplete";
-/// A source-less package has no selected declaration provider for this member.
-pub const GO_EXTERNAL_MEMBER_UNPROVIDED: &str = "go-external-member-unprovided";
+pub use crate::analyzer::resolution::named_reasons::{
+    GO_EXTERNAL_MEMBER_UNPROVIDED, GO_IMPORT_INCOMPLETE,
+};
 
 use super::file_context::RootHalfRequest;
 use super::placement_access::read_placement_rows;
@@ -236,21 +235,7 @@ WHERE caller.context_id = ?1 AND caller.file_version_id = ?2
         )
     });
 
-#[derive(Clone, Default)]
-#[doc(hidden)]
-pub struct GoPackageInventoryState {
-    pub(crate) complete: bool,
-    pub(crate) fragments: HashMap<BindingFragmentId, bool>,
-}
-
-impl GoPackageInventoryState {
-    pub(crate) fn merge(&mut self, other: Self) {
-        self.complete |= other.complete;
-        for (fragment, is_complete) in other.fragments {
-            *self.fragments.entry(fragment).or_insert(true) &= is_complete;
-        }
-    }
-}
+pub use brokk_bifrost_resolution::operation::go::GoPackageInventoryState;
 
 pub(super) struct GoSelectedPackageInventory {
     package_complete: bool,
@@ -424,7 +409,7 @@ impl SelectedResolutionOperation<'_, '_> {
         path: &str,
         sql: &'static str,
     ) -> Result<Vec<(super::super::GoContextIdentity, [u8; 32])>> {
-        let Some(snapshot) = self.captured_input.snapshots.get("go") else {
+        let Some(snapshot) = self.captured_input.snapshots().get("go") else {
             return Ok(Vec::new());
         };
         self.initialize_go_base_profile(base);
@@ -646,10 +631,9 @@ impl SelectedResolutionOperation<'_, '_> {
             let mut hash = CanonicalHasher::new(b"bifrost-go-file-build-selection-unavailable:v1");
             hash.field("context", &context_id.to_le_bytes());
             hash.field("evidence", evidence.as_bytes());
-            reasons.push(identities.named_semantic(
+            reasons.push(identities.named_unaudited_semantic(
                 hash.finish(),
-                "go-file-build-selection-unavailable",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::GoFileBuildSelectionUnavailable,
                 &evidence,
             ));
         }
@@ -657,10 +641,9 @@ impl SelectedResolutionOperation<'_, '_> {
             let mut hash = CanonicalHasher::new(b"bifrost-go-context-incomplete:v1");
             hash.field("context", &context_id.to_le_bytes());
             hash.field("evidence", selection.evidence.as_bytes());
-            reasons.push(identities.named_semantic(
+            reasons.push(identities.named_unaudited_semantic(
                 hash.finish(),
-                "go-context-incomplete",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::GoContextIncomplete,
                 &selection.evidence,
             ));
         }
@@ -669,10 +652,9 @@ impl SelectedResolutionOperation<'_, '_> {
             hash.field("context", &context_id.to_le_bytes());
             hash.field("package", &package_id.to_le_bytes());
             hash.field("evidence", package_evidence.as_bytes());
-            reasons.push(identities.named_semantic(
+            reasons.push(identities.named_unaudited_semantic(
                 hash.finish(),
-                "go-package-incomplete",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::GoPackageIncomplete,
                 &package_evidence,
             ));
         }
@@ -684,10 +666,9 @@ impl SelectedResolutionOperation<'_, '_> {
             hash.field("context", &context_id.to_le_bytes());
             hash.field("package", &package_id.to_le_bytes());
             hash.field("evidence", evidence.as_bytes());
-            reasons.push(identities.named_semantic(
+            reasons.push(identities.named_unaudited_semantic(
                 hash.finish(),
-                "go-transient-placement-unproven",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::GoTransientPlacementUnproven,
                 &evidence,
             ));
         }
@@ -925,10 +906,9 @@ impl SelectedResolutionOperation<'_, '_> {
         hash.field("role", source_role.as_bytes());
         hash.field("spelling", spelling.as_bytes());
         hash.field("evidence", evidence.as_bytes());
-        let reason = self.ready.context_identities.named_semantic(
+        let reason = self.ready.context_identities.named_unaudited_semantic(
             hash.finish(),
-            GO_IMPORT_INCOMPLETE,
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::GoImportIncomplete,
             &evidence,
         );
         base_completion.combine(&ResolutionCompletion::incomplete([
@@ -1342,14 +1322,6 @@ impl RootBridgeRules for GoDotRootBridgeRules<'_> {
             self.completion.clone(),
         )
         .with_selected_export(&self.names, pair.export_half)
-    }
-
-    fn fold_completion(
-        &self,
-        _completion: &mut ResolutionCompletion,
-        _descriptor: &SelectedRootBridgeDescriptor,
-    ) {
-        // Import evidence remains on its bridge, as before assembly.
     }
 }
 

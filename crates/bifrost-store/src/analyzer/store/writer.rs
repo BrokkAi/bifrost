@@ -13,7 +13,7 @@ use brokk_bifrost_core::cache_gc::{ForegroundStoreWork, analyzer_cache_registry_
 use rusqlite::Connection;
 
 use super::{
-    BlobKey, GenerationId, PersistBatchTargets, PreparedParsedBlob, PreparedWriteCounters,
+    BlobKey, GenerationId, PersistBatchTargets, PreparedParsedBlobRows, PreparedWriteCounters,
     StoreError, reader_source_path,
 };
 
@@ -53,16 +53,7 @@ pub mod attribution {
         counter.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     }
 
-    #[derive(Clone, Copy)]
-    #[doc(hidden)]
-    pub struct WriterAttribution {
-        #[doc(hidden)]
-        pub busy_nanos: u64,
-        #[doc(hidden)]
-        pub idle_nanos: u64,
-        #[doc(hidden)]
-        pub jobs: u64,
-    }
+    pub use brokk_bifrost_store_api::writer_attribution::WriterAttribution;
 
     #[doc(hidden)]
     pub fn snapshot() -> WriterAttribution {
@@ -70,17 +61,6 @@ pub mod attribution {
             busy_nanos: BUSY_NANOS.load(Ordering::Relaxed),
             idle_nanos: IDLE_NANOS.load(Ordering::Relaxed),
             jobs: JOBS.load(Ordering::Relaxed),
-        }
-    }
-
-    impl WriterAttribution {
-        #[doc(hidden)]
-        pub fn since(self, earlier: Self) -> Self {
-            Self {
-                busy_nanos: self.busy_nanos.saturating_sub(earlier.busy_nanos),
-                idle_nanos: self.idle_nanos.saturating_sub(earlier.idle_nanos),
-                jobs: self.jobs.saturating_sub(earlier.jobs),
-            }
         }
     }
 }
@@ -94,13 +74,13 @@ enum WriterMessage {
 }
 
 struct RepairRequest {
-    prepared: PreparedParsedBlob,
+    prepared: PreparedParsedBlobRows,
     counters: PreparedWriteCounters,
     reply: SyncSender<Result<(), StoreError>>,
 }
 
 struct RepairGroup {
-    prepared: PreparedParsedBlob,
+    prepared: PreparedParsedBlobRows,
     replies: Vec<SyncSender<Result<(), StoreError>>>,
     conflict: Option<StoreError>,
 }
@@ -126,10 +106,10 @@ pub enum StoreWriter {
 }
 
 /// Odd while this writer can publish, even when its connection is idle.
-struct WriteEpoch<'a>(&'a AtomicU64);
+pub(super) struct WriteEpoch<'a>(&'a AtomicU64);
 
 impl<'a> WriteEpoch<'a> {
-    fn begin(epoch: &'a AtomicU64) -> Self {
+    pub(super) fn begin(epoch: &'a AtomicU64) -> Self {
         let previous = epoch.fetch_add(1, Ordering::AcqRel);
         assert_eq!(previous % 2, 0, "store writer must be exclusive");
         Self(epoch)
@@ -142,14 +122,55 @@ impl Drop for WriteEpoch<'_> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ReconciledResolutionEpochs(Mutex<HashMap<String, &'static str>>);
+
+impl ReconciledResolutionEpochs {
+    pub(super) fn is_resolution_epoch_reconciled(
+        &self,
+        language: &str,
+        epoch: &'static str,
+    ) -> bool {
+        self.0
+            .lock()
+            .expect("resolution epoch tracker poisoned")
+            .get(language)
+            .copied()
+            == Some(epoch)
+    }
+
+    pub(super) fn mark_resolution_epoch_reconciled(&self, language: String, epoch: &'static str) {
+        self.0
+            .lock()
+            .expect("resolution epoch tracker poisoned")
+            .insert(language, epoch);
+    }
+
+    fn clear_reconciled_resolution_epochs(&self) {
+        self.0
+            .lock()
+            .expect("resolution epoch tracker poisoned")
+            .clear();
+    }
+}
+
 #[doc(hidden)]
 pub struct LocalWriter {
+    reconciled_resolution_epochs: Arc<ReconciledResolutionEpochs>,
     conn: Mutex<Connection>,
     epoch: AtomicU64,
+    withdrawal_epoch: Arc<AtomicU64>,
 }
 
 impl LocalWriter {
     pub fn lock(&self) -> LockResult<LocalWriterGuard<'_>> {
+        let guard = self.lock_for_execute()?;
+        self.reconciled_resolution_epochs
+            .clear_reconciled_resolution_epochs();
+        Ok(guard)
+    }
+
+    fn lock_for_execute(&self) -> LockResult<LocalWriterGuard<'_>> {
         let wrap = |conn| LocalWriterGuard {
             _epoch: WriteEpoch::begin(&self.epoch),
             conn,
@@ -193,13 +214,38 @@ fn writer_registry_slot(key: &Path) -> Arc<Mutex<Weak<PersistentWriter>>> {
     )
 }
 
+/// Why the writer actor did not run a maintenance job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MaintenanceDecline {
+    /// Foreground store work was registered before the job was submitted.
+    ForegroundBeforeSubmit,
+    /// Foreground store work was registered when the actor reached the job.
+    ForegroundInActor,
+}
+
 impl StoreWriter {
     pub(super) fn local(conn: Connection) -> Self {
         super::sealed_families::install(&conn);
         Self::Local(Box::new(LocalWriter {
+            reconciled_resolution_epochs: Arc::default(),
             conn: Mutex::new(conn),
             epoch: AtomicU64::new(0),
+            withdrawal_epoch: Arc::new(AtomicU64::new(0)),
         }))
+    }
+
+    pub(super) fn reconciled_resolution_epochs(&self) -> Arc<ReconciledResolutionEpochs> {
+        match self {
+            Self::Local(writer) => Arc::clone(&writer.reconciled_resolution_epochs),
+            Self::Persistent(writer) => Arc::clone(&writer.reconciled_resolution_epochs),
+        }
+    }
+
+    pub(super) fn withdrawal_epoch(&self) -> Arc<AtomicU64> {
+        match self {
+            Self::Local(writer) => Arc::clone(&writer.withdrawal_epoch),
+            Self::Persistent(writer) => Arc::clone(&writer.withdrawal_epoch),
+        }
     }
 
     /// TEMP summary worksets live on the writer connection across actor jobs.
@@ -365,7 +411,9 @@ impl StoreWriter {
         );
         match self {
             Self::Local(conn) => {
-                let mut conn = conn.lock().expect("analyzer store mutex poisoned");
+                let mut conn = conn
+                    .lock_for_execute()
+                    .expect("analyzer store mutex poisoned");
                 let outcome =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut conn)));
                 drop(conn);
@@ -376,7 +424,10 @@ impl StoreWriter {
         }
     }
 
-    pub(super) fn execute_maintenance<T, F>(&self, job: F) -> Option<T>
+    pub(super) fn execute_maintenance<T, F>(
+        &self,
+        job: F,
+    ) -> std::result::Result<T, MaintenanceDecline>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection, &ForegroundStoreWork) -> T + Send + 'static,
@@ -386,9 +437,14 @@ impl StoreWriter {
         };
         let foreground = Arc::clone(&writer.foreground);
         if foreground.active() {
-            return None;
+            return Err(MaintenanceDecline::ForegroundBeforeSubmit);
         }
-        writer.submit(move |conn| (!foreground.active()).then(|| job(conn, &foreground)))
+        writer.submit(move |conn| {
+            if foreground.active() {
+                return Err(MaintenanceDecline::ForegroundInActor);
+            }
+            Ok(job(conn, &foreground))
+        })
     }
 
     /// Write fixture rows in tests only. The scope ends before the job returns.
@@ -399,20 +455,26 @@ impl StoreWriter {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> T + Send + 'static,
     {
-        self.execute(|conn| super::sealed_families::fixture_rows(conn, job))
+        let epochs = self.reconciled_resolution_epochs();
+        self.execute(move |conn| {
+            epochs.clear_reconciled_resolution_epochs();
+            super::sealed_families::fixture_rows(conn, job)
+        })
     }
 
-    pub(super) fn repair_prepared_blob(
+    pub(super) fn repair_prepared_blob_rows(
         &self,
-        prepared: PreparedParsedBlob,
+        prepared: PreparedParsedBlobRows,
         counters: PreparedWriteCounters,
     ) -> Result<(), StoreError> {
         match self {
             Self::Local(conn) => {
-                let mut conn = conn.lock().expect("analyzer store mutex poisoned");
+                let mut conn = conn
+                    .lock_for_execute()
+                    .expect("analyzer store mutex poisoned");
                 persist_one_repair(&mut conn, prepared, counters)
             }
-            Self::Persistent(writer) => writer.repair_prepared_blob(prepared, counters),
+            Self::Persistent(writer) => writer.repair_prepared_blob_rows(prepared, counters),
         }
     }
 
@@ -523,6 +585,8 @@ fn repair_planner_statistics_on_open(conn: &Connection) -> bool {
 
 #[doc(hidden)]
 pub struct PersistentWriter {
+    reconciled_resolution_epochs: Arc<ReconciledResolutionEpochs>,
+    withdrawal_epoch: Arc<AtomicU64>,
     write_epoch: Arc<AtomicU64>,
     summary_pass_gate: Arc<super::unit_summaries::SummaryPassGate>,
     registry_key: PathBuf,
@@ -707,6 +771,8 @@ impl PersistentWriter {
                 ))
             })?;
         Ok(Self {
+            reconciled_resolution_epochs: Arc::default(),
+            withdrawal_epoch: Arc::new(AtomicU64::new(0)),
             write_epoch,
             summary_pass_gate: Arc::new(super::unit_summaries::SummaryPassGate::persistent(
                 &reader_source,
@@ -753,9 +819,12 @@ impl PersistentWriter {
             );
         });
         let (reply_tx, reply_rx) = sync_channel::<Result<T, Box<dyn Any + Send>>>(1);
+        let candidate = super::candidate_isolation::current_candidate_read_owner();
         let write_epoch = Arc::clone(&self.write_epoch);
         let envelope: WriterJob = Box::new(move |conn| {
             let outcome = {
+                let _candidate = candidate
+                    .map(brokk_bifrost_core::analyzer::carried_context::push_candidate_publication);
                 let _write = WriteEpoch::begin(&write_epoch);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(conn)))
             };
@@ -799,9 +868,9 @@ impl PersistentWriter {
         }
     }
 
-    fn repair_prepared_blob(
+    fn repair_prepared_blob_rows(
         &self,
-        prepared: PreparedParsedBlob,
+        prepared: PreparedParsedBlobRows,
         counters: PreparedWriteCounters,
     ) -> Result<(), StoreError> {
         let _foreground = self.foreground.register();
@@ -1037,7 +1106,7 @@ fn send_repair_reply(reply: SyncSender<Result<(), StoreError>>, result: Result<(
 
 fn persist_one_repair(
     conn: &mut Connection,
-    prepared: PreparedParsedBlob,
+    prepared: PreparedParsedBlobRows,
     counters: PreparedWriteCounters,
 ) -> Result<(), StoreError> {
     let (mut outcomes, _) = super::source_publication::repair_prepared_blobs_on_connection(
@@ -1054,7 +1123,7 @@ fn persist_one_repair(
         .map_or(Ok(()), Err)
 }
 
-fn repair_key(prepared: &PreparedParsedBlob) -> (BlobKey, GenerationId) {
+fn repair_key(prepared: &PreparedParsedBlobRows) -> (BlobKey, GenerationId) {
     (prepared.key.clone(), prepared.generation)
 }
 

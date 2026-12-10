@@ -1,0 +1,68 @@
+{
+  "results": [],
+  "truncated": false,
+  "diagnostics": [
+    {
+      "code": "semantic_analysis_partial",
+      "impact": "incomplete",
+      "incompleteness": "content",
+      "language": "workspace",
+      "message": "d"
+    },
+    {
+      "code": "semantic_analysis_partial",
+      "impact": "incomplete",
+      "incompleteness": "content",
+      "language": "workspace",
+      "message": "e"
+    }
+  ],
+  "diagnostic_summary": [
+    {
+      "code": "semantic_analysis_partial",
+      "cause": {
+        "kind": "semantic_analysis_partial",
+        "subreason": null,
+        "cause_codes": []
+      },
+      "incompleteness": "content",
+      "impact": "incomplete",
+      "branch": [],
+      "step_index": null,
+      "step_op": null,
+      "scope": null,
+      "count": 5
+    }
+  ],
+  "diagnostic_summary_groups": {
+    "total": 1,
+    "omitted": 0
+  },
+  "diagnostic_groups": [
+    {
+      "code": "semantic_analysis_partial",
+      "cause": {"kind": "semantic_analysis_partial", "subreason": null, "cause_codes": []},
+      "incompleteness": "content",
+      "impact": "incomplete",
+      "branch": [],
+      "step_index": null,
+      "step_op": null,
+      "scope": null,
+      "start": 0,
+      "len": 2
+    }
+  ],
+  "diagnostic_inventory": {
+    "status": "more",
+    "total_records": 5
+  },
+  "diagnostic_page": {
+    "next_cursor": "<opaque>",
+    "remaining": 3,
+    "unavailable_reason": null
+  },
+  "answer_completion": {
+    "type": "incomplete",
+    "codes": ["semantic_analysis_partial"]
+  }
+}

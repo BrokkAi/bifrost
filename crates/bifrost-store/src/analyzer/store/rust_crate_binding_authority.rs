@@ -2,260 +2,7 @@
 //! Lexical inheritance, selected content and requester access remain query work.
 use super::*;
 
-pub(super) const SCHEMA_SQL: &str = "
-CREATE TEMP TABLE IF NOT EXISTS cr_authority_source_paths(
- crate_key BLOB NOT NULL,blob_id INTEGER NOT NULL,rel_path TEXT NOT NULL,
- PRIMARY KEY(crate_key,blob_id)) WITHOUT ROWID;
-CREATE TEMP TABLE IF NOT EXISTS cr_authority_local_seeds AS SELECT * FROM cr_binding_targets WHERE 0;
-CREATE TEMP TABLE IF NOT EXISTS cr_authority_blockers(
- owner INTEGER NOT NULL,namespace TEXT NOT NULL,name TEXT NOT NULL,
- reason TEXT NOT NULL,boundary TEXT NOT NULL,evidence_crate_key BLOB NOT NULL,evidence_module_path TEXT NOT NULL,
- evidence_rel_path TEXT NOT NULL,evidence_kind TEXT NOT NULL,evidence_key INTEGER NOT NULL,owner_gap INTEGER NOT NULL,
- evidence_reason TEXT NOT NULL,evidence_name TEXT NOT NULL,evidence_namespace TEXT NOT NULL,evidence_occurrences INTEGER NOT NULL,
- inventory_gap INTEGER NOT NULL, inventory_only INTEGER NOT NULL CHECK(inventory_only IN (0,1)),
- PRIMARY KEY(owner,namespace,name,reason,boundary,evidence_crate_key,evidence_module_path,evidence_rel_path,evidence_kind,evidence_key,owner_gap,evidence_reason,evidence_name,evidence_namespace,evidence_occurrences,inventory_gap,inventory_only)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS cr_authority_blockers_active
- ON cr_authority_blockers(owner,namespace,name) WHERE inventory_only=0;
--- A declaration-body wrapper belongs to its native parent, not an enclosing
--- source extent. In particular, a module inside a function is still a module.
-CREATE TEMP VIEW IF NOT EXISTS cr_authority_module_contexts AS
- SELECT context.blob_id,context.occurrence_id FROM source_rust_item_contexts context
- LEFT JOIN source_rust_item_contexts parent ON context.context_kind=6
- AND parent.blob_id=context.blob_id AND parent.occurrence_id=context.parent_occurrence_id
- WHERE COALESCE(parent.context_kind,context.context_kind) IN (0,1);
-CREATE TEMP TABLE IF NOT EXISTS cr_authority_explicit_names(node INTEGER NOT NULL PRIMARY KEY) WITHOUT ROWID;
--- Inventories remain open. This relation answers only whether their unscoped
--- evidence can change this particular own type/value binding.
-CREATE TEMP VIEW IF NOT EXISTS cr_authority_name_blockers AS
- SELECT node.name AS lookup_name,blocker.*
- FROM cr_binding_nodes node CROSS JOIN cr_authority_blockers blocker
- ON blocker.owner=node.owner AND blocker.namespace=node.namespace
- AND blocker.name IN ('',node.name)
- WHERE blocker.inventory_only=0 AND (blocker.name<>'' OR NOT (
- blocker.reason IN ('OpenBoundary','UnsupportedMacroGeneratedModule','UnresolvedVisibility','unresolved_visibility')
- -- An unknown cfg on a different glob cannot shadow an active explicit
- -- binding either. Unknown activation of the binding/module itself stays.
- OR (blocker.reason='unknown_activation' AND blocker.evidence_kind='import'
- AND blocker.evidence_crate_key=(SELECT crate_key FROM cr_identity)
- AND EXISTS(SELECT 1 FROM cr_members member CROSS JOIN cr_member_imports source
- ON source.blob_id=member.blob_id AND source.module_path=member.module_path
- WHERE member.rel_path=blocker.evidence_rel_path AND source.module_path=blocker.evidence_module_path
- AND source.import_ordinal=blocker.evidence_key AND source.is_glob=1)))
- OR NOT EXISTS(SELECT 1 FROM cr_authority_explicit_names own WHERE own.node=node.node))
-;
-CREATE TEMP VIEW IF NOT EXISTS cr_authority_owner_keys AS
- SELECT owner.owner,owner.module_path,
- CASE WHEN owner.blob_id=0 THEN 'module' ELSE 'local' END AS kind,
- CASE WHEN owner.blob_id=0 THEN '' ELSE member.rel_path END AS rel_path,
- CASE WHEN owner.blob_id=0 THEN X'' ELSE scope.identity_digest END AS scope_identity,
- NULLIF(owner.blob_id,0) AS blob_id,
- CASE WHEN owner.blob_id<>0 THEN owner.binder_scope END AS native_scope,
- owner.parent_owner
- FROM cr_binding_owners owner CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
- LEFT JOIN cr_members member ON owner.blob_id<>0 AND member.blob_id=owner.blob_id
- AND member.module_path=owner.module_path
- LEFT JOIN resolution_node_catalog scope ON scope.blob_id=owner.blob_id AND scope.source_scope=owner.binder_scope
- WHERE owner.binder_scope>=0 AND (owner.blob_id=0 OR scope.kind=1)
- AND NOT EXISTS(SELECT 1 FROM cr_binding_masks mask WHERE mask.owner=owner.owner);
-";
-
-// Unknown sources, rather than the coarse owners.open bit, decide universal
-// coverage. Carry the original owner-wide evidence through glob chains and
-// SCCs: unlisted names have no binding nodes, so the derivation cannot carry
-// it. Per-name evidence comes only from cr_gaps, where the derivation already
-// carried it along the binding edges that can actually import the name.
-// owner_gap marks the owner's own unscoped gaps. They void macro certificates,
-// but own explicit type/value bindings can exclude unrelated frontier evidence
-// through cr_authority_name_blockers. The owner's inventory remains open.
-// A gap belongs to an owner when its subject is the owner's module path or
-// that path joined with one of the owner's names. Both cases are equi-joins on
-// cr_gaps_subject; a prefix test instead paired every owner with every gap.
-// The blocker's evidence is the item the gap names, in the module that holds
-// it. A module-level gap's subject is that module, so a gap reached through a
-// name (`crate::provider` for the owner `crate`) names its evidence in the
-// child module. A binding-level gap's subject is the binding, whose item is in
-// the owner's own module, and a gap without an item is owner-wide evidence.
-pub(super) static BLOCKERS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    super::captured_statement_sql(
-        super::foreign_capture::Reader::AuthorityBlockers,
-        include_str!("rust_crate_captured_authority_blockers_writer.sql"),
-    )
-});
-// Run after the import fixpoint, never during its monotone propagation. Start
-// with own witnesses, then remove certificates whose route reaches evidence
-// that still applies. Deletion converges without changing SCC/negative strata.
-// A terminal indexed declaration must positively establish the namespace.
-// An unindexed sysroot route alone is never a precedence certificate.
-pub(super) static EXPLICIT_NAMES_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        super::captured_statement_sql(
-            super::foreign_capture::Reader::ExplicitNames,
-            include_str!("rust_crate_captured_explicit_names_writer.sql"),
-        )
-    });
-// Validate every prefix and negative predecessor of each indexed route.
-pub(super) const REJECT_EXPLICIT_NAMES_SQL: &str = "WITH RECURSIVE reach(root,node) AS (
- SELECT node,node FROM cr_authority_explicit_names
- UNION SELECT reach.root,edge.target FROM reach
- CROSS JOIN cr_binding_edges edge ON edge.source=reach.node
- ) DELETE FROM cr_authority_explicit_names WHERE node IN (
- SELECT reach.root FROM reach CROSS JOIN cr_binding_nodes name ON name.node=reach.node
- CROSS JOIN cr_authority_name_blockers blocker ON blocker.owner=name.owner
- AND blocker.namespace=name.namespace AND blocker.lookup_name=name.name
- )";
-
-pub(super) fn derive_explicit_names(
-    conn: &Connection,
-    foreign: &mut super::ForeignCaptureContext<'_>,
-) -> Result<()> {
-    #[cfg(any(test, feature = "test-support"))]
-    let _cost = super::capture_equality::observe_explicit_name_pass(conn);
-    // The import fixpoint may discover names after the initial module-openness
-    // pass. Witness their completeness obligations before granting certificates.
-    let new_obligations = super::execute_derivation_statement(
-        conn,
-        foreign,
-        super::binding_relation::FOREIGN_OPEN_SQL.as_str(),
-    )?;
-    conn.execute_batch("DELETE FROM cr_authority_explicit_names;")?;
-    if new_obligations != 0 {
-        // Late obligations mean topology and summary completeness disagree.
-        // The monotone fixpoint has already settled names, so publish this
-        // damaged crate open rather than retracting or trusting those proofs.
-        // Include every own module so nested affected queries remain open too.
-        super::topology_statement(
-            conn,
-            "INSERT INTO cr_gaps(gap_kind,subject,detail)
-            SELECT DISTINCT 'open_export_inventory',owner.module_path,
-             json_object('subject_level','module','reason','OpenBoundary',
-                         'boundary','workspace_local')
-            FROM cr_binding_owners owner CROSS JOIN cr_identity identity
-             ON identity.crate_key=owner.crate_key
-            WHERE owner.blob_id=0 AND owner.binder_scope=0",
-        )?
-        .execute([])?;
-        super::execute_derivation_statement(conn, foreign, BLOCKERS_SQL.as_str())?;
-        // Issuing explicit certificates here could exempt a name from the new
-        // owner-wide blocker, including a partially missing alternative set.
-        return Ok(());
-    }
-    super::execute_derivation_statement(conn, foreign, EXPLICIT_NAMES_SQL.as_str())?;
-    while super::topology_statement(conn, REJECT_EXPLICIT_NAMES_SQL)?.execute([])? != 0 {}
-    Ok(())
-}
-
-pub(super) const OWNERS_SQL: &str = "SELECT DISTINCT owner.module_path,owner.kind,owner.rel_path,
- owner.scope_identity,owner.blob_id,owner.native_scope,
- CASE WHEN owner.kind='local' THEN parent.module_path ELSE COALESCE(member.parent_module_path,enum.module_path) END,
- CASE WHEN owner.kind='local' THEN COALESCE(parent.rel_path,'') ELSE '' END,
- CASE WHEN owner.kind='local' THEN COALESCE(parent.scope_identity,X'') ELSE X'' END,
- NOT EXISTS(SELECT 1 FROM cr_authority_blockers blocker WHERE blocker.owner=owner.owner AND blocker.name='')
- FROM cr_authority_owner_keys owner
- LEFT JOIN cr_authority_owner_keys parent ON parent.owner=owner.parent_owner
- LEFT JOIN cr_members member ON owner.kind='module' AND member.module_path=owner.module_path
- LEFT JOIN cr_enums enum ON owner.kind='module' AND enum.container_path=owner.module_path
- ORDER BY 1,3,4";
-
-pub(super) const NAMES_SQL: &str =
-    "SELECT DISTINCT owner.module_path,owner.rel_path,owner.scope_identity,
- name.namespace,name.name,EXISTS(SELECT 1 FROM cr_binding_complete complete
- WHERE complete.owner=name.owner AND complete.namespace=name.namespace AND complete.name=name.name)
- AND NOT EXISTS(SELECT 1 FROM cr_authority_name_blockers blocker WHERE blocker.owner=name.owner
- AND blocker.namespace=name.namespace AND blocker.lookup_name=name.name AND blocker.owner_gap)
- FROM cr_authority_owner_keys owner CROSS JOIN cr_binding_names name ON name.owner=owner.owner
- WHERE name.name<>'self' ORDER BY 1,2,3,4,5";
-
-// This complete order is both the normalized blocker key and its spool
-// ordinal. The origin stream can address a blocker before the writer assigns
-// summary-local handles, without joining two copies of the wide key.
-const BLOCKER_KEY: &str = "module_path,rel_path,scope_identity,namespace,name,reason,boundary,
- evidence_crate_key,evidence_module_path,evidence_rel_path,evidence_kind,evidence_key,
- evidence_reason,evidence_name,evidence_namespace,evidence_occurrences";
-const PROJECTED_BLOCKERS: &str = "SELECT owner.module_path,owner.rel_path,owner.scope_identity,
- blocker.namespace,blocker.name,blocker.reason,blocker.boundary,blocker.evidence_crate_key,
- blocker.evidence_module_path,blocker.evidence_rel_path,blocker.evidence_kind,blocker.evidence_key,
- blocker.evidence_reason,blocker.evidence_name,blocker.evidence_namespace,blocker.evidence_occurrences,
- blocker.inventory_gap,blocker.inventory_only
- FROM cr_authority_owner_keys owner CROSS JOIN cr_authority_blockers blocker ON blocker.owner=owner.owner";
-
-#[cfg(any(test, feature = "test-support"))]
-pub(super) static REASONS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    format!(
-        "SELECT DISTINCT {BLOCKER_KEY} FROM ({PROJECTED_BLOCKERS})
-             WHERE inventory_only=0 ORDER BY {BLOCKER_KEY}"
-    )
-});
-
-pub(super) static SUMMARY_REASONS_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        format!(
-            "SELECT {BLOCKER_KEY},min(inventory_only) AS inventory_only FROM ({PROJECTED_BLOCKERS})
-             GROUP BY {BLOCKER_KEY} ORDER BY {BLOCKER_KEY}"
-        )
-    });
-
 pub(super) const INVENTORY_ONLY_COLUMN: usize = 16;
-
-pub(super) const INVENTORY_DECISIONS_SQL: &str = include_str!("rust_crate_inventory_decisions.sql");
-
-// Keep origin associations separate from the existing DISTINCT blocker projection.
-// The gap rowid is an attempt-local join key and never leaves owned staging.
-pub(super) static BLOCKER_ORIGINS_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        format!(
-            "WITH ranked AS (
-                SELECT dense_rank() OVER (ORDER BY {BLOCKER_KEY})-1 AS blocker_row_ordinal,
-                    rel_path,scope_identity,inventory_gap
-                FROM ({PROJECTED_BLOCKERS})
-             )
-             SELECT DISTINCT blocker_row_ordinal,inventory_gap FROM ranked
-             WHERE rel_path='' AND scope_identity=X'' AND inventory_gap<>0
-             ORDER BY blocker_row_ordinal,inventory_gap"
-        )
-    });
-
-pub(super) const OWNERS_INSERT_SQL: &str = "INSERT INTO rust_crate_binding_owners(
- topology_id,module_path,kind,rel_path,scope_identity,blob_id,native_scope,closed)
- VALUES(?1,?2,?3,?4,?5,?6,?7,?11)";
-
-pub(super) const PARENTS_UPDATE_SQL: &str = "UPDATE rust_crate_binding_owners SET parent_owner_id=(
- SELECT parent.owner_id FROM rust_crate_binding_owners parent WHERE parent.topology_id=?1
- AND parent.module_path=?8 AND parent.rel_path=?9 AND parent.scope_identity=?10)
- WHERE topology_id=?1 AND module_path=?2 AND rel_path=?4 AND scope_identity=?5";
-
-pub(super) const NAMES_INSERT_SQL: &str = "INSERT INTO rust_crate_binding_names
- SELECT owner_id,?5,?6,?7 FROM rust_crate_binding_owners
- WHERE topology_id=?1 AND module_path=?2 AND rel_path=?3 AND scope_identity=?4";
-
-pub(super) const REASONS_INSERT_SQL: &str = "INSERT INTO rust_crate_binding_blockers(owner_id,namespace,name,reason,boundary,evidence_crate_key,evidence_module_path,evidence_rel_path,evidence_kind,evidence_key,owner_crate_key,evidence_form,evidence_reason,evidence_name,evidence_namespace,evidence_occurrences)
- SELECT owner_id,?5,?6,?7,?8,?9,?10,CASE WHEN ?9=t.crate_key AND ?12<>'owner' AND ?11<>'' THEN ?11 END,?12,CASE WHEN ?9=t.crate_key AND ?12<>'owner' AND ?11<>'' THEN ?13 END,t.crate_key,
- CASE WHEN ?9<>t.crate_key THEN 'foreign' WHEN ?12='owner' THEN 'owner' WHEN ?11='' THEN 'unplaced' ELSE 'local' END,?14,?15,?16,?17 FROM rust_crate_binding_owners o JOIN rust_crate_topologies t USING(topology_id)
- WHERE o.topology_id=?1 AND module_path=?2 AND rel_path=?3 AND scope_identity=?4";
-
-// Declaration witnesses are local seeds, never inherited copies. Imported
-// witnesses come from the same admitted first-hop relation summaries consume.
-pub(super) static ALTERNATIVES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    super::captured_statement_sql(
-        super::foreign_capture::Reader::AuthorityAlternatives,
-        include_str!("rust_crate_captured_authority_alternatives_writer.sql"),
-    )
-});
-
-pub(super) const ALTERNATIVES_INSERT_SQL: &str = "INSERT INTO rust_crate_binding_alternatives(
- owner_id,namespace,name,target_crate_key,target_module_path,target_name,target_container_path,origin,
- declaration_blob_id,declaration_site,generated_declaration_id,visibility,restricted_module_path,
- provider_crate_key,provider_module_path,provider_rel_path,provider_scope_identity,glob_visibility,glob_restricted_module_path,owner_crate_key,target_kind,target_occurrences,target_form)
- SELECT owner_id,?5,?6,?7,?8,?9,?10,?11,
- CASE WHEN ?7=(SELECT crate_key FROM rust_crate_topologies WHERE topology_id=?1) THEN ?12 END,
- CASE WHEN ?7=(SELECT crate_key FROM rust_crate_topologies WHERE topology_id=?1) THEN ?13 END,
- CASE WHEN ?7=(SELECT crate_key FROM rust_crate_topologies WHERE topology_id=?1) THEN ?14 END,
- ?15,?16,?17,?18,?19,?20,?21,?22,
- (SELECT crate_key FROM rust_crate_topologies WHERE topology_id=?1),
- ?26,?27,
- CASE WHEN ?7<>(SELECT crate_key FROM rust_crate_topologies WHERE topology_id=?1) THEN 'foreign'
-      WHEN ?26='module' THEN 'anchor' WHEN ?26='generated' THEN 'local_generated' ELSE 'local_site' END
- FROM rust_crate_binding_owners WHERE topology_id=?1 AND module_path=?2 AND rel_path=?3 AND scope_identity=?4";
 
 // The digest hashes name-level columns only, never a dense coordinate (a
 // declaration or scope ordinal, an import ordinal, a row order): an edit that
@@ -460,7 +207,10 @@ fn hash_spooled(digest: &mut Sha256, spool: &OwnedRows, family: &HashedFamily<'_
 }
 
 /// Hash binding owners, visible names, alternatives and blockers from the spool.
-pub(super) fn hash_authority(digest: &mut Sha256, spool: &OwnedRows) -> Result<()> {
+pub(in crate::analyzer::store) fn hash_authority(
+    digest: &mut Sha256,
+    spool: &OwnedRows,
+) -> Result<()> {
     // Real cells in the five key columns were rejected when the key sets were
     // encoded in memory, for every row of the three name-keyed relations.
     for table in ["binding_names", "binding_alternatives", "binding_blockers"] {
@@ -547,7 +297,7 @@ pub(super) fn hash_authority(digest: &mut Sha256, spool: &OwnedRows) -> Result<(
 
 /// Hash one digest-only projection captured into the spool: every column of
 /// every row, as the former `encode_name_level_row` set did.
-pub(super) fn hash_surface_family(
+pub(in crate::analyzer::store) fn hash_surface_family(
     digest: &mut Sha256,
     spool: &OwnedRows,
     family: &str,
@@ -570,7 +320,9 @@ pub(super) fn hash_surface_family(
 
 // Independent in-memory encoders: the test oracle for the spooled hash.
 #[cfg(test)]
-pub(super) fn encode_name_level_row<'a>(cells: impl Iterator<Item = &'a Value>) -> Vec<Vec<u8>> {
+pub(in crate::analyzer::store) fn encode_name_level_row<'a>(
+    cells: impl Iterator<Item = &'a Value>,
+) -> Vec<Vec<u8>> {
     cells
         .map(|value| {
             let mut cell = Vec::new();
@@ -598,7 +350,11 @@ pub(super) fn encode_name_level_row<'a>(cells: impl Iterator<Item = &'a Value>) 
 }
 
 #[cfg(test)]
-pub(super) fn hash_row_set(digest: &mut Sha256, family: &str, mut rows: Vec<Vec<Vec<u8>>>) {
+pub(in crate::analyzer::store) fn hash_row_set(
+    digest: &mut Sha256,
+    family: &str,
+    mut rows: Vec<Vec<Vec<u8>>>,
+) {
     hash_cell(digest, family.as_bytes());
     hash_cell(digest, &(rows.len() as u64).to_be_bytes());
     rows.sort_unstable();
@@ -645,70 +401,6 @@ pub(super) fn module_level_rows(
         .collect()
 }
 
-// A declaration is owned by the scope head of its direct definition path.
-// This reads native structure, not source extents guessed from spelling.
-pub(super) const LOCAL_DECLARATIONS_SQL: &str = "INSERT OR IGNORE INTO cr_authority_local_seeds
- SELECT DISTINCT owner.owner,cr_authority_namespace(name.namespace),
- name.spelling,owner.crate_key,owner.module_path,name.spelling,
- authority.blob_id,authority.source_site,'declaration','private',NULL
- FROM cr_binding_owners owner CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
- CROSS JOIN resolution_node_catalog scope ON scope.blob_id=owner.blob_id AND scope.source_scope=owner.binder_scope
- CROSS JOIN resolution_paths path INDEXED BY resolution_paths_forward
- ON path.blob_id=scope.blob_id AND path.start_node=scope.local_key
- CROSS JOIN resolution_identities name ON name.id=path.start_lead_identity
- CROSS JOIN resolution_node_catalog endpoint ON endpoint.blob_id=path.blob_id AND endpoint.local_key=path.end_node
- CROSS JOIN resolution_rust_declaration_authorities authority
- ON authority.blob_id=endpoint.blob_id AND authority.semantic_key=endpoint.semantic_local_key
- WHERE owner.blob_id<>0 AND owner.binder_scope>=0 AND scope.kind=1
- AND path.root_terminal IS NULL AND path.end_lead_identity IS NULL AND path.end_lead_local IS NULL
- AND cr_authority_cfg(json(authority.cfg_condition),?1)=1";
-
-// Walk forward from scope heads: endpoints have no semantic-key index, so
-// starting from authorities scanned every node and path of the blob per declaration.
-pub(super) const LOCAL_OWNERS_SQL: &str = "INSERT INTO cr_binding_owners(crate_key,module_path,blob_id,binder_scope)
- SELECT * FROM (
-SELECT identity.crate_key,member.module_path,scope.blob_id,scope.source_scope
- FROM cr_member_blobs selected CROSS JOIN cr_identity identity
- CROSS JOIN resolution_node_catalog scope ON scope.blob_id=selected.blob_id AND scope.kind=1
- CROSS JOIN resolution_paths path INDEXED BY resolution_paths_forward
- ON path.blob_id=scope.blob_id AND path.start_node=scope.local_key
- CROSS JOIN resolution_node_catalog endpoint ON endpoint.blob_id=path.blob_id AND endpoint.local_key=path.end_node
- CROSS JOIN resolution_rust_declaration_authorities authority
- ON authority.blob_id=endpoint.blob_id AND authority.semantic_key=endpoint.semantic_local_key
- CROSS JOIN source_declarations declaration ON declaration.blob_id=authority.blob_id AND declaration.declaration_id=authority.declaration
- CROSS JOIN cr_members member ON member.blob_id=scope.blob_id
- AND declaration.start_byte>=member.start_byte AND declaration.end_byte<=member.end_byte
- CROSS JOIN source_rust_module_scopes module ON module.blob_id=member.blob_id AND module.ordinal=member.scope_ordinal
- WHERE scope.source_scope IS NOT NULL AND scope.source_scope<>module.resolution_scope
- AND path.start_lead_identity IS NOT NULL AND path.root_terminal IS NULL
- AND NOT EXISTS(SELECT 1 FROM resolution_member_scope_properties body WHERE body.blob_id=scope.blob_id AND body.scope_head_node_key=scope.local_key)
- AND NOT EXISTS(SELECT 1 FROM cr_scopes inner_module WHERE inner_module.blob_id=member.blob_id
- AND inner_module.scope_ordinal<>member.scope_ordinal AND inner_module.start_byte>=member.start_byte
- AND inner_module.end_byte<=member.end_byte AND declaration.start_byte>=inner_module.start_byte
- AND declaration.end_byte<=inner_module.end_byte)
-) WHERE true ON CONFLICT DO NOTHING";
-
-pub(super) const LOCAL_PARENTS_SQL: &str = "WITH RECURSIVE ancestors(owner,blob_id,node) AS (
- SELECT owner.owner,scope.blob_id,path.end_node
- FROM cr_binding_owners owner
- CROSS JOIN resolution_node_catalog scope ON scope.blob_id=owner.blob_id AND scope.source_scope=owner.binder_scope
- CROSS JOIN resolution_paths path INDEXED BY resolution_paths_forward ON path.blob_id=scope.blob_id AND path.start_node=scope.local_key
- WHERE owner.blob_id<>0 AND path.start_lead_identity IS NULL AND path.start_lead_local IS NULL
- AND path.end_lead_identity IS NULL AND path.end_lead_local IS NULL AND path.end_node>=0
- UNION
- SELECT ancestor.owner,ancestor.blob_id,path.end_node FROM ancestors ancestor
- CROSS JOIN resolution_node_catalog node ON node.blob_id=ancestor.blob_id AND node.local_key=ancestor.node
- CROSS JOIN resolution_paths path INDEXED BY resolution_paths_forward ON path.blob_id=node.blob_id AND path.start_node=node.local_key
- WHERE path.start_lead_identity IS NULL AND path.start_lead_local IS NULL
- AND path.end_lead_identity IS NULL AND path.end_lead_local IS NULL AND path.end_node>=0
- AND NOT EXISTS(SELECT 1 FROM cr_binding_owners matched WHERE matched.blob_id=node.blob_id AND matched.binder_scope=node.source_scope)
- ) UPDATE cr_binding_owners AS owner SET parent_owner=COALESCE((
- SELECT parent.owner FROM ancestors ancestor
- CROSS JOIN resolution_node_catalog node ON node.blob_id=ancestor.blob_id AND node.local_key=ancestor.node
- CROSS JOIN cr_binding_owners parent ON parent.blob_id=node.blob_id AND parent.binder_scope=node.source_scope
- AND parent.crate_key=owner.crate_key AND parent.module_path=owner.module_path
- WHERE ancestor.owner=owner.owner),parent_owner) WHERE owner.blob_id<>0";
-
 #[cfg(test)]
 mod spooled_hash_tests {
     use super::*;
@@ -717,78 +409,51 @@ mod spooled_hash_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#14160: undemanded cfg blockers need a summary proof without changing the topology or foreign capture"
+        "#14160: undemanded cfg blockers need a summary proof without changing topology or foreign capture"
     )]
-    fn summary_only_blockers_preserve_topology_reasons_and_capture_digest() {
-        use super::foreign_capture::{LookupKey, Reader};
+    fn inventory_only_blockers_preserve_topology_hash_and_foreign_capture() {
+        use super::foreign_capture::{self, LookupKey, Reader};
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
         let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
-        prepare_tables(&conn).unwrap();
-        conn.execute_batch(
-            "INSERT INTO resolution_unit_summaries
-               (summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state)
-             VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,'building');
-             INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,rel_path,source_role)
-             VALUES(1,0,'src/a.rs','source');
-             INSERT INTO rust_resolution_unit_summary_binding_owners
-               (summary_id,owner_handle,module_path,kind,closed) VALUES(1,0,'crate','module',0);
-             INSERT INTO cr_identity VALUES(zeroblob(32));
-             INSERT INTO cr_binding_owners(owner,crate_key,module_path,blob_id,binder_scope)
-             VALUES(1,zeroblob(32),'crate',0,0);
-             INSERT INTO cr_authority_blockers VALUES
-             (1,'value','','OpenBoundary','workspace_local',zeroblob(32),'crate','','owner',0,1,
-              'OpenBoundary','','value',1,0,0);
-             INSERT INTO cr_foreign VALUES(zeroblob(32),1,'provider');
-             INSERT INTO cr_foreign_summary VALUES(zeroblob(32),1);
-             INSERT INTO rust_resolution_unit_summary_binding_blockers
-               (summary_id,owner_handle,namespace,name,reason,boundary,evidence_unit_key,
-                evidence_module_path,evidence_kind,blocker_ordinal,evidence_form,evidence_owner_handle)
-             VALUES(1,0,'value','','OpenBoundary','workspace_local',zeroblob(32),'crate','owner',0,'owner',0);",
-        ).unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let projection = || {
-            let mut families = families(0);
-            families.blockers = query_values(&conn, SUMMARY_REASONS_SQL.as_str()).unwrap();
-            let topology_digest = spooled(&spool_of(directory.path(), &families)).unwrap();
-            let legacy = query_values(&conn, REASONS_SQL.as_str()).unwrap();
-            let reader = Reader::AuthorityBlockers;
-            let (captures, _) = foreign_capture::capture_raw(
+        conn.execute_batch("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state) VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,'building');
+            INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,rel_path,source_role) VALUES(1,0,'src/a.rs','source');
+            INSERT INTO rust_resolution_unit_summary_binding_owners(summary_id,owner_handle,module_path,kind,closed) VALUES(1,0,'crate','module',0);
+            INSERT INTO rust_resolution_unit_summary_binding_blockers(summary_id,owner_handle,namespace,name,reason,boundary,evidence_unit_key,evidence_module_path,evidence_kind,blocker_ordinal,evidence_form,evidence_owner_handle) VALUES(1,0,'value','','OpenBoundary','workspace_local',zeroblob(32),'crate','owner',0,'owner',0);").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = families(0);
+        let before_hash = spooled(&spool_of(dir.path(), &f)).unwrap();
+        let capture = || {
+            let captured = foreign_capture::capture_direct_raw(
                 &conn,
-                reader,
+                Reader::AuthorityBlockers,
                 &[LookupKey::Module {
                     unit_key: [0; 32],
                     module_path: "crate".into(),
                 }],
-                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
+                &[([0; 32], 1)],
+                &RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
             .unwrap();
-            assert_eq!(captures.len(), 1);
-            (
-                legacy,
-                topology_digest,
-                foreign_capture::key_digest(reader, &captures[0]),
-            )
+            assert_eq!(captured.captures.len(), 1);
+            foreign_capture::key_digest(Reader::AuthorityBlockers, &captured.captures[0])
         };
-        let without = projection();
-        assert_eq!(without.0.len(), 1);
-        conn.execute_batch(
-            "INSERT INTO cr_authority_blockers VALUES
-             (1,'value','maybe','unknown_activation','workspace_local',zeroblob(32),'crate','src/a.rs','import',2,0,
-              'unknown_activation','maybe','value',1,1,1);
-             INSERT INTO rust_resolution_unit_summary_binding_blockers
-               (summary_id,owner_handle,namespace,name,reason,boundary,evidence_unit_key,
-                evidence_module_path,evidence_kind,blocker_ordinal,evidence_form,evidence_member_ordinal,evidence_import_ordinal,inventory_decision_count)
-             VALUES(1,0,'value','maybe','unknown_activation','workspace_local',zeroblob(32),'crate','import',0,'local',0,2,1);",
-        ).unwrap();
-        assert_eq!(
-            query_values(&conn, SUMMARY_REASONS_SQL.as_str())
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(projection(), without);
+        let before_capture = capture();
+        let mut inventory_only = f.blockers[0].clone();
+        *inventory_only.last_mut().unwrap() = Value::Integer(1);
+        f.blockers.push(inventory_only);
+        conn.execute_batch("INSERT INTO rust_resolution_unit_summary_binding_blockers(summary_id,owner_handle,namespace,name,reason,boundary,evidence_unit_key,evidence_module_path,evidence_kind,blocker_ordinal,evidence_form,evidence_member_ordinal,evidence_import_ordinal,inventory_decision_count) VALUES(1,0,'value','maybe','unknown_activation','workspace_local',zeroblob(32),'crate','import',0,'local',0,2,1)").unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM rust_resolution_unit_summary_binding_blockers",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(spooled(&spool_of(dir.path(), &f)).unwrap(), before_hash);
+        assert_eq!(capture(), before_capture);
     }
     use std::collections::BTreeSet;
 

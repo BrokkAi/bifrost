@@ -11,8 +11,6 @@ mod js_ts_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
 
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-
     use brokk_bifrost_core::analyzer::project::Project;
 
     use brokk_bifrost_core::analyzer::model::ProjectFile;
@@ -77,7 +75,7 @@ mod js_ts_extraction_tests {
         );
     }
     #[test]
-    fn request_overlay_snapshot_cannot_replace_committed_structural_facts() {
+    fn request_source_image_cannot_replace_committed_structural_facts() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let disk_source = "export const disk = call(1);\n";
@@ -98,21 +96,22 @@ mod js_ts_extraction_tests {
         let disk_fact_count = disk_facts.nodes().len();
         assert_eq!(disk_facts.source(), disk_source);
 
-        let overlay = Arc::new(OverlayProject::new(Arc::clone(&project)));
-        assert!(overlay.set(file.abs_path(), overlay_source.to_owned()));
-        let overlay_workspace =
-            disk_workspace.clone_with_project(Arc::clone(&overlay) as Arc<dyn Project>);
-        let overlay_provider = overlay_workspace.analyzer().structural_fact_providers()[0];
-        let extractions_before = overlay_provider.structural_extraction_count();
-        let overlay_facts = overlay_provider.structural_facts(&file).unwrap();
-        assert_eq!(overlay_facts.source(), overlay_source);
-        assert_ne!(overlay_facts.nodes().len(), disk_fact_count);
-        assert_eq!(
-            overlay_provider.structural_extraction_count(),
-            extractions_before + 1,
-            "the unseen overlay blob must extract its own facts"
+        let edited = super::super::declaration_candidates::image_project_at(
+            &root,
+            &[("app.ts", overlay_source)],
         );
-        drop(overlay_workspace);
+        let edited_workspace = disk_workspace.clone_with_project(edited);
+        let edited_provider = edited_workspace.analyzer().structural_fact_providers()[0];
+        let extractions_before = edited_provider.structural_extraction_count();
+        let edited_facts = edited_provider.structural_facts(&file).unwrap();
+        assert_eq!(edited_facts.source(), overlay_source);
+        assert_ne!(edited_facts.nodes().len(), disk_fact_count);
+        assert_eq!(
+            edited_provider.structural_extraction_count(),
+            extractions_before + 1,
+            "the unseen source image must extract its own facts"
+        );
+        drop(edited_workspace);
         drop(disk_workspace);
 
         let disk_reopened = WorkspaceAnalyzer::build_persisted(project, AnalyzerConfig::default())
@@ -132,7 +131,7 @@ mod js_ts_extraction_tests {
         let disk_oid = git2::Oid::hash_object(git2::ObjectType::Blob, disk_source.as_bytes())
             .expect("hash committed source");
         let committed_fact_manifests = Connection::open(
-            brokk_bifrost_analysis::analyzer::store::analyzer_db_path(&root),
+            brokk_bifrost_store::analyzer::store::analyzer_db_path(&root),
         )
         .unwrap()
         .query_row(
@@ -147,7 +146,7 @@ mod js_ts_extraction_tests {
         .unwrap();
         assert_eq!(
             committed_fact_manifests, 1,
-            "overlay analysis must not replace the committed source facts"
+            "an edited source image must not replace the committed source facts"
         );
     }
     #[test]
@@ -174,8 +173,10 @@ mod js_ts_extraction_tests {
             128 * 1024
         );
 
-        let overlay = Arc::new(OverlayProject::new(project));
-        let snapshot = workspace.clone_with_project(overlay as Arc<dyn Project>);
+        let snapshot = workspace.clone_with_project(Arc::new(TestProject::with_languages(
+            temp.path().canonicalize().unwrap(),
+            BTreeSet::from([Language::Java, Language::TypeScript]),
+        )));
         assert_eq!(
             snapshot
                 .analyzer()

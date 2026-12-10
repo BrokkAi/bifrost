@@ -47,9 +47,7 @@ use brokk_bifrost_core::analyzer::usages::outcome::GraphUsageOutcome;
 
 use brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec;
 
-use brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeFile;
-
-use brokk_bifrost_core::analyzer::usages::parsed_tree::parse_tree_sitter_source;
+use brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle;
 
 use brokk_bifrost_analysis::analyzer::usages::traits::UsageQueryResolver;
 
@@ -101,11 +99,25 @@ impl<'a> UsageQueryResolver<'a> for KotlinQueryResolver {
         scan_scope: &UsageScanScope<'_>,
         max_usages: usize,
     ) -> GraphUsageOutcome {
+        brokk_bifrost_core::analyzer::usages::outcome::find_overload_usages_per_target(
+            overloads,
+            scan_scope,
+            max_usages,
+            |target| self.find_one_usage(analyzer, target, scan_scope, max_usages),
+        )
+    }
+}
+
+impl KotlinQueryResolver {
+    fn find_one_usage(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        target: &CodeUnit,
+        scan_scope: &UsageScanScope<'_>,
+        max_usages: usize,
+    ) -> GraphUsageOutcome {
         let scope = AnalyzerQueryScope::new(analyzer);
         let token = scope.token();
-        let Some(target) = overloads.first() else {
-            return GraphUsageOutcome::Resolved(FuzzyResult::empty_success());
-        };
         let uncancelled = brokk_bifrost_core::cancellation::CancellationToken::new();
         let cancellation = scan_scope.cancellation().unwrap_or(&uncancelled);
         let relational_session =
@@ -115,7 +127,7 @@ impl<'a> UsageQueryResolver<'a> for KotlinQueryResolver {
             );
         let _spec_scope = brokk_bifrost_core::profiling::scope("kotlin_graph::target_spec");
         let spec =
-            match kotlin_target_spec_replayable(&relational_session, analyzer, token, overloads) {
+            match kotlin_target_spec_replayable(&relational_session, analyzer, token, target) {
                 brokk_bifrost_core::analyzer::definition_lookup::RelationalFrontierOutcome::Complete(Some(spec)) => spec,
                 brokk_bifrost_core::analyzer::definition_lookup::RelationalFrontierOutcome::Complete(None) => {
                     return GraphUsageOutcome::fallback_safe(
@@ -163,20 +175,10 @@ impl<'a> UsageQueryResolver<'a> for KotlinQueryResolver {
         drop(_select_scope);
 
         let _prepare_scope = brokk_bifrost_core::profiling::scope("kotlin_graph::prepare_files");
-        let prepared_files = prepare_kotlin_scan_files(analyzer, &ordered);
-        let prepared_paths: HashSet<_> = prepared_files
-            .iter()
-            .map(|prepared| &prepared.file)
-            .collect();
-        let omitted: Vec<_> = ordered
-            .iter()
-            .filter(|file| !prepared_paths.contains(file))
-            .cloned()
-            .collect();
-        if !omitted.is_empty() {
-            return GraphUsageOutcome::TerminalFailure(
-                brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic::indexed_source_unavailable(&omitted),
-            );
+        let (prepared_files, mut source_failures) =
+            prepare_kotlin_scan_files(analyzer, &ordered, cancellation);
+        if cancellation.is_cancelled() {
+            return GraphUsageOutcome::Resolved(FuzzyResult::empty_success());
         }
         drop(_prepare_scope);
 
@@ -211,6 +213,8 @@ impl<'a> UsageQueryResolver<'a> for KotlinQueryResolver {
                 scan_scope.candidate_files(),
                 target,
                 &mut usages,
+                cancellation,
+                &mut source_failures,
             );
         }
 
@@ -219,7 +223,11 @@ impl<'a> UsageQueryResolver<'a> for KotlinQueryResolver {
         // lands there — a written type either resolves to the target or does not,
         // with no receiver to be uncertain about — but a call through a receiver
         // whose type could not be established does.
-        GraphUsageOutcome::Resolved(usages.finish(target, scan_scope.max_unproven()))
+        GraphUsageOutcome::source_incomplete(
+            target,
+            usages.finish(target, scan_scope.max_unproven()),
+            source_failures,
+        )
     }
 }
 
@@ -241,6 +249,10 @@ pub(crate) fn scan_kotlin_files_for_jvm_type(
     candidate_files: &HashSet<ProjectFile>,
     target: &CodeUnit,
     usages: &mut UsageAccumulator,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    source_failures: &mut Vec<
+        brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure,
+    >,
 ) {
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
@@ -250,20 +262,14 @@ pub(crate) fn scan_kotlin_files_for_jvm_type(
     if resolve_analyzer::<KotlinAnalyzer>(analyzer).is_none() {
         return;
     }
-    let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
     let relational_session =
         brokk_bifrost_analysis::analyzer::relational_frontier::RelationalFrontierSession::new(
             analyzer,
-            &cancellation,
+            cancellation,
         );
     let brokk_bifrost_core::analyzer::definition_lookup::RelationalFrontierOutcome::Complete(Some(
         spec,
-    )) = kotlin_target_spec_replayable(
-        &relational_session,
-        analyzer,
-        token,
-        std::slice::from_ref(target),
-    )
+    )) = kotlin_target_spec_replayable(&relational_session, analyzer, token, target)
     else {
         return;
     };
@@ -273,7 +279,8 @@ pub(crate) fn scan_kotlin_files_for_jvm_type(
         .cloned()
         .collect();
     ordered.sort();
-    let prepared_files = prepare_kotlin_scan_files(analyzer, &ordered);
+    let (prepared_files, failures) = prepare_kotlin_scan_files(analyzer, &ordered, cancellation);
+    source_failures.extend(failures);
     scan_and_merge_kotlin_files(
         &relational_session,
         analyzer,
@@ -339,7 +346,7 @@ pub(crate) struct KotlinEdgeResolver<'a> {
 
 struct PreparedKotlinEdgeFile {
     file: ProjectFile,
-    parsed: ParsedTreeFile,
+    parsed: std::sync::Arc<dyn ParsedTreeHandle>,
     declarations: FileDeclarations,
     class_ranges: ClassRangeIndex,
 }
@@ -493,12 +500,22 @@ fn build_kotlin_inbound_edges_with_completeness(
             omitted_files.push(file.clone());
             continue;
         };
-        let parsed = analyzer
-            .indexed_source(file)
-            .and_then(|source| parse_tree_sitter_source(source, ParseSpec::whole(&language)));
-        let Some(parsed) = parsed else {
-            omitted_files.push(file.clone());
-            continue;
+        use brokk_bifrost_core::analyzer::usages::parsed_tree::{
+            UsageCandidateParse, parse_indexed_usage_candidate,
+        };
+        let parsed = match parse_indexed_usage_candidate(
+            analyzer,
+            file,
+            "kotlin:whole",
+            ParseSpec::whole(&language),
+            &cancellation,
+        ) {
+            UsageCandidateParse::Parsed(parsed) => parsed,
+            UsageCandidateParse::Omitted(_) => {
+                omitted_files.push(file.clone());
+                continue;
+            }
+            UsageCandidateParse::Cancelled => return None,
         };
         let declarations = build_file_declarations_from_state(state);
         let class_ranges = class_range_index_from_state(state);
@@ -531,7 +548,7 @@ fn build_kotlin_inbound_edges_with_completeness(
             collect_file_edges_with_domain(
                 &prepared.file,
                 domain,
-                &prepared.parsed,
+                prepared.parsed.as_ref(),
                 clone_file_declarations(&prepared.declarations),
                 |input| {
                     brokk_bifrost_jvm::kotlin::graph::inverted::scan_file(

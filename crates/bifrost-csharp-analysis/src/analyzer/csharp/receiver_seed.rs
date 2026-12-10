@@ -28,7 +28,7 @@ pub(super) fn seed(
     if !inputs.outcome.is_exhausted() {
         let ConditionalTypeSeedRead::Open { completion, .. } = context.open(
             slot,
-            "csharp_receiver_source_read_open",
+            brokk_bifrost_analysis::analyzer::resolution::fact_source::FrozenLabel::CsharpReceiverSourceReadOpen,
             "The exact source owner application read did not exhaust",
         ) else {
             unreachable!()
@@ -47,14 +47,14 @@ pub(super) fn seed(
     if inputs.ambiguous_application {
         return Ok(context.open(
             slot,
-            "csharp_receiver_owner_ambiguous",
+            brokk_bifrost_analysis::analyzer::resolution::fact_source::FrozenLabel::CsharpReceiverOwnerAmbiguous,
             "The selected application slot has multiple exact owner properties",
         ));
     }
     if inputs.unsupported_implicit_receiver {
         return Ok(context.open(
             slot,
-            "csharp_unsupported_generic_owner",
+            brokk_bifrost_analysis::analyzer::resolution::fact_source::FrozenLabel::CsharpUnsupportedGenericOwner,
             "missing enclosing-owner application qualifier / outer-instantiation relation",
         ));
     }
@@ -66,19 +66,19 @@ pub(super) fn seed(
     let Some(receipt) = proof.usable_receipt.as_ref() else {
         return Ok(context.open(
             slot,
-            "csharp_receiver_source_read_open",
+            brokk_bifrost_analysis::analyzer::resolution::fact_source::FrozenLabel::CsharpReceiverSourceReadOpen,
             "The exact source owner application has no usable read receipt",
         ));
     };
     if application.partial != Some(false) {
         return Ok(context.open(
             slot,
-            "csharp_receiver_partial_owner",
+            brokk_bifrost_analysis::analyzer::resolution::fact_source::FrozenLabel::CsharpReceiverPartialOwner,
             "The exact owner is partial or has no complete source modifier evidence",
         ));
     }
     if !application.complete_positions {
-        return Ok(context.open(slot, "csharp_receiver_owner_arguments_open", "The exact source owner application has incomplete positional formal or argument evidence"));
+        return Ok(context.open(slot, brokk_bifrost_analysis::analyzer::resolution::fact_source::FrozenLabel::CsharpReceiverOwnerArgumentsOpen, "The exact source owner application has incomplete positional formal or argument evidence"));
     }
     Ok(ready_owner_type_object(slot, application.owner, receipt))
 }

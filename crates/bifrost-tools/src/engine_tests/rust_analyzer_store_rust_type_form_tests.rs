@@ -2,15 +2,15 @@
 mod rust_type_form_tests {
     //! Canonical compound Rust type-form publication through the real producer and store.
 
-    use brokk_bifrost_analysis::analyzer::store::test_support::assert_rust_source_read_cancellation_retries;
+    use brokk_bifrost_store::analyzer::store::test_support::assert_rust_source_read_cancellation_retries;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
 
@@ -162,7 +162,7 @@ passthrough! {
 
         let oid = oid_for(TYPE_FORM_SOURCE.as_bytes());
         let path = fixture.root().join("rust-type-forms.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -175,7 +175,7 @@ passthrough! {
         drop(store);
         std::fs::remove_file(file.abs_path()).unwrap();
 
-        let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let actual = reopened
             .rust_hierarchy_source_facts(oid, generation, &RustAdapter::for_tests(), &file, &|| {
                 true
@@ -208,7 +208,7 @@ passthrough! {
         expected.sort_by_key(|fact| fact.occurrence.get());
         assert!(!expected.is_empty());
         let oid = oid_for(TYPE_FORM_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -217,12 +217,13 @@ passthrough! {
             )
             .unwrap();
         let generation = store.current_generation("rust").unwrap();
-        store.conn.execute(|conn| {
+        store.conn.execute_fixture(|conn| {
             conn.execute_batch(
                 "DROP TRIGGER source_fact_manifests_no_reopen;
-             DROP TRIGGER source_fact_manifests_validate_rust_type_forms;
              UPDATE source_fact_manifests SET publication_state = 'building';
-             UPDATE source_rust_item_manifests SET type_forms_version = NULL;
+             PRAGMA ignore_check_constraints = ON;
+             UPDATE source_rust_manifests SET type_forms_version = 0;
+             PRAGMA ignore_check_constraints = OFF;
              UPDATE source_fact_manifests SET publication_state = 'complete';",
             )
             .unwrap();
@@ -264,7 +265,7 @@ passthrough! {
         let file = fixture.file("src/lib.rs");
         let state = parse_state(&RustAdapter::for_tests(), &file);
         let oid = oid_for(TYPE_FORM_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),

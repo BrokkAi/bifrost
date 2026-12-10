@@ -60,7 +60,9 @@ use brokk_bifrost_core::analyzer::structural::resolution::{
 use brokk_bifrost_core::analyzer::structural::routes::{
     IdentityRouteSupport, NO_IDENTITY_ROUTE_SUPPORT,
 };
-use brokk_bifrost_core::analyzer::structural::spec::{RoleSink, StructuralSpec};
+use brokk_bifrost_core::analyzer::structural::spec::{
+    LoopChildFrequency, RoleSink, StructuralSpec,
+};
 use brokk_bifrost_core::analyzer::tree_walk::{
     first_named_child_of_kind, named_children, node_range,
 };
@@ -605,8 +607,50 @@ fn kotlin_binding_activation(binder: Node<'_>, scope: Range) -> Option<BindingAc
 }
 
 impl StructuralSpec for KotlinStructuralSpec {
+    fn boolean_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn null_literal_is_reserved(&self) -> bool {
+        true
+    }
+
     fn language(&self) -> Language {
         Language::Kotlin
+    }
+
+    fn loop_child_frequency(&self, loop_node: Node<'_>, child: Node<'_>) -> LoopChildFrequency {
+        use LoopChildFrequency::{OncePerEntry, PerIteration, Unknown};
+        if child.is_extra() {
+            return Unknown;
+        }
+        match loop_node.kind() {
+            // The grammar has no fields: the expression after `in` is the iterable,
+            // and the declaration and control body have distinct node kinds.
+            "for_statement"
+                if loop_node
+                    .children(&mut loop_node.walk())
+                    .skip_while(|node| node.kind() != "in" || node.is_named())
+                    .skip(1)
+                    .find(|node| node.is_named() && !node.is_extra())
+                    == Some(child) =>
+            {
+                OncePerEntry
+            }
+            "for_statement"
+                if matches!(
+                    child.kind(),
+                    "variable_declaration"
+                        | "multi_variable_declaration"
+                        | "control_structure_body"
+                ) =>
+            {
+                PerIteration
+            }
+            // Both named children are the condition and optional control body.
+            "while_statement" | "do_while_statement" => PerIteration,
+            _ => Unknown,
+        }
     }
 
     fn supports_boolean_literal_value(&self) -> bool {
@@ -693,9 +737,10 @@ impl StructuralSpec for KotlinStructuralSpec {
 
     fn supports_role(&self, role: Role) -> bool {
         // #2647: not yet extracted by this adapter.
-        brokk_bifrost_core::analyzer::structural::spec::supports_role_without_iterable_or_element(
-            role,
-        )
+        role != Role::Block
+            && brokk_bifrost_core::analyzer::structural::spec::supports_role_without_iterable_or_element(
+                role,
+            )
     }
 
     fn occurrence_role_support(&self) -> &OccurrenceRoleSupport {

@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::analyzer::store::active_models::resolve_records;
-use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements as questions;
-use brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen;
-use brokk_bifrost_store::analyzer::store::model_catalog::CatalogRowReaderStoreExt;
+use brokk_bifrost_resolution_api::model_catalog::CatalogRowReaderStoreExt;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements as questions;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen;
 use brokk_bifrost_store_api::catalog_params as named_params;
 use brokk_bifrost_store_api::model_catalog::CatalogRowReader;
 use brokk_bifrost_store_api::model_catalog::{CatalogParam, CatalogRowError, CatalogValueType};
@@ -194,7 +194,7 @@ impl<'a> RowCompositionReads<'a> {
     /// Nested language reads intersect this same physical shard selection.
     pub(in crate::analyzer::semantic_model::overlay) fn for_search(mut self) -> ReadResult<Self> {
         use crate::analyzer::store::active_models::CatalogShardDatabase;
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::search_fill_relevance_statement;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::rows::search_fill_relevance_statement;
         check_composition_cancellation(self.cancellation.as_ref())?;
         self = self.for_row_candidates();
         let default_cancellation = crate::CancellationToken::new();
@@ -578,8 +578,11 @@ impl<'a> RowCompositionReads<'a> {
     /// exactly as when binding the owner fails (see `jvm_reader`): the open
     /// part then marks every record a candidate. A read scoped to the JVM
     /// family fails as a whole.
-    fn jvm_owner_part<T>(&self, result: ReadResult<T>) -> ReadResult<Option<T>> {
-        let open = match result {
+    fn jvm_owner_part<T, E: Into<CatalogError>>(
+        &self,
+        result: Result<T, E>,
+    ) -> ReadResult<Option<T>> {
+        let open = match result.map_err(Into::into) {
             Ok(value) => return Ok(Some(value)),
             Err(error) if self.scope.is_some() => return Err(error),
             Err(CatalogError::FamilyOpen(open)) => open,
@@ -592,6 +595,17 @@ impl<'a> RowCompositionReads<'a> {
                 .map_or(open, |previous| previous.merge(open)),
         ));
         Ok(None)
+    }
+
+    /// The generated symbols this read admits, indexed by raw ID once.
+    pub(in crate::analyzer::semantic_model::overlay) fn generated_symbols_by_id(
+        &self,
+    ) -> HashMap<&str, Vec<&SemanticModelSymbol>> {
+        let mut by_id: HashMap<&str, Vec<&SemanticModelSymbol>> = HashMap::default();
+        for symbol in self.generated_symbols() {
+            by_id.entry(symbol.id.as_str()).or_default().push(symbol);
+        }
+        by_id
     }
 
     fn generated_symbols(&self) -> impl Iterator<Item = &SemanticModelSymbol> {
@@ -792,25 +806,68 @@ impl<'a> RowCompositionReads<'a> {
         Ok(rows)
     }
 
-    fn records<T: serde::de::DeserializeOwned>(
+    fn records<
+        T: serde::de::DeserializeOwned + crate::analyzer::store::active_models::ActivatedFact,
+    >(
         &self,
         statement: &str,
         params: &[(&str, CatalogParam<'_>)],
     ) -> ReadResult<Vec<ActivatedSemanticModelRecord<T>>> {
-        self.ordered_records(statement, params, |row| {
-            let json: String = row.get("record_json")?;
-            serde_json::from_str(&json).map_err(|error| {
-                CatalogRowError::conversion(
+        let mut rows = self
+            .raw_rows(statement, params, |row| {
+                Ok((
+                    row.get::<_, i64>("record_key")?,
+                    row.get::<_, String>("record_json")?,
                     row.column_index("record_json").expect("record JSON column"),
-                    "record_json",
-                    CatalogValueType::Text,
-                    Box::new(error),
-                )
+                ))
+            })?
+            .into_iter()
+            .map(|row| {
+                let index = self
+                    .active
+                    .shards
+                    .iter()
+                    .position(|shard| Arc::ptr_eq(&shard.metadata, &row.shard))
+                    .expect("selected row metadata");
+                let (key, json, column) = Arc::unwrap_or_clone(row.record);
+                (index, key, json, column)
             })
-        })
+            .collect::<Vec<_>>();
+        rows.sort_by(|a, b| {
+            crate::analyzer::store::active_models::shard_record_order_key(
+                &self.active.shards[a.0],
+                a.1,
+            )
+            .cmp(
+                &crate::analyzer::store::active_models::shard_record_order_key(
+                    &self.active.shards[b.0],
+                    b.1,
+                ),
+            )
+        });
+        rows.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        rows.into_iter()
+            .map(|(index, _, json, column)| {
+                ActivatedSemanticModelRecord::<T>::from_json(
+                    &json,
+                    Arc::clone(&self.active.shards[index]),
+                )
+                .map_err(|error| {
+                    CatalogError::from(self.activation.row_error(
+                        "read raw semantic record",
+                        CatalogRowError::conversion(
+                            column,
+                            "record_json",
+                            CatalogValueType::Text,
+                            Box::new(error),
+                        ),
+                    ))
+                })
+            })
+            .collect()
     }
 
-    fn ordered_records<T>(
+    fn ordered_records<T: crate::analyzer::store::active_models::ActivatedFact>(
         &self,
         statement: &str,
         params: &[(&str, CatalogParam<'_>)],
@@ -833,10 +890,10 @@ impl<'a> RowCompositionReads<'a> {
                 (
                     index,
                     row.record.0,
-                    ActivatedSemanticModelRecord {
-                        shard: Arc::clone(&self.active.shards[index]),
-                        record: Arc::clone(&row.record.1),
-                    },
+                    ActivatedSemanticModelRecord::new(
+                        Arc::clone(&row.record.1),
+                        Arc::clone(&self.active.shards[index]),
+                    ),
                 )
             })
             .collect::<Vec<_>>();
@@ -1033,6 +1090,8 @@ impl<'a> RowCompositionReads<'a> {
     }
     /// Every active symbol with this raw ID participates, across namespaces and
     /// languages. Exact JDK facets retain the shared whole-set exception.
+    /// Only the identity-conflict oracle of the tests reads one ID this way.
+    #[cfg(test)]
     pub(crate) fn symbols_with_id(
         &self,
         analyzer: &(impl SemanticModelLocations + ?Sized),
@@ -1102,7 +1161,7 @@ impl<'a> RowCompositionReads<'a> {
         let mut symbols = Vec::new();
         for id in ids {
             let mut same_id = projection.symbols_with_id(analyzer, id)?;
-            mark_symbol_identity_conflicts(&mut same_id);
+            super::mark_symbol_identity_conflicts_with(&mut same_id);
             symbols.extend(same_id);
         }
         freeze_symbol_order(&mut symbols);
@@ -1266,9 +1325,45 @@ impl CompositionReads for RowCompositionReads<'_> {
     }
 }
 
+pub(in crate::analyzer::semantic_model::overlay) const CONTRACTS: &str = r#"
+            SELECT f.source_db,f.shard_key,'collection' AS family,f.record_json,NULL AS callable,NULL AS result_ordinal,NULL AS target,NULL AS callback_location_json,NULL AS callback_parameters,NULL AS callback_results,NULL AS arguments_json
+              FROM active_catalog_collection_flows f WHERE f.callable IN (SELECT value FROM json_each(:ids))
+            UNION ALL
+            SELECT f.source_db,f.shard_key,'refinement',f.record_json,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+              FROM active_catalog_conditional_type_refinements f WHERE f.callable IN (SELECT value FROM json_each(:ids))
+            UNION ALL
+            SELECT f.source_db,f.shard_key,'deferred',f.record_json,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+              FROM active_catalog_deferred_yields f WHERE f.factory IN (SELECT value FROM json_each(:ids))
+            UNION ALL
+            SELECT f.source_db,s.shard_key,f.family,NULL,f.callable,f.result_ordinal,f.target,f.callback_location_json,f.callback_parameters,f.callback_results,f.arguments_json
+              FROM active_catalog_callable_value_facts f
+              JOIN (SELECT 'durable' AS source_db,shard_key,manifest_digest,shard_id FROM main.catalog_semantic_rows_indexed_shards
+                    UNION ALL SELECT 'session',shard_key,manifest_digest,shard_id FROM session.catalog_semantic_rows_indexed_shards) s
+                ON s.source_db=f.source_db AND s.manifest_digest=f.manifest_digest AND s.shard_id=f.shard_id
+             WHERE f.family = 'returned-callables' AND f.callable IN (SELECT value FROM json_each(:ids))
+            UNION ALL
+            SELECT f.source_db,s.shard_key,f.family,NULL,f.callable,f.result_ordinal,f.target,f.callback_location_json,f.callback_parameters,f.callback_results,f.arguments_json
+              FROM active_catalog_callable_value_facts f
+              JOIN (SELECT 'durable' AS source_db,shard_key,manifest_digest,shard_id FROM main.catalog_semantic_rows_indexed_shards
+                    UNION ALL SELECT 'session',shard_key,manifest_digest,shard_id FROM session.catalog_semantic_rows_indexed_shards) s
+                ON s.source_db=f.source_db AND s.manifest_digest=f.manifest_digest AND s.shard_id=f.shard_id
+             WHERE f.family = 'callback-invocations' AND f.callable IN (SELECT value FROM json_each(:ids))
+            UNION ALL
+            SELECT c.source_db,s.shard_key,'callable-coverage',
+                   json_object('family',c.family,'callable',c.callable,'status',c.status,'limitations',json(c.limitations_json),'provenance',json(c.provenance_json)),
+                   NULL,NULL,NULL,NULL,NULL,NULL,NULL
+              FROM active_catalog_callable_value_coverage c
+              JOIN (SELECT 'durable' AS source_db,shard_key,manifest_digest,shard_id FROM main.catalog_semantic_rows_indexed_shards
+                    UNION ALL SELECT 'session',shard_key,manifest_digest,shard_id FROM session.catalog_semantic_rows_indexed_shards) s
+                ON s.source_db=c.source_db AND s.manifest_digest=c.manifest_digest AND s.shard_id=c.shard_id
+             WHERE c.family IN ('returned-callables','callback-invocations')
+               AND c.callable IN (SELECT value FROM json_each(:ids))
+        "#;
+
 type TypeRecords = Vec<ActivatedSemanticModelRecord<TypeFact>>;
 type MemberRecords = Vec<ActivatedSemanticModelRecord<MemberFact>>;
-type SummaryQuestion = (String, String, String, bool, u32);
+type SummaryQuestion = (String, String, String, bool, u32, Option<bool>);
+type ContractSignatures = super::DeclarationContractBatch;
 
 /// The shared group driver asks structured questions of either input backing.
 pub(in crate::analyzer::semantic_model::overlay) trait GroupInput:
@@ -1298,6 +1393,12 @@ pub(in crate::analyzer::semantic_model::overlay) trait GroupInput:
             records.extend(self.all_type_records_with_id(id)?);
         }
         Ok(records)
+    }
+    fn contract_signatures(&self, _ids: &[String]) -> ReadResult<Option<ContractSignatures>> {
+        Ok(None)
+    }
+    fn contract_unavailable(&self, _provider: &ModelProvider) -> bool {
+        false
     }
     fn members_by_ids(&self, ids: &[String]) -> ReadResult<MemberRecords> {
         let mut records = Vec::new();
@@ -1396,6 +1497,206 @@ impl GroupInput for RowCompositionReads<'_> {
             named_params! { ":ids": serde_json::to_string(ids).expect("IDs serialize") },
         )
     }
+    fn contract_signatures(&self, ids: &[String]) -> ReadResult<Option<ContractSignatures>> {
+        if self
+            .active
+            .shards
+            .iter()
+            .all(|shard| shard.decoded.is_some())
+        {
+            return Ok(None);
+        }
+        use crate::analyzer::semantic_model::{
+            CollectionFlowFact, ConditionalTypeRefinementFact, DeferredYieldFact,
+        };
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::model::{
+            CsmiCallableValuesModality, CsmiCallableValuesPayload, CsmiCallableValuesShape,
+            CsmiCallableValuesTiming,
+        };
+        let mut result = ContractSignatures::default();
+        let mut decoded_providers = HashSet::default();
+        for shard in &self.active.shards {
+            check_composition_cancellation(self.cancellation.as_ref())?;
+            if shard.decoded.is_none() {
+                continue;
+            }
+            let provider = ModelProvider {
+                pack_id: shard.manifest.pack_id.clone(),
+                pack_version: shard.manifest.version.clone(),
+                pack_digest: shard.manifest.semantic_sha256.clone(),
+            };
+            if self
+                .selection
+                .is_some_and(|selection| !selection.contains(&provider))
+                || !super::admits_defining_owner(self.defining_owner, &provider, shard.extraction())
+                || self
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.accepts(&shard.manifest.language))
+            {
+                continue;
+            }
+            decoded_providers.insert(provider);
+        }
+        for id in ids {
+            check_composition_cancellation(self.cancellation.as_ref())?;
+            for provider in self
+                .active
+                .decoded_contract_providers(id)
+                .filter(|provider| decoded_providers.contains(*provider))
+            {
+                let signature = self.active.decoded_declaration_contract_signature(
+                    id,
+                    provider,
+                    &mut || check_composition_cancellation(self.cancellation.as_ref()),
+                )?;
+                if signature != super::DeclarationContractSignature::default() {
+                    result.insert((id.clone(), provider.clone()), signature);
+                }
+            }
+        }
+        let ids_json = serde_json::to_string(ids).expect("IDs serialize");
+        #[derive(Clone)]
+        enum ContractRow {
+            Collection(Box<CollectionFlowFact>),
+            Refinement(Box<ConditionalTypeRefinementFact>),
+            Deferred(Box<DeferredYieldFact>),
+            Callable(Box<CsmiCallableValuesPayload>),
+            Coverage(
+                Box<brokk_bifrost_semantic_model::analyzer::semantic_model::CallableValuesCoverage>,
+            ),
+        }
+        for row in self.raw_rows(CONTRACTS, named_params! { ":ids": &ids_json }, |row| {
+            let family: String = row.get("family")?;
+            let parse_error = |name: &'static str, error: serde_json::Error| {
+                CatalogRowError::conversion(
+                    row.column_index(name).expect("column"),
+                    name,
+                    CatalogValueType::Text,
+                    Box::new(error),
+                )
+            };
+            if matches!(
+                family.as_str(),
+                "collection" | "refinement" | "deferred" | "callable-coverage"
+            ) {
+                let json: String = row.get("record_json")?;
+                return match family.as_str() {
+                    "collection" => Ok(ContractRow::Collection(Box::new(
+                        serde_json::from_str(&json)
+                            .map_err(|error| parse_error("record_json", error))?,
+                    ))),
+                    "refinement" => Ok(ContractRow::Refinement(Box::new(
+                        serde_json::from_str(&json)
+                            .map_err(|error| parse_error("record_json", error))?,
+                    ))),
+                    "deferred" => Ok(ContractRow::Deferred(Box::new(
+                        serde_json::from_str(&json)
+                            .map_err(|error| parse_error("record_json", error))?,
+                    ))),
+                    "callable-coverage" => Ok(ContractRow::Coverage(Box::new(
+                        serde_json::from_str(&json)
+                            .map_err(|error| parse_error("record_json", error))?,
+                    ))),
+                    _ => unreachable!(),
+                };
+            }
+            let callable: String = row.get("callable")?;
+            let payload = if family == "returned-callables" {
+                CsmiCallableValuesPayload::ReturnedCallable {
+                    callable,
+                    result: row.get("result_ordinal")?,
+                    target: row.get("target")?,
+                }
+            } else {
+                let callback: String = row.get("callback_location_json")?;
+                let arguments: String = row.get("arguments_json")?;
+                let small = |name: &'static str| -> Result<u16, CatalogRowError> {
+                    let value: u32 = row.get(name)?;
+                    u16::try_from(value).map_err(|error| {
+                        CatalogRowError::conversion(
+                            row.column_index(name).expect("column"),
+                            name,
+                            CatalogValueType::Integer,
+                            Box::new(error),
+                        )
+                    })
+                };
+                CsmiCallableValuesPayload::CallbackInvocation {
+                    callable,
+                    callback: serde_json::from_str(&callback)
+                        .map_err(|error| parse_error("callback_location_json", error))?,
+                    shape: CsmiCallableValuesShape {
+                        parameters: small("callback_parameters")?,
+                        results: small("callback_results")?,
+                    },
+                    arguments: serde_json::from_str(&arguments)
+                        .map_err(|error| parse_error("arguments_json", error))?,
+                    timing: CsmiCallableValuesTiming::DuringCall,
+                    modality: CsmiCallableValuesModality::May,
+                }
+            };
+            Ok(ContractRow::Callable(Box::new(payload)))
+        })? {
+            check_composition_cancellation(self.cancellation.as_ref())?;
+            let shard = self
+                .active
+                .shards
+                .iter()
+                .find(|shard| Arc::ptr_eq(&shard.metadata, &row.shard))
+                .expect("selected contract shard");
+            if shard.decoded.is_none() {
+                let provider = ModelProvider {
+                    pack_id: shard.manifest.pack_id.clone(),
+                    pack_version: shard.manifest.version.clone(),
+                    pack_digest: shard.manifest.semantic_sha256.clone(),
+                };
+                match &*row.record {
+                    ContractRow::Collection(fact) => result
+                        .entry((fact.callable.clone(), provider))
+                        .or_default()
+                        .add_collection_flow(fact),
+                    ContractRow::Refinement(fact) => result
+                        .entry((fact.payload.callable.clone(), provider))
+                        .or_default()
+                        .add_refinement(fact),
+                    ContractRow::Deferred(fact) => result
+                        .entry((fact.factory.clone(), provider))
+                        .or_default()
+                        .add_deferred_yield(fact),
+                    ContractRow::Coverage(coverage) => result
+                        .entry((coverage.callable.clone(), provider))
+                        .or_default()
+                        .add_callable_value_coverage((**coverage).clone()),
+                    ContractRow::Callable(payload) => {
+                        let id = match payload.as_ref() {
+                            CsmiCallableValuesPayload::ReturnedCallable { callable, .. }
+                            | CsmiCallableValuesPayload::CallbackInvocation { callable, .. } => {
+                                callable
+                            }
+                        };
+                        result
+                            .entry((id.clone(), provider))
+                            .or_default()
+                            .add_callable_value((**payload).clone());
+                    }
+                }
+            }
+        }
+        Ok(Some(result))
+    }
+
+    fn contract_unavailable(&self, provider: &ModelProvider) -> bool {
+        self.open.get().is_some()
+            && self.active.shards.iter().any(|shard| {
+                shard.decoded.is_none()
+                    && !self.active.activation_owns(shard)
+                    && shard.manifest.pack_id == provider.pack_id
+                    && shard.manifest.version == provider.pack_version
+                    && shard.manifest.semantic_sha256 == provider.pack_digest
+            })
+    }
+
     fn relation_records_from(
         &self,
         ids: &HashSet<String>,
@@ -1468,6 +1769,7 @@ impl GroupInput for RowCompositionReads<'_> {
 /// chunk.
 pub(in crate::analyzer::semantic_model::overlay) struct GroupProjection<'query> {
     reads: &'query dyn GroupInput,
+    member_publication: super::MemberPublication,
     types_by_id: std::cell::RefCell<HashMap<String, TypeRecords>>,
     types_by_name: std::cell::RefCell<HashMap<String, TypeRecords>>,
     members_by_id: std::cell::RefCell<HashMap<String, MemberRecords>>,
@@ -1479,6 +1781,8 @@ pub(in crate::analyzer::semantic_model::overlay) struct GroupProjection<'query> 
     owner_names: OwnerQualifications,
     group_names: std::cell::RefCell<HashMap<CompositionGroupKey, Vec<String>>>,
     summaries: std::cell::RefCell<HashMap<SummaryQuestion, Vec<Arc<CompiledProcedureSummary>>>>,
+    contract_ids: std::cell::RefCell<HashSet<String>>,
+    contracts: std::cell::RefCell<ContractSignatures>,
     /// Origins whose relation records were read as a set, so a group's
     /// relations answer from here. Every record of a relation ID is kept, as
     /// the family ranking needs all of them; `relation_ids_by_origin` names the
@@ -1508,6 +1812,7 @@ impl<'query> GroupProjection<'query> {
 
         Self {
             reads,
+            member_publication: super::MemberPublication::default(),
             types_by_id: Default::default(),
             types_by_name: Default::default(),
             members_by_id: Default::default(),
@@ -1516,6 +1821,8 @@ impl<'query> GroupProjection<'query> {
             owner_names: Default::default(),
             group_names: Default::default(),
             summaries: Default::default(),
+            contract_ids: Default::default(),
+            contracts: Default::default(),
             relation_origins: Default::default(),
             relation_records: Default::default(),
             relation_ids_by_origin: Default::default(),
@@ -1556,6 +1863,7 @@ impl<'query> GroupProjection<'query> {
         }
         owners.sort_unstable();
         owners.dedup();
+        let contract_candidates = owners.clone();
         owners.retain(|id| !self.types_by_id.borrow().contains_key(id));
         let mut types: HashMap<String, TypeRecords> =
             owners.iter().map(|id| (id.clone(), Vec::new())).collect();
@@ -1570,6 +1878,31 @@ impl<'query> GroupProjection<'query> {
         }
         self.members_by_id.borrow_mut().extend(members);
         self.types_by_id.borrow_mut().extend(types);
+        let mut contract_ids = contract_candidates
+            .iter()
+            .filter(|id| !self.contract_ids.borrow().contains(*id))
+            .filter(|id| {
+                self.types_by_id
+                    .borrow()
+                    .get(*id)
+                    .is_some_and(|rows| super::multiple_record_providers(rows))
+                    || self
+                        .members_by_id
+                        .borrow()
+                        .get(*id)
+                        .is_some_and(|rows| super::multiple_record_providers(rows))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        contract_ids.sort_unstable();
+        contract_ids.dedup();
+        for chunk in contract_ids.chunks(256) {
+            self.poll()?;
+            if let Some(contracts) = self.reads.contract_signatures(chunk)? {
+                self.contracts.borrow_mut().extend(contracts);
+                self.contract_ids.borrow_mut().extend(chunk.iter().cloned());
+            }
+        }
         Ok(())
     }
 
@@ -1813,11 +2146,26 @@ impl<'query> GroupProjection<'query> {
                 })
             })
             .collect::<Vec<_>>();
-        let matched = with_artifact_declarations(
-            resolve_records(FamilyRows::complete(records.clone())),
-            records.into_iter(),
-        );
-        let name = qualified_owner_name(&matched).map(str::to_owned);
+        let name = if self.reads.provider_selection().is_none()
+            && super::row_same_id_owner_group_joins(self, id, &records)?
+        {
+            // A proved join publishes each defining provider independently in
+            // the decoded path. Qualification must use that same decision.
+            let families = super::provider_declaration_families(records);
+            let mut names = families
+                .iter()
+                .map(|(_, matched)| qualified_owner_name(matched));
+            let first = names.next().flatten();
+            first
+                .filter(|name| names.all(|other| other == Some(*name)))
+                .map(str::to_owned)
+        } else {
+            let matched = with_artifact_declarations(
+                resolve_records(FamilyRows::complete(records.clone())),
+                records.into_iter(),
+            );
+            qualified_owner_name(&matched).map(str::to_owned)
+        };
         self.owner_names
             .borrow_mut()
             .insert((realm.map(str::to_owned), id.to_owned()), name.clone());
@@ -1839,6 +2187,33 @@ impl<'query> GroupProjection<'query> {
 }
 
 impl CompositionReads for GroupProjection<'_> {
+    fn declaration_contracts(
+        &self,
+        id: &str,
+        provider: &ModelProvider,
+    ) -> ReadResult<Option<super::DeclarationContractSignature>> {
+        if self.contract_ids.borrow().contains(id) {
+            if self.reads.contract_unavailable(provider) {
+                return Ok(None);
+            }
+            return Ok(Some(
+                self.contracts
+                    .borrow()
+                    .get(&(id.to_owned(), provider.clone()))
+                    .cloned()
+                    .unwrap_or_default(),
+            ));
+        }
+        // Decoded shards carry their contracts; a row-only shard has no
+        // decoded payload here and returns None, so composition refuses the
+        // join rather than dropping a contract it cannot see.
+        self.reads
+            .active()
+            .declaration_contract_signature(id, provider, &mut || {
+                super::check_composition_cancellation(self.reads.cancellation())
+            })
+    }
+
     fn all_type_records_with_id(&self, id: &str) -> ReadResult<TypeRecords> {
         if let Some(records) = self.types_by_id.borrow().get(id) {
             return Ok(records.clone());
@@ -1879,6 +2254,7 @@ impl CompositionReads for GroupProjection<'_> {
             key.member.to_owned(),
             key.has_receiver,
             key.parameter_count,
+            key.ruby_is_static,
         );
         if let Some(records) = self.summaries.borrow().get(&question) {
             return Ok(records.clone());
@@ -1900,7 +2276,20 @@ impl GroupProjection<'_> {
         // or equal-value deduplication. Actual facets already have their owner
         // scope: extracted facets keep curated contribution ranking; authored
         // facets see only their own defining provider.
-        if self.reads.provider_selection().is_none() || self.reads.defining_owner().is_some() {
+        let multi_provider = records.first().is_some_and(|first| {
+            records.iter().any(|other| {
+                other.shard.manifest.pack_id != first.shard.manifest.pack_id
+                    || other.shard.manifest.version != first.shard.manifest.version
+                    || other.shard.manifest.semantic_sha256 != first.shard.manifest.semantic_sha256
+            })
+        });
+        let unselected = self.reads.provider_selection().is_none();
+        if self.reads.defining_owner().is_some()
+            || !multi_provider
+            // The unselected extracted-artifact path keeps its existing
+            // #9474 facet and curated-to-artifact composition behavior.
+            || (unselected && records.iter().any(|record| record.shard.extraction().is_some()))
+        {
             return matches_by_family(with_artifact_declarations(
                 resolve_records(FamilyRows::complete(records.clone())),
                 records.into_iter(),
@@ -1941,9 +2330,24 @@ impl GroupProjection<'_> {
         analyzer: &(impl SemanticModelLocations + ?Sized),
         id: &str,
     ) -> ReadResult<Vec<SemanticModelSymbol>> {
+        self.hydrate_ids(&[id.to_owned()])?;
         let records = self.all_type_records_with_id(id)?;
+        let families = if self.reads.provider_selection().is_none() {
+            let families = super::partition_by_realm(records, |records| {
+                if super::multiple_record_providers(&records)
+                    && super::row_same_id_owner_group_joins(self, id, &records)?
+                {
+                    Ok(super::provider_declaration_families(records))
+                } else {
+                    Ok(super::ranked_declaration_families(records))
+                }
+            })?;
+            families.into_iter().map(|(_, matched)| matched).collect()
+        } else {
+            self.declaration_families(records)
+        };
         let mut result = Vec::new();
-        for matched in self.declaration_families(records) {
+        for matched in families {
             self.poll()?;
             let ambiguous = type_declaration_records_conflict(&matched);
             for (index, activated) in matched.records.iter().enumerate() {
@@ -1971,11 +2375,38 @@ impl GroupProjection<'_> {
         analyzer: &(impl SemanticModelLocations + ?Sized),
         id: &str,
     ) -> ReadResult<Vec<SemanticModelSymbol>> {
+        self.hydrate_ids(&[id.to_owned()])?;
         let records = self.all_member_records_with_id(id)?;
+        let families = if self.reads.provider_selection().is_none() {
+            self.member_publication
+                .families(records, |realm, owner| {
+                    let rows = self
+                        .all_type_records_with_id(owner)?
+                        .into_iter()
+                        .filter(|row| {
+                            brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                                &row.shard.manifest.language,
+                            ) == realm
+                        })
+                        .collect::<Vec<_>>();
+                    super::row_same_id_owner_group_joins(self, owner, &rows)
+                })?
+                .into_iter()
+                .map(|(_, matched)| matched)
+                .collect()
+        } else {
+            self.declaration_families(records)
+        };
         let mut result = Vec::new();
-        for matched in self.declaration_families(records) {
+        for matched in families {
             self.poll()?;
-            let ambiguous = declaration_records_conflict(&matched);
+            let ambiguous = match super::adjudicate_same_id_members(&matched.records) {
+                super::SameIdMemberAdjudication::Joined(_) => false,
+                super::SameIdMemberAdjudication::Refused(_) => true,
+                super::SameIdMemberAdjudication::NotApplicable => {
+                    declaration_records_conflict(&matched)
+                }
+            };
             for activated in matched.records {
                 self.poll()?;
                 let owner = self.owner_qualification(
@@ -1995,6 +2426,20 @@ impl GroupProjection<'_> {
             }
         }
         Ok(result)
+    }
+
+    /// The stored (owner and member) symbols with this raw ID. A caller that
+    /// answers many IDs hydrates them first with [`Self::hydrate_ids`], so these
+    /// reads are cache hits, and adds the generated symbols from one index of
+    /// them instead of scanning every generated symbol for each ID.
+    pub(in crate::analyzer::semantic_model::overlay) fn stored_symbols(
+        &self,
+        analyzer: &(impl SemanticModelLocations + ?Sized),
+        id: &str,
+    ) -> ReadResult<Vec<SemanticModelSymbol>> {
+        let mut symbols = self.owner_symbols(analyzer, id)?;
+        symbols.extend(self.member_symbols(analyzer, id)?);
+        Ok(symbols)
     }
 
     pub(in crate::analyzer::semantic_model::overlay) fn symbols_with_id(
@@ -2020,6 +2465,7 @@ impl GroupProjection<'_> {
         analyzer: &(impl SemanticModelLocations + ?Sized),
         key: &CompositionGroupKey,
     ) -> ReadResult<Vec<SemanticModelSymbol>> {
+        self.prepare_group_names(analyzer, std::slice::from_ref(key))?;
         let mut pending = vec![key.identity.clone()];
         let mut visited = HashSet::default();
         let mut owners = Vec::new();
@@ -2033,7 +2479,25 @@ impl GroupProjection<'_> {
             let mut candidates = Vec::new();
             for id in ids {
                 self.poll()?;
-                candidates.extend(self.owner_symbols(analyzer, &id)?);
+                let mut same_id = self.owner_symbols(analyzer, &id)?;
+                if let Some(first) = same_id.first()
+                    && same_id
+                        .iter()
+                        .all(|owner| owner.provenance.extraction.is_none())
+                    && same_id.iter().any(|owner| {
+                        owner.provenance.pack_id != first.provenance.pack_id
+                            || owner.provenance.pack_version != first.provenance.pack_version
+                            || owner.provenance.pack_digest != first.provenance.pack_digest
+                    })
+                {
+                    // The subsequent name filter can hide another provider's
+                    // declaration of this ID. Carry its identity conflict
+                    // before filtering so a disconnected name cannot make
+                    // a non-closed group appear unique. The common single-
+                    // provider path allocates and reads nothing extra.
+                    super::mark_symbol_identity_conflicts_with(&mut same_id);
+                }
+                candidates.extend(same_id);
             }
             candidates.extend(
                 self.reads
@@ -2122,7 +2586,7 @@ impl GroupProjection<'_> {
                         .map(|other| (index, other))
                 })
                 .collect::<Vec<_>>();
-            mark_symbol_identity_conflicts(&mut all);
+            super::mark_symbol_identity_conflicts_with(&mut all);
             for (index, other) in matching {
                 self.poll()?;
                 symbols[index].provenance.ambiguous = all[other].provenance.ambiguous;
@@ -2225,6 +2689,11 @@ impl GroupProjection<'_> {
         ids: &HashSet<String>,
     ) -> ReadResult<Vec<SemanticModelRelation>> {
         let mut relations = Vec::new();
+        let mut owner_ids = ids.iter().cloned().collect::<Vec<_>>();
+        owner_ids.sort_unstable();
+        for chunk in owner_ids.chunks(256) {
+            self.hydrate_ids(chunk)?;
+        }
         for id in ids {
             self.poll()?;
             for owner in self.owner_symbols(analyzer, id)? {

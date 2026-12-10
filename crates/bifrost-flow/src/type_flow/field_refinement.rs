@@ -180,7 +180,7 @@ impl FieldAccesses {
         adapter: &dyn TypeFlowAdapter,
         procedure: &ProcedureHandle,
         class: &ClassIdentity,
-        field_slots: &super::FieldSlotIndex,
+        field_slots: &super::field_slots::FieldSlotIndex,
         budget: &mut SemanticBudget,
         cancellation: &CancellationToken,
     ) -> Result<Self, CorrelationError> {
@@ -600,7 +600,7 @@ pub(super) fn derive(
     procedure: &ProcedureHandle,
     snapshot: Option<&ValueFlowSnapshot>,
     class: &ClassIdentity,
-    field_slots: &super::FieldSlotIndex,
+    field_slots: &super::field_slots::FieldSlotIndex,
     budget: &mut SemanticBudget,
     cancellation: &CancellationToken,
 ) -> Result<Vec<FieldLoadRefinement>, CorrelationError> {
@@ -732,7 +732,7 @@ mod tests {
     };
     use crate::analyzer::{AnalyzerConfig, Language};
     use crate::inline_project::InlineTestProject;
-    use crate::type_flow::FieldSlotIndex;
+    use crate::type_flow::field_slots::FieldSlotIndex;
     use brokk_bifrost_test_macros::hardwon;
 
     const SOURCE: &str = concat!(

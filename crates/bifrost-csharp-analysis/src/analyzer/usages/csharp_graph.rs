@@ -256,11 +256,6 @@ fn scan_csharp_file(
     _language: &tree_sitter::Language,
 ) -> Option<PerFileEdges> {
     let prepared = csharp.prepared_syntax_for_path(token, file)?;
-    let parsed = brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeFile {
-        source: prepared.source().to_owned(),
-        tree: prepared.tree().clone(),
-        line_starts: prepared.line_starts().to_vec(),
-    };
     let declarations =
         brokk_bifrost_analysis::analyzer::usages::inverted_edges::build_file_declarations(
             analyzer, file,
@@ -269,7 +264,7 @@ fn scan_csharp_file(
         brokk_bifrost_analysis::analyzer::usages::inverted_edges::collect_file_edges_with_domain(
             file,
             domain,
-            &parsed,
+            prepared.as_ref(),
             declarations,
             |input| {
                 brokk_bifrost_csharp::graph::inverted::scan_file(graph, csharp, token, file, input)

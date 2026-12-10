@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 static ALLOCATIONS: AtomicI64 = AtomicI64::new(0);
 static REQUESTED: AtomicI64 = AtomicI64::new(0);
 static USABLE: AtomicI64 = AtomicI64::new(0);
+// What the same allocations would occupy under jemalloc's size classes.
+static JEMALLOC: AtomicI64 = AtomicI64::new(0);
+static PEAK_USABLE: AtomicI64 = AtomicI64::new(0);
+static PEAK_JEMALLOC: AtomicI64 = AtomicI64::new(0);
 unsafe extern "C" {
     fn malloc_usable_size(pointer: *const std::ffi::c_void) -> usize;
 }
@@ -16,8 +20,14 @@ unsafe impl GlobalAlloc for CountingSystem {
         if !pointer.is_null() {
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             REQUESTED.fetch_add(layout.size() as i64, Ordering::Relaxed);
-            USABLE.fetch_add(
-                unsafe { malloc_usable_size(pointer.cast()) } as i64,
+            let usable = unsafe { malloc_usable_size(pointer.cast()) } as i64;
+            let jemalloc = super::jemalloc_size_class(layout.size()) as i64;
+            PEAK_USABLE.fetch_max(
+                USABLE.fetch_add(usable, Ordering::Relaxed) + usable,
+                Ordering::Relaxed,
+            );
+            PEAK_JEMALLOC.fetch_max(
+                JEMALLOC.fetch_add(jemalloc, Ordering::Relaxed) + jemalloc,
                 Ordering::Relaxed,
             );
         }
@@ -30,6 +40,10 @@ unsafe impl GlobalAlloc for CountingSystem {
             unsafe { malloc_usable_size(pointer.cast()) } as i64,
             Ordering::Relaxed,
         );
+        JEMALLOC.fetch_sub(
+            super::jemalloc_size_class(layout.size()) as i64,
+            Ordering::Relaxed,
+        );
         unsafe { System.dealloc(pointer, layout) };
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
@@ -37,8 +51,15 @@ unsafe impl GlobalAlloc for CountingSystem {
         let result = unsafe { System.realloc(pointer, layout, size) };
         if !result.is_null() {
             REQUESTED.fetch_add(size as i64 - layout.size() as i64, Ordering::Relaxed);
-            USABLE.fetch_add(
-                unsafe { malloc_usable_size(result.cast()) } as i64 - old_usable as i64,
+            let usable = unsafe { malloc_usable_size(result.cast()) } as i64 - old_usable as i64;
+            let jemalloc = super::jemalloc_size_class(size) as i64
+                - super::jemalloc_size_class(layout.size()) as i64;
+            PEAK_USABLE.fetch_max(
+                USABLE.fetch_add(usable, Ordering::Relaxed) + usable,
+                Ordering::Relaxed,
+            );
+            PEAK_JEMALLOC.fetch_max(
+                JEMALLOC.fetch_add(jemalloc, Ordering::Relaxed) + jemalloc,
                 Ordering::Relaxed,
             );
         }
@@ -53,6 +74,26 @@ pub fn live_requested_bytes() -> i64 {
 }
 pub fn live_usable_bytes() -> i64 {
     USABLE.load(Ordering::Relaxed)
+}
+/// Live bytes the same allocations would occupy under jemalloc size classes.
+pub fn live_jemalloc_bytes() -> i64 {
+    JEMALLOC.load(Ordering::Relaxed)
+}
+
+/// Start a high-water measurement in a single-test diagnostic process.
+pub fn reset_high_water() -> (i64, i64) {
+    let usable = live_usable_bytes();
+    let jemalloc = live_jemalloc_bytes();
+    PEAK_USABLE.store(usable, Ordering::Relaxed);
+    PEAK_JEMALLOC.store(jemalloc, Ordering::Relaxed);
+    (usable, jemalloc)
+}
+
+pub fn high_water_bytes() -> (i64, i64) {
+    (
+        PEAK_USABLE.load(Ordering::Relaxed),
+        PEAK_JEMALLOC.load(Ordering::Relaxed),
+    )
 }
 
 use crate::retention_budget::{RetainedBytes, RetentionBudget};

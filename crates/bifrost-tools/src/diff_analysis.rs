@@ -5,6 +5,10 @@ use brokk_bifrost_core::analyzer::project::{
 
 use brokk_bifrost_analysis::analyzer::correspondence::declarations::DeclarationCorrespondenceBuilder;
 
+use brokk_bifrost_analysis::analyzer::correspondence::declarations::selected_indexed_source;
+
+use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+
 use brokk_bifrost_analysis::analyzer::correspondence::CorrespondenceLimits;
 
 use brokk_bifrost_analysis::analyzer::correspondence::ObjectName;
@@ -32,7 +36,6 @@ use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
 
 use brokk_bifrost_core::analyzer::model::Language;
 
-use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
@@ -79,13 +82,17 @@ use brokk_bifrost_core::analyzer::model::ImportInfo;
 
 use brokk_bifrost_core::analyzer::project::Project;
 
+use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+use brokk_bifrost_core::contained_read::ContainedRoot;
+
 use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
-mod bounded_listing;
+use brokk_bifrost_analysis::revision_input::image::EphemeralOdbDir;
+use brokk_bifrost_analysis::revision_input::image::bounded_listing;
+use brokk_bifrost_analysis::revision_input::image::build_with_revision_projection;
 pub(crate) use brokk_bifrost_analysis::revision_input::image::is_regular_file_mode;
 use brokk_bifrost_analysis::revision_input::image::{
-    ImageCheckout, RevisionImageProject, RevisionObjectDatabase, RevisionTempDir, TreeInventory,
-    build_with_revision_projection, create_private_dirs_cached, export_complete_tree,
-    export_tree_entries, revision_tree_omissions, safe_tree_entry_path, write_private_file,
+    RevisionImageProject, RevisionObjectDatabase, safe_tree_entry_path,
 };
 use brokk_bifrost_analysis::revision_input::{GitRevision, resolve_commit, resolve_git_revision};
 pub use brokk_bifrost_analysis::revision_input::{
@@ -98,7 +105,6 @@ use git2::{
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -744,10 +750,11 @@ pub fn analyze_diff_at_root(
 /// A resolved diff and its Git metadata, shared by tools derived from a diff.
 ///
 /// The repository owner remains attached because immutable comparisons may use
-/// a private bare repository whose lifetime must cover subsequent exports.
+/// a private bare repository whose lifetime must cover the images built from
+/// it.
 pub(crate) struct PreparedDiff {
     retention_budget: brokk_bifrost_core::retention_budget::RetentionBudget,
-    cancellation: CancellationToken,
+    pub(crate) cancellation: CancellationToken,
     repository: DiffRepository,
     /// Mixed immutable/worktree comparisons need the live repository for
     /// worktree metadata, but immutable endpoint materialization must use the
@@ -766,6 +773,32 @@ pub(crate) struct PreparedDiff {
     /// For a working-tree target: its changes against the base tree, when they
     /// describe its listing exactly. `None` keeps the root Unknown omission.
     worktree_overlay: Option<WorktreeOverlay>,
+}
+
+/// Build the same bounded immutable target used by diff analysis, for integration tests.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn bounded_target_project_for_test(
+    root: &Path,
+    base: &str,
+    target: &str,
+) -> Result<Arc<RevisionImageProject>, String> {
+    let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024 * 1024);
+    let prepared = PreparedDiff::at_root(
+        root,
+        DiffEndpointParams {
+            base: Some(base.into()),
+            target: Some(target.into()),
+        },
+        &DiffAnalysisOptions::default(),
+        &CancellationToken::default(),
+        &budget,
+    )?;
+    let (_, _, paths) = symbol_change_paths(&prepared);
+    match prepared.materialize_target(&paths)? {
+        RevisionImage::Snapshot { project, .. } => Ok(project),
+        _ => Err("expected immutable bounded target".into()),
+    }
 }
 
 impl PreparedDiff {
@@ -796,7 +829,7 @@ impl PreparedDiff {
                 self.target.label()
             ));
             self.shared_cache = Some(
-                SharedAnalyzerCache::open_with_budget(root, cancellation, &self.retention_budget)
+                SharedAnalyzerCache::open_shared(root, &self.retention_budget)
                     .map_err(|error| error.to_string())?,
             );
         }
@@ -878,12 +911,12 @@ impl PreparedDiff {
         let repository = self.repository_for(self.target);
         let image = RevisionImage::materialize(
             &repository.repo,
-            repository.checkout_for(self.target),
             self.target,
             Some(paths),
             &repository.alternate_object_dirs,
             self.shared_cache(),
             Some(&self.retention_budget),
+            &self.cancellation,
         )?;
         let (
             RevisionImage::Worktree {
@@ -933,27 +966,32 @@ impl PreparedDiff {
     /// model reads. A question about the rest of the revision -- who calls a
     /// changed symbol, whether any test references it -- has no answer in that
     /// image, because the files that would hold the answer were never
-    /// exported. This pays the whole-revision export and parse to get one. An
-    /// immutable target reads the request's shared content-addressed cache, so
-    /// it parses only the blobs no earlier request already published.
+    /// selected. This pays the whole-revision parse to get one. An immutable
+    /// target reads the request's shared content-addressed cache, so it parses
+    /// only the blobs no earlier request already published.
     pub(crate) fn whole_target_analysis(&self) -> Result<EndpointAnalysis, String> {
         let repository = self.repository_for(self.target);
         let image = RevisionImage::materialize(
             &repository.repo,
-            repository.checkout_for(self.target),
             self.target,
             None,
             &repository.alternate_object_dirs,
             self.shared_cache(),
             Some(&self.retention_budget),
+            &self.cancellation,
         )?;
         let _phase = self
-            .shared_cache()
-            .map(|cache| cache.enter_phase("building the target revision analyzer"));
+            .cancellation
+            .enter_phase("building the target revision analyzer");
         let analyzer = build_revision_analyzer_with_budget(
             &image,
             self.shared_cache(),
             &self.retention_budget,
+            &self.cancellation,
+        )?;
+        crate::result_incomplete::ensure_resolution_allowing_cancellation(
+            analyzer.analyzer(),
+            &self.cancellation,
         )?;
         Ok(EndpointAnalysis {
             analyzer,
@@ -968,8 +1006,8 @@ impl PreparedDiff {
     /// This is deliberately a separate seam from [`Self::materialize`]. The
     /// latter's `None` form means a complete immutable revision and is used by
     /// callers whose answer depends on every file. Blast-radius only needs the
-    /// selected usage ecosystems, so exporting their source files avoids
-    /// inflating unrelated language trees while retaining the manifests and
+    /// selected usage ecosystems, so selecting their source files avoids
+    /// parsing unrelated language trees while retaining the manifests and
     /// build inputs that give those sources their identity.
     pub(crate) fn materialize_file_dependencies(
         &self,
@@ -979,7 +1017,6 @@ impl PreparedDiff {
         let repository = self.repository_for(snapshot);
         RevisionImage::materialize_file_dependencies(
             &repository.repo,
-            repository.checkout_for(snapshot),
             snapshot,
             languages,
             &repository.alternate_object_dirs,
@@ -1019,8 +1056,8 @@ struct SymbolChangesContext {
     incomplete: Vec<crate::result_incomplete::ToolResultIncomplete>,
     base_analyzer: RevisionAnalyzer,
     target_analyzer: RevisionAnalyzer,
-    // Declared after the analyzers so the export directories outlive every
-    // query that reads their files.
+    // Declared after the analyzers so the images outlive every query that
+    // reads their files.
     _base_image: RevisionImage,
     _target_image: RevisionImage,
     after: BTreeMap<SymbolKey, SymbolSnapshot>,
@@ -1125,10 +1162,10 @@ fn describe_listing(
     per_endpoint: impl Fn(&PreparedDiff, Snapshot, [u8; 32]) -> Result<String, String>,
     between_build_and_probe: impl FnOnce(),
 ) -> Result<String, String> {
-    use brokk_bifrost_analysis::analyzer::store::{
+    use brokk_bifrost_core::analyzer::project::ListingUnknown;
+    use brokk_bifrost_store::analyzer::store::{
         bounded_listing_resolver, rust_source_listing_derivation_identity,
     };
-    use brokk_bifrost_core::analyzer::project::ListingUnknown;
     use std::fmt::Write;
     let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024 * 1024);
     let prepared = PreparedDiff::at_root(
@@ -1138,7 +1175,7 @@ fn describe_listing(
             target: target.map(str::to_string),
         },
         &DiffAnalysisOptions::default(),
-        &CancellationToken::default(),
+        &brokk_bifrost_core::cancellation::CancellationToken::default(),
         &budget,
     )?;
     let (_, base_paths, target_paths) = symbol_change_paths(&prepared);
@@ -1167,18 +1204,19 @@ fn describe_listing(
             let repository = prepared.repository_for(snapshot);
             RevisionImage::materialize(
                 &repository.repo,
-                repository.checkout_for(snapshot),
                 snapshot,
                 Some(paths),
                 &repository.alternate_object_dirs,
                 prepared.shared_cache(),
                 Some(&prepared.retention_budget),
+                &prepared.cancellation,
             )?
         };
         let analyzer = build_revision_analyzer_with_budget(
             &image,
             prepared.shared_cache(),
             &prepared.retention_budget,
+            &prepared.cancellation,
         )?;
         let mut text = format!("{label} endpoint:\n");
         let rust = analyzer
@@ -1190,6 +1228,8 @@ fn describe_listing(
                 .workspace()
                 .store()
                 .ok_or("the endpoint analyzer has no store")?;
+            let store =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
             let complete = store
                 .rust_source_listing_complete(rust, identity)
                 .map_err(|error| error.to_string())?;
@@ -1312,17 +1352,18 @@ fn describe_whole_image_omissions(
     let repository = prepared.repository_for(snapshot);
     let whole = RevisionImage::materialize(
         &repository.repo,
-        repository.checkout_for(snapshot),
         snapshot,
         None,
         &repository.alternate_object_dirs,
         prepared.shared_cache(),
         Some(&prepared.retention_budget),
+        &prepared.cancellation,
     )?;
     let (project, _) = whole.project();
-    let (_, omissions) = project
+    let (_, omissions, _) = project
         .all_files_with_omissions()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .into_parts();
     writeln!(text, "  whole-image omissions:").unwrap();
     let mut reasons = omissions
         .iter()
@@ -1341,6 +1382,7 @@ fn describe_whole_image_omissions(
         &whole,
         prepared.shared_cache(),
         &prepared.retention_budget,
+        &prepared.cancellation,
     )?;
     let whole_rust = whole_analyzer
         .analyzer()
@@ -1351,6 +1393,8 @@ fn describe_whole_image_omissions(
             .workspace()
             .store()
             .ok_or("the whole-image analyzer has no store")?;
+        let store =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
         let complete = store
             .rust_source_listing_complete(&rust, identity)
             .map_err(|error| error.to_string())?;
@@ -1393,6 +1437,35 @@ fn symbol_change_paths(prepared: &PreparedDiff) -> (Vec<String>, Vec<String>, Ve
     (changed_paths, base_paths, target_paths)
 }
 
+/// The changed paths each endpoint holds, which root its full-file call graph.
+/// An added file, and the new path of a rename or copy, are absent from the
+/// base; a deleted file, and the old path of a rename, are absent from the
+/// target. Rooting a graph at a path its endpoint lacks contributes no edge but
+/// marks the graph incomplete with an unmatched selector, so every diff that
+/// added or deleted a file reported uncertain call deltas (#17723).
+fn endpoint_graph_paths(file_changes: &[FileChange]) -> (Vec<String>, Vec<String>) {
+    let mut base = BTreeSet::new();
+    let mut target = BTreeSet::new();
+    for change in file_changes {
+        let status = change.status.as_str();
+        if let Some(old_path) = &change.old_path {
+            base.insert(old_path.clone());
+            if status != "renamed" {
+                target.insert(old_path.clone());
+            }
+        }
+        if let Some(path) = &change.path {
+            if !matches!(status, "added" | "renamed" | "copied") {
+                base.insert(path.clone());
+            }
+            if status != "deleted" {
+                target.insert(path.clone());
+            }
+        }
+    }
+    (base.into_iter().collect(), target.into_iter().collect())
+}
+
 fn analyze_prepared_symbol_changes_from_images(
     prepared: &PreparedDiff,
     include_tests: bool,
@@ -1406,23 +1479,25 @@ fn analyze_prepared_symbol_changes_from_images(
     let base_analyzer = {
         let _scope = profiling::scope("diff_symbols.build_base_analyzer");
         let _phase = prepared
-            .shared_cache()
-            .map(|cache| cache.enter_phase("building the base revision analyzer"));
+            .cancellation
+            .enter_phase("building the base revision analyzer");
         build_symbol_revision_analyzer_with_budget(
             &base_image,
             prepared.shared_cache(),
             &prepared.retention_budget,
+            &prepared.cancellation,
         )?
     };
     let target_analyzer = {
         let _scope = profiling::scope("diff_symbols.build_target_analyzer");
         let _phase = prepared
-            .shared_cache()
-            .map(|cache| cache.enter_phase("building the target revision analyzer"));
+            .cancellation
+            .enter_phase("building the target revision analyzer");
         build_symbol_revision_analyzer_with_budget(
             &target_image,
             prepared.shared_cache(),
             &prepared.retention_budget,
+            &prepared.cancellation,
         )?
     };
 
@@ -1571,16 +1646,16 @@ fn pair_symbol_snapshots(
         signature_changes,
     }
 }
-/// One diff endpoint's on-disk image and the analyzer built over it.
+/// One diff endpoint's image and the analyzer built over it.
 ///
-/// Declaration order is drop order: the analyzer releases the export before the
-/// temporary directory holding it is removed.
+/// Declaration order is drop order: the analyzer releases its reads before the
+/// owner of the object database it reads through is removed.
 pub(crate) struct EndpointAnalysis {
     analyzer: RevisionAnalyzer,
     image: RevisionImage,
     /// Keeps the private bare repository backing an immutable image alive when
     /// the endpoint outlives its [`PreparedDiff`].
-    _owner: Option<Arc<RevisionTempDir>>,
+    _owner: Option<Arc<EphemeralOdbDir>>,
 }
 
 impl EndpointAnalysis {
@@ -1592,8 +1667,9 @@ impl EndpointAnalysis {
         self.analyzer.workspace()
     }
 
-    /// Directory the endpoint's files live in: a private export for a committed
-    /// endpoint, the project root itself for the working tree.
+    /// The root the endpoint's files are addressed under: a synthetic spelling
+    /// for a committed endpoint, the project root itself for the working tree.
+    #[cfg(all(test, unix))]
     pub(crate) fn root(&self) -> &Path {
         self.image.root()
     }
@@ -1601,7 +1677,7 @@ impl EndpointAnalysis {
 
 /// [`analyze_prepared_diff`]'s result together with the endpoint analyses that
 /// produced it, so a derived analysis can ask further questions of the very
-/// same two revision images instead of exporting and re-parsing them.
+/// same two revision images instead of re-materializing and re-parsing them.
 pub(crate) struct AnalyzedDiff {
     pub(crate) result: DiffAnalysisResult,
     pub(crate) base: EndpointAnalysis,
@@ -1658,7 +1734,7 @@ pub(crate) fn analyze_prepared_diff_with_target_image(
     } = materialize_prepared_diff_base(prepared)?;
     let target_image = {
         let _scope = profiling::scope("diff_exact.materialize_target_scope");
-        materialize_target_scope_from_whole_image(prepared, whole_target, &target_paths)?
+        select_target_scope_from_whole_image(prepared, whole_target, &target_paths)?
     };
     analyze_prepared_diff_from_images(
         prepared,
@@ -1683,12 +1759,12 @@ fn materialize_prepared_diff_base(prepared: &PreparedDiff) -> Result<PreparedDif
         let _scope = profiling::scope("diff_exact.materialize_base");
         RevisionImage::materialize(
             &base_repository.repo,
-            base_repository.checkout_for(prepared.base),
             prepared.base,
             Some(&base_paths),
             &base_repository.alternate_object_dirs,
             prepared.shared_cache(),
             Some(&prepared.retention_budget),
+            &prepared.cancellation,
         )?
     };
     Ok(PreparedDiffBase {
@@ -1725,7 +1801,7 @@ fn analyze_prepared_diff_from_images(
     } = symbol_changes.into_patch_symbols();
     // Each image is rejoined to the analyzer built over it, and
     // `EndpointAnalysis` declares the analyzer first so the analyzer drops
-    // before the export directory it reads files out of.
+    // before the object database owner it reads through.
     let SymbolChangesContext {
         mut incomplete,
         _base_image: base_image,
@@ -1739,13 +1815,25 @@ fn analyze_prepared_diff_from_images(
     let target = prepared.target;
     let file_changes = &prepared.file_changes;
 
+    crate::result_incomplete::ensure_resolution_allowing_cancellation(
+        base_analyzer.analyzer(),
+        &prepared.cancellation,
+    )?;
+    crate::result_incomplete::ensure_resolution_allowing_cancellation(
+        target_analyzer.analyzer(),
+        &prepared.cancellation,
+    )?;
     let base_scope = AnalyzerQueryScope::new(base_analyzer.analyzer());
     let target_scope = AnalyzerQueryScope::new(target_analyzer.analyzer());
-    let import_changes = import_changes(
-        base_analyzer.analyzer(),
-        target_analyzer.analyzer(),
-        &changed_paths,
-    );
+    let import_changes = if prepared.cancellation.is_cancelled() {
+        Vec::new()
+    } else {
+        import_changes(
+            base_analyzer.analyzer(),
+            target_analyzer.analyzer(),
+            &changed_paths,
+        )
+    };
     // Parsing is serialized by the shared-store build lock. Once both
     // analyzers exist, their independent query work can share the query pool.
     let selected_before = prepared
@@ -1760,6 +1848,7 @@ fn analyze_prepared_diff_from_images(
         .filter(|(path, _)| is_parseable_path(path))
         .map(|(path, lines)| (path.clone(), lines.new.clone()))
         .collect();
+    let (base_graph_paths, target_graph_paths) = endpoint_graph_paths(file_changes);
     let cancellation = &prepared.cancellation;
     let attribution = brokk_bifrost_analysis::analyzer::CarriedContext::current();
     let (mut graph_before, mut graph_after) = rayon::join(
@@ -1778,7 +1867,7 @@ fn analyze_prepared_diff_from_images(
                     UsageGraphParams {
                         include_same_owner: false,
                         include_tests,
-                        paths: Some(changed_paths.clone()),
+                        paths: Some(base_graph_paths),
                         depth: 1,
                     },
                     cancellation.clone(),
@@ -1800,7 +1889,7 @@ fn analyze_prepared_diff_from_images(
                     UsageGraphParams {
                         include_same_owner: false,
                         include_tests,
-                        paths: Some(changed_paths.clone()),
+                        paths: Some(target_graph_paths),
                         depth: 1,
                     },
                     cancellation.clone(),
@@ -1909,44 +1998,35 @@ fn analyze_prepared_diff_from_images(
         base: EndpointAnalysis {
             analyzer: base_analyzer,
             image: base_image,
-            _owner: None,
+            // The endpoint reads its sources from the isolated object
+            // database, so it carries the directory that holds it.
+            _owner: prepared
+                .repository_for(prepared.base)
+                ._temp
+                .as_ref()
+                .map(Arc::clone),
         },
         target: EndpointAnalysis {
             analyzer: target_analyzer,
             image: target_image,
-            _owner: None,
+            _owner: prepared
+                .repository_for(prepared.target)
+                ._temp
+                .as_ref()
+                .map(Arc::clone),
         },
     })
 }
 
 struct DiffRepository {
     repo: Repository,
-    /// The live working tree, or `None` when the repository has none. Its
-    /// initialized submodules are workspace source (#3772). The isolated bare
-    /// repository of an immutable comparison has no working tree of its own,
-    /// so a revision image learns which gitlinks are initialized from here.
-    checkout: Option<PathBuf>,
     /// Object directories explicitly trusted by the host for this request.
     /// libgit2 attaches them in memory; Git subprocesses receive the identical
     /// closed set through `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
     alternate_object_dirs: Vec<PathBuf>,
     // Must outlive `repo`: it owns the private bare repository backing an
     // immutable comparison.
-    _temp: Option<Arc<RevisionTempDir>>,
-}
-
-impl DiffRepository {
-    /// Where an image of `snapshot` sits in the live working tree. A commit's
-    /// tree is the repository root. A tree endpoint (`HEAD:packages/app`, a raw
-    /// tree id) records no place, so whether its gitlinks are initialized is
-    /// unknown.
-    fn checkout_for(&self, snapshot: Snapshot) -> ImageCheckout<'_> {
-        match (&self.checkout, snapshot) {
-            (None, _) => ImageCheckout::NoWorkingTree,
-            (Some(_), Snapshot::Tree(_)) => ImageCheckout::Unplaced,
-            (Some(root), Snapshot::Commit(_) | Snapshot::Worktree) => ImageCheckout::At(root),
-        }
-    }
+    _temp: Option<Arc<EphemeralOdbDir>>,
 }
 
 fn open_repository(
@@ -1958,7 +2038,7 @@ fn open_repository(
         let discovered = Repository::open(root)
             .map_err(|err| format!("not a git repository at project root: {err}"))?;
         let source_objects = discovered.commondir().join("objects");
-        let temp = Arc::new(RevisionTempDir::new("immutable-odb")?);
+        let temp = Arc::new(EphemeralOdbDir::new("immutable-odb")?);
         let repo = Repository::init_bare(temp.path()).map_err(|err| {
             format!(
                 "unable to create isolated immutable diff repository {}: {err}",
@@ -1970,7 +2050,6 @@ fn open_repository(
         let repo = attach_snapshot_alternate(repo, options, &mut alternate_object_dirs)?;
         return Ok(DiffRepository {
             repo,
-            checkout: discovered.workdir().map(Path::to_path_buf),
             alternate_object_dirs,
             _temp: Some(temp),
         });
@@ -1981,7 +2060,6 @@ fn open_repository(
     let mut alternate_object_dirs = Vec::new();
     attach_snapshot_alternate(repo, options, &mut alternate_object_dirs).map(|repo| {
         DiffRepository {
-            checkout: repo.workdir().map(Path::to_path_buf),
             repo,
             alternate_object_dirs,
             _temp: None,
@@ -2177,40 +2255,35 @@ fn snapshot_tree(repo: &Repository, snapshot: Snapshot) -> Result<git2::Tree<'_>
 
 /// An analyzable image of one diff endpoint.
 ///
-/// An immutable endpoint -- a commit or a bare tree -- is materialized under a
-/// private temp directory from its resolved tree; the working-tree endpoint is
-/// analyzed in place from the real project root.
+/// An immutable endpoint -- a commit or a bare tree -- is analyzed through a
+/// [`RevisionImageProject`] over its resolved tree: every byte is served from
+/// the repository's object database under a synthetic root that names no
+/// directory. Nothing is copied to disk and no placeholder inode is created.
+/// The working-tree endpoint is analyzed in place from the real project root.
 ///
 /// What a snapshot names depends on which materializer built it. The two
 /// path-restricted ones (`materialize`, `materialize_symbols`) name the diff's
-/// own changed paths plus what `export_snapshot_files` adds for name resolution
-/// and newly-referenced packages, and write every byte of them.
+/// own changed paths plus what `select_snapshot_files` adds for name
+/// resolution and newly-referenced packages.
 /// A symbol-only worktree image names only its selected paths and ambient
 /// identity manifests; it deliberately has no view stamp or live delegate
 /// because symbol pairing never resolves dependencies.
 /// `materialize_file_dependencies` names the whole selected ecosystem, because
-/// a file graph that omits a file reads its absence as absence, but writes only
-/// the analyzers' configuration inputs: every other named path is created empty
-/// so module resolution's filesystem probes still find it, and its bytes are
-/// served on demand from `objects`. Either way the image names every file it
-/// claims to analyze, with the blob id that identifies it.
+/// a file graph that omits a file reads its absence as absence.
+/// Either way the image names every file it claims to analyze, with the blob
+/// id that identifies it.
 pub(crate) enum RevisionImage {
     Snapshot {
-        identity: brokk_bifrost_core::analyzer::project::ImmutableTreeIdentity,
-        temp: RevisionTempDir,
+        /// The tree-backed project every read goes through. Its synthetic root
+        /// names no directory.
+        project: Arc<RevisionImageProject>,
+        /// The regular files the project admits, in path order.
         files: Vec<PathBuf>,
+        /// Everything the project's listing left out, exactly as its
+        /// `all_files_with_omissions` reports it.
         omissions: Arc<Vec<WorkspaceFileOmission>>,
-        /// The blob ids the image's tree walk already resolved for `files`.
-        /// A tree entry carries its blob id, so this inventory costs nothing to
-        /// collect and saves the analyzer a read-and-hash of every exported
-        /// byte: the export directory holds no Git repository, so nothing there
-        /// can tell the analyzer what these files are.
-        blobs: Arc<RevisionBlobIdentities>,
-        /// Blob ids for files represented only by empty placeholders. Files
-        /// materialized with their real bytes are read from disk instead of
-        /// reopening an external alternate ODB, which loses them on Windows.
-        object_blobs: Arc<RevisionBlobIdentities>,
-        /// Serves the bytes of any named file the export did not write.
+        /// The object database the project reads through, shared with a scoped
+        /// image cut from this whole one.
         objects: Arc<RevisionObjectDatabase>,
     },
     Worktree {
@@ -2268,29 +2341,20 @@ pub fn worktree_revision_project_for_test(root: &Path) -> Result<Arc<dyn Project
     let repo = Repository::discover(root).map_err(|error| error.to_string())?;
     let image = RevisionImage::materialize(
         &repo,
-        ImageCheckout::of_root(&repo),
         Snapshot::Worktree,
         None,
         &[],
         None,
         None,
+        &brokk_bifrost_core::cancellation::CancellationToken::default(),
     )?;
     Ok(image.project().0)
-}
-
-/// What a snapshot image knows about the revision tree it was cut from.
-enum ImageListing<'a> {
-    /// The image enumerated the whole tree, so every omission is an exact row.
-    Whole(TreeInventory<'a>),
-    /// The image holds some files of the tree. Walking the whole tree for exact
-    /// rows would make a bounded request scale with the repository, so it
-    /// records the tree and what it materialized (`bounded_tree_omissions`).
-    Bounded { tree: Oid },
 }
 
 /// The listing omission of an image that cannot say what it left out.
 fn root_unknown_omissions() -> Vec<WorkspaceFileOmission> {
     vec![WorkspaceFileOmission {
+        link_target: None,
         path: PathBuf::new(),
         reason: WorkspaceFileOmissionReason::Unknown,
         bounded: None,
@@ -2413,6 +2477,7 @@ fn bounded_tree_omissions(
     };
     match bounded_listing::GitTreeResolver::open(Arc::clone(objects), sets) {
         Ok(resolver) => vec![WorkspaceFileOmission {
+            link_target: None,
             path: PathBuf::new(),
             reason: WorkspaceFileOmissionReason::BoundedTree,
             bounded: Some(Arc::new(record.with_resolver(Arc::new(resolver)))),
@@ -2428,121 +2493,109 @@ fn worktree_root(repo: &Repository) -> Result<PathBuf, String> {
 }
 
 impl RevisionImage {
-    /// Assemble a snapshot image from one materialization's `(path, blob id)`
-    /// inventory.
+    /// Wrap one constructed revision project as an image.
     ///
-    /// The inventory names every analyzer-visible file of the revision whether
-    /// or not its bytes were written to `temp`; the object database serves the
-    /// rest.
-    fn snapshot(
-        tree: &git2::Tree<'_>,
-        temp: RevisionTempDir,
-        written: Vec<(PathBuf, Oid)>,
-        named_only: Vec<(PathBuf, Oid)>,
-        repo: &Repository,
-        alternate_object_dirs: &[PathBuf],
-        listing: ImageListing<'_>,
+    /// The file list and omissions are read back from the project, so the
+    /// image and the project an analyzer reads through can never disagree
+    /// about membership.
+    fn snapshot_from_project(
+        project: RevisionImageProject,
+        objects: Arc<RevisionObjectDatabase>,
     ) -> Result<Self, String> {
-        let files: Vec<PathBuf> = written
-            .iter()
-            .chain(named_only.iter())
-            .map(|(path, _)| path.clone())
-            .collect();
-        let objects = Arc::new(RevisionObjectDatabase::new(repo, alternate_object_dirs));
-        // A successful export already read every materialized blob. Named-only
-        // blobs are checked by the analyzer's normal source-read/refusal path.
-        // A whole-revision or file-dependency image already enumerated its tree,
-        // so walking it again for the entries it could not represent, or left
-        // out, costs no more than the export did.
-        let omissions = match listing {
-            ImageListing::Whole(inventory) => revision_tree_omissions(repo, inventory, &files)?,
-            ImageListing::Bounded { tree } => {
-                bounded_tree_omissions(tree, &files, &WorktreeOverlay::default(), &objects)
-            }
-        };
-        if let Some((_, oid)) = named_only.first() {
-            objects.probe(*oid)?;
-        }
-        let object_blobs = Arc::new(RevisionBlobIdentities::new(Vec::new(), named_only.clone()));
+        let project = Arc::new(project);
+        let files = project.visible_files();
+        let (_, omissions, _) = project
+            .all_files_with_omissions()
+            .map_err(|error| format!("unable to list immutable revision image: {error}"))?
+            .into_parts();
         Ok(Self::Snapshot {
-            identity: brokk_bifrost_core::analyzer::project::ImmutableTreeIdentity::from_tree(
-                tree,
-                &files.iter().cloned().collect(),
-                &omissions,
-            ),
-            temp,
+            project,
             files,
-            omissions: Arc::new(omissions),
-            blobs: Arc::new(RevisionBlobIdentities::new(written, named_only)),
-            object_blobs,
+            omissions,
             objects,
         })
     }
 
-    /// `paths: None` exports every file in the snapshot.
-    /// `paths: Some(_)` restricts the export to
-    /// those paths plus what's described above.
+    /// `paths: None` admits every file in the snapshot.
+    /// `paths: Some(_)` restricts the image to those paths plus what
+    /// [`select_snapshot_files_from_tree`] adds for name resolution.
+    ///
+    /// No revision source is written to disk: the image's [`Project`] serves
+    /// every byte from the repository's object database.
     ///
     /// `cache` reaches only the path-restricted branch, whose import expansion
     /// analyzes the changed files to find the packages they now reference. The
     /// complete-tree branch has no expansion step to route: it already holds
     /// every file of the revision.
-    ///
-    /// `checkout` places the image root in the live working tree. Only the
-    /// complete-tree branch reads it: it reports an initialized gitlink, or
-    /// any gitlink of an unplaced image, as an Unknown omission and omits
-    /// nothing for an uninitialized one.
     fn materialize(
         repo: &Repository,
-        checkout: ImageCheckout<'_>,
         snapshot: Snapshot,
         paths: Option<&[String]>,
         alternate_object_dirs: &[PathBuf],
         cache: Option<&SharedAnalyzerCache>,
         budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
+        cancellation: &CancellationToken,
     ) -> Result<Self, String> {
         match snapshot {
-            Snapshot::Commit(oid) | Snapshot::Tree(oid) => {
-                let temp = RevisionTempDir::new(&oid.to_string())?;
+            Snapshot::Commit(_) | Snapshot::Tree(_) => {
+                let tree = snapshot_tree(repo, snapshot)?;
+                let tree_oid = tree.id().into();
+                let objects = Arc::new(RevisionObjectDatabase::new(repo, alternate_object_dirs));
                 match paths {
                     Some(paths) => {
-                        let tree = snapshot_tree(repo, snapshot)?;
-                        let exported = export_snapshot_files_from_tree(
+                        let root =
+                            RevisionImageProject::synthetic_revision_root("diff-target", tree_oid);
+                        let host_external = revision_host_external(repo);
+                        let selected = select_snapshot_files_from_tree(
                             repo,
                             &tree,
-                            temp.path(),
                             paths,
+                            &root,
                             cache,
                             budget,
-                            |rel, oid| export_snapshot_blob(repo, temp.path(), rel, oid),
+                            &objects,
+                            cancellation,
                         )?;
-                        Self::snapshot(
-                            &tree,
-                            temp,
-                            exported,
-                            Vec::new(),
-                            repo,
-                            alternate_object_dirs,
-                            ImageListing::Bounded {
-                                tree: snapshot_tree(repo, snapshot)?.id(),
-                            },
+                        let selected_paths = selected
+                            .iter()
+                            .map(|(path, _)| path.clone())
+                            .collect::<Vec<_>>();
+                        let omissions = bounded_tree_omissions(
+                            tree.id(),
+                            &selected_paths,
+                            &WorktreeOverlay::default(),
+                            &objects,
+                        );
+                        let project = RevisionImageProject::from_bounded_tree(
+                            Arc::clone(&objects),
+                            tree_oid,
+                            root,
+                            selected,
+                            omissions,
+                            host_external,
+                            None,
                         )
+                        .map_err(|error| {
+                            format!("unable to build path-restricted revision image: {error}")
+                        })?;
+                        Self::snapshot_from_project(project, objects)
                     }
                     None => {
-                        let tree = snapshot_tree(repo, snapshot)?;
-                        let exported = export_complete_tree(repo, &tree, temp.path())?;
-                        Self::snapshot(
-                            &tree,
-                            temp,
-                            exported,
-                            Vec::new(),
-                            repo,
-                            alternate_object_dirs,
-                            ImageListing::Whole(TreeInventory {
-                                tree: &tree,
-                                checkout,
-                            }),
+                        let root =
+                            RevisionImageProject::synthetic_revision_root("diff-whole", tree_oid);
+                        let host_external = revision_host_external(repo);
+                        let project = RevisionImageProject::from_revision_tree(
+                            Arc::clone(&objects),
+                            tree_oid,
+                            root,
+                            None,
+                            host_external,
+                            None,
                         )
+                        .map_err(|error| {
+                            format!("unable to inventory immutable revision tree: {error}")
+                        })?;
+                        Self::snapshot_from_project(project, objects)
                     }
                 }
             }
@@ -2559,7 +2612,7 @@ impl RevisionImage {
                 let files = match paths {
                     Some(paths) => worktree_files(
                         repo,
-                        &root,
+                        &live_delegate,
                         paths,
                         budget.expect("worktree materialization requires owner budget"),
                     )?,
@@ -2603,26 +2656,46 @@ impl RevisionImage {
         alternate_object_dirs: &[PathBuf],
     ) -> Result<Self, String> {
         match snapshot {
-            Snapshot::Commit(oid) | Snapshot::Tree(oid) => {
-                let temp = RevisionTempDir::new(&oid.to_string())?;
+            Snapshot::Commit(_) | Snapshot::Tree(_) => {
                 let tree = snapshot_tree(repo, snapshot)?;
-                let exported =
-                    export_snapshot_symbol_files_from_tree(repo, &tree, temp.path(), paths)?;
-                Self::snapshot(
-                    &tree,
-                    temp,
-                    exported,
-                    Vec::new(),
-                    repo,
-                    alternate_object_dirs,
-                    ImageListing::Bounded {
-                        tree: snapshot_tree(repo, snapshot)?.id(),
-                    },
+                let tree_oid = tree.id().into();
+                let objects = Arc::new(RevisionObjectDatabase::new(repo, alternate_object_dirs));
+                let selected = select_snapshot_symbol_files_from_tree(repo, &tree, paths)?;
+                let selected_paths = selected
+                    .iter()
+                    .map(|(path, _)| path.clone())
+                    .collect::<Vec<_>>();
+                let omissions = bounded_tree_omissions(
+                    tree.id(),
+                    &selected_paths,
+                    &WorktreeOverlay::default(),
+                    &objects,
+                );
+                let root = RevisionImageProject::synthetic_revision_root("diff-symbols", tree_oid);
+                let host_external = revision_host_external(repo);
+                let project = RevisionImageProject::from_bounded_tree(
+                    Arc::clone(&objects),
+                    tree_oid,
+                    root,
+                    selected,
+                    omissions,
+                    host_external,
+                    None,
                 )
+                .map_err(|error| format!("unable to build symbol revision image: {error}"))?;
+                Self::snapshot_from_project(project, objects)
             }
             Snapshot::Worktree => {
                 let root = worktree_root(repo)?;
-                let files = worktree_symbol_files(&root, paths)?;
+                // Only point probes are needed, and a whole-workspace
+                // `FilesystemProject` compiles every ignore file at
+                // construction. A symbol-only image must not inspect unrelated
+                // subtrees, so probe only the changed paths and candidate
+                // manifest names through a contained root.
+                let held = ContainedRoot::open(&root).map_err(|error| {
+                    format!("unable to open working tree {}: {error}", root.display())
+                })?;
+                let files = worktree_symbol_files_in_root(&held, paths)?;
                 Ok(Self::SymbolOnlyWorktree { root, files })
             }
         }
@@ -2636,37 +2709,36 @@ impl RevisionImage {
     /// `materialize` remains the complete-tree operation for `paths: None`;
     /// keeping this operation separate prevents a caller from accidentally
     /// changing that long-standing whole-revision contract.
-    /// `checkout` is as for [`Self::materialize`].
     fn materialize_file_dependencies(
         repo: &Repository,
-        checkout: ImageCheckout<'_>,
         snapshot: Snapshot,
         languages: &BTreeSet<Language>,
         alternate_object_dirs: &[PathBuf],
     ) -> Result<Self, String> {
         match snapshot {
-            Snapshot::Commit(oid) | Snapshot::Tree(oid) => {
-                let temp = RevisionTempDir::new(&oid.to_string())?;
+            Snapshot::Commit(_) | Snapshot::Tree(_) => {
                 let tree = snapshot_tree(repo, snapshot)?;
-                let exported = export_file_dependency_tree(
-                    repo,
-                    &tree,
-                    temp.path(),
-                    languages,
-                    alternate_object_dirs,
-                )?;
-                Self::snapshot(
-                    &tree,
-                    temp,
-                    exported.configuration_inputs,
-                    exported.sources,
-                    repo,
-                    alternate_object_dirs,
-                    ImageListing::Whole(TreeInventory {
-                        tree: &tree,
-                        checkout,
-                    }),
+                let tree_oid = tree.id().into();
+                let objects = Arc::new(RevisionObjectDatabase::new(repo, alternate_object_dirs));
+                let filter = |path: &Path| file_dependency_tree_path(path, languages);
+                let path_filter: &dyn Fn(&Path) -> bool = &filter;
+                let root = RevisionImageProject::synthetic_revision_root(
+                    "diff-file-dependencies",
+                    tree_oid,
+                );
+                let host_external = revision_host_external(repo);
+                let project = RevisionImageProject::from_revision_tree(
+                    Arc::clone(&objects),
+                    tree_oid,
+                    root,
+                    Some(path_filter),
+                    host_external,
+                    None,
                 )
+                .map_err(|error| {
+                    format!("unable to inventory file-dependency revision tree: {error}")
+                })?;
+                Self::snapshot_from_project(project, objects)
             }
             Snapshot::Worktree => {
                 let root = worktree_root(repo)?;
@@ -2705,7 +2777,7 @@ impl RevisionImage {
 
     pub(crate) fn root(&self) -> &Path {
         match self {
-            Self::Snapshot { temp, .. } => temp.path(),
+            Self::Snapshot { project, .. } => project.root(),
             Self::Worktree { root, .. } | Self::SymbolOnlyWorktree { root, .. } => root,
         }
     }
@@ -2742,155 +2814,180 @@ impl RevisionImage {
     /// both answers for it and sees the uncommitted edits this image must
     /// respect, and its bytes are the files on disk.
     fn project(&self) -> (Arc<dyn Project>, Option<Arc<RevisionBlobIdentities>>) {
-        // Worktree bytes are read from disk, unlike an immutable revision's
-        // listed snapshot. Always allocate a fresh view id, even when the host
-        // has a watched or manually updated workspace. No certification of
-        // these mutable bytes may be reused by a subsequent materialization.
-        let files = FileSetProject::new(self.root().to_path_buf(), self.files().iter().cloned());
         match self {
-            Self::Snapshot {
-                identity,
-                blobs,
-                object_blobs,
-                objects,
-                omissions,
-                ..
-            } => (
-                Arc::new(RevisionImageProject::new(
-                    identity,
-                    files,
-                    Arc::clone(omissions),
-                    Arc::clone(objects),
-                    Arc::clone(blobs),
-                    Arc::clone(object_blobs),
-                )),
-                Some(Arc::clone(blobs)),
-            ),
+            Self::Snapshot { project, .. } => {
+                let blobs = project.blob_identities();
+                let project = Arc::clone(project);
+                (project, Some(blobs))
+            }
+            // Worktree bytes are read from disk, unlike an immutable
+            // revision's listed snapshot. Always allocate a fresh view id,
+            // even when the host has a watched or manually updated workspace.
+            // No certification of these mutable bytes may be reused by a
+            // subsequent materialization.
             Self::Worktree {
                 omissions,
                 live_delegate,
                 live_inventory,
                 ..
-            } => (
-                Arc::new(
-                    files
-                        .with_omissions(Arc::clone(omissions))
-                        .with_live_delegate(Arc::clone(live_delegate), Arc::clone(live_inventory)),
-                ),
+            } => {
+                let files =
+                    FileSetProject::new(self.root().to_path_buf(), self.files().iter().cloned());
+                (
+                    Arc::new(
+                        files
+                            .with_omissions(Arc::clone(omissions))
+                            .with_live_delegate(
+                                Arc::clone(live_delegate),
+                                Arc::clone(live_inventory),
+                            ),
+                    ),
+                    None,
+                )
+            }
+            Self::SymbolOnlyWorktree { .. } => (
+                Arc::new(FileSetProject::new(
+                    self.root().to_path_buf(),
+                    self.files().iter().cloned(),
+                )),
                 None,
             ),
-            Self::SymbolOnlyWorktree { .. } => (Arc::new(files), None),
         }
     }
 
-    /// The scoped target image of `tree`, built from the whole target image
-    /// `whole` by hardlinking `linked`. It holds some files of the tree, so it
-    /// records a bounded-tree omission, not the exact rows of `whole`.
-    fn hardlink_subset(
+    /// A scoped target image of `tree`, cut from the whole target image
+    /// `whole`. It holds some files of the tree, so it records a bounded-tree
+    /// omission, not the exact rows of `whole`.
+    fn bounded_subset_from_whole(
         whole: &Self,
         tree: &git2::Tree<'_>,
-        temp: RevisionTempDir,
-        linked: Vec<(PathBuf, Oid)>,
-    ) -> Self {
-        let Self::Snapshot { objects, .. } = whole else {
+        root: PathBuf,
+        selected: Vec<(PathBuf, Oid)>,
+    ) -> Result<Self, String> {
+        let Self::Snapshot {
+            project, objects, ..
+        } = whole
+        else {
             unreachable!("a scoped target image requires an immutable whole image");
         };
-        let files: Vec<PathBuf> = linked.iter().map(|(path, _)| path.clone()).collect();
-        let omissions =
-            bounded_tree_omissions(tree.id(), &files, &WorktreeOverlay::default(), objects);
-        Self::Snapshot {
-            identity: brokk_bifrost_core::analyzer::project::ImmutableTreeIdentity::from_tree(
-                tree,
-                &files.iter().cloned().collect(),
-                &omissions,
-            ),
-            temp,
-            files,
-            omissions: Arc::new(omissions),
-            blobs: Arc::new(RevisionBlobIdentities::new(linked, Vec::new())),
-            object_blobs: Arc::new(RevisionBlobIdentities::new(Vec::new(), Vec::new())),
-            objects: Arc::clone(objects),
-        }
+        let selected_paths = selected
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        let omissions = bounded_tree_omissions(
+            tree.id(),
+            &selected_paths,
+            &WorktreeOverlay::default(),
+            objects,
+        );
+        let host_external = project.host_external_context().cloned().unwrap_or_default();
+        let scoped = RevisionImageProject::from_bounded_tree(
+            Arc::clone(objects),
+            tree.id().into(),
+            root,
+            selected,
+            omissions,
+            host_external,
+            None,
+        )
+        .map_err(|error| format!("unable to build scoped target image: {error}"))?;
+        Self::snapshot_from_project(scoped, Arc::clone(objects))
     }
 }
 
-fn materialize_target_scope_from_whole_image(
+/// The host context of an immutable image built from `repo`.
+///
+/// `host_root` enables host-side toolchain/dependency discovery (such as Go
+/// `go list`) without passing `<checkout>/.git` (whose `.git` segment trips
+/// analyzer-owned path guards). The host workspace fallback is tree-only: every
+/// `.bifrost/*` document and `.bifrost/semantic-models` is answered by the
+/// committed tree alone, so untracked documents in the live checkout never leak
+/// into an immutable revision and no synthetic image root is ever probed on the
+/// host filesystem.
+fn revision_host_external(repo: &Repository) -> HostExternalContext {
+    HostExternalContext::for_committed_revision(Some(
+        repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf(),
+    ))
+}
+
+fn select_target_scope_from_whole_image(
     prepared: &PreparedDiff,
     whole_target: &EndpointAnalysis,
     target_paths: &[String],
 ) -> Result<RevisionImage, String> {
     let target_repository = prepared.repository_for(prepared.target);
     let tree = snapshot_tree(&target_repository.repo, prepared.target)?;
-    let temp = RevisionTempDir::new("target-scope")?;
-    let root = temp.path().to_path_buf();
-    let whole_root = whole_target.root().to_path_buf();
-    let whole_blobs = match &whole_target.image {
-        RevisionImage::Snapshot { blobs, .. } => Arc::clone(blobs),
-        RevisionImage::Worktree { .. } | RevisionImage::SymbolOnlyWorktree { .. } => {
-            unreachable!("a scoped target image requires an immutable whole image")
-        }
+    let RevisionImage::Snapshot {
+        project: whole_project,
+        objects,
+        ..
+    } = &whole_target.image
+    else {
+        unreachable!("a scoped target image requires an immutable whole image")
     };
-    let linked = export_snapshot_files_from_tree(
+    let whole_blobs = whole_project.blob_identities();
+    let root = RevisionImageProject::synthetic_revision_root("diff-target-scope", tree.id().into());
+    let selected = select_snapshot_files_from_tree(
         &target_repository.repo,
         &tree,
-        &root,
         target_paths,
+        &root,
         prepared.shared_cache(),
         Some(&prepared.retention_budget),
-        |rel, oid| {
-            let source = whole_root.join(rel);
-            let metadata = fs::symlink_metadata(&source).unwrap_or_else(|error| {
-                panic!(
-                    "whole target image is missing exported file {}: {error}",
-                    rel.display()
-                )
-            });
-            assert!(
-                metadata.file_type().is_file(),
-                "whole target image exported a non-file path {}",
-                rel.display()
-            );
-            let whole_file = ProjectFile::new(whole_root.clone(), rel.to_path_buf());
-            assert_eq!(
-                whole_blobs.oid_for(&whole_file),
-                Some(oid),
-                "whole target image file {} does not match requested target blob",
-                rel.display()
-            );
-            fs::hard_link(&source, root.join(rel)).map_err(|error| {
-                format!(
-                    "unable to hardlink whole target file {} into scoped image: {error}",
-                    rel.display()
-                )
-            })
-        },
+        objects,
+        &prepared.cancellation,
     )?;
-    Ok(RevisionImage::hardlink_subset(
-        &whole_target.image,
-        &tree,
-        temp,
-        linked,
-    ))
+    // The scoped image must name the same blobs the whole image serves for the
+    // same paths: a scoped answer that disagreed with the whole one would mean
+    // the selection read a different object database.
+    let whole_root = whole_project.root().to_path_buf();
+    for (rel, oid) in &selected {
+        let whole_file = ProjectFile::new(whole_root.clone(), rel.clone());
+        // An analyzer-owned coordinate the whole image never admits has no
+        // blob identity to compare; every path it does serve must agree.
+        if let Some(whole_oid) = whole_blobs.oid_for(&whole_file) {
+            assert_eq!(
+                whole_oid,
+                *oid,
+                "whole target image file {} does not match the selected target blob",
+                rel.display()
+            );
+        }
+    }
+    RevisionImage::bounded_subset_from_whole(&whole_target.image, &tree, root, selected)
 }
 
-/// Every regular file anywhere under `dir`, recursively, as paths relative to
-/// `root`. Filesystem analog of [`tree_dir_file_paths`]; see its doc comment
-/// for why an import-expansion target needs a recursive walk rather than a
-/// direct-children listing.
-fn fs_dir_file_paths(root: &Path, dir: &Path) -> Vec<PathBuf> {
-    if !fs::symlink_metadata(dir)
-        .map(|metadata| metadata.file_type().is_dir())
-        .unwrap_or(false)
-    {
+/// Every regular file anywhere under the workspace-relative `dir`, recursively,
+/// through the project's own directory listing.
+///
+/// An import-expansion target names a package, not a fixed layout: a Go
+/// package's files sit directly in one directory, but a Rust crate's own
+/// source lives a level down in `src/`, and a Java package is nested one
+/// directory per name segment. Walking the whole subtree once, instead of just
+/// its direct children, is correct for all of those without needing to know
+/// which shape a given language uses.
+///
+/// A directory is entered only when `path_kind` says it is a directory, so a
+/// symlink refusal or a non-directory entry is never traversed.
+fn project_dir_file_paths(project: &dyn Project, dir: &Path) -> Vec<PathBuf> {
+    if project.path_kind(dir) != WorkspacePathKind::Directory {
         return Vec::new();
     }
-    walkdir::WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .filter_map(|entry| entry.path().strip_prefix(root).ok().map(Path::to_path_buf))
-        .collect()
+    let mut paths = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = project.directory_entries(&current) else {
+            continue;
+        };
+        for entry in entries {
+            match project.path_kind(entry.rel_path()) {
+                WorkspacePathKind::File => paths.push(entry.rel_path().to_path_buf()),
+                WorkspacePathKind::Directory => pending.push(entry.rel_path().to_path_buf()),
+                _ => {}
+            }
+        }
+    }
+    paths
 }
 
 /// The workspace-relative paths of the submodules (gitlinks) the Git index
@@ -2912,58 +3009,115 @@ fn worktree_gitlinks(repo: &Repository, root: &Path) -> Result<Vec<PathBuf>, Str
 }
 
 /// Collect the changed paths that actually exist as regular files on disk,
-/// plus everything [`symbol_identity_ancestor_paths_fs`] and
+/// plus everything [`symbol_identity_ancestor_paths_project`] and
 /// [`worktree_import_expansion_targets`] add for the same reasons
-/// `export_snapshot_files` does for a committed endpoint.
+/// `select_snapshot_files` does for a committed endpoint.
 ///
 /// A path deleted in the working tree still appears in the diff but has no
 /// file to analyze, so it is skipped the same way a missing tree entry is.
+///
+/// Every existence check goes through the project's [`Project::path_kind`], so
+/// it uses the contained root, refuses symlinks that leave the workspace, and
+/// never opens the ambient filesystem directly.
 fn worktree_files(
     repo: &Repository,
-    root: &Path,
+    project: &FilesystemProject,
     paths: &[String],
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> Result<Vec<PathBuf>, String> {
-    let mut present = worktree_symbol_files(root, paths)?
+    let held = ContainedRoot::open(project.root()).map_err(|error| {
+        format!(
+            "unable to open working tree {}: {error}",
+            project.root().display()
+        )
+    })?;
+    let mut present = worktree_symbol_files(project, &held, paths)?
         .into_iter()
         .collect::<BTreeSet<_>>();
-    let changed = worktree_regular_file_paths(root, paths)?;
-    for target in worktree_import_expansion_targets(root, &changed, budget)? {
+    let changed = worktree_regular_file_paths(project, &held, paths)?;
+    let gitlinks = worktree_gitlinks(repo, project.root())?;
+    for target in worktree_import_expansion_targets(project, &held, &gitlinks, &changed, budget)? {
         match target {
             ImportExpansionTarget::Directory(dir) => {
-                present.extend(fs_dir_file_paths(root, &root.join(&dir)));
+                present.extend(project_dir_file_paths(project, &dir));
             }
             ImportExpansionTarget::File(file) => {
-                if fs::symlink_metadata(root.join(&file))
-                    .map(|metadata| metadata.file_type().is_file())
-                    .unwrap_or(false)
+                if project.path_kind(&file) == WorkspacePathKind::File
+                    && is_contained_regular_file(&held, &file)
                 {
                     present.insert(file);
                 }
             }
         }
     }
-    let gitlinks = worktree_gitlinks(repo, root)?;
     present.retain(|path| !gitlinks.iter().any(|gitlink| path.starts_with(gitlink)));
     Ok(present.into_iter().collect())
 }
 
-fn worktree_symbol_files(root: &Path, paths: &[String]) -> Result<Vec<PathBuf>, String> {
-    let mut present = worktree_regular_file_paths(root, paths)?
+fn is_contained_regular_file(held: &ContainedRoot, rel: &Path) -> bool {
+    held.is_contained_regular_file(rel)
+}
+
+fn worktree_symbol_files(
+    project: &dyn Project,
+    held: &ContainedRoot,
+    paths: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    let mut present = worktree_regular_file_paths(project, held, paths)?
         .into_iter()
         .collect::<BTreeSet<_>>();
-    present.extend(symbol_identity_ancestor_paths_fs(root, paths));
+    present.extend(symbol_identity_ancestor_paths_project(project, held, paths));
     Ok(present.into_iter().collect())
 }
 
-fn worktree_regular_file_paths(root: &Path, paths: &[String]) -> Result<Vec<PathBuf>, String> {
+fn worktree_symbol_files_in_root(
+    held: &ContainedRoot,
+    paths: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    let mut present = BTreeSet::new();
+    for raw_path in paths {
+        let rel = safe_tree_entry_path(raw_path)?;
+        if is_contained_regular_file(held, &rel) {
+            present.insert(rel);
+        }
+    }
+    for current in symbol_identity_ancestor_directories(paths) {
+        let Ok(dir) = held.open_sub_dir(&current) else {
+            continue;
+        };
+        let Ok(entries) = dir.read_dir_held() else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            // Filter by manifest name before probing metadata so directories
+            // with tens of thousands of unrelated siblings do not stat them.
+            if !symbol_identity_file(Path::new(name)) {
+                continue;
+            }
+            let relative = current.join(name);
+            if is_contained_regular_file(held, &relative) {
+                present.insert(relative);
+            }
+        }
+    }
+    Ok(present.into_iter().collect())
+}
+
+fn worktree_regular_file_paths(
+    project: &dyn Project,
+    held: &ContainedRoot,
+    paths: &[String],
+) -> Result<Vec<PathBuf>, String> {
     let mut present = Vec::with_capacity(paths.len());
     for raw_path in paths {
         let rel = safe_tree_entry_path(raw_path)?;
-        let is_regular_file = fs::symlink_metadata(root.join(&rel))
-            .map(|metadata| metadata.is_file())
-            .unwrap_or(false);
-        if is_regular_file {
+        if project.path_kind(&rel) == WorkspacePathKind::File
+            && is_contained_regular_file(held, &rel)
+        {
             present.push(rel);
         }
     }
@@ -2971,28 +3125,43 @@ fn worktree_regular_file_paths(root: &Path, paths: &[String]) -> Result<Vec<Path
 }
 
 /// Analyzer configuration and package-identity files sitting directly inside
-/// an ancestor directory of a changed path, up to `root`, deduplicated across
-/// `paths`. Filesystem analog of [`symbol_identity_ancestor_paths`].
-fn symbol_identity_ancestor_paths_fs(root: &Path, paths: &[String]) -> Vec<PathBuf> {
+/// an ancestor directory of a changed path, up to the project root,
+/// deduplicated across `paths`. Project analog of
+/// [`symbol_identity_ancestor_paths`].
+fn symbol_identity_ancestor_paths_project(
+    project: &dyn Project,
+    held: &ContainedRoot,
+    paths: &[String],
+) -> Vec<PathBuf> {
     let mut ambient = Vec::new();
     for current in symbol_identity_ancestor_directories(paths) {
-        for entry in fs::read_dir(root.join(&current))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let path = entry.path();
-            if symbol_identity_file(&path)
-                && fs::symlink_metadata(&path)
-                    .map(|metadata| metadata.file_type().is_file())
-                    .unwrap_or(false)
-                && let Ok(rel_file) = path.strip_prefix(root)
+        for entry in project.directory_entries(&current).unwrap_or_default() {
+            let rel = entry.rel_path();
+            if symbol_identity_file(rel)
+                && project.path_kind(rel) == WorkspacePathKind::File
+                && is_contained_regular_file(held, rel)
             {
-                ambient.push(rel_file.to_path_buf());
+                ambient.push(rel.to_path_buf());
             }
         }
     }
     ambient
+}
+
+/// The kind of a worktree entry only when every path component below the
+/// trusted project root is a real directory or file.
+///
+/// `Project::path_kind` uses the project's contained root, so a symlink that
+/// leaves the workspace is `Refused` and a non-regular entry is `Other`; both
+/// answer `None` here. That also covers the case a final-file check alone
+/// misses: `root/linked/other.ts` where `linked` is a symlink to an outside
+/// directory.
+fn project_entry_kind(project: &dyn Project, candidate: &Path) -> Option<bool> {
+    match project.path_kind(candidate) {
+        WorkspacePathKind::Directory => Some(true),
+        WorkspacePathKind::File => Some(false),
+        _ => None,
+    }
 }
 
 fn symbol_identity_ancestor_directories(paths: &[String]) -> Vec<PathBuf> {
@@ -3029,24 +3198,23 @@ fn symbol_identity_ancestor_directories(paths: &[String]) -> Vec<PathBuf> {
 /// The two endpoint kinds ask the question differently, and each has its own
 /// entry point: [`snapshot_import_expansion_targets`] checks a candidate's
 /// existence against the revision's Git tree and reads the shared cache, while
-/// [`worktree_import_expansion_targets`] checks it on disk under the live
-/// project root and cannot.
+/// [`worktree_import_expansion_targets`] asks the live project's contained
+/// path probe.
 pub(crate) enum ImportExpansionTarget {
     Directory(PathBuf),
     File(PathBuf),
 }
 
-/// What `rel` imports, resolved to workspace-relative paths against the image
-/// on disk at `root`.
+/// What `rel` imports, resolved to workspace-relative paths through the
+/// analyzer's own project.
 ///
 /// The two `*_import_expansion_targets` entry points answer the same question
 /// for a whole path set at once and throw away which file asked, because their
-/// consumer only needs the union to export. A caller building adjacency between
+/// consumer only needs the union to select. A caller building adjacency between
 /// two files needs the attribution, so it asks per file here instead of
 /// re-deriving import syntax.
 pub(crate) fn resolved_imports_of(
     analyzer: &dyn IAnalyzer,
-    root: &Path,
     rel: &Path,
 ) -> Vec<ImportExpansionTarget> {
     let Some(provider) = analyzer.import_analysis_provider() else {
@@ -3058,14 +3226,19 @@ pub(crate) fn resolved_imports_of(
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     let importing_dir = rel.parent().unwrap_or_else(|| Path::new(""));
-    import_expansion_targets_for_file(provider, token, &file, importing_dir, &|candidate| {
-        worktree_entry_kind(root, candidate)
-    })
+    import_expansion_targets_for_file(
+        provider,
+        token,
+        &file,
+        importing_dir,
+        &|candidate| project_entry_kind(analyzer.project(), candidate),
+        &|candidate| project_entry_kind(analyzer.project(), candidate) == Some(false),
+    )
 }
 
-/// Import expansion for a committed endpoint, whose `root` is the private
-/// export directory the surrounding materialization is filling in and whose
-/// `changed_paths` are genuine blobs of `tree`.
+/// Import expansion for a committed endpoint, whose `changed_paths` are
+/// genuine blobs of `tree` and whose analyzer is built over a bounded
+/// in-memory project of the selected files.
 ///
 /// This build shares the repository's content-addressed cache. The blobs it
 /// parses are the diff's own changed files, which the endpoint analyzer of the
@@ -3074,41 +3247,63 @@ pub(crate) fn resolved_imports_of(
 /// usable persisted cache; the same build then runs against an ephemeral store
 /// and returns the same targets.
 ///
-/// A candidate's existence is checked against `tree` rather than the export
-/// directory, because the export holds only the files selected so far -- the
-/// whole point of the expansion is to name the ones it does not yet hold.
+/// A candidate's existence is checked against `tree`, because the image holds
+/// only the files selected so far -- the whole point of the expansion is to
+/// name the ones it does not yet hold.
+struct SnapshotTreeContext<'a> {
+    repo: &'a Repository,
+    objects: &'a Arc<RevisionObjectDatabase>,
+    tree: &'a git2::Tree<'a>,
+    root: &'a Path,
+}
+
 fn snapshot_import_expansion_targets(
-    root: &Path,
-    tree: &git2::Tree,
+    context: &SnapshotTreeContext<'_>,
+    selected: &[(PathBuf, Oid)],
     changed_paths: &[PathBuf],
     cache: Option<&SharedAnalyzerCache>,
     budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
+    cancellation: &CancellationToken,
 ) -> Result<Vec<ImportExpansionTarget>, String> {
+    if cancellation.is_cancelled() {
+        return Ok(Vec::new());
+    }
+    let SnapshotTreeContext {
+        repo,
+        objects,
+        tree,
+        root,
+    } = context;
     let budget = cache
         .map(SharedAnalyzerCache::retention_budget)
         .or(budget)
         .expect("snapshot import expansion needs the shared cache or the owner's budget");
-    // The tree entry that put each changed path on disk carries its blob id, so
-    // the facts this build publishes are keyed by the revision's own content
-    // identity without re-hashing a byte. A changed path with no tree entry was
-    // added on the other endpoint and has nothing on disk here either; both the
-    // inventory and the project listing simply pass over it.
-    let blobs = changed_paths
+    let selected_paths = selected
         .iter()
-        .filter_map(|rel| {
-            let entry = tree.get_path(rel).ok()?;
-            (entry.kind() == Some(ObjectType::Blob) && is_regular_file_mode(entry.filemode()))
-                .then(|| (rel.clone(), entry.id()))
-        })
+        .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
-    let analyzer = RevisionAnalyzer::over_partial_export(
-        root,
-        changed_paths,
-        Arc::new(RevisionBlobIdentities::new(blobs, Vec::new())),
-        cache,
-        budget,
+    let omissions = bounded_tree_omissions(
+        tree.id(),
+        &selected_paths,
+        &WorktreeOverlay::default(),
+        objects,
+    );
+    let host_external = revision_host_external(repo);
+    let project = RevisionImageProject::from_bounded_tree(
+        Arc::clone(objects),
+        tree.id().into(),
+        root.to_path_buf(),
+        selected.to_vec(),
+        omissions,
+        host_external,
+        None,
     )
-    .map_err(|error| format!("Failed to build import-expansion analyzer: {error}"))?;
+    .map_err(|error| format!("unable to build import-expansion image: {error}"))?;
+    let analyzer = RevisionAnalyzer::over_revision_project(project, cache, budget, cancellation)
+        .map_err(|error| format!("Failed to build import-expansion analyzer: {error}"))?;
+    // Like worktree_import_expansion_targets, this reads only Tier-1 syntactic
+    // import_info_of. Tier-2 resolution on this throwaway partial projection
+    // would leave orphaned unit summaries when its shared-cache lease drops.
     Ok(collect_import_expansion_targets(
         analyzer.analyzer(),
         changed_paths,
@@ -3117,26 +3312,41 @@ fn snapshot_import_expansion_targets(
                 .ok()
                 .map(|entry| entry.kind() == Some(ObjectType::Tree))
         },
+        |candidate| {
+            tree.get_path(candidate).ok().is_some_and(|entry| {
+                entry.kind() == Some(ObjectType::Blob) && is_regular_file_mode(entry.filemode())
+            })
+        },
     ))
 }
 
-/// Import expansion for the working-tree endpoint, where `root` already IS the
-/// live project root and a candidate's existence is checked on disk.
+/// Import expansion for the working-tree endpoint, where the project root is
+/// the live project root and a candidate's existence is checked through the
+/// project's contained path probe.
 ///
 /// This build stays ephemeral, for the reason [`build_analyzer`] states: a
 /// partial view of a live root must not become that workspace's cached picture
 /// of itself. It is the same discrimination [`RevisionAnalyzer::build`] makes
 /// when it withholds the shared cache from a worktree image.
 fn worktree_import_expansion_targets(
-    root: &Path,
+    project: &dyn Project,
+    held: &ContainedRoot,
+    gitlinks: &[PathBuf],
     changed_paths: &[PathBuf],
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> Result<Vec<ImportExpansionTarget>, String> {
-    let analyzer = build_analyzer(root, changed_paths, budget)?;
+    let analyzer = build_analyzer(project.root(), changed_paths, budget)?;
     Ok(collect_import_expansion_targets(
         analyzer.analyzer(),
         changed_paths,
-        |candidate| worktree_entry_kind(root, candidate),
+        |candidate| project_entry_kind(project, candidate),
+        |candidate| {
+            project_entry_kind(project, candidate) == Some(false)
+                && is_contained_regular_file(held, candidate)
+                && !gitlinks
+                    .iter()
+                    .any(|gitlink| candidate.starts_with(gitlink))
+        },
     ))
 }
 
@@ -3149,6 +3359,7 @@ fn collect_import_expansion_targets(
     analyzer: &dyn IAnalyzer,
     changed_paths: &[PathBuf],
     entry_kind: impl Fn(&Path) -> Option<bool>,
+    regular_file: impl Fn(&Path) -> bool,
 ) -> Vec<ImportExpansionTarget> {
     let Some(provider) = analyzer.import_analysis_provider() else {
         return Vec::new();
@@ -3168,6 +3379,7 @@ fn collect_import_expansion_targets(
             &file,
             importing_dir,
             &entry_kind,
+            &regular_file,
         ));
     }
     targets
@@ -3179,9 +3391,35 @@ fn import_expansion_targets_for_file(
     file: &ProjectFile,
     importing_dir: &Path,
     entry_kind: &impl Fn(&Path) -> Option<bool>,
+    regular_file: &impl Fn(&Path) -> bool,
 ) -> Vec<ImportExpansionTarget> {
     let mut targets = Vec::new();
     for info in provider.import_info_of(token, file) {
+        let normalize = |candidate: &Path| {
+            let mut path = PathBuf::new();
+            for part in candidate.components() {
+                match part {
+                    Component::Normal(name) => path.push(name),
+                    Component::CurDir => {}
+                    Component::ParentDir if path.pop() => {}
+                    _ => return None,
+                }
+            }
+            (!path.as_os_str().is_empty()).then_some(path)
+        };
+        let is_file =
+            |candidate: &Path| normalize(candidate).is_some_and(|path| regular_file(&path));
+        // The language resolver adds the files it would pick, such as `a.mts`
+        // for `./a.mjs`. The generic guess below still runs, so a file it
+        // selects is never dropped when the resolver does not model a case.
+        if let Some(paths) = provider.import_target_paths(file, &info, &is_file) {
+            targets.extend(
+                paths
+                    .into_iter()
+                    .filter_map(|path| normalize(&path))
+                    .map(ImportExpansionTarget::File),
+            );
+        }
         for import_target in import_targets(&info) {
             if let Some((path, is_directory)) =
                 resolve_import_target(importing_dir, &import_target, entry_kind)
@@ -3197,42 +3435,8 @@ fn import_expansion_targets_for_file(
     targets
 }
 
-/// Return the kind of a worktree entry only when every path component below
-/// the trusted project root is a real directory or file. A final-file check
-/// alone is insufficient: `root/linked/other.ts` follows `linked` when the
-/// directory is a symlink, even though `symlink_metadata` sees a regular file
-/// at the final path.
-fn worktree_entry_kind(root: &Path, candidate: &Path) -> Option<bool> {
-    let mut current = root.to_path_buf();
-    let mut components = candidate.components().peekable();
-    while let Some(component) = components.next() {
-        let Component::Normal(name) = component else {
-            return None;
-        };
-        current.push(name);
-        let metadata = fs::symlink_metadata(&current).ok()?;
-        if metadata.file_type().is_symlink() {
-            return None;
-        }
-        if components.peek().is_none() {
-            let file_type = metadata.file_type();
-            return (file_type.is_file() || file_type.is_dir()).then(|| file_type.is_dir());
-        }
-        if !metadata.file_type().is_dir() {
-            return None;
-        }
-    }
-    None
-}
-
-/// A best-effort guess at where an import points, used only to decide what
-/// extra tree paths to export before the diff's own real analyzer resolves
-/// calls normally -- not a replacement for each language's own resolver,
-/// which needs the target file to already exist to run at all (confirmed
-/// true for every language's `ImportAnalysisProvider` impl), so nothing can
-/// resolve an import "for real" before its target is exported anyway. A
-/// wrong guess here costs a harmless extra export; a missed one just falls
-/// back to today's baseline.
+/// A best-effort import target for languages without an endpoint resolver.
+/// It selects additional paths for the partial diff image and scoring.
 #[derive(Debug)]
 enum ImportTarget {
     /// Resolve relative to the importing file's own directory, climbing `up`
@@ -3389,96 +3593,97 @@ fn resolve_candidate(
     })
 }
 
-/// Export the changed files plus ambient ancestor manifests used to establish
+/// Select the tree entries named by `paths` as `(relative path, blob id)`.
+///
+/// This is a pure in-memory tree lookup: no byte is written and no directory
+/// is created. A path that is absent, a symbolic link, a gitlink or any other
+/// non-regular entry is skipped, exactly as the export walker it replaces
+/// skipped it. The first spelling of a repeated path wins.
+fn select_tree_paths(tree: &git2::Tree, paths: &[String]) -> Result<Vec<(PathBuf, Oid)>, String> {
+    let mut selected = Vec::with_capacity(paths.len());
+    let mut seen = BTreeSet::new();
+    for raw_path in paths {
+        let rel = safe_tree_entry_path(raw_path)?;
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        let Ok(entry) = tree.get_path(&rel) else {
+            continue;
+        };
+        if entry.kind() != Some(ObjectType::Blob) || !is_regular_file_mode(entry.filemode()) {
+            continue;
+        }
+        selected.push((rel, entry.id()));
+    }
+    Ok(selected)
+}
+
+/// Select the changed files plus ambient ancestor manifests used to establish
 /// their package/crate identity. Callable discovery needs this bounded image,
 /// but does not resolve imported callees.
-fn export_snapshot_symbol_files_from_tree(
+fn select_snapshot_symbol_files_from_tree(
     repo: &Repository,
     tree: &git2::Tree,
-    root: &Path,
     paths: &[String],
 ) -> Result<Vec<(PathBuf, Oid)>, String> {
-    let exported =
-        export_snapshot_symbol_files_from_tree_with(repo, tree, root, paths, |rel, oid| {
-            export_snapshot_blob(repo, root, rel, oid)
-        })?;
-    Ok(exported)
-}
-
-fn export_snapshot_blob(
-    repo: &Repository,
-    root: &Path,
-    rel: &Path,
-    oid: Oid,
-) -> Result<(), String> {
-    let blob = repo
-        .find_blob(oid)
-        .map_err(|err| format!("unable to read blob `{}`: {err}", rel.display()))?;
-    write_private_file(&root.join(rel), blob.content())
-}
-
-fn export_snapshot_symbol_files_from_tree_with<F>(
-    repo: &Repository,
-    tree: &git2::Tree,
-    root: &Path,
-    paths: &[String],
-    mut export_file: F,
-) -> Result<Vec<(PathBuf, Oid)>, String>
-where
-    F: FnMut(&Path, Oid) -> Result<(), String>,
-{
-    let mut exported = export_tree_paths_with(tree, root, paths, &mut export_file)?;
-    let already_exported = paths.iter().cloned().collect::<BTreeSet<_>>();
+    let mut selected = select_tree_paths(tree, paths)?;
+    let already_selected = selected
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect::<BTreeSet<_>>();
     let ambient = symbol_identity_ancestor_paths(repo, tree, paths)
         .into_iter()
-        .filter(|path| !already_exported.contains(path))
+        .filter(|path| !already_selected.contains(Path::new(path)))
         .collect::<Vec<_>>();
-    exported.extend(export_tree_paths_with(
-        tree,
-        root,
-        &ambient,
-        &mut export_file,
-    )?);
-    Ok(exported)
+    selected.extend(select_tree_paths(tree, &ambient)?);
+    Ok(selected)
 }
 
 /// Extend the symbol image with every package the changed files' imports
-/// concretely reference. Exact call analysis needs those files to be real
-/// analyzer inputs; callable discovery deliberately stops before this step.
+/// concretely reference. Exact call analysis needs those files to be analyzer
+/// inputs; callable discovery deliberately stops before this step.
 ///
 /// `cache` is the repository's shared analyzer cache, which the import-expansion
 /// analyzer built below reads and writes; see
 /// [`snapshot_import_expansion_targets`].
-fn export_snapshot_files_from_tree<F>(
+#[allow(clippy::too_many_arguments)]
+fn select_snapshot_files_from_tree(
     repo: &Repository,
     tree: &git2::Tree,
-    root: &Path,
     paths: &[String],
+    root: &Path,
     cache: Option<&SharedAnalyzerCache>,
     budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
-    mut export_file: F,
-) -> Result<Vec<(PathBuf, Oid)>, String>
-where
-    F: FnMut(&Path, Oid) -> Result<(), String>,
-{
-    let mut exported =
-        export_snapshot_symbol_files_from_tree_with(repo, tree, root, paths, &mut export_file)?;
+    objects: &Arc<RevisionObjectDatabase>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<(PathBuf, Oid)>, String> {
+    let mut selected = select_snapshot_symbol_files_from_tree(repo, tree, paths)?;
     // Compared as paths, not strings: the changed paths keep Git's `/` while
     // resolved imports are joined with the native separator, and on Windows
-    // the two spellings of one file must not both be exported.
-    let already_exported = exported
+    // the two spellings of one file must not both be selected.
+    let already_selected = selected
         .iter()
-        .map(|(path, _)| path.as_path())
+        .map(|(path, _)| path.clone())
         .collect::<BTreeSet<_>>();
-
-    // Import expansion resolves against a manifest that just landed on disk
-    // above (a `go.mod`, a `Cargo.toml`, ...), so it only runs now.
     let changed: Vec<PathBuf> = paths
         .iter()
         .filter_map(|path| safe_tree_entry_path(path).ok())
         .collect();
     let mut expansion = BTreeSet::new();
-    for target in snapshot_import_expansion_targets(root, tree, &changed, cache, budget)? {
+    let context = SnapshotTreeContext {
+        repo,
+        objects,
+        tree,
+        root,
+    };
+    for target in snapshot_import_expansion_targets(
+        &context,
+        &selected,
+        &changed,
+        cache,
+        budget,
+        cancellation,
+    )? {
         match target {
             ImportExpansionTarget::Directory(dir) => {
                 expansion.extend(
@@ -3492,147 +3697,23 @@ where
             }
         }
     }
-    let expansion: Vec<String> = expansion
+    expansion.retain(|path| !already_selected.contains(path));
+    // Git-relative spellings: `select_tree_paths` splits on `/` only, and a
+    // resolved import is joined with the native separator.
+    let mut expansion_strings = expansion
+        .iter()
+        .map(|path| brokk_bifrost_core::path_utils::workspace_relative_slash_path(path))
+        .collect::<Vec<_>>();
+    let expansion_set = expansion;
+    let expansion_ambient = symbol_identity_ancestor_paths(repo, tree, &expansion_strings)
         .into_iter()
-        .filter(|path| !already_exported.contains(path.as_path()))
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
-    exported.extend(export_tree_paths_with(
-        tree,
-        root,
-        &expansion,
-        &mut export_file,
-    )?);
-
-    Ok(exported)
-}
-
-fn export_tree_paths_with<F>(
-    tree: &git2::Tree,
-    root: &Path,
-    paths: &[String],
-    mut export_file: F,
-) -> Result<Vec<(PathBuf, Oid)>, String>
-where
-    F: FnMut(&Path, Oid) -> Result<(), String>,
-{
-    let mut written = Vec::with_capacity(paths.len());
-    let mut created_dirs = HashSet::new();
-    for raw_path in paths {
-        let rel = safe_tree_entry_path(raw_path)?;
-        let Ok(entry) = tree.get_path(&rel) else {
-            continue;
-        };
-        if entry.kind() != Some(ObjectType::Blob) || !is_regular_file_mode(entry.filemode()) {
-            continue;
-        }
-        let path = root.join(&rel);
-        if let Some(parent) = path.parent() {
-            create_private_dirs_cached(root, parent, &mut created_dirs)?;
-        }
-        export_file(&rel, entry.id())?;
-        written.push((rel, entry.id()));
-    }
-    Ok(written)
-}
-
-/// Inventory every regular file that can participate in the selected usage
-/// ecosystems, and write to disk only the ones that must be real files.
-///
-/// The dependency graph only creates nodes for analyzer source extensions, but
-/// its analyzers also read package/build inputs to establish module, package,
-/// and project identity, and several of those readers open the manifest by path
-/// rather than through the project -- `read_manifest` in
-/// `brokk_bifrost_rust::cargo_routes` opens `Cargo.toml` with `std::fs`, and
-/// `brokk_bifrost_go::packages` opens `go.mod` the same way. Those inputs are
-/// therefore written.
-///
-/// Source files are not. Their bytes already exist, deduplicated, in the
-/// repository's object database, and `RevisionImageProject` reads them from
-/// there for whatever actually needs them. On a warm shared cache that is
-/// almost nothing: the parsed facts for a blob the cache has already seen are
-/// read out of the store, and the blob itself is never touched. The returned
-/// inventory names every file either way, so the analyzer's file listing, its
-/// graph nodes and its blob identities describe the whole revision.
-struct ExportedFileDependencyTree {
-    /// Written to disk with their real content.
-    configuration_inputs: Vec<(PathBuf, Oid)>,
-    /// Named, and created as empty paths, but served from the object database.
-    sources: Vec<(PathBuf, Oid)>,
-}
-
-fn export_file_dependency_tree(
-    repo: &Repository,
-    tree: &git2::Tree,
-    root: &Path,
-    languages: &BTreeSet<Language>,
-    alternate_object_dirs: &[PathBuf],
-) -> Result<ExportedFileDependencyTree, String> {
-    let _scope = brokk_bifrost_core::profiling::scope("RevisionImage::export_file_dependency_tree");
-    let mut entries = Vec::new();
-    let mut failure = None;
-    let walk = tree.walk(TreeWalkMode::PreOrder, |parent, entry| {
-        let Some(name) = entry.name() else {
-            return TreeWalkResult::Ok;
-        };
-        let raw_path = format!("{parent}{name}");
-        let rel = match safe_tree_entry_path(&raw_path) {
-            Ok(rel) => rel,
-            Err(error) => {
-                failure = Some(error);
-                return TreeWalkResult::Abort;
-            }
-        };
-        if entry.kind() == Some(ObjectType::Blob)
-            && is_regular_file_mode(entry.filemode())
-            && file_dependency_tree_path(&rel, languages)
-        {
-            entries.push((rel, entry.id()));
-        }
-        TreeWalkResult::Ok
-    });
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    walk.map_err(|error| format!("unable to walk immutable revision tree: {error}"))?;
-
-    let (configuration_inputs, sources): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .partition(|(rel, _)| ecosystem_identity_file(rel, languages));
-    let configuration_inputs =
-        export_tree_entries(repo, root, configuration_inputs, alternate_object_dirs)?;
-    create_empty_source_files(root, &sources)?;
-    Ok(ExportedFileDependencyTree {
-        configuration_inputs,
-        sources,
-    })
-}
-
-/// Create every source file the image names, with no content.
-///
-/// The bytes come from the object database on demand, but the PATH has to be
-/// on disk: module resolution in several languages answers "does this module
-/// exist" by probing the filesystem for candidate files -- Rust's `mod foo;`
-/// tries `foo.rs` and `foo/mod.rs` (`module_child_edges` in
-/// `brokk_bifrost_rust::cargo_routes`), and a JavaScript or TypeScript
-/// specifier tries each extension and `index.<ext>`
-/// (`brokk_bifrost_js_ts::imports`). Both take absence as proof that the module
-/// is not there, so an unwritten path silently deletes real graph edges.
-///
-/// This is much cheaper than the export it replaces: no blob is inflated and no
-/// content is written, only an empty inode per file. `RevisionImageProject`
-/// reads through the inventory rather than the filesystem, so nothing ever sees
-/// the empty content.
-fn create_empty_source_files(root: &Path, sources: &[(PathBuf, Oid)]) -> Result<(), String> {
-    let mut created_dirs = HashSet::new();
-    for (rel, _) in sources {
-        let path = root.join(rel);
-        if let Some(parent) = path.parent() {
-            create_private_dirs_cached(root, parent, &mut created_dirs)?;
-        }
-        write_private_file(&path, &[])?;
-    }
-    Ok(())
+        .filter(|path| {
+            !already_selected.contains(Path::new(path)) && !expansion_set.contains(Path::new(path))
+        })
+        .collect::<Vec<_>>();
+    expansion_strings.extend(expansion_ambient);
+    selected.extend(select_tree_paths(tree, &expansion_strings)?);
+    Ok(selected)
 }
 
 fn file_dependency_tree_path(path: &Path, languages: &BTreeSet<Language>) -> bool {
@@ -3681,10 +3762,19 @@ fn symbol_identity_file(path: &Path) -> bool {
     matches!(
         name,
         "__init__.py"
+            | "pyproject.toml"
+            | "setup.py"
+            | "setup.cfg"
             | "Cargo.toml"
+            | "Cargo.lock"
             | "go.mod"
             | "go.work"
             | "package.json"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "pnpm-workspace.yaml"
             | "tsconfig.json"
             | "jsconfig.json"
             | "pom.xml"
@@ -3696,11 +3786,16 @@ fn symbol_identity_file(path: &Path) -> bool {
             | "gradle.properties"
             | "gradle.lockfile"
             | "libs.versions.toml"
+            | ".java-version"
+            | ".sdkmanrc"
+            | ".tool-versions"
             | "compile_commands.json"
             | "compile_flags.txt"
             | "CMakeLists.txt"
             | "Gemfile"
+            | ".ruby-version"
             | "composer.json"
+            | ".php-version"
             | "Directory.Build.props"
             | "Directory.Build.targets"
             | "Directory.Packages.props"
@@ -3739,7 +3834,13 @@ fn symbol_identity_ancestor_paths(
             .and_then(|entry| entry.to_object(repo))
             .and_then(|object| object.peel_to_tree())
         {
-            push_blobs(&dir_tree, &format!("{}/", current.display()), &mut ambient);
+            // Git-relative spellings always use `/`, including on Windows,
+            // where `display()` would join nested components with `\`.
+            let prefix = format!(
+                "{}/",
+                brokk_bifrost_core::path_utils::workspace_relative_slash_path(&current)
+            );
+            push_blobs(&dir_tree, &prefix, &mut ambient);
         }
     }
     ambient
@@ -3768,7 +3869,11 @@ fn tree_dir_file_paths(repo: &Repository, tree: &git2::Tree, dir: &Path) -> Vec<
     let prefix = if dir.as_os_str().is_empty() {
         String::new()
     } else {
-        format!("{}/", dir.display())
+        // Git-relative spellings always use `/`, including on Windows.
+        format!(
+            "{}/",
+            brokk_bifrost_core::path_utils::workspace_relative_slash_path(dir)
+        )
     };
     let mut paths = Vec::new();
     let _ = dir_tree.walk(TreeWalkMode::PreOrder, |parent, entry| {
@@ -3781,11 +3886,6 @@ fn tree_dir_file_paths(repo: &Repository, tree: &git2::Tree, dir: &Path) -> Vec<
         TreeWalkResult::Ok
     });
     paths
-}
-
-#[cfg(all(test, unix))]
-fn create_private_dirs(root: &Path, parent: &Path) -> Result<(), String> {
-    create_private_dirs_cached(root, parent, &mut HashSet::new())
 }
 
 /// Build a throwaway analyzer over exactly `files` under a live project root.
@@ -3802,8 +3902,8 @@ fn create_private_dirs(root: &Path, parent: &Path) -> Result<(), String> {
 /// cache: a `blast_radius` or `analyze_diff` endpoint image through
 /// [`build_revision_analyzer_with_budget`] or [`build_file_dependency_analyzer`], a
 /// committed endpoint's import expansion through
-/// [`RevisionAnalyzer::over_partial_export`], and `correspond_revisions` through
-/// [`RevisionExport::build_workspace_with_cache`]. A revision's facts are keyed
+/// [`RevisionAnalyzer::over_revision_project`], and `correspond_revisions` through
+/// [`RevisionExport::build_workspace_with_cache_and_cancellation`]. A revision's facts are keyed
 /// by blob content and are reusable across requests that select different files.
 /// A live root's workspace projection belongs to that workspace.
 pub(crate) fn build_analyzer(
@@ -3835,7 +3935,7 @@ pub(crate) struct RevisionAnalyzer {
     /// Lets store-side readers of a bounded image's Rust listing certificate
     /// reach the image's resolver (`bounded_listing_resolver`) for as long as
     /// the analysis lives.
-    _bounded_listing: Option<brokk_bifrost_analysis::analyzer::store::BoundedListingRegistration>,
+    _bounded_listing: Option<brokk_bifrost_store::analyzer::store::BoundedListingRegistration>,
 }
 
 impl RevisionAnalyzer {
@@ -3844,41 +3944,34 @@ impl RevisionAnalyzer {
         cache: Option<&SharedAnalyzerCache>,
         languages: Option<&BTreeSet<Language>>,
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    ) -> Result<Self, brokk_bifrost_analysis::analyzer::store::StoreError> {
+        cancellation: &CancellationToken,
+    ) -> Result<Self, brokk_bifrost_store::analyzer::store::StoreError> {
         let (project, blobs) = image.project();
-        // Only a temp-directory export may share the repository's cache. A
-        // worktree image's root is the *live* project root, and publishing a
-        // partial file listing under that workspace identity would replace the
-        // workspace's own picture of itself.
+        // Only an immutable tree-backed image may share the repository's
+        // cache. A worktree image's root is the *live* project root, and
+        // publishing a partial file listing under that workspace identity
+        // would replace the workspace's own picture of itself.
         let cache = match image {
             RevisionImage::Snapshot { .. } => cache,
             RevisionImage::Worktree { .. } | RevisionImage::SymbolOnlyWorktree { .. } => None,
         };
         let (workspace, projection) =
             build_with_revision_projection(image.root(), cache, || match blobs {
-                Some(blobs) => WorkspaceAnalyzer::build_revision_image_with_budget(
+                Some(blobs) => WorkspaceAnalyzer::build_revision_image_with_cancellation(
                     project,
                     AnalyzerConfig::default(),
                     languages,
                     cache,
                     blobs,
                     budget,
+                    cancellation,
                 ),
-                None => match languages {
-                    Some(languages) => {
-                        WorkspaceAnalyzer::build_ephemeral_for_languages_footgun_with_budget(
-                            project,
-                            AnalyzerConfig::default(),
-                            languages,
-                            budget,
-                        )
-                    }
-                    None => WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
-                        project,
-                        AnalyzerConfig::default(),
-                        budget,
-                    ),
-                },
+                None => WorkspaceAnalyzer::build_isolated_revision_with_budget(
+                    project,
+                    AnalyzerConfig::default(),
+                    languages,
+                    budget,
+                ),
             })?;
         let bounded_listing = image.bounded_listing_resolver().and_then(|resolver| {
             let snapshots = workspace
@@ -3886,7 +3979,7 @@ impl RevisionAnalyzer {
                 .selected_workspace_snapshots_for_reads()?;
             let rust = snapshots.get("rust")?.clone();
             Some(
-                brokk_bifrost_analysis::analyzer::store::register_bounded_listing_resolver(
+                brokk_bifrost_store::analyzer::store::register_bounded_listing_resolver(
                     rust, resolver,
                 ),
             )
@@ -3898,33 +3991,30 @@ impl RevisionAnalyzer {
         })
     }
 
-    /// Build over part of a revision export: `root` is the private export
-    /// directory a materialization is still filling in, `files` the subset
-    /// already written there, and `blobs` their ids from the same tree walk.
+    /// Build over a bounded in-memory revision project: the tree-backed
+    /// project already names exactly the files this analyzer may read.
     ///
-    /// A partial listing is safe to publish here for the reason a complete one
-    /// is: the root is a self-deleting temp directory whose workspace rows the
-    /// returned lease removes, and the parsed facts that stay behind are keyed
-    /// by blob content, which a partial selection cannot make partial.
-    fn over_partial_export(
-        root: &Path,
-        files: &[PathBuf],
-        blobs: Arc<RevisionBlobIdentities>,
+    /// A bounded listing is safe to publish here for the reason a complete one
+    /// is: the root is a synthetic spelling whose workspace rows the returned
+    /// lease removes, and the parsed facts that stay behind are keyed by blob
+    /// content, which a partial selection cannot make partial.
+    fn over_revision_project(
+        project: RevisionImageProject,
         cache: Option<&SharedAnalyzerCache>,
         retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    ) -> Result<Self, brokk_bifrost_analysis::analyzer::store::StoreError> {
-        let project = Arc::new(FileSetProject::new(
-            root.to_path_buf(),
-            files.iter().cloned(),
-        ));
-        let (workspace, projection) = build_with_revision_projection(root, cache, || {
-            WorkspaceAnalyzer::build_revision_image_with_budget(
-                project,
+        cancellation: &CancellationToken,
+    ) -> Result<Self, brokk_bifrost_store::analyzer::store::StoreError> {
+        let root = project.root().to_path_buf();
+        let blobs = project.blob_identities();
+        let (workspace, projection) = build_with_revision_projection(&root, cache, || {
+            WorkspaceAnalyzer::build_revision_image_with_cancellation(
+                Arc::new(project),
                 AnalyzerConfig::default(),
                 None,
                 cache,
                 blobs,
                 retention_budget,
+                cancellation,
             )
         })?;
         Ok(Self {
@@ -3954,9 +4044,10 @@ fn build_revision_analyzer_with_budget(
     image: &RevisionImage,
     cache: Option<&SharedAnalyzerCache>,
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cancellation: &CancellationToken,
 ) -> Result<RevisionAnalyzer, RevisionImageBuildError> {
     image.require_dependency_resolution()?;
-    RevisionAnalyzer::build_with_budget(image, cache, None, budget).map_err(|error| {
+    RevisionAnalyzer::build_with_budget(image, cache, None, budget, cancellation).map_err(|error| {
         RevisionImageBuildError::Analyzer(format!(
             "Failed to build diff endpoint analyzer: {error}"
         ))
@@ -3967,8 +4058,9 @@ fn build_symbol_revision_analyzer_with_budget(
     image: &RevisionImage,
     cache: Option<&SharedAnalyzerCache>,
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cancellation: &CancellationToken,
 ) -> Result<RevisionAnalyzer, String> {
-    RevisionAnalyzer::build_with_budget(image, cache, None, budget)
+    RevisionAnalyzer::build_with_budget(image, cache, None, budget, cancellation)
         .map_err(|error| format!("Failed to build diff symbol analyzer: {error}"))
 }
 
@@ -3982,64 +4074,26 @@ pub(crate) fn build_file_dependency_analyzer(
     cache: Option<&SharedAnalyzerCache>,
     languages: &BTreeSet<Language>,
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cancellation: &CancellationToken,
 ) -> Result<RevisionAnalyzer, RevisionImageBuildError> {
     image.require_dependency_resolution()?;
-    RevisionAnalyzer::build_with_budget(image, cache, Some(languages), budget).map_err(|error| {
-        RevisionImageBuildError::Analyzer(format!(
-            "Failed to build file-dependency analyzer: {error}"
-        ))
-    })
+    RevisionAnalyzer::build_with_budget(image, cache, Some(languages), budget, cancellation)
+        .map_err(|error| {
+            RevisionImageBuildError::Analyzer(format!(
+                "Failed to build file-dependency analyzer: {error}"
+            ))
+        })
 }
 
 /// The omit mode reads syntax products directly for languages whose declaration
 /// identity is file-local (apart from the manifests already in the image).
 /// The remaining languages keep their configured workspace parse.
 fn light_symbol_language(language: Language) -> bool {
-    matches!(
+    brokk_bifrost_analysis::analyzer::languages::language_support_for_hook(
         language,
-        Language::Rust
-            | Language::Go
-            | Language::Java
-            | Language::Kotlin
-            | Language::Scala
-            | Language::JavaScript
-            | Language::TypeScript
-            | Language::Php
-            | Language::Ruby
+        "supports_light_adapter",
     )
-}
-
-fn light_adapter(language: Language) -> Option<Box<dyn LanguageAdapter>> {
-    match language {
-        Language::Rust => Some(Box::new(
-            brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter::ownerless(),
-        )),
-        Language::Go => Some(Box::new(
-            brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter,
-        )),
-        Language::Java => Some(Box::new(
-            brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter,
-        )),
-        Language::Kotlin => Some(Box::new(
-            brokk_bifrost_jvm_analysis::analyzer::kotlin::adapter::KotlinAdapter,
-        )),
-        Language::Scala => Some(Box::new(
-            brokk_bifrost_jvm_analysis::analyzer::scala::adapter::ScalaAdapter,
-        )),
-        Language::JavaScript => Some(Box::new(
-            brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter,
-        )),
-        Language::TypeScript => Some(Box::new(
-            brokk_bifrost_js_ts_analysis::analyzer::typescript::TypescriptAdapter,
-        )),
-        Language::Php => Some(Box::new(
-            brokk_bifrost_php_analysis::analyzer::php::adapter::PhpAdapter,
-        )),
-        Language::Ruby => Some(Box::new(
-            brokk_bifrost_ruby_analysis::analyzer::ruby::adapter::RubyAdapter,
-        )),
-        _ => None,
-    }
+    .is_some_and(|support| support.supports_light_adapter())
 }
 
 struct OmitEndpoint {
@@ -4052,7 +4106,7 @@ fn ensure_omit_not_cancelled(cancellation: &CancellationToken) -> Result<(), Str
     if cancellation.is_cancelled() {
         return Err(format!(
             "Failed to build diff endpoint analyzer: {}",
-            brokk_bifrost_analysis::analyzer::store::StoreError::cancelled(
+            brokk_bifrost_store::analyzer::store::StoreError::cancelled(
                 "diff endpoint analysis cancelled"
             )
         ));
@@ -4096,7 +4150,12 @@ fn omit_endpoint(
             incomplete.push(unavailable("source read failed"));
             continue;
         };
-        let adapter = light_adapter(language).expect("light language has an adapter");
+        let adapter = brokk_bifrost_analysis::analyzer::languages::language_support_for_hook(
+            language,
+            "light_adapter",
+        )
+        .and_then(|support| support.light_adapter_for_project(Arc::clone(&project)))
+        .expect("light language has an adapter");
         let mut parser = tree_sitter::Parser::new();
         if !brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::set_parser_for_file(
             &mut parser,
@@ -4179,8 +4238,18 @@ fn omit_endpoint(
                 .or_else(|| unit.signature().map(str::to_string))
                 .unwrap_or_default();
             let name = unit.identifier().to_string();
-            let token_sig =
-                body_token_signature_for_bytes(&source, &name, range.start_byte, range.end_byte);
+            let token_sig = match body_token_signature_for_bytes(
+                &source,
+                &name,
+                range.start_byte,
+                range.end_byte,
+            ) {
+                Ok(signature) => signature,
+                Err(BodyRangeUnavailable) => {
+                    incomplete.push(unavailable("declaration byte range unavailable"));
+                    None
+                }
+            };
             pending_symbols.push((
                 unit.clone(),
                 SymbolSnapshot {
@@ -4218,9 +4287,14 @@ fn omit_endpoint(
         symbols.insert(snapshot.key.clone(), snapshot);
     }
     if !fallback.is_empty() {
-        let analyzer =
-            RevisionAnalyzer::build_with_budget(image, cache, Some(&fallback), budget)
-                .map_err(|error| format!("Failed to build diff endpoint analyzer: {error}"))?;
+        let analyzer = RevisionAnalyzer::build_with_budget(
+            image,
+            cache,
+            Some(&fallback),
+            budget,
+            cancellation,
+        )
+        .map_err(|error| format!("Failed to build diff endpoint analyzer: {error}"))?;
         ensure_omit_not_cancelled(cancellation)?;
         let query = AnalyzerQueryScope::new(analyzer.analyzer());
         symbols.extend(symbol_snapshot_map(analyzer.analyzer(), include_tests));
@@ -4330,8 +4404,11 @@ fn symbol_snapshot_map(
     let _query_scope = AnalyzerQueryScope::new(analyzer);
     let mut out = BTreeMap::new();
     // Read each file at most once: many declarations share a source, and the
-    // body hash only needs the file's text sliced by line range.
-    let mut file_text: HashMap<PathBuf, Option<String>> = HashMap::new();
+    // body hash only needs the file's text sliced by byte range. The text is the
+    // endpoint's selected source and must match the bytes its ranges were
+    // indexed from; an unavailable file is cached as such, so every declaration
+    // in it lacks a signature and the cause is recorded once per file.
+    let mut file_text: HashMap<ProjectFile, Option<Arc<str>>> = HashMap::new();
     for unit in analyzer.all_declarations() {
         if unit.is_synthetic() {
             continue;
@@ -4375,13 +4452,26 @@ fn symbol_snapshot_map(
             .or_else(|| unit.signature().map(str::to_string))
             .unwrap_or_default();
         let name = unit.identifier().to_string();
-        let token_sig = file_text
-            .entry(unit.source().abs_path())
-            .or_insert_with(|| unit.source().read_to_string().ok())
-            .as_deref()
-            .and_then(|text| {
-                body_token_signature_for_bytes(text, &name, range.start_byte, range.end_byte)
-            });
+        let text = file_text.entry(unit.source().clone()).or_insert_with(|| {
+            let text = selected_indexed_source(analyzer, unit.source()).ok();
+            if text.is_none() {
+                analyzer.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(
+                    unit.source().clone(),
+                ));
+            }
+            text
+        });
+        let token_sig = text.as_deref().and_then(|text| {
+            match body_token_signature_for_bytes(text, &name, range.start_byte, range.end_byte) {
+                Ok(signature) => signature,
+                Err(BodyRangeUnavailable) => {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(
+                        unit.source().clone(),
+                    ));
+                    None
+                }
+            }
+        });
         out.insert(
             key.clone(),
             SymbolSnapshot {
@@ -4718,21 +4808,32 @@ fn within_fuzzy_weight_ratio(weight_a: f64, weight_b: f64) -> bool {
 /// already carry exact UTF-8 byte offsets, so this slices once. The symbol's
 /// own name is blanked and the slice is tokenized into word/number runs and
 /// punctuation; bodies with fewer than two non-blank lines are too weak to
-/// identify a move and return `None`.
+/// identify a move and return `Ok(None)`.
+///
+/// The byte range is sliced before any token work, so a range the source cannot
+/// address (past its end, inverted, or inside a UTF-8 sequence) is an error
+/// rather than a trivial body: it means the range and the source disagree, and
+/// no signature coverage exists for the declaration.
 fn body_token_signature_for_bytes(
     source: &str,
     name: &str,
     start_byte: usize,
     end_byte: usize,
-) -> Option<Vec<String>> {
-    let body = source.get(start_byte..end_byte)?;
+) -> Result<Option<Vec<String>>, BodyRangeUnavailable> {
+    let body = source
+        .get(start_byte..end_byte)
+        .ok_or(BodyRangeUnavailable)?;
     let mut tokens = Vec::new();
     let mut non_blank_lines = 0;
     for line in body.lines() {
         tokenize_body_line(line, name, &mut tokens, &mut non_blank_lines);
     }
-    finish_body_token_signature(tokens, non_blank_lines)
+    Ok(finish_body_token_signature(tokens, non_blank_lines))
 }
+
+/// A declaration byte range that its source cannot slice.
+#[derive(Debug)]
+struct BodyRangeUnavailable;
 
 fn tokenize_body_line(
     line: &str,
@@ -5224,7 +5325,9 @@ fn diff_call_edges(
     // of the other side would read as added or removed. An absent graph or pass
     // classifies nothing; `DiffCallAnalysis` reports the
     // result incomplete. A graph that is present but incomplete still holds its
-    // proven edges, and keeps the classification below (#2584).
+    // proven edges, and keeps the full-file classification below (#2584) as a
+    // best-effort delta: `call_analysis` reports it incomplete, and
+    // `score_diff` carries that into its own result (#17723).
     let absence = [GraphAbsence::of(before), GraphAbsence::of(after)];
     let absent = |edge: &UsageGraphEdge| absence.iter().any(|side| side.hides(edge));
     for (key, edge) in &new {
@@ -5429,17 +5532,17 @@ fn kind_name(kind: CodeUnitType) -> &'static str {
 
 /// Correspond the declarations of two committed revisions of one workspace.
 ///
-/// Both endpoints are immutable by construction: each revision is exported to a
-/// private temporary directory and analyzed there, so nothing the working tree
-/// does during the comparison can change either side.
+/// Both endpoints are immutable by construction: each revision is analyzed
+/// through a tree-backed image, so nothing the working tree does during the
+/// comparison can change either side.
 ///
-/// Both exports read and write the repository's shared content-addressed
+/// Both images read and write the repository's shared content-addressed
 /// analyzer cache, exactly as the `blast_radius` and `analyze_diff` revision
 /// images do. A comparison of two revisions parses only the blobs the cache has
 /// never seen, and the blobs the two revisions share are parsed once between
 /// them; both sides' work warms every later consumer, including the live
 /// worktree analyzer. The cache is opened from `workspace_root`, never from an
-/// export directory: an export is a self-deleting temp tree with no repository
+/// image's synthetic root: that root names no directory and has no repository
 /// to resolve a cache location from.
 pub fn correspond_revisions(
     workspace_root: &Path,
@@ -5460,15 +5563,19 @@ pub fn correspond_revisions(
     // is done. A host that calls this inside a request budget must pass its
     // own token instead of this one.
     let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
-    let cache = brokk_bifrost_analysis::analyzer::workspace::SharedAnalyzerCache::open_with_budget(
+    let cache = brokk_bifrost_analysis::analyzer::workspace::SharedAnalyzerCache::open_shared(
         workspace_root,
-        &cancellation,
         retention_budget,
     )
     .map_err(|error| error.to_string())?;
     let build = |export: &RevisionExport| {
         export
-            .build_workspace_with_cache(AnalyzerConfig::default(), &cache, cache.retention_budget())
+            .build_workspace_with_cache_and_cancellation(
+                AnalyzerConfig::default(),
+                &cache,
+                cache.retention_budget(),
+                &cancellation,
+            )
             .map_err(|error| format!("Failed to build diff endpoint analyzer: {error}"))
     };
     let base_analyzer = build(&base_export)?;
@@ -5493,6 +5600,25 @@ fn commit_endpoint(commit_id: &str) -> Result<RevisionEndpoint, String> {
 }
 
 #[cfg(test)]
+mod light_adapter_support_tests {
+    use brokk_bifrost_analysis::analyzer::languages::language_support_for_hook;
+    use brokk_bifrost_core::analyzer::model::Language;
+
+    #[test]
+    fn diff_analysis_light_adapter_support_matches_adapter_for_all_languages() {
+        for language in Language::ANALYZABLE {
+            let support = language_support_for_hook(language, "supports_light_adapter")
+                .expect("analyzable language support is registered");
+            assert_eq!(
+                support.supports_light_adapter(),
+                support.light_adapter().is_some(),
+                "light adapter capability mismatch for {language:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 #[path = "diff_analysis/revision_project_contract.rs"]
 mod revision_project_contract;
 
@@ -5500,8 +5626,6 @@ mod revision_project_contract;
 mod tests {
 
     use crate::diff_analysis::AnalyzeDiffParams;
-
-    use crate::diff_analysis::ImageCheckout;
 
     use crate::diff_analysis::BODY_MOVE_SIMILARITY_THRESHOLD;
 
@@ -5520,14 +5644,14 @@ mod tests {
     use crate::diff_analysis::ImportTarget;
 
     use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_core::analyzer::project::Project;
 
     use crate::diff_analysis::PreparedDiff;
 
     use crate::diff_analysis::RevisionImage;
 
-    use crate::diff_analysis::RevisionTempDir;
-
     use brokk_bifrost_analysis::analyzer::workspace::SharedAnalyzerCache;
+    use brokk_bifrost_analysis::revision_input::image::RevisionImageProject;
 
     use crate::diff_analysis::Snapshot;
 
@@ -5555,8 +5679,6 @@ mod tests {
 
     use crate::diff_analysis::build_analyzer;
 
-    use crate::diff_analysis::create_private_dirs;
-
     use crate::diff_analysis::diff_local_idf;
 
     use crate::diff_analysis::pair_endpoints;
@@ -5567,7 +5689,7 @@ mod tests {
 
     use crate::diff_analysis::worktree_files;
 
-    use crate::diff_analysis::write_private_file;
+    use brokk_bifrost_analysis::revision_input::image::EphemeralOdbDir;
 
     use brokk_bifrost_core::gitblob::test_repo;
 
@@ -5591,7 +5713,7 @@ mod tests {
                 include_tests: true,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect("sentinel analyze_diff failed");
@@ -5604,7 +5726,7 @@ mod tests {
                 include_tests: true,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect("explicit-target analyze_diff failed");
@@ -5639,7 +5761,7 @@ mod tests {
                 call_edges: crate::diff_analysis::DiffCallEdges::Omit,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -5796,7 +5918,7 @@ mod tests {
             dir.path(),
             DiffEndpointParams::from(&params),
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -5809,9 +5931,9 @@ mod tests {
             full.context.target_analyzer.analyzer(),
             true,
         );
-        let mut expected_before_production =
+        let expected_before_production =
             crate::diff_analysis::symbol_snapshot_map(full.context.base_analyzer.analyzer(), false);
-        let mut expected_after_production = crate::diff_analysis::symbol_snapshot_map(
+        let expected_after_production = crate::diff_analysis::symbol_snapshot_map(
             full.context.target_analyzer.analyzer(),
             false,
         );
@@ -5859,32 +5981,19 @@ mod tests {
                 "fixture did not exercise {language} declarations"
             );
         }
-        // Cargo context proves conventional/custom roots production in the full
-        // analyzer. Parse-only lacks that context, so Unknown is conservative.
-        // Non-root changed files lack module ancestry in scoped images (#11385).
+        // Light languages may conservatively report unknown test status. Rust
+        // uses the full analyzer and must agree exactly.
         for (parsed, full) in [
             (&before.symbols, &mut expected_before),
             (&after.symbols, &mut expected_after),
         ] {
             for (key, snapshot) in full.iter_mut() {
                 let local = parsed[key].symbol.is_test;
-                assert!(local.is_none() || local == snapshot.symbol.is_test);
-                if snapshot.symbol.language == "rust"
-                    && matches!(snapshot.symbol.name.as_str(), "conventional_root" | "root")
-                {
-                    assert_eq!(snapshot.symbol.is_test, Some(false));
-                    assert_eq!(local, None);
-                }
-                snapshot.symbol.is_test = local;
-            }
-        }
-        for full in [
-            &mut expected_before_production,
-            &mut expected_after_production,
-        ] {
-            for snapshot in full.values_mut() {
-                if snapshot.symbol.language == "rust" && snapshot.symbol.is_test == Some(false) {
-                    snapshot.symbol.is_test = None;
+                if snapshot.symbol.language == "rust" {
+                    assert_eq!(local, snapshot.symbol.is_test);
+                } else {
+                    assert!(local.is_none() || local == snapshot.symbol.is_test);
+                    snapshot.symbol.is_test = local;
                 }
             }
         }
@@ -5916,8 +6025,18 @@ mod tests {
             expected_after_production,
             "target production declarations differ",
         );
+        let mut incomplete = before.incomplete.clone();
+        for entry in &after.incomplete {
+            if !incomplete.contains(entry) {
+                incomplete.push(entry.clone());
+            }
+        }
+        assert!(
+            !incomplete.is_empty(),
+            "fixture must exercise fallback incompleteness"
+        );
         let mut full_result = crate::diff_analysis::DiffAnalysisResult {
-            incomplete: Vec::new(),
+            incomplete,
             call_analysis: crate::diff_analysis::DiffCallAnalysis::omitted(),
             endpoints: crate::diff_analysis::DiffEndpoints {
                 base: prepared.base.label(),
@@ -5943,32 +6062,11 @@ mod tests {
             dir.path(),
             params,
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
-        let mut expected = serde_json::to_value(&mut full_result).unwrap();
-        fn conservative_json(value: &mut serde_json::Value) {
-            match value {
-                serde_json::Value::Object(fields) => {
-                    if fields.get("language").and_then(|v| v.as_str()) == Some("rust")
-                        && fields.get("is_test") == Some(&serde_json::Value::Bool(false))
-                    {
-                        fields.insert("is_test".into(), serde_json::Value::Null);
-                    }
-                    for child in fields.values_mut() {
-                        conservative_json(child);
-                    }
-                }
-                serde_json::Value::Array(items) => {
-                    for child in items {
-                        conservative_json(child);
-                    }
-                }
-                _ => {}
-            }
-        }
-        conservative_json(&mut expected);
+        let expected = serde_json::to_value(&mut full_result).unwrap();
         assert_eq!(serde_json::to_value(light_result).unwrap(), expected);
     }
 
@@ -5976,9 +6074,17 @@ mod tests {
     fn omit_declaration_diff_does_not_open_shared_analyzer_cache() {
         let dir = tempfile::tempdir().unwrap();
         let repo = test_repo::init_repo(dir.path());
-        fs::write(dir.path().join("a.rs"), "pub fn answer() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            dir.path().join("A.java"),
+            "class A { int answer() { return 1; } }\n",
+        )
+        .unwrap();
         test_repo::commit_all(&repo, "base");
-        fs::write(dir.path().join("a.rs"), "pub fn answer() -> u32 { 2 }\n").unwrap();
+        fs::write(
+            dir.path().join("A.java"),
+            "class A { int answer() { return 2; } }\n",
+        )
+        .unwrap();
         test_repo::commit_all(&repo, "target");
         let _blocked_cache =
             brokk_bifrost_analysis::test_support::block_shared_analyzer_cache(dir.path());
@@ -5992,31 +6098,45 @@ mod tests {
                 call_edges: crate::diff_analysis::DiffCallEdges::Omit,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
-        // Parse-only symbols cannot prove a Rust file is production: the
-        // parent module that could gate it is not parsed (#11385).
-        assert!(
-            result
-                .patch_symbols
-                .edited
-                .iter()
-                .any(|pair| pair.after.is_test.is_none())
-        );
-        assert!(result.incomplete.iter().any(|reason| {
-            reason.detail.as_ref().is_some_and(|detail| {
-                detail.contains("test status unknown")
-                    && detail.contains("outside the scoped diff image")
-            })
-        }));
         assert!(
             result
                 .patch_symbols
                 .edited
                 .iter()
                 .any(|pair| pair.after.name == "answer")
+        );
+    }
+
+    #[test]
+    fn omit_rust_diff_requires_shared_analyzer_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::write(dir.path().join("a.rs"), "pub fn answer() -> u32 { 1 }\n").unwrap();
+        test_repo::commit_all(&repo, "base");
+        fs::write(dir.path().join("a.rs"), "pub fn answer() -> u32 { 2 }\n").unwrap();
+        test_repo::commit_all(&repo, "target");
+        let blocked_cache =
+            brokk_bifrost_analysis::test_support::block_shared_analyzer_cache(dir.path());
+        let error = analyze_diff_at_root(
+            dir.path(),
+            AnalyzeDiffParams {
+                base: Some("HEAD~1".into()),
+                target: Some("HEAD".into()),
+                include_tests: true,
+                call_edges: crate::diff_analysis::DiffCallEdges::Omit,
+            },
+            &DiffAnalysisOptions::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .expect_err("a Rust diff must open the shared analyzer cache");
+        brokk_bifrost_analysis::test_support::assert_shared_analyzer_cache_error(
+            &error,
+            &blocked_cache,
         );
     }
 
@@ -6041,7 +6161,7 @@ mod tests {
             dir.path(),
             params.clone(),
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect_err("a Python diff must open the shared analyzer cache");
@@ -6054,7 +6174,7 @@ mod tests {
             dir.path(),
             params,
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -6142,7 +6262,7 @@ mod tests {
             &image,
             true,
             None,
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -6189,12 +6309,12 @@ mod tests {
 
         let image = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit),
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         let files = image.files().iter().cloned().collect::<BTreeSet<_>>();
@@ -6207,38 +6327,85 @@ mod tests {
             ]),
             files
         );
+        // The image names a synthetic root and writes no source: every byte
+        // comes from the repository's object database.
+        assert!(
+            !image.root().exists(),
+            "an immutable image must not export its sources: {}",
+            image.root().display()
+        );
+        let (project, _) = image.project();
+        let second = project
+            .file_by_rel_path(Path::new("deep/one/two/second.ts"))
+            .expect("nested source file");
         assert_eq!(
             "export const second = 2;\n",
-            fs::read_to_string(image.root().join("deep/one/two/second.ts")).unwrap()
+            project.read_source(&second).unwrap()
         );
     }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#7584: a macOS diff-base export rooted under /var did not join with the /private/var paths go list reports"
+        "#7584: an on-disk diff-base export root did not join with the paths go list reports"
     )]
-    fn revision_export_root_is_canonical() {
+    fn revision_export_root_is_a_synthetic_spelling() {
         let dir = tempfile::tempdir().unwrap();
         let repo = test_repo::init_repo(dir.path());
         fs::write(dir.path().join("root.ts"), "export const root = 1;\n").unwrap();
-        let commit = test_repo::commit_all(&repo, "canonical root");
+        let commit = test_repo::commit_all(&repo, "synthetic root");
 
-        let image = RevisionImage::materialize(
+        let first = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit),
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
+        )
+        .unwrap();
+        let second = RevisionImage::materialize(
+            &repo,
+            Snapshot::Commit(commit),
+            None,
+            &[],
+            None,
+            None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
 
-        assert_eq!(image.root().canonicalize().unwrap(), image.root());
+        // No directory is created, and two simultaneous images of one tree
+        // never share a workspace identity.
+        assert!(!first.root().exists(), "{}", first.root().display());
+        assert!(first.root().is_absolute());
+        assert_ne!(first.root(), second.root());
     }
 
     #[test]
-    fn materialized_revision_source_does_not_reopen_the_object_database() {
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16342: worktree symbol analysis followed internal file symlinks instead of matching commit-image exclusion"
+    )]
+    fn worktree_symbol_analysis_excludes_internal_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::write(dir.path().join("real.py"), "def real_fn():\n    return 1\n").unwrap();
+        std::os::unix::fs::symlink("real.py", dir.path().join("alias.py")).unwrap();
+        let commit = test_repo::commit_all(&repo, "symlink alias");
+
+        let paths = vec!["alias.py".to_owned(), "real.py".to_owned()];
+        let worktree =
+            RevisionImage::materialize_symbols(&repo, Snapshot::Worktree, &paths, &[]).unwrap();
+        let committed =
+            RevisionImage::materialize_symbols(&repo, Snapshot::Commit(commit), &paths, &[])
+                .unwrap();
+
+        assert_eq!(worktree.files(), &[PathBuf::from("real.py")]);
+        assert_eq!(committed.files(), worktree.files());
+    }
+
+    #[test]
+    fn materialized_revision_source_reads_the_object_database() {
         let dir = tempfile::tempdir().unwrap();
         let repo = test_repo::init_repo(dir.path());
         fs::write(dir.path().join("root.ts"), "export const root = 1;\n").unwrap();
@@ -6251,8 +6418,9 @@ mod tests {
         )
         .unwrap();
 
+        // The repository handle is not needed after materialization: the image
+        // reopens the object database it was built over when it reads.
         drop(repo);
-        fs::rename(dir.path().join(".git"), dir.path().join("git-hidden")).unwrap();
 
         let (project, _) = image.project();
         let source = project.file_by_rel_path(Path::new("root.ts")).unwrap();
@@ -6263,7 +6431,7 @@ mod tests {
     }
 
     #[test]
-    fn file_dependency_export_writes_only_configuration_inputs() {
+    fn file_dependency_image_names_its_ecosystem_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let repo = test_repo::init_repo(dir.path());
         fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -6278,33 +6446,24 @@ mod tests {
 
         let image = RevisionImage::materialize_file_dependencies(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit),
             &BTreeSet::from([Language::JavaScript, Language::TypeScript]),
             &[],
         )
         .unwrap();
 
-        // The manifest is a real file: several dependency resolvers open it
-        // with `std::fs` rather than through the project.
-        assert_eq!(
-            fs::read_to_string(image.root().join("package.json")).unwrap(),
-            "{\"name\":\"fixture\"}\n"
+        assert!(
+            !image.root().exists(),
+            "a file-dependency image must not export its sources: {}",
+            image.root().display()
         );
-        // Source blobs are not inflated. The paths exist so module resolution
-        // can find them; the bytes stay in the repository.
-        for source in ["src/main.ts", "src/shared.js"] {
-            let path = image.root().join(source);
-            assert!(path.is_file(), "{source} must exist for module resolution");
-            assert_eq!(
-                fs::metadata(&path).unwrap().len(),
-                0,
-                "{source} must not be inflated into the export"
-            );
-        }
+        let files = image.files().iter().cloned().collect::<BTreeSet<_>>();
+        assert!(files.contains(Path::new("src/main.ts")));
+        assert!(files.contains(Path::new("src/shared.js")));
+        assert!(files.contains(Path::new("package.json")));
 
-        // The project still serves the revision's real source for every named
-        // file, so nothing downstream sees the empty placeholder.
+        // The project serves the revision's real bytes for every named file,
+        // including the manifest several dependency resolvers open by path.
         let (project, _) = image.project();
         let main = project.file_by_rel_path(Path::new("src/main.ts")).unwrap();
         assert_eq!(
@@ -6357,12 +6516,12 @@ mod tests {
 
         let exact = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit),
             Some(&paths),
             &[],
             None,
             Some(&brokk_bifrost_core::retention_budget::RetentionBudget::for_tests()),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         assert!(exact.files().contains(&PathBuf::from("pkgb/b.go")));
@@ -6370,7 +6529,7 @@ mod tests {
 
     #[test]
     fn zero_argument_worktree_diff_starts_at_the_default_branch_merge_base() {
-        let temp = RevisionTempDir::new("default-branch-merge-base").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let repo = Repository::init(root).unwrap();
         let signature = git2::Signature::now("Tester", "tester@example.com").unwrap();
@@ -6428,7 +6587,7 @@ mod tests {
             root,
             AnalyzeDiffParams::default(),
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -6584,8 +6743,8 @@ mod tests {
         test_repo::commit_all(&repo, "commit 2")
     }
 
-    /// Materialize the changed-file-scoped image of `commit`, whose export runs
-    /// the import expansion, and report the files the expansion settled on.
+    /// Materialize the changed-file-scoped image of `commit`, whose selection
+    /// runs the import expansion, and report the files it settled on.
     fn expanded_image_files(
         repo: &Repository,
         commit: Oid,
@@ -6594,12 +6753,12 @@ mod tests {
         let paths = ["pkga/a.go".to_string()];
         let image = RevisionImage::materialize(
             repo,
-            ImageCheckout::of_root(repo),
             Snapshot::Commit(commit),
             Some(&paths),
             &[],
             cache,
             Some(&brokk_bifrost_core::retention_budget::RetentionBudget::for_tests()),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         image.files().iter().cloned().collect()
@@ -6615,8 +6774,14 @@ mod tests {
         let root = dir.path();
         let head = go_import_expansion_repo(root);
         let repo = Repository::open(root).unwrap();
-        let cache = SharedAnalyzerCache::open(root, &CancellationToken::default())
-            .expect("the fixture is a git repository");
+        let cache = SharedAnalyzerCache::open_shared(
+            root,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::new(
+                brokk_bifrost_analysis::analyzer::AnalyzerConfig::default()
+                    .retention_budget_bytes(),
+            ),
+        )
+        .expect("the fixture is a git repository");
 
         let cold = expanded_image_files(&repo, head, Some(&cache));
         let after_cold = cache_row_count(root, "blobs");
@@ -6637,8 +6802,8 @@ mod tests {
             after_cold, after_warm,
             "a warm expansion must publish no new blobs"
         );
-        // Both export directories are gone, so any surviving workspace row
-        // names a path that no longer exists.
+        // Both images name synthetic roots that write no source, so any
+        // surviving workspace row would describe a view nobody can read.
         assert_eq!(0, cache_row_count(root, "workspace_heads"));
         assert_eq!(0, cache_row_count(root, "workspace_revisions"));
         assert_eq!(0, cache_row_count(root, "workspace_file_versions"));
@@ -6667,7 +6832,7 @@ mod tests {
                 include_tests: true,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect("analyze_diff failed");
@@ -6716,7 +6881,7 @@ mod tests {
                 include_tests: true,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect("sentinel analyze_diff failed");
@@ -6755,9 +6920,11 @@ mod tests {
         .unwrap();
 
         let repo = Repository::init(dir.path()).unwrap();
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path())
+            .expect("filesystem project");
         let files = worktree_files(
             &repo,
-            dir.path(),
+            &project,
             &["a.ts".to_string()],
             &brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024 * 1024),
         )
@@ -6792,9 +6959,11 @@ mod tests {
         .unwrap();
 
         let repo = Repository::init(dir.path()).unwrap();
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path())
+            .expect("filesystem project");
         let files = worktree_files(
             &repo,
-            dir.path(),
+            &project,
             &["a.ts".to_string()],
             &brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024 * 1024),
         )
@@ -6911,7 +7080,7 @@ mod tests {
                 include_tests: true,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect("analyze_diff failed");
@@ -6976,7 +7145,7 @@ mod tests {
                 include_tests: true,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect("analyze_diff failed");
@@ -7010,6 +7179,217 @@ mod tests {
              dependency_symbols, got {:?}",
             result.dependency_symbols
         );
+    }
+
+    fn unresolved_js_import_expansion(
+        specifier: &str,
+        target: &str,
+        competing_target: Option<&str>,
+        package: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = test_repo::init_repo(root);
+        fs::create_dir_all(root.join("client")).unwrap();
+        fs::create_dir_all(root.join(Path::new(target).parent().unwrap())).unwrap();
+        fs::write(
+            root.join("client/main.js"),
+            format!("const value = require('{specifier}');\nexport {{ value }};\n"),
+        )
+        .unwrap();
+        fs::write(root.join(target), "export const value = 1;\n").unwrap();
+        if let Some(competing_target) = competing_target {
+            fs::create_dir_all(root.join(Path::new(competing_target).parent().unwrap())).unwrap();
+            fs::write(root.join(competing_target), "export const other = 1;\n").unwrap();
+        }
+        if package {
+            fs::write(root.join("pkg/package.json"), "{\"main\":\"entry.cjs\"}\n").unwrap();
+        }
+        let commit = test_repo::commit_all(&repo, "fixture");
+        let paths = ["client/main.js".to_string()];
+        let image = RevisionImage::materialize(
+            &repo,
+            Snapshot::Commit(commit),
+            Some(&paths),
+            &[],
+            None,
+            Some(&brokk_bifrost_core::retention_budget::RetentionBudget::for_tests()),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let committed: BTreeSet<_> = image.files().iter().cloned().collect();
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(root).unwrap();
+        let working: BTreeSet<_> = worktree_files(
+            &repo,
+            &project,
+            &paths,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        for files in [&committed, &working] {
+            assert!(files.contains(Path::new("client/main.js")), "{files:?}");
+            assert!(files.contains(Path::new(target)), "{files:?}");
+            if let Some(competing_target) = competing_target {
+                assert!(
+                    files.contains(Path::new(competing_target)),
+                    "missing competing target {competing_target}: {files:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18752: 30a38dbd7ee dropped the directory index that master's package selection kept"
+    )]
+    fn unresolved_commonjs_package_expands_on_both_endpoints() {
+        unresolved_js_import_expansion("../pkg", "pkg/entry.cjs", Some("pkg/index.js"), true);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18752: 30a38dbd7ee dropped the literal uppercase file that master's selection kept"
+    )]
+    fn unresolved_uppercase_extension_expands_on_both_endpoints() {
+        unresolved_js_import_expansion(
+            "../lib/worker.TS",
+            "lib/worker.TS",
+            Some("lib/worker.TS.ts"),
+            false,
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18752: c3a16e9f68e missed a TypeScript target imported from JavaScript"
+    )]
+    fn javascript_import_expands_typescript_on_both_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = test_repo::init_repo(root);
+        fs::create_dir_all(root.join("client")).unwrap();
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::write(
+            root.join("client/main.js"),
+            "import { run } from '../lib/worker.ts';\nexport const x = run();\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("lib/worker.ts"),
+            "export function run() { return 1; }\n",
+        )
+        .unwrap();
+        let commit = test_repo::commit_all(&repo, "fixture");
+        let paths = ["client/main.js".to_string()];
+        let image = RevisionImage::materialize(
+            &repo,
+            Snapshot::Commit(commit),
+            Some(&paths),
+            &[],
+            None,
+            Some(&brokk_bifrost_core::retention_budget::RetentionBudget::for_tests()),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let committed: BTreeSet<_> = image.files().iter().cloned().collect();
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(root).unwrap();
+        let working: BTreeSet<_> = worktree_files(
+            &repo,
+            &project,
+            &paths,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        for files in [&committed, &working] {
+            assert!(files.contains(Path::new("client/main.js")), "{files:?}");
+            assert!(files.contains(Path::new("lib/worker.ts")), "{files:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typescript_import_expansion_uses_resolver_groups_on_both_endpoints() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = test_repo::init_repo(root);
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::create_dir_all(root.join("outer/sub")).unwrap();
+        fs::create_dir_all(root.join("worker.js")).unwrap();
+        for path in [
+            "index.ts",
+            "outer/index.ts",
+            "outer/sub/index.ts",
+            "a.mts",
+            "a.ts",
+            "w.cts",
+            "w.mts",
+            "w.ts",
+            "worker.ts",
+            "worker.js/extra.ts",
+            "pkg/index.ts",
+            "pkg/extra.ts",
+            "types.d.mts",
+            "escape.ts",
+        ] {
+            fs::write(root.join(path), "export const value = 1;\n").unwrap();
+        }
+        symlink("a.ts", root.join("linked.ts")).unwrap();
+        fs::write(root.join("main.ts"), "import '.'; import './a.mjs'; import './w.cjs'; import './worker.ts'; import './pkg'; import './types.d.mts'; import '../escape.ts'; import './linked.ts';\n").unwrap();
+        fs::write(root.join("outer/sub/main.ts"), "import '..'; import '.';\n").unwrap();
+        let commit = test_repo::commit_all(&repo, "fixture");
+        let paths = ["main.ts".to_string(), "outer/sub/main.ts".to_string()];
+        let image = RevisionImage::materialize(
+            &repo,
+            Snapshot::Commit(commit),
+            Some(&paths),
+            &[],
+            None,
+            Some(&brokk_bifrost_core::retention_budget::RetentionBudget::for_tests()),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let committed: BTreeSet<_> = image.files().iter().cloned().collect();
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(root).unwrap();
+        let working: BTreeSet<_> = worktree_files(
+            &repo,
+            &project,
+            &paths,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        for files in [&committed, &working] {
+            for path in [
+                "main.ts",
+                "outer/sub/main.ts",
+                "index.ts",
+                "outer/index.ts",
+                "outer/sub/index.ts",
+                "a.mts",
+                "a.ts",
+                "w.cts",
+                "w.ts",
+                "worker.ts",
+                "pkg/index.ts",
+                "pkg/extra.ts",
+                "types.d.mts",
+            ] {
+                assert!(files.contains(Path::new(path)), "missing {path}: {files:?}");
+            }
+            for path in ["w.mts", "worker.js/extra.ts", "escape.ts"] {
+                assert!(
+                    !files.contains(Path::new(path)),
+                    "unexpected {path}: {files:?}"
+                );
+            }
+        }
+        assert!(!committed.contains(Path::new("linked.ts")), "{committed:?}");
     }
 
     /// A committed endpoint is a path-restricted image, so its listing keeps the
@@ -7110,6 +7490,45 @@ mod tests {
                 crate::diff_analysis::DiffCallStatus::Incomplete
             ));
         }
+        // score_diff sums nothing from the absent side and must not read
+        // that zero as a complete answer.
+        assert_scored_call_gap(&before, &after);
+    }
+
+    /// The gap `score_diff` reports for its changed-file call analysis over
+    /// these graphs, naming each endpoint's reason codes (#17723).
+    fn assert_scored_call_gap(
+        before: &crate::searchtools::UsageGraphResult,
+        after: &crate::searchtools::UsageGraphResult,
+    ) {
+        fn codes(graph: &crate::searchtools::UsageGraphResult) -> Vec<&str> {
+            graph
+                .incomplete_reasons
+                .iter()
+                .map(|reason| reason.code.as_str())
+                .collect()
+        }
+        let gap = crate::diff_scoring::call_analysis_incomplete(
+            &crate::diff_analysis::DiffCallAnalysis::from_graphs(
+                crate::diff_analysis::DiffCallEdges::ChangedFiles,
+                before,
+                after,
+            ),
+        )
+        .expect("an incomplete call graph is a scored gap");
+        assert_eq!(
+            gap.reason,
+            crate::result_incomplete::ToolResultIncompleteReason::SemanticEvidenceIncomplete
+        );
+        let detail = gap.detail.expect("call-graph gap detail");
+        assert!(
+            detail.contains(&format!(
+                "(base reasons: {:?}; target reasons: {:?})",
+                codes(before),
+                codes(after)
+            )),
+            "{detail}"
+        );
     }
 
     /// One refused pass hid the call deltas of every language: the whole graph
@@ -7136,7 +7555,7 @@ mod tests {
             fn excluded_sources(
                 &self,
                 _analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-            ) -> brokk_bifrost_analysis::analyzer::store::Result<
+            ) -> brokk_bifrost_store::analyzer::store::Result<
                 Vec<(brokk_bifrost_core::analyzer::model::ProjectFile, String)>,
             > {
                 Ok(Vec::new())
@@ -7159,7 +7578,7 @@ mod tests {
                 _analyzer: &dyn IAnalyzer,
                 _admitted_callers: &[ProjectFile],
                 _cancellation: &CancellationToken,
-            ) -> brokk_bifrost_analysis::analyzer::store::Result<
+            ) -> brokk_bifrost_store::analyzer::store::Result<
                 SelectedWorkspaceUsageGraphProjectionOutcome,
             > {
                 unreachable!("a reported input failure must stop the projection")
@@ -7214,7 +7633,7 @@ mod tests {
                 analyzer.analyzer(),
                 params(),
                 passes,
-                &CancellationToken::default(),
+                &brokk_bifrost_core::cancellation::CancellationToken::default(),
             )
         };
         write("old", "helper");
@@ -7294,6 +7713,9 @@ mod tests {
                 crate::diff_analysis::DiffCallAnalysis::from_graphs(scope, &before, &after).status,
                 crate::diff_analysis::DiffCallStatus::Incomplete
             ));
+            // The surviving pass's deltas still score, and the score names
+            // the target's refusal.
+            assert_scored_call_gap(&before, &after);
         }
     }
 
@@ -7334,7 +7756,7 @@ mod tests {
                 include_tests: true,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect("analyze_diff failed")
@@ -7344,8 +7766,12 @@ mod tests {
     /// symbol body takes. The df pool is just the two bodies, the smallest
     /// diff-local pool a scored pair can occur in.
     fn similarity(a_name: &str, a_src: &str, b_name: &str, b_src: &str) -> f64 {
-        let a = body_token_signature_for_bytes(a_src, a_name, 0, a_src.len()).unwrap();
-        let b = body_token_signature_for_bytes(b_src, b_name, 0, b_src.len()).unwrap();
+        let a = body_token_signature_for_bytes(a_src, a_name, 0, a_src.len())
+            .unwrap()
+            .unwrap();
+        let b = body_token_signature_for_bytes(b_src, b_name, 0, b_src.len())
+            .unwrap()
+            .unwrap();
         let idf = diff_local_idf([a.as_slice(), b.as_slice()].into_iter());
         body_similarity(&a, &b, &idf)
     }
@@ -7471,7 +7897,7 @@ mod tests {
             fqn,
             name,
             path,
-            body_token_signature_for_bytes(src, name, 0, src.len()),
+            body_token_signature_for_bytes(src, name, 0, src.len()).unwrap(),
         )
     }
 
@@ -7733,7 +8159,7 @@ mod tests {
                 include_tests: true,
             },
             &crate::diff_analysis::DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect("analyze_diff failed");
@@ -7763,24 +8189,15 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_materialization_uses_private_permissions() {
-        let temp = RevisionTempDir::new("permissions").unwrap();
-        let nested = temp.path().join("nested").join("source");
-        create_private_dirs(temp.path(), &nested).unwrap();
-        let file = nested.join("lib.go");
-        write_private_file(&file, b"package sample\n").unwrap();
+    fn immutable_object_directory_uses_private_permissions() {
+        // The only private directory a revision image owns is the isolated
+        // bare object database. No revision source is materialized, so there
+        // is no source directory or file permission to check.
+        let temp = EphemeralOdbDir::new("permissions").unwrap();
 
         assert_eq!(
             fs::metadata(temp.path()).unwrap().permissions().mode() & 0o777,
             0o700
-        );
-        assert_eq!(
-            fs::metadata(nested).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(file).unwrap().permissions().mode() & 0o777,
-            0o600
         );
     }
 
@@ -7822,7 +8239,6 @@ mod tests {
         let selected = BTreeSet::from([Language::JavaScript, Language::TypeScript]);
         let image = RevisionImage::materialize_file_dependencies(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit),
             &selected,
             &[],
@@ -7844,7 +8260,6 @@ mod tests {
 
         let csharp_image = RevisionImage::materialize_file_dependencies(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit),
             &BTreeSet::from([Language::CSharp]),
             &[],
@@ -7869,7 +8284,6 @@ mod tests {
         let mixed_commit = test_repo::commit_all(&repo, "mixed ecosystem");
         let mixed_image = RevisionImage::materialize_file_dependencies(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(mixed_commit),
             &BTreeSet::from([Language::Go, Language::Python]),
             &[],
@@ -7883,16 +8297,16 @@ mod tests {
         );
         assert!(mixed_image.files().contains(&PathBuf::from("go.mod")));
 
-        // The complete exporter remains an independent contract for callers
-        // that need every regular tree file.
+        // The complete materializer remains an independent contract for
+        // callers that need every regular tree file.
         let complete = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit),
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         let complete_files = complete.files().iter().cloned().collect::<BTreeSet<_>>();
@@ -7907,7 +8321,7 @@ mod tests {
     )]
     fn revision_image_rust_listing_certifies_only_supplied_entries() {
         use crate::diff_analysis::{RevisionAnalyzer, WorkspaceFileOmissionReason};
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_store::analyzer::store::{
             WorkspaceId, rust_source_listing_derivation_identity,
         };
 
@@ -7928,10 +8342,9 @@ mod tests {
         // filesystem symlink privileges.
         builder.insert("omitted.rs", link, 0o120000).unwrap();
         let omitted_tree = builder.write().unwrap();
-        // An initialized submodule's files are workspace source the image does
-        // not supply. An uninitialized one, like Bat's 93 asset submodules,
-        // contributes no source to the working-tree listing either, so it must
-        // not make a diff base's listing incomplete (#10552).
+        // A pinned gitlink is opaque: the pinned provider never supplies its
+        // subtree, so whether the live checkout initialized it has no say, and
+        // what an image omits below it is unknown (#14869).
         let mut builder = repo.treebuilder(Some(&tree)).unwrap();
         builder.insert("vendored", commit, 0o160000).unwrap();
         let gitlink_tree = builder.write().unwrap();
@@ -7954,7 +8367,14 @@ mod tests {
         let rust = BTreeSet::from([Language::Rust]);
         let manifest_only = ["Cargo.toml".to_owned()];
         let listing_complete = |image: &RevisionImage| {
-            let analyzer = RevisionAnalyzer::build_with_budget(image, None, None, &budget).unwrap();
+            let analyzer = RevisionAnalyzer::build_with_budget(
+                image,
+                None,
+                None,
+                &budget,
+                &brokk_bifrost_core::cancellation::CancellationToken::default(),
+            )
+            .unwrap();
             let store = analyzer.workspace.store().unwrap();
             let snapshots = store
                 .workspace_snapshots_for_current_languages(
@@ -7971,12 +8391,12 @@ mod tests {
             (
                 RevisionImage::materialize(
                     &repo,
-                    ImageCheckout::of_root(&repo),
                     Snapshot::Commit(commit),
                     None,
                     &[],
                     None,
                     None,
+                    &brokk_bifrost_core::cancellation::CancellationToken::default(),
                 ),
                 true,
                 None,
@@ -7984,12 +8404,12 @@ mod tests {
             (
                 RevisionImage::materialize(
                     &repo,
-                    ImageCheckout::of_root(&repo),
                     Snapshot::Tree(omitted_tree),
                     None,
                     &[],
                     None,
                     None,
+                    &brokk_bifrost_core::cancellation::CancellationToken::default(),
                 ),
                 false,
                 Some(("omitted.rs", WorkspaceFileOmissionReason::Symlink)),
@@ -7997,12 +8417,12 @@ mod tests {
             (
                 RevisionImage::materialize(
                     &repo,
-                    ImageCheckout::of_root(&repo),
                     Snapshot::Tree(gitlink_tree),
                     None,
                     &[],
                     None,
                     None,
+                    &brokk_bifrost_core::cancellation::CancellationToken::default(),
                 ),
                 false,
                 Some(("vendored", WorkspaceFileOmissionReason::Unknown)),
@@ -8010,20 +8430,19 @@ mod tests {
             (
                 RevisionImage::materialize(
                     &repo,
-                    ImageCheckout::of_root(&repo),
                     Snapshot::Tree(uninitialized_tree),
                     None,
                     &[],
                     None,
                     None,
+                    &brokk_bifrost_core::cancellation::CancellationToken::default(),
                 ),
-                true,
-                None,
+                false,
+                Some(("uninitialized", WorkspaceFileOmissionReason::Unknown)),
             ),
             (
                 RevisionImage::materialize_file_dependencies(
                     &repo,
-                    ImageCheckout::of_root(&repo),
                     Snapshot::Commit(commit),
                     &rust,
                     &[],
@@ -8034,12 +8453,12 @@ mod tests {
             (
                 RevisionImage::materialize(
                     &repo,
-                    ImageCheckout::of_root(&repo),
                     Snapshot::Commit(commit),
                     Some(&manifest_only[..]),
                     &[],
                     None,
                     Some(&budget),
+                    &brokk_bifrost_core::cancellation::CancellationToken::default(),
                 ),
                 false,
                 Some(("", WorkspaceFileOmissionReason::BoundedTree)),
@@ -8047,7 +8466,11 @@ mod tests {
         ] {
             let image = image.unwrap();
             let (project, _) = image.project();
-            let (_, omissions) = project.all_files_with_omissions().unwrap();
+            let omissions = project
+                .all_files_with_omissions()
+                .unwrap()
+                .omissions()
+                .clone();
             match omitted {
                 None => assert!(omissions.is_empty(), "{omissions:?}"),
                 Some((path, reason)) => assert!(
@@ -8066,7 +8489,11 @@ mod tests {
         // and not in either image.
         let omitted_by = |image: &RevisionImage| {
             let (project, _) = image.project();
-            let (_, omissions) = project.all_files_with_omissions().unwrap();
+            let omissions = project
+                .all_files_with_omissions()
+                .unwrap()
+                .omissions()
+                .clone();
             assert_eq!(omissions.len(), 1, "{omissions:?}");
             assert_eq!(
                 omissions[0].reason,
@@ -8087,12 +8514,12 @@ mod tests {
         assert_eq!(omitted_by(&symbols), ["README.md"]);
         let whole = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit),
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         let cargo = repo
@@ -8103,35 +8530,54 @@ mod tests {
             .get_name("Cargo.toml")
             .unwrap()
             .id();
-        let scoped = RevisionImage::hardlink_subset(
+        let scoped = RevisionImage::bounded_subset_from_whole(
             &whole,
             &tree,
-            RevisionTempDir::new("scoped").unwrap(),
+            RevisionImageProject::synthetic_revision_root("diff-target-scope", tree.id().into()),
             vec![(PathBuf::from("Cargo.toml"), cargo)],
-        );
+        )
+        .unwrap();
         assert_eq!(omitted_by(&scoped), ["README.md"]);
+        assert!(
+            !scoped.root().exists(),
+            "a scoped image names a synthetic root and writes no source"
+        );
 
-        // A historical gitlink whose path is now a regular file is
-        // uninitialized: no child Git metadata can live under a file.
+        // A pinned gitlink is opaque whatever the live checkout holds at its
+        // path: replacing it with a regular file changes nothing.
         fs::write(dir.path().join("uninitialized"), "not a submodule\n").unwrap();
+        let unknown_gitlink = |image: &RevisionImage| {
+            let (project, _) = image.project();
+            let omissions = project
+                .all_files_with_omissions()
+                .unwrap()
+                .omissions()
+                .clone();
+            assert!(
+                omissions
+                    .iter()
+                    .any(|omission| omission.path == Path::new("uninitialized")
+                        && omission.reason == WorkspaceFileOmissionReason::Unknown),
+                "{omissions:?}"
+            );
+            assert!(!listing_complete(image));
+        };
         let replaced = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Tree(uninitialized_tree),
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
-        let (project, _) = replaced.project();
-        let (_, omissions) = project.all_files_with_omissions().unwrap();
-        assert!(omissions.is_empty(), "{omissions:?}");
-        assert!(listing_complete(&replaced));
+        unknown_gitlink(&replaced);
         fs::remove_file(dir.path().join("uninitialized")).unwrap();
 
-        // A diff's head and base agree on an uninitialized submodule: the
-        // working tree skips it (#3772) and the revision image omits nothing.
+        // A diff base with a pinned gitlink is unknown even where the live
+        // working-tree listing skips the uninitialized submodule (#3772): the
+        // image never consults the checkout.
         fs::remove_dir_all(dir.path().join("vendored")).unwrap();
         fs::create_dir_all(dir.path().join("uninitialized")).unwrap();
         let tree = repo.find_tree(uninitialized_tree).unwrap();
@@ -8150,9 +8596,6 @@ mod tests {
                 &[&parent],
             )
             .unwrap();
-        // A diff between two commits materializes both from an isolated bare
-        // repository, which has no working tree of its own; whether a gitlink
-        // is initialized is read from the live checkout.
         let target_image = |target: String| {
             let prepared = PreparedDiff::at_root_without_cache(
                 dir.path(),
@@ -8161,7 +8604,7 @@ mod tests {
                     target: Some(target),
                 },
                 &DiffAnalysisOptions::default(),
-                &CancellationToken::default(),
+                &brokk_bifrost_core::cancellation::CancellationToken::default(),
                 &budget,
             )
             .unwrap();
@@ -8170,35 +8613,32 @@ mod tests {
         };
         let base = target_image(with_gitlink.to_string());
         let (project, _) = base.project();
-        let (_, base_omissions) = project.all_files_with_omissions().unwrap();
+        let base_omissions = project
+            .all_files_with_omissions()
+            .unwrap()
+            .omissions()
+            .clone();
         use brokk_bifrost_core::analyzer::project::{FilesystemProject, Project};
         let head = FilesystemProject::new(dir.path()).unwrap();
-        let (_, head_omissions) = head.all_files_with_omissions().unwrap();
-        assert!(base_omissions.is_empty(), "{base_omissions:?}");
+        let head_omissions = head.all_files_with_omissions().unwrap().omissions().clone();
+        assert!(
+            base_omissions
+                .iter()
+                .any(|omission| omission.path == Path::new("uninitialized")
+                    && omission.reason == WorkspaceFileOmissionReason::Unknown),
+            "{base_omissions:?}"
+        );
         assert!(head_omissions.is_empty(), "{head_omissions:?}");
-        assert!(listing_complete(&base));
-        // Once the live checkout initializes the submodule, the image omits
-        // its files.
+        assert!(!listing_complete(&base));
+        // Initializing the submodule in the live checkout changes nothing for
+        // the pinned image, and a tree endpoint (`HEAD:packages/app`, a raw
+        // tree id) answers the same.
         fs::write(
             dir.path().join("uninitialized/.git"),
             "gitdir: ../.git/modules/uninitialized\n",
         )
         .unwrap();
-        let unknown_gitlink = |image: &RevisionImage| {
-            let (project, _) = image.project();
-            let (_, omissions) = project.all_files_with_omissions().unwrap();
-            assert!(
-                omissions
-                    .iter()
-                    .any(|omission| omission.path == Path::new("uninitialized")
-                        && omission.reason == WorkspaceFileOmissionReason::Unknown),
-                "{omissions:?}"
-            );
-            assert!(!listing_complete(image));
-        };
         unknown_gitlink(&target_image(with_gitlink.to_string()));
-        // A tree endpoint (`HEAD:packages/app`, a raw tree id) records no place
-        // in the checkout, so even an uninitialized gitlink stays unknown.
         fs::remove_file(dir.path().join("uninitialized/.git")).unwrap();
         unknown_gitlink(&target_image(format!("{with_gitlink}^{{tree}}")));
     }
@@ -8220,20 +8660,18 @@ mod tests {
 
         let image = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit),
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
-        // The rules must come from the revision's blobs, not from the export
-        // directory: the file-dependency image writes its sources as empty
-        // placeholders, so a filesystem read would find no rules there.
-        // Removing the exported copy leaves the object database as the only
-        // source that can still answer.
-        fs::remove_file(image.root().join(".bifrostignore")).unwrap();
+        // The rules must come from the revision's blobs, not from a copy on
+        // disk: an immutable image has no on-disk copy, so the object database
+        // is the only source that can answer.
+        assert!(!image.root().exists(), "{}", image.root().display());
         let (project, _) = image.project();
 
         let generated = PathBuf::from("generated/x.ts");
@@ -8291,7 +8729,7 @@ mod tests {
                 target: None,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -8422,8 +8860,14 @@ mod tests {
         let repo = Repository::open(root).unwrap();
 
         let fallback = expanded_image_files(&repo, head, None);
-        let cache = SharedAnalyzerCache::open(root, &CancellationToken::default())
-            .expect("the fixture is a git repository");
+        let cache = SharedAnalyzerCache::open_shared(
+            root,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::new(
+                brokk_bifrost_analysis::analyzer::AnalyzerConfig::default()
+                    .retention_budget_bytes(),
+            ),
+        )
+        .expect("the fixture is a git repository");
         let shared = expanded_image_files(&repo, head, Some(&cache));
         drop(cache);
 
@@ -8431,6 +8875,762 @@ mod tests {
         assert!(
             cache_row_count(root, "blobs") > 0,
             "the shared run must have used the cache"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#17869: bounded diff omitted tracked Cargo configuration and failed both endpoint analyses"
+    )]
+    fn rust_diff_tracked_cargo_configuration() {
+        for (manifest_dir, config_name, ignored, changed) in [
+            ("", None, false, false),
+            ("", Some(".cargo/config.toml"), false, false),
+            ("nested", Some(".cargo/config"), false, false),
+            ("nested", Some(".cargo/config.toml"), true, false),
+            ("", Some(".cargo/config.toml"), false, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let repo = test_repo::init_repo(root);
+            let package = root.join(manifest_dir);
+            fs::create_dir_all(package.join("src")).unwrap();
+            fs::write(
+                package.join("Cargo.toml"),
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            if let Some(name) = config_name {
+                let config_path = root.join(name);
+                fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+                fs::write(&config_path, "[build]\nrustflags = []\n").unwrap();
+                if ignored {
+                    fs::write(root.join(".gitignore"), ".cargo/\n").unwrap();
+                    let mut index = repo.index().unwrap();
+                    index.add_path(Path::new(name)).unwrap();
+                    index.write().unwrap();
+                }
+            }
+            fs::write(package.join("src/lib.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
+            test_repo::commit_all(&repo, "base");
+            fs::write(package.join("src/lib.rs"), "pub fn value() -> u32 { 2 }\n").unwrap();
+            if changed {
+                fs::write(
+                    root.join(config_name.unwrap()),
+                    "[build]\nrustflags = [\"--cfg=target_revision\"]\n",
+                )
+                .unwrap();
+            }
+            test_repo::commit_all(&repo, "target");
+            if changed {
+                fs::write(
+                    root.join(config_name.unwrap()),
+                    "invalid live checkout config",
+                )
+                .unwrap();
+            }
+            if changed {
+                let target = repo.head().unwrap().peel_to_commit().unwrap();
+                let base = target.parent(0).unwrap();
+                for (commit, expected) in [
+                    (base.id(), b"[build]\nrustflags = []\n".as_slice()),
+                    (
+                        target.id(),
+                        b"[build]\nrustflags = [\"--cfg=target_revision\"]\n".as_slice(),
+                    ),
+                ] {
+                    let image = RevisionImage::materialize_symbols(
+                        &repo,
+                        Snapshot::Commit(commit),
+                        &["src/lib.rs".into()],
+                        &[],
+                    )
+                    .unwrap();
+                    let RevisionImage::Snapshot { project, .. } = image else {
+                        unreachable!()
+                    };
+                    let path = Path::new(config_name.unwrap());
+                    let (file, kind) = project.lookup_literal(path);
+                    assert_eq!(
+                        kind,
+                        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File
+                    );
+                    assert_eq!(
+                        project.read_file_snapshot(&file.unwrap()).unwrap().bytes(),
+                        expected
+                    );
+                }
+            }
+            let mut cold_rows = 0;
+            for run in 0..2 {
+                let result = analyze_diff_at_root(
+                    root,
+                    AnalyzeDiffParams {
+                        base: Some("HEAD~1".into()),
+                        target: Some("HEAD".into()),
+                        include_tests: true,
+                        ..Default::default()
+                    },
+                    &DiffAnalysisOptions::default(),
+                    &CancellationToken::new(),
+                    &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+                )
+                .unwrap();
+                assert!(
+                    result
+                        .patch_symbols
+                        .edited
+                        .iter()
+                        .any(|pair| pair.after.name == "value"),
+                    "{manifest_dir:?} {config_name:?}: {result:#?}"
+                );
+                assert!(
+                    !format!("{result:?}").contains("query_failed"),
+                    "{result:#?}"
+                );
+                let rows = cache_row_count(root, "blobs");
+                if run == 0 {
+                    assert!(rows > 0, "cold run populated shared cache");
+                    cold_rows = rows;
+                } else {
+                    assert_eq!(rows, cold_rows, "warm run reuses cached blobs");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#19869: bounded diff images left Cargo implicit target main.rs unadmitted and failed both endpoint analyses"
+    )]
+    fn bounded_implicit_target_main_metadata() {
+        for (package_dir, layout, variant) in [
+            ("", "tests", "regular"),
+            ("", "examples", "regular"),
+            ("", "benches", "regular"),
+            ("", "src/bin", "regular"),
+            ("", "tests", "fixture"),
+            ("crates/a", "tests", "regular"),
+            ("", "tests", "absent"),
+            ("", "tests", "directory"),
+            ("", "tests", "overlay_modified"),
+            ("", "tests", "overlay_deleted"),
+            #[cfg(unix)]
+            ("", "tests", "symlink"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let repo = test_repo::init_repo(root);
+            let package = root.join(package_dir);
+            let target_dir = package.join(layout).join("foo");
+            fs::create_dir_all(package.join("src")).unwrap();
+            fs::create_dir_all(&target_dir).unwrap();
+            fs::write(
+                package.join("Cargo.toml"),
+                "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .unwrap();
+            fs::write(package.join("src/lib.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
+            let main = target_dir.join("main.rs");
+            match variant {
+                "absent" => (),
+                "directory" => {
+                    fs::create_dir_all(&main).unwrap();
+                    fs::write(main.join("file"), "x").unwrap();
+                }
+                #[cfg(unix)]
+                "symlink" => std::os::unix::fs::symlink("support.rs", &main).unwrap(),
+                _ => fs::write(
+                    &main,
+                    "mod support;\nfn main_only() {}\nfn main() { support::helper(); }\n",
+                )
+                .unwrap(),
+            }
+            fs::write(
+                target_dir.join("support.rs"),
+                "pub fn helper() -> u32 { 1 }\n",
+            )
+            .unwrap();
+            fs::write(target_dir.join("fixture.txt"), "before\n").unwrap();
+            test_repo::commit_all(&repo, "base");
+            if variant == "fixture" {
+                fs::write(target_dir.join("fixture.txt"), "after\n").unwrap();
+            } else {
+                fs::write(
+                    target_dir.join("support.rs"),
+                    "pub fn helper() -> u32 { 2 }\n",
+                )
+                .unwrap();
+            }
+            let overlay = variant.starts_with("overlay_");
+            if !overlay {
+                test_repo::commit_all(&repo, "target");
+            }
+            if variant == "overlay_modified" {
+                fs::write(&main, "fn modified_main() {}\n").unwrap();
+            }
+            if variant == "overlay_deleted" {
+                fs::remove_file(&main).unwrap();
+            }
+            if variant == "regular" || variant == "symlink" {
+                let selected = brokk_bifrost_core::path_utils::workspace_relative_slash_path(
+                    target_dir.join("support.rs").strip_prefix(root).unwrap(),
+                );
+                let main_rel = main.strip_prefix(root).unwrap();
+                let image = RevisionImage::materialize_symbols(
+                    &repo,
+                    Snapshot::Commit(repo.head().unwrap().target().unwrap()),
+                    &[selected],
+                    &[],
+                )
+                .unwrap();
+                assert!(!image.files().contains(&main_rel.to_path_buf()));
+                let RevisionImage::Snapshot { project, .. } = image else {
+                    unreachable!()
+                };
+                let (file, kind) = project.lookup_literal(main_rel);
+                if variant == "symlink" {
+                    assert_eq!(
+                        kind,
+                        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Refused
+                    );
+                } else {
+                    assert_eq!(
+                        kind,
+                        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File
+                    );
+                    assert_eq!(
+                        project.read_file_snapshot(&file.unwrap()).unwrap().bytes(),
+                        b"mod support;\nfn main_only() {}\nfn main() { support::helper(); }\n"
+                    );
+                    if package_dir.is_empty() && layout == "tests" {
+                        let adapter = brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter::for_tests();
+                        let inputs = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer::<brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter>::workspace_configuration_inputs(&*project, &adapter, None).unwrap();
+                        let main_input = inputs
+                            .iter()
+                            .find(|input| input.relative_path() == "tests/foo/main.rs")
+                            .expect("target root captured");
+                        assert_eq!(
+                            main_input.source_bytes(),
+                            b"mod support;\nfn main_only() {}\nfn main() { support::helper(); }\n"
+                        );
+                        let digest = |include_main: bool| {
+                            brokk_bifrost_store::analyzer::store::configuration_digest(
+                                inputs
+                                    .iter()
+                                    .filter(|input| {
+                                        include_main || input.relative_path() != "tests/foo/main.rs"
+                                    })
+                                    .map(|input| {
+                                        (
+                                            input.relative_path(),
+                                            input.content_oid(),
+                                            Some(input.file_present),
+                                        )
+                                    }),
+                            )
+                        };
+                        assert_ne!(
+                            digest(true),
+                            digest(false),
+                            "target root participates in configuration fingerprint"
+                        );
+                    }
+                }
+            }
+            let result = analyze_diff_at_root(
+                root,
+                AnalyzeDiffParams {
+                    base: Some(if overlay { "HEAD" } else { "HEAD~1" }.into()),
+                    target: if overlay { None } else { Some("HEAD".into()) },
+                    include_tests: true,
+                    ..Default::default()
+                },
+                &DiffAnalysisOptions::default(),
+                &CancellationToken::new(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            );
+            let rendered = format!("{result:#?}");
+            if variant == "symlink" {
+                assert!(
+                    result.is_err()
+                        || rendered.contains("refus")
+                        || rendered.contains("nonregular"),
+                    "{rendered}"
+                );
+            } else {
+                let result = result
+                    .unwrap_or_else(|error| panic!("{package_dir} {layout} {variant}: {error:#?}"));
+                assert!(
+                    !rendered.contains("unavailable metadata path"),
+                    "{rendered}"
+                );
+                if variant != "fixture" {
+                    assert!(
+                        result
+                            .patch_symbols
+                            .edited
+                            .iter()
+                            .any(|pair| pair.after.name == "helper"),
+                        "{package_dir} {layout} {variant}: {result:#?}"
+                    );
+                }
+                if overlay {
+                    let symbols = format!("{:?}", result.patch_symbols);
+                    assert!(symbols.contains("main_only"), "{variant}: {symbols}");
+                    if variant == "overlay_modified" {
+                        assert!(symbols.contains("modified_main"), "{symbols}");
+                    } else {
+                        assert!(!symbols.contains("modified_main"), "{symbols}");
+                    }
+                } else {
+                    assert!(!format!("{:?}", result.patch_symbols).contains("main_only"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#19869: bounded diff images left Cargo implicit target main.rs unadmitted and failed both endpoint analyses"
+    )]
+    fn bounded_implicit_target_main_metadata_frozen_overlay() {
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionObjectDatabase,
+            bounded_listing::{BoundedSets, GitTreeResolver},
+        };
+        use brokk_bifrost_core::analyzer::ProjectFile;
+        use brokk_bifrost_core::analyzer::project::{
+            BoundedTreeOmission, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = test_repo::init_repo(root);
+        fs::create_dir_all(root.join("tests/foo")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let main = Path::new("tests/foo/main.rs");
+        let historical = b"mod support;\nfn main() {}\n";
+        fs::write(root.join(main), historical).unwrap();
+        fs::write(root.join("tests/foo/support.rs"), "pub fn helper() {}\n").unwrap();
+        let commit = test_repo::commit_all(&repo, "base");
+        let tree = repo.find_commit(commit).unwrap().tree().unwrap();
+        let selected = ["Cargo.toml", "tests/foo/support.rs"];
+        let entries: Vec<_> = selected
+            .iter()
+            .map(|path| {
+                (
+                    PathBuf::from(path),
+                    tree.get_path(Path::new(path)).unwrap().id(),
+                )
+            })
+            .collect();
+        let objects = Arc::new(RevisionObjectDatabase::new(&repo, &[]));
+
+        for (present, absent, expected) in [
+            (false, false, WorkspacePathKind::File),
+            (true, false, WorkspacePathKind::File),
+            (false, true, WorkspacePathKind::Absent),
+        ] {
+            let record = BoundedTreeOmission::with_overlay(
+                tree.id(),
+                selected.iter().map(|path| (*path).to_owned()),
+                present.then(|| "tests/foo/main.rs".to_owned()),
+                absent.then(|| "tests/foo/main.rs".to_owned()),
+            );
+            let resolver = GitTreeResolver::open(
+                Arc::clone(&objects),
+                BoundedSets {
+                    tree: tree.id(),
+                    materialized: Arc::clone(record.materialized()),
+                    overlay_present: Arc::clone(record.overlay_present()),
+                    overlay_absent: Arc::clone(record.overlay_absent()),
+                    digest: record.digest(),
+                },
+            )
+            .unwrap();
+            let omission = WorkspaceFileOmission {
+                link_target: None,
+                path: PathBuf::new(),
+                reason: WorkspaceFileOmissionReason::BoundedTree,
+                bounded: Some(Arc::new(record.with_resolver(Arc::new(resolver)))),
+            };
+            let image = RevisionImageProject::from_bounded_tree(
+                Arc::clone(&objects),
+                tree.id().into(),
+                root.to_path_buf(),
+                entries.clone(),
+                vec![omission],
+                HostExternalContext::default(),
+                None,
+            )
+            .unwrap();
+            let (file, kind) = image.lookup_literal(main);
+            assert_eq!(kind, expected, "present={present}, absent={absent}");
+            let file =
+                file.unwrap_or_else(|| ProjectFile::new(root.to_path_buf(), main.to_path_buf()));
+            let read = image.read_file_snapshot(&file);
+            if present {
+                let error = read.unwrap_err();
+                assert!(
+                    brokk_bifrost_core::contained_read::refusal(&error).is_some(),
+                    "{error:?}"
+                );
+            } else if absent {
+                assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            } else {
+                assert_eq!(read.unwrap().bytes(), historical);
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#19871: bounded diff images left Go go.sum, go.work.sum and vendor/modules.txt unadmitted and failed analyze_diff"
+    )]
+    fn bounded_go_metadata() {
+        for (metadata, variant) in [
+            ("go.sum", "regular"),
+            ("go.work.sum", "regular"),
+            ("vendor/modules.txt", "regular"),
+            ("sub/go.sum", "regular"),
+            ("sub/vendor/modules.txt", "regular"),
+            ("go.sum", "absent"),
+            ("go.sum", "directory"),
+            ("go.sum", "overlay_modified"),
+            ("go.sum", "overlay_deleted"),
+            ("vendor/modules.txt", "overlay_deleted"),
+            #[cfg(unix)]
+            ("go.sum", "symlink"),
+            #[cfg(unix)]
+            ("vendor/modules.txt", "symlink"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let repo = test_repo::init_repo(root);
+            let module = if metadata.starts_with("sub/") {
+                "sub"
+            } else {
+                ""
+            };
+            fs::create_dir_all(root.join("sub")).unwrap();
+            fs::write(root.join("go.mod"), "module example.com/m\n\ngo 1.21\n").unwrap();
+            fs::write(
+                root.join("sub/go.mod"),
+                "module example.com/m/sub\n\ngo 1.21\n",
+            )
+            .unwrap();
+            let source = Path::new(module).join("a.go");
+            fs::write(
+                root.join(&source),
+                "package a\n\nfunc Helper() int { return 1 }\n",
+            )
+            .unwrap();
+            let path = root.join(metadata);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match variant {
+                "absent" => (),
+                "directory" => {
+                    fs::create_dir_all(&path).unwrap();
+                    fs::write(path.join("file"), "x").unwrap();
+                }
+                #[cfg(unix)]
+                "symlink" => std::os::unix::fs::symlink("go.mod", &path).unwrap(),
+                _ => fs::write(&path, "example.com/dep v1.0.0 h1:abc=\n").unwrap(),
+            }
+            test_repo::commit_all(&repo, "base");
+            fs::write(
+                root.join(&source),
+                "package a\n\nfunc Helper() int { return 2 }\n",
+            )
+            .unwrap();
+            let overlay = variant.starts_with("overlay_");
+            if !overlay {
+                test_repo::commit_all(&repo, "target");
+            }
+            if variant == "overlay_modified" {
+                fs::write(&path, "example.com/dep v2.0.0 h1:def=\n").unwrap();
+            }
+            if variant == "overlay_deleted" {
+                fs::remove_file(&path).unwrap();
+            }
+            let result = analyze_diff_at_root(
+                root,
+                AnalyzeDiffParams {
+                    base: Some(if overlay { "HEAD" } else { "HEAD~1" }.into()),
+                    target: if overlay { None } else { Some("HEAD".into()) },
+                    include_tests: true,
+                    ..Default::default()
+                },
+                &DiffAnalysisOptions::default(),
+                &CancellationToken::new(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            );
+            let rendered = format!("{result:#?}");
+            if matches!(variant, "symlink" | "directory") {
+                // A non-regular metadata entry stays unknown: fail closed.
+                assert!(result.is_err(), "{metadata} {variant}: {rendered}");
+            } else {
+                let result =
+                    result.unwrap_or_else(|error| panic!("{metadata} {variant}: {error:#?}"));
+                assert!(
+                    !rendered.contains("unavailable metadata path"),
+                    "{rendered}"
+                );
+                assert!(
+                    result
+                        .patch_symbols
+                        .edited
+                        .iter()
+                        .any(|pair| pair.after.name == "Helper"),
+                    "{metadata} {variant}: {result:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#19871: bounded diff images left Go go.sum, go.work.sum and vendor/modules.txt unadmitted and failed analyze_diff"
+    )]
+    fn bounded_go_metadata_frozen_overlay_and_pin_set() {
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionObjectDatabase,
+            bounded_listing::{BoundedSets, GitTreeResolver},
+        };
+        use brokk_bifrost_core::analyzer::project::Project;
+        use brokk_bifrost_core::analyzer::project::{
+            BoundedTreeOmission, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+        use brokk_bifrost_core::analyzer::{Language, ProjectFile};
+        use brokk_bifrost_store::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = test_repo::init_repo(root);
+        let names = [
+            "go.mod",
+            "go.sum",
+            "go.work",
+            "go.work.sum",
+            "vendor/modules.txt",
+        ];
+        // `other` has no module or workspace manifest, so the probe never asks
+        // for its metadata; a Rust-only tree has no Go probe at all.
+        for directory in ["", "sub", "other"] {
+            for name in names {
+                if directory == "other" && name == "go.mod" {
+                    continue;
+                }
+                let path = Path::new(directory).join(name);
+                fs::create_dir_all(root.join(&path).parent().unwrap()).unwrap();
+                fs::write(root.join(&path), format!("{}\n", path.display())).unwrap();
+            }
+            fs::write(
+                root.join(directory).join("a.go"),
+                "package a\n\nfunc Helper() {}\n",
+            )
+            .unwrap();
+        }
+        fs::write(root.join("Cargo.toml"), "[package]\nname='f'\n").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        let commit = test_repo::commit_all(&repo, "base");
+        let tree = repo.find_commit(commit).unwrap().tree().unwrap();
+        let objects = Arc::new(RevisionObjectDatabase::new(&repo, &[]));
+        let image = |selected: &[&str], present: Option<&str>, absent: Option<&str>| {
+            let entries: Vec<_> = selected
+                .iter()
+                .map(|path| {
+                    (
+                        PathBuf::from(path),
+                        tree.get_path(Path::new(path)).unwrap().id(),
+                    )
+                })
+                .collect();
+            let record = BoundedTreeOmission::with_overlay(
+                tree.id(),
+                selected.iter().map(|path| (*path).to_owned()),
+                present.map(str::to_owned),
+                absent.map(str::to_owned),
+            );
+            let resolver = GitTreeResolver::open(
+                Arc::clone(&objects),
+                BoundedSets {
+                    tree: tree.id(),
+                    materialized: Arc::clone(record.materialized()),
+                    overlay_present: Arc::clone(record.overlay_present()),
+                    overlay_absent: Arc::clone(record.overlay_absent()),
+                    digest: record.digest(),
+                },
+            )
+            .unwrap();
+            RevisionImageProject::from_bounded_tree(
+                Arc::clone(&objects),
+                tree.id().into(),
+                root.to_path_buf(),
+                entries,
+                vec![WorkspaceFileOmission {
+                    link_target: None,
+                    path: PathBuf::new(),
+                    reason: WorkspaceFileOmissionReason::BoundedTree,
+                    bounded: Some(Arc::new(record.with_resolver(Arc::new(resolver)))),
+                }],
+                HostExternalContext::default(),
+                None,
+            )
+            .unwrap()
+        };
+
+        // The pin set is exactly the probe set: the real Go probe succeeds on
+        // the image and admits every metadata file the tree holds beside a
+        // selected manifest, and the tree's other metadata stays unknown.
+        let selected = [
+            "go.mod",
+            "go.work",
+            "a.go",
+            "sub/go.mod",
+            "sub/a.go",
+            "other/a.go",
+        ];
+        let go = image(&selected, None, None);
+        let files = go.all_files().unwrap();
+        let mut inputs: std::collections::BTreeSet<_> = files
+            .iter()
+            .filter(|file| {
+                WorkspaceConfigurationInput::is_native_input(Language::Go, file.rel_path())
+            })
+            .cloned()
+            .collect();
+        WorkspaceConfigurationInput::include_native_metadata_paths(
+            &go,
+            &files,
+            Language::Go,
+            &mut inputs,
+        )
+        .unwrap();
+        let admitted: Vec<_> = inputs
+            .iter()
+            .map(|file| file.rel_path().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            admitted,
+            [
+                "go.mod",
+                "go.sum",
+                "go.work",
+                "go.work.sum",
+                "sub/go.mod",
+                "sub/go.sum",
+                "sub/go.work",
+                "sub/go.work.sum",
+                "sub/vendor/modules.txt",
+                "vendor/modules.txt",
+            ]
+        );
+        assert_eq!(
+            go.lookup_literal(Path::new("other/go.sum")).1,
+            WorkspacePathKind::Indeterminate
+        );
+
+        // No Go file or manifest selected: no Go probe, no extra pins.
+        let rust = image(&["Cargo.toml", "src/lib.rs"], None, None);
+        assert_eq!(
+            rust.lookup_literal(Path::new("go.sum")).1,
+            WorkspacePathKind::Indeterminate
+        );
+
+        // A frozen overlay shadows the historical blob.
+        let selected = ["go.mod", "a.go"];
+        for (present, absent, expected) in [
+            (None, None, WorkspacePathKind::File),
+            (Some("go.sum"), None, WorkspacePathKind::File),
+            (None, Some("go.sum"), WorkspacePathKind::Absent),
+        ] {
+            let go = image(&selected, present, absent);
+            let (file, kind) = go.lookup_literal(Path::new("go.sum"));
+            assert_eq!(kind, expected, "present={present:?}, absent={absent:?}");
+            let file = file
+                .unwrap_or_else(|| ProjectFile::new(root.to_path_buf(), PathBuf::from("go.sum")));
+            let read = go.read_file_snapshot(&file);
+            if present.is_some() {
+                let error = read.unwrap_err();
+                assert!(
+                    brokk_bifrost_core::contained_read::refusal(&error).is_some(),
+                    "{error:?}"
+                );
+            } else if absent.is_some() {
+                assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            } else {
+                assert_eq!(read.unwrap().bytes(), b"go.sum\n");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#17869: bounded diff omitted tracked Cargo configuration and failed both endpoint analyses"
+    )]
+    fn rust_diff_import_expansion_admits_nested_manifest_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        go_import_expansion_repo(root);
+        let repo = Repository::open(root).unwrap();
+        fs::create_dir_all(root.join("pkgb/.cargo")).unwrap();
+        fs::create_dir_all(root.join("pkgb/src")).unwrap();
+        fs::write(
+            root.join("pkgb/src/b.go"),
+            "package src\nfunc MakeThing() int { return 1 }\n",
+        )
+        .unwrap();
+        fs::write(root.join("pkga/a.go"), "package pkga\nimport \"repro/pkgb/src\"\nfunc Caller() int { return src.MakeThing() }\n").unwrap();
+        fs::write(
+            root.join("pkgb/Cargo.toml"),
+            "[package]\nname='nested'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(root.join("pkgb/.cargo/config"), "[build]\nrustflags=[]\n").unwrap();
+        let head = test_repo::commit_all(&repo, "nested manifest");
+        let image = RevisionImage::materialize(
+            &repo,
+            Snapshot::Commit(head),
+            Some(&["pkga/a.go".to_string()]),
+            &[],
+            None,
+            Some(&brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests()),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(
+            image.files().contains(&PathBuf::from("pkgb/Cargo.toml")),
+            "expanded image: {:?}",
+            image.files()
+        );
+        assert!(
+            !image.files().contains(&PathBuf::from("pkgb/.cargo/config")),
+            "config is metadata only"
+        );
+        let RevisionImage::Snapshot { project, .. } = image else {
+            unreachable!()
+        };
+        let path = Path::new("pkgb/.cargo/config");
+        let (file, _) = project.lookup_literal(path);
+        assert_eq!(
+            project
+                .read_file_snapshot(&file.expect("expanded manifest config"))
+                .unwrap()
+                .bytes(),
+            b"[build]\nrustflags=[]\n"
         );
     }
 
@@ -8550,7 +9750,7 @@ mod tests {
                 target: Some("HEAD".to_string()),
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -8591,25 +9791,33 @@ mod tests {
         assert!(scoped_files.contains(Path::new("src/dep.ts")));
         assert_eq!(expected_target_files, scoped_files);
 
-        let full_imported = whole_target.root().join("src/dep.ts");
-        let scoped_imported = scoped.target.root().join("src/dep.ts");
-        let original_imported = fs::read(&full_imported).unwrap();
-        assert_eq!(original_imported, fs::read(&scoped_imported).unwrap());
-        fs::write(
-            &scoped_imported,
-            b"export function dep(): number { return 3; }\n",
-        )
-        .unwrap();
+        // Both images serve the same committed bytes from the object
+        // database; neither writes a source copy to disk.
+        let full_project = whole_target.analyzer().project();
+        let full_imported = full_project
+            .file_by_rel_path(Path::new("src/dep.ts"))
+            .expect("whole target names the imported file");
+        let scoped_project = scoped.target.analyzer().project();
+        let scoped_imported = scoped_project
+            .file_by_rel_path(Path::new("src/dep.ts"))
+            .expect("scoped target names the imported file");
         assert_eq!(
-            fs::read(&full_imported).unwrap(),
-            b"export function dep(): number { return 3; }\n",
-            "the scoped file must be backed by a hardlink to the whole image"
+            full_project.read_source(&full_imported).unwrap(),
+            scoped_project.read_source(&scoped_imported).unwrap()
         );
-        fs::write(&scoped_imported, &original_imported).unwrap();
+        assert!(
+            !whole_target.root().exists(),
+            "the whole target image writes no source: {}",
+            whole_target.root().display()
+        );
+        assert!(
+            !scoped.target.root().exists(),
+            "the scoped target image writes no source: {}",
+            scoped.target.root().display()
+        );
 
         drop(scoped);
         drop(prepared);
-        fs::remove_file(&full_imported).unwrap();
         let full_project = whole_target.analyzer().project();
         let imported = full_project
             .file_by_rel_path(Path::new("src/dep.ts"))
@@ -8623,7 +9831,7 @@ mod tests {
 
     #[test]
     fn analyze_diff_reports_similarity_only_for_fuzzy_moved_pairs() {
-        let temp = RevisionTempDir::new("fuzzy-move-entry").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let repo = Repository::init(root).unwrap();
         let signature = git2::Signature::now("Tester", "tester@example.com").unwrap();
@@ -8698,7 +9906,7 @@ mod tests {
                 include_tests: true,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -8729,6 +9937,8 @@ mod tests {
 
 #[cfg(test)]
 mod entry_point_tests {
+
+    use std::fs;
 
     use crate::diff_analysis::*;
 
@@ -8801,7 +10011,7 @@ mod entry_point_tests {
                 target: None,
             },
             &options,
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -8812,12 +10022,12 @@ mod entry_point_tests {
         let base_repository = prepared.repository_for(prepared.base);
         let base_image = RevisionImage::materialize(
             &base_repository.repo,
-            base_repository.checkout_for(prepared.base),
             prepared.base,
             Some(&base_paths),
             &base_repository.alternate_object_dirs,
             prepared.shared_cache(),
             Some(&prepared.retention_budget),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         let (base_project, _) = base_image.project();
@@ -8836,13 +10046,14 @@ mod entry_point_tests {
             &base_image,
             prepared.shared_cache(),
             &prepared.retention_budget,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         // Startup GC can overlap a diff request. The sibling snapshot blob is
         // unreachable from Git refs, but this retained revision still owns its
         // facts. Force that ordering so the regression does not depend on how
         // quickly the host schedules the background collector.
-        let db_path = brokk_bifrost_analysis::analyzer::store::analyzer_db_path(&root);
+        let db_path = brokk_bifrost_store::analyzer::store::analyzer_db_path(&root);
         let repo = Repository::open(&root).unwrap();
         let retained_gc = brokk_bifrost_core::cache_gc::force_gc(&db_path, &repo, &root).unwrap();
         assert!(retained_gc.ran);
@@ -8889,7 +10100,7 @@ mod entry_point_tests {
         "#1518: Runs the public analyzer entry point against its own Git repository and checks the edited symbol from two commits"
     )]
     fn analyze_diff_diffs_the_analyzers_own_project_root() {
-        let temp = RevisionTempDir::new("analyzer-entry").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let head = two_commit_repo(root);
         let analyzer = build_analyzer(
@@ -8908,7 +10119,7 @@ mod entry_point_tests {
                 include_tests: true,
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -8928,7 +10139,7 @@ mod entry_point_tests {
 
     #[test]
     fn analyze_diff_entry_respects_explicit_test_symbols() {
-        let temp = RevisionTempDir::new("analyzer-test-entry").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let repo = Repository::init(root).unwrap();
         let signature = git2::Signature::now("Tester", "tester@example.com").unwrap();
@@ -8974,7 +10185,7 @@ mod entry_point_tests {
                 ..Default::default()
             },
             &DiffAnalysisOptions::default(),
-            &CancellationToken::default(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
@@ -9008,12 +10219,12 @@ mod entry_point_tests {
     }
 
     /// A read taken over an export is replayed without recomputation only while
-    /// the export is a function of its tree. An initialized submodule is an
-    /// unknown listing omission and an uninitialized one is none, so a tree
-    /// holding a gitlink answers by the live checkout's state.
+    /// the export is a function of its tree. A pinned gitlink is an unknown
+    /// listing omission whether or not the live checkout initialized it, so a
+    /// tree holding one never answers from the tree alone.
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#11607: a gitlink's listing omission depends on the live checkout, which an export-determined read cannot assume"
+        "#11607: a gitlink's listing omission is pinned with its tree, independent of the live checkout"
     )]
     fn an_export_holding_a_gitlink_is_not_a_function_of_its_tree() {
         let temp = tempfile::tempdir().expect("temporary repository");
@@ -9084,7 +10295,7 @@ mod entry_point_tests {
             .build_workspace(
                 root,
                 AnalyzerConfig::default(),
-                &CancellationToken::default(),
+                &brokk_bifrost_core::cancellation::CancellationToken::default(),
                 &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
             )
             .expect("revision workspace");
@@ -9106,7 +10317,7 @@ mod entry_point_tests {
         drop(export);
 
         let connection = rusqlite::Connection::open(
-            brokk_bifrost_analysis::analyzer::store::analyzer_db_path(root),
+            brokk_bifrost_store::analyzer::store::analyzer_db_path(root),
         )
         .expect("open the shared analyzer cache");
         let workspaces: BTreeSet<String> = {
@@ -9169,6 +10380,70 @@ mod revision_correspondence_tests {
         .unwrap();
         let head = test_repo::commit_all(&repo, "target");
         (base.to_string(), head.to_string())
+    }
+
+    #[test]
+    fn go_revision_diff_base_prepares_resolution_and_preserves_graph() {
+        use crate::diff_analysis::{RevisionAnalyzer, RevisionImage, Snapshot};
+        use brokk_bifrost_analysis::CancellationToken;
+        use brokk_bifrost_analysis::analyzer::Language;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionEnsureOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = test_repo::init_repo(root);
+        fs::write(
+            root.join("go.mod"),
+            "module example.test/revision\n\ngo 1.22\n",
+        )
+        .unwrap();
+        fs::write(root.join("a.go"), "package revision\nfunc Target() int { return 1 }\nfunc Caller() int { return Target() }\n").unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        fs::write(root.join("a.go"), "package revision\nfunc Target() int { return 2 }\nfunc Caller() int { return Target() }\n").unwrap();
+        let head = test_repo::commit_all(&repo, "head");
+        let token = CancellationToken::new();
+        let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let graph = |commit| {
+            let image = RevisionImage::materialize(
+                &repo,
+                Snapshot::Commit(commit),
+                None,
+                &[],
+                None,
+                None,
+                &token,
+            )
+            .unwrap();
+            let revision =
+                RevisionAnalyzer::build_with_budget(&image, None, None, &budget, &token).unwrap();
+            let before = revision.workspace.pin_current_view(&token).unwrap();
+            assert!(matches!(
+                before
+                    .analyzer()
+                    .ensure_resolution_for_languages(&[Language::Go], &token, &token)
+                    .unwrap(),
+                ResolutionEnsureOutcome::NotPrepared { .. }
+            ));
+            assert!(matches!(
+                revision
+                    .workspace
+                    .ensure_resolution_for_languages(&[Language::Go], &token, &token)
+                    .unwrap(),
+                ResolutionEnsureOutcome::Ready(_)
+            ));
+            let graph = crate::searchtools::usage_graph_with_cancellation(
+                revision.analyzer(),
+                crate::searchtools::UsageGraphParams {
+                    include_same_owner: true,
+                    include_tests: true,
+                    paths: Some(vec!["a.go".to_string()]),
+                    depth: 1,
+                },
+                token.clone(),
+            );
+            assert!(!graph.edges.is_empty(), "{graph:?}");
+            serde_json::to_value(graph.edges).unwrap()
+        };
+        assert_eq!(graph(base), graph(head));
     }
 
     /// Both revision exports read and write the repository's shared cache, so a
@@ -9266,7 +10541,7 @@ mod revision_correspondence_tests {
 
     #[test]
     fn revision_image_probe_exact_path_absence_handles_bounded_and_ignored_targets() {
-        use crate::diff_analysis::{ImageCheckout, RevisionImage, Snapshot};
+        use crate::diff_analysis::{RevisionImage, Snapshot};
         use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
         use std::collections::BTreeSet;
         use std::path::Path;
@@ -9343,7 +10618,6 @@ mod revision_correspondence_tests {
         let rust_langs = BTreeSet::from([brokk_bifrost_core::analyzer::Language::Rust]);
         let image_absent = RevisionImage::materialize_file_dependencies(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit_absent),
             &rust_langs,
             &[],
@@ -9359,7 +10633,6 @@ mod revision_correspondence_tests {
 
         let image_present = RevisionImage::materialize_file_dependencies(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit_present),
             &rust_langs,
             &[],
@@ -9375,12 +10648,12 @@ mod revision_correspondence_tests {
 
         let image_ignored = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit_ignored),
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         assert_eq!(
@@ -9389,6 +10662,266 @@ mod revision_correspondence_tests {
                 .0
                 .probe_exact_path_absence(Path::new("src/unproven.inc")),
             ProjectPathAbsence::PresentOrUnproven
+        );
+    }
+}
+
+#[cfg(test)]
+mod selected_source_signature_tests {
+    use super::{
+        BodyRangeUnavailable, SymbolSnapshot, body_token_signature_for_bytes, symbol_snapshot_map,
+    };
+    use crate::result_incomplete::{ToolResultIncompleteReason, query_read_incomplete};
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
+    use brokk_bifrost_analysis::inline_project::InlineTestProject;
+    use brokk_bifrost_core::analyzer::Language;
+    use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
+    use brokk_bifrost_test_macros::hardwon;
+    use std::sync::Arc;
+
+    const DISK: &str = "class A {\n    int value() {\n        int total = 1;\n        return total + 99;\n    }\n}\n";
+    const OVERLAY: &str = "class A {\n    int value() {\n        int total = 2;\n        return total + 41;\n    }\n}\n";
+
+    /// An immutable tree-backed project over `root` holding exactly `files`,
+    /// so selected bytes can differ from the physical checkout.
+    fn image_project_at(
+        root: &std::path::Path,
+        files: &[(&str, &str)],
+    ) -> Arc<dyn brokk_bifrost_core::analyzer::project::Project> {
+        use brokk_bifrost_analysis::analyzer::tree_identity::HostExternalContext;
+        use brokk_bifrost_analysis::analyzer::tree_identity::TreeScope;
+        use brokk_bifrost_analysis::revision_input::image::RevisionImageProject;
+        use brokk_bifrost_analysis::revision_input::image::RevisionObjectDatabase;
+        use brokk_bifrost_analysis::revision_input::tree_builder::SyntheticTreeBuilder;
+        use brokk_bifrost_analysis::revision_input::tree_builder::TreeChange;
+
+        let objects = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).expect("object store"));
+        let changes = files
+            .iter()
+            .map(|(path, source)| TreeChange::UpsertBytes {
+                rel_path: std::path::PathBuf::from(path),
+                bytes: source.as_bytes().to_vec(),
+                mode: 0o100644,
+            })
+            .collect::<Vec<_>>();
+        let tree = SyntheticTreeBuilder::build(&objects, None, &changes).expect("synthetic tree");
+        Arc::new(
+            RevisionImageProject::from_tree(
+                objects,
+                tree,
+                root.to_path_buf(),
+                TreeScope::Whole,
+                HostExternalContext::default(),
+                Vec::new(),
+                None,
+            )
+            .expect("immutable project"),
+        )
+    }
+
+    fn value_snapshot(
+        symbols: &std::collections::BTreeMap<super::SymbolKey, SymbolSnapshot>,
+    ) -> &SymbolSnapshot {
+        symbols
+            .values()
+            .find(|snapshot| snapshot.symbol.name == "value")
+            .expect("the fixture declares A.value")
+    }
+
+    #[test]
+    #[hardwon(
+        "#14869: a bad declaration byte range was indistinguishable from a trivial body, so absent signature coverage went unreported"
+    )]
+    fn bad_body_range_is_an_error_and_a_trivial_body_is_not() {
+        let source = "fn f() {}\n\u{e9}\n";
+        // A valid but trivial or empty body has no fuzzy signature, without error.
+        assert!(matches!(
+            body_token_signature_for_bytes(source, "f", 0, 9),
+            Ok(None)
+        ));
+        assert!(matches!(
+            body_token_signature_for_bytes(source, "f", 3, 3),
+            Ok(None)
+        ));
+        // A range the source cannot address is an error, never a trivial body.
+        let inside_utf8 = source.len() - 2;
+        for (start, end) in [
+            (0, source.len() + 1),
+            (source.len() + 1, source.len() + 2),
+            (5, 2),
+            (inside_utf8, source.len()),
+        ] {
+            assert!(
+                matches!(
+                    body_token_signature_for_bytes(source, "f", start, end),
+                    Err(BodyRangeUnavailable)
+                ),
+                "range {start}..{end}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14869: diff signatures were read from the physical checkout instead of the endpoint's selected bytes"
+    )]
+    fn signature_uses_the_selected_bytes_not_the_physical_file() {
+        let fixture = InlineTestProject::with_language(Language::Java)
+            .file("src/A.java", DISK)
+            .build();
+        let selected = image_project_at(fixture.root(), &[("src/A.java", OVERLAY)]);
+        let analyzer = TreeSitterAnalyzer::new(selected, JavaAdapter);
+
+        let query = AnalyzerQueryScope::new(&analyzer);
+        let symbols = symbol_snapshot_map(&analyzer, true);
+        let signature = value_snapshot(&symbols)
+            .token_sig
+            .as_deref()
+            .expect("the admitted selected body has a signature");
+        assert!(signature.iter().any(|token| token == "41"), "{signature:?}");
+        assert!(
+            !signature.iter().any(|token| token == "99"),
+            "{signature:?}"
+        );
+        assert!(query_read_incomplete(&query).is_empty());
+    }
+
+    #[test]
+    #[hardwon(
+        "#14869: a diff endpoint whose selected bytes no longer match its index reported a signature from other bytes"
+    )]
+    fn selected_bytes_that_differ_from_the_index_report_unavailable_signature_coverage() {
+        let fixture = InlineTestProject::with_language(Language::Java)
+            .file("src/A.java", DISK)
+            .build();
+        let file = fixture.file("src/A.java");
+        let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
+        // The checkout now serves bytes the generation did not index.
+        file.write(OVERLAY).expect("save changed Java source");
+
+        let query = AnalyzerQueryScope::new(&analyzer);
+        let symbols = symbol_snapshot_map(&analyzer, true);
+        assert!(value_snapshot(&symbols).token_sig.is_none());
+        let incomplete = query_read_incomplete(&query);
+        assert!(
+            incomplete
+                .iter()
+                .any(|entry| entry.reason == ToolResultIncompleteReason::StructureUnavailable),
+            "{incomplete:?}"
+        );
+    }
+}
+
+/// Recover a serialized symbol using its FQN and line span, then its signature
+/// when the narrowest line span is shared by several declarations.
+pub(crate) fn declaration_by_fqn_and_lines(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    fqn: &str,
+    signature: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Option<CodeUnit> {
+    let mut best_span = None;
+    let mut candidates = Vec::new();
+    for unit in analyzer
+        .declarations(file)
+        .into_iter()
+        .filter(|unit| unit.fq_name() == fqn)
+    {
+        let Some(range) = analyzer
+            .ranges(&unit)
+            .into_iter()
+            .find(|range| range.start_line <= start_line && range.end_line >= end_line)
+        else {
+            continue;
+        };
+        let span = range.end_line - range.start_line;
+        if best_span.is_none_or(|best| span < best) {
+            best_span = Some(span);
+            candidates.clear();
+        }
+        if best_span == Some(span) {
+            candidates.push(unit);
+        }
+    }
+    if candidates.len() == 1 {
+        return candidates.pop();
+    }
+    let mut matches = candidates.into_iter().filter(|unit| {
+        analyzer
+            .signatures(unit)
+            .first()
+            .cloned()
+            .or_else(|| unit.signature().map(str::to_owned))
+            .unwrap_or_default()
+            == signature
+    });
+    let unit = matches.next()?;
+    if matches.next().is_none() {
+        Some(unit)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod line_identity_tests {
+    use super::declaration_by_fqn_and_lines;
+    use brokk_bifrost_analysis::{Language, test_support::no_host_jdk_config};
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#12545: same-line siblings need identity filtering and overloads need signature filtering"
+    )]
+    fn serialized_identity_and_signature_disambiguate_siblings_and_overloads() {
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("Sample.java", "class Sample { void first() {} void second() {} void overloaded() {} void overloaded(int x) {} }\n")
+            .build();
+        let file = project.file("Sample.java");
+        let workspace = project.workspace_analyzer(no_host_jdk_config());
+        let analyzer = workspace.analyzer();
+        let units = analyzer.declarations(&file);
+        let first = units
+            .iter()
+            .find(|unit| unit.identifier() == "first")
+            .unwrap();
+        let second = units
+            .iter()
+            .find(|unit| unit.identifier() == "second")
+            .unwrap();
+        assert_eq!(
+            declaration_by_fqn_and_lines(analyzer, &file, &first.fq_name(), "", 1, 1),
+            Some(first.clone())
+        );
+        assert_eq!(
+            declaration_by_fqn_and_lines(analyzer, &file, &second.fq_name(), "", 1, 1),
+            Some(second.clone())
+        );
+        let overloads: Vec<_> = units
+            .iter()
+            .filter(|unit| unit.identifier() == "overloaded")
+            .collect();
+        assert_eq!(overloads.len(), 2);
+        assert_eq!(overloads[0].fq_name(), overloads[1].fq_name());
+        for unit in &overloads {
+            let signature = analyzer
+                .signatures(unit)
+                .first()
+                .cloned()
+                .or_else(|| unit.signature().map(str::to_owned))
+                .unwrap_or_default();
+            assert!(!signature.is_empty());
+            assert_eq!(
+                declaration_by_fqn_and_lines(analyzer, &file, &unit.fq_name(), &signature, 1, 1),
+                Some((*unit).clone())
+            );
+        }
+        assert_eq!(
+            declaration_by_fqn_and_lines(analyzer, &file, &overloads[0].fq_name(), "absent", 1, 1),
+            None
         );
     }
 }

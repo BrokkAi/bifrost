@@ -11,7 +11,7 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::PartialPath;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::ReferenceSeedRow;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::ReferenceSeedRow;
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::ResolutionNodeIdentity;
 
@@ -23,29 +23,29 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::candidate_completion;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::candidate_completion;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::codec;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::go_definition_namespaces;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::go_definition_namespaces;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::hydrate_candidate_paths;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::hydrate_candidate_paths;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::ordinary_completion_suppression;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::ordinary_completion_suppression;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::raw_reverse_candidate_rows;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::raw_reverse_candidate_rows;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::reference_lookup_spellings;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::reference_lookup_spellings;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::reference_seed_rows;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::reference_seed_rows;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::root_terminal_candidates;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::root_terminal_candidates;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::semantic_from_cells;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::semantic_from_cells;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::semantic_sites_at_range;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::semantic_sites_at_range;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers::visit_forward_candidates;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers::visit_forward_candidates;
 
     use brokk_bifrost_analysis::analyzer::resolution::batch::BatchResolutionFragmentSource;
 
@@ -67,7 +67,7 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::WitnessStep;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
 
     use rusqlite::params;
     #[test]
@@ -108,7 +108,7 @@ mod jvm_extraction_tests {
             "INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(?1,?2,?3)",
             params![host.get(), [1u8; 32].as_slice(), [2u8; 32].as_slice()],
         )?;
-        assert!(brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&continuation, &cancellation)
+        assert!(brokk_bifrost_store::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&continuation, &cancellation)
             .unwrap().unwrap().insert(connection, connection.last_insert_rowid(), host, &cancellation)?);
         Ok(())
     }).unwrap();
@@ -178,7 +178,7 @@ mod jvm_extraction_tests {
         let cancellation = CancellationToken::default();
         selection.with_owned_temp_write(|connection| {
         connection.execute("INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(0,?1,?2)",params![[5u8;32].as_slice(),[6u8;32].as_slice()])?;
-        assert!(brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered,&cancellation).unwrap().unwrap()
+        assert!(brokk_bifrost_store::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered,&cancellation).unwrap().unwrap()
             .insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(0),&cancellation)?);
         Ok(())
     }).unwrap();
@@ -304,7 +304,7 @@ mod jvm_extraction_tests {
             assert_eq!(actual, expected);
             assert_eq!(
             terminal,
-            brokk_bifrost_analysis::analyzer::store::resolution_lexical::CandidatePageVisit::Exhausted,
+            brokk_bifrost_store::analyzer::store::resolution_lexical::CandidatePageVisit::Exhausted,
             "a finished visit is not token cancellation"
         );
         }
@@ -337,9 +337,9 @@ mod jvm_extraction_tests {
         .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(
-        terminal,
-        brokk_bifrost_analysis::analyzer::store::resolution_lexical::CandidatePageVisit::Stopped
-    );
+            terminal,
+            brokk_bifrost_store::analyzer::store::resolution_lexical::CandidatePageVisit::Stopped
+        );
         let terminal = visit_forward_candidates(
             &selection,
             &requests,
@@ -354,9 +354,9 @@ mod jvm_extraction_tests {
         )
         .unwrap();
         assert_eq!(
-        terminal,
-        brokk_bifrost_analysis::analyzer::store::resolution_lexical::CandidatePageVisit::Cancelled
-    );
+            terminal,
+            brokk_bifrost_store::analyzer::store::resolution_lexical::CandidatePageVisit::Cancelled
+        );
         selection.with_owned_temp_write(|connection| {
             connection.execute(
                 "INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest)
@@ -419,7 +419,7 @@ mod jvm_extraction_tests {
             let catalog = catalog.retargeted(&assigned);
             selection.with_owned_temp_write(|connection| {
             connection.execute("INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(?1,?2,?3)",params![host,[host as u8+41;32].as_slice(),[43u8;32].as_slice()])?;
-            brokk_bifrost_analysis::analyzer::store::resolution_stage::coordinates::PreparedStageCoordinates::new(&catalog, &[], &cancellation).unwrap()
+            brokk_bifrost_store::analyzer::store::resolution_stage::coordinates::PreparedStageCoordinates::new(&catalog, &[], &cancellation).unwrap()
                 .insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(host))?;
             Ok(())
         }).unwrap();
@@ -559,7 +559,7 @@ mod jvm_extraction_tests {
         let cancellation = CancellationToken::default();
         selection.with_owned_temp_write(|connection| {
         connection.execute("INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(0,?1,?2)",params![[25u8;32].as_slice(),[26u8;32].as_slice()])?;
-        assert!(brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered,&cancellation).unwrap().unwrap()
+        assert!(brokk_bifrost_store::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered,&cancellation).unwrap().unwrap()
             .insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(0),&cancellation)?);
         let metadata: i64 = connection.query_row("SELECT count(*) FROM temp.selected_resolution_stage_semantics", [], |row| row.get(0))?;
         assert_eq!(metadata, 0);
@@ -712,9 +712,9 @@ mod jvm_extraction_tests {
     fn semantic_site_memo_distinguishes_site_and_range_predicates_in_both_orders() {
         use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweredSemanticRole;
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
-        use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome;
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId;
         use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+        use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome;
 
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::custom_source(
             1,
@@ -851,7 +851,7 @@ mod jvm_extraction_tests {
         start,
         end,
     );
-        let brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome::Found(rows) =
+        let brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome::Found(rows) =
         source
             .lookup_semantic_sites(&range_locator, &cancellation, &session)
             .unwrap()
@@ -1090,13 +1090,13 @@ mod jvm_extraction_tests {
         interrupted.cancel();
         for certified in [&[][..], &excluded[..]] {
             let (answer, cancelled) =
-            brokk_bifrost_analysis::analyzer::store::resolution_lexical::finish_reverse_evidence(
-                decoded.clone(),
-                certified,
-                &requests,
-                &interrupted,
-            )
-            .unwrap();
+                brokk_bifrost_store::analyzer::store::resolution_lexical::finish_reverse_evidence(
+                    decoded.clone(),
+                    certified,
+                    &requests,
+                    &interrupted,
+                )
+                .unwrap();
             assert!(cancelled);
             assert!(
                 !answer
@@ -1252,7 +1252,7 @@ mod jvm_extraction_tests {
                 .iter()
                 .all(|completion| completion == &ResolutionCompletion::Complete)
         );
-        brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage::new(
+        brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage::new(
             &selection,
         )
         .clear_facts()
@@ -1286,7 +1286,7 @@ mod jvm_extraction_tests {
         let cancellation = CancellationToken::default();
         selection.with_owned_temp_write(|connection| {
         connection.execute("INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(0,?1,?2)",params![[75u8;32].as_slice(),[76u8;32].as_slice()])?;
-        assert!(brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered,&cancellation).unwrap().unwrap().insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(0),&cancellation)?);
+        assert!(brokk_bifrost_store::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered,&cancellation).unwrap().unwrap().insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(0),&cancellation)?);
         Ok(())
     }).unwrap();
         let rows = reference_seed_rows(
@@ -1408,7 +1408,7 @@ mod jvm_extraction_tests {
             );
             selection.with_owned_temp_write(|connection| {
             connection.execute("INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(?1,?2,?3)",params![host,[91u8;32].as_slice(),[92u8;32].as_slice()])?;
-            assert!(brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered,&cancellation).unwrap().unwrap().insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(host),&cancellation)?);
+            assert!(brokk_bifrost_store::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered,&cancellation).unwrap().unwrap().insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(host),&cancellation)?);
             if host == 0 {
                 let identity = brokk_bifrost_analysis::analyzer::resolution::fact_lowering::root_import_anchor_semantic_identity(
                     brokk_bifrost_core::analyzer::resolution_facts::ResolutionRootImportAnchor::Lexical,
@@ -1510,7 +1510,7 @@ mod jvm_extraction_tests {
         let catalog = catalog.retargeted(&assigned);
         selection.with_owned_temp_write(|connection| {
         connection.execute("INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(0,?1,?2)",params![[94u8;32].as_slice(),[95u8;32].as_slice()])?;
-        brokk_bifrost_analysis::analyzer::store::resolution_stage::coordinates::PreparedStageCoordinates::new(&catalog, &[], &cancellation).unwrap().insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(0))?;
+        brokk_bifrost_store::analyzer::store::resolution_stage::coordinates::PreparedStageCoordinates::new(&catalog, &[], &cancellation).unwrap().insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(0))?;
         connection.execute("INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(1,?1,?2)",params![[96u8;32].as_slice(),[97u8;32].as_slice()])?;
         connection.execute("INSERT INTO temp.selected_resolution_stage_gaps(host_ordinal,producer_id,covers,gap_key,reason_key,source_site,origin) VALUES(1,?1,0,?2,?2,0,2)",params![connection.last_insert_rowid(),codec::encode_semantic(reason)])?;
         Ok(())
@@ -1625,7 +1625,7 @@ mod jvm_extraction_tests {
             })
             .collect::<Vec<_>>();
         let stage =
-            brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage::new(
+            brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage::new(
                 &selection,
             );
         let first = stage
@@ -1795,10 +1795,13 @@ mod jvm_extraction_tests {
         );
         let foreign_fixture = crate::selection_fixture_support::JvmSelectionFixture::new(1);
         let foreign_selection = foreign_fixture.open_ready(&[]);
-        let foreign = brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage::new(&foreign_selection)
-        .publish_context_paths(&live, |_| Ok(true))
-        .unwrap()
-        .unwrap();
+        let foreign =
+            brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage::new(
+                &foreign_selection,
+            )
+            .publish_context_paths(&live, |_| Ok(true))
+            .unwrap()
+            .unwrap();
         assert!(source.context_paths(foreign, &live).is_err());
         assert!(source.hydrate_context_paths(foreign, &[], &live).is_err());
         assert!(
@@ -1836,7 +1839,7 @@ mod jvm_extraction_tests {
             );
             selection.with_owned_temp_write(|connection| {
             connection.execute("INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(?1,?2,?3)",params![host,[211u8;32].as_slice(),[212u8;32].as_slice()])?;
-            assert!(brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered,&cancellation).unwrap().unwrap().insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(host),&cancellation)?);
+            assert!(brokk_bifrost_store::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered,&cancellation).unwrap().unwrap().insert(connection,connection.last_insert_rowid(),SelectedResolutionMountOrdinal::new(host),&cancellation)?);
             Ok(())
         }).unwrap();
             identities.push((fragment, node, CandidatePathIdentity::new(fragment, path)));
@@ -1904,8 +1907,8 @@ mod jvm_extraction_tests {
     fn bundled_prefix_spelling_pins_bound_actual_batches_and_preserve_rows() {
         use brokk_bifrost_analysis::analyzer::resolution::model::SharedNameId;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
         use rusqlite::{StatementStatus, types::Value};
         for statistics in PlannerStatisticsState::BOTH {
             let fixture = crate::selection_fixture_support::JvmSelectionFixture::shared_blob(512);
@@ -1948,7 +1951,7 @@ mod jvm_extraction_tests {
         connection.execute("INSERT INTO temp.selected_resolution_stage_recipes(host_ordinal,producer_id,semantic_shared,semantic_language,namespace,spelling) VALUES(1,2,?1,0,0,'dependency')",[lookup.shared_name_id().unwrap().get()])?;
         for (index,reference) in references.iter().enumerate() {
             let node=codec::encode_node(BindingNodeId::operation_local((1 << 53)+6000+index as u64));
-            let (key,shared)=brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical::semantic_cells(*reference);
+            let (key,shared)=brokk_bifrost_store::analyzer::store::resolution_stage::lexical::semantic_cells(*reference);
             connection.execute("INSERT INTO temp.selected_resolution_stage_nodes(node,kind,kind_semantic_key,kind_shared_id) VALUES(?1,8,?2,?3)",params![node,key,shared])?;
             connection.execute("INSERT INTO temp.selected_resolution_stage_node_owners(producer_id,node) VALUES(1,?1)",[node])?;
             connection.execute("INSERT INTO temp.selected_resolution_stage_paths(host_ordinal,producer_id,path,start_node,end_node,start_lead_scoped,end_lead_shared,end_lead_scoped,body) VALUES(1,2,?1,?2,?3,0,?4,0,jsonb(?5))",params![codec::encode_path_id(PartialPathId::operation_local((1 << 53)+7000+index as u64)),node,codec::encode_node(target),lookup.shared_name_id().unwrap().get(),&body])?;
@@ -1992,7 +1995,7 @@ mod jvm_extraction_tests {
                                 &requested
                                     .iter()
                                     .copied()
-                                    .map(brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical::semantic_cells)
+                                    .map(brokk_bifrost_store::analyzer::store::resolution_stage::lexical::semantic_cells)
                                     .collect::<Vec<_>>(),
                             )
                             .unwrap(),
@@ -2082,7 +2085,7 @@ mod jvm_extraction_tests {
                         let actual = reference_lookup_spellings(
                         &selection,
                         &requested,
-                        &brokk_bifrost_analysis::analyzer::store::resolution_prepare::reference_lookup_namespace_codes(
+                        &brokk_bifrost_store::analyzer::store::resolution_prepare::reference_lookup_namespace_codes(
                             brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type,
                         ),
                         &CancellationToken::default(),
@@ -2117,12 +2120,12 @@ mod jvm_extraction_tests {
 
         use brokk_bifrost_analysis::analyzer::resolution::model::SharedNameId;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
         use rusqlite::StatementStatus;
         for statistics in PlannerStatisticsState::BOTH {
             let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(2);
-            let qualified = brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
+            let qualified = brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
             LoweringGapOrigin::QualifiedReference,
         );
             // This is a planner fixture: create the ordinary reason-key relation before
@@ -2236,7 +2239,7 @@ mod jvm_extraction_tests {
     fn generated_include_boundary_classifies_only_with_scoped_catalog_authority() {
         use brokk_bifrost_analysis::analyzer::resolution::batch::BatchEndpointClassification;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage;
+        use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage;
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::shared_blob(2);
         let selection = fixture.open_ready(&[]);
         let cancellation = CancellationToken::default();
@@ -2357,7 +2360,7 @@ mod jvm_extraction_tests {
     fn ordinary_reference_seed_batch_checks_authority_once_per_mount() {
         use brokk_bifrost_analysis::analyzer::resolution::engine::ResolutionQuery;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_prepare::authority_rows::READ_AUTHORITY_SQL;
+        use brokk_bifrost_store::analyzer::store::resolution_prepare::authority_rows::READ_AUTHORITY_SQL;
         use rusqlite::StatementStatus;
 
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::custom_source(
@@ -2437,8 +2440,8 @@ mod jvm_extraction_tests {
     }
     #[test]
     fn ordinary_reference_seed_site_plan_seeks_populated_catalog_and_sites() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
         let source = format!(
             "class Example {{ void helper() {{}} void caller() {{ {} }} }}",
@@ -2708,7 +2711,7 @@ mod jvm_extraction_tests {
                 params![host, [221u8; 32].as_slice(), [222u8; 32].as_slice()],
             )?;
             assert!(
-                brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered, &cancellation)
+                brokk_bifrost_store::analyzer::store::resolution_stage::lexical::prepare_lexical_fragment(&lowered, &cancellation)
                     .unwrap().unwrap()
                     .insert(
                         connection,
@@ -2771,8 +2774,8 @@ mod jvm_extraction_tests {
     }
     #[test]
     fn go_namespace_admission_seeks_requested_nodes_and_selected_hosts() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
         use rusqlite::types::Value;
 
         for statistics in PlannerStatisticsState::BOTH {

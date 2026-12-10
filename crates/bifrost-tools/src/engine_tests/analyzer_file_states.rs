@@ -1,12 +1,12 @@
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
-use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
     DirtyFileStateStatus, FORCED_PARSE_TIMEOUT_PATHS, TreeSitterAnalyzer, store_context_from_store,
 };
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 use brokk_bifrost_core::analyzer::model::{Language, ProjectFile};
-use brokk_bifrost_core::analyzer::project::{OverlayProject, Project, TestProject};
+use brokk_bifrost_core::analyzer::project::{Project, TestProject};
 use brokk_bifrost_cpp_analysis::analyzer::cpp::adapter::CppAdapter;
 use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
 use std::collections::BTreeSet;
@@ -73,8 +73,8 @@ fn incremental_java_file_states_match_fresh_builds_after_multi_file_edits() {
     .expect("initial commit");
 
     let db = root.join("analyzer.db");
-    let store = AnalyzerStore::open_persistent(&db).expect("persistent store");
-    let context = store_context_from_store(project.as_ref(), store, false);
+    let store = ConcreteAnalyzerStore::open_persistent(&db).expect("persistent store");
+    let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
     let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         Arc::clone(&project),
         JavaAdapter,
@@ -105,8 +105,9 @@ fn incremental_java_file_states_match_fresh_builds_after_multi_file_edits() {
         .expect("stage second edit");
     git_index.write().expect("write edited Git index");
     drop(analyzer);
-    let reopened_store = AnalyzerStore::open_persistent(&db).expect("reopen store");
-    let reopened_context = store_context_from_store(project.as_ref(), reopened_store, false);
+    let reopened_store = ConcreteAnalyzerStore::open_persistent(&db).expect("reopen store");
+    let reopened_context =
+        store_context_from_store(project.as_ref(), std::sync::Arc::new(reopened_store), false);
     let reopened = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         Arc::clone(&project),
         JavaAdapter,
@@ -154,6 +155,9 @@ fn incremental_java_file_states_match_fresh_builds_after_multi_file_edits() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#19223: a transient parse timeout left the inventory incomplete after the file recovered"
+)]
 fn updating_one_dirty_java_file_retains_other_dirty_file_state() {
     let fixture = crate::inline_project::InlineTestProject::with_language(Language::Java)
         .file("First.java", "class First {}\n")
@@ -163,9 +167,9 @@ fn updating_one_dirty_java_file_retains_other_dirty_file_state() {
     let second = fixture.file("Second.java");
     let timeout_paths = ForcedParseTimeoutPathsGuard::push([first.abs_path(), second.abs_path()]);
     let timed_out = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
-    drop(timeout_paths);
     assert_eq!(timed_out.state.dirty_snapshot().len(), 2);
-
+    drop(timeout_paths);
+    let second_timeout = ForcedParseTimeoutPathsGuard::push([second.abs_path()]);
     let updated = timed_out.update(&BTreeSet::from([first.clone()]));
     let remaining = updated
         .state
@@ -174,6 +178,15 @@ fn updating_one_dirty_java_file_retains_other_dirty_file_state() {
         .map(|key| key.rel_path)
         .collect::<Vec<_>>();
     assert_eq!(remaining, [second.rel_path().to_path_buf()]);
+    // Completeness changes only after recovery: the still-timing-out file keeps
+    // the inventory incomplete.
+    assert!(!updated.indexed_source_inventory_complete());
+
+    drop(second_timeout);
+    // #19223: after the transient timeout clears, recovery matches a cold build.
+    let recovered = updated.update(&BTreeSet::from([first]));
+    assert!(recovered.state.dirty_snapshot().is_empty());
+    assert!(recovered.indexed_source_inventory_complete());
 }
 
 #[test]
@@ -194,8 +207,8 @@ fn persisted_cpp_imports_survive_a_missing_earlier_frontier_oid() {
     let main = fixture.file("main.cpp");
     let header = fixture.file("claimed_header");
     let db = fixture.root().join("analyzer.db");
-    let store = AnalyzerStore::open_persistent(&db).expect("persistent C++ store");
-    let context = store_context_from_store(project.as_ref(), store, false);
+    let store = ConcreteAnalyzerStore::open_persistent(&db).expect("persistent C++ store");
+    let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
     let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         Arc::clone(&project),
         CppAdapter,
@@ -208,8 +221,9 @@ fn persisted_cpp_imports_survive_a_missing_earlier_frontier_oid() {
     assert!(initial.iter().any(|unit| unit.source() == &header));
     drop(analyzer);
 
-    let reopened_store = AnalyzerStore::open_persistent(&db).expect("reopen C++ store");
-    let reopened_context = store_context_from_store(project.as_ref(), reopened_store, false);
+    let reopened_store = ConcreteAnalyzerStore::open_persistent(&db).expect("reopen C++ store");
+    let reopened_context =
+        store_context_from_store(project.as_ref(), std::sync::Arc::new(reopened_store), false);
     let reopened = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         Arc::clone(&project),
         CppAdapter,
@@ -372,10 +386,11 @@ fn source_snapshot_with_a_different_oid_does_not_supply_bytes_for_the_old_blob()
         .expect("commit binary");
     let old_oid = git2::Oid::hash_object(git2::ObjectType::Blob, b"\0").unwrap();
 
-    let base: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Java));
-    let overlay = Arc::new(OverlayProject::new(base));
-    assert!(overlay.set(file.abs_path(), "class Replacement {}\n".to_owned()));
-    let project: Arc<dyn Project> = Arc::new(overlay.snapshot());
+    // The working tree now holds a parseable replacement, but the committed
+    // identity still names the NUL-bearing blob.
+    file.write("class Replacement {}\n")
+        .expect("replacement source");
+    let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Java));
     let analyzer = TreeSitterAnalyzer::new(project, JavaAdapter);
 
     // The old identity resolves to its own Git blob bytes; NUL-bearing UTF-8
@@ -383,11 +398,11 @@ fn source_snapshot_with_a_different_oid_does_not_supply_bytes_for_the_old_blob()
     assert_eq!(
         analyzer.source_for_oid(&file, old_oid).as_deref(),
         Some("\0"),
-        "replacement overlay bytes cannot satisfy the old blob identity"
+        "replacement disk bytes cannot satisfy the old blob identity"
     );
     assert!(
         analyzer.record_structure_unavailable_if_unparseable(&file, old_oid),
-        "the old binary blob is not made parseable by the replacement overlay"
+        "the old binary blob is not made parseable by the replacement source"
     );
 }
 
@@ -486,7 +501,7 @@ fn retryable_parse_complete_state_reparses_retained_source_and_publishes() {
     file.write("package demo; class Retryable {}\n")
         .expect("source");
     let db = root.join("analyzer.db");
-    let store = AnalyzerStore::open_persistent(&db).expect("persistent store");
+    let store = ConcreteAnalyzerStore::open_persistent(&db).expect("persistent store");
     store
         .conn
         .execute(|conn| {
@@ -495,12 +510,12 @@ fn retryable_parse_complete_state_reparses_retained_source_and_publishes() {
                  BEFORE INSERT ON blobs
                  BEGIN SELECT RAISE(ABORT, 'injected parsed blob failure'); END;",
             )?;
-            Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+            Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
         })
         .expect("install parsed-blob failure trigger");
 
     let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Java));
-    let context = store_context_from_store(project.as_ref(), store, false);
+    let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
     let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         Arc::clone(&project),
         JavaAdapter,
@@ -518,15 +533,15 @@ fn retryable_parse_complete_state_reparses_retained_source_and_publishes() {
     assert!(dirty_state.state.parse_complete);
     let key = key.clone();
 
-    analyzer
-        .store_context
-        .store
-        .conn
-        .execute(|conn| {
-            conn.execute_batch("DROP TRIGGER reject_parsed_blob")?;
-            Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
-        })
-        .expect("remove failure trigger");
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.store_context.store.as_ref(),
+    )
+    .conn
+    .execute(|conn| {
+        conn.execute_batch("DROP TRIGGER reject_parsed_blob")?;
+        Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+    })
+    .expect("remove failure trigger");
     let mut retried = None;
     for _ in 0..10 {
         std::thread::sleep(std::time::Duration::from_millis(600));
@@ -552,12 +567,172 @@ fn retryable_parse_complete_state_reparses_retained_source_and_publishes() {
         "successful retry removes its dirty source: {remaining_dirty:?}"
     );
     assert!(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store_context.store.as_ref()
+        )
+        .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
+            key.oid, "java"
+        ))
+        .expect("check retried publication")
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#19400: location traversal must preserve declarations after an unindexed edit"
+)]
+fn java_location_traversal_matches_package_expansion_after_unindexed_edit() {
+    use crate::searchtools::scan_usages::declarations_in_file;
+    use std::collections::HashSet;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = ProjectFile::new(root.clone(), "Changed.java");
+    file.write("package demo; class Before { class Inner {} }\n")
+        .unwrap();
+    let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Java));
+    let analyzer = TreeSitterAnalyzer::new(project, JavaAdapter);
+    assert!(
         analyzer
-            .store_context
-            .store
-            .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                key.oid, "java"
-            ))
-            .expect("check retried publication")
+            .location_declarations(&file)
+            .iter()
+            .any(|u| u.identifier() == "Before")
+    );
+    file.write("package demo; class After { class Inner { void run() {} } }\nclass Second {}\n")
+        .unwrap();
+
+    // Reproduce the original traversal, including its package-wide membership query.
+    let mut seen = HashSet::new();
+    let mut stack: Vec<_> = analyzer
+        .location_declarations(&file)
+        .into_iter()
+        .filter(|u| u.source() == &file && seen.insert(u.clone()))
+        .collect();
+    while let Some(unit) = stack.pop() {
+        for child in analyzer.get_members_in_class(&unit) {
+            if child.source() == &file && seen.insert(child.clone()) {
+                stack.push(child);
+            }
+        }
+    }
+    assert!(analyzer.package_declaration_scan_count_for_test() > 0);
+    analyzer.reset_package_declaration_scan_count_for_test();
+    let actual: HashSet<_> = declarations_in_file(&analyzer, &file).into_iter().collect();
+    assert_eq!(
+        analyzer.package_declaration_scan_count_for_test(),
+        0,
+        "file-local target discovery must not hydrate workspace packages"
+    );
+    assert!(actual.iter().any(|u| u.identifier() == "After"));
+    assert!(actual.iter().any(|u| u.identifier() == "Second"));
+    // The old package query can also return the stale indexed class. It must
+    // not cause the current source inventory to lose any declarations.
+    assert!(seen.iter().any(|u| u.identifier() == "Before"));
+    assert!(actual.iter().all(|u| u.identifier() != "Before"));
+    seen.retain(|u| u.identifier() != "Before");
+    assert_eq!(actual, seen);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#19400: target file state failures must remain visible during location scans"
+)]
+fn java_location_target_store_failure_is_not_hidden() {
+    use crate::searchtools::{
+        ScanUsagesByLocationParams, ScanUsagesTarget, scan_usages_by_location,
+    };
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FORCED_VARIANT_STORE_FAILURE_PATHS;
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCED_VARIANT_STORE_FAILURE_PATHS
+                .lock()
+                .unwrap()
+                .retain(|path| path != &self.0);
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = ProjectFile::new(root.clone(), "Changed.java");
+    file.write("package demo;\nclass Changed {}\n").unwrap();
+    let project = TestProject::new(&root, Language::Java);
+    let analyzer = brokk_bifrost_jvm_analysis::analyzer::java::JavaAnalyzer::from_project(project);
+    let params = || ScanUsagesByLocationParams {
+        targets: vec![ScanUsagesTarget {
+            path: "Changed.java".into(),
+            line: 2,
+            column: None,
+            symbol: None,
+        }],
+        include_tests: true,
+        paths: None,
+        include_same_owner: true,
+    };
+    let control = scan_usages_by_location(&analyzer, params());
+    assert!(
+        !control.summary.partial,
+        "control must reach the target: {control:#?}"
+    );
+    let guard = Guard(file.abs_path());
+    FORCED_VARIANT_STORE_FAILURE_PATHS
+        .lock()
+        .unwrap()
+        .push(guard.0.clone());
+    let result = scan_usages_by_location(&analyzer, params());
+    assert!(
+        result.summary.partial,
+        "target store failure must not produce a complete answer: {result:#?}"
+    );
+    let [entry] = result.results.as_slice() else {
+        panic!("expected one entry: {result:#?}")
+    };
+    assert_eq!(entry.status, crate::searchtools::ScanUsagesStatus::Failure);
+    assert_eq!(entry.reason_kind.as_deref(), Some("semantic_incomplete"));
+    assert!(
+        entry
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("forced variant store read failure")),
+        "{entry:#?}"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#19400: Java document symbols mixed indexed parents with current-source children"
+)]
+fn java_document_symbols_keep_indexed_children_after_unindexed_rename() {
+    use crate::searchtools::lsp::{LspOperation, LspRequest, lsp};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = ProjectFile::new(root.clone(), "Changed.java");
+    file.write("class Before { void run() {} }\n").unwrap();
+    let analyzer = brokk_bifrost_jvm_analysis::analyzer::java::JavaAnalyzer::from_project(
+        TestProject::new(&root, Language::Java),
+    );
+    let request = LspRequest {
+        operation: LspOperation::DocumentSymbol,
+        file_path: "Changed.java".into(),
+        line: 1,
+        character: 1,
+        query: None,
+    };
+    let cancellation = brokk_bifrost_core::CancellationToken::new();
+    let before = format!("{:?}", lsp(&analyzer, &request, &cancellation).unwrap());
+    // This is the document-symbol response from master at 5eb55d0ad808.
+    assert_eq!(
+        before,
+        concat!(
+            "LspResponse { body: DocumentSymbols([",
+            "LspDocumentSymbol { depth: 0, name: \"Before\", kind: Class, line: 1 }, ",
+            "LspDocumentSymbol { depth: 1, name: \"run\", kind: Method, line: 1 }",
+            "]), notes: [] }",
+        )
+    );
+    file.write("class After { void run() {} }\n").unwrap();
+    let after = format!("{:?}", lsp(&analyzer, &request, &cancellation).unwrap());
+    assert_eq!(
+        after, before,
+        "document-symbol outline must keep its indexed view"
     );
 }

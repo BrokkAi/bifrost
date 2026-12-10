@@ -8,11 +8,12 @@ pub use crate::syntax::csharp_identifier_text as node_text;
 use crate::syntax::{
     CSharpMemberName, CSharpRelationalGenericCall, csharp_arity_preserving_full_name,
     csharp_attribute_type_names, csharp_callable_arity, csharp_callable_arity_from_metadata,
-    csharp_conditional_member_access, csharp_is_member_variable_owner_kind, csharp_member_name,
-    csharp_normalize_full_name, csharp_parameter_name_and_type, csharp_source_identifier,
-    csharp_type_leftmost_identifier, csharp_type_node_identity, csharp_type_reference_root,
-    csharp_using_directive_is_global, csharp_using_directive_is_static,
-    csharp_using_directive_namespace, csharp_using_directive_target, map_csharp_type_arguments,
+    csharp_conditional_member_access, csharp_is_member_variable_owner_kind,
+    csharp_is_write_accessor, csharp_member_name, csharp_normalize_full_name,
+    csharp_parameter_name_and_type, csharp_source_identifier, csharp_type_leftmost_identifier,
+    csharp_type_node_identity, csharp_type_reference_root, csharp_using_directive_is_global,
+    csharp_using_directive_is_static, csharp_using_directive_namespace,
+    csharp_using_directive_target, map_csharp_type_arguments,
 };
 use brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider;
 use brokk_bifrost_core::analyzer::model::{
@@ -146,7 +147,7 @@ fn signature_metadata_for_unit(
     )
 }
 
-fn method_generic_arity_for_unit(
+pub(super) fn method_generic_arity_for_unit(
     csharp: &dyn CSharpSource,
     unit: &CodeUnit,
     session: Option<&ResolutionSession>,
@@ -155,7 +156,7 @@ fn method_generic_arity_for_unit(
     unique_metadata_type_parameter_arity(&metadata)
 }
 
-fn callable_arity_for_unit(
+pub(super) fn callable_arity_for_unit(
     csharp: &dyn CSharpSource,
     unit: &CodeUnit,
     session: Option<&ResolutionSession>,
@@ -394,6 +395,9 @@ fn seed_visible_bindings_inner(
         }
         if enters_scope {
             bindings.enter_scope();
+            if csharp_is_write_accessor(node) {
+                bindings.declare_shadow("value");
+            }
         }
         match node.kind() {
             "parameter" => seed_usage_parameter(node, csharp, token, context, bindings),
@@ -4419,6 +4423,136 @@ fn applicable_model_extension_owners(
     owners
 }
 
+pub(super) fn usage_visible_extension_competitor(
+    csharp: &dyn CSharpSource,
+    token: QueryToken<'_>,
+    source: &str,
+    site: Node<'_>,
+    candidates: &[CodeUnit],
+    target: &CodeUnit,
+) -> bool {
+    let scopes = extension_visibility_scopes(csharp, token, source, site, true, None);
+    candidates.iter().any(|candidate| {
+        if candidate == target
+            || (candidate.fq_name() == target.fq_name()
+                && candidate
+                    .signature()
+                    .is_some_and(|signature| Some(signature) == target.signature()))
+        {
+            return false;
+        }
+        let Some(owner) = csharp.parent_of(candidate) else {
+            return true;
+        };
+        scopes.iter().any(|scope| {
+            scope.namespaces.contains(candidate.package_name())
+                || scope.static_owner_fqns.contains(&owner.fq_name())
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn usage_extension_unknown_competitor(
+    csharp: &dyn CSharpSource,
+    token: QueryToken<'_>,
+    graph: &CSharpGraphSource<'_>,
+    source: &str,
+    site: Node<'_>,
+    candidates: &[CodeUnit],
+    target: &CodeUnit,
+    receiver_types: &[String],
+    generic_arity: Option<usize>,
+) -> bool {
+    let compatible =
+        compatible_receiver_type_names(csharp, token, graph, receiver_types, true, None);
+    candidates.iter().any(|candidate| {
+        if !usage_visible_extension_competitor(
+            csharp,
+            token,
+            source,
+            site,
+            std::slice::from_ref(candidate),
+            target,
+        ) {
+            return false;
+        }
+        let metadata = csharp.signature_metadata(candidate);
+        let Some(owner) = csharp.parent_of(candidate) else {
+            return true;
+        };
+        let unknown_arity = generic_arity.is_some()
+            && method_generic_arity_for_unit(csharp, candidate, None).is_none();
+        if metadata
+            .iter()
+            .any(SignatureMetadata::extension_receiver_is_unconstrained_type_parameter)
+        {
+            return unknown_arity;
+        }
+        let Some(receiver) = metadata
+            .iter()
+            .find_map(|item| item.extension_receiver_type())
+        else {
+            return true;
+        };
+        let Some(resolved) =
+            resolve_member_type_fq_name(csharp, token, candidate.source(), &owner, receiver, true)
+        else {
+            return true;
+        };
+        if !compatible
+            .iter()
+            .any(|name| type_identity_matches(name, &resolved))
+        {
+            return false;
+        }
+        unknown_arity
+    })
+}
+
+pub(super) fn usage_static_import_has_competitor(
+    csharp: &dyn CSharpSource,
+    token: QueryToken<'_>,
+    source: &str,
+    site: Node<'_>,
+    spec: &TargetSpec,
+    call_arity: Option<usize>,
+    generic_arity: Option<usize>,
+) -> bool {
+    extension_visibility_scopes(csharp, token, source, site, true, None)
+        .into_iter()
+        .flat_map(|scope| scope.static_owner_fqns)
+        .any(|owner| {
+            let owners = graph_support::usage_type_candidates_by_fqn(csharp, token, &owner);
+            graph_support::usage_member_candidates_for_owner(
+                csharp,
+                token,
+                &owner,
+                &spec.member_name,
+            )
+            .iter()
+            .any(|candidate| {
+                owners
+                    .iter()
+                    .any(|owner| candidate.fq().parent().as_ref() == Some(owner.fq()))
+                    && candidate != &spec.target
+                    && (candidate.fq_name() != spec.target.fq_name()
+                        || !candidate
+                            .signature()
+                            .is_some_and(|signature| Some(signature) == spec.target.signature()))
+                    && (candidate.is_function() || generic_arity.is_none())
+                    && generic_arity.is_none_or(|count| {
+                        method_generic_arity_for_unit(csharp, candidate, None)
+                            .is_none_or(|arity| arity == count)
+                    })
+                    && (!candidate.is_function()
+                        || call_arity.is_none_or(|count| {
+                            callable_arity_for_unit(csharp, candidate, None)
+                                .is_none_or(|arity| arity.accepts(count))
+                        }))
+            })
+        })
+}
+
 fn extension_visibility_scopes(
     csharp: &dyn CSharpSource,
     token: QueryToken<'_>,
@@ -5350,10 +5484,7 @@ pub fn nearest_member_candidates_for_owner_inner(
                 if candidate.identifier() != name {
                     continue;
                 }
-                let parent_matches =
-                    resolution_query(session, || graph.index.parent_of(&candidate))
-                        .flatten()
-                        .is_some_and(|parent| parent.fq_name() == current.fq_name());
+                let parent_matches = candidate.fq().parent().as_ref() == Some(current.fq());
                 if !parent_matches {
                     continue;
                 }
@@ -5685,19 +5816,13 @@ pub fn argument_count(node: Node<'_>, _source: &str) -> usize {
 }
 
 pub fn object_initializer_for_label(node: Node<'_>) -> Option<Node<'_>> {
-    let parent = node.parent()?;
-    if parent.kind() != "assignment_expression" {
-        return None;
+    match crate::structural::csharp_initializer_label(node)? {
+        crate::structural::CSharpInitializerLabel::Object { initializer, .. }
+        | crate::structural::CSharpInitializerLabel::Nested { initializer, .. } => {
+            Some(initializer)
+        }
+        crate::structural::CSharpInitializerLabel::With { .. } => None,
     }
-    if parent.child_by_field_name("left") != Some(node) && parent.named_child(0) != Some(node) {
-        return None;
-    }
-    let initializer = parent.parent()?;
-    matches!(
-        initializer.kind(),
-        "initializer_expression" | "object_initializer_expression"
-    )
-    .then_some(initializer)
 }
 
 pub fn object_initializer_owner_type_node(initializer: Node<'_>) -> Option<Node<'_>> {

@@ -2,18 +2,21 @@ use crate::mcp_common::tool_descriptor;
 use crate::rql::{
     ALL_KINDS, ALL_OWNER_RELATIONS, ALL_SITE_CLASSES, DEFAULT_LIMIT, MAX_BINDING_NAME_LENGTH,
     MAX_CAPTURE_LENGTH, MAX_GLOB_LENGTH, MAX_KWARG_NAME_LENGTH, MAX_KWARGS, MAX_LANGUAGE_FILTERS,
-    MAX_LIMIT, MAX_PATTERN_DEPTH, MAX_PATTERN_NODES, MAX_QUERY_BRANCHES, MAX_QUERY_STEPS,
+    MAX_PATTERN_DEPTH, MAX_PATTERN_NODES, MAX_QUERY_BRANCHES, MAX_QUERY_STEPS,
     MAX_ROLE_LIST_ENTRIES, MAX_STRING_PREDICATE_LENGTH, MAX_WHERE_GLOBS, SCHEMA_VERSION,
 };
-use brokk_bifrost_rql::schema::{
+use brokk_bifrost_rql_api::schema::{
     ALL_CODE_QUERY_EXECUTION_MODES, ALL_CONFIGURATION_FACTS_FILTER_FIELDS,
     ALL_CROSS_DOMAIN_RELATION_FIELDS, ALL_QUERY_PLAN_SOURCES, ALL_QUERY_STEP_OPS,
     ALL_REFERENCE_KINDS, ALL_USAGE_KINDS, CallReachabilityField, ConfigurationFactsFilterField,
-    ExportFilterField, GenerationSiteFilterField, QueryField, QueryStepField,
-    constrained_step_option_labels, control_relation_filter_labels, environment_filter_labels,
-    export_form_labels, flow_state_filter_labels, generation_input_labels, generation_kind_labels,
-    occurrence_filter_labels, reference_kind_label, rewrite_path_filter_labels,
-    supported_query_schema_versions,
+    ExportFilterField, GenerationSiteFilterField, MAX_GUARDED_PATH_DEPTH, QueryField,
+    QueryStepField, QueryStepOp, constrained_step_option_labels, control_relation_filter_labels,
+    environment_filter_labels, export_form_labels, flow_state_filter_labels,
+    generation_input_labels, generation_kind_labels, occurrence_filter_labels,
+    reference_kind_label, rewrite_path_filter_labels, supported_query_schema_versions,
+};
+use brokk_bifrost_rql_api::structural::{
+    ContractCaseKindFilter, GuardedPathDirection, GuardedPathEventFilter,
 };
 use serde_json::{Value, json};
 
@@ -164,10 +167,13 @@ fn query_step_input_variants() -> Vec<Value> {
                 && !op.allows_edge_options()
                 && !op.allows_state_event_options()
                 && !op.allows_flow_relation_options()
+                && !op.allows_guarded_path_options()
+                && !op.allows_contract_case_options()
                 && !op.allows_control_relation_options()
                 && !op.allows_rewrite_path_options()
                 && !op.allows_segment_options()
                 && op.label() != "call_input"
+                && *op != QueryStepOp::SiblingArgument
         })
         .map(|op| op.label())
         .collect::<Vec<_>>();
@@ -310,6 +316,34 @@ fn query_step_input_variants() -> Vec<Value> {
         }),
         json!({
             "type": "object",
+            "properties": {
+                "op": { "const": QueryStepOp::SiblingArgument.label() },
+                "formal_name": { "type": "string", "minLength": parameter_name_minimum, "maxLength": parameter_name_maximum },
+                "formal_index": { "type": "integer", "minimum": 0 },
+                "where": {
+                    "type": "array", "minItems": 1, "maxItems": brokk_bifrost_rql_api::query::MAX_ROW_PREDICATES,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "field": { "const": "site.value" },
+                            "op": { "const": "eq" },
+                            "value": { "oneOf": [
+                                { "type": "object", "properties": { "string": { "type": "string" } }, "required": ["string"], "additionalProperties": false },
+                                { "type": "object", "properties": { "boolean": { "type": "boolean" } }, "required": ["boolean"], "additionalProperties": false },
+                                { "type": "object", "properties": { "site_null": { "const": true } }, "required": ["site_null"], "additionalProperties": false }
+                            ] }
+                        },
+                        "required": ["field", "op", "value"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["op", "where"],
+            "oneOf": [{ "required": ["formal_name"] }, { "required": ["formal_index"] }],
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
             "properties": { "op": { "type": "string", "enum": hierarchy.clone() } },
             "required": ["op"],
             "additionalProperties": false
@@ -362,6 +396,27 @@ fn query_step_input_variants() -> Vec<Value> {
                 },
                 "proof": { "type": "string", "enum": ["proven", "unproven"] },
                 "surface": { "type": "string", "enum": ["external_usages", "lsp_references"] }
+            },
+            "required": ["op"],
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "op": { "const": QueryStepOp::ContractCases.label() },
+                "kind": { "type": "string", "enum": ContractCaseKindFilter::LABELS, "default": "all" },
+                "depth": { "type": "integer", "minimum": 0, "maximum": MAX_GUARDED_PATH_DEPTH, "default": 1 }
+            },
+            "required": ["op"],
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "op": { "const": QueryStepOp::GuardedPaths.label() },
+                "direction": { "type": "string", "enum": GuardedPathDirection::LABELS, "default": GuardedPathDirection::Outgoing.label() },
+                "event": { "type": "string", "enum": GuardedPathEventFilter::LABELS, "default": GuardedPathEventFilter::All.label() },
+                "depth": { "type": "integer", "minimum": 0, "maximum": MAX_GUARDED_PATH_DEPTH, "default": 1 }
             },
             "required": ["op"],
             "additionalProperties": false
@@ -716,7 +771,7 @@ fn candidate_filter_array(field: QueryStepField) -> Value {
 ///
 /// Read from the policy crate's published lists so a new adapter updates the
 /// tool description by rebuilding rather than by remembering.
-fn analysis_type_list(analysis_types: &[brokk_bifrost_policy::PolicyAnalysisType]) -> String {
+fn analysis_type_list(analysis_types: &[crate::policy::PolicyAnalysisType]) -> String {
     analysis_types
         .iter()
         .map(|analysis_type| analysis_type.label())
@@ -881,6 +936,10 @@ fn query_plan_properties(
             "type": "object",
             "description": "Optional declaration-bounded containment: the match must be inside a node matching this pattern without crossing a callable declaration (same shape as match)."
         },
+        "inside_iteration": {
+            "type": "object",
+            "description": "Optional iteration-bounded containment: the match must be in a per-iteration part of a loop matching this pattern (same shape as match)."
+        },
         "not_inside": {
             "type": "object",
             "description": "Optional negative containment: the match must NOT be inside a node matching this pattern."
@@ -932,6 +991,7 @@ fn query_plan_properties(
         "call_reachability": call_reachability_filter_schema(),
         "correlate": correlate_filter_schema(),
         "require_both": require_both_filter_schema(),
+        "join": join_filter_schema(),
         "steps": {
             "type": "array",
             "maxItems": MAX_QUERY_STEPS,
@@ -1072,6 +1132,21 @@ fn require_both_filter_schema() -> Value {
     })
 }
 
+fn join_filter_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string", "enum": ["inner", "anti"] },
+            "on": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string", "minLength": 1 } },
+            "left": { "$ref": "#/$defs/queryPlan" },
+            "right": { "$ref": "#/$defs/queryPlan" }
+        },
+        "required": ["kind", "on", "left", "right"],
+        "additionalProperties": false,
+        "description": QueryField::Join.description()
+    })
+}
+
 fn call_reachability_filter_schema() -> Value {
     json!({
         "type": "object",
@@ -1091,14 +1166,21 @@ fn call_reachability_filter_schema() -> Value {
 }
 
 fn dependency_evidence_filter_schema() -> Value {
-    let properties=brokk_bifrost_rql::schema::ALL_DEPENDENCY_EVIDENCE_FILTER_FIELDS.iter().map(|field| {
+    let properties=brokk_bifrost_rql_api::schema::ALL_DEPENDENCY_EVIDENCE_FILTER_FIELDS.iter().map(|field| {
         (field.label().to_owned(),json!({"type":"array","maxItems":128,"items":{"type":"string","minLength":1},"description":field.description()}))
     }).collect::<serde_json::Map<String,Value>>();
-    json!({"type":"object","properties":properties,"additionalProperties":false,"description":brokk_bifrost_rql::schema::QueryField::DependencyEvidence.description()})
+    json!({"type":"object","properties":properties,"additionalProperties":false,"description":brokk_bifrost_rql_api::schema::QueryField::DependencyEvidence.description()})
 }
 
 fn query_plan_source_variants() -> Vec<Value> {
-    let seed_scope_fields = ["inside", "inside_decl", "not_inside", "where", "languages"];
+    let seed_scope_fields = [
+        "inside",
+        "inside_decl",
+        "inside_iteration",
+        "not_inside",
+        "where",
+        "languages",
+    ];
     let sources = ALL_QUERY_PLAN_SOURCES
         .iter()
         .map(|source| source.label())
@@ -1117,12 +1199,16 @@ fn query_plan_source_variants() -> Vec<Value> {
             // and dependency evidence has an ecosystem axis instead.
             match *source {
                 "match" => {}
-                "dependency_evidence" | "configuration_facts" => {
-                    excluded.extend(["inside", "inside_decl", "not_inside", "languages"])
-                }
+                "dependency_evidence" | "configuration_facts" => excluded.extend([
+                    "inside",
+                    "inside_decl",
+                    "inside_iteration",
+                    "not_inside",
+                    "languages",
+                ]),
                 "occurrences" | "scopes" | "bindings" | "paths" | "generation_sites"
-                | "exports" | "call_reachability" | "correlate" | "require_both" => {
-                    excluded.extend(["inside", "inside_decl", "not_inside"]);
+                | "exports" | "call_reachability" | "correlate" | "require_both" | "join" => {
+                    excluded.extend(["inside", "inside_decl", "inside_iteration", "not_inside"]);
                 }
                 _ => excluded.extend(seed_scope_fields),
             }
@@ -1175,7 +1261,7 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
     // trim every time a step family landed.
     let steps_description = format!(
         "{QUERY_STEPS_DESCRIPTION_PREFACE}\n{}",
-        brokk_bifrost_rql::schema::query_step_reference()
+        brokk_bifrost_rql_api::schema::query_step_reference()
     );
     query_code_properties
         .get_mut("steps")
@@ -1194,8 +1280,7 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
                 "type": "integer",
                 "default": DEFAULT_LIMIT,
                 "minimum": 1,
-                "maximum": MAX_LIMIT,
-                "description": "Maximum number of terminal results to return after pipeline deduplication."
+                "description": "Maximum number of terminal results to return after pipeline deduplication. Rendering is also bounded by the response byte budget and reports truncation when exhausted."
             },
             "result_detail": {
                 "type": "string",
@@ -1279,7 +1364,7 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
                 "Evaluate host-configured policy selections and/or explicit workspace-relative .rqlp \
                  files against the active immutable workspace snapshot. Returns the canonical \
                  schema-{} report and computed policy status.",
-                brokk_bifrost_policy::PolicyReportDocument::SCHEMA_VERSION,
+                crate::policy::PolicyReportDocument::SCHEMA_VERSION,
             ),
             json!({
                 "type": "object",
@@ -1297,7 +1382,7 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
                             "maxLength": MAX_RUN_POLICY_PATH_BYTES,
                             "description": "One workspace-relative file path within the active workspace."
                         },
-                        "description": "Optional resident selected positive starting root files evaluated directly against the active whole-workspace resident analyzer. Distinct from `sources`: omitted evaluates the whole workspace, while an explicit empty array `[]` selects zero positive roots for eligible policies. Eligible policies record a `selected-roots` scope; policies requiring whole-workspace evaluation run over the whole workspace with a resident fallback scope. Cannot be combined with `sources`, `diff_base`, or `diff_scoped`."
+                        "description": "Selects file-anchored findings by primary path on the active resident workspace. Runs report selected-roots scope and may evaluate dependencies and operands anywhere in the workspace. A proven disjoint match or relational assertion run can finish without evaluating the policy; ordinary assertions use normal evaluation, which can run generated row queries. Input and static diagnostics, including guard, metadata, pack and selection notes, remain; evaluation-only workspace row, vacuity and coverage notes and evaluation stops are omitted. As with file-local selected evaluation, an unresolved call in an unexamined file outside the selection cannot trigger a fail-closed verdict. The policy's on-unknown setting still applies to retained incompleteness. On unchanged inputs a run previously stopped by an evaluation budget may report a complete selected result. Whole-program and file-set findings retain workspace scope. In mixed policies the workspace scope explains that ordinary findings are restricted to selected_roots. Omitting the field reports whole-workspace results. An empty array selects no file anchors. Cannot be combined with `sources`, `diff_base`, or `diff_scoped`."
                     },
                     "inline_suppression_prefix": {
                         "type": "string",
@@ -1465,11 +1550,11 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
                  states the `workspace_generation` it was produced under; pass that value back as \
                  `workspace_generation` to be refused rather than answered once the workspace has \
                  moved on. Every answer carries `semantic_models`; unless ready or no_models, the root is `unknown`.",
-                brokk_bifrost_policy::POLICY_EXPLANATION_FORMAT,
-                brokk_bifrost_policy::POLICY_NEAR_MISS_FORMAT,
-                analysis_type_list(brokk_bifrost_policy::WHY_ADAPTER_ANALYSIS_TYPES),
-                analysis_type_list(brokk_bifrost_policy::WHY_NOT_ADAPTER_ANALYSIS_TYPES),
-                analysis_type_list(brokk_bifrost_policy::NEAR_MISS_ADAPTER_ANALYSIS_TYPES),
+                crate::policy::POLICY_EXPLANATION_FORMAT,
+                crate::policy::POLICY_NEAR_MISS_FORMAT,
+                analysis_type_list(crate::policy::WHY_ADAPTER_ANALYSIS_TYPES),
+                analysis_type_list(crate::policy::WHY_NOT_ADAPTER_ANALYSIS_TYPES),
+                analysis_type_list(crate::policy::NEAR_MISS_ADAPTER_ANALYSIS_TYPES),
             ),
             json!({
                 "type": "object",
@@ -1746,7 +1831,7 @@ mod tests {
             ALL_QUERY_PLAN_SOURCES
                 .iter()
                 .map(|source| source.label())
-                .chain(["inside", "inside_decl", "not_inside"])
+                .chain(["inside", "inside_decl", "inside_iteration", "not_inside"])
                 .filter(|field| *field != "call_reachability")
                 .collect()
         );
@@ -1849,6 +1934,40 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#17743: the MCP schema must admit a structured sibling argument predicate")]
+    fn query_code_schema_accepts_sibling_argument() {
+        let query_code = extended_tool_descriptors()
+            .into_iter()
+            .find(|descriptor| descriptor["name"] == "query_code")
+            .expect("query_code descriptor");
+        let validator = jsonschema::draft202012::new(&query_code["inputSchema"])
+            .expect("valid query_code schema");
+        let predicate = json!({"field": "site.value", "op": "eq", "value": {"boolean": true}});
+        for selector in [json!({"formal_name": "flag"}), json!({"formal_index": 1})] {
+            let mut step = json!({"op": "sibling_argument", "where": [predicate.clone()]});
+            step.as_object_mut()
+                .unwrap()
+                .extend(selector.as_object().unwrap().clone());
+            let query = json!({"match": {"kind": "call"}, "steps": [
+                {"op": "call_shape"}, {"op": "call_bindings"}, step
+            ]});
+            assert!(validator.is_valid(&query), "schema rejected {query}");
+            crate::rql::CodeQuery::from_json(&query).expect("advertised request must decode");
+        }
+        for step in [
+            json!({"op": "sibling_argument", "where": [predicate.clone()]}),
+            json!({"op": "sibling_argument", "formal_name": "flag", "formal_index": 1, "where": [predicate.clone()]}),
+            json!({"op": "sibling_argument", "formal_name": "flag"}),
+        ] {
+            let query = json!({"match": {"kind": "call"}, "steps": [
+                {"op": "call_shape"}, {"op": "call_bindings"}, step
+            ]});
+            assert!(!validator.is_valid(&query), "schema accepted {query}");
+            assert!(crate::rql::CodeQuery::from_json(&query).is_err());
+        }
+    }
+
+    #[test]
     fn query_code_schema_exposes_typed_pipeline_steps() {
         let query_code = extended_tool_descriptors()
             .into_iter()
@@ -1896,8 +2015,42 @@ mod tests {
             "step schema accepts ops that are not in the registry: {accepted:?}"
         );
         assert_eq!(
-            steps["items"]["oneOf"][2]["properties"]["depth"]["minimum"],
+            steps["items"]["oneOf"][3]["properties"]["depth"]["minimum"],
             1
+        );
+        let guarded_paths = steps["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|variant| variant["properties"]["op"]["const"] == "guarded_paths")
+            .expect("guarded-paths traversal schema");
+        assert_eq!(
+            guarded_paths["properties"]["depth"],
+            json!({
+                "type": "integer", "minimum": 0, "maximum": 8, "default": 1
+            })
+        );
+        assert_eq!(
+            guarded_paths["properties"]["direction"]["enum"],
+            json!(["outgoing", "incoming"])
+        );
+        assert_eq!(
+            guarded_paths["properties"]["event"]["enum"],
+            json!(["call", "write", "return", "raise", "all"])
+        );
+        let contract_cases = steps["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|variant| variant["properties"]["op"]["const"] == "contract_cases")
+            .expect("contract-cases traversal schema");
+        assert_eq!(
+            contract_cases["properties"]["kind"]["enum"],
+            json!(["return", "error", "panic", "all"])
+        );
+        assert_eq!(
+            contract_cases["properties"]["depth"],
+            json!({"type":"integer", "minimum":0, "maximum":8, "default":1})
         );
         let receiver_variant = steps["items"]["oneOf"]
             .as_array()
@@ -2036,9 +2189,12 @@ mod tests {
                 op.allows_edge_options(),
                 op.allows_state_event_options(),
                 op.allows_flow_relation_options(),
+                op.allows_guarded_path_options(),
+                op.allows_contract_case_options(),
                 op.allows_control_relation_options(),
                 op.allows_rewrite_path_options(),
                 op.allows_segment_options(),
+                *op == QueryStepOp::SiblingArgument,
             ]
             .into_iter()
             .any(std::convert::identity);
@@ -2221,6 +2377,7 @@ mod tests {
             "match",
             "inside",
             "inside_decl",
+            "inside_iteration",
             "not_inside",
             "occurrences",
             "dependency_evidence",
@@ -2266,7 +2423,14 @@ mod tests {
                 ALL_QUERY_PLAN_SOURCES
                     .iter()
                     .map(|source| source.label())
-                    .chain(["inside", "inside_decl", "languages", "not_inside", "where",])
+                    .chain([
+                        "inside",
+                        "inside_decl",
+                        "inside_iteration",
+                        "languages",
+                        "not_inside",
+                        "where",
+                    ])
                     .filter(|field| *field != op)
                     .collect()
             );
@@ -2380,7 +2544,7 @@ mod tests {
             .as_str()
             .expect("explain_policy description");
         assert!(
-            description.contains(brokk_bifrost_policy::POLICY_EXPLANATION_FORMAT),
+            description.contains(crate::policy::POLICY_EXPLANATION_FORMAT),
             "the versioned format is interpolated, never written out: {description}"
         );
         assert!(
@@ -2452,7 +2616,7 @@ mod tests {
             .as_str()
             .expect("explain_policy description");
         assert!(
-            description.contains(brokk_bifrost_policy::POLICY_NEAR_MISS_FORMAT),
+            description.contains(crate::policy::POLICY_NEAR_MISS_FORMAT),
             "the sibling ranking format is interpolated, never written out: {description}"
         );
         assert!(

@@ -44,7 +44,6 @@ pub fn parse_typescript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
     } else {
         program_scoped_field_identity
     };
-    let mut module_has_imports = false;
     let exported_roots = crate::identifiers::es_named_exported_roots(root, source);
     let lexical_bindings = crate::syntax::JsTsLexicalBindingIndex::build(root, source);
     let mut assignments =
@@ -68,7 +67,6 @@ pub fn parse_typescript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
                     if depth == 1 {
                         match child.kind() {
                             "import_statement" => {
-                                module_has_imports = true;
                                 parsed.add_import_syntaxes(parse_es_import_syntaxes_from_node(
                                     child, source,
                                 ));
@@ -83,7 +81,6 @@ pub fn parse_typescript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
                                         child, source,
                                     );
                                     if !imports.is_empty() {
-                                        module_has_imports = true;
                                         parsed.add_import_syntaxes(imports);
                                     }
                                 }
@@ -120,7 +117,9 @@ pub fn parse_typescript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
                             | "internal_module" => {
                                 visit_ts_class_like(file, source, child, None, parsed, false);
                             }
-                            "function_declaration" | "function_signature" => {
+                            "function_declaration"
+                            | "generator_function_declaration"
+                            | "function_signature" => {
                                 visit_ts_function(file, source, child, None, parsed, false);
                             }
                             "lexical_declaration" | "variable_declaration" => {
@@ -132,7 +131,6 @@ pub fn parse_typescript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
                                         child, source,
                                     );
                                     if !imports.is_empty() {
-                                        module_has_imports = true;
                                         parsed.add_import_syntaxes(imports);
                                     }
                                 }
@@ -157,7 +155,7 @@ pub fn parse_typescript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
                 }
                 crate::primary::PrimaryEvent::Exit { node } => {
                     assignments.exit(node);
-                    if node.id() == root.id() && module_has_imports {
+                    if node.id() == root.id() && parsed.has_module_imports() {
                         parsed.add_code_unit(module.clone(), root, source, None, None);
                     }
                 }
@@ -309,19 +307,10 @@ fn visit_ts_export(
                 {
                     visit_ts_default_export_class(file, source, node, declaration, parsed);
                 } else {
-                    if parent.is_none() {
-                        record_named_export(
-                            source,
-                            node,
-                            declaration,
-                            export_is_default(node, source),
-                            parsed,
-                        );
-                    }
                     visit_ts_class_like(file, source, node, parent, parsed, true);
                 }
             }
-            "function_declaration" | "function_signature" => {
+            "function_declaration" | "generator_function_declaration" | "function_signature" => {
                 if declaration.kind() == "function_declaration"
                     && declaration.child_by_field_name("name").is_none()
                     && export_is_default(node, source)
@@ -329,28 +318,13 @@ fn visit_ts_export(
                 {
                     visit_ts_default_export_function(file, source, node, declaration, parsed);
                 } else {
-                    if parent.is_none() {
-                        record_named_export(
-                            source,
-                            node,
-                            declaration,
-                            export_is_default(node, source),
-                            parsed,
-                        );
-                    }
                     visit_ts_function(file, source, node, parent, parsed, true);
                 }
             }
             "type_alias_declaration" => {
-                if parent.is_none() {
-                    record_named_export(source, node, declaration, false, parsed);
-                }
                 visit_ts_type_alias(file, source, node, parent, parsed, true);
             }
             "lexical_declaration" | "variable_declaration" => {
-                if parent.is_none() {
-                    record_named_declarator_exports(source, node, declaration, parsed);
-                }
                 visit_ts_value(
                     file,
                     source,
@@ -1363,10 +1337,7 @@ fn visit_ts_method(
     // member, not a stub awaiting a same-name implementation, and an
     // `abstract_method_signature` is implemented under a subclass identity;
     // neither is marked.
-    let declaration_only = node.kind() == "method_signature"
-        && node
-            .parent()
-            .is_some_and(|body| body.kind() == "class_body");
+    let declaration_only = is_class_method_signature(node);
     parsed.add_signature_with_metadata(
         code_unit,
         ts_callable_signature_metadata(signature, node, source)
@@ -1375,6 +1346,13 @@ fn visit_ts_method(
     if member_name == "constructor" {
         visit_ts_constructor_assigned_fields(file, source, node, parent, top_level, parsed);
     }
+}
+
+pub(crate) fn is_class_method_signature(node: Node<'_>) -> bool {
+    node.kind() == "method_signature"
+        && node
+            .parent()
+            .is_some_and(|body| body.kind() == "class_body")
 }
 
 /// Index constructor-assigned instance properties (`this.x = ...`) as Field
@@ -1631,7 +1609,7 @@ fn ts_field_signature(node: Node<'_>, source: &str) -> String {
 /// previous rendered-header scan could see the keyword anywhere before the
 /// first `{` or `;`, including inside a decorator argument or a parameter
 /// default.
-fn is_static_ts_member(node: Node<'_>) -> bool {
+pub(crate) fn is_static_ts_member(node: Node<'_>) -> bool {
     let mut cursor = node.walk();
     node.children(&mut cursor)
         .any(|child| matches!(child.kind(), "static" | "static get"))

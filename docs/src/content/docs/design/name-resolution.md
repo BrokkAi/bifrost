@@ -23,7 +23,11 @@ answer is a claim of absence only when the search finished.
 > remains separate. Kotlin definition and type points also use it in
 > production; Kotlin usage graphs retain their existing backend. Java and
 > Scala have producers and trial resolvers; their production switch is in
-> progress.
+> progress. Python uses the native engine in production for definitions,
+> usages, selected inverse references, workspace graphs, dead code, rename,
+> and hierarchy. Its remaining legacy consumers are guard identity,
+> the call-refinement receiver probe, some type-flow import probes, and two
+> narrow type fallbacks; those consumers are being retired.
 > The other languages still use the structured resolvers described in
 > [Usage Analysis Engine](../usage-analysis/). See
 > [Language status](#language-status).
@@ -276,6 +280,19 @@ different declarations, the answer is a typed ambiguity, never a guess. The
 activation policy is part of each crate topology's identity, so changing it
 re-derives the affected topologies.
 
+Standard-root certificates report incomplete or ambiguous evidence rather than
+guess, consistent with the fail-closed contract in `AGENTS.md:163`. Their
+valid-code reasoning uses a toolchain assumption.
+
+Toolchain assumption: a builtin target triple's sysroot provides the official core, std and alloc, as rustup installs them. This includes the host target when no `build.target` is configured, and
+is the same trust class as using the standard-library pack to describe the real
+standard library. In Cargo/rustc 1.99.1 controls on the x86_64 Linux host, a
+competing core or std rlib on a crate search path produces E0464 when the unit
+loads that crate by name. The controls did not cover alloc, other targets or
+toolchains, dylibs, or rmeta files. Recorded build-std and custom or unknown
+targets refuse the certificate, as do target or sysroot overrides in recorded
+rustflags. Recording sysroot artifact evidence is tracked in #16700.
+
 For Go, the go command is the package authority. In module mode, vendoring
 uses the main module root's `vendor` directory; nested `vendor` directories
 are not providers. Bifrost reports the tool's discovery error for an unresolved
@@ -365,10 +382,10 @@ export halves. Python already reads `resolution_import_selectors` directly.
 ### Ordered root import pairing
 
 The shared root pairing step reads one target's export inventory through a
-language hook, selects export halves lazily, and appends admitted bridges in
-encounter order. One invocation keeps one assembler admission-set boundary;
-separate members or targets must not be grouped. The language owns inventory
-memoization, read evidence, export filters and first-witness stops. Unavailable
+language hook and selects export halves lazily, admitting each before requesting
+the next. Assembly remains per target so state-dependent stops and admission
+metadata stay aligned. The language owns inventory memoization, read evidence,
+export filters and first-witness stops. Unavailable
 and cancelled reads or admission remain distinct outcomes. All temporary
 inventories and descriptors belong to the current query.
 
@@ -558,12 +575,19 @@ incomplete.
 
 For unexpanded Rust attribute and derive macros, resolution assumes the macro
 preserves the annotated item's name, binding, authored generics, defaults and
-fields. Expansion may add members, impls and new names, but cannot shadow an
-existing authored, imported, glob-imported or prelude binding. A type, value or
-module name lookup that finds a binding therefore ignores generated-item-surface
-reasons. A lookup that finds no binding retains those reasons: absence remains
-open. This policy is a language capability, enabled for Rust; other languages
-retain their existing lookup rules.
+fields. Expansion may add members, impls and new names. Rust rejects a duplicate
+item name in the generator's own scope (E0255) only against an authored item or
+a named import; an item outranks a glob import of the same scope, so a generated
+item can displace a glob. A name generated in an inner scope shadows an
+authored, imported, glob-imported or prelude binding of an enclosing scope, and
+the program stays valid. A type, value or module name lookup whose nearest
+binder is an authored item or named import in the generator's own scope
+therefore discharges its generated-item-surface reasons. A same-scope glob
+binder, a binding in an enclosing scope, or no binding at all retains them.
+Only the nearest binder scope decides: an enclosing import that a nearer
+declaration already hides does not retain the doubt. This policy is a language
+capability, enabled for Rust; other languages retain their existing lookup
+rules.
 
 Member lookup uses the generated surface of the receiver type. On an annotated
 receiver, a found authored field or inherent member (method, associated function
@@ -604,9 +628,21 @@ defined elsewhere does not acquire an open member surface from that invocation.
 This is the existing limit for unexpanded item macros. The reverse reference
 inventory of the file holding the macro is incomplete only when an argument
 group cannot be enumerated as references. Fully parsed arguments keep the
-inventory complete while their guessed references remain unproven. Other
-references an expansion might generate are the same accepted residual as
-additive generation under #5205.
+inventory complete while their guessed references remain unproven. Treating a
+definitionless or external macro's expansion as unable to name a call-site
+binding is an accepted residual under #5205, not a fact about macro expansion:
+under mixed-site hygiene an expansion can write such a name without being
+handed it (#16588). #16117 closes that residual with reviewed emitted-name
+records; the current record for proptest 1.11.0 replaces it with a proof.
+The same residual covers value-namespace call-site names shadowed by an
+expansion-generated binding.
+
+For the macro namespace the reverse frontier proof assumes the analyzed crate
+compiles: rustc 1.99.1 rejects a macro-expanded definition or import that
+competes with a non-expanded binding of the same macro name (E0659/E0252), so
+an earlier expanding attribute or macro invocation cannot shadow the recorded
+glob or named import. Code that does not compile may therefore get the
+non-expanded binding.
 
 The documented `cfg_if!` arm structure is handled without general macro
 expansion. The producer reads structural token trees and gives each ordinary
@@ -615,7 +651,7 @@ Cargo context selects those items at request time. Unknown conditions retain
 uncertainty, while a proven earlier match excludes later unknown arms.
 Unsupported macros inside an arm keep their own name and member frontiers;
 only a predicate proven inactive in every selected membership discharges those
-frontiers. Existing bindings follow the same additive rule as other item
+frontiers. Existing bindings follow the same own-scope rule as other item
 macros.
 
 Parse-time lowering evaluates the operands of built-in macro names: the
@@ -660,10 +696,15 @@ close after their positioned reference inputs finish.
 Package pairing uses a shared plan builder that reads the chosen sources in
 order and keeps their member inventories and completeness evidence. Go uses a
 shared source-major driver: source, then reference, then matching member. C#
-will use that driver as its namespace support moves onto the shared engine.
-The JVM keeps reference-major emission because its default-import gaps, lookup
-filter and per-candidate access reads interleave with the join. Descriptor
-order reaches answers, so both orders stay intact (#7314).
+uses the plan and pairing with its own namespace-member admission. The JVM
+keeps its own batched planner because its demands are not just the file's
+package references: Kotlin named imports of published owners need member reads
+even in a file with no package references, and member reads are batched across
+all planned packages. JVM-local helpers plan `java.lang`, Kotlin's default
+packages, and Scala's `java.lang` and `scala` beside the source package. The JVM
+then prepares reference-major candidates with reference-specific default-import
+gaps, lookup selection and per-candidate access evidence. Selection and complete answers must
+remain deterministic; descriptor encounter order itself is not a contract.
 
 Lowering persists each route's precedence steps, including the JVM binding
 origin rank. A supplier-dependent package bridge appends its own origin step
@@ -1012,7 +1053,9 @@ that another is strictly more specific than is `less_specific` (JLS 15.12.2.5):
 it accepts the call but cannot win, so overload selection counts neither it nor
 a refusal. This holds for primitive formals and for reference formals whose
 subtype relation is proved; the row comes from the same dominance test that
-drops the candidate from the selection.
+drops the candidate from the selection. The callable rejection vocabulary
+records `less_specific_primitive_overload` for purely primitive dominance and
+`less_specific_overload` when the proven dominance involves a reference type.
 
 The phases after the strict one are decided only where the code can decide
 them. A candidate that needs boxing is `unknown` when no candidate is strictly
@@ -1062,6 +1105,15 @@ patterns.
 Impl pattern arguments reuse ordinary written type-application argument rows on
 the impl relation's subject slot. This preserves nested positions and written
 pointer/reference deltas without a separate persisted argument family.
+
+Rust external inherent impl selection unifies the receiver with the impl's self
+pattern and proves each required trait bound. Explicit positive implemented-trait
+facts, including auto traits such as `core.marker.Unpin`, can prove bounds from
+any active pack. Completeness flags gate absence proofs, not positive facts.
+Rustdoc packs retain only concrete, unconditional auto-trait implementations;
+structural auto-trait reasoning is not implemented (#17811). Trait impls whose
+trait is declared in another crate require pin spec version 3 with verified
+`toolchain_sysroot` origins to preserve that cross-document identity.
 
 ### Rust wrapper identity
 
@@ -1254,10 +1306,9 @@ Migration proceeds by consumer family. Each migrated consumer has one
 resolution authority, without a hidden fallback to its previous resolver.
 Go definition and type lookup, call targets and evidence, rename, selected
 inverse references, target-directed usages, and rooted and whole-workspace
-usage graphs use the native engine. Dead-code analysis retains the incumbent
-strategy because its package-variable initializer callers are not counted by
-the shared native dead-code consumer. The previous Go resolver can be removed
-after those remaining consumers move. Kotlin definition and type points use native
+usage graphs, and dead-code analysis use the native engine. Type hierarchy
+and method families still use the previous Go workspace index; the previous
+Go resolver can be removed after they move. Kotlin definition and type points use native
 resolution; its reference and workspace graph consumers retain the existing
 Kotlin edge pass. The incumbent Kotlin point resolver is removed, while
 graph-specific name and hierarchy support remains until those graph
@@ -1271,7 +1322,7 @@ consumer.
 | Java, Scala | Direction | Source roots, packages, dependencies; shared JVM ecosystem |
 | Go | Current for point, call, rename, target-directed references and workspace graphs | Modules, packages, imports, build constraints |
 | JavaScript, TypeScript | Direction | Module resolution and project configuration |
-| Python | Direction | Import roots and packages |
+| Python | Current for definitions, usages, selected inverse references, workspace graphs, dead code, rename, and hierarchy; remaining legacy consumers are being retired | Import roots and packages |
 | C# | Direction | Projects and their references |
 | PHP, Ruby | Direction | Namespaces, autoloading, and constant lookup, with dynamic boundaries |
 | C, C++ | Direction | Build commands, include paths, preprocessor configuration |

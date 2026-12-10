@@ -1,11 +1,50 @@
 use super::*;
 use crate::syntax::{python_contains_all_identifier, python_plain_string_literal};
+use brokk_bifrost_core::analyzer::structural::routes::CuratedExportSurface;
+
+/// Project the native export operations into the final curated surface.
+///
+/// A listed surface is readable after its last replacement; later operations
+/// add members. This is the same fold used by the Python unit summary.
+pub fn python_curated_exports(facts: &FileResolutionFacts) -> CuratedExportSurface {
+    let [surface] = facts.python_export_surfaces.as_slice() else {
+        panic!("Python resolution produces exactly one module export surface");
+    };
+    match surface.curated {
+        PythonNativeCuratedSurface::Absent => CuratedExportSurface::Absent,
+        PythonNativeCuratedSurface::Unreadable => CuratedExportSurface::Unreadable,
+        PythonNativeCuratedSurface::Listed => {
+            let reset = facts
+                .python_export_operations
+                .iter()
+                .rev()
+                .find(|operation| {
+                    matches!(
+                        operation.kind,
+                        PythonNativeExportOperationKind::ReplaceList
+                            | PythonNativeExportOperationKind::ReplaceTuple
+                    )
+                })
+                .expect("a listed Python export surface has a replacement")
+                .ordinal;
+            CuratedExportSurface::Listed(
+                facts
+                    .python_export_members
+                    .iter()
+                    .filter(|member| member.operation_ordinal >= reset)
+                    .map(|member| facts.names[member.name.index()].spelling.clone())
+                    .collect(),
+            )
+        }
+    }
+}
 
 pub(super) fn produce(
     p: &mut Producer<'_, '_>,
     nodes: &[Node<'_>],
     scopes: &HashMap<usize, ResolutionScopeId>,
     events: &HashMap<usize, u32>,
+    hazards: &crate::source_facts::PythonDynamicHazards,
 ) {
     let module = ResolutionScopeId::new(0);
     let slots = p
@@ -63,6 +102,12 @@ pub(super) fn produce(
     let mut deferred_mutation = false;
     for &node in nodes {
         let scope = scopes[&node.id()];
+        // Annotations are not skipped: they can be evaluated against module
+        // globals. No site is allocated here: member operations already record
+        // the route gap at this node, and a new site would shift the native
+        // site IDs that source publications bridge to.
+        deferred_mutation |=
+            crate::source_facts::python_module_dynamic_write_candidate(node, p.source, hazards);
         let names_all = |node: Node<'_>| {
             node.kind() == "identifier" && &p.source[node.byte_range()] == "__all__"
         };

@@ -177,6 +177,24 @@ def load_module(path: Path):
 
 
 class GeneratePythonQueryModelsTest(unittest.TestCase):
+    def test_object_description_is_emitted_as_docstring(self) -> None:
+        schema = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Documented",
+            "description": "First line.\nSecond line with 'quotes'.",
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+            "additionalProperties": False,
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output = Path(temporary_directory) / "documented.py"
+            result = run_generator(schema, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            models = load_module(output)
+            self.assertEqual(models.Root.__doc__, schema["description"])
+            self.assertEqual(models.Root.from_dict({"name": "a"}).name, "a")
+
     def test_nullable_array_keeps_item_schema(self) -> None:
         schema = {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -443,6 +461,106 @@ class GeneratePythonQueryModelsTest(unittest.TestCase):
             self.assertIsInstance(decoded.node.child, models.Leaf)
             self.assertEqual(decoded.node.child.value, "done")
 
+    def test_recursive_flattened_result_items_decode_in_isolated_python(self) -> None:
+        # Mirrors the flattened Rust item: each pair side has its own metadata.
+        schema = {
+            "title": "Results",
+            "type": "object",
+            "properties": {"items": {"type": "array", "items": {"$ref": "#/$defs/CodeQueryResultItem"}}},
+            "required": ["items"],
+            "additionalProperties": False,
+            "$defs": {
+                "CodeQueryResultItem": {
+                    "type": "object",
+                    "properties": {
+                        "provenance": {"type": "string"},
+                        "row_projection": {"type": "string"},
+                    },
+                    "required": ["provenance", "row_projection"],
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {"result_type": {"const": "leaf"}, "value": {"type": "string"}},
+                            "required": ["result_type", "value"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "result_type": {"const": "pair"},
+                                "left": {"$ref": "#/$defs/CodeQueryResultItem"},
+                                "right": {"$ref": "#/$defs/CodeQueryResultItem"},
+                            },
+                            "required": ["result_type", "left", "right"],
+                            "additionalProperties": False,
+                        },
+                    ],
+                }
+            },
+        }
+        isolated_check = """
+import importlib.util, sys, typing
+spec = importlib.util.spec_from_file_location('recursive_models', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+leaf = lambda value: dict(result_type='leaf', value=value, provenance=value, row_projection='leaf')
+pair = lambda left, right, provenance: dict(result_type='pair', left=left, right=right, provenance=provenance, row_projection='pair')
+data = pair(pair(pair(leaf('a'), leaf('b'), 'inner'), leaf('c'), 'middle'), leaf('d'), 'outer')
+result = module.Root.from_dict({'items': [data]}).items[0]
+assert isinstance(result, module.CodeQueryPair)
+assert result.provenance == 'outer' and result.row_projection == 'pair'
+assert result.left.provenance == 'middle' and result.left.left.provenance == 'inner'
+assert result.left.left.left.value == 'a' and result.left.left.right.value == 'b'
+assert result.right.value == 'd'
+assert module.CodeQueryPair in typing.get_args(typing.get_type_hints(module.CodeQueryPair)['left'])
+try:
+    module.Root.from_dict({'items': [pair(leaf('a'), {'result_type': 'unknown'}, 'bad')]})
+except module.DecoderError:
+    pass
+else:
+    raise AssertionError('invalid nested discriminator accepted')
+"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output = Path(temporary_directory) / "recursive_result_models.py"
+            result = run_generator(schema, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            checked = subprocess.run(
+                ["/usr/bin/python3", "-I", "-c", isolated_check, str(output)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_many_recursive_variants_do_not_overflow_planning(self) -> None:
+        variants = [
+            {
+                "title": f"Variant{index}", "type": "object",
+                "properties": {"kind": {"const": f"v{index}"}, "next": {"$ref": "#/$defs/Node"}},
+                "required": ["kind", "next"], "additionalProperties": False,
+            }
+            for index in range(40)
+        ]
+        variants.append({
+            "title": "Leaf", "type": "object",
+            "properties": {"kind": {"const": "leaf"}, "value": {"type": "string"}},
+            "required": ["kind", "value"], "additionalProperties": False,
+        })
+        schema = {
+            "title": "Container", "type": "object",
+            "properties": {"node": {"$ref": "#/$defs/Node"}},
+            "required": ["node"], "additionalProperties": False,
+            "$defs": {"Node": {"title": "Node", "oneOf": variants}},
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output = Path(temporary_directory) / "many_recursive_models.py"
+            result = run_generator(schema, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            models = load_module(output)
+            decoded = models.Root.from_dict({
+                "node": {"kind": "v0", "next": {"kind": "v39", "next": {"kind": "leaf", "value": "ok"}}}
+            })
+            self.assertEqual(decoded.node.next.next.value, "ok")
+
     def test_reject_unsupported_schema_constructs_explicitly(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             output = Path(temporary_directory) / "invalid_models.py"
@@ -462,6 +580,14 @@ class GeneratePythonQueryModelsTest(unittest.TestCase):
             )
             self.assertEqual(untagged.returncode, 2)
             self.assertIn("has no serde discriminator", untagged.stderr)
+
+            recursive_alias = run_generator(
+                {"title": "Alias", "type": "object", "properties": {"value": {"$ref": "#/$defs/A"}},
+                 "required": ["value"], "$defs": {"A": {"$ref": "#/$defs/A"}}},
+                output,
+            )
+            self.assertEqual(recursive_alias.returncode, 2)
+            self.assertIn("recursive reference requires an object or tagged union", recursive_alias.stderr)
 
             mixed_map = run_generator(
                 {

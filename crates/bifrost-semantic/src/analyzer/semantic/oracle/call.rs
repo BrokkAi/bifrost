@@ -1051,6 +1051,75 @@ impl CallBinding {
     }
 }
 
+/// The caller or callee endpoint whose boundary mappings are requested.
+#[derive(Debug, Clone, Copy)]
+pub enum CallBindingPort<'a> {
+    Actual(&'a ValueHandle),
+    Formal(&'a ProcedurePortHandle),
+    Result(&'a ValueHandle),
+    Return(&'a ProcedurePortHandle),
+}
+
+/// A retained mapping, including its original proof and completeness evidence.
+#[derive(Debug, Clone, Copy)]
+pub enum CallBindingPortMapping<'a> {
+    Binding(&'a CallBinding),
+    Argument(&'a EvidenceBacked<CallArgumentMapping>),
+}
+
+/// Why a boundary cannot prove that an unmapped port has no flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CallBindingPortIncomplete {
+    LoneResultOfMultiResultCallee,
+    OpenBinding,
+    UnboundRequiredFormal,
+    UnprovenEvidence,
+    TruncatedBinding,
+}
+
+/// A boundary step retains every mapping and its evidence. A port-specific
+/// refusal can coexist with retained mappings; consumers must honor both.
+#[derive(Debug)]
+pub struct CallBindingPortStep<'a> {
+    pub mappings: Vec<CallBindingPortMapping<'a>>,
+    pub incomplete: Option<CallBindingPortIncomplete>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MappingIndex {
+    Binding(usize),
+    Argument(usize, usize),
+}
+
+#[derive(Debug, Default)]
+struct PortIndex {
+    actual: std::collections::HashMap<ValueHandle, Vec<MappingIndex>>,
+    formal: std::collections::HashMap<ProcedurePortHandle, Vec<MappingIndex>>,
+    result: std::collections::HashMap<ValueHandle, Vec<MappingIndex>>,
+    returns: std::collections::HashMap<ProcedurePortHandle, Vec<MappingIndex>>,
+}
+
+// This is a derived cache; it must not contribute to binding identity.
+#[derive(Debug, Default)]
+struct PortIndexCache(
+    std::sync::OnceLock<PortIndex>,
+    std::sync::OnceLock<std::collections::HashSet<ProcedurePortHandle>>,
+);
+impl Clone for PortIndexCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl PartialEq for PortIndexCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for PortIndexCache {}
+impl std::hash::Hash for PortIndexCache {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
 /// Actual/formal and return bindings for one exact dispatch candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CallBindings {
@@ -1059,6 +1128,11 @@ pub struct CallBindings {
     context: OracleCallContext,
     bindings: Box<[CallBinding]>,
     coverage: CandidateCoverage,
+    open_result: Option<(ValueId, CallBindingPortIncomplete)>,
+    open_reasons: Vec<CallBindingPortIncomplete>,
+    incomplete_formals: Option<Vec<ProcedurePortHandle>>,
+    incomplete_actuals: Vec<ValueId>,
+    port_index: PortIndexCache,
 }
 
 fn validate_call_binding_relation(
@@ -1083,12 +1157,86 @@ fn validate_call_binding_relation(
     Ok(())
 }
 
+/// Return the variadic formal supplied as a whole by an exact final spread.
+#[doc(hidden)]
+pub fn exact_final_spread_formal(call: &CallSiteHandle, callee: &ProcedureHandle) -> Option<u32> {
+    let caller = call.procedure();
+    let language = caller.artifact().key().language().language();
+    if language != callee.artifact().key().language().language()
+        || !crate::analyzer::semantic::languages::language_knowledge(language)
+            .is_some_and(|knowledge| knowledge.final_spread_is_variadic_value())
+        || call
+            .source_receiver_argument_index(callee.semantics())
+            .is_some()
+    {
+        return None;
+    }
+    let arguments = &caller.semantics().call_site(call.id())?.arguments;
+    let (last, preceding) = arguments.split_last()?;
+    if last.keyword.is_some()
+        || !matches!(
+            last.expansion,
+            CallArgumentExpansion::Spread(
+                ArgumentDomain::Positional | ArgumentDomain::PositionalOrKeyword
+            )
+        )
+        || !preceding.iter().all(|argument| {
+            argument.keyword.is_none()
+                && matches!(
+                    argument.expansion,
+                    CallArgumentExpansion::Direct(
+                        ArgumentDomain::Positional | ArgumentDomain::PositionalOrKeyword
+                    )
+                )
+        })
+    {
+        return None;
+    }
+    let mut formals = callee
+        .semantics()
+        .values()
+        .iter()
+        .filter_map(|value| {
+            if let SemanticValueKind::Parameter {
+                ordinal,
+                multiplicity,
+                passing_mode,
+                ..
+            } = &value.kind
+            {
+                Some((*ordinal, multiplicity, passing_mode))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    formals.sort_by_key(|(ordinal, _, _)| *ordinal);
+    if formals.len() != arguments.len()
+        || !formals[..preceding.len()]
+            .iter()
+            .all(|(_, multiplicity, mode)| {
+                matches!(multiplicity, FormalMultiplicity::One) && mode.accepts_positional()
+            })
+    {
+        return None;
+    }
+    let (ordinal, multiplicity, mode) = formals.last()?;
+    (matches!(
+        multiplicity,
+        FormalMultiplicity::Rest(ArgumentDomain::Positional | ArgumentDomain::PositionalOrKeyword)
+    ) && mode.accepts_positional())
+    .then_some(*ordinal)
+}
+
 fn member_matches_expansion(
     expansion: &CallArgumentExpansion,
     member: &CallArgumentMember,
 ) -> bool {
     match (expansion, member) {
-        (CallArgumentExpansion::Direct(_), CallArgumentMember::Whole) => true,
+        (
+            CallArgumentExpansion::Direct(_) | CallArgumentExpansion::LastFormal,
+            CallArgumentMember::Whole,
+        ) => true,
         (
             CallArgumentExpansion::Direct(ArgumentDomain::Keyword),
             CallArgumentMember::Keyword(_),
@@ -1198,39 +1346,84 @@ fn validate_argument_endpoint(
     Ok(())
 }
 
-/// The result a receiver-less construction expression passes to its
-/// constructor and returns to its caller. A direct or type-qualified
-/// constructor invocation has a receiver binding and retains an ordinary
-/// return-value boundary. Share this exact structural interpretation between
-/// producer and validator. The resolved constructor candidate is the proof for
-/// cross-file calls whose caller-side lowering cannot publish an allocation.
+/// The result passed to a constructor and returned to the caller. A call
+/// constructs when it has allocation evidence, or when it is a plain or
+/// module-qualified call to a resolved constructor with unspecified dispatch.
+/// Share this interpretation between producer and validator. Some adapters
+/// cannot lower a cross-file class call as an allocation. An initializer called
+/// through such an alias remains indistinguishable from a class call until
+/// dispatch retains that origin.
 #[doc(hidden)]
 pub fn constructor_call_result(
     caller: &ProcedureSemantics,
     call: &SemanticCallSite,
     callee: &ProcedureSemantics,
 ) -> Option<ValueId> {
-    let caller_receiver_binding = caller.proven_caller_receiver_binding(call.id);
-    let module_qualified = matches!(
-        (call.receiver, caller_receiver_binding),
-        (Some(receiver), Some(CallerReceiverBinding::ModuleQualified(qualifier)))
-            if receiver == qualifier
-    );
-    if callee.kind() != ProcedureKind::Constructor || (call.receiver.is_some() && !module_qualified)
-    {
+    use crate::analyzer::semantic::ir::CallableReferenceKind;
+    if callee.kind() != ProcedureKind::Constructor {
         return None;
     }
     let result = call.result?;
-    let has_allocation = caller
+    if caller
         .allocations()
         .iter()
-        .any(|allocation| allocation.result == result);
-    let receiverless = module_qualified
-        || matches!(
-            caller_receiver_binding,
-            None | Some(CallerReceiverBinding::Absent)
+        .any(|site| site.result == result)
+    {
+        return Some(result);
+    }
+    let reference = caller.proven_callee_reference(call.id);
+    let binding =
+        reference.and_then(|reference| caller.caller_receiver_binding_for(call.id, reference));
+    let module_qualified = matches!(
+        (call.receiver, binding),
+        (Some(receiver), Some(CallerReceiverBinding::ModuleQualified(qualifier))) if receiver == qualifier
+    );
+    let plain_call = call.receiver.is_none()
+        && matches!(binding, None | Some(CallerReceiverBinding::Absent))
+        && matches!(
+            reference.map(|reference| reference.kind),
+            None | Some(
+                CallableReferenceKind::Function
+                    | CallableReferenceKind::Lambda
+                    | CallableReferenceKind::Constructor
+                    | CallableReferenceKind::UnboundMethod
+                    | CallableReferenceKind::ModuleQualified { .. }
+            )
         );
-    (has_allocation || receiverless).then_some(result)
+    if !(plain_call || module_qualified) {
+        return None;
+    }
+    let candidates = caller.call_gap_candidates(call);
+    // Special dispatch is never constructing, whatever the target gap kind.
+    if candidates.iter().map(|gap| gap.base).any(|gap| {
+        gap.point == call.point
+            && gap.subject == SemanticGapSubject::CallSite(call.id)
+            && gap.capability == SemanticCapability::Calls
+            && gap.dispatch == crate::analyzer::semantic::ir::CallTargetDispatch::Special
+    }) {
+        return None;
+    }
+    use crate::analyzer::semantic::ir::{CallTargetDispatch, SemanticGapKind, SemanticGapSubject};
+    let unique = |subject, capability| {
+        let mut matches = candidates.iter().map(|gap| gap.base).filter(|gap| {
+            gap.kind == SemanticGapKind::Unknown
+                && gap.point == call.point
+                && gap.subject == subject
+                && gap.capability == capability
+        });
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    };
+    let pair = unique(
+        SemanticGapSubject::CallSite(call.id),
+        SemanticCapability::Calls,
+    )
+    .zip(unique(
+        SemanticGapSubject::Value(call.callee),
+        SemanticCapability::CallableReferences,
+    ));
+    pair.is_none_or(|(gap, _)| gap.dispatch == CallTargetDispatch::Unspecified)
+        .then_some(result)
 }
 
 impl CallBindings {
@@ -1257,6 +1450,11 @@ impl CallBindings {
             context: l_context,
             bindings: l_bindings,
             coverage: l_coverage,
+            open_result: l_open_result,
+            open_reasons: l_open_reasons,
+            incomplete_formals: l_incomplete_formals,
+            incomplete_actuals: l_incomplete_actuals,
+            port_index: _,
         } = self;
         let Self {
             call: r_call,
@@ -1264,6 +1462,11 @@ impl CallBindings {
             context: r_context,
             bindings: r_bindings,
             coverage: r_coverage,
+            open_result: r_open_result,
+            open_reasons: r_open_reasons,
+            incomplete_formals: r_incomplete_formals,
+            incomplete_actuals: r_incomplete_actuals,
+            port_index: _,
         } = other;
 
         l_call == r_call
@@ -1285,6 +1488,10 @@ impl CallBindings {
                 _ => false,
             }
             && l_coverage == r_coverage
+            && l_open_result == r_open_result
+            && l_open_reasons == r_open_reasons
+            && l_incomplete_formals == r_incomplete_formals
+            && l_incomplete_actuals == r_incomplete_actuals
     }
 }
 
@@ -1374,6 +1581,23 @@ impl CallBindings {
     where
         I: IntoIterator<Item = CallBinding>,
     {
+        Self::new_with_open_result(call, candidate, context, bindings, coverage, None, limits)
+    }
+
+    /// Construct a binding set with an explicitly incomplete caller result.
+    #[doc(hidden)]
+    pub fn new_with_open_result<I>(
+        call: CallSiteHandle,
+        candidate: &DispatchCandidate,
+        context: OracleCallContext,
+        bindings: I,
+        coverage: CandidateCoverage,
+        open_result: Option<(ValueId, CallBindingPortIncomplete)>,
+        limits: OracleLimits,
+    ) -> Result<Self, OracleContractError>
+    where
+        I: IntoIterator<Item = CallBinding>,
+    {
         candidate.validate_for_call(&call)?;
         let bindings = collect_bounded(
             bindings,
@@ -1401,6 +1625,11 @@ impl CallBindings {
             .semantics()
             .call_site(call.id())
             .expect("call-site handles are validated at construction");
+        if open_result.is_some_and(|(value, _)| call_row.result != Some(value)) {
+            return Err(OracleContractError::InvalidCallBinding(
+                "an open result must name the caller's lone result",
+            ));
+        }
         let constructed_result =
             constructor_call_result(caller.semantics(), call_row, callee.semantics()).filter(
                 |_| {
@@ -1574,8 +1803,13 @@ impl CallBindings {
                             &context,
                         )?;
                         require_same_procedure(mapping.formal.procedure(), &callee)?;
+                        let exact_whole_spread = mapping.member == CallArgumentMember::Whole
+                            && mapping.source_index as usize + 1 == call_row.arguments.len()
+                            && matches!(mapping.formal.kind(), ProcedurePortKind::Parameter { ordinal }
+                                if exact_final_spread_formal(&call, &callee) == Some(ordinal));
                         if argument.value != mapping.actual.value().id()
-                            || !member_matches_expansion(&argument.expansion, &mapping.member)
+                            || !(exact_whole_spread
+                                || member_matches_expansion(&argument.expansion, &mapping.member))
                         {
                             return Err(OracleContractError::InvalidCallBinding(
                                 "argument mapping does not match the call source expansion",
@@ -1620,6 +1854,31 @@ impl CallBindings {
                                 "argument mapping does not name a callee parameter or receiver port",
                             ));
                         };
+                        if matches!(argument.expansion, CallArgumentExpansion::LastFormal) {
+                            let last = callee
+                                .semantics()
+                                .values()
+                                .iter()
+                                .filter_map(|value| {
+                                    if let SemanticValueKind::Parameter {
+                                        ordinal,
+                                        multiplicity,
+                                        ..
+                                    } = &value.kind
+                                    {
+                                        Some((*ordinal, multiplicity))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .max_by_key(|(ordinal, _)| *ordinal);
+                            if !matches!(last, Some((last_ordinal, FormalMultiplicity::One)) if last_ordinal == ordinal)
+                            {
+                                return Err(OracleContractError::InvalidCallBinding(
+                                    "last-formal argument does not bind the last ordinary one formal",
+                                ));
+                            }
+                        }
                         let multiplicity = mapping
                             .formal
                             .formal_multiplicity()
@@ -1636,12 +1895,26 @@ impl CallBindings {
                                     "call binding maps one non-rest formal more than once",
                                 ));
                             }
-                            FormalMultiplicity::Rest(domain)
-                                if !rest_domain_accepts_mapping(
-                                    domain,
-                                    &argument.expansion,
-                                    &mapping.member,
+                            // A language-defined argument, such as a Ruby
+                            // literal block, binds only to a rest formal that
+                            // declares the same language-defined domain.
+                            FormalMultiplicity::One
+                                if matches!(
+                                    argument.expansion.domain(),
+                                    Some(ArgumentDomain::LanguageDefined(_))
                                 ) =>
+                            {
+                                return Err(OracleContractError::InvalidCallBinding(
+                                    "a language-defined argument cannot map to a single ordinary formal",
+                                ));
+                            }
+                            FormalMultiplicity::Rest(domain)
+                                if !exact_whole_spread
+                                    && !rest_domain_accepts_mapping(
+                                        domain,
+                                        &argument.expansion,
+                                        &mapping.member,
+                                    ) =>
                             {
                                 return Err(OracleContractError::InvalidCallBinding(
                                     "argument member domain is incompatible with the rest formal",
@@ -1714,6 +1987,11 @@ impl CallBindings {
                     }
                     require_same_procedure(formal.procedure(), &callee)?;
                     require_same_procedure(result.procedure(), caller)?;
+                    if open_result.is_some_and(|(value, _)| value == result.id()) {
+                        return Err(OracleContractError::InvalidCallBinding(
+                            "an open result cannot retain a normal-return binding",
+                        ));
+                    }
                     if Some(result.id()) == constructed_result {
                         return Err(OracleContractError::InvalidCallBinding(
                             "a construction result cannot be bound to its initializer return",
@@ -1804,6 +2082,11 @@ impl CallBindings {
                 || has_receiver;
             let returns_bound = if call_row.normal_results.is_empty() {
                 call_row.result.is_none()
+                    || (callee.semantics().has_indexed_normal_return()
+                        && call_row.result.is_some_and(|result| {
+                            !caller.semantics().value_is_structurally_used(result)
+                        }))
+                    || open_result.is_some()
                     || call_row.result == constructed_result
                     || normal_return_bindings.contains(&ProcedurePortKind::NormalReturn)
             } else {
@@ -1842,6 +2125,11 @@ impl CallBindings {
             context,
             bindings: bindings.into_boxed_slice(),
             coverage,
+            open_result,
+            open_reasons: Vec::new(),
+            incomplete_formals: None,
+            incomplete_actuals: Vec::new(),
+            port_index: PortIndexCache::default(),
         })
     }
 
@@ -1852,6 +2140,34 @@ impl CallBindings {
         census: &mut impl crate::analyzer::semantic::service::ArtifactRetentionVisitor,
     ) {
         census.owned_slice(self.bindings.as_ref());
+        census.owned_vec(&self.open_reasons);
+        census.owned_vec(&self.incomplete_actuals);
+        if let Some(formals) = &self.incomplete_formals {
+            census.owned_vec(formals);
+            for formal in formals {
+                census.procedure(formal.procedure());
+            }
+            let affected = self
+                .port_index
+                .1
+                .get_or_init(|| formals.iter().cloned().collect());
+            census.hash_set(affected);
+        }
+        // Populate before admission so later port lookups cannot add uncharged memory.
+        let index = self.port_index();
+        census.map(&index.actual);
+        census.map(&index.formal);
+        census.map(&index.result);
+        census.map(&index.returns);
+        for mappings in index
+            .actual
+            .values()
+            .chain(index.formal.values())
+            .chain(index.result.values())
+            .chain(index.returns.values())
+        {
+            census.owned_vec(mappings);
+        }
         for binding in self.bindings() {
             if let CallBinding::ArgumentGroup(group) = binding {
                 census.owned_slice(group.sources.as_ref());
@@ -1878,6 +2194,53 @@ impl CallBindings {
             }
         }
         self.retained_artifacts(census);
+    }
+
+    /// Heap owned by the port lookup cache and incomplete binding metadata.
+    #[doc(hidden)]
+    pub fn retained_port_index_bytes(&self) -> usize {
+        use crate::analyzer::semantic::service::retained_hash_table_bytes;
+        fn map_bytes<K>(map: &std::collections::HashMap<K, Vec<MappingIndex>>) -> usize {
+            retained_hash_table_bytes::<(K, Vec<MappingIndex>)>(map.capacity()).saturating_add(
+                map.values()
+                    .map(|v| {
+                        v.capacity()
+                            .saturating_mul(std::mem::size_of::<MappingIndex>())
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+        }
+        let index = self.port_index();
+        let mut bytes = map_bytes(&index.actual)
+            .saturating_add(map_bytes(&index.formal))
+            .saturating_add(map_bytes(&index.result))
+            .saturating_add(map_bytes(&index.returns))
+            .saturating_add(
+                self.open_reasons
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CallBindingPortIncomplete>()),
+            );
+        bytes = bytes.saturating_add(
+            self.incomplete_actuals
+                .capacity()
+                .saturating_mul(std::mem::size_of::<ValueId>()),
+        );
+        if let Some(formals) = &self.incomplete_formals {
+            let affected = self
+                .port_index
+                .1
+                .get_or_init(|| formals.iter().cloned().collect());
+            bytes = bytes
+                .saturating_add(
+                    formals
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<ProcedurePortHandle>()),
+                )
+                .saturating_add(retained_hash_table_bytes::<ProcedurePortHandle>(
+                    affected.capacity(),
+                ));
+        }
+        bytes
     }
 
     #[doc(hidden)]
@@ -1951,6 +2314,228 @@ impl CallBindings {
 
     pub fn bindings(&self) -> &[CallBinding] {
         &self.bindings
+    }
+
+    /// Attach the known cause of an open binding set.
+    #[doc(hidden)]
+    pub fn with_open_reasons(mut self, reasons: Vec<CallBindingPortIncomplete>) -> Self {
+        self.open_reasons = reasons;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_incomplete_actuals(mut self, actuals: Vec<ValueId>) -> Self {
+        self.incomplete_actuals = actuals;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_incomplete_formals(mut self, formals: Option<Vec<ProcedurePortHandle>>) -> Self {
+        self.incomplete_formals = formals;
+        self.port_index.1 = std::sync::OnceLock::new();
+        self
+    }
+
+    fn port_index(&self) -> &PortIndex {
+        self.port_index.0.get_or_init(|| {
+            let mut index = PortIndex::default();
+            for (i, binding) in self.bindings.iter().enumerate() {
+                match binding {
+                    CallBinding::Receiver { actual, formal, .. } => {
+                        index
+                            .actual
+                            .entry(actual.clone())
+                            .or_default()
+                            .push(MappingIndex::Binding(i));
+                        index
+                            .formal
+                            .entry(formal.clone())
+                            .or_default()
+                            .push(MappingIndex::Binding(i));
+                    }
+                    CallBinding::ImplicitArgument { source, formal, .. } => {
+                        index
+                            .actual
+                            .entry(source.clone())
+                            .or_default()
+                            .push(MappingIndex::Binding(i));
+                        index
+                            .formal
+                            .entry(formal.clone())
+                            .or_default()
+                            .push(MappingIndex::Binding(i));
+                    }
+                    CallBinding::ArgumentGroup(group) => {
+                        for (j, mapping) in group.mappings().iter().enumerate() {
+                            let entry = MappingIndex::Argument(i, j);
+                            index
+                                .actual
+                                .entry(mapping.value().actual().value().clone())
+                                .or_default()
+                                .push(entry);
+                            index
+                                .formal
+                                .entry(mapping.value().formal().clone())
+                                .or_default()
+                                .push(entry);
+                        }
+                    }
+                    CallBinding::NormalReturn { formal, result, .. }
+                    | CallBinding::ExceptionalReturn { formal, result, .. } => {
+                        index
+                            .result
+                            .entry(result.clone())
+                            .or_default()
+                            .push(MappingIndex::Binding(i));
+                        index
+                            .returns
+                            .entry(formal.clone())
+                            .or_default()
+                            .push(MappingIndex::Binding(i));
+                    }
+                }
+            }
+            index
+        })
+    }
+
+    /// Look up one direction of a call boundary without treating a missing
+    /// mapping on an open set as a proof of no flow.
+    pub fn port_step(&self, port: CallBindingPort<'_>) -> CallBindingPortStep<'_> {
+        let index = self.port_index();
+        let entries = match port {
+            CallBindingPort::Actual(value) => index.actual.get(value),
+            CallBindingPort::Formal(value) => index.formal.get(value),
+            CallBindingPort::Result(value) => index.result.get(value),
+            CallBindingPort::Return(value) => index.returns.get(value),
+        };
+        let mappings = entries
+            .into_iter()
+            .flatten()
+            .map(|entry| match *entry {
+                MappingIndex::Binding(i) => CallBindingPortMapping::Binding(&self.bindings[i]),
+                MappingIndex::Argument(i, j) => {
+                    let CallBinding::ArgumentGroup(group) = &self.bindings[i] else {
+                        unreachable!("argument index names a group")
+                    };
+                    CallBindingPortMapping::Argument(&group.mappings()[j])
+                }
+            })
+            .collect();
+        CallBindingPortStep {
+            mappings,
+            incomplete: self.port_incomplete(port),
+        }
+    }
+
+    /// Report the disposition without allocating mappings that the caller will discard.
+    pub fn port_incomplete(&self, port: CallBindingPort<'_>) -> Option<CallBindingPortIncomplete> {
+        let explicit = match port {
+            CallBindingPort::Result(value) => self.open_result.and_then(|(id, reason)| {
+                (value.procedure() == self.call.procedure() && value.id() == id).then_some(reason)
+            }),
+            CallBindingPort::Return(value)
+                if value.procedure() == self.callee()
+                    && matches!(
+                        value.kind(),
+                        ProcedurePortKind::NormalReturn
+                            | ProcedurePortKind::IndexedNormalReturn { .. }
+                    ) =>
+            {
+                self.open_result.map(|(_, reason)| reason)
+            }
+            _ => None,
+        };
+        let affected = self.coverage != CandidateCoverage::Exhaustive
+            && (self.coverage == CandidateCoverage::Truncated
+                || matches!(port, CallBindingPort::Actual(value) if value.procedure() == self.call.procedure() && self.incomplete_actuals.contains(&value.id()))
+                || match &self.incomplete_formals {
+                    // An unlocalized opening affects every direction, including
+                    // results, exceptional results, and return ports.
+                    None => true,
+                    Some(formals) => match port {
+                        CallBindingPort::Formal(formal) => self
+                            .port_index
+                            .1
+                            .get_or_init(|| formals.iter().cloned().collect())
+                            .contains(formal),
+                        CallBindingPort::Actual(_)
+                        | CallBindingPort::Result(_)
+                        | CallBindingPort::Return(_) => false,
+                    },
+                });
+        let incomplete = if explicit.is_some() {
+            explicit
+        } else if affected {
+            match self.coverage {
+                CandidateCoverage::Exhaustive => None,
+                CandidateCoverage::Open => Some(
+                    self.open_reasons
+                        .iter()
+                        .copied()
+                        .find(|reason| *reason != CallBindingPortIncomplete::OpenBinding)
+                        .unwrap_or(CallBindingPortIncomplete::OpenBinding),
+                ),
+                CandidateCoverage::Truncated => Some(CallBindingPortIncomplete::TruncatedBinding),
+            }
+        } else {
+            None
+        };
+        let reasons = if explicit.is_some() {
+            explicit.into_iter().collect::<Vec<_>>()
+        } else if affected {
+            let mut reasons = self.open_reasons.clone();
+            if self.coverage == CandidateCoverage::Truncated
+                && !reasons.contains(&CallBindingPortIncomplete::TruncatedBinding)
+            {
+                reasons.push(CallBindingPortIncomplete::TruncatedBinding);
+            }
+            if reasons.is_empty() {
+                reasons.push(CallBindingPortIncomplete::OpenBinding);
+            }
+            reasons
+        } else {
+            Vec::new()
+        };
+        for reason in reasons {
+            use CallBindingPortIncomplete::*;
+            let label = match (port, reason) {
+                (CallBindingPort::Actual(_), LoneResultOfMultiResultCallee) => {
+                    "actual.lone_multi_result"
+                }
+                (CallBindingPort::Actual(_), OpenBinding) => "actual.other",
+                (CallBindingPort::Actual(_), UnboundRequiredFormal) => "actual.unbound_formal",
+                (CallBindingPort::Actual(_), UnprovenEvidence) => "actual.unproven_evidence",
+                (CallBindingPort::Actual(_), TruncatedBinding) => "actual.truncated",
+                (CallBindingPort::Formal(_), LoneResultOfMultiResultCallee) => {
+                    "formal.lone_multi_result"
+                }
+                (CallBindingPort::Formal(_), OpenBinding) => "formal.other",
+                (CallBindingPort::Formal(_), UnboundRequiredFormal) => "formal.unbound_formal",
+                (CallBindingPort::Formal(_), UnprovenEvidence) => "formal.unproven_evidence",
+                (CallBindingPort::Formal(_), TruncatedBinding) => "formal.truncated",
+                (CallBindingPort::Result(_), LoneResultOfMultiResultCallee) => {
+                    "result.lone_multi_result"
+                }
+                (CallBindingPort::Result(_), OpenBinding) => "result.other",
+                (CallBindingPort::Result(_), UnboundRequiredFormal) => "result.unbound_formal",
+                (CallBindingPort::Result(_), UnprovenEvidence) => "result.unproven_evidence",
+                (CallBindingPort::Result(_), TruncatedBinding) => "result.truncated",
+                (CallBindingPort::Return(_), LoneResultOfMultiResultCallee) => {
+                    "return.lone_multi_result"
+                }
+                (CallBindingPort::Return(_), OpenBinding) => "return.other",
+                (CallBindingPort::Return(_), UnboundRequiredFormal) => "return.unbound_formal",
+                (CallBindingPort::Return(_), UnprovenEvidence) => "return.unproven_evidence",
+                (CallBindingPort::Return(_), TruncatedBinding) => "return.truncated",
+            };
+            brokk_bifrost_core::profiling::profile_count_labeled(
+                "semantic.call_binding.port_incomplete",
+                label,
+                1,
+            );
+        }
+        incomplete
     }
 
     pub fn context(&self) -> &OracleCallContext {

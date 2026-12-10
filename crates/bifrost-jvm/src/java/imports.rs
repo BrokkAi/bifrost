@@ -22,56 +22,95 @@ pub(crate) fn directive_path_segments<'tree, 'source>(
     node: Node<'tree>,
     source: &'source str,
 ) -> Option<Vec<(Node<'tree>, &'source str)>> {
+    let mut segments = Vec::new();
+    visit_directive_path_segments(node, source, |segment, spelling| {
+        segments.push((segment, spelling));
+    })
+    .then_some(segments)
+}
+
+/// Visit a directive's path without allocating. Validation precedes callbacks,
+/// so malformed paths never expose a partial interpretation to the caller.
+pub(crate) fn visit_directive_path_segments<'tree, 'source>(
+    node: Node<'tree>,
+    source: &'source str,
+    mut visit: impl FnMut(Node<'tree>, &'source str),
+) -> bool {
     debug_assert!(matches!(
         node.kind(),
         "package_declaration" | "import_declaration"
     ));
     let mut cursor = node.walk();
-    let mut path_nodes = node.named_children(&mut cursor).filter(|child| {
+    let mut paths = node.named_children(&mut cursor).filter(|child| {
         !child.is_extra() && matches!(child.kind(), "identifier" | "scoped_identifier")
     });
-    let path = path_nodes.next()?;
-    if path_nodes.next().is_some() {
-        return None;
+    let Some(path) = paths.next() else {
+        return false;
+    };
+    if paths.next().is_some() || path.is_error() || path.is_missing() || path.has_error() {
+        return false;
     }
-    if path.is_error() || path.is_missing() || path.has_error() {
-        return None;
-    }
-
-    let mut segments = Vec::new();
-    let mut stack = vec![path];
-    while let Some(current) = stack.pop() {
-        if current.is_error() || current.is_missing() {
-            return None;
-        }
-        match current.kind() {
-            "identifier" => {
-                let spelling = node_text(current, source).trim();
-                if spelling.is_empty() {
-                    return None;
-                }
-                segments.push((current, spelling));
-            }
-            "scoped_identifier" => {
-                let mut cursor = current.walk();
-                let mut children = current
-                    .named_children(&mut cursor)
-                    .filter(|child| !child.is_extra())
-                    .collect::<Vec<_>>();
-                if children.len() != 2 {
-                    return None;
-                }
-                while let Some(child) = children.pop() {
-                    if !matches!(child.kind(), "identifier" | "scoped_identifier") {
-                        return None;
+    // Cursor traversal avoids both a depth-dependent stack and a segment buffer.
+    for validate in [true, false] {
+        let mut cursor = path.walk();
+        loop {
+            let current = cursor.node();
+            if validate {
+                match current.kind() {
+                    "identifier" if !node_text(current, source).trim().is_empty() => {}
+                    "scoped_identifier" => {
+                        let mut children_cursor = current.walk();
+                        let mut children = current
+                            .named_children(&mut children_cursor)
+                            .filter(|child| !child.is_extra());
+                        if !matches!(
+                            children.next().map(|n| n.kind()),
+                            Some("identifier" | "scoped_identifier")
+                        ) || !matches!(
+                            children.next().map(|n| n.kind()),
+                            Some("identifier" | "scoped_identifier")
+                        ) || children.next().is_some()
+                        {
+                            return false;
+                        }
                     }
-                    stack.push(child);
+                    _ => return false,
+                }
+            } else if current.kind() == "identifier" {
+                visit(current, node_text(current, source).trim());
+            }
+            if current.kind() == "scoped_identifier" && cursor.goto_first_child() {
+                while cursor.node().is_extra() || !cursor.node().is_named() {
+                    if !cursor.goto_next_sibling() {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            loop {
+                if cursor.node() == path {
+                    break;
+                }
+                let mut found = false;
+                while cursor.goto_next_sibling() {
+                    if cursor.node().is_named() && !cursor.node().is_extra() {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    return false;
                 }
             }
-            _ => return None,
+            if cursor.node() == path {
+                break;
+            }
         }
     }
-    (!segments.is_empty()).then_some(segments)
+    true
 }
 
 /// The structured interpretation of one Java package declaration shared by
@@ -200,4 +239,40 @@ pub fn import_package(import: &ImportInfo) -> Option<String> {
     }
     let (_, package) = path.segments.split_last()?;
     (!package.is_empty()).then(|| package.join("."))
+}
+
+#[cfg(test)]
+mod directive_visit_tests {
+    use super::*;
+
+    #[test]
+    fn visits_import_segments_in_source_order() {
+        let source = "import java.util.regex.Pattern; import static java.util.regex.Pattern.*;";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_java::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let imports: Vec<_> = root.named_children(&mut root.walk()).collect();
+        for (node, expected) in imports.into_iter().zip([
+            &["java", "util", "regex", "Pattern"][..],
+            &["java", "util", "regex", "Pattern"][..],
+        ]) {
+            let mut actual = Vec::new();
+            assert!(visit_directive_path_segments(node, source, |_, name| {
+                actual.push(name)
+            }));
+            assert_eq!(actual, expected);
+            assert_eq!(
+                parse_import_syntax(node, source)
+                    .segments
+                    .unwrap()
+                    .iter()
+                    .map(|(_, name)| *name)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
 }

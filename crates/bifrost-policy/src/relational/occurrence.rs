@@ -1,7 +1,7 @@
 //! Occurrence authoring sugar lowered without changing its canonical policy
 //! or subject-based finding projection.
 
-use brokk_bifrost_rql::structural::search::DetailedCodeQueryDomain;
+use brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain;
 
 use crate::definition::{
     OccurrenceAssert, RowAggregateName, RowBindingName, RowGroupName, RowLiteral,
@@ -47,7 +47,13 @@ pub(crate) fn lower_occurrence_assert(assertion: &OccurrenceAssert) -> Relationa
         predicates.push(equals("namespace", namespace.label()));
     }
     if assertion.require_target {
-        predicates.push(equals("target_kind", "resolved"));
+        predicates.push(IrPredicate::InSet {
+            column: IrColumn::new("occurrence", "target_kind"),
+            values: ["resolved", "modeled_external"]
+                .into_iter()
+                .map(|kind| RowLiteral::ConstrainedEnum(kind.to_owned()))
+                .collect(),
+        });
     }
     let filtered = IrRelation {
         id: IrRelationId(2),

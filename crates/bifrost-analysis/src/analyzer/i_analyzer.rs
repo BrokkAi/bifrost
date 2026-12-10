@@ -1,23 +1,24 @@
 use crate::analyzer::common::display_identifier_for_target;
-use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use crate::analyzer::usages::FuzzyResult;
 use crate::analyzer::usages::call_conversion::{ConversionUnknown, LocalAssignmentProverResult};
 use crate::analyzer::{
     CloneSmell, CloneSmellWeights, CodeBaseMetrics, CodeUnit, CodeUnitType, CommentDensityStats,
     DeclarationInfo, ExceptionHandlingAnalysis, ExceptionSmellWeights, ImportAnalysisProvider,
-    ParseError, Project, ProjectFile, Range, SearchSymbolCandidate, SemanticDiagnosticReport,
-    TestAssertionAnalysis, TestAssertionSmell, TestAssertionWeights, TestDetectionProvider,
-    TypeAliasProvider, TypeHierarchyProvider, metrics_from_declarations,
+    ParseError, Project, ProjectFile, Range, SearchSymbolCandidate, SearchSymbolTestVerdict,
+    SemanticDiagnosticReport, TestAssertionAnalysis, TestAssertionSmell, TestAssertionWeights,
+    TestDetectionProvider, TypeAliasProvider, TypeHierarchyProvider, metrics_from_declarations,
 };
 use crate::cancellation::CancellationToken;
 use crate::gitblob;
 use crate::hash::HashMap;
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 pub(crate) use brokk_bifrost_core::analyzer::code_unit_index::default_parent_fq_name;
-use brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing;
+use brokk_bifrost_core::analyzer::project::{
+    SharedWorkspaceFileListing, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    omission_may_hide_source,
+};
 pub use brokk_bifrost_core::analyzer::query_batch::QueryBatch;
 pub use brokk_bifrost_core::analyzer::query_token::{QueryScope, QueryToken};
-use brokk_bifrost_jvm::java::structural::JavaCallResultUse;
 use brokk_bifrost_store_api::error::StoreError;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::any::Any;
@@ -25,6 +26,202 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Coverage of the selected Rust topologies that own or claim a source.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum RustDispatchTopologyCoverage {
+    Complete,
+    NoOwner,
+    BroadIncomplete,
+    UnavailableClaim,
+}
+/// The language-native result obligation proof for one resolved Rust call
+/// target. `Open` deliberately carries a stable transport reason rather than
+/// collapsing an unresolved declaration into a clean result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustNativeObligationProof {
+    Obligation(brokk_bifrost_core::analyzer::structural::native_obligation::NativeResultObligation),
+    NoObligation,
+    Open(&'static str),
+}
+/// A proven Rust standard-library variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustStdVariant {
+    Ok,
+    Err,
+    Some,
+    None,
+}
+
+/// Classification of a declared Rust return type head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustStdReturnType {
+    StdResult,
+    StdOption,
+    NonAliasNominal,
+    Unknown,
+}
+
+/// A source byte range to classify in the file passed to the hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RustStdVariantRequest {
+    ConstructorName(std::ops::Range<usize>),
+    ReturnType(std::ops::Range<usize>),
+}
+
+/// Answers correspond one-for-one to requests; an unproved constructor is None.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RustStdVariantAnswer {
+    ConstructorName(Option<RustStdVariant>),
+    ReturnType(RustStdReturnType),
+}
+
+/// Lexical interpretation of a bare name in a Rust failure pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustFailurePatternName {
+    Binding,
+    ValueItem,
+    Unknown,
+}
+
+/// The standard `Result` identity proof of every native failure-branch
+/// constructor in one file, keyed by the constructor's start byte.
+///
+/// Proving that a constructor names the prelude `Result` variant needs a
+/// selected resolution operation. One operation answers every constructor of
+/// the file, and the caller keeps this table for its query lifetime, so the
+/// per-callable walks share it.
+#[derive(Debug, Default)]
+pub struct RustFailureIdentities {
+    /// Bare-pattern classifications identified by the Rust lexical classifier.
+    pub pattern_names: HashMap<usize, RustFailurePatternName>,
+    pub proofs: HashMap<usize, crate::analyzer::structural::failure_handlers::HandlerIdentityProof>,
+    /// Execution dependent when a proof stopped for this run's limits.
+    pub reuse: crate::analyzer::reuse_verdict::ReuseVerdict,
+}
+
+impl crate::analyzer::reuse_verdict::CarriesReuseVerdict for RustFailureIdentities {
+    fn reuse_verdict(&self) -> crate::analyzer::reuse_verdict::ReuseVerdict {
+        self.reuse
+    }
+}
+
+pub type RustObligationAnswer = (
+    RustNativeObligationProof,
+    Option<crate::analyzer::read_ledger::DerivationExecutionCause>,
+);
+/// What the declaration of a Rust callable proves about an ordinary call of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustCallReturn {
+    /// A plain function or inherent method declared `-> !` and not `async`.
+    Diverges,
+    /// Affirmative evidence that the call returns: an `async fn`, whose call
+    /// builds a future and returns. A declared return type is not evidence (a
+    /// body may loop forever), so no ordinary signature earns this.
+    Returns,
+    /// Neither: an ordinary signature that is not `-> !`, a trait item or a
+    /// trait impl member, an unreadable signature, or any unavailable input.
+    Unknown,
+}
+
+pub type RustNeverReturnUnits = (
+    std::collections::HashSet<CodeUnit>,
+    Option<crate::analyzer::read_ledger::DerivationExecutionCause>,
+);
+pub type RustCallReturnAnswer = (
+    RustCallReturn,
+    Option<crate::analyzer::read_ledger::DerivationExecutionCause>,
+);
+pub type RustDropAnswer = (
+    bool,
+    Option<crate::analyzer::read_ledger::DerivationExecutionCause>,
+);
+pub type RustTopologyAnswer =
+    Result<RustDispatchTopologyCoverage, crate::analyzer::semantic::derivation::UnavailableCause>;
+pub type RustHandlerBranches =
+    Vec<crate::analyzer::structural::failure_handlers::NativeFailureBranch>;
+pub type RustFileHandlerShapes = (
+    HashMap<Range, RustHandlerBranches>,
+    crate::analyzer::reuse_verdict::ReuseVerdict,
+);
+/// Query-local macro inventory. None keeps an invocation opaque.
+pub trait PreparedMacroInventory: Send + Sync {
+    fn accessed_names_batch(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        ranges: &[std::ops::Range<usize>],
+        keep_going: &dyn Fn() -> bool,
+    ) -> Vec<Option<Vec<String>>> {
+        ranges
+            .iter()
+            .map(|range| self.accessed_names(analyzer, file, syntax, range.clone(), keep_going))
+            .collect()
+    }
+
+    fn accessed_names(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        range: std::ops::Range<usize>,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Option<Vec<String>>;
+}
+
+/// A certified executed external member for an exact receiver class.
+#[derive(Debug, Clone)]
+pub struct ExecutedExternalMember {
+    pub owner_fqn: Box<str>,
+    pub identity: crate::analyzer::resolution::fact_source::ExternalMemberIdentity,
+    /// Ground executed-owner bindings derived from the certified route, when
+    /// the selected call supplies enough information to prove them.
+    pub owner_bindings: Option<crate::analyzer::usages::get_definition::ExternalCallTypeBindings>,
+    /// JDK artifact selected for the source file and certified by the provider.
+    pub selected_jdk_artifact:
+        Option<crate::analyzer::semantic_model::SemanticModelActivationEvidence>,
+}
+
+/// Reasons exact receiver dispatch cannot certify one executed member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutedMemberFailure {
+    Unsupported,
+    StaticTargetUnidentified,
+    ExactClassNotConcrete,
+    RouteUnproven,
+    IncompleteInventory,
+    BridgeUnproven,
+    MemberSignatureUnknown,
+    Ambiguous,
+    NoConcreteClassImplementation,
+}
+
+/// File-specific language authority for exact-receiver dispatch.
+pub trait ExactReceiverDispatch: Send + Sync {
+    /// Prove that this creation site has no anonymous or equivalent subtype.
+    fn ordinary_construction(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        content: crate::analyzer::semantic::ContentIdentity,
+        span: crate::analyzer::semantic::SourceSpan,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<bool, crate::analyzer::semantic::SemanticProviderError>;
+
+    fn executed_external_member(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        exact_class_fqn: &str,
+        target: &crate::analyzer::semantic::UnmaterializedExternalTarget,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<
+        Result<ExecutedExternalMember, ExecutedMemberFailure>,
+        crate::analyzer::semantic::SemanticProviderError,
+    >;
+}
 
 /// One analyzer's contribution to a batched symbol-search request.
 ///
@@ -166,6 +363,12 @@ macro_rules! forward_relational_definition_batch {
             self.inner.active_query_cancellation()
         }
 
+        fn active_query_semantic_model_input(
+            &self,
+        ) -> Option<$crate::analyzer::semantic_model::SemanticModelInput> {
+            self.inner.active_query_semantic_model_input()
+        }
+
         fn active_query_semantic_model_overlay_read(
             &self,
         ) -> Option<$crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead> {
@@ -228,6 +431,92 @@ macro_rules! forward_query_read_ledger {
     () => {
         $crate::forward_retention_census!();
 
+        fn supports_cross_file_children(&self, language: $crate::analyzer::Language) -> bool {
+            $crate::analyzer::IAnalyzer::supports_cross_file_children(&self.inner, language)
+        }
+
+        fn indexed_source_inventory_is_complete(&self) -> bool {
+            $crate::analyzer::IAnalyzer::indexed_source_inventory_is_complete(&self.inner)
+        }
+
+        fn selected_source_admission_refused(&self, path: &std::path::Path) -> Option<bool> {
+            $crate::analyzer::IAnalyzer::selected_source_admission_refused(&self.inner, path)
+        }
+
+        fn selected_claim_derivations_complete(&self) -> Option<bool> {
+            $crate::analyzer::IAnalyzer::selected_claim_derivations_complete(&self.inner)
+        }
+
+        fn selected_host_generation_complete(&self) -> bool {
+            $crate::analyzer::IAnalyzer::selected_host_generation_complete(&self.inner)
+        }
+
+        fn has_selected_path_evidence_denials(&self) -> bool {
+            $crate::analyzer::IAnalyzer::has_selected_path_evidence_denials(&self.inner)
+        }
+
+        fn additional_render_aliases_may_exist(&self) -> bool {
+            $crate::analyzer::IAnalyzer::additional_render_aliases_may_exist(&self.inner)
+        }
+
+        fn source_publication_incomplete_languages(&self) -> Vec<$crate::analyzer::Language> {
+            $crate::analyzer::IAnalyzer::source_publication_incomplete_languages(&self.inner)
+        }
+
+        fn selected_path_evidence_denials(
+            &self,
+        ) -> Vec<($crate::analyzer::Language, $crate::analyzer::ProjectFile)> {
+            $crate::analyzer::IAnalyzer::selected_path_evidence_denials(&self.inner)
+        }
+
+        fn selected_path_evidence_denied(
+            &self,
+            language: $crate::analyzer::Language,
+            rel_path: &std::path::Path,
+        ) -> bool {
+            $crate::analyzer::IAnalyzer::selected_path_evidence_denied(
+                &self.inner,
+                language,
+                rel_path,
+            )
+        }
+
+        fn project_for_language(
+            &self,
+            language: $crate::analyzer::Language,
+        ) -> &dyn $crate::analyzer::Project {
+            $crate::analyzer::IAnalyzer::project_for_language(&self.inner, language)
+        }
+
+        fn workspace_package_identity_input_answer(
+            &self,
+            file: &$crate::analyzer::ProjectFile,
+        ) -> Option<$crate::analyzer::tree_sitter_analyzer::IdentityWalkAnswer> {
+            $crate::analyzer::IAnalyzer::workspace_package_identity_input_answer(&self.inner, file)
+        }
+
+        fn retained_identity_metadata_path(
+            &self,
+            language: $crate::analyzer::Language,
+            file: &$crate::analyzer::ProjectFile,
+        ) -> Option<$crate::analyzer::read_ledger::MetadataPathState> {
+            $crate::analyzer::IAnalyzer::retained_identity_metadata_path(
+                &self.inner,
+                language,
+                file,
+            )
+        }
+
+        fn selected_file_real_declarations(
+            &self,
+            file: &$crate::analyzer::ProjectFile,
+        ) -> Result<
+            Vec<($crate::analyzer::CodeUnit, Vec<$crate::analyzer::Range>)>,
+            $crate::analyzer::QueryReadIncomplete,
+        > {
+            $crate::analyzer::IAnalyzer::selected_file_real_declarations(&self.inner, file)
+        }
+
         fn declaration_candidates_for_question(
             &self,
             file: &$crate::analyzer::ProjectFile,
@@ -251,6 +540,21 @@ macro_rules! forward_query_read_ledger {
         ) {
             $crate::analyzer::IAnalyzer::set_project_parse_variant_reader(&self.inner, reader);
         }
+        fn mutation_fact_blob_key(
+            &self,
+            file: &$crate::analyzer::ProjectFile,
+        ) -> Option<$crate::analyzer::store::BlobKey> {
+            $crate::analyzer::IAnalyzer::mutation_fact_blob_key(&self.inner, file)
+        }
+
+        fn record_mutation_fact_read(
+            &self,
+            file: &$crate::analyzer::ProjectFile,
+            key: &$crate::analyzer::store::BlobKey,
+        ) -> bool {
+            $crate::analyzer::IAnalyzer::record_mutation_fact_read(&self.inner, file, key)
+        }
+
         fn current_query_read_completion(
             &self,
         ) -> Result<(), $crate::analyzer::QueryReadIncomplete> {
@@ -273,8 +577,30 @@ macro_rules! forward_query_read_ledger {
             $crate::analyzer::IAnalyzer::record_read_obligation(&self.inner, key);
         }
 
+        fn record_membership_obligation(&self, key: &$crate::analyzer::read_ledger::ReadKey) {
+            $crate::analyzer::IAnalyzer::record_membership_obligation(&self.inner, key);
+        }
+
+        fn record_membership_language_obligation(&self, language: $crate::analyzer::Language) {
+            $crate::analyzer::IAnalyzer::record_membership_language_obligation(
+                &self.inner,
+                language,
+            );
+        }
+
         fn record_read_receipt(&self, keys: &std::sync::Arc<[$crate::analyzer::ReadKey]>) {
             $crate::analyzer::IAnalyzer::record_read_receipt(&self.inner, keys);
+        }
+
+        fn record_read_snapshot(
+            &self,
+            receipt: &std::sync::Arc<
+                dyn brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads<
+                        $crate::analyzer::ReadKey,
+                    >,
+            >,
+        ) {
+            $crate::analyzer::IAnalyzer::record_read_snapshot(&self.inner, receipt);
         }
 
         fn record_read_capture(&self, reads: &$crate::analyzer::ReadLedger) {
@@ -314,6 +640,13 @@ macro_rules! forward_query_read_ledger {
             $crate::analyzer::IAnalyzer::join_reuse_verdict(&self.inner, verdict);
         }
 
+        fn replay_reuse_verdict(
+            &self,
+            verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+        ) {
+            $crate::analyzer::IAnalyzer::replay_reuse_verdict(&self.inner, verdict);
+        }
+
         fn records_query_reads(&self) -> bool {
             $crate::analyzer::IAnalyzer::records_query_reads(&self.inner)
         }
@@ -335,6 +668,12 @@ macro_rules! forward_query_read_ledger {
             &self,
         ) -> Option<std::sync::Arc<$crate::analyzer::store::WorkspaceSnapshots>> {
             $crate::analyzer::IAnalyzer::request_workspace_snapshots_for_reads(&self.inner)
+        }
+
+        fn analyzer_store_for_reads(
+            &self,
+        ) -> Option<&std::sync::Arc<$crate::analyzer::store::AnalyzerStore>> {
+            $crate::analyzer::IAnalyzer::analyzer_store_for_reads(&self.inner)
         }
 
         #[cfg(any(test, feature = "test-support"))]
@@ -746,17 +1085,19 @@ fn alternation_literals(children: Vec<RequiredLiterals>) -> RequiredLiterals {
     }
 }
 
+// LIKE prefilter literals stay ASCII; Unicode case folding is not proven sound here.
+fn storage_literal_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
 fn literal_node_literals(bytes: &[u8]) -> RequiredLiterals {
-    if bytes
-        .iter()
-        .all(|byte| brokk_bifrost_core::text_utils::is_ident_byte(*byte))
-    {
+    if bytes.iter().all(|byte| storage_literal_byte(*byte)) {
         return RequiredLiterals::exact(storage_run(bytes));
     }
     RequiredLiterals {
         exact: None,
         substrings: bytes
-            .split(|byte| !brokk_bifrost_core::text_utils::is_ident_byte(*byte))
+            .split(|byte| !storage_literal_byte(*byte))
             .filter(|run| !run.is_empty())
             .map(storage_run)
             .collect(),
@@ -799,7 +1140,7 @@ fn class_node_literals(class: &regex_syntax::hir::Class) -> RequiredLiterals {
         _ => None,
     };
     single
-        .filter(|byte| brokk_bifrost_core::text_utils::is_ident_byte(*byte))
+        .filter(|byte| storage_literal_byte(*byte))
         .map_or_else(RequiredLiterals::default, |byte| {
             RequiredLiterals::exact(storage_run(&[byte]))
         })
@@ -831,9 +1172,7 @@ fn reduce_literals(literals: Vec<String>) -> Vec<String> {
 
 fn storage_run(bytes: &[u8]) -> String {
     debug_assert!(
-        bytes
-            .iter()
-            .all(|byte| brokk_bifrost_core::text_utils::is_ident_byte(*byte)),
+        bytes.iter().all(|byte| storage_literal_byte(*byte)),
         "storage runs are ASCII by construction: {bytes:?}"
     );
     bytes.iter().map(|byte| char::from(*byte)).collect()
@@ -912,7 +1251,8 @@ fn compile_search_pattern(normalized: &str) -> Option<(String, Regex)> {
 
 pub use brokk_bifrost_core::analyzer::query_read_incomplete::{
     AttributedQueryReadIncomplete, CERTIFIED_GAP_ORIGIN_STOP, DETERMINISTIC_PROOF_STOP_LABELS,
-    LookupOutcome, QueryLookupProvenance, QueryReadIncomplete, SELECTED_PATTERN_ALIAS_LIMIT_REASON,
+    LookupOutcome, ProofStopScope, QueryLookupProvenance, QueryReadIncomplete,
+    SELECTED_PATTERN_ALIAS_LIMIT_REASON, SemanticEvidenceUnavailableCause,
 };
 
 /// Own a lookup's read completion, including identity probes and memo replay.
@@ -983,6 +1323,33 @@ pub fn capture_read_execution_cause<T>(
     (value, cause)
 }
 
+/// One independently scoped answer with everything its reads recorded.
+#[must_use = "An independently scoped answer must handle its read completion"]
+pub struct IndependentAnswer<T> {
+    pub value: T,
+    /// The operational failure the scope recorded, if any.
+    pub store_error: Option<StoreError>,
+    /// The typed read incompleteness the scope captured.
+    pub incomplete: Vec<QueryReadIncomplete>,
+}
+
+/// Evaluate one independently reported answer and return its value with the
+/// store error and read incompleteness recorded while it ran. Reads remain in
+/// the enclosing receipt, while completion is consumed by this answer's
+/// caller. Execution failures still reach enclosing scopes.
+pub fn independent_answer<T>(
+    analyzer: &dyn IAnalyzer,
+    run: impl FnOnce() -> T,
+) -> IndependentAnswer<T> {
+    let scope = AnalyzerQueryScope::capturing_candidate_classification(analyzer);
+    let value = run();
+    IndependentAnswer {
+        value,
+        store_error: scope.store_error(),
+        incomplete: scope.captured_read_incompleteness(),
+    }
+}
+
 /// Evaluate one independently reported answer, refusing its value if any read
 /// was incomplete. Reads remain in the enclosing receipt, while completion is
 /// consumed by this answer's caller. Execution failures still reach enclosing scopes.
@@ -991,16 +1358,14 @@ pub fn complete_independent_answer<T>(
     analyzer: &dyn IAnalyzer,
     run: impl FnOnce() -> T,
 ) -> Result<Result<T, Vec<QueryReadIncomplete>>, StoreError> {
-    let scope = AnalyzerQueryScope::capturing_candidate_classification(analyzer);
-    let value = run();
-    if let Some(error) = scope.store_error() {
+    let answer = independent_answer(analyzer, run);
+    if let Some(error) = answer.store_error {
         return Err(error);
     }
-    let reasons = scope.captured_read_incompleteness();
-    Ok(if reasons.is_empty() {
-        Ok(value)
+    Ok(if answer.incomplete.is_empty() {
+        Ok(answer.value)
     } else {
-        Err(reasons)
+        Err(answer.incomplete)
     })
 }
 
@@ -1008,8 +1373,13 @@ pub fn complete_independent_answer<T>(
 #[derive(Debug)]
 pub(crate) struct RequestCacheDomain {
     pub(crate) id: u64,
-    registries:
-        Mutex<Vec<std::sync::Weak<std::sync::RwLock<super::tree_sitter_analyzer::QueryReadCache>>>>,
+    registries: Mutex<DomainRegistries>,
+}
+
+#[derive(Debug, Default)]
+struct DomainRegistries {
+    owners: Vec<std::sync::Weak<std::sync::RwLock<super::tree_sitter_analyzer::QueryReadCache>>>,
+    total_registrations: u64,
 }
 
 #[derive(Default)]
@@ -1051,30 +1421,40 @@ impl RequestCacheDomain {
             .registries
             .lock()
             .expect("fill retirement registry poisoned");
-        if !registries.iter().any(|entry| entry.ptr_eq(&weak)) {
-            // One handle per distinct analyzer cache owner the fill reaches (each
-            // language analyzer and its realm peers, a few dozen at most). The
-            // bound is per fill, not per workspace; exceeding it means peers are
-            // registering without deduplication.
-            assert!(
-                registries.len() < 256,
-                "a fill exceeded 256 analyzer cache owners"
-            );
-            registries.push(weak);
+        registries.total_registrations = registries.total_registrations.saturating_add(1);
+        // Since #8191 the domain is shared by every retained fill in a request.
+        // Short-lived analyzer clones (such as property queries, #18650) can
+        // register and die here. Their caches died with them, so need no retirement.
+        // The bound counts simultaneously live owners, not historical clones.
+        registries.owners.retain(|entry| entry.strong_count() != 0);
+        if !registries.owners.iter().any(|entry| entry.ptr_eq(&weak)) {
+            // Keep even the over-limit owner: its cache entry already exists and
+            // must be retired when the panic unwinds.
+            registries.owners.push(weak);
         }
+        let live = registries.owners.len();
+        let total = registries.total_registrations;
+        drop(registries);
+        assert!(
+            live <= 256,
+            "request cache domain exceeded 256 live owners: {live} live owners, {total} total registrations"
+        );
     }
 }
 impl Drop for RequestCacheDomain {
     fn drop(&mut self) {
-        for registry in self
+        // A panic cannot break the weak-owner vector's invariants; retiring a
+        // cache only removes this domain's entry, even if its lock was poisoned.
+        for registry in &self
             .registries
             .get_mut()
-            .expect("fill retirement registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owners
         {
             if let Some(registry) = registry.upgrade() {
                 registry
                     .write()
-                    .expect("query cache poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .retire_domain(self.id);
             }
         }
@@ -1194,13 +1574,20 @@ pub(crate) fn request_workspace_snapshots(
 /// Refuse reuse when a request row read cannot name certified selection inputs.
 /// Its process-local binding must never enter a receipt.
 pub fn refuse_request_row_read_reuse() {
-    brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict(
-        crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-            crate::analyzer::reuse_verdict::ExecutionCause::Other,
-        ),
+    let verdict = crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+        crate::analyzer::reuse_verdict::ExecutionCause::Other,
     );
     let contexts: Vec<_> = current_query_contexts().collect();
-    for_each_unshadowed_active_ledger(&contexts, |ledger| ledger.refuse_read_reuse());
+    let mut delivered = false;
+    for_each_unshadowed_active_ledger(&contexts, |ledger| {
+        delivered = true;
+        ledger.refuse_read_reuse();
+    });
+    if delivered {
+        carried_context::join_evaluation_verdict_only(verdict);
+    } else {
+        carried_context::join_evaluation_verdict(verdict);
+    }
 }
 
 /// Whether `reason` describes an input the current outer request pinned
@@ -1217,20 +1604,41 @@ pub fn current_request_pins_read_incompleteness(reason: &QueryReadIncomplete) ->
 /// (#14322). Every enclosing capture becomes request-pinned: no later request
 /// may reuse its answer, while the request that read the input may.
 pub fn record_request_pinned_input() {
-    brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict(
-        crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-            crate::analyzer::reuse_verdict::ExecutionCause::RequestPinned,
-        ),
+    let verdict = crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+        crate::analyzer::reuse_verdict::ExecutionCause::RequestPinned,
     );
     let contexts: Vec<_> = current_query_contexts().collect();
+    let mut delivered = false;
     for_each_unshadowed_active_ledger(&contexts, |ledger| {
+        delivered = true;
         ledger.mark_request_pinned_dependences(1);
-        ledger.join_verdict(
-            crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-                crate::analyzer::reuse_verdict::ExecutionCause::RequestPinned,
-            ),
-        );
+        ledger.join_verdict(verdict);
     });
+    if delivered {
+        carried_context::join_evaluation_verdict_only(verdict);
+    } else {
+        carried_context::join_evaluation_verdict(verdict);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Whole-workspace identity computations on this thread. Tests use it to
+    /// prove a cheap identity path performs no workspace-wide work.
+    static WORKSPACE_CONTENT_IDENTITY_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn note_workspace_content_identity_call_for_test() {
+    WORKSPACE_CONTENT_IDENTITY_CALLS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn workspace_content_identity_calls_for_test() -> usize {
+    WORKSPACE_CONTENT_IDENTITY_CALLS.with(std::cell::Cell::get)
 }
 
 /// Record request-reader cancellation on every enclosing query context.
@@ -1242,6 +1650,17 @@ pub fn record_request_row_read_cancelled() {
 pub fn record_request_row_selection_read(key: crate::analyzer::ReadKey) {
     let contexts: Vec<_> = current_query_contexts().collect();
     record_read_on_active_ledgers(&contexts, key);
+}
+
+pub(crate) fn current_generation_snapshot()
+-> Option<brokk_bifrost_core::budgeted_value_cache::GenerationSnapshot> {
+    current_query_context_value(|context| context.generation_snapshot.clone()).flatten()
+}
+
+/// Whether the current query belongs to a resident generation. This marker is
+/// independent of the token so cache admission can assert that it was carried.
+pub(crate) fn current_resident_generation_required() -> bool {
+    current_query_context_value(|context| context.resident_generation_required).unwrap_or(false)
 }
 
 pub fn current_query_cancellation() -> Option<CancellationToken> {
@@ -1265,7 +1684,6 @@ pub fn current_outer_request_or_transient() -> Arc<OuterRequest> {
 enum QueryCompletionBoundary {
     AdvisoryRead,
     CandidateClassification,
-    IndependentAnswer,
     PolicyEvaluation,
 }
 
@@ -1288,6 +1706,9 @@ enum QueryCompletionBoundary {
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct AnalyzerQueryContext {
+    generation_snapshot:
+        Option<Option<brokk_bifrost_core::budgeted_value_cache::GenerationSnapshot>>,
+    resident_generation_required: Option<bool>,
     outer_request: Arc<OuterRequest>,
     /// The scope whose request memos this scope may reuse. Transported with
     /// ReadAttribution, never inferred from the analyzer-wide registry.
@@ -1299,13 +1720,13 @@ pub struct AnalyzerQueryContext {
     fill_local_memos: Option<FillLocalMemos>,
     quiet_verification: bool,
     completion: Mutex<QueryCompletion>,
-    /// Keyed by the base interpretation's durable key, a value: handle
-    /// equality is allocation identity, and a selected alternate's base
-    /// handle is a different allocation from the original base handle.
+    /// Keyed by the base interpretation's durable key and the effective
+    /// semantic-model snapshot and overlay view, so nested snapshot pins,
+    /// overlay overrides, and sequential live snapshot swaps stay isolated.
     pub(crate) selected_procedures: Mutex<
         std::collections::HashMap<
-            crate::analyzer::semantic::DurableProcedureKey,
-            crate::analyzer::semantic::service::QuerySelectedProcedure,
+            crate::analyzer::semantic::service::SelectedProcedureMemoKey,
+            Arc<crate::analyzer::semantic::service::QuerySelectedProcedure>,
         >,
     >,
     pub(crate) ownership_files: Mutex<
@@ -1320,7 +1741,7 @@ pub struct AnalyzerQueryContext {
     pub(crate) ownership_procedures: Mutex<
         std::collections::HashMap<
             crate::analyzer::semantic::service::OwnershipProcedureMemoKey,
-            crate::analyzer::semantic::service::QueryOwnershipProcedure,
+            Arc<crate::analyzer::semantic::service::QueryOwnershipProcedure>,
         >,
     >,
     // Receipt observation only; selection hits use selected_procedures above.
@@ -1332,23 +1753,10 @@ pub struct AnalyzerQueryContext {
 
     cancellation: Option<CancellationToken>,
     identifier_candidate_memo_owner: Option<std::thread::ThreadId>,
-    /// Selection status frozen with an overlay or active snapshot override.
-    semantic_models_selected: Option<bool>,
-    /// A resolver overlay frozen by this scope's owner thread. The outer
-    /// `Option` distinguishes no override from a deliberately frozen absence;
-    /// the thread identity prevents the analyzer's shared context stack from
-    /// leaking one concurrent request's overlay into another.
-    semantic_model_overlay_override: Option<(
-        std::thread::ThreadId,
-        Option<Arc<crate::analyzer::semantic_model::SemanticModelOverlay>>,
-    )>,
+    semantic_model_input: Option<crate::analyzer::semantic_model::SemanticModelInput>,
     host_activation_override: Option<(
         std::thread::ThreadId,
         Option<Arc<crate::analyzer::semantic_model::HostActivationContext>>,
-    )>,
-    active_semantic_model_snapshot_override: Option<(
-        std::thread::ThreadId,
-        Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
     )>,
     /// Storage-funnel crossings observed while this request boundary was
     /// active, one counter per [`InformationTier`]. Scopes nest, so an access
@@ -1458,30 +1866,65 @@ pub fn observe_thread_read_completeness<T>(fill: impl FnOnce() -> T) -> (T, bool
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct PolicyCompletionCounters {
+    total: AtomicUsize,
+    evaluations: AtomicUsize,
+    quiet: AtomicUsize,
+}
+
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static POLICY_COMPLETION_INSTALL_COUNTER: std::cell::RefCell<Option<Arc<AtomicUsize>>> = const {
+    static POLICY_COMPLETION_INSTALL_COUNTER: std::cell::RefCell<Option<Arc<PolicyCompletionCounters>>> = const {
         std::cell::RefCell::new(None)
     };
 }
 
-/// Count actual installations on this thread, restoring the probe on unwind.
-/// A single-policy coordinator batch executes on its caller's thread.
+/// Actual installations, separated by the callsite's purpose. `total` also
+/// includes unclassified installations so an unexpected owner remains visible.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn with_policy_completion_install_counter_for_test<T>(run: impl FnOnce() -> T) -> (T, usize) {
-    struct Restore(Option<Arc<AtomicUsize>>);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PolicyCompletionInstallCounts {
+    pub total: usize,
+    pub evaluations: usize,
+    pub quiet: usize,
+}
+
+/// Count installations on this thread, restoring the probe on unwind.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_policy_completion_install_counts_for_test<T>(
+    run: impl FnOnce() -> T,
+) -> (T, PolicyCompletionInstallCounts) {
+    struct Restore(Option<Arc<PolicyCompletionCounters>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             POLICY_COMPLETION_INSTALL_COUNTER.with(|slot| *slot.borrow_mut() = self.0.take());
         }
     }
-    let counter = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::new(PolicyCompletionCounters::default());
     let previous =
         POLICY_COMPLETION_INSTALL_COUNTER.with(|slot| slot.replace(Some(counter.clone())));
     let restore = Restore(previous);
     let result = run();
     drop(restore);
-    (result, counter.load(AtomicOrdering::Relaxed))
+    (
+        result,
+        PolicyCompletionInstallCounts {
+            total: counter.total.load(AtomicOrdering::Relaxed),
+            evaluations: counter.evaluations.load(AtomicOrdering::Relaxed),
+            quiet: counter.quiet.load(AtomicOrdering::Relaxed),
+        },
+    )
+}
+
+/// Count all actual installations, including private verification owners.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_policy_completion_install_counter_for_test<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let (result, counts) = with_policy_completion_install_counts_for_test(run);
+    (result, counts.total)
 }
 
 impl PolicyCompletionOwner {
@@ -1489,10 +1932,32 @@ impl PolicyCompletionOwner {
         #[cfg(any(test, feature = "test-support"))]
         POLICY_COMPLETION_INSTALL_COUNTER.with(|slot| {
             if let Some(counter) = slot.borrow().as_ref() {
-                counter.fetch_add(1, AtomicOrdering::Relaxed);
+                counter.total.fetch_add(1, AtomicOrdering::Relaxed);
             }
         });
         carried_context::push_completion(self.clone())
+    }
+
+    /// Install the owner for one policy evaluation.
+    #[doc(hidden)]
+    pub fn install_policy_evaluation(self: &Arc<Self>) -> CarriedContextGuard {
+        #[cfg(any(test, feature = "test-support"))]
+        POLICY_COMPLETION_INSTALL_COUNTER.with(|slot| {
+            if let Some(counter) = slot.borrow().as_ref() {
+                counter.evaluations.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        });
+        self.install()
+    }
+
+    fn install_quiet_verification(self: &Arc<Self>) -> CarriedContextGuard {
+        #[cfg(any(test, feature = "test-support"))]
+        POLICY_COMPLETION_INSTALL_COUNTER.with(|slot| {
+            if let Some(counter) = slot.borrow().as_ref() {
+                counter.quiet.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        });
+        self.install()
     }
 
     /// Access policy-owned provisional products without exposing them to readers.
@@ -1664,12 +2129,10 @@ impl CapturedCause {
     /// The canonical of two causes, as `QueryReadIncomplete::merge_optional`
     /// chooses between two reasons.
     fn merge(first: Arc<Self>, second: Arc<Self>) -> Arc<Self> {
-        if !first.reason.is_execution_dependent() && second.reason.is_execution_dependent() {
-            return second;
-        }
         if Arc::ptr_eq(&first, &second)
             || first.reason == second.reason
-            || first.order_key() <= second.order_key()
+            || (first.reason.precedence_rank(), first.order_key())
+                <= (second.reason.precedence_rank(), second.order_key())
         {
             first
         } else {
@@ -1831,6 +2294,19 @@ impl AnalyzerQueryContext {
     /// analyzer's other state was computed for the old revision, so only a
     /// rebuilt analyzer may answer at the new one. The service layer treats it
     /// as a stale snapshot and reloads.
+    /// Pin, for the request, the listing the analyzer's generation enumerated
+    /// in its own Manual update (see [`OuterRequest::bind_manual_listing`]).
+    pub(crate) fn bind_manual_listing(
+        &self,
+        capture: impl FnOnce() -> Option<
+            brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+        >,
+    ) {
+        if !self.outer_request.is_closed() {
+            self.outer_request.bind_manual_listing(capture);
+        }
+    }
+
     pub(crate) fn bind_workspace_snapshots(
         &self,
         source: &Arc<arc_swap::ArcSwap<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>>,
@@ -1859,15 +2335,76 @@ impl AnalyzerQueryContext {
 
     /// An independent request never inherits another request running on this thread.
     pub fn root() -> Self {
+        Self::root_with_outer_request(OuterRequest::new())
+    }
+
+    /// Start a root context for an owner that already carried its listing
+    /// handle through request preparation.
+    #[doc(hidden)]
+    pub fn root_with_outer_request(outer_request: Arc<OuterRequest>) -> Self {
         Self {
             enclosing: None,
-            outer_request: OuterRequest::new(),
+            outer_request,
             retained_fill_domain: Arc::default(),
             fill_local_memos: None,
             quiet_verification: in_quiet_read_verification(),
             request_cache_domain: None,
             ..Self::default()
         }
+    }
+
+    /// An independent request that owns the operation's deadline from its
+    /// first read.
+    ///
+    /// [`Self::root`] deliberately inherits no enclosing request, but an
+    /// operation that already holds its own token must not fall back to the
+    /// uncancellable default: a listing or view built for one cancellable
+    /// operation answers that operation's cancellation, and only that one
+    /// (#14874). Nested scopes of this request still find the token through
+    /// [`current_query_cancellation`], which walks the enclosing chain.
+    pub fn root_with_cancellation(cancellation: CancellationToken) -> Self {
+        Self {
+            cancellation: Some(cancellation),
+            ..Self::root()
+        }
+    }
+
+    /// Nest a snapshot selection under the current request, including its
+    /// cancellation and completion ancestry. The selection travels with the
+    /// context when work is attached to another thread.
+    #[doc(hidden)]
+    pub fn with_generation_snapshot(
+        snapshot: Option<brokk_bifrost_core::budgeted_value_cache::GenerationSnapshot>,
+    ) -> Self {
+        Self {
+            resident_generation_required: Some(snapshot.is_some()),
+            generation_snapshot: Some(snapshot),
+            ..Self::default()
+        }
+    }
+
+    /// Attach a generation selection to an existing scope context in place,
+    /// keeping the enclosing request and the semantic-model input that scope
+    /// already captured. Rebuilding the scope from
+    /// [`Self::with_generation_snapshot`] would drop them.
+    #[doc(hidden)]
+    pub fn attach_generation_snapshot(
+        &mut self,
+        snapshot: Option<brokk_bifrost_core::budgeted_value_cache::GenerationSnapshot>,
+    ) {
+        debug_assert!(
+            self.generation_snapshot.is_none(),
+            "a scope selects its generation once"
+        );
+        self.resident_generation_required = Some(snapshot.is_some());
+        self.generation_snapshot = Some(snapshot);
+    }
+
+    /// Read the token from the currently entered query, including enclosing scopes.
+    #[doc(hidden)]
+    pub fn current_generation_snapshot()
+    -> Option<brokk_bifrost_core::budgeted_value_cache::GenerationSnapshot> {
+        current_generation_snapshot()
     }
 
     /// Enter this request on the thread performing its work.
@@ -1890,9 +2427,18 @@ impl AnalyzerQueryContext {
 impl Default for AnalyzerQueryContext {
     fn default() -> Self {
         Self {
+            generation_snapshot: None,
+            resident_generation_required: None,
             outer_request: current_query_context()
                 .map(|context| Arc::clone(&context.outer_request))
-                .unwrap_or_else(OuterRequest::new),
+                .unwrap_or_else(|| {
+                    let listings = carried_context::RequestListingsHandle::current();
+                    if listings.is_present() {
+                        OuterRequest::with_listings(listings)
+                    } else {
+                        OuterRequest::new()
+                    }
+                }),
             request_cache_domain: current_query_context()
                 .and_then(|c| c.request_cache_domain.clone()),
             retained_fill_domain: current_query_context()
@@ -1912,9 +2458,7 @@ impl Default for AnalyzerQueryContext {
 
             cancellation: None,
             identifier_candidate_memo_owner: None,
-            semantic_models_selected: None,
-            semantic_model_overlay_override: None,
-            active_semantic_model_snapshot_override: None,
+            semantic_model_input: None,
             host_activation_override: None,
             tier_accesses: Default::default(),
             read_ledger: None,
@@ -2032,9 +2576,12 @@ pub struct AnalyzerSnapshotCaches {
     #[doc(hidden)]
     pub usage_graphs:
         Arc<crate::analyzer::usages::workspace_graph_cache::SnapshotWorkspaceUsageGraphCache>,
-    java_usage_evidence:
-        Arc<crate::analyzer::usages::java_usage_evidence_cache::SnapshotJavaUsageEvidenceCache>,
+    usage_evidence: Arc<crate::analyzer::usages::usage_evidence_cache::SnapshotUsageEvidenceCache>,
     semantic_models: crate::analyzer::semantic_model::SemanticModelRuntimeCache,
+    pub(crate) module_mutation_answers: crate::analyzer::mutation_memo::EpochAnswers<
+        crate::analyzer::semantic::workspace_oracle::dispatch::JsTsEpochKey,
+        crate::analyzer::semantic::workspace_oracle::dispatch::JsTsMutationAnswer,
+    >,
     /// Pure content- and dialect-keyed facts outlive per-root semantic oracles.
     runtime_syntax: OnceLock<crate::analyzer::semantic::workspace_oracle::RuntimeSyntaxCache>,
 }
@@ -2077,14 +2624,15 @@ impl AnalyzerSnapshotCaches {
             usage_graphs: Arc::new(crate::analyzer::usages::workspace_graph_cache::SnapshotWorkspaceUsageGraphCache::new(
                 budget,
             )),
-            java_usage_evidence: Arc::new(
-                crate::analyzer::usages::java_usage_evidence_cache::SnapshotJavaUsageEvidenceCache::new(
+            usage_evidence: Arc::new(
+                crate::analyzer::usages::usage_evidence_cache::SnapshotUsageEvidenceCache::new(
                     budget,
                 ),
             ),
             semantic_models: crate::analyzer::semantic_model::SemanticModelRuntimeCache::new(
                 budget,
             ),
+            module_mutation_answers: crate::analyzer::mutation_memo::EpochAnswers::new(budget),
             runtime_syntax: OnceLock::new(),
         }
     }
@@ -2119,10 +2667,25 @@ impl AnalyzerSnapshotCaches {
             derivations: Arc::clone(&self.derivations),
             derived_layers: Arc::clone(&self.derived_layers),
             usage_graphs: Arc::clone(&self.usage_graphs),
-            java_usage_evidence: Arc::clone(&self.java_usage_evidence),
+            usage_evidence: Arc::clone(&self.usage_evidence),
             semantic_models,
+            module_mutation_answers: crate::analyzer::mutation_memo::EpochAnswers::new(
+                &self.retention_budget,
+            ),
             runtime_syntax: self.runtime_syntax.clone(),
         }
+    }
+
+    /// Number of completed mutation-answer hits, for product-path regressions.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn module_mutation_hits_for_test(&self) -> usize {
+        self.module_mutation_answers.hits_for_test()
+    }
+
+    /// Number of mutation-cache bypasses, for product-path regressions.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn module_mutation_bypasses_for_test(&self) -> usize {
+        self.module_mutation_answers.bypasses_for_test()
     }
 
     pub fn derived_layers(
@@ -2143,15 +2706,15 @@ impl AnalyzerSnapshotCaches {
     }
 
     #[doc(hidden)]
-    pub fn java_usage_evidence(
+    pub fn usage_evidence(
         &self,
-    ) -> &crate::analyzer::usages::java_usage_evidence_cache::SnapshotJavaUsageEvidenceCache {
-        &self.java_usage_evidence
+    ) -> &crate::analyzer::usages::usage_evidence_cache::SnapshotUsageEvidenceCache {
+        &self.usage_evidence
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn reset_java_usage_evidence_stats_for_test(&self) {
-        self.java_usage_evidence.reset_stats_for_test();
+    pub(crate) fn reset_usage_evidence_stats_for_test(&self) {
+        self.usage_evidence.reset_stats_for_test();
     }
 
     pub(crate) fn semantic_models(
@@ -2295,7 +2858,7 @@ impl AnalyzerSnapshotCaches {
     }
 
     #[doc(hidden)]
-    pub fn dependency_discovery_evidence(
+    pub(crate) fn dependency_discovery_evidence(
         &self,
         language: crate::analyzer::Language,
     ) -> Option<Arc<crate::analyzer::semantic_model::DependencyDiscoveryEvidence>> {
@@ -2455,10 +3018,10 @@ impl WorkspaceFileListingCell {
             debug_assert!(
                 listing
                     .files
-                    .0
+                    .files()
                     .first()
                     .into_iter()
-                    .chain(listing.files.0.last())
+                    .chain(listing.files.files().last())
                     .all(|file| file.root() == project.root()),
                 "a reused listing must describe the project view that asks for it: {:?}",
                 project.root()
@@ -2503,7 +3066,9 @@ impl WorkspaceFileIndex {
     pub(crate) fn build(project: &dyn Project, shared: Option<&WorkspaceFileListingCell>) -> Self {
         let listed = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
             let files = match shared {
-                Some(cell) => cell.listing(project).map(|(files, _)| files),
+                Some(cell) => cell
+                    .listing(project)
+                    .map(|listing| Arc::clone(listing.files())),
                 None => project.all_files().map(Arc::new),
             }
             .map_err(|err| format!("listing workspace files under {:?}: {err}", project.root()))?;
@@ -2584,25 +3149,41 @@ impl AnalyzerQueryContext {
         }
     }
 
-    fn with_semantic_model_overlay(
-        semantic_model_overlay: Option<Arc<crate::analyzer::semantic_model::SemanticModelOverlay>>,
-    ) -> Self {
+    fn with_model_input(input: crate::analyzer::semantic_model::SemanticModelInput) -> Self {
         Self {
-            semantic_model_overlay_override: Some((
-                std::thread::current().id(),
-                semantic_model_overlay,
-            )),
+            semantic_model_input: Some(input),
             ..Self::default()
         }
     }
 
-    fn with_active_semantic_model_snapshot(
-        snapshot: Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
+    /// Keep this request's attribution while selecting the new analyzer input.
+    pub fn for_semantic_model_input(
+        self: &Arc<Self>,
+        input: crate::analyzer::semantic_model::SemanticModelInput,
     ) -> Self {
         Self {
-            active_semantic_model_snapshot_override: Some((std::thread::current().id(), snapshot)),
+            outer_request: Arc::clone(&self.outer_request),
+            request_cache_domain: self.request_cache_domain.clone(),
+            retained_fill_domain: self.retained_fill_domain.clone(),
+            enclosing: Some(Arc::clone(self)),
+            semantic_model_input: Some(input),
             ..Self::default()
         }
+    }
+
+    pub fn for_semantic_model_activation_read(
+        self: &Arc<Self>,
+        read: crate::analyzer::semantic_model::SemanticModelActivationRead,
+    ) -> Self {
+        self.for_semantic_model_input(
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(read),
+        )
+    }
+
+    pub(crate) fn semantic_model_input(
+        &self,
+    ) -> Option<crate::analyzer::semantic_model::SemanticModelInput> {
+        self.semantic_model_input.clone()
     }
 
     fn for_identifier_candidate_memo() -> Self {
@@ -2619,30 +3200,18 @@ impl AnalyzerQueryContext {
     pub(crate) fn semantic_model_overlay_read_override_for_current_thread(
         &self,
     ) -> Option<crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead> {
-        use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
-        let overlay = self.semantic_model_overlay_override_for_current_thread()?;
-        Some(match overlay {
-            Some(overlay) => SemanticModelOverlayRead::Published(overlay),
-            None if self
-                .semantic_models_selected
-                .expect("model override freezes selection") =>
-            {
-                SemanticModelOverlayRead::Pending(QueryReadIncomplete::SemanticModelsPending)
-            }
-            None => SemanticModelOverlayRead::NotSelected,
-        })
+        self.semantic_model_input
+            .as_ref()
+            .map(crate::analyzer::semantic_model::SemanticModelInput::overlay_read)
     }
 
     pub(crate) fn semantic_model_overlay_override_for_current_thread(
         &self,
     ) -> Option<Option<Arc<crate::analyzer::semantic_model::SemanticModelOverlay>>> {
-        if let Some(snapshot) = self.active_semantic_model_snapshot_override_for_current_thread() {
-            return Some(
-                snapshot.and_then(|snapshot| snapshot.semantic_model_overlay().map(Arc::clone)),
-            );
-        }
-        let (owner, overlay) = self.semantic_model_overlay_override.as_ref()?;
-        (owner == &std::thread::current().id()).then(|| overlay.clone())
+        self.semantic_model_input.as_ref().map(|read| {
+            read.snapshot()
+                .and_then(|snapshot| snapshot.semantic_model_overlay().map(Arc::clone))
+        })
     }
 
     pub(crate) fn host_activation_override_for_current_thread(
@@ -2655,8 +3224,9 @@ impl AnalyzerQueryContext {
     pub(crate) fn active_semantic_model_snapshot_override_for_current_thread(
         &self,
     ) -> Option<Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>> {
-        let (owner, snapshot) = self.active_semantic_model_snapshot_override.as_ref()?;
-        (owner == &std::thread::current().id()).then(|| snapshot.clone())
+        self.semantic_model_input
+            .as_ref()
+            .map(|input| input.snapshot().cloned())
     }
 
     fn with_read_ledger(ledger: Arc<crate::analyzer::read_ledger::ReadLedger>) -> Self {
@@ -2904,10 +3474,19 @@ impl AnalyzerQueryContext {
                     ),
                 );
             } else {
-                ledger.mark_execution_dependent();
+                // The one reason-backed mark: the reason is in this capture's
+                // completion, so the dependence is explained (#13024).
+                let cause = incomplete_evaluation_cause(reason);
+                ledger.mark_explained_execution_dependent();
+                if cause
+                    == brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal
+                {
+                    // dual-write: cause
+                    ledger.record_budget_dependences(1);
+                }
                 ledger.join_verdict(
                     brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-                        brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+                        cause,
                     ),
                 );
             }
@@ -3010,8 +3589,42 @@ pub(crate) fn current_own_read_completion() -> Result<(), QueryReadIncomplete> {
     current_query_context().map_or(Ok(()), |context| context.read_completion())
 }
 
+/// Only this operation's current context; enclosing failures are not its reads.
+pub(crate) fn current_own_store_error() -> Option<StoreError> {
+    current_query_context().and_then(|context| context.store_error())
+}
+
 pub(crate) fn candidate_overlay_query_context() -> Option<Arc<AnalyzerQueryContext>> {
     current_query_contexts().last()
+}
+
+pub(crate) fn add_carried_tier_contexts(contexts: &mut Vec<Arc<AnalyzerQueryContext>>) {
+    if let Some(carried) = brokk_bifrost_core::analyzer::carried_context::current_tier_attribution::<
+        Vec<Arc<AnalyzerQueryContext>>,
+    >() {
+        for context in carried.iter() {
+            if !contexts
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, context))
+            {
+                contexts.push(Arc::clone(context));
+            }
+        }
+    }
+}
+
+pub(crate) fn install_tier_attribution(
+    registered: &[Arc<AnalyzerQueryContext>],
+) -> brokk_bifrost_core::analyzer::carried_context::CarriedContextGuard {
+    let mut contexts: Vec<_> = current_query_contexts()
+        .filter(|context| {
+            registered
+                .iter()
+                .any(|registered| Arc::ptr_eq(context, registered))
+        })
+        .collect();
+    add_carried_tier_contexts(&mut contexts);
+    brokk_bifrost_core::analyzer::carried_context::push_tier_attribution(Arc::new(contexts))
 }
 
 fn current_query_contexts() -> impl Iterator<Item = Arc<AnalyzerQueryContext>> {
@@ -3080,9 +3693,33 @@ pub fn record_proof_incomplete_on_current_contexts(reason: QueryReadIncomplete) 
 pub fn record_proof_semantic_gap_on_current_contexts(detail: Box<str>) {
     if current_query_contexts().any(|context| context.lock_completion().proof_attempt) {
         record_query_incomplete_on_current_contexts(QueryReadIncomplete::SemanticEvidenceGap(
-            detail,
+            detail.into(),
         ));
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static SELECTED_STORE_FAILURES_WITHOUT_QUERY: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Failures observed in an attribution frame without a current query context.
+#[cfg(any(test, feature = "test-support"))]
+pub fn selected_store_failure_without_query_count() -> u64 {
+    SELECTED_STORE_FAILURES_WITHOUT_QUERY.load(AtomicOrdering::Relaxed)
+}
+
+/// Record a failed selected-configuration store read on the current query.
+pub(crate) fn record_selected_store_failure(
+    error: brokk_bifrost_core::analyzer::store_error::StoreError,
+) {
+    brokk_bifrost_core::analyzer::configuration::observe_selected_store_failure(&error);
+    // An installed attribution frame is the thread-local evidence of an open request.
+    #[cfg(any(test, feature = "test-support"))]
+    if current_query_contexts().next().is_none() && with_attribution_frame(|frame| frame.is_some())
+    {
+        SELECTED_STORE_FAILURES_WITHOUT_QUERY.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    record_current_query_incomplete(QueryReadIncomplete::StoreFailure(error));
 }
 
 /// Record `reason` on the query contexts the calling thread is reading under,
@@ -3167,6 +3804,51 @@ pub fn record_captured_read_incomplete_for_test(reason: QueryReadIncomplete) {
     }
 }
 
+/// The reuse cause an incomplete read joins into the evaluation verdict.
+///
+/// This is a statement about reuse, not about why the work stopped:
+/// `BudgetRefusal` claims that a rerun from the same state repeats the
+/// refusal, and `Other` means only "do not retain, and do not treat as a
+/// repeatable charge". The reporting cause is separate
+/// ([`QueryReadIncomplete::execution_cause`]) and may still say `Budget`.
+///
+/// Only the typed `QueryReadIncomplete::BudgetRefusal` proves a repeatable
+/// charge refusal. A `ProofStop::Budget` stays `Other`: its producers include
+/// wall-clock deadlines (`syntax_preparation_deadline`,
+/// `source_admission_deadline`, resolution time budgets), charges against
+/// shared process or request state, and stops forwarded from a
+/// `DerivationExecutionCause::Budget` value that cannot be classified where
+/// the stop is built (#18646).
+pub(crate) fn incomplete_evaluation_cause(
+    reason: &QueryReadIncomplete,
+) -> brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause {
+    use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
+    use brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause;
+    match reason.base_cause() {
+        QueryReadIncomplete::BudgetRefusal => ExecutionCause::BudgetRefusal,
+        QueryReadIncomplete::ProofStopped { stop, .. } => match stop {
+            ProofStop::Budget(_)
+            | ProofStop::Provider(_)
+            | ProofStop::Content(_)
+            | ProofStop::Cancelled(_)
+            | ProofStop::Snapshot(_) => ExecutionCause::Other,
+        },
+        QueryReadIncomplete::Cancelled
+        | QueryReadIncomplete::InternalInvariant(_)
+        | QueryReadIncomplete::StructureUnavailable(_)
+        | QueryReadIncomplete::SemanticEvidenceUnavailable(_)
+        | QueryReadIncomplete::SemanticModelsPending
+        | QueryReadIncomplete::ArtifactUnavailable(_)
+        | QueryReadIncomplete::SemanticEvidenceGap(_)
+        | QueryReadIncomplete::RouteEvidenceGap(_)
+        | QueryReadIncomplete::StoreFailure(_)
+        | QueryReadIncomplete::GapOrigin(_) => ExecutionCause::Other,
+        QueryReadIncomplete::Attributed(_) => {
+            unreachable!("base_cause unwraps the attribution")
+        }
+    }
+}
+
 fn visit_query_incomplete_contexts(
     reason: &QueryReadIncomplete,
     mut record: impl FnMut(&AnalyzerQueryContext, &QueryReadIncomplete, Option<&RecordedStoreError>),
@@ -3177,11 +3859,12 @@ fn visit_query_incomplete_contexts(
     // without adding a read dependence. Preserve that existing join on both
     // routes; only the fresh-recording callback writes ledger channels.
     if !reason.has_stable_replay_reason() {
-        brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict(
-            brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-                brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
-            ),
-        );
+        use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
+        if let Some(evaluation) = carried_context::current_evaluation() {
+            evaluation.join(ReuseVerdict::ExecutionDependent(
+                incomplete_evaluation_cause(reason),
+            ));
+        }
     }
     // An attributed store failure (#10984) also fills the store-error side
     // channel of every context the reason reaches, with one identity, and
@@ -3223,16 +3906,53 @@ fn visit_completion_contexts(
         record(&context);
         stopped_at_advisory_read =
             context.completion_boundary == Some(QueryCompletionBoundary::AdvisoryRead);
-        if stopped_at_advisory_read
-            || context.completion_boundary == Some(QueryCompletionBoundary::PolicyEvaluation)
-            || (context.completion_boundary
-                == Some(QueryCompletionBoundary::CandidateClassification)
-                && !reason.is_execution_dependent())
-        {
+        if completion_delivery_stops_at(&context, reason.is_execution_dependent()) {
             break;
         }
     }
     stopped_at_advisory_read
+}
+
+/// Whether a reason delivered to `context` goes no further up the enclosing
+/// contexts. The one definition of where completion delivery ends: the walk
+/// that records a reason and the reach rule for live ledger forwards share it.
+fn completion_delivery_stops_at(context: &AnalyzerQueryContext, execution_dependent: bool) -> bool {
+    matches!(
+        context.completion_boundary,
+        Some(QueryCompletionBoundary::AdvisoryRead | QueryCompletionBoundary::PolicyEvaluation)
+    ) || (context.completion_boundary == Some(QueryCompletionBoundary::CandidateClassification)
+        && !execution_dependent)
+}
+
+/// Whether an execution-dependent reason recorded in the current context, or in
+/// one nested inside it, is delivered to the completion of the context that
+/// owns `receiving`.
+///
+/// This is the one rule that lets an execution dependence stay `Explained`
+/// when it moves from the ledger that was marked to another ledger, so a mark is
+/// never explained on a ledger whose completion did not receive the reason
+/// (#13024). The walk is the one that records a reason
+/// ([`visit_completion_contexts`]): contexts chained by their immutable
+/// `enclosing` links, ending at [`completion_delivery_stops_at`]. A mark is only
+/// ever written to a ledger whose owning context that walk visited, from
+/// whichever thread recorded it, and a forward or replay runs on the thread
+/// whose current context is the capture's `enclosing` context, so the two walks
+/// agree beyond the capture. A receiver with no owning context on the walk, or
+/// behind a boundary (an advisory scope owns no ledger but still stops
+/// delivery), is not reached.
+fn execution_reasons_reach_ledger_owner(receiving: &crate::analyzer::ReadLedger) -> bool {
+    for context in current_query_contexts() {
+        if context
+            .read_ledger()
+            .is_some_and(|ledger| std::ptr::eq(ledger.as_ref(), receiving))
+        {
+            return true;
+        }
+        if completion_delivery_stops_at(&context, true) {
+            return false;
+        }
+    }
+    false
 }
 
 pub(crate) fn record_store_error_on_current_contexts(error: StoreError) {
@@ -3281,6 +4001,27 @@ pub(crate) fn replay_query_read_receipt_on_current_contexts(
     keys: &Arc<[crate::analyzer::ReadKey]>,
     channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
 ) {
+    carried_context::join_ledger_evaluation_verdict(channels.explicit_verdict);
+    if let Some(evaluation) = carried_context::current_evaluation() {
+        evaluation.join(
+            brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::from_counts(
+                channels.execution_dependences,
+                channels.budget_dependences,
+                channels.request_pinned_dependences,
+                channels.refused_dependences,
+            ),
+        );
+    }
+    for verdict in channels.observed_verdicts() {
+        carried_context::join_ledger_evaluation_verdict(verdict);
+    }
+    if channels.has_carried_budget_refusal() {
+        carried_context::join_evaluation_verdict(
+            brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+            ),
+        );
+    }
     let contexts: Vec<_> = current_query_contexts().collect();
     if contexts.is_empty() {
         return;
@@ -3288,12 +4029,31 @@ pub(crate) fn replay_query_read_receipt_on_current_contexts(
     for_each_unshadowed_active_ledger(&contexts, |ledger| {
         ledger.absorb_receipt(keys);
         ledger.record_unattributed_reads(channels.unattributed_reads);
-        ledger.mark_execution_dependent_reads(channels.unpinned_execution_dependences());
+        ledger.forward_unexplained_execution_dependences(
+            channels
+                .unpinned_execution_dependences()
+                .saturating_sub(channels.refused_dependences),
+        );
+        ledger.mark_refused_dependences(channels.refused_dependences);
         ledger.record_budget_dependences(channels.budget_dependences);
         ledger.mark_request_pinned_dependences(channels.request_pinned_dependences);
         ledger.join_verdict(channels.explicit_verdict);
+        for verdict in channels.observed_verdicts() {
+            ledger.join_verdict(verdict);
+        }
+        if channels.has_carried_budget_refusal() {
+            ledger.join_carried_verdict_raw(
+                brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+                ),
+            );
+        }
         if channels.reuse_refused {
-            ledger.refuse_read_reuse();
+            if channels.named_not_retained_reuse_only {
+                ledger.refuse_read_reuse_named_not_retained();
+            } else {
+                ledger.refuse_read_reuse();
+            }
         }
         if channels.store_failed {
             ledger.record_store_failure();
@@ -3388,7 +4148,7 @@ pub fn project_source_file_inventory_where(
             return QueryBatch::incomplete(Vec::new(), 0);
         }
     };
-    let (listed, omissions) = observed.listing.clone();
+    let (listed, omissions, _) = observed.listing.clone().into_parts();
     let mut inventory = QueryBatch::complete(Vec::new(), listed.len());
     let languages = analyzer.languages();
     inventory.incomplete_reasons.extend(
@@ -3435,26 +4195,29 @@ pub fn current_model_set_digest(
 
 /// The digest a recorded model-set read can verify against at this head.
 ///
-/// A request can pin its model snapshot and its overlay apart, and either one
-/// may carry the model set a compute read observed. The read verifies only
-/// while both name the same set, so an overlay or snapshot pinned without the
-/// other answers `None` and the receipt fails closed.
+/// A request can pin its model snapshot and its overlay apart. The read
+/// verifies only when both describe the same publication and overlay shape;
+/// inconsistent or unsettled views fail closed.
 pub fn current_model_set_read_digest(
     analyzer: &dyn IAnalyzer,
 ) -> Option<crate::analyzer::semantic::ids::StableDigest> {
-    let overlay = analyzer.model_set_digest(
-        analyzer
-            .semantic_model_overlay_read()
-            .published()
-            .as_ref()
-            .map(|overlay| overlay.active_model_set_hash()),
-    );
-    let snapshot = analyzer.model_set_digest(
-        analyzer
-            .active_semantic_model_snapshot()
-            .as_ref()
-            .map(|snapshot| snapshot.active_models().active_model_set_hash()),
-    );
+    use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+    brokk_bifrost_core::analyzer::carried_context::debug_assert_model_reads_allowed();
+    let (read, snapshot) = unattributed_semantic_model_state_for_memo(analyzer);
+    let overlay = model_overlay_read_digest(analyzer, &read, snapshot.as_deref());
+    if read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+        analyzer.record_read(crate::analyzer::ReadKey::Models(overlay));
+    }
+    if matches!(
+        read,
+        SemanticModelOverlayRead::Pending(_) | SemanticModelOverlayRead::Unavailable(_)
+    ) {
+        return None;
+    }
+    let snapshot = analyzer.model_snapshot_digest(snapshot.as_deref());
+    if read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+        analyzer.record_read(crate::analyzer::ReadKey::Models(snapshot));
+    }
     (overlay == snapshot).then_some(overlay)
 }
 
@@ -3480,6 +4243,29 @@ fn effective_semantic_model_overlay<A: IAnalyzer + ?Sized>(
         match query_override.flatten() {
             Some(overlay) => SemanticModelOverlayRead::Published(overlay),
             None => SemanticModelOverlayRead::NotSelected,
+        }
+    }
+}
+
+/// Capture only the already-published Rust Deref authority; this never builds an
+/// overlay and deliberately defers model-read attribution until the step uses it.
+#[doc(hidden)]
+pub fn rust_deref_model_snapshot(
+    analyzer: &dyn IAnalyzer,
+) -> crate::analyzer::store::resolution_operation::services::RustDerefModelSnapshot {
+    use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+    use crate::analyzer::store::resolution_operation::SelectedModelAuthority;
+    use crate::analyzer::store::resolution_operation::services::RustDerefModelSnapshot;
+    let (read, snapshot) = unattributed_semantic_model_state_for_memo(analyzer);
+    let digest = model_overlay_read_digest(analyzer, &read, snapshot.as_deref());
+    match read {
+        SemanticModelOverlayRead::Published(overlay) => RustDerefModelSnapshot::Active {
+            authority: overlay as Arc<dyn SelectedModelAuthority + Send + Sync>,
+            digest,
+        },
+        SemanticModelOverlayRead::NotSelected => RustDerefModelSnapshot::Absent(digest),
+        SemanticModelOverlayRead::Pending(_) | SemanticModelOverlayRead::Unavailable(_) => {
+            RustDerefModelSnapshot::Unavailable
         }
     }
 }
@@ -3512,59 +4298,95 @@ pub fn request_model_input_identity(
 #[doc(hidden)]
 pub fn request_classification_models(
     analyzer: &dyn IAnalyzer,
-) -> brokk_bifrost_store::analyzer::store::resolution_operation::SelectedClassificationModels {
-    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedClassificationModels;
+) -> brokk_bifrost_resolution_api::operation::services::SelectedClassificationModels {
+    use brokk_bifrost_resolution_api::operation::services::SelectedClassificationModels;
     match active_query_model_or_snapshot(analyzer.active_query_semantic_model_snapshot(), || {
         analyzer
             .snapshot_caches()
             .and_then(AnalyzerSnapshotCaches::active_semantic_model_snapshot)
     }) {
-        Some(snapshot) => {
-            SelectedClassificationModels::Active(Arc::clone(snapshot.active_models()))
-        }
+        Some(snapshot) => SelectedClassificationModels::Active(
+            Arc::clone(snapshot.active_models()),
+            Some(snapshot.semantic_model_overlay().is_some()),
+        ),
         None => SelectedClassificationModels::Absent(Some(analyzer.model_set_digest(None))),
     }
 }
 
 /// Sample model identity for memo bookkeeping. The proof records any model
 /// facts or pending publication it actually consumes.
-pub(crate) fn unattributed_semantic_model_state_for_memo(
-    analyzer: &dyn IAnalyzer,
+pub(crate) fn unattributed_semantic_model_state_for_memo<A: IAnalyzer + ?Sized>(
+    analyzer: &A,
 ) -> (
     crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead,
     Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
 ) {
-    let (overlay, snapshot, _) = unattributed_semantic_model_state_for_memo_with_seq(analyzer);
+    let (overlay, snapshot, _, _) = unattributed_semantic_model_state_for_memo_with_seq(analyzer);
     (overlay, snapshot)
 }
 
-/// Atomically sample the effective overlay, snapshot, and per-analyzer live
-/// publication sequence for memo lookup and stability verification (#15503).
+/// Atomically sample the effective overlay, snapshot, activation read, and
+/// per-analyzer live publication sequence for memo lookup and stability verification (#15503).
 /// The sequence is `Some(seq)` only when the request reads unpinned live state
 /// from `analyzer`'s own publication cache, and `None` when pinned by an
 /// active query scope (so unrelated workspaces never invalidate pinned fills).
-pub(crate) fn unattributed_semantic_model_state_for_memo_with_seq(
-    analyzer: &dyn IAnalyzer,
+pub(crate) fn unattributed_semantic_model_state_for_memo_with_seq<A: IAnalyzer + ?Sized>(
+    analyzer: &A,
 ) -> (
     crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead,
     Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
     Option<u64>,
+    Option<crate::analyzer::semantic_model::SemanticModelActivationRead>,
 ) {
     use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+    let query_input = analyzer.active_query_semantic_model_input();
     let query_overlay_read = analyzer.active_query_semantic_model_overlay_read();
     let query_overlay = analyzer.active_query_semantic_model_overlay();
     let query_snapshot = analyzer.active_query_semantic_model_snapshot();
     if let Some(caches) = analyzer.snapshot_caches() {
-        caches
-            .semantic_models
-            .memo_view_state(query_overlay_read, query_overlay, query_snapshot)
+        caches.semantic_models.memo_view_state(
+            query_overlay_read,
+            query_overlay,
+            query_snapshot,
+            query_input,
+        )
     } else {
         let overlay = query_overlay_read.unwrap_or_else(|| match query_overlay.flatten() {
             Some(overlay) => SemanticModelOverlayRead::Published(overlay),
             None => SemanticModelOverlayRead::NotSelected,
         });
         let snapshot = query_snapshot.flatten();
-        (overlay, snapshot, None)
+        let read = match query_input {
+            Some(input) => input.activation_read().cloned(),
+            None => Some(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::pending(
+                    snapshot.clone(),
+                ),
+            ),
+        };
+        (overlay, snapshot, None, read)
+    }
+}
+
+fn model_overlay_read_digest<A: IAnalyzer + ?Sized>(
+    analyzer: &A,
+    read: &crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead,
+    snapshot: Option<&crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
+) -> crate::analyzer::semantic::StableDigest {
+    use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+    match read {
+        SemanticModelOverlayRead::Published(overlay) => {
+            analyzer.model_publication_digest(Some(overlay.active_model_set_hash()), true)
+        }
+        SemanticModelOverlayRead::NotSelected => analyzer.model_publication_digest(
+            snapshot.map(|snapshot| snapshot.active_models().active_model_set_hash()),
+            false,
+        ),
+        // Pending and unavailable are not settled absences; retain their
+        // existing identity and their incomplete-read evidence.
+        SemanticModelOverlayRead::Pending(_) | SemanticModelOverlayRead::Unavailable(_) => {
+            analyzer.model_set_digest(None)
+        }
     }
 }
 
@@ -3841,7 +4663,270 @@ pub type CppRangeFactResult = Result<
     crate::analyzer::read_ledger::DerivationExecutionCause,
 >;
 
+/// Why a Rust field declaration could not be selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RustFieldDeclarationRefusal {
+    /// No field declaration was selected, a stable result.
+    NotFound,
+    /// Resolution was incomplete, for example an item macro may add declarations; stable.
+    Incomplete,
+    /// An operational stop, such as a failed read, budget stop, or cancellation.
+    Unavailable,
+}
+
+/// The workspace listing rows a source inventory must account for, with the
+/// files the same listing supplied when that listing could provide them.
+///
+/// A query that certifies a complete answer consults this once per plan: a
+/// listing omission whose path the listing does not supply may have hidden a
+/// source the query should have searched.
+#[derive(Debug, Clone)]
+pub struct WorkspaceListingOmissions {
+    omissions: Arc<Vec<WorkspaceFileOmission>>,
+    /// The listing's supplied files and their root, when the listing is
+    /// available. A known-path omission whose path this set contains was
+    /// supplied after all. `None` means the listing's files are unknown, so a
+    /// known-path omission is treated as hiding source.
+    supplied: Option<(std::path::PathBuf, Arc<BTreeSet<ProjectFile>>)>,
+}
+
+impl WorkspaceListingOmissions {
+    fn new(
+        listed: Option<Arc<BTreeSet<ProjectFile>>>,
+        omissions: Arc<Vec<WorkspaceFileOmission>>,
+    ) -> Self {
+        // Look the supplied path up in the listing itself: building a set of
+        // every listed path would allocate the whole workspace per plan.
+        let supplied = listed.and_then(|files| {
+            let root = files.iter().next()?.root().to_path_buf();
+            Some((root, files))
+        });
+        Self {
+            omissions,
+            supplied,
+        }
+    }
+
+    fn unknown() -> Self {
+        Self {
+            omissions: Arc::new(vec![WorkspaceFileOmission {
+                link_target: None,
+                path: std::path::PathBuf::new(),
+                reason: WorkspaceFileOmissionReason::Unknown,
+                bounded: None,
+            }]),
+            supplied: None,
+        }
+    }
+
+    /// Whether the listing supplies a file strictly under `path`.
+    ///
+    /// A path-bearing hiding omission can be attributed to its path only when
+    /// no supplied file lives under that path. Otherwise the listing supplied
+    /// a row keyed under the omission, and hidden descendants could have
+    /// supplied rows too, so the omission is not confined to its own path.
+    /// When the listing's files are unknown, answer `true` and let the caller
+    /// fail closed.
+    pub fn supplies_descendant(&self, path: &std::path::Path) -> bool {
+        let Some((root, files)) = self.supplied.as_ref() else {
+            return true;
+        };
+        if path.as_os_str().is_empty() {
+            return true;
+        }
+        let start = ProjectFile::new(root.clone(), path.to_path_buf());
+        for file in files.range(start..) {
+            let rel = file.rel_path();
+            if !rel.starts_with(path) {
+                break;
+            }
+            if rel != path {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The omissions that may have hidden a source: every reason that may hide
+    /// source anywhere, and a known path the listing did not supply.
+    pub fn hiding_source(&self) -> impl Iterator<Item = &WorkspaceFileOmission> + '_ {
+        self.omissions
+            .iter()
+            .filter(|omission| self.may_hide_source(omission))
+    }
+
+    fn may_hide_source(&self, omission: &WorkspaceFileOmission) -> bool {
+        use WorkspaceFileOmissionReason::{DanglingSymlink, NonRegular, NotSelected};
+        // A dangling symlink and a non-regular entry hold no content, so even
+        // a known path cannot hide a source the query could have searched. The
+        // core rule defers them to a content-owning language hook; RQL has no
+        // such hook and would otherwise refuse an empty path.
+        if matches!(omission.reason, DanglingSymlink | NonRegular) {
+            return false;
+        }
+        // A recorded scoped selection is incomplete for a whole-workspace
+        // inventory. RQL's scoped execution excludes its own selection row at
+        // the `seeds::refused_sources` call site, where the selected domain is
+        // the declared frame of reference; this shared reader keeps the row
+        // because other consumers still treat it as incomplete.
+        if omission.reason == NotSelected {
+            return true;
+        }
+        if omission_may_hide_source(omission.reason) {
+            return true;
+        }
+        // A known path the listing supplied (a `Symlink` to a file inside the
+        // workspace) hid nothing.
+        !self.supplied.as_ref().is_some_and(|(root, files)| {
+            files.contains(&ProjectFile::new(root.clone(), omission.path.clone()))
+        })
+    }
+}
+
 pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
+    /// Whether this language can discover children declared in another file.
+    fn supports_cross_file_children(&self, _language: crate::analyzer::Language) -> bool {
+        false
+    }
+
+    /// Prepare persisted resolution before a direct resolution-consuming tool.
+    #[doc(hidden)]
+    fn ensure_resolution_for_tool(
+        &self,
+        _build: &crate::CancellationToken,
+        _wait: &crate::CancellationToken,
+    ) -> Result<crate::analyzer::ResolutionEnsureOutcome, crate::analyzer::store::StoreError> {
+        if self.analyzer_store_for_reads().is_some()
+            && self
+                .languages()
+                .into_iter()
+                .any(crate::analyzer::language_defers_resolution)
+        {
+            Ok(crate::analyzer::ResolutionEnsureOutcome::NotPrepared { missing_count: 1 })
+        } else {
+            Ok(crate::analyzer::ResolutionEnsureOutcome::Ready(
+                Default::default(),
+            ))
+        }
+    }
+
+    /// Prepare persisted resolution for the requested languages before a
+    /// language-scoped resolution-consuming tool.
+    #[doc(hidden)]
+    fn ensure_resolution_for_languages_for_tool(
+        &self,
+        languages: &[crate::analyzer::Language],
+        build: &crate::CancellationToken,
+        wait: &crate::CancellationToken,
+    ) -> Result<crate::analyzer::ResolutionEnsureOutcome, crate::analyzer::store::StoreError> {
+        let present = self.languages();
+        if languages.iter().any(|language| present.contains(language)) {
+            self.ensure_resolution_for_tool(build, wait)
+        } else {
+            Ok(crate::analyzer::ResolutionEnsureOutcome::Ready(
+                Default::default(),
+            ))
+        }
+    }
+    /// Conservative, constant-time guard for paths outside the generation
+    /// listing. A true result grants no negative alias proof.
+    #[doc(hidden)]
+    fn additional_render_aliases_may_exist(&self) -> bool {
+        true
+    }
+
+    #[doc(hidden)]
+    fn generation_snapshot(
+        &self,
+    ) -> Option<&brokk_bifrost_core::budgeted_value_cache::GenerationSnapshot> {
+        None
+    }
+
+    /// Native Rust fact reads for consumers that must stay independent of the
+    /// Rust analysis crate (for example RQL structural queries). `None` means
+    /// this analyzer cannot provide them.
+    fn rust_fact_source(&self) -> Option<&dyn brokk_bifrost_rust::graph_support::RustFactSource> {
+        None
+    }
+
+    /// The generation's captured answer for one identity-walk path. `None`
+    /// for an analyzer that records no such evidence.
+    #[doc(hidden)]
+    fn workspace_package_identity_input_answer(
+        &self,
+        _file: &crate::analyzer::ProjectFile,
+    ) -> Option<crate::analyzer::tree_sitter_analyzer::IdentityWalkAnswer> {
+        None
+    }
+
+    /// The exact metadata observation retained by a language's identity adapter.
+    /// Missing or unavailable observations cannot certify reuse.
+    #[doc(hidden)]
+    fn retained_identity_metadata_path(
+        &self,
+        _language: crate::analyzer::Language,
+        _file: &crate::analyzer::ProjectFile,
+    ) -> Option<crate::analyzer::read_ledger::MetadataPathState> {
+        None
+    }
+
+    /// Generation inventory verdict without enumerating files or recording a read.
+    fn indexed_source_inventory_is_complete(&self) -> bool {
+        false
+    }
+
+    /// Point observation of this generation's source-admission refusal set.
+    /// `None` means the provider cannot prove either presence or absence.
+    fn selected_source_admission_refused(&self, _path: &std::path::Path) -> Option<bool> {
+        None
+    }
+
+    /// Generation-wide receipt for every include-driven claim derivation.
+    /// `None` means a required receipt is unavailable.
+    fn selected_claim_derivations_complete(&self) -> Option<bool> {
+        None
+    }
+
+    /// Whether indexed source membership is complete using only this pinned
+    /// generation's own listing evidence, without consulting a project view.
+    /// This observation must not record reads or mutate query completion state.
+    fn selected_host_generation_complete(&self) -> bool {
+        false
+    }
+
+    /// Whether any selected path lacks a live content identity in this generation.
+    fn has_selected_path_evidence_denials(&self) -> bool {
+        false
+    }
+
+    /// Delegate languages whose source publication inventory is incomplete.
+    fn source_publication_incomplete_languages(&self) -> Vec<crate::analyzer::Language> {
+        Vec::new()
+    }
+
+    /// Selected source paths unavailable without a reusable blob identity.
+    /// Coverage consumers must report these as path-only gaps, never old-OID reads.
+    fn selected_path_evidence_denials(&self) -> Vec<(crate::analyzer::Language, ProjectFile)> {
+        Vec::new()
+    }
+
+    /// Whether a selected path lacks content identity evidence in this generation.
+    fn selected_path_evidence_denied(
+        &self,
+        _language: crate::analyzer::Language,
+        _rel_path: &std::path::Path,
+    ) -> bool {
+        false
+    }
+
+    /// The selected project view for a language, including configuration inputs.
+    fn project_for_language(
+        &self,
+        _language: crate::analyzer::Language,
+    ) -> &dyn crate::analyzer::Project {
+        self.project()
+    }
+
     /// Optional native language evidence; None means no provider.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn selected_callable_result_type_identities(
@@ -3938,6 +5023,158 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         None
     }
 
+    fn rust_dispatch_topology(
+        &self,
+        file: &ProjectFile,
+        cancellation: &CancellationToken,
+    ) -> Option<RustTopologyAnswer> {
+        let _ = file;
+        let _ = cancellation;
+        None
+    }
+    fn rust_drop_proof(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+        range: Range,
+    ) -> Option<RustDropAnswer> {
+        let _ = analyzer;
+        let _ = file;
+        let _ = source;
+        let _ = range;
+        None
+    }
+    fn rust_obligation_proof(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        target: &CodeUnit,
+        ordinal: u32,
+    ) -> Option<RustObligationAnswer> {
+        let _ = analyzer;
+        let _ = target;
+        let _ = ordinal;
+        None
+    }
+    /// The uniquely resolved source declaration of a Rust field receiver.
+    /// `content` identifies the source snapshot that supplied `receiver`;
+    /// refusals distinguish missing, incomplete and unavailable proofs.
+    fn rust_field_receiver_declaration(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        content: crate::analyzer::semantic::ContentIdentity,
+        receiver: std::ops::Range<usize>,
+    ) -> Result<(ProjectFile, std::ops::Range<usize>), RustFieldDeclarationRefusal> {
+        let _ = (analyzer, file, content, receiver);
+        Err(RustFieldDeclarationRefusal::NotFound)
+    }
+
+    /// What the declaration of `target` proves about an ordinary call of it:
+    /// divergence, affirmative return, or neither. `None` means this analyzer
+    /// has no such proof; a cause means the proof stopped early and proves
+    /// nothing.
+    fn rust_function_never_returns(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        target: &CodeUnit,
+    ) -> Option<RustCallReturnAnswer> {
+        let _ = (analyzer, target);
+        None
+    }
+    /// The functions of `file` whose persisted signature declares the never
+    /// type, from the file's cached facts, in one pass. Cheaper than
+    /// [`Self::rust_function_never_returns`] and weaker: it says nothing about
+    /// closedness or `async`. A caller uses it to rule a name out, never to cut
+    /// a call. `None` means this analyzer has no such answer; a cause means the
+    /// read stopped early and the set proves nothing.
+    fn rust_never_return_units_in_file(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+    ) -> Option<RustNeverReturnUnits> {
+        let _ = (analyzer, file);
+        None
+    }
+    fn rust_standard_macro_identities(
+        &self,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        source: &str,
+        ranges: &[std::ops::Range<usize>],
+        token: QueryToken<'_>,
+    ) -> Option<Vec<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity>> {
+        let _ = (file, syntax, source, ranges, token);
+        None
+    }
+    /// Batch all requests for a file into one call per query, sharing a selected proof.
+    /// A constructor range names its callee expression or pattern constructor,
+    /// either the entire path or its terminal name.
+    /// Like `rust_drop_proof`, `analyzer` is the workspace authority. `None`
+    /// means the capability is absent.
+    fn rust_std_variant_identities(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        _source: &str,
+        _requests: &[RustStdVariantRequest],
+        _token: QueryToken<'_>,
+    ) -> Option<Vec<RustStdVariantAnswer>> {
+        None
+    }
+    fn rust_failure_identities(
+        &self,
+        workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<RustFailureIdentities> {
+        let _ = workspace;
+        let _ = file;
+        let _ = syntax;
+        None
+    }
+    fn rust_failure_shapes(
+        &self,
+        file: &ProjectFile,
+        identities: &RustFailureIdentities,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        callable: Range,
+    ) -> Option<RustHandlerBranches> {
+        let _ = file;
+        let _ = identities;
+        let _ = syntax;
+        let _ = callable;
+        None
+    }
+    fn prepare_macro_inventory(
+        &self,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Option<Box<dyn PreparedMacroInventory>> {
+        let _ = file;
+        let _ = syntax;
+        let _ = keep_going;
+        None
+    }
+
+    /// The Go build configuration this analyzer selected. Absence means no Go support.
+    fn go_selected_build_configuration(
+        &self,
+    ) -> Option<brokk_bifrost_go::package_discovery::GoBuildConfiguration> {
+        None
+    }
+    /// Whether any source alternative of a Rust declaration has non-private
+    /// visibility. Absence means `candidate` is not served by Rust support.
+    fn rust_public_like_declaration(
+        &self,
+        candidate: &CodeUnit,
+    ) -> Option<Result<bool, brokk_bifrost_rust::graph_support::RustCargoRouteError>> {
+        let _ = candidate;
+        None
+    }
+
     fn failure_handler_file_body_shapes(
         &self,
         _workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
@@ -3996,25 +5233,6 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         _annotation_range: &Range,
         _cancellation: &CancellationToken,
     ) -> Option<JavaAnnotationTypeResolution> {
-        None
-    }
-
-    /// Classify the result use of a call whose syntax alone cannot decide it
-    /// because it is the body of an expression lambda. `remaining_work` is the
-    /// caller's traversal budget; `None` is an explicit missing proof (budget,
-    /// cancellation, unresolved declaration, or an absent capability), never a
-    /// retained-result verdict.
-    #[allow(clippy::too_many_arguments)]
-    fn java_expression_lambda_result_use(
-        &self,
-        _workspace: &dyn IAnalyzer,
-        _snapshot: Option<&ActiveSemanticModelSnapshot>,
-        _file: &ProjectFile,
-        _source: &str,
-        _range: Range,
-        _remaining_work: &mut usize,
-        _cancellation: &CancellationToken,
-    ) -> Option<JavaCallResultUse> {
         None
     }
 
@@ -4097,7 +5315,7 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         _language: crate::analyzer::Language,
         _snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         _input_identity: &[u8; 32],
-        _connection: &rusqlite::Connection,
+        _connection: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
     ) -> crate::analyzer::store::resolution_operation::ConfigurationCertificate {
         crate::analyzer::store::resolution_operation::ConfigurationCertificate::Uncertified
     }
@@ -4126,6 +5344,24 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
             return None;
         }
         Some(brokk_bifrost_core::gitblob::ParseVariant::Empty)
+    }
+
+    /// A persisted selected blob, excluding unsaved overlays.
+    #[doc(hidden)]
+    fn mutation_fact_blob_key(
+        &self,
+        _file: &ProjectFile,
+    ) -> Option<crate::analyzer::store::BlobKey> {
+        None
+    }
+
+    /// Record a selected, reusable blob without reading its source bytes.
+    fn record_mutation_fact_read(
+        &self,
+        _file: &ProjectFile,
+        _key: &crate::analyzer::store::BlobKey,
+    ) -> bool {
+        false
     }
 
     /// Read live dynamic import source paths from the selected workspace
@@ -4401,9 +5637,26 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         (!cancellation.is_cancelled()).then_some(declarations)
     }
 
+    /// Execute a sequential batch with any available shared route reader.
+    /// Implementations without a shared reader execute the callback directly.
+    fn with_batched_route_reads(&self, f: &mut dyn FnMut()) {
+        f();
+    }
+
     /// Starts a top-level query boundary. Persisted analyzers use this to
     /// memoize filesystem liveness checks for the duration of one request.
     fn begin_query(&self, _context: &Arc<AnalyzerQueryContext>) {}
+
+    /// The listing the analyzer's current generation retained from its own
+    /// Manual update, when it offers one.
+    ///
+    /// A read-verification replay re-asks an authority at the head. Pinning
+    /// this listing makes that answer come from the same view the head's own
+    /// queries read instead of walking the workspace; a successor generation
+    /// still answers from its own, newer listing.
+    fn manual_listing_for_replay(&self) -> Option<SharedWorkspaceFileListing> {
+        None
+    }
 
     /// Ends a top-level query boundary and releases request-scoped memoized state.
     fn end_query(&self, _context: &Arc<AnalyzerQueryContext>) {}
@@ -4425,12 +5678,45 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
 
     fn record_read(&self, _key: crate::analyzer::read_ledger::ReadKey) {}
 
+    /// The identity of the live indexed source for `file`, resolved through
+    /// the same path `indexed_source` records its read with. Resolving does
+    /// not record the source read.
+    #[cfg(any(test, feature = "test-support"))]
+    fn indexed_source_read_identity(&self, _file: &ProjectFile) -> Option<git2::Oid> {
+        None
+    }
+
+    /// Resolve `file`'s live indexed source identity. When it equals
+    /// `expected`, record the exact file read `indexed_source` records and
+    /// return the recorded identity; otherwise record no source read and
+    /// return None. The answer and the read come from this one identity, so
+    /// they cannot disagree.
+    fn record_indexed_source_read(
+        &self,
+        _file: &ProjectFile,
+        _expected: git2::Oid,
+    ) -> Option<git2::Oid> {
+        None
+    }
+
     /// Record a shared set-valued receipt. Custom recorders retain the scalar
     /// fallback; ledger-bearing analyzers can absorb its identity directly.
     fn record_read_receipt(&self, keys: &Arc<[crate::analyzer::ReadKey]>) {
         for key in keys.iter() {
             self.record_read(key.clone());
         }
+    }
+
+    /// Record detached reads, preserving custom recorder behavior by default.
+    fn record_read_snapshot(
+        &self,
+        receipt: &Arc<
+            dyn brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads<
+                    crate::analyzer::ReadKey,
+                >,
+        >,
+    ) {
+        self.record_read_receipt(&receipt.materialize());
     }
 
     /// Record the immutable named set observed at this capture boundary.
@@ -4496,12 +5782,21 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     /// [`Self::mark_execution_dependent_reads`].
     fn record_attributed_dependences(&self, _record: AttributeDependences, _count: usize) {}
 
-    /// Join a replayed explicit reuse verdict into the consuming captures,
-    /// through the same routing as [`Self::mark_execution_dependent_reads`].
+    /// Join a live producer verdict into the consuming captures, through the
+    /// same routing as [`Self::mark_execution_dependent_reads`].
     fn join_reuse_verdict(
         &self,
         _verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
     ) {
+    }
+
+    /// Forward a previously captured ledger verdict without synthesizing a
+    /// carried-only completion reason.
+    fn replay_reuse_verdict(
+        &self,
+        verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+    ) {
+        replay_reuse_verdict(self, verdict);
     }
 
     /// Record transient runtime-cache eligibility evidence.
@@ -4535,6 +5830,11 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     fn request_workspace_snapshots_for_reads(
         &self,
     ) -> Option<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn analyzer_store_for_reads(&self) -> Option<&Arc<crate::analyzer::store::AnalyzerStore>> {
         None
     }
 
@@ -4630,6 +5930,14 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         None
     }
 
+    /// The one owner's typed model input captured by this request.
+    #[doc(hidden)]
+    fn active_query_semantic_model_input(
+        &self,
+    ) -> Option<crate::analyzer::semantic_model::SemanticModelInput> {
+        None
+    }
+
     /// The innermost frozen overlay and selection status on this thread.
     /// Scope creation captures this state without recording a model read.
     #[doc(hidden)]
@@ -4678,27 +5986,9 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         &self,
         host: Arc<crate::analyzer::semantic_model::HostActivationContext>,
     ) -> Result<(), String> {
-        if self
-            .snapshot_caches()
-            .and_then(AnalyzerSnapshotCaches::host_activation_context)
-            .as_ref()
-            .is_some_and(|pinned| Arc::ptr_eq(pinned, &host))
-        {
-            return Ok(());
-        }
-        if host.requires_analyzed_root_validation() {
-            host.validate_analyzed_root(self.project().root())?;
-        }
-        match self.snapshot_caches() {
-            Some(cache) => cache.bind_host_activation_context(host),
-            None if host.identity()
-                == crate::analyzer::semantic_model::LIBRARY_NONE_APPROVAL_IDENTITY =>
-            {
-                Ok(())
-            }
-            None => Err("host activation requires an analyzer activation-context owner".into()),
-        }
+        crate::analyzer::semantic_model::runtime::bind_analyzer_host_activation(self, host)
     }
+
     fn host_activation_identity(&self) -> crate::analyzer::semantic::StableDigest {
         self.host_activation_context().map_or(
             crate::analyzer::semantic_model::LIBRARY_NONE_APPROVAL_IDENTITY,
@@ -4714,6 +6004,37 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
                 )
             },
             active_model_digest,
+        )
+    }
+
+    /// Identity of a model publication and its declaration-overlay presence.
+    fn model_publication_digest(
+        &self,
+        hash: Option<&str>,
+        has_overlay: bool,
+    ) -> crate::analyzer::semantic::StableDigest {
+        assert!(
+            !has_overlay || hash.is_some(),
+            "an overlay requires an active model set"
+        );
+        match (hash, has_overlay) {
+            (Some(hash), false) => {
+                let mut bytes = b"bifrost.model-set-without-overlay.v1\0".to_vec();
+                bytes.extend_from_slice(hash.as_bytes());
+                crate::analyzer::semantic::StableDigest::sha256(bytes)
+            }
+            _ => self.model_set_digest(hash),
+        }
+    }
+
+    /// Identity of an optional immutable semantic-model publication.
+    fn model_snapshot_digest(
+        &self,
+        snapshot: Option<&crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
+    ) -> crate::analyzer::semantic::StableDigest {
+        self.model_publication_digest(
+            snapshot.map(|snapshot| snapshot.active_models().active_model_set_hash()),
+            snapshot.is_some_and(|snapshot| snapshot.semantic_model_overlay().is_some()),
         )
     }
 
@@ -4793,6 +6114,18 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         Ok(())
     }
 
+    /// Real declarations and ranges from one selected file reading. Missing
+    /// authority or file state is unavailable, never a complete empty answer.
+    #[doc(hidden)]
+    fn selected_file_real_declarations(
+        &self,
+        _file: &ProjectFile,
+    ) -> Result<Vec<(CodeUnit, Vec<crate::analyzer::Range>)>, QueryReadIncomplete> {
+        Err(QueryReadIncomplete::SemanticEvidenceUnavailable(
+            "selected real declarations are unavailable for this analyzer".into(),
+        ))
+    }
+
     /// Complete parser candidates for a declaration-shaped question in one
     /// selected file. None means the inventory cannot certify even absence.
     #[doc(hidden)]
@@ -4816,6 +6149,24 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     /// Apply language-specific obligations for a consumed read key, even when
     /// no read ledger is attached to this request.
     fn record_read_obligation(&self, _key: &crate::analyzer::ReadKey) {}
+
+    /// Apply language obligations for a consumed *membership* read key, even
+    /// when no read ledger is attached.
+    ///
+    /// A file-path listing is membership only: it keeps inventory-completeness
+    /// obligations (a source the selected inventory cannot account for may be
+    /// missing from the listing) but never selects declaration-level gaps such
+    /// as the C# unseen-branch obligation (#16598 review).
+    fn record_membership_obligation(&self, _key: &crate::analyzer::ReadKey) {}
+
+    /// Apply this analyzer's membership obligations for `language`, even when
+    /// no read ledger is attached.
+    ///
+    /// A listing that names a language directly must not build a composite
+    /// scope key just to select the obligation: the key visits every
+    /// delegate's workspace identity (#16598 review). This entry point takes
+    /// the language instead.
+    fn record_membership_language_obligation(&self, _language: crate::analyzer::Language) {}
 
     /// Build the expensive lazily-initialized per-generation query indexes
     /// ahead of demand (#1442). Idempotent and safe to call from a background
@@ -5093,10 +6444,6 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         report
     }
 
-    fn extract_call_receiver(&self, _reference: &str) -> Option<String> {
-        None
-    }
-
     fn import_statements(&self, _file: &ProjectFile) -> Vec<String> {
         Vec::new()
     }
@@ -5133,9 +6480,11 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
                     return SearchSymbolCandidates::incomplete(candidates, inspected);
                 }
                 inspected = inspected.saturating_add(1);
-                // None is an unknown verdict; search_symbols asks again for the
-                // typed reason when the verdict filters the result (#11385).
-                let in_test_region = self.in_test_region(&code_unit).ok();
+                let test_verdict = match self.in_test_region(&code_unit) {
+                    Ok(true) => SearchSymbolTestVerdict::Test,
+                    Ok(false) => SearchSymbolTestVerdict::Production,
+                    Err(_) => SearchSymbolTestVerdict::Unknown,
+                };
                 let ranges = self.ranges(&code_unit);
                 candidates.push(SearchSymbolCandidate {
                     primary_range: ranges
@@ -5150,7 +6499,7 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
                     // per-declaration taint surface default untainted here (path-based
                     // test filtering in `search_symbols` still applies), so production
                     // symbols in a file with inline tests are never hidden (#1102).
-                    in_test_region,
+                    test_verdict,
                     is_type_alias: self
                         .type_alias_provider()
                         .is_some_and(|provider| provider.is_type_alias(&code_unit)),
@@ -5217,6 +6566,14 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         self.import_analysis_provider()
     }
 
+    /// Dispatch provider selected using the calling file's language.
+    fn exact_receiver_dispatch_provider_for_file(
+        &self,
+        _file: &ProjectFile,
+    ) -> Option<&dyn ExactReceiverDispatch> {
+        None
+    }
+
     fn type_hierarchy_provider(&self) -> Option<&dyn TypeHierarchyProvider> {
         None
     }
@@ -5245,6 +6602,15 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         None
     }
 
+    /// The one model-declared Python ancestry walk used by both the qualified
+    /// call locator and the inherited-member scope reader.
+    fn python_model_ancestry_provider(
+        &self,
+    ) -> Option<&dyn crate::analyzer::usages::python_class_hierarchy::PythonModelAncestryProvider>
+    {
+        None
+    }
+
     fn test_detection_provider(&self) -> Option<&dyn TestDetectionProvider> {
         None
     }
@@ -5263,20 +6629,13 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     fn semantic_model_overlay_read(
         &self,
     ) -> crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead {
-        use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
         brokk_bifrost_core::analyzer::carried_context::debug_assert_model_reads_allowed();
-        let read = effective_semantic_model_overlay(self);
-        if crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached()) {
-            let hash = match &read {
-                SemanticModelOverlayRead::Published(overlay) => {
-                    Some(overlay.active_model_set_hash())
-                }
-                _ => None,
-            };
-            self.record_read(crate::analyzer::read_ledger::ReadKey::Models(
-                self.model_set_digest(hash),
-            ));
+        if !crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached()) {
+            return effective_semantic_model_overlay(self);
         }
+        let (read, snapshot) = unattributed_semantic_model_state_for_memo(self);
+        let digest = model_overlay_read_digest(self, &read, snapshot.as_deref());
+        self.record_read(crate::analyzer::read_ledger::ReadKey::Models(digest));
         read
     }
 
@@ -5288,28 +6647,38 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         self.semantic_model_overlay_read().published()
     }
 
+    /// The publication [`Self::active_semantic_model_snapshot`] answers from,
+    /// observed without recording a read or an incompleteness. It is not
+    /// evidence: only a caller that compares publication identities and never
+    /// consumes the models may use it, such as a background worker deciding
+    /// whether its warm-up has a new publication to fill.
+    #[doc(hidden)]
+    fn peek_active_semantic_model_snapshot(
+        &self,
+    ) -> Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>> {
+        active_query_model_or_snapshot(self.active_query_semantic_model_snapshot(), || {
+            self.snapshot_caches()
+                .and_then(AnalyzerSnapshotCaches::active_semantic_model_snapshot)
+        })
+    }
+
     /// The activated models and declaration overlay from one atomic runtime
     /// publication, if a host has acquired them for this analyzer snapshot.
     fn active_semantic_model_snapshot(
         &self,
     ) -> Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>> {
         brokk_bifrost_core::analyzer::carried_context::debug_assert_model_reads_allowed();
-        let snapshot =
-            active_query_model_or_snapshot(self.active_query_semantic_model_snapshot(), || {
-                self.snapshot_caches()
-                    .and_then(AnalyzerSnapshotCaches::active_semantic_model_snapshot)
-            });
+        let snapshot = self.peek_active_semantic_model_snapshot();
         if crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached()) {
             self.record_read(crate::analyzer::read_ledger::ReadKey::Models(
-                self.model_set_digest(
-                    snapshot
-                        .as_ref()
-                        .map(|snapshot| snapshot.active_models().active_model_set_hash()),
-                ),
+                self.model_snapshot_digest(snapshot.as_deref()),
             ));
         }
         if snapshot.is_none()
             && let crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead::Pending(
+                reason,
+            )
+            | crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead::Unavailable(
                 reason,
             ) = self.semantic_model_overlay_read()
         {
@@ -5341,9 +6710,37 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     fn dependency_discovery_evidence(
         &self,
         language: crate::analyzer::Language,
+    ) -> Option<crate::analyzer::semantic_model::DependencyBoundaryEvidence> {
+        use crate::analyzer::read_ledger::{
+            FactSubject, LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily,
+        };
+        let sampled = peek_dependency_discovery_evidence(self, language);
+        let key = ReadKey::lookup(
+            LookupKind::WorkspaceFact,
+            LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::DependencyDiscoveryEvidence,
+                language,
+                subject: FactSubject::Whole,
+            },
+            crate::analyzer::semantic_model::dependency_boundary_digest(sampled.as_deref()),
+        );
+        // Selection evidence reaches the enclosing evaluation even when no
+        // unit ledger is attached, as `record_workspace_authority_read` does.
+        crate::analyzer::read_ledger::record_evaluation_selection_read(&key);
+        if crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached()) {
+            self.record_read(key);
+        }
+        sampled.map(crate::analyzer::semantic_model::DependencyBoundaryEvidence::new)
+    }
+
+    /// For lifecycle, identity sampling and host reporting only. This is not proof evidence.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    fn peek_dependency_discovery_evidence(
+        &self,
+        language: crate::analyzer::Language,
     ) -> Option<Arc<crate::analyzer::semantic_model::DependencyDiscoveryEvidence>> {
-        self.snapshot_caches()
-            .and_then(|caches| caches.dependency_discovery_evidence(language))
+        peek_dependency_discovery_evidence(self, language)
     }
 
     /// Explicit passive census; unsupported implementations report unknown.
@@ -5369,6 +6766,36 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         &self,
     ) -> &Arc<crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership> {
         crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership::unavailable()
+    }
+
+    /// The listing omissions this analyzer can observe, with the listing's
+    /// supplied paths when it has a whole listing.
+    ///
+    /// The generation's own immutable listing wins because it is the listing
+    /// the analysis was selected from. A project view that retains a cached
+    /// listing supplies the same rows on a point update. With neither, the
+    /// inventory is unknown: one root `Unknown` row fails closed, exactly as
+    /// `indexed_source_files` reports an unlisted inventory incomplete. Do not
+    /// call `indexed_source_files` itself: it records a membership read and
+    /// folds causes that cannot be attributed to one omitted path.
+    fn workspace_listing_omissions(&self) -> WorkspaceListingOmissions {
+        if let Ok(listing) = self.generation_membership().listing() {
+            return WorkspaceListingOmissions::new(
+                Some(Arc::clone(listing.files())),
+                Arc::clone(listing.omissions()),
+            );
+        }
+        let project = self.project();
+        if let Ok(Some(listing)) = project.cached_listing_if_available() {
+            return WorkspaceListingOmissions::new(
+                Some(Arc::clone(listing.files())),
+                Arc::clone(listing.omissions()),
+            );
+        }
+        if let Ok(Some(omissions)) = project.cached_omissions_if_available() {
+            return WorkspaceListingOmissions::new(None, omissions);
+        }
+        WorkspaceListingOmissions::unknown()
     }
 
     fn snapshot_caches(&self) -> Option<&AnalyzerSnapshotCaches> {
@@ -5460,6 +6887,8 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     fn workspace_content_identity(
         &self,
     ) -> Option<crate::analyzer::content_identity::WorkspaceContentIdentity> {
+        #[cfg(any(test, feature = "test-support"))]
+        note_workspace_content_identity_call_for_test();
         self.workspace_content_identities()
             .and_then(|identities| identities.whole_workspace())
     }
@@ -5799,6 +7228,7 @@ pub fn reset_test_hook_counter(counter: &AtomicUsize) {
 pub enum OperandProbeTestAction {
     Cancel,
     IncompleteEmpty,
+    ReceiptOnlyEmpty,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -5942,12 +7372,10 @@ pub trait AnalyzerTestHooks {
     /// cache. These counters are deliberately request-independent: they make
     /// cold/warm and shared-work tests observable without timing assumptions.
     #[doc(hidden)]
-    fn reset_java_usage_evidence_cache_stats_for_test(&self) {}
+    fn reset_usage_evidence_cache_stats_for_test(&self) {}
 
     #[doc(hidden)]
-    fn java_usage_evidence_cache_stats_for_test(
-        &self,
-    ) -> crate::analyzer::JavaUsageEvidenceCacheStats {
+    fn usage_evidence_cache_stats_for_test(&self) -> crate::analyzer::UsageEvidenceCacheStats {
         Default::default()
     }
 
@@ -5957,6 +7385,36 @@ pub trait AnalyzerTestHooks {
     #[doc(hidden)]
     fn workspace_path_scan_count_for_test(&self) -> usize {
         0
+    }
+
+    /// Cold whole-language analyzed-file listing derivations (`analyzed_live_files`
+    /// request-memo misses), for #14587: a warm request on an unchanged
+    /// workspace derives zero per language.
+    #[doc(hidden)]
+    fn reset_analyzed_listing_cold_derivation_count_for_test(&self) {}
+
+    #[doc(hidden)]
+    fn analyzed_listing_cold_derivation_count_for_test(&self) -> usize {
+        0
+    }
+
+    /// Force this analyzer's workspace inventory to report unaccounted.
+    ///
+    /// A test that needs a source the selected inventory cannot account for
+    /// cannot race that state into existence reliably; the obligation under
+    /// test is what the analyzer does when it happens. The default is a no-op;
+    /// tests must assert the authoritative inventory verdict changed.
+    #[doc(hidden)]
+    fn mark_workspace_inventory_unaccounted_for_test(&self) {}
+
+    /// Override the named language's claim receipt for fail-closed tests. The
+    /// default is a no-op; tests must assert the authoritative receipt changed.
+    #[doc(hidden)]
+    fn override_claim_receipt_for_test(
+        &self,
+        _language: crate::analyzer::Language,
+        _receipt: Option<bool>,
+    ) {
     }
 
     /// SHA-1 blob hashes the analyzer ran to key facts by a file's exact
@@ -6077,6 +7535,10 @@ struct AnalyzerRequestState {
 }
 
 impl carried_context::RequestCompletion for AnalyzerRequestState {
+    fn record_carried_budget_refusal(&self) {
+        replay_captured_query_incomplete(QueryReadIncomplete::BudgetRefusal);
+    }
+
     fn store_failed(&self) -> bool {
         self.context
             .as_ref()
@@ -6109,27 +7571,52 @@ impl brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal for Attrib
 }
 
 impl carried_context::ExecutionAttribution for AttributionFrame {
-    #[track_caller]
-    fn mark_execution_dependent(&self) {
-        carried_context::join_evaluation_verdict(
-            brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-                brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
-            ),
-        );
+    fn join_capture_verdict(
+        &self,
+        verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+    ) {
         if let Self::Ledgers(ledgers) = self {
             for (ledger, _) in ledgers {
-                ledger.mark_execution_dependent();
+                ledger.join_carried_verdict_raw(verdict);
             }
         }
     }
 
+    fn join_ledger_verdict(
+        &self,
+        verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+    ) {
+        if let Self::Ledgers(ledgers) = self {
+            for (ledger, _) in ledgers {
+                ledger.join_verdict_raw(verdict);
+            }
+        }
+    }
+
+    fn has_capture_verdict_sink(&self) -> bool {
+        matches!(self, Self::Ledgers(ledgers) if !ledgers.is_empty())
+    }
+
     #[track_caller]
-    fn mark_budget_refusal(&self) {
+    fn mark_execution_dependent(&self) -> bool {
+        if let Self::Ledgers(ledgers) = self {
+            for (ledger, _) in ledgers {
+                ledger.mark_execution_dependent();
+            }
+            return !ledgers.is_empty();
+        }
+        false
+    }
+
+    #[track_caller]
+    fn mark_budget_refusal(&self) -> bool {
         if let Self::Ledgers(ledgers) = self {
             for (ledger, _) in ledgers {
                 ledger.mark_budget_dependent();
             }
+            return !ledgers.is_empty();
         }
+        false
     }
 }
 
@@ -6166,6 +7653,22 @@ impl ReadAttribution {
             frame,
             request_state: carried_context::request_state::<AnalyzerRequestState>(),
             request_listings: carried_context::RequestListingsHandle::current(),
+        }
+    }
+
+    /// Attribute build-phase work that must not record into any caller's
+    /// ledger.
+    ///
+    /// Semantic IR ensure runs while a request waits, often inside a policy
+    /// evaluation's ledger scope. Its listing and syntax reads are inputs of
+    /// the build, not of that request, so they are recorded nowhere: an empty
+    /// ledger frame shadows every enclosing ledger and suppresses the
+    /// broadcast fallback, and no request state or listing holder is carried.
+    pub(crate) fn for_build_phase() -> Self {
+        Self {
+            frame: AttributionFrame::Ledgers(Vec::new()),
+            request_state: None,
+            request_listings: carried_context::RequestListingsHandle::default(),
         }
     }
 
@@ -6214,8 +7717,38 @@ fn current_query_context() -> Option<Arc<AnalyzerQueryContext>> {
     carried_context::request_state::<AnalyzerRequestState>().and_then(|state| state.context.clone())
 }
 
+/// The current read frame. None means no attribution scope, so recorders may
+/// consult attached analyzer ledgers. An explicitly empty frame (`push(None)`
+/// or transported absence) routes exactly like an empty ledger frame: like
+/// core's `refuse_read_reuse`, it must not fall through to an enclosing or
+/// concurrent request's ledgers attached to the analyzer (#17774).
 fn with_attribution_frame<R>(f: impl FnOnce(Option<&AttributionFrame>) -> R) -> R {
-    carried_context::with_top::<AttributionFrame, _>(|slot| f(slot.flatten()))
+    static EMPTY: AttributionFrame = AttributionFrame::Ledgers(Vec::new());
+    carried_context::with_top::<AttributionFrame, _>(|slot| {
+        f(slot.map(|frame| frame.unwrap_or(&EMPTY)))
+    })
+}
+
+pub(crate) fn attribution_capture_identities() -> Option<Vec<u64>> {
+    with_attribution_frame(|frame| match frame {
+        Some(AttributionFrame::Ledgers(ledgers)) if !ledgers.is_empty() => Some(
+            ledgers
+                .iter()
+                .map(|(ledger, _)| ledger.capture_identity().0)
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+pub(crate) fn attribution_capture_identities_match(previous: &[u64]) -> bool {
+    with_attribution_frame(|frame| match frame {
+        Some(AttributionFrame::Ledgers(ledgers)) if !ledgers.is_empty() => ledgers
+            .iter()
+            .map(|(ledger, _)| ledger.capture_identity().0)
+            .eq(previous.iter().copied()),
+        _ => false,
+    })
 }
 
 fn query_attribution(context: &Arc<AnalyzerQueryContext>) -> ReadAttributionGuard {
@@ -6239,6 +7772,8 @@ fn query_attribution(context: &Arc<AnalyzerQueryContext>) -> ReadAttributionGuar
         })
         .map(|state| Arc::clone(&state.path_modules))
         .unwrap_or_default();
+    // A scoped frame's verdict destinations are exactly its read destinations.
+    // Metadata scopes inherit that frame; empty and transported frames mask it.
     ReadAttributionGuard {
         _guard: frame
             .map(|frame| carried_context::push_with_execution_attribution(Arc::new(frame))),
@@ -6303,6 +7838,54 @@ pub(crate) fn current_thread_read_ledger() -> Option<Arc<crate::analyzer::ReadLe
     })
 }
 
+/// Sample retained host evidence without attributing a read.
+pub(crate) fn peek_dependency_discovery_evidence<A: IAnalyzer + ?Sized>(
+    analyzer: &A,
+    language: crate::analyzer::Language,
+) -> Option<Arc<crate::analyzer::semantic_model::DependencyDiscoveryEvidence>> {
+    analyzer
+        .snapshot_caches()
+        .and_then(|caches| caches.dependency_discovery_evidence(language))
+}
+
+/// Build a discovery dependency for unit ledgers without recording a read.
+fn unit_dependency_discovery_read(
+    analyzer: &dyn IAnalyzer,
+    language: crate::analyzer::Language,
+) -> (
+    crate::analyzer::ReadKey,
+    crate::analyzer::semantic::ids::StableDigest,
+) {
+    use crate::analyzer::read_ledger::{
+        FactSubject, LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily,
+    };
+    let sampled = peek_dependency_discovery_evidence(analyzer, language);
+    let digest = crate::analyzer::semantic_model::dependency_boundary_digest(sampled.as_deref());
+    let key = ReadKey::lookup(
+        LookupKind::WorkspaceFact,
+        LookupQuestion::WorkspaceFact {
+            family: WorkspaceFactFamily::UnitDependencyDiscoveryEvidence,
+            language,
+            subject: FactSubject::Whole,
+        },
+        digest,
+    );
+    (key, digest)
+}
+
+/// Record discovery as a unit dependency without adding evaluation selection.
+#[doc(hidden)]
+pub fn record_unit_dependency_discovery_read(
+    analyzer: &dyn IAnalyzer,
+    language: crate::analyzer::Language,
+) -> crate::analyzer::semantic::ids::StableDigest {
+    let (key, digest) = unit_dependency_discovery_read(analyzer, language);
+    if read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+        analyzer.record_read(key);
+    }
+    digest
+}
+
 /// Whether a read has consumers. A ledger frame owns its attribution even
 /// when its ledgers were registered on a different analyzer; only broadcast
 /// needs the destination analyzer's attached-ledger count.
@@ -6354,28 +7937,34 @@ pub struct IncompatibleSelectedModelSnapshot;
 
 impl<'a> AnalyzerQueryScope<'a> {
     fn with_context(analyzer: &'a dyn IAnalyzer, mut context: AnalyzerQueryContext) -> Self {
+        if context.generation_snapshot.is_none()
+            && let Some(token) = analyzer.generation_snapshot().cloned()
+        {
+            context.generation_snapshot = Some(Some(token));
+            context.resident_generation_required = Some(true);
+        }
+        if context.semantic_model_input.is_none() {
+            context.semantic_model_input = Some(
+                crate::analyzer::semantic_model::SemanticModelInput::capture_for_scope(analyzer),
+            );
+        }
         if context.host_activation_override.is_none() {
             let host = context
-                .active_semantic_model_snapshot_override
+                .semantic_model_input
                 .as_ref()
-                .and_then(|(_, snapshot)| snapshot.as_ref())
+                .and_then(|input| input.snapshot())
                 .map(|snapshot| Arc::clone(snapshot.active_models().host_activation()))
                 .or_else(|| analyzer.host_activation_context());
             context.host_activation_override = Some((std::thread::current().id(), host));
-        }
-        if context.semantic_models_selected.is_none()
-            && (context.semantic_model_overlay_override.is_some()
-                || context.active_semantic_model_snapshot_override.is_some())
-        {
-            context.semantic_models_selected = Some(!matches!(
-                effective_semantic_model_overlay(analyzer),
-                crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead::NotSelected
-            ));
         }
         let request_state = path_module_request_state();
         let owns_outer_request = context.enclosing.is_none();
         let context = Arc::new(context);
         let attribution = Some(query_attribution(&context));
+        debug_assert!(
+            !current_resident_generation_required() || current_generation_snapshot().is_some(),
+            "resident query scope requires a generation token"
+        );
         analyzer.begin_query(&context);
         Self {
             analyzer,
@@ -6388,16 +7977,32 @@ impl<'a> AnalyzerQueryScope<'a> {
 
     /// Start a policy run in its existing selected-model scope with a fresh request.
     #[doc(hidden)]
-    pub fn with_new_outer_request_and_active_semantic_model_snapshot(
+    pub fn with_new_outer_request_and_semantic_model_activation_read(
         analyzer: &'a dyn IAnalyzer,
-        snapshot: Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
+        read: crate::analyzer::semantic_model::SemanticModelActivationRead,
     ) -> Self {
-        let context = AnalyzerQueryContext::with_active_semantic_model_snapshot(snapshot);
         let mut scope = Self::with_context(
             analyzer,
             AnalyzerQueryContext {
                 outer_request: OuterRequest::new(),
-                ..context
+                ..AnalyzerQueryContext::with_model_input(
+                    crate::analyzer::semantic_model::SemanticModelInput::Activation(read),
+                )
+            },
+        );
+        scope.owns_outer_request = true;
+        scope
+    }
+
+    pub fn with_new_outer_request_and_semantic_model_input(
+        analyzer: &'a dyn IAnalyzer,
+        input: crate::analyzer::semantic_model::SemanticModelInput,
+    ) -> Self {
+        let mut scope = Self::with_context(
+            analyzer,
+            AnalyzerQueryContext {
+                outer_request: OuterRequest::new(),
+                ..AnalyzerQueryContext::with_model_input(input)
             },
         );
         scope.owns_outer_request = true;
@@ -6411,6 +8016,30 @@ impl<'a> AnalyzerQueryScope<'a> {
             analyzer,
             AnalyzerQueryContext {
                 outer_request: request,
+                ..Default::default()
+            },
+        );
+        scope.owns_outer_request = false;
+        scope
+    }
+
+    /// Attach a worker to its run's request and deadline at once.
+    ///
+    /// A worker that must answer one operation's cancellation cannot wait to
+    /// discover the token from an enclosing scope: it may be the outermost
+    /// scope on its thread. `None` keeps the enclosing request's token, which
+    /// is what a caller that only forwards a request handle needs.
+    #[doc(hidden)]
+    pub fn with_outer_request_and_cancellation(
+        analyzer: &'a dyn IAnalyzer,
+        request: Arc<OuterRequest>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Self {
+        let mut scope = Self::with_context(
+            analyzer,
+            AnalyzerQueryContext {
+                outer_request: request,
+                cancellation: cancellation.cloned(),
                 ..Default::default()
             },
         );
@@ -6462,7 +8091,7 @@ impl<'a> AnalyzerQueryScope<'a> {
                     assert_ne!(id, 0, "request cache domain identity exhausted");
                     Arc::new(RequestCacheDomain {
                         id,
-                        registries: Mutex::new(Vec::new()),
+                        registries: Mutex::new(DomainRegistries::default()),
                     })
                 })
                 .clone(),
@@ -6474,10 +8103,31 @@ impl<'a> AnalyzerQueryScope<'a> {
         Self::with_context(analyzer, AnalyzerQueryContext::default())
     }
 
-    /// Start an independently reported row with fresh completion. Failures still
-    /// propagate to enclosing scopes and ledgers, refusing whole-request reuse.
+    /// Open an unpinned query scope whose `semantic_model_input` stays `None`
+    /// (matching read-capture scopes opened without an enclosing scope), for
+    /// tests exercising live mid-query publication handling (#15503).
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
-    pub fn independent_answer(
+    pub fn new_unpinned_for_test(analyzer: &'a dyn IAnalyzer) -> Self {
+        let context = Arc::new(AnalyzerQueryContext::default());
+        let attribution = Some(query_attribution(&context));
+        let request_state = path_module_request_state();
+        analyzer.begin_query(&context);
+        Self {
+            analyzer,
+            context,
+            attribution,
+            _request_state: request_state,
+            owns_outer_request: true,
+        }
+    }
+
+    /// [`Self::with_cancellation`] when the caller has a deadline, otherwise
+    /// [`Self::new`]. Like every scope, it reads its own completion separately
+    /// from the parent's, while each reason it records still reaches enclosing
+    /// scopes and ledgers.
+    #[doc(hidden)]
+    pub fn with_optional_cancellation(
         analyzer: &'a dyn IAnalyzer,
         cancellation: Option<&CancellationToken>,
     ) -> Self {
@@ -6485,7 +8135,6 @@ impl<'a> AnalyzerQueryScope<'a> {
             analyzer,
             AnalyzerQueryContext {
                 cancellation: cancellation.cloned(),
-                completion_boundary: Some(QueryCompletionBoundary::IndependentAnswer),
                 ..Default::default()
             },
         )
@@ -6499,6 +8148,25 @@ impl<'a> AnalyzerQueryScope<'a> {
             analyzer,
             AnalyzerQueryContext {
                 completion: Mutex::new(QueryCompletion::capturing()),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// [`Self::capturing_read_incompleteness`] for an operation whose deadline
+    /// is already known. A cache admission read that runs under this scope
+    /// reports [`QueryReadIncomplete::Cancelled`] rather than a foreign
+    /// request's failure, and the store reads below it stop at the same token.
+    #[doc(hidden)]
+    pub fn capturing_read_incompleteness_with_cancellation(
+        analyzer: &'a dyn IAnalyzer,
+        cancellation: &CancellationToken,
+    ) -> Self {
+        Self::with_context(
+            analyzer,
+            AnalyzerQueryContext {
+                completion: Mutex::new(QueryCompletion::capturing()),
+                cancellation: Some(cancellation.clone()),
                 ..Default::default()
             },
         )
@@ -6591,6 +8259,36 @@ impl<'a> AnalyzerQueryScope<'a> {
             .collect()
     }
 
+    /// Number of distinct captured causes, without cloning or sorting them.
+    #[doc(hidden)]
+    pub fn captured_read_incompleteness_count(&self) -> usize {
+        self.context
+            .lock_completion()
+            .captured
+            .as_ref()
+            .expect("only a capturing scope can inspect read incompleteness")
+            .items
+            .len()
+    }
+
+    /// Inspect captured causes without cloning or sorting their presentation.
+    /// The callback may stop on a budget or cancellation boundary.
+    #[doc(hidden)]
+    pub fn try_visit_captured_causes<E>(
+        &self,
+        mut visit: impl FnMut(&CapturedCause) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let completion = self.context.lock_completion();
+        let captured = completion
+            .captured
+            .as_ref()
+            .expect("only a capturing scope can inspect read incompleteness");
+        for cause in &captured.items {
+            visit(cause)?;
+        }
+        Ok(())
+    }
+
     /// The captured causes in canonical presentation order, sharing each
     /// cause's interned keys with every receipt and replay that holds it.
     #[doc(hidden)]
@@ -6658,42 +8356,22 @@ impl<'a> AnalyzerQueryScope<'a> {
     /// Open a resolver boundary against one exact semantic-model overlay.
     /// Passing `None` freezes the absence instead of falling through to a
     /// publication that may appear later in the request.
-    pub fn with_semantic_model_overlay(
+    pub fn with_semantic_model_input(
         analyzer: &'a dyn IAnalyzer,
-        semantic_model_overlay: Option<Arc<crate::analyzer::semantic_model::SemanticModelOverlay>>,
+        input: crate::analyzer::semantic_model::SemanticModelInput,
+    ) -> Self {
+        Self::with_context(analyzer, AnalyzerQueryContext::with_model_input(input))
+    }
+
+    pub fn with_semantic_model_activation_read(
+        analyzer: &'a dyn IAnalyzer,
+        read: crate::analyzer::semantic_model::SemanticModelActivationRead,
     ) -> Self {
         Self::with_context(
             analyzer,
-            AnalyzerQueryContext::with_semantic_model_overlay(semantic_model_overlay),
-        )
-    }
-
-    /// Transport the complete effective overlay state into a worker scope.
-    pub(crate) fn with_frozen_semantic_model_overlay(
-        analyzer: &'a dyn IAnalyzer,
-        read: crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead,
-    ) -> Self {
-        use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
-        let (overlay, selected) = match read {
-            SemanticModelOverlayRead::Published(overlay) => (Some(overlay), true),
-            SemanticModelOverlayRead::Pending(_) => (None, true),
-            SemanticModelOverlayRead::NotSelected => (None, false),
-        };
-        let mut context = AnalyzerQueryContext::with_semantic_model_overlay(overlay);
-        context.semantic_models_selected = Some(selected);
-        Self::with_context(analyzer, context)
-    }
-
-    /// Open a request boundary against one atomic active/overlay publication.
-    /// Nested consumers can recapture this snapshot without observing a later
-    /// live publication; `None` deliberately freezes the absence.
-    pub fn with_active_semantic_model_snapshot(
-        analyzer: &'a dyn IAnalyzer,
-        snapshot: Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
-    ) -> Self {
-        Self::with_context(
-            analyzer,
-            AnalyzerQueryContext::with_active_semantic_model_snapshot(snapshot),
+            AnalyzerQueryContext::with_model_input(
+                crate::analyzer::semantic_model::SemanticModelInput::Activation(read),
+            ),
         )
     }
 
@@ -6705,42 +8383,32 @@ impl<'a> AnalyzerQueryScope<'a> {
         if analyzer.active_query_semantic_model_snapshot().is_some() {
             return Ok(None);
         }
-        let snapshot = analyzer
-            .snapshot_caches()
-            .and_then(AnalyzerSnapshotCaches::active_semantic_model_snapshot);
-        Self::with_compatible_selected_model_snapshot(analyzer, snapshot)
+        let input =
+            crate::analyzer::semantic_model::SemanticModelInput::capture_for_scope(analyzer);
+        Self::with_compatible_semantic_model_input(analyzer, input)
     }
 
-    pub fn with_compatible_selected_model_snapshot(
+    pub fn with_compatible_semantic_model_activation_read(
         analyzer: &'a dyn IAnalyzer,
-        snapshot: Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
+        read: crate::analyzer::semantic_model::SemanticModelActivationRead,
     ) -> Result<Option<Self>, IncompatibleSelectedModelSnapshot> {
-        if let Some(outer) = analyzer.active_query_semantic_model_snapshot() {
-            let compatible = match (outer.as_ref(), snapshot.as_ref()) {
-                (None, None) => true,
-                (Some(outer), Some(snapshot)) => Arc::ptr_eq(outer, snapshot),
-                _ => false,
-            };
-            return compatible
+        Self::with_compatible_semantic_model_input(
+            analyzer,
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(read),
+        )
+    }
+
+    pub fn with_compatible_semantic_model_input(
+        analyzer: &'a dyn IAnalyzer,
+        input: crate::analyzer::semantic_model::SemanticModelInput,
+    ) -> Result<Option<Self>, IncompatibleSelectedModelSnapshot> {
+        if let Some(outer) = analyzer.active_query_semantic_model_input() {
+            return outer
+                .same_input(&input)
                 .then_some(None)
                 .ok_or(IncompatibleSelectedModelSnapshot);
         }
-        if let Some(outer) = analyzer.active_query_semantic_model_overlay() {
-            let selected = snapshot
-                .as_ref()
-                .and_then(|value| value.semantic_model_overlay());
-            let compatible = match (outer.as_ref(), selected) {
-                (None, None) => true,
-                (Some(outer), Some(selected)) => Arc::ptr_eq(outer, selected),
-                _ => false,
-            };
-            if !compatible {
-                return Err(IncompatibleSelectedModelSnapshot);
-            }
-        }
-        Ok(Some(Self::with_active_semantic_model_snapshot(
-            analyzer, snapshot,
-        )))
+        Ok(Some(Self::with_semantic_model_input(analyzer, input)))
     }
 
     /// Open a request boundary that records every input it reads into
@@ -6909,15 +8577,36 @@ pub fn capture_nested_reads<T>(
     } else {
         captured.first_execution_refusal()
     });
-    enclosing.mark_execution_dependent_reads(captured.unpinned_execution_dependences());
+    // Channels only: the reasons reach the enclosing contexts when they are
+    // recorded, not here, so the dependences forward as unexplained.
+    enclosing.forward_unexplained_execution_dependences(
+        captured
+            .unpinned_execution_dependences()
+            .saturating_sub(captured.refused_dependences()),
+    );
+    enclosing.mark_refused_dependences(captured.refused_dependences());
     enclosing.record_budget_dependences(captured.budget_dependences());
     enclosing.mark_request_pinned_dependences(captured.request_pinned_dependences());
     enclosing.join_verdict(captured.explicit_verdict());
+    for verdict in captured.channels().observed_verdicts() {
+        enclosing.join_verdict(verdict);
+    }
+    if captured.channels().has_carried_budget_refusal() {
+        enclosing.join_carried_verdict_raw(
+            brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+            ),
+        );
+    }
     if captured.runtime_cache_touched() {
         enclosing.mark_runtime_cache_touched();
     }
     if captured.reuse_refused() {
-        enclosing.refuse_read_reuse();
+        if captured.has_unexplained_reuse_refusal() {
+            enclosing.refuse_read_reuse();
+        } else {
+            enclosing.refuse_read_reuse_named_not_retained();
+        }
     }
     if captured.store_failed() {
         enclosing.record_store_failure();
@@ -6993,7 +8682,7 @@ pub(super) fn capture_memo_partition_with_registration<T, G>(
     context.completion = Mutex::new(QueryCompletion::capturing());
     context.completion_boundary = Some(QueryCompletionBoundary::AdvisoryRead);
     let context = Arc::new(context);
-    let result = capture_registered_reads(Arc::clone(&context), register, query);
+    let result = capture_registered_reads_deferred(Arc::clone(&context), register, query);
     let completion = captured_context_completion(&context);
     completion.replay();
     (result, captured)
@@ -7022,6 +8711,27 @@ pub(super) fn capture_memo_partition<T>(
 }
 
 fn capture_registered_reads<T, G>(
+    context: Arc<AnalyzerQueryContext>,
+    register: impl FnOnce(Arc<AnalyzerQueryContext>) -> G,
+    query: impl FnOnce() -> T,
+) -> T {
+    let reads = Arc::clone(context.read_ledger().expect("fresh capture ledger"));
+    let result = capture_registered_reads_then(context, register, query, std::convert::identity);
+    if !carried_context::capture_verdict_is_masked() {
+        let channels = reads.channels();
+        carried_context::join_ledger_evaluation_verdict(channels.explicit_verdict);
+        for verdict in channels.observed_verdicts() {
+            carried_context::join_ledger_evaluation_verdict(verdict);
+        }
+        if channels.has_carried_budget_refusal() {
+            let contexts: Vec<_> = current_query_contexts().collect();
+            for_each_unshadowed_active_ledger(&contexts, |ledger| ledger.record_carried_budget(1));
+        }
+    }
+    result
+}
+
+fn capture_registered_reads_deferred<T, G>(
     context: Arc<AnalyzerQueryContext>,
     register: impl FnOnce(Arc<AnalyzerQueryContext>) -> G,
     query: impl FnOnce() -> T,
@@ -7090,9 +8800,40 @@ pub(crate) fn capture_current_query_reads<T>(
     (result, reads, completion)
 }
 
+/// Proof that a receipt's incomplete reasons were replayed into the current
+/// query by the caller, in the same operation that replays its channels. Only
+/// the receipt's two replays ([`QueryReadReceipt::replay`] and
+/// [`QueryReadReceipt::replay_with_lookup_provenance`]) make one, and the
+/// replay functions that take one are private to this module, so an
+/// `Explained` execution dependence cannot travel without the reasons that
+/// explain it (#13024). Every other replay or forward moves channels only and
+/// marks its dependences bare.
+struct CompletionDelivered(());
+
+impl CompletionDelivered {
+    fn after(replay_completion: impl FnOnce()) -> Self {
+        replay_completion();
+        Self(())
+    }
+}
+
 /// Replay all dependencies of a completed query into its current caller.
+/// Channels only: its execution dependences replay as `Unexplained`.
 #[doc(hidden)]
 pub fn replay_query_reads(analyzer: &dyn IAnalyzer, reads: &crate::analyzer::ReadLedger) {
+    replay_query_reads_with(analyzer, reads, |count| {
+        analyzer.record_attributed_dependences(
+            crate::analyzer::ReadLedger::forward_unexplained_execution_dependences,
+            count,
+        )
+    });
+}
+
+fn replay_query_reads_with(
+    analyzer: &dyn IAnalyzer,
+    reads: &crate::analyzer::ReadLedger,
+    execution_dependent: impl FnMut(usize),
+) {
     let _refusal = brokk_bifrost_core::profiling::read_refusal_scope(reads.first_refusal());
     let _execution_refusal = brokk_bifrost_core::profiling::read_execution_refusal_scope(
         reads.first_execution_refusal(),
@@ -7101,10 +8842,34 @@ pub fn replay_query_reads(analyzer: &dyn IAnalyzer, reads: &crate::analyzer::Rea
         analyzer.mark_runtime_cache_touched();
     }
     analyzer.record_read_capture(reads);
-    replay_query_read_receipt(analyzer, [], reads.channels());
+    replay_query_read_receipt_with(analyzer, [], reads.channels(), execution_dependent);
+}
+
+/// The execution-dependence replay of a receipt whose reasons the caller has
+/// just delivered: `Explained` marks stay explained on the ledgers whose
+/// completion the reasons reached ([`forward_explained_where_reasons_reached`]),
+/// anything else is bare.
+fn delivered_execution_replay<'a>(
+    analyzer: &'a dyn IAnalyzer,
+    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+    _delivered: &CompletionDelivered,
+) -> impl FnMut(usize) + 'a {
+    let explained = channels.execution_provenance
+        == brokk_bifrost_core::analyzer::memo_attribution::ExecutionDependenceProvenance::Explained;
+    move |count| {
+        if explained {
+            analyzer.record_attributed_dependences(forward_explained_where_reasons_reached, count);
+        } else {
+            analyzer.record_attributed_dependences(
+                crate::analyzer::ReadLedger::forward_unexplained_execution_dependences,
+                count,
+            );
+        }
+    }
 }
 
 /// Replay an immutable memo receipt without reinserting its keys per consumer.
+/// Channels only: its execution dependences replay as `Unexplained`.
 #[doc(hidden)]
 pub fn replay_shared_query_read_receipt(
     analyzer: &dyn IAnalyzer,
@@ -7112,6 +8877,21 @@ pub fn replay_shared_query_read_receipt(
     channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
 ) {
     analyzer.record_read_receipt(keys);
+    replay_query_read_receipt(analyzer, [], channels);
+}
+
+/// Replay detached named reads and their channels.
+#[doc(hidden)]
+pub fn replay_shared_query_read_snapshot(
+    analyzer: &dyn IAnalyzer,
+    receipt: &Arc<
+        dyn brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads<
+                crate::analyzer::ReadKey,
+            >,
+    >,
+    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+) {
+    analyzer.record_read_snapshot(receipt);
     replay_query_read_receipt(analyzer, [], channels);
 }
 
@@ -7136,24 +8916,72 @@ pub fn replay_query_read_keys(
     );
 }
 
-/// Replay all three dependency channels from an owned receipt.
+/// Replay all three dependency channels from an owned receipt. Channels only:
+/// its execution dependences replay as `Unexplained`.
 pub fn replay_query_read_receipt(
     analyzer: &dyn IAnalyzer,
     keys: impl IntoIterator<Item = crate::analyzer::ReadKey>,
     channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+) {
+    replay_query_read_receipt_with(analyzer, keys, channels, |count| {
+        analyzer.record_attributed_dependences(
+            crate::analyzer::ReadLedger::forward_unexplained_execution_dependences,
+            count,
+        )
+    });
+}
+
+fn replay_query_read_receipt_with(
+    analyzer: &dyn IAnalyzer,
+    keys: impl IntoIterator<Item = crate::analyzer::ReadKey>,
+    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+    execution_dependent: impl FnMut(usize),
 ) {
     replay_read_channels(
         keys,
         channels,
         |key| analyzer.record_read(key),
         |count| analyzer.record_unattributed_reads(count),
-        |count| analyzer.mark_execution_dependent_reads(count),
+        execution_dependent,
         |record, count| analyzer.record_attributed_dependences(record, count),
-        |verdict| analyzer.join_reuse_verdict(verdict),
-        || analyzer.refuse_read_reuse(),
+        |verdict| analyzer.replay_reuse_verdict(verdict),
+        || {
+            let verdict =
+                brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+                );
+            carried_context::join_evaluation_verdict(verdict);
+            analyzer.record_attributed_dependences(
+                crate::analyzer::ReadLedger::record_carried_budget,
+                1,
+            );
+        },
+        |named_not_retained_only| {
+            if named_not_retained_only {
+                record_named_not_retained_derivation_refusal(analyzer);
+            } else {
+                analyzer.refuse_read_reuse();
+            }
+        },
         || record_store_failure(analyzer),
         |count| record_persistence_refusals(analyzer, count),
     );
+}
+
+/// Record a reuse refusal originating strictly from a verifiable not-retained
+/// derivation kind whose exact lookup key was recorded.
+pub(crate) fn record_named_not_retained_derivation_refusal(analyzer: &dyn IAnalyzer) {
+    if !read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+        return;
+    }
+    let contexts = if has_read_attribution_ledgers() {
+        Vec::new()
+    } else {
+        analyzer.read_ledger_contexts()
+    };
+    for_each_unshadowed_active_ledger(&contexts, |ledger| {
+        ledger.refuse_read_reuse_named_not_retained()
+    });
 }
 
 /// Record a store failure on every unshadowed consumer of this read, with the
@@ -7194,7 +9022,8 @@ pub(super) fn replay_read_channels(
     mut execution_dependent: impl FnMut(usize),
     mut attributed: impl FnMut(AttributeDependences, usize),
     mut join_verdict: impl FnMut(brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict),
-    mut refuse: impl FnMut(),
+    mut join_carried_budget: impl FnMut(),
+    mut refuse: impl FnMut(bool),
     mut store_failure: impl FnMut(),
     mut refuse_persistence: impl FnMut(usize),
 ) {
@@ -7206,8 +9035,29 @@ pub(super) fn replay_read_channels(
     }
     // Request-pinned dependences are marked with their own cause, so the
     // carried evaluation verdict does not degrade them to `Other`.
+    // The caller decides how the dependences are marked: only a caller that
+    // delivered the receipt's reasons may keep them explained (#13024).
+    let counts_verdict = brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::from_counts(
+        channels.execution_dependences,
+        channels.budget_dependences,
+        channels.request_pinned_dependences,
+        channels.refused_dependences,
+    );
+    if let Some(evaluation) = carried_context::current_evaluation() {
+        evaluation.join(counts_verdict);
+    }
     if channels.unpinned_execution_dependences() > 0 {
-        execution_dependent(channels.unpinned_execution_dependences());
+        execution_dependent(
+            channels
+                .unpinned_execution_dependences()
+                .saturating_sub(channels.refused_dependences),
+        );
+    }
+    if channels.refused_dependences > 0 {
+        attributed(
+            crate::analyzer::ReadLedger::mark_refused_dependences,
+            channels.refused_dependences,
+        );
     }
     if channels.budget_dependences > 0 {
         attributed(
@@ -7222,10 +9072,18 @@ pub(super) fn replay_read_channels(
         );
     }
     if !channels.explicit_verdict.is_content() {
+        carried_context::join_evaluation_verdict_only(channels.explicit_verdict);
         join_verdict(channels.explicit_verdict);
     }
+    for verdict in channels.observed_verdicts() {
+        carried_context::join_evaluation_verdict_only(verdict);
+        join_verdict(verdict);
+    }
+    if channels.has_carried_budget_refusal() {
+        join_carried_budget();
+    }
     if channels.reuse_refused {
-        refuse();
+        refuse(channels.named_not_retained_reuse_only);
     }
     if channels.store_failed {
         store_failure();
@@ -7257,7 +9115,7 @@ pub fn capture_query_reads<T>(
     let enclosing = analyzer.current_thread_read_ledger();
     let (result, captured) = capture_with_read_ledger_scope(analyzer, enclosing.as_ref(), query);
     if let Some(enclosing) = enclosing {
-        forward_captured_query_reads(&enclosing, &captured);
+        forward_live_captured_query_reads(&enclosing, &captured);
     }
     (result, captured)
 }
@@ -7274,7 +9132,7 @@ pub fn capture_query_reads_judged<T>(
         capture_with_read_ledger_scope(analyzer, enclosing.as_ref(), query);
     captured.join_verdict(verdict);
     if let Some(enclosing) = enclosing {
-        forward_captured_query_reads(&enclosing, &captured);
+        forward_live_captured_query_reads(&enclosing, &captured);
     }
     (result, captured)
 }
@@ -7301,6 +9159,34 @@ pub fn join_execution_dependence(analyzer: &(impl IAnalyzer + ?Sized)) {
     analyzer.join_reuse_verdict(verdict);
 }
 
+/// Join a resolution session's verdict into the current captures, where its
+/// ambient marks went: its stops, refused limits and observed cancellations.
+/// Call it from the scope that created the session, after the session's last
+/// use, so every mark the verdict holds reached these same captures.
+pub fn join_session_verdict(
+    analyzer: &(impl IAnalyzer + ?Sized),
+    session: &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
+) {
+    use brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict;
+    let verdict = session.reuse_verdict();
+    if !verdict.is_content() {
+        analyzer.join_reuse_verdict(verdict);
+    }
+}
+
+/// Run `build` and join the verdict of the semantic-ledger refusals it
+/// recorded into the current captures, where their ambient marks went. For a
+/// computation inside a capture that charges a semantic ledger and returns a
+/// result that cannot carry a verdict.
+pub fn join_semantic_refusals<T>(
+    analyzer: &(impl IAnalyzer + ?Sized),
+    build: impl FnOnce() -> T,
+) -> T {
+    let (judged, _) = crate::analyzer::semantic::judge_semantic_refusals(build);
+    analyzer.join_reuse_verdict(judged.reuse);
+    judged.value
+}
+
 /// Capture one partition of a larger query without forwarding it into the
 /// immediate enclosing capture. The caller must replay the returned receipt
 /// into the whole-query ledger after its shared capture has closed.
@@ -7310,7 +9196,13 @@ pub fn capture_query_reads_deferred<T>(
     query: impl FnOnce() -> T,
 ) -> (T, Arc<crate::analyzer::read_ledger::ReadLedger>) {
     let enclosing = analyzer.current_thread_read_ledger();
-    capture_with_read_ledger_scope(analyzer, enclosing.as_ref(), query)
+    let (captured, context) = new_registered_read_capture(enclosing.as_ref());
+    let result = capture_registered_reads_deferred(
+        context,
+        |registered| register_captured_scope(analyzer, registered),
+        query,
+    );
+    (result, captured)
 }
 
 /// Provisional evidence of one isolated receipt or input probe.
@@ -7379,14 +9271,19 @@ pub(crate) fn capture_quiet_read_verification<T>(
     analyzer: &dyn IAnalyzer,
     work: impl FnOnce() -> T,
 ) -> (T, LocalVerificationEvidence) {
+    let listings = carried_context::quiet_verification_listings();
     let evaluation = Arc::new(carried_context::EvaluationExecution::default());
     let _evaluation = evaluation.install();
     // Registration itself can report stored update or inventory failures directly
     // to the active policy owner, before the probe's callback runs.
     let completion_owner = Arc::new(PolicyCompletionOwner::default());
-    let _completion_owner = completion_owner.install();
+    let _completion_owner = completion_owner.install_quiet_verification();
     let reads = Arc::new(crate::analyzer::ReadLedger::new());
     let mut context = AnalyzerQueryContext::with_read_ledger(Arc::clone(&reads));
+    if context.enclosing.is_none() {
+        // Maintenance lends its listing only via the explicit opt-in below.
+        context.outer_request = OuterRequest::new();
+    }
     context.quiet_verification = true;
     context.completion = Mutex::new(QueryCompletion::capturing());
     context.completion_boundary = Some(QueryCompletionBoundary::AdvisoryRead);
@@ -7400,7 +9297,14 @@ pub(crate) fn capture_quiet_read_verification<T>(
     let (result, cancelled) = capture_registered_reads_then(
         Arc::clone(&context),
         |registered| register_captured_scope(analyzer, registered),
-        work,
+        || {
+            // Update maintenance can explicitly lend its owner's captured
+            // listing; the probe keeps its own state and attribution.
+            let _listings = listings
+                .is_present()
+                .then(|| carried_context::push_current_request_state_with_listings(&listings));
+            work()
+        },
         |result| {
             let cancelled = analyzer
                 .active_query_cancellation()
@@ -7433,7 +9337,11 @@ pub(crate) fn capture_quiet_read_verification<T>(
 }
 
 /// Strict admission for policy replay, memo fills and individual input probes.
-pub(crate) fn with_quiet_read_verification<T>(
+/// The bool is false if the isolated probe saw an operational failure,
+/// incompleteness, cancellation or persistence refusal. Its reads and failures
+/// are not published to the caller; callers must discard an inadmissible value.
+#[doc(hidden)]
+pub fn with_quiet_read_verification<T>(
     analyzer: &dyn IAnalyzer,
     work: impl FnOnce() -> T,
 ) -> (T, bool) {
@@ -7461,19 +9369,14 @@ fn capture_with_completion<T>(
     Arc<crate::analyzer::ReadLedger>,
     super::query_content::CapturedCompletion,
 ) {
-    let context = std::cell::OnceCell::new();
-    let (result, reads) = capture_with_read_registration(
-        enclosing,
-        |registered| {
-            *registered.lock_completion() = QueryCompletion::capturing();
-            context
-                .set(Arc::clone(&registered))
-                .expect("one completion capture");
-            register_captured_scope(analyzer, registered)
-        },
+    let (reads, context) = new_registered_read_capture(enclosing);
+    *context.lock_completion() = QueryCompletion::capturing();
+    let result = capture_registered_reads(
+        Arc::clone(&context),
+        |registered| register_captured_scope(analyzer, registered),
         work,
     );
-    let completion = captured_context_completion(context.get().expect("registered completion"));
+    let completion = captured_context_completion(&context);
     (result, reads, completion)
 }
 
@@ -7550,11 +9453,13 @@ fn forward_registered_query_completion(registered: &AnalyzerQueryContext) {
             }
         }
         if !stopped_at_advisory_read {
-            carried_context::join_evaluation_verdict(
-                brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-                    brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
-                ),
-            );
+            if let Some(evaluation) = carried_context::current_evaluation() {
+                evaluation.join(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                        brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+                    ),
+                );
+            }
             PolicyCompletionOwner::record(record);
         }
     }
@@ -7584,10 +9489,13 @@ fn forward_registered_query_completion(registered: &AnalyzerQueryContext) {
                 break;
             }
         }
-        if !stopped_at_advisory_read && !cause.reason().has_stable_replay_reason() {
-            carried_context::join_evaluation_verdict(
+        if !stopped_at_advisory_read
+            && !cause.reason().has_stable_replay_reason()
+            && let Some(evaluation) = carried_context::current_evaluation()
+        {
+            evaluation.join(
                 brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-                    brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+                    incomplete_evaluation_cause(cause.reason()),
                 ),
             );
         }
@@ -7619,7 +9527,7 @@ pub(crate) fn capture_memo_query_completion<T>(
     forward_registered_query_completion(registered);
     let completion = captured_context_completion(registered);
     if let Some(enclosing) = enclosing {
-        forward_captured_query_reads(&enclosing, &reads);
+        forward_live_captured_query_reads(&enclosing, &reads);
     }
     (result, reads, completion)
 }
@@ -7635,7 +9543,7 @@ pub(crate) fn capture_query_completion<T>(
     let enclosing = analyzer.current_thread_read_ledger();
     let (result, reads, completion) = capture_with_completion(analyzer, enclosing.as_ref(), work);
     if let Some(enclosing) = enclosing {
-        forward_captured_query_reads(&enclosing, &reads);
+        forward_live_captured_query_reads(&enclosing, &reads);
     }
     (result, reads, completion)
 }
@@ -7664,13 +9572,7 @@ struct RetainedQueryReads {
 impl Clone for RetainedQueryReads {
     fn clone(&self) -> Self {
         Self {
-            reads: brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads {
-                runtime_cache_touched: self.reads.runtime_cache_touched,
-                keys: Arc::clone(&self.reads.keys),
-                channels: self.reads.channels,
-                first_refusal: self.reads.first_refusal.clone(),
-                first_execution_refusal: self.reads.first_execution_refusal.clone(),
-            },
+            reads: self.reads.clone(),
             digest: self.digest,
         }
     }
@@ -7694,13 +9596,25 @@ impl QueryReadReceipt {
                 heap.arc(reads, |reads, heap| reads.retained_heap(heap));
             }
             QueryReceiptReads::Retained(retained) => {
-                heap.add(std::mem::size_of::<RetainedQueryReads>());
-                heap.arc(&retained.reads.keys, |keys, heap| {
-                    heap.add_entries(keys.len());
-                    for key in keys {
-                        brokk_bifrost_store_api::cache_budget::retained_read_key(heap, key);
-                    }
-                });
+                if heap.is_bounded_allocated() {
+                    heap.add_allocation(std::mem::size_of::<RetainedQueryReads>());
+                } else {
+                    heap.add(std::mem::size_of::<RetainedQueryReads>());
+                }
+                if let Some(keys) = retained.reads.replay(
+                    |keys| Some(Arc::clone(keys)),
+                    |receipt| {
+                        receipt.retained_heap(heap);
+                        None
+                    },
+                ) {
+                    heap.arc(&keys, |keys, heap| {
+                        heap.add_entries(keys.len());
+                        for key in keys {
+                            brokk_bifrost_store_api::cache_budget::retained_read_key(heap, key);
+                        }
+                    });
+                }
                 for refusal in [
                     &retained.reads.first_refusal,
                     &retained.reads.first_execution_refusal,
@@ -7725,8 +9639,8 @@ impl QueryReadReceipt {
         (
             result,
             Self {
-                reads: QueryReceiptReads::Captured(reads),
                 incomplete: completion.reasons(),
+                reads: QueryReceiptReads::Captured(reads),
                 completion,
             },
         )
@@ -7758,7 +9672,7 @@ impl QueryReadReceipt {
         context.completion_boundary = Some(QueryCompletionBoundary::AdvisoryRead);
         configure(&mut context);
         let context = Arc::new(context);
-        let result = capture_registered_reads(
+        let result = capture_registered_reads_deferred(
             Arc::clone(&context),
             |registered| register_captured_scope(analyzer, registered),
             read,
@@ -7767,8 +9681,8 @@ impl QueryReadReceipt {
         (
             result,
             Self {
-                reads: QueryReceiptReads::Captured(reads),
                 incomplete: completion.reasons(),
+                reads: QueryReceiptReads::Captured(reads),
                 completion,
             },
         )
@@ -7776,14 +9690,15 @@ impl QueryReadReceipt {
 
     /// Run an admission check in isolation. Its reads verify the memo's
     /// dependencies. The original receipt remains the authority for replay.
-    pub(crate) fn inspect<T>(analyzer: &dyn IAnalyzer, inspect: impl FnOnce() -> T) -> Option<T> {
+    #[doc(hidden)]
+    pub fn inspect<T>(analyzer: &dyn IAnalyzer, inspect: impl FnOnce() -> T) -> Option<T> {
         use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
         let _attribution = ReadAttribution::for_receipt_verification().install();
         let evaluation = Arc::new(EvaluationExecution::default());
         let _evaluation = evaluation.install();
         // Registration can report a store error directly to the policy owner.
         let completion_owner = Arc::new(PolicyCompletionOwner::default());
-        let _completion_owner = completion_owner.install();
+        let _completion_owner = completion_owner.install_quiet_verification();
         let (result, probe) = Self::capture_deferred_configured(analyzer, inspect, |context| {
             context.quiet_verification = true;
         });
@@ -7806,7 +9721,11 @@ impl QueryReadReceipt {
         else {
             unreachable!("deferred receipts are extended before any retain_root")
         };
-        forward_captured_query_reads(enclosing, captured);
+        {
+            // Combining deferred receipts must not publish to the enclosing observer.
+            let _observer = carried_context::push(None);
+            forward_captured_query_reads(enclosing, captured);
+        }
         self.completion.extend(&component.completion);
         for reason in &component.incomplete {
             if !self.incomplete.contains(reason) {
@@ -7817,10 +9736,44 @@ impl QueryReadReceipt {
             .sort_by_cached_key(QueryReadIncomplete::answer_order_key);
     }
 
-    /// Replay the captured read keys and incomplete reasons into the current query.
+    /// Replay the captured read keys and incomplete reasons into the current
+    /// query. The one replay that keeps `Explained` execution dependences:
+    /// it delivers the reasons first, in the same operation.
     pub fn replay(&self, analyzer: &dyn IAnalyzer) {
+        let delivered = CompletionDelivered::after(|| {
+            self.completion.replay_query_completion();
+        });
+        self.replay_read_keys(analyzer, &delivered);
+    }
+
+    /// Bind otherwise-unattributed structural gaps to the lookup consuming them.
+    /// Cached producers retain their original reasons; each reader supplies its
+    /// own provenance on replay, including when the producer's memo is warm.
+    pub(crate) fn replay_with_lookup_provenance(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        lookup: &QueryLookupProvenance,
+    ) {
+        let mut completion = self.completion.clone();
+        for cause in &mut completion.causes {
+            if matches!(cause.reason(), QueryReadIncomplete::StructureUnavailable(_))
+                && cause.content_owner().is_none()
+            {
+                *cause = CapturedCause::new(cause.reason().clone().attributed(lookup.clone()));
+            }
+        }
+        let delivered = CompletionDelivered::after(|| {
+            completion.replay_query_completion();
+        });
+        self.replay_read_keys(analyzer, &delivered);
+    }
+
+    fn replay_read_keys(&self, analyzer: &dyn IAnalyzer, delivered: &CompletionDelivered) {
         match &self.reads {
-            QueryReceiptReads::Captured(reads) => replay_query_reads(analyzer, reads),
+            QueryReceiptReads::Captured(reads) => {
+                let execution = delivered_execution_replay(analyzer, reads.channels(), delivered);
+                replay_query_reads_with(analyzer, reads, execution);
+            }
             QueryReceiptReads::Retained(retained) => {
                 let reads = &retained.reads;
                 let _refusal =
@@ -7832,24 +9785,51 @@ impl QueryReadReceipt {
                 if reads.runtime_cache_touched {
                     analyzer.mark_runtime_cache_touched();
                 }
-                replay_shared_query_read_receipt(analyzer, &reads.keys, reads.channels);
+                reads.replay(
+                    |keys| analyzer.record_read_receipt(keys),
+                    |receipt| analyzer.record_read_snapshot(receipt),
+                );
+                let execution = delivered_execution_replay(analyzer, reads.channels, delivered);
+                replay_query_read_receipt_with(analyzer, [], reads.channels, execution);
             }
         }
-        self.completion.replay_query_completion();
     }
 
     /// Owned storage a retained receipt keeps alive: its read set, with the
     /// canonical publication a later replay may memoize, and its reasons.
     pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes_with(|bytes| bytes, super::read_ledger::payload_table_bytes)
+    }
+
+    /// [`Self::retained_bytes`] with every separate allocation rounded to the
+    /// bytes either allocator keeps for it (`conservative_heap_bytes`), for a
+    /// weight that must not fall below the live heap. Not for the resident
+    /// census: use [`Self::retained_bytes`] there.
+    #[doc(hidden)]
+    pub fn conservative_retained_bytes(&self) -> usize {
+        self.retained_bytes_with(
+            brokk_bifrost_core::allocation_size::conservative_heap_bytes,
+            brokk_bifrost_core::allocation_size::hash_table_heap_bytes,
+        )
+    }
+
+    /// `round` maps each separate allocation's requested size to the bytes
+    /// charged for it, and `table` does the same for a hash table.
+    fn retained_bytes_with(
+        &self,
+        round: fn(usize) -> usize,
+        table: fn(usize, usize) -> usize,
+    ) -> usize {
+        use brokk_bifrost_store_api::cache_budget::RetainedHeap;
         let reads_bytes = match &self.reads {
-            QueryReceiptReads::Captured(reads) => reads.retained_snapshot_bytes(),
+            QueryReceiptReads::Captured(reads) => reads.retained_snapshot_bytes_with(round, table),
             QueryReceiptReads::Retained(_) => {
-                let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
+                let mut heap = RetainedHeap::with_allocation_estimator(round);
                 self.retained_heap(&mut heap);
                 return std::mem::size_of::<Self>().saturating_add(heap.bytes());
             }
         };
-        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
+        let mut heap = RetainedHeap::with_allocation_estimator(round);
         self.completion.retained_heap(&mut heap);
         heap.vec(&self.incomplete);
         for reason in &self.incomplete {
@@ -7858,13 +9838,28 @@ impl QueryReadReceipt {
         std::mem::size_of::<Self>() + reads_bytes + heap.total()
     }
 
+    /// Whether this receipt's read channels permit replay within the same
+    /// request or operation: no unattributed reads, no unpinned execution
+    /// dependence or store failure (`!bound_to_execution()`), and an explicit
+    /// verdict that holds for the request (`explicit_verdict.holds_for_request()`).
+    ///
+    /// A product reuse refusal (`reuse_refused`), persistence refusal, or
+    /// request-pinned input says only that a later request cannot verify the
+    /// inputs; the current request may still reuse the entry because every hit
+    /// replays those channels into the caller's read ledger.
+    pub fn reads_allow_request_replay(&self) -> bool {
+        let channels = self.channels();
+        channels.unattributed_reads == 0
+            && !self
+                .incomplete
+                .contains(&QueryReadIncomplete::BudgetRefusal)
+            && !channels.bound_to_execution()
+            && channels.explicit_verdict.holds_for_request()
+    }
+
     /// Whether this capture has no incomplete reasons and only bounded reads.
     pub(crate) fn reusable(&self) -> bool {
-        self.incomplete.is_empty()
-            && match &self.reads {
-                QueryReceiptReads::Captured(reads) => reads.is_bounded(),
-                QueryReceiptReads::Retained(retained) => retained.reads.channels.is_bounded(),
-            }
+        self.incomplete.is_empty() && self.channels().is_bounded()
     }
 
     /// A closed component may be retained by a caller with its own input
@@ -7874,7 +9869,22 @@ impl QueryReadReceipt {
         self.incomplete.is_empty() && self.content_reads_bounded()
     }
 
-    fn channels(&self) -> brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
+    /// The verdict carried by the capture and its recorded dependence channels.
+    pub fn reuse_verdict(&self) -> brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict {
+        let channels = self.channels();
+        channels.explicit_verdict.join(
+            brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::from_counts(
+                channels.execution_dependences,
+                channels.budget_dependences,
+                channels.request_pinned_dependences,
+                channels.refused_dependences,
+            ),
+        )
+    }
+
+    /// Captured channels for request-local memo admission.
+    #[doc(hidden)]
+    pub fn channels(&self) -> brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
         match &self.reads {
             QueryReceiptReads::Captured(reads) => reads.channels(),
             QueryReceiptReads::Retained(retained) => retained.reads.channels,
@@ -7894,54 +9904,12 @@ impl QueryReadReceipt {
                 .all(QueryReadIncomplete::has_stable_replay_reason)
     }
 
-    /// Retain an unsupported Provider stop only in the current request.
+    /// Retain a stopped proof only in the current request (#13024). The stop
+    /// must be operational (an execution cause) yet request-stable; see
+    /// [`request_stable_incomplete`](super::request_stability::request_stable_incomplete)
+    /// for the premise and the classification.
     pub(crate) fn reusable_for_stopped_drop_proof(&self) -> bool {
-        use crate::analyzer::read_ledger::DerivationExecutionCause;
-        use brokk_bifrost_core::analyzer::query_read_incomplete::REQUEST_REUSABLE_PROVIDER_PROOF_STOP_LABELS;
-        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
-        use brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause;
-        use brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOrigin;
-
-        let channels = self.channels();
-        // Admit registered unsupported-operation Provider stops.
-        // UnsupportedExpression is the typed origin native resolution now
-        // records for the same unsupported operation (#15593). It is stable
-        // within the request whose memo key fences input publications; it is
-        // still operational for retained and persisted reuse. Other origins
-        // remain ineligible here. Transient resolver, lease, store, and
-        // inventory-acquisition stops (such as
-        // `"incomplete"` or `"drop_inventory_unavailable"`) fail closed and retry.
-        let unsupported_provider_stop = |reason: &QueryReadIncomplete| {
-            matches!(
-                reason.base_cause(),
-                QueryReadIncomplete::ProofStopped {
-                    reason,
-                    cause: Some(DerivationExecutionCause::Provider),
-                } if REQUEST_REUSABLE_PROVIDER_PROOF_STOP_LABELS.contains(reason)
-            ) || matches!(
-                reason.base_cause(),
-                QueryReadIncomplete::GapOrigin(ResolutionGapOrigin::Extracted(
-                    ResolutionGapKind::UnsupportedExpression
-                ))
-            )
-        };
-        channels.unattributed_reads == 0
-            && channels.budget_dependences == 0
-            && !channels.reuse_refused
-            && !channels.store_failed
-            && channels.persistence_refusals == 0
-            && !matches!(
-                channels.explicit_verdict.cause(),
-                Some(ExecutionCause::ConfiguredCap | ExecutionCause::BudgetRefusal)
-            )
-            && self.incomplete.iter().any(unsupported_provider_stop)
-            && self.incomplete.iter().all(|reason| {
-                unsupported_provider_stop(reason)
-                    || (!matches!(
-                        reason.base_cause(),
-                        QueryReadIncomplete::ArtifactUnavailable(_)
-                    ) && reason.has_stable_replay_reason())
-            })
+        super::request_stability::stopped_drop_proof_admitted(self.channels(), &self.incomplete)
     }
 
     /// Retain complete, persistence-refused proofs only within their request.
@@ -7977,10 +9945,16 @@ impl QueryReadReceipt {
             .collect()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn captured_keys_for_test(&self) -> Vec<crate::analyzer::ReadKey> {
+        self.captured_keys()
+    }
+
     pub(crate) fn captured_keys(&self) -> Vec<crate::analyzer::ReadKey> {
         match &self.reads {
             QueryReceiptReads::Captured(reads) => reads.keys(),
-            QueryReceiptReads::Retained(retained) => retained.reads.keys.to_vec(),
+            QueryReceiptReads::Retained(retained) => retained.reads.materialize_keys().to_vec(),
         }
     }
     /// Inspect the named inputs of a bounded, complete receipt without replay.
@@ -7988,15 +9962,24 @@ impl QueryReadReceipt {
     /// retained receipts borrow their immutable canonical keys directly.
     pub(crate) fn keys_satisfy(
         &self,
+        predicate: impl FnMut(&crate::analyzer::ReadKey) -> bool,
+    ) -> bool {
+        self.reusable() && self.visit_keys_while(predicate)
+    }
+
+    /// Check `predicate` against every recorded key without requiring the
+    /// durable-cache `self.reusable()` precondition (for request-local receipt
+    /// verification that applies its own explicit admissibility predicate).
+    pub(crate) fn visit_keys_while(
+        &self,
         mut predicate: impl FnMut(&crate::analyzer::ReadKey) -> bool,
     ) -> bool {
-        self.reusable()
-            && match &self.reads {
-                QueryReceiptReads::Captured(reads) => reads.keys_satisfy(predicate),
-                QueryReceiptReads::Retained(retained) => {
-                    retained.reads.keys.iter().all(&mut predicate)
-                }
+        match &self.reads {
+            QueryReceiptReads::Captured(reads) => reads.keys_satisfy(predicate),
+            QueryReceiptReads::Retained(retained) => {
+                retained.reads.materialize_keys().iter().all(&mut predicate)
             }
+        }
     }
 
     /// True when two receipts share the same captured input set.
@@ -8006,7 +9989,23 @@ impl QueryReadReceipt {
                 Arc::ptr_eq(left, right)
             }
             (QueryReceiptReads::Retained(left), QueryReceiptReads::Retained(right)) => {
-                Arc::ptr_eq(&left.reads.keys, &right.reads.keys)
+                left.reads.replay(
+                    |a| right.reads.replay(|b| Arc::ptr_eq(a, b), |_| false),
+                    |a| {
+                        right.reads.replay(
+                            |_| false,
+                            |b| match (
+                                a.as_any()
+                                    .downcast_ref::<super::read_ledger::DetachedReadSnapshot>(),
+                                b.as_any()
+                                    .downcast_ref::<super::read_ledger::DetachedReadSnapshot>(),
+                            ) {
+                                (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0),
+                                _ => Arc::ptr_eq(a, b),
+                            },
+                        )
+                    },
+                )
             }
             _ => false,
         }
@@ -8036,13 +10035,13 @@ impl QueryReadReceipt {
         let (keys, gather_work) = captured.unordered_keys_with_work();
         let (keys, digest, canonical_work) =
             brokk_bifrost_store_api::read_ledger::retained_read_set(keys);
-        let reads = brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads {
-            runtime_cache_touched: captured.runtime_cache_touched(),
+        let reads = brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads::flat(
             keys,
-            channels: captured.channels(),
-            first_refusal: captured.first_refusal(),
-            first_execution_refusal: captured.first_execution_refusal(),
-        };
+            captured.runtime_cache_touched(),
+            captured.channels(),
+            captured.first_refusal(),
+            captured.first_execution_refusal(),
+        );
         self.reads = QueryReceiptReads::Retained(Box::new(RetainedQueryReads { reads, digest }));
         crate::analyzer::semantic::SemanticWork {
             nested_entries: gather_work.saturating_add(canonical_work),
@@ -8129,13 +10128,13 @@ pub fn capture_subsumed_query_read_receipt_judged<T>(
     let ((result, verdict), captured) =
         capture_with_read_ledger_scope(analyzer, enclosing.as_ref(), query);
     captured.join_verdict(verdict);
-    let reads = brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads {
-        runtime_cache_touched: captured.runtime_cache_touched(),
-        keys: Arc::from([]),
-        channels: captured.channels(),
-        first_refusal: captured.first_refusal(),
-        first_execution_refusal: captured.first_execution_refusal(),
-    };
+    let reads = brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads::flat(
+        Arc::from([]),
+        captured.runtime_cache_touched(),
+        captured.channels(),
+        captured.first_refusal(),
+        captured.first_execution_refusal(),
+    );
     if let Some(enclosing) = enclosing {
         if reads.runtime_cache_touched {
             enclosing.mark_runtime_cache_touched();
@@ -8150,10 +10149,28 @@ pub fn capture_subsumed_query_read_receipt_judged<T>(
             reads.channels,
             |key| enclosing.record(key),
             |count| enclosing.record_unattributed_reads(count),
-            |count| enclosing.mark_execution_dependent_reads(count),
+            |count| enclosing.forward_unexplained_execution_dependences(count),
             |record, count| record(&enclosing, count),
             |verdict| enclosing.join_verdict(verdict),
-            || enclosing.refuse_read_reuse(),
+            || {
+                carried_context::join_evaluation_verdict(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                        brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+                    ),
+                );
+                enclosing.join_carried_verdict_raw(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                        brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+                    ),
+                )
+            },
+            |named_not_retained_only| {
+                if named_not_retained_only {
+                    enclosing.refuse_read_reuse_named_not_retained();
+                } else {
+                    enclosing.refuse_read_reuse();
+                }
+            },
             || enclosing.record_store_failure(),
             |count| enclosing.record_persistence_refusals(count),
         );
@@ -8161,9 +10178,54 @@ pub fn capture_subsumed_query_read_receipt_judged<T>(
     (result, reads)
 }
 
+/// Forward a closed capture's channels into its enclosing ledger. Channels
+/// only: its execution dependences forward as `Unexplained`, because the reasons
+/// that explain them are not delivered here.
 pub(crate) fn forward_captured_query_reads(
     enclosing: &crate::analyzer::ReadLedger,
     captured: &crate::analyzer::ReadLedger,
+) {
+    forward_captured_query_reads_marking(
+        enclosing,
+        captured,
+        crate::analyzer::ReadLedger::forward_unexplained_execution_dependences,
+    );
+}
+
+/// [`forward_captured_query_reads`] for a capture that closed live under the
+/// current thread's contexts: its `Explained` dependences stay explained when
+/// the reasons behind them reached the completion of the context that owns
+/// `enclosing` ([`forward_explained_where_reasons_reached`]). Anything else
+/// forwards bare.
+fn forward_live_captured_query_reads(
+    enclosing: &crate::analyzer::ReadLedger,
+    captured: &crate::analyzer::ReadLedger,
+) {
+    forward_captured_query_reads_marking(
+        enclosing,
+        captured,
+        if captured.execution_provenance()
+            == brokk_bifrost_core::analyzer::memo_attribution::ExecutionDependenceProvenance::Explained
+        {
+            forward_explained_where_reasons_reached
+        } else {
+            crate::analyzer::ReadLedger::forward_unexplained_execution_dependences
+        },
+    );
+}
+
+fn forward_explained_where_reasons_reached(ledger: &crate::analyzer::ReadLedger, count: usize) {
+    if execution_reasons_reach_ledger_owner(ledger) {
+        ledger.forward_explained_execution_dependences_raw(count);
+    } else {
+        ledger.forward_unexplained_execution_dependences(count);
+    }
+}
+
+fn forward_captured_query_reads_marking(
+    enclosing: &crate::analyzer::ReadLedger,
+    captured: &crate::analyzer::ReadLedger,
+    mark_execution_dependences: fn(&crate::analyzer::ReadLedger, usize),
 ) {
     let _refusal = brokk_bifrost_core::profiling::read_refusal_scope(captured.first_refusal());
     let _execution_refusal = brokk_bifrost_core::profiling::read_execution_refusal_scope(
@@ -8171,15 +10233,35 @@ pub(crate) fn forward_captured_query_reads(
     );
     enclosing.absorb_capture(captured);
     enclosing.record_unattributed_reads(captured.unattributed_reads());
-    enclosing.mark_execution_dependent_reads(captured.unpinned_execution_dependences());
+    mark_execution_dependences(
+        enclosing,
+        captured
+            .unpinned_execution_dependences()
+            .saturating_sub(captured.refused_dependences()),
+    );
+    enclosing.mark_refused_dependences(captured.refused_dependences());
     enclosing.record_budget_dependences(captured.budget_dependences());
     enclosing.mark_request_pinned_dependences(captured.request_pinned_dependences());
     enclosing.join_verdict(captured.explicit_verdict());
+    for verdict in captured.channels().observed_verdicts() {
+        enclosing.join_verdict(verdict);
+    }
+    if captured.channels().has_carried_budget_refusal() {
+        enclosing.join_carried_verdict_raw(
+            brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+            ),
+        );
+    }
     if captured.runtime_cache_touched() {
         enclosing.mark_runtime_cache_touched();
     }
     if captured.reuse_refused() {
-        enclosing.refuse_read_reuse();
+        if captured.has_unexplained_reuse_refusal() {
+            enclosing.refuse_read_reuse();
+        } else {
+            enclosing.refuse_read_reuse_named_not_retained();
+        }
     }
     if captured.store_failed() {
         enclosing.record_store_failure();
@@ -8196,7 +10278,11 @@ pub(crate) fn record_read_on_active_ledgers(
     crate::analyzer::read_ledger::record_evaluation_selection_read(&key);
     note_read_attribution_fallback(contexts, 1);
     let mut hash = None;
-    for_each_unshadowed_active_ledger(contexts, |ledger| ledger.record_borrowed(&key, &mut hash));
+    for_each_unshadowed_active_ledger(contexts, |ledger| {
+        ledger.record_borrowed(&key, &mut hash);
+        #[cfg(debug_assertions)]
+        observe_checked_read(ledger, &key);
+    });
 }
 
 /// Whether a request ledger frame is active on this thread, opened here or
@@ -8217,6 +10303,8 @@ pub(crate) fn record_read_on_attribution_frame(key: &crate::analyzer::ReadKey) -
         let mut hash = None;
         for (ledger, _) in ledgers {
             ledger.record_borrowed(key, &mut hash);
+            #[cfg(debug_assertions)]
+            observe_checked_read(ledger, key);
         }
         true
     })
@@ -8234,6 +10322,28 @@ pub(crate) fn record_receipt_on_active_ledgers(
     }
     note_read_attribution_fallback(contexts, 1);
     for_each_unshadowed_active_ledger(contexts, |ledger| ledger.absorb_receipt(keys));
+}
+
+pub(crate) fn record_snapshot_on_active_ledgers(
+    contexts: &[Arc<AnalyzerQueryContext>],
+    receipt: &Arc<
+        dyn brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads<
+                crate::analyzer::ReadKey,
+            >,
+    >,
+) {
+    let Some(snapshot) = receipt
+        .as_any()
+        .downcast_ref::<super::read_ledger::DetachedReadSnapshot>()
+    else {
+        record_receipt_on_active_ledgers(contexts, &receipt.materialize());
+        return;
+    };
+    snapshot.0.record_selection_reads();
+    note_read_attribution_fallback(contexts, 1);
+    for_each_unshadowed_active_ledger(contexts, |ledger| {
+        ledger.absorb_snapshot_without_selection(&snapshot.0)
+    });
 }
 
 pub(crate) fn record_capture_on_active_ledgers(
@@ -8270,6 +10380,56 @@ pub fn read_key_recorded_on_active_ledgers(
         recorded &= ledger.contains_read_key(key);
     });
     recorded
+}
+
+/// The destinations selected at a checked read's recording boundary.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub struct CheckedReadSnapshot(bool);
+
+#[cfg(debug_assertions)]
+impl CheckedReadSnapshot {
+    pub fn is_recorded(&self) -> bool {
+        self.0
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static CHECKED_READ: std::cell::RefCell<Option<(crate::analyzer::ReadKey, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+fn observe_checked_read(ledger: &crate::analyzer::ReadLedger, key: &crate::analyzer::ReadKey) {
+    CHECKED_READ.with_borrow_mut(|checked| {
+        if let Some((target, recorded)) = checked
+            && target == key
+        {
+            *recorded &= ledger.contains_read_key(key);
+        }
+    });
+}
+
+/// Check the destinations actually selected by this recording, before a
+/// later scope can attach another ledger to the analyzer.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn record_read_with_ledger_snapshot(
+    analyzer: &dyn IAnalyzer,
+    key: crate::analyzer::ReadKey,
+) -> CheckedReadSnapshot {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CHECKED_READ.with_borrow_mut(|checked| *checked = None);
+        }
+    }
+    CHECKED_READ.with_borrow_mut(|checked| {
+        assert!(checked.replace((key.clone(), true)).is_none());
+    });
+    let _reset = Reset;
+    analyzer.record_read(key);
+    CheckedReadSnapshot(CHECKED_READ.with_borrow(|checked| checked.as_ref().unwrap().1))
 }
 
 // Only actual recorder crossings count fallbacks. The presence predicate
@@ -8388,12 +10548,11 @@ pub(crate) fn record_execution_dependence(
     if count == 0 {
         return;
     }
-    carried_context::join_evaluation_verdict(
-        brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-            brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
-        ),
+    let verdict = brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+        brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
     );
     if !crate::analyzer::read_attribution_records_reads(ledger_attached) {
+        carried_context::join_evaluation_verdict(verdict);
         return;
     }
     let contexts = if has_read_attribution_ledgers() {
@@ -8401,7 +10560,23 @@ pub(crate) fn record_execution_dependence(
     } else {
         fallback_contexts()
     };
-    record_execution_dependence_on_active_ledgers(&contexts, count);
+    let _refusal = brokk_bifrost_core::profiling::read_refusal_scope(
+        brokk_bifrost_core::profiling::current_read_refusal("execution_dependent"),
+    );
+    let _execution_refusal = brokk_bifrost_core::profiling::read_execution_refusal_scope(
+        brokk_bifrost_core::profiling::current_execution_read_refusal(),
+    );
+    note_read_attribution_fallback(&contexts, count);
+    let mut delivered = false;
+    for_each_unshadowed_active_ledger(&contexts, |ledger| {
+        delivered = true;
+        ledger.mark_execution_dependent_reads(count);
+    });
+    if delivered {
+        carried_context::join_evaluation_verdict_only(verdict);
+    } else {
+        carried_context::join_evaluation_verdict(verdict);
+    }
 }
 
 /// Runtime-cache evidence uses the same capture routing without altering any
@@ -8450,6 +10625,36 @@ pub(crate) fn record_attributed_dependence(
     record_attributed_dependence_on_active_ledgers(&contexts, record, count);
 }
 
+/// Replay ledger-owned verdict evidence without creating a carried-only
+/// completion reason when no ledger receives it.
+fn replay_reuse_verdict(
+    analyzer: &(impl IAnalyzer + ?Sized),
+    verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+) {
+    if verdict.is_content() {
+        return;
+    }
+    if !crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+        carried_context::join_ledger_evaluation_verdict(verdict);
+        return;
+    }
+    let contexts = if has_read_attribution_ledgers() {
+        Vec::new()
+    } else {
+        analyzer.read_ledger_contexts()
+    };
+    let mut delivered = false;
+    for_each_unshadowed_active_ledger(&contexts, |ledger| {
+        delivered = true;
+        ledger.join_verdict_raw(verdict);
+    });
+    if delivered {
+        carried_context::join_evaluation_verdict_only(verdict);
+    } else {
+        carried_context::join_ledger_evaluation_verdict(verdict);
+    }
+}
+
 /// Join a replayed explicit verdict, with the routing of
 /// [`record_execution_dependence`].
 pub(crate) fn record_reuse_verdict(
@@ -8457,8 +10662,11 @@ pub(crate) fn record_reuse_verdict(
     ledger_attached: impl FnOnce() -> bool,
     fallback_contexts: impl FnOnce() -> Vec<Arc<AnalyzerQueryContext>>,
 ) {
-    carried_context::join_evaluation_verdict(verdict);
-    if verdict.is_content() || !crate::analyzer::read_attribution_records_reads(ledger_attached) {
+    if verdict.is_content() {
+        return;
+    }
+    if !crate::analyzer::read_attribution_records_reads(ledger_attached) {
+        carried_context::join_evaluation_verdict(verdict);
         return;
     }
     let contexts = if has_read_attribution_ledgers() {
@@ -8466,12 +10674,20 @@ pub(crate) fn record_reuse_verdict(
     } else {
         fallback_contexts()
     };
-    for_each_unshadowed_active_ledger(&contexts, |ledger| ledger.join_verdict(verdict));
+    let mut delivered = false;
+    for_each_unshadowed_active_ledger(&contexts, |ledger| {
+        delivered = true;
+        ledger.join_verdict_raw(verdict);
+    });
+    if delivered {
+        carried_context::join_evaluation_verdict_only(verdict);
+    } else {
+        carried_context::join_evaluation_verdict(verdict);
+    }
 }
 
-/// Execution dependence follows the same frame routing as input attribution.
-#[track_caller]
-pub(crate) fn record_execution_dependence_on_active_ledgers(
+/// Replay counts after the aggregate count verdict has joined the evaluation.
+pub(crate) fn replay_execution_dependence_on_active_ledgers(
     contexts: &[Arc<AnalyzerQueryContext>],
     count: usize,
 ) {
@@ -8484,14 +10700,9 @@ pub(crate) fn record_execution_dependence_on_active_ledgers(
     if count == 0 {
         return;
     }
-    carried_context::join_evaluation_verdict(
-        brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-            brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
-        ),
-    );
     note_read_attribution_fallback(contexts, count);
     for_each_unshadowed_active_ledger(contexts, |ledger| {
-        ledger.mark_execution_dependent_reads(count)
+        ledger.forward_unexplained_execution_dependences(count)
     });
 }
 
@@ -8813,6 +11024,104 @@ mod host_activation_context_tests {
 #[cfg(test)]
 mod read_ledger_scope_tests {
 
+    fn cache_build_forwards_direct_completion_and_waiter_replay() {
+        use super::{AnalyzerQueryScope, QueryReadIncomplete, current_query_context};
+        use crate::analyzer::MultiAnalyzer;
+        use crate::analyzer::common::{capture_query_cache_build, query_cache_moka};
+        use crate::analyzer::store::StoreError;
+        use std::hash::{Hash, Hasher};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let analyzer = Arc::new(MultiAnalyzer::default());
+        let error = StoreError::new("direct build completion");
+        let receipt = {
+            let scope = AnalyzerQueryScope::new(analyzer.as_ref());
+            let (value, receipt) = capture_query_cache_build(analyzer.as_ref(), || {
+                current_query_context()
+                    .unwrap()
+                    .record_store_error(error.clone());
+                41
+            });
+            assert_eq!(value, 41);
+            assert_eq!(scope.recorded_store_errors().len(), 1);
+            assert_eq!(scope.store_error(), Some(error.clone()));
+            receipt
+        };
+        {
+            let scope = AnalyzerQueryScope::new(analyzer.as_ref());
+            receipt.replay();
+            assert_eq!(scope.recorded_store_errors().len(), 1);
+            assert_eq!(scope.store_error(), Some(error));
+        }
+
+        #[derive(Clone)]
+        struct Key(Option<(Arc<AtomicBool>, mpsc::Sender<()>)>);
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                0u8.hash(state);
+            }
+        }
+        impl PartialEq for Key {
+            fn eq(&self, other: &Self) -> bool {
+                for (announced, signal) in [&self.0, &other.0].into_iter().flatten() {
+                    if !announced.swap(true, Ordering::SeqCst) {
+                        signal.send(()).unwrap();
+                    }
+                }
+                true
+            }
+        }
+        impl Eq for Key {}
+        let cache = Arc::new(moka::sync::Cache::new(16));
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let (joined_tx, joined_rx) = mpsc::channel();
+        let leader_analyzer = analyzer.clone();
+        let leader_cache = cache.clone();
+        let leader = std::thread::spawn(move || {
+            let _request = AnalyzerQueryScope::new(leader_analyzer.as_ref());
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(leader_analyzer.as_ref());
+            let value =
+                query_cache_moka(leader_analyzer.as_ref(), &leader_cache, &Key(None), || {
+                    current_query_context().unwrap().record_read_incomplete(
+                        QueryReadIncomplete::ArtifactUnavailable("direct stable completion".into()),
+                    );
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Err::<u8, _>(7u8)
+                });
+            (value, scope.captured_read_incompleteness())
+        });
+        started_rx.recv().unwrap();
+        let waiter_analyzer = analyzer.clone();
+        let waiter_cache = cache.clone();
+        let waiter = std::thread::spawn(move || {
+            let _request = AnalyzerQueryScope::new(waiter_analyzer.as_ref());
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(waiter_analyzer.as_ref());
+            let key = Key(Some((Arc::new(AtomicBool::new(false)), joined_tx)));
+            let value = query_cache_moka(
+                waiter_analyzer.as_ref(),
+                &waiter_cache,
+                &key,
+                || -> Result<u8, u8> { panic!("content failure must be shared") },
+            );
+            (value, scope.captured_read_incompleteness())
+        });
+        joined_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+        for thread in [leader, waiter] {
+            let (value, reasons) = thread.join().unwrap();
+            assert_eq!(value, Err(Arc::new(7)));
+            assert_eq!(
+                reasons,
+                vec![QueryReadIncomplete::ArtifactUnavailable(
+                    "direct stable completion".into()
+                )]
+            );
+        }
+    }
+
     use super::AnalyzerQueryContext;
 
     use super::record_read_on_active_ledgers;
@@ -8822,6 +11131,718 @@ mod read_ledger_scope_tests {
     use crate::analyzer::semantic::ids::StableDigest;
 
     use std::sync::Arc;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: deferred receipts dropped carried-only verdicts and replay"
+    )]
+    fn deferred_receipt_drops_a_carried_only_verdict() {
+        use super::QueryReadReceipt;
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context::{self, EvaluationExecution};
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        let (_, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::join_evaluation_verdict(verdict)
+        });
+        assert!(!receipt.channels().is_bounded() || !receipt.incomplete_reasons().is_empty());
+        let (_, enclosing) =
+            QueryReadReceipt::capture_deferred(&analyzer, || receipt.replay(&analyzer));
+        assert!(!enclosing.incomplete_reasons().is_empty());
+        assert_eq!(enclosing.reuse_verdict(), verdict);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: verification masks enclosing observer but not live evaluation"
+    )]
+    fn carried_capture_verdict_verification_mask() {
+        use super::{QueryReadReceipt, ReadAttribution};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context::{self, EvaluationExecution};
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        let (_, outer) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let _verification = ReadAttribution::for_receipt_verification().install();
+            let (_, inner) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                carried_context::join_evaluation_verdict(verdict)
+            });
+            assert_eq!(inner.reuse_verdict(), verdict);
+            let (_, current) = super::super::common::capture_current_query_cache_build(|| {
+                carried_context::join_evaluation_verdict(verdict)
+            });
+            assert!(current.has_execution_dependences());
+        });
+        assert_eq!(outer.reuse_verdict(), ReuseVerdict::Content);
+        // Completion routing follows completion owners rather than ledger masks.
+        assert!(
+            outer
+                .incomplete_reasons()
+                .contains(&super::QueryReadIncomplete::BudgetRefusal)
+        );
+        assert_eq!(evaluation.verdict(), verdict);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: prior parent verdicts and transported joins must be distinguished"
+    )]
+    fn carried_capture_verdict_prior_and_transport() {
+        use super::QueryReadReceipt;
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context::{
+            self, CarriedContext, EvaluationExecution,
+        };
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        carried_context::join_evaluation_verdict(verdict);
+        let (_, clean) = QueryReadReceipt::capture_deferred(&analyzer, || ());
+        assert_eq!(clean.reuse_verdict(), ReuseVerdict::Content);
+        assert!(clean.channels().is_bounded());
+        assert!(clean.incomplete_reasons().is_empty());
+        let (_, transported) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let carried = CarriedContext::current();
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap()
+                .install(|| {
+                    carried.run(|| carried_context::join_evaluation_verdict(verdict));
+                });
+        });
+        assert_eq!(transported.reuse_verdict(), verdict);
+        assert!(
+            transported
+                .incomplete_reasons()
+                .contains(&super::QueryReadIncomplete::BudgetRefusal)
+        );
+        let (_, attribution_transport) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let attribution = super::ReadAttribution::for_request();
+            std::thread::scope(|threads| {
+                threads
+                    .spawn(|| {
+                        let _guard = attribution.install();
+                        carried_context::join_evaluation_verdict(verdict);
+                    })
+                    .join()
+                    .expect("transported attribution worker");
+            });
+        });
+        assert_eq!(attribution_transport.reuse_verdict(), verdict);
+        let (_, marked) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::mark_budget_refusal()
+        });
+        assert_eq!(marked.reuse_verdict(), verdict);
+        assert!(marked.incomplete_reasons().is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: carried budget evidence remains distinct from ledger-owned marks"
+    )]
+    fn carried_capture_budget_evidence_is_independent_of_counts() {
+        use super::QueryReadReceipt;
+        use crate::analyzer::{IAnalyzer, MultiAnalyzer};
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let budget = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        let (_, ambient) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::mark_budget_refusal();
+            analyzer.join_reuse_verdict(budget);
+        });
+        assert!(ambient.incomplete_reasons().is_empty());
+        let (_, counted_replay) =
+            QueryReadReceipt::capture_deferred(&analyzer, || ambient.replay(&analyzer));
+        assert!(counted_replay.incomplete_reasons().is_empty());
+        assert_eq!(counted_replay.channels().execution_dependences, 1);
+        assert_eq!(counted_replay.channels().budget_dependences, 1);
+        assert_eq!(counted_replay.reuse_verdict(), budget);
+        let (_, carried) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::join_evaluation_verdict(budget);
+        });
+        for (receipt, expected) in [
+            (&ambient, Ok(())),
+            (&carried, Err(super::QueryReadIncomplete::BudgetRefusal)),
+        ] {
+            let scope = super::AnalyzerQueryScope::new(&analyzer);
+            let evaluation = Arc::new(carried_context::EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            receipt.replay(&analyzer);
+            assert_eq!(evaluation.verdict(), budget);
+            assert_eq!(scope.read_completion(), expected);
+        }
+        let (_, combined) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::mark_budget_refusal();
+            carried_context::join_evaluation_verdict(budget);
+        });
+        assert!(
+            combined
+                .incomplete_reasons()
+                .contains(&super::QueryReadIncomplete::BudgetRefusal)
+        );
+        let (_, replayed) =
+            QueryReadReceipt::capture_deferred(&analyzer, || combined.replay(&analyzer));
+        assert!(
+            replayed
+                .incomplete_reasons()
+                .contains(&super::QueryReadIncomplete::BudgetRefusal)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: attaching a reused ledger must not forward its prior verdict"
+    )]
+    fn carried_capture_verdict_reused_ledger_attachment() {
+        use super::{AnalyzerQueryScope, QueryReadReceipt};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let reused = Arc::new(ReadLedger::new());
+        let budget = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        {
+            let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&reused));
+            carried_context::join_evaluation_verdict(budget);
+        }
+        assert_eq!(reused.explicit_verdict(), budget);
+        let (_, outer) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&reused));
+        });
+        assert_eq!(outer.reuse_verdict(), ReuseVerdict::Content);
+        assert!(outer.incomplete_reasons().is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: nested ordinary captures forward, deferred captures wait for replay"
+    )]
+    fn carried_capture_verdict_nested_and_request_pinned() {
+        use super::QueryReadReceipt;
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let pinned = ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned);
+        let (_, outer) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let (_, inner) = QueryReadReceipt::capture(&analyzer, || {
+                carried_context::join_evaluation_verdict(pinned)
+            });
+            assert_eq!(inner.reuse_verdict(), pinned);
+        });
+        assert_eq!(outer.reuse_verdict(), pinned);
+        assert!(outer.incomplete_reasons().is_empty());
+        assert!(!outer.channels().is_bounded());
+        assert!(outer.reads_allow_request_replay());
+        let (_, isolated) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let (_, inner) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                carried_context::join_evaluation_verdict(pinned)
+            });
+            assert_eq!(inner.reuse_verdict(), pinned);
+        });
+        assert_eq!(isolated.reuse_verdict(), ReuseVerdict::Content);
+        let (_, selected) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let (_, inner) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                carried_context::join_evaluation_verdict(pinned)
+            });
+            inner.replay(&analyzer);
+        });
+        assert_eq!(selected.reuse_verdict(), pinned);
+        let (_, replayed) =
+            QueryReadReceipt::capture_deferred(&analyzer, || outer.replay(&analyzer));
+        assert_eq!(replayed.reuse_verdict(), pinned);
+        assert!(replayed.incomplete_reasons().is_empty());
+        let (_, nested_budget) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            QueryReadReceipt::capture(&analyzer, || carried_context::mark_budget_refusal());
+        });
+        assert_eq!(
+            nested_budget.reuse_verdict(),
+            ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+        );
+        assert!(nested_budget.incomplete_reasons().is_empty());
+        let (_, replayed_budget) =
+            QueryReadReceipt::capture_deferred(&analyzer, || nested_budget.replay(&analyzer));
+        assert_eq!(
+            replayed_budget.reuse_verdict(),
+            ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+        );
+        let (_, combined_unselected) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let (_, mut combined) = QueryReadReceipt::capture_deferred(&analyzer, || ());
+            let (_, part) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                carried_context::join_evaluation_verdict(ReuseVerdict::ExecutionDependent(
+                    ExecutionCause::BudgetRefusal,
+                ))
+            });
+            combined.extend(&part);
+            assert!(!combined.incomplete_reasons().is_empty());
+        });
+        assert_eq!(combined_unselected.reuse_verdict(), ReuseVerdict::Content);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: budget refusal must survive a stronger request-pinned verdict"
+    )]
+    fn carried_capture_verdict_mixed_budget_and_pinned() {
+        use super::{QueryReadIncomplete, QueryReadReceipt};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let (_, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::join_evaluation_verdict(ReuseVerdict::ExecutionDependent(
+                ExecutionCause::BudgetRefusal,
+            ));
+            carried_context::join_evaluation_verdict(ReuseVerdict::ExecutionDependent(
+                ExecutionCause::RequestPinned,
+            ));
+        });
+        assert_eq!(
+            receipt.reuse_verdict(),
+            ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned)
+        );
+        assert!(
+            receipt
+                .incomplete_reasons()
+                .contains(&QueryReadIncomplete::BudgetRefusal)
+        );
+        assert!(!receipt.reads_allow_request_replay());
+        let (_, enclosing) =
+            QueryReadReceipt::capture_deferred(&analyzer, || receipt.replay(&analyzer));
+        assert!(
+            enclosing
+                .incomplete_reasons()
+                .contains(&QueryReadIncomplete::BudgetRefusal)
+        );
+        assert!(!enclosing.reads_allow_request_replay());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17909: subsumed replay replaced a budget verdict with an untyped execution mark"
+    )]
+    fn subsumed_budget_forward_keeps_evaluation_cause() {
+        use super::{AnalyzerQueryScope, capture_subsumed_query_read_receipt_judged};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context::{self, EvaluationExecution};
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let ledger = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let (_, receipt) = capture_subsumed_query_read_receipt_judged(&analyzer, || {
+            carried_context::mark_budget_refusal();
+            ((), ReuseVerdict::Content)
+        });
+        let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        assert_eq!(evaluation.verdict(), verdict);
+        assert_eq!(receipt.channels.execution_dependences, 1);
+        assert_eq!(receipt.channels.budget_dependences, 1);
+        assert_eq!(ledger.channels().budget_dependences, 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17909: replay of ledger-owned budget evidence synthesized a carried completion"
+    )]
+    fn replay_preserves_budget_completion_provenance() {
+        use super::{AnalyzerQueryScope, QueryReadIncomplete, QueryReadReceipt};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context::{self, EvaluationExecution};
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        let (_, ledger_owned) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::mark_budget_refusal();
+        });
+        assert_eq!(ledger_owned.reuse_verdict(), verdict);
+        assert!(!ledger_owned.channels().has_carried_budget_refusal());
+        assert!(ledger_owned.incomplete_reasons().is_empty());
+        let (_, carried) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::join_evaluation_verdict(verdict);
+        });
+        assert!(carried.channels().has_carried_budget_refusal());
+        for with_ledger in [false, true] {
+            for (receipt, expected) in [
+                (&ledger_owned, Ok(())),
+                (&carried, Err(QueryReadIncomplete::BudgetRefusal)),
+            ] {
+                let scope = AnalyzerQueryScope::new(&analyzer);
+                let ledger_scope = with_ledger.then(|| {
+                    AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::new(ReadLedger::new()))
+                });
+                let evaluation = Arc::new(EvaluationExecution::default());
+                let _evaluation = evaluation.install();
+                receipt.replay(&analyzer);
+                assert_eq!(scope.read_completion(), expected);
+                assert_eq!(evaluation.verdict(), verdict);
+                drop(_evaluation);
+                if let Some(ledger_scope) = ledger_scope {
+                    assert_eq!(ledger_scope.read_completion(), scope.read_completion());
+                }
+            }
+            // Channel-only replay has no captured reasons to deliver; the
+            // carried-budget bit must independently reach completion.
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let ledger_scope = with_ledger.then(|| {
+                AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::new(ReadLedger::new()))
+            });
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let evaluation_guard = evaluation.install();
+            super::replay_query_read_receipt(&analyzer, [], carried.channels());
+            assert_eq!(
+                scope.read_completion(),
+                Err(QueryReadIncomplete::BudgetRefusal)
+            );
+            assert_eq!(evaluation.verdict(), verdict);
+            drop(evaluation_guard);
+            drop(ledger_scope);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912+#16931: live carried verdicts and direct build completion must reach the caller"
+    )]
+    fn carried_capture_verdict_live_completes_query() {
+        use super::{AnalyzerQueryScope, QueryReadIncomplete, QueryReadReceipt};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        cache_build_forwards_direct_completion_and_waiter_replay();
+        let analyzer = MultiAnalyzer::default();
+        let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        for cache_build in [false, true] {
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            if cache_build {
+                super::super::common::capture_query_cache_build(&analyzer, || {
+                    carried_context::join_evaluation_verdict(verdict)
+                });
+            } else {
+                QueryReadReceipt::capture(&analyzer, || {
+                    carried_context::join_evaluation_verdict(verdict)
+                });
+            }
+            assert_eq!(
+                scope.read_completion(),
+                Err(QueryReadIncomplete::BudgetRefusal)
+            );
+        }
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let (_, deferred) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::join_evaluation_verdict(verdict)
+        });
+        assert_eq!(scope.read_completion(), Ok(()));
+        deferred.replay(&analyzer);
+        assert_eq!(
+            scope.read_completion(),
+            Err(QueryReadIncomplete::BudgetRefusal)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: replay of carried budget refusal must reach an ordinary query completion"
+    )]
+    fn carried_capture_verdict_replay_completes_query() {
+        use super::{AnalyzerQueryScope, QueryReadIncomplete, QueryReadReceipt};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let (_, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::join_evaluation_verdict(ReuseVerdict::ExecutionDependent(
+                ExecutionCause::BudgetRefusal,
+            ));
+        });
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        receipt.replay(&analyzer);
+        assert_eq!(
+            scope.read_completion(),
+            Err(QueryReadIncomplete::BudgetRefusal)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: empty read attribution must not mask a replayed completion reason"
+    )]
+    fn carried_budget_replay_reaches_completion_under_empty_attribution() {
+        use super::{AnalyzerQueryScope, QueryReadIncomplete, QueryReadReceipt, ReadAttribution};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let (_, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            carried_context::join_evaluation_verdict(ReuseVerdict::ExecutionDependent(
+                ExecutionCause::BudgetRefusal,
+            ));
+        });
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let empty = ReadAttribution::for_request();
+        let _empty = empty.install();
+        receipt.replay(&analyzer);
+        assert_eq!(
+            scope.read_completion(),
+            Err(QueryReadIncomplete::BudgetRefusal)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: budget marks under empty attribution reach the completion owner"
+    )]
+    fn budget_mark_under_empty_attribution_reaches_completion() {
+        use super::{AnalyzerQueryScope, QueryReadIncomplete, ReadAttribution};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context;
+        let analyzer = MultiAnalyzer::default();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let empty = ReadAttribution::for_request();
+        let _empty = empty.install();
+        carried_context::mark_budget_refusal();
+        assert_eq!(
+            scope.read_completion(),
+            Err(QueryReadIncomplete::BudgetRefusal)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: carried budget stops reach completion without a read frame"
+    )]
+    fn carried_budget_join_reaches_completion_without_ledger() {
+        use super::{AnalyzerQueryScope, QueryReadIncomplete, ReadAttribution};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let empty = ReadAttribution::for_request();
+        let _empty = empty.install();
+        carried_context::join_evaluation_verdict(ReuseVerdict::ExecutionDependent(
+            ExecutionCause::BudgetRefusal,
+        ));
+        assert_eq!(
+            scope.read_completion(),
+            Err(QueryReadIncomplete::BudgetRefusal)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: scoped empty and suppressed frames must mask verdicts while metadata inherits"
+    )]
+    fn deferred_verdict_frame_boundary_matrix() {
+        use super::{QueryReadReceipt, ReadAttribution};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context::{self, EvaluationExecution};
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let empty = ReadAttribution::for_request();
+        let budget = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        for case in 0..3 {
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            let (_, outer) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let (_, inner) = QueryReadReceipt::capture_deferred(&analyzer, || match case {
+                    0 => {
+                        let _suppressed = carried_context::push(None);
+                        carried_context::join_evaluation_verdict(budget);
+                    }
+                    1 => {
+                        let _empty = empty.install();
+                        carried_context::join_evaluation_verdict(budget);
+                    }
+                    2 => {
+                        let _metadata = carried_context::push_completion(Arc::new(7u8));
+                        carried_context::join_evaluation_verdict(budget);
+                    }
+                    _ => unreachable!(),
+                });
+                let expected = if case == 2 {
+                    budget
+                } else {
+                    ReuseVerdict::Content
+                };
+                assert_eq!(inner.reuse_verdict(), expected);
+                inner.replay(&analyzer);
+            });
+            let expected = if case == 2 {
+                budget
+            } else {
+                ReuseVerdict::Content
+            };
+            assert_eq!(outer.reuse_verdict(), expected);
+            assert_eq!(evaluation.verdict(), budget);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: empty request frames must not deliver verdicts to unrelated ledgers"
+    )]
+    fn recorded_verdicts_follow_every_unshadowed_destination() {
+        use super::{AnalyzerQueryScope, ReadAttribution};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let empty = ReadAttribution::for_request();
+        let first = Arc::new(ReadLedger::new());
+        let second = Arc::new(ReadLedger::new());
+        let _first = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&first));
+        let _second = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&second));
+        let budget = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        {
+            let _empty = empty.install();
+            carried_context::join_evaluation_verdict(budget);
+        }
+        assert_eq!(first.explicit_verdict(), ReuseVerdict::Content);
+        assert_eq!(second.explicit_verdict(), ReuseVerdict::Content);
+        carried_context::join_evaluation_verdict(budget);
+        assert_eq!(first.explicit_verdict(), budget);
+        assert_eq!(second.explicit_verdict(), budget);
+    }
+
+    fn assert_semantic_refusal_verdict(
+        reads: &ReadLedger,
+        expected: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+    ) {
+        let explicit = reads.channels().explicit_verdict;
+        let ambient = reads.ambient_verdict();
+        // Keep the debug-channel invariant active in the measure profile too.
+        assert!(
+            explicit <= ambient,
+            "explicit={explicit:?}, ambient={ambient:?}"
+        );
+        assert_eq!(explicit, expected);
+        assert_eq!(ambient, expected);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16582: classifying at capture end made a later resident refusal strengthen an earlier lane stop"
+    )]
+    fn semantic_refusal_verdict_keeps_the_cause_recorded_at_each_stop() {
+        use super::{capture_query_reads, join_semantic_refusals};
+        use crate::analyzer::{
+            MultiAnalyzer,
+            semantic::{SemanticBudget, SemanticWork},
+        };
+        use brokk_bifrost_core::analyzer::{
+            carried_context::EvaluationExecution,
+            reuse_verdict::{ExecutionCause, ReuseVerdict},
+        };
+        use brokk_bifrost_core::retention_budget::{AllocationCharge, RetentionBudget};
+        for resident_first in [false, true] {
+            let analyzer = MultiAnalyzer::default();
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            let mut budget = SemanticBudget::uniform(1).unwrap();
+            let pressure = || {
+                let charge = AllocationCharge::acquire(&RetentionBudget::new(0), 1);
+                assert!(!charge.is_charged());
+            };
+            let (_, reads) = capture_query_reads(&analyzer, || {
+                join_semantic_refusals(&analyzer, || {
+                    if resident_first {
+                        pressure();
+                    }
+                    assert!(
+                        budget
+                            .admit(SemanticWork {
+                                events: 2,
+                                ..Default::default()
+                            })
+                            .is_err()
+                    );
+                    if !resident_first {
+                        pressure();
+                    }
+                });
+            });
+            assert_semantic_refusal_verdict(
+                &reads,
+                ReuseVerdict::ExecutionDependent(if resident_first {
+                    ExecutionCause::Other
+                } else {
+                    ExecutionCause::BudgetRefusal
+                }),
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16582: a sibling's resident pressure reclassified another sibling's lane stop and violated read-ledger channels"
+    )]
+    fn semantic_refusal_verdict_does_not_reclassify_sibling_stops() {
+        use super::{capture_query_reads, join_semantic_refusals};
+        use crate::analyzer::{
+            MultiAnalyzer,
+            semantic::{SemanticBudget, SemanticWork},
+        };
+        use brokk_bifrost_core::analyzer::{
+            carried_context::EvaluationExecution,
+            reuse_verdict::{ExecutionCause, ReuseVerdict},
+        };
+        use brokk_bifrost_core::retention_budget::{AllocationCharge, RetentionBudget};
+        for resident_first in [false, true] {
+            let analyzer = MultiAnalyzer::default();
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            let mut budget = SemanticBudget::uniform(1).unwrap();
+            let ((pressure, lane), outer) = capture_query_reads(&analyzer, || {
+                join_semantic_refusals(&analyzer, || {
+                    let mut pressure = None;
+                    let mut lane = None;
+                    for is_pressure in [resident_first, !resident_first] {
+                        if is_pressure {
+                            let (_, reads) = capture_query_reads(&analyzer, || {
+                                join_semantic_refusals(&analyzer, || {
+                                    let charge =
+                                        AllocationCharge::acquire(&RetentionBudget::new(0), 1);
+                                    assert!(!charge.is_charged());
+                                });
+                            });
+                            pressure = Some(reads);
+                        } else {
+                            let (_, reads) = capture_query_reads(&analyzer, || {
+                                join_semantic_refusals(&analyzer, || {
+                                    assert!(
+                                        budget
+                                            .admit(SemanticWork {
+                                                events: 2,
+                                                ..Default::default()
+                                            })
+                                            .is_err()
+                                    );
+                                });
+                            });
+                            lane = Some(reads);
+                        }
+                    }
+                    (pressure.unwrap(), lane.unwrap())
+                })
+            });
+            assert_semantic_refusal_verdict(&pressure, ReuseVerdict::Content);
+            let expected = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+            assert_semantic_refusal_verdict(&lane, expected);
+            assert_semantic_refusal_verdict(&outer, expected);
+        }
+    }
 
     // Lives beside the analysis-layer recorders it drives; the read ledger
     // itself is in the semantic layer and must not call up into them.
@@ -8848,8 +11869,10 @@ mod read_ledger_scope_tests {
                 "receipt error",
             )),
             Cause::ProofStopped {
-                reason: super::DETERMINISTIC_PROOF_STOP_LABELS[0],
-                cause: None,
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    super::DETERMINISTIC_PROOF_STOP_LABELS[0],
+                ),
+                scope: Cause::GLOBAL_STOP,
             },
         ];
         for cause in [
@@ -8859,8 +11882,8 @@ mod read_ledger_scope_tests {
             DerivationExecutionCause::Snapshot,
         ] {
             causes.push(Cause::ProofStopped {
-                reason: "resolution_open_boundary",
-                cause: Some(cause),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionOpenBoundary, cause),
+                scope: Cause::GLOBAL_STOP,
             });
         }
         causes.extend(causes.clone().into_iter().map(|cause| {
@@ -9174,7 +12197,7 @@ mod read_ledger_scope_tests {
             AnalyzerQueryScope, IAnalyzer, QueryReadIncomplete as Cause, QueryReadReceipt,
             capture_query_reads,
         };
-        use crate::analyzer::{MultiAnalyzer, read_ledger::DerivationExecutionCause};
+        use crate::analyzer::MultiAnalyzer;
         type Boundary = for<'a> fn(&'a dyn IAnalyzer) -> AnalyzerQueryScope<'a>;
         let boundaries: [(&str, Boundary); 4] = [
             ("advisory", |analyzer| {
@@ -9194,8 +12217,8 @@ mod read_ledger_scope_tests {
             for cause in [
                 Cause::SemanticEvidenceGap("gap".into()),
                 Cause::ProofStopped {
-                    reason: "resolution_open_boundary",
-                    cause: Some(DerivationExecutionCause::Provider),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionOpenBoundary),
+                    scope: Cause::GLOBAL_STOP,
                 },
                 Cause::StoreFailure(brokk_bifrost_store_api::error::StoreError::new(
                     "receipt store",
@@ -9353,23 +12376,67 @@ mod read_ledger_scope_tests {
     }
 
     #[test]
+    fn detached_snapshot_replay_collects_selection_for_two_ledgers() {
+        use crate::analyzer::read_ledger::{
+            DetachedReadSnapshot, EvaluationSelectionReads, FactSubject, LookupKind,
+            LookupQuestion, WorkspaceFactFamily,
+        };
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        use brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads;
+        let key = ReadKey::Lookup {
+            kind: LookupKind::WorkspaceFact,
+            question: LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::CSharpCompilationConfiguration,
+                language: crate::analyzer::Language::CSharp,
+                subject: FactSubject::Named {
+                    name: "configuration".into(),
+                },
+            },
+            digest: StableDigest::from_array([7; 32]),
+        };
+        let source = ReadLedger::new();
+        source.record(key.clone());
+        let receipt: Arc<dyn DetachedMemoReads<ReadKey>> =
+            Arc::new(DetachedReadSnapshot(source.snapshot()));
+        let first = Arc::new(ReadLedger::new());
+        let second = Arc::new(ReadLedger::new());
+        let mut attribution = super::ReadAttribution::for_request();
+        attribution.frame = super::AttributionFrame::Ledgers(vec![
+            (Arc::clone(&first), std::thread::current().id()),
+            (Arc::clone(&second), std::thread::current().id()),
+        ]);
+        let _attribution = attribution.install();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        super::record_snapshot_on_active_ledgers(&[], &receipt);
+        assert_eq!(
+            evaluation
+                .selection_reads::<EvaluationSelectionReads>()
+                .keys(),
+            vec![key.clone()]
+        );
+        assert_eq!(first.unordered_keys(), vec![key.clone()]);
+        assert_eq!(second.unordered_keys(), vec![key]);
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#11539: one unproven lookup's provider stop marked every sibling row incomplete"
     )]
     fn independent_lookup_completion_preserves_parent_refusal() {
         use super::{AnalyzerQueryScope, IAnalyzer, QueryReadIncomplete};
-        use crate::analyzer::{MultiAnalyzer, read_ledger::DerivationExecutionCause};
+        use crate::analyzer::MultiAnalyzer;
         let analyzer = MultiAnalyzer::default();
         let ledger = Arc::new(ReadLedger::new());
         let parent = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
         let rows: Vec<_> = [true, false]
             .into_iter()
             .map(|unproven| {
-                let row = AnalyzerQueryScope::independent_answer(&analyzer, None);
+                let row = AnalyzerQueryScope::new(&analyzer);
                 if unproven {
                     analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                        reason: "incomplete",
-                        cause: Some(DerivationExecutionCause::Provider),
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::Incomplete),
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
                     });
                 }
                 row.read_completion().is_err()
@@ -9462,6 +12529,7 @@ mod read_ledger_scope_tests {
         let analyzer = MultiAnalyzer::default();
         let (_, clean) = QueryReadReceipt::capture_deferred(&analyzer, || ());
         assert!(clean.reusable());
+        assert!(clean.reads_allow_request_replay());
 
         let (_, execution_dependent) = QueryReadReceipt::capture_deferred(&analyzer, || {
             let mut limits = crate::analyzer::semantic::SemanticBudget::default().limits();
@@ -9478,12 +12546,100 @@ mod read_ledger_scope_tests {
         });
         assert!(execution_dependent.incomplete_reasons().is_empty());
         assert!(!execution_dependent.reusable());
+        assert!(!execution_dependent.reads_allow_request_replay());
 
         let (_, refused) = QueryReadReceipt::capture_deferred(&analyzer, || {
             analyzer.refuse_read_reuse();
         });
         assert!(refused.incomplete_reasons().is_empty());
         assert!(!refused.reusable());
+        assert!(refused.reads_allow_request_replay());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13024: an execution dependence was explained on a ledger whose completion never received its reason"
+    )]
+    fn explained_provenance_crosses_ledgers_only_where_the_reasons_reached() {
+        use super::{
+            AnalyzerQueryScope, IAnalyzer, QueryReadIncomplete, QueryReadReceipt,
+            capture_query_reads,
+        };
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::memo_attribution::ExecutionDependenceProvenance::{
+            Explained, Unexplained,
+        };
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
+        use brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOrigin;
+
+        let analyzer = MultiAnalyzer::default();
+        let reason = QueryReadIncomplete::ProofStopped {
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionOpenBoundary),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
+        };
+        let stable_gap = QueryReadIncomplete::GapOrigin(ResolutionGapOrigin::Extracted(
+            ResolutionGapKind::GeneratedItemSurface,
+        ));
+        let record =
+            |reason: &QueryReadIncomplete| analyzer.record_query_incomplete(reason.clone());
+        // A nested live capture records the reason; the closing forward carries
+        // the mark into the capture around it.
+        let nested = || {
+            let (_, reads) = capture_query_reads(&analyzer, || record(&reason));
+            assert_eq!(reads.execution_provenance(), Explained);
+        };
+        let holds_execution_reason = |receipt: &QueryReadReceipt| {
+            receipt
+                .incomplete_reasons()
+                .iter()
+                .any(|reason| reason.execution_cause().is_some())
+        };
+
+        // The reason reaches the outer completion: explained, and the receiving
+        // receipt holds the reason that explains it.
+        let (_, reached) = QueryReadReceipt::capture_deferred(&analyzer, nested);
+        assert_eq!(reached.channels().execution_provenance, Explained);
+        assert!(holds_execution_reason(&reached));
+
+        // An advisory scope owns no ledger but stops delivery. Inside the
+        // capture, it hides the reason from the receiving completion, so the
+        // forwarded mark is bare, and a stable operational reason recorded
+        // directly on the capture cannot stand in for it.
+        let (_, hidden) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            record(&stable_gap);
+            record(&reason);
+            let _advisory = AnalyzerQueryScope::for_advisory_read(&analyzer);
+            nested();
+        });
+        assert_eq!(hidden.channels().execution_provenance, Unexplained);
+        assert!(!hidden.reusable_for_stopped_drop_proof());
+
+        // Outside the capture the same scope is no obstacle.
+        let (_, outside) = {
+            let _advisory = AnalyzerQueryScope::for_advisory_read(&analyzer);
+            QueryReadReceipt::capture_deferred(&analyzer, || {
+                record(&stable_gap);
+                nested();
+            })
+        };
+        assert_eq!(outside.channels().execution_provenance, Explained);
+        assert!(holds_execution_reason(&outside));
+        assert!(outside.reusable_for_stopped_drop_proof());
+
+        // A receipt replay delivers its reasons and channels together, so it
+        // obeys the same reach: hidden behind an advisory scope inside the
+        // capture, its mark is bare there.
+        let (_, source) = QueryReadReceipt::capture_deferred(&analyzer, || record(&reason));
+        assert_eq!(source.channels().execution_provenance, Explained);
+        let (_, replayed) =
+            QueryReadReceipt::capture_deferred(&analyzer, || source.replay(&analyzer));
+        assert_eq!(replayed.channels().execution_provenance, Explained);
+        assert!(holds_execution_reason(&replayed));
+        let (_, hidden_replay) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let _advisory = AnalyzerQueryScope::for_advisory_read(&analyzer);
+            source.replay(&analyzer);
+        });
+        assert_eq!(hidden_replay.channels().execution_provenance, Unexplained);
     }
 
     #[test]
@@ -9885,8 +13041,8 @@ mod read_ledger_scope_tests {
         let stable =
             QueryReadIncomplete::SemanticEvidenceGap("nested-call result arity unavailable".into());
         let operational = QueryReadIncomplete::ProofStopped {
-            reason: "resolution_unsupported_semantic",
-            cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         };
         let own = QueryReadIncomplete::SemanticEvidenceGap("read by the nested scope".into());
         analyzer.record_query_incomplete(stable.clone());
@@ -10174,17 +13330,41 @@ mod read_ledger_scope_tests {
         use super::{AnalyzerQueryScope, IAnalyzer};
         let head = crate::analyzer::MultiAnalyzer::default();
         let base = crate::analyzer::MultiAnalyzer::default();
-        let _head = AnalyzerQueryScope::with_active_semantic_model_snapshot(&head, None);
+        let _head = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &head,
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                None,
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::NoModels,
+            ),
+        );
         assert!(matches!(
             head.active_query_semantic_model_snapshot(),
             Some(None)
         ));
 
+        let base_input = crate::analyzer::semantic_model::SemanticModelInput::capture(&base);
         let _fill = AnalyzerQueryScope::for_retained_fill(&base);
-        assert!(base.active_query_semantic_model_snapshot().is_none());
-        assert!(base.active_query_semantic_model_overlay().is_none());
+        // Every fill now owns its analyzer's complete input, including known
+        // absence. Its origin must be base's, never the enclosing head's.
+        let fill_input = base.active_query_semantic_model_input().unwrap();
+        assert!(fill_input.same_input(&base_input));
+        assert!(!fill_input.same_input(&head.active_query_semantic_model_input().unwrap()));
+        assert!(matches!(
+            base.active_query_semantic_model_snapshot(),
+            Some(None)
+        ));
+        assert!(matches!(
+            base.active_query_semantic_model_overlay(),
+            Some(None)
+        ));
 
-        let _base = AnalyzerQueryScope::with_active_semantic_model_snapshot(&base, None);
+        let _base = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &base,
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                None,
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::NoModels,
+            ),
+        );
         let _base_fill = AnalyzerQueryScope::for_retained_fill(&base);
         assert!(matches!(
             base.active_query_semantic_model_snapshot(),
@@ -10285,6 +13465,58 @@ mod read_ledger_scope_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17774: empty attribution leaked reads to attached ledgers"
+    )]
+    fn empty_attribution_isolates_attached_ledger_reads() {
+        use super::{AnalyzerQueryScope, IAnalyzer, ReadAttribution};
+        use brokk_bifrost_core::analyzer::carried_context::{
+            self, CarriedContext, EvaluationExecution,
+        };
+
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let absent = CarriedContext::current();
+        let ledger = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+        let key = |label: &[u8]| ReadKey::Configuration(StableDigest::sha256(label));
+        let empty = key(b"empty");
+        let scoped = key(b"scoped");
+        let transported = key(b"transported absence");
+        let fallback = key(b"fallback");
+        let metadata = key(b"metadata fallback");
+        {
+            let _empty = carried_context::push(None);
+            analyzer.record_read(empty.clone());
+        }
+        {
+            let _empty = ReadAttribution::for_build_phase().install();
+            analyzer.record_read(scoped.clone());
+        }
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| absent.run(|| analyzer.record_read(transported.clone())))
+                .join()
+                .unwrap();
+            threads
+                .spawn(|| {
+                    analyzer.record_read(fallback.clone());
+                    let evaluation = Arc::new(EvaluationExecution::default());
+                    let _metadata = evaluation.install();
+                    analyzer.record_read(metadata.clone());
+                })
+                .join()
+                .unwrap();
+        });
+        let keys = ledger.keys();
+        for absent in [empty, scoped, transported] {
+            assert!(!keys.contains(&absent), "unexpected read: {absent:?}");
+        }
+        for present in [fallback, metadata] {
+            assert!(keys.contains(&present), "missing control read: {present:?}");
+        }
+    }
+
+    #[test]
     fn threaded_read_attribution_is_request_local_and_transportable() {
         use super::{AnalyzerQueryScope, IAnalyzer, ReadAttribution, capture_query_reads};
         use crate::analyzer::MultiAnalyzer;
@@ -10298,6 +13530,7 @@ mod read_ledger_scope_tests {
         let key = |value: &[u8]| ReadKey::Configuration(StableDigest::sha256(value));
         let own = [key(b"owner-a"), key(b"owner-b")];
         let transported = key(b"transported");
+        let empty_transport = key(b"empty transport");
         let broadcast = key(b"broadcast");
         let nested = key(b"nested");
         std::thread::scope(|threads| {
@@ -10308,6 +13541,7 @@ mod read_ledger_scope_tests {
                     let barrier = &barrier;
                     let own = &own;
                     let transported = &transported;
+                    let empty_transport = &empty_transport;
                     let broadcast = &broadcast;
                     let nested = &nested;
                     let empty_context = &empty_context;
@@ -10350,7 +13584,8 @@ mod read_ledger_scope_tests {
                                 assert!(ledgers[0].keys().contains(nested));
                                 assert_eq!(ledgers[1].keys(), vec![own[1].clone()]);
                                 // Generic transports retain owner IDs; an explicit empty
-                                // transport masks any frame on the receiving thread.
+                                // transport masks any frame on the receiving thread and
+                                // records nowhere (#17774).
                                 helpers
                                     .spawn(|| {
                                         carried.run(|| {
@@ -10358,8 +13593,9 @@ mod read_ledger_scope_tests {
                                                 analyzer.current_thread_read_ledger().is_none()
                                             );
                                             analyzer.record_read(transported.clone());
-                                            empty_context
-                                                .run(|| analyzer.record_read(broadcast.clone()));
+                                            empty_context.run(|| {
+                                                analyzer.record_read(empty_transport.clone())
+                                            });
                                             assert!(
                                                 analyzer.current_thread_read_ledger().is_none()
                                             );
@@ -10368,7 +13604,9 @@ mod read_ledger_scope_tests {
                                     })
                                     .join()
                                     .expect("generic helper panicked");
-                                assert!(ledgers[1].keys().contains(broadcast));
+                                for ledger in ledgers {
+                                    assert!(!ledger.keys().contains(empty_transport));
+                                }
                                 helpers
                                     .spawn(|| {
                                         let _attribution = ReadAttribution::broadcast().install();
@@ -10377,6 +13615,9 @@ mod read_ledger_scope_tests {
                                     })
                                     .join()
                                     .expect("broadcast helper panicked");
+                                for ledger in ledgers {
+                                    assert!(ledger.keys().contains(broadcast));
+                                }
                             });
                         }
                         barrier.wait();
@@ -10393,6 +13634,29 @@ mod read_ledger_scope_tests {
             assert!(ledger.keys().contains(&broadcast));
         }
     }
+    #[test]
+    #[cfg(debug_assertions)]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#6522: a ledger attached after a read is outside that read's checked snapshot"
+    )]
+    fn checked_read_uses_its_recording_snapshot() {
+        use super::{
+            AnalyzerQueryScope, read_key_recorded_on_active_ledgers,
+            record_read_with_ledger_snapshot,
+        };
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let first = Arc::new(ReadLedger::new());
+        let late = Arc::new(ReadLedger::new());
+        let key = ReadKey::Configuration(StableDigest::sha256(b"checked-read"));
+        let _first = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&first));
+        let snapshot = record_read_with_ledger_snapshot(&analyzer, key.clone());
+        let _late = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&late));
+        assert!(snapshot.is_recorded());
+        assert!(!read_key_recorded_on_active_ledgers(&analyzer, &key));
+        assert!(first.keys().contains(&key));
+        assert!(!late.keys().contains(&key));
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#2445: hit checks skipped foreign-owned and broadcast ledger destinations"
@@ -10895,6 +14159,34 @@ mod memo_handle_tests {
     use crate::analyzer::{MultiAnalyzer, ReadLedger};
 
     #[test]
+    fn completion_install_counts_expose_quiet_and_unclassified_owners() {
+        let analyzer = MultiAnalyzer::default();
+        let (_, counts) = with_policy_completion_install_counts_for_test(|| {
+            let evaluation = Arc::new(PolicyCompletionOwner::default());
+            let _evaluation = evaluation.install_policy_evaluation();
+            let _ = with_quiet_read_verification(&analyzer, || ());
+            let unexpected = Arc::new(PolicyCompletionOwner::default());
+            let _unexpected = unexpected.install();
+        });
+        assert_eq!(
+            counts,
+            PolicyCompletionInstallCounts {
+                total: 3,
+                evaluations: 1,
+                quiet: 1
+            }
+        );
+        assert!(
+            counts.total > counts.evaluations + counts.quiet,
+            "unexpected installations stay visible"
+        );
+        let (_, raw) = with_policy_completion_install_counter_for_test(|| {
+            let _ = with_quiet_read_verification(&analyzer, || ());
+        });
+        assert_eq!(raw, 1, "the original counter still includes private owners");
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#11534: acknowledged policy errors leaked into sibling reads"
     )]
@@ -10915,10 +14207,10 @@ mod memo_handle_tests {
                 carried_context::request_store_failed(),
                 "acknowledgment does not recover this failed evaluation"
             );
-            let _independent = AnalyzerQueryScope::independent_answer(&analyzer, None);
+            let _independent = AnalyzerQueryScope::new(&analyzer);
             assert!(
                 carried_context::request_store_failed(),
-                "an independent answer still belongs to its failed evaluation"
+                "a nested answer scope still belongs to its failed evaluation"
             );
         }
         let second = Arc::new(PolicyCompletionOwner::default());
@@ -11048,7 +14340,7 @@ mod memo_handle_tests {
                         !carried_context::request_store_failed(),
                     );
                     let independent_clean = {
-                        let _independent = AnalyzerQueryScope::independent_answer(&analyzer, None);
+                        let _independent = AnalyzerQueryScope::new(&analyzer);
                         !carried_context::request_store_failed()
                     };
                     // Release the sibling before assertions, including on the
@@ -11177,7 +14469,7 @@ mod memo_handle_tests {
         let caches = AnalyzerSnapshotCaches::new(1024);
         let derived = caches.derived_layers() as *const _;
         let usage = caches.usage_graphs() as *const _;
-        let java = caches.java_usage_evidence() as *const _;
+        let java = caches.usage_evidence() as *const _;
         let models = caches.semantic_models() as *const _;
         let syntax = caches.runtime_syntax() as *const _;
         let structural = crate::analyzer::structural::provider::StructuralFactSnapshotCache::new(
@@ -11188,7 +14480,7 @@ mod memo_handle_tests {
         let (_, reads) = capture_query_reads(&analyzer, || {
             assert_eq!(derived, caches.derived_layers() as *const _);
             assert_eq!(usage, caches.usage_graphs() as *const _);
-            assert_eq!(java, caches.java_usage_evidence() as *const _);
+            assert_eq!(java, caches.usage_evidence() as *const _);
             assert_eq!(models, caches.semantic_models() as *const _);
             assert_eq!(syntax, caches.runtime_syntax() as *const _);
             assert_eq!(postings, structural.inner() as *const _);
@@ -11343,14 +14635,16 @@ mod model_absence_digest_test {
 mod listing_cell_receipt_tests {
     use super::*;
     use crate::analyzer::Language;
+    use crate::path_normalization::NormalizePath;
     use brokk_bifrost_core::analyzer::memo_attribution::CaptureIdentity;
     use brokk_bifrost_core::analyzer::memo_attribution::ReadChannels;
-    use brokk_bifrost_core::analyzer::project::{FilesystemProject, OverlayProject};
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
     use brokk_bifrost_core::analyzer::project_reads::{
         ErasedCapturedReads, ErasedReadAttribution, OpaqueReadReceipt, ProjectRead,
         ProjectReadReceipt, ReadCapability, without_project_reads,
     };
     use brokk_bifrost_test_macros::hardwon;
+    use std::path::Path;
 
     /// Every read a project records, as (was it an inventory read, receipt).
     type RecordedReads = Vec<(bool, String)>;
@@ -11469,15 +14763,66 @@ mod listing_cell_receipt_tests {
     }
 
     #[test]
+    fn ordinary_root_scope_keeps_its_listing_and_receipt_in_nested_scopes() {
+        let root = files();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        project.all_files_shared().unwrap(); // Consume the construction seed.
+        let request = Arc::new(AnalyzerQueryContext::root());
+        let _request = request.enter();
+        let first = project.all_files_shared().unwrap();
+        let nested = Arc::new(AnalyzerQueryContext::default());
+        assert!(Arc::ptr_eq(&request.outer_request, &nested.outer_request));
+        let _nested = nested.enter();
+        let analyzer = crate::analyzer::EmptyAnalyzer::new(project.clone());
+        capture_quiet_read_verification(&analyzer, || {
+            assert!(Arc::ptr_eq(
+                &request.outer_request,
+                &current_outer_request().expect("quiet query request")
+            ));
+        });
+        let (second, io) = brokk_bifrost_core::analyzer::project_reads::measure_project_io(|| {
+            project.all_files_shared().unwrap()
+        });
+        assert_eq!(io.walks, 0, "{io:?}");
+        assert!(Arc::ptr_eq(&first, &second));
+        let other = FilesystemProject::new(root.path()).unwrap();
+        other.all_files_shared().unwrap(); // Consume its construction seed too.
+        std::fs::write(root.path().join("new.cs"), "class New {}\n").unwrap();
+        let (other_files, io) =
+            brokk_bifrost_core::analyzer::project_reads::measure_project_io(|| {
+                other.all_files_shared().unwrap()
+            });
+        assert_eq!(io.walks, 1, "a different view must walk: {io:?}");
+        assert!(
+            other_files
+                .iter()
+                .any(|file| file.rel_path() == Path::new("new.cs"))
+        );
+        project.invalidate_cached_file_listing();
+        let (new_generation, io) =
+            brokk_bifrost_core::analyzer::project_reads::measure_project_io(|| {
+                project.all_files_shared().unwrap()
+            });
+        assert_eq!(io.walks, 1, "a new generation must walk: {io:?}");
+        assert!(
+            new_generation
+                .iter()
+                .any(|file| file.rel_path() == Path::new("new.cs"))
+        );
+        assert_same_recorded_read(direct_fill_and_hit(|| {
+            Arc::new(FilesystemProject::new(root.path()).expect("filesystem project"))
+        }));
+    }
+
+    #[test]
     #[hardwon(
         "#13799: a reused workspace listing replayed a default receipt, not the one its walk published"
     )]
-    fn reused_overlay_listing_records_the_receipt_its_walk_published() {
+    fn reused_wrapper_listing_records_the_receipt_its_walk_published() {
+        use crate::analyzer::store_support::test_support::operation_fixture_support::MutableGenerationProject;
         let root = files();
         assert_same_recorded_read(direct_fill_and_hit(|| {
-            let delegate: Arc<dyn Project> =
-                Arc::new(FilesystemProject::new(root.path()).expect("filesystem project"));
-            Arc::new(OverlayProject::new(delegate))
+            Arc::new(MutableGenerationProject::new(root.path(), Language::CSharp))
         }));
     }
 
@@ -11501,6 +14846,69 @@ mod listing_cell_receipt_tests {
             1,
             "an unsuppressed asker records the read"
         );
+    }
+
+    #[test]
+    fn quiet_host_probe_preserves_nested_root_and_work_recorders() {
+        use crate::analyzer::{EvaluationExecution, MultiAnalyzer, ReadLedger};
+
+        let root_dir = files();
+        // FilesystemProject stores the canonical root (macOS /private/var,
+        // Windows long names instead of an 8.3 TEMP spelling).
+        let root = root_dir.path().canonicalize().unwrap().normalize();
+        let project: Arc<dyn Project> =
+            Arc::new(FilesystemProject::new(root.as_path()).expect("filesystem project"));
+        let tape = recorded(project.as_ref());
+        let file = ProjectFile::new(root.as_path(), "a.cs");
+        let analyzer = MultiAnalyzer::default();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let owner = Arc::new(PolicyCompletionOwner::default());
+        let _owner = owner.install();
+        let root_reads = Arc::new(ReadLedger::new());
+        let work_reads = Arc::new(ReadLedger::new());
+        let _root = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&root_reads));
+        let _work = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&work_reads));
+        let outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let baseline = crate::analyzer::ReadKey::Configuration(
+            crate::analyzer::semantic::StableDigest::sha256(b"caller input"),
+        );
+        analyzer.record_read(baseline.clone());
+        let root_keys = root_reads.keys();
+        let work_keys = work_reads.keys();
+        assert!(root_keys.contains(&baseline));
+        assert!(work_keys.contains(&baseline));
+        let root_channels = root_reads.channels();
+        let work_channels = work_reads.channels();
+        let verdict = evaluation.verdict();
+
+        for mode in 0..3 {
+            let (snapshot, admissible) = without_project_reads(|| {
+                with_quiet_read_verification(&analyzer, || {
+                    let key = crate::analyzer::ReadKey::Configuration(
+                        crate::analyzer::semantic::StableDigest::sha256(b"private probe input"),
+                    );
+                    let _ = QueryReadReceipt::capture(&analyzer, || analyzer.record_read(key));
+                    match mode {
+                        1 => record_persistence_refusals(&analyzer, 1),
+                        2 => analyzer.record_query_failure(StoreError::new("private probe error")),
+                        _ => {}
+                    }
+                    project.read_file_snapshot(&file)
+                })
+            });
+            assert!(snapshot.is_ok());
+            assert_eq!(admissible, mode == 0);
+            assert_eq!(root_reads.keys(), root_keys);
+            assert_eq!(work_reads.keys(), work_keys);
+            assert_eq!(root_reads.channels(), root_channels);
+            assert_eq!(work_reads.channels(), work_channels);
+            assert_eq!(evaluation.verdict(), verdict);
+            assert!(owner.errors().is_empty());
+            assert!(outer.store_error().is_none());
+            assert!(outer.read_completion().is_ok());
+            assert!(tape.take().is_empty(), "probe project reads reached caller");
+        }
     }
     /// Use the production ProjectReadAttribution, including current-capture
     /// registration checks, rather than a recorder that merely logs receipts.
@@ -11534,12 +14942,547 @@ mod listing_cell_receipt_tests {
         )
     }
 
+    struct PythonConfigurationFixture;
+    impl crate::analyzer::store::StoreLanguageSupport for PythonConfigurationFixture {
+        fn is_configuration_input_path(&self, path: &std::path::Path) -> bool {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    brokk_bifrost_python::declarations::PYTHON_CONFIGURATION_INPUT_NAMES
+                        .contains(&name)
+                })
+        }
+    }
+
+    #[test]
+    #[hardwon("#18396: selected configuration reads recorded on a fresh unattributed slot")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: pinned-read test needs the raw connection to exercise the selected configuration read surface"
+    )]
+    fn selected_configuration_records_delegate_capture() {
+        use crate::analyzer::store::{WorkspaceConfigurationInput, WorkspaceId};
+        use crate::analyzer::tree_sitter_analyzer::ProjectReadRegistry;
+        use crate::analyzer::workspace::SelectedConfigurationProject;
+
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &PythonConfigurationFixture,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("pyproject.toml"), b"[live]\n").unwrap();
+        let delegate: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let bytes = b"[project]\nname = 'selected'\n";
+        let snapshot = store
+            .sync_workspace_inputs_for_workspace(
+                &WorkspaceId("a".repeat(64)),
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[WorkspaceConfigurationInput::new(
+                    "pyproject.toml".into(),
+                    bytes.to_vec().into_boxed_slice(),
+                )],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let selected = SelectedConfigurationProject::new(
+            Arc::clone(&delegate),
+            Language::Python,
+            store.clone(),
+            snapshot,
+            None,
+        );
+        // The delegate acquires its recorder after the wrapper was constructed.
+        let registries = [ProjectReadRegistry::try_new(delegate.as_ref()).unwrap()];
+        let tape = recorded(&selected);
+        let file = ProjectFile::new(&root, "pyproject.toml");
+        let (_, lookup_reads) = captured_by(&registries, || {
+            assert_eq!(
+                selected.file_by_rel_path(file.rel_path()),
+                Some(file.clone())
+            );
+        });
+        assert_eq!(tape.take().len(), 1);
+        let (_, content_reads) = captured_by(&registries, || {
+            let source = selected
+                .read_source_snapshot_limited(&file, 1024)
+                .unwrap()
+                .unwrap();
+            assert_eq!(source.source().as_bytes(), bytes);
+        });
+        assert_eq!(tape.take().len(), 1);
+        let blob = git2::Oid::hash_object(git2::ObjectType::Blob, bytes).unwrap();
+        assert_eq!(lookup_reads.keys().len(), 1);
+        assert!(matches!(
+            &lookup_reads.keys()[0],
+            crate::analyzer::ReadKey::Lookup { .. }
+        ));
+        assert_eq!(content_reads.keys().len(), 1);
+        assert!(content_reads.keys().iter().any(|key| matches!(key,
+            crate::analyzer::ReadKey::File { rel_path, blob: actual, .. }
+            if rel_path.as_ref() == "pyproject.toml" && *actual == blob
+        )));
+
+        let conn = store.read_conn().unwrap();
+        let conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads = &conn;
+        let (selected_text, selected_reads) = captured_by(&registries, || {
+            selected
+                .configuration_source_with_conn(conn, Path::new("pyproject.toml"))
+                .unwrap()
+        });
+        assert_eq!(
+            selected_text.as_deref(),
+            Some("[project]\nname = 'selected'\n")
+        );
+        assert_eq!(selected_reads.keys().len(), 1);
+        assert!(matches!(
+            &selected_reads.keys()[0],
+            crate::analyzer::ReadKey::File { rel_path, blob: actual, .. }
+            if rel_path.as_ref() == "pyproject.toml" && *actual == blob
+        ));
+
+        let (missing, absent_reads) = captured_by(&registries, || {
+            selected
+                .configuration_source_with_conn(conn, Path::new("pkg/pyproject.toml"))
+                .unwrap()
+        });
+        assert_eq!(missing, None);
+        assert_eq!(absent_reads.keys().len(), 1);
+        assert!(matches!(
+            &absent_reads.keys()[0],
+            crate::analyzer::ReadKey::PathAbsent { rel_path, .. }
+            if rel_path.as_ref() == "pkg/pyproject.toml"
+        ));
+    }
+
+    #[test]
+    #[hardwon("#18396: missing retained configuration bytes read as an absent file")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: pinned-read failure test needs the raw connection to exercise the selected configuration read surface"
+    )]
+    fn selected_configuration_store_failure_is_incomplete() {
+        use crate::analyzer::store::{WorkspaceConfigurationInput, WorkspaceId};
+        use crate::analyzer::tree_sitter_analyzer::ProjectReadRegistry;
+        use crate::analyzer::workspace::SelectedConfigurationProject;
+        use brokk_bifrost_resolution::store_api::AnalyzerStoreApi;
+
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &PythonConfigurationFixture,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let delegate: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let registries = [ProjectReadRegistry::try_new(delegate.as_ref()).unwrap()];
+        let db_path = root.join("store.sqlite");
+        let store = Arc::new(
+            crate::analyzer::store::ConcreteAnalyzerStore::open_persistent(&db_path).unwrap(),
+        );
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_for_workspace(
+                &WorkspaceId("a".repeat(64)),
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[
+                    WorkspaceConfigurationInput::new(
+                        "pyproject.toml".into(),
+                        b"[project]\n".to_vec().into_boxed_slice(),
+                    ),
+                    WorkspaceConfigurationInput::new(
+                        "Cargo.toml".into(),
+                        b"[package]\n".to_vec().into_boxed_slice(),
+                    ),
+                ],
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert!(
+            store
+                .selected_configuration_source(&snapshot, "pyproject.toml")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .selected_cargo_manifests(&snapshot)
+                .unwrap()
+                .contains_key("Cargo.toml")
+        );
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE saved_workspace_input_sources AS SELECT * FROM workspace_input_sources;
+                 DELETE FROM workspace_input_sources;",
+            )
+            .unwrap();
+        let counter_before = store.selected_failure_counter().current();
+        assert!(
+            store
+                .selected_configuration_source(&snapshot, "pyproject.toml")
+                .is_err()
+        );
+        assert_eq!(
+            store.selected_failure_counter().current(),
+            counter_before + 1
+        );
+        assert!(
+            store
+                .selected_configuration_source_length(&snapshot, "pyproject.toml")
+                .is_err()
+        );
+        assert_eq!(
+            store.selected_failure_counter().current(),
+            counter_before + 2
+        );
+        assert!(store.selected_cargo_manifests(&snapshot).is_err());
+        assert_eq!(
+            store.selected_failure_counter().current(),
+            counter_before + 3
+        );
+        {
+            let reader = store.read_conn().unwrap();
+            let pinned: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads =
+                &reader;
+            assert!(
+                pinned
+                    .selected_configuration_source(snapshot.as_pinned_ref(), "pyproject.toml")
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            store.selected_failure_counter().current(),
+            counter_before + 4
+        );
+        let cancelled = crate::CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            store
+                .selected_configuration_inputs_at_paths(
+                    &snapshot,
+                    &["pyproject.toml".to_owned()],
+                    &cancelled
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.selected_failure_counter().current(),
+            counter_before + 4
+        );
+        let selected =
+            SelectedConfigurationProject::new(delegate, Language::Python, store, snapshot, None);
+        let before = selected_store_failure_without_query_count();
+        captured_by(&registries, || {
+            let carried = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
+            std::thread::scope(|threads| {
+                threads
+                    .spawn(|| {
+                        let _language = brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(Language::Python, &PythonConfigurationFixture);
+                        carried.run(|| {
+                            assert!(
+                                selected
+                                    .file_by_rel_path(std::path::Path::new("pyproject.toml"))
+                                    .is_none()
+                            );
+                        })
+                    })
+                    .join()
+                    .unwrap();
+            });
+            assert!(matches!(
+                current_own_read_completion(),
+                Err(QueryReadIncomplete::StoreFailure(_))
+            ));
+        });
+        assert_eq!(selected_store_failure_without_query_count(), before);
+        captured_by(&registries, || {
+            assert!(
+                selected
+                    .file_by_rel_path(std::path::Path::new("pyproject.toml"))
+                    .is_none()
+            );
+            assert!(matches!(
+                current_own_read_completion(),
+                Err(QueryReadIncomplete::StoreFailure(_))
+            ));
+        });
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    let _language = brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(Language::Python, &PythonConfigurationFixture);
+                    let _request = ReadAttribution::for_request().install();
+                    assert!(
+                        selected
+                            .file_by_rel_path(std::path::Path::new("pyproject.toml"))
+                            .is_none()
+                    );
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!(selected_store_failure_without_query_count(), before + 1);
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO workspace_input_sources SELECT * FROM saved_workspace_input_sources;
+                 DROP TABLE saved_workspace_input_sources;",
+            )
+            .unwrap();
+        captured_by(&registries, || {
+            assert!(
+                selected
+                    .file_by_rel_path(std::path::Path::new("pyproject.toml"))
+                    .is_some()
+            );
+            assert!(current_own_read_completion().is_ok());
+        });
+    }
+
     fn assert_same_dependencies(
         expected: &crate::analyzer::ReadLedger,
         actual: &crate::analyzer::ReadLedger,
     ) {
         assert_eq!(actual.keys(), expected.keys());
         assert_eq!(actual.channels(), expected.channels());
+    }
+
+    #[test]
+    #[hardwon("#18470: selected configuration wrapper suppressed live subset refusal")]
+    fn selected_configuration_preserves_live_subset_listing_receipts() {
+        use crate::analyzer::tree_sitter_analyzer::ProjectReadRegistry;
+        use crate::analyzer::workspace::SelectedConfigurationProject;
+        use brokk_bifrost_core::analyzer::project::FileSetProject;
+        let root = files();
+        let live = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let inventory = live.all_files_shared().unwrap();
+        assert!(inventory.len() > 1);
+        let subset = Arc::new(
+            FileSetProject::from_listing(live.root(), ["a.cs".into()], vec![])
+                .with_live_delegate(Arc::clone(&live), inventory),
+        );
+        let wrapped = SelectedConfigurationProject::captured(
+            Arc::clone(&subset) as Arc<dyn Project>,
+            Language::CSharp,
+            Arc::new(Vec::new()),
+            &[],
+        );
+        assert!(!subset.configuration_listing_omissions_complete());
+        assert!(!wrapped.configuration_listing_omissions_complete());
+        let registries = [
+            ProjectReadRegistry::try_new(subset.as_ref()).unwrap(),
+            ProjectReadRegistry::try_new(live.as_ref()).unwrap(),
+        ];
+        let (_, direct) = captured_by(&registries, || subset.all_files_with_omissions().unwrap());
+        let (_, through_wrapper) =
+            captured_by(&registries, || wrapped.all_files_with_omissions().unwrap());
+        assert!(
+            direct.unattributed_reads() > 0,
+            "live omission must refuse reuse"
+        );
+        assert_same_dependencies(&direct, &through_wrapper);
+        let (direct_files, direct_reads) = captured_by(&registries, || subset.all_files().unwrap());
+        let (wrapped_files, wrapped_reads) =
+            captured_by(&registries, || wrapped.all_files().unwrap());
+        assert_eq!(direct_files, wrapped_files);
+        assert_same_dependencies(&direct_reads, &wrapped_reads);
+        let (direct_languages, direct_reads) =
+            captured_by(&registries, || subset.analyzer_languages());
+        let (wrapped_languages, wrapped_reads) =
+            captured_by(&registries, || wrapped.analyzer_languages());
+        assert_eq!(direct_languages, wrapped_languages);
+        assert_same_dependencies(&direct_reads, &wrapped_reads);
+    }
+
+    #[test]
+    #[hardwon("#18470: selected configuration wrapper must retain fixed subset omission evidence")]
+    fn selected_configuration_preserves_fixed_subset_omission_receipt() {
+        use crate::analyzer::semantic::read_ledger::WorkspaceFactFamily;
+        use crate::analyzer::tree_sitter_analyzer::ProjectReadRegistry;
+        use crate::analyzer::workspace::SelectedConfigurationProject;
+        use crate::analyzer::{LookupQuestion, ReadKey};
+        use brokk_bifrost_core::analyzer::project::FileSetProject;
+        let root = files();
+        let subset = Arc::new(FileSetProject::from_listing(
+            root.path(),
+            ["a.cs".into()],
+            vec![],
+        ));
+        let wrapped = SelectedConfigurationProject::captured(
+            Arc::clone(&subset) as Arc<dyn Project>,
+            Language::CSharp,
+            Arc::new(Vec::new()),
+            &[],
+        );
+        assert!(!subset.configuration_listing_omissions_complete());
+        assert!(!wrapped.configuration_listing_omissions_complete());
+        let registries = [ProjectReadRegistry::try_new(subset.as_ref()).unwrap()];
+        let (_, plain) = captured_by(&registries, || subset.all_files().unwrap());
+        let (_, direct) = captured_by(&registries, || subset.all_files_with_omissions().unwrap());
+        let (_, wrapped_reads) =
+            captured_by(&registries, || wrapped.all_files_with_omissions().unwrap());
+        assert_same_dependencies(&direct, &wrapped_reads);
+        let keys_of = |reads: &crate::analyzer::ReadLedger, wanted| {
+            reads.keys().into_iter()
+            .filter(|key| matches!(key, ReadKey::Lookup { question: LookupQuestion::WorkspaceFact { family, .. }, .. } if *family == wanted))
+            .collect::<Vec<_>>()
+        };
+        let inventory = keys_of(&direct, WorkspaceFactFamily::WorkspaceFileInventory);
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(
+            inventory,
+            keys_of(&plain, WorkspaceFactFamily::WorkspaceFileInventory)
+        );
+        assert_eq!(
+            keys_of(
+                &direct,
+                WorkspaceFactFamily::WorkspaceConfigurationOmissions
+            )
+            .len(),
+            1
+        );
+        assert_eq!(direct.keys().len(), 2);
+    }
+
+    #[test]
+    #[hardwon("#15001: strict plain listing replay lost an original source or its refusal")]
+    fn strict_live_file_set_plain_listing_replays_both_sources_and_refusal() {
+        use crate::analyzer::tree_sitter_analyzer::ProjectReadRegistry;
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, IgnoreTestEnvironment, age_ignore_test_inputs,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::measure_project_io;
+
+        let parent = tempfile::tempdir().unwrap();
+        let _env = IgnoreTestEnvironment::new(&parent.path().join("home"));
+        let root = parent.path().join("repo");
+        let repo = git2::Repository::init(&root).unwrap();
+        repo.index().unwrap().write().unwrap();
+        std::fs::write(root.join("a.cs"), "class A {}\n").unwrap();
+        std::fs::write(root.join("b.cs"), "class B {}\n").unwrap();
+        std::fs::write(root.join(".bifrostignore"), "a.cs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        let live = Arc::new(FilesystemProject::new(&root).unwrap());
+        let inventory = live.all_files_shared().unwrap(); // consume construction seed
+        let selected = FileSetProject::from_listing(live.root(), ["a.cs".into()], vec![])
+            .with_live_delegate(Arc::clone(&live), Arc::clone(&inventory));
+        assert!(inventory.len() > 1);
+
+        // Either source can register after the fill; replay must consult the
+        // original slots rather than retaining only their active recorders.
+        for selected_first in [true, false] {
+            let _request = carried_context::push_current_request_state_with_listings(
+                &carried_context::RequestListingsHandle::fresh(),
+            );
+            let first: &dyn Project = if selected_first {
+                &selected
+            } else {
+                live.as_ref()
+            };
+            let second: &dyn Project = if selected_first {
+                live.as_ref()
+            } else {
+                &selected
+            };
+            let mut registries = vec![ProjectReadRegistry::try_new(first).unwrap()];
+            let cell = WorkspaceFileListingCell::default();
+            let ((_, fill_io), fill) = captured_by(&registries, || {
+                measure_project_io(|| cell.listing(&selected).unwrap())
+            });
+            assert_eq!(fill_io.walks, 0);
+            // Another reader can acquire a live listing after the cell fills.
+            // It must not change which reads this frozen listing replays.
+            live.all_files_with_ignore_observation().unwrap();
+            let ((_, direct_io), direct) = captured_by(&registries, || {
+                measure_project_io(|| selected.all_files_with_omissions().unwrap())
+            });
+            assert_eq!(direct_io.walks, 0);
+            assert_same_dependencies(&direct, &fill);
+            if selected_first {
+                assert_eq!(direct.keys().len(), 1);
+                assert!(direct.is_bounded());
+            } else {
+                assert!(
+                    direct.unattributed_reads() > 0,
+                    "the live inventory was not acquired"
+                );
+                assert!(!direct.is_bounded());
+            }
+
+            registries.push(ProjectReadRegistry::try_new(second).unwrap());
+            let ((_, direct_io), both_direct) = captured_by(&registries, || {
+                measure_project_io(|| selected.all_files_with_omissions().unwrap())
+            });
+            let ((_, hit_io), both_hit) = captured_by(&registries, || {
+                measure_project_io(|| cell.listing(&selected).unwrap())
+            });
+            assert_eq!(direct_io.walks, 0);
+            assert_eq!(hit_io.walks, 0);
+            assert_eq!(
+                both_direct.keys().len(),
+                1,
+                "selected membership remains certified"
+            );
+            assert!(
+                both_direct.unattributed_reads() > 0,
+                "live membership must fail closed"
+            );
+            assert_same_dependencies(&both_direct, &both_hit);
+
+            let suppressed_cell = WorkspaceFileListingCell::default();
+            let ((_, suppressed_io), suppressed) = captured_by(&registries, || {
+                measure_project_io(|| {
+                    without_project_reads(|| suppressed_cell.listing(&selected).unwrap())
+                })
+            });
+            assert_eq!(suppressed_io.walks, 0);
+            assert!(suppressed.keys().is_empty());
+            assert_eq!(suppressed.channels(), ReadChannels::default());
+            let ((_, hit_io), hit) = captured_by(&registries, || {
+                measure_project_io(|| suppressed_cell.listing(&selected).unwrap())
+            });
+            assert_eq!(hit_io.walks, 0);
+            assert_same_dependencies(&both_direct, &hit);
+
+            // The plain read does not reacquire live membership even after
+            // invalidation; replay must preserve the same refusal channels.
+            live.invalidate_cached_file_listing();
+            let invalidated_cell = WorkspaceFileListingCell::default();
+            let ((_, direct_io), direct) = captured_by(&registries, || {
+                measure_project_io(|| selected.all_files_with_omissions().unwrap())
+            });
+            let ((_, fill_io), fill) = captured_by(&registries, || {
+                measure_project_io(|| invalidated_cell.listing(&selected).unwrap())
+            });
+            let ((_, hit_io), hit) = captured_by(&registries, || {
+                measure_project_io(|| invalidated_cell.listing(&selected).unwrap())
+            });
+            assert_eq!((direct_io.walks, fill_io.walks, hit_io.walks), (0, 0, 0));
+            assert_eq!(direct.keys().len(), 1);
+            assert!(direct.unattributed_reads() > 0);
+            assert_same_dependencies(&direct, &fill);
+            assert_same_dependencies(&direct, &hit);
+        }
     }
 
     #[test]
@@ -11893,8 +15836,8 @@ mod listing_cell_receipt_tests {
             );
             let getters = project.workspace_file_listing_count();
             let (hit, io) = measure_project_io(|| cell.listing(&project).unwrap());
-            assert!(Arc::ptr_eq(&filled.0, &hit.0));
-            assert!(Arc::ptr_eq(&filled.1, &hit.1));
+            assert!(Arc::ptr_eq(filled.files(), hit.files()));
+            assert!(Arc::ptr_eq(filled.omissions(), hit.omissions()));
             assert_eq!(
                 project.workspace_file_listing_count(),
                 getters,
@@ -12019,24 +15962,24 @@ mod listing_cell_receipt_tests {
             let cell = WorkspaceFileListingCell::default();
             let (returned_a, fill_a) = captured_by(&registries, || cell.listing(&source).unwrap());
             watcher.join().unwrap();
-            assert_eq!(returned_a.0, direct_a.0);
+            assert_eq!(returned_a.files(), direct_a.files());
             assert_same_dependencies(&reads_a, &fill_a);
             let (returned_b, fill_b) = captured_by(&registries, || cell.listing(&source).unwrap());
             assert_eq!(
-                returned_b.0.len(),
-                returned_a.0.len() + 1,
+                returned_b.files().len(),
+                returned_a.files().len() + 1,
                 "the invalidated answer must not fill a slot under the new revision"
             );
-            assert!(returned_b.0.iter().any(|file| file.rel_path().file_name() == Some(std::ffi::OsStr::new("new.cs"))));
+            assert!(returned_b.files().iter().any(|file| file.rel_path().file_name() == Some(std::ffi::OsStr::new("new.cs"))));
             let (direct_b, reads_b) =
                 captured_by(&registries, || delegate.all_files_with_omissions().unwrap());
-            assert_eq!(returned_b.0, direct_b.0);
+            assert_eq!(returned_b.files(), direct_b.files());
             assert_same_dependencies(&reads_b, &fill_b);
             assert_ne!(reads_a.keys(), reads_b.keys());
             let ((hit_b, io), hit_reads) = captured_by(&registries, || {
                 measure_project_io(|| cell.listing(&source).unwrap())
             });
-            assert!(Arc::ptr_eq(&returned_b.0, &hit_b.0));
+            assert!(Arc::ptr_eq(returned_b.files(), hit_b.files()));
             assert_same_dependencies(&reads_b, &hit_reads);
             assert_eq!(source.getters.load(Ordering::Relaxed), 2);
             assert_eq!(io.walks, 0);
@@ -12112,12 +16055,14 @@ mod listing_cell_receipt_tests {
         });
 
         let changed = BTreeSet::from([ProjectFile::new(project.root(), ".bifrostignore")]);
-        // Pending revalidation with unchanged rules preserves the listing pair's
-        // Arc storage allocations as well as view_stamp and walk lineage.
+        // Pending revalidation with unchanged rules preserves the listing's
+        // outer handle and Arc storage allocations as well as view_stamp and
+        // walk lineage.
         project.revalidate_symlink_omissions(&changed);
         let (same_rules_filled, _) = captured_by(&registries, || cell.listing(project).unwrap());
-        assert!(Arc::ptr_eq(&old.0, &same_rules_filled.0));
-        assert!(Arc::ptr_eq(&old.1, &same_rules_filled.1));
+        assert!(old.ptr_eq(&same_rules_filled));
+        assert!(Arc::ptr_eq(old.files(), same_rules_filled.files()));
+        assert!(Arc::ptr_eq(old.omissions(), same_rules_filled.omissions()));
         assert_eq!(project.view_stamp(), generic);
 
         std::fs::write(
@@ -12166,18 +16111,21 @@ mod listing_cell_receipt_tests {
         assert_ne!(pending, initial_stamp);
         assert_ne!(repeated, pending);
         assert!(direct_reads.is_bounded());
-        assert_eq!(filled.0, direct.0);
-        assert_eq!(filled.0, old.0);
-        assert_eq!(filled.1, old.1);
+        assert_eq!(filled.files(), direct.files());
+        assert_eq!(filled.files(), old.files());
+        assert_eq!(filled.omissions(), old.omissions());
         // Changing .bifrostignore moves the rules digest even when every listed
-        // decision stays equal, so the cache rotates the pair's Arc identities
-        // to stop `old` from binding to the newer rules (#13095), while keeping
-        // view_stamp and walk lineage unchanged.
-        assert!(!Arc::ptr_eq(&old.0, &filled.0));
-        assert!(!Arc::ptr_eq(&old.1, &filled.1));
+        // decision stays equal, so the cache replaces the outer handle (and
+        // gives the omissions a fresh allocation, the symlink recheck's
+        // staleness token) to stop `old` from binding to the newer rules
+        // (#13095), while sharing the equal file set and keeping view_stamp
+        // and walk lineage unchanged.
+        assert!(!old.ptr_eq(&filled));
+        assert!(Arc::ptr_eq(old.files(), filled.files()));
+        assert!(!Arc::ptr_eq(old.omissions(), filled.omissions()));
         assert!(project.bind_listing(&old).is_err());
         assert!(project.bind_listing(&filled).is_ok());
-        assert!(Arc::ptr_eq(&filled.0, &hit.0));
+        assert!(filled.ptr_eq(&hit));
         assert_eq!(project.view_stamp(), generic);
         assert_eq!(project.file_listing_stamp(), repeated);
         assert_eq!(
@@ -12203,7 +16151,7 @@ mod listing_cell_receipt_tests {
         assert!(!failed_direct.is_bounded());
         assert!(
             project
-                .ignore_observation_for_files(&failed_listing.0)
+                .ignore_observation_for_files(failed_listing.files())
                 .is_err()
         );
         assert!(matches!(
@@ -12251,13 +16199,13 @@ mod listing_cell_receipt_tests {
         let ((changed, io), first_reads) = captured_by(&registries, || {
             measure_project_io(|| cell.listing(project).unwrap())
         });
-        assert_eq!(changed.0.len(), old.0.len() + 1);
+        assert_eq!(changed.files().len(), old.files().len() + 1);
         assert_ne!(project.view_stamp(), before);
         assert_eq!(io.walks, 1);
         let ((cached, io), next_reads) = captured_by(&registries, || {
             measure_project_io(|| cell.listing(project).unwrap())
         });
-        assert!(Arc::ptr_eq(&changed.0, &cached.0));
+        assert!(Arc::ptr_eq(changed.files(), cached.files()));
         assert_same_dependencies(&first_reads, &next_reads);
         assert_eq!(io.walks, 0);
         let (_, final_reads) = captured_by(&registries, || cell.listing(project).unwrap());
@@ -12382,10 +16330,10 @@ mod listing_cell_receipt_tests {
         assert_same_dependencies(&direct_reads, &returned_b);
         assert_same_dependencies(&direct_reads, &hit);
         assert!(direct_reads.is_bounded());
-        assert!(Arc::ptr_eq(&value_b.0, &direct_value.0));
-        assert!(Arc::ptr_eq(&value_b.1, &direct_value.1));
-        assert!(Arc::ptr_eq(&value_b.0, &hit_value.0));
-        assert!(Arc::ptr_eq(&value_b.1, &hit_value.1));
+        assert!(Arc::ptr_eq(value_b.files(), direct_value.files()));
+        assert!(Arc::ptr_eq(value_b.omissions(), direct_value.omissions()));
+        assert!(Arc::ptr_eq(value_b.files(), hit_value.files()));
+        assert!(Arc::ptr_eq(value_b.omissions(), hit_value.omissions()));
         assert_eq!(view.getters.load(Ordering::Relaxed), 2);
         assert_eq!(view.delegate.view_stamp(), generic);
         assert_eq!(io.walks, 0);
@@ -12447,7 +16395,7 @@ mod listing_cell_receipt_tests {
         assert_eq!(fixed.file_listing_stamp().unwrap().len(), 1);
         let first = cell.listing(&fixed).unwrap();
         let second = cell.listing(&fixed).unwrap();
-        assert!(Arc::ptr_eq(&first.0, &second.0));
+        assert!(Arc::ptr_eq(first.files(), second.files()));
     }
 
     #[test]
@@ -12471,10 +16419,10 @@ mod listing_cell_receipt_tests {
         );
         assert_eq!(std::ptr::from_ref(view.as_ref()).addr(), address);
         let b = cell.listing(view.as_ref()).unwrap();
-        assert_eq!(b.0, view.all_files_shared().unwrap());
-        assert_ne!(a.0, b.0);
+        assert_eq!(*b.files(), view.all_files_shared().unwrap());
+        assert_ne!(a.files(), b.files());
         let hit = cell.listing(view.as_ref()).unwrap();
-        assert!(Arc::ptr_eq(&b.0, &hit.0));
+        assert!(Arc::ptr_eq(b.files(), hit.files()));
     }
 
     #[test]
@@ -12515,7 +16463,7 @@ mod listing_cell_receipt_tests {
             }
             fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
                 self.all_files_with_omissions()
-                    .map(|(files, _)| (*files).clone())
+                    .map(|listing| (**listing.files()).clone())
             }
             fn all_files_with_omissions(&self) -> std::io::Result<SharedWorkspaceFileListing> {
                 let _read = self.slot.inventory(self);
@@ -12561,7 +16509,7 @@ mod listing_cell_receipt_tests {
         assert!(!direct.keys().is_empty());
         assert_same_dependencies(&direct, &fill);
         assert_same_dependencies(&direct, &reads);
-        assert!(Arc::ptr_eq(&filled.0, &hit.0));
+        assert!(Arc::ptr_eq(filled.files(), hit.files()));
     }
 
     #[test]
@@ -12591,13 +16539,13 @@ mod listing_cell_receipt_tests {
             let (updated, fill) = captured_by(&registries, || cell.listing(project).unwrap());
             let (direct, reads) =
                 captured_by(&registries, || project.all_files_with_omissions().unwrap());
-            assert_eq!(updated.0.len(), old.0.len() + 1);
-            assert_eq!(updated.0, direct.0);
+            assert_eq!(updated.files().len(), old.files().len() + 1);
+            assert_eq!(updated.files(), direct.files());
             assert_same_dependencies(&reads, &fill);
             let ((hit, io), hit_reads) = captured_by(&registries, || {
                 measure_project_io(|| cell.listing(project).unwrap())
             });
-            assert!(Arc::ptr_eq(&updated.0, &hit.0));
+            assert!(Arc::ptr_eq(updated.files(), hit.files()));
             assert_same_dependencies(&reads, &hit_reads);
             assert_eq!(io.walks, 0);
         };
@@ -12616,33 +16564,12 @@ mod listing_cell_receipt_tests {
         let root = files();
         let live: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.path()).unwrap());
         let selected = SelectedConfigurationProject::captured(
-            live,
+            crate::analyzer::project_read_facade::with_project_read_slot(live),
             Language::CSharp,
             Arc::new(Vec::new()),
             &[],
         );
         check(&selected, &root.path().join("new.cs"));
-
-        // The overlay has a real mutable listing even when its delegate is an
-        // explicitly immutable file set and supplies no generic view stamp.
-        let root = files();
-        let fixed = brokk_bifrost_core::analyzer::project::FileSetProject::from_listing(
-            root.path(),
-            [std::path::PathBuf::from("a.cs")],
-            vec![],
-        );
-        let overlay = OverlayProject::new(Arc::new(fixed));
-        assert!(overlay.view_stamp().is_none());
-        let before = overlay.file_listing_stamp().unwrap();
-        let cell = WorkspaceFileListingCell::default();
-        let old = cell.listing(&overlay).unwrap();
-        assert!(overlay.set(overlay.root().join("new.cs"), "class New {}\n".to_string()));
-        assert_ne!(overlay.file_listing_stamp().unwrap(), before);
-        let updated = cell.listing(&overlay).unwrap();
-        assert_eq!(updated.0.len(), old.0.len() + 1);
-        let (hit, io) = measure_project_io(|| cell.listing(&overlay).unwrap());
-        assert!(Arc::ptr_eq(&updated.0, &hit.0));
-        assert_eq!(io.walks, 0);
     }
 }
 
@@ -12697,6 +16624,106 @@ mod captured_cause_tests {
         }
     }
 
+    fn budget_stop(scope: ProofStopScope) -> QueryReadIncomplete {
+        QueryReadIncomplete::ProofStopped {
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                "exceeded",
+            ),
+            scope,
+        }
+    }
+
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut all = Vec::new();
+        for index in 0..items.len() {
+            let mut rest = items.to_vec();
+            let head = rest.remove(index);
+            for mut tail in permutations(&rest) {
+                tail.insert(0, head.clone());
+                all.push(tail);
+            }
+        }
+        all
+    }
+
+    /// The completion, `merge_optional` and the capture merge all report the
+    /// same cause for `order`.
+    fn reported(order: &[QueryReadIncomplete]) -> QueryReadIncomplete {
+        let mut completion = QueryCompletion::capturing();
+        for reason in order {
+            completion.record_interned(CapturedCause::new(reason.clone()));
+        }
+        let from_completion = completion.completion().unwrap_err();
+        let from_merge = order
+            .iter()
+            .cloned()
+            .reduce(|first, next| {
+                QueryReadIncomplete::merge_optional(Some(first), Some(next)).unwrap()
+            })
+            .unwrap();
+        assert_eq!(from_completion, from_merge, "{order:?}");
+        from_completion
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16074: a per-site resolution stop could outrank a global stop, or lose to a content gap"
+    )]
+    fn precedence_is_global_then_per_site_then_content_in_every_order() {
+        use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
+        let site = budget_stop(ProofStopScope::PerSiteResolutionLimit);
+        let content = QueryReadIncomplete::SemanticEvidenceGap("content".into());
+        assert_eq!(site.precedence_rank(), 1);
+        assert_eq!(content.precedence_rank(), 2);
+        // Same reason and cause, a different reason, another producer's budget
+        // stop, another variant, and a store failure.
+        let globals = [
+            budget_stop(ProofStopScope::Global),
+            QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget("syntax_preparation_deadline"),
+                scope: ProofStopScope::Global,
+            },
+            QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable),
+                scope: ProofStopScope::Global,
+            },
+            QueryReadIncomplete::Cancelled,
+            QueryReadIncomplete::SemanticEvidenceUnavailable("provider".into()),
+            QueryReadIncomplete::StoreFailure(brokk_bifrost_store_api::error::StoreError::new(
+                "store",
+            )),
+        ];
+        // A per-site stop beats a content gap, and keeps its Budget cause.
+        for order in permutations(&[site.clone(), content.clone()]) {
+            let winner = reported(&order);
+            assert_eq!(winner, site, "{order:?}");
+            assert_eq!(winner.execution_cause(), Some(Cause::Budget));
+        }
+        for global in globals {
+            assert_eq!(global.precedence_rank(), 0, "{global:?}");
+            // A global stop beats a per-site stop and a content gap, alone or
+            // together, whichever was observed first.
+            for pair in [
+                vec![site.clone(), global.clone()],
+                vec![site.clone(), content.clone(), global.clone()],
+                vec![content.clone(), global.clone()],
+            ] {
+                for order in permutations(&pair) {
+                    assert_eq!(reported(&order), global, "{order:?}");
+                    let mut completion = QueryCompletion::capturing();
+                    for reason in &order {
+                        completion.record_interned(CapturedCause::new(reason.clone()));
+                    }
+                    let captured = completion.captured.as_ref().unwrap().items.clone();
+                    assert_eq!(captured.len(), order.len(), "{order:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn captured_order_equals_the_answer_order_sort() {
         let mut old = reasons();
@@ -12720,6 +16747,39 @@ mod captured_cause_tests {
                 .collect::<Vec<_>>(),
             dedup
         );
+    }
+
+    #[test]
+    fn truncated_route_gaps_have_stable_captured_order_and_completion() {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap;
+        let mut units: Vec<[u8; 32]> = (0u16..200)
+            .map(|n| {
+                let mut key = [0; 32];
+                key[..2].copy_from_slice(&n.to_be_bytes());
+                key
+            })
+            .collect();
+        let first = RustRouteEvidenceGap::units(&units);
+        units[199][1] = 200;
+        let second = RustRouteEvidenceGap::units(&units);
+        assert_eq!(first.render(), second.render());
+        let first = QueryReadIncomplete::RouteEvidenceGap(Box::new(first));
+        let second = QueryReadIncomplete::RouteEvidenceGap(Box::new(second));
+        assert_ne!(first.answer_order_key(), second.answer_order_key());
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort_by_cached_key(QueryReadIncomplete::answer_order_key);
+        for order in [
+            [first.clone(), second.clone()],
+            [second.clone(), first.clone()],
+        ] {
+            let analyzer = crate::analyzer::MultiAnalyzer::default();
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            for reason in order {
+                analyzer.record_query_incomplete(reason);
+            }
+            assert_eq!(scope.captured_read_incompleteness(), expected);
+            assert_eq!(scope.read_completion(), Err(expected[0].clone()));
+        }
     }
 }
 
@@ -12940,4 +17000,152 @@ mod request_listing_transport_tests {
         });
         assert_eq!((first, attached), (1, 0));
     }
+
+    #[test]
+    fn three_state_reuse_refusal_propagates_symmetrically_through_extend_forward_replay_and_subsumed()
+     {
+        use super::{
+            AnalyzerQueryScope, QueryReadReceipt, capture_subsumed_query_read_receipt_judged,
+            forward_captured_query_reads, record_named_not_retained_derivation_refusal,
+        };
+        use crate::analyzer::{MultiAnalyzer, ReadLedger};
+        use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
+
+        let analyzer = MultiAnalyzer::default();
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+
+        let make_receipt = |kind: u8| -> QueryReadReceipt {
+            let ((), receipt) = QueryReadReceipt::capture(&analyzer, || match kind {
+                0 => {}
+                1 => record_named_not_retained_derivation_refusal(&analyzer),
+                2 => analyzer.refuse_read_reuse(),
+                _ => unreachable!(),
+            });
+            receipt
+        };
+
+        // 1. QueryReadReceipt::extend — both orders for (clean, named), (named, named),
+        //    (named, unexplained), and (clean, unexplained).
+        for (a, b, expect_refused, expect_named_only) in [
+            (0u8, 1u8, true, true),
+            (1, 0, true, true),
+            (1, 1, true, true),
+            (1, 2, true, false),
+            (2, 1, true, false),
+            (0, 2, true, false),
+            (2, 0, true, false),
+        ] {
+            let mut combined = make_receipt(a);
+            let other = make_receipt(b);
+            combined.extend(&other);
+            let ch = combined.channels();
+            assert_eq!(
+                (ch.reuse_refused, ch.named_not_retained_reuse_only),
+                (expect_refused, expect_named_only),
+                "extend({a}, {b}) -> {ch:?}"
+            );
+        }
+
+        // 2. forward_captured_query_reads — both orders.
+        for (a, b, expect_refused, expect_named_only) in [
+            (0u8, 1u8, true, true),
+            (1, 0, true, true),
+            (1, 1, true, true),
+            (1, 2, true, false),
+            (2, 1, true, false),
+        ] {
+            let enclosing = ReadLedger::default();
+            let first = ReadLedger::default();
+            let second = ReadLedger::default();
+            match a {
+                1 => first.refuse_read_reuse_named_not_retained(),
+                2 => first.refuse_read_reuse(),
+                _ => {}
+            }
+            match b {
+                1 => second.refuse_read_reuse_named_not_retained(),
+                2 => second.refuse_read_reuse(),
+                _ => {}
+            }
+            forward_captured_query_reads(&enclosing, &first);
+            forward_captured_query_reads(&enclosing, &second);
+            let ch = enclosing.channels();
+            assert_eq!(
+                (ch.reuse_refused, ch.named_not_retained_reuse_only),
+                (expect_refused, expect_named_only),
+                "forward({a}, {b}) -> {ch:?}"
+            );
+        }
+
+        // 3. QueryReadReceipt::replay — both orders (both Captured and Retained receipts).
+        for retain in [false, true] {
+            for (a, b, expect_refused, expect_named_only) in [
+                (0u8, 1u8, true, true),
+                (1, 0, true, true),
+                (1, 1, true, true),
+                (1, 2, true, false),
+                (2, 1, true, false),
+            ] {
+                let mut ra = make_receipt(a);
+                let mut rb = make_receipt(b);
+                if retain {
+                    ra.retain_root();
+                    rb.retain_root();
+                }
+                let ((), outer) = QueryReadReceipt::capture(&analyzer, || {
+                    ra.replay(&analyzer);
+                    rb.replay(&analyzer);
+                });
+                let ch = outer.channels();
+                assert_eq!(
+                    (ch.reuse_refused, ch.named_not_retained_reuse_only),
+                    (expect_refused, expect_named_only),
+                    "replay(retain={retain}, {a}, {b}) -> {ch:?}"
+                );
+            }
+        }
+
+        // 4. capture_subsumed_query_read_receipt_judged — both orders.
+        for (a, b, expect_refused, expect_named_only) in [
+            (0u8, 1u8, true, true),
+            (1, 0, true, true),
+            (1, 1, true, true),
+            (1, 2, true, false),
+            (2, 1, true, false),
+        ] {
+            let ((), outer) = QueryReadReceipt::capture(&analyzer, || {
+                for step in [a, b] {
+                    let ((), sub_reads) =
+                        capture_subsumed_query_read_receipt_judged(&analyzer, || {
+                            match step {
+                                1 => record_named_not_retained_derivation_refusal(&analyzer),
+                                2 => analyzer.refuse_read_reuse(),
+                                _ => {}
+                            }
+                            ((), ReuseVerdict::Content)
+                        });
+                    match step {
+                        0 => assert!(!sub_reads.channels.reuse_refused),
+                        1 => {
+                            assert!(sub_reads.channels.reuse_refused);
+                            assert!(sub_reads.channels.named_not_retained_reuse_only);
+                        }
+                        2 => {
+                            assert!(sub_reads.channels.reuse_refused);
+                            assert!(!sub_reads.channels.named_not_retained_reuse_only);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            });
+            let ch = outer.channels();
+            assert_eq!(
+                (ch.reuse_refused, ch.named_not_retained_reuse_only),
+                (expect_refused, expect_named_only),
+                "subsumed({a}, {b}) -> {ch:?}"
+            );
+        }
+    }
 }
+
+pub(crate) mod gap_sweep_receipts;

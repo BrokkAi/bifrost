@@ -13,13 +13,33 @@ pub(super) struct TargetMap {
     pub owners: BTreeMap<CrateKey, PathBuf>,
     pub claimed_paths: BTreeSet<PathBuf>,
     pub configurations: BTreeMap<CrateKey, [u8; 32]>,
+    pub(super) unknown_owner_directories: BTreeSet<PathBuf>,
+    pub(super) unknown_owner_global: bool,
 }
 
 impl TargetMap {
+    /// A missing eligible summary cannot prove that any path in its package
+    /// is unclaimed. An unknown owner makes all detached ownership uncertain.
+    pub fn note_unknown_owner(&mut self, unit: &CrateKey) {
+        match self.owners.get(unit).and_then(|manifest| manifest.parent()) {
+            Some(directory) => {
+                self.unknown_owner_directories
+                    .insert(directory.to_path_buf());
+            }
+            None => self.unknown_owner_global = true,
+        }
+    }
+
     pub fn suppresses_detached(&self, path: &Path) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         super::super::rust_claim_work::observe("membership", |work| work.membership_probes += 1);
-        if self.claimed_paths.contains(path) {
+        if self.unknown_owner_global
+            || (!self.unknown_owner_directories.is_empty()
+                && path
+                    .ancestors()
+                    .any(|directory| self.unknown_owner_directories.contains(directory)))
+            || self.claimed_paths.contains(path)
+        {
             return true;
         }
         Self::admitted_by_package(
@@ -246,20 +266,34 @@ impl TargetMap {
         mut units: BTreeMap<CrateKey, route_inputs::PreparedUnitInput>,
         witnesses: &Connection,
     ) -> Result<(BTreeMap<PathBuf, PreparedPackageInputs>, bool)> {
-        let mut live = schedule
-            .prepare_cached("SELECT crate_key, topology_id FROM temp.rust_schedule_live")?;
-        for row in live.query_map([], |row| Ok((row.get::<_, CrateKey>(0)?, row.get(1)?)))? {
-            let (key, topology) = row?;
-            if self.owners.contains_key(&key) {
-                units.insert(
-                    key,
-                    route_inputs::PreparedUnitInput {
-                        configuration: self.configurations[&key],
-                        value: route_inputs::PreparedUnitValue::Healthy { topology },
-                    },
-                );
+        // Only a unit with an admitted summary may contribute a healthy route
+        // input. Withhold an input without an admitted summary so the
+        // package receipt is written complete = 0, and never reinterpret the
+        // missing summary as an intentionally unavailable target.
+        let mut live =
+            schedule.prepare_cached("SELECT crate_key, summary_id FROM temp.rust_schedule_live")?;
+        let mut admitted = std::collections::BTreeSet::new();
+        for row in live.query_map([], |row| {
+            Ok((row.get::<_, CrateKey>(0)?, row.get::<_, Option<i64>>(1)?))
+        })? {
+            let (key, summary) = row?;
+            if let Some(summary) = summary {
+                admitted.insert(key);
+                if self.owners.contains_key(&key) {
+                    units.insert(
+                        key,
+                        route_inputs::PreparedUnitInput {
+                            configuration: self.configurations[&key],
+                            value: route_inputs::PreparedUnitValue::Healthy { summary },
+                        },
+                    );
+                }
             }
         }
+        units.retain(|key, unit| {
+            !matches!(&unit.value, route_inputs::PreparedUnitValue::Healthy { .. })
+                || admitted.contains(key)
+        });
         let complete = self.owners.keys().all(|key| units.contains_key(key));
         let mut by_package = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (key, input) in units {
@@ -498,8 +532,14 @@ const RECEIPT_SQL: &str = "SELECT EXISTS(
 /// projection intervals for the exact revision and producer. A partial receipt
 /// records a finished attempt.
 ///
+/// This is the P2b negative certificate: "an absent complete witness never
+/// means no claims". A reader that treats a witness or claim MISS as proof that
+/// an edit cannot affect a unit must hold a `CompleteRouteReceipt`, which only
+/// this lookup constructs (see `effective_claim_exists`). Scoped reconcile does
+/// not need it: `admit_scoped_base` admits a finished partial receipt.
+///
 /// The reconcile marker and feature projection describe the current attempt.
-/// `covered_base` checks the marker separately. `current_publication_finished`
+/// `admit_scoped_base` checks the marker separately. `current_publication_finished`
 /// joins the marker and feature discovery at the requested revision. An
 /// unfinished same-revision attempt leaves the receipt stored but blocks
 /// reuse until a complete transaction certifies the topology again.
@@ -510,8 +550,44 @@ pub fn rust_package_route_publication_exists(
     snapshot: &WorkspaceSnapshotId,
     producer: &[u8; 32],
 ) -> Result<bool> {
+    Ok(complete_route_receipt(conn, snapshot, producer)?.is_some())
+}
+
+/// Proof that a complete route receipt exists at `revision` for `producer`.
+/// Only `complete_route_receipt` constructs one.
+pub(in crate::analyzer::store) struct CompleteRouteReceipt {
+    workspace_id: String,
+    generation: i64,
+    revision: i64,
+    producer: [u8; 32],
+}
+
+impl CompleteRouteReceipt {
+    /// The readers that take a receipt assert it is for the snapshot they read
+    /// and the producer whose claims they query: a complete receipt of another
+    /// producer certifies nothing about this producer's claims.
+    pub(in crate::analyzer::store) fn assert_covers(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        producer: &[u8; 32],
+    ) {
+        assert!(
+            self.workspace_id == snapshot.workspace_id.as_str()
+                && self.generation == snapshot.generation.0
+                && self.revision == snapshot.revision
+                && &self.producer == producer,
+            "complete route receipt does not cover {snapshot:?} for producer {producer:?}"
+        );
+    }
+}
+
+pub(in crate::analyzer::store) fn complete_route_receipt(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    producer: &[u8; 32],
+) -> Result<Option<CompleteRouteReceipt>> {
     assert_eq!(snapshot.lang, "rust");
-    Ok(conn.prepare_cached(RECEIPT_SQL)?.query_row(
+    let complete: bool = conn.prepare_cached(RECEIPT_SQL)?.query_row(
         params![
             snapshot.workspace_id.as_str(),
             snapshot.generation.0,
@@ -519,7 +595,13 @@ pub fn rust_package_route_publication_exists(
             producer
         ],
         |row| row.get(0),
-    )?)
+    )?;
+    Ok(complete.then(|| CompleteRouteReceipt {
+        workspace_id: snapshot.workspace_id.as_str().to_owned(),
+        generation: snapshot.generation.0,
+        revision: snapshot.revision,
+        producer: *producer,
+    }))
 }
 
 const FINISHED_RECEIPT_SQL: &str = "SELECT EXISTS(
@@ -573,56 +655,54 @@ pub(in crate::analyzer::store) fn withdraw_route_receipts_from(
     Ok(())
 }
 
-const EXPECTED_TOPOLOGIES_SCHEMA: &str =
-    "CREATE TEMP TABLE IF NOT EXISTS rust_route_expected_topologies(
- crate_key BLOB PRIMARY KEY, topology_id INTEGER NOT NULL
+const EXPECTED_SUMMARIES_SCHEMA: &str =
+    "CREATE TEMP TABLE IF NOT EXISTS rust_route_expected_summaries(
+ crate_key BLOB PRIMARY KEY, summary_id INTEGER
 ) WITHOUT ROWID, STRICT";
 
-// M6b carries published summary attachments in the absence of a legacy
-// compatibility interval. Their sealed topology is still visible to the pass.
-// A conflicting or extra compatibility interval must fail the comparison.
-const TOPOLOGY_SET_DIFFERS_SQL: &str = "WITH compatibility AS MATERIALIZED (
- SELECT crate_key,topology_id FROM rust_crate_versions
- WHERE workspace_id=?1 AND lang='rust' AND generation=?2
-   AND valid_from<=?3 AND (valid_until IS NULL OR ?3<valid_until)
-), visible AS MATERIALIZED (
- SELECT crate_key,topology_id FROM compatibility
- UNION ALL
- SELECT version.unit_key,attachment.topology_id
+// The expected set is the exact admitted summary of
+// each live scheduler unit. A NULL slot never matches a visible summary.
+const SUMMARY_SET_DIFFERS_SQL: &str = concat!("WITH visible_summaries AS MATERIALIZED (
+ SELECT version.unit_key AS crate_key,version.summary_id
  FROM resolution_unit_summary_versions AS version
+ JOIN resolution_unit_summaries AS candidate ON candidate.summary_id=version.summary_id
  JOIN rust_resolution_unit_summary_versions AS attachment
-   USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
- JOIN resolution_unit_summaries AS summary ON summary.summary_id=version.summary_id
- JOIN rust_resolution_unit_summary_contexts AS context ON context.summary_id=summary.summary_id
- JOIN rust_crate_topologies AS topology
-   ON topology.topology_id=attachment.topology_id AND topology.crate_key=version.unit_key
+   ON attachment.workspace_id=version.workspace_id AND attachment.lang=version.lang
+  AND attachment.generation=version.generation AND attachment.unit_key=version.unit_key
+  AND attachment.profile_digest=version.profile_digest
+  AND attachment.valid_from=version.valid_from AND attachment.summary_id=version.summary_id
+ JOIN rust_unit_manifest_bindings AS roster
+   ON roster.workspace_id=version.workspace_id AND roster.lang=version.lang
+  AND roster.generation=version.generation AND roster.unit_key=version.unit_key
+  AND roster.eligible=1 AND roster.valid_from<=?3
+  AND (roster.valid_until IS NULL OR ?3<roster.valid_until)
  WHERE version.workspace_id=?1 AND version.lang='rust' AND version.generation=?2
    AND version.profile_digest=zeroblob(32)
    AND version.valid_from<=?3 AND (version.valid_until IS NULL OR ?3<version.valid_until)
-   AND summary.lang='rust' AND summary.unit_kind='rust_crate' AND summary.unit_key=version.unit_key
-   AND summary.publication_state='complete' AND summary.derivation_identity=?4
-   AND summary.producer_epoch=(SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='rust')
-   AND NOT EXISTS(SELECT 1 FROM compatibility WHERE crate_key=version.unit_key)
+   AND candidate.lang='rust' AND candidate.unit_kind='rust_crate'
+   AND candidate.unit_key=version.unit_key
+   AND candidate.derivation_identity=?4
+   AND candidate.producer_epoch=(SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='rust')
+   AND ", super::super::unit_summaries::summary_intact!(), "
 )
-SELECT EXISTS(
- SELECT crate_key,topology_id FROM visible
- EXCEPT SELECT crate_key,topology_id FROM temp.rust_route_expected_topologies
-) OR EXISTS(
- SELECT crate_key,topology_id FROM temp.rust_route_expected_topologies
- EXCEPT SELECT crate_key,topology_id FROM visible
-) OR (SELECT count(*) FROM visible)<>(SELECT count(*) FROM temp.rust_route_expected_topologies)";
+SELECT EXISTS(SELECT crate_key,summary_id FROM visible_summaries
+              EXCEPT SELECT crate_key,summary_id FROM temp.rust_route_expected_summaries
+              WHERE summary_id IS NOT NULL)
+ OR EXISTS(SELECT crate_key,summary_id FROM temp.rust_route_expected_summaries
+           WHERE summary_id IS NOT NULL
+           EXCEPT SELECT crate_key,summary_id FROM visible_summaries)");
 
-pub(super) fn topology_set_matches(
+pub(super) fn summary_set_matches(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     schedule: &Connection,
 ) -> Result<bool> {
-    conn.prepare_cached(EXPECTED_TOPOLOGIES_SCHEMA)?
+    conn.prepare_cached(EXPECTED_SUMMARIES_SCHEMA)?
         .execute([])?;
     let mut staged =
-        schedule.prepare_cached("SELECT crate_key, topology_id FROM temp.rust_schedule_live")?;
+        schedule.prepare_cached("SELECT crate_key, summary_id FROM temp.rust_schedule_live")?;
     let mut rows = staged.query_map([], |row| {
-        Ok((row.get::<_, CrateKey>(0)?, row.get::<_, i64>(1)?))
+        Ok((row.get::<_, CrateKey>(0)?, row.get::<_, Option<i64>>(1)?))
     })?;
     let cancellation = crate::CancellationToken::default();
     loop {
@@ -635,13 +715,13 @@ pub(super) fn topology_set_matches(
         }
         assert!(super::super::row_batch::insert_typed_rows(
             conn,
-            "INSERT INTO temp.rust_route_expected_topologies VALUES",
+            "INSERT INTO temp.rust_route_expected_summaries VALUES",
             "(?,?)",
             &batch,
             &cancellation,
         )?);
     }
-    let differs: bool = conn.prepare_cached(TOPOLOGY_SET_DIFFERS_SQL)?.query_row(
+    let differs: bool = conn.prepare_cached(SUMMARY_SET_DIFFERS_SQL)?.query_row(
         params![
             snapshot.workspace_id.as_str(),
             snapshot.generation.0,
@@ -650,7 +730,7 @@ pub(super) fn topology_set_matches(
         ],
         |row| row.get(0),
     )?;
-    conn.prepare_cached("DELETE FROM temp.rust_route_expected_topologies")?
+    conn.prepare_cached("DELETE FROM temp.rust_route_expected_summaries")?
         .execute([])?;
     Ok(!differs)
 }
@@ -677,10 +757,13 @@ pub(super) fn finish_publication(
     Ok(())
 }
 
-const CURRENT_PUBLICATION_SQL: &str = "SELECT marker.route_publication_attempt
+const CURRENT_PUBLICATION_SQL: &str = concat!("WITH public_heads AS (", super::super::public_workspace_heads_sql!(), ") SELECT marker.route_publication_attempt
  FROM rust_package_route_publications AS receipt
  JOIN rust_crate_reconciliations AS marker USING(workspace_id,generation,revision,derivation_identity)
  JOIN rust_feature_discoveries AS feature USING(workspace_id,generation)
+ JOIN public_heads head ON head.workspace_id=receipt.workspace_id
+   AND head.lang=receipt.lang AND head.generation=receipt.generation
+   AND head.revision>=receipt.revision
  WHERE receipt.workspace_id=?1 AND receipt.lang='rust' AND receipt.generation=?2
  AND receipt.revision=?3 AND receipt.derivation_identity=?4 AND feature.publication_revision=?3
  AND marker.route_publication_attempt IS NOT NULL
@@ -691,10 +774,11 @@ const CURRENT_PUBLICATION_SQL: &str = "SELECT marker.route_publication_attempt
               AND derivation_identity=?4 AND roster='cargo')
  AND EXISTS(SELECT 1 FROM rust_unit_manifest_binding_receipts
             WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3
-              AND derivation_identity=?4 AND roster='detached')";
+              AND derivation_identity=?4 AND roster='detached')");
 
 // A partial receipt still records a successful attempt at the identical
-// revision. Scoped carry continues to require the complete-receipt lookup.
+// revision. Scoped carry admits it too (`admit_scoped_base`); only a P2b
+// witness-miss reader needs the complete receipt.
 pub(in crate::analyzer::store) fn current_publication_finished(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
@@ -715,22 +799,106 @@ pub(in crate::analyzer::store) fn current_publication_finished(
         .map(|attempt| PublicationFence::published(snapshot, producer, attempt)))
 }
 
-pub(super) fn covered_base(conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<bool> {
+/// Whether a scoped pass may start from `base` and run at `current`. Returns
+/// the reason a full pass is needed, or `None` when the base is admitted. Every
+/// refusal is noted by `admit_scoped_base`.
+///
+/// The base is admitted when its reconcile marker is current for the producer
+/// with no active attempt, a FINISHED route receipt exists for it (complete or
+/// partial), nothing was published after it, and the workspace listing
+/// certificate at `current` equals the one at `base`.
+///
+/// Soundness (#15954). A partial receipt (`complete=0`) is admitted because the
+/// scoped pass does not trust carried incompleteness: `declared_inputs::hydrate`
+/// re-proves every carried unit against the current snapshot (member OIDs, the
+/// probe recipe with its source-fact publication state, the listing digest,
+/// manifests, host cfg and feature projection), and a unit whose proof fails is
+/// re-admitted as proof_unknown and re-derived. What this guard still protects
+/// against is a base that is unfinished or superseded: the analyzer can advance
+/// its file selection after a failed crate reconcile, so a scoped diff is valid
+/// only against a finished predecessor with no later publication. The listing
+/// certificate (identity, failure set, bounded tree) is the one workspace-wide
+/// incompleteness input a carried topology does not recompute; equality is
+/// required at every entry point, and a missing certificate on both sides is
+/// equal.
+///
+/// Existing stores need no lever token for this relaxation: every `complete=0`
+/// base on disk was written by a full pass, because the former guard forced
+/// one, so the first scoped pass over it reads exactly the rows a full pass
+/// wrote. Receipt completeness stays the P2b negative certificate, see
+/// `rust_package_route_publication_exists`.
+fn scoped_base_refusal(
+    conn: &Connection,
+    base: &WorkspaceSnapshotId,
+    current: &WorkspaceSnapshotId,
+) -> Result<Option<&'static str>> {
     let producer = derivation_identity();
-    let current = conn
+    if base.generation != current.generation {
+        return Ok(Some("generation_changed"));
+    }
+    let marker_current = conn
         .prepare_cached(SQL_RUST_CRATE_RECONCILIATION_CURRENT)?
         .query_row(
             params![
-                snapshot.workspace_id.as_str(),
-                snapshot.generation.0,
-                snapshot.revision,
+                base.workspace_id.as_str(),
+                base.generation.0,
+                base.revision,
                 producer
             ],
             |_| Ok(()),
         )
         .optional()?
         .is_some();
-    Ok(current && rust_package_route_publication_exists(conn, snapshot, &producer)?)
+    if !marker_current {
+        return Ok(Some("no_marker_or_active_attempt"));
+    }
+    let finished: bool = conn.prepare_cached(FINISHED_RECEIPT_SQL)?.query_row(
+        params![
+            base.workspace_id.as_str(),
+            base.generation.0,
+            base.revision,
+            producer
+        ],
+        |row| row.get(0),
+    )?;
+    if !finished {
+        return Ok(Some("no_finished_receipt"));
+    }
+    let later: bool = conn
+        .prepare_cached(SQL_RUST_CRATE_LATER_PUBLICATION)?
+        .query_row(
+            params![base.workspace_id.as_str(), base.generation.0, base.revision],
+            |row| row.get(0),
+        )?;
+    if later {
+        return Ok(Some("later_publication"));
+    }
+    if super::super::rust_listing_certificate_at(conn, base)?
+        != super::super::rust_listing_certificate_at(conn, current)?
+    {
+        return Ok(Some("listing_certificate_differs"));
+    }
+    Ok(None)
+}
+
+/// The shared admission of a scoped pass; all three entry points call it. A
+/// refusal is noted with both revisions.
+pub(super) fn admit_scoped_base(
+    conn: &Connection,
+    base: &WorkspaceSnapshotId,
+    current: &WorkspaceSnapshotId,
+) -> Result<bool> {
+    assert_eq!(base.workspace_id, current.workspace_id);
+    let refusal = scoped_base_refusal(conn, base, current)?;
+    if let Some(reason) = refusal {
+        crate::profiling::note_with(|| {
+            format!(
+                "rust_crates.reconcile: full pass, scoped base refused ({reason}): base generation {} revision {}, current generation {} revision {}",
+                base.generation.0, base.revision, current.generation.0, current.revision
+            )
+        });
+    }
+    Ok(refusal.is_none())
 }
 
 const PUBLICATION_BASE_SQL: &str =
@@ -916,7 +1084,7 @@ impl PublicationBase {
                 revision: *from_revision,
                 ..snapshot.clone()
             };
-            if revision != Some(*from_revision) || !covered_base(conn, &base)? {
+            if revision != Some(*from_revision) || !admit_scoped_base(conn, &base, snapshot)? {
                 return Err(Self::stale(snapshot));
             }
         }
@@ -1000,7 +1168,7 @@ impl PublicationBase {
 
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn prepare_expected_topologies_pin_context(conn: &Connection) -> Result<()> {
-    conn.prepare_cached(EXPECTED_TOPOLOGIES_SCHEMA)?
+    conn.prepare_cached(EXPECTED_SUMMARIES_SCHEMA)?
         .execute([])?;
     Ok(())
 }
@@ -1028,7 +1196,7 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
         ),
         (
             "rust_route_topology_set_differs",
-            TOPOLOGY_SET_DIFFERS_SQL,
+            SUMMARY_SET_DIFFERS_SQL,
             4,
         ),
         ("rust_route_current", CURRENT_PUBLICATION_SQL, 4),

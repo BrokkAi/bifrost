@@ -313,6 +313,7 @@ fn flow_payload_counts_toward_the_run_byte_budget() {
             .unwrap();
     let run_at = |budget: &PolicyBudget| {
         PolicyRun::try_new(
+            None,
             loaded.definition().metadata.id.clone(),
             loaded.semantic_hash(),
             PolicyAnalysisType::Flow,
@@ -328,7 +329,8 @@ fn flow_payload_counts_toward_the_run_byte_budget() {
     let reported_payload = finding.evidence().retained_size();
     let expected_evidence_bytes = std::mem::size_of::<PolicyFindingEvidence>() + payload_bytes
         - std::mem::size_of::<FlowFindingEvidence>();
-    let exact = full.retained_size() - reported_payload + expected_evidence_bytes;
+    let with_sample = full.retained_size() - reported_payload + expected_evidence_bytes;
+    let exact = with_sample - full.gap_sites_heap_bytes();
     let budget = |max| {
         PolicyBudget::builder()
             .with_max_retained_report_bytes(max)
@@ -336,6 +338,10 @@ fn flow_payload_counts_toward_the_run_byte_budget() {
             .build()
             .unwrap()
     };
+    let trimmed = run_at(&budget(with_sample - 1)).unwrap();
+    assert!(
+        matches!(trimmed.completion(), PolicyRunCompletion::Inconclusive { gap_sites: Some(sites), .. } if sites.items.is_empty() && sites.omitted_count == 1)
+    );
     assert!(run_at(&budget(exact)).is_ok());
     assert!(
         matches!(run_at(&budget(exact - 1)), Err(PolicyRunError::RetainedReportBytesExceeded { max }) if max == exact - 1)

@@ -12,7 +12,7 @@
 //! stored rows. No expected digest is checked in; compare receipts externally.
 
 use brokk_bifrost_analysis::analyzer::store::test_support::file_state_from_source;
-use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, test_blob_oid};
+use brokk_bifrost_analysis::analyzer::store::{ConcreteAnalyzerStore, test_blob_oid};
 use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 use brokk_bifrost_analysis::analyzer::{Language, LanguageAdapter, ProjectFile};
 use std::io::Write;
@@ -21,12 +21,15 @@ use std::path::PathBuf;
 type DumpResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn publish<A: LanguageAdapter>(
-    store: &AnalyzerStore,
+    store: &ConcreteAnalyzerStore,
     file: &ProjectFile,
     adapter: &A,
 ) -> DumpResult<Option<String>> {
     let generation = store.ensure_language_epoch(adapter)?;
-    let source = file.read_to_string()?;
+    let source = String::from_utf8(brokk_bifrost_core::contained_read::read(
+        file.root(),
+        file.rel_path(),
+    )?)?;
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&adapter.parser_language_for_file(file))?;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
@@ -97,7 +100,7 @@ fn dump_stored_structural_rows() -> DumpResult<()> {
     let mut raw = std::io::BufWriter::new(std::fs::File::create(format!("{output_path}.raw"))?);
     let mut headers =
         std::io::BufWriter::new(std::fs::File::create(format!("{output_path}.headers"))?);
-    let store = AnalyzerStore::open_ephemeral()?;
+    let store = ConcreteAnalyzerStore::open_ephemeral()?;
     let mut rows = 0usize;
     let mut refused = 0usize;
     for path in &paths {
@@ -107,7 +110,7 @@ fn dump_stored_structural_rows() -> DumpResult<()> {
             Language::Java => publish(&store, &file, &brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter)?,
             Language::Kotlin => publish(&store, &file, &brokk_bifrost_jvm_analysis::analyzer::kotlin::adapter::KotlinAdapter)?,
             Language::Scala => publish(&store, &file, &brokk_bifrost_jvm_analysis::analyzer::scala::adapter::ScalaAdapter)?,
-            Language::Go => publish(&store, &file, &brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter)?,
+            Language::Go => publish(&store, &file, &brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter::default())?,
             Language::Rust => publish(&store, &file, &brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter::for_tests())?,
             Language::Cpp => publish(&store, &file, &brokk_bifrost_cpp_analysis::analyzer::cpp::adapter::CppAdapter)?,
             Language::Php => publish(&store, &file, &brokk_bifrost_php_analysis::analyzer::php::adapter::PhpAdapter)?,
@@ -156,6 +159,13 @@ fn dump_stored_structural_rows() -> DumpResult<()> {
                         rusqlite::types::ValueRef::Integer(value) => value.into(),
                         rusqlite::types::ValueRef::Text(value) => {
                             String::from_utf8_lossy(value).into_owned().into()
+                        }
+                        rusqlite::types::ValueRef::Blob(_)
+                            if names[index] == "structural_format_identity" =>
+                        {
+                            let witness = row.get::<_, [u8; 32]>(index)?;
+                            brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&witness)
+                                .into()
                         }
                         value => panic!("unexpected manifest scalar {value:?}"),
                     })

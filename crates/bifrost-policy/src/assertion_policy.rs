@@ -78,10 +78,13 @@ mod tests {
     use std::str::FromStr;
 
     use brokk_bifrost_analysis::schema_version::{SchemaVersionOrigin, SchemaVersionResolution};
-    use brokk_bifrost_rql::structural::search::{
-        CodeQueryOccurrence, CodeQueryOccurrenceTarget, CodeQueryResultItem, UnitRowItem,
-    };
-    use brokk_bifrost_rql::structural::{CodeQuery, CodeQueryRange, CodeQueryResultValue};
+    use brokk_bifrost_rql_api::query::CodeQuery;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryOccurrence;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryOccurrenceTarget;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryRange;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryResultItem;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryResultValue;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItem;
     use serde_json::json;
 
     use super::*;
@@ -410,7 +413,7 @@ mod tests {
     fn call_argument(site: &str, index: usize, name: &str) -> UnitRowItem {
         item(CodeQueryResultValue::CallArgument {
             value: Box::new(
-                brokk_bifrost_rql::structural::search::CodeQueryCallShapeArgument {
+                brokk_bifrost_rql_api::structural::results::CodeQueryCallShapeArgument {
                     id: format!("{site}-arg-{index}"),
                     group_id: format!("{site}-group"),
                     site_id: site.to_string(),
@@ -429,7 +432,7 @@ mod tests {
     fn signature_parameter(signature: &str, index: usize, label: &str) -> UnitRowItem {
         item(CodeQueryResultValue::SignatureParameter {
             value: Box::new(
-                brokk_bifrost_rql::structural::search::CodeQuerySignatureParameter {
+                brokk_bifrost_rql_api::structural::results::CodeQuerySignatureParameter {
                     id: format!("{signature}-param-{index}"),
                     signature_id: signature.to_string(),
                     path: "app.py".to_string(),

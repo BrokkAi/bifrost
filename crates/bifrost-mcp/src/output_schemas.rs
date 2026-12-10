@@ -5,9 +5,10 @@
 //! serde struct the tool returns (including nullable test-classification metadata), so a field added to a result reaches the
 //! advertised schema with no second list to update. This module holds the only
 //! tool-name-to-schema mapping in the codebase;
-//! `mcp_common::build_server_spec_with_hidden` is the only place that reads it.
+//! Shared mappings are applied by `mcp_common`; paged query mappings are
+//! applied only by the MCP host.
 
-use brokk_bifrost_policy::BuiltInPolicyCatalogManifest;
+use brokk_bifrost_policy_api::BuiltInPolicyCatalogManifest;
 use brokk_bifrost_tools::blast_radius::{BlastRadiusResult, MissingTestsResult};
 use brokk_bifrost_tools::code_quality::{
     ReportStructuralCloneSmellsResult, ReportTestAssertionSmellsResult,
@@ -101,6 +102,14 @@ const OUTPUT_SCHEMAS: &[(&str, OutputSchemaSource)] = &[
     ),
 ];
 
+fn query_code_output_schema() -> Value {
+    let mut schema =
+        generate_output_schema::<crate::diagnostic_paging::response::QueryOutput<'static>>();
+    // MCP requires an object root even when the result is an untagged union.
+    schema["type"] = Value::String("object".to_owned());
+    schema
+}
+
 /// The advertised schema for `tool_name`, or `None` for a tool whose result
 /// shape is not yet published.
 pub(crate) fn output_schema_for(tool_name: &str) -> Option<Value> {
@@ -108,6 +117,18 @@ pub(crate) fn output_schema_for(tool_name: &str) -> Option<Value> {
         .iter()
         .find(|(name, _)| *name == tool_name)
         .map(|(_, generate)| generate())
+}
+
+/// Presentation schemas are advertised only by the MCP host, which pages
+/// query results. Native consumers receive the unpaged query result instead.
+pub(crate) fn mcp_query_output_schema_for(tool_name: &str) -> Option<Value> {
+    match tool_name {
+        "query_code" => Some(query_code_output_schema()),
+        "query_code_diagnostics" => Some(generate_output_schema::<
+            crate::diagnostic_paging::DiagnosticPageOutput,
+        >()),
+        _ => None,
+    }
 }
 
 /// Generate under the *serialize* contract, not schemars' default deserialize

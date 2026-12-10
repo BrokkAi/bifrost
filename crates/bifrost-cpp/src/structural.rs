@@ -1,5 +1,6 @@
 //! C++ structural spec for `query_code`.
 
+use crate::graph::resolver::cpp_member_call_callee;
 use brokk_bifrost_core::analyzer::common::try_node_source_text as node_text;
 use brokk_bifrost_core::analyzer::statement_facts::StatementFactKind;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
@@ -32,8 +33,12 @@ use brokk_bifrost_core::analyzer::structural::result_use::{
 use brokk_bifrost_core::analyzer::structural::routes::{
     IdentityAxis, IdentityRouteSupport, RouteHopKind,
 };
-use brokk_bifrost_core::analyzer::structural::spec::{RoleSink, StructuralSpec};
-use brokk_bifrost_core::analyzer::tree_walk::{ParentIndex, named_children_iter, node_range};
+use brokk_bifrost_core::analyzer::structural::spec::{
+    LoopChildFrequency, RoleSink, StructuralSpec,
+};
+use brokk_bifrost_core::analyzer::tree_walk::{
+    ParentIndex, first_named_child_matching, named_children_iter, node_range,
+};
 use brokk_bifrost_core::analyzer::{Language, Range};
 use brokk_bifrost_core::hash::HashSet;
 use tree_sitter::Node;
@@ -213,9 +218,7 @@ impl CppCallResultUseIndex {
             {
                 sites.push(cpp_call_result_use(node, source));
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         Self {
             inner: CallResultUseIndex::new(sites),
@@ -350,7 +353,7 @@ fn cpp_string_literal_value(node: Node<'_>, source: &str) -> Option<String> {
             if !spelling.starts_with('"') {
                 return None;
             }
-            let mut decoded = String::new();
+            let mut decoded = String::with_capacity(node.end_byte() - node.start_byte());
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 let text = node_text(child, source)?;
@@ -531,9 +534,11 @@ fn cpp_switch_local_declaration<'tree>(
             *scopes.last_mut().expect("function scope") =
                 Some(declaration.map_or(Binding::Unknown, Binding::Declaration));
         }
-        for index in (0..node.named_child_count()).rev() {
-            stack.push(Step::Enter(node.named_child(index).expect("named child")));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
+            node,
+            &mut stack,
+            Step::Enter,
+        );
     }
     None
 }
@@ -602,11 +607,7 @@ fn cpp_switch_type_in_scope<'tree>(
                             let mut path = Vec::new();
                             while let Some(part) = stack.pop() {
                                 if part.kind() == "nested_namespace_specifier" {
-                                    for index in (0..part.named_child_count()).rev() {
-                                        stack.push(
-                                            part.named_child(index).expect("namespace component"),
-                                        );
-                                    }
+                                    brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(part, &mut stack);
                                 } else {
                                     path.extend(cpp_structured_type_path(part, source)?);
                                 }
@@ -640,9 +641,11 @@ fn cpp_switch_type_in_scope<'tree>(
                 continue;
             }
         }
-        for index in (0..node.named_child_count()).rev() {
-            stack.push((node.named_child(index).expect("named child"), component));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
+            node,
+            &mut stack,
+            |child| (child, component),
+        );
     }
     found.or(unresolved_import)
 }
@@ -1098,37 +1101,53 @@ fn add_cpp_init_declarator_names(sink: &mut RoleSink<'_>, declarator: Node<'_>) 
     }
 }
 
-pub fn declarator_name_node<'tree>(declarator: Node<'tree>) -> Option<Node<'tree>> {
-    let mut current = declarator;
-    loop {
-        match current.kind() {
-            "identifier"
-            | "field_identifier"
-            | "namespace_identifier"
-            | "type_identifier"
-            | "destructor_name"
-            | "operator_name"
-            | "operator_cast"
-            | "primitive_type" => return Some(current),
-            "qualified_identifier" => current = last_named_field_child(current, "name")?,
-            "dependent_name" => current = first_named_child(current)?,
-            "template_function" | "template_method" | "template_type" => {
-                current = current.child_by_field_name("name")?;
-            }
-            "function_declarator"
-            | "pointer_declarator"
-            | "pointer_type_declarator"
-            | "macro_modifier_declarator"
-            | "variadic_declarator"
-            | "array_declarator"
-            | "init_declarator" => current = current.child_by_field_name("declarator")?,
-            "attributed_declarator" => current = first_named_child(current)?,
-            "reference_declarator" | "parenthesized_declarator" => {
-                current = first_named_child(current)?;
-            }
-            _ => return None,
+fn declarator_step(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "qualified_identifier" => last_named_field_child(node, "name"),
+        "dependent_name" => first_named_child(node),
+        "template_function" | "template_method" | "template_type" => {
+            node.child_by_field_name("name")
         }
+        "function_declarator"
+        | "pointer_declarator"
+        | "pointer_type_declarator"
+        | "macro_modifier_declarator"
+        | "variadic_declarator"
+        | "array_declarator"
+        | "init_declarator"
+        | "abstract_pointer_declarator" => node.child_by_field_name("declarator"),
+        "attributed_declarator"
+        | "reference_declarator"
+        | "parenthesized_declarator"
+        | "abstract_reference_declarator"
+        | "abstract_parenthesized_declarator" => first_named_child_matching(node, |child| {
+            !child.is_extra()
+                && !matches!(
+                    child.kind(),
+                    "attribute_declaration"
+                        | "attribute_specifier"
+                        | "ms_call_modifier"
+                        | "type_qualifier"
+                )
+        }),
+        _ => None,
     }
+}
+
+pub fn declarator_name_node(declarator: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(Some(declarator), |node| declarator_step(*node)).find(|node| {
+        matches!(
+            node.kind(),
+            "identifier"
+                | "field_identifier"
+                | "namespace_identifier"
+                | "type_identifier"
+                | "destructor_name"
+                | "operator_name"
+                | "operator_cast"
+                | "primitive_type"
+        )
+    })
 }
 
 /// Grammar steps for the shared call-callee spine. A value expression has no step.
@@ -1257,6 +1276,59 @@ fn function_like_macro_names(root: Node<'_>, source: &str) -> HashSet<String> {
         }
     }
     names
+}
+
+fn function_like_macro_names_admitted(
+    root: Node<'_>,
+    source: &str,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<
+    HashSet<String>,
+    brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop,
+> {
+    use brokk_bifrost_core::analyzer::structural::admission::{
+        AdmissionFrame, try_insert_set, vec_bytes,
+    };
+    use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop;
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_tree_preorder};
+    let mut frame = AdmissionFrame::new(admission);
+    let mut names = HashSet::default();
+    try_walk_tree_preorder(root, true, |node| {
+        if cancellation
+            .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
+        {
+            return Err(StructuralFactCollectorStop::Cancelled);
+        }
+        if node == root {
+            return Ok(WalkControl::Continue);
+        }
+        if !node.is_named() {
+            return Ok(WalkControl::SkipChildren);
+        }
+        match node.kind() {
+            "preproc_function_def" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let word = &source[name.start_byte()..name.end_byte()];
+                    if !names.contains(word) {
+                        let bytes = vec_bytes::<u8>(word.len())
+                            .map_err(StructuralFactCollectorStop::Memory)?;
+                        frame
+                            .reserve(bytes)
+                            .map_err(StructuralFactCollectorStop::Memory)?;
+                        try_insert_set(&mut names, word.to_owned(), &mut frame)
+                            .map_err(StructuralFactCollectorStop::Memory)?;
+                    }
+                }
+                Ok(WalkControl::SkipChildren)
+            }
+            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif"
+            | "preproc_elifdef" => Ok(WalkControl::Continue),
+            _ => Ok(WalkControl::SkipChildren),
+        }
+    })?;
+    frame.finish();
+    Ok(names)
 }
 
 /// Return the one identifier-bearing node that spells a member in a C++
@@ -1524,6 +1596,50 @@ impl StructuralSpec for CppStructuralSpec {
         Language::Cpp
     }
 
+    fn should_extract(&self, node: Node<'_>, _kind: NormalizedKind) -> bool {
+        if node.kind() != "function_definition" {
+            return true;
+        }
+        // A recovered header may borrow a body or declarator from an unrelated
+        // declaration. Errors in the body alone do not invalidate the header.
+        let mut cursor = node.walk();
+        if node
+            .children(&mut cursor)
+            .enumerate()
+            .any(|(index, child)| {
+                if child.kind() == "try_statement" {
+                    // Function-try initializer lists are headers even when the
+                    // grammar nests them alongside the body and handlers.
+                    let mut cursor = child.walk();
+                    child
+                        .children(&mut cursor)
+                        .enumerate()
+                        .any(|(index, part)| {
+                            child.field_name_for_child(index as u32) != Some("body")
+                                && part.kind() != "catch_clause"
+                                && (part.has_error() || part.is_missing())
+                        })
+                } else {
+                    node.field_name_for_child(index as u32) != Some("body")
+                        && (child.has_error() || child.is_missing())
+                }
+            })
+        {
+            return false;
+        }
+        node.child_by_field_name("declarator")
+            .is_some_and(|declarator| {
+                std::iter::successors(Some(declarator), |node| declarator_step(*node)).any(|node| {
+                    node.kind() == "function_declarator"
+                        || (node.kind() == "operator_cast"
+                            && node.child_by_field_name("declarator").is_some_and(|inner| {
+                                std::iter::successors(Some(inner), |node| declarator_step(*node))
+                                    .any(|part| part.kind() == "abstract_function_declarator")
+                            }))
+                })
+            })
+    }
+
     fn supports_boolean_literal_value(&self) -> bool {
         true
     }
@@ -1537,8 +1653,56 @@ impl StructuralSpec for CppStructuralSpec {
             && cpp_string_literal_value(node, source).is_none()
     }
 
+    fn string_literal_has_no_str_value(&self, spelling: &str) -> bool {
+        // A character literal, with or without an encoding prefix, is an
+        // integer, not a string.
+        let after_prefix = spelling.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+        after_prefix.starts_with('\'')
+    }
+
     fn string_literal_value(&self, node: Node<'_>, source: &str) -> Option<String> {
         cpp_string_literal_value(node, source)
+    }
+
+    fn try_string_literal_value(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<Option<String>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        brokk_bifrost_core::analyzer::structural::admission::try_bounded_string(
+            node.end_byte() - node.start_byte(),
+            admission,
+            || cpp_string_literal_value(node, source),
+        )
+    }
+
+    fn try_string_literal_value_may_be_absent(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<bool, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        if !(matches!(node.kind(), "string_literal" | "raw_string_literal")) {
+            return Ok(false);
+        }
+        match admission {
+            Some(admission) => {
+                let mut frame =
+                    brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame::new(
+                        admission,
+                    );
+                Ok(self
+                    .try_string_literal_value(node, source, Some(&mut frame))?
+                    .is_none())
+            }
+            None => Ok(cpp_string_literal_value(node, source).is_none()),
+        }
     }
 
     fn extra_emitted_kinds(&self) -> &'static [NormalizedKind] {
@@ -1548,6 +1712,23 @@ impl StructuralSpec for CppStructuralSpec {
 
     fn kind_table(&self) -> &'static [(&'static str, NormalizedKind)] {
         CPP_KIND_TABLE
+    }
+
+    fn loop_child_frequency(&self, loop_node: Node<'_>, child: Node<'_>) -> LoopChildFrequency {
+        use LoopChildFrequency::{OncePerEntry, PerIteration, Unknown};
+        let is_field = |field| loop_node.child_by_field_name(field) == Some(child);
+        match loop_node.kind() {
+            "for_statement" if is_field("initializer") => OncePerEntry,
+            "for_statement" if is_field("condition") || is_field("update") || is_field("body") => {
+                PerIteration
+            }
+            "for_range_loop" if is_field("initializer") || is_field("right") => OncePerEntry,
+            "for_range_loop" if is_field("declarator") || is_field("body") => PerIteration,
+            "while_statement" | "do_statement" if is_field("condition") || is_field("body") => {
+                PerIteration
+            }
+            _ => Unknown,
+        }
     }
 
     fn statement_fact_syntax(
@@ -1613,12 +1794,33 @@ impl StructuralSpec for CppStructuralSpec {
     fn supports_role(&self, role: Role) -> bool {
         !matches!(
             role,
-            Role::Kwarg | Role::Decorator | Role::Iterable | Role::Element
+            Role::Kwarg | Role::Decorator | Role::Iterable | Role::Element | Role::Block
         )
     }
 
     fn call_site_context(&self, root: Node<'_>, source: &str) -> CallSiteContext {
         CallSiteContext::with_macro_derived_callees(function_like_macro_names(root, source))
+    }
+
+    fn call_site_context_limited_with_admission(
+        &self,
+        root: Node<'_>,
+        source: &str,
+        _max_work_items: usize,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<
+        CallSiteContext,
+        brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop,
+    > {
+        match admission {
+            Some(admission) => Ok(CallSiteContext::with_macro_derived_callees(
+                function_like_macro_names_admitted(root, source, cancellation, admission)?,
+            )),
+            None => Ok(self.call_site_context(root, source)),
+        }
     }
 
     /// A `new_expression` is a constructor call, and a call whose callee names
@@ -1723,6 +1925,11 @@ impl StructuralSpec for CppStructuralSpec {
                     "function"
                 };
                 if let Some(function) = node.child_by_field_name(function_field) {
+                    let function = if node.kind() == "call_expression" {
+                        cpp_member_call_callee(function)
+                    } else {
+                        function
+                    };
                     attach_terminal_callee(
                         sink,
                         function,
@@ -2115,6 +2322,144 @@ mod tests {
         }
     }
 
+    #[test]
+    #[hardwon("#18801: C++ pack expansion retains its structural argument role")]
+    fn cpp_pack_expansion_has_spread_argument_role() {
+        use brokk_bifrost_core::analyzer::structural::facts::ArgumentMode;
+        use brokk_bifrost_core::analyzer::structural::kinds::Role;
+        let source = "template<class... A> void run(A... args) { f(1, args..., 2); }";
+        let rows = collect_structural_rows(source);
+        let roles = rows
+            .nodes()
+            .iter()
+            .enumerate()
+            .flat_map(|(id, _)| rows.roles(id as u32))
+            .filter(|role| role.role == Role::Arg)
+            .map(|role| role.mode)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            roles,
+            [
+                ArgumentMode::Plain,
+                ArgumentMode::Spread,
+                ArgumentMode::Plain
+            ]
+        );
+    }
+
+    #[test]
+    #[hardwon("#6402: parser recovery must not emit namespace envelopes as functions")]
+    fn cpp_recovery_envelope_is_not_a_function() {
+        let source = "EXPORT_END\nnamespace detail { int f() { return 1; } }";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let envelope = tree.root_node().named_child(0).unwrap();
+        assert_eq!(envelope.kind(), "function_definition");
+        assert!(!super::CPP_STRUCTURAL_SPEC.should_extract(envelope, NormalizedKind::Function));
+    }
+
+    #[test]
+    #[hardwon("#6402: valid declarator forms must survive the recovery envelope filter")]
+    fn cpp_callable_headers_and_body_recovery_remain_extractable() {
+        let cases = [
+            "struct A { A() {} ~A() {} operator int() const { return 0; } operator int*() const { return nullptr; } operator int&() const { return x; } int operator+(int) { return 0; } };",
+            "template<class T> auto f(T x) -> T { return x; }",
+            "int (*f())(int) { return nullptr; }",
+            "int (&f())(int) { return x; }",
+            "int (f)() { return 0; }",
+            "[[nodiscard]] int f() { return 0; }",
+            "int (f [[gnu::unused]])() { return 0; }",
+            "int f() { return + ; }",
+        ];
+        for source in cases {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_cpp::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            let mut stack = vec![tree.root_node()];
+            let mut count = 0;
+            while let Some(node) = stack.pop() {
+                if node.kind() == "function_definition" {
+                    count += 1;
+                    assert!(
+                        super::CPP_STRUCTURAL_SPEC.should_extract(node, NormalizedKind::Function),
+                        "{source}: {node:?}"
+                    );
+                }
+                stack.extend(node.named_children(&mut node.walk()));
+            }
+            assert!(count > 0, "fixture must parse a function: {source}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#6402: comments in parenthesized declarators hid valid functions")]
+    fn cpp_comment_in_parenthesized_function_declarator() {
+        let source = "int (/* comment */ f()) { return 0; }";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let node = tree.root_node().named_child(0).unwrap();
+        let declarator = node.child_by_field_name("declarator").unwrap();
+        let name = super::declarator_name_node(declarator).unwrap();
+        assert_eq!(&source[name.byte_range()], "f");
+        assert!(super::CPP_STRUCTURAL_SPEC.should_extract(node, NormalizedKind::Function));
+    }
+
+    #[test]
+    #[hardwon("#6402: function-try body errors hid valid constructors")]
+    fn cpp_function_try_body_error_keeps_constructor() {
+        for (source, expected) in [
+            (
+                "struct A { A() try : x(1) { return + ; } catch (...) {} };",
+                true,
+            ),
+            (
+                "struct A { A() try : x(1) {} catch (...) { return + ; } };",
+                true,
+            ),
+            ("struct A { A() try : x(+) {} catch (...) {} };", false),
+        ] {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_cpp::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            let mut stack = vec![tree.root_node()];
+            let node = loop {
+                let node = stack.pop().expect("function definition");
+                if node.kind() == "function_definition" {
+                    break node;
+                }
+                stack.extend(node.named_children(&mut node.walk()));
+            };
+            assert!(node.has_error());
+            assert_eq!(
+                super::CPP_STRUCTURAL_SPEC.should_extract(node, NormalizedKind::Function),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#6402: function envelope filtering must retain C++ lambdas")]
+    fn cpp_recovery_filter_keeps_lambdas() {
+        let source = "auto f = []() { return 1; };";
+        let rows = collect_structural_rows(source);
+        assert!(
+            rows.nodes()
+                .iter()
+                .any(|node| node.kind == NormalizedKind::Lambda)
+        );
+    }
+
     fn collect_cpp_structural_facts(source: &str) {
         collect_structural_rows(source);
     }
@@ -2159,16 +2504,17 @@ mod tests {
                     .expect("unbounded C++ structural collector");
                 let mut sink = structural.role_sink(&mut source_facts);
                 super::CPP_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
+                let parts = sink.into_parts();
                 structural
-                    .accept_roles(id, sink.into_parts())
+                    .accept_roles(id, parts)
                     .expect("unbounded C++ structural roles");
                 child_parent = Some(id);
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    pending.push((child, child_parent));
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
+                node,
+                &mut pending,
+                |child| (child, child_parent),
+            );
         }
         structural
             .finish(root)
@@ -2196,11 +2542,10 @@ mod tests {
                     role,
                 ));
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    pending.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                node,
+                &mut pending,
+            );
         }
         found
     }
@@ -2299,11 +2644,10 @@ mod tests {
                 if node.kind() == "identifier" && node.start_byte() == start_byte {
                     return Some(node);
                 }
-                for index in (0..node.named_child_count()).rev() {
-                    if let Some(child) = node.named_child(index) {
-                        pending.push(child);
-                    }
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    node,
+                    &mut pending,
+                );
             }
             None
         };
@@ -2448,11 +2792,10 @@ mod tests {
                 "operator_cast" => conversion = Some(node),
                 _ => {}
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    pending.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                node,
+                &mut pending,
+            );
         }
         let attributed = attributed.expect("attributed declarator");
         let name = super::declarator_name_node(attributed).expect("declarator name");
@@ -2695,11 +3038,10 @@ const char *mixed = R"(\u0041)" "\u0042";
                 start_by_fact.insert(node.id(), node.start_byte());
                 extractions.push((node.start_byte(), node, kind));
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    pending.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                node,
+                &mut pending,
+            );
         }
         extractions.sort_by_key(|(start, _, _)| *start);
         let mut source_facts =
@@ -2905,9 +3247,7 @@ mod result_use_tests {
             if node.kind() == "call_expression" && !super::cpp_cast_call(node, source) {
                 found.push(node);
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         found.sort_by_key(|node| node.start_byte());
         found
@@ -3086,5 +3426,158 @@ mod result_use_tests {
         // Neither conversion discards a value by casting it to scalar void.
         let uses: Vec<_> = index.sites().iter().map(|site| site.for_port(0)).collect();
         assert_eq!(uses, [CallResultUse::Consumed, CallResultUse::Consumed]);
+    }
+}
+
+#[cfg(test)]
+mod literal_admission_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::structural::admission::{StructuralAdmission, vec_bytes};
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Budget {
+        live: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Budget {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#9440: wide translation units dropped an early macro definition"
+    )]
+    fn wide_translation_unit_keeps_early_macro_for_late_call() {
+        let mut source = String::from("#define WRAP(x) (x)\n");
+        for i in 0..320 {
+            source.push_str(&format!("int item{i};\n"));
+        }
+        source.push_str("int f() { return WRAP(1); }\n");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&source, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error());
+        assert!(root.named_child_count() > 300);
+        let mut budget = Budget {
+            live: 0,
+            limit: usize::MAX,
+        };
+        let context = CPP_STRUCTURAL_SPEC
+            .call_site_context_limited_with_admission(
+                root,
+                &source,
+                usize::MAX,
+                None,
+                Some(&mut budget),
+            )
+            .unwrap();
+        assert!(context.is_macro_derived_callee("WRAP"));
+        let mut found = false;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(root, true, |node| {
+            if node.kind() == "call_expression" {
+                assert!(
+                    CPP_STRUCTURAL_SPEC
+                        .call_site_facts(node, &source, &context)
+                        .is_some()
+                );
+                found = true;
+            }
+            brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+        });
+        assert!(found);
+    }
+    #[test]
+    fn literal_decoder_refuses_before_allocating() {
+        let source = "const char *x = \"a\\n\";";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut literal = None;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "string_literal" {
+                    literal = Some(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let literal = literal.expect("literal fixture");
+        let mut budget = Budget { live: 0, limit: 0 };
+        assert!(
+            CPP_STRUCTURAL_SPEC
+                .try_string_literal_value(literal, source, Some(&mut budget))
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        let value = CPP_STRUCTURAL_SPEC
+            .try_string_literal_value(literal, source, Some(&mut budget))
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, "a\n");
+        let bytes = vec_bytes::<u8>(value.capacity()).unwrap();
+        assert_eq!(budget.live, bytes);
+        drop(value);
+        budget.release(bytes);
+        assert_eq!(budget.live, 0);
+    }
+
+    #[test]
+    fn macro_context_admits_names_and_propagates_refusal_and_cancellation() {
+        use brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame;
+        use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop;
+        let source = "#define A(x) (x)\n#if FEATURE\n#define B(x) (x)\n#endif\n#define A(x) (x)\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let root = tree.root_node();
+        let expected = function_like_macro_names(root, source);
+        assert_eq!(expected.len(), 2);
+        assert!(expected.contains("A") && expected.contains("B"));
+        let mut budget = Budget { live: 0, limit: 0 };
+        assert!(matches!(
+            function_like_macro_names_admitted(root, source, None, &mut budget),
+            Err(StructuralFactCollectorStop::Memory(_))
+        ));
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        {
+            let mut frame = AdmissionFrame::new(&mut budget);
+            let actual =
+                function_like_macro_names_admitted(root, source, None, &mut frame).unwrap();
+            assert_eq!(actual, expected);
+            drop(actual);
+        }
+        assert_eq!(budget.live, 0);
+        let cancellation = brokk_bifrost_core::CancellationToken::new();
+        cancellation.cancel();
+        assert!(matches!(
+            function_like_macro_names_admitted(root, source, Some(&cancellation), &mut budget),
+            Err(StructuralFactCollectorStop::Cancelled)
+        ));
+        assert_eq!(budget.live, 0);
     }
 }

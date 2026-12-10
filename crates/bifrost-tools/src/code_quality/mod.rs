@@ -102,8 +102,18 @@ pub(crate) fn resolve_project_files(
             continue;
         }
         match resolver.resolve_literal(trimmed) {
-            ResolvedFileInput::File(file) if file.exists() => files.push(file),
-            ResolvedFileInput::File(_) | ResolvedFileInput::NotFound(_) => skipped_inputs += 1,
+            ResolvedFileInput::File(file)
+                if brokk_bifrost_analysis::path_utils::project_path_present(
+                    analyzer.project(),
+                    file.rel_path(),
+                ) =>
+            {
+                files.push(file)
+            }
+            ResolvedFileInput::File(_)
+            | ResolvedFileInput::AnalyzerOwned(_)
+            | ResolvedFileInput::NotFound(_)
+            | ResolvedFileInput::Blocked { .. } => skipped_inputs += 1,
             ResolvedFileInput::Ambiguous(item) => ambiguous_paths.push(item),
         }
     }
@@ -149,6 +159,88 @@ pub(crate) fn append_ambiguous_path_notes(
         ));
     }
 }
+
+/// Run a code-quality report under one request scope and fold the scope's read
+/// completion into the result: every placement-backed `Vec` traversal behind
+/// the report (`top_level_declarations`, `direct_children`, `parent_of`, ...)
+/// collapses a refused read into an empty answer, and only the scope sees it
+/// (#12929). The one entry every public report function goes through, so the
+/// service and library callers report completion alike.
+pub(crate) fn with_read_completion<R: crate::searchtools::summaries::ReadCompleted>(
+    analyzer: &dyn IAnalyzer,
+    run: impl FnOnce() -> R,
+) -> R {
+    let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
+    let mut result = run();
+    let mut reason = None;
+    if !crate::searchtools::summaries::fold_read_completion(&mut reason, &scope, None)
+        && let Some(reason) = reason
+    {
+        result.mark_read_incomplete(reason);
+    }
+    result
+}
+
+/// `ReadCompleted` for a report result with `report`, `complete` and
+/// `incomplete_reason` fields. Marking it incomplete also says so in the text,
+/// so a reader of `report` alone never takes a refused read for a clean one.
+macro_rules! impl_read_completed_report {
+    ($result:ty) => {
+        impl crate::searchtools::summaries::ReadCompleted for $result {
+            fn reports_complete(&self) -> bool {
+                self.complete
+            }
+
+            fn mark_read_incomplete(
+                &mut self,
+                reason: crate::searchtools::summaries::SummaryIncompleteReason,
+            ) {
+                if self.complete {
+                    self.report.push('\n');
+                    self.report
+                        .push_str(&crate::searchtools::summaries::read_incomplete_notice(
+                            Some(reason),
+                        ));
+                }
+                self.complete = false;
+                self.incomplete_reason.get_or_insert(reason);
+            }
+        }
+    };
+}
+pub(crate) use impl_read_completed_report;
+
+/// `ReadCompleted` for a structured quality report (`report`, `truncated`,
+/// `structured`). A refused read behind the analysis is an incomplete
+/// analysis: it clears `structured.completion.analysis_complete`, names the
+/// reason there, and says so in the report text (#12929).
+macro_rules! impl_read_completed_quality_report {
+    ($result:ty) => {
+        impl crate::searchtools::summaries::ReadCompleted for $result {
+            fn reports_complete(&self) -> bool {
+                self.structured.completion.analysis_complete
+            }
+
+            fn mark_read_incomplete(
+                &mut self,
+                reason: crate::searchtools::summaries::SummaryIncompleteReason,
+            ) {
+                let completion = &mut self.structured.completion;
+                if completion.analysis_complete {
+                    self.report.push('\n');
+                    self.report
+                        .push_str(&crate::searchtools::summaries::read_incomplete_notice(
+                            Some(reason),
+                        ));
+                }
+                completion.analysis_complete = false;
+                completion.incomplete_reason.get_or_insert(reason);
+                self.truncated = true;
+            }
+        }
+    };
+}
+pub(crate) use impl_read_completed_quality_report;
 
 /// Thin wrapper around `Vec<String>` for handlers that build markdown
 /// reports line-by-line. Saves the per-handler boilerplate of forgetting

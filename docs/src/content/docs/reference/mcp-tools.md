@@ -33,8 +33,8 @@ bytes.
 | `--server MODE` | Same as `--mcp` | - | Deprecated alias for `--mcp`. It prints a deprecation warning. `--server lsp` fails. |
 
 `bifrost` with no arguments is the compatibility command. It analyzes the
-current directory with the `searchtools` toolset. `bifrost --lsp` fails: the
-language server is a separate program; see [LSP Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md).
+current directory with the `searchtools` toolset. `bifrost --lsp` fails: Bifrost
+does not ship a language server. Use the [`lsp` toolset](#lsp-toolset) instead.
 
 ### Toolset expression
 
@@ -49,6 +49,7 @@ language server is a separate program; see [LSP Server](https://github.com/Brokk
 | `extended` | Structural query, policy, and file-ranking tools |
 | `text` | Raw file reading and text search |
 | `slopcop` | Code-quality reports |
+| `lsp` | The single `lsp` tool; selected by name only |
 | `core` | `symbol\|workspace\|diff` |
 | `searchtools` | `symbol\|workspace\|diff\|extended\|text\|slopcop` |
 
@@ -58,6 +59,8 @@ Rules:
   names select appears once, at its first position.
 - An empty segment, such as `symbol||text`, is an error.
 - An unknown name is an error: `Unsupported server mode: <name>`.
+- `lsp` is not part of `core` or `searchtools`; name it explicitly, for example
+  `--mcp lsp`.
 - `cli` is rejected. `classify_test_files` is available only through
   `bifrost --tool classify_test_files` and the Rust and Python APIs.
 
@@ -66,8 +69,8 @@ Rules:
 | Variable | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `BIFROST_MCP_REQUEST_BUDGET_SECS` | Positive integer (seconds) | Not set | Wall-clock budget for every tool call, including `run_policy` and the workspace tools. A value that is not a positive integer stops the server with a panic at the first tool call. |
-| `BIFROST_MCP_TASK_TTL_MS` | Integer of 1 or more (milliseconds) | `600000` (ten minutes) | Lifetime and execution deadline of an MCP Task. An invalid value prints a warning and uses the default. |
-| `BIFROST_MCP_FILE_WATCHER` | `on` or `off` | `on` | With `off`, the server does not watch the workspace for file changes. Call `update_to_revision` in Git-backed workspaces, `update_paths` with every changed path, or `refresh`, to pick up edits. Any other value is a startup error. |
+| `BIFROST_MCP_TASK_TTL_MS` | Integer of 1 or more (milliseconds) | `600000` (ten minutes) | Work deadline of an MCP Task. The advertised `ttlMs` adds one second for recording the final result. An invalid value prints a warning and uses the default. |
+| `BIFROST_MCP_FILE_WATCHER` | `on` or `off` | `on` | With `off`, the server does not watch the workspace for file changes. Call `update_to_revision` in Git-backed workspaces, `update_paths` with every created, changed and deleted path, or `refresh`, to pick up edits. Every `update_paths` call, including an empty one, re-lists the workspace; between calls, answers are for the listing as of the last call, so a file created or deleted since then (a `pom.xml`, for example) is not seen until the next call. Any other value is a startup error. |
 | `BIFROST_MCP_LOG` | `off`, `error`, `warn`, `info`, `debug`, `trace` | `warn` | How much of the MCP transport's diagnostic log reaches stderr. Any other value is a startup error. |
 
 The `bifrost` binary does not read `BIFROST_WORKSPACE_ROOT`. The packaged
@@ -179,9 +182,10 @@ Bifrost supports the MCP Tasks extension, `io.modelcontextprotocol/tasks`, in
 single-workspace mode. A named-workspace server does not advertise it. Only
 `run_policy` can run as a task, and only when the client uses protocol version
 `2026-07-28` and declares the tasks capability. Other calls run synchronously.
-A task lives for `BIFROST_MCP_TASK_TTL_MS`
-(default ten minutes), which is also its execution deadline. Its final result
-stays readable for one more TTL period. The suggested poll interval is one
+A task uses `BIFROST_MCP_TASK_TTL_MS` (default ten minutes) as its readiness,
+admission, and execution deadline. Its advertised `ttlMs` adds one second of
+grace for recording the final result. The final result stays readable for one
+more advertised TTL period. If the workspace is still preparing when the readiness window ends, the task completes with the synchronous `workspace_not_ready` result; resubmit it. Expiry during admission or execution fails the task. The suggested poll interval is one
 second. Tasks end when the process ends. See [Tasks](/mcp/#tasks) for the
 protocol details.
 
@@ -195,7 +199,7 @@ protocol details.
 | Instructions | Routing text for the selected toolsets. A named-workspace server adds a sentence that tells the agent to set `workspace`. |
 | Resources | One resource: `bifrost://agent-guidance/agents.md` (`text/markdown`), the text shown on [Agent Instructions](/agents/) |
 | Annotations | Every tool has `readOnlyHint: true`, except `refresh`, `update_paths`, `update_to_revision`, and `activate_workspace`, which have `readOnlyHint: false`. Every tool has `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false`. |
-| Output schemas | JSON Schema 2020-12 `outputSchema` for `search_symbols`, `get_definitions_by_location`, `get_symbol_locations`, `get_symbol_ancestors`, `get_active_workspace`, `update_paths`, `update_to_revision`, `list_function_sources`, `analyze_diff`, `score_diff`, `blast_radius`, `cyclomatic_complexity`, `missing_tests`, `list_policies`, `report_test_assertion_smells`, and `report_structural_clone_smells`. Other tools return `structuredContent` without a published schema. |
+| Output schemas | JSON Schema 2020-12 `outputSchema` for `query_code`, `query_code_diagnostics`, `search_symbols`, `get_definitions_by_location`, `get_symbol_locations`, `get_symbol_ancestors`, `get_active_workspace`, `update_paths`, `update_to_revision`, `list_function_sources`, `analyze_diff`, `score_diff`, `blast_radius`, `cyclomatic_complexity`, `missing_tests`, `list_policies`, `report_test_assertion_smells`, and `report_structural_clone_smells`. Other tools return `structuredContent` without a published schema. |
 | Cache hints (`2026-07-28` clients) | `tools/list` is `private` for five minutes. The agent-guidance resource is `public` for one hour. Tool results are not cacheable. |
 
 ## Result conventions
@@ -261,8 +265,13 @@ Output: `patterns`, `files` (one entry per file with `path`, `loc`, and
 `signature`, `line`, `is_type_alias`), `total_files`, `model_symbols`,
 `total_model_symbols`, and `note`.
 
-Completeness: `truncated` is true when `limit` cut the result.
-`too_many_matches` (`total_candidates`, `cap`) replaces results when a
+Completeness: `truncated` is true when `limit` cut the result or a required
+semantic-model read is still pending. Before the first overlay is published,
+a search that reads models while packs activate is truncated and its note
+identifies `SemanticModelsPending`. If a published overlay is retained while a new
+activation runs, the answer uses the previous activation's overlay. Wait for
+`get_active_workspace` to report `semantic_packs_ready: true` before relying
+on the final selection. `too_many_matches` (`total_candidates`, `cap`) replaces results when a
 pattern matches too many symbols to rank. `invalid_patterns` lists patterns
 that are neither a valid regular expression nor a glob; they matched nothing.
 `session_subset` appears only when the session covers a named subset of files.
@@ -305,11 +314,16 @@ Output: `summaries`, `listings` (each with `target`, `kind` of `directory` or
 `package`, `entries`, `total_entries`, `truncated`), `not_found`,
 `ambiguous`, `degraded`, and `degradation`.
 
+A target in the analyzer-owned namespace (see `get_file_contents`) is listed in
+`not_found` with `analyzer_owned` set to its class, and with a note naming it,
+instead of a "no symbol matched" note.
+
 Completeness: the response has a 4,096-byte budget. When summaries exceed it,
 Bifrost returns `compact_symbols` instead and sets `degraded: true` with
 `degradation.reason: "response_budget_exceeded"`. A listing that exceeds it
 keeps `total_entries` and sets `truncated: true`. A glob that matches more
-than 20 files is skipped and listed in `too_broad`.
+than 20 files is skipped and listed in `too_broad`. A `compact_symbols` outline
+carries the same `complete` and `incomplete_reason` as the result it replaces.
 
 ### scan_usages_by_location
 
@@ -409,13 +423,15 @@ Output: `results`, each with `query`, `reference`, `operation: "definition"`,
 `complete`, and `incomplete_reason`.
 
 `status` is one of `resolved`, `ambiguous`, `no_definition` (or
-`no_declaration` for declarations), `not_found`, `invalid_location`,
+`no_declaration` for declarations), `not_found` (a diagnostic of kind
+`path_not_found` for an absent file, or `path_analyzer_owned`, naming the
+class, for a file in the analyzer-owned namespace), `invalid_location`,
 `unsupported_language`, `unresolvable_import_boundary`, `unavailable`,
 `incomplete`, `cancelled`, or `exceeded_budget`. Bifrost can add new
 inconclusive values, so treat any value other than `resolved` as "no single
 answer". Only `resolved` with `complete` absent or true supports a definite
 target. `complete` is omitted when true. `incomplete_reason` is one
-of `cancelled`, `time_budget`, `resolution_budget`, `analysis_failure`,
+of `cancelled`, `time_budget`, `resolution_budget`, `analysis_failure`, `semantic_models_pending`,
 `structure_unavailable`, or `navigation_targets`. A diagnostic can carry a
 `claim` about indexing, with `subjects`, `role`, and a `kind`:
 `external_boundary` (the subject is outside the indexed workspace),
@@ -474,7 +490,9 @@ Common values are `ambiguous`, `incomplete_analysis`, `invalid_location`,
 `read_failed`, `stale_location`, `too_many_callsites`, and `unsupported`. A
 definition lookup that does not resolve passes its own status through, such
 as `no_definition`, `cancelled`, or `exceeded_budget`. The set is open: treat
-any value other than `ok` as a refusal.
+any value other than `ok` as a refusal. Scala backtick identifiers are refused
+as `unsupported` pending backtick equivalence support (#18786). Kotlin
+backtick identifiers are likewise refused pending support (#18829).
 
 ### usage_graph
 
@@ -489,6 +507,21 @@ Build a caller-to-callee reference graph.
 Output: `nodes` (`id`, `fqn`, `kind`, `language`, `path`, `start_line`),
 `edges` (`from`, `from_id`, `to`, `to_id`, `language`, `weight`, and `sites`
 with one `{path, line}` per reference), and `session_subset` when relevant.
+
+`withheld_references` lists possible references whose edges were not drawn.
+Each row includes a nonempty `reasons` list of `{code, message}` entries.
+Codes are `forward_resolution_incomplete`, `forward_admission_incomplete`,
+`forward_metadata_incomplete`, and `axis_unsupported`. They share labels with
+`EdgeIncompleteReason`; graph-level forward incompleteness is reported under
+`selected_reference_graph_incomplete`, so a row code often does not appear in
+`incomplete_reasons`. Rows merge at line granularity, so two sites on the same
+line can share a reason list. `withheld_references_complete` is true when every
+withheld reference the analyzed sources produced could be named. It covers only
+the sources the graph analyzed: files that were skipped or refused add no rows.
+The two flags are independent: a site cap can clear
+`withheld_references_complete` while `complete` stays true, and a refused file
+can clear `complete` while `withheld_references_complete` stays true. An empty
+list is evidence of absence only when both are true.
 
 Selected configurations: when the workspace has Go files,
 `build_configurations` lists the Go build configuration that the analysis
@@ -523,7 +556,7 @@ lists symbols with more than 1,000 call sites (`fqn`, `total_callsites`,
 | Tool | Arguments | Output |
 | --- | --- | --- |
 | `refresh` | None | `analyzed_files`, `declarations`, `languages`. Returns not-ready without executing during initial preparation; retry it. When ready, rebuilds the code index from scratch. Normal calls already apply file changes that the watcher detects. |
-| `update_paths` | `paths` (required array of nonempty strings): workspace-relative changed files or directories, including deleted paths and ignore files. A directory name triggers a full refresh, including analyzer-owned ignored configuration inputs. An empty array names no edits. | `applied_paths`: sorted, deduplicated, normalized workspace-relative names the fence applied, which are the requested names plus concrete watcher-delivered names combined into the same update. A directory stays one name and is never expanded, and deleted names are kept. The list is an at-least set of applied scopes, not parsed coverage, and is empty when neither the request nor the applied watcher delta supplies a path scope. Computing it reads no analyzer state. Returns not-ready without executing during initial preparation; retry it. Success fences **at least these paths** before subsequent requests; the array never declares that only these paths changed. **List every changed path**: with the file watcher off (`BIFROST_MCP_FILE_WATCHER=off`, manual update mode) nothing else detects an omitted edit, so an incomplete list gives stale answers. **Git-backed callers should use `update_to_revision` instead** so Bifrost derives the exact diff from Git. With the watcher on, watcher delivery and receipt validation also pick up changes the array omits. Ignore edits rebuild membership through the listing's recorded inputs. Background analysis readiness is reported by normal query tools. If retained ignore state failed, is unavailable, or has an unconfirmed input receipt, the call returns an error directing the client to `refresh` for a full rebuild. No path-count or byte cap is imposed by this tool. |
+| `update_paths` | `paths` (required array of nonempty strings): workspace-relative changed files or directories, including created and deleted paths and ignore files. A directory name triggers a full refresh, including analyzer-owned ignored configuration inputs. An empty array names no edits. | `applied_paths`: sorted, deduplicated, normalized workspace-relative names the fence applied, which are the requested names plus concrete watcher-delivered names combined into the same update. A directory stays one name and is never expanded, and deleted names are kept. The list is an at-least set of applied scopes, not parsed coverage, and is empty when neither the request nor the applied watcher delta supplies a path scope. Computing it reads no analyzer state. Returns not-ready without executing during initial preparation; retry it. Success fences **at least these paths** before subsequent requests; the array never declares that only these paths changed. **List every changed path**: with the file watcher off (`BIFROST_MCP_FILE_WATCHER=off`, manual update mode) nothing else detects an omitted edit to a file's content, so an incomplete list gives stale answers. In that mode any `update_paths` call, including an empty one, also re-lists the workspace and diffs it against the previous listing, and between calls answers are for the listing as of the last call: a file created or deleted since then is not seen until the next call, and a `run_policy` that needs a build manifest the listing names but the disk no longer holds refuses its JVM answers with a reason that asks for `update_paths`. **Git-backed callers should use `update_to_revision` instead** so Bifrost derives the exact diff from Git. With the watcher on, watcher delivery and receipt validation also pick up changes the array omits. Ignore edits rebuild membership through the listing's recorded inputs. Background analysis readiness is reported by normal query tools. If retained ignore state failed, is unavailable, or has an unconfirmed input receipt, the call returns an error directing the client to `refresh` for a full rebuild. No path-count or byte cap is imposed by this tool. |
 | `update_to_revision` | `to` (required 40-character lowercase hexadecimal Git commit SHA); `worktree` (optional boolean, default `false`) | `ok`, `revision`, `previous_revision`, `worktree`, `dirty_paths`, `changed_paths`. Moves a Git-backed workspace analyzer to the checked-out commit `to` by diffing the previously published commit's tree against `to` and revalidating analyzer-owned configuration inputs, transformed-path visible bytes, and tracked symlink targets. Returns not-ready during initial preparation. Refuses with `isError: true` and typed `_meta["io.bifrost/incomplete"]` (`completion.reasons` and `retryable`) without changing the published snapshot when the checkout cannot be certified cleanly (`worktree_dirty`, `head_mismatch`, `recorded_revision_unknown`, `revision_not_found`, `configuration_changed`, `submodule_present`, `selective_checkout`, `status_unknown`, `dirty_set_too_large`, `update_not_certified`, `worktree_changed`, `git_error`). Note: Git status and stat checks cannot detect a concurrent in-place edit that restores identical size, mtime, ctime, and inode within the filesystem timestamp tick. |
 | `activate_workspace` | `workspace_path` (string, required): absolute path | Same fields as `get_active_workspace`. Binds and starts preparation without waiting. Switches the active root, normalized to the enclosing Git root when one exists. It cannot bind a server that has no workspace yet; start the server with `--root` or let the client supply roots. Unavailable when client roots or Codex sandbox metadata control the workspace. |
 | `get_active_workspace` | None | `analyzer_ready`; `workspace_build` (`status`, `generation`, optional `phase` and `error`); `workspace_path`; `retiring_workspaces` (`root`, `generation`, `phase`); `usage_index_ready` (false while background usage analysis is catching up, so usage tools would wait); `semantic_packs_ready` (false while semantic packs are still resolving); `session_subset` when the session covers a named subset of files. |
@@ -615,7 +648,9 @@ call-edge arrays present and empty, while `import_changes` remains available.
 The response always includes
 `call_analysis` with `scope`, `status` (`complete`, `incomplete`, or `omitted`),
 and optional `base`/`target` endpoint records containing `complete` and
-`incomplete_reasons` (`code` and `message`). Completeness is relative to the
+`incomplete_reasons` (`code` and `message`). In `changed_lines` scope, gaps at
+individual reference sites are grouped per file and status, with the exact site
+count and at most ten sample lines. Completeness is relative to the
 requested scope; an omitted site outside `changed_lines` is not an analysis
 failure. `base` and `target` are absent when the requested scope is `omit`.
 
@@ -728,7 +763,9 @@ lists symbols whose reference scan did not finish. Test symbols and edges are
 always included. The first call builds an analyzer for the whole target
 revision. Its internal call-edge facts retain the full changed-file semantics
 used by the maintenance features; incomplete full-file features remain
-best-effort rather than being blanket-suppressed.
+best-effort rather than being blanket-suppressed, and an incomplete call graph
+on either endpoint adds an `incomplete` entry, since an edge missing from that
+graph can read as an added or removed call.
 
 ## extended toolset
 
@@ -745,10 +782,10 @@ Run a structural query written as canonical JSON `CodeQuery`, or a saved
 | `union`, `intersect`, `except` | array of query plans | See above | - | 2 to 16 branches | Combine typed branches. |
 | `inside`, `inside_decl`, `not_inside` | object | No | - | - | Containment constraints on `match`. |
 | `languages` | array of strings | No | All | Up to 32 | Language filter. |
-| `where` | array of globs, or array of glob groups | No | Whole workspace | Up to 128 entries; 1,024 bytes per glob | Path scope. A flat list is OR; a list of lists is AND between groups and OR within a group. |
+| `where` | array of globs, or array of glob groups | No | Whole workspace | Up to 128 entries; 1,024 bytes per glob | Path scope. A flat list is OR; a list of lists is AND between groups and OR within a group. An entry with no glob syntax is a path prefix that selects the path and every path under it; a trailing `/` is ignored. |
 | `steps` | array of step objects | No | - | Up to 16 | Typed transformations. |
 | `limit` | integer | No | `100` | 1 to 1000 | Maximum terminal results after deduplication. |
-| `result_detail` | `compact` or `full` | No | `compact` | - | `full` adds match IDs, column ranges, decorator ranges, and capture ranges. |
+| `result_detail` | `compact` or `full` | No | `compact` | - | `full` adds match IDs, column ranges, decorator ranges, capture ranges, and per-row provenance in structuredContent. Compact omits provenance but retains `provenance_truncated` when true. |
 | `execution_mode` | `results`, `explain`, `profile` | No | `results` | - | Return results, explain the plan without running it, or run it with an operator profile. |
 
 The full vocabulary of seeds, patterns, kinds, roles, and steps is on
@@ -757,11 +794,57 @@ The full vocabulary of seeds, patterns, kinds, roles, and steps is on
 inline RQL text.
 
 Output: `results` (each with `result_type`, `path`, `start_line`, `end_line`,
-`kind`, `language`, and other fields for the result type), `truncated`, and
-`diagnostics` (`code`, `impact`, `language`, `message`). `truncated: true` or
-a diagnostic with an incomplete impact means the result is a subset. See
+`kind`, `language`, and other fields for the result type), `truncated`, and the
+first page of `diagnostics` (`code`, `impact`, `language`, `message`), up to
+15 records. `diagnostic_summary` groups the full normalized inventory by
+typed cause, incompleteness, impact, query step, branch, and scope, with exact
+counts; scope is null when the producer does not know it. It shows at most 100
+groups, ordered by count descending and then by group key.
+`diagnostic_summary_groups` reports the exact `total` and `omitted` group
+counts. `diagnostic_groups` describes consecutive runs of records on this
+page: each entry carries the group key and the page-local `start` and `len`.
+The runs cover every record and let a client reconstruct omitted group counts
+across all pages, including groups that span pages.
+`diagnostic_inventory` reports `status` (`more` or `complete`) and
+`total_records`. `diagnostic_page` gives `next_cursor`, `remaining`, and
+`unavailable_reason`; a null cursor means no next page is available.
+`answer_completion` describes the whole query answer, including diagnostics
+on later pages. `truncated` retains its result-row meaning. When there are at
+most 15 diagnostics, the diagnostics and rendered text are unchanged; the
+inventory fields are still present. The `profile` result has the same paging
+fields; `explain` is planning-only and has no diagnostic inventory.
+MCP profile envelopes use format `bifrost_code_query_profile/v3`; the CLI profile
+remains `bifrost_code_query_profile/v2`. See
 [Explain and Profile CodeQuery](/code-query-explain-profile/) for the other
 execution modes.
+
+### query_code_diagnostics
+
+Retrieve the next page of a frozen `query_code` diagnostic inventory without
+rerunning the query. On named-workspace servers, pass the same `workspace`
+argument used for the query on every continuation call.
+
+| Argument | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `cursor` | string | Yes | `diagnostic_page.next_cursor` from the query or a previous page. |
+| `workspace` | string | Named-workspace servers | The same configured workspace name used for the query. |
+
+Output: `diagnostics` and `diagnostic_groups` runs for this page,
+`diagnostic_inventory`, `diagnostic_page`, and the same `answer_completion`
+as the original answer. Continuation pages do not repeat the summary and have
+no `results` field. A complete final page has a null `next_cursor` and zero
+`remaining`.
+
+Cursors belong to the connection and workspace generation that produced them
+and die when the session closes or the server restarts. Eviction under the
+shared retention budget makes a cursor stale. Invalid calls report a typed
+`error.data.reason`: `malformed_cursor`, `forged_cursor`,
+`cross_session_cursor`, `stale_cursor`, or `revoked_cursor` when workspace
+authorization or generation changed. If the initial inventory cannot be
+retained, its status is still `more` with exact counts and no cursor;
+`unavailable_reason` is `inventory_exceeds_registry_budget` or
+`retention_budget_refused`. The remaining records cannot be retrieved in that
+case.
 
 ### list_policies
 
@@ -788,7 +871,7 @@ workspace snapshot.
 | `policy_ids` | array of strings | As above | - | As above | `--policy-id` | Built-in policy IDs. The only way to select an opt-in policy. |
 | `policy_files` | array of strings | As above | - | 1 to 256 items; 1,024 bytes each; no duplicates | `--policy-file` | Workspace-relative `.rqlp` files, evaluated in the same batch. |
 | `sources` | array of strings | No | Whole workspace | No count limit | `--sources` (repeatable) | Files, directories, or globs selecting a scoped workspace, using the CLI's path normalization. Paths outside the workspace are refused. |
-| `selected_roots` | array of strings | No | Whole workspace (absent differs from `[]`) | Workspace-relative file paths; 1 to 1,024 bytes each | - | Resident selected positive starting root files evaluated on the active whole-workspace resident analyzer without building a separate scoped analyzer. Omitting `selected_roots` runs whole-workspace; `[]` selects zero positive roots for eligible policies. Eligible policies report `scope.kind: "selected-roots"`; policies requiring whole-workspace evaluation fall back to whole workspace with resident attribution. Cannot be combined with `sources`, `diff_base`, or `diff_scoped`. Per-run streaming is unavailable for these requests. Read the final response for the complete report. |
+| `selected_roots` | array of strings | No | Whole workspace (absent differs from `[]`) | Workspace-relative file paths; 1 to 1,024 bytes each | - | Selects files on the active resident workspace. A run reports file-anchored findings only when their primary path is selected. Omitting the field reports whole-workspace results. An empty array selects no file anchors. Cannot be combined with `sources`, `diff_base`, or `diff_scoped`. Per-run streaming is unavailable for these requests. Read the final response for the complete report. |
 | `inline_suppression_prefix` | string | No | `bifrost` | 1 to 32 ASCII letters, digits, underscores or hyphens | `--inline-suppression-prefix` | Prefix before `: ignore` in inline suppression comments. |
 | `evaluation_date` | string `YYYY-MM-DD` | Yes | - | - | `--evaluation-date` | UTC date for suppression expiry. |
 | `fail_on` | `never`, `finding`, `note`, `warning`, `error` | No | `warning` | - | `--fail-on` | Finding threshold for `status`. `finding` includes unrated findings. |
@@ -809,6 +892,28 @@ has no finite request-size limit, and `sources` adds no separate item bound.
 Use `/` separators in `selected_roots` paths on Unix. Selecting a source
 excluded by `.gitignore` or `.bifrostignore` returns invalid params.
 
+A file-anchored run reports `scope.kind: "selected-roots"` and lists its
+effective selection in `seed_files`. Evaluation can read the whole workspace,
+including operands and dependencies outside those files. When the engine can
+prove that no file-anchored finding can belong to the selection, it may finish
+a match or relational assertion run without evaluating the policy. Ordinary
+assertions use normal evaluation, which can run generated row queries. Input and static diagnostics remain,
+including guard notes, metadata, pack and selection diagnostics. Notes that
+would arise only from evaluating workspace rows, such as vacuity and coverage
+notes, are not produced, nor are evaluation stops. Consequently, on unchanged
+inputs a run that previously stopped at an evaluation budget may instead report
+a complete selected result. As with file-local selected evaluation, an unresolved
+call in an unexamined file outside the selection cannot trigger an authored
+fail-closed verdict. The policy’s on-unknown setting still applies to any
+retained input or static incompleteness. When the proof is unavailable, diagnostics and
+completion reflect the full evaluation even when the selection contains no
+findings.
+A whole-program or file-set finding retains workspace scope, including when the
+report attaches it to a representative file. When a policy combines file-set
+and ordinary assertions, its workspace scope includes a `widened` reason
+explaining that only the file-set conclusions cover the workspace. Ordinary
+findings are restricted to the paths in the request’s `selected_roots`.
+
 Selector rules: values within one selector array form a union. Different
 selector arrays intersect: a built-in policy runs only when it matches every
 array you supplied. A combination that matches no policy is an invalid-params
@@ -817,7 +922,7 @@ category, or ID values are invalid-params errors. No other property is
 allowed.
 
 Output: `status` (`clean`, `inconclusive`, `finding`, `unreliable`), `exit_status` (`0`, `1`,
-`2`), `report` (the schema-26 policy report), `request_correlation_id`
+`2`), `report` (the schema-27 policy report), `request_correlation_id`
 (`sha256:` of the JSON-RPC request ID), and `stage_timings` when requested.
 An advisory inconclusive run gives `status: inconclusive` and `exit_status: 0`
 when no finding gates the report.
@@ -914,12 +1019,15 @@ reached, and `completeness`.
   reported only from a search that finished completely. An `incomplete` answer
   always carries at least one engine reason.
 - `completeness` is `{"kind": "complete"}`, or `{"kind": "incomplete",
-  "reasons": [...]}`. The reasons are the engine's own typed outcomes, passed
-  through unchanged: composition search incompleteness with its cause, CFG
-  algorithm stops with their counts, call-path coverage gaps and the call
-  reachability query's diagnostics. Nothing is merged or relabelled. A reached
-  answer can still list reasons: the path exists, and the search was not
-  exhaustive. An absent path is not proof when the answer is `incomplete`; see
+  "reasons": [...]}`. The typed reasons include engine outcomes passed through
+  with their causes: composition search incompleteness, CFG algorithm
+  stops with their counts, call-path coverage gaps and the call reachability
+  query's diagnostics. For a reached value-flow answer, completeness describes
+  the selected witness: a certain witness is complete; otherwise it carries a
+  `witness_hop` reason with `proven` and `complete` flags and, when an
+  uncertain step is retained, its zero-based `hop` index. Other reasons can
+  supply context from the witness's procedures. Negative and incomplete
+  answers describe the full search. An absent path is not proof when the answer is `incomplete`; see
   [Agent Result Safety](/agent-result-safety/).
 - `witness` is the engine's own evidence, never a path reconstructed by the
   tool: `{"kind": "steps", "steps": [...]}`, or `{"kind": "witness_unavailable",
@@ -998,12 +1106,29 @@ them.
 | `file_paths` | array of strings | Yes | - | - | Project-relative or absolute paths, or Git history paths such as `HEAD~2:src/main.rs`. |
 
 Output: `files` (`path`, `content`, `total_lines`, `truncated`, and
-`head_lines` and `tail_lines` when truncated), `not_found`, and
-`ambiguous_paths` when a path matches more than one file. A file longer
+`head_lines` and `tail_lines` when truncated), `not_found`,
+`ambiguous_paths` when a path matches more than one file, and
+`analyzer_owned_paths` (see below), and `complete`. `complete` is always
+present; it is `false`, with a note in `incomplete_reasons`, when a read
+behind the answer failed or was refused. A file longer
 than 50 lines returns only its first 25 and last 25 lines, with an omission
 marker between them. Lines longer than 2,048 bytes are cut. Use
 `get_symbol_sources` or `search_file_contents` to read the middle of a long
 file.
+
+Analyzer-owned paths: Bifrost reserves git metadata (any `.git` component),
+generated state (the cache directory, configured pack catalogs, open-pack
+cache directories) and store files (the legacy `.bifrost/bifrost_cache.db`
+files and the stores this process has open). These are never read as workspace
+source. An input in that namespace, including a `rev:path` spelling such as
+`HEAD:.git/config`, is returned in `analyzer_owned_paths` as
+`{"input": ..., "class": "git_metadata" | "generated_state" | "store_file"}`
+and never in `not_found`. Ownership is a property of the namespace, so a path
+is refused whether or not it exists. The array is omitted when empty. The class
+is the first match in the order git metadata, generated state, store file, so
+a store file inside the cache directory reports `generated_state`. A bare file
+name that exists only inside an owned directory is not recognized and stays in
+`not_found`.
 
 ### search_file_contents
 
@@ -1016,8 +1141,11 @@ file.
 
 Output: `matches` (per file: `path`, `truncated`, and `matches` with `line`,
 `text`, `before`, `after`), `truncated`, `invalid_patterns`,
-`unmatched_paths`, and `ambiguous_paths`. The last two appear only when not
-empty.
+`unmatched_paths`, `ambiguous_paths`, and `analyzer_owned_paths`. The last
+three appear only when not empty. A `file_path` that names an analyzer-owned
+path (see `get_file_contents`) is returned in `analyzer_owned_paths` with its
+class and selects no files; a glob cannot name one, and matches only
+workspace files.
 
 Limits: 50 matches per file, 500 matches in total, files up to 5 MiB and
 200,000 lines, and binary files are skipped. `truncated` is true when a limit
@@ -1034,6 +1162,55 @@ removed matches.
 Output: `files` (paths), `truncated`, and `invalid_patterns`. Binary files
 and files that `.gitignore` excludes are skipped.
 
+## lsp toolset
+
+One tool, `lsp`, that copies the input schema and result text of Claude Code
+2.1.330's built-in LSP tool and answers from Bifrost's analyzer. It returns
+text only: one MCP text content block, no `structuredContent`, and no published
+output schema, because some MCP clients show structured content to the model in
+place of the text. `--no-line-numbers` does not remove it.
+
+### lsp
+
+| Argument | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `operation` | string | Yes | `goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`, `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, or `outgoingCalls`. |
+| `filePath` | string | Yes | Absolute or relative path to a file in the workspace. |
+| `line` | integer | Yes | 1-based line, at least 1. Required for every operation, including the two that ignore it. |
+| `character` | integer | Yes | 1-based column in Unicode code points, at least 1. Not LSP's 0-based UTF-16 unit. |
+| `query` | string | No | `workspaceSymbol` only: a case-insensitive literal substring of a symbol name. An empty or missing query finds nothing. |
+
+Locations print as `path:line:column`, 1-based, with workspace-relative `/`
+paths. Claude Code's result texts are reproduced; this table says what Bifrost
+puts behind each.
+
+| Operation | What answers it |
+| --- | --- |
+| `goToDefinition` | The definition lookup of `get_definitions_by_location`. A position on a declaration's own name answers with that declaration. Several targets print as `Found N definitions:`. |
+| `findReferences` | The usage scan of `scan_usages_by_location`, unrendered: every site, the declaration's own name first, including import, re-export and declared-contract sites. Sites Bifrost could not prove follow in a separate block headed `Also K unconfirmed candidate references`; the scan keeps at most a sample of them, K is the true total, and `(showing S)` and a note say when the list is a sample. A local variable or parameter is not scanned and the result says so. |
+| `hover` | The analyzer's declaration header in a fenced block, then kind, qualified name and definition site, then `Type:` when the type lookup has one. An incomplete, ambiguous or unfinished type lookup is labelled and noted instead of dropped. No documentation text. |
+| `documentSymbol` | The file's declarations nested by containment, as `name (Kind) - Line n`. |
+| `workspaceSymbol` | Declarations whose name contains `query`, in the language of `filePath` only, best matches first, at most 100. |
+| `goToImplementation` | For a type, its transitive subtypes from the type hierarchy; for a member, the members that override or implement it. Prints like `goToDefinition`. |
+| `prepareCallHierarchy` | The callable declarations at the position. |
+| `incomingCalls` | The usage sites of the first prepared item that the analyzer proved are calls, grouped by the enclosing declaration. A function passed or stored as a value, an import and an override declaration are not callers. Where a language does not classify a site as a call or not, the site is not listed and a `Note: incomplete (call_classification_undecided)` names it. |
+| `outgoingCalls` | The references to callables in the first prepared item's own body that the analyzer proved are calls. A function passed or stored as a value is not listed. Undecided classifications are named in a `Note: incomplete (call_classification_undecided)`. |
+
+Symbol kinds are LSP's names (`Struct`, `Interface`, `Method`, `Field`, ...)
+mapped from Bifrost's coarser declaration kinds.
+
+Input errors are MCP tool errors with the built-in texts: `File does not exist:
+<filePath>`, `Path is not a file: <filePath>`, and `Invalid input: <detail>`. A
+file Bifrost does not analyze answers `No LSP server available for file type:
+<.ext>`. When the position is not on an identifier, an empty answer is followed
+by `Note: no symbol at L:C. Identifiers on line L: name (column), ...`.
+
+Anything Bifrost cannot prove complete ends with one or more `Note:` lines:
+ambiguous definitions, an incomplete scan (with its reason), absence that is
+not verified, an unsupported language for a relation, or a cut-short hierarchy.
+[Agent Result Safety](/agent-result-safety/#the-lsp-tool) says how to word a
+claim from such a result.
+
 ## slopcop toolset
 
 These tools return a Markdown `report`. Every tool except
@@ -1042,6 +1219,22 @@ count limit such as `max_findings` or `max_files` removed output.
 `analyze_git_hotspots` states truncation inside the report text.
 For the integer knobs below, a value of 0 or less (or less than 0, where the
 table says so) uses the default.
+
+Read completion. Every report below except `report_test_assertion_smells` and
+`report_structural_clone_smells` (which report completion in their own way)
+returns `complete`, which is always present. It is `false`, with an `incomplete_reason`, when a read behind the
+report failed or was refused, for example a Rust file whose module placement
+is ambiguous, so a function or declaration the walk could not see is not read
+as one without a finding. `incomplete_reason` is one of `cancelled`,
+`time_budget`, `structure_unavailable`, `semantic_evidence_unavailable`,
+`semantic_models_pending`, `artifact_unavailable`, `semantic_evidence_gap`,
+`store_failure`, `internal_invariant` or `source_unavailable` (the labels of
+`get_summaries`), and is omitted when the report is complete. An incomplete
+report text ends with an `Incomplete:` line. A report that lists nothing is a
+clean answer only when `complete` is true. `report_test_assertion_smells` and
+`report_structural_clone_smells` report the same fact inside
+`structured.completion`: `analysis_complete` is false and `incomplete_reason`
+names the label.
 
 ### compute_cyclomatic_complexity
 
@@ -1167,6 +1360,9 @@ This tool returns the same `structured` object as
 | `helper_sprawl_workflow_lines` | integer | No | `60` | Workflow size that triggers helper-sprawl scoring. |
 | `high_complexity_threshold` | integer | No | `10` | Cyclomatic complexity that counts as high. |
 
+Completeness: `complete` and `incomplete_reason` are as for
+[compute_cyclomatic_complexity](#compute_cyclomatic_complexity).
+
 ### report_dead_code_and_unused_abstraction_smells
 
 Find likely dead Rust declarations and abstractions with only one caller.
@@ -1183,7 +1379,10 @@ Find likely dead Rust declarations and abstractions with only one caller.
 | `max_usages_per_symbol` | integer | No | `1` | Usage hits before a symbol is skipped as inconclusive; at most 1. |
 
 Ambiguous results and limit hits are reported as skipped evidence, not as
-findings.
+findings. `complete` and `incomplete_reason` are as for
+[compute_cyclomatic_complexity](#compute_cyclomatic_complexity); `truncated`
+and `completion` (the source inventory) keep reporting the caps and the
+inventory.
 
 ### report_secret_like_code
 

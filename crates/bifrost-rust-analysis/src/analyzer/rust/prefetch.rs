@@ -7,29 +7,31 @@
 //! scheduler here and transport checked answers back in request order.
 
 use brokk_bifrost_analysis::analyzer::languages::ExternalCalleeFileEvidence;
+use brokk_bifrost_analysis::analyzer::operation::RustSelectedOperation;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 
 use brokk_bifrost_analysis::analyzer::languages::ExternalCalleeSite;
 
-use brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger;
+use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
 
-use brokk_bifrost_analysis::analyzer::resolution::local_identity::ResolutionIdentityTranslation;
+use brokk_bifrost_resolution::resolution::local_identity::ResolutionIdentityTranslation;
 
-use brokk_bifrost_analysis::analyzer::resolution::worker_transport::WorkerAnswer;
+use brokk_bifrost_analysis::analyzer::store::worker_transport::WorkerAnswer;
 
-use brokk_bifrost_analysis::analyzer::resolution::worker_transport::run_selected_worker;
+use brokk_bifrost_analysis::analyzer::operation::stage::ErasedWorkerAnswer;
 
 use crate::analyzer::rust::native_points::RustDefinitionOperationFactory;
 use crate::analyzer::semantic::ContentIdentity;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::Result;
 
 use brokk_bifrost_analysis::analyzer::store::StoreError;
+
+use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
 
 use crate::analyzer::usages::call_relations::CallRelationWork;
 
@@ -62,10 +64,6 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::model::Range;
 
 use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
-
-use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
-
-use brokk_bifrost_analysis::analyzer::i_analyzer::replay_query_reads;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -104,9 +102,7 @@ pub(crate) fn prefetch_caller_files(
     workspace: &WorkspaceAnalyzer,
     sites: &[CallSite],
     cancellation: &CancellationToken,
-    snapshot: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::runtime::ActiveSemanticModelSnapshot>,
-    >,
+    semantic_model_input: SemanticModelInput,
 ) -> Result<HashMap<ProjectFile, PrefetchedCallFile>> {
     let analyzer = workspace.analyzer();
     let mut files = Vec::<(ProjectFile, Vec<Range>)>::new();
@@ -126,7 +122,7 @@ pub(crate) fn prefetch_caller_files(
         workspace,
         &files,
         cancellation,
-        snapshot,
+        semantic_model_input,
         |factory, operation, file, ranges| {
             let mut answer = CallerFileAnswer {
                 source_identity: None,
@@ -289,49 +285,59 @@ pub(crate) fn prefetch_caller_files(
 
 /// Capture reader authority and query dependencies once per independent file
 /// worker. Both forward candidates and reverse confirmation use this scheduler.
-struct FileAnswer<A> {
-    value: A,
-    reads: Arc<ReadLedger>,
+fn capture_file_answer<A>(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+    work: impl FnOnce() -> Result<A>,
+) -> Result<A> {
+    let (value, reads) = QueryReadReceipt::capture_deferred(analyzer, work);
+    // Publish into the enclosing worker capture before native finalization:
+    // finalization can discard an otherwise successful callback's payload.
+    reads.replay(analyzer);
+    value
 }
 
-impl<A: WorkerAnswer> WorkerAnswer for FileAnswer<A> {
-    fn translate(self, translation: &impl ResolutionIdentityTranslation) -> Self {
-        Self {
-            value: self.value.translate(translation),
-            reads: self.reads,
-        }
-    }
-}
-
-fn prefetch_file_groups<'a, A: WorkerAnswer>(
+fn prefetch_file_groups<'a, A: WorkerAnswer + 'static>(
     workspace: &'a WorkspaceAnalyzer,
     files: &[(ProjectFile, Vec<Range>)],
     cancellation: &CancellationToken,
-    snapshot: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::runtime::ActiveSemanticModelSnapshot>,
-    >,
+    semantic_model_input: SemanticModelInput,
     work: impl for<'selection> Fn(
         &'selection RustDefinitionOperationFactory<'a>,
-        &mut SelectedResolutionOperation<'a, 'selection>,
+        &mut dyn RustSelectedOperation<'selection>,
         &ProjectFile,
         &[Range],
     ) -> Result<A>
     + Sync,
-) -> Result<Vec<(ProjectFile, A, Arc<ReadLedger>)>> {
+) -> Result<Vec<(ProjectFile, A, QueryReadReceipt)>> {
     let analyzer = workspace.analyzer();
     brokk_bifrost_core::analyzer::config::ensure_global_rayon_pool();
     if files.is_empty() || rayon::current_num_threads() == 1 || cancellation.is_cancelled() {
         return Ok(Vec::new());
     }
-    let Some(factory) = RustDefinitionOperationFactory::new(analyzer, cancellation) else {
+    let (factory, factory_reads) = QueryReadReceipt::capture_deferred(analyzer, || {
+        RustDefinitionOperationFactory::new(analyzer, cancellation)
+    });
+    let Some(factory) = factory else {
+        factory_reads.replay(analyzer);
         return Ok(Vec::new());
     };
-    let selected = match factory.open(cancellation)? {
-        SelectedResolutionOperationOpenOutcome::Ready(selected) => *selected,
-        _ => return Ok(Vec::new()),
+    let (selected, open_reads) =
+        QueryReadReceipt::capture_deferred(analyzer, || factory.open(cancellation));
+    let selected: Box<dyn RustSelectedOperation<'a> + 'a> = match selected {
+        Err(error) => {
+            factory_reads.replay(analyzer);
+            open_reads.replay(analyzer);
+            return Err(error);
+        }
+        Ok(SelectedOperationOpenOutcome::Ready(selected)) => selected,
+        Ok(_) => {
+            factory_reads.replay(analyzer);
+            open_reads.replay(analyzer);
+            return Ok(Vec::new());
+        }
     };
-    let store = selected.worker_store();
-    let input = selected.worker_input();
+    let workers = selected.rust_workers();
+    let workers = &*workers;
     let results = files.iter().map(|_| Mutex::new(None)).collect::<Vec<_>>();
     let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
     rayon::scope(|scope| {
@@ -341,57 +347,136 @@ fn prefetch_file_groups<'a, A: WorkerAnswer>(
             }
             let context = &context;
             let factory = &factory;
-            let snapshot = &snapshot;
+            let semantic_model_input = &semantic_model_input;
             let work = &work;
             scope.spawn(move |_| {
                 context.run(|| {
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let _cancellation =
-                            AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
-                        let _models = AnalyzerQueryScope::with_active_semantic_model_snapshot(
-                            analyzer,
-                            snapshot.clone(),
-                        );
-                        run_selected_worker(store, input, cancellation, |operation| {
-                            let (value, reads) = capture_query_reads(analyzer, || {
-                                work(factory, operation, file, ranges)
-                            });
-                            Ok(SelectedResolutionOperationOutcome::Native(FileAnswer {
-                                value: value?,
-                                reads,
+                    let (outcome, worker_reads) =
+                        QueryReadReceipt::capture_deferred(analyzer, || {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let _cancellation =
+                                    AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
+                                let _models = AnalyzerQueryScope::with_semantic_model_input(
+                                    analyzer,
+                                    semantic_model_input.clone(),
+                                );
+                                // Each worker answer owns the model selection read,
+                                // including a deliberate absence, that prepared it.
+                                SemanticModelInput::capture(analyzer);
+                                workers.run_worker(cancellation, &mut |operation| {
+                                    let answer = capture_file_answer(analyzer, || {
+                                        work(factory, operation, file, ranges)
+                                    })?;
+                                    Ok(SelectedResolutionOperationOutcome::Native(
+                                        ErasedWorkerAnswer::new(answer),
+                                    ))
+                                })
                             }))
-                        })
-                    }));
+                        });
                     let outcome = match outcome {
                         Ok(outcome) => outcome,
-                        Err(panic) => Err(StoreError::new(format!(
-                            "caller native worker panicked for {file}: {}",
-                            brokk_bifrost_core::panic_report::panic_payload_message(panic.as_ref()),
-                        ))),
+                        Err(panic) => {
+                            let panic =
+                                brokk_bifrost_core::hosted_resident::rethrow_if_enabled(panic);
+                            Err(StoreError::new(format!(
+                                "caller native worker panicked for {file}: {}",
+                                brokk_bifrost_core::panic_report::panic_payload_message(
+                                    panic.as_ref()
+                                ),
+                            )))
+                        }
                     };
-                    *result.lock().expect("caller worker result lock") = Some(outcome);
+                    *result.lock().expect("caller worker result lock") =
+                        Some((outcome, worker_reads));
                 })
             });
         }
     });
     let mut answers = Vec::new();
+    let mut reported = false;
     // Request order controls identity handback and ledger replay, never worker
     // completion order. Unattempted work stays on the caller's terminal path.
+    //
+    // Every completed worker's receipt belongs to the enclosing capture. A
+    // failure therefore must not return before the later joined workers'
+    // receipts are replayed: their reads and typed incomplete reasons (a
+    // second store failure included) would otherwise be dropped. Every failed
+    // worker's error also joins the enclosing completion as a typed store
+    // failure; only the first one is returned to the caller.
+    let mut first_error: Option<StoreError> = None;
+    let record_failure = |error: &StoreError| {
+        analyzer.record_query_incomplete(QueryReadIncomplete::StoreFailure(error.clone()));
+    };
     for ((file, _), result) in files.iter().zip(results) {
-        let Some(result) = result.into_inner().expect("caller worker result lock") else {
+        let Some((result, worker_reads)) = result.into_inner().expect("caller worker result lock")
+        else {
             continue;
         };
-        let SelectedResolutionOperationOutcome::Native(answer) = result? else {
+        reported = true;
+        if first_error.is_some() {
+            factory_reads.replay(analyzer);
+            open_reads.replay(analyzer);
+            worker_reads.replay(analyzer);
+            if let Err(error) = result {
+                record_failure(&error);
+            }
             continue;
+        }
+        let delivery = match result {
+            Ok(SelectedResolutionOperationOutcome::Native(delivery)) => delivery,
+            Ok(_) => {
+                factory_reads.replay(analyzer);
+                open_reads.replay(analyzer);
+                worker_reads.replay(analyzer);
+                continue;
+            }
+            Err(error) => {
+                factory_reads.replay(analyzer);
+                open_reads.replay(analyzer);
+                worker_reads.replay(analyzer);
+                record_failure(&error);
+                first_error = Some(error);
+                continue;
+            }
         };
-        let answer = answer.reintern(&selected, [], cancellation)?;
-        replay_query_reads(analyzer, &answer.reads);
-        answers.push((file.clone(), answer.value, answer.reads));
+        let (answer, handback_reads) = QueryReadReceipt::capture_deferred(analyzer, || {
+            selected.reintern_rust_worker_answer(delivery, cancellation)
+        });
+        let answer = match answer {
+            Ok(answer) => answer.into_inner::<A>(),
+            Err(error) => {
+                factory_reads.replay(analyzer);
+                open_reads.replay(analyzer);
+                worker_reads.replay(analyzer);
+                handback_reads.replay(analyzer);
+                record_failure(&error);
+                first_error = Some(error);
+                continue;
+            }
+        };
+        let (_, reads) = QueryReadReceipt::capture_deferred(analyzer, || {
+            factory_reads.replay(analyzer);
+            open_reads.replay(analyzer);
+            worker_reads.replay(analyzer);
+            handback_reads.replay(analyzer);
+        });
+        reads.replay(analyzer);
+        answers.push((file.clone(), answer, reads));
+    }
+    if !reported {
+        factory_reads.replay(analyzer);
+        open_reads.replay(analyzer);
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(answers)
 }
 
-struct SelectedFileTargets(Vec<(Range, CallTargetLookupOutcome)>);
+struct SelectedFileTargets {
+    source_available: bool,
+    targets: Vec<(Range, CallTargetLookupOutcome)>,
+}
 
 impl WorkerAnswer for SelectedFileTargets {
     fn translate(self, _: &impl ResolutionIdentityTranslation) -> Self {
@@ -404,9 +489,7 @@ pub(crate) fn prefetch_selected_files(
     workspace: &WorkspaceAnalyzer,
     files: &[(ProjectFile, Vec<Range>)],
     cancellation: &CancellationToken,
-    snapshot: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::runtime::ActiveSemanticModelSnapshot>,
-    >,
+    semantic_model_input: SemanticModelInput,
 ) -> Result<Vec<(ProjectFile, PrefetchedCallTargets)>> {
     let files = files
         .iter()
@@ -417,17 +500,23 @@ pub(crate) fn prefetch_selected_files(
         workspace,
         &files,
         cancellation,
-        snapshot,
+        semantic_model_input,
         |factory, operation, file, ranges| {
             if cancellation.soft_deadline_passed() || cancellation.is_cancelled() {
-                return Ok(SelectedFileTargets(Vec::new()));
+                return Ok(SelectedFileTargets {
+                    source_available: false,
+                    targets: Vec::new(),
+                });
             }
             let Some(source) = workspace
                 .analyzer()
                 .indexed_source(file)
                 .map(Arc::<str>::from)
             else {
-                return Ok(SelectedFileTargets(Vec::new()));
+                return Ok(SelectedFileTargets {
+                    source_available: false,
+                    targets: Vec::new(),
+                });
             };
             let requests = ranges
                 .iter()
@@ -443,9 +532,10 @@ pub(crate) fn prefetch_selected_files(
                 operation,
             );
             assert_eq!(ranges.len(), outcomes.len());
-            Ok(SelectedFileTargets(
-                ranges.iter().copied().zip(outcomes).collect(),
-            ))
+            Ok(SelectedFileTargets {
+                source_available: true,
+                targets: ranges.iter().copied().zip(outcomes).collect(),
+            })
         },
     )?;
     Ok(answers
@@ -454,10 +544,164 @@ pub(crate) fn prefetch_selected_files(
             (
                 file,
                 PrefetchedCallTargets {
-                    targets: answer.0,
+                    source_available: answer.source_available,
+                    targets: answer.targets,
                     reads,
                 },
             )
         })
         .collect())
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer;
+
+    #[test]
+    fn worker_error_preserves_deferred_receipt_before_finalization() {
+        let analyzer = MultiAnalyzer::default();
+        let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
+        let gap = QueryReadIncomplete::SemanticEvidenceGap("source read gap".into());
+        let (result, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            capture_file_answer(&analyzer, || {
+                analyzer.record_query_incomplete(gap.clone());
+                Err::<(), _>(StoreError::new("source load failed"))
+            })
+            .map(|_| panic!("an error must not be passed to native finalization"))
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("source load failed")
+        );
+        assert!(receipt.incomplete_reasons().contains(&gap));
+    }
+
+    #[test]
+    fn finalization_failure_preserves_successful_callback_receipt() {
+        use brokk_bifrost_analysis::analyzer::ReadKey;
+
+        let analyzer = MultiAnalyzer::default();
+        let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
+        let gap = QueryReadIncomplete::SemanticEvidenceGap("callback gap".into());
+        let key = ReadKey::PathAbsent {
+            language: Language::Rust,
+            rel_path: "missing.rs".into(),
+        };
+        let callback = || {
+            analyzer.record_read(key.clone());
+            analyzer.record_query_incomplete(gap.clone());
+        };
+        let (_, expected) = QueryReadReceipt::capture_deferred(&analyzer, callback);
+        let (result, actual) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            capture_file_answer(&analyzer, || {
+                callback();
+                Ok(())
+            })?;
+            Err::<(), _>(StoreError::new("finalization failed"))
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("finalization failed")
+        );
+        assert_eq!(actual.digest(), expected.digest());
+        assert_eq!(actual.incomplete_reasons(), expected.incomplete_reasons());
+        assert!(actual.incomplete_reasons().contains(&gap));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16206: an early handback failure dropped later joined workers' receipts"
+    )]
+    fn early_handback_failure_preserves_every_completed_worker_receipt() {
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, FilesystemProject};
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"early_handback\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/a.rs", "pub fn a() {}\n")
+            .file("src/b.rs", "pub fn b() {}\n")
+            .build();
+        let filesystem =
+            FilesystemProject::new(fixture.root()).expect("filesystem fixture project");
+        let workspace = brokk_bifrost_analysis::WorkspaceAnalyzer::build_ephemeral_footgun(
+            std::sync::Arc::new(filesystem),
+            AnalyzerConfig::default(),
+        )
+        .expect("the fixture workspace builds");
+        let analyzer = workspace.analyzer();
+        let file_a = ProjectFile::new(fixture.root(), "src/a.rs");
+        let file_b = ProjectFile::new(fixture.root(), "src/b.rs");
+        let range = Range {
+            start_byte: 0,
+            end_byte: 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let reason = |path: &str| {
+            QueryReadIncomplete::SemanticEvidenceGap(format!("{path} worker gap").into())
+        };
+        let failure = |path: &str| StoreError::new(format!("worker failure for {path}"));
+        let cancellation = CancellationToken::new();
+        let _scope = AnalyzerQueryScope::for_advisory_read(analyzer);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("two worker threads");
+        let (result, receipt) = pool.install(|| {
+            QueryReadReceipt::capture_deferred(analyzer, || {
+                prefetch_file_groups::<SelectedFileTargets>(
+                    &workspace,
+                    &[(file_a.clone(), vec![range]), (file_b.clone(), vec![range])],
+                    &cancellation,
+                    SemanticModelInput::capture(analyzer),
+                    |_factory, _operation, file, _ranges| {
+                        let path = brokk_bifrost_core::path_utils::rel_path_string(file);
+                        analyzer.record_query_incomplete(reason(&path));
+                        Err(failure(&path))
+                    },
+                )
+            })
+        });
+        let returned = result.err().expect("a worker error is returned");
+        assert!(
+            returned.to_string().contains("src/a.rs"),
+            "the first error in request order is returned: {returned}"
+        );
+        let reasons = receipt.incomplete_reasons();
+        let preserves_gap = |path: &str| {
+            reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    QueryReadIncomplete::SemanticEvidenceGap(text) if text.contains(path)
+                )
+            })
+        };
+        assert!(
+            preserves_gap("src/a.rs"),
+            "a completed worker's typed reason survives the early return: {reasons:?}"
+        );
+        assert!(
+            preserves_gap("src/b.rs"),
+            "a later completed worker's typed reason survives too: {reasons:?}"
+        );
+        // Every failed worker's error joins the enclosing completion, not just
+        // the one this call returns.
+        for path in ["src/a.rs", "src/b.rs"] {
+            let expected = QueryReadIncomplete::StoreFailure(failure(path));
+            assert!(
+                reasons.contains(&expected),
+                "{path}'s failure is recorded in the enclosing completion: {reasons:?}"
+            );
+        }
+    }
 }

@@ -8,7 +8,7 @@ use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 use brokk_bifrost_analysis::analyzer::store::Result;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::*;
 use brokk_bifrost_analysis::analyzer::store_bridge::jvm_graph::JvmGraphStageExt;
-use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{LanguageAdapter, TreeSitterAnalyzer};
+use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore;
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph::canonical_workspace_graph::SelectedWorkspaceUsageGraphProjectionOutcome as Outcome;
 use brokk_bifrost_core::analyzer::common::language_for_file;
@@ -16,11 +16,18 @@ use brokk_bifrost_core::analyzer::model::{Language, ProjectFile};
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::hash::HashSet;
 
+/// The native JVM graph is an unreleased trial route, so only test builds
+/// may select it; a production process ignores the variable.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn native_jvm_graph_selected() -> bool {
     static SELECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SELECTED.get_or_init(|| {
         std::env::var("BIFROST_TRIAL_NATIVE_JVM_GRAPH").is_ok_and(|value| value == "1")
     })
+}
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) fn native_jvm_graph_selected() -> bool {
+    false
 }
 #[doc(hidden)]
 pub struct JvmNativeWorkspaceGraphProvider;
@@ -98,9 +105,9 @@ impl NativeWorkspaceGraphProvider for JvmNativeWorkspaceGraphProvider {
         })
     }
 }
-fn build<A: LanguageAdapter>(
+fn build(
     analyzer: &dyn IAnalyzer,
-    inner: &TreeSitterAnalyzer<A>,
+    inner: &TreeSitterAnalyzerCore,
     files: &[ProjectFile],
     cancellation: &CancellationToken,
 ) -> Result<Outcome> {
@@ -110,7 +117,7 @@ fn build<A: LanguageAdapter>(
     let generation = analyzer.project().analysis_generation();
     let recipe = super::selected_operation::SelectedJvmRecipe::new(inner)?;
     let mut operation = match recipe.open(cancellation)? {
-        super::selected_operation::SelectedJvmOperationOutcome::Ready(operation) => *operation,
+        super::selected_operation::SelectedJvmOperationOutcome::Ready(operation) => operation,
         super::selected_operation::SelectedJvmOperationOutcome::Cancelled => {
             return Ok(Outcome::Cancelled);
         }
@@ -123,12 +130,12 @@ fn build<A: LanguageAdapter>(
     };
     let admitted = HashSet::from_iter(files.iter().cloned());
     let projection = brokk_bifrost_analysis::analyzer::store_bridge::native_graph::project_native_workspace_graph(
-        analyzer, &mut operation, &admitted, UsageEcosystem::Jvm, cancellation,
+        analyzer, &mut *operation, &admitted, UsageEcosystem::Jvm, cancellation,
         |operation, builder| {
     operation.stage_jvm_graph_units(
         analyzer,
         files,
-        brokk_bifrost_analysis::analyzer::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
+        brokk_bifrost_resolution::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
         inner.analyzer_config().parallelism(),
         cancellation,
         &mut SelectedResolutionContextMetrics,
@@ -148,7 +155,8 @@ fn build<A: LanguageAdapter>(
         },
     )?;
     brokk_bifrost_analysis::analyzer::root_presence::record_consumed_root_presence(
-        analyzer, &operation,
+        analyzer,
+        &*operation,
     );
     if cancellation.is_cancelled() {
         return Ok(Outcome::Cancelled);

@@ -85,29 +85,35 @@ fn endpoint_descriptor_fields_charge_owned_storage() {
 #[test]
 fn diff_review_fields_respect_exact_batch_byte_boundary() {
     let policy_id = PolicyId::new(format!("test.{}", "p".repeat(180))).unwrap();
+    let diagnostic = String::from("diagnostic");
+    let expected_unqualified = size_of::<PolicyDiffUnqualifiedPolicy>()
+        + retained_extra(&policy_id)
+        + "incomplete".len()
+        + 100_000
+        + size_of::<String>()
+        + diagnostic.capacity();
     let unqualified = PolicyDiffUnqualifiedPolicy::new(
         policy_id.clone(),
         "incomplete",
         "d".repeat(100_000),
-        vec!["diagnostic".into()],
+        vec![diagnostic],
     );
-    assert_eq!(
-        unqualified.retained_size(),
-        size_of::<PolicyDiffUnqualifiedPolicy>()
-            + retained_extra(&policy_id)
-            + unqualified.completion.capacity()
-            + unqualified.completion_detail.capacity()
-            + retained_extra(&unqualified.diagnostics)
-    );
+    assert_eq!(unqualified.retained_size(), expected_unqualified);
     let fixed =
         PolicyDiffFixedFinding::new(policy_id.clone(), PolicyFindingId::from_bytes([7; 32]));
-    assert_eq!(
-        fixed.retained_size(),
-        size_of::<PolicyDiffFixedFinding>() + retained_extra(&policy_id)
-    );
+    let expected_fixed = size_of::<PolicyDiffFixedFinding>() + retained_extra(&policy_id);
+    assert_eq!(fixed.retained_size(), expected_fixed);
+    let base_revision = String::from("revision");
+    let base_commit = "c".repeat(2000);
+    let expected_review = size_of::<PolicyDiffReview>()
+        + base_revision.capacity()
+        + base_commit.capacity()
+        + size_of::<Vec<PolicyDiffUnqualifiedPolicy>>()
+        + expected_unqualified
+        + expected_fixed;
     let review = PolicyDiffReview::new(
-        "revision".into(),
-        "c".repeat(2000),
+        base_revision,
+        base_commit,
         false,
         vec![unqualified],
         PolicyDiffCounts {
@@ -117,14 +123,7 @@ fn diff_review_fields_respect_exact_batch_byte_boundary() {
         },
         vec![fixed],
     );
-    let expected_review = size_of::<PolicyDiffReview>()
-        + review.base_revision.capacity()
-        + review.base_commit.capacity()
-        + retained_vec_size_from_parts(
-            &review.unqualified_policies,
-            review.unqualified_policies.len(),
-        )
-        + retained_extra(&review.fixed);
+    assert_eq!(review.retained_size(), expected_review);
     let base = empty_document_retained_bytes();
     let exact = base + expected_review - size_of::<PolicyDiffReview>();
     assert!(exact > minimum_construction_budget());
@@ -141,6 +140,7 @@ fn diff_review_fields_respect_exact_batch_byte_boundary() {
 #[test]
 fn execution_progress_charges_pending_ids_at_batch_boundary() {
     let pending = PolicyId::new(format!("test.{}", "p".repeat(180))).unwrap();
+    let pending_bytes = pending.as_str().len();
     let execution = PolicyExecutionMetadata::try_new(
         0,
         Vec::new(),
@@ -153,13 +153,9 @@ fn execution_progress_charges_pending_ids_at_batch_boundary() {
         },
     )
     .unwrap();
-    let expected = size_of::<PolicyExecutionMetadata>()
-        + retained_extra(&execution.active_policy_id)
-        + retained_extra(&execution.stage_timings)
-        + retained_extra(&execution.completed_policy_ids)
-        + retained_extra(&execution.pending_policy_ids)
-        + retained_extra(&execution.interrupted_policy_ids)
-        + retained_extra(&execution.timed_out_policy_ids);
+    // The constructor tightens each vector. This one pending ID therefore
+    // retains exactly one inline ID plus its owned identifier bytes.
+    let expected = size_of::<PolicyExecutionMetadata>() + size_of::<PolicyId>() + pending_bytes;
     let anchor = PolicyPackActivationReview::new_with_mode(
         "a".repeat(100_000),
         PolicyDependencyPackActivationMode::Default,
@@ -227,28 +223,31 @@ fn pack_summary_evidence_is_complete_and_charged_to_the_batch() {
             )
         })
         .collect::<Vec<_>>();
-    let sample = &evidence[0];
-    assert_eq!(
-        sample.retained_size(),
-        size_of::<PolicyPackProcedureSummaryEvidence>()
-            + sample.summary_id.capacity()
-            + sample.symbol.capacity()
-    );
+    let mut summary = String::with_capacity(128);
+    summary.push_str("summary");
+    let mut symbol = String::with_capacity(256);
+    symbol.push_str("symbol");
+    let sample_size =
+        size_of::<PolicyPackProcedureSummaryEvidence>() + summary.capacity() + symbol.capacity();
+    let sample = PolicyPackProcedureSummaryEvidence::new(summary, symbol, 1);
+    assert_eq!(sample.retained_size(), sample_size);
     let mut reason = String::with_capacity(100_000);
     reason.push_str("reviewed");
-    let decision = PolicyPackDecision::new(
-        "pack".into(),
-        PolicyPackDecisionStatus::Selected,
-        Some(reason),
-    )
-    .with_summary_matches(evidence.clone());
-    assert_eq!(
-        decision.retained_size(),
-        size_of::<PolicyPackDecision>()
-            + decision.pack.capacity()
-            + decision.reason.as_ref().unwrap().capacity()
-            + retained_extra(&decision.summary_matches)
-    );
+    let pack = String::from("pack");
+    let expected_decision = size_of::<PolicyPackDecision>()
+        + pack.capacity()
+        + reason.capacity()
+        + evidence
+            .iter()
+            .map(|item| {
+                size_of::<PolicyPackProcedureSummaryEvidence>()
+                    + item.summary_id().len()
+                    + item.symbol().len()
+            })
+            .sum::<usize>();
+    let decision = PolicyPackDecision::new(pack, PolicyPackDecisionStatus::Selected, Some(reason))
+        .with_summary_matches(evidence.clone());
+    assert_eq!(decision.retained_size(), expected_decision);
     let review = PolicyPackActivationReview::new_with_mode(
         "activation".into(),
         PolicyDependencyPackActivationMode::Default,
@@ -302,7 +301,7 @@ fn endpoint_dependency_charges_all_origin_storage() {
         1,
         2,
     );
-    dependency.origins = vec![
+    *dependency.origins_mut_for_test() = vec![
         EndpointOrigin::PolicyLocal {
             path: PolicyDependencyPath::new("/dependencies/first").unwrap(),
         },

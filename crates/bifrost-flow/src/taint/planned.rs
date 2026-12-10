@@ -278,7 +278,7 @@ pub fn canonical_taint_findings_from_backward(
         let class = plan
             .universe()
             .classes()
-            .get(usize::from(hit.class_index()))
+            .get(usize::from(hit.sink_class_index()))
             .cloned()
             .ok_or(TaintFindingError::InvalidResult)?;
         let key = (source, sink, class);

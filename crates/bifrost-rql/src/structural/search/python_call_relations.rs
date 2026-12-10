@@ -16,12 +16,78 @@ use crate::analyzer::usages::python_class_hierarchy::{
     PythonOverrideOutcome,
 };
 use crate::analyzer::{CodeUnitType, DescendantIndexScope};
+use crate::query::QueryRowPredicate;
 use brokk_bifrost_core::analyzer::structural::callable::{ArgumentListKind, CallShapeCoverage};
 use brokk_bifrost_python::diagnostics::is_python_builtin_or_constant;
 use brokk_bifrost_rql::OccurrenceFilter;
 
 const CALL_VISIT_LIMIT: usize = 4096;
 const DESCENDANT_VISIT_LIMIT: usize = 4096;
+
+type OccurrenceRow = crate::analyzer::structural::occurrence_rows::OccurrenceRow;
+pub(super) trait Rows {
+    fn at(&self, range: Range) -> Option<OccurrenceRow>;
+    fn reference(&self, start: usize, end: usize) -> Option<OccurrenceRow>;
+}
+struct LazyRows<'a, 'b> {
+    analyzer: &'a dyn IAnalyzer,
+    file: &'a ProjectFile,
+    cache: &'a std::cell::RefCell<&'b mut super::occurrences::OccurrenceTraversalCache>,
+    cancellation: Option<&'a CancellationToken>,
+    rows: Vec<OccurrenceRow>,
+    index: HashMap<(usize, usize), usize>,
+    references: HashMap<(usize, usize), usize>,
+    failed: std::cell::Cell<bool>,
+}
+impl<'a, 'b> LazyRows<'a, 'b> {
+    fn new(
+        analyzer: &'a dyn IAnalyzer,
+        file: &'a ProjectFile,
+        cache: &'a std::cell::RefCell<&'b mut super::occurrences::OccurrenceTraversalCache>,
+        cancellation: Option<&'a CancellationToken>,
+        rows: Vec<OccurrenceRow>,
+    ) -> Self {
+        let mut index = HashMap::default();
+        let mut references = HashMap::default();
+        for (i, row) in rows.iter().enumerate() {
+            let key = (row.range.start_byte, row.range.end_byte);
+            index.entry(key).or_insert(i);
+            if row.class == OccurrenceClass::Reference {
+                references.entry(key).or_insert(i);
+            }
+        }
+        Self {
+            analyzer,
+            file,
+            cache,
+            cancellation,
+            rows,
+            index,
+            references,
+            failed: std::cell::Cell::new(false),
+        }
+    }
+    fn row(&self, index: usize) -> OccurrenceRow {
+        let mut row = self.rows[index].clone();
+        if !self.cache.borrow_mut().resolve_targets_for_rows(
+            self.analyzer,
+            self.file,
+            std::slice::from_mut(&mut row),
+            self.cancellation,
+        ) {
+            self.failed.set(true);
+        }
+        row
+    }
+}
+impl Rows for LazyRows<'_, '_> {
+    fn at(&self, range: Range) -> Option<OccurrenceRow> {
+        Some(self.row(*self.index.get(&(range.start_byte, range.end_byte))?))
+    }
+    fn reference(&self, start: usize, end: usize) -> Option<OccurrenceRow> {
+        Some(self.row(*self.references.get(&(start, end))?))
+    }
+}
 
 #[derive(Debug)]
 struct CallSite {
@@ -35,9 +101,9 @@ struct SuperAlias {
     start_class: Option<CodeUnit>,
 }
 
-struct LifecycleMethodCalls {
+struct LifecycleMethodCalls<'a, 'b> {
     calls: Vec<CallSite>,
-    occurrences: Vec<crate::analyzer::structural::occurrence_rows::OccurrenceRow>,
+    occurrences: LazyRows<'a, 'b>,
     environment: std::sync::Arc<super::super::lexical_environment::EnvironmentFileResult>,
     facts: std::sync::Arc<FileFacts>,
     super_aliases: HashMap<(usize, usize), SuperAlias>,
@@ -84,27 +150,33 @@ impl LifecycleMroContext {
     }
 }
 
-pub(super) fn unavailable_fact(
+pub(super) fn unavailable_facts(
     analyzer: &dyn IAnalyzer,
     declaration: &DeclarationValue,
     reason: &'static str,
-) -> PipelineExpansion {
-    fact_expansion(
-        declaration,
-        &render::canonical_member_digest(analyzer, &declaration.unit),
-        "call_lifecycle",
-        "incomplete",
-        Some(reason),
-        "open",
-        None,
-        Some(declaration.range),
-        Some(declaration.unit.clone()),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
+    demand: FamilyDemand,
+) -> Vec<PipelineExpansion> {
+    demand
+        .kinds()
+        .map(|kind| {
+            fact_expansion(
+                declaration,
+                &render::canonical_member_digest(analyzer, &declaration.unit),
+                kind,
+                "incomplete",
+                Some(reason),
+                "open",
+                None,
+                Some(declaration.range),
+                Some(declaration.unit.clone()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -169,22 +241,79 @@ fn fact_expansion(
     )))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FamilyDemand {
+    lifecycle: bool,
+    context: bool,
+}
+
+impl FamilyDemand {
+    fn kinds(self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.lifecycle, "call_lifecycle"),
+            (self.context, "call_context"),
+        ]
+        .into_iter()
+        .filter_map(|(demanded, kind)| demanded.then_some(kind))
+    }
+}
+
+pub(super) fn family_demand(
+    analyzer: &dyn IAnalyzer,
+    declaration: &DeclarationValue,
+    input_row: &PipelineRow,
+    relevance_predicates: &[QueryRowPredicate],
+) -> FamilyDemand {
+    let mut probe = input_row.clone();
+    probe.value = fact_expansion(
+        declaration,
+        "",
+        "call_lifecycle",
+        "no_issue",
+        None,
+        "complete",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .value;
+    probe.row_projection.clear();
+    let mut demanded = |kind| {
+        let PipelineValue::PythonHierarchyFact(value) = &mut probe.value else {
+            unreachable!("probe is a Python hierarchy fact");
+        };
+        value.fact_kind = kind;
+        !matches!(
+            super::pipeline::row_predicates_match(analyzer, &probe, relevance_predicates),
+            Ok(super::pipeline::RowPredicateMatch::NoMatch)
+        )
+    };
+    FamilyDemand {
+        lifecycle: demanded("call_lifecycle"),
+        context: demanded("call_context"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn expansions_for_declaration(
     analyzer: &dyn IAnalyzer,
     declaration: &DeclarationValue,
     facts: &FileFacts,
+    demand: FamilyDemand,
     semantic: &mut super::semantic::SemanticQueryContext<'_>,
     occurrence_cache: &mut super::occurrences::OccurrenceTraversalCache,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
     let language = crate::analyzer::common::language_for_file(declaration.unit.source());
     if language != Language::Python {
-        return vec![unavailable_fact(
-            analyzer,
-            declaration,
-            "unsupported_call_shape",
-        )];
+        return unavailable_facts(analyzer, declaration, "unsupported_call_shape", demand);
     }
 
     let occurrence_filter = OccurrenceFilter {
@@ -203,11 +332,7 @@ pub(super) fn expansions_for_declaration(
         &occurrence_filter,
         cancellation,
     ) else {
-        return vec![unavailable_fact(
-            analyzer,
-            declaration,
-            "unresolved_super_binding",
-        )];
+        return unavailable_facts(analyzer, declaration, "unresolved_super_binding", demand);
     };
     occurrence_cache.report_completeness(
         declaration.unit.source(),
@@ -215,22 +340,15 @@ pub(super) fn expansions_for_declaration(
         &occurrence_filter,
         diagnostics,
     );
-    let mut occurrence_rows = occurrences.rows.clone();
-    if !occurrence_cache.resolve_targets_for_rows(
+    let occurrence_cache = std::cell::RefCell::new(occurrence_cache);
+    let occurrence_rows = LazyRows::new(
         analyzer,
         declaration.unit.source(),
-        &mut occurrence_rows,
+        &occurrence_cache,
         cancellation,
-    ) {
-        return vec![unavailable_fact(
-            analyzer,
-            declaration,
-            "unresolved_super_binding",
-        )];
-    }
+        occurrences.rows.clone(),
+    );
 
-    let mut environment_cache =
-        super::environment::EnvironmentTraversalCache::default().with_cancellation(cancellation);
     let environment = environment_cache.environment_for(analyzer, declaration.unit.source());
 
     let (root, class_owner) = if declaration.unit.kind() == CodeUnitType::Class {
@@ -281,25 +399,31 @@ pub(super) fn expansions_for_declaration(
             call_sites_for_declaration(analyzer, declaration, facts);
         let mut output = Vec::new();
         if call_sites_truncated {
-            return vec![fact_expansion(
-                &root,
-                &root_id,
-                "call_lifecycle",
-                "incomplete",
-                Some("visit_limit"),
-                "open",
-                None,
-                Some(declaration.range),
-                Some(declaration.unit.clone()),
-                class_owner,
-                None,
-                None,
-                None,
-                None,
-            )];
+            return demand
+                .kinds()
+                .map(|kind| {
+                    fact_expansion(
+                        &root,
+                        &root_id,
+                        kind,
+                        "incomplete",
+                        Some("visit_limit"),
+                        "open",
+                        None,
+                        Some(declaration.range),
+                        Some(declaration.unit.clone()),
+                        class_owner.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                })
+                .collect();
         }
 
-        if let Some(class) = &class_owner
+        if demand.lifecycle
+            && let Some(class) = &class_owner
             && declaration.unit.kind() == CodeUnitType::Class
         {
             for name in ["__init__", "__del__"] {
@@ -311,8 +435,8 @@ pub(super) fn expansions_for_declaration(
                     &mro_context,
                     name,
                     semantic,
-                    occurrence_cache,
-                    &mut environment_cache,
+                    &occurrence_cache,
+                    environment_cache,
                     cancellation,
                     diagnostics,
                 ));
@@ -328,7 +452,7 @@ pub(super) fn expansions_for_declaration(
                     &occurrence_rows,
                     &mro_context.source_prefix,
                     semantic,
-                    &mut environment_cache,
+                    environment_cache,
                     cancellation,
                 ));
             } else {
@@ -353,37 +477,45 @@ pub(super) fn expansions_for_declaration(
                 }
                 output.push(expansion);
             }
+            // The context fallback relies on lifecycle being total for class roots.
+            assert!(
+                !output.is_empty(),
+                "class lifecycle must produce at least one fact"
+            );
         }
 
-        output.extend(context_facts(
-            analyzer,
-            &root,
-            &root_id,
-            facts,
-            &call_sites,
-            &occurrence_rows,
-            &environment,
-            &mro_context.source_prefix,
-            hierarchy_complete,
-            semantic,
-        ));
-        if output.is_empty() {
-            output.push(fact_expansion(
+        if demand.context {
+            output.extend(context_facts(
+                analyzer,
                 &root,
                 &root_id,
-                "call_context",
-                "no_issue",
-                None,
-                "complete",
-                None,
-                Some(declaration.range),
-                Some(declaration.unit.clone()),
-                class_owner,
-                None,
-                None,
-                None,
-                None,
+                facts,
+                &call_sites,
+                &occurrence_rows,
+                &environment,
+                &mro_context.source_prefix,
+                hierarchy_complete,
+                mro_context.incompleteness,
+                semantic,
             ));
+            if output.is_empty() && declaration.unit.kind() != CodeUnitType::Class {
+                output.push(fact_expansion(
+                    &root,
+                    &root_id,
+                    "call_context",
+                    "no_issue",
+                    None,
+                    "complete",
+                    None,
+                    Some(declaration.range),
+                    Some(declaration.unit.clone()),
+                    class_owner,
+                    None,
+                    None,
+                    None,
+                    None,
+                ));
+            }
         }
         output
     })();
@@ -412,6 +544,9 @@ pub(super) fn expansions_for_declaration(
             }
         }
     }
+    if occurrence_rows.failed.get() {
+        return unavailable_facts(analyzer, declaration, "unresolved_super_binding", demand);
+    }
     output
 }
 
@@ -431,7 +566,7 @@ fn set_target_non_triviality(
     semantic: &mut super::semantic::SemanticQueryContext<'_>,
     target: &CodeUnit,
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
-    occurrence_cache: &mut super::occurrences::OccurrenceTraversalCache,
+    occurrence_cache: &std::cell::RefCell<&mut super::occurrences::OccurrenceTraversalCache>,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) {
@@ -451,34 +586,42 @@ fn set_target_non_triviality(
     value.target_non_trivial = if target.package_name() == "builtins" {
         Some(false)
     } else {
-        occurrence_cache
-            .rows_for_file(analyzer, target.source(), &filter, cancellation)
-            .and_then(|rows| {
-                occurrence_cache.report_completeness(target.source(), &rows, &filter, diagnostics);
-                let mut resolved = rows.rows.clone();
-                if !occurrence_cache.resolve_targets_for_rows(
-                    analyzer,
-                    target.source(),
-                    &mut resolved,
-                    cancellation,
-                ) {
-                    return None;
-                }
-                filter
-                    .roles
-                    .iter()
-                    .all(|role| rows.completeness.covers(*role))
-                    .then(|| {
-                        super::python_rule_facts::python_method_non_trivial(
-                            analyzer,
-                            environment_cache,
-                            semantic,
-                            target,
-                            &resolved,
-                        )
-                    })
-                    .flatten()
-            })
+        let found = occurrence_cache.borrow_mut().rows_for_file(
+            analyzer,
+            target.source(),
+            &filter,
+            cancellation,
+        );
+        found.and_then(|rows| {
+            occurrence_cache.borrow_mut().report_completeness(
+                target.source(),
+                &rows,
+                &filter,
+                diagnostics,
+            );
+            let resolved = LazyRows::new(
+                analyzer,
+                target.source(),
+                occurrence_cache,
+                cancellation,
+                rows.rows.clone(),
+            );
+            filter
+                .roles
+                .iter()
+                .all(|role| rows.completeness.covers(*role))
+                .then(|| {
+                    super::python_rule_facts::python_method_non_trivial(
+                        analyzer,
+                        environment_cache,
+                        semantic,
+                        target,
+                        &resolved,
+                    )
+                })
+                .flatten()
+                .filter(|_| !resolved.failed.get())
+        })
     };
     if value.target_non_trivial.is_none() {
         value.coverage = "open";
@@ -510,7 +653,7 @@ fn lifecycle_facts_for_name(
     mro_context: &LifecycleMroContext,
     name: &str,
     semantic: &mut super::semantic::SemanticQueryContext<'_>,
-    occurrence_cache: &mut super::occurrences::OccurrenceTraversalCache,
+    occurrence_cache: &std::cell::RefCell<&mut super::occurrences::OccurrenceTraversalCache>,
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
@@ -802,7 +945,7 @@ fn lifecycle_facts_for_name(
                     root_id,
                     class,
                     name,
-                    Some(method),
+                    Some(method.clone()),
                     "target_body_unavailable",
                     method_range,
                 ));
@@ -887,6 +1030,18 @@ fn lifecycle_facts_for_name(
                     }
                     LifecycleCallTarget::UnknownClassWithSelf | LifecycleCallTarget::None => {}
                 }
+            }
+            if occurrences.failed.get() {
+                output.push(lifecycle_incomplete_fact(
+                    root,
+                    root_id,
+                    class,
+                    name,
+                    Some(method.clone()),
+                    "target_body_unavailable",
+                    method_range,
+                ));
+                continue;
             }
             let resolution_complete = incomplete.is_none();
             if let Some((reason, range)) = incomplete {
@@ -1043,7 +1198,7 @@ fn lifecycle_facts_for_name(
                     "complete",
                     None,
                     Some(method_range),
-                    Some(method),
+                    Some(method.clone()),
                     Some(class.clone()),
                     None,
                     None,
@@ -1129,14 +1284,14 @@ fn lifecycle_occurrence_filter() -> OccurrenceFilter {
     }
 }
 
-fn lifecycle_calls_for_method(
-    analyzer: &dyn IAnalyzer,
-    method: &CodeUnit,
-    occurrence_cache: &mut super::occurrences::OccurrenceTraversalCache,
+fn lifecycle_calls_for_method<'a, 'b>(
+    analyzer: &'a dyn IAnalyzer,
+    method: &'a CodeUnit,
+    occurrence_cache: &'a std::cell::RefCell<&'b mut super::occurrences::OccurrenceTraversalCache>,
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
-    cancellation: Option<&CancellationToken>,
+    cancellation: Option<&'a CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
-) -> Option<LifecycleMethodCalls> {
+) -> Option<LifecycleMethodCalls<'a, 'b>> {
     let range = python_range_for_unit(analyzer, method)?;
     let facts = call_facts_for_method(analyzer, method)?;
     let declaration = DeclarationValue::new(method.clone(), range);
@@ -1145,70 +1300,81 @@ fn lifecycle_calls_for_method(
         return None;
     }
     let filter = lifecycle_occurrence_filter();
-    let occurrences =
-        occurrence_cache.rows_for_file(analyzer, method.source(), &filter, cancellation)?;
-    occurrence_cache.report_completeness(method.source(), &occurrences, &filter, diagnostics);
-    let mut occurrence_rows = occurrences.rows.clone();
-    if !occurrence_cache.resolve_targets_for_rows(
+    let occurrences = occurrence_cache.borrow_mut().rows_for_file(
         analyzer,
         method.source(),
-        &mut occurrence_rows,
+        &filter,
         cancellation,
-    ) {
+    )?;
+    occurrence_cache.borrow_mut().report_completeness(
+        method.source(),
+        &occurrences,
+        &filter,
+        diagnostics,
+    );
+    let occurrence_rows = LazyRows::new(
+        analyzer,
+        method.source(),
+        occurrence_cache,
+        cancellation,
+        occurrences.rows.clone(),
+    );
+    let environment = environment_cache.environment_for(analyzer, method.source());
+    if environment.imports_unavailable() {
         return None;
     }
-    let environment = environment_cache.environment_for(analyzer, method.source());
-    filter
+    if !filter
         .roles
         .iter()
         .all(|role| occurrences.completeness.covers(*role))
-        .then(|| {
-            let super_aliases = lifecycle_super_alias_bindings(
-                analyzer,
-                environment_cache,
-                method,
-                &occurrence_rows,
-                &environment,
-                &facts,
-            );
-            LifecycleMethodCalls {
-                calls,
-                occurrences: occurrence_rows,
-                environment,
-                facts,
-                super_aliases,
-            }
-        })
+    {
+        return None;
+    }
+    let super_aliases = lifecycle_super_alias_bindings(
+        analyzer,
+        environment_cache,
+        method,
+        &occurrence_rows,
+        &environment,
+        &facts,
+    )?;
+    Some(LifecycleMethodCalls {
+        calls,
+        occurrences: occurrence_rows,
+        environment,
+        facts,
+        super_aliases,
+    })
 }
 
 fn lifecycle_super_alias_bindings(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
     method: &CodeUnit,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     environment: &EnvironmentFileResult,
     facts: &FileFacts,
-) -> HashMap<(usize, usize), SuperAlias> {
+) -> Option<HashMap<(usize, usize), SuperAlias>> {
     // CodeQL follows a local alias of `super().__init__` when computing the
     // transitive target set, so preserve its exact lexical binding position.
     let mut aliases = HashMap::default();
     let Some(range) = python_range_for_unit(analyzer, method) else {
-        return aliases;
+        return Some(aliases);
     };
     let Some(python_source) = environment_cache.python_source_file(analyzer, method.source())
     else {
-        return aliases;
+        return Some(aliases);
     };
     let source = python_source.text();
     let Ok(tree) = python_source.complete_tree() else {
-        return aliases;
+        return Some(aliases);
     };
     let Some(definition) = super::python_rule_facts::python_definition_node(tree, method, &range)
     else {
-        return aliases;
+        return Some(aliases);
     };
     let Some(body) = definition.child_by_field_name("body") else {
-        return aliases;
+        return Some(aliases);
     };
     for statement in named_children(body) {
         let statements = if statement.kind() == "expression_statement" {
@@ -1253,6 +1419,11 @@ fn lifecycle_super_alias_bindings(
                 start_line: super_name.start_position().row.saturating_add(1),
                 end_line: super_name.end_position().row.saturating_add(1),
             };
+            if occurrence_at(occurrences, super_range)
+                .is_some_and(|row| row.target.source_projection_incomplete())
+            {
+                return None;
+            }
             if builtin_super_at(occurrences, environment, super_range) != Some(true) {
                 continue;
             }
@@ -1273,12 +1444,12 @@ fn lifecycle_super_alias_bindings(
             );
         }
     }
-    aliases
+    Some(aliases)
 }
 
 fn lifecycle_super_alias_for_call<'a>(
     shape: &CallShapeReport,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     environment: &super::super::lexical_environment::EnvironmentFileResult,
     aliases: &'a HashMap<(usize, usize), SuperAlias>,
 ) -> Option<&'a SuperAlias> {
@@ -1317,7 +1488,7 @@ fn transitive_lifecycle_targets(
     mro: &LifecycleMroContext,
     starts: &[CodeUnit],
     name: &str,
-    occurrence_cache: &mut super::occurrences::OccurrenceTraversalCache,
+    occurrence_cache: &std::cell::RefCell<&mut super::occurrences::OccurrenceTraversalCache>,
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
@@ -1415,6 +1586,9 @@ fn transitive_lifecycle_targets(
                     }
                 }
             }
+            if occurrences.failed.get() {
+                return Err(("target_body_unavailable", method_range));
+            }
         }
         Ok(closure)
     })();
@@ -1428,7 +1602,7 @@ fn lifecycle_call_target(
     method: &CodeUnit,
     mro: &LifecycleMroContext,
     shape: &CallShapeReport,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     environment: &EnvironmentFileResult,
     facts: &FileFacts,
     name: &str,
@@ -1436,6 +1610,9 @@ fn lifecycle_call_target(
 ) -> HierarchyDecision<LifecycleCallTarget> {
     let mut premises = Vec::new();
     let value = (|| {
+        if unprojectable_call_operand(analyzer, facts, occurrences, shape, method) {
+            return LifecycleCallTarget::Unavailable;
+        }
         let Some(receiver) = shape.outcome.receiver_range else {
             return LifecycleCallTarget::None;
         };
@@ -1522,7 +1699,7 @@ fn super_start_class(
     analyzer: &dyn IAnalyzer,
     method: &CodeUnit,
     facts: &FileFacts,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     shape: &CallShapeReport,
 ) -> Option<CodeUnit> {
     if shape.outcome.coverage != CallShapeCoverage::Exact {
@@ -1590,7 +1767,7 @@ fn lifecycle_target_non_trivial(
     semantic: &mut super::semantic::SemanticQueryContext<'_>,
     target: &CodeUnit,
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
-    occurrence_cache: &mut super::occurrences::OccurrenceTraversalCache,
+    occurrence_cache: &std::cell::RefCell<&mut super::occurrences::OccurrenceTraversalCache>,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Option<bool> {
@@ -1598,34 +1775,42 @@ fn lifecycle_target_non_trivial(
         return Some(false);
     }
     let filter = lifecycle_occurrence_filter();
-    occurrence_cache
-        .rows_for_file(analyzer, target.source(), &filter, cancellation)
-        .and_then(|rows| {
-            occurrence_cache.report_completeness(target.source(), &rows, &filter, diagnostics);
-            let mut resolved = rows.rows.clone();
-            if !occurrence_cache.resolve_targets_for_rows(
-                analyzer,
-                target.source(),
-                &mut resolved,
-                cancellation,
-            ) {
-                return None;
-            }
-            filter
-                .roles
-                .iter()
-                .all(|role| rows.completeness.covers(*role))
-                .then(|| {
-                    super::python_rule_facts::python_method_non_trivial(
-                        analyzer,
-                        environment_cache,
-                        semantic,
-                        target,
-                        &resolved,
-                    )
-                })
-                .flatten()
-        })
+    let found = occurrence_cache.borrow_mut().rows_for_file(
+        analyzer,
+        target.source(),
+        &filter,
+        cancellation,
+    );
+    found.and_then(|rows| {
+        occurrence_cache.borrow_mut().report_completeness(
+            target.source(),
+            &rows,
+            &filter,
+            diagnostics,
+        );
+        let resolved = LazyRows::new(
+            analyzer,
+            target.source(),
+            occurrence_cache,
+            cancellation,
+            rows.rows.clone(),
+        );
+        filter
+            .roles
+            .iter()
+            .all(|role| rows.completeness.covers(*role))
+            .then(|| {
+                super::python_rule_facts::python_method_non_trivial(
+                    analyzer,
+                    environment_cache,
+                    semantic,
+                    target,
+                    &resolved,
+                )
+            })
+            .flatten()
+            .filter(|_| !resolved.failed.get())
+    })
 }
 
 fn class_is_strict_subclass(
@@ -1659,7 +1844,7 @@ fn superclass_also_misses_call(
     class_mro: &[CodeUnit],
     target: &CodeUnit,
     name: &str,
-    occurrence_cache: &mut super::occurrences::OccurrenceTraversalCache,
+    occurrence_cache: &std::cell::RefCell<&mut super::occurrences::OccurrenceTraversalCache>,
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
@@ -1860,19 +2045,14 @@ fn call_is_conditional(facts: &FileFacts, call: u32) -> bool {
     false
 }
 
-fn occurrence_at(
-    rows: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
-    range: Range,
-) -> Option<&crate::analyzer::structural::occurrence_rows::OccurrenceRow> {
-    rows.iter().find(|row| {
-        row.range.start_byte == range.start_byte && row.range.end_byte == range.end_byte
-    })
+fn occurrence_at(rows: &dyn Rows, range: Range) -> Option<OccurrenceRow> {
+    rows.at(range)
 }
 
 fn first_parameter_name(
     analyzer: &dyn IAnalyzer,
     facts: &FileFacts,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     method: &CodeUnit,
 ) -> Option<String> {
     let ranges = analyzer.ranges(method);
@@ -1916,13 +2096,60 @@ fn first_parameter_name(
         .map(|(_, _, name)| name)
 }
 
-fn occurrence_is_bound_to_formal(
-    rows: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
-    range: Range,
-    formal: &str,
-) -> bool {
+fn occurrence_is_bound_to_formal(rows: &dyn Rows, range: Range, formal: &str) -> bool {
     occurrence_at(rows, range).is_some_and(|row| {
         row.effective_spelling() == formal && matches!(&row.target, OccurrenceTarget::Lexical(_))
+    })
+}
+
+fn unprojectable_call_operand(
+    analyzer: &dyn IAnalyzer,
+    facts: &FileFacts,
+    rows: &dyn Rows,
+    shape: &CallShapeReport,
+    method: &CodeUnit,
+) -> bool {
+    if shape
+        .outcome
+        .callee_range
+        .into_iter()
+        .chain(shape.outcome.receiver_range)
+        .any(|range| {
+            occurrence_at(rows, range).is_some_and(|row| row.target.source_projection_incomplete())
+        })
+    {
+        return true;
+    }
+    // Only an unbound class call takes the receiver from its first argument.
+    // Arguments to an already-bound receiver, including spreads, are values.
+    let Some(receiver) = shape.outcome.receiver_range else {
+        return false;
+    };
+    if resolved_class_at(rows, receiver).is_none() {
+        return false;
+    }
+    let Some(group) = shape
+        .groups
+        .iter()
+        .find(|group| group.kind == ArgumentListKind::Ordinary && group.group_index == 0)
+    else {
+        return true;
+    };
+    let Some(first) = shape
+        .arguments
+        .iter()
+        .find(|argument| argument.group_id == group.id && argument.argument_index == 0)
+    else {
+        return true;
+    };
+    if first.spread || first.name.is_some() {
+        return true;
+    }
+    let Some(formal) = first_parameter_name(analyzer, facts, rows, method) else {
+        return true;
+    };
+    occurrence_at(rows, first.range).is_some_and(|row| {
+        row.effective_spelling() == formal && row.target.source_projection_incomplete()
     })
 }
 
@@ -1930,7 +2157,7 @@ fn occurrence_is_bound_to_formal(
 fn explicit_inherited_call_target(
     analyzer: &dyn IAnalyzer,
     facts: &FileFacts,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     environment: &EnvironmentFileResult,
     shape: &CallShapeReport,
     method: &CodeUnit,
@@ -2029,7 +2256,7 @@ fn super_call_receiver(
 fn proven_super_receiver(
     facts: &FileFacts,
     file: &ProjectFile,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     environment: &EnvironmentFileResult,
     range: Range,
 ) -> Option<bool> {
@@ -2041,7 +2268,7 @@ fn proven_super_receiver(
 fn implicit_super_receiver(
     facts: &FileFacts,
     file: &ProjectFile,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     environment: &EnvironmentFileResult,
     range: Range,
 ) -> bool {
@@ -2060,53 +2287,53 @@ fn implicit_super_receiver(
 fn lifecycle_receiver_is_exact(
     analyzer: &dyn IAnalyzer,
     facts: &FileFacts,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     environment: &EnvironmentFileResult,
     shape: &CallShapeReport,
     method: &CodeUnit,
     target_owner: &CodeUnit,
-) -> bool {
+) -> Option<bool> {
+    if unprojectable_call_operand(analyzer, facts, occurrences, shape, method) {
+        return None;
+    }
     let Some(receiver) = shape.outcome.receiver_range else {
-        return false;
+        return Some(false);
     };
-    match proven_super_receiver(
+    if let Some(true) = proven_super_receiver(
         facts,
         &shape.outcome.file,
         occurrences,
         environment,
         receiver,
     ) {
-        Some(true) => return true,
-        Some(false) => {}
-        None => return false,
+        return Some(true);
     }
     let Some(formal) = first_parameter_name(analyzer, facts, occurrences, method) else {
-        return false;
+        return Some(false);
     };
-    resolved_class_at(occurrences, receiver).as_ref() == Some(target_owner)
-        && shape
-            .arguments
-            .iter()
-            .find(|argument| {
-                shape
-                    .groups
-                    .iter()
-                    .find(|group| {
-                        group.kind == ArgumentListKind::Ordinary && group.group_index == 0
-                    })
-                    .is_some_and(|group| argument.group_id == group.id)
-                    && argument.argument_index == 0
-            })
-            .is_some_and(|argument| {
-                argument.name.is_none()
-                    && occurrence_is_bound_to_formal(occurrences, argument.range, &formal)
-            })
+    Some(
+        resolved_class_at(occurrences, receiver).as_ref() == Some(target_owner)
+            && shape
+                .arguments
+                .iter()
+                .find(|argument| {
+                    shape
+                        .groups
+                        .iter()
+                        .find(|group| {
+                            group.kind == ArgumentListKind::Ordinary && group.group_index == 0
+                        })
+                        .is_some_and(|group| argument.group_id == group.id)
+                        && argument.argument_index == 0
+                })
+                .is_some_and(|argument| {
+                    argument.name.is_none()
+                        && occurrence_is_bound_to_formal(occurrences, argument.range, &formal)
+                }),
+    )
 }
 
-fn resolved_class_at(
-    rows: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
-    range: Range,
-) -> Option<CodeUnit> {
+fn resolved_class_at(rows: &dyn Rows, range: Range) -> Option<CodeUnit> {
     let row = occurrence_at(rows, range)?;
     match &row.target {
         OccurrenceTarget::Resolved(targets) if targets.len() == 1 => targets
@@ -2118,7 +2345,7 @@ fn resolved_class_at(
 }
 
 fn builtin_super_at(
-    rows: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    rows: &dyn Rows,
     environment: &EnvironmentFileResult,
     range: Range,
 ) -> Option<bool> {
@@ -2178,7 +2405,7 @@ fn init_calls_subclass_facts(
     owner: &CodeUnit,
     facts: &FileFacts,
     call_sites: &[CallSite],
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     mro: &[CodeUnit],
     semantic: &mut super::semantic::SemanticQueryContext<'_>,
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
@@ -2386,7 +2613,15 @@ fn init_calls_subclass_facts(
                     .expect("descendants are empty without a provider")
                     .method_override(&descendant_method, cancellation);
                 let Some(premise) = override_premise(analyzer, &descendant_method, &answer) else {
-                    output.push(unavailable_fact(analyzer, root, "incomplete_hierarchy"));
+                    output.extend(unavailable_facts(
+                        analyzer,
+                        root,
+                        "incomplete_hierarchy",
+                        FamilyDemand {
+                            lifecycle: true,
+                            context: false,
+                        },
+                    ));
                     continue;
                 };
                 if answer.outcome == PythonOverrideOutcome::Overrides
@@ -2499,10 +2734,11 @@ fn context_facts(
     root_id: &str,
     facts: &FileFacts,
     call_sites: &[CallSite],
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn Rows,
     environment: &EnvironmentFileResult,
     mro: &[CodeUnit],
     hierarchy_complete: bool,
+    hierarchy_incompleteness: Incompleteness,
     semantic: &mut super::semantic::SemanticQueryContext<'_>,
 ) -> Vec<PipelineExpansion> {
     let mut output = Vec::new();
@@ -2669,7 +2905,10 @@ fn context_facts(
         if name != Some("__del__") || call.shape.outcome.coverage != CallShapeCoverage::Exact {
             continue;
         }
+        let unprojectable =
+            unprojectable_call_operand(analyzer, facts, occurrences, &call.shape, subject_method);
         if subject_method.terminal_name() == "__del__"
+            && !unprojectable
             && hierarchy_complete
             && let Some(owner) = method_owner.as_ref()
             && let Some(inherited) = inherited_methods(analyzer, mro, "__del__")
@@ -2703,6 +2942,7 @@ fn context_facts(
             continue;
         }
         if subject_method.terminal_name() == "__del__"
+            && !unprojectable
             && hierarchy_complete
             && let Some(owner) = method_owner.as_ref()
             && call.shape.outcome.receiver_range.is_some_and(|receiver| {
@@ -2767,6 +3007,69 @@ fn context_facts(
             ));
             continue;
         }
+        if unprojectable {
+            output.push(fact_expansion(
+                root,
+                root_id,
+                "call_context",
+                "incomplete",
+                Some("receiver_binding_unknown"),
+                "open",
+                None,
+                Some(call.shape.outcome.range),
+                Some(subject_method.clone()),
+                method_owner.clone(),
+                None,
+                None,
+                Some("__del__".to_owned()),
+                None,
+            ));
+            continue;
+        }
+        if subject_method.terminal_name() == "__del__"
+            && method_owner.is_some()
+            && !hierarchy_complete
+            && answer.arms.iter().all(|arm| {
+                let Some(target) = arm.target_unit.as_ref() else {
+                    return false;
+                };
+                let Some(target_owner) = analyzer.parent_of(target) else {
+                    return false;
+                };
+                method_owner.as_ref() != Some(&target_owner)
+                    && lifecycle_receiver_is_exact(
+                        analyzer,
+                        facts,
+                        occurrences,
+                        environment,
+                        &call.shape,
+                        subject_method,
+                        &target_owner,
+                    ) == Some(true)
+            })
+        {
+            let mut expansion = fact_expansion(
+                root,
+                root_id,
+                "call_context",
+                "incomplete",
+                Some("incomplete_hierarchy"),
+                "open",
+                None,
+                Some(call.shape.outcome.range),
+                Some(subject_method.clone()),
+                method_owner.clone(),
+                None,
+                None,
+                Some("__del__".to_owned()),
+                None,
+            );
+            if let PipelineValue::PythonHierarchyFact(value) = &mut expansion.value {
+                value.incompleteness = hierarchy_incompleteness;
+            }
+            output.push(expansion);
+            continue;
+        }
         let approved = if subject_method.terminal_name() == "__del__" && hierarchy_complete {
             if let Some(owner) = method_owner.as_ref() {
                 answer.arms.iter().all(|arm| {
@@ -2785,7 +3088,7 @@ fn context_facts(
                             &call.shape,
                             subject_method,
                             &target_owner,
-                        )
+                        ) == Some(true)
                 })
             } else {
                 false

@@ -14,6 +14,7 @@ pub(super) fn field_write_value_expansions(
     let incomplete_code = CodeQueryDiagnosticCode::SemanticResultsOmitted;
     let incomplete_cause = match outcome {
         ReceiverAnalysisOutcome::ExceededBudget { .. } => Some(DerivationExecutionCause::Budget),
+        ReceiverAnalysisOutcome::Stopped { cause, .. } => Some(*cause),
         _ if analysis.report.candidates_truncated => Some(DerivationExecutionCause::Budget),
         _ => None,
     };
@@ -257,7 +258,7 @@ fn push_incomplete(
 ) {
     if diagnostics
         .iter()
-        .any(|diagnostic| diagnostic.code == code && diagnostic.message == message)
+        .any(|diagnostic| diagnostic.code == code && diagnostic.message.as_str() == message)
     {
         return;
     }
@@ -270,7 +271,7 @@ fn push_incomplete(
                 None => brokk_bifrost_rql::Incompleteness::Content,
             },
             language.config_label(),
-            message.to_string(),
+            brokk_bifrost_core::bounded_output::BoundedProse::fixed(message),
             Vec::new(),
         ),
         cause,

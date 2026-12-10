@@ -88,7 +88,11 @@ fn insert_import_fixture(
     blob_id
 }
 
-fn seal(conn: &Connection, blob_id: i64) -> rusqlite::Result<usize> {
+fn seal(
+    conn: &Connection,
+    blob_id: i64,
+) -> std::result::Result<usize, crate::analyzer::store_error::StoreError> {
+    seal_validation::validate_source_fact_seal(conn, blob_id)?;
     seal_rust_source_manifest(conn, blob_id)
 }
 
@@ -144,26 +148,4 @@ fn schema62_rejects_path_properties_and_children_for_unavailable_paths() {
             "{error}"
         );
     }
-}
-
-#[test]
-fn schema62_sealed_path_availability_is_immutable() {
-    let conn = open_in_memory_cache();
-    let blob_id = insert_import_fixture(&conn, "schema62-immutable", Some(0), None, None);
-    seal(&conn, blob_id).unwrap();
-
-    let error = conn
-        .execute(
-            "UPDATE source_imports
-                SET has_structured_path = 1
-              WHERE blob_id = ?1 AND import_id = 0",
-            [blob_id],
-        )
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("sealed source facts are immutable"),
-        "{error}"
-    );
 }

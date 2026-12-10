@@ -2,9 +2,10 @@
 
 use crate::analyzer::semantic::partial_flow::PartialFlowPort;
 use crate::analyzer::semantic::{
-    CallBinding, CallBindings, CandidateCoverage, DispatchResult, EvidenceCompleteness,
-    ObservationPhase, OracleCallContext, PointsToResult, ProcedurePortKind, ProgramPointId,
-    ProofStatus, SemanticEffect, SemanticOutcome, SemanticValueKind, ValueAtPoint, ValueId,
+    CallBinding, CallBindingPort, CallBindings, CandidateCoverage, DispatchResult,
+    EvidenceCompleteness, ObservationPhase, OracleCallContext, PointsToResult, ProcedurePortKind,
+    ProgramPointId, ProofStatus, SemanticEffect, SemanticOutcome, SemanticValueKind, ValueAtPoint,
+    ValueId,
 };
 use crate::taint::compose::{CallObjectContinuity, HopQuality};
 use crate::value_flow::{DurableCallSiteKey, DurableProcedureKey};
@@ -329,6 +330,18 @@ fn map_selected_arm(
         || port_query.phase() != ObservationPhase::BeforeEffects
         || boundary_point != Some(port_query.point().id())
     {
+        return incomplete();
+    }
+    let port = match from {
+        PartialFlowPort::CallReceiver { .. } | PartialFlowPort::CallArgument { .. } => {
+            CallBindingPort::Actual(port_query.value())
+        }
+        PartialFlowPort::NormalReturn
+        | PartialFlowPort::IndexedNormalReturn { .. }
+        | PartialFlowPort::ExceptionalReturn => CallBindingPort::Result(port_query.value()),
+        _ => return incomplete(),
+    };
+    if bindings.port_step(port).incomplete.is_some() {
         return incomplete();
     }
     let matches = bindings.bindings().iter().filter(|binding| match binding {

@@ -2,6 +2,7 @@ use super::super::demand::{DemandLanguage, LanguageClosure, LanguagePrefixInputs
 use super::super::demand_closure::*;
 use super::*;
 use crate::analyzer::resolution::ClosedQueryScope;
+use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
 
 use crate::analyzer::resolution::{
     DemandMemberSelectionOutcome, DemandRelationKey, DemandRootDiscovery, DemandRootProvider,
@@ -167,6 +168,8 @@ impl<P: DemandRootProvider> DemandRootProvider for Observed<'_, P> {
         member_completion: &ResolutionCompletion,
         provenance: crate::analyzer::resolution::HierarchyProvenanceView<'_>,
         resume: crate::analyzer::resolution::CloseResume<'_>,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<crate::analyzer::resolution::CloseProgress<crate::analyzer::resolution::RootClosure>>
     {
         if let Some(selection) = initial_members {
@@ -188,51 +191,64 @@ impl<P: DemandRootProvider> DemandRootProvider for Observed<'_, P> {
             member_completion,
             provenance,
             resume,
+            _reads,
         )
     }
-    fn discover(&mut self, endpoint: &DemandRelationKey) -> Result<DemandRootDiscovery> {
+    fn discover(
+        &mut self,
+        endpoint: &DemandRelationKey,
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
+    ) -> Result<DemandRootDiscovery> {
         if let Some((root, count)) = self.dependencies
             && endpoint.endpoint != *root
         {
             count.set(count.get() + 1);
         }
-        self.inner.discover(endpoint)
+        self.inner.discover(endpoint, _reads)
     }
     fn close(
         &mut self,
         endpoint: &DemandRelationKey,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<crate::analyzer::resolution::RootClosure> {
-        self.inner.close(endpoint, inputs)
+        self.inner.close(endpoint, inputs, _reads)
     }
     fn close_with_member_completion(
         &mut self,
         endpoint: &DemandRelationKey,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
         member_completion: &ResolutionCompletion,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<crate::analyzer::resolution::RootClosure> {
         self.inner
-            .close_with_member_completion(endpoint, inputs, member_completion)
+            .close_with_member_completion(endpoint, inputs, member_completion, _reads)
     }
     fn member_selection(
         &mut self,
         endpoint: &DemandRelationKey,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<DemandMemberSelectionOutcome> {
-        self.inner.member_selection(endpoint, inputs)
+        self.inner.member_selection(endpoint, inputs, _reads)
     }
     fn close_selected_members(
         &mut self,
         endpoint: &DemandRelationKey,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
         selection: &DemandMemberSelection,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<crate::analyzer::resolution::RootClosure> {
         self.selections.borrow_mut().push(Observation {
             owners: selection.owners.clone(),
             completion: selection.completion.clone(),
         });
         self.inner
-            .close_selected_members(endpoint, inputs, selection)
+            .close_selected_members(endpoint, inputs, selection, _reads)
     }
     fn discharged_provider_reasons(
         &self,
@@ -325,7 +341,7 @@ fn context(
     else {
         panic!("consumer context validates")
     };
-    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+    let ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
         .ready
         .collect_blueprint_in_session(context, cancellation, session)
         .unwrap()
@@ -402,13 +418,13 @@ pub fn run_provider_only(
         });
 
         let key = DemandRelationKey::caller(endpoint.clone());
-        let DemandRootDiscovery::Ready(actual_plan) = candidate.discover(&key).unwrap() else {
+        let DemandRootDiscovery::Ready(actual_plan) = candidate.discover(&key, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads).unwrap() else {
             panic!("shared provider-only root is ready");
         };
 
         assert!(actual_plan.prefixes.is_empty());
 
-        candidate.close(&key, &[]).unwrap();
+        candidate.close(&key, &[], &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads).unwrap();
         golden_observation(
             "provider",
             (&key, candidate.resolved_closure_discharges(&key)),
@@ -469,7 +485,7 @@ pub fn run_source_sweep(
     else {
         panic!("point context validates")
     };
-    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+    let ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
         .ready
         .collect_blueprint_in_session(context, cancellation, &session)
         .unwrap()
@@ -1059,12 +1075,12 @@ pub fn run_discovered(
 
         let key = DemandRelationKey::caller(endpoint.clone());
         assert!(matches!(
-            candidate.discover(&key).unwrap(),
+            candidate.discover(&key, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads).unwrap(),
             DemandRootDiscovery::Ready(_)
         ));
 
         let before = crate::analyzer::resolution::seam_profile::SHARED_CLOSER_STEPS.get();
-        let actual = candidate.close(&key, &[]).unwrap();
+        let actual = candidate.close(&key, &[], &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads).unwrap();
         let middle = crate::analyzer::resolution::seam_profile::SHARED_CLOSER_STEPS.get();
         golden_observation("absolute", (&key, &actual), &candidate_arena, operation);
 
@@ -1097,14 +1113,25 @@ pub fn run_discovered(
         completion: &ResolutionCompletion::Complete,
     });
 
-    let trial_plan = trial.discover(endpoint).unwrap();
+    let trial_plan = trial
+        .discover(
+            endpoint,
+            &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads,
+        )
+        .unwrap();
 
     let DemandRootDiscovery::Ready(trial_plan) = trial_plan else {
         panic!("shared discovered root is ready")
     };
 
     assert!(trial_plan.prefixes.is_empty());
-    let trial_completion = trial.close(endpoint, &[]).unwrap();
+    let trial_completion = trial
+        .close(
+            endpoint,
+            &[],
+            &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads,
+        )
+        .unwrap();
 
     let actual = trial
         .resolved_closure_discharges(endpoint)
@@ -1132,7 +1159,7 @@ pub fn run_discovered(
     let completions = trial_arena.borrow().endpoint_completions.len();
     assert_eq!(publications, 1, "one publication");
     assert_eq!(completions, 1, "one explicit endpoint completion");
-    assert_eq!(trial.close(endpoint, &[]).unwrap(), trial_completion);
+    assert_eq!(trial.close(endpoint, &[], &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads).unwrap(), trial_completion);
     assert_eq!(trial_arena.borrow().endpoints.len(), publications);
     assert_eq!(trial_arena.borrow().endpoint_completions.len(), completions);
     eprintln!(
@@ -1234,8 +1261,9 @@ impl DemandLanguage for OrderLanguage<'_, '_, '_> {
     fn discover_root(
         &mut self,
         endpoint: &EndpointSignature,
+        reads: &dyn super::super::demand_closure::PollDemandReads,
     ) -> Result<LanguageRootDiscovery<RootFrame>> {
-        self.inner.discover_root(endpoint)
+        self.inner.discover_root(endpoint, reads)
     }
     fn context_key(&self, question: &RootFrame) -> Option<ContextId> {
         self.inner.context_key(question)
@@ -1276,8 +1304,11 @@ impl DemandLanguage for OrderLanguage<'_, '_, '_> {
         question: &RootFrame,
         context: Option<&Self::ContextData>,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<LanguageClosure> {
-        self.inner.close_root(endpoint, question, context, inputs)
+        self.inner
+            .close_root(endpoint, question, context, inputs, _reads)
     }
     fn close_selected_members(
         &mut self,
@@ -1286,9 +1317,11 @@ impl DemandLanguage for OrderLanguage<'_, '_, '_> {
         context: Option<&Self::ContextData>,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
         selection: &DemandMemberSelection,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<LanguageClosure> {
         self.inner
-            .close_selected_members(endpoint, question, context, inputs, selection)
+            .close_selected_members(endpoint, question, context, inputs, selection, _reads)
     }
     fn finish_closure(
         &mut self,
@@ -1320,6 +1353,8 @@ impl DemandLanguage for OrderLanguage<'_, '_, '_> {
         member_completion: &ResolutionCompletion,
         view: crate::analyzer::resolution::HierarchyProvenanceView<'_>,
         resume: crate::analyzer::resolution::CloseResume<'_>,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<crate::analyzer::resolution::CloseProgress<LanguageClosure>> {
         use crate::analyzer::resolution::{CloseProgress, CloseResume};
         if let CloseResume::Members {
@@ -1345,6 +1380,7 @@ impl DemandLanguage for OrderLanguage<'_, '_, '_> {
             member_completion,
             view,
             resume,
+            _reads,
         )?;
         let mut trace = self.trace.borrow_mut();
         trace.slots = self.inner.source_closures.len();

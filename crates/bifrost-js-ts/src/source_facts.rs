@@ -47,5 +47,5 @@ pub trait JsTsSourceFactProvider: Send + Sync {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Option<Arc<JsTsFileSourceFacts>>;
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsFileSourceFacts>>>;
 }

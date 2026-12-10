@@ -11,7 +11,7 @@ mod finding;
 mod hash;
 pub mod ordered;
 mod planned;
-mod production;
+pub(crate) mod production;
 mod protocol;
 mod summary;
 
@@ -68,11 +68,10 @@ pub use production::with_typestate_protocol_serving_for_test;
 pub use production::{
     ClassInitialization, ProductionSemanticSummarySet, ProductionSummaryLifecycleCounters,
     ProductionSummaryProjectionError, ProductionTypestateExecutionContext,
-    ProductionTypestateSolveError, ProductionTypestateSolveResult,
-    ProductionTypestateSummaryRepository, RootCallClosure, RootCallClosureIncompleteReason,
-    TypestateProductionCacheStatus, TypestateSummaryRepositoryLimits,
-    project_production_semantic_summaries, project_workspace_root_call_closure,
-    solve_typestate_with_production_summaries,
+    ProductionTypestateSolveError, ProductionTypestateSolveResult, RootCallClosure,
+    RootCallClosureIncompleteReason, TypestateProductionCacheStatus,
+    TypestateSummaryRepositoryLimits, project_production_semantic_summaries,
+    project_workspace_root_call_closure, solve_typestate_with_production_summaries,
 };
 pub use production::{DirectScalarSource, direct_scalar_source, direct_snapshot_of};
 pub use protocol::{
@@ -106,3 +105,5 @@ pub use summary::{
 pub(crate) use production::ProductionTypestateSummaryStorage;
 
 pub use binding::{BoundTypestateStateTransfer, TypestateStateTransferSpec};
+
+pub use brokk_bifrost_flow_lib::engine::ProductionTypestateSummaryRepository;

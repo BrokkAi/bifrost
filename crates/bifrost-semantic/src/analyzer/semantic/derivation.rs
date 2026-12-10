@@ -8,51 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
-use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use brokk_bifrost_core::retention_budget::{
     BudgetRegion, BudgetedValue, RequestOwned, Retained, RetainedBytes, RetentionBudget,
 };
-use serde::{Deserialize, Serialize};
 
 use super::ids::StableDigest;
 use super::read_ledger::{LookupKind, LookupQuestion, ReadKey};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DerivationKindId(pub &'static str);
+pub use brokk_bifrost_semantic_api::analyzer::semantic::derivation::*;
 
-/// A selected revision authority; overlays and staged selections cannot publish.
-pub trait DerivationAuthority: Clone + Eq + Hash + Send + Sync + RetainedBytes + 'static {
-    fn retention_refusal(&self) -> Option<NotReusableCause>;
-}
-/// Opaque proof of a selected reader and snapshot. Unestablished tokens cannot hit a verification memo.
-pub trait DerivationRevision: Clone + Eq + Hash + Send + Sync + RetainedBytes + 'static {
-    fn is_established(&self) -> bool;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct DerivationQuestion {
-    pub language: Option<Language>,
-    pub subject: Option<[u8; 32]>,
-    pub rel_path: Option<Box<str>>,
-    pub name: Option<Box<str>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OutputIdentity(pub StableDigest);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NotReusableCause {
-    Cancelled,
-    LimitReached,
-    UnattributedRead,
-    ExecutionDependent,
-    InvalidDependencyEvidence,
-    ChildNotReusable,
-    OverlayAuthority,
-    UnprovedStage,
-    UnestablishedBinding,
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReuseValidity {
     Reusable,
@@ -155,6 +121,10 @@ pub trait DerivationKind: Send + Sync + 'static {
         super::read_ledger::PersistedDerivationFamily::new(Self::ID, false, false, false, false);
     const STRATUM: u16;
     const VERIFY: Verification = Verification::BaseInputs;
+    /// Whether a `NotReusable(InvalidDependencyEvidence)` return with clean
+    /// own inputs and a recorded lookup key may be verified by live
+    /// recomputation during request-local memo verification (`Z6`).
+    const VERIFIABLE_NOT_RETAINED: bool = false;
     /// Every kind this computation may demand, with its declared stratum.
     const CHILDREN: &'static [(DerivationKindId, u16)];
     fn question(key: &Self::Key) -> DerivationQuestion;
@@ -197,6 +167,8 @@ pub struct CaptureReceipt {
     pub unstable_reasons: Option<Arc<dyn UnstableReasons>>,
     /// The verdict the work inside the capture returned explicitly.
     pub explicit_verdict: ReuseVerdict,
+    /// Every observed execution cause, including those hidden by the lattice join.
+    pub verdict_causes: u8,
 }
 impl CaptureReceipt {
     /// Completed child content can carry stable reasons and persistence-only
@@ -207,6 +179,7 @@ impl CaptureReceipt {
             && self.reuse_refusals.is_empty()
             && self.unstable_reasons.is_none()
             && self.explicit_verdict.is_content()
+            && self.verdict_causes == 0
     }
 
     /// A base input must prove its answer without any local incomplete reason.
@@ -236,7 +209,23 @@ pub trait CaptureHook<R, A>: Send + Sync {
     /// Join an explicit verdict into the enclosing capture, with the routing
     /// of [`Self::report_execution_dependence`].
     fn report_verdict(&self, verdict: ReuseVerdict);
+    /// Forward a verdict already owned by a captured receipt.
+    fn forward_verdict(&self, verdict: ReuseVerdict);
+    /// Forward the evidence of a budget refusal without ledger-owned counts.
+    fn report_carried_budget(&self) {
+        self.report_verdict(ReuseVerdict::ExecutionDependent(
+            ExecutionCause::BudgetRefusal,
+        ));
+    }
     fn report_reuse_refusal(&self, cause: NotReusableCause);
+    /// Report a reuse refusal originating directly from a
+    /// [`DerivationKind::VERIFIABLE_NOT_RETAINED`] derivation returning
+    /// `NotReusable(InvalidDependencyEvidence)` with clean own inputs and a
+    /// recorded lookup key. Default implementation delegates to
+    /// [`Self::report_reuse_refusal`].
+    fn report_named_not_retained_refusal(&self, cause: NotReusableCause) {
+        self.report_reuse_refusal(cause);
+    }
     fn report_persistence_refusals(&self, count: usize);
     fn replay_reasons(&self, reasons: &[String]);
     fn record(&self, read: ReadKey);
@@ -388,6 +377,7 @@ trait Registered<R, A>: Send + Sync {
     fn accepts_question(&self, question: &DerivationQuestion) -> bool;
     fn stratum(&self) -> u16;
     fn verification(&self) -> Verification;
+    fn verifiable_not_retained(&self) -> bool;
     fn children(&self) -> &'static [(DerivationKindId, u16)];
     fn compute(
         &self,
@@ -421,6 +411,9 @@ where
     }
     fn verification(&self) -> Verification {
         D::VERIFY
+    }
+    fn verifiable_not_retained(&self) -> bool {
+        D::VERIFIABLE_NOT_RETAINED
     }
     fn children(&self) -> &'static [(DerivationKindId, u16)] {
         D::CHILDREN
@@ -478,23 +471,32 @@ struct FlightEffects {
     unattributed: usize,
     execution_dependences: Vec<NotReusableCause>,
     reuse_refusals: Vec<NotReusableCause>,
+    named_not_retained_refusals: Vec<NotReusableCause>,
     persistence_refusals: usize,
     stable_reasons: Vec<String>,
     // Transient leader-request evidence; never replayed as a reuse proof.
     unstable_reasons: Option<Arc<dyn UnstableReasons>>,
     // The explicit verdict a follower joins, as the leader forwarded it.
     verdict: ReuseVerdict,
+    verdict_causes: u8,
 }
 impl FlightEffects {
     fn cause(&mut self, cause: NotReusableCause) {
         match cause {
             NotReusableCause::UnattributedRead => self.unattributed += 1,
+            NotReusableCause::RefusedRead => {
+                self.execution_dependences.push(cause);
+                let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused);
+                self.verdict.join_in(verdict);
+                self.verdict_causes |= verdict.cause_bit();
+            }
             NotReusableCause::Cancelled
             | NotReusableCause::LimitReached
             | NotReusableCause::ExecutionDependent => {
                 self.execution_dependences.push(cause);
-                self.verdict
-                    .join_in(ReuseVerdict::ExecutionDependent(ExecutionCause::Other));
+                let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::Other);
+                self.verdict.join_in(verdict);
+                self.verdict_causes |= verdict.cause_bit();
             }
             _ => self.reuse_refusals.push(cause),
         }
@@ -510,14 +512,54 @@ impl FlightEffects {
         for &cause in &self.execution_dependences {
             capture.report_execution_dependence(cause);
         }
-        if !self.verdict.is_content() {
-            capture.report_verdict(self.verdict);
-        }
+        forward_verdicts(capture, self.verdict, self.verdict_causes);
         for &cause in &self.reuse_refusals {
             capture.report_reuse_refusal(cause);
         }
+        for &cause in &self.named_not_retained_refusals {
+            capture.report_named_not_retained_refusal(cause);
+        }
         capture.report_persistence_refusals(self.persistence_refusals);
         capture.replay_reasons(&self.stable_reasons);
+    }
+}
+
+fn forward_verdicts<R, A>(capture: &dyn CaptureHook<R, A>, verdict: ReuseVerdict, causes: u8) {
+    if !verdict.is_content() {
+        capture.forward_verdict(verdict);
+    }
+    let channels = brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
+        verdict_causes: causes,
+        ..Default::default()
+    };
+    for verdict in channels.observed_verdicts() {
+        capture.forward_verdict(verdict);
+    }
+    if channels.has_carried_budget_refusal() {
+        capture.report_carried_budget();
+    }
+}
+
+thread_local! {
+    static VERIFYING_DERIVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct VerifyingDerivationGuard;
+impl VerifyingDerivationGuard {
+    fn try_enter() -> Option<Self> {
+        VERIFYING_DERIVATION.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+impl Drop for VerifyingDerivationGuard {
+    fn drop(&mut self) {
+        VERIFYING_DERIVATION.with(|flag| flag.set(false));
     }
 }
 impl FlightOutcome {
@@ -574,11 +616,18 @@ where
     fn report_cause(&self, cause: NotReusableCause) {
         match cause {
             NotReusableCause::UnattributedRead => self.capture.report_unattributed(),
+            NotReusableCause::RefusedRead => {
+                self.capture.report_execution_dependence(cause);
+                self.capture
+                    .report_verdict(ReuseVerdict::ExecutionDependent(
+                        ExecutionCause::ReuseRefused,
+                    ));
+            }
             NotReusableCause::Cancelled
             | NotReusableCause::LimitReached
             | NotReusableCause::ExecutionDependent => {
+                // dual-write: capture
                 self.capture.report_execution_dependence(cause);
-                // Dual write: the engine's own causes are explicit verdicts too.
                 self.capture
                     .report_verdict(ReuseVerdict::ExecutionDependent(ExecutionCause::Other));
             }
@@ -596,9 +645,11 @@ where
         for &cause in &receipt.execution_dependences {
             self.capture.report_execution_dependence(cause);
         }
-        if !receipt.explicit_verdict.is_content() {
-            self.capture.report_verdict(receipt.explicit_verdict);
-        }
+        forward_verdicts(
+            self.capture.as_ref(),
+            receipt.explicit_verdict,
+            receipt.verdict_causes,
+        );
         for &cause in &receipt.reuse_refusals {
             self.capture.report_reuse_refusal(cause);
         }
@@ -791,6 +842,125 @@ where
             unreachable!("noncomputing reuse only returns a retained entry");
         };
         Some(entry.identity)
+    }
+
+    /// Verify an erased recorded question, allowing non-memory-only
+    /// `Verification::Recompute` children/kinds and top-level
+    /// [`DerivationKind::VERIFIABLE_NOT_RETAINED`] kinds to recompute directly
+    /// in a scoped per-thread verifying mode without joining or waiting on
+    /// flights.
+    pub fn verify_erased_with_recompute(
+        &self,
+        kind: DerivationKindId,
+        question: &DerivationQuestion,
+        revision: R,
+        authority: A,
+    ) -> Option<OutputIdentity> {
+        if self.capture.cancelled() {
+            return None;
+        }
+        let _verifying = VerifyingDerivationGuard::try_enter()?;
+        self.verify_or_recompute_erased(kind, question, &revision, &authority, None)
+            .map(|(identity, _)| identity)
+    }
+
+    fn verify_or_recompute_erased(
+        &self,
+        kind: DerivationKindId,
+        question: &DerivationQuestion,
+        revision: &R,
+        authority: &A,
+        parent: Option<(DerivationKindId, u16)>,
+    ) -> Option<(OutputIdentity, bool)> {
+        if self.capture.cancelled() {
+            return None;
+        }
+        let is_memory_only = |id: DerivationKindId| {
+            crate::analyzer::semantic::read_ledger::PersistedDerivationFamily::of(id.0)
+                .is_some_and(|family| family.memory_only)
+        };
+        if is_memory_only(kind) {
+            return None;
+        }
+        let registered = {
+            let kinds = self.kinds.lock().expect("kind registry poisoned");
+            let registered = kinds.get(&kind)?.clone();
+            if let Some((parent_id, parent_stratum)) = parent {
+                let declared = kinds
+                    .get(&parent_id)?
+                    .children()
+                    .iter()
+                    .any(|&(child, stratum)| child == kind && stratum == registered.stratum());
+                if !declared || registered.stratum() >= parent_stratum {
+                    return None;
+                }
+            }
+            registered
+        };
+        if !registered.accepts_question(question) {
+            return None;
+        }
+        let key = EntryKey {
+            kind,
+            question: question.clone(),
+        };
+        if let Some(entry) = self.region.get(&key).or_else(|| self.region.revive(&key)) {
+            let verified = self.verify_entry(
+                &key,
+                &entry,
+                revision,
+                authority,
+                registered.as_ref(),
+                |child, child_question| {
+                    self.verify_or_recompute_erased(
+                        child,
+                        &child_question,
+                        revision,
+                        authority,
+                        Some((kind, registered.stratum())),
+                    )
+                },
+                |read, since| self.base.unchanged(read, since, revision, authority),
+            );
+            if let Some(closed) = verified
+                && !self.capture.cancelled()
+            {
+                return Some((entry.identity, closed));
+            }
+        }
+        let allow_not_retained = parent.is_none() && registered.verifiable_not_retained();
+        let can_recompute =
+            allow_not_retained || registered.verification() == Verification::Recompute;
+        if !can_recompute || self.capture.cancelled() {
+            return None;
+        }
+        let outcome = self.run_direct_lead(&key, revision, authority, registered.as_ref());
+        if self.capture.cancelled()
+            || outcome.effects.unattributed > 0
+            || !outcome.effects.execution_dependences.is_empty()
+            || !outcome.effects.reuse_refusals.is_empty()
+            || !outcome.effects.verdict.is_content()
+            || outcome.effects.verdict_causes != 0
+            || outcome.effects.unstable_reasons.is_some()
+        {
+            return None;
+        }
+        let closed = outcome.revision_closed;
+        match outcome.answer {
+            ErasedDemand::Retained(entry) => Some((entry.identity, closed)),
+            ErasedDemand::RequestOwned { entry, validity }
+                if validity == ReuseValidity::Reusable
+                    || (allow_not_retained
+                        && validity
+                            == ReuseValidity::NotReusable(
+                                NotReusableCause::InvalidDependencyEvidence,
+                            )
+                        && !outcome.effects.named_not_retained_refusals.is_empty()) =>
+            {
+                Some((entry.identity, closed))
+            }
+            _ => None,
+        }
     }
 
     fn try_reuse_erased(
@@ -1043,6 +1213,18 @@ where
             };
         }
         let key = EntryKey { kind, question };
+        if VERIFYING_DERIVATION.with(std::cell::Cell::get) {
+            if self.capture.cancelled() {
+                let mut effects = FlightEffects::default();
+                effects.cause(NotReusableCause::Cancelled);
+                return FlightOutcome {
+                    answer: ErasedDemand::Unavailable(UnavailableCause::Cancelled),
+                    effects,
+                    revision_closed: false,
+                };
+            }
+            return self.run_direct_lead(&key, &revision, &authority, registered.as_ref());
+        }
         if !revision.is_established() {
             return self.run_direct_lead(&key, &revision, &authority, registered.as_ref());
         }
@@ -1248,6 +1430,7 @@ where
         effects.unattributed = receipt.unattributed;
         effects.execution_dependences = receipt.execution_dependences.clone();
         effects.verdict = receipt.explicit_verdict;
+        effects.verdict_causes = receipt.verdict_causes;
         effects.reuse_refusals = receipt.reuse_refusals.clone();
         effects.persistence_refusals = receipt.persistence_refusals;
         effects.stable_reasons = receipt.stable_reasons.clone();
@@ -1307,12 +1490,31 @@ where
                 .all(|read| frame.closed_children.contains(read));
         let mut validity = computed.validity;
         if let ReuseValidity::NotReusable(cause) = computed.validity {
-            self.report_cause(cause);
-            effects.cause(cause);
+            let named_not_retained = kind.verifiable_not_retained()
+                && matches!(cause, NotReusableCause::InvalidDependencyEvidence)
+                && receipt.unattributed == 0
+                && receipt.execution_dependences.is_empty()
+                && receipt.reuse_refusals.is_empty()
+                && computed.reuse.is_content()
+                && receipt.explicit_verdict.is_content()
+                && receipt.verdict_causes == 0
+                && !invalid_child
+                && !frame.child_unavailable
+                && frame.child_validity == ReuseValidity::Reusable
+                && authority.retention_refusal().is_none()
+                && revision.is_established();
+            if named_not_retained {
+                self.capture.report_named_not_retained_refusal(cause);
+                effects.named_not_retained_refusals.push(cause);
+            } else {
+                self.report_cause(cause);
+                effects.cause(cause);
+            }
         }
         if !computed.reuse.is_content() {
             self.capture.report_verdict(computed.reuse);
             effects.verdict.join_in(computed.reuse);
+            effects.verdict_causes |= computed.reuse.cause_bit();
         }
         if receipt.unattributed > 0 {
             validity = ReuseValidity::NotReusable(NotReusableCause::UnattributedRead);
@@ -1320,6 +1522,11 @@ where
             validity = ReuseValidity::NotReusable(*cause);
         } else if let Some(cause) = receipt.reuse_refusals.first() {
             validity = ReuseValidity::NotReusable(*cause);
+        } else if !receipt.explicit_verdict.is_content()
+            || receipt.verdict_causes != 0
+            || !computed.reuse.is_content()
+        {
+            validity = ReuseValidity::NotReusable(NotReusableCause::ExecutionDependent);
         } else if invalid_child {
             validity = ReuseValidity::NotReusable(NotReusableCause::InvalidDependencyEvidence);
         } else if frame.child_unavailable {
@@ -1387,8 +1594,13 @@ where
                 NotReusableCause::UnattributedRead => receipt.unattributed > 0,
                 NotReusableCause::Cancelled
                 | NotReusableCause::LimitReached
-                | NotReusableCause::ExecutionDependent => {
+                | NotReusableCause::ExecutionDependent
+                | NotReusableCause::RefusedRead => {
                     receipt.execution_dependences.contains(&cause)
+                        || (cause == NotReusableCause::ExecutionDependent
+                            && (!receipt.explicit_verdict.is_content()
+                                || receipt.verdict_causes != 0
+                                || !computed.reuse.is_content()))
                 }
                 _ => receipt.reuse_refusals.contains(&cause),
             };
@@ -1692,6 +1904,7 @@ mod derivation_properties {
                     stable_reasons: Vec::new(),
                     unstable_reasons: None,
                     explicit_verdict: ReuseVerdict::Content,
+                    verdict_causes: 0,
                 }
             }
             fn verify(
@@ -1717,6 +1930,7 @@ mod derivation_properties {
             fn report_unattributed(&self) {}
             fn report_execution_dependence(&self, _: NotReusableCause) {}
             fn report_verdict(&self, _: ReuseVerdict) {}
+            fn forward_verdict(&self, _: ReuseVerdict) {}
             fn report_reuse_refusal(&self, _: NotReusableCause) {}
             fn report_persistence_refusals(&self, _: usize) {}
             fn replay_reasons(&self, _: &[String]) {}
@@ -2124,17 +2338,6 @@ mod derivation_properties {
             value
         }
     }
-    // Even authorities may retain, so tests can use two distinct ones that both do.
-    impl DerivationAuthority for u64 {
-        fn retention_refusal(&self) -> Option<NotReusableCause> {
-            (!self.is_multiple_of(2)).then_some(NotReusableCause::OverlayAuthority)
-        }
-    }
-    impl DerivationRevision for u64 {
-        fn is_established(&self) -> bool {
-            *self != u64::MAX
-        }
-    }
     struct ToyCapture;
     impl CaptureHook<u64, u64> for ToyCapture {
         fn capture(&self, revision: &u64, _: &u64, work: &mut dyn FnMut()) -> CaptureReceipt {
@@ -2171,6 +2374,7 @@ mod derivation_properties {
                 stable_reasons,
                 unstable_reasons: None,
                 explicit_verdict: ReuseVerdict::Content,
+                verdict_causes: 0,
             }
         }
         fn verify(&self, revision: &u64, authority: &u64, work: &mut dyn FnMut() -> bool) -> bool {
@@ -2203,6 +2407,7 @@ mod derivation_properties {
             });
         }
         fn report_verdict(&self, _: ReuseVerdict) {}
+        fn forward_verdict(&self, _: ReuseVerdict) {}
         fn report_reuse_refusal(&self, cause: NotReusableCause) {
             STACK.with(|s| {
                 if let Some(top) = s.borrow_mut().last_mut() {
@@ -2794,6 +2999,152 @@ mod derivation_properties {
         };
         value.0
     }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17909: verdict-only derivations were retained and lost their stop on a later hit"
+    )]
+    fn verdict_only_derivations_are_not_retained() {
+        struct VerdictCapture {
+            receipt_verdict: ReuseVerdict,
+            receipt_causes: u8,
+            forwarded: Mutex<Vec<ReuseVerdict>>,
+        }
+        impl CaptureHook<u64, u64> for VerdictCapture {
+            fn capture(
+                &self,
+                revision: &u64,
+                authority: &u64,
+                work: &mut dyn FnMut(),
+            ) -> CaptureReceipt {
+                let mut receipt = ToyCapture.capture(revision, authority, work);
+                receipt.explicit_verdict = self.receipt_verdict;
+                receipt.verdict_causes = self.receipt_causes;
+                receipt
+            }
+            fn verify(
+                &self,
+                revision: &u64,
+                authority: &u64,
+                work: &mut dyn FnMut() -> bool,
+            ) -> bool {
+                ToyCapture.verify(revision, authority, work)
+            }
+            fn verify_base_input(
+                &self,
+                revision: &u64,
+                authority: &u64,
+                work: &mut dyn FnMut() -> bool,
+            ) -> bool {
+                ToyCapture.verify_base_input(revision, authority, work)
+            }
+            fn report_unattributed(&self) {
+                ToyCapture.report_unattributed();
+            }
+            fn report_execution_dependence(&self, cause: NotReusableCause) {
+                ToyCapture.report_execution_dependence(cause);
+            }
+            fn report_verdict(&self, verdict: ReuseVerdict) {
+                self.forwarded.lock().unwrap().push(verdict);
+            }
+            fn forward_verdict(&self, verdict: ReuseVerdict) {
+                self.forwarded.lock().unwrap().push(verdict);
+            }
+            fn report_reuse_refusal(&self, cause: NotReusableCause) {
+                ToyCapture.report_reuse_refusal(cause);
+            }
+            fn report_persistence_refusals(&self, count: usize) {
+                ToyCapture.report_persistence_refusals(count);
+            }
+            fn replay_reasons(&self, reasons: &[String]) {
+                ToyCapture.replay_reasons(reasons);
+            }
+            fn record(&self, read: ReadKey) {
+                ToyCapture.record(read);
+            }
+        }
+        struct VerdictLeaf {
+            calls: Arc<AtomicUsize>,
+            reuse: ReuseVerdict,
+        }
+        impl DerivationKind for VerdictLeaf {
+            type Key = Key;
+            type Output = Value;
+            const ID: DerivationKindId = DerivationKindId("derivation:verdict_leaf:v1");
+            const STRATUM: u16 = 0;
+            const CHILDREN: &'static [(DerivationKindId, u16)] = &[];
+            fn question(key: &Key) -> DerivationQuestion {
+                question(key)
+            }
+            fn key_from_question(q: &DerivationQuestion) -> Option<Key> {
+                from_question(q)
+            }
+            fn compute<R, A>(&self, _: &mut DerivationFrame<'_, R, A>, _: &Key) -> Computed<Value>
+            where
+                R: DerivationRevision,
+                A: DerivationAuthority,
+            {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Computed::Available {
+                    value: Value(7),
+                    complete: true,
+                    validity: ReuseValidity::Reusable,
+                    reuse: self.reuse,
+                }
+            }
+            fn output_projection(value: &Value, hash: &mut CanonicalHasher) {
+                hash.value(&[value.0]);
+            }
+        }
+        let stop = ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap);
+        for (receipt_verdict, receipt_causes, computed_reuse) in [
+            (stop, 0, ReuseVerdict::Content),
+            (
+                ReuseVerdict::Content,
+                stop.cause_bit(),
+                ReuseVerdict::Content,
+            ),
+            (ReuseVerdict::Content, 0, stop),
+        ] {
+            let capture = Arc::new(VerdictCapture {
+                receipt_verdict,
+                receipt_causes,
+                forwarded: Mutex::new(Vec::new()),
+            });
+            let calls = Arc::new(AtomicUsize::new(0));
+            let engine = DerivationEngine::new(
+                &RetentionBudget::for_test_capacity(1_000_000),
+                capture.clone(),
+                ToyState::new(),
+            );
+            engine.register(VerdictLeaf {
+                calls: calls.clone(),
+                reuse: computed_reuse,
+            });
+            for attempt in 1..=2 {
+                let Demanded::Available {
+                    value, validity, ..
+                } = engine.demand::<VerdictLeaf>(&Key(0), 0, 0)
+                else {
+                    panic!("unavailable")
+                };
+                assert!(matches!(value, Handle::RequestOwned(_)));
+                assert_eq!(
+                    validity,
+                    ReuseValidity::NotReusable(NotReusableCause::ExecutionDependent)
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), attempt);
+                let mut forwarded = capture.forwarded.lock().unwrap();
+                assert!(!forwarded.is_empty());
+                assert!(
+                    forwarded.iter().all(|verdict| *verdict == stop),
+                    "{forwarded:?}"
+                );
+                forwarded.clear();
+            }
+            assert_eq!(engine.counters(VerdictLeaf::ID).current_hits, 0);
+        }
+    }
+
     #[test]
     fn a_parent_of_an_unpersistable_child_carries_a_persistence_refusal() {
         // The toy kinds are outside the persisted codec, so the parent's
@@ -4083,6 +4434,335 @@ mod derivation_properties {
         } else {
             engine.register(BadLeaf);
             let _ = engine.demand::<BadLeaf>(&Key(0), 0, 0);
+        }
+    }
+
+    #[test]
+    fn verify_erased_with_recompute_detects_child_models_change_under_unchanged_revision() {
+        use crate::analyzer::semantic::ids::StableDigest;
+        use std::sync::atomic::AtomicU8;
+
+        // #13102 red-first regression shape: a parent derivation depends on a
+        // child derivation whose input is `ReadKey::Models`, and the model set
+        // changes while the reader revision stays unchanged (`rev = 0`).
+        struct ModelsState {
+            live_model: AtomicU8,
+        }
+        impl ModelsState {
+            fn digest(&self) -> StableDigest {
+                StableDigest::sha256([self.live_model.load(Ordering::SeqCst)])
+            }
+        }
+        struct ModelsBase(Arc<ModelsState>);
+        impl BaseInputs<u64, u64> for ModelsBase {
+            fn unchanged(&self, read: &ReadKey, _: &u64, _: &u64, _: &u64) -> bool {
+                match read {
+                    ReadKey::Models(recorded) => *recorded == self.0.digest(),
+                    _ => false,
+                }
+            }
+        }
+        struct ModelsChild(Arc<ModelsState>);
+        impl DerivationKind for ModelsChild {
+            type Key = Key;
+            type Output = Value;
+            const ID: DerivationKindId = DerivationKindId("derivation:test_13102_models_child:v1");
+            const STRATUM: u16 = 0;
+            const CHILDREN: &'static [(DerivationKindId, u16)] = &[];
+            const VERIFY: Verification = Verification::BaseInputs;
+            fn question(key: &Key) -> DerivationQuestion {
+                question(key)
+            }
+            fn key_from_question(q: &DerivationQuestion) -> Option<Key> {
+                from_question(q)
+            }
+            fn compute<R: DerivationRevision, A: DerivationAuthority>(
+                &self,
+                _: &mut DerivationFrame<'_, R, A>,
+                _: &Key,
+            ) -> Computed<Value> {
+                let d = self.0.digest();
+                let v = self.0.live_model.load(Ordering::SeqCst);
+                STACK.with(|s| {
+                    s.borrow_mut()
+                        .last_mut()
+                        .unwrap()
+                        .1
+                        .push(ReadKey::Models(d));
+                });
+                Computed::Available {
+                    value: Value(v),
+                    complete: true,
+                    validity: ReuseValidity::Reusable,
+                    reuse: ReuseVerdict::Content,
+                }
+            }
+            fn output_projection(value: &Value, hash: &mut CanonicalHasher) {
+                hash.value(&[value.0]);
+            }
+        }
+        struct RecomputeModelsChild(Arc<ModelsState>);
+        impl DerivationKind for RecomputeModelsChild {
+            type Key = Key;
+            type Output = Value;
+            const ID: DerivationKindId =
+                DerivationKindId("derivation:test_13102_recompute_models_child:v1");
+            const STRATUM: u16 = 0;
+            const CHILDREN: &'static [(DerivationKindId, u16)] = &[];
+            const VERIFY: Verification = Verification::Recompute;
+            fn question(key: &Key) -> DerivationQuestion {
+                question(key)
+            }
+            fn key_from_question(q: &DerivationQuestion) -> Option<Key> {
+                from_question(q)
+            }
+            fn compute<R: DerivationRevision, A: DerivationAuthority>(
+                &self,
+                _: &mut DerivationFrame<'_, R, A>,
+                _: &Key,
+            ) -> Computed<Value> {
+                let d = self.0.digest();
+                let v = self.0.live_model.load(Ordering::SeqCst);
+                STACK.with(|s| {
+                    s.borrow_mut()
+                        .last_mut()
+                        .unwrap()
+                        .1
+                        .push(ReadKey::Models(d));
+                });
+                Computed::Available {
+                    value: Value(v),
+                    complete: true,
+                    validity: ReuseValidity::Reusable,
+                    reuse: ReuseVerdict::Content,
+                }
+            }
+            fn output_projection(value: &Value, hash: &mut CanonicalHasher) {
+                hash.value(&[value.0]);
+            }
+        }
+        struct ModelsParent;
+        impl DerivationKind for ModelsParent {
+            type Key = Key;
+            type Output = Value;
+            const ID: DerivationKindId = DerivationKindId("derivation:test_13102_models_parent:v1");
+            const STRATUM: u16 = 1;
+            const CHILDREN: &'static [(DerivationKindId, u16)] = &[
+                (ModelsChild::ID, ModelsChild::STRATUM),
+                (RecomputeModelsChild::ID, RecomputeModelsChild::STRATUM),
+            ];
+            fn question(key: &Key) -> DerivationQuestion {
+                question(key)
+            }
+            fn key_from_question(q: &DerivationQuestion) -> Option<Key> {
+                from_question(q)
+            }
+            fn compute<R: DerivationRevision, A: DerivationAuthority>(
+                &self,
+                frame: &mut DerivationFrame<'_, R, A>,
+                key: &Key,
+            ) -> Computed<Value> {
+                let v = if key.0 == 0 {
+                    match frame.demand::<ModelsChild>(key) {
+                        Demanded::Available { value, .. } => value.0,
+                        _ => return Computed::Unavailable(UnavailableCause::ChildUnavailable),
+                    }
+                } else {
+                    match frame.demand::<RecomputeModelsChild>(key) {
+                        Demanded::Available { value, .. } => value.0,
+                        _ => return Computed::Unavailable(UnavailableCause::ChildUnavailable),
+                    }
+                };
+                Computed::Available {
+                    value: Value(v.wrapping_add(10)),
+                    complete: true,
+                    validity: ReuseValidity::Reusable,
+                    reuse: ReuseVerdict::Content,
+                }
+            }
+            fn output_projection(value: &Value, hash: &mut CanonicalHasher) {
+                hash.value(&[value.0]);
+            }
+        }
+
+        let models = Arc::new(ModelsState {
+            live_model: AtomicU8::new(1),
+        });
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let engine = DerivationEngine::new(
+            &budget,
+            Arc::new(ToyCapture),
+            Arc::new(ModelsBase(Arc::clone(&models))),
+        );
+        engine.register(ModelsChild(Arc::clone(&models)));
+        engine.register(RecomputeModelsChild(Arc::clone(&models)));
+        engine.register(ModelsParent);
+
+        for key in [Key(0), Key(1)] {
+            models.live_model.store(1, Ordering::SeqCst);
+            let Demanded::Available {
+                value, identity, ..
+            } = engine.demand::<ModelsParent>(&key, 0, 0)
+            else {
+                panic!("initial parent demand must succeed");
+            };
+            assert_eq!(value.0, 11);
+
+            let q = ModelsParent::question(&key);
+            assert_eq!(
+                engine.verify_erased_with_recompute(ModelsParent::ID, &q, 0, 0),
+                Some(identity),
+                "unchanged model set under unchanged revision verifies true"
+            );
+
+            // Change model set while keeping the exact same ReaderBinding revision (0).
+            models.live_model.store(2, Ordering::SeqCst);
+            assert_eq!(
+                engine.verify_erased_with_recompute(ModelsParent::ID, &q, 0, 0),
+                None,
+                "parent derivation with child ModelsRead must NOT verify true after model swap under unchanged revision (key={})",
+                key.0
+            );
+        }
+    }
+
+    #[test]
+    fn verifiable_not_retained_recompute_rejects_unexplained_refusals_and_non_content_verdicts() {
+        use std::sync::atomic::AtomicU8;
+
+        // Mode 0: clean InvalidDependencyEvidence -> verifiable
+        // Mode 1: unexplained reuse refusal during compute -> rejected
+        // Mode 2: non-content ReuseVerdict -> rejected
+        // Mode 3: non-reusable child -> rejected
+        struct ModeState(AtomicU8);
+
+        struct NonReusableChild(Arc<ModeState>);
+        impl DerivationKind for NonReusableChild {
+            type Key = Key;
+            type Output = Value;
+            const ID: DerivationKindId = DerivationKindId("derivation:test_verifiable_nr_child:v1");
+            const STRATUM: u16 = 0;
+            const CHILDREN: &'static [(DerivationKindId, u16)] = &[];
+            const VERIFY: Verification = Verification::Recompute;
+            fn question(key: &Key) -> DerivationQuestion {
+                question(key)
+            }
+            fn key_from_question(q: &DerivationQuestion) -> Option<Key> {
+                from_question(q)
+            }
+            fn compute<R: DerivationRevision, A: DerivationAuthority>(
+                &self,
+                _: &mut DerivationFrame<'_, R, A>,
+                _: &Key,
+            ) -> Computed<Value> {
+                let validity = if self.0.0.load(Ordering::SeqCst) == 3 {
+                    ReuseValidity::NotReusable(NotReusableCause::UnprovedStage)
+                } else {
+                    ReuseValidity::Reusable
+                };
+                Computed::Available {
+                    value: Value(7),
+                    complete: true,
+                    validity,
+                    reuse: ReuseVerdict::Content,
+                }
+            }
+            fn output_projection(value: &Value, hash: &mut CanonicalHasher) {
+                hash.value(&[value.0]);
+            }
+        }
+
+        struct VerifiableNotRetainedKind(Arc<ModeState>);
+        impl DerivationKind for VerifiableNotRetainedKind {
+            type Key = Key;
+            type Output = Value;
+            const ID: DerivationKindId = DerivationKindId("derivation:test_verifiable_nr_top:v1");
+            const STRATUM: u16 = 1;
+            const CHILDREN: &'static [(DerivationKindId, u16)] =
+                &[(NonReusableChild::ID, NonReusableChild::STRATUM)];
+            const VERIFIABLE_NOT_RETAINED: bool = true;
+            fn question(key: &Key) -> DerivationQuestion {
+                question(key)
+            }
+            fn key_from_question(q: &DerivationQuestion) -> Option<Key> {
+                from_question(q)
+            }
+            fn compute<R: DerivationRevision, A: DerivationAuthority>(
+                &self,
+                frame: &mut DerivationFrame<'_, R, A>,
+                key: &Key,
+            ) -> Computed<Value> {
+                let mode = self.0.0.load(Ordering::SeqCst);
+                let _ = frame.demand::<NonReusableChild>(key);
+                if mode == 1 {
+                    STACK.with(|s| {
+                        s.borrow_mut()
+                            .last_mut()
+                            .unwrap()
+                            .3
+                            .push(NotReusableCause::UnprovedStage);
+                    });
+                }
+                let reuse = if mode == 2 {
+                    ReuseVerdict::ExecutionDependent(ExecutionCause::Other)
+                } else {
+                    ReuseVerdict::Content
+                };
+                Computed::Available {
+                    value: Value(42),
+                    complete: true,
+                    validity: ReuseValidity::NotReusable(
+                        NotReusableCause::InvalidDependencyEvidence,
+                    ),
+                    reuse,
+                }
+            }
+            fn output_projection(value: &Value, hash: &mut CanonicalHasher) {
+                hash.value(&[value.0]);
+            }
+        }
+
+        struct NoopBase;
+        impl BaseInputs<u64, u64> for NoopBase {
+            fn unchanged(&self, _: &ReadKey, _: &u64, _: &u64, _: &u64) -> bool {
+                true
+            }
+        }
+
+        let mode = Arc::new(ModeState(AtomicU8::new(0)));
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let engine = DerivationEngine::new(&budget, Arc::new(ToyCapture), Arc::new(NoopBase));
+        engine.register(NonReusableChild(Arc::clone(&mode)));
+        engine.register(VerifiableNotRetainedKind(Arc::clone(&mode)));
+
+        let key = Key(0);
+        let q = VerifiableNotRetainedKind::question(&key);
+        let Demanded::Available { identity, .. } =
+            engine.demand::<VerifiableNotRetainedKind>(&key, 0, 0)
+        else {
+            panic!("clean demand must succeed");
+        };
+
+        // Mode 0: clean named not-retained refusal verifies.
+        assert_eq!(
+            engine.verify_erased_with_recompute(VerifiableNotRetainedKind::ID, &q, 0, 0),
+            Some(identity)
+        );
+        // Modes 1-3 produce the exact same output Value(42) but carry an
+        // unexplained refusal, non-content verdict, or non-reusable child:
+        // all three must fail closed (return None).
+        for bad_mode in [1u8, 2, 3] {
+            mode.0.store(bad_mode, Ordering::SeqCst);
+            assert_eq!(
+                engine.verify_erased_with_recompute(
+                    VerifiableNotRetainedKind::ID,
+                    &q,
+                    u64::from(bad_mode),
+                    0,
+                ),
+                None,
+                "mode {bad_mode} must fail closed even when output identity matches"
+            );
         }
     }
     proptest! {

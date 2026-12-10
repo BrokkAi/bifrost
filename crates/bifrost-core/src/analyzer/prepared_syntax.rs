@@ -16,8 +16,7 @@ use std::sync::{Arc, OnceLock};
 use tree_sitter::{Node, Tree};
 
 use crate::analyzer::model::{CodeUnit, ImportInfo, LanguageDialect, Range};
-use crate::analyzer::project::OverlayRevision;
-use crate::retention_budget::{AllocationCharge, LazyRetentionCharge, SelfCharged};
+use crate::retention_budget::{Accounted, AllocationCharge, LazyRetentionCharge, SelfCharged};
 
 /// Source-local preprocessing evidence produced once before parsing. It travels
 /// with that tree through the existing bounded syntax cache; it is not a second
@@ -29,6 +28,14 @@ pub trait SourcePreprocessor: std::fmt::Debug + Send + Sync {
         &self,
         source: &str,
     ) -> crate::analyzer::structural::conditional_regions::ConditionalRegions;
+    fn try_conditional_regions(
+        &self,
+        source: &str,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<
+        crate::analyzer::structural::conditional_regions::ConditionalRegions,
+        crate::execution_memory_budget::MemoryBudgetExceeded,
+    >;
     fn estimated_retained_bytes(&self) -> usize;
     fn as_any(&self) -> &dyn std::any::Any;
 }
@@ -90,12 +97,67 @@ impl PreparedSyntaxSource {
 }
 
 /// How the exact source snapshot selected for a prepared syntax tree entered
-/// the analyzer. The content digest remains authoritative; this marker keeps
-/// disk and unsaved-overlay revisions distinct even when their bytes match.
+/// the analyzer. Every prepared tree is read from disk or a committed tree
+/// snapshot (#16342 M2); the content digest remains authoritative.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreparedSourceOrigin {
     Disk,
-    Overlay,
+}
+
+/// One statement whose source text occurs more than once in its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatementOccurrence {
+    start_byte: u32,
+    end_byte: u32,
+    /// Statements of the file with identical text that start earlier.
+    occurrence: u32,
+}
+
+/// For each statement of a file whose source text occurs at least twice, the
+/// number of earlier statements with identical text. A statement with unique
+/// text has occurrence 0 and no entry. Entries are sorted by start, then end,
+/// byte; statements with one span have consecutive entries.
+#[derive(Debug)]
+pub struct StatementOccurrences(Box<[StatementOccurrence]>);
+
+impl StatementOccurrences {
+    /// `statements` are `(start_byte, end_byte, occurrence)`, sorted by span.
+    pub fn new(statements: impl IntoIterator<Item = (usize, usize, u32)>) -> Self {
+        let narrow =
+            |offset: usize| u32::try_from(offset).expect("a prepared source is under 4 GiB");
+        Self(
+            statements
+                .into_iter()
+                .map(|(start_byte, end_byte, occurrence)| StatementOccurrence {
+                    start_byte: narrow(start_byte),
+                    end_byte: narrow(end_byte),
+                    occurrence,
+                })
+                .collect(),
+        )
+    }
+
+    /// The occurrence of the statement spanning `start_byte..end_byte` that is
+    /// the `same_span_before`-th of its span in walk order.
+    pub fn occurrence(&self, start_byte: usize, end_byte: usize, same_span_before: usize) -> u32 {
+        let (Ok(start_byte), Ok(end_byte)) = (u32::try_from(start_byte), u32::try_from(end_byte))
+        else {
+            return 0;
+        };
+        let first = self
+            .0
+            .partition_point(|entry| (entry.start_byte, entry.end_byte) < (start_byte, end_byte));
+        self.0
+            .get(first + same_span_before)
+            .filter(|entry| (entry.start_byte, entry.end_byte) == (start_byte, end_byte))
+            .map_or(0, |entry| entry.occurrence)
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for StatementOccurrences {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + std::mem::size_of_val(&*self.0)
+    }
 }
 
 /// Immutable syntax prepared from one exact source snapshot. Keeping the
@@ -106,6 +168,7 @@ pub struct PreparedSyntaxTree {
     source: PreparedSyntaxSource,
     source_sha256: OnceLock<[u8; 32]>,
     source_oid: OnceLock<git2::Oid>,
+    statement_occurrences: OnceLock<Accounted<StatementOccurrences>>,
     parse_variant: crate::gitblob::ParseVariant,
     #[cfg(debug_assertions)]
     source_key: (usize, usize),
@@ -114,7 +177,6 @@ pub struct PreparedSyntaxTree {
     line_starts: Vec<usize>,
     dialect: LanguageDialect,
     origin: PreparedSourceOrigin,
-    overlay_revision: Option<OverlayRevision>,
     // Drop after the tree and source backing.
     retention_charge: LazyRetentionCharge,
 }
@@ -129,7 +191,6 @@ impl PreparedSyntaxTree {
         line_starts: Vec<usize>,
         dialect: LanguageDialect,
         origin: PreparedSourceOrigin,
-        overlay_revision: Option<OverlayRevision>,
     ) -> Self {
         #[cfg(debug_assertions)]
         let source_key = {
@@ -140,6 +201,7 @@ impl PreparedSyntaxTree {
             source,
             source_sha256: OnceLock::new(),
             source_oid: OnceLock::new(),
+            statement_occurrences: OnceLock::new(),
             parse_variant: crate::gitblob::ParseVariant::Empty,
             #[cfg(debug_assertions)]
             source_key,
@@ -148,7 +210,6 @@ impl PreparedSyntaxTree {
             line_starts,
             dialect,
             origin,
-            overlay_revision,
             retention_charge: LazyRetentionCharge::default(),
         }
     }
@@ -200,13 +261,41 @@ impl PreparedSyntaxTree {
             .get_or_init(|| crate::analyzer::canonical_hash::sha256_bytes(self.source().as_bytes()))
     }
 
-    /// Content identity of the exact prepared bytes, computed once per backing.
+    /// Bind the original raw-bytes blob identity before lossy source decoding,
+    /// matching `ProjectSourceSnapshot::oid`.
+    pub fn with_source_oid(mut self, oid: git2::Oid) -> Self {
+        self.source_oid = OnceLock::from(oid);
+        self
+    }
+
+    /// Original raw blob identity when bound, otherwise the prepared UTF-8 source hash.
     pub fn source_oid(&self) -> git2::Oid {
         self.assert_source_backing();
         *self.source_oid.get_or_init(|| {
             git2::Oid::hash_object(git2::ObjectType::Blob, self.source().as_bytes())
                 .expect("hashing an in-memory source blob")
         })
+    }
+
+    /// Statement occurrences of this file, built once per prepared snapshot
+    /// by `build` (the grammar's statement roles live in the analysis crate)
+    /// and kept until the tree drops. `build` returns `None` when it is
+    /// cancelled; nothing is cached then. The table is charged to the
+    /// retention budget by `build` (`Accounted::charged_required`): the tree's
+    /// own charge is a fixed multiple of the source size, calibrated on trees
+    /// alone, so the table is accounted separately.
+    pub fn statement_occurrences(
+        &self,
+        build: impl FnOnce() -> Option<Accounted<StatementOccurrences>>,
+    ) -> Option<&StatementOccurrences> {
+        self.assert_source_backing();
+        if self.statement_occurrences.get().is_none() {
+            let built = build()?;
+            // A concurrent builder that won the race produced the same table;
+            // dropping ours releases its charge.
+            drop(self.statement_occurrences.set(built));
+        }
+        self.statement_occurrences.get().map(|table| &**table)
     }
 
     fn assert_source_backing(&self) {
@@ -268,14 +357,89 @@ impl PreparedSyntaxTree {
     pub const fn origin(&self) -> PreparedSourceOrigin {
         self.origin
     }
-
-    pub const fn overlay_revision(&self) -> Option<OverlayRevision> {
-        self.overlay_revision
-    }
 }
 
 impl SelfCharged for PreparedSyntaxTree {
     fn allocation_charge(&self) -> &AllocationCharge {
         self.retention_charge.allocation_charge()
+    }
+}
+// The #15255 glibc smaps measurements found Rust TSTrees used 29-37x
+// their source size. This is an estimate, not a native allocation bound.
+#[doc(hidden)]
+pub const PREPARED_SYNTAX_BYTES_PER_SOURCE_BYTE: usize = 36;
+#[doc(hidden)]
+pub const PREPARED_SYNTAX_STORE_ENTRY_OVERHEAD_BYTES: usize = 512;
+
+/// Estimate the retained source and native tree footprint for one backing.
+#[doc(hidden)]
+pub fn prepared_syntax_retained_bytes(source_bytes: usize) -> usize {
+    source_bytes
+        .saturating_mul(PREPARED_SYNTAX_BYTES_PER_SOURCE_BYTE)
+        .saturating_add(PREPARED_SYNTAX_STORE_ENTRY_OVERHEAD_BYTES)
+}
+
+#[cfg(test)]
+mod raw_blob_tests {
+    use super::*;
+    #[test]
+    fn usage_handle_borrows_prepared_syntax_and_retains_one_charge() {
+        use crate::analyzer::usages::parsed_tree::ParsedTreeHandle;
+        use crate::retention_budget::{AllocationCharge, RetentionBudget};
+
+        let source: Arc<str> = Arc::from("fn main() {}\n");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source.as_ref(), None).unwrap();
+        let syntax = Arc::new(PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(source),
+            tree,
+            vec![0, 13],
+            LanguageDialect::Standard(crate::analyzer::model::Language::Rust),
+            PreparedSourceOrigin::Disk,
+        ));
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        assert!(
+            syntax.ensure_retention_charge(budget.owner_id(), || AllocationCharge::acquire(
+                &budget, 100
+            ))
+        );
+        let charged = budget.accounted_bytes();
+        assert!(charged >= 100);
+        let handle: Arc<dyn ParsedTreeHandle> = syntax.clone();
+        assert_eq!(handle.source().as_ptr(), syntax.source().as_ptr());
+        assert_eq!(handle.line_starts().as_ptr(), syntax.line_starts().as_ptr());
+        assert!(std::ptr::eq(handle.tree(), syntax.tree()));
+        assert_eq!(budget.accounted_bytes(), charged);
+        drop(syntax);
+        assert_eq!(budget.accounted_bytes(), charged);
+        drop(handle);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18492: lossy source decoding changed the resolution blob identity"
+    )]
+    fn bound_source_oid_preserves_raw_bytes() {
+        let raw = b"// legacy \x97\nfn main() {}";
+        let source = String::from_utf8_lossy(raw).into_owned();
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, raw).expect("raw blob hash");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("Rust grammar");
+        let tree = parser.parse(&source, None).expect("parse source");
+        let syntax = PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::from(source.as_str())),
+            tree,
+            vec![0],
+            LanguageDialect::Standard(crate::analyzer::model::Language::Rust),
+            PreparedSourceOrigin::Disk,
+        );
+        assert_ne!(syntax.source_oid(), oid);
+        assert_eq!(syntax.with_source_oid(oid).source_oid(), oid);
     }
 }

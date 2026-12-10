@@ -1,5 +1,11 @@
 //! External callable evidence from native scope authority and activated models.
 
+use crate::analyzer::usages::get_definition::rust::{RustExactProof, RustExternalBasis};
+use brokk_bifrost_analysis::analyzer::operation::RustSelectedOperation;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustAbsoluteRoot;
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
 use std::sync::Arc;
@@ -39,8 +45,6 @@ use brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallP
 use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::UnindexedClaimKind;
-
-use brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET;
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
@@ -105,6 +109,60 @@ pub(crate) fn call_path_for_site<'tree>(
     }
 }
 
+pub(crate) fn relative_extern_root_survives_globs_with(
+    analyzer: &dyn IAnalyzer,
+    tree: &Tree,
+    source: &str,
+    head_node: Node<'_>,
+    root_name: &str,
+    glob_is_absent: impl FnMut(&ImportInfo) -> bool,
+) -> bool {
+    if rust_path_is_leading_absolute(head_node) {
+        return true;
+    }
+    let Some(rust) = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+        crate::analyzer::rust::RustAnalyzer,
+    >(analyzer) else {
+        return false;
+    };
+    brokk_bifrost_rust::lexical_scope::relative_extern_root_survives_globs_with(
+        rust.inner.adapter().lexical_caches(),
+        tree.root_node(),
+        source,
+        head_node.start_byte(),
+        root_name,
+        glob_is_absent,
+    )
+}
+
+pub(crate) fn selected_relative_extern_root_survives_globs(
+    analyzer: &dyn IAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    file: &ProjectFile,
+    tree: &Tree,
+    source: &str,
+    head_node: Node<'_>,
+    root_name: &str,
+) -> bool {
+    relative_extern_root_survives_globs_with(
+        analyzer,
+        tree,
+        source,
+        head_node,
+        root_name,
+        |import| {
+            crate::analyzer::rust::std_types::selected_glob_name_absent(
+                analyzer,
+                operation,
+                file,
+                import,
+                brokk_bifrost_rust::graph_support::RustGlobNamespace::Type,
+                root_name,
+            )
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn native_external_root(
     analyzer: &dyn IAnalyzer,
@@ -116,7 +174,7 @@ fn native_external_root(
     cancellation: Option<&CancellationToken>,
     imports: Option<&[ImportInfo]>,
     operation_factory: &native_points::RustDefinitionOperationFactory<'_>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> bool {
     if rust_path_is_leading_absolute(root) {
         // The root of a written `use ::std::str` path is the scoped identifier
@@ -136,6 +194,9 @@ fn native_external_root(
             Some(RustAbsoluteRoot::Unavailable { .. }) | None => return false,
         }
     }
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return false;
+    }
     let selected_imports;
     let imports = if let Some(imports) = imports {
         imports
@@ -152,14 +213,23 @@ fn native_external_root(
         selected_imports = imports;
         &selected_imports
     };
-    native_external_root_with_resolver(
+    let root_name = rust_node_text(root, source);
+    if !native_external_root_precheck(root_name, root.start_byte(), tree, imports) {
+        return false;
+    }
+    if !selected_relative_extern_root_survives_globs(
+        analyzer, operation, file, tree, source, root, root_name,
+    ) {
+        return false;
+    }
+    resolve_native_external_root_after_precheck(
         analyzer,
         file,
         source,
         tree,
         root,
+        root_name,
         cancellation,
-        imports,
         |query| operation_factory.resolve(operation, query),
     )
 }
@@ -252,6 +322,7 @@ pub(crate) fn native_external_root_with_resolver(
     root: Node<'_>,
     cancellation: Option<&CancellationToken>,
     imports: &[ImportInfo],
+    glob_is_absent: impl FnMut(&ImportInfo) -> bool,
     resolve: impl FnOnce(BoundedReceiverQuery<'_>) -> BoundedResolution<DefinitionLookupOutcome>,
 ) -> bool {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -261,6 +332,33 @@ pub(crate) fn native_external_root_with_resolver(
     if !native_external_root_precheck(name, root.start_byte(), tree, imports) {
         return false;
     }
+    if !relative_extern_root_survives_globs_with(analyzer, tree, source, root, name, glob_is_absent)
+    {
+        return false;
+    }
+    resolve_native_external_root_after_precheck(
+        analyzer,
+        file,
+        source,
+        tree,
+        root,
+        name,
+        cancellation,
+        resolve,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_native_external_root_after_precheck(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    tree: &Tree,
+    root: Node<'_>,
+    name: &str,
+    cancellation: Option<&CancellationToken>,
+    resolve: impl FnOnce(BoundedReceiverQuery<'_>) -> BoundedResolution<DefinitionLookupOutcome>,
+) -> bool {
     let site = ResolvedReferenceSite {
         path: name.to_owned(),
         text: name.to_owned(),
@@ -279,7 +377,7 @@ pub(crate) fn native_external_root_with_resolver(
         source,
         tree: Some(tree),
         site: &site,
-        budget: INTERACTIVE_TYPE_LOOKUP_BUDGET,
+        budget: crate::analyzer::rust::std_types::native_proof_budget(),
         cancellation,
     };
     let resolution = resolve(query);
@@ -294,58 +392,790 @@ pub(crate) fn native_external_root_with_resolver(
 
 pub(super) fn selected_absolute_root(
     analyzer: &dyn IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
     name: &str,
     namespace: ResolutionNamespace,
     cancellation: Option<&CancellationToken>,
 ) -> Option<RustAbsoluteRoot> {
     selected_absolute_root_with_files(analyzer, operation, file, name, namespace, cancellation)
-        .map(|(answer, _)| answer)
+        .map(|(answer, _, _)| answer)
 }
 
-/// Standard ownership needs effective extern names as well as the terminal
-/// case. #14077 supplies that producer fact; #14438 owns its consumption and
-/// precision census. Until then this owner certifies no new standard roots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedStandardRootProof {
+    pub root: brokk_bifrost_rust::ownership::RustStandardRoot,
+    pub evidence: SelectedStandardRootEvidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedStandardRootEvidence {
+    ImplicitOrExisting,
+    AuthoredAlloc(Vec<brokk_bifrost_rust::ownership::RustStandardRootBinderEvidence>),
+}
+
+/// Standard roots certify the build configured by recorded inputs, with Cargo
+/// invoked at the workspace root or a member-package directory. Other working
+/// directories, ignored member configuration outside the selection, uncaptured
+/// environment overrides, and command-line `--config` or `-Z` are outside it.
+/// The isolated ownership lowering also requires a site-specific lexical
+/// proof; this root answer alone does not prove a written path. Legacy raw
+/// path projections remain outside this certificate (#14436).
 pub(crate) fn selected_standard_root(
     analyzer: &dyn IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
     name: &str,
     cancellation: Option<&CancellationToken>,
-) -> Option<brokk_bifrost_rust::ownership::RustStandardRoot> {
-    match selected_absolute_root(
+) -> Option<SelectedStandardRootProof> {
+    use super::configuration_kinds::{RustUnitConfiguration, RustUnitConfigurationKey};
+    use brokk_bifrost_semantic::analyzer::semantic::derivation::{Demanded, UnavailableCause};
+    let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+        super::RustAnalyzer,
+    >(analyzer)
+    .expect("Rust proof requires Rust analyzer");
+    let frame = match rust.retained_operation_read_frame(operation) {
+        Ok(frame) => frame,
+        Err(error) => {
+            rust.inner.record_store_error(error);
+            super::std_types::unavailable_proof_input(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootConfigurationFrameUnavailable,
+            );
+            return None;
+        }
+    };
+    let (answer, roots, routes_complete) = selected_absolute_root_with_files(
         analyzer,
         operation,
         file,
         name,
         ResolutionNamespace::Type,
         cancellation,
+    )?;
+    let canonical = match &answer {
+        RustAbsoluteRoot::Standard(path) if path.len() == 1 => path[0].as_str(),
+        _ => {
+            let label = if name == "alloc" {
+                "standard_root_alloc_binder_unproven"
+            } else {
+                "standard_root_extern_names_unproven"
+            };
+            let detail = if name == "alloc" {
+                format!("standard root {name} has no proven standard terminal: {answer:?}")
+            } else {
+                format!("standard root {name} has no proven standard terminal")
+            };
+            super::std_types::incomplete_proof_with_gap(label, Some(detail.into_boxed_str()));
+            if name == "alloc" {
+                super::std_types::incomplete_proof_with_gap(
+                    "standard_root_extern_names_unproven",
+                    Some(
+                        format!("standard root {name} has no proven standard terminal")
+                            .into_boxed_str(),
+                    ),
+                );
+            }
+            return None;
+        }
+    };
+    if canonical != name {
+        super::std_types::incomplete_proof_with_gap(
+            "standard_root_extern_names_unproven",
+            Some(format!("standard root {name} resolves to {canonical:?}").into_boxed_str()),
+        );
+        return None;
+    }
+    let cancellation = cancellation.cloned().unwrap_or_default();
+    if cancellation.is_cancelled() {
+        super::std_types::operational_proof_stop(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                "standard root configuration cancelled",
+            ),
+        );
+        return None;
+    }
+    let host = rust
+        .inner
+        .derivations()
+        .expect("Rust analyzer owns derivations");
+    let answer = match host.demand_in_operation::<super::route_kinds::RustFileCompilationTargets>(
+        analyzer,
+        operation,
+        &file.rel_path().to_string_lossy().into_owned(),
     ) {
-        Some(RustAbsoluteRoot::Standard(_)) => {
-            crate::analyzer::rust::std_types::unavailable_proof_input(
-                "standard root effective extern names incomplete (#14077, #14438)",
+        Demanded::Available { value, .. } => value,
+        Demanded::Unavailable(cause) => {
+            if cause == UnavailableCause::Cancelled {
+                super::std_types::operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "standard root configuration cancelled",
+                    ),
+                );
+            } else {
+                super::std_types::unavailable_proof_input(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootConfigurationTargetsUnavailable,
+                );
+            }
+            return None;
+        }
+    };
+    let targets = &answer.targets;
+    let all_units_have_configuration = targets.membership_complete;
+    if !all_units_have_configuration {
+        super::std_types::unavailable_proof_input(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootUnitLacksConfigurationAuthority,
+        );
+    }
+    let mut proven = routes_complete
+        && all_units_have_configuration
+        && !roots.is_empty()
+        && !targets.targets.is_empty();
+    if roots.is_empty() {
+        super::std_types::unavailable_proof_input(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::DetachedStandardRootHasNoCompilationAuthority,
+        );
+    } else if targets.targets.is_empty() {
+        super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootConfigurationTargetsEmpty);
+    }
+    let mut needs_explicit_core = false;
+    for target in &targets.targets {
+        let key = RustUnitConfigurationKey {
+            manifest_path: target.manifest_path.clone(),
+            target_kind: target.target_kind.clone(),
+            target_name: target.target_name.clone(),
+        };
+        let config = match host
+            .demand_in_operation::<RustUnitConfiguration>(analyzer, operation, &key)
+        {
+            Demanded::Available { value, .. } => value,
+            Demanded::Unavailable(cause) => {
+                proven = false;
+                needs_explicit_core |= canonical == "core";
+                if cause == UnavailableCause::Cancelled {
+                    super::std_types::operational_proof_stop(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                            "standard root configuration cancelled",
+                        ),
+                    );
+                } else {
+                    super::std_types::unavailable_proof_input(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootConfigurationUnavailable,
+                    );
+                }
+                continue;
+            }
+        };
+        needs_explicit_core |= canonical == "core"
+            && config.0.edition == brokk_bifrost_rust::selected_context::RustCargoEdition::Rust2015;
+        if let Some(failure) = &config.1 {
+            proven = false;
+            match failure.class {
+                super::configuration_kinds::ReachabilityFailureClass::Content => {
+                    super::std_types::incomplete_proof_with_gap(
+                        "standard_root_configuration_unmodeled",
+                        Some(
+                            format!("unit {key:?}: reaching roots: {}", failure.detail)
+                                .into_boxed_str(),
+                        ),
+                    );
+                }
+                super::configuration_kinds::ReachabilityFailureClass::Provider => {
+                    super::std_types::unavailable_proof_input(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootReachabilityUnavailable,
+                    );
+                }
+            }
+            if !failure.gaps.is_empty() {
+                super::std_types::incomplete_proof_with_gap(
+                    "standard_root_configuration_unmodeled",
+                    Some(format!("unit {key:?}: {:?}", failure.gaps).into_boxed_str()),
+                );
+            }
+        }
+        match &config.0.standard_root_config_gaps {
+            None => {
+                proven = false;
+                super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootAcquisitionUnavailable);
+            }
+            Some(gaps) if !gaps.is_empty() => {
+                use brokk_bifrost_rust::cargo_config::RustStandardRootConfigGap as Gap;
+                proven = false;
+                let mut other = false;
+                for gap in gaps {
+                    match gap {
+                        Gap::UnprovableTargetEdition(detail) => {
+                            super::std_types::incomplete_proof_with_gap(
+                                "rust_target_edition_not_provable",
+                                Some(format!("unit {key:?}: {detail}").into_boxed_str()),
+                            );
+                        }
+                        _ => other = true,
+                    }
+                }
+                if other {
+                    super::std_types::incomplete_proof_with_gap(
+                        "standard_root_configuration_unmodeled",
+                        Some(format!("unit {key:?}: {gaps:?}").into_boxed_str()),
+                    );
+                }
+            }
+            Some(_) => {}
+        }
+        if config.0.standard_root_rustflags_extern {
+            proven = false;
+            super::std_types::incomplete_proof_with_gap(
+                "standard_root_rustflags_extern",
+                Some(format!("unit {key:?}: rustflags --extern").into_boxed_str()),
+            );
+        }
+        if config.0.extern_names.iter().any(|extern_name| {
+            brokk_bifrost_rust::imports::rust_binding_name_matches(extern_name, canonical)
+        }) {
+            proven = false;
+            super::std_types::incomplete_proof_with_gap(
+                "standard_root_extern_names_unproven",
+                Some(
+                    format!("unit {key:?}: declared extern may shadow {canonical}")
+                        .into_boxed_str(),
+                ),
+            );
+        }
+        if !config.0.extern_names_complete {
+            proven = false;
+            super::std_types::incomplete_proof_with_gap(
+                "standard_root_extern_names_unproven",
+                Some(format!("unit {key:?}: {:?}", config.0.extern_name_gaps).into_boxed_str()),
+            );
+        }
+    }
+    for root in &roots {
+        proven &= standard_root_attributes_allow(
+            analyzer,
+            operation,
+            root,
+            canonical,
+            needs_explicit_core,
+            &cancellation,
+        );
+    }
+    if canonical == "alloc" && !proven {
+        super::std_types::incomplete_proof_with_gap(
+            "standard_root_alloc_binder_unproven",
+            Some("incomplete unit or root authority".into()),
+        );
+    }
+    if !proven {
+        return None;
+    }
+    use brokk_bifrost_rust::ownership::RustStandardRoot;
+    let (root, evidence) = match canonical {
+        "std" => (
+            RustStandardRoot::Std,
+            SelectedStandardRootEvidence::ImplicitOrExisting,
+        ),
+        "core" => (
+            RustStandardRoot::Core,
+            SelectedStandardRootEvidence::ImplicitOrExisting,
+        ),
+        "alloc" => {
+            let mut binders = Vec::new();
+            for root in &roots {
+                binders.extend(selected_root_alloc_binders(
+                    analyzer,
+                    operation,
+                    root,
+                    &frame,
+                    &cancellation,
+                )?);
+            }
+            binders.sort_unstable();
+            binders.dedup();
+            (
+                RustStandardRoot::Alloc,
+                SelectedStandardRootEvidence::AuthoredAlloc(binders),
+            )
+        }
+        _ => return None,
+    };
+    Some(SelectedStandardRootProof { root, evidence })
+}
+
+/// Check selected root facts. A nested cfg_attr is unknown because its payload
+/// is not represented by the inner-attribute fact projection.
+pub(super) fn standard_root_attributes_allow(
+    analyzer: &dyn IAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    root: &ProjectFile,
+    canonical: &str,
+    needs_explicit_core: bool,
+    cancellation: &CancellationToken,
+) -> bool {
+    let facts = super::configuration_kinds::root_certificate_facts(
+        analyzer,
+        operation,
+        root,
+        || {
+            let (selected, imports) = match operation.selected_rust_import_infos(
+                root,
+                None,
+                cancellation,
+            ) {
+                Ok(Some(value)) => value,
+                _ => {
+                    if cancellation.is_cancelled() {
+                        super::std_types::operational_proof_stop(brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("standard root configuration cancelled"));
+                    } else {
+                        super::std_types::unavailable_proof_input(
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootSourceUnavailable,
+                        );
+                    }
+                    return None;
+                }
+            };
+            let inventory = operation.inventory();
+            let parse_error = match inventory.rust_root_has_parse_error(selected) {
+                Ok(Some(value)) => value,
+                _ => {
+                    super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootSyntaxUnavailable);
+                    return None;
+                }
+            };
+            let attributes = match inventory.rust_inner_attributes(selected) {
+                Ok(attributes) => attributes,
+                Err(_) => {
+                    super::std_types::unavailable_proof_input(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootAttributesUnavailable,
+                    );
+                    return None;
+                }
+            };
+            let mut no_core = false;
+            let mut no_std = false;
+            for (name, arguments) in attributes {
+                let args: Vec<String> = match serde_json::from_str(&arguments) {
+                    Ok(args) => args,
+                    Err(_) => {
+                        super::std_types::unavailable_proof_input(
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootAttributesInvalid,
+                        );
+                        return None;
+                    }
+                };
+                let name = name.strip_prefix("r#").unwrap_or(&name);
+                no_core |= name == "no_core";
+                no_std |= name == "no_std";
+                if name == "cfg_attr" {
+                    for arg in &args {
+                        match arg.strip_prefix("r#").unwrap_or(arg) {
+                            "no_core" | "cfg_attr" => no_core = true,
+                            "no_std" => no_std = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            use brokk_bifrost_core::analyzer::model::StructuredImportPathKind;
+            let mut shadow_core = false;
+            let mut shadow_std = false;
+            // Rustc-accepted cross-file aliases must refuse; conflicting
+            // injected binders are rejected by rustc (controls SHA-256
+            // 7c84bcfc715dbadb173cbeb25be1d8b634ad39b5f85392b8d02315ecf9faf2aa).
+            // Generated aliases for core, or std in a std crate, conflict with
+            // rustc's injected binders (1.99.1 controls SHA-256
+            // 96cb5def2de72774c96aaaa9dcfc70e7cfadcf44f86638dab6033e29a969d570).
+            for import in &imports {
+                if !import.path.as_ref().is_some_and(|path| {
+                    path.kind == Some(StructuredImportPathKind::ExternCrate)
+                        && path.lexical_scopes.is_empty()
+                }) {
+                    continue;
+                }
+                let Some(name) = import.identifier.as_deref() else {
+                    continue;
+                };
+                if let Some(local) = import.local_name() {
+                    use brokk_bifrost_rust::imports::rust_binding_name_matches;
+                    shadow_core |= rust_binding_name_matches(local, "core")
+                        && !rust_binding_name_matches(name, "core");
+                    shadow_std |= rust_binding_name_matches(local, "std")
+                        && !rust_binding_name_matches(name, "std");
+                }
+            }
+            Some(super::configuration_kinds::RootCertificateFacts {
+                oid: selected,
+                no_core,
+                no_std,
+                shadow_core,
+                shadow_std,
+                parse_error,
+                map_entry_bytes: 0,
+            })
+        },
+    );
+    let Some(facts) = facts else {
+        return false;
+    };
+    // In a no_std crate an unread root macro can introduce a fake std alias;
+    // refuse std (rustc 1.99.1 controls SHA-256 96cb5def2de72774c96aaaa9dcfc70e7cfadcf44f86638dab6033e29a969d570).
+    let mut unproven = facts.parse_error
+        || facts.no_core
+        || (canonical == "std" && (facts.no_std || facts.shadow_std))
+        || (canonical == "core" && facts.shadow_core);
+    if !unproven && needs_explicit_core {
+        unproven = match selected_root_has_authored_core(analyzer, root, facts.oid, cancellation) {
+            Some(value) => !value,
+            None => return false,
+        };
+    }
+    if unproven {
+        super::std_types::incomplete_proof_with_gap(
+            "standard_root_extern_names_unproven",
+            Some(
+                format!(
+                    "crate root {:?}: standard extern unavailable or ambiguous",
+                    root.rel_path()
+                )
+                .into_boxed_str(),
+            ),
+        );
+        return false;
+    }
+    true
+}
+
+// Only cfg_attr with structurally valid predicates and inert no_std payloads
+// can preserve the authored binder.
+fn alloc_cfg_attr_inert(attribute: tree_sitter::Node<'_>, source: &str) -> bool {
+    attribute
+        .named_child(0)
+        .and_then(|meta| meta.child_by_field_name("arguments"))
+        .and_then(|arguments| brokk_bifrost_rust::rust_cfg_attr_inner_attributes(arguments, source))
+        .is_some_and(|attributes| {
+            !attributes.is_empty()
+                && attributes.iter().all(|attribute| {
+                    attribute.path.len() == 1
+                        && brokk_bifrost_rust::declarations::rust_node_text(
+                            attribute.path[0],
+                            source,
+                        ) == "no_std"
+                        && attribute.arguments.is_none()
+                        && !attribute.has_value
+                })
+        })
+}
+
+fn alloc_attribute_path_text<'a>(
+    attribute: tree_sitter::Node<'_>,
+    source: &'a str,
+) -> Option<&'a str> {
+    let path = attribute
+        .named_child(0)
+        .filter(|child| child.kind() == "attribute")
+        .and_then(|attribute| attribute.named_child(0))?;
+    source.get(path.byte_range())
+}
+
+/// Crate-root inner attributes and binder outer attributes may be `cfg`,
+/// `cfg_attr` (checked structurally by the caller), the root-fact attributes,
+/// or a built-in that [`brokk_bifrost_rust::item_free::rust_builtin_attribute_effects`]
+/// classifies as non-expanding and resolution-neutral. Raw spellings and every
+/// other path stay unsupported.
+fn alloc_inner_attribute_path_is_supported(attribute: tree_sitter::Node<'_>, source: &str) -> bool {
+    let Some(path) = alloc_attribute_path_text(attribute, source) else {
+        return false;
+    };
+    !path.starts_with("r#")
+        && (matches!(path, "no_std" | "no_core" | "cfg" | "cfg_attr")
+            || brokk_bifrost_rust::item_free::rust_builtin_attribute_effects(path)
+                .is_some_and(|effects| !effects.rewrites_tokens && !effects.affects_resolution))
+}
+
+fn alloc_binder_outer_attribute_is_inert(attribute: tree_sitter::Node<'_>, source: &str) -> bool {
+    let Some(path) = alloc_attribute_path_text(attribute, source) else {
+        return false;
+    };
+    !path.starts_with("r#")
+        // cfg was already accepted: activation is checked separately.
+        && (path == "cfg"
+            || brokk_bifrost_rust::item_free::rust_builtin_attribute_effects(path)
+                .is_some_and(|effects| !effects.rewrites_tokens && !effects.affects_resolution))
+}
+
+fn selected_root_alloc_binders(
+    analyzer: &dyn IAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    root: &ProjectFile,
+    frame: &super::RetainedOperationReadFrame<'_>,
+    cancellation: &CancellationToken,
+) -> Option<Vec<brokk_bifrost_rust::ownership::RustStandardRootBinderEvidence>> {
+    use brokk_bifrost_rust::ownership::RustStandardRootBinderEvidence;
+    use brokk_bifrost_rust::selected_context::RustSelectedActivation;
+    let (selected, _) = match operation.selected_rust_import_infos(root, None, cancellation) {
+        Ok(Some(value)) => value,
+        _ => {
+            if cancellation.is_cancelled() {
+                super::std_types::operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "alloc root source cancelled",
+                    ),
+                );
+            } else {
+                super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AllocRootSourceUnavailable);
+            }
+            return None;
+        }
+    };
+    let source = match brokk_bifrost_analysis::analyzer::usages::rust_source::request_rust_source(
+        analyzer,
+        root,
+        Some(cancellation),
+    ) {
+        Ok(Some(source)) if source.prepared.source_oid() == selected => source,
+        Err(_) => {
+            super::std_types::operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "alloc root source cancelled",
+                ),
+            );
+            return None;
+        }
+        _ => {
+            super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AllocRootSourceUnavailable);
+            return None;
+        }
+    };
+    let contexts = match super::std_types::selected_cfg_contexts(
+        analyzer,
+        operation,
+        root,
+        cancellation,
+        frame,
+    ) {
+        Ok(Some(contexts)) => contexts,
+        Ok(None) => {
+            super::std_types::operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "alloc cfg cancelled",
+                ),
+            );
+            return None;
+        }
+        Err(_) => {
+            if cancellation.is_cancelled() {
+                super::std_types::operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "alloc cfg cancelled",
+                    ),
+                );
+            } else {
+                super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AllocCfgUnavailable);
+            }
+            return None;
+        }
+    };
+    let tree = source.prepared.tree().root_node();
+    let text = source.prepared.source();
+    let mut binders = Vec::new();
+    let mut candidates = 0;
+    let mut detail = "missing or differently named binder";
+    let mut inert = !tree.has_error();
+    let mut inner_attribute_path_supported = true;
+    let mut cursor = tree.walk();
+    for raw in tree.named_children(&mut cursor) {
+        if cancellation.is_cancelled() {
+            super::std_types::operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "alloc source cancelled",
+                ),
+            );
+            return None;
+        }
+        if raw.kind() == "inner_attribute_item" {
+            if !alloc_inner_attribute_path_is_supported(raw, text) {
+                inner_attribute_path_supported = false;
+            }
+            if brokk_bifrost_rust::syntax::attribute_item_has_path(raw, text, "cfg_attr")
+                && !alloc_cfg_attr_inert(raw, text)
+            {
+                inert = false;
+            }
+        }
+        let item = brokk_bifrost_rust::syntax::unwrap_attributes(raw);
+        if item.kind() != "extern_crate_declaration" {
+            continue;
+        }
+        let matches = |field| {
+            item.child_by_field_name(field).is_some_and(|n| {
+                brokk_bifrost_rust::imports::rust_binding_name_matches(
+                    brokk_bifrost_rust::declarations::rust_node_text(n, text).trim(),
+                    "alloc",
+                )
+            })
+        };
+        if !matches("name") || (item.child_by_field_name("alias").is_some() && !matches("alias")) {
+            continue;
+        }
+        candidates += 1;
+        let attributes_allow = brokk_bifrost_rust::syntax::outer_attributes(item).all(|attr| {
+            brokk_bifrost_rust::syntax::attribute_item_has_path(attr, text, "cfg")
+                || (brokk_bifrost_rust::syntax::attribute_item_has_path(attr, text, "cfg_attr")
+                    && alloc_cfg_attr_inert(attr, text))
+                || alloc_binder_outer_attribute_is_inert(attr, text)
+        });
+        // A per-unit association could accept disagreeing cfg contexts, but needs
+        // a verified unit-to-target mapping from the membership producer.
+        let activation = contexts.activation(
+            &brokk_bifrost_rust::lexical_scope::rust_effective_cfg_condition(item, text),
+        );
+        detail = if !attributes_allow {
+            "binder has a malformed or non-inert attribute"
+        } else {
+            match activation {
+                RustSelectedActivation::Active => "active binder",
+                RustSelectedActivation::Inactive => "binder cfg inactive",
+                RustSelectedActivation::Unknown => "binder cfg unknown or target contexts disagree",
+            }
+        };
+        if attributes_allow && activation == RustSelectedActivation::Active {
+            binders.push(RustStandardRootBinderEvidence {
+                root_file: root.clone(),
+                source_oid: selected,
+                range: brokk_bifrost_core::analyzer::model::Range {
+                    start_byte: item.start_byte(),
+                    end_byte: item.end_byte(),
+                    start_line: item.start_position().row + 1,
+                    end_line: item.end_position().row + 1,
+                },
+            });
+        }
+    }
+    if !inert || !inner_attribute_path_supported || candidates != 1 || binders.len() != 1 {
+        let cause = if !inert {
+            "root parse error or malformed or non-inert inner cfg_attr"
+        } else if !inner_attribute_path_supported {
+            "raw or unsupported inner attribute path"
+        } else if candidates > 1 {
+            "duplicate binders"
+        } else {
+            detail
+        };
+        super::std_types::incomplete_proof_with_gap(
+            "standard_root_alloc_binder_unproven",
+            Some(format!("root {:?}: {cause}", root.rel_path()).into_boxed_str()),
+        );
+        return None;
+    }
+    Some(binders)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_CORE_BINDER_SOURCE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static CORE_BINDER_SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The 2015-only binder question reads the selected root source, separately
+/// from the ordinary configuration facts shared with modern editions.
+fn selected_root_has_authored_core(
+    analyzer: &dyn IAnalyzer,
+    root: &ProjectFile,
+    selected: git2::Oid,
+    cancellation: &CancellationToken,
+) -> Option<bool> {
+    #[cfg(test)]
+    {
+        CORE_BINDER_SOURCE_READS.with(|reads| reads.set(reads.get() + 1));
+        if FAIL_CORE_BINDER_SOURCE_READ.with(std::cell::Cell::get) {
+            super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootBinderSourceUnavailable);
+            return None;
+        }
+    }
+    let source = match brokk_bifrost_analysis::analyzer::usages::rust_source::request_rust_source(
+        analyzer,
+        root,
+        Some(cancellation),
+    ) {
+        Ok(Some(source)) if source.prepared.source_oid() == selected => source,
+        Ok(Some(_)) | Ok(None) => {
+            super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootBinderSourceUnavailable);
+            return None;
+        }
+        Err(_) => {
+            super::std_types::operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "standard root source cancelled",
+                ),
+            );
+            return None;
+        }
+    };
+    match root_has_authored_core(
+        source.prepared.tree().root_node(),
+        source.prepared.source(),
+        cancellation,
+    ) {
+        Some(answer) => Some(answer),
+        None => {
+            super::std_types::operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "standard root source cancelled",
+                ),
             );
             None
         }
-        Some(
-            RustAbsoluteRoot::Indexed { .. }
-            | RustAbsoluteRoot::CrateRootImport { .. }
-            | RustAbsoluteRoot::External(_)
-            | RustAbsoluteRoot::Unavailable { .. },
-        )
-        | None => None,
     }
+}
+
+/// A 2015 crate has a standard `core` root only with an unconditional,
+/// authored root binder. Conditional attributes are not an active proof.
+fn root_has_authored_core(
+    root: tree_sitter::Node<'_>,
+    source: &str,
+    cancellation: &CancellationToken,
+) -> Option<bool> {
+    if root.kind() != "source_file" || root.has_error() || root.is_missing() {
+        return Some(false);
+    }
+    let mut cursor = root.walk();
+    for raw in root.named_children(&mut cursor) {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let item = brokk_bifrost_rust::syntax::unwrap_attributes(raw);
+        if item.kind() != "extern_crate_declaration"
+            || brokk_bifrost_rust::syntax::outer_attributes(item)
+                .next()
+                .is_some()
+        {
+            continue;
+        }
+        let name_is_core = item.child_by_field_name("name").is_some_and(|name| {
+            brokk_bifrost_rust::imports::rust_binding_name_matches(
+                brokk_bifrost_rust::declarations::rust_node_text(name, source).trim(),
+                "core",
+            )
+        });
+        let alias_is_core = item.child_by_field_name("alias").is_none_or(|alias| {
+            brokk_bifrost_rust::imports::rust_binding_name_matches(
+                brokk_bifrost_rust::declarations::rust_node_text(alias, source).trim(),
+                "core",
+            )
+        });
+        if name_is_core && alias_is_core {
+            return Some(true);
+        }
+    }
+    (!cancellation.is_cancelled()).then_some(false)
 }
 
 fn selected_absolute_root_with_files(
     analyzer: &dyn IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
     name: &str,
     namespace: ResolutionNamespace,
     cancellation: Option<&CancellationToken>,
-) -> Option<(RustAbsoluteRoot, Vec<ProjectFile>)> {
+) -> Option<(RustAbsoluteRoot, Vec<ProjectFile>, bool)> {
     let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
         crate::analyzer::rust::RustAnalyzer,
     >(analyzer)
@@ -357,36 +1187,34 @@ fn selected_absolute_root_with_files(
         Err(error) => {
             rust.inner.record_store_error(error);
             crate::analyzer::rust::std_types::operational_proof_stop(
-                "absolute root route frame unavailable",
-                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider,
-            );
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootRouteFrameUnavailable));
             return None;
         }
     };
     // Absolute roots still read binders from published summary members.
     // Equal module topology does not prove those binders match the selection.
-    if let Err(cause) = rust.route_replay_content(&operation.ready.inventory) {
-        use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
+    if let Err(cause) = rust.route_replay_content(operation.inventory()) {
         use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
         if cause == UnavailableCause::Cancelled {
             crate::analyzer::rust::std_types::operational_proof_stop(
-                "absolute root content unavailable",
-                DerivationExecutionCause::Cancelled,
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "absolute root content unavailable",
+                ),
             );
         } else {
             crate::analyzer::rust::std_types::unavailable_proof_input(
-                "absolute root content unavailable",
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootContentUnavailable,
             );
         }
         return None;
     }
     let keep_going = || !cancellation.is_some_and(CancellationToken::is_cancelled);
-    let roots = match rust.file_routes(file, Some(&keep_going)) {
+    let (roots, routes_complete) = match rust.file_routes(file, Some(&keep_going)) {
         Ok(routes) => {
             let roots = routes.target_roots(file);
             if !routes.is_complete() {
                 crate::analyzer::rust::std_types::unavailable_proof_input(
-                    "absolute root routes incomplete",
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootRoutesIncomplete,
                 );
             }
             // No Cargo target reaches a detached file; it is its own crate root,
@@ -406,11 +1234,11 @@ fn selected_absolute_root_with_files(
                     &cancellation.cloned().unwrap_or_default(),
                 )?;
             }
-            roots
+            (roots, routes.is_complete())
         }
         Err(error) => {
             crate::analyzer::rust::std_types::cargo_route_proof_stop(
-                "absolute root routes unavailable",
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootRoutesUnavailable,
                 &error,
             );
             return None;
@@ -430,9 +1258,7 @@ fn selected_absolute_root_with_files(
             .expect("Rust proof requires Rust analyzer");
             rust.inner.record_store_error(error);
             crate::analyzer::rust::std_types::operational_proof_stop(
-                "absolute root store unavailable",
-                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider,
-            );
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootStoreUnavailable));
             return None;
         }
     };
@@ -440,14 +1266,14 @@ fn selected_absolute_root_with_files(
         // Provider until certified (#11510): an unavailable absolute root is
         // refused for retention even when the store marks it content-determined,
         // because no read-closure proof covers that decision yet.
-        crate::analyzer::rust::std_types::unavailable_proof_input(reason);
+        crate::analyzer::rust::std_types::unavailable_proof_input(*reason);
     }
-    Some((answer, roots))
+    Some((answer, roots, routes_complete))
 }
 
 pub(crate) fn absolute_external_components(
     analyzer: &dyn IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
     name: &str,
     cancellation: Option<&CancellationToken>,
@@ -469,7 +1295,7 @@ pub(crate) fn absolute_external_components(
 
 fn canonical_absolute_owner(
     analyzer: &dyn IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
     head: &str,
     remaining: impl Iterator<Item = String>,
@@ -493,7 +1319,7 @@ fn canonical_absolute_owner(
 /// than dropped.
 pub(crate) fn crate_root_import_file(
     analyzer: &dyn IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
     name: &str,
     namespace: ResolutionNamespace,
@@ -501,7 +1327,7 @@ pub(crate) fn crate_root_import_file(
 ) -> Option<ProjectFile> {
     // Keep the route-derived files together with the absolute-root proof. No
     // second lookup may outlive the selected read frame that certified them.
-    let (answer, roots) = selected_absolute_root_with_files(
+    let (answer, roots, _) = selected_absolute_root_with_files(
         analyzer,
         operation,
         file,
@@ -516,9 +1342,7 @@ pub(crate) fn crate_root_import_file(
         [root] => Some(root.clone()),
         _ => {
             crate::analyzer::rust::std_types::operational_proof_stop(
-                "crate-root import has no single crate root",
-                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider,
-            );
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::CrateRootImportHasNoSingleCrateRoot));
             None
         }
     }
@@ -533,7 +1357,7 @@ fn canonical_rust_external_owner_components(
     owners: &[Node<'_>],
     cancellation: Option<&CancellationToken>,
     operation_factory: &native_points::RustDefinitionOperationFactory<'_>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> Vec<String> {
     if let Some(root) = owners
         .first()
@@ -563,19 +1387,6 @@ fn canonical_rust_external_owner_components(
         owners,
         cancellation,
         |query| operation_factory.resolve(operation, query),
-    )
-}
-
-/// Expand a resolver-selected canonical import with an AST-selected suffix.
-/// The import identifies the binding's origin, not necessarily its terminal.
-pub(crate) fn expand_import_reference(subject: &str, suffix: &[String]) -> Option<Vec<String>> {
-    let path = brokk_bifrost_analysis::analyzer::semantic_model::rust_qualified_path::RustQualifiedPath::parse(subject)?;
-    Some(
-        path.segments()
-            .iter()
-            .map(|segment| (*segment).to_owned())
-            .chain(suffix.iter().cloned())
-            .collect(),
     )
 }
 
@@ -614,7 +1425,7 @@ pub(crate) fn canonical_rust_external_owner_components_with_resolver(
         source,
         tree: Some(tree),
         site: &site,
-        budget: INTERACTIVE_TYPE_LOOKUP_BUDGET,
+        budget: crate::analyzer::rust::std_types::native_proof_budget(),
         cancellation,
     };
     let resolution = resolve(query);
@@ -664,7 +1475,9 @@ pub(crate) fn canonical_rust_external_owner_components_with_resolver(
             .collect::<Vec<_>>();
         if let [subject] = subjects.as_slice() {
             // This dotted identity belongs to the resolver, not source syntax.
-            if let Some(path) = expand_import_reference(subject, &components[1..]) {
+            if let Some(path) =
+                super::crate_identity::expand_import_reference(subject, &components[1..])
+            {
                 return path;
             }
         }
@@ -782,8 +1595,12 @@ pub(crate) fn resolve_exact_rust_external_call_with_operation<'analyzer, 'factor
     receiver_facts: impl FnOnce() -> Option<Arc<crate::analyzer::rust::semantic::RustReceiverTypeFacts>>,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, 'selection>,
-) -> Option<(ExactExternalCallProof, ResolverOwnedExternalCalleeIdentity)> {
+    operation: &mut dyn RustSelectedOperation<'selection>,
+    evaluated: &mut Vec<(
+        ProjectFile,
+        brokk_bifrost_core::analyzer::structural::facts::Span,
+    )>,
+) -> Option<RustExactProof> {
     resolve_exact_rust_external_call_with_operation_inner(
         analyzer,
         token,
@@ -796,7 +1613,46 @@ pub(crate) fn resolve_exact_rust_external_call_with_operation<'analyzer, 'factor
         operation_factory,
         operation,
         None,
+        Some(evaluated),
     )
+}
+
+/// Prove a selected terminal only if the whole attempt completed.
+pub(crate) fn selected_external_import_proof(
+    query: &BoundedReceiverQuery<'_>,
+    groups: &native_points::RustBoundaryCoordinates,
+    operation: &mut dyn RustSelectedOperation<'_>,
+    cancellation: &CancellationToken,
+    evaluated: &[(
+        ProjectFile,
+        brokk_bifrost_core::analyzer::structural::facts::Span,
+    )],
+) -> Option<RustExactProof> {
+    if evaluated.is_empty() {
+        brokk_bifrost_core::profile_count!("rust_reexport_terminal.non_binder", 1);
+    } else {
+        brokk_bifrost_core::profile_count!("rust_reexport_terminal.caller_binder", 1);
+    }
+    let result = match crate::analyzer::rust::std_types::completed_proof(
+        query.analyzer,
+        Some(cancellation),
+        || {
+            native_points::prove_selected_external_import(
+                query,
+                groups,
+                operation,
+                cancellation,
+                evaluated,
+            )
+        },
+    ) {
+        crate::analyzer::rust::std_types::RustProofAttempt::Complete(value) => value,
+        crate::analyzer::rust::std_types::RustProofAttempt::Incomplete { .. } => None,
+    };
+    if result.is_some() {
+        brokk_bifrost_core::profile_count!("rust_reexport_terminal.proof", 1);
+    }
+    result
 }
 
 /// Resolve an exact external call or fall back to its imported external callee
@@ -813,12 +1669,14 @@ pub(crate) fn resolve_rust_external_call_with_operation<'analyzer, 'factory, 'se
     callee_start_byte: usize,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, 'selection>,
+    operation: &mut dyn RustSelectedOperation<'selection>,
 ) -> Option<brokk_bifrost_analysis::analyzer::languages::ImportedExternalCallee> {
     let mut binder_result: Option<
         Option<brokk_bifrost_analysis::analyzer::languages::ImportedExternalCallee>,
     > = None;
-    if let Some((proof, identity)) = resolve_exact_rust_external_call_with_operation_inner(
+    if let Some(RustExactProof {
+        proof, identity, ..
+    }) = resolve_exact_rust_external_call_with_operation_inner(
         analyzer,
         token,
         file,
@@ -830,6 +1688,7 @@ pub(crate) fn resolve_rust_external_call_with_operation<'analyzer, 'factory, 'se
         operation_factory,
         &mut *operation,
         Some(&mut binder_result),
+        None,
     ) {
         return Some(
             brokk_bifrost_analysis::analyzer::languages::ImportedExternalCallee::proven(
@@ -843,8 +1702,8 @@ pub(crate) fn resolve_rust_external_call_with_operation<'analyzer, 'factory, 'se
                 matches!(
                     stop.base_cause(),
                     brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                        reason, ..
-                    } if matches!(*reason, "depth_limit" | "cancelled_or_deadline")
+                        stop, ..
+                    } if matches!(stop.reason(), "depth_limit" | "cancelled_or_deadline")
                 )
             },
         )
@@ -870,14 +1729,16 @@ pub(crate) fn resolve_rust_external_call_with_operation<'analyzer, 'factory, 'se
                 != "field_expression"
         })
     {
-        crate::analyzer::rust::expand_rust_imported_external_callee_binder_only_with_operation(
+        crate::analyzer::rust::expand_rust_imported_external_callee_binder_only_proof_recording_with_operation(
             analyzer,
             file,
             "",
             Some(&external_site),
             operation_factory,
             operation,
+            None,
         )
+        .map(RustExactProof::into_imported_external_callee)
     } else {
         crate::analyzer::rust::expand_rust_imported_external_callee_with_operation(
             analyzer,
@@ -901,11 +1762,17 @@ fn resolve_exact_rust_external_call_with_operation_inner<'analyzer, 'factory, 's
     receiver_facts: impl FnOnce() -> Option<Arc<crate::analyzer::rust::semantic::RustReceiverTypeFacts>>,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, 'selection>,
+    operation: &mut dyn RustSelectedOperation<'selection>,
     binder_result: Option<
         &mut Option<Option<brokk_bifrost_analysis::analyzer::languages::ImportedExternalCallee>>,
     >,
-) -> Option<(ExactExternalCallProof, ResolverOwnedExternalCalleeIdentity)> {
+    evaluated: Option<
+        &mut Vec<(
+            ProjectFile,
+            brokk_bifrost_core::analyzer::structural::facts::Span,
+        )>,
+    >,
+) -> Option<RustExactProof> {
     let function = call_path_for_site(tree, site)?;
     let callee = brokk_bifrost_rust::structural::call_function_target(function);
     if callee.kind() == "field_expression" {
@@ -920,21 +1787,23 @@ fn resolve_exact_rust_external_call_with_operation_inner<'analyzer, 'factory, 's
                 &mut *operation,
             )
         });
-        return proof.or_else(analyzer, || {
-            let receiver_facts = receiver_facts()?;
-            exact_rust_external_receiver_call(
-                analyzer,
-                file,
-                source,
-                tree,
-                site,
-                function,
-                &receiver_facts,
-                cancellation,
-                operation_factory,
-                operation,
-            )
-        });
+        return proof
+            .or_else(analyzer, || {
+                let receiver_facts = receiver_facts()?;
+                exact_rust_external_receiver_call(
+                    analyzer,
+                    file,
+                    source,
+                    tree,
+                    site,
+                    function,
+                    &receiver_facts,
+                    cancellation,
+                    operation_factory,
+                    operation,
+                )
+            })
+            .map(|pair| RustExactProof::new(pair, RustExternalBasis::ModelDeclared));
     }
     let proof = ExternalCallProbe::capture(analyzer, || {
         exact_rust_external_type_call_with_operation(
@@ -951,10 +1820,16 @@ fn resolve_exact_rust_external_call_with_operation_inner<'analyzer, 'factory, 's
     let hit_limit_or_cancel = proof.reasons.iter().any(|reason| {
         matches!(
             reason.base_cause(),
-            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped { reason, .. }
-                if matches!(*reason, "depth_limit" | "cancelled_or_deadline")
+            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped { stop, .. }
+                if matches!(stop.reason(), "depth_limit" | "cancelled_or_deadline")
         )
     });
+    let proof = ExternalCallProbe {
+        value: proof
+            .value
+            .map(|pair| RustExactProof::new(pair, RustExternalBasis::ModelDeclared)),
+        reasons: proof.reasons,
+    };
     proof.or_else(analyzer, || {
         if hit_limit_or_cancel {
             return None;
@@ -980,26 +1855,20 @@ fn resolve_exact_rust_external_call_with_operation_inner<'analyzer, 'factory, 's
             callee_start_byte: site.focus_start_byte,
             file_evidence: &file_evidence,
         };
+        // The binder's own result carries whether its proof relied on a model
+        // declaration, so the basis is the producer's, not re-derived here.
         let imported =
-            crate::analyzer::rust::expand_rust_imported_external_callee_binder_only_with_operation(
+            crate::analyzer::rust::expand_rust_imported_external_callee_binder_only_proof_recording_with_operation(
                 analyzer,
                 file,
                 "",
                 Some(&external_site),
                 operation_factory,
                 &mut *operation,
+                evaluated,
             );
         if let Some(imported) = imported {
-            if let (Some(proof), Some(identity)) = (
-                imported.exact_external_call.clone(),
-                imported.external_callee_identity.clone(),
-            ) {
-                return Some((proof, identity));
-            }
-            if let Some(slot) = binder_result {
-                *slot = Some(Some(imported));
-            }
-            return None;
+            return Some(imported);
         }
         if let Some(slot) = binder_result {
             *slot = Some(None);
@@ -1069,6 +1938,16 @@ fn resolve_exact_rust_external_call_with_operation_inner<'analyzer, 'factory, 's
             parameter_count,
             cancellation,
         )
+        .map(|pair| {
+            RustExactProof::new(
+                pair,
+                if declared {
+                    RustExternalBasis::ModelDeclared
+                } else {
+                    RustExternalBasis::ResolverExact
+                },
+            )
+        })
     })
 }
 
@@ -1082,7 +1961,7 @@ pub(crate) fn exact_rust_external_type_call_with_operation<'analyzer>(
     tree: &Tree,
     site: &ResolvedReferenceSite,
     factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: Option<&CancellationToken>,
 ) -> Option<(ExactExternalCallProof, ResolverOwnedExternalCalleeIdentity)> {
     let function = call_path_for_site(tree, site)?;
@@ -1098,7 +1977,7 @@ pub(crate) fn exact_rust_external_type_call_with_operation<'analyzer>(
         }
     }
     let overlay = analyzer.semantic_model_overlay_read().published()?;
-    let resolve_owner = |node: Node<'_>, operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>| {
+    let resolve_owner = |node: Node<'_>, operation: &mut dyn RustSelectedOperation<'_>| {
         let owners = rust_path_segments(node)?;
         let root = *owners.first()?;
         let components = canonical_rust_external_owner_components(
@@ -1121,7 +2000,16 @@ pub(crate) fn exact_rust_external_type_call_with_operation<'analyzer>(
         // prelude/import evidence. Otherwise the external root must prove it.
         if components.iter().map(String::as_str).eq(written)
             && !native_external_root(
-                analyzer, token, file, source, tree, root, cancellation, None, factory, operation,
+                analyzer,
+                token,
+                file,
+                source,
+                tree,
+                root,
+                cancellation,
+                None,
+                factory,
+                operation,
             )
         {
             return None;
@@ -1135,7 +2023,9 @@ pub(crate) fn exact_rust_external_type_call_with_operation<'analyzer>(
             let active = analyzer.active_semantic_models()?;
             let mut declarations = active.types_with_id(&symbol.id);
             declarations.records.retain(|record| {
-                brokk_bifrost_core::analyzer::model::semantic_pack_realm(&record.shard.manifest.language) == "rust"
+                brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                    &record.shard.manifest.language,
+                ) == "rust"
             });
             if declarations.records.is_empty() {
                 return None;
@@ -1307,16 +2197,11 @@ pub(crate) fn exact_rust_external_type_call_with_operation<'analyzer>(
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return None;
     }
-    let owner = &declaring_owner.owner;
     let member = rust_node_text(terminal, source);
     let proof = if has_receiver {
         declaring_owner.proof(member, parameter_count)
     } else {
-        ExactExternalCallProof::rust_external_call(
-            format!("{}::{member}", owner.replace('.', "::")),
-            parameter_count,
-        )
-        .with_external_member_identity(declaring_owner.external_member_identity.clone())
+        declaring_owner.static_proof(member, parameter_count)
     };
     Some((
         proof,
@@ -1334,7 +2219,7 @@ fn rust_expression_owner_with_operation<'analyzer>(
     receiver_facts: &crate::analyzer::rust::semantic::RustReceiverTypeFacts,
     overlay: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
     factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: Option<&CancellationToken>,
 ) -> Option<String> {
     use crate::analyzer::rust::semantic::RustReceiverOwnerQuery;
@@ -1404,7 +2289,7 @@ fn modeled_receiver_owner_with_operation<'analyzer>(
     actual: Node<'_>,
     overlay: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
     factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: Option<&CancellationToken>,
 ) -> Option<String> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -1477,7 +2362,7 @@ fn exact_rust_external_receiver_call<'analyzer>(
     receiver_facts: &crate::analyzer::rust::semantic::RustReceiverTypeFacts,
     cancellation: Option<&CancellationToken>,
     operation_factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> Option<(ExactExternalCallProof, ResolverOwnedExternalCalleeIdentity)> {
     let (receiver, member_node) = brokk_bifrost_rust::structural::rust_method_call_parts(function)?;
     // A reference site may include the wrapper's explicit type arguments.
@@ -1550,9 +2435,9 @@ pub(crate) fn rust_import_binder_external_callee<'analyzer>(
     member: &str,
     owner_components: &[String],
     operation_factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: Option<&CancellationToken>,
-) -> Option<(ExactExternalCallProof, ResolverOwnedExternalCalleeIdentity)> {
+) -> Option<RustExactProof> {
     let path = import.path.as_ref()?;
     if path.segments.len() < 2 {
         return None;
@@ -1595,20 +2480,24 @@ pub(crate) fn rust_import_binder_external_callee<'analyzer>(
     let unmodeled_std = consume_unmodeled_std_path_proof(
         rust_external_identity_is_unmodeled_std_path(analyzer, owner_components, member),
     )?;
-    if !unmodeled_std
-        && !rust_external_callable_declaration(
-            analyzer,
-            owner_components,
-            member,
-            parameter_count,
-            operation_factory,
-            operation,
-            true,
-            cancellation,
-        )
-    {
+    // An unmodeled std path needs no declaration; every other proof stands on
+    // an active model's declaration of the callable.
+    let basis = if unmodeled_std {
+        RustExternalBasis::ResolverExact
+    } else if rust_external_callable_declaration(
+        analyzer,
+        owner_components,
+        member,
+        parameter_count,
+        operation_factory,
+        operation,
+        true,
+        cancellation,
+    ) {
+        RustExternalBasis::ModelDeclared
+    } else {
         return None;
-    }
+    };
     external_call_proof_and_identity(
         analyzer,
         owner_components,
@@ -1616,6 +2505,104 @@ pub(crate) fn rust_import_binder_external_callee<'analyzer>(
         parameter_count,
         cancellation,
     )
+    .map(|pair| RustExactProof::new(pair, basis))
+}
+
+/// Reuse selected import hydration and its exact read receipt within a request.
+pub(crate) fn selected_glob_imports(
+    analyzer: &dyn IAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    file: &ProjectFile,
+    cancellation: &CancellationToken,
+) -> Option<Vec<brokk_bifrost_core::analyzer::model::ImportInfo>> {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+    use brokk_bifrost_core::analyzer::project::analyzer_input_epoch;
+    use brokk_bifrost_core::path_utils::workspace_relative_slash_path;
+    let cold = || {
+        crate::analyzer::rust::std_types::selected_import_infos(
+            analyzer,
+            operation,
+            file,
+            cancellation,
+        )
+    };
+    if cancellation.is_cancelled() {
+        return cold();
+    }
+    let Some(rust) = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+        super::RustAnalyzer,
+    >(analyzer) else {
+        return cold();
+    };
+    let Some(memo) = rust
+        .inner
+        .active_query_request_registry()
+        .and_then(|registry| registry.memo::<native_points::ModeledImportScopeRequestMemo>())
+    else {
+        return cold();
+    };
+    let Some(stage) = operation.request_memo_caller_macro_stage_state(file.rel_path()) else {
+        return cold();
+    };
+    let epoch = analyzer_input_epoch();
+    let generation = analyzer.project().analysis_generation();
+    let inventory = operation.inventory().fingerprint();
+    let scope = operation.inventory().scope_identity();
+    let Some(active) = analyzer.active_semantic_models() else {
+        return cold();
+    };
+    let snapshots = operation.read_snapshot_epochs();
+    let key = native_points::RequestSelectedImportsKey {
+        // Imports are read from the operation's selected mount, not caller text.
+        // Routing and publication witnesses pin that mount and its blob OID.
+        inventory_fingerprint: inventory,
+        routing_digest: stage.routing_digest,
+        overlay_oids_digest: stage.overlay_oids_digest,
+        scope_identity: scope,
+        store_identity: stage.store_identity,
+        reader_serial: stage.reader_serial,
+        main_data_version: stage.main_data_version,
+        analyzer_input_epoch: epoch,
+        operation_analysis_generation: stage.operation_analysis_generation,
+        project_analysis_generation: generation,
+        canonical_caller_path: workspace_relative_slash_path(file.rel_path()),
+        active_model_set_hash: active.active_model_set_hash().to_owned(),
+        caller_macro_staged: stage.caller_macro_staged,
+        non_derive_content_epoch: stage.non_derive_content_epoch,
+        read_snapshot_epochs: snapshots,
+    };
+    let current = || {
+        !cancellation.is_cancelled()
+            && operation.request_memo_caller_macro_stage_state(file.rel_path()) == Some(stage)
+            && analyzer_input_epoch() == epoch
+            && analyzer.project().analysis_generation() == generation
+            && operation.inventory().fingerprint() == inventory
+            && operation.inventory().scope_identity() == scope
+            && operation.read_snapshot_epochs() == snapshots
+    };
+    if let Some(hit) = memo.selected_imports.peek(&key)
+        && !cancellation.is_cancelled()
+    {
+        memo.selected_import_hits
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        hit.receipt.replay(analyzer);
+        return Some(hit.imports.clone());
+    }
+    let (result, mut receipt) = QueryReadReceipt::capture(analyzer, cold);
+    let imports = result?;
+    if receipt.reads_allow_request_replay() && receipt.incomplete_reasons().is_empty() && current()
+    {
+        receipt.retain_root();
+        memo.selected_imports.insert(
+            key,
+            native_points::RetainedSelectedImports {
+                imports: imports.clone(),
+                receipt,
+            },
+        );
+    }
+    Some(imports)
 }
 
 /// The external free function that a bare call names only through glob
@@ -1648,12 +2635,8 @@ pub(crate) fn resolve_rust_glob_external_call_with_operation<'analyzer>(
     site: &ResolvedReferenceSite,
     cancellation: Option<&CancellationToken>,
     operation_factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
-) -> Option<(
-    ExactExternalCallProof,
-    ResolverOwnedExternalCalleeIdentity,
-    String,
-)> {
+    operation: &mut dyn RustSelectedOperation<'_>,
+) -> Option<(RustExactProof, String)> {
     let callee = call_path_for_site(tree, site)?;
     if callee.kind() != "identifier"
         || callee.start_byte() > site.focus_start_byte
@@ -1667,12 +2650,7 @@ pub(crate) fn resolve_rust_glob_external_call_with_operation<'analyzer>(
     // module can be enumerated.
     let overlay = analyzer.semantic_model_overlay_read().published()?;
     let selected_cancellation = cancellation.cloned().unwrap_or_default();
-    let imports = crate::analyzer::rust::std_types::selected_import_infos(
-        analyzer,
-        operation,
-        file,
-        &selected_cancellation,
-    )?;
+    let imports = selected_glob_imports(analyzer, operation, file, &selected_cancellation)?;
     let mut selected: Option<RustPathRoute> = None;
     for import in &imports {
         let Some(path) = import.path.as_ref() else {
@@ -1727,7 +2705,7 @@ pub(crate) fn resolve_rust_glob_external_call_with_operation<'analyzer>(
             &mut *operation,
             cancellation,
         ) {
-            RustGlobValueBinding::Function => match &selected {
+            RustGlobValueBinding::DeclaredFunction => match &selected {
                 // Two globs of one module bind one item.
                 Some(route) if route.segments == written.segments => {}
                 Some(_) => return None,
@@ -1746,14 +2724,18 @@ pub(crate) fn resolve_rust_glob_external_call_with_operation<'analyzer>(
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return None;
     }
-    let (proof, identity) = external_call_proof_and_identity(
+    let pair = external_call_proof_and_identity(
         analyzer,
         &route.segments,
         name,
         parameter_count,
         cancellation,
     )?;
-    Some((proof, identity, route.written))
+    // Only `DeclaredFunction` selects a route, and it is a model declaration.
+    Some((
+        RustExactProof::new(pair, RustExternalBasis::ModelDeclared),
+        route.written,
+    ))
 }
 
 /// One glob's module route: its segments and its written spelling.
@@ -1765,8 +2747,9 @@ struct RustPathRoute {
 /// What the enumerated surface of one glob's module says about one
 /// value-namespace name.
 enum RustGlobValueBinding {
-    /// The module exports a free function of that name at the written arity.
-    Function,
+    /// An active model declares a free function of that name at the written
+    /// arity in the module, so a proof of it relies on that declaration.
+    DeclaredFunction,
     /// The module's complete surface holds no value of that name: no member,
     /// or only a module, type, trait or macro, which other namespaces hold.
     Absent,
@@ -1784,7 +2767,7 @@ fn rust_glob_value_binding<'analyzer>(
     name: &str,
     parameter_count: u32,
     operation_factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: Option<&CancellationToken>,
 ) -> RustGlobValueBinding {
     let Some(owner) = RustOverlayCrates::new(Some(overlay))
@@ -1807,7 +2790,7 @@ fn rust_glob_value_binding<'analyzer>(
         false,
         cancellation,
     ) {
-        return RustGlobValueBinding::Function;
+        return RustGlobValueBinding::DeclaredFunction;
     }
     let members = overlay.member_target_on_owner(&owner.id, name);
     match members.disposition {
@@ -1931,7 +2914,7 @@ pub(crate) fn exact_rust_external_method_call_with_operation<'analyzer, 'factory
     site: &ResolvedReferenceSite,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, 'selection>,
+    operation: &mut dyn RustSelectedOperation<'selection>,
 ) -> Option<(ExactExternalCallProof, ResolverOwnedExternalCalleeIdentity)> {
     exact_rust_external_method_call_attempt_with_operation(
         analyzer,
@@ -1957,7 +2940,7 @@ pub(crate) fn exact_rust_external_method_call_attempt_with_operation<
     site: &ResolvedReferenceSite,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, 'selection>,
+    operation: &mut dyn RustSelectedOperation<'selection>,
 ) -> crate::analyzer::rust::std_types::RustProofAttempt<(
     ExactExternalCallProof,
     ResolverOwnedExternalCalleeIdentity,
@@ -2008,7 +2991,7 @@ fn rust_external_callable_declaration<'analyzer>(
     member: &str,
     parameter_count: u32,
     operation_factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     record_stops: bool,
     cancellation: Option<&CancellationToken>,
 ) -> bool {
@@ -2032,13 +3015,17 @@ fn rust_external_callable_declaration<'analyzer>(
     ) {
         return false;
     }
-    if owner_symbol.kind != SemanticModelSymbolKind::Module {
-        let Some(declaration) =
+    let owner_is_module = owner_symbol.kind == SemanticModelSymbolKind::Module;
+    let owner_declaration = (!owner_is_module)
+        .then(|| {
             brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
                 &active,
                 &owner_symbol,
             )
-        else {
+        })
+        .flatten();
+    if !owner_is_module {
+        let Some(declaration) = &owner_declaration else {
             return false;
         };
         if !declaration.type_parameters.is_empty() {
@@ -2075,34 +3062,87 @@ fn rust_external_callable_declaration<'analyzer>(
         let mut member_rows = active.all_member_records_with_id(&record.id);
         if let Some(open) = member_rows.open_for_language(&record.language) {
             let _cause =
-                SemanticModelOverlay::record_open_proof(open, "model_callable_declaration");
+                SemanticModelOverlay::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelCallableDeclaration);
             return false;
         }
         let Some(fact) = member_rows
             .rows
             .find(|row| row.shard.manifest.semantic_sha256 == record.provenance.pack_digest)
-            .map(|row| row.record)
+            .map(|row| row.into_record())
         else {
             return false;
         };
-        let mut owner_rows = active.all_type_records_with_id(&fact.owner);
-        if let Some(open) = owner_rows.open_for_language(&record.language) {
-            let _cause =
-                SemanticModelOverlay::record_open_proof(open, "model_callable_declaration");
+        // A joined owner reads the proven representative raw fact; the
+        // contributor's own sparse row cannot narrow the generic surface.
+        let callable_owner = crate::analyzer::semantic_model::ModelSymbolRef {
+            symbol_id: fact.owner.clone(),
+            provider: crate::analyzer::semantic_model::ModelProvider::from(&record.provenance),
+        };
+        let composed_owner = owner_symbol.composed_identity();
+        let default_cancellation = CancellationToken::new();
+        let mapping_cancellation = cancellation.unwrap_or(&default_cancellation);
+        let mapped_owner = overlay.model_canonical_ref(
+            &callable_owner,
+            &active.model_provider_selection(),
+            mapping_cancellation,
+        );
+        if owner_symbol.is_authored_joined_owner()
+            && fact.owner == owner_symbol.id
+            && !matches!(&mapped_owner,
+                Ok(crate::analyzer::semantic_model::overlay::ModelRefMapping::Mapped(mapped))
+                    if *mapped == composed_owner.representative)
+        {
             return false;
         }
-        let Some(declaring_declaration) = owner_rows
-            .rows
-            .find(|row| row.shard.manifest.semantic_sha256 == record.provenance.pack_digest)
-            .map(|row| row.record)
-        else {
-            return false;
+        let declaring_declaration = if !owner_is_module
+            && fact.owner == owner_symbol.id
+            && matches!(mapped_owner,
+                Ok(crate::analyzer::semantic_model::overlay::ModelRefMapping::Mapped(ref mapped))
+                    if *mapped == composed_owner.representative)
+        {
+            let Some(declaration) = &owner_declaration else {
+                return false;
+            };
+            declaration.clone()
+        } else {
+            let mut owner_rows = active.all_type_records_with_id(&fact.owner);
+            if let Some(open) = owner_rows.open_for_language(&record.language) {
+                let _cause =
+                    SemanticModelOverlay::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelCallableDeclaration);
+                return false;
+            }
+            let Some(declaration) = owner_rows
+                .rows
+                .find(|row| row.shard.manifest.semantic_sha256 == record.provenance.pack_digest)
+                .map(|row| row.into_record())
+            else {
+                return false;
+            };
+            declaration
         };
         if declaring_declaration.type_kind == crate::analyzer::semantic_model::TypeKind::Module {
             has_applicable = true;
             continue;
         }
         if !declaring_declaration.type_parameters.is_empty() {
+            if record_stops {
+                crate::analyzer::rust::std_types::incomplete_proof(
+                    "external_receiver_type_arguments_unknown",
+                );
+            }
+            return false;
+        }
+        if fact.implemented_trait.is_some()
+            && !matches!(
+                crate::analyzer::rust::trait_applicability::trait_member_applicability(
+                    &owner_symbol,
+                    &declaring_declaration,
+                    &crate::analyzer::semantic_model::TypeRef::Unknown,
+                    Some(&fact),
+                ),
+                crate::analyzer::rust::trait_applicability::InherentMemberApplicability::Applicable
+            )
+        {
             if record_stops {
                 crate::analyzer::rust::std_types::incomplete_proof(
                     "external_receiver_type_arguments_unknown",
@@ -2135,14 +3175,16 @@ fn rust_external_callable_declaration<'analyzer>(
                     .is_some_and(|bounds| bounds.iter().any(|bound| !bound.maybe)))
         {
             let declaring_owner = if owner_symbol.id == fact.owner
-                && owner_symbol.provenance.pack_digest == record.provenance.pack_digest
+                && matches!(&mapped_owner,
+                    Ok(crate::analyzer::semantic_model::overlay::ModelRefMapping::Mapped(mapped))
+                        if *mapped == composed_owner.representative)
             {
                 owner_symbol.clone()
             } else {
                 let candidates = overlay.symbols_with_id_in_family(&fact.owner, "rust");
                 if let SemanticModelOverlayDisposition::Open(open) = candidates.disposition {
                     let _cause =
-                        SemanticModelOverlay::record_open_proof(open, "model_callable_declaration");
+                        SemanticModelOverlay::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelCallableDeclaration);
                     return false;
                 }
                 let mut matched = candidates.records.into_iter().filter(|symbol| {
@@ -2220,7 +3262,7 @@ fn consume_unmodeled_std_path_proof(answer: Result<bool, FamilyOpen>) -> Option<
         Ok(answer) => Some(answer),
         Err(open) => {
             let _cause =
-                SemanticModelOverlay::record_open_proof(open, "external_model_unavailable");
+                SemanticModelOverlay::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ExternalModelUnavailable);
             // An Open cannot establish unmodeled std absence.
             None
         }
@@ -2400,17 +3442,16 @@ pub(crate) fn rust_call_written_arity(tree: &Tree, callee_start_byte: usize) -> 
 #[cfg(test)]
 mod probe_completion_tests {
     use super::*;
-    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, IAnalyzer};
     use brokk_bifrost_analysis::analyzer::{MultiAnalyzer, QueryReadIncomplete};
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
-    #[hardwon("#14842: a topology-preserving overlay retained the old extern crate alias target")]
-    fn absolute_root_refuses_an_overlaid_extern_crate_alias() {
+    #[hardwon("#14842: a stale extern crate alias target survived a source edit")]
+    fn absolute_root_follows_a_saved_extern_crate_alias() {
         use crate::RustAnalyzer;
         use crate::inline_project::InlineTestProject;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
         let project = InlineTestProject::with_language(Language::Rust)
             .file(
@@ -2429,14 +3470,14 @@ mod probe_completion_tests {
             let factory =
                 native_points::RustDefinitionOperationFactory::new(analyzer, &cancellation)
                     .unwrap();
-            let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            let SelectedOperationOpenOutcome::Ready(operation) =
                 factory.open(&cancellation).unwrap()
             else {
                 panic!("absolute root requires a selected Rust operation");
             };
             selected_absolute_root(
                 analyzer,
-                &operation,
+                &*operation,
                 &child,
                 "dep",
                 ResolutionNamespace::Type,
@@ -2448,16 +3489,17 @@ mod probe_completion_tests {
             Some(RustAbsoluteRoot::External(vec!["foo".to_owned()]))
         );
 
-        let overlay = OverlayProject::new(project.project_dyn());
-        assert!(overlay.set(
-            project.file("src/lib.rs").abs_path(),
-            "extern crate bar as dep;\nmod child;\n".to_owned()
-        ));
-        let analyzer = base.clone_with_project(Arc::new(overlay.snapshot()));
+        project
+            .file("src/lib.rs")
+            .write("extern crate bar as dep;\nmod child;\n")
+            .unwrap();
+        // A saved root binder edit re-lists and re-derives this generation.
+        let analyzer = base.update_all();
         let selected = answer(&analyzer);
-        assert!(
-            selected.is_none(),
-            "the absolute root reader cannot certify a changed root binder: {selected:?}"
+        assert_eq!(
+            selected,
+            Some(RustAbsoluteRoot::External(vec!["bar".to_owned()])),
+            "a saved root binder edit must reach the absolute root reader"
         );
     }
 
@@ -2474,12 +3516,11 @@ mod probe_completion_tests {
         use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
             SemanticModelActivationEvidence, SemanticModelActivationRequest,
             SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome,
-            acquire_active_semantic_models,
         };
         use brokk_bifrost_analysis::analyzer::semantic_model::{
             CatalogCoordinate, CompilerOptions, SourceFormat, compile_source,
         };
-        use brokk_bifrost_analysis::analyzer::store::model_catalog::{
+        use brokk_bifrost_store::analyzer::store::model_catalog::{
             CatalogRowReader, OwnedCatalogRows,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2493,12 +3534,12 @@ mod probe_completion_tests {
             fn row_error(
                 &self,
                 operation: &'static str,
-                error: brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogRowError,
-            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
-            {
-                brokk_bifrost_analysis::analyzer::store::model_catalog::catalog_row_error(
+                error: brokk_bifrost_store::analyzer::store::model_catalog::CatalogRowError,
+            ) -> brokk_bifrost_store::analyzer::store::model_catalog::CatalogReadError {
+                brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(
                     operation, error,
                 )
+                .into()
             }
 
             fn owned_rows(
@@ -2506,20 +3547,28 @@ mod probe_completion_tests {
                 statement: &str,
                 _bindings: &[(
                     &str,
-                    brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogParam<'_>,
+                    brokk_bifrost_store::analyzer::store::model_catalog::CatalogParam<'_>,
                 )],
                 _cancellation: &CancellationToken,
-            ) -> Result<OwnedCatalogRows, CatalogError> {
-                if statement.contains(statements::SUMMARY_MEMBER.trim_end().trim_end_matches(';')) {
-                    self.calls.fetch_add(1, Ordering::Relaxed);
-                    if let Some(open) = *self.open.lock().unwrap() {
-                        return Err(CatalogError::FamilyOpen(open));
+            ) -> std::result::Result<
+                OwnedCatalogRows,
+                brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogReadError,
+            > {
+                let result: Result<OwnedCatalogRows, CatalogError> = 'catalog_read: {
+                    if statement
+                        .contains(statements::SUMMARY_MEMBER.trim_end().trim_end_matches(';'))
+                    {
+                        self.calls.fetch_add(1, Ordering::Relaxed);
+                        if let Some(open) = *self.open.lock().unwrap() {
+                            break 'catalog_read Err(CatalogError::FamilyOpen(open));
+                        }
                     }
-                }
-                Ok(OwnedCatalogRows {
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                })
+                    Ok(OwnedCatalogRows {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                    })
+                };
+                result.map_err(Into::into)
             }
         }
 
@@ -2573,6 +3622,7 @@ mod probe_completion_tests {
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 package: Some(CatalogCoordinate {
@@ -2589,13 +3639,14 @@ mod probe_completion_tests {
             controls: Vec::new(),
             limits: SemanticModelRuntimeLimits::default(),
         };
-        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = acquire_active_semantic_models(
+        let (activation_outcome, activation_read) = brokk_bifrost_analysis::analyzer::semantic_model::acquire_active_semantic_models_with_read(
             &analyzer,
             &catalog,
             None,
             &request,
             &CancellationToken::new(),
-        ) else {
+        );
+        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = activation_outcome else {
             panic!("the test-only Rust declaration pack must activate");
         };
         assert!(
@@ -2611,9 +3662,9 @@ mod probe_completion_tests {
             (vec!["std".into(), "Marker".into()], false),
             (vec!["other".into()], false),
         ] {
-            let outer = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            let outer = AnalyzerQueryScope::with_semantic_model_activation_read(
                 &analyzer,
-                Some(Arc::clone(&snapshot)),
+                activation_read.clone(),
             );
             assert_eq!(
                 rust_external_identity_is_unmodeled_std_path(&analyzer, &owner, "stdout"),
@@ -2628,7 +3679,12 @@ mod probe_completion_tests {
         });
         let selected = snapshot.test_with_question_reader(fault.clone());
         let cell = brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new();
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+            64 * 1024 * 1024,
+        );
         let cache = brokk_bifrost_analysis::analyzer::common::build_replayable_query_cache(
+            &budget,
+            "rust.test.external_calls",
             |_: &Option<bool>| 0,
         );
         let key = ("std.io", "stdout");
@@ -2640,9 +3696,12 @@ mod probe_completion_tests {
             None,
         ] {
             *fault.open.lock().unwrap() = open;
-            let _outer = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            let _outer = AnalyzerQueryScope::with_semantic_model_activation_read(
                 &analyzer,
-                Some(Arc::clone(&selected)),
+                SemanticModelActivationRead::for_test(
+                    Some(Arc::clone(&selected)),
+                    SemanticModelOverlayStatus::Ready,
+                ),
             );
             let before = fault.calls.load(Ordering::Relaxed);
             let fill = || {
@@ -2664,6 +3723,7 @@ mod probe_completion_tests {
                             value,
                             reason,
                             cause,
+                            ..
                         },
                     ) => {
                         assert!(value.is_none());
@@ -2796,7 +3856,11 @@ mod probe_completion_tests {
             let outer = AnalyzerQueryScope::new(&analyzer);
             let probe = ExternalCallProbe::capture(&analyzer, || {
                 crate::analyzer::rust::std_types::completed_proof(&analyzer, None, || {
-                    crate::analyzer::rust::std_types::operational_proof_stop("depth_limit", brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Budget);
+                    crate::analyzer::rust::std_types::operational_proof_stop(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                            "depth_limit",
+                        ),
+                    );
                     probe_value
                 })
                 .into_value()
@@ -2807,13 +3871,287 @@ mod probe_completion_tests {
                 outer.read_completion(),
                 if incomplete {
                     Err(QueryReadIncomplete::ProofStopped {
-                        reason: "depth_limit",
-                        cause: Some(brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Budget),
+                        stop:
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                                "depth_limit",
+                            ),
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
                     })
                 } else {
                     Ok(())
                 }
             );
+        }
+    }
+
+    #[test]
+    #[hardwon("#16490: a callable borrowed another provider's nongeneric owner declaration")]
+    fn callable_keeps_its_declaring_providers_generic_owner() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogCoordinate, CatalogOptions, CompilerOptions, SemanticModelActivationEvidence,
+            SemanticModelActivationRequest, SemanticModelRuntimeLimits,
+            SemanticModelRuntimeOutcome, SemanticPackCatalog, SessionPackSource,
+            SessionPackSourceKind, SourceFormat, acquire_active_semantic_models, compile_source,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
+        for generic in [false, true] {
+            let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname='owner_fixture'\nversion='0.1.0'\nedition='2021'\n",
+                )
+                .file("src/lib.rs", "pub fn run() {}\n")
+                .build();
+            let (workspace, _rust) =
+                crate::analyzer::rust::test_support::certified_analyzer(project.root());
+            let analyzer = workspace.analyzer();
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            for visible in [true, false] {
+                let id = if visible {
+                    "fixture.rust.visible-owner"
+                } else {
+                    "fixture.rust.callable-owner"
+                };
+                let source = serde_json::json!({
+                    "schema_version": crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION,
+                    "pack_id":id, "version":"1.0.0", "producer":{"name":"test-only", "version":"1.0.0"},
+                    "language":"rust", "ecosystem":"cargo", "compatibility":{"toolchains":[]},
+                    "provenance":{"source":"test-only provider-scoped owner"}, "license":"NOASSERTION",
+                    "completeness":"partial", "safety":{"generated_code_only":false,"review_required":false},
+                    "shards":[{"id":"main", "activation": if visible { serde_json::json!([{"package":{"name":"owner_fixture","version":"=0.1.0"}}]) } else { serde_json::json!([{}]) },
+                    "payload":{"kind":"declaration_facts", "types":[{
+                        "id":"cookie.root", "name":"cookie", "type_kind":"module", "visibility":"public",
+                        "locator":{"kind":"artifact", "path":"lib.rs", "symbol":"cookie"}
+                    },{
+                        "id":"cookie.widget", "name":"cookie.Widget", "type_kind":"struct", "visibility":"public",
+                        "type_parameters": if !visible && generic { vec!["T"] } else { vec![] },
+                        "locator":{"kind":"artifact", "path":"lib.rs", "symbol":"cookie.Widget"}
+                    }], "members": if visible { serde_json::json!([]) } else { serde_json::json!([{
+                        "id":"cookie.widget.make", "owner":"cookie.widget", "name":"make", "member_kind":"method",
+                        "visibility":"public", "is_static":true, "callable_family_complete":true,
+                        "signature":{"parameters":[]}, "locator":{"kind":"artifact", "path":"lib.rs", "symbol":"cookie.Widget.make"}
+                    }]) }}}]
+                });
+                let pack = compile_source(
+                    SourceFormat::Json,
+                    &serde_json::to_vec(&source).unwrap(),
+                    &CompilerOptions::default(),
+                )
+                .unwrap();
+                catalog
+                    .register_compiled_pack(
+                        &pack,
+                        &SessionPackSource {
+                            kind: SessionPackSourceKind::EphemeralWorkspace,
+                            source_id: id.into(),
+                        },
+                    )
+                    .unwrap();
+            }
+            let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation:
+                    crate::analyzer::semantic_model::HostActivationContext::library_none(),
+                bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+                approximate_standard_libraries: vec![],
+                evidence: vec![SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "rust".into(),
+                    ecosystem: "cargo".into(),
+                    package: Some(CatalogCoordinate {
+                        name: "owner_fixture".into(),
+                        version: Some(semver::Version::new(0, 1, 0)),
+                    }),
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: vec![],
+                }],
+                controls: vec![],
+                limits: SemanticModelRuntimeLimits::default(),
+            };
+            let cancellation = CancellationToken::new();
+            let SemanticModelRuntimeOutcome::Ready { snapshot, .. } =
+                acquire_active_semantic_models(analyzer, &catalog, None, &request, &cancellation)
+            else {
+                panic!("fixture activation");
+            };
+            let _scope = AnalyzerQueryScope::with_semantic_model_input(
+                analyzer,
+                crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                    crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                        Some(snapshot),
+                        crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                    ),
+                ),
+            );
+            let overlay = analyzer.semantic_model_overlay_read().published().unwrap();
+            let owner = RustOverlayCrates::new(Some(&overlay))
+                .referenceable_owner("cookie.Widget")
+                .unwrap();
+            // Agreeing same-ID owners now publish one representative, while
+            // retaining the formerly visible provider as a contributor.
+            assert!(owner.is_authored_joined_owner());
+            let identity = owner.composed_identity();
+            assert!(
+                std::iter::once(&identity.representative)
+                    .chain(&identity.contributors)
+                    .any(|reference| reference.provider.pack_id == "fixture.rust.visible-owner")
+            );
+            assert!(
+                std::iter::once(&identity.representative)
+                    .chain(&identity.contributors)
+                    .any(|reference| reference.provider.pack_id == "fixture.rust.callable-owner")
+            );
+            let matched = rust_external_callable_match_with_overlay(
+                &overlay,
+                "cookie.Widget",
+                "make",
+                0,
+                false,
+                Some(&cancellation),
+            )
+            .expect("the foreign provider's callable must reach declaration certification");
+            assert_eq!(matched.records.len(), 1);
+            assert_eq!(
+                matched.records[0].provenance.pack_id,
+                "fixture.rust.callable-owner"
+            );
+            let factory =
+                native_points::RustDefinitionOperationFactory::new(analyzer, &cancellation)
+                    .unwrap();
+            let SelectedOperationOpenOutcome::Ready(mut operation) =
+                factory.open(&cancellation).unwrap()
+            else {
+                panic!("selected Rust operation");
+            };
+            assert_eq!(
+                rust_external_callable_declaration(
+                    analyzer,
+                    &["cookie".into(), "Widget".into()],
+                    "make",
+                    0,
+                    &factory,
+                    &mut *operation,
+                    false,
+                    Some(&cancellation)
+                ),
+                !generic
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#15892: imported function proofs retain their model or exact basis")]
+    fn imported_functions_keep_producer_basis() {
+        use crate::analyzer::usages::get_definition::rust::RustExternalBasis;
+        use brokk_bifrost_analysis::analyzer::QueryScope;
+        use brokk_bifrost_analysis::analyzer::languages::{
+            ExternalCalleeFileEvidence, ExternalCalleeSite,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            CatalogOptions, SemanticPackCatalog, SessionPackSource, SessionPackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelActivationEvidence, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome,
+            acquire_active_semantic_models,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogCoordinate, CompilerOptions, SourceFormat, compile_source,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
+
+        let source = "mod modeled { use cookie::make; pub fn run() { let _ = make(); } }\nmod standard { use std::env::var; pub fn run() { let _ = var(\"KEY\"); } }\n";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname='binder_fixture'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncookie='1'\n")
+            .file("src/lib.rs", source)
+            .build();
+        let (workspace, rust) =
+            crate::analyzer::rust::test_support::certified_analyzer(project.root());
+        let analyzer = workspace.analyzer();
+        let pack = serde_json::json!({
+            "schema_version": 18, "pack_id":"fixture.rust.binder", "version":"1.0.0",
+            "producer":{"name":"test", "version":"1.0.0"}, "language":"rust", "ecosystem":"cargo",
+            "compatibility":{"toolchains":[]}, "provenance":{"source":"test", "revision":"1"},
+            "license":"Apache-2.0", "completeness":"partial", "safety":{"generated_code_only":false,"review_required":false},
+            "shards":[{"id":"main", "activation":[{"targets":[],"configurations":[]}], "payload":{
+                "kind":"declaration_facts", "types":[{"id":"cookie.module", "name":"cookie", "type_kind":"module", "visibility":"public", "locator":{"kind":"artifact","path":"src/lib.rs","symbol":"cookie"}}],
+                "members":[{"id":"cookie.make","owner":"cookie.module","name":"make","member_kind":"function","visibility":"public","is_static":true,"callable_family_complete":true,"signature":{"parameters":[]},"locator":{"kind":"artifact","path":"src/lib.rs","symbol":"cookie.make"}}]
+            }}]
+        });
+        let compiled = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&pack).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        catalog
+            .register_compiled_pack(
+                &compiled,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::EphemeralWorkspace,
+                    source_id: "binder test".into(),
+                },
+            )
+            .unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            approximate_standard_libraries: Vec::new(),
+            evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,language:"rust".into(), ecosystem:"cargo".into(), package:Some(CatalogCoordinate{name:"binder_fixture".into(),version:Some(semver::Version::new(0,1,0))}), module:None, toolchain:None, target:None, configuration:None, production_input_digest:None, verified_raw_artifacts:Vec::new()}],
+            controls:Vec::new(), limits:SemanticModelRuntimeLimits::default(),
+        };
+        let cancellation = CancellationToken::default();
+        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } =
+            acquire_active_semantic_models(analyzer, &catalog, None, &request, &cancellation)
+        else {
+            panic!("test model must activate")
+        };
+        let scope = AnalyzerQueryScope::with_semantic_model_input(
+            analyzer,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::Activation(
+                brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(snapshot),
+                    brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                ),
+            ),
+        );
+        let file = project.file("src/lib.rs");
+        let prepared = rust.prepared_syntax(scope.token(), &file).unwrap();
+        let file_evidence = ExternalCalleeFileEvidence::default();
+        for (call, expected) in [
+            ("make();", RustExternalBasis::ModelDeclared),
+            ("var(\"KEY\");", RustExternalBasis::ResolverExact),
+        ] {
+            let start = source.find(call).unwrap();
+            let site = ExternalCalleeSite {
+                source,
+                tree: prepared.tree(),
+                callee_start_byte: start,
+                file_evidence: &file_evidence,
+            };
+            for binder_only in [true, false] {
+                let factory =
+                    native_points::RustDefinitionOperationFactory::new(analyzer, &cancellation)
+                        .unwrap();
+                let SelectedOperationOpenOutcome::Ready(mut operation) =
+                    factory.open(&cancellation).unwrap()
+                else {
+                    panic!("selected Rust operation")
+                };
+                let proof = if binder_only {
+                    crate::analyzer::rust::expand_rust_imported_external_callee_binder_only_proof_recording_with_operation(analyzer, &file, "", Some(&site), &factory, &mut *operation, None)
+                } else {
+                    crate::analyzer::rust::expand_rust_imported_external_callee_attempt_inner(analyzer, &file, Some(&site), &factory, &mut *operation, true, None).into_value()
+                }.expect("named import must prove external callee");
+                assert_eq!(proof.basis, expected, "{call}, binder_only={binder_only}");
+            }
         }
     }
 }

@@ -292,12 +292,41 @@ fn spawn_process(request: &BoundedProcessRequest) -> Result<OwnedProcess, String
 
 fn spawn_process_once(request: &BoundedProcessRequest) -> std::io::Result<OwnedProcess> {
     let mut builder = Command::new(&request.program);
-    if request.clear_env {
+    #[cfg(unix)]
+    let inherit_path = request.clear_env
+        && request
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value)
+            == std::env::var_os("PATH").as_ref();
+    #[cfg(not(unix))]
+    let inherit_path = false;
+    if inherit_path {
+        // Leaving PATH untouched permits std to use posix_spawnp for bare names.
+        // Remove all other non-allowlisted inherited variables at spawn time.
+        // Enumeration and std's environment capture are separate: this relies on
+        // no runtime environment mutation (set_var is unsafe with other threads).
+        // A concurrently added variable could otherwise reach the child, unlike
+        // the env_clear path.
+        for (key, _) in std::env::vars_os() {
+            if key != "PATH" && !request.env.iter().any(|(allowed, _)| *allowed == key) {
+                builder.env_remove(key);
+            }
+        }
+    } else if request.clear_env {
         builder.env_clear();
     }
     builder
         .args(&request.args)
-        .envs(request.env.iter().cloned())
+        .envs(
+            request
+                .env
+                .iter()
+                .filter(|(key, _)| !inherit_path || key != "PATH")
+                .cloned(),
+        )
         .current_dir(&request.cwd)
         .stdin(if request.stdin.is_some() {
             Stdio::piped()
@@ -307,7 +336,31 @@ fn spawn_process_once(request: &BoundedProcessRequest) -> std::io::Result<OwnedP
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    OwnedProcess::spawn(&mut builder)
+    let result = OwnedProcess::spawn(&mut builder);
+    #[cfg(unix)]
+    if inherit_path
+        && result
+            .as_ref()
+            .is_err_and(|err| err.raw_os_error() == Some(libc::ENOEXEC))
+    {
+        // execvp falls back to /bin/sh for executable files without a shebang;
+        // posix_spawnp does not. Retry using the original execvp path.
+        let mut fallback = Command::new(&request.program);
+        fallback
+            .env_clear()
+            .args(&request.args)
+            .envs(request.env.iter().cloned())
+            .current_dir(&request.cwd)
+            .stdin(if request.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        return OwnedProcess::spawn(&mut fallback);
+    }
+    result
 }
 
 fn format_spawn_error(request: &BoundedProcessRequest, err: std::io::Error) -> String {
@@ -1005,6 +1058,172 @@ mod tests {
             );
             let path = std::env::var("PATH").expect("the test runner has a PATH");
             assert!(inherited.contains(&format!("PATH={path}")), "{inherited:?}");
+        }
+
+        #[test]
+        #[hardwon("#16197: clearing and restoring PATH forced fork for hardened Git")]
+        fn hardened_environment_preserves_only_allowlisted_values() {
+            const MARKER: &str = "BIFROST_ENV_TEST_MODE";
+            if let Ok(mode) = std::env::var(MARKER) {
+                let temporary = tempfile::tempdir().unwrap();
+                let mut env = vec![(OsString::from("ALLOWED"), OsString::from("value"))];
+                match mode.as_str() {
+                    "inherited" => env.push(("PATH".into(), std::env::var_os("PATH").unwrap())),
+                    "override" => env.push(("PATH".into(), "/override".into())),
+                    "missing" => assert!(std::env::var_os("PATH").is_none()),
+                    _ => panic!("unexpected mode"),
+                }
+                let request = BoundedProcessRequest {
+                    program: "/usr/bin/env".into(),
+                    args: vec![],
+                    env,
+                    clear_env: true,
+                    ..shell_request("", None, temporary.path())
+                };
+                let output = run_bounded_process(&request, || false).unwrap();
+                assert!(output.status.success());
+                let mut actual: Vec<_> = String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                actual.sort();
+                let mut expected = vec!["ALLOWED=value".to_owned()];
+                if mode == "inherited" {
+                    expected.push(format!("PATH={}", std::env::var("PATH").unwrap()));
+                }
+                if mode == "override" {
+                    expected.push("PATH=/override".to_owned());
+                }
+                expected.sort();
+                assert_eq!(actual, expected);
+                return;
+            }
+            for mode in ["inherited", "override", "missing"] {
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command.arg("--exact").arg("process::tests::unix::hardened_environment_preserves_only_allowlisted_values")
+                    .env(MARKER, mode)
+                    .env("GIT_DIR", "hostile").env("GIT_WORK_TREE", "hostile")
+                    .env("GIT_CONFIG_GLOBAL", "hostile").env("GIT_SSH_COMMAND", "hostile")
+                    .env("LD_PRELOAD", "").env("BIFROST_TEST_LEAK", "hostile");
+                if mode == "missing" {
+                    command.env_remove("PATH");
+                } else {
+                    command.env("PATH", "/usr/bin:/bin");
+                }
+                assert!(command.status().unwrap().success(), "mode {mode}");
+            }
+        }
+
+        // glibc's execvp runs a shebangless executable through /bin/sh and its
+        // posix_spawnp does not; musl's execvp has no such fallback.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[test]
+        #[hardwon("#16197: posix_spawnp must retain execvp's shebangless script fallback")]
+        fn inherited_path_runs_shebangless_executable() {
+            use std::os::unix::fs::PermissionsExt;
+
+            const MARKER: &str = "BIFROST_SHEBANGLESS_CHILD";
+            if std::env::var_os(MARKER).is_some() {
+                let temporary = tempfile::tempdir().unwrap();
+                let request = BoundedProcessRequest {
+                    program: "bifrost-shebangless-test".into(),
+                    args: vec![],
+                    env: vec![("PATH".into(), std::env::var_os("PATH").unwrap())],
+                    clear_env: true,
+                    ..shell_request("", None, temporary.path())
+                };
+                let output = run_bounded_process(&request, || false).unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(output.stdout, b"shebangless-ok\n");
+                return;
+            }
+            let temporary = tempfile::tempdir().unwrap();
+            let script = temporary.path().join("bifrost-shebangless-test");
+            std::fs::write(&script, "printf 'shebangless-ok\\n'\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("process::tests::unix::inherited_path_runs_shebangless_executable")
+                .env(MARKER, "1")
+                .env("PATH", temporary.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        #[test]
+        #[hardwon("#16197: preserving inherited PATH must allow bare-name posix_spawnp")]
+        fn inherited_path_avoids_fork() {
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            eprintln!("skipped: fork detection is specific to Linux glibc");
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static FORKS: AtomicUsize = AtomicUsize::new(0);
+                unsafe extern "C" fn before_fork() {
+                    FORKS.fetch_add(1, Ordering::Relaxed);
+                }
+                const MARKER: &str = "BIFROST_FORK_PROBE_CHILD";
+                if std::env::var_os(MARKER).is_none() {
+                    let status = Command::new(std::env::current_exe().unwrap())
+                        .arg("--exact")
+                        .arg("process::tests::unix::inherited_path_avoids_fork")
+                        .env(MARKER, "1")
+                        .env("PATH", "/usr/bin:/bin")
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                    return;
+                }
+                if unsafe {
+                    libc::dlsym(
+                        libc::RTLD_DEFAULT,
+                        c"posix_spawn_file_actions_addchdir_np".as_ptr(),
+                    )
+                }
+                .is_null()
+                {
+                    eprintln!("skipped: glibc posix_spawn addchdir is unavailable");
+                    return;
+                }
+                assert_eq!(
+                    unsafe { libc::pthread_atfork(Some(before_fork), None, None) },
+                    0
+                );
+                let temporary = tempfile::tempdir().unwrap();
+                let path = std::env::var_os("PATH").unwrap();
+                let request = BoundedProcessRequest {
+                    program: "true".into(),
+                    args: vec![],
+                    env: vec![("PATH".into(), path.clone())],
+                    clear_env: true,
+                    ..shell_request("", None, temporary.path())
+                };
+                let before = FORKS.load(Ordering::Relaxed);
+                assert!(
+                    run_bounded_process(&request, || false)
+                        .unwrap()
+                        .status
+                        .success()
+                );
+                assert_eq!(
+                    FORKS.load(Ordering::Relaxed),
+                    before,
+                    "fast path called fork"
+                );
+
+                let mut old = Command::new("true");
+                old.env_clear()
+                    .env("PATH", path)
+                    .current_dir(temporary.path());
+                let mut child = OwnedProcess::spawn(&mut old).unwrap();
+                assert!(child.wait().unwrap().success());
+                assert!(
+                    FORKS.load(Ordering::Relaxed) > before,
+                    "positive control did not call fork"
+                );
+            }
         }
 
         #[test]

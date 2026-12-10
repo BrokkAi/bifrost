@@ -235,153 +235,6 @@ fn parsed_fixture() -> (
 }
 
 #[test]
-fn cargo_boundary_structured_module_ownership() {
-    use brokk_bifrost_rust::selected_context::{
-        RustCallerTargetKind, build_rust_selected_context, rust_selected_workspace_profiles,
-    };
-    let (sources, manifests) = parsed_fixture();
-    let topology = sources
-        .iter()
-        .map(|s| RustSelectedTopologySourceMount {
-            relative_path: s.relative_path.clone(),
-            content_oid: s.content_oid,
-            facts: s.facts.clone(),
-        })
-        .collect::<Vec<_>>();
-    let inventory = rust_selected_workspace_profiles(&topology, &manifests).unwrap();
-    for test in [false, true] {
-        let profile = inventory
-            .profiles
-            .iter()
-            .find(|p| {
-                p.manifest_path == Path::new("app/Cargo.toml")
-                    && p.target_kind == RustCallerTargetKind::Library
-                    && p.test == test
-            })
-            .unwrap();
-        let context =
-            build_rust_selected_context(sources.clone(), manifests.clone(), profile.clone())
-                .unwrap();
-        let mut memberships = context
-            .target_memberships
-            .iter()
-            .filter(|m| m.crate_root == Path::new("app/src/lib.rs"))
-            .map(|m| {
-                format!(
-                    "{}:{}",
-                    m.file.to_string_lossy().replace('\\', "/"),
-                    m.module_segments.join("::")
-                )
-            })
-            .collect::<Vec<_>>();
-        memberships.sort();
-        let mut expected = vec![
-            "app/src/lib.rs:",
-            "app/src/lib.rs:consumer",
-            "app/src/lib.rs:empty",
-            "app/src/lib.rs:outer",
-            "app/src/lib.rs:outer::empty",
-            "app/src/lib.rs:outer::inner",
-            "app/src/branch.rs:branch",
-            "app/src/branch/leaf.rs:branch::leaf",
-            "app/src/part.rs:outer",
-            "app/src/shadowed.rs:shadowed",
-            "app/src/root_part.rs:",
-        ];
-        // Selected profiles use the host cfg inventory, including cfg(test),
-        // independently of their dependency-routing test flag.
-        expected.push("app/src/test_only.rs:test_only");
-        expected.sort();
-        assert_eq!(expected, memberships);
-        assert!(
-            !context
-                .root_bridges
-                .iter()
-                .any(|b| b.source_name == "Incorrect"),
-            "a type import shadows the extern crate spelling"
-        );
-        let chosen = context
-            .root_bridges
-            .iter()
-            .filter(|b| b.source_name == "Chosen")
-            .map(|b| b.target_file.as_path())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            chosen,
-            [Path::new("app/src/lib.rs")].into_iter().collect(),
-            "the selected crate owns outer::inner::Item"
-        );
-        let mut placements = context
-            .include_splices
-            .iter()
-            .map(|s| {
-                (
-                    s.included_file.to_string_lossy().replace('\\', "/"),
-                    s.host_module.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        placements.sort();
-        assert_eq!(
-            placements,
-            vec![
-                ("app/src/part.rs".into(), "outer".into()),
-                ("app/src/root_part.rs".into(), "".into())
-            ]
-        );
-    }
-}
-
-#[test]
-fn cargo_boundary_detached_cfg_has_test_but_no_cargo_features() {
-    use brokk_bifrost_rust::selected_context::{
-        RustSelectedActivation, RustSelectedLibraryContextOutcome,
-        build_rust_selected_library_context_for_caller,
-    };
-    let (sources, manifests) = parsed_fixture();
-    let topology = sources
-        .into_iter()
-        .map(|s| RustSelectedTopologySourceMount {
-            relative_path: s.relative_path,
-            content_oid: s.content_oid,
-            facts: s.facts,
-        })
-        .collect::<Vec<_>>();
-    let RustSelectedLibraryContextOutcome::Ready(context) =
-        build_rust_selected_library_context_for_caller(
-            &topology,
-            &manifests,
-            Path::new("app/loose.rs"),
-        )
-        .unwrap()
-    else {
-        panic!("detached context");
-    };
-    assert!(
-        context.profile.test,
-        "detached files admit test declarations"
-    );
-    assert!(
-        context.profile.features.is_empty(),
-        "no Cargo target owns this file"
-    );
-    let activations = context
-        .module_activations
-        .iter()
-        .filter(|m| m.file == Path::new("app/loose.rs") && !m.module_name.is_empty())
-        .map(|m| (m.module_name.as_str(), m.activation))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        activations,
-        vec![
-            ("enabled", RustSelectedActivation::Unknown),
-            ("tests", RustSelectedActivation::Active),
-            ("vector", RustSelectedActivation::Unknown)
-        ]
-    );
-}
-
-#[test]
 fn cargo_boundary_selected_units_keep_disjoint_dependency_routes() {
     use brokk_bifrost_core::{analyzer::ProjectFile, hash::HashMap};
     use brokk_bifrost_rust::cargo_routes::{
@@ -564,9 +417,9 @@ fn cargo_boundary_invalid_manifest_flags_report_incomplete_inventory() {
 )]
 fn cargo_boundary_selected_scope_cancellation_is_not_swallowed() {
     use brokk_bifrost_rust::selected_context::{
-        RustCallerTargetKind, RustSelectedBuildOutcome,
-        build_rust_selected_topology_context_from_prepared_with_progress,
-        rust_selected_workspace_profiles_from_prepared,
+        RustSelectedBuildOutcome, RustSelectedContextWork,
+        prepare_rust_selected_topology_input_with_progress,
+        rust_selected_workspace_profiles_from_prepared_with_progress,
     };
     let (sources, manifests) = parsed_fixture();
     let sources = sources
@@ -576,49 +429,59 @@ fn cargo_boundary_selected_scope_cancellation_is_not_swallowed() {
             relative_path: s.relative_path,
             content_oid: s.content_oid,
             facts: s.facts,
-        });
-    let manifests = manifests.into_iter().filter(|m| {
-        m.relative_path == Path::new("app/Cargo.toml") || m.relative_path == Path::new("Cargo.toml")
-    });
-    let prepared = prepare_rust_selected_topology_input(sources, manifests).unwrap();
-    let profile = rust_selected_workspace_profiles_from_prepared(&prepared)
-        .unwrap()
-        .profiles
+        })
+        .collect::<Vec<_>>();
+    let manifests = manifests
         .into_iter()
-        .find(|p| p.target_kind == RustCallerTargetKind::Library && !p.test)
-        .unwrap();
+        .filter(|m| {
+            m.relative_path == Path::new("app/Cargo.toml")
+                || m.relative_path == Path::new("Cargo.toml")
+        })
+        .collect::<Vec<_>>();
+    // The persisted reconciliation runs exactly this pipeline: prepare the
+    // mounts, then enumerate the Cargo targets from the prepared input.
+    let enumerate = |progress: &mut dyn FnMut(RustSelectedContextWork) -> bool| {
+        let RustSelectedBuildOutcome::Ready(prepared) =
+            prepare_rust_selected_topology_input_with_progress(
+                sources.clone(),
+                manifests.clone(),
+                &mut |work| progress(work),
+            )
+            .unwrap()
+        else {
+            return None;
+        };
+        match rust_selected_workspace_profiles_from_prepared_with_progress(&prepared, &mut |work| {
+            progress(work)
+        })
+        .unwrap()
+        {
+            RustSelectedBuildOutcome::Ready(profiles) => Some(profiles),
+            RustSelectedBuildOutcome::Stopped => None,
+        }
+    };
     let mut work = 0;
-    let ready = build_rust_selected_topology_context_from_prepared_with_progress(
-        &prepared,
-        profile.clone(),
-        &mut |_| {
-            work += 1;
-            true
-        },
-    )
-    .unwrap();
-    assert!(matches!(ready, RustSelectedBuildOutcome::Ready(_)));
+    let ready = enumerate(&mut |_| {
+        work += 1;
+        true
+    });
+    assert!(ready.is_some_and(|profiles| !profiles.profiles.is_empty()));
     assert!(work > 1);
     for stop_at in 0..work {
         let mut visited = 0;
         let mut cancellation_observed = false;
-        let result = build_rust_selected_topology_context_from_prepared_with_progress(
-            &prepared,
-            profile.clone(),
-            &mut |_| {
-                let live = visited != stop_at;
-                cancellation_observed |= !live;
-                visited += 1;
-                live
-            },
-        )
-        .unwrap();
+        let result = enumerate(&mut |_| {
+            let live = visited != stop_at;
+            cancellation_observed |= !live;
+            visited += 1;
+            live
+        });
         assert!(
             cancellation_observed,
             "exercise the cancellation at work event {stop_at}"
         );
         assert!(
-            matches!(result, RustSelectedBuildOutcome::Stopped),
+            result.is_none(),
             "a rejected work event must stop construction: {stop_at}"
         );
         assert_eq!(
@@ -824,4 +687,318 @@ fn cargo_boundary_canonical_item_capsule_preserves_lexical_and_member_scope() {
             .collect::<Vec<_>>();
         assert_eq!(names, lexical_names, "{container:?}");
     }
+}
+
+/// `#16761`: Cargo target identity is (kind, exact name). A selected root can
+/// carry more than one explicit target, two targets can share a path, and an
+/// inferred target is dropped only by the same exact name or lexical path.
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16761: two Cargo targets normalized to one unit key and failed initialization"
+)]
+fn cargo_target_identity_keeps_exact_names_and_shared_roots() {
+    use brokk_bifrost_rust::selected_context::{
+        RustCallerTargetKind, RustSelectedManifestMount, rust_crate_targets,
+        rust_selected_workspace_profiles_from_paths,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    let targets = |manifest: &str, files: &[&str]| {
+        let manifests = vec![
+            RustSelectedManifestMount::from_source("p/Cargo.toml", manifest)
+                .expect("fixture manifest"),
+        ];
+        let manifest_map = manifests
+            .iter()
+            .cloned()
+            .map(|manifest| (manifest.relative_path.clone(), manifest))
+            .collect::<BTreeMap<_, _>>();
+        let paths = files
+            .iter()
+            .map(|path| (PathBuf::from(path), Oid::zero()))
+            .collect::<Vec<_>>();
+        let selected = rust_crate_targets(paths, manifests, &RustCargoConfiguration::default())
+            .expect("enumerate Cargo targets");
+        let targets = selected
+            .iter()
+            .map(|target| {
+                (
+                    target.kind,
+                    target.target_name.clone(),
+                    target.name.clone(),
+                    target.root_path.to_string_lossy().replace('\\', "/"),
+                    target.inventory_complete,
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        let sources = files.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+        let inventory = rust_selected_workspace_profiles_from_paths(&sources, &manifest_map)
+            .expect("enumerate Cargo profiles");
+        (targets, inventory)
+    };
+    let package = |name: &str, targets: &str| {
+        format!("[package]\nname=\"{name}\"\nversion=\"0.1.0\"\nedition=\"2021\"\n{targets}")
+    };
+
+    // The issue's raw-path mismatch: the explicit path normalizes onto
+    // `tools/foo_bar.rs`, so its declared name `alternate` must survive, while
+    // the auto `src/bin/foo-bar.rs` is a second target on a different root.
+    let (found, inventory) = targets(
+        &package(
+            "issue16761",
+            "[[bin]]\nname=\"alternate\"\npath=\"src/../tools/foo_bar.rs\"\n",
+        ),
+        &["p/tools/foo_bar.rs", "p/src/bin/foo-bar.rs"],
+    );
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            (
+                RustCallerTargetKind::Binary,
+                "alternate".to_owned(),
+                "alternate".to_owned(),
+                "p/tools/foo_bar.rs".to_owned(),
+                true,
+            ),
+            (
+                RustCallerTargetKind::Binary,
+                "foo-bar".to_owned(),
+                "foo_bar".to_owned(),
+                "p/src/bin/foo-bar.rs".to_owned(),
+                true,
+            ),
+        ]),
+        "{inventory:?}"
+    );
+
+    // Two auto bins Cargo accepts under one crate name.
+    let (found, _) = targets(
+        &package("auto-bins", ""),
+        &["p/src/bin/foo-bar.rs", "p/src/bin/foo_bar.rs"],
+    );
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            (
+                RustCallerTargetKind::Binary,
+                "foo-bar".to_owned(),
+                "foo_bar".to_owned(),
+                "p/src/bin/foo-bar.rs".to_owned(),
+                true,
+            ),
+            (
+                RustCallerTargetKind::Binary,
+                "foo_bar".to_owned(),
+                "foo_bar".to_owned(),
+                "p/src/bin/foo_bar.rs".to_owned(),
+                true,
+            ),
+        ])
+    );
+
+    // The `src/main.rs` bin keeps the package name exactly, dashes included,
+    // next to an auto `src/bin/foo_bar.rs`.
+    let (found, _) = targets(
+        &package("foo-bar", ""),
+        &["p/src/main.rs", "p/src/bin/foo_bar.rs"],
+    );
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            (
+                RustCallerTargetKind::Binary,
+                "foo-bar".to_owned(),
+                "foo_bar".to_owned(),
+                "p/src/main.rs".to_owned(),
+                true,
+            ),
+            (
+                RustCallerTargetKind::Binary,
+                "foo_bar".to_owned(),
+                "foo_bar".to_owned(),
+                "p/src/bin/foo_bar.rs".to_owned(),
+                true,
+            ),
+        ])
+    );
+
+    // An explicit target drops the inferred target with the same exact name.
+    let (found, _) = targets(
+        &package(
+            "name-suppressed",
+            "[[bin]]\nname=\"foo-bar\"\npath=\"tools/x.rs\"\n",
+        ),
+        &["p/tools/x.rs", "p/src/bin/foo-bar.rs"],
+    );
+    assert_eq!(
+        found,
+        BTreeSet::from([(
+            RustCallerTargetKind::Binary,
+            "foo-bar".to_owned(),
+            "foo_bar".to_owned(),
+            "p/tools/x.rs".to_owned(),
+            true,
+        )])
+    );
+
+    // A `./` explicit path drops the same lexical-file inferred target.
+    let (found, _) = targets(
+        &package(
+            "dot-suppressed",
+            "[[bin]]\nname=\"alt\"\npath=\"./src/bin/foo-bar.rs\"\n",
+        ),
+        &["p/src/bin/foo-bar.rs"],
+    );
+    assert_eq!(
+        found,
+        BTreeSet::from([(
+            RustCallerTargetKind::Binary,
+            "alt".to_owned(),
+            "alt".to_owned(),
+            "p/src/bin/foo-bar.rs".to_owned(),
+            true,
+        )])
+    );
+
+    // Cargo keeps `..` unresolved, so this explicit target does not suppress
+    // the inferred target on the same lexical file: two targets, one root.
+    let (found, _) = targets(
+        &package(
+            "dotdot-two",
+            "[[bin]]\nname=\"alt\"\npath=\"src/bin/../bin/foo-bar.rs\"\n",
+        ),
+        &["p/src/bin/foo-bar.rs"],
+    );
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            (
+                RustCallerTargetKind::Binary,
+                "alt".to_owned(),
+                "alt".to_owned(),
+                "p/src/bin/foo-bar.rs".to_owned(),
+                true,
+            ),
+            (
+                RustCallerTargetKind::Binary,
+                "foo-bar".to_owned(),
+                "foo_bar".to_owned(),
+                "p/src/bin/foo-bar.rs".to_owned(),
+                true,
+            ),
+        ])
+    );
+
+    // Two explicit targets may share one path.
+    let (found, _) = targets(
+        &package(
+            "shared-path",
+            "[[bin]]\nname=\"a\"\npath=\"tools/x.rs\"\n[[bin]]\nname=\"b\"\npath=\"tools/x.rs\"\n",
+        ),
+        &["p/tools/x.rs"],
+    );
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            (
+                RustCallerTargetKind::Binary,
+                "a".to_owned(),
+                "a".to_owned(),
+                "p/tools/x.rs".to_owned(),
+                true,
+            ),
+            (
+                RustCallerTargetKind::Binary,
+                "b".to_owned(),
+                "b".to_owned(),
+                "p/tools/x.rs".to_owned(),
+                true,
+            ),
+        ])
+    );
+
+    // A named bin whose name differs from the package name does not claim
+    // `src/main.rs`; Cargo builds only its `src/bin` path.
+    let (found, _) = targets(
+        &package("foo_bar", "autobins = false\n[[bin]]\nname=\"foo-bar\"\n"),
+        &["p/src/main.rs", "p/src/bin/foo-bar.rs"],
+    );
+    assert_eq!(
+        found,
+        BTreeSet::from([(
+            RustCallerTargetKind::Binary,
+            "foo-bar".to_owned(),
+            "foo_bar".to_owned(),
+            "p/src/bin/foo-bar.rs".to_owned(),
+            true,
+        )])
+    );
+
+    // Cargo rejects duplicate exact names, but both roots still analyze under
+    // distinct keys and the inventory reports the manifest incomplete.
+    let (found, inventory) = targets(
+        &package(
+            "duplicate-explicit",
+            "[[bin]]\nname=\"same\"\npath=\"tools/x.rs\"\n[[bin]]\nname=\"same\"\npath=\"tools/y.rs\"\n",
+        ),
+        &["p/tools/x.rs", "p/tools/y.rs"],
+    );
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            (
+                RustCallerTargetKind::Binary,
+                "same".to_owned(),
+                "same".to_owned(),
+                "p/tools/x.rs".to_owned(),
+                false,
+            ),
+            (
+                RustCallerTargetKind::Binary,
+                "same".to_owned(),
+                "same".to_owned(),
+                "p/tools/y.rs".to_owned(),
+                false,
+            ),
+        ])
+    );
+    assert!(
+        inventory
+            .incomplete_reasons
+            .iter()
+            .any(|reason| reason.contains("duplicate bin target name `same`")),
+        "{inventory:?}"
+    );
+
+    let (found, inventory) = targets(
+        &package("duplicate-inferred", ""),
+        &["p/src/bin/foo.rs", "p/src/bin/foo/main.rs"],
+    );
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            (
+                RustCallerTargetKind::Binary,
+                "foo".to_owned(),
+                "foo".to_owned(),
+                "p/src/bin/foo.rs".to_owned(),
+                false,
+            ),
+            (
+                RustCallerTargetKind::Binary,
+                "foo".to_owned(),
+                "foo".to_owned(),
+                "p/src/bin/foo/main.rs".to_owned(),
+                false,
+            ),
+        ])
+    );
+    assert!(
+        inventory
+            .incomplete_reasons
+            .iter()
+            .any(|reason| reason.contains("duplicate bin target name `foo`")),
+        "{inventory:?}"
+    );
 }

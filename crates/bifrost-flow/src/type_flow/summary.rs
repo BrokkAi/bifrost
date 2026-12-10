@@ -7,6 +7,8 @@
 //! root-local source ID, so the same relation can be remapped for callers that
 //! pass different class-producing values.
 
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_core::analyzer::memo_attribution::ReadChannels;
 use std::{
     cmp::{Ordering, Reverse},
@@ -65,9 +67,10 @@ use crate::value_flow::{
     solve_value_flow_entry_with_reusable_summaries,
 };
 
+use super::TypeFlowPlan;
+use super::field_slots::FieldSlotIndex;
 use super::field_slots::FieldSlotIndexCache;
 use super::plan::ProcedureDispatchReadContract;
-use super::{FieldSlotIndex, TypeFlowPlan};
 
 // Formal assignments now overwrite the port read by guards and later uses.
 // Persisted surfaces from before #3124 must not replay the old value target,
@@ -80,7 +83,9 @@ use super::{FieldSlotIndex, TypeFlowPlan};
 // #10539 joins the alternatives of one event (the arms of a returned join)
 // instead of letting each kill the last, so a summary that lost an arm's class
 // must not be restored.
-const CLASS_SET_SUMMARY_SEMANTICS: &[u8] = b"bifrost-class-set-summary-semantics-v18";
+// #17327 re-checks procedure entry for replaced sources in overlays; a cached
+// summary may have treated an unentered source as observed.
+const CLASS_SET_SUMMARY_SEMANTICS: &[u8] = b"bifrost-class-set-summary-semantics-v19";
 const CLASS_SET_SUMMARY_CONTEXT: &[u8] = b"bifrost-class-set-summary-context-v1";
 const CLASS_SET_SUMMARY_BEHAVIOR: &[u8] = b"bifrost-class-set-summary-behavior-v3";
 const CLASS_SET_SUMMARY_ATOM: &[u8] = b"bifrost-class-set-summary-atom-v1";
@@ -95,197 +100,7 @@ const MAX_CLASS_SET_ENTRY_SELECTOR_PROBES: usize = 16_384;
 const MAX_CLASS_SET_SUMMARY_ROWS: usize = 262_144;
 const MAX_CLASS_SET_SURFACE_CANDIDATES: usize = 64;
 
-/// Diagnostic attribution for reusable class-set summary work.
-///
-/// These counters describe why a reusable relation could not be prepared,
-/// consumed, or published. They are deliberately separate from the solver's
-/// hit/miss totals: one preparation rejection can explain many later entry
-/// misses, while one publication attempt can reject several projected rows.
-/// Counts are attempt events accumulated across feedback and selective-retry
-/// plans, not a unique-procedure inventory.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct TypeFlowSummaryProfile {
-    pub preparation_call_contract: u64,
-    pub preparation_dependency: u64,
-    pub preparation_source_limit: u64,
-    pub preparation_recursive_dependency: u64,
-    pub preparation_repository_failure: u64,
-    pub preparation_surface: u64,
-    pub lookup_procedure: u64,
-    pub lookup_source_behavior: u64,
-    pub lookup_source_partition: u64,
-    pub lookup_entry: u64,
-    pub lookup_relation: u64,
-    /// Rejected restore attempts for invalid derived class-set summary rows.
-    #[serde(skip_serializing_if = "TypeFlowSummaryProfile::is_zero_count")]
-    pub lookup_validation: u64,
-    pub lookup_live_remap: u64,
-    pub publication_incomplete_result: u64,
-    pub publication_projection: u64,
-    pub publication_entry: u64,
-    pub publication_relation_shape: u64,
-    pub publication_dispatch_reads: u64,
-    pub publication_reused_conflict: u64,
-    pub publication_transfer: u64,
-    pub publication_dependency: u64,
-}
-
-impl TypeFlowSummaryProfile {
-    const fn is_zero_count(value: &u64) -> bool {
-        *value == 0
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.preparation_call_contract == 0
-            && self.preparation_dependency == 0
-            && self.preparation_source_limit == 0
-            && self.preparation_recursive_dependency == 0
-            && self.preparation_repository_failure == 0
-            && self.preparation_surface == 0
-            && self.lookup_procedure == 0
-            && self.lookup_source_behavior == 0
-            && self.lookup_source_partition == 0
-            && self.lookup_entry == 0
-            && self.lookup_relation == 0
-            && self.lookup_validation == 0
-            && self.lookup_live_remap == 0
-            && self.publication_incomplete_result == 0
-            && self.publication_projection == 0
-            && self.publication_entry == 0
-            && self.publication_relation_shape == 0
-            && self.publication_dispatch_reads == 0
-            && self.publication_reused_conflict == 0
-            && self.publication_transfer == 0
-            && self.publication_dependency == 0
-    }
-
-    pub const fn saturating_add(self, other: Self) -> Self {
-        Self {
-            preparation_call_contract: self
-                .preparation_call_contract
-                .saturating_add(other.preparation_call_contract),
-            preparation_dependency: self
-                .preparation_dependency
-                .saturating_add(other.preparation_dependency),
-            preparation_source_limit: self
-                .preparation_source_limit
-                .saturating_add(other.preparation_source_limit),
-            preparation_recursive_dependency: self
-                .preparation_recursive_dependency
-                .saturating_add(other.preparation_recursive_dependency),
-            preparation_repository_failure: self
-                .preparation_repository_failure
-                .saturating_add(other.preparation_repository_failure),
-            preparation_surface: self
-                .preparation_surface
-                .saturating_add(other.preparation_surface),
-            lookup_procedure: self.lookup_procedure.saturating_add(other.lookup_procedure),
-            lookup_source_behavior: self
-                .lookup_source_behavior
-                .saturating_add(other.lookup_source_behavior),
-            lookup_source_partition: self
-                .lookup_source_partition
-                .saturating_add(other.lookup_source_partition),
-            lookup_entry: self.lookup_entry.saturating_add(other.lookup_entry),
-            lookup_relation: self.lookup_relation.saturating_add(other.lookup_relation),
-            lookup_validation: self
-                .lookup_validation
-                .saturating_add(other.lookup_validation),
-            lookup_live_remap: self
-                .lookup_live_remap
-                .saturating_add(other.lookup_live_remap),
-            publication_incomplete_result: self
-                .publication_incomplete_result
-                .saturating_add(other.publication_incomplete_result),
-            publication_projection: self
-                .publication_projection
-                .saturating_add(other.publication_projection),
-            publication_entry: self
-                .publication_entry
-                .saturating_add(other.publication_entry),
-            publication_relation_shape: self
-                .publication_relation_shape
-                .saturating_add(other.publication_relation_shape),
-            publication_dispatch_reads: self
-                .publication_dispatch_reads
-                .saturating_add(other.publication_dispatch_reads),
-            publication_reused_conflict: self
-                .publication_reused_conflict
-                .saturating_add(other.publication_reused_conflict),
-            publication_transfer: self
-                .publication_transfer
-                .saturating_add(other.publication_transfer),
-            publication_dependency: self
-                .publication_dependency
-                .saturating_add(other.publication_dependency),
-        }
-    }
-
-    pub const fn saturating_sub(self, earlier: Self) -> Self {
-        Self {
-            preparation_call_contract: self
-                .preparation_call_contract
-                .saturating_sub(earlier.preparation_call_contract),
-            preparation_dependency: self
-                .preparation_dependency
-                .saturating_sub(earlier.preparation_dependency),
-            preparation_source_limit: self
-                .preparation_source_limit
-                .saturating_sub(earlier.preparation_source_limit),
-            preparation_recursive_dependency: self
-                .preparation_recursive_dependency
-                .saturating_sub(earlier.preparation_recursive_dependency),
-            preparation_repository_failure: self
-                .preparation_repository_failure
-                .saturating_sub(earlier.preparation_repository_failure),
-            preparation_surface: self
-                .preparation_surface
-                .saturating_sub(earlier.preparation_surface),
-            lookup_procedure: self
-                .lookup_procedure
-                .saturating_sub(earlier.lookup_procedure),
-            lookup_source_behavior: self
-                .lookup_source_behavior
-                .saturating_sub(earlier.lookup_source_behavior),
-            lookup_source_partition: self
-                .lookup_source_partition
-                .saturating_sub(earlier.lookup_source_partition),
-            lookup_entry: self.lookup_entry.saturating_sub(earlier.lookup_entry),
-            lookup_relation: self.lookup_relation.saturating_sub(earlier.lookup_relation),
-            lookup_validation: self
-                .lookup_validation
-                .saturating_sub(earlier.lookup_validation),
-            lookup_live_remap: self
-                .lookup_live_remap
-                .saturating_sub(earlier.lookup_live_remap),
-            publication_incomplete_result: self
-                .publication_incomplete_result
-                .saturating_sub(earlier.publication_incomplete_result),
-            publication_projection: self
-                .publication_projection
-                .saturating_sub(earlier.publication_projection),
-            publication_entry: self
-                .publication_entry
-                .saturating_sub(earlier.publication_entry),
-            publication_relation_shape: self
-                .publication_relation_shape
-                .saturating_sub(earlier.publication_relation_shape),
-            publication_dispatch_reads: self
-                .publication_dispatch_reads
-                .saturating_sub(earlier.publication_dispatch_reads),
-            publication_reused_conflict: self
-                .publication_reused_conflict
-                .saturating_sub(earlier.publication_reused_conflict),
-            publication_transfer: self
-                .publication_transfer
-                .saturating_sub(earlier.publication_transfer),
-            publication_dependency: self
-                .publication_dependency
-                .saturating_sub(earlier.publication_dependency),
-        }
-    }
-}
+pub use brokk_bifrost_flow_api::type_flow::summary_profile::TypeFlowSummaryProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SummaryProfileReason {
@@ -311,7 +126,12 @@ enum SummaryProfileReason {
     PublicationDependency,
 }
 
-impl TypeFlowSummaryProfile {
+trait SummaryProfileRecorder {
+    fn record_validation(&mut self, error: SummaryValidationError);
+    fn record(&mut self, reason: SummaryProfileReason);
+}
+
+impl SummaryProfileRecorder for TypeFlowSummaryProfile {
     fn record_validation(&mut self, error: SummaryValidationError) {
         match error {
             SummaryValidationError::InvalidDerivedRow(detail) => {
@@ -385,7 +205,7 @@ struct TypeFlowSummaryPartition {
 }
 
 impl TypeFlowSummaryPartitions {
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn retention_census_for_test(
         &self,
         census: &mut brokk_bifrost_core::retention_census::RetentionCensus<'_>,
@@ -460,9 +280,13 @@ struct TypeFlowSummaryStorage {
 impl TypeFlowSummaryStorage {
     fn reader(&self, workspace: &WorkspaceAnalyzer) -> TypeFlowSummaryState {
         TypeFlowSummaryState {
-            semantic: Arc::new(self.semantic.reader(
-                crate::analyzer::workspace_authority::workspace_memo_attribution(workspace),
-            )),
+            semantic: Arc::new(
+                brokk_bifrost_flow_lib::engine::SemanticSummaryRepository::from_backend(Arc::new(
+                    self.semantic.reader(
+                        crate::analyzer::workspace_authority::workspace_memo_attribution(workspace),
+                    ),
+                )),
+            ),
             class_set: Arc::clone(&self.class_set),
             field_slots: self.field_slots.clone(),
         }
@@ -475,6 +299,12 @@ pub struct TypeFlowSummaryState {
     semantic: Arc<ProductionSemanticSummaryRepository>,
     class_set: Arc<ClassSetSummaryRepository>,
     field_slots: FieldSlotIndexCache,
+}
+
+/// Reader accepted at the concrete solver boundary.
+#[doc(hidden)]
+pub trait TypeFlowSummaryInput {
+    fn type_flow_summary(&self) -> &crate::type_flow::summary::TypeFlowSummaryState;
 }
 
 impl TypeFlowSummaryState {
@@ -894,7 +724,7 @@ struct ClassSetProcedureSummary {
     inputs: RuntimeSummaryInputs,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 fn class_set_summary_inline_estimate(summary: &ClassSetProcedureSummary) -> usize {
     std::mem::size_of_val(summary)
         .saturating_add(
@@ -1023,6 +853,35 @@ fn has_same_runtime_semantic_publication(
             })
 }
 
+// The workspace key covers unattributed reads, but not execution evidence.
+fn cross_request_channels_admitted(channels: &ReadChannels) -> bool {
+    !channels.reuse_refused && !channels.has_execution_evidence()
+}
+
+#[cfg(test)]
+mod cross_request_admission_tests {
+    use super::*;
+    use crate::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17818: verdict-only captures entered cross-request type-flow summaries"
+    )]
+    fn verdict_only_evidence_is_not_cross_request_admissible() {
+        let mut channels = ReadChannels::default();
+        assert!(cross_request_channels_admitted(&channels));
+        let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap);
+        channels.explicit_verdict = verdict;
+        assert!(!cross_request_channels_admitted(&channels));
+        channels.explicit_verdict = ReuseVerdict::Content;
+        channels.verdict_causes = verdict.cause_bit();
+        assert!(!cross_request_channels_admitted(&channels));
+        channels.verdict_causes = 0;
+        channels.reuse_refused = true;
+        assert!(!cross_request_channels_admitted(&channels));
+    }
+}
+
 /// Runtime lookup independent of the common envelope's dependency keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ClassSetRuntimeLookupKey {
@@ -1104,7 +963,7 @@ impl RuntimeSummaryStore {
         summary: Arc<ClassSetProcedureSummary>,
         byte_limit: usize,
     ) -> bool {
-        if summary.inputs.channels.reuse_refused {
+        if !cross_request_channels_admitted(&summary.inputs.channels) {
             return false;
         }
         let new_id = summary.inputs.allocation_id();
@@ -1164,7 +1023,7 @@ struct RuntimeSummaryPublication {
 }
 
 impl ClassSetSummaryRepository {
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     fn retention_census_for_test(
         self: &Arc<Self>,
         census: &mut brokk_bifrost_core::retention_census::RetentionCensus<'_>,
@@ -3583,6 +3442,12 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
     }
 
     fn retain_maintenance_termination(&mut self, termination: SolverTermination) {
+        // Maintenance falls back to the ordinary solve instead of returning
+        // this termination, so its refusal's verdict joins the captures here,
+        // where the refusal's ambient mark went.
+        self.workspace
+            .analyzer()
+            .join_reuse_verdict(termination.budget_verdict());
         if let Some(exceeded) = termination.budget_exceeded() {
             self.maintenance_solver_budget_exhaustion
                 .get_or_insert(exceeded);
@@ -3963,6 +3828,16 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
                 return false;
             }
             let output_changed = current.output_digest != nodes[index].old_output;
+            let parents = nodes[index].parents.clone();
+            if parents.is_empty() {
+                // Reverse evidence exists only to revalidate a demanded
+                // parent. The root of this closure has none, so its fanout is
+                // discarded; do not read or charge it. A speculative
+                // flow-evaluation refusal here would mark the request capture
+                // execution dependent and block the persisted summary replay
+                // this maintenance precedes (#18781).
+                continue;
+            }
             let reverse = match store.class_set_summary_dependents_of_lineage_entry(
                 *current
                     .key
@@ -4005,7 +3880,6 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
                         .map(|parent| (parent, row))
                 })
                 .collect::<Vec<_>>();
-            let parents = nodes[index].parents.clone();
             for parent in parents {
                 let Some((_, evidence)) = reverse.iter().find(|(candidate, evidence)| {
                     *candidate == parent
@@ -4025,11 +3899,14 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
                 }
                 // Equal-output maintenance writes provenance too; the same
                 // derivation admission guards it as every new summary row.
-                if capture.as_ref().is_none_or(|reads| reads.reuse_refused()) {
+                if capture
+                    .as_ref()
+                    .is_none_or(|reads| !cross_request_channels_admitted(&reads.channels()))
+                {
                     return false;
                 }
                 match rebind_equal_output_dependency(
-                    &store,
+                    store.as_ref(),
                     evidence,
                     nodes[index].current_lookup,
                     request.cancellation,
@@ -4624,7 +4501,7 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
         // capture's sound superset, shared by every restored row, so subsequent
         // roots inherit these inputs. No attached capture stays fail closed.
         let inputs = RuntimeSummaryInputs::capture(self.workspace);
-        if inputs.channels.reuse_refused {
+        if !cross_request_channels_admitted(&inputs.channels) {
             return Ok(None);
         }
         let root_lookup = class_set_runtime_lookup_key(&root.key);
@@ -4983,12 +4860,16 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
             }
         });
         let inputs = RuntimeSummaryInputs::capture(self.workspace);
-        if inputs.channels.reuse_refused {
+        if !cross_request_channels_admitted(&inputs.channels) {
             return 0;
         }
         let capture = self.workspace.analyzer().current_thread_read_ledger();
         projected.into_iter().fold(0usize, |published, mut row| {
-            if !row.valid || capture.as_ref().is_none_or(|reads| reads.reuse_refused()) {
+            if !row.valid
+                || capture
+                    .as_ref()
+                    .is_none_or(|reads| !cross_request_channels_admitted(&reads.channels()))
+            {
                 return published;
             }
             for dependency in &row.summary.dependencies {
@@ -5043,13 +4924,19 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
 
     fn publish_surfaces(&mut self, cancellation: &CancellationToken) {
         let capture = self.workspace.analyzer().current_thread_read_ledger();
-        if capture.as_ref().is_none_or(|reads| reads.reuse_refused()) {
+        if capture
+            .as_ref()
+            .is_none_or(|reads| !cross_request_channels_admitted(&reads.channels()))
+        {
             return;
         }
         let mut surfaces = self.surfaces.values().cloned().collect::<Vec<_>>();
         surfaces.sort_unstable_by_key(|surface| *surface.surface_digest());
         for surface in surfaces {
-            if capture.as_ref().is_none_or(|reads| reads.reuse_refused()) {
+            if capture
+                .as_ref()
+                .is_none_or(|reads| !cross_request_channels_admitted(&reads.channels()))
+            {
                 break;
             }
             let inserted_in_memory = self.state.class_set.publish_surface(surface.clone());
@@ -5084,7 +4971,10 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
             return ClassSetSummaryPersistence::Unavailable;
         }
         let capture = self.workspace.analyzer().current_thread_read_ledger();
-        if capture.as_ref().is_none_or(|reads| reads.reuse_refused()) {
+        if capture
+            .as_ref()
+            .is_none_or(|reads| !cross_request_channels_admitted(&reads.channels()))
+        {
             return ClassSetSummaryPersistence::Unavailable;
         }
         let Some(store) = &self.store else {
@@ -5114,7 +5004,10 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
         };
         let lookup = row.header.key.lookup_digest;
         let current = store.class_set_summary_for_digest(lookup);
-        if capture.as_ref().is_none_or(|reads| reads.reuse_refused()) {
+        if capture
+            .as_ref()
+            .is_none_or(|reads| !cross_request_channels_admitted(&reads.channels()))
+        {
             return ClassSetSummaryPersistence::Unavailable;
         }
         let publication = match current {
@@ -6392,7 +6285,10 @@ impl PreparedClassSetSummaries<'_> {
     ) {
         let capture = self.workspace.analyzer().current_thread_read_ledger();
         for publication in publications {
-            if capture.as_ref().is_none_or(|reads| reads.reuse_refused()) {
+            if capture
+                .as_ref()
+                .is_none_or(|reads| !cross_request_channels_admitted(&reads.channels()))
+            {
                 break;
             }
             match publication {
@@ -7040,6 +6936,7 @@ mod tests {
         adapter: &dyn TypeFlowAdapter,
         file: &ProjectFile,
     ) -> (FieldSlotIndex, HashMap<Box<str>, ProcedureHandle>) {
+        crate::test_support::ensure_test_semantic_ir(workspace);
         let cancellation = CancellationToken::default();
         let mut semantic_budget = SemanticBudget::default();
         let artifact = workspace
@@ -7103,7 +7000,10 @@ mod tests {
         // Compare every column of every class-set relation, including child
         // rows. These test reads are outside the operation being observed.
         let persisted = || {
-            let connection = store.read_conn().expect("snapshot reader");
+            let connection =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .read_conn()
+                    .expect("snapshot reader");
             let mut tables = connection.prepare(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'class_set_*' ORDER BY name",
             ).expect("class-set tables");
@@ -7141,7 +7041,10 @@ mod tests {
         // The pool's LIFO checkout returns this reader. The callback-fired
         // assertion detects a different checkout instead of passing vacuously.
         let (trace_guard, interrupt) = {
-            let connection = store.read_conn().expect("summary reader");
+            let connection =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .read_conn()
+                    .expect("summary reader");
             let interrupt = Arc::new(std::sync::Mutex::new(Some(
                 connection.get_interrupt_handle(),
             )));
@@ -7179,7 +7082,7 @@ mod tests {
                 python_type_flow_adapter(),
                 &fields,
                 root,
-                workspace.analyzer().active_semantic_model_snapshot(),
+                SemanticModelInput::capture(workspace.analyzer()),
                 ClosureLimits { max_procedures: 32 },
                 FeedbackLimits::default(),
                 cache,
@@ -7476,7 +7379,7 @@ mod tests {
             adapter,
             field_slots,
             root,
-            workspace.analyzer().active_semantic_model_snapshot(),
+            SemanticModelInput::capture(workspace.analyzer()),
             ClosureLimits { max_procedures: 16 },
             feedback_limits,
             cache,
@@ -7898,9 +7801,9 @@ mod tests {
         let adapter =
             type_flow_adapter(Language::Python).expect("Python registers a type-flow adapter");
         let cancellation = CancellationToken::default();
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let provider = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             workspace,
-            workspace.analyzer().active_semantic_model_snapshot(),
+            SemanticModelInput::capture(workspace.analyzer()),
             hints,
         );
         let discovery = WorkspaceValueFlowProvider::with_oracle(
@@ -9378,215 +9281,159 @@ mod tests {
     }
 
     #[test]
-    #[hardwon(
-        "#11536: an overlay replacement absent from the persisted Python summary panicked reverse nomination"
-    )]
-    fn changed_open_dispatch_answer_rotates_the_wrapper_and_misses() {
-        let source = concat!(
-            "def leaf():\n",
-            "    return 1\n",
-            "def wrapper():\n",
-            "    value = leaf()\n",
-            "    unresolved_call()\n",
+    fn reuse_refused_capture_is_refused_at_each_class_set_gate() {
+        let (_project, workspace, field_slots, procedures) = runtime_fixture(concat!(
+            "def leaf(value):\n",
             "    return value\n",
-            "def root():\n",
-            "    return wrapper()\n",
-        );
-        let changed_source = format!("{source}def unresolved_call():\n    return 2\n");
-        let changed_on_disk = changed_source.clone();
-        let (first_project, first_workspace, first_fields, first_procedures) =
-            runtime_fixture(source);
-        let state = TypeFlowSummaryState::new(&first_workspace);
-        solve_runtime_root(
-            &first_workspace,
-            &first_fields,
-            &first_procedures["root"],
-            state.clone(),
+            "def wrapper(value):\n",
+            "    return leaf(value)\n",
+            "def first_root():\n",
+            "    return wrapper(1)\n",
+            "def second_root():\n",
+            "    return wrapper(2)\n",
+        ));
+        let cold_state = TypeFlowSummaryState::new(&workspace);
+        let cold = solve_runtime_root(
+            &workspace,
+            &field_slots,
+            &procedures["first_root"],
+            cold_state.clone(),
             ValueFlowCache::default(),
         );
-        let retained = state
+        assert!(cold.published_summaries > 0);
+        let wrapper = cold_state
             .class_set
             .runtime
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .find(|summary| {
-                summary_name(summary) == "wrapper"
-                    && matches!(summary.key.entry, StableEntryFact::Zero)
-            })
-            .cloned()
-            .expect("the wrapper with one open call is retained");
-        assert_eq!(retained.dependencies.len(), 1, "{retained:#?}");
-        assert_eq!(retained.reads.len(), 2, "{retained:#?}");
-
-        let store = first_workspace.store().expect("fixture store");
-        assert!(
-            store
-                .class_set_summary_for_digest(
-                    *class_set_lookup_fingerprint(&retained.key).as_bytes()
-                )
-                .expect("stored summary lookup")
-                .is_some(),
-            "wrapper row must be stored before the edit"
-        );
-        let live = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            first_project.project_dyn(),
-        ));
-        assert!(live.set(first_project.file("app.py").abs_path(), changed_source));
-        let second_workspace = first_workspace.clone_with_project(Arc::new(live.snapshot()));
-        let adapter = type_flow_adapter(Language::Python).expect("Python type flow");
-        let (second_fields, second_procedures) =
-            runtime_inputs(&second_workspace, adapter, &first_project.file("app.py"));
-        let changed_read = retained
-            .reads
-            .iter()
-            .find(|read| {
-                let cancellation = CancellationToken::default();
-                let mut budget = SemanticBudget::default();
-                !crate::analyzer::verify_procedure_dispatch_read(
-                    &second_workspace,
-                    &second_workspace.semantic_oracle_provider(),
-                    read,
-                    &mut SemanticRequest::new(&mut budget, &cancellation),
-                )
-            })
-            .expect("an overlay that changes dispatch must invalidate a stored certificate");
-        let ReadKey::Lookup {
-            kind,
-            question,
-            digest,
-        } = changed_read
-        else {
-            unreachable!()
-        };
-        assert_eq!(
-            crate::analyzer::replay_lookup(
-                &first_workspace,
-                *kind,
-                question,
-                Default::default(),
-                &crate::analyzer::NoSummaryAnswers
-            ),
-            Some(*digest)
-        );
-        let replayed = crate::analyzer::replay_lookup(
-            &second_workspace,
-            *kind,
-            question,
-            Default::default(),
-            &crate::analyzer::NoSummaryAnswers,
-        )
-        .expect("changed dispatch has a replayable answer");
-        assert_ne!(
-            replayed, *digest,
-            "the dispatch answer, not only the source, changes"
-        );
-        // The overlay adds a definition the persisted Python summary does not
-        // describe, so native dispatch for it is explicitly incomplete and the
-        // wrapper has no complete dispatch contract: nothing stored can be served.
-        let (second_plan, second_behavior) = runtime_plan(
-            &second_workspace,
-            &second_fields,
-            &second_procedures["root"],
-        );
-        let overlay_prepared = PreparedClassSetSummaries::new(
-            state.clone(),
-            &second_workspace,
-            &second_plan,
-            &second_fields,
-            second_behavior,
-        );
-        assert!(
-            overlay_prepared
-                .lookup_key(&second_procedures["wrapper"], StableEntryFact::Zero)
-                .is_none(),
-            "an overlay the persisted summary does not cover cannot form a complete dispatch contract"
-        );
-
-        // A normal refresh derives a summary that describes the edit.
-        std::fs::write(first_project.file("app.py").abs_path(), &changed_on_disk).unwrap();
-        let refreshed_workspace = first_workspace.update(&std::collections::BTreeSet::from([
-            first_project.file("app.py"),
-        ]));
-        let (refreshed_fields, refreshed_procedures) =
-            runtime_inputs(&refreshed_workspace, adapter, &first_project.file("app.py"));
-        let (refreshed_plan, refreshed_behavior) = runtime_plan(
-            &refreshed_workspace,
-            &refreshed_fields,
-            &refreshed_procedures["root"],
-        );
-        let mut prepared = PreparedClassSetSummaries::new(
-            state.clone(),
-            &refreshed_workspace,
-            &refreshed_plan,
-            &refreshed_fields,
-            refreshed_behavior,
-        );
-        let changed_key = prepared
-            .lookup_key(&refreshed_procedures["wrapper"], StableEntryFact::Zero)
-            .expect("the wrapper is eligible once the refreshed summary describes the call");
-        assert_ne!(
-            retained.key.dispatch_reads, changed_key.dispatch_reads,
-            "the exact open-boundary dispatch answer rotates its read evidence"
-        );
-        assert_ne!(
-            retained.key.contract.direct_calls, changed_key.contract.direct_calls,
-            "the v2 direct-call contract pins the changed open-boundary answer"
-        );
-        assert_ne!(
-            class_set_runtime_lookup_key(&retained.key),
-            class_set_runtime_lookup_key(&changed_key),
-            "the resolved target rotates the supplemental call contract"
-        );
-        let cancellation = CancellationToken::default();
-        let mut budget = SolverBudget::default();
-        let mut request = DataflowRequest::new(&mut budget, &cancellation);
-        assert!(
-            prepared
-                .validated_runtime_summary(
-                    &refreshed_procedures["wrapper"],
-                    &changed_key,
-                    None,
-                    &mut request,
-                )
-                .expect("changed-dispatch validation completes")
-                .is_none(),
-            "a changed relevant dispatch answer cannot reuse the open-boundary relation"
-        );
-        let fresh_state = TypeFlowSummaryState::new(&refreshed_workspace);
-        let fresh = solve_runtime_root(
-            &refreshed_workspace,
-            &refreshed_fields,
-            &refreshed_procedures["root"],
-            fresh_state.clone(),
-            ValueFlowCache::default(),
-        );
-        assert!(fresh.published_summaries > 0, "{fresh:?}");
-        let dispatch_answers = |summary: &ClassSetProcedureSummary| {
-            summary
-                .reads
-                .iter()
-                .filter_map(|read| match read {
-                    ReadKey::Lookup {
-                        kind: crate::analyzer::read_ledger::LookupKind::ProcedureDispatch,
-                        digest,
-                        ..
-                    } => Some(*digest),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let refreshed_wrapper = fresh_state
-            .class_set
-            .runtime_snapshot()
-            .into_iter()
             .find(|summary| summary_name(summary) == "wrapper")
-            .expect("the refreshed solve publishes the wrapper");
-        assert_ne!(
-            dispatch_answers(&refreshed_wrapper),
-            dispatch_answers(&retained),
-            "the refreshed wrapper stores the changed dispatch answers"
+            .cloned()
+            .expect("wrapper published");
+        assert!(!wrapper.dependencies.is_empty());
+        assert!(
+            RuntimeSummaryInputs::capture(&workspace)
+                .channels
+                .reuse_refused
         );
+        let (refused_inputs, refused_reads) = capture_query_reads(workspace.analyzer(), || {
+            workspace.analyzer().refuse_read_reuse();
+            RuntimeSummaryInputs::capture(&workspace)
+        });
+        assert!(refused_reads.reuse_refused());
+        assert!(refused_inputs.channels.reuse_refused);
+        let (healthy_inputs, healthy_reads) = capture_query_reads(workspace.analyzer(), || {
+            RuntimeSummaryInputs::capture(&workspace)
+        });
+        assert!(!healthy_reads.reuse_refused());
+        let key = class_set_runtime_lookup_key(&wrapper.key);
+        let mut refused_summary = wrapper.as_ref().clone();
+        refused_summary.inputs = refused_inputs;
+        let state = TypeFlowSummaryState::new(&workspace);
+        let publication = state.class_set.publish_tracked(refused_summary);
+        assert!(
+            !publication.published && !publication.retained_write,
+            "refused runtime insert"
+        );
+        assert!(state.class_set.get_runtime(key).is_none());
+        let mut healthy_summary = wrapper.as_ref().clone();
+        healthy_summary.inputs = healthy_inputs;
+        let state = TypeFlowSummaryState::new(&workspace);
+        let publication = state.class_set.publish_tracked(healthy_summary);
+        assert!(publication.published && publication.retained_write);
+        assert!(state.class_set.get_runtime(key).is_some());
+
+        let store = workspace.store().expect("store");
+        let lookup = *class_set_lookup_fingerprint(&wrapper.key).as_bytes();
+        let canonical = store.class_set_summary_for_digest(lookup).unwrap().unwrap();
+        let mut stale = wrapper.as_ref().clone();
+        stale.dependencies[0].consumed_lookup = StableDigest::sha256(b"retired-child");
+        let attachment = workspace
+            .semantic_artifact_store_attachment(wrapper.key.procedure.artifact())
+            .unwrap()
+            .unwrap();
+        let sentinel = persisted_summary_row(&stale, attachment).unwrap();
+        let cancellation = CancellationToken::default();
+        store
+            .replace_class_set_summary(*canonical.content_digest(), sentinel.clone(), &cancellation)
+            .unwrap();
+        let (plan, behavior) = runtime_plan(&workspace, &field_slots, &procedures["second_root"]);
+        let prepared = PreparedClassSetSummaries::new(
+            TypeFlowSummaryState::new(&workspace),
+            &workspace,
+            &plan,
+            &field_slots,
+            behavior,
+        );
+        let (result, reads) = capture_query_reads(workspace.analyzer(), || {
+            workspace.analyzer().refuse_read_reuse();
+            prepared.persist_summary(&wrapper, &cancellation)
+        });
+        assert!(reads.reuse_refused());
+        assert!(
+            matches!(result, ClassSetSummaryPersistence::Unavailable),
+            "refused persisted publication"
+        );
+        assert_eq!(
+            store.class_set_summary_for_digest(lookup).unwrap(),
+            Some(sentinel.clone())
+        );
+        let (result, reads) = capture_query_reads(workspace.analyzer(), || {
+            prepared.persist_summary(&wrapper, &cancellation)
+        });
+        assert!(!reads.reuse_refused());
+        assert!(matches!(result, ClassSetSummaryPersistence::Stored { .. }));
+        let restored = store.class_set_summary_for_digest(lookup).unwrap().unwrap();
+        assert_ne!(restored, sentinel);
+        assert_eq!(restored, canonical);
+
+        let validate = |refuse: bool| {
+            let (result, reads) = capture_query_reads(workspace.analyzer(), || {
+                if refuse {
+                    workspace.analyzer().refuse_read_reuse();
+                }
+                let (plan, behavior) =
+                    runtime_plan(&workspace, &field_slots, &procedures["second_root"]);
+                let mut prepared = PreparedClassSetSummaries::new(
+                    TypeFlowSummaryState::new(&workspace),
+                    &workspace,
+                    &plan,
+                    &field_slots,
+                    behavior,
+                );
+                let key = prepared
+                    .lookup_key(&procedures["wrapper"], wrapper.key.entry.clone())
+                    .unwrap();
+                let entry_source = plan
+                    .value_flow()
+                    .sources()
+                    .find(|(_, source)| source.point().procedure() == &procedures["second_root"])
+                    .map(|(source, _)| source);
+                let mut budget = SolverBudget::default();
+                let result = prepared
+                    .validated_persisted_summary(
+                        &procedures["wrapper"],
+                        &key,
+                        entry_source,
+                        None,
+                        &mut DataflowRequest::new(&mut budget, &cancellation),
+                    )
+                    .unwrap();
+                (
+                    result.is_some(),
+                    budget.used().summary_applications,
+                    budget.used().flow_evaluations,
+                )
+            });
+            assert_eq!(reads.reuse_refused(), refuse);
+            result
+        };
+        let refused = validate(true);
+        let healthy = validate(false);
+        assert!(!refused.0, "refused closure restore");
+        assert!(healthy.0);
+        assert!(refused.1 > 0 && refused.2 > 0);
+        assert_eq!((refused.1, refused.2), (healthy.1, healthy.2));
     }
 
     #[test]
@@ -9965,7 +9812,7 @@ mod tests {
 
         assert!(
             rebind_equal_output_dependency(
-                store,
+                store.as_ref(),
                 &evidence,
                 replacement_child,
                 &CancellationToken::default(),
@@ -11239,9 +11086,9 @@ mod tests {
 
         let (_second_project, second_workspace, second_fields, second_procedures) =
             runtime_fixture(source);
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let provider = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             &second_workspace,
-            second_workspace.analyzer().active_semantic_model_snapshot(),
+            SemanticModelInput::capture(second_workspace.analyzer()),
             DispatchHints::empty(),
         );
         let discovery = WorkspaceValueFlowProvider::with_oracle(
@@ -11360,9 +11207,9 @@ mod tests {
             "def root(value):\n    return third(value)\n",
         );
         let (project, workspace, field_slots, procedures) = runtime_fixture(source);
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let provider = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             &workspace,
-            workspace.analyzer().active_semantic_model_snapshot(),
+            SemanticModelInput::capture(workspace.analyzer()),
             DispatchHints::empty(),
         );
         let discovery = WorkspaceValueFlowProvider::with_oracle(
@@ -11409,7 +11256,14 @@ mod tests {
         )
         .expect("lineage traversal work does not consume a resident procedure grant");
         assert!(!cuts.replay_aborted);
-        assert_eq!(tight_budget.used().procedures, procedure_count);
+        // The lineage scan charges one procedure per artifact procedure as
+        // work, and the cached snapshot hit admits the cold fill's
+        // one-procedure work (#18239); neither consumes the resident grant.
+        assert_eq!(
+            tight_budget.used().procedures,
+            procedure_count + 1,
+            "the lineage scan plus the admitted snapshot fill charge work, not a resident grant"
+        );
         assert_eq!(cuts.exact_identity_lineage_indexes.len(), 1);
 
         let mut retry_budget =
@@ -11853,9 +11707,9 @@ mod tests {
         // possible ambiguity.
         let (_second_project, second_workspace, second_fields, second_procedures) =
             runtime_fixture(source);
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let provider = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             &second_workspace,
-            second_workspace.analyzer().active_semantic_model_snapshot(),
+            SemanticModelInput::capture(second_workspace.analyzer()),
             DispatchHints::empty(),
         );
         let discovery = WorkspaceValueFlowProvider::with_oracle(
@@ -12331,6 +12185,7 @@ mod tests {
             .file("app.py", source)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let cancellation = CancellationToken::default();
         let mut semantic_budget = SemanticBudget::default();
         let artifact = workspace

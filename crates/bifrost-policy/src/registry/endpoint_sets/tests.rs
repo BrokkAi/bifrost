@@ -85,13 +85,13 @@ fn imported_match_sets_retain_both_endpoint_and_shared_document_provenance() {
         .iter()
         .find(|entry| {
             matches!(
-                entry.identity,
+                entry.identity(),
                 ResolvedEndpointIdentity::MatchEndpoint { .. }
             )
         })
         .unwrap();
-    assert!(endpoint.origins.iter().any(|origin| matches!(origin, EndpointOrigin::EndpointSetFile {source, ..} if source.as_str() == "sources.rqlp")));
-    assert!(endpoint.origins.iter().any(|origin| matches!(origin, EndpointOrigin::ExactMatch {source, ..} if source.as_str() == "input.rqlp")));
+    assert!(endpoint.origins().iter().any(|origin| matches!(origin, EndpointOrigin::EndpointSetFile {source, ..} if source.as_str() == "sources.rqlp")));
+    assert!(endpoint.origins().iter().any(|origin| matches!(origin, EndpointOrigin::ExactMatch {source, ..} if source.as_str() == "input.rqlp")));
     assert_eq!(loaded.endpoint_set_dependencies()[0].entries.len(), 1);
 }
 

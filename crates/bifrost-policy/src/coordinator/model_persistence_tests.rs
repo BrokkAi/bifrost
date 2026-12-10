@@ -2,7 +2,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     CatalogOptions, SemanticModelActivationPersistence, SemanticModelActivationRequest,
     SemanticPackCatalog,
 };
-use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
 
 use super::{
@@ -19,7 +19,8 @@ fn supplied_model_persistence_publishes_the_active_set_to_its_store() {
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
     let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default())
         .expect("semantic model catalog");
-    let persistence_store = AnalyzerStore::open_ephemeral().expect("persistence store");
+    let persistence_store: std::sync::Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore> =
+        std::sync::Arc::new(ConcreteAnalyzerStore::open_ephemeral().expect("persistence store"));
     let request = SemanticModelActivationRequest {
         release_selection: Default::default(),
         host_activation:

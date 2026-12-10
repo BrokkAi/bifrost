@@ -2,19 +2,19 @@
 mod csharp_extraction_tests {
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use std::sync::Arc;
 
-    use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    use brokk_bifrost_store::analyzer::store::GenerationId;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
+    use brokk_bifrost_store::analyzer::store::WorkspaceFileRow;
 
-    use brokk_bifrost_analysis::analyzer::store::epoch;
+    use brokk_bifrost_store::analyzer::store::epoch;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::assert_prior_parsed_blob_invalidated;
 
@@ -89,10 +89,10 @@ mod csharp_extraction_tests {
     fn csharp_extent_publication_tracks_edits_and_overlay_inventory() {
         // This regression now runs on the pooled store.
         use crate::inline_project::InlineTestProject;
-        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, WorkspaceAnalyzer};
-        use brokk_bifrost_analysis::analyzer::store::{WorkspaceId,workspace_inputs::WorkspaceConfigurationInput};
-        use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::{SelectedResolutionContentMountRequest,SelectedResolutionLanguage,SelectedResolutionMountInventoryOutcome,SelectedResolutionOverlayMask};
+        use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+        use brokk_bifrost_store::analyzer::store::{WorkspaceId,workspace_inputs::WorkspaceConfigurationInput};
+        use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::{SelectedResolutionContentMountRequest,SelectedResolutionLanguage,SelectedResolutionMountInventoryOutcome,SelectedResolutionOverlayMask};
         use brokk_bifrost_analysis::analyzer::store_support::test_support::operation_fixture_support::parsed_operation_source_state;
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
         use brokk_bifrost_core::{analyzer::Language,cancellation::CancellationToken,gitblob::BlobKey,hash::HashMap};
@@ -126,7 +126,7 @@ mod csharp_extraction_tests {
         let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
         let store = Arc::clone(&context.store);
         let workspace = context.workspace_id.clone();
-        let _analyzer = WorkspaceAnalyzer::build_with_store_context_for_test(
+        let _analyzer = crate::engine_tests::build_resolution_workspace_for_test(
             fixture.project_dyn(),
             AnalyzerConfig::default(),
             context,
@@ -137,7 +137,11 @@ mod csharp_extraction_tests {
             .unwrap();
         let first = snapshots["csharp"].revision;
         let inspect = |sql: &str| -> i64 {
-            let conn = store.conn.lock().unwrap();
+            let conn =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .conn
+                    .lock()
+                    .unwrap();
             brokk_bifrost_analysis::analyzer::store::csharp_compilation::verify_using_counts_for_test(&conn);
             conn.query_row(sql, [workspace.as_str()], |r| r.get(0))
                 .unwrap()
@@ -171,32 +175,37 @@ mod csharp_extraction_tests {
             .iter()
             .map(|(k, v)| (k.clone(), v.generation))
             .collect::<HashMap<_, _>>();
-        snapshots = store
-            .replace_path_symbol_unit(
-                &workspace,
-                &snapshots,
-                &store
-                    .capture_workspace_projection_incarnations(&snapshots)
-                    .unwrap(),
-                &langs,
-                &generations,
-                "A/Global.cs",
-                Some(("csharp", oid, None)),
-                None,
-                &[],
-                &[],
-                &[],
-                &[],
-                None,
-                None,
-            )
-            .unwrap();
+        snapshots =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .replace_path_symbol_unit(
+                    &workspace,
+                    &snapshots,
+                    &store
+                        .capture_workspace_projection_incarnations(&snapshots)
+                        .unwrap(),
+                    &langs,
+                    &generations,
+                    "A/Global.cs",
+                    Some(("csharp", oid, None)),
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    None,
+                )
+                .unwrap();
         let second = snapshots["csharp"].revision;
         // A building publication for the selected new OID contributes no installed count.
         {
-            let conn = store.conn.lock().unwrap();
+            let conn =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .conn
+                    .lock()
+                    .unwrap();
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
             conn.execute(
                 "INSERT OR IGNORE INTO blobs(blob_oid,lang,generation) VALUES(?1,'csharp',?2)",
                 (oid.to_string(), snapshots["csharp"].generation.0),
@@ -232,7 +241,7 @@ mod csharp_extraction_tests {
             source,
             &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
         );
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &BlobKey::unvaried(oid, "csharp"),
             snapshots["csharp"].generation,
             &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
@@ -261,26 +270,27 @@ mod csharp_extraction_tests {
             "late publication preserves membership intervals"
         );
         // An unchanged source publication retains all intervals and certificates.
-        snapshots = store
-            .replace_path_symbol_unit(
-                &workspace,
-                &snapshots,
-                &store
-                    .capture_workspace_projection_incarnations(&snapshots)
-                    .unwrap(),
-                &langs,
-                &generations,
-                "A/Global.cs",
-                Some(("csharp", oid, None)),
-                None,
-                &[],
-                &[],
-                &[],
-                &[],
-                None,
-                None,
-            )
-            .unwrap();
+        snapshots =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .replace_path_symbol_unit(
+                    &workspace,
+                    &snapshots,
+                    &store
+                        .capture_workspace_projection_incarnations(&snapshots)
+                        .unwrap(),
+                    &langs,
+                    &generations,
+                    "A/Global.cs",
+                    Some(("csharp", oid, None)),
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    None,
+                )
+                .unwrap();
         assert_eq!(snapshots["csharp"].revision, second);
         assert_eq!(
             inspect("SELECT count(*) FROM csharp_compilation_members WHERE workspace_id=?1"),
@@ -344,7 +354,7 @@ mod csharp_extraction_tests {
             &prepublished,
             &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
         );
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &BlobKey::unvaried(fresh_oid, "csharp"),
             snapshots["csharp"].generation,
             &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
@@ -362,26 +372,27 @@ mod csharp_extraction_tests {
                 .unwrap(),
             ResolutionContentPublicationOutcome::Ready(_)
         ));
-        snapshots = store
-            .replace_path_symbol_unit(
-                &workspace,
-                &snapshots,
-                &store
-                    .capture_workspace_projection_incarnations(&snapshots)
-                    .unwrap(),
-                &langs,
-                &generations,
-                "A/Global.cs",
-                Some(("csharp", fresh_oid, None)),
-                None,
-                &[],
-                &[],
-                &[],
-                &[],
-                None,
-                None,
-            )
-            .unwrap();
+        snapshots =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .replace_path_symbol_unit(
+                    &workspace,
+                    &snapshots,
+                    &store
+                        .capture_workspace_projection_incarnations(&snapshots)
+                        .unwrap(),
+                    &langs,
+                    &generations,
+                    "A/Global.cs",
+                    Some(("csharp", fresh_oid, None)),
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    None,
+                )
+                .unwrap();
         assert_eq!(
             inspect(
                 "SELECT v.valid_from FROM csharp_compilation_using_coverage v JOIN csharp_compilations c ON c.compilation_id=v.compilation_id WHERE v.workspace_id=?1 AND v.valid_until IS NULL AND c.project_path='A/A.csproj'"
@@ -394,7 +405,7 @@ mod csharp_extraction_tests {
             source,
             &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
         );
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &BlobKey::unvaried(oid, "csharp"),
             snapshots["csharp"].generation,
             &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
@@ -423,7 +434,7 @@ mod csharp_extraction_tests {
             overlay,
             &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
         );
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &BlobKey::unvaried(overlay_oid, "csharp"),
             snapshots["csharp"].generation,
             &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
@@ -439,7 +450,7 @@ mod csharp_extraction_tests {
             )
             .unwrap()
         else {
-            panic!("overlay publication");
+            panic!("transient content publication");
         };
         let requests = [SelectedResolutionContentMountRequest::new(
             content.into_parts().0,
@@ -459,23 +470,24 @@ mod csharp_extraction_tests {
         let languages = [SelectedResolutionLanguage::with_epoch(
             "csharp",
             Language::CSharp,
-            brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+            brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
         )];
         {
             let masks = [SelectedResolutionOverlayMask::replacement(
                 "csharp",
                 "A/Global.cs",
             )];
-            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
-                .open_selected_resolution_mount_inventory_with_content_mounts(
-                    &workspace,
-                    &snapshots,
-                    &languages,
-                    &masks,
-                    &requests,
-                    &cancellation,
-                )
-                .unwrap()
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .open_selected_resolution_mount_inventory_with_content_mounts(
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &masks,
+                        &requests,
+                        &cancellation,
+                    )
+                    .unwrap()
             else {
                 panic!("replacement selection");
             };
@@ -488,15 +500,16 @@ mod csharp_extraction_tests {
                 "csharp",
                 "A/Global.cs",
             )];
-            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
-                .open_selected_resolution_mount_inventory(
-                    &workspace,
-                    &snapshots,
-                    &languages,
-                    &masks,
-                    &cancellation,
-                )
-                .unwrap()
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .open_selected_resolution_mount_inventory(
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &masks,
+                        &cancellation,
+                    )
+                    .unwrap()
             else {
                 panic!("deletion selection");
             };
@@ -510,15 +523,16 @@ mod csharp_extraction_tests {
                 "csharp",
                 "A/Global.cs",
             )];
-            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
-                .open_selected_resolution_mount_inventory(
-                    &workspace,
-                    &snapshots,
-                    &languages,
-                    &masks,
-                    &cancellation,
-                )
-                .unwrap()
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .open_selected_resolution_mount_inventory(
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &masks,
+                        &cancellation,
+                    )
+                    .unwrap()
             else {
                 panic!("unpublished replacement selection");
             };
@@ -526,10 +540,10 @@ mod csharp_extraction_tests {
             // A selected operation refuses an unpublished replacement before it
             // reaches this reader. Keep the direct reader's coverage answer pinned.
             use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedContextIdentities;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_units::CSharpUnitReader;
             use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::csharp_units::CSharpUnitReader;
             let identities = SelectedContextIdentities::new();
-            let certified = brokk_bifrost_analysis::analyzer::store::csharp_compilation::CertifiedCSharpHandle::unchecked_for_test(
+            let certified = brokk_bifrost_store::analyzer::store::csharp_compilation::CertifiedCSharpHandle::unchecked_for_test(
                 selection.connection(), &snapshots["csharp"],
             ).unwrap().expect("selected C# set");
             let mut reader =
@@ -538,7 +552,7 @@ mod csharp_extraction_tests {
                     &snapshots["csharp"],
                     &certified,
                     &identities,
-                    &brokk_bifrost_analysis::analyzer::store::resolution_operation::UnrecordedSelectedServices,
+                    &brokk_bifrost_store::analyzer::store::resolution_operation::UnrecordedSelectedServices,
                 )
                     .unwrap();
             let compilation_id: i64 = selection.connection().query_row(
@@ -575,23 +589,24 @@ mod csharp_extraction_tests {
             // must fail closed rather than certify the directive inventory.
             use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
             use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedContextIdentities;
-            use brokk_bifrost_analysis::analyzer::store::csharp_compilation::derivation_identity;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_units::CSharpUnitReader;
             use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
-            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
-                .open_selected_resolution_mount_inventory(
-                    &workspace,
-                    &snapshots,
-                    &languages,
-                    &[],
-                    &cancellation,
-                )
-                .unwrap()
+            use brokk_bifrost_store::analyzer::store::csharp_compilation::derivation_identity;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::csharp_units::CSharpUnitReader;
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .open_selected_resolution_mount_inventory(
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &[],
+                        &cancellation,
+                    )
+                    .unwrap()
             else {
                 panic!("unmasked selection");
             };
             let identities = SelectedContextIdentities::new();
-            let certified = brokk_bifrost_analysis::analyzer::store::csharp_compilation::CertifiedCSharpHandle::unchecked_for_test(
+            let certified = brokk_bifrost_store::analyzer::store::csharp_compilation::CertifiedCSharpHandle::unchecked_for_test(
                 selection.connection(), &snapshots["csharp"],
             ).unwrap().expect("selected C# set");
             let mut reader =
@@ -600,7 +615,7 @@ mod csharp_extraction_tests {
                     &snapshots["csharp"],
                     &certified,
                     &identities,
-                    &brokk_bifrost_analysis::analyzer::store::resolution_operation::UnrecordedSelectedServices,
+                    &brokk_bifrost_store::analyzer::store::resolution_operation::UnrecordedSelectedServices,
                 )
                     .unwrap();
             let compilation_id: i64 = selection.connection().query_row(
@@ -624,16 +639,21 @@ mod csharp_extraction_tests {
             // The selection reads through a read-only pooled reader, so the
             // perturbation goes through the writer.
             let set_version = |version: [u8; 32]| {
-                let conn = store.conn.lock().unwrap();
+                let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    store.as_ref(),
+                )
+                .conn
+                .lock()
+                .unwrap();
                 let _fixture =
-                    brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                    brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
                 conn.execute(
                     "UPDATE csharp_compilation_sets SET derivation_identity=?1 WHERE set_id=(SELECT set_id FROM csharp_compilations WHERE compilation_id=?2)",
                     rusqlite::params![version, compilation_id],
                 )
                 .unwrap();
             };
-            set_version(brokk_bifrost_analysis::analyzer::store::csharp_compilation::derivation_identity_before_last_token());
+            set_version(brokk_bifrost_store::analyzer::store::csharp_compilation::derivation_identity_before_last_token());
             let stale = answer(&mut reader);
             set_version(derivation_identity());
             let ResolutionCompletion::Incomplete(_) = stale.1 else {
@@ -645,15 +665,16 @@ mod csharp_extraction_tests {
                 "csharp",
                 "A/A.csproj",
             )];
-            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
-                .open_selected_resolution_mount_inventory(
-                    &workspace,
-                    &snapshots,
-                    &languages,
-                    &masks,
-                    &cancellation,
-                )
-                .unwrap()
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .open_selected_resolution_mount_inventory(
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &masks,
+                        &cancellation,
+                    )
+                    .unwrap()
             else {
                 panic!("configuration overlay selection");
             };
@@ -683,7 +704,7 @@ mod csharp_extraction_tests {
                 text,
                 &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
             );
-            let prepared = AnalyzerStore::prepare_parsed_blob(
+            let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &BlobKey::unvaried(oid, "csharp"),
                 snapshots["csharp"].generation,
                 &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
@@ -707,7 +728,7 @@ mod csharp_extraction_tests {
                 text,
                 &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
             );
-            let prepared = AnalyzerStore::prepare_parsed_blob(
+            let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &BlobKey::unvaried(oid, "csharp"),
                 snapshots["csharp"].generation,
                 &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
@@ -735,9 +756,13 @@ mod csharp_extraction_tests {
             // paths go through /var -> /private/var (#4604).
             let scratch = tempfile::tempdir().unwrap();
             let db = scratch.path().canonicalize().unwrap().join("gc.db");
-            let conn = store.conn.lock().unwrap();
+            let conn =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .conn
+                    .lock()
+                    .unwrap();
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
             conn.execute("VACUUM main INTO ?1", [db.to_str().unwrap()])
                 .unwrap();
             drop(_fixture);
@@ -751,7 +776,9 @@ mod csharp_extraction_tests {
             brokk_bifrost_core::cache_gc::force_gc(&db, &repo, fixture.root()).unwrap();
             let copy = brokk_bifrost_core::cache_db::open_unified_connection(&db).unwrap();
             assert_eq!(copy.query_row("SELECT count(*) FROM blobs WHERE blob_oid='ffffffffffffffffffffffffffffffffffffffff'",[],|r|r.get::<_,i64>(0)).unwrap(),0,"real GC reclaimed the unaccounted candidate");
-            brokk_bifrost_analysis::analyzer::store::csharp_compilation::verify_using_counts_for_test(&copy);
+            brokk_bifrost_store::analyzer::store::csharp_compilation::verify_using_counts_for_test(
+                &copy,
+            );
             assert_eq!(
                 copy.query_row(complete, [workspace.as_str()], |r| r.get::<_, i64>(0))
                     .unwrap(),
@@ -784,41 +811,53 @@ mod csharp_extraction_tests {
                     });
             }
             let oid = git2::Oid::hash_object(git2::ObjectType::Blob, text.as_bytes()).unwrap();
-            let variant = store.conn.lock().unwrap().query_row(
-                "SELECT coalesce(d.decision_digest,x'') FROM workspace_file_versions f LEFT JOIN csharp_file_version_decisions d USING(file_version_id) WHERE f.workspace_id=?1 AND f.rel_path=?2 AND f.valid_until IS NULL",
+            let variant = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).conn.lock().unwrap().query_row(
+                "SELECT coalesce(f.decision_digest,x'') FROM workspace_file_versions f WHERE f.workspace_id=?1 AND f.rel_path=?2 AND f.valid_until IS NULL",
                 rusqlite::params![workspace.as_str(),path], |r| r.get(0),
             ).unwrap();
-            let mut prepared = AnalyzerStore::prepare_parsed_blob(
+            let mut prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &BlobKey::unvaried(oid, "csharp"),
                 snapshots["csharp"].generation,
                 &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
                 state,
             )
             .unwrap();
-            prepared.key.variant = variant;
+            prepared = brokk_bifrost_analysis::analyzer::store::set_prepared_variant_for_test(
+                prepared, variant,
+            )
+            .unwrap();
             // These test sources contain only class declarations, hence no
             // undecided preprocessor chains or referenced condition symbols.
-            prepared = prepared.with_undecided_scan(
-                brokk_bifrost_analysis::analyzer::store::CSharpUndecidedScan {
+            prepared = prepared
+                .with_undecided_scan(brokk_bifrost_store::analyzer::store::CSharpUndecidedScan {
                     oid,
                     variant,
                     chains: vec![],
-                },
-            );
+                })
+                .unwrap();
             store.repair_prepared_blob(prepared).unwrap();
             if gapped {
-                let conn = store.conn.lock().unwrap();
+                let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    store.as_ref(),
+                )
+                .conn
+                .lock()
+                .unwrap();
                 assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM resolution_gaps g JOIN blobs b ON b.id=g.blob_id WHERE b.blob_oid=?1 AND b.parse_variant=?2 AND g.covers=1)", rusqlite::params![oid.to_string(),variant], |r| r.get::<_,bool>(0)).unwrap(), "fixture must publish an enumeration gap");
             }
         };
         let gap_paths = || {
-            let conn = store.conn.lock().unwrap();
+            let conn =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .conn
+                    .lock()
+                    .unwrap();
             brokk_bifrost_analysis::analyzer::store::csharp_compilation::verify_using_counts_for_test(&conn);
             conn.query_row("SELECT coalesce((SELECT json_extract(j.value,'$.paths') FROM json_each(reasons) j WHERE json_extract(j.value,'$.kind')='source_enumeration'),'[]') FROM csharp_compilation_using_coverage WHERE workspace_id=?1 AND valid_until IS NULL AND compilation_id IN (SELECT compilation_id FROM csharp_compilations WHERE project_path='A/A.csproj')", [workspace.as_str()], |r| r.get::<_,String>(0)).unwrap()
         };
         repair("A/F003.cs", "class F3 {}", true);
         assert_eq!(gap_paths(), r#"["A/F003.cs"]"#);
-        let count = brokk_bifrost_analysis::analyzer::store::csharp_compilation::source_enumeration_recomputes_for_test;
+        let count = brokk_bifrost_store::analyzer::store::csharp_compilation::source_enumeration_recomputes_for_test;
         let before = count();
         for i in 10..60 {
             repair(&format!("A/F{i:03}.cs"), &format!("class F{i} {{}}"), false);
@@ -833,7 +872,7 @@ mod csharp_extraction_tests {
         repair("A/F003.cs", "class F3 {}", false);
         assert_eq!(gap_paths(), r#"["A/F002.cs"]"#);
         // Retire the last gapped member through the workspace publication path.
-        store
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
             .replace_path_symbol_unit(
                 &workspace,
                 &snapshots,
@@ -855,27 +894,28 @@ mod csharp_extraction_tests {
             .unwrap();
         assert_eq!(gap_paths(), "[]");
         let loose = WorkspaceId::for_session();
-        let loose_snapshot = store
-            .sync_workspace_inputs_for_workspace(
-                &loose,
-                "csharp",
-                generations["csharp"],
-                &[WorkspaceFileRow {
-                    decision: None,
-                    rel_path: "Loose.cs".into(),
-                    blob_oid: oid,
-                }],
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-            )
-            .unwrap();
-        assert_eq!(store.conn.lock().unwrap().query_row("SELECT count(*) FROM csharp_compilation_members m JOIN csharp_compilations c ON c.compilation_id=m.compilation_id WHERE m.workspace_id=?1 AND c.project_path IS NULL AND m.valid_until IS NULL",[loose_snapshot.workspace_id.as_str()],|r|r.get::<_,i64>(0)).unwrap(),1,"implicit compilation published");
+        let loose_snapshot =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .sync_workspace_inputs_for_workspace(
+                    &loose,
+                    "csharp",
+                    generations["csharp"],
+                    &[WorkspaceFileRow {
+                        decision: None,
+                        rel_path: "Loose.cs".into(),
+                        blob_oid: oid,
+                    }],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                )
+                .unwrap();
+        assert_eq!(brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).conn.lock().unwrap().query_row("SELECT count(*) FROM csharp_compilation_members m JOIN csharp_compilations c ON c.compilation_id=m.compilation_id WHERE m.workspace_id=?1 AND c.project_path IS NULL AND m.valid_until IS NULL",[loose_snapshot.workspace_id.as_str()],|r|r.get::<_,i64>(0)).unwrap(),1,"implicit compilation published");
     }
 
     #[test]
@@ -885,11 +925,11 @@ mod csharp_extraction_tests {
     )]
     fn csharp_new_selected_source_has_placement_without_persisted_version() {
         use crate::inline_project::InlineTestProject;
-        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, WorkspaceAnalyzer};
+        use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
         use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedContextIdentities;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_units::CSharpUnitReader;
-        use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::{SelectedResolutionContentMountRequest, SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome, SelectedResolutionOverlayMask};
+        use brokk_bifrost_store::analyzer::store::resolution_operation::csharp_units::CSharpUnitReader;
+        use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::{SelectedResolutionContentMountRequest, SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome, SelectedResolutionOverlayMask};
         use brokk_bifrost_analysis::analyzer::store_support::test_support::operation_fixture_support::parsed_operation_source_state;
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
         use brokk_bifrost_core::{analyzer::Language, cancellation::CancellationToken, gitblob::BlobKey};
@@ -914,7 +954,7 @@ mod csharp_extraction_tests {
         let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
         let store = Arc::clone(&context.store);
         let workspace_id = context.workspace_id.clone();
-        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+        let workspace = crate::engine_tests::build_resolution_workspace_for_test(
             fixture.project_dyn(),
             AnalyzerConfig::default(),
             context,
@@ -933,7 +973,7 @@ mod csharp_extraction_tests {
         );
         let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
         let cancellation = CancellationToken::new();
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &BlobKey::unvaried(oid, "csharp"),
             snapshots["csharp"].generation,
             &CSharpAdapter::from_config(&AnalyzerConfig::default().csharp),
@@ -959,25 +999,28 @@ mod csharp_extraction_tests {
             Vec::new(),
             Vec::new(),
         )
-        .with_live_overlay_content_digest(
-            brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(source.as_bytes()),
+        // The source was saved after this workspace snapshot, so the mount is a
+        // counterfactual over an absent base rather than a live editor buffer.
+        .with_counterfactual_base_content_digest(
+            brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(b""),
         )];
         let languages = [SelectedResolutionLanguage::with_epoch(
             "csharp",
             Language::CSharp,
-            brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+            brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
         )];
         let masks = [SelectedResolutionOverlayMask::replacement("csharp", path)];
-        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
-            .open_selected_resolution_mount_inventory_with_content_mounts(
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &masks,
-                &content_mounts,
-                &cancellation,
-            )
-            .unwrap()
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_mount_inventory_with_content_mounts(
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &masks,
+                    &content_mounts,
+                    &cancellation,
+                )
+                .unwrap()
         else {
             panic!("new selected source");
         };
@@ -989,18 +1032,17 @@ mod csharp_extraction_tests {
         assert!(mount.file_version_id().is_none(), "transient source ran");
         let identities = SelectedContextIdentities::new();
         let read = selection.derivation_read().unwrap();
-        let certified = brokk_bifrost_analysis::analyzer::store::csharp_compilation::CertifiedCSharpHandle::unchecked_for_test(
+        let certified = brokk_bifrost_store::analyzer::store::csharp_compilation::CertifiedCSharpHandle::unchecked_for_test(
             selection.connection(), &snapshots["csharp"],
         ).unwrap().expect("selected C# set");
-        let mut reader =
-            CSharpUnitReader::new(
-                    &selection,
-                    &snapshots["csharp"],
-                    &certified,
-                    &identities,
-                    &brokk_bifrost_analysis::analyzer::store::resolution_operation::UnrecordedSelectedServices,
-                )
-                .unwrap();
+        let mut reader = CSharpUnitReader::new(
+            &selection,
+            &snapshots["csharp"],
+            &certified,
+            &identities,
+            &brokk_bifrost_store::analyzer::store::resolution_operation::UnrecordedSelectedServices,
+        )
+        .unwrap();
         let placements = reader.placements(path).unwrap().unwrap();
         assert_eq!(placements.len(), 1, "{placements:?}");
         assert_eq!(
@@ -1012,12 +1054,19 @@ mod csharp_extraction_tests {
         drop(read);
         drop(selection);
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
             SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
         };
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        let overlay = OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(fixture.root().join(path), source.into()));
+        // Save the never-persisted source after the workspace snapshot so the
+        // operation can read it without a persisted source version.
+        brokk_bifrost_core::analyzer::model::ProjectFile::new(fixture.root().to_path_buf(), path)
+            .write(source)
+            .expect("write selected source");
+        let request_project: std::sync::Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
+            std::sync::Arc::new(brokk_bifrost_core::analyzer::project::TestProject::new(
+                fixture.root().to_path_buf(),
+                Language::CSharp,
+            ));
         let services =
             brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test(
                 brokk_bifrost_analysis::analyzer::resolve_analyzer::<
@@ -1026,7 +1075,7 @@ mod csharp_extraction_tests {
                 .expect("C# analyzer"),
             );
         let input = SelectedResolutionOperationInput::new(
-            &overlay,
+            request_project.as_ref(),
             &workspace_id,
             &snapshots,
             &languages,
@@ -1034,17 +1083,26 @@ mod csharp_extraction_tests {
         )
         .with_content_mounts(content_mounts.to_vec())
         .with_analyzer(&services);
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-            .open_selected_resolution_operation(input, &cancellation)
-            .unwrap()
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(input, &cancellation)
+                .unwrap()
         else {
-            panic!("selected overlay caller operation");
+            panic!("selected transient caller operation");
         };
         let _operation_read = operation.ready.inventory.derivation_read().unwrap();
         let start = source.find("X field").unwrap();
         let locator =
             SelectedSemanticLocator::for_reference_range("csharp", path, start, start + 1);
-        let answer = brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::probe_type(&operation, &snapshots["csharp"], &locator, &cancellation).unwrap().unwrap();
+        let answer =
+            brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_type(
+                &operation,
+                &snapshots["csharp"],
+                &locator,
+                &cancellation,
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(
             answer.targets,
             vec![("App/Peer.cs".into(), "N.W".into())],
@@ -1059,21 +1117,20 @@ mod csharp_extraction_tests {
     )]
     fn csharp_linked_file_access_agrees_per_caller_compilation() {
         use crate::inline_project::InlineTestProject;
-        use brokk_bifrost_analysis::analyzer::read_ledger::{DerivationExecutionCause, reason};
+        use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
         use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedContextIdentities;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_units::{
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
+        use brokk_bifrost_core::{analyzer::Language, cancellation::CancellationToken};
+        use brokk_bifrost_store::analyzer::store::resolution_operation::csharp_units::{
             ACCESS_UNKNOWN, CSharpUnitAccess, CSharpUnitReader, PLACEMENT_SQL,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace_on_connection,
             finish_production_selected_sql_trace_on_connection,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+        use brokk_bifrost_store::analyzer::store::resolution_selection::{
             SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
         };
-        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
-        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, WorkspaceAnalyzer};
-        use brokk_bifrost_core::{analyzer::Language, cancellation::CancellationToken};
         if std::env::var_os("BIFROST_TRIAL_NATIVE_CSHARP").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "engine_tests::csharp_store::csharp_extraction_tests::csharp_linked_file_access_agrees_per_caller_compilation", "--nocapture"])
@@ -1099,7 +1156,7 @@ mod csharp_extraction_tests {
         let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
         let workspace_id = context.workspace_id.clone();
         let store = Arc::clone(&context.store);
-        let _workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+        let _workspace = crate::engine_tests::build_resolution_workspace_for_test(
             fixture.project_dyn(),
             AnalyzerConfig::default(),
             context,
@@ -1112,34 +1169,34 @@ mod csharp_extraction_tests {
         let languages = [SelectedResolutionLanguage::with_epoch(
             "csharp",
             Language::CSharp,
-            brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+            brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
         )];
-        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
-            .open_selected_resolution_mount_inventory(
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
-                &cancellation,
-            )
-            .unwrap()
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_mount_inventory(
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                    &cancellation,
+                )
+                .unwrap()
         else {
             panic!("selected C# inventory");
         };
         let identities = SelectedContextIdentities::new();
         let _read = selection.derivation_read().unwrap();
-        let certified = brokk_bifrost_analysis::analyzer::store::csharp_compilation::CertifiedCSharpHandle::unchecked_for_test(
+        let certified = brokk_bifrost_store::analyzer::store::csharp_compilation::CertifiedCSharpHandle::unchecked_for_test(
             selection.connection(), &snapshots["csharp"],
         ).unwrap().expect("selected C# set");
-        let mut reader =
-            CSharpUnitReader::new(
-                    &selection,
-                    &snapshots["csharp"],
-                    &certified,
-                    &identities,
-                    &brokk_bifrost_analysis::analyzer::store::resolution_operation::UnrecordedSelectedServices,
-                )
-                .unwrap();
+        let mut reader = CSharpUnitReader::new(
+            &selection,
+            &snapshots["csharp"],
+            &certified,
+            &identities,
+            &brokk_bifrost_store::analyzer::store::resolution_operation::UnrecordedSelectedServices,
+        )
+        .unwrap();
         begin_production_selected_sql_trace_on_connection(selection.connection());
         let linked = reader.placements("Linked.cs").unwrap().unwrap();
         let cost = finish_production_selected_sql_trace_on_connection(selection.connection());
@@ -1184,10 +1241,6 @@ mod csharp_extraction_tests {
             panic!("linked callers disagree");
         };
         assert_eq!(kind, ACCESS_UNKNOWN);
-        assert_eq!(
-            reason::classify_known(kind),
-            Some(Some(DerivationExecutionCause::Provider))
-        );
         assert!(
             evidence.contains("A/A.csproj") && evidence.contains("B/B.csproj"),
             "{evidence}"
@@ -1292,7 +1345,7 @@ mod csharp_extraction_tests {
             .expect("fixture declares a nested type");
         assert_eq!(nested.package_name(), "Demo");
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "csharp"),

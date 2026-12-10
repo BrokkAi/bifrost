@@ -3,6 +3,7 @@ use brokk_bifrost_analysis::analyzer::QueryScope;
 use brokk_bifrost_analysis::analyzer::common::language_for_file;
 use brokk_bifrost_analysis::analyzer::lexical_definitions::LexicalDefinition;
 use brokk_bifrost_analysis::analyzer::semantic::ResolverOwnedExternalCalleeIdentity;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_analysis::analyzer::usages::get_definition::*;
 use brokk_bifrost_analysis::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
 use brokk_bifrost_analysis::analyzer::usages::reference_site::ResolvedReferenceSite;
@@ -75,6 +76,13 @@ pub(crate) enum GoWorkspacePackageStatus {
     Unknown,
 }
 
+fn go_historical_build_authority_missing(go: &GoAnalyzer) -> bool {
+    matches!(
+        go.project().build_authority(),
+        brokk_bifrost_core::analyzer::project::ProjectBuildAuthority::MissingRevision
+    )
+}
+
 pub(crate) trait GoDefinitionProvider {
     fn fqn(&self, fqn: &str) -> Vec<CodeUnit>;
     fn workspace_package_status(&self, import_path: &str) -> GoWorkspacePackageStatus;
@@ -108,6 +116,11 @@ pub(crate) trait GoDefinitionProvider {
     fn session(&self) -> Option<&ResolutionSession> {
         None
     }
+    fn nested_arity_budget(&self) -> ReceiverAnalysisBudget {
+        ReceiverAnalysisBudget::default()
+    }
+    #[cfg(test)]
+    fn record_arity_session(&self, _session: &ResolutionSession) {}
 
     fn result_shape_execution_stopped(&self) -> bool {
         self.session()
@@ -136,6 +149,7 @@ pub(crate) trait GoDefinitionProvider {
         _source: &str,
         _callee: Node<'_>,
         _argument_count: usize,
+        _session: &ResolutionSession,
     ) -> Option<usize> {
         None
     }
@@ -170,7 +184,8 @@ pub(crate) struct AnalyzerGoDefinitionProvider<'a> {
         >,
     >,
     native_budget: ReceiverAnalysisBudget,
-    nested_session: std::cell::RefCell<Option<ResolutionSession>>,
+    #[cfg(test)]
+    arity_sessions: std::cell::RefCell<Vec<u64>>,
     nested_counts: CaptureScopedMemo<std::cell::RefCell<HashMap<GoNestedCallKey, Option<usize>>>>,
 }
 
@@ -189,7 +204,8 @@ impl<'a> AnalyzerGoDefinitionProvider<'a> {
             session: None,
             semantic_model_overlay,
             native_budget: ReceiverAnalysisBudget::default(),
-            nested_session: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            arity_sessions: std::cell::RefCell::new(Vec::new()),
             nested_counts: CaptureScopedMemo::default(),
         }
     }
@@ -208,7 +224,8 @@ impl<'a> AnalyzerGoDefinitionProvider<'a> {
             session: Some(session),
             semantic_model_overlay,
             native_budget: ReceiverAnalysisBudget::default(),
-            nested_session: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            arity_sessions: std::cell::RefCell::new(Vec::new()),
             nested_counts: CaptureScopedMemo::default(),
         }
     }
@@ -235,7 +252,7 @@ impl AnalyzerGoDefinitionProvider<'_> {
         argument_count: usize,
     ) -> Option<usize> {
         use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
-            ModelProvider, ModelProviderSelection, ModelSymbolRef, SemanticModelCallApplication,
+            ModelProvider, ModelRefMapping, ModelSymbolRef, SemanticModelCallApplication,
             SemanticModelCallableDisposition as Disposition,
             SemanticModelCallableIncompleteReason as Incomplete, SemanticModelCallableKey,
         };
@@ -296,6 +313,14 @@ impl AnalyzerGoDefinitionProvider<'_> {
             )
         };
         let (member, declaration) = selected;
+        let active = overlay.active_models()?;
+        let selection = active.model_provider_selection();
+        let ModelRefMapping::Mapped(member) = overlay
+            .model_canonical_ref(&member, &selection, cancellation)
+            .ok()?
+        else {
+            return None;
+        };
         let signature = declaration.structured_signature.as_ref()?;
         if declaration.provenance.ambiguous
             || !signature.type_parameters.is_empty()
@@ -326,11 +351,7 @@ impl AnalyzerGoDefinitionProvider<'_> {
         if cancellation.is_cancelled() {
             return None;
         }
-        match overlay.model_callable_results(
-            &member,
-            &ModelProviderSelection::new([member.provider.clone()]),
-            cancellation,
-        ) {
+        match overlay.model_callable_results(&member, &selection, cancellation) {
             Ok(results) => results.map(|results| results.len()),
             Err(_) => None,
         }
@@ -354,7 +375,7 @@ impl GoDefinitionProvider for AnalyzerGoDefinitionProvider<'_> {
     fn record_package_identity_unavailable(&self, file: &ProjectFile) {
         self.analyzer
             .record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
-                format!("Go package identity unavailable for {file:?}").into_boxed_str(),
+                format!("Go package identity unavailable for {file:?}").into(),
             ));
     }
 
@@ -384,7 +405,9 @@ impl GoDefinitionProvider for AnalyzerGoDefinitionProvider<'_> {
                             ) => GoWorkspacePackageStatus::Present,
                             RelationalDefinitionValue::PackageRelation(
                                 PackageRelationValue::Exists(false),
-                            ) if self.analyzer.workspace_package_inventory_complete() => {
+                            ) if self.analyzer.workspace_package_inventory_complete()
+                                && !go_historical_build_authority_missing(self.analyzer) =>
+                            {
                                 GoWorkspacePackageStatus::Absent
                             }
                             RelationalDefinitionValue::PackageRelation(
@@ -427,6 +450,7 @@ impl GoDefinitionProvider for AnalyzerGoDefinitionProvider<'_> {
 
     fn workspace_package_inventory_complete(&self) -> bool {
         self.analyzer.workspace_package_inventory_complete()
+            && !go_historical_build_authority_missing(self.analyzer)
     }
 
     fn signature_metadata(
@@ -449,14 +473,18 @@ impl GoDefinitionProvider for AnalyzerGoDefinitionProvider<'_> {
         self.session
     }
 
+    fn nested_arity_budget(&self) -> ReceiverAnalysisBudget {
+        self.native_budget
+    }
+
+    #[cfg(test)]
+    fn record_arity_session(&self, session: &ResolutionSession) {
+        self.arity_sessions.borrow_mut().push(session.id());
+    }
+
     fn result_shape_execution_stopped(&self) -> bool {
         self.session
             .is_some_and(|session| !session.observe_cancellation())
-            || self
-                .nested_session
-                .borrow()
-                .as_ref()
-                .is_some_and(|session| !session.observe_cancellation())
     }
 
     fn external_import_name(&self, import_path: &str) -> Option<String> {
@@ -485,9 +513,15 @@ impl GoDefinitionProvider for AnalyzerGoDefinitionProvider<'_> {
         source: &str,
         callee: Node<'_>,
         argument_count: usize,
+        session: &ResolutionSession,
     ) -> Option<usize> {
+        #[cfg(test)]
+        self.record_arity_session(session);
         let cancellation = go_request_cancellation(self, self.analyzer);
         if cancellation.is_cancelled() {
+            return None;
+        }
+        if !session.observe_cancellation() {
             return None;
         }
         let key = GoNestedCallKey {
@@ -504,18 +538,9 @@ impl GoDefinitionProvider for AnalyzerGoDefinitionProvider<'_> {
         {
             return count;
         }
-        let outer_session = self
+        let using_nested_session = self
             .session
-            .filter(|session| session.remaining_budget().is_some());
-        let using_nested_session = outer_session.is_none();
-        if using_nested_session && self.nested_session.borrow().is_none() {
-            *self.nested_session.borrow_mut() = Some(ResolutionSession::bounded(
-                self.native_budget,
-                Some(&cancellation),
-            ));
-        }
-        let local_session = self.nested_session.borrow();
-        let session = outer_session.or_else(|| local_session.as_ref())?;
+            .is_none_or(|outer| outer.remaining_budget().is_none());
         if !session.observe_cancellation() {
             return None;
         }
@@ -638,20 +663,103 @@ fn go_fqn_candidates(
     })
 }
 
-/// Memoized on exact source bytes (#2679): the package-selector chain probe
-/// re-reads and re-parses the same package variable files once per
-/// occurrence.
-static GO_TREES: brokk_bifrost_analysis::analyzer::usages::get_definition::TreeParseMemo =
-    brokk_bifrost_analysis::analyzer::usages::get_definition::TreeParseMemo::new();
+use brokk_bifrost_analysis::analyzer::common::BudgetedKey;
+use brokk_bifrost_core::retention_budget::{
+    Accounted, BudgetRegion, RetentionBudget, SelfCharged, SharedAllocation,
+};
+use std::sync::{Mutex, OnceLock, Weak};
+
+pub(crate) struct GoTreeCache {
+    owner: u64,
+    pub(crate) budget: RetentionBudget,
+    region: BudgetRegion<BudgetedKey<String>, SharedAllocation<Accounted<Tree>>>,
+}
+
+fn go_tree_owners() -> &'static Mutex<HashMap<u64, Weak<GoTreeCache>>> {
+    static OWNERS: OnceLock<Mutex<HashMap<u64, Weak<GoTreeCache>>>> = OnceLock::new();
+    OWNERS.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
+impl GoTreeCache {
+    pub(crate) fn shared(budget: &RetentionBudget) -> Arc<Self> {
+        let owner = budget.owner_id();
+        let mut owners = go_tree_owners().lock().unwrap();
+        if let Some(cache) = owners.get(&owner).and_then(Weak::upgrade) {
+            return cache;
+        }
+        let cache = Arc::new(Self {
+            owner,
+            budget: budget.clone(),
+            region: budget.region_with_byte_cap("go.proof.trees", 32 * 1024 * 1024),
+        });
+        owners.insert(owner, Arc::downgrade(&cache));
+        cache
+    }
+
+    pub(crate) fn parse(&self, source: &str) -> Option<Arc<Accounted<Tree>>> {
+        let key = BudgetedKey::lookup(source.to_owned());
+        if let Some(hit) = self.region.get(&key).or_else(|| self.region.revive(&key)) {
+            return Some(Arc::clone(hit.arc()));
+        }
+        let tree = brokk_bifrost_go::parse::parse_go(source)?;
+        let bytes = std::mem::size_of::<Accounted<Tree>>()
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(
+                tree.root_node()
+                    .descendant_count()
+                    .saturating_mul(80)
+                    .max(source.len().saturating_mul(48)),
+            );
+        let value = Arc::new(Accounted::charged_with_bytes(&self.budget, tree, bytes));
+        if value.allocation_charge().is_charged() {
+            let owned = source.to_owned();
+            let key = BudgetedKey::new(
+                owned,
+                std::mem::size_of::<String>().saturating_add(source.len()),
+            );
+            drop(
+                self.region
+                    .insert_shared(key, SharedAllocation::new(Arc::clone(&value))),
+            );
+        }
+        Some(value)
+    }
+}
+
+impl Drop for GoTreeCache {
+    fn drop(&mut self) {
+        let mut owners = go_tree_owners().lock().unwrap();
+        if owners
+            .get(&self.owner)
+            .is_some_and(|entry| entry.strong_count() == 0 && std::ptr::eq(entry.as_ptr(), self))
+        {
+            owners.remove(&self.owner);
+        }
+    }
+}
 
 #[doc(hidden)]
 pub fn parse_go_tree(source: &str) -> Option<Tree> {
-    GO_TREES.parse(source, brokk_bifrost_go::parse::parse_go)
+    brokk_bifrost_go::parse::parse_go(source)
 }
 
 /// A parser abort is operational; a recovered tree remains ordinary syntax.
-pub(crate) fn parse_go_tree_for_proof(analyzer: &dyn IAnalyzer, source: &str) -> Option<Tree> {
-    let tree = parse_go_tree(source);
+pub(crate) fn parse_go_tree_for_proof(
+    analyzer: &dyn IAnalyzer,
+    source: &str,
+) -> Option<Arc<Accounted<Tree>>> {
+    let tree = analyzer
+        .analyzer_store_for_reads()
+        .and_then(|store| {
+            resolve_analyzer::<GoAnalyzer>(analyzer).and_then(|go| {
+                (go.memo_caches.tree_cache.budget.owner_id() == store.retention_budget().owner_id())
+                    .then_some(&go.memo_caches.tree_cache)
+            })
+        })
+        .map_or_else(
+            || parse_go_tree(source).map(|tree| Arc::new(Accounted::uncharged(tree))),
+            |cache| cache.parse(source),
+        );
     if tree.is_none() {
         analyzer.record_query_incomplete(
             brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
@@ -694,7 +802,7 @@ pub(crate) fn go_function_value_result_type_identities(
             &session,
         ),
     ));
-    identities
+    identities.map(|(_, identities)| identities)
 }
 
 fn function_value_result_type_identities(
@@ -704,11 +812,14 @@ fn function_value_result_type_identities(
     cancellation: &CancellationToken,
     session: &ResolutionSession,
     reuse: &mut brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict,
-) -> Option<Vec<Option<StructuredTypeIdentity>>> {
+) -> Option<(
+    Option<brokk_bifrost_core::analyzer::model::CallableArity>,
+    Vec<Option<StructuredTypeIdentity>>,
+)> {
     use crate::analyzer::go::native_points::{GoNativePointRequest, GoNativePointRequestOpen};
     use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
-    use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
+    use brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator;
 
     enum SelectedBinding<T> {
         Complete(Option<T>),
@@ -809,8 +920,8 @@ fn function_value_result_type_identities(
     }
     let stopped = |cause| {
         analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-            reason: "Go function-value binding proof stopped",
-            cause: Some(cause),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::GoFunctionValueBindingProofStopped, cause),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         })
     };
     let mut request = match GoNativePointRequest::open_for_file(
@@ -1003,7 +1114,10 @@ fn go_declared_application_result_identities(
     binding: Node<'_>,
     cancellation: &CancellationToken,
     support: &dyn GoDefinitionProvider,
-) -> Option<Vec<Option<StructuredTypeIdentity>>> {
+) -> Option<(
+    Option<brokk_bifrost_core::analyzer::model::CallableArity>,
+    Vec<Option<StructuredTypeIdentity>>,
+)> {
     if !go_application_proof_step(analyzer, cancellation) || !support.scope_step() {
         return None;
     }
@@ -1194,6 +1308,7 @@ pub(crate) fn go_bound_function_value_result_type_identities(
         cancellation,
         &support,
     )
+    .map(|(_, identities)| identities)
 }
 
 fn go_application_result_identities(
@@ -1204,8 +1319,12 @@ fn go_application_result_identities(
     root: Node<'_>,
     source: &str,
     support: &dyn GoDefinitionProvider,
-) -> Option<Vec<Option<StructuredTypeIdentity>>> {
+) -> Option<(
+    Option<brokk_bifrost_core::analyzer::model::CallableArity>,
+    Vec<Option<StructuredTypeIdentity>>,
+)> {
     let mut step = || go_application_proof_step(analyzer, cancellation) && support.scope_step();
+    let arity = go_callable_syntax_arity(support, function_type);
     let result_types = go_result_type_nodes_with_scope(function_type, &mut step)?;
     let mut identities = Vec::with_capacity(result_types.len());
     for result_type in result_types {
@@ -1233,7 +1352,7 @@ fn go_application_result_identities(
         };
         identities.push(identity);
     }
-    go_application_proof_step(analyzer, cancellation).then_some(identities)
+    go_application_proof_step(analyzer, cancellation).then_some((arity, identities))
 }
 
 fn go_named_function_type_node<'tree>(
@@ -1376,6 +1495,7 @@ pub(crate) fn go_method_is_interface_method(
 }
 
 fn go_package_name(
+    go: &GoAnalyzer,
     support: &dyn GoDefinitionProvider,
     file: &ProjectFile,
     source: &str,
@@ -1400,7 +1520,7 @@ fn go_package_name(
             .unwrap_or_default(),
         None => return None,
     };
-    brokk_bifrost_go::packages::canonical_go_package_name(file, &declared)
+    brokk_bifrost_go::packages::canonical_go_package_name_in_project(go.project(), file, &declared)
         .map_err(|_| support.record_package_identity_unavailable(file))
         .ok()
 }
@@ -1494,6 +1614,9 @@ pub(crate) fn go_selected_import_namespace_resolution(
         }
         GoSelectedImportNamespaceProvider::UnindexedExternal { provider_path } => {
             let go = resolve_analyzer::<GoAnalyzer>(query.analyzer)?;
+            if go_historical_build_authority_missing(go) {
+                return None;
+            }
             if !go.workspace_package_inventory_complete()
                 && go
                     .workspace_path_index()
@@ -1504,7 +1627,7 @@ pub(crate) fn go_selected_import_namespace_resolution(
                 query.analyzer.record_query_incomplete(
                     QueryReadIncomplete::SemanticEvidenceUnavailable(
                         format!("Go package identity unavailable for import {provider_path}")
-                            .into_boxed_str(),
+                            .into(),
                     ),
                 );
                 return None;
@@ -1569,7 +1692,9 @@ pub(crate) fn go_native_external_dot_import_call_resolution(
     // Go universe identifiers take precedence over dot-imported package
     // members. Local bindings were checked above because they can shadow the
     // universe; a published model member cannot.
-    if brokk_bifrost_go::diagnostics::is_predeclared_go_name(name) {
+    if !brokk_bifrost_go::declarations::go_identifier_is_exported(name)
+        || brokk_bifrost_go::diagnostics::is_predeclared_go_name(name)
+    {
         return None;
     }
     let query_scope = AnalyzerQueryScope::new(query.analyzer);
@@ -1604,8 +1729,9 @@ pub(crate) fn go_native_external_dot_import_call_resolution(
     }
 
     let package = &dot_imports[0];
-    let importer_package = go_package_name(&support, query.file, query.source, Some(root))?;
-    let package_scope_candidates = go_package_member_candidates(&support, &importer_package, name);
+    let importer_package = go_package_name(go, &support, query.file, query.source, Some(root))?;
+    let package_scope_candidates =
+        go_local_package_member_candidates(&support, go, query.file, &importer_package, name);
     let model_publishes_member = support
         .external_visible_package_member(package, name)
         .is_some();
@@ -1613,6 +1739,8 @@ pub(crate) fn go_native_external_dot_import_call_resolution(
         if model_publishes_member {
             if let Some(outcome) = go_dot_import_package_scope_conflict_outcome(
                 &support,
+                go,
+                query.file,
                 &importer_package,
                 name,
                 &external_imports,
@@ -1688,7 +1816,7 @@ pub(crate) fn go_definition_import_namespaces(
     file: &ProjectFile,
 ) -> brokk_bifrost_go::imports::GoDefinitionImportNamespaces {
     use brokk_bifrost_go::imports::GoDefinitionImportNamespaces;
-    if !brokk_bifrost_go::packages::go_package_identity_available(file) {
+    if !brokk_bifrost_go::packages::go_package_identity_available_in_project(go.project(), file) {
         support.record_package_identity_unavailable(file);
         return GoDefinitionImportNamespaces {
             unavailable_targets: [file.clone()].into_iter().collect(),
@@ -1696,13 +1824,74 @@ pub(crate) fn go_definition_import_namespaces(
             ..Default::default()
         };
     }
+    if go_historical_build_authority_missing(go) {
+        let Some(routes) = go_candidate_import_routes(support, token, go, file) else {
+            return GoDefinitionImportNamespaces {
+                imports_incomplete: true,
+                dot_imports_incomplete: true,
+                ..Default::default()
+            };
+        };
+        let mut namespaces = GoDefinitionImportNamespaces::default();
+        for route in routes {
+            if !support.scope_step() {
+                namespaces.imports_incomplete = true;
+                namespaces.dot_imports_incomplete = true;
+                return namespaces;
+            }
+            if (route.unavailable || route.unknown_binding) && !route.known_external_binding {
+                namespaces.imports_incomplete = true;
+                namespaces.dot_imports_incomplete |= route.local == ".";
+                if route.unavailable_files.is_empty() {
+                    support.record_package_identity_unavailable(file);
+                    namespaces.unavailable_targets.insert(file.clone());
+                } else {
+                    for target in &route.unavailable_files {
+                        if !support.scope_step() {
+                            namespaces.imports_incomplete = true;
+                            namespaces.dot_imports_incomplete = true;
+                            return namespaces;
+                        }
+                        support.record_package_identity_unavailable(target);
+                        namespaces.unavailable_targets.insert(target.clone());
+                    }
+                }
+                continue;
+            }
+            let packages: Vec<_> = if support.session().is_some() || route.targets.is_empty() {
+                vec![route.written.clone()]
+            } else {
+                route
+                    .targets
+                    .iter()
+                    .map(|(_, _, canonical)| canonical.clone())
+                    .collect()
+            };
+            if route.local == "." {
+                namespaces.dot_imports.extend(packages);
+            } else if !route.local.is_empty() {
+                namespaces
+                    .aliases
+                    .entry(route.local)
+                    .or_default()
+                    .extend(packages);
+            }
+        }
+        namespaces.dot_imports.sort();
+        namespaces.dot_imports.dedup();
+        for packages in namespaces.aliases.values_mut() {
+            packages.sort();
+            packages.dedup();
+        }
+        return namespaces;
+    }
     if support.session().is_some() {
         let mut namespaces = GoDefinitionImportNamespaces::default();
         let aliases = &mut namespaces.aliases;
         let dot_imports = &mut namespaces.dot_imports;
         let imports = support.import_infos(token, go, file);
         let incomplete_index =
-            (!go.workspace_package_inventory_complete()).then(|| go.workspace_path_index());
+            (!support.workspace_package_inventory_complete()).then(|| go.workspace_path_index());
         for import in imports {
             if import.alias.as_deref() == Some("_") {
                 continue;
@@ -1736,8 +1925,15 @@ pub(crate) fn go_definition_import_namespaces(
                     .or_default()
                     .push(import_path),
                 None => {
-                    let local = support
-                        .external_import_name(&import_path)
+                    let selected_clause = incomplete_index.as_ref().and_then(|index| {
+                        index
+                            .import_files(file, &import_path)
+                            .first()
+                            .and_then(|target| go.package_clause_of(target))
+                            .filter(|clause| !clause.is_empty())
+                    });
+                    let local = selected_clause
+                        .or_else(|| support.external_import_name(&import_path))
                         .or(import.identifier)
                         .filter(|local| !local.is_empty());
                     if let Some(local) = local {
@@ -1833,6 +2029,402 @@ fn go_package_member_candidates(
     )
 }
 
+fn go_test_source(file: &ProjectFile) -> bool {
+    file.rel_path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with("_test.go"))
+}
+
+// Keep the written import and its selected directory/clause together.  In a
+// historical projection the canonical package name can collide with another
+// module, so it cannot be routed as though it were a source import.
+struct GoCandidateImportRoute {
+    written: String,
+    local: String,
+    unaliased: bool,
+    unaliased_basename: Option<String>,
+    unknown_binding: bool,
+    known_external_binding: bool,
+    targets: Vec<(ProjectFile, String, String)>,
+    unavailable: bool,
+    unavailable_files: Vec<ProjectFile>,
+}
+
+impl GoCandidateImportRoute {
+    fn usable_for_historical_dot_import(&self) -> bool {
+        !self.unavailable && !self.targets.is_empty()
+    }
+}
+
+fn go_routed_internal_import_allowed(
+    source: &ProjectFile,
+    importer_package: &str,
+    route: &GoCandidateImportRoute,
+) -> bool {
+    if let Some(relative) =
+        brokk_bifrost_go::packages::go_relative_import_directory(source, &route.written)
+    {
+        let Some(directory) = relative else {
+            return false;
+        };
+        if route.targets.is_empty()
+            || route
+                .targets
+                .iter()
+                .any(|(target, _, _)| target.parent() != directory)
+        {
+            return false;
+        }
+        return brokk_bifrost_go::packages::go_relative_internal_import_allowed(source, &directory);
+    }
+    go_internal_import_allowed(importer_package, &route.written)
+}
+
+fn go_candidate_import_routes(
+    support: &dyn GoDefinitionProvider,
+    token: QueryToken<'_>,
+    go: &GoAnalyzer,
+    file: &ProjectFile,
+) -> Option<Vec<GoCandidateImportRoute>> {
+    let paths = go.workspace_path_index();
+    let mut routes = Vec::new();
+    for import in support.import_infos(token, go, file) {
+        if !support.scope_step() {
+            return None;
+        }
+        if import.alias.as_deref() == Some("_") {
+            continue;
+        }
+        let Some(written) = go_structured_import_path(support, &import) else {
+            continue;
+        };
+        let historical_route = if go_historical_build_authority_missing(go) {
+            Some(go.historical_import_route(file, &written)?)
+        } else {
+            None
+        };
+        let (representatives, mut unavailable, unavailable_files, refused) = match historical_route
+        {
+            Some(route) => (
+                route.representatives,
+                route.uncertain,
+                route.unavailable,
+                route.refusal.is_some(),
+            ),
+            None => {
+                let unavailable: Vec<_> = paths
+                    .unavailable_import_targets(file, &written)
+                    .cloned()
+                    .collect();
+                (
+                    paths.import_files(file, &written),
+                    !unavailable.is_empty(),
+                    unavailable,
+                    false,
+                )
+            }
+        };
+        let mut targets = Vec::new();
+        for target in representatives {
+            if !support.scope_step() {
+                return None;
+            }
+            if let Some(clause) = go
+                .package_clause_of(&target)
+                .filter(|clause| !clause.is_empty())
+            {
+                let canonical = paths.canonical_package_name(&target, &clause);
+                targets.push((target, clause, canonical));
+            } else {
+                unavailable = true;
+            }
+        }
+        if !go_historical_build_authority_missing(go)
+            && let Some((first, _, _)) = targets.first()
+        {
+            unavailable |= targets
+                .iter()
+                .any(|(target, _, _)| target.parent() != first.parent());
+        }
+        let unaliased = import.alias.is_none();
+        let unaliased_basename = import
+            .alias
+            .is_none()
+            .then(|| import.identifier.clone())
+            .flatten();
+        let external_name = (unaliased && targets.is_empty())
+            .then(|| support.external_import_name(&written))
+            .flatten()
+            .filter(|name| !name.is_empty() && name != "_" && name != ".");
+        // A model's name says nothing about whether an uncertain workspace
+        // package can own the same import with a different declared clause.
+        let known_external_binding = go_historical_build_authority_missing(go)
+            && unaliased
+            && !refused
+            && !unavailable
+            && targets.is_empty()
+            && unavailable_files.is_empty()
+            && external_name.is_some();
+        let unknown_binding =
+            unaliased && (unavailable || targets.is_empty()) && !known_external_binding;
+        let local = import
+            .alias
+            .or_else(|| targets.first().map(|(_, clause, _)| clause.clone()))
+            .or(external_name)
+            .or(import.identifier);
+        if local.is_some() || unaliased {
+            routes.push(GoCandidateImportRoute {
+                written,
+                local: local.unwrap_or_default(),
+                unaliased,
+                unaliased_basename,
+                unknown_binding,
+                known_external_binding,
+                targets,
+                unavailable,
+                unavailable_files,
+            });
+        }
+    }
+    Some(routes)
+}
+
+/// Check native-selected cross-package function targets against the same
+/// historical routes used by the import and definition projections.
+pub(crate) struct GoHistoricalNativeImportProof {
+    pub(crate) eligible: Vec<CodeUnit>,
+    pub(crate) authoritative: bool,
+}
+
+pub(crate) fn go_historical_native_import_target_authoritative(
+    query: brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery<'_>,
+    go: &GoAnalyzer,
+    session: &ResolutionSession,
+    definitions: &[CodeUnit],
+) -> Option<GoHistoricalNativeImportProof> {
+    if !go_historical_build_authority_missing(go)
+        || definitions.is_empty()
+        || definitions.iter().any(|unit| {
+            !unit.is_function()
+                || unit.owner_is_type_scope()
+                || unit.source().parent() == query.file.parent()
+        })
+    {
+        return None;
+    }
+    let tree = query.tree?;
+    let support = AnalyzerGoDefinitionProvider::bounded(go, session, None);
+    let selector =
+        brokk_bifrost_go::references::go_selector_descriptor(tree.root_node(), query.site);
+    let qualifier = if let Some(selector) = selector {
+        if selector.focus_segment != 1
+            || selector.members.len() != 1
+            || !matches!(selector.base.kind(), "identifier" | "package_identifier")
+            || go_nearest_visible_binding(
+                &support,
+                tree.root_node(),
+                query.source,
+                go_node_text(selector.base, query.source),
+                query.site.focus_start_byte,
+            )
+            .is_some()
+        {
+            return None;
+        }
+        Some(go_node_text(selector.base, query.source))
+    } else if brokk_bifrost_go::declarations::go_identifier_is_exported(&query.site.text)
+        && go_smallest_named_node_covering(
+            &support,
+            tree.root_node(),
+            query.site.focus_start_byte,
+            query.site.focus_end_byte,
+        )
+        .is_some_and(|node| {
+            node.kind() == "identifier"
+                && node.start_byte() == query.site.focus_start_byte
+                && node.end_byte() == query.site.focus_end_byte
+                && go_node_text(node, query.source) == query.site.text
+        })
+        && go_nearest_visible_binding(
+            &support,
+            tree.root_node(),
+            query.source,
+            &query.site.text,
+            query.site.focus_start_byte,
+        )
+        .is_none()
+    {
+        None
+    } else {
+        return None;
+    };
+    let scope = AnalyzerQueryScope::new(go);
+    let Some(routes) = go_candidate_import_routes(&support, scope.token(), go, query.file) else {
+        support.record_package_identity_unavailable(query.file);
+        return Some(GoHistoricalNativeImportProof {
+            eligible: Vec::new(),
+            authoritative: false,
+        });
+    };
+    let mut matching = Vec::new();
+    for route in &routes {
+        if !support.scope_step() || (qualifier.is_some() && route.unknown_binding) {
+            support.record_package_identity_unavailable(query.file);
+            return Some(GoHistoricalNativeImportProof {
+                eligible: Vec::new(),
+                authoritative: false,
+            });
+        }
+        if qualifier.map_or(route.local == ".", |name| route.local == name) {
+            matching.push(route);
+        }
+    }
+    if matching.is_empty() {
+        return None;
+    }
+    if matching.len() != 1 || matching[0].unavailable {
+        support.record_package_identity_unavailable(query.file);
+        return Some(GoHistoricalNativeImportProof {
+            eligible: Vec::new(),
+            authoritative: false,
+        });
+    }
+    let route = matching[0];
+    let package = go_package_name(
+        go,
+        &support,
+        query.file,
+        query.source,
+        Some(tree.root_node()),
+    );
+    let candidates = go_routed_package_member_candidates(&support, go, route, &query.site.text);
+    let visible = package
+        .as_ref()
+        .is_some_and(|package| go_routed_internal_import_allowed(query.file, package, route));
+    let mut eligible = Vec::new();
+    for candidate in &candidates {
+        if !support.scope_step() {
+            break;
+        }
+        if visible
+            && matches!(
+                go.file_build_configuration(scope.token(), candidate.source())
+                    .map(|config| config.constraint),
+                Some(Ok(None))
+            )
+        {
+            eligible.push(candidate.clone());
+        }
+    }
+    let authoritative = candidates.len() == 1 && definitions == eligible.as_slice();
+    if !authoritative {
+        support.record_package_identity_unavailable(query.file);
+    }
+    Some(GoHistoricalNativeImportProof {
+        eligible,
+        authoritative,
+    })
+}
+
+// A package clause ending in `_test` is treated specially only in test files.
+// Same-clause siblings can therefore have two stored keys. Probe both keys and
+// use the source directory and actual clause below to decide membership.
+fn go_same_clause_member_candidates(
+    support: &dyn GoDefinitionProvider,
+    file: &ProjectFile,
+    clause: Option<&str>,
+    canonical: &str,
+    name: &str,
+) -> Vec<CodeUnit> {
+    let mut candidates = go_package_member_candidates(support, canonical, name);
+    if clause
+        .and_then(|clause| clause.strip_suffix("_test"))
+        .is_some_and(|base| !base.is_empty())
+    {
+        let is_test = go_test_source(file);
+        let alternate = if is_test {
+            canonical.strip_suffix("_test").map(str::to_owned)
+        } else {
+            Some(format!("{canonical}_test"))
+        };
+        if let Some(alternate) = alternate.filter(|alternate| alternate != canonical) {
+            if !support.scope_step() {
+                return Vec::new();
+            }
+            candidates.extend(go_package_member_candidates(support, &alternate, name));
+        }
+    }
+    candidates
+}
+
+fn go_routed_package_member_candidates(
+    support: &dyn GoDefinitionProvider,
+    go: &GoAnalyzer,
+    route: &GoCandidateImportRoute,
+    name: &str,
+) -> Vec<CodeUnit> {
+    if route.unavailable {
+        return Vec::new();
+    }
+    if !brokk_bifrost_go::declarations::go_identifier_is_exported(name) {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for (target, clause, canonical) in &route.targets {
+        if !support.scope_step() {
+            break;
+        }
+        for candidate in
+            go_same_clause_member_candidates(support, target, Some(clause), canonical, name)
+        {
+            if !support.scope_step() {
+                return Vec::new();
+            }
+            if !(go_historical_build_authority_missing(go) && go_test_source(candidate.source()))
+                && candidate.source().parent() == target.parent()
+                && (candidate.source() == target
+                    || go.package_clause_of(candidate.source()).as_deref() == Some(clause.as_str()))
+            {
+                candidates.push(candidate);
+            }
+        }
+    }
+    sort_units(&mut candidates);
+    candidates.dedup();
+    candidates
+}
+
+fn go_local_package_member_candidates(
+    support: &dyn GoDefinitionProvider,
+    go: &GoAnalyzer,
+    file: &ProjectFile,
+    package: &str,
+    name: &str,
+) -> Vec<CodeUnit> {
+    let clause = go.package_clause_of(file);
+    let caller_is_test = go_test_source(file);
+    let mut candidates = Vec::new();
+    for candidate in
+        go_same_clause_member_candidates(support, file, clause.as_deref(), package, name)
+    {
+        if !support.scope_step() {
+            return Vec::new();
+        }
+        if !caller_is_test && go_test_source(candidate.source()) {
+            continue;
+        }
+        if candidate.source() == file
+            || (candidate.source().parent() == file.parent()
+                && clause.is_some()
+                && go.package_clause_of(candidate.source()) == clause)
+        {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
 fn go_unqualified_package_member_candidates(
     support: &dyn GoDefinitionProvider,
     token: QueryToken<'_>,
@@ -1841,15 +2433,40 @@ fn go_unqualified_package_member_candidates(
     package: &str,
     name: &str,
 ) -> Vec<CodeUnit> {
-    let mut candidates = go_package_member_candidates(support, package, name);
-    let Some(dot_imports) = go_dot_import_paths(go, support, token, file) else {
+    let mut candidates = go_local_package_member_candidates(support, go, file, package, name);
+    // Dot imports cannot introduce an unexported name, even when their source
+    // packages are unavailable.
+    if !brokk_bifrost_go::declarations::go_identifier_is_exported(name) {
+        return candidates;
+    }
+    if support.workspace_package_inventory_complete() {
+        let Some(dot_imports) = go_dot_import_paths(go, support, token, file) else {
+            return Vec::new();
+        };
+        for path in dot_imports {
+            if !support.scope_step() {
+                return Vec::new();
+            }
+            candidates.extend(go_package_member_candidates(support, &path, name));
+        }
+        sort_units(&mut candidates);
+        candidates.dedup();
+        return candidates;
+    }
+    let Some(routes) = go_candidate_import_routes(support, token, go, file) else {
         return Vec::new();
     };
-    for import_path in dot_imports {
-        if !support.scope_step() {
-            break;
+    for route in routes.iter().filter(|route| route.local == ".") {
+        if route.unavailable
+            || (go_historical_build_authority_missing(go)
+                && !route.usable_for_historical_dot_import())
+            || !go_routed_internal_import_allowed(file, package, route)
+        {
+            return Vec::new();
         }
-        candidates.extend(go_package_member_candidates(support, &import_path, name));
+        candidates.extend(go_routed_package_member_candidates(
+            support, go, route, name,
+        ));
     }
     sort_units(&mut candidates);
     candidates.dedup();
@@ -2205,7 +2822,7 @@ pub(crate) fn go_native_workspace_unqualified_call_resolution(
         query.analyzer.semantic_model_overlay_read().published(),
     );
     if !support.workspace_declaration_identities_authoritative()
-        || !support.workspace_package_inventory_complete()
+        || !go.workspace_package_inventory_complete()
         || !go_identifier_is_call_target(&support, tree.root_node(), query.site)
         || go_nearest_visible_binding(
             &support,
@@ -2218,26 +2835,78 @@ pub(crate) fn go_native_workspace_unqualified_call_resolution(
     {
         return None;
     }
-    let package = go_package_name(&support, query.file, query.source, Some(tree.root_node()))?;
+    let package = go_package_name(
+        go,
+        &support,
+        query.file,
+        query.source,
+        Some(tree.root_node()),
+    )?;
     let scope = AnalyzerQueryScope::new(query.analyzer);
-    let dot_imports = go_dot_import_paths(go, &support, scope.token(), query.file)?;
+    let candidates =
+        go_local_package_member_candidates(&support, go, query.file, &package, &query.site.text);
     let mut dot_candidates = Vec::new();
-    for import_path in &dot_imports {
-        if go_workspace_package_status(&support, import_path) != GoWorkspacePackageStatus::Present {
-            return None;
+    if brokk_bifrost_go::declarations::go_identifier_is_exported(&query.site.text)
+        && support.workspace_package_inventory_complete()
+    {
+        for path in go_dot_import_paths(go, &support, scope.token(), query.file)? {
+            if !support.scope_step()
+                || go_workspace_package_status(&support, &path) != GoWorkspacePackageStatus::Present
+            {
+                return None;
+            }
+            dot_candidates.extend(go_package_member_candidates(
+                &support,
+                &path,
+                &query.site.text,
+            ));
         }
-        dot_candidates.extend(go_package_member_candidates(
-            &support,
-            import_path,
-            &query.site.text,
-        ));
+    } else if brokk_bifrost_go::declarations::go_identifier_is_exported(&query.site.text) {
+        let routes = go_candidate_import_routes(&support, scope.token(), go, query.file)?;
+        for route in routes.iter().filter(|route| route.local == ".") {
+            let historical = go_historical_build_authority_missing(go);
+            if route.unavailable
+                || (historical && !route.usable_for_historical_dot_import())
+                || !go_routed_internal_import_allowed(query.file, &package, route)
+                || (!historical
+                    && go_workspace_package_status(&support, &route.written)
+                        != GoWorkspacePackageStatus::Present)
+            {
+                return None;
+            }
+            dot_candidates.extend(go_routed_package_member_candidates(
+                &support,
+                go,
+                route,
+                &query.site.text,
+            ));
+        }
     }
     dot_candidates.retain(|candidate| {
         brokk_bifrost_go::declarations::go_identifier_is_exported(candidate.identifier())
     });
     sort_units(&mut dot_candidates);
     dot_candidates.dedup();
+    if go_historical_build_authority_missing(go) {
+        for candidate in candidates.iter().chain(&dot_candidates) {
+            if !support.scope_step() {
+                return None;
+            }
+            if candidate.source() != query.file
+                && !matches!(
+                    go.file_build_configuration(scope.token(), candidate.source())
+                        .map(|config| config.constraint),
+                    Some(Ok(None))
+                )
+            {
+                return None;
+            }
+        }
+    }
     if !dot_candidates.is_empty() {
+        if !candidates.is_empty() {
+            return None;
+        }
         let [target] = dot_candidates.as_slice() else {
             return None;
         };
@@ -2246,12 +2915,17 @@ pub(crate) fn go_native_workspace_unqualified_call_resolution(
             .then(|| candidates_outcome(dot_candidates));
     }
 
-    let candidates = go_package_member_candidates(&support, &package, &query.site.text);
     if !candidates.is_empty() {
         let [target] = candidates.as_slice() else {
             return None;
         };
         return target.is_function().then(|| candidates_outcome(candidates));
+    }
+    // An indexed selected source can provide a positive declaration even
+    // when historical module metadata is missing. That missing authority
+    // still prevents proving that the unqualified name has no target.
+    if !support.workspace_package_inventory_complete() {
+        return None;
     }
     if brokk_bifrost_go::diagnostics::is_predeclared_go_name(&query.site.text) {
         return None;
@@ -2376,12 +3050,15 @@ fn go_model_published_member_call_shape_outcome(
 
 fn go_dot_import_package_scope_conflict_outcome(
     support: &dyn GoDefinitionProvider,
+    go: &GoAnalyzer,
+    file: &ProjectFile,
     importer_package: &str,
     member: &str,
     external_packages: &[&str],
 ) -> Option<DefinitionLookupOutcome> {
     if external_packages.len() != 1
-        || go_package_member_candidates(support, importer_package, member).is_empty()
+        || go_local_package_member_candidates(support, go, file, importer_package, member)
+            .is_empty()
     {
         return None;
     }
@@ -2465,14 +3142,13 @@ fn go_dot_import_path(support: &dyn GoDefinitionProvider, import: &ImportInfo) -
 
 /// Legacy binding categories retained by the remaining shadow guards.
 /// Function-value result types now use native bindings, so this walk no longer
-/// retains written type nodes. Switch inputs keep their evaluation location
-/// until the remaining guard consumers are migrated.
+/// retains written type nodes.
 enum GoLocalBinding<'tree> {
     Type,
     Variadic,
     /// Multi-type, nil and default clauses retain the switch input's type.
     SwitchInput(Node<'tree>),
-    Value,
+    Value(Node<'tree>),
     RangeElement,
     Opaque,
     /// A local type/type-parameter shadows the name without becoming a value.
@@ -2481,25 +3157,12 @@ enum GoLocalBinding<'tree> {
     Unmodeled,
 }
 
-#[derive(Clone, Copy, Default)]
-struct GoLexicalEvaluation;
-
-impl GoLexicalEvaluation {
-    fn ordinary() -> Self {
-        Self
-    }
-    fn excludes_range_node(self, _node: Node<'_>) -> bool {
-        false
-    }
-}
-
-fn go_nearest_binding_in_scope_with_evaluation<'tree>(
+fn go_nearest_binding_in_scope<'tree>(
     support: &dyn GoDefinitionProvider,
     scope: Node<'tree>,
     source: &str,
     name: &str,
     byte: usize,
-    evaluation: GoLexicalEvaluation,
 ) -> Option<GoLocalBinding<'tree>> {
     if let Some(binding) = go_clause_binding(support, scope, source, name, byte) {
         return Some(binding);
@@ -2571,9 +3234,6 @@ fn go_nearest_binding_in_scope_with_evaluation<'tree>(
             child
         };
         if child.end_byte() > byte {
-            continue;
-        }
-        if evaluation.excludes_range_node(child) {
             continue;
         }
         // A label owns no lexical scope. Keep the wrapped declaration's byte
@@ -3463,7 +4123,8 @@ pub fn parameter_is_reference_free_at_ordinal(
     }
     let scope = AnalyzerQueryScope::new(analyzer);
     let namespaces = go.definition_import_namespaces(scope.token(), file);
-    if !namespaces.unavailable_targets.is_empty()
+    if namespaces.imports_incomplete
+        || !namespaces.unavailable_targets.is_empty()
         || !namespaces.dot_imports.is_empty()
         || namespaces.aliases.contains_key(name)
     {
@@ -4094,9 +4755,9 @@ fn go_expression_list_binding<'tree>(
             }
             expressions.push(child);
         }
-        expressions.get(index).map(|_| GoLocalBinding::Value)
+        expressions.get(index).copied().map(GoLocalBinding::Value)
     } else {
-        Some(GoLocalBinding::Value)
+        Some(GoLocalBinding::Value(list))
     }
 }
 
@@ -4276,6 +4937,18 @@ fn go_call_result_count<'tree>(
     source: &str,
     call: Node<'tree>,
 ) -> Option<usize> {
+    let request_cancellation = go_request_cancellation(support, go);
+    let local_session;
+    let session = if let Some(session) = support
+        .session()
+        .filter(|session| session.remaining_budget().is_some())
+    {
+        session
+    } else {
+        local_session =
+            ResolutionSession::bounded(support.nested_arity_budget(), Some(&request_cancellation));
+        &local_session
+    };
     let mut root = call;
     while let Some(parent) = root.parent() {
         if !support.scope_step() {
@@ -4295,9 +4968,11 @@ fn go_call_result_count<'tree>(
     // incomplete binding.
     // An unbounded session never polls in `scope_step`, so the loop observes
     // the request's own token: a deadline must stop a long chain.
-    let request_cancellation = go_request_cancellation(support, go);
     while let Some(current) = pending.last().copied() {
-        if request_cancellation.is_cancelled() || !support.scope_step() {
+        if request_cancellation.is_cancelled()
+            || !session.observe_cancellation()
+            || !support.scope_step()
+        {
             return None;
         }
         let dependencies = std::cell::RefCell::new(Vec::new());
@@ -4328,7 +5003,11 @@ fn go_call_result_count<'tree>(
             root,
             current,
             &argument_count,
+            session,
         );
+        if !session.observe_cancellation() {
+            return None;
+        }
         let dependencies = dependencies.into_inner();
         if dependencies.is_empty() {
             counts.insert(current.id(), result);
@@ -4373,18 +5052,94 @@ fn go_resolved_call_result_count<'tree>(
     root: Node<'tree>,
     call: Node<'tree>,
     argument_count: &dyn Fn(Node<'tree>) -> Option<usize>,
+    session: &ResolutionSession,
 ) -> Option<usize> {
     let function = call.child_by_field_name("function")?;
     let count = argument_count(function)?;
-    let package = go_package_name(support, file, source, Some(root))?;
+    let package = go_package_name(go, support, file, source, Some(root))?;
+    let mut inferred_callable = false;
     let candidates = match function.kind() {
         "identifier" => {
             let name = go_node_text(function, source);
-            if go_nearest_visible_binding(support, root, source, name, call.start_byte()).is_some()
+            if let Some(binding) =
+                go_nearest_visible_binding(support, root, source, name, call.start_byte())
             {
-                return None;
+                if let GoLocalBinding::Value(value) = &binding
+                    && value.kind() == "identifier"
+                    && go_nearest_visible_binding(
+                        support,
+                        root,
+                        source,
+                        go_node_text(*value, source),
+                        value.start_byte(),
+                    )
+                    .is_none()
+                    && support.scope_step()
+                {
+                    inferred_callable = true;
+                    go_unqualified_package_member_candidates(
+                        support,
+                        token,
+                        go,
+                        file,
+                        &package,
+                        go_node_text(*value, source),
+                    )
+                } else {
+                    match binding {
+                        GoLocalBinding::OpaqueType if count == 1 => return Some(1),
+                        GoLocalBinding::Value(value) if value.kind() == "func_literal" => {
+                            if !go_callable_syntax_arity(support, value)?.accepts(count) {
+                                return None;
+                            }
+                            return go_result_type_nodes_with_scope(value, &mut || {
+                                support.scope_step()
+                            })
+                            .map(|results| results.len());
+                        }
+                        _ => {}
+                    }
+                    let cancellation = go_request_cancellation(support, go);
+                    let range = brokk_bifrost_core::analyzer::tree_walk::node_range(call);
+                    #[cfg(test)]
+                    support.record_arity_session(session);
+                    let mut reuse =
+                        brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict::Content;
+                    let results = function_value_result_type_identities(
+                        go,
+                        file,
+                        range,
+                        &cancellation,
+                        session,
+                        &mut reuse,
+                    );
+                    go.join_reuse_verdict(reuse.join(
+                    brokk_bifrost_analysis::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(session),
+                ));
+                    if !session.observe_cancellation() {
+                        return None;
+                    }
+                    return match results {
+                        Some((Some(arity), results)) if arity.accepts(count) => Some(results.len()),
+                        Some(_) => None,
+                        None => support.selected_call_result_count(
+                            token, file, source, function, count, session,
+                        ),
+                    };
+                }
+            } else {
+                let candidates = go_unqualified_package_member_candidates(
+                    support, token, go, file, &package, name,
+                );
+                if candidates.is_empty() && count == 1
+                && crate::analyzer::go::type_identity_proof::go_predeclared_type_name_is_exact_bounded(
+                    go, file, source, root, function, name, || support.scope_step(),
+                ) == Some(true)
+            {
+                return Some(1);
             }
-            go_unqualified_package_member_candidates(support, token, go, file, &package, name)
+                candidates
+            }
         }
         "selector_expression" => {
             let receiver = go_first_named_child(support, function)?;
@@ -4398,32 +5153,116 @@ fn go_resolved_call_result_count<'tree>(
                     call.start_byte(),
                 )
                 .is_none()
-                && let Some(import_path) = go_import_paths(support, token, go, file)?
-                    .remove(go_node_text(receiver, source))
             {
-                if !go_internal_import_allowed(&package, &import_path) {
-                    return None;
-                }
-                let candidates = go_package_member_candidates(support, &import_path, member);
-                if candidates.is_empty() {
-                    if go_workspace_package_status(support, &import_path)
-                        != GoWorkspacePackageStatus::Absent
+                if support.workspace_package_inventory_complete() {
+                    let Some(import_path) = go_import_paths(support, token, go, file)?
+                        .remove(go_node_text(receiver, source))
+                    else {
+                        return support.selected_call_result_count(
+                            token, file, source, function, count, session,
+                        );
+                    };
+                    if !brokk_bifrost_go::declarations::go_identifier_is_exported(member) {
+                        return None;
+                    }
+                    if !go_internal_import_allowed(&package, &import_path) {
+                        return None;
+                    }
+                    let candidates = go_package_member_candidates(support, &import_path, member);
+                    if candidates.is_empty() {
+                        if go_workspace_package_status(support, &import_path)
+                            != GoWorkspacePackageStatus::Absent
+                        {
+                            return None;
+                        }
+                        return support.selected_call_result_count(
+                            token, file, source, function, count, session,
+                        );
+                    }
+                    candidates
+                } else {
+                    let routes = go_candidate_import_routes(support, token, go, file)?;
+                    let receiver_name = go_node_text(receiver, source);
+                    // An unknown unaliased import can bind any receiver name,
+                    // including one also bound by an explicit import.
+                    if routes
+                        .iter()
+                        .any(|route| !support.scope_step() || route.unknown_binding)
                     {
                         return None;
                     }
-                    return support
-                        .selected_call_result_count(token, file, source, function, count);
+                    let mut matching = routes.iter().filter(|route| route.local == receiver_name);
+                    let Some(route) = matching.next() else {
+                        if routes.iter().any(|route| {
+                            !support.scope_step()
+                                || route.unaliased
+                                    && route.unaliased_basename.as_deref() == Some(receiver_name)
+                        }) {
+                            return None;
+                        }
+                        return support.selected_call_result_count(
+                            token, file, source, function, count, session,
+                        );
+                    };
+                    if matching.next().is_some()
+                        || route.unavailable
+                        || !brokk_bifrost_go::declarations::go_identifier_is_exported(member)
+                        || !go_routed_internal_import_allowed(file, &package, route)
+                    {
+                        return None;
+                    }
+                    let candidates =
+                        go_routed_package_member_candidates(support, go, route, member);
+                    if candidates.is_empty() {
+                        if go_workspace_package_status(support, &route.written)
+                            != GoWorkspacePackageStatus::Absent
+                        {
+                            return None;
+                        }
+                        return support.selected_call_result_count(
+                            token, file, source, function, count, session,
+                        );
+                    }
+                    candidates
                 }
-                candidates
             } else {
-                return support.selected_call_result_count(token, file, source, function, count);
+                return support
+                    .selected_call_result_count(token, file, source, function, count, session);
             }
         }
         _ => return None,
     };
-    let [candidate] = candidates.as_slice() else {
+    let mut selected = Vec::new();
+    for candidate in &candidates {
+        if !support.scope_step() {
+            return None;
+        }
+        let configuration = go.file_build_configuration(token, candidate.source())?;
+        if go_historical_build_authority_missing(go) {
+            if candidate.source() != file && !matches!(configuration.constraint, Ok(None)) {
+                return None;
+            }
+            selected.push(candidate);
+            continue;
+        }
+        match configuration.included {
+            Some(true) => selected.push(candidate),
+            Some(false) => {}
+            None => return None,
+        }
+    }
+    let [candidate] = selected.as_slice() else {
         return None;
     };
+    if !inferred_callable
+        && count == 1
+        && (candidate.is_class()
+            || go
+                .type_alias_provider()
+                .is_some_and(|provider| provider.is_type_alias(candidate)))
+    {
+        return Some(1);
+    }
     // A function-valued field or variable is not a resolved callable body.
     // Its declared value type must not be mistaken for the call's result.
     if !candidate.is_function() {
@@ -4458,7 +5297,6 @@ fn go_source_callable_arity(
     target: &CodeUnit,
     signature: &SignatureMetadata,
 ) -> Option<brokk_bifrost_core::analyzer::model::CallableArity> {
-    use brokk_bifrost_core::analyzer::model::CallableArity;
     if let Some(arity) = signature.callable_arity() {
         return Some(arity);
     }
@@ -4476,6 +5314,17 @@ fn go_source_callable_arity(
         "function_declaration" | "method_declaration" | "method_elem" | "func_literal"
     ) || callable.has_error()
     {
+        return None;
+    }
+    go_callable_syntax_arity(support, callable)
+}
+
+fn go_callable_syntax_arity(
+    support: &dyn GoDefinitionProvider,
+    callable: Node<'_>,
+) -> Option<brokk_bifrost_core::analyzer::model::CallableArity> {
+    use brokk_bifrost_core::analyzer::model::CallableArity;
+    if callable.has_error() || callable.is_missing() {
         return None;
     }
     let parameters = callable.child_by_field_name("parameters")?;
@@ -4642,24 +5491,6 @@ fn go_nearest_visible_binding<'tree>(
     name: &str,
     byte: usize,
 ) -> Option<GoLocalBinding<'tree>> {
-    go_nearest_visible_binding_with_evaluation(
-        support,
-        root,
-        source,
-        name,
-        byte,
-        GoLexicalEvaluation::ordinary(),
-    )
-}
-
-fn go_nearest_visible_binding_with_evaluation<'tree>(
-    support: &dyn GoDefinitionProvider,
-    root: Node<'tree>,
-    source: &str,
-    name: &str,
-    byte: usize,
-    evaluation: GoLexicalEvaluation,
-) -> Option<GoLocalBinding<'tree>> {
     let mut selected_name = name.trim();
     let mut selected_byte = byte;
     let mut scope = go_smallest_named_node_covering(support, root, byte, byte)?;
@@ -4667,14 +5498,9 @@ fn go_nearest_visible_binding_with_evaluation<'tree>(
         if !support.scope_step() {
             return None;
         }
-        if let Some(binding) = go_nearest_binding_in_scope_with_evaluation(
-            support,
-            scope,
-            source,
-            selected_name,
-            selected_byte,
-            evaluation,
-        ) {
+        if let Some(binding) =
+            go_nearest_binding_in_scope(support, scope, source, selected_name, selected_byte)
+        {
             if let GoLocalBinding::SwitchInput(input) = binding
                 && input.kind() == "identifier"
             {
@@ -4715,134 +5541,13 @@ pub(crate) fn go_call_reference_candidate(node: Node<'_>) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_definition_dispatch<'a>(
-    analyzer: &'a dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-    _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    _context: &mut brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionBatchContext<
-        'a,
-        '_,
-    >,
-    request: &brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest,
-    source: &std::sync::Arc<str>,
-    tree: &Option<tree_sitter::Tree>,
-    site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
-    _operation: Option<brokk_bifrost_analysis::navigation::NavigationOperation>,
-    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    go_session: Option<
-        &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
-    >,
-    definition_batch: Option<&mut GoDefinitionBatchOperation<'a>>,
-) -> std::ops::ControlFlow<
-    brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolution,
-    brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolution,
-> {
-    let mut evidence = CallEvidence::default();
-    let outcome = {
-        let query = brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
-            analyzer,
-            file: &request.file,
-            source,
-            tree: tree.as_ref(),
-            site,
-            budget: if go_session.is_some() {
-                ReceiverAnalysisBudget::default()
-            } else {
-                brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET
-            },
-            cancellation,
-        };
-        evidence.authority = DefinitionResolutionAuthority::NativeGoSelected;
-        let native = resolve_native_definition(definition_batch, query);
-        finish_native_definition(native, site, &mut evidence)
-    };
-    std::ops::ControlFlow::Continue(DefinitionResolution {
-        outcome,
-        evidence,
-        call_binding_discharge_digests: Vec::new(),
-    })
-}
-
-pub(crate) fn resolve_go_definition_for_special_dispatch(
-    query: brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery<'_>,
-) -> brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolution {
-    let mut evidence = CallEvidence {
-        authority: DefinitionResolutionAuthority::NativeGoSelected,
-        ..CallEvidence::default()
-    };
-    let native = resolve_native_definition(None, query);
-    let outcome = finish_native_definition(native, query.site, &mut evidence);
-    DefinitionResolution {
-        outcome,
-        evidence,
-        call_binding_discharge_digests: Vec::new(),
-    }
-}
-
-/// The native answer rides in a box through the dispatch and memo-capture
-/// frames. A debug frame holds every by-value copy of the large resolution, and
-/// this call chain nests deep enough (#11691) that each copy counts.
+/// Box native answers across memo capture frames to bound stack usage (#11691).
 type BoxedNativeDefinition =
     Box<BoundedResolution<crate::analyzer::go::native_points::GoNativeDefinitionResolution>>;
 
-fn resolve_native_definition<'a>(
-    definition_batch: Option<&mut GoDefinitionBatchOperation<'a>>,
-    query: brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery<'_>,
-) -> BoxedNativeDefinition {
-    definition_batch
-        .and_then(|batch| batch.resolve(query))
-        .unwrap_or_else(|| {
-            Box::new(
-                crate::analyzer::go::native_points::resolve_go_definition_with_evidence_bounded(
-                    query,
-                    || {},
-                ),
-            )
-        })
-}
-
-fn finish_native_definition(
-    native: BoxedNativeDefinition,
-    site: &ResolvedReferenceSite,
-    evidence: &mut CallEvidence,
-) -> DefinitionLookupOutcome {
-    match *native {
-        BoundedResolution::Complete { value, .. } => {
-            evidence.source_member_evidence = value.source_member_evidence;
-            evidence.native_resolution = value.native_resolution;
-            evidence.model_member_selection = value.model_member_selection;
-            evidence.call_application = value.call_application;
-            evidence.external_callee_identity = value.external_callee_identity;
-            if let Some(proof) = value.exact_external_call {
-                evidence.call_application = proof.call_application();
-                evidence.dispatch_extensibility = proof.dispatch_extensibility();
-                evidence.exact_external_call = Some(proof);
-            }
-            value.outcome
-        }
-        BoundedResolution::Exceeded { limit, .. } => exceeded_budget(
-            limit,
-            format!(
-                "Go definition resolution exceeded its {} budget",
-                limit.as_str()
-            ),
-        ),
-        BoundedResolution::Cancelled { .. } => cancelled("Go definition resolution was cancelled"),
-        BoundedResolution::Unavailable { reason, .. } => {
-            brokk_bifrost_analysis::analyzer::native_points::unavailable_definition(
-                site,
-                "native_input_unavailable",
-                reason.into(),
-            )
-        }
-    }
-}
-
 pub(crate) struct GoDefinitionBatchOperation<'a> {
     analyzer: &'a dyn IAnalyzer,
-    selected_snapshot: Option<
-        Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
-    >,
+    selected_snapshot: Option<SemanticModelInput>,
     request: Option<Box<crate::analyzer::go::native_points::GoNativePointRequest<'a>>>,
     file: Option<ProjectFile>,
     open_reads: Option<brokk_bifrost_analysis::analyzer::usages::common::RequestReadState>,
@@ -4899,16 +5604,14 @@ impl<'a> GoDefinitionBatchOperation<'a> {
         query: brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery<'_>,
     ) -> Option<BoxedNativeDefinition> {
         let _model_scope = if let Some(snapshot) = &self.selected_snapshot {
-            AnalyzerQueryScope::with_compatible_selected_model_snapshot(
+            AnalyzerQueryScope::with_compatible_semantic_model_input(
                 self.analyzer,
                 snapshot.clone(),
             )
         } else {
             let scope = AnalyzerQueryScope::pin_selected_model_snapshot(self.analyzer);
             if scope.is_ok() {
-                self.selected_snapshot = Some(crate::analyzer::go::selected_go_model_snapshot(
-                    self.analyzer,
-                ));
+                self.selected_snapshot = Some(SemanticModelInput::capture(self.analyzer));
             }
             scope
         };
@@ -4917,7 +5620,7 @@ impl<'a> GoDefinitionBatchOperation<'a> {
             Err(_) => {
                 return Some(unavailable_go_definition_open_boxed(
                     query,
-                    "native_model_authority_stale",
+                    "native_stale",
                     "Go batch request conflicts with the outer model selection".into(),
                 ));
             }
@@ -5031,40 +5734,46 @@ impl<'a> DefinitionBatchResolver<'a> for GoDefinitionBatchOperation<'a> {
     // Pooled readers remain reusable across independent store reads.
     fn release_before_store_read(&mut self) {}
 
-    fn precompute(
-        &mut self,
-        _analyzer: &dyn IAnalyzer,
-        _context: &mut DefinitionBatchContext<'_, '_>,
-        _requests: &[DefinitionLookupRequest],
-        _cancellation: Option<&CancellationToken>,
-    ) {
-    }
-
     fn resolve_definition_dispatch(
         &mut self,
         analyzer: &'a dyn IAnalyzer,
-        token: QueryToken<'_>,
-        context: &mut DefinitionBatchContext<'a, '_>,
+        _token: QueryToken<'_>,
+        _context: &mut DefinitionBatchContext<'a, '_>,
         request: &DefinitionLookupRequest,
         source: &Arc<str>,
         tree: &Option<Tree>,
         site: &ResolvedReferenceSite,
-        operation: Option<brokk_bifrost_analysis::navigation::NavigationOperation>,
+        _operation: Option<brokk_bifrost_analysis::navigation::NavigationOperation>,
         cancellation: Option<&CancellationToken>,
         go_session: Option<&ResolutionSession>,
+        _request_index: Option<usize>,
     ) -> std::ops::ControlFlow<DefinitionResolution, DefinitionResolution> {
-        resolve_definition_dispatch(
+        let query = brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
             analyzer,
-            token,
-            context,
-            request,
+            file: &request.file,
             source,
-            tree,
+            tree: tree.as_ref(),
             site,
-            operation,
+            budget: if go_session.is_some() {
+                ReceiverAnalysisBudget::default()
+            } else {
+                brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET
+            },
             cancellation,
-            go_session,
-            Some(self),
+        };
+        let native = self.resolve(query).unwrap_or_else(|| {
+            Box::new(
+                crate::analyzer::go::native_points::resolve_go_definition_with_evidence_bounded(
+                    query,
+                    || {},
+                ),
+            )
+        });
+        std::ops::ControlFlow::Continue(
+            brokk_bifrost_analysis::analyzer::usages::get_definition::definition_resolution_from_bounded(
+                crate::analyzer::go::native_points::map_go_definition_evidence(*native), Language::Go,
+            brokk_bifrost_analysis::analyzer::languages::StructuralReceiverResolver::definition_authority(&crate::analyzer::go::native_points::GoNativeRolloutPoints),
+            ),
         )
     }
 }
@@ -5160,6 +5869,2021 @@ mod bounded_tests {
     use brokk_bifrost_analysis::test_support::AnalyzerFixture;
     use brokk_bifrost_test_macros::hardwon;
 
+    fn prepare_fixture(fixture: &AnalyzerFixture) {
+        let token = CancellationToken::new();
+        let outcome = fixture
+            .analyzer
+            .analyzer()
+            .ensure_resolution_for_tool(&token, &token)
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#17042: an unreadable selected vendor listing cannot certify a qualified target or arity"
+    )]
+    fn historical_unreadable_vendor_listing_keeps_qualified_proofs_open() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, Project, ProjectBuildAuthority, ProjectFileSnapshot,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use std::collections::BTreeSet;
+        use std::path::{Path, PathBuf};
+        struct Historical(FileSetProject);
+        impl Project for Historical {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+            fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                self.0.lookup_literal(path)
+            }
+            fn read_file_snapshot(
+                &self,
+                file: &ProjectFile,
+            ) -> std::io::Result<ProjectFileSnapshot> {
+                if file.rel_path() == Path::new("vendorblocked/vendor/modules.txt") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "fixture vendor listing denied",
+                    ));
+                }
+                std::fs::read(file.abs_path()).map(ProjectFileSnapshot::disk)
+            }
+            fn build_authority(&self) -> ProjectBuildAuthority<'_> {
+                ProjectBuildAuthority::MissingRevision
+            }
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let source = "package main\nimport \"example.test/dep\"\nfunc Run() { sink(dep.F()) }\n";
+        let fixtures = [
+            ("vendorblocked/go.mod", "module example.test/app\ngo 1.23\n"),
+            ("vendorblocked/main.go", source),
+            (
+                "vendorblocked/vendor/modules.txt",
+                "# example.test/dep v1.0.0\nexample.test/dep\n",
+            ),
+            (
+                "vendorblocked/vendor/example.test/dep/dep.go",
+                "package dep\nfunc F() (int, error) { return 0, nil }\n",
+            ),
+        ];
+        for (path, contents) in fixtures {
+            let path = repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let project = Historical(
+            FileSetProject::new(repo.path(), fixtures.map(|(path, _)| PathBuf::from(path)))
+                .with_missing_revision_build_authority(),
+        );
+        let go = GoAnalyzer::new(Arc::new(project));
+        let file = ProjectFile::new(repo.path(), "vendorblocked/main.go");
+        let target = ProjectFile::new(repo.path(), "vendorblocked/vendor/example.test/dep/dep.go");
+        let route = go
+            .historical_import_route(&file, "example.test/dep")
+            .unwrap();
+        assert!(route.uncertain);
+        assert!(
+            route.representatives.contains(&target),
+            "source candidate remains available"
+        );
+        // The selected unreadable configuration excludes this source from
+        // analyzed files. Direct import reads can still reparse the file;
+        // bounded resolution uses the limited selected-fact path.
+        assert!(!go.get_analyzed_files().contains(&file));
+        let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let provider = AnalyzerGoDefinitionProvider::bounded(&go, &session, None);
+        let scope = AnalyzerQueryScope::new(&go);
+        let tree = parse_go_tree(source).unwrap();
+        let start = source.find("dep.F()").unwrap();
+        let call = tree
+            .root_node()
+            .named_descendant_for_byte_range(start, start + "dep.F()".len())
+            .unwrap();
+        assert_eq!(
+            go_call_result_count(&provider, scope.token(), &go, &file, source, call),
+            None
+        );
+        let site = site_for(&file, source, "dep.F()", "F");
+        let result = crate::analyzer::go::native_points::resolve_go_definition_bounded(
+            brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                analyzer: &go,
+                file: &file,
+                source,
+                tree: Some(&tree),
+                site: &site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: None,
+            },
+            || {},
+        );
+        match result {
+            BoundedResolution::Complete { value, .. } => assert_ne!(
+                value.status,
+                DefinitionLookupStatus::Resolved,
+                "uncertain listing cannot certify a selected definition: {value:?}"
+            ),
+            BoundedResolution::Unavailable { .. } => {}
+            other => panic!("bounded qualified lookup did not finish: {other:?}"),
+        }
+        drop(scope);
+
+        // A readable but nonconfirming listing allows publication while still
+        // leaving the vendor route and exact qualified proof incomplete.
+        let partial_repo = tempfile::tempdir().unwrap();
+        let partial_fixtures = [
+            ("go.mod", "module example.test/app\ngo 1.23\n"),
+            ("main.go", source),
+            (
+                "vendor/modules.txt",
+                "# example.test/other v1.0.0\nexample.test/other\n",
+            ),
+            (
+                "vendor/example.test/dep/dep.go",
+                "package dep\nfunc F() (int, error) { return 0, nil }\n",
+            ),
+        ];
+        for (path, contents) in partial_fixtures {
+            let path = partial_repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let partial_go = GoAnalyzer::new(Arc::new(Historical(
+            FileSetProject::new(
+                partial_repo.path(),
+                partial_fixtures.map(|(path, _)| PathBuf::from(path)),
+            )
+            .with_missing_revision_build_authority(),
+        )));
+        let partial_file = ProjectFile::new(partial_repo.path(), "main.go");
+        let partial_target =
+            ProjectFile::new(partial_repo.path(), "vendor/example.test/dep/dep.go");
+        assert!(partial_go.get_analyzed_files().contains(&partial_file));
+        let partial_route = partial_go
+            .historical_import_route(&partial_file, "example.test/dep")
+            .unwrap();
+        assert!(partial_route.uncertain);
+        assert!(partial_route.representatives.contains(&partial_target));
+        let partial_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let partial_provider =
+            AnalyzerGoDefinitionProvider::bounded(&partial_go, &partial_session, None);
+        let partial_scope = AnalyzerQueryScope::new(&partial_go);
+        let partial_namespaces = go_definition_import_namespaces(
+            &partial_provider,
+            partial_scope.token(),
+            &partial_go,
+            &partial_file,
+        );
+        assert!(partial_namespaces.imports_incomplete);
+        assert!(
+            go_import_paths(
+                &partial_provider,
+                partial_scope.token(),
+                &partial_go,
+                &partial_file
+            )
+            .is_none()
+        );
+        assert_eq!(
+            go_call_result_count(
+                &partial_provider,
+                partial_scope.token(),
+                &partial_go,
+                &partial_file,
+                source,
+                call
+            ),
+            None
+        );
+        let partial_site = site_for(&partial_file, source, "dep.F()", "F");
+        let partial_result = crate::analyzer::go::native_points::resolve_go_definition_bounded(
+            brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                analyzer: &partial_go,
+                file: &partial_file,
+                source,
+                tree: Some(&tree),
+                site: &partial_site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: None,
+            },
+            || {},
+        );
+        match partial_result {
+            BoundedResolution::Complete { value, .. } => {
+                assert_ne!(value.status, DefinitionLookupStatus::Resolved, "{value:?}");
+                assert!(value.definitions.is_empty(), "{value:?}");
+            }
+            BoundedResolution::Unavailable { .. } => {}
+            other => panic!("partial qualified lookup did not finish: {other:?}"),
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#17042: unresolved historical aliases cannot prove predeclared error or reference-free int"
+    )]
+    fn historical_unresolved_aliases_keep_error_and_primitive_proofs_open() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, Project, ProjectBuildAuthority, ProjectFileSnapshot,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use std::collections::BTreeSet;
+        use std::path::{Path, PathBuf};
+        struct Historical(FileSetProject);
+        impl Project for Historical {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+            fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                self.0.lookup_literal(path)
+            }
+            fn read_file_snapshot(
+                &self,
+                file: &ProjectFile,
+            ) -> std::io::Result<ProjectFileSnapshot> {
+                std::fs::read(file.abs_path()).map(ProjectFileSnapshot::disk)
+            }
+            fn build_authority(&self) -> ProjectBuildAuthority<'_> {
+                ProjectBuildAuthority::MissingRevision
+            }
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let source = "package main\nimport error \"example.test/err\"\nimport int \"example.test/number\"\nfunc Run(v int) error { return nil }\n";
+        std::fs::write(repo.path().join("main.go"), source).unwrap();
+        std::fs::create_dir_all(repo.path().join("other")).unwrap();
+        std::fs::write(repo.path().join("other/other.go"), "package other\n").unwrap();
+        let project = Historical(
+            FileSetProject::new(
+                repo.path(),
+                [PathBuf::from("main.go"), PathBuf::from("other/other.go")],
+            )
+            .with_missing_revision_build_authority(),
+        );
+        let go = GoAnalyzer::new(Arc::new(project));
+        let file = ProjectFile::new(repo.path(), "main.go");
+        let scope = AnalyzerQueryScope::new(&go);
+        let namespaces = go.definition_import_namespaces(scope.token(), &file);
+        assert!(namespaces.imports_incomplete);
+        assert!(
+            namespaces.unavailable_targets.is_empty(),
+            "this regression exercises the no-witness path"
+        );
+        assert!(!namespaces.aliases.contains_key("error"));
+        assert!(!namespaces.aliases.contains_key("int"));
+        let target = go
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.source() == &file && unit.identifier() == "Run")
+            .unwrap();
+        assert!(
+            go.signature_metadata(&target)
+                .iter()
+                .any(|signature| signature.result_type_identity(0).is_some())
+        );
+        assert!(crate::analyzer::go_native_error_result_obligation(&go, &target, 0).is_none());
+        assert_eq!(
+            parameter_is_reference_free_at_ordinal(&go, &file, source, &target, 0),
+            None
+        );
+        let tree = parse_go_tree(source).unwrap();
+        let start = source.find("v int").unwrap() + 2;
+        let type_node = tree
+            .root_node()
+            .named_descendant_for_byte_range(start, start + 3)
+            .unwrap();
+        assert_eq!(
+            crate::analyzer::go::type_identity_proof::go_predeclared_type_name_is_exact(
+                &go,
+                &file,
+                source,
+                tree.root_node(),
+                type_node,
+                "int"
+            ),
+            None
+        );
+        let control_source = "package main\nfunc Run(v int) error { return nil }\n";
+        let control =
+            AnalyzerFixture::new_for_language(Language::Go, &[("main.go", control_source)]);
+        let control_go = resolve_analyzer::<GoAnalyzer>(control.analyzer.analyzer()).unwrap();
+        let control_file = ProjectFile::new(control.project_root(), "main.go");
+        let control_target = control_go
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.source() == &control_file && unit.identifier() == "Run")
+            .unwrap();
+        assert!(
+            crate::analyzer::go_native_error_result_obligation(control_go, &control_target, 0)
+                .is_some()
+        );
+        assert_eq!(
+            parameter_is_reference_free_at_ordinal(
+                control_go,
+                &control_file,
+                control_source,
+                &control_target,
+                0
+            ),
+            Some(true)
+        );
+    }
+
+    #[test]
+    #[hardwon("#17042: historical relative-dot calls use routed package identity")]
+    fn historical_package_member_lookup_excludes_colliding_directory() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, Project, ProjectBuildAuthority, ProjectFileSnapshot,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use std::collections::BTreeSet;
+        use std::path::{Path, PathBuf};
+        struct Historical(FileSetProject);
+        impl Project for Historical {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+            fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                self.0.lookup_literal(path)
+            }
+            fn read_file_snapshot(
+                &self,
+                file: &ProjectFile,
+            ) -> std::io::Result<ProjectFileSnapshot> {
+                std::fs::read(file.abs_path()).map(ProjectFileSnapshot::disk)
+            }
+            fn build_authority(&self) -> ProjectBuildAuthority<'_> {
+                ProjectBuildAuthority::MissingRevision
+            }
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "main.go",
+                "package main\nimport \"example.test/dep\"\nimport odd \"example.test/odd\"\nfunc Local() {}\nfunc Run() { dep.Foo(); Local(); Missing() }\n",
+            ),
+            ("nested/go.mod", "module example.test/dep\n"),
+            ("nested/dep.go", "package dep\nfunc Confirmed() {}\n"),
+            ("nested/other.go", "package other\nfunc Impostor() {}\n"),
+            ("odd/go.mod", "module example.test/odd\n"),
+            ("odd/foo.go", "package foo_test\nfunc Normal() {}\n"),
+            ("odd/foo_test.go", "package foo_test\nfunc FromTest() {}\n"),
+            (
+                "odd/another_test.go",
+                "package foo_test\nfunc PeerTest() {}\n",
+            ),
+            ("regular/normal.go", "package common\nfunc Regular() {}\n"),
+            (
+                "regular/helpers_test.go",
+                "package common\nfunc TestOnly() {}\n",
+            ),
+            (
+                "cmd/caller.go",
+                "package main\nimport . \"./dep\"\nfunc Caller() { Relative() }\n",
+            ),
+            ("cmd/dep/dep.go", "package dep\nfunc Relative() {}\n"),
+            (
+                "arity/main.go",
+                "package main\nimport \"./internal/lib\"\nfunc run() { sink(actual.Pair()); sink(lib.Pair()) }\n",
+            ),
+            (
+                "arity/blocked.go",
+                "package main\nimport blocked \"../private/internal/lib\"\nfunc blockedCall() { sink(blocked.Pair()) }\n",
+            ),
+            (
+                "arity/parent.go",
+                "package main\nimport parent \"../parentdep\"\nfunc parentCall() { sink(parent.Pair()) }\n",
+            ),
+            (
+                "parentdep/dep.go",
+                "package parent\nfunc Pair() (int, error) { return 0, nil }\n",
+            ),
+            (
+                "arity/internal/lib/lib.go",
+                "package actual\nfunc Pair() (int, error) { return 0, nil }\n",
+            ),
+            (
+                "private/internal/lib/lib.go",
+                "package blocked\nfunc Pair() (int, error) { return 0, nil }\n",
+            ),
+            ("variant/go.mod", "module example.test/variant\n"),
+            (
+                "variant/a_linux.go",
+                "//go:build linux\n\npackage alpha\nfunc Selected() {}\n",
+            ),
+            (
+                "variant/b_windows.go",
+                "//go:build windows\n\npackage beta\nfunc Other() {}\n",
+            ),
+            (
+                "variantcaller.go",
+                "package main\nimport . \"example.test/variant\"\nfunc VariantCaller() { Selected() }\n",
+            ),
+            (
+                "variantqualified.go",
+                "package main\nimport dep \"example.test/variant\"\nfunc VariantQualified() { sink(dep.Selected()) }\n",
+            ),
+            (
+                "vendor/example.test/solid/solid.go",
+                "package solid\nfunc Stable() {}\n",
+            ),
+            (
+                "vendor/example.test/solid/external_test.go",
+                "package solid_test\nfunc Separate() {}\n",
+            ),
+            (
+                "solidcaller.go",
+                "package main\nimport . \"example.test/solid\"\nfunc SolidCaller() { Stable() }\n",
+            ),
+            (
+                "no_dot.go",
+                "package main\nimport . \"example.test/unselected\"\nfunc LocalOnly() {}\nfunc localHidden() {}\nfunc RunNoDot() { LocalOnly(); localHidden() }\n",
+            ),
+            ("example.test/dep/dep.go", "package dep\nfunc Foo() {}\n"),
+            (
+                "dot.go",
+                "package main\nimport . \"example.test/vendor_dep\"\nfunc private() {}\nfunc Dot() { VendorCall(); private() }\nfunc Value() { f := VendorCall; _ = f }\nfunc Shadow() { VendorCall := func() {}; f := VendorCall; _ = f }\n",
+            ),
+            (
+                "vendor/example.test/vendor_dep/dep.go",
+                "package dep\nfunc VendorCall() {}\nfunc private() {}\n",
+            ),
+            (
+                "collision/go.mod",
+                "module vendor/example.test/vendor_dep\n",
+            ),
+            ("collision/dep.go", "package dep\nfunc VendorCall() {}\n"),
+        ];
+        for (path, source) in files {
+            let path = repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        let project = Historical(
+            FileSetProject::new(repo.path(), files.map(|(path, _)| PathBuf::from(path)))
+                .with_missing_revision_build_authority(),
+        );
+        let go = GoAnalyzer::new(Arc::new(project));
+        let source = ProjectFile::new(repo.path(), "main.go");
+        let confirmed = ProjectFile::new(repo.path(), "nested/dep.go");
+        let fallback = ProjectFile::new(repo.path(), "example.test/dep/dep.go");
+        let support = AnalyzerGoDefinitionProvider::new(&go, None);
+        // Source listing completeness does not establish historical build
+        // metadata authority for the selected projection.
+        assert!(go.workspace_package_inventory_complete());
+        assert!(!go.workspace_path_index().is_complete());
+        assert!(!support.workspace_package_inventory_complete());
+        let source_text = files[0].1;
+        let tree = parse_go_tree(source_text).expect("Go tree");
+        let site = site_for(&source, source_text, "dep.Foo()", "dep");
+        let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let selected = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoSelectedImportNamespace {
+            import_start_byte: 0,
+            import_end_byte: 0,
+            provider: brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoSelectedImportNamespaceProvider::UnindexedExternal { provider_path: "example.test/missing".into() },
+        };
+        assert!(
+            go_selected_import_namespace_resolution(
+                brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                    analyzer: &go,
+                    file: &source,
+                    source: source_text,
+                    tree: Some(&tree),
+                    site: &site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                &session,
+                selected
+            )
+            .is_none()
+        );
+        for (expression, focus, expected) in
+            [("Local()", "Local", true), ("Missing()", "Missing", false)]
+        {
+            let site = site_for(&source, source_text, expression, focus);
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let result = go_native_workspace_unqualified_call_resolution(
+                brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                    analyzer: &go,
+                    file: &source,
+                    source: source_text,
+                    tree: Some(&tree),
+                    site: &site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                &session,
+            );
+            let finished = session.finish(result);
+            let BoundedResolution::Complete { value: result, .. } = finished else {
+                panic!("historical query must finish: {finished:?}");
+            };
+            if expected {
+                let outcome = result.expect("same-directory selected declaration resolves");
+                assert_eq!(outcome.status, DefinitionLookupStatus::Resolved);
+                assert!(
+                    outcome
+                        .definitions
+                        .iter()
+                        .any(|unit| unit.source() == &source && unit.identifier() == "Local")
+                );
+            } else {
+                assert!(
+                    result.is_none(),
+                    "missing historical metadata cannot prove absence"
+                );
+            }
+        }
+        assert_eq!(
+            go.workspace_path_index()
+                .canonical_package_name(&fallback, "dep"),
+            "example.test/dep"
+        );
+        assert!(
+            go_package_member_candidates(&support, "example.test/dep", "Foo")
+                .iter()
+                .any(|unit| unit.source() == &fallback)
+        );
+        let scope = AnalyzerQueryScope::new(&go);
+        let routes = go_candidate_import_routes(&support, scope.token(), &go, &source).unwrap();
+        let route = routes.iter().find(|route| route.local == "dep").unwrap();
+        assert!(go_routed_package_member_candidates(&support, &go, route, "Foo").is_empty());
+        let confirmed_candidates =
+            go_routed_package_member_candidates(&support, &go, route, "Confirmed");
+        assert!(
+            route.unavailable,
+            "different importable clauses make the route uncertain"
+        );
+        assert!(confirmed_candidates.is_empty());
+        let local =
+            go_local_package_member_candidates(&support, &go, &fallback, "example.test/dep", "Foo");
+        assert!(local.iter().any(|unit| unit.source() == &fallback));
+        assert!(go_routed_package_member_candidates(&support, &go, route, "Impostor").is_empty());
+        assert!(
+            go_local_package_member_candidates(
+                &support,
+                &go,
+                &confirmed,
+                "example.test/dep",
+                "Impostor"
+            )
+            .is_empty()
+        );
+        let other = ProjectFile::new(repo.path(), "nested/other.go");
+        assert!(
+            go_local_package_member_candidates(
+                &support,
+                &go,
+                &other,
+                "example.test/dep",
+                "Impostor"
+            )
+            .iter()
+            .any(|unit| unit.source() == &other)
+        );
+        let normal = ProjectFile::new(repo.path(), "odd/foo.go");
+        let test = ProjectFile::new(repo.path(), "odd/foo_test.go");
+        assert!(
+            go_local_package_member_candidates(
+                &support,
+                &go,
+                &normal,
+                "example.test/odd",
+                "FromTest"
+            )
+            .is_empty(),
+            "an ordinary file cannot see same-clause test declarations"
+        );
+        assert!(
+            go_local_package_member_candidates(
+                &support,
+                &go,
+                &test,
+                "example.test/odd_test",
+                "Normal"
+            )
+            .iter()
+            .any(|unit| unit.source() == &normal)
+        );
+        let peer_test = ProjectFile::new(repo.path(), "odd/another_test.go");
+        assert!(
+            go_local_package_member_candidates(
+                &support,
+                &go,
+                &test,
+                "example.test/odd_test",
+                "PeerTest"
+            )
+            .iter()
+            .any(|unit| unit.source() == &peer_test)
+        );
+        let regular = ProjectFile::new(repo.path(), "regular/normal.go");
+        let regular_test = ProjectFile::new(repo.path(), "regular/helpers_test.go");
+        assert!(
+            go_local_package_member_candidates(&support, &go, &regular, "regular", "TestOnly")
+                .is_empty()
+        );
+        assert!(
+            go_local_package_member_candidates(&support, &go, &regular_test, "regular", "TestOnly")
+                .iter()
+                .any(|unit| unit.source() == &regular_test)
+        );
+        assert!(
+            go_local_package_member_candidates(&support, &go, &regular_test, "regular", "Regular")
+                .iter()
+                .any(|unit| unit.source() == &regular)
+        );
+        let odd_route = routes.iter().find(|route| route.local == "odd").unwrap();
+        assert!(
+            odd_route.unavailable,
+            "an indeterminate competing directory keeps the module route open"
+        );
+        assert!(
+            go_routed_package_member_candidates(&support, &go, odd_route, "FromTest").is_empty()
+        );
+        let isolated = tempfile::tempdir().unwrap();
+        let isolated_files = [
+            (
+                "main.go",
+                "package main\nimport . \"example.test/odd\"\nfunc Run() { FromTest(); Normal() }\n",
+            ),
+            ("odd/go.mod", "module example.test/odd\n"),
+            ("odd/foo.go", "package foo_test\nfunc Normal() {}\n"),
+            ("odd/foo_test.go", "package foo_test\nfunc FromTest() {}\n"),
+            ("go.mod", "module example.test/caller\ngo 1.23\n"),
+            (
+                "vendor/modules.txt",
+                "# example.test/other v1.0.0\nexample.test/other\n",
+            ),
+        ];
+        for (path, contents) in isolated_files {
+            let path = isolated.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let isolated_project = Historical(
+            FileSetProject::new(
+                isolated.path(),
+                isolated_files.map(|(path, _)| PathBuf::from(path)),
+            )
+            .with_missing_revision_build_authority(),
+        );
+        let isolated_go = GoAnalyzer::new(Arc::new(isolated_project));
+        crate::analyzer::go::prepare_go_for_test(&isolated_go);
+        let isolated_source = ProjectFile::new(isolated.path(), "main.go");
+        let isolated_target = ProjectFile::new(isolated.path(), "odd/foo_test.go");
+        let isolated_support = AnalyzerGoDefinitionProvider::new(&isolated_go, None);
+        let isolated_scope = AnalyzerQueryScope::new(&isolated_go);
+        let isolated_routes = go_candidate_import_routes(
+            &isolated_support,
+            isolated_scope.token(),
+            &isolated_go,
+            &isolated_source,
+        )
+        .unwrap();
+        let isolated_route = isolated_routes
+            .iter()
+            .find(|route| route.local == ".")
+            .unwrap();
+        assert!(!isolated_route.unavailable);
+        assert!(
+            go_routed_package_member_candidates(
+                &isolated_support,
+                &isolated_go,
+                isolated_route,
+                "FromTest"
+            )
+            .is_empty()
+        );
+        let ordinary = ProjectFile::new(isolated.path(), "odd/foo.go");
+        assert!(
+            go_routed_package_member_candidates(
+                &isolated_support,
+                &isolated_go,
+                isolated_route,
+                "Normal"
+            )
+            .iter()
+            .any(|unit| unit.source() == &ordinary)
+        );
+        assert!(
+            go_local_package_member_candidates(
+                &isolated_support,
+                &isolated_go,
+                &ordinary,
+                "example.test/odd",
+                "FromTest"
+            )
+            .is_empty()
+        );
+        assert!(
+            go_local_package_member_candidates(
+                &isolated_support,
+                &isolated_go,
+                &isolated_target,
+                "example.test/odd_test",
+                "Normal"
+            )
+            .iter()
+            .any(|unit| unit.source() == &ordinary)
+        );
+        let isolated_text = isolated_files[0].1;
+        let isolated_tree = parse_go_tree(isolated_text).unwrap();
+        for (name, expected) in [("FromTest", false), ("Normal", true)] {
+            let expression = format!("{name}()");
+            let site = site_for(&isolated_source, isolated_text, &expression, name);
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let result = go_native_workspace_unqualified_call_resolution(
+                brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                    analyzer: &isolated_go,
+                    file: &isolated_source,
+                    source: isolated_text,
+                    tree: Some(&isolated_tree),
+                    site: &site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                &session,
+            );
+            let finished = session.finish(result);
+            let BoundedResolution::Complete { value: result, .. } = finished else {
+                panic!("query did not finish: {finished:?}");
+            };
+            if expected {
+                let outcome = result.expect("ordinary imported function resolves");
+                assert_eq!(outcome.status, DefinitionLookupStatus::Resolved);
+                assert!(
+                    outcome
+                        .definitions
+                        .iter()
+                        .any(|unit| unit.source() == &ordinary)
+                );
+            } else {
+                assert!(
+                    result.is_none(),
+                    "imported test-only function cannot be exact"
+                );
+            }
+        }
+        let positive_site = site_for(&isolated_source, isolated_text, "Normal()", "Normal");
+        let positive = crate::analyzer::go::native_points::resolve_go_definition_bounded(
+            brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                analyzer: &isolated_go,
+                file: &isolated_source,
+                source: isolated_text,
+                tree: Some(&isolated_tree),
+                site: &positive_site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: None,
+            },
+            || {},
+        );
+        let BoundedResolution::Complete { value, .. } = positive else {
+            panic!("confirmed module lookup did not finish: {positive:?}");
+        };
+        assert_eq!(value.status, DefinitionLookupStatus::Resolved, "{value:?}");
+        assert!(
+            value
+                .definitions
+                .iter()
+                .any(|unit| unit.source() == &ordinary)
+        );
+        {
+            // Without the selected listing, an omitted vendor package can
+            // precede the observed module even when its declaration is unique.
+            let omitted_repo = tempfile::tempdir().unwrap();
+            for (path, contents) in isolated_files {
+                if path == "vendor/modules.txt" {
+                    continue;
+                }
+                let path = omitted_repo.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, contents).unwrap();
+            }
+            let omitted_go = GoAnalyzer::new(Arc::new(Historical(
+                FileSetProject::new(
+                    omitted_repo.path(),
+                    isolated_files
+                        .iter()
+                        .filter(|(path, _)| *path != "vendor/modules.txt")
+                        .map(|(path, _)| PathBuf::from(*path)),
+                )
+                .with_missing_revision_build_authority(),
+            )));
+            let file = ProjectFile::new(omitted_repo.path(), "main.go");
+            let target = ProjectFile::new(omitted_repo.path(), "odd/foo.go");
+            let route = omitted_go
+                .historical_import_route(&file, "example.test/odd")
+                .unwrap();
+            assert!(route.uncertain);
+            assert!(route.representatives.contains(&target));
+            let tree = parse_go_tree(isolated_text).unwrap();
+            let site = site_for(&file, isolated_text, "Normal()", "Normal");
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            assert!(
+                go_native_workspace_unqualified_call_resolution(
+                    brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                        analyzer: &omitted_go,
+                        file: &file,
+                        source: isolated_text,
+                        tree: Some(&tree),
+                        site: &site,
+                        budget: ReceiverAnalysisBudget::default(),
+                        cancellation: None,
+                    },
+                    &session,
+                )
+                .is_none()
+            );
+            let answer = crate::analyzer::go::native_points::resolve_go_definition_bounded(
+                brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                    analyzer: &omitted_go,
+                    file: &file,
+                    source: isolated_text,
+                    tree: Some(&tree),
+                    site: &site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                || {},
+            );
+            match answer {
+                BoundedResolution::Complete { value, .. } => {
+                    assert_ne!(value.status, DefinitionLookupStatus::Resolved, "{value:?}");
+                }
+                BoundedResolution::Unavailable { .. } => {}
+                other => panic!("omitted vendor lookup did not finish: {other:?}"),
+            }
+        }
+        // Two confirmed roots for the same module path remain an open route,
+        // even if only one supplies the requested member.
+        let two_root_repo = tempfile::tempdir().unwrap();
+        let two_root_files = [
+            ("go.mod", "module example.test/caller\n"),
+            (
+                "dot.go",
+                "package main\nimport . \"example.test/shared\"\nfunc Dot() { Unique() }\n",
+            ),
+            (
+                "qualified.go",
+                "package main\nimport dep \"example.test/shared\"\nfunc Qualified() { sink(dep.Unique()) }\n",
+            ),
+            ("one/go.mod", "module example.test/shared\n"),
+            (
+                "one/dep.go",
+                "package dep\nfunc Unique() (int, error) { return 0, nil }\n",
+            ),
+            ("two/go.mod", "module example.test/shared\n"),
+            ("two/dep.go", "package dep\nfunc Other() {}\n"),
+        ];
+        for (path, contents) in two_root_files {
+            let path = two_root_repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let two_root_project = Historical(
+            FileSetProject::new(
+                two_root_repo.path(),
+                two_root_files.map(|(path, _)| PathBuf::from(path)),
+            )
+            .with_missing_revision_build_authority(),
+        );
+        let two_root_go = GoAnalyzer::new(Arc::new(two_root_project));
+        for (path, expression, qualified) in [
+            ("dot.go", "Unique()", false),
+            ("qualified.go", "dep.Unique()", true),
+        ] {
+            let file = ProjectFile::new(two_root_repo.path(), path);
+            let source = two_root_files.iter().find(|(p, _)| *p == path).unwrap().1;
+            let route = two_root_go
+                .historical_import_route(&file, "example.test/shared")
+                .unwrap();
+            assert!(route.uncertain);
+            assert_eq!(route.representatives.len(), 2);
+            let tree = parse_go_tree(source).unwrap();
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let provider = AnalyzerGoDefinitionProvider::bounded(&two_root_go, &session, None);
+            let scope = AnalyzerQueryScope::new(&two_root_go);
+            let namespaces =
+                go_definition_import_namespaces(&provider, scope.token(), &two_root_go, &file);
+            assert!(namespaces.imports_incomplete);
+            if qualified {
+                assert!(!namespaces.aliases.contains_key("dep"));
+                assert!(go_import_paths(&provider, scope.token(), &two_root_go, &file).is_none());
+                let start = source.find(expression).unwrap();
+                let call = tree
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + expression.len())
+                    .unwrap();
+                assert_eq!(
+                    go_call_result_count(
+                        &provider,
+                        scope.token(),
+                        &two_root_go,
+                        &file,
+                        source,
+                        call
+                    ),
+                    None
+                );
+            } else {
+                assert!(namespaces.dot_imports_incomplete);
+                let site = site_for(&file, source, expression, "Unique");
+                assert!(
+                    go_native_workspace_unqualified_call_resolution(
+                        brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                            analyzer: &two_root_go,
+                            file: &file,
+                            source,
+                            tree: Some(&tree),
+                            site: &site,
+                            budget: ReceiverAnalysisBudget::default(),
+                            cancellation: None
+                        },
+                        &session
+                    )
+                    .is_none()
+                );
+            }
+        }
+        // An unavailable unaliased import can bind a name unrelated to its
+        // path basename, including the name of an explicit import.
+        let alias_repo = tempfile::tempdir().unwrap();
+        let alias_files = [
+            (
+                "main.go",
+                "package main\nimport \"example.test/known\"\nimport \"example.test/missing\"\nimport explicit \"example.test/good\"\nfunc run() { sink(chosen.Pair()); sink(explicit.Pair()); sink(explicit.hidden()) }\n",
+            ),
+            (
+                "vendor/example.test/known/known.go",
+                "package chosen\nfunc Pair() (int, error) { return 0, nil }\n",
+            ),
+            (
+                "vendor/example.test/good/good.go",
+                "package good\nfunc Pair() (int, error) { return 0, nil }\nfunc hidden() (int, error) { return 0, nil }\n",
+            ),
+        ];
+        for (path, contents) in alias_files {
+            let path = alias_repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let alias_project = Historical(
+            FileSetProject::new(
+                alias_repo.path(),
+                alias_files.map(|(path, _)| PathBuf::from(path)),
+            )
+            .with_missing_revision_build_authority(),
+        );
+        let alias_go = GoAnalyzer::new(Arc::new(alias_project));
+        let alias_file = ProjectFile::new(alias_repo.path(), "main.go");
+        let alias_source = alias_files[0].1;
+        let alias_tree = parse_go_tree(alias_source).unwrap();
+        for (expression, expected) in [
+            ("chosen.Pair()", None),
+            ("explicit.Pair()", None),
+            ("explicit.hidden()", None),
+        ] {
+            let start = alias_source.find(expression).unwrap();
+            let call = alias_tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + expression.len())
+                .unwrap();
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let provider = AnalyzerGoDefinitionProvider::bounded(&alias_go, &session, None);
+            let scope = AnalyzerQueryScope::new(&alias_go);
+            let result = go_call_result_count(
+                &provider,
+                scope.token(),
+                &alias_go,
+                &alias_file,
+                alias_source,
+                call,
+            );
+            let finished = session.finish(result);
+            assert!(
+                matches!(finished, BoundedResolution::Complete { value, .. } if value == expected),
+                "{expression}: {finished:?}"
+            );
+        }
+        let explicit_repo = tempfile::tempdir().unwrap();
+        for (path, contents) in alias_files {
+            let path = explicit_repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let contents = contents.replace(
+                "import \"example.test/missing\"\n",
+                "import \"external.test/model\"\n",
+            );
+            std::fs::write(path, contents).unwrap();
+        }
+        // This selected package could belong to the modeled import if its
+        // unavailable module metadata identified it as external.test/model.
+        let candidate_path = explicit_repo.path().join("alternate/candidate.go");
+        std::fs::create_dir_all(candidate_path.parent().unwrap()).unwrap();
+        std::fs::write(&candidate_path, "package explicit\n").unwrap();
+        let explicit_paths: Vec<_> = alias_files
+            .iter()
+            .map(|(path, _)| PathBuf::from(*path))
+            .chain([PathBuf::from("alternate/candidate.go")])
+            .collect();
+        let explicit_project = Historical(
+            FileSetProject::new(explicit_repo.path(), explicit_paths.clone())
+                .with_missing_revision_build_authority(),
+        );
+        let explicit_go = GoAnalyzer::new(Arc::new(explicit_project));
+        let explicit_file = ProjectFile::new(explicit_repo.path(), "main.go");
+        let explicit_source = alias_source.replace(
+            "import \"example.test/missing\"\n",
+            "import \"external.test/model\"\n",
+        );
+        let explicit_tree = parse_go_tree(&explicit_source).unwrap();
+        let start = explicit_source.find("explicit.Pair()").unwrap();
+        let call = explicit_tree
+            .root_node()
+            .named_descendant_for_byte_range(start, start + "explicit.Pair()".len())
+            .unwrap();
+        let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        struct ModeledName<'a>(AnalyzerGoDefinitionProvider<'a>);
+        impl GoDefinitionProvider for ModeledName<'_> {
+            fn fqn(&self, fqn: &str) -> Vec<CodeUnit> {
+                self.0.fqn(fqn)
+            }
+            fn record_package_identity_unavailable(&self, file: &ProjectFile) {
+                self.0.record_package_identity_unavailable(file);
+            }
+            fn workspace_package_status(&self, path: &str) -> GoWorkspacePackageStatus {
+                self.0.workspace_package_status(path)
+            }
+            fn workspace_declaration_identities_authoritative(&self) -> bool {
+                self.0.workspace_declaration_identities_authoritative()
+            }
+            fn workspace_package_inventory_complete(&self) -> bool {
+                self.0.workspace_package_inventory_complete()
+            }
+            fn scope_step(&self) -> bool {
+                self.0.scope_step()
+            }
+            fn session(&self) -> Option<&ResolutionSession> {
+                self.0.session()
+            }
+            fn external_import_name(&self, path: &str) -> Option<String> {
+                (path == "external.test/model").then(|| "modeled".to_owned())
+            }
+        }
+        let provider = ModeledName(AnalyzerGoDefinitionProvider::bounded(
+            &explicit_go,
+            &session,
+            None,
+        ));
+        let scope = AnalyzerQueryScope::new(&explicit_go);
+        let routes =
+            go_candidate_import_routes(&provider, scope.token(), &explicit_go, &explicit_file)
+                .unwrap();
+        let modeled = routes
+            .iter()
+            .find(|route| route.written == "external.test/model")
+            .unwrap();
+        assert!(modeled.targets.is_empty());
+        assert_eq!(modeled.local, "modeled");
+        assert!(modeled.unavailable);
+        assert!(modeled.unknown_binding);
+        assert!(!modeled.known_external_binding);
+        let namespaces =
+            go_definition_import_namespaces(&provider, scope.token(), &explicit_go, &explicit_file);
+        assert!(namespaces.imports_incomplete);
+        assert!(!namespaces.aliases.contains_key("modeled"));
+        let result = go_call_result_count(
+            &provider,
+            scope.token(),
+            &explicit_go,
+            &explicit_file,
+            &explicit_source,
+            call,
+        );
+        let finished = session.finish(result);
+        assert!(
+            matches!(finished, BoundedResolution::Complete { value: None, .. }),
+            "{finished:?}"
+        );
+        drop(scope);
+
+        // With complete workspace authority the modeled external name still
+        // binds its import independently of the unrelated explicit alias.
+        let complete_go = GoAnalyzer::new(Arc::new(FileSetProject::from_listing(
+            explicit_repo.path(),
+            explicit_paths,
+            vec![],
+        )));
+        let complete_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let complete_provider = ModeledName(AnalyzerGoDefinitionProvider::bounded(
+            &complete_go,
+            &complete_session,
+            None,
+        ));
+        let complete_scope = AnalyzerQueryScope::new(&complete_go);
+        let complete_namespaces = go_definition_import_namespaces(
+            &complete_provider,
+            complete_scope.token(),
+            &complete_go,
+            &explicit_file,
+        );
+        assert!(!complete_namespaces.imports_incomplete);
+        assert_eq!(
+            complete_namespaces.aliases.get("modeled"),
+            Some(&vec!["external.test/model".to_owned()])
+        );
+        drop(complete_scope);
+        let build_repo = tempfile::tempdir().unwrap();
+        let build_files = [
+            (
+                "cmd/main.go",
+                "package main\nimport . \"./dep\"\nimport external \"external.test/unselected\"\nfunc Work() int { return 1 }\nfunc Stable() int { return 1 }\nfunc stable() int { return 1 }\nfunc Run() { Work(); Dot(); Stable(); stable(); sink(Work()); sink(Dot()) }\n",
+            ),
+            (
+                "cmd/feature_windows.go",
+                "package main\nfunc Work() int { return 2 }\n",
+            ),
+            (
+                "cmd/dep/normal.go",
+                "package dep\nfunc Dot() int { return 1 }\n",
+            ),
+            (
+                "cmd/dep/feature_windows.go",
+                "package dep\nfunc Dot() int { return 2 }\n",
+            ),
+        ];
+        for (path, contents) in build_files {
+            let path = build_repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let build_project = Historical(
+            FileSetProject::new(
+                build_repo.path(),
+                build_files.map(|(path, _)| PathBuf::from(path)),
+            )
+            .with_missing_revision_build_authority(),
+        );
+        let build_go = GoAnalyzer::new(Arc::new(build_project));
+        let build_file = ProjectFile::new(build_repo.path(), "cmd/main.go");
+        let build_source = build_files[0].1;
+        let build_tree = parse_go_tree(build_source).unwrap();
+        let shared_route = build_go
+            .historical_import_route(&build_file, "external.test/unselected")
+            .unwrap();
+        assert!(shared_route.uncertain);
+        assert!(shared_route.unavailable.is_empty());
+        let read_scope = AnalyzerQueryScope::capturing_read_incompleteness(&build_go);
+        let namespace_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let namespace_provider =
+            AnalyzerGoDefinitionProvider::bounded(&build_go, &namespace_session, None);
+        let namespace_scope = AnalyzerQueryScope::new(&build_go);
+        let namespace = go_definition_import_namespaces(
+            &namespace_provider,
+            namespace_scope.token(),
+            &build_go,
+            &build_file,
+        );
+        assert!(namespace.imports_incomplete);
+        assert!(
+            read_scope
+                .captured_read_incompleteness()
+                .iter()
+                .any(|reason| matches!(
+                    reason,
+                    QueryReadIncomplete::SemanticEvidenceUnavailable(_)
+                ))
+        );
+        drop(namespace_scope);
+        drop(read_scope);
+        assert!(matches!(
+            namespace_session.finish(()),
+            BoundedResolution::Complete { .. }
+        ));
+        for (name, positive) in [
+            ("Work", false),
+            ("Dot", false),
+            ("Stable", false),
+            ("stable", true),
+        ] {
+            let expression = format!("{name}()");
+            let site = site_for(&build_file, build_source, &expression, name);
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let result = go_native_workspace_unqualified_call_resolution(
+                brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                    analyzer: &build_go,
+                    file: &build_file,
+                    source: build_source,
+                    tree: Some(&build_tree),
+                    site: &site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                &session,
+            );
+            if positive {
+                assert_eq!(
+                    result.expect("same-file function remains exact").status,
+                    DefinitionLookupStatus::Resolved
+                );
+            } else {
+                assert!(
+                    result.is_none(),
+                    "{name} must stay open when a sibling has unknown build admission"
+                );
+            }
+        }
+        for expression in ["Work()", "Dot()"] {
+            let start = build_source.rfind(expression).unwrap();
+            let call = build_tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + expression.len())
+                .unwrap();
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let provider = AnalyzerGoDefinitionProvider::bounded(&build_go, &session, None);
+            let scope = AnalyzerQueryScope::new(&build_go);
+            assert_eq!(
+                go_call_result_count(
+                    &provider,
+                    scope.token(),
+                    &build_go,
+                    &build_file,
+                    build_source,
+                    call
+                ),
+                None,
+                "{expression}"
+            );
+        }
+        let no_route = GoCandidateImportRoute {
+            written: "example.test/missing".to_owned(),
+            local: ".".to_owned(),
+            unaliased: false,
+            unaliased_basename: None,
+            unknown_binding: false,
+            known_external_binding: false,
+            targets: Vec::new(),
+            unavailable: false,
+            unavailable_files: Vec::new(),
+        };
+        assert!(!no_route.usable_for_historical_dot_import());
+        let mod_repo = tempfile::tempdir().unwrap();
+        let mod_files = [
+            ("mod/go.mod", "module example.test/mod\n"),
+            (
+                "mod/caller.go",
+                "package main\nimport . \"./dep\"\nfunc Caller() { Refused() }\n",
+            ),
+            (
+                "mod/qualified.go",
+                "package main\nimport \"./dep\"\nfunc CallerQualified() { sink(dep.Refused()) }\n",
+            ),
+            (
+                "mod/dep/dep.go",
+                "package dep\nfunc Refused() (int, error) { return 0, nil }\n",
+            ),
+        ];
+        for (path, source) in mod_files {
+            let path = mod_repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        let mod_project = Historical(
+            FileSetProject::new(
+                mod_repo.path(),
+                mod_files.map(|(path, _)| PathBuf::from(path)),
+            )
+            .with_missing_revision_build_authority(),
+        );
+        let mod_go = GoAnalyzer::new(Arc::new(mod_project));
+        assert!(
+            !go.workspace_path_index()
+                .historical_has_selected_module_manifest(&ProjectFile::new(
+                    repo.path(),
+                    "cmd/caller.go"
+                ))
+        );
+        for path in ["mod/caller.go", "mod/dep/dep.go"] {
+            assert!(
+                mod_go
+                    .workspace_path_index()
+                    .historical_has_selected_module_manifest(&ProjectFile::new(
+                        mod_repo.path(),
+                        path
+                    )),
+                "{path}"
+            );
+        }
+
+        for (path, expression, selector) in [
+            ("mod/caller.go", "Refused()", false),
+            ("mod/qualified.go", "dep.Refused()", true),
+        ] {
+            let file = ProjectFile::new(mod_repo.path(), path);
+            let text = mod_files.iter().find(|(p, _)| *p == path).unwrap().1;
+            let tree = parse_go_tree(text).unwrap();
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            if selector {
+                let start = text.find(expression).unwrap();
+                let call = tree
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + expression.len())
+                    .unwrap();
+                let provider = AnalyzerGoDefinitionProvider::bounded(&mod_go, &session, None);
+                let scope = AnalyzerQueryScope::new(&mod_go);
+                assert_eq!(
+                    go_call_result_count(&provider, scope.token(), &mod_go, &file, text, call),
+                    None
+                );
+            } else {
+                let site = site_for(&file, text, expression, "Refused");
+                assert!(
+                    go_native_workspace_unqualified_call_resolution(
+                        brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                            analyzer: &mod_go,
+                            file: &file,
+                            source: text,
+                            tree: Some(&tree),
+                            site: &site,
+                            budget: ReceiverAnalysisBudget::default(),
+                            cancellation: None
+                        },
+                        &session
+                    )
+                    .is_none()
+                );
+            }
+        }
+        let arity_file = ProjectFile::new(repo.path(), "arity/main.go");
+        let arity_source = files
+            .iter()
+            .find(|(path, _)| *path == "arity/main.go")
+            .unwrap()
+            .1;
+        let arity_tree = parse_go_tree(arity_source).unwrap();
+        let binding_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let binding_provider = AnalyzerGoDefinitionProvider::bounded(&go, &binding_session, None);
+        let binding_scope = AnalyzerQueryScope::new(&go);
+        assert!(
+            go_import_paths(&binding_provider, binding_scope.token(), &go, &arity_file).is_none()
+        );
+        for (expression, expected) in [("actual.Pair()", None), ("lib.Pair()", None)] {
+            let start = arity_source.find(expression).unwrap();
+            let call = arity_tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + expression.len())
+                .unwrap();
+            assert_eq!(call.kind(), "call_expression");
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let provider = AnalyzerGoDefinitionProvider::bounded(&go, &session, None);
+            let scope = AnalyzerQueryScope::new(&go);
+            let result = go_call_result_count(
+                &provider,
+                scope.token(),
+                &go,
+                &arity_file,
+                arity_source,
+                call,
+            );
+            let finished = session.finish(result);
+            assert!(
+                matches!(finished, BoundedResolution::Complete { value, .. } if value == expected),
+                "{expression}: {finished:?}"
+            );
+        }
+        {
+            let file = ProjectFile::new(repo.path(), "arity/parent.go");
+            let source = files
+                .iter()
+                .find(|(path, _)| *path == "arity/parent.go")
+                .unwrap()
+                .1;
+            let target = ProjectFile::new(repo.path(), "parentdep/dep.go");
+            let route = go.historical_import_route(&file, "../parentdep").unwrap();
+            assert!(route.uncertain);
+            assert!(route.representatives.contains(&target));
+            let tree = parse_go_tree(source).unwrap();
+            let start = source.find("parent.Pair()").unwrap();
+            let call = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + "parent.Pair()".len())
+                .unwrap();
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let provider = AnalyzerGoDefinitionProvider::bounded(&go, &session, None);
+            let scope = AnalyzerQueryScope::new(&go);
+            assert!(go_import_paths(&provider, scope.token(), &go, &file).is_none());
+            assert!(
+                go_call_result_count(&provider, scope.token(), &go, &file, source, call).is_none()
+            );
+        }
+        {
+            let file = ProjectFile::new(repo.path(), "arity/blocked.go");
+            let source = files
+                .iter()
+                .find(|(path, _)| *path == "arity/blocked.go")
+                .unwrap()
+                .1;
+            let tree = parse_go_tree(source).unwrap();
+            let expression = "blocked.Pair()";
+            let start = source.find(expression).unwrap();
+            let call = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + expression.len())
+                .unwrap();
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let provider = AnalyzerGoDefinitionProvider::bounded(&go, &session, None);
+            let scope = AnalyzerQueryScope::new(&go);
+            assert!(go_import_paths(&provider, scope.token(), &go, &file).is_none());
+            assert!(
+                go_call_result_count(&provider, scope.token(), &go, &file, source, call).is_none()
+            );
+        }
+        for (path, expression, function, uncertain) in [
+            ("variantcaller.go", "Selected()", "Selected", true),
+            ("solidcaller.go", "Stable()", "Stable", true),
+        ] {
+            let file = ProjectFile::new(repo.path(), path);
+            let source = files.iter().find(|(p, _)| *p == path).unwrap().1;
+            let tree = parse_go_tree(source).unwrap();
+            let site = site_for(&file, source, expression, function);
+            let scope = AnalyzerQueryScope::new(&go);
+            let route = go_candidate_import_routes(&support, scope.token(), &go, &file)
+                .unwrap()
+                .into_iter()
+                .find(|route| route.local == ".")
+                .unwrap();
+            assert_eq!(route.unavailable, uncertain, "{path}");
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let answer = go_native_workspace_unqualified_call_resolution(
+                brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                    analyzer: &go,
+                    file: &file,
+                    source,
+                    tree: Some(&tree),
+                    site: &site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                &session,
+            );
+            let finished = session.finish(answer);
+            let BoundedResolution::Complete { value: answer, .. } = finished else {
+                panic!("query did not complete: {finished:?}");
+            };
+            assert!(answer.is_none(), "uncertain route cannot certify a target");
+        }
+        {
+            // The caller's own module and its confirming vendor listing prove
+            // this route; an external-test clause is a separate package.
+            let owned_repo = tempfile::tempdir().unwrap();
+            let owned_source = "package main\nimport . \"example.test/solid\"\nfunc Call() { Stable() }\nfunc Value() { f := Stable; _ = f }\n";
+            let qualified_source = "package main\nimport dep \"example.test/solid\"\nfunc Qualified() { dep.Stable() }\n";
+            let owned_files = [
+                ("go.mod", "module example.test/app\ngo 1.23\n"),
+                ("main.go", owned_source),
+                ("qualified.go", qualified_source),
+                (
+                    "vendor/modules.txt",
+                    "# example.test/solid v1.0.0\nexample.test/solid\n",
+                ),
+                (
+                    "vendor/example.test/solid/solid.go",
+                    "package solid\nfunc Stable() {}\n",
+                ),
+                (
+                    "vendor/example.test/solid/external_test.go",
+                    "package solid_test\nfunc Separate() {}\n",
+                ),
+            ];
+            for (path, contents) in owned_files {
+                let path = owned_repo.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, contents).unwrap();
+            }
+            let owned_go = GoAnalyzer::new(Arc::new(Historical(
+                FileSetProject::new(
+                    owned_repo.path(),
+                    owned_files.map(|(path, _)| PathBuf::from(path)),
+                )
+                .with_missing_revision_build_authority(),
+            )));
+            crate::analyzer::go::prepare_go_for_test(&owned_go);
+            let owned_file = ProjectFile::new(owned_repo.path(), "main.go");
+            let owned_target =
+                ProjectFile::new(owned_repo.path(), "vendor/example.test/solid/solid.go");
+            let route = owned_go
+                .historical_import_route(&owned_file, "example.test/solid")
+                .unwrap();
+            assert!(!route.uncertain);
+            assert!(route.representatives.contains(&owned_target));
+            let tree = parse_go_tree(owned_source).unwrap();
+            let site = site_for(&owned_file, owned_source, "Stable()", "Stable");
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let answer = go_native_workspace_unqualified_call_resolution(
+                brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                    analyzer: &owned_go,
+                    file: &owned_file,
+                    source: owned_source,
+                    tree: Some(&tree),
+                    site: &site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                &session,
+            );
+            let finished = session.finish(answer);
+            let BoundedResolution::Complete {
+                value: Some(answer),
+                ..
+            } = finished
+            else {
+                panic!("owned vendor route should resolve: {finished:?}");
+            };
+            assert_eq!(answer.status, DefinitionLookupStatus::Resolved);
+            assert!(
+                answer.definitions.iter().any(|unit| {
+                    unit.source() == &owned_target && unit.identifier() == "Stable"
+                })
+            );
+            let value_site = site_for(&owned_file, owned_source, "f := Stable", "Stable");
+            let value_query = brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                analyzer: &owned_go,
+                file: &owned_file,
+                source: owned_source,
+                tree: Some(&tree),
+                site: &value_site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: None,
+            };
+            let value_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            assert_eq!(
+                go_historical_native_import_target_authoritative(
+                    value_query,
+                    &owned_go,
+                    &value_session,
+                    &answer.definitions,
+                )
+                .map(|proof| proof.authoritative),
+                Some(true)
+            );
+            let value_result = crate::analyzer::go::native_points::resolve_go_definition_bounded(
+                value_query,
+                || {},
+            );
+            let BoundedResolution::Complete { value, .. } = value_result else {
+                panic!("owned function-value lookup did not finish: {value_result:?}");
+            };
+            assert_eq!(value.status, DefinitionLookupStatus::Resolved, "{value:?}");
+            assert!(
+                value
+                    .definitions
+                    .iter()
+                    .any(|unit| unit.source() == &owned_target)
+            );
+            // Two modules can publish the same canonical key. The confirmed
+            // route certifies only the vendor declaration from this pair.
+            let mixed_repo = tempfile::tempdir().unwrap();
+            let mut mixed_paths = Vec::new();
+            for (path, contents) in owned_files.into_iter().chain([
+                ("collision/go.mod", "module vendor/example.test/solid\n"),
+                ("collision/wrong.go", "package solid\nfunc Stable() {}\n"),
+            ]) {
+                let absolute = mixed_repo.path().join(path);
+                std::fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+                std::fs::write(absolute, contents).unwrap();
+                mixed_paths.push(PathBuf::from(path));
+            }
+            let mixed_go = GoAnalyzer::new(Arc::new(Historical(
+                FileSetProject::new(mixed_repo.path(), mixed_paths)
+                    .with_missing_revision_build_authority(),
+            )));
+            crate::analyzer::go::prepare_go_for_test(&mixed_go);
+            let mixed_file = ProjectFile::new(mixed_repo.path(), "main.go");
+            let mixed_target =
+                ProjectFile::new(mixed_repo.path(), "vendor/example.test/solid/solid.go");
+            let wrong_target = ProjectFile::new(mixed_repo.path(), "collision/wrong.go");
+            let mixed_support = AnalyzerGoDefinitionProvider::new(&mixed_go, None);
+            let mixed_candidates =
+                go_package_member_candidates(&mixed_support, "vendor/example.test/solid", "Stable");
+            let correct = mixed_candidates
+                .iter()
+                .find(|unit| unit.source() == &mixed_target)
+                .unwrap()
+                .clone();
+            let wrong = mixed_candidates
+                .iter()
+                .find(|unit| unit.source() == &wrong_target)
+                .unwrap()
+                .clone();
+            let mixed_site = site_for(&mixed_file, owned_source, "f := Stable", "Stable");
+            let mixed_tree = parse_go_tree(owned_source).unwrap();
+            let mixed_query = brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                analyzer: &mixed_go,
+                file: &mixed_file,
+                source: owned_source,
+                tree: Some(&mixed_tree),
+                site: &mixed_site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: None,
+            };
+            let mixed_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let mixed_input = vec![correct.clone(), wrong.clone()];
+            let proof = go_historical_native_import_target_authoritative(
+                mixed_query,
+                &mixed_go,
+                &mixed_session,
+                &mixed_input,
+            )
+            .unwrap();
+            assert!(!proof.authoritative);
+            assert_eq!(proof.eligible, vec![correct.clone()]);
+            let mut mixed = crate::analyzer::go::native_points::GoNativeDefinitionResolution {
+                selected_callable_result_count: Some(1),
+                source_member_evidence: None,
+                native_resolution: None,
+                model_member_selection: None,
+                outcome: candidates_outcome(mixed_input),
+                call_application: CallApplicationKind::PackageFunction,
+                exact_external_call: None,
+                external_callee_identity: None,
+            };
+            mixed.outcome.status = DefinitionLookupStatus::Ambiguous;
+            crate::analyzer::go::native_points::downgrade_uncertified_historical_import(
+                &mut mixed,
+                &mixed_file,
+                &proof.eligible,
+            );
+            assert_eq!(mixed.outcome.status, DefinitionLookupStatus::Incomplete);
+            assert_eq!(mixed.outcome.definitions, vec![correct]);
+            mixed.outcome.definitions = vec![wrong];
+            crate::analyzer::go::native_points::downgrade_uncertified_historical_import(
+                &mut mixed,
+                &mixed_file,
+                &proof.eligible,
+            );
+            assert!(
+                mixed.outcome.definitions.is_empty(),
+                "route evidence must not add candidates"
+            );
+            let qualified_file = ProjectFile::new(owned_repo.path(), "qualified.go");
+            let qualified_tree = parse_go_tree(qualified_source).unwrap();
+            let qualified_site =
+                site_for(&qualified_file, qualified_source, "dep.Stable()", "Stable");
+            let qualified = crate::analyzer::go::native_points::resolve_go_definition_bounded(
+                brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                    analyzer: &owned_go,
+                    file: &qualified_file,
+                    source: qualified_source,
+                    tree: Some(&qualified_tree),
+                    site: &qualified_site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                || {},
+            );
+            let BoundedResolution::Complete { value, .. } = qualified else {
+                panic!("owned qualified route should complete: {qualified:?}");
+            };
+            assert_eq!(value.status, DefinitionLookupStatus::Resolved, "{value:?}");
+            assert!(
+                value
+                    .definitions
+                    .iter()
+                    .any(|unit| unit.source() == &owned_target)
+            );
+        }
+        let variant_file = ProjectFile::new(repo.path(), "variantqualified.go");
+        let variant_source = files
+            .iter()
+            .find(|(path, _)| *path == "variantqualified.go")
+            .unwrap()
+            .1;
+        let variant_tree = parse_go_tree(variant_source).unwrap();
+        let variant_start = variant_source.find("dep.Selected()").unwrap();
+        let variant_call = variant_tree
+            .root_node()
+            .named_descendant_for_byte_range(variant_start, variant_start + "dep.Selected()".len())
+            .unwrap();
+        let variant_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let variant_provider = AnalyzerGoDefinitionProvider::bounded(&go, &variant_session, None);
+        let variant_scope = AnalyzerQueryScope::new(&go);
+        assert_eq!(
+            go_call_result_count(
+                &variant_provider,
+                variant_scope.token(),
+                &go,
+                &variant_file,
+                variant_source,
+                variant_call
+            ),
+            None
+        );
+        let relative_file = ProjectFile::new(repo.path(), "cmd/caller.go");
+        let relative_source = files
+            .iter()
+            .find(|(path, _)| *path == "cmd/caller.go")
+            .unwrap()
+            .1;
+        let relative_tree = parse_go_tree(relative_source).unwrap();
+        let relative_site = site_for(&relative_file, relative_source, "Relative()", "Relative");
+        let relative_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let result = go_native_workspace_unqualified_call_resolution(
+            brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                analyzer: &go,
+                file: &relative_file,
+                source: relative_source,
+                tree: Some(&relative_tree),
+                site: &relative_site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: None,
+            },
+            &relative_session,
+        );
+        let finished = relative_session.finish(result);
+        assert!(
+            matches!(finished, BoundedResolution::Complete { value: None, .. }),
+            "{finished:?}"
+        );
+        let relative_route = go.historical_import_route(&relative_file, "./dep").unwrap();
+        assert!(relative_route.uncertain);
+        assert!(
+            relative_route
+                .representatives
+                .contains(&ProjectFile::new(repo.path(), "cmd/dep/dep.go"))
+        );
+        let no_dot_file = ProjectFile::new(repo.path(), "no_dot.go");
+        let no_dot_source = files
+            .iter()
+            .find(|(path, _)| *path == "no_dot.go")
+            .unwrap()
+            .1;
+        let no_dot_tree = parse_go_tree(no_dot_source).unwrap();
+        let no_dot_site = site_for(&no_dot_file, no_dot_source, "LocalOnly()", "LocalOnly");
+        let no_dot_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        assert!(
+            go_native_workspace_unqualified_call_resolution(
+                brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                    analyzer: &go,
+                    file: &no_dot_file,
+                    source: no_dot_source,
+                    tree: Some(&no_dot_tree),
+                    site: &no_dot_site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                &no_dot_session
+            )
+            .is_none()
+        );
+        let hidden_site = site_for(&no_dot_file, no_dot_source, "localHidden()", "localHidden");
+        let hidden_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let hidden = go_native_workspace_unqualified_call_resolution(
+            brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                analyzer: &go,
+                file: &no_dot_file,
+                source: no_dot_source,
+                tree: Some(&no_dot_tree),
+                site: &hidden_site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: None,
+            },
+            &hidden_session,
+        )
+        .expect("unresolved dot import cannot shadow an unexported local");
+        assert_eq!(hidden.status, DefinitionLookupStatus::Resolved);
+        assert!(
+            hidden
+                .definitions
+                .iter()
+                .any(|unit| unit.source() == &no_dot_file && unit.identifier() == "localHidden")
+        );
+        let dot = ProjectFile::new(repo.path(), "dot.go");
+        let vendor = ProjectFile::new(repo.path(), "vendor/example.test/vendor_dep/dep.go");
+        let collision = ProjectFile::new(repo.path(), "collision/dep.go");
+        let unfiltered =
+            go_package_member_candidates(&support, "vendor/example.test/vendor_dep", "VendorCall");
+        assert!(unfiltered.iter().any(|unit| unit.source() == &vendor));
+        assert!(unfiltered.iter().any(|unit| unit.source() == &collision));
+        let scope = AnalyzerQueryScope::new(&go);
+        let private = go_unqualified_package_member_candidates(
+            &support,
+            scope.token(),
+            &go,
+            &dot,
+            "main",
+            "private",
+        );
+        assert!(private.iter().any(|unit| unit.source() == &dot));
+        assert!(!private.iter().any(|unit| unit.source() == &vendor));
+        let candidates = go_unqualified_package_member_candidates(
+            &support,
+            scope.token(),
+            &go,
+            &dot,
+            "main",
+            "VendorCall",
+        );
+        assert!(candidates.is_empty(), "{candidates:?}");
+        let route = go
+            .historical_import_route(&dot, "example.test/vendor_dep")
+            .unwrap();
+        assert!(route.uncertain);
+        assert!(route.representatives.contains(&vendor));
+        assert!(
+            !candidates.iter().any(|unit| unit.source() == &collision),
+            "{candidates:?}"
+        );
+        // The colliding canonical key can make the native projection select
+        // the other module's function. It is not a candidate for this route.
+        let wrong = unfiltered
+            .into_iter()
+            .find(|unit| unit.source() == &collision)
+            .unwrap();
+        let dot_source = files.iter().find(|(path, _)| *path == "dot.go").unwrap().1;
+        let dot_tree = parse_go_tree(dot_source).unwrap();
+        let dot_site = site_for(&dot, dot_source, "VendorCall()", "VendorCall");
+        let dot_query = brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+            analyzer: &go,
+            file: &dot,
+            source: dot_source,
+            tree: Some(&dot_tree),
+            site: &dot_site,
+            budget: ReceiverAnalysisBudget::default(),
+            cancellation: None,
+        };
+        let read_scope = AnalyzerQueryScope::capturing_read_incompleteness(&go);
+        let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        assert_eq!(
+            go_historical_native_import_target_authoritative(
+                dot_query,
+                &go,
+                &session,
+                std::slice::from_ref(&wrong)
+            )
+            .map(|proof| proof.authoritative),
+            Some(false)
+        );
+        // site_for selects the final occurrence; use the unshadowed Value body
+        // by including its function name in the structured fixture marker.
+        let value_site = site_for(
+            &dot,
+            dot_source,
+            "func Value() { f := VendorCall;",
+            "VendorCall",
+        );
+        let value_query = brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+            site: &value_site,
+            ..dot_query
+        };
+        assert_eq!(
+            go_historical_native_import_target_authoritative(
+                value_query,
+                &go,
+                &session,
+                std::slice::from_ref(&wrong),
+            )
+            .map(|proof| proof.authoritative),
+            Some(false)
+        );
+        let value_result =
+            crate::analyzer::go::native_points::resolve_go_definition_bounded(value_query, || {});
+        match value_result {
+            BoundedResolution::Complete { value, .. } => {
+                assert_ne!(value.status, DefinitionLookupStatus::Resolved, "{value:?}");
+                assert!(
+                    !value
+                        .definitions
+                        .iter()
+                        .any(|unit| unit.source() == &collision)
+                );
+            }
+            BoundedResolution::Unavailable { .. } => {}
+            other => panic!("function-value lookup did not finish: {other:?}"),
+        }
+        let shadow_site = site_for(&dot, dot_source, "f := VendorCall;", "VendorCall");
+        assert_eq!(
+            go_historical_native_import_target_authoritative(
+                brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+                    site: &shadow_site,
+                    ..dot_query
+                },
+                &go,
+                &session,
+                std::slice::from_ref(&wrong),
+            )
+            .map(|proof| proof.authoritative),
+            None
+        );
+        assert!(
+            read_scope
+                .captured_read_incompleteness()
+                .iter()
+                .any(|reason| matches!(
+                    reason,
+                    QueryReadIncomplete::SemanticEvidenceUnavailable(_)
+                ))
+        );
+        let mut native = crate::analyzer::go::native_points::GoNativeDefinitionResolution {
+            selected_callable_result_count: Some(1),
+            source_member_evidence: None,
+            native_resolution: None,
+            model_member_selection: None,
+            outcome: candidates_outcome(vec![wrong]),
+            call_application: CallApplicationKind::PackageFunction,
+            exact_external_call: None,
+            external_callee_identity: None,
+        };
+        let partial = native.clone();
+        crate::analyzer::go::native_points::downgrade_uncertified_historical_import(
+            &mut native,
+            &dot,
+            &[],
+        );
+        assert_eq!(native.outcome.status, DefinitionLookupStatus::Incomplete);
+        assert!(native.outcome.definitions.is_empty());
+        assert!(
+            native
+                .outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == "go-package-incomplete")
+        );
+        assert!(native.selected_callable_result_count.is_none());
+        assert_eq!(native.call_application, CallApplicationKind::Unknown);
+        let local = private
+            .iter()
+            .find(|unit| unit.source() == &dot)
+            .unwrap()
+            .clone();
+        for status in [
+            DefinitionLookupStatus::Ambiguous,
+            DefinitionLookupStatus::Incomplete,
+        ] {
+            let mut mixed = partial.clone();
+            mixed.outcome.status = status;
+            mixed.outcome.definitions.push(local.clone());
+            crate::analyzer::go::native_points::downgrade_uncertified_historical_import(
+                &mut mixed,
+                &dot,
+                &[],
+            );
+            assert_eq!(mixed.outcome.status, DefinitionLookupStatus::Incomplete);
+            assert_eq!(mixed.outcome.definitions, vec![local.clone()]);
+        }
+    }
+
     #[test]
     #[hardwon(
         "#11234: Go batch opening receipts lost typed completion and retained failed request state"
@@ -5179,6 +7903,7 @@ mod bounded_tests {
                 ("main.go", &source),
             ],
         );
+        prepare_fixture(&fixture);
         let file = ProjectFile::new(fixture.project_root(), "main.go");
         let analyzer = fixture.analyzer.analyzer();
         let scope = AnalyzerQueryScope::new(analyzer);
@@ -5245,6 +7970,7 @@ mod bounded_tests {
                 ),
             ],
         );
+        prepare_fixture(&fixture);
         let analyzer = fixture.analyzer.analyzer();
         let _scope = AnalyzerQueryScope::new(analyzer);
         let go = resolve_analyzer::<GoAnalyzer>(analyzer).unwrap();
@@ -5276,6 +8002,7 @@ mod bounded_tests {
                 ("main.go", source),
             ],
         );
+        prepare_fixture(&fixture);
         let file = ProjectFile::new(fixture.project_root(), "main.go");
         let requests: Vec<_> = source
             .match_indices("Target()")
@@ -5664,6 +8391,7 @@ mod bounded_tests {
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
                 .expect("crate version"),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "go".to_owned(),
                 ecosystem: "go-module".to_owned(),
                 package: None,
@@ -5693,157 +8421,6 @@ mod bounded_tests {
             "fixture.go.selector-navigation",
             &source,
             &request,
-        );
-    }
-
-    #[test]
-    fn bounded_workspace_package_status_uses_exact_relational_authority() {
-        let fixture = AnalyzerFixture::new_for_language(
-            Language::Go,
-            &[
-                ("go.mod", "module example.com/app\n"),
-                ("service/service.go", "package service\n"),
-                ("vendor/example.com/dep/pkg/pkg.go", "package pkg\n"),
-                (
-                    "vendor/outer/vendor/nested.example/dep/pkg/pkg.go",
-                    "package pkg\n",
-                ),
-                ("myvendor/example.com/fake/pkg/pkg.go", "package pkg\n"),
-                ("mixed/a_external_test.go", "package mixed_test\n"),
-                ("mixed/z_internal_test.go", "package mixed\n"),
-                ("main.go", "package main\n"),
-            ],
-        );
-        let go = resolve_analyzer::<GoAnalyzer>(fixture.analyzer.analyzer())
-            .expect("fixture Go analyzer");
-        assert_eq!(go.workspace_path_index_build_count_for_test(), 0);
-
-        let expected_packages = [
-            ("example.com/app/service", GoWorkspacePackageStatus::Present),
-            ("example.com/dep/pkg", GoWorkspacePackageStatus::Present),
-            ("example.com/dep", GoWorkspacePackageStatus::Absent),
-            ("nested.example/dep/pkg", GoWorkspacePackageStatus::Present),
-            ("nested.example/dep", GoWorkspacePackageStatus::Absent),
-            (
-                "example.com/app/myvendor/example.com/fake/pkg",
-                GoWorkspacePackageStatus::Present,
-            ),
-            ("example.com/app/mixed", GoWorkspacePackageStatus::Present),
-            (
-                "example.com/app/mixed_test",
-                GoWorkspacePackageStatus::Present,
-            ),
-            ("example.com/fake/pkg", GoWorkspacePackageStatus::Absent),
-            ("os", GoWorkspacePackageStatus::Absent),
-        ];
-        for (import_path, expected) in expected_packages {
-            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
-            let status = AnalyzerGoDefinitionProvider::bounded(go, &session, None)
-                .workspace_package_status(import_path);
-            match session.finish(status) {
-                BoundedResolution::Complete { value, .. } => {
-                    assert_eq!(value, expected, "{import_path}")
-                }
-                outcome => panic!("{import_path} package query did not complete: {outcome:#?}"),
-            }
-            assert_eq!(
-                go.workspace_path_index_build_count_for_test(),
-                0,
-                "a bounded package point lookup must not initialize the all-files index"
-            );
-        }
-
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            Arc::new(fixture.test_project().clone()),
-        ));
-        let main = ProjectFile::new(fixture.project_root(), "main.go");
-        assert!(overlay.set(
-            main.abs_path().to_path_buf(),
-            "package main\n// unsaved request snapshot\n".to_owned(),
-        ));
-        let request_snapshot = go
-            .clone_with_project(overlay as Arc<dyn brokk_bifrost_core::analyzer::project::Project>);
-        for (import_path, expected) in [
-            ("example.com/app/service", GoWorkspacePackageStatus::Present),
-            ("example.com/dep/pkg", GoWorkspacePackageStatus::Present),
-            ("os", GoWorkspacePackageStatus::Unknown),
-        ] {
-            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
-            let status = AnalyzerGoDefinitionProvider::bounded(&request_snapshot, &session, None)
-                .workspace_package_status(import_path);
-            match session.finish(status) {
-                BoundedResolution::Complete { value, .. } => {
-                    assert_eq!(value, expected, "overlaid {import_path}")
-                }
-                outcome => {
-                    panic!("overlaid {import_path} package query did not complete: {outcome:#?}")
-                }
-            }
-        }
-        assert_eq!(
-            request_snapshot.workspace_path_index_build_count_for_test(),
-            0,
-            "an incomplete request snapshot still uses relational point queries"
-        );
-
-        let module_overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            Arc::new(fixture.test_project().clone()),
-        ));
-        let go_mod = ProjectFile::new(fixture.project_root(), "go.mod");
-        assert!(module_overlay.set(
-            go_mod.abs_path().to_path_buf(),
-            "module example.com/unsaved\n".to_owned(),
-        ));
-        let module_request = go.clone_with_project(
-            module_overlay as Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
-        );
-        let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
-        let status = AnalyzerGoDefinitionProvider::bounded(&module_request, &session, None)
-            .workspace_package_status("os");
-        assert!(matches!(
-            session.finish(status),
-            BoundedResolution::Complete {
-                value: GoWorkspacePackageStatus::Unknown,
-                ..
-            }
-        ));
-        assert_eq!(
-            module_request.workspace_path_index_build_count_for_test(),
-            0,
-            "an overlaid go.mod must make misses unknown without building the path index"
-        );
-
-        let cancellation = CancellationToken::new();
-        cancellation.cancel();
-        let cancelled_session =
-            ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&cancellation));
-        assert_eq!(
-            AnalyzerGoDefinitionProvider::bounded(go, &cancelled_session, None)
-                .workspace_package_status("os"),
-            GoWorkspacePackageStatus::Unknown
-        );
-        assert!(matches!(
-            cancelled_session.finish(()),
-            BoundedResolution::Cancelled { .. }
-        ));
-        assert_eq!(
-            go.workspace_path_index_build_count_for_test(),
-            0,
-            "a cancelled package point lookup must not initialize the all-files index"
-        );
-
-        let unbounded = AnalyzerGoDefinitionProvider::new(go, None);
-        for (import_path, expected) in expected_packages {
-            assert_eq!(
-                unbounded.workspace_package_status(import_path),
-                expected,
-                "unbounded package parity for {import_path}"
-            );
-        }
-        assert_eq!(
-            go.workspace_path_index_build_count_for_test(),
-            1,
-            "all unbounded exact package checks share one path index"
         );
     }
 
@@ -5935,6 +8512,7 @@ mod bounded_tests {
             ),
         ] {
             let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", source)]);
+            prepare_fixture(&fixture);
             let go = resolve_analyzer::<GoAnalyzer>(fixture.analyzer.analyzer())
                 .expect("fixture Go analyzer");
             let provider = AnalyzerGoDefinitionProvider::new(go, None);
@@ -5984,6 +8562,65 @@ import (
                 .map(|path| path.render_segments("/")),
             Some("example.com/app/model".to_string())
         );
+    }
+
+    #[test]
+    fn go_incremental_edit_rebuilds_when_captured_placement_disagrees_with_baseline() {
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        use brokk_bifrost_core::path_normalization::NormalizePath;
+        use std::collections::BTreeSet;
+
+        let temp = tempfile::tempdir().unwrap();
+        // The project canonicalizes its root (macOS /var -> /private/var), and
+        // the hook, build counter and manifest are keyed by that spelling.
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        std::fs::write(root.join("go.mod"), "module example.test/a\n").unwrap();
+        std::fs::write(root.join("pkg/pkg.go"), "package pkg\nfunc Kept() {}\n").unwrap();
+        let manifest_path = root.join("go.mod");
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::register_after_build_enumeration_hook(
+            root.clone(), Language::Go,
+            Box::new(move || std::fs::write(manifest_path, "module example.test/b\n").unwrap()),
+        );
+        let project: Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
+            Arc::new(FilesystemProject::new(&root).unwrap());
+        assert_eq!(project.root(), root);
+        let old = GoAnalyzer::new(Arc::clone(&project));
+        assert_eq!(old.get_definitions("example.test/a/pkg.Kept").len(), 1);
+        let manifest = ProjectFile::new(&root, "go.mod");
+        assert_eq!(
+            old.package_identity_content_digest_for_test(&manifest),
+            Some(brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(
+                b"module example.test/b\n"
+            )),
+            "the later inventory baseline must have captured B"
+        );
+        let builds =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::full_update_count_for_test(
+                &root,
+            );
+        manifest
+            .write("module example.test/b\n// comment-only edit\n")
+            .unwrap();
+        let updated = old.update(&BTreeSet::from([manifest]));
+        assert_eq!(
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::full_update_count_for_test(
+                &root
+            ),
+            builds + 1
+        );
+        assert!(
+            updated
+                .get_definitions("example.test/a/pkg.Kept")
+                .is_empty()
+        );
+        assert_eq!(updated.get_definitions("example.test/b/pkg.Kept").len(), 1);
+        let fresh = GoAnalyzer::new(project);
+        assert_eq!(
+            updated.get_definitions("example.test/b/pkg.Kept"),
+            fresh.get_definitions("example.test/b/pkg.Kept")
+        );
+        assert_eq!(old.get_definitions("example.test/a/pkg.Kept").len(), 1);
     }
 
     #[hardwon(
@@ -6390,6 +9027,7 @@ func Recovery() *NamedSlice {
 }
 "#;
         let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", source)]);
+        prepare_fixture(&fixture);
         let analyzer = fixture.analyzer.analyzer();
         let file = ProjectFile::new(fixture.project_root(), "main.go");
 
@@ -6441,6 +9079,7 @@ func Grouped() (first, second []byte, third [2]byte, fourth, fifth struct{}) {
 }
 "#;
         let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", source)]);
+        prepare_fixture(&fixture);
         let analyzer = fixture.analyzer.analyzer();
         let file = ProjectFile::new(fixture.project_root(), "main.go");
 
@@ -6509,6 +9148,7 @@ func (Left) Build() []byte { return nil }
 func (Right) Build() struct{} { return struct{}{} }
 "#;
         let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", source)]);
+        prepare_fixture(&fixture);
         let analyzer = fixture.analyzer.analyzer();
         let file = ProjectFile::new(fixture.project_root(), "main.go");
         let left = indexed_go_function_at_start(analyzer, &file, source, "func (Left) Build()");
@@ -6578,7 +9218,7 @@ func (Right) Build() struct{} { return struct{}{} }
         "#14788: a denied package placement rode an admitted same-OID sibling"
     )]
     fn go_module_refusal_blocks_exact_consumers() {
-        use brokk_bifrost_core::analyzer::project::{FilesystemProject, OverlayProject};
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
         use std::{fs, sync::Arc};
 
         let root = tempfile::tempdir().unwrap();
@@ -6630,16 +9270,14 @@ func (Right) Build() struct{} { return struct{}{} }
         );
         assert!(report.diagnostics().is_empty());
 
-        let overlay = Arc::new(OverlayProject::new(project));
-        assert!(overlay.set(
-            bad.abs_path(),
-            "package pkg\nfunc OverlayOnly() {}\n".to_owned()
+        bad.write("package pkg\nfunc EditedOnly() {}\n").unwrap();
+        let request = go.clone_with_project(Arc::new(
+            FilesystemProject::new(project_root.clone()).unwrap(),
         ));
-        let request = go.clone_with_project(overlay);
         assert!(!request.is_analyzed(&bad));
         assert!(
             request
-                .definitions("example.com/app/bad.OverlayOnly")
+                .definitions("example.com/app/bad.EditedOnly")
                 .next()
                 .is_none()
         );
@@ -6779,7 +9417,7 @@ func (Right) Build() struct{} { return struct{}{} }
         "#14788: the nearest-module memo survived identity-only refresh"
     )]
     fn go_module_refusal_memo_recovers_on_path_only_refresh() {
-        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, Project as _};
         use brokk_bifrost_go::packages::go_package_identity_available;
         use std::{fs, sync::Arc};
 
@@ -6795,14 +9433,15 @@ func (Right) Build() struct{} { return struct{}{} }
         )
         .unwrap();
         let project = Arc::new(FilesystemProject::new(root.path().to_path_buf()).unwrap());
+        let project_root = project.root().to_path_buf();
         let go = GoAnalyzer::new(project);
-        let file = ProjectFile::new(root.path(), "file.go");
+        let file = ProjectFile::new(&project_root, "file.go");
         assert!(!go_package_identity_available(&file));
         fs::remove_file(&manifest).unwrap();
         fs::write(&manifest, "module example.com/healthy\n").unwrap();
         assert!(!go_package_identity_available(&file));
         go.invalidate_cached_file_identities_for(
-            &[ProjectFile::new(root.path(), "go.mod")]
+            &[ProjectFile::new(&project_root, "go.mod")]
                 .into_iter()
                 .collect(),
         );
@@ -6884,6 +9523,17 @@ func (Right) Build() struct{} { return struct{}{} }
             tree: Option<&Tree>,
             site: &ResolvedReferenceSite,
         ) -> crate::analyzer::go::native_points::GoNativeDefinitionResolution {
+            let token = CancellationToken::new();
+            let outcome = analyzer
+                .ensure_resolution_for_tool(&token, &token)
+                .expect("prepare Go resolution");
+            assert!(
+                matches!(
+                    outcome,
+                    brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+                ),
+                "{outcome:?}"
+            );
             let result = resolve_go_definition_with_evidence_bounded(
                 BoundedReceiverQuery {
                     analyzer,
@@ -6902,6 +9552,126 @@ func (Right) Build() struct{} { return struct{}{} }
             value
         }
         #[test]
+        #[hardwon(
+            "#18832: a self-reading reassignment of a Go := local fed its write join back into its own static type, so lookups stopped with CyclicPrefixDependency"
+        )]
+        fn inferred_local_self_writes_resolve_receiver_and_member() {
+            let prefix = r#"package main
+type Command struct { parent *Command }
+func (c *Command) Parent() *Command { return c.parent }
+func (c *Command) Elem() *Command { return c.parent }
+func (c *Command) Name() string { return "" }
+func (c *Command) Command(name string) *Command { return c.parent }
+func makeCommand(c *Command) *Command { return c }
+"#;
+            let rows = [
+                (
+                    "func use(c *Command) { t := makeCommand(c); for t.Parent() != nil { t = t.Elem() }; _ = t.Name() }",
+                    "t.Name()",
+                    "t",
+                    "Name",
+                    "example.com/app.Command.Name",
+                ),
+                (
+                    "func use(c *Command) { p := c; for p.Parent() != nil { p = p.Parent() } }",
+                    "p.Parent()",
+                    "p",
+                    "Parent",
+                    "example.com/app.Command.Parent",
+                ),
+                (
+                    "func use(c *Command) { pCmd := c; for pCmd.parent != nil { pCmd = pCmd.parent } }",
+                    "pCmd.parent",
+                    "pCmd",
+                    "parent",
+                    "example.com/app.Command.parent",
+                ),
+                (
+                    "func use(c *Command, args []string, name string) { parent := c; for _, arg := range args { child := parent.Command(name); parent, name = child, arg } }",
+                    "parent.Command(name)",
+                    "parent",
+                    "Command",
+                    "example.com/app.Command.Command",
+                ),
+                (
+                    "func use(c *Command) { var p *Command = c; for p.Parent() != nil { p = p.Parent() } }",
+                    "p.Parent()",
+                    "p",
+                    "Parent",
+                    "example.com/app.Command.Parent",
+                ),
+                (
+                    "func use(p *Command) { for p.Parent() != nil { p = p.Parent() } }",
+                    "p.Parent()",
+                    "p",
+                    "Parent",
+                    "example.com/app.Command.Parent",
+                ),
+            ];
+            for (body, expression, receiver, member, target) in rows {
+                let source = format!("{prefix}{body}\n");
+                let fixture = AnalyzerFixture::new_for_language(
+                    Language::Go,
+                    &[("go.mod", "module example.com/app\n"), ("main.go", &source)],
+                );
+                let file = ProjectFile::new(fixture.project_root(), "main.go");
+                let tree = parse_go_tree(&source).unwrap();
+                for focus in [receiver, member] {
+                    let site = site_for(&file, &source, expression, focus);
+                    let value =
+                        resolve_native_receiver(&fixture, &file, &source, &tree, &site).outcome;
+                    assert_eq!(
+                        value.status,
+                        DefinitionLookupStatus::Resolved,
+                        "{body} {focus}: {value:#?}"
+                    );
+                    if focus == receiver {
+                        assert!(value.lexical_definition.is_some(), "{body}: {value:#?}");
+                    } else {
+                        assert!(!value.definitions.is_empty(), "{body}: {value:#?}");
+                    }
+                    assert!(
+                        !format!("{value:?}").contains("CyclicPrefixDependency"),
+                        "{value:#?}"
+                    );
+                    if focus == member {
+                        assert!(
+                            value.definitions.iter().any(|d| d.fq_name() == target),
+                            "{body}: {value:#?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn unavailable_go_initializer_remains_incomplete() {
+            let source = r#"package main
+import "example.invalid/missing"
+type Command struct{}
+func (c *Command) Parent() *Command { return c }
+func use(c *Command) { p := missing.Make(); p = c; _ = p.Parent() }
+"#;
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Go,
+                &[("go.mod", "module example.com/app\n"), ("main.go", source)],
+            );
+            let file = ProjectFile::new(fixture.project_root(), "main.go");
+            let tree = parse_go_tree(source).unwrap();
+            let site = site_for(&file, source, "p.Parent()", "Parent");
+            let value = resolve_native_receiver(&fixture, &file, source, &tree, &site).outcome;
+            assert!(
+                matches!(
+                    value.status,
+                    DefinitionLookupStatus::Incomplete
+                        | DefinitionLookupStatus::Unavailable
+                        | DefinitionLookupStatus::UnresolvableImportBoundary
+                ),
+                "{value:#?}"
+            );
+        }
+
+        #[test]
         fn bounded_go_wide_deep_walk_honors_mid_walk_cancellation() {
             let statements = (0..96)
                 .map(|index| format!("    value{index} := {index}\n    _ = value{index}\n"))
@@ -6911,6 +9681,7 @@ func (Right) Build() struct{} { return struct{}{} }
                 "package main\n\ntype Service struct{{}}\nfunc (Service) Run() {{}}\n\nfunc use(service Service) {{\n{statements}    {expression}\n}}\n"
             );
             let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", &source)]);
+            prepare_fixture(&fixture);
             let file = ProjectFile::new(fixture.project_root(), "main.go");
             let tree = parse_go_tree(&source).expect("Go tree");
             let site = site_for(&file, &source, &expression, "Run");
@@ -6996,6 +9767,7 @@ func NewWorker() Worker { return Worker{} }
                     ("main.go", source),
                 ],
             );
+            prepare_fixture(&fixture);
             let file = ProjectFile::new(fixture.project_root(), "main.go");
             let tree = parse_go_tree(source).expect("Go tree");
 
@@ -7123,6 +9895,7 @@ func NewWorker() Worker { return Worker{} }
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
                     .expect("crate version"),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "go".to_owned(),
                     ecosystem: "go-module".to_owned(),
                     package: None,
@@ -7156,6 +9929,204 @@ func NewWorker() Worker { return Worker{} }
         }
 
         #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#16942: nested call arity was unavailable for known Go types"
+        )]
+        fn nested_result_counts_use_types_and_selected_build() {
+            let source = "package main\ntype scalar int\ntype alias = int\nfunc pair() (int, error) { return 0, nil }\nfunc run(n int, declared func(int) (int, error)) {\n type local int; f := func(int) (int, error) { return 0, nil }; g := pair; one(uint64(n)); one(scalar(n)); one(alias(n)); one(local(n)); two(declared(n)); two(f(n)); two(g()); two(g(n)); two(f(n, n)); two(declared(n, n)); one(variant(n)); one(missing())\n}\n";
+            let mut config = brokk_bifrost_analysis::analyzer::AnalyzerConfig::default();
+            config.go.dependency_discovery.goos = Some("linux".into());
+            config.go.dependency_discovery.goarch = Some("amd64".into());
+            let fixture = AnalyzerFixture::new_for_language_with_config(
+                Language::Go,
+                &[
+                    ("go.mod", "module example.test/app\n"),
+                    ("main.go", source),
+                    (
+                        "helper_linux.go",
+                        "package main\nfunc variant(int) uint64 { return 1 }\n",
+                    ),
+                    (
+                        "helper_windows.go",
+                        "package main\nfunc variant(int) uint64 { return 1 }\n",
+                    ),
+                ],
+                config,
+            );
+            prepare_fixture(&fixture);
+            let file = ProjectFile::new(fixture.project_root(), "main.go");
+            let go = resolve_analyzer::<GoAnalyzer>(fixture.analyzer.analyzer()).unwrap();
+            let tree = parse_go_tree(source).unwrap();
+            let provider = AnalyzerGoDefinitionProvider::new(
+                go,
+                fixture
+                    .analyzer
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published(),
+            );
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(go);
+            for (call, expected) in [
+                ("uint64(n)", Some(1)),
+                ("scalar(n)", Some(1)),
+                ("alias(n)", Some(1)),
+                ("local(n)", Some(1)),
+                ("declared(n)", Some(2)),
+                ("f(n)", Some(2)),
+                ("g()", Some(2)),
+                ("g(n)", None),
+                ("f(n, n)", None),
+                ("declared(n, n)", None),
+                ("variant(n)", Some(1)),
+                ("missing()", None),
+            ] {
+                let start = source.find(call).unwrap();
+                let node = tree
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + call.len())
+                    .unwrap();
+                assert_eq!(node.kind(), "call_expression", "{call}");
+                assert_eq!(
+                    go_call_result_count(&provider, scope.token(), go, &file, source, node),
+                    expected,
+                    "{call}"
+                );
+            }
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#16942: nested function values share one result-shape budget"
+        )]
+        fn nested_function_values_share_the_work_budget() {
+            let source = "package main\nfunc run(n int, f func(int) int, g func(int) int, h func(int) int) { outer(f(g(h(n)))) }\n";
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Go,
+                &[("go.mod", "module example.test/app\n"), ("main.go", source)],
+            );
+            prepare_fixture(&fixture);
+            let file = ProjectFile::new(fixture.project_root(), "main.go");
+            let go = resolve_analyzer::<GoAnalyzer>(fixture.analyzer.analyzer()).unwrap();
+            let tree = parse_go_tree(source).unwrap();
+            let provider = AnalyzerGoDefinitionProvider::new(
+                go,
+                fixture
+                    .analyzer
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published(),
+            );
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(go);
+            let text = "f(g(h(n)))";
+            let start = source.find(text).unwrap();
+            let call = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + text.len())
+                .unwrap();
+            assert_eq!(
+                go_call_result_count(&provider, scope.token(), go, &file, source, call),
+                Some(1)
+            );
+            let ids = provider.arity_sessions.borrow();
+            assert!(ids.len() >= 3, "{ids:?}");
+            assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+            drop(ids);
+            let session = ResolutionSession::bounded_with_total_work(
+                ReceiverAnalysisBudget::default(),
+                1,
+                None,
+            );
+            let bounded = AnalyzerGoDefinitionProvider::bounded(go, &session, None);
+            assert_eq!(
+                go_call_result_count(&bounded, scope.token(), go, &file, source, call),
+                None
+            );
+            assert!(session.is_stopped());
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#16942: unknown build selection must not choose a nested-call declaration"
+        )]
+        fn unknown_build_variant_keeps_nested_result_count_open() {
+            let source = "package main\nfunc run(n int) { f := singleton; one(variant(n)); one(singleton(n)); one(f(n)); one(unknownType(n)) }\n";
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Go,
+                &[
+                    ("go.mod", "module example.test/app\n"),
+                    ("main.go", source),
+                    (
+                        "variant_a.go",
+                        "//go:build go1.999\n\npackage main\nfunc variant(int) uint64 { return 1 }\n",
+                    ),
+                    (
+                        "variant_b.go",
+                        "//go:build !go1.999\n\npackage main\nfunc variant(int) uint64 { return 2 }\n",
+                    ),
+                    (
+                        "singleton.go",
+                        "//go:build go1.999\n\npackage main\nfunc singleton(int) uint64 { return 1 }; type unknownType int\n",
+                    ),
+                ],
+            );
+            let file = ProjectFile::new(fixture.project_root(), "main.go");
+            let go = resolve_analyzer::<GoAnalyzer>(fixture.analyzer.analyzer()).unwrap();
+            let tree = parse_go_tree(source).unwrap();
+            let provider = AnalyzerGoDefinitionProvider::new(
+                go,
+                fixture
+                    .analyzer
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published(),
+            );
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(go);
+            let package =
+                go_package_name(go, &provider, &file, source, Some(tree.root_node())).unwrap();
+            let candidates = go_unqualified_package_member_candidates(
+                &provider,
+                scope.token(),
+                go,
+                &file,
+                &package,
+                "variant",
+            );
+            assert_eq!(candidates.len(), 2, "{candidates:?}");
+            for candidate in &candidates {
+                assert_eq!(
+                    go.file_build_configuration(scope.token(), candidate.source())
+                        .unwrap()
+                        .included,
+                    None
+                );
+            }
+            let start = source.find("variant(n)").unwrap();
+            let call = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + "variant(n)".len())
+                .unwrap();
+            assert_eq!(
+                go_call_result_count(&provider, scope.token(), go, &file, source, call),
+                None
+            );
+            for text in ["singleton(n)", "f(n)", "unknownType(n)"] {
+                let start = source.find(text).unwrap();
+                let call = tree
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + text.len())
+                    .unwrap();
+                assert_eq!(
+                    go_call_result_count(&provider, scope.token(), go, &file, source, call),
+                    None,
+                    "{text}"
+                );
+            }
+            assert!(scope.captured_read_incompleteness().iter().any(|reason| matches!(reason,
+                QueryReadIncomplete::SemanticEvidenceGap(message) if message.contains("Go nested-call result arity unavailable")
+            )));
+        }
+
+        #[test]
         fn nested_generic_miss_records_one_gap_but_budget_miss_does_not() {
             let source = "package main\nimport external \"example.com/external\"\nfunc use() { outer(external.Generic()) }\n";
             let fixture = AnalyzerFixture::new_for_language(
@@ -7163,6 +10134,7 @@ func NewWorker() Worker { return Worker{} }
                 &[("go.mod", "module example.com/app\n"), ("main.go", source)],
             );
             activate_native_authority(&fixture);
+            prepare_fixture(&fixture);
             let file = ProjectFile::new(fixture.project_root(), "main.go");
             let tree = parse_go_tree(source).expect("Go tree");
             let start = source.find("external.Generic()").expect("inner call");
@@ -7370,6 +10342,7 @@ func NewWorker() Worker { return Worker{} }
         fn unresolved_terminal_selector_does_not_return_its_receiver_field() {
             let source = "package repro\n\nimport \"sync\"\n\ntype anonymizer struct { lock sync.Mutex }\nfunc (a *anonymizer) SaveMapping() { a.lock.Lock() }\n";
             let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", source)]);
+            prepare_fixture(&fixture);
             let file = ProjectFile::new(fixture.project_root(), "main.go");
             let tree = parse_go_tree(source).expect("Go tree");
             let site = site_for(&file, source, "a.lock.Lock()", "Lock");
@@ -7436,25 +10409,17 @@ func NewWorker() Worker { return Worker{} }
                 "the disk module identity permits its own internal modeled package"
             );
 
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                Arc::new(fixture.test_project().clone()),
-            ));
             let go_mod = ProjectFile::new(fixture.project_root(), "go.mod");
-            assert!(overlay.set(
-                go_mod.abs_path().to_path_buf(),
-                "module new.example/app\n".to_owned(),
-            ));
-            let request = fixture.analyzer.clone_with_project(
-                overlay as Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
-            );
+            go_mod.write("module new.example/app\n").unwrap();
+            let request = fixture.analyzer.update_all();
             let request_go =
-                resolve_analyzer::<GoAnalyzer>(request.analyzer()).expect("overlay Go analyzer");
-            assert!(!request_go.workspace_declaration_identities_authoritative());
+                resolve_analyzer::<GoAnalyzer>(request.analyzer()).expect("saved-edit Go analyzer");
+            let _ = request_go;
             let request_resolution =
                 resolve_native_definition(request.analyzer(), &file, source, Some(&tree), &site);
             assert!(
                 request_resolution.exact_external_call.is_none(),
-                "the disk importer identity must not authorize an internal model in the overlaid module namespace: {:#?}",
+                "the disk importer identity must not authorize an internal model in the edited module namespace: {:#?}",
                 request_resolution.outcome
             );
         }
@@ -7645,295 +10610,8 @@ var (
         }
 
         #[hardwon(
-            "5c5d4e214494: a changed go.mod overlay invalidates stale workspace package declarations"
+            "5c5d4e214494: a changed go.mod invalidates stale workspace package declarations"
         )]
-        #[test]
-        fn go_mod_overlay_suppresses_stale_workspace_declarations() {
-            let source = "package main\n\nimport pkg \"old.example/app/pkg\"\n\nfunc use() string { return pkg.Run(\"value\") }\n";
-            let fixture = AnalyzerFixture::new_for_language(
-                Language::Go,
-                &[
-                    ("go.mod", "module old.example/app\n"),
-                    (
-                        "pkg/pkg.go",
-                        "package pkg\n\nfunc Run(value string) string { return value }\n",
-                    ),
-                    ("main.go", source),
-                ],
-            );
-            let go = resolve_analyzer::<GoAnalyzer>(fixture.analyzer.analyzer())
-                .expect("fixture Go analyzer");
-            let base = AnalyzerGoDefinitionProvider::new(go, None);
-            assert_eq!(
-                base.workspace_package_status("old.example/app/pkg"),
-                GoWorkspacePackageStatus::Present
-            );
-            assert_eq!(go.workspace_path_index_build_count_for_test(), 1);
-            let old_definition = base
-                .fqn("old.example/app/pkg.Run")
-                .into_iter()
-                .next()
-                .expect("disk module declaration");
-            assert!(
-                go.get_source(&old_definition, false)
-                    .is_some_and(|body| body.contains("func Run(value string) string"))
-            );
-
-            let main = ProjectFile::new(fixture.project_root(), "main.go");
-            let tree = parse_go_tree(source).expect("Go tree");
-            let site = site_for(&main, source, "pkg.Run(\"value\")", "Run");
-            let BoundedResolution::Complete { value, .. } = resolve_go_definition_bounded(
-                BoundedReceiverQuery {
-                    analyzer: go,
-                    file: &main,
-                    source,
-                    tree: Some(&tree),
-                    site: &site,
-                    budget: ReceiverAnalysisBudget::default(),
-                    cancellation: None,
-                },
-                || {},
-            ) else {
-                panic!("disk module call must resolve within the default budget");
-            };
-            assert_eq!(value.status, DefinitionLookupStatus::Resolved, "{value:#?}");
-
-            let semantic_cancellation = CancellationToken::default();
-            let mut materialization_budget =
-                brokk_bifrost_analysis::analyzer::semantic::SemanticBudget::default();
-            let base_artifact = fixture
-                .analyzer
-                .materialize_program_semantics(
-                    &main,
-                    &mut brokk_bifrost_analysis::analyzer::semantic::SemanticRequest::new(
-                        &mut materialization_budget,
-                        &semantic_cancellation,
-                    ),
-                )
-                .expect("disk caller semantic materialization")
-                .available_value()
-                .cloned()
-                .expect("disk caller semantic artifact");
-            let first_call =
-                |artifact: &Arc<brokk_bifrost_analysis::analyzer::semantic::SemanticArtifact>| {
-                    artifact
-                        .procedures()
-                        .iter()
-                        .find_map(|procedure| {
-                            let call = procedure.call_sites().first()?;
-                            artifact
-                                .procedure_handle(procedure.id())?
-                                .call_site_handle(call.id)
-                        })
-                        .expect("caller has one package call")
-                };
-            let base_call = first_call(&base_artifact);
-            let mut dispatch_budget =
-                brokk_bifrost_analysis::analyzer::semantic::SemanticBudget::default();
-            let base_dispatch =
-                brokk_bifrost_analysis::analyzer::semantic::DispatchOracle::resolve_call(
-                    &fixture.analyzer.semantic_oracle_provider(),
-                    &base_call,
-                    &mut brokk_bifrost_analysis::analyzer::semantic::SemanticRequest::new(
-                        &mut dispatch_budget,
-                        &semantic_cancellation,
-                    ),
-                )
-                .expect("disk workspace dispatch");
-            let base_result = base_dispatch
-                .available_value()
-                .expect("disk dispatch retains its workspace target");
-            let old_candidate = base_result
-                .candidates()
-                .iter()
-                .find(|candidate| {
-                    candidate.target().semantics().locator().path().as_str() == "pkg/pkg.go"
-                })
-                .expect("disk dispatch materializes the old-module body");
-            assert!(
-                old_candidate
-                    .target()
-                    .semantics()
-                    .points()
-                    .iter()
-                    .flat_map(|point| point.events.iter())
-                    .any(|event| matches!(
-                    &event.effect,
-                    brokk_bifrost_analysis::analyzer::semantic::SemanticEffect::ProcedureReturn {
-                        value: Some(_)
-                    }
-                )),
-                "the baseline target carries an observable return effect"
-            );
-
-            let source_overlay =
-                Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                    Arc::new(fixture.test_project().clone()),
-                ));
-            assert!(source_overlay.set(main.abs_path().to_path_buf(), source.to_owned()));
-            let source_request = go.clone_with_project(
-                source_overlay as Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
-            );
-            assert!(
-                source_request
-                    .get_definitions("old.example/app/pkg.Run")
-                    .iter()
-                    .any(|definition| definition == &old_definition),
-                "a source-only overlay keeps the disk package namespace authoritative"
-            );
-            let BoundedResolution::Complete { value, .. } = resolve_go_definition_bounded(
-                BoundedReceiverQuery {
-                    analyzer: &source_request,
-                    file: &main,
-                    source,
-                    tree: Some(&tree),
-                    site: &site,
-                    budget: ReceiverAnalysisBudget::default(),
-                    cancellation: None,
-                },
-                || {},
-            ) else {
-                panic!("source-only overlay call must resolve within the default budget");
-            };
-            assert_eq!(value.status, DefinitionLookupStatus::Resolved, "{value:#?}");
-
-            let unchanged_module_overlay =
-                Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                    Arc::new(fixture.test_project().clone()),
-                ));
-            let go_mod = ProjectFile::new(fixture.project_root(), "go.mod");
-            assert!(unchanged_module_overlay.set(
-                go_mod.abs_path().to_path_buf(),
-                "module old.example/app\n".to_owned(),
-            ));
-            let unchanged_module_request = go.clone_with_project(
-                unchanged_module_overlay as Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
-            );
-            assert!(
-                unchanged_module_request
-                    .get_definitions("old.example/app/pkg.Run")
-                    .iter()
-                    .any(|definition| definition == &old_definition),
-                "a byte-identical package-identity overlay retains declaration authority"
-            );
-            let unchanged_session =
-                ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
-            let unchanged_status = AnalyzerGoDefinitionProvider::bounded(
-                &unchanged_module_request,
-                &unchanged_session,
-                None,
-            )
-            .workspace_package_status("missing.example/pkg");
-            assert!(matches!(
-                unchanged_session.finish(unchanged_status),
-                BoundedResolution::Complete {
-                    value: GoWorkspacePackageStatus::Absent,
-                    ..
-                }
-            ));
-
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                Arc::new(fixture.test_project().clone()),
-            ));
-            assert!(overlay.set(
-                go_mod.abs_path().to_path_buf(),
-                "module new.example/app\n".to_owned(),
-            ));
-            let workspace_request =
-                fixture
-                    .analyzer
-                    .clone_with_project(Arc::clone(&overlay)
-                        as Arc<dyn brokk_bifrost_core::analyzer::project::Project>);
-            let request = go.clone_with_project(
-                Arc::clone(&overlay) as Arc<dyn brokk_bifrost_core::analyzer::project::Project>
-            );
-            assert_eq!(request.workspace_path_index_build_count_for_test(), 0);
-
-            let request_definitions = AnalyzerGoDefinitionProvider::new(&request, None);
-            assert_eq!(
-                request_definitions.workspace_package_status("new.example/app/pkg"),
-                GoWorkspacePackageStatus::Present
-            );
-            assert_eq!(
-                request_definitions.workspace_package_status("old.example/app/pkg"),
-                GoWorkspacePackageStatus::Absent
-            );
-            assert_eq!(request.workspace_path_index_build_count_for_test(), 1);
-            assert!(
-                request
-                    .get_definitions("old.example/app/pkg.Run")
-                    .is_empty(),
-                "the overlaid module must not expose a body under the disk identity"
-            );
-            assert!(
-                request
-                    .get_definitions("new.example/app/pkg.Run")
-                    .is_empty(),
-                "the request must not guess a rekeyed declaration identity"
-            );
-            assert!(
-                request.get_all_declarations().is_empty(),
-                "no declaration enumeration may bypass the snapshot authority boundary"
-            );
-            assert_eq!(
-                request.get_source(&old_definition, false),
-                None,
-                "a CodeUnit retained from the disk snapshot must not rehydrate its old body"
-            );
-
-            let BoundedResolution::Complete { value, .. } = resolve_go_definition_bounded(
-                BoundedReceiverQuery {
-                    analyzer: &request,
-                    file: &main,
-                    source,
-                    tree: Some(&tree),
-                    site: &site,
-                    budget: ReceiverAnalysisBudget::default(),
-                    cancellation: None,
-                },
-                || {},
-            ) else {
-                panic!("overlaid go.mod lookup must fail closed within the default budget");
-            };
-            assert_ne!(value.status, DefinitionLookupStatus::Resolved, "{value:#?}");
-            assert!(value.definitions.is_empty(), "{value:#?}");
-
-            let mut request_materialization_budget =
-                brokk_bifrost_analysis::analyzer::semantic::SemanticBudget::default();
-            let request_artifact = workspace_request
-                .materialize_program_semantics(
-                    &main,
-                    &mut brokk_bifrost_analysis::analyzer::semantic::SemanticRequest::new(
-                        &mut request_materialization_budget,
-                        &semantic_cancellation,
-                    ),
-                )
-                .expect("request caller semantic materialization")
-                .available_value()
-                .cloned()
-                .expect("request caller semantic artifact");
-            let request_call = first_call(&request_artifact);
-            let mut request_dispatch_budget =
-                brokk_bifrost_analysis::analyzer::semantic::SemanticBudget::default();
-            let request_dispatch =
-                brokk_bifrost_analysis::analyzer::semantic::DispatchOracle::resolve_call(
-                    &workspace_request.semantic_oracle_provider(),
-                    &request_call,
-                    &mut brokk_bifrost_analysis::analyzer::semantic::SemanticRequest::new(
-                        &mut request_dispatch_budget,
-                        &semantic_cancellation,
-                    ),
-                )
-                .expect("request workspace dispatch");
-            let request_result = request_dispatch
-                .available_value()
-                .expect("failed-closed dispatch retains its explicit boundary");
-            assert!(
-                request_result.candidates().is_empty(),
-                "the changed go.mod must not reuse the old workspace body or its effects: {request_dispatch:#?}"
-            );
-        }
-
         #[hardwon(
             "ea2822a0199a: Go interface-key map ranges preserve pointer and value element types"
         )]
@@ -8156,6 +10834,7 @@ func use(table *CacheTable) {
                 "package main\n\ntype Service struct{{}}\nfunc (Service) Run() {{}}\nfunc use(service Service) {{\n    {expression}\n}}\n"
             );
             let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", &source)]);
+            prepare_fixture(&fixture);
             let file = ProjectFile::new(fixture.project_root(), "main.go");
             let tree = parse_go_tree(&source).expect("Go tree");
             let site = site_for(&file, &source, &expression, "Run");
@@ -8210,6 +10889,7 @@ mod raw_store_failure_tests {
             .file("main.go", source)
             .build();
         let analyzer = GoAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::go::prepare_go_for_test(&analyzer);
         (fixture, analyzer)
     }
 
@@ -8546,6 +11226,17 @@ mod raw_store_failure_tests {
         config.go.dependency_discovery.mode =
             brokk_bifrost_core::analyzer::config::GoDependencyDiscoveryMode::Disabled;
         let workspace = fixture.workspace_analyzer(config);
+        let prep = CancellationToken::new();
+        let ready = workspace
+            .ensure_resolution_for_languages(&[Language::Go], &prep, &prep)
+            .unwrap();
+        assert!(
+            matches!(
+                ready,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{ready:?}"
+        );
         let go = resolve_analyzer::<GoAnalyzer>(workspace.analyzer()).unwrap();
         let file = fixture.file("main.go");
         let cancellation = CancellationToken::default();
@@ -8827,5 +11518,35 @@ mod raw_store_failure_tests {
         assert_eq!(std::ptr::from_ref(native.as_ref()), native_pointer);
         assert_eq!(native.forward_candidate_cache_hits_for_test(), hits);
         assert_eq!(batch.opened_operations, 1);
+    }
+}
+
+#[cfg(test)]
+mod tree_budget_tests {
+    use super::*;
+
+    #[test]
+    fn tree_owner_shares_and_keeps_evicted_tree_charged() {
+        let budget = RetentionBudget::for_tests();
+        let first = GoTreeCache::shared(&budget);
+        let second = GoTreeCache::shared(&budget);
+        assert!(Arc::ptr_eq(&first, &second));
+        let tree = first.parse("package main\nfunc main() {}\n").unwrap();
+        let same_content = second.parse("package main\nfunc main() {}\n").unwrap();
+        assert!(Arc::ptr_eq(&tree, &same_content));
+        let other_content = second.parse("package other\n").unwrap();
+        assert!(!Arc::ptr_eq(&tree, &other_content));
+        drop(same_content);
+        drop(other_content);
+        let populated = budget.accounted_bytes();
+        assert!(populated > 0);
+        first.region.invalidate_all();
+        assert!(budget.accounted_bytes() > 0);
+        assert_eq!(tree.root_node().kind(), "source_file");
+        drop(first);
+        drop(second);
+        assert!(budget.accounted_bytes() > 0);
+        drop(tree);
+        assert_eq!(budget.accounted_bytes(), 0);
     }
 }

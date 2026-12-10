@@ -241,25 +241,46 @@ fn code_unit_declaration_name_range_scoped<'tree>(
 ) -> Option<Range> {
     let identifier = declaration_source_identifier(code_unit);
     let support = crate::analyzer::languages::language_knowledge(language_for_target(code_unit));
-    let name_node = match node_for_exact_range(scope, &declaration_range) {
-        Some(declaration_node) => {
-            declaration_name_node(declaration_node, identifier, content, support)
-        }
-        // A declaration a region reparse recovered has no node of its own in
-        // this tree, and the node containing it can spell the same name
-        // outside it: a C++ class-scope macro invocation that swallowed the
-        // constructor after it spells the class name as its argument first
-        // (#3298). A declaration's name lies inside its own range.
-        None => node_for_smallest_containing_range(scope, &declaration_range)
-            .and_then(|declaration_node| {
-                declaration_name_node(declaration_node, identifier, content, support)
+    // A known declaration name at the exact byte range that does not match
+    // must not be recovered by looking for a coincidental use in its body.
+    // The byte range itself can be stale (a line-ending change can make it
+    // land exactly on another declaration), so only the line-based recovery
+    // below may still answer.
+    let exact_node = node_for_exact_range(scope, &declaration_range);
+    let exact_name_mismatch = exact_node.is_some_and(|node| {
+        support
+            .and_then(|knowledge| knowledge.declaration_name_node(node))
+            .or_else(|| node.child_by_field_name("name"))
+            .is_some_and(|name| {
+                name.is_named()
+                    && name.kind().contains("identifier")
+                    && name.named_child_count() == 0
+                    && !node_names_identifier(name, identifier, content, support)
             })
-            .filter(|name_node| {
-                name_node.start_byte() >= declaration_range.start_byte
-                    && name_node.end_byte() <= declaration_range.end_byte
-            }),
-    }
-    .or_else(|| {
+    });
+    let byte_match = if exact_name_mismatch {
+        None
+    } else {
+        match exact_node {
+            Some(declaration_node) => {
+                declaration_name_node(declaration_node, identifier, content, support)
+            }
+            // A declaration a region reparse recovered has no node of its own in
+            // this tree, and the node containing it can spell the same name
+            // outside it: a C++ class-scope macro invocation that swallowed the
+            // constructor after it spells the class name as its argument first
+            // (#3298). A declaration's name lies inside its own range.
+            None => node_for_smallest_containing_range(scope, &declaration_range)
+                .and_then(|declaration_node| {
+                    declaration_name_node(declaration_node, identifier, content, support)
+                })
+                .filter(|name_node| {
+                    name_node.start_byte() >= declaration_range.start_byte
+                        && name_node.end_byte() <= declaration_range.end_byte
+                }),
+        }
+    };
+    let name_node = byte_match.or_else(|| {
         // Persisted ranges can have byte offsets from a different line
         // ending representation than the current source. Line spans are
         // stable across LF and CRLF, so use the current AST to recover the
@@ -518,7 +539,9 @@ fn node_names_identifier(
     {
         return true;
     }
-    node.utf8_text(content.as_bytes()).ok() == Some(identifier)
+    node.utf8_text(content.as_bytes()).ok().is_some_and(|text| {
+        support.map_or(text, |knowledge| knowledge.canonical_identifier(text)) == identifier
+    })
 }
 
 /// The first node spelled `identifier` in document order.
@@ -1038,6 +1061,50 @@ mod tests {
             longer, work,
             "line recovery work grew with lines no request names"
         );
+    }
+
+    #[test]
+    #[hardwon(
+        "#18720: a stale exact byte range that lands on another declaration must still use line-based recovery"
+    )]
+    fn declaration_name_recovers_when_stale_lf_range_lands_on_another_declaration() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().canonicalize().expect("canonical root");
+        let file = ProjectFile::new(&root, "A.java");
+        let lf_source = format!("{}class Bar {{}}\nclass Foo {{}}\n", "\n".repeat(13));
+        let source = lf_source.replace('\n', "\r\n");
+        let tree = parse_tree_for_language(&file, Language::Java, &source).expect("java tree");
+        let root_node = tree.root_node();
+        let mut cursor = root_node.walk();
+        let declarations = root_node
+            .named_children(&mut cursor)
+            .filter(|node| node.kind() == "class_declaration")
+            .collect::<Vec<_>>();
+        assert_eq!(declarations.len(), 2);
+        let bar_range = node_byte_range(declarations[0]);
+        let foo_start = lf_source.find("class Foo").expect("Foo declaration");
+        let persisted_foo_range = Range {
+            start_byte: foo_start,
+            end_byte: foo_start + "class Foo {}".len(),
+            start_line: 14,
+            end_line: 14,
+        };
+
+        assert_eq!(persisted_foo_range.start_byte, bar_range.start_byte);
+        assert_eq!(persisted_foo_range.end_byte, bar_range.end_byte);
+
+        let unit = CodeUnit::new(file, crate::analyzer::CodeUnitType::Class, "", "Foo");
+        let name = code_unit_declaration_name_range_for_range(
+            &source,
+            root_node,
+            &unit,
+            persisted_foo_range,
+        )
+        .expect("Foo declaration name from line range");
+        let expected_start = source.find("class Foo").expect("Foo declaration") + "class ".len();
+
+        assert_eq!(name.start_byte, expected_start);
+        assert_eq!(&source[name.start_byte..name.end_byte], "Foo");
     }
 
     #[test]

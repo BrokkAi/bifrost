@@ -2,6 +2,19 @@ use super::super::lexical_environment::EnvironmentFileResult;
 use super::results::CodeQueryBindingInitializerCall;
 use super::*;
 use crate::analyzer::structural::OccurrenceFileResult;
+use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BINDING_USES_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct BindingUsesIndex {
+    occurrences: Arc<OccurrenceFileResult>,
+    environment: Arc<EnvironmentFileResult>,
+    rows: HashMap<String, Vec<usize>>,
+    scopes: Vec<u32>,
+}
 
 fn traced_occurrences_for_row(
     analyzer: &dyn IAnalyzer,
@@ -92,6 +105,7 @@ fn undecided_owner_relation(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -101,12 +115,21 @@ fn undecided_owner_relation(
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language: crate::analyzer::common::language_for_file(&row.site.file).config_label(),
-        message: format!(
-            "owner relation unknown at {}:{}@{}; requested relations {:?} cannot be decided",
-            rel_path_string(&row.site.file),
-            row.site.range.start_line,
-            row.site.range.start_byte,
-            filter.relations
+        message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+            format_args!(
+                "owner relation unknown at {}:{}@{}; requested relations {:?} cannot be decided",
+                rel_path_string(&row.site.file),
+                row.site.range.start_line,
+                row.site.range.start_byte,
+                filter.relations
+            ),
+            format_args!(
+                "owner relation unknown at {}:{}@{}; requested relations cannot be decided",
+                rel_path_string(&row.site.file),
+                row.site.range.start_line,
+                row.site.range.start_byte
+            ),
+            filter.relations.iter(),
         ),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
@@ -134,6 +157,16 @@ pub(super) struct OccurrenceSubtree {
 }
 
 impl OccurrenceSubtree {
+    pub(super) fn contains_ambiguity(&self, identity: ContentIdentity, nodes: &[u32]) -> bool {
+        assert_eq!(
+            self.content_identity, identity,
+            "subtree and ambiguity must share an arena"
+        );
+        nodes
+            .get(nodes.partition_point(|&node| node < self.root))
+            .is_some_and(|&node| node < self.subtree_end)
+    }
+
     fn contains(&self, row: &OccurrenceRow) -> bool {
         assert_eq!(
             row.content_identity, self.content_identity,
@@ -158,7 +191,7 @@ pub(super) fn occurrence_expansions_for_file(
         *row_exhausted = true;
         return Vec::new();
     };
-    cache.report_local_completeness(file, &result, filter, diagnostics);
+    cache.report_subtree_completeness(file, &result, filter, containing, diagnostics);
     occurrences::select_rows(&result, filter)
         .filter(|row| containing.is_none_or(|containing| containing.contains(row)))
         .map(|row| {
@@ -236,6 +269,7 @@ pub(super) fn occurrences_of_declaration(
         max_hits,
         cancellation,
         cache_profile,
+        None,
     );
 
     let mut files = BTreeSet::new();
@@ -269,6 +303,23 @@ pub(super) fn occurrences_of_declaration(
             break;
         }
         for row in &selected_rows {
+            if row.target.is_undecided() {
+                // Candidates are withheld for undecided outcomes, so no
+                // candidate-file reference can be ruled out of this join.
+                diagnostics.push(incomplete_diagnostic(
+                    CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                    pipeline::occurrence_target_execution_cause(row)
+                        .map_or(Incompleteness::Content, Incompleteness::Operational),
+                    "workspace",
+                    brokk_bifrost_core::bounded_prose!(
+                        "occurrences-of target resolution is {} at {}:{}",
+                        occurrences::target_status_label(&row.target),
+                        crate::path_utils::workspace_relative_slash_path(row.file.rel_path()),
+                        row.range.start_byte,
+                    ),
+                    Vec::new(),
+                ));
+            }
             let selected = match &row.target {
                 OccurrenceTarget::Resolved(units) => units.contains(&declaration.unit),
                 OccurrenceTarget::None => {
@@ -277,7 +328,9 @@ pub(super) fn occurrences_of_declaration(
                         && row.range.start_byte >= declaration.range.start_byte
                         && row.range.end_byte <= declaration.range.end_byte
                 }
-                OccurrenceTarget::Lexical(_) | OccurrenceTarget::Unresolved(_) => false,
+                OccurrenceTarget::Lexical(_)
+                | OccurrenceTarget::ModeledExternal(_)
+                | OccurrenceTarget::Unresolved(_) => false,
                 // Same reasoning as the occurrence-target step: this relation
                 // is a question about resolution, so a plan reaching it must
                 // have asked for it.
@@ -490,6 +543,7 @@ pub(super) fn binding_identity_for_range(
             origin_paths: DiagnosticOriginPaths::single_file(file),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: Incompleteness::Content,
@@ -499,7 +553,7 @@ pub(super) fn binding_identity_for_range(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: crate::analyzer::common::language_for_file(file).config_label(),
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "{} lexical path binding has an assignment write in its file; same-path identity is incomplete",
                 super::rel_path_string(file)
             ),
@@ -554,7 +608,7 @@ pub(super) fn binding_occurrence_expansions(
 /// Reference occurrences whose exact lexical binding is `value`.
 ///
 /// The relation is a query-local join over classified occurrences and
-/// `binding-of`; it retains no workspace-sized reverse index. Member names and
+/// `binding-of`, indexed per occurrence and environment product. Member names and
 /// import targets are excluded because their spelling does not name a lexical
 /// value binding.
 #[allow(clippy::too_many_arguments)]
@@ -697,7 +751,10 @@ pub(super) fn binding_uses_expansions(
     // for other languages until their own binding-access proof is reviewed.
     let contains_unresolved_reference = unresolved_candidates.iter().any(|occurrence| {
         rust_binding_name.is_none_or(|name| occurrence.effective_spelling() == name)
-            && matches!(&occurrence.target, OccurrenceTarget::Unresolved(_))
+            && matches!(
+                &occurrence.target,
+                OccurrenceTarget::Unresolved(_) | OccurrenceTarget::ModeledExternal(_)
+            )
     });
     // A semantic target does not prove this lexical access belongs to a
     // different binder. If the lexical join itself cannot place a same-name
@@ -752,7 +809,7 @@ pub(super) fn binding_uses_expansions(
         || unjoined_rust_reference
         || opaque_rust_macro
     {
-        let message = format!(
+        let message = brokk_bifrost_core::bounded_prose!(
             "{} lexical scope {} has unresolved or dynamic references; binding uses are incomplete",
             super::rel_path_string(value.file()),
             binding_scope.index
@@ -761,11 +818,20 @@ pub(super) fn binding_uses_expansions(
             diagnostic.code == CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete
                 && diagnostic.message == message
         }) {
+            // Outside Rust, lexical uses withheld here belong to the same
+            // file as the binding. Rust macros can have a different owner.
+            let _proof = (language != Language::Rust).then(|| {
+                GapCapture::local_diagnostic_proof(
+                    CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete,
+                    WorkspaceRelativePath::try_from_path(value.file().rel_path()).ok(),
+                )
+            });
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                 origin_paths: DiagnosticOriginPaths::single_file(value.file()),
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: Incompleteness::Content,
@@ -788,29 +854,78 @@ pub(super) fn binding_uses_expansions(
             }));
         }
     }
-    let binding_id = value.id();
-    // This step already reported the binding environment's completeness.
-    // Match references against those same facts without reporting it again.
-    result
-        .rows
-        .iter()
-        .filter(|occurrence| {
-            expand_lexical_binding(
+    let variant = usize::from(filter.roles.contains(&OccurrenceRole::PatternPosition));
+    let attribution = memo_attribution(analyzer);
+    let cached = environment_cache
+        .binding_uses_indexes
+        .read_mut(&attribution, |indexes| {
+            indexes
+                .get(value.file())
+                .and_then(|variants| variants[variant].as_ref())
+                .filter(|index| {
+                    Arc::ptr_eq(&index.occurrences, &result)
+                        && Arc::ptr_eq(&index.environment, &value.result)
+                })
+                .cloned()
+        });
+    let index = if let Some(index) = cached {
+        for &scope in &index.scopes {
+            environment_cache.record_joined_scope(analyzer, value.file(), scope);
+        }
+        index
+    } else {
+        let mut rows: HashMap<String, Vec<usize>> = HashMap::default();
+        let mut scopes = HashSet::default();
+        for (ordinal, occurrence) in result.rows.iter().enumerate() {
+            #[cfg(test)]
+            BINDING_USES_EXPANSIONS.with(|count| count.set(count.get() + 1));
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                *row_exhausted = true;
+                return Vec::new();
+            }
+            for expansion in expand_lexical_binding(
                 analyzer,
                 environment_cache,
                 occurrence,
                 &value.result,
                 false,
-            )
-            .into_iter()
-            .any(|expansion| match expansion.value {
-                PipelineValue::Binding(binding) => binding.id() == binding_id,
-                _ => false,
-            })
-        })
-        .map(|row| {
+            ) {
+                if let PipelineValue::Binding(binding) = expansion.value {
+                    scopes.insert(binding.row().declaring_scope);
+                    rows.entry(binding.id()).or_default().push(ordinal);
+                }
+            }
+        }
+        let index = Arc::new(BindingUsesIndex {
+            occurrences: Arc::clone(&result),
+            environment: Arc::clone(&value.result),
+            rows,
+            scopes: scopes.into_iter().collect(),
+        });
+        environment_cache
+            .binding_uses_indexes
+            .read_mut(&attribution, |indexes| {
+                let mut variants = indexes.get(value.file()).cloned().unwrap_or_default();
+                if variants
+                    .iter()
+                    .flatten()
+                    .any(|old| !Arc::ptr_eq(&old.environment, &value.result))
+                {
+                    variants = Default::default();
+                }
+                variants[variant] = Some(Arc::clone(&index));
+                indexes.insert(value.file().clone(), variants);
+            });
+        index
+    };
+    index
+        .rows
+        .get(&value.id())
+        .into_iter()
+        .flatten()
+        .map(|&ordinal| {
             pipeline_expansion(PipelineValue::Occurrence(OccurrenceValue {
-                row: Arc::new(row.clone()),
+                row: Arc::new(result.rows[ordinal].clone()),
             }))
         })
         .collect()
@@ -856,6 +971,7 @@ pub(super) fn candidate_expansions(
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     row_exhausted: &mut bool,
+    mut producer_unknown: Option<&mut bool>,
 ) -> Vec<PipelineExpansion> {
     let Some(traced) = traced_occurrences_for_row(
         analyzer,
@@ -867,19 +983,50 @@ pub(super) fn candidate_expansions(
         return Vec::new();
     };
     let Some(traced_row) = traced_occurrence_row(&traced, row) else {
+        if let Some(unknown) = producer_unknown.as_deref_mut()
+            && row.class == OccurrenceClass::Reference
+        {
+            *unknown = true;
+        }
         return Vec::new();
     };
     let Some(trace) = &traced_row.candidates else {
+        if let Some(unknown) = producer_unknown.as_deref_mut()
+            && row.class == OccurrenceClass::Reference
+        {
+            *unknown = true;
+        }
         return Vec::new();
     };
-    environment_cache.report_trace_completeness(&row.file, trace, filter, diagnostics);
+    if report_trace_read_gap(trace, diagnostics)
+        && let Some(unknown) = producer_unknown.as_deref_mut()
+    {
+        *unknown = true;
+    }
+    if let Some(unknown) = producer_unknown.as_deref_mut()
+        && !trace.completeness.covers_rejections()
+    {
+        *unknown = true;
+    }
+    if trace.read_incompleteness.is_none() {
+        environment_cache.report_trace_completeness(&row.file, trace, filter, diagnostics);
+    }
     let occurrence = Arc::new(traced_row.clone());
     trace
         .candidates
         .iter()
         .enumerate()
         .filter(|(_, candidate)| {
-            filter.matches(candidate.tier, candidate.outcome, candidate.boundary)
+            let keep = filter.matches(candidate.tier, candidate.outcome, candidate.boundary);
+            if let Some(unknown) = producer_unknown.as_deref_mut()
+                && !keep
+                && matches!(candidate.boundary,
+                crate::analyzer::structural::resolution::BoundaryStatus::ExternalDeclaredUnindexed
+                | crate::analyzer::structural::resolution::BoundaryStatus::ExternalUnknown)
+            {
+                *unknown = true;
+            }
+            keep
         })
         .map(|(ordinal, candidate)| {
             pipeline_expansion(PipelineValue::ResolutionCandidate(Box::new(
@@ -892,6 +1039,26 @@ pub(super) fn candidate_expansions(
             )))
         })
         .collect()
+}
+
+pub(super) fn report_trace_read_gap(
+    trace: &crate::analyzer::usages::get_definition::ResolutionTraceResult,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) -> bool {
+    let Some(gap) = &trace.read_incompleteness else {
+        return false;
+    };
+    diagnostics.push(incomplete_diagnostic(
+        CodeQueryDiagnosticCode::ResolutionTraceIncomplete,
+        gap.execution_cause()
+            .map_or(Incompleteness::Content, Incompleteness::Operational),
+        "workspace",
+        brokk_bifrost_core::bounded_prose!(
+            "resolution candidates are incomplete because a required read failed: {gap:?}"
+        ),
+        Vec::new(),
+    ));
+    true
 }
 
 /// The exact hierarchy hops each traced member candidate of one reference
@@ -910,6 +1077,7 @@ pub(super) fn candidate_hierarchy_expansions(
     row: &OccurrenceRow,
     cancellation: Option<&CancellationToken>,
     row_exhausted: &mut bool,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
     let Some(traced) = traced_occurrences_for_row(
         analyzer,
@@ -926,6 +1094,7 @@ pub(super) fn candidate_hierarchy_expansions(
     let Some(trace) = &traced_row.candidates else {
         return Vec::new();
     };
+    report_trace_read_gap(trace, diagnostics);
     let occurrence = Arc::new(traced_row.clone());
     trace
         .candidates
@@ -964,6 +1133,7 @@ pub(super) fn member_selection_expansions(
     row: &OccurrenceRow,
     cancellation: Option<&CancellationToken>,
     row_exhausted: &mut bool,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
     let Some(traced) = environment_cache.traced_occurrences_for(analyzer, &row.file, cancellation)
     else {
@@ -977,15 +1147,18 @@ pub(super) fn member_selection_expansions(
     let occurrence = Arc::new(traced_row.cloned().unwrap_or_else(|| row.clone()));
     let (selected, candidates, completeness) =
         match traced_row.and_then(|row| row.candidates.as_ref()) {
-            Some(trace) => (
-                trace
-                    .candidates
-                    .iter()
-                    .filter(|row| row.is_selected())
-                    .count(),
-                trace.candidates.len(),
-                Some(trace.completeness),
-            ),
+            Some(trace) => {
+                report_trace_read_gap(trace, diagnostics);
+                (
+                    trace
+                        .candidates
+                        .iter()
+                        .filter(|row| row.is_selected())
+                        .count(),
+                    trace.candidates.len(),
+                    Some(trace.completeness),
+                )
+            }
             None => (0, 0, None),
         };
     vec![pipeline_expansion(PipelineValue::MemberSelection(
@@ -1016,6 +1189,7 @@ pub(super) fn inverse_edge_expansions(
     budget: &mut CodeQueryExecutionBudget,
     limits: CodeQueryExecutionLimits,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    producer_unknown: Option<&mut bool>,
 ) -> Vec<PipelineExpansion> {
     let result = edge_cache.inverse_for(analyzer, &declaration.unit, cancellation);
     let language = crate::analyzer::common::language_for_file(declaration.unit.source());
@@ -1037,6 +1211,7 @@ pub(super) fn inverse_edge_expansions(
         limits,
         cancellation,
         diagnostics,
+        producer_unknown,
     )
 }
 
@@ -1139,6 +1314,7 @@ pub(super) fn selected_property_relation_expansions<'a>(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -1148,7 +1324,7 @@ pub(super) fn selected_property_relation_expansions<'a>(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: "workspace",
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "{} selected property relations require complete program-point selection for {}: {reason}",
                 rel_path_string(file),
                 public_point.id
@@ -1165,6 +1341,7 @@ pub(super) fn selected_property_relation_expansions<'a>(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -1174,7 +1351,7 @@ pub(super) fn selected_property_relation_expansions<'a>(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: "workspace",
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "{} selected property relations for program point {} have no retained semantic artifact",
                 rel_path_string(file),
                 public_point.id
@@ -1257,10 +1434,10 @@ fn selected_property_incomplete_message(
     path: &str,
     point_id: &str,
     generation: u64,
-    reasons: &[brokk_bifrost_flow::flow_state::FlowStateIncompleteReason],
-) -> String {
+    reasons: &[brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason],
+) -> brokk_bifrost_core::bounded_output::BoundedProse {
     use crate::analyzer::semantic::PropertyReachingIncompleteReason as PropertyReason;
-    use brokk_bifrost_flow::flow_state::FlowStateIncompleteReason as Reason;
+    use brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason as Reason;
     use std::collections::BTreeSet;
 
     let mut cause_kinds = BTreeSet::new();
@@ -1273,6 +1450,7 @@ fn selected_property_incomplete_message(
             Reason::SourceGenerationChanged => "SourceGenerationChanged",
             Reason::NoStructuralFacts => "NoStructuralFacts",
             Reason::PropertyProviderUnavailable => "PropertyProviderUnavailable",
+            Reason::PropertyAxesNotDerived => "PropertyAxesNotDerived",
             Reason::AxisUnsupported(..) => "AxisUnsupported",
             Reason::SemanticProviderFailed { .. } => "SemanticProviderFailed",
             Reason::SemanticAnalysisPartial { .. } => "SemanticAnalysisPartial",
@@ -1281,6 +1459,7 @@ fn selected_property_incomplete_message(
             Reason::ModeledControlProjectionIncomplete { .. } => {
                 "ModeledControlProjectionIncomplete"
             }
+            Reason::GoPanicTerminatorUnproven => "GoPanicTerminatorUnproven",
             Reason::BudgetExhausted { .. } | Reason::PropertySnapshotBudgetExhausted { .. } => {
                 "BudgetExhausted"
             }
@@ -1406,6 +1585,7 @@ fn report_selected_property_completeness(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -1824,7 +2004,7 @@ fn binding_initializer_incomplete(
     language: &'static str,
     reason: &str,
 ) {
-    let message = format!(
+    let message = brokk_bifrost_core::bounded_prose!(
         "{}: binding_initializer_calls_of: {reason}",
         rel_path_string(file)
     );
@@ -1840,6 +2020,7 @@ fn binding_initializer_incomplete(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness,
@@ -2101,6 +2282,7 @@ pub(super) fn forward_edge_expansions(
     limits: CodeQueryExecutionLimits,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     row_exhausted: &mut bool,
+    producer_unknown: Option<&mut bool>,
 ) -> Vec<PipelineExpansion> {
     let row = &value.row;
     let Some(result) = edge_cache.forward_for(analyzer, &row.file, cancellation) else {
@@ -2127,6 +2309,7 @@ pub(super) fn forward_edge_expansions(
         limits,
         cancellation,
         diagnostics,
+        producer_unknown,
     )
 }
 
@@ -2142,6 +2325,7 @@ pub(super) fn edge_row_expansions(
     limits: CodeQueryExecutionLimits,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    mut producer_unknown: Option<&mut bool>,
 ) -> Vec<PipelineExpansion> {
     let mut expansions = Vec::new();
     let mut omitted = 0usize;
@@ -2162,6 +2346,12 @@ pub(super) fn edge_row_expansions(
         let mut row_unclassified = Vec::new();
         let matches = edge_filter_matches(filter, row, &mut row_unclassified);
         if matches == EdgeFilterMatch::Excluded {
+            if let Some(unknown) = producer_unknown.as_deref_mut()
+                && filter.proof == Some(UsageProof::Proven)
+                && row.proof == UsageProof::Unproven
+            {
+                *unknown = true;
+            }
             continue;
         }
         if let Some(enclosing) = enclosing.as_mut() {
@@ -2244,6 +2434,7 @@ pub(super) fn edge_row_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -2253,7 +2444,7 @@ pub(super) fn edge_row_expansions(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: language.config_label(),
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "{omitted} derived reference edge{} had no exact indexed target declaration and were omitted",
                 if omitted == 1 { "" } else { "s" }
             ),
@@ -2280,10 +2471,11 @@ mod owner_relation_tests {
     )]
     fn selected_property_diagnostics_preserve_budget_and_cancellation() {
         use super::super::tests::inline_project::InlineTestProject;
-        use brokk_bifrost_flow::flow_state::{
-            FlowStateCompleteness, FlowStateIncompleteReason, FlowStateRequest,
-            FlowStateRequestMemos, flow_state_for_file,
-        };
+        use brokk_bifrost_flow_api::flow_state::FlowStateCompleteness;
+        use brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason;
+        use brokk_bifrost_flow_lib::flow_state::FlowStateRequest;
+        use brokk_bifrost_flow_lib::flow_state::FlowStateRequestMemos;
+        use brokk_bifrost_flow_lib::flow_state::flow_state_for_file;
         let project = InlineTestProject::with_language(Language::JavaScript)
             .file(
                 "src/main.js",
@@ -2320,6 +2512,9 @@ mod owner_relation_tests {
             &mut FlowStateRequest::new(
                 &token,
                 FlowStateRequestMemos::new(workspace.retention_budget()),
+                brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+                    workspace.analyzer(),
+                ),
             ),
         );
         let budget = FlowStateIncompleteReason::PropertySnapshotBudgetExhausted {
@@ -2377,7 +2572,7 @@ mod owner_relation_tests {
             SemanticLocator, SemanticRole, SourceAnchor, SourceMappingId, SourcePosition,
             SourceSpan, WorkspaceMountId, WorkspaceRelativePath,
         };
-        use brokk_bifrost_flow::flow_state::FlowStateIncompleteReason;
+        use brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason;
 
         let root = tempfile::tempdir().unwrap();
         let anchor = SourceAnchor::new(

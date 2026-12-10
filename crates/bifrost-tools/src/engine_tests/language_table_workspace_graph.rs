@@ -46,7 +46,10 @@ mod ruby_extraction_tests {
         let project = TestProject::new(root, Language::Rust);
         let analyzer = RustAnalyzer::from_project(project);
         let catalog = WorkspaceUsageCatalog::build(&analyzer);
-        analyzer.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
 
         let outcome = build_workspace_usage_graph_with_cancellation(
             &analyzer,

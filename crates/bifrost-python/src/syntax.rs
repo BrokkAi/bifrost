@@ -180,6 +180,38 @@ pub fn python_static_attribute_path<'tree>(node: Node<'tree>) -> Option<Vec<Node
         .expect("unbounded static path lookup completes")
 }
 
+/// The strict two-identifier case of a static attribute path, without a buffer.
+pub fn python_static_attribute_pair(node: Node<'_>) -> Option<[Node<'_>; 2]> {
+    if node.kind() != "attribute" {
+        return None;
+    }
+    let (object, attribute) = static_attribute_segment(node)?;
+    (object.kind() == "identifier").then_some([object, attribute])
+}
+
+/// Visit the identifiers of a strict static path from leaf to root.
+/// Returns false for a dynamic path or when the visitor rejects a segment.
+pub fn python_static_attribute_path_all(
+    mut node: Node<'_>,
+    mut accept: impl FnMut(Node<'_>) -> bool,
+) -> bool {
+    loop {
+        match node.kind() {
+            "identifier" => return accept(node),
+            "attribute" => {
+                let Some((object, attribute)) = static_attribute_segment(node) else {
+                    return false;
+                };
+                if !accept(attribute) {
+                    return false;
+                }
+                node = object;
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// The strict static attribute path proof, charging traversal and reversal.
 /// Parentheses remain outside this API's admitted grammar.
 pub fn python_static_attribute_path_bounded<'tree>(
@@ -285,12 +317,17 @@ fn push_static_attribute_segment<'tree>(
     node: Node<'tree>,
     path: &mut Vec<Node<'tree>>,
 ) -> Option<Node<'tree>> {
+    let (object, attribute) = static_attribute_segment(node)?;
+    path.push(attribute);
+    Some(object)
+}
+
+fn static_attribute_segment(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     let attribute = node.child_by_field_name("attribute")?;
     if attribute.kind() != "identifier" {
         return None;
     }
-    path.push(attribute);
-    node.child_by_field_name("object")
+    Some((node.child_by_field_name("object")?, attribute))
 }
 
 /// The text one plain string literal denotes.
@@ -428,7 +465,7 @@ pub fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree
     let mut current = expression;
     loop {
         match current.kind() {
-            "identifier" => return Some(current),
+            _ if python_is_identifier(current) => return Some(current),
             "attribute" => current = current.child_by_field_name("attribute")?,
             "call" => current = current.child_by_field_name("function")?,
             _ => return None,
@@ -467,11 +504,15 @@ pub fn decorator_callee<'tree>(decorator: Node<'tree>) -> Option<Node<'tree>> {
     Some(expression)
 }
 
-/// Whether a named node can carry a Python source reference at the selected range.
-/// Soft keywords used as names parse as `keyword_identifier`, and deferred
-/// annotation strings can name a reference even without an identifier node.
-pub fn python_node_can_be_reference(node: Node<'_>) -> bool {
+/// Whether a node is an ordinary or soft-keyword identifier.
+pub(crate) fn python_is_identifier(node: Node<'_>) -> bool {
     matches!(node.kind(), "identifier" | "keyword_identifier")
+}
+
+/// Whether a named node can carry a Python source reference at the selected range.
+/// Deferred annotation strings can name a reference without an identifier node.
+pub fn python_node_can_be_reference(node: Node<'_>) -> bool {
+    python_is_identifier(node)
         || (node.kind() == "string_content" && python_node_is_in_annotation(node))
 }
 
@@ -522,11 +563,7 @@ pub fn python_deferred_annotation_identifier_ranges(
                 end_line: current.end_position().row + 1,
             });
         }
-        for index in (0..current.named_child_count()).rev() {
-            if let Some(child) = current.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
     Some(ranges)
 }
@@ -539,6 +576,24 @@ pub fn python_deferred_annotation_tree(
     source: &str,
     cancellation: Option<&CancellationToken>,
 ) -> Option<Tree> {
+    let content = python_deferred_annotation_content(string, source)?;
+    let language = tree_sitter_python::LANGUAGE.into();
+    let tree = brokk_bifrost_core::analyzer::common::parse_source_range_with_cancellation(
+        &language,
+        source,
+        content.range(),
+        cancellation,
+    )?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    Some(tree)
+}
+
+fn python_deferred_annotation_content<'tree>(
+    string: Node<'tree>,
+    source: &str,
+) -> Option<Node<'tree>> {
     if string.kind() != "string"
         || string
             .parent()
@@ -558,18 +613,71 @@ pub fn python_deferred_annotation_tree(
             _ => return None,
         }
     }
-    let content = content?;
+    content
+}
+
+/// Stream deferred annotation identifiers while the nested parse is admitted.
+pub(crate) fn python_deferred_annotation_facts(
+    string: Node<'_>,
+    source: &str,
+    cancellation: Option<&CancellationToken>,
+    sink: &mut brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafSink<'_>,
+) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+    use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
+    use brokk_bifrost_core::analyzer::structural::occurrences::OccurrenceRole;
+    use brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafFact;
+
+    let Some(content) = python_deferred_annotation_content(string, source) else {
+        return Ok(());
+    };
+    let bytes = brokk_bifrost_core::analyzer::prepared_syntax::prepared_syntax_retained_bytes(
+        content.end_byte() - content.start_byte(),
+    );
+    let mut sink = sink.temporary(bytes)?;
     let language = tree_sitter_python::LANGUAGE.into();
-    let tree = brokk_bifrost_core::analyzer::common::parse_source_range_with_cancellation(
+    let Some(tree) = brokk_bifrost_core::analyzer::common::parse_source_range_with_cancellation(
         &language,
         source,
         content.range(),
         cancellation,
-    )?;
+    ) else {
+        return Ok(());
+    };
     if tree.root_node().has_error() {
-        return None;
+        return Ok(());
     }
-    Some(tree)
+    enum Stop {
+        Cancelled,
+        Memory(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded),
+    }
+    let result = brokk_bifrost_core::analyzer::tree_walk::try_walk_named_children_preorder(
+        tree.root_node(),
+        |current| {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(Stop::Cancelled);
+            }
+            if current.kind() == "identifier" {
+                sink.push(EmbeddedLeafFact {
+                    kind: NormalizedKind::Identifier,
+                    range: Range {
+                        start_byte: current.start_byte(),
+                        end_byte: current.end_byte(),
+                        start_line: current.start_position().row + 1,
+                        end_line: current.end_position().row + 1,
+                    },
+                    parent: None,
+                    construct: None,
+                    occurrence_role: Some(OccurrenceRole::TypeOperand),
+                })
+                .map_err(Stop::Memory)?;
+            }
+            Ok(())
+        },
+    );
+    match result {
+        Ok(()) | Err(Stop::Cancelled) => Ok(()),
+        Err(Stop::Memory(error)) => Err(error),
+    }
 }
 
 /// Whether `string` is a value argument of `Literal[...]`, rather than a
@@ -625,11 +733,9 @@ fn python_literal_annotation_base(value: Node<'_>, source: &str) -> bool {
                     identifiers.push(node_text(node, source));
                     continue;
                 }
-                for index in (0..node.named_child_count()).rev() {
-                    if let Some(child) = node.named_child(index) {
-                        stack.push(child);
-                    }
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    node, &mut stack,
+                );
             }
             matches!(
                 identifiers.as_slice(),
@@ -643,17 +749,31 @@ fn python_literal_annotation_base(value: Node<'_>, source: &str) -> bool {
 /// A structurally selected subtree mentioning the module export identifier.
 /// Used by both legacy recovery and native export-operation classification.
 pub(crate) fn python_contains_all_identifier(node: Node<'_>, source: &str) -> bool {
-    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, walk_named_tree_preorder};
-    let mut found = false;
-    walk_named_tree_preorder(node, true, |node| {
-        if node.kind() == "identifier" && &source[node.byte_range()] == "__all__" {
-            found = true;
-            WalkControl::Break
-        } else {
-            WalkControl::Continue
+    python_contains_all_identifier_bounded(node, source, || true).expect("unbounded syntax scan")
+}
+
+pub(crate) fn python_contains_all_identifier_bounded(
+    node: Node<'_>,
+    source: &str,
+    mut step: impl FnMut() -> bool,
+) -> Option<bool> {
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if !step() {
+            return None;
         }
-    });
-    found
+        if node.kind() == "identifier" && &source[node.byte_range()] == "__all__" {
+            return Some(true);
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if !step() {
+                return None;
+            }
+            pending.push(child);
+        }
+    }
+    Some(false)
 }
 
 pub fn is_declaration_identifier(node: Node<'_>) -> bool {
@@ -742,6 +862,55 @@ pub fn python_attribute_names_nested_class_through_current_receiver_bounded(
     expression.kind() == "attribute"
         && python_attribute_callee_uses_self_or_cls_bounded(source, expression)
         && python_attribute_callee_names_enclosing_nested_class_bounded(source, expression)
+}
+
+pub fn diagnostic_declaration_identifier(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "function_definition" | "class_definition" => parent
+            .child_by_field_name("name")
+            .is_some_and(|name| name.id() == node.id()),
+        "parameters" | "lambda_parameters" | "list_splat_pattern" | "dictionary_splat_pattern" => {
+            true
+        }
+        "default_parameter" | "typed_parameter" | "typed_default_parameter" => {
+            parent.child_by_field_name("name").is_some_and(|name| {
+                name.start_byte() <= node.start_byte() && node.end_byte() <= name.end_byte()
+            })
+        }
+        "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+            parent.child_by_field_name("left").is_some_and(|left| {
+                left.start_byte() <= node.start_byte() && node.end_byte() <= left.end_byte()
+            })
+        }
+        "named_expression" => parent.child_by_field_name("name").is_some_and(|name| {
+            name.start_byte() <= node.start_byte() && node.end_byte() <= name.end_byte()
+        }),
+        _ => false,
+    }
+}
+
+pub fn is_import_identifier(node: Node<'_>) -> bool {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if matches!(parent.kind(), "import_statement" | "import_from_statement") {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+pub fn is_attribute_identifier(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    parent.kind() == "attribute"
+        && parent
+            .child_by_field_name("attribute")
+            .is_some_and(|attribute| attribute.id() == node.id())
 }
 
 #[cfg(test)]
@@ -839,9 +1008,10 @@ mod tests {
             if node.kind() == "string" {
                 strings.push(node);
             }
-            for index in (0..node.named_child_count()).rev() {
-                pending.push(node.named_child(index).unwrap());
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                node,
+                &mut pending,
+            );
         }
         assert_eq!(strings.len(), 4);
         let mut names = Vec::new();
@@ -866,6 +1036,99 @@ mod tests {
             }
         }
         assert_eq!(names, ["pkg", "Type", "Other", "Result"]);
+    }
+
+    #[test]
+    fn deferred_annotation_parse_refusal_and_fact_transfer() {
+        use super::*;
+        use brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission;
+        use brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafSink;
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+
+        struct Budget {
+            live: usize,
+            limit: usize,
+            first: Option<usize>,
+        }
+        impl StructuralAdmission for Budget {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                self.first.get_or_insert(bytes);
+                if bytes > self.limit.saturating_sub(self.live) {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let source = "def f() -> 'pkg.Type[Other]': pass\n";
+        let tree = crate::declarations::parse_python_tree(source).unwrap();
+        let mut string = None;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "string" {
+                    string = Some(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let string = string.unwrap();
+        let content = python_deferred_annotation_content(string, source).unwrap();
+        let native = brokk_bifrost_core::analyzer::prepared_syntax::prepared_syntax_retained_bytes(
+            content.end_byte() - content.start_byte(),
+        );
+        let mut denied = Budget {
+            live: 0,
+            limit: native - 1,
+            first: None,
+        };
+        let mut sink = EmbeddedLeafSink::new(Some(&mut denied));
+        assert!(python_deferred_annotation_facts(string, source, None, &mut sink).is_err());
+        assert!(sink.finish().is_empty());
+        assert_eq!(denied.first, Some(native));
+        assert_eq!(denied.live, 0);
+
+        let mut admitted = Budget {
+            live: 0,
+            limit: usize::MAX,
+            first: None,
+        };
+        let mut sink = EmbeddedLeafSink::new(Some(&mut admitted));
+        python_deferred_annotation_facts(string, source, None, &mut sink).unwrap();
+        let facts = sink.finish();
+        assert_eq!(
+            facts
+                .iter()
+                .map(|fact| &source[fact.range.start_byte..fact.range.end_byte])
+                .collect::<Vec<_>>(),
+            ["pkg", "Type", "Other"]
+        );
+        let retained = brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<
+            brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafFact,
+        >(facts.capacity())
+        .unwrap();
+        assert_eq!(admitted.live, retained);
+        drop(facts);
+        admitted.release(retained);
+        assert_eq!(admitted.live, 0);
+
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let mut sink = EmbeddedLeafSink::new(Some(&mut admitted));
+        python_deferred_annotation_facts(string, source, Some(&cancellation), &mut sink).unwrap();
+        assert!(sink.finish().is_empty());
+        assert_eq!(admitted.live, 0);
     }
 
     #[test]
@@ -902,5 +1165,375 @@ mod tests {
             super::python_static_value_path_bounded(expression, || true),
             Some(None)
         ));
+    }
+}
+
+/// Per-file proof of PEP 591 dispatch closure.
+///
+/// A final method cannot be overridden, and a final class cannot be subclassed;
+/// like Java final methods, their method names have Closed dispatch (#2495).
+/// Open is the default: closure requires a unique visible typing or
+/// typing_extensions binding, and exhausted proofs stay Open. Module and class
+/// binding scans are shared across decorators in the same file.
+///
+/// Closed constrains overriding the member name. Decorator replacement of the
+/// callable is represented separately by the lowering's call boundary.
+pub struct PythonFinalDispatch<'tree, 'source> {
+    root: Node<'tree>,
+    source: &'source str,
+    module_bindings: brokk_bifrost_core::hash::HashMap<String, Option<(bool, bool)>>,
+    class_bindings: brokk_bifrost_core::hash::HashMap<(usize, String), bool>,
+    final_definitions: brokk_bifrost_core::hash::HashMap<usize, bool>,
+    inventory: std::cell::OnceCell<Option<crate::bindings::PythonModuleBindingInventory<'tree>>>,
+}
+
+impl<'tree, 'source> PythonFinalDispatch<'tree, 'source> {
+    pub fn new(root: Node<'tree>, source: &'source str) -> Self {
+        Self {
+            root,
+            source,
+            module_bindings: Default::default(),
+            class_bindings: Default::default(),
+            final_definitions: Default::default(),
+            inventory: Default::default(),
+        }
+    }
+
+    pub fn dispatch(
+        &mut self,
+        definition: Node<'_>,
+    ) -> brokk_bifrost_core::analyzer::model::DispatchExtensibility {
+        use brokk_bifrost_core::analyzer::model::DispatchExtensibility::{Closed, Open};
+        if definition.kind() != "function_definition" {
+            return Open;
+        }
+        let Some(class) = python_method_owner(definition) else {
+            return Open;
+        };
+        // A conditional definition may share its CodeUnit with an earlier
+        // effective declaration, so its final decorator cannot close dispatch.
+        let mut ancestor = definition;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > 1_000_000 {
+                return Open;
+            }
+            let Some(parent) = ancestor.parent() else {
+                return Open;
+            };
+            match parent.kind() {
+                "module" => break,
+                "decorated_definition" | "class_definition" => {}
+                "block"
+                    if parent
+                        .parent()
+                        .is_some_and(|node| node.kind() == "class_definition") => {}
+                _ => return Open,
+            }
+            ancestor = parent;
+        }
+        if self.has_final(definition) || self.has_final(class) {
+            Closed
+        } else {
+            Open
+        }
+    }
+
+    fn has_final(&mut self, definition: Node<'_>) -> bool {
+        if let Some(result) = self.final_definitions.get(&definition.id()) {
+            return *result;
+        }
+        let result = self.has_final_uncached(definition);
+        self.final_definitions.insert(definition.id(), result);
+        result
+    }
+
+    fn has_final_uncached(&mut self, definition: Node<'_>) -> bool {
+        let Some(decorated) = definition.parent().filter(|p| {
+            p.kind() == "decorated_definition"
+                && p.child_by_field_name("definition") == Some(definition)
+        }) else {
+            return false;
+        };
+        let mut cursor = decorated.walk();
+        decorated
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "decorator")
+            .any(|decorator| {
+                let mut cursor = decorator.walk();
+                let Some(expr) = decorator
+                    .named_children(&mut cursor)
+                    .find(|n| !n.is_extra())
+                else {
+                    return false;
+                };
+                let (reference, direct) = match expr.kind() {
+                    "identifier" => (expr, true),
+                    "attribute"
+                        if expr
+                            .child_by_field_name("attribute")
+                            .is_some_and(|n| node_text(n, self.source) == "final") =>
+                    {
+                        let Some(object) = expr
+                            .child_by_field_name("object")
+                            .filter(|n| n.kind() == "identifier")
+                        else {
+                            return false;
+                        };
+                        (object, false)
+                    }
+                    _ => return false,
+                };
+                self.proven_reference(reference, direct)
+            })
+    }
+
+    fn proven_reference(&mut self, reference: Node<'_>, direct: bool) -> bool {
+        use crate::bindings::python_module_or_class_scope_binds_name_bounded;
+        let name = node_text(reference, self.source);
+        if crate::bindings::python_semantic_name(reference, self.source) != name {
+            return false;
+        }
+        let inventory = self.inventory.get_or_init(|| {
+            let mut steps = 0usize;
+            crate::bindings::python_module_binding_inventory_bounded(self.root, self.source, || {
+                steps += 1;
+                steps <= 1_000_000
+            })
+        });
+        let Some(inventory) = inventory.as_ref() else {
+            return false;
+        };
+        if inventory.wildcard || inventory.globals.contains(name) {
+            return false;
+        }
+        let Some(Some(binding)) = inventory.bindings.get(name) else {
+            return false;
+        };
+        let mut import = binding.declaration;
+        while !matches!(import.kind(), "import_statement" | "import_from_statement") {
+            let Some(parent) = import.parent() else {
+                return false;
+            };
+            import = parent;
+        }
+        if !import
+            .parent()
+            .is_some_and(|parent| parent.kind() == "module")
+        {
+            return false;
+        }
+        let mut statement = reference;
+        let mut ancestor_steps = 0usize;
+        loop {
+            ancestor_steps += 1;
+            if ancestor_steps > 1_000_000 {
+                return false;
+            }
+            let Some(parent) = statement.parent() else {
+                return false;
+            };
+            if matches!(parent.kind(), "function_definition" | "lambda") {
+                return false;
+            }
+            if parent.kind() == "module" {
+                break;
+            }
+            statement = parent;
+        }
+        if import.end_byte() > statement.start_byte() {
+            return false;
+        }
+        let proof = *self
+            .module_bindings
+            .entry(name.to_owned())
+            .or_insert_with(|| {
+                use crate::bindings::PythonDirectScopeBindingKind;
+                use brokk_bifrost_core::analyzer::model::StructuredImportPathKind;
+                if binding.kind != PythonDirectScopeBindingKind::Import {
+                    return None;
+                }
+                let syntax = crate::imports::python_import_syntaxes_from_node(import, self.source)
+                    .into_iter()
+                    .find(|syntax| syntax.alias.or(syntax.target) == Some(binding.declaration))?;
+                let path = syntax.info.path.as_ref()?;
+                match (path.kind, path.segments.as_slice()) {
+                    (Some(StructuredImportPathKind::Namespace), [module])
+                        if is_typing_module(module) =>
+                    {
+                        Some((false, true))
+                    }
+                    (Some(StructuredImportPathKind::ImportFrom), [module, member])
+                        if is_typing_module(module) && member == "final" =>
+                    {
+                        Some((true, false))
+                    }
+                    _ => None,
+                }
+            });
+        if !proof
+            .is_some_and(|(is_direct, is_namespace)| if direct { is_direct } else { is_namespace })
+        {
+            return false;
+        }
+        let mut steps = 0usize;
+        let mut step = || {
+            steps += 1;
+            steps <= 1_000_000
+        };
+        let mut parent = reference.parent();
+        while let Some(node) = parent {
+            if !step() {
+                return false;
+            }
+            if node.kind() == "class_definition"
+                && node.child_by_field_name("body").is_some_and(|body| {
+                    body.start_byte() <= reference.start_byte()
+                        && reference.end_byte() <= body.end_byte()
+                })
+            {
+                // A private class binding such as `__seal` is compiled as
+                // `_A__seal` and can shadow that module spelling.
+                let class_name = node
+                    .child_by_field_name("name")
+                    .map(|class_name| node_text(class_name, self.source).trim_start_matches('_'));
+                if class_name.is_some_and(|class_name| {
+                    !class_name.is_empty()
+                        && name
+                            .strip_prefix('_')
+                            .and_then(|name| name.strip_prefix(class_name))
+                            .is_some_and(|suffix| suffix.starts_with("__"))
+                }) {
+                    return false;
+                }
+                let key = (node.id(), name.to_owned());
+                let binds = if let Some(binds) = self.class_bindings.get(&key) {
+                    Some(*binds)
+                } else {
+                    let binds = python_module_or_class_scope_binds_name_bounded(
+                        node,
+                        name,
+                        self.source,
+                        &mut step,
+                    );
+                    if let Some(binds) = binds {
+                        self.class_bindings.insert(key, binds);
+                    }
+                    binds
+                };
+                if binds != Some(false) {
+                    return false;
+                }
+                break;
+            }
+            parent = node.parent();
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod final_dispatch_tests {
+    use super::PythonFinalDispatch;
+    use brokk_bifrost_core::analyzer::model::DispatchExtensibility::{Closed, Open};
+
+    #[test]
+    fn final_decorator_requires_unique_visible_typing_binding() {
+        for (source, expected) in [
+            (
+                "from typing import final as sealed\nclass A:\n @sealed\n def f(self): pass\n",
+                Closed,
+            ),
+            (
+                "from typing_extensions import final\nclass A:\n @final\n def f(self): pass\n",
+                Closed,
+            ),
+            (
+                "import typing as t\nclass A:\n @t.final\n def f(self): pass\n",
+                Closed,
+            ),
+            (
+                "from typing import final\nclass A:\n final = x\n @final\n def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from typing import final\nfinal = x\nclass A:\n @final\n def f(self): pass\n",
+                Open,
+            ),
+            (
+                "try:\n from typing import final\nexcept ImportError:\n from typing_extensions import final\nclass A:\n @final\n def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from typing import final\nfrom x import *\nclass A:\n @final\n def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from decorators import *\nif enabled:\n from typing import final\nclass A:\n @final\n def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from typing import final\ndef g():\n global final\n final = x\nclass A:\n @final\n def f(self): pass\n",
+                Open,
+            ),
+            (
+                "class A:\n @classmethod\n def f(self): pass\nfrom typing import final as classmethod\n",
+                Open,
+            ),
+            (
+                "if c:\n from typing import final\nclass A:\n @final\n def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from typing import final\ndef factory():\n @final\n class A:\n  def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from typing import final\ndef factory():\n class A:\n  @final\n  def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from typing import final\nclass A:\n def f(self): pass\n if c:\n  @final\n  def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from typing import final\nif c:\n @final\n class A:\n  def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from typing import final as _A__seal\nclass A:\n __seal = custom\n @_A__seal\n def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from typing import final as __seal\nclass A:\n @__seal\n def f(self): pass\n",
+                Open,
+            ),
+            (
+                "from typing import final\nclass A:\n @final()\n def f(self): pass\n",
+                Open,
+            ),
+            ("from typing import final\n@final\ndef f(): pass\n", Open),
+        ] {
+            let tree = crate::declarations::parse_python_tree(source).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            let mut stack = vec![tree.root_node()];
+            let mut function = None;
+            while let Some(node) = stack.pop() {
+                if node.kind() == "function_definition"
+                    && node
+                        .child_by_field_name("name")
+                        .is_some_and(|name| super::node_text(name, source) == "f")
+                {
+                    function = Some(node);
+                    break;
+                }
+                let mut cursor = node.walk();
+                stack.extend(node.named_children(&mut cursor));
+            }
+            let actual =
+                PythonFinalDispatch::new(tree.root_node(), source).dispatch(function.unwrap());
+            assert_eq!(actual, expected, "{source}");
+        }
     }
 }

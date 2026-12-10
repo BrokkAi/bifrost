@@ -2,7 +2,7 @@ use brokk_bifrost_core::retention_budget::RetainedBytes;
 use brokk_bifrost_semantic::analyzer::semantic::derivation::{
     DerivationAuthority, NotReusableCause,
 };
-use brokk_bifrost_store::analyzer::store::reader_binding::ReaderBinding;
+use brokk_bifrost_store_api::reader_binding::ReaderBinding;
 
 /// A proved main selection retains. Unsaved buffers and stages are request-owned.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

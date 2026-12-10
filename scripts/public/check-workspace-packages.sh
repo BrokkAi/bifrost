@@ -94,11 +94,9 @@ for package in "${packages[@]}"; do
 done
 
 require_archive_file brokk-bifrost-core src/lib.rs
-# The unified cache DB ships one baseline at the compatibility floor. Forward
-# migrations resume at 0125 when the schema changes again. The baseline was
-# renumbered 0117 -> 0124 by `273b5ce2c` (lane PK) and this line still named
-# the old file, so every packaging run failed on it.
-require_archive_file brokk-bifrost-core migrations/cache/0125-baseline.sql
+# The unified cache DB ships one baseline at the compatibility floor.
+# Forward migrations resume at 0590 when the schema changes again.
+require_archive_file brokk-bifrost-core migrations/cache/0589-baseline.sql
 # The C++, C#, Go, Java, PHP, Python, Ruby, Rust and Scala tree-sitter query
 # assets moved down with their language crates; the epoch salt hashes them from
 # there, so a missing file is a silent epoch change. Kotlin's `highlights.scm`
@@ -134,8 +132,8 @@ require_archive_file brokk-bifrost-ruby resources/treesitter/ruby/identifiers.sc
 require_archive_file brokk-bifrost-ruby resources/treesitter/ruby/imports.scm
 require_archive_file brokk-bifrost-rust resources/treesitter/rust/definitions.scm
 require_archive_file brokk-bifrost-rust resources/treesitter/rust/imports.scm
-require_archive_file brokk-bifrost-semantic migrations/semantic-pack-catalog/0001-current-baseline.sql
-require_archive_file brokk-bifrost-semantic migrations/semantic-pack-catalog/0011-native-compatibility.sql
+require_archive_file brokk-bifrost-semantic-model migrations/semantic-pack-catalog/0001-current-baseline.sql
+require_archive_file brokk-bifrost-semantic-model migrations/semantic-pack-catalog/0011-native-compatibility.sql
 require_archive_file brokk-bifrost-analysis testdata/semantic-model-packs/declarations-v1.json
 require_archive_file brokk-bifrost-tools src/lib.rs
 require_archive_file brokk-bifrost-policy src/lib.rs
@@ -178,7 +176,7 @@ require_archive_file brokk-bifrost-mcp resources/agent-guidance/bifrost-agents.m
 # Schema resource. Do not infer the contract from files present in the archive.
 semantic_model_schema_versions=$(node \
   "$repo_root/scripts/public/semantic-model-schema-versions.mjs" \
-  "$repo_root/crates/bifrost-semantic/src/analyzer/semantic_model/model.rs")
+  "$repo_root/crates/bifrost-semantic-model/src/analyzer/semantic_model/model.rs")
 read -r -a published_schema_versions <<<"$semantic_model_schema_versions"
 for schema_version in "${published_schema_versions[@]}"; do
   require_archive_file brokk-bifrost "schemas/semantic-model-pack-v${schema_version}.schema.json"

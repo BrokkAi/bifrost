@@ -1,5 +1,5 @@
 use super::*;
-use crate::structural::search::units::{
+use crate::structural::search::{
     CodeQueryExecutionScope, UnitExecutionResult, execute_code_query_unit,
 };
 
@@ -45,7 +45,7 @@ fn decorated_parameter_unit_provenance_preserves_both_identities() {
         .flat_map(|row| &row.item.provenance)
         .flat_map(|trace| &trace.steps)
         .filter_map(|step| match &step.result.value {
-            crate::structural::search::units::UnitRowItemRefValue::DecoratedParameter {
+            crate::structural::search::UnitRowItemRefValue::DecoratedParameter {
                 id,
                 parameter_id,
                 ..

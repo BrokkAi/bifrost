@@ -9,24 +9,31 @@
 
 use super::edges::EdgeAxis;
 use super::extract::{LimitedFileFacts, extract_file_facts, extract_file_facts_limited};
-use super::facts::{FileFacts, STRUCTURAL_FACTS_VERSION};
+use super::facts::FileFacts;
 use super::kinds::{NormalizedKind, Role};
 use super::materialization::MaterializationAxis;
 use super::occurrences::OccurrenceRole;
 use super::resolution::EnvironmentAxis;
 use super::routes::{IdentityAxis, RouteHopKind};
+use super::spec::StructuralSpec;
 use crate::analyzer::content_identity::WorkspaceContentIdentity;
+use crate::analyzer::read_ledger::{LookupKind, LookupQuestion, ReadKey};
+use crate::analyzer::semantic::ids::StableDigest;
 use crate::analyzer::tree_sitter_analyzer::{
     LanguageAdapter, PreparedSourceFailure, PreparedSyntaxLimitedOutcome, PreparedSyntaxTree,
-    StructuralSnapshotKey, TreeSitterAnalyzer,
+    StructuralSnapshotKey, SyntaxPreparationStop, TreeSitterAnalyzer, TreeSitterAnalyzerCore,
 };
-use crate::analyzer::{CodeUnit, Language, ProjectFile, Range};
+use crate::analyzer::{CodeUnit, Language, Project, ProjectFile, Range};
 use crate::analyzer::{IAnalyzer, QueryScope};
 use crate::cancellation::CancellationToken;
+use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+use brokk_bifrost_core::gitblob::BlobKey;
+use brokk_bifrost_core::path_utils::rel_path_string;
 use brokk_bifrost_core::retention_budget::{
     AllocationCharge, BudgetRegion, RetentionBudget, SharedAllocation,
 };
 use brokk_bifrost_store_api::error::StoreError;
+use brokk_bifrost_store_api::snapshot::GenerationId;
 use rayon::prelude::*;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -63,6 +70,67 @@ impl StructuralFactSnapshotCache {
     }
 }
 
+/// One provider's recovered-file inventory, read from the store's canonical
+/// structural publications rather than from the whole-snapshot posting index
+/// (#15246). The answer is request-local: it is never cached across requests.
+#[derive(Debug)]
+pub enum StructuralRecoveredInventoryOutcome {
+    /// The complete recovered set, bound to the provider's content identity.
+    /// `digest` is the same content the snapshot posting index's recovered
+    /// inventory reports: each recovered path with that file's full selection
+    /// digest, in provider file order. `charge` accounts the retained paths
+    /// to the request budget.
+    Complete(StructuralRecoveredInventory),
+    /// Live mounts without a current, complete structural publication at the
+    /// current producer version. Always a fail-closed answer: these files may
+    /// carry recovery the store cannot see.
+    MissingPublications(Vec<ProjectFile>),
+    /// An overlay exists, so persisted blobs cannot speak for live content.
+    Overlays,
+    /// The provider's content identity moved during the read.
+    Stale,
+    Cancelled,
+    BudgetExceeded,
+    /// Capability or store failure, with a static reason.
+    Unavailable(&'static str),
+}
+
+/// Aggregate hydration allowance for one recovered inventory acquisition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StructuralRecoveredInventoryLimits {
+    pub max_source_bytes: usize,
+    pub max_fact_nodes: usize,
+}
+
+impl Default for StructuralRecoveredInventoryLimits {
+    fn default() -> Self {
+        Self {
+            max_source_bytes: 128 * 1024 * 1024,
+            max_fact_nodes: 2_000_000,
+        }
+    }
+}
+
+/// Owns the inventory and its retention charge for the same lifetime.
+#[derive(Debug)]
+pub struct StructuralRecoveredInventory {
+    pub identity: WorkspaceContentIdentity,
+    pub digest: StableDigest,
+    pub paths: Vec<ProjectFile>,
+    #[allow(dead_code)]
+    charge: AllocationCharge,
+}
+
+impl StructuralRecoveredInventoryOutcome {
+    /// The recovered paths of a complete answer, nothing otherwise.
+    pub fn paths(&self) -> Option<&[ProjectFile]> {
+        match self {
+            Self::Complete(inventory) => Some(&inventory.paths),
+            _ => None,
+        }
+    }
+}
+
 /// What one provider's posting index would cover, measured before any fact is
 /// acquired.
 ///
@@ -82,11 +150,25 @@ pub struct StructuralIndexCensus {
     pub workspace_source_bytes: u64,
 }
 
-/// One file's length on disk, or zero when it cannot be measured.
-fn source_bytes(file: &ProjectFile) -> u64 {
-    std::fs::metadata(file.abs_path())
-        .map(|metadata| metadata.len())
-        .unwrap_or(0)
+/// One file's pinned length when known, otherwise its physical length as the
+/// project's own hook reports it, or zero when neither can be measured.
+/// Tree-backed projects have no physical census and are handled separately.
+fn source_bytes(project: &dyn Project, file: &ProjectFile, pinned_size: Option<u64>) -> u64 {
+    pinned_size.unwrap_or_else(|| {
+        project
+            .open_disk_file(file)
+            .and_then(|opened| opened.metadata())
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+    })
+}
+
+/// A point read distinguishes an unpublished source from an acquisition
+/// failure; neither can certify an empty census.
+pub enum StructuralUnreadItemPoint {
+    Regions(Vec<crate::analyzer::Range>),
+    Unpublished,
+    Unavailable,
 }
 
 pub trait StructuralFactProvider: Send + Sync {
@@ -161,6 +243,28 @@ pub trait StructuralFactProvider: Send + Sync {
     /// not held by this analyzer, is empty, or the adapter has no structural
     /// spec.
     fn structural_facts(&self, file: &ProjectFile) -> Option<Arc<FileFacts>>;
+
+    /// Canonical item regions whose emission and structural coverage have not
+    /// both been proven. None means acquisition failed, never an empty census.
+    fn structural_unread_item_regions(
+        &self,
+        _file: &ProjectFile,
+    ) -> Option<Vec<crate::analyzer::Range>> {
+        Some(Vec::new())
+    }
+
+    /// Point-read the census for an admitted source without materializing its
+    /// structural facts. A missing publication is unavailable, not empty.
+    fn structural_unread_item_regions_point(
+        &self,
+        file: &ProjectFile,
+        _source: &str,
+    ) -> StructuralUnreadItemPoint {
+        self.structural_unread_item_regions(file).map_or(
+            StructuralUnreadItemPoint::Unavailable,
+            StructuralUnreadItemPoint::Regions,
+        )
+    }
 
     /// Normalized facts plus the exact analyzer-generation cache outcome when
     /// the provider can report it. Third-party providers may retain the
@@ -239,10 +343,21 @@ pub trait StructuralFactProvider: Send + Sync {
 
     fn structural_supports_role(&self, role: Role) -> bool;
 
+    fn structural_supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        &[]
+    }
+
     /// Roles whose absence this provider's facts prove; see
     /// `StructuralSpec::certified_roles`.
     fn structural_certified_roles(&self) -> &'static [Role] {
         &[]
+    }
+
+    /// The spec that classifies this provider's literal spellings; see
+    /// `StructuralSpec::string_literal_has_no_str_value`. External providers
+    /// have none, so their value-less literals stay incomplete.
+    fn structural_literal_classifier(&self) -> Option<&'static dyn StructuralSpec> {
+        None
     }
 
     /// Whether exact normalized boolean-literal values are available. The
@@ -353,6 +468,90 @@ pub trait StructuralFactProvider: Send + Sync {
     fn snapshot_structural_index_cache(&self) -> Option<&StructuralFactSnapshotCache> {
         None
     }
+
+    /// The complete set of this provider's files whose parse needed error
+    /// recovery, read from the store's canonical structural publications
+    /// (#15246), with the same domain and digest content as the snapshot
+    /// posting index's recovered inventory: every analyzed file of this
+    /// provider, a file whose blob is mounted at two paths reported at both.
+    ///
+    /// The answer is bound to [`Self::structural_content_identity`] and fails
+    /// closed on the store path when any overlay exists (persisted blobs only)
+    /// or when a live mount lacks a current, complete structural publication.
+    /// The default is unavailable: third-party providers refuse, exactly as
+    /// an absent posting index refuses.
+    fn structural_recovered_inventory(
+        &self,
+        _ready_index: Option<&super::index::SnapshotStructuralIndex>,
+        _limits: StructuralRecoveredInventoryLimits,
+        _cancellation: &CancellationToken,
+    ) -> StructuralRecoveredInventoryOutcome {
+        StructuralRecoveredInventoryOutcome::Unavailable(
+            "structural provider publishes no recovered inventory",
+        )
+    }
+}
+
+/// Acquire the provider's recovered inventory and record the read for the
+/// active ledger (#15246). On a complete answer, including an empty one, this
+/// records the `StructuralRecoveredInventory` lookup and one read key per
+/// recovered file, so a cached unit notices recovery appearing in a file it
+/// never scanned; on any failure it records an unattributed read, so nothing
+/// reuses an answer that could not be attested. Replay calls
+/// [`StructuralFactProvider::structural_recovered_inventory`] directly and
+/// records nothing.
+pub fn recorded_structural_recovered_inventory(
+    analyzer: &dyn IAnalyzer,
+    provider: &dyn StructuralFactProvider,
+    ready_index: Option<&super::index::SnapshotStructuralIndex>,
+    limits: StructuralRecoveredInventoryLimits,
+    cancellation: &CancellationToken,
+) -> StructuralRecoveredInventoryOutcome {
+    let outcome = provider.structural_recovered_inventory(ready_index, limits, cancellation);
+    record_structural_recovered_inventory(analyzer, provider, &outcome);
+    outcome
+}
+
+/// Record an acquired answer, including a request-local shared answer.
+pub fn record_structural_recovered_inventory(
+    analyzer: &dyn IAnalyzer,
+    provider: &dyn StructuralFactProvider,
+    outcome: &StructuralRecoveredInventoryOutcome,
+) {
+    if !crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+        return;
+    }
+    let StructuralRecoveredInventoryOutcome::Complete(inventory) = outcome else {
+        analyzer.record_unattributed_read();
+        return;
+    };
+    let keys = {
+        let _attribution = crate::analyzer::ReadAttribution::for_receipt_verification().install();
+        crate::analyzer::without_project_reads(|| {
+            let authority = provider
+                .structural_selection_authority()
+                .filter(|_| provider.structural_inventory_complete())?;
+            let mut keys = vec![ReadKey::lookup(
+                LookupKind::StructuralRecoveredInventory,
+                LookupQuestion::StructuralRecovered {
+                    language: provider.structural_language(),
+                    authority,
+                },
+                inventory.digest,
+            )];
+            for file in &inventory.paths {
+                keys.push(provider.structural_file_read_key(file)?);
+            }
+            Some(keys)
+        })
+    };
+    let Some(keys) = keys else {
+        analyzer.record_unattributed_read();
+        return;
+    };
+    for key in keys {
+        analyzer.record_read(key);
+    }
 }
 
 /// Strict selected-file seed-domain observation for one provider invocation,
@@ -388,17 +587,36 @@ pub enum StructuralFactsCacheOutcome {
 pub enum StructuralSyntaxLimitedOutcome {
     Available(StructuralPreparedSyntax),
     Exceeded { minimum_source_bytes: usize },
+    Stopped(SyntaxPreparationStop),
     Cancelled,
     Unavailable,
 }
 
+impl StructuralSyntaxLimitedOutcome {
+    pub fn stop_cause(
+        &self,
+    ) -> Option<brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause> {
+        match self {
+            Self::Stopped(stop) => Some(stop.cause()),
+            _ => None,
+        }
+    }
+
+    pub fn stop_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Stopped(cause) => Some(cause.reason()),
+            _ => None,
+        }
+    }
+}
+
 /// By shape, like the prepared-syntax outcome it projects: an exceeded
-/// source limit and a cancellation stopped for this run's execution state.
+/// source limit, preparation stop, and cancellation depend on execution state.
 impl crate::analyzer::reuse_verdict::CarriesReuseVerdict for StructuralSyntaxLimitedOutcome {
     fn reuse_verdict(&self) -> crate::analyzer::reuse_verdict::ReuseVerdict {
         use crate::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
         match self {
-            Self::Exceeded { .. } | Self::Cancelled => {
+            Self::Exceeded { .. } | Self::Stopped(_) | Self::Cancelled => {
                 ReuseVerdict::ExecutionDependent(ExecutionCause::Other)
             }
             Self::Available(_) | Self::Unavailable => ReuseVerdict::Content,
@@ -447,7 +665,7 @@ pub enum StructuralFactsLimitedOutcome {
 
 #[derive(Debug)]
 pub enum StructuralSourceLimitedOutcome {
-    Available(Arc<str>),
+    Available(brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot),
     Exceeded { minimum_source_bytes: usize },
     Cancelled,
     Unavailable,
@@ -796,7 +1014,233 @@ impl StructuralFactsCache {
     }
 }
 
-impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
+impl TreeSitterAnalyzerCore {
+    /// The store-backed recovered inventory (#15246). Never served through
+    /// [`StructuralFactProvider::structural_facts`]: a live mount whose
+    /// publication is missing must fail closed, never be repaired by a reader.
+    fn recovered_inventory_from_store(
+        &self,
+        ready_index: Option<&super::index::SnapshotStructuralIndex>,
+        mut limits: StructuralRecoveredInventoryLimits,
+        cancellation: &CancellationToken,
+    ) -> StructuralRecoveredInventoryOutcome {
+        if cancellation.is_cancelled() {
+            return StructuralRecoveredInventoryOutcome::Cancelled;
+        }
+        let Some(identity) = self.structural_content_identity() else {
+            return StructuralRecoveredInventoryOutcome::Unavailable(
+                "structural provider states no content identity for its analyzed files",
+            );
+        };
+        if let Some(index) = ready_index.filter(|index| index.content_identity() == identity) {
+            let (digest, paths) = index.recovered_inventory();
+            return self.complete_recovered_inventory(identity, digest, paths);
+        }
+        if !self.adapter().produces_canonical_source_facts() {
+            return StructuralRecoveredInventoryOutcome::Unavailable(
+                "structural provider does not publish canonical source facts",
+            );
+        }
+        // Enumerate owned live mounts without analyzed_live_listing's dirty
+        // retries. A missing publication is an I4 refusal, never reader repair.
+        let live_paths = self.live_snapshot();
+        let mut mounts: Vec<_> = live_paths
+            .all_paths()
+            .filter(|mount| self.adapter_owns_file(mount, &live_paths))
+            .filter_map(|mount| {
+                crate::analyzer::common::rebase_project_file_to_root(mount, self.project().root())
+                    .map(|file| (file, mount))
+            })
+            .collect();
+        mounts.sort();
+        mounts.dedup_by(|left, right| left.0 == right.0);
+        let mut file_keys: Vec<(ProjectFile, BlobKey, GenerationId)> =
+            Vec::with_capacity(mounts.len());
+        let mut unique_keys = Vec::with_capacity(mounts.len());
+        let mut seen = std::collections::HashSet::new();
+        let mut missing = Vec::new();
+        for (file, mount) in mounts {
+            let Some(oid) = live_paths.validated_oid_for_path(mount) else {
+                missing.push(file);
+                continue;
+            };
+            let lang = self.adapter().storage_language_key_for_file(&file);
+            let Some(generation) = self.store_context.generations.get(lang).copied() else {
+                return StructuralRecoveredInventoryOutcome::Unavailable(
+                    "structural provider states no generation for its storage language",
+                );
+            };
+            let Some(variant) = crate::analyzer::IAnalyzer::selected_parse_variant(self, &file)
+            else {
+                missing.push(file);
+                continue;
+            };
+            let blob = BlobKey {
+                oid,
+                lang: lang.to_owned(),
+                variant,
+            };
+            if seen.insert(blob.clone()) {
+                unique_keys.push(blob.clone());
+            }
+            file_keys.push((file, blob, generation));
+        }
+        if !missing.is_empty() {
+            return StructuralRecoveredInventoryOutcome::MissingPublications(missing);
+        }
+        let inventory = match self
+            .store_context
+            .store
+            .structural_recovered_blob_inventory(
+                &unique_keys,
+                &self.store_context.generations,
+                cancellation,
+            ) {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                if cancellation.is_cancelled() {
+                    return StructuralRecoveredInventoryOutcome::Cancelled;
+                }
+                self.record_store_error(
+                    error.context("reading the structural recovered inventory"),
+                );
+                return StructuralRecoveredInventoryOutcome::Unavailable(
+                    "structural recovered inventory store read failed",
+                );
+            }
+        };
+        let missing: Vec<ProjectFile> = file_keys
+            .iter()
+            .filter(|(_, blob, _)| !inventory.published.contains(blob))
+            .map(|(file, ..)| file.clone())
+            .collect();
+        if !missing.is_empty() {
+            return StructuralRecoveredInventoryOutcome::MissingPublications(missing);
+        }
+        // Hydrate only the region-bearing blobs: their persisted facts carry
+        // the store's recovered regions with the callable-containment answer,
+        // which is exactly the content the posting index hashes per file.
+        let mut hasher = CanonicalHasher::new(b"bifrost-structural-recovered-inventory:v1");
+        let mut paths = Vec::new();
+        let mut digests = std::collections::HashMap::new();
+        for (file, blob, generation) in &file_keys {
+            if cancellation.is_cancelled() {
+                return StructuralRecoveredInventoryOutcome::Cancelled;
+            }
+            if !inventory.recovered.contains(blob) {
+                continue;
+            }
+            let digest = if let Some(digest) = digests.get(blob) {
+                *digest
+            } else {
+                let source = match self.source_snapshot_limited(file, limits.max_source_bytes) {
+                    Ok(Some((oid, snapshot))) if oid == blob.oid => {
+                        snapshot.into_source().to_string()
+                    }
+                    Err(PreparedSourceFailure::Exceeded(_)) => {
+                        return StructuralRecoveredInventoryOutcome::BudgetExceeded;
+                    }
+                    _ => {
+                        return StructuralRecoveredInventoryOutcome::Unavailable(
+                            "structural recovered inventory source unavailable",
+                        );
+                    }
+                };
+                limits.max_source_bytes = limits.max_source_bytes.saturating_sub(source.len());
+                let read = match self.store_context.store.load_structural_facts_rows_limited(
+                    blob,
+                    *generation,
+                    limits.max_fact_nodes,
+                    Some(cancellation),
+                ) {
+                    Ok(read) => read,
+                    Err(error) => {
+                        if cancellation.is_cancelled() {
+                            return StructuralRecoveredInventoryOutcome::Cancelled;
+                        }
+                        self.record_store_error(
+                            error.context("hydrating recovered structural facts"),
+                        );
+                        return StructuralRecoveredInventoryOutcome::Unavailable(
+                            "structural recovered inventory hydration failed",
+                        );
+                    }
+                };
+                let rows = match read {
+                brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Ready(rows) => rows,
+                brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Cancelled => {
+                    return StructuralRecoveredInventoryOutcome::Cancelled;
+                }
+                brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Exceeded { .. } => {
+                    return StructuralRecoveredInventoryOutcome::BudgetExceeded;
+                }
+                brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Unavailable => {
+                    return StructuralRecoveredInventoryOutcome::Unavailable(
+                        "structural recovered inventory facts unavailable",
+                    );
+                }
+            };
+                let facts = match FileFacts::from_persisted_rows(source, rows) {
+                    Ok(facts) => facts,
+                    Err(error) => {
+                        self.record_store_error(StoreError::new(format!(
+                            "invalid canonical structural facts: {error}"
+                        )));
+                        return StructuralRecoveredInventoryOutcome::Unavailable(
+                            "invalid canonical structural facts",
+                        );
+                    }
+                };
+                limits.max_fact_nodes = limits
+                    .max_fact_nodes
+                    .saturating_sub(facts.work_item_count());
+                let digest = facts.selection_digest();
+                digests.insert(blob.clone(), digest);
+                digest
+            };
+            hasher.field("path", rel_path_string(file).as_bytes());
+            hasher.field("facts", digest.as_bytes());
+            paths.push(file.clone());
+        }
+        if self.structural_content_identity() != Some(identity) {
+            return StructuralRecoveredInventoryOutcome::Stale;
+        }
+        if cancellation.is_cancelled() {
+            return StructuralRecoveredInventoryOutcome::Cancelled;
+        }
+        self.complete_recovered_inventory(
+            identity,
+            StableDigest::from_array(hasher.finish()),
+            paths,
+        )
+    }
+
+    fn complete_recovered_inventory(
+        &self,
+        identity: WorkspaceContentIdentity,
+        digest: StableDigest,
+        paths: Vec<ProjectFile>,
+    ) -> StructuralRecoveredInventoryOutcome {
+        let retained = std::mem::size_of::<StructuralRecoveredInventoryOutcome>()
+            + paths
+                .iter()
+                .map(|file| {
+                    std::mem::size_of::<ProjectFile>()
+                        + file.root().as_os_str().len()
+                        + file.rel_path().as_os_str().len()
+                })
+                .sum::<usize>();
+        StructuralRecoveredInventoryOutcome::Complete(StructuralRecoveredInventory {
+            identity,
+            digest,
+            paths,
+            charge: AllocationCharge::acquire(
+                self.store_context.store.retention_budget(),
+                retained,
+            ),
+        })
+    }
+
     fn canonical_structural_facts_with_outcome(
         &self,
         file: &ProjectFile,
@@ -815,12 +1259,7 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
 
         let build = || {
             let read = if let Some(key) = snapshot_key.as_ref() {
-                match self.load_structural_facts_rows_limited(
-                    key,
-                    STRUCTURAL_FACTS_VERSION,
-                    usize::MAX,
-                    None,
-                ) {
+                match self.load_structural_facts_rows_limited(key, usize::MAX, None) {
                     Ok(read) => Some(read),
                     Err(error) => {
                         self.record_store_error(
@@ -892,7 +1331,6 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
             let published = snapshot_key.as_ref().and_then(|key| {
                 match self.load_structural_facts_rows_limited(
                     key,
-                    STRUCTURAL_FACTS_VERSION,
                     usize::MAX,
                     None,
                 ) {
@@ -991,15 +1429,6 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
         self.adapter_owns_file(file, &self.live_path_snapshot())
     }
 
-    fn overlay_file_matches_indexed_oid(&self, file: &ProjectFile) -> bool {
-        let snapshot = self.live_path_snapshot();
-        self.project().read_source(file).ok().is_some_and(|source| {
-            git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
-                .ok()
-                .is_some_and(|oid| snapshot.validated_oid_for_path(file) == Some(oid))
-        })
-    }
-
     fn observe_selected_structural_seed_domain(
         &self,
         files: &[ProjectFile],
@@ -1008,52 +1437,15 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
         if files.is_empty() {
             return proof;
         }
-        let overlays = self.project().overlay_content();
-        let all_indexed_without_overlays =
-            overlays.is_none() && self.workspace_package_inventory_complete();
+        let all_indexed = self.workspace_package_inventory_complete();
         let mut refusals_loaded: Option<
             Result<Vec<crate::analyzer::tree_sitter_analyzer::SourceAdmissionRefusalRow>, ()>,
         > = None;
-        // Classify each selected overlay once (reading and hashing its buffer
-        // is not free). An overlay whose buffer differs from the indexed blob
-        // is scanned; one that matches joins the batched analyzed check below
-        // and is scanned only if that blob is not analyzed.
-        let selected_overlays = files
-            .iter()
-            .filter(|file| {
-                overlays.as_ref().is_some_and(|overlays| {
-                    overlays.entries().iter().any(|(path, _)| path == *file)
-                })
-            })
-            .map(|file| (file, self.overlay_file_matches_indexed_oid(file)))
-            .collect::<HashMap<_, _>>();
-        // One parsed-blob query for every selected file that is not a changed
-        // overlay, recording the same read keys as per-file `is_analyzed`.
-        let candidates = files
-            .iter()
-            .filter(|file| selected_overlays.get(file) != Some(&false))
-            .cloned()
-            .collect::<Vec<_>>();
-        let analyzed = crate::analyzer::CodeUnitIndex::retain_analyzed(self, &candidates)
+        let analyzed = crate::analyzer::CodeUnitIndex::retain_analyzed(self, files)
             .into_iter()
-            .collect::<HashSet<_>>();
-        let scanned_overlays = selected_overlays
-            .into_iter()
-            .filter(|(file, matches_oid)| !matches_oid || !analyzed.contains(*file))
-            .map(|(file, _)| file)
             .collect::<HashSet<_>>();
         for file in files {
-            if scanned_overlays.contains(file) {
-                // An unindexed overlay has live buffer content that must be
-                // scanned rather than answered from a stale warmed posting
-                // index. The scan extracts facts from the live buffer and
-                // records its content-keyed ReadKey::File{blob: overlay_oid};
-                // if the buffer itself cannot be read or parsed, the scan path
-                // emits a typed omission gap and marks execution dependence.
-                proof.requires_scan = true;
-                continue;
-            }
-            if analyzed.contains(file) || all_indexed_without_overlays {
+            if analyzed.contains(file) || all_indexed {
                 continue;
             }
             let refusals = refusals_loaded.get_or_insert_with(|| {
@@ -1101,15 +1493,15 @@ fn query_incomplete_for_refusal_row(
                 "fixed source admission limit for {:?}: {}",
                 row.file, row.reason
             )
-            .into_boxed_str(),
+            .into(),
         ),
         _ => crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
-            format!("{:?}: {}", row.file, row.reason).into_boxed_str(),
+            format!("{:?}: {}", row.file, row.reason).into(),
         ),
     }
 }
 
-impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
+impl StructuralFactProvider for TreeSitterAnalyzerCore {
     fn structural_language(&self) -> Language {
         self.adapter().language()
     }
@@ -1132,8 +1524,9 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
             && self.owns_structural_file(file)
     }
 
-    /// Measure the files from their own on-disk lengths, and the workspace
-    /// they share with the other providers the same way.
+    /// Measure files from their pinned source size when available, otherwise
+    /// from their own on-disk lengths, and measure the shared workspace the
+    /// same way.
     ///
     /// This is a prediction, not the analyzed text: hydrating every source to
     /// measure it exactly would cost as much as the build the prediction
@@ -1142,30 +1535,51 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
     /// shrink the estimate and therefore can only admit a build, never reject
     /// one that would have fitted.
     ///
-    /// The workspace total walks the project's own shared listing, so it costs
-    /// one `stat` per analyzable file and no source read. Without a listing
-    /// there is no denominator to apportion the shared memo budget with, so the
-    /// whole census is unavailable and the cache falls back to its fixed share.
+    /// The workspace total reads the request's pinned Manual listing when it
+    /// has one, and otherwise walks the project's shared listing; either way it
+    /// consults all registered pinned language sources, so sibling languages
+    /// contribute to the denominator without reading source bodies. Without a
+    /// listing there is no denominator to apportion the shared memo budget
+    /// with, so the whole census is unavailable and the cache falls back to its
+    /// fixed share.
+    ///
+    /// A tree-backed project (one with a host external context) reads objects,
+    /// not files, and its census remains unavailable so the fixed share
+    /// applies.
     fn structural_index_census(&self, files: &[ProjectFile]) -> Option<StructuralIndexCensus> {
-        let listing = self.project().all_files_shared().ok()?;
-        let analyzer_languages = self.project().analyzer_languages();
-        let analyzable: Vec<&ProjectFile> = listing
-            .iter()
-            .filter(|file| analyzer_languages.contains(&file.language()))
-            .collect();
-        let carried = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
-        let workspace_source_bytes = analyzable
-            .par_iter()
-            .map(|file| carried.run(|| source_bytes(file)))
-            .sum();
-        let source_bytes = files
-            .par_iter()
-            .map(|file| carried.run(|| source_bytes(file)))
-            .sum();
-        Some(StructuralIndexCensus {
-            files: files.len() as u64,
-            source_bytes,
-            workspace_source_bytes,
+        crate::analyzer::without_project_reads(|| {
+            let project = self.project();
+            if project.host_external_context().is_some() {
+                return None;
+            }
+            let listing = match crate::analyzer::i_analyzer::current_outer_request()
+                .and_then(|request| request.manual_listing())
+            {
+                Some(listing) => Arc::clone(listing.files()),
+                None => project.all_files_shared().ok()?,
+            };
+            let analyzer_languages = project.analyzer_languages();
+            let analyzable: Vec<&ProjectFile> = listing
+                .iter()
+                .filter(|file| analyzer_languages.contains(&file.language()))
+                .collect();
+            let pinned_source_size = self.pinned_source_size_reader();
+            let size_for =
+                |file: &ProjectFile| source_bytes(project, file, pinned_source_size(file));
+            let carried = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
+            let workspace_source_bytes = analyzable
+                .par_iter()
+                .map(|file| carried.run(|| size_for(file)))
+                .sum();
+            let source_bytes = files
+                .par_iter()
+                .map(|file| carried.run(|| size_for(file)))
+                .sum();
+            Some(StructuralIndexCensus {
+                files: files.len() as u64,
+                source_bytes,
+                workspace_source_bytes,
+            })
         })
     }
 
@@ -1217,7 +1631,7 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
                 // persisted or in-memory canonical result.
                 self.record_reads(|sink| self.record_selected_file_key(sink, file, snapshot.0));
             }
-            StructuralSourceLimitedOutcome::Available(snapshot.1.into_source())
+            StructuralSourceLimitedOutcome::Available(snapshot.1)
         }
     }
 
@@ -1248,10 +1662,79 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
                     minimum_source_bytes: exceeded.minimum_source_bytes(),
                 }
             }
+            PreparedSyntaxLimitedOutcome::Stopped(cause) => {
+                StructuralSyntaxLimitedOutcome::Stopped(cause)
+            }
             PreparedSyntaxLimitedOutcome::Cancelled => StructuralSyntaxLimitedOutcome::Cancelled,
             PreparedSyntaxLimitedOutcome::Unavailable
             | PreparedSyntaxLimitedOutcome::Refused(_) => {
                 StructuralSyntaxLimitedOutcome::Unavailable
+            }
+        }
+    }
+
+    fn structural_unread_item_regions(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<Vec<crate::analyzer::Range>> {
+        if !self.adapter().has_structural_item_regions() {
+            return Some(Vec::new());
+        }
+        let facts = self.structural_facts(file)?;
+        match self.structural_unread_item_regions_point(file, facts.source()) {
+            StructuralUnreadItemPoint::Regions(regions) => Some(regions),
+            StructuralUnreadItemPoint::Unpublished | StructuralUnreadItemPoint::Unavailable => None,
+        }
+    }
+
+    fn structural_unread_item_regions_point(
+        &self,
+        file: &ProjectFile,
+        source: &str,
+    ) -> StructuralUnreadItemPoint {
+        if !self.adapter().has_structural_item_regions() {
+            return StructuralUnreadItemPoint::Regions(Vec::new());
+        }
+        // Use only a retained canonical parse or already-published item rows.
+        // In particular, an anchor-negative scan must not hydrate FileFacts.
+        if let Some(state) = self.cached_canonical_source_state(file, source) {
+            return match state.source_facts.as_ref() {
+                Some(facts) => StructuralUnreadItemPoint::Regions(
+                    self.adapter().structural_unread_item_regions(facts),
+                ),
+                None => StructuralUnreadItemPoint::Unavailable,
+            };
+        }
+        let Some(oid) = self.content_oid_of(file, source) else {
+            return StructuralUnreadItemPoint::Unavailable;
+        };
+        let Some(generation) = self
+            .store_context
+            .generations
+            .get(self.adapter().storage_language_key_for_file(file))
+            .copied()
+        else {
+            return StructuralUnreadItemPoint::Unavailable;
+        };
+        let cancellation = self.active_query_cancellation();
+        let keep_going = || {
+            !cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        };
+        match self.adapter().stored_structural_unread_item_regions(
+            self.store_context.store.as_ref(),
+            oid,
+            generation,
+            source,
+            &keep_going,
+        ) {
+            Ok(Some(regions)) => StructuralUnreadItemPoint::Regions(regions),
+            Ok(None) if keep_going() => StructuralUnreadItemPoint::Unpublished,
+            Ok(None) => StructuralUnreadItemPoint::Unavailable,
+            Err(error) => {
+                self.record_store_error(error.context("loading canonical item-macro regions"));
+                StructuralUnreadItemPoint::Unavailable
             }
         }
     }
@@ -1423,7 +1906,6 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
                 };
                 let read = match self.load_structural_facts_rows_limited(
                     &key,
-                    STRUCTURAL_FACTS_VERSION,
                     max_fact_nodes,
                     cancellation,
                 ) {
@@ -1492,15 +1974,28 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
                 cancellation,
             ) {
                 LimitedFileFacts::Complete(facts) => facts,
-                LimitedFileFacts::CompleteWithNodeIndex { facts, .. } => facts,
+                LimitedFileFacts::CompleteWithNodeIndex { .. } => {
+                    unreachable!("ordinary extraction does not request an index")
+                }
                 LimitedFileFacts::Exceeded { minimum_fact_nodes } => {
                     return StructuralFactsLimitedOutcome::Exceeded { minimum_fact_nodes };
+                }
+                LimitedFileFacts::IndexOverflow => {
+                    return StructuralFactsLimitedOutcome::Exceeded {
+                        minimum_fact_nodes: (u32::MAX as usize).saturating_add(1),
+                    };
                 }
                 LimitedFileFacts::Cancelled => {
                     return StructuralFactsLimitedOutcome::Cancelled;
                 }
                 LimitedFileFacts::Unavailable => {
                     return StructuralFactsLimitedOutcome::Unavailable;
+                }
+                LimitedFileFacts::MissingPreprocessor => {
+                    unreachable!("this extraction has no memory admission")
+                }
+                LimitedFileFacts::Memory(_) => {
+                    unreachable!("this extraction has no memory admission")
                 }
             };
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -1581,14 +2076,25 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
     fn structural_supports_role(&self, role: Role) -> bool {
         self.adapter().structural_spec().is_some_and(|spec| {
             spec.supports_role(role)
-                && (!role.has_coverage() || !spec.certified_role_kinds(role).is_empty())
+                && (!role.list_match_checks_coverage()
+                    || !spec.certified_role_kinds(role).is_empty())
         })
+    }
+
+    fn structural_supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        self.adapter()
+            .structural_spec()
+            .map_or(&[], |spec| spec.supported_kind_roles())
     }
 
     fn structural_certified_roles(&self) -> &'static [Role] {
         self.adapter()
             .structural_spec()
             .map_or(&[], |spec| spec.certified_roles())
+    }
+
+    fn structural_literal_classifier(&self) -> Option<&'static dyn StructuralSpec> {
+        self.adapter().structural_spec()
     }
 
     fn structural_supports_boolean_literal_value(&self) -> bool {
@@ -1678,7 +2184,7 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
     fn structural_selection_authority(
         &self,
     ) -> Option<crate::analyzer::semantic::ids::StableDigest> {
-        Some(TreeSitterAnalyzer::structural_selection_authority(self))
+        Some(TreeSitterAnalyzerCore::structural_selection_authority(self))
     }
 
     fn structural_inventory_complete(&self) -> bool {
@@ -1705,6 +2211,252 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
     fn snapshot_structural_index_cache(&self) -> Option<&StructuralFactSnapshotCache> {
         Some(self.structural_index_cache())
     }
+
+    fn structural_recovered_inventory(
+        &self,
+        ready_index: Option<&super::index::SnapshotStructuralIndex>,
+        limits: StructuralRecoveredInventoryLimits,
+        cancellation: &CancellationToken,
+    ) -> StructuralRecoveredInventoryOutcome {
+        // Acquisition dependencies are represented by the inventory lookup
+        // and recovered-file keys, recorded by the shared wrapper. Internal
+        // listing and hydration reads must not broaden that dependency set.
+        let _attribution = crate::analyzer::ReadAttribution::for_receipt_verification().install();
+        crate::analyzer::without_project_reads(|| {
+            self.recovered_inventory_from_store(ready_index, limits, cancellation)
+        })
+    }
+}
+
+impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
+    fn structural_language(&self) -> Language {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_language(&**self)
+    }
+    fn structural_recorded_argument_modes(
+        &self,
+    ) -> &'static [brokk_bifrost_core::analyzer::structural::facts::ArgumentMode] {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_recorded_argument_modes(
+            &**self,
+        )
+    }
+    fn structural_files(&self) -> Vec<ProjectFile> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_files(&**self)
+    }
+    fn structural_claims_file(&self, file: &ProjectFile) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_claims_file(&**self, file)
+    }
+    fn structural_index_census(&self, files: &[ProjectFile]) -> Option<StructuralIndexCensus> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_index_census(&**self, files)
+    }
+    fn structural_source(&self, file: &ProjectFile) -> Option<String> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_source(&**self, file)
+    }
+    fn structural_source_limited(
+        &self,
+        file: &ProjectFile,
+        max_source_bytes: usize,
+        cancellation: Option<&CancellationToken>,
+    ) -> StructuralSourceLimitedOutcome {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_source_limited(
+            &**self,
+            file,
+            max_source_bytes,
+            cancellation,
+        )
+    }
+    fn structural_syntax_limited(
+        &self,
+        file: &ProjectFile,
+        max_source_bytes: usize,
+        cancellation: Option<&CancellationToken>,
+    ) -> StructuralSyntaxLimitedOutcome {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_syntax_limited(
+            &**self,
+            file,
+            max_source_bytes,
+            cancellation,
+        )
+    }
+    fn structural_unread_item_regions(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<Vec<crate::analyzer::Range>> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_unread_item_regions(
+            &**self, file,
+        )
+    }
+    fn structural_unread_item_regions_point(
+        &self,
+        file: &ProjectFile,
+        source: &str,
+    ) -> StructuralUnreadItemPoint {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_unread_item_regions_point(
+            &**self, file, source,
+        )
+    }
+    fn structural_facts(&self, file: &ProjectFile) -> Option<Arc<FileFacts>> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_facts(&**self, file)
+    }
+    fn structural_facts_with_outcome(
+        &self,
+        file: &ProjectFile,
+    ) -> (Option<Arc<FileFacts>>, StructuralFactsCacheOutcome) {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_facts_with_outcome(
+            &**self, file,
+        )
+    }
+    fn structural_enclosing_code_units(
+        &self,
+        file: &ProjectFile,
+        ranges: &[Range],
+    ) -> Option<Vec<Option<CodeUnit>>> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_enclosing_code_units(
+            &**self, file, ranges,
+        )
+    }
+    fn structural_facts_limited(
+        &self,
+        file: &ProjectFile,
+        source: &str,
+        max_fact_nodes: usize,
+        cancellation: Option<&CancellationToken>,
+    ) -> StructuralFactsLimitedOutcome {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_facts_limited(
+            &**self,
+            file,
+            source,
+            max_fact_nodes,
+            cancellation,
+        )
+    }
+    fn structural_extraction_count(&self) -> u64 {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_extraction_count(&**self)
+    }
+    fn structural_hydration_count(&self) -> u64 {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_hydration_count(&**self)
+    }
+    fn structural_supports_kind(&self, kind: NormalizedKind) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_kind(&**self, kind)
+    }
+    fn structural_emitted_kinds(&self) -> Vec<NormalizedKind> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_emitted_kinds(&**self)
+    }
+    fn structural_supports_declaration_modifiers(&self, kind: NormalizedKind) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_declaration_modifiers(&**self, kind)
+    }
+    fn structural_supports_declaration_type_kind(&self, kind: NormalizedKind) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_declaration_type_kind(&**self, kind)
+    }
+    fn structural_supports_role(&self, role: Role) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_role(&**self, role)
+    }
+    fn structural_supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supported_kind_roles(&**self)
+    }
+    fn structural_certified_roles(&self) -> &'static [Role] {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_certified_roles(&**self)
+    }
+    fn structural_literal_classifier(&self) -> Option<&'static dyn StructuralSpec> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_literal_classifier(&**self)
+    }
+    fn structural_supports_boolean_literal_value(&self) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_boolean_literal_value(&**self)
+    }
+    fn structural_supports_unsafe_context(&self) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_unsafe_context(
+            &**self,
+        )
+    }
+    fn structural_supports_async_callable_value(&self) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_async_callable_value(
+            &**self,
+        )
+    }
+    fn structural_supports_string_literal_value(&self) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_string_literal_value(
+            &**self,
+        )
+    }
+    fn structural_supports_assignment_shape(&self) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_assignment_shape(
+            &**self,
+        )
+    }
+    fn structural_supports_integer_literal_value(&self) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_integer_literal_value(&**self)
+    }
+    fn structural_supports_duplicate_dictionary_keys(&self) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_duplicate_dictionary_keys(&**self)
+    }
+    fn structural_supports_occurrence_role(&self, role: OccurrenceRole) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_occurrence_role(
+            &**self, role,
+        )
+    }
+    fn structural_supports_environment_axis(&self, axis: EnvironmentAxis) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_environment_axis(
+            &**self, axis,
+        )
+    }
+    fn structural_supports_materialization_axis(&self, axis: MaterializationAxis) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_materialization_axis(
+            &**self, axis,
+        )
+    }
+    fn structural_supports_edge_axis(&self, axis: EdgeAxis) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_edge_axis(
+            &**self, axis,
+        )
+    }
+    fn structural_supports_identity_axis(&self, axis: IdentityAxis) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_identity_axis(
+            &**self, axis,
+        )
+    }
+    fn structural_supports_route_relation(&self, relation: RouteHopKind) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_route_relation(
+            &**self, relation,
+        )
+    }
+    fn structural_content_identity(&self) -> Option<WorkspaceContentIdentity> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_content_identity(&**self)
+    }
+    fn structural_selection_authority(
+        &self,
+    ) -> Option<crate::analyzer::semantic::ids::StableDigest> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_selection_authority(&**self)
+    }
+    fn structural_inventory_complete(&self) -> bool {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_inventory_complete(&**self)
+    }
+    fn structural_selected_seed_domain_proof(
+        &self,
+        selected_files: &[ProjectFile],
+    ) -> StructuralSeedDomainProof {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_selected_seed_domain_proof(
+            &**self,
+            selected_files,
+        )
+    }
+    fn structural_file_read_key(&self, file: &ProjectFile) -> Option<crate::analyzer::ReadKey> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_file_read_key(&**self, file)
+    }
+    fn snapshot_structural_index_cache(&self) -> Option<&StructuralFactSnapshotCache> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::snapshot_structural_index_cache(&**self)
+    }
+    fn structural_recovered_inventory(
+        &self,
+        ready_index: Option<&super::index::SnapshotStructuralIndex>,
+        limits: StructuralRecoveredInventoryLimits,
+        cancellation: &CancellationToken,
+    ) -> StructuralRecoveredInventoryOutcome {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_recovered_inventory(
+            &**self,
+            ready_index,
+            limits,
+            cancellation,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1724,6 +2476,31 @@ mod tests {
             CompactRows::from_parts(vec![0], Vec::new()),
             Vec::new(),
         )
+    }
+
+    #[test]
+    fn structural_census_uses_known_pinned_size_when_disk_open_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project: Arc<dyn Project> =
+            Arc::new(crate::analyzer::FilesystemProject::new(&root).unwrap());
+        let budget = RetentionBudget::for_tests();
+        let listing = Ok(
+            brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                Arc::new(std::collections::BTreeSet::new()),
+                Arc::new(Vec::new()),
+            ),
+        );
+        let pinned = crate::analyzer::project_read_facade::with_live_empty_pinned_sources(
+            Arc::clone(&project),
+            listing,
+            &budget,
+        );
+        let file = ProjectFile::new(root, "src/pinned.rs");
+
+        assert!(pinned.open_disk_file(&file).is_err());
+        assert_eq!(source_bytes(pinned.as_ref(), &file, Some(137)), 137);
+        assert_eq!(source_bytes(pinned.as_ref(), &file, None), 0);
     }
 
     #[test]

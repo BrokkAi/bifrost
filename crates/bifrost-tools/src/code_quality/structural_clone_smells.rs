@@ -63,7 +63,19 @@ pub struct ReportStructuralCloneSmellsResult {
     pub structured: StructuredQualityFindings,
 }
 
+crate::code_quality::impl_read_completed_quality_report!(ReportStructuralCloneSmellsResult);
+
 pub fn report_structural_clone_smells(
+    analyzer: &dyn IAnalyzer,
+    params: ReportStructuralCloneSmellsParams,
+) -> ReportStructuralCloneSmellsResult {
+    crate::code_quality::with_read_completion(analyzer, || {
+        structural_clone_smells_report(analyzer, params)
+    })
+}
+
+/// The report before its scope's read completion is folded in.
+fn structural_clone_smells_report(
     analyzer: &dyn IAnalyzer,
     params: ReportStructuralCloneSmellsParams,
 ) -> ReportStructuralCloneSmellsResult {

@@ -15,8 +15,6 @@ use crate::analyzer::semantic::ContentIdentity;
 use crate::analyzer::semantic::EvidenceCompleteness;
 use crate::analyzer::semantic::EvidenceId;
 
-use crate::analyzer::semantic::OverlaySnapshotId;
-
 use crate::analyzer::semantic::ProcedureHandle;
 
 use crate::analyzer::semantic::ProcedureSemantics;
@@ -41,8 +39,6 @@ use crate::analyzer::semantic::WorkspaceMountId;
 
 use crate::analyzer::semantic::WorkspaceRelativePath;
 
-use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceOrigin;
-
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
@@ -55,8 +51,6 @@ use brokk_bifrost_core::analyzer::reuse_verdict::{
 use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_core::hash::HashSet;
 use std::collections::VecDeque;
-use std::mem::size_of;
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatementEntryOpen {
@@ -101,23 +95,9 @@ impl StatementEntryIndex {
             prepared.dialect().language(),
             prepared.parse_variant(),
         );
-        let revision_matches = match (key.revision(), prepared.origin()) {
-            (SourceRevision::Disk { content: expected }, PreparedSourceOrigin::Disk) => {
-                content == expected
-            }
-            (
-                SourceRevision::Overlay {
-                    content: expected,
-                    snapshot,
-                },
-                PreparedSourceOrigin::Overlay,
-            ) => {
-                content == expected
-                    && prepared.overlay_revision().is_some_and(|overlay| {
-                        OverlaySnapshotId::hash_bytes(overlay.get().to_le_bytes()) == snapshot
-                    })
-            }
-            _ => false,
+        let revision_matches = match key.revision() {
+            SourceRevision::Disk { content: expected } => content == expected,
+            SourceRevision::Overlay { .. } => false,
         };
         if key.mount() != WorkspaceMountId::from_root(file.root())
             || key.path() != &path
@@ -165,7 +145,11 @@ pub enum StatementVerdict {
     Open(&'static str),
 }
 
-/// CodeQL-style first visible node of an unreachable control-flow region.
+/// CodeQL-style first visible node of an unreachable control-flow region: the
+/// earliest proven-unreachable statement. Predecessors are executable CFG
+/// edges plus structural statement succession, which continues through an
+/// unreachable abrupt exit. An Open statement before it is never first itself;
+/// an unreachable statement behind such an Open one makes this Open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionFirstVerdict {
     First,
@@ -188,6 +172,15 @@ pub struct StatementAssessment {
     pub kind: &'static str,
     pub verdict: StatementVerdict,
     pub region_first: Option<RegionFirstVerdict>,
+    /// Number of statements of the same file whose source text is
+    /// byte-identical to this statement's and that start earlier (ties by end).
+    /// Every node the grammar classifies as a statement counts, except the body
+    /// of a nested procedure, including statements outside any callable. It is
+    /// computed from syntax alone, so it does not depend on verdicts, on which
+    /// procedures were assessed or on which rows a query keeps: a finding
+    /// anchor can join a positive count to its basis, and a withheld sibling
+    /// statement cannot shift it.
+    pub source_occurrence: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -406,21 +399,4 @@ pub fn scan_control_evidence(
         }
     }
     Ok(None)
-}
-
-#[doc(hidden)]
-pub fn weight_statement_assessments(
-    _key: &(
-        crate::analyzer::semantic::SemanticArtifactMaterializationId,
-        crate::analyzer::semantic::ProcedureId,
-    ),
-    value: &Arc<StatementAssessments>,
-) -> u32 {
-    let size = size_of::<StatementAssessments>().saturating_add(
-        value
-            .rows
-            .capacity()
-            .saturating_mul(size_of::<StatementAssessment>()),
-    );
-    size.clamp(1, u32::MAX as usize) as u32
 }

@@ -259,3 +259,31 @@ const CVSS_SEVERITY_POLICY: &str = r#"(policy
                           :scope vulnerable-system
                           :evidence-refs [policy:self]
                           :rationale "Input reaches the vulnerable system over the network")])))"#;
+
+#[test]
+fn entry_point_binding_is_atomic_and_execution_only_has_no_source_fields() {
+    let root = project(
+        r#"taint :mode may :sources (endpoint-set) :sinks (endpoint-set)
+        :entry-points (endpoint-set :entries [(entry-point :id handler :selector (rql (function)))])"#,
+        "",
+    );
+    let entry = &root["analysis"]["entry_points"]["entries"][0];
+    assert!(entry.get("parameter").is_none(), "{entry:?}");
+    assert!(entry.get("labels").is_none(), "{entry:?}");
+    for fields in [
+        ":parameter (argument :index 0)",
+        ":labels [raw]",
+        ":parameter (argument :index 0) :labels []",
+        ":parameter return-value :labels [raw]",
+    ] {
+        let source = format!(
+            r#"(policy :id "test.entry" :name "Entry" :message "M" :severity warning
+            :analysis (analysis :type taint :mode may :sources (endpoint-set) :sinks (endpoint-set)
+            :entry-points (endpoint-set :entries [(entry-point :id handler :selector (rql (function)) {fields})])))"#
+        );
+        assert!(
+            parse_rqlp_source(&source, PolicySourceIdentity::new("entry.rqlp")).is_err(),
+            "accepted {fields}"
+        );
+    }
+}

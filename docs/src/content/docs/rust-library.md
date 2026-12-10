@@ -19,7 +19,7 @@ That produces a dependency like:
 
 ```toml
 [dependencies]
-brokk-bifrost = "0.15.5"
+brokk-bifrost = "0.16.0"
 ```
 
 For local development against a checkout, use a path dependency:
@@ -159,7 +159,7 @@ reference](/reference/rust-api/).
 | --- | --- |
 | `WorkspaceAnalyzer` | Build a workspace-backed analyzer with default multi-language routing. |
 | `IAnalyzer` | Trait for common analyzer operations. |
-| `FilesystemProject`, `FileSetProject`, `OverlayProject`, `MultiRootProject` | Project backends for different file-source shapes. |
+| `FilesystemProject`, `FileSetProject`, `MultiRootProject` | Project backends for different file-source shapes. |
 | `ProjectFile`, `CodeUnit`, `DeclarationInfo`, `Language`, `Range` | Core source and symbol model types. |
 | `AnalyzerConfig` | Analyzer settings, including per-language dependency evidence. |
 | `SearchToolsService`, `ToolOutput`, `SearchToolsServiceError` | In-process access to the same tool implementations exposed over MCP. |

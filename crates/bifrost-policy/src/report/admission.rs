@@ -42,6 +42,16 @@ impl PolicyReportBuilder {
         &mut self,
         candidates: &std::collections::HashMap<PolicyId, PolicyRun>,
     ) -> Result<(), PolicyReportBuilderError> {
+        self.with_sample_transaction(|builder, samples| {
+            builder.fit_resident_finding_metadata_candidate(candidates, samples)
+        })
+    }
+
+    fn fit_resident_finding_metadata_candidate(
+        &mut self,
+        candidates: &std::collections::HashMap<PolicyId, PolicyRun>,
+        samples: &mut brokk_bifrost_policy_api::GapSiteTransaction,
+    ) -> Result<(), PolicyReportBuilderError> {
         self.ensure_evaluation_ready()?;
         let mut metadata = vec![0; self.runs.len()];
         for (index, metadata_bytes) in metadata.iter_mut().enumerate() {
@@ -55,7 +65,9 @@ impl PolicyReportBuilder {
                 if bytes <= self.budget.per_policy().max_retained_report_bytes() {
                     break;
                 }
-                if !self.omit_resident_subject(index) {
+                if !samples.omit(&mut self.runs, index)
+                    && !self.omit_resident_subject(index, samples)
+                {
                     return Err(PolicyReportBuilderError::PolicySkeletonExceeded {
                         retained_bytes: bytes,
                         max_bytes: self.budget.per_policy().max_retained_report_bytes(),
@@ -74,7 +86,12 @@ impl PolicyReportBuilder {
             {
                 Ok(()) => return Ok(()),
                 Err(error @ PolicyReportBuilderError::BatchRetentionExceeded { .. }) => {
-                    while trim_index > 0 && !self.omit_resident_subject(trim_index - 1) {
+                    if self.omit_batch_gap_site(samples) {
+                        // The admission envelope excludes sample heap, so the
+                        // reserved metadata does not change when it is trimmed.
+                        continue;
+                    }
+                    while trim_index > 0 && !self.omit_resident_subject(trim_index - 1, samples) {
                         trim_index -= 1;
                     }
                     if trim_index == 0 {
@@ -96,6 +113,16 @@ impl PolicyReportBuilder {
     pub fn retain_policy_findings(
         &mut self,
         policies: Vec<Vec<PolicyFinding>>,
+    ) -> Result<Vec<PolicyFinding>, PolicyReportBuilderError> {
+        self.with_sample_transaction(|builder, samples| {
+            builder.retain_policy_findings_candidate(policies, samples)
+        })
+    }
+
+    fn retain_policy_findings_candidate(
+        &mut self,
+        policies: Vec<Vec<PolicyFinding>>,
+        samples: &mut brokk_bifrost_policy_api::GapSiteTransaction,
     ) -> Result<Vec<PolicyFinding>, PolicyReportBuilderError> {
         self.ensure_evaluation_ready()?;
         assert!(
@@ -188,11 +215,13 @@ impl PolicyReportBuilder {
         .saturating_add(self.reviews_extra())
         .saturating_add(self.outstanding_skeleton_allowance)
         .saturating_add(self.emergency_allowance);
+        // The display sample is admitted after findings and other report data.
+        let sample_bytes: usize = self.runs.iter().map(PolicyRun::gap_sites_heap_bytes).sum();
         let reserved = metadata.iter().copied().fold(0usize, usize::saturating_add);
         let mut batch_left = self
             .budget
             .max_retained_report_bytes()
-            .saturating_sub(base.saturating_add(reserved));
+            .saturating_sub(base.saturating_sub(sample_bytes).saturating_add(reserved));
         let mut policy_left = self
             .runs
             .iter()
@@ -203,6 +232,7 @@ impl PolicyReportBuilder {
                     .max_retained_report_bytes()
                     .saturating_sub(
                         self.policy_retained_bytes(&self.runs, i)
+                            .saturating_sub(self.runs[i].gap_sites_heap_bytes())
                             .saturating_add(metadata[i])
                             .saturating_add(PER_POLICY_INCOMPLETE_REASON_ALLOWANCE),
                     )
@@ -348,6 +378,34 @@ impl PolicyReportBuilder {
             let descriptor_bytes = self
                 .policy_retained_bytes(&self.runs, index)
                 .saturating_sub(old_size);
+            // Reclaim sample bytes only when the selected prefix needs them.
+            while descriptor_bytes.saturating_add(run.retained_size())
+                > self.budget.per_policy().max_retained_report_bytes()
+                && run.omit_last_gap_site()
+            {}
+            while batch_bytes
+                .saturating_sub(old_size)
+                .saturating_add(run.retained_size())
+                > self.budget.max_retained_report_bytes()
+            {
+                if run.omit_last_gap_site() {
+                    continue;
+                }
+                let mut reclaimed = false;
+                for other in (0..self.runs.len()).rev().filter(|&i| i != index) {
+                    let before = self.runs[other].retained_size();
+                    if samples.omit(&mut self.runs, other) {
+                        batch_bytes = batch_bytes
+                            .saturating_sub(before)
+                            .saturating_add(self.runs[other].retained_size());
+                        reclaimed = true;
+                        break;
+                    }
+                }
+                if !reclaimed {
+                    break;
+                }
+            }
             let policy_bytes = descriptor_bytes.saturating_add(run.retained_size());
             let next_batch = batch_bytes
                 .saturating_sub(old_size)
@@ -361,7 +419,7 @@ impl PolicyReportBuilder {
                 Some(error) if count == 0 => return Err(error),
                 None => {
                     run.set_retained_report_bytes(policy_bytes);
-                    self.runs[index] = run;
+                    samples.replace_run(&mut self.runs, index, run);
                     batch_bytes = next_batch;
                 }
                 Some(_) => {
@@ -380,6 +438,16 @@ impl PolicyReportBuilder {
                     run.mark_inconclusive(PolicyIncompleteReason::ReportRetentionBudget);
                     run.reconcile_subject_findings(&original_counts, self.budget.per_policy())
                         .map_err(PolicyReportBuilderError::RunBudgetViolation)?;
+                    while descriptor_bytes.saturating_add(run.retained_size())
+                        > self.budget.per_policy().max_retained_report_bytes()
+                        && run.omit_last_gap_site()
+                    {}
+                    while batch_bytes
+                        .saturating_sub(old_size)
+                        .saturating_add(run.retained_size())
+                        > self.budget.max_retained_report_bytes()
+                        && run.omit_last_gap_site()
+                    {}
                     batch_bytes = batch_bytes
                         .saturating_sub(old_size)
                         .saturating_add(run.retained_size());
@@ -388,7 +456,7 @@ impl PolicyReportBuilder {
                         return Err(error);
                     }
                     run.set_retained_report_bytes(policy_bytes);
-                    self.runs[index] = run;
+                    samples.replace_run(&mut self.runs, index, run);
                 }
             }
             omitted.extend(dropped);
@@ -427,7 +495,13 @@ fn admission_metadata_bytes<'a>(
     }
     let mut envelope = run.clone();
     envelope.reserve_admission_metadata(&findings, &OMISSION_DIMENSIONS);
-    envelope.retained_size().saturating_sub(run.retained_size())
+    envelope
+        .retained_size()
+        .saturating_sub(envelope.gap_sites_heap_bytes())
+        .saturating_sub(
+            run.retained_size()
+                .saturating_sub(run.gap_sites_heap_bytes()),
+        )
 }
 
 /// Allocate integer-byte max-min shares, then redistribute indivisible slack

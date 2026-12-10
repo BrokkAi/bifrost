@@ -27,6 +27,7 @@ use brokk_bifrost_core::analyzer::usages::outcome::GraphFailureReason;
 use brokk_bifrost_core::analyzer::usages::outcome::GraphUsageOutcome;
 
 use brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec;
+use brokk_bifrost_core::cancellation::CancellationToken;
 
 use brokk_bifrost_analysis::analyzer::usages::traits::UsageQueryResolver;
 
@@ -45,7 +46,7 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 
 use brokk_bifrost_core::hash::HashSet;
-use brokk_bifrost_php::graph::extractor::scan_file;
+use brokk_bifrost_php::graph::extractor::{PhpScanStop, scan_file};
 use brokk_bifrost_php::graph::hits::push_override_declaration_hit;
 use brokk_bifrost_php::graph::inverted::scan_php_file;
 use brokk_bifrost_php::graph::resolver::{PhpHierarchyIndex, TargetKind, TargetSpec};
@@ -113,24 +114,47 @@ impl<'a> UsageQueryResolver<'a> for PhpQueryResolver<'a> {
         // so the same inputs give the same answer.
         let mut ordered: Vec<&ProjectFile> = files.iter().collect();
         ordered.sort_unstable();
+        let fallback = CancellationToken::default();
+        let cancellation = scan_scope.cancellation().unwrap_or(&fallback);
+        let mut failures = Vec::new();
         for file in ordered {
             if scan_scope.is_cancelled() {
                 break;
             }
-            scan_file(self.php, source, file, &spec, hierarchy, &mut hits);
+            match scan_file(
+                self.php,
+                source,
+                file,
+                &spec,
+                hierarchy,
+                &mut hits,
+                cancellation,
+            ) {
+                Ok(()) => {}
+                Err(PhpScanStop::Omitted(failure)) => failures.push(failure),
+                Err(PhpScanStop::Cancelled) => break,
+            }
             let external_callsites =
                 brokk_bifrost_core::analyzer::usages::common::external_usage_hit_count(&hits);
             if external_callsites > max_usages {
-                return GraphUsageOutcome::Resolved(FuzzyResult::TooManyCallsites {
-                    short_name: target.short_name().to_string(),
-                    total_callsites: external_callsites,
-                    limit: max_usages,
-                    sample_hits: hits,
-                });
+                return GraphUsageOutcome::source_incomplete(
+                    target,
+                    FuzzyResult::TooManyCallsites {
+                        short_name: target.short_name().to_string(),
+                        total_callsites: external_callsites,
+                        limit: max_usages,
+                        sample_hits: hits,
+                    },
+                    failures,
+                );
             }
         }
 
-        GraphUsageOutcome::Resolved(FuzzyResult::success(target.clone(), hits))
+        GraphUsageOutcome::source_incomplete(
+            target,
+            FuzzyResult::success(target.clone(), hits),
+            failures,
+        )
     }
 }
 

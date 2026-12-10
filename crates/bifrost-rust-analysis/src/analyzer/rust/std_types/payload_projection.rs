@@ -232,6 +232,10 @@ fn operand_family<'s>(
             "call_expression" => {
                 let function = call_function_target(node.child_by_field_name("function")?);
                 if let Some(fact) = proof.standard_constructor_fact(source, function) {
+                    node.child_by_field_name("arguments")?;
+                    if fact.arity == 0 || call_arguments(node).len() != fact.arity {
+                        return None;
+                    }
                     return match fact.constructs {
                         "Result" => Some("Result"),
                         "Option" => Some("Option"),
@@ -586,7 +590,12 @@ pub(crate) fn select(
                     let Some(fact) = proof.standard_constructor_fact(&source, function) else {
                         continue;
                     };
-                    if !matches!(fact.constructs, "Result" | "Option") {
+                    if fact.arity == 0
+                        || node.child_by_field_name("arguments").is_none()
+                        || call_arguments(node).len() != fact.arity
+                        || call.arguments.len() != fact.arity
+                        || !matches!(fact.constructs, "Result" | "Option")
+                    {
                         continue;
                     }
                     affected = true;
@@ -851,4 +860,36 @@ pub(crate) fn select(
         value: selected,
         work,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+    use brokk_bifrost_core::analyzer::model::{Language, ProjectFile};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16103: None() was admitted as an Option payload constructor"
+    )]
+    fn unit_variant_call_does_not_supply_a_payload_family() {
+        let text = "fn probe() { let _ = None(); let _ = Some(); let _ = Some(1); let _ = Ok(/* comment */ 1); }";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", text)]);
+        let analyzer = fixture.analyzer().analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let proof = RustTypeProof::new(analyzer).expect("Rust proof");
+        let source = proof.source(&file).expect("prepared source");
+        let mut answers = Vec::new();
+        for written in ["None()", "Some()", "Some(1)", "Ok(/* comment */ 1)"] {
+            let start = text.find(written).expect("written call");
+            let node = source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, start + written.len())
+                .expect("call node");
+            assert_eq!(node.kind(), "call_expression");
+            answers.push(operand_family(&proof, &source, node));
+        }
+        assert_eq!(answers, [None, None, Some("Option"), Some("Result")]);
+    }
 }

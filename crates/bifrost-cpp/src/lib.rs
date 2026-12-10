@@ -17,7 +17,7 @@
 //! [`brokk_bifrost_core::analyzer::CodeUnitIndex`] plus the memoized C++
 //! products the language logic resolves through. `analyzer/cpp/` in
 //! `brokk-bifrost-analysis` keeps the shim: the `CppAnalyzer` struct with its
-//! bounded moka caches, three `OnceLock` cells, one `PoolSafeMemo` and six
+//! budgeted caches and cells, plus six
 //! `test-support` counters, the `CodeUnitIndex` impl carrying the #1134
 //! reconciliation overlay, the `IAnalyzer` impl, the `CppAdapter` forwarding
 //! shell, the SPI block, and the downcasts that produce the arguments.
@@ -56,3 +56,29 @@ pub use knowledge::CppKnowledge;
 
 #[cfg(test)]
 mod grammar_test_support;
+
+#[cfg(test)]
+mod paren_recovery_tests {
+    #[test]
+    fn comment_only_parentheses_unwrap_missing_operand() {
+        use brokk_bifrost_core::analyzer::tree_walk::{
+            expression_target_node, named_children_iter, unwrap_parenthesized_expression,
+        };
+        let source = "int x = (/* only */);";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut stack = vec![tree.root_node()];
+        let wrapper = loop {
+            let node = stack.pop().expect("parenthesized expression");
+            if node.kind() == "parenthesized_expression" {
+                break node;
+            }
+            stack.extend(named_children_iter(node));
+        };
+        assert!(expression_target_node(wrapper).is_missing());
+        assert!(unwrap_parenthesized_expression(wrapper).is_missing());
+    }
+}

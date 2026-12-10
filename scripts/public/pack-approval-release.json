@@ -1,10 +1,10 @@
 {
   "channel": "public-semantic-packs",
   "repository": "BrokkAi/bifrost-packs",
-  "releaseTag": "packs/v0.16.0",
-  "assetName": "bifrost.public.packs-0.16.0-native.tar.gz",
-  "archiveSha256": "12ea4b37bfa3530b7473bd27aeabcbd401188bc1a369191fae44c3ba56bd6958",
-  "inventoryPath": "crates/bifrost-semantic/pack-approval/default-inventory.json",
+  "releaseTag": "packs/v0.19.0",
+  "assetName": "bifrost.public.packs-0.19.0-native.tar.gz",
+  "archiveSha256": "91d63f42af5cef991e065860dd047577a42eac957da8b6749a68aa1508e3b703",
+  "inventoryPath": "crates/bifrost-semantic-model/pack-approval/default-inventory.json",
   "retainedReleases": [
     {
       "releaseTag": "packs/v0.14.0",
@@ -15,6 +15,21 @@
       "releaseTag": "packs/v0.15.0",
       "assetName": "bifrost.public.packs-0.15.0-native.tar.gz",
       "archiveSha256": "7421ad60d21d322aca49a027407f5f256b9151d51f2026aec9c5c1bccee79b3f"
+    },
+    {
+      "releaseTag": "packs/v0.16.0",
+      "assetName": "bifrost.public.packs-0.16.0-native.tar.gz",
+      "archiveSha256": "12ea4b37bfa3530b7473bd27aeabcbd401188bc1a369191fae44c3ba56bd6958"
+    },
+    {
+      "releaseTag": "packs/v0.17.0",
+      "assetName": "bifrost.public.packs-0.17.0-native.tar.gz",
+      "archiveSha256": "b32cc848a33aea4e704398852134634c9f64a692cab01fb6de2f842eb4ddfde6"
+    },
+    {
+      "releaseTag": "packs/v0.18.0",
+      "assetName": "bifrost.public.packs-0.18.0-native.tar.gz",
+      "archiveSha256": "8b472f4fc45604eef5b84c5d4545955a20af2aaa8d9e67895b9f44a314a6db0d"
     }
   ]
 }

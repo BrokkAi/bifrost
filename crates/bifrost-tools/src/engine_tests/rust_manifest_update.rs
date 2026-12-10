@@ -66,53 +66,39 @@ mod rust_manifest_update_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn observe(workspace: &WorkspaceAnalyzer) -> Observed {
-        let store = workspace.store().expect("the workspace has a store");
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace
+                .store()
+                .expect("the workspace has a store")
+                .as_ref(),
+        );
         let conn = store.read_conn().unwrap();
-        let crates = rows(
-            &conn,
-            "SELECT t.crate_name || ' ' || t.target_kind || ' ' || t.edition \
-         || ' complete=' || t.inventory_complete || ' cfg=' || json(t.cfg_atoms) \
-         FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) \
-         WHERE v.valid_until IS NULL ORDER BY 1",
-        );
-        let modules = rows(
-            &conn,
-            "SELECT t.crate_name || ' ' || t.target_kind || ' ' || m.container_path || ' ' \
-         || s.rel_path || ' ' || m.placement \
-         FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) \
-         JOIN rust_crate_containers m USING(topology_id) \
-         JOIN rust_crate_container_sources s USING(topology_id, container_path) \
-         WHERE v.valid_until IS NULL ORDER BY 1",
-        );
-        let dependencies = rows(
-            &conn,
-            "SELECT t.crate_name || ' ' || t.target_kind || ' -> ' || d.extern_name || ' ' \
-         || d.boundary || ' ' || d.dependency_kind || ' ' \
-         || coalesce((SELECT t2.crate_name FROM rust_crate_versions v2 \
-              JOIN rust_crate_topologies t2 USING(topology_id) \
-              WHERE v2.valid_until IS NULL AND v2.crate_key = d.dependency_crate_key), '-') \
-         FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) \
-         JOIN rust_crate_dependencies d USING(topology_id) \
-         WHERE v.valid_until IS NULL ORDER BY 1",
-        );
-        let imports = rows(
-            &conn,
-            "SELECT t.crate_name || ' ' || i.module_path || ' ' || i.bound_name || ' => ' \
-         || coalesce((SELECT t2.crate_name FROM rust_crate_versions v2 \
-              JOIN rust_crate_topologies t2 USING(topology_id) \
-              WHERE v2.valid_until IS NULL AND v2.crate_key = i.target_crate_key), '-') \
-         || ' ' || i.target_module_path || ' ' || i.target_name \
-         FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) \
-         JOIN rust_crate_imports i USING(topology_id) \
-         WHERE v.valid_until IS NULL ORDER BY 1",
-        );
-        let gaps = rows(
-            &conn,
-            "SELECT t.crate_name || ' ' || g.gap_kind || ' ' || g.subject \
-         FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) \
-         JOIN rust_crate_gaps g USING(topology_id) \
-         WHERE v.valid_until IS NULL ORDER BY 1",
-        );
+        let crates = rows(&conn,
+            "SELECT t.crate_name || ' ' || t.target_kind || ' ' || t.edition || ' complete=' || t.inventory_complete || ' cfg=' || json(t.cfg_atoms)
+             FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+             WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY 1");
+        let modules = rows(&conn,
+            "SELECT t.crate_name || ' ' || t.target_kind || ' ' || placement.container_path || ' ' || member.rel_path || ' ' || attributes.placement
+             FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+             JOIN resolution_unit_summary_placements placement USING(summary_id)
+             JOIN resolution_unit_summary_members member USING(summary_id,member_ordinal)
+             JOIN rust_resolution_unit_summary_placement_attributes_surface attributes USING(summary_id,container_path,member_ordinal)
+             WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY 1");
+        let dependencies = rows(&conn,
+            "SELECT t.crate_name || ' ' || t.target_kind || ' -> ' || d.extern_name || ' ' || d.availability || ' ' || d.kind || ' ' || coalesce((SELECT t2.crate_name FROM resolution_unit_summary_versions v2 JOIN rust_resolution_unit_summary_contexts t2 USING(summary_id) WHERE v2.lang='rust' AND v2.valid_until IS NULL AND v2.unit_key=d.assigned_key), '-')
+             FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+             JOIN rust_resolution_unit_summary_dependencies d USING(summary_id)
+             WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY 1");
+        let imports = rows(&conn,
+            "SELECT t.crate_name || ' ' || i.module_path || ' ' || i.bound_name || ' => ' || coalesce((SELECT t2.crate_name FROM resolution_unit_summary_versions v2 JOIN rust_resolution_unit_summary_contexts t2 USING(summary_id) WHERE v2.lang='rust' AND v2.valid_until IS NULL AND v2.unit_key=i.target_unit_key), '-') || ' ' || i.target_module_path || ' ' || i.target_name
+             FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+             JOIN rust_resolution_unit_summary_import_routes i USING(summary_id)
+             WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY 1");
+        let gaps = rows(&conn,
+            "SELECT t.crate_name || ' ' || g.gap_kind || ' ' || g.subject
+             FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+             JOIN rust_resolution_unit_summary_gaps g USING(summary_id)
+             WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY 1");
         let manifests = rows(
             &conn,
             "SELECT v.rel_path || ': ' || CAST(s.source_bytes AS TEXT) \

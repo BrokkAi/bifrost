@@ -1,5 +1,8 @@
 //! Storage-neutral resolution algebra and diagnostic contract.
 pub mod completion_reasons;
+pub mod frozen_reason;
+pub use frozen_reason::{FrozenLabel, FrozenReason, ReasonLabel, SemanticLabel, UnlistedLabel};
+pub mod memo;
 pub mod model;
 pub use model::*;
 fn never_cancelled() -> bool {

@@ -1,16 +1,5 @@
-//! The memoizing half of the shared JS/TS provider policy, and the one downcast
-//! that produces a source.
-//!
-//! The resolution policy itself moved to `brokk-bifrost-js-ts`; what stays here
-//! is everything that touches the moka bucket. `JsTsMemoCaches` is instance
-//! state on the two analyzers -- five moka caches and three
-//! `PoolSafeMemo`s -- and moka is deliberately not a dependency of the language
-//! crate, exactly as `analyzer/go/imports.rs`, `analyzer/java/imports.rs` and
-//! `analyzer/csharp/imports.rs` keep their own get-then-insert wrappers here and
-//! call the crate for the uncached work.
-//!
-//! Both analyzers hold the same bucket type behind an `Arc`, so these are shared
-//! free functions over [`JsTsMemoSource`] rather than duplicated methods.
+//! Budgeted, read-attributed query memos shared by the JavaScript and
+//! TypeScript analyzers. The language crate supplies the uncached computations.
 
 use crate::analyzer::js_ts::cache::JsTsMemoCaches;
 use brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer;
@@ -41,46 +30,110 @@ use brokk_bifrost_core::hash::HashMap;
 use super::cache::AttributedCache;
 use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
-use brokk_bifrost_core::analyzer::weighted_cache::{
-    weight_code_unit_vec_by_unit, weight_project_file_set,
-};
+use brokk_bifrost_core::analyzer::weighted_cache::weight_project_file_set;
 use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_js_ts::graph::resolver::{
     JsTsUsageIndex, build_jsts_usage_index, build_jsts_usage_index_with_cancellation,
 };
 
 use brokk_bifrost_js_ts::providers::{
-    self, JsTsSource, compute_direct_ancestors, compute_relevant_imports,
+    self, JsTsSource, compute_direct_ancestors_with_index, direct_supertype_spellings,
     resolve_import_target_files, resolve_imported_code_units,
 };
 use std::convert::Infallible;
 use std::hash::Hash;
 use std::sync::Arc;
 
+struct ReceiverMemoReceipt(brokk_bifrost_analysis::analyzer::common::QueryCacheCompletionReceipt);
+impl brokk_bifrost_js_ts::providers::JsTsReceiverMemoReceipt for ReceiverMemoReceipt {
+    fn replay(&self) {
+        self.0.replay();
+    }
+    fn reusable(&self) -> bool {
+        self.0.reusable()
+    }
+    fn retained_bytes(&self) -> usize {
+        self.0.retained_bytes()
+    }
+}
+
+pub(crate) fn capture_receiver_memo(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    build: &mut dyn FnMut(),
+) -> Option<Arc<dyn brokk_bifrost_js_ts::providers::JsTsReceiverMemoReceipt>> {
+    let (_, receipt) =
+        brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(analyzer, build);
+    Some(Arc::new(ReceiverMemoReceipt(
+        receipt.into_completion_receipt(),
+    )))
+}
+
 const MAX_USAGE_INDEX_RECEIPT_BYTES: usize = 64 * 1024 * 1024;
 
-pub(crate) fn alias_resolver<A: brokk_bifrost_analysis::analyzer::LanguageAdapter>(
-    inner: &brokk_bifrost_analysis::analyzer::TreeSitterAnalyzer<A>,
+pub(crate) fn alias_resolver(
+    inner: &brokk_bifrost_analysis::analyzer::TreeSitterAnalyzerCore,
 ) -> Arc<brokk_bifrost_js_ts::tsconfig::AliasResolver> {
     let recorder =
         brokk_bifrost_analysis::analyzer::workspace_authority::js_ts_configuration_read_recorder(
             inner,
             inner.adapter().language(),
         );
+    let attribution = inner.clone_for_read_attribution();
+    let capture_identity = Arc::new(move || {
+        let capability =
+            brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(&attribution);
+        capability
+            .is_capturing()
+            .then(|| capability.capture_identity())
+            .flatten()
+    });
+    let admission_analyzer = inner.clone_for_read_attribution();
+    let selected_listing = std::sync::OnceLock::new();
+    let source_admission = Arc::new(move |file: &ProjectFile| {
+        use brokk_bifrost_analysis::analyzer::read_ledger::{
+            FactSubject, LookupKind, LookupQuestion, WorkspaceFactFamily,
+        };
+        let membership = admission_analyzer.store_context.membership.as_ref()?;
+        let selected = membership.contains_selected_source(file)?;
+        let digest = (*selected_listing.get_or_init(|| membership.selected_listing_digest()))?;
+        admission_analyzer.record_read(ReadKey::lookup(
+            LookupKind::WorkspaceFact,
+            LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::WorkspaceFileListing,
+                language: Language::None,
+                subject: FactSubject::Whole,
+            },
+            digest,
+        ));
+        Some(selected)
+    });
     Arc::new(
-        brokk_bifrost_js_ts::tsconfig::AliasResolver::new(inner.shared_project())
-            .with_configuration_read_recorder(recorder),
+        brokk_bifrost_js_ts::tsconfig::AliasResolver::new_budgeted(
+            inner.shared_project(),
+            inner.analyzer_store().retention_budget(),
+        )
+        .with_configuration_read_recorder(recorder)
+        .with_read_capability(
+            brokk_bifrost_analysis::analyzer::workspace_authority::erased_read_capability(
+                Arc::new(inner.clone_for_read_attribution()),
+            ),
+        )
+        .with_capture_identity(capture_identity)
+        .with_source_admission(source_admission),
     )
 }
 
 /// A JS/TS source that also owns its memo bucket.
 ///
 /// The crate-side [`JsTsSource`] deliberately cannot name `JsTsMemoCaches`
-/// (it is moka-backed). This supertrait is the analysis-side extension the
+/// (it is analysis-owned). This supertrait is the analysis-side extension the
 /// caching wrappers below need, implemented by both analyzers as one field
 /// accessor.
 pub(crate) trait JsTsMemoSource: JsTsSource {
     fn memo_caches(&self) -> &JsTsMemoCaches;
+
+    fn usage_failure_memo(&self) -> Option<Arc<UsageFailureMemo>>;
+    fn usage_cancelled(&self) -> bool;
 
     /// Return the analyzer that owns this memo bucket's request-scoped reads.
     ///
@@ -91,39 +144,166 @@ pub(crate) trait JsTsMemoSource: JsTsSource {
     fn analyzer(&self) -> &dyn IAnalyzer;
 }
 
+pub(crate) struct UsageFailure {
+    receipt: brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
+}
+
+impl brokk_bifrost_core::domain_memo::ReplayEntry for UsageFailure {}
+impl brokk_bifrost_core::retention_budget::RetainedBytes for UsageFailure {
+    fn retained_bytes(&self) -> usize {
+        self.receipt.allocated_bytes() + std::mem::size_of::<Self>()
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct UsageFailureKey {
+    request: u64,
+    generation: u64,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for UsageFailureKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+brokk_bifrost_core::domain_memo_set! {
+    pub(crate) struct UsageFailureMemo {
+        failures: brokk_bifrost_core::domain_memo::ReplayingRegion<UsageFailureKey, UsageFailure>,
+    }
+}
+
 fn memoized_value<K, V>(
     host: &dyn JsTsMemoSource,
     cache: &AttributedCache<K, V>,
     key: &K,
-    weight: impl FnOnce(&K, &Arc<V>) -> u32,
+    _weight: impl FnOnce(&K, &Arc<V>) -> u32,
     build: impl FnOnce() -> V,
-) -> Arc<V>
+) -> V
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
-    V: Send + Sync + 'static,
+    V: Clone + Send + Sync + brokk_bifrost_core::retention_budget::RetainedBytes + 'static,
 {
+    let cache_owner = cache;
     let value = cache
         .read(&memo_attribution(host.analyzer()), |cache, capture| {
-            if let Some(entry) = cache.get(key) {
+            if let Some(entry) = AttributedCache::get_entry(cache, key) {
                 return Ok::<_, Infallible>(entry);
             }
             let mut install = false;
-            let entry = Arc::new(capture.build_weighted(|| {
+            let entry = capture.build_weighted(|| {
                 let result = brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
                     host.analyzer(),
                     || Arc::new(build()),
                 );
                 install = result.is_ok();
                 let value = result.unwrap_or_else(|value| value);
-                let bytes = weight(key, &value) as usize;
+                let bytes = brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(
+                    value.as_ref(),
+                ) + 256;
                 (value, bytes)
-            }));
+            });
             if install {
-                cache.insert(key.clone(), Arc::clone(&entry));
+                Ok(cache_owner.retain_entry(cache, key.clone(), entry))
+            } else {
+                Ok(Arc::new(entry))
             }
-            Ok(entry)
         })
         .expect("infallible memo build");
+    (**value).clone()
+}
+
+fn memoized_accounted_value(
+    host: &dyn JsTsMemoSource,
+    cache: &super::cache::ImportedUnitsCache,
+    key: &ProjectFile,
+    build: impl FnOnce() -> HashSet<CodeUnit>,
+) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
+    let mut hit = false;
+    let value = cache
+        .read(&memo_attribution(host.analyzer()), |region, capture| {
+            if let Some(entry) = super::cache::ImportedUnitsCache::get_entry(region, key) {
+                hit = true;
+                return Ok::<_, Infallible>(entry);
+            }
+            let mut install = false;
+            let entry = capture.build_weighted(|| {
+                let result = brokk_bifrost_analysis::analyzer::common::replayable_query_cache_value(
+                    host.analyzer(),
+                    || {
+                        let units = build();
+                        let bytes =
+                            brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(
+                                &units,
+                            ) + 512;
+                        Arc::new(
+                            brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                                cache.budget(),
+                                units,
+                                bytes,
+                            ),
+                        )
+                    },
+                );
+                use brokk_bifrost_core::retention_budget::SelfCharged;
+                let admitted = result.is_ok();
+                let value = result.unwrap_or_else(|value| value);
+                install = admitted && value.value().allocation_charge().is_charged();
+                // The payload owns its charge; the entry charges only its receipt.
+                // The self-charged slot includes the payload in eviction weight.
+                let bytes = value.allocated_receipt_bytes() + 256;
+                (Arc::new(super::cache::ImportedUnitsValue(value)), bytes)
+            });
+            Ok(if install {
+                cache.retain_entry(region, key.clone(), entry)
+            } else {
+                Arc::new(entry)
+            })
+        })
+        .expect("infallible memo build");
+    if hit {
+        for reason in value.0.incomplete_reasons() {
+            host.analyzer().record_query_incomplete(reason.clone());
+        }
+    }
+    Arc::clone(value.0.value())
+}
+
+/// Build the lock/manifest version view once per analyzer generation and
+/// replay the existing workspace inventory and file reads to every capture.
+pub(crate) fn npm_version_inventory(
+    host: &dyn JsTsMemoSource,
+) -> Arc<super::dependency_evidence::WorkspaceNpmVersions> {
+    let cache = &host.memo_caches().npm_versions;
+    let value = cache
+        .read(&memo_attribution(host.analyzer()), |region, capture| {
+            if let Some(entry) = AttributedCache::get_entry(region, &()) {
+                return Ok::<_, Infallible>(entry);
+            }
+            let mut install = false;
+            let entry = capture.build_weighted(|| {
+                let result = brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
+                    host.analyzer(),
+                    || {
+                        Arc::new(super::dependency_evidence::workspace_npm_versions(
+                            host.project(),
+                        ))
+                    },
+                );
+                install = result.is_ok();
+                let value = result.unwrap_or_else(|value| value);
+                let bytes = brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(
+                    value.as_ref(),
+                ) + 256;
+                (value, bytes)
+            });
+            Ok(if install {
+                cache.retain_entry(region, (), entry)
+            } else {
+                Arc::new(entry)
+            })
+        })
+        .expect("infallible npm version memo build");
     Arc::clone(&value)
 }
 
@@ -164,19 +344,9 @@ pub(crate) fn imported_code_units_of(
     token: QueryToken<'_>,
     file: &ProjectFile,
 ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
-    memoized_value(
-        host,
-        &host.memo_caches().imported_code_units,
-        file,
-        |_, units| brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(units),
-        || {
-            brokk_bifrost_core::retention_budget::Accounted::uncharged(resolve_imported_code_units(
-                host,
-                file,
-                host.import_info_of(token, file),
-            ))
-        },
-    )
+    memoized_accounted_value(host, &host.memo_caches().imported_code_units, file, || {
+        resolve_imported_code_units(host, file, host.import_info_of(token, file))
+    })
 }
 
 /// The file-keyed provider memo already owns the complete import answer.
@@ -195,7 +365,7 @@ pub(crate) fn referencing_files_of(
     token: QueryToken<'_>,
     file: &ProjectFile,
 ) -> HashSet<ProjectFile> {
-    (*memoized_value(
+    memoized_value(
         host,
         &host.memo_caches().referencing_files,
         file,
@@ -203,13 +373,13 @@ pub(crate) fn referencing_files_of(
         || {
             let reverse_index = super::workspace_facts::reverse_imports(host, token);
             reverse_index
+                .replay()
                 .index
                 .get(file)
                 .map(|files| (**files).clone())
                 .unwrap_or_default()
         },
-    ))
-    .clone()
+    )
 }
 
 pub(crate) fn import_infos_for_files(
@@ -225,21 +395,6 @@ pub(crate) fn imported_files_from_infos(
     imports: &[ImportInfo],
 ) -> Option<HashSet<ProjectFile>> {
     providers::imported_files_from_infos(host, file, imports)
-}
-
-pub(crate) fn relevant_imports_for(
-    host: &dyn JsTsMemoSource,
-    token: QueryToken<'_>,
-    code_unit: &CodeUnit,
-) -> HashSet<String> {
-    (*memoized_value(
-        host,
-        &host.memo_caches().relevant_imports,
-        code_unit,
-        super::cache::weight_string_set,
-        || compute_relevant_imports(host, token, code_unit),
-    ))
-    .clone()
 }
 
 /// `imports` is intentionally unused, for the same reason as `imported_code_units_from_infos` above:
@@ -260,40 +415,18 @@ pub(crate) fn could_import_file(
 /// the shared usages candidate walker checks -- unbounded per-call cost on a large workspace, never
 /// cached before this.
 ///
-/// `get_with` (not get-then-insert): `could_import_file` runs unconditionally for every candidate in
-/// the parallelized workspace-wide import-graph walk, so two worker threads can miss the cache for
-/// the same file at once. `get_with` guarantees only one thread ever runs the resolution closure per
-/// key, matching `PythonAnalyzer::resolve_import_target_files`'s equivalent fix.
-fn resolved_import_target_files(
+pub(super) fn resolved_import_target_files(
     host: &dyn JsTsMemoSource,
     token: QueryToken<'_>,
     file: &ProjectFile,
-) -> Arc<HashSet<ProjectFile>> {
-    let value = host
-        .memo_caches()
-        .imported_target_files
-        .read(&memo_attribution(host.analyzer()), |cache, capture| {
-            if let Some(entry) = cache.get(file) {
-                return Ok::<_, Infallible>(entry);
-            }
-            let mut install = false;
-            let entry = Arc::new(capture.build_weighted(|| {
-                let result = brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
-                    host.analyzer(),
-                    || Arc::new(resolve_import_target_files(host, token, file)),
-                );
-                install = result.is_ok();
-                let value = result.unwrap_or_else(|value| value);
-                let bytes = weight_project_file_set(file, &value) as usize;
-                (value, bytes)
-            }));
-            if install {
-                cache.insert(file.clone(), Arc::clone(&entry));
-            }
-            Ok(entry)
-        })
-        .expect("infallible import target build");
-    Arc::clone(&value)
+) -> HashSet<ProjectFile> {
+    memoized_value(
+        host,
+        &host.memo_caches().imported_target_files,
+        file,
+        weight_project_file_set,
+        || resolve_import_target_files(host, token, file),
+    )
 }
 
 // --- Skeletons -------------------------------------------------------------
@@ -311,16 +444,65 @@ pub(crate) fn get_direct_ancestors(
     host: &dyn JsTsMemoSource,
     code_unit: &CodeUnit,
 ) -> HierarchyAnswer {
-    HierarchyAnswer::complete(
-        (*memoized_value(
-            host,
-            &host.memo_caches().direct_ancestors,
-            code_unit,
-            weight_code_unit_vec_by_unit,
-            || compute_direct_ancestors(host, code_unit),
-        ))
-        .clone(),
-    )
+    get_direct_ancestors_with(host, code_unit, |index, spellings| {
+        compute_direct_ancestors_with_index(host, code_unit, index, spellings)
+    })
+}
+
+fn get_direct_ancestors_with(
+    host: &dyn JsTsMemoSource,
+    code_unit: &CodeUnit,
+    resolve: impl FnOnce(&JsTsUsageIndex, &[String]) -> Vec<CodeUnit>,
+) -> HierarchyAnswer {
+    use brokk_bifrost_core::analyzer::capabilities::HierarchyOpenReason;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
+    use brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason;
+    let Some(spellings) = direct_supertype_spellings(host, code_unit) else {
+        return HierarchyAnswer::incomplete(HierarchyOpenReason::MemberFamily(
+            MemberFamilyReason::ProviderUnavailable,
+        ));
+    };
+    if spellings.is_empty() {
+        return HierarchyAnswer::complete(Vec::new());
+    }
+    let key = (code_unit.clone(), spellings);
+    let cache = &host.memo_caches().direct_ancestors;
+    let value = cache.read(&memo_attribution(host.analyzer()), |region, capture| {
+        if let Some(entry) = AttributedCache::get_entry(region, &key) {
+            return Ok(entry);
+        }
+        let mut install = false;
+        let entry = capture.try_build_weighted(|| {
+            let fill =
+                brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(host.analyzer());
+            let Some(index) = host.complete_usage_index(None) else {
+                host.record_read_gap(QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "JS/TS usage index unavailable".into(),
+                ));
+                return Err(());
+            };
+            let value = Arc::new(resolve(&index, &key.1));
+            install = fill.is_complete();
+            if !fill.is_operationally_complete() {
+                return Err(());
+            }
+            let bytes =
+                brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(value.as_ref())
+                    + 256;
+            Ok::<_, ()>((value, bytes))
+        })?;
+        if install {
+            Ok(cache.retain_entry(region, key, entry))
+        } else {
+            Ok(Arc::new(entry))
+        }
+    });
+    match value {
+        Ok(value) => HierarchyAnswer::complete((**value).clone()),
+        Err(()) => HierarchyAnswer::incomplete(HierarchyOpenReason::MemberFamily(
+            MemberFamilyReason::ProviderUnavailable,
+        )),
+    }
 }
 
 pub(crate) fn get_direct_descendants(
@@ -360,7 +542,12 @@ pub(crate) fn get_direct_descendants_within(
             ..HierarchyAnswer::complete(Vec::new())
         });
     };
-    let answer = descendants.index.answer(code_unit);
+    let answer = descendants
+        .replay()
+        .as_ref()
+        .expect("present descendants")
+        .index
+        .answer(code_unit);
     if !answer.is_complete() {
         // The answer carries its open candidates; see `complete_descendant_query`.
         host.analyzer().record_unattributed_read();
@@ -372,15 +559,56 @@ pub(crate) fn get_direct_descendants_within(
 
 fn memoized_usage_index(
     host: &dyn JsTsMemoSource,
+    cancellation: Option<&CancellationToken>,
     build_parallel: impl FnOnce() -> Option<JsTsUsageIndex>,
     build_serial: impl FnOnce() -> Option<JsTsUsageIndex>,
-) -> Option<Arc<JsTsUsageIndex>> {
-    memoized_usage_index_with_receipt_limit(
-        host,
-        MAX_USAGE_INDEX_RECEIPT_BYTES,
-        build_parallel,
-        build_serial,
-    )
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>> {
+    let cache = &host.memo_caches().jsts_usage_index;
+    if let Some(index) = cache.get(&(), || memo_attribution(host.analyzer())) {
+        return Some(Arc::clone(&index));
+    }
+    let build = || {
+        memoized_usage_index_with_receipt_limit(
+            host,
+            MAX_USAGE_INDEX_RECEIPT_BYTES,
+            build_parallel,
+            build_serial,
+        )
+    };
+    let Some(memo) = host.usage_failure_memo() else {
+        return build();
+    };
+    let cancelled =
+        || host.usage_cancelled() || cancellation.is_some_and(CancellationToken::is_cancelled);
+    if cancelled() {
+        return build();
+    }
+    let Some(request) = brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request()
+    else {
+        return build();
+    };
+    let key = UsageFailureKey {
+        request: request.id(),
+        generation: host.analyzer().project().analysis_generation(),
+    };
+    if memo
+        .failures
+        .get(&key, |failure| failure.receipt.replay())
+        .is_some()
+    {
+        return None;
+    }
+    let (index, receipt) =
+        brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(host.analyzer(), build);
+    if index.is_none()
+        && !cancelled()
+        && host.analyzer().project().analysis_generation() == key.generation
+        && receipt.request_memo_admissible()
+        && receipt.allocated_bytes() <= MAX_USAGE_INDEX_RECEIPT_BYTES
+    {
+        memo.failures.insert(key, UsageFailure { receipt });
+    }
+    index
 }
 
 fn memoized_usage_index_with_receipt_limit(
@@ -388,44 +616,68 @@ fn memoized_usage_index_with_receipt_limit(
     receipt_byte_limit: usize,
     build_parallel: impl FnOnce() -> Option<JsTsUsageIndex>,
     build_serial: impl FnOnce() -> Option<JsTsUsageIndex>,
-) -> Option<Arc<JsTsUsageIndex>> {
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>> {
+    use brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache;
+    let caches = host.memo_caches();
+    let cache = &caches.jsts_usage_index;
     let attribution = memo_attribution(host.analyzer());
-    let index = host
-        .memo_caches()
-        .jsts_usage_index
-        .read(&attribution, |memo, capture| {
-            memo.get_or_build_while(
+    let index = cache
+        .read(&attribution, |region, capture| {
+            if let Some(entry) = BudgetedReplayingAccountedCache::get_entry(region, &()) {
+                return Ok(entry);
+            }
+            let wave = {
+                let mut slot = caches.usage_wave.lock().unwrap();
+                if let Some(wave) = slot.upgrade() {
+                    wave
+                } else {
+                    let wave =
+                        Arc::new(brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo::new());
+                    *slot = Arc::downgrade(&wave);
+                    wave
+                }
+            };
+            let build = |build: &mut dyn FnMut() -> Option<JsTsUsageIndex>| {
+                // The index build runs on rayon workers, so a thread-local frame
+                // cannot observe all failures; the counter only gates retention.
+                let fill = brokk_bifrost_core::analyzer::configuration::SelectedConfigurationFill::begin_parallel(
+                    host.project().selected_failure_counter(),
+                );
+                let mut entry = capture
+                    .try_build(|| {
+                        record_usage_index_source_scope(host);
+                        #[cfg(any(test, feature = "test-support"))]
+                        caches
+                            .usage_index_builds
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let index = build().ok_or(())?;
+                        let bytes = index.estimated_retained_bytes().saturating_add(256);
+                        Ok::<_, ()>(Arc::new(
+                            brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                                cache.budget(),
+                                index,
+                                bytes,
+                            ),
+                        ))
+                    })
+                    .ok()?;
+                if entry.retained_read_bytes(usage_index_read_key_heap_bytes) > receipt_byte_limit {
+                    entry.refuse_replay();
+                }
+                Some(if fill.finish() {
+                    cache.retain_entry(region, (), entry)
+                } else {
+                    Arc::new(entry)
+                })
+            };
+            let mut parallel = Some(build_parallel);
+            let mut serial = Some(build_serial);
+            let result = wave.get_or_build_while(
                 &|| true,
-                || {
-                    let mut entry = capture
-                        .try_build(|| {
-                            record_usage_index_source_scope(host);
-                            build_parallel().map(Arc::new).ok_or(())
-                        })
-                        .ok()?;
-                    if entry.retained_read_bytes(usage_index_read_key_heap_bytes)
-                        > receipt_byte_limit
-                    {
-                        entry.refuse_replay();
-                    }
-                    Some(entry)
-                },
-                || {
-                    let mut entry = capture
-                        .try_build(|| {
-                            record_usage_index_source_scope(host);
-                            build_serial().map(Arc::new).ok_or(())
-                        })
-                        .ok()?;
-                    if entry.retained_read_bytes(usage_index_read_key_heap_bytes)
-                        > receipt_byte_limit
-                    {
-                        entry.refuse_replay();
-                    }
-                    Some(entry)
-                },
-            )
-            .ok_or(())
+                || build(&mut || parallel.take().expect("one parallel usage build")()),
+                || build(&mut || serial.take().expect("one serial usage build")()),
+            );
+            result.map(|entry| Arc::clone(entry.as_ref())).ok_or(())
         })
         .ok()?;
     Some(Arc::clone(&index))
@@ -436,12 +688,9 @@ fn memoized_usage_index_with_receipt_limit(
 /// `.py` in a TypeScript workspace is not one; an omitted `.js` is, whichever of
 /// the two the workspace holds. The other whole-workspace consumers (dead code,
 /// the usage-ranking graph) keep the unfiltered inventory.
-pub(crate) fn jsts_source_inventory<A>(
-    inner: &brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer<A>,
-) -> brokk_bifrost_core::analyzer::query_batch::QueryBatch<ProjectFile>
-where
-    A: brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter,
-{
+pub(crate) fn jsts_source_inventory(
+    inner: &brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore,
+) -> brokk_bifrost_core::analyzer::query_batch::QueryBatch<ProjectFile> {
     use brokk_bifrost_analysis::analyzer::languages::omission_hides_source;
     inner.source_file_inventory_where(|omission| {
         omission_hides_source(Language::JavaScript, omission)
@@ -466,10 +715,13 @@ fn usage_index_read_key_heap_bytes(key: &ReadKey) -> usize {
 /// Lazily-built, analyzer-cached JS/TS usage-resolution maps for the host's
 /// language. Built once per cache bucket and reused until `update`/`update_all`
 /// installs a fresh bucket.
-pub(crate) fn jsts_usage_index(host: &dyn JsTsMemoSource) -> Option<Arc<JsTsUsageIndex>> {
+pub(crate) fn jsts_usage_index(
+    host: &dyn JsTsMemoSource,
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>> {
     let language = host.language();
     memoized_usage_index(
         host,
+        None,
         || build_jsts_usage_index(host, host.alias_resolver(), language, true),
         || build_jsts_usage_index(host, host.alias_resolver(), language, false),
     )
@@ -485,10 +737,11 @@ pub(crate) fn jsts_usage_index(host: &dyn JsTsMemoSource) -> Option<Arc<JsTsUsag
 /// able to re-enter the in-flight cell.
 pub(crate) fn jsts_usage_index_for_parallel_scan(
     host: &dyn JsTsMemoSource,
-) -> Option<Arc<JsTsUsageIndex>> {
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>> {
     let language = host.language();
     memoized_usage_index(
         host,
+        None,
         || build_jsts_usage_index(host, host.alias_resolver(), language, true),
         || build_jsts_usage_index(host, host.alias_resolver(), language, false),
     )
@@ -497,10 +750,11 @@ pub(crate) fn jsts_usage_index_for_parallel_scan(
 pub(crate) fn jsts_usage_index_with_cancellation(
     host: &dyn JsTsMemoSource,
     cancellation: &CancellationToken,
-) -> Option<Arc<JsTsUsageIndex>> {
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>> {
     let language = host.language();
     memoized_usage_index(
         host,
+        Some(cancellation),
         || {
             build_jsts_usage_index_with_cancellation(
                 host,
@@ -531,6 +785,258 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    fn imported_unit_eviction_rebuilds_the_answer() {
+        let (_root, file, analyzer) = crate::test_typescript_project("export class Owner {}\n");
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let cache = super::super::cache::ImportedUnitsCache::with_byte_cap(
+            &budget,
+            "jsts.test.imported_eviction",
+            0,
+            |_| 0,
+        );
+        let builds = std::cell::Cell::new(0);
+        let build = || {
+            builds.set(builds.get() + 1);
+            HashSet::default()
+        };
+        let first = memoized_accounted_value(&analyzer, &cache, &file, build);
+        assert!(first.is_empty());
+        drop(first);
+        let second = memoized_accounted_value(&analyzer, &cache, &file, build);
+        assert!(second.is_empty());
+        assert_eq!(builds.get(), 2);
+    }
+
+    #[test]
+    #[hardwon("#19331: refused imported-unit payloads were retained without a charge")]
+    fn imported_unit_payload_charge_and_eviction_weight() {
+        use brokk_bifrost_analysis::analyzer::common::BudgetedKey;
+        use brokk_bifrost_core::retention_budget::{RetainedBytes, RetentionBudget, SelfCharged};
+        let (_root, file, analyzer) = crate::test_typescript_project("export class Owner {}\n");
+        let owner = analyzer
+            .top_level_declarations(&file)
+            .into_iter()
+            .find(CodeUnit::is_class)
+            .unwrap();
+        let build_payload = || {
+            let mut units = HashSet::with_capacity_and_hasher(16_384, Default::default());
+            units.insert(owner.clone());
+            units
+        };
+        let payload_bytes = build_payload().retained_bytes() + 512;
+        assert!(payload_bytes > 16_384);
+        let small = RetentionBudget::for_test_capacity(8192);
+        let refused = super::super::cache::ImportedUnitsCache::with_byte_cap(
+            &small,
+            "jsts.test.refused",
+            1_000_000,
+            |_| 0,
+        );
+        let builds = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            let value = memoized_accounted_value(&analyzer, &refused, &file, || {
+                builds.set(builds.get() + 1);
+                build_payload()
+            });
+            assert!(!value.allocation_charge().is_charged());
+            assert_eq!(value.len(), 1);
+        }
+        assert_eq!(builds.get(), 2);
+        assert_eq!(refused.region().stats().entries, 0);
+
+        let budget = RetentionBudget::for_test_capacity(8_000_000);
+        let admitted = super::super::cache::ImportedUnitsCache::with_byte_cap(
+            &budget,
+            "jsts.test.admitted",
+            4_000_000,
+            |_| 0,
+        );
+        let value = memoized_accounted_value(&analyzer, &admitted, &file, build_payload);
+        assert!(value.allocation_charge().is_charged());
+        let slot = admitted
+            .region()
+            .get(&BudgetedKey::lookup(file.clone()))
+            .expect("payload fits in region");
+        assert!(
+            slot.eviction_bytes() >= payload_bytes,
+            "the region must weigh the charged payload"
+        );
+        assert!(
+            slot.eviction_bytes() > slot.retained_bytes(),
+            "payload weight is not a second charge"
+        );
+        drop(slot);
+        let hit = memoized_accounted_value(&analyzer, &admitted, &file, || {
+            panic!("admitted payload must hit")
+        });
+        assert!(Arc::ptr_eq(&value, &hit));
+    }
+
+    #[test]
+    fn stopped_imported_unit_fills_are_not_retained() {
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+        for reason in [QueryReadIncomplete::Cancelled, QueryReadIncomplete::BudgetRefusal, QueryReadIncomplete::ProofStopped { stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::Unavailable), scope: QueryReadIncomplete::GLOBAL_STOP }] {
+            let (_root, file, analyzer) = crate::test_typescript_project("export class Owner {}\n");
+            let first_scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            memoized_accounted_value(&analyzer, &analyzer.memo_caches().imported_code_units, &file, || {
+                analyzer.record_query_incomplete(reason.clone());
+                HashSet::default()
+            });
+            assert!(first_scope.captured_read_incompleteness().contains(&reason));
+            drop(first_scope);
+            let second_scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let rebuilt = std::cell::Cell::new(false);
+            memoized_accounted_value(&analyzer, &analyzer.memo_caches().imported_code_units, &file, || {
+                rebuilt.set(true);
+                HashSet::default()
+            });
+            assert!(rebuilt.get(), "{reason:?}");
+            assert!(second_scope.captured_read_incompleteness().is_empty());
+        }
+    }
+
+    #[test]
+    fn dependency_snapshot_keeps_old_fills_out_of_new_bundle() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer;
+        let (_root, file, old) = crate::test_typescript_project("export class Owner {}\n");
+        let snapshot = old.dependency_inputs_changed().unwrap();
+        let new = snapshot
+            .as_any()
+            .downcast_ref::<crate::TypescriptAnalyzer>()
+            .unwrap();
+        let first = memoized_accounted_value(
+            &old,
+            &old.memo_caches().imported_code_units,
+            &file,
+            HashSet::default,
+        );
+        let second = memoized_accounted_value(
+            new,
+            &new.memo_caches().imported_code_units,
+            &file,
+            HashSet::default,
+        );
+        assert!(!Arc::ptr_eq(&first, &second));
+        let first_again =
+            memoized_accounted_value(&old, &old.memo_caches().imported_code_units, &file, || {
+                panic!("old snapshot must retain its own fill")
+            });
+        let second_again =
+            memoized_accounted_value(new, &new.memo_caches().imported_code_units, &file, || {
+                panic!("new snapshot must retain its own fill")
+            });
+        assert!(Arc::ptr_eq(&first, &first_again));
+        assert!(Arc::ptr_eq(&second, &second_again));
+    }
+
+    #[test]
+    fn imported_unit_gap_is_replayed_once_on_hit() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{
+            QueryReadIncomplete, SemanticEvidenceGap,
+        };
+        let (_root, file, analyzer) = crate::test_typescript_project("export class Owner {}\n");
+        let reason = QueryReadIncomplete::SemanticEvidenceGap(
+            SemanticEvidenceGap::unanalyzed_import_target("Widget.vue"),
+        );
+        let mut values = Vec::new();
+        let mut reasons = Vec::new();
+        for iteration in 0..2 {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            values.push(memoized_accounted_value(
+                &analyzer,
+                &analyzer.memo_caches().imported_code_units,
+                &file,
+                || {
+                    assert_eq!(iteration, 0, "the second query must hit");
+                    analyzer.record_query_incomplete(reason.clone());
+                    HashSet::default()
+                },
+            ));
+            reasons.push(scope.captured_read_incompleteness());
+        }
+        assert!(Arc::ptr_eq(&values[0], &values[1]));
+        assert_eq!(reasons[0], vec![reason]);
+        assert_eq!(reasons[0], reasons[1]);
+    }
+
+    #[test]
+    fn usage_index_miss_does_not_open_attribution() {
+        let (_root, _file, analyzer) = crate::test_typescript_project("export class Owner {}\n");
+        let opened = std::cell::Cell::new(false);
+        let (index, reads) = capture_query_reads(&analyzer, || {
+            analyzer.memo_caches().jsts_usage_index.get(&(), || {
+                opened.set(true);
+                memo_attribution(&analyzer)
+            })
+        });
+        assert!(index.is_none());
+        assert!(!opened.get());
+        assert!(reads.keys().is_empty(), "{reads:?}");
+        assert_eq!(reads.unattributed_reads(), 0, "{reads:?}");
+    }
+
+    #[test]
+    fn usage_index_failure_is_not_reused_after_generation_advances() {
+        use brokk_bifrost_analysis::analyzer::store_support::test_support::operation_fixture_support::MutableGenerationProject;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("app.ts"), "export class Owner {}\n").unwrap();
+        let project = MutableGenerationProject::new(root.path(), Language::TypeScript);
+        let analyzer = TypescriptAnalyzer::from_project(project.clone());
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&analyzer);
+        let builds = std::cell::Cell::new(0);
+        let fail = || {
+            builds.set(builds.get() + 1);
+            None
+        };
+        assert!(memoized_usage_index(&analyzer, None, fail, fail).is_none());
+        assert!(memoized_usage_index(&analyzer, None, fail, fail).is_none());
+        assert_eq!(builds.get(), 1, "same-generation failure must be retained");
+        {
+            let cancellation = CancellationToken::new();
+            let _other = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_new_outer_request_and_cancellation(&analyzer, &cancellation);
+            assert!(memoized_usage_index(&analyzer, None, fail, fail).is_none());
+        }
+        assert_eq!(builds.get(), 2, "another request must rebuild");
+        assert!(memoized_usage_index(&analyzer, None, fail, fail).is_none());
+        assert_eq!(builds.get(), 2, "the original request keeps its failure");
+        project.advance();
+        let succeed = || {
+            builds.set(builds.get() + 1);
+            Some(JsTsUsageIndex::default())
+        };
+        assert!(memoized_usage_index(&analyzer, None, succeed, succeed).is_some());
+        assert_eq!(builds.get(), 3, "the new generation must rebuild");
+    }
+
+    #[test]
+    fn cancelled_usage_build_is_not_memoized() {
+        let (_root, _file, analyzer) = crate::test_typescript_project("export class Owner {}\n");
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&analyzer);
+        let cancellation = CancellationToken::new();
+        let stop = || {
+            cancellation.cancel();
+            None
+        };
+        assert!(memoized_usage_index(&analyzer, Some(&cancellation), stop, stop).is_none());
+        assert!(jsts_usage_index(&analyzer).is_some());
+    }
+
+    #[test]
+    fn failed_store_read_is_not_memoized() {
+        let (_root, _file, analyzer) = crate::test_typescript_project("export class Owner {}\n");
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&analyzer);
+        let fail = || {
+            analyzer.inner().record_store_error(
+                brokk_bifrost_analysis::analyzer::store::StoreError::new("read failure"),
+            );
+            None
+        };
+        assert!(memoized_usage_index(&analyzer, None, fail, fail).is_none());
+        assert!(jsts_usage_index(&analyzer).is_some());
+    }
+
+    #[test]
     #[hardwon(
         "#2445: the configuration recorder's detached analyzer clone hid helper-thread reads"
     )]
@@ -554,8 +1060,96 @@ mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "#17730: npm dependency alias proof omitted manifest contents or workspace membership on warm hits"
+    )]
+    fn npm_dependency_proof_records_inventory_and_manifest_inputs_on_warm_hits() {
+        use brokk_bifrost_analysis::analyzer::{LookupQuestion, WorkspaceFactFamily};
+        use brokk_bifrost_js_ts::tsconfig::NpmModuleOwnership;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("app.ts"), "export const x = 1;").unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"private":true,"dependencies":{"express":"^4"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        )
+        .unwrap();
+        let project =
+            brokk_bifrost_analysis::analyzer::TestProject::new(root.path(), Language::TypeScript);
+        let analyzer = TypescriptAnalyzer::from_project(project);
+        let aliases = analyzer.alias_resolver();
+        let file = ProjectFile::new(root.path(), "app.ts");
+        for _ in 0..2 {
+            let (answer, reads) = capture_query_reads(&analyzer, || {
+                aliases.npm_module_ownership(&file, "express", Language::TypeScript, None)
+            });
+            assert_eq!(answer, NpmModuleOwnership::External);
+            assert_eq!(reads.unattributed_reads(), 0, "{reads:?}");
+            assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == "package.json")), "{reads:?}");
+            assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == "tsconfig.json")), "{reads:?}");
+            assert!(
+                reads.keys().iter().any(|key| matches!(
+                    key,
+                    ReadKey::Lookup {
+                        question: LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::WorkspaceFileInventory,
+                            ..
+                        },
+                        ..
+                    }
+                )),
+                "{reads:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#17730: warm npm version proofs must replay lock and workspace inventory reads")]
+    fn npm_version_proof_records_lock_and_inventory_on_warm_hits() {
+        use brokk_bifrost_analysis::analyzer::{LookupQuestion, WorkspaceFactFamily};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"root","dependencies":{"express":"^4"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{"":{"name":"root","dependencies":{"express":"^4"}},"node_modules/express":{"version":"4.18.0"}}}"#).unwrap();
+        let project =
+            brokk_bifrost_analysis::analyzer::TestProject::new(root.path(), Language::TypeScript);
+        let analyzer = TypescriptAnalyzer::from_project(project);
+        for _ in 0..2 {
+            let (versions, reads) =
+                capture_query_reads(&analyzer, || npm_version_inventory(&analyzer));
+            assert!(versions.admits("express"));
+            assert_eq!(reads.unattributed_reads(), 0, "{reads:?}");
+            for path in ["package.json", "package-lock.json"] {
+                assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == path)), "{reads:?}");
+            }
+            assert!(
+                reads.keys().iter().any(|key| matches!(
+                    key,
+                    ReadKey::Lookup {
+                        question: LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::WorkspaceFileInventory,
+                            ..
+                        },
+                        ..
+                    }
+                )),
+                "{reads:?}"
+            );
+        }
+    }
+
+    #[test]
     #[hardwon("#2445: warm JS/TS configuration memos omitted config, extends and manifest inputs")]
-    fn configuration_memo_hits_record_consulted_files() {
+    fn configuration_memo_hits_record_precise_facts() {
+        use brokk_bifrost_analysis::analyzer::{FactSubject, LookupQuestion, WorkspaceFactFamily};
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("src/deep")).unwrap();
         std::fs::write(
@@ -587,19 +1181,74 @@ mod tests {
         let read = || {
             assert_eq!(
                 aliases.candidate_bases(&file, "@/deep/app"),
-                [std::path::PathBuf::from("src/deep/app")]
+                [
+                    std::path::PathBuf::from("src/deep/app"),
+                    std::path::PathBuf::from("@/deep/app")
+                ]
             );
             assert_eq!(
-                aliases.workspace_package_bases("local-package"),
+                aliases.workspace_package_bases(&file, "local-package"),
                 [std::path::PathBuf::from("src/deep/app.ts")]
             );
             assert!(aliases.effective_library_selection(&file).is_complete());
             assert!(aliases.read_config_path(&ProjectFile::new(root.path(), "shared.json")));
         };
-        read();
+        // Precise answers are verified by re-answering on head; 9077811a940
+        // removed the resolver-wide file union. See
+        // module_path_questions_replay_only_selected_answers and
+        // workspace_packages::unimported_answer_edit_is_rejected.
+        for _ in 0..2 {
+            let (_, reads) = capture_query_reads(&analyzer, read);
+            assert_eq!(reads.unattributed_reads(), 0, "{reads:?}");
+            let keys = reads.keys();
+            assert_eq!(
+                keys.iter()
+                    .filter(|key| matches!(
+                        key,
+                        ReadKey::Lookup {
+                            question: LookupQuestion::WorkspaceFact {
+                                family: WorkspaceFactFamily::JsTsModulePaths
+                                    | WorkspaceFactFamily::JsTsWorkspacePackages,
+                                ..
+                            },
+                            ..
+                        }
+                    ))
+                    .count(),
+                3,
+                "{reads:?}"
+            );
+            assert!(keys.iter().any(|key| matches!(key,
+                ReadKey::Lookup { question: LookupQuestion::WorkspaceFact {
+                    family: WorkspaceFactFamily::JsTsModulePaths, language: Language::TypeScript,
+                    subject: FactSubject::FileNamedMember { rel_path, owner, member, environment: None },
+                }, .. } if rel_path.as_ref() == "src/deep/app.ts" && owner.is_empty() && member.as_ref() == "@/deep/app")), "{reads:?}");
+            assert!(
+                keys.iter().any(|key| matches!(key,
+                ReadKey::Lookup { question: LookupQuestion::WorkspaceFact {
+                    family: WorkspaceFactFamily::JsTsModulePaths, language: Language::TypeScript,
+                    subject: FactSubject::File { rel_path },
+                }, .. } if rel_path.as_ref() == "src/deep/app.ts")),
+                "{reads:?}"
+            );
+            assert!(
+                keys.iter().any(|key| matches!(
+                    key,
+                    ReadKey::Lookup {
+                        question: LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::JsTsWorkspacePackages,
+                            language: Language::TypeScript,
+                            subject: FactSubject::Whole,
+                        },
+                        ..
+                    }
+                )),
+                "{reads:?}"
+            );
+        }
         let (_, package_reads) = capture_query_reads(&analyzer, || {
             assert_eq!(
-                aliases.workspace_package_bases("local-package"),
+                aliases.workspace_package_bases(&file, "local-package"),
                 [std::path::PathBuf::from("src/deep/app.ts")]
             );
         });
@@ -615,25 +1264,88 @@ mod tests {
                 .all(|key| !matches!(key, ReadKey::File { .. } | ReadKey::PathAbsent { .. })),
             "workspace-package Fact must subsume manifest probes: {package_reads:?}"
         );
-        for _ in 0..2 {
-            let (_, reads) = capture_query_reads(&analyzer, read);
-            assert_eq!(reads.unattributed_reads(), 0, "{reads:?}");
-            assert!(reads.keys().iter().any(|key| matches!(key,
-                ReadKey::Lookup { question: brokk_bifrost_analysis::analyzer::LookupQuestion::WorkspaceFact {
-                    family: brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::JsTsWorkspacePackages,
-                    subject: brokk_bifrost_analysis::analyzer::FactSubject::Whole, .. }, .. })), "{reads:?}");
-            let files = reads
-                .keys()
-                .into_iter()
-                .filter_map(|key| match key {
-                    ReadKey::File { rel_path, .. } => Some(rel_path),
-                    _ => None,
-                })
-                .collect::<std::collections::BTreeSet<_>>();
-            for path in ["tsconfig.json", "shared.json", "package.json"] {
-                assert!(files.contains(path), "{files:?} lacks {path}");
-            }
-        }
+    }
+
+    #[test]
+    fn interrupted_ancestor_fill_is_open_but_reuse_refusal_is_complete() {
+        let (_root, file, analyzer) =
+            crate::test_typescript_project("export class A {} export class B extends A {}\n");
+        let units = analyzer.top_level_declarations(&file);
+        let derived = units.iter().find(|unit| unit.identifier() == "B").unwrap();
+        let interrupted = get_direct_ancestors_with(&analyzer, derived, |_, _| {
+            analyzer.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+            );
+            Vec::new()
+        });
+        assert!(!interrupted.is_complete(), "{interrupted:?}");
+        let key = (derived.clone(), vec!["A".to_string()]);
+        assert!(
+            AttributedCache::get_entry(analyzer.memo_caches().direct_ancestors.region(), &key)
+                .is_none()
+        );
+        let refused = get_direct_ancestors_with(&analyzer, derived, |_, _| {
+            analyzer.refuse_read_reuse();
+            Vec::new()
+        });
+        assert!(refused.is_complete(), "{refused:?}");
+        assert!(
+            AttributedCache::get_entry(analyzer.memo_caches().direct_ancestors.region(), &key)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ancestor_memo_replays_index_reads_without_reacquiring_index() {
+        let (_root, file, analyzer) =
+            crate::test_typescript_project("export class A {} export class B extends A {}\n");
+        let units = analyzer.top_level_declarations(&file);
+        let base = units.iter().find(|unit| unit.identifier() == "A").unwrap();
+        let derived = units.iter().find(|unit| unit.identifier() == "B").unwrap();
+        let (first, cold_reads) =
+            capture_query_reads(&analyzer, || get_direct_ancestors(&analyzer, derived));
+        assert!(
+            first.is_complete() && first.edges.contains(base),
+            "{first:?}"
+        );
+        let caches = analyzer.memo_caches();
+        assert!(
+            AttributedCache::get_entry(
+                caches.direct_ancestors.region(),
+                &(derived.clone(), vec!["A".to_string()]),
+            )
+            .is_some(),
+            "the completed ancestor answer must be retained"
+        );
+        caches.jsts_usage_index.invalidate_all();
+        let before = caches
+            .usage_index_builds
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let (second, warm_reads) =
+            capture_query_reads(&analyzer, || get_direct_ancestors(&analyzer, derived));
+        assert_eq!(first, second);
+        assert_eq!(
+            before,
+            caches
+                .usage_index_builds
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "a warm ancestor hit must not rebuild the invalidated index"
+        );
+        let warm_keys = warm_reads.keys();
+        let index_scope = analyzer.workspace_scope_read_key(&[Language::TypeScript]);
+        assert!(
+            cold_reads.keys().contains(&index_scope),
+            "cold fill must read the JS/TS index source authority: {cold_reads:?}"
+        );
+        assert!(
+            warm_keys.contains(&index_scope),
+            "warm hit must replay the JS/TS index source authority: {warm_reads:?}"
+        );
+        assert!(
+            cold_reads.keys().iter().all(|key| warm_keys.contains(key)),
+            "cold: {cold_reads:?}; warm: {warm_reads:?}"
+        );
+        assert_eq!(warm_reads.unattributed_reads(), 0, "{warm_reads:?}");
     }
 
     #[test]
@@ -729,22 +1441,14 @@ mod tests {
 ",
         );
         let caches = analyzer.memo_caches();
-        let keys = (0_u8..5)
+        let keys = (0_u8..4)
             .map(|index| ReadKey::Configuration(StableDigest::sha256([index])))
             .collect::<Vec<_>>();
         let read = || {
-            memoized_value(
-                &analyzer,
-                &caches.imported_code_units,
-                &file,
-                |_, units| {
-                    brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(units)
-                },
-                || {
-                    analyzer.record_read(keys[0].clone());
-                    brokk_bifrost_core::retention_budget::Accounted::uncharged(HashSet::default())
-                },
-            );
+            memoized_accounted_value(&analyzer, &caches.imported_code_units, &file, || {
+                analyzer.record_read(keys[0].clone());
+                HashSet::default()
+            });
             memoized_value(
                 &analyzer,
                 &caches.imported_target_files,
@@ -773,21 +1477,11 @@ mod tests {
             memoized_value(
                 &analyzer,
                 &caches.direct_ancestors,
-                &owner,
-                weight_code_unit_vec_by_unit,
+                &(owner, vec!["Base".to_string()]),
+                |_, _| 0,
                 || {
                     analyzer.record_read(keys[3].clone());
                     Vec::new()
-                },
-            );
-            memoized_value(
-                &analyzer,
-                &caches.relevant_imports,
-                &owner,
-                super::super::cache::weight_string_set,
-                || {
-                    analyzer.record_read(keys[4].clone());
-                    HashSet::default()
                 },
             );
         };

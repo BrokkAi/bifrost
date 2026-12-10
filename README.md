@@ -104,23 +104,9 @@ The result identifies the normalized Python call and its exact source location:
 
 Continue with the [ten-minute
 evaluation](https://bifrost.brokk.ai/evaluate-bifrost/) to run the same
-query through the CLI, an MCP-connected coding agent, and VS Code.
+query through the CLI and an MCP-connected coding agent.
 
 ## See Bifrost in Action
-
-### Turn Source into a Query in VS Code
-
-<p align="center">
-  <a href="https://bifrost.brokk.ai/rune-ir/">
-    <img src="docs/src/assets/bifrost-vscode-query-playground.gif" alt="Selecting Python source in VS Code, inspecting its normalized Rune IR, using the generated starter RQL, and browsing the exact query result" width="900">
-  </a>
-</p>
-
-Select a source construct and run **Bifrost: Show Rune IR** to inspect its
-language-neutral `.rune` form and get a conservative starter RQL query. Run that
-query from the editor, browse typed results grouped by file, and jump to the
-exact source range. The extension also provides definitions, references, hover,
-rename, symbols, hierarchy, diagnostics, completion, and other LSP features.
 
 ### Use the Same Analyzer from the CLI
 
@@ -152,7 +138,6 @@ Useful starting points:
 - [Install Bifrost](docs/src/content/docs/install.md)
 - [Evaluate Bifrost in ten minutes](docs/src/content/docs/evaluate-bifrost.md)
 - [MCP server and toolsets](docs/src/content/docs/mcp.md)
-- [LSP server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md)
 - [CLI usage](docs/src/content/docs/cli.md)
 - [Code querying](docs/src/content/docs/code-querying.md)
 
@@ -175,10 +160,7 @@ The repository is organized around the public product surfaces:
 - **Core analysis:** [`crates/`](crates/) contains the Rust workspace crates;
   [`src/`](src/) provides the top-level facade and CLI; [`schemas/`](schemas/)
   holds shared data contracts.
-- **Integrations and distribution:** the VS Code extension and the Zed
-  extension scaffold are maintained in
-  [`BrokkAi/bifrost-lsp`](https://github.com/BrokkAi/bifrost-lsp).
-  [`plugins/`](plugins/) contains coding-agent plugins; [`npm/`](npm/),
+- **Integrations and distribution:** [`plugins/`](plugins/) contains coding-agent plugins; [`npm/`](npm/),
   [`packaging/`](packaging/), and
   [`bifrost_searchtools/`](bifrost_searchtools/) expose or package the analyzer.
 - **Documentation and examples:** [`docs/`](docs/) is the documentation site;

@@ -158,6 +158,138 @@ fn malformed_json_preserves_recovered_rows_as_incomplete() {
 }
 
 #[test]
+fn jsonc_configuration_rows_and_absence() {
+    for (path, source, complete) in [
+        ("tsconfig.json", "// header\n{\"host\": \"example\"}", true),
+        ("settings.json", "// header\n{\"host\": \"example\"}", false),
+        ("tsconfig.json", "{\"host\": \"example\",}", false),
+    ] {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "pub fn ignored() {}\n")
+            .file(path, source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let positive = configuration_result(&workspace, &["host"], &["json"]);
+        let rows = configuration_rows(&positive);
+        assert_eq!(rows.len(), 1, "{}", positive.render_text());
+        assert_eq!(
+            rows[0].completeness,
+            if complete { "complete" } else { "incomplete" }
+        );
+        assert_eq!(
+            positive
+                .diagnostics
+                .iter()
+                .any(|d| d.code() == CodeQueryDiagnosticCode::SemanticAnalysisPartial),
+            !complete
+        );
+        let query = CodeQuery::from_sexp(
+            r#"(configuration-absence :scope document :format json :node-kind member :key "missing" (configuration-facts :format json :node-kind member :key "host"))"#,
+        ).expect("configuration absence query");
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        assert_eq!(
+            configuration_rows(&result).len(),
+            usize::from(complete),
+            "{}",
+            result.render_text()
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code() == CodeQueryDiagnosticCode::SemanticAnalysisPartial),
+            !complete,
+            "{:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+#[hardwon("#7613: namespace URIs leaked into attribute-value policies")]
+fn xml_namespace_declarations_do_not_match_attribute_queries() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "pub fn ignored() {}\n")
+        .file("config.xml", r#"<root x="1" xmlns:x="password=secret" xmlns="urn:default" xmlnsfoo="bar" foo="bar" x:attr="val" />"#)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "configuration_facts": {"formats": ["xml"], "node_kinds": ["member"], "roles": ["xml_attribute"]},
+        "result_detail": "full", "limit": 100,
+    })).unwrap();
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    let rows = configuration_rows(&result);
+    assert_eq!(rows.len(), 4, "{}", result.render_text());
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.key.as_deref().unwrap())
+            .collect::<std::collections::HashSet<_>>(),
+        ["x", "xmlnsfoo", "foo", "x:attr"].into_iter().collect()
+    );
+    let attribute = rows
+        .iter()
+        .find(|row| row.key.as_deref() == Some("x"))
+        .unwrap();
+    for role in ["xml_namespace_declaration", "xml-namespace-declaration"] {
+        let query = CodeQuery::from_sexp(&format!(
+            "(configuration-facts :format xml :node-kind member :role {role})"
+        ))
+        .unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        let namespaces = configuration_rows(&result);
+        assert_eq!(namespaces.len(), 2, "{}", result.render_text());
+        let default = namespaces
+            .iter()
+            .find(|row| row.key.as_deref() == Some(""))
+            .unwrap();
+        assert_eq!(default.value.as_deref(), Some("urn:default"));
+        let named = namespaces
+            .iter()
+            .find(|row| row.key.as_deref() == Some("x"))
+            .unwrap();
+        assert_eq!(named.value.as_deref(), Some("password=secret"));
+        assert_eq!(attribute.role, Some("xml-attribute"));
+        assert_eq!(named.role, Some("xml-namespace-declaration"));
+        assert_ne!(attribute.fact_id, named.fact_id);
+        assert_ne!(attribute.value_id, named.value_id);
+        assert_ne!(attribute.route, named.route);
+    }
+}
+
+#[test]
+fn xml_peer_signatures_order_namespace_declarations_deterministically() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "pub fn ignored() {}\n")
+        .file("config.xml", r#"<r><bean><property x="1" xmlns:x="urn:x" xmlns="urn:d"/></bean><bean><property xmlns="urn:d" xmlns:x="urn:x" x="1"/></bean></r>"#)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(r#"(configuration-facts :format xml :node-kind member :role xml_element :key "bean" :xml-peer-element-key "bean" :xml-peer-child-key "property")"#).unwrap();
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert_eq!(
+        configuration_rows(&result).len(),
+        2,
+        "{}",
+        result.render_text()
+    );
+}
+
+#[test]
 fn xml_element_keys_routes_and_occurrences_are_exact() {
     let project = InlineTestProject::with_language(Language::Rust)
         .file("src/lib.rs", "pub fn ignored() {}\n")
@@ -1029,7 +1161,7 @@ fn properties_key_filter_returns_exact_entries_and_excludes_near_misses() {
         PROPERTIES_WITNESS,
     )
     .build();
-    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
     let result = configuration_result(&workspace, &["server.host"], &["properties"]);
     let rows = configuration_rows(&result);
 
@@ -1283,7 +1415,7 @@ fn yaml_key_filter_returns_exact_entries_and_excludes_near_misses() {
 fn yaml_near_miss_axes_return_no_rows_and_stay_complete() {
     let project =
         inline_project::rust_project_with_file("deploy/compose.yaml", YAML_WITNESS).build();
-    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
     for (axis, filter) in [
         // TOML's role on a YAML mapping entry.
         (
@@ -1523,4 +1655,826 @@ fn properties_seed_reports_exhausted_row_budget_and_honours_cancellation() {
     }))
     .expect("unfiltered properties query");
     assert_seed_reports_row_budget_and_cancellation(&workspace, &query);
+}
+
+#[test]
+#[hardwon(
+    "#18309+a15184ef2db9: empty exclusion glob made password-in-configuration-file inconclusive"
+)]
+fn uncertified_configuration_listing_cannot_prove_empty_scope() {
+    use brokk_bifrost_analysis::analyzer::FileSetProject;
+    use brokk_bifrost_core::analyzer::project::{
+        BoundedListingResolver, BoundedTreeOmission, ListingUnknown, WorkspaceFileOmission,
+        WorkspaceFileOmissionReason,
+    };
+    use std::sync::Arc;
+
+    struct Resolver(Vec<String>);
+    impl BoundedListingResolver for Resolver {
+        fn any_omitted_configuration_file(
+            &self,
+            keep: &dyn Fn(
+                &str,
+                brokk_bifrost_core::analyzer::project::BoundedConfigurationEntry,
+            ) -> bool,
+            _: &dyn Fn(&str) -> bool,
+            _: &brokk_bifrost_core::CancellationToken,
+        ) -> Result<bool, brokk_bifrost_core::analyzer::project::ConfigurationListingError>
+        {
+            Ok(self.0.iter().any(|path| keep(path, brokk_bifrost_core::analyzer::project::BoundedConfigurationEntry::UnmaterializedFile)))
+        }
+        fn omitted_files(&self, _: &[&str]) -> Result<Vec<String>, ListingUnknown> {
+            unimplemented!()
+        }
+        fn dirs_with_omissions(&self, _: &[&str]) -> Result<Vec<String>, ListingUnknown> {
+            unimplemented!()
+        }
+        fn changed_paths(
+            &self,
+            _: &dyn BoundedListingResolver,
+        ) -> Result<Vec<String>, ListingUnknown> {
+            unimplemented!()
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("main.py"), "print(1)\n").unwrap();
+    let query = CodeQuery::from_source(
+        r#"(where "**/*.template.json" (configuration-facts :format json :node-kind member))"#,
+    )
+    .unwrap();
+    let check = |omissions: Vec<WorkspaceFileOmission>| {
+        let project =
+            FileSetProject::from_listing(root.clone(), [PathBuf::from("main.py")], omissions)
+                .with_live_sources_subset();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(project),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        result.diagnostics.iter().any(|d| {
+            d.code() == CodeQueryDiagnosticCode::PathDerivationIncomplete
+                && d.impact() == CodeQueryDiagnosticImpact::Incomplete
+        })
+    };
+    let bounded = |path: &str| WorkspaceFileOmission {
+        link_target: None,
+        path: PathBuf::new(),
+        reason: WorkspaceFileOmissionReason::BoundedTree,
+        bounded: Some(Arc::new(
+            BoundedTreeOmission::new(git2::Oid::zero(), Vec::<String>::new())
+                .with_resolver(Arc::new(Resolver(vec![path.to_owned()]))),
+        )),
+    };
+    assert!(check(vec![]));
+    assert!(check(vec![bounded("main.py")]));
+    assert!(check(vec![bounded("settings.template.json")]));
+    #[cfg(unix)]
+    assert!(check(vec![bounded("dir\\settings.template.json")]));
+    let known = |path: &str| WorkspaceFileOmission {
+        link_target: None,
+        path: path.into(),
+        reason: WorkspaceFileOmissionReason::NotSupplied,
+        bounded: None,
+    };
+    assert!(check(vec![known("other.json")]));
+    assert!(check(vec![known("settings.template.json")]));
+}
+
+#[test]
+#[hardwon("#18352: bounded opaque entries cannot prove empty configuration scopes")]
+fn opaque_configuration_omissions_remain_incomplete_for_empty_scopes() {
+    use brokk_bifrost_analysis::revision_input::image::{
+        RevisionImageProject, RevisionObjectDatabase,
+        bounded_listing::{BoundedSets, GitTreeResolver},
+    };
+    use brokk_bifrost_core::analyzer::project::{
+        BoundedTreeOmission, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("main.py"), "print(1)\n").unwrap();
+    let repo = git2::Repository::init_bare(root.join("objects.git")).unwrap();
+    let blob = repo.blob(b"x").unwrap();
+    let link = repo.blob(b"missing").unwrap();
+    let mut docs = repo.treebuilder(None).unwrap();
+    docs.insert("link", link, 0o120000).unwrap();
+    let docs = docs.write().unwrap();
+    let empty = repo.treebuilder(None).unwrap().write().unwrap();
+    let signature = git2::Signature::now("test", "test@example.com").unwrap();
+    let commit = repo
+        .commit(
+            None,
+            &signature,
+            &signature,
+            "submodule",
+            &repo.find_tree(empty).unwrap(),
+            &[],
+        )
+        .unwrap();
+    let mut vendor = repo.treebuilder(None).unwrap();
+    vendor.insert("dependency", commit, 0o160000).unwrap();
+    let vendor = vendor.write().unwrap();
+    let mut tree = repo.treebuilder(None).unwrap();
+    tree.insert("main.py", blob, 0o100644).unwrap();
+    tree.insert("docs", docs, 0o040000).unwrap();
+    tree.insert("vendor", vendor, 0o040000).unwrap();
+    #[cfg(unix)]
+    tree.insert("dir\\settings.json", blob, 0o100644).unwrap();
+    #[cfg(not(unix))]
+    let _ = blob;
+    let tree = tree.write().unwrap();
+    let record = BoundedTreeOmission::with_overlay(
+        tree,
+        ["main.py".to_owned()],
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+    );
+    let objects = Arc::new(RevisionObjectDatabase::new(&repo, &[]));
+    let resolver = GitTreeResolver::open(
+        Arc::clone(&objects),
+        BoundedSets {
+            tree,
+            materialized: Arc::clone(record.materialized()),
+            overlay_present: Arc::clone(record.overlay_present()),
+            overlay_absent: Arc::clone(record.overlay_absent()),
+            digest: record.digest(),
+        },
+    )
+    .unwrap();
+    let omitted = WorkspaceFileOmission {
+        link_target: None,
+        path: PathBuf::new(),
+        reason: WorkspaceFileOmissionReason::BoundedTree,
+        bounded: Some(Arc::new(record.with_resolver(Arc::new(resolver)))),
+    };
+    let project = RevisionImageProject::from_bounded_tree(
+        objects,
+        tree.into(),
+        root,
+        vec![("main.py".into(), blob)],
+        vec![omitted],
+        HostExternalContext::default(),
+        None,
+    )
+    .unwrap();
+    assert!(project.configuration_listing_omissions_complete());
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(project), AnalyzerConfig::default())
+            .unwrap();
+    let incomplete = |scope: &str| {
+        let query = CodeQuery::from_source(&format!(
+            r#"(where "{scope}" (configuration-facts :format [json yaml] :node-kind member))"#
+        ))
+        .unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        result.diagnostics.iter().any(|d| {
+            d.code() == CodeQueryDiagnosticCode::PathDerivationIncomplete
+                && d.impact() == CodeQueryDiagnosticImpact::Incomplete
+        })
+    };
+    assert!(incomplete("settings.yaml"));
+    assert!(incomplete("config/**/*.json"));
+    assert!(incomplete("docs/link/config.json"));
+    assert!(incomplete("vendor/dependency/config.json"));
+    assert!(incomplete("**/*.json"));
+    #[cfg(unix)]
+    assert!(incomplete("dir/settings.json"));
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon(
+    "#18352: omitted configuration path spelling differed from listed paths with backslashes"
+)]
+fn configuration_omission_uses_listed_path_spelling() {
+    use brokk_bifrost_analysis::analyzer::FileSetProject;
+    use brokk_bifrost_core::analyzer::project::{
+        WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("dir\\settings.json"), r#"{"password":"secret"}"#).unwrap();
+    let query = CodeQuery::from_source(
+        r#"(where "dir/*.json" (configuration-facts :format json :node-kind member))"#,
+    )
+    .unwrap();
+    let run = |files: Vec<PathBuf>, omissions: Vec<WorkspaceFileOmission>| {
+        let project =
+            FileSetProject::from_listing(root.clone(), files, omissions).with_live_sources_subset();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(project),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        )
+    };
+    let listed = run(vec!["dir\\settings.json".into()], vec![]);
+    assert_eq!(listed.results.len(), 1, "{}", listed.render_text());
+    let omitted = run(
+        vec![],
+        vec![WorkspaceFileOmission {
+            link_target: None,
+            path: "dir\\settings.json".into(),
+            reason: WorkspaceFileOmissionReason::NotSupplied,
+            bounded: None,
+        }],
+    );
+    assert!(
+        omitted.diagnostics.iter().any(|d| d.code()
+            == CodeQueryDiagnosticCode::PathDerivationIncomplete
+            && d.impact() == CodeQueryDiagnosticImpact::Incomplete),
+        "{}",
+        omitted.render_text()
+    );
+}
+
+#[test]
+#[hardwon("#18426: nonempty and unscoped configuration seeds missed omitted documents")]
+fn nonempty_configuration_seed_accounts_for_listing_omissions() {
+    use brokk_bifrost_analysis::analyzer::FileSetProject;
+    use brokk_bifrost_analysis::revision_input::image::{
+        RevisionImageProject, RevisionObjectDatabase,
+    };
+    use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = git2::Repository::init_bare(root.join("objects.git")).unwrap();
+    let config = repo.blob(br#"{"password":"secret"}"#).unwrap();
+    let link = repo.blob(b"other.json").unwrap();
+    let make_workspace = |omitted: Option<&str>| {
+        let mut builder = repo.treebuilder(None).unwrap();
+        builder.insert("other.json", config, 0o100644).unwrap();
+        if let Some(path) = omitted {
+            builder.insert(path, link, 0o120000).unwrap();
+        }
+        let tree = builder.write().unwrap();
+        let project = RevisionImageProject::from_revision_tree(
+            Arc::new(RevisionObjectDatabase::new(&repo, &[])),
+            tree.into(),
+            root.clone(),
+            None,
+            HostExternalContext::default(),
+            None,
+        )
+        .unwrap();
+        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(project), AnalyzerConfig::default())
+            .unwrap()
+    };
+    let run = |workspace: &WorkspaceAnalyzer, source: &str| {
+        let query = CodeQuery::from_source(source).unwrap();
+        execute_workspace(
+            workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        )
+    };
+    let incomplete = |result: &CodeQueryResult| {
+        result.diagnostics.iter().any(|d| {
+            d.code() == CodeQueryDiagnosticCode::PathDerivationIncomplete
+                && d.impact() == CodeQueryDiagnosticImpact::Incomplete
+        })
+    };
+    let scoped = r#"(where "**/*.json" (configuration-facts :format json :node-kind member))"#;
+    let unscoped = r#"(configuration-facts :format json :node-kind member)"#;
+    let workspace = make_workspace(Some("settings.json"));
+    for source in [scoped, unscoped] {
+        let result = run(&workspace, source);
+        assert_eq!(result.results.len(), 1, "{}", result.render_text());
+        assert!(incomplete(&result), "{}", result.render_text());
+    }
+    // A value-local exclusion still requires an exhaustive listing today.
+    let result = run(
+        &workspace,
+        r#"(except (where "other.json" (configuration-facts :format json :node-kind member)) (where "**/*.json" (configuration-facts :format json :node-kind member :key "missing")))"#,
+    );
+    assert!(incomplete(&result), "{}", result.render_text());
+    for omitted in [None, Some("settings.yaml")] {
+        let result = run(&make_workspace(omitted), scoped);
+        assert_eq!(result.results.len(), 1, "{}", result.render_text());
+        assert!(!incomplete(&result), "{}", result.render_text());
+    }
+    let result = run(
+        &workspace,
+        r#"(where "other.json" (configuration-facts :format json :node-kind member))"#,
+    );
+    assert_eq!(result.results.len(), 1, "{}", result.render_text());
+    assert!(!incomplete(&result), "{}", result.render_text());
+
+    std::fs::write(root.join("other.json"), r#"{"password":"secret"}"#).unwrap();
+    let project = FileSetProject::from_listing(root, [PathBuf::from("other.json")], vec![])
+        .with_live_sources_subset();
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(project), AnalyzerConfig::default())
+            .unwrap();
+    let result = run(&workspace, scoped);
+    assert_eq!(result.results.len(), 1, "{}", result.render_text());
+    assert!(incomplete(&result), "{}", result.render_text());
+}
+
+#[test]
+fn bounded_nonempty_configuration_seed_distinguishes_omission_kinds() {
+    use brokk_bifrost_analysis::revision_input::image::{
+        RevisionImageProject, RevisionObjectDatabase,
+        bounded_listing::{BoundedSets, GitTreeResolver},
+    };
+    use brokk_bifrost_core::analyzer::project::{
+        BoundedTreeOmission, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = git2::Repository::init_bare(root.join("objects.git")).unwrap();
+    let config = repo.blob(br#"{"password":"secret"}"#).unwrap();
+    let link = repo.blob(b"config.json").unwrap();
+    let dangling = repo.blob(b"missing.json").unwrap();
+    let empty = repo.treebuilder(None).unwrap().write().unwrap();
+    let signature = git2::Signature::now("test", "test@example.com").unwrap();
+    let commit = repo
+        .commit(
+            None,
+            &signature,
+            &signature,
+            "submodule",
+            &repo.find_tree(empty).unwrap(),
+            &[],
+        )
+        .unwrap();
+    for (name, oid, mode, incomplete) in [
+        // Pending #18352, a present but unmaterialized regular file is ignored
+        // for a non-empty seed, as it was before the uniform proof.
+        ("other.json", config, 0o100644, false),
+        ("link.json", link, 0o120000, true),
+        // A dangling link cannot supply a document, as on a live listing.
+        ("dangling.json", dangling, 0o120000, false),
+        ("opaque", commit, 0o160000, true),
+    ] {
+        let mut builder = repo.treebuilder(None).unwrap();
+        builder.insert("config.json", config, 0o100644).unwrap();
+        builder.insert(name, oid, mode).unwrap();
+        let tree = builder.write().unwrap();
+        let objects = Arc::new(RevisionObjectDatabase::new(&repo, &[]));
+        let record = BoundedTreeOmission::new(tree, ["config.json".to_owned()]);
+        let resolver = GitTreeResolver::open(
+            Arc::clone(&objects),
+            BoundedSets {
+                tree,
+                materialized: Arc::clone(record.materialized()),
+                overlay_present: Arc::clone(record.overlay_present()),
+                overlay_absent: Arc::clone(record.overlay_absent()),
+                digest: record.digest(),
+            },
+        )
+        .unwrap();
+        let omission = WorkspaceFileOmission {
+            link_target: None,
+            path: PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::BoundedTree,
+            bounded: Some(Arc::new(record.with_resolver(Arc::new(resolver)))),
+        };
+        let project = RevisionImageProject::from_bounded_tree(
+            objects,
+            tree.into(),
+            root.clone(),
+            vec![("config.json".into(), config)],
+            vec![omission],
+            HostExternalContext::default(),
+            None,
+        )
+        .unwrap();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(project),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let query =
+            CodeQuery::from_source(r#"(configuration-facts :format json :node-kind member)"#)
+                .unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        assert_eq!(result.results.len(), 1, "{name}: {}", result.render_text());
+        assert_eq!(
+            result.diagnostics.iter().any(|d| d.code()
+                == CodeQueryDiagnosticCode::PathDerivationIncomplete
+                && d.impact() == CodeQueryDiagnosticImpact::Incomplete),
+            incomplete,
+            "{name}: {}",
+            result.render_text()
+        );
+    }
+}
+
+#[test]
+#[hardwon("#18352: an unmaterialized package document in a bounded image must be accounted for")]
+fn bounded_unmaterialized_package_exclusion_is_incomplete() {
+    // Known hosted limitation: PR 2 will evaluate unmaterialized documents.
+    use brokk_bifrost_analysis::revision_input::image::{
+        RevisionImageProject, RevisionObjectDatabase,
+        bounded_listing::{BoundedSets, GitTreeResolver},
+    };
+    use brokk_bifrost_core::analyzer::project::{
+        BoundedTreeOmission, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = git2::Repository::init_bare(root.join("objects.git")).unwrap();
+    let config = repo.blob(br#"{"password":"secret"}"#).unwrap();
+    let package = repo.blob(br#"{"name":"example"}"#).unwrap();
+    let main = repo.blob(b"print(1)\n").unwrap();
+    let mut tree = repo.treebuilder(None).unwrap();
+    tree.insert("config.json", config, 0o100644).unwrap();
+    tree.insert("package.json", package, 0o100644).unwrap();
+    tree.insert("main.py", main, 0o100644).unwrap();
+    let tree = tree.write().unwrap();
+    let objects = Arc::new(RevisionObjectDatabase::new(&repo, &[]));
+    let record = BoundedTreeOmission::new(tree, ["config.json".to_owned(), "main.py".to_owned()]);
+    let resolver = GitTreeResolver::open(
+        Arc::clone(&objects),
+        BoundedSets {
+            tree,
+            materialized: Arc::clone(record.materialized()),
+            overlay_present: Arc::clone(record.overlay_present()),
+            overlay_absent: Arc::clone(record.overlay_absent()),
+            digest: record.digest(),
+        },
+    )
+    .unwrap();
+    let omission = WorkspaceFileOmission {
+        link_target: None,
+        path: PathBuf::new(),
+        reason: WorkspaceFileOmissionReason::BoundedTree,
+        bounded: Some(Arc::new(record.with_resolver(Arc::new(resolver)))),
+    };
+    let project = RevisionImageProject::from_bounded_tree(
+        objects,
+        tree.into(),
+        root,
+        vec![("config.json".into(), config), ("main.py".into(), main)],
+        vec![omission],
+        HostExternalContext::default(),
+        None,
+    )
+    .unwrap();
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(project), AnalyzerConfig::default())
+            .unwrap();
+    let query = CodeQuery::from_source(
+        r#"(where "**/package.json" (configuration-facts :format json :node-kind member))"#,
+    )
+    .unwrap();
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code()
+            == CodeQueryDiagnosticCode::PathDerivationIncomplete
+            && d.impact() == CodeQueryDiagnosticImpact::Incomplete),
+        "{}",
+        result.render_text()
+    );
+}
+
+#[test]
+#[hardwon("#18427: tree images silently omitted committed symbolic links")]
+fn tree_image_symlink_omissions_decide_empty_scope() {
+    use brokk_bifrost_analysis::revision_input::image::{
+        RevisionImageProject, RevisionObjectDatabase,
+    };
+    use brokk_bifrost_core::analyzer::project::Project;
+    use brokk_bifrost_core::analyzer::tree_identity::{HostExternalContext, TreeScope};
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = git2::Repository::init_bare(root.join("objects.git")).unwrap();
+    let config = repo.blob(br#"{"password":"secret"}"#).unwrap();
+    let link = repo.blob(b"config.json").unwrap();
+    let main = repo.blob(b"print(1)\n").unwrap();
+    let mut tree = repo.treebuilder(None).unwrap();
+    tree.insert("config.json", config, 0o100644).unwrap();
+    tree.insert("main.py", main, 0o100644).unwrap();
+    tree.insert("settings.template.json", link, 0o120000)
+        .unwrap();
+    let tree = tree.write().unwrap();
+    let objects = Arc::new(RevisionObjectDatabase::new(&repo, &[]));
+    let tree_image = RevisionImageProject::from_tree(
+        Arc::clone(&objects),
+        tree.into(),
+        root.clone(),
+        TreeScope::Whole,
+        HostExternalContext::default(),
+        vec![],
+        None,
+    )
+    .unwrap();
+    let revision_tree = RevisionImageProject::from_revision_tree(
+        objects,
+        tree.into(),
+        root,
+        None,
+        HostExternalContext::default(),
+        None,
+    )
+    .unwrap();
+    for project in [tree_image, revision_tree] {
+        assert!(project.configuration_listing_omissions_complete());
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(project),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let diagnostics = |scope: &str| {
+            let query = CodeQuery::from_source(&format!(
+                r#"(where "{scope}" (configuration-facts :format json :node-kind member))"#
+            ))
+            .unwrap();
+            let result = execute_workspace(
+                &workspace,
+                &brokk_bifrost_flow::FlowWorkspaceState::new(),
+                &query,
+            );
+            assert!(result.results.is_empty(), "{}", result.render_text());
+            result.diagnostics
+        };
+        // The link's omission row hides a matching document.
+        assert!(diagnostics("**/*.template.json").iter().any(|d| d.code()
+            == CodeQueryDiagnosticCode::PathDerivationIncomplete
+            && d.impact() == CodeQueryDiagnosticImpact::Incomplete),);
+        // An unrelated link cannot, so the empty scope is proven.
+        let unrelated = diagnostics("**/*.local.json");
+        assert!(
+            unrelated
+                .iter()
+                .all(|d| d.impact() != CodeQueryDiagnosticImpact::Incomplete),
+            "{unrelated:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#18852: revision-backed scoped configuration seeds were never certified")]
+fn revision_explicit_source_subset_certifies_its_configuration_listing() {
+    use brokk_bifrost_analysis::revision_input::image::{
+        RevisionImageProject, RevisionObjectDatabase,
+    };
+    use brokk_bifrost_analysis::revision_input::tree_builder::{SyntheticTreeBuilder, TreeChange};
+    use brokk_bifrost_core::analyzer::project::{
+        Project, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use brokk_bifrost_core::analyzer::tree_identity::{HostExternalContext, TreeScope};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical temp root");
+    let objects = Arc::new(
+        RevisionObjectDatabase::new_ephemeral(&[]).expect("ephemeral revision object database"),
+    );
+    let tree = SyntheticTreeBuilder::build(
+        &objects,
+        None,
+        &[
+            TreeChange::UpsertBytes {
+                rel_path: PathBuf::from("main.py"),
+                bytes: b"print(1)\n".to_vec(),
+                mode: 0o100644,
+            },
+            TreeChange::UpsertBytes {
+                rel_path: PathBuf::from("main.cpp"),
+                bytes: b"int main() { return 0; }\n".to_vec(),
+                mode: 0o100644,
+            },
+            TreeChange::UpsertBytes {
+                rel_path: PathBuf::from("config.json"),
+                bytes: br#"{"password":"secret"}"#.to_vec(),
+                mode: 0o100644,
+            },
+        ],
+    )
+    .expect("synthetic tree");
+    let project = |selected: &[&str], capture_omissions: Vec<WorkspaceFileOmission>| {
+        RevisionImageProject::from_tree(
+            Arc::clone(&objects),
+            tree,
+            root.clone(),
+            TreeScope::Subset(Arc::new(
+                selected
+                    .iter()
+                    .copied()
+                    .map(PathBuf::from)
+                    .collect::<BTreeSet<_>>(),
+            )),
+            HostExternalContext::default(),
+            capture_omissions,
+            None,
+        )
+        .expect("revision image")
+    };
+    let omission_paths = |project: &RevisionImageProject| {
+        let (_, omissions, _) = project
+            .all_files_with_omissions()
+            .expect("revision listing")
+            .into_parts();
+        omissions
+    };
+    let workspace = |project: RevisionImageProject| {
+        assert!(project.configuration_listing_omissions_complete());
+        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(project), AnalyzerConfig::default())
+            .expect("workspace")
+    };
+    let run = |workspace: &WorkspaceAnalyzer, scope: &str| {
+        let query = CodeQuery::from_source(&format!(
+            r#"(where "{scope}" (configuration-facts :format json :node-kind member))"#
+        ))
+        .expect("configuration query");
+        execute_workspace(
+            workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        )
+    };
+    let incomplete = |result: &CodeQueryResult| {
+        result.diagnostics.iter().any(|d| {
+            d.code() == CodeQueryDiagnosticCode::PathDerivationIncomplete
+                && d.impact() == CodeQueryDiagnosticImpact::Incomplete
+        })
+    };
+
+    // A revision subset whose languages cannot read an unselected document
+    // leaves it outside the selected domain: the root `NotSelected` row covers
+    // it and a broad seed is complete over the selection.
+    let python_only = project(&["main.py"], Vec::new());
+    assert!(python_only.configuration_listing_omissions_complete());
+    assert!(
+        !omission_paths(&python_only)
+            .iter()
+            .any(|omission| omission.path == Path::new("config.json")),
+        "{:?}",
+        omission_paths(&python_only)
+    );
+    let result = run(&workspace(python_only), "**/*.json");
+    assert!(result.results.is_empty(), "{}", result.render_text());
+    assert!(!incomplete(&result), "{}", result.render_text());
+
+    // Selecting the document reads it, and the seed is complete.
+    let selected = project(&["main.py", "config.json"], Vec::new());
+    let result = run(&workspace(selected), "**/*.json");
+    assert_eq!(result.results.len(), 1, "{}", result.render_text());
+    assert!(!incomplete(&result), "{}", result.render_text());
+
+    // A selected C++ source can adopt an unclaimed path by include, so an
+    // unselected document stays a real hiding row and the seed fails closed.
+    let cpp = project(&["main.cpp"], Vec::new());
+    assert!(cpp.configuration_listing_omissions_complete());
+    let cpp_omissions = omission_paths(&cpp);
+    assert!(
+        cpp_omissions.iter().any(|omission| {
+            omission.path == Path::new("config.json")
+                && omission.reason == WorkspaceFileOmissionReason::NotSupplied
+        }),
+        "{cpp_omissions:?}"
+    );
+    assert!(
+        !cpp_omissions
+            .iter()
+            .any(|omission| omission.path == Path::new("main.py")),
+        "{cpp_omissions:?}"
+    );
+
+    // Certification accounts for capture omissions; it does not hide them. A
+    // source the scoped session withheld from the tree still makes a broad
+    // seed incomplete, while a seed for the selected document stays complete.
+    let withheld = workspace(project(
+        &["main.py", "config.json"],
+        vec![WorkspaceFileOmission {
+            link_target: None,
+            path: PathBuf::from("withheld.json"),
+            reason: WorkspaceFileOmissionReason::NotSupplied,
+            bounded: None,
+        }],
+    ));
+    assert!(
+        withheld
+            .analyzer()
+            .project()
+            .configuration_listing_omissions_complete()
+    );
+    let result = run(&withheld, "**/*.json");
+    assert_eq!(result.results.len(), 1, "{}", result.render_text());
+    assert!(incomplete(&result), "{}", result.render_text());
+    let result = run(&withheld, "config.json");
+    assert_eq!(result.results.len(), 1, "{}", result.render_text());
+    assert!(!incomplete(&result), "{}", result.render_text());
+}
+
+#[test]
+#[hardwon("#18352: bounded images must not treat unmaterialized configuration as absent")]
+fn bounded_main_only_unmaterialized_config_is_incomplete() {
+    use brokk_bifrost_analysis::revision_input::image::{
+        RevisionImageProject, RevisionObjectDatabase,
+        bounded_listing::{BoundedSets, GitTreeResolver},
+    };
+    use brokk_bifrost_core::analyzer::project::{
+        BoundedTreeOmission, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = git2::Repository::init_bare(root.join("objects.git")).unwrap();
+    let config = repo.blob(br#"{"password":"secret"}"#).unwrap();
+    let main = repo.blob(b"print(1)\n").unwrap();
+    let mut tree = repo.treebuilder(None).unwrap();
+    tree.insert("config.json", config, 0o100644).unwrap();
+    tree.insert("main.py", main, 0o100644).unwrap();
+    let tree = tree.write().unwrap();
+    let objects = Arc::new(RevisionObjectDatabase::new(&repo, &[]));
+    let record = BoundedTreeOmission::new(tree, ["main.py".to_owned()]);
+    let resolver = GitTreeResolver::open(
+        Arc::clone(&objects),
+        BoundedSets {
+            tree,
+            materialized: Arc::clone(record.materialized()),
+            overlay_present: Arc::clone(record.overlay_present()),
+            overlay_absent: Arc::clone(record.overlay_absent()),
+            digest: record.digest(),
+        },
+    )
+    .unwrap();
+    let omission = WorkspaceFileOmission {
+        link_target: None,
+        path: PathBuf::new(),
+        reason: WorkspaceFileOmissionReason::BoundedTree,
+        bounded: Some(Arc::new(record.with_resolver(Arc::new(resolver)))),
+    };
+    let project = RevisionImageProject::from_bounded_tree(
+        objects,
+        tree.into(),
+        root,
+        vec![("main.py".into(), main)],
+        vec![omission],
+        HostExternalContext::default(),
+        None,
+    )
+    .unwrap();
+    assert!(project.configuration_listing_omissions_complete());
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(project), AnalyzerConfig::default())
+            .unwrap();
+    let query = CodeQuery::from_source(
+        r#"(where "**/*.json" (configuration-facts :format json :node-kind member))"#,
+    )
+    .unwrap();
+    let cancelled = CancellationToken::default();
+    cancelled.cancel();
+    let stopped = execute_workspace_request_with_cancellation(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        &cancelled,
+    );
+    assert_eq!(
+        stopped.result().unwrap().completion(),
+        CodeQueryCompletion::Cancelled
+    );
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code()
+            == CodeQueryDiagnosticCode::PathDerivationIncomplete
+            && d.impact() == CodeQueryDiagnosticImpact::Incomplete),
+        "{}",
+        result.render_text()
+    );
 }

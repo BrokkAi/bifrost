@@ -2,14 +2,14 @@
 #[doc(hidden)]
 pub mod go_extraction_support_13 {
     use brokk_bifrost_analysis::CancellationToken;
-    use brokk_bifrost_analysis::analyzer::store::go_package_context::*;
     use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, WorkspaceAnalyzer};
     use brokk_bifrost_analysis::analyzer::{
         Language,
-        store::{AnalyzerStore, WorkspaceSnapshotId},
+        store::{ConcreteAnalyzerStore, WorkspaceSnapshotId},
     };
     use brokk_bifrost_analysis::inline_project::InlineTestProject;
     use brokk_bifrost_go::package_discovery::GoPackageDiscovery;
+    use brokk_bifrost_store::analyzer::store::go_package_context::*;
     use serde_json::json;
     pub(crate) fn source_inventory_config() -> AnalyzerConfig {
         let mut config = AnalyzerConfig::default();
@@ -60,11 +60,13 @@ pub mod go_extraction_support_13 {
         ) -> Self {
             let workspace =
                 WorkspaceAnalyzer::build_ephemeral_footgun(project.project_dyn(), config).unwrap();
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let conn = store.read_conn().unwrap();
-            let id = brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(project.root());
+            let id = brokk_bifrost_store::analyzer::store::WorkspaceId::for_root(project.root());
             let snapshot = conn.query_row("SELECT generation,revision FROM workspace_heads WHERE workspace_id=?1 AND lang='go'",[id.as_str()],|row|Ok(WorkspaceSnapshotId {
-                workspace_id:id.clone(),lang:"go".into(),generation:brokk_bifrost_analysis::analyzer::store::GenerationId::from_persisted(row.get(0)?),revision:row.get(1)?,
+                workspace_id:id.clone(),lang:"go".into(),generation:brokk_bifrost_store::analyzer::store::GenerationId::from_persisted(row.get(0)?),revision:row.get(1)?,
             })).unwrap();
             drop(conn);
             Self {
@@ -74,8 +76,10 @@ pub mod go_extraction_support_13 {
             }
         }
         #[doc(hidden)]
-        pub fn store(&self) -> &AnalyzerStore {
-            self.workspace.store().unwrap()
+        pub fn store(&self) -> &ConcreteAnalyzerStore {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                self.workspace.store().unwrap().as_ref(),
+            )
         }
         #[doc(hidden)]
         pub fn observe(&self) -> GoInputObservation {
@@ -144,7 +148,7 @@ pub mod go_extraction_support_13 {
 pub mod collection_fixtures {
     use brokk_bifrost_analysis::analyzer::{
         AnalyzerConfig, Language, Project, TestProject,
-        store::{AnalyzerStore, WorkspaceId},
+        store::{ConcreteAnalyzerStore, WorkspaceId},
         workspace::WorkspaceAnalyzer,
     };
     use brokk_bifrost_core::gitblob::test_repo::{commit_all, init_repo};
@@ -160,7 +164,7 @@ pub mod collection_fixtures {
         #[doc(hidden)]
         pub db_path: PathBuf,
         #[doc(hidden)]
-        pub store: AnalyzerStore,
+        pub store: ConcreteAnalyzerStore,
         _temp: tempfile::TempDir,
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -203,7 +207,8 @@ pub mod collection_fixtures {
         drop(head);
         std::fs::write(root.join("app.rs"), first).unwrap();
 
-        let store = AnalyzerStore::open_persistent(&db_path).expect("open the collected store");
+        let store =
+            ConcreteAnalyzerStore::open_persistent(&db_path).expect("open the collected store");
         assert!(
             store
                 .delete_workspace_projection(&WorkspaceId::for_root(&root))

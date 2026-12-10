@@ -41,7 +41,7 @@ type ExternalIndexCell = brokk_bifrost_analysis::analyzer::common::QueryCacheCel
 >;
 
 use brokk_bifrost_analysis::analyzer::query_content::QueryContentInputs;
-use brokk_bifrost_analysis::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
+use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{ReplayingMemoEntry, memo_attribution};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 
@@ -62,11 +62,11 @@ pub(crate) struct JvmGapInputs {
     cell: Weak<ExternalIndexCell>,
     fill: Weak<ExternalFill>,
     receipt: Weak<ExternalReceipt>,
-    reads: Arc<[ReadKey]>,
     selection: Weak<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
     language: Language,
     family: WorkspaceFactFamily,
     expected_inputs: JvmCarrySample,
+    read_digest: brokk_bifrost_analysis::analyzer::read_ledger::ReadSetDigest,
 }
 
 impl std::fmt::Debug for JvmGapInputs {
@@ -98,7 +98,7 @@ impl JvmGapInputs {
         };
         if !Arc::ptr_eq(&cell, &expected_cell)
             || !cell
-                .get()
+                .get_cloned()
                 .is_some_and(|entry| Arc::ptr_eq(entry.value(), &expected_fill))
         {
             return false;
@@ -212,11 +212,14 @@ impl JvmGapInputs {
             );
             (carry.finish(), artifacts.1 && sample.is_bounded())
         });
+        if self.receipt.upgrade().is_none() {
+            return false;
+        }
         reusable
             && reads.is_bounded()
             && inputs == self.expected_inputs
             && brokk_bifrost_analysis::analyzer::read_ledger::read_set_digest(&reads.keys())
-                == brokk_bifrost_analysis::analyzer::read_ledger::read_set_digest(&self.reads)
+                == self.read_digest
             && selection_matches
             && inventory_matches()
             && self.registered(analyzer, slot)
@@ -257,11 +260,6 @@ impl QueryContentInputs for JvmGapInputs {
     }
 
     fn retained_heap(&self, heap: &mut RetainedHeap) {
-        heap.arc(&self.reads, |keys, heap| {
-            for key in keys {
-                retained_read_key(heap, key);
-            }
-        });
         heap.weak_allocation(
             self.receipt.as_ptr() as usize,
             std::mem::size_of::<ExternalReceipt>() + 2 * std::mem::size_of::<usize>(),
@@ -314,42 +312,81 @@ pub(crate) struct JvmExternalIndexSlot {
     index: std::sync::Arc<std::sync::RwLock<std::sync::Arc<ExternalIndexCell>>>,
     receipt: super::hierarchy::RawDerivedMemo<(), GapInputsCell>,
     carry: ExternalCarry,
+    budget: brokk_bifrost_core::retention_budget::RetentionBudget,
+    memo_budget: u64,
+    _memo_handles: Arc<super::external::ExternalMemoHandles>,
 }
 
 impl JvmExternalIndexSlot {
-    pub(crate) fn new(memo_budget: u64) -> Self {
-        Self::with_carry(memo_budget, ExternalCarry::default())
+    pub(crate) fn new(
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        memo_budget: u64,
+    ) -> Self {
+        Self::with_carry(budget, memo_budget, ExternalCarry::default())
     }
 
-    fn with_carry(memo_budget: u64, carry: ExternalCarry) -> Self {
+    fn make_cell(
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        memo_budget: u64,
+    ) -> ExternalIndexCell {
+        ExternalIndexCell::new_budgeted_with_byte_cap(
+            budget,
+            "jvm.external_index_slot",
+            memo_budget / 8,
+            |entry| {
+                entry.allocated_receipt_bytes()
+                    + std::mem::size_of::<ExternalFill>()
+                    + 2 * std::mem::size_of::<usize>()
+            },
+        )
+    }
+
+    fn with_carry(
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        memo_budget: u64,
+        carry: ExternalCarry,
+    ) -> Self {
         Self {
-            index: std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(
-                ExternalIndexCell::new(),
-            ))),
-            receipt: super::hierarchy::raw_derived_memo(memo_budget / 8),
+            index: Arc::new(RwLock::new(Arc::new(Self::make_cell(budget, memo_budget)))),
+            receipt: super::hierarchy::raw_derived_memo(
+                budget,
+                "jvm.external_index_receipt",
+                memo_budget / 8,
+            ),
             carry,
+            budget: budget.clone(),
+            memo_budget,
+            _memo_handles: Arc::new(super::external::external_memo_handles(budget)),
         }
     }
 
-    /// The slot of the next analyzer generation: an empty cell that may carry
-    /// this slot's index if the first read finds its inputs unchanged.
-    pub(crate) fn updated(&self, memo_budget: u64) -> Self {
+    /// The next generation starts empty and may carry the predecessor's fill.
+    pub(crate) fn updated(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        memo_budget: u64,
+    ) -> Self {
         let cell = self.index.read().unwrap();
-        let filled = cell.get().map(|entry| entry.value());
-        Self::with_carry(memo_budget, self.carry.successor(filled))
+        let filled = cell.get_cloned();
+        Self::with_carry(
+            budget,
+            memo_budget,
+            self.carry
+                .successor(filled.as_ref().map(|entry| entry.value())),
+        )
     }
 
     /// Whether a fill has completed. A slot whose predecessor's index awaits
     /// its first read is not built. Records no read.
     pub(crate) fn is_built(&self) -> bool {
-        self.index.read().unwrap().get().is_some()
+        self.index.read().unwrap().is_resident()
     }
 
     #[cfg(test)]
     pub(crate) fn shares_index_with(&self, other: &Self) -> bool {
         match (
-            self.index.read().unwrap().get(),
-            other.index.read().unwrap().get(),
+            self.index.read().unwrap().get_cloned(),
+            other.index.read().unwrap().get_cloned(),
         ) {
             (Some(left), Some(right)) => {
                 std::sync::Arc::ptr_eq(left.value().value(), right.value().value())
@@ -367,7 +404,7 @@ impl JvmExternalIndexSlot {
         self.index
             .read()
             .unwrap()
-            .get()
+            .get_cloned()
             .map(|entry| std::sync::Arc::clone(entry.replay().value()))
     }
 
@@ -400,7 +437,7 @@ impl JvmExternalIndexSlot {
                 },
             )
             .expect("external receipt lookup is infallible");
-        if let Some(entry) = self.index.read().unwrap().get() {
+        if let Some(entry) = self.index.read().unwrap().get_cloned() {
             super::external::QueryGapRecorder::new(analyzer)
                 .whole_index(entry.replay().value().as_ref());
         }
@@ -409,13 +446,13 @@ impl JvmExternalIndexSlot {
     pub(crate) fn invalidate_inventory_generation(&self, generation: i64) {
         let mut cell = self.index.write().unwrap();
         if cell
-            .get()
+            .get_cloned()
             .is_some_and(|entry| entry.value().value().inventory_generation != Some(generation))
         {
             // The generation is global, so each first-bind publication of a
             // provider discards every retained JVM external-index cell once.
             // Publications happen once per provider per store; this is accepted.
-            *cell = std::sync::Arc::new(ExternalIndexCell::new());
+            *cell = Arc::new(Self::make_cell(&self.budget, self.memo_budget));
         }
         if self
             .carry
@@ -496,7 +533,7 @@ impl JvmExternalIndexSlot {
                             index,
                             || {
                                 let mut value = None;
-                                let receipt = std::sync::Arc::new(capture.build_weighted(|| {
+                                let receipt = capture.build_weighted(|| {
                                     // Name the initial sample in the receipt whether
                                     // the predecessor index is carried or rebuilt.
                                     let (artifact_sample, sample) = capture_query_reads(analyzer, || {
@@ -524,6 +561,9 @@ impl JvmExternalIndexSlot {
                                             },
                                         ).into_value(analyzer)
                                     });
+                                    if !fill.value().charge_to_budget(&self.budget) {
+                                        analyzer.refuse_read_reuse();
+                                    }
                                     // A carried index did not run the build that records
                                     // the inventory it was decoded with; record it so the
                                     // carried receipt names what a rebuilt one does.
@@ -548,34 +588,30 @@ impl JvmExternalIndexSlot {
                                     (std::sync::Arc::new(GapInputsCell::new()),
                                         std::mem::size_of::<GapInputsCell>() + std::mem::size_of::<JvmGapInputs>()
                                             + 4 * std::mem::size_of::<usize>())
-                                }));
+                                });
                                 let value = value.expect("builder produced an index");
                                 built = Some((std::sync::Arc::clone(&value), receipt));
                                 value
                             },
                         );
                     let retained = index
-                        .get()
-                        .is_some_and(|retained| std::sync::Arc::ptr_eq(retained, &value));
+                        .get_cloned()
+                        .is_some_and(|retained| std::sync::Arc::ptr_eq(retained.value(), &value));
                     if retained {
                         // The decision is made; the predecessor's index is no
                         // longer a candidate, and its memory can go.
                         self.carry.settle();
                     }
-                    if retained
-                        && let Some((built_value, receipt)) = &built
-                        && std::sync::Arc::ptr_eq(built_value, &value)
-                    {
-                        cache.insert((), std::sync::Arc::clone(receipt));
-                    }
                     result = Some(std::sync::Arc::clone(value.value()));
                     winning_fill = Some(Arc::clone(&value));
-                    let receipt = if retained {
-                        cache.get(&())
-                    } else {
-                        built.map(|(_, receipt)| receipt)
+                    let receipt = match built {
+                        Some((built_value, receipt)) if retained && Arc::ptr_eq(&built_value, &value) => Some(cache.insert((), receipt)),
+                        Some((_, receipt)) if !retained => Some(Arc::new(receipt)),
+                        _ => cache.get(&()),
                     };
-                    registered = retained && receipt.is_some();
+                    registered = retained && receipt.as_ref().is_some_and(|entry| {
+                        cache.get(&()).is_some_and(|resident| Arc::ptr_eq(entry, &resident))
+                    });
                     Ok::<_, std::convert::Infallible>(receipt.unwrap_or_else(|| {
                         std::sync::Arc::new(capture.build(|| {
                             // A winning index whose bounded receipt was evicted
@@ -603,11 +639,13 @@ impl JvmExternalIndexSlot {
                         cell: Arc::downgrade(&cell),
                         fill: Arc::downgrade(fill),
                         receipt: Arc::downgrade(&receipt),
-                        reads: Arc::clone(&receipt.captured_reads().keys),
                         selection: Arc::downgrade(&selection),
                         language: authority.0,
                         family: authority.1,
                         expected_inputs: *fill.inputs(),
+                        read_digest: brokk_bifrost_analysis::analyzer::read_ledger::read_set_digest(
+                            &receipt.captured_reads().materialize_keys(),
+                        ),
                     })
                 }))
             })
@@ -774,6 +812,20 @@ fn record_external_inputs(
     } else {
         analyzer.record_unattributed_read();
         analyzer.refuse_read_reuse();
+    }
+    let project =
+        brokk_bifrost_analysis::analyzer::workspace::generation_dependency_discovery_project(
+            analyzer,
+        );
+    let full_build = crate::analyzer::java::jvm_analyzer_config(analyzer).is_some_and(|config| {
+        super::dependency_discovery::manifest_scope(project.as_ref(), config).uses_project_build()
+    });
+    if full_build {
+        // A source subset does not own its full-build manifests. The fresh
+        // JvmArtifactInputs fact above replays discovery under the independently
+        // approved build provider, including its typed metadata failures. Do not
+        // demand source-projection File keys for that separate input domain.
+        return (artifacts, artifacts_reusable, stat_sample);
     }
     let mut paths = visible
         .manifests
@@ -947,7 +999,7 @@ mod tests {
             .unwrap()
             .into_entry();
         let input = actual.captured_reads();
-        let mut expected_keys = input.keys.to_vec();
+        let mut expected_keys = input.materialize_keys().to_vec();
         expected_keys.sort();
         let expected_channels = input.channels;
         assert_eq!(
@@ -1035,7 +1087,9 @@ mod tests {
                     WorkspaceFactFamily::JavaExternalDeclarations,
                 ),
                 crate::analyzer::java::jvm_analyzer_config(java).unwrap(),
-                java.inner().analyzer_store(),
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    java.inner().analyzer_store().as_ref(),
+                ),
             )
         };
         let first = acquire();
@@ -1062,11 +1116,11 @@ mod tests {
             cell: owned.cell.clone(),
             fill: owned.fill.clone(),
             receipt: owned.receipt.clone(),
-            reads: Arc::clone(&owned.reads),
             selection: owned.selection.clone(),
             language: Language::Kotlin,
             family: owned.family,
             expected_inputs: owned.expected_inputs,
+            read_digest: owned.read_digest,
         };
         assert!(
             !wrong_language.current(workspace.analyzer()),
@@ -1113,7 +1167,7 @@ mod tests {
         java.external_index
             .receipt
             .read(&memo_attribution(java), |cache, _| {
-                cache.insert((), Arc::clone(&actual_receipt));
+                cache.insert_shared_for_test((), Arc::clone(&actual_receipt));
                 Ok::<_, std::convert::Infallible>(Arc::clone(&actual_receipt))
             })
             .unwrap();
@@ -1148,7 +1202,9 @@ mod tests {
                 WorkspaceFactFamily::JavaExternalDeclarations,
             ),
             crate::analyzer::java::jvm_analyzer_config(java).unwrap(),
-            java.inner().analyzer_store(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                java.inner().analyzer_store().as_ref(),
+            ),
         );
         acquired.inputs.expect("registered witness");
         let receipt = java
@@ -1217,7 +1273,9 @@ mod tests {
                     WorkspaceFactFamily::JavaExternalDeclarations,
                 ),
                 crate::analyzer::java::jvm_analyzer_config(java).unwrap(),
-                java.inner().analyzer_store(),
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    java.inner().analyzer_store().as_ref(),
+                ),
             );
             let witness = acquired.inputs.expect("registered witness");
             assert!(witness.current(workspace.analyzer()));
@@ -1621,12 +1679,12 @@ mod tests {
             memo.is_empty(),
             "refused coverage must not leave an answer memo entry"
         );
-        let regions = workspace
-            .store()
-            .unwrap()
-            .retention_budget()
-            .snapshot()
-            .regions;
+        let regions = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .retention_budget()
+        .snapshot()
+        .regions;
         assert!(
             regions
                 .iter()
@@ -1660,17 +1718,14 @@ mod tests {
                     "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>gaps</artifactId><version>1</version><dependencies><dependency><groupId>org.example</groupId><artifactId>staged</artifactId><version>1.0</version></dependency></dependencies></project>",
                 )
                 .build();
-            // Size the store budget from the loop value but keep the config
-            // at its normal default, so the memo-budgeted JVM receipt cache
-            // keeps its normal size and starving the store budget refuses
-            // only the outgoing-coverage region admission.
             let mut config = AnalyzerConfig::default();
             config.jvm.standard_library_discovery.discover_java_home = false;
             config.jvm.external_dependencies.repository_roots =
                 vec![project.root().join("empty-repository")];
-            let store_budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
-                retention_budget_bytes.unwrap_or_else(|| config.retention_budget_bytes()),
-            );
+            let store_budget =
+                brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+                    retention_budget_bytes.unwrap_or_else(|| config.retention_budget_bytes()),
+                );
             let workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
                 project.project_dyn(),
                 config,
@@ -1692,6 +1747,20 @@ mod tests {
                     .find(|unit| unit.fq_name() == "App.second")
                     .unwrap(),
             );
+            if retention_budget_bytes == Some(0) {
+                // With the JVM external index slot budgeted on the store's
+                // retention budget, a 0-byte store budget refuses both slot
+                // and receipt retention, so no gap witness is retained at all.
+                let before = store_budget.accounted_bytes();
+                let _scope = AnalyzerQueryScope::new(analyzer);
+                assert!(
+                    java.external_declaration_acquisition().inputs.is_none(),
+                    "0-byte budget must refuse retaining a JVM gap witness"
+                );
+                assert!(!java.external_index.is_built());
+                assert_eq!(store_budget.accounted_bytes(), before);
+                continue;
+            }
             let weak_witness = {
                 let _scope = AnalyzerQueryScope::new(analyzer);
                 std::sync::Arc::downgrade(
@@ -1732,31 +1801,32 @@ mod tests {
                 "second caller in the same pass must share the verified acquisition verdict"
             );
 
-            if retention_budget_bytes.is_none() {
-                assert_eq!(
-                    memo.outgoing_answer_for_test(&workspace, &first_q, limits),
-                    first
+            assert_eq!(
+                memo.outgoing_answer_for_test(&workspace, &first_q, limits),
+                first
+            );
+            assert_eq!(EXTERNAL_INPUT_PROBES.get(), probes_after_first);
+            memo.evict_outgoing_coverage_for_test();
+            let budget = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .retention_budget();
+            let _reclaim_all_optional =
+                brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                    budget,
+                    usize::try_from(budget.capacity_bytes()).unwrap_or(usize::MAX),
                 );
-                assert_eq!(EXTERNAL_INPUT_PROBES.get(), probes_after_first);
-                memo.evict_outgoing_coverage_for_test();
-                let budget = workspace.store().unwrap().retention_budget();
-                let _reclaim_all_optional =
-                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
-                        budget,
-                        usize::try_from(budget.capacity_bytes()).unwrap_or(usize::MAX),
-                    );
-                budget.run_pending_tasks();
-            }
+            budget.run_pending_tasks();
 
             java.external_index.receipt.retire_with(|cache| {
                 cache.invalidate_all();
                 cache.run_pending_tasks();
             });
-            workspace
-                .store()
-                .unwrap()
-                .retention_budget()
-                .run_pending_tasks();
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .retention_budget()
+            .run_pending_tasks();
             assert_eq!(
                 weak_witness.strong_count(),
                 0,
@@ -1876,7 +1946,9 @@ mod tests {
             outgoing_probes,
             "answer hit must not rehash archives"
         );
-        let store = java.inner().analyzer_store();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            java.inner().analyzer_store().as_ref(),
+        );
         let generation = store.jvm_external_inventory_generation().unwrap();
         let types: Vec<brokk_bifrost_analysis::analyzer::semantic_model::TypeFact> =
             serde_json::from_value(serde_json::json!([{
@@ -2256,6 +2328,354 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19428: bounded JVM probes must not become store failures"
+    )]
+    fn bounded_live_fileset_optional_jvm_input() {
+        // #18888 (5b71084f288) already recognizes the direct containment refusal.
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, Project, ProjectFile, workspace::WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, metadata_project};
+        use std::path::{Path, PathBuf};
+        for present in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("Example.java"), "class Example {}\n").unwrap();
+            if present {
+                std::fs::create_dir(root.path().join(".mvn")).unwrap();
+                std::fs::write(root.path().join(".mvn/extensions.xml"), "<extensions/>").unwrap();
+            }
+            let project = Arc::new(FileSetProject::new(
+                root.path(),
+                [PathBuf::from("Example.java")],
+            ));
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                project as Arc<dyn Project>,
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            let analyzer = workspace.analyzer();
+            let java = resolve_analyzer::<crate::analyzer::java::JavaAnalyzer>(analyzer).unwrap();
+            let rel = Path::new(".mvn/extensions.xml");
+            let meta = metadata_project(analyzer.project(), rel);
+            let file = ProjectFile::new(meta.root().to_path_buf(), rel);
+            let error = meta.read_file_snapshot(&file).unwrap_err();
+            assert!(brokk_bifrost_core::contained_read::refusal(&error).is_some());
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            let (acquired, reads) =
+                capture_query_reads(analyzer, || java.external_declaration_acquisition());
+            assert!(reads.unattributed_reads() > 0);
+            assert!(!reads.keys().iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == ".mvn/extensions.xml")));
+            assert!(
+                analyzer
+                    .get_all_declarations()
+                    .iter()
+                    .any(|unit| unit.identifier() == "Example")
+            );
+            assert!(
+                !reads.store_failed(),
+                "optional probe generated StoreFailure"
+            );
+            assert!(!reads.is_bounded());
+            assert!(acquired.inputs.is_none());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19428: bounded JVM probes must not become store failures"
+    )]
+    fn pinned_bounded_fileset_optional_jvm_input() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, Project, ProjectFile, workspace::WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, metadata_project};
+        use std::path::{Path, PathBuf};
+        for present in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("Example.java"), "class Example {}\n").unwrap();
+            if present {
+                std::fs::create_dir(root.path().join(".mvn")).unwrap();
+                std::fs::write(root.path().join(".mvn/extensions.xml"), "<extensions/>").unwrap();
+            }
+            let project = Arc::new(FileSetProject::new(
+                root.path(),
+                [PathBuf::from("Example.java")],
+            ));
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                project as Arc<dyn Project>,
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            let view = workspace
+                .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+                .unwrap();
+            let analyzer = view.analyzer().analyzer();
+            let java = resolve_analyzer::<crate::analyzer::java::JavaAnalyzer>(analyzer).unwrap();
+            let rel = Path::new(".mvn/extensions.xml");
+            let meta = metadata_project(analyzer.project(), rel);
+            let file = ProjectFile::new(meta.root().to_path_buf(), rel);
+            let error = meta.read_file_snapshot(&file).unwrap_err();
+            assert!(brokk_bifrost_core::analyzer::project_reads::pinned_bytes_unavailable(&error));
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            let ((acquired, receipt), reads) = capture_query_reads(analyzer, || {
+                brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture(
+                    analyzer,
+                    || java.external_declaration_acquisition(),
+                )
+            });
+            assert!(
+                receipt.incomplete_reasons().iter().any(|reason| matches!(
+                    reason,
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(_)
+                )),
+                "{:?}",
+                receipt.incomplete_reasons()
+            );
+            assert!(reads.unattributed_reads() > 0);
+            assert!(!reads.keys().iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == ".mvn/extensions.xml")));
+            assert!(
+                analyzer
+                    .get_all_declarations()
+                    .iter()
+                    .any(|unit| unit.identifier() == "Example")
+            );
+            assert!(
+                !reads.store_failed(),
+                "optional probe generated StoreFailure"
+            );
+            assert!(!reads.is_bounded());
+            assert!(acquired.inputs.is_none());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19515: ledger-free JVM authority reads lost unavailable manifests"
+    )]
+    fn pinned_ledger_free_manifest_on_repeated_acquisition() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, workspace::WorkspaceAnalyzer};
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use std::path::{Path, PathBuf};
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Example.java"), "class Example {}\n").unwrap();
+        std::fs::write(root.path().join("pom.xml"), "<project/>").unwrap();
+        let project = Arc::new(FileSetProject::from_listing(
+            root.path(),
+            [PathBuf::from("Example.java")],
+            vec![WorkspaceFileOmission {
+                link_target: None,
+                path: PathBuf::from("pom.xml"),
+                reason: WorkspaceFileOmissionReason::Unknown,
+                bounded: None,
+            }],
+        ));
+        let mut config = AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(project, config).unwrap();
+        let view = workspace
+            .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+            .unwrap();
+        let analyzer = view.analyzer().analyzer();
+        let java = resolve_analyzer::<crate::analyzer::java::JavaAnalyzer>(analyzer).unwrap();
+        assert!(!java.external_index.is_built());
+        for _ in 0..2 {
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            assert!(!analyzer.read_ledger_attached());
+            java.external_declaration_acquisition();
+            assert!(
+                java.external_index.is_built(),
+                "fixture must retain the index"
+            );
+            let completion = analyzer.current_query_read_completion();
+            assert!(
+                matches!(
+                    &completion,
+                    Err(
+                        brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(
+                            file
+                        )
+                    ) if file.rel_path() == Path::new("pom.xml")
+                ),
+                "{completion:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19428: absent and operational authority reads remain distinct"
+    )]
+    fn authority_read_absence_and_io_failure_controls() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Example.java", "class Example {}")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let (absent, reads) = capture_query_reads(analyzer, || {
+            workspace_authority_file_input(analyzer, Language::Java, "definitely-absent.xml")
+        });
+        assert!(matches!(absent, Some(ReadKey::PathAbsent { .. })));
+        assert!(!reads.store_failed());
+        // The raw file read fails, then a later lookup observes a directory.
+        // The failure must not be masked by this subsequent observation.
+        struct FailingRead(brokk_bifrost_core::analyzer::project::FilesystemProject);
+        impl brokk_bifrost_analysis::analyzer::Project for FailingRead {
+            fn root(&self) -> &std::path::Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(
+                &self,
+            ) -> std::io::Result<
+                std::collections::BTreeSet<brokk_bifrost_analysis::analyzer::ProjectFile>,
+            > {
+                self.0.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<
+                std::collections::BTreeSet<brokk_bifrost_analysis::analyzer::ProjectFile>,
+            > {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(
+                &self,
+                rel_path: &std::path::Path,
+            ) -> Option<brokk_bifrost_analysis::analyzer::ProjectFile> {
+                self.0.file_by_rel_path(rel_path)
+            }
+            fn lookup_literal(
+                &self,
+                rel_path: &std::path::Path,
+            ) -> (
+                Option<brokk_bifrost_analysis::analyzer::ProjectFile>,
+                brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+            ) {
+                if rel_path == std::path::Path::new("unreadable.xml") {
+                    return (
+                        None,
+                        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Directory,
+                    );
+                }
+                self.0.lookup_literal(rel_path)
+            }
+            fn read_file_snapshot(
+                &self,
+                file: &brokk_bifrost_analysis::analyzer::ProjectFile,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot>
+            {
+                if file.rel_path() == std::path::Path::new("unreadable.xml") {
+                    return Err(std::io::Error::other("injected operational read failure"));
+                }
+                self.0.read_file_snapshot(file)
+            }
+        }
+        std::fs::write(project.root().join("unreadable.xml"), "data").unwrap();
+        let failing = FailingRead(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(project.root()).unwrap(),
+        );
+        let failed_workspace = brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(failing), AnalyzerConfig::default()).unwrap();
+        let failed_analyzer = failed_workspace.analyzer();
+        let _failed_scope = AnalyzerQueryScope::new(failed_analyzer);
+        let (unreadable, reads) = capture_query_reads(failed_analyzer, || {
+            workspace_authority_file_input(failed_analyzer, Language::Java, "unreadable.xml")
+        });
+        assert!(unreadable.is_none());
+        assert!(reads.store_failed());
+    }
+
+    /// An authority input the bounded view cannot read must refuse the
+    /// external index certificate rather than certify without its key.
+    #[test]
+    fn bounded_wrapper_refuses_external_index_certificate() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, Project, workspace::WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionImageProject, RevisionObjectDatabase,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+        use std::path::{Path, PathBuf};
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let java_oid = repo.blob(b"class Example {}\n").unwrap();
+        let wrapper_oid = repo.blob(b"distributionUrl=example\n").unwrap();
+        let mut wrapper = repo.treebuilder(None).unwrap();
+        wrapper
+            .insert("gradle-wrapper.properties", wrapper_oid, 0o100644)
+            .unwrap();
+        let wrapper_tree = wrapper.write().unwrap();
+        let mut gradle = repo.treebuilder(None).unwrap();
+        gradle.insert("wrapper", wrapper_tree, 0o040000).unwrap();
+        let gradle_tree = gradle.write().unwrap();
+        let mut tree = repo.treebuilder(None).unwrap();
+        tree.insert("Example.java", java_oid, 0o100644).unwrap();
+        tree.insert("gradle", gradle_tree, 0o040000).unwrap();
+        let tree_oid = tree.write().unwrap();
+        let project = Arc::new(
+            RevisionImageProject::from_bounded_tree(
+                Arc::new(RevisionObjectDatabase::new(&repo, &[])),
+                tree_oid.into(),
+                root.path().to_path_buf(),
+                vec![(PathBuf::from("Example.java"), java_oid)],
+                Vec::new(),
+                HostExternalContext::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            project
+                .lookup_literal(Path::new("gradle/wrapper/gradle-wrapper.properties"))
+                .1,
+            WorkspacePathKind::Indeterminate
+        );
+        let wrapper = brokk_bifrost_analysis::analyzer::ProjectFile::new(
+            root.path(),
+            "gradle/wrapper/gradle-wrapper.properties",
+        );
+        let error = project.read_file_snapshot(&wrapper).unwrap_err();
+        assert!(brokk_bifrost_core::analyzer::project_reads::revision_view_unavailable(&error));
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            project as Arc<dyn Project>,
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let analyzer = workspace.analyzer();
+        let java = resolve_analyzer::<crate::analyzer::java::JavaAnalyzer>(analyzer).unwrap();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let (acquired, reads) =
+            capture_query_reads(analyzer, || java.external_declaration_acquisition());
+        assert!(
+            !java.external_index.is_built(),
+            "unbounded fill must not be retained"
+        );
+        assert!(
+            acquired.inputs.is_none(),
+            "unavailable wrapper must not produce a reusable witness"
+        );
+        assert!(
+            !reads.is_bounded(),
+            "unavailable wrapper must refuse the enclosing ledger"
+        );
+    }
+
+    #[test]
     fn artifact_rewrite_during_decode_is_not_retained_or_carried_after_restore() {
         use super::super::external::{
             JvmExternalDeclarationIndex, TestClassFile, TestClassMethod,
@@ -2306,7 +2726,12 @@ mod tests {
             // also runs with that memo entry alive during the decode.
             std::thread::sleep(std::time::Duration::from_millis(1100));
             let builds = std::cell::Cell::new(0);
-            let slot = JvmExternalIndexSlot::new(64 << 20);
+            // Publication and the slot charge must share an owner: an index
+            // memoized under another budget once the jar leaves the racy-stat
+            // window can never be charged to this slot.
+            let budget =
+                brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(64 << 20);
+            let slot = JvmExternalIndexSlot::new(&budget, 64 << 20);
             let authority = (
                 language,
                 match language {
@@ -2353,9 +2778,10 @@ mod tests {
                             std::fs::metadata(&jar).unwrap().len(),
                             original.len() as u64
                         );
-                        JvmExternalDeclarationIndex::build_for_project(
+                        JvmExternalDeclarationIndex::build_for_project_budgeted(
                             &config.jvm,
                             base.analyzer().project(),
+                            &budget,
                         )
                     },
                 )
@@ -2364,7 +2790,7 @@ mod tests {
             assert!(!slot.is_built(), "{language:?}: raced fill retained");
             std::fs::write(&jar, &original).unwrap();
             let updated = edit_source(&project, &base, name, source);
-            let successor = slot.updated(64 << 20);
+            let successor = slot.updated(&slot.budget, 64 << 20);
             assert!(
                 successor.carry.pending().is_none(),
                 "{language:?}: raced fill carried"
@@ -2389,9 +2815,10 @@ mod tests {
                 |_| {},
                 || {
                     builds.set(builds.get() + 1);
-                    JvmExternalDeclarationIndex::build_for_project(
+                    JvmExternalDeclarationIndex::build_for_project_budgeted(
                         &config.jvm,
                         base.analyzer().project(),
+                        &budget,
                     )
                 },
             );
@@ -2809,14 +3236,16 @@ mod tests {
                     .build();
                 let base = project.workspace_analyzer(AnalyzerConfig::default());
                 let before = external_index_of(&base, language);
+                let builds_before = super::super::external::external_index_build_count_for_test();
                 let created = project.file(manifest);
                 created.write(contents).unwrap();
                 let updated = base.update(&std::collections::BTreeSet::from([created]));
                 let after = external_index_of(&updated, language);
                 assert!(
-                    !std::sync::Arc::ptr_eq(&before, &after),
-                    "{language:?}: creating {manifest} carried the index"
+                    super::super::external::external_index_build_count_for_test() > builds_before,
+                    "{language:?}: creating {manifest} carried the index instead of rebuilding"
                 );
+                let _ = before;
                 assert_equals_from_scratch(&project, &after, language, AnalyzerConfig::default());
             }
         }
@@ -2954,20 +3383,23 @@ pub(crate) fn assert_receipt_loss_refuses_live_index(
 ) {
     use brokk_bifrost_analysis::analyzer::{ReadKey, capture_query_reads};
     read();
-    let built = std::sync::Arc::clone(
-        slot.index
-            .read()
-            .unwrap()
-            .get()
-            .expect("must build the real language index"),
-    );
+    let built = slot
+        .index
+        .read()
+        .unwrap()
+        .get_cloned()
+        .expect("must build the real language index");
+    slot.receipt.retire_with(|cache| {
+        cache.invalidate_all();
+        cache.run_pending_tasks();
+    });
     assert_eq!(
         slot.receipt.account(|cache| {
             cache.run_pending_tasks();
             usize::from(cache.get(&()).is_none())
         }),
         1,
-        "the tiny receipt budget must actually discard the receipt"
+        "the receipt eviction must actually discard the receipt"
     );
     std::fs::write(
         analyzer.project().root().join("pom.xml"),
@@ -2986,7 +3418,10 @@ pub(crate) fn assert_receipt_loss_refuses_live_index(
             "a lost receipt must never be recreated from current manifests: {reads:?}"
         );
         assert!(
-            std::sync::Arc::ptr_eq(&built, slot.index.read().unwrap().get().unwrap().replay()),
+            std::sync::Arc::ptr_eq(
+                built.value(),
+                slot.index.read().unwrap().get_cloned().unwrap().replay()
+            ),
             "must keep the original index"
         );
     }

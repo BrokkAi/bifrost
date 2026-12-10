@@ -1,4 +1,4 @@
-use brokk_bifrost_analysis::analyzer::common::QueryCacheCell;
+use brokk_bifrost_analysis::analyzer::common::BudgetedArcCell;
 use brokk_bifrost_analysis::analyzer::read_ledger::WorkspaceFactFamily;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{
     AuthorityInputs, CaptureScopedMemo, WorkspaceAuthorityMemo, memo_attribution,
@@ -66,10 +66,12 @@ use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_cpp::declarations::CppSentinelRecoveredClass;
 use brokk_bifrost_cpp::graph::extractor::{
-    prepare_file, prewarm_project_using_index, scan_prepared_file,
+    TypeFamilyOwner, prepare_file, prewarm_project_using_index, scan_prepared_file,
+    scan_prepared_file_for_type_family, type_scan_gate,
 };
 use brokk_bifrost_cpp::graph::resolver::{
-    RecoveredCReferenceRanges, TargetSpec, TypeScanKey, VisibilityIndex,
+    RecoveredCReferenceRanges, TargetKind, TargetSpec, TypeScanKey, VisibilityIndex,
+    same_logical_symbol,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -77,7 +79,8 @@ use std::time::Instant;
 struct PreparedCppFile {
     prepared: Arc<PreparedSyntaxTree>,
     recovered_sentinel_classes: Vec<CppSentinelRecoveredClass>,
-    class_ranges: WorkspaceAuthorityMemo<QueryCacheCell<Arc<ClassRangeIndex>>>,
+    class_ranges: WorkspaceAuthorityMemo<BudgetedArcCell<ClassRangeIndex>>,
+    prebuilt_class_ranges: Option<Arc<ClassRangeIndex>>,
 }
 
 #[cfg(test)]
@@ -116,6 +119,58 @@ fn scan_file_major<F, S, P, I, C, Prepare, Scan>(
 fn retain_scan_spec(seen_type_specs: &mut HashSet<TypeScanKey>, spec: &TargetSpec) -> bool {
     spec.type_scan_key()
         .is_none_or(|key| seen_type_specs.insert(key))
+}
+
+/// The precomputed per-owner view of one file for a shared Type-family scan.
+struct TypeFamilyMemberData<'a> {
+    index: usize,
+    spec: &'a TargetSpec,
+    target_group: &'a HashSet<CodeUnit>,
+    has_proven_visible_type_target: bool,
+    target_declaration_ranges: Vec<Range>,
+    type_reference_component_names: HashSet<String>,
+}
+
+/// Whether a file must keep the per-owner scan because an owner's spec order
+/// would otherwise be reordered.
+///
+/// That happens when one requested declaration carries more than one Type scan
+/// key (a dual C/C++ reading or an equivalent declaration), or when it has both
+/// a Type and a non-Type reading. Both are rare; scanning per owner there keeps
+/// the capped sample and hit order exact.
+fn type_specs_require_per_owner_scan(specs: &[(usize, TargetSpec)]) -> bool {
+    let mut type_specs_by_index: HashMap<usize, usize> = HashMap::default();
+    let mut has_non_type: HashSet<usize> = HashSet::default();
+    for (index, spec) in specs {
+        if spec.kind == TargetKind::Type {
+            *type_specs_by_index.entry(*index).or_default() += 1;
+        } else {
+            has_non_type.insert(*index);
+        }
+    }
+    type_specs_by_index
+        .iter()
+        .any(|(index, type_specs)| *type_specs > 1 || has_non_type.contains(index))
+}
+
+/// Partition the file's Type specs into `TypeScanKey` families, preserving the
+/// first occurrence order of the keys and positions in `specs`.
+fn group_type_specs_by_family(specs: &[(usize, TargetSpec)]) -> Vec<Vec<usize>> {
+    let mut families: Vec<(TypeScanKey, Vec<usize>)> = Vec::new();
+    for (position, (_, spec)) in specs.iter().enumerate() {
+        let Some(key) = spec.type_scan_key() else {
+            continue;
+        };
+        if let Some((_, positions)) = families.iter_mut().find(|(existing, _)| *existing == key) {
+            positions.push(position);
+        } else {
+            families.push((key, vec![position]));
+        }
+    }
+    families
+        .into_iter()
+        .map(|(_, positions)| positions)
+        .collect()
 }
 
 pub(crate) struct CppQueryResolver<'a> {
@@ -287,40 +342,6 @@ impl<'a> UsageQueryResolver<'a> for CppQueryResolver<'a> {
 }
 
 impl CppQueryResolver<'_> {
-    /// The other-reading identities of every requested overload's declaration
-    /// site (#1970), with the requested overloads themselves excluded.
-    fn site_equivalent_overloads(
-        &self,
-        token: QueryToken<'_>,
-        overloads: &[CodeUnit],
-    ) -> Vec<CodeUnit> {
-        let report_stats = std::env::var_os("BIFROST_CPP_VISIBILITY_STATS").is_some();
-        let started = Instant::now();
-        if report_stats {
-            eprintln!(
-                "BIFROST_CPP_SITE_EQUIVALENTS_STATS status=started targets={}",
-                overloads.len()
-            );
-        }
-        let mut equivalents: Vec<CodeUnit> = Vec::new();
-        for overload in overloads {
-            for equivalent in self.cpp.site_equivalent_units(token, overload) {
-                if !overloads.contains(&equivalent) && !equivalents.contains(&equivalent) {
-                    equivalents.push(equivalent);
-                }
-            }
-        }
-        if report_stats {
-            eprintln!(
-                "BIFROST_CPP_SITE_EQUIVALENTS_STATS status=completed targets={} equivalents={} elapsed_ms={}",
-                overloads.len(),
-                equivalents.len(),
-                started.elapsed().as_millis(),
-            );
-        }
-        equivalents
-    }
-
     fn find_usages_with_visibility(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -338,7 +359,23 @@ impl CppQueryResolver<'_> {
         // discovers, and replay until no new owner or alias hop is asked.
         // Only the final owned specs escape; no scan side effect is published
         // by a provisional pass.
-        let site_equivalents = self.site_equivalent_overloads(token, overloads);
+        // Keep each requested declaration and its site-equivalent readings together.
+        let target_units: Vec<Vec<CodeUnit>> = overloads
+            .iter()
+            .map(|overload| {
+                let mut units = vec![overload.clone()];
+                for equivalent in self.cpp.site_equivalent_units(token, overload) {
+                    if !units.contains(&equivalent) {
+                        units.push(equivalent);
+                    }
+                }
+                units
+            })
+            .collect();
+        let target_groups: Vec<HashSet<CodeUnit>> = target_units
+            .iter()
+            .map(|units| units.iter().cloned().collect())
+            .collect();
         let uncancelled = brokk_bifrost_core::cancellation::CancellationToken::new();
         let cancellation = scan_scope.cancellation().unwrap_or(&uncancelled);
         let specs = match brokk_bifrost_analysis::analyzer::relational_frontier::resolve_relational_frontier(
@@ -347,21 +384,21 @@ impl CppQueryResolver<'_> {
             |frontier| {
                 let dispatch = CppDispatch::with_frontier(analyzer, token, frontier);
                 let source = dispatch.source();
-                let mut specs = Vec::with_capacity(overloads.len() + site_equivalents.len());
-                let mut seen_type_specs = HashSet::default();
-                for overload in overloads {
+                let mut specs = Vec::new();
+                for (index, overload) in overloads.iter().enumerate() {
                     let Some(spec) = TargetSpec::from_target(&source, overload) else {
                         return Err(overload.clone());
                     };
+                    let mut seen_type_specs = HashSet::default();
                     if retain_scan_spec(&mut seen_type_specs, &spec) {
-                        specs.push(spec);
+                        specs.push((index, spec));
                     }
-                }
-                for equivalent in &site_equivalents {
-                    if let Some(spec) = TargetSpec::from_target(&source, equivalent)
-                        && retain_scan_spec(&mut seen_type_specs, &spec)
-                    {
-                        specs.push(spec);
+                    for equivalent in target_units[index].iter().skip(1) {
+                        if let Some(spec) = TargetSpec::from_target(&source, equivalent)
+                            && retain_scan_spec(&mut seen_type_specs, &spec)
+                        {
+                            specs.push((index, spec));
+                        }
                     }
                 }
                 Ok(specs)
@@ -400,11 +437,6 @@ impl CppQueryResolver<'_> {
         // Leniently: an equivalent whose shape yields no `TargetSpec` is
         // dropped rather than failing the whole query, because the caller
         // asked about the requested overloads, not about it.
-        let target_group: HashSet<CodeUnit> = overloads
-            .iter()
-            .chain(site_equivalents.iter())
-            .cloned()
-            .collect();
         // The scan stops at the `max_usages` cap, so the files it reached
         // decide the sample and total. Walk them in path order, not hash order,
         // so the same inputs give the same answer.
@@ -412,10 +444,14 @@ impl CppQueryResolver<'_> {
             self.scan_files(overloads, scan_scope).into_iter().collect();
         files.sort_unstable();
 
-        let mut usages = UsageAccumulator::bounded(max_usages);
+        let mut accumulators: Vec<_> = overloads
+            .iter()
+            .map(|_| UsageAccumulator::bounded(max_usages))
+            .collect();
 
         'files: for file in files {
-            if scan_scope.is_cancelled() || usages.limit_reached() {
+            if scan_scope.is_cancelled() || accumulators.iter().all(UsageAccumulator::limit_reached)
+            {
                 break;
             }
             let report_stats = std::env::var_os("BIFROST_CPP_VISIBILITY_STATS").is_some();
@@ -459,21 +495,20 @@ impl CppQueryResolver<'_> {
                     sentinel_started.elapsed().as_millis(),
                 );
             }
-            let class_range_cell = QueryCacheCell::new();
-            if let Some(class_ranges) = self
+            let class_range_cell = BudgetedArcCell::new(
+                self.cpp.retention_budget(),
+                "cpp.class_ranges",
+                ClassRangeIndex::estimated_retained_bytes,
+            );
+            let prebuilt_class_ranges = self
                 .class_ranges
                 .read(&memo_attribution(self.cpp), |cache| {
                     cache.get(&file).cloned()
-                })
-            {
-                assert!(
-                    class_range_cell.set(class_ranges).is_ok(),
-                    "class range cache is initialized once"
-                );
-            }
+                });
             let prepared_file = PreparedCppFile {
                 prepared,
                 recovered_sentinel_classes,
+                prebuilt_class_ranges,
                 class_ranges: WorkspaceAuthorityMemo::new(
                     WorkspaceFactFamily::CppClassRanges,
                     class_range_cell,
@@ -488,15 +523,15 @@ impl CppQueryResolver<'_> {
                         let frontier_source = dispatch.source();
                         specs
                             .iter()
-                            .map(|spec| {
-                                spec.with_visible_callable_arities(
+                            .map(|(index, spec)| {
+                                (*index, spec.with_visible_callable_arities(
                                     &frontier_source,
                                     self.cpp,
                                     visibility,
                                     &file,
                                     prepared_file.prepared.as_ref(),
                                 )
-                                .into_owned()
+                                .into_owned())
                             })
                             .collect::<Vec<_>>()
                     },
@@ -513,9 +548,19 @@ impl CppQueryResolver<'_> {
                         );
                     }
                 };
-            for spec in &effective_specs {
+            let per_owner_scan = type_specs_require_per_owner_scan(&effective_specs);
+            let per_owner_specs: Vec<(usize, &TargetSpec)> = effective_specs
+                .iter()
+                .filter(|(_, spec)| per_owner_scan || spec.kind != TargetKind::Type)
+                .map(|(index, spec)| (*index, spec))
+                .collect();
+            for (index, spec) in per_owner_specs {
                 if scan_scope.is_cancelled() {
                     break 'files;
+                }
+                let usages = &mut accumulators[index];
+                if usages.limit_reached() {
+                    continue;
                 }
                 let started = Instant::now();
                 if report_stats {
@@ -532,12 +577,8 @@ impl CppQueryResolver<'_> {
                     // The authoritative batch already built this index. Use it
                     // for every type scan, including malformed class bodies
                     // that do not produce a sentinel recovery record.
-                    if let Some(class_ranges) = prepared_file.class_ranges.read(
-                        &memo_attribution(self.cpp),
-                        |memo| memo.get().cloned(),
-                        |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
-                    ) {
-                        return Some(class_ranges);
+                    if prepared_file.prebuilt_class_ranges.is_some() {
+                        return None;
                     }
                     if prepared_file.recovered_sentinel_classes.is_empty() {
                         return None;
@@ -545,7 +586,7 @@ impl CppQueryResolver<'_> {
                     Some(prepared_file.class_ranges.read(
                         &memo_attribution(self.cpp),
                         |memo| {
-                            brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                            brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                                 analyzer,
                                 memo,
                                 || ClassRangeIndex::build(analyzer, &file),
@@ -560,10 +601,15 @@ impl CppQueryResolver<'_> {
                     &file,
                     prepared_file.prepared.as_ref(),
                     &prepared_file.recovered_sentinel_classes,
-                    class_ranges.as_deref(),
+                    spec.type_scan_key().and_then(|_| {
+                        prepared_file
+                            .prebuilt_class_ranges
+                            .as_deref()
+                            .or_else(|| class_ranges.as_deref().map(|ranges| &**ranges))
+                    }),
                     spec,
-                    &target_group,
-                    &mut usages,
+                    &target_groups[index],
+                    usages,
                 );
                 if report_stats {
                     eprintln!(
@@ -577,13 +623,151 @@ impl CppQueryResolver<'_> {
                         started.elapsed().as_millis(),
                     );
                 }
-                if usages.limit_reached() {
+            }
+            if per_owner_scan {
+                continue;
+            }
+            let type_families = group_type_specs_by_family(&effective_specs);
+            if type_families.is_empty() {
+                continue;
+            }
+            // The authoritative batch already built this index. Use it for
+            // every type scan, including malformed class bodies that do not
+            // produce a sentinel recovery record.
+            let family_class_ranges = if prepared_file.prebuilt_class_ranges.is_some()
+                || prepared_file.recovered_sentinel_classes.is_empty()
+            {
+                None
+            } else {
+                Some(prepared_file.class_ranges.read(
+                    &memo_attribution(self.cpp),
+                    |memo| {
+                        brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
+                            analyzer,
+                            memo,
+                            || ClassRangeIndex::build(analyzer, &file),
+                        )
+                    },
+                    |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
+                ))
+            };
+            let mut usages_by_index: HashMap<usize, &mut UsageAccumulator> =
+                accumulators.iter_mut().enumerate().collect();
+            for positions in type_families {
+                if scan_scope.is_cancelled() {
                     break 'files;
+                }
+                let mut members = Vec::with_capacity(positions.len());
+                for position in positions {
+                    let (index, spec) = &effective_specs[position];
+                    let some_usages = usages_by_index.get(index);
+                    if some_usages.is_none_or(|usages| usages.limit_reached()) {
+                        continue;
+                    }
+                    let target_group = &target_groups[*index];
+                    let (applies, has_proven_visible_type_target) =
+                        type_scan_gate(&source, visibility, &file, spec, target_group);
+                    if !applies {
+                        continue;
+                    }
+                    let target_declaration_ranges = target_group
+                        .iter()
+                        .filter(|target| {
+                            target.source() == &file && same_logical_symbol(target, &spec.target)
+                        })
+                        .flat_map(|target| source.ranges(target))
+                        .collect();
+                    let type_reference_component_names = visibility
+                        .visible_type_reference_component_names_for_target(
+                            &source,
+                            &file,
+                            &spec.target,
+                        );
+                    members.push(TypeFamilyMemberData {
+                        index: *index,
+                        spec,
+                        target_group,
+                        has_proven_visible_type_target,
+                        target_declaration_ranges,
+                        type_reference_component_names,
+                    });
+                }
+                if members.is_empty() {
+                    continue;
+                }
+                let started = Instant::now();
+                if report_stats {
+                    eprintln!(
+                        "BIFROST_CPP_INVERSE_FILE_STATS status=started file={} source_bytes={} target={} type_family_members={}",
+                        file.rel_path().display(),
+                        prepared_file.prepared.source().len(),
+                        members[0].spec.target.fq_name(),
+                        members.len(),
+                    );
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                self.cpp.record_target_spec_scan_for_test();
+                let mut owners: Vec<TypeFamilyOwner<'_>> = members
+                    .iter()
+                    .map(|member| TypeFamilyOwner {
+                        spec: member.spec,
+                        target_group: member.target_group,
+                        has_proven_visible_type_target: member.has_proven_visible_type_target,
+                        target_declaration_ranges: &member.target_declaration_ranges,
+                        type_reference_component_names: &member.type_reference_component_names,
+                        usages: usages_by_index
+                            .remove(&member.index)
+                            .expect("an active Type-family owner has an accumulator"),
+                    })
+                    .collect();
+                scan_prepared_file_for_type_family(
+                    &source,
+                    visibility,
+                    &file,
+                    prepared_file.prepared.as_ref(),
+                    &prepared_file.recovered_sentinel_classes,
+                    prepared_file
+                        .prebuilt_class_ranges
+                        .as_deref()
+                        .or_else(|| family_class_ranges.as_deref().map(|ranges| &**ranges)),
+                    &mut owners,
+                );
+                if report_stats {
+                    let raw_matches = owners
+                        .iter()
+                        .map(|owner| owner.usages.raw_match_count())
+                        .sum::<usize>();
+                    let hits = owners
+                        .iter()
+                        .map(|owner| owner.usages.hits().len())
+                        .sum::<usize>();
+                    let unproven = owners
+                        .iter()
+                        .map(|owner| owner.usages.unproven_hits().len())
+                        .sum::<usize>();
+                    eprintln!(
+                        "BIFROST_CPP_INVERSE_FILE_STATS status=completed file={} source_bytes={} type_family_members={} raw_matches={} hits={} unproven={} elapsed_ms={}",
+                        file.rel_path().display(),
+                        prepared_file.prepared.source().len(),
+                        owners.len(),
+                        raw_matches,
+                        hits,
+                        unproven,
+                        started.elapsed().as_millis(),
+                    );
                 }
             }
         }
 
-        GraphUsageOutcome::Resolved(usages.finish(target, scan_scope.max_unproven()))
+        brokk_bifrost_core::analyzer::usages::outcome::assemble_overload_usages(
+            overloads.iter().zip(accumulators).map(|(target, usages)| {
+                (
+                    target.clone(),
+                    GraphUsageOutcome::Resolved(usages.finish(target, scan_scope.max_unproven())),
+                )
+            }),
+            max_usages,
+        )
     }
 
     fn scan_files(

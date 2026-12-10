@@ -65,7 +65,7 @@ fn relation_reads_undecodable(
     filter: &ConfigurationFactsFilter,
 ) -> bool {
     let undecodable = |fact_id: ConfigurationFactId| {
-        matches!(scalar_at(value, fact_id), ScalarValue::Undecodable)
+        matches!(scalar_at(value, fact_id), ScalarValue::Undecodable(_))
     };
     let sibling_values = !filter.xml_sibling_attribute_values.is_empty()
         || !filter.xml_sibling_attribute_values_ignore_case.is_empty();
@@ -735,15 +735,19 @@ fn xml_element_signature(
                             matches!(
                                 value.document.fact(*member).map(ConfigurationFact::kind),
                                 Some(ConfigurationNodeKind::Member {
-                                    role: ConfigurationMemberRole::XmlAttribute,
+                                    role: ConfigurationMemberRole::XmlAttribute
+                                        | ConfigurationMemberRole::XmlNamespaceDeclaration,
                                     ..
                                 })
                             )
                         })
                         .collect::<Vec<_>>();
-                    attributes.sort_by(|left, right| {
-                        member_key(value.document.as_ref(), *left)
-                            .cmp(&member_key(value.document.as_ref(), *right))
+                    attributes.sort_by_key(|id| {
+                        let fact = value.document.fact(*id).expect("member exists");
+                        let ConfigurationNodeKind::Member { role, key, .. } = fact.kind() else {
+                            unreachable!()
+                        };
+                        (xml_role_number(*role), key.text().to_owned())
                     });
                     for member in members.iter().rev() {
                         if !attributes.contains(member) {
@@ -775,6 +779,7 @@ fn xml_role_number(role: ConfigurationMemberRole) -> u8 {
         ConfigurationMemberRole::TableEntry => 1,
         ConfigurationMemberRole::Property => 2,
         ConfigurationMemberRole::XmlAttribute => 3,
-        ConfigurationMemberRole::XmlElement => 4,
+        ConfigurationMemberRole::XmlNamespaceDeclaration => 4,
+        ConfigurationMemberRole::XmlElement => 5,
     }
 }

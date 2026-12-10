@@ -592,24 +592,77 @@ impl<V: Clone> Flight<V> {
         &self,
         publish: impl FnOnce(bool) -> Result<V, E>,
     ) -> Result<V, E> {
+        let state = self.lock();
+        let FlightState::Running { fenced } = *state else {
+            panic!("a flight publishes once, while it runs");
+        };
+        self.publish_locked(state, || publish(fenced))
+    }
+
+    /// Like [`Self::complete_with`], except that a fenced flight's value goes
+    /// to its leader only: followers see the flight abandoned and retry their
+    /// own acquisition, so a value the leader keeps in a region it owns is
+    /// never handed to another owner.
+    pub(crate) fn complete_unshared_if_fenced(&self, publish: impl FnOnce(bool) -> V) -> V {
         let mut state = self.lock();
         let FlightState::Running { fenced } = *state else {
             panic!("a flight publishes once, while it runs");
         };
-        let value = publish(fenced);
-        *state = match &value {
-            Ok(value) => FlightState::Completed(value.clone()),
-            Err(_) => FlightState::Rejected,
-        };
-        value
+        if fenced {
+            *state = FlightState::Abandoned;
+            drop(state);
+            self.wake.notify_all();
+            return publish(true);
+        }
+        match self.publish_locked(state, || Ok::<_, std::convert::Infallible>(publish(false))) {
+            Ok(value) => value,
+            Err(never) => match never {},
+        }
+    }
+
+    fn publish_locked<E>(
+        &self,
+        mut state: std::sync::MutexGuard<'_, FlightState<V>>,
+        publish: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E> {
+        // On unwind we abandon before unlocking; no observer sees partial publication.
+        let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let value = publish();
+            let completed = match &value {
+                Ok(value) => FlightState::Completed(value.clone()),
+                Err(_) => FlightState::Rejected,
+            };
+            (value, completed)
+        }));
+        match publication {
+            Ok((value, completed)) => {
+                *state = completed;
+                value
+            }
+            Err(payload) => {
+                *state = FlightState::Abandoned;
+                drop(state);
+                self.wake.notify_all();
+                std::panic::resume_unwind(payload)
+            }
+        }
     }
 
     pub(crate) fn wait(&self, cancellation: &CancellationToken) -> Follow<V> {
+        self.wait_while(&|| !cancellation.is_cancelled())
+    }
+
+    pub(crate) fn wait_while(&self, keep_going: &impl Fn() -> bool) -> Follow<V> {
         let mut state = self.lock();
         #[cfg(any(test, feature = "test-support"))]
         self.waiters
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        while matches!(*state, FlightState::Running { .. }) && !cancellation.is_cancelled() {
+        let mut cancelled = false;
+        while matches!(*state, FlightState::Running { .. }) {
+            if !keep_going() {
+                cancelled = true;
+                break;
+            }
             (state, _) = self
                 .wake
                 .wait_timeout(state, CANCELLATION_POLL)
@@ -618,7 +671,7 @@ impl<V: Clone> Flight<V> {
         #[cfg(any(test, feature = "test-support"))]
         self.waiters
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        if cancellation.is_cancelled() {
+        if cancelled || !keep_going() {
             return Follow::Cancelled;
         }
         match &*state {
@@ -702,7 +755,6 @@ where
 mod tests {
     use std::sync::Barrier;
     use std::thread;
-    use std::time::{Duration, Instant};
 
     use brokk_bifrost_test_macros::hardwon;
 
@@ -723,15 +775,50 @@ mod tests {
         cache: &CompleteValueCache<String, usize>,
         value: &Weak<usize>,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while value.upgrade().is_some() {
-            cache.entries.run_pending_tasks();
-            assert!(
-                Instant::now() < deadline,
-                "logically evicted value was not physically reclaimed"
-            );
-            thread::yield_now();
-        }
+        assert!(
+            crate::test_support::wait_for_epoch_reclamation(|| {
+                cache.entries.run_pending_tasks();
+                value.strong_count() == 0
+            }),
+            "logically evicted value was not physically reclaimed"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15242: a panicking CompleteValueCache publication callback double-panicked in permit Drop and aborted the process"
+    )]
+    fn publication_panic_abandons_and_allows_retry() {
+        let cache = cache(1024, 1);
+        let key = "panic".to_string();
+        let (CompleteValueAcquisition::Leader { permit }, _) =
+            cache.acquire(&key, &CancellationToken::default())
+        else {
+            panic!("first caller leads")
+        };
+        let flight = Arc::clone(&permit.flight);
+        let follower_flight = Arc::clone(&flight);
+        let follower = thread::spawn(move || follower_flight.wait(&CancellationToken::default()));
+        crate::test_support::wait_for_nonzero_count(|| flight.waiters(), "follower waits");
+        // Unwind-safe: the test inspects only the flight's published state.
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _permit = permit;
+            flight.complete_with(|_| panic!("publication callback"));
+        }));
+        assert!(panic.is_err());
+        assert!(matches!(follower.join().unwrap(), Follow::Retry));
+        let (CompleteValueAcquisition::Leader { permit }, _) =
+            cache.acquire(&key, &CancellationToken::default())
+        else {
+            panic!("abandoned key must lead again")
+        };
+        permit.publish_complete(Arc::new(7));
+        let (CompleteValueAcquisition::Cached { value }, _) =
+            cache.acquire(&key, &CancellationToken::default())
+        else {
+            panic!("retry publishes successfully")
+        };
+        assert_eq!(*value, 7);
     }
 
     #[test]

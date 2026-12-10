@@ -4,6 +4,9 @@
 //! allocation that produced pointer-scoped semantic handles while ordinary
 //! provider lookup continues to derive and validate the current artifact key.
 
+use brokk_bifrost_core::execution_memory_budget::{
+    ExecutionMemoryBudget, MemoryBudgetExceeded, MemoryReservation,
+};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
@@ -11,7 +14,7 @@ use std::mem::size_of;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 
@@ -19,7 +22,9 @@ use crate::analyzer::semantic::ids::StableDigest;
 
 use crate::analyzer::semantic::ir::SemanticArtifact;
 
-use crate::analyzer::semantic::service::semantic_artifact_retained_bytes;
+use crate::analyzer::semantic::service::{
+    artifact_base_retained_bytes, artifact_exclusive_retained_bytes,
+};
 
 const ARC_HEADER_BYTES: usize = 2 * size_of::<usize>();
 const ALLOCATION_HEADER_BYTES: usize = 2 * size_of::<usize>();
@@ -73,18 +78,104 @@ impl SemanticArtifactLease {
         &self.artifact
     }
 
+    /// Bytes of this one lease entry: the artifact's own allocation (never the
+    /// shared base or a retained arena child, which are separate allocations
+    /// charged once by identity) plus its file and index bookkeeping.
     fn retained_bytes(&self) -> Result<usize, SemanticArtifactLeaseError> {
-        retained_artifact_bytes(&self.file, &self.artifact)
+        entry_retained_bytes(&self.file, &self.artifact)
     }
 }
 
-#[doc(hidden)]
-pub fn retained_artifact_bytes(
+/// Everything one artifact keeps alive, as separately accounted allocations.
+///
+/// An allocation is identified by its address: an artifact by its `Arc`
+/// pointer and a shared base container by its own. An identity is meaningful
+/// only while some lease storage layer holds the allocation; every entry holds
+/// a strong `Arc` of what it names, so no address can be reused while an entry
+/// with that address exists.
+struct ArtifactPieces {
+    /// The artifact itself and every retained candidate arena child, each at
+    /// its exclusive bytes.
+    artifacts: Vec<Arc<SemanticArtifact>>,
+    /// Shared base containers, once each however many artifacts reach them.
+    owners: Vec<RetainedOwner>,
+}
+
+/// The distinct allocations `artifact` keeps alive. The walk is iterative and
+/// bounded by the candidate arena chain and the projection's native artifact,
+/// never by the number of leases.
+/// One iterative allocation walk shared by admission and ownership telemetry.
+fn retained_artifacts<'a>(
+    artifacts: impl IntoIterator<Item = &'a Arc<SemanticArtifact>>,
+) -> Vec<Arc<SemanticArtifact>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut pending: Vec<_> = artifacts.into_iter().cloned().collect();
+    let mut retained = Vec::new();
+    while let Some(artifact) = pending.pop() {
+        if !seen.insert(Arc::as_ptr(&artifact) as usize) {
+            continue;
+        }
+        artifact.for_each_retained_candidate_arena(|arena| pending.push(Arc::clone(arena)));
+        // Projections keep their native artifact, which owns the shared base.
+        if let Some(native) = artifact.shared_ownership_base() {
+            pending.push(Arc::clone(native));
+        }
+        retained.push(artifact);
+    }
+    retained
+}
+
+fn artifact_pieces(
+    artifact: &Arc<SemanticArtifact>,
+) -> Result<ArtifactPieces, SemanticArtifactLeaseError> {
+    let mut pieces = ArtifactPieces {
+        artifacts: Vec::new(),
+        owners: Vec::new(),
+    };
+    for next in retained_artifacts([artifact]) {
+        if let Some(base) = next.base_allocation()
+            && !pieces
+                .owners
+                .iter()
+                .any(|owner| owner.identity() == Arc::as_ptr(base).cast::<()>() as usize)
+        {
+            pieces.owners.push(RetainedOwner {
+                allocation: Arc::clone(base) as Arc<dyn Any + Send + Sync>,
+                bytes: usize::try_from(if base.pin().is_some() {
+                    0
+                } else {
+                    artifact_base_retained_bytes(base)
+                })
+                .map_err(|_| SemanticArtifactLeaseError::RetainedBytesOverflow)?,
+                kind: OwnerKind::Base,
+            });
+        }
+        pieces.artifacts.push(next);
+    }
+    Ok(pieces)
+}
+
+fn entry_retained_bytes(
     file: &ProjectFile,
     artifact: &SemanticArtifact,
 ) -> Result<usize, SemanticArtifactLeaseError> {
-    let retained = usize::try_from(semantic_artifact_retained_bytes(artifact))
-        .map_err(|_| SemanticArtifactLeaseError::RetainedBytesOverflow)?;
+    let mut native = artifact;
+    while let Some(base) = native.shared_ownership_base() {
+        native = base;
+    }
+    // A guarded arena over an unpinned base may charge its whole standalone
+    // weight. Keep today's conservative lane overcount until that ownership
+    // is split; only a separately pinned base proves the exclusive split.
+    let resident_exclusive = artifact.charge.is_charged()
+        && native
+            .base_allocation()
+            .is_some_and(|base| base.pin().is_some());
+    let retained = usize::try_from(if resident_exclusive {
+        0
+    } else {
+        artifact_exclusive_retained_bytes(artifact)
+    })
+    .map_err(|_| SemanticArtifactLeaseError::RetainedBytesOverflow)?;
     [
         file.retained_bytes(),
         2 * ALLOCATION_HEADER_BYTES,
@@ -101,9 +192,42 @@ pub fn retained_artifact_bytes(
     })
 }
 
+/// A refused resident admission is not a deterministic property of the source.
+#[doc(hidden)]
+pub fn artifact_resident_refused(artifact: &Arc<SemanticArtifact>) -> bool {
+    retained_artifacts([artifact])
+        .iter()
+        .any(|artifact| artifact.charge.resident_refused())
+}
+
+/// Query-lane bytes for one lease: bookkeeping and reachable payload without
+/// a proven resident owner. Candidate arenas and shared base containers count
+/// once each by allocation identity.
+#[doc(hidden)]
+pub fn retained_artifact_bytes(
+    file: &ProjectFile,
+    artifact: &Arc<SemanticArtifact>,
+) -> Result<usize, SemanticArtifactLeaseError> {
+    let pieces = artifact_pieces(artifact)?;
+    let mut total = 0usize;
+    for piece in &pieces.artifacts {
+        total = total
+            .checked_add(entry_retained_bytes(file, piece)?)
+            .ok_or(SemanticArtifactLeaseError::RetainedBytesOverflow)?;
+    }
+    for owner in &pieces.owners {
+        total = total
+            .checked_add(owner.retained_bytes()?)
+            .ok_or(SemanticArtifactLeaseError::RetainedBytesOverflow)?;
+    }
+    Ok(total)
+}
+
 #[derive(Debug, Clone, Default)]
 #[doc(hidden)]
 pub struct LeaseStorage {
+    memory: Vec<Arc<AllocationMemory>>,
+    memory_header: Option<Arc<MemoryReservation>>,
     leases: Vec<SemanticArtifactLease>,
     indices_by_key: HashMap<StableDigest, Vec<usize>>,
     entry_retained_bytes: usize,
@@ -111,16 +235,28 @@ pub struct LeaseStorage {
     owners: HashMap<usize, RetainedOwner>,
 }
 
+/// Why an owner is retained. A `Base` owner is a shared artifact base container
+/// reachable from a retained artifact, so it is derived from the retained
+/// artifacts and recomputed whenever they change; an `Explicit` owner was
+/// retained by a caller for a proven row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerKind {
+    Explicit,
+    Base,
+}
+
 /// Accounting-only strong owner. This never serves a semantic answer.
 #[derive(Clone)]
 struct RetainedOwner {
     allocation: Arc<dyn Any + Send + Sync>,
     bytes: usize,
+    kind: OwnerKind,
 }
 impl fmt::Debug for RetainedOwner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RetainedOwner")
             .field("bytes", &self.bytes)
+            .field("kind", &self.kind)
             .finish_non_exhaustive()
     }
 }
@@ -145,9 +281,23 @@ impl LeaseStorage {
         self.leases.is_empty() && self.owners.is_empty()
     }
 
+    /// Whether this layer holds the owner at `identity`. The identity belongs to
+    /// an allocation the caller holds, and each entry here holds its own `Arc`,
+    /// so a hit can only be that same allocation.
+    fn holds_owner(&self, identity: usize) -> bool {
+        self.owners.get(&identity).is_some_and(|held| {
+            debug_assert_eq!(
+                held.identity(),
+                identity,
+                "an owner entry is keyed by the address of the allocation it holds"
+            );
+            true
+        })
+    }
+
     fn insert_owner(&mut self, owner: RetainedOwner) -> Result<bool, SemanticArtifactLeaseError> {
         let identity = owner.identity();
-        if self.owners.contains_key(&identity) {
+        if self.holds_owner(identity) {
             return Ok(false);
         }
         let bytes = owner.retained_bytes()?;
@@ -180,8 +330,34 @@ impl LeaseStorage {
         reported_retained_bytes([self])
     }
 
+    /// Retain `lease` and, in this layer only, every allocation it keeps alive:
+    /// retained arena children as entries of the same file and the shared base
+    /// as an owner, each charged once however many leases reach it.
+    ///
+    /// What the artifact reaches is walked on every call and each allocation is
+    /// looked up by its own identity, never skipped because the artifact itself
+    /// is held: a candidate arena can attach to an artifact after it was first
+    /// retained, and a later call must charge it. Returns whether anything new
+    /// was retained.
     #[doc(hidden)]
     pub fn try_insert(
+        &mut self,
+        lease: SemanticArtifactLease,
+    ) -> Result<bool, SemanticArtifactLeaseError> {
+        let pieces = artifact_pieces(lease.artifact())?;
+        let mut inserted = false;
+        for piece in pieces.artifacts {
+            inserted |= self.insert_entry(SemanticArtifactLease::new(lease.file.clone(), piece))?;
+        }
+        for owner in pieces.owners {
+            inserted |= self.insert_owner(owner)?;
+        }
+        Ok(inserted)
+    }
+
+    /// Insert exactly this entry at its exclusive bytes. Shared allocations it
+    /// reaches are charged by their own owners.
+    fn insert_entry(
         &mut self,
         lease: SemanticArtifactLease,
     ) -> Result<bool, SemanticArtifactLeaseError> {
@@ -201,6 +377,12 @@ impl LeaseStorage {
         Ok(true)
     }
 
+    /// Remove the leases of `file` and recompute what the remaining leases reach.
+    ///
+    /// Base owners are derived from the retained artifacts, so they are dropped
+    /// and rebuilt: a base stays charged while any retained artifact still holds
+    /// it, and is released with the last one. An identity is never compared
+    /// after the allocation it names left every layer.
     #[cfg(any(test, feature = "test-support"))]
     fn take_file(&mut self, file: &ProjectFile) -> Vec<SemanticArtifactLease> {
         if self.is_empty() {
@@ -216,18 +398,60 @@ impl LeaseStorage {
             }
         }
         self.indices_by_key.clear();
+        self.owners
+            .retain(|_, owner| owner.kind == OwnerKind::Explicit);
         self.entry_retained_bytes = self
             .owners
             .values()
             .map(|owner| owner.retained_bytes().expect("retained owner charge fits"))
             .sum();
         for lease in retained {
-            assert_eq!(
-                self.try_insert(lease),
-                Ok(true),
-                "lease storage contained a duplicate pointer"
-            );
+            self.insert_entry(lease)
+                .expect("a retained lease entry fits again");
         }
+        let reached: Vec<_> = self
+            .leases
+            .iter()
+            .flat_map(|lease| {
+                artifact_pieces(lease.artifact())
+                    .expect("a retained lease's allocations fit")
+                    .owners
+            })
+            .collect();
+        for owner in reached {
+            self.insert_owner(owner)
+                .expect("a retained base owner fits again");
+        }
+        debug_assert!(
+            self.owners
+                .values()
+                .filter(|owner| owner.kind == OwnerKind::Base)
+                .all(|owner| self.leases.iter().any(|lease| {
+                    lease.artifact().base_allocation().is_some_and(|base| {
+                        Arc::as_ptr(base).cast::<()>() as usize == owner.identity()
+                    })
+                })),
+            "a base owner survives only while a retained lease reaches it"
+        );
+        debug_assert_eq!(
+            self.entry_retained_bytes,
+            self.leases
+                .iter()
+                .map(|lease| lease.retained_bytes().expect("entry fits"))
+                .chain(
+                    self.owners
+                        .values()
+                        .map(|owner| owner.retained_bytes().expect("owner fits"))
+                )
+                .sum::<usize>(),
+            "lease storage bytes are exactly the sum of its distinct allocations"
+        );
+        self.memory.retain(|held| {
+            self.leases
+                .iter()
+                .any(|lease| Arc::as_ptr(&lease.artifact).cast::<()>() as usize == held.identity())
+                || self.owners.contains_key(&held.identity())
+        });
         taken
     }
 
@@ -235,6 +459,8 @@ impl LeaseStorage {
     fn take_all(&mut self) -> Vec<SemanticArtifactLease> {
         self.indices_by_key.clear();
         self.owners.clear();
+        self.memory.clear();
+        self.memory_header = None;
         self.entry_retained_bytes = 0;
         std::mem::take(&mut self.leases)
     }
@@ -303,7 +529,201 @@ fn contains_exact_artifact<'a>(
 
 #[derive(Debug)]
 #[doc(hidden)]
-pub struct SemanticArtifactLeaseScope;
+pub struct SemanticArtifactLeaseScope {
+    memory_budget: Arc<ExecutionMemoryBudget>,
+    allocations: Mutex<HashMap<usize, Weak<AllocationMemory>>>,
+}
+
+// Each entry pins the allocation whose address it names. Storage clones and
+// active-to-lease transfers share the reservation, including through receipts.
+struct AllocationMemory {
+    owner: Arc<dyn Any + Send + Sync>,
+    reservation: MemoryReservation,
+    scope: Weak<SemanticArtifactLeaseScope>,
+}
+impl Drop for AllocationMemory {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.upgrade() {
+            let mut allocations = scope
+                .allocations
+                .lock()
+                .expect("semantic allocation census poisoned");
+            if allocations
+                .get(&self.identity())
+                .is_some_and(|held| held.strong_count() == 0)
+            {
+                allocations.remove(&self.identity());
+            }
+        }
+    }
+}
+impl fmt::Debug for AllocationMemory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AllocationMemory")
+            .field("bytes", &self.reservation.bytes())
+            .finish()
+    }
+}
+impl AllocationMemory {
+    fn identity(&self) -> usize {
+        Arc::as_ptr(&self.owner).cast::<()>() as usize
+    }
+}
+
+#[derive(Debug)]
+pub struct SemanticArtifactActiveMemory {
+    memory: Vec<Arc<AllocationMemory>>,
+}
+
+impl SemanticArtifactActiveMemory {
+    /// Exact artifacts currently held by active query reservations.
+    pub fn held_artifacts(&self) -> Vec<Arc<SemanticArtifact>> {
+        self.memory
+            .iter()
+            .filter_map(|held| Arc::clone(&held.owner).downcast::<SemanticArtifact>().ok())
+            .collect()
+    }
+}
+
+impl SemanticArtifactLeaseScope {
+    fn reserve(
+        self: &Arc<Self>,
+        owner: Arc<dyn Any + Send + Sync>,
+        bytes: usize,
+    ) -> Result<Arc<AllocationMemory>, SemanticArtifactLeaseError> {
+        let identity = Arc::as_ptr(&owner).cast::<()>() as usize;
+        {
+            let allocations = self
+                .allocations
+                .lock()
+                .expect("semantic allocation census poisoned");
+            if let Some(held) = allocations.get(&identity).and_then(Weak::upgrade) {
+                return Ok(held);
+            }
+        }
+        // Reservation can evict optional memory; never invoke it under the census lock.
+        let mut reservation = MemoryReservation::new(self.memory_budget.clone());
+        reservation
+            .reserve(bytes)
+            .map_err(SemanticArtifactLeaseError::Memory)?;
+        let held = Arc::new(AllocationMemory {
+            owner,
+            reservation,
+            scope: Arc::downgrade(self),
+        });
+        let mut allocations = self
+            .allocations
+            .lock()
+            .expect("semantic allocation census poisoned");
+        if let Some(existing) = allocations.get(&identity).and_then(Weak::upgrade) {
+            drop(allocations);
+            return Ok(existing);
+        }
+        allocations.insert(identity, Arc::downgrade(&held));
+        Ok(held)
+    }
+    fn reserve_artifact(
+        self: &Arc<Self>,
+        file: &ProjectFile,
+        artifact: &Arc<SemanticArtifact>,
+    ) -> Result<SemanticArtifactActiveMemory, SemanticArtifactLeaseError> {
+        let pieces = artifact_pieces(artifact)?;
+        let mut targets: Vec<(Arc<dyn Any + Send + Sync>, usize)> = Vec::new();
+        for piece in pieces.artifacts {
+            let bytes = entry_retained_bytes(file, &piece)?;
+            targets.push((piece, bytes));
+        }
+        for owner in pieces.owners {
+            let bytes = owner.retained_bytes()?;
+            targets.push((owner.allocation, bytes));
+        }
+
+        // The producing request may already own the artifact's execution
+        // charge. Serialize its adoption so another lease cannot charge the
+        // same bytes between taking that guard and registering the allocations.
+        let mut precharged = artifact
+            .construction_reservation
+            .lock()
+            .expect("construction reservation poisoned");
+        let Some(source) = precharged
+            .as_mut()
+            .filter(|source| source.belongs_to(&self.memory_budget))
+        else {
+            drop(precharged);
+            let memory = targets
+                .into_iter()
+                .map(|(owner, bytes)| self.reserve(owner, bytes))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(SemanticArtifactActiveMemory { memory });
+        };
+        let original = source.bytes();
+        let mut pool = MemoryReservation::empty();
+        source.take_into(&mut pool);
+        let existing = {
+            let allocations = self
+                .allocations
+                .lock()
+                .expect("semantic allocation census poisoned");
+            targets
+                .iter()
+                .map(|(owner, _)| {
+                    allocations
+                        .get(&(Arc::as_ptr(owner).cast::<()>() as usize))
+                        .and_then(Weak::upgrade)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut staged: Vec<Option<MemoryReservation>> = Vec::with_capacity(targets.len());
+        for ((_, bytes), existing) in targets.iter().zip(&existing) {
+            if existing.is_some() {
+                staged.push(None);
+                continue;
+            }
+            let mut reservation = MemoryReservation::new(self.memory_budget.clone());
+            let moved = (*bytes).min(pool.bytes());
+            pool.transfer_to(moved, &mut reservation);
+            if let Err(error) = reservation.reserve(*bytes - moved) {
+                reservation.take_into(&mut pool);
+                for mut prior in staged.into_iter().flatten() {
+                    prior.take_into(&mut pool);
+                }
+                pool.release(pool.bytes().saturating_sub(original));
+                pool.take_into(source);
+                return Err(SemanticArtifactLeaseError::Memory(error));
+            }
+            staged.push(Some(reservation));
+        }
+        let mut memory = Vec::with_capacity(targets.len());
+        let mut allocations = self
+            .allocations
+            .lock()
+            .expect("semantic allocation census poisoned");
+        for (((owner, _), existing), reservation) in targets.into_iter().zip(existing).zip(staged) {
+            if let Some(existing) = existing {
+                memory.push(existing);
+                continue;
+            }
+            let identity = Arc::as_ptr(&owner).cast::<()>() as usize;
+            if let Some(existing) = allocations.get(&identity).and_then(Weak::upgrade) {
+                memory.push(existing);
+                continue;
+            }
+            let held = Arc::new(AllocationMemory {
+                owner,
+                reservation: reservation.expect("missing allocation has staged reservation"),
+                scope: Arc::downgrade(self),
+            });
+            allocations.insert(identity, Arc::downgrade(&held));
+            memory.push(held);
+        }
+        drop(allocations);
+        // Unneeded construction bytes are released only after every live
+        // allocation has a scope guard. `pool` owns the surplus until here.
+        drop(pool);
+        *precharged = None;
+        Ok(SemanticArtifactActiveMemory { memory })
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 #[doc(hidden)]
@@ -335,9 +755,19 @@ pub struct SemanticArtifactLeaseSet {
 
 impl SemanticArtifactLeaseSet {
     pub fn new(max_retained_bytes: usize) -> Self {
+        Self::new_with_memory_budget(max_retained_bytes, ExecutionMemoryBudget::unlimited())
+    }
+
+    pub fn new_with_memory_budget(
+        max_retained_bytes: usize,
+        memory_budget: Arc<ExecutionMemoryBudget>,
+    ) -> Self {
         Self {
             max_retained_bytes,
-            scope: Arc::new(SemanticArtifactLeaseScope),
+            scope: Arc::new(SemanticArtifactLeaseScope {
+                memory_budget,
+                allocations: Mutex::new(HashMap::new()),
+            }),
             state: Arc::new(LeaseState::default()),
         }
     }
@@ -413,7 +843,7 @@ impl SemanticArtifactLeaseSet {
                 .additions
                 .owners
                 .keys()
-                .any(|identity| self.state.storage.owners.contains_key(identity))
+                .any(|identity| self.state.storage.holds_owner(*identity))
         {
             return Err(SemanticArtifactLeaseError::Overlap);
         }
@@ -436,9 +866,13 @@ impl SemanticArtifactLeaseSet {
         let state = Arc::get_mut(&mut self.state)
             .ok_or(SemanticArtifactLeaseError::OutstandingGeneration)?;
         state.generation = next_generation;
+        if state.storage.memory_header.is_none() {
+            state.storage.memory_header = charge.additions.memory_header;
+        }
+        state.storage.memory.extend(charge.additions.memory);
         for lease in charge.additions.leases {
             assert_eq!(
-                state.storage.try_insert(lease),
+                state.storage.insert_entry(lease),
                 Ok(true),
                 "prechecked semantic lease charge became overlapping"
             );
@@ -523,6 +957,55 @@ pub struct SemanticArtifactLeaseChild {
 }
 
 impl SemanticArtifactLeaseChild {
+    /// Snapshot exact artifact holders for request-only residency telemetry.
+    pub fn held_artifacts(&self) -> Vec<Arc<SemanticArtifact>> {
+        self.base
+            .storage
+            .leases
+            .iter()
+            .chain(&self.additions.leases)
+            .map(|lease| Arc::clone(&lease.artifact))
+            .collect()
+    }
+
+    pub fn retain_active_memory(
+        &self,
+        file: &ProjectFile,
+        artifact: &Arc<SemanticArtifact>,
+    ) -> Result<SemanticArtifactActiveMemory, SemanticArtifactLeaseError> {
+        self.scope.reserve_artifact(file, artifact)
+    }
+
+    pub fn active_memory_bytes<'a>(
+        &self,
+        active: impl Iterator<Item = &'a SemanticArtifactActiveMemory>,
+        window: Option<&SemanticArtifactLeaseWindow>,
+    ) -> usize {
+        let mut identities = std::collections::HashSet::new();
+        for held in self
+            .base
+            .storage
+            .memory
+            .iter()
+            .chain(self.additions.memory.iter())
+        {
+            identities.insert(held.identity());
+        }
+        if let Some(window) = window {
+            let mut guard = window
+                .state
+                .lock()
+                .expect("semantic window census poisoned");
+            for held in &guard.open_for_handle().staged.memory {
+                identities.insert(held.identity());
+            }
+        }
+        active
+            .flat_map(|held| &held.memory)
+            .filter(|held| identities.insert(held.identity()))
+            .map(|held| held.reservation.bytes())
+            .sum()
+    }
     /// Check the same retained capacity as a new window without opening one.
     pub fn window_fits(&self, other_live_bytes: usize) -> bool {
         check_retained_capacity(
@@ -535,6 +1018,29 @@ impl SemanticArtifactLeaseChild {
 
     /// Start one discardable request/result window.
     pub fn begin_window(&mut self, other_live_bytes: usize) -> SemanticArtifactLeaseWindow {
+        let window = self.begin_precharged_window(other_live_bytes);
+        let mut memory = MemoryReservation::new(self.scope.memory_budget.clone());
+        let reserved = memory.reserve(other_live_bytes);
+        let mut state = window
+            .state
+            .lock()
+            .expect("semantic window memory poisoned");
+        match reserved {
+            Ok(()) => state.other_memory = memory,
+            Err(error) => {
+                state.open_for_handle().overflow = Some(SemanticArtifactLeaseError::Memory(error))
+            }
+        }
+        drop(state);
+        window
+    }
+
+    /// Open a window over caller-owned bytes already reserved against this
+    /// execution budget. The caller keeps that reservation until release.
+    pub fn begin_precharged_window(
+        &mut self,
+        other_live_bytes: usize,
+    ) -> SemanticArtifactLeaseWindow {
         assert!(
             self.active_window
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -558,6 +1064,7 @@ impl SemanticArtifactLeaseChild {
                     overflow,
                 }),
                 other_live_bytes,
+                other_memory: MemoryReservation::empty(),
                 active_live_reservations: 0,
                 active_window: Arc::clone(&self.active_window),
             })),
@@ -609,6 +1116,507 @@ impl SemanticArtifactLeaseChild {
 #[cfg(test)]
 mod replay_fit_tests {
     use super::*;
+
+    #[test]
+    fn allocation_reservations_share_identity_and_release_the_last_pin() {
+        let budget = ExecutionMemoryBudget::new(1024, None);
+        let scope = Arc::new(SemanticArtifactLeaseScope {
+            memory_budget: budget.clone(),
+            allocations: Mutex::new(HashMap::new()),
+        });
+        let owner = Arc::new(vec![0u8; 256]);
+        let first = scope.reserve(owner.clone(), 300).expect("first pin");
+        let second = scope.reserve(owner.clone(), 300).expect("shared pin");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(budget.local_live_bytes(), 300);
+        drop(first);
+        assert_eq!(budget.local_live_bytes(), 300);
+        drop(second);
+        assert_eq!(budget.local_live_bytes(), 0);
+        assert!(scope.allocations.lock().unwrap().is_empty());
+        assert!(scope.reserve(owner, 1025).is_err());
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    /// One minimal procedure (entry, normal exit, exceptional exit) so a base
+    /// artifact and an ownership projection over it both validate.
+    fn minimal_procedure_parts() -> crate::analyzer::semantic::ProcedureSemanticsParts {
+        use crate::analyzer::semantic::cfg::ProcedureCfgBuilder;
+        use crate::analyzer::semantic::*;
+        use brokk_bifrost_core::analyzer::model::LanguageDialect as SemanticLanguage;
+        let anchor = SourceAnchor::new(
+            SourceSpan::new(SourcePosition::new(0, 0, 0), SourcePosition::new(1, 0, 1)).unwrap(),
+            0,
+        );
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "fixture", anchor, 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        let locator = SemanticLocator::new(
+            WorkspaceMountId::hash_bytes(b"lease-projection"),
+            WorkspaceRelativePath::new("fixture.rs").unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            declaration,
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let (source, evidence) = (SourceMappingId::new(0), EvidenceId::new(0));
+        let mut parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(0),
+            locator.clone(),
+            ProcedureKind::Function,
+            source,
+            evidence,
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        parts.source_mappings.push(SourceMapping {
+            id: source,
+            locator,
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        parts.evidence_rows.push(Evidence {
+            id: evidence,
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            sources: Box::new([source]),
+        });
+        let mut builder = ProcedureCfgBuilder::new(parts, &SemanticBudget::default()).unwrap();
+        let mut point = |effect| {
+            builder
+                .add_point(
+                    vec![SemanticEvent::new(effect, source, evidence)],
+                    source,
+                    evidence,
+                )
+                .unwrap()
+        };
+        let entry = point(SemanticEffect::Entry);
+        let normal = point(SemanticEffect::NormalExit);
+        let exceptional = point(SemanticEffect::ExceptionalExit);
+        for (from, to, kind) in [
+            (entry, normal, ControlEdgeKind::Normal),
+            (entry, exceptional, ControlEdgeKind::Exceptional),
+        ] {
+            builder
+                .add_edge(ControlEdge {
+                    source_point: from,
+                    target_point: to,
+                    kind,
+                    source,
+                    evidence,
+                })
+                .unwrap();
+        }
+        builder
+            .finish_with_work(&brokk_bifrost_core::cancellation::CancellationToken::default())
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn precharged_artifact_moves_into_lease_or_rolls_back_on_refusal() {
+        use crate::analyzer::semantic::*;
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"lease-projection"),
+            WorkspaceRelativePath::new("fixture.rs").unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"lease-transfer"),
+            },
+            AdapterSemanticsVersion::new("lease", StableDigest::sha256(b"lease")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"lease-schema")),
+            ConfigurationFingerprint::hash_bytes(b"lease"),
+            DependencyFingerprint::hash_bytes(b"lease"),
+        );
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.rs");
+        let artifact = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                tree_sitter_adapter_capabilities().build(),
+                vec![minimal_procedure_parts()],
+            )
+            .unwrap(),
+        );
+        let artifact_bytes = usize::try_from(semantic_artifact_retained_bytes(&artifact)).unwrap();
+        let lease_bytes = retained_artifact_bytes(&file, &artifact).unwrap();
+        assert!(lease_bytes > artifact_bytes);
+
+        let budget = ExecutionMemoryBudget::new(artifact_bytes, None);
+        let mut reservation = MemoryReservation::new(budget.clone());
+        reservation.reserve(artifact_bytes).unwrap();
+        *artifact.construction_reservation.lock().unwrap() = Some(reservation);
+        let scope = Arc::new(SemanticArtifactLeaseScope {
+            memory_budget: budget.clone(),
+            allocations: Mutex::new(HashMap::new()),
+        });
+        assert!(matches!(
+            scope.reserve_artifact(&file, &artifact),
+            Err(SemanticArtifactLeaseError::Memory(_))
+        ));
+        assert_eq!(budget.local_live_bytes(), artifact_bytes);
+        assert_eq!(
+            artifact
+                .construction_reservation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bytes(),
+            artifact_bytes
+        );
+        artifact.construction_reservation.lock().unwrap().take();
+        assert_eq!(budget.local_live_bytes(), 0);
+
+        let budget = ExecutionMemoryBudget::new(lease_bytes, None);
+        let mut reservation = MemoryReservation::new(budget.clone());
+        reservation.reserve(artifact_bytes).unwrap();
+        *artifact.construction_reservation.lock().unwrap() = Some(reservation);
+        let scope = Arc::new(SemanticArtifactLeaseScope {
+            memory_budget: budget.clone(),
+            allocations: Mutex::new(HashMap::new()),
+        });
+        let held = scope
+            .reserve_artifact(&file, &artifact)
+            .expect("transfer fits without double charge");
+        assert_eq!(budget.local_live_bytes(), lease_bytes);
+        assert!(artifact.construction_reservation.lock().unwrap().is_none());
+        drop(held);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn window_adopts_request_owned_artifact_without_double_charging() {
+        use crate::analyzer::semantic::*;
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"lease-projection"),
+            WorkspaceRelativePath::new("fixture.rs").unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"window-transfer"),
+            },
+            AdapterSemanticsVersion::new("lease", StableDigest::sha256(b"lease")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"lease-schema")),
+            ConfigurationFingerprint::hash_bytes(b"lease"),
+            DependencyFingerprint::hash_bytes(b"lease"),
+        );
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.rs");
+        let artifact = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                tree_sitter_adapter_capabilities().build(),
+                vec![minimal_procedure_parts()],
+            )
+            .unwrap(),
+        );
+        let artifact_bytes = usize::try_from(semantic_artifact_retained_bytes(&artifact)).unwrap();
+        let lease_bytes = retained_artifact_bytes(&file, &artifact).unwrap();
+        let memory = ExecutionMemoryBudget::new(lease_bytes + LEASE_STORAGE_BASE_BYTES, None);
+        let mut precharged = MemoryReservation::new(memory.clone());
+        precharged.reserve(artifact_bytes).unwrap();
+        *artifact.construction_reservation.lock().unwrap() = Some(precharged);
+        let leases = SemanticArtifactLeaseSet::new_with_memory_budget(usize::MAX, memory.clone());
+        let mut child = leases.snapshot().into_child();
+        let window = child.begin_precharged_window(0);
+        window.collector().observe_complete(&file, &artifact);
+        assert!(
+            window.overflow().is_none(),
+            "window must admit without a second payload charge"
+        );
+        assert!(artifact.construction_reservation.lock().unwrap().is_none());
+        assert_eq!(
+            memory.local_live_bytes(),
+            lease_bytes + LEASE_STORAGE_BASE_BYTES
+        );
+        window.discard();
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn resident_payload_split_preserves_bookkeeping_and_unpinned_guarded_charges() {
+        use crate::analyzer::semantic::*;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"lease-projection"),
+            WorkspaceRelativePath::new("fixture.rs").unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"resident-split"),
+            },
+            AdapterSemanticsVersion::new("lease", StableDigest::sha256(b"lease")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"lease-schema")),
+            ConfigurationFingerprint::hash_bytes(b"lease"),
+            DependencyFingerprint::hash_bytes(b"lease"),
+        );
+        let make = || {
+            SemanticArtifact::try_new(
+                key.clone(),
+                tree_sitter_adapter_capabilities().build(),
+                vec![minimal_procedure_parts()],
+            )
+            .unwrap()
+        };
+        let file = ProjectFile::new(
+            std::env::temp_dir().join("semantic-retention-fixture"),
+            "fixture.rs",
+        );
+        let owner = RetentionBudget::for_test_capacity(1024 * 1024);
+        let uncharged = Arc::new(make());
+        let before = retained_artifact_bytes(&file, &uncharged).unwrap();
+        let mut root = make();
+        root.charge_published_root(&owner);
+        let payload = root.charge.bytes() + root.base_charged_bytes();
+        let root = Arc::new(root);
+        let after = retained_artifact_bytes(&file, &root).unwrap();
+        assert!(after > 0, "query bookkeeping stays charged");
+        assert_eq!((before - after) as u64, payload);
+        let mut guarded = make();
+        guarded.charge_guarded_arena(&owner);
+        assert!(guarded.charge.is_charged());
+        assert_eq!(guarded.base_charged_bytes(), 0);
+        assert_eq!(
+            retained_artifact_bytes(&file, &Arc::new(guarded)).unwrap(),
+            before,
+            "an unpinned guarded base keeps today's conservative lane charge"
+        );
+    }
+
+    #[test]
+    fn separately_charged_artifacts_each_charge_a_shared_locator() {
+        use crate::analyzer::semantic::*;
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"lease-projection"),
+            WorkspaceRelativePath::new("fixture.rs").unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"lease-projection"),
+            },
+            AdapterSemanticsVersion::new("lease", StableDigest::sha256(b"lease")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"lease-schema")),
+            ConfigurationFingerprint::hash_bytes(b"lease"),
+            DependencyFingerprint::hash_bytes(b"lease"),
+        );
+        let capabilities = tree_sitter_adapter_capabilities().build();
+        // Two artifacts built from one parts tree share that tree's path and
+        // declaration allocations. Each can keep them alive alone, so each
+        // charges them; a third artifact allocated its own.
+        let shared = minimal_procedure_parts();
+        let first = SemanticArtifact::try_new(
+            key.clone(),
+            capabilities.clone(),
+            vec![minimal_procedure_parts()],
+        )
+        .unwrap();
+        let second =
+            SemanticArtifact::try_new(key.clone(), capabilities.clone(), vec![shared.clone()])
+                .unwrap();
+        let third = SemanticArtifact::try_new(key, capabilities, vec![shared]).unwrap();
+        let path_identity = |artifact: &SemanticArtifact| {
+            artifact
+                .procedures()
+                .first()
+                .expect("one procedure")
+                .locator()
+                .retained_path_allocation()
+                .0
+        };
+        assert_eq!(
+            path_identity(&second),
+            path_identity(&third),
+            "the two artifacts share one path allocation"
+        );
+        assert_ne!(
+            path_identity(&first),
+            path_identity(&second),
+            "the reference artifact allocated its own path"
+        );
+        let first_bytes = semantic_artifact_retained_bytes(&first);
+        assert_eq!(
+            semantic_artifact_retained_bytes(&second),
+            first_bytes,
+            "sharing with another artifact must not drop a charge"
+        );
+        assert_eq!(
+            semantic_artifact_retained_bytes(&third),
+            first_bytes,
+            "every artifact that can keep the path alive charges it"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15819: an ownership projection's native artifact and base were missing from the lease charge"
+    )]
+    fn ownership_projection_charges_the_native_artifact_it_alone_holds() {
+        use crate::analyzer::semantic::*;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"lease-projection"),
+            WorkspaceRelativePath::new("fixture.rs").unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"lease-projection"),
+            },
+            AdapterSemanticsVersion::new("lease", StableDigest::sha256(b"lease")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"lease-schema")),
+            ConfigurationFingerprint::hash_bytes(b"lease"),
+            DependencyFingerprint::hash_bytes(b"lease"),
+        );
+        let native = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                tree_sitter_adapter_capabilities().build(),
+                vec![minimal_procedure_parts()],
+            )
+            .unwrap(),
+        );
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let mut weighing_view = SemanticArtifact::try_new(
+            native.key().clone(),
+            tree_sitter_adapter_capabilities().build(),
+            vec![minimal_procedure_parts()],
+        )
+        .unwrap();
+        let weighing_bytes = usize::try_from(
+            super::super::service::artifact_weighing_scratch_bytes(&weighing_view),
+        )
+        .unwrap();
+        assert!(weighing_bytes > 0);
+        let memory = ExecutionMemoryBudget::new(weighing_bytes - 1, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let scope = budget.construction_scope();
+        let owner = RetentionBudget::for_test_capacity(8 * 1024 * 1024);
+        assert!(matches!(
+            scope.charge_guarded_and_hand_over(&mut weighing_view, &owner),
+            Err(SemanticProviderError::Memory(_))
+        ));
+        assert!(!weighing_view.charge.is_charged());
+        assert_eq!(owner.accounted_bytes(), 0);
+        drop(scope);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(1, None);
+        let mut limited = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let scope = limited.construction_scope();
+        assert!(matches!(
+            SemanticArtifact::try_lexical_ownership_projection(
+                Arc::clone(&native),
+                minimal_procedure_parts(),
+                &mut limited,
+                &cancellation,
+            ),
+            Err(SemanticArtifactBuildError::Memory(_))
+        ));
+        drop(scope);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        for resident in [true, false] {
+            let memory = ExecutionMemoryBudget::new(8 * 1024 * 1024, None);
+            let mut budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+            let scope = budget.construction_scope();
+            let mut view = SemanticArtifact::try_lexical_ownership_projection(
+                Arc::clone(&native),
+                minimal_procedure_parts(),
+                &mut budget,
+                &cancellation,
+            )
+            .unwrap();
+            let owner =
+                RetentionBudget::for_test_capacity(if resident { 8 * 1024 * 1024 } else { 0 });
+            scope
+                .charge_guarded_and_hand_over(&mut view, &owner)
+                .unwrap();
+            if resident {
+                assert_eq!(memory.local_live_bytes(), 0);
+            } else {
+                assert!(memory.local_live_bytes() > 0);
+            }
+            drop(scope);
+            drop(view);
+            assert_eq!(memory.local_live_bytes(), 0);
+        }
+        let projection = Arc::new(
+            SemanticArtifact::try_lexical_ownership_projection(
+                Arc::clone(&native),
+                minimal_procedure_parts(),
+                &mut SemanticBudget::producer(),
+                &brokk_bifrost_core::cancellation::CancellationToken::default(),
+            )
+            .unwrap(),
+        );
+        assert!(projection.base_allocation().is_none());
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.rs");
+        let native_bytes = retained_artifact_bytes(&file, &native).unwrap();
+        // Hold the native artifact only through the projection.
+        drop(native);
+        let projected_bytes = retained_artifact_bytes(&file, &projection).unwrap();
+        assert!(
+            projected_bytes >= native_bytes,
+            "projection {projected_bytes} must include the native artifact's {native_bytes}"
+        );
+
+        let budget = ExecutionMemoryBudget::new(1 << 30, None);
+        let scope = Arc::new(SemanticArtifactLeaseScope {
+            memory_budget: budget.clone(),
+            allocations: Mutex::new(HashMap::new()),
+        });
+        let memory = scope.reserve_artifact(&file, &projection).unwrap();
+        assert_eq!(budget.local_live_bytes(), projected_bytes);
+        let mut storage = LeaseStorage::default();
+        assert!(
+            storage
+                .try_insert(SemanticArtifactLease::new(file, Arc::clone(&projection)))
+                .unwrap()
+        );
+        assert_eq!(
+            storage.retained_bytes(),
+            projected_bytes + LEASE_STORAGE_BASE_BYTES
+        );
+        drop(memory);
+        assert_eq!(budget.local_live_bytes(), 0);
+        assert!(scope.allocations.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn window_live_bytes_use_execution_memory_and_refund_on_discard() {
+        let budget = ExecutionMemoryBudget::new(100, None);
+        let mut child = SemanticArtifactLeaseSet::new_with_memory_budget(1000, budget.clone())
+            .snapshot()
+            .into_child();
+        let window = child.begin_window(40);
+        assert_eq!(budget.local_live_bytes(), 40);
+        assert!(window.try_reserve_other_live_bytes(61).is_err());
+        assert!(window.overflow().is_none());
+        let guard = window
+            .try_reserve_other_live_bytes(60)
+            .expect("remaining execution memory");
+        assert_eq!(budget.local_live_bytes(), 100);
+        guard.retain_exact(50);
+        assert_eq!(budget.local_live_bytes(), 90);
+        window.discard();
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn retained_live_bytes_can_be_released_before_or_after_window_close() {
+        let mut child = SemanticArtifactLeaseSet::new(100).snapshot().into_child();
+        let window = child.begin_window(7);
+        window
+            .reserve_other_live_bytes(80)
+            .unwrap()
+            .retain_exact(80);
+        assert_eq!(window.state.lock().unwrap().other_live_bytes, 87);
+        window.release_other_live_bytes(80);
+        assert_eq!(window.state.lock().unwrap().other_live_bytes, 7);
+        drop(
+            window
+                .reserve_other_live_bytes(93)
+                .expect("exact headroom restored"),
+        );
+        window.state.lock().unwrap().close();
+        window.release_other_live_bytes(80);
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -683,6 +1691,7 @@ impl SemanticArtifactLeaseWindow {
             Some(RetainedOwner {
                 allocation: owner.clone(),
                 bytes: owned_bytes,
+                kind: OwnerKind::Explicit,
             }),
         );
         state.overflow().map_or(Ok(()), Err)
@@ -691,6 +1700,20 @@ impl SemanticArtifactLeaseWindow {
         SemanticArtifactCollector {
             state: SemanticArtifactCollectorState::Bounded(Arc::clone(&self.state)),
         }
+    }
+
+    /// Snapshot exact artifact holders for request-only residency telemetry.
+    pub fn held_artifacts(&self) -> Vec<Arc<SemanticArtifact>> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("semantic artifact lease window mutex poisoned");
+        let open = state.open_for_handle();
+        [&open.base.storage, open.promoted.as_ref(), &open.staged]
+            .into_iter()
+            .flat_map(|storage| &storage.leases)
+            .map(|lease| Arc::clone(&lease.artifact))
+            .collect()
     }
 
     pub fn overflow(&self) -> Option<SemanticArtifactLeaseError> {
@@ -719,6 +1742,23 @@ impl SemanticArtifactLeaseWindow {
         &self,
         additional_bytes: usize,
     ) -> Result<SemanticArtifactLeaseLiveReservation, SemanticArtifactLeaseError> {
+        let result = self.try_reserve_other_live_bytes(additional_bytes);
+        if let Err(error) = result.as_ref() {
+            self.state
+                .lock()
+                .expect("semantic window memory poisoned")
+                .open_for_handle()
+                .overflow = Some(*error);
+        }
+        result
+    }
+
+    /// Admit bytes whose execution-memory reservation the caller already owns.
+    /// The caller keeps the reservation through this guard and retained data.
+    pub fn reserve_precharged_other_live_bytes(
+        &self,
+        additional_bytes: usize,
+    ) -> Result<SemanticArtifactLeaseLiveReservation, SemanticArtifactLeaseError> {
         let mut guard = self
             .state
             .lock()
@@ -732,6 +1772,7 @@ impl SemanticArtifactLeaseWindow {
             state: Arc::clone(&self.state),
             reserved_bytes: additional_bytes,
             release_on_drop: true,
+            execution_memory: MemoryReservation::empty(),
         })
     }
 
@@ -739,6 +1780,28 @@ impl SemanticArtifactLeaseWindow {
     /// miss as a window failure. An earlier mandatory failure is preserved.
     /// Callers can recompute without the allocation when this returns an error.
     pub fn try_reserve_other_live_bytes(
+        &self,
+        additional_bytes: usize,
+    ) -> Result<SemanticArtifactLeaseLiveReservation, SemanticArtifactLeaseError> {
+        let budget = self
+            .state
+            .lock()
+            .expect("semantic window memory poisoned")
+            .open_for_handle()
+            .scope
+            .memory_budget
+            .clone();
+        let mut memory = MemoryReservation::new(budget);
+        memory
+            .reserve(additional_bytes)
+            .map_err(SemanticArtifactLeaseError::Memory)?;
+        let mut guard = self.try_reserve_precharged_other_live_bytes(additional_bytes)?;
+        guard.execution_memory = memory;
+        Ok(guard)
+    }
+
+    /// Optional admission for bytes already reserved by the caller.
+    pub fn try_reserve_precharged_other_live_bytes(
         &self,
         additional_bytes: usize,
     ) -> Result<SemanticArtifactLeaseLiveReservation, SemanticArtifactLeaseError> {
@@ -752,6 +1815,7 @@ impl SemanticArtifactLeaseWindow {
             state: Arc::clone(&self.state),
             reserved_bytes: additional_bytes,
             release_on_drop: true,
+            execution_memory: MemoryReservation::empty(),
         })
     }
 
@@ -821,18 +1885,22 @@ impl SemanticArtifactLeaseWindow {
         drop(state);
         let additions = Arc::get_mut(&mut child.additions)
             .expect("closed semantic lease window released its additions snapshot");
+        if additions.memory_header.is_none() {
+            additions.memory_header = staged.memory_header;
+        }
+        additions.memory.extend(staged.memory);
         for lease in staged.leases {
             if child.base.storage.contains_artifact(lease.artifact()) {
                 continue;
             }
             assert_eq!(
-                additions.try_insert(lease),
+                additions.insert_entry(lease),
                 Ok(true),
                 "prechecked semantic lease window became overlapping"
             );
         }
         for (identity, owner) in staged.owners {
-            if child.base.storage.owners.contains_key(&identity) {
+            if child.base.storage.holds_owner(identity) {
                 continue;
             }
             assert_eq!(
@@ -842,6 +1910,21 @@ impl SemanticArtifactLeaseWindow {
             );
         }
         Ok(())
+    }
+
+    /// Refund caller-owned residency. Closed windows have already released it.
+    pub fn release_other_live_bytes(&self, bytes: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("semantic artifact lease window mutex poisoned");
+        if matches!(state.phase, LeaseWindowPhase::Closed { .. }) {
+            return;
+        }
+        state.other_live_bytes = state
+            .other_live_bytes
+            .checked_sub(bytes)
+            .expect("released caller residency was admitted in this window");
     }
 
     /// Drop all allocations staged by this window.
@@ -862,6 +1945,7 @@ pub struct SemanticArtifactLeaseLiveReservation {
     state: Arc<Mutex<LeaseWindowState>>,
     reserved_bytes: usize,
     release_on_drop: bool,
+    execution_memory: MemoryReservation,
 }
 
 impl SemanticArtifactLeaseLiveReservation {
@@ -886,6 +1970,9 @@ impl SemanticArtifactLeaseLiveReservation {
             .checked_sub(self.reserved_bytes)
             .and_then(|bytes| bytes.checked_add(retained_bytes))
             .expect("live semantic lease reservation is represented in window headroom");
+        self.execution_memory
+            .release(self.reserved_bytes - retained_bytes);
+        self.execution_memory.take_into(&mut state.other_memory);
         state.release_live_reservation();
         self.release_on_drop = false;
     }
@@ -925,6 +2012,7 @@ struct LeaseWindowState {
     /// reservations can outlive the window's close, so the count and their
     /// bytes stay outside the phase.
     other_live_bytes: usize,
+    other_memory: MemoryReservation,
     active_live_reservations: usize,
     active_window: Arc<AtomicBool>,
 }
@@ -1015,6 +2103,7 @@ impl LeaseWindowState {
             return;
         };
         // Dropping the open window releases every window-owned snapshot.
+        self.other_memory.release_all();
         self.phase = LeaseWindowPhase::Closed {
             overflow: open.overflow,
         };
@@ -1046,39 +2135,60 @@ impl LeaseWindowState {
         }
         let OpenWindow {
             max_retained_bytes,
+            scope,
             base,
             promoted,
             staged,
             overflow,
-            ..
         } = open;
-        let artifact_exists = base.storage.contains_artifact(artifact)
-            || promoted.contains_artifact(artifact)
-            || staged.contains_artifact(artifact);
-        let owner = owner.filter(|owner| {
-            let identity = owner.identity();
-            !base.storage.owners.contains_key(&identity)
-                && !promoted.owners.contains_key(&identity)
-                && !staged.owners.contains_key(&identity)
-        });
-        if artifact_exists && owner.is_none() {
+        // Charge only the allocations no layer holds yet: the artifact, each
+        // retained arena child and each shared base are looked up by identity
+        // in the three layers, so the cost is linear in what this one artifact
+        // reaches and never scans the entries already retained.
+        let pieces = match artifact_pieces(artifact) {
+            Ok(pieces) => pieces,
+            Err(error) => {
+                *overflow = Some(error);
+                return;
+            }
+        };
+        let held_artifact = |piece: &Arc<SemanticArtifact>| {
+            base.storage.contains_artifact(piece)
+                || promoted.contains_artifact(piece)
+                || staged.contains_artifact(piece)
+        };
+        let held_owner = |identity: usize| {
+            base.storage.holds_owner(identity)
+                || promoted.holds_owner(identity)
+                || staged.holds_owner(identity)
+        };
+        let new_artifacts: Vec<_> = pieces
+            .artifacts
+            .into_iter()
+            .filter(|piece| !held_artifact(piece))
+            .collect();
+        let mut new_owners: Vec<_> = pieces
+            .owners
+            .into_iter()
+            .filter(|owner| !held_owner(owner.identity()))
+            .collect();
+        let extra_owner = owner.filter(|owner| !held_owner(owner.identity()));
+        if let Some(owner) = &extra_owner {
+            new_owners.push(owner.clone());
+        }
+        if new_artifacts.is_empty() && new_owners.is_empty() {
             return;
         }
 
-        let candidate_bytes = match (if artifact_exists {
-            Ok(0)
-        } else {
-            retained_artifact_bytes(file, artifact)
-        })
-        .and_then(|bytes| {
-            bytes
-                .checked_add(
-                    owner
-                        .as_ref()
-                        .map_or(Ok(0), RetainedOwner::retained_bytes)?,
-                )
-                .ok_or(SemanticArtifactLeaseError::RetainedBytesOverflow)
-        }) {
+        let candidate_bytes = match new_artifacts
+            .iter()
+            .map(|piece| entry_retained_bytes(file, piece))
+            .chain(new_owners.iter().map(RetainedOwner::retained_bytes))
+            .try_fold(0usize, |total, bytes| {
+                total
+                    .checked_add(bytes?)
+                    .ok_or(SemanticArtifactLeaseError::RetainedBytesOverflow)
+            }) {
             Ok(bytes) => bytes,
             Err(error) => {
                 *overflow = Some(error);
@@ -1118,17 +2228,39 @@ impl LeaseWindowState {
             ));
             return;
         }
-        if !artifact_exists {
+        let mut memory = Vec::new();
+        let mut header = MemoryReservation::new(scope.memory_budget.clone());
+        let reserved = (|| {
+            if staged.is_empty() {
+                header
+                    .reserve(LEASE_STORAGE_BASE_BYTES)
+                    .map_err(SemanticArtifactLeaseError::Memory)?;
+            }
+            // Reserve unrelated explicit owners first. Adopting the artifact's
+            // existing construction guard is the last fallible step, so an
+            // earlier refusal leaves that guard on the artifact.
+            if let Some(owner) = &extra_owner {
+                memory.push(scope.reserve(Arc::clone(&owner.allocation), owner.retained_bytes()?)?);
+            }
+            memory.extend(scope.reserve_artifact(file, artifact)?.memory);
+            Ok::<_, SemanticArtifactLeaseError>(())
+        })();
+        if let Err(error) = reserved {
+            *overflow = Some(error);
+            return;
+        }
+        if staged.memory_header.is_none() {
+            staged.memory_header = Some(Arc::new(header));
+        }
+        staged.memory.extend(memory);
+        for piece in new_artifacts {
             assert_eq!(
-                staged.try_insert(SemanticArtifactLease::new(
-                    file.clone(),
-                    Arc::clone(artifact),
-                )),
+                staged.insert_entry(SemanticArtifactLease::new(file.clone(), piece)),
                 Ok(true),
                 "prechecked semantic lease candidate must fit"
             );
         }
-        if let Some(owner) = owner {
+        for owner in new_owners {
             assert_eq!(
                 staged.insert_owner(owner),
                 Ok(true),
@@ -1195,6 +2327,7 @@ impl std::error::Error for SemanticArtifactLeaseCapacityExceeded {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticArtifactLeaseError {
+    Memory(MemoryBudgetExceeded),
     Capacity(SemanticArtifactLeaseCapacityExceeded),
     WrongScope,
     StaleGeneration { expected: u64, actual: u64 },
@@ -1208,6 +2341,7 @@ impl fmt::Display for SemanticArtifactLeaseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Capacity(exceeded) => exceeded.fmt(formatter),
+            Self::Memory(exceeded) => exceeded.fmt(formatter),
             Self::WrongScope => formatter.write_str("semantic artifact lease scope mismatch"),
             Self::StaleGeneration { expected, actual } => write!(
                 formatter,
@@ -1303,6 +2437,14 @@ impl SemanticArtifactCollector {
         self.unbounded_state().storage.take_file(file)
     }
 
+    /// Bytes this unbounded collector currently charges, by the same union of
+    /// distinct allocations a bounded window enforces.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn unbounded_retained_bytes(&self) -> usize {
+        reported_retained_bytes([&self.unbounded_state().storage])
+    }
+
     /// Atomically drain every complete artifact in this collector window.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -1337,16 +2479,16 @@ impl SemanticArtifactCollector {
                 let mut state = state
                     .lock()
                     .expect("semantic artifact collector mutex poisoned");
-                if state.overflow.is_some() || state.storage.contains_artifact(artifact) {
+                if state.overflow.is_some() {
                     return;
                 }
-                match state.storage.try_insert(SemanticArtifactLease::new(
+                // A repeated observation retains only what is new, such as an
+                // arena attached since the first one.
+                if let Err(error) = state.storage.try_insert(SemanticArtifactLease::new(
                     file.clone(),
                     Arc::clone(artifact),
                 )) {
-                    Ok(true) => {}
-                    Ok(false) => unreachable!("exact lease duplicate was prechecked"),
-                    Err(error) => state.overflow = Some(error),
+                    state.overflow = Some(error);
                 }
             }
             SemanticArtifactCollectorState::Bounded(state) => state

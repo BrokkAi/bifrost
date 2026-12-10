@@ -55,7 +55,12 @@ pub const CPYTHON_PACK: &str = r#"{
 }"#;
 pub(super) static HOOK_GUARD: Mutex<()> = Mutex::new(());
 static HOOK_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static HOOK_BEHAVIOR: Mutex<HookBehavior> = Mutex::new(HookBehavior::RecordOnly);
+static HOOK_STATE: Mutex<Option<HookState>> = Mutex::new(None);
+
+struct HookState {
+    root: std::path::PathBuf,
+    behavior: HookBehavior,
+}
 /// What the fixture hook does when preparation reaches it. The behavior is
 /// an enum rather than a set of flags so exactly one of the three
 /// acquisition outcomes is selected at a time.
@@ -73,6 +78,14 @@ fn recording_hook(
     request: &AcquisitionRequest<'_>,
     _release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
 ) -> Result<(), String> {
+    let behavior = {
+        let state = HOOK_STATE.lock().expect("fixture hook state poisoned");
+        let state = state
+            .as_ref()
+            .expect("fixture hook state must be installed");
+        assert_eq!(catalog.root(), state.root);
+        state.behavior
+    };
     let description = match request {
         AcquisitionRequest::GeneratedProduction(key) => {
             format!("generated:{}", key.production_digest())
@@ -93,10 +106,7 @@ fn recording_hook(
         .lock()
         .expect("fixture hook request log poisoned")
         .push(description);
-    match *HOOK_BEHAVIOR
-        .lock()
-        .expect("fixture hook behavior poisoned")
-    {
+    match behavior {
         HookBehavior::RecordOnly => Ok(()),
         HookBehavior::Fail => Err("fixture acquisition unavailable".to_owned()),
         HookBehavior::Install => install_fixture_pack(catalog, &compiled_pack(CPYTHON_PACK)),
@@ -157,11 +167,11 @@ impl DependencyPackAdapter for NeverProducingAdapter {
 #[doc(hidden)]
 pub struct HookFixture<'a> {
     _guard: std::sync::MutexGuard<'a, ()>,
-    previous: Option<SemanticPackAcquisitionHook>,
+    previous: AcquisitionHookSlot,
 }
 
 impl HookFixture<'_> {
-    pub fn install(behavior: HookBehavior) -> Self {
+    pub fn install(behavior: HookBehavior, catalog: &SemanticPackCatalog) -> Self {
         let guard = HOOK_GUARD
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -169,10 +179,22 @@ impl HookFixture<'_> {
             .lock()
             .expect("fixture hook request log poisoned")
             .clear();
-        *HOOK_BEHAVIOR
-            .lock()
-            .expect("fixture hook behavior poisoned") = behavior;
-        let previous = set_semantic_pack_acquisition_hook(Some(recording_hook));
+        let mut state = HOOK_STATE.lock().expect("fixture hook state poisoned");
+        *state = Some(HookState {
+            root: catalog.root().to_owned(),
+            behavior,
+        });
+        // Only HOOK_GUARD-serialized tests install hooks in test binaries.
+        // A previous hook is unavailable to foreign catalogs until restoration.
+        let previous = std::mem::replace(
+            &mut *acquisition_hook_slot()
+                .write()
+                .expect("semantic-pack acquisition hook mutex poisoned"),
+            AcquisitionHookSlot {
+                hook: Some(recording_hook),
+                catalog_root: Some(catalog.root().to_owned()),
+            },
+        );
         Self {
             _guard: guard,
             previous,
@@ -189,7 +211,10 @@ impl HookFixture<'_> {
 
 impl Drop for HookFixture<'_> {
     fn drop(&mut self) {
-        set_semantic_pack_acquisition_hook(self.previous);
+        *acquisition_hook_slot()
+            .write()
+            .expect("semantic-pack acquisition hook mutex poisoned") =
+            std::mem::take(&mut self.previous);
     }
 }
 

@@ -3,7 +3,7 @@
 pub mod jvm_extraction_tests {
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
     use brokk_bifrost_analysis::native_resolution_test_support::BatchResolutionFragmentSource;
     use brokk_bifrost_analysis::native_resolution_test_support::SelectedTypedFactSource;
 
@@ -41,7 +41,7 @@ pub mod jvm_extraction_tests {
 
     use git2::Oid;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
     use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::PreloadedFactResolutionService;
 
@@ -55,39 +55,37 @@ pub mod jvm_extraction_tests {
 
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId;
 
-    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::SelectedFactOperationBlueprintConstruction;
-
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
     use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedResolutionContextSet;
 
     use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedResolutionContextValidationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperation;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
+    use brokk_bifrost_store::analyzer::store::WorkspaceFileRow;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::java_query_tests::assert_java_import_route_proof_delta;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::parsed_operation_state as parsed_operation_state;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_mount_lookup;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_mount_lookup;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::semantic_at as semantic_at;
 
@@ -156,7 +154,7 @@ pub mod jvm_extraction_tests {
     ) -> Option<InheritedTierWitness> {
         let lexical = operation.ready.lexical_source();
         let locator_token = CancellationToken::new();
-        let brokk_bifrost_analysis::analyzer::store::resolution_operation::LocatedSemantic::Found(
+        let brokk_bifrost_store::analyzer::store::resolution_operation::LocatedSemantic::Found(
             owner,
         ) = operation
             .ready
@@ -185,7 +183,7 @@ pub mod jvm_extraction_tests {
         "#9546: an inherited walk decision leaked through the Java import-context snapshot"
     )]
     fn inherited_walk_snapshot_only_publishes_without_consumed_witness() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::{
             JvmImportContext, JvmImportContextSnapshotRefusal,
         };
 
@@ -251,21 +249,20 @@ pub mod jvm_extraction_tests {
             ResolutionNamespace::Type,
         )[0]
         .site;
-        let brokk_bifrost_analysis::analyzer::store::resolution_operation::LocatedSemantic::Found(
-            t,
-        ) = operation
-            .ready
-            .lookup_locator(
-                &operation.ready.lexical_source(),
-                &SelectedSemanticLocator::new(
-                    "java",
-                    "Types.java",
-                    t_site,
-                    LoweredSemanticRole::Definition,
-                ),
-                &token,
-            )
-            .unwrap()
+        let brokk_bifrost_store::analyzer::store::resolution_operation::LocatedSemantic::Found(t) =
+            operation
+                .ready
+                .lookup_locator(
+                    &operation.ready.lexical_source(),
+                    &SelectedSemanticLocator::new(
+                        "java",
+                        "Types.java",
+                        t_site,
+                        LoweredSemanticRole::Definition,
+                    ),
+                    &token,
+                )
+                .unwrap()
         else {
             panic!("nested T definition selected");
         };
@@ -441,7 +438,7 @@ pub mod jvm_extraction_tests {
         use brokk_bifrost_analysis::analyzer::resolution::tier_evaluator::{
             InheritedTierKnowledge, InheritedTierWitness, LexicalTypeLevel, place_lexical_type,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
             LocatedSemantic, jvm_context::JvmImportContext, jvm_demand::JvmForwardOperationContext,
         };
 
@@ -700,7 +697,7 @@ pub mod jvm_extraction_tests {
             else {
                 panic!("context validation");
             };
-            let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+            let brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
                 .ready
                 .collect_blueprint(context, &cancellation)
                 .unwrap()
@@ -825,7 +822,7 @@ pub mod jvm_extraction_tests {
         "#7006: a header reference selected an outer type despite an unresolved enclosing supertype"
     )]
     fn java_header_reference_has_outer_endpoint() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::LocatedSemantic;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::LocatedSemantic;
 
         const SOURCE: &str = "import java.lang.Exception; class App extends Missing { static class FlowException extends Exception {} }";
         let fixture = JavaRootResolutionOperationFixture::with_source_texts(
@@ -894,7 +891,7 @@ pub mod jvm_extraction_tests {
         use brokk_bifrost_analysis::analyzer::resolution::tier_evaluator::{
             InheritedTierKnowledge, InheritedTierWitness,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
             LocatedSemantic, jvm_context::JvmImportContext, jvm_demand::JvmForwardOperationContext,
         };
 
@@ -983,7 +980,7 @@ pub mod jvm_extraction_tests {
         else {
             panic!("context validates");
         };
-        let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+        let brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
             .ready
             .collect_blueprint(context, &cancellation)
             .unwrap()
@@ -1023,7 +1020,7 @@ pub mod jvm_extraction_tests {
     )]
     fn jvm_repeated_parent_reference_preserves_closure_discharges() {
         use brokk_bifrost_analysis::analyzer::resolution::batch::ResolutionBatchMetrics;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
             LocatedSemantic, jvm_context::JvmImportContext, jvm_demand::JvmForwardOperationContext,
         };
 
@@ -1082,7 +1079,7 @@ pub mod jvm_extraction_tests {
         else {
             panic!("Java context validates");
         };
-        let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+        let brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
             .ready
             .collect_blueprint(context, &cancellation)
             .unwrap()
@@ -1131,8 +1128,8 @@ pub mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn jvm_preparation_batches_classification_membership_and_recipe_reads() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContext;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::JvmImportContext;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace_on_connection,
             finish_production_selected_sql_trace_on_connection,
         };
@@ -1219,7 +1216,7 @@ pub mod jvm_extraction_tests {
     )]
     fn jvm_import_token_projection_is_operation_owned_and_stage_sensitive() {
         use brokk_bifrost_analysis::analyzer::resolution::SemanticId;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace_on_connection,
             finish_production_selected_sql_trace_on_connection,
         };
@@ -1340,7 +1337,7 @@ pub mod jvm_extraction_tests {
             BindingNodeId, EndpointSignature, FactPageVisitor, SelectedSemanticProvenance,
             StackPattern,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
             demand_closure::Read,
             selected_sql_trace::{
                 begin_production_selected_sql_trace_on_connection,
@@ -1348,7 +1345,7 @@ pub mod jvm_extraction_tests {
             },
             source_demand::root_source_set,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
         let paths = ["src/a/Use.java", "src/dep/Target.java", "src/z/Other.java"];
         let fixture = JavaRootResolutionOperationFixture::with_source_texts(
             [
@@ -1495,9 +1492,9 @@ pub mod jvm_extraction_tests {
         "#6291: package selection enumerated unrelated hosts and must retain staged-only uncertainty"
     )]
     fn selected_jvm_named_package_hosts_skip_closed_decoys_but_keep_staged_members() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContext;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
-        use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::JvmImportContext;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
+        use brokk_bifrost_store::analyzer::store::resolution_stage::codec::{
             encode_node, encode_semantic,
         };
         let paths = [
@@ -1597,7 +1594,7 @@ pub mod jvm_extraction_tests {
         let cancellation = CancellationToken::new();
         let operation = fixture.open_ready(&cancellation);
         *operation.ready.jvm_context_profile.borrow_mut() = Some(Default::default());
-        let mounts = brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::jvm_import_target_mounts();
+        let mounts = brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::jvm_import_target_mounts();
         let read = |namespace| {
             operation
                 .jvm_named_import_targets(
@@ -1771,7 +1768,7 @@ pub mod jvm_extraction_tests {
             let second =
                 operation.jvm_generated_lookup(Language::Java, ResolutionNamespace::Type, "Use");
             assert!(Arc::ptr_eq(&first, &second));
-            let mounts = brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::jvm_import_target_mounts();
+            let mounts = brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::jvm_import_target_mounts();
             for _ in 0..2 {
                 let _rows = operation.jvm_import_targets(mounts, "dep").unwrap();
             }
@@ -1787,11 +1784,11 @@ pub mod jvm_extraction_tests {
                 operation
                     .jvm_package_members_for_lookup(source_mount(operation), lookup, &cancellation)
                     .unwrap(),
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::package_context::SelectedPackageRows::Ready(_)
+                brokk_bifrost_store::analyzer::store::resolution_operation::package_context::SelectedPackageRows::Ready(_)
             ));
             }
             assert_eq!(derivations(operation, "derive_package_members"), 1);
-            let brokk_bifrost_analysis::analyzer::store::resolution_operation::package_context::SelectedPackageRows::Ready(members) = operation
+            let brokk_bifrost_store::analyzer::store::resolution_operation::package_context::SelectedPackageRows::Ready(members) = operation
             .jvm_package_members_for_lookup(source_mount(operation), lookup, &cancellation)
             .unwrap()
         else {
@@ -1843,7 +1840,7 @@ pub mod jvm_extraction_tests {
             operation
                 .jvm_import_context(Language::Java, JAVA_ROOT_CONSUMER_PATH, &cancellation)
                 .unwrap(),
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContext::Ready { .. }
+            brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::JvmImportContext::Ready { .. }
         ));
         }
         assert_eq!(
@@ -1857,8 +1854,8 @@ pub mod jvm_extraction_tests {
         let import_derivations = derivations(&operation, "derive_import");
         let java_import_derivations = derivations(&operation, "derive_java_import");
         let implicit_derivations = derivations(&operation, "derive_implicit_context");
-        let compile_context = |context: brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContext| {
-        let brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContext::Ready { context, .. } = context else {
+        let compile_context = |context: brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::JvmImportContext| {
+        let brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::JvmImportContext::Ready { context, .. } = context else {
             panic!("fixture context is ready");
         };
         let SelectedResolutionContextValidationOutcome::Ready(context) = (*context)
@@ -1880,7 +1877,7 @@ pub mod jvm_extraction_tests {
                     &ResolutionSession::unbounded()
                 )
                 .unwrap(),
-            SelectedFactOperationBlueprintConstruction::Ready(_)
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(_)
         ));
     };
         compile_context(
@@ -1948,7 +1945,7 @@ pub mod jvm_extraction_tests {
         operation
             .jvm_package_members_for_lookup(source_mount(&operation), lookup, &cancelled)
             .unwrap(),
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::package_context::SelectedPackageRows::Cancelled
+        brokk_bifrost_store::analyzer::store::resolution_operation::package_context::SelectedPackageRows::Cancelled
     ));
         assert_eq!(
             derivations(&operation, "derive_package_members"),
@@ -1967,14 +1964,14 @@ pub mod jvm_extraction_tests {
             operation
                 .jvm_import_context(Language::Java, path, &cancelled)
                 .unwrap(),
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContext::Cancelled
+            brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::JvmImportContext::Cancelled
         ));
         }
         assert!(matches!(
         operation
             .jvm_import_context(Language::Java, JAVA_ROOT_PROVIDER_PATH, &cancellation)
             .unwrap(),
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContext::Ready { .. }
+        brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::JvmImportContext::Ready { .. }
     ));
         assert_eq!(
             derivations(&operation, "derive_file_context"),
@@ -2001,7 +1998,7 @@ pub mod jvm_extraction_tests {
         operation
             .jvm_import_context(Language::Java, JAVA_ROOT_CONSUMER_PATH, &cancellation)
             .unwrap(),
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContext::Ready { .. }
+        brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::JvmImportContext::Ready { .. }
     ));
         assert_eq!(
             derivations(&operation, "derive_file_context"),
@@ -2274,10 +2271,10 @@ pub mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn selected_java_package_candidates_seek_published_package_index() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::plan_rows;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::plan_rows;
         let fixture = JavaRootResolutionOperationFixture::with_layout(
             JAVA_ROOT_SOURCES[0].1,
             [
@@ -2404,7 +2401,7 @@ pub mod jvm_extraction_tests {
             };
             let access: String = connection
             .query_row(
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::SOURCE_ACCESS,
+                brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::SOURCE_ACCESS,
                 params![
                     context,
                     file(&caller),
@@ -2497,14 +2494,14 @@ pub mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn selected_package_metadata_reads_are_scoped_and_indexed() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
 
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SharedNameInterner;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::plan_rows;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::plan_rows;
         let target_fields = (0..20)
             .map(|index| format!(" Target target{index};"))
             .collect::<String>();
@@ -2609,9 +2606,9 @@ pub mod jvm_extraction_tests {
                 all_members.extend(rows);
             }
 
-            use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec::encode_node;
+            use brokk_bifrost_store::analyzer::store::resolution_stage::codec::encode_node;
 
-            use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec::encode_semantic;
+            use brokk_bifrost_store::analyzer::store::resolution_stage::codec::encode_semantic;
             operation.ready.inventory.with_owned_temp_write(|connection| {
             for (ordinal, marker) in [(caller.ordinal(), 1_u8), (target.ordinal(), 2_u8)] {
                 connection.execute("INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(?1,?2,?3)", params![ordinal.get(), [marker; 32].as_slice(), [marker; 32].as_slice()])?;
@@ -2998,9 +2995,9 @@ pub mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn selected_java_inheritance_metadata_uses_indexed_source_rows_and_honors_cancellation() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
         use brokk_bifrost_analysis::analyzer::resolution::fact_source::JavaInheritanceDeclarationKind;
 
@@ -3296,7 +3293,7 @@ pub mod jvm_extraction_tests {
     }
     #[doc(hidden)]
     pub struct JavaRootResolutionOperationFixture {
-        store: AnalyzerStore,
+        store: ConcreteAnalyzerStore,
         read_reuse: ReadReuseCounter,
         #[doc(hidden)]
         pub project_root: tempfile::TempDir,
@@ -3305,9 +3302,9 @@ pub mod jvm_extraction_tests {
         snapshots: WorkspaceSnapshots,
         languages: Vec<SelectedResolutionLanguage>,
         source_rows: Vec<WorkspaceFileRow>,
-        package_rows: Vec<brokk_bifrost_analysis::analyzer::store::WorkspacePackageFileRow>,
+        package_rows: Vec<brokk_bifrost_store::analyzer::store::WorkspacePackageFileRow>,
         configuration: Vec<
-            brokk_bifrost_analysis::analyzer::store::workspace_inputs::WorkspaceConfigurationInput,
+            brokk_bifrost_store::analyzer::store::workspace_inputs::WorkspaceConfigurationInput,
         >,
         consumer_path: String,
         consumer_source: String,
@@ -3349,7 +3346,7 @@ pub mod jvm_extraction_tests {
             let configuration = configuration
             .iter()
             .map(|(path, source)| {
-                brokk_bifrost_analysis::analyzer::store::workspace_inputs::WorkspaceConfigurationInput::new(
+                brokk_bifrost_store::analyzer::store::workspace_inputs::WorkspaceConfigurationInput::new(
                     (*path).to_owned(),
                     source.as_bytes().to_vec().into_boxed_slice(),
                 )
@@ -3360,7 +3357,8 @@ pub mod jvm_extraction_tests {
             let project_root = tempfile::tempdir().unwrap();
             let project = MutableGenerationProject::new(project_root.path(), Language::Java);
             let store =
-                AnalyzerStore::open_persistent(&project_root.path().join("store.db")).unwrap();
+                ConcreteAnalyzerStore::open_persistent(&project_root.path().join("store.db"))
+                    .unwrap();
             let generation = store
                 .ensure_language_epoch_value("java", "java-root-operation-v1")
                 .unwrap();
@@ -3376,13 +3374,13 @@ pub mod jvm_extraction_tests {
                 let (state, file_facts) =
                     parsed_operation_state(project_root.path(), path, source, &JavaAdapter);
                 package_rows.push(
-                    brokk_bifrost_analysis::analyzer::store::WorkspacePackageFileRow {
+                    brokk_bifrost_store::analyzer::store::WorkspacePackageFileRow {
                         package_name: state.package_name.clone(),
                         rel_path: path.to_owned(),
                     },
                 );
                 prepared.push(
-                    AnalyzerStore::prepare_parsed_blob(
+                    ConcreteAnalyzerStore::prepare_parsed_blob(
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                         generation,
                         &JavaAdapter,
@@ -3397,8 +3395,9 @@ pub mod jvm_extraction_tests {
                 });
                 facts.push(file_facts);
             }
-            let (outcomes, _) =
-                store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+            let (outcomes, _) = store
+                .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+                .unwrap();
             assert_eq!(outcomes.len(), 3);
             assert!(
                 outcomes.iter().all(|outcome| outcome.error.is_none()),
@@ -3450,7 +3449,7 @@ pub mod jvm_extraction_tests {
         fn reopen(mut self) -> Self {
             let database = self.project_root.path().join("store.db");
             drop(self.store);
-            self.store = AnalyzerStore::open_persistent(&database).unwrap();
+            self.store = ConcreteAnalyzerStore::open_persistent(&database).unwrap();
             self
         }
 
@@ -3592,7 +3591,7 @@ pub mod jvm_extraction_tests {
             )
             .unwrap()
         {
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JavaImportContext::Ready { context, .. } => *context,
+            brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::JavaImportContext::Ready { context, .. } => *context,
             _ => panic!("published Java selected source context must be ready"),
         }
         }
@@ -3698,6 +3697,7 @@ pub mod jvm_extraction_tests {
                         kind: brokk_bifrost_analysis::analyzer::resolution::fact_source::JavaInheritanceDeclarationKind::Type {
                             is_interface: false,
                             is_singleton: false,
+                            is_sealed: None,
                         },
                     },
                 ),

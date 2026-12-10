@@ -551,10 +551,14 @@ fn comparison_chains_are_selectable_and_role_queries_are_incomplete() {
         .next()
         .expect("source file");
     let facts = provider.structural_facts(&file).expect("source facts");
-    let super::super::super::provider::StructuralSyntaxLimitedOutcome::Available(syntax) =
-        provider.structural_syntax_limited(&file, facts.source().len(), None)
-    else {
-        panic!("exact prepared source")
+    let syntax = match provider.structural_syntax_limited(&file, facts.source().len(), None) {
+        super::super::super::provider::StructuralSyntaxLimitedOutcome::Available(value) => value,
+        super::super::super::provider::StructuralSyntaxLimitedOutcome::Exceeded { .. }
+        | super::super::super::provider::StructuralSyntaxLimitedOutcome::Stopped(_)
+        | super::super::super::provider::StructuralSyntaxLimitedOutcome::Cancelled
+        | super::super::super::provider::StructuralSyntaxLimitedOutcome::Unavailable => {
+            panic!("exact prepared source")
+        }
     };
     let spec = brokk_bifrost_analysis::analyzer::structural_spec_for(Language::Python)
         .expect("Python structural spec");
@@ -615,14 +619,18 @@ fn comparison_chains_are_selectable_and_role_queries_are_incomplete() {
         .into_iter()
         .next()
         .expect("mixed source file");
-    let super::super::super::provider::StructuralSyntaxLimitedOutcome::Available(mixed_syntax) =
-        mixed_provider.structural_syntax_limited(
-            &mixed_file,
-            CodeQueryExecutionLimits::default().max_scanned_source_bytes,
-            None,
-        )
-    else {
-        panic!("mixed prepared source")
+    let mixed_syntax = match mixed_provider.structural_syntax_limited(
+        &mixed_file,
+        CodeQueryExecutionLimits::default().max_scanned_source_bytes,
+        None,
+    ) {
+        super::super::super::provider::StructuralSyntaxLimitedOutcome::Available(value) => value,
+        super::super::super::provider::StructuralSyntaxLimitedOutcome::Exceeded { .. }
+        | super::super::super::provider::StructuralSyntaxLimitedOutcome::Stopped(_)
+        | super::super::super::provider::StructuralSyntaxLimitedOutcome::Cancelled
+        | super::super::super::provider::StructuralSyntaxLimitedOutcome::Unavailable => {
+            panic!("mixed prepared source")
+        }
     };
     // Provider ownership follows the language registry, not the workspace root.
     // A real Rust file is outside this Python provider's grammar ownership.

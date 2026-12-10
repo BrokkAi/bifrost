@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod rust_departing_tests_tests {
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
 
     use crate::engine_tests::rust_selection_fixture::RustSelectionFixture as SelectionFixture;
 
@@ -10,9 +10,9 @@ mod rust_departing_tests_tests {
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
 
     #[test]
     fn requested_language_permutation_has_one_deterministic_missing_reason() {

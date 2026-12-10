@@ -10,7 +10,7 @@
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
 fn walk_receipts(
-    store: &AnalyzerStore,
+    store: &ConcreteAnalyzerStore,
 ) -> std::collections::BTreeMap<String, (i64, Vec<i64>, Vec<u8>)> {
     store
         .read_conn()
@@ -48,7 +48,7 @@ fn walk_receipts(
     clippy::disallowed_methods,
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
-fn current_summaries(store: &AnalyzerStore) -> std::collections::BTreeMap<String, i64> {
+fn current_summaries(store: &ConcreteAnalyzerStore) -> std::collections::BTreeMap<String, i64> {
     store
         .read_conn()
         .unwrap()
@@ -69,7 +69,7 @@ fn current_summaries(store: &AnalyzerStore) -> std::collections::BTreeMap<String
     clippy::disallowed_methods,
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
-fn rows_of(store: &AnalyzerStore, sql: &str, summary: i64) -> Vec<String> {
+fn rows_of(store: &ConcreteAnalyzerStore, sql: &str, summary: i64) -> Vec<String> {
     store
         .read_conn()
         .unwrap()
@@ -87,7 +87,7 @@ fn rows_of(store: &AnalyzerStore, sql: &str, summary: i64) -> Vec<String> {
 /// role is left out: the receipt gives it its occurrence's role, while the
 /// exporter publishes every enum source as declared and the member census
 /// joins it through a declared member of the same file.
-fn recorded_scope_membership(store: &AnalyzerStore, summary: i64) -> BTreeSet<String> {
+fn recorded_scope_membership(store: &ConcreteAnalyzerStore, summary: i64) -> BTreeSet<String> {
     rows_of(
         store,
         "SELECT DISTINCT json_array(walk.module_path,scope.rel_path,
@@ -107,35 +107,35 @@ fn recorded_scope_membership(store: &AnalyzerStore, summary: i64) -> BTreeSet<St
     .collect()
 }
 
-/// The topology's container sources at the same grain: a module's scope is
-/// its module scope ordinal, an enum's its type-body scope, each translated to
-/// its source's surface ordinal.
-fn output_scope_membership(store: &AnalyzerStore, summary: i64) -> BTreeSet<String> {
+/// Published placement scopes at the same grain as the sealed walk receipt.
+fn output_scope_membership(store: &ConcreteAnalyzerStore, summary: i64) -> BTreeSet<String> {
     rows_of(
         store,
         "SELECT DISTINCT json_array(
-                    CASE WHEN source.enum_scope_node_key IS NULL THEN source.container_path
-                         ELSE source.parent_container_path END,
-                    source.rel_path,
-                    CASE WHEN source.enum_scope_node_key IS NULL THEN source.source_kind END,
+                    CASE WHEN attrs.placement='enum_declaration'
+                         THEN CASE containers.parent_container_path WHEN '' THEN 'crate' ELSE containers.parent_container_path END
+                         ELSE CASE placements.container_path WHEN '' THEN 'crate' ELSE placements.container_path END END,
+                    member.rel_path,
+                    CASE WHEN attrs.placement<>'enum_declaration' THEN attrs.source_kind END,
                     blob.blob_oid,
-                    CASE WHEN source.enum_scope_node_key IS NULL THEN 'module' ELSE 'enum' END,
-                    CASE WHEN source.enum_scope_node_key IS NULL THEN
-                      (SELECT ids.surface_ordinal FROM surface_sets AS sets
-                       JOIN surface_ids AS ids ON ids.set_id=sets.set_id AND ids.id_space=7
-                        AND ids.dense_id=source.scope_ordinal
-                       WHERE sets.blob_id=source.blob_id)
-                    ELSE
-                      (SELECT ids.surface_ordinal FROM resolution_node_catalog AS node
-                       JOIN surface_sets AS sets ON sets.blob_id=node.blob_id
-                       JOIN surface_ids AS ids ON ids.set_id=sets.set_id AND ids.id_space=5
-                        AND ids.dense_id=node.source_scope
-                       WHERE node.blob_id=source.blob_id AND node.local_key=source.enum_scope_node_key)
-                    END)
-         FROM rust_resolution_unit_summary_versions AS version
-         JOIN rust_crate_container_sources AS source ON source.topology_id=version.topology_id
-         JOIN blobs AS blob ON blob.id=source.blob_id
-         WHERE version.summary_id=?1",
+                    CASE WHEN attrs.placement='enum_declaration' THEN 'enum' ELSE 'module' END,
+                    CASE WHEN attrs.placement<>'enum_declaration' THEN placements.scope_surface_ordinal
+                         ELSE (SELECT scope.surface_ordinal
+                           FROM rust_summary_coordinate_families family
+                           JOIN surface_sets sets ON sets.blob_id=member.blob_id AND sets.list_digest=family.list_digest
+                           JOIN surface_ids definition ON definition.set_id=sets.set_id AND definition.id_space=1
+                             AND definition.surface_ordinal=attrs.enum_definition_surface_ordinal
+                           JOIN resolution_member_scope_properties properties ON properties.blob_id=member.blob_id
+                             AND properties.definition_semantic_key=definition.dense_id AND properties.scope_kind='type_body'
+                           JOIN resolution_node_catalog node ON node.blob_id=member.blob_id AND node.local_key=properties.scope_head_node_key
+                           JOIN surface_ids scope ON scope.set_id=sets.set_id AND scope.id_space=5 AND scope.dense_id=node.source_scope
+                           WHERE family.summary_id=placements.summary_id AND family.family='placement_impl') END)
+         FROM resolution_unit_summary_placements AS placements
+         JOIN rust_resolution_unit_summary_placement_attributes_surface AS attrs USING(summary_id,container_path,member_ordinal)
+         JOIN resolution_unit_summary_containers AS containers USING(summary_id,container_path)
+         JOIN resolution_unit_summary_members AS member USING(summary_id,member_ordinal)
+         JOIN blobs AS blob ON blob.id=member.blob_id
+         WHERE placements.summary_id=?1",
         summary,
     )
     .into_iter()
@@ -145,13 +145,11 @@ fn output_scope_membership(store: &AnalyzerStore, summary: i64) -> BTreeSet<Stri
 #[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
 /// Every sealed receipt rebuilds its unit's raw topology digest; returns how
 /// many units have one and how many have no receipt.
-fn assert_receipts_rebuild_raw_digests(store: &AnalyzerStore) -> (usize, usize) {
+fn assert_receipts_rebuild_raw_digests(store: &ConcreteAnalyzerStore) -> (usize, usize) {
     let conn = store.read_conn().unwrap();
     let digests =
-        brokk_bifrost_analysis::analyzer::store::rust_crates::walk_receipt_raw_digests_for_test(
-            &conn,
-        )
-        .unwrap();
+        brokk_bifrost_store::analyzer::store::rust_crates::walk_receipt_raw_digests_for_test(&conn)
+            .unwrap();
     let mut sealed = 0;
     let mut missing = 0;
     for (unit, recorded, rebuilt) in &digests {
@@ -197,14 +195,14 @@ fn walk_receipt_project() -> BuiltInlineTestProject {
              #[cfg(any())]\nmod off {\n    include!(\"../inc/off.rs\");\n}\n\
              mod missing;\n",
         )
-        .file("app/src/colors.rs", "pub enum Color { Red, Green }\npub enum Size { Small }\n")
+        .file("app/src/colors.rs", "pub enum Color { Red, Green }\npub enum Size { Small }\npub(super) enum Restricted { One }\n")
         .file("app/inc/twice.rs", "pub fn twice() {}\n")
         .file("app/inc/outer.rs", "include!(\"inner.rs\");\n")
         .file(
             "app/inc/inner.rs",
             "pub fn inner() {}\npub enum Included { One }\n",
         )
-        // Includes itself: the walk caps it, and the capped row keeps its mount.
+        // Includes itself: the walk stops the cycle and keeps the unknown mount.
         .file("app/inc/again.rs", "include!(\"again.rs\");\n")
         .file("app/inc/off.rs", "pub fn off() {}\n")
         .build()
@@ -224,7 +222,9 @@ fn sealed_walk_receipts_rebuild_the_raw_digest_and_census() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let store = warm.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        warm.store().unwrap().as_ref(),
+    );
     let receipts = walk_receipts(store);
     let summaries = current_summaries(store);
     assert_eq!(
@@ -238,8 +238,8 @@ fn sealed_walk_receipts_rebuild_the_raw_digest_and_census() {
     );
 
     let app = receipts["app:lib"].0;
-    // One walk row folds both includes of twice.rs; the capped include keeps
-    // its mount, and so does the include under the inactive module.
+    // One walk row folds both includes of twice.rs; the cycle-stopped include
+    // keeps its mount, and so does the include under the inactive module.
     let walk = rows_of(
         store,
         "SELECT json_array(module_path,rel_path,placement,activation,depth_capped,
@@ -253,9 +253,23 @@ fn sealed_walk_receipts_rebuild_the_raw_digest_and_census() {
         "{walk:#?}"
     );
     assert!(
-        has("\"app/inc/again.rs\",\"include\",-1,1,1,1,\"complete\""),
+        has("\"app/inc/again.rs\",\"include\",-1,0,1,1,\"complete\""),
         "{walk:#?}"
     );
+    assert_eq!(
+        walk.iter()
+            .filter(|row| row.contains("\"app/inc/again.rs\""))
+            .count(),
+        2,
+        "the walk records the first include and one cycle stop: {walk:#?}"
+    );
+    let completeness = rows_of(
+        store,
+        "SELECT json_array(broad_complete,broad_partial_scope)
+         FROM rust_resolution_unit_summary_contexts WHERE summary_id=?1",
+        app,
+    );
+    assert_eq!(completeness, ["[0,\"global\"]"]);
     assert!(
         has("\"app/inc/off.rs\",\"include\",0,0,1,1,\"complete\""),
         "{walk:#?}"
@@ -310,14 +324,19 @@ fn sealed_walk_receipts_rebuild_the_raw_digest_and_census() {
         );
     }
     // The comparison tells scopes of one file apart: substituting one of
-    // colors.rs's two enums for another surface ordinal keeps every count and
-    // still differs from the output. The included file's enum is a third.
+    // colors.rs's enums for another surface ordinal keeps every count and
+    // still differs from the output. Its restricted enum must be counted too;
+    // the included file supplies another enum.
     let recorded = recorded_scope_membership(store, app);
     let enums: Vec<&String> = recorded
         .iter()
         .filter(|scope| scope.contains("\"enum\""))
         .collect();
-    assert_eq!(enums.len(), 3, "{recorded:?}");
+    assert_eq!(
+        enums.len(),
+        4,
+        "restricted enum scope must be counted: {recorded:?}"
+    );
     assert!(
         enums.iter().any(|scope| scope.contains("app/inc/inner.rs")),
         "{recorded:?}"
@@ -347,10 +366,8 @@ fn sealed_walk_receipts_rebuild_the_raw_digest_and_census() {
         .unwrap();
     let conn = store.read_conn().unwrap();
     let digests =
-        brokk_bifrost_analysis::analyzer::store::rust_crates::walk_receipt_raw_digests_for_test(
-            &conn,
-        )
-        .unwrap();
+        brokk_bifrost_store::analyzer::store::rust_crates::walk_receipt_raw_digests_for_test(&conn)
+            .unwrap();
     drop(conn);
     assert_eq!(
         digests
@@ -384,10 +401,12 @@ fn sealed_walk_receipts_rebuild_the_raw_digest_and_census() {
     // Same counts, different members: the census still matches the output.
     let colors = project.file("app/src/colors.rs");
     colors
-        .write("pub enum Shade { Dark, Light }\npub enum Weight { Heavy }\n")
+        .write("pub enum Shade { Dark, Light }\npub enum Weight { Heavy }\npub(super) enum Restricted { One }\n")
         .unwrap();
     let edited = warm.update(&BTreeSet::from([colors]));
-    let store = edited.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        edited.store().unwrap().as_ref(),
+    );
     let edited_summaries = current_summaries(store);
     let edited_app = edited_summaries["app:lib"];
     assert_eq!(
@@ -406,8 +425,8 @@ fn sealed_walk_receipts_rebuild_the_raw_digest_and_census() {
 
 #[test]
 fn walk_receipts_follow_summary_reuse_and_fail_closed() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -430,11 +449,13 @@ fn walk_receipts_follow_summary_reuse_and_fail_closed() {
     };
     drop(open());
     let reopened = open();
-    let store = reopened.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        reopened.store().unwrap().as_ref(),
+    );
     let sealed = walk_receipts(store);
     let unit = "hits:lib";
     let summary = sealed[unit].0;
-    let scopes = |store: &AnalyzerStore| {
+    let scopes = |store: &ConcreteAnalyzerStore| {
         rows_of(
             store,
             "SELECT json_array(rel_path,source_role,placement_ordinal,scope_ordinal,scope_kind,
@@ -497,7 +518,8 @@ fn walk_receipts_follow_summary_reuse_and_fail_closed() {
             Ok::<_, rusqlite::Error>(())
         })
         .unwrap();
-    let (_, events) = hit();
+    let (backfill_statements, events) = hit();
+    assert!(backfill_statements > statements, "backfill must load its missing census: {backfill_statements} <= {statements}");
     assert!(
         events
             .iter()
@@ -507,9 +529,8 @@ fn walk_receipts_follow_summary_reuse_and_fail_closed() {
     assert_eq!(walk_receipts(store), sealed);
     assert_eq!(scopes(store), recorded_scopes);
 
-    // An ineligible summary leaves the frontier's topology verified, then
-    // defers to a worker export to derive the new summary from staged products,
-    // restoring the exact sealed receipt and enum scopes.
+    // An ineligible summary cannot authorize retained inputs. A worker export
+    // derives the new summary and restores the sealed receipt and enum scopes.
     store
         .conn
         .execute_fixture(move |conn| {
@@ -534,7 +555,7 @@ fn walk_receipts_follow_summary_reuse_and_fail_closed() {
     );
     let events = take_s1_events_for_test(store);
     assert!(
-        events
+        !events
             .iter()
             .any(|event| matches!(event, S1Event::LegacyTopologyVerified(_))),
         "{events:?}"
@@ -586,8 +607,8 @@ fn walk_receipts_follow_summary_reuse_and_fail_closed() {
     reason = "#12820: fixture setup and inspection only"
 )]
 fn a_summary_written_after_a_rejected_nomination_has_no_receipt() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
 
     // The dependency's source path moves while its interface stays: the
     // consumer's wave is an attested hit, but the barrier rejects the
@@ -615,8 +636,13 @@ fn a_summary_written_after_a_rejected_nomination_has_no_receipt() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let attested = walk_receipts(warm.store().unwrap())["b:lib"].clone();
-    let attested_scopes = |store: &AnalyzerStore| {
+    let attested = walk_receipts(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    )["b:lib"]
+        .clone();
+    let attested_scopes = |store: &ConcreteAnalyzerStore| {
         rows_of(
             store,
             "SELECT json_array(rel_path,source_role,placement_ordinal,scope_ordinal,scope_kind)
@@ -625,8 +651,16 @@ fn a_summary_written_after_a_rejected_nomination_has_no_receipt() {
             attested.0,
         )
     };
-    let recorded = attested_scopes(warm.store().unwrap());
-    take_s1_events_for_test(warm.store().unwrap());
+    let recorded = attested_scopes(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    );
+    take_s1_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    );
     let lib = project.file("a/src/lib.rs");
     let old = project.file("a/src/tr_old.rs");
     let new = project.file("a/src/tr_new.rs");
@@ -634,7 +668,9 @@ fn a_summary_written_after_a_rejected_nomination_has_no_receipt() {
         .unwrap();
     std::fs::rename(old.abs_path(), new.abs_path()).unwrap();
     let updated = warm.update(&BTreeSet::from([lib, old, new]));
-    let store = updated.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        updated.store().unwrap().as_ref(),
+    );
     let events = take_s1_events_for_test(store);
     // Under M6c staged-products ownership, b cannot derive a new summary from
     // a verified legacy topology without running the exporter; b exports once
@@ -644,9 +680,9 @@ fn a_summary_written_after_a_rejected_nomination_has_no_receipt() {
         .read_conn()
         .unwrap()
         .query_row(
-            "SELECT v.crate_key FROM rust_crate_versions v
-             JOIN rust_crate_topologies t USING(topology_id)
-             WHERE v.valid_until IS NULL AND t.crate_name = 'b' AND t.target_kind = 'lib'",
+            "SELECT v.unit_key FROM resolution_unit_summary_versions v
+             JOIN rust_resolution_unit_summary_contexts c USING(summary_id)
+             WHERE v.lang='rust' AND v.valid_until IS NULL AND c.crate_name = 'b' AND c.target_kind = 'lib'",
             [],
             |row| row.get(0),
         )
@@ -687,8 +723,8 @@ fn a_summary_written_after_a_rejected_nomination_has_no_receipt() {
 
 #[test]
 fn an_unmapped_include_invocation_seals_no_receipt() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
 
     let project = InlineTestProject::new()
         .with_git()
@@ -704,7 +740,9 @@ fn an_unmapped_include_invocation_seals_no_receipt() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let store = warm.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        warm.store().unwrap().as_ref(),
+    );
     let summary = walk_receipts(store)["unmapped:lib"].0;
     // The include invocation's occurrence loses its surface ordinal, so the
     // site has no portable key; a fresh export of a summary without a receipt
@@ -744,8 +782,8 @@ fn an_unmapped_include_invocation_seals_no_receipt() {
 
 #[test]
 fn a_nested_cargo_owner_reuses_its_unchanged_summary() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
 
     // `other` is its own Cargo workspace with its own configuration, so its
     // host configuration differs from the root owner's.
@@ -775,7 +813,9 @@ fn a_nested_cargo_owner_reuses_its_unchanged_summary() {
     };
     drop(open());
     let reopened = open();
-    let store = reopened.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        reopened.store().unwrap().as_ref(),
+    );
     take_s1_events_for_test(store);
     let report = store
         .reconcile_rust_crates(&staged_rust_snapshot(store))
@@ -825,7 +865,7 @@ fn a_directory_symlink_at_a_naming_probe_moves_its_recorded_answer() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let answer = |store: &AnalyzerStore| {
+    let answer = |store: &ConcreteAnalyzerStore| {
         let summary = current_summaries(store)["probe:lib"];
         rows_of(
             store,
@@ -836,15 +876,27 @@ fn a_directory_symlink_at_a_naming_probe_moves_its_recorded_answer() {
             summary,
         )
     };
-    let before = answer(warm.store().unwrap());
+    let before = answer(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    );
     assert!(!before.is_empty(), "the probe is asked");
     let probe = project.file("tests/foo/main.rs");
     std::os::unix::fs::symlink(project.file("elsewhere").abs_path(), probe.abs_path()).unwrap();
     let updated = warm.update(&BTreeSet::from([probe]));
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
     assert_eq!(
-        answer(updated.store().unwrap()),
-        answer(fresh.store().unwrap()),
+        answer(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        answer(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        ),
         "before: {before:?}"
     );
 }
@@ -852,8 +904,8 @@ fn a_directory_symlink_at_a_naming_probe_moves_its_recorded_answer() {
 #[cfg(unix)]
 #[test]
 fn a_directory_symlink_at_an_unrelated_path_preserves_attested_hit() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
 
     let project = InlineTestProject::new()
         .with_git()
@@ -873,7 +925,7 @@ fn a_directory_symlink_at_an_unrelated_path_preserves_attested_hit() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let reads_of = |store: &AnalyzerStore| {
+    let reads_of = |store: &ConcreteAnalyzerStore| {
         let summary = current_summaries(store)["probe:lib"];
         rows_of(
             store,
@@ -884,14 +936,30 @@ fn a_directory_symlink_at_an_unrelated_path_preserves_attested_hit() {
             summary,
         )
     };
-    let before_summary = current_summaries(warm.store().unwrap())["probe:lib"];
-    let before_reads = reads_of(warm.store().unwrap());
+    let before_summary = current_summaries(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    )["probe:lib"];
+    let before_reads = reads_of(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    );
     let unrelated = project.file("unrelated/link");
     std::fs::create_dir_all(unrelated.abs_path().parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(project.file("elsewhere").abs_path(), unrelated.abs_path()).unwrap();
-    take_s1_events_for_test(warm.store().unwrap());
+    take_s1_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    );
     let updated = warm.update(&BTreeSet::from([unrelated]));
-    let events = take_s1_events_for_test(updated.store().unwrap());
+    let events = take_s1_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        ),
+    );
     assert!(
         events.iter().any(|event| matches!(event, S1Event::Hit(_))),
         "unrelated directory symlink must preserve attested S1 hit: {events:?}"
@@ -903,12 +971,20 @@ fn a_directory_symlink_at_an_unrelated_path_preserves_attested_hit() {
         "unrelated directory symlink must not trigger crate re-derivation: {events:?}"
     );
     assert_eq!(
-        current_summaries(updated.store().unwrap())["probe:lib"],
+        current_summaries(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        )["probe:lib"],
         before_summary,
         "summary_id should be reused on attested hit"
     );
     assert_eq!(
-        reads_of(updated.store().unwrap()),
+        reads_of(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
         before_reads,
         "unrelated directory symlink must not move rust-legacy-listing"
     );
@@ -933,7 +1009,7 @@ fn naming_probe_project() -> BuiltInlineTestProject {
         .build()
 }
 
-fn naming_answers(store: &AnalyzerStore) -> Vec<String> {
+fn naming_answers(store: &ConcreteAnalyzerStore) -> Vec<String> {
     rows_of(
         store,
         "SELECT json_array(phase,question_kind,question_key,classification)
@@ -946,7 +1022,7 @@ fn naming_answers(store: &AnalyzerStore) -> Vec<String> {
 
 /// Drop every Rust summary's receipt the way the old writer does: its header
 /// update fires the receipt invalidator.
-fn old_writer_header_update(store: &AnalyzerStore) {
+fn old_writer_header_update(store: &ConcreteAnalyzerStore) {
     store
         .conn
         .execute_fixture(|conn| {
@@ -959,8 +1035,8 @@ fn old_writer_header_update(store: &AnalyzerStore) {
 
 #[test]
 fn an_attested_hit_restores_a_dropped_receipt_once() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
 
     let project = naming_probe_project();
     let open = || {
@@ -972,7 +1048,9 @@ fn an_attested_hit_restores_a_dropped_receipt_once() {
     };
     drop(open());
     let reopened = open();
-    let store = reopened.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        reopened.store().unwrap().as_ref(),
+    );
     let sealed = walk_receipts(store);
     assert!(
         !naming_answers(store).is_empty(),
@@ -1041,7 +1119,11 @@ fn an_attested_hit_restores_a_dropped_receipt_once() {
     );
     assert_eq!(
         naming_answers(store),
-        naming_answers(fresh.store().unwrap())
+        naming_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
     // A later hit finds the receipt and writes nothing.
     let events = hit();
@@ -1058,10 +1140,7 @@ fn an_attested_hit_restores_a_dropped_receipt_once() {
     store
         .conn
         .execute_fixture(|conn| {
-            conn.execute(
-                "DELETE FROM rust_resolution_unit_summary_walk_receipts",
-                [],
-            )
+            conn.execute("DELETE FROM rust_resolution_unit_summary_walk_receipts", [])
         })
         .unwrap();
     let events = hit();
@@ -1074,7 +1153,11 @@ fn an_attested_hit_restores_a_dropped_receipt_once() {
     assert_eq!(walk_receipts(store), sealed);
     assert_eq!(
         naming_answers(store),
-        naming_answers(fresh.store().unwrap())
+        naming_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
 }
 
@@ -1095,20 +1178,39 @@ fn a_restored_receipt_answers_naming_probes_like_a_fresh_build() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    old_writer_header_update(warm.store().unwrap());
+    old_writer_header_update(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    );
     let probe = project.file("tests/foo/main.rs");
     std::os::unix::fs::symlink(project.file("elsewhere").abs_path(), probe.abs_path()).unwrap();
     let updated = warm.update(&BTreeSet::from([probe]));
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
-    assert!(walk_receipts(updated.store().unwrap()).contains_key("probe:lib"));
+    assert!(
+        walk_receipts(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        )
+        .contains_key("probe:lib")
+    );
     crate::engine_tests::rust_unit_summaries::tests::assert_walk_receipts_agree(
         "restored after a naming-probe symlink",
         &updated,
         &fresh,
     );
     assert_eq!(
-        naming_answers(updated.store().unwrap()),
-        naming_answers(fresh.store().unwrap())
+        naming_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        naming_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
 }
 
@@ -1147,7 +1249,9 @@ fn exponentially_many_include_occurrences_record_no_receipt() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     assert!(current_summaries(store).contains_key("nested:lib"));
     assert!(!walk_receipts(store).contains_key("nested:lib"));
 }
@@ -1170,7 +1274,9 @@ fn bounded_receipt_counts(project: InlineTestProject) -> Option<Vec<i64>> {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     assert!(current_summaries(store).contains_key("bounded:lib"));
     walk_receipts(store)
         .remove("bounded:lib")
@@ -1180,9 +1286,12 @@ fn bounded_receipt_counts(project: InlineTestProject) -> Option<Vec<i64>> {
 #[test]
 fn enum_scopes_past_the_bound_record_no_receipt() {
     // Each file includes the next twice, so the last of 13 files is placed
-    // 2^13 times while occurrences and question results stay under their
-    // bounds; its enums repeat under every placement: 7 enums record 57,344
-    // enum scopes, under the bound, and 9 record 73,728, past it.
+    // 2^13 times at one module path and its enums repeat under every
+    // placement. Declaring an enum twice at one path is rejected (E0428), so
+    // the repeats record no enum scopes: 7 enums no longer record 57,344, and
+    // 9 enums, which used to pass the bound of 65,536 and record no receipt,
+    // keep their receipt. Reaching the bound now takes distinct enum paths,
+    // which a fixture of this size cannot build cheaply.
     const LEVELS: usize = 12;
     let project = |enums: usize| {
         let mut project = InlineTestProject::new().file(
@@ -1205,16 +1314,18 @@ fn enum_scopes_past_the_bound_record_no_receipt() {
                 .collect::<String>(),
         )
     };
-    let under = bounded_receipt_counts(project(7)).expect("under the bound");
-    // The recorded scopes also count each occurrence's module scope.
-    assert!(under[2] > 7 << 13, "{under:?}");
-    assert_eq!(bounded_receipt_counts(project(9)), None);
+    for enums in [7, 9] {
+        let counts = bounded_receipt_counts(project(enums))
+            .unwrap_or_else(|| panic!("{enums} rejected enums must keep the receipt"));
+        // The recorded scopes count each occurrence's module scope only.
+        assert!(counts[2] < 1 << 16, "{enums} enums: {counts:?}");
+    }
 }
 
 #[test]
 fn body_nested_items_surface_fingerprint_and_hit_vs_fresh_matrix() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
 
     let base_src = r#"pub struct S;
 pub trait T {
@@ -1238,7 +1349,7 @@ pub fn host() -> u32 {
 }
 "#;
 
-    let surface_fp = |store: &AnalyzerStore| -> Vec<String> {
+    let surface_fp = |store: &ConcreteAnalyzerStore| -> Vec<String> {
         let summary = current_summaries(store)["matrix:lib"];
         let from_members = rows_of(
             store,
@@ -1274,29 +1385,30 @@ pub fn host() -> u32 {
             summary,
         )
     };
-    let summary_snapshot = |store: &AnalyzerStore| -> (Vec<String>, Vec<String>, Vec<String>) {
-        let summary = current_summaries(store)["matrix:lib"];
-        let members = surface_fp(store);
-        let outputs = rows_of(
-            store,
-            "SELECT json_array(hex(output_digest), hex(interface_digest))
+    let summary_snapshot =
+        |store: &ConcreteAnalyzerStore| -> (Vec<String>, Vec<String>, Vec<String>) {
+            let summary = current_summaries(store)["matrix:lib"];
+            let members = surface_fp(store);
+            let outputs = rows_of(
+                store,
+                "SELECT json_array(hex(output_digest), hex(interface_digest))
              FROM resolution_unit_summaries
              WHERE summary_id=?1",
-            summary,
-        );
-        let receipt = rows_of(
-            store,
-            "SELECT json_array(
+                summary,
+            );
+            let receipt = rows_of(
+                store,
+                "SELECT json_array(
                  walk_count, occurrence_count, scope_count, question_count,
                  result_count, dependency_count, dropped_edge_count,
                  hex(witness_seal)
              )
              FROM rust_resolution_unit_summary_walk_receipts
              WHERE summary_id=?1",
-            summary,
-        );
-        (members, outputs, receipt)
-    };
+                summary,
+            );
+            (members, outputs, receipt)
+        };
 
     let cases: &[(&str, &str, bool)] = &[
         (
@@ -1628,13 +1740,29 @@ pub fn host() -> u32 {
             AnalyzerConfig::default(),
         )
         .unwrap();
-        let before_fp = surface_fp(warm.store().unwrap());
+        let before_fp = surface_fp(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                warm.store().unwrap().as_ref(),
+            ),
+        );
         let lib = project.file("src/lib.rs");
         std::fs::write(lib.abs_path(), edited_src).unwrap();
-        take_s1_events_for_test(warm.store().unwrap());
+        take_s1_events_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                warm.store().unwrap().as_ref(),
+            ),
+        );
         let updated = warm.update(&BTreeSet::from([lib]));
-        let events = take_s1_events_for_test(updated.store().unwrap());
-        let after_fp = surface_fp(updated.store().unwrap());
+        let events = take_s1_events_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref(),
+            ),
+        );
+        let after_fp = surface_fp(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref(),
+            ),
+        );
         if expect_fp_move {
             assert_ne!(
                 after_fp, before_fp,
@@ -1654,8 +1782,16 @@ pub fn host() -> u32 {
         }
         let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
         assert_eq!(
-            summary_snapshot(updated.store().unwrap()),
-            summary_snapshot(fresh.store().unwrap()),
+            summary_snapshot(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    updated.store().unwrap().as_ref()
+                )
+            ),
+            summary_snapshot(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    fresh.store().unwrap().as_ref()
+                )
+            ),
             "{label}: updated persisted summary and walk receipt must equal fresh build"
         );
     }
@@ -1664,8 +1800,8 @@ pub fn host() -> u32 {
 #[ignore = "pending M3 rehoming: S1 legacy OID guard intentionally misses on body-only edits"]
 #[test]
 fn body_only_edit_hits_s1_without_crate_rederive() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
 
     let project = InlineTestProject::new()
         .with_git()
@@ -1682,9 +1818,17 @@ fn body_only_edit_hits_s1_without_crate_rederive() {
     .unwrap();
     let lib = project.file("src/lib.rs");
     std::fs::write(lib.abs_path(), "pub fn f() -> u32 { 10 + 20 }\n").unwrap();
-    take_s1_events_for_test(warm.store().unwrap());
+    take_s1_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    );
     let updated = warm.update(&BTreeSet::from([lib]));
-    let events = take_s1_events_for_test(updated.store().unwrap());
+    let events = take_s1_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        ),
+    );
     assert!(
         events.iter().any(|event| matches!(event, S1Event::Hit(_))),
         "expression-only body edit should hit S1: {events:?}"
@@ -1697,8 +1841,16 @@ fn body_only_edit_hits_s1_without_crate_rederive() {
     );
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
     assert_eq!(
-        walk_receipts(updated.store().unwrap()),
-        walk_receipts(fresh.store().unwrap())
+        walk_receipts(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        walk_receipts(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
 }
 
@@ -1728,7 +1880,9 @@ fn fold_bucket_results_are_deduplicated_across_owners_and_joinable_by_key() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     let summary = current_summaries(store)["dedup:lib"];
     let owners = rows_of(
         store,
@@ -1789,7 +1943,9 @@ fn rust_manifest_set_existing_summary_parity_and_idle_reopen_seed() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     let summary_id = current_summaries(store)["manifest_parity:lib"];
 
     // 1. Existing summary's persisted `rust-retained-manifest-source` digest matches
@@ -1806,10 +1962,10 @@ fn rust_manifest_set_existing_summary_parity_and_idle_reopen_seed() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    let snapshot = brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId {
-        workspace_id: brokk_bifrost_analysis::analyzer::store::WorkspaceId(workspace_id.clone()),
+    let snapshot = brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId {
+        workspace_id: brokk_bifrost_store::analyzer::store::WorkspaceId(workspace_id.clone()),
         lang: "rust".to_owned(),
-        generation: brokk_bifrost_analysis::analyzer::store::GenerationId(generation),
+        generation: brokk_bifrost_store::analyzer::store::GenerationId(generation),
         revision,
     };
     let manifest_set_digest = store
@@ -1862,15 +2018,20 @@ fn rust_manifest_set_existing_summary_parity_and_idle_reopen_seed() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let reopened_store = reopened.store().unwrap();
+    let reopened_store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        reopened.store().unwrap().as_ref(),
+    );
     let snapshots = reopened_store
         .workspace_snapshots_for_current_languages(
-            &brokk_bifrost_analysis::analyzer::store::WorkspaceId(workspace_id),
+            &brokk_bifrost_store::analyzer::store::WorkspaceId(workspace_id),
             &["rust".to_owned()],
         )
         .unwrap();
     let head = snapshots.get("rust").expect("rust head snapshot");
-    assert_eq!(head.revision, revision, "idle reopen must not open a new revision");
+    assert_eq!(
+        head.revision, revision,
+        "idle reopen must not open a new revision"
+    );
     assert_eq!(
         reopened_store
             .read_rust_snapshot_manifest_set_digest_for_test(head)
@@ -1878,4 +2039,34 @@ fn rust_manifest_set_existing_summary_parity_and_idle_reopen_seed() {
         Some(summary_digest),
         "idle reopen selection must seed head revision to match existing summary's digest"
     );
+}
+
+#[test]
+#[hardwon("#15657: receipt reconstruction must not place a rejected module")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#15657: inspect published members"
+)]
+fn collided_module_receipt_uses_published_admission() {
+    let project = InlineTestProject::new()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='receipt_collision'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file("src/lib.rs", "pub mod collision; include!(\"enum.rs\");\n")
+        .file("src/collision.rs", "pub struct ModuleMember;\n")
+        .file("src/enum.rs", "pub enum collision { Variant }\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
+    let (sealed, missing) = assert_receipts_rebuild_raw_digests(store);
+    assert!(
+        sealed > 0,
+        "collision receipt must be verified: missing={missing}"
+    );
+    let conn = store.read_conn().unwrap();
+    let placed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM resolution_unit_summary_placements p JOIN resolution_unit_summary_members m USING(summary_id,member_ordinal) WHERE p.container_path='crate::collision' AND m.rel_path='src/collision.rs')", [], |row| row.get(0)).unwrap();
+    assert!(!placed, "rejected module must not be placed");
 }

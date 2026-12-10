@@ -295,7 +295,7 @@ pub(crate) fn go_selected_model_receiver_call_at_call(
 pub(crate) fn go_selected_static_type_member(
     request: &mut super::native_points::GoNativePointRequest<'_>,
     query: BoundedReceiverQuery<'_>,
-    receiver: brokk_bifrost_analysis::analyzer::resolution::ResolutionTypeRef,
+    receiver: brokk_bifrost_resolution::resolution::ResolutionTypeRef,
     member_name: &str,
     receiver_addressable: bool,
 ) -> brokk_bifrost_analysis::analyzer::store::Result<brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution<Option<brokk_bifrost_analysis::analyzer::store::resolution_operation::go_receiver_anchor::GoStaticTypeMember>>>{

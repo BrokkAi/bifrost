@@ -16,12 +16,13 @@ pub use index::RustPlainScope;
 pub use index::{RustPlainScopeProjection, SyntaxRange as RustSyntaxRange};
 use index::{RustScopeFeed, RustWalkScope, ScopeArena};
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::imports::{
-    RustImportBindingName, rust_import_binding_name, rust_imports_from_use_declaration,
+    RustImportBindingName, import_info_allocated_bytes, rust_import_binding_name,
+    rust_imports_from_use_declaration,
 };
 use crate::syntax::{
     const_type_is_identity_free, outer_attributes, outer_attributes_with_parent, unwrap_attributes,
@@ -31,6 +32,7 @@ use crate::syntax::{
 /// that carries it lives. Kept spelled here because every reader of a cfg
 /// predicate reaches it through the lexical-scope surface that computes one.
 pub use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
+use brokk_bifrost_core::analyzer::rust_facts::RustCfgInstruction;
 
 pub fn rust_cfg_condition(node: Node<'_>, source: &str) -> RustCfgCondition {
     rust_cfg_condition_from_attributes(
@@ -83,15 +85,226 @@ fn cfg_attribute_condition(
 ) -> Result<Option<RustCfgCondition>, ()> {
     let attribute = attribute_item.named_child(0).ok_or(())?;
     let path = attribute.named_child(0).ok_or(())?;
-    if crate::declarations::rust_node_text(path, source).trim() != "cfg" {
+    if path.kind() != "identifier" {
+        // A namespaced attribute is a tool attribute, never a builtin cfg.
         return Ok(None);
     }
-    Ok(Some(
-        attribute
-            .child_by_field_name("arguments")
-            .and_then(|arguments| rust_cfg_argument_condition(arguments, source))
-            .unwrap_or(RustCfgCondition::Unknown),
-    ))
+    // `rust_node_text` normalizes identifier leaves; going through the shared
+    // raw-prefix helper keeps the attribute-name contract explicit, as rustc
+    // reads `r#cfg` and `r#cfg_attr` as `cfg` and `cfg_attr`.
+    let name = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+        crate::declarations::rust_node_text(path, source).trim(),
+    );
+    match name {
+        "cfg" => Ok(Some(
+            attribute
+                .child_by_field_name("arguments")
+                .and_then(|arguments| rust_cfg_argument_condition(arguments, source))
+                .unwrap_or(RustCfgCondition::Unknown),
+        )),
+        "cfg_attr" => {
+            let arguments = attribute.child_by_field_name("arguments").ok_or(())?;
+            cfg_attr_condition(arguments, source)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The activation an item's `#[cfg_attr(predicate, payload...)]` attribute
+/// contributes. rustc removes the item when the predicate holds and the
+/// expanded payloads gate it, so the condition is
+/// `any(not(predicate), all(payload conditions))`. A payload that is not
+/// `cfg(...)` (or a nested `cfg_attr(...)`) contributes nothing, which keeps
+/// `#[cfg_attr(docsrs, doc(cfg(...)))]` unconditional, and an empty payload
+/// list gates nothing either.
+///
+/// Nested `cfg_attr` payloads are collected into a frame arena with an
+/// explicit work stack because an authored attribute can nest arbitrarily
+/// deeply. The postfix condition is then emitted once into a single buffer, so
+/// a nested payload's instructions are written once instead of copied per
+/// enclosing level.
+fn cfg_attr_condition(arguments: Node<'_>, source: &str) -> Result<Option<RustCfgCondition>, ()> {
+    let (predicate, raw_payloads) = cfg_attr_frame_arguments(arguments, source)?;
+    let mut frames = Vec::new();
+    let mut pending = Vec::new();
+    let root = push_cfg_attr_frame(&mut frames, &mut pending, predicate, raw_payloads);
+    while let Some((parent, slot, arguments)) = pending.pop() {
+        let (predicate, raw_payloads) = cfg_attr_frame_arguments(arguments, source)?;
+        let index = push_cfg_attr_frame(&mut frames, &mut pending, predicate, raw_payloads);
+        frames[parent].payloads[slot] = CfgAttrFramePayload::Nested(index);
+    }
+    // Child frames are built after their parents, so resolving contributions
+    // in reverse index order has already marked every child.
+    let mut contributes = vec![false; frames.len()];
+    for index in (0..frames.len()).rev() {
+        contributes[index] = frames[index].payloads.iter().any(|payload| match payload {
+            CfgAttrFramePayload::Ignored => false,
+            CfgAttrFramePayload::Condition(_) => true,
+            CfgAttrFramePayload::Nested(child) => contributes[*child],
+        });
+    }
+    if !contributes[root] {
+        return Ok(None);
+    }
+    enum Emit {
+        Frame(usize),
+        Condition(RustCfgCondition),
+        Instruction(RustCfgInstruction),
+    }
+    let mut output = Vec::new();
+    let mut tasks = vec![Emit::Frame(root)];
+    while let Some(task) = tasks.pop() {
+        match task {
+            Emit::Frame(index) => {
+                let frame = &mut frames[index];
+                let predicate = std::mem::replace(&mut frame.predicate, RustCfgCondition::Always);
+                let payloads = std::mem::take(&mut frame.payloads);
+                append_cfg_condition_instructions(&mut output, predicate);
+                let mut relevant = Vec::new();
+                for payload in payloads {
+                    match payload {
+                        CfgAttrFramePayload::Condition(condition) => {
+                            relevant.push(Emit::Condition(condition));
+                        }
+                        CfgAttrFramePayload::Nested(child) if contributes[child] => {
+                            relevant.push(Emit::Frame(child));
+                        }
+                        CfgAttrFramePayload::Ignored | CfgAttrFramePayload::Nested(_) => {}
+                    }
+                }
+                let count = relevant.len();
+                assert!(count > 0, "a contributing cfg_attr frame has a payload");
+                tasks.push(Emit::Instruction(RustCfgInstruction::Any(2)));
+                if count > 1 {
+                    tasks.push(Emit::Instruction(RustCfgInstruction::All(count)));
+                }
+                tasks.extend(relevant.into_iter().rev());
+                tasks.push(Emit::Instruction(RustCfgInstruction::Not));
+            }
+            Emit::Condition(condition) => append_cfg_condition_instructions(&mut output, condition),
+            Emit::Instruction(instruction) => output.push(instruction),
+        }
+    }
+    assert!(
+        output.len() >= 4,
+        "a cfg_attr activation condition is never empty"
+    );
+    Ok(Some(RustCfgCondition::Expression(
+        output.into_boxed_slice(),
+    )))
+}
+
+/// One `cfg_attr` frame while its activation is read: the attribute's
+/// predicate and its structurally classified payload attributes.
+struct CfgAttrFrame {
+    predicate: RustCfgCondition,
+    payloads: Vec<CfgAttrFramePayload>,
+}
+
+/// A `cfg_attr` payload after structural classification. `Nested` is an index
+/// into the frame arena; a child frame always has a greater index than its
+/// parent.
+enum CfgAttrFramePayload {
+    Ignored,
+    Condition(RustCfgCondition),
+    Nested(usize),
+}
+
+/// A `cfg_attr` payload before its nested frame is built.
+enum CfgAttrRawPayload<'tree> {
+    Ignored,
+    Condition(RustCfgCondition),
+    Nested(Node<'tree>),
+}
+
+fn push_cfg_attr_frame<'tree>(
+    frames: &mut Vec<CfgAttrFrame>,
+    pending: &mut Vec<(usize, usize, Node<'tree>)>,
+    predicate: RustCfgCondition,
+    raw_payloads: Vec<CfgAttrRawPayload<'tree>>,
+) -> usize {
+    let index = frames.len();
+    let mut payloads = Vec::with_capacity(raw_payloads.len());
+    for payload in raw_payloads {
+        payloads.push(match payload {
+            CfgAttrRawPayload::Ignored => CfgAttrFramePayload::Ignored,
+            CfgAttrRawPayload::Condition(condition) => CfgAttrFramePayload::Condition(condition),
+            CfgAttrRawPayload::Nested(arguments) => {
+                pending.push((index, payloads.len(), arguments));
+                CfgAttrFramePayload::Nested(usize::MAX)
+            }
+        });
+    }
+    frames.push(CfgAttrFrame {
+        predicate,
+        payloads,
+    });
+    index
+}
+
+fn cfg_attr_frame_arguments<'tree>(
+    arguments: Node<'tree>,
+    source: &str,
+) -> Result<(RustCfgCondition, Vec<CfgAttrRawPayload<'tree>>), ()> {
+    let mut groups = crate::resolution::rust_attribute_argument_groups(arguments).ok_or(())?;
+    if groups.is_empty() {
+        return Err(());
+    }
+    let predicate = groups.remove(0);
+    let predicate = rust_cfg_predicate_condition(&predicate, source).ok_or(())?;
+    let payloads = groups
+        .iter()
+        .map(|payload| cfg_attr_raw_payload(payload, source))
+        .collect::<Result<Vec<_>, ()>>()?;
+    Ok((predicate, payloads))
+}
+
+/// One `cfg_attr` payload attribute's structural classification. Only a
+/// `cfg(...)` payload or a nested `cfg_attr(...)` gates the item; every other
+/// payload is unconditional whatever its syntax (`unsafe(no_mangle)`, a path
+/// such as `::serde::skip`, a keyword head), so it is not validated. A malformed `cfg` payload, including a bare
+/// `cfg` with no argument list or a predicate that does not parse, becomes an
+/// `Unknown` leaf: rustc validates the payload only when the guard holds, so a
+/// known-false guard discharges it. A malformed `cfg_attr` payload is an error
+/// because rustc rejects it when the payload expands.
+fn cfg_attr_raw_payload<'tree>(
+    payload: &[Node<'tree>],
+    source: &str,
+) -> Result<CfgAttrRawPayload<'tree>, ()> {
+    let Some(first) = payload.first() else {
+        return Err(());
+    };
+    // Only a single-identifier head can name `cfg` or `cfg_attr`.
+    if first.kind() != "identifier" || payload.get(1).is_some_and(|child| child.kind() == "::") {
+        return Ok(CfgAttrRawPayload::Ignored);
+    }
+    let name = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+        crate::declarations::rust_node_text(*first, source).trim(),
+    );
+    match (name, &payload[1..]) {
+        ("cfg", [arguments]) if arguments.kind() == "token_tree" => {
+            Ok(CfgAttrRawPayload::Condition(
+                rust_cfg_argument_condition(*arguments, source)
+                    .unwrap_or(RustCfgCondition::Unknown),
+            ))
+        }
+        ("cfg_attr", [arguments]) if arguments.kind() == "token_tree" => {
+            Ok(CfgAttrRawPayload::Nested(*arguments))
+        }
+        ("cfg", _) => Ok(CfgAttrRawPayload::Condition(RustCfgCondition::Unknown)),
+        ("cfg_attr", _) => Err(()),
+        _ => Ok(CfgAttrRawPayload::Ignored),
+    }
+}
+
+fn append_cfg_condition_instructions(
+    output: &mut Vec<RustCfgInstruction>,
+    condition: RustCfgCondition,
+) {
+    match condition {
+        RustCfgCondition::Expression(instructions) => output.extend(instructions.into_vec()),
+        condition => output.extend(condition.instructions()),
+    }
 }
 
 pub(crate) fn rust_cfg_argument_condition(
@@ -123,104 +336,259 @@ pub(crate) fn rust_cfg_predicate_condition(
     predicate: &[Node<'_>],
     source: &str,
 ) -> Option<RustCfgCondition> {
+    rust_cfg_predicate_condition_with_admission(predicate, source, None)
+        .expect("unbounded cfg predicate parsing")
+}
+
+pub(crate) fn rust_cfg_predicate_condition_with_admission(
+    predicate: &[Node<'_>],
+    source: &str,
+    mut admission: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+) -> Result<
+    Option<RustCfgCondition>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
     use brokk_bifrost_core::analyzer::rust_facts::RustCfgInstruction;
+    use brokk_bifrost_core::analyzer::structural::admission::{reserve_array, try_push};
+    use brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded;
+    fn push<T>(
+        values: &mut Vec<T>,
+        value: T,
+        admission: &mut Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<(), MemoryBudgetExceeded> {
+        if let Some(admission) = admission {
+            try_push(values, value, *admission)
+        } else {
+            values.push(value);
+            Ok(())
+        }
+    }
+    fn reserve<T>(
+        count: usize,
+        admission: &mut Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<(), MemoryBudgetExceeded> {
+        if let Some(admission) = admission {
+            reserve_array::<T>(count, *admission)?;
+        }
+        Ok(())
+    }
+    macro_rules! present {
+        ($value:expr) => {
+            match $value {
+                Some(value) => value,
+                None => return Ok(None),
+            }
+        };
+    }
     enum Work<'tree> {
         Predicate(Vec<Node<'tree>>),
         Emit(RustCfgInstruction),
     }
-    fn arguments_of(node: Node<'_>) -> Option<Vec<Vec<Node<'_>>>> {
-        if node.kind() != "token_tree" {
-            return None;
-        }
-        let mut cursor = node.walk();
-        let children = node
-            .children(&mut cursor)
-            .filter(|child| !child.is_extra())
-            .collect::<Vec<_>>();
-        let [open, inner @ .., close] = children.as_slice() else {
-            return None;
-        };
-        if open.kind() != "(" || close.kind() != ")" {
-            return None;
-        }
-        let mut groups = Vec::new();
-        let mut group = Vec::new();
-        for &child in inner {
-            if child.is_extra() {
-                continue;
-            }
-            match child.kind() {
-                "," => {
-                    if group.is_empty() {
-                        return None;
-                    }
-                    groups.push(std::mem::take(&mut group));
-                }
-                _ => group.push(child),
-            }
-        }
-        if !group.is_empty() {
-            groups.push(group);
-        }
-        Some(groups)
-    }
-    let mut work = vec![Work::Predicate(predicate.to_vec())];
+    reserve::<Node<'_>>(predicate.len(), &mut admission)?;
+    let mut work = Vec::new();
+    push(
+        &mut work,
+        Work::Predicate(predicate.to_vec()),
+        &mut admission,
+    )?;
     let mut output = Vec::new();
     while let Some(task) = work.pop() {
         let nodes = match task {
             Work::Emit(instruction) => {
-                output.push(instruction);
+                push(&mut output, instruction, &mut admission)?;
                 continue;
             }
             Work::Predicate(nodes) => nodes,
         };
-        let first = *nodes.first()?;
+        let first = *present!(nodes.first());
         if nodes.len() == 1 && first.kind() == "boolean_literal" {
-            output.push(match crate::declarations::rust_node_text(first, source) {
-                "true" => RustCfgInstruction::All(0),
-                "false" => RustCfgInstruction::Any(0),
-                _ => unreachable!("boolean literal has a boolean value"),
-            });
+            push(
+                &mut output,
+                match crate::declarations::rust_node_text(first, source) {
+                    "true" => RustCfgInstruction::All(0),
+                    "false" => RustCfgInstruction::Any(0),
+                    _ => unreachable!("boolean literal has a boolean value"),
+                },
+                &mut admission,
+            )?;
             continue;
         }
         if first.kind() != "identifier" {
-            return None;
+            return Ok(None);
         }
         let name = crate::declarations::rust_node_text(first, source);
         match nodes.as_slice() {
-            [_] => output.push(RustCfgInstruction::Atom(name.to_string())),
+            [_] => {
+                reserve::<u8>(name.len(), &mut admission)?;
+                push(
+                    &mut output,
+                    RustCfgInstruction::Atom(name.to_string()),
+                    &mut admission,
+                )?;
+            }
             [_, equals, literal] if equals.kind() == "=" => {
-                let value = crate::cargo_routes::rust_static_string_literal(*literal, source)?;
+                reserve::<u8>(literal.end_byte() - literal.start_byte(), &mut admission)?;
+                let value = present!(crate::cargo_routes::rust_static_string_literal(
+                    *literal, source
+                ));
                 if name == "feature" {
-                    output.push(RustCfgInstruction::Atom(format!("feature = {value:?}")));
+                    use std::fmt::Write;
+                    struct Counter(usize);
+                    impl std::fmt::Write for Counter {
+                        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                            self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
+                            Ok(())
+                        }
+                    }
+                    let mut counter = Counter(0);
+                    write!(&mut counter, "feature = {value:?}").expect("source-sized formatting");
+                    reserve::<u8>(counter.0, &mut admission)?;
+                    let mut formatted = String::with_capacity(counter.0);
+                    write!(&mut formatted, "feature = {value:?}").expect("string formatting");
+                    push(
+                        &mut output,
+                        RustCfgInstruction::Atom(formatted),
+                        &mut admission,
+                    )?;
                 } else {
-                    output.push(RustCfgInstruction::KeyValue {
-                        key: name.to_string(),
-                        value,
-                    });
+                    reserve::<u8>(name.len(), &mut admission)?;
+                    push(
+                        &mut output,
+                        RustCfgInstruction::KeyValue {
+                            key: name.to_string(),
+                            value,
+                        },
+                        &mut admission,
+                    )?;
                 }
             }
             [_, nested] if nested.kind() == "token_tree" => {
-                let nested = arguments_of(*nested)?;
+                let groups = if let Some(owner) = &mut admission {
+                    crate::resolution::rust_attribute_argument_groups_with_admission(
+                        *nested,
+                        Some(&mut **owner),
+                    )?
+                } else {
+                    crate::resolution::rust_attribute_argument_groups_with_admission(*nested, None)?
+                };
+                let nested = present!(groups);
+                if nested.iter().any(Vec::is_empty) {
+                    return Ok(None);
+                }
                 let instruction = match name {
                     "all" => RustCfgInstruction::All(nested.len()),
                     "any" => RustCfgInstruction::Any(nested.len()),
                     "not" if nested.len() == 1 => RustCfgInstruction::Not,
-                    _ => return None,
+                    _ => return Ok(None),
                 };
-                work.push(Work::Emit(instruction));
-                work.extend(nested.into_iter().rev().map(Work::Predicate));
+                push(&mut work, Work::Emit(instruction), &mut admission)?;
+                for group in nested.into_iter().rev() {
+                    push(&mut work, Work::Predicate(group), &mut admission)?;
+                }
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
-    Some(match output.as_slice() {
-        [RustCfgInstruction::Atom(atom)] => RustCfgCondition::Atom(atom.clone()),
+    Ok(Some(match output.as_slice() {
+        [RustCfgInstruction::Atom(atom)] => {
+            reserve::<u8>(atom.len(), &mut admission)?;
+            RustCfgCondition::Atom(atom.clone())
+        }
         [RustCfgInstruction::Atom(atom), RustCfgInstruction::Not] => {
+            reserve::<u8>(atom.len(), &mut admission)?;
             RustCfgCondition::NotAtom(atom.clone())
         }
-        _ => RustCfgCondition::Expression(output.into_boxed_slice()),
-    })
+        _ => {
+            reserve::<RustCfgInstruction>(output.len(), &mut admission)?;
+            RustCfgCondition::Expression(output.into_boxed_slice())
+        }
+    }))
+}
+
+#[cfg(test)]
+#[test]
+fn cfg_predicate_admission_refuses_without_partial_output() {
+    use brokk_bifrost_core::analyzer::structural::admission::{
+        AdmissionFrame, StructuralAdmission,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Owner {
+        live: usize,
+        peak: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Owner {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            self.peak = self.peak.max(self.live);
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    let source = "#[cfg_attr(all(unix, any(feature = \"cli\", not(windows))), inline)] fn f() {}";
+    let tree = crate::test_helpers::parse_rust(source);
+    let mut attr = None;
+    brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(tree.root_node(), true, |node| {
+        if node.kind() == "attribute_item" {
+            attr = Some(node);
+        }
+        brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+    });
+    let args = attr
+        .unwrap()
+        .named_child(0)
+        .unwrap()
+        .child_by_field_name("arguments")
+        .unwrap();
+    let groups = crate::resolution::rust_attribute_argument_groups(args).unwrap();
+    let expected = rust_cfg_predicate_condition(&groups[0], source).unwrap();
+    let mut owner = Owner {
+        live: 0,
+        peak: 0,
+        limit: usize::MAX,
+    };
+    {
+        let mut frame = AdmissionFrame::new(&mut owner);
+        let actual =
+            rust_cfg_predicate_condition_with_admission(&groups[0], source, Some(&mut frame))
+                .unwrap()
+                .unwrap();
+        assert_eq!(actual, expected);
+    }
+    let peak = owner.peak;
+    assert_eq!(owner.live, 0);
+    for limit in 0..peak {
+        let mut owner = Owner {
+            live: 0,
+            peak: 0,
+            limit,
+        };
+        {
+            let mut frame = AdmissionFrame::new(&mut owner);
+            assert!(
+                rust_cfg_predicate_condition_with_admission(&groups[0], source, Some(&mut frame))
+                    .is_err(),
+                "limit {limit}"
+            );
+        }
+        assert_eq!(owner.live, 0);
+    }
 }
 
 /// Effective activation is source-owned and includes every enclosing item and
@@ -269,18 +637,60 @@ static RUST_TREE_PARSE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static RUST_TREE_PARSED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static RUST_SCOPE_INDEX_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
+type GlobCertifiedRoots = HashMap<(usize, usize), Vec<String>>;
+
 /// Parse and lexical indexes retained by one Rust analyzer's budget.
 pub struct RustLexicalCaches {
+    owner_id: Option<u64>,
     trees: WalkCache<SourceKey, SourceCached<Option<Tree>>>,
     scope_indexes: WalkCache<SourceKey, SourceCached<RustLexicalScopeIndex>>,
     use_statements: WalkCache<(SourceKey, usize), SourceCached<RustUseInventory>>,
+    glob_certified_roots: WalkCache<(SourceKey, usize), SourceCached<GlobCertifiedRoots>>,
     /// Whole-file `use` scans this cache performed (a cache miss), for tests and
     /// telemetry that check several lookups share one scan.
     use_scans: AtomicUsize,
+    import_projections:
+        WalkCache<(SourceKey, ImportProjectionContext), SourceCached<RustImportProjection>>,
+    import_scans: AtomicUsize,
     scope_builds: AtomicUsize,
 }
 
+fn lexical_cache_owners() -> &'static Mutex<HashMap<u64, Weak<RustLexicalCaches>>> {
+    static OWNERS: OnceLock<Mutex<HashMap<u64, Weak<RustLexicalCaches>>>> = OnceLock::new();
+    OWNERS.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
+impl Drop for RustLexicalCaches {
+    fn drop(&mut self) {
+        self.trees.invalidate_all();
+        self.scope_indexes.invalidate_all();
+        self.use_statements.invalidate_all();
+        self.import_projections.invalidate_all();
+        if let Some(owner_id) = self.owner_id {
+            let mut owners = lexical_cache_owners().lock().unwrap();
+            if owners.get(&owner_id).is_some_and(|entry| {
+                entry.strong_count() == 0 && std::ptr::eq(entry.as_ptr(), self)
+            }) {
+                owners.remove(&owner_id);
+            }
+        }
+    }
+}
+
 impl RustLexicalCaches {
+    pub fn shared_for_budget(budget: &RetentionBudget) -> Arc<Self> {
+        let owner_id = budget.owner_id();
+        let mut owners = lexical_cache_owners().lock().unwrap();
+        if let Some(existing) = owners.get(&owner_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let mut cache = Self::new(budget);
+        cache.owner_id = Some(owner_id);
+        let cache = Arc::new(cache);
+        owners.insert(owner_id, Arc::downgrade(&cache));
+        cache
+    }
+
     /// Successful scope-index builds owned by this cache.
     pub fn scope_index_builds(&self) -> usize {
         self.scope_builds.load(Ordering::Relaxed)
@@ -291,8 +701,14 @@ impl RustLexicalCaches {
         self.use_scans.load(Ordering::Relaxed)
     }
 
+    /// Whole-tree canonical import projections performed by this cache.
+    pub fn import_projection_scans(&self) -> usize {
+        self.import_scans.load(Ordering::Relaxed)
+    }
+
     pub fn new(budget: &RetentionBudget) -> Self {
         Self {
+            owner_id: None,
             trees: WalkCache::new(budget, "rust.lexical.trees", weigh_tree),
             scope_indexes: WalkCache::new(budget, "rust.lexical.scope_indexes", weigh_scope_index),
             use_statements: WalkCache::new(
@@ -300,7 +716,18 @@ impl RustLexicalCaches {
                 "rust.lexical.use_statements",
                 weigh_use_statements,
             ),
+            glob_certified_roots: WalkCache::new(
+                budget,
+                "rust.lexical.glob_certified_roots",
+                weigh_glob_certified_roots,
+            ),
             use_scans: AtomicUsize::new(0),
+            import_projections: WalkCache::new(
+                budget,
+                "rust.lexical.import_projections",
+                weigh_import_projections,
+            ),
+            import_scans: AtomicUsize::new(0),
             scope_builds: AtomicUsize::new(0),
         }
     }
@@ -368,7 +795,9 @@ fn keep_for<T: Send + Sync + 'static>(
 
 /// An estimate of one tree-sitter node's heap allocation. The library allocates
 /// a tree's internal nodes separately, so a tree retains several times its
-/// source; the cache charges the source plus this per node.
+/// source; the cache charges the source plus this per node, with a
+/// conservative floor for hidden tree-sitter nodes that are not visible to
+/// descendant_count.
 const TREE_SITTER_NODE_BYTES: usize = 80;
 
 fn to_weight(bytes: usize) -> u32 {
@@ -384,7 +813,13 @@ fn weigh_tree(_: &SourceKey, cached: &SourceCached<Option<Tree>>) -> u32 {
     to_weight(
         std::mem::size_of_val(cached)
             + allocation_size(2 * std::mem::size_of::<usize>() + cached.source.len())
-                .saturating_add(nodes.saturating_mul(TREE_SITTER_NODE_BYTES)),
+                .saturating_add(if cached.value.is_some() {
+                    nodes
+                        .saturating_mul(TREE_SITTER_NODE_BYTES)
+                        .max(cached.source.len().saturating_mul(48))
+                } else {
+                    0
+                }),
     )
 }
 
@@ -427,30 +862,18 @@ fn weigh_use_statements(_: &(SourceKey, usize), cached: &SourceCached<RustUseInv
                 + statement
                     .imports
                     .iter()
-                    .map(|import| {
-                        crate::cache::string_bytes(&import.raw_snippet)
-                            + import
-                                .identifier
-                                .as_ref()
-                                .map_or(0, crate::cache::string_bytes)
-                            + import.alias.as_ref().map_or(0, crate::cache::string_bytes)
-                            + import.path.as_ref().map_or(0, |path| {
-                                crate::cache::vec_buffer_bytes(&path.segments)
-                                    + path
-                                        .segments
-                                        .iter()
-                                        .map(crate::cache::string_bytes)
-                                        .sum::<usize>()
-                                    + crate::cache::vec_buffer_bytes(&path.lexical_prefixes)
-                                    + path
-                                        .lexical_prefixes
-                                        .iter()
-                                        .map(crate::cache::string_bytes)
-                                        .sum::<usize>()
-                                    + crate::cache::vec_buffer_bytes(&path.lexical_scopes)
-                            })
-                    })
+                    .map(import_info_allocated_bytes)
                     .sum::<usize>()
+        })
+        .sum::<usize>();
+    let names = brokk_bifrost_core::hash::allocated_table_slot_bytes::<(String, Vec<usize>)>(
+        cached.value.by_name.capacity(),
+    ) + cached
+        .value
+        .by_name
+        .iter()
+        .map(|(name, statements)| {
+            crate::cache::string_bytes(name) + crate::cache::vec_buffer_bytes(statements)
         })
         .sum::<usize>();
     // The Arc source buffer includes its two reference counters.
@@ -458,8 +881,130 @@ fn weigh_use_statements(_: &(SourceKey, usize), cached: &SourceCached<RustUseInv
         std::mem::size_of_val(cached)
             + allocation_size(2 * std::mem::size_of::<usize>() + cached.source.len())
                 .saturating_add(crate::cache::vec_buffer_bytes(&cached.value.statements))
+                .saturating_add(names)
                 .saturating_add(imports),
     )
+}
+
+fn weigh_glob_certified_roots(
+    _: &(SourceKey, usize),
+    cached: &SourceCached<GlobCertifiedRoots>,
+) -> u32 {
+    let entries =
+        brokk_bifrost_core::hash::allocated_table_slot_bytes::<((usize, usize), Vec<String>)>(
+            cached.value.capacity(),
+        ) + cached
+            .value
+            .values()
+            .map(|roots| {
+                crate::cache::vec_buffer_bytes(roots)
+                    + roots.iter().map(crate::cache::string_bytes).sum::<usize>()
+            })
+            .sum::<usize>();
+    // The Arc source buffer includes its two reference counters.
+    to_weight(
+        std::mem::size_of_val(cached)
+            + allocation_size(2 * std::mem::size_of::<usize>() + cached.source.len())
+                .saturating_add(entries),
+    )
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ImportProjectionContext {
+    root_shape: (usize, usize, u16),
+    included_ranges: Vec<tree_sitter::Range>,
+}
+impl ImportProjectionContext {
+    fn of(tree: &Tree) -> Self {
+        let root = tree.root_node();
+        Self {
+            root_shape: (root.start_byte(), root.end_byte(), root.kind_id()),
+            included_ranges: tree.included_ranges(),
+        }
+    }
+}
+impl RetainedBytes for ImportProjectionContext {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + crate::cache::vec_buffer_bytes(&self.included_ranges)
+    }
+}
+
+/// Canonical projected imports and their parser-root shape.
+pub struct RustImportProjection {
+    root_shape: (usize, usize, u16),
+    imports: Vec<crate::imports::RustProjectedImport>,
+}
+impl std::ops::Deref for RustImportProjection {
+    type Target = [crate::imports::RustProjectedImport];
+    fn deref(&self) -> &Self::Target {
+        &self.imports
+    }
+}
+
+fn weigh_import_projections(
+    _: &(SourceKey, ImportProjectionContext),
+    cached: &SourceCached<RustImportProjection>,
+) -> u32 {
+    let owned = cached
+        .value
+        .imports
+        .iter()
+        .map(crate::imports::rust_projected_import_allocated_bytes)
+        .sum::<usize>();
+    to_weight(
+        std::mem::size_of_val(cached)
+            + allocation_size(2 * std::mem::size_of::<usize>() + cached.source.len())
+            + crate::cache::vec_buffer_bytes(&cached.value.imports)
+            + owned,
+    )
+}
+
+/// Canonical imports for this source and parse root. Complete empty inventories
+/// are cached too; cancellation never installs a partial projection.
+pub fn rust_import_projection_with(
+    caches: &RustLexicalCaches,
+    tree: &Tree,
+    source: &str,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<
+    Arc<Accounted<SourceCached<RustImportProjection>>>,
+    crate::graph_support::RustCargoRouteError,
+> {
+    if !keep_going() {
+        return Err(crate::graph_support::RustCargoRouteError::Cancelled);
+    }
+    brokk_bifrost_core::profile_count!(
+        "rust.macro_identity.import_projection_source_bytes",
+        source.len() as u64
+    );
+    let root = tree.root_node();
+    debug_assert!(root.end_byte() <= source.len());
+    let context = ImportProjectionContext::of(tree);
+    let root_shape = context.root_shape;
+    let key = (SourceKey::of(source), context);
+    if let Some(cached) = caches
+        .import_projections
+        .get(&key)
+        .filter(|cached| &*cached.source == source)
+    {
+        debug_assert_eq!(cached.value.root_shape, root_shape);
+        return Ok(cached);
+    }
+    caches.import_scans.fetch_add(1, Ordering::Relaxed);
+    let imports = crate::imports::rust_import_projection_while(root, source, "", keep_going)?;
+    if !keep_going() {
+        return Err(crate::graph_support::RustCargoRouteError::Cancelled);
+    }
+    Ok(caches.import_projections.keep(
+        key,
+        SourceCached {
+            source: Arc::from(source),
+            value: RustImportProjection {
+                root_shape,
+                imports,
+            },
+        },
+    ))
 }
 
 pub fn parse_rust_tree_with(caches: &RustLexicalCaches, source: &str) -> Option<Tree> {
@@ -805,14 +1350,24 @@ fn insert_rust_import_binding_fields(
 /// parsed imports, in source-traversal order.
 struct RustUseStatement {
     attributed: bool,
+    /// The declaration node's byte range, to find it again when a caller asks
+    /// for its effective cfg condition.
+    declaration_range: (usize, usize),
     imports: Vec<ImportInfo>,
     mod_range: Option<(usize, usize)>,
     scope_range: Option<(usize, usize)>,
+    /// The nearest enclosing block, module body or file: the scope that holds
+    /// the declaration's names (`scope_range` also counts functions and impls).
+    binding_scope: (usize, usize),
 }
 
 struct RustUseInventory {
     statements: Vec<RustUseStatement>,
     has_namespace_globs: bool,
+    /// The statements that bind each name, keyed by the name without a raw
+    /// identifier prefix (`r#cbc` and `cbc` are one name), so a query for one
+    /// name does not scan the file's every statement.
+    by_name: HashMap<String, Vec<usize>>,
 }
 
 impl std::ops::Deref for RustUseInventory {
@@ -916,6 +1471,14 @@ pub(crate) fn lexical_scope_kind(kind: &str) -> bool {
 
 #[derive(Clone, Copy)]
 struct ItemVisibility {
+    /// Whether the item binds its name in the type namespace (a module,
+    /// struct, enum, union, trait or type alias). Functions, consts and statics
+    /// bind only the value namespace.
+    binds_type_namespace: bool,
+    /// Whether the item binds its name in the value namespace (a function,
+    /// const, static, or tuple or unit struct). Modules, enums, unions,
+    /// traits, type aliases and braced structs bind only the type namespace.
+    binds_value_namespace: bool,
     declaration_start: usize,
     start: usize,
     end: usize,
@@ -1045,15 +1608,148 @@ impl RustLexicalScopeIndex {
         Ok(index)
     }
 
-    /// A cached scope hazard, queried in O(log(scopes) + enclosing depth).
-    /// Only the current module's enclosing blocks and module body contribute.
-    pub fn root_binding_may_be_supplied_by_glob_or_macro_at(&self, byte: usize) -> bool {
-        self.arena
-            .root_binding_may_be_supplied_by_glob_or_macro_at(byte)
+    /// The bindings of `name` that a path root at `byte` can see, one entry per
+    /// lexical scope, innermost first, ending with the enclosing module's own
+    /// scope (child modules do not inherit their parent's bindings). A root reads
+    /// only the type namespace, so only type items count. Per scope:
+    /// - the type-namespace items binding the name;
+    /// - the named imports and extern crates binding it (raw identifiers
+    ///   compared as names), each with its effective cfg;
+    /// - whether the scope holds a glob import or a macro invocation that could
+    ///   supply the name, and whether it is the body of an item whose attribute
+    ///   can rewrite it.
+    pub fn root_binding_chain_at(
+        &self,
+        caches: &RustLexicalCaches,
+        root: Node<'_>,
+        source: &str,
+        name: &str,
+        byte: usize,
+    ) -> Vec<RootScopeBindings> {
+        use std::collections::BTreeMap;
+        let mut scopes: BTreeMap<(usize, usize), RootScopeBindings> = BTreeMap::new();
+        for (range, hazards) in self.arena.scope_hazards_at(byte) {
+            scope_entry(&mut scopes, range).hazards = hazards;
+        }
+        let module = self.module_at(byte);
+        // Items are indexed under their written spelling, so `mod r#cbc` and
+        // `mod cbc` are two keys of one name.
+        let plain = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(name);
+        let raw = format!("r#{plain}");
+        for item in [plain, raw.as_str()]
+            .into_iter()
+            .filter_map(|spelling| self.items.get(spelling))
+            .flatten()
+        {
+            if item.binds_type_namespace
+                && item.module == module
+                && item.start <= byte
+                && byte < item.end
+            {
+                // Found again from its start, so that only an item of this name
+                // pays for its ancestors' attributes.
+                let mut declaration =
+                    root.descendant_for_byte_range(item.declaration_start, item.declaration_start);
+                while let Some(node) = declaration {
+                    if node.start_byte() == item.declaration_start && is_type_namespace_item(node) {
+                        break;
+                    }
+                    declaration = node.parent();
+                }
+                let declaration = declaration.expect("an indexed item is a node of its own tree");
+                scope_entry(&mut scopes, (item.start, item.end))
+                    .items
+                    .push(RootBindingItem {
+                        cfg_condition: rust_declaration_cfg_condition(declaration, source),
+                    });
+            }
+        }
+        let reference_mod_range = enclosing_mod_item_range_at(root, byte);
+        let inventory = rust_use_statements_with(caches, root, source);
+        let candidates = inventory
+            .by_name
+            .get(brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(name))
+            .map_or(&[][..], Vec::as_slice);
+        for statement in candidates.iter().map(|index| &inventory.statements[*index]) {
+            if !use_statement_visible_at(
+                byte,
+                reference_mod_range,
+                statement.mod_range,
+                statement.scope_range,
+            ) {
+                continue;
+            }
+            let mut matching = statement
+                .imports
+                .iter()
+                .filter(|import| {
+                    !import.is_wildcard
+                        && import.local_name().is_some_and(|local| {
+                            crate::imports::rust_binding_name_matches(local, name)
+                        })
+                })
+                .peekable();
+            if matching.peek().is_none() {
+                continue;
+            }
+            // Found again from its range, so that only a declaration that binds
+            // `name` pays for its ancestors' attributes.
+            let declaration = rust_use_declaration_at(root, statement.declaration_range)
+                .expect("an indexed use statement is a node of its own tree");
+            // A `cfg_attr` may rewrite the declaration's cfg, which the cfg model
+            // does not expand.
+            let cfg_condition = rust_declaration_cfg_condition(declaration, source);
+            let declaration_rewritten = crate::syntax::outer_attributes(declaration)
+                .any(|attribute| expanding_attribute(attribute, source));
+            scope_entry(&mut scopes, statement.binding_scope)
+                .imports
+                .extend(matching.map(|import| RootBindingImport {
+                    import: import.clone(),
+                    cfg_condition: cfg_condition.clone(),
+                    rewritten: declaration_rewritten,
+                }));
+        }
+        // An attribute that can expand rewrites its item's body, so nothing in
+        // that body can be trusted. Inert built-ins and decided cfgs do not.
+        let mut ancestor = root.descendant_for_byte_range(byte, byte);
+        while let Some(node) = ancestor {
+            if let Some(body) = node.child_by_field_name("body")
+                && crate::syntax::outer_attributes(node)
+                    .any(|attribute| expanding_attribute(attribute, source))
+            {
+                scope_entry(&mut scopes, (body.start_byte(), body.end_byte())).rewritten = true;
+            }
+            // Binding lookup stops at the module boundary, but an attribute macro
+            // on any enclosing item, an outer inline module included, receives
+            // this whole body as input.
+            ancestor = node.parent();
+        }
+        let mut chain: Vec<_> = scopes.into_values().collect();
+        chain.sort_by_key(|scope| {
+            (
+                scope.scope.1 - scope.scope.0,
+                std::cmp::Reverse(scope.scope.0),
+            )
+        });
+        chain
+    }
+
+    fn module_at(&self, byte: usize) -> Option<(usize, usize)> {
+        self.modules
+            .iter()
+            .copied()
+            .filter(|(start, end)| *start <= byte && byte < *end)
+            .min_by_key(|(start, end)| end - start)
     }
 
     pub fn item_bound_at(&self, name: &str, byte: usize) -> bool {
         self.item_visible_at(name, byte, |_| true)
+    }
+
+    /// Whether an item binding `name` in the value namespace is visible at
+    /// `byte`; a type-only item (`type Some = u8;`) does not shadow a value.
+    pub fn value_item_bound_at(&self, name: &str, byte: usize) -> bool {
+        self.item_visible_at(name, byte, |item| item.binds_value_namespace)
     }
 
     /// A conservative shadow check including items in every enclosing scope.
@@ -1084,12 +1780,7 @@ impl RustLexicalScopeIndex {
         byte: usize,
         predicate: impl Fn(&ItemVisibility) -> bool,
     ) -> bool {
-        let module = self
-            .modules
-            .iter()
-            .copied()
-            .filter(|(start, end)| *start <= byte && byte < *end)
-            .min_by_key(|(start, end)| end - start);
+        let module = self.module_at(byte);
         self.items.get(name).is_some_and(|items| {
             items.iter().any(|item| {
                 predicate(item) && item.module == module && item.start <= byte && byte < item.end
@@ -1116,6 +1807,19 @@ impl RustLexicalScopeIndex {
             .entry(name.to_string())
             .or_default()
             .push(ItemVisibility {
+                binds_type_namespace: !matches!(
+                    item.kind(),
+                    "function_item" | "function_signature_item" | "static_item" | "const_item"
+                ),
+                binds_value_namespace: match item.kind() {
+                    "struct_item" => item
+                        .child_by_field_name("body")
+                        .is_none_or(|body| body.kind() != "field_declaration_list"),
+                    kind => !matches!(
+                        kind,
+                        "mod_item" | "enum_item" | "union_item" | "trait_item" | "type_item"
+                    ),
+                },
                 declaration_start: item.start_byte(),
                 start,
                 end,
@@ -1190,6 +1894,49 @@ fn is_type_namespace_item(node: Node<'_>) -> bool {
     )
 }
 
+/// Whether a caller's guard admits this item. Only a bare-builtin-derive item
+/// is admissible: `ScopeArena::add` emits a guarded position for those alone,
+/// so the walk oracle must not accept an opaque item merely because a guard
+/// named its node id.
+fn guarded_item_attributes_known_bounded<F, E>(
+    item: Node<'_>,
+    source: &str,
+    no_items: &HashSet<usize>,
+    charge: &mut F,
+) -> Result<bool, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    if !no_items.contains(&item.id()) {
+        return Ok(false);
+    }
+    Ok(matches!(
+        crate::item_free::classify_item_expansion_attributes_bounded(item, source, charge)?,
+        crate::item_free::ItemExpansionAttrClass::BuiltinDeriveCandidate { .. }
+    ))
+}
+
+/// Built-in attribute names whose ordinary expansion does not add items.
+pub(crate) fn rust_inert_type_scope_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "cfg"
+            | "inline"
+            | "doc"
+            | "allow"
+            | "warn"
+            | "deny"
+            | "forbid"
+            | "expect"
+            | "must_use"
+            | "cold"
+            | "track_caller"
+            | "deprecated"
+            | "repr"
+            | "non_exhaustive"
+    )
+}
+
 // Unknown attribute macros may introduce other names in their owning scope.
 fn type_scope_attributes_known_bounded<F, E>(
     node: Node<'_>,
@@ -1208,8 +1955,7 @@ where
             return Ok(false);
         };
         match crate::declarations::rust_node_text(path, source) {
-            "cfg" | "inline" | "doc" | "allow" | "warn" | "deny" | "forbid" | "expect"
-            | "must_use" | "cold" | "track_caller" | "deprecated" | "repr" | "non_exhaustive" => {}
+            name if rust_inert_type_scope_attribute(name) => {}
             "test" => {
                 if !rust_test_attribute_unshadowed_bounded(
                     node.parent().unwrap_or(node),
@@ -1302,7 +2048,40 @@ where
     Ok(true)
 }
 
-pub(crate) fn rust_item_macro_invocation(item: Node<'_>) -> bool {
+/// Whether a block child is a statement-position macro invocation: `m!();`,
+/// `m![];`, or a braced `m!{}` (which needs no semicolon and may be the block's
+/// last child). A tail expression `m!()` or `m![]` without `;`, `let x = m!();`
+/// and every other expression position produce a value, not a statement, and
+/// cannot introduce items.
+pub fn rust_block_statement_macro(node: Node<'_>) -> bool {
+    // An attributed statement (`#[cfg(feature = "x")] m! {}`) is the same
+    // statement under an attribute wrapper. Block membership belongs to the
+    // block child; the macro shape belongs to the wrapped payload.
+    let in_block = node.parent().is_some_and(|parent| parent.kind() == "block");
+    let payload = crate::syntax::unwrap_attributes(node);
+    match payload.kind() {
+        // `#[attr] m!();` puts the attribute on the statement's expression.
+        // At module level, `m!();` is an item macro, not a block statement.
+        "expression_statement" if in_block => payload.named_child(0).is_some_and(|child| {
+            crate::syntax::unwrap_attributes(child).kind() == "macro_invocation"
+        }),
+        // A braced invocation is a statement (or the trailing expression) only as
+        // a direct child of a block; `let x = m!{};` and `f(m!{})` are
+        // expressions and cannot declare items.
+        "macro_invocation" if in_block => {
+            let mut cursor = payload.walk();
+            payload
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "token_tree")
+                .and_then(|tree| tree.child(0))
+                .is_some_and(|open| open.kind() == "{")
+        }
+        _ => false,
+    }
+}
+
+#[doc(hidden)]
+pub fn rust_item_macro_invocation(item: Node<'_>) -> bool {
     item.kind() == "macro_invocation"
         || (item.kind() == "expression_statement"
             && item
@@ -1604,10 +2383,11 @@ where
                 .named_child(0)
                 .and_then(|attribute| attribute.named_child(0));
             if !path.is_some_and(|path| {
-                matches!(
-                    crate::declarations::rust_node_text(path, source),
-                    "allow" | "warn" | "deny" | "forbid" | "doc"
-                )
+                path.kind() == "identifier"
+                    && crate::item_free::rust_builtin_attribute_effects(
+                        crate::declarations::rust_node_text(path, source),
+                    )
+                    .is_some_and(|effects| !effects.rewrites_tokens && !effects.affects_resolution)
             }) {
                 return Ok(false);
             }
@@ -1651,7 +2431,15 @@ where
         charge,
         select,
         no_items,
-        &mut |item, charge| type_scope_attributes_known_bounded(item, source, charge),
+        &mut |item, charge| {
+            // A guarded bare-builtin-derive item is accepted only because the
+            // caller named it and its attributes are proven builtin; without
+            // both it stays opaque.
+            if guarded_item_attributes_known_bounded(item, source, no_items, charge)? {
+                return Ok(true);
+            }
+            type_scope_attributes_known_bounded(item, source, charge)
+        },
         &mut |parameter, charge| {
             type_site_attributes_unconditional_bounded(parameter, source, charge)
         },
@@ -1668,9 +2456,14 @@ where
                     .collect()
             })
         },
+        &mut |_| {},
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "syntax hooks and import ownership follow the shared scope walk"
+)]
 fn visit_rust_lexical_scope_with_attributes<'tree, F, E, T>(
     scope: Node<'tree>,
     charge: &mut F,
@@ -1682,6 +2475,7 @@ fn visit_rust_lexical_scope_with_attributes<'tree, F, E, T>(
     attributes_known: &mut impl FnMut(Node<'tree>, &mut F) -> Result<bool, E>,
     site_attributes_known: &mut impl FnMut(Node<'tree>, &mut F) -> Result<bool, E>,
     imports: &mut impl FnMut(Node<'tree>, &mut F) -> Result<Vec<crate::imports::RustUseBinding>, E>,
+    release_imports: &mut impl FnMut(Vec<crate::imports::RustUseBinding>),
 ) -> Result<std::ops::ControlFlow<RustLexicalSelection<T>>, E>
 where
     F: FnMut(usize) -> Result<(), E>,
@@ -1729,15 +2523,18 @@ where
             return Ok(ControlFlow::Break(RustLexicalSelection::Unknown));
         }
         if item.kind() == "use_declaration" {
-            for leaf in imports(item, charge)? {
+            let leaves = imports(item, charge)?;
+            for leaf in &leaves {
                 charge(1)?;
                 charge(leaf.path().len())?;
                 if let ControlFlow::Break(value) =
-                    select(RustLexicalSelectionEvent::Import(item, &leaf), charge)?
+                    select(RustLexicalSelectionEvent::Import(item, leaf), charge)?
                 {
+                    release_imports(leaves);
                     return Ok(ControlFlow::Break(RustLexicalSelection::Selected(value)));
                 }
             }
+            release_imports(leaves);
         }
     }
     charge(0)?;
@@ -1748,12 +2545,160 @@ where
 }
 
 /// Parent module imports and items are not inherited implicitly.
-fn rust_lexical_scope_is_module_boundary(scope: Node<'_>) -> bool {
+pub(crate) fn rust_lexical_scope_is_module_boundary(scope: Node<'_>) -> bool {
     scope.kind() == "source_file"
         || (scope.kind() == "declaration_list"
             && scope
                 .parent()
                 .is_some_and(|parent| parent.kind() == "mod_item"))
+}
+
+/// Conservatively prove whether a glob import's path head could bind to a
+/// block-local item or import rather than a module-level item (#15679).
+///
+/// The store's local-glob absence oracle resolves module-level targets. When a
+/// `use head::*;` appears inside a non-module scope and `head` is not anchored
+/// (`::`, `crate`, `super`, `self`), an enclosing block (even across nested
+/// `fn`/`impl`/`struct`/`trait` boundaries, strictly up to and excluding the
+/// enclosing module boundary) may declare or import a local `head` that shadows
+/// the module-level target.
+///
+/// Conservative refusals:
+/// - Edition 2015 crate-relative `use E::*;` inside a block with a local `E` is
+///   refused (caller falls back to `OpenGlobInventory` / `Unknown`).
+/// - Two unanchored globs in the same enclosing block refuse each other.
+pub(crate) fn rust_glob_head_may_be_block_local_bounded<'tree, F, E>(
+    use_declaration: Node<'tree>,
+    path: &[String],
+    leading_absolute: bool,
+    no_items: &HashSet<usize>,
+    source: &str,
+    charge: &mut F,
+) -> Result<bool, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    charge(1)?;
+    if leading_absolute {
+        return Ok(false);
+    }
+    let Some(head) = path.first().map(String::as_str) else {
+        return Ok(false);
+    };
+    if head == "crate" {
+        return Ok(false);
+    }
+    let anchored_relative = matches!(head, "super" | "self");
+    let mut current = use_declaration.parent();
+    while let Some(scope) = current {
+        charge(1)?;
+        if rust_lexical_scope_is_module_boundary(scope) {
+            if scope.kind() == "declaration_list" {
+                // A `mod` declared inside a function/block body is not part of
+                // the crate module tree; `self::`, `super::`, and relative
+                // paths inside it resolve against the block-local module rather
+                // than the enclosing crate module.
+                let mut ancestor = scope.parent();
+                while let Some(node) = ancestor {
+                    charge(1)?;
+                    if node.kind() == "block" {
+                        return Ok(true);
+                    }
+                    ancestor = node.parent();
+                }
+            }
+            break;
+        }
+        if anchored_relative {
+            current = scope.parent();
+            continue;
+        }
+        if matches!(scope.kind(), "block" | "declaration_list") {
+            if scope.has_error() || scope.is_missing() {
+                return Ok(true);
+            }
+            let mut cursor = scope.walk();
+            for raw in scope.named_children(&mut cursor) {
+                charge(1)?;
+                let item = unwrap_attributes(raw);
+                if item.id() == use_declaration.id() || raw.id() == use_declaration.id() {
+                    // Skip the queried glob leaf itself so a single block-level
+                    // glob does not refuse itself, while still refusing sibling
+                    // bindings/globs in the same grouped `use` declaration.
+                    let mut skipped_self = false;
+                    for leaf in crate::imports::rust_use_bindings_bounded(
+                        use_declaration,
+                        source,
+                        &mut *charge,
+                    )? {
+                        charge(1)?;
+                        match leaf.binding_name() {
+                            RustImportBindingName::Glob => {
+                                if !skipped_self
+                                    && leaf.path() == path
+                                    && leaf.leading_absolute() == leading_absolute
+                                {
+                                    skipped_self = true;
+                                } else {
+                                    return Ok(true);
+                                }
+                            }
+                            RustImportBindingName::Named(binding)
+                                if crate::imports::rust_binding_name_matches(&binding, head) =>
+                            {
+                                return Ok(true);
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                if raw.has_error()
+                    || raw.is_missing()
+                    || (rust_item_macro_invocation(item)
+                        && !no_items.contains(&item.id())
+                        && !item
+                            .named_child(0)
+                            .is_some_and(|child| no_items.contains(&child.id())))
+                    || (!guarded_item_attributes_known_bounded(item, source, no_items, charge)?
+                        && !type_scope_attributes_known_bounded(item, source, charge)?)
+                {
+                    return Ok(true);
+                }
+                if is_type_namespace_item(item)
+                    && item.child_by_field_name("name").is_some_and(|name| {
+                        crate::imports::rust_binding_name_matches(
+                            crate::declarations::rust_node_text(name, source),
+                            head,
+                        )
+                    })
+                {
+                    return Ok(true);
+                }
+                if item.kind() == "extern_crate_declaration" {
+                    return Ok(true);
+                }
+                if item.kind() == "use_declaration" {
+                    for leaf in
+                        crate::imports::rust_use_bindings_bounded(item, source, &mut *charge)?
+                    {
+                        charge(1)?;
+                        match leaf.binding_name() {
+                            RustImportBindingName::Glob => return Ok(true),
+                            RustImportBindingName::Named(binding)
+                                if crate::imports::rust_binding_name_matches(&binding, head) =>
+                            {
+                                return Ok(true);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        current = scope.parent();
+    }
+    Ok(false)
 }
 
 type RustInnerAttributeProof = (Result<(), RustTypeAuthorityUnknown>, usize);
@@ -1782,11 +2727,14 @@ pub type RustGlobAbsenceOracle<'a> = &'a mut (dyn FnMut(usize, &RustGlobTypeName
 /// tree, so the memo must not outlive or be shared beyond that tree.
 /// Prelude authority and legacy selection must use separate instances because
 /// their effective-inner-attribute proofs have different acceptance rules.
+type GlobHeadBlockLocalKey = (usize, Vec<String>, bool);
+
 #[derive(Debug, Default)]
 pub(crate) struct RustTypeHeadMemo {
     pub(crate) no_items_macros: std::cell::RefCell<HashSet<usize>>,
     inner_attributes_known: std::cell::RefCell<HashMap<usize, RustInnerAttributeProof>>,
     unselected_scopes: std::cell::RefCell<HashMap<(usize, String), (UnselectedScope, usize)>>,
+    glob_head_block_local: std::cell::RefCell<HashMap<GlobHeadBlockLocalKey, bool>>,
 }
 
 impl RustTypeHeadMemo {
@@ -1812,6 +2760,9 @@ impl RustTypeHeadMemo {
                 self.memo
                     .unselected_scopes
                     .replace(self.saved.unselected_scopes.take());
+                self.memo
+                    .glob_head_block_local
+                    .replace(self.saved.glob_head_block_local.take());
             }
         }
         let _restore = Restore {
@@ -1820,6 +2771,7 @@ impl RustTypeHeadMemo {
                 no_items_macros: std::cell::RefCell::new(self.no_items_macros.replace(no_items)),
                 inner_attributes_known: std::cell::RefCell::new(self.inner_attributes_known.take()),
                 unselected_scopes: std::cell::RefCell::new(self.unselected_scopes.take()),
+                glob_head_block_local: std::cell::RefCell::new(self.glob_head_block_local.take()),
             },
         };
         lower()
@@ -1878,7 +2830,7 @@ pub(crate) fn rust_type_head_selection_at_bounded<'tree, F, E>(
 where
     F: FnMut(usize) -> Result<(), E>,
 {
-    rust_type_head_with_attributes_bounded(
+    rust_type_head_selection_at_bounded_ref(
         root,
         source,
         site,
@@ -1886,6 +2838,31 @@ where
         memo,
         charge,
         &mut glob_absence,
+    )
+}
+
+/// The same selection with the glob oracle borrowed, so one selected oracle
+/// can serve several path lookups without reborrowing its mutable reference.
+pub(crate) fn rust_type_head_selection_at_bounded_ref<'tree, F, E>(
+    root: Node<'tree>,
+    source: &str,
+    site: Node<'tree>,
+    name: &str,
+    memo: &RustTypeHeadMemo,
+    charge: &mut F,
+    glob_absence: &mut Option<RustGlobAbsenceOracle<'_>>,
+) -> Result<RustTypeHeadSelection<'tree>, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    rust_type_head_with_attributes_bounded(
+        root,
+        source,
+        site,
+        name,
+        memo,
+        charge,
+        glob_absence,
         &mut |node, source, work| {
             let Ok(known) =
                 rust_scope_inner_attributes_known_bounded(node, source, &mut record_charges(work));
@@ -1955,7 +2932,10 @@ where
                     "no_implicit_prelude" | "no_core" => {
                         return Ok(Err(RustTypeAuthorityUnknown::PreludeDisabled));
                     }
-                    "no_std" | "allow" | "warn" | "deny" | "forbid" | "doc" => {}
+                    "no_std" => {}
+                    name if crate::item_free::rust_builtin_attribute_effects(name).is_some_and(
+                        |effects| !effects.rewrites_tokens && !effects.affects_resolution,
+                    ) => {}
                     _ => return Ok(Err(RustTypeAuthorityUnknown::PreludeConfiguration)),
                 }
             }
@@ -2155,8 +3135,8 @@ where
     use std::ops::ControlFlow;
     let no_items = &*memo.no_items_macros.borrow();
     let mut candidates = Vec::new();
-    // A same-scope explicit binding determines that this is not an unbound
-    // primitive. Globs are optional needs until all such bindings are known.
+    // A local type item can outrank a same-scope glob. Imports do not carry
+    // target namespace evidence in this walk, so they cannot do so.
     let mut globs = Vec::new();
     let selection = feed.scope(
         scope,
@@ -2217,12 +3197,9 @@ where
                             path: leaf.path().to_vec(),
                             name: name.to_owned(),
                         };
-                        if glob_absence.is_none() {
-                            return Ok(ControlFlow::Break(type_head_unknown(
-                                RustTypeAuthorityUnknown::OpenGlobInventory,
-                            )));
-                        }
                         globs.push((
+                            item,
+                            leaf.leading_absolute(),
                             brokk_bifrost_core::analyzer::tree_walk::root_node(item).id(),
                             key,
                         ));
@@ -2250,12 +3227,49 @@ where
                     }
                     _ => {}
                 },
+                RustLexicalSelectionEvent::ScopeEnd
+                    if !globs.is_empty()
+                        && candidates.iter().any(|candidate| {
+                            matches!(candidate.head, RustTypeHead::Import { .. })
+                        }) =>
+                {
+                    return Ok(ControlFlow::Break(type_head_unknown(
+                        RustTypeAuthorityUnknown::OpenGlobInventory,
+                    )));
+                }
                 RustLexicalSelectionEvent::ScopeEnd => match candidates.len() {
                     0 => {
-                        for (root, key) in &globs {
-                            if !glob_absence.as_deref_mut().expect("selected glob proof")(
-                                *root, key,
-                            ) {
+                        if !globs.is_empty() && glob_absence.is_none() {
+                            return Ok(ControlFlow::Break(type_head_unknown(
+                                RustTypeAuthorityUnknown::OpenGlobInventory,
+                            )));
+                        }
+                        for (item, leading_absolute, root, key) in &globs {
+                            let cache_key = (item.id(), key.path.clone(), *leading_absolute);
+                            let may_be_block_local = if let Some(&cached) =
+                                memo.glob_head_block_local.borrow().get(&cache_key)
+                            {
+                                charge(1)?;
+                                cached
+                            } else {
+                                let computed = feed.glob_head_may_be_block_local(
+                                    *item,
+                                    &key.path,
+                                    *leading_absolute,
+                                    no_items,
+                                    source,
+                                    charge,
+                                )?;
+                                memo.glob_head_block_local
+                                    .borrow_mut()
+                                    .insert(cache_key, computed);
+                                computed
+                            };
+                            if may_be_block_local
+                                || !glob_absence.as_deref_mut().expect("selected glob proof")(
+                                    *root, key,
+                                )
+                            {
                                 return Ok(ControlFlow::Break(type_head_unknown(
                                     RustTypeAuthorityUnknown::OpenGlobInventory,
                                 )));
@@ -2428,6 +3442,7 @@ pub enum RustPatternName {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RustValueName<'tree> {
     Constant,
+    ConstItem(Node<'tree>),
     Callable(Node<'tree>),
     PreludeCallable,
     Static,
@@ -2605,7 +3620,7 @@ where
                                 None => false,
                             };
                             Some(if identity_free {
-                                RustValueName::Constant
+                                RustValueName::ConstItem(item)
                             } else {
                                 RustValueName::Unknown
                             })
@@ -2745,50 +3760,146 @@ where
     })
 }
 
-/// The only stop canonical preparation can produce. Work allowances are not
-/// representable in this API, so a producer cannot publish a limit as Unknown.
+/// Canonical preparation may stop for cancellation or a memory refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RustPreparationCancelled;
+pub(crate) enum RustPreparationStop {
+    Cancelled,
+    Memory(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded),
+}
 
-pub(crate) struct RustPreparationWork<'a> {
+struct RustPreparationCounter<'a> {
     cancellation: Option<&'a brokk_bifrost_core::CancellationToken>,
-    pub(crate) work: usize,
+    work: usize,
     #[cfg(test)]
     checks: usize,
     #[cfg(test)]
     phases: [usize; 3],
 }
 
-impl<'a> RustPreparationWork<'a> {
-    pub(crate) fn new(cancellation: Option<&'a brokk_bifrost_core::CancellationToken>) -> Self {
-        Self {
-            cancellation,
-            work: 0,
-            #[cfg(test)]
-            checks: 0,
-            #[cfg(test)]
-            phases: [0; 3],
-        }
-    }
-
-    pub(crate) fn charge(&mut self, amount: usize) -> Result<(), RustPreparationCancelled> {
+impl RustPreparationCounter<'_> {
+    fn charge(&mut self, amount: usize) -> Result<(), RustPreparationStop> {
         self.work += amount;
         #[cfg(test)]
         {
             self.checks += 1;
         }
         if self.cancellation.is_some_and(|token| token.is_cancelled()) {
-            Err(RustPreparationCancelled)
+            Err(RustPreparationStop::Cancelled)
         } else {
             Ok(())
         }
     }
 }
 
+pub(crate) struct RustPreparationWork<'a> {
+    counter: RustPreparationCounter<'a>,
+    admission: Option<
+        &'a mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+}
+
+impl<'a> RustPreparationWork<'a> {
+    pub(crate) fn new(
+        cancellation: Option<&'a brokk_bifrost_core::CancellationToken>,
+        admission: Option<
+            &'a mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Self {
+        Self {
+            counter: RustPreparationCounter {
+                cancellation,
+                work: 0,
+                #[cfg(test)]
+                checks: 0,
+                #[cfg(test)]
+                phases: [0; 3],
+            },
+            admission,
+        }
+    }
+
+    pub(crate) fn charge(&mut self, amount: usize) -> Result<(), RustPreparationStop> {
+        self.counter.charge(amount)
+    }
+
+    pub(crate) fn push<T>(
+        &mut self,
+        values: &mut Vec<T>,
+        value: T,
+    ) -> Result<(), RustPreparationStop> {
+        if let Some(admission) = &mut self.admission {
+            brokk_bifrost_core::analyzer::structural::admission::try_push(values, value, *admission)
+                .map_err(RustPreparationStop::Memory)
+        } else {
+            values.push(value);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn insert<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        map: &mut HashMap<K, V>,
+        key: K,
+        value: V,
+    ) -> Result<(), RustPreparationStop> {
+        if let Some(admission) = &mut self.admission {
+            brokk_bifrost_core::analyzer::structural::admission::try_insert(
+                map, key, value, *admission,
+            )
+            .map_err(RustPreparationStop::Memory)?;
+        } else {
+            map.insert(key, value);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn insert_set<K: Eq + std::hash::Hash>(
+        &mut self,
+        set: &mut brokk_bifrost_core::hash::HashSet<K>,
+        value: K,
+    ) -> Result<bool, RustPreparationStop> {
+        if let Some(admission) = &mut self.admission {
+            brokk_bifrost_core::analyzer::structural::admission::try_insert_set(
+                set, value, *admission,
+            )
+            .map_err(RustPreparationStop::Memory)
+        } else {
+            Ok(set.insert(value))
+        }
+    }
+
+    fn reserve_name(&mut self, name: &str) -> Result<(), RustPreparationStop> {
+        if let Some(admission) = &mut self.admission {
+            brokk_bifrost_core::analyzer::structural::admission::reserve_array::<u8>(
+                name.len(),
+                *admission,
+            )
+            .map_err(RustPreparationStop::Memory)?;
+        }
+        Ok(())
+    }
+
+    fn release_bytes(&mut self, bytes: usize) {
+        if let Some(admission) = &mut self.admission {
+            admission.release(bytes);
+        }
+    }
+
+    fn release_vec<T>(&mut self, capacity: usize) {
+        if let Some(admission) = &mut self.admission {
+            let bytes =
+                brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<T>(capacity)
+                    .expect("admitted vector capacity");
+            admission.release(bytes);
+        }
+    }
+}
+
 /// Compatibility facade for query identity callers. The first lookup prepares
 /// the complete file; subsequent lookups never simulate historical prefix work.
+#[doc(hidden)]
 #[derive(Default)]
-pub(crate) struct RustStrictPatternIndex {
+pub struct RustStrictPatternIndex {
     prepared: Option<RustCanonicalPatternIndex>,
     #[cfg(test)]
     pub(crate) scope_scans: usize,
@@ -2813,17 +3924,13 @@ pub(crate) struct RustCanonicalPatternIndex {
 }
 
 impl RustStrictPatternIndex {
-    pub(crate) fn classify(
-        &mut self,
-        root: Node<'_>,
-        source: &str,
-        name: Node<'_>,
-    ) -> RustPatternName {
+    #[doc(hidden)]
+    pub fn classify(&mut self, root: Node<'_>, source: &str, name: Node<'_>) -> RustPatternName {
         if self.prepared.is_none() {
             let prepared = RustCanonicalPatternIndex::prepare(
                 root,
                 source,
-                &mut RustPreparationWork::new(None),
+                &mut RustPreparationWork::new(None, None),
             )
             .expect("canonical preparation without cancellation");
             #[cfg(test)]
@@ -2879,49 +3986,42 @@ impl RustCanonicalPatternIndex {
         root: Node<'_>,
         source: &str,
         work: &mut RustPreparationWork<'_>,
-    ) -> Result<Self, RustPreparationCancelled> {
+    ) -> Result<Self, RustPreparationStop> {
         // Preorder node arena: parents precede children, so ancestry metadata
         // is computed once rather than reconstructed for each candidate.
+        work.charge(0)?;
         let mut nodes = Vec::new();
         let mut parents = Vec::new();
         let mut ids = HashMap::default();
-        let mut pending = vec![(root, None)];
+        let mut pending = Vec::new();
+        work.push(&mut pending, (root, None))?;
         let mut needs_test_scopes = false;
         while let Some((node, parent)) = pending.pop() {
             work.charge(1)?;
             if node.kind() == "attribute_item" {
                 work.charge(node.end_byte() - node.start_byte())?;
-                needs_test_scopes |=
-                    crate::resolution::rust_effective_attributes(std::iter::once(node), source)
-                        .is_some_and(|attributes| {
-                            attributes.into_iter().any(|attribute| {
-                                attribute.path.len() == 1
-                                    && crate::declarations::rust_node_text(
-                                        attribute.path[0],
-                                        source,
-                                    ) == "test"
-                            })
-                        });
+                needs_test_scopes |= canonical_attribute_is_test(node, source, work)?;
             }
             let id = nodes.len();
-            ids.insert(node.id(), id);
-            nodes.push(node);
-            parents.push(parent);
+            work.insert(&mut ids, node.id(), id)?;
+            work.push(&mut nodes, node)?;
+            work.push(&mut parents, parent)?;
             let mut cursor = node.walk();
             let mut children = Vec::new();
             for child in node.named_children(&mut cursor) {
                 work.charge(1)?;
-                children.push(child);
+                work.push(&mut children, child)?;
             }
+            let children_capacity = children.capacity();
             for child in children.into_iter().rev() {
-                pending.push((child, Some(id)));
+                work.push(&mut pending, (child, Some(id)))?;
             }
+            work.release_vec::<Node<'_>>(children_capacity);
         }
-        let attributes =
-            crate::syntax::RustAttributeGroups::prepare(&nodes, &mut |amount| work.charge(amount))?;
+        let attributes = crate::syntax::RustAttributeGroups::prepare_admitted(&nodes, work)?;
         #[cfg(test)]
         {
-            work.phases[0] = work.checks;
+            work.counter.phases[0] = work.counter.checks;
         }
         let ancestry = RustCanonicalParents {
             nodes: &nodes,
@@ -2929,15 +4029,18 @@ impl RustCanonicalPatternIndex {
             ids: &ids,
         };
         let test_scopes = if needs_test_scopes {
-            canonical_test_scopes(&nodes, &parents, &ids, source, &mut |amount| {
-                work.charge(amount)
-            })?
+            let RustPreparationWork { counter, admission } = &mut *work;
+            canonical_test_scopes_with_admission(
+                &nodes, &parents, &ids, source, &mut |amount| counter.charge(amount),
+                admission.as_mut().map(|owner| &mut **owner as &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission),
+                RustPreparationStop::Memory,
+            )?
         } else {
             HashMap::default()
         };
         #[cfg(test)]
         {
-            work.phases[1] = work.checks;
+            work.counter.phases[1] = work.counter.checks;
         }
         let mut result = Self {
             answers: HashMap::default(),
@@ -2946,8 +4049,12 @@ impl RustCanonicalPatternIndex {
             scans: 0,
         };
         let mut active: HashMap<String, Vec<(usize, RustPatternName, bool)>> = HashMap::default();
-        let mut stack = vec![(0usize, false)];
-        let mut summaries = HashMap::default();
+        let mut stack = Vec::new();
+        work.push(&mut stack, (0usize, false))?;
+        // Enter and exit events are properly nested, so summaries follow the
+        // same stack order. A removing hash map would accumulate tombstones
+        // and violate the append-only admission helper's capacity contract.
+        let mut summaries = Vec::new();
         let mut state = Vec::new();
         let mut bad_ancestors = 0usize;
         let mut frontier = None;
@@ -2959,26 +4066,45 @@ impl RustCanonicalPatternIndex {
             work.charge(1)?;
             let node = nodes[id];
             if exit {
-                let summary: RustPatternScopeSummary = summaries.remove(&id).unwrap();
+                let summary: RustPatternScopeSummary = summaries.pop().unwrap();
                 for name in summary.selected.keys() {
                     work.charge(1)?;
                     let values = active.get_mut(name).unwrap();
                     values.pop();
                     if values.is_empty() {
-                        active.remove(name);
+                        // Keep the name entry until preparation ends so this
+                        // admitted map remains append-only; release the dead
+                        // value stack immediately.
+                        let values = std::mem::take(values);
+                        let values_capacity = values.capacity();
+                        drop(values);
+                        work.release_vec::<(usize, RustPatternName, bool)>(values_capacity);
                     }
                 }
+                let selected_bytes = summary.selected.keys().try_fold(
+                    brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+                        summary.selected.capacity(),
+                        std::mem::size_of::<(String, (RustPatternName, bool))>(),
+                    ),
+                    |total, name| total.checked_add(brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<u8>(name.capacity()).expect("admitted name capacity")),
+                ).expect("admitted summary size");
+                drop(summary);
+                work.release_bytes(selected_bytes);
                 (bad_ancestors, frontier, glob, domain_floor, lookup_scope) = state.pop().unwrap();
                 continue;
             }
-            state.push((bad_ancestors, frontier, glob, domain_floor, lookup_scope));
+            work.push(
+                &mut state,
+                (bad_ancestors, frontier, glob, domain_floor, lookup_scope),
+            )?;
             if ancestry.module_boundary(node) {
                 domain_floor = id;
                 lookup_scope = id;
                 frontier = None;
                 glob = None;
             }
-            let mut charge = |amount| work.charge(amount);
+            let RustPreparationWork { counter, admission } = &mut *work;
+            let mut charge = |amount| counter.charge(amount);
             let bad = node.is_error()
                 || node.is_missing()
                 || matches!(node.kind(), "macro_invocation" | "macro_definition")
@@ -2996,6 +4122,7 @@ impl RustCanonicalPatternIndex {
                 &ancestry,
                 &attributes,
                 &mut charge,
+                admission,
             )?;
             #[cfg(test)]
             {
@@ -3006,10 +4133,14 @@ impl RustCanonicalPatternIndex {
             // both it and the earlier glob. Module boundaries hide outer entries.
             for (name, &(answer, glob_before)) in &summary.selected {
                 work.charge(1)?;
-                active
-                    .entry(name.clone())
-                    .or_default()
-                    .push((id, answer, glob_before));
+                if !active.contains_key(name) {
+                    work.reserve_name(name)?;
+                    work.insert(&mut active, name.clone(), Vec::new())?;
+                }
+                work.push(
+                    active.get_mut(name).expect("active name exists"),
+                    (id, answer, glob_before),
+                )?;
             }
             if !summary.selected.is_empty() || summary.unknown || summary.saw_glob {
                 lookup_scope = id;
@@ -3033,12 +4164,14 @@ impl RustCanonicalPatternIndex {
                 } else {
                     // Empty scopes share their parent's lookup state. Only
                     // queried (scope, name) pairs are memoized, never a cross product.
-                    *lookups.entry((lookup_scope, text)).or_insert_with(|| {
+                    if let Some(&answer) = lookups.get(&(lookup_scope, text)) {
+                        answer
+                    } else {
                         let selected = active
                             .get(text)
                             .and_then(|entries| entries.last())
                             .filter(|entry| entry.0 >= domain_floor);
-                        if let Some(&(scope, answer, glob_before)) = selected {
+                        let answer = if let Some(&(scope, answer, glob_before)) = selected {
                             if glob_before
                                 || frontier.is_some_and(|f| f > scope)
                                 || glob.is_some_and(|g| g > scope)
@@ -3055,44 +4188,40 @@ impl RustCanonicalPatternIndex {
                             RustPatternName::ValueItem
                         } else {
                             RustPatternName::Binding
-                        }
-                    })
+                        };
+                        work.insert(&mut lookups, (lookup_scope, text), answer)?;
+                        answer
+                    }
                 };
-                result.answers.insert(node.id(), answer);
+                work.insert(&mut result.answers, node.id(), answer)?;
             }
-            summaries.insert(id, summary);
-            stack.push((id, true));
+            work.push(&mut summaries, summary)?;
+            work.push(&mut stack, (id, true))?;
             let mut cursor = node.walk();
             let mut children = Vec::new();
             for child in node.named_children(&mut cursor) {
                 work.charge(1)?;
-                children.push(child);
+                work.push(&mut children, child)?;
             }
+            let children_capacity = children.capacity();
             for child in children.into_iter().rev() {
-                stack.push((ids[&child.id()], false));
+                work.push(&mut stack, (ids[&child.id()], false))?;
             }
+            work.release_vec::<Node<'_>>(children_capacity);
         }
         // Publish only the shared ancestry needed by written test attributes.
         // The complete map above was temporary preparation state.
-        let mut needed = std::collections::HashSet::new();
+        let mut needed = brokk_bifrost_core::hash::HashSet::default();
         for (id, node) in nodes.iter().enumerate() {
             work.charge(1)?;
-            if node.kind() == "attribute_item"
-                && crate::resolution::rust_effective_attributes(std::iter::once(*node), source)
-                    .is_some_and(|attributes| {
-                        attributes.into_iter().any(|attribute| {
-                            attribute.path.len() == 1
-                                && crate::declarations::rust_node_text(attribute.path[0], source)
-                                    == "test"
-                        })
-                    })
+            if node.kind() == "attribute_item" && canonical_attribute_is_test(*node, source, work)?
             {
                 let mut current = parents[id]
                     .and_then(|p| parents[p])
                     .and_then(|p| parents[p]);
                 while let Some(scope) = current {
                     work.charge(1)?;
-                    if !needed.insert(nodes[scope].id()) {
+                    if !work.insert_set(&mut needed, nodes[scope].id())? {
                         break;
                     }
                     current = parents[scope];
@@ -3100,17 +4229,129 @@ impl RustCanonicalPatternIndex {
             }
         }
         let mut published_test_scopes = HashMap::default();
+        let needed_bytes = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+            needed.capacity(),
+            std::mem::size_of::<usize>(),
+        );
         for id in needed {
             work.charge(1)?;
-            published_test_scopes.insert(id, result.test_scopes[&id]);
+            work.insert(&mut published_test_scopes, id, result.test_scopes[&id])?;
         }
+        work.release_bytes(needed_bytes);
+        let previous_bytes = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+            result.test_scopes.capacity(),
+            std::mem::size_of::<(usize, bool)>(),
+        );
         result.test_scopes = published_test_scopes;
+        work.release_bytes(previous_bytes);
         #[cfg(test)]
         {
-            work.phases[2] = work.checks;
+            work.counter.phases[2] = work.counter.checks;
         }
         work.charge(0)?;
         Ok(result)
+    }
+}
+
+fn canonical_attribute_is_test(
+    node: Node<'_>,
+    source: &str,
+    work: &mut RustPreparationWork<'_>,
+) -> Result<bool, RustPreparationStop> {
+    use brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame;
+    let mut frame = work
+        .admission
+        .as_mut()
+        .map(|owner| AdmissionFrame::new(&mut **owner));
+    let attributes = if let Some(frame) = &mut frame {
+        crate::resolution::rust_effective_attributes_with_admission(
+            std::iter::once(node),
+            source,
+            Some(frame),
+        )
+    } else {
+        crate::resolution::rust_effective_attributes_with_admission(
+            std::iter::once(node),
+            source,
+            None,
+        )
+    }
+    .map_err(RustPreparationStop::Memory)?;
+    Ok(attributes.is_some_and(|attributes| {
+        attributes.into_iter().any(|attribute| {
+            attribute.path.len() == 1
+                && crate::declarations::rust_node_text(attribute.path[0], source) == "test"
+        })
+    }))
+}
+
+struct CanonicalScopeMemory<'a, E> {
+    frame: Option<brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame<'a>>,
+    error: fn(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded) -> E,
+}
+
+impl<E> CanonicalScopeMemory<'_, E> {
+    fn vector<T: Clone>(&mut self, count: usize, value: T) -> Result<Vec<T>, E> {
+        if let Some(frame) = &mut self.frame {
+            brokk_bifrost_core::analyzer::structural::admission::reserve_array::<T>(count, frame)
+                .map_err(self.error)?;
+        }
+        let mut result = Vec::with_capacity(count);
+        result.resize(count, value);
+        Ok(result)
+    }
+
+    fn push<T>(&mut self, values: &mut Vec<T>, value: T) -> Result<(), E> {
+        if let Some(frame) = &mut self.frame {
+            brokk_bifrost_core::analyzer::structural::admission::try_push(values, value, frame)
+                .map_err(self.error)
+        } else {
+            values.push(value);
+            Ok(())
+        }
+    }
+
+    fn insert<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        map: &mut HashMap<K, V>,
+        key: K,
+        value: V,
+    ) -> Result<(), E> {
+        if let Some(frame) = &mut self.frame {
+            brokk_bifrost_core::analyzer::structural::admission::try_insert(map, key, value, frame)
+                .map_err(self.error)?;
+        } else {
+            map.insert(key, value);
+        }
+        Ok(())
+    }
+
+    fn owned(&mut self, text: &str) -> Result<String, E> {
+        if let Some(frame) = &mut self.frame {
+            brokk_bifrost_core::analyzer::structural::admission::reserve_array::<u8>(
+                text.len(),
+                frame,
+            )
+            .map_err(self.error)?;
+        }
+        Ok(text.to_owned())
+    }
+
+    fn drop_owned(&mut self, value: String) {
+        let capacity = value.capacity();
+        drop(value);
+        if let Some(frame) = &mut self.frame {
+            frame.release(
+                brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<u8>(capacity)
+                    .expect("admitted string capacity"),
+            );
+        }
+    }
+
+    fn finish(self, retained: usize) {
+        if let Some(frame) = self.frame {
+            frame.transfer(retained);
+        }
     }
 }
 
@@ -3126,19 +4367,43 @@ fn canonical_test_scopes<F, E>(
 where
     F: FnMut(usize) -> Result<(), E>,
 {
+    canonical_test_scopes_with_admission(nodes, parents, ids, source, charge, None, |_| {
+        unreachable!("unbounded canonical scope admission")
+    })
+}
+
+fn canonical_test_scopes_with_admission<F, E>(
+    nodes: &[Node<'_>],
+    parents: &[Option<usize>],
+    ids: &HashMap<usize, usize>,
+    source: &str,
+    charge: &mut F,
+    admission: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+    memory_error: fn(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded) -> E,
+) -> Result<HashMap<usize, bool>, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    let mut memory = CanonicalScopeMemory {
+        frame: admission
+            .map(brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame::new),
+        error: memory_error,
+    };
     let ancestry = RustCanonicalParents {
         nodes,
         parents,
         ids,
     };
     let n = nodes.len();
-    let mut modules = vec![0; n];
-    let mut module_parents = vec![None; n];
+    let mut modules = memory.vector(n, 0)?;
+    let mut module_parents = memory.vector(n, None)?;
     let mut names: HashMap<(usize, String), Option<usize>> = HashMap::default();
-    let mut direct = vec![false; n];
-    let mut exported = vec![false; n];
-    let mut edges = vec![Vec::new(); n];
-    let mut reverse = vec![Vec::new(); n];
+    let mut direct = memory.vector(n, false)?;
+    let mut exported = memory.vector(n, false)?;
+    let mut edges = memory.vector(n, Vec::new())?;
+    let mut reverse = memory.vector(n, Vec::new())?;
     for (i, &node) in nodes.iter().enumerate() {
         charge(1)?;
         modules[i] = parents[i].map_or(i, |p| modules[p]);
@@ -3157,10 +4422,13 @@ where
                     crate::declarations::rust_node_text(name, source),
                 );
                 let target = item.child_by_field_name("body").map(|body| ids[&body.id()]);
-                names
-                    .entry((i, text.to_owned()))
-                    .and_modify(|value| *value = None)
-                    .or_insert(target);
+                let key = (i, memory.owned(text)?);
+                if let Some(value) = names.get_mut(&key) {
+                    *value = None;
+                    memory.drop_owned(key.1);
+                } else {
+                    memory.insert(&mut names, key, target)?;
+                }
             }
         }
     }
@@ -3180,9 +4448,18 @@ where
             if item.kind() != "use_declaration" {
                 continue;
             }
-            for leaf in crate::imports::rust_use_bindings_bounded(item, source, &mut |amount| {
-                charge(amount)
-            })? {
+            let leaves = if let Some(frame) = &mut memory.frame {
+                crate::imports::rust_use_bindings_admitted_with_error(
+                    item,
+                    source,
+                    &mut *charge,
+                    frame,
+                    memory_error,
+                )?
+            } else {
+                crate::imports::rust_use_bindings_bounded(item, source, &mut *charge)?
+            };
+            for leaf in &leaves {
                 charge(1)?;
                 match leaf.binding_name() {
                     RustImportBindingName::Named(name)
@@ -3211,12 +4488,18 @@ where
                         }
                         for segment in &path[position..] {
                             charge(1)?;
-                            at = at
-                                .and_then(|m| names.get(&(m, segment.clone())).copied().flatten());
+                            at = if let Some(module) = at {
+                                let key = (module, memory.owned(segment)?);
+                                let selected = names.get(&key).copied().flatten();
+                                memory.drop_owned(key.1);
+                                selected
+                            } else {
+                                None
+                            };
                         }
                         if let Some(target) = at {
-                            edges[i].push(target);
-                            reverse[target].push(i);
+                            memory.push(&mut edges[i], target)?;
+                            memory.push(&mut reverse[target], i)?;
                         } else {
                             exported[i] = true;
                             if !leaf.module_self {
@@ -3227,13 +4510,24 @@ where
                     _ => {}
                 }
             }
+            if let Some(frame) = &mut memory.frame {
+                use brokk_bifrost_core::analyzer::structural::admission::vec_bytes;
+                let bytes = vec_bytes::<crate::imports::RustUseBinding>(leaves.capacity())
+                    .expect("admitted import bindings")
+                    + leaves
+                        .iter()
+                        .map(crate::imports::RustUseBinding::admitted_bytes)
+                        .sum::<usize>();
+                drop(leaves);
+                frame.release(bytes);
+            }
         }
     }
     let mut pending = Vec::new();
     for (id, &shadowed) in exported.iter().enumerate() {
         charge(1)?;
         if shadowed {
-            pending.push(id);
+            memory.push(&mut pending, id)?;
         }
     }
     while let Some(target) = pending.pop() {
@@ -3242,11 +4536,11 @@ where
             charge(1)?;
             if !exported[dependent] {
                 exported[dependent] = true;
-                pending.push(dependent);
+                memory.push(&mut pending, dependent)?;
             }
         }
     }
-    let mut unshadowed = vec![false; n];
+    let mut unshadowed = memory.vector(n, false)?;
     let mut scopes = HashMap::default();
     for (i, &node) in nodes.iter().enumerate() {
         charge(1)?;
@@ -3256,8 +4550,22 @@ where
             local &= !exported[target];
         }
         unshadowed[i] = local && parents[i].is_none_or(|p| unshadowed[p]);
-        scopes.insert(node.id(), unshadowed[i]);
+        memory.insert(&mut scopes, node.id(), unshadowed[i])?;
     }
+    let retained = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+        scopes.capacity(),
+        std::mem::size_of::<(usize, bool)>(),
+    );
+    drop(modules);
+    drop(module_parents);
+    drop(names);
+    drop(direct);
+    drop(exported);
+    drop(edges);
+    drop(reverse);
+    drop(pending);
+    drop(unshadowed);
+    memory.finish(retained);
     Ok(scopes)
 }
 
@@ -3281,8 +4589,7 @@ where
             return Ok(false);
         };
         match crate::declarations::rust_node_text(path, source) {
-            "cfg" | "inline" | "doc" | "allow" | "warn" | "deny" | "forbid" | "expect"
-            | "must_use" | "cold" | "track_caller" | "deprecated" | "repr" | "non_exhaustive" => {}
+            name if rust_inert_type_scope_attribute(name) => {}
             "test" => {
                 // Parent metadata is prepared once; no ancestry scan per test.
                 if !ancestry
@@ -3298,17 +4605,51 @@ where
     Ok(true)
 }
 
+fn insert_summary_name(
+    selected: &mut HashMap<String, (RustPatternName, bool)>,
+    name: &str,
+    value: (RustPatternName, bool),
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+) -> Result<(), RustPreparationStop> {
+    if selected.contains_key(name) {
+        return Ok(());
+    }
+    if let Some(admission) = admission {
+        brokk_bifrost_core::analyzer::structural::admission::reserve_array::<u8>(
+            name.len(),
+            *admission,
+        )
+        .map_err(RustPreparationStop::Memory)?;
+        brokk_bifrost_core::analyzer::structural::admission::try_insert(
+            selected,
+            name.to_owned(),
+            value,
+            *admission,
+        )
+        .map_err(RustPreparationStop::Memory)?;
+    } else {
+        selected.insert(name.to_owned(), value);
+    }
+    Ok(())
+}
+
 impl RustPatternScopeSummary {
-    fn new_canonical<'tree, E>(
+    fn new_canonical<'tree>(
         scope: Node<'tree>,
         source: &str,
         test_scopes: &HashMap<usize, bool>,
         ancestry: &RustCanonicalParents<'_, 'tree>,
         attributes: &crate::syntax::RustAttributeGroups<'tree>,
-        charge_work: &mut impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<Self, E> {
+        charge_work: &mut impl FnMut(usize) -> Result<(), RustPreparationStop>,
+        admission: &mut Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<Self, RustPreparationStop> {
         use std::ops::ControlFlow;
         let mut summary = Self::default();
+        let admission = std::cell::RefCell::new(admission);
         let result = visit_rust_lexical_scope_with_attributes(
             scope,
             charge_work,
@@ -3318,13 +4659,13 @@ impl RustPatternScopeSummary {
                         if parameter.kind() == "const_parameter" =>
                     {
                         if let Some(name) = parameter.child_by_field_name("name") {
-                            summary
-                                .selected
-                                .entry(brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(crate::declarations::rust_node_text(name, source)).to_owned())
-                                .or_insert((
-                                    RustPatternName::ValueItem,
-                                    summary.saw_glob,
-                                ));
+                            let name = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(crate::declarations::rust_node_text(name, source));
+                            insert_summary_name(
+                                &mut summary.selected,
+                                name,
+                                (RustPatternName::ValueItem, summary.saw_glob),
+                                &mut admission.borrow_mut(),
+                            )?;
                         }
                     }
                     RustLexicalSelectionEvent::Item(item) => {
@@ -3350,23 +4691,25 @@ impl RustPatternScopeSummary {
                             if let Some(selection) = selection
                                 && let Some(name) = item.child_by_field_name("name")
                             {
-                                summary
-                                    .selected
-                                    .entry(
-                                        brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(crate::declarations::rust_node_text(name, source))
-                                            .to_owned(),
-                                    )
-                                    .or_insert((selection, summary.saw_glob));
+                                let name = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(crate::declarations::rust_node_text(name, source));
+                                insert_summary_name(
+                                    &mut summary.selected,
+                                    name,
+                                    (selection, summary.saw_glob),
+                                    &mut admission.borrow_mut(),
+                                )?;
                             }
                         }
                     }
                     RustLexicalSelectionEvent::Import(_, leaf) => match leaf.binding_name() {
                         RustImportBindingName::Glob => summary.saw_glob = true,
                         RustImportBindingName::Named(binding) => {
-                            summary
-                                .selected
-                                .entry(binding.to_string())
-                                .or_insert((RustPatternName::Unknown, summary.saw_glob));
+                            insert_summary_name(
+                                &mut summary.selected,
+                                binding.as_ref(),
+                                (RustPatternName::Unknown, summary.saw_glob),
+                                &mut admission.borrow_mut(),
+                            )?;
                         }
                         RustImportBindingName::Unnamed => {}
                     },
@@ -3393,7 +4736,24 @@ impl RustPatternScopeSummary {
                 )
             },
             &mut |item, charge| {
-                crate::imports::rust_use_bindings_bounded(item, source, &mut *charge)
+                if let Some(owner) = admission.borrow_mut().as_deref_mut() {
+                    crate::imports::rust_use_bindings_admitted(item, source, &mut *charge, owner)
+                } else {
+                    crate::imports::rust_use_bindings_bounded(item, source, &mut *charge)
+                }
+            },
+            &mut |leaves| {
+                if let Some(owner) = admission.borrow_mut().as_deref_mut() {
+                    use brokk_bifrost_core::analyzer::structural::admission::vec_bytes;
+                    let bytes = vec_bytes::<crate::imports::RustUseBinding>(leaves.capacity())
+                        .expect("admitted import bindings")
+                        + leaves
+                            .iter()
+                            .map(crate::imports::RustUseBinding::admitted_bytes)
+                            .sum::<usize>();
+                    drop(leaves);
+                    owner.release(bytes);
+                }
             },
         );
         summary.unknown = matches!(result?, ControlFlow::Break(RustLexicalSelection::Unknown));
@@ -3517,7 +4877,8 @@ where
 /// lets activate after their declaration, parameters over the callable body,
 /// and pattern binders only over their arm/loop/condition body. The returned
 /// syntax owner preserves the declared type and initializer for consumers.
-pub(crate) fn rust_value_binding_at_bounded<'tree, E>(
+/// Used by bifrost-rust and bifrost-rust-analysis lexical queries.
+pub fn rust_value_binding_at_bounded<'tree, E>(
     site: Node<'tree>,
     source: &str,
     charge: &mut dyn FnMut(usize) -> Result<(), E>,
@@ -3587,19 +4948,30 @@ pub(crate) fn rust_value_binding_at_bounded<'tree, E>(
                     && contains_byte(body, byte)
                     && let Some(condition) = scope.child_by_field_name("condition")
                 {
-                    let mut stack = vec![condition];
-                    while let Some(node) = stack.pop() {
+                    use brokk_bifrost_core::analyzer::tree_walk::{
+                        WalkControl, try_walk_tree_preorder,
+                    };
+                    let mut selected = None;
+                    try_walk_tree_preorder(condition, true, |node| {
+                        if node != condition && !node.is_named() {
+                            return Ok(WalkControl::SkipChildren);
+                        }
                         charge(1)?;
                         if node.kind() == "let_condition" {
                             if let Some(pattern) = node.child_by_field_name("pattern")
                                 && rust_pattern_binds_name_bounded(pattern, name, source, charge)?
                             {
-                                return Ok(Some(node));
+                                selected = Some(node);
                             }
+                            Ok(WalkControl::SkipChildren)
                         } else if matches!(node.kind(), "let_chain" | "parenthesized_expression") {
-                            let mut cursor = node.walk();
-                            stack.extend(node.named_children(&mut cursor));
+                            Ok(WalkControl::Continue)
+                        } else {
+                            Ok(WalkControl::SkipChildren)
                         }
+                    })?;
+                    if selected.is_some() {
+                        return Ok(selected);
                     }
                 }
             }
@@ -3616,19 +4988,24 @@ fn rust_pattern_binds_name_bounded<E>(
     source: &str,
     charge: &mut dyn FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    let mut stack = vec![pattern];
-    while let Some(node) = stack.pop() {
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_tree_preorder};
+    let mut found = false;
+    try_walk_tree_preorder(pattern, true, |node| {
+        if node != pattern && !node.is_named() {
+            return Ok(WalkControl::SkipChildren);
+        }
         charge(1)?;
         if matches!(node.kind(), "identifier" | "shorthand_field_identifier")
             && crate::declarations::rust_node_text(node, source) == name
             && is_pattern_binding_identifier(node)
         {
-            return Ok(true);
+            found = true;
+            Ok(WalkControl::Break)
+        } else {
+            Ok(WalkControl::Continue)
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    Ok(false)
+    })?;
+    Ok(found)
 }
 
 /// Whether `node` is the identifier being introduced by a Rust binding pattern.
@@ -3698,50 +5075,40 @@ pub(crate) fn pattern_binding_identifier_ids<E>(
 
 /// Visit each binder identifier reachable from `pattern`. Returns whether the
 /// visitor stopped the traversal.
-fn visit_pattern_binding_identifiers<'tree, E>(
+pub(crate) fn visit_pattern_binding_identifiers<'tree, E>(
     pattern: Node<'tree>,
     charge: &mut dyn FnMut(usize) -> Result<(), E>,
     visit: &mut dyn FnMut(Node<'tree>) -> std::ops::ControlFlow<()>,
 ) -> Result<bool, E> {
-    let mut stack = vec![pattern];
-    while let Some(node) = stack.pop() {
-        charge(1)?;
-        match node.kind() {
-            "scoped_identifier" | "scoped_type_identifier" => {}
-            "identifier" | "shorthand_field_identifier" => {
-                if visit(node).is_break() {
-                    return Ok(true);
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_tree_preorder};
+    let mut stopped = false;
+    try_walk_tree_preorder(pattern, true, |node| {
+        if node != pattern {
+            if !node.is_named() {
+                return Ok(WalkControl::SkipChildren);
+            }
+            let parent = node.parent().expect("descendant has parent");
+            let included = match parent.kind() {
+                "field_pattern" => {
+                    parent
+                        .child_by_field_name("pattern")
+                        .or_else(|| parent.child_by_field_name("name"))
+                        == Some(node)
                 }
-            }
-            "field_pattern" => {
-                if let Some(pattern) = node.child_by_field_name("pattern") {
-                    stack.push(pattern);
-                } else if let Some(name) = node.child_by_field_name("name") {
-                    stack.push(name);
-                }
-            }
-            "struct_pattern" => {
-                let mut cursor = node.walk();
-                stack.extend(node.named_children(&mut cursor).filter(|child| {
-                    matches!(
-                        child.kind(),
-                        "field_pattern"
-                            | "remaining_field_pattern"
-                            | "tuple_pattern"
-                            | "struct_pattern"
-                            | "ref_pattern"
-                            | "reference_pattern"
-                            | "mut_pattern"
-                    )
-                }));
-            }
-            "tuple_struct_pattern" => {
-                let type_id = node.child_by_field_name("type").map(|ty| ty.id());
-                let mut cursor = node.walk();
-                stack.extend(node.named_children(&mut cursor).filter(|child| {
-                    Some(child.id()) != type_id
+                "struct_pattern" => matches!(
+                    node.kind(),
+                    "field_pattern"
+                        | "remaining_field_pattern"
+                        | "tuple_pattern"
+                        | "struct_pattern"
+                        | "ref_pattern"
+                        | "reference_pattern"
+                        | "mut_pattern"
+                ),
+                "tuple_struct_pattern" => {
+                    parent.child_by_field_name("type") != Some(node)
                         && matches!(
-                            child.kind(),
+                            node.kind(),
                             "identifier"
                                 | "tuple_pattern"
                                 | "tuple_struct_pattern"
@@ -3753,15 +5120,28 @@ fn visit_pattern_binding_identifiers<'tree, E>(
                                 | "reference_pattern"
                                 | "mut_pattern"
                         )
-                }));
-            }
-            _ => {
-                let mut cursor = node.walk();
-                stack.extend(node.named_children(&mut cursor));
+                }
+                _ => true,
+            };
+            if !included {
+                return Ok(WalkControl::SkipChildren);
             }
         }
-    }
-    Ok(false)
+        charge(1)?;
+        match node.kind() {
+            "scoped_identifier" | "scoped_type_identifier" => Ok(WalkControl::SkipChildren),
+            "identifier" | "shorthand_field_identifier" => {
+                if visit(node).is_break() {
+                    stopped = true;
+                    Ok(WalkControl::Break)
+                } else {
+                    Ok(WalkControl::SkipChildren)
+                }
+            }
+            _ => Ok(WalkControl::Continue),
+        }
+    })?;
+    Ok(stopped)
 }
 
 fn pattern_contains_binding_identifier(pattern: Node<'_>, target: Node<'_>) -> bool {
@@ -3791,9 +5171,24 @@ fn contains_byte(node: Node<'_>, byte: usize) -> bool {
 /// identifiers require value-namespace selection by the caller.
 #[doc(hidden)]
 pub fn rust_pattern_binding_identifiers(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut out = rust_pattern_binding_identifiers_bounded(node, &mut |_| {
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .expect("an unbounded pattern walk cannot stop");
+    out.sort_by_key(Node::start_byte);
+    out
+}
+
+/// The same pattern inventory in traversal order, with per-node accounting.
+#[doc(hidden)]
+pub fn rust_pattern_binding_identifiers_bounded<'tree, E>(
+    node: Node<'tree>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Vec<Node<'tree>>, E> {
     let mut out = Vec::new();
     let mut stack = vec![node];
     while let Some(node) = stack.pop() {
+        charge(1)?;
         match node.kind() {
             "scoped_identifier"
             | "scoped_type_identifier"
@@ -3802,10 +5197,12 @@ pub fn rust_pattern_binding_identifiers(node: Node<'_>) -> Vec<Node<'_>> {
             "match_pattern" => {
                 let guard = node.child_by_field_name("condition").map(|node| node.id());
                 let mut cursor = node.walk();
-                stack.extend(
-                    node.named_children(&mut cursor)
-                        .filter(|child| Some(child.id()) != guard),
-                );
+                for child in node.named_children(&mut cursor) {
+                    charge(1)?;
+                    if Some(child.id()) != guard {
+                        stack.push(child);
+                    }
+                }
             }
             "identifier" => {
                 out.push(node);
@@ -3819,8 +5216,9 @@ pub fn rust_pattern_binding_identifiers(node: Node<'_>) -> Vec<Node<'_>> {
             }
             "struct_pattern" => {
                 let mut cursor = node.walk();
-                stack.extend(node.named_children(&mut cursor).filter(|child| {
-                    matches!(
+                for child in node.named_children(&mut cursor) {
+                    charge(1)?;
+                    if matches!(
                         child.kind(),
                         "field_pattern"
                             | "remaining_field_pattern"
@@ -3829,14 +5227,17 @@ pub fn rust_pattern_binding_identifiers(node: Node<'_>) -> Vec<Node<'_>> {
                             | "ref_pattern"
                             | "reference_pattern"
                             | "mut_pattern"
-                    )
-                }));
+                    ) {
+                        stack.push(child);
+                    }
+                }
             }
             "tuple_struct_pattern" => {
                 let type_id = node.child_by_field_name("type").map(|ty| ty.id());
                 let mut cursor = node.walk();
-                stack.extend(node.named_children(&mut cursor).filter(|child| {
-                    Some(child.id()) != type_id
+                for child in node.named_children(&mut cursor) {
+                    charge(1)?;
+                    if Some(child.id()) != type_id
                         && matches!(
                             child.kind(),
                             "identifier"
@@ -3850,16 +5251,21 @@ pub fn rust_pattern_binding_identifiers(node: Node<'_>) -> Vec<Node<'_>> {
                                 | "reference_pattern"
                                 | "mut_pattern"
                         )
-                }));
+                    {
+                        stack.push(child);
+                    }
+                }
             }
             _ => {
                 let mut cursor = node.walk();
-                stack.extend(node.named_children(&mut cursor));
+                for child in node.named_children(&mut cursor) {
+                    charge(1)?;
+                    stack.push(child);
+                }
             }
         }
     }
-    out.sort_by_key(Node::start_byte);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -3869,10 +5275,330 @@ mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
 
+    #[test]
+    #[hardwon("#9440: forward let-chain traversal must preserve the closest shadowing binding")]
+    fn let_chain_selects_last_matching_binding() {
+        let source = "fn f(a: Option<i32>, b: Option<i32>) { if let Some(x) = a && let Some(x) = b { sink(x); } }";
+        let tree = parse_rust_tree_uncached(source).unwrap();
+        assert!(!tree.root_node().has_error());
+        let start = source.rfind("x);").unwrap();
+        let site = tree
+            .root_node()
+            .descendant_for_byte_range(start, start + 1)
+            .unwrap();
+        let selected = rust_value_binding_at_bounded(site, source, &mut |_| Ok::<_, ()>(()))
+            .unwrap()
+            .expect("let-chain binding");
+        assert_eq!(selected.start_byte(), source.rfind("let Some").unwrap());
+    }
+
+    #[test]
+    fn rust_block_statement_macro_pins_tree_sitter_node_shapes_of_block_statement_macros() {
+        fn find_macro_invocation<'tree>(node: Node<'tree>) -> Node<'tree> {
+            let mut pending = vec![node];
+            while let Some(candidate) = pending.pop() {
+                if candidate.kind() == "macro_invocation" {
+                    return candidate;
+                }
+                let mut cursor = candidate.walk();
+                pending.extend(candidate.named_children(&mut cursor));
+            }
+            panic!("expected macro_invocation below {}", node.kind());
+        }
+
+        let source = r#"
+            fn statements() {
+                m!();
+                m![];
+                m!{}
+                m!{}
+            }
+            fn tail() { m!() }
+            fn let_value() { let x = m!{}; }
+            fn call_argument() { f(m!{}); }
+            m!();
+            fn attributed() {
+                #[cfg(feature = "extra")] m!();
+                #[cfg(feature = "extra")] m!{}
+            }
+        "#;
+        let tree = parse_rust_tree_uncached(source).unwrap();
+        let root = tree.root_node();
+        let mut root_cursor = root.walk();
+        let functions: Vec<_> = root
+            .named_children(&mut root_cursor)
+            .filter(|node| node.kind() == "function_item")
+            .collect();
+        assert_eq!(functions.len(), 5);
+
+        let statements_body = functions[0].child_by_field_name("body").unwrap();
+        let mut body_cursor = statements_body.walk();
+        let statements: Vec<_> = statements_body.named_children(&mut body_cursor).collect();
+        assert_eq!(
+            statements
+                .iter()
+                .map(|node| node.kind())
+                .collect::<Vec<_>>(),
+            [
+                "expression_statement",
+                "expression_statement",
+                "macro_invocation",
+                "macro_invocation"
+            ]
+        );
+        assert!(
+            statements
+                .iter()
+                .all(|statement| rust_block_statement_macro(*statement))
+        );
+
+        let tail_body = functions[1].child_by_field_name("body").unwrap();
+        let tail = tail_body.named_child(0).unwrap();
+        assert_eq!(tail.kind(), "macro_invocation");
+        assert!(!rust_block_statement_macro(tail));
+
+        let let_body = functions[2].child_by_field_name("body").unwrap();
+        let let_value_macro = find_macro_invocation(let_body.named_child(0).unwrap());
+        assert!(!rust_block_statement_macro(let_value_macro));
+
+        let call_body = functions[3].child_by_field_name("body").unwrap();
+        let call_macro = find_macro_invocation(call_body.named_child(0).unwrap());
+        assert!(!rust_block_statement_macro(call_macro));
+
+        let module_macro = root
+            .named_children(&mut root.walk())
+            .find(|node| node.kind() == "expression_statement")
+            .unwrap();
+        assert!(!rust_block_statement_macro(module_macro));
+
+        // An attribute wraps the statement; the classifier reads its payload.
+        let attributed_body = functions[4].child_by_field_name("body").unwrap();
+        let mut attributed_cursor = attributed_body.walk();
+        let attributed: Vec<_> = attributed_body
+            .named_children(&mut attributed_cursor)
+            .filter(|node| node.kind() != "attribute_item")
+            .collect();
+        assert_eq!(attributed.len(), 2, "{attributed:?}");
+        assert!(
+            attributed
+                .iter()
+                .all(|statement| rust_block_statement_macro(*statement)),
+            "{attributed:?}"
+        );
+    }
+
     fn test_scope_proof(source: &str) -> bool {
         let tree = parse_rust_tree_uncached(source).unwrap();
         rust_test_scope_unshadowed_bounded(tree.root_node(), source, &mut |_| Ok::<_, ()>(()))
             .unwrap()
+    }
+
+    #[test]
+    #[hardwon(
+        "#14266: review found repeated macro checks rescanned imports and cancelled scans must not publish"
+    )]
+    fn canonical_import_projection_reuses_only_complete_source_regions() {
+        let caches = RustLexicalCaches::new(&RetentionBudget::for_tests());
+        let source = "use crate::first; use crate::second;";
+        let tree = parse_rust_tree_uncached(source).unwrap();
+        let polls = std::cell::Cell::new(0);
+        let stopped = rust_import_projection_with(&caches, &tree, source, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() < 4
+        });
+        assert!(matches!(
+            stopped,
+            Err(crate::graph_support::RustCargoRouteError::Cancelled)
+        ));
+        let complete = rust_import_projection_with(&caches, &tree, source, &|| true).unwrap();
+        assert_eq!(complete.len(), 2);
+        let reparsed = parse_rust_tree_uncached(source).unwrap();
+        let repeated = rust_import_projection_with(&caches, &reparsed, source, &|| true).unwrap();
+        assert!(Arc::ptr_eq(&complete, &repeated));
+        assert_eq!(
+            caches.import_projection_scans(),
+            2,
+            "a stopped scan must not populate the cache"
+        );
+        let start = source.find("use crate::second").unwrap();
+        let fragment = parse_rust_region_tree(source, start, source.len()).unwrap();
+        let fragment = rust_import_projection_with(&caches, &fragment, source, &|| true).unwrap();
+        assert_eq!(
+            fragment.len(),
+            1,
+            "a fragment must not borrow the primary tree's inventory"
+        );
+        let source = "use crate::a; use crate::b; use crate::c;";
+        let whole = parse_rust_tree_uncached(source).unwrap();
+        let root = whole.root_node();
+        let first = root.named_child(0).unwrap().range();
+        let last = root.named_child(2).unwrap().range();
+        let disjoint = parse_rust_included_ranges_tree(source, &[first, last]).unwrap();
+        assert_eq!(root.byte_range(), disjoint.root_node().byte_range());
+        assert_eq!(root.kind(), disjoint.root_node().kind());
+        assert_eq!(
+            rust_import_projection_with(&caches, &whole, source, &|| true)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            rust_import_projection_with(&caches, &disjoint, source, &|| true)
+                .unwrap()
+                .len(),
+            2,
+            "equal root bounds do not identify included parse interiors"
+        );
+        for source in ["", "fn run() {}"] {
+            let tree = parse_rust_tree_uncached(source).unwrap();
+            let before = caches.import_projection_scans();
+            for _ in 0..3 {
+                assert!(
+                    rust_import_projection_with(&caches, &tree, source, &|| true)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            assert_eq!(
+                caches.import_projection_scans(),
+                before + 1,
+                "empty import inventories must be reused"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_preparation_refuses_before_first_worklist_allocation() {
+        use brokk_bifrost_core::analyzer::structural::admission::{
+            AdmissionFrame, StructuralAdmission,
+        };
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Refuse;
+        impl StructuralAdmission for Refuse {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: 0,
+                    capacity_bytes: 0,
+                })
+            }
+            fn release(&mut self, bytes: usize) {
+                assert_eq!(bytes, 0);
+            }
+        }
+        let source = "fn f() { let x = 1; }";
+        let tree = parse_rust_tree_uncached(source).unwrap();
+        let mut owner = Refuse;
+        let mut frame = AdmissionFrame::new(&mut owner);
+        let mut work = RustPreparationWork::new(None, Some(&mut frame));
+        assert!(matches!(
+            RustCanonicalPatternIndex::prepare(tree.root_node(), source, &mut work),
+            Err(RustPreparationStop::Memory(_))
+        ));
+        let attributed = "#[allow(dead_code)] fn f() {}";
+        let attributed_tree = parse_rust_tree_uncached(attributed).unwrap();
+        let mut nodes = Vec::new();
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            attributed_tree.root_node(),
+            true,
+            |node| {
+                if node.is_named() {
+                    nodes.push(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let mut work = RustPreparationWork::new(None, Some(&mut frame));
+        assert!(matches!(
+            crate::syntax::RustAttributeGroups::prepare_admitted(&nodes, &mut work),
+            Err(RustPreparationStop::Memory(_))
+        ));
+        let cancelled = brokk_bifrost_core::CancellationToken::new();
+        cancelled.cancel();
+        let mut work = RustPreparationWork::new(Some(&cancelled), Some(&mut frame));
+        assert!(matches!(
+            RustCanonicalPatternIndex::prepare(tree.root_node(), source, &mut work),
+            Err(RustPreparationStop::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn canonical_direct_arenas_release_on_refusal() {
+        use brokk_bifrost_core::analyzer::structural::admission::{
+            AdmissionFrame, StructuralAdmission,
+        };
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Owner {
+            live: usize,
+            peak: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Owner {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit.saturating_sub(self.live) {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                self.peak = self.peak.max(self.live);
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        for source in [
+            "fn foo() { let x = 1; x; }",
+            "mod outer { #[test] fn test_case() { let x = 1; x; } }",
+            "use dep::{thing as other, nested::{Some, *}}; #[test] fn f() { let Some(x) = value; }",
+            "#[cfg_attr(all(unix, any(feature = \"cli\", not(windows))), cfg_attr(unix, test))] fn f() { let x = 1; x; }",
+        ] {
+            let tree = parse_rust_tree_uncached(source).unwrap();
+            let mut owner = Owner {
+                live: 0,
+                peak: 0,
+                limit: usize::MAX,
+            };
+            {
+                let mut frame = AdmissionFrame::new(&mut owner);
+                let mut work = RustPreparationWork::new(None, Some(&mut frame));
+                let prepared =
+                    RustCanonicalPatternIndex::prepare(tree.root_node(), source, &mut work)
+                        .unwrap();
+                assert!(!prepared.answers.is_empty());
+                drop(prepared);
+            }
+            assert_eq!(owner.live, 0);
+            let peak = owner.peak;
+            for limit in 0..peak {
+                let mut denied = Owner {
+                    live: 0,
+                    peak: 0,
+                    limit,
+                };
+                {
+                    let mut frame = AdmissionFrame::new(&mut denied);
+                    let mut work = RustPreparationWork::new(None, Some(&mut frame));
+                    assert!(
+                        matches!(
+                            RustCanonicalPatternIndex::prepare(tree.root_node(), source, &mut work),
+                            Err(RustPreparationStop::Memory(_))
+                        ),
+                        "limit {limit}"
+                    );
+                }
+                assert_eq!(denied.live, 0, "limit {limit}");
+            }
+        }
     }
 
     #[test]
@@ -3884,21 +5610,25 @@ mod tests {
         );
         let tree = parse_rust_tree_uncached(&source).unwrap();
         let root = tree.root_node();
-        let mut completed = RustPreparationWork::new(None);
+        let mut completed = RustPreparationWork::new(None, None);
         RustCanonicalPatternIndex::prepare(root, &source, &mut completed).unwrap();
-        for (phase, stop) in [5, completed.phases[0] + 5, completed.phases[1] + 5]
-            .into_iter()
-            .enumerate()
+        for (phase, stop) in [
+            5,
+            completed.counter.phases[0] + 5,
+            completed.counter.phases[1] + 5,
+        ]
+        .into_iter()
+        .enumerate()
         {
             let token = brokk_bifrost_core::CancellationToken::cancel_after_checks_for_test(stop);
-            let mut work = RustPreparationWork::new(Some(&token));
+            let mut work = RustPreparationWork::new(Some(&token), None);
             assert!(matches!(
                 RustCanonicalPatternIndex::prepare(root, &source, &mut work),
-                Err(RustPreparationCancelled)
+                Err(RustPreparationStop::Cancelled)
             ));
             assert!(token.cancel_after_checks_tripped_for_test());
             assert_eq!(
-                work.phases[phase], 0,
+                work.counter.phases[phase], 0,
                 "phase {phase} never returned a complete index"
             );
         }
@@ -3998,7 +5728,7 @@ mod tests {
                 let tree = parse_rust_tree_uncached(&source).unwrap();
                 let root = tree.root_node();
                 assert!(!root.has_error(), "{family}/{size}");
-                let mut work = RustPreparationWork::new(None);
+                let mut work = RustPreparationWork::new(None, None);
                 let prepared =
                     RustCanonicalPatternIndex::prepare(root, &source, &mut work).unwrap();
                 let mut pending = vec![root];
@@ -4028,24 +5758,24 @@ mod tests {
                 if size == 65_536 && family != "tuple-elements" {
                     assert!(named > 100_000);
                 }
-                let ratio = previous.map_or(0.0, |p| work.work as f64 / p as f64);
+                let ratio = previous.map_or(0.0, |p| work.counter.work as f64 / p as f64);
                 println!(
                     "{family} | {size} | nodes={named},work={} | {ratio:.4}",
-                    work.work
+                    work.counter.work
                 );
                 if let Some(previous) = previous {
                     assert!(
-                        work.work <= 2 * previous + 4096,
+                        work.counter.work <= 2 * previous + 4096,
                         "{family}: {previous} -> {}",
-                        work.work
+                        work.counter.work
                     );
                 }
                 assert!(
-                    work.work <= 128 * named,
+                    work.counter.work <= 128 * named,
                     "{family}: {} work for {named} nodes",
-                    work.work
+                    work.counter.work
                 );
-                previous = Some(work.work);
+                previous = Some(work.counter.work);
             }
         }
     }
@@ -4059,9 +5789,12 @@ mod tests {
         let tree = parse_rust_tree_uncached(source).unwrap();
         let root = tree.root_node();
         assert!(!root.has_error());
-        let prepared =
-            RustCanonicalPatternIndex::prepare(root, source, &mut RustPreparationWork::new(None))
-                .unwrap();
+        let prepared = RustCanonicalPatternIndex::prepare(
+            root,
+            source,
+            &mut RustPreparationWork::new(None, None),
+        )
+        .unwrap();
         let mut pending = vec![root];
         let mut checked = 0;
         while let Some(node) = pending.pop() {
@@ -4106,7 +5839,7 @@ mod tests {
             let prepared = RustCanonicalPatternIndex::prepare(
                 root,
                 source,
-                &mut RustPreparationWork::new(None),
+                &mut RustPreparationWork::new(None, None),
             )
             .unwrap();
             let mut pending = vec![root];
@@ -4364,15 +6097,18 @@ mod tests {
         }
         let candidate = candidate.unwrap();
         let token = brokk_bifrost_core::CancellationToken::cancel_after_checks_for_test(300);
-        let mut work = RustPreparationWork::new(Some(&token));
+        let mut work = RustPreparationWork::new(Some(&token), None);
         assert!(matches!(
             RustCanonicalPatternIndex::prepare(root, &source, &mut work),
-            Err(RustPreparationCancelled)
+            Err(RustPreparationStop::Cancelled)
         ));
         assert!(token.is_cancelled());
-        let prepared =
-            RustCanonicalPatternIndex::prepare(root, &source, &mut RustPreparationWork::new(None))
-                .unwrap();
+        let prepared = RustCanonicalPatternIndex::prepare(
+            root,
+            &source,
+            &mut RustPreparationWork::new(None, None),
+        )
+        .unwrap();
         assert_eq!(prepared.classify(candidate), RustPatternName::Binding);
     }
 
@@ -4410,6 +6146,210 @@ fn apply_from_stdin() -> u8 { 1 }
         assert_eq!(
             rust_cfg_condition(function, source),
             RustCfgCondition::NotAtom("feature = \"query_apply\"".to_string())
+        );
+    }
+
+    #[test]
+    #[hardwon("#16619: cfg_attr(p, cfg(q)) on an item was read as unconditional")]
+    fn cfg_attr_condition_reads_transforming_cfg_payloads() {
+        let source = r#"
+#[cfg_attr(feature = "p", cfg(feature = "q"))]
+use gated::item;
+
+#[cfg_attr(feature = "p", cfg(feature = "q"), cfg(feature = "r"))]
+use multi::item;
+
+#[cfg_attr(feature = "p", cfg_attr(feature = "q", cfg(feature = "r")))]
+use nested::item;
+
+#[cfg_attr(docsrs, doc(cfg(feature = "x")))]
+use documented::item;
+
+#[cfg_attr(feature = "q", allow(dead_code))]
+use inert::item;
+
+#[cfg_attr(unix,)]
+use empty_payload::item;
+
+#[r#cfg_attr(feature = "p", r#cfg(feature = "q"))]
+use raw::item;
+
+#[cfg(feature = "a")]
+#[cfg_attr(feature = "p", cfg(feature = "q"))]
+use combined::item;
+
+#[cfg_attr(not(), cfg(any()))]
+use malformed::item;
+"#;
+        let tree = parse_rust_tree_uncached(source).expect("parse Rust fixture");
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let declarations = root
+            .named_children(&mut cursor)
+            .filter(|node| unwrap_attributes(*node).kind() == "use_declaration")
+            .collect::<Vec<_>>();
+        assert_eq!(declarations.len(), 9);
+        let conditions = declarations
+            .iter()
+            .map(|declaration| rust_cfg_condition(*declaration, source))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            conditions[0].to_string(),
+            r#"any(not(feature = "p"), feature = "q")"#
+        );
+        assert_eq!(
+            conditions[1].to_string(),
+            r#"any(not(feature = "p"), all(feature = "q", feature = "r"))"#
+        );
+        assert_eq!(
+            conditions[2].to_string(),
+            r#"any(not(feature = "p"), any(not(feature = "q"), feature = "r"))"#
+        );
+        assert_eq!(conditions[3], RustCfgCondition::Always);
+        assert_eq!(conditions[4], RustCfgCondition::Always);
+        // `#[cfg_attr(unix,)]` is valid Rust with no payload; rustc warns that
+        // it expands to no attributes, so the item stays unconditional.
+        assert_eq!(conditions[5], RustCfgCondition::Always);
+        assert_eq!(conditions[6], conditions[0]);
+        assert_eq!(
+            conditions[7].to_string(),
+            r#"all(feature = "a", any(not(feature = "p"), feature = "q"))"#
+        );
+        assert_eq!(conditions[8], RustCfgCondition::Unknown);
+    }
+
+    #[test]
+    #[hardwon("#16703: an unsafe(...) cfg_attr payload made the item Unknown")]
+    fn cfg_attr_non_cfg_payloads_of_any_syntax_are_unconditional() {
+        let source = r#"
+#[cfg_attr(any(), unsafe(no_mangle))]
+pub extern "C" fn exported() {}
+
+#[cfg_attr(not(test), unsafe(export_name = "renamed"))]
+pub extern "C" fn renamed() {}
+
+#[cfg_attr(feature = "serde", ::serde::skip)]
+pub fn absolute_path() {}
+
+#[cfg_attr(feature = "p", unsafe(no_mangle), cfg(feature = "q"))]
+pub fn with_sibling_cfg() {}
+"#;
+        let tree = parse_rust_tree_uncached(source).expect("parse Rust fixture");
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let functions = root
+            .named_children(&mut cursor)
+            .filter(|node| unwrap_attributes(*node).kind() == "function_item")
+            .collect::<Vec<_>>();
+        assert_eq!(functions.len(), 4);
+        let conditions = functions
+            .iter()
+            .map(|function| rust_cfg_condition(*function, source))
+            .collect::<Vec<_>>();
+        assert_eq!(conditions[0], RustCfgCondition::Always);
+        assert_eq!(conditions[1], RustCfgCondition::Always);
+        assert_eq!(conditions[2], RustCfgCondition::Always);
+        // The non-cfg sibling is skipped, so the cfg payload still gates.
+        assert_eq!(
+            conditions[3].to_string(),
+            r#"any(not(feature = "p"), feature = "q")"#
+        );
+    }
+
+    #[test]
+    #[hardwon("#16619: nested cfg_attr payloads re-entered the parser recursively")]
+    fn cfg_attr_nesting_is_stack_safe() {
+        // The deeper case would be quadratic if a nested payload's postfix
+        // instructions were copied per enclosing level.
+        for levels in [3000usize, 20_000] {
+            let mut source = String::from("#[");
+            for level in 0..levels {
+                source.push_str(&format!("cfg_attr(p{level}, "));
+            }
+            source.push_str(&format!("cfg(p{levels})"));
+            for _ in 0..levels {
+                source.push(')');
+            }
+            source.push_str("]\nuse nested::item;\n");
+            let tree = parse_rust_tree_uncached(&source).expect("parse deep cfg_attr fixture");
+            let root = tree.root_node();
+            let declaration = root
+                .named_children(&mut root.walk())
+                .find(|node| unwrap_attributes(*node).kind() == "use_declaration")
+                .expect("use declaration");
+            let condition = rust_cfg_condition(declaration, source.as_str());
+            // Each enclosing cfg_attr adds its predicate, a Not and the Any;
+            // the innermost one also holds its cfg payload and the disjunction.
+            let RustCfgCondition::Expression(instructions) = condition else {
+                panic!("deep cfg_attr condition is an expression");
+            };
+            assert_eq!(instructions.len(), 3 * levels + 1);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#16619: a malformed cfg payload under a false cfg_attr guard was read as whole-item Unknown"
+    )]
+    fn cfg_attr_malformed_payload_is_discharged_by_a_false_guard() {
+        use crate::cfg::crate_activation;
+        use crate::selected_context::RustSelectedActivation;
+        use std::collections::BTreeSet;
+
+        let source = r#"
+#[cfg_attr(any(), cfg(not()))]
+use false_guard::item;
+
+#[cfg_attr(all(), cfg(not()))]
+use true_guard::item;
+
+#[cfg_attr(not(), cfg(any()))]
+use malformed_guard::item;
+
+#[cfg_attr(any(), cfg)]
+use bare_cfg_false_guard::item;
+
+#[cfg_attr(all(), cfg)]
+use bare_cfg_true_guard::item;
+"#;
+        let tree = parse_rust_tree_uncached(source).expect("parse Rust fixture");
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let declarations = root
+            .named_children(&mut cursor)
+            .filter(|node| unwrap_attributes(*node).kind() == "use_declaration")
+            .collect::<Vec<_>>();
+        assert_eq!(declarations.len(), 5);
+        let conditions = declarations
+            .iter()
+            .map(|declaration| rust_cfg_condition(*declaration, source))
+            .collect::<Vec<_>>();
+        // rustc never expands or validates a payload under a false guard, so
+        // the malformed payload is an Unknown leaf that the implication
+        // discharges.
+        assert_eq!(conditions[0].to_string(), "any(not(any()), <unknown>)");
+        assert_eq!(
+            crate_activation(&BTreeSet::new(), &conditions[0]),
+            RustSelectedActivation::Active
+        );
+        // A true guard expands the payload, so the item stays Unknown.
+        assert_eq!(
+            crate_activation(&BTreeSet::new(), &conditions[1]),
+            RustSelectedActivation::Unknown
+        );
+        // A malformed guard is not a valid cfg_attr at all: whole-item Unknown.
+        assert_eq!(conditions[2], RustCfgCondition::Unknown);
+        // A bare `cfg` payload is malformed too, and equally lazy: rustc only
+        // rejects it when the guard holds.
+        assert_eq!(conditions[3], conditions[0]);
+        assert_eq!(
+            crate_activation(&BTreeSet::new(), &conditions[3]),
+            RustSelectedActivation::Active
+        );
+        assert_eq!(conditions[4].to_string(), "any(not(all()), <unknown>)");
+        assert_eq!(
+            crate_activation(&BTreeSet::new(), &conditions[4]),
+            RustSelectedActivation::Unknown
         );
     }
 
@@ -4795,8 +6735,8 @@ fn rust_use_statements_with(
     // minus its byte-position pruning: a pruned-away subtree can only hold
     // statements the visibility filter rejects, so filtering this complete
     // index reproduces the pruned walk's output exactly.
-    let mut stack = vec![(root, None, None)];
-    while let Some((raw_node, mod_range, scope_range)) = stack.pop() {
+    let mut stack = vec![(root, None, None, (root.start_byte(), root.end_byte()))];
+    while let Some((raw_node, mod_range, scope_range, binding_scope)) = stack.pop() {
         let node = unwrap_attributes(raw_node);
         if matches!(node.kind(), "use_declaration" | "extern_crate_declaration") {
             let imports = if node.kind() == "use_declaration" {
@@ -4827,9 +6767,11 @@ fn rust_use_statements_with(
                                 })
                     })
                 },
+                declaration_range: (node.start_byte(), node.end_byte()),
                 imports,
                 mod_range,
                 scope_range,
+                binding_scope,
             });
             continue;
         }
@@ -4843,14 +6785,48 @@ fn rust_use_statements_with(
         } else {
             scope_range
         };
+        let child_binding_scope = if node.kind() == "block"
+            || (node.kind() == "declaration_list"
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "mod_item"))
+        {
+            (node.start_byte(), node.end_byte())
+        } else {
+            binding_scope
+        };
         let mut cursor = node.walk();
         let children = node.named_children(&mut cursor).collect::<Vec<_>>();
-        stack.extend(
-            children
-                .into_iter()
-                .rev()
-                .map(|child| (child, child_mod_range, child_scope_range)),
-        );
+        stack.extend(children.into_iter().rev().map(|child| {
+            (
+                child,
+                child_mod_range,
+                child_scope_range,
+                child_binding_scope,
+            )
+        }));
+    }
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::default();
+    for (index, statement) in statements.iter().enumerate() {
+        for import in statement
+            .imports
+            .iter()
+            .filter(|import| !import.is_wildcard)
+        {
+            if let Some(local) = import.local_name() {
+                let indices = by_name
+                    .entry(
+                        brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                            local,
+                        )
+                        .to_owned(),
+                    )
+                    .or_default();
+                if indices.last() != Some(&index) {
+                    indices.push(index);
+                }
+            }
+        }
     }
     let has_namespace_globs = statements.iter().any(|statement| {
         !statement.attributed
@@ -4869,6 +6845,7 @@ fn rust_use_statements_with(
             value: RustUseInventory {
                 statements,
                 has_namespace_globs,
+                by_name,
             },
         },
     )
@@ -4930,6 +6907,7 @@ pub fn has_glob_imports_in_tree_with(
 }
 
 /// Whether a bare prelude name has no visible item or import binding.
+/// In the `"value"` namespace a type-only item does not shadow the name.
 /// A glob is harmless only when the caller proves its export closure absent.
 /// Reuses the lexical indexes rather than walking imports for each proof.
 pub fn prelude_name_is_unbound_with(
@@ -4938,13 +6916,19 @@ pub fn prelude_name_is_unbound_with(
     source: &str,
     reference_byte: usize,
     name: &str,
+    namespace: &str,
     mut glob_is_absent: impl FnMut(&ImportInfo) -> bool,
 ) -> bool {
     use crate::imports::{RustImportBindingName, rust_import_binding_name};
     // Item and import binders are indexed without the raw prefix, so compare
     // the written name the same way (`r#String` names `String`).
     let name = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(name);
-    if rust_lexical_scope_index_with(caches, source).item_bound_at(name, reference_byte) {
+    let index = rust_lexical_scope_index_with(caches, source);
+    let item_bound = match namespace {
+        "value" => index.value_item_bound_at(name, reference_byte),
+        _ => index.item_bound_at(name, reference_byte),
+    };
+    if item_bound {
         return false;
     }
     let reference_mod_range = enclosing_mod_item_range_at(root, reference_byte);
@@ -4968,6 +6952,628 @@ pub fn prelude_name_is_unbound_with(
     true
 }
 
+/// Whether a relative extern-prelude crate root `root_name` at `reference_byte`
+/// survives every glob import visible in its scope (#16741).
+///
+/// Every visible namespace glob import (excluding `extern crate` macro-use
+/// declarations) must either:
+/// - be certified in its binding scope by c43's E0659 certificate:
+///   (a) an unconditional relative `use` declaration in that scope (or an
+///   unconditional enclosed block in the same module without an intervening
+///   local shadow or expansion-dependent binding) whose first path segment
+///   matches `root_name`, or
+///   (b) an unconditional relative `root_name::...!(...)` macro invocation in
+///   that scope (or such an enclosed block); or
+/// - provably lack a type-namespace binding of `root_name` (`glob_is_absent`
+///   returns `true`, i.e. `RustGlobNameAbsence::ClosedAbsent`).
+///
+/// Any unknown, unindexed, open, or attributed glob that is not certified fails
+/// closed (`false`).
+pub fn relative_extern_root_survives_globs_with(
+    caches: &RustLexicalCaches,
+    root: Node<'_>,
+    source: &str,
+    reference_byte: usize,
+    root_name: &str,
+    mut glob_is_absent: impl FnMut(&ImportInfo) -> bool,
+) -> bool {
+    let root_name =
+        brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(root_name);
+    // `std`, `core`, and `alloc` roots are owned by #16487 (R1/R2); #16741
+    // guards only non-standard extern-prelude crate roots.
+    if matches!(root_name, "std" | "core" | "alloc") {
+        return true;
+    }
+    let reference_mod_range = enclosing_mod_item_range_at(root, reference_byte);
+    let inventory = rust_use_statements_with(caches, root, source);
+    let mut certified_by_scope: Option<Arc<Accounted<SourceCached<GlobCertifiedRoots>>>> = None;
+    for statement in inventory.iter() {
+        if !use_statement_visible_at(
+            reference_byte,
+            reference_mod_range,
+            statement.mod_range,
+            statement.scope_range,
+        ) {
+            continue;
+        }
+        for import in &statement.imports {
+            let is_namespace_glob = import.is_wildcard
+                && import
+                    .path
+                    .as_ref()
+                    .is_none_or(|path| path.kind != Some(StructuredImportPathKind::ExternCrate));
+            if !is_namespace_glob {
+                continue;
+            }
+            let certified_map = certified_by_scope
+                .get_or_insert_with(|| glob_certified_roots_with(caches, root, source, &inventory));
+            let certified = certified_map
+                .value
+                .get(&statement.binding_scope)
+                .is_some_and(|roots| {
+                    roots
+                        .binary_search_by(|name| name.as_str().cmp(root_name))
+                        .is_ok()
+                });
+            if certified {
+                continue;
+            }
+            if !glob_is_absent(import) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn glob_certified_roots_with(
+    caches: &RustLexicalCaches,
+    root: Node<'_>,
+    source: &str,
+    inventory: &RustUseInventory,
+) -> Arc<Accounted<SourceCached<GlobCertifiedRoots>>> {
+    let key = (SourceKey::of(source), root.id());
+    if let Some(cached) = caches
+        .glob_certified_roots
+        .get(&key)
+        .filter(|cached| cached.source.as_ref() == source)
+    {
+        return cached;
+    }
+    let value = build_glob_certified_roots(&inventory.statements, root, source);
+    caches.glob_certified_roots.keep(
+        key,
+        SourceCached {
+            source: Arc::from(source),
+            value,
+        },
+    )
+}
+
+fn contains_glob_scope(glob_ranges: &[(usize, usize)], range: (usize, usize)) -> bool {
+    let mut idx = glob_ranges.partition_point(|&(start, _)| start < range.0);
+    while let Some(&(start, end)) = glob_ranges.get(idx) {
+        if start > range.1 {
+            return false;
+        }
+        if end <= range.1 {
+            return true;
+        }
+        // Only ancestors sharing `start == range.0` with a larger `end` can
+        // precede inner scopes starting inside `range`.
+        if start > range.0 {
+            return false;
+        }
+        idx += 1;
+    }
+    false
+}
+
+enum NestedBlockProp {
+    AllMinusShadows(Vec<String>),
+    OnlyRoot(Option<String>),
+}
+
+fn nested_block_propagation(
+    block: Node<'_>,
+    statements: &[RustUseStatement],
+    by_binding_scope: &HashMap<(usize, usize), Vec<usize>>,
+    source: &str,
+) -> NestedBlockProp {
+    // Reject certificates from nested blocks whose expansion-dependent items
+    // (statement/item macros, `cfg_attr`, or any attribute that may expand,
+    // including custom `#[derive(...)]` which can emit sibling items) could
+    // introduce a local module or import shadowing the outer glob.
+    let mut child_cursor = block.walk();
+    let mut has_expanding_child = false;
+    let mut direct_macro_count = 0usize;
+    let mut sole_macro: Option<(Node<'_>, Node<'_>)> = None;
+    for raw_child in block.named_children(&mut child_cursor) {
+        let child_expands = if matches!(raw_child.kind(), "attribute_item" | "inner_attribute_item")
+        {
+            crate::syntax::attribute_item_has_path(raw_child, source, "cfg_attr")
+                || crate::resolution::rust_attribute_item_can_expand(raw_child, source)
+        } else {
+            crate::syntax::item_has_path_attribute(raw_child, source, "cfg_attr")
+                || crate::syntax::outer_attributes(raw_child)
+                    .any(|attr| crate::resolution::rust_attribute_item_can_expand(attr, source))
+        };
+        if child_expands {
+            has_expanding_child = true;
+            break;
+        }
+        if let Some(macro_node) = direct_statement_macro(raw_child) {
+            direct_macro_count += 1;
+            if direct_macro_count == 1 {
+                sole_macro = Some((raw_child, macro_node));
+            }
+        }
+    }
+    if has_expanding_child || direct_macro_count > 1 {
+        return NestedBlockProp::OnlyRoot(None);
+    }
+    let block_shadows = collect_block_written_shadows(block, statements, by_binding_scope, source);
+    if direct_macro_count == 1 {
+        // One statement macro in the block cannot be shadowed by any sibling
+        // macro expansion, so it may still certify its own relative root, but
+        // nothing else in the block can be trusted.
+        let sole_root = sole_macro.and_then(|(raw_stmt, macro_node)| {
+            (node_is_unconditional_in_scope(raw_stmt, source)
+                && node_is_unconditional_in_scope(macro_node, source))
+            .then(|| relative_macro_invocation_root(macro_node, source))
+            .flatten()
+            .filter(|norm| !block_shadows.iter().any(|shadow| shadow == norm))
+            .map(str::to_owned)
+        });
+        return NestedBlockProp::OnlyRoot(sole_root);
+    }
+    NestedBlockProp::AllMinusShadows(block_shadows)
+}
+
+fn build_glob_certified_roots(
+    statements: &[RustUseStatement],
+    root: Node<'_>,
+    source: &str,
+) -> HashMap<(usize, usize), Vec<String>> {
+    let mut glob_scopes: HashSet<(usize, usize)> = HashSet::new();
+    for statement in statements {
+        let has_namespace_glob = statement.imports.iter().any(|import| {
+            import.is_wildcard
+                && import
+                    .path
+                    .as_ref()
+                    .is_none_or(|path| path.kind != Some(StructuredImportPathKind::ExternCrate))
+        });
+        if has_namespace_glob {
+            glob_scopes.insert(statement.binding_scope);
+        }
+    }
+    if glob_scopes.is_empty() {
+        return HashMap::default();
+    }
+    let mut glob_ranges: Vec<(usize, usize)> = glob_scopes.iter().copied().collect();
+    glob_ranges.sort_unstable();
+
+    let mut by_decl_range: HashMap<(usize, usize), usize> = HashMap::default();
+    let mut by_binding_scope: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
+    for (index, statement) in statements.iter().enumerate() {
+        by_decl_range.insert(statement.declaration_range, index);
+        by_binding_scope
+            .entry(statement.binding_scope)
+            .or_default()
+            .push(index);
+    }
+
+    struct CertFrame {
+        certs: HashSet<String>,
+        record_scope: Option<(usize, usize)>,
+        propagate_to_parent: bool,
+        shadow_on_exit: Vec<String>,
+        parent_override: Option<Option<String>>,
+    }
+
+    enum WalkStep<'tree> {
+        Enter { node: Node<'tree>, active: bool },
+        ExitFrame,
+    }
+
+    let mut result: HashMap<(usize, usize), Vec<String>> = HashMap::default();
+    let mut frames: Vec<CertFrame> = Vec::new();
+    let mut stack: Vec<WalkStep<'_>> = vec![WalkStep::Enter {
+        node: root,
+        active: false,
+    }];
+
+    while let Some(step) = stack.pop() {
+        let (raw_node, active) = match step {
+            WalkStep::ExitFrame => {
+                let mut frame = frames.pop().expect("balanced cert frame");
+                if let Some(scope_range) = frame.record_scope {
+                    let mut roots: Vec<String> = frame.certs.iter().cloned().collect();
+                    roots.sort_unstable();
+                    result.insert(scope_range, roots);
+                }
+                if frame.propagate_to_parent
+                    && let Some(parent) = frames.last_mut()
+                {
+                    if let Some(override_root) = frame.parent_override {
+                        if let Some(root_name) = override_root {
+                            parent.certs.insert(root_name);
+                        }
+                    } else {
+                        for shadow in &frame.shadow_on_exit {
+                            frame.certs.remove(shadow);
+                        }
+                        if parent.certs.len() < frame.certs.len() {
+                            std::mem::swap(&mut parent.certs, &mut frame.certs);
+                        }
+                        parent.certs.extend(frame.certs);
+                    }
+                }
+                continue;
+            }
+            WalkStep::Enter { node, active } => (node, active),
+        };
+
+        let raw_range = (raw_node.start_byte(), raw_node.end_byte());
+        let has_glob_inside = contains_glob_scope(&glob_ranges, raw_range);
+        if !active && !has_glob_inside {
+            continue;
+        }
+
+        let node = unwrap_attributes(raw_node);
+        match node.kind() {
+            "macro_definition" | "token_tree" | "attribute_item" | "inner_attribute_item" => {
+                continue;
+            }
+            _ => {}
+        }
+
+        let node_range = (node.start_byte(), node.end_byte());
+        let is_self_glob = matches!(node.kind(), "source_file" | "declaration_list" | "block")
+            && glob_scopes.contains(&node_range);
+        let unconditional = node_is_unconditional_in_scope(raw_node, source)
+            && (node == raw_node || node_is_unconditional_in_scope(node, source));
+
+        if !is_self_glob && !unconditional {
+            if has_glob_inside {
+                let mut child_cursor = node.walk();
+                let children = node.named_children(&mut child_cursor).collect::<Vec<_>>();
+                stack.extend(children.into_iter().rev().map(|child| WalkStep::Enter {
+                    node: child,
+                    active: false,
+                }));
+            }
+            continue;
+        }
+
+        match node.kind() {
+            "mod_item" => {
+                if has_glob_inside {
+                    let mut child_cursor = node.walk();
+                    let children = node.named_children(&mut child_cursor).collect::<Vec<_>>();
+                    stack.extend(children.into_iter().rev().map(|child| WalkStep::Enter {
+                        node: child,
+                        active: false,
+                    }));
+                }
+            }
+            "source_file" | "declaration_list" => {
+                if is_self_glob {
+                    frames.push(CertFrame {
+                        certs: HashSet::new(),
+                        record_scope: Some(node_range),
+                        propagate_to_parent: false,
+                        shadow_on_exit: Vec::new(),
+                        parent_override: None,
+                    });
+                    stack.push(WalkStep::ExitFrame);
+                    let mut child_cursor = node.walk();
+                    let children = node.named_children(&mut child_cursor).collect::<Vec<_>>();
+                    stack.extend(children.into_iter().rev().map(|child| WalkStep::Enter {
+                        node: child,
+                        active: true,
+                    }));
+                } else if has_glob_inside {
+                    let mut child_cursor = node.walk();
+                    let children = node.named_children(&mut child_cursor).collect::<Vec<_>>();
+                    stack.extend(children.into_iter().rev().map(|child| WalkStep::Enter {
+                        node: child,
+                        active: false,
+                    }));
+                }
+            }
+            "use_declaration" => {
+                if active
+                    && let Some(frame) = frames.last_mut()
+                    && let Some(&index) = by_decl_range.get(&node_range)
+                {
+                    for import in &statements[index].imports {
+                        if import.is_global {
+                            continue;
+                        }
+                        let Some(path) = import.path.as_ref() else {
+                            continue;
+                        };
+                        if path.kind == Some(StructuredImportPathKind::ExternCrate) {
+                            continue;
+                        }
+                        let Some(first) = path.segments.first() else {
+                            continue;
+                        };
+                        let norm =
+                            brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                                first,
+                            );
+                        if !norm.is_empty()
+                            && !matches!(
+                                norm,
+                                "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc"
+                            )
+                        {
+                            frame.certs.insert(norm.to_owned());
+                        }
+                    }
+                }
+            }
+            "macro_invocation" => {
+                if active
+                    && let Some(frame) = frames.last_mut()
+                    && let Some(norm) = relative_macro_invocation_root(node, source)
+                {
+                    frame.certs.insert(norm.to_owned());
+                }
+            }
+            "block" => {
+                let propagate = active && unconditional;
+                if !is_self_glob && !propagate {
+                    if has_glob_inside {
+                        let mut child_cursor = node.walk();
+                        let children = node.named_children(&mut child_cursor).collect::<Vec<_>>();
+                        stack.extend(children.into_iter().rev().map(|child| WalkStep::Enter {
+                            node: child,
+                            active: false,
+                        }));
+                    }
+                    continue;
+                }
+                if !is_self_glob {
+                    match nested_block_propagation(node, statements, &by_binding_scope, source) {
+                        NestedBlockProp::OnlyRoot(opt_root) => {
+                            if let Some(root_name) = opt_root
+                                && let Some(frame) = frames.last_mut()
+                            {
+                                frame.certs.insert(root_name);
+                            }
+                            if has_glob_inside {
+                                let mut child_cursor = node.walk();
+                                let children =
+                                    node.named_children(&mut child_cursor).collect::<Vec<_>>();
+                                stack.extend(children.into_iter().rev().map(|child| {
+                                    WalkStep::Enter {
+                                        node: child,
+                                        active: false,
+                                    }
+                                }));
+                            }
+                        }
+                        NestedBlockProp::AllMinusShadows(shadows) => {
+                            if !shadows.is_empty() {
+                                frames.push(CertFrame {
+                                    certs: HashSet::new(),
+                                    record_scope: None,
+                                    propagate_to_parent: true,
+                                    shadow_on_exit: shadows,
+                                    parent_override: None,
+                                });
+                                stack.push(WalkStep::ExitFrame);
+                            }
+                            let mut child_cursor = node.walk();
+                            let children =
+                                node.named_children(&mut child_cursor).collect::<Vec<_>>();
+                            stack.extend(children.into_iter().rev().map(|child| WalkStep::Enter {
+                                node: child,
+                                active: true,
+                            }));
+                        }
+                    }
+                } else {
+                    let (shadow_on_exit, parent_override) = if propagate {
+                        match nested_block_propagation(node, statements, &by_binding_scope, source)
+                        {
+                            NestedBlockProp::OnlyRoot(opt_root) => (Vec::new(), Some(opt_root)),
+                            NestedBlockProp::AllMinusShadows(shadows) => (shadows, None),
+                        }
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    frames.push(CertFrame {
+                        certs: HashSet::new(),
+                        record_scope: Some(node_range),
+                        propagate_to_parent: propagate,
+                        shadow_on_exit,
+                        parent_override,
+                    });
+                    stack.push(WalkStep::ExitFrame);
+                    let mut child_cursor = node.walk();
+                    let children = node.named_children(&mut child_cursor).collect::<Vec<_>>();
+                    stack.extend(children.into_iter().rev().map(|child| WalkStep::Enter {
+                        node: child,
+                        active: true,
+                    }));
+                }
+            }
+            _ => {
+                if active {
+                    let mut type_params = Vec::new();
+                    collect_type_param_names(node, source, &mut type_params);
+                    if !type_params.is_empty() {
+                        frames.push(CertFrame {
+                            certs: HashSet::new(),
+                            record_scope: None,
+                            propagate_to_parent: true,
+                            shadow_on_exit: type_params,
+                            parent_override: None,
+                        });
+                        stack.push(WalkStep::ExitFrame);
+                    }
+                    let mut child_cursor = node.walk();
+                    let children = node.named_children(&mut child_cursor).collect::<Vec<_>>();
+                    stack.extend(children.into_iter().rev().map(|child| WalkStep::Enter {
+                        node: child,
+                        active: true,
+                    }));
+                } else if has_glob_inside {
+                    let mut child_cursor = node.walk();
+                    let children = node.named_children(&mut child_cursor).collect::<Vec<_>>();
+                    stack.extend(children.into_iter().rev().map(|child| WalkStep::Enter {
+                        node: child,
+                        active: false,
+                    }));
+                }
+            }
+        }
+    }
+    result
+}
+
+fn node_is_unconditional_in_scope(node: Node<'_>, source: &str) -> bool {
+    if rust_cfg_condition(node, source) != RustCfgCondition::Always
+        || crate::syntax::item_has_path_attribute(node, source, "cfg_attr")
+        || crate::syntax::outer_attributes(node).any(|attr| expanding_attribute(attr, source))
+    {
+        return false;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() != "inner_attribute_item" {
+            continue;
+        }
+        if rust_cfg_condition_from_attributes(std::iter::once(child), source)
+            != RustCfgCondition::Always
+            || crate::syntax::attribute_item_has_path(child, source, "cfg_attr")
+            || expanding_attribute(child, source)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_type_param_names(node: Node<'_>, source: &str, out: &mut Vec<String>) {
+    let Some(type_parameters) = node.child_by_field_name("type_parameters") else {
+        return;
+    };
+    let mut cursor = type_parameters.walk();
+    for param in type_parameters.named_children(&mut cursor) {
+        let param_name = match param.kind() {
+            "type_identifier" => Some(param),
+            "type_parameter" => param.child_by_field_name("name"),
+            "constrained_type_parameter" => param.child_by_field_name("left"),
+            "optional_type_parameter" => param.child_by_field_name("name"),
+            _ => None,
+        };
+        if let Some(ident) = param_name {
+            let name = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                crate::declarations::rust_node_text(ident, source),
+            );
+            if !name.is_empty() {
+                out.push(name.to_owned());
+            }
+        }
+    }
+}
+
+fn relative_macro_invocation_root<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let macro_path = node.child_by_field_name("macro")?;
+    if crate::graph_support::rust_path_is_leading_absolute(macro_path) {
+        return None;
+    }
+    let segments = crate::graph_support::rust_path_segments(macro_path)?;
+    if segments.len() < 2 {
+        return None;
+    }
+    let root = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+        crate::declarations::rust_node_text(segments[0], source),
+    );
+    (!root.is_empty()
+        && !matches!(
+            root,
+            "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc"
+        ))
+    .then_some(root)
+}
+
+fn direct_statement_macro<'tree>(raw_child: Node<'tree>) -> Option<Node<'tree>> {
+    let child = unwrap_attributes(raw_child);
+    if child.kind() == "macro_invocation" {
+        return Some(child);
+    }
+    if child.kind() == "expression_statement" {
+        let mut cursor = child.walk();
+        for inner in child.named_children(&mut cursor) {
+            let inner = unwrap_attributes(inner);
+            if inner.kind() == "macro_invocation" {
+                return Some(inner);
+            }
+        }
+    }
+    None
+}
+
+fn collect_block_written_shadows(
+    block: Node<'_>,
+    statements: &[RustUseStatement],
+    by_binding_scope: &HashMap<(usize, usize), Vec<usize>>,
+    source: &str,
+) -> Vec<String> {
+    let mut shadows = Vec::new();
+    let mut cursor = block.walk();
+    for raw_child in block.named_children(&mut cursor) {
+        let child = unwrap_attributes(raw_child);
+        if is_type_namespace_item(child)
+            && let Some(name) = child.child_by_field_name("name")
+        {
+            let norm = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                crate::declarations::rust_node_text(name, source),
+            );
+            if !norm.is_empty() {
+                shadows.push(norm.to_owned());
+            }
+        }
+    }
+    let block_range = (block.start_byte(), block.end_byte());
+    if let Some(indices) = by_binding_scope.get(&block_range) {
+        for &index in indices {
+            for import in &statements[index].imports {
+                if import.is_wildcard {
+                    continue;
+                }
+                let Some(local) = import.local_name() else {
+                    continue;
+                };
+                let norm =
+                    brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(local);
+                // A non-global `use root_name` (or `use root_name::{self}`) in this
+                // block still resolves `root_name` against the outer glob (E0659).
+                // Any other binding (`use other as root_name`, `use ::root_name`,
+                // or `extern crate root_name`) shadows the outer glob locally.
+                let resolves_outer_root = !import.is_global
+                    && import.path.as_ref().is_some_and(|path| {
+                        path.kind != Some(StructuredImportPathKind::ExternCrate)
+                            && path.segments.first().is_some_and(|first| {
+                                crate::imports::rust_binding_name_matches(first, norm)
+                            })
+                    });
+                if !resolves_outer_root && !norm.is_empty() {
+                    shadows.push(norm.to_owned());
+                }
+            }
+        }
+    }
+    shadows
+}
+
 /// What the `use` declarations visible at a reference bind a name to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RustVisibleUse {
@@ -4983,6 +7589,43 @@ pub enum RustVisibleUse {
     },
     /// Bound, but not to an item path: a namespace alias or a `self` import.
     Namespace,
+}
+
+/// Whether an enclosing block has a use that could bind the given name.
+/// A block's uses are visible to everything nested in it, including closures
+/// and nested `fn`, `impl` and `trait` items (rustc resolves a nested item's
+/// names through the enclosing block's anonymous module); only a nested `mod`
+/// starts a fresh scope, so the walk stops there.
+pub fn enclosing_block_use_may_bind(mut node: Node<'_>, source: &str, name: &str) -> bool {
+    use crate::imports::{
+        RustImportBindingName, rust_import_binding_name, rust_imports_from_use_declaration,
+    };
+    loop {
+        match node.kind() {
+            "block" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "use_declaration"
+                        && rust_imports_from_use_declaration(child, source)
+                            .iter()
+                            .any(|import| match rust_import_binding_name(import) {
+                                RustImportBindingName::Glob => true,
+                                RustImportBindingName::Named(bound) => bound == name,
+                                RustImportBindingName::Unnamed => false,
+                            })
+                    {
+                        return true;
+                    }
+                }
+            }
+            "mod_item" | "source_file" => return false,
+            _ => {}
+        }
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        node = parent;
+    }
 }
 
 /// Conservative macro-namespace import proof using the shared iterative scope index.
@@ -5192,6 +7835,91 @@ pub fn visible_import_declarations_in_tree_with(
         .collect()
 }
 
+/// The named imports and extern crates of one lexical scope that bind the root
+/// (see `root_binding_chain_at`), with the cfg each is written under.
+pub struct RootBindingImport {
+    pub import: brokk_bifrost_core::analyzer::model::ImportInfo,
+    /// The declaration's effective `#[cfg]`, including every enclosing item
+    /// and the crate's inner attributes. `Unknown` when a `#[cfg_attr(..)]` on
+    /// the declaration may rewrite it.
+    pub cfg_condition: RustCfgCondition,
+    /// An attribute on the declaration itself can expand, so what it binds
+    /// cannot be trusted.
+    pub rewritten: bool,
+}
+
+/// Whether an attribute can rewrite the item it is on. A derive only adds
+/// sibling items.
+fn expanding_attribute(attribute: Node<'_>, source: &str) -> bool {
+    crate::resolution::rust_attribute_item_can_expand(attribute, source)
+        && !crate::syntax::attribute_item_has_path(attribute, source, "derive")
+}
+
+fn scope_entry(
+    scopes: &mut std::collections::BTreeMap<(usize, usize), RootScopeBindings>,
+    range: (usize, usize),
+) -> &mut RootScopeBindings {
+    scopes.entry(range).or_insert_with(|| RootScopeBindings {
+        scope: range,
+        items: Vec::new(),
+        imports: Vec::new(),
+        hazards: Vec::new(),
+        rewritten: false,
+    })
+}
+
+/// A declaration's effective `#[cfg]`, including every enclosing item and the
+/// crate's inner attributes; `Unknown` when a `#[cfg_attr(..)]` on it may rewrite
+/// the cfg, which the cfg model does not expand.
+fn rust_declaration_cfg_condition(declaration: Node<'_>, source: &str) -> RustCfgCondition {
+    if crate::syntax::item_has_path_attribute(declaration, source, "cfg_attr") {
+        RustCfgCondition::Unknown
+    } else {
+        rust_effective_cfg_condition(declaration, source)
+    }
+}
+
+/// A type-namespace item binding the root, with the cfg it is written under.
+pub struct RootBindingItem {
+    pub cfg_condition: RustCfgCondition,
+}
+
+/// What one lexical scope contributes to the binding of a path root.
+pub struct RootScopeBindings {
+    /// The scope's byte range: a block, a module body or the file.
+    pub scope: (usize, usize),
+    /// Type-namespace items (module, struct, enum, union, trait, type alias)
+    /// of the name, each with its cfg.
+    pub items: Vec<RootBindingItem>,
+    pub imports: Vec<RootBindingImport>,
+    /// The cfg of each glob import or item or statement macro invocation that
+    /// could supply the name (empty: none). A live one is a hazard; a named
+    /// binding of the same scope still wins over it.
+    pub hazards: Vec<RustCfgCondition>,
+    /// The scope is the body of an item whose attribute can expand (an inline
+    /// module's own item included). Such an attribute rewrites the whole body,
+    /// the binding and the path with it, so nothing found here can be trusted.
+    pub rewritten: bool,
+}
+
+fn rust_use_declaration_at<'tree>(
+    root: Node<'tree>,
+    (start, end): (usize, usize),
+) -> Option<Node<'tree>> {
+    let mut node = root.descendant_for_byte_range(start, end);
+    while let Some(candidate) = node {
+        if matches!(
+            candidate.kind(),
+            "use_declaration" | "extern_crate_declaration"
+        ) && (candidate.start_byte(), candidate.end_byte()) == (start, end)
+        {
+            return Some(candidate);
+        }
+        node = candidate.parent();
+    }
+    None
+}
+
 /// Parser-owned paths of visible imports binding `name`, including aliases.
 pub fn visible_import_paths_in_tree_with(
     caches: &RustLexicalCaches,
@@ -5278,6 +8006,7 @@ pub fn check_allocated_lexical_regions() {
             value: RustUseInventory {
                 statements: Vec::with_capacity(8),
                 has_namespace_globs: false,
+                by_name: HashMap::default(),
             },
         };
         let bytes = weigh_use_statements(&(SourceKey::of(source), 0), &cached) as usize;
@@ -5286,4 +8015,58 @@ pub fn check_allocated_lexical_regions() {
             bytes,
         }
     });
+    check_region("rust.lexical.glob_certified_roots", || {
+        let mut by_scope: HashMap<(usize, usize), Vec<String>> = HashMap::default();
+        by_scope.insert((0, source.len()), vec!["cookie".to_owned()]);
+        let cached = SourceCached {
+            source: Arc::from(source),
+            value: by_scope,
+        };
+        let bytes = weigh_glob_certified_roots(&(SourceKey::of(source), 0), &cached) as usize;
+        Sample {
+            _cached: cached,
+            bytes,
+        }
+    });
+    check_region("rust.lexical.import_projections", || {
+        let root = tree.root_node();
+        let cached = SourceCached {
+            source: Arc::from(source),
+            value: RustImportProjection {
+                root_shape: (root.start_byte(), root.end_byte(), root.kind_id()),
+                imports: crate::imports::rust_import_projection(root, source, ""),
+            },
+        };
+        let bytes = weigh_import_projections(
+            &(SourceKey::of(source), ImportProjectionContext::of(&tree)),
+            &cached,
+        ) as usize;
+        Sample {
+            _cached: cached,
+            bytes,
+        }
+    });
+}
+
+#[cfg(test)]
+mod shared_owner_tests {
+    use super::*;
+
+    #[test]
+    fn lexical_owner_shares_and_releases_cached_tree() {
+        let budget = RetentionBudget::for_tests();
+        let baseline = budget.accounted_bytes();
+        let first = RustLexicalCaches::shared_for_budget(&budget);
+        let second = RustLexicalCaches::shared_for_budget(&budget);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(parse_rust_tree_with(&first, "fn example() {}\n").is_some());
+        let populated = budget.accounted_bytes();
+        assert!(populated > baseline);
+        assert!(parse_rust_tree_with(&second, "fn example() {}\n").is_some());
+        assert_eq!(budget.accounted_bytes(), populated);
+        drop(first);
+        drop(second);
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), baseline);
+    }
 }

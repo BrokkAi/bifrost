@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,173 @@ use crate::analyzer::semantic_model::{
     DependencyPackProduction, DependencyProvenance, ExactArtifact, Locator, ProducerDiagnostic,
     ProducerDiagnosticSeverity, SuppressedDiagnostics, read_exact_artifact_while,
 };
+
+/// Package names paired with their sorted distinct raw lock versions.
+pub type AmbiguousPackageVersions = Vec<(String, Vec<String>)>;
+
+/// Attach activation-only ambiguity to all matching package evidence rows.
+pub fn block_ambiguous_packages(
+    rows: &mut [crate::analyzer::semantic_model::ResolvedDependency],
+    ecosystem: &str,
+    ambiguous: &[(String, Vec<String>)],
+) {
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock;
+    let mut packages = std::collections::HashMap::new();
+    for (name, versions) in ambiguous {
+        packages.entry(name.as_str()).or_insert(versions);
+    }
+    for row in rows {
+        if row.evidence.ecosystem != ecosystem {
+            continue;
+        }
+        if let Some(package) = &row.evidence.package
+            && let Some(versions) = packages.get(package.name.as_str())
+        {
+            row.evidence.authored_block = Some(AuthoredActivationBlock::ambiguous_locked_versions(
+                (*versions).clone(),
+            ));
+        }
+    }
+}
+
+/// All observed raw versions count, including non-activating observations.
+pub fn ambiguous_package_versions<P: AsRef<str>, V: AsRef<str>, R>(
+    observations: &[(P, V, Option<R>)],
+) -> AmbiguousPackageVersions {
+    let mut packages = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for (package, version, _) in observations {
+        packages
+            .entry(package.as_ref())
+            .or_default()
+            .insert(version.as_ref());
+    }
+    packages
+        .into_iter()
+        .filter_map(|(package, versions)| {
+            (versions.len() >= 2).then(|| {
+                (
+                    package.to_owned(),
+                    versions.into_iter().map(str::to_owned).collect(),
+                )
+            })
+        })
+        .collect()
+}
+
+/// What workspace-wide activation decides for one package.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PackageVersionActivation<V, R> {
+    /// Every observation names this one version, with activating rows in observation order.
+    Unique { version: V, rows: Vec<R> },
+    /// More than one distinct version, sorted and deduplicated; nothing activates.
+    Ambiguous(Vec<V>),
+}
+
+/// Group activation observations across the workspace. One version's models would
+/// apply to code loading another, so callers report
+/// `<ecosystem>.lockfile.ambiguous_activation` for ambiguous packages. `None`
+/// observations block activation but do not themselves activate a row. Packages
+/// without activating rows are omitted; packages are returned in ascending order.
+pub fn workspace_version_activations<P: Ord, V: Ord, R>(
+    observations: impl IntoIterator<Item = (P, V, Option<R>)>,
+) -> Vec<(P, PackageVersionActivation<V, R>)> {
+    let mut packages = BTreeMap::<P, (BTreeSet<V>, Vec<R>)>::new();
+    for (package, version, row) in observations {
+        let (versions, rows) = packages.entry(package).or_default();
+        versions.insert(version);
+        if let Some(row) = row {
+            rows.push(row);
+        }
+    }
+    packages
+        .into_iter()
+        .filter_map(|(package, (versions, rows))| {
+            if rows.is_empty() {
+                return None;
+            }
+            let mut versions = versions.into_iter().collect::<Vec<_>>();
+            let result = if versions.len() == 1 {
+                PackageVersionActivation::Unique {
+                    version: versions
+                        .pop()
+                        .expect("a package with activating rows has a version"),
+                    rows,
+                }
+            } else {
+                PackageVersionActivation::Ambiguous(versions)
+            };
+            Some((package, result))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod version_activation_tests {
+    use super::{PackageVersionActivation::*, workspace_version_activations};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19791: non-activating lock observations must block raw version splits"
+    )]
+    fn raw_ambiguity_includes_nonactivating_observations() {
+        let observations = [
+            ("rack", "7.0.8", Some(())),
+            ("rack", "7.0.8.1", None),
+            ("npm", "1.0.0", Some(())),
+            ("npm", "non-semver", None),
+            ("pre", "1.0.0.rc1", None),
+            ("pre", "1.0.0", None),
+        ];
+        let result = super::ambiguous_package_versions(&observations);
+        assert_eq!(
+            result,
+            vec![
+                ("npm".into(), vec!["1.0.0".into(), "non-semver".into()]),
+                ("pre".into(), vec!["1.0.0".into(), "1.0.0.rc1".into()]),
+                ("rack".into(), vec!["7.0.8".into(), "7.0.8.1".into()])
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_versions_and_preserves_activating_order() {
+        let observations = [
+            ("z", 1, Some("first")),
+            ("a", 3, Some("a")),
+            ("z", 1, None),
+            ("z", 1, Some("second")),
+            ("b", 3, Some("b")),
+            ("b", 1, None),
+            ("b", 3, None),
+            ("c", 1, None),
+            ("c", 2, None),
+            ("d", 2, Some("d")),
+            ("d", 1, Some("e")),
+            ("d", 2, None),
+        ];
+        assert_eq!(
+            workspace_version_activations(observations),
+            vec![
+                (
+                    "a",
+                    Unique {
+                        version: 3,
+                        rows: vec!["a"]
+                    }
+                ),
+                ("b", Ambiguous(vec![1, 3])),
+                ("d", Ambiguous(vec![1, 2])),
+                (
+                    "z",
+                    Unique {
+                        version: 1,
+                        rows: vec!["first", "second"]
+                    }
+                ),
+            ]
+        );
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ExternalDiscoveryReads {
@@ -351,6 +519,43 @@ pub fn resolve_dependency_path(root: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Host filesystem root for external build/dependency inputs of `project`.
+///
+/// A live-disk project (`host_external_context()` is `None`) uses `project.root()`.
+/// A tree-backed project uses its explicit `HostExternalContext::host_root`, or
+/// returns `None` when hostless so callers never probe the synthetic `project.root()`.
+#[doc(hidden)]
+pub fn host_external_root(project: &dyn crate::analyzer::Project) -> Option<&Path> {
+    match project.host_external_context() {
+        None => Some(project.root()),
+        Some(host) => host.host_root.as_deref(),
+    }
+}
+
+/// Resolve an external dependency/artifact path for `project`.
+///
+/// Relative paths resolve against [`host_external_root`], returning `None` for
+/// hostless tree projects. Absolute paths are returned as-is except when a
+/// hostless tree project is given a path beneath its own synthetic root.
+#[doc(hidden)]
+pub fn resolve_host_external_path(
+    project: &dyn crate::analyzer::Project,
+    path: &Path,
+) -> Option<PathBuf> {
+    if path.is_absolute() {
+        if project
+            .host_external_context()
+            .is_some_and(|ctx| ctx.host_root.is_none())
+            && path.starts_with(project.root())
+        {
+            return None;
+        }
+        Some(path.to_path_buf())
+    } else {
+        host_external_root(project).map(|root| root.join(path))
+    }
+}
+
 #[doc(hidden)]
 pub fn dependency_provenance_entry(key: &str, value: impl ToString) -> DependencyProvenance {
     DependencyProvenance {
@@ -485,6 +690,114 @@ pub fn read_evidence_file_with_budget(
     Ok(artifact)
 }
 
+/// Diagnostic codes and wording for [`read_workspace_or_external_lockfile`].
+#[doc(hidden)]
+pub struct WorkspaceLockfileCodes<'a> {
+    pub ecosystem: &'a str,
+    pub path_escapes: &'a str,
+    pub read: &'a str,
+    pub cancelled: &'a str,
+}
+
+/// Read a configured lockfile and return its bytes and lower-hex SHA-256.
+///
+/// A workspace lockfile in a tree-backed project must come from the selected
+/// revision, so it is read through the project under the shared artifact budget.
+/// Any other path is read from disk by `read_external`, which owns the
+/// ecosystem's external-read recording.
+#[doc(hidden)]
+pub fn read_workspace_or_external_lockfile(
+    project: &dyn crate::analyzer::Project,
+    path: &Path,
+    limits: &DependencyPackLimits,
+    used: &mut u64,
+    cancellation: Option<&CancellationToken>,
+    codes: &WorkspaceLockfileCodes<'_>,
+    read_external: impl FnOnce(&mut u64) -> Result<ExactArtifact, DependencyPackDiagnostic>,
+) -> Result<(Vec<u8>, String), DependencyPackDiagnostic> {
+    if project.host_external_context().is_some()
+        && let Ok(relative) = path.strip_prefix(project.root())
+    {
+        if relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        }) {
+            return Err(dependency_diagnostic(
+                codes.path_escapes,
+                Some(path),
+                "workspace lockfile path escapes the project",
+            ));
+        }
+        if brokk_bifrost_core::cancellation::optional_is_cancelled(cancellation) {
+            return Err(cancelled_dependency_evidence_diagnostic(
+                codes.ecosystem,
+                codes.cancelled,
+                Some(path),
+            ));
+        }
+        let remaining = limits.max_total_artifact_bytes.saturating_sub(*used);
+        if remaining == 0 {
+            return Err(dependency_diagnostic(
+                "limit.total_artifact_bytes",
+                Some(path),
+                "lockfile evidence exceeds the aggregate byte limit",
+            ));
+        }
+        let cap = remaining.min(limits.producer.max_artifact_bytes);
+        let bytes = read_project_bounded_bytes(project, relative, cap)
+            .map_err(|message| dependency_diagnostic(codes.read, Some(path), message))?
+            .ok_or_else(|| {
+                dependency_diagnostic(codes.read, Some(path), "workspace lockfile is absent")
+            })?;
+        *used = used.saturating_add(bytes.len() as u64);
+        let digest = brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
+            &brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(&bytes),
+        );
+        return Ok((bytes, digest));
+    }
+    let artifact = read_external(used)?;
+    Ok((artifact.bytes().to_vec(), artifact.sha256().to_owned()))
+}
+
+/// Resolve the configured paths of ecosystem `evidence` for `project`.
+///
+/// `paths` yields the lockfile path and every other configured path, in the
+/// order they are checked. The lockfile path resolves against the project root.
+/// The other paths resolve against the project root for a live-disk project and
+/// against the host root for a tree-backed project; one with no host root
+/// refuses external discovery reads and fails with `unavailable_code`.
+#[doc(hidden)]
+pub fn rebase_evidence_paths<E: Clone>(
+    project: &dyn crate::analyzer::Project,
+    evidence: &E,
+    unavailable_code: &str,
+    paths: impl for<'a> Fn(&'a mut E) -> (&'a mut PathBuf, Vec<&'a mut PathBuf>),
+) -> Result<E, DependencyPackDiagnostic> {
+    let mut resolved = evidence.clone();
+    let (lockfile, others) = paths(&mut resolved);
+    *lockfile = resolve_dependency_path(project.root(), lockfile);
+    for path in others {
+        *path = if project.host_external_context().is_none() {
+            resolve_dependency_path(project.root(), path)
+        } else {
+            let relative = path.strip_prefix(project.root()).unwrap_or(path);
+            resolve_host_external_path(project, relative).ok_or_else(|| {
+                refuse_external_discovery_reads();
+                dependency_diagnostic(
+                    unavailable_code,
+                    Some(relative),
+                    "external dependency inputs are unavailable without a host root",
+                )
+            })?
+        };
+    }
+    Ok(resolved)
+}
+
 #[doc(hidden)]
 pub fn append_producer_diagnostics(
     bounded: &mut BoundedProducerDiagnostics,
@@ -496,6 +809,7 @@ pub fn append_producer_diagnostics(
 #[doc(hidden)]
 pub fn failed_dependency_pack_production(code: &str, message: &str) -> DependencyPackProduction {
     DependencyPackProduction {
+        loss_report: Default::default(),
         pack: None,
         diagnostics: vec![ProducerDiagnostic {
             severity: ProducerDiagnosticSeverity::Error,
@@ -560,6 +874,92 @@ pub fn read_bounded_declaration_file(
         refuse_external_discovery_reads();
     }
     result
+}
+
+/// Read a bounded workspace-relative declaration file from `project`.
+///
+/// For live-disk projects (`host_external_context()` is `None`), preserves
+/// [`read_bounded_declaration_file`] behavior beneath `project.root()`.
+/// For tree-backed projects, reads directly from the pinned tree via `Project`
+/// without touching ambient disk.
+#[doc(hidden)]
+pub fn read_project_bounded_declaration_file(
+    project: &dyn crate::analyzer::Project,
+    rel_path: &Path,
+    max_bytes: u64,
+) -> Result<Option<String>, String> {
+    if project.host_external_context().is_none() {
+        return read_bounded_declaration_file(&project.root().join(rel_path), max_bytes);
+    }
+    let result = match read_project_bounded_bytes_inner(project, rel_path, max_bytes)? {
+        None => Ok(None),
+        Some(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| format!("could not read declaration file: {error}")),
+    };
+    if result.is_err() {
+        refuse_external_discovery_reads();
+    }
+    result
+}
+
+/// Read bounded raw bytes of a workspace-relative file from a tree-backed `project`.
+///
+/// Returns `Ok(None)` when the path is proven absent in the tree, `Ok(Some(bytes))`
+/// when a regular file fits within `max_bytes`, and `Err` (marking external reads
+/// refused) when oversized, non-regular, refused, or unreadable.
+#[doc(hidden)]
+pub fn read_project_bounded_bytes(
+    project: &dyn crate::analyzer::Project,
+    rel_path: &Path,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let result = read_project_bounded_bytes_inner(project, rel_path, max_bytes);
+    if result.is_err() {
+        refuse_external_discovery_reads();
+    }
+    result
+}
+
+fn read_project_bounded_bytes_inner(
+    project: &dyn crate::analyzer::Project,
+    rel_path: &Path,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    let (file, kind) = project.lookup_literal(rel_path);
+    match kind {
+        WorkspacePathKind::Absent => Ok(None),
+        WorkspacePathKind::File => {
+            let file = file.expect("File observation names the file");
+            let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+            match project.read_source_limited(&file, limit) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(format!(
+                        "declaration file is not a regular file within {max_bytes} bytes"
+                    ));
+                }
+                Err(error) => return Err(format!("could not read declaration file: {error}")),
+            }
+            let snapshot = project
+                .read_file_snapshot(&file)
+                .map_err(|error| format!("could not read declaration file: {error}"))?;
+            let bytes = snapshot.bytes().to_vec();
+            if bytes.len() as u64 > max_bytes {
+                return Err(format!(
+                    "declaration file is not a regular file within {max_bytes} bytes"
+                ));
+            }
+            Ok(Some(bytes))
+        }
+        WorkspacePathKind::Directory
+        | WorkspacePathKind::Other
+        | WorkspacePathKind::Refused
+        | WorkspacePathKind::Indeterminate => Err(format!(
+            "declaration file is not a regular file within {max_bytes} bytes"
+        )),
+    }
 }
 
 /// Read the project files a files-only dependency producer interprets.

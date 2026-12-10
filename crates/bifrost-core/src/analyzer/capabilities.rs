@@ -1,12 +1,12 @@
 use crate::analyzer::code_unit_index::CodeUnitIndex;
 use crate::analyzer::model::{CodeUnit, ImportInfo, ProjectFile};
-use crate::analyzer::pool_memo::PoolSafeMemo;
 use crate::analyzer::query_token::QueryToken;
 use crate::cancellation::CancellationToken;
 use crate::compact_graph::{CompactRows, CompactRowsBuilder, normalize_indexed_edges};
 use crate::hash::{HashMap, HashSet};
 use std::any::Any;
 use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -28,6 +28,33 @@ pub trait CapabilityProvider: Any {
 pub struct FileDependencyFacts {
     pub imports: Vec<ImportInfo>,
     pub contains_tests: Option<bool>,
+}
+
+/// A workspace import whose target could not be completely resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorkspaceImportGap {
+    pub cause: WorkspaceImportGapCause,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkspaceImportGapCause {
+    UnresolvedInKotlinPackage,
+    StaticKotlinMember,
+    KotlinPackageStar,
+    TypeMemberStar,
+    ScalaToKotlinUnsupported,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceImportedUnits {
+    pub units: HashSet<CodeUnit>,
+    pub gaps: Vec<WorkspaceImportGap>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceImportedFiles {
+    pub files: HashSet<ProjectFile>,
+    pub gaps: Vec<WorkspaceImportGap>,
 }
 
 /// Structured direct file dependencies contributed outside ordinary imports.
@@ -129,6 +156,24 @@ pub struct ImportedFileEdgeFacts {
     pub edges: ImportedFileEdgeTargets,
 }
 
+/// Outcome of a streamed import-facts request. Only Unsupported permits a
+/// caller to use its fallback, and it must not follow a visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportEdgeFactsVisit {
+    Unsupported,
+    Complete,
+    /// Files before this index were visited in input order. The provider
+    /// computes a file's facts completely before visiting it, so the file at
+    /// this index and the remaining suffix have not been visited.
+    Incomplete {
+        first_unfinished: usize,
+    },
+    /// A StoreFailure has already been recorded; do not add a Provider cause.
+    Failed {
+        first_unfinished: usize,
+    },
+}
+
 impl AdditionalFileDependencies {
     pub fn complete(dependencies: HashMap<ProjectFile, HashSet<ProjectFile>>) -> Self {
         Self {
@@ -160,7 +205,52 @@ pub fn uncharged_imported_code_units(
     Arc::new(crate::retention_budget::Accounted::uncharged(build()))
 }
 
+/// Opaque state scoped to one direct-importer walk.
+pub type ImportWalkContext = Arc<dyn Any + Send + Sync>;
+
+thread_local! {
+    static IMPORT_WALK_CONTEXTS: std::cell::RefCell<Vec<Vec<ImportWalkContext>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Install a walk's contexts while a candidate and its nested captures run.
+pub fn with_import_walk_contexts<T>(contexts: &[ImportWalkContext], f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IMPORT_WALK_CONTEXTS.with(|stack| {
+                stack
+                    .borrow_mut()
+                    .pop()
+                    .expect("import walk context stack underflow");
+            });
+        }
+    }
+    IMPORT_WALK_CONTEXTS.with(|stack| stack.borrow_mut().push(contexts.to_vec()));
+    let _guard = Guard;
+    f()
+}
+
+/// Find this provider's state in the current candidate walk.
+pub fn current_import_walk_context<T: Any + Send + Sync>() -> Option<Arc<T>> {
+    IMPORT_WALK_CONTEXTS.with(|stack| {
+        stack.borrow().last().and_then(|contexts| {
+            contexts
+                .iter()
+                .find_map(|context| Arc::clone(context).downcast::<T>().ok())
+        })
+    })
+}
+
 pub trait ImportAnalysisProvider: Send + Sync {
+    /// Prepare lazy state shared only by this importer walk.
+    fn import_walk_contexts(
+        &self,
+        _files: &[ProjectFile],
+        _cancellation: &CancellationToken,
+    ) -> Vec<ImportWalkContext> {
+        Vec::new()
+    }
+
     /// Shared, not owned: every memoizing implementation already stores the set
     /// behind an `Arc` in its per-file cache, and the hottest consumers only
     /// read it (a membership test in candidate discovery, a projection to
@@ -172,26 +262,28 @@ pub trait ImportAnalysisProvider: Send + Sync {
     ) -> Arc<crate::retention_budget::Accounted<HashSet<CodeUnit>>>;
     fn referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile>;
 
-    /// Return the union of workspace files that reference any `target`.
+    /// Return each target's workspace importers and whether the batch completed.
     ///
     /// A depth-bounded caller already knows both sets and must not be forced to
     /// initialize a provider's whole-workspace reverse index once per target.
     /// Providers with a structured batch representation can override this.
-    /// The default preserves the file-at-a-time result for every existing
-    /// provider.
+    /// The bool reports cancellation and provider-detected incompleteness.
+    /// Read incompleteness is recorded in the query scope; callers needing a
+    /// call-local verdict must capture that scope separately. The default
+    /// preserves the file-at-a-time result and reports cancellation only.
     fn referencing_files_of_targets(
         &self,
         targets: &HashSet<ProjectFile>,
         cancellation: &CancellationToken,
-    ) -> HashSet<ProjectFile> {
-        let mut referencing = HashSet::default();
+    ) -> (HashMap<ProjectFile, HashSet<ProjectFile>>, bool) {
+        let mut referencing = HashMap::default();
         for target in targets {
             if cancellation.is_cancelled() {
-                break;
+                return (referencing, false);
             }
-            referencing.extend(self.referencing_files_of(target));
+            referencing.insert(target.clone(), self.referencing_files_of(target));
         }
-        referencing
+        (referencing, !cancellation.is_cancelled())
     }
 
     /// Return import facts for a group of files without requiring each caller
@@ -201,6 +293,32 @@ pub trait ImportAnalysisProvider: Send + Sync {
         &self,
         _files: &[ProjectFile],
     ) -> Option<HashMap<ProjectFile, Vec<ImportInfo>>> {
+        None
+    }
+
+    /// Read package metadata without loading imports.
+    fn import_packages_for_files(
+        &self,
+        _files: &[ProjectFile],
+    ) -> Option<HashMap<ProjectFile, String>> {
+        None
+    }
+
+    /// Find a superset for each package segment, using one request-local universe.
+    fn jvm_import_segment_candidates(
+        &self,
+        _segments: &[Vec<String>],
+        _inventory: &[ProjectFile],
+        _cancellation: &CancellationToken,
+    ) -> Option<(HashSet<ProjectFile>, bool)> {
+        None
+    }
+
+    /// Read structured package and import facts for a set of files.
+    fn package_import_facts_for_files(
+        &self,
+        _files: &[ProjectFile],
+    ) -> Option<HashMap<ProjectFile, (String, Vec<ImportInfo>)>> {
         None
     }
 
@@ -284,9 +402,9 @@ pub trait ImportAnalysisProvider: Send + Sync {
     /// Resolve structured import edges while retaining the source import
     /// ordinal. `selected_ordinals` lists imports to resolve for files whose
     /// other import rows will be carried forward; files absent from that map
-    /// are resolved in full. Providers without per-import output return None
-    /// for a partial request, allowing the caller to use its conservative
-    /// source-level path.
+    /// are resolved in full. Unsupported permits a conservative fallback and
+    /// guarantees no visits; Incomplete reports unfinished evidence without
+    /// falling back, even when earlier visits succeeded.
     fn for_each_import_edge_facts_from_infos(
         &self,
         files: &[ProjectFile],
@@ -294,11 +412,11 @@ pub trait ImportAnalysisProvider: Send + Sync {
         selected_ordinals: &HashMap<ProjectFile, Vec<u32>>,
         cancellation: Option<&CancellationToken>,
         visit: &mut dyn FnMut(&ProjectFile, Vec<ImportedFileEdgeFacts>) -> bool,
-    ) -> Option<()> {
+    ) -> ImportEdgeFactsVisit {
         if !selected_ordinals.is_empty() {
-            return None;
+            return ImportEdgeFactsVisit::Unsupported;
         }
-        self.for_each_imported_file_edges_from_infos(
+        match self.for_each_imported_file_edges_from_infos(
             files,
             import_infos,
             cancellation,
@@ -311,7 +429,10 @@ pub trait ImportAnalysisProvider: Send + Sync {
                     }],
                 )
             },
-        )
+        ) {
+            Some(()) => ImportEdgeFactsVisit::Complete,
+            None => ImportEdgeFactsVisit::Unsupported,
+        }
     }
 
     /// Recompute only the candidate dependencies for selected import
@@ -344,6 +465,19 @@ pub trait ImportAnalysisProvider: Send + Sync {
         _cancellation: &CancellationToken,
     ) -> Option<AdditionalFileDependencies> {
         Some(AdditionalFileDependencies::complete(HashMap::default()))
+    }
+
+    /// The files this language's resolver picks for an import, probed against
+    /// an endpoint's regular-file view. `None` means the language does not
+    /// resolve this import here. Callers add these files to their own
+    /// selection rather than replacing it.
+    fn import_target_paths(
+        &self,
+        _file: &ProjectFile,
+        _import: &ImportInfo,
+        _is_file: &dyn Fn(&Path) -> bool,
+    ) -> Option<Vec<PathBuf>> {
+        None
     }
 
     /// The file's import facts, which fall through to the import-tier store
@@ -379,6 +513,35 @@ pub trait ImportAnalysisProvider: Send + Sync {
         None
     }
 
+    /// Resolve all imports in a file while preserving workspace gaps.
+    /// The default uses the provider's whole-file route so its read receipts,
+    /// including dependency gaps, are replayed to the caller.
+    fn workspace_imported_units_of(
+        &self,
+        _token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> WorkspaceImportedUnits {
+        WorkspaceImportedUnits {
+            units: (**self.imported_code_units_of(file)).clone(),
+            gaps: Vec::new(),
+        }
+    }
+
+    /// Resolve units and retain workspace-specific incompleteness.
+    fn workspace_imported_units_from_infos(
+        &self,
+        file: &ProjectFile,
+        imports: &[ImportInfo],
+    ) -> WorkspaceImportedUnits {
+        WorkspaceImportedUnits {
+            units: self
+                .imported_code_units_from_infos(file, imports)
+                .map(|units| (*units).clone())
+                .unwrap_or_else(|| (**self.imported_code_units_of(file)).clone()),
+            gaps: Vec::new(),
+        }
+    }
+
     /// Resolve directly imported project files from already-loaded import facts.
     /// Providers that do not expose file-level edges return `None` and callers
     /// can derive a conservative approximation from imported declarations.
@@ -388,6 +551,30 @@ pub trait ImportAnalysisProvider: Send + Sync {
         _imports: &[ImportInfo],
     ) -> Option<HashSet<ProjectFile>> {
         None
+    }
+
+    /// Resolve file edges together with any workspace-specific resolution gaps.
+    /// The default delegates to the existing language-local resolution path.
+    fn workspace_imported_files_from_infos(
+        &self,
+        file: &ProjectFile,
+        imports: &[ImportInfo],
+    ) -> WorkspaceImportedFiles {
+        WorkspaceImportedFiles {
+            files: self
+                .imported_files_from_infos(file, imports)
+                .unwrap_or_else(|| {
+                    self.imported_code_units_from_infos(file, imports)
+                        .map(|units| units.iter().map(|unit| unit.source().clone()).collect())
+                        .unwrap_or_else(|| {
+                            self.imported_code_units_of(file)
+                                .iter()
+                                .map(|unit| unit.source().clone())
+                                .collect()
+                        })
+                }),
+            gaps: Vec::new(),
+        }
     }
 
     /// Provenance for file edges resolved from these structured import facts.
@@ -451,10 +638,6 @@ pub trait ImportAnalysisProvider: Send + Sync {
         )
     }
 
-    fn relevant_imports_for(&self, _code_unit: &CodeUnit) -> HashSet<String> {
-        HashSet::default()
-    }
-
     /// Whether `source_file` can reference a declaration of `target`. A `true`
     /// is an answer; a `false` is only an absence of evidence, which is why
     /// callers still run the expansion backstop after one. Providers that can
@@ -491,6 +674,13 @@ pub trait ImportAnalysisProvider: Send + Sync {
         _import_infos: Option<&HashMap<ProjectFile, Vec<ImportInfo>>>,
         _cancellation: &crate::cancellation::CancellationToken,
     ) {
+    }
+
+    /// True only when file-dependency prefetch merely warms the memo of the
+    /// exact answers computed by the per-file path, without publishing a
+    /// separate authoritative index.
+    fn prefetch_preserves_point_answers(&self) -> bool {
+        false
     }
 
     /// Batch the definition identities that file-dependency resolution will
@@ -593,55 +783,17 @@ where
 {
     build_reverse_file_index(
         files,
-        |file| imported_source_files(&resolve_imported(file)),
+        |file| {
+            resolve_imported(file)
+                .iter()
+                .map(|code_unit| code_unit.source().clone())
+                .collect::<Vec<_>>()
+        },
         parallel,
     )
 }
 
-fn imported_source_files(imported: &HashSet<CodeUnit>) -> Vec<ProjectFile> {
-    imported
-        .iter()
-        .map(|code_unit| code_unit.source().clone())
-        .collect()
-}
-
 pub type ReverseFileIndex = HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>;
-
-pub fn memoized_reverse_import_index<F, Files>(
-    memo: &PoolSafeMemo<ReverseFileIndex>,
-    files: Files,
-    resolve_imported: F,
-) -> Arc<ReverseFileIndex>
-where
-    F: Fn(&ProjectFile) -> Arc<crate::retention_budget::Accounted<HashSet<CodeUnit>>> + Sync + Copy,
-    Files: Fn() -> Vec<ProjectFile> + Copy,
-{
-    memoized_reverse_file_index(memo, files, |file| {
-        imported_source_files(&resolve_imported(file))
-    })
-}
-
-pub fn memoized_reverse_file_index<F, I, Files>(
-    memo: &PoolSafeMemo<ReverseFileIndex>,
-    files: Files,
-    resolve_targets: F,
-) -> Arc<ReverseFileIndex>
-where
-    F: Fn(&ProjectFile) -> I + Sync + Copy,
-    I: IntoIterator<Item = ProjectFile>,
-    Files: Fn() -> Vec<ProjectFile> + Copy,
-{
-    memo.get_or_build(
-        || {
-            let files = files();
-            build_reverse_file_index(&files, resolve_targets, true)
-        },
-        || {
-            let files = files();
-            build_reverse_file_index(&files, resolve_targets, false)
-        },
-    )
-}
 
 pub fn build_reverse_file_index<F, I>(
     files: &[ProjectFile],
@@ -1359,6 +1511,10 @@ pub struct DirectDescendantIndex {
     /// in python/mod.rs); otherwise two indexes that differ only in their open
     /// set would certify the same descendant answers.
     open_candidates: Box<[CodeUnit]>,
+    /// Ambiguous edges whose possible ancestor identities are known. A
+    /// covering authority digest must include these edges as well as global
+    /// open candidates.
+    scoped_open_candidates: HashMap<CodeUnit, Vec<CodeUnit>>,
 }
 
 impl DirectDescendantIndex {
@@ -1383,6 +1539,20 @@ impl DirectDescendantIndex {
                 .open_candidates
                 .iter()
                 .map(|unit| std::mem::size_of::<CodeUnit>() + unit.fq_name().len())
+                .sum::<usize>()
+            + self.scoped_open_candidates.capacity()
+                * (std::mem::size_of::<CodeUnit>() + std::mem::size_of::<Vec<CodeUnit>>() + 1)
+            + self
+                .scoped_open_candidates
+                .iter()
+                .map(|(ancestor, candidates)| {
+                    ancestor.fq_name().len()
+                        + candidates.capacity() * std::mem::size_of::<CodeUnit>()
+                        + candidates
+                            .iter()
+                            .map(|candidate| candidate.fq_name().len())
+                            .sum::<usize>()
+                })
                 .sum::<usize>()
     }
 
@@ -1421,7 +1591,28 @@ impl DirectDescendantIndex {
             row_by_ancestor,
             descendants: descendants.finish(),
             open_candidates: Box::default(),
+            scoped_open_candidates: HashMap::default(),
         }
+    }
+
+    /// Record open descendant candidates only under their possible direct ancestors.
+    pub fn with_scoped_open_candidates(mut self, edges: Vec<(CodeUnit, CodeUnit)>) -> Self {
+        for (ancestor, candidate) in edges {
+            self.scoped_open_candidates
+                .entry(ancestor)
+                .or_default()
+                .push(candidate);
+        }
+        for candidates in self.scoped_open_candidates.values_mut() {
+            candidates.sort();
+            candidates.dedup();
+        }
+        self
+    }
+
+    /// Whether any global or ancestor-scoped candidate is open.
+    pub fn has_open_candidates(&self) -> bool {
+        !self.open_candidates.is_empty() || !self.scoped_open_candidates.is_empty()
     }
 
     /// Record the candidates whose ancestor answer is open, in `CodeUnit` order.
@@ -1448,12 +1639,20 @@ impl DirectDescendantIndex {
         let mut edges: Vec<_> = self.descendants(ancestor).into_iter().collect();
         edges.sort();
         let mut answer = HierarchyAnswer::complete(edges);
-        let open_candidates: Vec<_> = self
+        let scoped = self.scoped_open_candidates.get(ancestor);
+        let mut open_candidates: Vec<_> = self
             .open_candidates
             .iter()
+            .chain(scoped.into_iter().flatten())
             .filter(|candidate| *candidate != ancestor)
             .cloned()
             .collect();
+        // Each source is already sorted and deduplicated. Only their union
+        // needs another sort, so global-only providers keep their read cost.
+        if !self.open_candidates.is_empty() && scoped.is_some_and(|items| !items.is_empty()) {
+            open_candidates.sort();
+            open_candidates.dedup();
+        }
         if !open_candidates.is_empty() {
             answer
                 .open

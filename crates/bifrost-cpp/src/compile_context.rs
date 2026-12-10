@@ -10,7 +10,6 @@ use brokk_bifrost_core::hash::{HashMap, HashSet};
 use brokk_bifrost_core::path_normalization::NormalizePath;
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 const COMPILATION_DATABASE_PATH: &str = "compile_commands.json";
@@ -99,7 +98,7 @@ pub enum CppExternalIncludeResolution {
 /// generated translation units in `compile_commands.json` after a clean or
 /// partial checkout. This report is therefore kept separate from compile
 /// contexts and dependency-discovery completeness. The count is exact over
-/// distinct canonical workspace-relative paths; the sample is deterministic
+/// distinct normalized workspace-relative paths; the sample is deterministic
 /// and bounded by [`MAX_MISSING_WORKSPACE_SOURCE_SAMPLE`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CppCompileDatabaseCoverage {
@@ -123,6 +122,8 @@ impl CppCompileDatabaseCoverage {
 #[derive(Debug, Default)]
 pub struct CppCompileContexts {
     by_source: HashMap<PathBuf, Vec<CppCompileContext>>,
+    tree_backed: bool,
+    host_root: Option<PathBuf>,
     /// Every distinct source path named by an in-workspace compile-database
     /// entry, including entries whose compiler arguments are malformed. The
     /// source identity is retained independently of whether a context can be
@@ -132,6 +133,77 @@ pub struct CppCompileContexts {
 }
 
 impl CppCompileContexts {
+    pub fn allocated_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut bytes = allocation_size(
+            self.by_source
+                .capacity()
+                .saturating_mul(2 * std::mem::size_of::<(PathBuf, Vec<CppCompileContext>)>() + 1),
+        )
+        .saturating_add(allocation_size(
+            self.database_sources
+                .capacity()
+                .saturating_mul(2 * std::mem::size_of::<PathBuf>() + 1),
+        ))
+        .saturating_add(
+            self.host_root
+                .as_ref()
+                .map_or(0, |path| allocation_size(path.capacity())),
+        );
+        for path in &self.database_sources {
+            bytes = bytes.saturating_add(allocation_size(path.capacity()));
+        }
+        for (path, contexts) in &self.by_source {
+            bytes = bytes
+                .saturating_add(allocation_size(path.capacity()))
+                .saturating_add(allocation_size(
+                    contexts
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<CppCompileContext>()),
+                ));
+            for context in contexts {
+                for paths in [
+                    &context.project_include_roots,
+                    &context.system_include_roots,
+                    &context.forced_includes,
+                ] {
+                    bytes = bytes.saturating_add(allocation_size(
+                        paths
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<PathBuf>()),
+                    ));
+                    for path in paths {
+                        bytes = bytes.saturating_add(allocation_size(path.capacity()));
+                    }
+                }
+                bytes = bytes.saturating_add(allocation_size(
+                    context
+                        .include_search_roots
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<CppIncludeSearchRoot>()),
+                ));
+                for root in &context.include_search_roots {
+                    bytes = bytes.saturating_add(allocation_size(root.path.capacity()));
+                }
+                bytes = bytes.saturating_add(allocation_size(
+                    context
+                        .defined_macros
+                        .capacity()
+                        .saturating_mul(2 * std::mem::size_of::<String>() + 1),
+                ));
+                for name in &context.defined_macros {
+                    bytes = bytes.saturating_add(allocation_size(name.capacity()));
+                }
+                bytes = bytes.saturating_add(
+                    context
+                        .driver_basename
+                        .as_ref()
+                        .map_or(0, |name| allocation_size(name.capacity())),
+                );
+            }
+        }
+        bytes
+    }
     pub fn load(project: &dyn Project) -> Self {
         Self::load_with_io_error(project, |_| {})
     }
@@ -142,26 +214,44 @@ impl CppCompileContexts {
         project: &dyn Project,
         on_error: impl FnOnce(&std::io::Error),
     ) -> Self {
-        let workspace_root = canonical_or_normalized_path(project.root());
-        let database_path = workspace_root.join(COMPILATION_DATABASE_PATH);
-        let database = match std::fs::read_to_string(database_path) {
+        let tree_backed = project.host_external_context().is_some();
+        let host_root = project
+            .host_external_context()
+            .and_then(|host| host.host_root.clone());
+        let empty = || Self {
+            tree_backed,
+            host_root: host_root.clone(),
+            ..Self::default()
+        };
+        let workspace_root = identity_path(project.root());
+        let database_file = ProjectFile::new(project.root(), COMPILATION_DATABASE_PATH);
+        let database = match project.read_source(&database_file) {
             Ok(database) => database,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return empty(),
             Err(error) => {
                 on_error(&error);
-                return Self::default();
+                return empty();
             }
         };
         let Ok(entries) = serde_json::from_str::<Vec<CompilationDatabaseEntry>>(&database) else {
-            return Self::default();
+            return empty();
         };
 
         let mut by_source: HashMap<PathBuf, Vec<CppCompileContext>> = HashMap::default();
         let mut database_sources = HashSet::default();
-        for entry in entries {
+        for mut entry in entries {
+            if tree_backed && let Some(host_root) = &host_root {
+                if let Ok(relative) = entry.directory.strip_prefix(host_root) {
+                    entry.directory = workspace_root.join(relative);
+                }
+                if let Ok(relative) = entry.file.strip_prefix(host_root) {
+                    entry.file = workspace_root.join(relative);
+                }
+            }
             let Some(source) = entry.source_path(&workspace_root) else {
                 continue;
             };
-            let source_identity = canonical_or_normalized_path(&source);
+            let source_identity = identity_path(&source);
             if source_identity.strip_prefix(&workspace_root).is_err() {
                 continue;
             }
@@ -182,6 +272,8 @@ impl CppCompileContexts {
         Self {
             by_source,
             database_sources,
+            tree_backed,
+            host_root,
         }
     }
 
@@ -190,7 +282,7 @@ impl CppCompileContexts {
     ///
     /// The listing is supplied by the caller so discovery can preserve its
     /// listing-driven scan and avoid a second workspace walk. Both sides are
-    /// compared as canonical [`PathBuf`] identities under `workspace_root`;
+    /// compared as normalized [`PathBuf`] identities under `workspace_root`;
     /// no source text, display path, or string-prefix identity participates.
     /// Entries outside `workspace_root` are ordinary build inputs and are
     /// silently excluded.
@@ -199,10 +291,10 @@ impl CppCompileContexts {
         workspace_root: &Path,
         workspace_files: impl IntoIterator<Item = &'a ProjectFile>,
     ) -> CppCompileDatabaseCoverage {
-        let workspace_root = canonical_or_normalized_path(workspace_root);
+        let workspace_root = identity_path(workspace_root);
         let listed_sources = workspace_files
             .into_iter()
-            .map(|file| canonical_or_normalized_path(&file.abs_path()))
+            .map(|file| identity_path(&file.abs_path()))
             .collect::<HashSet<_>>();
         let mut missing_count = 0usize;
         let mut sample = BTreeSet::new();
@@ -234,7 +326,7 @@ impl CppCompileContexts {
     /// candidate agrees that it is.
     pub fn contexts_for(&self, file: &ProjectFile) -> &[CppCompileContext] {
         self.by_source
-            .get(&canonical_or_normalized_path(&file.abs_path()))
+            .get(&identity_path(&file.abs_path()))
             .map_or(&[], Vec::as_slice)
     }
 
@@ -271,11 +363,35 @@ impl CppCompileContexts {
         let Some(first_context) = contexts.first() else {
             return CppExternalIncludeResolution::MissingCompileContext;
         };
-        let first =
-            first_context.resolve_external_include(file.root(), including_file, include, quoted);
-        if contexts.iter().skip(1).any(|context| {
-            context.resolve_external_include(file.root(), including_file, include, quoted) != first
-        }) {
+        if self.tree_backed && self.host_root.is_none() {
+            return CppExternalIncludeResolution::Undeclared;
+        }
+        let resolve = |context: &CppCompileContext| {
+            if let Some(host_root) = self.host_root.as_deref().filter(|_| self.tree_backed) {
+                let host_path = |path: &Path| match path.strip_prefix(file.root()) {
+                    Ok(relative) => host_root.join(relative),
+                    Err(_) => path.to_path_buf(),
+                };
+                let mut mapped = context.clone();
+                for root in &mut mapped.include_search_roots {
+                    root.path = host_path(&root.path);
+                }
+                mapped.resolve_external_include(
+                    host_root,
+                    &host_path(including_file),
+                    include,
+                    quoted,
+                )
+            } else {
+                context.resolve_external_include(file.root(), including_file, include, quoted)
+            }
+        };
+        let first = resolve(first_context);
+        if contexts
+            .iter()
+            .skip(1)
+            .any(|context| resolve(context) != first)
+        {
             return CppExternalIncludeResolution::Conflicting;
         }
         match first {
@@ -358,7 +474,10 @@ impl CppCompileContext {
             return None;
         }
 
-        let workspace_root = canonical_or_normalized_path(workspace_root);
+        let workspace_root = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf())
+            .normalize();
         if quoted {
             let including_directory = including_file.parent()?;
             if let Ok(candidate) = including_directory.join(include).canonicalize()
@@ -620,32 +739,10 @@ fn absolute_path(directory: &Path, path: &Path) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-/// Canonicalize an existing path, or canonicalize its nearest existing
-/// ancestor and append the missing tail. The latter is required for stale
-/// generated entries, whose source path is precisely the path that does not
-/// exist. Keeping the operation component-based also preserves platform
-/// prefixes and avoids string path identity.
-fn canonical_or_normalized_path(path: &Path) -> PathBuf {
-    let path = path.to_path_buf().normalize();
-    let mut missing_tail: Vec<OsString> = Vec::new();
-    let mut current = path.as_path();
-    loop {
-        if let Ok(canonical) = current.canonicalize() {
-            let mut result = canonical.normalize();
-            for component in missing_tail.iter().rev() {
-                result.push(component);
-            }
-            return result.normalize();
-        }
-        let Some(name) = current.file_name() else {
-            return path;
-        };
-        missing_tail.push(name.to_owned());
-        let Some(parent) = current.parent() else {
-            return path;
-        };
-        current = parent;
-    }
+/// Workspace identity uses lexical paths; host include probes have their own
+/// explicit physical root and canonicalize only inside that boundary.
+fn identity_path(path: &Path) -> PathBuf {
+    path.to_path_buf().normalize()
 }
 
 fn macro_name(definition: &str) -> Option<String> {
@@ -657,7 +754,7 @@ fn macro_name(definition: &str) -> Option<String> {
 /// Pins one compile database while borrowing a source file's configurations.
 #[derive(Debug, Clone)]
 pub struct CppCompileContextView {
-    contexts: std::sync::Arc<CppCompileContexts>,
+    contexts: std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<CppCompileContexts>>,
     source: PathBuf,
 }
 impl std::ops::Deref for CppCompileContextView {
@@ -671,12 +768,12 @@ impl std::ops::Deref for CppCompileContextView {
 }
 impl CppCompileContexts {
     pub fn shared_contexts_for(
-        self: &std::sync::Arc<Self>,
+        contexts: &std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Self>>,
         file: &ProjectFile,
     ) -> CppCompileContextView {
         CppCompileContextView {
-            contexts: std::sync::Arc::clone(self),
-            source: canonical_or_normalized_path(&file.abs_path()),
+            contexts: std::sync::Arc::clone(contexts),
+            source: identity_path(&file.abs_path()),
         }
     }
 }
@@ -688,6 +785,72 @@ mod tests {
     use brokk_bifrost_core::analyzer::{Language, ProjectFile};
     use brokk_bifrost_test_macros::hardwon;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn selected_compile_database_uses_explicit_host_root_for_headers() {
+        use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+        use std::collections::BTreeSet;
+        use std::io;
+
+        struct TreeProject {
+            root: PathBuf,
+            host: HostExternalContext,
+            database: String,
+        }
+        impl Project for TreeProject {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn host_external_context(&self) -> Option<&HostExternalContext> {
+                Some(&self.host)
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                BTreeSet::from([Language::Cpp])
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                Ok(BTreeSet::new())
+            }
+            fn analyzable_files(&self, _: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                Ok(BTreeSet::new())
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                (path == Path::new("compile_commands.json"))
+                    .then(|| ProjectFile::new(&self.root, path))
+            }
+            fn read_source(&self, file: &ProjectFile) -> io::Result<String> {
+                if file.rel_path() == Path::new("compile_commands.json") {
+                    Ok(self.database.clone())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            }
+        }
+        let host = tempfile::tempdir().unwrap();
+        std::fs::create_dir(host.path().join("include")).unwrap();
+        std::fs::write(host.path().join("include/lib.h"), "").unwrap();
+        let root = brokk_bifrost_core::test_support::absolute_test_root("synthetic/tree");
+        let database = serde_json::json!([{ "directory": root, "file": "src/main.cpp",
+            "arguments": ["c++", "-isystem", "include"] }])
+        .to_string();
+        let mut project = TreeProject {
+            root,
+            host: HostExternalContext::default(),
+            database,
+        };
+        let file = ProjectFile::new(&project.root, "src/main.cpp");
+        let hostless = CppCompileContexts::load(&project);
+        assert_eq!(hostless.contexts_for(&file).len(), 1);
+        assert_eq!(
+            hostless.resolve_external_angle_include(&file, Path::new("lib.h")),
+            CppExternalIncludeResolution::Undeclared
+        );
+        project.host.host_root = Some(host.path().to_path_buf());
+        let hosted = CppCompileContexts::load(&project);
+        assert!(matches!(
+            hosted.resolve_external_angle_include(&file, Path::new("lib.h")),
+            CppExternalIncludeResolution::Declared { .. }
+        ));
+    }
 
     /// Parses one argument vector into a compile context the same way
     /// [`super::CompilationDatabaseEntry::compile_context`] does, without a

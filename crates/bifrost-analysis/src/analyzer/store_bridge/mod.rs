@@ -11,7 +11,9 @@ pub mod native_graph;
 pub mod parsed_blob;
 pub mod python_graph;
 pub mod rust_graph;
-pub use parsed_blob::{AnalyzerStoreEngineExt, prepare_parsed_blob_at_generations};
+pub use parsed_blob::AnalyzerStoreEngineExt;
+#[cfg(any(test, feature = "test-support"))]
+pub use parsed_blob::prepare_parsed_blob_at_generations;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use parsed_blob::PythonEnvironmentPublicationEngineExt;

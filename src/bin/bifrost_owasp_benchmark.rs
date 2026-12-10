@@ -1,5 +1,5 @@
 //! Driver for the taint benchmarks: the OWASP Benchmark bakeoff (BenchmarkJava
-//! and BenchmarkPython) and the OpenSSF CVE Benchmark.
+//! and BenchmarkPython), the OpenSSF CVE Benchmark and SecBench.js.
 //!
 //! Two subcommands:
 //!
@@ -38,6 +38,14 @@
 //!       Score Bifrost's records and the CodeQL reference driver's results by
 //!       upstream's rule over the same cases, print a table per tool, and
 //!       write the scoreboards.
+//!
+//!   secbench-js, secbench-js-score
+//!       The same two commands over SecBench.js (#17159), with the same
+//!       flags: `--benchmark` is the SecBench.js checkout, and `--trees`
+//!       holds `<class>/<case>/{pre,post}` from
+//!       `.agents/scripts/secbench-js-fetch.py`. A case without a fixed
+//!       version is analyzed on its vulnerable version alone. The score also
+//!       prints and records the suite's per-class census.
 //!
 //! A catalog must already have its bundle installed
 //! (`bifrost-semantic-pack install <bundle-dir> <catalog-dir>`, from a
@@ -84,15 +92,16 @@ mod imp {
         CatalogCoordinate, CompilerOptions, SourceFormat, compile_source,
     };
     use brokk_bifrost::ossf_cve_benchmark::{
-        CaseRecord, CveCase, RunConfig as OssfCveRunConfig, RunIdentity,
-        Scoreboard as OssfCveScoreboard, UPSTREAM_CASES_SHA256 as OSSF_CVE_UPSTREAM_CASES_SHA256,
-        UPSTREAM_COMMIT as OSSF_CVE_UPSTREAM_COMMIT, cases_sha256, codeql_records, is_settled,
-        load_cases, run_case, score as score_ossf_cve, verdict as ossf_cve_verdict,
+        CaseRecord, CveCase, OSSF_CVE, RunConfig as CaseRunConfig, RunIdentity,
+        Scoreboard as CaseScoreboard, cases_sha256, codeql_records, is_settled, run_case,
+        score as score_cases, verdict as case_verdict,
     };
+    use brokk_bifrost::owasp_benchmark::BenchmarkSuite;
     use brokk_bifrost::owasp_benchmark::{
         JavaInputs, PackSpec, PythonInputs, RunConfig, RunResult, SuiteActivation, SuiteInputs,
         build_policy, policy_id, promote_staged_sanitizer_pack, run as run_bakeoff,
     };
+    use brokk_bifrost::{ossf_cve_benchmark, secbench_js_benchmark};
     use brokk_bifrost_flow::dataflow::UnmodeledCallBehavior;
     use semver::Version;
     use serde::Serialize;
@@ -101,14 +110,16 @@ mod imp {
     pub fn run() -> Result<(), String> {
         let mut args = env::args().skip(1);
         let command = args.next().ok_or_else(|| {
-            "missing subcommand (promote-esapi | run | ossf-cve | ossf-cve-score)".to_owned()
+            "missing subcommand (promote-esapi | run | ossf-cve | ossf-cve-score | secbench-js | secbench-js-score)".to_owned()
         })?;
         let rest: Vec<String> = args.collect();
         match command.as_str() {
             "promote-esapi" => promote_esapi(&rest),
             "run" => run_command(&rest),
-            "ossf-cve" => ossf_cve_command(&rest),
-            "ossf-cve-score" => ossf_cve_score_command(&rest),
+            "ossf-cve" => case_benchmark_command(&OSSF_CVE_DRIVER, &rest),
+            "ossf-cve-score" => case_benchmark_score_command(&OSSF_CVE_DRIVER, &rest),
+            "secbench-js" => case_benchmark_command(&SECBENCH_JS_DRIVER, &rest),
+            "secbench-js-score" => case_benchmark_score_command(&SECBENCH_JS_DRIVER, &rest),
             other => Err(format!("unknown subcommand: {other}")),
         }
     }
@@ -1076,13 +1087,67 @@ mod imp {
         value.map_or_else(|| "-".to_owned(), |v| format!("{v:.2}"))
     }
 
-    /// Analyze OpenSSF CVE Benchmark cases and append one record per CVE to
-    /// `--cases-out`. CVEs already recorded there are skipped, so an
+    /// A benchmark whose cases are read into the OpenSSF harness's case
+    /// model: one vulnerable and, when known, one fixed tree per case, with
+    /// located weaknesses.
+    struct CaseBenchmark {
+        /// The subcommand, as progress lines name it.
+        label: &'static str,
+        suite: &'static BenchmarkSuite,
+        load_cases: fn(&Path) -> Result<Vec<CveCase>, String>,
+        upstream_commit: &'static str,
+        upstream_cases_sha256: &'static str,
+        /// The scoreboard artifact's schema.
+        schema: &'static str,
+        /// The suite's per-class census, printed and recorded with the score,
+        /// for a suite whose shape needs vetting before its rates are read.
+        census: Option<fn(&[CveCase]) -> serde_json::Value>,
+        /// Reads the suite's CodeQL reference results, for a suite that has
+        /// a CodeQL driver.
+        codeql_records: Option<ReadCodeqlRecords>,
+    }
+
+    /// Parses a CodeQL reference driver's output into one record per case.
+    type ReadCodeqlRecords = fn(&str) -> Result<BTreeMap<String, CaseRecord>, String>;
+
+    static OSSF_CVE_DRIVER: CaseBenchmark = CaseBenchmark {
+        label: "ossf-cve",
+        suite: &OSSF_CVE,
+        load_cases: ossf_cve_benchmark::load_cases,
+        upstream_commit: ossf_cve_benchmark::UPSTREAM_COMMIT,
+        upstream_cases_sha256: ossf_cve_benchmark::UPSTREAM_CASES_SHA256,
+        schema: "bifrost.ossf-cve-benchmark.v4",
+        census: None,
+        codeql_records: Some(codeql_records),
+    };
+
+    static SECBENCH_JS_DRIVER: CaseBenchmark = CaseBenchmark {
+        label: "secbench-js",
+        suite: &secbench_js_benchmark::SECBENCH_JS,
+        load_cases: secbench_js_benchmark::load_cases,
+        upstream_commit: secbench_js_benchmark::UPSTREAM_COMMIT,
+        upstream_cases_sha256: secbench_js_benchmark::UPSTREAM_CASES_SHA256,
+        schema: "bifrost.secbench-js.v1",
+        census: Some(secbench_js_census),
+        // No CodeQL driver runs SecBench.js yet; the OpenSSF one records
+        // both commits of every case, while most SecBench.js cases have
+        // only a vulnerable version.
+        codeql_records: None,
+    };
+
+    fn secbench_js_census(cases: &[CveCase]) -> serde_json::Value {
+        serde_json::to_value(secbench_js_benchmark::census(cases)).expect("the census serializes")
+    }
+
+    /// Analyze a case benchmark's cases and append one record per case to
+    /// `--cases-out`. Cases already recorded there are skipped, so an
     /// interrupted run resumes, and `--shard k/n` splits the cases across
     /// processes that write separate files.
-    fn ossf_cve_command(args: &[String]) -> Result<(), String> {
+    fn case_benchmark_command(driver: &CaseBenchmark, args: &[String]) -> Result<(), String> {
+        let label = driver.label;
         let flags = parse_flags(args)?;
-        let config = OssfCveRunConfig {
+        let config = CaseRunConfig {
+            suite: driver.suite,
             benchmark_root: required_dir(&flags, "benchmark")?,
             trees_root: required_dir(&flags, "trees")?,
             call_modeling: call_modeling_flag(&flags)?,
@@ -1116,7 +1181,7 @@ mod imp {
         // failed runs) are retried; a later line supersedes an earlier one
         // when the file is scored.
         let identity = config.identity();
-        let cases = load_cases(&config.benchmark_root)?;
+        let cases = (driver.load_cases)(&config.benchmark_root)?;
         let by_cve: BTreeMap<&str, &CveCase> =
             cases.iter().map(|case| (case.cve.as_str(), case)).collect();
         let mut done = BTreeSet::new();
@@ -1149,14 +1214,14 @@ mod imp {
             .map(|(_, case)| case)
             .collect();
         eprintln!(
-            "[ossf-cve] {} cases to run ({} already recorded in {})",
+            "[{label}] {} cases to run ({} already recorded in {})",
             selected.len(),
             done.len(),
             cases_out.display()
         );
         for (ordinal, case) in selected.iter().enumerate() {
             eprintln!(
-                "[ossf-cve] {}/{} {} {:?}",
+                "[{label}] {}/{} {} {:?}",
                 ordinal + 1,
                 selected.len(),
                 case.cve,
@@ -1164,11 +1229,11 @@ mod imp {
             );
             let record = run_case(&config, case);
             eprintln!(
-                "[ossf-cve] {} {:?} in {:.0}s: {:?}",
+                "[{label}] {} {:?} in {:.0}s: {:?}",
                 case.cve,
                 record.status,
                 record.seconds,
-                ossf_cve_verdict(case, &record)
+                case_verdict(case, &record)
             );
             let line = serde_json::to_string(&record)
                 .map_err(|error| format!("serialize {}: {error}", case.cve))?;
@@ -1184,7 +1249,8 @@ mod imp {
         Ok(())
     }
 
-    /// Every record in one `ossf-cve` output file; an absent file has none.
+    /// Every record in one case-benchmark output file; an absent file has
+    /// none.
     fn read_case_records(path: &Path) -> Result<Vec<CaseRecord>, String> {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
@@ -1199,13 +1265,15 @@ mod imp {
             .collect()
     }
 
-    /// Score recorded OpenSSF CVE Benchmark runs: Bifrost's records from one
-    /// or more `--cases` files (comma-separated, for shards) and, with
+    /// Score a case benchmark's recorded runs: Bifrost's records from one or
+    /// more `--cases` files (comma-separated, for shards) and, with
     /// `--codeql`, the CodeQL reference driver's lines, by the same rule over
-    /// the same cases. Prints a table per tool and writes the scoreboards.
-    fn ossf_cve_score_command(args: &[String]) -> Result<(), String> {
+    /// the same cases. Prints the suite's census when it has one and a table
+    /// per tool, and writes the scoreboards.
+    fn case_benchmark_score_command(driver: &CaseBenchmark, args: &[String]) -> Result<(), String> {
+        let label = driver.label;
         let flags = parse_flags(args)?;
-        let cases = load_cases(&required_dir(&flags, "benchmark")?)?;
+        let cases = (driver.load_cases)(&required_dir(&flags, "benchmark")?)?;
         let out = flags
             .get("out")
             .ok_or_else(|| "--out <path> is required".to_owned())?;
@@ -1238,11 +1306,14 @@ mod imp {
                     records.insert(record.cve.clone(), record);
                 }
             }
-            boards.insert("bifrost", score_ossf_cve(&cases, &records));
+            boards.insert("bifrost", score_cases(&cases, &records));
         }
         if let Some(file) = flags.get("codeql") {
+            let read_codeql = driver
+                .codeql_records
+                .ok_or_else(|| format!("{label} has no CodeQL reference driver; drop --codeql"))?;
             let text = fs::read_to_string(file).map_err(|error| format!("read {file}: {error}"))?;
-            boards.insert("codeql", score_ossf_cve(&cases, &codeql_records(&text)?));
+            boards.insert("codeql", score_cases(&cases, &read_codeql(&text)?));
         }
         if boards.is_empty() {
             return Err("give --cases <jsonl>[,<jsonl>...] and/or --codeql <jsonl>".to_owned());
@@ -1251,21 +1322,32 @@ mod imp {
         // CWEs map to, whichever policy found it: the rows group CVEs, as
         // upstream scores whole CVEs, so both tools' rows cover the same set.
         let cases_digest = cases_sha256(&cases);
-        if cases_digest != OSSF_CVE_UPSTREAM_CASES_SHA256 {
+        if cases_digest != driver.upstream_cases_sha256 {
             eprintln!(
-                "[ossf-cve] the case metadata (sha256 {cases_digest}) is not upstream {OSSF_CVE_UPSTREAM_COMMIT}'s; the artifact names no upstream commit"
+                "[{label}] the case metadata (sha256 {cases_digest}) is not upstream {}'s; the artifact names no upstream commit",
+                driver.upstream_commit
+            );
+        }
+        let census = driver.census.map(|census| census(&cases));
+        if let Some(census) = &census {
+            println!("census (cases before any run)");
+            println!(
+                "{}",
+                serde_json::to_string_pretty(census).expect("the census serializes")
             );
         }
         for (tool, board) in &boards {
-            println!("{tool} (rows group CVEs by their CWE categories)");
+            println!("{tool} (rows group cases by their CWE categories)");
             println!(
-                "  {:<11} {:>4} {:>8} {:>8} {:>8} {:>8} | {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>5} {:>5} {:>5}",
+                "  {:<11} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} | {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>5} {:>5} {:>5} {:>5}",
                 "category",
-                "cves",
+                "cases",
                 "detected",
                 "patched",
                 "still",
                 "unknown",
+                "nofix",
+                "fixunav",
                 "noalert",
                 "timeout",
                 "failed",
@@ -1275,7 +1357,8 @@ mod imp {
                 "subset",
                 "scope",
                 "unav",
-                "error"
+                "error",
+                "nogt"
             );
             for (category, tally) in board
                 .per_category
@@ -1283,13 +1366,15 @@ mod imp {
                 .chain([(&"total".to_owned(), &board.total)])
             {
                 println!(
-                    "  {:<11} {:>4} {:>8} {:>8} {:>8} {:>8} | {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>5} {:>5} {:>5}",
+                    "  {:<11} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} | {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>5} {:>5} {:>5} {:>5}",
                     category,
                     tally.cves,
                     tally.detected,
                     tally.patch_recognized,
                     tally.patch_still_reported,
                     tally.patch_unknown,
+                    tally.patch_no_fixed_version,
+                    tally.patch_fixed_version_unavailable,
                     tally.missed_no_alert,
                     tally.missed_timed_out,
                     tally.missed_run_failed,
@@ -1300,6 +1385,7 @@ mod imp {
                     tally.out_of_scope,
                     tally.unavailable,
                     tally.error,
+                    tally.no_ground_truth,
                 );
             }
             for (cause, count) in &board.miss_causes {
@@ -1319,14 +1405,17 @@ mod imp {
             upstream_commit: Option<&'static str>,
             /// The binary and settings that produced the Bifrost records.
             bifrost_run: Option<RunIdentity>,
-            scoreboards: &'a BTreeMap<&'static str, OssfCveScoreboard>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            census: Option<serde_json::Value>,
+            scoreboards: &'a BTreeMap<&'static str, CaseScoreboard>,
         }
         let artifact = Artifact {
-            schema: "bifrost.ossf-cve-benchmark.v3",
-            upstream_commit: (cases_digest == OSSF_CVE_UPSTREAM_CASES_SHA256)
-                .then_some(OSSF_CVE_UPSTREAM_COMMIT),
+            schema: driver.schema,
+            upstream_commit: (cases_digest == driver.upstream_cases_sha256)
+                .then_some(driver.upstream_commit),
             cases_sha256: cases_digest,
             bifrost_run: bifrost_identity,
+            census,
             scoreboards: &boards,
         };
         let json = serde_json::to_string_pretty(&artifact)

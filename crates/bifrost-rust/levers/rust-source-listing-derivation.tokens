@@ -11,3 +11,4 @@
 13429-ignore-scope-to-repo
 13399-revision-symlink-targets
 14196-rust-listing-omission-attribution
+14869-owning-checkout-reads

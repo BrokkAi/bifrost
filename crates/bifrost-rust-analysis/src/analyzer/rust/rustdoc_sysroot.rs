@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use std::io::{self, Cursor, Read};
 
 use brokk_bifrost_core::analyzer::canonical_hash::{lower_hex_string, sha256_bytes};
-use brokk_bifrost_semantic::analyzer::semantic_model::model::{
+use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
     RustSysrootProvenance, VerifiedSysrootReceipt,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::{
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::{
     ArtifactProducerLimits, ExactArtifact,
 };
 
@@ -49,7 +49,7 @@ impl VerifiedSysrootDocuments {
             return Err("empty or oversized sysroot verification input".into());
         }
         if pins.iter().any(|(_, pin)| {
-            !brokk_bifrost_semantic::analyzer::semantic_model::validate::is_canonical_relative_path(
+            !brokk_bifrost_semantic_model::analyzer::semantic_model::validate::is_canonical_relative_path(
                 &pin.archive_member,
             )
         }) {

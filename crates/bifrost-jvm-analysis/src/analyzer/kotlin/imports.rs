@@ -34,7 +34,6 @@ use brokk_bifrost_jvm::kotlin::imports::{
     compute_kotlin_same_package_reference_index, is_kotlin_importable_top_level,
     kotlin_could_import_file, kotlin_import_path, resolve_kotlin_import_infos,
 };
-use brokk_bifrost_jvm::realm::JvmSourceRealm;
 use std::sync::Arc;
 
 use crate::analyzer::kotlin::KotlinAnalyzer;
@@ -51,6 +50,14 @@ pub(crate) struct KotlinFileDependencyIndex {
 }
 
 impl KotlinFileDependencyIndex {
+    pub(super) fn retained_bytes(&self) -> usize {
+        [&self.declaration_files, &self.importable_files_by_package, &self.direct_member_files]
+            .into_iter().map(|map| {
+                map.capacity().saturating_mul(2).saturating_mul(std::mem::size_of::<(String, HashSet<ProjectFile>)>() + 1)
+                    .saturating_add(map.iter().map(|(key, files)| key.capacity().saturating_add(crate::analyzer::jvm::hierarchy::retained_referencing_file_set_bytes(files))).fold(0usize, usize::saturating_add))
+            }).fold(0usize, usize::saturating_add)
+    }
+
     fn build(
         analyzer: &KotlinAnalyzer,
         files: &[ProjectFile],
@@ -133,12 +140,16 @@ impl KotlinFileDependencyIndex {
 impl KotlinAnalyzer {
     pub(super) fn reverse_import_index(
         &self,
-    ) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    > {
         crate::analyzer::jvm::authority::source_read(
             self,
             brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinReverseImports,
         );
-        brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+        brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
             self,
             &self.reverse_import_index,
             || {
@@ -158,37 +169,22 @@ impl KotlinAnalyzer {
         )
     }
 
-    /// The declarations a Kotlin file imports, widened to the whole JVM source
-    /// realm when a realm view is supplied.
-    ///
-    /// The realm-aware and realm-less answers are cached separately: a
-    /// Kotlin-only result must never be served to a caller that can also see
-    /// Java and Scala declarations.
-    pub(crate) fn imported_code_units_in_realm(
+    /// The declarations a Kotlin file imports within its own analyzer.
+    pub(crate) fn imported_code_units_for_file(
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-        realm: Option<&JvmSourceRealm<'_>>,
     ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
-        let cache = match realm {
-            Some(_) => &self.realm_imported_code_units,
-            None => &self.imported_code_units,
-        };
-        crate::analyzer::jvm::hierarchy::derived_read(cache, self, file, || {
+        crate::analyzer::jvm::hierarchy::derived_read(&self.imported_code_units, self, file, || {
             let resolved = {
                 if file_language(file) == Language::Kotlin {
                     let imports = self.inner.import_info_of(token, file);
-                    resolve_kotlin_import_infos(self, token, &imports, realm)
+                    resolve_kotlin_import_infos(self, token, &imports, None)
                 } else {
                     HashSet::default()
                 }
             };
-            let resolved = Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
-                resolved,
-            ));
-            let bytes =
-                brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(&resolved)
-                    as usize;
+            let bytes = crate::analyzer::jvm::hierarchy::retained_code_unit_set_bytes(&resolved);
             (resolved, bytes)
         })
     }
@@ -197,13 +193,17 @@ impl KotlinAnalyzer {
     /// the same package and spell one another's names.
     pub(super) fn same_package_reference_index(
         &self,
-    ) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    > {
         crate::analyzer::jvm::authority::source_read(
             self,
             brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinSamePackageReferences,
         );
 
-        brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+        brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
             self,
             &self.same_package_reference_index,
             || compute_kotlin_same_package_reference_index(self, true),
@@ -213,6 +213,41 @@ impl KotlinAnalyzer {
 }
 
 impl ImportAnalysisProvider for KotlinAnalyzer {
+    fn import_packages_for_files(
+        &self,
+        files: &[ProjectFile],
+    ) -> Option<brokk_bifrost_core::hash::HashMap<ProjectFile, String>> {
+        Some(self.inner.bulk_import_packages(files.iter().cloned()))
+    }
+
+    fn jvm_import_segment_candidates(
+        &self,
+        segments: &[Vec<String>],
+        inventory: &[ProjectFile],
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<(brokk_bifrost_core::hash::HashSet<ProjectFile>, bool)> {
+        self.inner
+            .jvm_import_segment_candidates(segments, inventory, cancellation)
+    }
+
+    fn package_import_facts_for_files(
+        &self,
+        files: &[ProjectFile],
+    ) -> Option<
+        brokk_bifrost_core::hash::HashMap<
+            ProjectFile,
+            (String, Vec<brokk_bifrost_core::analyzer::model::ImportInfo>),
+        >,
+    > {
+        Some(
+            self.inner
+                .bulk_import_facts(files.iter().cloned())
+                .into_iter()
+                .map(|(file, facts)| (file, (facts.package_name, facts.imports)))
+                .collect(),
+        )
+    }
+
     fn import_infos_for_files(
         &self,
         files: &[ProjectFile],
@@ -244,12 +279,20 @@ impl ImportAnalysisProvider for KotlinAnalyzer {
         {
             let scope = AnalyzerQueryScope::new(self);
             let token = scope.token();
-            self.imported_code_units_in_realm(token, file, None)
+            self.imported_code_units_for_file(token, file)
         }
     }
 
     fn import_info_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Vec<ImportInfo> {
         self.inner.import_info_of(token, file)
+    }
+
+    fn import_info_of_checked(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<Vec<ImportInfo>> {
+        self.inner.import_info_of_checked(token, file)
     }
 
     fn imported_code_units_from_infos(
@@ -291,16 +334,15 @@ impl ImportAnalysisProvider for KotlinAnalyzer {
             self,
             brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinFileDependencies,
         );
-        if self.file_dependency_index.get().is_none()
-            && let Some(index) =
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(self, || {
-                    KotlinFileDependencyIndex::build(self, files, cancellation)
-                })
-                .ok()
-                .flatten()
-        {
-            let _ = self.file_dependency_index.set(index);
-        }
+        drop(
+            brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool_while(
+                self,
+                &self.file_dependency_index,
+                &|| !cancellation.is_cancelled(),
+                || KotlinFileDependencyIndex::build(self, files, cancellation),
+                || KotlinFileDependencyIndex::build(self, files, cancellation),
+            ),
+        );
     }
 
     /// Kotlin answers "could this file import the target" by resolving each
@@ -386,7 +428,7 @@ impl ImportAnalysisProvider for KotlinAnalyzer {
         );
 
         if let Some(cached) = self.referencing_files.get(file) {
-            return (*cached).clone();
+            return (**cached).clone();
         }
         let cache_fill = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
         if file_language(file) != Language::Kotlin {
@@ -403,7 +445,7 @@ impl ImportAnalysisProvider for KotlinAnalyzer {
 
         {
             let cache_key = file.clone();
-            let cache_value = Arc::new(result.clone());
+            let cache_value = result.clone();
             if cache_fill.is_complete() {
                 self.referencing_files.insert(cache_key, cache_value);
             }
@@ -434,30 +476,26 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
-    fn retained_kotlin_imports_isolate_and_retire_java_overlay_domains() {
+    fn retained_kotlin_imports_isolate_and_retire_java_domains() {
         use crate::analyzer::JavaAnalyzer;
         use brokk_bifrost_core::analyzer::CodeUnitIndex;
-        use brokk_bifrost_core::analyzer::project::{OverlayProject, Project};
         use brokk_bifrost_jvm::realm::JvmSourceRealm;
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
         let fixture = InlineTestProject::with_language(Language::Kotlin)
-            .file("Service.java", "package api; public class Service {}")
+            .file(
+                "Service.java",
+                "package api; public class Service { public void javaOnly() {} }",
+            )
             .file(
                 "Consumer.kt",
                 "package app\nimport api.Service\nclass Consumer\n",
             )
             .build();
-        let disk = JavaAnalyzer::new(fixture.project_dyn());
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(
-            fixture.file("Service.java").abs_path(),
-            "package api; public class Service { public void overlayOnly() {} }".into()
-        ));
-        let project: Arc<dyn Project> = overlay;
-        let java = disk.clone_with_project(Arc::clone(&project));
+        let project = fixture.project_dyn();
+        let java = JavaAnalyzer::new(Arc::clone(&project));
         let kotlin = KotlinAnalyzer::new(project);
         let realm = JvmSourceRealm::new(vec![(Language::Java, &java), (Language::Kotlin, &kotlin)]);
         let outer_scope = AnalyzerQueryScope::new(&java);
@@ -469,11 +507,9 @@ mod tests {
         for iteration in 0..4 {
             {
                 let fill = AnalyzerQueryScope::for_retained_fill(&kotlin);
-                let imported = kotlin.imported_code_units_in_realm(
-                    fill.token(),
-                    &fixture.file("Consumer.kt"),
-                    Some(&realm),
-                );
+                let infos = kotlin.import_info_of(fill.token(), &fixture.file("Consumer.kt"));
+                let imported =
+                    resolve_kotlin_import_infos(&kotlin, fill.token(), &infos, Some(&realm));
                 assert!(
                     imported.iter().any(|unit| unit.fq_name() == "api.Service"),
                     "{imported:?}"
@@ -481,7 +517,7 @@ mod tests {
                 assert!(
                     java.declarations(&fixture.file("Service.java"))
                         .iter()
-                        .any(|unit| unit.identifier() == "overlayOnly")
+                        .any(|unit| unit.identifier() == "javaOnly")
                 );
                 let own = java
                     .inner()

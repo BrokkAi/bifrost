@@ -315,6 +315,7 @@ fn run(workspace: &WorkspaceAnalyzer, query: &CodeQuery, headroom: Option<u64>) 
         Some(&mut published_keys),
         None,
         EdgeTraversalCache::default(),
+        OwnerProofEligibility::QueryResult,
         ObservePresentation {
             owner: workspace.retention_budget().clone(),
             headroom,
@@ -615,6 +616,147 @@ fn real_query_source_only_pressure_preserves_exact_known_value() {
         actual.site.value.known_str().unwrap().as_ptr()
     );
     pressured.pressure.take().unwrap().assert_refund();
+}
+
+#[test]
+#[hardwon("#16204: presentation refusal must not retain a discarded owner proof charge")]
+fn refused_presentation_does_not_pin_owner_budget() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use brokk_bifrost_rql_api::structural::results::GapAttribution;
+    use std::cell::Cell;
+
+    struct InjectOwnerAtPresentation {
+        owner: RetentionBudget,
+        headroom: Option<u64>,
+        owner_bytes: std::rc::Rc<Cell<usize>>,
+    }
+
+    impl QueryRowsFinalizer for InjectOwnerAtPresentation {
+        type Output = (DetailedCodeQueryResult, Option<HeldPressure>);
+
+        fn unexecuted(self, detailed: DetailedCodeQueryResult) -> Self::Output {
+            panic!("fixture did not execute: {detailed:?}")
+        }
+
+        fn finish(
+            self,
+            mut rows: ExecutedQueryRows<'_>,
+            context: QueryFinalizationContext<'_, '_>,
+        ) -> Self::Output {
+            // Branch rows currently have no demanded written sites. Inject a
+            // genuine live owner ledger into a real call-argument finalizer so
+            // actual presentation refusals exercise this ordering boundary.
+            let _capture = GapCapture::enter_with_owner_limit(false, 4);
+            GapCapture::set_identical_body_budget(rows.state.memory_budget.clone());
+            GapCapture::record_identical_body_owner(&"a".repeat(64));
+            self.owner_bytes
+                .set(GapCapture::identical_body_owner_reserved_bytes());
+            rows.execution.gap_receipt = GapReceipt::Gap(GapAttribution::Unknown);
+            rows.diagnostics.push(incomplete_diagnostic(
+                CodeQueryDiagnosticCode::BranchRelationDerivationIncomplete,
+                Incompleteness::Content,
+                "python",
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed("test owner gap"),
+                Vec::new(),
+            ));
+            let pressure = self
+                .headroom
+                .map(|headroom| HeldPressure::after_execution(&self.owner, headroom));
+            (present_query_rows(rows, context), pressure)
+        }
+    }
+
+    // The same fixture and headroom exercise the real source-only refusal in
+    // `real_query_source_only_pressure_preserves_exact_known_value` above.
+    let raw = format!("\n{}", format!("{}\n", "\\x41".repeat(1023)).repeat(64));
+    let source =
+        format!("def wrap(value):\n    return value\ndef entry():\n    wrap(\"\"\"{raw}\"\"\")\n");
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("escaped.py", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = arguments_query(&["escaped.py"]);
+    for (headroom, expected) in [
+        (None, None),
+        (
+            Some(192 * 1024),
+            Some(PresentationDiagnostic::SourceTextRefused),
+        ),
+        (Some(1), Some(PresentationDiagnostic::RowsRefused)),
+    ] {
+        let memory = ExecutionMemoryBudget::new(64 * 1024 * 1024, None);
+        let owner_bytes = std::rc::Rc::new(Cell::new(0));
+        let read_scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let (detailed, pressure) = execute_query_rows_with_finalizer(
+            workspace.analyzer(),
+            read_scope.token(),
+            None,
+            Some(&workspace),
+            None,
+            None,
+            0,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            None,
+            false,
+            UnionExecutionStrategy::Auto,
+            CODE_QUERY_SCHEDULER_WORKERS,
+            eager_structural_access_mode(),
+            OccurrenceDerivationOptions::IDENTITY_ONLY,
+            None,
+            None,
+            None,
+            CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(memory.clone()),
+            None,
+            None,
+            EdgeTraversalCache::default(),
+            OwnerProofEligibility::QueryResult,
+            InjectOwnerAtPresentation {
+                owner: workspace.retention_budget().clone(),
+                headroom,
+                owner_bytes: owner_bytes.clone(),
+            },
+        );
+        assert!(owner_bytes.get() > 0, "owner proof must have been charged");
+        let presentation = detailed.result.diagnostics.iter().find_map(|diagnostic| {
+            if let DiagnosticRef::Presentation(kind) = diagnostic {
+                Some(kind)
+            } else {
+                None
+            }
+        });
+        assert_eq!(presentation, expected);
+        assert_eq!(
+            detailed.result.results.len(),
+            usize::from(expected != Some(PresentationDiagnostic::RowsRefused))
+        );
+        if expected.is_some() {
+            assert!(detailed.result.truncated);
+            assert!(detailed.gap_receipt.is_unknown());
+            assert!(detailed.gap_receipt.affected_branch_owners().is_none());
+            assert_eq!(
+                memory.local_live_bytes(),
+                0,
+                "discarded proof must release its charge while the result is held"
+            );
+            let full = memory
+                .try_reserve(memory.local_capacity_bytes())
+                .expect("another request can use the full budget");
+            drop(full);
+        } else {
+            assert!(!detailed.result.truncated);
+            assert!(detailed.gap_receipt.affected_branch_owners().is_some());
+            assert_eq!(memory.local_live_bytes(), owner_bytes.get());
+            assert!(memory.try_reserve(memory.local_capacity_bytes()).is_err());
+        }
+        drop(detailed);
+        assert_eq!(memory.local_live_bytes(), 0);
+        drop(read_scope);
+        if let Some(pressure) = pressure {
+            pressure.assert_refund();
+        }
+    }
 }
 
 fn call_sites_query(paths: &[(&str, &str)]) -> CodeQuery {

@@ -60,13 +60,14 @@ A second source is rejected. Unknown fields are rejected.
 | `exports` | `(exports ...)`, `(export ...)` | export filter | every export | Seed export rows from recorded materialization provenance and Python module-level `__all__` literals. |
 | `dependency_evidence` | `(dependency-evidence ...)`, `(dependency_evidence ...)` | dependency filter | every stored fact | Revision-selected declared and exact locked Cargo, JS/TS and NuGet evidence; no query-time dependency discovery. |
 | `configuration_facts` | `(configuration-facts ...)`, `(configuration_facts ...)` | configuration filter | every fact | Seed facts from YAML, TOML, JSON, XML, and properties documents. |
-| `where` | `(where "glob" ... Q)` | array of globs, or array of glob arrays | whole workspace | Workspace-relative path globs. A flat list means any glob. Nested lists mean every group, with any glob inside a group. Repeated RQL `where` forms combine like nested lists. |
+| `where` | `(where "glob" ... Q)` | array of globs, or array of glob arrays | whole workspace | Workspace-relative path entries. A flat list means any entry. Nested lists mean every group, with any entry inside a group. Repeated RQL `where` forms combine like nested lists. An entry with no glob syntax (`*`, `?`, `[`) is a path prefix: it selects that path and every path under it, and a trailing `/` is ignored. An entry with glob syntax keeps the existing glob semantics. |
 | `languages` | `(language label ... Q)`, `(languages label ... Q)` | array of language labels | every language | Restrict to these languages. Repeated RQL forms intersect. Disjoint sets are rejected. `configuration_facts` rejects this field. |
 | `inside` | `(inside P Q)` | pattern | none | The root match must be lexically inside a node that matches `P`. Only with `match`. |
 | `inside_decl` | `(inside-decl P Q)`, `(inside_decl P Q)` | pattern | none | Like `inside`, but the search stops at a nested callable declaration. A Rust `impl` member can also match the type that owns the `impl`, and an out-of-line C++ member definition can match the class that declares it. Only with `match`. |
+| `inside_iteration` | `(inside-iteration LOOP-PATTERN QUERY)` | pattern | `loop-iteration-containment` | Matches per-iteration regions of an enclosing loop; unknown child frequency reports incompleteness. Only with `match`. |
 | `not_inside` | `(not-inside P Q)` | pattern | none | Reject the root match when a matching ancestor exists. Only with `match`. |
 | `steps` | wrapper forms such as `(file-of Q)` | array of step objects | no steps | Ordered typed steps. At most 16 per plan node. |
-| `limit` | `(limit N Q)` | integer 1 to 1000 | `100` | Maximum terminal results. Root only. |
+| `limit` | `(limit N Q)` | positive platform-sized integer | `100` | Maximum terminal results. Root only. |
 | `result_detail` | `(result-detail compact Q)`, `(result_detail full Q)` | `compact` or `full` | `compact` | `full` adds stable IDs, byte and column ranges, and capture ranges. Root only. |
 | `execution_mode` | `(explain Q)` or `(profile Q)` | `results`, `explain`, or `profile` | `results` | `explain` plans without running. `profile` runs and adds measurements. Root only. |
 | `schema_version` | none | `"1"` | `"1"` | Pin the schema version. Root only. |
@@ -235,6 +236,7 @@ named forms.
 
 | Role | Value | RQL value | Valid parent kinds | Meaning |
 | --- | --- | --- | --- | --- |
+| `block` | one pattern | pattern | `call` | Ruby literal block attached to a call; it is not a positional or named argument. |
 | `callee` | one pattern | pattern or `"name"` | `call`, `concurrent_spawn` | The call target name or expression. |
 | `receiver` | one pattern | pattern or `"name"` | `call`, `concurrent_spawn` | The receiver or qualifying scope of a call. |
 | `args` | ordered list | `[pattern ...]` | `call`, `concurrent_spawn`, `decorator` | Positional arguments, in order. |
@@ -303,7 +305,7 @@ projected row still renders as its source row. See
 
 | JSON `op` | RQL form | Input -> output | Options | Meaning |
 | --- | --- | --- | --- | --- |
-| `enclosing_decl` | `enclosing-decl` | `structural_match` or `dispatch_target` -> `declaration` | none | The smallest real indexed declaration that contains the match or dispatch call site. |
+| `enclosing_decl` | `enclosing-decl` | `structural_match`, `receiver_analysis`, `member_target_analysis`, `receiver_outcome`, `receiver_evidence`, `call_shape`, `dispatch_outcome`, `callable_applicability`, `overload_selection`, `member_selection`, `jsx_attribute_value`, `points_to_candidate`, `assignment_relation`, `call_result_contract`, `call_result_obligation`, `binding`, `qualified_path`, `path_segment`, `branch_relation`, `cpp_expression`, `loop_relation`, `failure_handler_state`, `statement_reachability`, `pending_cleanup_flow`, `python_rule_fact`, `dispatch_target`, `reference_site`, `call_site`, `expression_site`, `field_write_value`, `field_write`, `field_read`, `keyed_read_value`, `occurrence`, `literal_occurrence`, or `decorated_parameter` -> `declaration` | none | The smallest real indexed declaration that contains the row's source range. |
 | `file_of` | `file-of` | most row domains -> `file` | none | The workspace file that holds the row. Accepted inputs are listed below this table. |
 | `imports_of` | `imports-of` | `file` -> `file` | none | Project files that the input file's resolved imports point to. For Rust, this includes the file that defines an item reached through `pub use` re-exports. |
 | `importers_of` | `importers-of` | `file` -> `file` | none | Project files whose resolved imports point to the input file. For Rust, a file that reaches an item in the input file through `pub use` re-exports is an importer. |
@@ -311,10 +313,37 @@ projected row still renders as its source row. See
 | `python_import_cycles` | `python-import-cycles` | `structural_match` -> `structural_match` | none | Mark Python import sites with a confirmed cycle in the persisted workspace file graph; unresolved targets and absent paths remain incomplete. |
 | `python_commented_out_code` | `python-commented-out-code` | `structural_match` -> `python_rule_fact` | none | Return one source-spanned row for each Python commented-out-code block recognized from tree-sitter comment nodes. Rows retain exact comment lines and text; CodeQL-style example-heavy, documentation-like, filler, path, URL, doctest, and end-of-line exclusions apply. |
 
+A file with incomplete declaration evidence withholds its owner. Ordinary parser recovery can still omit an inner declaration while the parse reports complete (#13949).
+
 `python_import_cycles` also adds the typed row field `python_import_cycle_state`
 with values `cyclic` and `incomplete`. A missing path is incomplete because the
 workspace graph does not prove the absence of external or dynamic imports, and
 path-derived package identity may be unresolved.
+
+Function and method bodies and stored lambdas are treated as deferred unless a same-file call or decorator by simple name reaches the function at import time (over-approximate; shadowing is not resolved). Same-file simple-name calls are followed transitively; a function body reached at import time only through an indirect or cross-file call is treated as deferred. Defaults, eager annotations, and called lambdas are treated as import-time but reported open because expression-level evaluation order inside them is not modeled. Only module-level statements can produce a proven result; positions recognized as import-time inside definitions (defaults, annotations, called lambdas and functions reached by same-file calls) are reported open. Annotations are deferred with `from __future__ import annotations`; the target Python version is not inferred. Definitely evaluated means evaluated if the enclosing statement runs and no earlier sub-expression raises. Conditional execution includes the right operand of `and` or `or`, later chained-comparison operands, comprehension and generator bodies, filters and later iterables, assertions, and assignment annotations. Generator bodies remain open because the generator may be consumed during import.
+
+For open `unsafe_cyclic_import` rows, `reason` identifies the first failing
+gate in a fixed order. Counts describe first blockers, not yield: fixing one
+gate does not close a row that also fails a later gate. The labels are:
+
+- `python_unsafe_cyclic_import_member_shape_incomplete`: unsupported member access shape.
+- `python_unsafe_cyclic_import_importer_facts_unavailable_incomplete`: importer import facts unavailable (provider failure).
+- `python_unsafe_cyclic_import_importer_environment_incomplete`: importer binding environment incomplete.
+- `python_unsafe_cyclic_import_import_site_unavailable_incomplete`: import site or binder unavailable.
+- `python_unsafe_cyclic_import_import_target_absent_incomplete`: no workspace target.
+- `python_unsafe_cyclic_import_import_target_ambiguous_incomplete`: multiple workspace targets.
+- `python_unsafe_cyclic_import_import_target_unavailable_incomplete`: target provider unavailable.
+- `python_unsafe_cyclic_import_import_target_not_python_incomplete`: target is not Python.
+- `python_unsafe_cyclic_import_import_site_partial_incomplete`: import site or scope partially known.
+- `python_unsafe_cyclic_import_conditional_execution_incomplete`: conditional or non-module execution.
+- `python_unsafe_cyclic_import_module_identity_limited_incomplete`: path-derived module identity limited.
+- `python_unsafe_cyclic_import_reverse_reachability_incomplete`: reverse reachability incomplete.
+- `python_unsafe_cyclic_import_cycle_path_absent_incomplete`: no persisted cycle path.
+- `python_unsafe_cyclic_import_target_facts_unavailable_incomplete`: target facts unavailable.
+- `python_unsafe_cyclic_import_target_environment_incomplete`: target binding environment incomplete.
+- `python_unsafe_cyclic_import_target_dynamic_attributes_incomplete`: target has dynamic attributes.
+- `python_unsafe_cyclic_import_cycle_route_incomplete`: cycle route incomplete: a return edge is guarded, in a class body, deferred, partial or unread.
+- `python_unsafe_cyclic_import_definition_order_incomplete`: definition order unknown.
 
 `python_import_site` also adds the optional Boolean field
 `python_import_duplicate`. It is true for a later namespace `import`
@@ -344,7 +373,7 @@ requiring this field to equal false.
 source slice, and `comment_block_lines` stores each physical line within that
 slice, including blank lines between comments.
 
-`file_of` accepts: `structural_match`, `declaration`, `procedure`, `program_point`,
+`file_of` accepts: `structural_match`, `declaration`, `guarded_path`, `contract_case`, `procedure`, `program_point`,
 `control_edge`, `typestate_finding`, `typestate_witness`,
 `flow_endpoint`, `flow_witness`, `class_set_row`, `absent_member_finding`,
 `absent_member_witness`, `taint_finding`, `reference_site`, `call_site`,
@@ -384,6 +413,8 @@ slice, including blank lines between comments.
 | `call_sites_to` | `call-sites-to`, `call_sites_to` | `declaration` -> `call_site` | `proof` | Call sites whose resolved callee is the declaration. |
 | `call_sites_from` | `call-sites-from`, `call_sites_from` | `declaration` -> `call_site` | `proof` | Call sites written inside the declaration. |
 | `call_input` | `call-input`, `call_input` | `call_site` -> `expression_site` | exactly one of `receiver`, `parameter_index`, `parameter_name` | The receiver expression, or the argument bound to one formal parameter. |
+
+The `call_site` field `self_recursion_bound` is computed for explicit filters and projections. Its values are `not-a-self-call`, `proven`, `not-proven`, and `unknown`. A proof requires one integer parameter to increase at every direct self-call under a dominating upper guard, with overflow excluded. `unknown` is undecided. Policy packs using this field declare `self-recursion-depth-bound`.
 
 ### Reference edges
 
@@ -451,13 +482,25 @@ slice, including blank lines between comments.
 | `call_arguments` | `call-arguments`, `call_arguments` | `call_argument_group` -> `call_argument` | none | The ordered arguments of one argument-list group. |
 | `call_bindings` | `call-bindings`, `call_bindings` | `call_shape` -> `call_binding` | none | Actual-to-formal binding rows, plus rows for the receiver, implicit arguments, defaulted formals, and Python required formals definitely left unbound. Unknown Python keywords have a distinct reason. At least one row per call. |
 | `resolved_call` | `resolved-call`, `resolved_call` | `call_binding` -> `call_binding` | `resolves_to` and `call_proof` (both required), `receiver_type` | Keep binding rows whose call resolves to one callable identity with `exact` or `declared` proof. |
-| `resolved_value` | `resolved-value`, `resolved_value` | `call_binding` or `structural_match` -> same row | `resolves_to` and exact `call_proof` (both required) | Keep a bound call actual, Python decorator expression, Python structured value node, or C# structured value node only when the bounded resolver proves the requested exact declaration identity. Unresolved, ambiguous, shadowed, unsupported, or budget-limited values make the query incomplete. |
+| `resolved_value` | `resolved-value`, `resolved_value` | `call_binding` or `structural_match` -> same row | `resolves_to` and exact `call_proof` (both required), `access` (`read`, `write`, or `any`) | Keep a bound call actual, Python decorator expression, Python structured value node, C# structured value node, or supported TypeScript npm-model parameter field read only when the bounded resolver proves the requested exact declaration identity. Unresolved, ambiguous, shadowed, unsupported, or budget-limited values make the query incomplete. |
 | `call_argument` | `call-argument`, `call_argument` | `call_binding` -> `call_binding` | exactly one of `formal_name`, `formal_index`, `formal_annotation_type` | Keep the source argument bound to one formal parameter, with exact mapping and exhaustive coverage. |
+| `sibling_argument` | `sibling-argument`, `sibling_argument` | `call_binding` -> `call_binding` | exactly one of `formal_name`, `formal_index`, and required `where` | Keep the original binding when the explicitly bound sibling has a matching typed constant. Dynamic, missing, defaulted, spread, and unproven bindings are incomplete. |
 | `cpp_bad_strncpy_size` | `cpp-bad-strncpy-size`, `cpp_bad_strncpy_size` | `call_binding` -> `call_binding` | none | Keep a call-binding row when structured fixed-array extents prove that a `strncpy` source is larger than its destination and the policy has already selected the exact declared library identity. |
 | `cpp_network_to_host_function_as_array_bound` | `cpp-network-to-host-function-as-array-bound`, `cpp_network_to_host_function_as_array_bound` | `call_binding` -> `call_binding` | none | Keep a call-binding row when structured syntax proves a direct `ntohl` result is passed as the `memcpy` bound after exact declared call selection. |
 | `callable_signature` | `callable-signature`, `callable_signature` | `declaration` -> `callable_signature` | none | One row per persisted signature of a declaration; an overload set gives one row per overload. Python special methods additionally carry their query-time protocol arity verdict and placeholder status. |
 | `signature_parameters` | `signature-parameters`, `signature_parameters` | `callable_signature` -> `signature_parameter` | none | The ordered declared parameters of a signature. |
 | `decorator_bindings` | `decorator-bindings`, `decorator_bindings` | `structural_match` -> `decorated_parameter` | `module`, `imported_name`, `annotation_type` | One row for each decorator applied to a matched parameter. |
+
+For `resolved_value`, `access` defaults to `any` and preserves current behavior. An explicit option requires policy schema 5 or newer.
+
+| Position | `read` | `write` |
+| --- | --- | --- |
+| Write (`=`, C# `out`) | no | yes |
+| ReadWrite (compound or logical assignment, `++`/`--`, C# `ref`) | yes | yes |
+| Neither (`del`/`delete`) | no | no |
+| Read | yes | no |
+
+Undecided positions report the query incomplete for `read` and `write`.
 
 ### C++ typed expression facts
 
@@ -507,6 +550,7 @@ implicit-initializer context, and nested short-loop context.
 | `cfg_edge_source` | `cfg-edge-source`, `cfg_edge_source` | `control_edge` -> `program_point` | none | The source point of an edge. |
 | `cfg_edge_target` | `cfg-edge-target`, `cfg_edge_target` | `control_edge` -> `program_point` | none | The target point of an edge. |
 | `control_relations` | `control-relations`, `control_relations` | `procedure` -> `control_relation` | `control_relation`, `exit_partition` | Dominance, postdominance, control dependence, entry reachability, and loop membership between program points. |
+| `contract_cases` | `contract-cases`, `contract_cases` | `procedure` -> `contract_case` | `kind`, `depth` | Describe Rust return, error and panic exits along paths through explicit returns, `?`, body ends, explicit std panic or assert macro sites, and calls proven never to return. Other languages report unsupported analysis. |
 | `guards_of` | `guards-of`, `guards_of` | `procedure` -> `guard` | none | The normalized branch conditions the adapter recorded, with their true and false successor edges. |
 | `branch_relations` | `branch-relations`, `branch_relations` | `structural_match` -> `branch_relation` | `branch_relation` | Compare the ordered arms of one `if` match: identical bodies, repeated or contradictory conditions, and similar relations. |
 | `cpp_expressions` | `cpp-expressions`, `cpp_expressions` | `structural_match` -> `cpp_expression` | none | Project typed, occurrence-keyed C++ expression facts from the selected source range. |
@@ -568,22 +612,20 @@ Configuration facts are a seed source, not a step. See
 
 | JSON `op` | RQL form | Input -> output | Options | Meaning |
 | --- | --- | --- | --- | --- |
+| `directives_of` | `directives-of`, `directives_of` | `file`, `declaration`, or `structural_match` -> `directive` | none | Project JS/TS directive prologues with raw spelling, module or function scope, and the enclosing callable AST ID. A directive projects to its source file with `file-of`. Per-file npm package ownership is not yet available. Match policies can anchor a finding at each directive range. |
 | `target_of` | `target-of`, `target_of` | `file` -> `build_target` | none | The build target that the workspace's build files assign the file to. |
 | `source_set_of` | `source-set-of`, `source_set_of` | `file` -> `source_set` | none | The declared source set that contains the file, with the build file that defines it. |
 | `topology_edges_of` | `topology-edges-of`, `topology_edges_of` | `build_target` -> `topology_edge` | none | Dependencies that a build target declares on other targets in the workspace. |
 
-These steps read Maven `pom.xml` files only. Each `pom.xml` declares one build
-target with the source sets `main` (`src/main`) and `test` (`src/test`) in its
-directory. A dependency edge links two targets of the same workspace and
-carries the Maven scope.
+Maven, Gradle and sbt declare JVM targets and source sets; Cargo declares
+package targets from Rust compilation membership. Composer `composer.json`
+declares a project-scope dependency root: each PHP file belongs to the nearest
+enclosing manifest unless it is under a vendor directory or a lock-only nested
+project. This scope does not prove which runtime executes the file. Composer
+has no source sets or target dependency edges in this model.
 
-- A workspace without a readable Maven build, including a Gradle-only
-  workspace, returns `topology_derivation_incomplete`. So does a reactor that
-  lists a module whose `pom.xml` is missing.
-- A file that two source sets claim returns no row and a
-  `topology_ownership_ambiguous` diagnostic.
-- A file that no build file claims, in a fully read build, returns no row and
-  no diagnostic.
+Files without a known owner report incomplete when the provider cannot establish
+ownership; conflicting build-model claims report `topology_ownership_ambiguous`.
 
 ### Build configuration
 
@@ -726,8 +768,8 @@ Options are written before the nested query in RQL, for example
 | `resolves_to` | `:resolves-to`, `:resolves_to` | `resolved_call`, `resolved_value` | yes | [call identity](#patterns-and-calls) | none |
 | `call_proof` | `:proof` | `resolved_call`, `resolved_value` | yes | `exact` or `declared` for calls; `resolved_value` requires `exact` | none |
 | `receiver_type` | `:receiver-type`, `:receiver_type` | `resolved_call` | no | a call identity, or `(assignable-to IDENTITY)` | every receiver |
-| `formal_name` | `:formal-name`, `:formal_name` | `call_argument` | one selector | declared formal name, 1 to 128 bytes | none |
-| `formal_index` | `:formal-index`, `:formal_index` | `call_argument` | one selector | zero-based formal index | none |
+| `formal_name` | `:formal-name`, `:formal_name` | `call_argument`, `sibling_argument` | one selector | declared formal name, 1 to 128 bytes | none |
+| `formal_index` | `:formal-index`, `:formal_index` | `call_argument`, `sibling_argument` | one selector | zero-based formal index | none |
 | `formal_annotation_type` | `:formal-annotation-type`, `:formal_annotation_type` | `call_argument` | one selector | qualified name of a Java annotation or C# attribute that the bound formal carries in the callee's declaration, 1 to 4096 bytes | none |
 
 ### How RQL spells option values
@@ -888,7 +930,13 @@ expose `definition_is_unused`, `annotation_only`, `annotated_assignment`,
 `is_decorated`, `is_abstract`, `is_overriding_method`, and
 `is_overridden_method` for scoped policy queries. `annotated_assignment` marks
 an assignment target with a type annotation, including assignments that also
-provide a value.
+provide a value. Python definition `is_abstract` is true for a function or
+parameter when its callable has an abstract-named decorator, a `typing` or
+`typing_extensions` overload decorator, is directly defined in a class with a
+direct `typing` or `typing_extensions` Protocol base (including concrete default
+methods), or has a body consisting only of a docstring, an ellipsis, or a
+docstring followed by an ellipsis. A `pass` or `raise NotImplementedError` body
+is not a stub. Imported aliases and parameterized Protocol bases are recognized; an alias counts only when every binding of that name in its scope is the corresponding typing import.
 
 The Python tutorial's [lexical variable example](/code-query-tutorials/python/#lexical-variables)
 shows the variable, definition, use, and same-name peer steps together.
@@ -926,6 +974,19 @@ shows the variable, definition, use, and same-name peer steps together.
 
 ### Control and branch relations
 
+For `repeated_condition`, parsed conditions are candidates when their ASTs match
+using the identity comparator's grouping and comment handling. A grouping
+wrapper is peeled when it has one named child; a named comment can prevent
+peeling. Whitespace is ignored and comment extras are otherwise excluded.
+Operand order is retained; resolved references to different declarations are
+distinct. An existing semantic proof can also establish repetition across
+different syntax. A candidate is `proven` only when equality and stability of
+each condition evaluated between the arms are proved; unresolved bindings,
+calls and other unproved effects remain `open`. Syntax recovery and work limits
+also remain open. A complete result accounts for all selected chains without
+unresolved candidates or other query coverage gaps; `distinct` means the pair
+is not a repeated-condition candidate, not that its runtime values differ.
+
 | Axis | Labels |
 | --- | --- |
 | `control_relation` | `dominates`, `postdominates`, `control_depends_on`, `reachable`, `in_loop` |
@@ -942,6 +1003,23 @@ shows the variable, definition, use, and same-name peer steps together.
 | `certainty` | `exact`, `may` |
 | rewrite `domain` | `rust_import_alias` |
 | `rewrite_outcome` | `converged`, `cycle`, `exceeded_budget` |
+
+`branch_relation.run_start_ordinal` identifies the first arm in a consecutive
+run of proven equal bodies. It is present only for proven identical-body pairs
+within the same run; missing, open, or distinct adjacent comparisons break the
+run. Use `(filter :where ((run_start_ordinal ge 0)) ...)` and group with
+`group :by (branch.owner_id branch.run_start_ordinal)` for one group per run.
+Comparisons against an absent field are false.
+
+`branch_relation.intervening_arms` counts the arms between the two compared arms,
+so `(intervening_arms eq 0)` selects adjacent arms: of three equal arms, the pairs
+0:1 and 1:2 are adjacent and 0:2 has one arm between. A row for a whole conditional
+that could not be analysed (for example `reason: syntax_recovery` or a budget stop)
+names no pair of arms, so it has no `intervening_arms`. A comparison with an absent
+field is false, so `(intervening_arms eq 0)` also drops those rows. Branch
+derivation still reports `branch_relation_derivation_incomplete` for them, but the
+rows themselves disappear. To keep them, union a second filter that selects
+`(intervening_arms is-null)`.
 
 ### Effects and contracts
 
@@ -967,7 +1045,7 @@ shows the variable, definition, use, and same-name peer steps together.
 | --- | --- |
 | `formats` | `yaml` (alias `yml`), `toml`, `json`, `xml`, `properties` (aliases `props`, `property`), `hocon` (alias `conf`; a dotted path such as `a.b = 1` is one `object_member` per element, and `include`, `${...}`, `+=` and repeated keys are not applied) |
 | `node_kinds` | `document`, `object`, `section`, `sequence`, `member`, `scalar` |
-| `roles` | `object_member`, `table_entry`, `property`, `xml_attribute`, `xml_element`. Result rows spell these with `-`, such as `object-member`. |
+| `roles` | `object_member`, `table_entry`, `property`, `xml_attribute`, `xml_namespace_declaration`, `xml_element`. Result rows spell these with `-`, such as `object-member`. |
 | `scalar_kinds` | `string`, `boolean`, `integer`, `decimal`, `null`, `url`, `duration`, `opaque` |
 | `provenances` | `authored` |
 | `completenesses` | `complete`, `incomplete` (from a partly recovered document) |
@@ -996,10 +1074,28 @@ combinations. The container decides how its elements are addressed.
 | `python` | `os` | `environ` | `property`, or `key_kind` `static-property` |
 | `python` | `sys` | `argv` | `index`, or `key_kind` `static-index` with optional `index_min` and `index_max` |
 
+### Contract cases
+
+`(contract-cases [:kind return|error|panic|all] [:depth 0..8] query)` defaults to `all` and depth 1. The `return` and `error` filters both include `undetermined` cases. Each case retains a row-level list of operands; outcome operands, the `?` operand and assertion predicates refer to indexes in that list. The predicate list is empty for non-assertions, contains one index for `assert!` and `debug_assert!`, and two for equality assertions. `complete` is false when a typed open remains. `HiddenExitOpen` means the exit set may be incomplete. A case crossing a loop describes its final pass: the last visit of each path point, in path order. `LoopCrossIterationHistoryOpen` reports that cross-iteration history is open.
+
+| Exit | Kind | Origin |
+| --- | --- | --- |
+| Proven `Err` return | `error` | `explicit_err` |
+| `?` with proven std `Result` or `Option` return type | `error` | `try_propagation` |
+| `?` with unresolved return type | `undetermined` | `try_propagation` |
+| Proven `Ok`, `Some`, `None`, or a non-error return type | `return` | `none` |
+| Unresolved constructor or return type | `undetermined` | `none` |
+| Explicit std panic-family macro | `panic` | `panic_macro` |
+| Std assertion or debug assertion | `panic` | `assert_macro` or `debug_assert_macro` |
+| Call proven never to return | `panic` | `never_returning_call` |
+| Unclassified raise | `panic` | `unclassified_raise` |
+
+Panic cases cover explicit std panic and assert macro sites and calls that PR2's control view proves never return. Indexing, arithmetic overflow, unwrap/expect, other callee panics and implicit trait calls are not modeled. A represented CFG path is not a proof that its guards are satisfiable.
+
 ## Result types
 
 Every result item has a `result_type`. It names the output domain of the last
-step, or the source domain when there are no steps. There are 81 result types.
+step, or the source domain when there are no steps. There are 82 result types.
 
 Every item can also carry two fields that are not listed in the table:
 
@@ -1013,8 +1109,11 @@ in the last column is left out of the JSON when it has no value. With
 `id`, `ast_id`, and `node_range` on `structural_match` rows. Use
 `result_detail` `full` to get them.
 
+Declaration-scoped Python rule premises use `declaration_hierarchy` and `declaration_override` fact kinds. Runtime hierarchy and override facts use `hierarchy` and `override`.
+
 | `result_type` | Fields always present | Fields that can be absent or null |
 | --- | --- | --- |
+| `contract_case` | `case_id`, `kind`, `procedure`, `exit`, `operands`, `origin`, `guards`, `collapsed_branches`, `may_prior`, `prior`, `alternatives`, `route_count`, `loops`, `feasibility`, `open`, `complete` | `outcome` |
 | `structural_match` | `end_line`, `kind`, `language`, `path`, `start_line`, `text` | `ast_id`, `captures`, `decorated_range`, `decorator_ranges`, `enclosing_symbol`, `id`, `node_range` |
 | `declaration` | `end_line`, `fq_name`, `kind`, `language`, `path`, `start_line` | `id`, `node_range`, `semantic_model`, `signature`, `site_id` |
 | `procedure` | `artifact_id`, `dialect`, `evidence`, `id`, `language`, `path`, `procedure_kind`, `range` | none |
@@ -1053,9 +1152,9 @@ in the last column is left out of the JSON when it has no value. With
 | `result_subject_use` | `completeness`, `id`, `language`, `outcome`, `path`, `proof` | `artifact_id`, `conversion_witnesses`, `origin`, `procedure_id`, `reason`, `receiver_call_id`, `receiver_point_id`, `receiver_range`, `receiver_site_ast_id`, `receiver_site_id`, `subject_id`, `witness_event_ids` |
 | `result_contract_use` | `acquisition_id`, `acquisition_site_ast_id`, `acquisition_site_id`, `applicability`, `coverage`, `guard`, `id`, `language`, `operation_point_id`, `path`, `range`, `result_ordinal`, `timing`, `use_kind` | `acquisition_predicate`, `ast_id`, `condition_result_ordinal`, `member`, `model_id`, `operation_site_ast_id`, `operation_site_id`, `pack_id`, `parameter_count`, `parameter_ordinal`, `required_predicate`, `result_success_predicate`, `summary_id` |
 | `result_contract_failure_use` | `acquisition_id`, `acquisition_site_ast_id`, `acquisition_site_id`, `condition_result_ordinal`, `consumer`, `consumer_point_id`, `coverage`, `failure_provenance`, `id`, `language`, `operand_value_id`, `path`, `procedure_id`, `proof`, `range` | `argument_ordinal`, `ast_id`, `binding_value_id`, `condition_value_id`, `consumer_call_id`, `consumer_site_ast_id`, `consumer_site_id`, `establishment_point_id`, `establishment_value_id`, `failure_edge_id`, `model_id`, `pack_id`, `summary_id` |
-| `nilness_operation` | `coverage`, `fact`, `id`, `language`, `operation_point_id`, `origin`, `path`, `procedure_id`, `proof`, `range`, `subject_value_id`, `use_kind` | `ast_id`, `reason` |
+| `nilness_operation` | `certainty`, `coverage`, `fact`, `id`, `language`, `operation_point_id`, `origin`, `path`, `procedure_id`, `proof`, `range`, `subject_value_id`, `use_kind` | `ast_id`, `reason` |
 | `switch_coverage` | `case_count`, `default_present`, `has_false_case`, `has_true_case`, `id`, `kind`, `language`, `path`, `procedure_id`, `proof`, `range`, `selector_domain`, `switch_fact_id`, `verdict` | `ast_id`, `reason`, `selector_value_id` |
-| `assignment_relation` | `coverage`, `id`, `language`, `path`, `procedure_id`, `proof`, `range`, `reason_codes`, `relation_kind`, `storage_kind`, `verdict` | `assignment_point_id`, `ast_id`, `reason`, `open_reasons`, `replacement_events`, `rhs_value_id`, `target_value_id` |
+| `assignment_relation` | `coverage`, `id`, `language`, `path`, `procedure_id`, `proof`, `range`, `reason_codes`, `relation_kind`, `storage_kind`, `verdict` | `assignment_point_id`, `ast_id`, `name`, `name_reason`, `reason`, `open_reasons`, `replacement_events`, `rhs_value_id`, `target_value_id` |
 | `detached_task_transfer` | `call_id`, `call_point_id`, `coverage`, `id`, `language`, `path`, `procedure_id`, `proof`, `range`, `role`, `timing`, `value_id` | `ast_id`, `object_cardinality`, `object_id`, `ordinal`, `reason` |
 | `procedure_effect` | `coverage`, `derivation`, `id`, `language`, `path`, `procedure_id`, `procedure_name`, `range`, `site_id`, `terminal`, `witness_available`, `witness_steps`, `witness_truncated` | `certainty`, `classification`, `depth`, `effect_id`, `execution_timing`, `model_id`, `pack_id`, `reason`, `summary_id`, `timing`, `witness_chain`, `witness_effect_site_id`, `witness_site_id` |
 | `callable_signature` | `coverage`, `declaration`, `declaration_only`, `generic_arity`, `id`, `language`, `ordinal`, `parameter_count`, `path`, `range`, `repeated`, `role`, `site_id` | `label`, `receiver_contract`, `required_arity`, `return_type`, `special_method_expected_maximum`, `special_method_expected_minimum`, `special_method_reason`, `special_method_status`, `total_arity` |
@@ -1085,10 +1184,10 @@ in the last column is left out of the JSON when it has no value. With
 | `field_read` | `completeness`, `enclosing`, `field_id`, `id`, `language`, `member_fq_name`, `path`, `procedure_id`, `program_point_id`, `proof`, `range`, `site` | none |
 | `flow_relation` | `certainty`, `completeness`, `generation`, `id`, `language`, `path`, `procedure_id`, `range`, `relation`, `source`, `target` | `uncovered_axes` |
 | `control_relation` | `certainty`, `completeness`, `exit_partition`, `generation`, `id`, `language`, `path`, `procedure_id`, `range`, `relation`, `source`, `target` | `controlling_edge_id`, `uncovered_relations` |
-| `branch_relation` | `earlier_ordinal`, `earlier_range`, `id`, `language`, `later_ordinal`, `later_range`, `owner_id`, `owner_range`, `path`, `range`, `relation`, `verdict` | `orientation`, `reason` |
+| `branch_relation` | `earlier_ordinal`, `earlier_range`, `id`, `language`, `later_ordinal`, `later_range`, `owner_id`, `owner_range`, `path`, `range`, `relation`, `verdict` | `intervening_arms`, `orientation`, `reason`, `run_start_ordinal` |
 | `cpp_expression` | `completeness`, `id`, `kind`, `language`, `path`, `range`, `signedness`, `type_form` | `array_extent`, `array_is_reference`, `bit_field_anonymous`, `bit_field_width`, `completeness_reason`, `enum_has_implicit_before_nonreference`, `enum_ordinal`, `enum_scoped`, `enum_value`, `has_initializer`, `integer_value`, `literal_text`, `loop_has_short_ancestor`, `member_function`, `member_function_const`, `name`, `parameter_by_value`, `return_top_level_const`, `sizeof_has_side_effect`, `sizeof_operand_is_parameter`, `sizeof_operand_kind`, `type_size_bytes`, `type_size_exact`, `type_text`, `width_bits` |
 | `loop_relation` | `id`, `language`, `loop_kind`, `path`, `procedure_id`, `range`, `verdict` | `body_range`, `reasons`, `repeat_edge_id` |
-| `failure_handler_state` | `catch_ast_id`, `coverage`, `id`, `language`, `path`, `proof`, `range`, `verdict` | `body_range`, `reason` |
+| `failure_handler_state` | `catch_ast_id`, `coverage`, `id`, `language`, `path`, `proof`, `range`, `selection`, `try_has_else`, `verdict` | `body_range`, `reason` |
 | `statement_reachability` | `id`, `language`, `path`, `procedure_id`, `range`, `statement_kind`, `verdict` | `reason` |
 | `python_rule_fact` | `completeness`, `id`, `language`, `outcome`, `owner_id`, `path`, `proof`, `range`, `relation` | `access_kind`, `annotated`, `annotated_assignment`, `annotation_only`, `assignment_arity_match`, `assignment_target_count`, `callable_evaluation_time`, `comment_block_lines`, `comment_block_text`, `default_equivalent`, `definition_is_unused`, `definition_kind`, `definition_order`, `distinct_tuple_arities`, `exception_class`, `expected_exception`, `explicit_return_statements`, `explicit_value_returns`, `fallthrough_none_returns`, `first_definition`, `forwarded`, `has_read`, `in_main_guard`, `is_abstract`, `is_async`, `is_builtin`, `is_decorated`, `is_generator`, `is_global`, `is_nonlocal`, `is_overridden_method`, `is_overriding_method`, `loop_has_body_read`, `loop_policy_excluded`, `mixed_returns`, `mixed_tuple_arities`, `name`, `nested_loop_has_outer_use`, `nested_loop_reused`, `nested_scope`, `none_returns`, `normal_returns`, `operand_kind`, `optimizing_parameter`, `parameter_count`, `raised_expression`, `reachability`, `reason`, `related_has_definition_outside_main`, `related_has_deletion`, `related_has_import`, `related_is_pytest_fixture`, `related_scope_kind`, `result_use`, `return_constant`, `return_contract`, `returns_receiver`, `scope_kind`, `self_assignment`, `target_id`, `terminal_elif_else`, `test_scope`, `tuple_return_arities`, `tuple_return_count`, `url_prefix`, `variable_id` |
 | `guard` | `completeness`, `id`, `language`, `path`, `point`, `predicate`, `procedure_id`, `proof`, `range` | `classes_value`, `constant`, `constant_value`, `equality_negated`, `false_edge_id`, `false_target_id`, `guarded_value`, `integer_relation`, `member_value`, `null_on_true`, `null_target_id`, `opaque_digest`, `subject_value`, `true_edge_id`, `true_target_id` |
@@ -1234,7 +1333,7 @@ The impact column gives the impact that `query_code` uses for each code.
 | `unsupported_structural_feature` | `incomplete` | An adapter does not support a kind, role, or predicate the query uses, or did not record it. |
 | `structural_role_coverage_incomplete` | `incomplete` | An ordered role pattern could not match under incomplete coverage, or a `count` interval remained undecided because of unknown child matches or incomplete coverage. Count diagnostics include the observed interval and requested bounds. |
 | `missing_structural_adapter` | `incomplete` | No structural or configuration adapter exists for some files. |
-| `source_admission_refused` | `incomplete` | Source admission refused a source file in the seed scope (an overlong structural line, a rejected proof, or a size budget), so it was never searched. `withheld_rows_path` names the file. Binary files are not reported. |
+| `source_admission_refused` | `incomplete` | A source in the seed scope could not be searched. Admission refused it (an overlong structural line, a rejected proof, or a size budget), or the workspace listing omitted it: a known omitted path names the file in `withheld_rows_path`, while an omission that may hide source of any language (an unentered directory, an unreadable path, an unaccounted listing region, or a root listing the analyzer could not read) is a global gap with no withheld path. Binary files are not reported. |
 | `unsupported_import_analysis` | `incomplete` | A language has no structured import analysis; its files were left out of import steps. |
 | `dynamic_import_target` | `incomplete` | An include/require target depends on runtime state, so its workspace file was left out of import traversal. |
 | `hierarchy_incomplete` | `incomplete` | A source hierarchy boundary is open or ambiguous; definite hierarchy edges remain rows and ambiguous alternatives appear in diagnostic related sources. |
@@ -1244,7 +1343,7 @@ The impact column gives the impact that `query_code` uses for each code.
 | `semantic_capability_unsupported` | `incomplete` | A semantic capability the step needs is unsupported for the language. |
 | `semantic_analysis_partial` | `incomplete` | Semantic analysis or document ingestion finished with partial evidence. |
 | `call_binding_dispatch_partial` | `incomplete` | A call binding has an exact target and mapping, but no exact selector proof. |
-| `call_binding_selector_rejected` | `incomplete` | `resolved_call` rejected every call-binding candidate it saw. |
+| `call_binding_selector_rejected` | `incomplete` | A `resolved_call`, `call_argument`, or `sibling_argument` step has witnessed call-binding candidates whose selection is undecided. |
 | `semantic_budget_exhausted` | `incomplete` | A semantic budget lane ran out. |
 | `semantic_provider_failed` | `incomplete` | The semantic provider failed. |
 | `semantic_pack_acquisition_pending` | `incomplete` | A needed semantic pack is not available yet. |
@@ -1305,12 +1404,14 @@ The impact column gives the impact that `query_code` uses for each code.
 | `uses_candidate_incomplete` | `incomplete` | `uses` candidate omission: candidate incomplete. |
 | `uses_candidate_unresolved` | `incomplete` | `uses` candidate omission: candidate unresolved. |
 | `uses_reference_projection_missing` | `incomplete` | `uses` candidate omission: reference projection missing. |
-| `uses_definition_projection_missing` | `incomplete` | `uses` candidate omission: definition projection missing. |
+| `uses_definition_projection_missing` | `incomplete` | `uses` candidate omission: definition projection missing. A reference that resolves completely to a parameter or local of its own declaration is an internal binding, so `uses` neither returns nor omits it. A captured outer local, an import alias, a field, a binding from another file, or an ambiguous or incomplete lexical resolution stays an omission. |
 | `uses_inverse_unconfirmed` | `incomplete` | `uses` candidate omission: inverse unconfirmed. |
 | `uses_indexed_source_unavailable` | `incomplete` | `uses` candidate omission: indexed source unavailable. |
 | `uses_target_range_unavailable` | `incomplete` | `uses` candidate omission: target range unavailable. |
 | `execution_budget_exhausted` | `incomplete` | The query scan budget ran out (files, source bytes, or fact nodes). |
+| `resolution_budget_exhausted` | `incomplete` | One call site's resolution used its own per-site work allowance. Only the declaration that owns the site is incomplete; other declarations and the rest of the query are unaffected. |
 | `pipeline_budget_exhausted` | `incomplete` | The seed and edge row budget ran out. |
+| `execution_memory_budget_exhausted` | `incomplete` | The execution memory budget ran out. |
 | `import_graph_budget_exhausted` | `incomplete` | The import graph budget ran out; import results are partial. |
 | `occurrence_role_unsupported` | `incomplete` | An adapter does not classify an occurrence role or namespace the query names. |
 | `occurrence_resolution_incomplete` | `incomplete` | Occurrence resolution did not finish. |
@@ -1347,7 +1448,11 @@ The impact column gives the impact that `query_code` uses for each code.
 | `jsx_projection_incomplete` | `incomplete` | A JSX attribute value could not be fully projected. |
 | `result_limit_reached` | `incomplete` | The result `limit` was reached; more results exist. |
 | `step_produced_no_rows` | `advisory` | A step turned non-empty input rows into no rows. `no_rows_reason` says why. It never changes completeness. |
+| `kind_excluded_name` | `advisory` | An exact callable name exists in the selected scope under a sibling kind excluded by the query. |
 | `broad_query` | `advisory` | The query scanned the workspace without a name, path, or language anchor. |
+| `where_pattern_matched_no_files` | `advisory` | A `where` entry matched no analyzed file in the query's language scope. For a glob entry, the message suggests the `<entry>/**` subtree when that would match files. It never changes completeness. |
+| `semantic_ir_still_preparing` | `incomplete` | Semantic IR for the query's language scope is still being prepared, so the semantic query did not run. Retry after the workspace reports its semantic IR ready. |
+| `semantic_ir_not_prepared` | `incomplete` | Semantic IR for the query's language scope is not fully available and this view cannot prepare it, so the semantic query did not run. |
 
 ## Limits
 
@@ -1360,7 +1465,7 @@ with `--workspace-scaled-limits`, scale some execution limits by source volume.
 | --- | --- |
 | RQL query source text | 64 KiB |
 | RQL nesting depth | 128 |
-| `limit` | 1 to 1000, default 100 |
+| `limit` | positive platform-sized integer, default 100 |
 | `where` globs | 128, each at most 1024 bytes |
 | Language labels | 32 |
 | Pattern nodes | 256 |
@@ -1798,6 +1903,8 @@ and exact `configuration_contributors` citations. Different-owner witnesses
 carry no unrelated configuration pair. The dependency's lock citation anchors
 the row, and CLI, MCP, and policy execution use the same evidence.
 
+Properties values whose decoded text contains `${` and HOCON substitutions have unresolved interpolation. Value predicates withhold those rows and report incomplete; a Spring default is not the effective value because the property may be supplied externally. Configuration rows expose `value_unknown_cause` (`unresolved_interpolation` or `undecodable`); their `value` is unknown rather than an absent value. Keys remain literal. This rule does not apply to YAML, JSON, TOML, or XML.
+
 `configuration-absence` accepts the same configuration filter fields, including `:value/regex`, as `configuration-facts`. It accepts any configuration fact as its base. `:scope document` (the default) checks all facts in the base document; `:scope subtree` checks the base fact and descendants. Filter routes remain absolute from the document root. A partly recovered document never proves absence.
 
 The RQL call-shape projection is the only place that refines stored
@@ -1811,6 +1918,8 @@ and unresolved targets remain `unknown`.
 
 ### Write-liveness Open evidence
 
+An `assignment_relation` row has `name_reason` when its written local binding name is unknown (`target_unresolved`, `target_unnamed`, `source_mapping_inexact`, `binder_missing`, `binder_ambiguous`, or `syntax_unavailable`). Filtering or projecting `name` withholds such a row and reports incompleteness; a null `name` without a reason means the storage kind is `member`, `element`, or `indirect`.
+
 An `assignment_relation` row for `dead_write` keeps `reason` equal to
 `write_liveness_open` when the binding proof is incomplete. `reason_codes` is a
 queryable string list with one code per structured `open_reasons` item, in the
@@ -1821,3 +1930,7 @@ reason collection, including capability, gap kind, detail, related source
 locations, and binding value identity where applicable. The row's
 `procedure_id` and `target_value_id` identify the selected binding. These
 fields add evidence; they do not turn an Open proof into a finding.
+
+Serialized result bytes are bounded to 16 MiB independently of execution memory; the bound charges each result row separately and excludes the response envelope. When this bound is reached, the response reports `truncated` and `rendering_truncated` with the existing result-rendering budget diagnostic.
+
+`failure_handler_state.selection` is a syntactic fact: `narrowed` marks a Rust match Err arm with a guard or refutable payload followed by an unguarded catch-all Err arm; other inspected Rust and Go rows are `other`, and catch-style rows are `not_applicable`. It is not a proof of exhaustiveness. `try_has_else` is `yes` or `no` for Python except and Ruby rescue handlers according to their enclosing try or begin, and `not_applicable` elsewhere. `selection` is `unknown` when the candidate or later fallback cannot be classified, or when applicable syntax could not be inspected. `try_has_else` is `unknown` when applicable syntax could not be inspected. Predicates on either unknown value are undecided unless they explicitly select `unknown`.

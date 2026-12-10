@@ -1,8 +1,9 @@
 //! The blob-keyed writer of `workspace_file_versions.definition_inventory_state`.
 //!
-//! `definition_inventory_state` has exactly three writer functions. The first is
-//! the owner publication, `replace_workspace_file_definition_inventory` in the
-//! store crate. This module holds the other two: the readiness hook
+//! `definition_inventory_state` has exactly four writer functions. The owner
+//! publications in the store crate, `replace_workspace_file_definition_inventory`
+//! and the seed copy `copy_workspace_file_definition_inventory` beside it, are
+//! the first two. This module holds the other two: the readiness hook
 //! [`reconcile_definition_inventory_for_blob_tx`] and the delete hook
 //! [`withdraw_definition_inventory_for_deleted_blob_tx`]. They live in core
 //! because the cache GC in `cache_gc` deletes blobs and cannot call the store;
@@ -23,8 +24,7 @@ macro_rules! blob_file_version_key {
 #[doc(hidden)]
 macro_rules! definition_inventory_selected_variant {
     () => {
-        "blobs.parse_variant = COALESCE((SELECT decisions.decision_digest FROM main.csharp_file_version_decisions AS decisions
-   WHERE decisions.file_version_id = fv.file_version_id), x'')"
+        "blobs.parse_variant = COALESCE(fv.decision_digest, x'')"
     };
 }
 
@@ -94,8 +94,7 @@ pub const DEFINITION_INVENTORY_WITHDRAW_NAMES_SQL: &str = concat!(
  WHERE ",
     blob_file_version_key!(),
     " AND fv.definition_inventory_state IS NOT NULL AND fv.definition_inventory_state <> 'names_withdrawn'
- AND COALESCE((SELECT decisions.decision_digest FROM main.csharp_file_version_decisions AS decisions
-   WHERE decisions.file_version_id = fv.file_version_id), x'') = ?4"
+ AND COALESCE(fv.decision_digest, x'') = ?4"
 );
 
 /// Definition name rows a blob cascade deletes and file versions it probes.
@@ -134,8 +133,7 @@ pub fn definition_inventory_withdrawal_rows(
         blob_file_version_key!(),
         " AND fv.definition_inventory_state IS NOT NULL
           AND fv.definition_inventory_state <> 'names_withdrawn'
-          AND COALESCE((SELECT decisions.decision_digest FROM main.csharp_file_version_decisions AS decisions
-                       WHERE decisions.file_version_id = fv.file_version_id), x'') = ?4"
+          AND COALESCE(fv.decision_digest, x'') = ?4"
     );
     let mut versions = conn.prepare_cached(WITHDRAWN_VERSIONS)?;
     let mut versions = versions.query((&oid, &key.lang, generation, key.variant))?;

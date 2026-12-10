@@ -56,6 +56,261 @@ fn rule_rows(result: &CodeQueryResult) -> Vec<&CodeQueryPythonRuleFact> {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18083: python_documentation script_module ignored path-evidence denials and listing omissions"
+)]
+fn python_documentation_script_module_hidden_importers() {
+    use brokk_bifrost_analysis::analyzer::FileSetProject;
+    use brokk_bifrost_core::analyzer::project::{
+        WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    for (path, reason, visible_importer, expected) in [
+        (
+            "hidden",
+            WorkspaceFileOmissionReason::WalkError,
+            false,
+            "unknown",
+        ),
+        (
+            "hidden.py",
+            WorkspaceFileOmissionReason::NotSupplied,
+            false,
+            "unknown",
+        ),
+        (
+            "hidden.rs",
+            WorkspaceFileOmissionReason::NotSupplied,
+            false,
+            "yes",
+        ),
+        (
+            "hidden.py",
+            WorkspaceFileOmissionReason::NotSupplied,
+            true,
+            "unknown", // Accepted limitation: hidden sources can invalidate visible edges.
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("candidate.py"),
+            "\"\"\"A script.\"\"\"\nif __name__ == '__main__':\n    print('hello')\n",
+        )
+        .unwrap();
+        if path == "hidden" {
+            std::fs::create_dir(root.join(path)).unwrap();
+            std::fs::write(root.join(path).join("importer.py"), "import candidate\n").unwrap();
+        } else {
+            std::fs::write(root.join(path), "import candidate\n").unwrap();
+        }
+        let mut supplied = vec![PathBuf::from("candidate.py")];
+        if visible_importer {
+            std::fs::write(root.join("visible.py"), "import candidate\n").unwrap();
+            supplied.push(PathBuf::from("visible.py"));
+        }
+        let project = FileSetProject::from_listing(
+            root,
+            supplied,
+            vec![WorkspaceFileOmission {
+                link_target: None,
+                path: path.into(),
+                reason,
+                bounded: None,
+            }],
+        )
+        .with_live_sources_subset();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(project),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let query = CodeQuery::from_source(
+            "(python-documentation (enclosing-decl (where \"candidate.py\" (language python (module)))))",
+        )
+        .unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &query,
+        );
+        let rows = rule_rows(&result);
+        assert!(!rows.is_empty(), "{path}: {}", result.render_text());
+        assert!(
+            rows.iter().all(|row| row.script_module == Some(expected)),
+            "{path}: {}",
+            result.render_text()
+        );
+        let gaps = result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic
+                    .message()
+                    .starts_with("python_script_module: source inventory incomplete")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            gaps.len(),
+            usize::from(expected == "unknown"),
+            "{path}: {}",
+            result.render_text()
+        );
+        if expected == "unknown" {
+            assert_eq!(
+                semantic_diagnostic(gaps[0]).origin_paths(),
+                &DiagnosticOriginPaths::LanguageFamily(DiagnosticLanguageFamily::Python)
+            );
+            assert!(!matches!(
+                result.completion(),
+                CodeQueryCompletion::Complete
+            ));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18083: python_documentation script_module ignored path-evidence denials and listing omissions"
+)]
+fn python_documentation_script_module_path_denial() {
+    use std::{collections::BTreeSet, os::unix::fs::symlink};
+    let project = InlineTestProject::with_language(Language::Python)
+        .with_git()
+        .file(
+            "candidate.py",
+            "\"\"\"A script.\"\"\"\nif __name__ == '__main__':\n    print('hello')\n",
+        )
+        .file("importer.py", "import candidate\n")
+        .build();
+    let workspace =
+        WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
+            .unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("importer.py"), "import candidate\n").unwrap();
+    let victim = project.file("importer.py");
+    let swap = victim.abs_path();
+    let target = outside.path().join("importer.py");
+    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::before_next_captured_selection(
+        move || {
+            std::fs::remove_file(&swap).unwrap();
+            symlink(&target, &swap).unwrap();
+        },
+    );
+    let workspace = workspace.update(&BTreeSet::from([victim]));
+    assert!(
+        !workspace
+            .analyzer()
+            .selected_path_evidence_denials()
+            .is_empty()
+    );
+    let query = CodeQuery::from_source(
+        "(python-documentation (enclosing-decl (language python (module))))",
+    )
+    .unwrap();
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+    );
+    let rows = rule_rows(&result);
+    assert!(!rows.is_empty(), "{}", result.render_text());
+    assert!(
+        rows.iter().all(|row| row.script_module == Some("unknown")),
+        "{}",
+        result.render_text()
+    );
+    assert!(
+        result.diagnostics.iter().any(|diagnostic| diagnostic
+            .message()
+            .starts_with("python_script_module: source inventory incomplete")
+            && diagnostic.message().contains("importer.py")),
+        "{}",
+        result.render_text()
+    );
+    assert!(!matches!(
+        result.completion(),
+        CodeQueryCompletion::Complete
+    ));
+    let gap = result
+        .diagnostics
+        .iter()
+        .find(|d| {
+            d.message()
+                .starts_with("python_script_module: source inventory incomplete")
+        })
+        .unwrap();
+    assert_eq!(
+        semantic_diagnostic(gap).origin_paths(),
+        &DiagnosticOriginPaths::LanguageFamily(DiagnosticLanguageFamily::Python)
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18083: python_documentation script_module ignored path-evidence denials and listing omissions"
+)]
+fn python_documentation_script_module_admission_refusal() {
+    let large = format!("# {}\n", "x".repeat(20_000));
+    for (path, contents, language, expected) in [
+        ("importer.py", large.as_str(), Language::Python, "unknown"),
+        // The shared inventory drops binary refusals; a binary Python file
+        // still hides a possible importer.
+        ("binary.py", "\0", Language::Python, "unknown"),
+        ("large.js", large.as_str(), Language::JavaScript, "yes"),
+    ] {
+        let project = InlineTestProject::new()
+            .file(
+                "candidate.py",
+                "\"\"\"A script.\"\"\"\nif __name__ == '__main__':\n    print('hello')\n",
+            )
+            .file(path, contents)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        assert!(
+            workspace
+                .analyzer()
+                .known_refused_sources()
+                .iter()
+                .any(|(lang, _)| *lang == language)
+        );
+        let query = CodeQuery::from_source(
+            "(python-documentation (enclosing-decl (language python (module))))",
+        )
+        .unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &query,
+        );
+        let rows = rule_rows(&result);
+        assert!(!rows.is_empty(), "{}", result.render_text());
+        assert!(
+            rows.iter().all(|row| row.script_module == Some(expected)),
+            "{}",
+            result.render_text()
+        );
+        let gaps = result
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.message()
+                    .starts_with("python_script_module: source inventory incomplete")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(gaps.len(), usize::from(language == Language::Python));
+        if let Some(gap) = gaps.first() {
+            assert_eq!(
+                semantic_diagnostic(*gap).origin_paths(),
+                &DiagnosticOriginPaths::LanguageFamily(DiagnosticLanguageFamily::Python)
+            );
+        }
+    }
+}
+
+#[test]
 fn unittest_assertions_recognize_imported_test_case_spellings() {
     for import in [
         "from unittest import TestCase",

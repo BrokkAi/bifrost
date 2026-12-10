@@ -10,10 +10,8 @@
 //! The catalog is data, not prose: it is deterministic, versioned, and carries
 //! no evaluation state.
 
-use brokk_bifrost_rql::structural::CodeQueryEnumDomain;
-use brokk_bifrost_rql::structural::search::{
-    ALL_DETAILED_CODE_QUERY_DOMAINS, DetailedCodeQueryDomain,
-};
+use brokk_bifrost_rql_api::structural::rows::CodeQueryEnumDomain;
+use brokk_bifrost_rql_api::structural::{ALL_DETAILED_CODE_QUERY_DOMAINS, DetailedCodeQueryDomain};
 use serde::Serialize;
 
 use super::ir::{ALL_RQL_RELATION_EXPANSION_STEPS, expansion_result_domain};

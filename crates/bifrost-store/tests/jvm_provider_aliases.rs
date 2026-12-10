@@ -4,16 +4,10 @@ use brokk_bifrost_store::analyzer::store::jvm_external_publication::{
     jvm_external_provider_id, jvm_external_provider_id_for_identity,
 };
 use brokk_bifrost_store::analyzer::store::{AnalyzerStore, Result};
-use rusqlite::{params, types::Value};
+use brokk_bifrost_store_api::model_catalog::CatalogValue as Value;
+use rusqlite::params;
 
-// This store-only fixture supplies the host assembly symbol without pulling
-// analyzer implementations back into their store dependency. Publication must
-// not request language hooks; fail if that boundary changes.
-#[unsafe(no_mangle)]
-fn __brokk_bifrost_store_language_supports_v1()
--> &'static brokk_bifrost_store::analyzer::store::StoreLanguageTable {
-    unreachable!("publication fixtures do not request language hooks")
-}
+mod standalone_host;
 
 fn projection(artifact: &str) -> JvmExternalProjection {
     let provider = jvm_external_provider_id(artifact);
@@ -87,7 +81,6 @@ fn legacy_parent_and_sealed_parent_are_distinct_states() {
     store.conn.execute_fixture(move |conn| -> Result<()> {
         let state: String = conn.query_row("SELECT publication_state FROM jvm_external_provider_publications WHERE provider_id=?1", [&sealed], |row| row.get(0))?;
         assert_eq!(state, "sealed");
-        assert!(conn.execute("INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete) VALUES(?1,'other.Owner',0,0,0,0)", [&sealed]).is_err());
         assert!(conn.execute("UPDATE jvm_external_provider_publications SET publication_state='sealed',projected_rows_sha256=zeroblob(32),owner_count=1,member_count=0,supertype_count=0 WHERE semantic_sha256='artifact'", []).is_err());
         Ok(())
     }).unwrap();

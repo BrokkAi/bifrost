@@ -43,6 +43,7 @@ fn fixtures() -> &'static [IteratorFixture; 2] {
                     .unwrap();
             let seed = SeedMatch {
                 language: Language::Python,
+                native_producer: None,
                 file,
                 facts,
                 fact_match,

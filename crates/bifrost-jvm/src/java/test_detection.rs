@@ -2,9 +2,11 @@ use crate::java::declarations::{node_text, parse_tree};
 use crate::java::exceptions::named_child_by_kind;
 use brokk_bifrost_core::analyzer::model::{TestAssertionSmell, TestAssertionWeights};
 use brokk_bifrost_core::analyzer::test_assertions::{
-    TestAssertionSignal, append_test_assertion_findings, compact_assertion_excerpt,
+    CommonTestAssertionKind as Common, compact_assertion_excerpt,
 };
-use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, walk_named_tree_preorder};
+use brokk_bifrost_core::analyzer::test_detection::{
+    self, AssertionShape, TestCase, TestCaseMatch, TestSyntax,
+};
 use brokk_bifrost_core::analyzer::{CodeUnitIndex, ProjectFile};
 use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_core::path_utils::rel_path_string;
@@ -79,30 +81,197 @@ const CONSTANT_LITERAL_TYPES: &[&str] = &[
 const TEST_ASSERTION_KIND_JUNIT: &str = "junit-assertion";
 const TEST_ASSERTION_KIND_ASSERTJ: &str = "assertj-assertion";
 const TEST_ASSERTION_KIND_MOCK_VERIFICATION: &str = "mock-verification";
-const TEST_ASSERTION_KIND_NO_ASSERTIONS: &str = "no-assertions";
-const TEST_ASSERTION_KIND_CONSTANT_TRUTH: &str = "constant-truth";
-const TEST_ASSERTION_KIND_CONSTANT_EQUALITY: &str = "constant-equality";
-const TEST_ASSERTION_KIND_SELF_COMPARISON: &str = "self-comparison";
-const TEST_ASSERTION_KIND_NULLNESS_ONLY: &str = "nullness-only";
-const TEST_ASSERTION_KIND_OVERSPECIFIED_LITERAL: &str = "overspecified-literal";
 const TEST_ASSERTION_KIND_ANONYMOUS_TEST_DOUBLE: &str = "anonymous-test-double";
 const TEST_ASSERTION_REASON_REUSABLE_TEST_DOUBLE: &str = "reusable-test-double-candidate";
 
 pub fn java_source_contains_tests(root: Node<'_>, source: &str) -> bool {
-    let mut found = false;
-    walk_named_tree_preorder(root, true, |node| {
-        found |= match node.kind() {
+    test_detection::tree_contains_tests(root, source, &JavaSyntax { analyzer: None })
+}
+
+struct JavaSyntax<'a> {
+    analyzer: Option<&'a dyn CodeUnitIndex>,
+}
+
+impl TestSyntax for JavaSyntax<'_> {
+    fn test_case<'tree>(&self, node: Node<'tree>, source: &'tree str) -> TestCaseMatch<'tree> {
+        if node.kind() == "method_declaration"
+            && is_test_method(node, source)
+            && let Some(body) = node.child_by_field_name("body")
+        {
+            return TestCaseMatch::Test(TestCase {
+                name: String::new(),
+                node,
+                body,
+            });
+        }
+        TestCaseMatch::NotTest
+    }
+    fn is_test_evidence(&self, node: Node<'_>, source: &str) -> bool {
+        match node.kind() {
             "marker_annotation" | "annotation" => java_test_annotation(node, source),
             "class_declaration" => java_extends_testcase(node, source),
             _ => false,
-        };
-        if found {
-            WalkControl::SkipChildren
-        } else {
-            WalkControl::Continue
         }
-    });
-    found
+    }
+    fn is_foreign_scope(&self, node: Node<'_>, _: &str) -> bool {
+        matches!(
+            node.kind(),
+            // An anonymous class body's instance initializers and field
+            // initializers run when the test constructs it; only its methods
+            // are deferred.
+            "method_declaration" | "class_declaration" | "interface_declaration" | "string_literal"
+        )
+    }
+    fn assertion<'tree>(
+        &self,
+        node: Node<'tree>,
+        source: &str,
+        weights: &TestAssertionWeights,
+    ) -> Option<AssertionShape<'tree>> {
+        if node.kind() != "method_invocation" {
+            return None;
+        }
+        let name = method_invocation_name(node, source)?;
+        let args = argument_nodes(node);
+        let (kind, shallow, meaningful) = if JUNIT_ASSERTION_NAMES.contains(&name.as_str()) {
+            (
+                TEST_ASSERTION_KIND_JUNIT,
+                SHALLOW_ASSERTION_NAMES.contains(&name.as_str()),
+                name != "fail",
+            )
+        } else if MOCKITO_VERIFY_NAMES.contains(&name.as_str()) {
+            (TEST_ASSERTION_KIND_MOCK_VERIFICATION, false, true)
+        } else if ASSERTJ_TERMINAL_NAMES.contains(&name.as_str())
+            && assert_that_argument(node, source).is_some()
+        {
+            (
+                TEST_ASSERTION_KIND_ASSERTJ,
+                ASSERTJ_SHALLOW_TERMINAL_NAMES.contains(&name.as_str()),
+                true,
+            )
+        } else {
+            return None;
+        };
+        // A positional assertEquals names its operands only by convention, and
+        // JUnit 4 and 5 place the message differently, so both operands are
+        // checked. AssertJ's subject and matcher argument are structurally
+        // actual and expected.
+        let shape = if matches!(name.as_str(), "assertEquals" | "assertSame") {
+            comparable_assertion_operands(&args).map(|(expected, actual)| {
+                test_detection::comparison_assertion_shape(
+                    expected,
+                    actual,
+                    Common::Meaningful,
+                    source,
+                    weights,
+                    self,
+                )
+            })
+        } else if matches!(name.as_str(), "isEqualTo" | "isSameAs" | "hasMessage")
+            && args.len() == 1
+        {
+            // Equality is judged against the assertThat subject only when the
+            // chain preserves it and the matcher compares the subject itself;
+            // otherwise (`extracting(...)`, `hasMessage` on a throwable) the
+            // receiver chain stands for the actual value, so only the expected
+            // literal is checked.
+            let preserved = (name != "hasMessage")
+                .then(|| assert_that_subject(node, source))
+                .flatten();
+            preserved
+                .or_else(|| node.child_by_field_name("object"))
+                .map(|actual| {
+                    test_detection::expected_comparison_assertion_shape(
+                        actual,
+                        args[0],
+                        Common::Meaningful,
+                        source,
+                        weights,
+                        self,
+                    )
+                })
+        } else if matches!(
+            name.as_str(),
+            "containsExactly" | "containsExactlyInAnyOrder"
+        ) {
+            // Each vararg is an expected element of an exact collection match.
+            let actual = node.child_by_field_name("object");
+            // Only an oversized literal can change the result, so the
+            // receiver is compared only for those elements.
+            let threshold = weights.large_literal_length_threshold.max(0) as usize;
+            actual.and_then(|actual| {
+                args.iter()
+                    .filter(|expected| {
+                        self.static_string_len(test_detection::unwrap_operand(**expected), source)
+                            .is_some_and(|len| len >= threshold)
+                    })
+                    .map(|expected| {
+                        test_detection::expected_comparison_assertion_shape(
+                            actual,
+                            *expected,
+                            Common::Meaningful,
+                            source,
+                            weights,
+                            self,
+                        )
+                    })
+                    .find(|shape| matches!(shape, AssertionShape::Classified { .. }))
+            })
+        } else {
+            None
+        };
+        if let Some(shape) = shape
+            && !matches!(shape, AssertionShape::Common(Common::Meaningful))
+        {
+            return Some(shape);
+        }
+        let truth_arg = if matches!(name.as_str(), "assertTrue" | "assertFalse") {
+            args.last().copied()
+        } else if matches!(name.as_str(), "isTrue" | "isFalse") {
+            assert_that_subject(node, source)
+        } else {
+            None
+        };
+        if let Some(arg) = truth_arg {
+            if (matches!(name.as_str(), "assertTrue" | "isTrue") && arg.kind() == "true")
+                || (matches!(name.as_str(), "assertFalse" | "isFalse") && arg.kind() == "false")
+            {
+                return Some(AssertionShape::Common(Common::ConstantTruth));
+            }
+            if is_self_comparison(arg, source) {
+                return Some(AssertionShape::Common(Common::SelfComparison));
+            }
+        }
+        if (matches!(name.as_str(), "assertNull" | "assertNotNull") && args.len() <= 2)
+            || (kind == TEST_ASSERTION_KIND_ASSERTJ && shallow)
+        {
+            return Some(AssertionShape::Common(Common::NullnessOnly));
+        }
+        Some(AssertionShape::Classified {
+            kind: kind.into(),
+            score: 0,
+            shallow,
+            meaningful: meaningful && !shallow,
+            reasons: Vec::new(),
+        })
+    }
+    fn is_constant_literal(&self, node: Node<'_>, _: &str) -> bool {
+        is_constant_expression(node)
+    }
+    fn static_string_len(&self, node: Node<'_>, source: &str) -> Option<usize> {
+        (node.kind() == "string_literal").then(|| node_text(node, source).len().saturating_sub(2))
+    }
+    fn symbol(&self, file: &ProjectFile, case: &TestCase<'_>) -> String {
+        self.analyzer
+            .and_then(|a| {
+                a.enclosing_code_unit(
+                    file,
+                    &brokk_bifrost_core::analyzer::tree_walk::node_range(case.node),
+                )
+            })
+            .map(|cu| cu.fq_name())
+            .unwrap_or_else(|| rel_path_string(file))
+    }
 }
 
 fn java_test_annotation(node: Node<'_>, source: &str) -> bool {
@@ -164,11 +333,7 @@ fn final_identifier_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str>
         if matches!(current.kind(), "identifier" | "type_identifier") {
             last = Some(node_text(current, source).trim());
         }
-        for index in (0..current.named_child_count()).rev() {
-            if let Some(child) = current.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
     last.filter(|text| !text.is_empty())
 }
@@ -182,23 +347,33 @@ pub fn detect_test_assertion_smells_java(
     let Some(tree) = parse_tree(source) else {
         return Vec::new();
     };
-    let mut methods = Vec::new();
-    collect_nodes_by_kind(tree.root_node(), "method_declaration", &mut methods);
+    let syntax = JavaSyntax {
+        analyzer: Some(analyzer),
+    };
+    let methods: Vec<_> = test_detection::tree_test_cases(tree.root_node(), source, &syntax)
+        .into_iter()
+        .map(|case| case.node)
+        .collect();
     let anonymous_shape_counts = anonymous_test_double_shape_counts(&methods, source);
-    let mut findings = Vec::new();
+    let mut findings = test_detection::detect_test_assertion_smells(
+        file,
+        tree.root_node(),
+        source,
+        weights,
+        &syntax,
+        usize::MAX,
+    )
+    .findings;
     for method in methods {
-        if is_test_method(method, source) {
-            analyze_test_method_assertions(analyzer, file, source, method, weights, &mut findings);
-            analyze_anonymous_test_doubles(
-                analyzer,
-                file,
-                source,
-                method,
-                weights,
-                &anonymous_shape_counts,
-                &mut findings,
-            );
-        }
+        analyze_anonymous_test_doubles(
+            analyzer,
+            file,
+            source,
+            method,
+            weights,
+            &anonymous_shape_counts,
+            &mut findings,
+        );
     }
     findings.sort_by(|a, b| {
         b.score
@@ -210,10 +385,6 @@ pub fn detect_test_assertion_smells_java(
     findings
 }
 
-pub fn collect_nodes_by_kind<'tree>(node: Node<'tree>, kind: &str, out: &mut Vec<Node<'tree>>) {
-    out.extend(brokk_bifrost_core::analyzer::exception_handling::collect_nodes_by_kind(node, kind));
-}
-
 fn is_test_method(method: Node<'_>, source: &str) -> bool {
     let Some(modifiers) = named_child_by_kind(method, "modifiers") else {
         return false;
@@ -222,88 +393,9 @@ fn is_test_method(method: Node<'_>, source: &str) -> bool {
     modifiers
         .named_children(&mut cursor)
         .filter(|child| child.kind() == "annotation" || child.kind() == "marker_annotation")
-        .filter_map(|annotation| annotation_name(annotation, source))
-        .any(|name| TEST_ANNOTATIONS.contains(&name.as_str()))
-}
-
-fn annotation_name(annotation: Node<'_>, source: &str) -> Option<String> {
-    let raw = if let Some(name_node) = annotation.child_by_field_name("name") {
-        source.get(name_node.start_byte()..name_node.end_byte())?
-    } else {
-        source.get(annotation.start_byte()..annotation.end_byte())?
-    };
-    let trimmed = raw.trim().trim_start_matches('@');
-    let short = trimmed.rsplit('.').next().unwrap_or(trimmed).trim();
-    if short.is_empty() {
-        None
-    } else {
-        Some(short.to_string())
-    }
-}
-
-fn analyze_test_method_assertions(
-    analyzer: &dyn CodeUnitIndex,
-    file: &ProjectFile,
-    source: &str,
-    method: Node<'_>,
-    weights: &TestAssertionWeights,
-    out: &mut Vec<TestAssertionSmell>,
-) {
-    let Some(body) = method.child_by_field_name("body") else {
-        return;
-    };
-    let mut invocations = Vec::new();
-    collect_nodes_by_kind(body, "method_invocation", &mut invocations);
-    let assertions: Vec<AssertionSignal> = invocations
-        .into_iter()
-        .filter_map(|invocation| assertion_signal(invocation, source, weights))
-        .collect();
-    let enclosing = analyzer
-        .enclosing_code_unit_for_lines(file, method.start_position().row, method.end_position().row)
-        .map(|cu| cu.fq_name())
-        .unwrap_or_else(|| rel_path_string(file));
-    let body_excerpt = source
-        .get(method.start_byte()..method.end_byte())
-        .unwrap_or("");
-
-    if assertions.is_empty() {
-        add_test_smell(
-            file,
-            &enclosing,
-            PendingTestSmell {
-                assertion_kind: TEST_ASSERTION_KIND_NO_ASSERTIONS,
-                score: weights.no_assertion_weight,
-                assertion_count: 0,
-                reasons: vec![TEST_ASSERTION_KIND_NO_ASSERTIONS.to_string()],
-                excerpt_source: body_excerpt,
-                start_byte: method.start_byte(),
-            },
-            out,
-        );
-        return;
-    }
-
-    let assertions: Vec<_> = assertions
-        .into_iter()
-        .map(|assertion| TestAssertionSignal {
-            kind: assertion.kind,
-            score: assertion.base_score,
-            shallow: assertion.shallow,
-            meaningful: assertion.meaningful,
-            reasons: assertion.reasons,
-            excerpt: compact_assertion_excerpt(&assertion.excerpt, TEST_ASSERTION_EXCERPT_MAX_LEN),
-            start_byte: assertion.start_byte,
-        })
-        .collect();
-    append_test_assertion_findings(
-        file,
-        enclosing,
-        compact_assertion_excerpt(body_excerpt, TEST_ASSERTION_EXCERPT_MAX_LEN),
-        method.start_byte(),
-        &assertions,
-        weights,
-        out,
-    );
+        .filter_map(|annotation| annotation.child_by_field_name("name"))
+        .filter_map(|name| final_identifier_text(name, source))
+        .any(|name| TEST_ANNOTATIONS.contains(&name))
 }
 
 fn analyze_anonymous_test_doubles(
@@ -315,10 +407,15 @@ fn analyze_anonymous_test_doubles(
     anonymous_shape_counts: &HashMap<String, i32>,
     out: &mut Vec<TestAssertionSmell>,
 ) {
-    let mut creations = Vec::new();
-    collect_nodes_by_kind(method, "object_creation_expression", &mut creations);
+    let creations = brokk_bifrost_core::analyzer::exception_handling::collect_nodes_by_kind(
+        method,
+        "object_creation_expression",
+    );
     let enclosing = analyzer
-        .enclosing_code_unit_for_lines(file, method.start_position().row, method.end_position().row)
+        .enclosing_code_unit(
+            file,
+            &brokk_bifrost_core::analyzer::tree_walk::node_range(method),
+        )
         .map(|cu| cu.fq_name())
         .unwrap_or_else(|| rel_path_string(file));
     for creation in creations {
@@ -353,196 +450,6 @@ fn analyze_anonymous_test_doubles(
             },
             out,
         );
-    }
-}
-
-fn assertion_signal(
-    invocation: Node<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> Option<AssertionSignal> {
-    let method_name = method_invocation_name(invocation, source)?;
-    let text = source
-        .get(invocation.start_byte()..invocation.end_byte())?
-        .trim()
-        .to_string();
-    if text.is_empty() {
-        return None;
-    }
-    if JUNIT_ASSERTION_NAMES.contains(&method_name.as_str()) {
-        return Some(classify_junit_assertion(
-            invocation,
-            &method_name,
-            source,
-            &text,
-            weights,
-        ));
-    }
-    if MOCKITO_VERIFY_NAMES.contains(&method_name.as_str()) {
-        return Some(AssertionSignal {
-            kind: TEST_ASSERTION_KIND_MOCK_VERIFICATION.to_string(),
-            base_score: 0,
-            shallow: false,
-            meaningful: true,
-            start_byte: invocation.start_byte(),
-            reasons: Vec::new(),
-            excerpt: text,
-        });
-    }
-    if ASSERTJ_TERMINAL_NAMES.contains(&method_name.as_str())
-        && assert_that_argument(invocation, source).is_some()
-    {
-        return Some(classify_assertj_assertion(
-            invocation,
-            &method_name,
-            source,
-            &text,
-            weights,
-        ));
-    }
-    None
-}
-
-fn classify_junit_assertion(
-    invocation: Node<'_>,
-    method_name: &str,
-    source: &str,
-    text: &str,
-    weights: &TestAssertionWeights,
-) -> AssertionSignal {
-    let args = argument_nodes(invocation);
-    let mut score = 0;
-    let mut reasons = Vec::new();
-    let shallow = SHALLOW_ASSERTION_NAMES.contains(&method_name);
-    let mut meaningful = !shallow && method_name != "fail";
-    let mut kind = TEST_ASSERTION_KIND_JUNIT.to_string();
-
-    if (method_name == "assertTrue" || method_name == "assertFalse") && !args.is_empty() {
-        let arg = *args.last().unwrap();
-        let constant_truth = (method_name == "assertTrue" && arg.kind() == "true")
-            || (method_name == "assertFalse" && arg.kind() == "false");
-        if constant_truth {
-            score += weights.constant_truth_weight;
-            reasons.push(TEST_ASSERTION_KIND_CONSTANT_TRUTH.to_string());
-            kind = TEST_ASSERTION_KIND_CONSTANT_TRUTH.to_string();
-            meaningful = false;
-        }
-        if is_self_comparison(arg, source) {
-            score += weights.tautological_assertion_weight;
-            reasons.push(TEST_ASSERTION_KIND_SELF_COMPARISON.to_string());
-            kind = TEST_ASSERTION_KIND_SELF_COMPARISON.to_string();
-            meaningful = false;
-        }
-    }
-
-    if (method_name == "assertEquals" || method_name == "assertSame") && args.len() >= 2 {
-        let comparable_args = comparable_assertion_args(&args);
-        let expected = comparable_args[0];
-        let actual = comparable_args[1];
-        if is_constant_expression(expected) && is_constant_expression(actual) {
-            score += weights.constant_equality_weight;
-            reasons.push(TEST_ASSERTION_KIND_CONSTANT_EQUALITY.to_string());
-            kind = TEST_ASSERTION_KIND_CONSTANT_EQUALITY.to_string();
-            meaningful = false;
-        } else if same_expression(expected, actual, source) {
-            score += weights.tautological_assertion_weight;
-            reasons.push(TEST_ASSERTION_KIND_SELF_COMPARISON.to_string());
-            kind = TEST_ASSERTION_KIND_SELF_COMPARISON.to_string();
-            meaningful = false;
-        }
-    }
-
-    if (method_name == "assertNotNull" || method_name == "assertNull") && args.len() <= 2 {
-        score += weights.nullness_only_weight;
-        reasons.push(TEST_ASSERTION_KIND_NULLNESS_ONLY.to_string());
-        kind = TEST_ASSERTION_KIND_NULLNESS_ONLY.to_string();
-        meaningful = false;
-    }
-
-    if contains_overspecified_literal(&args, source, weights) {
-        score += weights.overspecified_literal_weight;
-        reasons.push(TEST_ASSERTION_KIND_OVERSPECIFIED_LITERAL.to_string());
-        kind = TEST_ASSERTION_KIND_OVERSPECIFIED_LITERAL.to_string();
-    }
-
-    AssertionSignal {
-        kind,
-        base_score: score,
-        shallow,
-        meaningful,
-        start_byte: invocation.start_byte(),
-        reasons,
-        excerpt: text.to_string(),
-    }
-}
-
-fn classify_assertj_assertion(
-    invocation: Node<'_>,
-    method_name: &str,
-    source: &str,
-    text: &str,
-    weights: &TestAssertionWeights,
-) -> AssertionSignal {
-    let args = argument_nodes(invocation);
-    let mut score = 0;
-    let mut reasons = Vec::new();
-    let shallow = ASSERTJ_SHALLOW_TERMINAL_NAMES.contains(&method_name);
-    let mut meaningful = !shallow;
-    let mut kind = TEST_ASSERTION_KIND_ASSERTJ.to_string();
-
-    if let Some(expected) = assert_that_argument(invocation, source)
-        && args.len() == 1
-    {
-        let actual = args[0];
-        if (method_name == "isEqualTo" || method_name == "isSameAs")
-            && is_constant_expression(expected)
-            && is_constant_expression(actual)
-        {
-            score += weights.constant_equality_weight;
-            reasons.push(TEST_ASSERTION_KIND_CONSTANT_EQUALITY.to_string());
-            kind = TEST_ASSERTION_KIND_CONSTANT_EQUALITY.to_string();
-            meaningful = false;
-        } else if (method_name == "isEqualTo" || method_name == "isSameAs")
-            && same_expression(expected, actual, source)
-        {
-            score += weights.tautological_assertion_weight;
-            reasons.push(TEST_ASSERTION_KIND_SELF_COMPARISON.to_string());
-            kind = TEST_ASSERTION_KIND_SELF_COMPARISON.to_string();
-            meaningful = false;
-        }
-    }
-
-    if let Some(arg) = assert_that_argument(invocation, source)
-        && ((method_name == "isTrue" && arg.kind() == "true")
-            || (method_name == "isFalse" && arg.kind() == "false"))
-    {
-        score += weights.constant_truth_weight;
-        reasons.push(TEST_ASSERTION_KIND_CONSTANT_TRUTH.to_string());
-        kind = TEST_ASSERTION_KIND_CONSTANT_TRUTH.to_string();
-        meaningful = false;
-    }
-
-    if shallow {
-        score += weights.nullness_only_weight;
-        reasons.push(TEST_ASSERTION_KIND_NULLNESS_ONLY.to_string());
-        kind = TEST_ASSERTION_KIND_NULLNESS_ONLY.to_string();
-        meaningful = false;
-    }
-
-    if contains_overspecified_literal(&args, source, weights) {
-        score += weights.overspecified_literal_weight;
-        reasons.push(TEST_ASSERTION_KIND_OVERSPECIFIED_LITERAL.to_string());
-        kind = TEST_ASSERTION_KIND_OVERSPECIFIED_LITERAL.to_string();
-    }
-
-    AssertionSignal {
-        kind,
-        base_score: score,
-        shallow,
-        meaningful,
-        start_byte: invocation.start_byte(),
-        reasons,
-        excerpt: text.to_string(),
     }
 }
 
@@ -589,11 +496,20 @@ fn argument_nodes(invocation: Node<'_>) -> Vec<Node<'_>> {
     brokk_bifrost_core::analyzer::tree_walk::named_children(arguments)
 }
 
-fn comparable_assertion_args<'tree>(args: &'tree [Node<'tree>]) -> &'tree [Node<'tree>] {
-    if args.len() >= 4 && is_string_literal(args[0]) {
-        &args[1..3]
-    } else {
-        &args[0..args.len().min(2)]
+/// The compared operands of a positional JUnit equality assertion: the first
+/// two arguments, or the two after a leading string-literal message in the
+/// four-argument form. The JUnit 4 and JUnit 5 three-argument overloads differ
+/// in message position and cannot be told apart without types, so they keep
+/// the pre-#7245 positional reading.
+fn comparable_assertion_operands<'tree>(
+    args: &[Node<'tree>],
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    match args {
+        [] | [_] => None,
+        [message, expected, actual, _, ..] if is_string_literal(*message) => {
+            Some((*expected, *actual))
+        }
+        [first, second, ..] => Some((*first, *second)),
     }
 }
 
@@ -615,8 +531,44 @@ fn assert_that_argument<'tree>(invocation: Node<'tree>, source: &str) -> Option<
     None
 }
 
+/// The `assertThat` argument when every link between it and `invocation`
+/// keeps the same subject (descriptions such as `as`, chained checks such as
+/// `isNotNull()`), so the matcher still tests that value; `None` after a
+/// transforming link such as `extracting(...)`.
+fn assert_that_subject<'tree>(invocation: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    let mut node = invocation.child_by_field_name("object")?;
+    loop {
+        if node.kind() != "method_invocation" {
+            return None;
+        }
+        match method_invocation_name(node, source)?.as_str() {
+            "assertThat" => return argument_nodes(node).into_iter().next(),
+            // Descriptions and chained checks (`isNotNull()`, `hasSize(n)`,
+            // `doesNotContain(x)`) return the same assertion on the same subject.
+            name if matches!(
+                name,
+                "as" | "describedAs" | "withFailMessage" | "overridingErrorMessage"
+            ) || name.starts_with("is")
+                || name.starts_with("has")
+                || name.starts_with("doesNot") =>
+            {
+                node = node.child_by_field_name("object")?;
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn is_self_comparison(node: Node<'_>, source: &str) -> bool {
+    // Only an equality of identical operands is constant; `flag && flag` or
+    // `x + x > 0` still depends on the value under test.
     if node.kind() == "binary_expression" {
+        if !node
+            .child_by_field_name("operator")
+            .is_some_and(|operator| matches!(operator.kind(), "==" | "!="))
+        {
+            return false;
+        }
         let left = node.child_by_field_name("left");
         let right = node.child_by_field_name("right");
         return left
@@ -638,7 +590,7 @@ fn is_self_comparison(node: Node<'_>, source: &str) -> bool {
 }
 
 fn same_expression(left: Node<'_>, right: Node<'_>, source: &str) -> bool {
-    crate::same_expression_text(left, right, source)
+    test_detection::same_operand(left, right, source)
 }
 
 fn is_constant_expression(node: Node<'_>) -> bool {
@@ -647,16 +599,6 @@ fn is_constant_expression(node: Node<'_>) -> bool {
 
 fn is_string_literal(node: Node<'_>) -> bool {
     node.kind() == "string_literal"
-}
-
-fn contains_overspecified_literal(
-    args: &[Node<'_>],
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> bool {
-    let threshold = weights.large_literal_length_threshold.max(0) as usize;
-    args.iter()
-        .any(|arg| crate::is_overspecified_string_literal(*arg, source, threshold))
 }
 
 fn anonymous_test_double_shape_counts(
@@ -669,8 +611,10 @@ fn anonymous_test_double_shape_counts(
         .copied()
         .filter(|m| is_test_method(*m, source))
     {
-        let mut creations = Vec::new();
-        collect_nodes_by_kind(method, "object_creation_expression", &mut creations);
+        let creations = brokk_bifrost_core::analyzer::exception_handling::collect_nodes_by_kind(
+            method,
+            "object_creation_expression",
+        );
         for creation in creations
             .into_iter()
             .filter(|creation| named_child_by_kind(*creation, "class_body").is_some())
@@ -689,8 +633,10 @@ fn anonymous_test_double_shape(creation: Node<'_>, source: &str) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("<unknown>");
-    let mut methods = Vec::new();
-    collect_nodes_by_kind(creation, "method_declaration", &mut methods);
+    let methods = brokk_bifrost_core::analyzer::exception_handling::collect_nodes_by_kind(
+        creation,
+        "method_declaration",
+    );
     let method_names = methods
         .into_iter()
         .filter_map(|method| {
@@ -704,17 +650,6 @@ fn anonymous_test_double_shape(creation: Node<'_>, source: &str) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!("{type_name}#{method_names}")
-}
-
-#[derive(Debug, Clone)]
-struct AssertionSignal {
-    kind: String,
-    base_score: i32,
-    shallow: bool,
-    meaningful: bool,
-    start_byte: usize,
-    reasons: Vec<String>,
-    excerpt: String,
 }
 
 struct PendingTestSmell<'a> {

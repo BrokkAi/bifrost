@@ -15,7 +15,7 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::PartialPathId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
@@ -31,7 +31,7 @@ mod jvm_extraction_tests {
 
     use crate::engine_tests::jvm_generated_fixture::snapshot;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers;
 
     #[test]
     #[expect(

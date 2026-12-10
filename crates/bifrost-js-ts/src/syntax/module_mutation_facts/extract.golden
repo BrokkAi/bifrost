@@ -1,0 +1,2690 @@
+=== imports ===
+Document {
+    coverage: Complete,
+    names: [
+        "pkg",
+        "T",
+        "ns",
+        "other",
+        "d",
+        "y",
+        "x",
+        "q",
+        "side",
+    ],
+    scopes: [
+        Scope {
+            environment: Ordinary,
+            complete: true,
+        },
+    ],
+    paths: [
+        Root(
+            Identifier {
+                name: 7,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 5,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    3,
+                ),
+            },
+        ),
+        Root(
+            Identifier {
+                name: 6,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 4,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    2,
+                ),
+            },
+        ),
+        Root(
+            Identifier {
+                name: 2,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    1,
+                ),
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+    ],
+    events: [
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 14,
+                    end_byte: 15,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Binding {
+                id: 0,
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                specifier: 0,
+                kind: Named,
+                origin: Import,
+                imported_name: Some(
+                    1,
+                ),
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 37,
+                    end_byte: 44,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    30,
+                ),
+            },
+            kind: Binding {
+                id: 1,
+                name: 2,
+                scope: Some(
+                    0,
+                ),
+                specifier: 0,
+                kind: Namespace,
+                origin: Import,
+                imported_name: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 70,
+                    end_byte: 71,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    63,
+                ),
+            },
+            kind: Binding {
+                id: 2,
+                name: 4,
+                scope: Some(
+                    0,
+                ),
+                specifier: 3,
+                kind: Default,
+                origin: Import,
+                imported_name: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 79,
+                    end_byte: 80,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    63,
+                ),
+            },
+            kind: Binding {
+                id: 3,
+                name: 5,
+                scope: Some(
+                    0,
+                ),
+                specifier: 3,
+                kind: Named,
+                origin: Import,
+                imported_name: Some(
+                    6,
+                ),
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 118,
+                    end_byte: 136,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    111,
+                ),
+            },
+            kind: Binding {
+                id: 4,
+                name: 7,
+                scope: Some(
+                    0,
+                ),
+                specifier: 0,
+                kind: CommonJs,
+                origin: ImportEquals,
+                imported_name: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 118,
+                    end_byte: 136,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    111,
+                ),
+            },
+            kind: ModulePresence {
+                specifier: 0,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 118,
+                    end_byte: 119,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    111,
+                ),
+            },
+            kind: Use {
+                path: 0,
+                path_ok: true,
+                context: Import,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 96,
+                    end_byte: 110,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    96,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: StaticImport,
+                specifier: 8,
+                binding_ids: [],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 63,
+                    end_byte: 95,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    63,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: StaticImport,
+                specifier: 3,
+                binding_ids: [
+                    2,
+                    3,
+                ],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 79,
+                    end_byte: 80,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    63,
+                ),
+            },
+            kind: Use {
+                path: 1,
+                path_ok: true,
+                context: ImportSpecifier,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 74,
+                    end_byte: 75,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    63,
+                ),
+            },
+            kind: Use {
+                path: 2,
+                path_ok: true,
+                context: ImportSpecifier,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 70,
+                    end_byte: 71,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    63,
+                ),
+            },
+            kind: Use {
+                path: 3,
+                path_ok: true,
+                context: Import,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 30,
+                    end_byte: 62,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    30,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: StaticImport,
+                specifier: 0,
+                binding_ids: [
+                    1,
+                ],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 42,
+                    end_byte: 44,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    30,
+                ),
+            },
+            kind: Use {
+                path: 4,
+                path_ok: true,
+                context: Import,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 0,
+                    end_byte: 29,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: StaticImport,
+                specifier: 0,
+                binding_ids: [
+                    0,
+                ],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 14,
+                    end_byte: 15,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Use {
+                path: 5,
+                path_ok: true,
+                context: ImportSpecifier,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+    ],
+}
+=== loads ===
+Document {
+    coverage: Complete,
+    names: [
+        "pkg",
+        "ns",
+        "a",
+        "require",
+        "f",
+        "other",
+        "obj",
+        "consume",
+    ],
+    scopes: [
+        Scope {
+            environment: Ordinary,
+            complete: true,
+        },
+        Scope {
+            environment: Ordinary,
+            complete: true,
+        },
+    ],
+    paths: [
+        Root(
+            Require {
+                specifier: 0,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 3,
+                scope: Some(
+                    1,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 3,
+                scope: Some(
+                    1,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 4,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 3,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 3,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 6,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 3,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 7,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 3,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 2,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 3,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+    ],
+    events: [
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 6,
+                    end_byte: 8,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Binding {
+                id: 0,
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                specifier: 0,
+                kind: CommonJs,
+                origin: Import,
+                imported_name: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 34,
+                    end_byte: 35,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Binding {
+                id: 1,
+                name: 2,
+                scope: Some(
+                    0,
+                ),
+                specifier: 0,
+                kind: Named,
+                origin: Import,
+                imported_name: Some(
+                    2,
+                ),
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 173,
+                    end_byte: 187,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: None,
+            },
+            kind: ModulePresence {
+                specifier: 0,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 96,
+                    end_byte: 110,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    80,
+                ),
+            },
+            kind: ModulePresence {
+                specifier: 0,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 63,
+                    end_byte: 77,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    55,
+                ),
+            },
+            kind: ModulePresence {
+                specifier: 0,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 33,
+                    end_byte: 36,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Pattern {
+                id: 0,
+                path: 0,
+                path_ok: true,
+                escaped_path: false,
+                exported: false,
+                unsupported: false,
+                escape_free_shape: true,
+                entries: [
+                    PatternEntry {
+                        key: Named(
+                            2,
+                        ),
+                        key_plain: true,
+                        value_plain: true,
+                        destination: Bound {
+                            name: 2,
+                            scope: 0,
+                        },
+                    },
+                ],
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 39,
+                    end_byte: 53,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: ModulePresence {
+                specifier: 0,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 6,
+                    end_byte: 25,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Binding {
+                id: 2,
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                specifier: 0,
+                kind: CommonJs,
+                origin: ScopedRequire,
+                imported_name: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 11,
+                    end_byte: 25,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: ModulePresence {
+                specifier: 0,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 173,
+                    end_byte: 180,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: None,
+            },
+            kind: Use {
+                path: 1,
+                path_ok: true,
+                context: DirectCallee,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 157,
+                    end_byte: 164,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: None,
+            },
+            kind: Use {
+                path: 2,
+                path_ok: true,
+                context: Value,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 155,
+                    end_byte: 156,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: None,
+            },
+            kind: Use {
+                path: 3,
+                path_ok: true,
+                context: Value,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 129,
+                    end_byte: 144,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    129,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: DynamicImport,
+                specifier: 5,
+                binding_ids: [],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 113,
+                    end_byte: 127,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    113,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: RequireUntracked,
+                specifier: 0,
+                binding_ids: [],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 113,
+                    end_byte: 120,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    113,
+                ),
+            },
+            kind: Use {
+                path: 4,
+                path_ok: true,
+                context: DirectCallee,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 96,
+                    end_byte: 110,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    80,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: RequireTracked,
+                specifier: 0,
+                binding_ids: [],
+                context: Spread,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 96,
+                    end_byte: 103,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    80,
+                ),
+            },
+            kind: Use {
+                path: 5,
+                path_ok: true,
+                context: DirectCallee,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 86,
+                    end_byte: 89,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    80,
+                ),
+            },
+            kind: Use {
+                path: 6,
+                path_ok: true,
+                context: Declaration,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 63,
+                    end_byte: 77,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    55,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: RequireTracked,
+                specifier: 0,
+                binding_ids: [],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 63,
+                    end_byte: 70,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    55,
+                ),
+            },
+            kind: Use {
+                path: 7,
+                path_ok: true,
+                context: DirectCallee,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 55,
+                    end_byte: 62,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    55,
+                ),
+            },
+            kind: Use {
+                path: 8,
+                path_ok: true,
+                context: DirectCallee,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 39,
+                    end_byte: 53,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: RequireTracked,
+                specifier: 0,
+                binding_ids: [
+                    1,
+                ],
+                context: PatternValue(
+                    0,
+                ),
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 39,
+                    end_byte: 46,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Use {
+                path: 9,
+                path_ok: true,
+                context: DirectCallee,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 34,
+                    end_byte: 35,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Use {
+                path: 10,
+                path_ok: true,
+                context: PatternOther,
+                object_identifier: true,
+                named_identifier: false,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 11,
+                    end_byte: 25,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: RequireTracked,
+                specifier: 0,
+                binding_ids: [
+                    0,
+                ],
+                context: CommonlyFollowed,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 11,
+                    end_byte: 18,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Use {
+                path: 11,
+                path_ok: true,
+                context: DirectCallee,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 6,
+                    end_byte: 8,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Use {
+                path: 12,
+                path_ok: true,
+                context: Declaration,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+    ],
+}
+=== patterns ===
+Document {
+    coverage: Complete,
+    names: [
+        "pkg",
+        "ns",
+        "bad",
+        "x",
+        "first",
+        "b",
+        "second",
+        "a",
+        "key",
+        "rest",
+    ],
+    scopes: [
+        Scope {
+            environment: Ordinary,
+            complete: true,
+        },
+    ],
+    paths: [
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Root(
+            Identifier {
+                name: 4,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Root(
+            Identifier {
+                name: 2,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 8,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 9,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 3,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 6,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 4,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+    ],
+    events: [
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 7,
+                    end_byte: 14,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Binding {
+                id: 0,
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                specifier: 0,
+                kind: Namespace,
+                origin: Import,
+                imported_name: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 108,
+                    end_byte: 120,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    102,
+                ),
+            },
+            kind: Pattern {
+                id: 0,
+                path: 0,
+                path_ok: true,
+                escaped_path: false,
+                exported: false,
+                unsupported: true,
+                escape_free_shape: false,
+                entries: [
+                    PatternEntry {
+                        key: Dynamic,
+                        key_plain: false,
+                        value_plain: true,
+                        destination: Bound {
+                            name: 2,
+                            scope: 0,
+                        },
+                    },
+                ],
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 83,
+                    end_byte: 95,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    77,
+                ),
+            },
+            kind: Pattern {
+                id: 1,
+                path: 1,
+                path_ok: true,
+                escaped_path: false,
+                exported: false,
+                unsupported: true,
+                escape_free_shape: false,
+                entries: [
+                    PatternEntry {
+                        key: Named(
+                            3,
+                        ),
+                        key_plain: true,
+                        value_plain: true,
+                        destination: Bound {
+                            name: 3,
+                            scope: 0,
+                        },
+                    },
+                ],
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 56,
+                    end_byte: 67,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    50,
+                ),
+            },
+            kind: Pattern {
+                id: 2,
+                path: 2,
+                path_ok: true,
+                escaped_path: false,
+                exported: false,
+                unsupported: false,
+                escape_free_shape: true,
+                entries: [
+                    PatternEntry {
+                        key: Named(
+                            5,
+                        ),
+                        key_plain: true,
+                        value_plain: true,
+                        destination: Bound {
+                            name: 6,
+                            scope: 0,
+                        },
+                    },
+                ],
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 33,
+                    end_byte: 43,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Pattern {
+                id: 3,
+                path: 3,
+                path_ok: true,
+                escaped_path: false,
+                exported: false,
+                unsupported: false,
+                escape_free_shape: true,
+                entries: [
+                    PatternEntry {
+                        key: Named(
+                            7,
+                        ),
+                        key_plain: true,
+                        value_plain: true,
+                        destination: Bound {
+                            name: 4,
+                            scope: 0,
+                        },
+                    },
+                ],
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 123,
+                    end_byte: 125,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    102,
+                ),
+            },
+            kind: Use {
+                path: 0,
+                path_ok: true,
+                context: PatternValue(
+                    0,
+                ),
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 116,
+                    end_byte: 119,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    102,
+                ),
+            },
+            kind: Use {
+                path: 4,
+                path_ok: true,
+                context: PatternOther,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 110,
+                    end_byte: 113,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    102,
+                ),
+            },
+            kind: Use {
+                path: 5,
+                path_ok: true,
+                context: Value,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 98,
+                    end_byte: 100,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    77,
+                ),
+            },
+            kind: Use {
+                path: 1,
+                path_ok: true,
+                context: PatternValue(
+                    1,
+                ),
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 90,
+                    end_byte: 94,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    77,
+                ),
+            },
+            kind: Use {
+                path: 6,
+                path_ok: true,
+                context: Value,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 84,
+                    end_byte: 85,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    77,
+                ),
+            },
+            kind: Use {
+                path: 7,
+                path_ok: true,
+                context: PatternOther,
+                object_identifier: true,
+                named_identifier: false,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 70,
+                    end_byte: 75,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    50,
+                ),
+            },
+            kind: Use {
+                path: 2,
+                path_ok: true,
+                context: PatternValue(
+                    2,
+                ),
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 60,
+                    end_byte: 66,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    50,
+                ),
+            },
+            kind: Use {
+                path: 8,
+                path_ok: true,
+                context: PatternOther,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 46,
+                    end_byte: 48,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Use {
+                path: 3,
+                path_ok: true,
+                context: PatternValue(
+                    3,
+                ),
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 37,
+                    end_byte: 42,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Use {
+                path: 9,
+                path_ok: true,
+                context: PatternOther,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 0,
+                    end_byte: 26,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: StaticImport,
+                specifier: 0,
+                binding_ids: [
+                    0,
+                ],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 12,
+                    end_byte: 14,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Use {
+                path: 10,
+                path_ok: true,
+                context: Import,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+    ],
+}
+=== writes ===
+Document {
+    coverage: Complete,
+    names: [
+        "pkg",
+        "ns",
+        "consume",
+        "x",
+        "deep",
+        "value",
+        "y",
+        "list",
+        "k",
+    ],
+    scopes: [
+        Scope {
+            environment: Ordinary,
+            complete: true,
+        },
+    ],
+    paths: [
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Root(
+            Identifier {
+                name: 2,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Member {
+            parent: 2,
+            access: Named(
+                4,
+            ),
+        },
+        Member {
+            parent: 3,
+            access: Named(
+                3,
+            ),
+        },
+        Root(
+            Identifier {
+                name: 5,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Member {
+            parent: 6,
+            access: Named(
+                6,
+            ),
+        },
+        Root(
+            Identifier {
+                name: 7,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Member {
+            parent: 9,
+            access: Index(
+                0,
+            ),
+        },
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Member {
+            parent: 11,
+            access: Dynamic,
+        },
+        Root(
+            Identifier {
+                name: 8,
+                scope: None,
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Member {
+            parent: 14,
+            access: Named(
+                3,
+            ),
+        },
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+    ],
+    events: [
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 7,
+                    end_byte: 14,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Binding {
+                id: 0,
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                specifier: 0,
+                kind: Namespace,
+                origin: Import,
+                imported_name: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 115,
+                    end_byte: 117,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    107,
+                ),
+            },
+            kind: Use {
+                path: 0,
+                path_ok: true,
+                context: Value,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 107,
+                    end_byte: 114,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    107,
+                ),
+            },
+            kind: Use {
+                path: 1,
+                path_ok: true,
+                context: DirectCallee,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 96,
+                    end_byte: 105,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    82,
+                ),
+            },
+            kind: Use {
+                path: 4,
+                path_ok: true,
+                context: Value,
+                object_identifier: false,
+                named_identifier: false,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 96,
+                    end_byte: 103,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    82,
+                ),
+            },
+            kind: Use {
+                path: 3,
+                path_ok: true,
+                context: MemberObject,
+                object_identifier: false,
+                named_identifier: false,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 96,
+                    end_byte: 98,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    82,
+                ),
+            },
+            kind: Use {
+                path: 2,
+                path_ok: true,
+                context: MemberObject,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 88,
+                    end_byte: 93,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    82,
+                ),
+            },
+            kind: Use {
+                path: 5,
+                path_ok: true,
+                context: Declaration,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 65,
+                    end_byte: 69,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    60,
+                ),
+            },
+            kind: Write {
+                path: 7,
+                path_ok: true,
+                fallback_root: None,
+                fallback_access: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 73,
+                    end_byte: 77,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    60,
+                ),
+            },
+            kind: Use {
+                path: 8,
+                path_ok: true,
+                context: Value,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 65,
+                    end_byte: 69,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    60,
+                ),
+            },
+            kind: Use {
+                path: 7,
+                path_ok: true,
+                context: Value,
+                object_identifier: false,
+                named_identifier: false,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 65,
+                    end_byte: 67,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    60,
+                ),
+            },
+            kind: Use {
+                path: 6,
+                path_ok: true,
+                context: MemberObject,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 53,
+                    end_byte: 58,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    46,
+                ),
+            },
+            kind: Write {
+                path: 10,
+                path_ok: true,
+                fallback_root: None,
+                fallback_access: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 53,
+                    end_byte: 58,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    46,
+                ),
+            },
+            kind: Use {
+                path: 10,
+                path_ok: true,
+                context: Value,
+                object_identifier: false,
+                named_identifier: false,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 53,
+                    end_byte: 55,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    46,
+                ),
+            },
+            kind: Use {
+                path: 9,
+                path_ok: true,
+                context: MemberObject,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 37,
+                    end_byte: 42,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    37,
+                ),
+            },
+            kind: Write {
+                path: 12,
+                path_ok: true,
+                fallback_root: None,
+                fallback_access: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 37,
+                    end_byte: 42,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    37,
+                ),
+            },
+            kind: Use {
+                path: 12,
+                path_ok: true,
+                context: AssignmentTarget,
+                object_identifier: false,
+                named_identifier: false,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 40,
+                    end_byte: 41,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    37,
+                ),
+            },
+            kind: Use {
+                path: 13,
+                path_ok: true,
+                context: Value,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 37,
+                    end_byte: 39,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    37,
+                ),
+            },
+            kind: Use {
+                path: 11,
+                path_ok: true,
+                context: MemberObject,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 27,
+                    end_byte: 31,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Write {
+                path: 15,
+                path_ok: true,
+                fallback_root: None,
+                fallback_access: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 27,
+                    end_byte: 31,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Use {
+                path: 15,
+                path_ok: true,
+                context: AssignmentTarget,
+                object_identifier: false,
+                named_identifier: false,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 27,
+                    end_byte: 29,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Use {
+                path: 14,
+                path_ok: true,
+                context: MemberObject,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 0,
+                    end_byte: 26,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: StaticImport,
+                specifier: 0,
+                binding_ids: [
+                    0,
+                ],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 12,
+                    end_byte: 14,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Use {
+                path: 16,
+                path_ok: true,
+                context: Import,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+    ],
+}
+=== order ===
+Document {
+    coverage: Complete,
+    names: [
+        "pkg",
+        "ns",
+        "y",
+        "f",
+        "x",
+    ],
+    scopes: [
+        Scope {
+            environment: Ordinary,
+            complete: true,
+        },
+    ],
+    paths: [
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Member {
+            parent: 1,
+            access: Named(
+                2,
+            ),
+        },
+        Root(
+            Identifier {
+                name: 3,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+        Member {
+            parent: 4,
+            access: Named(
+                4,
+            ),
+        },
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+    ],
+    events: [
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 7,
+                    end_byte: 14,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Binding {
+                id: 0,
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                specifier: 0,
+                kind: Namespace,
+                origin: Import,
+                imported_name: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 73,
+                    end_byte: 75,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: None,
+            },
+            kind: Use {
+                path: 0,
+                path_ok: true,
+                context: Value,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 52,
+                    end_byte: 56,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: None,
+            },
+            kind: Write {
+                path: 2,
+                path_ok: true,
+                fallback_root: None,
+                fallback_access: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 52,
+                    end_byte: 56,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: None,
+            },
+            kind: Use {
+                path: 2,
+                path_ok: true,
+                context: AssignmentTarget,
+                object_identifier: false,
+                named_identifier: false,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 52,
+                    end_byte: 54,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: None,
+            },
+            kind: Use {
+                path: 1,
+                path_ok: true,
+                context: MemberObject,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 46,
+                    end_byte: 47,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: None,
+            },
+            kind: Use {
+                path: 3,
+                path_ok: true,
+                context: Value,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 27,
+                    end_byte: 31,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Write {
+                path: 5,
+                path_ok: true,
+                fallback_root: None,
+                fallback_access: None,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 27,
+                    end_byte: 31,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Use {
+                path: 5,
+                path_ok: true,
+                context: AssignmentTarget,
+                object_identifier: false,
+                named_identifier: false,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 27,
+                    end_byte: 29,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    27,
+                ),
+            },
+            kind: Use {
+                path: 4,
+                path_ok: true,
+                context: MemberObject,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 0,
+                    end_byte: 26,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: StaticImport,
+                specifier: 0,
+                binding_ids: [
+                    0,
+                ],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 12,
+                    end_byte: 14,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Use {
+                path: 6,
+                path_ok: true,
+                context: Import,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+    ],
+}
+=== recovery ===
+Document {
+    coverage: IncompleteSyntax,
+    names: [
+        "pkg",
+        "T",
+        "x",
+    ],
+    scopes: [
+        Scope {
+            environment: Ordinary,
+            complete: true,
+        },
+    ],
+    paths: [
+        Root(
+            Identifier {
+                name: 2,
+                scope: Some(
+                    0,
+                ),
+                exact_import: None,
+            },
+        ),
+        Root(
+            Identifier {
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                exact_import: Some(
+                    0,
+                ),
+            },
+        ),
+    ],
+    events: [
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 14,
+                    end_byte: 15,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Binding {
+                id: 0,
+                name: 1,
+                scope: Some(
+                    0,
+                ),
+                specifier: 0,
+                kind: Named,
+                origin: Import,
+                imported_name: Some(
+                    1,
+                ),
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 34,
+                    end_byte: 35,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    30,
+                ),
+            },
+            kind: Use {
+                path: 0,
+                path_ok: true,
+                context: Declaration,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 0,
+                    end_byte: 29,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: ModuleLoad {
+                kind: StaticImport,
+                specifier: 0,
+                binding_ids: [
+                    0,
+                ],
+                context: Other,
+            },
+        },
+        Event {
+            position: Position {
+                range: Range {
+                    start_byte: 14,
+                    end_byte: 15,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                statement_start: Some(
+                    0,
+                ),
+            },
+            kind: Use {
+                path: 1,
+                path_ok: true,
+                context: ImportSpecifier,
+                object_identifier: true,
+                named_identifier: true,
+            },
+        },
+    ],
+}

@@ -19,14 +19,14 @@ mod rust_departing_root_tests {
 
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SharedNameInterner;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution::SharedNameCache;
+        use brokk_bifrost_store::analyzer::store::resolution::SharedNameCache;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution::SharedNameTable;
+        use brokk_bifrost_store::analyzer::store::resolution::SharedNameTable;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_authority::SelectedResolutionAuthority;
+        use brokk_bifrost_store::analyzer::store::resolution_authority::SelectedResolutionAuthority;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_prepare::authority_rows;
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId;
+        use brokk_bifrost_store::analyzer::store::resolution_prepare::authority_rows;
 
         let fixture = SelectionFixture::custom_rust_source(
             1,
@@ -53,10 +53,10 @@ mod rust_departing_root_tests {
             .unwrap();
         type Lookup = fn(
         &SelectedResolutionAuthority<'_>,
-        &brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountRecord,
+        &brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountRecord,
         SemanticId,
         &CancellationToken,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<Vec<ResolutionSiteId>>>;
+    ) -> brokk_bifrost_store::analyzer::store::Result<Option<Vec<ResolutionSiteId>>>;
         let families: [(&str, Lookup); 3] = [
             (
                 authority_rows::LOOKUP_REFERENCE_SHARED_SQL,

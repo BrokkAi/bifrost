@@ -32,7 +32,9 @@ use brokk_bifrost_core::analyzer::structural::resolution::{
 use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
-use brokk_bifrost_core::analyzer::structural::spec::{EmbeddedLeafFact, RoleSink, StructuralSpec};
+use brokk_bifrost_core::analyzer::structural::spec::{
+    LoopChildFrequency, RoleSink, StructuralSpec,
+};
 use brokk_bifrost_core::analyzer::{Language, Range};
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
@@ -42,11 +44,10 @@ use crate::bindings::{
     PythonDirectScopeBindingKind, python_direct_scope_bindings_bounded,
     python_executable_scope_children,
 };
-use crate::imports::python_import_bindings_from_tree;
 use crate::syntax::{
-    expression_name_node, python_conditional_expression_operands,
-    python_deferred_annotation_identifier_ranges, python_keyword_argument_label,
-    python_node_is_in_annotation, python_plain_string_literal,
+    expression_name_node, python_conditional_expression_operands, python_deferred_annotation_facts,
+    python_is_identifier, python_keyword_argument_label, python_node_is_in_annotation,
+    python_plain_string_literal,
 };
 
 #[derive(Debug, Default)]
@@ -152,16 +153,16 @@ fn python_assignment_name_node<'tree>(target: Node<'tree>) -> Option<Node<'tree>
     }
 }
 
-/// Collect every bound name of a Python assignment target in source order,
-/// traversing tuple/list/starred unpacking targets and transparent grouping
-/// parentheses while leaving subscript targets unnamed.
-fn add_python_assignment_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
+/// Visit Python assignment target leaves in source order, traversing unpacking
+/// patterns and transparent grouping parentheses.
+pub(crate) fn python_assignment_targets(target: Node<'_>) -> Vec<Node<'_>> {
     let mut stack = vec![target];
+    let mut targets = Vec::new();
     while let Some(current) = stack.pop() {
         let current = python_unwrap_parenthesized(current);
         match current.kind() {
             "tuple_pattern" | "pattern_list" | "list_pattern" | "list_splat_pattern"
-            | "splat_pattern" => {
+            | "splat_pattern" | "as_pattern_target" | "tuple" | "list" | "list_splat" => {
                 let mut cursor = current.walk();
                 let mut children: Vec<_> = current
                     .named_children(&mut cursor)
@@ -170,11 +171,16 @@ fn add_python_assignment_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
                 children.reverse();
                 stack.extend(children);
             }
-            _ => {
-                if let Some(name) = expression_name_node(current) {
-                    sink.add_name(name);
-                }
-            }
+            _ => targets.push(current),
+        }
+    }
+    targets
+}
+
+fn add_python_assignment_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
+    for current in python_assignment_targets(target) {
+        if let Some(name) = expression_name_node(current) {
+            sink.add_name(name);
         }
     }
 }
@@ -329,8 +335,15 @@ fn python_integer_literal_value(node: Node<'_>, source: &str) -> Option<IntegerL
     decode_integer_literal_digits(radix, digits)
 }
 
+/// The canonical literal key a Python dict entry names.
+///
+/// The value forms follow Python's own literal key equality: integer
+/// magnitudes are canonical decimal (so `0x10`, `1_0` and `16` agree), a bool
+/// is an integer (`True == 1`), and a string is the decoded value (so equal
+/// spellings agree). `None` and negative integers stay distinct forms; a
+/// float, tuple, bytes or any other key expression is not classified.
 #[derive(Debug, PartialEq, Eq)]
-enum PythonDictionaryKeyValue {
+pub enum PythonDictionaryKeyValue {
     String(String),
     Integer { negative: bool, magnitude: String },
     Boolean(bool),
@@ -374,7 +387,7 @@ impl PythonDictionaryKeyValue {
 
 fn python_string_key_value(node: Node<'_>, source: &str) -> Option<String> {
     if node.kind() == "concatenated_string" {
-        let mut value = String::new();
+        let mut value = String::with_capacity(node.end_byte() - node.start_byte());
         let mut cursor = node.walk();
         for part in node
             .named_children(&mut cursor)
@@ -392,7 +405,7 @@ fn python_string_key_value(node: Node<'_>, source: &str) -> Option<String> {
     }
 
     let mut raw = false;
-    let mut content = String::new();
+    let mut content = String::with_capacity(node.end_byte() - node.start_byte());
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -406,11 +419,14 @@ fn python_string_key_value(node: Node<'_>, source: &str) -> Option<String> {
                 if !prefix.bytes().all(|byte| byte.is_ascii_alphabetic()) {
                     return None;
                 }
-                let prefix = prefix.to_ascii_lowercase();
-                if prefix.contains('b') || prefix.contains('f') {
-                    return None;
+                let mut is_raw = false;
+                for byte in prefix.bytes().map(|byte| byte.to_ascii_lowercase()) {
+                    if matches!(byte, b'b' | b'f') {
+                        return None;
+                    }
+                    is_raw |= byte == b'r';
                 }
-                raw = prefix.contains('r');
+                raw = is_raw;
             }
             "string_content" => content.push_str(node_source_text(child, source)),
             "escape_sequence" => content.push_str(node_source_text(child, source)),
@@ -490,51 +506,140 @@ fn python_escape_codepoint(
     char::from_u32(value)
 }
 
-fn python_dictionary_key_value(node: Node<'_>, source: &str) -> Option<PythonDictionaryKeyValue> {
+/// Classify one literal dict key, including a parenthesized key and adjacent
+/// string concatenation. Returns `None` for any key expression whose runtime
+/// value is not a plain builtin literal, so callers keep it dynamic.
+/// The raw content of a string key the base lowering already treated as an
+/// exact Property: a direct, un-prefixed, non-concatenated string literal on
+/// one source line. Physical CR, LF and CRLF line ends are rejected because
+/// Python normalizes them before decoding. Escapes keep their source spelling,
+/// matching the base lowering's key.
+pub fn python_exact_dictionary_string_key<'source>(
+    node: Node<'_>,
+    source: &'source str,
+) -> Option<&'source str> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let bytes = source.as_bytes().get(node.start_byte()..node.end_byte())?;
+    if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+        return None;
+    }
+    let content = python_plain_string_literal(node, source)?;
+    // With no backslash the raw content and the decoded value are the same,
+    // so two spellings of one Python string name one cell.
+    if content.contains('\\') {
+        return None;
+    }
+    Some(content)
+}
+
+pub fn python_dictionary_key_value(
+    node: Node<'_>,
+    source: &str,
+) -> Option<PythonDictionaryKeyValue> {
+    python_dictionary_key_value_with_admission(node, source, None)
+        .expect("unbounded Python dictionary key")
+}
+
+fn python_dictionary_key_value_with_admission(
+    node: Node<'_>,
+    source: &str,
+    admission: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+) -> Result<
+    Option<PythonDictionaryKeyValue>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
     let node = python_unwrap_parenthesized(node);
     if matches!(node.kind(), "string" | "concatenated_string") {
-        return python_string_key_value(node, source).map(PythonDictionaryKeyValue::String);
+        return Ok(PYTHON_STRUCTURAL_SPEC
+            .try_string_literal_value(node, source, admission)?
+            .map(PythonDictionaryKeyValue::String));
     }
     if matches!(node.kind(), "true" | "false") {
-        return Some(PythonDictionaryKeyValue::Boolean(node.kind() == "true"));
+        return Ok(Some(PythonDictionaryKeyValue::Boolean(
+            node.kind() == "true",
+        )));
     }
     if node.kind() == "none" {
-        return Some(PythonDictionaryKeyValue::None);
+        return Ok(Some(PythonDictionaryKeyValue::None));
     }
 
     let (integer, negative) = if node.kind() == "unary_operator" {
-        let operator = node.child_by_field_name("operator")?;
+        let Some(operator) = node.child_by_field_name("operator") else {
+            return Ok(None);
+        };
         match node_source_text(operator, source) {
             "+" => (
-                python_unwrap_parenthesized(node.child_by_field_name("argument")?),
+                python_unwrap_parenthesized(match node.child_by_field_name("argument") {
+                    Some(node) => node,
+                    None => return Ok(None),
+                }),
                 false,
             ),
             "-" => (
-                python_unwrap_parenthesized(node.child_by_field_name("argument")?),
+                python_unwrap_parenthesized(match node.child_by_field_name("argument") {
+                    Some(node) => node,
+                    None => return Ok(None),
+                }),
                 true,
             ),
-            _ => return None,
+            _ => return Ok(None),
         }
     } else {
         (node, false)
     };
-    let value = python_integer_literal_value(integer, source)?;
-    let magnitude = value.decimal?;
+    if integer.kind() != "integer" {
+        return Ok(None);
+    }
+    let Some(value) =
+        PYTHON_STRUCTURAL_SPEC.try_integer_literal_value(integer, source, admission)?
+    else {
+        return Ok(None);
+    };
+    let Some(magnitude) = value.decimal else {
+        return Ok(None);
+    };
     let negative = negative && magnitude != "0";
-    Some(PythonDictionaryKeyValue::Integer {
+    Ok(Some(PythonDictionaryKeyValue::Integer {
         negative,
         magnitude,
-    })
+    }))
 }
 
 fn python_duplicate_dictionary_key(node: Node<'_>, source: &str) -> Option<bool> {
+    python_duplicate_dictionary_key_with_admission(node, source, None)
+        .expect("unbounded Python duplicate key")
+}
+
+fn python_duplicate_dictionary_key_with_admission(
+    node: Node<'_>,
+    source: &str,
+    admission: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+) -> Result<Option<bool>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+    use brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame;
     if node.kind() != "pair" {
-        return None;
+        return Ok(None);
     }
-    let dictionary = node
-        .parent()
-        .filter(|parent| parent.kind() == "dictionary")?;
-    let current_key = python_dictionary_key_value(node.child_by_field_name("key")?, source)?;
+    let Some(dictionary) = node.parent().filter(|parent| parent.kind() == "dictionary") else {
+        return Ok(None);
+    };
+    let Some(key_node) = node.child_by_field_name("key") else {
+        return Ok(None);
+    };
+    let mut frame = admission.map(AdmissionFrame::new);
+    let current = if let Some(frame) = &mut frame {
+        python_dictionary_key_value_with_admission(key_node, source, Some(frame))?
+    } else {
+        python_dictionary_key_value_with_admission(key_node, source, None)?
+    };
+    let Some(current_key) = current else {
+        return Ok(None);
+    };
     let mut earlier_unknown = false;
     let mut all_entries = dictionary.walk();
     let has_unpacked_entry = dictionary
@@ -543,24 +648,45 @@ fn python_duplicate_dictionary_key(node: Node<'_>, source: &str) -> Option<bool>
     let mut cursor = dictionary.walk();
     for entry in dictionary.named_children(&mut cursor) {
         if entry.id() == node.id() {
-            return if earlier_unknown || has_unpacked_entry {
+            return Ok(if earlier_unknown || has_unpacked_entry {
                 None
             } else {
                 Some(false)
-            };
+            });
         }
         match entry.kind() {
             "pair" => {
-                let previous_key = entry
-                    .child_by_field_name("key")
-                    .and_then(|key| python_dictionary_key_value(key, source));
-                if previous_key
-                    .as_ref()
-                    .is_some_and(|previous| current_key.equals(previous))
-                {
-                    return Some(true);
+                let (equal, unknown) = if let Some(key) = entry.child_by_field_name("key") {
+                    if let Some(frame) = &mut frame {
+                        let mut temporary = AdmissionFrame::new(frame);
+                        let previous = python_dictionary_key_value_with_admission(
+                            key,
+                            source,
+                            Some(&mut temporary),
+                        )?;
+                        (
+                            previous
+                                .as_ref()
+                                .is_some_and(|previous| current_key.equals(previous)),
+                            previous.is_none(),
+                        )
+                    } else {
+                        let previous =
+                            python_dictionary_key_value_with_admission(key, source, None)?;
+                        (
+                            previous
+                                .as_ref()
+                                .is_some_and(|previous| current_key.equals(previous)),
+                            previous.is_none(),
+                        )
+                    }
+                } else {
+                    (false, true)
+                };
+                if equal {
+                    return Ok(Some(true));
                 }
-                earlier_unknown |= previous_key.is_none();
+                earlier_unknown |= unknown;
             }
             _ if entry.is_extra() => {}
             _ => {
@@ -568,7 +694,7 @@ fn python_duplicate_dictionary_key(node: Node<'_>, source: &str) -> Option<bool>
             }
         }
     }
-    None
+    Ok(None)
 }
 
 #[derive(Clone, Copy)]
@@ -1017,16 +1143,25 @@ fn python_collect_all_members(
     value: Node<'_>,
     source: &str,
     members: &mut Vec<PythonExportMember>,
-) -> ReadableSurface {
+    step: &mut dyn FnMut() -> bool,
+) -> Option<ReadableSurface> {
     if !matches!(value.kind(), "list" | "tuple") {
-        return ReadableSurface::No;
+        return Some(ReadableSurface::No);
     }
     let mut readable = ReadableSurface::Yes;
     let mut cursor = value.walk();
-    for element in value
-        .named_children(&mut cursor)
-        .filter(|element| !element.is_extra())
-    {
+    for element in value.named_children(&mut cursor) {
+        if !step() {
+            return None;
+        }
+        if element.is_extra() {
+            continue;
+        }
+        for _ in 0..element.named_child_count() {
+            if !step() {
+                return None;
+            }
+        }
         match python_plain_string_literal(element, source) {
             Some(text) => {
                 members.push(PythonExportMember {
@@ -1037,19 +1172,24 @@ fn python_collect_all_members(
             None => readable = ReadableSurface::No,
         }
     }
-    readable
+    Some(readable)
 }
 
 fn python_module_export_bindings(
     root: Node<'_>,
     source: &str,
-) -> HashMap<Box<str>, SourceExportBinding> {
+    step: &mut dyn FnMut() -> bool,
+) -> Option<HashMap<Box<str>, SourceExportBinding>> {
     let mut bindings = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        for binding in python_direct_scope_bindings_bounded(node, source, || true)
-            .expect("unbounded Python module binding scan completes")
-        {
+        if !step() {
+            return None;
+        }
+        for binding in python_direct_scope_bindings_bounded(node, source, &mut *step)? {
+            if !step() {
+                return None;
+            }
             let name = node_source_text(binding.declaration, source);
             if name.is_empty() {
                 continue;
@@ -1068,122 +1208,89 @@ fn python_module_export_bindings(
                 range: node_range(binding.declaration),
             });
         }
-        stack.extend(python_executable_scope_children(node));
+        for child in python_executable_scope_children(node) {
+            if !step() {
+                return None;
+            }
+            stack.push(child);
+        }
     }
     bindings.sort_unstable_by_key(|binding| binding.range.start_byte);
     let mut by_name = HashMap::default();
     for binding in bindings {
+        if !step() {
+            return None;
+        }
         by_name
             .entry(binding.name.clone().into())
             .or_insert(binding);
     }
-    by_name
+    Some(by_name)
 }
 
-fn python_call_function_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    if node.kind() != "call" {
-        return None;
-    }
-    let function = node.child_by_field_name("function")?;
-    (function.kind() == "identifier").then(|| node_source_text(function, source))
-}
-
-fn python_current_module_expression(
-    expression: Node<'_>,
-    source: &str,
-    sys_bindings: &HashSet<Box<str>>,
-    module_aliases: &HashSet<Box<str>>,
-) -> bool {
-    let expression = python_unwrap_parenthesized(expression);
-    if expression.kind() == "identifier"
-        && module_aliases.contains(node_source_text(expression, source))
-    {
-        return true;
-    }
-    if expression.kind() == "subscript"
-        && let (Some(value), Some(subscript)) = (
-            expression.child_by_field_name("value"),
-            expression.child_by_field_name("subscript"),
-        )
-        && subscript.kind() == "identifier"
-        && node_source_text(subscript, source) == "__name__"
-        && value.kind() == "attribute"
-        && value
-            .child_by_field_name("attribute")
-            .is_some_and(|attribute| node_source_text(attribute, source) == "modules")
-        && value.child_by_field_name("object").is_some_and(|object| {
-            object.kind() == "identifier" && sys_bindings.contains(node_source_text(object, source))
-        })
-    {
-        return true;
-    }
-    python_call_function_name(expression, source) == Some("__import__")
-        && expression
-            .child_by_field_name("arguments")
-            .and_then(python_first_named_operand)
-            .is_some_and(|argument| {
-                argument.kind() == "identifier" && node_source_text(argument, source) == "__name__"
-            })
-}
-
-fn python_module_definition_is_dynamic(root: Node<'_>, source: &str) -> bool {
-    let sys_bindings: HashSet<Box<str>> = python_import_bindings_from_tree(root, source)
-        .into_iter()
-        .filter(|binding| binding.qualified_name == "sys")
-        .map(|binding| binding.local_name.into_boxed_str())
-        .collect();
-    let mut assignments = Vec::new();
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if node.kind() == "assignment"
-            && let (Some(left), Some(right)) = (
-                node.child_by_field_name("left"),
-                node.child_by_field_name("right"),
-            )
-            && left.kind() == "identifier"
-        {
-            assignments.push((node.start_byte(), left, right));
-        }
-        let mut cursor = node.walk();
-        pending.extend(node.named_children(&mut cursor));
-    }
-    assignments.sort_unstable_by_key(|(start, _, _)| *start);
-    let mut module_aliases = HashSet::default();
-    for (_, left, right) in assignments {
-        if python_current_module_expression(right, source, &sys_bindings, &module_aliases) {
-            module_aliases.insert(node_source_text(left, source).into());
-        }
-    }
-
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if node.kind() == "wildcard_import"
-            || python_call_function_name(node, source) == Some("globals")
-        {
-            return true;
-        }
-        if python_call_function_name(node, source) == Some("setattr")
-            && node
-                .child_by_field_name("arguments")
-                .and_then(python_first_named_operand)
-                .is_some_and(|object| {
-                    python_current_module_expression(object, source, &sys_bindings, &module_aliases)
-                })
-        {
-            return true;
-        }
-        let mut cursor = node.walk();
-        pending.extend(node.named_children(&mut cursor));
-    }
-    root.has_error()
-}
-
-/// Parse the source-backed member rows for the module's explicit `__all__`.
-///
-/// Known literals are retained if another member makes the complete surface
-/// unreadable. The materialization query then returns those useful rows and
-/// reports that absence of additional rows is not proof of completeness.
+/// Read literal export members, refusing positive members when other uses or
+/// dynamic namespace writes can change the surface.
+#[cfg(test)]
 fn python_source_export_facts(root: Node<'_>, source: &str) -> SourceExportFacts {
+    python_source_export_facts_bounded(root, source, &mut || true)
+        .expect("unbounded export collection")
+        .0
+}
+
+fn python_source_export_facts_bounded(
+    root: Node<'_>,
+    source: &str,
+    step: &mut dyn FnMut() -> bool,
+) -> Option<(SourceExportFacts, bool)> {
+    let hazards =
+        crate::source_facts::PythonDynamicHazards::collect_bounded(root, source, &mut *step)?;
+    let mut dynamic = false;
+    let mut wildcard = false;
+    let mut all_nodes = Vec::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if !step() {
+            return None;
+        }
+        dynamic |= crate::source_facts::python_module_dynamic_write_candidate_bounded(
+            node, source, &hazards, &mut *step,
+        )?;
+        wildcard |= node.kind() == "wildcard_import";
+        if node.kind() == "identifier" && node_source_text(node, source) == "__all__" {
+            let parent = node.parent();
+            let other_attribute = parent.is_some_and(|parent| {
+                parent.kind() == "attribute"
+                    && parent.child_by_field_name("attribute") == Some(node)
+                    && parent
+                        .child_by_field_name("object")
+                        .is_some_and(|object| !hazards.may_be_module(object))
+            });
+            let import_name = parent
+                .filter(|parent| parent.kind() == "dotted_name")
+                .and_then(|name| name.parent().map(|parent| (name, parent)))
+                .is_some_and(|(name, parent)| {
+                    parent.kind() == "aliased_import"
+                        && parent.child_by_field_name("name") == Some(name)
+                        && parent
+                            .parent()
+                            .is_some_and(|import| import.kind() == "import_from_statement")
+                });
+            if !other_attribute
+                && !import_name
+                && !crate::syntax::python_keyword_argument_label(node)
+            {
+                all_nodes.push(node.id());
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if !step() {
+                return None;
+            }
+            pending.push(child);
+        }
+    }
+    let mut folded = HashSet::default();
     let names_all = |node: Option<Node<'_>>| {
         node.is_some_and(|node| {
             node.kind() == "identifier" && node_source_text(node, source) == "__all__"
@@ -1192,12 +1299,18 @@ fn python_source_export_facts(root: Node<'_>, source: &str) -> SourceExportFacts
     let mut members = Vec::new();
     let mut stated = false;
     let mut readable = ReadableSurface::Yes;
-    let module_bindings = python_module_export_bindings(root, source);
-    let definitions_complete = !python_module_definition_is_dynamic(root, source);
+    let module_bindings = python_module_export_bindings(root, source, step)?;
+    // A namespace value can escape through operations beyond the modeled
+    // loads, so it keeps the definition inventory incomplete.
+    let definitions_complete =
+        !(dynamic || hazards.namespace_reached() || wildcard || root.has_error());
     let mut cursor = root.walk();
     for statement in root.named_children(&mut cursor) {
+        if !step() {
+            return None;
+        }
         if statement.kind() == "ERROR"
-            && crate::syntax::python_contains_all_identifier(statement, source)
+            && crate::syntax::python_contains_all_identifier_bounded(statement, source, &mut *step)?
         {
             stated = true;
             readable = ReadableSurface::No;
@@ -1208,8 +1321,15 @@ fn python_source_export_facts(root: Node<'_>, source: &str) -> SourceExportFacts
         }
         let mut inner = statement.walk();
         for expression in statement.named_children(&mut inner) {
+            if !step() {
+                return None;
+            }
             match expression.kind() {
-                "ERROR" if crate::syntax::python_contains_all_identifier(expression, source) => {
+                "ERROR"
+                    if crate::syntax::python_contains_all_identifier_bounded(
+                        expression, source, &mut *step,
+                    )? =>
+                {
                     stated = true;
                     readable = ReadableSurface::No;
                 }
@@ -1217,12 +1337,17 @@ fn python_source_export_facts(root: Node<'_>, source: &str) -> SourceExportFacts
                     if !names_all(expression.child_by_field_name("left")) {
                         continue;
                     }
+                    folded.insert(expression.child_by_field_name("left").unwrap().id());
                     stated = true;
                     let Some(value) = expression.child_by_field_name("right") else {
                         let mut cursor = expression.walk();
-                        let has_assignment_operator = expression
-                            .children(&mut cursor)
-                            .any(|child| child.kind() == "=");
+                        let mut has_assignment_operator = false;
+                        for child in expression.children(&mut cursor) {
+                            if !step() {
+                                return None;
+                            }
+                            has_assignment_operator |= child.kind() == "=";
+                        }
                         let annotation_only = expression.kind() == "assignment"
                             && expression.child_by_field_name("type").is_some()
                             && !has_assignment_operator
@@ -1244,7 +1369,7 @@ fn python_source_export_facts(root: Node<'_>, source: &str) -> SourceExportFacts
                         members.clear();
                     }
                     if !extends
-                        || python_collect_all_members(value, source, &mut members)
+                        || python_collect_all_members(value, source, &mut members, step)?
                             == ReadableSurface::No
                     {
                         readable = ReadableSurface::No;
@@ -1257,6 +1382,7 @@ fn python_source_export_facts(root: Node<'_>, source: &str) -> SourceExportFacts
                     if function.kind() == "attribute"
                         && names_all(function.child_by_field_name("object"))
                     {
+                        folded.insert(function.child_by_field_name("object").unwrap().id());
                         stated = true;
                         members.clear();
                         readable = ReadableSurface::No;
@@ -1267,61 +1393,88 @@ fn python_source_export_facts(root: Node<'_>, source: &str) -> SourceExportFacts
         }
     }
 
-    let mut names = HashSet::default();
-    let exports = if stated {
-        members
-            .into_iter()
-            .filter(|member| names.insert(member.name.clone()))
-            .map(|member| {
-                let local_definition = match module_bindings.get(member.name.as_str()) {
-                    Some(binding) => SourceExportLocalDefinition::Defined {
-                        binding: binding.clone(),
-                    },
-                    None if definitions_complete => SourceExportLocalDefinition::Undefined,
-                    None => SourceExportLocalDefinition::Unknown,
-                };
-                SourceExportFact {
-                    range: member.range,
-                    exported_name: member.name,
-                    local_definition,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    SourceExportFacts {
-        exports,
-        declared: stated,
-        complete: !stated || readable == ReadableSurface::Yes,
-        definitions_complete,
+    let mut uncertain = dynamic || hazards.namespace_reached();
+    for id in all_nodes {
+        if !step() {
+            return None;
+        }
+        uncertain |= !folded.contains(&id);
     }
+    if uncertain {
+        stated = true;
+        members.clear();
+        readable = ReadableSurface::No;
+    }
+    let mut names = HashSet::default();
+    let mut exports = Vec::new();
+    if stated {
+        for member in members {
+            if !step() {
+                return None;
+            }
+            if !names.insert(member.name.clone()) {
+                continue;
+            }
+            let local_definition = match module_bindings.get(member.name.as_str()) {
+                Some(binding) => SourceExportLocalDefinition::Defined {
+                    binding: binding.clone(),
+                },
+                None if definitions_complete => SourceExportLocalDefinition::Undefined,
+                None => SourceExportLocalDefinition::Unknown,
+            };
+            exports.push(SourceExportFact {
+                range: member.range,
+                exported_name: member.name,
+                local_definition,
+            });
+        }
+    }
+    if !step() {
+        return None;
+    }
+    Some((
+        SourceExportFacts {
+            exports,
+            declared: stated,
+            complete: !stated || readable == ReadableSurface::Yes,
+            definitions_complete,
+        },
+        uncertain,
+    ))
 }
 
-/// The names a Python module curates as its public surface: the value of its
-/// module-level `__all__`.
-///
-/// Only the module's own statements are read. An `__all__` inside a function
-/// is a local rather than the module's surface, and a name the module binds
-/// conditionally is still bound by the statement this reader already sees.
-/// A statement that assigns, extends, or mutates `__all__` with anything but a
-/// list or tuple of plain string literals makes the surface unreadable: the
-/// remaining members are unknown, while known literal members are retained.
+#[cfg(test)]
 fn python_curated_export_surface(root: Node<'_>, source: &str) -> CuratedExportSurface {
-    let facts = python_source_export_facts(root, source);
-    if !facts.declared {
-        return CuratedExportSurface::Absent;
-    }
-    let names = facts
-        .exports
-        .into_iter()
-        .map(|export| export.exported_name)
-        .collect();
-    if facts.complete {
-        CuratedExportSurface::Listed(names)
+    python_source_exports(root, source, &mut || true).unwrap().1
+}
+
+fn python_source_exports(
+    root: Node<'_>,
+    source: &str,
+    step: &mut dyn FnMut() -> bool,
+) -> Option<(Option<SourceExportFacts>, CuratedExportSurface)> {
+    let (facts, uncertain) = python_source_export_facts_bounded(root, source, step)?;
+    let surface = if uncertain {
+        CuratedExportSurface::Unreadable
+    } else if !facts.declared {
+        CuratedExportSurface::Absent
     } else {
-        CuratedExportSurface::PartiallyListed(names)
-    }
+        let mut names = HashSet::default();
+        for export in &facts.exports {
+            if !step() {
+                return None;
+            }
+            names.insert(export.exported_name.clone());
+        }
+        if facts.complete {
+            CuratedExportSurface::Listed(names)
+        } else if names.is_empty() {
+            CuratedExportSurface::Unreadable
+        } else {
+            CuratedExportSurface::PartiallyListed(names)
+        }
+    };
+    Some((Some(facts), surface))
 }
 
 /// Which indirection relation one Python import token participates in.
@@ -1417,8 +1570,32 @@ pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
 }
 
 impl StructuralSpec for PythonStructuralSpec {
+    fn decorator_callee_is_implicit_application(&self) -> bool {
+        true
+    }
+
+    fn boolean_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn null_literal_is_reserved(&self) -> bool {
+        true
+    }
+
     fn language(&self) -> Language {
         Language::Python
+    }
+
+    fn loop_child_frequency(&self, loop_node: Node<'_>, child: Node<'_>) -> LoopChildFrequency {
+        use LoopChildFrequency::{OncePerEntry, PerIteration, Unknown};
+        let is_field = |field| loop_node.child_by_field_name(field) == Some(child);
+        match loop_node.kind() {
+            "for_statement" if is_field("right") || is_field("alternative") => OncePerEntry,
+            "for_statement" if is_field("left") || is_field("body") => PerIteration,
+            "while_statement" if is_field("alternative") => OncePerEntry,
+            "while_statement" if is_field("condition") || is_field("body") => PerIteration,
+            _ => Unknown,
+        }
     }
 
     fn supports_boolean_literal_value(&self) -> bool {
@@ -1433,8 +1610,61 @@ impl StructuralSpec for PythonStructuralSpec {
         true
     }
 
+    fn string_literal_has_no_str_value(&self, spelling: &str) -> bool {
+        // A bytes literal (`b"..."`, `rb"..."`) is not a `str`; an f-string is
+        // a `str` with a run-time value and stays undecided.
+        let mut prefix = spelling
+            .bytes()
+            .take_while(u8::is_ascii_alphabetic)
+            .map(|byte| byte.to_ascii_lowercase());
+        matches!(
+            (prefix.next(), prefix.next(), prefix.next()),
+            (Some(b'b'), None, None)
+                | (Some(b'b'), Some(b'r'), None)
+                | (Some(b'r'), Some(b'b'), None)
+        )
+    }
+
     fn string_literal_value(&self, node: Node<'_>, source: &str) -> Option<String> {
         python_string_key_value(node, source)
+    }
+
+    fn try_string_literal_value(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<Option<String>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        use brokk_bifrost_core::analyzer::structural::admission::{
+            AdmissionFrame, reserve_array, vec_bytes,
+        };
+        let Some(admission) = admission else {
+            return Ok(python_string_key_value(node, source));
+        };
+        let mut frame = AdmissionFrame::new(admission);
+        // Each concatenation owns one output buffer. Each ordinary string
+        // owns its source-content buffer and its decoded result concurrently.
+        // Every such capacity is at most its selected node's byte length.
+        brokk_bifrost_core::analyzer::tree_walk::try_walk_named_children_preorder(node, |child| {
+            let bytes = child.end_byte() - child.start_byte();
+            match child.kind() {
+                "concatenated_string" => reserve_array::<u8>(bytes, &mut frame)?,
+                "string" => {
+                    reserve_array::<u8>(bytes, &mut frame)?;
+                    reserve_array::<u8>(bytes, &mut frame)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        let value = python_string_key_value(node, source);
+        if let Some(value) = &value {
+            frame.transfer(vec_bytes::<u8>(value.capacity())?);
+        }
+        Ok(value)
     }
 
     fn supports_assignment_shape(&self) -> bool {
@@ -1459,6 +1689,18 @@ impl StructuralSpec for PythonStructuralSpec {
 
     fn duplicate_dictionary_key(&self, node: Node<'_>, source: &str) -> Option<bool> {
         python_duplicate_dictionary_key(node, source)
+    }
+
+    fn try_duplicate_dictionary_key(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<Option<bool>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        python_duplicate_dictionary_key_with_admission(node, source, admission)
     }
 
     fn string_literal_parenthesized(&self, node: Node<'_>) -> Option<bool> {
@@ -1513,10 +1755,6 @@ impl StructuralSpec for PythonStructuralSpec {
         root.named_children(&mut cursor)
             .filter(|child| child.kind() == "identifier")
             .collect()
-    }
-
-    fn curated_export_surface(&self, root: Node<'_>, source: &str) -> CuratedExportSurface {
-        python_curated_export_surface(root, source)
     }
 
     fn indirection_relation(
@@ -1660,8 +1898,13 @@ impl StructuralSpec for PythonStructuralSpec {
         &PYTHON_MATERIALIZATION_SUPPORT
     }
 
-    fn source_export_facts(&self, root: Node<'_>, source: &str) -> Option<SourceExportFacts> {
-        Some(python_source_export_facts(root, source))
+    fn source_exports(
+        &self,
+        root: Node<'_>,
+        source: &str,
+        step: &mut dyn FnMut() -> bool,
+    ) -> Option<(Option<SourceExportFacts>, CuratedExportSurface)> {
+        python_source_exports(root, source, step)
     }
 
     fn binding_activation(&self, binder: Node<'_>, scope: Range) -> Option<BindingActivation> {
@@ -1684,35 +1927,24 @@ impl StructuralSpec for PythonStructuralSpec {
         kind: NormalizedKind,
         source: &str,
         cancellation: Option<&CancellationToken>,
-    ) -> Vec<EmbeddedLeafFact> {
+        sink: &mut brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafSink<'_>,
+    ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
         if kind == NormalizedKind::Module {
-            return crate::regex::module_assigned_facts(node, source);
+            return crate::regex::module_assigned_facts_admitted(node, source, sink);
         }
         if kind == NormalizedKind::Call {
-            return crate::regex::embedded_facts(node, source);
+            return crate::regex::embedded_facts_admitted(node, source, sink);
         }
         if kind != NormalizedKind::StringLiteral {
-            return Vec::new();
+            return Ok(());
         }
 
-        let mut facts = crate::regex::embedded_facts(node, source);
+        crate::regex::embedded_facts_admitted(node, source, sink)?;
         if node.kind() != "string" || !python_node_is_in_annotation(node) {
-            return facts;
+            return Ok(());
         }
 
-        facts.extend(
-            python_deferred_annotation_identifier_ranges(node, source, cancellation)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|range| EmbeddedLeafFact {
-                    kind: NormalizedKind::Identifier,
-                    range,
-                    parent: None,
-                    construct: None,
-                    occurrence_role: Some(OccurrenceRole::TypeOperand),
-                }),
-        );
-        facts
+        python_deferred_annotation_facts(node, source, cancellation, sink)
     }
 
     fn comparison_operator_spans(
@@ -1901,18 +2133,20 @@ impl StructuralSpec for PythonStructuralSpec {
             },
             NormalizedKind::Identifier | NormalizedKind::Parameter => sink.set_name(node),
             NormalizedKind::Decorator => {
-                if let Some(name) = python_first_named_operand(node)
-                    .map(python_unwrap_parenthesized)
-                    .and_then(expression_name_node)
+                if let Some(expression) =
+                    python_first_named_operand(node).map(python_unwrap_parenthesized)
                 {
-                    sink.set_name(name);
-                }
-                if let Some(call) = python_first_named_operand(node)
-                    .map(python_unwrap_parenthesized)
-                    .filter(|child| child.kind() == "call")
-                    && let Some(arguments) = call.child_by_field_name("arguments")
-                {
-                    attach_python_argument_roles(sink, arguments);
+                    if let Some(name) = expression_name_node(expression) {
+                        sink.set_name(name);
+                        if python_is_identifier(expression) || expression.kind() == "attribute" {
+                            sink.role_named(Role::Callee, expression, name);
+                        }
+                    }
+                    if expression.kind() == "call"
+                        && let Some(arguments) = expression.child_by_field_name("arguments")
+                    {
+                        attach_python_argument_roles(sink, arguments);
+                    }
                 }
             }
             NormalizedKind::ForLoop => {
@@ -2006,6 +2240,45 @@ mod tests {
 
     fn parse_python(source: &str) -> tree_sitter::Tree {
         crate::declarations::parse_python_tree(source).expect("Python source tree")
+    }
+
+    #[test]
+    // Review case for #16963: A backslash escape named a different cell than its decoded spelling.
+    fn exact_dictionary_string_key_rejects_escapes_and_unifies_quote_forms() {
+        for (source, expected) in [
+            ("d['ab']", Some("ab")),
+            ("d[\"ab\"]", Some("ab")),
+            ("d['''ab''']", Some("ab")),
+            ("d['a\\x62']", None),
+        ] {
+            let tree = parse_python(source);
+            let string = node_of_kind(tree.root_node(), "string").expect("string literal");
+            assert_eq!(
+                python_exact_dictionary_string_key(string, source),
+                expected,
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    // Review case for #16963: A lone CR inside a string key was not a rejected key.
+    fn exact_dictionary_string_key_rejects_physical_cr_and_lf() {
+        for (source, expected) in [
+            ("d['''a\rb''']", None),
+            ("d['''a\nb''']", None),
+            ("d['''a\r\nb''']", None),
+            ("d['ab']", Some("ab")),
+            ("d['a\\nb']", None),
+        ] {
+            let tree = parse_python(source);
+            let string = node_of_kind(tree.root_node(), "string").expect("string literal");
+            assert_eq!(
+                python_exact_dictionary_string_key(string, source),
+                expected,
+                "{source:?}"
+            );
+        }
     }
 
     #[test]
@@ -2120,6 +2393,154 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#18914: deferred and reflective writes invalidate structural export members")]
+    fn structural_exports_refuse_unfolded_uses() {
+        for source in [
+            "__all__ = ['a']\nglobals()['__all__'] = []\n",
+            "import sys\n__all__ = ['a']\nsetattr(sys.modules[__name__], '__all__', [])\n",
+            "globals()[k] = v\n",
+            "__all__ = ['a']\nns = globals()\nglobals()['ns'].update(__all__=[])\n",
+            "__all__ = ['a']\ndef f(): __all__.append('x')\n",
+            "__all__ = ['a']\ndef f():\n global __all__\n __all__ = ['x']\n",
+            "__all__ = ['a']\nif c: __all__.remove('a')\n",
+            "__all__ = ['a']\ndel __all__\n",
+            "import sys\nsys.modules[__name__].__all__.append('x')\n",
+            "import sys\nm = sys.modules[__name__]\nm.__all__.append('x')\n",
+            "__import__(__name__).__all__ = []\n",
+            "from x import __all__\n",
+            "__all__ = ['a']\nif c: __all__ += ['b']\n",
+            "__all__ = ['a']\nglobals().update(__all__=[])\n",
+        ] {
+            let tree = parse_python(source);
+            let facts = python_source_export_facts(tree.root_node(), source);
+            assert!(
+                facts.declared && !facts.complete && facts.exports.is_empty(),
+                "{source}: {facts:?}"
+            );
+            assert!(
+                matches!(
+                    python_curated_export_surface(tree.root_node(), source),
+                    CuratedExportSurface::Unreadable
+                ),
+                "{source}"
+            );
+        }
+        let source = "other.__all__\n";
+        let tree = parse_python(source);
+        assert!(matches!(
+            python_curated_export_surface(tree.root_node(), source),
+            CuratedExportSurface::Absent
+        ));
+        let source = "from .x import __all__ as x_all\n__all__ = ['a']\n__all__ += x_all\n";
+        let tree = parse_python(source);
+        assert!(
+            matches!(python_curated_export_surface(tree.root_node(), source), CuratedExportSurface::PartiallyListed(names) if names.len() == 1 && names.contains("a"))
+        );
+        let source = "from .x import __all__ as x_all\n__all__ = ['a']\nf(__all__=1)\n";
+        let tree = parse_python(source);
+        assert!(
+            matches!(python_curated_export_surface(tree.root_node(), source), CuratedExportSurface::Listed(names) if names.len() == 1 && names.contains("a"))
+        );
+        for source in [
+            "__all__ = ['a']\n__all__ += ['b']\n",
+            "from x import *\n__all__ = ['a']\n",
+        ] {
+            let tree = parse_python(source);
+            let facts = python_source_export_facts(tree.root_node(), source);
+            assert!(facts.complete && !facts.exports.is_empty());
+            assert!(matches!(
+                python_curated_export_surface(tree.root_node(), source),
+                CuratedExportSurface::Listed(_)
+            ));
+            if source.starts_with("from") {
+                assert!(!facts.definitions_complete);
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18977: namespace value loads hide writes from export classification")]
+    fn namespace_value_writes_invalidate_exports() {
+        for body in [
+            "ns = globals()\nglobals()['ns'].update({})",
+            "ns = globals()\nglobals().get('ns').clear()",
+            "ns = globals()\nglobals()[name].clear()",
+            "ns = vars()\nvars()['ns'].clear()",
+            "ns = locals()\nlocals()['ns'].clear()",
+            "ns = globals()\nfor v in globals().values(): v.clear()",
+            "ns = globals()\nfor k, v in globals().items(): v.clear()",
+            "ns = globals()\n[v.update(__all__=[]) for k, v in globals().items() if k == 'ns']",
+            "ns = globals()\nview = globals().values()\nfor v in view: v.clear()",
+            "ns = globals()\nview = globals().items()\nfor k, v in view: v.clear()",
+            "ns = globals()\nfor pair in globals().items(): pair[1].clear()",
+            "ns = globals()\nns['ns']['ns'].clear()",
+        ] {
+            let source = format!("__all__ = ['a']\n{body}\n");
+            let tree = parse_python(&source);
+            let facts = python_source_export_facts(tree.root_node(), &source);
+            assert!(!facts.complete, "{body}: {facts:?}");
+            assert!(
+                matches!(
+                    python_curated_export_surface(tree.root_node(), &source),
+                    CuratedExportSurface::Unreadable
+                ),
+                "{body}"
+            );
+        }
+        for body in [
+            "d = {}\nd['x'].update({})",
+            "d = {}\nfor v in d.values(): v.clear()",
+        ] {
+            let source = format!("__all__ = ['a']\n{body}\n");
+            let tree = parse_python(&source);
+            assert!(
+                matches!(
+                    python_curated_export_surface(tree.root_node(), &source),
+                    CuratedExportSurface::Listed(_)
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#18914: a stopped hazard collection cannot certify export membership")]
+    fn bounded_structural_exports_refuse_stopped_collection() {
+        let source = "__all__ = ['a']\nglobals()['__all__'] = []\n";
+        let tree = parse_python(source);
+        assert!(python_source_exports(tree.root_node(), source, &mut || false).is_none());
+        let mut steps = 1;
+        assert!(
+            python_module_export_bindings(tree.root_node(), source, &mut || {
+                if steps == 0 {
+                    false
+                } else {
+                    steps -= 1;
+                    true
+                }
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    #[hardwon("#18914: a namespace alias loaded by key hid a dynamic definition")]
+    fn namespace_alias_loaded_by_key_keeps_definitions_incomplete() {
+        let source = "__all__ = ['late']\nns = globals()\nglobals()['ns'].update(late=1)\n";
+        let tree = parse_python(source);
+        let facts = python_source_export_facts(tree.root_node(), source);
+        assert!(!facts.definitions_complete, "{facts:?}");
+        assert!(
+            facts.declared && !facts.complete && facts.exports.is_empty(),
+            "{facts:?}"
+        );
+        assert!(matches!(
+            python_curated_export_surface(tree.root_node(), source),
+            CuratedExportSurface::Unreadable
+        ));
+    }
+
+    #[test]
     fn qs6_source_export_namespace_shapes() {
         for (statement, dynamic) in [
             ("", false),
@@ -2138,14 +2559,10 @@ mod tests {
             let tree = parse_python(&source);
             let facts = python_source_export_facts(tree.root_node(), &source);
             assert_eq!(facts.definitions_complete, !dynamic, "{source}");
-            assert!(
-                matches!(
-                    facts.exports[0].local_definition,
-                    SourceExportLocalDefinition::Unknown
-                ) == dynamic,
-                "{facts:?}"
-            );
-            if !dynamic {
+            if dynamic {
+                assert!(facts.exports.is_empty(), "{facts:?}");
+                assert!(!facts.complete);
+            } else {
                 assert!(matches!(
                     facts.exports[0].local_definition,
                     SourceExportLocalDefinition::Undefined
@@ -2322,6 +2739,77 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_dictionary_key_admits_nested_string_and_integer_values() {
+        use brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission;
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Budget {
+            live: usize,
+            peak: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Budget {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit.saturating_sub(self.live) {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                self.peak = self.peak.max(self.live);
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        for source in [
+            r#"D = {"foo" "bar": 1, "foo\x62ar": 2}"#,
+            "D = {0x10000000000000001: 1, (18446744073709551617): 2}",
+        ] {
+            let tree = parse_python(source);
+            assert!(!tree.root_node().has_error());
+            let dictionary = node_of_kind(tree.root_node(), "dictionary").unwrap();
+            let mut cursor = dictionary.walk();
+            let pair = dictionary
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "pair")
+                .last()
+                .unwrap();
+            let mut budget = Budget {
+                live: 0,
+                peak: 0,
+                limit: usize::MAX,
+            };
+            assert_eq!(
+                PYTHON_STRUCTURAL_SPEC
+                    .try_duplicate_dictionary_key(pair, source, Some(&mut budget))
+                    .unwrap(),
+                Some(true)
+            );
+            assert_eq!(budget.live, 0);
+            for limit in 0..budget.peak {
+                let mut denied = Budget {
+                    live: 0,
+                    peak: 0,
+                    limit,
+                };
+                assert!(
+                    PYTHON_STRUCTURAL_SPEC
+                        .try_duplicate_dictionary_key(pair, source, Some(&mut denied))
+                        .is_err(),
+                    "limit {limit}"
+                );
+                assert_eq!(denied.live, 0);
+            }
+        }
+    }
+
+    #[test]
     fn django_domain_validator_strings_parse_without_parenthesization_panics() {
         let source = r#"
 class DomainNameValidator(RegexValidator):
@@ -2358,6 +2846,80 @@ class DomainNameValidator(RegexValidator):
         let (string_count, parenthesized_count) = string_literal_parenthesization(root);
         assert!(string_count > 0, "{}", root.to_sexp());
         assert!(parenthesized_count > 0, "{}", root.to_sexp());
+    }
+
+    #[test]
+    fn string_decoder_admits_all_concatenation_buffers() {
+        use brokk_bifrost_core::analyzer::structural::admission::{StructuralAdmission, vec_bytes};
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Budget {
+            live: usize,
+            peak: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Budget {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit.saturating_sub(self.live) {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                self.peak = self.peak.max(self.live);
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let source = r#"value = "foo\x64" r"bar" "baz""#;
+        let tree = parse_python(source);
+        assert!(!tree.root_node().has_error());
+        let mut literal = None;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "concatenated_string" {
+                    literal = Some(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let literal = literal.expect("concatenated literal");
+        let mut budget = Budget {
+            live: 0,
+            peak: 0,
+            limit: usize::MAX,
+        };
+        let value = PYTHON_STRUCTURAL_SPEC
+            .try_string_literal_value(literal, source, Some(&mut budget))
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, "foodbarbaz");
+        let peak = budget.peak;
+        let retained = vec_bytes::<u8>(value.capacity()).unwrap();
+        assert_eq!(budget.live, retained);
+        drop(value);
+        budget.release(retained);
+        for limit in 0..peak {
+            let mut denied = Budget {
+                live: 0,
+                peak: 0,
+                limit,
+            };
+            assert!(
+                PYTHON_STRUCTURAL_SPEC
+                    .try_string_literal_value(literal, source, Some(&mut denied))
+                    .is_err()
+            );
+            assert_eq!(denied.live, 0, "limit {limit}");
+        }
     }
 
     #[test]
@@ -2477,7 +3039,10 @@ class DomainNameValidator(RegexValidator):
             let tree = parse_python(&source);
             let root = tree.root_node();
             assert!(!root.has_error(), "{}", root.to_sexp());
-            let surface = PYTHON_STRUCTURAL_SPEC.curated_export_surface(root, &source);
+            let surface = PYTHON_STRUCTURAL_SPEC
+                .source_exports(root, &source, &mut || true)
+                .unwrap()
+                .1;
             for (index, field, expected) in [
                 (1, "name", ordinary),
                 (2, "name", Some(RouteHopKind::ReExport)),

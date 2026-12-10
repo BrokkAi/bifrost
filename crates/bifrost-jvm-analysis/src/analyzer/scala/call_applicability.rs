@@ -1,34 +1,32 @@
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::AnswerMap;
+use brokk_bifrost_resolution::resolution::fact_resolution::AnswerMap;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::ArgumentFormalBinding;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ArgumentFormalBinding;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::CallTypeSubstitution;
+use brokk_bifrost_resolution::resolution::fact_resolution::CallTypeSubstitution;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CandidateAssessment;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CandidateAssessment;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::FactEvaluation;
+use brokk_bifrost_resolution::resolution::fact_resolution::FactEvaluation;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::IntrinsicCallType;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::IntrinsicCallType;
 
-use brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallApplicabilityObligation;
+use brokk_bifrost_resolution::resolution::typed_fact_lowering::LoweredCallApplicabilityObligation;
 
-use brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallableSignatureProperty;
+use brokk_bifrost_resolution::resolution::typed_fact_lowering::LoweredCallableSignatureProperty;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::MappingAssessment;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::MappingAssessment;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
+use brokk_bifrost_resolution::resolution::model::SemanticId;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::StateMap;
+use brokk_bifrost_resolution::resolution::fact_resolution::StateMap;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::TypeInCallPosition;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ReferenceConversion;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::ReferenceConversion;
-
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionTypeRef;
+use brokk_bifrost_resolution::resolution::model::ResolutionTypeRef;
 
 use brokk_bifrost_analysis::analyzer::store::Result;
 use brokk_bifrost_core::analyzer::resolution_facts::{IntrinsicTypeKind, ResolutionEngineRuleKind};
@@ -52,12 +50,16 @@ impl CallApplicabilityAdapter for ScalaCallApplicabilityAdapter {
         false
     }
 
-    fn missing_receiver_extension_reason(&self) -> Option<&'static [u8]> {
-        Some(b"scala-given-extension-discovery-unavailable")
+    fn missing_receiver_extension_reason(
+        &self,
+    ) -> Option<brokk_bifrost_resolution::resolution::model::FrozenLabel> {
+        Some(brokk_bifrost_resolution::resolution::model::FrozenLabel::ScalaGivenExtensionDiscoveryUnavailable)
     }
 
-    fn unmatched_construction_reason(&self) -> Option<&'static [u8]> {
-        Some(b"scala-constructor-applicability-unproven")
+    fn unmatched_construction_reason(
+        &self,
+    ) -> Option<brokk_bifrost_resolution::resolution::model::FrozenLabel> {
+        Some(brokk_bifrost_resolution::resolution::model::FrozenLabel::ScalaConstructorApplicabilityUnproven)
     }
 
     fn scoped_extensions_follow_member_selection(&self) -> bool {
@@ -74,14 +76,16 @@ impl CallApplicabilityAdapter for ScalaCallApplicabilityAdapter {
         spelling: &str,
     ) -> Option<IntrinsicCallType> {
         if kind == IntrinsicTypeKind::Primitive {
-            return brokk_bifrost_analysis::analyzer::store::store_language_support_for_hook(
+            return brokk_bifrost_resolution::resolution::solver_language_hooks::solver_language_hooks(
                 brokk_bifrost_core::analyzer::model::Language::Java,
-                "call_applicability_adapter",
             )
             .and_then(|support| support.call_applicability_adapter())
             .and_then(|adapter| adapter.intrinsic_call_type(kind, spelling));
         }
-        if kind != IntrinsicTypeKind::LanguageBuiltin {
+        if !matches!(
+            kind,
+            IntrinsicTypeKind::LanguageBuiltin | IntrinsicTypeKind::ExternalOwner
+        ) {
             return None;
         }
         Some(match spelling {
@@ -108,14 +112,6 @@ impl CallApplicabilityAdapter for ScalaCallApplicabilityAdapter {
         crate::analyzer::jvm::intrinsic_call_type_converts(source, target)
     }
 
-    fn type_in_call_position(&self) -> TypeInCallPosition {
-        TypeInCallPosition::ApplyMembers
-    }
-
-    fn no_applicable_call_diagnostic(&self) -> Option<&'static str> {
-        Some("no_applicable_scala_callable")
-    }
-
     fn intrinsic_function_arity(&self, spelling: &str) -> Option<u32> {
         spelling.strip_prefix("scala.Function")?.parse().ok()
     }
@@ -125,10 +121,12 @@ impl CallApplicabilityAdapter for ScalaCallApplicabilityAdapter {
     }
 
     fn intrinsic_type_rejects_application(&self, kind: IntrinsicTypeKind, spelling: &str) -> bool {
-        kind == IntrinsicTypeKind::LanguageBuiltin
-            && spelling.strip_prefix("scala.").is_some_and(|name| {
-                brokk_bifrost_jvm::scala::graph::syntax::NON_APPLICABLE_RESULT_TYPES.contains(&name)
-            })
+        matches!(
+            kind,
+            IntrinsicTypeKind::LanguageBuiltin | IntrinsicTypeKind::ExternalOwner
+        ) && spelling.strip_prefix("scala.").is_some_and(|name| {
+            brokk_bifrost_jvm::scala::graph::syntax::NON_APPLICABLE_RESULT_TYPES.contains(&name)
+        })
     }
 
     fn map_arguments(
@@ -171,7 +169,35 @@ impl CallApplicabilityAdapter for ScalaCallApplicabilityAdapter {
         } else {
             call
         };
-        brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::map_scala_call_shape(
+        if call
+            .eligible_rules()
+            .contains(&ResolutionEngineRuleKind::ScalaInfixArgumentAdaptation)
+            && let Some(list) = brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::scala_explicit_parameter_list(call, signature, 0)
+        {
+            let parameters: Vec<_> = signature
+                .parameters()
+                .iter()
+                .zip(signature.parameter_applicability())
+                .filter(|(_, metadata)| metadata.list_ordinal() == list)
+                .collect();
+            let required = parameters
+                .iter()
+                .filter(|(parameter, metadata)| {
+                    !parameter.repeated() && metadata.semantics_known() && !metadata.has_default()
+                })
+                .count();
+            let repeated = parameters.iter().any(|(parameter, _)| parameter.repeated());
+            let accepts = |arity| arity >= required && (repeated || arity <= parameters.len());
+            let actual = call
+                .arguments()
+                .iter()
+                .filter(|argument| argument.list_ordinal() == 0)
+                .count();
+            if actual != 1 && accepts(1) {
+                return MappingAssessment::Unknown;
+            }
+        }
+        brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::map_scala_call_shape(
             call,
             signature,
             true,

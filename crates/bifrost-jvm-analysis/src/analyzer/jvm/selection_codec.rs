@@ -23,18 +23,20 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
-use brokk_bifrost_semantic::analyzer::semantic_model::dependency::{
+use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::{
     DependencyArtifactRole, DependencyProvenance, ResolvedDependency, ResolvedDependencyArtifact,
     ResolvedDependencyArtifactInput,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::model::{
+use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
     RustArtifactApproximation, RustArtifactMismatchKind,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind;
-use brokk_bifrost_semantic::analyzer::semantic_model::runtime::SemanticModelActivationEvidence;
-use brokk_bifrost_semantic::analyzer::semantic_model::{ArtifactSourceIdentity, CatalogCoordinate};
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::SemanticModelActivationEvidence;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::{
+    ArtifactSourceIdentity, CatalogCoordinate,
+};
 
-/// Codec version 7 of the dependencies answer. Version 1 hashed `Debug` output;
+/// Codec version 8 of the dependencies answer. Version 1 hashed `Debug` output;
 /// version 2 hashed only the last selection failure, version 3 hashes every
 /// failure in the order selection met them, and version 4 hashes typed
 /// unresolved-coordinate failures. Version 5 binds preparation failures to
@@ -43,13 +45,15 @@ use brokk_bifrost_semantic::analyzer::semantic_model::{ArtifactSourceIdentity, C
 /// cap is a `not-indexed` dependency gap. That gap no longer arises: the
 /// selection reads every discovered dependency (#13851). Version 7 hashes the
 /// discovery limit and the artifact read's diagnostic code (#11759).
+/// Version 8 hashes the Coursier and Ivy cache roots and their environment inputs (#17167).
+/// Version 9 includes authored activation blocks (#18373).
 pub(crate) const DEPENDENCIES_ANSWER_DOMAIN: &[u8] =
-    b"bifrost-external-selection-answer:dependencies:v7";
-/// Codec version 3 of the JDK answer. Version 1 hashed `Debug` output of the
+    b"bifrost-external-selection-answer:dependencies:v10";
+/// Codec version 5 of the JDK answer. Version 1 hashed `Debug` output of the
 /// artifact kind and left most of each dependency out. Version 2 added each
 /// selected dependency's content pins, and version 3 (#13266) also hashes the
-/// consulted `PATH` and the `java` found on it.
-pub(crate) const JDK_ANSWER_DOMAIN: &[u8] = b"bifrost-external-selection-answer:jdk:v3";
+/// consulted `PATH` and the `java` found on it. Version 5 includes authored activation blocks (#18373).
+pub(crate) const JDK_ANSWER_DOMAIN: &[u8] = b"bifrost-external-selection-answer:jdk:v6";
 
 pub(crate) fn flag(hash: &mut CanonicalHasher, name: &str, value: bool) {
     hash.field(name, &[u8::from(value)]);
@@ -148,6 +152,7 @@ fn coordinate(hash: &mut CanonicalHasher, name: &str, value: &Option<CatalogCoor
 
 fn evidence(hash: &mut CanonicalHasher, value: &SemanticModelActivationEvidence) {
     let SemanticModelActivationEvidence {
+        authored_block,
         language,
         ecosystem,
         package,
@@ -158,6 +163,12 @@ fn evidence(hash: &mut CanonicalHasher, value: &SemanticModelActivationEvidence)
         verified_raw_artifacts,
         production_input_digest,
     } = value;
+    flag(hash, "authored_block", authored_block.is_some());
+    if let Some(brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock::AmbiguousLockedVersions { versions }) = authored_block {
+        hash.field("authored_block_kind", &[0]);
+        hash.field("authored_block_count", &(versions.len() as u64).to_be_bytes());
+        for version in versions { text(hash, "locked_version", &version.to_string()); }
+    }
     text(hash, "language", language);
     text(hash, "ecosystem", ecosystem);
     coordinate(hash, "package", package);
@@ -175,7 +186,7 @@ fn evidence(hash: &mut CanonicalHasher, value: &SemanticModelActivationEvidence)
         text(
             hash,
             "raw_kind",
-            brokk_bifrost_semantic::analyzer::semantic_model::dependency::artifact_kind_name(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::artifact_kind_name(
                 input.kind,
             ),
         );
@@ -332,6 +343,7 @@ mod tests {
         ResolvedDependency {
             id: "dep".into(),
             evidence: SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: coordinate("package", 1),
@@ -340,7 +352,7 @@ mod tests {
                 target: Some("target".into()),
                 configuration: Some("configuration".into()),
                 production_input_digest: None,
-verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
+verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
             },
             provenance: vec![
                 DependencyProvenance {

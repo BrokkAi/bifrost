@@ -1688,7 +1688,7 @@ pub(crate) fn capture_ancestor_configuration_paths(
     project: &dyn Project,
     files: &BTreeSet<ProjectFile>,
     inputs: &mut BTreeSet<ProjectFile>,
-) {
+) -> std::io::Result<()> {
     for file in files
         .iter()
         .filter(|file| is_csharp_project_file(file.rel_path()))
@@ -1704,10 +1704,15 @@ pub(crate) fn capture_ancestor_configuration_paths(
                 "Directory.Build.targets",
                 "Directory.Packages.props",
             ] {
-                inputs.insert(ProjectFile::new(project.root(), directory.join(name)));
+                // Preserve present and proven-absent inputs from one decision.
+                // Existing unowned ancestors fail instead of becoming absence.
+                let path = directory.join(name);
+                let file = brokk_bifrost_analysis::analyzer::store::workspace_inputs::lookup_optional_metadata_rel(project, &path)?;
+                inputs.insert(file.unwrap_or_else(|| ProjectFile::new(project.root(), path)));
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn restore_paths_from_retained_inputs(

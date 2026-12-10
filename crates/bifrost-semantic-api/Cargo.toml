@@ -1,0 +1,35 @@
+[package]
+name = "brokk-bifrost-semantic-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = true
+exclude = ["tests/**"]
+rust-version.workspace = true
+description = "Shared semantic vocabulary and contracts for brokk-bifrost"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+randomized-hash = ["brokk-bifrost-core/randomized-hash"]
+test-support = ["brokk-bifrost-core/test-support"]
+
+[dependencies]
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
+git2 = { version = "0.20.2", default-features = false }
+schemars = "1.2.1"
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde_json = "1.0.145"
+semver = "1.0.28"
+sha2 = "0.11"
+workspace-hack.workspace = true
+
+[dev-dependencies]
+brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }

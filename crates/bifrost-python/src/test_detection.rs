@@ -2,22 +2,14 @@ use crate::declarations::py_node_text;
 use crate::syntax::{decorator_callee, python_static_attribute_path};
 use brokk_bifrost_core::analyzer::ProjectFile;
 use brokk_bifrost_core::analyzer::model::{TestAssertionSmell, TestAssertionWeights};
-use brokk_bifrost_core::analyzer::test_assertions::{
-    CommonTestAssertionKind, TestAssertionSignal, append_test_assertion_findings,
-    classify_common_test_assertion, compact_assertion_excerpt,
-};
-use brokk_bifrost_core::analyzer::tree_walk::{
-    WalkControl, walk_named_tree_preorder, walk_tree_preorder,
+use brokk_bifrost_core::analyzer::test_assertions::CommonTestAssertionKind;
+use brokk_bifrost_core::analyzer::test_detection::{
+    AssertionShape, TestCase, TestCaseMatch, TestSyntax, detect_test_assertion_smells,
+    tree_contains_tests,
 };
 use tree_sitter::Node;
 
-const TEST_ASSERTION_EXCERPT_MAX_LEN: usize = 180;
-
-struct PythonTestCase<'tree> {
-    name: String,
-    definition: Node<'tree>,
-    body: Node<'tree>,
-}
+struct PythonTestSyntax;
 
 pub fn detect_python_test_assertion_smells(
     file: &ProjectFile,
@@ -27,23 +19,25 @@ pub fn detect_python_test_assertion_smells(
     let Some(tree) = crate::declarations::parse_python_tree(source) else {
         return Vec::new();
     };
-    let mut test_cases = Vec::new();
-    collect_python_test_cases(tree.root_node(), source, &mut test_cases);
-    let mut findings = Vec::new();
-    for test_case in test_cases {
-        analyze_python_test_case(file, &test_case, source, weights, &mut findings);
-    }
-    findings
+    detect_test_assertion_smells(
+        file,
+        tree.root_node(),
+        source,
+        weights,
+        &PythonTestSyntax,
+        usize::MAX,
+    )
+    .findings
 }
 
-fn collect_python_test_cases<'tree>(
-    node: Node<'tree>,
-    source: &str,
-    out: &mut Vec<PythonTestCase<'tree>>,
-) {
-    walk_named_tree_preorder(node, true, |current| {
+pub fn python_tree_contains_tests(root: Node<'_>, source: &str) -> bool {
+    tree_contains_tests(root, source, &PythonTestSyntax)
+}
+
+impl TestSyntax for PythonTestSyntax {
+    fn test_case<'tree>(&self, current: Node<'tree>, source: &'tree str) -> TestCaseMatch<'tree> {
         if current.kind() != "function_definition" {
-            return WalkControl::Continue;
+            return TestCaseMatch::NotTest;
         }
         let mut marked = false;
         if let Some(parent) = current
@@ -61,7 +55,7 @@ fn collect_python_test_cases<'tree>(
                 };
                 let names: Vec<_> = path.iter().map(|n| py_node_text(*n, source)).collect();
                 if names == ["pytest", "fixture"] {
-                    return WalkControl::SkipChildren;
+                    return TestCaseMatch::Excluded;
                 }
                 marked |= names.len() >= 3 && names[..2] == ["pytest", "mark"];
             }
@@ -72,63 +66,32 @@ fn collect_python_test_cases<'tree>(
         ) {
             let name = py_node_text(name, source);
             if name.starts_with("test_") || marked {
-                out.push(PythonTestCase {
+                return TestCaseMatch::Test(TestCase {
                     name: name.to_string(),
-                    definition: current,
+                    node: current,
                     body,
                 });
             }
         }
-        WalkControl::Continue
-    });
-}
-
-pub fn python_tree_contains_tests(root: Node<'_>, source: &str) -> bool {
-    let mut test_cases = Vec::new();
-    collect_python_test_cases(root, source, &mut test_cases);
-    !test_cases.is_empty()
-}
-
-fn analyze_python_test_case(
-    file: &ProjectFile,
-    test_case: &PythonTestCase<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-    out: &mut Vec<TestAssertionSmell>,
-) {
-    let assertions = collect_python_assertions(test_case.body, source, weights);
-    append_test_assertion_findings(
-        file,
-        format!("{}::{}", file, test_case.name),
-        compact_assertion_excerpt(
-            py_node_text(test_case.body, source),
-            TEST_ASSERTION_EXCERPT_MAX_LEN,
-        ),
-        test_case.definition.start_byte(),
-        &assertions,
-        weights,
-        out,
-    );
-}
-
-fn collect_python_assertions(
-    body: Node<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> Vec<TestAssertionSignal> {
-    let mut assertions = Vec::new();
-    walk_named_tree_preorder(body, true, |node| {
-        if matches!(
+        TestCaseMatch::NotTest
+    }
+    // String literals are not foreign: interpolated expressions run as part
+    // of the test, and plain string contents hold no call nodes.
+    fn is_foreign_scope(&self, node: Node<'_>, _: &str) -> bool {
+        matches!(
             node.kind(),
-            "function_definition" | "class_definition" | "lambda" | "string" | "comment"
-        ) {
-            return WalkControl::SkipChildren;
-        }
+            "function_definition" | "class_definition" | "lambda"
+        )
+    }
+    fn assertion<'tree>(
+        &self,
+        node: Node<'tree>,
+        source: &str,
+        _: &TestAssertionWeights,
+    ) -> Option<AssertionShape<'tree>> {
         let mut operands = None;
         let kind = if node.kind() == "assert_statement" {
-            let Some(expr) = node.named_child(0).map(unparenthesized) else {
-                return WalkControl::Continue;
-            };
+            let expr = node.named_child(0).map(unparenthesized)?;
             match expr.kind() {
                 "true" | "false" => Some(CommonTestAssertionKind::ConstantTruth),
                 "comparison_operator" if expr.named_child_count() == 2 => {
@@ -170,9 +133,7 @@ fn collect_python_assertions(
             {
                 Some(CommonTestAssertionKind::Meaningful)
             } else {
-                let Some(path) = python_static_attribute_path(function) else {
-                    return WalkControl::Continue;
-                };
+                let path = python_static_attribute_path(function)?;
                 let names: Vec<_> = path.iter().map(|n| py_node_text(*n, source)).collect();
                 let arguments = node
                     .child_by_field_name("arguments")
@@ -212,54 +173,35 @@ fn collect_python_assertions(
         } else {
             None
         };
-        let Some(mut kind) = kind else {
-            return WalkControl::Continue;
-        };
-        let mut oversized = None;
-        if let Some((left, right)) = operands {
-            if normalize_python_expr(left, source) == normalize_python_expr(right, source) {
-                kind = if is_python_literal(unparenthesized(left)) {
-                    CommonTestAssertionKind::ConstantEquality
-                } else {
-                    CommonTestAssertionKind::SelfComparison
-                };
-            } else {
-                oversized = oversized_python_literal(left, right, source, weights);
+        let kind = kind?;
+        Some(if let Some((left, right)) = operands {
+            AssertionShape::Comparison {
+                left,
+                right,
+                otherwise: kind,
+            }
+        } else {
+            AssertionShape::Common(kind)
+        })
+    }
+    fn is_constant_literal(&self, node: Node<'_>, _: &str) -> bool {
+        is_python_literal(node)
+    }
+    fn static_string_len(&self, node: Node<'_>, _: &str) -> Option<usize> {
+        if node.kind() != "string" {
+            return None;
+        }
+        let mut length = 0;
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "interpolation" => return None,
+                "string_content" => length += child.end_byte() - child.start_byte(),
+                _ => {}
             }
         }
-        let classification = classify_common_test_assertion(kind, weights);
-        let (kind, score, shallow, meaningful, reasons) = if let Some(literal) = oversized {
-            (
-                "overspecified-literal",
-                weights.overspecified_literal_weight,
-                false,
-                false,
-                vec![format!("overspecified-literal:{literal}")],
-            )
-        } else {
-            (
-                classification.kind,
-                classification.score,
-                classification.shallow,
-                classification.score == 0,
-                vec![classification.kind.to_string()],
-            )
-        };
-        assertions.push(TestAssertionSignal {
-            kind: kind.to_string(),
-            score,
-            shallow,
-            meaningful,
-            reasons,
-            excerpt: compact_assertion_excerpt(
-                py_node_text(node, source),
-                TEST_ASSERTION_EXCERPT_MAX_LEN,
-            ),
-            start_byte: node.start_byte(),
-        });
-        WalkControl::SkipChildren
-    });
-    assertions
+        Some(length)
+    }
 }
 
 fn unparenthesized(mut node: Node<'_>) -> Node<'_> {
@@ -271,29 +213,6 @@ fn unparenthesized(mut node: Node<'_>) -> Node<'_> {
             .expect("parenthesized expression has an operand");
     }
     node
-}
-
-// Compare grammar-selected tokens. Whitespace in string contents remains data;
-// comments and grouping parentheses do not change expression identity.
-fn normalize_python_expr<'source>(
-    node: Node<'_>,
-    source: &'source str,
-) -> Vec<(u16, &'source str)> {
-    let mut tokens = Vec::new();
-    walk_tree_preorder(node, true, |current| {
-        if current.is_extra() {
-            return WalkControl::SkipChildren;
-        }
-        if current.child_count() == 0
-            && !current
-                .parent()
-                .is_some_and(|p| p.kind() == "parenthesized_expression" && !current.is_named())
-        {
-            tokens.push((current.kind_id(), py_node_text(current, source)));
-        }
-        WalkControl::Continue
-    });
-    tokens
 }
 
 fn is_python_literal(node: Node<'_>) -> bool {
@@ -316,33 +235,6 @@ fn is_python_literal(node: Node<'_>) -> bool {
         }
         _ => false,
     }
-}
-
-fn oversized_python_literal<'source>(
-    left: Node<'_>,
-    right: Node<'_>,
-    source: &'source str,
-    weights: &TestAssertionWeights,
-) -> Option<&'source str> {
-    [left, right]
-        .into_iter()
-        .map(unparenthesized)
-        .find_map(|node| {
-            if node.kind() != "string" {
-                return None;
-            }
-            let mut length = 0;
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                match child.kind() {
-                    "interpolation" => return None,
-                    "string_content" => length += child.end_byte() - child.start_byte(),
-                    _ => {}
-                }
-            }
-            (length >= weights.large_literal_length_threshold.max(0) as usize)
-                .then(|| py_node_text(node, source))
-        })
 }
 
 #[cfg(test)]

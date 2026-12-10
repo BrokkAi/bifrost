@@ -9,7 +9,7 @@
 -- origin, ?4 local semantic base, ?5 accounted reference sites (JSON),
 -- ?6 target owner is a type scope, ?7 callable-reference site kind,
 -- ?8 closed qualified reference sites (JSON), ?9 generated-item gap origin,
--- ?10 call-applicability gap origin. The initial locator projection also binds
+-- ?10 call-applicability gap origin. ?14 non-macro Active+placed reason keys. The initial locator projection also binds
 -- ?11 argument-coercion rule, ?12 primary provenance, ?13 member-reference kind.
 WITH raw_gaps(host,reason_key,origin,blob_id,source_site) AS (
   -- The reason and gap joins are CROSS JOIN so the candidate sites drive the
@@ -146,6 +146,9 @@ effective_gaps AS (
     SELECT 1 FROM json_each(?8) AS resolved
     WHERE resolved.value->>0=g.host AND resolved.value->>1=g.source_site
   ))
+    -- #15855: this separate proof is supplied only for a non-Macro target.
+    -- It is not a request-wide closed reason and cannot affect macro reads.
+    AND g.reason_key NOT IN (SELECT value FROM json_each(?14))
     AND NOT EXISTS (
     SELECT 1 FROM temp.selected_resolution_stage_closed_reasons AS closed
     WHERE closed.semantic_key=g.reason_key

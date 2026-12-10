@@ -1,8 +1,6 @@
 use crate::finding::{BoundedWitness, WitnessStep, WitnessStepKind, WitnessStepProvenance};
 use crate::finding_identity::WitnessId;
 use brokk_bifrost_analysis::CancellationToken;
-use brokk_bifrost_analysis::analyzer::ProjectFile;
-use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
 use brokk_bifrost_analysis::analyzer::languages::SelectedTupleBinding;
 use brokk_bifrost_analysis::analyzer::semantic::SemanticLocator;
 use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::{
@@ -12,8 +10,11 @@ use brokk_bifrost_analysis::analyzer::semantic::{
     ProcedureId, SemanticArtifact, SemanticBudget, SemanticOutcome, SemanticRequest,
     WorkspaceRelativePath,
 };
-use brokk_bifrost_flow::dataflow::{SummaryWitness, SummaryWitnessStepKind};
-use brokk_bifrost_flow::taint::output_product::OutputWitnessRow;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
+use brokk_bifrost_analysis::analyzer::{ProjectFile, WorkspaceAnalyzer};
+use brokk_bifrost_flow_api::dataflow::witness::{SummaryWitness, SummaryWitnessStepKind};
+use brokk_bifrost_flow_lib::taint::output_product::OutputWitnessRow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -607,6 +608,7 @@ pub(crate) mod tests {
             AnalyzerConfig::default(),
         )
         .expect("workspace");
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         (project, workspace)
     }
 
@@ -657,15 +659,13 @@ pub(crate) mod tests {
         sites
     }
 
-    pub(crate) fn activate_poem_pack(
-        workspace: &WorkspaceAnalyzer,
-    ) -> std::sync::Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>
-    {
+    pub(crate) fn activate_poem_pack(workspace: &WorkspaceAnalyzer) -> SemanticModelInput {
         use brokk_bifrost_analysis::analyzer::semantic_model::{
             CatalogOptions, CompilerOptions, SemanticModelActivationEvidence,
             SemanticModelActivationRequest, SemanticModelRuntimeLimits,
             SemanticModelRuntimeOutcome, SemanticPackCatalog, SessionPackSource,
-            SessionPackSourceKind, SourceFormat, acquire_active_semantic_models, compile_source,
+            SessionPackSourceKind, SourceFormat, acquire_active_semantic_models_with_read,
+            compile_source,
         };
         let pack = compile_source(
             SourceFormat::Json,
@@ -684,7 +684,7 @@ pub(crate) mod tests {
                 },
             )
             .expect("register Poem test pack");
-        let activation = acquire_active_semantic_models(
+        let (activation, activation_read) = acquire_active_semantic_models_with_read(
             workspace.analyzer(),
             &catalog,
             None,
@@ -694,6 +694,7 @@ pub(crate) mod tests {
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: env!("CARGO_PKG_VERSION").parse().expect("version"),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "rust".to_owned(),
                     ecosystem: "cargo".to_owned(),
                     package: None,
@@ -709,8 +710,9 @@ pub(crate) mod tests {
             },
             &CancellationToken::default(),
         );
+        let activation_read = SemanticModelInput::Activation(activation_read);
         match activation {
-            SemanticModelRuntimeOutcome::Ready { snapshot, .. } => snapshot,
+            SemanticModelRuntimeOutcome::Ready { .. } => activation_read,
             other => panic!("Poem test pack activates: {other:#?}"),
         }
     }
@@ -736,9 +738,9 @@ pub(crate) mod tests {
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", &source)]);
         let snapshot = activate_poem_pack(&workspace);
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                snapshot,
             );
         let mut sites = all_binders(&workspace, "src/lib.rs");
         sites.sort_by_key(|site| site.anchor().span().start_byte());
@@ -864,9 +866,9 @@ pub(crate) mod tests {
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", source)]);
         let snapshot = activate_poem_pack(&workspace);
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                snapshot,
             );
         let site = first_binder(&workspace, "src/lib.rs");
         let no_reads = reads_digest(&workspace, || ());
@@ -910,9 +912,9 @@ pub(crate) mod tests {
             self::workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", source)]);
         let other_snapshot = activate_poem_pack(&other);
         let _other_scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 other.analyzer(),
-                Some(other_snapshot),
+                other_snapshot,
             );
         let other_file = ProjectFile::new(other.analyzer().project().root(), "src/lib.rs");
         let other_artifact = {
@@ -956,9 +958,9 @@ pub(crate) mod tests {
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", &source)]);
         let snapshot = activate_poem_pack(&workspace);
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                snapshot,
             );
         let sites = all_binders(&workspace, "src/lib.rs");
         assert_eq!(sites.len(), 4, "one binder per handler: {sites:?}");
@@ -1005,9 +1007,9 @@ pub(crate) mod tests {
         ]);
         let snapshot = activate_poem_pack(&workspace);
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                snapshot,
             );
         let held_by = |path: &str| {
             let file = ProjectFile::new(workspace.analyzer().project().root(), path);
@@ -1058,9 +1060,9 @@ pub(crate) mod tests {
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", source)]);
         let snapshot = activate_poem_pack(&workspace);
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                snapshot,
             );
         let binder = first_binder(&workspace, "src/lib.rs");
         let enclosing = first_procedure(&workspace, "src/lib.rs");
@@ -1070,6 +1072,7 @@ pub(crate) mod tests {
             summary_fingerprint: None,
             typed: OutputWitnessStepState::None,
             source: OutputLocatorRow::encode(&enclosing),
+            source_procedure: OutputLocatorRow::encode(&enclosing),
             source_point: 0,
             target: None,
             target_point: None,
@@ -1099,9 +1102,9 @@ pub(crate) mod tests {
             self::workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", source)]);
         let other_snapshot = activate_poem_pack(&other);
         let _other_scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 other.analyzer(),
-                Some(other_snapshot),
+                other_snapshot,
             );
         let live = CancellationToken::default();
         let other_file = ProjectFile::new(other.analyzer().project().root(), "src/lib.rs");
@@ -1260,9 +1263,9 @@ pub(crate) mod tests {
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", source)]);
         let snapshot = activate_poem_pack(&workspace);
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                snapshot,
             );
         let site = first_binder(&workspace, "src/lib.rs");
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
@@ -1349,9 +1352,9 @@ pub(crate) mod tests {
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", source)]);
         let snapshot = activate_poem_pack(&workspace);
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                snapshot,
             );
         let site = first_binder(&workspace, "src/lib.rs");
         let live = CancellationToken::default();

@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 use brokk_bifrost_analysis::analyzer::IAnalyzer;
 use brokk_bifrost_analysis::analyzer::languages::BuildModelProvider;
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
-use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RustCargoFileOwnerRow;
+use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::{
+    RustCargoFileOwnerRow, RustCargoFileOwners,
+};
 use brokk_bifrost_analysis::analyzer::topology::{
     FileOwnership, FileOwnershipState, TopologyAxis, TopologyCompleteness, TopologyEntity,
     TopologyEntityKind, TopologySupport, WorkspaceTopology,
@@ -53,8 +55,27 @@ impl BuildModelProvider for CargoBuildModel {
             .analyzer_store()
             .rust_cargo_file_owner_rows(snapshots.as_ref())
         {
-            Ok(rows) if rows.is_empty() => None,
-            Ok(rows) => Some(cargo_topology(rows)),
+            Ok(RustCargoFileOwners::Unpublished) => {
+                if rust.inner.workspace_language_files().is_empty()
+                    && rust.inner.analyzed_live_files().is_empty()
+                {
+                    None
+                } else {
+                    Some(WorkspaceTopology::incomplete(
+                        CARGO_TOPOLOGY_SUPPORT.clone(),
+                    ))
+                }
+            }
+            Ok(RustCargoFileOwners::Complete(rows)) if rows.is_empty() => None,
+            Ok(RustCargoFileOwners::Complete(rows)) => {
+                Some(cargo_topology(rows, TopologyCompleteness::Complete))
+            }
+            Ok(RustCargoFileOwners::Partial(rows)) if rows.is_empty() => Some(
+                WorkspaceTopology::incomplete(CARGO_TOPOLOGY_SUPPORT.clone()),
+            ),
+            Ok(RustCargoFileOwners::Partial(rows)) => {
+                Some(cargo_topology(rows, TopologyCompleteness::Incomplete))
+            }
             Err(error) => {
                 rust.inner.record_store_error(
                     error.context("reading live Rust summary members for Cargo topology"),
@@ -67,7 +88,10 @@ impl BuildModelProvider for CargoBuildModel {
     }
 }
 
-fn cargo_topology(rows: Vec<RustCargoFileOwnerRow>) -> WorkspaceTopology {
+fn cargo_topology(
+    rows: Vec<RustCargoFileOwnerRow>,
+    completeness: TopologyCompleteness,
+) -> WorkspaceTopology {
     // File -> directories of the manifests whose targets compile it.
     let mut claims: HashMap<PathBuf, Vec<PathBuf>> = HashMap::default();
     for row in rows {
@@ -121,6 +145,6 @@ fn cargo_topology(rows: Vec<RustCargoFileOwnerRow>) -> WorkspaceTopology {
         Vec::new(),
         ownership,
         CARGO_TOPOLOGY_SUPPORT.clone(),
-        TopologyCompleteness::Complete,
+        completeness,
     )
 }

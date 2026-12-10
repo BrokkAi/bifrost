@@ -2,14 +2,12 @@
 , macro_prelude_candidates AS (
  SELECT dependency.dependency_unit_key
  FROM selected_rust_unit_summaries AS requester
- CROSS JOIN temp.rust_unit_summary_placements AS placement
+ CROSS JOIN temp.selected_rust_summary_placements AS placement
   ON placement.summary_id=requester.summary_id AND placement.module_path='crate'
- CROSS JOIN temp.selected_unit_member_blobs AS member
-  ON member.summary_id=placement.summary_id AND member.member_ordinal=placement.member_ordinal
  CROSS JOIN source_rust_module_scopes AS scope
-  ON scope.blob_id=member.blob_id AND scope.ordinal=placement.scope_ordinal
+  ON scope.blob_id=placement.blob_id AND scope.ordinal=placement.scope_ordinal
  CROSS JOIN source_rust_import_targets AS imported
-  ON imported.blob_id=member.blob_id AND imported.native_scope=scope.resolution_scope
+  ON imported.blob_id=placement.blob_id AND imported.native_scope=scope.resolution_scope
  AND imported.is_extern_crate=1 AND imported.is_macro_use=1
  AND imported.local_start IS NULL AND COALESCE(imported.owner_module,'')=''
  CROSS JOIN main.rust_resolution_unit_summary_contexts AS context

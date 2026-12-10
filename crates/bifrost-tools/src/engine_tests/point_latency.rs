@@ -27,9 +27,9 @@ mod surface_tests {
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::begin_production_selected_sql_trace;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::begin_production_selected_sql_trace;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::finish_production_selected_sql_trace;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::finish_production_selected_sql_trace;
 
     use brokk_bifrost_core::analyzer::project::FilesystemProject;
 
@@ -665,8 +665,13 @@ mod surface_tests {
         let warm =
             get_definitions_by_location_with_cancellation(analyzer.analyzer(), query(), None);
         assert_eq!(warm.results.len(), 1, "one reference query, one result");
-        let store = analyzer.store().expect("the inline workspace has a store");
-        begin_production_selected_sql_trace(store);
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer
+                .store()
+                .expect("the inline workspace has a store")
+                .as_ref(),
+        );
+        let _trace_scope = begin_production_selected_sql_trace(store);
         let measured =
             get_definitions_by_location_with_cancellation(analyzer.analyzer(), query(), None);
         let cost = finish_production_selected_sql_trace(store);

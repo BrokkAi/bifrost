@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::engine_tests::SavedEditAnalyzer;
     use brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeIncompleteReason;
 
     use brokk_bifrost_analysis::CodeUnitIndex;
@@ -53,15 +54,13 @@ mod tests {
 
     use brokk_bifrost_rust_analysis::analyzer::rust::selected_shadow::RustUsageShadowResult;
 
-    use brokk_bifrost_rust_analysis::analyzer::rust::selected_shadow::RustWorkspaceBindingWorldResult;
-
     use brokk_bifrost_rust_analysis::analyzer::rust::selected_shadow::RustWorkspaceGraphShadowResult;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustBindingSite;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustBindingSite;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustBindingWorld;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustBindingWorld;
 
     use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
 
@@ -87,13 +86,9 @@ mod tests {
 
     use brokk_bifrost_rust_analysis::analyzer::rust::selected_shadow::selected_rust_definition_shadow_result;
 
-    use brokk_bifrost_rust_analysis::analyzer::rust::selected_shadow::selected_rust_definition_shadow_result_with_after_open;
-
     use brokk_bifrost_rust_analysis::analyzer::rust::selected_shadow::selected_rust_rename_shadow_result;
 
     use brokk_bifrost_rust_analysis::analyzer::rust::selected_shadow::selected_rust_usage_shadow_result;
-
-    use brokk_bifrost_rust_analysis::analyzer::rust::selected_shadow::selected_rust_workspace_binding_world;
 
     use brokk_bifrost_rust_analysis::analyzer::rust::selected_shadow::selected_rust_workspace_graph_shadow_result;
 
@@ -108,6 +103,22 @@ mod tests {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_test_macros::hardwon;
 
+    /// Write each edited absolute path's bytes into the fixture and return a
+    /// fresh certified project over the saved workspace. Request analyzers
+    /// cloned from this project observe the saved edits exactly as the product
+    /// does after an editor saves a buffer.
+    fn saved_project_with_edits(
+        root: &std::path::Path,
+        edits: &[(&std::path::Path, &str)],
+    ) -> Arc<dyn Project> {
+        for (path, content) in edits {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("fixture parent directory");
+            }
+            std::fs::write(path, content).expect("write edited fixture file");
+        }
+        crate::inline_project::certified_project_at(root)
+    }
     fn rust_shadow_site(source: &str, spelling: &str) -> ResolvedReferenceSite {
         let start_byte = source.rfind(spelling).expect("Rust shadow call");
         brokk_bifrost_analysis::test_support::resolved_reference_site(
@@ -211,7 +222,8 @@ mod tests {
         .file("src/child.rs", source)
         .build();
         let store = Arc::new(
-            brokk_bifrost_analysis::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_ephemeral()
+                .unwrap(),
         );
         let project = fixture.project_dyn();
         let context =
@@ -433,6 +445,181 @@ mod tests {
                 && unit.identifier() == "target"
                 && unit.owner_identifier() == Some("Api")
         }));
+    }
+
+    #[test]
+    #[hardwon(
+        "#18674: rename_symbol refused Rust raw identifiers because declaration text was compared literally with canonical name"
+    )]
+    fn production_rename_raw_identifier_spellings() {
+        let source = "pub fn r#foo() {}\npub fn caller() { r#foo(); foo(); }\n";
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"raw_rename\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        for offset in [
+            source.find("r#foo").unwrap(),
+            source.find("r#foo").unwrap() + 1,
+            source.find("foo").unwrap(),
+            source.rfind("foo").unwrap(),
+        ] {
+            let result = crate::symbol_rename::rename_symbol(
+                &analyzer,
+                fixture.project(),
+                fixture.file("src/lib.rs"),
+                RenameSelection::ByteOffset(offset),
+                "renamed",
+            )
+            .expect("raw and bare spellings should rename together");
+            let mut output = source.to_owned();
+            let edits = &result.files[0].edits;
+            assert_eq!(edits.len(), 3, "{result:#?}");
+            for edit in edits.iter().rev() {
+                output.replace_range(edit.start_byte..edit.end_byte, &edit.new_text);
+            }
+            assert_eq!(
+                output,
+                "pub fn renamed() {}\npub fn caller() { renamed(); renamed(); }\n"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#18674: raw Rust field and method names failed rename declaration selection")]
+    fn production_rename_raw_member_and_shorthand() {
+        let source = concat!(
+            "pub struct S { pub r#type: i32 }\n",
+            "impl S { pub fn r#match(&self) -> i32 { self.r#type } }\n",
+            "pub fn make() -> S { S { r#type: 1 } }\n",
+            "pub fn call(s: &S) -> i32 { s.r#match() }\n",
+        );
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"raw_member\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        for (old, new, count) in [("type", "field", 3), ("match", "method", 2)] {
+            let result = crate::symbol_rename::rename_symbol(
+                &analyzer,
+                fixture.project(),
+                fixture.file("src/lib.rs"),
+                RenameSelection::ByteOffset(source.find(old).unwrap()),
+                new,
+            )
+            .expect("raw member should rename");
+            let edits = &result.files[0].edits;
+            assert_eq!(edits.len(), count, "{result:#?}");
+            for edit in edits {
+                assert_eq!(&source[edit.start_byte..edit.end_byte], format!("r#{old}"));
+            }
+        }
+        let source = "struct S { r#type: i32 }\nfn f(r#type: i32) -> S { S { r#type } }\n";
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"raw_short\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        let error = crate::symbol_rename::rename_symbol(
+            &analyzer,
+            fixture.project(),
+            fixture.file("src/lib.rs"),
+            RenameSelection::ByteOffset(source.find("type").unwrap()),
+            "field",
+        )
+        .expect_err("dual-binding shorthand must not change the local binding");
+        assert_eq!(error.kind, "incomplete_analysis");
+        let local = source.find("fn f(r#type").unwrap() + "fn f(r#".len();
+        match crate::symbol_rename::rename_symbol(
+            &analyzer,
+            fixture.project(),
+            fixture.file("src/lib.rs"),
+            RenameSelection::ByteOffset(local),
+            "local",
+        ) {
+            Err(_) => {}
+            Ok(result) => {
+                let mut output = source.to_owned();
+                for edit in result.files[0].edits.iter().rev() {
+                    output.replace_range(edit.start_byte..edit.end_byte, &edit.new_text);
+                }
+                assert_eq!(
+                    output,
+                    "struct S { r#type: i32 }\nfn f(local: i32) -> S { S { r#type: local } }\n"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18674: raw Rust import names were compared literally during rename")]
+    fn production_rename_raw_import_and_alias() {
+        let source = concat!(
+            "mod m { pub fn r#type() {} }\n",
+            "use m::r#type;\n",
+            "use m::r#type as t;\n",
+            "fn caller() { r#type(); t(); }\n",
+        );
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"raw_import\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        for offset in [source.find("type").unwrap(), source.rfind("type").unwrap()] {
+            let result = crate::symbol_rename::rename_symbol(
+                &analyzer,
+                fixture.project(),
+                fixture.file("src/lib.rs"),
+                RenameSelection::ByteOffset(offset),
+                "renamed",
+            )
+            .expect("raw import should rename while preserving its alias");
+            let mut output = source.to_owned();
+            for edit in result.files[0].edits.iter().rev() {
+                output.replace_range(edit.start_byte..edit.end_byte, &edit.new_text);
+            }
+            assert_eq!(
+                output,
+                "mod m { pub fn renamed() {} }\nuse m::renamed;\nuse m::renamed as t;\nfn caller() { renamed(); t(); }\n"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#18674: rename_symbol accepted Rust self, super, crate and Self as new identifiers")]
+    fn production_rename_rejects_reserved_rust_names() {
+        let source = "pub fn foo() {}\n";
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"raw_rename\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        for name in ["self", "super", "crate", "Self", "type", "r#type", "r#foo"] {
+            let error = crate::symbol_rename::rename_symbol(
+                &analyzer,
+                fixture.project(),
+                fixture.file("src/lib.rs"),
+                RenameSelection::ByteOffset(source.find("foo").unwrap()),
+                name,
+            )
+            .expect_err("reserved or raw replacement must be refused");
+            assert_eq!(error.kind, "invalid_name", "{name}: {error:#?}");
+        }
     }
 
     #[test]
@@ -695,66 +882,6 @@ mod tests {
             !error.contains(&fixture.root().to_string_lossy().to_string()),
             "the evidence must not expose the absolute project root: {error}"
         );
-    }
-
-    #[test]
-    fn production_rename_shadow_accepts_counterfactuals_based_on_prepared_overlay() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"rename_overlay\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", "pub fn target() {}\npub fn caller() {}\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let file = fixture.file("src/lib.rs");
-        assert!(
-            disk.all_declarations()
-                .any(|unit| unit.identifier() == "target")
-        );
-        let source = "pub fn target() {}\npub fn caller() { target(); }\n";
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(file.abs_path(), source.to_owned()));
-        let request: Arc<dyn Project> = Arc::new(overlay.snapshot());
-        let analyzer = disk.clone_with_project(Arc::clone(&request));
-        assert!(
-            analyzer
-                .declarations(&file)
-                .iter()
-                .any(|unit| unit.identifier() == "caller")
-        );
-        let result = crate::symbol_rename::rename_symbol(
-            &analyzer,
-            request.as_ref(),
-            file.clone(),
-            RenameSelection::ByteOffset(source.find("target").expect("target declaration")),
-            "renamed",
-        )
-        .expect("prepared overlay rename returns non-mutating edits");
-        assert_eq!(result.files.len(), 1);
-        assert_eq!(result.files[0].edits.len(), 2);
-        let native =
-            selected_rust_rename_shadow_result(&analyzer, request.as_ref(), &result, "renamed");
-        assert_eq!(
-            native,
-            RustRenameSafetyOutcome::Safe,
-            "hypothetical renamed bytes must validate against their live base, not themselves"
-        );
-
-        assert!(overlay.set(file.abs_path(), format!("{source}pub fn added() {{}}\n"),));
-        let changed: Arc<dyn Project> = Arc::new(overlay.snapshot());
-        let analyzer = disk.clone_with_project(Arc::clone(&changed));
-        let refused = crate::symbol_rename::rename_symbol(
-            &analyzer,
-            changed.as_ref(),
-            file,
-            RenameSelection::ByteOffset(source.find("target").expect("target declaration")),
-            "renamed",
-        )
-        .expect_err("the initial inverse query cannot certify a changed Rust binding surface");
-        assert_eq!(refused.kind, "incomplete_analysis");
     }
 
     #[test]
@@ -1210,83 +1337,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[hardwon(
-        "#12203: the rename binding world certified completeness under an overlay-added module edge"
-    )]
-    fn rename_binding_world_overlay_frontier() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='overlay_control'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file("src/lib.rs", "pub mod caller;\npub fn target() {}\n")
-            .file("src/caller.rs", "pub fn caller() { crate::target(); }\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        assert!(!disk.declarations(&fixture.file("src/lib.rs")).is_empty());
-        for (source, complete) in [
-            (
-                "pub fn caller() { crate::target(); let _body = 1; }\n",
-                true,
-            ),
-            (
-                "#[path = \"../not-yet-written.rs\"] mod added;\npub fn caller() { crate::target(); }\n",
-                false,
-            ),
-        ] {
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                fixture.project_dyn(),
-            ));
-            let caller = fixture.file("src/caller.rs");
-            assert!(overlay.set(caller.abs_path(), source.to_owned()));
-            let analyzer = disk.clone_with_project(Arc::new(overlay.snapshot()));
-            assert!(!analyzer.declarations(&caller).is_empty());
-            let target = analyzer
-                .declarations(&fixture.file("src/lib.rs"))
-                .into_iter()
-                .find(|unit| unit.identifier() == "target")
-                .expect("target");
-            let snapshots = analyzer.inner.selected_workspace_snapshots();
-            let SelectedResolutionOverlayInputsOutcome::Ready {
-                masks,
-                content_mounts,
-                ..
-            } = analyzer
-                .inner
-                .selected_rust_resolution_overlay_inputs(
-                    snapshots.as_ref(),
-                    &CancellationToken::default(),
-                )
-                .unwrap()
-            else {
-                panic!("overlay inputs must be available");
-            };
-            let result = selected_rust_binding_world(
-                &analyzer,
-                snapshots.as_ref(),
-                RustBindingTargetProof::Current(&target),
-                &masks,
-                content_mounts,
-                &CancellationToken::default(),
-            );
-            let RustBindingWorldOutcome::Ready(world) = result else {
-                panic!("binding world must be available: {result:?}");
-            };
-            assert_eq!(
-                world.completion() == &ResolutionCompletion::Complete,
-                complete,
-                "{world:?}"
-            );
-            if !complete {
-                assert!(
-                    format!("{:?}", world.completion()).contains("OverlayFrontierUnknown"),
-                    "{world:?}"
-                );
-            }
-        }
-    }
-
     fn named_overlay_candidates(
         editor: &RustAnalyzer,
         target: &CodeUnit,
@@ -1311,9 +1361,10 @@ mod tests {
             panic!("replacement must be admitted");
         };
         let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = editor
-            .inner
-            .analyzer_store()
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                editor.inner.analyzer_store().as_ref(),
+            )
             .open_selected_resolution_operation(
                 SelectedResolutionOperationInput::new(
                     editor.inner.project(),
@@ -1349,201 +1400,6 @@ mod tests {
     }
 
     #[test]
-    #[hardwon("#11173: rename spellings used to certify a newly added re-export")]
-    fn named_rust_overlay_does_not_certify_a_new_reexport() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='alias_overlay'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file("src/lib.rs", "pub mod a;\nmod caller;\n")
-            .file("src/a.rs", "pub struct Foo;\n")
-            .file("src/caller.rs", "pub fn caller(_: crate::Alias) {}\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let target = disk
-            .declarations(&fixture.file("src/a.rs"))
-            .into_iter()
-            .find(|unit| unit.identifier() == "Foo")
-            .expect("placed Foo");
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "pub mod a;\nmod caller;\npub use crate::a::Foo as Alias;\n".into()
-        ));
-        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        let (_, completion) = named_overlay_candidates(&editor, &target, ["Foo", "Renamed"]);
-        assert!(
-            matches!(completion, ResolutionCompletion::Incomplete(_)),
-            "{completion:?}"
-        );
-    }
-
-    #[test]
-    #[hardwon("#11173: symmetric spelling normalization accepted a swap")]
-    fn named_rust_overlay_does_not_certify_a_spelling_swap() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='swap_overlay'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file(
-                "src/lib.rs",
-                "pub mod a;\npub use crate::a::foo;\npub use crate::a::bar;\n",
-            )
-            .file("src/a.rs", "pub fn foo() {}\npub fn bar() {}\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let file = fixture.file("src/a.rs");
-        assert!(!disk.declarations(&file).is_empty());
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(file.abs_path(), "pub fn bar() {}\npub fn foo() {}\n".into()));
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "pub mod a;\npub use crate::a::bar;\npub use crate::a::foo;\n".into()
-        ));
-        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        let target = editor
-            .declarations(&file)
-            .into_iter()
-            .find(|unit| unit.identifier() == "bar")
-            .expect("placed bar");
-        let (_, completion) = named_overlay_candidates(&editor, &target, ["foo", "bar"]);
-        assert!(
-            matches!(completion, ResolutionCompletion::Incomplete(_)),
-            "{completion:?}"
-        );
-    }
-
-    #[test]
-    #[hardwon("#11173: folding an explicit alias hid a new qualifier for an unchanged caller")]
-    fn named_rust_overlay_does_not_certify_a_changed_module_alias() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='module_alias_overlay'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file(
-                "src/lib.rs",
-                "pub mod a;\nmod caller;\npub use crate::a as Foo;\n",
-            )
-            .file("src/a.rs", "pub struct Foo;\n")
-            .file(
-                "src/caller.rs",
-                "pub fn caller(_: crate::Renamed::Foo) {}\n",
-            )
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let target = disk
-            .declarations(&fixture.file("src/a.rs"))
-            .into_iter()
-            .find(|unit| unit.identifier() == "Foo")
-            .expect("placed Foo");
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "pub mod a;\nmod caller;\npub use crate::a as Renamed;\n".into()
-        ));
-        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        let (_, completion) = named_overlay_candidates(&editor, &target, ["Foo", "Renamed"]);
-        assert!(
-            matches!(completion, ResolutionCompletion::Incomplete(_)),
-            "{completion:?}"
-        );
-    }
-
-    #[test]
-    #[hardwon(
-        "#11173: a spelling-only overlay retargeted an existing re-export to a different declaration"
-    )]
-    fn named_rust_overlay_keeps_retargeted_reexport_coverage_open() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='retargeted_reexport'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file(
-                "src/lib.rs",
-                "pub mod source;\nmod caller;\npub use crate::source::Foo as Alias;\n",
-            )
-            .file("src/source.rs", "pub struct Foo;\npub struct Renamed;\n")
-            .file("src/caller.rs", "pub fn caller(_: crate::Alias) {}\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let renamed = disk
-            .declarations(&fixture.file("src/source.rs"))
-            .into_iter()
-            .find(|unit| unit.identifier() == "Renamed")
-            .expect("placed Renamed");
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "pub mod source;\nmod caller;\npub use crate::source::Renamed as Alias;\n".into(),
-        ));
-        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        let (candidates, completion) =
-            named_overlay_candidates(&editor, &renamed, ["Foo", "Renamed"]);
-        assert!(
-            matches!(completion, ResolutionCompletion::Incomplete(_)),
-            "{completion:?}, {candidates:?}"
-        );
-    }
-
-    #[test]
-    #[hardwon(
-        "#11173: a renamed declaration can shadow the glob destination of an unchanged alias"
-    )]
-    fn named_rust_overlay_keeps_glob_shadowed_alias_coverage_open() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='glob_shadowed_alias'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file(
-                "src/lib.rs",
-                "pub mod defaults;\npub mod api;\nmod caller;\n",
-            )
-            .file("src/defaults.rs", "pub fn new() {}\n")
-            .file(
-                "src/api.rs",
-                "pub use crate::defaults::*;\npub fn old() {}\n",
-            )
-            .file(
-                "src/caller.rs",
-                "use crate::api::new as alias;\npub fn f() { alias(); }\n",
-            )
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let file = fixture.file("src/api.rs");
-        assert!(
-            disk.declarations(&file)
-                .iter()
-                .any(|unit| unit.identifier() == "old")
-        );
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(
-            file.abs_path(),
-            "pub use crate::defaults::*;\npub fn new() {}\n".into(),
-        ));
-        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        let renamed = editor
-            .declarations(&file)
-            .into_iter()
-            .find(|unit| unit.identifier() == "new")
-            .expect("placed new");
-        let (candidates, completion) = named_overlay_candidates(&editor, &renamed, ["old", "new"]);
-        assert!(
-            matches!(completion, ResolutionCompletion::Incomplete(_)),
-            "{completion:?}, {candidates:?}"
-        );
-    }
-
-    #[test]
     #[hardwon("#11173: a rename can make a qualified call reach a new namespace")]
     fn named_rust_overlay_nominates_calls_hidden_by_a_type_glob() {
         let fixture = InlineTestProject::with_language(Language::Rust)
@@ -1569,13 +1425,14 @@ mod tests {
                 .iter()
                 .any(|unit| unit.identifier() == "foo")
         );
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(
-            file.abs_path(),
-            "pub use crate::types::*;\npub fn renamed() {}\n".into(),
+
+        let editor = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(
+                &file.abs_path(),
+                "pub use crate::types::*;\npub fn renamed() {}\n",
+            )],
         ));
-        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
         let renamed = editor
             .declarations(&file)
             .into_iter()
@@ -1586,174 +1443,6 @@ mod tests {
         assert_eq!(completion, ResolutionCompletion::Complete);
         assert!(
             candidates.iter().any(|path| path == "src/caller.rs"),
-            "{completion:?}, {candidates:?}"
-        );
-    }
-
-    #[test]
-    #[hardwon("#11173: an unrelated edited module alias changed an unchanged caller's glob")]
-    fn named_rust_overlay_keeps_unrelated_module_alias_retarget_open() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='unrelated_module_alias'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file(
-                "src/lib.rs",
-                concat!(
-                    "pub mod defs;\npub mod facade;\nmod caller;\n",
-                    "pub mod ns {\n",
-                    "    pub mod old { pub fn x() -> u8 { 1 } }\n",
-                    "    pub mod new { pub use crate::facade::x; }\n",
-                    "}\n",
-                ),
-            )
-            .file("src/defs.rs", "pub fn old() -> u8 { 2 }\n")
-            .file(
-                "src/facade.rs",
-                "pub use crate::defs::old as x;\npub use crate::ns::old as m;\n",
-            )
-            .file(
-                "src/caller.rs",
-                "use crate::facade::m::*;\npub fn call() -> u8 { x() }\n",
-            )
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let file = fixture.file("src/defs.rs");
-        assert!(
-            disk.declarations(&file)
-                .iter()
-                .any(|unit| unit.identifier() == "old")
-        );
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(file.abs_path(), "pub fn new() -> u8 { 2 }\n".into()));
-        assert!(overlay.set(
-            fixture.file("src/facade.rs").abs_path(),
-            "pub use crate::defs::new as x;\npub use crate::ns::new as m;\n".into(),
-        ));
-        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        let renamed = editor
-            .declarations(&file)
-            .into_iter()
-            .find(|unit| unit.identifier() == "new")
-            .expect("placed new");
-        let (candidates, completion) = named_overlay_candidates(&editor, &renamed, ["old", "new"]);
-        assert!(
-            matches!(completion, ResolutionCompletion::Incomplete(_)),
-            "{completion:?}, {candidates:?}"
-        );
-    }
-
-    #[test]
-    #[hardwon("#11173: an edited import acquired a pre-existing module in another namespace")]
-    fn named_rust_overlay_keeps_namespace_acquiring_reexport_open() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='namespace_acquisition'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file(
-                "src/lib.rs",
-                concat!(
-                    "pub mod defs;\npub mod facade;\npub mod caller;\n",
-                    "pub use crate::defs::*;\n",
-                    "pub mod new { pub use crate::facade::x; }\n",
-                    "pub mod fallback { pub mod m { pub fn x() -> u8 { 1 } } }\n",
-                    "pub mod bridge { pub use crate::facade::m::*; }\n",
-                ),
-            )
-            .file("src/defs.rs", "pub fn old() -> u8 { 2 }\n")
-            .file(
-                "src/facade.rs",
-                "pub use crate::defs::old as x;\npub use crate::fallback::*;\npub use crate::old as m;\n",
-            )
-            .file(
-                "src/caller.rs",
-                "use crate::bridge::*;\npub fn call() -> u8 { x() }\n",
-            )
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let file = fixture.file("src/defs.rs");
-        assert!(
-            disk.declarations(&file)
-                .iter()
-                .any(|unit| unit.identifier() == "old")
-        );
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(file.abs_path(), "pub fn new() -> u8 { 2 }\n".into()));
-        assert!(overlay.set(
-            fixture.file("src/facade.rs").abs_path(),
-            "pub use crate::defs::new as x;\npub use crate::fallback::*;\npub use crate::new as m;\n".into(),
-        ));
-        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        let renamed = editor
-            .declarations(&file)
-            .into_iter()
-            .find(|unit| unit.identifier() == "new")
-            .expect("placed new");
-        let (candidates, completion) = named_overlay_candidates(&editor, &renamed, ["old", "new"]);
-        assert!(
-            matches!(completion, ResolutionCompletion::Incomplete(_)),
-            "{completion:?}, {candidates:?}"
-        );
-    }
-
-    #[test]
-    #[hardwon("#11173: a value exposure cannot certify a same-spelled type import")]
-    fn named_rust_overlay_keeps_cross_namespace_import_retarget_open() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='cross_namespace_retarget'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file(
-                "src/lib.rs",
-                concat!(
-                    "pub mod defs;\npub mod facade;\npub mod caller;\n",
-                    "pub mod fallback { pub mod m { pub use crate::facade::x; } }\n",
-                    "pub mod bridge { pub use crate::facade::m::*; }\n",
-                ),
-            )
-            .file("src/defs.rs", "pub fn old() -> u8 { 2 }\npub enum old { x() }\n")
-            .file(
-                "src/facade.rs",
-                "pub use crate::defs::old as x;\npub use crate::fallback::*;\npub use crate::defs::old as m;\n",
-            )
-            .file(
-                "src/caller.rs",
-                "use crate::bridge::*;\npub fn call() { let _ = x(); }\n",
-            )
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let file = fixture.file("src/defs.rs");
-        assert_eq!(
-            disk.declarations(&file)
-                .iter()
-                .filter(|unit| unit.identifier() == "old")
-                .count(),
-            2
-        );
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(
-            file.abs_path(),
-            "pub fn new() -> u8 { 2 }\npub enum old { x() }\n".into()
-        ));
-        assert!(overlay.set(
-            fixture.file("src/facade.rs").abs_path(),
-            "pub use crate::defs::new as x;\npub use crate::fallback::*;\npub use crate::defs::new as m;\n".into(),
-        ));
-        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        let renamed = editor
-            .declarations(&file)
-            .into_iter()
-            .find(|unit| unit.identifier() == "new")
-            .expect("placed new");
-        let (candidates, completion) = named_overlay_candidates(&editor, &renamed, ["old", "new"]);
-        assert!(
-            matches!(completion, ResolutionCompletion::Incomplete(_)),
             "{completion:?}, {candidates:?}"
         );
     }
@@ -1779,10 +1468,9 @@ mod tests {
                 project.as_ref(),
             )
             .unwrap();
-        // A prior non-Rust summary allocates from the shared summary table.
-        // It does not allocate a Rust topology row or participate in selection.
-        context
-            .store
+        // A prior non-Rust summary advances the shared summary allocator
+        // without participating in the Rust selection.
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(context.store.as_ref())
             .conn
             .lock()
             .unwrap()
@@ -1804,34 +1492,38 @@ mod tests {
                 .iter()
                 .any(|unit| unit.identifier() == "old")
         );
-        let has_distinct_ids: bool = store
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(
+        let has_offset_summary: bool =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(
                SELECT 1 FROM rust_resolution_unit_summary_versions rust
                JOIN resolution_unit_summary_versions shared
-                 USING(workspace_id,lang,generation,unit_key,valid_from)
+                 USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
                JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
                WHERE context.crate_name='rename_id_offset' AND shared.valid_until IS NULL
-                 AND rust.topology_id<>shared.summary_id)",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+                 AND shared.summary_id>1000)",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
         assert!(
-            has_distinct_ids,
-            "test must exercise distinct topology and summary ids"
+            has_offset_summary,
+            "test must exercise a summary id offset by another language"
         );
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(file.abs_path(), "pub fn new() {}\n".into()));
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "pub mod defs;\nmod caller;\npub use crate::defs::new as alias;\n".into(),
+
+        let editor = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[
+                (&file.abs_path(), "pub fn new() {}\n"),
+                (
+                    &fixture.file("src/lib.rs").abs_path(),
+                    "pub mod defs;\nmod caller;\npub use crate::defs::new as alias;\n",
+                ),
+            ],
         ));
-        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
         let renamed = editor
             .declarations(&file)
             .into_iter()
@@ -1899,17 +1591,20 @@ mod tests {
             selected_rust_rename_shadow_result(&analyzer, fixture.project(), &result, "Renamed"),
             RustRenameSafetyOutcome::Safe
         );
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(
-            fixture.file("src/a.rs").abs_path(),
-            "pub struct Renamed;\n".into()
+
+        let editor = analyzer.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[
+                (
+                    &fixture.file("src/a.rs").abs_path(),
+                    "pub struct Renamed;\n",
+                ),
+                (
+                    &fixture.file("src/lib.rs").abs_path(),
+                    "pub mod a;\nmod caller;\npub use crate::a::Renamed as Alias;\n",
+                ),
+            ],
         ));
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "pub mod a;\nmod caller;\npub use crate::a::Renamed as Alias;\n".into(),
-        ));
-        let editor = analyzer.clone_with_project(Arc::new(overlay.snapshot()));
         let renamed = editor
             .declarations(&fixture.file("src/a.rs"))
             .into_iter()
@@ -2237,133 +1932,6 @@ impl SearchToolsService {
     }
 
     #[test]
-    fn production_import_reference_locations_follow_grouped_overlay_identity() {
-        let original = "pub mod model;\nuse crate::model::{target as chosen, target as other};\npub fn caller() { chosen(); other(); }\n";
-        let replacement = "// shifted import locations\npub mod model;\nuse crate::model::{replacement as chosen, replacement as other};\npub fn caller() { chosen(); other(); }\n";
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"import_sites\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", original)
-            .file(
-                "src/model.rs",
-                "pub fn target() {}\npub fn replacement() {}\n",
-            )
-            .build();
-        let db_path = fixture.root().join("selected-import-overlays.db");
-        let open = || {
-            let project = fixture.project_dyn();
-            let store = Arc::new(
-                brokk_bifrost_analysis::analyzer::store::AnalyzerStore::open_persistent(&db_path)
-                    .unwrap(),
-            );
-            let context = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::revision_image_store_context(
-                project.as_ref(),
-                store,
-            );
-            RustAnalyzer::new_with_config_store_context(
-                project,
-                brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
-                context,
-                None,
-            )
-            .unwrap()
-        };
-        let disk = open();
-        let file = fixture.file("src/lib.rs");
-        let mut prepared = Vec::new();
-        for source in [original, replacement] {
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                fixture.project_dyn(),
-            ));
-            assert!(overlay.set(file.abs_path(), source.to_owned()));
-            let analyzer = disk.clone_with_project(Arc::new(overlay.snapshot()));
-            assert!(!analyzer.declarations(&file).is_empty());
-            prepared.push(analyzer);
-        }
-        let check = |analyzer: &RustAnalyzer, source: &str, name: &str| {
-            let target = analyzer
-                .all_declarations()
-                .find(|unit| unit.identifier() == name)
-                .unwrap();
-            let outcome =
-                build_rust_selected_reference_index(analyzer, &CancellationToken::default());
-            let index = match outcome {
-                RustSelectedReferenceIndexOutcome::Ready(index) => index,
-                RustSelectedReferenceIndexOutcome::Unavailable(detail)
-                | RustSelectedReferenceIndexOutcome::Stale(detail)
-                | RustSelectedReferenceIndexOutcome::StoreError(detail) => {
-                    panic!("import index: {detail}")
-                }
-                RustSelectedReferenceIndexOutcome::Cancelled => panic!("unexpected cancellation"),
-            };
-            let inverse = index.inverse_for(&target);
-            let actual = inverse
-                .edges
-                .iter()
-                .filter(|edge| edge.usage_kind == UsageHitKind::Import && edge.site.file == file)
-                .map(|edge| (edge.site.range.start_byte, edge.site.range.end_byte))
-                .collect::<BTreeSet<_>>();
-            // The path's target token only. An `as` alias is the new name the
-            // use declaration binds, not a second naming of the imported item
-            // (the Rust Reference, use declarations), so `chosen` and `other`
-            // are declaration sites rather than import edges.
-            let expected = source
-                .match_indices(name)
-                .filter(|(start, _)| *start < source.find("pub fn caller").unwrap())
-                .map(|(start, _)| (start, start + name.len()))
-                .collect::<BTreeSet<_>>();
-            assert_eq!(actual, expected, "{inverse:?}");
-        };
-        for (analyzer, source, name) in [
-            (&prepared[0], original, "target"),
-            (&prepared[1], replacement, "replacement"),
-            (&prepared[0], original, "target"),
-        ] {
-            check(analyzer, source, name);
-        }
-        drop(prepared);
-        drop(disk);
-        let reopened = open();
-        for (source, name) in [
-            (original, "target"),
-            (replacement, "replacement"),
-            (original, "target"),
-        ] {
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                fixture.project_dyn(),
-            ));
-            assert!(overlay.set(file.abs_path(), source.to_owned()));
-            let analyzer = reopened.clone_with_project(Arc::new(overlay.snapshot()));
-            assert!(!analyzer.declarations(&file).is_empty());
-            assert!(
-                analyzer
-                    .inner
-                    .cached_canonical_source_state(&file, source)
-                    .is_none(),
-                "reopened overlays must exercise persisted content, not a retained producer arena"
-            );
-            let snapshots = analyzer.inner.selected_workspace_snapshots();
-            let SelectedResolutionOverlayInputsOutcome::Ready {
-                content_mounts: mounts,
-                ..
-            } = analyzer
-                .inner
-                .selected_rust_resolution_overlay_inputs(
-                    snapshots.as_ref(),
-                    &CancellationToken::default(),
-                )
-                .unwrap()
-            else {
-                panic!("reopened overlay publication must be ready");
-            };
-            assert_eq!(mounts.len(), 1);
-            check(&analyzer, source, name);
-        }
-    }
-
-    #[test]
     fn production_reference_index_covers_trait_impl_bodies_with_local_proof() {
         use brokk_bifrost_core::analyzer::structural::edges::EdgeAxis;
 
@@ -2664,51 +2232,6 @@ impl SearchToolsService {
     }
 
     #[test]
-    #[hardwon(
-        "a359fa9c0331: selected Rust references read disk instead of an unprepared open buffer"
-    )]
-    fn production_reference_index_answers_an_unprepared_overlay_from_its_buffer() {
-        let source = "pub fn target() {}\npub fn caller() { target(); }\n";
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file("Cargo.toml", "[package]\nname = \"overlay_preflight\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
-            .file("src/lib.rs", source)
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let file = fixture.file("src/lib.rs");
-        assert!(
-            disk.all_declarations()
-                .any(|unit| unit.identifier() == "caller")
-        );
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(
-            file.abs_path(),
-            "pub fn target() {}\npub fn caller() {}\n".to_owned()
-        ));
-        let request_project: Arc<dyn Project> = Arc::new(overlay.snapshot());
-        let analyzer = disk.clone_with_project(request_project);
-        // R6.4: the first call over an open buffer must answer. The selected
-        // overlay inputs now fetch the buffer's file state, so the index is
-        // built from the buffer's own facts rather than refused for want of a
-        // prior hydrating call. What must never happen is answering from the
-        // disk row: the buffer deletes the call, so `target` has no callers.
-        let RustSelectedReferenceIndexOutcome::Ready(index) =
-            build_rust_selected_reference_index(&analyzer, &CancellationToken::default())
-        else {
-            panic!("an open Rust buffer answers on its first selected operation")
-        };
-        let target = analyzer
-            .all_declarations()
-            .find(|unit| unit.identifier() == "target")
-            .expect("overlay target declaration");
-        assert!(
-            index.inverse_for(&target).edges.is_empty(),
-            "the buffer deleted the only call, so the disk edge must not survive"
-        );
-    }
-
-    #[test]
     fn production_reference_index_follows_changed_and_cleared_overlays() {
         let fixture = InlineTestProject::with_language(Language::Rust)
             .file("Cargo.toml", "[package]\nname = \"overlay_authority\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
@@ -2720,14 +2243,10 @@ impl SearchToolsService {
             disk.all_declarations()
                 .any(|unit| unit.identifier() == "caller")
         );
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
+        let prepared = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(&file.abs_path(), "pub fn target() {}\npub fn caller() {}\n")],
         ));
-        assert!(overlay.set(
-            file.abs_path(),
-            "pub fn target() {}\npub fn caller() {}\n".to_owned()
-        ));
-        let prepared = disk.clone_with_project(Arc::new(overlay.snapshot()));
         assert!(
             prepared
                 .declarations(&file)
@@ -2751,8 +2270,18 @@ impl SearchToolsService {
             "prepared overlay removes the caller-to-target edge"
         );
 
-        assert!(overlay.set(file.abs_path(), "pub fn different() {}\n".to_owned()));
-        let changed = prepared.clone_with_project(Arc::new(overlay.snapshot()));
+        assert!(
+            matches!(
+                build_rust_selected_reference_index(&prepared, &CancellationToken::default()),
+                RustSelectedReferenceIndexOutcome::Ready(_)
+            ),
+            "the frozen prepared request retains its original authority"
+        );
+
+        let changed = prepared.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(&file.abs_path(), "pub fn different() {}\n")],
+        ));
         // The new bytes are hydrated on demand, so the request answers from
         // them. The property that matters is that it cannot reuse the earlier
         // prepared facts: `target` and `caller` are gone from the buffer.
@@ -2771,16 +2300,13 @@ impl SearchToolsService {
             "{:?}",
             changed.declarations(&file)
         );
-        assert!(
-            matches!(
-                build_rust_selected_reference_index(&prepared, &CancellationToken::default()),
-                RustSelectedReferenceIndexOutcome::Ready(_)
-            ),
-            "the frozen prepared request retains its original authority"
-        );
-
-        assert!(overlay.clear(&file.abs_path()));
-        let cleared = prepared.clone_with_project(Arc::new(overlay.snapshot()));
+        let cleared = prepared.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(
+                &file.abs_path(),
+                "pub fn target() {}\npub fn caller() { target(); }\n",
+            )],
+        ));
         let RustSelectedReferenceIndexOutcome::Ready(cleared_index) =
             build_rust_selected_reference_index(&cleared, &CancellationToken::default())
         else {
@@ -2832,12 +2358,11 @@ impl SearchToolsService {
             };
             let baseline = index.inverse_for(&target);
             assert_eq!(baseline.edges.len(), 1, "{case}: disk {baseline:?}");
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                fixture.project_dyn(),
-            ));
             let root = fixture.file("src/lib.rs");
-            assert!(overlay.set(root.abs_path(), source.to_owned()));
-            let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
+            let selected = disk.with_saved_edits(saved_project_with_edits(
+                fixture.root(),
+                &[(&root.abs_path(), source)],
+            ));
             match build_rust_selected_reference_index(&selected, &CancellationToken::default()) {
                 RustSelectedReferenceIndexOutcome::Ready(index) => {
                     let answer = index.inverse_for(&target);
@@ -2858,8 +2383,10 @@ impl SearchToolsService {
                 }
                 RustSelectedReferenceIndexOutcome::Cancelled => panic!("{case}: cancelled"),
             }
-            assert!(overlay.clear(&root.abs_path()));
-            let cleared = selected.clone_with_project(Arc::new(overlay.snapshot()));
+            let cleared = selected.with_saved_edits(saved_project_with_edits(
+                fixture.root(),
+                &[(&root.abs_path(), "mod api; mod caller;\n")],
+            ));
             let RustSelectedReferenceIndexOutcome::Ready(index) =
                 build_rust_selected_reference_index(&cleared, &CancellationToken::default())
             else {
@@ -2929,13 +2456,12 @@ impl SearchToolsService {
             "disk answer"
         );
         let root = fixture.file("src/lib.rs");
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
         // `deep.rs` is two edges below the edited root: only the removed
         // `mod caller;` edge changed, so the worklist must reach it.
-        assert!(overlay.set(root.abs_path(), "mod api;\n".to_owned()));
-        let removed = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let removed = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(&root.abs_path(), "mod api;\n")],
+        ));
         assert!(
             !deep_caller_is_proven_complete(&removed, &target, &deep),
             "a descendant of a removed module stayed proven"
@@ -2945,8 +2471,10 @@ impl SearchToolsService {
             "mod api; mod caller;\n// edited\n",
             "mod api; mod caller;\n",
         ] {
-            assert!(overlay.set(root.abs_path(), source.to_owned()));
-            let kept = disk.clone_with_project(Arc::new(overlay.snapshot()));
+            let kept = disk.with_saved_edits(saved_project_with_edits(
+                fixture.root(),
+                &[(&root.abs_path(), source)],
+            ));
             assert!(
                 deep_caller_is_proven_complete(&kept, &target, &deep),
                 "an unchanged edge lost its placement: {source:?}"
@@ -2983,9 +2511,6 @@ impl SearchToolsService {
             "disk answer for the module the included file declares"
         );
         let root = fixture.file("src/lib.rs");
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
         for (case, source) in [
             ("removed", "mod api;\n"),
             ("retargeted", "mod api;\ninclude!(\"other.rs\");\n"),
@@ -2994,8 +2519,10 @@ impl SearchToolsService {
                 "mod api;\n#[cfg(any())]\nmod gated {\n    include!(\"splice.rs\");\n}\n",
             ),
         ] {
-            assert!(overlay.set(root.abs_path(), source.to_owned()));
-            let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
+            let selected = disk.with_saved_edits(saved_project_with_edits(
+                fixture.root(),
+                &[(&root.abs_path(), source)],
+            ));
             let RustSelectedReferenceIndexOutcome::Ready(index) =
                 build_rust_selected_reference_index(&selected, &CancellationToken::default())
             else {
@@ -3016,11 +2543,13 @@ impl SearchToolsService {
         // A comment-only edit keeps the include edge and both placements. The
         // search over an edited include host reports its own inventory gap, so
         // the check is that the included files still carry proven callers.
-        assert!(overlay.set(
-            root.abs_path(),
-            "mod api;\ninclude!(\"splice.rs\");\n// edited\n".to_owned()
+        let kept = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(
+                &root.abs_path(),
+                "mod api;\ninclude!(\"splice.rs\");\n// edited\n",
+            )],
         ));
-        let kept = disk.clone_with_project(Arc::new(overlay.snapshot()));
         let RustSelectedReferenceIndexOutcome::Ready(index) =
             build_rust_selected_reference_index(&kept, &CancellationToken::default())
         else {
@@ -3068,9 +2597,6 @@ impl SearchToolsService {
             deep_caller_is_proven_complete(&disk, &target, &child),
             "disk answer for the module the inline module declares"
         );
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
         // Removed, and renamed (the old module scope has no counterpart, so its
         // persisted placement must not survive for any reader).
         for (case, source) in [
@@ -3080,8 +2606,10 @@ impl SearchToolsService {
                 "mod api;\nmod n {\n    pub fn inline_caller() { crate::api::target(); }\n    mod child;\n}\n",
             ),
         ] {
-            assert!(overlay.set(root.abs_path(), source.to_owned()));
-            let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
+            let selected = disk.with_saved_edits(saved_project_with_edits(
+                fixture.root(),
+                &[(&root.abs_path(), source)],
+            ));
             for file in [&root, &child] {
                 assert!(
                     !deep_caller_is_proven_complete(&selected, &target, file),
@@ -3144,23 +2672,21 @@ impl SearchToolsService {
             has_proven_caller_edge(&disk, &target, &shared),
             "disk answer"
         );
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
         let root = fixture.file("src/lib.rs");
-        assert!(overlay.set(
-            root.abs_path(),
-            "mod api;\ninclude!(\"host_b.rs\");\n".to_owned()
+        let one_dropped = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(&root.abs_path(), "mod api;\ninclude!(\"host_b.rs\");\n")],
         ));
-        let one_dropped = disk.clone_with_project(Arc::new(overlay.snapshot()));
         assert!(
             has_proven_caller_edge(&one_dropped, &target, &shared),
             "host_b.rs still includes shared.rs, so its placement must survive"
         );
         // No host reaches shared.rs any more: host_b.rs is unplaced with the
         // include that mounted it, and shared.rs with it.
-        assert!(overlay.set(root.abs_path(), "mod api;\n".to_owned()));
-        let none_left = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let none_left = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(&root.abs_path(), "mod api;\n")],
+        ));
         assert!(
             !has_proven_caller_edge(&none_left, &target, &shared),
             "no host includes shared.rs any more, so it must be unplaced"
@@ -3194,20 +2720,22 @@ impl SearchToolsService {
             deep_caller_is_proven_complete(&disk, &target, &child),
             "disk answer for the child of the #[path] inline module"
         );
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
         let root = fixture.file("src/lib.rs");
-        assert!(overlay.set(root.abs_path(), lib("alternate", "// edited\n")));
-        let comment_only = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let comment_edit = lib("alternate", "// edited\n");
+        let comment_only = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(&root.abs_path(), comment_edit.as_str())],
+        ));
         assert!(
             deep_caller_is_proven_complete(&comment_only, &target, &child),
             "a comment-only edit unplaced the child of a #[path] inline module"
         );
         // The inline #[path] moves where `mod child;` resolves, so a changed
         // attribute retargets the child and the persisted placement is dead.
-        assert!(overlay.set(root.abs_path(), lib("elsewhere", "")));
-        let retargeted = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let retargeted = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(&root.abs_path(), lib("elsewhere", "").as_str())],
+        ));
         assert!(
             !deep_caller_is_proven_complete(&retargeted, &target, &child),
             "a retargeted inline #[path] left the old child placed"
@@ -3224,7 +2752,7 @@ impl SearchToolsService {
     )]
     fn selected_rust_removed_included_file_unplaces_only_itself() {
         use brokk_bifrost_analysis::CancellationToken;
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+        use brokk_bifrost_store::analyzer::store::resolution_selection::{
             SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
             SelectedResolutionOverlayMask,
         };
@@ -3236,10 +2764,12 @@ impl SearchToolsService {
             .file("src/nested.rs", "pub fn nested() {}\n")
             .build();
         let analyzer = fixture.workspace_analyzer(Default::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let workspace = {
             let conn = store.conn.lock().unwrap();
-            brokk_bifrost_analysis::analyzer::store::WorkspaceId(
+            brokk_bifrost_store::analyzer::store::WorkspaceId(
                 conn.query_row(
                     "SELECT workspace_id FROM workspace_heads WHERE lang='rust'",
                     [],
@@ -3298,255 +2828,6 @@ impl SearchToolsService {
     }
 
     #[test]
-    #[hardwon(
-        "#11546: forward resolution followed a module edge the selected root no longer declares"
-    )]
-    fn selected_rust_forward_does_not_resolve_through_a_removed_module_edge() {
-        let fixture = root_topology_fixture();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        assert!(
-            disk.all_declarations()
-                .any(|unit| unit.identifier() == "target")
-        );
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "mod api;\n".to_owned()
-        ));
-        let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        let source = "pub fn caller() { crate::api::target(); }\n";
-        let file = fixture.file("src/caller/deep.rs");
-        let site = rust_shadow_site(source, "target");
-        let tree = rust_shadow_tree(source);
-        let query = BoundedReceiverQuery {
-            analyzer: &selected,
-            file: &file,
-            source,
-            tree: Some(&tree),
-            site: &site,
-            budget: Default::default(),
-            cancellation: None,
-        };
-        // The unplaced file compiles in no selected crate: a typed non-answer,
-        // never a resolved definition and never an empty "complete" one.
-        match selected_rust_definition_shadow_result(&selected, query) {
-            RustDefinitionShadowResult::UnsupportedCallerProfile { .. }
-            | RustDefinitionShadowResult::Incomplete { .. } => {}
-            other => panic!("an unplaced caller must not resolve: {other:?}"),
-        }
-    }
-
-    /// `api.rs` calls `helper`, which `caller.rs` declares. The overlay removes
-    /// `mod caller;`, so `caller.rs` is unplaced in the selected root.
-    fn unplaced_declaration_fixture() -> crate::inline_project::BuiltInlineTestProject {
-        InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"unplaced_signal\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", "mod api; mod caller;\n")
-            .file("src/api.rs", "pub fn call() { crate::caller::helper(); }\n")
-            .file("src/caller.rs", "pub fn helper() {}\n")
-            .build()
-    }
-
-    #[test]
-    #[hardwon(
-        "#11546: a declaration in an overlay-unplaced file reported a complete caller set from its same-blob uses"
-    )]
-    fn selected_rust_reverse_of_a_declaration_in_an_unplaced_file_is_incomplete() {
-        let fixture = unplaced_declaration_fixture();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let helper = disk
-            .all_declarations()
-            .find(|unit| unit.identifier() == "helper")
-            .expect("disk helper");
-        let RustSelectedReferenceIndexOutcome::Ready(index) =
-            build_rust_selected_reference_index(&disk, &CancellationToken::default())
-        else {
-            panic!("disk index unavailable")
-        };
-        let baseline = index.inverse_for(&helper);
-        assert_eq!(baseline.edges.len(), 1, "disk {baseline:?}");
-        assert_eq!(baseline.completeness, EdgeCompleteness::Complete);
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "mod api;\n".to_owned()
-        ));
-        let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        match build_rust_selected_reference_index(&selected, &CancellationToken::default()) {
-            RustSelectedReferenceIndexOutcome::Ready(index) => {
-                let answer = index.inverse_for(&helper);
-                assert_ne!(
-                    answer.completeness,
-                    EdgeCompleteness::Complete,
-                    "an unplaced declaration's caller set cannot be complete: {answer:?}"
-                );
-            }
-            RustSelectedReferenceIndexOutcome::Unavailable(_)
-            | RustSelectedReferenceIndexOutcome::Stale(_)
-            | RustSelectedReferenceIndexOutcome::StoreError(_) => {
-                // A typed non-answer is also fail closed.
-            }
-            RustSelectedReferenceIndexOutcome::Cancelled => panic!("cancelled"),
-        }
-    }
-
-    #[test]
-    #[hardwon(
-        "#11546: a definition lookup through an overlay-unplaced module answered complete from the missing module"
-    )]
-    fn selected_rust_definition_through_an_unplaced_module_is_incomplete() {
-        let fixture = unplaced_declaration_fixture();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        let source = "pub fn call() { crate::caller::helper(); }\n";
-        let file = fixture.file("src/api.rs");
-        let lookup = |analyzer: &RustAnalyzer| {
-            let site = rust_shadow_site(source, "helper");
-            let tree = rust_shadow_tree(source);
-            selected_rust_definition_shadow_result(
-                analyzer,
-                BoundedReceiverQuery {
-                    analyzer,
-                    file: &file,
-                    source,
-                    tree: Some(&tree),
-                    site: &site,
-                    budget: Default::default(),
-                    cancellation: None,
-                },
-            )
-        };
-        match lookup(&disk) {
-            RustDefinitionShadowResult::Complete { definitions, .. } => assert!(
-                definitions.iter().any(|unit| unit.identifier() == "helper"),
-                "{definitions:?}"
-            ),
-            other => panic!("disk lookup must resolve: {other:?}"),
-        }
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "mod api;\n".to_owned()
-        ));
-        let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        if let RustDefinitionShadowResult::Complete { definitions, .. } = lookup(&selected) {
-            panic!(
-                "the selected root no longer mounts caller.rs, yet the lookup is complete: {definitions:?}"
-            );
-        }
-    }
-
-    #[test]
-    #[hardwon("#11546: a cfg-inactive sibling `mod` kept a removed module placed")]
-    fn selected_rust_cfg_inactive_include_sibling_does_not_keep_module_placed() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"include_sibling\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file(
-                "src/lib.rs",
-                "include!(\"extra.rs\");\n#[cfg(any())] mod child;\nmod caller;\npub fn root() {}\n",
-            )
-            .file("src/extra.rs", "mod child;\n")
-            .file("src/child.rs", "pub fn f() { crate::root(); }\n")
-            .file("src/caller.rs", "pub fn caller() { crate::child::f(); }\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let root_function = disk
-            .all_declarations()
-            .find(|unit| unit.identifier() == "root")
-            .expect("root function");
-        let RustSelectedReferenceIndexOutcome::Ready(disk_index) =
-            build_rust_selected_reference_index(&disk, &CancellationToken::default())
-        else {
-            panic!("disk reverse index unavailable")
-        };
-        let disk_answer = disk_index.inverse_for(&root_function);
-        assert_eq!(disk_answer.completeness, EdgeCompleteness::Complete);
-        assert!(
-            disk_answer.edges.iter().any(|edge| {
-                edge.target == root_function
-                    && edge.site.file == fixture.file("src/child.rs")
-                    && edge.proof == UsageProof::Proven
-            }),
-            "disk caller edge: {disk_answer:?}"
-        );
-
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(
-            fixture.file("src/extra.rs").abs_path(),
-            "// removed `mod child;`\n".to_owned()
-        ));
-        let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        let lookup_source = "pub fn caller() { crate::child::f(); }\n";
-        let file = fixture.file("src/caller.rs");
-        let site = brokk_bifrost_analysis::test_support::resolved_reference_site(
-            "src/caller.rs".to_owned(),
-            "f".to_owned(),
-            Range {
-                start_byte: lookup_source.rfind('f').expect("f call"),
-                end_byte: lookup_source.rfind('f').expect("f call") + 1,
-                start_line: 1,
-                end_line: 1,
-            },
-        );
-        let tree = rust_shadow_tree(lookup_source);
-        let lookup = |analyzer: &RustAnalyzer| {
-            selected_rust_definition_shadow_result(
-                analyzer,
-                BoundedReceiverQuery {
-                    analyzer,
-                    file: &file,
-                    source: lookup_source,
-                    tree: Some(&tree),
-                    site: &site,
-                    budget: Default::default(),
-                    cancellation: None,
-                },
-            )
-        };
-        assert!(matches!(
-            lookup(&disk),
-            RustDefinitionShadowResult::Complete { .. }
-        ));
-        let forward = lookup(&selected);
-        assert!(
-            !matches!(forward, RustDefinitionShadowResult::Complete { .. }),
-            "an unchanged caller resolved through the removed child module: {forward:?}"
-        );
-
-        match build_rust_selected_reference_index(&selected, &CancellationToken::default()) {
-            RustSelectedReferenceIndexOutcome::Ready(index) => {
-                let answer = index.inverse_for(&root_function);
-                assert_ne!(
-                    answer.completeness,
-                    EdgeCompleteness::Complete,
-                    "unplaced child caller cannot form a complete reverse answer: {answer:?}"
-                );
-            }
-            RustSelectedReferenceIndexOutcome::Unavailable(detail)
-            | RustSelectedReferenceIndexOutcome::Stale(detail)
-            | RustSelectedReferenceIndexOutcome::StoreError(detail) => {
-                panic!("selected reverse index unavailable: {detail}")
-            }
-            RustSelectedReferenceIndexOutcome::Cancelled => {
-                panic!("selected reverse index cancelled")
-            }
-        }
-    }
-
-    #[test]
     #[hardwon("#11546: a glob re-export of an overlay-unplaced module answered a lookup complete")]
     fn selected_rust_definition_through_a_glob_of_an_unplaced_module_is_incomplete() {
         let fixture = InlineTestProject::with_language(Language::Rust)
@@ -3588,14 +2869,14 @@ impl SearchToolsService {
             ),
             other => panic!("disk lookup must resolve: {other:?}"),
         }
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
+
+        let selected = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(
+                &fixture.file("src/lib.rs").abs_path(),
+                "mod api; mod user;\n",
+            )],
         ));
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "mod api; mod user;\n".to_owned()
-        ));
-        let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
         if let RustDefinitionShadowResult::Complete { definitions, .. } = lookup(&selected) {
             panic!(
                 "the selected root no longer mounts caller.rs, yet the glob lookup is complete: {definitions:?}"
@@ -3646,14 +2927,14 @@ impl SearchToolsService {
             }
             other => panic!("disk lookup of a missing name must be a complete miss: {other:?}"),
         }
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
+
+        let selected = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(
+                &fixture.file("src/lib.rs").abs_path(),
+                "mod api; mod user;\n",
+            )],
         ));
-        assert!(overlay.set(
-            fixture.file("src/lib.rs").abs_path(),
-            "mod api; mod user;\n".to_owned()
-        ));
-        let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
         if let RustDefinitionShadowResult::Complete { definitions, .. } = lookup(&selected) {
             panic!(
                 "the glob source caller.rs is unplaced, so its missing name is not proven absent: {definitions:?}"
@@ -3707,17 +2988,20 @@ impl SearchToolsService {
             )
         };
         let before = lookup(&disk);
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(
+
+        let mut owned_edits = vec![(
             fixture.file("src/lib.rs").abs_path(),
-            "mod api; mod mid; mod user;\n".to_owned()
-        ));
+            "mod api; mod mid; mod user;\n",
+        )];
         for (path, content) in edits {
-            assert!(overlay.set(fixture.file(path).abs_path(), (*content).to_owned()));
+            owned_edits.push((fixture.file(path).abs_path(), *content));
         }
-        let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let borrowed_edits = owned_edits
+            .iter()
+            .map(|(path, content)| (path.as_path(), *content))
+            .collect::<Vec<_>>();
+        let selected =
+            disk.with_saved_edits(saved_project_with_edits(fixture.root(), &borrowed_edits));
         (before, lookup(&selected))
     }
 
@@ -3787,286 +3071,6 @@ impl SearchToolsService {
 
     #[test]
     #[hardwon(
-        "#11546: Cargo-route surfaces keep the disk module graph under a root topology overlay"
-    )]
-    fn cargo_route_surfaces_root_topology_overlays_fail_closed() {
-        use brokk_bifrost_analysis::analyzer::IAnalyzer;
-        use brokk_bifrost_rust::graph_support::RustSource;
-
-        let mut stale = Vec::new();
-        for (case, source) in [
-            ("disk", "mod api; mod caller;\n"),
-            ("removed", "mod api;\n"),
-            (
-                "retargeted",
-                "mod api;\n#[path = \"other.rs\"] mod caller;\n",
-            ),
-            ("gated", "mod api;\n#[cfg(any())] mod caller;\n"),
-        ] {
-            let fixture = InlineTestProject::with_language(Language::Rust)
-                .file("Cargo.toml", "[package]\nname = \"root_topology_overlay\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
-                .file("src/lib.rs", "mod api; mod caller;\n")
-                .file("src/api.rs", "pub fn target() {}\n")
-                .file("src/caller.rs", "pub fn caller() { crate::api::target(); }\n")
-                .file("src/other.rs", "pub fn other() {}\n")
-                .build();
-            let disk = RustAnalyzer::new(fixture.project_dyn());
-            let caller_file = fixture.file("src/caller.rs");
-            let root = fixture.file("src/lib.rs");
-            let api = fixture.file("src/api.rs");
-            let other_file = fixture.file("src/other.rs");
-            let caller_unit = disk
-                .all_declarations()
-                .find(|unit| unit.identifier() == "caller")
-                .expect("disk caller");
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                fixture.project_dyn(),
-            ));
-            let surfaces = |label: &str, analyzer: &RustAnalyzer| {
-                let mut out: Vec<(String, String, bool)> = Vec::new();
-                let scope = AnalyzerQueryScope::new(analyzer);
-                let routes =
-                    <RustAnalyzer as RustSource>::file_routes(analyzer, &caller_file, None);
-                match &routes {
-                    Ok(routes) => {
-                        out.push((
-                            "file_routes.target_roots".into(),
-                            format!("{:?}", routes.target_roots(&caller_file)),
-                            routes.is_complete(),
-                        ));
-                        out.push((
-                            "file_routes.is_in_target".into(),
-                            format!("{}", routes.is_in_target(&caller_file)),
-                            routes.is_complete(),
-                        ));
-                        let targeting = routes.module_declarations_targeting(&caller_file);
-                        out.push((
-                            "file_routes.module_declarations_targeting".into(),
-                            format!("{:?}", targeting),
-                            routes.is_complete(),
-                        ));
-                        let declared = routes.module_declarations_declared_in(&root);
-                        out.push((
-                            "file_routes.declared_in(lib.rs) start bytes".into(),
-                            format!(
-                                "{:?}",
-                                declared
-                                    .declarations
-                                    .iter()
-                                    .map(|d| (
-                                        d.declaration_start_byte,
-                                        d.target_file.rel_path().display().to_string()
-                                    ))
-                                    .collect::<Vec<_>>()
-                            ),
-                            routes.is_complete(),
-                        ));
-                        out.push((
-                            "file_routes.production_witness".into(),
-                            format!("{}", routes.file_has_production_witness(&caller_file)),
-                            routes.is_complete(),
-                        ));
-                    }
-                    Err(error) => {
-                        out.push(("file_routes".into(), format!("error {error:?}"), false))
-                    }
-                }
-                // A file no persisted unit holds: under an overlay a declaration
-                // the persisted units do not carry may place it, so the answer
-                // is a typed gap rather than a complete "not in a target".
-                match <RustAnalyzer as RustSource>::file_routes(analyzer, &other_file, None) {
-                    Ok(routes) => out.push((
-                        "file_routes(other.rs).target_roots".into(),
-                        format!("{:?}", routes.target_roots(&other_file)),
-                        routes.is_complete(),
-                    )),
-                    Err(error) => out.push((
-                        "file_routes(other.rs).target_roots".into(),
-                        format!("error {error:?}"),
-                        false,
-                    )),
-                }
-                let test_only = IAnalyzer::file_is_test_only(analyzer, &caller_file);
-                out.push((
-                    "file_is_test_only".into(),
-                    format!("{test_only:?}"),
-                    test_only.is_ok(),
-                ));
-                let in_test = IAnalyzer::in_test_region(analyzer, &caller_unit);
-                out.push((
-                    "in_test_region".into(),
-                    format!("{in_test:?}"),
-                    in_test.is_ok(),
-                ));
-                let declared = analyzer.declarations(&caller_file);
-                out.push((
-                    "declarations(caller.rs)".into(),
-                    format!(
-                        "{:?}",
-                        declared
-                            .iter()
-                            .map(|unit| unit.fq_name().to_string())
-                            .collect::<Vec<_>>()
-                    ),
-                    true,
-                ));
-                let contains = <RustAnalyzer as RustSource>::package_contains(
-                    analyzer,
-                    scope.token(),
-                    &caller_file,
-                    None,
-                );
-                out.push((
-                    "package_contains(caller.rs)".into(),
-                    format!("{:?}", contains.as_ref().map(|a| a.value)),
-                    contains.as_ref().is_ok_and(|a| a.complete),
-                ));
-                for package in ["root_topology_overlay", "caller", "crate::caller"] {
-                    let files = <RustAnalyzer as RustSource>::package_files_of(
-                        analyzer,
-                        scope.token(),
-                        package,
-                        None,
-                    );
-                    out.push((
-                        format!("package_files_of({package})"),
-                        format!(
-                            "{:?}",
-                            files.as_ref().map(|a| {
-                                let mut v = a
-                                    .value
-                                    .iter()
-                                    .map(|f| f.rel_path().display().to_string())
-                                    .collect::<Vec<_>>();
-                                v.sort();
-                                v
-                            })
-                        ),
-                        files.as_ref().is_ok_and(|a| a.complete),
-                    ));
-                }
-                let crates = <RustAnalyzer as RustSource>::crate_package_names(
-                    analyzer,
-                    scope.token(),
-                    "root_topology_overlay",
-                    None,
-                );
-                out.push((
-                    "crate_package_names".into(),
-                    format!("{:?}", crates.as_ref().map(|a| a.value.clone())),
-                    crates.as_ref().is_ok_and(|a| a.complete),
-                ));
-                let reaching = <RustAnalyzer as RustSource>::files_that_can_reference_target_of(
-                    analyzer, &api, None,
-                );
-                out.push((
-                    "files_that_can_reference_target_of(api.rs)".into(),
-                    format!(
-                        "{:?}",
-                        reaching.as_ref().map(|a| {
-                            let mut v = a
-                                .value
-                                .iter()
-                                .map(|f| f.rel_path().display().to_string())
-                                .collect::<Vec<_>>();
-                            v.sort();
-                            v
-                        })
-                    ),
-                    reaching.as_ref().is_ok_and(|a| a.complete),
-                ));
-                for (surface, answer, complete) in &out {
-                    eprintln!("SURFACE {case} [{label}] {surface} complete={complete} :: {answer}");
-                }
-                out
-            };
-            let baseline = surfaces("disk", &disk);
-            assert!(overlay.set(root.abs_path(), source.to_owned()));
-            let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
-            // Routes asked before any selected operation hydrated the buffer.
-            let cold = surfaces("overlay-cold", &selected);
-            // Routes asked after a selected operation hydrated the buffer, as
-            // a product request that first resolves a reference would.
-            let hot = disk.clone_with_project(Arc::new(overlay.snapshot()));
-            assert!(matches!(
-                build_rust_selected_reference_index(&hot, &CancellationToken::default()),
-                RustSelectedReferenceIndexOutcome::Ready(_)
-            ));
-            let under = surfaces("overlay-hot", &hot);
-            assert!(overlay.clear(&root.abs_path()));
-            let cleared = selected.clone_with_project(Arc::new(overlay.snapshot()));
-            let restored = surfaces("cleared", &cleared);
-            // Surfaces whose right answer under the overlay is the disk answer,
-            // with the contract that says so:
-            // - declaration names come from the Cargo manifest and the file's
-            //   path (`crate_naming`), never from the `mod` edges;
-            // - a package name no crate has is empty in every state;
-            // - a file outside every module tree is never classified test-only
-            //   (`RustCargoRouteIndex::file_is_test_only`);
-            // - the route index evaluates no profile, so a `cfg` other than
-            //   `test` leaves a declaration routing (`cargo_routes.rs`, the
-            //   decoration comment in the module-child builder).
-            let unchanged_by_contract = |surface: &str| {
-                matches!(
-                    surface,
-                    "declarations(caller.rs)"
-                        | "package_files_of(caller)"
-                        | "package_files_of(crate::caller)"
-                ) || (case != "disk" && matches!(surface, "file_is_test_only" | "in_test_region"))
-                    || (case == "gated"
-                        && matches!(
-                            surface,
-                            "file_routes.target_roots"
-                                | "file_routes.is_in_target"
-                                | "file_routes.production_witness"
-                                | "files_that_can_reference_target_of(api.rs)"
-                        ))
-            };
-            if case != "disk" {
-                for (label, under) in [("cold", &cold), ("hot", &under)] {
-                    for ((surface, base_answer, _), (_, answer, complete)) in
-                        baseline.iter().zip(under)
-                    {
-                        if *complete && answer == base_answer && !unchanged_by_contract(surface) {
-                            stale.push(format!("{case} [{label}]: {surface}"));
-                        }
-                    }
-                    // The overlay moved the edge, so the declaring file's own
-                    // declarations are the overlay's, not the disk's.
-                    let declared = |rows: &[(String, String, bool)]| {
-                        rows.iter()
-                            .find(|(surface, _, _)| surface.starts_with("file_routes.declared_in"))
-                            .map(|(_, answer, _)| answer.clone())
-                    };
-                    assert_ne!(
-                        declared(under),
-                        declared(&baseline),
-                        "{case} [{label}]: the overlaid root's declarations are the disk's"
-                    );
-                    if case != "gated" {
-                        for (surface, answer, _) in under {
-                            match surface.as_str() {
-                                "file_routes.target_roots" => {
-                                    assert_eq!(answer, "[]", "{case} [{label}]: {surface}")
-                                }
-                                "file_routes.is_in_target" | "file_routes.production_witness" => {
-                                    assert_eq!(answer, "false", "{case} [{label}]: {surface}")
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            for ((surface, base_answer, _), (_, answer, _)) in baseline.iter().zip(&restored) {
-                assert_eq!(answer, base_answer, "{case}: cleared {surface}");
-            }
-        }
-        assert!(stale.is_empty(), "stale complete surfaces: {stale:#?}");
-    }
-
-    #[test]
-    #[hardwon(
         "#11546: Cargo-route derivations hashed the revision's file content, so an overlay moved no unit's route inputs"
     )]
     fn cargo_route_body_edit_overlay_moves_only_the_edited_units_inputs() {
@@ -4117,16 +3121,16 @@ impl SearchToolsService {
         let disk_tokens = tokens(&disk);
         assert!(disk_tokens.iter().all(|units| units.len() == 1));
 
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
         // A body edit: the module declarations and the member set are
         // unchanged, so the routes are the disk routes and stay definite.
-        assert!(overlay.set(
-            left_leaf.abs_path(),
-            "pub fn leaf() { let _edited = 1; }\n".to_owned()
+
+        let selected = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(
+                &left_leaf.abs_path(),
+                "pub fn leaf() { let _edited = 1; }\n",
+            )],
         ));
-        let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
         assert_eq!(
             routes_asked(&selected),
             on_disk,
@@ -4187,14 +3191,14 @@ impl SearchToolsService {
             assert!(routes.is_complete());
             assert_eq!(routes.target_roots(&leaf).len(), 1);
         }
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
+
+        let selected = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(
+                &fixture.file("right/src/lib.rs").abs_path(),
+                "#[path = \"../../left/src/leaf.rs\"] mod shared;\npub fn right() {}\n",
+            )],
         ));
-        assert!(overlay.set(
-            fixture.file("right/src/lib.rs").abs_path(),
-            "#[path = \"../../left/src/leaf.rs\"] mod shared;\npub fn right() {}\n".to_owned(),
-        ));
-        let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
         let _scope = AnalyzerQueryScope::new(&selected);
         if let Ok(routes) = <RustAnalyzer as RustSource>::file_routes(&selected, &leaf, None) {
             assert!(
@@ -4202,121 +3206,6 @@ impl SearchToolsService {
                 "persisted units omitted the placement introduced by the overlay"
             );
         }
-    }
-
-    /// An overlay request re-derives the routes of the units it touches, and
-    /// nothing else: the work does not grow with the crates around them. The
-    /// workspace is a chain of crates, each depending on the one before it; one
-    /// body edit lands in a middle crate, and the route question asked is that
-    /// crate's own. The same edit and question in a workspace twice as large
-    /// does the same work, and only the edited unit's route inputs move.
-    #[test]
-    fn cargo_route_overlay_recompute_is_bounded_by_the_touched_unit() {
-        use brokk_bifrost_analysis::analyzer::IAnalyzer;
-        use brokk_bifrost_rust::graph_support::RustSource;
-        use brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId;
-
-        const TOUCHED: usize = 2;
-        // The kinds a route question can demand, by their registered ids.
-        const KINDS: [&str; 5] = [
-            "derivation:rust_unit_routes:v2",
-            "derivation:rust_unit_inputs:v4",
-            "derivation:rust_unit_naming:v1",
-            "derivation:rust_unit_package_rows:v1",
-            "derivation:rust_broad_file_units:v1",
-        ];
-        // Per kind: (recomputed, not retainable) on the overlay request.
-        let overlay_work = |crates: usize| -> Vec<(&'static str, u64, u64)> {
-            let members = (0..crates)
-                .map(|index| format!("\"c{index}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut project = InlineTestProject::with_language(Language::Rust).file(
-                "Cargo.toml",
-                format!("[workspace]\nmembers = [{members}]\nresolver = \"2\"\n"),
-            );
-            for index in 0..crates {
-                let dependency = if index == 0 {
-                    String::new()
-                } else {
-                    format!("c{} = {{ path = \"../c{}\" }}\n", index - 1, index - 1)
-                };
-                project = project
-                    .file(
-                        format!("c{index}/Cargo.toml"),
-                        format!(
-                            "[package]\nname = \"c{index}\"\nversion = \"0.1.0\"\n\
-                             edition = \"2024\"\n[dependencies]\n{dependency}"
-                        ),
-                    )
-                    .file(format!("c{index}/src/lib.rs"), "mod leaf;\n")
-                    .file(format!("c{index}/src/leaf.rs"), "pub fn leaf() {}\n");
-            }
-            let fixture = project.build();
-            let disk = RustAnalyzer::new(fixture.project_dyn());
-            let leaf_path = |index: usize| format!("c{index}/src/leaf.rs");
-            let touched_leaf = fixture.file(leaf_path(TOUCHED));
-            let tokens = |analyzer: &RustAnalyzer| {
-                (0..crates)
-                    .map(|index| {
-                        analyzer
-                            .route_unit_input_tokens_for_test(&leaf_path(index))
-                            .expect("unit token")
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let disk_tokens = tokens(&disk);
-
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                fixture.project_dyn(),
-            ));
-            assert!(overlay.set(
-                touched_leaf.abs_path(),
-                "pub fn leaf() { let _edited = 1; }\n".to_owned()
-            ));
-            let selected = disk.clone_with_project(Arc::new(overlay.snapshot()));
-            // Key side: only the edited unit's route inputs move.
-            let overlay_tokens = tokens(&selected);
-            for index in 0..crates {
-                assert_eq!(
-                    overlay_tokens[index] != disk_tokens[index],
-                    index == TOUCHED,
-                    "unit c{index}: only the edited unit's route inputs may move"
-                );
-            }
-            // Work side: the route question of the touched crate.
-            let routes = {
-                let _scope = AnalyzerQueryScope::new(&selected);
-                <RustAnalyzer as RustSource>::file_routes(&selected, &touched_leaf, None)
-                    .expect("file routes")
-            };
-            assert!(
-                routes.is_complete() && routes.target_roots(&touched_leaf).len() == 1,
-                "a body edit keeps the touched crate's routes definite"
-            );
-            let derivations = IAnalyzer::snapshot_caches(&selected)
-                .expect("snapshot caches")
-                .derivations();
-            KINDS
-                .into_iter()
-                .map(|kind| {
-                    let counters = derivations.counters(DerivationKindId(kind));
-                    eprintln!("OVERLAY WORK crates={crates} {kind}: {counters:?}");
-                    (kind, counters.recomputed, counters.not_retainable)
-                })
-                .collect()
-        };
-        let small = overlay_work(6);
-        let large = overlay_work(12);
-        assert_eq!(
-            small[0],
-            ("derivation:rust_unit_routes:v2", 1, 1),
-            "the overlay request re-derives the touched unit's routes only: {small:?}"
-        );
-        assert_eq!(
-            small, large,
-            "doubling the unrelated crates must not change the overlay request's work"
-        );
     }
 
     #[test]
@@ -4334,14 +3223,14 @@ impl SearchToolsService {
             disk.all_declarations()
                 .any(|unit| unit.identifier() == "target")
         );
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
+
+        let analyzer = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(
+                &fixture.file("src/new.rs").abs_path(),
+                "pub fn caller() { crate::target(); }\n",
+            )],
         ));
-        assert!(overlay.set(
-            fixture.file("src/new.rs").abs_path(),
-            "pub fn caller() { crate::target(); }\n".to_owned()
-        ));
-        let analyzer = disk.clone_with_project(Arc::new(overlay.snapshot()));
         // A buffer for a file no persisted mount carries is hydrated the same
         // way, so the first call answers instead of refusing.
         assert!(
@@ -4351,118 +3240,6 @@ impl SearchToolsService {
             ),
             "a new source buffer answers from its own facts"
         );
-    }
-
-    #[test]
-    #[hardwon(
-        "cee0ead34a66: retargeted root-qualified Rust overlays retained stale reference edges"
-    )]
-    fn production_reference_index_retargets_root_qualified_overlay_without_stale_edges() {
-        let disk_source = concat!(
-            "pub mod left;\n",
-            "pub mod right;\n",
-            "pub fn caller() { crate::left::target(); }\n",
-        );
-        let overlay_source = disk_source.replace("crate::left::target", "crate::right::target");
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"root_overlay\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", disk_source)
-            .file("src/left.rs", "pub fn target() {}\n")
-            .file("src/right.rs", "pub fn target() {}\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let file = fixture.file("src/lib.rs");
-        let left_file = fixture.file("src/left.rs");
-        let right_file = fixture.file("src/right.rs");
-        let all_declarations = disk.all_declarations().collect::<Vec<_>>();
-        let left_target = all_declarations
-            .iter()
-            .find(|unit| unit.source() == &left_file && unit.identifier() == "target")
-            .cloned()
-            .expect("left target declaration");
-        let right_target = all_declarations
-            .iter()
-            .find(|unit| unit.source() == &right_file && unit.identifier() == "target")
-            .cloned()
-            .expect("right target declaration");
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(file.abs_path(), overlay_source.clone()));
-        let request_project: Arc<dyn Project> = Arc::new(overlay.snapshot());
-        let analyzer = disk.clone_with_project(request_project);
-        assert!(
-            analyzer
-                .declarations(&file)
-                .iter()
-                .any(|unit| unit.identifier() == "caller")
-        );
-        let updated_start = overlay_source
-            .find("crate::right::target()")
-            .expect("updated qualified terminal call")
-            + "crate::right::".len();
-        let selected =
-            match selected_rust_workspace_binding_world(&analyzer, &CancellationToken::default()) {
-                RustWorkspaceBindingWorldResult::Ready(selected) => selected,
-                RustWorkspaceBindingWorldResult::Unavailable(detail) => {
-                    panic!("selected overlay binding world unavailable: {detail}")
-                }
-                RustWorkspaceBindingWorldResult::Stale(detail) => {
-                    panic!("selected overlay binding world stale: {detail}")
-                }
-                RustWorkspaceBindingWorldResult::Cancelled => {
-                    panic!("selected overlay binding world cancelled")
-                }
-                RustWorkspaceBindingWorldResult::StoreError(detail) => {
-                    panic!("selected overlay binding world store error: {detail}")
-                }
-            };
-        let expected_right_definition = selected
-            .definition_units
-            .iter()
-            .find(|(_, unit)| *unit == &right_target)
-            .map(|(definition, _)| definition)
-            .expect("selected overlay definition units contain right target");
-        let updated_site = selected
-            .world
-            .sites()
-            .iter()
-            .find(|site| {
-                site.file() == &file
-                    && site
-                        .metadata()
-                        .is_some_and(|metadata| metadata.start_byte() == updated_start)
-            })
-            .expect("selected overlay world retains updated qualified terminal site");
-        assert_eq!(
-            updated_site.completion(),
-            &ResolutionCompletion::Complete,
-            "updated selected site completion: {updated_site:?}"
-        );
-        assert_eq!(
-            updated_site.definitions(),
-            std::slice::from_ref(expected_right_definition),
-            "updated selected site definitions: site={updated_site:?}, right={right_target:?}, units={:?}",
-            selected.definition_units.values().collect::<Vec<_>>()
-        );
-        let RustSelectedReferenceIndexOutcome::Ready(index) =
-            build_rust_selected_reference_index(&analyzer, &CancellationToken::default())
-        else {
-            panic!("selected overlay reference index must be available")
-        };
-        let updated = index.inverse_for(&right_target);
-        assert_eq!(updated.edges.len(), 1, "{updated:?}");
-        let edge = &updated.edges[0];
-        assert_eq!(edge.target, right_target);
-        assert_eq!(edge.site.file, file);
-        assert_eq!(edge.site.range.start_byte, updated_start);
-        assert_eq!(edge.site.range.end_byte, updated_start + "target".len());
-        assert_eq!(edge.proof, UsageProof::Proven);
-        assert_eq!(edge.usage_kind, UsageHitKind::Reference);
-        assert!(index.inverse_for(&left_target).edges.is_empty());
     }
 
     #[test]
@@ -4525,12 +3302,9 @@ impl SearchToolsService {
             .file("src/lib.rs", disk)
             .build();
         let file = fixture.file("src/lib.rs");
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(file.abs_path(), buffer.to_owned()));
-        let analyzer = RustAnalyzer::new(fixture.project_dyn())
-            .clone_with_project(Arc::new(overlay.snapshot()) as Arc<dyn Project>);
+        let analyzer = RustAnalyzer::new(fixture.project_dyn()).with_saved_edits(
+            saved_project_with_edits(fixture.root(), &[(&file.abs_path(), buffer)]),
+        );
 
         let mut site = rust_shadow_site(buffer, "BufferWidget");
         site.path = rel_path_string(&file);
@@ -4745,113 +3519,6 @@ impl SearchToolsService {
         );
     }
 
-    #[test]
-    #[hardwon("33c9cafaff12: a selected import name from ordinary source content was not resolved")]
-    fn production_structural_resolver_follows_unsaved_import_name() {
-        let disk_source = concat!(
-            "pub mod model;\n",
-            "pub use model::target as alias;\n",
-            "pub fn caller() -> usize { alias() }\n",
-        );
-        let overlay_source = concat!(
-            "pub mod model;\n",
-            "pub use model::replacement as alias;\n",
-            "pub fn caller() -> usize { alias() }\n",
-        );
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"shadow\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", disk_source)
-            .file(
-                "src/model.rs",
-                "pub fn target() -> usize { 1 }\npub fn replacement() -> usize { 2 }\n",
-            )
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let file = fixture.file("src/lib.rs");
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(file.abs_path(), overlay_source.to_string()));
-        let request_project: Arc<dyn Project> = Arc::new(overlay.snapshot());
-        let analyzer = disk.clone_with_project(request_project);
-        assert!(
-            analyzer
-                .declarations(&file)
-                .iter()
-                .any(|unit| unit.short_name() == "caller")
-        );
-        let site = rust_shadow_site(overlay_source, "alias");
-        let tree = rust_shadow_tree(overlay_source);
-        let query = BoundedReceiverQuery {
-            analyzer: &analyzer,
-            file: &file,
-            source: overlay_source,
-            tree: Some(&tree),
-            site: &site,
-            budget: Default::default(),
-            cancellation: None,
-        };
-        let native = selected_rust_definition_shadow_result(&analyzer, query);
-        let RustDefinitionShadowResult::Complete {
-            status: DefinitionLookupStatus::Resolved,
-            definitions,
-            ..
-        } = native
-        else {
-            panic!("selected import name must resolve to its actual target: {native:#?}")
-        };
-        let expected = analyzer
-            .declarations(&fixture.file("src/model.rs"))
-            .into_iter()
-            .find(|unit| unit.identifier() == "replacement")
-            .expect("parsed replacement declaration");
-        assert_eq!(definitions, [expected]);
-    }
-
-    #[test]
-    fn production_rust_shadow_rejects_a_generation_change_after_open() {
-        let source = "pub fn target() {}\npub fn caller() { target(); }\n";
-        let changed_source = "pub fn target() {}\npub fn caller() { target(); target(); }\n";
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"shadow\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", source)
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let file = fixture.file("src/lib.rs");
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(file.abs_path(), source.to_string()));
-        let request_project: Arc<dyn Project> = overlay.clone();
-        let analyzer = disk.clone_with_project(request_project);
-        let _ = analyzer.declarations(&file);
-        let site = rust_shadow_site(source, "target");
-        let tree = rust_shadow_tree(source);
-        let query = BoundedReceiverQuery {
-            analyzer: &analyzer,
-            file: &file,
-            source,
-            tree: Some(&tree),
-            site: &site,
-            budget: Default::default(),
-            cancellation: None,
-        };
-        let result =
-            selected_rust_definition_shadow_result_with_after_open(&analyzer, query, || {
-                assert!(overlay.set(file.abs_path(), changed_source.to_string()));
-            });
-        assert!(
-            matches!(result, RustDefinitionShadowResult::Stale(_)),
-            "{result:?}"
-        );
-    }
-
     // #11682: overlays that ADD a module, include or cfg-activated edge.
     //
     // The mirror of the #11546 tests above. The selected placement relation is
@@ -4859,24 +3526,27 @@ impl SearchToolsService {
     // placement; the fill records it in temp.selected_rust_added_edges and the
     // gap view reports it.
 
-    /// `fixture` with the `edits` laid over it as an overlay.
-    fn overlay_selected(
+    /// `fixture` after saving `edits` to disk, analyzed by `disk`'s request
+    /// clone.
+    fn edited_selected(
         fixture: &crate::inline_project::BuiltInlineTestProject,
         disk: &RustAnalyzer,
         edits: &[(&str, &str)],
     ) -> RustAnalyzer {
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        for (path, source) in edits {
-            assert!(overlay.set(fixture.file(path).abs_path(), (*source).to_owned()));
-        }
-        disk.clone_with_project(Arc::new(overlay.snapshot()))
+        let absolute = edits
+            .iter()
+            .map(|(path, source)| (fixture.file(path).abs_path(), *source))
+            .collect::<Vec<_>>();
+        let borrowed = absolute
+            .iter()
+            .map(|(path, source)| (path.as_path(), *source))
+            .collect::<Vec<_>>();
+        disk.with_saved_edits(saved_project_with_edits(fixture.root(), &borrowed))
     }
 
     /// The definition lookup of the last `spelling` in `source`, which the
-    /// overlay holds as `rel`.
-    fn overlay_lookup(
+    /// edited snapshot holds as `rel`.
+    fn edited_lookup(
         analyzer: &RustAnalyzer,
         fixture: &crate::inline_project::BuiltInlineTestProject,
         rel: &str,
@@ -4917,7 +3587,7 @@ impl SearchToolsService {
             .file("src/gated.rs", "pub struct Gated;")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
-        let result = overlay_lookup(&rust, &fixture, "src/lib.rs", source, "Gated");
+        let result = edited_lookup(&rust, &fixture, "src/lib.rs", source, "Gated");
         let definitions = match result {
             RustDefinitionShadowResult::Complete { definitions, .. }
             | RustDefinitionShadowResult::Incomplete { definitions, .. } => definitions,
@@ -4955,8 +3625,8 @@ impl SearchToolsService {
                 if !foo_on_disk {
                     edits.push(("src/foo.rs", "pub fn bar() {}\n"));
                 }
-                let selected = overlay_selected(&fixture, &disk, &edits);
-                let result = overlay_lookup(&selected, &fixture, "src/lib.rs", &source, "bar");
+                let selected = edited_selected(&fixture, &disk, &edits);
+                let result = edited_lookup(&selected, &fixture, "src/lib.rs", &source, "bar");
                 eprintln!("on_disk={foo_on_disk} {spelling}: {result:?}");
                 if complete_miss(&result) {
                     failures.push((foo_on_disk, spelling));
@@ -5014,7 +3684,7 @@ impl SearchToolsService {
                 "mod user; mod user2; mod hub;\n#[cfg(any())] mod gone;\ninclude!(\"extra.rs\");\n",
             ),
         ] {
-            let selected = overlay_selected(&fixture, &disk, &[("src/lib.rs", lib)]);
+            let selected = edited_selected(&fixture, &disk, &[("src/lib.rs", lib)]);
             // The importers are unchanged files: only the root's edges moved.
             for (rel, source) in [
                 ("src/user.rs", "use crate::*;\npub fn call() { bar(); }\n"),
@@ -5023,7 +3693,7 @@ impl SearchToolsService {
                     "use crate::hub::*;\npub fn call() { bar(); }\n",
                 ),
             ] {
-                let result = overlay_lookup(&selected, &fixture, rel, source, "bar");
+                let result = edited_lookup(&selected, &fixture, rel, source, "bar");
                 eprintln!("{kind} {rel}: {result:?}");
                 if complete_miss(&result) {
                     failures.push((kind, rel));
@@ -5031,42 +3701,6 @@ impl SearchToolsService {
             }
         }
         assert!(failures.is_empty(), "complete misses: {failures:?}");
-    }
-
-    #[test]
-    #[hardwon("#11682: a #[path] retarget left the parent inventory closed")]
-    fn selected_rust_path_attribute_retarget_opens_the_parent_inventory_and_a_kept_edge_does_not() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"added_retarget\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", "#[path = \"x.rs\"] mod foo;\nmod user;\n")
-            .file("src/x.rs", "pub fn bar() {}\n")
-            .file("src/y.rs", "pub fn bar() {}\n")
-            .file(
-                "src/user.rs",
-                "use crate::*;\npub fn call() { missing(); }\n",
-            )
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let user = "use crate::*;\npub fn call() { missing(); }\n";
-        let lookup = |lib: &str| {
-            let selected = overlay_selected(&fixture, &disk, &[("src/lib.rs", lib)]);
-            overlay_lookup(&selected, &fixture, "src/user.rs", user, "missing")
-        };
-        // The same edge, the same target file: the persisted topology stands.
-        let kept = lookup("// edited\n#[path = \"x.rs\"] mod foo;\nmod user;\n");
-        assert!(
-            complete_miss(&kept),
-            "a byte-changed root that keeps its edge must stay a proven absence: {kept:?}"
-        );
-        // Another target file under the same module name is a new edge.
-        let retargeted = lookup("#[path = \"y.rs\"] mod foo;\nmod user;\n");
-        assert!(
-            !complete_miss(&retargeted),
-            "a retargeted #[path] edge names a file no persisted placement holds: {retargeted:?}"
-        );
     }
 
     /// An inline `mod foo { .. }` the overlay adds needs no edge: the changed
@@ -5085,22 +3719,16 @@ impl SearchToolsService {
         let disk = RustAnalyzer::new(fixture.project_dyn());
         let lib = "mod user;\nmod inline_foo { pub fn bar() {} }\npub use inline_foo::bar;\n\
                    pub fn call() { inline_foo::bar(); crate::inline_foo::bar(); }\n";
-        let selected = overlay_selected(&fixture, &disk, &[("src/lib.rs", lib)]);
+        let selected = edited_selected(&fixture, &disk, &[("src/lib.rs", lib)]);
         let user = "use crate::*;\npub fn call() { bar(); }\n";
-        let mut answers = vec![overlay_lookup(
+        let mut answers = vec![edited_lookup(
             &selected,
             &fixture,
             "src/user.rs",
             user,
             "bar",
         )];
-        answers.push(overlay_lookup(
-            &selected,
-            &fixture,
-            "src/lib.rs",
-            lib,
-            "bar",
-        ));
+        answers.push(edited_lookup(&selected, &fixture, "src/lib.rs", lib, "bar"));
         for answer in &answers {
             eprintln!("inline module: {answer:?}");
             assert!(!complete_miss(answer), "{answer:?}");
@@ -5125,8 +3753,8 @@ impl SearchToolsService {
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
         let lib = "#[macro_use]\nmod macros;\npub fn call() { m!(); }\n";
-        let selected = overlay_selected(&fixture, &disk, &[("src/lib.rs", lib)]);
-        let answer = overlay_lookup(&selected, &fixture, "src/lib.rs", lib, "m");
+        let selected = edited_selected(&fixture, &disk, &[("src/lib.rs", lib)]);
+        let answer = edited_lookup(&selected, &fixture, "src/lib.rs", lib, "m");
         eprintln!("macro_use: {answer:?}");
         assert!(!complete_miss(&answer), "{answer:?}");
     }
@@ -5135,97 +3763,6 @@ impl SearchToolsService {
     /// adds a `#[macro_use] mod` or an include before the call: the added file
     /// can define a later macro of the same name, which shadows the earlier one
     /// in textual scope. A Complete answer holding only the old target is stale.
-    #[test]
-    #[hardwon(
-        "#11682: a macro call that already resolved stayed Complete after an overlay added a shadowing macro_use module or include"
-    )]
-    fn selected_rust_added_macro_scope_edge_reopens_a_macro_that_already_resolves() {
-        let mut stale = Vec::new();
-        for (kind, edge) in [
-            ("macro_use mod", "#[macro_use]\nmod macros;\n"),
-            ("include", "include!(\"macros.rs\");\n"),
-        ] {
-            let fixture = InlineTestProject::with_language(Language::Rust)
-                .file(
-                    "Cargo.toml",
-                    "[package]\nname = \"added_macro_shadow\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-                )
-                .file(
-                    "src/lib.rs",
-                    "macro_rules! m { () => {}; }\npub fn call() { m!(); }\n",
-                )
-                .file("src/macros.rs", "macro_rules! m { () => {}; }\n")
-                .build();
-            let disk = RustAnalyzer::new(fixture.project_dyn());
-            let before = "macro_rules! m { () => {}; }\npub fn call() { m!(); }\n";
-            let on_disk = overlay_lookup(&disk, &fixture, "src/lib.rs", before, "m");
-            assert!(
-                matches!(on_disk, RustDefinitionShadowResult::Complete { ref definitions, .. } if !definitions.is_empty()),
-                "{kind}: the macro resolves before the overlay: {on_disk:?}"
-            );
-            let lib =
-                format!("macro_rules! m {{ () => {{}}; }}\n{edge}pub fn call() {{ m!(); }}\n");
-            let selected = overlay_selected(&fixture, &disk, &[("src/lib.rs", lib.as_str())]);
-            let result = overlay_lookup(&selected, &fixture, "src/lib.rs", &lib, "m");
-            eprintln!("{kind}: {result:?}");
-            if matches!(result, RustDefinitionShadowResult::Complete { .. }) {
-                stale.push(kind);
-            }
-        }
-        assert!(
-            stale.is_empty(),
-            "Complete answers with the old target: {stale:?}"
-        );
-    }
-
-    /// An overlay that adds a module behind a cfg the selected configuration
-    /// cannot decide (`my_flag` is a custom atom, and an incomplete Cargo feature
-    /// set reads the same way) leaves the edge unknown. The persisted topology
-    /// has no gap for an edge it never held, so the reverse set must not come
-    /// back Complete without the caller that edge may mount.
-    #[test]
-    #[hardwon("#11682: an overlay-added edge under an unknown cfg was dropped, not opened")]
-    fn selected_rust_reverse_references_do_not_miss_a_caller_behind_an_unknown_cfg_edge() {
-        for (case, lib_added, extra_files) in [
-            (
-                "mod",
-                "pub fn top() {}\n#[cfg(my_flag)] mod caller;\n",
-                vec![("src/caller.rs", "pub fn call() { crate::top(); }\n")],
-            ),
-            (
-                "enclosing inline cfg",
-                "pub fn top() {}\n#[cfg(my_flag)] mod wrap { mod caller; }\n",
-                vec![("src/wrap/caller.rs", "pub fn call() { crate::top(); }\n")],
-            ),
-            (
-                "include under cfg",
-                "pub fn top() {}\n#[cfg(my_flag)] mod wrap { include!(\"caller.rs\"); }\n",
-                vec![("src/caller.rs", "pub fn call() { crate::top(); }\n")],
-            ),
-        ] {
-            let mut project = InlineTestProject::with_language(Language::Rust).file(
-                "Cargo.toml",
-                "[package]\nname = \"added_unknown\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", "pub fn top() {}\n");
-            for (path, source) in &extra_files {
-                project = project.file(*path, *source);
-            }
-            let fixture = project.build();
-            let disk = RustAnalyzer::new(fixture.project_dyn());
-            let target = disk
-                .all_declarations()
-                .find(|unit| unit.identifier() == "top")
-                .expect("disk target");
-            let caller = fixture.file(extra_files[0].0);
-            let added = overlay_selected(&fixture, &disk, &[("src/lib.rs", lib_added)]);
-            assert!(
-                !reverse_misses_caller(&added, &target, &caller),
-                "{case}: the overlay adds an edge that may mount the caller, yet the reverse set is complete without it"
-            );
-        }
-    }
-
     /// The files whose persisted placements the selection unplaces when the
     /// overlay removes `removed` from `fixture`, read from the fill's own relation.
     #[expect(
@@ -5236,15 +3773,17 @@ impl SearchToolsService {
         fixture: &crate::inline_project::BuiltInlineTestProject,
         removed: &str,
     ) -> Vec<String> {
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+        use brokk_bifrost_store::analyzer::store::resolution_selection::{
             SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
             SelectedResolutionOverlayMask,
         };
         let analyzer = fixture.workspace_analyzer(Default::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let workspace = {
             let conn = store.conn.lock().unwrap();
-            brokk_bifrost_analysis::analyzer::store::WorkspaceId(
+            brokk_bifrost_store::analyzer::store::WorkspaceId(
                 conn.query_row(
                     "SELECT workspace_id FROM workspace_heads WHERE lang='rust'",
                     [],
@@ -5364,310 +3903,15 @@ impl SearchToolsService {
                 .expect("disk target");
             let caller = fixture.file("src/caller.rs");
             // A file that no edge mounts is in no crate: Complete with no caller is right.
-            let control = overlay_selected(&fixture, &disk, &[("src/lib.rs", lib_control)]);
+            let control = edited_selected(&fixture, &disk, &[("src/lib.rs", lib_control)]);
             assert!(
                 reverse_misses_caller(&control, &target, &caller),
                 "{case}: an unmounted caller is correctly absent from a complete set"
             );
-            let added = overlay_selected(&fixture, &disk, &[("src/lib.rs", lib_added)]);
+            let added = edited_selected(&fixture, &disk, &[("src/lib.rs", lib_added)]);
             assert!(
                 !reverse_misses_caller(&added, &target, &caller),
                 "{case}: the overlay mounts the caller, yet the reverse set is complete without it"
-            );
-        }
-    }
-
-    #[test]
-    #[hardwon("#11682: package_contains denied a file an overlay mounted")]
-    fn selected_rust_package_contains_is_incomplete_for_an_added_edge_target() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"added_package_member\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", "pub fn root() {}\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let selected = overlay_selected(
-            &fixture,
-            &disk,
-            &[
-                ("src/lib.rs", "include!(\"foo.rs\");\npub fn root() {}\n"),
-                ("src/foo.rs", "pub fn added() {}\n"),
-                ("src/orphan.rs", "pub fn orphan() {}\n"),
-            ],
-        );
-        let _scope = AnalyzerQueryScope::new(&selected);
-
-        let added = selected
-            .package_view()
-            .contains(&fixture.file("src/foo.rs"), None)
-            .expect("added target membership");
-        assert!(!added.value, "new file has no persisted package row");
-        assert!(!added.complete, "the overlay edge makes absence unknown");
-
-        let orphan = selected
-            .package_view()
-            .contains(&fixture.file("src/orphan.rs"), None)
-            .expect("orphan membership");
-        assert!(!orphan.value, "orphan has no package membership");
-        assert!(orphan.complete, "no overlay edge targets the orphan");
-    }
-
-    /// A file included inside an inline module belongs to that inline module,
-    /// whose container has no opening file of its own. A `mod foo;` added to
-    /// such a file must still be an added edge: with its directories unknown
-    /// the edge keeps a NULL target, and with the host's directories known the
-    /// target files are named by the walk's rule (the including file's module
-    /// directory plus the inline chain).
-    #[test]
-    #[hardwon(
-        "#11682: a mod added in a file included inside an inline module produced no added edge"
-    )]
-    fn selected_rust_mod_added_in_a_file_included_in_an_inline_module_is_an_added_edge() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"added_in_included\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", "mod inl { include!(\"d.rs\"); }\nmod user;\n")
-            .file("src/d.rs", "pub fn d() {}\n")
-            .file("src/user.rs", "pub fn call() { crate::inl::foo::x(); }\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let user = "pub fn call() { crate::inl::foo::x(); }\n";
-        let selected = overlay_selected(
-            &fixture,
-            &disk,
-            &[
-                ("src/d.rs", "mod foo;\npub fn d() {}\n"),
-                ("src/inl/foo.rs", "pub fn x() {}\n"),
-            ],
-        );
-        let result = overlay_lookup(&selected, &fixture, "src/user.rs", user, "x");
-        eprintln!("added in included-in-inline: {result:?}");
-        assert!(
-            !complete_miss(&result),
-            "the included file mounts crate::inl::foo, so the lookup is not a proven absence: {result:?}"
-        );
-        let _scope = AnalyzerQueryScope::new(&selected);
-        let contains = selected
-            .package_view()
-            .contains(&fixture.file("src/inl/foo.rs"), None)
-            .expect("membership");
-        assert!(!contains.value && !contains.complete, "{contains:?}");
-    }
-
-    /// The inline step of the directory derivation matches a placement to its own
-    /// declaration by scope identity: one file can declare same-named inline
-    /// modules under different parents with different `#[path]` values, and only
-    /// the including module's directory is a candidate.
-    #[test]
-    #[hardwon(
-        "#11682: same-named inline modules in one file under different parents leaked each other's #[path] into an added edge's candidates"
-    )]
-    fn selected_rust_added_mod_in_an_inline_module_uses_only_its_own_declaration_path() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"same_named_inline\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file(
-                "src/lib.rs",
-                "mod a {\n    #[path = \"pa\"]\n    mod common { include!(\"d.rs\"); }\n}\n\
-                 mod b {\n    #[path = \"pb\"]\n    mod common {}\n}\n",
-            )
-            .file("src/d.rs", "pub fn d() {}\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let selected = overlay_selected(
-            &fixture,
-            &disk,
-            &[
-                ("src/d.rs", "mod foo;\npub fn d() {}\n"),
-                ("src/a/pa/foo.rs", "pub fn x() {}\n"),
-                ("src/a/pb/foo.rs", "pub fn y() {}\n"),
-                ("src/b/pb/foo.rs", "pub fn z() {}\n"),
-            ],
-        );
-        let _scope = AnalyzerQueryScope::new(&selected);
-        let contains = |rel: &str| {
-            let answer = selected
-                .package_view()
-                .contains(&fixture.file(rel), None)
-                .expect("membership");
-            assert!(!answer.value, "{rel}: no persisted package row");
-            answer.complete
-        };
-        assert!(
-            !contains("src/a/pa/foo.rs"),
-            "the including module's own directory"
-        );
-        assert!(
-            contains("src/a/pb/foo.rs"),
-            "the other `common`'s #[path] is not a candidate"
-        );
-        assert!(
-            contains("src/b/pb/foo.rs"),
-            "nor is a file below the other parent"
-        );
-    }
-
-    /// `contains` reads the added-edge relation directly and records no read of
-    /// it. That is safe because every reuse of its answer is bound to one
-    /// selection: the request memo is replaced at each outermost query scope
-    /// (`RustRouteRequestMemo`), the engine caches only the unit-row derivations
-    /// that `contains` composes with a fresh read of the relation (an overlay
-    /// authority retains no derivation: `derivation_host/authority.rs`
-    /// `retention_refusal`), and a recorded derivation read cannot be replayed
-    /// against an overlay head (`AnalyzerDerivations::replay` answers
-    /// `Missing`, which `read_verification.rs` turns into
-    /// `ReverseDependencyEvidenceMissing`).
-    /// This test follows the sequence the review asked about: the target is
-    /// queried while absent from every edge, then another file gains the edge,
-    /// on the same long-lived analyzer family, and the answer matches a fresh
-    /// analyzer's; the negative recorded first must not replay as unchanged.
-    #[test]
-    fn selected_rust_package_contains_follows_an_edge_another_file_gains_later() {
-        use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
-        use brokk_bifrost_analysis::analyzer::read_ledger::{
-            LookupKind, LookupQuestion, ReadKey, ReadLedger,
-        };
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"added_package_replay\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", "pub fn root() {}\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let foo = ("src/foo.rs", "pub fn foo() {}\n");
-        let edge = ("src/lib.rs", "mod foo;\npub fn root() {}\n");
-        let unmounted = overlay_selected(&fixture, &disk, &[foo]);
-        let mounted = overlay_selected(&fixture, &disk, &[edge, foo]);
-        let target = fixture.file("src/foo.rs");
-        let ledger = Arc::new(ReadLedger::new());
-        let first = {
-            let _scope = AnalyzerQueryScope::with_read_ledger(&unmounted, ledger.clone());
-            unmounted.package_view().contains(&target, None).unwrap()
-        };
-        assert!(
-            !first.value && first.complete,
-            "no edge reaches foo.rs: {first:?}"
-        );
-        // The same family, later: lib.rs gains `mod foo;`.
-        let later = {
-            let _scope = AnalyzerQueryScope::new(&mounted);
-            mounted.package_view().contains(&target, None).unwrap()
-        };
-        let fresh_disk = RustAnalyzer::new(fixture.project_dyn());
-        let fresh = overlay_selected(&fixture, &fresh_disk, &[edge, foo]);
-        let from_scratch = {
-            let _scope = AnalyzerQueryScope::new(&fresh);
-            fresh.package_view().contains(&target, None).unwrap()
-        };
-        assert!(
-            !later.complete,
-            "the added edge makes absence unknown: {later:?}"
-        );
-        assert_eq!(
-            (later.value, later.complete),
-            (from_scratch.value, from_scratch.complete),
-            "incremental and from-scratch answers agree"
-        );
-        // The negative recorded first names the file-units derivation; the overlay
-        // head cannot replay it, so a consumer that recorded it is invalidated.
-        let (kind, question, digest) = ledger
-            .keys()
-            .into_iter()
-            .find_map(|read| match read {
-                ReadKey::Lookup {
-                    kind: LookupKind::Derivation(kind),
-                    question: LookupQuestion::Derivation(question),
-                    digest,
-                } if kind.0 == "derivation:rust_file_units:v1" => Some((kind, question, digest)),
-                _ => None,
-            })
-            .expect("the negative records the file-units derivation");
-        let replayed = {
-            let _scope = AnalyzerQueryScope::new(&mounted);
-            IAnalyzer::derivations(&mounted)
-                .expect("derivation host")
-                .replay(&mounted, kind, &question)
-        };
-        assert_ne!(
-            replayed,
-            brokk_bifrost_analysis::analyzer::derivation_host::ReplayResult::Identity(
-                brokk_bifrost_semantic::analyzer::semantic::derivation::OutputIdentity(digest)
-            ),
-            "an overlay head must not replay the recorded negative as unchanged"
-        );
-    }
-
-    /// An added `mod x;` has no target file in any persisted row either, so the
-    /// fill names each file it can mount by the module walk's own path rule:
-    /// `x.rs` and `x/mod.rs` below the declaring module's directory, or the
-    /// `#[path]` value below the declaring file's directory.
-    #[test]
-    #[hardwon(
-        "#11682: package membership of a file mounted by an overlay-added `mod x;` was a complete negative"
-    )]
-    fn selected_rust_package_contains_is_incomplete_for_an_added_module_edge_target() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"added_package_module\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file("src/lib.rs", "mod api;\nmod nested;\npub fn root() {}\n")
-            .file("src/api.rs", "pub fn api() {}\n")
-            .file("src/nested/mod.rs", "pub fn nested() {}\n")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let selected = overlay_selected(
-            &fixture,
-            &disk,
-            &[
-                (
-                    "src/lib.rs",
-                    "mod api;\nmod nested;\nmod foo;\n#[path = \"x/y.rs\"]\nmod z;\npub fn root() {}\n",
-                ),
-                // A file module (`api.rs`) and a `mod.rs` module both open their
-                // children below their own module directory.
-                ("src/api.rs", "mod child;\npub fn api() {}\n"),
-                ("src/nested/mod.rs", "mod inner;\npub fn nested() {}\n"),
-                ("src/foo.rs", "pub fn foo() {}\n"),
-                ("src/x/y.rs", "pub fn y() {}\n"),
-                ("src/api/child.rs", "pub fn child() {}\n"),
-                ("src/nested/inner.rs", "pub fn inner() {}\n"),
-                ("src/orphan.rs", "pub fn orphan() {}\n"),
-                // `#[path]` replaces the name rule: `z.rs` is not a candidate.
-                ("src/z.rs", "pub fn z() {}\n"),
-            ],
-        );
-        let _scope = AnalyzerQueryScope::new(&selected);
-        let contains = |rel: &str| {
-            let answer = selected
-                .package_view()
-                .contains(&fixture.file(rel), None)
-                .expect("membership");
-            assert!(!answer.value, "{rel}: no persisted package row");
-            answer.complete
-        };
-        for mounted in [
-            "src/foo.rs",
-            "src/foo/mod.rs",
-            "src/x/y.rs",
-            "src/api/child.rs",
-            "src/api/child/mod.rs",
-            "src/nested/inner.rs",
-            "src/nested/inner/mod.rs",
-        ] {
-            assert!(!contains(mounted), "{mounted}: an added `mod` can mount it");
-        }
-        for unmounted in ["src/orphan.rs", "src/z.rs", "src/api/orphan.rs"] {
-            assert!(
-                contains(unmounted),
-                "{unmounted}: no added edge can mount it"
             );
         }
     }
@@ -5688,16 +3932,16 @@ fn selected_operation_jvm_hooks_preserve_explicit_model_authority() {
     use brokk_bifrost_analysis::analyzer::semantic_model::{
         ResolvedActiveSemanticModels, SemanticModelOverlay,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
-        SelectedResolutionStageOutcome, take_macro_frontier_cache_counts_for_test,
-    };
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
     use brokk_bifrost_analysis::analyzer::{
         AnalyzerConfig, Language, ReadKey, ReadLedger, WorkspaceAnalyzer,
     };
     use brokk_bifrost_core::cancellation::CancellationToken;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        SelectedResolutionStageOutcome, take_macro_frontier_cache_counts_for_test,
+    };
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use std::{path::Path, sync::Arc};
 
     // No JVM source is needed: selected provider discovery visits every linked hook.
@@ -5711,7 +3955,9 @@ fn selected_operation_jvm_hooks_preserve_explicit_model_authority() {
     let project = fixture.project_dyn();
     let context = ephemeral_store_context(project.as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
-    let store = Arc::clone(&context.store);
+    let store_owner = Arc::clone(&context.store);
+    let store =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_owner.as_ref());
     let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
         Arc::clone(&project),
         AnalyzerConfig::default(),
@@ -5804,4 +4050,114 @@ fn selected_operation_jvm_hooks_preserve_explicit_model_authority() {
         (1, 1),
         "the second operation must reuse the retained frontier"
     );
+}
+
+#[test]
+#[hardwon("#16949: concurrent tests attributed pending macro frontier drops to each other")]
+fn pending_macro_frontier_drops_follow_store_owner_across_threads() {
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
+    use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language, WorkspaceAnalyzer};
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        SelectedResolutionStageOutcome, take_pending_macro_frontier_drops_for_test,
+    };
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    use std::{
+        path::Path,
+        sync::{Arc, mpsc},
+    };
+
+    let fixture = || {
+        InlineTestProject::with_language(Language::Rust)
+        .file("Cargo.toml", "[package]\nname = \"drop_isolation\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+        .file("src/lib.rs", "macro_rules! identity { ($value:expr) => { $value }; } pub struct Item; pub fn run() { let _ = identity!(Item); }")
+        .build()
+    };
+    let prepare = |project: &Arc<dyn brokk_bifrost_core::analyzer::project::Project>| {
+        let context = ephemeral_store_context(project.as_ref()).unwrap();
+        let workspace_id = context.workspace_id.clone();
+        let store_owner = Arc::clone(&context.store);
+        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            Arc::clone(project),
+            AnalyzerConfig::default(),
+            context,
+        )
+        .unwrap();
+        (workspace, store_owner, workspace_id)
+    };
+    let drop_pending = |project: &Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
+                        workspace: &WorkspaceAnalyzer,
+                        store_owner: &_,
+                        workspace_id: &_| {
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_owner);
+        let analyzer = workspace.analyzer();
+        let cancellation = CancellationToken::new();
+        let snapshots = store
+            .workspace_snapshots_for_current_languages(workspace_id, &["rust".to_owned()])
+            .unwrap();
+        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+        let services = selected_analyzer_services_for_test(analyzer);
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("selected Rust operation must open")
+        };
+        let operation = (*operation).with_macro_frontier_reads(Box::new(analyzer));
+        assert!(
+            operation
+                .ensure_selected_rust_inputs(&cancellation)
+                .unwrap()
+        );
+        assert!(matches!(
+            operation
+                .prepare_selected_macro_frontiers_for_files(
+                    &[Path::new("src/lib.rs")],
+                    &cancellation
+                )
+                .unwrap(),
+            SelectedResolutionStageOutcome::Ready
+        ));
+        drop(operation);
+    };
+    assert_eq!(take_pending_macro_frontier_drops_for_test(), 0);
+    let own_fixture = fixture();
+    let own_project = own_fixture.project_dyn();
+    let (workspace, store, workspace_id) = prepare(&own_project);
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (read_tx, read_rx) = mpsc::channel();
+        let other = scope.spawn(move || {
+            let other_fixture = fixture();
+            let other_project = other_fixture.project_dyn();
+            let (workspace, store, workspace_id) = prepare(&other_project);
+            drop_pending(&other_project, &workspace, store.as_ref(), &workspace_id);
+            ready_tx.send(()).unwrap();
+            read_rx.recv().unwrap();
+            take_pending_macro_frontier_drops_for_test()
+        });
+        scope
+            .spawn(|| drop_pending(&own_project, &workspace, store.as_ref(), &workspace_id))
+            .join()
+            .unwrap();
+        ready_rx.recv().unwrap();
+        let own_count = take_pending_macro_frontier_drops_for_test();
+        read_tx.send(()).unwrap();
+        let other_count = other.join().unwrap();
+        assert_eq!(own_count, 1);
+        assert_eq!(other_count, 1);
+    });
 }

@@ -20,7 +20,10 @@ use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 
-use crate::java::graph_support::{JavaSource, resolve_java_lexical_type_name};
+use crate::java::graph_support::{
+    JavaSource, JavaTypeTier, java_on_demand_type_accessible, resolve_java_lexical_type_name,
+    resolve_java_type_tiers,
+};
 use crate::java::imports::non_static_import_path;
 use tree_sitter::Node;
 
@@ -416,6 +419,7 @@ pub fn java_direct_ancestors(
 /// bounds the hydration pass: `None` means the build stopped short and must not
 /// be published (issue #1748).
 pub fn build_java_direct_descendant_index<F, H>(
+    source: &dyn CodeUnitIndex,
     candidates: Vec<F>,
     hydrate: H,
     scope: &DescendantIndexScope<'_>,
@@ -474,6 +478,7 @@ where
     }
 
     let mut edges = Vec::new();
+    let mut scoped_open_candidates = Vec::new();
     for batch_start in (0..candidates.len()).step_by(HIERARCHY_FACT_BATCH_SIZE) {
         if scope.cancellation().is_cancelled() {
             return None;
@@ -489,14 +494,48 @@ where
             let descendant = u32::try_from(candidate_index)
                 .expect("Java hierarchy declarations must fit in a u32");
             for raw in facts.raw_supertypes().iter() {
-                let resolved = resolve_hierarchy_type_index(
+                let resolved = resolve_hierarchy_type_with(
                     raw,
                     candidate,
                     facts.imports(),
-                    &types_by_fq_name,
+                    |fq_name| hierarchy_type_index(&types_by_fq_name, fq_name),
+                    |targets| {
+                        let mut visible = Vec::new();
+                        for index in targets {
+                            let fq_name = candidates[index].declaration().fq_name();
+                            if let Some(index) = hierarchy_accessible_type_index(
+                                source,
+                                &candidates,
+                                &types_by_fq_name,
+                                &fq_name,
+                                candidate,
+                            ) && !visible.contains(&index)
+                            {
+                                visible.push(index);
+                            }
+                        }
+                        visible
+                    },
                 );
-                let Some(resolved) = resolved else {
-                    continue;
+                let resolved = match resolved {
+                    HierarchyTypeResolution::Resolved(index)
+                    | HierarchyTypeResolution::OnDemand(index) => index,
+                    HierarchyTypeResolution::AmbiguousWildcard(targets) => {
+                        for target in targets {
+                            let ancestor = same_source_hierarchy_identity(
+                                target,
+                                candidate,
+                                &candidates,
+                                &types_by_fq_name,
+                            );
+                            scoped_open_candidates.push((
+                                candidates[ancestor].declaration().clone(),
+                                candidate.clone(),
+                            ));
+                        }
+                        continue;
+                    }
+                    HierarchyTypeResolution::NoMatch => continue,
                 };
                 let ancestor = same_source_hierarchy_identity(
                     resolved,
@@ -516,11 +555,10 @@ where
         .into_iter()
         .map(|facts| facts.declaration().clone())
         .collect();
-    Some(DirectDescendantIndex::from_indexed_nodes(
-        nodes,
-        index_by_node,
-        edges,
-    ))
+    Some(
+        DirectDescendantIndex::from_indexed_nodes(nodes, index_by_node, edges)
+            .with_scoped_open_candidates(scoped_open_candidates),
+    )
 }
 
 /// Every admitted workspace Java type, hydrated with the facts its supertype
@@ -535,6 +573,68 @@ where
 pub struct JavaExternalRootHierarchyIndex<F> {
     candidates: Vec<F>,
     types_by_fq_name: HashMap<String, JavaHierarchyTypeBucket>,
+    retention_charge: brokk_bifrost_core::retention_budget::LazyRetentionCharge,
+}
+
+impl<F> brokk_bifrost_core::retention_budget::SelfCharged for JavaExternalRootHierarchyIndex<F> {
+    fn allocation_charge(&self) -> &brokk_bifrost_core::retention_budget::AllocationCharge {
+        self.retention_charge.allocation_charge()
+    }
+}
+
+impl<F> JavaExternalRootHierarchyIndex<F> {
+    pub fn estimated_retained_bytes_with(&self, weigh_fact: impl Fn(&F) -> usize) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let map_table = if self.types_by_fq_name.capacity() == 0 {
+            0
+        } else {
+            allocation_size(
+                self.types_by_fq_name
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, JavaHierarchyTypeBucket)>() + 1),
+            )
+        };
+        let map_entries: usize = self
+            .types_by_fq_name
+            .iter()
+            .map(|(fq_name, bucket)| {
+                allocation_size(fq_name.capacity()).saturating_add(allocation_size(
+                    bucket
+                        .declarations
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<usize>()),
+                ))
+            })
+            .fold(0usize, usize::saturating_add);
+        let candidates_bytes = allocation_size(
+            self.candidates
+                .capacity()
+                .saturating_mul(std::mem::size_of::<F>()),
+        )
+        .saturating_add(
+            self.candidates
+                .iter()
+                .map(|fact| weigh_fact(fact).saturating_sub(std::mem::size_of::<F>()))
+                .fold(0usize, usize::saturating_add),
+        );
+        allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
+            .saturating_add(candidates_bytes)
+            .saturating_add(map_table)
+            .saturating_add(map_entries)
+    }
+
+    pub fn charge_to_budget_with(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        weigh_fact: impl Fn(&F) -> usize,
+    ) -> bool {
+        self.retention_charge.ensure_charged(budget.owner_id(), || {
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                budget,
+                self.estimated_retained_bytes_with(weigh_fact),
+            )
+        })
+    }
 }
 
 impl<F: JavaHierarchyFact> JavaExternalRootHierarchyIndex<F> {
@@ -600,6 +700,7 @@ impl<F: JavaHierarchyFact> JavaExternalRootHierarchyIndex<F> {
         Ok(Self {
             candidates,
             types_by_fq_name,
+            retention_charge: Default::default(),
         })
     }
 
@@ -789,15 +890,47 @@ fn resolve_external_root_hierarchy_type(
     types_by_fq_name: &HashMap<String, JavaHierarchyTypeBucket>,
     external_root_fqn: &str,
 ) -> ExternalRootHierarchyResolution {
-    match resolve_hierarchy_type_with(raw_name, candidate, imports, |fq_name| {
-        hierarchy_type_index(types_by_fq_name, fq_name)
-            .map(HierarchyTypeTarget::Workspace)
-            .or_else(|| (fq_name == external_root_fqn).then_some(HierarchyTypeTarget::ExternalRoot))
-    }) {
-        HierarchyTypeResolution::Resolved(HierarchyTypeTarget::Workspace(index)) => {
+    // External dependency types are not in the workspace inventory. In this
+    // proof, a written wildcard remains a possible route even when an indexed
+    // workspace declaration is inaccessible or absent. When none resolves,
+    // preserve the existing later java.lang fallback.
+    let resolution = resolve_hierarchy_type_with(
+        raw_name,
+        candidate,
+        imports,
+        |fq_name| {
+            hierarchy_type_index(types_by_fq_name, fq_name)
+                .map(HierarchyTypeTarget::Workspace)
+                .or_else(|| {
+                    (fq_name == external_root_fqn).then_some(HierarchyTypeTarget::ExternalRoot)
+                })
+        },
+        |targets| targets,
+    );
+    if matches!(resolution, HierarchyTypeResolution::OnDemand(_)) {
+        let mut first_route: Option<String> = None;
+        for import in imports {
+            if import.is_wildcard
+                && let Some(path) = non_static_import_path(import)
+            {
+                let name = path.render_segments(".");
+                match &first_route {
+                    Some(first) if first != &name => {
+                        return ExternalRootHierarchyResolution::Ambiguous;
+                    }
+                    Some(_) => {}
+                    None => first_route = Some(name),
+                }
+            }
+        }
+    }
+    match resolution {
+        HierarchyTypeResolution::Resolved(HierarchyTypeTarget::Workspace(index))
+        | HierarchyTypeResolution::OnDemand(HierarchyTypeTarget::Workspace(index)) => {
             ExternalRootHierarchyResolution::Workspace(index)
         }
-        HierarchyTypeResolution::Resolved(HierarchyTypeTarget::ExternalRoot) => {
+        HierarchyTypeResolution::Resolved(HierarchyTypeTarget::ExternalRoot)
+        | HierarchyTypeResolution::OnDemand(HierarchyTypeTarget::ExternalRoot) => {
             ExternalRootHierarchyResolution::ExternalRoot
         }
         HierarchyTypeResolution::NoMatch => ExternalRootHierarchyResolution::NoMatch,
@@ -820,35 +953,19 @@ fn java_definition_sort_key(
     )
 }
 
-fn resolve_hierarchy_type_index(
-    raw_name: &str,
-    candidate: &CodeUnit,
-    imports: &[ImportInfo],
-    types_by_fq_name: &HashMap<String, JavaHierarchyTypeBucket>,
-) -> Option<usize> {
-    match resolve_hierarchy_type_with(raw_name, candidate, imports, |fq_name| {
-        hierarchy_type_index(types_by_fq_name, fq_name)
-    }) {
-        HierarchyTypeResolution::Resolved(index)
-        | HierarchyTypeResolution::AmbiguousWildcard(index) => Some(index),
-        HierarchyTypeResolution::NoMatch => None,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HierarchyTypeTarget {
     Workspace(usize),
     ExternalRoot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HierarchyTypeResolution<T> {
     Resolved(T),
-    /// More than one wildcard import could bind the spelling. The ordinary
-    /// workspace index preserves its historical first-known-target behavior;
-    /// an external-root proof must refuse because dependency types in the
-    /// other imported packages are not indexed.
-    AmbiguousWildcard(T),
+    /// A single indexed on-demand binding; external proofs also inspect routes.
+    OnDemand(T),
+    /// Multiple indexed on-demand bindings compete for the spelling.
+    AmbiguousWildcard(Vec<T>),
     NoMatch,
 }
 
@@ -856,11 +973,12 @@ enum HierarchyTypeResolution<T> {
 /// tiers. Both the ordinary workspace index and the external-root query use
 /// this function; only `target_by_fqn` differs, so import and lexical
 /// precedence cannot drift between the two paths.
-fn resolve_hierarchy_type_with<T: Copy>(
+fn resolve_hierarchy_type_with<T: Copy + PartialEq>(
     raw_name: &str,
     candidate: &CodeUnit,
     imports: &[ImportInfo],
     mut target_by_fqn: impl FnMut(&str) -> Option<T>,
+    mut filter_tied_targets: impl FnMut(Vec<T>) -> Vec<T>,
 ) -> HierarchyTypeResolution<T> {
     let normalized = raw_name.trim();
     if normalized.is_empty() {
@@ -873,84 +991,96 @@ fn resolve_hierarchy_type_with<T: Copy>(
         return HierarchyTypeResolution::Resolved(target);
     }
 
-    for fq_name in lexical_hierarchy_type_names(normalized, candidate) {
-        if let Some(target) = target_by_fqn(&fq_name) {
-            return HierarchyTypeResolution::Resolved(target);
-        }
-    }
-
     let package_name = candidate.package_name();
+    resolve_java_type_tiers(|tier| match tier {
+        JavaTypeTier::Lexical => {
+            for fq_name in lexical_hierarchy_type_names(normalized, candidate) {
+                if let Some(target) = target_by_fqn(&fq_name) {
+                    return Some(HierarchyTypeResolution::Resolved(target));
+                }
+            }
 
-    for import in imports {
-        let Some(import_path) = non_static_import_path(import) else {
-            continue;
-        };
-        if import.is_wildcard {
-            continue;
+            None
         }
-        let Some(imported_name) = import.identifier.as_deref() else {
-            continue;
-        };
-        if normalized == imported_name {
-            return target_by_fqn(&import_path.render_segments(".")).map_or(
-                HierarchyTypeResolution::NoMatch,
-                HierarchyTypeResolution::Resolved,
-            );
-        }
-        if let Some(rest) = normalized
-            .strip_prefix(imported_name)
-            .and_then(|rest| rest.strip_prefix('.'))
-        {
-            let nested_fqn = format!("{}.{rest}", import_path.render_segments("."));
-            return target_by_fqn(&nested_fqn).map_or(
-                HierarchyTypeResolution::NoMatch,
-                HierarchyTypeResolution::Resolved,
-            );
-        }
-    }
+        JavaTypeTier::SingleImport => {
+            for import in imports {
+                let Some(import_path) = non_static_import_path(import) else {
+                    continue;
+                };
+                if import.is_wildcard {
+                    continue;
+                }
+                let Some(imported_name) = import.identifier.as_deref() else {
+                    continue;
+                };
+                if normalized == imported_name {
+                    return Some(target_by_fqn(&import_path.render_segments(".")).map_or(
+                        HierarchyTypeResolution::NoMatch,
+                        HierarchyTypeResolution::Resolved,
+                    ));
+                }
+                if let Some(rest) = normalized
+                    .strip_prefix(imported_name)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                {
+                    let nested_fqn = format!("{}.{rest}", import_path.render_segments("."));
+                    return Some(target_by_fqn(&nested_fqn).map_or(
+                        HierarchyTypeResolution::NoMatch,
+                        HierarchyTypeResolution::Resolved,
+                    ));
+                }
+            }
 
-    let mut wildcard_names = Vec::new();
-    let mut first_wildcard_target = None;
-    for import in imports {
-        let Some(import_path) = non_static_import_path(import) else {
-            continue;
-        };
-        if !import.is_wildcard {
-            continue;
+            None
         }
-        let fqn = format!("{}.{normalized}", import_path.render_segments("."));
-        if !wildcard_names.contains(&fqn) {
-            wildcard_names.push(fqn.clone());
+        JavaTypeTier::SamePackage => {
+            let same_package_fqn = if package_name.is_empty() {
+                normalized.to_string()
+            } else {
+                format!("{package_name}.{normalized}")
+            };
+            if let Some(target) = target_by_fqn(&same_package_fqn) {
+                return Some(HierarchyTypeResolution::Resolved(target));
+            }
+            if package_name.is_empty()
+                && let Some(target) = target_by_fqn(normalized)
+            {
+                return Some(HierarchyTypeResolution::Resolved(target));
+            }
+            None
         }
-        if first_wildcard_target.is_none() {
-            first_wildcard_target = target_by_fqn(&fqn);
+        JavaTypeTier::OnDemand => {
+            let mut targets = Vec::new();
+            for import in imports {
+                let Some(import_path) = non_static_import_path(import) else {
+                    continue;
+                };
+                if !import.is_wildcard {
+                    continue;
+                }
+                let fqn = format!("{}.{normalized}", import_path.render_segments("."));
+                if let Some(target) = target_by_fqn(&fqn)
+                    && !targets.contains(&target)
+                {
+                    targets.push(target);
+                }
+            }
+            // A sole indexed binding keeps master behavior and does not read
+            // visibility metadata. Visibility is only needed to break a tie.
+            if targets.len() > 1 {
+                targets = filter_tied_targets(targets);
+            }
+            match targets.len() {
+                0 => None,
+                1 => Some(HierarchyTypeResolution::OnDemand(targets[0])),
+                _ => Some(HierarchyTypeResolution::AmbiguousWildcard(targets)),
+            }
         }
-    }
-    if let Some(target) = first_wildcard_target {
-        return if wildcard_names.len() == 1 {
-            HierarchyTypeResolution::Resolved(target)
-        } else {
-            HierarchyTypeResolution::AmbiguousWildcard(target)
-        };
-    }
-
-    let same_package_fqn = if package_name.is_empty() {
-        normalized.to_string()
-    } else {
-        format!("{package_name}.{normalized}")
-    };
-    if let Some(target) = target_by_fqn(&same_package_fqn) {
-        return HierarchyTypeResolution::Resolved(target);
-    }
-    if package_name.is_empty()
-        && let Some(target) = target_by_fqn(normalized)
-    {
-        return HierarchyTypeResolution::Resolved(target);
-    }
-    target_by_fqn(&format!("java.lang.{normalized}")).map_or(
-        HierarchyTypeResolution::NoMatch,
-        HierarchyTypeResolution::Resolved,
-    )
+        JavaTypeTier::JavaLang => {
+            target_by_fqn(&format!("java.lang.{normalized}")).map(HierarchyTypeResolution::Resolved)
+        }
+    })
+    .unwrap_or(HierarchyTypeResolution::NoMatch)
 }
 
 fn lexical_hierarchy_type_names(normalized: &str, candidate: &CodeUnit) -> Vec<String> {
@@ -967,6 +1097,39 @@ fn lexical_hierarchy_type_names(normalized: &str, candidate: &CodeUnit) -> Vec<S
         names.push(target.display_native(Language::Java, interner));
     }
     names
+}
+
+/// Prefer the normal representative when it is accessible, otherwise use an
+/// accessible declaration from the same fully qualified name bucket.
+fn hierarchy_accessible_type_index<F: JavaHierarchyFact>(
+    source: &dyn CodeUnitIndex,
+    candidates: &[F],
+    types_by_fq_name: &HashMap<String, JavaHierarchyTypeBucket>,
+    fq_name: &str,
+    importing: &CodeUnit,
+) -> Option<usize> {
+    let bucket = types_by_fq_name.get(fq_name)?;
+    let visible = |index: usize| {
+        java_on_demand_type_accessible(
+            source,
+            Some(importing.package_name()),
+            candidates[index].declaration(),
+        )
+    };
+    if visible(bucket.winner) {
+        return Some(bucket.winner);
+    }
+    bucket
+        .declarations
+        .iter()
+        .copied()
+        .filter(|&index| visible(index))
+        .min_by_key(|&index| {
+            java_definition_sort_key(
+                candidates[index].declaration(),
+                candidates[index].primary_range(),
+            )
+        })
 }
 
 fn hierarchy_type_index(

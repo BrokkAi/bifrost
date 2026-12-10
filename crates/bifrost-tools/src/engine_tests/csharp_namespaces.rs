@@ -1,18 +1,16 @@
 use crate::inline_project::InlineTestProject;
+use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
 use brokk_bifrost_analysis::analyzer::resolution::ResolutionLookupSemanticRecipe;
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
+use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
+use brokk_bifrost_core::{analyzer::Language, cancellation::CancellationToken};
+use brokk_bifrost_store::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
+use brokk_bifrost_store::analyzer::store::resolution_operation::{
     SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
     csharp_namespaces::probe_namespace_members,
 };
-use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
-use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec::{
-    encode_node, encode_semantic,
-};
-use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
-use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, WorkspaceAnalyzer};
-use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
-use brokk_bifrost_core::{analyzer::Language, cancellation::CancellationToken};
+use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+use brokk_bifrost_store::analyzer::store::resolution_stage::codec::{encode_node, encode_semantic};
 
 #[test]
 fn csharp_namespace_members_use_selected_names_and_exact_levels() {
@@ -42,7 +40,7 @@ fn csharp_namespace_members_use_selected_names_and_exact_levels() {
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = crate::engine_tests::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -54,7 +52,7 @@ fn csharp_namespace_members_use_selected_names_and_exact_levels() {
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let cancellation = CancellationToken::new();
     let project = fixture.project_dyn();
@@ -65,19 +63,20 @@ fn csharp_namespace_members_use_selected_names_and_exact_levels() {
             >(workspace.analyzer())
             .expect("C# analyzer"),
         );
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
             )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
         panic!("selected C# operation");
     };

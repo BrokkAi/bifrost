@@ -2,13 +2,16 @@
 
 use crate::CancellationToken;
 use crate::analyzer::ProjectFile;
-use crate::analyzer::resolution::fact_resolution::SelectedFactOperationBlueprint;
+use crate::analyzer::operation::stage::GraphStageOperation;
 use crate::analyzer::resolution::*;
 use crate::analyzer::resolution::{FactReferenceEdgeBatch, NativeReferenceEdgeBatchProjector};
 use crate::analyzer::store::resolution_operation::*;
 use crate::analyzer::store::*;
 use crate::hash::{HashMap, HashSet};
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+use brokk_bifrost_resolution_api::resolution::snapshot_api::{
+    SelectedFactResolutionBlueprintApi, SelectedFactResolutionBlueprintHandle,
+};
 
 pub(crate) struct GraphUnitFile<'a> {
     pub file: &'a ProjectFile,
@@ -23,7 +26,7 @@ pub(crate) trait GraphUnitRules {
 
     fn before_unit(
         &mut self,
-        _operation: &SelectedResolutionOperation<'_, '_>,
+        _operation: &dyn GraphStageOperation<'_>,
         _files: &[ProjectFile],
         _cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<()>> {
@@ -33,21 +36,26 @@ pub(crate) trait GraphUnitRules {
     /// None means this file contributes to an already prepared unit context.
     fn prepare_file_context(
         &mut self,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn GraphStageOperation<'_>,
         path: &str,
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<Option<SelectedResolutionContextSet>>>;
 
-    fn projection_memo<'a>(
+    /// Collect and register the unit's blueprint. JVM units collect through
+    /// their context-blueprint projection memo.
+    fn publish_context(
         &self,
-        _operation: &'a SelectedResolutionOperation<'_, '_>,
-    ) -> Option<&'a ContextBlueprintMemo> {
-        None
+        operation: &dyn GraphStageOperation<'_>,
+        context: SelectedResolutionContextInputs,
+        cancellation: &CancellationToken,
+        session: &ResolutionSession,
+    ) -> Result<Option<SelectedFactResolutionBlueprintHandle>> {
+        operation.publish_graph_context(context, cancellation, session)
     }
 
     fn with_unit_scope<T>(
         &self,
-        _operation: &SelectedResolutionOperation<'_, '_>,
+        _operation: &dyn GraphStageOperation<'_>,
         run: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         run()
@@ -56,8 +64,8 @@ pub(crate) trait GraphUnitRules {
     #[allow(clippy::too_many_arguments)]
     fn stage_unit_batches(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
-        blueprint: &SelectedFactOperationBlueprint,
+        operation: &dyn GraphStageOperation<'_>,
+        blueprint: &dyn SelectedFactResolutionBlueprintApi,
         files: &[GraphUnitFile<'_>],
         lexical: &dyn BatchResolutionFragmentSource,
         typed: &dyn SelectedTypedFactSource,
@@ -70,7 +78,7 @@ pub(crate) trait GraphUnitRules {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_unit_reference_edges(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn GraphStageOperation<'_>,
     rules: &mut impl GraphUnitRules,
     files: &[ProjectFile],
     maximum_batch_size: usize,
@@ -148,16 +156,14 @@ pub(crate) fn stage_unit_reference_edges(
             ));
         }
     };
-    let ready = operation.ready();
     rules.with_unit_scope(operation, || {
         // Publication keeps its own derivation session, as the old collect +
         // register chain did; projection and forward staging share a unit session.
-        let Some(blueprint) = ready.publish_prepared_context(
+        let Some(blueprint) = rules.publish_context(
+            operation,
             context,
             cancellation,
             &ResolutionSession::unbounded(),
-            rules.projection_memo(operation),
-            |blueprint| ready.register_context(blueprint, cancellation),
         )?
         else {
             return Ok(SelectedResolutionOperationOutcome::Cancelled(
@@ -196,18 +202,16 @@ pub(crate) fn stage_unit_reference_edges(
             .iter()
             .map(|file| file.fragment)
             .collect::<HashSet<_>>();
-        let lexical = ready
-            .lexical_source()
-            .with_forward_reference_fragments(&fragments);
-        let typed = ready.typed_source();
-        let observed_lexical = SeamProfiled::observing(&lexical);
-        let observed_typed = SeamProfiled::observing(&typed);
+        let lexical = operation.forward_lexical_source(&fragments);
+        let typed = operation.typed_source();
+        let observed_lexical = SeamProfiled::observing(&*lexical);
+        let observed_typed = SeamProfiled::observing(&*typed);
         let session = ResolutionSession::unbounded();
         let mut unprojected = Vec::new();
         let mut projection_cancelled = false;
         let mut summary = rules.stage_unit_batches(
             operation,
-            &blueprint,
+            blueprint.as_ref(),
             &unit_files,
             &observed_lexical,
             &observed_typed,
@@ -219,16 +223,13 @@ pub(crate) fn stage_unit_reference_edges(
                     projection_cancelled = true;
                     return Ok(());
                 }
-                let projection_facts = ready
-                    .lexical_source()
-                    .reference_projection_facts(batch, cancellation)?;
+                let projection_facts = operation.reference_projection_facts(batch, cancellation)?;
                 if cancellation.is_cancelled() {
                     projection_cancelled = true;
                     return Ok(());
                 }
-                let binding_declarations = ready
-                    .lexical_source()
-                    .binding_declaration_projection_facts(batch, cancellation)?;
+                let binding_declarations =
+                    operation.binding_declaration_projection_facts(batch, cancellation)?;
                 if cancellation.is_cancelled() {
                     projection_cancelled = true;
                     return Ok(());
@@ -271,23 +272,18 @@ pub(crate) fn stage_unit_reference_edges(
 }
 
 pub(crate) fn project_native_graph_definitions(
-    ready: &ReadySelectedResolution<'_, '_>,
+    operation: &dyn GraphStageOperation<'_>,
     edge_projector: &mut NativeReferenceEdgeBatchProjector<'_>,
     definitions: &[SemanticId],
     cancellation: &CancellationToken,
     projection_session: &ResolutionSession,
     unprojected_definitions: &mut Vec<SemanticId>,
 ) -> Result<bool> {
-    let selected_lexical = ready.lexical_source();
+    let Some(provenances) = operation.semantic_provenances(definitions, cancellation)? else {
+        return Ok(false);
+    };
     let mut source_definitions = Vec::new();
-    for &definition in definitions {
-        if cancellation.is_cancelled() {
-            return Ok(false);
-        }
-        let Some(provenance) = selected_lexical.semantic_provenance(definition, cancellation)?
-        else {
-            return Ok(false);
-        };
+    for (&definition, provenance) in definitions.iter().zip(provenances) {
         if matches!(provenance, SelectedSemanticProvenance::FragmentLocal(_)) {
             source_definitions.push(definition);
         } else {
@@ -298,77 +294,67 @@ pub(crate) fn project_native_graph_definitions(
         }
     }
     if !source_definitions.is_empty() {
-        match crate::analyzer::store::resolution_operation::native_units::project_native_definition_units(
-                            ready,
-                            &source_definitions,
-                            cancellation,
-                            projection_session,
-                        )? {
-                            SelectedNativeDefinitions::Ready(definitions) => {
-                                for (semantic, definition) in definitions {
-                                    match definition {
-                                        SelectedNativeDefinition::Unit(unit) => edge_projector
+        match operation.project_native_definition_units(
+            &source_definitions,
+            cancellation,
+            projection_session,
+        )? {
+            SelectedNativeDefinitions::Ready(definitions) => {
+                for (semantic, definition) in definitions {
+                    match definition {
+                        SelectedNativeDefinition::Unit(unit) => edge_projector
+                            .catalog_mut()
+                            .insert_graph_declaration(semantic, unit)?,
+                        SelectedNativeDefinition::Lexical(_)
+                        | SelectedNativeDefinition::Intrinsic { .. }
+                        | SelectedNativeDefinition::ExternalOwner { .. } => edge_projector
+                            .catalog_mut()
+                            .insert_out_of_graph_declaration(semantic),
+                    }
+                    edge_projector.mark_projected(semantic);
+                }
+            }
+            SelectedNativeDefinitions::Unavailable => {
+                for semantic in source_definitions {
+                    match operation.project_native_definition_units(
+                        std::slice::from_ref(&semantic),
+                        cancellation,
+                        projection_session,
+                    )? {
+                        SelectedNativeDefinitions::Ready(definitions) => {
+                            for (semantic, definition) in definitions {
+                                match definition {
+                                    SelectedNativeDefinition::Unit(unit) => edge_projector
+                                        .catalog_mut()
+                                        .insert_graph_declaration(semantic, unit)?,
+                                    SelectedNativeDefinition::Lexical(_)
+                                    | SelectedNativeDefinition::Intrinsic { .. }
+                                    | SelectedNativeDefinition::ExternalOwner { .. } => {
+                                        edge_projector
                                             .catalog_mut()
-                                            .insert_graph_declaration(semantic, unit)?,
-                                        SelectedNativeDefinition::Lexical(_)
-                                        | SelectedNativeDefinition::Intrinsic { .. }
-                                        | SelectedNativeDefinition::ExternalOwner { .. } => {
-                                            edge_projector
-                                                .catalog_mut()
-                                                .insert_out_of_graph_declaration(semantic)
-                                        }
-                                    }
-                                    edge_projector.mark_projected(semantic);
-                                }
-                            }
-                            SelectedNativeDefinitions::Unavailable => {
-                                for semantic in source_definitions {
-                                    match crate::analyzer::store::resolution_operation::native_units::project_native_definition_units(
-                                        ready,
-                                        std::slice::from_ref(&semantic),
-                                        cancellation,
-                                        projection_session,
-                                    )? {
-                                        SelectedNativeDefinitions::Ready(definitions) => {
-                                            for (semantic, definition) in definitions {
-                                                match definition {
-                                                    SelectedNativeDefinition::Unit(unit) => {
-                                                        edge_projector
-                                                            .catalog_mut()
-                                                            .insert_graph_declaration(
-                                                                semantic, unit,
-                                                            )?
-                                                    }
-                                                    SelectedNativeDefinition::Lexical(_)
-                                                    | SelectedNativeDefinition::Intrinsic {
-                                                        ..
-                                                    }
-                                                    | SelectedNativeDefinition::ExternalOwner {
-                                                        ..
-                                                    } => edge_projector
-                                                        .catalog_mut()
-                                                        .insert_out_of_graph_declaration(semantic),
-                                                }
-                                                edge_projector.mark_projected(semantic);
-                                            }
-                                        }
-                                        SelectedNativeDefinitions::Unavailable => {
-                                            edge_projector
-                                                .catalog_mut()
-                                                .insert_out_of_graph_declaration(semantic);
-                                            edge_projector.mark_projected(semantic);
-                                            unprojected_definitions.push(semantic);
-                                        }
-                                        SelectedNativeDefinitions::Cancelled => {
-                                            return Ok(false);
-                                        }
+                                            .insert_out_of_graph_declaration(semantic)
                                     }
                                 }
-                            }
-                            SelectedNativeDefinitions::Cancelled => {
-                                return Ok(false);
+                                edge_projector.mark_projected(semantic);
                             }
                         }
+                        SelectedNativeDefinitions::Unavailable => {
+                            edge_projector
+                                .catalog_mut()
+                                .insert_out_of_graph_declaration(semantic);
+                            edge_projector.mark_projected(semantic);
+                            unprojected_definitions.push(semantic);
+                        }
+                        SelectedNativeDefinitions::Cancelled => {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            SelectedNativeDefinitions::Cancelled => {
+                return Ok(false);
+            }
+        }
     }
     Ok(true)
 }

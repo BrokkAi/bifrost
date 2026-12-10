@@ -170,9 +170,7 @@ impl DispatchFamilyExternalRemainder {
 }
 
 pub(crate) fn family_locator_heap_bytes(locator: &SemanticLocator) -> usize {
-    std::mem::size_of_val(locator.declaration().segments())
-        + crate::analyzer::semantic::workspace_oracle::dispatch::semantic_locator_work(locator)
-            .owned_text_bytes
+    locator.retained_heap_bytes()
 }
 
 type FamilyInputReceipt =
@@ -390,6 +388,8 @@ pub(crate) fn capture_dispatch_family(
                 });
             }
         }
+        let family_excludes_sam_implementation = dispatch.family_excludes_sam_implementation();
+        dispatch.prove_singleton_family_target(family_excludes_sam_implementation);
         Ok(dispatch)
     });
     let mut outcome = match outcome {
@@ -619,11 +619,26 @@ impl DispatchFamilyEvidence {
 /// such as effective arity and receiver binding remain in the resolver's exact
 /// external-call proof and are required before an unmaterialized semantic
 /// locator can be minted.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResolverOwnedExternalCalleeIdentity {
     language: Language,
     owner_fqn: Box<str>,
     member: Box<str>,
+    ruby_is_static: Option<bool>,
+}
+
+impl std::fmt::Debug for ResolverOwnedExternalCalleeIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = formatter.debug_struct("ResolverOwnedExternalCalleeIdentity");
+        debug
+            .field("language", &self.language)
+            .field("owner_fqn", &self.owner_fqn)
+            .field("member", &self.member);
+        if let Some(domain) = self.ruby_is_static {
+            debug.field("ruby_is_static", &domain);
+        }
+        debug.finish()
+    }
 }
 
 impl ResolverOwnedExternalCalleeIdentity {
@@ -634,6 +649,7 @@ impl ResolverOwnedExternalCalleeIdentity {
             language: _,
             owner_fqn,
             member,
+            ruby_is_static: _,
         } = self;
         brokk_bifrost_core::allocation_size::allocation_size(owner_fqn.len())
             + brokk_bifrost_core::allocation_size::allocation_size(member.len())
@@ -657,7 +673,18 @@ impl ResolverOwnedExternalCalleeIdentity {
             language,
             owner_fqn,
             member,
+            ruby_is_static: None,
         }
+    }
+
+    pub fn with_ruby_member_domain(mut self, is_static: bool) -> Self {
+        assert_eq!(self.language, Language::Ruby);
+        self.ruby_is_static = Some(is_static);
+        self
+    }
+
+    pub const fn ruby_is_static(&self) -> Option<bool> {
+        self.ruby_is_static
     }
 
     pub const fn language(&self) -> Language {
@@ -680,7 +707,8 @@ impl ResolverOwnedExternalCalleeIdentity {
         // initializer target supplies the active constructor formals.
         let exact_callee = self.language == target.language().language()
             && self.owner_fqn.as_ref() == target.owner_fqn()
-            && self.member.as_ref() == target.member();
+            && self.member.as_ref() == target.member()
+            && self.ruby_is_static == target.ruby_is_static;
         let python_constructor = self.language == Language::Python
             && target.language().language() == Language::Python
             && target.has_resolver_owned_call_shape()
@@ -693,18 +721,56 @@ impl ResolverOwnedExternalCalleeIdentity {
     }
 }
 
-/// Why one boundary remains partial despite a proven target.
+/// Why one dispatch boundary remains partial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DispatchBoundaryPartialCause {
     ExternalBodyUnavailable,
+    ConsultedImportGap,
+    FieldCallableTargetsNotEnumerated,
+    /// A Python receiver prefix exceeded the deterministic exact-origin bound.
+    ReceiverPrefixBound,
+    Execution(crate::analyzer::read_ledger::DerivationExecutionCause),
+    ExecutionWithConsultedImportGap(crate::analyzer::read_ledger::DerivationExecutionCause),
 }
 
 impl DispatchBoundaryPartialCause {
-    pub const LABELS: &'static [&'static str] = &["external_body_unavailable"];
+    pub const LABELS: &'static [&'static str] = &[
+        "external_body_unavailable",
+        "consulted_import_gap",
+        "field_callable_targets_not_enumerated",
+        brokk_bifrost_core::analyzer::query_read_incomplete::PYTHON_RECEIVER_PREFIX_BOUND_REASON,
+        "execution",
+    ];
+
+    pub const fn execution_cause(
+        self,
+    ) -> Option<crate::analyzer::read_ledger::DerivationExecutionCause> {
+        match self {
+            Self::Execution(cause) | Self::ExecutionWithConsultedImportGap(cause) => Some(cause),
+            Self::ExternalBodyUnavailable
+            | Self::ConsultedImportGap
+            | Self::FieldCallableTargetsNotEnumerated
+            | Self::ReceiverPrefixBound => None,
+        }
+    }
+
+    pub const fn has_consulted_import_gap(self) -> bool {
+        matches!(
+            self,
+            Self::ConsultedImportGap | Self::ExecutionWithConsultedImportGap(_)
+        )
+    }
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::ExternalBodyUnavailable => "external_body_unavailable",
+            Self::ConsultedImportGap => "consulted_import_gap",
+            Self::FieldCallableTargetsNotEnumerated => "field_callable_targets_not_enumerated",
+            Self::ReceiverPrefixBound => {
+                brokk_bifrost_core::analyzer::query_read_incomplete::PYTHON_RECEIVER_PREFIX_BOUND_REASON
+            }
+            Self::Execution(_) => "execution",
+            Self::ExecutionWithConsultedImportGap(_) => "consulted_import_gap",
         }
     }
 }
@@ -730,6 +796,9 @@ pub struct DispatchBoundary {
     /// that let an activated authored summary bind by identity (#1978). It is
     /// mutually exclusive with `exact_external_target`.
     pub unmaterialized_external_target: Option<UnmaterializedExternalTarget>,
+    /// Separately certified implementation and its call shape. The declared
+    /// target above remains the authority for resolved-call consumers.
+    pub executed_external_target: Option<UnmaterializedExternalTarget>,
     pub proof: ProofStatus,
     pub completeness: EvidenceCompleteness,
     /// A typed cause only; a consumer must separately prove its discharge.
@@ -738,6 +807,10 @@ pub struct DispatchBoundary {
 }
 
 impl DispatchBoundary {
+    pub(crate) fn is_unnamed_external(&self) -> bool {
+        matches!(self.kind, DispatchBoundaryKind::External(None))
+    }
+
     /// Sufficient borrowed content correspondence; grants no admission authority.
     /// Executable handles retain their exact artifact and interpretation equality.
     #[doc(hidden)]
@@ -752,6 +825,7 @@ impl DispatchBoundary {
             external_callee_identity: l_external_callee_identity,
             exact_external_target: l_exact_external_target,
             unmaterialized_external_target: l_unmaterialized_external_target,
+            executed_external_target: l_executed_external_target,
             proof: l_proof,
             completeness: l_completeness,
             partial_cause: l_partial_cause,
@@ -763,6 +837,7 @@ impl DispatchBoundary {
             external_callee_identity: r_external_callee_identity,
             exact_external_target: r_exact_external_target,
             unmaterialized_external_target: r_unmaterialized_external_target,
+            executed_external_target: r_executed_external_target,
             proof: r_proof,
             completeness: r_completeness,
             partial_cause: r_partial_cause,
@@ -774,6 +849,7 @@ impl DispatchBoundary {
             && l_external_callee_identity == r_external_callee_identity
             && l_exact_external_target == r_exact_external_target
             && l_unmaterialized_external_target == r_unmaterialized_external_target
+            && l_executed_external_target == r_executed_external_target
             && l_proof == r_proof
             && l_completeness == r_completeness
             && l_partial_cause == r_partial_cause
@@ -805,6 +881,9 @@ impl DispatchBoundary {
         if let Some(target) = &self.unmaterialized_external_target {
             target.retained_heap(census);
         }
+        if let Some(target) = &self.executed_external_target {
+            target.retained_heap(census);
+        }
         if let ProofStatus::Unproven(reason) = &self.proof {
             census.owned_slice(reason.as_bytes());
         }
@@ -832,6 +911,10 @@ impl DispatchBoundary {
     /// (#1978).
     pub fn unmaterialized_external_target(&self) -> Option<&UnmaterializedExternalTarget> {
         self.unmaterialized_external_target.as_ref()
+    }
+
+    pub fn executed_external_target(&self) -> Option<&UnmaterializedExternalTarget> {
+        self.executed_external_target.as_ref()
     }
 
     /// Resolver-owned external owner/member identity, when the external
@@ -878,11 +961,60 @@ impl DispatchBoundary {
     /// provider-owned rows.
     #[doc(hidden)]
     pub fn validate_for_call(&self, call: &CallSiteHandle) -> Result<(), OracleContractError> {
+        if let Some(executed) = &self.executed_external_target {
+            let Some(declared) = &self.unmaterialized_external_target else {
+                return Err(OracleContractError::InvalidRelationIdentity);
+            };
+            if !matches!(self.kind, DispatchBoundaryKind::External(Some(_)))
+                || self.proof != ProofStatus::Proven
+                || executed.language() != SemanticLanguage::Standard(Language::Java)
+                || executed.member() != declared.member()
+                || executed.arity() != declared.arity()
+                || !executed.has_receiver()
+                || !executed.has_resolver_owned_call_shape()
+                || executed
+                    .selected_external_descriptor
+                    .as_ref()
+                    .is_none_or(|identity| {
+                        identity.owner.owner_fqn.as_ref() != executed.owner_fqn()
+                    })
+                || executed.declaration_is_abstract != Some(false)
+            {
+                return Err(OracleContractError::InvalidRelationIdentity);
+            }
+        }
         if self.partial_cause == Some(DispatchBoundaryPartialCause::ExternalBodyUnavailable)
             && (!matches!(self.kind, DispatchBoundaryKind::External(Some(_)))
                 || self.unmaterialized_external_target.is_none()
                 || self.proof != ProofStatus::Proven
                 || !matches!(self.completeness, EvidenceCompleteness::Partial(_)))
+        {
+            return Err(OracleContractError::InvalidRelationIdentity);
+        }
+        if self.partial_cause == Some(DispatchBoundaryPartialCause::ConsultedImportGap)
+            && (!matches!(self.kind, DispatchBoundaryKind::Unresolved)
+                || !matches!(self.completeness, EvidenceCompleteness::Partial(_)))
+        {
+            return Err(OracleContractError::InvalidRelationIdentity);
+        }
+        if self.partial_cause
+            == Some(DispatchBoundaryPartialCause::FieldCallableTargetsNotEnumerated)
+            && (!matches!(
+                self.kind,
+                DispatchBoundaryKind::Unresolved | DispatchBoundaryKind::Unmaterialized(_)
+            ) || !matches!(self.proof, ProofStatus::Unproven(_))
+                || !matches!(self.completeness, EvidenceCompleteness::Partial(_)))
+        {
+            return Err(OracleContractError::InvalidRelationIdentity);
+        }
+        if matches!(
+            self.partial_cause,
+            Some(
+                DispatchBoundaryPartialCause::Execution(_)
+                    | DispatchBoundaryPartialCause::ExecutionWithConsultedImportGap(_)
+            )
+        ) && (!matches!(self.kind, DispatchBoundaryKind::Unresolved)
+            || !matches!(self.completeness, EvidenceCompleteness::Partial(_)))
         {
             return Err(OracleContractError::InvalidRelationIdentity);
         }
@@ -982,6 +1114,43 @@ impl DispatchBoundary {
     }
 }
 
+/// Request-local dispatch evidence that is not part of the published answer.
+///
+/// The dispatch answer's provenance, candidates and boundaries describe the
+/// same semantic content whether or not a consumer reuses the callee-token
+/// lookup that produced them, so comparison ignores this carrier. It is
+/// consumed explicitly, never by copying it around.
+#[derive(Debug, Default)]
+pub struct DispatchCalleeBinding(
+    pub Option<Box<crate::analyzer::usages::call_relations::CalleeTokenBinding>>,
+);
+
+/// A carrier is request-local producer evidence. A copy of a `DispatchResult`
+/// must never carry it: any cache or pool that retains the copy would then be
+/// able to serve a stale callee answer to a later request. The original result
+/// keeps its carrier until the immediate source projection consumes it.
+impl Clone for DispatchCalleeBinding {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn callee_binding_clone_is_empty_for_test(
+    binding: crate::analyzer::usages::call_relations::CalleeTokenBinding,
+) -> bool {
+    let original = DispatchCalleeBinding(Some(Box::new(binding)));
+    original.clone().0.is_none()
+}
+
+impl PartialEq for DispatchCalleeBinding {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for DispatchCalleeBinding {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchResult {
     candidates: Box<[DispatchCandidate]>,
@@ -991,11 +1160,19 @@ pub struct DispatchResult {
     resolver_proved_no_callee: bool,
     returned_callable: Option<Box<ReturnedCallableProvenance>>,
     argument_callable: Option<Box<ArgumentCallableProvenance>>,
+    unmodeled_callbacks: Box<[UnmodeledCallbackProvenance]>,
     stable_package_values: Box<[StablePackageValueProvenance]>,
     member_field_anchor: Option<crate::analyzer::semantic::SourceAnchor>,
     member_receiver_preparation: Option<crate::analyzer::semantic::MemberReceiverPreparation>,
     family: Option<Box<DispatchFamilyEvidence>>,
+    /// Whether the owned producer proved that no SAM-synthesized class can
+    /// supply the called method. Set by the owned producer and read at the
+    /// capture seam; it is not published answer content. Defaults to false
+    /// (fail closed).
+    family_excludes_sam_implementation: bool,
     receiver_family_open: bool,
+    declared_receiver: Option<crate::analyzer::semantic::DeclaredReceiver>,
+    external_receiver_passing_record: Option<crate::analyzer::semantic::ReceiverOnlyRecord>,
 }
 
 pub(crate) struct DispatchResultParts {
@@ -1003,6 +1180,29 @@ pub(crate) struct DispatchResultParts {
     pub boundaries: Box<[DispatchBoundary]>,
     pub coverage: CandidateCoverage,
     pub family: Option<Box<DispatchFamilyEvidence>>,
+}
+
+/// The strongest coverage allowed by the retained boundary evidence.
+pub(crate) fn boundary_coverage_limit(
+    boundaries: &[DispatchBoundary],
+) -> Option<CandidateCoverage> {
+    if boundaries
+        .iter()
+        .any(|boundary| boundary.kind == DispatchBoundaryKind::Truncated)
+    {
+        Some(CandidateCoverage::Truncated)
+    } else if boundaries.iter().any(|boundary| {
+        boundary.is_unnamed_external()
+            || matches!(
+                boundary.kind,
+                DispatchBoundaryKind::Unresolved | DispatchBoundaryKind::HierarchyUnenumerated
+            )
+            || !matches!(boundary.proof, ProofStatus::Proven)
+    }) {
+        Some(CandidateCoverage::Open)
+    } else {
+        None
+    }
 }
 
 impl DispatchResult {
@@ -1018,11 +1218,16 @@ impl DispatchResult {
             resolver_proved_no_callee: l_resolver_proved_no_callee,
             returned_callable: l_returned_callable,
             argument_callable: l_argument_callable,
+            unmodeled_callbacks: l_unmodeled_callbacks,
             stable_package_values: l_stable_package_values,
             member_field_anchor: l_member_field_anchor,
             member_receiver_preparation: l_member_receiver_preparation,
             family: l_family,
+            family_excludes_sam_implementation: l_family_excludes_sam_implementation,
             receiver_family_open: l_receiver_family_open,
+            // Request-local producer evidence, not published content.
+            declared_receiver: l_declared_receiver,
+            external_receiver_passing_record: l_external_receiver_passing_record,
         } = self;
         let Self {
             candidates: r_candidates,
@@ -1032,11 +1237,15 @@ impl DispatchResult {
             resolver_proved_no_callee: r_resolver_proved_no_callee,
             returned_callable: r_returned_callable,
             argument_callable: r_argument_callable,
+            unmodeled_callbacks: r_unmodeled_callbacks,
             stable_package_values: r_stable_package_values,
             member_field_anchor: r_member_field_anchor,
             member_receiver_preparation: r_member_receiver_preparation,
             family: r_family,
+            family_excludes_sam_implementation: r_family_excludes_sam_implementation,
             receiver_family_open: r_receiver_family_open,
+            declared_receiver: r_declared_receiver,
+            external_receiver_passing_record: r_external_receiver_passing_record,
         } = other;
         let left = self.first_provenance();
         let right = other.first_provenance();
@@ -1071,18 +1280,24 @@ impl DispatchResult {
                 (Some(a), Some(b)) => a.has_same_content(b),
                 _ => false,
             }
+            && l_unmodeled_callbacks == r_unmodeled_callbacks
             && l_stable_package_values == r_stable_package_values
             && l_member_field_anchor == r_member_field_anchor
             && l_member_receiver_preparation == r_member_receiver_preparation
             // Family premises are published content: compare their digest.
             && l_family == r_family
+            && l_family_excludes_sam_implementation == r_family_excludes_sam_implementation
             && l_receiver_family_open == r_receiver_family_open
+            && l_declared_receiver == r_declared_receiver
+            && l_external_receiver_passing_record == r_external_receiver_passing_record
     }
 }
 
 impl DispatchResult {
     /// Publish a dispatch answer only after every retained arm has resolvable,
-    /// call-scoped provenance from one finite relation arena.
+    /// call-scoped provenance from one finite relation arena. Exhaustive
+    /// coverage requires every external boundary to be named and proven; workspace
+    /// candidates may themselves be unproven.
     pub fn new(
         call: &CallSiteHandle,
         candidates: Vec<DispatchCandidate>,
@@ -1144,25 +1359,20 @@ impl DispatchResult {
             resolver_proved_no_callee: false,
             returned_callable: None,
             argument_callable: None,
+            unmodeled_callbacks: Box::new([]),
             stable_package_values: Box::new([]),
             member_field_anchor: None,
             member_receiver_preparation: None,
             family: None,
+            family_excludes_sam_implementation: false,
             receiver_family_open: false,
+            declared_receiver: None,
+            external_receiver_passing_record: None,
         };
-        let has_unresolved = result.boundaries.iter().any(|boundary| {
-            matches!(
-                boundary.kind,
-                DispatchBoundaryKind::Unresolved | DispatchBoundaryKind::HierarchyUnenumerated
-            )
-        });
-        let has_truncated = result
-            .boundaries
-            .iter()
-            .any(|boundary| matches!(boundary.kind, DispatchBoundaryKind::Truncated));
-        if (has_unresolved && coverage == CandidateCoverage::Exhaustive)
-            || (has_truncated && coverage != CandidateCoverage::Truncated)
-        {
+        if boundary_coverage_limit(&result.boundaries).is_some_and(|limit| {
+            (limit == CandidateCoverage::Truncated && coverage != CandidateCoverage::Truncated)
+                || (limit == CandidateCoverage::Open && coverage == CandidateCoverage::Exhaustive)
+        }) {
             return Err(OracleContractError::InconsistentCoverage);
         }
         result.validate_provenance_for_call(call, false)?;
@@ -1215,10 +1425,19 @@ impl DispatchResult {
         {
             argument.retained_artifacts(census);
         }
+        if census.owned_slice(&self.unmodeled_callbacks) {
+            for callback in self.unmodeled_callbacks() {
+                census.procedure(callback.closure());
+            }
+        }
         if census.owned_slice(&self.stable_package_values) {
             for value in self.stable_package_values() {
                 value.retained_artifacts(census);
             }
+        }
+        if let Some(record) = &self.external_receiver_passing_record {
+            census.owned_slice(record.pack_digest.as_bytes());
+            census.owned_slice(record.record_id.as_bytes());
         }
         // member_field_anchor and member_receiver_preparation are inline IDs
         // and a payload-free enum; coverage and the refinement flags are inline.
@@ -1243,10 +1462,11 @@ impl DispatchResult {
     /// The sealed family when this answer's only weakness is runtime
     /// selection among its fully enumerated arms (#11296): every candidate is
     /// one materialized member with complete own evidence, and the family
-    /// accounts for every boundary. Each candidate stays an Unproven
-    /// may-target; only a consumer that analyzes every arm for one subject
-    /// may use this, and it must still reject cancelled or budget-limited
-    /// enclosing outcomes.
+    /// accounts for every boundary. A multi-arm answer keeps each candidate an
+    /// Unproven may-target; a one-arm family is already Proven at the capture
+    /// seam. A consumer that analyzes every arm for one subject may use this,
+    /// and it must still reject cancelled or budget-limited enclosing
+    /// outcomes.
     #[doc(hidden)]
     pub fn analyzed_family(&self) -> Option<&DispatchFamilyEvidence> {
         let family = self.family.as_deref()?;
@@ -1271,6 +1491,104 @@ impl DispatchResult {
                 .iter()
                 .all(|boundary| family.discharges(boundary)))
         .then_some(family)
+    }
+
+    /// Record the SAM-exclusion premise of a family staged by this answer:
+    /// true only when the producer proved no lambda, method reference, Kotlin
+    /// fun-interface conversion, or Scala function literal can supply the
+    /// called method. The capture seam consumes it; it is not part of the raw
+    /// answer, and false fails closed.
+    pub(crate) fn mark_family_excludes_sam_implementation(&mut self, value: bool) {
+        self.family_excludes_sam_implementation = value;
+    }
+
+    pub(crate) const fn family_excludes_sam_implementation(&self) -> bool {
+        self.family_excludes_sam_implementation
+    }
+
+    /// A sealed family with exactly one executable arm and a complete census
+    /// resolves runtime selection: its sole target is the only possible
+    /// implementation. This is the authoritative post-seal seam; every
+    /// independent binding, conversion, arity and outcome gap remains.
+    fn prove_singleton_family_target(&mut self, family_excludes_sam_implementation: bool) {
+        if !family_excludes_sam_implementation {
+            return;
+        }
+        let singleton = self.analyzed_family().is_some_and(|family| {
+            family
+                .membership()
+                .is_some_and(|membership| membership.members().len() == 1)
+        });
+        if !singleton {
+            return;
+        }
+        if self.candidates.len() != 1 {
+            return;
+        }
+        let candidate = &mut self.candidates[0];
+        let completeness = if candidate.partial_cause
+            == Some(brokk_bifrost_semantic::analyzer::semantic::oracle::dispatch::DispatchCandidatePartialCause::ImplementorIdentity)
+        {
+            EvidenceCompleteness::Complete
+        } else {
+            candidate.completeness.clone()
+        };
+        // Every retained provenance record must support the quality published.
+        // A partial record may still support the existing partial candidate.
+        if candidate.provenance.iter().all(|relation| {
+            relation
+                .record()
+                .supports_quality(&ProofStatus::Proven, &completeness)
+        }) {
+            candidate.proof = ProofStatus::Proven;
+            candidate.completeness = completeness;
+            if matches!(candidate.completeness, EvidenceCompleteness::Complete) {
+                candidate.partial_cause = None;
+            }
+        } else if candidate.provenance.iter().all(|relation| {
+            relation
+                .record()
+                .supports_quality(&ProofStatus::Proven, &candidate.completeness)
+        }) {
+            candidate.proof = ProofStatus::Proven;
+        }
+    }
+
+    /// Exercise a real sealed family after a second, independently partial
+    /// arrival names the same target. This constructs the pre-seal merge that
+    /// is difficult to express in a source fixture after declaration dedup.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn merge_partial_and_reprove_for_test(&mut self) {
+        use brokk_bifrost_semantic::analyzer::semantic::oracle::dispatch::DispatchCandidatePartialCause;
+        use brokk_bifrost_semantic::analyzer::semantic::workspace_oracle::dispatch::retain_dispatch_candidate;
+
+        assert!(self.analyzed_family().is_some());
+        assert_eq!(self.candidates.len(), 1);
+        let mut candidates = self.candidates.to_vec();
+        let candidate = &mut candidates[0];
+        candidate.proof = ProofStatus::Unproven("possible implementor".into());
+        candidate.completeness = EvidenceCompleteness::Partial("implementor identity".into());
+        candidate.partial_cause = Some(DispatchCandidatePartialCause::ImplementorIdentity);
+        let target = candidate.target().clone();
+        let other = DispatchCandidate::new(
+            target.clone(),
+            ProofStatus::Unproven("independent uncertainty".into()),
+            EvidenceCompleteness::Partial("independent incomplete evidence".into()),
+            std::iter::empty(),
+            OracleLimits::default(),
+        )
+        .expect("empty draft provenance fits");
+        let mut indexes = brokk_bifrost_core::hash::HashMap::default();
+        indexes.insert(target, 0);
+        assert!(!retain_dispatch_candidate(
+            &mut candidates,
+            &mut indexes,
+            other,
+            1
+        ));
+        self.candidates = candidates.into_boxed_slice();
+        self.prove_singleton_family_target(true);
     }
 
     /// The producer supplies the full declaration inventory independently of
@@ -1413,6 +1731,35 @@ impl DispatchResult {
         self.receiver_family_open
     }
 
+    pub(crate) fn mark_external_receiver_passing_record(
+        &mut self,
+        record: Option<crate::analyzer::semantic::ReceiverOnlyRecord>,
+    ) {
+        self.external_receiver_passing_record = record;
+    }
+
+    /// Receiver-only record selected by the exact modeled dispatch.
+    pub fn external_receiver_passing_record(
+        &self,
+    ) -> Option<&crate::analyzer::semantic::ReceiverOnlyRecord> {
+        self.external_receiver_passing_record.as_ref()
+    }
+
+    pub(crate) fn mark_declared_receiver(
+        &mut self,
+        declared: Option<crate::analyzer::semantic::DeclaredReceiver>,
+    ) {
+        self.declared_receiver = declared;
+    }
+
+    /// The receiver form the resolver's one selected member declares, with
+    /// the `Deref` steps that reach it. Call-wide: it does not depend on
+    /// which candidates the answer enumerates. Absent for a typed self, an
+    /// unproven selection or a language that reports none.
+    pub const fn declared_receiver(&self) -> Option<crate::analyzer::semantic::DeclaredReceiver> {
+        self.declared_receiver
+    }
+
     pub(crate) fn mark_complete_receiver_hint_refinable(&mut self) {
         debug_assert!(!self.coverage.is_exhaustive());
         self.complete_receiver_hint_refinable = true;
@@ -1438,6 +1785,19 @@ impl DispatchResult {
     /// Exact candidate-specific callback argument proof, when established.
     pub fn argument_callable(&self) -> Option<&ArgumentCallableProvenance> {
         self.argument_callable.as_deref()
+    }
+
+    /// Local closures passed to this call that its unseen callee may invoke.
+    /// Empty unless the call has no candidate body and its language admits
+    /// such entry ([`crate::analyzer::languages::LanguageSupport::unmodeled_callback_entry`]).
+    pub fn unmodeled_callbacks(&self) -> &[UnmodeledCallbackProvenance] {
+        &self.unmodeled_callbacks
+    }
+
+    pub(crate) fn mark_unmodeled_callbacks(&mut self, callbacks: Vec<UnmodeledCallbackProvenance>) {
+        assert!(self.candidates.is_empty());
+        assert!(self.unmodeled_callbacks.is_empty());
+        self.unmodeled_callbacks = callbacks.into_boxed_slice();
     }
 
     pub(crate) fn mark_argument_callable(&mut self, proof: ArgumentCallableProvenance) {

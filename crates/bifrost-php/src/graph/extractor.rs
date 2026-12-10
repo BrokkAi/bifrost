@@ -6,9 +6,9 @@ use crate::graph::PhpGraphSource;
 use crate::graph::hits::{push_hit, push_hit_range, push_import_hit, push_self_receiver_hit_range};
 use crate::graph::resolver::{
     PhpHierarchyIndex, TargetKind, TargetSpec, enclosing_owner_fq_name_at,
-    is_const_declaration_name, is_function_call_name, is_member_or_scoped_access_name,
-    is_object_creation_type_name, node_text, qualified_candidate_text, receiver_type_matches,
-    static_receiver_matches, static_scope_member_matches,
+    is_bare_constant_reference, is_function_call_name, is_object_creation_type_name, node_text,
+    qualified_candidate_text, receiver_type_matches, static_receiver_matches,
+    static_scope_member_matches,
 };
 use crate::graph::syntax::{
     assignment_parts, assignment_value_type_fq_name, captured_local_scope_bindings,
@@ -22,10 +22,21 @@ use brokk_bifrost_core::analyzer::ProjectFile;
 use brokk_bifrost_core::analyzer::tree_walk::subtree_contains;
 use brokk_bifrost_core::analyzer::usages::local_inference::LocalInferenceEngine;
 use brokk_bifrost_core::analyzer::usages::model::UsageHit;
-use brokk_bifrost_core::text_utils::compute_line_starts;
+use brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure;
+use brokk_bifrost_core::analyzer::usages::parsed_tree::{
+    ParseSpec, UsageCandidateParse, parse_usage_candidate,
+};
+use brokk_bifrost_core::cancellation::CancellationToken;
 use std::collections::BTreeSet;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
+/// Why [`scan_file`] could not scan a candidate file.
+pub enum PhpScanStop {
+    Omitted(SourceAcquisitionFailure),
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn scan_file(
     php: &dyn PhpSource,
     analyzer: PhpGraphSource<'_>,
@@ -33,36 +44,52 @@ pub fn scan_file(
     spec: &TargetSpec,
     hierarchy: &PhpHierarchyIndex,
     hits: &mut BTreeSet<UsageHit>,
-) {
-    let Ok(source) = php.project().read_source(file) else {
-        return;
-    };
-    if source.is_empty() {
-        return;
+    cancellation: &CancellationToken,
+) -> Result<(), PhpScanStop> {
+    let source = php
+        .project()
+        .read_source(file)
+        .map_err(|error| format!("project source read failed: {error}"));
+    if source.as_ref().is_ok_and(String::is_empty) && !cancellation.is_cancelled() {
+        return Ok(());
     }
 
-    let mut parser = Parser::new();
-    if parser
-        .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
-        .is_err()
-    {
-        return;
-    }
-    let Some(tree) = parser.parse(source.as_str(), None) else {
-        return;
+    let language = tree_sitter_php::LANGUAGE_PHP.into();
+    let parsed = match parse_usage_candidate(
+        analyzer.index,
+        file,
+        source.map(std::borrow::Cow::Owned),
+        "php:whole",
+        ParseSpec::whole(&language),
+        cancellation,
+    ) {
+        UsageCandidateParse::Parsed(parsed) => parsed,
+        UsageCandidateParse::Omitted(failure) => return Err(PhpScanStop::Omitted(failure)),
+        UsageCandidateParse::Cancelled => return Err(PhpScanStop::Cancelled),
     };
+    let source = parsed.source();
+    let tree = parsed.tree();
 
     if matches!(spec.kind, TargetKind::Method | TargetKind::Field)
-        && !contains_member_reference_candidate(tree.root_node(), &source, spec)
+        && !contains_member_reference_candidate(tree.root_node(), source, spec)
     {
-        return;
+        return Ok(());
     }
 
-    let Some(contexts) = PhpFileContextIndex::from_tree(tree.root_node(), &source, || true) else {
-        return;
+    let Some(contexts) =
+        PhpFileContextIndex::from_tree(tree.root_node(), source, || !cancellation.is_cancelled())
+    else {
+        return Err(if cancellation.is_cancelled() {
+            PhpScanStop::Cancelled
+        } else {
+            PhpScanStop::Omitted(SourceAcquisitionFailure {
+                file: file.clone(),
+                detail: "PHP file context unavailable".into(),
+            })
+        });
     };
 
-    let line_starts = compute_line_starts(&source);
+    let line_starts = parsed.line_starts();
     if matches!(
         spec.kind,
         TargetKind::Constructor | TargetKind::Method | TargetKind::Field
@@ -72,8 +99,8 @@ pub fn scan_file(
             tree.root_node(),
             analyzer,
             file,
-            &source,
-            &line_starts,
+            source,
+            line_starts,
             &contexts,
             hierarchy,
             spec,
@@ -86,13 +113,14 @@ pub fn scan_file(
             tree.root_node(),
             analyzer,
             file,
-            &source,
-            &line_starts,
+            source,
+            line_starts,
             &contexts,
             spec,
             hits,
         );
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -348,16 +376,10 @@ fn is_constant_reference(
     ctx: &PhpFileContext,
     spec: &TargetSpec,
 ) -> bool {
-    if !is_reference_context(node) {
+    if !is_reference_context(node) || !is_bare_constant_reference(node) {
         return false;
     }
     let raw = qualified_candidate_text(node, source);
-    if is_function_call_name(node)
-        || is_member_or_scoped_access_name(node)
-        || is_const_declaration_name(node)
-    {
-        return false;
-    }
     resolve_php_constant(&raw, ctx)
         .is_some_and(|candidates| bound_callable(&candidates, analyzer) == spec.target_fq_name)
 }

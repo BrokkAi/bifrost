@@ -1,6 +1,77 @@
+use brokk_bifrost_core::gitblob::LiveOidOutcome;
+use rayon::prelude::*;
+
+#[derive(Default)]
+struct ParsedUsageMemo {
+    regions: crate::analyzer::request_private_regions::RequestPrivateRegions<
+        ParsedUsageKey,
+        ParsedUsageEntry,
+    >,
+}
+impl brokk_bifrost_core::analyzer::outer_request::RequestResource for ParsedUsageMemo {
+    fn close(&self) {
+        self.regions.close();
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ParsedUsageKey {
+    file: ProjectFile,
+    oid: crate::analyzer::semantic::ContentIdentity,
+    spec: &'static str,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ParsedUsageKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.file.retained_bytes()
+    }
+}
+
+struct ParsedUsageEntry {
+    parsed: brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeFile,
+    tree_bytes: usize,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ParsedUsageEntry {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.parsed.source.capacity()
+            + self.parsed.line_starts.capacity() * std::mem::size_of::<usize>()
+            + self.tree_bytes
+    }
+}
+
+/// Requested native bytes one parsed Tree-sitter tree keeps alive, on the
+/// calibrated estimate in `.agents/docs/architecture-and-analyzer-store.md`
+/// ("Native syntax byte estimate", #11511): `32 * decoded_length + 2048`
+/// plus one `TSRange` per included range. It is an empirical estimate of
+/// live requested bytes, not allocator overhead, RSS or an upper bound. The
+/// source text and line table are charged separately by their owner.
+fn native_syntax_tree_bytes(decoded_length: usize, included_ranges: usize) -> usize {
+    decoded_length
+        .saturating_mul(32)
+        .saturating_add(2048)
+        .saturating_add(
+            included_ranges.saturating_mul(std::mem::size_of::<tree_sitter::ffi::TSRange>()),
+        )
+}
+
+struct ParsedUsageHandle(brokk_bifrost_core::retention_budget::BudgetedValue<ParsedUsageEntry>);
+
+impl brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle for ParsedUsageHandle {
+    fn source(&self) -> &str {
+        &self.0.parsed.source
+    }
+    fn tree(&self) -> &tree_sitter::Tree {
+        &self.0.parsed.tree
+    }
+    fn line_starts(&self) -> &[usize] {
+        &self.0.parsed.line_starts
+    }
+}
 /// Record all positive and negative inputs to a language's identity walk.
-pub fn record_identity_walk_inputs<'a, A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub fn record_identity_walk_inputs<'a>(
+    analyzer: &TreeSitterAnalyzerCore,
     language: Language,
     inputs: impl IntoIterator<Item = &'a brokk_bifrost_core::analyzer::project::IdentityWalkInput>,
 ) {
@@ -9,21 +80,51 @@ pub fn record_identity_walk_inputs<'a, A: LanguageAdapter>(
         language,
         analyzer.project().root(),
         inputs,
-        |file, expected| analyzer.workspace_package_identity_input_content_digest(file) == expected,
+        |file| analyzer.workspace_package_identity_input_answer(file),
     );
 }
 
+/// The generation's captured answer for one identity-walk path: the digest of
+/// the bytes it read, or a proven absence. A receipt recorded from a later live
+/// probe could name a manifest the generation never saw; the walk therefore
+/// compares its live answer with this one and fails closed on disagreement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityWalkAnswer {
+    /// The generation read these bytes; `content_digest` is their SHA-256.
+    Present { content_digest: [u8; 32] },
+    /// The generation proved the path absent.
+    Absent,
+}
+
 /// Attribute a probe to the lexical root under which it was performed.
+///
+/// Every identity walk names project metadata (a Cargo manifest, a `go.mod`,
+/// a `vendor/modules.txt`, a toolchain or Cargo configuration file), so its
+/// inputs are recorded as build-authority metadata reads. A historical subset
+/// has no build authority to ask, so its walk keeps the ordinary selected-view
+/// file and absent-path keys it can actually prove.
+///
+/// `captured_answer` is the generation's own answer for the probed path. A
+/// metadata receipt is only recorded when the live walk agrees with it; a
+/// manifest that appeared after the generation was built is unattributed, so
+/// an old declaration set can never certify its new blob.
 pub fn record_owned_identity_walk_inputs<'a>(
     analyzer: &dyn crate::analyzer::IAnalyzer,
     language: Language,
     owner: &std::path::Path,
     inputs: impl IntoIterator<Item = &'a brokk_bifrost_core::analyzer::project::IdentityWalkInput>,
-    agrees_with_selected_input: impl Fn(&ProjectFile, Option<[u8; 32]>) -> bool,
+    captured_answer: impl Fn(&ProjectFile) -> Option<IdentityWalkAnswer>,
 ) {
     use crate::analyzer::ReadKey;
     use brokk_bifrost_core::analyzer::project::IdentityWalkInput;
     let root = analyzer.project().root();
+    let authority_available = !matches!(
+        analyzer.project().build_authority(),
+        brokk_bifrost_core::analyzer::project::ProjectBuildAuthority::MissingRevision
+    );
+    let legacy_receipts =
+        crate::analyzer::workspace_authority::writes_legacy_metadata_receipts(root);
+    let metadata_authority = authority_available && !legacy_receipts;
     for input in inputs {
         let (rel_path, digest) = match input {
             IdentityWalkInput::File {
@@ -43,23 +144,150 @@ pub fn record_owned_identity_walk_inputs<'a>(
             continue;
         };
         let file = ProjectFile::new(root, relative);
-        if !agrees_with_selected_input(&file, digest) {
-            analyzer.record_unattributed_read();
+        // Go supplies the exact observation used for placement. Compare that
+        // observation to the current build authority, not to a second map
+        // reconstructed from the workspace listing after hydration.
+        if language == Language::Go {
+            use crate::analyzer::read_ledger::MetadataPathState;
+            let expected = match input {
+                IdentityWalkInput::File { blob, .. } => MetadataPathState::Present(
+                    git2::Oid::from_bytes(blob).expect("identity input blob width"),
+                ),
+                IdentityWalkInput::PathAbsent { .. } => MetadataPathState::Absent,
+                IdentityWalkInput::Unavailable => unreachable!(),
+            };
+            // Attribute the resolved metadata key below, not the intermediate
+            // source read used to check it. A fixed source subset refuses that
+            // read before its authority proves a nonmember absent.
+            let current = without_project_reads(|| {
+                crate::analyzer::workspace_authority::resolve_metadata_path(
+                    analyzer.project_for_language(language),
+                    file.rel_path(),
+                )
+            });
+            if !authority_available || current != Ok(expected) {
+                analyzer.record_unattributed_read();
+                continue;
+            }
+            let rel = crate::path_utils::rel_path_string(&file);
+            let key = if legacy_receipts {
+                match expected {
+                    MetadataPathState::Present(blob) => ReadKey::file(
+                        language,
+                        rel,
+                        blob,
+                        brokk_bifrost_core::gitblob::ParseVariant::Empty,
+                    ),
+                    MetadataPathState::Absent => ReadKey::path_absent(language, rel),
+                }
+            } else {
+                crate::analyzer::workspace_authority::metadata_read_key(language, &rel, expected)
+            };
+            analyzer.record_read(key);
+            continue;
+        }
+        let captured = captured_answer(&file);
+        if metadata_authority {
+            let proven = match (captured, input) {
+                (
+                    Some(IdentityWalkAnswer::Present {
+                        content_digest: captured,
+                    }),
+                    IdentityWalkInput::File {
+                        content_digest: live,
+                        ..
+                    },
+                ) => captured == *live,
+                (Some(IdentityWalkAnswer::Absent), IdentityWalkInput::PathAbsent { .. }) => true,
+                _ => false,
+            };
+            if !proven {
+                // The generation's answer and the live walk disagree, or the
+                // generation never captured this path. Neither can be
+                // attributed, and the live answer must not be recorded.
+                analyzer.record_unattributed_read();
+                continue;
+            }
+        } else {
+            // The legacy selected-view receipt additionally requires the
+            // selected view to account for the path.
+            let captured_digest = match captured {
+                Some(IdentityWalkAnswer::Present { content_digest }) => Some(content_digest),
+                _ => None,
+            };
+            if captured_digest != digest {
+                analyzer.record_unattributed_read();
+            }
         }
         let rel = crate::path_utils::rel_path_string(&file);
-        match input {
-            IdentityWalkInput::File { blob, .. } => analyzer.record_read(ReadKey::file(
-                language,
-                rel,
-                git2::Oid::from_bytes(blob).expect("identity input blob width"),
-                brokk_bifrost_core::gitblob::ParseVariant::Empty,
-            )),
+        let key = match input {
+            IdentityWalkInput::File { blob, .. } => {
+                let blob = git2::Oid::from_bytes(blob).expect("identity input blob width");
+                if metadata_authority {
+                    crate::analyzer::workspace_authority::metadata_read_key(
+                        language,
+                        &rel,
+                        crate::analyzer::read_ledger::MetadataPathState::Present(blob),
+                    )
+                } else {
+                    ReadKey::file(
+                        language,
+                        rel,
+                        blob,
+                        brokk_bifrost_core::gitblob::ParseVariant::Empty,
+                    )
+                }
+            }
             IdentityWalkInput::PathAbsent { .. } => {
-                analyzer.record_read(ReadKey::path_absent(language, rel))
+                if metadata_authority {
+                    crate::analyzer::workspace_authority::metadata_read_key(
+                        language,
+                        &rel,
+                        crate::analyzer::read_ledger::MetadataPathState::Absent,
+                    )
+                } else {
+                    ReadKey::path_absent(language, rel)
+                }
             }
             IdentityWalkInput::Unavailable => unreachable!(),
+        };
+        analyzer.record_read(key);
+    }
+}
+
+/// Capture only proven ancestor absences for newly indexed Rust sources.
+/// A partial listing cannot establish absence; the build authority must answer.
+fn rust_added_identity_absences(
+    project: &dyn Project,
+    added: &[ProjectFile],
+) -> HashMap<ProjectFile, IdentityWalkAnswer> {
+    use crate::analyzer::read_ledger::MetadataPathState;
+    let mut answers = HashMap::default();
+    for file in added {
+        let mut directory = file
+            .rel_path()
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        loop {
+            let manifest = directory.join("Cargo.toml");
+            if crate::analyzer::workspace_authority::resolve_metadata_path(project, &manifest)
+                == Ok(MetadataPathState::Absent)
+            {
+                answers.insert(
+                    ProjectFile::new(project.root(), manifest),
+                    IdentityWalkAnswer::Absent,
+                );
+            }
+            if directory.as_os_str().is_empty() {
+                break;
+            }
+            let Some(parent) = directory.parent() else {
+                break;
+            };
+            directory = parent;
         }
     }
+    answers
 }
 
 #[derive(Debug)]
@@ -82,6 +310,7 @@ use brokk_bifrost_core::gitblob::BlobKey;
 use brokk_bifrost_core::retention_budget::{
     Accounted, BudgetRegion, Retained, RetainedBytes, RetentionBudget, SharedAllocation,
 };
+use brokk_bifrost_resolution_api::store_residual_api::UpdateProjectionReadApi;
 use brokk_bifrost_rust::cargo_routes::is_rust_listing_path;
 // The traversal primitives and the two byte-range readers below them are pure
 // tree-sitter node arithmetic, so they live in `brokk-bifrost-core` and are
@@ -127,10 +356,10 @@ use crate::analyzer::common::{
 use crate::analyzer::without_project_reads;
 
 use crate::analyzer::fq_name::absent_segment_separators;
-use crate::analyzer::pool_memo::{KeyedPoolSafeMemo, install_on_dedicated_build_pool};
+use crate::analyzer::pool_memo::KeyedPoolSafeMemo;
 use crate::analyzer::project::{
-    IgnoreRulesEvidence, ObservedWorkspaceFileListing, OverlayRevision, ProjectSourceOrigin,
-    ProjectSourceSnapshot, RetainedIgnoreObservation, SharedWorkspaceFileListing,
+    IgnoreRulesEvidence, ObservedWorkspaceFileListing, ProjectSourceSnapshot,
+    RetainedIgnoreObservation, SharedWorkspaceFileListing,
 };
 use crate::analyzer::read_ledger::{
     IndexFamily, LookupKind, LookupQuestion, ReadKey, declaration_facts_digest,
@@ -148,6 +377,7 @@ use crate::analyzer::store::resolution_publication::{
 };
 
 use crate::analyzer::store::resolution_selection::SelectedResolutionContentMountRequest;
+use brokk_bifrost_resolution_api::store_relational_api::AnalyzerStoreRelationalApi;
 use brokk_bifrost_store_api::selection::{
     SelectedResolutionOverlayMask, SelectedResolutionUnavailable,
 };
@@ -178,7 +408,8 @@ use crate::analyzer::{
     RelationalBatchOutcome, RelationalCallableFact, RelationalDefinitionLookup,
     RelationalDefinitionQuery, RelationalDefinitionRequest, RelationalDefinitionResult,
     RelationalDefinitionValue, RubyMethodDispatchMode, SearchSymbolCandidate,
-    SearchSymbolCandidates, SearchSymbolPatternBatch, SignatureMetadata, SummaryFileProjection,
+    SearchSymbolCandidates, SearchSymbolPatternBatch, SearchSymbolTestVerdict, SignatureMetadata,
+    SummaryFileProjection,
 };
 
 use crate::cancellation::CancellationToken;
@@ -187,14 +418,14 @@ use crate::hash::{HashMap, HashSet, map_with_capacity, set_with_capacity};
 use crate::profiling;
 use crate::text_utils::compute_line_starts;
 use git2::{ObjectType, Oid};
-use rayon::prelude::*;
 use regex::RegexBuilder;
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::Hash;
-use std::marker::PhantomData;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -237,11 +468,80 @@ macro_rules! delegate_generation_membership_updates {
     // file of this language changed (a delegate that no update touched is
     // cloned and re-membered, never updated).
     ($concrete:ty, $renew:expr) => {
+        $crate::delegate_generation_membership_updates!($concrete, $renew, pin: |_next: &mut $concrete| {});
+    };
+    ($concrete:ty, $renew:expr, pin: $pin:expr) => {
+        $crate::delegate_generation_membership_updates!($concrete, $renew, pin: $pin, detach: |_next: &mut $concrete| {});
+    };
+    ($concrete:ty, $renew:expr, pin: $pin:expr, detach: $detach:expr) => {
         fn detach_selected_workspace_snapshots(&mut self) {
             self.inner.detach_selected_workspace_snapshots();
+            let detach: fn(&mut $concrete) = $detach;
+            detach(self);
+        }
+        fn clone_pinned_view(&self, allow_resolution_backfill: bool) -> Box<dyn $crate::analyzer::multi_analyzer::LanguageAnalyzer> {
+            // Every other field is a content-keyed cache or an immutable
+            // receipt this generation already published, so the ordinary clone
+            // shares exactly what a pin may share. Only `inner` owns the
+            // mutable snapshot cell and the build abort that must be detached.
+            let mut next = std::clone::Clone::clone(self);
+            next.inner = self.inner.clone_pinned_view_with_resolution_backfill(allow_resolution_backfill);
+            let pin: fn(&mut $concrete) = $pin;
+            pin(&mut next);
+            Box::new(next)
+        }
+        fn pin_source_bytes_for_view(
+            &mut self,
+            budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+            paths: &std::sync::Arc<$crate::analyzer::PinnedPathIndex>,
+            cancellation: &$crate::CancellationToken,
+        ) -> Result<(), brokk_bifrost_core::analyzer::store_error::StoreError> {
+            self.inner
+                .pin_source_bytes_for_view(budget, paths, cancellation)
+        }
+        fn pinned_source_bytes(
+            &self,
+        ) -> Option<&$crate::analyzer::tree_sitter_analyzer::PinnedSourceBytes> {
+            self.inner.pinned_source_bytes()
+        }
+        fn pins_source_against_live_disk(&self) -> bool {
+            self.inner.pins_source_against_live_disk()
+        }
+        fn pinned_project_view(&self) -> Option<std::sync::Arc<dyn $crate::analyzer::Project>> {
+            self.inner.pinned_project_view()
+        }
+        fn pinned_delegate_sources(
+            &self,
+        ) -> Option<(
+            std::sync::Arc<$crate::analyzer::store::liveness::LiveSnapshot>,
+            std::sync::Arc<$crate::analyzer::tree_sitter_analyzer::PinnedSourceBytes>,
+        )> {
+            self.inner.pinned_delegate_sources()
         }
         fn source_publication_error(&self) -> Option<&$crate::analyzer::store::StoreError> {
             self.inner.source_publication_error()
+        }
+        fn require_matching_build_epochs(&self) -> Result<(), $crate::analyzer::store::StoreError> {
+            self.inner.require_matching_build_epochs()
+        }
+        fn seed_epochs(&self) -> Vec<$crate::analyzer::store::SeedWorkspaceEpochs> {
+            self.inner.seed_epochs()
+        }
+        fn paired_stamp_producers(
+            &self,
+        ) -> Vec<$crate::analyzer::multi_analyzer::PairedStampProducer> {
+            self.inner.paired_stamp_producers()
+        }
+        fn primary_storage_language(
+            &self,
+            file: &$crate::analyzer::ProjectFile,
+        ) -> Option<&'static str> {
+            Some(
+                $crate::analyzer::store::StoreLanguageAdapter::storage_language_key_for_file(
+                    self.inner.adapter(),
+                    file,
+                ),
+            )
         }
         fn ignore_inputs_verified(&self) -> bool {
             self.inner.ignore_inputs_verified()
@@ -382,6 +682,20 @@ impl RetainedBytes for ProcedureFactCacheKey {
     }
 }
 
+// Preserve a counted refusal without turning a mixed execution stop into a refusal.
+fn refused_execution_only(reads: &crate::analyzer::ReadLedger, other_execution: bool) -> bool {
+    use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+    let channels = reads.channels();
+    let refused = ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused);
+    !other_execution
+        && !channels.store_failed
+        && !channels.has_unexplained_execution_dependence()
+        && channels.refused_dependences > 0
+        && channels.execution_dependences == channels.refused_dependences
+        && channels.verdict_causes & !refused.cause_bit() == 0
+        && (channels.explicit_verdict.is_content() || channels.explicit_verdict == refused)
+}
+
 /// Publish only assessments whose captured inputs can be verified on reuse.
 fn publish_statement_assessments<K>(
     analyzer: &dyn IAnalyzer,
@@ -398,6 +712,7 @@ fn publish_statement_assessments<K>(
     >,
     value: crate::analyzer::semantic::StatementAssessments,
     execution_dependent: bool,
+    refused_only: bool,
     reads: &Arc<crate::analyzer::ReadLedger>,
 ) -> Arc<Accounted<crate::analyzer::semantic::statement_entries::AccountedStatementAssessments>>
 where
@@ -410,6 +725,15 @@ where
             brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
                 unattributed_reads: reads.unattributed_reads(),
                 execution_dependences: usize::from(execution_dependent),
+                refused_dependences: usize::from(refused_only),
+                verdict_causes: if refused_only {
+                    brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                        brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::ReuseRefused,
+                    )
+                    .cause_bit()
+                } else {
+                    0
+                },
                 reuse_refused: reads.reuse_refused(),
                 store_failed: reads.store_failed(),
                 ..Default::default()
@@ -486,27 +810,27 @@ fn query_file_state_cache_budget_bytes(file_state_cache_budget: usize) -> usize 
     file_state_cache_budget / QUERY_FILE_STATE_CACHE_BUDGET_DIVISOR
 }
 const QUERY_PREPARED_SYNTAX_CACHE_CAPACITY: usize = 1_024;
-// The #15255 glibc smaps measurements found that Rust TSTrees used 29-37x
-// their source size. Use 36x to estimate the retained tree and pinned source.
 #[doc(hidden)]
-pub const PREPARED_SYNTAX_BYTES_PER_SOURCE_BYTE: usize = 36;
-// Charged on top of the source estimate so an empty or tiny file still costs
-// something: without it a workspace of empty files would be unbounded.
+pub use brokk_bifrost_core::analyzer::prepared_syntax::{
+    PREPARED_SYNTAX_BYTES_PER_SOURCE_BYTE, PREPARED_SYNTAX_STORE_ENTRY_OVERHEAD_BYTES,
+    prepared_syntax_retained_bytes,
+};
+/// Imports already retained by the analyzer or decoded by the bounded store reader.
 #[doc(hidden)]
-pub const PREPARED_SYNTAX_STORE_ENTRY_OVERHEAD_BYTES: usize = 512;
-
-/// Conservatively estimate the retained source-and-tree footprint of one
-/// prepared syntax snapshot.
-///
-/// Keep non-store owners on the same admission estimate as the retained
-/// prepared-syntax cache. The estimate includes the pinned source text as
-/// well as tree-sitter's subtree arena and a fixed allocation allowance.
-#[doc(hidden)]
-pub fn prepared_syntax_retained_bytes(source_bytes: usize) -> usize {
-    source_bytes
-        .saturating_mul(PREPARED_SYNTAX_BYTES_PER_SOURCE_BYTE)
-        .saturating_add(PREPARED_SYNTAX_STORE_ENTRY_OVERHEAD_BYTES)
+pub enum UnretainedImportInfos {
+    Retained(Arc<FileState>),
+    Decoded(Vec<ImportInfo>),
 }
+
+impl UnretainedImportInfos {
+    pub fn imports(&self) -> &[ImportInfo] {
+        match self {
+            Self::Retained(state) => &state.imports,
+            Self::Decoded(imports) => imports,
+        }
+    }
+}
+
 const PREPARED_SYNTAX_STORE_MAX_BYTES: usize = 256 * 1024 * 1024;
 const TRANSIENT_FILE_STATES_MAX_BYTES: usize = 64 * 1024 * 1024;
 // Retained bytes per `raw_snippet` byte for one retained `ImportInfo`. Every
@@ -604,7 +928,7 @@ const SLOW_FILE_ANALYSIS_NOTE_NANOS: usize = 5_000_000_000;
 /// inline catch-up), which park in `recv`, so at width one a consumer would
 /// wait for a parse task that only its own pool can run. Parse tasks also run
 /// for seconds and would starve interactive query fan-outs there.
-fn parse_pool() -> &'static rayon::ThreadPool {
+pub(crate) fn parse_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     #[cfg(any(test, feature = "test-support"))]
     if let Some(pool) = *PARSE_POOL_OVERRIDE
@@ -668,6 +992,14 @@ pub fn override_parse_pool_for_test(workers: usize) -> ParsePoolOverride {
         .lock()
         .expect("parse pool override mutex poisoned") = Some(pool);
     ParsePoolOverride { _callers: callers }
+}
+
+/// Run one job on the process parse pool. Tests use this to prove that
+/// ensure's leaf tasks never starve unrelated pool work.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn spawn_parse_pool_probe_for_test(job: impl FnOnce() + Send + 'static) {
+    parse_pool().spawn(job);
 }
 
 thread_local! {
@@ -780,33 +1112,39 @@ pub enum BoundedParse {
 /// Parses a retained file state's source again. A path that holds a state but
 /// not the tree its walk produced (a dirty retry, a repair, a selected-content
 /// publication) calls this rather than reusing a tree it does not have.
-pub(crate) fn reparse_retained_source<A: LanguageAdapter>(
-    adapter: &A,
+pub(crate) fn reparse_retained_source(
+    adapter: &dyn LanguageAdapter,
     file: &ProjectFile,
     state: &FileState,
+    source_oid: Option<git2::Oid>,
     cancellation: Option<&CancellationToken>,
 ) -> PreparedSyntaxPreparation {
-    prepare_exact_syntax_tree(
+    let result = prepare_exact_syntax_tree(
         adapter,
         file,
         PreparedSyntaxSource::Exact(Arc::from(state.source.as_str())),
         PreparedSourceOrigin::Disk,
-        None,
         cancellation,
         Instant::now() + COMPLETE_FILE_PARSE_BUDGET,
-    )
+    );
+    match (result, source_oid) {
+        (PreparedSyntaxPreparation::Complete(Some(tree)), Some(oid)) => {
+            let tree = Arc::try_unwrap(tree).expect("newly prepared tree is unique");
+            PreparedSyntaxPreparation::Complete(Some(Arc::new(tree.with_source_oid(oid))))
+        }
+        (result, _) => result,
+    }
 }
 
 /// Parses `source` into the exact prepared syntax tree that the semantic and
 /// resolution producers read. Tier accounting belongs to the caller: the
 /// analyzer method counts one syntax-tier crossing before it calls this.
 #[doc(hidden)]
-pub fn prepare_exact_syntax_tree<A: LanguageAdapter + ?Sized>(
-    adapter: &A,
+pub fn prepare_exact_syntax_tree(
+    adapter: &dyn LanguageAdapter,
     file: &ProjectFile,
     source: PreparedSyntaxSource,
     origin: PreparedSourceOrigin,
-    overlay_revision: Option<OverlayRevision>,
     cancellation: Option<&CancellationToken>,
     deadline: Instant,
 ) -> PreparedSyntaxPreparation {
@@ -822,23 +1160,23 @@ pub fn prepare_exact_syntax_tree<A: LanguageAdapter + ?Sized>(
         file,
         source,
         origin,
-        overlay_revision,
         cancellation,
         deadline,
         parse,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_exact_syntax_tree_with_parse<A: LanguageAdapter + ?Sized>(
-    adapter: &A,
+fn prepare_exact_syntax_tree_with_parse(
+    adapter: &dyn LanguageAdapter,
     file: &ProjectFile,
     source: PreparedSyntaxSource,
     origin: PreparedSourceOrigin,
-    overlay_revision: Option<OverlayRevision>,
     cancellation: Option<&CancellationToken>,
     deadline: Instant,
     parse: PathParse,
+    source_oid: Option<git2::Oid>,
 ) -> PreparedSyntaxPreparation {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return PreparedSyntaxPreparation::Cancelled;
@@ -872,18 +1210,19 @@ fn prepare_exact_syntax_tree_with_parse<A: LanguageAdapter + ?Sized>(
         return PreparedSyntaxPreparation::Cancelled;
     }
     let line_starts = compute_line_starts(exact_source);
-    PreparedSyntaxPreparation::Complete(Some(Arc::new(
-        PreparedSyntaxTree::new(
-            source,
-            tree,
-            line_starts,
-            LanguageDialect::for_path(adapter.language(), file.rel_path()),
-            origin,
-            overlay_revision,
-        )
-        .with_preprocessor(preprocessor)
-        .with_parse_variant(parse.variant),
-    )))
+    let mut prepared = PreparedSyntaxTree::new(
+        source,
+        tree,
+        line_starts,
+        LanguageDialect::for_path(adapter.language(), file.rel_path()),
+        origin,
+    )
+    .with_preprocessor(preprocessor)
+    .with_parse_variant(parse.variant);
+    if let Some(oid) = source_oid {
+        prepared = prepared.with_source_oid(oid);
+    }
+    PreparedSyntaxPreparation::Complete(Some(Arc::new(prepared)))
 }
 
 /// Point `parser` at `file`'s grammar and, when the language restricts what the
@@ -892,9 +1231,9 @@ fn prepare_exact_syntax_tree_with_parse<A: LanguageAdapter + ?Sized>(
 /// Returns false when the grammar or the ranges are rejected, which is the
 /// caller's signal that this file yields no tree.
 #[doc(hidden)]
-pub fn set_parser_for_file<A: LanguageAdapter + ?Sized>(
+pub fn set_parser_for_file(
     parser: &mut Parser,
-    adapter: &A,
+    adapter: &dyn LanguageAdapter,
     file: &ProjectFile,
     source: &str,
 ) -> bool {
@@ -902,9 +1241,9 @@ pub fn set_parser_for_file<A: LanguageAdapter + ?Sized>(
     set_parser_for_file_preprocessed(parser, adapter, file, source, preprocessor.as_deref())
 }
 
-pub fn set_parser_for_file_preprocessed<A: LanguageAdapter + ?Sized>(
+pub fn set_parser_for_file_preprocessed(
     parser: &mut Parser,
-    adapter: &A,
+    adapter: &dyn LanguageAdapter,
     file: &ProjectFile,
     _source: &str,
     preprocessor: Option<&dyn brokk_bifrost_core::analyzer::prepared_syntax::SourcePreprocessor>,
@@ -936,8 +1275,8 @@ pub fn set_parser_for_file_preprocessed<A: LanguageAdapter + ?Sized>(
 /// token of its own so the repair cannot extend a budget the caller
 /// documented: that token observes `cancellation` and adds the deadline. A caller whose own parse was unbounded passes `None` and the
 /// repair is likewise unbounded, which is the honest reading of that site.
-fn tree_after_grammar_gap_repair<A: LanguageAdapter + ?Sized>(
-    adapter: &A,
+fn tree_after_grammar_gap_repair(
+    adapter: &dyn LanguageAdapter,
     source: &str,
     tree: Tree,
     cancellation: Option<&CancellationToken>,
@@ -1002,9 +1341,9 @@ fn parse_complete_file_bounded(
 /// required second parse shares the first parse's deadline, and failure never
 /// turns the uncorrected tree into a complete answer.
 #[doc(hidden)]
-pub fn parse_complete_file_with_tree_ranges<A: LanguageAdapter + ?Sized>(
+pub fn parse_complete_file_with_tree_ranges(
     parser: &mut Parser,
-    adapter: &A,
+    adapter: &dyn LanguageAdapter,
     source: &str,
     cancellation: Option<&CancellationToken>,
     deadline: Instant,
@@ -1078,9 +1417,9 @@ fn admission_stop(stop: AdmissionStop) -> BoundedParse {
 }
 
 /// Shared source policy, range correction and repair under one deadline.
-fn parse_admitted_source<A: LanguageAdapter + ?Sized>(
+fn parse_admitted_source(
     parser: &mut Parser,
-    adapter: &A,
+    adapter: &dyn LanguageAdapter,
     source: &str,
     cancellation: Option<&CancellationToken>,
     deadline: Instant,
@@ -1096,9 +1435,9 @@ fn parse_admitted_source<A: LanguageAdapter + ?Sized>(
 }
 
 #[doc(hidden)]
-pub fn parse_admitted_source_with_policy<A: LanguageAdapter + ?Sized>(
+pub fn parse_admitted_source_with_policy(
     parser: &mut Parser,
-    adapter: &A,
+    adapter: &dyn LanguageAdapter,
     source: &str,
     cancellation: Option<&CancellationToken>,
     deadline: Instant,
@@ -1201,6 +1540,50 @@ type RustListingReconcileObserver =
     Box<dyn FnOnce(&brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId)>;
 
 #[cfg(any(test, feature = "test-support"))]
+static RUST_CONTEXT_PREPARE_FAULTS: Mutex<Option<HashMap<std::path::PathBuf, bool>>> =
+    Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
+static RUST_CONTEXT_PREFLIGHT_FAULTS: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
+
+/// Fail one Rust candidate context preflight before it opens a revision.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fail_next_rust_context_preflight_for_test(root: &std::path::Path) {
+    assert!(
+        RUST_CONTEXT_PREFLIGHT_FAULTS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashSet::default)
+            .insert(root.to_path_buf())
+    );
+}
+
+/// Inject a context preparation failure and choose the preflight result for
+/// one workspace, so the retry test can exercise both outcomes.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fail_next_rust_context_prepare_for_test(root: &std::path::Path, force_prepare: bool) {
+    let mut faults = RUST_CONTEXT_PREPARE_FAULTS.lock().unwrap();
+    assert!(
+        faults
+            .get_or_insert_with(HashMap::default)
+            .insert(root.to_path_buf(), force_prepare)
+            .is_none()
+    );
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn rust_context_unchanged_override_for_test(root: &std::path::Path) -> Option<bool> {
+    RUST_CONTEXT_PREPARE_FAULTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|faults| faults.get(root))
+        .map(|force_prepare| !force_prepare)
+}
+
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static BEFORE_RUST_LISTING_RECONCILE: std::cell::RefCell<Option<RustListingReconcileObserver>> =
         const { std::cell::RefCell::new(None) };
@@ -1239,6 +1622,14 @@ pub static PREPARATION_FAILURE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub static FORCED_PARSE_TIMEOUT_PATHS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub static FORCED_VARIANT_STORE_FAILURE_PATHS: Mutex<Vec<std::path::PathBuf>> =
+    Mutex::new(Vec::new());
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub static FORCED_PARSE_STORE_FAILURE_PATHS: Mutex<Vec<std::path::PathBuf>> =
+    Mutex::new(Vec::new());
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub static PANICKING_ANALYSIS_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -1303,9 +1694,25 @@ struct BulkFileStateEntries {
     dirty_states: Vec<Arc<FileState>>,
 }
 
+/// Raw path and anchor rows retained only for one workspace operation.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct PrefetchedPathSymbols {
+    snapshots: Option<Arc<WorkspaceSnapshots>>,
+    consumed: std::sync::atomic::AtomicBool,
+    rows: HashMap<String, Vec<(String, PathSymbolRow)>>,
+    anchors: HashMap<(String, String), Option<String>>,
+}
+
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct AnalyzerStoreContext {
+    #[doc(hidden)]
+    pub read_only_view: bool,
+    #[doc(hidden)]
+    pub allow_hosted_writes: bool,
+    #[doc(hidden)]
+    pub allow_pinned_resolution_backfill: bool,
     #[doc(hidden)]
     pub store: Arc<AnalyzerStore>,
     #[doc(hidden)]
@@ -1315,7 +1722,7 @@ pub struct AnalyzerStoreContext {
     #[doc(hidden)]
     pub _projection_lease: Option<Arc<crate::analyzer::WorkspaceProjectionLease>>,
     #[doc(hidden)]
-    pub gc: Arc<crate::analyzer::store::gc::AnalyzerGcCoordinator>,
+    pub gc: Arc<dyn brokk_bifrost_store_api::gc::GcCoordinator>,
     #[doc(hidden)]
     pub liveness: Option<Arc<Liveness>>,
     /// The immutable listing and live identities captured for one workspace
@@ -1582,8 +1989,28 @@ impl MembershipSelection {
 
 #[derive(Clone)]
 struct MembershipListingStorage {
+    /// The small outer `ListingValue`, charged apart from the inner backings
+    /// below so a shared backing is never charged twice.
+    outer: Arc<brokk_bifrost_core::retention_budget::AllocationCharge>,
     files: Arc<brokk_bifrost_core::retention_budget::AllocationCharge>,
     omissions: Arc<brokk_bifrost_core::retention_budget::AllocationCharge>,
+    aliases: Arc<brokk_bifrost_core::retention_budget::AllocationCharge>,
+}
+
+// Pointer equality here accounts for shared allocations; it conveys no listing authority.
+fn listing_component_charge(
+    previous: Option<&Arc<brokk_bifrost_core::retention_budget::AllocationCharge>>,
+    bytes: impl FnOnce() -> usize,
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+) -> Arc<brokk_bifrost_core::retention_budget::AllocationCharge> {
+    previous.cloned().unwrap_or_else(|| {
+        Arc::new(
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                budget,
+                bytes(),
+            ),
+        )
+    })
 }
 
 fn next_membership_id() -> u64 {
@@ -1608,6 +2035,66 @@ pub fn full_selection_observation_count_for_test(root: &std::path::Path) -> usiz
         .unwrap_or(0)
 }
 
+/// Test control: workspace roots whose generations offer no Manual listing, so
+/// requests over them walk as before the offer existed. Keyed by root, like the
+/// workspace-walk counter, so concurrent tests over other roots are unaffected.
+#[cfg(any(test, feature = "test-support"))]
+static MANUAL_LISTING_OFFER_DISABLED_ROOTS: Mutex<
+    Option<std::collections::HashSet<std::path::PathBuf>>,
+> = Mutex::new(None);
+
+/// Restores the offer for its root when dropped.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct ManualListingOfferDisabledGuard(std::path::PathBuf);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ManualListingOfferDisabledGuard {
+    fn drop(&mut self) {
+        MANUAL_LISTING_OFFER_DISABLED_ROOTS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("a guard exists only after its root was inserted")
+            .remove(&self.0);
+    }
+}
+
+/// Make generations rooted at `root` (as `Project::root` spells it) offer no
+/// Manual listing until the guard drops.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn disable_manual_listing_offer_for_test(
+    root: &std::path::Path,
+) -> ManualListingOfferDisabledGuard {
+    assert!(
+        MANUAL_LISTING_OFFER_DISABLED_ROOTS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(root.to_path_buf()),
+        "the offer is already disabled for {root:?}"
+    );
+    ManualListingOfferDisabledGuard(root.to_path_buf())
+}
+
+/// Whether the test control disabled the offer for `root`.
+pub(crate) fn manual_listing_offer_disabled_for(root: &std::path::Path) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        MANUAL_LISTING_OFFER_DISABLED_ROOTS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|roots| roots.contains(root))
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        let _ = root;
+        false
+    }
+}
+
 type MembershipLanguageCounts = HashMap<Language, usize>;
 
 fn membership_language_counts(files: &BTreeSet<ProjectFile>) -> MembershipLanguageCounts {
@@ -1620,16 +2107,25 @@ fn membership_language_counts(files: &BTreeSet<ProjectFile>) -> MembershipLangua
     counts
 }
 
+mod render_alias_index;
+pub use render_alias_index::RenderAliasEvidence;
+
 /// Immutable membership observed by one generation's build. This is required
 /// owner state, not an evictable memo. Future atomic input publications must
 /// reference this same Arc rather than copying or independently listing files.
 pub struct GenerationWorkspaceMembership {
     ignore_observation: RetainedIgnoreObservation,
     listing: Option<SharedWorkspaceFileListing>,
+    configuration_omissions_complete: bool,
     listing_error: Option<String>,
     selection: Option<
         Result<MembershipSelection, brokk_bifrost_core::analyzer::project::IgnoreObservationError>,
     >,
+    /// The listed files the captured selection's rules ignored. `selection`
+    /// omits them but also omits `Language::None` files, so it alone cannot
+    /// answer a per-file ignore decision. Meaningful only while `selection`
+    /// is `Some(Ok(_))`; empty in the common case.
+    ignored: MembershipSelection,
     id: u64,
     point_predecessor: Option<u64>,
     /// Proof for reusing the successful selection, independent of selection errors.
@@ -1644,12 +2140,64 @@ pub struct GenerationWorkspaceMembership {
     /// a Git-backed generation can be bound to a commit (#15006). False when
     /// the listing's provenance is unknown.
     git_backed: bool,
+    /// Whether the build or update that produced this membership enumerated
+    /// the listing itself from the disk (its project lists afresh on every
+    /// observation), rather than reading a listing that file events maintain.
+    /// Only then does the listing describe the disk as of the last
+    /// `update_paths` (the Manual contract). False when unknown.
+    listing_enumerated_by_update: bool,
+    render_alias_index: render_alias_index::RenderAliasIndex,
+    project_retention_lease: Option<Arc<dyn Send + Sync>>,
     charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+
+/// The bytes of one workspace input a generation build or its currentness
+/// check reads: the selected snapshot of the project that owns the input
+/// (`metadata_project`: an explicit full build provider serves metadata
+/// outside a live subset's source set, and a historical view never falls back
+/// to a live provider). Every refusal and nonregular error stays typed.
+fn read_generation_input(project: &dyn Project, file: &ProjectFile) -> std::io::Result<Vec<u8>> {
+    without_project_reads(|| {
+        let owner =
+            crate::analyzer::store::workspace_inputs::metadata_project(project, file.rel_path());
+        let snapshot = owner.read_file_snapshot(file)?;
+        Ok(snapshot.bytes().to_vec())
+    })
+}
+
+/// Whether the selected view holds anything at `file`'s path. The owning
+/// checkout decides, not the common root. A link that leaves the workspace
+/// exists as a link, and a path the view cannot classify is treated as
+/// existing, so nothing is retired or dropped on an uncertain answer.
+pub(crate) fn project_path_exists(project: &dyn Project, file: &ProjectFile) -> bool {
+    project.observe_rel_path(file.rel_path()).kind
+        != brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Absent
 }
 
 /// The same retirement rule used by incremental state removal.
 pub(crate) fn membership_path_is_retirable(project: &dyn Project, file: &ProjectFile) -> bool {
-    !file.exists() && !project.has_overlay(file)
+    !project_path_exists(project, file)
+}
+
+/// A missing disk path can retire only when no pinned revision owns it.
+/// Whether `adapter` could own `file` as a source: its extension names the
+/// adapter's language, or the adapter adopts unclaimed-extension includes.
+fn adapter_may_own_source(adapter: &dyn LanguageAdapter, file: &ProjectFile) -> bool {
+    crate::analyzer::common::language_for_file(file) == adapter.language()
+        || (adapter.claims_included_files() && file.has_unclaimed_extension())
+}
+
+fn path_is_retirable(
+    project: &dyn Project,
+    store: &AnalyzerStoreContext,
+    file: &ProjectFile,
+) -> bool {
+    store
+        .revision_blobs
+        .as_deref()
+        .and_then(|blobs| blobs.oid_for(file))
+        .is_none()
+        && membership_path_is_retirable(project, file)
 }
 
 /// What an update does about the membership difference between the previous
@@ -1698,76 +2246,6 @@ pub(crate) fn is_ignore_rule_file(file: &ProjectFile) -> bool {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn publish_update_configuration(
-    adapter: &dyn LanguageAdapter,
-    store_context: &AnalyzerStoreContext,
-    relational_workspace_snapshots: &mut WorkspaceSnapshots,
-    base_incarnations: &crate::analyzer::store::WorkspaceProjectionIncarnations,
-    state: &mut AnalyzerRuntimeState,
-    configuration_inputs: Vec<WorkspaceConfigurationInput>,
-    refreshed_acquisition: Option<
-        &brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView,
-    >,
-    rust_listing: Option<&crate::analyzer::store::RustListingInput>,
-    mut certifiable: bool,
-) -> Result<bool, StoreError> {
-    let configuration_input_count = configuration_inputs.len();
-    for (index, input) in configuration_inputs.into_iter().enumerate() {
-        let storage_languages = adapter
-            .storage_language_keys()
-            .into_iter()
-            .map(|(lang, _)| lang)
-            .collect::<Vec<_>>();
-        let generations = storage_languages
-            .iter()
-            .map(|lang| (lang.clone(), store_context.generations[lang]))
-            .collect::<HashMap<_, _>>();
-        let mut input = input;
-        // The republished revision records the acquisition that saw
-        // these exact bytes, so its local input references stay valid.
-        if let Some(view) = refreshed_acquisition {
-            WorkspaceConfigurationInput::attach_rust_cargo_acquisition(
-                std::slice::from_mut(&mut input),
-                view.clone(),
-            );
-        }
-        let path = input.relative_path().to_owned();
-        assert!(input.file_present, "only present inputs are republished");
-        let blob = input.content_oid();
-        match store_context.store.replace_configuration_input(
-            &store_context.workspace_id,
-            relational_workspace_snapshots,
-            base_incarnations,
-            &storage_languages,
-            &generations,
-            input,
-            rust_listing.filter(|_| certifiable && index + 1 == configuration_input_count),
-        ) {
-            Ok((snapshots, digest)) => {
-                relational_workspace_snapshots.extend(snapshots);
-                // The update above refused to run without a baseline.
-                let previous = state
-                    .selected_configuration
-                    .take()
-                    .expect("a configuration input is republished onto a captured baseline");
-                state.selected_configuration =
-                    Some(previous.with_replaced_input(&path, blob, digest));
-            }
-            Err(error) if error.is_stale_generation() => {
-                return Err(error);
-            }
-            Err(error) => {
-                certifiable = false;
-                state.record_workspace_package_inventory_error(
-                    error.context(format!("configuration input {path:?} after update")),
-                );
-            }
-        }
-    }
-    Ok(certifiable)
-}
-
 fn finish_update_publication(
     root: &std::path::Path,
     store_context: &AnalyzerStoreContext,
@@ -1777,10 +2255,7 @@ fn finish_update_publication(
     relational_workspace_snapshots: &WorkspaceSnapshots,
     listing_withdrawn: bool,
 ) -> Result<(), StoreError> {
-    if let Err(error) = store_context
-        .store
-        .reconcile_jvm_package_contexts(relational_workspace_snapshots)
-    {
+    if let Err(error) = store_context.prepare_jvm_contexts(relational_workspace_snapshots) {
         if error.is_stale_generation() {
             return Err(error);
         }
@@ -1788,9 +2263,7 @@ fn finish_update_publication(
             error.context("JVM context reconciliation after update"),
         );
     }
-    store_context
-        .gc
-        .schedule(root, Arc::clone(&store_context.store));
+    store_context.schedule_gc_root(root);
     // A snapshot this update published carries this update's listing
     // observation; one it left alone keeps the previous proof. The
     // observation covers the files the update changed, so a language
@@ -1823,6 +2296,7 @@ fn capture_update_listing(
     project: &dyn Project,
     changed_files: &BTreeSet<ProjectFile>,
     listing: Option<&SharedWorkspaceFileListing>,
+    previous: Option<&SharedWorkspaceFileListing>,
     admits: &dyn Fn(&ProjectFile) -> bool,
 ) -> Result<UpdateListingCapture, StoreError> {
     let supplied_listing = listing.is_some();
@@ -1858,6 +2332,7 @@ fn capture_update_listing(
                     brokk_bifrost_core::analyzer::project::resolve_observed_update_paths_with_refresh(
                         project,
                         changed_files,
+                        previous.unwrap_or(&refreshed_listing),
                         observed,
                         admits,
                     )?;
@@ -1902,7 +2377,7 @@ pub(crate) fn membership_update(
         .filter(|file| {
             file.language() != Language::None
                 && !is_configuration_input(file)
-                && (file.exists() || project.has_overlay(file))
+                && project_path_exists(project, file)
                 && !old_selected.contains(file)
                 && !new_selected.contains(file)
         })
@@ -1917,7 +2392,7 @@ pub(crate) fn membership_update(
     }
     if new.point_predecessor == Some(old.id) {
         return if reported.iter().any(|file| {
-            ((old_listing.0.contains(file) && !new_listing.0.contains(file))
+            ((old_listing.files().contains(file) && !new_listing.files().contains(file))
                 || (old_selected.contains(file) && !new_selected.contains(file)))
                 && !membership_path_is_retirable(project, file)
         }) {
@@ -1937,7 +2412,7 @@ pub(crate) fn membership_update(
     let new_selected = new_selected.files();
     let mut unreported = BTreeSet::new();
     for (old, new) in [
-        (&*old_listing.0, &*new_listing.0),
+        (&**old_listing.files(), &**new_listing.files()),
         (&old_selected, &new_selected),
     ] {
         for file in old.symmetric_difference(new) {
@@ -1952,8 +2427,8 @@ pub(crate) fn membership_update(
             // and a removal when it is gone from disk. A file the listing held
             // on both sides whose selection flipped was hidden or revealed by
             // a selection change, which no file event describes.
-            let was_listed = old_listing.0.contains(file);
-            let is_listed = new_listing.0.contains(file);
+            let was_listed = old_listing.files().contains(file);
+            let is_listed = new_listing.files().contains(file);
             let added = !was_listed && is_listed && same_rules;
             // A new file the selection excludes, such as an ignored one, is
             // not part of any answer.
@@ -2013,8 +2488,10 @@ impl GenerationWorkspaceMembership {
             Arc::new(Self {
                 ignore_observation: RetainedIgnoreObservation::Unavailable,
                 listing: None,
+                configuration_omissions_complete: false,
                 listing_error: None,
                 selection: None,
+                ignored: MembershipSelection::default(),
                 id: 0,
                 point_predecessor: None,
                 rules_evidence: None,
@@ -2023,6 +2500,9 @@ impl GenerationWorkspaceMembership {
                 omission_digest: None,
                 language_counts: MembershipLanguageCounts::default(),
                 git_backed: false,
+                listing_enumerated_by_update: false,
+                render_alias_index: Default::default(),
+                project_retention_lease: None,
                 charge: Default::default(),
             })
         })
@@ -2032,7 +2512,7 @@ impl GenerationWorkspaceMembership {
         listing: Option<SharedWorkspaceFileListing>,
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Arc<Self> {
-        Self::from_observation(listing, None, None, budget)
+        Self::from_observation(listing, None, None, None, budget)
     }
 
     pub(crate) fn capture(
@@ -2043,7 +2523,7 @@ impl GenerationWorkspaceMembership {
             project.all_files_with_ignore_observation()
         }) {
             Ok(observed) => Self::observe_captured(observed, project, budget),
-            Err(error) => Self::from_observation(None, Some(error.to_string()), None, budget),
+            Err(error) => Self::from_observation(None, Some(error.to_string()), None, None, budget),
         }
     }
 
@@ -2052,7 +2532,16 @@ impl GenerationWorkspaceMembership {
         project: &dyn Project,
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Arc<Self> {
-        project.adopt_retention_budget(budget);
+        Self::observe_captured_with_previous(observed, project, None, budget)
+    }
+
+    fn observe_captured_with_previous(
+        observed: ObservedWorkspaceFileListing,
+        project: &dyn Project,
+        previous: Option<&Self>,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Arc<Self> {
+        let project_retention_lease = project.adopt_retention_budget(budget);
         run_captured_selection_hook();
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -2065,6 +2554,7 @@ impl GenerationWorkspaceMembership {
         }
         #[cfg(not(any(test, feature = "test-support")))]
         let _ = project;
+        let configuration_omissions_complete = observed.configuration_omissions_complete;
         let lineage = observed
             .selection
             .point_observation()
@@ -2072,13 +2562,20 @@ impl GenerationWorkspaceMembership {
         let git_backed = observed.selection.git_backed();
         let selection = observed
             .selection
-            .into_observation(&observed.listing.0)
-            .map(|observation| (observation.selected, observation.rules_evidence));
-        let mut record =
-            Self::from_observation(Some(observed.listing), None, Some(selection), budget);
+            .into_observation(observed.listing.files());
+        let mut record = Self::from_observation(
+            Some(observed.listing),
+            None,
+            Some(selection),
+            previous,
+            budget,
+        );
         let record_mut = Arc::get_mut(&mut record).expect("new membership");
         record_mut.lineage = lineage;
+        record_mut.configuration_omissions_complete = configuration_omissions_complete;
+        record_mut.project_retention_lease = project_retention_lease;
         record_mut.git_backed = git_backed;
+        record_mut.listing_enumerated_by_update = project.enumerates_listing_per_observation();
         Self::with_ignore_observation(record, observed.ignore_observation, budget)
     }
 
@@ -2090,7 +2587,7 @@ impl GenerationWorkspaceMembership {
         project: &dyn Project,
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Arc<Self> {
-        project.adopt_retention_budget(budget);
+        let project_retention_lease = project.adopt_retention_budget(budget);
         run_captured_selection_hook();
         if let Some(proof) = observed.selection.point_observation()
             && let Some(mut record) = Self::try_point_update(
@@ -2102,12 +2599,14 @@ impl GenerationWorkspaceMembership {
                 budget,
             )
         {
-            Arc::get_mut(&mut record)
-                .expect("new membership")
-                .git_backed = observed.selection.git_backed();
+            let record_mut = Arc::get_mut(&mut record).expect("new membership");
+            record_mut.project_retention_lease = project_retention_lease;
+            record_mut.configuration_omissions_complete = observed.configuration_omissions_complete;
+            record_mut.git_backed = observed.selection.git_backed();
+            record_mut.listing_enumerated_by_update = project.enumerates_listing_per_observation();
             return Self::with_ignore_observation(record, observed.ignore_observation, budget);
         }
-        Self::observe_captured(observed, project, budget)
+        Self::observe_captured_with_previous(observed, project, Some(old), budget)
     }
 
     fn with_ignore_observation(
@@ -2126,6 +2625,11 @@ impl GenerationWorkspaceMembership {
             _ => 0,
         };
         if bytes != 0 {
+            // The failure receipt is required owner state. Drop this new
+            // generation's optional evidence before expanding that charge.
+            if membership_mut.render_alias_index.bytes() != 0 {
+                membership_mut.render_alias_index = Default::default();
+            }
             membership_mut.charge =
                 brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
                     budget,
@@ -2141,6 +2645,45 @@ impl GenerationWorkspaceMembership {
     /// not report, so no Git observation can prove its membership.
     pub fn listing_is_git_backed(&self) -> bool {
         self.git_backed
+    }
+
+    /// The decisions this generation's selection made for `files`, answered
+    /// as the selection's owner would observe them (`ignored` from the rules,
+    /// `selected` from the captured selection), without touching the live
+    /// tree. A request that reads the pinned listing already owns the rules
+    /// that selected it.
+    ///
+    /// `None` when the generation captured no known decisions (no listing, no
+    /// selection or a failed one, or unknown rules) or when `files` leaves the
+    /// listing, which cannot classify them. The caller must then ask the
+    /// project; nothing is fabricated.
+    pub(crate) fn captured_ignore_observation(
+        &self,
+        files: &BTreeSet<ProjectFile>,
+    ) -> Option<brokk_bifrost_core::analyzer::project::IgnoreObservation> {
+        let (Ok(listing), Some(Ok(selected)), Some(IgnoreRulesEvidence::Known(digest))) = (
+            self.listing(),
+            self.selection.as_ref(),
+            &self.rules_evidence,
+        ) else {
+            return None;
+        };
+        if !files.iter().all(|file| listing.files().contains(file)) {
+            return None;
+        }
+        brokk_bifrost_core::analyzer::project_reads::publish_ignore_rules(*digest);
+        Some(brokk_bifrost_core::analyzer::project::IgnoreObservation {
+            ignored: files
+                .iter()
+                .map(|file| self.ignored.contains(file))
+                .collect(),
+            selected: files
+                .iter()
+                .filter(|file| selected.contains(file))
+                .cloned()
+                .collect(),
+            rules_evidence: IgnoreRulesEvidence::Known(*digest),
+        })
     }
 
     /// The build's own immutable receipt, independent of the live listing cache.
@@ -2168,12 +2711,10 @@ impl GenerationWorkspaceMembership {
             .map(|proof| proof.lineage);
         let observation = listing
             .as_ref()
-            .map(|(files, _)| project.ignore_observation_for_files(files));
-        let selection = observation.map(|observation| {
-            observation.map(|observation| (observation.selected, observation.rules_evidence))
-        });
-        let mut record = Self::from_observation(listing, None, selection, budget);
+            .map(|listing| project.ignore_observation_for_files(listing.files()));
+        let mut record = Self::from_observation(listing, None, observation, None, budget);
         let record_mut = Arc::get_mut(&mut record).expect("new membership");
+        record_mut.project_retention_lease = project.adopt_retention_budget(budget);
         record_mut.lineage = lineage;
         record
     }
@@ -2232,26 +2773,36 @@ impl GenerationWorkspaceMembership {
                     before,
                     reported
                         .iter()
-                        .filter(|file| old_listing.0.contains(*file) != listing.0.contains(*file))
+                        .filter(|file| {
+                            old_listing.files().contains(*file) != listing.files().contains(*file)
+                        })
                         .count(),
                 )
             })
         {
             let mut selection = selected.clone();
+            let mut ignored = old.ignored.clone();
             let mut language_counts = old.language_counts.clone();
             let mut file_bytes = storage.files.bytes() as usize;
             for file in reported {
-                let old_file = old_listing.0.get(file);
-                let new_file = listing.0.get(file);
+                let old_file = old_listing.files().get(file);
+                let new_file = listing.files().get(file);
                 let was_listed = old_file.is_some();
                 let listed = new_file.is_some();
-                let selected =
-                    listed && file.language() != Language::None && !proof.matcher.is_ignored(file);
+                let is_ignored = listed && proof.matcher.is_ignored(file);
+                let selected = listed && file.language() != Language::None && !is_ignored;
                 if selected != selection.contains(file) {
                     selection = if selected {
                         selection.insert(file, budget)
                     } else {
                         selection.remove(file, budget)
+                    };
+                }
+                if is_ignored != ignored.contains(file) {
+                    ignored = if is_ignored {
+                        ignored.insert(file, budget)
+                    } else {
+                        ignored.remove(file, budget)
                     };
                 }
                 if listed != was_listed {
@@ -2276,17 +2827,13 @@ impl GenerationWorkspaceMembership {
                     }
                 }
             }
-            let files_charge = if Arc::ptr_eq(&old_listing.0, &listing.0) {
-                Arc::clone(&storage.files)
-            } else {
-                Arc::new(
-                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
-                        budget, file_bytes,
-                    ),
-                )
-            };
-            debug_assert!(Arc::ptr_eq(&old_listing.1, &listing.1));
-            debug_assert_eq!(language_counts, membership_language_counts(&listing.0));
+            let files_charge = listing_component_charge(
+                Arc::ptr_eq(old_listing.files(), listing.files()).then_some(&storage.files),
+                || file_bytes,
+                budget,
+            );
+            debug_assert!(Arc::ptr_eq(old_listing.omissions(), listing.omissions()));
+            debug_assert_eq!(language_counts, membership_language_counts(listing.files()));
             let languages_unchanged = language_counts.len() == old.language_counts.len()
                 && language_counts
                     .keys()
@@ -2297,6 +2844,13 @@ impl GenerationWorkspaceMembership {
                 Self::omission_digest(listing, &language_counts)
             };
             let language_bytes = brokk_bifrost_core::hash::map_slot_bytes(&language_counts);
+            let charge = brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                budget,
+                std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>() + language_bytes,
+            );
+            let render_alias_index =
+                old.render_alias_index
+                    .update(old_listing, listing, reported, budget);
             return Some(Arc::new(Self {
                 ignore_observation: RetainedIgnoreObservation::Unavailable,
                 id: next_membership_id(),
@@ -2306,18 +2860,46 @@ impl GenerationWorkspaceMembership {
                 language_counts,
                 // The caller sets this from the observation that proved the point update.
                 git_backed: false,
+                // Also set by the caller. A point update patches the
+                // predecessor's listing rather than enumerating one.
+                listing_enumerated_by_update: false,
+                render_alias_index,
                 lineage: Some(proof.lineage),
                 listing: Some(listing.clone()),
+                configuration_omissions_complete: false,
                 listing_error: None,
                 selection: Some(Ok(selection)),
+                ignored,
+                project_retention_lease: None,
                 listing_storage: Some(MembershipListingStorage {
+                    outer: listing_component_charge(
+                        old_listing.ptr_eq(listing).then_some(&storage.outer),
+                        || {
+                            std::mem::size_of::<
+                                brokk_bifrost_core::retention_budget::AllocationCharge,
+                            >() + 2 * std::mem::size_of::<usize>()
+                                + std::mem::size_of::<
+                                    brokk_bifrost_core::analyzer::project::ListingValue,
+                                >()
+                        },
+                        budget,
+                    ),
                     files: files_charge,
                     omissions: Arc::clone(&storage.omissions),
+                    aliases: listing_component_charge(
+                        Arc::ptr_eq(old_listing.aliases(), listing.aliases())
+                            .then_some(&storage.aliases),
+                        || {
+                            listing.aliases().retained_bytes()
+                                + std::mem::size_of::<
+                                    brokk_bifrost_core::retention_budget::AllocationCharge,
+                                >()
+                                + 2 * std::mem::size_of::<usize>()
+                        },
+                        budget,
+                    ),
                 }),
-                charge: brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
-                    budget,
-                    std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>() + language_bytes,
-                ),
+                charge,
             }));
         }
         None
@@ -2328,7 +2910,7 @@ impl GenerationWorkspaceMembership {
         observed: ObservedWorkspaceFileListing,
     ) -> std::io::Result<(bool, RetainedIgnoreObservation)> {
         let same = if let (Some(old), Some(Ok(selected))) = (&self.listing, &self.selection) {
-            if old.0 != observed.listing.0 || old.1 != observed.listing.1 {
+            if old.files() != observed.listing.files() || old.omissions() != observed.listing.omissions() || old.aliases() != observed.listing.aliases() {
                 false
             } else if observed.selection.point_observation().is_some_and(|proof| {
                 self.lineage == Some(proof.lineage)
@@ -2336,7 +2918,23 @@ impl GenerationWorkspaceMembership {
             }) {
                 true
             } else {
-                selected.files() == observed.selection.into_observation(&observed.listing.0)?.selected
+                let observation = observed.selection.into_observation(observed.listing.files())?;
+                selected.files() == observation.selected
+                    // Two unavailable digests compare equal: a project without digest
+                    // support keeps its membership when every decision is unchanged.
+                    && match (&self.rules_evidence, &observation.rules_evidence) {
+                        (Some(IgnoreRulesEvidence::Known(old)), IgnoreRulesEvidence::Known(new)) => {
+                            old == new
+                        }
+                        (
+                            Some(IgnoreRulesEvidence::Unavailable(_)),
+                            IgnoreRulesEvidence::Unavailable(_),
+                        ) => true,
+                        _ => false,
+                    }
+                    && observation.ignored.len() == observed.listing.files().len()
+                    && observed.listing.files().iter().zip(&observation.ignored)
+                        .all(|(file, ignored)| self.ignored.contains(file) == *ignored)
             }
         } else {
             false
@@ -2389,18 +2987,18 @@ impl GenerationWorkspaceMembership {
     /// The digest of the omissions every language's identity folds, computed
     /// once from the immutable listing.
     fn omission_digest(
-        (_, omissions): &SharedWorkspaceFileListing,
+        listing: &SharedWorkspaceFileListing,
         language_counts: &MembershipLanguageCounts,
     ) -> Option<StableDigest> {
         // The same rule as the inventory these keys stand for.
-        crate::analyzer::content_identity::listing_omissions_digest(omissions.iter().filter(
-            |omission| {
+        crate::analyzer::content_identity::listing_omissions_digest(
+            listing.omissions().iter().filter(|omission| {
                 crate::analyzer::languages::omission_hides_workspace_source(
                     language_counts.keys().copied(),
                     omission,
                 )
-            },
-        ))
+            }),
+        )
     }
 
     fn from_observation(
@@ -2408,14 +3006,37 @@ impl GenerationWorkspaceMembership {
         listing_error: Option<String>,
         selection: Option<
             Result<
-                (BTreeSet<ProjectFile>, IgnoreRulesEvidence),
+                brokk_bifrost_core::analyzer::project::IgnoreObservation,
                 brokk_bifrost_core::analyzer::project::IgnoreObservationError,
             >,
         >,
+        previous: Option<&Self>,
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Arc<Self> {
+        let mut ignored = Vec::new();
         let (selection, rules_evidence) = match selection {
-            Some(Ok((files, evidence))) => (Some(Ok(files)), Some(evidence)),
+            Some(Ok(observation)) => {
+                let files = listing
+                    .as_ref()
+                    .expect("a selection is observed over a listing")
+                    .files();
+                assert_eq!(
+                    observation.ignored.len(),
+                    files.len(),
+                    "one ignore decision per listed file"
+                );
+                ignored.extend(
+                    files
+                        .iter()
+                        .zip(&observation.ignored)
+                        .filter(|(_, ignored)| **ignored)
+                        .map(|(file, _)| file.clone()),
+                );
+                (
+                    Some(Ok(observation.selected)),
+                    Some(observation.rules_evidence),
+                )
+            }
             Some(Err(error)) => (Some(Err(error)), None),
             None => (None, None),
         };
@@ -2424,51 +3045,45 @@ impl GenerationWorkspaceMembership {
                 MembershipSelection::from_sorted(&files.into_iter().collect::<Vec<_>>(), budget)
             })
         });
-        let charge_metadata = std::mem::size_of::<
-            brokk_bifrost_core::retention_budget::AllocationCharge,
-        >() + 2 * std::mem::size_of::<usize>();
-        let listing_storage = listing
-            .as_ref()
-            .map(|(files, omissions)| MembershipListingStorage {
-                files: Arc::new(
-                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
-                        budget,
-                        charge_metadata
-                            + std::mem::size_of_val(files.as_ref())
-                            + files
-                                .iter()
-                                .map(|file| {
-                                    file.retained_bytes() + 4 * std::mem::size_of::<usize>()
-                                })
-                                .sum::<usize>(),
-                    ),
+        let ignored = MembershipSelection::from_sorted(&ignored, budget);
+        let listing_storage = listing.as_ref().map(|listing| {
+            let (files, omissions, aliases) = listing.parts();
+            let previous = previous
+                .and_then(|old| Some((old.listing.as_ref()?, old.listing_storage.as_ref()?)));
+            let metadata = std::mem::size_of::<
+                brokk_bifrost_core::retention_budget::AllocationCharge,
+            >() + 2 * std::mem::size_of::<usize>();
+            MembershipListingStorage {
+                outer: listing_component_charge(
+                    previous.filter(|(old, _)| old.ptr_eq(listing)).map(|(_, storage)| &storage.outer),
+                    || metadata + std::mem::size_of::<brokk_bifrost_core::analyzer::project::ListingValue>(),
+                    budget,
                 ),
-                omissions: Arc::new(
-                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
-                        budget,
-                        charge_metadata
-                            + std::mem::size_of_val(omissions.as_ref())
-                            + omissions.capacity()
-                                * std::mem::size_of::<
-                                    brokk_bifrost_core::analyzer::project::WorkspaceFileOmission,
-                                >()
-                            + omissions
-                                .iter()
-                                .map(|omission| {
-                                    omission.path.capacity()
-                                        + omission
-                                            .bounded
-                                            .as_ref()
-                                            .map_or(0, |bounded| bounded.retained_bytes())
-                                })
-                                .sum::<usize>(),
-                    ),
+                files: listing_component_charge(
+                    previous.filter(|(old, _)| Arc::ptr_eq(old.files(), files)).map(|(_, storage)| &storage.files),
+                    || metadata + std::mem::size_of_val(files.as_ref())
+                        + files.iter().map(|file| file.retained_bytes() + 4 * std::mem::size_of::<usize>()).sum::<usize>(),
+                    budget,
                 ),
-            });
+                omissions: listing_component_charge(
+                    previous.filter(|(old, _)| Arc::ptr_eq(old.omissions(), omissions)).map(|(_, storage)| &storage.omissions),
+                    || metadata + std::mem::size_of_val(omissions.as_ref())
+                        + omissions.capacity() * std::mem::size_of::<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>()
+                        + omissions.iter().map(|omission| omission.path.capacity()
+                            + omission.bounded.as_ref().map_or(0, |bounded| bounded.retained_bytes())).sum::<usize>(),
+                    budget,
+                ),
+                aliases: listing_component_charge(
+                    previous.filter(|(old, _)| Arc::ptr_eq(old.aliases(), aliases)).map(|(_, storage)| &storage.aliases),
+                    || metadata + aliases.retained_bytes(),
+                    budget,
+                ),
+            }
+        });
         let language_counts = listing
             .as_ref()
-            .map_or_else(MembershipLanguageCounts::default, |(files, _)| {
-                membership_language_counts(files)
+            .map_or_else(MembershipLanguageCounts::default, |listing| {
+                membership_language_counts(listing.files())
             });
         let bytes = brokk_bifrost_core::hash::map_slot_bytes(&language_counts)
             + std::mem::size_of::<Self>()
@@ -2485,6 +3100,10 @@ impl GenerationWorkspaceMembership {
         let omission_digest = listing
             .as_ref()
             .and_then(|listing| Self::omission_digest(listing, &language_counts));
+        let charge =
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(budget, bytes);
+        let render_alias_index =
+            render_alias_index::RenderAliasIndex::build(listing.as_ref(), budget);
         Arc::new(Self {
             ignore_observation: RetainedIgnoreObservation::Unavailable,
             id: next_membership_id(),
@@ -2493,19 +3112,72 @@ impl GenerationWorkspaceMembership {
             lineage: None,
             listing_storage,
             listing,
+            configuration_omissions_complete: false,
             listing_error,
             selection,
+            ignored,
             omission_digest,
             language_counts,
             git_backed: false,
-            charge: brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
-                budget, bytes,
-            ),
+            listing_enumerated_by_update: false,
+            render_alias_index,
+            project_retention_lease: None,
+            charge,
         })
+    }
+
+    pub(crate) fn configuration_omissions_complete(&self) -> bool {
+        self.configuration_omissions_complete
     }
 
     pub fn listing(&self) -> Result<&SharedWorkspaceFileListing, GenerationListingUnavailable> {
         self.listing.as_ref().ok_or(GenerationListingUnavailable)
+    }
+
+    /// Whether this generation's listing holds a file of `language`, in O(1)
+    /// from the counts the membership already keeps.
+    ///
+    /// The counts are computed from the same listing [`Self::listing`] returns
+    /// (`membership_language_counts`, and incrementally in a point update, where
+    /// a debug assertion compares them with a full recount), so they answer
+    /// only while that listing is available: an unavailable listing carries
+    /// default, empty counts, which must never read as "the language is absent".
+    /// A caller that needs a proof must require [`Self::listing`] to be `Ok`
+    /// first.
+    ///
+    /// The counts key on [`ProjectFile::language`]. That agrees with
+    /// `workspace_language_for_file`, and therefore with a project's analyzer
+    /// language set, for every language except the manifest names that
+    /// function redirects to Rust, Go or JavaScript; Python owns no such name,
+    /// so Python presence is the same answer under both.
+    pub fn language_present(&self, language: Language) -> bool {
+        self.language_counts.contains_key(&language)
+    }
+
+    /// Check the listing's native-to-display ambiguity against the generation
+    /// pinned by the batch. This does not cover other path inventories.
+    pub fn listing_render_alias_evidence(
+        &self,
+        pinned: &Self,
+        selected: &str,
+    ) -> RenderAliasEvidence {
+        if self.id == 0 || self.id != pinned.id {
+            return RenderAliasEvidence::Unknown;
+        }
+        self.render_alias_index.lookup(selected)
+    }
+
+    /// The listing, when the build or update that produced this generation
+    /// enumerated it from the disk itself (Manual mode: no watcher maintains
+    /// the project's listing). Such a listing is the disk as of the last
+    /// `update_paths`, which re-lists the workspace on every call, so a
+    /// request may read it instead of walking again. `None` when a watcher
+    /// maintains the listing or its provenance is unknown, or when the
+    /// generation has no listing: never an empty set.
+    pub fn manual_listing(&self) -> Option<SharedWorkspaceFileListing> {
+        self.listing_enumerated_by_update
+            .then(|| self.listing.clone())
+            .flatten()
     }
 
     /// Whether the captured selection admitted this source. Returns `None` if
@@ -2518,16 +3190,38 @@ impl GenerationWorkspaceMembership {
             .map(|selection| selection.contains(file))
     }
 
+    /// Digest the selected paths captured by this generation using the same
+    /// workspace-listing authority that verifies project listing reads.
+    pub fn selected_listing_digest(&self) -> Option<StableDigest> {
+        let selection = self.selection.as_ref()?.as_ref().ok()?;
+        let files = &self.listing().ok()?.files();
+        let selected = files
+            .iter()
+            .filter(|file| selection.contains(file))
+            .map(brokk_bifrost_core::path_utils::rel_path_string)
+            .collect();
+        Some(StableDigest::from_array(
+            brokk_bifrost_core::analyzer::project_reads::workspace_selected_listing_digest(
+                selected,
+            ),
+        ))
+    }
+
     pub fn accounted_bytes(&self) -> u64 {
         self.charge.bytes()
+            + self.render_alias_index.bytes()
             + self.listing_storage.as_ref().map_or(0, |storage| {
-                storage.files.bytes() + storage.omissions.bytes()
+                storage.outer.bytes()
+                    + storage.files.bytes()
+                    + storage.omissions.bytes()
+                    + storage.aliases.bytes()
             })
             + self
                 .selection
                 .as_ref()
                 .and_then(|selection| selection.as_ref().ok())
                 .map_or(0, MembershipSelection::bytes)
+            + self.ignored.bytes()
     }
 
     /// The digest of the omissions that keep the whole-workspace source
@@ -2553,11 +3247,14 @@ impl GenerationWorkspaceMembership {
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct WorkspaceBuildSnapshot {
-    files: Arc<BTreeSet<ProjectFile>>,
-    omissions: Arc<Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>>,
+    /// The exact outer handle this snapshot was built from, handed back
+    /// unchanged: a project recognizes only the handle it produced.
+    listing: SharedWorkspaceFileListing,
     live_entries: Arc<HashMap<ProjectFile, LivePathEntry>>,
     disk_stats: Arc<HashMap<ProjectFile, FileStatStamp>>,
-    analysis_generation: u64,
+    batch_error: Option<String>,
+    disk_outcomes: Arc<HashMap<ProjectFile, LiveOidOutcome>>,
+    owning_files: Arc<HashMap<ProjectFile, ProjectFile>>,
 }
 
 // Rust listing failure rows. The unavailable row marks a revision whose listing
@@ -2601,7 +3298,7 @@ fn current_listing_omissions(
 > {
     Ok(match project.cached_omissions_if_available()? {
         Some(omissions) => Some(omissions),
-        None => listing.map(|(_, omissions)| Arc::clone(omissions)),
+        None => listing.map(|listing| Arc::clone(listing.omissions())),
     })
 }
 
@@ -2617,7 +3314,9 @@ fn rust_listing_input(
     omissions: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission],
 ) -> crate::analyzer::store::RustListingInput {
     let mut input = crate::analyzer::store::RustListingInput::new(
-        crate::analyzer::store::rust_source_listing_derivation_identity(),
+        brokk_bifrost_resolution_api::backend::store_backend()
+            .identities()
+            .rust_source_listing_derivation_identity(),
         failures,
     );
     let mut bounded = omissions
@@ -2638,6 +3337,107 @@ fn rust_listing_input(
         ));
     }
     input
+}
+
+/// Typed per-path disk admission, kept through retirement and publication.
+#[derive(Default, Debug)]
+#[doc(hidden)]
+pub struct LiveOidPlan {
+    pub oids: HashMap<ProjectFile, Oid>,
+    pub refused: HashMap<ProjectFile, brokk_bifrost_core::contained_read::ContainedReadRefusal>,
+    pub incomplete: BTreeSet<ProjectFile>,
+    pub retired: BTreeSet<ProjectFile>,
+    reasons: BTreeMap<ProjectFile, String>,
+}
+
+impl std::ops::Deref for LiveOidPlan {
+    type Target = HashMap<ProjectFile, Oid>;
+    fn deref(&self) -> &Self::Target {
+        &self.oids
+    }
+}
+
+impl LiveOidPlan {
+    fn record_unavailable(&mut self, file: ProjectFile, outcome: LiveOidOutcome) {
+        let reason = match &outcome {
+            LiveOidOutcome::Refused(reason) => Some(format!("live OID refused: {reason}")),
+            LiveOidOutcome::NonRegular => Some("live OID nonregular".to_owned()),
+            LiveOidOutcome::Unstable => Some("live OID unstable".to_owned()),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            self.reasons.insert(file.clone(), reason);
+        }
+        match outcome {
+            LiveOidOutcome::Refused(reason) => {
+                self.refused.insert(file.clone(), reason);
+                self.incomplete.insert(file.clone());
+            }
+            LiveOidOutcome::NonRegular | LiveOidOutcome::Unstable => {
+                self.incomplete.insert(file.clone());
+            }
+            LiveOidOutcome::Absent | LiveOidOutcome::OpenStore => {}
+            LiveOidOutcome::Resolved(_) => unreachable!("resolved input is available"),
+        }
+        self.retired.insert(file);
+    }
+}
+
+/// Select the lexical authority used for every disk observation and validation.
+fn owning_live_file(project: &dyn Project, file: &ProjectFile) -> Result<ProjectFile, String> {
+    let selected = project.workspace_root_for_file(file);
+    // A caller may already hold a narrower capability than the project view.
+    let owner = if file.root().starts_with(&selected) {
+        file.root().to_path_buf()
+    } else {
+        selected
+    };
+    let absolute = file.abs_path();
+    let relative = absolute.strip_prefix(&owner).map_err(|error| {
+        format!(
+            "cannot rebase {} beneath {}: {error}",
+            absolute.display(),
+            owner.display()
+        )
+    })?;
+    Ok(ProjectFile::new(&owner, relative))
+}
+
+fn publication_disk_unavailable(
+    project: &dyn Project,
+    context: &AnalyzerStoreContext,
+    file: &ProjectFile,
+) -> Option<String> {
+    if context
+        .revision_blobs
+        .as_deref()
+        .and_then(|blobs| blobs.oid_for(file))
+        .is_some()
+    {
+        return None;
+    }
+    if project.host_external_context().is_some() {
+        return match project.path_kind(file.rel_path()) {
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File => None,
+            kind => Some(format!(
+                "publication validation unavailable for {}: pinned tree path is {kind:?}",
+                file.rel_path().display()
+            )),
+        };
+    }
+    let owner = match owning_live_file(project, file) {
+        Ok(owner) => owner,
+        Err(error) => return Some(error),
+    };
+    match brokk_bifrost_core::contained_read::ContainedRoot::open(owner.root())
+        .and_then(|root| brokk_bifrost_core::gitblob::stat_regular_file(&root, owner.rel_path()))
+    {
+        Ok(_) => None,
+        Err(error) => Some(format!(
+            "publication validation unavailable for {}: {error}",
+            file.rel_path().display()
+        )),
+    }
 }
 
 impl WorkspaceBuildSnapshot {
@@ -2667,11 +3467,25 @@ impl WorkspaceBuildSnapshot {
         project: &dyn Project,
         liveness: Option<&Liveness>,
         selected_languages: &[Language],
-        (files, omissions): SharedWorkspaceFileListing,
+        listing: SharedWorkspaceFileListing,
     ) -> Arc<Self> {
+        Self::from_listing_with_revisions(project, liveness, selected_languages, listing, None)
+    }
+
+    #[doc(hidden)]
+    pub fn from_listing_with_revisions(
+        project: &dyn Project,
+        liveness: Option<&Liveness>,
+        selected_languages: &[Language],
+        listing: SharedWorkspaceFileListing,
+        revisions: Option<&RevisionBlobIdentities>,
+    ) -> Arc<Self> {
+        let files = Arc::clone(listing.files());
         let mut live_entries = map_with_capacity(files.len());
         let mut disk_stats = map_with_capacity(files.len());
-        let analysis_generation = project.analysis_generation();
+        let mut disk_outcomes = map_with_capacity(files.len());
+        let mut batch_error = None;
+        let mut owning_files = map_with_capacity(files.len());
         if let Some(liveness) = liveness {
             let _scope = profiling::scope("WorkspaceBuildSnapshot::resolve_identities");
             let mut selected_files = BTreeSet::new();
@@ -2687,60 +3501,125 @@ impl WorkspaceBuildSnapshot {
             }
             let disk_files: Vec<_> = selected_files
                 .iter()
-                .filter(|file| !project.has_overlay(file))
+                .filter(|file| {
+                    revisions
+                        .and_then(|revisions| revisions.oid_for(file))
+                        .is_none()
+                })
                 .cloned()
                 .collect();
-            if !disk_files.is_empty()
-                && let Ok(disk_oids) = liveness.oids_and_stats_for_files(&disk_files)
-            {
-                for (file, (oid, stat)) in disk_oids {
-                    disk_stats.insert(file.clone(), stat);
-                    live_entries.insert(file.clone(), LivePathEntry::filesystem(file, oid));
+            if !disk_files.is_empty() {
+                let mut pairs = Vec::new();
+                for file in disk_files {
+                    match owning_live_file(project, &file) {
+                        Ok(owner) => pairs.push((file, owner)),
+                        Err(_) => {
+                            disk_outcomes.insert(
+                                file.clone(),
+                                LiveOidOutcome::Refused(
+                                    brokk_bifrost_core::contained_read::ContainedReadRefusal {
+                                        rel_path: file.rel_path().to_path_buf(),
+                                        cause: brokk_bifrost_core::contained_read::ContainedReadRefusalCause::Containment,
+                                    },
+                                ),
+                            );
+                        }
+                    }
                 }
-            }
-            for file in selected_files
-                .iter()
-                .filter(|file| project.has_overlay(file))
-            {
-                let Ok(source) = project.read_source(file) else {
-                    continue;
-                };
-                let Ok(oid) = Oid::hash_object(ObjectType::Blob, source.as_bytes()) else {
-                    continue;
-                };
-                live_entries.insert(file.clone(), LivePathEntry::overlay(file.clone(), oid));
+                let owners: Vec<_> = pairs.iter().map(|(_, owner)| owner.clone()).collect();
+                match liveness.oids_and_stats_for_files(&owners) {
+                    Err(error) => batch_error = Some(error),
+                    Ok(outcomes) => {
+                        for (file, owner) in pairs {
+                            let outcome = outcomes
+                                .get(&owner)
+                                .expect("one outcome per submitted disk path")
+                                .clone();
+                            if let LiveOidOutcome::Resolved(resolved) = &outcome {
+                                disk_stats.insert(file.clone(), resolved.stat.clone().into());
+                                live_entries.insert(
+                                    file.clone(),
+                                    LivePathEntry::filesystem_with_stat(
+                                        file.clone(),
+                                        resolved.oid,
+                                        resolved.stat.clone(),
+                                    )
+                                    .with_owning_file(&owner),
+                                );
+                            }
+                            owning_files.insert(file.clone(), owner);
+                            disk_outcomes.insert(file, outcome);
+                        }
+                    }
+                }
             }
         }
         Arc::new(Self {
-            files,
-            omissions,
+            listing,
             live_entries: Arc::new(live_entries),
             disk_stats: Arc::new(disk_stats),
-            analysis_generation,
+            batch_error,
+            disk_outcomes: Arc::new(disk_outcomes),
+            owning_files: Arc::new(owning_files),
         })
     }
 
     pub(crate) fn shared_listing(&self) -> SharedWorkspaceFileListing {
-        (Arc::clone(&self.files), Arc::clone(&self.omissions))
+        self.listing.clone()
     }
 
     pub(crate) fn files(&self) -> &BTreeSet<ProjectFile> {
-        self.files.as_ref()
+        self.listing.files().as_ref()
+    }
+
+    pub(crate) fn omissions(
+        &self,
+    ) -> &Arc<Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>> {
+        self.listing.omissions()
+    }
+
+    fn disk_outcome(&self, file: &ProjectFile) -> Option<LiveOidOutcome> {
+        let outcome = self.disk_outcomes.get(file)?;
+        if let LiveOidOutcome::Resolved(resolved) = outcome {
+            let owner = self.owning_files.get(file)?;
+            let root = match brokk_bifrost_core::contained_read::ContainedRoot::open(owner.root()) {
+                Ok(root) => root,
+                Err(_) => return None,
+            };
+            match brokk_bifrost_core::gitblob::stat_regular_file(&root, owner.rel_path()) {
+                Ok(stat) if stat == resolved.stat => Some(outcome.clone()),
+                Ok(_) => None,
+                Err(error) => {
+                    if let Some(refusal) = brokk_bifrost_core::contained_read::refusal(&error) {
+                        Some(LiveOidOutcome::Refused(refusal.clone()))
+                    } else if brokk_bifrost_core::contained_read::NonRegularFile::is(&error) {
+                        Some(LiveOidOutcome::NonRegular)
+                    } else if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) {
+                        Some(LiveOidOutcome::Absent)
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            Some(outcome.clone())
+        }
     }
 
     #[doc(hidden)]
     pub fn live_entry(&self, project: &dyn Project, file: &ProjectFile) -> Option<LivePathEntry> {
         let entry = self.live_entries.get(file)?.clone();
-        let is_overlay = project.has_overlay(file);
-        if is_overlay != entry.is_overlay() {
-            return None;
-        }
-        if is_overlay {
-            (project.analysis_generation() == self.analysis_generation).then_some(entry)
-        } else {
-            let expected = self.disk_stats.get(file)?;
-            Liveness::file_stat_matches(file, expected).then_some(entry)
-        }
+        let expected = self.disk_stats.get(file)?;
+        // The stat is an ambient path probe. The selected view must still
+        // admit this path as a regular file under its own owner, or a link
+        // swapped in beside an unchanged stat would keep the old identity.
+        (project.observe_rel_path(file.rel_path()).kind
+            == brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File
+            && Liveness::file_stat_matches(self.owning_files.get(file)?, expected))
+        .then_some(entry)
     }
 }
 
@@ -2757,6 +3636,7 @@ pub struct RevisionBlobIdentities {
     /// Keyed by the workspace-relative path the export wrote, which is exactly
     /// the `rel_path` the image's `FileSetProject` names that file by.
     entries: HashMap<std::path::PathBuf, RevisionBlob>,
+    complete_tree: bool,
 }
 
 struct RevisionBlob {
@@ -2815,7 +3695,20 @@ impl RevisionBlobIdentities {
                 },
             );
         }
-        Self { entries }
+        Self {
+            entries,
+            complete_tree: false,
+        }
+    }
+
+    pub(crate) fn complete_tree(named_only: Vec<(std::path::PathBuf, Oid)>) -> Self {
+        let mut identities = Self::new(Vec::new(), named_only);
+        identities.complete_tree = true;
+        identities
+    }
+
+    pub(crate) fn is_complete_tree(&self) -> bool {
+        self.complete_tree
     }
 
     /// The revision's blob id for `file`, or `None` when this image does not
@@ -2841,14 +3734,27 @@ impl RevisionBlobIdentities {
     }
 
     /// Whether `file`'s bytes on disk hash to `oid`. Only ever asked of a
-    /// written entry; an unreadable file passes, because a missing write is a
-    /// different failure that the read itself reports.
+    /// written entry. An unreadable or refused file does not agree, but an
+    /// absent export has no bytes to certify and is not a disagreement: a
+    /// revision image may legitimately omit an exported copy (file-dependency
+    /// images write sources as empty placeholders, and a revision's
+    /// configuration may be read from its object database). This is a
+    /// debug-only integrity check over an image the exporter wrote under its
+    /// own private root; no `Project` is in scope, and the contained read
+    /// still refuses any path that leaves that root.
     fn sampled_bytes_agree(file: &ProjectFile, oid: Oid) -> bool {
-        let Ok(bytes) = brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
-        else {
-            return true;
-        };
-        Oid::hash_object(ObjectType::Blob, &bytes) == Ok(oid)
+        match brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()) {
+            Ok(bytes) => Oid::hash_object(ObjectType::Blob, &bytes) == Ok(oid),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -2915,7 +3821,8 @@ pub(crate) fn ephemeral_store_context_with_budget(
     config: &AnalyzerConfig,
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> std::result::Result<AnalyzerStoreContext, StoreError> {
-    let store = AnalyzerStore::open_ephemeral_with_config(config, budget)
+    let store = brokk_bifrost_resolution_api::backend::store_backend()
+        .open_ephemeral_with_config(config, budget)
         .map_err(|error| error.context("opening the ephemeral analyzer store"))?;
     Ok(store_context_from_store(project, store, true))
 }
@@ -2961,9 +3868,9 @@ fn open_persistent_store_with_budget(
     root: &std::path::Path,
     config: &AnalyzerConfig,
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-) -> std::result::Result<AnalyzerStore, StoreError> {
+) -> std::result::Result<Arc<AnalyzerStore>, StoreError> {
     let db_path = crate::analyzer::store::analyzer_db_path(root);
-    AnalyzerStore::open_persistent_with_config(&db_path, config, budget).map_err(|error| {
+    brokk_bifrost_resolution_api::backend::store_backend().open_persistent_with_config(&db_path, config, budget).map_err(|error| {
         error.context(format!(
             "opening the persisted analyzer store at {}; this cache is derived state, so remove {} and retry to rebuild it",
             db_path.display(),
@@ -2985,7 +3892,21 @@ pub(crate) fn scoped_store_context_with_budget(
     config: &AnalyzerConfig,
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> std::result::Result<AnalyzerStoreContext, StoreError> {
-    let store = open_persistent_store_with_budget(project.root(), config, budget)?;
+    // The persistence root names the cache namespace. A tree-backed project's
+    // `root()` is a synthetic spelling that names no checkout, so it never
+    // selects a store; without a persistence root the build is refused. Every
+    // other project keeps naming its store by `root()` when it has no
+    // persistence root of its own.
+    let store_root = match project.persistence_root() {
+        Some(root) => root,
+        None if project.host_external_context().is_some() => {
+            return Err(StoreError::new(rootless_persistence_message(
+                project.root(),
+            )));
+        }
+        None => project.root(),
+    };
+    let store = open_persistent_store_with_budget(store_root, config, budget)?;
     // The root selects reusable content, not the identity of this partial
     // listing. Do not use the subset to schedule repository-wide collection.
     let mut context = store_context_from_store(project, store, false);
@@ -3060,13 +3981,51 @@ pub fn revision_image_store_context(
 #[doc(hidden)]
 pub fn store_context_from_store(
     project: &dyn Project,
-    store: AnalyzerStore,
+    store: Arc<AnalyzerStore>,
     automatic_gc: bool,
 ) -> AnalyzerStoreContext {
-    store_context_from_shared_store(project, Arc::new(store), automatic_gc)
+    store_context_from_shared_store(project, store, automatic_gc)
 }
 
 impl AnalyzerStoreContext {
+    pub(crate) fn can_write_resolution(&self) -> bool {
+        (!self.read_only_view
+            && (self.allow_hosted_writes || !brokk_bifrost_core::hosted_resident::enabled()))
+            || self.allow_pinned_resolution_backfill
+    }
+
+    fn prepare_jvm_contexts(&self, snapshots: &WorkspaceSnapshots) -> Result<(), StoreError> {
+        if !snapshots
+            .keys()
+            .any(|lang| matches!(lang.as_str(), "java" | "kotlin" | "scala"))
+        {
+            return Ok(());
+        }
+        let store = Arc::clone(&self.store);
+        let snapshots = snapshots.clone();
+        self.store.prepare_candidate_context(
+            &self.workspace_id,
+            Box::new(move || store.reconcile_jvm_package_contexts(&snapshots)),
+        )
+    }
+
+    fn schedule_gc(&self, project: &dyn Project) {
+        // Collect the store the build opened: the persistence root names it,
+        // and a tree-backed project's `root()` is only a synthetic spelling.
+        self.schedule_gc_root(project.persistence_root().unwrap_or_else(|| project.root()));
+    }
+
+    fn schedule_gc_root(&self, root: &std::path::Path) {
+        let gc = Arc::clone(&self.gc);
+        let root = root.to_path_buf();
+        self.store.after_candidate_commit(
+            &self.workspace_id,
+            Box::new(move || {
+                gc.schedule(&root);
+            }),
+        );
+    }
+
     /// Select heads for the generations this build admitted.
     pub(crate) fn select_workspace_snapshots_for_langs(
         &self,
@@ -3076,7 +4035,7 @@ impl AnalyzerStoreContext {
             .as_ref()
             .unwrap_or_else(|| GenerationWorkspaceMembership::unavailable())
             .require_listing()?;
-        self.store.workspace_snapshots_for_langs(
+        self.store.workspace_snapshots_for_build(
             &self.workspace_id,
             languages,
             self.generations.as_ref(),
@@ -3114,6 +4073,22 @@ impl AnalyzerStoreContext {
     /// The hosted resident server always isolates the second build (#15007):
     /// a policy rebuild under its own configuration runs inside a read, and
     /// must not publish the resident workspace's heads while the check runs.
+    pub(crate) fn for_root_rebuild(&self) -> Self {
+        let mut context = self.clone();
+        context.workspace_snapshot = None;
+        context.membership = None;
+        context.prepared_membership = None;
+        context.live_paths = Arc::new(LivePathMap::trust_filesystem_generation());
+        context.build_abort = Arc::new(BuildAbort::default());
+        context.structural_facts = Arc::new(OnceLock::new());
+        context.shared_file_caches = Arc::new(OnceLock::new());
+        context
+    }
+
+    pub(crate) fn for_read_only_second_build(&self, project: &dyn Project) -> Self {
+        self.for_second_build(project).isolated_projection()
+    }
+
     pub(crate) fn for_second_build(&self, project: &dyn Project) -> Self {
         let mut context = store_context_from_shared_store(project, Arc::clone(&self.store), false);
         if self.workspace_id != context.workspace_id
@@ -3127,7 +4102,8 @@ impl AnalyzerStoreContext {
     fn isolated_projection(&self) -> Self {
         let mut context = self.clone();
         // The original workspace owns collection; a request owns only its lease.
-        context.gc = Arc::new(crate::analyzer::store::gc::AnalyzerGcCoordinator::disabled());
+        context.gc =
+            brokk_bifrost_resolution_api::backend::store_backend().disabled_gc_coordinator();
         context.workspace_id = brokk_bifrost_store_api::snapshot::WorkspaceId::for_session();
         context._projection_lease = Some(Arc::new(crate::analyzer::WorkspaceProjectionLease::new(
             Arc::clone(&context.store),
@@ -3146,16 +4122,15 @@ pub fn store_context_from_shared_store(
     let liveness = gitblob::discover(project.root())
         .and_then(|repo| Liveness::new(repo).ok())
         .map(Arc::new);
-    let gc = if automatic_gc {
-        crate::analyzer::store::gc::AnalyzerGcCoordinator::default()
-    } else {
-        crate::analyzer::store::gc::AnalyzerGcCoordinator::disabled()
-    };
+    let gc = Arc::clone(&store).new_gc_coordinator(automatic_gc);
     AnalyzerStoreContext {
+        read_only_view: false,
+        allow_hosted_writes: false,
+        allow_pinned_resolution_backfill: false,
         store,
         workspace_id: brokk_bifrost_store_api::snapshot::WorkspaceId::for_root(project.root()),
         _projection_lease: None,
-        gc: Arc::new(gc),
+        gc,
         liveness,
         workspace_snapshot: None,
         membership: None,
@@ -3215,51 +4190,6 @@ pub struct PathParse {
         Option<Arc<dyn brokk_bifrost_core::analyzer::prepared_syntax::SourcePreprocessor>>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct OverlayVariantKey(ProjectFile, Oid, Option<[u8; 32]>);
-
-impl RetainedBytes for OverlayVariantKey {
-    fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.0.retained_bytes()
-    }
-}
-
-type OverlayVariantMemo = BudgetRegion<OverlayVariantKey, OverlayVariant>;
-
-#[derive(Clone)]
-struct OverlayVariant {
-    variant: brokk_bifrost_core::gitblob::ParseVariant,
-    undecided_chains: Vec<crate::analyzer::store::UndecidedChainRow>,
-}
-
-impl RetainedBytes for OverlayVariant {
-    fn retained_bytes(&self) -> usize {
-        use brokk_bifrost_core::allocation_size::allocation_size;
-        std::mem::size_of::<Self>()
-            + brokk_bifrost_core::hash::allocated_vec_slot_bytes(&self.undecided_chains)
-            + self
-                .undecided_chains
-                .iter()
-                .map(|chain| {
-                    [
-                        &chain.unknown_symbols,
-                        &chain.open_reasons,
-                        &chain.disagreeing_owners,
-                    ]
-                    .into_iter()
-                    .map(|strings| {
-                        brokk_bifrost_core::hash::allocated_vec_slot_bytes(strings)
-                            + strings
-                                .iter()
-                                .map(|text| allocation_size(text.capacity()))
-                                .sum::<usize>()
-                    })
-                    .sum::<usize>()
-                })
-                .sum::<usize>()
-    }
-}
-
 /// A language's workspace signature files: non-source files that declare
 /// types for the language's own sources, such as Ruby's `sig/**/*.rbs`
 /// (#12967). Their facts are persisted per blob when the analyzer builds or
@@ -3278,6 +4208,38 @@ pub trait WorkspaceSignatureProducer: Sync {
 pub trait LanguageAdapter:
     crate::analyzer::store::StoreLanguageAdapter + Send + Sync + 'static
 {
+    /// Whether this language has a canonical item-emission coverage census.
+    fn has_structural_item_regions(&self) -> bool {
+        false
+    }
+
+    fn structural_unread_item_regions(
+        &self,
+        _facts: &brokk_bifrost_core::analyzer::parsed_file::ParsedSourceFacts,
+    ) -> Vec<Range> {
+        Vec::new()
+    }
+
+    /// Read the same canonical item-region projection from an existing source
+    /// publication. None denotes an interrupted read, not an empty census.
+    fn stored_structural_unread_item_regions(
+        &self,
+        _store: &AnalyzerStore,
+        _oid: Oid,
+        _generation: GenerationId,
+        _source: &str,
+        _keep_going: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<Range>>, StoreError> {
+        Ok(None)
+    }
+
+    /// Native engines publish their file-local lowerer at parse time. None is for
+    /// legacy engines or lowerers that read models, overlays, or dependencies
+    /// outside the file, which the file-only producer epoch cannot key.
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_semantic::analyzer::semantic::service::ParseTimeSemanticLowerer>;
+
     /// The language's workspace signature files, if it reads any.
     fn workspace_signature_producer(&self) -> Option<&'static dyn WorkspaceSignatureProducer> {
         None
@@ -3293,11 +4255,9 @@ pub trait LanguageAdapter:
     /// has no key-specific obligation.
     fn record_read_obligation(
         &self,
-        _analyzer: &TreeSitterAnalyzer<Self>,
+        _analyzer: &TreeSitterAnalyzerCore,
         _key: &crate::analyzer::ReadKey,
-    ) where
-        Self: Sized,
-    {
+    ) {
     }
     fn derive_parse_configuration(
         &self,
@@ -3323,6 +4283,7 @@ pub trait LanguageAdapter:
         _configuration: &ParseConfiguration,
         file: &ProjectFile,
         source: &str,
+        _oid: Oid,
     ) -> Result<PathParse, StoreError> {
         Ok(PathParse {
             variant: brokk_bifrost_core::gitblob::ParseVariant::Empty,
@@ -3367,25 +4328,32 @@ pub trait LanguageAdapter:
         ])
     }
 
+    /// The adapter's retained observation for an identity metadata path.
+    fn retained_identity_metadata_path(
+        &self,
+        _file: &ProjectFile,
+    ) -> Option<crate::analyzer::read_ledger::MetadataPathState> {
+        None
+    }
+
     /// Non-source inputs used when hydrating this file's declaration identities.
     /// Called on every recorded file read, including retained file-state hits.
-    fn record_file_identity_inputs(&self, _analyzer: &TreeSitterAnalyzer<Self>, _file: &ProjectFile)
-    where
-        Self: Sized,
-    {
+    fn record_file_identity_inputs(&self, _analyzer: &TreeSitterAnalyzerCore, _file: &ProjectFile) {
+    }
+
+    /// Whether the cross-file children hook can return children.
+    fn supports_cross_file_children(&self) -> bool {
+        false
     }
 
     /// Language-owned, resolved members declared outside the owner's file.
     /// None keeps the ordinary file-only child path for this owner kind.
     fn cross_file_children(
         &self,
-        _analyzer: &TreeSitterAnalyzer<Self>,
+        _analyzer: &TreeSitterAnalyzerCore,
         _owner: &CodeUnit,
         _limit: usize,
-    ) -> Option<CrossFileChildren>
-    where
-        Self: Sized,
-    {
+    ) -> Option<CrossFileChildren> {
         None
     }
 
@@ -3617,6 +4585,17 @@ pub trait LanguageAdapter:
     fn prefilter_path_package(&self, file: &ProjectFile) -> Result<Option<String>, StoreError> {
         Ok(Some(self.hydrate_content_qualifier("", file)?))
     }
+    /// A language whose own-module anchor is its path module's identity may
+    /// derive it from the already computed unit during workspace publication.
+    fn resolve_package_anchor_with_path_module(
+        &self,
+        anchor: PackageAnchor,
+        content_qualifier: &str,
+        file: &ProjectFile,
+        _path_module: Option<&CodeUnit>,
+    ) -> Option<FqName> {
+        self.resolve_package_anchor(anchor, content_qualifier, file)
+    }
     /// The anchor used to publish a parsed file's package membership even when
     /// the file contains no persisted declarations. `None` means declaration
     /// facts alone define this language's workspace package inventory. If
@@ -3635,6 +4614,12 @@ pub trait LanguageAdapter:
     /// package misses cease to be authoritative for that request snapshot.
     fn workspace_package_identity_input(&self, file: &ProjectFile) -> bool {
         self.workspace_package_identity_input_path(file.rel_path())
+    }
+    /// The request-memo scope for this file's package-identity probes, when one
+    /// probe answer serves every file in a directory. `None` memoizes per file.
+    /// Go reads the nearest `go.mod`, which every file in one directory shares.
+    fn workspace_identity_probe_scope(&self, _file: &ProjectFile) -> Option<std::path::PathBuf> {
+        None
     }
     /// Path-only classification also covers committed inputs absent from the listing.
     fn workspace_package_identity_input_path(&self, _path: &std::path::Path) -> bool {
@@ -3676,7 +4661,6 @@ pub trait LanguageAdapter:
     ) -> bool {
         false
     }
-    fn extract_call_receiver(&self, reference: &str) -> Option<String>;
     fn parse_file(&self, file: &ProjectFile, source: &str, tree: &Tree) -> ParsedFile;
     /// Collect the source-backed declaration surface for request-local diffs.
     /// Languages may share their declaration collector with a lighter driver;
@@ -3786,6 +4770,54 @@ pub trait LanguageAdapter:
         self
     }
 
+    /// Start a fresh identity observation generation for a full build.
+    fn fresh_identity_generation(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Capture identity observations before source reconciliation can consume them.
+    fn initialize_identity_generation(
+        &self,
+        _project: &dyn Project,
+        _files: &[ProjectFile],
+        _budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) {
+    }
+
+    /// Whether source membership changes need a forked identity generation.
+    fn identity_generation_tracks_membership(&self) -> bool {
+        false
+    }
+
+    /// Fork retained observations for selected source additions and removals.
+    fn fork_identity_generation(
+        &self,
+        _project: &dyn Project,
+        _added: &[ProjectFile],
+        _removed: &[ProjectFile],
+        _budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Refresh retained evidence for metadata whose placement meaning is unchanged.
+    fn refresh_identity_generation(
+        &self,
+        _inputs: &[(ProjectFile, Vec<u8>)],
+        _budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Result<Option<Self>, IdentityGenerationMismatch>
+    where
+        Self: Sized,
+    {
+        Ok(None)
+    }
+
     /// Bind path-derived placement to the same project view as source reads.
     /// Content-local adapters need no additional context.
     fn for_project(&self, _project: Arc<dyn Project>) -> Option<Self>
@@ -3795,6 +4827,70 @@ pub trait LanguageAdapter:
         None
     }
 }
+
+#[doc(hidden)]
+pub trait DynLanguageAdapter: LanguageAdapter + std::any::Any {
+    fn as_language_adapter(&self) -> &dyn LanguageAdapter;
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
+    fn dyn_fresh_identity_generation(&self) -> Option<Arc<dyn DynLanguageAdapter>>;
+    fn dyn_fork_identity_generation(
+        &self,
+        project: &dyn Project,
+        added: &[ProjectFile],
+        removed: &[ProjectFile],
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Option<Arc<dyn DynLanguageAdapter>>;
+    fn dyn_refresh_identity_generation(
+        &self,
+        inputs: &[(ProjectFile, Vec<u8>)],
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Result<Option<Arc<dyn DynLanguageAdapter>>, IdentityGenerationMismatch>;
+    fn dyn_for_project(&self, project: Arc<dyn Project>) -> Option<Arc<dyn DynLanguageAdapter>>;
+}
+
+impl<A: LanguageAdapter> DynLanguageAdapter for A {
+    fn as_language_adapter(&self) -> &dyn LanguageAdapter {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+
+    fn dyn_fresh_identity_generation(&self) -> Option<Arc<dyn DynLanguageAdapter>> {
+        self.fresh_identity_generation()
+            .map(|next| Arc::new(next) as Arc<dyn DynLanguageAdapter>)
+    }
+
+    fn dyn_fork_identity_generation(
+        &self,
+        project: &dyn Project,
+        added: &[ProjectFile],
+        removed: &[ProjectFile],
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Option<Arc<dyn DynLanguageAdapter>> {
+        self.fork_identity_generation(project, added, removed, budget)
+            .map(|next| Arc::new(next) as Arc<dyn DynLanguageAdapter>)
+    }
+
+    fn dyn_refresh_identity_generation(
+        &self,
+        inputs: &[(ProjectFile, Vec<u8>)],
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Result<Option<Arc<dyn DynLanguageAdapter>>, IdentityGenerationMismatch> {
+        self.refresh_identity_generation(inputs, budget)
+            .map(|opt| opt.map(|next| Arc::new(next) as Arc<dyn DynLanguageAdapter>))
+    }
+
+    fn dyn_for_project(&self, project: Arc<dyn Project>) -> Option<Arc<dyn DynLanguageAdapter>> {
+        self.for_project(project)
+            .map(|next| Arc::new(next) as Arc<dyn DynLanguageAdapter>)
+    }
+}
+
+/// Captured placement does not prove the updated metadata has the same meaning.
+#[derive(Debug)]
+pub struct IdentityGenerationMismatch;
 
 #[doc(hidden)]
 pub fn lookup_suffix_candidates(normalized_fq_name: &str, separators: &[&str]) -> Vec<String> {
@@ -3906,6 +5002,45 @@ impl crate::analyzer::reuse_verdict::CarriesReuseVerdict for PreparedSourceFailu
     }
 }
 
+/// An operational stop while preparing syntax, independent of source content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxPreparationStop {
+    Deadline,
+    SourceRead,
+    StoreRead,
+}
+
+impl SyntaxPreparationStop {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Deadline => {
+                brokk_bifrost_core::analyzer::derivation_cause::reason::SYNTAX_PREPARATION_DEADLINE
+            }
+            Self::SourceRead => {
+                brokk_bifrost_core::analyzer::derivation_cause::reason::SYNTAX_SOURCE_READ_FAILED
+            }
+            Self::StoreRead => {
+                brokk_bifrost_core::analyzer::derivation_cause::reason::SYNTAX_STORE_READ_FAILED
+            }
+        }
+    }
+    pub fn cause(
+        &self,
+    ) -> brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause {
+        use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+        match self {
+            Self::Deadline => DerivationExecutionCause::Budget,
+            Self::SourceRead | Self::StoreRead => DerivationExecutionCause::Provider,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum PreparedSyntaxLimitedStop {
+    Exceeded(PreparedSyntaxLimitExceeded),
+    Stopped(SyntaxPreparationStop),
+}
+
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum PreparedSyntaxLimitedOutcome {
@@ -3915,19 +5050,68 @@ pub enum PreparedSyntaxLimitedOutcome {
     /// from the source with that identity.
     Available(Oid, Arc<PreparedSyntaxTree>),
     Exceeded(PreparedSyntaxLimitExceeded),
+    Stopped(SyntaxPreparationStop),
     Refused(SourceAdmissionRefusal),
     Cancelled,
     Unavailable,
 }
 
+impl PreparedSyntaxLimitedOutcome {
+    pub fn stop_cause(
+        &self,
+    ) -> Option<brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause> {
+        match self {
+            Self::Stopped(stop) => Some(stop.cause()),
+            _ => None,
+        }
+    }
+
+    pub fn stop_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Stopped(cause) => Some(cause.reason()),
+            _ => None,
+        }
+    }
+}
+
+impl PreparedSyntaxLimitedStop {
+    pub fn stop_cause(
+        &self,
+    ) -> Option<brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause> {
+        match self {
+            Self::Stopped(stop) => Some(stop.cause()),
+            _ => None,
+        }
+    }
+
+    pub fn stop_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Stopped(cause) => Some(cause.reason()),
+            _ => None,
+        }
+    }
+}
+
+impl crate::analyzer::reuse_verdict::CarriesReuseVerdict for PreparedSyntaxLimitedStop {
+    fn reuse_verdict(&self) -> crate::analyzer::reuse_verdict::ReuseVerdict {
+        use crate::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        match self {
+            Self::Exceeded(exceeded) => exceeded.reuse_verdict(),
+            Self::Stopped(_) => ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
+        }
+    }
+}
+
 /// By shape: an exceeded source limit and a cancellation stopped for this
-/// run's execution state; the other outcomes depend on content.
+/// run's execution state, as does a preparation stop; the other outcomes depend on content.
 impl crate::analyzer::reuse_verdict::CarriesReuseVerdict for PreparedSyntaxLimitedOutcome {
     fn reuse_verdict(&self) -> crate::analyzer::reuse_verdict::ReuseVerdict {
         use crate::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
         match self {
             Self::Exceeded(exceeded) => exceeded.reuse_verdict(),
-            Self::Cancelled => ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
+            Self::Cancelled | Self::Stopped(_) => {
+                ReuseVerdict::ExecutionDependent(ExecutionCause::Other)
+            }
             Self::Available(..) | Self::Refused(_) | Self::Unavailable => ReuseVerdict::Content,
         }
     }
@@ -3992,14 +5176,14 @@ pub struct CrossFileChildren {
 /// One exact source identity selected without hydration or publication retry.
 /// Language-owned projections decide how their bounded caches admit its values.
 #[doc(hidden)]
-pub struct CanonicalSourceRead<'a, A: LanguageAdapter> {
-    analyzer: &'a TreeSitterAnalyzer<A>,
+pub struct CanonicalSourceRead<'a> {
+    analyzer: &'a TreeSitterAnalyzerCore,
     file: &'a ProjectFile,
     generation: GenerationId,
     oid: Oid,
 }
 
-impl<A: LanguageAdapter> CanonicalSourceRead<'_, A> {
+impl CanonicalSourceRead<'_> {
     #[doc(hidden)]
     pub fn cache_key(&self) -> (GenerationId, Oid, ProjectFile) {
         (self.generation, self.oid, self.file.clone())
@@ -4025,14 +5209,19 @@ impl<A: LanguageAdapter> CanonicalSourceRead<'_, A> {
     pub fn read<T>(
         &self,
         action: &str,
-        read: impl FnOnce(&AnalyzerStore, Oid, GenerationId, &A) -> Result<T, StoreError>,
+        read: impl FnOnce(
+            &AnalyzerStore,
+            Oid,
+            GenerationId,
+            &dyn LanguageAdapter,
+        ) -> Result<T, StoreError>,
     ) -> Option<T> {
         self.analyzer.selected_parse_variant(self.file)?;
         let result = read(
             self.analyzer.store_context.store.as_ref(),
             self.oid,
             self.generation,
-            self.analyzer.adapter.as_ref(),
+            self.analyzer.adapter(),
         );
         self.analyzer.record_reads(|sink| {
             self.analyzer
@@ -4060,6 +5249,17 @@ impl<A: LanguageAdapter> CanonicalSourceRead<'_, A> {
             }
         }
     }
+}
+
+/// Workspace-level inputs for the reverse-reference superset lookup.
+#[doc(hidden)]
+pub struct ReverseReferenceUniverse {
+    live: Arc<LiveSnapshot>,
+    snapshots: Arc<WorkspaceSnapshots>,
+    dirty_files: HashSet<ProjectFile>,
+    dirty_import_gap: bool,
+    unavailable_file: bool,
+    clean_languages: HashSet<String>,
 }
 
 #[doc(hidden)]
@@ -4121,7 +5321,7 @@ pub struct PackageIdentityInputDigest {
 }
 
 impl PackageIdentityInputDigest {
-    fn new<A: LanguageAdapter + ?Sized>(adapter: &A, file: &ProjectFile, source: &[u8]) -> Self {
+    fn new(adapter: &dyn LanguageAdapter, file: &ProjectFile, source: &[u8]) -> Self {
         Self {
             content: crate::analyzer::canonical_hash::sha256_bytes(source),
             identity: adapter.workspace_package_identity_digest(file, source),
@@ -4238,6 +5438,7 @@ struct RetainedRefusedSources {
             brokk_bifrost_core::analyzer::query_batch::SourceAdmissionRefusalCode,
         )],
     >,
+    warm_digest: std::sync::OnceLock<StableDigest>,
     _charge: Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
 }
 
@@ -4272,7 +5473,26 @@ impl RetainedRefusedSources {
             brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(budget, bytes);
         Arc::new(Self {
             entries,
+            warm_digest: std::sync::OnceLock::new(),
             _charge: Some(charge),
+        })
+    }
+
+    fn warm_digest(&self) -> StableDigest {
+        *self.warm_digest.get_or_init(|| {
+            let mut bytes = Vec::new();
+            for (path, oid, code) in self.entries() {
+                bytes.extend_from_slice(path.as_os_str().as_encoded_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(oid.as_bytes());
+                bytes.push(match code {
+                    brokk_bifrost_core::analyzer::query_batch::SourceAdmissionRefusalCode::Binary => 0,
+                    brokk_bifrost_core::analyzer::query_batch::SourceAdmissionRefusalCode::ProofRejected => 1,
+                    brokk_bifrost_core::analyzer::query_batch::SourceAdmissionRefusalCode::StructuralLine => 2,
+                    brokk_bifrost_core::analyzer::query_batch::SourceAdmissionRefusalCode::Budget => 3,
+                });
+            }
+            StableDigest::sha256(bytes)
         })
     }
 
@@ -4288,6 +5508,21 @@ impl RetainedRefusedSources {
 
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    fn contains(&self, path: &std::path::Path) -> bool {
+        self.entries
+            .binary_search_by(|(candidate, _, _)| candidate.as_path().cmp(path))
+            .is_ok()
+    }
+
+    fn contains_path_or_descendant(&self, path: &std::path::Path) -> bool {
+        let index = self
+            .entries
+            .partition_point(|(candidate, _, _)| candidate.as_path() < path);
+        self.entries
+            .get(index)
+            .is_some_and(|(candidate, _, _)| candidate.starts_with(path))
     }
 
     fn matches_map(
@@ -4330,6 +5565,138 @@ fn parse_source_admission_refusal_code(
     }
 }
 
+// Identity walks retain one small immutable table per generation. A changed
+// path copies only its bucket; unchanged buckets and their charges are shared.
+const IDENTITY_ANSWER_BUCKETS: usize = 64;
+type IdentityAnswerEntry = (
+    IdentityWalkAnswer,
+    Arc<brokk_bifrost_core::retention_budget::AllocationCharge>,
+);
+type IdentityAnswerMap = HashMap<ProjectFile, IdentityAnswerEntry>;
+
+#[derive(Debug)]
+struct IdentityAnswerBucket {
+    entries: IdentityAnswerMap,
+    _charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+
+#[derive(Debug)]
+struct IdentityAnswers {
+    buckets: [Option<Arc<IdentityAnswerBucket>>; IDENTITY_ANSWER_BUCKETS],
+    _charge: Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
+}
+
+impl Default for IdentityAnswers {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| None),
+            _charge: None,
+        }
+    }
+}
+
+impl IdentityAnswers {
+    fn bucket(file: &ProjectFile) -> usize {
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        file.hash(&mut hasher);
+        hasher.finish() as usize % IDENTITY_ANSWER_BUCKETS
+    }
+
+    fn get(&self, file: &ProjectFile) -> Option<&IdentityWalkAnswer> {
+        self.buckets[Self::bucket(file)]
+            .as_ref()?
+            .entries
+            .get(file)
+            .map(|(answer, _)| answer)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&ProjectFile, &IdentityWalkAnswer)> {
+        self.buckets.iter().flatten().flat_map(|bucket| {
+            bucket
+                .entries
+                .iter()
+                .map(|(file, (answer, _))| (file, answer))
+        })
+    }
+
+    /// The third field preserves an existing answer when capturing an added absence.
+    fn updated(
+        previous: &Arc<Self>,
+        changes: impl IntoIterator<Item = (ProjectFile, Option<IdentityWalkAnswer>, bool)>,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Arc<Self> {
+        use brokk_bifrost_core::retention_budget::AllocationCharge;
+        let mut changed: BTreeMap<usize, IdentityAnswerMap> = BTreeMap::new();
+        for (file, answer, insert_only) in changes {
+            let index = Self::bucket(&file);
+            let current = changed
+                .get(&index)
+                .and_then(|bucket| bucket.get(&file))
+                .or_else(|| {
+                    if changed.contains_key(&index) {
+                        None
+                    } else {
+                        previous.buckets[index]
+                            .as_ref()
+                            .and_then(|bucket| bucket.entries.get(&file))
+                    }
+                });
+            if (insert_only && current.is_some()) || current.map(|(value, _)| *value) == answer {
+                continue;
+            }
+            let bucket = changed.entry(index).or_insert_with(|| {
+                previous.buckets[index]
+                    .as_ref()
+                    .map(|bucket| bucket.entries.clone())
+                    .unwrap_or_default()
+            });
+            if let Some(answer) = answer {
+                if let Some((value, _)) = bucket.get_mut(&file) {
+                    *value = answer;
+                } else {
+                    let key_charge = Arc::new(AllocationCharge::acquire_required_with_control(
+                        budget,
+                        file.allocated_heap_bytes()
+                            + std::mem::size_of::<AllocationCharge>()
+                            + 2 * std::mem::size_of::<usize>(),
+                    ));
+                    bucket.insert(file, (answer, key_charge));
+                }
+            } else {
+                bucket.remove(&file);
+            }
+        }
+        if changed.is_empty() {
+            return Arc::clone(previous);
+        }
+        let mut buckets = previous.buckets.clone();
+        for (index, entries) in changed {
+            if entries.is_empty() {
+                buckets[index] = None;
+            } else {
+                let bytes = std::mem::size_of::<IdentityAnswerBucket>()
+                    + 2 * std::mem::size_of::<usize>()
+                    + brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+                        entries.capacity(),
+                        std::mem::size_of::<(ProjectFile, IdentityAnswerEntry)>(),
+                    );
+                buckets[index] = Some(Arc::new(IdentityAnswerBucket {
+                    entries,
+                    _charge: AllocationCharge::acquire_required_with_control(budget, bytes),
+                }));
+            }
+        }
+        Arc::new(Self {
+            buckets,
+            _charge: Some(AllocationCharge::acquire_required_with_control(
+                budget,
+                std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>(),
+            )),
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct AnalyzerRuntimeState {
@@ -4347,6 +5714,12 @@ pub struct AnalyzerRuntimeState {
     /// Structurally shared across generations when unchanged and charged to the
     /// workspace retention budget when non-empty.
     refused_sources: Arc<RetainedRefusedSources>,
+    live_oid_refusals: Mutex<BTreeMap<ProjectFile, String>>,
+    live_oid_listing_witnesses: Mutex<BTreeSet<ProjectFile>>,
+    live_oid_charge: Mutex<Option<brokk_bifrost_core::retention_budget::AllocationCharge>>,
+    live_oid_incomplete: BTreeSet<ProjectFile>,
+    inventory_listing_complete: OnceLock<bool>,
+    live_oid_retired: BTreeSet<ProjectFile>,
     /// The snapshots this generation's own syncs published, by storage
     /// language. `workspace_inventory.listed` describes what those syncs
     /// observed, not whatever revision the store holds later, so a listing
@@ -4362,6 +5735,11 @@ pub struct AnalyzerRuntimeState {
     /// workspace declarations.
     #[doc(hidden)]
     pub workspace_package_identity_input_digests: HashMap<ProjectFile, PackageIdentityInputDigest>,
+    /// The generation's captured answer for every manifest path its identity
+    /// walk probes: the digest of bytes it read, or a proven absence. Receipts
+    /// come from these answers, so a manifest that appears after the generation
+    /// cannot be attributed to its declarations.
+    package_identity_walk_answers: Arc<IdentityAnswers>,
     /// The workspace signature files this generation read, by workspace-
     /// relative path, with the blob whose facts were published. The zero
     /// OID marks a file whose bytes could not be read or published, which
@@ -4432,6 +5810,8 @@ pub struct AnalyzerRuntimeState {
 #[derive(Debug, Clone)]
 enum UpdateResolutionFailure {
     SourcePaths(StoreError),
+    /// Retryable source-path failure while preparing Rust workspace context.
+    RustContext(StoreError),
     SourcePublication(StoreError),
     WorkspaceSync(Box<UpdateResolutionFailure>),
 }
@@ -4439,16 +5819,26 @@ enum UpdateResolutionFailure {
 impl UpdateResolutionFailure {
     fn into_error(self) -> StoreError {
         match self {
-            Self::SourcePaths(error) | Self::SourcePublication(error) => error,
+            Self::SourcePaths(error)
+            | Self::RustContext(error)
+            | Self::SourcePublication(error) => error,
             Self::WorkspaceSync(failure) => failure.into_error(),
         }
     }
 
     fn publication_error(&self) -> Option<&StoreError> {
         match self {
-            Self::SourcePublication(error) => Some(error),
+            Self::SourcePublication(error) | Self::RustContext(error) => Some(error),
             Self::WorkspaceSync(failure) => failure.publication_error(),
             Self::SourcePaths(_) => None,
+        }
+    }
+
+    fn rust_context_error(&self) -> Option<&StoreError> {
+        match self {
+            Self::RustContext(error) => Some(error),
+            Self::WorkspaceSync(failure) => failure.rust_context_error(),
+            Self::SourcePaths(_) | Self::SourcePublication(_) => None,
         }
     }
 }
@@ -4772,9 +6162,16 @@ impl AnalyzerRuntimeState {
             dirty_path_symbol_rows: Mutex::new(dirty_path_symbol_rows),
             workspace_inventory,
             refused_sources: Arc::new(RetainedRefusedSources::default()),
+            live_oid_refusals: Mutex::new(BTreeMap::new()),
+            live_oid_listing_witnesses: Mutex::new(BTreeSet::new()),
+            live_oid_charge: Mutex::new(None),
+            live_oid_incomplete: BTreeSet::new(),
+            inventory_listing_complete: OnceLock::new(),
+            live_oid_retired: BTreeSet::new(),
             listed_snapshots: arc_swap::ArcSwap::from_pointee(WorkspaceSnapshots::default()),
             listing_withdrawn: arc_swap::ArcSwap::from_pointee(HashSet::default()),
             workspace_package_identity_input_digests: HashMap::default(),
+            package_identity_walk_answers: Arc::default(),
             signature_inputs: Arc::default(),
             selected_configuration: None,
             workspace_package_inventory_error: None,
@@ -4790,6 +6187,153 @@ impl AnalyzerRuntimeState {
             tier_demand: TierDemand::default(),
             claim_import_reads: AtomicUsize::new(0),
         }
+    }
+
+    fn set_package_identity_walk_answers(
+        &mut self,
+        answers: HashMap<ProjectFile, IdentityWalkAnswer>,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) {
+        self.package_identity_walk_answers = IdentityAnswers::updated(
+            &Arc::default(),
+            answers
+                .into_iter()
+                .map(|(file, answer)| (file, Some(answer), false)),
+            budget,
+        );
+    }
+
+    fn inherit_package_identity_walk_answers(
+        &mut self,
+        previous: &Self,
+        added_absences: HashMap<ProjectFile, IdentityWalkAnswer>,
+        identity_inputs: &[(ProjectFile, PackageIdentityInputDigest)],
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) {
+        let additions = added_absences
+            .into_iter()
+            .map(|(file, answer)| (file, Some(answer), true));
+        let inputs = identity_inputs.iter().map(|(file, digest)| {
+            (
+                file.clone(),
+                (digest.content != [0; 32]).then_some(IdentityWalkAnswer::Present {
+                    content_digest: digest.content,
+                }),
+                false,
+            )
+        });
+        self.package_identity_walk_answers = IdentityAnswers::updated(
+            &previous.package_identity_walk_answers,
+            additions.chain(inputs),
+            budget,
+        );
+    }
+
+    fn source_publication_incomplete(&self) -> bool {
+        let refusals = self
+            .live_oid_refusals
+            .lock()
+            .expect("live OID refusal mutex poisoned");
+        !self.workspace_inventory.accounted
+            || self.update_resolution_error.is_some()
+            || self.workspace_package_inventory_error.is_some()
+            || self
+                .live_oid_incomplete
+                .iter()
+                .any(|file| !refusals.contains_key(file))
+    }
+
+    fn account_live_oid_witnesses(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) {
+        let reasons = self
+            .live_oid_refusals
+            .lock()
+            .expect("live OID refusal mutex poisoned");
+        let path_bytes = |file: &ProjectFile| {
+            file.retained_bytes()
+                .saturating_add(4 * std::mem::size_of::<usize>())
+        };
+        let bytes = reasons
+            .iter()
+            .map(|(file, reason)| {
+                path_bytes(file) + std::mem::size_of::<String>() + reason.capacity()
+            })
+            .sum::<usize>()
+            + self
+                .live_oid_incomplete
+                .iter()
+                .chain(&self.live_oid_retired)
+                .chain(
+                    self.live_oid_listing_witnesses
+                        .lock()
+                        .expect("listing witness mutex poisoned")
+                        .iter(),
+                )
+                .map(path_bytes)
+                .sum::<usize>();
+        let mut charge = self
+            .live_oid_charge
+            .lock()
+            .expect("live OID memory charge mutex poisoned");
+        if charge.as_ref().map_or(0, |charge| charge.bytes()) != bytes as u64 {
+            *charge = (bytes != 0).then(|| {
+                brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                    budget, bytes,
+                )
+            });
+        }
+    }
+
+    fn live_oid_witnesses_accounted(&self, hiding_omission: impl Fn(&ProjectFile) -> bool) -> bool {
+        let refusals = self
+            .live_oid_refusals
+            .lock()
+            .expect("live OID refusal mutex poisoned");
+        let witnesses = self
+            .live_oid_listing_witnesses
+            .lock()
+            .expect("listing witness mutex poisoned");
+        refusals
+            .keys()
+            .chain(self.live_oid_incomplete.iter())
+            .all(|file| witnesses.contains(file) && hiding_omission(file))
+    }
+
+    fn apply_live_oid_plan(&mut self, plan: &LiveOidPlan) {
+        let refusals = self
+            .live_oid_refusals
+            .get_mut()
+            .expect("live OID refusal mutex poisoned");
+        let witnesses = self
+            .live_oid_listing_witnesses
+            .get_mut()
+            .expect("listing witness mutex poisoned");
+        for file in plan
+            .oids
+            .keys()
+            .chain(plan.retired.iter())
+            .chain(plan.incomplete.iter())
+        {
+            witnesses.remove(file);
+        }
+        for file in plan.oids.keys().chain(plan.retired.iter()) {
+            refusals.remove(file);
+            self.live_oid_incomplete.remove(file);
+        }
+        for file in &plan.incomplete {
+            let reason = plan.reasons.get(file).cloned().unwrap_or_else(|| {
+                plan.refused.get(file).map_or_else(
+                    || "live OID unavailable: unstable or nonregular".to_owned(),
+                    |reason| format!("live OID refused: {reason}"),
+                )
+            });
+            refusals.insert(file.clone(), reason);
+        }
+        self.live_oid_incomplete
+            .extend(plan.incomplete.iter().cloned());
+        self.live_oid_retired.extend(plan.retired.iter().cloned());
     }
 
     fn note_source_publication_failure(
@@ -4822,9 +6366,16 @@ impl AnalyzerRuntimeState {
             dirty_path_symbol_rows,
             workspace_inventory,
             refused_sources,
+            live_oid_refusals,
+            live_oid_listing_witnesses,
+            live_oid_charge: _,
+            inventory_listing_complete: _,
+            live_oid_incomplete,
+            live_oid_retired,
             listed_snapshots: _,
             listing_withdrawn: _,
             workspace_package_identity_input_digests,
+            package_identity_walk_answers,
             signature_inputs: _,
             selected_configuration: _,
             workspace_package_inventory_error,
@@ -4840,6 +6391,7 @@ impl AnalyzerRuntimeState {
             tier_demand,
             claim_import_reads,
         } = other;
+        self.inventory_listing_complete = OnceLock::new();
         let previous_failure = self.update_resolution_error.take();
         self.update_resolution_error = if update_resolution_error
             .as_ref()
@@ -4874,6 +6426,39 @@ impl AnalyzerRuntimeState {
             .expect("dirty path-symbol mutex poisoned") = dirty_path_symbol_rows
             .into_inner()
             .expect("dirty path-symbol mutex poisoned");
+        {
+            let incoming = live_oid_refusals
+                .lock()
+                .expect("live OID refusal mutex poisoned");
+            let incoming_witnesses = live_oid_listing_witnesses
+                .lock()
+                .expect("listing witness mutex poisoned");
+            let existing = self
+                .live_oid_refusals
+                .get_mut()
+                .expect("live OID refusal mutex poisoned");
+            let witnesses = self
+                .live_oid_listing_witnesses
+                .get_mut()
+                .expect("listing witness mutex poisoned");
+            for file in incoming.keys().chain(live_oid_incomplete.iter()) {
+                if !incoming_witnesses.contains(file) {
+                    witnesses.remove(file);
+                } else if !existing.contains_key(file) && !self.live_oid_incomplete.contains(file) {
+                    witnesses.insert(file.clone());
+                }
+            }
+        }
+        self.live_oid_refusals
+            .get_mut()
+            .expect("live OID refusal mutex poisoned")
+            .extend(
+                live_oid_refusals
+                    .into_inner()
+                    .expect("live OID refusal mutex poisoned"),
+            );
+        self.live_oid_incomplete.extend(live_oid_incomplete);
+        self.live_oid_retired.extend(live_oid_retired);
         self.workspace_inventory.meet(workspace_inventory);
         if !refused_sources.is_empty() {
             if self.refused_sources.is_empty() {
@@ -4893,6 +6478,13 @@ impl AnalyzerRuntimeState {
         }
         self.workspace_package_identity_input_digests
             .extend(workspace_package_identity_input_digests);
+        self.package_identity_walk_answers = IdentityAnswers::updated(
+            &self.package_identity_walk_answers,
+            package_identity_walk_answers
+                .iter()
+                .map(|(file, answer)| (file.clone(), Some(*answer), false)),
+            budget,
+        );
         if self.workspace_package_inventory_error.is_none() {
             self.workspace_package_inventory_error = workspace_package_inventory_error;
         }
@@ -4981,6 +6573,18 @@ impl AnalyzerRuntimeState {
             .is_empty()
     }
 
+    fn has_dirty_path_symbol_rows(&self) -> bool {
+        !self
+            .dirty_path_symbol_rows
+            .lock()
+            .expect("dirty path-symbol mutex poisoned")
+            .is_empty()
+    }
+
+    fn has_dirty_publication_state(&self) -> bool {
+        self.has_dirty_file_states() || self.has_dirty_path_symbol_rows()
+    }
+
     fn dirty_path_symbol_snapshot(&self) -> HashMap<ProjectFile, (String, PathSymbolRow)> {
         self.dirty_path_symbol_rows
             .lock()
@@ -5027,11 +6631,12 @@ enum PreparedAnalysis {
         error: String,
     },
     Unparseable(ProjectFile),
+    Unavailable(ProjectFile),
 }
 
 #[derive(Clone)]
 struct PreparedPathInput {
-    source: Option<Arc<str>>,
+    source: Option<ProjectSourceSnapshot>,
     parse: PathParse,
     configuration: ParseConfiguration,
 }
@@ -5075,11 +6680,16 @@ impl PreparedInFlight {
     }
 }
 
-type PreparedPersistenceOutcome = Option<(
-    Arc<FileState>,
-    Vec<String>,
-    Option<PreparedPersistenceFailure>,
-)>;
+// Err means the captured source could not be read or no longer matched its OID;
+// Ok(None) is an analysis refusal that the workspace sync will classify.
+type PreparedPersistenceOutcome = Result<
+    Option<(
+        Arc<FileState>,
+        Vec<String>,
+        Option<PreparedPersistenceFailure>,
+    )>,
+    (),
+>;
 
 enum PreparedPersistenceFailure {
     Preparation(StoreError),
@@ -5163,7 +6773,7 @@ fn source_bytes_for_oid(project: &dyn Project, file: &ProjectFile, oid: Oid) -> 
     {
         return Some(snapshot.source().as_bytes().to_vec());
     }
-    if let Ok(bytes) = brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
+    if let Ok(bytes) = read_generation_input(project, file)
         && Oid::hash_object(ObjectType::Blob, &bytes) == Ok(oid)
     {
         return Some(bytes);
@@ -5172,9 +6782,9 @@ fn source_bytes_for_oid(project: &dyn Project, file: &ProjectFile, oid: Oid) -> 
     gitblob::read_blob(&repo, &oid.to_string()).ok()
 }
 
-fn source_admission_for_oid<A: LanguageAdapter>(
+fn source_admission_for_oid(
     project: &dyn Project,
-    adapter: &A,
+    adapter: &dyn LanguageAdapter,
     file: &ProjectFile,
     oid: Oid,
     cancellation: Option<&CancellationToken>,
@@ -5227,9 +6837,9 @@ enum UnpublishedSource {
     Unavailable,
 }
 
-fn classify_unpublished_source<A: LanguageAdapter>(
+fn classify_unpublished_source(
     project: &dyn Project,
-    adapter: &A,
+    adapter: &dyn LanguageAdapter,
     file: &ProjectFile,
     oid: Oid,
 ) -> UnpublishedSource {
@@ -5262,8 +6872,6 @@ pub struct PreparedSyntaxCacheKey {
     pub file_state: FileStateCacheKey,
     #[doc(hidden)]
     pub origin: PreparedSourceOrigin,
-    #[doc(hidden)]
-    pub overlay_revision: Option<OverlayRevision>,
     #[doc(hidden)]
     pub flavor: PreparedSyntaxCacheFlavor,
 }
@@ -6150,11 +7758,28 @@ impl QueryFileStateCache {
 /// made: the scope, every seed file's overlay membership and live OID, and the
 /// store probe. A hit replays them, so a later capture in the request records
 /// what the first one did (#12681).
+/// The reads a request-memo hit replays.
+#[derive(Clone)]
+enum AnalyzedListingReads {
+    /// A list a test retained without deriving it.
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(dead_code, reason = "only tests retain a listing without its reads")
+    )]
+    Unrecorded,
+    /// This request derived the list.
+    Derived(Arc<crate::analyzer::usages::common::QueryMemoReads>),
+    /// A retained listing seeded this request after its fence; the receipt is
+    /// the one its derivation captured, replayed like a derived memo's reads.
+    Retained(Arc<crate::analyzer::common::QueryCacheBuildReceipt>),
+}
+
 #[derive(Clone)]
 pub struct AnalyzedLiveFiles {
     files: Vec<ProjectFile>,
-    /// Absent only for a list a test retained without deriving it.
-    reads: Option<Arc<crate::analyzer::usages::common::QueryMemoReads>>,
+    reads: AnalyzedListingReads,
+    /// What a later request can reuse this listing on, when it can.
+    retention: Option<Arc<crate::analyzer::read_verification::ListingRetention>>,
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -6245,8 +7870,11 @@ type PreparedSyntaxRequestCache = HashMap<
 // read-only analyzer calls do not pay for recency metadata that can never affect
 // the index.
 type SourceSnapshotFileStateIndex = HashMap<FileStateCacheKey, Arc<FileState>>;
-type TopLevelClassUnitsByPackageCell =
-    Arc<crate::analyzer::common::QueryCacheCell<Arc<HashMap<String, Vec<CodeUnit>>>>>;
+type TopLevelClassUnitsByPackageCell = Arc<
+    crate::analyzer::common::QueryCacheCell<
+        crate::analyzer::common::ReplayableQueryCacheValue<Arc<HashMap<String, Vec<CodeUnit>>>>,
+    >,
+>;
 type DefinitionUnitsMemoValue = (Vec<CodeUnit>, Vec<QueryReadIncomplete>);
 
 type DefinitionParentMemoEntry = (
@@ -6267,28 +7895,25 @@ struct IdentifierCandidateLookupKey {
 
 // The selected C# snapshot is the authority for every unseen-branch fact below:
 // persisted rows, produced rows and the scope certification are valid only for
-// the snapshot (and overlay content) the caller selected.
+// the snapshot the caller selected.
 #[derive(Clone, PartialEq, Eq)]
 struct SnapshotAuthority {
     snapshot: brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
-    overlay_digest: Option<[u8; 32]>,
 }
 impl CertifiedAuthority for SnapshotAuthority {
     fn covers(&self, fill: &Self) -> bool {
         self == fill
     }
 }
-/// Exists because the caller read the selected snapshot and overlay content.
+/// Exists because the caller read the selected snapshot.
 struct SelectedSnapshot<'a> {
     snapshot: &'a brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
-    overlay_digest: Option<[u8; 32]>,
 }
 impl CertificationWitness for SelectedSnapshot<'_> {
     type Authority = SnapshotAuthority;
     fn authority(&self) -> SnapshotAuthority {
         SnapshotAuthority {
             snapshot: self.snapshot.clone(),
-            overlay_digest: self.overlay_digest,
         }
     }
 }
@@ -6313,15 +7938,10 @@ struct OverlayUnseenBranchCensus {
 enum ScopeCertification {
     Certified {
         snapshot: brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
-        overlay_digest: Option<[u8; 32]>,
         rows: Arc<Vec<crate::analyzer::store::UnseenBranchFile>>,
     },
     Uncertified,
 }
-
-#[cfg(any(test, feature = "test-support"))]
-static CSHARP_CERTIFICATE_CENSUSES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
 // Only nonempty payloads can witness an obligation. Ordering the keys at insertion
 // preserves the former sort-then-first witness without scanning on every read.
@@ -6405,7 +8025,7 @@ domain_memo_set! {
 
 use crate::analyzer::store::declaration_placements::{
     DeclarationPlacementOverlay, DeclarationPlacementProvider, FileDeclarationPlacementRead,
-    FileDeclarationPlacements, OverlayPlacementSource,
+    FileDeclarationPlacements, OverlayPlacementSource, PlacementMemoIdentity,
 };
 
 type DeclarationPlacements = Arc<dyn FileDeclarationPlacements>;
@@ -6425,14 +8045,9 @@ struct CachedDeclarationPlacementOverlay {
 }
 
 enum OverlayInputKind {
-    /// Atomically pinned via `Project::capture_source_overlays()`.
-    PinnedOverlay {
-        snapshot: brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot,
-        preloaded_state: Option<Arc<FileState>>,
-    },
     /// In-memory dirty file state captured directly from `self.state`.
     DirtyState { state: Arc<FileState> },
-    /// Live-only overlay path without a pinned entry in `capture_source_overlays()`.
+    /// A frozen snapshot path that carries a non-disk identity.
     LivePath { expected_oid: Option<Oid> },
 }
 
@@ -6449,6 +8064,11 @@ type DeclarationPlacementOverlayMemo = KeyedPoolSafeMemo<
     ),
     CachedDeclarationPlacementOverlay,
 >;
+
+/// One package-identity probe answer's request-memo key: the project root and
+/// the adapter's probe scope (a directory when the answer is directory-scoped,
+/// otherwise the file's own relative path).
+type PackageIdentityProbeKey = (std::path::PathBuf, std::path::PathBuf);
 
 #[doc(hidden)]
 pub struct QueryReadCache {
@@ -6472,21 +8092,37 @@ pub struct QueryReadCache {
     /// whole text on each ask made a location lookup in an 850 KB generated
     /// file copy and hash 850 KB for each of its 8,494 declarations.
     current_sources: Arc<RwLock<HashMap<ProjectFile, RequestRead<CurrentSource>>>>,
+    /// Whether each package-identity probe scope's answer is available,
+    /// admitted at most once per scope per request.
+    ///
+    /// `admit_query_package_identity` guards every declaration range read, and
+    /// Go answers it by probing the nearest module manifest through the
+    /// project. Asking that once per declaration made rendering one match in a
+    /// file with N declarations pay N identical `go.mod` probes (#17009).
+    package_identity_admissions: Arc<RwLock<HashMap<PackageIdentityProbeKey, RequestRead<()>>>>,
+    /// Whether each package-identity probe scope's inputs were recorded, at
+    /// most once per scope per request.
+    ///
+    /// Every declaration range read records the file it reads, and Go's
+    /// identity inputs are its nearest module manifest, read through the
+    /// project. Repeating that per declaration paid one `go.mod` probe per
+    /// range read (#17009).
+    recorded_identity_inputs: Arc<RwLock<HashMap<PackageIdentityProbeKey, RequestRead<()>>>>,
     prepared_sources: Arc<RwLock<HashMap<ProjectFile, RequestRead<ResolvedPreparedSource>>>>,
     #[doc(hidden)]
     pub file_states: Arc<RwLock<QueryFileStateCache>>,
     prepared_syntax: Arc<RwLock<PreparedSyntaxRequestCache>>,
     /// Persisted top-level class declarations bucketed by package, hydrated at
-    /// most once per request. `class_declarations_in_package` answers a
+    /// most once per active-query window. `class_declarations_in_package` answers a
     /// *package-scoped* question with a *whole-workspace* declaration scan, so
     /// asking it once per (file, using-directive) pair — which is exactly what
     /// C# import-graph candidate discovery does — re-hydrates every declaration
     /// in the workspace thousands of times per query (#1194).
     ///
     /// Cloning the `Arc` out from under `query_read_cache`'s coarse lock keeps
-    /// hydration off that lock. Only complete builds initialize the cell;
-    /// concurrent cold readers may race a build, and the first complete value
-    /// wins. Failed builds remain local to the invocation that observed them.
+    /// hydration off that lock. Deterministic incomplete builds retain and
+    /// replay their receipt; failed waves replay evidence to their waiters but
+    /// are not retained.
     top_level_class_units_by_package: TopLevelClassUnitsByPackageCell,
     /// The workspace file listing bucketed by basename, walked at most once per
     /// request (#1334). Same `Arc<OnceLock<..>>` single-flight shape and the
@@ -6536,6 +8172,11 @@ pub struct QueryReadCache {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub identifier_candidate_query_executions: Arc<AtomicUsize>,
+    /// Exact-FQN declaration fills performed by
+    /// [`Self::lookup_declarations_by_fqn_limited`] variants in this request.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub exact_fqn_declaration_query_executions: Arc<AtomicUsize>,
     /// `analyzed_live_files` calls answered from the request memo.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -6557,6 +8198,10 @@ pub struct QueryReadCache {
     /// during this request answers from (#2883). See
     /// [`crate::analyzer::DefinitionLookupMemo`].
     definition_lookup: Arc<crate::analyzer::DefinitionLookupMemo>,
+    /// The owner budget the request's definition and placement memos are
+    /// charged to. Kept so a request reset rebuilds the memo with the same
+    /// budget instead of an unbudgeted default.
+    request_memo_budget: RetentionBudget,
     /// Request-local language memos keyed by their concrete type, charged to
     /// this analyzer's own retention owner. Each memo is created at most once
     /// while this cache is active. The registry is retired at every outer-scope
@@ -6652,7 +8297,13 @@ struct DefinitionSortCandidate {
 pub struct ReadKeySink<'a> {
     contexts: &'a [Arc<crate::analyzer::AnalyzerQueryContext>],
     csharp_enumeration: bool,
-    csharp_file_keys: Vec<(Box<str>, brokk_bifrost_core::gitblob::ParseVariant)>,
+    /// A file-membership read. It keeps the inventory-accounted obligation but
+    /// never selects the declaration-level C# unseen-branch gap (#16598
+    /// review).
+    membership: bool,
+    csharp_file_keys: Vec<ReadKey>,
+    csharp_scope_key: Option<ReadKey>,
+    csharp_index: bool,
 }
 
 fn read_key_contexts(
@@ -6674,24 +8325,53 @@ impl<'a> ReadKeySink<'a> {
         Self {
             contexts,
             csharp_enumeration: false,
+            membership: false,
             csharp_file_keys: Vec::new(),
+            csharp_scope_key: None,
+            csharp_index: false,
         }
     }
 
     #[doc(hidden)]
     pub fn push(&mut self, key: crate::analyzer::read_ledger::ReadKey) {
-        self.csharp_enumeration |= matches!(&key, ReadKey::Index { .. })
-            || matches!(&key, ReadKey::Scope { languages, .. } if languages.contains(&Language::CSharp));
-        if let ReadKey::File {
-            language: Language::CSharp,
-            rel_path,
-            parse_variant,
-            ..
-        } = &key
-        {
-            self.csharp_file_keys
-                .push((rel_path.clone(), *parse_variant));
+        match &key {
+            ReadKey::Index { .. } => {
+                self.csharp_enumeration = true;
+                self.csharp_index = true;
+            }
+            ReadKey::Scope { languages, .. } if languages.contains(&Language::CSharp) => {
+                self.csharp_enumeration = true;
+                if self.csharp_scope_key.is_none() {
+                    self.csharp_scope_key = Some(key.clone());
+                }
+            }
+            ReadKey::File {
+                language: Language::CSharp,
+                ..
+            } => {
+                self.csharp_file_keys.push(key.clone());
+            }
+            _ => {}
         }
+        crate::analyzer::i_analyzer::record_read_on_active_ledgers(self.contexts, key);
+    }
+
+    /// Record a file-membership input without the declaration/compilation
+    /// obligations [`Self::push`] selects.
+    ///
+    /// A file-path listing answers "which files exist", which no `#if` branch
+    /// can change (#14594). It still names the language scope so a membership
+    /// change invalidates it, but it must not make an unrelated query inherit
+    /// the C# unseen-branch gap (#16598). Declaration, compilation, hierarchy
+    /// and index reads keep [`Self::push`], so "no C# file declares X" stays
+    /// fail-closed.
+    #[doc(hidden)]
+    pub fn push_membership(&mut self, key: crate::analyzer::read_ledger::ReadKey) {
+        debug_assert!(
+            matches!(&key, ReadKey::Scope { .. }),
+            "a membership read is a language scope key, got {key:?}"
+        );
+        self.membership = true;
         crate::analyzer::i_analyzer::record_read_on_active_ledgers(self.contexts, key);
     }
 }
@@ -6743,6 +8423,16 @@ impl QueryReadCache {
     }
 
     fn new(file_state_budget_bytes: usize) -> Self {
+        Self::new_with_memo_budget(
+            file_state_budget_bytes,
+            RetentionBudget::new((file_state_budget_bytes as u64).max(1)),
+        )
+    }
+
+    fn new_with_memo_budget(
+        file_state_budget_bytes: usize,
+        request_memo_budget: RetentionBudget,
+    ) -> Self {
         Self {
             domains: HashMap::default(),
             fill_domain_active: false,
@@ -6752,6 +8442,8 @@ impl QueryReadCache {
             live_sources: Arc::new(RwLock::new(HashMap::default())),
             owner_variant_reader: None,
             current_sources: Arc::new(RwLock::new(HashMap::default())),
+            package_identity_admissions: Arc::new(RwLock::new(HashMap::default())),
+            recorded_identity_inputs: Arc::new(RwLock::new(HashMap::default())),
             prepared_sources: Arc::new(RwLock::new(HashMap::default())),
             file_states: Arc::new(RwLock::new(QueryFileStateCache::new(
                 file_state_budget_bytes,
@@ -6770,10 +8462,15 @@ impl QueryReadCache {
             #[cfg(any(test, feature = "test-support"))]
             identifier_candidate_query_executions: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
+            exact_fqn_declaration_query_executions: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
             analyzed_live_file_hits: Arc::new(AtomicUsize::new(0)),
             path_synthetic_modules: Arc::new(RwLock::new(None)),
             class_ranges: Arc::new(RwLock::new(HashMap::default())),
-            definition_lookup: Arc::default(),
+            definition_lookup: Arc::new(crate::analyzer::DefinitionLookupMemo::with_budget(
+                request_memo_budget.clone(),
+            )),
+            request_memo_budget,
             request_memos: OnceLock::new(),
         }
     }
@@ -6856,6 +8553,8 @@ impl QueryReadCache {
         self.analyzed_live_files = Arc::new(RwLock::new(None));
         self.live_sources = Arc::new(RwLock::new(HashMap::default()));
         self.current_sources = Arc::new(RwLock::new(HashMap::default()));
+        self.package_identity_admissions = Arc::new(RwLock::new(HashMap::default()));
+        self.recorded_identity_inputs = Arc::new(RwLock::new(HashMap::default()));
         self.prepared_sources = Arc::new(RwLock::new(HashMap::default()));
         let max_bytes = self
             .file_states
@@ -6872,11 +8571,14 @@ impl QueryReadCache {
         #[cfg(any(test, feature = "test-support"))]
         {
             self.identifier_candidate_query_executions = Arc::new(AtomicUsize::new(0));
+            self.exact_fqn_declaration_query_executions = Arc::new(AtomicUsize::new(0));
             self.analyzed_live_file_hits = Arc::new(AtomicUsize::new(0));
         }
         self.path_synthetic_modules = Arc::new(RwLock::new(None));
         self.class_ranges = Arc::new(RwLock::new(HashMap::default()));
-        self.definition_lookup = Arc::default();
+        self.definition_lookup = Arc::new(crate::analyzer::DefinitionLookupMemo::with_budget(
+            self.request_memo_budget.clone(),
+        ));
         self.retire_request_memos();
     }
 
@@ -6919,6 +8621,12 @@ impl QueryReadCache {
             },
             select,
         )
+    }
+
+    fn active_semantic_model_input(
+        &self,
+    ) -> Option<crate::analyzer::semantic_model::SemanticModelInput> {
+        self.registered_model_override(|context| context.semantic_model_input())
     }
 
     fn active_semantic_model_overlay_read(
@@ -6974,13 +8682,17 @@ impl QueryReadCache {
                 .analyzed_live_files
                 .write()
                 .expect("query analyzed-live cache write lock poisoned") =
-                Some(AnalyzedLiveFiles { files, reads: None });
+                Some(AnalyzedLiveFiles {
+                    files,
+                    reads: AnalyzedListingReads::Unrecorded,
+                    retention: None,
+                });
         }
     }
 
     /// The completed package-class index shared by active queries. Callers clone
     /// this handle under the cache lock, then hydrate through its transient
-    /// coordinator. Only completed fills initialize the shared cell; a failed
+    /// coordinator. Replayable fills carry their completion evidence; a failed
     /// wave replays its evidence to its own consumers before it is retired.
     fn top_level_class_units_by_package_cell(&self) -> Option<TopLevelClassUnitsByPackageCell> {
         self.is_active()
@@ -7188,11 +8900,315 @@ impl Drop for RelationalDefinitionBatchTestGuard {
     }
 }
 
-pub struct TreeSitterAnalyzer<A> {
+/// Exact source bytes one pinned view retains for files its project cannot
+/// re-read after the working tree changes.
+///
+/// A live `FilesystemProject` answers `read_source_snapshot` from disk, and a
+/// pinned view must never fall back to that after a concurrent edit. The
+/// bytes it already parsed are content-addressed by the OID the generation
+/// indexed, so a lookup by `(file, oid)` or by OID alone is exact.
+///
+/// The capture is deliberately narrow: a clean Git-tracked file's blob is
+/// already resolvable from the object database, whose bytes belong to the
+/// repository rather than this view, so only dirty or non-Git source is
+/// retained. That keeps a pinned clean checkout at zero extra bytes, and the
+/// retained set is charged to the store's retention budget for the lifetime
+/// of the view.
+#[doc(hidden)]
+pub struct PinnedSourceBytes {
+    entries: Vec<PinnedSourceEntry>,
+    by_path: HashMap<ProjectFile, usize>,
+    by_oid: HashMap<Oid, usize>,
+    /// ODB lengths retained only for indexed files with neither captured stats
+    /// nor retained source bytes.
+    known_blob_sizes: HashMap<Oid, usize>,
+    /// Retains the charge until the last clone of this pin drops.
+    _charge: Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
+}
+
+struct PinnedSourceEntry {
+    /// The exact snapshot the generation read: its decoded text and the
+    /// original blob identity, which a lossy decode would otherwise lose.
+    snapshot: ProjectSourceSnapshot,
+    /// The original bytes when decoding replaced any of them (legacy
+    /// non-UTF-8 source). `None` when the snapshot's text is those bytes.
+    raw_bytes: Option<Vec<u8>>,
+    /// The byte length of the original read, which bounded reads compare
+    /// against.
+    byte_len: usize,
+}
+
+impl PinnedSourceEntry {
+    fn bytes(&self) -> &[u8] {
+        self.raw_bytes
+            .as_deref()
+            .unwrap_or_else(|| self.snapshot.source().as_bytes())
+    }
+}
+
+/// One retained pinned source record.
+#[doc(hidden)]
+pub struct PinnedSourceRecord<'a> {
+    pub snapshot: &'a ProjectSourceSnapshot,
+    pub bytes: &'a [u8],
+    pub byte_len: usize,
+}
+
+enum PinnedSourceLookup {
+    Loaded(ProjectSourceSnapshot),
+    Exceeded,
+    Binary,
+    Unavailable,
+}
+
+impl PinnedSourceBytes {
+    /// Empty and uncharged.
+    pub(crate) fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            by_path: HashMap::default(),
+            by_oid: HashMap::default(),
+            known_blob_sizes: HashMap::default(),
+            _charge: None,
+        }
+    }
+
+    /// Charge `budget` for the retained source of `files` and build the pin.
+    ///
+    /// The caller has already decided which entries are missing from the
+    /// object database; this only measures them. The charge is required, so
+    /// a pin that would exceed the budget waits for room rather than
+    /// retaining uncharged bytes: the view cannot answer without them.
+    #[cfg(all(test, unix))]
+    pub(crate) fn charged(
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        files: impl IntoIterator<Item = (ProjectFile, ProjectSourceSnapshot, Option<Vec<u8>>)>,
+    ) -> Self {
+        Self::charged_with_known_blob_sizes(budget, files, HashMap::default())
+    }
+
+    pub(crate) fn charged_with_known_blob_sizes(
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        files: impl IntoIterator<Item = (ProjectFile, ProjectSourceSnapshot, Option<Vec<u8>>)>,
+        known_blob_sizes: HashMap<Oid, usize>,
+    ) -> Self {
+        let mut entries: Vec<PinnedSourceEntry> = Vec::new();
+        let mut by_path: HashMap<ProjectFile, usize> = HashMap::default();
+        for (file, snapshot, raw_bytes) in files {
+            let byte_len = raw_bytes
+                .as_ref()
+                .map_or_else(|| snapshot.source().len(), Vec::len);
+            let entry = PinnedSourceEntry {
+                snapshot,
+                raw_bytes,
+                byte_len,
+            };
+            if let Some(&existing) = by_path.get(&file) {
+                entries[existing] = entry;
+            } else {
+                let index = entries.len();
+                entries.push(entry);
+                by_path.insert(file, index);
+            }
+        }
+        if entries.is_empty() && known_blob_sizes.is_empty() {
+            // A clean checkout pins nothing, and a zero-byte required charge
+            // would be a lease over nothing.
+            return Self::empty();
+        }
+        let mut by_oid: HashMap<Oid, usize> = map_with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            by_oid.entry(entry.snapshot.oid()).or_insert(index);
+        }
+        let mut pinned = Self {
+            entries,
+            by_path,
+            by_oid,
+            known_blob_sizes,
+            _charge: None,
+        };
+        let bytes = pinned.retained_bytes();
+        pinned._charge = Some(
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(budget, bytes),
+        );
+        pinned
+    }
+
+    fn entry_for(&self, file: &ProjectFile, oid: Oid) -> Option<&PinnedSourceEntry> {
+        self.by_path
+            .get(file)
+            .and_then(|&index| self.entries.get(index))
+            .filter(|entry| entry.snapshot.oid() == oid)
+            .or_else(|| self.entry_for_oid(oid))
+    }
+
+    fn entry_for_oid(&self, oid: Oid) -> Option<&PinnedSourceEntry> {
+        self.by_oid
+            .get(&oid)
+            .and_then(|&index| self.entries.get(index))
+    }
+
+    /// The record pinned for `file` when its pinned OID is `oid`, else for any
+    /// pinned file whose content identity is that same OID.
+    pub fn pinned(&self, file: &ProjectFile, oid: Oid) -> Option<PinnedSourceRecord<'_>> {
+        self.entry_for(file, oid).map(|entry| PinnedSourceRecord {
+            snapshot: &entry.snapshot,
+            bytes: entry.bytes(),
+            byte_len: entry.byte_len,
+        })
+    }
+
+    /// The record for any pinned file whose content identity is `oid`.
+    /// Content addressing makes this the same answer as [`Self::pinned`] for
+    /// the file that produced the OID.
+    pub fn pinned_oid(&self, oid: Oid) -> Option<PinnedSourceRecord<'_>> {
+        self.entry_for_oid(oid).map(|entry| PinnedSourceRecord {
+            snapshot: &entry.snapshot,
+            bytes: entry.bytes(),
+            byte_len: entry.byte_len,
+        })
+    }
+
+    pub fn known_blob_byte_len(&self, oid: Oid) -> Option<usize> {
+        self.known_blob_sizes.get(&oid).copied()
+    }
+
+    /// The pinned text for `file` when its pinned OID is `oid`.
+    pub fn source_for(&self, file: &ProjectFile, oid: Oid) -> Option<&str> {
+        self.pinned(file, oid)
+            .map(|record| record.snapshot.source())
+    }
+
+    /// The pinned text for any pinned file whose content identity is `oid`.
+    /// Content addressing makes this the same answer as
+    /// [`Self::source_for`] for the file that produced the OID.
+    pub fn source_for_oid(&self, oid: Oid) -> Option<&str> {
+        self.pinned_oid(oid).map(|record| record.snapshot.source())
+    }
+
+    /// The OID this view pinned for `file`, when it pinned one.
+    pub fn oid_for(&self, file: &ProjectFile) -> Option<Oid> {
+        self.by_path
+            .get(file)
+            .and_then(|&index| self.entries.get(index))
+            .map(|entry| entry.snapshot.oid())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Retained bytes, including the vector and lookup tables.
+    pub fn retained_bytes(&self) -> usize {
+        // HashMap capacity excludes its empty buckets and control bytes.
+        // The vector of entries is contiguous and has no hash table overhead.
+        fn hash_allocation<T>(capacity: usize) -> usize {
+            if capacity == 0 {
+                return 0;
+            }
+            let buckets = capacity.saturating_mul(8).div_ceil(7).next_power_of_two();
+            buckets
+                .saturating_mul(std::mem::size_of::<T>().saturating_add(1))
+                .saturating_add(16)
+        }
+        let mut bytes = self
+            .entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<PinnedSourceEntry>())
+            .saturating_add(hash_allocation::<(ProjectFile, usize)>(
+                self.by_path.capacity(),
+            ))
+            .saturating_add(hash_allocation::<(Oid, usize)>(self.by_oid.capacity()))
+            .saturating_add(hash_allocation::<(Oid, usize)>(
+                self.known_blob_sizes.capacity(),
+            ));
+        for file in self.by_path.keys() {
+            bytes = bytes.saturating_add(file.retained_bytes());
+        }
+        for entry in &self.entries {
+            bytes = bytes
+                .saturating_add(entry.snapshot.source().len())
+                .saturating_add(entry.raw_bytes.as_ref().map_or(0, Vec::len));
+        }
+        bytes
+    }
+}
+
+pub(super) fn pinned_source_size(
+    snapshot: &LiveSnapshot,
+    pinned: &PinnedSourceBytes,
+    file: &ProjectFile,
+) -> Option<u64> {
+    let oid = snapshot.oid_for_path(file)?;
+    pinned
+        .pinned(file, oid)
+        .and_then(|record| u64::try_from(record.byte_len).ok())
+        .or_else(|| snapshot.captured_byte_len(file))
+        .or_else(|| {
+            pinned
+                .known_blob_byte_len(oid)
+                .and_then(|size| u64::try_from(size).ok())
+        })
+}
+
+impl std::fmt::Debug for PinnedSourceBytes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PinnedSourceBytes")
+            .field("files", &self.entries.len())
+            .field("retained_bytes", &self.retained_bytes())
+            .finish()
+    }
+}
+
+/// The snapshot a retained text stands for, when its UTF-8 bytes are the exact
+/// blob identity the generation indexed.
+fn pinned_snapshot_from_text(text: &str, oid: Oid) -> Option<ProjectSourceSnapshot> {
+    (Oid::hash_object(ObjectType::Blob, text.as_bytes()).ok()? == oid)
+        .then(|| ProjectSourceSnapshot::disk(text))
+}
+
+pub(crate) fn install_python_runtime_snapshot_on(
+    snapshots: &arc_swap::ArcSwap<WorkspaceSnapshots>,
+    base: &crate::analyzer::store::WorkspaceSnapshotId,
+    published: crate::analyzer::store::WorkspaceSnapshotId,
+) -> std::result::Result<(), StoreError> {
+    assert_eq!(base.lang, "python");
+    assert_eq!(published.lang, "python");
+    let current = snapshots.load_full();
+    if current.get("python") != Some(base) {
+        return Err(StoreError::stale_resolution(
+            "Python snapshot moved during provider publication",
+        ));
+    }
+    if published == *base {
+        // An unchanged configuration republishes the same snapshot: the
+        // analyzer's inputs did not change.
+        return Ok(());
+    }
+    let mut next = current.as_ref().clone();
+    next.insert("python".into(), published);
+    let previous = snapshots.compare_and_swap(&current, Arc::new(next));
+    if !Arc::ptr_eq(&current, &previous) {
+        return Err(StoreError::stale_resolution(
+            "Python snapshot moved while installing provider publication",
+        ));
+    }
+    // The live analyzer now reads another selection: retire every memo
+    // keyed by or compared on the analysis generation (#14817).
+    brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
+    Ok(())
+}
+
+pub struct TreeSitterAnalyzerCore {
+    usage_parse_counts: Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
     #[doc(hidden)]
     pub project: Arc<dyn Project>,
-    #[doc(hidden)]
-    pub adapter: Arc<A>,
+    pub(crate) adapter: Arc<dyn DynLanguageAdapter>,
     config: AnalyzerConfig,
     pending_updates: BTreeSet<ProjectFile>,
     // A point update cannot discharge an unsuccessful full refresh.
@@ -7240,8 +9256,6 @@ pub struct TreeSitterAnalyzer<A> {
     /// blob identity of the exact source the digest was taken from, so an
     /// entry is a pure function of content and can never go stale.
     semantic_source_digests: crate::analyzer::semantic::service::SourceContentIdentityMemo,
-    /// Pure overlay readings; capped independently of workspace size.
-    overlay_variants: OverlayVariantMemo,
     /// Decoded-text blob oids already derived for a file, so a query path that
     /// keys facts by content does not re-hash unchanged text. Raw snapshot
     /// identity is selected separately on each request. See
@@ -7260,9 +9274,15 @@ pub struct TreeSitterAnalyzer<A> {
     /// answer whether new source still matches this generation.
     #[doc(hidden)]
     pub indexed_live_snapshot: Arc<LiveSnapshot>,
+    /// Java selection paired with indexed_live_snapshot when this analyzer was assembled.
+    indexed_reverse_snapshots: Arc<WorkspaceSnapshots>,
+    indexed_java_snapshot: Option<crate::analyzer::store::WorkspaceSnapshotId>,
     // Keep the old generation's receipt-bearing listing when fan-out installs
     // a refreshed membership in store_context before invoking the delegate.
     indexed_membership: Option<Arc<GenerationWorkspaceMembership>>,
+    // Sources whose probe ownership outlives selection because a pinned
+    // revision remains indexed. Only these exceptional owners need a witness.
+    retained_identity_owners: MembershipSelection,
     /// The wrapping language analyzer's contribution to this generation's
     /// workspace content identity, if its language has one (#13307). Installed
     /// by that wrapper each time it assembles a generation; a rebuild of this
@@ -7271,7 +9291,7 @@ pub struct TreeSitterAnalyzer<A> {
         Option<Arc<dyn crate::analyzer::content_identity::WorkspaceIdentityExtension>>,
     /// One private SQL lease for selected JS/TS overlays; no evidence rows live here.
     dependency_evidence_overlay: brokk_bifrost_store_api::error::Result<
-        Option<Arc<crate::analyzer::store::dependency_file_evidence::ScopedDependencyEvidence>>,
+        Option<Arc<dyn brokk_bifrost_resolution_api::store_dependency_evidence_api::ScopedDependencyEvidenceGuard>>,
     >,
     /// Opaque identities of the SQLite workspace projections published for
     /// this immutable analyzer generation. Comparing these scalar rows keeps
@@ -7282,8 +9302,22 @@ pub struct TreeSitterAnalyzer<A> {
     /// Combined Java/Kotlin/Scala workspace snapshot map captured once by the
     /// enclosing composite `MultiLanguageAnalyzer` after every JVM sibling
     /// delegate has published (#15006). Query-time JVM readers consult this
-    /// pin instead of querying live `workspace_heads`.
-    pinned_jvm_workspace_snapshots: Option<Arc<WorkspaceSnapshots>>,
+    /// pin instead of querying live `workspace_heads`. Its scope identities
+    /// travel with the snapshots so peer reads attest the same generation.
+    pinned_jvm_workspace: Option<(Arc<WorkspaceSnapshots>, Option<Arc<crate::analyzer::content_identity::WorkspaceContentIdentities>>)>,
+    /// Exact source bytes a pinned view retains because its project can no
+    /// longer re-read them. Empty for an ordinary analyzer and for a view over
+    /// an immutable tree project, whose reads already come from the object
+    /// database.
+    pinned_source_bytes: Option<Arc<PinnedSourceBytes>>,
+    /// Shared, source-only registrations for sibling delegates in this pinned
+    /// workspace. The index does not retain analyzers, so this is acyclic.
+    pinned_path_index: Option<Arc<crate::analyzer::PinnedPathIndex>>,
+    /// Whether this analyzer is a pinned view of a live project, where the
+    /// working tree may already describe a later generation. Such a view
+    /// resolves source identities from [`Self::indexed_live_snapshot`] and
+    /// must never read source bytes from disk or the current project source.
+    pinned_no_live_disk_fallback: bool,
     /// Per-request persisted read model. Live OIDs are validated once and
     /// hydrated states remain available for the graph traversal.
     query_read_cache: Arc<RwLock<QueryReadCache>>,
@@ -7323,6 +9357,16 @@ pub struct TreeSitterAnalyzer<A> {
     pub enclosing_code_unit_store: Arc<Mutex<EnclosingCodeUnitStore>>,
     #[cfg(any(test, feature = "test-support"))]
     live_oid_validation_counts: Arc<Mutex<HashMap<ProjectFile, usize>>>,
+    /// Force [`Self::workspace_inventory_accounted`] false for a test that
+    /// needs an inventory gap it cannot race into existence.
+    #[cfg(any(test, feature = "test-support"))]
+    workspace_inventory_unaccounted_for_test: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-support"))]
+    claim_receipt_override_for_test: Arc<std::sync::atomic::AtomicU8>,
+    /// C# selected-scope certificate censuses run by this analyzer. Scoped to
+    /// the analyzer, not the process, so concurrent tests cannot add to it.
+    #[cfg(any(test, feature = "test-support"))]
+    csharp_certificate_censuses_for_test: Arc<AtomicUsize>,
     /// Crossings of each information tier's storage funnel, per file, for perf
     /// pins (#2414). Always compiled: a tier crossing is a parse or a store
     /// read, so one map update per crossing is free relative to the work it
@@ -7393,17 +9437,20 @@ pub struct TreeSitterAnalyzer<A> {
     /// analyzed file and recomputing its package name, once per call; pinned by
     /// #1230 item 3.
     analyzed_file_listing_count: Arc<AtomicUsize>,
+    /// Cold whole-language listing derivations (request-memo misses in
+    /// `analyzed_live_files`). #14587 pins that a warm request makes none.
+    analyzed_listing_cold_derivation_count: Arc<AtomicUsize>,
     /// Whole-workspace declaration scans issued to answer a *package-scoped*
     /// class lookup (`class_declarations_in_package`). Pinned by #1194.
     package_declaration_scan_count: Arc<AtomicUsize>,
     workspace_path_scan_count: Arc<AtomicUsize>,
-    _state: PhantomData<A>,
 }
 
-impl<A: LanguageAdapter> Clone for TreeSitterAnalyzer<A> {
+impl Clone for TreeSitterAnalyzerCore {
     fn clone(&self) -> Self {
         let attached_read_ledgers = Arc::new(AtomicUsize::new(0));
         Self {
+            usage_parse_counts: Arc::clone(&self.usage_parse_counts),
             project: Arc::clone(&self.project),
             adapter: Arc::clone(&self.adapter),
             config: self.config.clone(),
@@ -7421,16 +9468,21 @@ impl<A: LanguageAdapter> Clone for TreeSitterAnalyzer<A> {
                 .clone(),
             statement_assessments_by_procedure: self.statement_assessments_by_procedure.clone(),
             semantic_source_digests: self.semantic_source_digests.clone(),
-            overlay_variants: self.overlay_variants.clone(),
             blob_oids: Arc::clone(&self.blob_oids),
             source_parseability: self.source_parseability.clone(),
             store_context: self.store_context.clone(),
             indexed_live_snapshot: Arc::clone(&self.indexed_live_snapshot),
+            indexed_reverse_snapshots: self.indexed_reverse_snapshots.clone(),
+            indexed_java_snapshot: self.indexed_java_snapshot.clone(),
             indexed_membership: self.indexed_membership.clone(),
+            retained_identity_owners: self.retained_identity_owners.clone(),
             workspace_identity_extension: self.workspace_identity_extension.clone(),
             dependency_evidence_overlay: self.dependency_evidence_overlay.clone(),
             relational_workspace_snapshots: Arc::clone(&self.relational_workspace_snapshots),
-            pinned_jvm_workspace_snapshots: self.pinned_jvm_workspace_snapshots.clone(),
+            pinned_jvm_workspace: self.pinned_jvm_workspace.clone(),
+            pinned_source_bytes: self.pinned_source_bytes.clone(),
+            pinned_path_index: self.pinned_path_index.clone(),
+            pinned_no_live_disk_fallback: self.pinned_no_live_disk_fallback,
             request_memo_owner_id: super::i_analyzer::next_request_memo_owner_id(),
             query_read_cache: install_project_read_recorder_with_variant(
                 &self.project,
@@ -7448,6 +9500,16 @@ impl<A: LanguageAdapter> Clone for TreeSitterAnalyzer<A> {
             enclosing_code_unit_store: Arc::clone(&self.enclosing_code_unit_store),
             #[cfg(any(test, feature = "test-support"))]
             live_oid_validation_counts: Arc::clone(&self.live_oid_validation_counts),
+            #[cfg(any(test, feature = "test-support"))]
+            workspace_inventory_unaccounted_for_test: Arc::clone(
+                &self.workspace_inventory_unaccounted_for_test,
+            ),
+            #[cfg(any(test, feature = "test-support"))]
+            claim_receipt_override_for_test: Arc::clone(&self.claim_receipt_override_for_test),
+            #[cfg(any(test, feature = "test-support"))]
+            csharp_certificate_censuses_for_test: Arc::clone(
+                &self.csharp_certificate_censuses_for_test,
+            ),
             tier_access_counts: Arc::clone(&self.tier_access_counts),
             tier_access_totals: Arc::clone(&self.tier_access_totals),
             attached_read_ledgers,
@@ -7480,13 +9542,15 @@ impl<A: LanguageAdapter> Clone for TreeSitterAnalyzer<A> {
             search_candidate_hydration_count: Arc::clone(&self.search_candidate_hydration_count),
             package_declaration_scan_count: Arc::clone(&self.package_declaration_scan_count),
             analyzed_file_listing_count: Arc::clone(&self.analyzed_file_listing_count),
+            analyzed_listing_cold_derivation_count: Arc::clone(
+                &self.analyzed_listing_cold_derivation_count,
+            ),
             workspace_path_scan_count: Arc::clone(&self.workspace_path_scan_count),
-            _state: PhantomData,
         }
     }
 }
 
-impl<A> TreeSitterAnalyzer<A> {
+impl TreeSitterAnalyzerCore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_pending_update_paths(&self) -> &BTreeSet<ProjectFile> {
         &self.pending_updates
@@ -7494,10 +9558,7 @@ impl<A> TreeSitterAnalyzer<A> {
 
     /// An object-safe core source can retain this exact generation's
     /// recording capability without cloning an analyzer into a fresh registry.
-    pub fn read_capability(&self) -> brokk_bifrost_core::analyzer::project_reads::ReadCapability
-    where
-        A: LanguageAdapter,
-    {
+    pub fn read_capability(&self) -> brokk_bifrost_core::analyzer::project_reads::ReadCapability {
         brokk_bifrost_core::analyzer::project_reads::ReadCapability::new(ProjectReadAttribution {
             variant_for_file: Some(self.project_variant_reader()),
             root: self.project.root().to_path_buf(),
@@ -7507,14 +9568,20 @@ impl<A> TreeSitterAnalyzer<A> {
     }
 
     #[doc(hidden)]
-    pub fn clone_with_project(&self, project: Arc<dyn Project>) -> Self
-    where
-        A: LanguageAdapter,
-    {
+    pub fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
         let project = super::project_read_facade::with_project_read_slot(project);
         let mut snapshot = self.clone();
-        if let Some(adapter) = snapshot.adapter.for_project(Arc::clone(&project)) {
-            snapshot.adapter = Arc::new(adapter);
+        // A request view describes its own source generation, so it must not
+        // share the live analyzer's selected-snapshot cell: a candidate that
+        // advances the live analyzer would otherwise redirect this view's
+        // relational reads. It also must not inherit a build abort that
+        // another fan-out set.
+        snapshot.relational_workspace_snapshots = Arc::new(arc_swap::ArcSwap::from(
+            self.relational_workspace_snapshots.load_full(),
+        ));
+        snapshot.store_context.build_abort = Arc::new(crate::analyzer::BuildAbort::default());
+        if let Some(adapter) = snapshot.adapter.dyn_for_project(Arc::clone(&project)) {
+            snapshot.adapter = adapter;
         }
         snapshot.project = Arc::clone(&project);
         snapshot.query_read_cache = install_project_read_recorder_with_variant(
@@ -7535,11 +9602,24 @@ impl<A> TreeSitterAnalyzer<A> {
         // as update/update_all keep their next-generation projections local;
         // sharing it would make a later sibling or cleared overlay resolve the
         // old transient OID instead of its own project source.
-        snapshot.store_context.live_paths = Arc::new(
+        let changed_view = match (self.project.view_stamp(), snapshot.project.view_stamp()) {
+            (Some(old), Some(new)) => old != new,
+            (None, Some(_)) => true,
+            _ => match (
+                self.project.file_listing_stamp(),
+                snapshot.project.file_listing_stamp(),
+            ) {
+                (Some(old), Some(new)) => old != new,
+                _ => false,
+            },
+        };
+        snapshot.store_context.live_paths = Arc::new(if changed_view {
+            LivePathMap::trust_filesystem_generation()
+        } else {
             self.store_context
                 .live_paths
-                .fork_from_snapshot(Arc::clone(&self.indexed_live_snapshot)),
-        );
+                .fork_from_snapshot(Arc::clone(&self.indexed_live_snapshot))
+        });
         snapshot.structural_index_cache = Arc::new(
             crate::analyzer::structural::provider::StructuralFactSnapshotCache::new(
                 self.config.memo_cache_budget_bytes(),
@@ -7568,18 +9648,289 @@ impl<A> TreeSitterAnalyzer<A> {
         );
         snapshot
     }
+
+    /// Clone this analyzer into a pinned view.
+    ///
+    /// A pinned view must be an immutable answer set: it shares only content
+    /// addressed products with the live analyzer and never a mutable cell the
+    /// live analyzer may advance. Ordinary [`Clone`] already starts a fresh
+    /// request read cache, live-source snapshot, file-state snapshot and Git
+    /// index; this additionally detaches the selected workspace snapshot cell
+    /// (an `ArcSwap` a later candidate would otherwise replace for both), and
+    /// starts without a build abort or a request's cancellation, so one view's
+    /// failure cannot stop another and one view's deadline cannot end another.
+    #[doc(hidden)]
+    pub fn clone_pinned_view(&self) -> Self {
+        self.clone_pinned_view_with_resolution_backfill(false)
+    }
+    #[doc(hidden)]
+    pub fn clone_pinned_view_with_resolution_backfill(
+        &self,
+        allow_resolution_backfill: bool,
+    ) -> Self {
+        let mut view = self.clone();
+        view.relational_workspace_snapshots = Arc::new(arc_swap::ArcSwap::from(
+            self.relational_workspace_snapshots.load_full(),
+        ));
+        view.store_context.live_paths = Arc::new(
+            self.store_context
+                .live_paths
+                .fork_from_snapshot(Arc::clone(&self.indexed_live_snapshot)),
+        );
+        view.store_context.read_only_view = true;
+        view.store_context.allow_hosted_writes = false;
+        view.store_context.allow_pinned_resolution_backfill = allow_resolution_backfill;
+        view.store_context.build_abort = Arc::new(crate::analyzer::BuildAbort::default());
+        view.store_context.cancellation = CancellationToken::default();
+        view.pinned_source_bytes = None;
+        view.pinned_path_index = None;
+        view.pinned_no_live_disk_fallback = false;
+        view.pinned_jvm_workspace = self.pinned_jvm_workspace.clone();
+        view
+    }
+
+    /// Capture the exact source bytes this view will need after its project's
+    /// working tree changes, and forbid every later live-disk source read.
+    ///
+    /// An immutable tree project already answers `read_source_snapshot` from
+    /// the Git object database, so pinning nothing is exact and costs nothing.
+    /// A live project's clean tracked files are also already readable from the
+    /// object database by the OID this generation indexed. Only the remaining
+    /// entries -- modified or untracked files, and a workspace outside Git --
+    /// exist nowhere but the working tree this view must stop reading. Those
+    /// are retained here, charged to the store's budget, and released when the
+    /// last view holding them drops. Copying every clean tracked file would
+    /// duplicate the whole checkout in uncharged RAM for no new answer.
+    #[doc(hidden)]
+    pub fn pin_source_bytes_for_view(
+        &mut self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        paths: &Arc<crate::analyzer::PinnedPathIndex>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
+        if cancellation.is_cancelled() {
+            return Err(brokk_bifrost_store_api::error::StoreError::cancelled(
+                "pinning a tree view's source bytes was cancelled",
+            ));
+        }
+        // A tree-backed project is the only `Project` that declares a host
+        // external context, and it answers `read_source_snapshot` from the Git
+        // object database alone: its bytes cannot change under the view, so
+        // pinning them would copy a checkout for no new answer. A
+        // `FilesystemProject` (and any other live project) declares none and
+        // may serve the ambient working tree.
+        if self.project.host_external_context().is_some() {
+            self.pinned_no_live_disk_fallback = false;
+            self.pinned_source_bytes = None;
+            self.pinned_path_index = None;
+            return Ok(());
+        }
+        let repo = gitblob::discover(self.project.root());
+        let mut captured: Vec<(ProjectFile, ProjectSourceSnapshot, Option<Vec<u8>>)> = Vec::new();
+        let odb = repo.as_ref().and_then(|repo| repo.odb().ok());
+        let mut odb_blob_sizes = HashMap::default();
+        let mut known_blob_sizes = HashMap::default();
+        let mut odb_lacks = std::collections::HashSet::new();
+        for (idx, file) in self.indexed_live_snapshot.all_paths().enumerate() {
+            if brokk_bifrost_core::cancellation::is_cancelled_at_checkpoint(Some(cancellation), idx)
+            {
+                return Err(brokk_bifrost_store_api::error::StoreError::cancelled(
+                    "pinning a tree view's source bytes was cancelled",
+                ));
+            }
+            let Some(oid) = self.indexed_live_snapshot.oid_for_path(file) else {
+                continue;
+            };
+            // A blob the object database holds is exactly what
+            // `source_for_oid`'s Git fallback would return. Probing it here
+            // avoids reading (and decoding) every clean file's bytes while
+            // the pin is taken.
+            if let Some(size) = odb_blob_sizes.get(&oid).copied() {
+                if self.indexed_live_snapshot.captured_byte_len(file).is_none() {
+                    known_blob_sizes.insert(oid, size);
+                }
+                continue;
+            }
+            if !odb_lacks.contains(&oid) {
+                if let Some((size, git2::ObjectType::Blob)) =
+                    odb.as_ref().and_then(|odb| odb.read_header(oid).ok())
+                {
+                    odb_blob_sizes.insert(oid, size);
+                    if self.indexed_live_snapshot.captured_byte_len(file).is_none() {
+                        known_blob_sizes.insert(oid, size);
+                    }
+                    continue;
+                }
+                odb_lacks.insert(oid);
+            }
+            if let Some((snapshot, raw_bytes)) = self.retained_pinned_source(file, oid) {
+                captured.push((file.clone(), snapshot, raw_bytes));
+            }
+        }
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("pinning workspace view"));
+        }
+        let pinned = Arc::new(PinnedSourceBytes::charged_with_known_blob_sizes(
+            budget,
+            captured,
+            known_blob_sizes,
+        ));
+        // Every read the view serves, including a direct `analyzer.project()`
+        // read from an external caller, must answer the pinned generation. The
+        // wrapper also serves this generation's frozen listing, so a query
+        // never enumerates the successor working tree.
+        let listing = self
+            .store_context
+            .membership
+            .as_ref()
+            .or(self.indexed_membership.as_ref())
+            .map(|membership| membership.listing().cloned())
+            .unwrap_or(Err(GenerationListingUnavailable));
+        let snapshots = self.selected_workspace_snapshots();
+        let project =
+            super::project_read_facade::with_pinned_sources_and_configuration_with_contract(
+                Arc::clone(&self.project),
+                listing,
+                vec![(Arc::clone(&self.indexed_live_snapshot), Arc::clone(&pinned))],
+                Arc::clone(&self.store_context.store),
+                paths,
+                snapshots.values().cloned(),
+                self.store_context
+                    .membership
+                    .as_ref()
+                    .or(self.indexed_membership.as_ref())
+                    .is_some_and(|membership| membership.configuration_omissions_complete()),
+            );
+        self.pinned_no_live_disk_fallback = true;
+        self.pinned_source_bytes = Some(pinned);
+        self.pinned_path_index = Some(Arc::clone(paths));
+        self.project = project;
+        self.query_read_cache = install_project_read_recorder_with_variant(
+            &self.project,
+            QueryReadCache::default(),
+            &self.attached_read_ledgers,
+            Some(self.project_variant_reader()),
+        );
+        // A language adapter that bound its own placement to the old project
+        // must observe the pinned one. Selected configuration stays bound
+        // exactly as the generation selected it; without a selected snapshot
+        // the adapter binds the pinned project directly.
+        let language = self.adapter.language();
+        let snapshots = self.selected_workspace_snapshots();
+        let bound = Self::bind_selected_adapter(
+            &self.project,
+            Arc::clone(&self.adapter),
+            &self.store_context,
+            &snapshots,
+        );
+        self.adapter = if snapshots.get(language.config_label()).is_some() {
+            bound
+        } else {
+            match bound.dyn_for_project(Arc::clone(&self.project)) {
+                Some(rebound) => rebound,
+                None => bound,
+            }
+        };
+        Ok(())
+    }
+
+    /// The bytes a pinned view retained, if this analyzer is one.
+    #[doc(hidden)]
+    pub fn pinned_source_bytes(&self) -> Option<&PinnedSourceBytes> {
+        self.pinned_source_bytes.as_deref()
+    }
+
+    /// A pinned size reader that prefers this delegate's data and then sibling
+    /// registrations from the same pinned workspace.
+    pub(crate) fn pinned_source_size_reader(&self) -> impl Fn(&ProjectFile) -> Option<u64> + '_ {
+        let siblings = self
+            .pinned_path_index
+            .as_ref()
+            .map(|paths| paths.registered_source_size_reader());
+        move |file| {
+            let pinned = self.pinned_source_bytes.as_deref()?;
+            pinned_source_size(&self.indexed_live_snapshot, pinned, file)
+                .or_else(|| siblings.as_ref().and_then(|size| size(file)))
+        }
+    }
+
+    /// Whether this analyzer answers only from its pinned generation, never
+    /// from the working tree.
+    #[doc(hidden)]
+    pub fn pins_source_against_live_disk(&self) -> bool {
+        self.pinned_no_live_disk_fallback
+    }
+
+    /// The pinned project view this analyzer reads after
+    /// [`Self::pin_source_bytes_for_view`], when the pin replaced a live
+    /// project. A tree-backed view keeps its immutable project and returns
+    /// `None`.
+    #[doc(hidden)]
+    pub fn pinned_project_view(&self) -> Option<Arc<dyn Project>> {
+        self.pinned_no_live_disk_fallback
+            .then(|| Arc::clone(&self.project))
+    }
+
+    /// The identity sources this analyzer pinned for a composite view: the
+    /// generation's indexed live snapshot and the bytes it retained for files
+    /// that snapshot's object database cannot reproduce.
+    #[doc(hidden)]
+    pub fn pinned_delegate_sources(&self) -> Option<(Arc<LiveSnapshot>, Arc<PinnedSourceBytes>)> {
+        if !self.pinned_no_live_disk_fallback {
+            return None;
+        }
+        let pinned = self.pinned_source_bytes.as_ref()?;
+        Some((Arc::clone(&self.indexed_live_snapshot), Arc::clone(pinned)))
+    }
+
+    /// The retained or persisted state this generation already owns for
+    /// `(file, oid)`, without starting hydration or touching the working tree.
+    fn retained_pinned_source(
+        &self,
+        file: &ProjectFile,
+        oid: Oid,
+    ) -> Option<(ProjectSourceSnapshot, Option<Vec<u8>>)> {
+        let key = self.variant_cache_key(oid, file);
+        let retained = key.as_ref().and_then(|key| {
+            self.source_snapshot_file_states
+                .get(key)
+                .map(|state| state.source.clone())
+                .or_else(|| {
+                    self.dirty_file_state_for_query(key)
+                        .map(|state| state.source.clone())
+                })
+                .or_else(|| {
+                    self.transient_file_state_get(key)
+                        .map(|state| state.source.clone())
+                })
+        });
+        if let Some(text) = retained
+            && let Some(snapshot) = pinned_snapshot_from_text(&text, oid)
+        {
+            return Some((snapshot, None));
+        }
+        // A non-UTF-8 file's decoded text no longer hashes to its raw blob
+        // identity. Read the exact snapshot while the working tree still
+        // describes this generation so the pin keeps both the text and the
+        // identity the generation indexed.
+        let snapshot = self.project.read_file_snapshot(file).ok()?;
+        if snapshot.oid() != oid {
+            return None;
+        }
+        let raw = snapshot.bytes().to_vec();
+        let decoded = snapshot.decode().ok()?;
+        let lossless = decoded.source().as_bytes() == raw.as_slice();
+        Some((decoded, (!lossless).then_some(raw)))
+    }
 }
 
-impl<A> TreeSitterAnalyzer<A>
-where
-    A: LanguageAdapter,
-{
+impl TreeSitterAnalyzerCore {
     fn bind_selected_adapter(
         project: &Arc<dyn Project>,
-        adapter: Arc<A>,
+        adapter: Arc<dyn DynLanguageAdapter>,
         context: &AnalyzerStoreContext,
         snapshots: &WorkspaceSnapshots,
-    ) -> Arc<A> {
+    ) -> Arc<dyn DynLanguageAdapter> {
         let Some(snapshot) = snapshots.get(adapter.language().config_label()) else {
             return adapter;
         };
@@ -7592,10 +9943,7 @@ where
                 context._projection_lease.clone(),
             ),
         );
-        adapter
-            .for_project(selected)
-            .map(Arc::new)
-            .unwrap_or(adapter)
+        adapter.dyn_for_project(selected).unwrap_or(adapter)
     }
 
     fn capture_dependency_overlay(
@@ -7604,19 +9952,22 @@ where
         store: &Arc<crate::analyzer::store::AnalyzerStore>,
         snapshots: &WorkspaceSnapshots,
     ) -> brokk_bifrost_store_api::error::Result<
-        Option<Arc<crate::analyzer::store::dependency_file_evidence::ScopedDependencyEvidence>>,
-    > {
+        Option<Arc<dyn brokk_bifrost_resolution_api::store_dependency_evidence_api::ScopedDependencyEvidenceGuard>>,
+    >{
         // The tree-sitter analyzer has never captured a Rust overlay set;
         // `publish_overlay` itself still serves Rust.
         if language == Language::Rust
-            || !crate::analyzer::store::dependency_file_evidence::publishes_dependency_evidence(
+            || !brokk_bifrost_resolution_api::store_dependency_evidence_api::publishes_dependency_evidence(
                 language,
             )
         {
             return Ok(None);
         }
-        crate::analyzer::store::dependency_file_evidence::publish_overlay(
-            store, snapshots, project, language,
+        brokk_bifrost_resolution_api::store_dependency_evidence_api::AnalyzerStoreDependencyEvidenceApi::publish_dependency_evidence_overlay(
+            Arc::clone(store),
+            snapshots,
+            project,
+            language,
         )
     }
 
@@ -7653,7 +10004,7 @@ where
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn new(project: Arc<dyn Project>, adapter: A) -> Self {
+    pub fn new(project: Arc<dyn Project>, adapter: Arc<dyn DynLanguageAdapter>) -> Self {
         Self::new_with_config(project, adapter, AnalyzerConfig::default())
     }
 
@@ -7663,7 +10014,11 @@ where
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn new_with_config(project: Arc<dyn Project>, adapter: A, config: AnalyzerConfig) -> Self {
+    pub fn new_with_config(
+        project: Arc<dyn Project>,
+        adapter: Arc<dyn DynLanguageAdapter>,
+        config: AnalyzerConfig,
+    ) -> Self {
         let store_context = ephemeral_store_context_with_config(project.as_ref(), &config)
             .expect("failed to initialize in-memory analyzer store");
         Self::new_internal(project, adapter, config, None, store_context)
@@ -7673,7 +10028,7 @@ where
     #[doc(hidden)]
     pub fn new_with_config_storage_context_and_progress(
         project: Arc<dyn Project>,
-        adapter: A,
+        adapter: Arc<dyn DynLanguageAdapter>,
         config: AnalyzerConfig,
         store_context: AnalyzerStoreContext,
         progress: Option<BuildProgress>,
@@ -7713,6 +10068,10 @@ where
 
     #[doc(hidden)]
     pub fn update_all_with_progress(&self, progress: Option<BuildProgress>) -> Self {
+        if self.store_context.read_only_view {
+            return self.failed_configured_update(StoreError::read_only_workspace());
+        }
+        super::generated_paths::refresh_project(self.project.as_ref());
         let membership = match &self.store_context.prepared_membership {
             Some(membership) => Arc::clone(membership),
             None => {
@@ -7744,9 +10103,9 @@ where
             count_full_update_for_test(self.project.root());
             let adapter = self
                 .adapter
-                .for_project(Arc::clone(&self.project))
-                .map(Arc::new)
+                .dyn_for_project(Arc::clone(&self.project))
                 .unwrap_or_else(|| Arc::clone(&self.adapter));
+            let adapter = adapter.dyn_fresh_identity_generation().unwrap_or(adapter);
             let mut store_context = self.store_context.clone();
             store_context.live_paths = Arc::new(
                 self.store_context
@@ -7768,32 +10127,16 @@ where
             if !snapshots_complete {
                 state.mark_workspace_package_inventory_incomplete();
             }
-            if let Some(snapshot) = relational_workspace_snapshots.get("rust")
+            if let Some(snapshot) = relational_workspace_snapshots.get("rust").cloned()
                 && self.adapter.language() == Language::Rust
+                && let Err(error) =
+                    self.prepare_rust_context(&store_context, snapshot, None, None, Vec::new())
             {
-                let store = &store_context.store;
-                match store
-                    .capture_workspace_projection_incarnation(snapshot)
-                    .and_then(|incarnation| {
-                        store.reconcile_rust_crates_unless_current_with_probe(
-                            snapshot,
-                            incarnation,
-                            Some(&|rel_path| self.project.probe_exact_path_absence(rel_path)),
-                        )
-                    }) {
-                    Ok(report) => self
-                        .snapshot_caches
-                        .derivations()
-                        .forget_rust_units(&report),
-                    Err(error) => {
-                        state.mark_workspace_package_inventory_incomplete();
-                        eprintln!("Rust crate reconciliation failed after full update: {error}");
-                    }
-                }
+                state
+                    .update_resolution_error
+                    .get_or_insert(UpdateResolutionFailure::RustContext(error));
             }
-            if let Err(error) = store_context
-                .store
-                .reconcile_jvm_package_contexts(&relational_workspace_snapshots)
+            if let Err(error) = store_context.prepare_jvm_contexts(&relational_workspace_snapshots)
             {
                 state.record_workspace_package_inventory_error(
                     error.context("JVM context reconciliation after full update"),
@@ -7815,43 +10158,14 @@ where
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new_with_progress<F>(project: Arc<dyn Project>, adapter: A, progress: F) -> Self
-    where
-        F: Fn(BuildProgressEvent) + Send + Sync + 'static,
-    {
-        Self::new_with_config_and_progress(project, adapter, AnalyzerConfig::default(), progress)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new_with_config_and_progress<F>(
-        project: Arc<dyn Project>,
-        adapter: A,
-        config: AnalyzerConfig,
-        progress: F,
-    ) -> Self
-    where
-        F: Fn(BuildProgressEvent) + Send + Sync + 'static,
-    {
-        let store_context = ephemeral_store_context_with_config(project.as_ref(), &config)
-            .expect("failed to initialize in-memory analyzer store");
-        Self::new_internal(
-            project,
-            adapter,
-            config,
-            Some(Arc::new(progress)),
-            store_context,
-        )
-        .expect("failed to initialize in-memory analyzer store")
-    }
-
     fn new_internal(
         project: Arc<dyn Project>,
-        adapter: A,
+        adapter: Arc<dyn DynLanguageAdapter>,
         config: AnalyzerConfig,
         progress: Option<BuildProgress>,
         store_context: AnalyzerStoreContext,
     ) -> std::result::Result<Self, StoreError> {
+        super::generated_paths::refresh_project(project.as_ref());
         let project = super::project_read_facade::with_project_read_slot(project);
         let attached_read_ledgers = Arc::new(AtomicUsize::new(0));
         let query_read_cache = install_project_read_recorder(
@@ -7859,8 +10173,10 @@ where
             QueryReadCache::default(),
             &attached_read_ledgers,
         );
-        let adapter = adapter.for_config(&config);
-        let adapter = Arc::new(adapter.for_project(Arc::clone(&project)).unwrap_or(adapter));
+        let adapter = adapter
+            .dyn_for_project(Arc::clone(&project))
+            .unwrap_or(adapter);
+        let adapter = adapter.dyn_fresh_identity_generation().unwrap_or(adapter);
         // A supplied store can still belong to a directly constructed analyzer.
         // Only a workspace build snapshot delegates crate publication to the
         // WorkspaceAnalyzer boundary after its language workers finish.
@@ -7883,11 +10199,12 @@ where
             && store_context.workspace_snapshot.is_none()
         {
             store_context.workspace_snapshot = membership.listing().ok().map(|listing| {
-                WorkspaceBuildSnapshot::from_listing(
+                WorkspaceBuildSnapshot::from_listing_with_revisions(
                     project.as_ref(),
                     store_context.liveness.as_deref(),
                     &[adapter.language()],
                     listing.clone(),
+                    store_context.revision_blobs.as_deref(),
                 )
             });
         }
@@ -7906,11 +10223,12 @@ where
                         store_context.store.retention_budget(),
                     );
                     store_context.workspace_snapshot = membership.listing().ok().map(|listing| {
-                        WorkspaceBuildSnapshot::from_listing(
+                        WorkspaceBuildSnapshot::from_listing_with_revisions(
                             project.as_ref(),
                             store_context.liveness.as_deref(),
                             &[adapter.language()],
                             listing.clone(),
+                            store_context.revision_blobs.as_deref(),
                         )
                     });
                     store_context.workspace_listing_complete = membership.listing().is_ok();
@@ -7929,31 +10247,46 @@ where
                 )
             })
             .collect::<Vec<_>>();
-        let generations = store_context
-            .store
-            .ensure_language_epoch_values(&epochs)
-            .map_err(|error| error.context("publishing analyzer epochs"))?;
         let semantic_ir_epoch = adapter.parse_time_semantic_lowerer().map(|lowerer| {
-            crate::analyzer::store::semantic_ir::semantic_ir_producer_epoch(
-                &lowerer.lowerer().identity(),
-            )
+            brokk_bifrost_resolution_api::backend::store_backend()
+                .identities()
+                .semantic_ir_producer_epoch(adapter.language(), &lowerer.lowerer().identity())
         });
-        for (storage_language, _) in &epochs {
-            store_context
+        let generations = if store_context
+            .store
+            .building_candidate_fence_id(&store_context.workspace_id)
+            .is_some()
+        {
+            store_context.store.initialize_candidate_build_epochs(
+                &epochs,
+                crate::analyzer::store::resolution::resolution_producer_epoch(adapter.as_ref()),
+                semantic_ir_epoch.as_deref(),
+            )?
+        } else {
+            let generations = store_context
                 .store
-                .ensure_resolution_producer_epoch_value(
-                    storage_language,
-                    adapter.language(),
-                    adapter.resolution_producer_epoch(),
-                )
-                .map_err(|error| error.context("publishing resolution producer epochs"))?;
-            if let Some(epoch) = semantic_ir_epoch.as_deref() {
+                .ensure_language_epoch_values(&epochs)
+                .map_err(|error| error.context("publishing analyzer epochs"))?;
+            for (storage_language, _) in &epochs {
                 store_context
                     .store
-                    .ensure_semantic_ir_producer_epoch(storage_language, epoch)
-                    .map_err(|error| error.context("publishing semantic IR producer epochs"))?;
+                    .ensure_resolution_producer_epoch_value(
+                        storage_language,
+                        adapter.language(),
+                        crate::analyzer::store::resolution::resolution_producer_epoch(
+                            adapter.as_ref(),
+                        ),
+                    )
+                    .map_err(|error| error.context("publishing resolution producer epochs"))?;
+                if let Some(epoch) = semantic_ir_epoch.as_deref() {
+                    store_context
+                        .store
+                        .ensure_semantic_ir_producer_epoch(storage_language, epoch)
+                        .map_err(|error| error.context("publishing semantic IR producer epochs"))?;
+                }
             }
-        }
+            generations
+        };
         store_context.generations = Arc::new(generations);
         let mut state = {
             let _scope = profiling::scope(format!(
@@ -8016,7 +10349,7 @@ where
         let indexed_live_snapshot = store_context.live_paths.snapshot();
         if !relational_workspace_snapshots.is_empty() && state.refused_sources.is_empty() {
             match Self::load_persisted_refused_sources(
-                &store_context.store,
+                &*store_context.store,
                 adapter.as_ref(),
                 &relational_workspace_snapshots,
                 &indexed_live_snapshot,
@@ -8048,8 +10381,7 @@ where
             )?;
         }
         store_context
-            .store
-            .reconcile_jvm_package_contexts(&relational_workspace_snapshots)
+            .prepare_jvm_contexts(&relational_workspace_snapshots)
             .map_err(|error| error.context("reconciling JVM package contexts"))?;
         let dependency_evidence_overlay = Self::capture_dependency_overlay(
             project.as_ref(),
@@ -8144,7 +10476,10 @@ where
     /// configuration; the per-query half is only the memoized live file-set
     /// digest folded into this.
     #[doc(hidden)]
-    pub fn build_content_identity_base(config: &AnalyzerConfig, adapter: &A) -> StableDigest {
+    pub fn build_content_identity_base(
+        config: &AnalyzerConfig,
+        adapter: &dyn LanguageAdapter,
+    ) -> StableDigest {
         let mut epochs = adapter
             .storage_language_keys()
             .into_iter()
@@ -8182,9 +10517,7 @@ where
     /// reusable.
     #[doc(hidden)]
     pub fn language_content_identity(&self) -> StableDigest {
-        self.content_identity_with_file_set(|overlays| {
-            self.indexed_live_snapshot.content_digest(overlays)
-        })
+        self.content_identity_with_file_set(|| self.indexed_live_snapshot.content_digest())
     }
 
     /// The source inventory, incomplete for the omissions `hides` selects. The
@@ -8205,10 +10538,17 @@ where
             };
             if self.adapter_owns_file(&file, &live)
                 && (!inventory.complete || file.has_unclaimed_extension())
-                && (file.exists() || self.project.has_overlay(&file))
+                && project_path_exists(self.project.as_ref(), &file)
             {
                 inventory.rows.push(file);
             }
+        }
+        inventory
+            .rows
+            .retain(|file| !self.live_oid_path_denied(file));
+        if self.live_oid_inventory_incomplete() {
+            inventory.complete = false;
+            inventory.incomplete_reasons.extend(self.state.live_oid_refusals.lock().expect("live OID refusal mutex poisoned").keys().map(|file| brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::SourceAdmissionRefusal { path: file.rel_path().to_path_buf() }));
         }
         inventory.rows.sort();
         inventory.rows.dedup();
@@ -8235,10 +10575,67 @@ where
                     },
                 )
             });
-        crate::analyzer::content_identity::fold_listing_omissions(
+        let content = crate::analyzer::content_identity::fold_listing_omissions(
             self.language_content_identity(),
             omissions,
-        )
+        );
+        let reasons = self
+            .state
+            .live_oid_refusals
+            .lock()
+            .expect("live OID refusal mutex poisoned");
+        if reasons.is_empty() && self.state.live_oid_incomplete.is_empty() {
+            return content;
+        }
+        let normalized_path = |file: &ProjectFile| {
+            let absolute = file.abs_path();
+            match absolute.strip_prefix(self.project.root()) {
+                Ok(relative) => {
+                    brokk_bifrost_core::path_utils::workspace_relative_slash_path(relative)
+                }
+                Err(_) => format!("unavailable:{absolute:?}"),
+            }
+        };
+        // Listing omissions already participate in `content`. A retained witness
+        // for that same path must not count again only in the warm view (#14723).
+        let listed_omission_paths = self
+            .store_context
+            .membership
+            .as_deref()
+            .and_then(|membership| membership.listing().ok())
+            .map(|listing| {
+                listing
+                    .omissions()
+                    .iter()
+                    .filter(|omission| !omission.path.as_os_str().is_empty())
+                    .map(|omission| {
+                        brokk_bifrost_core::path_utils::workspace_relative_slash_path(
+                            &omission.path,
+                        )
+                    })
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        // One selected-availability witness has the same identity whether listing,
+        // hashing, or publication discovered it. Keep diagnostic prose in runtime
+        // state and fold the stable witness tag once per normalized path (#14723).
+        let unavailable_paths = reasons
+            .keys()
+            .chain(self.state.live_oid_incomplete.iter())
+            .map(normalized_path)
+            .filter(|path| !listed_omission_paths.contains(path))
+            .collect::<BTreeSet<_>>();
+        if unavailable_paths.is_empty() {
+            return content;
+        }
+        let mut hasher =
+            crate::analyzer::canonical_hash::CanonicalHasher::new(b"bifrost-live-oid-refusals:v1");
+        hasher.field("content", content.as_bytes());
+        for path in unavailable_paths {
+            hasher.field("path", path.as_bytes());
+            hasher.field("witness", b"SelectedPathUnavailable");
+        }
+        StableDigest::from_array(hasher.finish())
     }
 
     /// Everything [`Self::language_content_identity`] folds except the
@@ -8246,18 +10643,14 @@ where
     /// configuration, the selected configuration, the package-identity
     /// inputs and the overlays.
     fn identity_inputs_digest(&self) -> StableDigest {
-        self.content_identity_with_file_set(|_| StableDigest::sha256(b"no-file-set"))
+        self.content_identity_with_file_set(|| StableDigest::sha256(b"no-file-set"))
     }
 
     fn content_identity_with_file_set(
         &self,
-        file_set: impl FnOnce(
-            Option<&brokk_bifrost_core::analyzer::project::WorkspaceOverlayContent>,
-        ) -> StableDigest,
+        file_set: impl FnOnce() -> StableDigest,
     ) -> StableDigest {
-        let overlays = self.project.overlay_content();
-        let language = self.adapter.language();
-        let mut overlay_paths = self
+        let mut identity_input_paths = self
             .state
             .workspace_package_identity_input_digests
             .iter()
@@ -8265,23 +10658,12 @@ where
             .collect::<BTreeMap<_, _>>();
         // Signature files type this language's sources (#12967), so an edit
         // to one moves the identity exactly as a source edit does.
-        overlay_paths.extend(self.state.signature_inputs.iter().map(|(path, oid)| {
+        identity_input_paths.extend(self.state.signature_inputs.iter().map(|(path, oid)| {
             (
                 path.to_string(),
                 *StableDigest::sha256(oid.as_bytes()).as_bytes(),
             )
         }));
-        if let Some(overlays) = overlays.as_deref() {
-            for (file, digest) in overlays.entries() {
-                if crate::analyzer::common::language_for_file(file) == language
-                    || self.adapter.workspace_package_identity_input(file)
-                    || Self::workspace_configuration_input(self.adapter.as_ref(), file)
-                    || Self::signature_input(self.adapter.as_ref(), file)
-                {
-                    overlay_paths.insert(crate::path_utils::rel_path_string(file), *digest);
-                }
-            }
-        }
         let base = self.state.selected_configuration.as_ref().map_or(
             self.content_identity_base,
             |configuration| {
@@ -8295,8 +10677,8 @@ where
         );
         crate::analyzer::content_identity::language_content_identity(
             base,
-            file_set(overlays.as_deref()),
-            overlay_paths
+            file_set(),
+            identity_input_paths
                 .iter()
                 .map(|(path, digest)| (path.as_str(), digest)),
         )
@@ -8314,10 +10696,9 @@ where
         );
         hasher.field("base", self.content_identity_base.as_bytes());
         SourceAdmissionPolicy::current().hash_identity(&mut hasher);
-        hasher.field(
-            "overlay_authority",
-            &[u8::from(self.project.overlay_content().is_some())],
-        );
+        // Overlays no longer exist, so the field is a constant. It stays in
+        // the digest so recorded structural authorities keep their value.
+        hasher.field("overlay_authority", &[0]);
         if let Some(configuration) = self.state.selected_configuration.as_ref() {
             hasher.field("selected_configuration", configuration.digest.as_bytes());
         }
@@ -8329,9 +10710,9 @@ where
         listing: &SharedWorkspaceFileListing,
     ) -> std::io::Result<Arc<GenerationWorkspaceMembership>> {
         match self.store_context.membership.as_ref().filter(|record| {
-            record.listing().is_ok_and(|retained| {
-                Arc::ptr_eq(&retained.0, &listing.0) && Arc::ptr_eq(&retained.1, &listing.1)
-            })
+            record
+                .listing()
+                .is_ok_and(|retained| retained.ptr_eq(listing))
         }) {
             Some(record) => Ok(record.clone()),
             None => GenerationWorkspaceMembership::observe_supplied(
@@ -8403,6 +10784,9 @@ where
         progress: Option<BuildProgress>,
         membership: Arc<GenerationWorkspaceMembership>,
     ) -> Self {
+        if self.store_context.read_only_view {
+            return self.failed_configured_update(StoreError::read_only_workspace());
+        }
         if let Some(error) = membership.selection_error() {
             let mut failed = self.failed_configured_update(std::io::Error::from(error).into());
             failed.full_refresh_pending = true;
@@ -8411,11 +10795,12 @@ where
         let mut next = self.with_generation_membership(Arc::clone(&membership));
         next.store_context.prepared_membership = None;
         next.store_context.workspace_snapshot = membership.listing().ok().map(|listing| {
-            WorkspaceBuildSnapshot::from_listing(
+            WorkspaceBuildSnapshot::from_listing_with_revisions(
                 next.project.as_ref(),
                 next.store_context.liveness.as_deref(),
                 &[next.adapter.language()],
                 listing.clone(),
+                next.store_context.revision_blobs.as_deref(),
             )
         });
         next.rebuild_with_membership(progress)
@@ -8442,10 +10827,7 @@ where
     /// `None` is returned for every case where the recorded identity is not
     /// provably the file's current content:
     ///
-    /// * an unsaved overlay shadows the file, so its disk stat says nothing
-    ///   about the content an analysis would see;
-    /// * the live path map has no entry, or the entry is an overlay whose
-    ///   revision is not represented by the path map;
+    /// * the live path map has no entry;
     /// * the file's current stat differs from the recorded one.
     ///
     /// An analyzer configured to trust its filesystem generation deliberately
@@ -8458,14 +10840,51 @@ where
     /// here would defeat the purpose and hide real work from a budget.
     #[doc(hidden)]
     pub fn reusable_live_oid(&self, file: &ProjectFile) -> Option<Oid> {
-        if self.project.has_overlay(file) {
-            return None;
-        }
         self.store_context
             .live_paths
             .snapshot()
             .reusable_oid_for_path(file)
             .inspect(|oid| self.record_file_read(file, *oid))
+    }
+
+    /// The persisted blob identity this analyzer's selected generation holds
+    /// for `file`, answered without reading source or recording a read.
+    ///
+    /// Unlike [`Self::reusable_live_oid`], a working-tree stat change does not
+    /// drop an indexed blob: the path map's selected identity remains the
+    /// generation's blob, and the caller fails closed rather than certifying a
+    /// file it never checked. Overlay paths have no stored identity.
+    /// Install a path refusal for mutation-read regression tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn deny_live_oid_for_test(&self, file: &ProjectFile) {
+        self.state
+            .live_oid_refusals
+            .lock()
+            .expect("live OID refusal mutex poisoned")
+            .insert(file.clone(), "test refusal".into());
+    }
+
+    #[doc(hidden)]
+    pub fn selected_blob_key(
+        &self,
+        file: &ProjectFile,
+    ) -> crate::analyzer::semantic::SelectedBlobKey {
+        use crate::analyzer::semantic::SelectedBlobKey;
+        let live = self.store_context.live_paths.snapshot();
+        if live.is_overlay_path(file) {
+            return SelectedBlobKey::Overlay;
+        }
+        let Some(oid) = live.oid_for_path(file) else {
+            return SelectedBlobKey::Unresolved;
+        };
+        match self.path_blob_key(oid, self.adapter.storage_language_key_for_file(file), file) {
+            Some(key) => SelectedBlobKey::Persisted {
+                key,
+                source_bytes: live.captured_byte_len(file),
+            },
+            None => SelectedBlobKey::Unresolved,
+        }
     }
 
     #[doc(hidden)]
@@ -8525,6 +10944,15 @@ where
         {
             return Ok(false);
         }
+        #[cfg(any(debug_assertions, feature = "test-support"))]
+        assert!(
+            crate::analyzer::semantic_ir_backfill::semantic_ir_language_ensured(
+                self.analyzer_store(),
+                base.artifact().key().language().language(),
+            ),
+            "candidate semantic IR for {:?} was read without ensuring persisted semantic IR",
+            base.artifact().key().language().language()
+        );
         use crate::analyzer::semantic::service::*;
         let (read, present) = stored_semantic_ir_publication_read(
             self,
@@ -8701,12 +11129,12 @@ where
                 let mut fill_request = request.staged(&mut fill_budget);
                 let (outcome, receipt) =
                     crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, || {
-                        self.stored_candidate_macro_artifact(
-                            file,
-                            base.artifact().key(),
-                            base.artifact().capabilities(),
-                            &mut fill_request,
-                        )
+                        // Join the fill's refusals while this capture is open.
+                        let judged = fill_request.judged(|request| {
+                            self.stored_candidate_macro_artifact(file, base.artifact(), request)
+                        });
+                        analyzer.join_reuse_verdict(judged.reuse);
+                        judged.value
                     });
                 receipt.replay(analyzer);
                 match outcome? {
@@ -8716,11 +11144,17 @@ where
                     } => {
                         let mut artifact = Arc::try_unwrap(prepared.artifact)
                             .expect("unpublished candidate arena");
-                        let bytes = std::mem::size_of::<CandidateArenaEvidence>()
-                            + receipt.retained_bytes();
+                        // The resident census counts the exact payload; the
+                        // retention charge rounds each separate allocation so
+                        // that it covers the live heap. Rounded bytes must
+                        // never reach the census, which decides admission.
+                        let inline = std::mem::size_of::<CandidateArenaEvidence>();
+                        let payload_bytes = inline + receipt.retained_bytes();
+                        let retained_bytes = inline + receipt.conservative_retained_bytes();
                         artifact.attach_candidate_evidence(
                             Arc::new(CandidateArenaEvidence { receipt }),
-                            bytes,
+                            payload_bytes,
+                            retained_bytes,
                         );
                         artifact.charge_guarded_arena(self.analyzer_store().retention_budget());
                         Ok::<_, crate::analyzer::semantic::SemanticProviderError>(Some(Arc::new(
@@ -8980,6 +11414,7 @@ where
                     side: CandidateProcedureSide::Base,
                     procedure: base.clone(),
                     flows,
+                    origin: crate::analyzer::semantic::service::PartialFlowOrigin::FileLocal,
                     admissions: (),
                 },
             ));
@@ -9035,6 +11470,7 @@ where
                     side: selected.side,
                     procedure: selected.procedure,
                     flows: selected.flows,
+                    origin: selected.origin,
                     admissions: (),
                 })
             }
@@ -9049,8 +11485,7 @@ where
     pub fn stored_candidate_macro_artifact(
         &self,
         file: &ProjectFile,
-        key: &crate::analyzer::semantic::SemanticArtifactKey,
-        capabilities: &crate::analyzer::semantic::SemanticCapabilities,
+        base: &crate::analyzer::semantic::SemanticArtifact,
         request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
     ) -> Result<
         crate::analyzer::semantic::SemanticOutcome<
@@ -9059,11 +11494,7 @@ where
         crate::analyzer::semantic::SemanticProviderError,
     > {
         crate::analyzer::semantic::service::stored_candidate_macro_artifact(
-            self,
-            file,
-            key,
-            capabilities,
-            request,
+            self, file, base, request,
         )
     }
 
@@ -9113,9 +11544,10 @@ where
     /// the Git blob oid of the bytes that text was admitted from.
     ///
     /// This is the one place a query path turns a source string into the
-    /// store's content key (#2917). The identity is a property of the content,
-    /// not of the snapshot: a concurrent disk or overlay change hands the
-    /// caller different text and so a different text oid, never a stale one.
+    /// store's content key (#2917). The live snapshot proves the text hash
+    /// when it matches; otherwise one source resolution must return matching
+    /// text to prove its raw blob oid. A failed read or different text returns
+    /// None, so callers can fail closed.
     /// The decoded-text SHA-1 runs once per (file, text) and is memoized against
     /// the source's length and FxHash, so a repeat query over unchanged text
     /// pays a hash-map probe and one FxHash pass instead of libgit2's
@@ -9137,7 +11569,14 @@ where
         {
             return Some(snapshot.oid);
         }
-        Some(text_oid)
+        None
+    }
+
+    /// Prove text matches a known blob: equal byte hashes identify that blob,
+    /// while lossy decoded text requires a matching raw source snapshot.
+    pub fn source_matches_blob_oid(&self, file: &ProjectFile, source: &str, target: Oid) -> bool {
+        self.blob_oids.oid_of(file, source) == target
+            || self.content_oid_of(file, source) == Some(target)
     }
 
     /// SHA-1 blob hashes [`Self::content_oid_of`] computed since the last reset.
@@ -9190,7 +11629,6 @@ where
     pub(crate) fn load_structural_facts_rows_limited(
         &self,
         key: &StructuralSnapshotKey,
-        facts_version: i64,
         max_work_items: usize,
         cancellation: Option<&CancellationToken>,
     ) -> Result<brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead, StoreError>
@@ -9198,7 +11636,6 @@ where
         self.store_context.store.load_structural_facts_rows_limited(
             &key.blob,
             key.generation,
-            facts_version,
             max_work_items,
             cancellation,
         )
@@ -9286,8 +11723,8 @@ where
         Arc::clone(&self.project)
     }
 
-    pub fn adapter(&self) -> &A {
-        self.adapter.as_ref()
+    pub fn adapter(&self) -> &dyn LanguageAdapter {
+        self.adapter.as_language_adapter()
     }
 
     fn admitted_tree_for_read(&self, file: &ProjectFile, source: &str) -> Option<Tree> {
@@ -9346,8 +11783,10 @@ where
             }
             BoundedParse::TimedOut => {
                 self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason: "syntax_preparation_deadline",
-                    cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Budget),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        SyntaxPreparationStop::Deadline.reason(),
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 });
                 None
             }
@@ -9412,50 +11851,22 @@ where
 
     #[doc(hidden)]
     pub fn workspace_package_inventory_complete(&self) -> bool {
-        if self.state.update_resolution_error.is_some() || !self.state.workspace_inventory.indexed {
-            return false;
-        }
-        let Some(overlays) = self.project.overlay_content() else {
-            return true;
-        };
-        if overlays.entries().iter().any(|(file, _)| {
-            crate::analyzer::common::language_for_file(file) == self.adapter.language()
-        }) {
-            return false;
-        }
-        if !self.adapter.has_workspace_package_identity_inputs() {
-            return true;
-        }
-        overlays.entries().iter().all(|(file, digest)| {
-            !self.adapter.workspace_package_identity_input(file)
-                || self
-                    .state
-                    .workspace_package_identity_input_digests
-                    .get(file)
-                    .map(|baseline| &baseline.content)
-                    == Some(digest)
-        })
+        !self.live_oid_inventory_incomplete()
+            && self.state.update_resolution_error.is_none()
+            && self.state.workspace_inventory.indexed
     }
 
-    /// Whether the workspace-input sync saw every source of this language, and
-    /// no overlay replaces persisted content. This is the fact the definition
-    /// inventory enumerator needs besides the stored file states: a source the
-    /// enumeration missed or admission refused has no file version, so the
-    /// store cannot tell that it is absent from its own selection. It is not
-    /// persisted; each analyzer holds its own build's fact.
+    /// Whether the workspace-input sync saw every source of this language.
+    /// This is the fact the definition inventory enumerator needs besides the
+    /// stored file states: a source the enumeration missed or admission refused
+    /// has no file version, so the store cannot tell that it is absent from its
+    /// own selection. It is not persisted; each analyzer holds its own build's
+    /// fact.
     #[doc(hidden)]
     pub fn workspace_listing_complete(&self) -> bool {
-        self.state.update_resolution_error.is_none()
+        !self.live_oid_inventory_incomplete()
+            && self.state.update_resolution_error.is_none()
             && self.state.workspace_inventory.is_listed()
-            && self.project.overlay_content().is_none_or(|overlays| {
-                // Ownership, not the extension: a header the analyzer adopted
-                // through include inference has no language of its own.
-                let live = self.live_snapshot();
-                overlays
-                    .entries()
-                    .iter()
-                    .all(|(file, _)| !self.adapter_owns_file(file, &live))
-            })
     }
 
     /// The snapshots whose listing this analyzer observed complete: the
@@ -9482,36 +11893,77 @@ where
 
     /// Whether the workspace inventory is accounted and no update attempt failed.
     fn workspace_inventory_accounted(&self) -> bool {
-        self.state.update_resolution_error.is_none() && self.state.workspace_inventory.accounted
-    }
-
-    /// Whether every source overlay belongs to the parsed inventory. Unlike
-    /// package-absence proof, graph construction may consume an indexed overlay,
-    /// and a source that admission refused is an explained exclusion the
-    /// selected revision records ([`Self::selected_source_admission_refusals`]).
-    /// Package-identity configuration readiness is a separate caller obligation.
-    #[doc(hidden)]
-    pub fn indexed_source_inventory_complete(&self) -> bool {
-        if !self.workspace_inventory_accounted() {
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .workspace_inventory_unaccounted_for_test
+            .load(Ordering::Relaxed)
+        {
             return false;
         }
-        let Some(overlays) = self.project.overlay_content() else {
+        !self.live_oid_inventory_incomplete()
+            && self.state.update_resolution_error.is_none()
+            && self.state.workspace_inventory.accounted
+    }
+
+    // Only the indexed-source report may account for a denial already
+    // represented by a hiding omission in this generation's listing.
+    fn workspace_inventory_accounted_for_listing(
+        &self,
+        report_omissions: Option<&[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission]>,
+    ) -> bool {
+        if self.workspace_inventory_accounted() {
             return true;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .workspace_inventory_unaccounted_for_test
+            .load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        if self.state.update_resolution_error.is_some() || !self.state.workspace_inventory.accounted
+        {
+            return false;
+        }
+        let Some(omissions) = self
+            .store_context
+            .membership
+            .as_ref()
+            .and_then(|m| m.listing().ok())
+            .map(SharedWorkspaceFileListing::omissions)
+        else {
+            return false;
         };
-        let snapshot = self.live_snapshot();
-        overlays.entries().iter().all(|(file, _)| {
-            crate::analyzer::common::language_for_file(file) != self.adapter.language()
-                || self.project.read_source(file).ok().is_some_and(|source| {
-                    // Compare against publication, not a request's live OID:
-                    // merely reading an overlay does not establish membership.
-                    Oid::hash_object(ObjectType::Blob, source.as_bytes())
-                        .ok()
-                        .is_some_and(|oid| {
-                            snapshot.validated_oid_for_path(file) == Some(oid)
-                                && CodeUnitIndex::is_analyzed(self, file)
-                        })
-                })
+        let Some(report_omissions) = report_omissions else {
+            return false;
+        };
+        // Index each listing's hiding paths once, so the check stays linear in
+        // the listing and witness sizes.
+        let hiding_paths =
+            |listed: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission]| {
+                listed
+                    .iter()
+                    .filter(|omission| {
+                        !omission.path.as_os_str().is_empty()
+                            && omission_hides_source(self.adapter.language(), omission)
+                    })
+                    .map(|omission| ProjectFile::new(self.project.root(), &omission.path))
+                    .collect::<HashSet<_>>()
+            };
+        let generation_hiding = hiding_paths(omissions.as_slice());
+        let report_hiding = hiding_paths(report_omissions);
+        self.state.live_oid_witnesses_accounted(|file| {
+            generation_hiding.contains(file) && report_hiding.contains(file)
         })
+    }
+
+    /// Whether the parsed inventory is accounted. A source that admission
+    /// refused is an explained exclusion the selected revision records
+    /// ([`Self::selected_source_admission_refusals`]). Package-identity
+    /// configuration readiness is a separate caller obligation.
+    #[doc(hidden)]
+    pub fn indexed_source_inventory_complete(&self) -> bool {
+        self.workspace_inventory_accounted()
     }
 
     /// The files source admission refused at the selected revision, each with
@@ -9534,7 +11986,7 @@ where
         &self,
     ) -> Result<Vec<SourceAdmissionRefusalRow>, StoreError> {
         let rows = Self::query_persisted_source_admission_refusal_rows(
-            &self.store_context.store,
+            &*self.store_context.store,
             self.adapter.as_ref(),
             &self.selected_workspace_snapshots(),
         )?;
@@ -9548,55 +12000,22 @@ where
             .collect())
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn query_persisted_source_admission_refusal_rows(
         store: &AnalyzerStore,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         snapshots: &WorkspaceSnapshots,
     ) -> Result<Vec<(String, Oid, String)>, StoreError> {
-        let conn = store.read_conn()?;
-        let mut statement = conn.prepare_cached(
-            "SELECT rel_path, blob_oid, json(reason) FROM workspace_source_refusals
-             WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3
-               AND valid_from <= ?4 AND (valid_until IS NULL OR ?4 < valid_until)
-             ORDER BY rel_path",
-        )?;
-        let mut refusals = Vec::new();
-        for (lang, _) in adapter.storage_language_keys() {
-            let Some(snapshot) = snapshots.get(&lang) else {
-                continue;
-            };
-            let rows = statement.query_map(
-                rusqlite::params![
-                    snapshot.workspace_id.as_str(),
-                    lang,
-                    snapshot.generation.get(),
-                    snapshot.revision
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (path, blob, reason) = row?;
-                let blob = blob.parse::<Oid>().map_err(|error| {
-                    StoreError::corrupt(format!(
-                        "invalid persisted source-admission refusal blob OID {blob:?}: {error}"
-                    ))
-                })?;
-                refusals.push((path, blob, reason));
-            }
-        }
-        Ok(refusals)
+        let storage_languages: Vec<String> = adapter
+            .storage_language_keys()
+            .into_iter()
+            .map(|(lang, _)| lang)
+            .collect();
+        store.persisted_source_admission_refusal_rows(snapshots, &storage_languages)
     }
 
     fn load_persisted_refused_sources(
         store: &AnalyzerStore,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         snapshots: &WorkspaceSnapshots,
         live_snapshot: &LiveSnapshot,
         prior: Option<&Arc<RetainedRefusedSources>>,
@@ -9669,23 +12088,13 @@ where
     /// with stale disk-qualified bodies.
     #[doc(hidden)]
     pub fn workspace_declaration_identities_authoritative(&self) -> bool {
-        if !self.adapter.has_workspace_package_identity_inputs() {
-            return true;
-        }
-        self.project
-            .overlay_content()
-            .as_deref()
-            .is_none_or(|overlays| {
-                overlays.entries().iter().all(|(file, digest)| {
-                    !self.adapter.workspace_package_identity_input(file)
-                        || self
-                            .state
-                            .workspace_package_identity_input_digests
-                            .get(file)
-                            .map(|baseline| &baseline.content)
-                            == Some(digest)
-                })
-            })
+        // Persisted package-identity inputs are the only declaration keying
+        // input; a request view cannot shadow them any more.
+        self.adapter.has_workspace_package_identity_inputs()
+            || self
+                .state
+                .workspace_package_identity_input_digests
+                .is_empty()
     }
 
     /// Build the analyzer for the next generation out of an already-reconciled
@@ -9710,7 +12119,7 @@ where
     #[doc(hidden)]
     pub fn from_state(
         project: Arc<dyn Project>,
-        adapter: Arc<A>,
+        adapter: Arc<dyn DynLanguageAdapter>,
         config: AnalyzerConfig,
         state: AnalyzerRuntimeState,
         structural_cache: Arc<crate::analyzer::structural::provider::StructuralFactsCache>,
@@ -9743,9 +12152,9 @@ where
     #[allow(clippy::too_many_arguments)]
     fn from_state_with_file_cache_generation(
         project: Arc<dyn Project>,
-        adapter: Arc<A>,
+        adapter: Arc<dyn DynLanguageAdapter>,
         config: AnalyzerConfig,
-        state: AnalyzerRuntimeState,
+        mut state: AnalyzerRuntimeState,
         structural_cache: Arc<crate::analyzer::structural::provider::StructuralFactsCache>,
         structural_index_cache: Arc<
             crate::analyzer::structural::provider::StructuralFactSnapshotCache,
@@ -9757,6 +12166,95 @@ where
         relational_workspace_snapshots: Arc<WorkspaceSnapshots>,
         file_cache_generation: u64,
     ) -> Self {
+        // A fresh listing can omit a path whose earlier point observation was
+        // refused. Retain that current path witness through rebuilds too.
+        if let Some(omissions) = store_context
+            .membership
+            .as_ref()
+            .and_then(|membership| membership.listing().ok())
+            .map(SharedWorkspaceFileListing::omissions)
+        {
+            for omission in omissions.iter().filter(|omission| {
+                !omission.path.as_os_str().is_empty()
+                    && omission_hides_source(adapter.language(), omission)
+            }) {
+                let file = ProjectFile::new(project.root(), &omission.path);
+                if store_context
+                    .revision_blobs
+                    .as_deref()
+                    .and_then(|blobs| blobs.oid_for(&file))
+                    .is_some()
+                    || without_project_reads(|| project.probe_selected_path_absence(&omission.path))
+                        != brokk_bifrost_core::analyzer::project::SelectedPathAbsence::Unavailable
+                {
+                    continue;
+                }
+                if !state
+                    .live_oid_refusals
+                    .get_mut()
+                    .expect("live OID refusal mutex poisoned")
+                    .contains_key(&file)
+                    && !state.live_oid_incomplete.contains(&file)
+                {
+                    state
+                        .live_oid_listing_witnesses
+                        .get_mut()
+                        .expect("listing witness mutex poisoned")
+                        .insert(file.clone());
+                }
+                state
+                    .live_oid_refusals
+                    .get_mut()
+                    .expect("live OID refusal mutex poisoned")
+                    .entry(file.clone())
+                    .or_insert_with(|| {
+                        format!("listing source unavailable: {:?}", omission.reason)
+                    });
+                state.live_oid_incomplete.insert(file);
+            }
+        }
+        let denied = state
+            .live_oid_refusals
+            .lock()
+            .expect("live OID refusal mutex poisoned")
+            .keys()
+            .cloned()
+            .chain(state.live_oid_incomplete.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        state.live_oid_retired.extend(denied.iter().cloned());
+        for file in &denied {
+            Self::remove_dirty_for_file(
+                state
+                    .dirty_file_states
+                    .get_mut()
+                    .expect("dirty file-state mutex poisoned"),
+                file,
+            );
+            state
+                .dirty_path_symbol_rows
+                .get_mut()
+                .expect("dirty path-symbol mutex poisoned")
+                .remove(file);
+            state
+                .tier_demand
+                .clear_source(InformationTier::Imports, file);
+        }
+        state.claim_edges.retain(|file, _| !denied.contains(file));
+        for targets in state.claim_edges.values_mut() {
+            targets.retain(|file| !denied.contains(file));
+        }
+        let prior = store_context.live_paths.snapshot();
+        let closed = denied
+            .iter()
+            .filter(|file| prior.is_overlay_path(file))
+            .cloned()
+            .collect::<Vec<_>>();
+        store_context.live_paths.refresh_and_retire(
+            std::iter::empty(),
+            denied.iter().cloned(),
+            closed,
+        );
+        state.account_live_oid_witnesses(store_context.store.retention_budget());
         let project = super::project_read_facade::with_project_read_slot(project);
         let attached_read_ledgers = Arc::new(AtomicUsize::new(0));
         let query_read_cache = install_project_read_recorder(
@@ -9817,7 +12315,7 @@ where
     #[track_caller]
     fn assemble_runtime(
         project: Arc<dyn Project>,
-        adapter: Arc<A>,
+        adapter: Arc<dyn DynLanguageAdapter>,
         config: AnalyzerConfig,
         mut state: Arc<AnalyzerRuntimeState>,
         structural_cache: Arc<crate::analyzer::structural::provider::StructuralFactsCache>,
@@ -9835,7 +12333,7 @@ where
         query_file_state_cache_budget: usize,
         indexed_live_snapshot: Arc<LiveSnapshot>,
         dependency_evidence_overlay: brokk_bifrost_store_api::error::Result<
-            Option<Arc<crate::analyzer::store::dependency_file_evidence::ScopedDependencyEvidence>>,
+            Option<Arc<dyn brokk_bifrost_resolution_api::store_dependency_evidence_api::ScopedDependencyEvidenceGuard>>,
         >,
         file_cache_generation: u64,
     ) -> Self {
@@ -9857,6 +12355,7 @@ where
             .shared_file_caches
             .get_or_init(|| SharedAnalyzerFileCaches::new(store_context.store.retention_budget()))
             .clone();
+        let request_memo_budget = store_context.store.retention_budget().clone();
         let mut analyzer = Self {
             project,
             adapter,
@@ -9891,10 +12390,10 @@ where
                 crate::analyzer::semantic::service::SourceContentIdentityMemo::new(
                     store_context.store.retention_budget(),
                 ),
-            overlay_variants: store_context
-                .store
-                .retention_budget()
-                .region("analysis.overlay_variants", Some(4096)),
+            usage_parse_counts: Arc::new((
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+            )),
             blob_oids: Arc::new(SourceBlobOidMemo::new(
                 store_context.store.retention_budget(),
             )),
@@ -9904,17 +12403,26 @@ where
             ),
             store_context,
             indexed_live_snapshot,
+            indexed_reverse_snapshots: relational_workspace_snapshots.clone(),
+            indexed_java_snapshot: relational_workspace_snapshots.get("java").cloned(),
             indexed_membership,
+            retained_identity_owners: MembershipSelection::default(),
             workspace_identity_extension: None,
             dependency_evidence_overlay,
             relational_workspace_snapshots: Arc::new(arc_swap::ArcSwap::from(
                 relational_workspace_snapshots,
             )),
-            pinned_jvm_workspace_snapshots: None,
+            pinned_jvm_workspace: None,
+            pinned_source_bytes: None,
+            pinned_path_index: None,
+            pinned_no_live_disk_fallback: false,
             request_memo_owner_id: super::i_analyzer::next_request_memo_owner_id(),
             query_read_cache: {
                 *query_read_cache.write().expect("query read cache poisoned") =
-                    QueryReadCache::new(query_file_state_cache_budget);
+                    QueryReadCache::new_with_memo_budget(
+                        query_file_state_cache_budget,
+                        request_memo_budget,
+                    );
                 query_read_cache
             },
             live_source_snapshot: Arc::new(ArcSwapOption::empty()),
@@ -9929,6 +12437,12 @@ where
             ))),
             #[cfg(any(test, feature = "test-support"))]
             live_oid_validation_counts: Arc::new(Mutex::new(HashMap::default())),
+            #[cfg(any(test, feature = "test-support"))]
+            workspace_inventory_unaccounted_for_test: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-support"))]
+            claim_receipt_override_for_test: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            csharp_certificate_censuses_for_test: Arc::new(AtomicUsize::new(0)),
             tier_access_counts: Arc::new(Mutex::new(HashMap::default())),
             tier_access_totals: Arc::new(Default::default()),
             attached_read_ledgers,
@@ -9956,7 +12470,7 @@ where
             package_declaration_scan_count: Arc::new(AtomicUsize::new(0)),
             workspace_path_scan_count: Arc::new(AtomicUsize::new(0)),
             analyzed_file_listing_count: Arc::new(AtomicUsize::new(0)),
-            _state: PhantomData,
+            analyzed_listing_cold_derivation_count: Arc::new(AtomicUsize::new(0)),
         };
         analyzer.query_read_cache = install_project_read_recorder_with_variant(
             &analyzer.project,
@@ -9978,7 +12492,7 @@ where
 
     fn analyze_file(
         parser: &mut Parser,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         project: &dyn Project,
         file: &ProjectFile,
     ) -> Option<AnalyzedSource> {
@@ -9989,7 +12503,7 @@ where
     #[doc(hidden)]
     pub fn analyze_source(
         parser: &mut Parser,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         file: &ProjectFile,
         source: String,
     ) -> Option<AnalyzedSource> {
@@ -10019,7 +12533,7 @@ where
 
     fn analyze_source_with_budget(
         parser: &mut Parser,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         file: &ProjectFile,
         source: String,
         budget: Duration,
@@ -10036,7 +12550,7 @@ where
 
     fn analyze_source_with_parse(
         parser: &mut Parser,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         file: &ProjectFile,
         source: String,
         budget: Duration,
@@ -10093,18 +12607,38 @@ where
                 compute_line_starts(&source),
                 LanguageDialect::for_path(adapter.language(), file.rel_path()),
                 PreparedSourceOrigin::Disk,
-                None,
             )
             .with_preprocessor(preprocessor)
             .with_parse_variant(parse.variant),
         );
+        debug_assert_eq!(syntax.tree().root_node().id(), admitted_root_id);
+        let state = Self::analyze_prepared_syntax(adapter, file, &syntax, source)?;
+        Some(AnalyzedSource {
+            condition_symbols: parse.condition_symbols,
+            undecided_scan: parse.undecided_scan,
+            state,
+            syntax: Some(syntax),
+        })
+    }
+
+    /// Construct the canonical file state from the exact admitted syntax tree.
+    /// Callers must first check the source admission policy.
+    pub(crate) fn analyze_prepared_syntax(
+        adapter: &dyn LanguageAdapter,
+        file: &ProjectFile,
+        syntax: &PreparedSyntaxTree,
+        source: String,
+    ) -> Option<FileState> {
+        debug_assert_eq!(source, syntax.source());
+        if !adapter.package_identity_available(file) {
+            return None;
+        }
         let tree = syntax.tree();
-        debug_assert_eq!(tree.root_node().id(), admitted_root_id);
         // Every reading of this blob at once, and before the file scope is
         // added: `add_file_scope` contributes the identical module unit to
         // every reading, so an implementor comparing its readings against each
         // other compares only what the language walk itself produced.
-        let (mut parsed, projections) = adapter.try_parse_file_prepared(file, &syntax)?;
+        let (mut parsed, projections) = adapter.try_parse_file_prepared(file, syntax)?;
         // Validate freshly produced metadata, never values read from persisted rows.
         // Synthetic lambdas without signature metadata have no row to validate.
         for (language, declarations) in
@@ -10194,12 +12728,7 @@ where
         let mut state =
             Self::file_state_from_parsed(source, parsed, contains_tests, parse_errors, true);
         state.additional_projections = additional_projections;
-        Some(AnalyzedSource {
-            condition_symbols: parse.condition_symbols,
-            undecided_scan: parse.undecided_scan,
-            state,
-            syntax: Some(syntax),
-        })
+        Some(state)
     }
 
     /// Assemble a `FileState` from a completed parse.
@@ -10314,7 +12843,7 @@ where
     }
 
     fn analyze_files(
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         project: &dyn Project,
         config: &AnalyzerConfig,
         files: Vec<ProjectFile>,
@@ -10372,7 +12901,7 @@ where
     }
 
     fn analyze_prepare_and_persist_files(
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         project: &dyn Project,
         config: &AnalyzerConfig,
         targets: Vec<PreparedAnalysisTarget>,
@@ -10426,7 +12955,8 @@ where
         // summed over all workers, so divide by parallelism to compare it with
         // the wall clock.
         let phase_start = std::time::Instant::now();
-        let writer_before = crate::analyzer::store::writer::attribution::snapshot();
+        let writer_before =
+            brokk_bifrost_resolution_api::backend::store_backend().writer_attribution_snapshot();
         let send_block_nanos = AtomicUsize::new(0);
         let analyze_nanos = AtomicUsize::new(0);
         let recv_wait_nanos = std::cell::Cell::new(0u128);
@@ -10484,7 +13014,7 @@ where
                                 // check cannot protect this later source read
                                 // from an intervening edit.
                                 let source = match input.as_ref().and_then(|input| input.source.as_ref()) {
-                                    Some(source) => Some(ProjectSourceSnapshot::disk(source.to_string())),
+                                    Some(source) => Some(source.clone()),
                                     None => match project.read_source_snapshot(&file) {
                                     Ok(source) => Some(source),
                                     Err(error) => {
@@ -10495,7 +13025,7 @@ where
                                     }
                                     },
                                 };
-                                let analyzed = source
+                                let source = source
                                     .filter(|source| {
                                         let actual = source.oid();
                                         if actual != oid {
@@ -10504,8 +13034,9 @@ where
                                             ));
                                         }
                                         actual == oid
-                                    })
-                                    .and_then(|source| {
+                                    });
+                                let unavailable = source.is_none();
+                                let analyzed = source.and_then(|source| {
                                         let source_bytes = source.source().len();
                                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                             match &input {
@@ -10513,8 +13044,8 @@ where
                                                     let parse = if input.parse.preprocessor.is_some() {
                                                         Ok(input.parse.clone())
                                                     } else {
-                                                        adapter.prepare_path_parse(&store_context.store,
-                                                            &input.configuration, &file, source.source())
+                                                        adapter.prepare_path_parse(&*store_context.store,
+                                                            &input.configuration, &file, source.source(), source.oid())
                                                     };
                                                     match parse {
                                                         Ok(parse) => Self::analyze_source_with_parse(parser, adapter, &file,
@@ -10594,32 +13125,36 @@ where
                                                 generation,
                                                 "parse target generation must equal the captured language authority"
                                             );
-                                            match AnalyzerStore::prepare_parsed_blob_at_generations(
-                                                &file,
+                                            match store_context.store.prepare_indexed_blob_at_generations(
                                                 &syntax,&key,
                                                 store_context.generations.as_ref(),
                                                 adapter,
                                                 Arc::clone(&state),
                                                 &required_projections,
-                                                store_context.build_abort.cancellation(), &store_context.store.cache_budget) {
+                                                store_context.build_abort.cancellation()) {
                                                 Ok(PreparedParsedBlobPreparation::Prepared(
                                                     mut prepared,
                                                 )) => {
-                                                    if !condition_symbols.is_empty() {
-                                                        *prepared = prepared.with_condition_symbols(condition_symbols);
-                                                    }
-                                                    if let Some(scan) = undecided_scan {
-                                                        *prepared = prepared.with_undecided_scan(scan);
-                                                    }
-                                                    Self::inject_prepared_failure_for_test(
-                                                        &file,
-                                                        &mut prepared,
-                                                    );
-                                                    PreparedAnalysis::Ready {
-                                                        file,
-                                                        prepared: Box::new(prepared.preserve_source_publications(&source_publications)),
-                                                        required_existing_additional_storage_languages:
-                                                            required_projections,
+                                                    let publication = (|| -> crate::analyzer::store::Result<_> {
+                                                        if !condition_symbols.is_empty() {
+                                                            *prepared = prepared.with_condition_symbols(condition_symbols)?;
+                                                        }
+                                                        if let Some(scan) = undecided_scan {
+                                                            *prepared = prepared.with_undecided_scan(scan)?;
+                                                        }
+                                                        *prepared = Self::inject_prepared_failure_for_test(&file, *prepared)?;
+                                                        prepared.preserve_source_publications(&source_publications)
+                                                    })();
+                                                    match publication {
+                                                        Ok(prepared) => PreparedAnalysis::Ready {
+                                                            file, prepared: Box::new(prepared),
+                                                            required_existing_additional_storage_languages: required_projections,
+                                                        },
+                                                        Err(error) => PreparedAnalysis::PreparationFailed {
+                                                            file, state,
+                                                            required_existing_additional_storage_languages: required_projections,
+                                                            error: error.to_string(),
+                                                        },
                                                     }
                                                 }
                                                 Ok(PreparedParsedBlobPreparation::Cancelled) => {
@@ -10635,6 +13170,7 @@ where
                                             }
                                         }
                                     }
+                                    None if unavailable => PreparedAnalysis::Unavailable(file),
                                     None => PreparedAnalysis::Unparseable(file),
                                 };
                                 if let Some(progress) = producer_progress.as_ref() {
@@ -10642,7 +13178,8 @@ where
                                     let file = match &result {
                                         PreparedAnalysis::Ready { file, .. }
                                         | PreparedAnalysis::PreparationFailed { file, .. }
-                                        | PreparedAnalysis::Unparseable(file) => file.clone(),
+                                        | PreparedAnalysis::Unparseable(file)
+                                        | PreparedAnalysis::Unavailable(file) => file.clone(),
                                         PreparedAnalysis::AllStarted => {
                                             unreachable!("start marker is not a parse result")
                                         }
@@ -10710,13 +13247,51 @@ where
                 *pending_rows = 0;
                 *pending_bytes = 0;
                 let persist_start = std::time::Instant::now();
-                let (outcomes, batch_stats) = store_context
+                let recovery = prepared
+                    .iter()
+                    .map(|handle| {
+                        (
+                            handle.key().clone(),
+                            Arc::clone(handle.state()),
+                            handle.mutation_payload_bytes(),
+                            handle.fragment_count(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let persisted = store_context
                     .store
                     .persist_prepared_analysis_publications_with_cancellation(
                         prepared,
                         store_context.build_abort.cancellation(),
                         limits,
                     );
+                let (outcomes, batch_stats) = match persisted {
+                    Ok(result) => result,
+                    Err(error) => {
+                        stats.failed_blobs = stats.failed_blobs.saturating_add(recovery.len());
+                        *persist_completed = persist_completed.saturating_add(recovery.len());
+                        for (key, state, bytes, fragments) in recovery {
+                            stats.failed_fragments =
+                                stats.failed_fragments.saturating_add(fragments);
+                            in_flight
+                                .lock()
+                                .expect("prepared in-flight mutex poisoned")
+                                .remove(bytes);
+                            let (file, projections) = pending_files
+                                .remove(&key)
+                                .expect("prepared handle retains file envelope");
+                            on_outcome(
+                                file,
+                                Ok(Some((
+                                    state,
+                                    projections,
+                                    Some(PreparedPersistenceFailure::Publication(error.clone())),
+                                ))),
+                            );
+                        }
+                        return;
+                    }
+                };
                 // One clock feeds both reports: the phase split below and the
                 // profiling line's per-batch persistence total.
                 let persist_elapsed = persist_start.elapsed();
@@ -10758,11 +13333,11 @@ where
                     }
                     on_outcome(
                         file,
-                        Some((
+                        Ok(Some((
                             Arc::clone(outcome.prepared.state()),
                             required_existing_additional_storage_languages,
                             outcome.error.map(PreparedPersistenceFailure::Publication),
-                        )),
+                        ))),
                     );
                 }
             };
@@ -10942,16 +13517,24 @@ where
                         }
                         on_outcome(
                             file,
-                            Some((
+                            Ok(Some((
                                 state,
                                 required_existing_additional_storage_languages,
                                 Some(PreparedPersistenceFailure::Preparation(StoreError::new(
                                     error,
                                 ))),
-                            )),
+                            ))),
                         );
                     }
-                    Ok(PreparedAnalysis::Unparseable(file)) => {
+                    Ok(
+                        outcome @ (PreparedAnalysis::Unparseable(_)
+                        | PreparedAnalysis::Unavailable(_)),
+                    ) => {
+                        let (file, result) = match outcome {
+                            PreparedAnalysis::Unparseable(file) => (file, Ok(None)),
+                            PreparedAnalysis::Unavailable(file) => (file, Err(())),
+                            _ => unreachable!(),
+                        };
                         persist_completed = persist_completed.saturating_add(1);
                         if let Some(progress) = progress.as_ref() {
                             progress(BuildProgressEvent::new(
@@ -10962,7 +13545,7 @@ where
                                 None,
                             ));
                         }
-                        on_outcome(file, None);
+                        on_outcome(file, result);
                     }
                     Err(std::sync::mpsc::RecvError) => {
                         flush(
@@ -11031,8 +13614,9 @@ where
             // derived bound whenever one flush is in progress, whatever the
             // pool is doing.
             let elapsed_ms = phase_start.elapsed().as_secs_f64() * 1000.0;
-            let writer =
-                crate::analyzer::store::writer::attribution::snapshot().since(writer_before);
+            let writer = brokk_bifrost_resolution_api::backend::store_backend()
+                .writer_attribution_snapshot()
+                .since(writer_before);
             let workers = config.parallelism().max(1) as f64;
             profiling::note(format!(
                 "persist_attribution files={total} phase_ms={elapsed_ms:.1} worker_thread_ms={:.1} writer_busy_ms={:.1} writer_idle_ms={:.1} writer_jobs={} consumer_persist_ms={:.1} consumer_recv_wait_ms={:.1} producer_send_block_ms={:.1} analyze_ms_total={:.1} workers={workers}",
@@ -11050,7 +13634,10 @@ where
         stats
     }
 
-    fn inject_prepared_failure_for_test(file: &ProjectFile, prepared: &mut PreparedParsedBlob) {
+    fn inject_prepared_failure_for_test(
+        file: &ProjectFile,
+        prepared: PreparedParsedBlob,
+    ) -> crate::analyzer::store::Result<PreparedParsedBlob> {
         #[cfg(any(test, feature = "test-support"))]
         {
             let failure_path = PREPARED_FAILURE_PATH
@@ -11060,11 +13647,12 @@ where
                 .as_ref()
                 .is_some_and(|path| path == &file.abs_path())
             {
-                prepared.inject_invalid_range_for_test();
+                return brokk_bifrost_store::analyzer::store::inject_invalid_prepared_range_for_test(prepared);
             }
         }
         #[cfg(not(any(test, feature = "test-support")))]
-        let _ = (file, prepared);
+        let _ = file;
+        Ok(prepared)
     }
 
     /// Stands in for a language frontend that panics on one file, which is what
@@ -11172,12 +13760,12 @@ where
 
     fn resolve_package_admitted_live_oids(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         files: &[ProjectFile],
         store_context: &AnalyzerStoreContext,
         replace_live_paths: bool,
         parse_errors: &mut HashMap<ProjectFile, Vec<crate::analyzer::ParseError>>,
-    ) -> Result<HashMap<ProjectFile, Oid>, String> {
+    ) -> Result<LiveOidPlan, String> {
         if !adapter.has_workspace_package_identity_inputs() {
             return Self::resolve_live_oids(project, files, store_context, replace_live_paths);
         }
@@ -11202,7 +13790,7 @@ where
 
     fn syntax_only_parse_errors(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         file: &ProjectFile,
     ) -> Option<Vec<crate::analyzer::ParseError>> {
         let source = project
@@ -11240,167 +13828,201 @@ where
         files: &[ProjectFile],
         store_context: &AnalyzerStoreContext,
         replace_live_paths: bool,
-    ) -> Result<HashMap<ProjectFile, Oid>, String> {
+    ) -> Result<LiveOidPlan, String> {
         without_project_reads(|| {
             let _scope = profiling::scope("TreeSitterAnalyzer::resolve_live_oids");
-            type PlannedLiveOid = Option<(ProjectFile, Oid, LivePathEntry)>;
-
-            let workspace_snapshot = store_context.workspace_snapshot.as_deref();
-            let liveness = store_context.liveness.as_ref();
-            let revision_blobs = store_context.revision_blobs.as_deref();
-            let plan_one = |file: &ProjectFile| -> Result<PlannedLiveOid, String> {
-                let has_overlay = project.has_overlay(file);
-                let revision_oid = revision_blobs.and_then(|blobs| blobs.oid_for(file));
-                // An immutable revision image names every analyzer-visible file of
-                // the revision but writes only the analyzers' configuration inputs
-                // to disk; the rest are served from the repository's object
-                // database. Absence from the filesystem is therefore not absence
-                // from the revision, and dropping such a file here would make the
-                // analyzer's picture of the revision silently partial.
-                if revision_oid.is_none() && !file.exists() && !has_overlay {
-                    return Ok(None);
-                }
-                if let Some(snapshot) = workspace_snapshot
-                    && let Some(entry) = snapshot.live_entry(project, file)
+            let mut plan = LiveOidPlan::default();
+            let mut entries = Vec::new();
+            // Resolve independently authorized byte sources (immutable
+            // revisions) before inspecting disk or any shared startup
+            // disk-batch error.
+            let mut disk = Vec::new();
+            for file in files {
+                if let Some(oid) = store_context
+                    .revision_blobs
+                    .as_deref()
+                    .and_then(|blobs| blobs.oid_for(file))
+                    .or_else(|| project.revision_blob_oid(file))
                 {
-                    return Ok(Some((file.clone(), entry.oid(), entry)));
-                }
-                let (oid, entry) = if has_overlay {
-                    let source = project.read_source(file).map_err(|err| err.to_string())?;
-                    let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes())
-                        .map_err(|err| err.to_string())?;
-                    (oid, LivePathEntry::overlay(file.clone(), oid))
-                } else if let Some(oid) = revision_oid {
-                    // The tree walk that exported this immutable image already
-                    // named this file's blob, so there is nothing to hash: the
-                    // export directory is written once and never edited, and the
-                    // identity is the revision's by definition rather than an
-                    // observation of the bytes that happen to be on disk.
-                    (oid, LivePathEntry::filesystem_hashed(file.clone(), oid))
-                } else if let Some(liveness) = liveness {
-                    // Point resolution hashes the bytes currently on disk, so an
-                    // incremental update observes the edit that triggered it.
-                    let Some(oid) = liveness.oid_for_path(file)? else {
-                        return Ok(None);
-                    };
-                    (oid, LivePathEntry::filesystem(file.clone(), oid))
+                    entries.push(LivePathEntry::immutable_revision(file.clone(), oid));
+                    plan.oids.insert(file.clone(), oid);
                 } else {
-                    // No Git identity source, so the bytes on disk are hashed here.
-                    // Nothing else will notice a later disk edit on this
-                    // analyzer's behalf, so the identity is not checked for
-                    // liveness against the file's stat: the analyzer must keep
-                    // answering from the generation it indexed until it is
-                    // explicitly refreshed. The stat is still captured with the
-                    // hash, so content-derived work can be reused only while the
-                    // file provably still holds these bytes.
-                    let bytes =
-                        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
-                            .map_err(|err| err.to_string())?;
-                    let oid = Oid::hash_object(ObjectType::Blob, &bytes)
-                        .map_err(|err| err.to_string())?;
-                    (oid, LivePathEntry::filesystem_hashed(file.clone(), oid))
-                };
-                Ok(Some((file.clone(), oid, entry)))
-            };
-            // The hashing burst runs on the process-shared dedicated build pool.
-            // A fresh `rayon::ThreadPool` per call spawned and joined one set of OS
-            // threads per reconcile, which an incremental update pays repeatedly
-            // (#2115); the shared pool is also off the global pool, so the burst
-            // does not park interactive requests behind it.
-            let carried_context =
-                brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
-            let plan_parallel = |subset: &[ProjectFile]| -> Vec<Result<PlannedLiveOid, String>> {
-                if subset.len() <= 1 {
-                    return subset
-                        .iter()
-                        .map(|file| {
-                            carried_context.run(|| without_project_reads(|| plan_one(file)))
-                        })
-                        .collect();
-                }
-                install_on_dedicated_build_pool(|| {
-                    subset
-                        .par_iter()
-                        .map(|file| {
-                            carried_context.run(|| without_project_reads(|| plan_one(file)))
-                        })
-                        .collect()
-                })
-            };
-
-            let planned = if replace_live_paths && let Some(liveness) = liveness {
-                // Startup and full-sweep reconciles project every disk file with
-                // one shared Git identity scan instead of hashing each clean file.
-                // Incremental updates stay on point resolution above: they carry
-                // few files and must observe the edit that triggered them without
-                // depending on the startup scan.
-                let (overlay_files, disk_files): (Vec<ProjectFile>, Vec<ProjectFile>) = files
-                    .iter()
-                    .cloned()
-                    .partition(|file| project.has_overlay(file));
-                let mut planned = Vec::with_capacity(files.len());
-                let mut unresolved_overlays = Vec::new();
-                for file in overlay_files {
-                    if let Some(snapshot) = workspace_snapshot
-                        && let Some(entry) = snapshot.live_entry(project, &file)
-                    {
-                        let oid = entry.oid();
-                        planned.push(Ok(Some((file, oid, entry))));
-                    } else {
-                        unresolved_overlays.push(file);
+                    match owning_live_file(project, file) {
+                        Ok(owner) => disk.push((file.clone(), owner)),
+                        Err(_) => plan.record_unavailable(
+                            file.clone(),
+                            LiveOidOutcome::Refused(
+                                brokk_bifrost_core::contained_read::ContainedReadRefusal {
+                                    rel_path: file.rel_path().to_path_buf(),
+                                    cause: brokk_bifrost_core::contained_read::ContainedReadRefusalCause::Containment,
+                                },
+                            ),
+                        ),
                     }
                 }
-                planned.extend(plan_parallel(&unresolved_overlays));
-
-                let mut unresolved_disk = Vec::new();
-                for file in disk_files {
-                    if let Some(snapshot) = workspace_snapshot
-                        && let Some(entry) = snapshot.live_entry(project, &file)
-                    {
-                        let oid = entry.oid();
-                        planned.push(Ok(Some((file, oid, entry))));
-                    } else {
-                        unresolved_disk.push(file);
-                    }
-                }
-                if !unresolved_disk.is_empty() {
-                    planned.extend(liveness.oids_for_files(&unresolved_disk)?.into_iter().map(
-                        |(file, oid)| {
-                            let entry = LivePathEntry::filesystem(file.clone(), oid);
-                            Ok(Some((file, oid, entry)))
-                        },
+            }
+            if !disk.is_empty() {
+                if let Some(error) = store_context
+                    .workspace_snapshot
+                    .as_deref()
+                    .and_then(|snapshot| snapshot.batch_error.as_ref())
+                {
+                    profiling::note(format!(
+                        "shared startup disk batch failed; resolving per-language disk inputs: {error}"
                     ));
                 }
-                planned
-            } else {
-                plan_parallel(files)
-            };
-
-            let mut out = map_with_capacity(files.len());
-            let mut live_entries = Vec::with_capacity(files.len());
-            for result in planned {
-                let Some((file, oid, entry)) = result? else {
-                    continue;
-                };
-                live_entries.push(entry);
-                out.insert(file, oid);
-            }
-            if let Some(liveness) = store_context.liveness.as_ref() {
-                liveness.refresh_overlay(live_entries.iter().cloned())?;
+                let mut outcomes = HashMap::default();
+                let mut fresh = Vec::new();
+                for (file, owner) in &disk {
+                    if let Some(outcome) = store_context
+                        .workspace_snapshot
+                        .as_deref()
+                        .and_then(|snapshot| snapshot.disk_outcome(file))
+                    {
+                        outcomes.insert(owner.clone(), outcome);
+                    } else {
+                        fresh.push(owner.clone());
+                    }
+                }
+                let mut needs_per_file = !fresh.is_empty();
+                if replace_live_paths
+                    && !fresh.is_empty()
+                    && let Some(liveness) = store_context.liveness.as_ref()
+                {
+                    match liveness.oids_and_stats_for_files(&fresh) {
+                        Ok(batch) => {
+                            outcomes.extend(batch);
+                            needs_per_file = false;
+                        }
+                        Err(error) => {
+                            if entries.is_empty() && fresh.len() <= 1 {
+                                return Err(error);
+                            }
+                            profiling::note(format!(
+                                "disk OID batch failed; isolating per-file disk errors to preserve authorized inputs: {error}"
+                            ));
+                        }
+                    }
+                }
+                let mut disk_errors: HashMap<ProjectFile, String> = HashMap::default();
+                let mut first_disk_error: Option<String> = None;
+                if needs_per_file {
+                    let carried =
+                        brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
+                    let resolve_one = |owner: &ProjectFile| {
+                        carried.run(|| {
+                            without_project_reads(|| {
+                                let outcome = if let Some(liveness) =
+                                    store_context.liveness.as_ref()
+                                {
+                                    liveness.oid_for_path(owner)
+                                } else {
+                                    brokk_bifrost_core::contained_read::ContainedRoot::open(
+                                        owner.root(),
+                                    )
+                                    .and_then(|root| {
+                                        brokk_bifrost_core::gitblob::contained_working_tree_file_outcome(
+                                            &root,
+                                            owner.rel_path(),
+                                        )
+                                    })
+                                }
+                                .map_err(|error| {
+                                    (owner.clone(), format!("{}: {error}", owner.abs_path().display()))
+                                })?;
+                                Ok((owner.clone(), outcome))
+                            })
+                        })
+                    };
+                    let resolved: Vec<
+                        Result<(ProjectFile, LiveOidOutcome), (ProjectFile, String)>,
+                    > = if fresh.len() <= 1 {
+                        fresh.iter().map(resolve_one).collect()
+                    } else {
+                        crate::analyzer::pool_memo::install_on_dedicated_build_pool(|| {
+                            fresh.par_iter().map(resolve_one).collect()
+                        })
+                    };
+                    for result in resolved {
+                        match result {
+                            Ok((owner, outcome)) => {
+                                outcomes.insert(owner, outcome);
+                            }
+                            Err((owner, error)) => {
+                                if first_disk_error.is_none() {
+                                    first_disk_error = Some(error.clone());
+                                }
+                                disk_errors.insert(owner, error);
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = first_disk_error
+                    && entries.is_empty()
+                    && outcomes.is_empty()
+                {
+                    return Err(error);
+                }
+                for (file, owner) in disk {
+                    if let Some(error) = disk_errors.get(&owner) {
+                        plan.incomplete.insert(file.clone());
+                        plan.retired.insert(file.clone());
+                        plan.reasons
+                            .insert(file, format!("live OID unavailable: {error}"));
+                        continue;
+                    }
+                    match outcomes
+                        .get(&owner)
+                        .cloned()
+                        .expect("every owning disk path has a typed resolution outcome")
+                    {
+                        LiveOidOutcome::Resolved(resolved) => {
+                            let entry = if store_context.liveness.is_some() {
+                                LivePathEntry::filesystem_with_stat(
+                                    file.clone(),
+                                    resolved.oid,
+                                    resolved.stat,
+                                )
+                            } else {
+                                LivePathEntry::filesystem_hashed_with_stat(
+                                    file.clone(),
+                                    resolved.oid,
+                                    resolved.stat,
+                                )
+                            };
+                            entries.push(entry.with_owning_file(&owner));
+                            plan.oids.insert(file, resolved.oid);
+                        }
+                        outcome => plan.record_unavailable(file, outcome),
+                    }
+                }
             }
             if replace_live_paths {
-                store_context.live_paths.replace_all(live_entries);
+                store_context.live_paths.replace_all(entries);
             } else {
-                store_context.live_paths.refresh(live_entries);
+                // A retired path that used to carry a non-disk identity must
+                // withdraw with its refused disk replacement.
+                let before = store_context.live_paths.snapshot();
+                let closed_overlays = plan
+                    .retired
+                    .iter()
+                    .filter(|file| before.is_overlay_path(file))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                store_context.live_paths.refresh_and_retire(
+                    entries,
+                    plan.retired.iter().cloned(),
+                    closed_overlays,
+                );
             }
-            Ok(out)
+            Ok(plan)
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn reconcile_configured_sources(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         config: &AnalyzerConfig,
         progress: Option<BuildProgress>,
         store_context: &AnalyzerStoreContext,
@@ -11425,9 +14047,10 @@ where
             HashMap::default(),
             Vec::new(),
         );
+        state.apply_live_oid_plan(&file_oids);
         state
             .workspace_inventory
-            .require_listed(file_oids.len() == files.len());
+            .require_listed(file_oids.len() + file_oids.incomplete.len() == files.len());
         let (mut state, decisions) = Self::reconcile_configured_paths(
             project,
             adapter,
@@ -11451,6 +14074,8 @@ where
             store_context,
             &decisions,
             store_context.workspace_listing_complete,
+            &state.live_oid_refusals,
+            &state.live_oid_listing_witnesses,
             &mut state.fresh_parse_errors,
         )?;
         state
@@ -11467,7 +14092,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn reconcile_configured_paths(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         config: &AnalyzerConfig,
         progress: Option<BuildProgress>,
         store_context: &AnalyzerStoreContext,
@@ -11506,7 +14131,7 @@ where
                 && live.validated_oid_for_path(file) == Some(oid)
                 && let Some(snapshot) = snapshots.get(storage)
             {
-                match adapter.selected_path_variant(&store_context.store, snapshot, file)? {
+                match adapter.selected_path_variant(&*store_context.store, snapshot, file)? {
                     Some(variant) => {
                         let key = BlobKey {
                             oid,
@@ -11514,7 +14139,7 @@ where
                             variant,
                         };
                         adapter.carry_path_parse(
-                            &store_context.store,
+                            &*store_context.store,
                             &configuration,
                             snapshot,
                             file,
@@ -11546,13 +14171,14 @@ where
                         )));
                     }
                     let parse = adapter.prepare_path_parse(
-                        &store_context.store,
+                        &*store_context.store,
                         &configuration,
                         file,
                         source.source(),
+                        source.oid(),
                     )?;
                     batch_bytes = batch_bytes.saturating_add(source.source().len());
-                    (parse, Some(source.into_source()))
+                    (parse, Some(source))
                 }
             };
             let brokk_bifrost_core::gitblob::ParseVariant::Digest(decision_digest) = parse.variant
@@ -11609,7 +14235,7 @@ where
 
     fn reconcile_prepared_batch(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         config: &AnalyzerConfig,
         progress: Option<BuildProgress>,
         store_context: &AnalyzerStoreContext,
@@ -11635,7 +14261,7 @@ where
 
     fn build_state(
         build_project: Arc<dyn Project>,
-        adapter: &A,
+        adapter: &dyn DynLanguageAdapter,
         config: &AnalyzerConfig,
         progress: Option<BuildProgress>,
         store_context: &AnalyzerStoreContext,
@@ -11647,12 +14273,17 @@ where
             progress,
             store_context,
         );
-        state.signature_inputs = Self::capture_signature_inputs(
+        match Self::capture_signature_inputs(
             build_project.as_ref(),
             adapter,
-            &store_context.store,
+            &*store_context.store,
             store_context.workspace_snapshot.as_deref(),
-        );
+        ) {
+            Ok(inputs) => state.signature_inputs = inputs,
+            Err(error) => state.record_workspace_package_inventory_error(StoreError::new(format!(
+                "cannot capture workspace signature inputs: {error}"
+            ))),
+        }
         state
     }
 
@@ -11661,43 +14292,41 @@ where
     /// overlay.
     fn capture_signature_inputs(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         store: &AnalyzerStore,
         workspace_snapshot: Option<&WorkspaceBuildSnapshot>,
-    ) -> Arc<BTreeMap<Box<str>, Oid>> {
+    ) -> std::io::Result<Arc<BTreeMap<Box<str>, Oid>>> {
         let Some(producer) = adapter.workspace_signature_producer() else {
-            return Arc::default();
+            return Ok(Arc::default());
         };
+        // Without a listing no signature file is known. That is a failure,
+        // not an empty inventory a later comparison would find unchanged.
         let files = match workspace_snapshot {
             Some(snapshot) => Cow::Borrowed(snapshot.files()),
-            None => match project.all_files_shared() {
-                Ok(files) => Cow::Owned((*files).clone()),
-                // Without a listing no signature file is known; the
-                // analyzer's own inventory error reports the listing.
-                Err(_) => return Arc::default(),
-            },
+            None => Cow::Owned((*project.all_files_shared()?).clone()),
         };
         let mut inputs = BTreeMap::new();
         for file in files
             .iter()
             .filter(|file| producer.is_signature_input_path(file.rel_path()))
         {
-            if let Some(oid) = Self::publish_signature_input(producer, store, file) {
+            if let Some(oid) = Self::publish_signature_input(project, producer, store, file) {
                 inputs.insert(crate::path_utils::rel_path_string(file).into(), oid);
             }
         }
-        Arc::new(inputs)
+        Ok(Arc::new(inputs))
     }
 
     /// The blob of the signature file `file` after publishing its facts,
     /// `None` when the file is absent, or the zero OID when its facts are
     /// not known: unreadable, incomplete or not published.
     fn publish_signature_input(
+        project: &dyn Project,
         producer: &dyn WorkspaceSignatureProducer,
         store: &AnalyzerStore,
         file: &ProjectFile,
     ) -> Option<Oid> {
-        let source = match brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()) {
+        let source = match read_generation_input(project, file) {
             Ok(source) => source,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(_) => return Some(Oid::zero()),
@@ -11732,7 +14361,12 @@ where
         let mut inputs = self.state.signature_inputs.as_ref().clone();
         for file in changes {
             let path: Box<str> = crate::path_utils::rel_path_string(file).into();
-            match Self::publish_signature_input(producer, &self.store_context.store, file) {
+            match Self::publish_signature_input(
+                self.project(),
+                producer,
+                &*self.store_context.store,
+                file,
+            ) {
                 Some(oid) => inputs.insert(path, oid),
                 None => inputs.remove(&path),
             };
@@ -11786,7 +14420,7 @@ where
             || self.selected_configuration_contains_input(file)
     }
 
-    fn signature_input(adapter: &A, file: &ProjectFile) -> bool {
+    fn signature_input(adapter: &dyn LanguageAdapter, file: &ProjectFile) -> bool {
         adapter
             .workspace_signature_producer()
             .is_some_and(|producer| producer.is_signature_input_path(file.rel_path()))
@@ -11801,7 +14435,7 @@ where
 
     fn build_source_state(
         build_project: Arc<dyn Project>,
-        adapter: &A,
+        adapter: &dyn DynLanguageAdapter,
         config: &AnalyzerConfig,
         progress: Option<BuildProgress>,
         store_context: &AnalyzerStoreContext,
@@ -11852,6 +14486,11 @@ where
                 Err(_) => (Vec::new(), false),
             }
         };
+        adapter.initialize_identity_generation(
+            project,
+            &analyzable_files,
+            store_context.store.retention_budget(),
+        );
         #[cfg(any(test, feature = "test-support"))]
         run_after_build_enumeration_hook(project.root(), adapter.language());
         if let Some(progress) = progress.as_ref() {
@@ -11863,9 +14502,15 @@ where
                 None,
             ));
         }
-        let configuration =
+        let (configuration, missing_go_input) =
             match Self::workspace_configuration_inputs(project, adapter, workspace_snapshot) {
-                Ok(inputs) => inputs,
+                Ok(inputs) => (inputs, false),
+                Err(error)
+                    if adapter.language() == Language::Go
+                        && error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    (Vec::new(), true)
+                }
                 Err(error) => {
                     let mut state = AnalyzerRuntimeState::new(
                         HashMap::default(),
@@ -11873,9 +14518,10 @@ where
                         HashMap::default(),
                         Vec::new(),
                     );
-                    state.record_workspace_package_inventory_error(StoreError::new(format!(
-                        "cannot capture workspace configuration inputs: {error}"
-                    )));
+                    state.record_workspace_package_inventory_error(
+                        StoreError::from(error)
+                            .context("cannot capture workspace configuration inputs"),
+                    );
                     return state;
                 }
             };
@@ -11884,7 +14530,7 @@ where
         let configuration = Arc::new(configuration);
         let captured_adapter = (adapter.language() == Language::Rust)
             .then(|| {
-                adapter.for_project(Arc::new(
+                adapter.dyn_for_project(Arc::new(
                     crate::analyzer::workspace::SelectedConfigurationProject::captured(
                         Arc::clone(&build_project),
                         adapter.language(),
@@ -11894,9 +14540,9 @@ where
                 ))
             })
             .flatten();
-        let adapter = captured_adapter.as_ref().unwrap_or(adapter);
+        let adapter: &dyn DynLanguageAdapter = captured_adapter.as_deref().unwrap_or(adapter);
         match adapter.derive_parse_configuration(
-            &store_context.store,
+            &*store_context.store,
             &store_context.workspace_id,
             store_context.generations[&adapter.storage_language_keys()[0].0],
             &configuration,
@@ -11930,12 +14576,27 @@ where
                     .require_listed(enumeration_complete);
                 state.selected_configuration =
                     Some(SelectedConfiguration::from_inputs(&configuration));
-                state.workspace_package_identity_input_digests =
-                    Self::workspace_package_identity_input_digests(
-                        project,
-                        adapter,
-                        workspace_snapshot,
-                    );
+                match Self::workspace_package_identity_input_digests(
+                    project,
+                    adapter,
+                    workspace_snapshot,
+                ) {
+                    Ok(digests) => {
+                        let answers = Self::package_identity_walk_answers(
+                            adapter.language(),
+                            &analyzable_files,
+                            &digests,
+                        );
+                        state.set_package_identity_walk_answers(
+                            answers,
+                            store_context.store.retention_budget(),
+                        );
+                        state.workspace_package_identity_input_digests = digests;
+                    }
+                    Err(error) => state.record_workspace_package_inventory_error(StoreError::new(
+                        format!("cannot capture package identity inputs: {error}"),
+                    )),
+                }
                 return state;
             }
             Ok(None) => {}
@@ -11972,11 +14633,11 @@ where
         state
             .workspace_inventory
             .require_listed(enumeration_complete);
-        if Self::captures_workspace_configuration(adapter.language()) {
+        if !missing_go_input && Self::captures_workspace_configuration(adapter.language()) {
             state.selected_configuration = Some(SelectedConfiguration::from_inputs(&configuration));
         }
-        state.workspace_package_identity_input_digests = if adapter.language() == Language::Rust {
-            configuration
+        if adapter.language() == Language::Rust {
+            state.workspace_package_identity_input_digests = configuration
                 .iter()
                 .map(|input| {
                     let file = ProjectFile::new(
@@ -11987,10 +14648,25 @@ where
                         PackageIdentityInputDigest::new(adapter, &file, input.source_bytes());
                     (file, digest)
                 })
-                .collect()
+                .collect();
         } else {
-            Self::workspace_package_identity_input_digests(project, adapter, workspace_snapshot)
-        };
+            match Self::workspace_package_identity_input_digests(
+                project,
+                adapter,
+                workspace_snapshot,
+            ) {
+                Ok(digests) => state.workspace_package_identity_input_digests = digests,
+                Err(error) => state.record_workspace_package_inventory_error(StoreError::new(
+                    format!("cannot capture package identity inputs: {error}"),
+                )),
+            }
+        }
+        let answers = Self::package_identity_walk_answers(
+            adapter.language(),
+            &analyzable_files,
+            &state.workspace_package_identity_input_digests,
+        );
+        state.set_package_identity_walk_answers(answers, store_context.store.retention_budget());
         // Another language already panicked: every phase below is work whose
         // only effect is to postpone that panic reaching the caller (#2359).
         // Scheduling made no publications. Its error and pending inputs
@@ -12015,7 +14691,8 @@ where
         );
         debug_assert!(
             claim_delta.dropped.is_empty(),
-            "a full build cannot drop a retained claim"
+            "a full build cannot drop a retained claim: {:?}",
+            claim_delta.dropped
         );
         indexed_files.extend(claim_delta.added);
         if state.defer_workspace_sync() {
@@ -12034,6 +14711,8 @@ where
                 store_context,
                 &HashMap::default(),
                 enumeration_complete,
+                &state.live_oid_refusals,
+                &state.live_oid_listing_witnesses,
                 &mut state.fresh_parse_errors,
             ) {
                 Ok(publication) => publication,
@@ -12062,43 +14741,125 @@ where
                 None,
             ));
         }
-        store_context
-            .gc
-            .schedule(project.root(), Arc::clone(&store_context.store));
+        if missing_go_input {
+            // The source-only acquisition cannot certify Go package identity,
+            // even if the manifest reappears during revision capture.
+            state.mark_workspace_package_inventory_incomplete();
+        }
+        store_context.schedule_gc(project);
         state
     }
 
     /// Snapshot the non-source inputs that qualified this generation's
     /// declarations. Package hydration is defined against the filesystem
     /// generation, not a later request overlay, so these bytes deliberately
-    /// bypass `Project::read_source`.
+    /// bypass `Project::read_source` and use the project's physical reader.
+    /// A listing that cannot be acquired is an error: an empty map would be
+    /// absent on both sides of a later comparison and certify nothing moved.
     fn workspace_package_identity_input_digests(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         workspace_snapshot: Option<&WorkspaceBuildSnapshot>,
-    ) -> HashMap<ProjectFile, PackageIdentityInputDigest> {
+    ) -> std::io::Result<HashMap<ProjectFile, PackageIdentityInputDigest>> {
         let files = match workspace_snapshot {
             Some(snapshot) => Cow::Borrowed(snapshot.files()),
-            None => match project.all_files_shared() {
-                Ok(files) => Cow::Owned((*files).clone()),
-                Err(_) => return HashMap::default(),
-            },
+            None => Cow::Owned((*project.all_files_shared()?).clone()),
         };
         // An input that cannot be read is recorded as unreadable rather than
         // dropped: a dropped input would be absent on both sides of a later
         // comparison and could not show that it moved.
-        files
+        let mut identity_files = files
             .iter()
             .filter(|file| adapter.workspace_package_identity_input(file))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if adapter.language() == Language::Go {
+            identity_files.extend(without_project_reads(|| {
+                brokk_bifrost_go::packages::go_identity_metadata_files(project, &files)
+            }));
+        }
+        Ok(identity_files
+            .iter()
             .map(|file| {
-                let digest =
-                    match brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()) {
-                        Ok(source) => PackageIdentityInputDigest::new(adapter, file, &source),
-                        Err(_) => PackageIdentityInputDigest::unreadable(),
-                    };
+                let digest = match read_generation_input(project, file) {
+                    Ok(source) => PackageIdentityInputDigest::new(adapter, file, &source),
+                    Err(_) => PackageIdentityInputDigest::unreadable(),
+                };
                 (file.clone(), digest)
             })
-            .collect()
+            .collect())
+    }
+
+    /// The generation's answers for every manifest path its identity walk
+    /// probes. Present paths carry the digest of the bytes the generation
+    /// read; every probed path the generation did not read is absent. A path
+    /// whose listed bytes were unreadable is omitted so a receipt for it fails
+    /// closed instead of claiming absence.
+    fn package_identity_walk_answers(
+        language: Language,
+        files: &[ProjectFile],
+        digests: &HashMap<ProjectFile, PackageIdentityInputDigest>,
+    ) -> HashMap<ProjectFile, IdentityWalkAnswer> {
+        let mut answers = HashMap::default();
+        // Go's adapter records the actual placement observations directly.
+        if language == Language::Go {
+            return answers;
+        }
+        let Some(root) = files.first().map(ProjectFile::root) else {
+            return answers;
+        };
+        let mut record = |path: std::path::PathBuf| {
+            let file = ProjectFile::new(root.to_path_buf(), path);
+            match digests.get(&file) {
+                Some(digest) if digest.content != [0; 32] => {
+                    answers.insert(
+                        file,
+                        IdentityWalkAnswer::Present {
+                            content_digest: digest.content,
+                        },
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    answers.insert(file, IdentityWalkAnswer::Absent);
+                }
+            }
+        };
+        for file in files {
+            let mut cursor = file
+                .rel_path()
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(""));
+            loop {
+                match language {
+                    Language::Go => {
+                        record(cursor.join("go.mod"));
+                        if cursor.as_os_str().is_empty() {
+                            break;
+                        }
+                        let Some(parent) = cursor.parent() else {
+                            break;
+                        };
+                        if parent.file_name() == Some(std::ffi::OsStr::new("vendor")) {
+                            record(parent.join("modules.txt"));
+                        }
+                        cursor = parent;
+                    }
+                    Language::Rust => {
+                        record(cursor.join("Cargo.toml"));
+                        if cursor.as_os_str().is_empty() {
+                            break;
+                        }
+                        let Some(parent) = cursor.parent() else {
+                            break;
+                        };
+                        cursor = parent;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        answers
     }
 
     /// Languages whose builds retain their configuration inputs' exact bytes.
@@ -12121,7 +14882,7 @@ where
         )
     }
 
-    fn workspace_configuration_input(adapter: &A, file: &ProjectFile) -> bool {
+    fn workspace_configuration_input(adapter: &dyn LanguageAdapter, file: &ProjectFile) -> bool {
         (adapter.language() == Language::Rust && adapter.workspace_package_identity_input(file))
             || WorkspaceConfigurationInput::is_native_input(adapter.language(), file.rel_path())
     }
@@ -12132,7 +14893,7 @@ where
     #[doc(hidden)]
     pub fn workspace_configuration_inputs(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         workspace_snapshot: Option<&WorkspaceBuildSnapshot>,
     ) -> std::io::Result<Vec<WorkspaceConfigurationInput>> {
         if !Self::captures_workspace_configuration(adapter.language()) {
@@ -12147,7 +14908,7 @@ where
 
     fn workspace_configuration_inputs_for_files(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         files: &BTreeSet<ProjectFile>,
     ) -> std::io::Result<Vec<WorkspaceConfigurationInput>> {
         if !Self::captures_workspace_configuration(adapter.language()) {
@@ -12171,16 +14932,24 @@ where
         let capture = |file: &ProjectFile| {
             // Python roots and marker evidence are selected from the
             // project snapshot, including unsaved configuration. Retain
-            // those exact inputs with the existing workspace relation.
+            // those exact inputs with the existing workspace relation. The
+            // owner is the one every other metadata read uses: a source
+            // scope refuses reads outside its membership, so its configuration
+            // is read through the separately approved build provider, and
+            // through the view itself only where it holds an unsaved buffer.
             if adapter.language() == Language::Python {
-                return project.read_source(file).map(|source| {
+                let owner = crate::analyzer::store::workspace_inputs::metadata_project(
+                    project,
+                    file.rel_path(),
+                );
+                return owner.read_source(file).map(|source| {
                     Some(WorkspaceConfigurationInput::new(
                         crate::path_utils::rel_path_string(file),
                         source.into_bytes().into_boxed_slice(),
                     ))
                 });
             }
-            match brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()) {
+            match read_generation_input(project, file) {
                 Ok(bytes) => Ok(Some(WorkspaceConfigurationInput::new(
                     crate::path_utils::rel_path_string(file),
                     bytes.into_boxed_slice(),
@@ -12197,14 +14966,14 @@ where
                         crate::path_utils::rel_path_string(file),
                     )))
                 }
+                // Only a proven `NotFound` is absence. A contained-read
+                // refusal or a nonregular file keeps its type so a consumer
+                // can leave its proof incomplete rather than read it as absent.
                 Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound
-                        && project.has_overlay(file) =>
+                    if brokk_bifrost_core::contained_read::refusal(&error).is_some()
+                        || brokk_bifrost_core::contained_read::NonRegularFile::is(&error) =>
                 {
-                    // An unsaved configuration file has no filesystem
-                    // identity to publish. The request's transient
-                    // selection handles its overlay separately.
-                    Ok(None)
+                    Err(error)
                 }
                 Err(error) => Err(std::io::Error::new(
                     error.kind(),
@@ -12320,8 +15089,8 @@ where
             .and_then(|membership| membership.listing().ok());
         let files = if let Some(snapshot) = store_context.workspace_snapshot.as_deref() {
             snapshot.files().clone()
-        } else if let Some((files, _)) = captured {
-            (**files).clone()
+        } else if let Some(listing) = captured {
+            (**listing.files()).clone()
         } else {
             let Ok(files) = project.all_files_shared() else {
                 return BTreeSet::new();
@@ -12344,7 +15113,7 @@ where
     #[allow(clippy::type_complexity)]
     fn stored_import_facts(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         store_context: &AnalyzerStoreContext,
         state: &AnalyzerRuntimeState,
         files: &[ProjectFile],
@@ -12409,7 +15178,7 @@ where
     /// retires an edge whose target has left the workspace since the generation
     /// that recorded it.
     fn closed_claim_set(
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         edges: &HashMap<ProjectFile, BTreeSet<ProjectFile>>,
         claimable: &BTreeSet<ProjectFile>,
     ) -> BTreeSet<ProjectFile> {
@@ -12458,10 +15227,13 @@ where
     /// update with no root pays nothing, which is what makes a created file
     /// that answers no recorded demand free (#1865).
     ///
-    /// Returns the exact live-membership delta produced by claim inference.
-    /// A full build treats the additions as indexed files; an incremental
-    /// update refreshes relational workspace rows for both additions and
-    /// removals.
+    /// Returns the claim-membership delta produced by claim inference: files
+    /// adopted for the first time and retained claims that left the relation.
+    /// A path this derivation claimed and retired within the same pass was
+    /// never retained and is not a removal; its failed read already reports
+    /// the derivation incomplete (#16397). A full build treats the additions
+    /// as indexed files; an incremental update refreshes relational workspace
+    /// rows for both additions and removals.
     /// The claimable files whose path answers `demand`'s include keys. A key
     /// is a path suffix, so a file can answer one only when its file name
     /// ends some key; that one lookup screens the listing before the
@@ -12486,7 +15258,7 @@ where
 
     fn reconcile_claimed_files(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         config: &AnalyzerConfig,
         store_context: &AnalyzerStoreContext,
         roots: &[ProjectFile],
@@ -12505,7 +15277,8 @@ where
             "TreeSitterAnalyzer::{:?}::reconcile_claimed_files",
             adapter.language()
         ));
-        let claimable = Self::claimable_workspace_files(project, store_context);
+        let mut claimable = Self::claimable_workspace_files(project, store_context);
+        claimable.retain(|file| !state.live_oid_retired.contains(file));
         // The frontier below drops ignored files from what it adopts, so the
         // adopted set is this derivation's answer under these rules.
         match project.ignore_rules_digest() {
@@ -12571,6 +15344,13 @@ where
         }
         let roots = roots.as_ref();
         let mut edges = retained_edges;
+        edges.retain(|file, _| !state.live_oid_retired.contains(file));
+        for targets in edges.values_mut() {
+            targets.retain(|file| !state.live_oid_retired.contains(file));
+        }
+        for file in &state.live_oid_retired {
+            demand.clear_source(InformationTier::Imports, file);
+        }
         // The roots' imports are read even when nothing is eligible today.
         // They used to be skipped in that case, but the round below is also
         // where the unresolved demand for this generation is recorded (#1865),
@@ -12580,7 +15360,11 @@ where
         // ever adopt it. The skipped case is a workspace with no non-source
         // file at all -- no README, no license -- which is one bulk read on a
         // build that already read every one of those files' bytes.
-        let mut frontier: Vec<ProjectFile> = roots.to_vec();
+        let mut frontier: Vec<ProjectFile> = roots
+            .iter()
+            .filter(|file| !state.live_oid_retired.contains(*file))
+            .cloned()
+            .collect();
         let mut visited: HashSet<ProjectFile> = roots.iter().cloned().collect();
         let mut claimed_files = Vec::new();
         // Claimed files the ignore rules hide. The relation still reaches
@@ -12738,11 +15522,18 @@ where
             );
         }
         let mut closed = Self::closed_claim_set(adapter, &edges, &claimable);
-        closed.retain(|file| !ignored_claims.contains(file));
+        edges.retain(|file, _| !state.live_oid_retired.contains(file));
+        for targets in edges.values_mut() {
+            targets.retain(|file| !state.live_oid_retired.contains(file));
+        }
+        closed.retain(|file| {
+            !ignored_claims.contains(file) && !state.live_oid_retired.contains(file)
+        });
         // Files that were claimed by the previous generation's relation and are
         // not claimed by this one leave the analyzed set: drop their live paths
         // so the GC can collect their rows and no query serves them.
-        let dropped: Vec<ProjectFile> = store_context
+        edges.retain(|file, _| !state.live_oid_retired.contains(file));
+        let mut dropped: Vec<ProjectFile> = store_context
             .live_paths
             .snapshot()
             .all_paths()
@@ -12750,11 +15541,40 @@ where
             .filter(|file| !closed.contains(*file))
             .cloned()
             .collect();
+        // A retired path leaves the claim membership only when the relation
+        // carried it in. A fragment this derivation claimed and lost before it
+        // was ever live (it vanished between the listing and its read) was
+        // never retained: its failed read already reports the derivation
+        // incomplete, and counting it as a drop would make a build report a
+        // removal of something it never held (#16397). Extension-discovered
+        // paths are not claim membership either; the pass that owns them
+        // retires them.
+        dropped.extend(
+            state
+                .live_oid_retired
+                .iter()
+                .filter(|file| file.has_unclaimed_extension())
+                .filter(|file| previous_live_paths.oid_for_path(file).is_some())
+                .cloned(),
+        );
+        dropped.sort();
+        dropped.dedup();
+        for file in &dropped {
+            Self::remove_dirty_for_file(
+                state
+                    .dirty_file_states
+                    .get_mut()
+                    .expect("dirty file-state mutex poisoned"),
+                file,
+            );
+            state
+                .dirty_path_symbol_rows
+                .get_mut()
+                .expect("dirty path-symbol mutex poisoned")
+                .remove(file);
+        }
         if !dropped.is_empty() {
             store_context.live_paths.remove(dropped.iter().cloned());
-            if let Some(liveness) = store_context.liveness.as_ref() {
-                liveness.remove_overlay_paths(dropped.iter().cloned());
-            }
         }
         state.claim_edges = edges;
         state.demanded_claimable_paths = Arc::new(Self::demanded_claimable(&demand, &claimable));
@@ -12769,7 +15589,7 @@ where
 
     #[doc(hidden)]
     pub fn path_symbol_row(
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         file: &ProjectFile,
         blob_oid: Oid,
     ) -> Option<PathSymbolRow> {
@@ -12788,7 +15608,7 @@ where
 
     #[allow(clippy::type_complexity)]
     fn workspace_snapshot_relations(
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         entries: &[(ProjectFile, WorkspaceFileRow, Option<PathSymbolRow>)],
         facts: &[WorkspaceContentPackageFact],
         denied: &mut Vec<ProjectFile>,
@@ -12838,16 +15658,18 @@ where
             };
 
         'placements: for (project_file, file, _) in entries {
+            let path_module = adapter.path_synthetic_module_unit(project_file);
             let mut prefixes = HashMap::default();
             if let Some(blob_facts) = facts_by_blob.get(&file.blob_oid) {
                 // Resolve every anchor before staging any relation for this
                 // path, so a late refusal withdraws the full placement.
                 for fact in blob_facts {
                     if let Some(anchor) = fact.anchor {
-                        match adapter.resolve_package_anchor(
+                        match adapter.resolve_package_anchor_with_path_module(
                             anchor,
                             &fact.content_qualifier,
                             project_file,
+                            path_module.as_ref(),
                         ) {
                             Some(prefix) => {
                                 let previous = prefixes.insert(anchor, prefix.clone());
@@ -12901,7 +15723,7 @@ where
                     record_package(full_package, file)?;
                 }
             }
-            if let Some(unit) = adapter.path_synthetic_module_unit(project_file) {
+            if let Some(unit) = path_module {
                 let canonical = unit.package_fq();
                 for alias in adapter.workspace_package_aliases(project_file, &canonical) {
                     record_package(alias, file)?;
@@ -12942,7 +15764,7 @@ where
     /// construction. A file is never complete by default: package facts must
     /// cover it, its blob must be ready, and every anchor must resolve.
     fn workspace_definition_inventories(
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         entries: &[(ProjectFile, WorkspaceFileRow, Option<PathSymbolRow>)],
         package_facts_complete: bool,
         tails: &WorkspaceContentUnitTails,
@@ -13008,15 +15830,21 @@ where
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#14723: publication needs the same captured files, decisions, and path-only authority witnesses"
+    )]
     fn sync_path_symbol_units(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         files: &[ProjectFile],
         configuration: &[WorkspaceConfigurationInput],
         store_context: &AnalyzerStoreContext,
         decisions: &HashMap<ProjectFile, crate::analyzer::store::FileVersionDecision>,
         enumeration_complete: bool,
+        live_oid_refusals: &Mutex<BTreeMap<ProjectFile, String>>,
+        live_oid_listing_witnesses: &Mutex<BTreeSet<ProjectFile>>,
         parse_errors: &mut HashMap<ProjectFile, Vec<crate::analyzer::ParseError>>,
     ) -> Result<
         (
@@ -13054,7 +15882,7 @@ where
             );
         }
         if let Some(listing) = &store_context.workspace_snapshot {
-            for omission in listing.omissions.iter() {
+            for omission in listing.omissions().iter() {
                 if omission_hides_source(Language::Rust, omission) {
                     rust_listing_failures.insert(
                         brokk_bifrost_core::path_utils::workspace_relative_slash_path(
@@ -13072,10 +15900,34 @@ where
             store_context
                 .workspace_snapshot
                 .as_ref()
-                .map(|listing| listing.omissions.as_slice()),
+                .map(|listing| listing.omissions().as_slice()),
             adapter.language(),
         );
         for file in files {
+            // Only a captured positive can become unavailable during publication.
+            // An already absent optional input keeps its ordinary absence semantics.
+            if snapshot.oid_for_path(file).is_some()
+                && let Some(reason) = publication_disk_unavailable(project, store_context, file)
+            {
+                live_oid_listing_witnesses
+                    .lock()
+                    .expect("listing witness mutex poisoned")
+                    .remove(file);
+                live_oid_refusals
+                    .lock()
+                    .expect("live OID refusal mutex poisoned")
+                    .insert(file.clone(), reason);
+            }
+            if live_oid_refusals
+                .lock()
+                .expect("live OID refusal mutex poisoned")
+                .contains_key(file)
+            {
+                store_context
+                    .live_paths
+                    .refresh_and_retire_disk(std::iter::empty(), [file.clone()]);
+                continue;
+            }
             if !adapter.package_identity_available(file) {
                 inventory.require_listed(false);
                 if !parse_errors.contains_key(file)
@@ -13116,6 +15968,14 @@ where
             });
             live_files.push((file, blob_oid, storage_language));
         }
+        rust_listing_failures.extend(
+            live_oid_refusals
+                .lock()
+                .expect("live OID refusal mutex poisoned")
+                .iter()
+                .filter(|(file, _)| is_rust_listing_path(file.rel_path()))
+                .map(|(file, reason)| (crate::path_utils::rel_path_string(file), reason.clone())),
+        );
         let published = store_context
             .store
             .parsed_blob_keys_at_generations(&publication_keys, &store_context.generations)?;
@@ -13341,7 +16201,7 @@ where
                     &package_files,
                     &package_edges,
                     &anchors,
-                    configuration,
+                    &configuration.iter().map(|input| input as &dyn brokk_bifrost_resolution_api::store_rust_go_types::WorkspaceConfigurationInputView).collect::<Vec<_>>(),
                     &foreign_source_paths[&lang],
                     &refusals_by_language[&lang],
                     &inventories,
@@ -13353,7 +16213,7 @@ where
                             store_context
                                 .workspace_snapshot
                                 .as_ref()
-                                .map_or(&[][..], |listing| listing.omissions.as_slice()),
+                                .map_or(&[][..], |listing| listing.omissions().as_slice()),
                         )
                     }),
                 )?;
@@ -13380,7 +16240,7 @@ where
             }));
         }
         let refused_sources = Self::load_persisted_refused_sources(
-            &store_context.store,
+            &*store_context.store,
             adapter,
             &snapshots,
             &snapshot,
@@ -13622,7 +16482,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn refresh_path_symbol_units(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         files: &BTreeSet<ProjectFile>,
         store_context: &AnalyzerStoreContext,
         workspace_snapshots: &mut WorkspaceSnapshots,
@@ -13642,6 +16502,8 @@ where
         decisions: &HashMap<ProjectFile, FileVersionDecision>,
         parse_errors: &mut HashMap<ProjectFile, Vec<crate::analyzer::ParseError>>,
         last_certificate: Option<&crate::analyzer::store::RustListingInput>,
+        live_oid_refusals: &Mutex<BTreeMap<ProjectFile, String>>,
+        live_oid_listing_witnesses: &Mutex<BTreeSet<ProjectFile>>,
     ) -> Result<(), StoreError> {
         let storage_languages = adapter
             .storage_language_keys()
@@ -13682,7 +16544,39 @@ where
             // The same classification as the full workspace sync: a refused
             // source is recorded, never selected, and the omission of a source
             // whose admission did not finish leaves the inventory incomplete.
-            let validated_oid = if adapter.package_identity_available(file) {
+            if let Some(reason) = publication_disk_unavailable(project, store_context, file) {
+                // Already retired paths close their old rows without acquiring bytes.
+                if snapshot.oid_for_path(file).is_some() {
+                    live_oid_listing_witnesses
+                        .lock()
+                        .expect("listing witness mutex poisoned")
+                        .remove(file);
+                    live_oid_refusals
+                        .lock()
+                        .expect("live OID refusal mutex poisoned")
+                        .insert(file.clone(), reason);
+                }
+            }
+            let denied = live_oid_refusals
+                .lock()
+                .expect("live OID refusal mutex poisoned")
+                .contains_key(file);
+            if denied {
+                store_context
+                    .live_paths
+                    .refresh_and_retire_disk(std::iter::empty(), [file.clone()]);
+            }
+            let validated_oid = if denied {
+                None
+            } else if snapshot.oid_for_path(file).is_none()
+                && path_is_retirable(project, store_context, file)
+            {
+                store_context
+                    .live_paths
+                    .remove(std::iter::once(file.clone()));
+                parse_errors.remove(file);
+                None
+            } else if adapter.package_identity_available(file) {
                 snapshot.validated_oid_for_path(file)
             } else {
                 inventory.require_listed(false);
@@ -13696,10 +16590,23 @@ where
                     .remove(std::iter::once(file.clone()));
                 None
             };
-            // A live entry whose stat no longer matches is a source this
-            // update leaves without a version or a refusal row. An absent
-            // entry is a deleted file, which is not a source.
-            if validated_oid.is_none() && snapshot.oid_for_path(file).is_some() {
+            // A snapshot entry that fails validation (its stat changed, or it
+            // vanished after the disk check) is a source this update leaves
+            // without a version or a refusal row. An unlisted entry is a
+            // source only when the adapter could own it as one and it is not
+            // retirable as a deleted file. Ignore rules, configuration inputs
+            // and other context files the update refreshes (a note, an
+            // `include_str!` target) are never sources even though the
+            // source snapshot omits them.
+            let configuration_input = is_ignore_rule_file(file)
+                || crate::analyzer::is_language_configuration_input(adapter.language(), file);
+            if !denied
+                && validated_oid.is_none()
+                && (snapshot.oid_for_path(file).is_some()
+                    || (!configuration_input
+                        && adapter_may_own_source(adapter, file)
+                        && !path_is_retirable(project, store_context, file)))
+            {
                 inventory.require_validated(false);
             }
             let live_oid = validated_oid.filter(|&oid| {
@@ -13928,12 +16835,15 @@ where
     /// the listing is unavailable and the certificate stays unavailable.
     fn incremental_rust_listing_failures(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         store_context: &AnalyzerStoreContext,
         previous: Option<&brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId>,
         changed: &BTreeSet<ProjectFile>,
         listing: Option<&SharedWorkspaceFileListing>,
+        state: &AnalyzerRuntimeState,
     ) -> Result<Vec<(String, String)>, StoreError> {
+        let live_oid_refusals = &state.live_oid_refusals;
+        let live_oid_listing_witnesses = &state.live_oid_listing_witnesses;
         let omissions = current_listing_omissions(project, listing)?;
         let Some(omissions) = omissions else {
             return Ok(vec![(
@@ -13941,7 +16851,9 @@ where
                 RUST_LISTING_UNAVAILABLE_REASON.to_string(),
             )]);
         };
-        let version = crate::analyzer::store::rust_source_listing_derivation_identity();
+        let version = brokk_bifrost_resolution_api::backend::store_backend()
+            .identities()
+            .rust_source_listing_derivation_identity();
         let prior = previous
             .map(|snapshot| {
                 store_context
@@ -13966,7 +16878,11 @@ where
         } else {
             failures.clear();
             let cached = project.cached_listing_if_available()?;
-            let Some((files, _)) = cached.as_ref().or(listing) else {
+            let Some(files) = cached
+                .as_ref()
+                .or(listing)
+                .map(SharedWorkspaceFileListing::files)
+            else {
                 return Ok(vec![(
                     RUST_LISTING_UNAVAILABLE_PATH.to_string(),
                     RUST_LISTING_UNAVAILABLE_REASON.to_string(),
@@ -14002,9 +16918,21 @@ where
         let live = store_context.live_paths.snapshot();
         let mut keys = Vec::new();
         for file in candidates {
+            if live.oid_for_path(&file).is_some()
+                && let Some(reason) = publication_disk_unavailable(project, store_context, &file)
+            {
+                live_oid_listing_witnesses
+                    .lock()
+                    .expect("listing witness mutex poisoned")
+                    .remove(&file);
+                live_oid_refusals
+                    .lock()
+                    .expect("live OID refusal mutex poisoned")
+                    .insert(file.clone(), reason);
+            }
             if !is_rust_listing_path(file.rel_path())
                 || !relevant.contains(&file)
-                || (!file.exists() && !project.has_overlay(&file))
+                || !project_path_exists(project, &file)
             {
                 continue;
             }
@@ -14033,12 +16961,20 @@ where
                 failures.insert(path, "unpublished".to_string());
             }
         }
+        failures.extend(
+            live_oid_refusals
+                .lock()
+                .expect("live OID refusal mutex poisoned")
+                .iter()
+                .filter(|(file, _)| is_rust_listing_path(file.rel_path()))
+                .map(|(file, reason)| (crate::path_utils::rel_path_string(file), reason.clone())),
+        );
         Ok(failures.into_iter().collect())
     }
 
     fn reconcile_file_states(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         config: &AnalyzerConfig,
         store_context: &AnalyzerStoreContext,
         input: ReconcileFileStates,
@@ -14055,7 +16991,7 @@ where
 
     fn reconcile_file_states_batch(
         project: &dyn Project,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         config: &AnalyzerConfig,
         store_context: &AnalyzerStoreContext,
         input: ReconcileFileStates,
@@ -14090,6 +17026,7 @@ where
         let mut persistence_stats = PersistBatchStats::default();
         let mut publication_error = None;
         let mut workspace_inventory = WorkspaceInventoryCompleteness::COMPLETE;
+        let mut live_oid_plan = LiveOidPlan::default();
         let oid_plan = {
             let _scope = profiling::scope("reconcile.resolve_live_oids");
             Self::resolve_package_admitted_live_oids(
@@ -14103,7 +17040,12 @@ where
         };
         match oid_plan {
             Ok(file_oids) => {
-                workspace_inventory.require_listed(file_oids.len() == files.len());
+                live_oid_plan.reasons = file_oids.reasons.clone();
+                live_oid_plan.refused = file_oids.refused.clone();
+                live_oid_plan.incomplete = file_oids.incomplete.clone();
+                live_oid_plan.retired = file_oids.retired.clone();
+                workspace_inventory
+                    .require_listed(file_oids.len() + file_oids.incomplete.len() == files.len());
                 let mut candidate_order = Vec::new();
                 let mut candidates_by_blob_key = HashMap::default();
                 for file in &files {
@@ -14202,20 +17144,27 @@ where
                     })
                     .collect::<HashMap<_, _>>();
                 let _missing_scope = profiling::scope("reconcile.find_missing_blobs");
-                let semantic_ir_epoch = adapter.parse_time_semantic_lowerer().map(|lowerer| {
-                    crate::analyzer::store::semantic_ir::semantic_ir_producer_epoch(
-                        &lowerer.lowerer().identity(),
-                    )
-                });
-                let missing_result = store_context
-                    .store
-                    .missing_published_complete_analysis_blob_keys_at_generations_for_epoch(
-                        &analysis_requests,
-                        store_context.generations.as_ref(),
-                        adapter.language(),
-                        adapter.resolution_producer_epoch(),
-                        semantic_ir_epoch.as_deref(),
-                    );
+                let missing_result =
+                    if crate::analyzer::language_defers_resolution(adapter.language()) {
+                        store_context
+                            .store
+                            .missing_source_publication_blob_keys_at_generations(
+                                &analysis_requests,
+                                store_context.generations.as_ref(),
+                                adapter.language(),
+                            )
+                    } else {
+                        store_context
+                            .store
+                            .missing_published_complete_analysis_blob_keys_at_generations_for_epoch(
+                                &analysis_requests,
+                                store_context.generations.as_ref(),
+                                adapter.language(),
+                                brokk_bifrost_resolution_api::backend::resolution_producer_epoch(
+                                    adapter,
+                                ),
+                            )
+                    };
                 let missing = match missing_result {
                     Ok(missing) => missing,
                     Err(error) => {
@@ -14302,11 +17251,11 @@ where
                         };
                         let storage_key = adapter.storage_language_key_for_file(&file);
                         match outcome {
-                            Some((
+                            Ok(Some((
                                 state,
                                 required_existing_additional_storage_languages,
                                 error,
-                            )) => {
+                            ))) => {
                                 workspace_inventory
                                     .require(error.is_none() && state.parse_complete);
                                 let blob_outcome = if error.is_some() {
@@ -14370,10 +17319,14 @@ where
                                 }
                                 parsed_files.insert(file);
                             }
-                            None => {
+                            outcome @ (Ok(None) | Err(())) => {
                                 // The workspace-input sync classifies the cause:
                                 // a recorded refusal, or an incomplete inventory.
-                                workspace_inventory.mark_unindexed();
+                                if outcome.is_err() {
+                                    workspace_inventory.require_listed(false);
+                                } else {
+                                    workspace_inventory.mark_unindexed();
+                                }
                                 representative_blob_outcomes.insert(
                                     BlobKey {
                                         oid,
@@ -14455,6 +17408,7 @@ where
                     store_context,
                 ) {
                     let Some(analyzed) = state else {
+                        // A dirty representative already cleared accounting.
                         workspace_inventory.mark_unindexed();
                         continue;
                     };
@@ -14490,50 +17444,34 @@ where
             Err(error) => {
                 workspace_inventory.require_listed(false);
                 profiling::note(format!(
-                    "resolve_live_oids failed; reconciling {:?} without live identities: {error}",
+                    "resolve_live_oids failed for {:?}: {error}",
                     adapter.language()
                 ));
-                for (file, state) in Self::analyze_files(
-                    adapter,
-                    project,
-                    config,
-                    files.clone(),
-                    progress,
-                    store_context,
-                ) {
-                    let Some(analyzed) = state else {
+                // A file that vanished between listing and identity resolution
+                // is reconciled without identities, but a source the selected
+                // view still holds and the project cannot read is a source
+                // publication failure. Dropping it here would publish a partial
+                // workspace as if the denied read had succeeded (#14310).
+                for file in &files {
+                    if !project_path_exists(project, file) {
                         continue;
-                    };
-                    let seed_key = if let Ok(source) = project.read_source(&file)
-                        && let Ok(oid) = Oid::hash_object(ObjectType::Blob, source.as_bytes())
-                    {
-                        let storage_key = adapter.storage_language_key_for_file(&file);
-                        let generation = store_context.generations[storage_key];
-                        if let Err(error) = Self::persist_or_mark_dirty(
-                            &mut dirty_file_states,
-                            store_context,
-                            adapter,
-                            &file,
-                            oid,
-                            storage_key,
-                            generation,
-                            &analyzed,
-                        ) {
-                            record_source_publication_error(&mut publication_error, error);
-                        }
-                        Some(Self::transient_cache_key(oid, &file))
-                    } else {
-                        None
-                    };
-                    if let Some(errors) = analyzed.state.parse_errors.clone() {
-                        fresh_parse_errors.insert(file.clone(), errors);
                     }
-                    if let Some(key) = seed_key
-                        && seeded_file_states.len() < SOURCE_SNAPSHOT_FILE_STATE_INDEX_CAPACITY
-                    {
-                        seeded_file_states.push((key, Arc::new(analyzed.state)));
+                    if let Err(read_error) = project.read_source(file) {
+                        record_source_publication_error(
+                            &mut publication_error,
+                            StoreError::new(format!(
+                                "cannot read {} after live-identity resolution failed: {read_error}",
+                                file.rel_path().display()
+                            )),
+                        );
+                        break;
                     }
                 }
+                live_oid_plan.incomplete.extend(files.iter().cloned());
+                live_oid_plan.retired.extend(files.iter().cloned());
+                store_context
+                    .live_paths
+                    .refresh_and_retire_disk(std::iter::empty(), files.iter().cloned());
             }
         }
 
@@ -14543,6 +17481,7 @@ where
             dirty_path_symbol_rows,
             seeded_file_states,
         );
+        state.apply_live_oid_plan(&live_oid_plan);
         state.workspace_inventory.meet(workspace_inventory);
         state.persistence_stats = persistence_stats;
         state.note_source_publication_failure(publication_error, files);
@@ -14569,6 +17508,14 @@ where
         }
         if let Some(state) = self.fetch_file_state(file) {
             return Some(state.source.clone());
+        }
+        if self.pinned_no_live_disk_fallback {
+            // A pinned view of a live project has no current-source fallback:
+            // the working tree may already describe another generation, so the
+            // only correct answers are the bytes this view kept and the object
+            // database, both of which the reads above already consulted.
+            self.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file.clone()));
+            return None;
         }
         // Current source can supply the generation's bytes only after proving
         // their identity. Never pair a newer revision with retained ranges.
@@ -14642,10 +17589,7 @@ where
         let oid = without_project_reads(|| project.read_source_snapshot(file))
             .map_err(StoreError::from)?
             .oid();
-        let witness = SelectedSnapshot {
-            snapshot,
-            overlay_digest: None,
-        };
+        let witness = SelectedSnapshot { snapshot };
         let proof = CertificationProof::from_witness(&witness);
         let remembered = memo.and_then(|memo| {
             memo.csharp_refusals.with(
@@ -14675,29 +17619,21 @@ where
         let adapter = Arc::downgrade(&self.adapter);
         let project = Arc::downgrade(&self.project);
         let snapshots = self.selected_workspace_snapshots();
-        // The project's read slot outlives this analyzer. A strong memo clone
-        // would keep the analyzer's whole retention budget, and every value it
-        // caches (open catalog connections included), alive with the project.
-        let memo = self.overlay_variants.downgrade();
         let query_cache = Arc::downgrade(&self.query_read_cache);
         Arc::new(move |file| {
             if !file.language().uses_configured_parse_variants() {
                 return Ok(Some(brokk_bifrost_core::gitblob::ParseVariant::Empty));
             }
-            let (Some(store), Some(adapter), Some(project), Some(memo)) = (
-                store.upgrade(),
-                adapter.upgrade(),
-                project.upgrade(),
-                memo.upgrade(),
-            ) else {
+            let (Some(store), Some(adapter), Some(project)) =
+                (store.upgrade(), adapter.upgrade(), project.upgrade())
+            else {
                 return Err(StoreError::new("parse variant owner has been released"));
             };
             Self::variant_for_project(
-                &store,
+                &*store,
                 adapter.as_ref(),
                 &snapshots,
                 project.as_ref(),
-                &memo,
                 file,
                 query_cache
                     .upgrade()
@@ -14736,9 +17672,6 @@ where
                 values.insert(file.clone(), self.selected_variant_for_project(file)?);
                 continue;
             }
-            if self.project.has_overlay(file) {
-                continue;
-            }
             if let Some(variant) = memo.as_ref().and_then(|memo| {
                 memo.variants
                     .read(&snapshots_proof, |variants| variants.get(file).copied())
@@ -14757,7 +17690,7 @@ where
             paths.dedup();
             let variants = match snapshots.get(language) {
                 Some(snapshot) => self.adapter.selected_path_variants(
-                    &self.store_context.store,
+                    &*self.store_context.store,
                     snapshot,
                     &paths,
                 )?,
@@ -14776,7 +17709,7 @@ where
                 for (file, variant) in paths.iter().zip(&variants) {
                     if variant.is_none()
                         && !Self::is_selected_csharp_refusal(
-                            &self.store_context.store,
+                            &*self.store_context.store,
                             snapshot,
                             self.project.as_ref(),
                             file,
@@ -14832,6 +17765,15 @@ where
         &self,
         file: &ProjectFile,
     ) -> Result<Option<brokk_bifrost_core::gitblob::ParseVariant>, StoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if FORCED_VARIANT_STORE_FAILURE_PATHS
+            .lock()
+            .expect("forced variant failure lock poisoned")
+            .iter()
+            .any(|path| path.as_path() == file.abs_path().as_path())
+        {
+            return Err(StoreError::new("forced variant store read failure"));
+        }
         if !file.language().uses_configured_parse_variants() {
             return Ok(Some(brokk_bifrost_core::gitblob::ParseVariant::Empty));
         }
@@ -14842,10 +17784,9 @@ where
                 file,
             );
         }
-        // Disk selections are immutable within this generation. Overlay keys
-        // additionally need the served OID and use the bounded pure memo below.
+        // Disk selections are immutable within this generation.
         let memos = self.active_query_request_memo::<SelectedVariantMemos>();
-        let request = memos.as_deref().filter(|_| !self.project.has_overlay(file));
+        let request = memos.as_deref();
         let snapshots = self.selected_workspace_snapshots();
         let snapshots_witness = SelectedSnapshotsWitness(&snapshots);
         let snapshots_proof = CertificationProof::from_witness(&snapshots_witness);
@@ -14858,11 +17799,10 @@ where
             return Ok(variant);
         }
         let variant = Self::variant_for_project(
-            &self.store_context.store,
+            &*self.store_context.store,
             self.adapter.as_ref(),
             &snapshots,
             self.project.as_ref(),
-            &self.overlay_variants,
             file,
             memos.as_deref(),
         )?;
@@ -14877,10 +17817,9 @@ where
 
     fn variant_for_project(
         store: &AnalyzerStore,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         snapshots: &WorkspaceSnapshots,
         project: &dyn Project,
-        memo: &OverlayVariantMemo,
         file: &ProjectFile,
         refusals: Option<&SelectedVariantMemos>,
     ) -> Result<Option<brokk_bifrost_core::gitblob::ParseVariant>, StoreError> {
@@ -14895,35 +17834,6 @@ where
             }
             return Ok(Some(brokk_bifrost_core::gitblob::ParseVariant::Empty));
         };
-        if project.has_overlay(file)
-            && let Some(configuration) = adapter.snapshot_parse_configuration(store, snapshot)?
-        {
-            return without_project_reads(|| {
-                let source = project
-                    .read_source_snapshot(file)
-                    .map_err(StoreError::from)?;
-                let key =
-                    OverlayVariantKey(file.clone(), source.oid(), configuration.output_digest);
-                // The complete key certifies a hit across requests and GC row reuse.
-                if let Some(variant) = memo.get(&key) {
-                    debug_assert_eq!(key.0, *file);
-                    return Ok(Some(variant.variant));
-                }
-                let parse =
-                    adapter.prepare_path_parse(store, &configuration, file, source.source())?;
-                memo.insert(
-                    key,
-                    OverlayVariant {
-                        variant: parse.variant,
-                        undecided_chains: parse
-                            .undecided_scan
-                            .expect("overlay C# parse scanned chains")
-                            .chains,
-                    },
-                );
-                Ok(Some(parse.variant))
-            });
-        }
         let variant = adapter.selected_path_variant(store, snapshot, file)?;
         if variant.is_none()
             && file.language() == Language::CSharp
@@ -14968,11 +17878,29 @@ where
         "dirty parse-incomplete file state".into()
     }
 
+    fn observe_parse_completeness(
+        &self,
+        state: &Arc<FileState>,
+        detail: impl FnOnce() -> Box<str>,
+    ) {
+        if !state.parse_complete {
+            let detail = detail();
+            let cause = if self.adapter.language() == Language::Cpp {
+                crate::analyzer::SemanticEvidenceUnavailableCause::CppParseIncomplete(detail)
+            } else {
+                detail.into()
+            };
+            self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(cause));
+        }
+    }
+
     fn observe_dirty_file_state(&self, state: &Arc<FileState>, detail: impl FnOnce() -> Box<str>) {
         if !state.parse_complete {
-            self.record_query_incomplete(
-                QueryReadIncomplete::SemanticEvidenceUnavailable(detail()),
-            );
+            self.observe_parse_completeness(state, detail);
+        } else {
+            // Reading an unpersisted complete dirty state cannot certify a
+            // reusable persisted product.
+            IAnalyzer::mark_execution_dependent_reads(self, 1);
         }
     }
 
@@ -15161,8 +18089,8 @@ where
     #[allow(clippy::too_many_arguments)]
     fn write_parsed_blob_with_retries(
         store_context: &AnalyzerStoreContext,
-        adapter: &A,
-        file: &ProjectFile,
+        adapter: &dyn LanguageAdapter,
+        _file: &ProjectFile,
         oid: Oid,
         storage_key: &str,
         generation: GenerationId,
@@ -15183,8 +18111,7 @@ where
         };
         let mut last_error = None;
         for attempt in 1..=STORE_WRITE_IMMEDIATE_RETRIES + 1 {
-            let prepared = AnalyzerStore::prepare_parsed_blob_at_generations(
-                file,
+            let prepared = store_context.store.prepare_indexed_blob_at_generations(
                 syntax,
                 &BlobKey {
                     oid,
@@ -15196,7 +18123,6 @@ where
                 Arc::new(state.clone()),
                 &[],
                 store_context.build_abort.cancellation(),
-                &store_context.store.cache_budget,
             );
             let result = prepared
                 .map_err(PreparedPersistenceFailure::Preparation)
@@ -15205,10 +18131,14 @@ where
                         let prepared = if condition_symbols.is_empty() {
                             *prepared
                         } else {
-                            prepared.with_condition_symbols(condition_symbols.to_vec())
+                            prepared
+                                .with_condition_symbols(condition_symbols.to_vec())
+                                .map_err(PreparedPersistenceFailure::Preparation)?
                         };
                         let prepared = match undecided_scan {
-                            Some(scan) => prepared.with_undecided_scan(scan.clone()),
+                            Some(scan) => prepared
+                                .with_undecided_scan(scan.clone())
+                                .map_err(PreparedPersistenceFailure::Preparation)?,
                             None => prepared,
                         };
                         let (mut outcomes, _) = store_context
@@ -15217,7 +18147,8 @@ where
                                 vec![prepared],
                                 store_context.build_abort.cancellation(),
                                 PersistBatchTargets::PRODUCTION,
-                            );
+                            )
+                            .map_err(PreparedPersistenceFailure::Publication)?;
                         outcomes
                             .pop()
                             .expect("one prepared blob has one persistence outcome")
@@ -15255,7 +18186,7 @@ where
     fn persist_or_mark_dirty(
         dirty_file_states: &mut HashMap<FileStateCacheKey, DirtyFileState>,
         store_context: &AnalyzerStoreContext,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         file: &ProjectFile,
         oid: Oid,
         storage_key: &str,
@@ -15360,7 +18291,7 @@ where
         let file = ProjectFile::new(self.project.root().to_path_buf(), key.rel_path.clone());
         // The dirty state retained its source but not its tree, so this path
         // parses the retained source again.
-        let parse = match self.path_parse_for_source(&file, &state.source) {
+        let parse = match self.path_parse_for_source_with_oid(&file, &state.source, Some(key.oid)) {
             Ok(parse) => parse,
             Err(error) => {
                 self.record_store_error(error);
@@ -15376,9 +18307,9 @@ where
             PreparedSyntaxSource::Exact(Arc::from(state.source.as_str())),
             PreparedSourceOrigin::Disk,
             None,
-            None,
             Instant::now() + COMPLETE_FILE_PARSE_BUDGET,
             parse,
+            Some(key.oid),
         ) {
             PreparedSyntaxPreparation::Complete(Some(syntax)) => syntax,
             outcome @ (PreparedSyntaxPreparation::Complete(None)
@@ -15413,38 +18344,39 @@ where
                 unreachable!("no cancellation token supplied")
             }
         };
-        let repair = AnalyzerStore::prepare_parsed_blob_at_generations(
-            &file,
-            &syntax,
-            &BlobKey {
-                oid: key.oid,
-                lang: storage_key.to_owned(),
-                variant: syntax.parse_variant(),
-            },
-            generations.as_ref(),
-            self.adapter.as_ref(),
-            Arc::clone(&state),
-            required_existing_additional_storage_languages.as_ref(),
-            self.store_context.build_abort.cancellation(),
-            &self.analyzer_store().cache_budget,
-        )
-        .and_then(|prepared| match prepared {
-            PreparedParsedBlobPreparation::Prepared(prepared) => {
-                let prepared = if symbols.is_empty() {
-                    *prepared
-                } else {
-                    (*prepared).with_condition_symbols(symbols)
-                };
-                let prepared = match undecided_scan {
-                    Some(scan) => prepared.with_undecided_scan(scan),
-                    None => prepared,
-                };
-                self.store_context.store.repair_prepared_blob(prepared)
-            }
-            PreparedParsedBlobPreparation::Cancelled => Err(StoreError::new(
-                "dirty parsed blob preparation was cancelled",
-            )),
-        });
+        let repair = self
+            .store_context
+            .store
+            .prepare_indexed_blob_at_generations(
+                &syntax,
+                &BlobKey {
+                    oid: key.oid,
+                    lang: storage_key.to_owned(),
+                    variant: syntax.parse_variant(),
+                },
+                generations.as_ref(),
+                self.adapter.as_ref(),
+                Arc::clone(&state),
+                required_existing_additional_storage_languages.as_ref(),
+                self.store_context.build_abort.cancellation(),
+            )
+            .and_then(|prepared| match prepared {
+                PreparedParsedBlobPreparation::Prepared(prepared) => {
+                    let prepared = if symbols.is_empty() {
+                        *prepared
+                    } else {
+                        (*prepared).with_condition_symbols(symbols)?
+                    };
+                    let prepared = match undecided_scan {
+                        Some(scan) => prepared.with_undecided_scan(scan)?,
+                        None => prepared,
+                    };
+                    self.store_context.store.repair_prepared_blob(prepared)
+                }
+                PreparedParsedBlobPreparation::Cancelled => Err(StoreError::new(
+                    "dirty parsed blob preparation was cancelled",
+                )),
+            });
         match repair {
             Ok(()) => {
                 self.state
@@ -15595,14 +18527,103 @@ where
     }
 
     fn admit_query_package_identity(&self, file: &ProjectFile) -> Option<()> {
-        if self.adapter.package_identity_available(file) {
-            return Some(());
+        if !self.adapter.has_workspace_package_identity_inputs() {
+            return self.admit_query_package_identity_uncached(file);
         }
-        self.adapter.record_file_identity_inputs(self, file);
-        self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
-            format!("package identity unavailable for {file:?}").into_boxed_str(),
-        ));
+        let key = self.package_identity_probe_key(file);
+        let admissions = self.active_query_cache_handle(|cache| &cache.package_identity_admissions);
+        if let Some(admissions) = admissions.as_ref() {
+            let admitted = admissions
+                .read()
+                .expect("query package-identity cache read lock poisoned")
+                .get(&key)
+                .cloned();
+            if let Some(admitted) = admitted {
+                let value = admitted.replay(self);
+                if value.is_none() {
+                    self.record_package_identity_unavailable(file);
+                }
+                return value;
+            }
+        }
+        let (value, admitted) = RequestRead::capture(self, || {
+            if self.adapter.package_identity_available(file) {
+                Some(())
+            } else {
+                self.record_file_identity_inputs(file);
+                None
+            }
+        });
+        if let (Some(admitted), Some(admissions)) = (admitted, admissions) {
+            admissions
+                .write()
+                .expect("query package-identity cache write lock poisoned")
+                .insert(key, admitted);
+        }
+        if value.is_some() {
+            return value;
+        }
+        self.record_package_identity_unavailable(file);
         None
+    }
+
+    fn admit_query_package_identity_uncached(&self, file: &ProjectFile) -> Option<()> {
+        if self.adapter.package_identity_available(file) {
+            Some(())
+        } else {
+            self.record_file_identity_inputs(file);
+            self.record_package_identity_unavailable(file);
+            None
+        }
+    }
+
+    fn record_package_identity_unavailable(&self, file: &ProjectFile) {
+        self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
+            format!("package identity unavailable for {file:?}").into(),
+        ));
+    }
+
+    fn package_identity_probe_key(&self, file: &ProjectFile) -> PackageIdentityProbeKey {
+        let scope = self
+            .adapter
+            .workspace_identity_probe_scope(file)
+            .unwrap_or_else(|| file.rel_path().to_path_buf());
+        (file.root().to_path_buf(), scope)
+    }
+
+    /// Record a file's package-identity inputs at most once per probe scope per
+    /// request, replaying the captured receipt on later reads.
+    fn record_file_identity_inputs(&self, file: &ProjectFile) {
+        if !self.adapter.has_workspace_package_identity_inputs() {
+            self.adapter.record_file_identity_inputs(self, file);
+            return;
+        }
+        if !crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached()) {
+            self.adapter.record_file_identity_inputs(self, file);
+            return;
+        }
+        let key = self.package_identity_probe_key(file);
+        let recorded = self.active_query_cache_handle(|cache| &cache.recorded_identity_inputs);
+        if let Some(recorded) = recorded.as_ref()
+            && let Some(admitted) = recorded
+                .read()
+                .expect("query identity-input cache read lock poisoned")
+                .get(&key)
+                .cloned()
+        {
+            let _ = admitted.replay(self);
+            return;
+        }
+        let (_, admitted) = RequestRead::capture(self, || {
+            self.adapter.record_file_identity_inputs(self, file);
+            Some(())
+        });
+        if let (Some(admitted), Some(recorded)) = (admitted, recorded) {
+            recorded
+                .write()
+                .expect("query identity-input cache write lock poisoned")
+                .insert(key, admitted);
+        }
     }
 
     fn streaming_file_state(&self, file: &ProjectFile) -> Option<Arc<FileState>> {
@@ -15646,19 +18667,14 @@ where
 
     #[doc(hidden)]
     pub fn fetch_file_state(&self, file: &ProjectFile) -> Option<Arc<FileState>> {
+        if self.live_oid_path_denied(file) {
+            self.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file.clone()));
+            return None;
+        }
         let oid = self.resolve_live_oid_for_file(file)?;
         self.record_file_read(file, oid);
         let key = self.variant_cache_key(oid, file)?;
         let state = self.fetch_file_state_for_key(file, &key)?;
-        if self.project.has_overlay(file) {
-            // A cache or persisted-blob hit is still preparation of this
-            // buffer. Publishing overlay provenance only on the parse path
-            // loses identical-to-disk buffers and revisited buffer contents.
-            self.store_context
-                .live_paths
-                .refresh([LivePathEntry::overlay(file.clone(), oid)]);
-            self.transient_file_state_retain(key, Arc::clone(&state));
-        }
         Some(state)
     }
 
@@ -15839,6 +18855,19 @@ where
         &self,
         file: &ProjectFile,
     ) -> Option<Arc<FileState>> {
+        // A file outside this adapter's own languages has no state here, and
+        // must not acquire one. Multi-analyzer fan-outs such as
+        // `ImportAnalysisProvider::referencing_files_of` legitimately ask
+        // every provider about arbitrary files; reading a foreign target's
+        // source would record its missing-source failure into the caller's
+        // read completion even though this adapter can never answer for it.
+        if !self.owns_storage_language_key(self.adapter.storage_language_key_for_file(file)) {
+            return None;
+        }
+        if self.live_oid_path_denied(file) {
+            self.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file.clone()));
+            return None;
+        }
         self.current_source(file)
             .and_then(|source| self.fetch_file_state_from_source(file, &source))
     }
@@ -15887,13 +18916,6 @@ where
         if let Some(state) = self.retry_dirty_file_state(key, storage_key) {
             return Some(state);
         }
-        // An identical-to-disk overlay can reuse the exact producer snapshot.
-        // SQL hydration below supplies display rows, not native source facts.
-        if self.project.has_overlay(file)
-            && let Some(state) = self.source_snapshot_file_states.get(key)
-        {
-            return Some(Arc::clone(state));
-        }
         if exact_source.is_none() && self.streaming_file_read_active(file) {
             return self.streaming_file_state(file);
         }
@@ -15901,6 +18923,18 @@ where
             return Some(state);
         }
 
+        self.hydrate_uncached_file_state(file, key, exact_source, storage_key)
+    }
+
+    // Keep the large by-value FileState temporaries off the cache-hit stack.
+    #[inline(never)]
+    fn hydrate_uncached_file_state(
+        &self,
+        file: &ProjectFile,
+        key: &FileStateCacheKey,
+        exact_source: Option<&str>,
+        storage_key: &str,
+    ) -> Option<Arc<FileState>> {
         let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(self);
         self.full_hydration_count.fetch_add(1, Ordering::Relaxed);
         let source = match exact_source {
@@ -16009,10 +19043,15 @@ where
         _token: QueryToken<'_>,
         file: &ProjectFile,
         max_source_bytes: usize,
-    ) -> Result<Option<(Oid, Arc<PreparedSyntaxTree>)>, PreparedSyntaxLimitExceeded> {
+    ) -> Result<Option<(Oid, Arc<PreparedSyntaxTree>)>, PreparedSyntaxLimitedStop> {
         match self.prepared_syntax_limited_cancellable(_token, file, max_source_bytes, None) {
             PreparedSyntaxLimitedOutcome::Available(oid, prepared) => Ok(Some((oid, prepared))),
-            PreparedSyntaxLimitedOutcome::Exceeded(exceeded) => Err(exceeded),
+            PreparedSyntaxLimitedOutcome::Exceeded(exceeded) => {
+                Err(PreparedSyntaxLimitedStop::Exceeded(exceeded))
+            }
+            PreparedSyntaxLimitedOutcome::Stopped(cause) => {
+                Err(PreparedSyntaxLimitedStop::Stopped(cause))
+            }
             PreparedSyntaxLimitedOutcome::Cancelled => {
                 unreachable!("no cancellation token supplied")
             }
@@ -16057,19 +19096,20 @@ where
         }
         self.record_reads(|sink| self.record_selected_file_key(sink, file, resolved.oid));
 
-        let Some(key) = self.variant_cache_key(resolved.oid, file) else {
-            return PreparedSyntaxLimitedOutcome::Unavailable;
-        };
-        let (origin, overlay_revision) = match resolved.snapshot.origin() {
-            ProjectSourceOrigin::Disk => (PreparedSourceOrigin::Disk, None),
-            ProjectSourceOrigin::Overlay(revision) => {
-                (PreparedSourceOrigin::Overlay, Some(revision))
+        let variant = match self.selected_variant_for_project(file) {
+            Ok(Some(variant)) => variant,
+            Ok(None) => return PreparedSyntaxLimitedOutcome::Unavailable,
+            Err(error) => {
+                self.record_store_error(error);
+                return PreparedSyntaxLimitedOutcome::Stopped(SyntaxPreparationStop::StoreRead);
             }
         };
+        let mut key = Self::transient_cache_key(resolved.oid, file);
+        key.variant = variant;
+        let origin = PreparedSourceOrigin::Disk;
         let prepared_key = PreparedSyntaxCacheKey {
             file_state: key.clone(),
             origin,
-            overlay_revision,
             flavor: PreparedSyntaxCacheFlavor::ExactSource,
         };
         let cell = self.prepared_syntax_cache_cell(prepared_key.clone());
@@ -16101,8 +19141,8 @@ where
                         indexed.line_starts().to_vec(),
                         indexed.dialect(),
                         origin,
-                        overlay_revision,
                     )
+                    .with_source_oid(oid)
                     .with_preprocessor(indexed.preprocessor().cloned())
                     .with_parse_variant(indexed.parse_variant()),
                 ))
@@ -16110,18 +19150,25 @@ where
                 match self.prepare_exact_syntax_cancellable(
                     file,
                     origin,
-                    overlay_revision,
                     resolved.snapshot.into_source(),
+                    Some(oid),
                     cancellation,
                 ) {
-                    PreparedSyntaxPreparation::Complete(prepared) => prepared,
-                    PreparedSyntaxPreparation::Refused(reason) => {
+                    Err(_) => {
+                        return Err(PreparedSyntaxLimitedOutcome::Stopped(
+                            SyntaxPreparationStop::StoreRead,
+                        ));
+                    }
+                    Ok(PreparedSyntaxPreparation::Complete(prepared)) => prepared,
+                    Ok(PreparedSyntaxPreparation::Refused(reason)) => {
                         return Err(PreparedSyntaxLimitedOutcome::Refused(reason));
                     }
-                    PreparedSyntaxPreparation::TimedOut => {
-                        return Err(PreparedSyntaxLimitedOutcome::Unavailable);
+                    Ok(PreparedSyntaxPreparation::TimedOut) => {
+                        return Err(PreparedSyntaxLimitedOutcome::Stopped(
+                            SyntaxPreparationStop::Deadline,
+                        ));
                     }
-                    PreparedSyntaxPreparation::Cancelled => {
+                    Ok(PreparedSyntaxPreparation::Cancelled) => {
                         return Err(PreparedSyntaxLimitedOutcome::Cancelled);
                     }
                 }
@@ -16212,16 +19259,10 @@ where
         // a memo serves still names the blob it was derived from.
         self.record_reads(|sink| self.record_selected_file_key(sink, file, resolved.oid));
         let key = self.variant_cache_key(resolved.oid, file)?;
-        let (origin, overlay_revision) = match resolved.snapshot.origin() {
-            ProjectSourceOrigin::Disk => (PreparedSourceOrigin::Disk, None),
-            ProjectSourceOrigin::Overlay(revision) => {
-                (PreparedSourceOrigin::Overlay, Some(revision))
-            }
-        };
+        let origin = PreparedSourceOrigin::Disk;
         let prepared_key = PreparedSyntaxCacheKey {
             file_state: key.clone(),
             origin,
-            overlay_revision,
             flavor: PreparedSyntaxCacheFlavor::Indexed,
         };
         let cell = self.prepared_syntax_cache_cell(prepared_key.clone());
@@ -16231,7 +19272,6 @@ where
                 file,
                 &key,
                 origin,
-                overlay_revision,
                 resolved.snapshot.source(),
             );
         };
@@ -16244,7 +19284,6 @@ where
                 file,
                 &key,
                 origin,
-                overlay_revision,
                 resolved.snapshot.source(),
             )
         })
@@ -16259,15 +19298,13 @@ where
         file: &ProjectFile,
         key: &FileStateCacheKey,
         origin: PreparedSourceOrigin,
-        overlay_revision: Option<OverlayRevision>,
         exact_source: &str,
     ) -> Option<Arc<PreparedSyntaxTree>> {
         if let Some(retained) = self.prepared_syntax_store_get(&prepared_key) {
             return Some(retained);
         }
         let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(self);
-        let prepared =
-            self.prepare_syntax_for_key(file, key, origin, overlay_revision, exact_source);
+        let prepared = self.prepare_syntax_for_key(file, key, origin, exact_source);
         if scope.captured_read_incompleteness().is_empty() {
             self.prepared_syntax_store_retain(prepared_key, prepared.as_ref());
         }
@@ -16279,7 +19316,6 @@ where
         file: &ProjectFile,
         key: &FileStateCacheKey,
         origin: PreparedSourceOrigin,
-        overlay_revision: Option<OverlayRevision>,
         exact_source: &str,
     ) -> Option<Arc<PreparedSyntaxTree>> {
         let file_state =
@@ -16287,7 +19323,6 @@ where
         let exact_key = PreparedSyntaxCacheKey {
             file_state: key.clone(),
             origin,
-            overlay_revision,
             flavor: PreparedSyntaxCacheFlavor::ExactSource,
         };
         if let Some(exact) = self.cached_prepared_syntax(&exact_key) {
@@ -16298,8 +19333,8 @@ where
                     exact.line_starts().to_vec(),
                     exact.dialect(),
                     origin,
-                    overlay_revision,
                 )
+                .with_source_oid(key.oid)
                 .with_preprocessor(exact.preprocessor().cloned())
                 .with_parse_variant(exact.parse_variant()),
             ));
@@ -16308,12 +19343,15 @@ where
             file,
             PreparedSyntaxSource::Indexed(file_state),
             origin,
-            overlay_revision,
+            Some(key.oid),
             None,
         ) {
-            PreparedSyntaxPreparation::Complete(prepared) => prepared,
-            PreparedSyntaxPreparation::Refused(_) | PreparedSyntaxPreparation::TimedOut => None,
-            PreparedSyntaxPreparation::Cancelled => unreachable!("no cancellation token supplied"),
+            Ok(PreparedSyntaxPreparation::Complete(prepared)) => prepared,
+            Ok(PreparedSyntaxPreparation::Refused(_) | PreparedSyntaxPreparation::TimedOut)
+            | Err(_) => None,
+            Ok(PreparedSyntaxPreparation::Cancelled) => {
+                unreachable!("no cancellation token supplied")
+            }
         }
     }
 
@@ -16321,15 +19359,15 @@ where
         &self,
         file: &ProjectFile,
         origin: PreparedSourceOrigin,
-        overlay_revision: Option<OverlayRevision>,
         exact_source: Arc<str>,
+        source_oid: Option<git2::Oid>,
         cancellation: Option<&CancellationToken>,
-    ) -> PreparedSyntaxPreparation {
+    ) -> Result<PreparedSyntaxPreparation, StoreError> {
         self.prepare_syntax_from_source_cancellable(
             file,
             PreparedSyntaxSource::Exact(exact_source),
             origin,
-            overlay_revision,
+            source_oid,
             cancellation,
         )
     }
@@ -16341,31 +19379,60 @@ where
             .expect("failed source reconciliation");
         // Source products may have been prepared, but no workspace publication
         // succeeded. Keep the previous inventory and every failed claimed path.
-        let mut failed = match failure {
+        let failure = match failure {
             UpdateResolutionFailure::SourcePaths(error) if error.is_stale_generation() => {
-                self.failed_stale_incremental_update(error)
+                UpdateResolutionFailure::WorkspaceSync(Box::new(
+                    UpdateResolutionFailure::SourcePaths(error),
+                ))
             }
-            failure => self.failed_update(failure),
+            failure => failure,
         };
+        let mut failed = self.failed_update_with_observations(failure, &state);
         failed.pending_updates.extend(state.pending_source_updates);
         failed
     }
 
     fn failed_configured_update(&self, error: StoreError) -> Self {
-        if error.is_stale_generation() {
-            self.failed_stale_incremental_update(error)
+        self.failed_configured_update_with_observations(error, &self.state)
+    }
+
+    fn failed_configured_update_with_observations(
+        &self,
+        error: StoreError,
+        observed: &AnalyzerRuntimeState,
+    ) -> Self {
+        let stale = error.is_stale_generation();
+        let failure = UpdateResolutionFailure::SourcePaths(error);
+        let failure = if stale {
+            UpdateResolutionFailure::WorkspaceSync(Box::new(failure))
         } else {
-            self.failed_update(UpdateResolutionFailure::SourcePaths(error))
-        }
+            failure
+        };
+        self.failed_update_with_observations(failure, observed)
     }
 
     fn failed_stale_incremental_update(&self, error: StoreError) -> Self {
-        self.failed_update(UpdateResolutionFailure::WorkspaceSync(Box::new(
-            UpdateResolutionFailure::SourcePaths(error),
-        )))
+        self.failed_stale_incremental_update_with_observations(error, &self.state)
     }
 
-    fn failed_update(&self, failure: UpdateResolutionFailure) -> Self {
+    fn failed_stale_incremental_update_with_observations(
+        &self,
+        error: StoreError,
+        observed: &AnalyzerRuntimeState,
+    ) -> Self {
+        self.failed_update_with_observations(
+            UpdateResolutionFailure::WorkspaceSync(Box::new(UpdateResolutionFailure::SourcePaths(
+                error,
+            ))),
+            observed,
+        )
+    }
+
+    fn failed_update_with_observations(
+        &self,
+        failure: UpdateResolutionFailure,
+        observed: &AnalyzerRuntimeState,
+    ) -> Self {
         let mut state = AnalyzerRuntimeState::new(
             HashMap::default(),
             self.state.dirty_snapshot(),
@@ -16380,6 +19447,74 @@ where
         // forces a full refresh because the store may have advanced already.
         state.workspace_inventory = self.state.workspace_inventory;
         state.refused_sources = Arc::clone(&self.state.refused_sources);
+        *state
+            .live_oid_refusals
+            .get_mut()
+            .expect("live OID refusal mutex poisoned") = self
+            .state
+            .live_oid_refusals
+            .lock()
+            .expect("live OID refusal mutex poisoned")
+            .clone();
+        *state
+            .live_oid_listing_witnesses
+            .get_mut()
+            .expect("listing witness mutex poisoned") = self
+            .state
+            .live_oid_listing_witnesses
+            .lock()
+            .expect("listing witness mutex poisoned")
+            .clone();
+        {
+            let observed_refusals = observed
+                .live_oid_refusals
+                .lock()
+                .expect("live OID refusal mutex poisoned");
+            let observed_witnesses = observed
+                .live_oid_listing_witnesses
+                .lock()
+                .expect("listing witness mutex poisoned");
+            let existing = state
+                .live_oid_refusals
+                .get_mut()
+                .expect("live OID refusal mutex poisoned");
+            let witnesses = state
+                .live_oid_listing_witnesses
+                .get_mut()
+                .expect("listing witness mutex poisoned");
+            for file in observed_refusals
+                .keys()
+                .chain(observed.live_oid_incomplete.iter())
+            {
+                if !observed_witnesses.contains(file) {
+                    witnesses.remove(file);
+                } else if !existing.contains_key(file)
+                    && !self.state.live_oid_incomplete.contains(file)
+                {
+                    witnesses.insert(file.clone());
+                }
+            }
+        }
+        state.live_oid_incomplete = self.state.live_oid_incomplete.clone();
+        state.live_oid_retired = self.state.live_oid_retired.clone();
+        state
+            .live_oid_refusals
+            .get_mut()
+            .expect("live OID refusal mutex poisoned")
+            .extend(
+                observed
+                    .live_oid_refusals
+                    .lock()
+                    .expect("live OID refusal mutex poisoned")
+                    .iter()
+                    .map(|(file, reason)| (file.clone(), reason.clone())),
+            );
+        state
+            .live_oid_incomplete
+            .extend(observed.live_oid_incomplete.iter().cloned());
+        state
+            .live_oid_retired
+            .extend(observed.live_oid_retired.iter().cloned());
         state
             .listed_snapshots
             .store(self.state.listed_snapshots.load_full());
@@ -16388,6 +19523,7 @@ where
             .store(self.state.listing_withdrawn.load_full());
         state.workspace_package_identity_input_digests =
             self.state.workspace_package_identity_input_digests.clone();
+        state.package_identity_walk_answers = Arc::clone(&self.state.package_identity_walk_answers);
         state.selected_configuration = self.state.selected_configuration.clone();
         state.claim_edges = self.state.claim_edges.clone();
         state.demanded_claimable_paths = Arc::clone(&self.state.demanded_claimable_paths);
@@ -16402,7 +19538,7 @@ where
                 .live_paths
                 .fork_from_snapshot(Arc::clone(&self.indexed_live_snapshot)),
         );
-        Self::from_state_with_file_cache_generation(
+        let mut failed = Self::from_state_with_file_cache_generation(
             Arc::clone(&self.project),
             Arc::clone(&self.adapter),
             self.config.clone(),
@@ -16415,21 +19551,28 @@ where
             context,
             snapshots,
             self.file_cache_generation,
-        )
+        );
+        // The failure keeps the indexed source generation even if a workspace
+        // fan-out already supplied a newer membership to its store context.
+        failed.indexed_membership = self.indexed_membership.clone();
+        failed.retained_identity_owners = self.retained_identity_owners.clone();
+        failed
     }
 
     fn update_configured_sources(
         &self,
         membership: Arc<GenerationWorkspaceMembership>,
+        failure_baseline: &Self,
     ) -> Result<Self, StoreError> {
         let listing = membership
             .listing()
             .map_err(|_| StoreError::new("generation listing unavailable"))?;
-        let snapshot = WorkspaceBuildSnapshot::from_listing(
+        let snapshot = WorkspaceBuildSnapshot::from_listing_with_revisions(
             self.project.as_ref(),
             self.store_context.liveness.as_deref(),
             &[self.adapter.language()],
             listing.clone(),
+            self.store_context.revision_blobs.as_deref(),
         );
         let captured = Self::workspace_configuration_inputs(
             self.project.as_ref(),
@@ -16440,7 +19583,7 @@ where
         let configuration = self
             .adapter
             .derive_parse_configuration(
-                &self.store_context.store,
+                &*self.store_context.store,
                 &self.store_context.workspace_id,
                 self.store_context.generations[&self.adapter.storage_language_keys()[0].0],
                 &captured,
@@ -16478,7 +19621,7 @@ where
             Some((&snapshots, &self.indexed_live_snapshot)),
         )?;
         if state.update_resolution_error.is_some() {
-            return Ok(self.failed_source_reconciliation(state));
+            return Ok(failure_baseline.failed_source_reconciliation(state));
         }
         let published_snapshots = state.listed_snapshots.load_full();
         state.selected_configuration = Some(SelectedConfiguration::from_inputs(&captured));
@@ -16487,13 +19630,24 @@ where
                 self.project.as_ref(),
                 self.adapter.as_ref(),
                 Some(&snapshot),
-            );
+            )
+            .map_err(StoreError::from)?;
+        let answers = Self::package_identity_walk_answers(
+            self.adapter.language(),
+            &files,
+            &state.workspace_package_identity_input_digests,
+        );
+        state.set_package_identity_walk_answers(
+            answers,
+            self.store_context.store.retention_budget(),
+        );
         state.signature_inputs = Self::capture_signature_inputs(
             self.project.as_ref(),
             self.adapter.as_ref(),
-            &store_context.store,
+            &*store_context.store,
             Some(&snapshot),
-        );
+        )
+        .map_err(StoreError::from)?;
         store_context.workspace_snapshot = None;
         Ok(Self::from_state(
             Arc::clone(&self.project),
@@ -16515,8 +19669,9 @@ where
         parser: &mut Parser,
         file: &ProjectFile,
         source: String,
+        oid: Oid,
     ) -> Option<AnalyzedSource> {
-        let parse = match self.path_parse_for_source(file, &source) {
+        let parse = match self.path_parse_for_source_with_oid(file, &source, Some(oid)) {
             Ok(parse) => parse,
             Err(error) => {
                 self.record_store_error(error);
@@ -16539,22 +19694,49 @@ where
         file: &ProjectFile,
         source: &str,
     ) -> Result<PathParse, StoreError> {
+        self.path_parse_for_source_with_oid(file, source, None)
+    }
+
+    #[doc(hidden)]
+    pub fn path_parse_for_source_with_oid(
+        &self,
+        file: &ProjectFile,
+        source: &str,
+        source_oid: Option<Oid>,
+    ) -> Result<PathParse, StoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if FORCED_PARSE_STORE_FAILURE_PATHS
+            .lock()
+            .expect("forced parse failure lock poisoned")
+            .iter()
+            .any(|path| path.as_path() == file.abs_path().as_path())
+        {
+            return Err(StoreError::new("forced parse store read failure"));
+        }
         let snapshots = self.selected_workspace_snapshots();
         let configuration = snapshots
             .get(self.adapter.storage_language_key_for_file(file))
             .map(|snapshot| {
                 self.adapter
-                    .snapshot_parse_configuration(&self.store_context.store, snapshot)
+                    .snapshot_parse_configuration(&*self.store_context.store, snapshot)
             })
             .transpose()?
             .flatten();
         let mut parse = match configuration {
-            Some(configuration) => self.adapter.prepare_path_parse(
-                &self.store_context.store,
-                &configuration,
-                file,
-                source,
-            ),
+            Some(configuration) => {
+                let oid = source_oid
+                    .or_else(|| self.content_oid_of(file, source))
+                    .unwrap_or_else(|| {
+                        Oid::hash_object(ObjectType::Blob, source.as_bytes()).expect("hash source")
+                    });
+                self.adapter.prepare_path_parse(
+                    &*self.store_context.store,
+                    &configuration,
+                    file,
+                    source,
+                    oid,
+                )
+            }
             None => Ok(PathParse {
                 variant: brokk_bifrost_core::gitblob::ParseVariant::Empty,
                 assignment_digest: None,
@@ -16563,9 +19745,14 @@ where
                 preprocessor: self.adapter.preprocess(file, source),
             }),
         }?;
+        // A supplied source identity is stronger than equality of decoded text:
+        // distinct raw blobs can decode to the same text after lossy decoding.
+        let matches_selected = || match source_oid {
+            Some(oid) => self.resolve_live_oid_for_file(file) == Some(oid),
+            None => self.source_matches_selected_native_content(file, source),
+        };
         if self.adapter.language().uses_configured_parse_variants()
-            && !self.project.has_overlay(file)
-            && self.source_matches_selected_native_content(file, source)
+            && matches_selected()
             && let Some(selected) = self
                 .selected_variants_for_paths(std::slice::from_ref(file))?
                 .get(file)
@@ -16585,17 +19772,13 @@ where
             parse.variant = selected;
         }
         if self.adapter.language() == Language::CSharp
-            && !self.project.has_overlay(file)
-            && self.source_matches_selected_native_content(file, source)
+            && matches_selected()
             && let brokk_bifrost_core::gitblob::ParseVariant::Digest(digest) = parse.variant
             && let Some(memo) = self.active_query_request_memo::<UnseenBranchFilesMemo>()
             && let snapshots = self.selected_workspace_snapshots()
             && let Some(snapshot) = snapshots.get("csharp")
         {
-            let witness = SelectedSnapshot {
-                snapshot,
-                overlay_digest: None,
-            };
+            let witness = SelectedSnapshot { snapshot };
             let proof = CertificationProof::from_witness(&witness);
             let chains = parse
                 .undecided_scan
@@ -16618,17 +19801,11 @@ where
         file: &ProjectFile,
         source: PreparedSyntaxSource,
         origin: PreparedSourceOrigin,
-        overlay_revision: Option<OverlayRevision>,
+        source_oid: Option<git2::Oid>,
         cancellation: Option<&CancellationToken>,
-    ) -> PreparedSyntaxPreparation {
-        self.prepare_syntax_from_source_with_scan(
-            file,
-            source,
-            origin,
-            overlay_revision,
-            cancellation,
-        )
-        .0
+    ) -> Result<PreparedSyntaxPreparation, StoreError> {
+        self.prepare_syntax_from_source_with_scan(file, source, origin, source_oid, cancellation)
+            .map(|(outcome, _)| outcome)
     }
 
     fn prepare_syntax_from_source_with_scan(
@@ -16636,25 +19813,30 @@ where
         file: &ProjectFile,
         source: PreparedSyntaxSource,
         origin: PreparedSourceOrigin,
-        overlay_revision: Option<OverlayRevision>,
+        source_oid: Option<git2::Oid>,
         cancellation: Option<&CancellationToken>,
-    ) -> (
-        PreparedSyntaxPreparation,
-        Option<crate::analyzer::store::CSharpUndecidedScan>,
-    ) {
+    ) -> Result<
+        (
+            PreparedSyntaxPreparation,
+            Option<crate::analyzer::store::CSharpUndecidedScan>,
+        ),
+        StoreError,
+    > {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
-            return (PreparedSyntaxPreparation::Cancelled, None);
+            return Ok((PreparedSyntaxPreparation::Cancelled, None));
         }
         // Accounted before parser setup, not after it as before the
         // extraction. The two differ only when the grammar refuses the file's
         // language, which a registered adapter never does.
         self.record_file_tier_access(InformationTier::Syntax, file);
-        let deadline = Instant::now() + COMPLETE_FILE_PARSE_BUDGET;
-        let parse = match self.path_parse_for_source(file, source.source()) {
+        let deadline = Instant::now() + Self::complete_file_parse_budget(file);
+        let parse = match self.path_parse_for_source_with_oid(file, source.source(), source_oid) {
             Ok(parse) => parse,
             Err(error) => {
-                self.record_store_error(error);
-                return (PreparedSyntaxPreparation::Complete(None), None);
+                // The ledger records the failure; the caller keeps the typed
+                // error to propagate or to classify as a store-read stop.
+                self.record_store_error(error.clone());
+                return Err(error);
             }
         };
         let scan = parse.undecided_scan.clone();
@@ -16663,10 +19845,10 @@ where
             file,
             source,
             origin,
-            overlay_revision,
             cancellation,
             deadline,
             parse,
+            source_oid,
         );
         match &outcome {
             PreparedSyntaxPreparation::Refused(reason) => {
@@ -16674,13 +19856,15 @@ where
             }
             PreparedSyntaxPreparation::TimedOut => {
                 self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason: "syntax_preparation_deadline",
-                    cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Budget),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        SyntaxPreparationStop::Deadline.reason(),
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 })
             }
             _ => {}
         }
-        (outcome, scan)
+        Ok((outcome, scan))
     }
 
     /// One crossing of `tier`'s storage funnel, attributed to `file`.
@@ -16704,12 +19888,13 @@ where
     /// per-file map's mutex is never held while the cache lock is.
     fn record_tier_access(&self, tier: InformationTier) -> usize {
         let total = self.tier_access_totals[tier.index()].fetch_add(1, Ordering::Relaxed) + 1;
-        let contexts = self
+        let mut contexts = self
             .query_read_cache
             .read()
             .expect("query read cache poisoned")
             .contexts
             .clone();
+        crate::analyzer::i_analyzer::add_carried_tier_contexts(&mut contexts);
         for context in contexts {
             context.record_tier_access(tier);
         }
@@ -16747,24 +19932,41 @@ where
 
     fn finish_record_reads(&self, sink: ReadKeySink<'_>) {
         if self.adapter.language() == Language::CSharp {
-            for (rel_path, variant) in &sink.csharp_file_keys {
-                self.record_csharp_unseen_branch_obligation(Some((rel_path, *variant)));
+            for key in &sink.csharp_file_keys {
+                self.adapter.record_read_obligation(self, key);
             }
         }
-        if sink.csharp_enumeration && self.adapter.language() == Language::CSharp {
-            // A source-admission refusal is a recorded exclusion, not missing
-            // evidence (`record_refusal`): it leaves `indexed` false but keeps
-            // `accounted`, so it must not make an enumeration incomplete.
-            // Not `indexed_source_inventory_complete`: its overlay clause reads
-            // `live_paths`, which learns a `clone_with_project` overlay's OID
-            // lazily on first `fetch_file_state`, so it would mark only the
-            // first lookup on an overlaid clone incomplete.
-            if !self.workspace_inventory_accounted() {
-                self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
-                    "selected C# source inventory has unpublished or incomplete facts".into(),
-                ));
+        if (sink.csharp_enumeration || sink.membership)
+            && self.adapter.language() == Language::CSharp
+        {
+            // A file-path listing still depends on the selected source
+            // inventory: a source it cannot account for may be missing from
+            // the file list entirely, so the listing is incomplete. Only a
+            // declaration/compilation read selects the unseen-branch gap.
+            self.record_csharp_inventory_obligation();
+            if let Some(key) = &sink.csharp_scope_key {
+                self.adapter.record_read_obligation(self, key);
+            } else if sink.csharp_index {
+                self.record_csharp_unseen_branch_obligation(None);
             }
-            self.record_csharp_unseen_branch_obligation(None);
+        }
+    }
+
+    /// Keep the C# inventory-accounted obligation independent of the
+    /// conditional-branch obligation (#16598 review).
+    ///
+    /// A source-admission refusal is a recorded exclusion, not missing
+    /// evidence (`record_refusal`): it leaves `indexed` false but keeps
+    /// `accounted`, so it must not make an enumeration incomplete.
+    /// Not `indexed_source_inventory_complete`: its overlay clause reads
+    /// `live_paths`, which learns a `clone_with_project` overlay's OID lazily
+    /// on first `fetch_file_state`, so it would mark only the first lookup on
+    /// an overlaid clone incomplete.
+    fn record_csharp_inventory_obligation(&self) {
+        if !self.workspace_inventory_accounted() {
+            self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
+                "selected C# source inventory has unpublished or incomplete facts".into(),
+            ));
         }
     }
 
@@ -16776,27 +19978,14 @@ where
     }
 
     /// Record this analyzer's language scope read key to active read ledgers
-    /// without invoking C# semantic-enumeration / unseen-branch hooks.
+    /// as a membership read.
+    ///
     /// Membership accessors such as [`CodeUnitIndex::known_refused_sources`]
     /// read retained refusal membership rather than executing C# semantic
-    /// analysis.
+    /// analysis, so they push through [`ReadKeySink::push_membership`] and do
+    /// not select the C# unseen-branch obligation (#16598).
     fn record_membership_scope_read(&self) {
-        if !crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached()) {
-            return;
-        }
-        let contexts = if crate::analyzer::i_analyzer::has_read_attribution_ledgers() {
-            Vec::new()
-        } else {
-            self.query_read_cache
-                .read()
-                .expect("query read cache poisoned")
-                .contexts
-                .clone()
-        };
-        crate::analyzer::i_analyzer::record_read_on_active_ledgers(
-            &contexts,
-            self.scope_read_key(),
-        );
+        self.record_reads(|sink| sink.push_membership(self.scope_read_key()));
     }
 
     /// Record one crossing this analyzer could not name through the current
@@ -16893,6 +20082,15 @@ where
             .map(|input| input.content)
     }
 
+    /// The generation's captured answer for one identity-walk path.
+    #[doc(hidden)]
+    pub fn workspace_package_identity_input_answer(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<IdentityWalkAnswer> {
+        self.state.package_identity_walk_answers.get(file).copied()
+    }
+
     /// A failed variant read records incompleteness and cannot certify a File key.
     pub(crate) fn record_selected_file_key(
         &self,
@@ -16918,10 +20116,7 @@ where
         let snapshots = self.selected_workspace_snapshots();
         let snapshot = snapshots.get("csharp")?;
         let memo = self.active_query_request_memo::<UnseenBranchFilesMemo>();
-        let witness = SelectedSnapshot {
-            snapshot,
-            overlay_digest: None,
-        };
+        let witness = SelectedSnapshot { snapshot };
         let proof = CertificationProof::from_witness(&witness);
         if let Some(memo) = &memo
             && let Some(rows) = memo.persisted.read(&proof, Arc::clone)
@@ -16943,13 +20138,6 @@ where
         Some(rows)
     }
 
-    fn csharp_overlay_unseen_branch_files(
-        &self,
-    ) -> Option<Arc<Vec<crate::analyzer::store::UnseenBranchFile>>> {
-        self.csharp_overlay_unseen_branch_census()
-            .map(|census| census.rows)
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn csharp_overlay_unseen_branch_census_for_test(&self) -> Option<(bool, usize)> {
@@ -16968,104 +20156,34 @@ where
             .expect("query read cache poisoned") = QueryReadCache::new(max_bytes);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn set_overlay_variant_cache_capacity_for_test(&mut self, capacity: u64) {
-        self.overlay_variants = self
-            .store_context
-            .store
-            .retention_budget()
-            .region("analysis.overlay_variants", Some(capacity as usize));
+    fn csharp_overlay_unseen_branch_census(&self) -> Option<OverlayUnseenBranchCensus> {
+        // Only an unsaved source overlay ever contributed transient
+        // unseen-branch rows; every remaining source is a disk publication
+        // whose rows the store already owns.
+        Some(OverlayUnseenBranchCensus {
+            certified: true,
+            rows: Arc::new(Vec::new()),
+        })
     }
 
-    fn csharp_overlay_unseen_branch_census(&self) -> Option<OverlayUnseenBranchCensus> {
-        let snapshots = self.selected_workspace_snapshots();
-        let snapshot = snapshots.get("csharp")?;
-        let Some(overlays) = self.project.overlay_content() else {
-            return Some(OverlayUnseenBranchCensus {
-                certified: true,
-                rows: Arc::new(Vec::new()),
-            });
-        };
-        if overlays.entries().is_empty() {
-            return Some(OverlayUnseenBranchCensus {
-                certified: true,
-                rows: Arc::new(Vec::new()),
-            });
+    // Store rows exclude overlay paths in the census; overlay and newly
+    // produced rows take precedence over older rows with the same identity.
+    fn csharp_merge_unseen_branch_rows(
+        rows: Vec<crate::analyzer::store::UnseenBranchFile>,
+        additional: impl IntoIterator<Item = crate::analyzer::store::UnseenBranchFile>,
+    ) -> Vec<crate::analyzer::store::UnseenBranchFile> {
+        let mut by_key = HashMap::default();
+        for row in rows.into_iter().chain(additional) {
+            by_key.insert((row.rel_path.clone(), row.variant), row);
         }
-        let configuration = match self
-            .adapter
-            .snapshot_parse_configuration(&self.store_context.store, snapshot)
-        {
-            Ok(Some(configuration)) => configuration,
-            Ok(None) => {
-                return Some(OverlayUnseenBranchCensus {
-                    certified: false,
-                    rows: Arc::new(Vec::new()),
-                });
-            }
-            Err(error) => {
-                self.record_store_error(error);
-                return None;
-            }
-        };
-        let mut rows = Vec::new();
-        let mut certified = true;
-        for (file, _) in overlays.entries() {
-            if file.language() != Language::CSharp {
-                continue;
-            }
-            let variant = match self.selected_variant_for_project(file) {
-                Ok(Some(variant)) => variant,
-                Ok(None) => {
-                    assert!(
-                        file.language().uses_configured_parse_variants(),
-                        "unindexed C# overlay has no configured parse variants: {file:?}"
-                    );
-                    certified = false;
-                    continue;
-                }
-                Err(error) => {
-                    self.record_store_error(error);
-                    return None;
-                }
-            };
-            let source = match self.project.read_source_snapshot(file) {
-                Ok(source) => source,
-                Err(error) => {
-                    self.record_store_error(StoreError::from(error));
-                    return None;
-                }
-            };
-            let key = OverlayVariantKey(file.clone(), source.oid(), configuration.output_digest);
-            let Some(overlay) = self.overlay_variants.get(&key) else {
-                certified = false;
-                continue;
-            };
-            if overlay.variant != variant {
-                certified = false;
-                continue;
-            }
-            let brokk_bifrost_core::gitblob::ParseVariant::Digest(digest) = variant else {
-                certified = false;
-                continue;
-            };
-            let chains = overlay
-                .undecided_chains
-                .iter()
-                .filter(|chain| chain.omitted_nonblank)
-                .cloned()
-                .collect::<Vec<_>>();
-            if !chains.is_empty() {
-                rows.push(crate::analyzer::store::UnseenBranchFile {
-                    rel_path: crate::path_utils::rel_path_string(file),
-                    variant: digest,
-                    chains,
-                });
-            }
-        }
-        let rows = Arc::new(rows);
-        Some(OverlayUnseenBranchCensus { certified, rows })
+        let mut rows: Vec<_> = by_key.into_values().collect();
+        rows.sort_by(|left, right| {
+            left.rel_path
+                .cmp(&right.rel_path)
+                .then(left.variant.cmp(&right.variant))
+                .then(left.chains[0].chain.cmp(&right.chains[0].chain))
+        });
+        rows
     }
 
     fn csharp_scope_certification(&self) -> ScopeCertification {
@@ -17082,24 +20200,13 @@ where
         let Some(generation) = self.language_generation("csharp") else {
             return ScopeCertification::Uncertified;
         };
-        let overlay_paths = self
-            .project
-            .overlay_content()
-            .map(|overlays| {
-                overlays
-                    .entries()
-                    .iter()
-                    .filter(|(file, _)| file.language() == Language::CSharp)
-                    .map(|(file, _)| crate::path_utils::rel_path_string(file))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
         #[cfg(any(test, feature = "test-support"))]
-        CSHARP_CERTIFICATE_CENSUSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.csharp_certificate_censuses_for_test
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let census = match self
             .store_context
             .store
-            .csharp_selected_unseen_branch_census(snapshot, generation, &overlay_paths)
+            .csharp_selected_unseen_branch_census(snapshot, generation, &[])
         {
             Ok(census) => census,
             Err(error) => {
@@ -17110,14 +20217,9 @@ where
         if census.uncertified_count != 0 {
             return ScopeCertification::Uncertified;
         }
-        let mut rows = census.rows;
-        rows.extend(overlay.rows.iter().cloned());
+        let rows = Self::csharp_merge_unseen_branch_rows(census.rows, overlay.rows.iter().cloned());
         ScopeCertification::Certified {
             snapshot: snapshot.clone(),
-            overlay_digest: self
-                .project
-                .overlay_content()
-                .map(|overlay| overlay.digest()),
             rows: Arc::new(rows),
         }
     }
@@ -17133,7 +20235,8 @@ where
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn csharp_certificate_census_count_for_test(&self) -> usize {
-        CSHARP_CERTIFICATE_CENSUSES.load(std::sync::atomic::Ordering::Relaxed)
+        self.csharp_certificate_censuses_for_test
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn record_csharp_unseen_branch_obligation(
@@ -17146,67 +20249,40 @@ where
         let Some(rows) = self.csharp_unseen_branch_files() else {
             return;
         };
-        let Some(overlays) = self.csharp_overlay_unseen_branch_files() else {
-            return;
-        };
         let snapshots = self.selected_workspace_snapshots();
         let current_snapshot = snapshots.get("csharp");
-        let current_overlay_digest = self
-            .project
-            .overlay_content()
-            .map(|overlay| overlay.digest());
-        let produced_witness = current_snapshot.map(|snapshot| SelectedSnapshot {
-            snapshot,
-            overlay_digest: None,
-        });
+        let produced_witness = current_snapshot.map(|snapshot| SelectedSnapshot { snapshot });
         let produced = self
             .active_query_request_memo::<UnseenBranchFilesMemo>()
-            .filter(|_| match file {
-                Some((path, variant)) => !overlays.iter().any(|row| {
-                    row.rel_path == path
-                        && variant == brokk_bifrost_core::gitblob::ParseVariant::Digest(row.variant)
-                }),
-                None => overlays.is_empty(),
-            })
             .and_then(|memo| {
                 let proof = CertificationProof::from_witness(produced_witness.as_ref()?);
                 memo.produced
                     .read(&proof, |produced| produced.select(file))?
             });
         let best_effort = match file {
-            Some((file, variant)) => overlays
+            Some((file, variant)) => produced
                 .iter()
-                .chain(produced.iter())
                 .find(|row| {
                     row.rel_path == file
                         && variant == brokk_bifrost_core::gitblob::ParseVariant::Digest(row.variant)
                 })
                 .or_else(|| {
-                    (!self
-                        .project
-                        .has_overlay(&ProjectFile::new(self.project.root(), file)))
-                    .then(|| {
-                        rows.iter().find(|row| {
-                            row.rel_path == file
-                                && variant
-                                    == brokk_bifrost_core::gitblob::ParseVariant::Digest(
-                                        row.variant,
-                                    )
-                        })
+                    rows.iter().find(|row| {
+                        row.rel_path == file
+                            && variant
+                                == brokk_bifrost_core::gitblob::ParseVariant::Digest(row.variant)
                     })
-                    .flatten()
                 }),
-            None => overlays.first().or(produced.as_ref()).or_else(|| {
-                rows.iter().find(|row| {
-                    !self
-                        .project
-                        .has_overlay(&ProjectFile::new(self.project.root(), &row.rel_path))
-                })
-            }),
+            None => produced.as_ref().or_else(|| rows.first()),
         };
-        let Some(best_effort) = best_effort else {
+        if best_effort.is_none()
+            && (file.is_some()
+                || self
+                    .csharp_overlay_unseen_branch_census()
+                    .is_none_or(|overlay| overlay.rows.is_empty()))
+        {
             return;
-        };
+        }
         let certification = if let Some(fill) =
             crate::analyzer::i_analyzer::active_retained_fill_memo::<OnceLock<ScopeCertification>>()
         {
@@ -17215,10 +20291,7 @@ where
         } else if let Some(memo) = self.active_query_request_memo::<UnseenBranchFilesMemo>()
             && let Some(snapshot) = current_snapshot
         {
-            let witness = SelectedSnapshot {
-                snapshot,
-                overlay_digest: current_overlay_digest,
-            };
+            let witness = SelectedSnapshot { snapshot };
             let proof = CertificationProof::from_witness(&witness);
             memo.certification
                 .with(
@@ -17230,35 +20303,72 @@ where
         } else {
             self.csharp_scope_certification()
         };
-        let chosen = match &certification {
-            ScopeCertification::Certified {
-                snapshot,
-                overlay_digest,
-                rows,
-            } if current_snapshot == Some(snapshot)
-                && *overlay_digest == current_overlay_digest =>
+        let fallback;
+        let chosen: Vec<_> = match &certification {
+            ScopeCertification::Certified { snapshot, rows }
+                if current_snapshot == Some(snapshot) =>
             {
                 match file {
-                    Some((path, variant)) => rows.iter().find(|row| {
-                        row.rel_path == path
-                            && variant
-                                == brokk_bifrost_core::gitblob::ParseVariant::Digest(row.variant)
-                    }),
-                    None => rows.iter().min_by(|left, right| {
-                        left.rel_path
-                            .cmp(&right.rel_path)
-                            .then(left.variant.cmp(&right.variant))
-                            .then(left.chains[0].chain.cmp(&right.chains[0].chain))
-                    }),
+                    Some((path, variant)) => rows
+                        .iter()
+                        .filter(|row| {
+                            row.rel_path == path
+                                && variant
+                                    == brokk_bifrost_core::gitblob::ParseVariant::Digest(
+                                        row.variant,
+                                    )
+                        })
+                        .collect(),
+                    None => rows.iter().collect(),
                 }
             }
             ScopeCertification::Certified { .. } | ScopeCertification::Uncertified => {
                 self.refuse_uncertified_csharp_gap_fill();
-                Some(best_effort)
+                if file.is_some() {
+                    best_effort.into_iter().collect()
+                } else {
+                    let overlay = self.csharp_overlay_unseen_branch_census();
+                    let mut merged = rows.as_ref().clone();
+                    if let Some(overlay) = overlay {
+                        merged.retain(|row| {
+                            !overlay
+                                .rows
+                                .iter()
+                                .any(|overlaid| overlaid.rel_path == row.rel_path)
+                        });
+                        merged = Self::csharp_merge_unseen_branch_rows(
+                            merged,
+                            overlay.rows.iter().cloned(),
+                        );
+                    }
+                    let produced_rows = self
+                        .active_query_request_memo::<UnseenBranchFilesMemo>()
+                        .and_then(|memo| {
+                            let proof =
+                                CertificationProof::from_witness(produced_witness.as_ref()?);
+                            memo.produced.read(&proof, |produced| {
+                                produced
+                                    .witnesses
+                                    .iter()
+                                    .filter_map(|(path, variant)| {
+                                        produced.select(Some((
+                                            path,
+                                            brokk_bifrost_core::gitblob::ParseVariant::Digest(
+                                                *variant,
+                                            ),
+                                        )))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .unwrap_or_default();
+                    fallback = Self::csharp_merge_unseen_branch_rows(merged, produced_rows);
+                    fallback.iter().collect()
+                }
             }
         };
-        let Some(chosen) = chosen else { return };
-        let clauses = chosen
+        for chosen in &chosen {
+            let clauses = chosen
             .chains
             .iter()
             .map(|chain| {
@@ -17289,40 +20399,48 @@ where
                 )
             })
             .collect::<Vec<_>>();
-        let unknown_symbols: usize = chosen
-            .chains
-            .iter()
-            .map(|chain| chain.unknown_symbols.len())
-            .sum();
-        let open_reasons: usize = chosen
-            .chains
-            .iter()
-            .map(|chain| chain.open_reasons.len())
-            .sum();
-        let disagreeing_owners: usize = chosen
-            .chains
-            .iter()
-            .map(|chain| chain.disagreeing_owners.len())
-            .sum();
-        let invalid_conditions = chosen
-            .chains
-            .iter()
-            .filter(|chain| chain.invalid_condition)
-            .count();
-        let detail = brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
-            format_args!(
-                "{}: {}: {}",
-                derivation_reason::CSHARP_CONDITIONAL_BRANCH_UNSEEN,
-                chosen.rel_path,
-                clauses.join("; ")
-            ),
-            format_args!(
-                "{}: conditional chains incomplete; unknown_symbol_items={unknown_symbols}, open_configuration_items={open_reasons}, disagreeing_owner_items={disagreeing_owners}, invalid_conditions={invalid_conditions}; omitted_source_context_items=1",
+            let unknown_symbols: usize = chosen
+                .chains
+                .iter()
+                .map(|chain| chain.unknown_symbols.len())
+                .sum();
+            let open_reasons: usize = chosen
+                .chains
+                .iter()
+                .map(|chain| chain.open_reasons.len())
+                .sum();
+            let disagreeing_owners: usize = chosen
+                .chains
+                .iter()
+                .map(|chain| chain.disagreeing_owners.len())
+                .sum();
+            let invalid_conditions = chosen
+                .chains
+                .iter()
+                .filter(|chain| chain.invalid_condition)
+                .count();
+            // The reason label and counts form a bounded summary, so an overlong
+            // path in the context can only shorten itself, never drop them. The
+            // path is never omitted: the formatter marks a shortened one.
+            let summary = format!(
+                "{}: conditional chains incomplete; unknown_symbol_items={unknown_symbols}, open_configuration_items={open_reasons}, disagreeing_owner_items={disagreeing_owners}, invalid_conditions={invalid_conditions}",
                 derivation_reason::CSHARP_CONDITIONAL_BRANCH_UNSEEN
-            ),
-            clauses.iter(),
-        );
-        self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(detail.into()));
+            );
+            let detail = brokk_bifrost_core::bounded_output::bounded_diagnostic_items_with_summary(
+                format_args!(
+                    "{}: {}: {}",
+                    derivation_reason::CSHARP_CONDITIONAL_BRANCH_UNSEEN,
+                    chosen.rel_path,
+                    clauses.join("; ")
+                ),
+                &summary,
+                format_args!("file={}", chosen.rel_path),
+                clauses.iter(),
+            );
+            self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                detail.into_string().into(),
+            ));
+        }
     }
 
     /// The [`ReadKey::File`] naming `file`'s blob as this adapter reads it.
@@ -17333,9 +20451,7 @@ where
         blob: Oid,
         parse_variant: brokk_bifrost_core::gitblob::ParseVariant,
     ) -> crate::analyzer::read_ledger::ReadKey {
-        if crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached()) {
-            self.adapter.record_file_identity_inputs(self, file);
-        }
+        self.record_file_identity_inputs(file);
         crate::analyzer::read_ledger::ReadKey::file(
             self.adapter.language(),
             crate::path_utils::rel_path_string(file),
@@ -17750,6 +20866,141 @@ where
         out
     }
 
+    /// Collect canonical structured imports without warming file memos or
+    /// hydrating unused package qualifiers. Missing rows use point resolution.
+    #[doc(hidden)]
+    pub fn bulk_import_infos_unretained(
+        &self,
+        files: &[ProjectFile],
+        cancellation: &crate::CancellationToken,
+    ) -> HashMap<ProjectFile, UnretainedImportInfos> {
+        assert!(self.adapter.produces_canonical_source_facts());
+        let live = self.live_snapshot();
+        let entries = self.bulk_live_file_entries(files.iter().cloned(), &live);
+        let mut out = HashMap::default();
+        let mut clean = Vec::new();
+        for (file, oid, storage_key) in entries {
+            if cancellation.is_cancelled() {
+                return out;
+            }
+            let Some(key) = self.variant_cache_key(oid, &file) else {
+                continue;
+            };
+            let retained = self
+                .state
+                .dirty_file_state(&key)
+                .or_else(|| self.source_snapshot_file_states.get(&key).cloned())
+                .or_else(|| self.transient_file_state_get(&key));
+            if let Some(state) =
+                retained.filter(|state| state.parse_complete && state.source_facts.is_some())
+            {
+                out.insert(file, UnretainedImportInfos::Retained(state));
+            } else {
+                clean.push((file, key.blob_key(storage_key)));
+            }
+        }
+        if !clean.is_empty() {
+            let facts = self
+                .store_context
+                .store
+                .canonical_import_infos_set_at_snapshots(
+                    self.selected_workspace_snapshots().as_ref(),
+                    &clean,
+                    self.store_context.generations.as_ref(),
+                    cancellation,
+                );
+            if let Ok(Some(facts)) = facts {
+                out.extend(
+                    facts
+                        .into_iter()
+                        .map(|(file, imports)| (file, UnretainedImportInfos::Decoded(imports))),
+                );
+            }
+        }
+        out
+    }
+
+    /// Read package names with the same live and publication rules as import facts.
+    #[doc(hidden)]
+    pub fn bulk_import_packages(
+        &self,
+        files: impl IntoIterator<Item = ProjectFile>,
+    ) -> HashMap<ProjectFile, String> {
+        let live = self.live_snapshot();
+        let entries = self.bulk_live_file_entries(files, &live);
+        let canonical = self.adapter.produces_canonical_source_facts();
+        let mut out = HashMap::default();
+        let mut clean = Vec::new();
+        for (file, oid, storage_key) in entries {
+            let Some(key) = self.variant_cache_key(oid, &file) else {
+                continue;
+            };
+            let retained = if canonical {
+                self.retained_file_state(&file, &key)
+                    .filter(|state| state.source_facts.is_some())
+            } else {
+                self.retry_dirty_file_state(&key, &storage_key)
+            };
+            if let Some(state) = retained {
+                out.insert(file, state.package_name.clone());
+            } else {
+                clean.push((file, key.blob_key(storage_key)));
+            }
+        }
+        if clean.is_empty() {
+            return out;
+        }
+        let packages = self.store_context.store.hydrate_import_packages_by_key(
+            &clean,
+            self.store_context.generations.as_ref(),
+            self.adapter.as_ref(),
+        );
+        let mut packages = self
+            .store_query_or_record(
+                |sink| {
+                    for (file, blob) in &clean {
+                        self.record_selected_file_key(sink, file, blob.oid);
+                    }
+                },
+                packages,
+                "hydrating import packages",
+            )
+            .unwrap_or_default();
+        if !canonical {
+            for (file, blob) in clean {
+                if !packages.contains_key(&file)
+                    && let Some(source) = self.source_for_oid(&file, blob.oid)
+                    && let Some(state) = self.parse_and_store_transient(&file, blob.oid, source)
+                {
+                    packages.insert(file, state.package_name);
+                }
+            }
+        }
+        out.extend(packages);
+        out
+    }
+
+    /// Check the selected live workspace for import facts that cannot be
+    /// indexed by a structured path. Dirty facts supersede stored rows.
+    #[doc(hidden)]
+    pub fn has_java_pathless_import_gap(
+        &self,
+        universe: &ReverseReferenceUniverse,
+        paths: Option<HashSet<String>>,
+        cancellation: &CancellationToken,
+    ) -> bool {
+        if cancellation.is_cancelled() || universe.unavailable_file || universe.dirty_import_gap {
+            return true;
+        }
+        let Some(paths) = paths else {
+            return true;
+        };
+        paths.into_iter().any(|path| {
+            let file = ProjectFile::new(self.project.root().to_path_buf(), path);
+            !universe.dirty_files.contains(&file)
+        })
+    }
+
     #[doc(hidden)]
     /// Prefilter a broad reverse-reference universe with persisted structured
     /// import and lexical identifier indexes. The answer is intentionally a
@@ -17762,33 +21013,170 @@ where
         type_identifiers: &HashSet<String>,
         cancellation: &CancellationToken,
     ) -> HashSet<ProjectFile> {
+        let Some(universe) = self.reverse_reference_universe(cancellation) else {
+            return HashSet::default();
+        };
+        self.reverse_reference_candidates_in_universe(
+            &universe,
+            explicit_import_segments,
+            wildcard_import_segments,
+            type_identifiers,
+            cancellation,
+        )
+        .0
+    }
+
+    /// Batch JVM import segment lookups against one call-local universe.
+    #[doc(hidden)]
+    pub fn jvm_import_segment_candidates(
+        &self,
+        segments: &[Vec<String>],
+        inventory: &[ProjectFile],
+        cancellation: &CancellationToken,
+    ) -> Option<(HashSet<ProjectFile>, bool)> {
+        let universe = self.reverse_reference_universe_for_inventory(inventory, cancellation)?;
+        let all_segments: HashSet<_> = segments.iter().flatten().cloned().collect();
+        self.record_reads(|sink| {
+            for segment in &all_segments {
+                sink.push(ReadKey::index(IndexFamily::ImportPathSegment, segment));
+            }
+        });
+        let mut chosen = HashSet::default();
+        let packages = if universe.dirty_files.is_empty() && !universe.unavailable_file {
+            segments
+        } else {
+            chosen.extend(
+                segments
+                    .iter()
+                    .filter_map(|package| package.last().cloned()),
+            );
+            &[]
+        };
+        if chosen.is_empty() && packages.is_empty() {
+            chosen.insert(String::new());
+        }
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        // Probe and seek once in the same selected workspace read transaction.
+        let mut result = universe.dirty_files.clone();
+        let gaps = self.jvm_reverse_candidates_in_universe(
+            &universe,
+            &mut result,
+            (&chosen, &chosen),
+            &HashSet::default(),
+            packages,
+            cancellation,
+        );
+        // The selected inventory is authoritative even when the live map is cold.
+        let complete = !cancellation.is_cancelled()
+            && !universe.unavailable_file
+            && !universe.dirty_import_gap
+            && gaps.is_some_and(|paths| {
+                paths.into_iter().all(|path| {
+                    let file = ProjectFile::new(self.project.root().to_path_buf(), path);
+                    universe.dirty_files.contains(&file)
+                })
+            });
+        Some((result, complete && !cancellation.is_cancelled()))
+    }
+
+    /// Collect the live workspace inputs shared by reverse-reference lookups.
+    #[doc(hidden)]
+    pub fn reverse_reference_universe(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Option<ReverseReferenceUniverse> {
         let live = self.live_snapshot();
-        let mut result = HashSet::default();
+        let snapshots = self.selected_workspace_snapshots();
+        let java = self.adapter.language() == Language::Java;
+        let selection_mismatch = java
+            && match snapshots.get("java") {
+                Some(selected) => {
+                    self.indexed_java_snapshot.as_ref() != Some(selected)
+                        || self.store_context.generations.get("java") != Some(&selected.generation)
+                        || selected.workspace_id != self.store_context.workspace_id
+                }
+                None => true,
+            };
+        let mut dirty_files = HashSet::default();
+        let mut dirty_import_gap = false;
+        let mut unavailable_file = selection_mismatch;
         let mut clean_languages = HashSet::default();
         for file in live.all_paths().cloned() {
             if cancellation.is_cancelled() {
-                return HashSet::default();
+                return None;
             }
             if !self.adapter_owns_file(&file, &live) {
                 continue;
             }
             let Some(oid) = self.resolve_live_oid_for_file(&file) else {
+                unavailable_file = true;
                 continue;
             };
             let storage_key = self.adapter.storage_language_key_for_file(&file);
             let Some(key) = self.variant_cache_key(oid, &file) else {
+                unavailable_file = true;
                 continue;
             };
-            if self.retry_dirty_file_state(&key, storage_key).is_some() {
+            let indexed_oid = self.indexed_live_snapshot.oid_for_path(&file);
+            let differs_from_selected = java && indexed_oid != Some(oid);
+            if java && indexed_oid.is_none() {
+                unavailable_file = true;
+            }
+            if let Some(state) = self.retry_dirty_file_state(&key, storage_key) {
+                dirty_import_gap |= !state.parse_complete
+                    || state.source_facts.is_none()
+                    || state.imports.iter().any(|import| import.path.is_none());
                 // Dirty states are rare and have no guaranteed persisted row.
                 // Admit them conservatively; the structured resolver below
                 // performs the exact test from their in-memory facts.
-                result.insert(file);
+                dirty_files.insert(file);
+            } else if differs_from_selected || selection_mismatch {
+                // Selected rows describe different content. Admit the live file
+                // conservatively, and inspect its content-keyed import facts.
+                let retained = self.retained_file_state(&file, &key);
+                if let Some(state) = retained.filter(|state| state.source_facts.is_some()) {
+                    dirty_import_gap |= !state.parse_complete
+                        || state.imports.iter().any(|import| import.path.is_none());
+                } else {
+                    let facts = self.bulk_import_facts(std::iter::once(file.clone()));
+                    match facts.get(&file) {
+                        Some(facts) => {
+                            dirty_import_gap |=
+                                facts.imports.iter().any(|import| import.path.is_none())
+                        }
+                        None => unavailable_file = true,
+                    }
+                }
+                dirty_files.insert(file);
             } else {
                 clean_languages.insert(storage_key.to_string());
             }
         }
 
+        Some(ReverseReferenceUniverse {
+            live,
+            snapshots,
+            dirty_files,
+            dirty_import_gap,
+            unavailable_file,
+            clean_languages,
+        })
+    }
+
+    /// Run the keyed lookup against previously collected workspace inputs.
+    #[doc(hidden)]
+    pub fn reverse_reference_candidates_in_universe(
+        &self,
+        universe: &ReverseReferenceUniverse,
+        explicit_import_segments: &HashSet<String>,
+        wildcard_import_segments: &HashSet<String>,
+        type_identifiers: &HashSet<String>,
+        cancellation: &CancellationToken,
+    ) -> (HashSet<ProjectFile>, Option<HashSet<String>>) {
+        let live = &universe.live;
+        let mut result = universe.dirty_files.clone();
         self.record_reads(|sink| {
             for segment in explicit_import_segments
                 .iter()
@@ -17800,24 +21188,31 @@ where
                 sink.push(ReadKey::index(IndexFamily::ReferenceIdentifier, identifier));
             }
         });
-        for lang in clean_languages {
+        let mut gap_paths = None;
+        let mut languages = universe.clean_languages.clone();
+        if self.adapter.language() == Language::Java {
+            languages.insert(self.adapter.language().config_label().to_owned());
+        }
+        for lang in &languages {
             if cancellation.is_cancelled() {
-                return HashSet::default();
+                return (HashSet::default(), None);
             }
-            let Some(generation) = self.store_context.generations.get(&lang).copied() else {
+            let Some(generation) = self.store_context.generations.get(lang).copied() else {
                 // A missing generation is an analyzer/store consistency error.
                 // Conservatively retain the group so the optimization cannot
                 // change a relevance answer.
                 result.extend(
                     live.all_paths()
-                        .filter(|file| self.adapter.storage_language_key_for_file(file) == lang)
+                        .filter(|file| {
+                            self.adapter.storage_language_key_for_file(file) == lang.as_str()
+                        })
                         .cloned(),
                 );
                 continue;
             };
             let matches = self.store_context.store.reverse_reference_candidate_paths(
-                self.selected_workspace_snapshots().as_ref(),
-                &lang,
+                universe.snapshots.as_ref(),
+                lang,
                 generation,
                 explicit_import_segments,
                 wildcard_import_segments,
@@ -17825,7 +21220,10 @@ where
                 cancellation,
             );
             match matches {
-                Ok(matches) => {
+                Ok((matches, gaps)) => {
+                    if gaps.is_some() {
+                        gap_paths = gaps;
+                    }
                     result.extend(matches.into_iter().map(|rel_path| {
                         ProjectFile::new(self.project.root().to_path_buf(), rel_path)
                     }));
@@ -17834,13 +21232,196 @@ where
                     self.record_store_error(error.context("prefiltering reverse references"));
                     result.extend(
                         live.all_paths()
-                            .filter(|file| self.adapter.storage_language_key_for_file(file) == lang)
+                            .filter(|file| {
+                                self.adapter.storage_language_key_for_file(file) == lang.as_str()
+                            })
                             .cloned(),
                     );
                 }
             }
         }
-        result
+        (result, gap_paths)
+    }
+
+    fn reverse_reference_universe_for_inventory(
+        &self,
+        inventory: &[ProjectFile],
+        cancellation: &CancellationToken,
+    ) -> Option<ReverseReferenceUniverse> {
+        let live = self.live_snapshot();
+        let snapshots = self.selected_workspace_snapshots();
+        let jvm = matches!(
+            self.adapter.language(),
+            Language::Java | Language::Kotlin | Language::Scala
+        );
+        let label = self.adapter.language().config_label();
+        let selection_mismatch = jvm
+            && match snapshots.get(label) {
+                Some(selected) => {
+                    self.indexed_reverse_snapshots.get(label) != Some(selected)
+                        || self.store_context.generations.get(label) != Some(&selected.generation)
+                        || selected.workspace_id != self.store_context.workspace_id
+                }
+                None => true,
+            };
+        let mut dirty_files = HashSet::default();
+        let mut dirty_import_gap = false;
+        let mut unavailable_file = selection_mismatch;
+        let mut clean_languages = HashSet::default();
+        // Cross-language callers supply the captured inventory: a newly selected
+        // path may share an indexed blob without appearing in the live map.
+        // The same-language Java counterpart is tracked in #19345.
+        for file in live.all_paths().cloned().chain(
+            inventory
+                .iter()
+                .filter(|file| live.oid_for_path(file).is_none())
+                .cloned(),
+        ) {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            if !self.adapter_owns_file(&file, &live) {
+                continue;
+            }
+            let Some(oid) = self.resolve_live_oid_for_file(&file) else {
+                unavailable_file = true;
+                continue;
+            };
+            let storage_key = self.adapter.storage_language_key_for_file(&file);
+            let Some(key) = self.variant_cache_key(oid, &file) else {
+                unavailable_file = true;
+                continue;
+            };
+            let indexed_oid = self.indexed_live_snapshot.oid_for_path(&file);
+            let differs_from_selected = jvm && indexed_oid != Some(oid);
+            if let Some(state) = self.retry_dirty_file_state(&key, storage_key) {
+                dirty_import_gap |= !state.parse_complete
+                    || state.source_facts.is_none()
+                    || state.imports.iter().any(|import| import.path.is_none());
+                // Dirty states are rare and have no guaranteed persisted row.
+                // Admit them conservatively; the structured resolver below
+                // performs the exact test from their in-memory facts.
+                dirty_files.insert(file);
+            } else if differs_from_selected || selection_mismatch {
+                // Selected rows describe different content. Admit the live file
+                // conservatively, and inspect its content-keyed import facts.
+                let retained = self.retained_file_state(&file, &key);
+                if let Some(state) = retained.filter(|state| state.source_facts.is_some()) {
+                    dirty_import_gap |= !state.parse_complete
+                        || state.imports.iter().any(|import| import.path.is_none());
+                } else {
+                    let facts = self.bulk_import_facts(std::iter::once(file.clone()));
+                    match facts.get(&file) {
+                        Some(facts) => {
+                            dirty_import_gap |=
+                                facts.imports.iter().any(|import| import.path.is_none())
+                        }
+                        None => unavailable_file = true,
+                    }
+                }
+                dirty_files.insert(file);
+            } else {
+                clean_languages.insert(storage_key.to_string());
+            }
+        }
+
+        Some(ReverseReferenceUniverse {
+            live,
+            snapshots,
+            dirty_files,
+            dirty_import_gap,
+            unavailable_file,
+            clean_languages,
+        })
+    }
+
+    fn jvm_reverse_candidates_in_universe(
+        &self,
+        universe: &ReverseReferenceUniverse,
+        result: &mut HashSet<ProjectFile>,
+        import_segments: (&HashSet<String>, &HashSet<String>),
+        type_identifiers: &HashSet<String>,
+        package_segments: &[Vec<String>],
+        cancellation: &CancellationToken,
+    ) -> Option<HashSet<String>> {
+        let live = &universe.live;
+        let (explicit_import_segments, wildcard_import_segments) = import_segments;
+        self.record_reads(|sink| {
+            for segment in explicit_import_segments
+                .iter()
+                .chain(wildcard_import_segments)
+            {
+                sink.push(ReadKey::index(IndexFamily::ImportPathSegment, segment));
+            }
+            for identifier in type_identifiers {
+                sink.push(ReadKey::index(IndexFamily::ReferenceIdentifier, identifier));
+            }
+        });
+        let mut gap_paths = HashSet::default();
+        let mut inventories_complete = true;
+        let mut languages = universe.clean_languages.clone();
+        if matches!(
+            self.adapter.language(),
+            Language::Java | Language::Kotlin | Language::Scala
+        ) {
+            languages.insert(self.adapter.language().config_label().to_owned());
+        }
+        for lang in &languages {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            let Some(generation) = self.store_context.generations.get(lang).copied() else {
+                inventories_complete = false;
+                // A missing generation is an analyzer/store consistency error.
+                // Conservatively retain the group so the optimization cannot
+                // change a relevance answer.
+                result.extend(
+                    live.all_paths()
+                        .filter(|file| {
+                            self.adapter.storage_language_key_for_file(file) == lang.as_str()
+                        })
+                        .cloned(),
+                );
+                continue;
+            };
+            let matches = self
+                .store_context
+                .store
+                .jvm_reverse_reference_candidate_paths(
+                    universe.snapshots.as_ref(),
+                    lang,
+                    generation,
+                    explicit_import_segments,
+                    wildcard_import_segments,
+                    type_identifiers,
+                    package_segments,
+                    cancellation,
+                );
+            match matches {
+                Ok((matches, gaps)) => {
+                    if let Some(gaps) = gaps {
+                        gap_paths.extend(gaps);
+                    } else {
+                        inventories_complete = false;
+                    }
+                    result.extend(matches.into_iter().map(|rel_path| {
+                        ProjectFile::new(self.project.root().to_path_buf(), rel_path)
+                    }));
+                }
+                Err(error) => {
+                    inventories_complete = false;
+                    self.record_store_error(error.context("prefiltering reverse references"));
+                    result.extend(
+                        live.all_paths()
+                            .filter(|file| {
+                                self.adapter.storage_language_key_for_file(file) == lang.as_str()
+                            })
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        inventories_complete.then_some(gap_paths)
     }
 
     /// Seed-directed identifier candidates from the persisted live workspace.
@@ -17966,6 +21547,10 @@ where
         file: &ProjectFile,
         max_source_bytes: Option<usize>,
     ) -> Result<Option<ResolvedPreparedSource>, PreparedSourceFailure> {
+        if self.live_oid_path_denied(file) {
+            self.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file.clone()));
+            return Ok(None);
+        }
         let prepared_sources = self.active_query_cache_handle(|cache| &cache.prepared_sources);
         if let Some(prepared_sources) = prepared_sources.as_ref()
             && let Some(cached) = prepared_sources
@@ -17994,38 +21579,78 @@ where
         }
 
         let (resolved, admitted) = RequestRead::try_capture(self, || {
-            let snapshot = match max_source_bytes {
-                Some(limit) => self.project.read_source_snapshot_limited(file, limit),
-                None => self.project.read_source_snapshot(file).map(Some),
-            };
-            let snapshot = match snapshot {
-                Ok(Some(snapshot)) => Some(snapshot),
-                Ok(None) => {
-                    let limit =
-                        max_source_bytes.expect("only a bounded source read returns no snapshot");
-                    let refused =
-                        brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
-                            limit, limit,
-                        )
-                        .try_allow(1)
-                        .expect_err("a source longer than the limit never fits it");
-                    return Err(PreparedSourceFailure::Exceeded(
-                        PreparedSyntaxLimitExceeded {
-                            minimum_source_bytes: limit.saturating_add(1),
-                            refused,
-                        },
-                    ));
-                }
-                Err(error) => {
-                    self.record_source_read_failure(file, &error);
-                    if error.get_ref().is_some_and(|cause| {
-                        cause.is::<brokk_bifrost_core::analyzer::project::BinarySourceRejection>()
-                    }) {
+            let snapshot = if self.pinned_no_live_disk_fallback {
+                // A pinned view of a live project has no current-source
+                // fallback: the working tree may already describe a later
+                // generation. Check the retained length or Git object header
+                // against `max_source_bytes` before loading the blob body, and
+                // fail closed otherwise.
+                match self.pinned_source_record_limited(file, max_source_bytes) {
+                    PinnedSourceLookup::Loaded(snapshot) => Some(snapshot),
+                    PinnedSourceLookup::Exceeded => {
+                        let limit = max_source_bytes
+                            .expect("only a bounded source read exceeds a byte limit");
+                        let refused =
+                            brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
+                                limit, limit,
+                            )
+                            .try_allow(1)
+                            .expect_err("a source longer than the limit never fits it");
+                        return Err(PreparedSourceFailure::Exceeded(
+                            PreparedSyntaxLimitExceeded {
+                                minimum_source_bytes: limit.saturating_add(1),
+                                refused,
+                            },
+                        ));
+                    }
+                    PinnedSourceLookup::Binary => {
                         return Err(PreparedSourceFailure::Refused(
                             SourceAdmissionRefusal::Binary,
                         ));
                     }
-                    None
+                    PinnedSourceLookup::Unavailable => {
+                        self.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(
+                            file.clone(),
+                        ));
+                        return Ok(None);
+                    }
+                }
+            } else {
+                let snapshot = match max_source_bytes {
+                    Some(limit) => self.project.read_source_snapshot_limited(file, limit),
+                    None => self.project.read_source_snapshot(file).map(Some),
+                };
+                match snapshot {
+                    Ok(Some(snapshot)) => Some(snapshot),
+                    Ok(None) => {
+                        let limit = max_source_bytes
+                            .expect("only a bounded source read returns no snapshot");
+                        let refused =
+                            brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
+                                limit, limit,
+                            )
+                            .try_allow(1)
+                            .expect_err("a source longer than the limit never fits it");
+                        return Err(PreparedSourceFailure::Exceeded(
+                            PreparedSyntaxLimitExceeded {
+                                minimum_source_bytes: limit.saturating_add(1),
+                                refused,
+                            },
+                        ));
+                    }
+                    Err(error) => {
+                        self.record_source_read_failure(file, &error);
+                        if error.get_ref().is_some_and(|cause| {
+                            cause
+                                .is::<brokk_bifrost_core::analyzer::project::BinarySourceRejection>(
+                                )
+                        }) {
+                            return Err(PreparedSourceFailure::Refused(
+                                SourceAdmissionRefusal::Binary,
+                            ));
+                        }
+                        None
+                    }
                 }
             };
             // The snapshot carries the raw disk identity alongside its decoded
@@ -18050,7 +21675,31 @@ where
         Ok(resolved)
     }
 
+    fn live_oid_path_denied(&self, file: &ProjectFile) -> bool {
+        self.state.live_oid_incomplete.contains(file)
+            || self
+                .state
+                .live_oid_refusals
+                .lock()
+                .expect("live OID refusal mutex poisoned")
+                .contains_key(file)
+    }
+
+    fn live_oid_inventory_incomplete(&self) -> bool {
+        !self.state.live_oid_incomplete.is_empty()
+            || !self
+                .state
+                .live_oid_refusals
+                .lock()
+                .expect("live OID refusal mutex poisoned")
+                .is_empty()
+    }
+
     fn resolve_live_source_for_file(&self, file: &ProjectFile) -> Option<ResolvedLiveSource> {
+        if self.live_oid_path_denied(file) {
+            self.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file.clone()));
+            return None;
+        }
         // The snapshot holds answers without their receipts, so it answers only a
         // caller that no ledger observes. An observed caller takes the memo below,
         // which replays each file's overlay membership and OID reads (#12681).
@@ -18072,7 +21721,7 @@ where
             return source.replay(self);
         }
         #[cfg(any(test, feature = "test-support"))]
-        if !self.project.has_overlay(file) {
+        {
             *self
                 .live_oid_validation_counts
                 .lock()
@@ -18080,12 +21729,10 @@ where
                 .entry(file.clone())
                 .or_default() += 1;
         }
+        let mut witness_changed = false;
         let (source, admitted) = RequestRead::capture(self, || {
-            if self.project.has_overlay(file) {
-                // Keep identity and text from one admitted snapshot. Resolving an
-                // OID from separately read text would capture the overlay twice.
-                self.resolve_prepared_source_unbounded(file)
-                    .map(|source| ResolvedLiveSource { oid: source.oid })
+            if let Some(oid) = self.project.revision_blob_oid(file) {
+                Some(ResolvedLiveSource { oid })
             } else if let Some(oid) = self
                 .store_context
                 .live_paths
@@ -18093,29 +21740,97 @@ where
                 .validated_oid_for_path(file)
             {
                 Some(ResolvedLiveSource { oid })
+            } else if let Some(oid) = self
+                .store_context
+                .revision_blobs
+                .as_deref()
+                .and_then(|blobs| blobs.oid_for(file))
+            {
+                Some(ResolvedLiveSource { oid })
+            } else if self.project.host_external_context().is_some() {
+                match self.project.read_file_snapshot(file) {
+                    Ok(snapshot) => Some(ResolvedLiveSource {
+                        oid: snapshot.oid(),
+                    }),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => {
+                        self.record_source_read_failure(file, &error);
+                        None
+                    }
+                }
             } else {
-                match brokk_bifrost_core::gitblob::contained_working_tree_file_oid(
-                    file.root(),
-                    file.rel_path(),
+                let owner = match owning_live_file(self.project.as_ref(), file) {
+                    Ok(owner) => owner,
+                    Err(reason) => {
+                        self.state
+                            .live_oid_listing_witnesses
+                            .lock()
+                            .expect("listing witness mutex poisoned")
+                            .remove(file);
+                        let prev = self
+                            .state
+                            .live_oid_refusals
+                            .lock()
+                            .expect("live OID refusal mutex poisoned")
+                            .insert(file.clone(), reason.clone());
+                        if prev.as_deref() != Some(reason.as_str()) {
+                            witness_changed = true;
+                        }
+                        return None;
+                    }
+                };
+                let root =
+                    match brokk_bifrost_core::contained_read::ContainedRoot::open(owner.root()) {
+                        Ok(root) => root,
+                        Err(error) => {
+                            self.record_source_read_failure(file, &error);
+                            return None;
+                        }
+                    };
+                match brokk_bifrost_core::gitblob::contained_working_tree_file_oid_in_root(
+                    &root,
+                    owner.rel_path(),
                 ) {
                     Ok(oid) => oid.map(|oid| ResolvedLiveSource { oid }),
                     // Only an absent path can use its staged identity.
                     Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
+                        if brokk_bifrost_core::contained_read::refusal(&error).is_none()
+                            && matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) =>
                     {
                         self.git_index_oid_for_file(file)
                             .map(|oid| ResolvedLiveSource { oid })
                     }
                     Err(error) => {
+                        if let Some(reason) = brokk_bifrost_core::contained_read::refusal(&error) {
+                            let formatted = format!("live OID refused: {reason}");
+                            self.state
+                                .live_oid_listing_witnesses
+                                .lock()
+                                .expect("listing witness mutex poisoned")
+                                .remove(file);
+                            let prev = self
+                                .state
+                                .live_oid_refusals
+                                .lock()
+                                .expect("live OID refusal mutex poisoned")
+                                .insert(file.clone(), formatted.clone());
+                            if prev.as_deref() != Some(formatted.as_str()) {
+                                witness_changed = true;
+                            }
+                        }
                         self.record_source_read_failure(file, &error);
                         None
                     }
                 }
             }
         });
+        if witness_changed {
+            self.state
+                .account_live_oid_witnesses(self.store_context.store.retention_budget());
+        }
         if let (Some(admitted), Some(live_sources)) = (admitted, live_sources.as_ref()) {
             live_sources
                 .write()
@@ -18131,15 +21846,23 @@ where
     /// Existence on disk or in the Git index does not select a path.
     #[doc(hidden)]
     pub fn selected_source_membership(&self, file: &ProjectFile) -> SelectedSourceMembership {
-        use brokk_bifrost_core::analyzer::project::omission_may_hide_source;
-
+        if self.live_oid_path_denied(file) {
+            return SelectedSourceMembership::Unavailable;
+        }
         if let Some(oid) = self.live_snapshot().oid_for_path(file) {
             return SelectedSourceMembership::Selected(oid);
         }
+        self.generation_miss_membership(file)
+    }
+
+    fn generation_miss_membership(&self, file: &ProjectFile) -> SelectedSourceMembership {
+        use brokk_bifrost_core::analyzer::project::omission_may_hide_source;
+
         let Some(membership) = self.store_context.membership.as_deref() else {
             return SelectedSourceMembership::Unavailable;
         };
-        let Ok((files, omissions)) = membership.listing() else {
+        let Ok((files, omissions, _)) = membership.listing().map(SharedWorkspaceFileListing::parts)
+        else {
             return SelectedSourceMembership::Unavailable;
         };
         // The raw workspace listing also serves file tools, so it can include
@@ -18186,6 +21909,41 @@ where
     #[doc(hidden)]
     pub fn resolve_live_oid_for_file(&self, file: &ProjectFile) -> Option<Oid> {
         self.admit_query_package_identity(file)?;
+        if self.pinned_no_live_disk_fallback {
+            // This view answers one frozen generation. Revalidating a path
+            // against the working tree would either return a newer identity
+            // (whose bytes this view does not have) or spend a stat and a hash
+            // to prove an edit the pin already covers. Only record absence
+            // when the generation's own membership proves the path absent;
+            // denied, refused, listed-but-unindexed, or omitted paths must
+            // fail closed as unavailable instead of recording a negative
+            // dependency.
+            if self.live_oid_path_denied(file) {
+                self.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(
+                    file.clone(),
+                ));
+                return None;
+            }
+            if let Some(oid) = self.indexed_live_snapshot.oid_for_path(file) {
+                return Some(oid);
+            }
+            match self.generation_miss_membership(file) {
+                SelectedSourceMembership::Absent => {
+                    self.record_reads(|sink| {
+                        sink.push(ReadKey::path_absent(
+                            self.adapter.language(),
+                            crate::path_utils::rel_path_string(file),
+                        ));
+                    });
+                }
+                SelectedSourceMembership::Unavailable | SelectedSourceMembership::Selected(_) => {
+                    self.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(
+                        file.clone(),
+                    ));
+                }
+            }
+            return None;
+        }
         match self.resolve_live_source_for_file(file) {
             Some(source) => Some(source.oid),
             None => {
@@ -18215,8 +21973,85 @@ where
             .flatten()
     }
 
+    /// The exact snapshot this pinned view holds for `file`, checking
+    /// `max_source_bytes` against retained lengths or the Git ODB header
+    /// before loading or decoding the blob body.
+    ///
+    /// Retained bytes are tried first by the indexed identity, then the object
+    /// database by that same OID. A pinned view never reads the working tree.
+    fn pinned_source_record_limited(
+        &self,
+        file: &ProjectFile,
+        max_source_bytes: Option<usize>,
+    ) -> PinnedSourceLookup {
+        let Some(pinned) = self.pinned_source_bytes.as_ref() else {
+            return PinnedSourceLookup::Unavailable;
+        };
+        let Some(oid) = self
+            .indexed_live_snapshot
+            .oid_for_path(file)
+            .or_else(|| pinned.oid_for(file))
+        else {
+            return PinnedSourceLookup::Unavailable;
+        };
+        if let Some(record) = pinned.pinned(file, oid).or_else(|| pinned.pinned_oid(oid)) {
+            if max_source_bytes.is_some_and(|limit| record.byte_len > limit) {
+                return PinnedSourceLookup::Exceeded;
+            }
+            return PinnedSourceLookup::Loaded(record.snapshot.clone());
+        }
+        let Some(repo) = gitblob::discover(self.project.root()) else {
+            return PinnedSourceLookup::Unavailable;
+        };
+        if let Some(limit) = max_source_bytes {
+            let Ok(odb) = repo.odb() else {
+                return PinnedSourceLookup::Unavailable;
+            };
+            let Ok((size, kind)) = odb.read_header(oid) else {
+                return PinnedSourceLookup::Unavailable;
+            };
+            if kind != ObjectType::Blob {
+                return PinnedSourceLookup::Unavailable;
+            }
+            if size > limit {
+                return PinnedSourceLookup::Exceeded;
+            }
+        }
+        let Ok(bytes) = gitblob::read_blob(&repo, &oid.to_string()) else {
+            return PinnedSourceLookup::Unavailable;
+        };
+        if max_source_bytes.is_some_and(|limit| bytes.len() > limit) {
+            return PinnedSourceLookup::Exceeded;
+        }
+        match ProjectSourceSnapshot::disk_bytes(bytes) {
+            Ok(snapshot) => PinnedSourceLookup::Loaded(snapshot),
+            Err(error)
+                if error.get_ref().is_some_and(|cause| {
+                    cause.is::<brokk_bifrost_core::analyzer::project::BinarySourceRejection>()
+                }) =>
+            {
+                PinnedSourceLookup::Binary
+            }
+            Err(_) => PinnedSourceLookup::Unavailable,
+        }
+    }
+
     #[doc(hidden)]
     pub fn source_for_oid(&self, file: &ProjectFile, oid: Oid) -> Option<String> {
+        // A pinned view of a live project answers from the bytes it already
+        // owns and from the object database. Reading the project again would
+        // pair another generation's bytes with this generation's OIDs after a
+        // concurrent edit, which is exactly the contamination a pin prevents.
+        if self.pinned_no_live_disk_fallback {
+            if let Some(pinned) = self.pinned_source_bytes.as_ref()
+                && let Some(source) = pinned
+                    .source_for(file, oid)
+                    .or_else(|| pinned.source_for_oid(oid))
+            {
+                return Some(source.to_owned());
+            }
+            return self.source_from_git_blob(oid);
+        }
         let pending_error = match self.project.read_source_snapshot(file) {
             Ok(snapshot) if snapshot.oid() == oid => {
                 return Some(snapshot.source().to_owned());
@@ -18255,7 +22090,9 @@ where
         // These counts are fixed per source, unlike the parser's wall-clock deadline.
         if matches!(reason, SourceAdmissionRefusal::Budget { .. }) {
             self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
-                format!("fixed source admission limit for {file:?}: {reason}").into_boxed_str(),
+                format!("fixed source admission limit for {file:?}: {reason}")
+                    .into_boxed_str()
+                    .into(),
             ));
             return;
         }
@@ -18264,7 +22101,7 @@ where
             SourceAdmissionRefusal::Binary | SourceAdmissionRefusal::StructuralLine { .. }
         ) {
             self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
-                format!("{file:?}: {reason}").into_boxed_str(),
+                format!("{file:?}: {reason}").into(),
             ));
         } else {
             self.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file.clone()));
@@ -18312,10 +22149,8 @@ where
                     }
                     Err(AdmissionStop::TimedOut) => {
                         self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                            reason: "source_admission_deadline",
-                            cause: Some(
-                                crate::analyzer::read_ledger::DerivationExecutionCause::Budget,
-                            ),
+                            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget("source_admission_deadline"),
+                            scope: QueryReadIncomplete::GLOBAL_STOP,
                         });
                         return true;
                     }
@@ -18384,7 +22219,7 @@ where
         );
         let (storage_key, generation) = self.storage_key_and_generation(file)?;
         let mut parser = Self::build_parser(self.adapter.parser_language());
-        let analyzed = self.analyze_query_source(&mut parser, file, source)?;
+        let analyzed = self.analyze_query_source(&mut parser, file, source, oid)?;
         let state = &analyzed.state;
         let key = self.variant_cache_key(oid, file)?;
         match Self::write_parsed_blob_with_retries(
@@ -18442,19 +22277,27 @@ where
         Some(analyzed.state)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn parse_and_store_transient_for_test(
+        &self,
+        file: &ProjectFile,
+        oid: Oid,
+        source: String,
+    ) -> Option<FileState> {
+        self.parse_and_store_transient(file, oid, source)
+    }
+
     /// Classify the identity just derived for `file`'s current source.
     ///
-    /// An unsaved overlay is an overlay entry: no disk stat describes it. A
-    /// file read from disk with a Git identity source behind it is a
+    /// A file read from disk with a Git identity source behind it is a
     /// filesystem entry, whose liveness that source can invalidate. Without
     /// that source the identity was hashed here, and nothing else will notice
     /// a later edit on this analyzer's behalf, so the entry stays live for the
     /// generation that indexed it while still carrying a capture stat for
     /// content reuse.
     fn live_entry_for_source(&self, file: &ProjectFile, oid: Oid) -> LivePathEntry {
-        if self.project.has_overlay(file) {
-            LivePathEntry::overlay(file.clone(), oid)
-        } else if self.store_context.liveness.is_some() {
+        if self.store_context.liveness.is_some() {
             LivePathEntry::filesystem(file.clone(), oid)
         } else {
             LivePathEntry::filesystem_hashed(file.clone(), oid)
@@ -18463,17 +22306,13 @@ where
 
     /// A conservative, store-free proof used to prune empty definition delegates.
     /// Live paths are per-language and include structurally claimed files. Keep
-    /// incomplete inventories and request overlays on the normal query path:
-    /// their absence cannot be established from the indexed snapshot alone.
+    /// incomplete inventories on the normal query path: their absence cannot be
+    /// established from the indexed snapshot alone.
     #[doc(hidden)]
     pub fn definition_sources_may_exist(&self) -> bool {
         !self.workspace_package_inventory_complete()
             || self.indexed_live_snapshot.all_paths().next().is_some()
             || self.live_snapshot().all_paths().next().is_some()
-            || self
-                .project
-                .overlay_content()
-                .is_some_and(|content| !content.entries().is_empty())
     }
 
     #[doc(hidden)]
@@ -18509,10 +22348,11 @@ where
                     let Some(oid) = self.live_snapshot().oid_for_path(file) else {
                         continue;
                     };
-                    let Ok(source) = self.project.read_source(file) else {
+                    let Ok(snapshot) = self.project.read_source_snapshot(file) else {
                         continue;
                     };
-                    if self.content_oid_of(file, &source) != Some(oid) {
+                    let source = snapshot.source();
+                    if snapshot.oid() != oid {
                         continue;
                     }
                     let storage_key = self.adapter.storage_language_key_for_file(file);
@@ -18523,7 +22363,7 @@ where
                     if !claimed.insert(self.path_blob_key(oid, storage_key, file)) {
                         continue;
                     }
-                    let parse = match self.path_parse_for_source(file, &source) {
+                    let parse = match self.path_parse_for_source_with_oid(file, source, Some(oid)) {
                         Ok(parse) => parse,
                         Err(error) => {
                             self.record_store_error(error);
@@ -18535,7 +22375,7 @@ where
                         .get(storage_key)
                         .map(|snapshot| {
                             self.adapter
-                                .snapshot_parse_configuration(&self.store_context.store, snapshot)
+                                .snapshot_parse_configuration(&*self.store_context.store, snapshot)
                         })
                         .transpose()
                     {
@@ -18551,7 +22391,7 @@ where
                         variant: parse.variant,
                     };
                     let input = configuration.map(|configuration| PreparedPathInput {
-                        source: Some(Arc::from(source)),
+                        source: Some(snapshot),
                         parse,
                         configuration,
                     });
@@ -18597,7 +22437,7 @@ where
                     None,
                     &self.store_context,
                     |file, outcome| {
-                        if let Some((_, _, Some(error))) = outcome {
+                        if let Ok(Some((_, _, Some(error)))) = outcome {
                             self.record_store_error(error.into_error().context(format!(
                                 "persisting live blob during catch-up for {file:?}"
                             )));
@@ -18657,6 +22497,94 @@ where
     #[doc(hidden)]
     pub fn analyzer_store(&self) -> &Arc<AnalyzerStore> {
         &self.store_context.store
+    }
+
+    /// The files this analyzer indexed for its language, read from the
+    /// in-memory live-path snapshot.
+    ///
+    /// Unlike [`crate::analyzer::CodeUnitIndex::analyzed_files_for_language`]
+    /// this performs no filesystem validation, takes no store listing fence,
+    /// and records no membership read, so build-phase semantic IR ensure can
+    /// enumerate its inputs without leaking into a caller's read ledger.
+    ///
+    /// Retained source-admission refusals and live-OID refusals are excluded
+    /// because they have no parsed publication. `semantic_ir_backfill` further
+    /// restricts persisted candidates to blobs with an admitted canonical
+    /// source publication, so a withdrawn or corrupt source cannot block
+    /// healthy siblings of the same language.
+    #[doc(hidden)]
+    pub fn indexed_files_for_semantic_ir(&self) -> Vec<ProjectFile> {
+        let live = self.store_context.live_paths.snapshot();
+        let mut files = live
+            .all_paths()
+            .filter_map(|file| self.rebase_live_file_to_project_root(file))
+            .filter(|file| self.adapter_owns_file(file, &live))
+            // A retained source admission refusal keeps its live OID but has
+            // no parsed publication. Including it would leave an unfulfillable
+            // IR request that blocks every other file of the language; the
+            // query's own source-refusal handling reports it instead.
+            .filter(|file| !self.state.refused_sources.contains(file.rel_path()))
+            .filter(|file| !self.live_oid_path_denied(file))
+            .collect::<Vec<_>>();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    /// Record that semantic IR was ensured for this analyzer's language on its
+    /// own store. Used by the store-less workspace arm of
+    /// `ensure_semantic_ir_for_languages`, which cannot publish rows itself.
+    #[doc(hidden)]
+    pub fn mark_semantic_ir_ensured(&self) {
+        crate::analyzer::semantic_ir_backfill::mark_language_ensured(
+            self.analyzer_store(),
+            self.adapter.language(),
+        );
+    }
+
+    /// See [`crate::analyzer::semantic::ProgramSemanticsProvider::semantic_ir_warm_view_identity`].
+    #[doc(hidden)]
+    pub fn semantic_ir_warm_view_identity(
+        &self,
+    ) -> Option<(
+        std::sync::Weak<dyn std::any::Any + Send + Sync>,
+        crate::analyzer::semantic::StableDigest,
+    )> {
+        let live = self.store_context.live_paths.snapshot();
+        let digest = self.semantic_ir_warm_view_digest();
+        let live: Arc<dyn std::any::Any + Send + Sync> = live;
+        Some((Arc::downgrade(&live), digest))
+    }
+
+    /// The selected workspace snapshots, semantic language, and project root
+    /// captured as one stable digest. Only one or two snapshots participate,
+    /// so this is constant work per warm probe.
+    fn semantic_ir_warm_view_digest(&self) -> crate::analyzer::semantic::StableDigest {
+        let snapshots = self.selected_workspace_snapshots();
+        let mut entries: Vec<_> = snapshots.iter().collect();
+        entries.sort_unstable_by_key(|(left, _)| *left);
+        let root = self.project.root().to_string_lossy();
+        let mut bytes = Vec::with_capacity(96 + entries.len() * 128);
+        for part in [
+            self.adapter.language().config_label().as_bytes(),
+            root.as_bytes(),
+        ] {
+            bytes.extend_from_slice(part);
+            bytes.push(0);
+        }
+        for (storage_language, snapshot) in entries {
+            bytes.extend_from_slice(storage_language.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(snapshot.workspace_id.as_str().as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&snapshot.generation.0.to_le_bytes());
+            bytes.extend_from_slice(&snapshot.revision.to_le_bytes());
+        }
+        // The retained refusal set decides which indexed paths are excluded
+        // from the roster, so two views over one live snapshot with different
+        // refusal sets must never share a warm readiness proof.
+        bytes.extend_from_slice(self.state.refused_sources.warm_digest().as_bytes());
+        crate::analyzer::semantic::StableDigest::sha256(bytes)
     }
 
     #[doc(hidden)]
@@ -18771,9 +22699,7 @@ where
         if crate::analyzer::common::language_for_file(file) == self.adapter.language() {
             return true;
         }
-        self.adapter.claims_included_files()
-            && file.has_unclaimed_extension()
-            && live.oid_for_path(file).is_some()
+        adapter_may_own_source(self.adapter.as_ref(), file) && live.oid_for_path(file).is_some()
     }
 
     /// The persisted half of [`CodeUnitIndex::parent_of`] — the owner unit named by
@@ -18838,6 +22764,14 @@ where
 
     #[doc(hidden)]
     pub fn analyzed_live_files(&self) -> Vec<ProjectFile> {
+        self.analyzed_live_listing().files
+    }
+
+    /// [`Self::analyzed_live_files`] with the basis a later request can reuse
+    /// the listing on (#14587).
+    #[doc(hidden)]
+    pub fn analyzed_live_listing(&self) -> crate::analyzer::read_verification::AnalyzedListing {
+        use crate::analyzer::read_verification::AnalyzedListing;
         // Spanned because this is where #1738's missing time was: the worst
         // `searchtools::route_summary_targets` span in the incident trace was
         // 123.5 s with zero children, and all of it was this whole-workspace
@@ -18853,7 +22787,9 @@ where
         // The answer is the analyzed file set itself, which nothing narrower
         // than the whole language scope can bound. Recorded before the request
         // memo answers, so a second call under the same ledger still names it.
-        self.record_reads(|sink| sink.push(self.scope_read_key()));
+        // A file-path listing is membership only: which files exist does not
+        // depend on which `#if` branch is active (#14594, #16598).
+        self.record_reads(|sink| sink.push_membership(self.scope_read_key()));
         #[cfg(debug_assertions)]
         if let Some(keys) = crate::analyzer::i_analyzer::innermost_read_ledger() {
             debug_assert!(
@@ -18893,19 +22829,38 @@ where
             self.query_read_cache_lock()
                 .analyzed_live_file_hits
                 .fetch_add(1, Ordering::Relaxed);
-            if let Some(reads) = &cached.reads {
-                crate::analyzer::usages::common::replay_memo_reads(reads, self);
+            match &cached.reads {
+                AnalyzedListingReads::Unrecorded => {}
+                AnalyzedListingReads::Derived(reads) => {
+                    crate::analyzer::usages::common::replay_memo_reads(reads, self);
+                }
+                AnalyzedListingReads::Retained(receipt) => receipt.replay(),
             }
-            return cached.files;
+            return AnalyzedListing {
+                files: cached.files,
+                retention: cached.retention,
+            };
         }
+        self.analyzed_listing_cold_derivation_count
+            .fetch_add(1, Ordering::Relaxed);
         let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(self);
         let mut live_source_entries = HashMap::default();
         let mut live_source_reads = HashMap::default();
         let mut live_source_reads_admitted = true;
+        // What a later request could reuse this listing on (#14587), gathered
+        // by the one derivation below. Epoch first: an in-place input change
+        // during the derivation must make the listing stale, not current.
+        let input_epoch = brokk_bifrost_core::analyzer::project::analyzer_input_epoch();
+        let project_generation = self.project.analysis_generation();
+        let mut basis_snapshot = None;
+        let mut unretainable = false;
+        let mut fence_keys = Vec::new();
+        let mut listed_keys = 0;
         // One capture owns every read of the derivation, so the caller records
         // them through its replay and a later hit replays the same receipt.
         let (files, admitted) = RequestRead::capture(self, || {
             let snapshot = self.live_snapshot();
+            basis_snapshot = Some(Arc::clone(&snapshot));
             let requested_paths = self.owned_live_files(&snapshot);
             if let Err(error) = self.selected_variants_for_paths(&requested_paths) {
                 self.record_store_error(error);
@@ -18921,38 +22876,20 @@ where
                     continue;
                 }
                 // Membership in the analyzed set is keyed on the snapshot's
-                // validated OID: that is the content the store actually parsed. An
-                // overlay's content hash must never be used here — it has no store
-                // entry, so it would silently drop the file from the analyzed set
-                // (the #1466 regression).
+                // validated OID: that is the content the store actually parsed.
                 let Some(oid) = snapshot.validated_oid_for_path(file) else {
                     continue;
                 };
                 if live_sources.is_some() {
-                    // `resolve_live_source_for_file` gives overlays precedence over
-                    // the filesystem/live-path snapshot. Mirror that precedence in
-                    // the published live-source memo so the bulk seed cannot
-                    // publish a stale disk OID for an overlay that was installed
-                    // before this request began.
-                    let (source, admitted) = RequestRead::capture(self, || {
-                        let live_oid = if self.project.has_overlay(&project_file) {
-                            self.project
-                                .read_source(&project_file)
-                                .ok()
-                                .and_then(|source| self.content_oid_of(&project_file, &source))
-                        } else {
-                            None
-                        }
-                        .unwrap_or(oid);
-                        Some(ResolvedLiveSource { oid: live_oid })
-                    });
+                    let (source, admitted) =
+                        RequestRead::capture(self, || Some(ResolvedLiveSource { oid }));
                     let source = source.expect("bulk seed constructs a live source");
                     // The bulk seed is a fresh live-OID derivation: later
                     // `resolve_live_source_for_file` calls hit the published memo
                     // instead of re-deriving, so the validation count records the
                     // derivation here or there, never both.
                     #[cfg(any(test, feature = "test-support"))]
-                    if !self.project.has_overlay(&project_file) {
+                    {
                         *self
                             .live_oid_validation_counts
                             .lock()
@@ -18968,9 +22905,14 @@ where
                     }
                 }
                 let Some(candidate) = self.analyzed_blob_candidate(project_file, oid) else {
+                    // No selectable parse variant: the listing cannot be
+                    // re-derived from keys alone.
+                    unretainable = true;
                     continue;
                 };
                 if candidate.authoritative {
+                    // An unpersisted in-memory state is not a store key.
+                    unretainable = true;
                     files.push(candidate.file);
                 } else {
                     persisted_candidates.push((candidate.file, candidate.key));
@@ -18992,7 +22934,7 @@ where
                     )
                 });
                 self.store_query_or_record(
-                    |sink| sink.push(self.scope_read_key()),
+                    |sink| sink.push_membership(self.scope_read_key()),
                     self.store_context.store.parsed_blob_keys_at_generations(
                         &keys,
                         self.store_context.generations.as_ref(),
@@ -19001,6 +22943,14 @@ where
                 )
                 .unwrap_or_default()
             };
+            let mut asked = HashSet::default();
+            let (listed, omitted): (Vec<_>, Vec<_>) = keys
+                .into_iter()
+                .filter(|key| asked.insert(key.clone()))
+                .partition(|key| present.contains(key));
+            listed_keys = listed.len();
+            fence_keys = listed;
+            fence_keys.extend(omitted);
             for (project_file, key) in persisted_candidates {
                 if present.contains(&key) {
                     files.push(project_file);
@@ -19011,6 +22961,17 @@ where
             Some(files)
         });
         let files = files.expect("live-file derivation returns a list");
+        let retention = if unretainable || !scope.captured_read_incompleteness().is_empty() {
+            None
+        } else {
+            self.listing_retention(
+                basis_snapshot,
+                input_epoch,
+                project_generation,
+                fence_keys,
+                listed_keys,
+            )
+        };
         // Populate the captured inner handles without holding the outer lock.
         // If the scope ended during the liveness/store work, those handles are
         // detached and harmless. Recheck both identities under the outer lock
@@ -19031,7 +22992,8 @@ where
                 .expect("query analyzed-live cache write lock poisoned") =
                 Some(AnalyzedLiveFiles {
                     files: files.clone(),
-                    reads: Some(admitted.reads),
+                    reads: AnalyzedListingReads::Derived(admitted.reads),
+                    retention: retention.clone(),
                 });
             let cache = self.query_read_cache_lock();
             if crate::analyzer::i_analyzer::current_request_cache_domain().is_none()
@@ -19043,7 +23005,60 @@ where
                     .store(Some(Arc::new(live_source_entries)));
             }
         }
-        files
+        AnalyzedListing { files, retention }
+    }
+
+    /// The basis a complete listing derivation can be reused on by a later
+    /// request, or `None` when this language's listing is not a function of the
+    /// live snapshot and the store alone (#14587).
+    fn listing_retention(
+        &self,
+        snapshot: Option<Arc<LiveSnapshot>>,
+        input_epoch: u64,
+        project_generation: u64,
+        keys: Vec<BlobKey>,
+        listed: usize,
+    ) -> Option<Arc<crate::analyzer::read_verification::ListingRetention>> {
+        let snapshot = snapshot?;
+        // A configured-parse language selects each file's variant from a
+        // project view that overlays and the store both move; its listing is
+        // re-derived each request. A snapshot that stat-revalidates or holds an
+        // overlay path answers from the filesystem or an unsaved buffer. Full
+        // read-path integrity puts a stronger predicate on the read path than
+        // a fence can afford. A dirty file state is an in-memory source of
+        // membership the store cannot confirm.
+        if self.adapter.language().uses_configured_parse_variants()
+            || brokk_bifrost_store_api::traits::full_read_path_integrity()
+            || !snapshot.is_generation_trusted()
+            || self.state.has_dirty_file_states()
+        {
+            return None;
+        }
+        let mut languages = self
+            .storage_language_keys_for_queries()
+            .into_iter()
+            .chain(keys.iter().map(|key| key.lang.clone()))
+            .collect::<Vec<_>>();
+        languages.sort();
+        languages.dedup();
+        let generations = languages
+            .into_iter()
+            .filter_map(|lang| {
+                let generation = *self.store_context.generations.get(&lang)?;
+                Some((lang, generation))
+            })
+            .collect();
+        Some(Arc::new(
+            crate::analyzer::read_verification::ListingRetention {
+                store: Arc::downgrade(&self.store_context.store),
+                snapshot: Arc::downgrade(&snapshot),
+                input_epoch,
+                project_generation,
+                generations,
+                keys,
+                listed,
+            },
+        ))
     }
 
     fn merge_children(
@@ -19156,30 +23171,6 @@ where
         &self,
         snapshot_key: &str,
     ) -> Option<(StableDigest, Vec<OverlayInputFile>)> {
-        // Atomically pin source overlays so the memo key, the read ledger, and
-        // the build read the exact same immutable overlay bytes/OIDs. If a
-        // custom project cannot pin overlays atomically, fail closed instead of
-        // risking key/value skew.
-        let Ok(pinned) = self.project.capture_source_overlays() else {
-            self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                reason: "overlay_capture_unavailable",
-                cause: None,
-            });
-            return None;
-        };
-        // `capture_source_overlays()` deliberately runs unobserved so callers
-        // holding locks can pin safely. Publish the exact pinned overlay set
-        // through the project read slot so derived caches record whole-workspace
-        // overlay membership (including overlay absence) and every overlay blob.
-        // If a custom project exposes no read slot, record an unattributed read
-        // so derived results are not reused while preserving the pinned query.
-        if let Some(slot) = self.project.project_read_slot() {
-            let _read = slot.overlays(&*self.project);
-            let overlays = pinned.content();
-            brokk_bifrost_core::analyzer::project_reads::publish_overlays(&overlays);
-        } else {
-            self.record_unattributed_read();
-        }
         struct OverlayEntry {
             file: ProjectFile,
             tag: u8,
@@ -19189,33 +23180,6 @@ where
         let mut entries: std::collections::BTreeMap<String, OverlayEntry> =
             std::collections::BTreeMap::new();
 
-        if let Some(overlays) = pinned.content() {
-            for (file, digest) in overlays.entries() {
-                if self.adapter.storage_language_key_for_file(file) != snapshot_key {
-                    continue;
-                }
-                let Some(snapshot) = pinned.source_snapshot(file) else {
-                    self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                        reason: "overlay_snapshot_missing",
-                        cause: None,
-                    });
-                    return None;
-                };
-                let rel = crate::path_utils::rel_path_string(file);
-                entries.insert(
-                    rel,
-                    OverlayEntry {
-                        file: file.clone(),
-                        tag: 1,
-                        digest: *digest,
-                        kind: OverlayInputKind::PinnedOverlay {
-                            snapshot,
-                            preloaded_state: None,
-                        },
-                    },
-                );
-            }
-        }
         if self.state.has_dirty_file_states() {
             for (file, state) in self.dirty_file_states_with_paths_for_queries() {
                 if self.adapter.storage_language_key_for_file(&file) != snapshot_key {
@@ -19223,22 +23187,15 @@ where
                 }
                 let rel = crate::path_utils::rel_path_string(&file);
                 let digest = crate::analyzer::canonical_hash::sha256_bytes(state.source.as_bytes());
-                entries
-                    .entry(rel)
-                    .and_modify(|existing| {
-                        if let OverlayInputKind::PinnedOverlay {
-                            preloaded_state, ..
-                        } = &mut existing.kind
-                        {
-                            *preloaded_state = Some(Arc::clone(&state));
-                        }
-                    })
-                    .or_insert(OverlayEntry {
+                entries.insert(
+                    rel,
+                    OverlayEntry {
                         file,
                         tag: 2,
                         digest,
                         kind: OverlayInputKind::DirtyState { state },
-                    });
+                    },
+                );
             }
         }
         let live = self.live_snapshot();
@@ -19325,27 +23282,6 @@ where
                 } in &files
                 {
                     let (live_oid, file_state) = match kind {
-                        OverlayInputKind::PinnedOverlay {
-                            snapshot,
-                            preloaded_state,
-                        } => {
-                            let oid = snapshot.oid();
-                            let state = if let Some(preloaded) = preloaded_state
-                                && crate::analyzer::canonical_hash::sha256_bytes(
-                                    preloaded.source.as_bytes(),
-                                ) == crate::analyzer::canonical_hash::sha256_bytes(
-                                    snapshot.source().as_bytes(),
-                                ) {
-                                Some(Arc::clone(preloaded))
-                            } else {
-                                let current = CurrentSource {
-                                    text: Arc::from(snapshot.source()),
-                                    oid,
-                                };
-                                self.fetch_file_state_from_source(file, &current)
-                            };
-                            (Some(oid), state)
-                        }
                         OverlayInputKind::DirtyState { state } => {
                             let oid = git2::Oid::hash_object(
                                 git2::ObjectType::Blob,
@@ -19387,7 +23323,7 @@ where
                     });
                 }
                 let overlay =
-                    provider.build_overlay(&self.store_context.store, snapshots, &sources)?;
+                    provider.build_overlay(self.store_context.store.as_ref(), snapshots, &sources)?;
                 let incompleteness = scope.captured_read_incompleteness();
                 Ok(Some(CachedDeclarationPlacementOverlay {
                     overlay,
@@ -19412,8 +23348,10 @@ where
         let Some(entry) = cached else {
             if drifted.get() {
                 self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason: "overlay_source_drifted",
-                    cause: None,
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        "overlay_source_drifted",
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 });
                 return None;
             }
@@ -19459,12 +23397,24 @@ where
         provider: &'static dyn DeclarationPlacementProvider,
         file: &ProjectFile,
     ) -> Option<DeclarationPlacements> {
-        let snapshots = self.placement_workspace_snapshots().ok()?;
-        let (overlay_digest, overlay) =
-            self.declaration_placement_overlay_for_provider(provider, &snapshots)?;
+        self.declaration_placements_or_stop(provider, file).ok()
+    }
+
+    fn declaration_placements_or_stop(
+        &self,
+        provider: &'static dyn DeclarationPlacementProvider,
+        file: &ProjectFile,
+    ) -> Result<
+        DeclarationPlacements,
+        Option<brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop>,
+    > {
+        let snapshots = self.placement_workspace_snapshots().map_err(|_| None)?;
+        let (overlay_digest, overlay) = self
+            .declaration_placement_overlay_for_provider(provider, &snapshots)
+            .ok_or(None)?;
         let read = || {
             provider.placements_for_file_with_overlay(
-                &self.store_context.store,
+                self.store_context.store.as_ref(),
                 &snapshots,
                 file.rel_path(),
                 overlay.as_deref(),
@@ -19479,26 +23429,33 @@ where
         } else {
             read().map(|placements| placements.map(Arc::new))
         };
-        let placements = self.store_query_or_record(
-            |_| {},
-            placements,
-            format!("selecting declaration placements for `{file}`"),
-        )?;
+        let placements = self
+            .store_query_or_record(
+                |_| {},
+                placements,
+                format!("selecting declaration placements for `{file}`"),
+            )
+            .ok_or(None)?;
         let placements = match placements.as_deref() {
             Some(FileDeclarationPlacementRead::Complete(placements)) => Arc::clone(placements),
             Some(FileDeclarationPlacementRead::Gap { reason }) => {
                 self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason,
-                    cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                        *reason,
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 });
-                return None;
+                return Err(Some(*reason));
             }
             None => {
+                let reason = provider.unpublished_reason();
                 self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason: provider.unpublished_reason(),
-                    cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                        reason,
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 });
-                return None;
+                return Err(Some(reason));
             }
         };
         self.record_reads(|sink| {
@@ -19512,13 +23469,48 @@ where
                 );
             }
         });
-        Some(placements)
+        Ok(placements)
+    }
+
+    /// The request placement identity for `provider`, computed without SQL
+    /// from the selected snapshots, its derivation identity and the pinned
+    /// overlay digest. A selection or overlay change inside a request is a new
+    /// identity, so the placement and exact-FQN memos miss rather than serve a
+    /// stale answer.
+    fn placement_memo_identity(
+        &self,
+        provider: &'static dyn DeclarationPlacementProvider,
+    ) -> Option<PlacementMemoIdentity> {
+        let derivation = provider.placement_derivation_identity()?;
+        let snapshots = self.placement_workspace_snapshots().ok()?;
+        let (overlay_digest, _) =
+            self.declaration_placement_overlay_inputs(provider.snapshot_key())?;
+        Some(PlacementMemoIdentity::new(
+            &snapshots,
+            derivation,
+            overlay_digest,
+        ))
     }
 
     fn declaration_mounts_for_name(
         &self,
         provider: &'static dyn DeclarationPlacementProvider,
         fqn: &str,
+    ) -> Option<Vec<String>> {
+        self.declaration_mounts_for_name_with_expected(
+            provider,
+            fqn,
+            None,
+            &std::cell::Cell::new(true),
+        )
+    }
+
+    fn declaration_mounts_for_name_with_expected(
+        &self,
+        provider: &'static dyn DeclarationPlacementProvider,
+        fqn: &str,
+        expected_identity: Option<PlacementMemoIdentity>,
+        expected_match: &std::cell::Cell<bool>,
     ) -> Option<Vec<String>> {
         let name = brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path_fq(
             self.adapter.language(),
@@ -19528,22 +23520,95 @@ where
         if name.is_empty() {
             return Some(Vec::new());
         }
+        // A cancellation is its own completion class. Returning the same
+        // `None` the provider uses for an unpublished revision would record a
+        // global unpublished stop and hide the cancellation from the caller.
+        if self
+            .active_query_cancellation()
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.record_query_incomplete(QueryReadIncomplete::Cancelled);
+            return None;
+        }
         let snapshots = self.placement_workspace_snapshots().ok()?;
-        let (_, overlay) = self.declaration_placement_overlay_for_provider(provider, &snapshots)?;
-        let result = self.store_query_or_record(
-            |_| {},
-            provider.mounts_for_name_with_overlay(
-                &self.store_context.store,
-                &snapshots,
-                &name,
-                overlay.as_deref(),
-            ),
-            format!("selecting declaration placements for `{fqn}`"),
-        )?;
+        let (overlay_digest, overlay) =
+            self.declaration_placement_overlay_for_provider(provider, &snapshots)?;
+        // The exact-FQN key was computed from a separately pinned overlay
+        // view. If this fill's view differs, its answer is not the answer the
+        // key names; decline its admission instead of caching a skew.
+        if let (Some(expected), Some(derivation)) =
+            (expected_identity, provider.placement_derivation_identity())
+            && PlacementMemoIdentity::new(&snapshots, derivation, overlay_digest) != expected
+        {
+            expected_match.set(false);
+        }
+        let identity = provider
+            .placement_derivation_identity()
+            .map(|derivation| PlacementMemoIdentity::new(&snapshots, derivation, overlay_digest));
+        let memo = self.definition_lookup_memo();
+        let cancellation = self.active_query_cancellation();
+        let store = self.store_context.store.as_ref();
+        let result = match (memo, identity) {
+            (Some(memo), Some(identity)) => {
+                // Probe the publication fence only for an active request memo
+                // and a real placement identity; requestless and non-placement
+                // lookups issue no extra SQL.
+                let write_fence = self.store_context.store.rust_drop_proof_publication_stamp();
+                match memo.placement_mounts(
+                    self,
+                    crate::analyzer::analyzer_definition_lookup::PlacementMountRequest {
+                        identity,
+                        language: self.adapter.language(),
+                        fqn,
+                        cancellation: cancellation.as_ref(),
+                        write_fence,
+                    },
+                    || match provider.mounts_for_name_with_overlay(
+                        store,
+                        &snapshots,
+                        &name,
+                        overlay.as_deref(),
+                    ) {
+                        Ok(value) => Ok(value),
+                        Err(error) => {
+                            self.record_store_error(
+                                error.clone().context(format!(
+                                    "selecting declaration placements for `{fqn}`"
+                                )),
+                            );
+                            Err(error)
+                        }
+                    },
+                ) {
+                    Ok(value) => value,
+                    // The store failure was recorded by the fill; return
+                    // before the unpublished branch so it cannot become a
+                    // global stop.
+                    Err(_) => return None,
+                }
+            }
+            _ => self.store_query_or_record(
+                |_| {},
+                provider.mounts_for_name_with_overlay(store, &snapshots, &name, overlay.as_deref()),
+                format!("selecting declaration placements for `{fqn}`"),
+            )?,
+        };
+        // The fill or memo may have observed a cancellation that started
+        // after the pre-check; keep it distinct from an unpublished read.
+        if cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.record_query_incomplete(QueryReadIncomplete::Cancelled);
+            return None;
+        }
         let Some(mounts) = result else {
             self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                reason: provider.unpublished_reason(),
-                cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                    provider.unpublished_reason(),
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             });
             return None;
         };
@@ -19555,8 +23620,10 @@ where
         }
         if mounts.ancestor_anchor_unavailable {
             self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                reason: mounts.ancestor_anchor_reason,
-                cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                    mounts.ancestor_anchor_reason,
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             });
             return None;
         }
@@ -19587,9 +23654,7 @@ where
                 candidate,
                 rel_path,
             )?;
-            if !self.project.has_overlay(unit.source())
-                && let Some(memo) = self.active_query_request_memo::<SelectedVariantMemos>()
-            {
+            if let Some(memo) = self.active_query_request_memo::<SelectedVariantMemos>() {
                 let snapshots = self.selected_workspace_snapshots();
                 let witness = SelectedSnapshotsWitness(&snapshots);
                 memo.variants.with(
@@ -19758,6 +23823,245 @@ where
         Ok(self.decode_path_symbol_rows(fq_name, normalized, rows, &snapshot))
     }
 
+    /// Prefetch raw rows without recording speculative answers. Each consumer
+    /// records its own question and hydration result inside its file capture.
+    #[doc(hidden)]
+    pub fn prefetch_path_symbols(
+        &self,
+        names: &[String],
+        anchor_files: &[ProjectFile],
+        cancellation: &crate::CancellationToken,
+    ) -> PrefetchedPathSymbols {
+        const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
+        let snapshots = self.selected_workspace_snapshots();
+        let langs = self.storage_language_keys_for_queries();
+        let mut prefetched = PrefetchedPathSymbols {
+            snapshots: Some(Arc::clone(&snapshots)),
+            ..Default::default()
+        };
+        let mut bytes = 0usize;
+        for chunk in names.chunks(128) {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            let pairs: Vec<_> = chunk
+                .iter()
+                .map(|name| (name.clone(), self.adapter.normalize_full_name(name)))
+                .collect();
+            let Ok(Some(rows)) = self
+                .store_context
+                .store
+                .path_symbol_rows_by_fqns_set_at_snapshots(
+                    snapshots.as_ref(),
+                    &langs,
+                    self.store_context.generations.as_ref(),
+                    &pairs,
+                    cancellation,
+                )
+            else {
+                continue;
+            };
+            for (name, rows) in chunk.iter().zip(rows) {
+                let weight = name.len()
+                    + rows
+                        .iter()
+                        .map(|(lang, row)| {
+                            std::mem::size_of::<(String, PathSymbolRow)>()
+                                + lang.len()
+                                + row.rel_path.len()
+                                + row.package_name.len()
+                                + row.short_name.len()
+                                + row.exact_fqn.len()
+                                + row.normalized_fqn.len()
+                        })
+                        .sum::<usize>();
+                if bytes.saturating_add(weight) > MAX_RETAINED_BYTES {
+                    continue;
+                }
+                bytes += weight;
+                prefetched.rows.insert(name.clone(), rows);
+            }
+        }
+        let mut paths: HashMap<String, HashSet<String>> = HashMap::default();
+        let mut path_bytes = 0usize;
+        // Returns false once the path budget is exhausted so callers stop
+        // walking their candidates; unadmitted paths use point reads.
+        let mut add_path = |lang: &str, path: &str| {
+            let weight = lang.len() + path.len() + std::mem::size_of::<(String, String)>();
+            if path_bytes.saturating_add(weight) > MAX_RETAINED_BYTES {
+                return false;
+            }
+            if paths
+                .entry(lang.to_owned())
+                .or_default()
+                .insert(path.to_owned())
+            {
+                path_bytes += weight;
+            }
+            true
+        };
+        let mut admitting = true;
+        'rows: for rows in prefetched.rows.values() {
+            for (lang, row) in rows {
+                if !add_path(lang, &row.rel_path) {
+                    admitting = false;
+                    break 'rows;
+                }
+            }
+        }
+        if admitting {
+            for file in anchor_files {
+                let lang = self.adapter.storage_language_key_for_file(file);
+                if !add_path(lang, &crate::path_utils::rel_path_string(file)) {
+                    admitting = false;
+                    break;
+                }
+            }
+        }
+        if admitting {
+            for (lang, row) in self
+                .state
+                .dirty_path_symbol_rows
+                .lock()
+                .expect("dirty path-symbol mutex poisoned")
+                .values()
+            {
+                if !add_path(lang, &row.rel_path) {
+                    break;
+                }
+            }
+        }
+        for (lang, paths) in paths {
+            let Some(snapshot) = snapshots.get(&lang) else {
+                continue;
+            };
+            let mut paths: Vec<_> = paths.into_iter().collect();
+            paths.sort();
+            for chunk in paths.chunks(128) {
+                if cancellation.is_cancelled() {
+                    break;
+                }
+                let Ok(Some(anchors)) = self.store_context.store.selected_module_names_set(
+                    snapshot,
+                    chunk,
+                    cancellation,
+                ) else {
+                    continue;
+                };
+                for (path, anchor) in chunk.iter().zip(anchors) {
+                    let weight = lang.len()
+                        + path.len()
+                        + anchor.as_ref().map_or(0, String::len)
+                        + std::mem::size_of::<((String, String), Option<String>)>();
+                    if bytes.saturating_add(weight) > MAX_RETAINED_BYTES {
+                        continue;
+                    }
+                    bytes += weight;
+                    prefetched
+                        .anchors
+                        .insert((lang.clone(), path.clone()), anchor);
+                }
+            }
+        }
+        prefetched
+    }
+
+    /// Return the captured selected anchor, distinguishing an unprefetched path
+    /// from a successfully prefetched absence.
+    #[doc(hidden)]
+    pub fn prefetched_module_name(
+        &self,
+        prefetched: &PrefetchedPathSymbols,
+        file: &ProjectFile,
+    ) -> Option<Option<String>> {
+        let lang = self.adapter.storage_language_key_for_file(file);
+        let path = crate::path_utils::rel_path_string(file);
+        if prefetched.snapshots.as_ref()?.get(lang) != self.selected_workspace_snapshots().get(lang)
+        {
+            return None;
+        }
+        let result = prefetched.anchors.get(&(lang.to_owned(), path)).cloned();
+        if result.is_some() {
+            prefetched
+                .consumed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Check the same language generations as the point reader before publication.
+    #[doc(hidden)]
+    pub fn prefetched_path_symbols_current(&self, prefetched: &PrefetchedPathSymbols) -> bool {
+        if !prefetched
+            .consumed
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        self.storage_language_keys_for_queries().iter().all(|lang| {
+            self.store_context
+                .generations
+                .get(lang)
+                .is_some_and(|generation| {
+                    self.store_context
+                        .store
+                        .require_current_generation(lang, *generation)
+                        .is_ok()
+                })
+        })
+    }
+
+    /// Decode raw prefetched rows in the current file's read capture.
+    #[doc(hidden)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "the callback distinguishes unprefetched and absent anchors"
+    )]
+    pub fn forward_prefetched_path_module_fqn(
+        &self,
+        prefetched: &PrefetchedPathSymbols,
+        name: &str,
+        hydrate: &dyn Fn(
+            &ProjectFile,
+            Option<&Option<String>>,
+        ) -> Result<Option<CodeUnit>, StoreError>,
+    ) -> Option<Vec<CodeUnit>> {
+        let selected = self.selected_workspace_snapshots();
+        let prefetched_selection = prefetched.snapshots.as_ref()?;
+        if self
+            .storage_language_keys_for_queries()
+            .iter()
+            .any(|lang| prefetched_selection.get(lang) != selected.get(lang))
+        {
+            return None;
+        }
+        let rows = prefetched.rows.get(name)?;
+        prefetched
+            .consumed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let normalized = self.adapter.normalize_full_name(name);
+        self.record_reads(|sink| {
+            sink.push(ReadKey::index(IndexFamily::PathSymbol, name));
+            sink.push(ReadKey::index(IndexFamily::PathSymbol, &normalized));
+        });
+        let snapshot = self.live_snapshot();
+        Some(self.decode_path_symbol_rows_with(
+            name,
+            &normalized,
+            rows.clone(),
+            &snapshot,
+            &|file| {
+                let lang = self.adapter.storage_language_key_for_file(file);
+                let rel = crate::path_utils::rel_path_string(file);
+                let anchor = (prefetched_selection.get(lang)
+                    == self.selected_workspace_snapshots().get(lang))
+                .then(|| prefetched.anchors.get(&(lang.to_owned(), rel)))
+                .flatten();
+                self.hydrated_path_synthetic_module_unit_with(file, || hydrate(file, anchor))
+            },
+        ))
+    }
+
     /// Batched sibling of `forward_path_module_fqn`/`sql_path_symbol_units`: resolves every FQN's
     /// path-symbol rows in one store transaction instead of one per FQN. Row decoding (live-snapshot
     /// filtering, dirty-row merge, sort+dedup) is unchanged, just run once per FQN against a shared
@@ -19828,9 +24132,22 @@ where
         rows: Vec<(String, PathSymbolRow)>,
         snapshot: &LiveSnapshot,
     ) -> Vec<CodeUnit> {
+        self.decode_path_symbol_rows_with(fq_name, normalized, rows, snapshot, &|file| {
+            self.hydrated_path_synthetic_module_unit(file)
+        })
+    }
+
+    fn decode_path_symbol_rows_with(
+        &self,
+        fq_name: &str,
+        normalized: &str,
+        rows: Vec<(String, PathSymbolRow)>,
+        snapshot: &LiveSnapshot,
+        hydrate: &dyn Fn(&ProjectFile) -> Option<Option<CodeUnit>>,
+    ) -> Vec<CodeUnit> {
         let mut units = Vec::with_capacity(rows.len());
         for (lang, row) in rows {
-            if let Some(unit) = self.live_path_symbol_unit(&lang, &row, snapshot)
+            if let Some(unit) = self.live_path_symbol_unit_with(&lang, &row, snapshot, hydrate)
                 && (unit.fq_name() == fq_name
                     || self.adapter.normalize_full_name(&unit.fq_name()) == normalized)
             {
@@ -19844,7 +24161,7 @@ where
             .expect("dirty path-symbol mutex poisoned")
             .values()
         {
-            if let Some(unit) = self.live_path_symbol_unit(lang, row, snapshot)
+            if let Some(unit) = self.live_path_symbol_unit_with(lang, row, snapshot, hydrate)
                 && (unit.fq_name() == fq_name
                     || self.adapter.normalize_full_name(&unit.fq_name()) == normalized)
             {
@@ -19862,13 +24179,25 @@ where
         row: &PathSymbolRow,
         snapshot: &LiveSnapshot,
     ) -> Option<CodeUnit> {
+        self.live_path_symbol_unit_with(lang, row, snapshot, &|file| {
+            self.hydrated_path_synthetic_module_unit(file)
+        })
+    }
+
+    fn live_path_symbol_unit_with(
+        &self,
+        lang: &str,
+        row: &PathSymbolRow,
+        snapshot: &LiveSnapshot,
+        hydrate: &dyn Fn(&ProjectFile) -> Option<Option<CodeUnit>>,
+    ) -> Option<CodeUnit> {
         let file = ProjectFile::new(self.project.root().to_path_buf(), &row.rel_path);
         if self.adapter.storage_language_key_for_file(&file) != lang
             || snapshot.validated_oid_for_path(&file) != Some(row.blob_oid)
         {
             return None;
         }
-        let unit = self.hydrated_path_synthetic_module_unit(&file)??;
+        let unit = hydrate(&file)??;
         (unit.kind() == row.kind
             && unit.package_name() == row.package_name
             && unit.short_name() == row.short_name
@@ -19899,7 +24228,17 @@ where
     }
 
     fn hydrated_path_synthetic_module_unit(&self, file: &ProjectFile) -> Option<Option<CodeUnit>> {
-        let result = self.adapter.hydrate_path_synthetic_module_unit(file);
+        self.hydrated_path_synthetic_module_unit_with(file, || {
+            self.adapter.hydrate_path_synthetic_module_unit(file)
+        })
+    }
+
+    fn hydrated_path_synthetic_module_unit_with(
+        &self,
+        file: &ProjectFile,
+        hydrate: impl FnOnce() -> Result<Option<CodeUnit>, StoreError>,
+    ) -> Option<Option<CodeUnit>> {
+        let result = hydrate();
         let answer = result.as_ref().ok().map(|module| {
             crate::analyzer::read_ledger::path_synthetic_module_digest(module.as_ref())
         });
@@ -20107,7 +24446,7 @@ where
                 return Ok(None);
             }
             let modules = Arc::new(PathSyntheticModules {
-                answer: (reads.channels.execution_dependences == 0).then(|| {
+                answer: (!reads.channels.has_execution_evidence()).then(|| {
                     crate::analyzer::read_ledger::path_synthetic_modules_digest(
                         self.adapter.language(),
                         &result.rows,
@@ -20122,9 +24461,7 @@ where
                 crate::analyzer::i_analyzer::join_execution_dependence(self);
                 return Ok(None);
             }
-            if reads.channels.unattributed_reads == 0
-                && reads.channels.execution_dependences == 0
-                && !reads.channels.reuse_refused
+            if reads.channels.is_bounded()
                 && scope.captured_read_incompleteness().is_empty()
                 && let Some(memo) = &memo
             {
@@ -20331,29 +24668,20 @@ where
     /// File states that must override persisted relational rows for this
     /// analyzer snapshot.
     ///
-    /// Failed writes live in `dirty_file_states`. Request overlays are
-    /// different: they are parsed on demand and retained in the bounded query
-    /// or transient file-state caches. A relational read must merge both kinds
-    /// through the same path-authoritative rule or a cloned overlay can resolve
-    /// its target from current syntax and then scan usages against the stale
-    /// disk declaration.
+    /// Failed writes live in `dirty_file_states`. A relational read must merge
+    /// them with the live snapshot's non-disk paths through the same
+    /// path-authoritative rule, or a dirty state can resolve its target from
+    /// current syntax and then scan usages against the stale persisted
+    /// declaration.
     ///
-    /// A relational lookup can be the first read of a frozen request overlay,
-    /// so hydrate the project's explicit overlay set before taking the live
-    /// snapshot. This is bounded by open buffers and never enumerates or parses
-    /// the workspace. Without it an exact lookup has no in-memory facts to
-    /// override the persisted disk row, especially when the overlay introduces
-    /// a declaration name absent from disk.
-    ///
-    /// Only an overlay path can override a persisted row, and the live snapshot
-    /// already knows which paths those are, so this walks that bounded set and
-    /// asks the caches about each one. Walking the caches instead and filtering
-    /// them down to overlays made every relational batch cost the number of
-    /// file states the process had cached, and it deep-cloned each surviving
-    /// `FileState` -- which is why a warm analyzer answered `scan_usages` more
-    /// slowly than a cold one (#2883).
+    /// The live snapshot already names the non-disk paths, so this walks that
+    /// bounded set and asks the caches about each one. Walking the caches
+    /// instead made every relational batch cost the number of file states the
+    /// process had cached, and it deep-cloned each surviving `FileState` --
+    /// which is why a warm analyzer answered `scan_usages` more slowly than a
+    /// cold one (#2883).
     fn authoritative_file_states_for_queries(&self) -> (Vec<Arc<FileState>>, HashSet<ProjectFile>) {
-        if !self.hydrate_overlay_file_states() {
+        if !self.overlay_authoritative_states_may_exist() {
             return (Vec::new(), HashSet::default());
         }
         self.authoritative_file_states_already_owned()
@@ -20364,48 +24692,18 @@ where
     /// main-only inventory cannot silently substitute its disk predecessor.
     #[doc(hidden)]
     pub fn selected_membership_needs_live_source(&self) -> bool {
-        self.state.has_dirty_file_states()
-            || self.live_snapshot().has_overlay_paths()
-            || self
-                .project
-                .overlay_content()
-                .is_some_and(|content| !content.entries().is_empty())
+        self.state.has_dirty_file_states() || self.live_snapshot().has_overlay_paths()
     }
 
-    /// Materialize the file state of every explicitly registered overlay
-    /// buffer, and report whether any overlay-authoritative state can exist.
+    /// Report whether any state that overrides a persisted disk row can exist.
     ///
-    /// A buffer that has never been fetched is in no cache, so a caller that
-    /// reads only the already-owned states sees the persisted disk row instead
-    /// of the buffer's own facts. Relational reads call this once per lookup
-    /// and a usage scan issues thousands of lookups per request, so the `false`
-    /// answer is the cheap exit: overlay-authoritative states can only come
-    /// from overlay-backed paths or dirty (unpersisted) states, and with
-    /// neither present the caller's walk provably contributes nothing. The
-    /// project overlay registry is checked alongside the frozen snapshot's
-    /// overlay flags because either side can observe an overlay first.
-    fn hydrate_overlay_file_states(&self) -> bool {
-        let overlay_files = self
-            .project
-            .overlay_content()
-            .map(|content| {
-                content
-                    .entries()
-                    .iter()
-                    .map(|(file, _)| file.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if overlay_files.is_empty()
-            && !self.state.has_dirty_file_states()
-            && !self.live_snapshot().has_overlay_paths()
-        {
-            return false;
-        }
-        for file in &overlay_files {
-            let _ = self.fetch_file_state(file);
-        }
-        true
+    /// Relational reads call this once per lookup and a usage scan issues
+    /// thousands of lookups per request, so the `false` answer is the cheap
+    /// exit: overriding states come only from dirty (unpersisted) states or
+    /// the frozen snapshot's non-disk paths, and with neither present the
+    /// caller's walk provably contributes nothing.
+    fn overlay_authoritative_states_may_exist(&self) -> bool {
+        self.state.has_dirty_file_states() || self.live_snapshot().has_overlay_paths()
     }
 
     fn authoritative_file_states_already_owned(
@@ -20530,7 +24828,7 @@ where
         if !continue_query() {
             return (LimitedQueryRows::incomplete(Vec::new(), 0), paths);
         }
-        if !self.hydrate_overlay_file_states() {
+        if !self.overlay_authoritative_states_may_exist() {
             return (LimitedQueryRows::complete(Vec::new(), 0), paths);
         }
         let snapshot = self.live_snapshot();
@@ -20947,6 +25245,18 @@ where
     }
 
     #[doc(hidden)]
+    pub fn reset_analyzed_listing_cold_derivation_count_for_test(&self) {
+        self.analyzed_listing_cold_derivation_count
+            .store(0, Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn analyzed_listing_cold_derivation_count_for_test(&self) -> usize {
+        self.analyzed_listing_cold_derivation_count
+            .load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
     pub fn reset_search_candidate_hydration_count_for_test(&self) {
         crate::analyzer::i_analyzer::reset_test_hook_counter(
             &self.search_candidate_hydration_count,
@@ -21108,6 +25418,7 @@ where
         }
 
         if let Some(cross_file) = self.adapter.cross_file_children(self, owner, limit) {
+            debug_assert!(self.adapter.supports_cross_file_children());
             let attributed = cross_file.complete;
             let mut rows =
                 self.merge_children(self.direct_children_in_file(owner), cross_file.children);
@@ -21283,7 +25594,9 @@ where
         let oid = self.content_oid_of(file, &source)?;
         let live_entry = self.live_entry_for_source(file, oid);
         let mut parser = Self::build_parser(self.adapter.parser_language());
-        let state = self.analyze_query_source(&mut parser, file, source)?.state;
+        let state = self
+            .analyze_query_source(&mut parser, file, source, oid)?
+            .state;
         let storage_key = self.adapter.storage_language_key_for_file(file);
         self.store_query_or_record(
             |sink| self.record_selected_file_key(sink, file, oid),
@@ -21299,9 +25612,6 @@ where
                 file.rel_path().display()
             ),
         )?;
-        if let Some(liveness) = self.store_context.liveness.as_ref() {
-            liveness.refresh_overlay([live_entry.clone()]).ok()?;
-        }
         self.store_context.live_paths.refresh([live_entry]);
         Some(())
     }
@@ -21341,45 +25651,13 @@ where
                         "requested rendered path has multiple stored identities",
                     ));
                 }
-                if stored.is_empty()
-                    && snapshot.oid_for_path(file).is_some()
-                    && !self.project.has_overlay(file)
-                {
+                if stored.is_empty() && snapshot.oid_for_path(file).is_some() {
                     return Err(StoreError::new(
                         "selected declaration publication unavailable",
                     ));
                 }
-                // Explicit request overlays are selected inputs, not fallback
-                // disk source for a missing indexed publication. Parse only this
-                // requested buffer as the workspace inventory does for overlays.
-                let overlay = if self.project.has_overlay(file) {
-                    let source = self
-                        .resolve_prepared_source_unbounded(file)
-                        .ok_or_else(|| StoreError::new("selected overlay unavailable"))?;
-                    let state = self
-                        .cached_file_state_for_exact_source(file, source.snapshot.source())
-                        .or_else(|| {
-                            let mut parser = Self::build_parser(self.adapter.parser_language());
-                            self.analyze_query_source(
-                                &mut parser,
-                                file,
-                                source.snapshot.source().to_owned(),
-                            )
-                            .map(|analyzed| Arc::new(analyzed.state))
-                        })
-                        .ok_or_else(|| {
-                            StoreError::new("selected overlay declarations unavailable")
-                        })?;
-                    Some((source.oid, state))
-                } else {
-                    None
-                };
                 // Membership is the captured indexed selection, never a disk probe.
-                let Some(oid) = overlay
-                    .as_ref()
-                    .map(|(oid, _)| *oid)
-                    .or_else(|| stored.first().map(|key| key.oid))
-                else {
+                let Some(oid) = stored.first().map(|key| key.oid) else {
                     // A missing publication is a gap for this requested path,
                     // not a failed store read or a reason to discard other files.
                     // The selected inventory also cannot attest to a file added
@@ -21398,20 +25676,29 @@ where
                     .variant_cache_key(oid, file)
                     .ok_or_else(|| StoreError::new("selected declaration identity unavailable"))?;
                 let lang = self.adapter.storage_language_key_for_file(file);
-                let state = overlay
-                    .map(|(_, state)| state)
-                    .or_else(|| self.state.dirty_file_state(&key))
+                let state = self
+                    .state
+                    .dirty_file_state(&key)
+                    .map(|state| (state, true))
                     .or_else(|| {
                         // A cached disk FileState is not an authoritative override:
                         // using it would erase separately mounted header readings.
                         if snapshot.is_overlay_path(file) {
                             self.retained_overlay_file_state_for_path(file, &snapshot)
+                                .map(|state| (state, false))
                         } else {
                             None
                         }
                     });
-                if let Some(state) = state {
-                    self.observe_dirty_file_state(&state, Self::dirty_parse_incomplete_detail);
+                if let Some((state, is_dirty)) = state {
+                    if is_dirty {
+                        self.observe_dirty_file_state(&state, Self::dirty_parse_incomplete_detail);
+                    } else {
+                        self.observe_parse_completeness(
+                            &state,
+                            Self::dirty_parse_incomplete_detail,
+                        );
+                    }
                     authoritative.insert(file.clone());
                     if self.adapter.has_path_synthetic_module_units()
                         && (!self.adapter.path_synthetic_module_requires_imports()
@@ -21633,33 +25920,7 @@ where
         base: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         published: brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
     ) -> std::result::Result<(), StoreError> {
-        assert_eq!(base.lang, "python");
-        assert_eq!(published.lang, "python");
-        let current = self.relational_workspace_snapshots.load_full();
-        if current.get("python") != Some(base) {
-            return Err(StoreError::stale_resolution(
-                "Python snapshot moved during provider publication",
-            ));
-        }
-        if published == *base {
-            // An unchanged configuration republishes the same snapshot: the
-            // analyzer's inputs did not change.
-            return Ok(());
-        }
-        let mut next = current.as_ref().clone();
-        next.insert("python".into(), published);
-        let previous = self
-            .relational_workspace_snapshots
-            .compare_and_swap(&current, Arc::new(next));
-        if !Arc::ptr_eq(&current, &previous) {
-            return Err(StoreError::stale_resolution(
-                "Python snapshot moved while installing provider publication",
-            ));
-        }
-        // The live analyzer now reads another selection: retire every memo
-        // keyed by or compared on the analysis generation (#14817).
-        brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
-        Ok(())
+        install_python_runtime_snapshot_on(&self.relational_workspace_snapshots, base, published)
     }
 
     fn rust_omission_rows(
@@ -21685,8 +25946,8 @@ where
         listing: Option<&SharedWorkspaceFileListing>,
     ) -> Result<bool, StoreError> {
         let cached;
-        let omissions = if let Some((_, omissions)) = listing {
-            omissions
+        let omissions = if let Some(listing) = listing {
+            listing.omissions()
         } else {
             cached = self.project().cached_omissions_if_available()?;
             let Some(omissions) = cached.as_ref() else {
@@ -21698,7 +25959,9 @@ where
         let Some(snapshot) = self.selected_workspace_snapshots().get("rust").cloned() else {
             return Ok(false);
         };
-        let identity = crate::analyzer::store::rust_source_listing_derivation_identity();
+        let identity = brokk_bifrost_resolution_api::backend::store_backend()
+            .identities()
+            .rust_source_listing_derivation_identity();
         let prior = self
             .store_context
             .store
@@ -21748,6 +26011,13 @@ where
             .as_ref()
             .and_then(UpdateResolutionFailure::publication_error)
             .or(self.state.dirty_source_publication_error.as_ref())
+            .or(self.state.workspace_package_inventory_error.as_ref())
+            .or_else(|| {
+                self.state
+                    .update_resolution_error
+                    .as_ref()
+                    .and_then(UpdateResolutionFailure::rust_context_error)
+            })
     }
 
     /// The failure that kept this build's workspace inputs from publishing.
@@ -21759,6 +26029,12 @@ where
         self.state
             .workspace_package_inventory_error
             .as_ref()
+            .or_else(|| {
+                self.state
+                    .update_resolution_error
+                    .as_ref()
+                    .and_then(UpdateResolutionFailure::rust_context_error)
+            })
             .map(|error| {
                 error
                     .clone()
@@ -21767,6 +26043,142 @@ where
     }
 
     #[doc(hidden)]
+    fn prepare_rust_context(
+        &self,
+        context: &AnalyzerStoreContext,
+        snapshot: crate::analyzer::store::WorkspaceSnapshotId,
+        previous: Option<crate::analyzer::store::WorkspaceSnapshotId>,
+        incarnation: Option<crate::analyzer::store::WorkspaceProjectionIncarnation>,
+        changed: Vec<String>,
+    ) -> Result<(), StoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if RUST_CONTEXT_PREPARE_FAULTS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|faults| faults.remove(self.project.root()))
+            .is_some()
+        {
+            return Err(StoreError::new("injected Rust context preparation failure"));
+        }
+        let store = Arc::clone(&context.store);
+        let project = Arc::clone(&self.project);
+        let caches = Arc::clone(&self.snapshot_caches);
+        context.store.prepare_candidate_context(
+            &context.workspace_id,
+            Box::new(move || {
+                let probe = |path: &std::path::Path| project.probe_exact_path_absence(path);
+                let report = if let Some(previous) = previous {
+                    store.reconcile_rust_crates_after_changes_with_probe(
+                        &previous,
+                        &snapshot,
+                        incarnation.expect("scoped reconcile has a base Rust snapshot"),
+                        &changed,
+                        Some(&probe),
+                    )?
+                } else {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(observe) =
+                        BEFORE_RUST_LISTING_RECONCILE.with(|slot| slot.borrow_mut().take())
+                    {
+                        observe(&snapshot);
+                    }
+                    let incarnation = incarnation.map_or_else(
+                        || store.capture_workspace_projection_incarnation(&snapshot),
+                        Ok,
+                    )?;
+                    store.reconcile_rust_crates_unless_current_with_probe(
+                        &snapshot,
+                        incarnation,
+                        Some(&probe),
+                    )?
+                };
+                store.after_candidate_commit(
+                    &snapshot.workspace_id,
+                    Box::new(move || {
+                        caches.derivations().forget_rust_units(&report);
+                    }),
+                );
+                Ok(())
+            }),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn candidate_publication_active(&self) -> bool {
+        self.store_context
+            .store
+            .building_candidate_fence_id(&self.store_context.workspace_id)
+            .is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn require_matching_build_epochs(&self) -> Result<(), StoreError> {
+        let sources = self
+            .adapter
+            .storage_language_keys()
+            .into_iter()
+            .map(|(key, parser)| (key, self.adapter.canonical_source_epoch(&parser)))
+            .collect::<Vec<_>>();
+        let ir = self.adapter.parse_time_semantic_lowerer().map(|lowerer| {
+            brokk_bifrost_resolution_api::backend::store_backend()
+                .identities()
+                .semantic_ir_producer_epoch(self.adapter.language(), &lowerer.lowerer().identity())
+        });
+        self.store_context.store.require_matching_build_epochs(
+            &sources,
+            crate::analyzer::store::resolution::resolution_producer_epoch(self.adapter.as_ref()),
+            ir.as_deref(),
+        )?;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn seed_epochs(&self) -> Vec<brokk_bifrost_store_api::snapshot::SeedWorkspaceEpochs> {
+        let resolution =
+            crate::analyzer::store::resolution::resolution_producer_epoch(self.adapter.as_ref())
+                .to_owned();
+        let semantic_ir = self.adapter.parse_time_semantic_lowerer().map(|lowerer| {
+            brokk_bifrost_resolution_api::backend::store_backend()
+                .identities()
+                .semantic_ir_producer_epoch(self.adapter.language(), &lowerer.lowerer().identity())
+        });
+        self.adapter
+            .storage_language_keys()
+            .into_iter()
+            .map(
+                |(lang, parser)| brokk_bifrost_store_api::snapshot::SeedWorkspaceEpochs {
+                    lang,
+                    analysis: self.adapter.canonical_source_epoch(&parser),
+                    resolution: resolution.clone(),
+                    semantic_ir: semantic_ir.clone(),
+                },
+            )
+            .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn paired_stamp_producers(
+        &self,
+    ) -> Vec<crate::analyzer::multi_analyzer::PairedStampProducer> {
+        let language = self.adapter.language();
+        let resolution_epoch =
+            crate::analyzer::store::resolution::resolution_producer_epoch(self.adapter.as_ref());
+        self.adapter
+            .storage_language_keys()
+            .into_iter()
+            .map(|(storage_language, grammar)| {
+                crate::analyzer::multi_analyzer::PairedStampProducer {
+                    storage_language,
+                    language,
+                    analysis_epoch: brokk_bifrost_resolution_api::backend::store_backend()
+                        .base_epoch_for(language, &grammar),
+                    resolution_epoch,
+                }
+            })
+            .collect()
+    }
+
     pub fn selected_workspace_snapshots(&self) -> Arc<WorkspaceSnapshots> {
         self.relational_workspace_snapshots.load_full()
     }
@@ -21774,15 +26186,21 @@ where
     /// Install the composite workspace's pinned JVM snapshot map (`java`,
     /// `kotlin`, `scala`) for query-time JVM readers (#15006).
     #[doc(hidden)]
-    pub fn set_pinned_jvm_workspace_snapshots(&mut self, snapshots: Arc<WorkspaceSnapshots>) {
-        self.pinned_jvm_workspace_snapshots = Some(snapshots);
+    pub fn set_pinned_jvm_workspace_snapshots(
+        &mut self,
+        snapshots: Option<Arc<WorkspaceSnapshots>>,
+        identities: Option<Arc<crate::analyzer::content_identity::WorkspaceContentIdentities>>,
+    ) {
+        self.pinned_jvm_workspace = snapshots.map(|snapshots| (snapshots, identities));
     }
 
     /// The pinned JVM snapshot map captured by the enclosing composite
     /// `MultiLanguageAnalyzer`, if this delegate belongs to one (#15006).
     #[doc(hidden)]
     pub fn pinned_jvm_workspace_snapshots(&self) -> Option<Arc<WorkspaceSnapshots>> {
-        self.pinned_jvm_workspace_snapshots.clone()
+        self.pinned_jvm_workspace
+            .as_ref()
+            .map(|(snapshots, _)| Arc::clone(snapshots))
     }
 
     /// Cross-language current selection admitted by this analyzer's listing owner.
@@ -21851,7 +26269,7 @@ where
     #[doc(hidden)]
     pub fn selected_native_content_oid(&self, file: &ProjectFile, source: &str) -> Option<Oid> {
         let oid = self.content_oid_of(file, source)?;
-        (self.live_snapshot().validated_oid_for_path(file) == Some(oid)).then_some(oid)
+        (self.resolve_live_oid_for_file(file) == Some(oid)).then_some(oid)
     }
 
     #[doc(hidden)]
@@ -21859,16 +26277,6 @@ where
         &self,
         snapshots: &WorkspaceSnapshots,
         cancellation: &CancellationToken,
-    ) -> brokk_bifrost_store_api::error::Result<SelectedResolutionOverlayInputsOutcome> {
-        self.selected_rust_resolution_overlay_inputs_for_frame(snapshots, cancellation, None)
-    }
-
-    #[doc(hidden)]
-    pub fn selected_rust_resolution_overlay_inputs_for_frame(
-        &self,
-        snapshots: &WorkspaceSnapshots,
-        cancellation: &CancellationToken,
-        frame: Option<&crate::analyzer::store::resolution_operation::RetainedRustOperationFrame>,
     ) -> brokk_bifrost_store_api::error::Result<SelectedResolutionOverlayInputsOutcome> {
         assert_eq!(
             self.adapter.language(),
@@ -21879,7 +26287,29 @@ where
             snapshots,
             &HashSet::default(),
             cancellation,
-            frame,
+            None,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn selected_rust_resolution_overlay_inputs_for_frame(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        cancellation: &CancellationToken,
+        frame: Option<&dyn brokk_bifrost_resolution_api::backend::RetainedRustOperationFrame>,
+    ) -> brokk_bifrost_store_api::error::Result<SelectedResolutionOverlayInputsOutcome> {
+        assert_eq!(
+            self.adapter.language(),
+            Language::Rust,
+            "Rust selected overlays require the Rust adapter"
+        );
+        self.selected_resolution_overlay_inputs_excluding(
+            snapshots,
+            &HashSet::default(),
+            cancellation,
+            frame.map(|frame| {
+                frame as &dyn brokk_bifrost_resolution_api::backend::RetainedRustOperationFrame
+            }),
         )
     }
 
@@ -21925,7 +26355,7 @@ where
         snapshots: &WorkspaceSnapshots,
         overridden_paths: &HashSet<&ProjectFile>,
         cancellation: &CancellationToken,
-        frame: Option<&crate::analyzer::store::resolution_operation::RetainedRustOperationFrame>,
+        frame: Option<&dyn brokk_bifrost_resolution_api::backend::RetainedRustOperationFrame>,
     ) -> brokk_bifrost_store_api::error::Result<SelectedResolutionOverlayInputsOutcome> {
         let language = self.adapter.language();
         let admitted = crate::analyzer::languages::language_support(language)
@@ -21939,8 +26369,12 @@ where
             return Ok(SelectedResolutionOverlayInputsOutcome::Cancelled);
         }
         if language == Language::Rust
-            && crate::analyzer::store::resolution_operation::retained_rust_operation_frame_active()
-            && !frame.is_some_and(|frame| frame.allows_deferred_open())
+            && brokk_bifrost_resolution_api::backend::store_backend()
+                .retained_rust_operation_frame_active()
+            && !frame.is_some_and(|frame| {
+                brokk_bifrost_resolution_api::backend::store_backend()
+                    .retained_rust_operation_frame_allows_deferred_open(frame)
+            })
         {
             // A retained proof lends its captured overlays. A nested selection
             // cannot hydrate or publish a second overlay view.
@@ -21955,7 +26389,6 @@ where
                 },
             ));
         };
-        self.hydrate_overlay_file_states();
         let live = self.live_snapshot();
         let (states, _) = self.authoritative_file_states_with_paths_already_owned();
         let mut content_mounts = Vec::new();
@@ -21981,10 +26414,7 @@ where
                 lang: self.adapter.storage_language_key_for_file(&file).to_owned(),
                 variant,
             };
-            let cached = self
-                .store_context
-                .store
-                .admit_cached_selected_content_for_epoch(
+            let cached = brokk_bifrost_resolution_api::operation::open::SelectedResolutionOperationOpenApi::admit_cached_selected_content_for_epoch(self.store_context.store.as_ref(),
                     owner,
                     &path,
                     &key,
@@ -21992,7 +26422,9 @@ where
                         key: key.clone(),
                         semantic_language: language,
                     },
-                    self.adapter.resolution_producer_epoch(),
+                    brokk_bifrost_resolution_api::backend::resolution_producer_epoch(
+                        self.adapter.as_ref(),
+                    ),
                     cancellation,
                 )?;
             let outcome = match cached {
@@ -22091,13 +26523,14 @@ where
         let generations = HashMap::from_iter([(owner.lang.clone(), owner.generation)]);
         // The walk's tree was dropped with its parse, so this path parses the
         // retained source again.
-        let (syntax_outcome, scan) = self.prepare_syntax_from_source_with_scan(
+        let syntax_result = self.prepare_syntax_from_source_with_scan(
             file,
             PreparedSyntaxSource::Exact(Arc::from(state.source.as_str())),
             PreparedSourceOrigin::Disk,
-            None,
+            Some(oid),
             Some(cancellation),
         );
+        let (syntax_outcome, scan) = syntax_result?;
         let syntax = match syntax_outcome {
             PreparedSyntaxPreparation::Complete(Some(syntax)) => syntax,
             PreparedSyntaxPreparation::Refused(reason) => {
@@ -22121,28 +26554,29 @@ where
                 return Ok(ResolutionContentPublicationOutcome::Cancelled);
             }
         };
-        let prepared = match AnalyzerStore::prepare_parsed_blob_at_generations(
-            file,
-            &syntax,
-            &BlobKey {
-                oid,
-                lang: owner.lang.clone(),
-                variant: syntax.parse_variant(),
-            },
-            &generations,
-            self.adapter.as_ref(),
-            state,
-            &[],
-            cancellation,
-            &self.analyzer_store().cache_budget,
-        )? {
+        let prepared = match self
+            .store_context
+            .store
+            .prepare_parsed_blob_at_generations(
+                &syntax,
+                &BlobKey {
+                    oid,
+                    lang: owner.lang.clone(),
+                    variant: syntax.parse_variant(),
+                },
+                &generations,
+                self.adapter.as_ref(),
+                state,
+                &[],
+                cancellation,
+            )? {
             PreparedParsedBlobPreparation::Prepared(prepared) => *prepared,
             PreparedParsedBlobPreparation::Cancelled => {
                 return Ok(ResolutionContentPublicationOutcome::Cancelled);
             }
         };
         let prepared = match scan {
-            Some(scan) => prepared.with_undecided_scan(scan),
+            Some(scan) => prepared.with_undecided_scan(scan)?,
             None => prepared,
         };
         self.store_context.store.publish_selected_parsed_content(
@@ -22175,7 +26609,7 @@ where
             StoreError::new(format!("hash counterfactual Rust content: {error}"))
         })?;
         let path = crate::path_utils::rel_path_string(file);
-        let cached = self.store_context.store.admit_cached_selected_content(
+        let cached = brokk_bifrost_resolution_api::operation::open::SelectedResolutionOperationOpenApi::admit_cached_selected_content(self.store_context.store.as_ref(),
             owner,
             &path,
             &BlobKey::unvaried(oid, self.adapter.storage_language_key_for_file(file)),
@@ -22195,7 +26629,7 @@ where
             outcome => return Ok(outcome),
         }
         let mut parser = Self::build_parser(self.adapter.parser_language());
-        let Some(analyzed) = self.analyze_query_source(&mut parser, file, source) else {
+        let Some(analyzed) = self.analyze_query_source(&mut parser, file, source, oid) else {
             return Ok(ResolutionContentPublicationOutcome::Unavailable(
                 SelectedResolutionUnavailable::IncompleteParsedBlob {
                     storage_language: owner.lang.clone(),
@@ -22594,18 +27028,17 @@ where
                         ));
                     }
                 },
-                self.store_context
-                    .store
-                    .relational_exact_definition_order_rows(
-                        self.adapter.as_ref(),
-                        self.project.root(),
-                        self.store_context.generations.as_ref(),
-                        &storage_languages,
-                        self.selected_workspace_snapshots().as_ref(),
-                        &names,
-                        &cancellation,
-                        &candidate_fq,
-                    ),
+                AnalyzerStoreRelationalApi::relational_exact_definition_order_rows(
+                    self.store_context.store.as_ref(),
+                    self.adapter.as_ref(),
+                    self.project.root(),
+                    self.store_context.generations.as_ref(),
+                    &storage_languages,
+                    self.selected_workspace_snapshots().as_ref(),
+                    &names,
+                    &cancellation,
+                    &candidate_fq,
+                ),
                 "reading relational definition ordering",
             )
             .flatten()
@@ -22911,7 +27344,7 @@ where
                         |_| {},
                         provider
                             .mounted_identifier_rows(
-                                &self.store_context.store,
+                                self.store_context.store.as_ref(),
                                 &snapshots,
                                 &paths,
                                 &identifier,
@@ -23554,7 +27987,7 @@ where
         &self,
         fqn: &str,
         limit: usize,
-        mut continue_query: impl FnMut() -> bool,
+        continue_query: impl FnMut() -> bool,
     ) -> LimitedQueryRows<CodeUnit> {
         let Some(identifier) = fqn.rsplit('.').next().filter(|name| !name.is_empty()) else {
             return LimitedQueryRows::complete(Vec::new(), 0);
@@ -23563,8 +27996,87 @@ where
             self.record_unattributed_read();
             return LimitedQueryRows::complete(Vec::new(), 0);
         }
+        // A cancelled request must not spend the identity computation or
+        // reach a memo hit; record the cold path's cancellation class first.
+        if self
+            .active_query_cancellation()
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.record_query_incomplete(QueryReadIncomplete::Cancelled);
+            return LimitedQueryRows::incomplete(Vec::new(), 0);
+        }
+        // Answer the same persisted exact-FQN question once per request and
+        // replay the fill's receipt on every later hit (#16489). The stop
+        // predicate is handed to both the memo and the fill, so a hit checks
+        // the caller's cancellation/budget stop instead of answering past it.
+        // Only a language with a real placement identity (Rust today) is
+        // memoized here. Every other language takes the same uncached fill as
+        // before; the identity is computed only when a memo is active.
+        let memo = self.definition_lookup_memo();
+        let identity = if memo.is_some() {
+            self.declaration_placement_provider()
+                .and_then(|provider| self.placement_memo_identity(provider))
+        } else {
+            None
+        };
+
+        let mut continue_query = continue_query;
+        let fill_matched = std::cell::Cell::new(true);
+        let fill = |continue_query: &mut dyn FnMut() -> bool| {
+            #[cfg(any(test, feature = "test-support"))]
+            if limit > 0 {
+                self.query_read_cache_lock()
+                    .exact_fqn_declaration_query_executions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            self.lookup_declarations_by_fqn_limited_uncached(
+                fqn,
+                identifier,
+                limit,
+                continue_query,
+                identity,
+                &fill_matched,
+            )
+        };
+        match (memo, identity) {
+            (Some(memo), Some(identity)) => memo.limited_fqn_declarations(
+                self,
+                crate::analyzer::analyzer_definition_lookup::LimitedFqnRequest {
+                    identity,
+                    language: self.adapter.language(),
+                    fqn,
+                    limit,
+                    sample_fence: &|| self.store_context.store.rust_drop_proof_publication_stamp(),
+                    sample_identity: &|| {
+                        self.declaration_placement_provider()
+                            .and_then(|provider| self.placement_memo_identity(provider))
+                    },
+                },
+                &mut continue_query,
+                fill,
+                || fill_matched.get(),
+            ),
+            _ => fill(&mut continue_query),
+        }
+    }
+
+    fn lookup_declarations_by_fqn_limited_uncached(
+        &self,
+        fqn: &str,
+        identifier: &str,
+        limit: usize,
+        mut continue_query: impl FnMut() -> bool,
+        expected_identity: Option<PlacementMemoIdentity>,
+        expected_match: &std::cell::Cell<bool>,
+    ) -> LimitedQueryRows<CodeUnit> {
         let placed_paths = if let Some(provider) = self.declaration_placement_provider() {
-            let Some(paths) = self.declaration_mounts_for_name(provider, fqn) else {
+            let Some(paths) = self.declaration_mounts_for_name_with_expected(
+                provider,
+                fqn,
+                expected_identity,
+                expected_match,
+            ) else {
                 return LimitedQueryRows::incomplete(Vec::new(), 0);
             };
             paths
@@ -24035,8 +28547,7 @@ where
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn delete_workspace_package_membership_for_test(&self, package: &str) {
-        self.store_context
-            .store
+        crate::analyzer::store::concrete_store_for_test(self.store_context.store.as_ref())
             .delete_workspace_package_membership_for_test(package);
     }
 
@@ -24312,19 +28823,14 @@ where
     }
 
     #[doc(hidden)]
-    /// The test verdict a search candidate carries. This analyzer sees only
-    /// local evidence: a test region in the file or its declaration. Where a
-    /// parent can gate a whole file (Rust's `#[cfg(test)] mod tests;`), the
-    /// absence of local evidence proves nothing, so the verdict is unknown and
-    /// `search_symbols` asks the language's full classifier when the verdict
-    /// filters the result (#11385).
-    fn search_candidate_test_verdict(&self, local_test_region: bool) -> Option<bool> {
+    /// Combine local evidence with the language's file-level test rules.
+    fn search_candidate_test_verdict(&self, local_test_region: bool) -> SearchSymbolTestVerdict {
         if local_test_region {
-            Some(true)
+            SearchSymbolTestVerdict::Test
         } else if self.adapter.local_test_evidence_proves_production() {
-            Some(false)
+            SearchSymbolTestVerdict::Production
         } else {
-            None
+            SearchSymbolTestVerdict::LocalProductionNeedsFileCheck
         }
     }
 
@@ -24569,7 +29075,7 @@ where
                         secondary_range,
                         has_more_ranges,
                         all_ranges_are_definitions,
-                        in_test_region: self.search_candidate_test_verdict(in_test_region),
+                        test_verdict: self.search_candidate_test_verdict(in_test_region),
                         is_type_alias,
                     });
             }
@@ -24595,12 +29101,11 @@ where
             }
             let physical = code_unit;
             let code_unit = canonicalize.map_or(physical.clone(), |normalize| normalize(&physical));
-            // None is an unknown verdict; search_symbols asks the language's
-            // full classifier when the verdict filters the result (#11385).
-            let in_test_region = self
+            let test_verdict = self
                 .in_test_region(&code_unit)
-                .ok()
-                .and_then(|local| self.search_candidate_test_verdict(local));
+                .map_or(SearchSymbolTestVerdict::Unknown, |local| {
+                    self.search_candidate_test_verdict(local)
+                });
             candidates.entry(code_unit.clone()).or_insert_with(|| {
                 let ranges = self.ranges(&physical);
                 SearchSymbolCandidate {
@@ -24612,7 +29117,7 @@ where
                     secondary_range: ranges.get(1).copied(),
                     has_more_ranges: ranges.len() > 2,
                     all_ranges_are_definitions: false,
-                    in_test_region,
+                    test_verdict,
                     is_type_alias: self.is_type_alias(&code_unit),
                     code_unit,
                 }
@@ -24631,12 +29136,11 @@ where
                 break;
             }
             inspected = inspected.saturating_add(1);
-            // None is an unknown verdict; search_symbols asks the language's
-            // full classifier when the verdict filters the result (#11385).
-            let in_test_region = self
+            let test_verdict = self
                 .in_test_region(&code_unit)
-                .ok()
-                .and_then(|local| self.search_candidate_test_verdict(local));
+                .map_or(SearchSymbolTestVerdict::Unknown, |local| {
+                    self.search_candidate_test_verdict(local)
+                });
             candidates.entry(code_unit.clone()).or_insert_with(|| {
                 let ranges = self.ranges(&code_unit);
                 SearchSymbolCandidate {
@@ -24648,7 +29152,7 @@ where
                     secondary_range: ranges.get(1).copied(),
                     has_more_ranges: ranges.len() > 2,
                     all_ranges_are_definitions: false,
-                    in_test_region,
+                    test_verdict,
                     is_type_alias: self.is_type_alias(&code_unit),
                     code_unit,
                 }
@@ -24695,6 +29199,66 @@ where
             self.fetch_file_state(file)
                 .map(|state| state.content_qualifier.clone())
         })
+    }
+
+    /// Read the same raw selected-blob qualifiers as `content_qualifier_of`,
+    /// batching clean persisted blobs under one generation fence.
+    #[doc(hidden)]
+    pub fn content_qualifiers_of(&self, files: &[ProjectFile]) -> HashMap<ProjectFile, String> {
+        let mut result = HashMap::default();
+        let mut entries = Vec::new();
+        for file in files {
+            let Some(oid) = self.resolve_live_oid_for_file(file) else {
+                continue;
+            };
+            let Some(key) = self.variant_cache_key(oid, file) else {
+                continue;
+            };
+            if let Some(state) = self.dirty_file_state_for_query(&key) {
+                result.insert(file.clone(), state.content_qualifier.clone());
+                continue;
+            }
+            let Some((storage_key, _)) = self.storage_key_and_generation(file) else {
+                continue;
+            };
+            entries.push((file.clone(), key.blob_key(&storage_key)));
+        }
+        if entries.is_empty() {
+            return result;
+        }
+        let values = match self
+            .store_context
+            .store
+            .content_packages_by_key(&entries, self.store_context.generations.as_ref())
+        {
+            Ok(values) => values,
+            // Preserve the point reader's per-file error and fallback behavior
+            // if a batched read fails.
+            Err(_) => {
+                for (file, _) in entries {
+                    if let Some(value) = self.content_qualifier_of(&file) {
+                        result.insert(file, value);
+                    }
+                }
+                return result;
+            }
+        };
+        self.record_reads(|sink| {
+            for (file, key) in &entries {
+                self.record_selected_file_key(sink, file, key.oid);
+            }
+        });
+        for (file, _) in entries {
+            let value = values.get(&file).cloned().or_else(|| {
+                self.source_snapshot_file_state(&file)
+                    .or_else(|| self.fetch_file_state(&file))
+                    .map(|state| state.content_qualifier.clone())
+            });
+            if let Some(value) = value {
+                result.insert(file, value);
+            }
+        }
+        result
     }
 
     #[doc(hidden)]
@@ -24970,27 +29534,27 @@ where
         }
         let storage_key = self.adapter.storage_language_key_for_file(file);
         self.record_file_tier_access(InformationTier::Imports, file);
-        let facts = self
+        let imports = self
             .store_query_or_record(
                 |sink| self.record_selected_file_key(sink, file, oid),
                 self.store_context
                     .store
-                    .hydrate_canonical_import_facts_by_key(
+                    .hydrate_canonical_import_infos_by_key(
                         &[(file.clone(), key.blob_key(storage_key))],
                         self.store_context.generations.as_ref(),
                         self.adapter.as_ref(),
                     ),
                 format!("hydrating canonical imports for `{file}`"),
             )
-            .and_then(|mut facts| facts.remove(file))?;
+            .and_then(|mut imports| imports.remove(file))?;
         self.retain_import_infos(
             key,
             BudgetedImportInfos {
-                imports: facts.imports.clone().into_boxed_slice(),
+                imports: imports.clone().into_boxed_slice(),
                 canonical: true,
             },
         );
-        Some(facts.imports)
+        Some(imports)
     }
 
     #[doc(hidden)]
@@ -24998,7 +29562,7 @@ where
         &'a self,
         file: &'a ProjectFile,
         storage_language: &str,
-    ) -> Option<CanonicalSourceRead<'a, A>> {
+    ) -> Option<CanonicalSourceRead<'a>> {
         let generation = self.language_generation(storage_language)?;
         let oid = self.resolve_live_oid_for_file(file)?;
         self.selected_parse_variant(file)?;
@@ -25452,7 +30016,7 @@ where
     /// tens of thousands of whole-workspace hydrations (#1194).
     ///
     /// So the scan is hoisted: one pass buckets *every* top-level class by its
-    /// hydrated package, and the bucket map is retained for the active request
+    /// hydrated package, and the bucket map is retained while queries are active
     /// through the same read cache that already holds hydrated file states. The
     /// rows, the hydration, and the package equality test are unchanged, so the
     /// returned set is identical either way; only the number of scans differs.
@@ -25476,7 +30040,7 @@ where
                 .collect();
         };
 
-        let index = crate::analyzer::common::complete_query_cache_arc_cell(self, &cell, || {
+        let index = crate::analyzer::common::replayable_query_cache_cell(self, &cell, || {
             let units = self.hydrated_persisted_top_level_classes(package_name);
             let mut index: HashMap<String, Vec<CodeUnit>> = HashMap::default();
             for unit in units {
@@ -25485,7 +30049,7 @@ where
                     .or_default()
                     .push(unit);
             }
-            index
+            Arc::new(index)
         });
         index.get(package_name).cloned().unwrap_or_default()
     }
@@ -25534,8 +30098,9 @@ where
                 .read()
                 .expect("file state cache poisoned")
                 .max_bytes;
+            let request_memo_budget = registry.request_memo_budget.clone();
             registry.domains.entry(domain.id).or_insert_with(|| {
-                let mut cache = QueryReadCache::new(budget);
+                let mut cache = QueryReadCache::new_with_memo_budget(budget, request_memo_budget);
                 cache.fill_domain_active = true;
                 Box::new(cache)
             });
@@ -25628,6 +30193,15 @@ where
     #[doc(hidden)]
     pub fn standalone_request_memo<T: DomainMemo>(&self) -> Arc<T> {
         Arc::new(T::new(self.store_context.store.retention_budget()))
+    }
+
+    pub(crate) fn active_query_semantic_model_input(
+        &self,
+    ) -> Option<crate::analyzer::semantic_model::SemanticModelInput> {
+        self.query_read_cache
+            .read()
+            .expect("query read cache poisoned")
+            .active_semantic_model_input()
     }
 
     pub(crate) fn active_query_semantic_model_overlay_read(
@@ -26286,10 +30860,88 @@ where
     }
 }
 
-impl<A> TreeSitterAnalyzer<A>
-where
-    A: LanguageAdapter,
-{
+impl TreeSitterAnalyzerCore {
+    fn children_in_file_from_state(
+        &self,
+        code_unit: &CodeUnit,
+        state: Option<Arc<FileState>>,
+    ) -> Vec<CodeUnit> {
+        let children = state
+            .and_then(|state| {
+                let mut children = state.children.get(code_unit.physical_unit()).cloned()?;
+                Self::canonicalize_children(&mut children, &state.ranges);
+                Some(children)
+            })
+            .unwrap_or_default();
+        let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(self);
+        let gap = self
+            .declaration_placement_provider()
+            .is_some_and(|provider| {
+                self.declaration_placements(provider, code_unit.source())
+                    .is_none()
+            });
+        if !gap {
+            return children
+                .into_iter()
+                .flat_map(|unit| self.place_declaration(unit))
+                .filter(|child| self.at_same_declaration_placement(code_unit, child))
+                .collect();
+        }
+        use crate::analyzer::store::declaration_placements::DeclarationPlacementOverlayLookup;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        let placement_gap = scope.captured_read_incompleteness().iter().any(|reason| {
+            matches!(
+                reason,
+                QueryReadIncomplete::ProofStopped {
+                    stop: ProofStop::Provider(
+                        ProviderProofStop::RustPlacementGap
+                            | ProviderProofStop::RustPlacementUnpublished
+                    ),
+                    ..
+                }
+            )
+        });
+        let overlay_valid = match self.declaration_placement_overlay() {
+            DeclarationPlacementOverlayLookup::Clean => true,
+            DeclarationPlacementOverlayLookup::Delta(delta) => {
+                !delta.invalidates_file(code_unit.source().rel_path())
+                    && !delta.invalidates_topology(code_unit.rust_placement_crate())
+            }
+            DeclarationPlacementOverlayLookup::Unavailable => false,
+        };
+        if self.adapter.language() != Language::Rust || !placement_gap || !overlay_valid {
+            return Vec::new();
+        }
+        children
+            .into_iter()
+            .map(|child| {
+                let owner = code_unit.physical_unit();
+                if child.source() != owner.source() || !child.fq().starts_with(owner.fq()) {
+                    return None;
+                }
+                let Some(crate_key) = code_unit.rust_placement_crate() else {
+                    return Some(child);
+                };
+                let mut fq = code_unit.fq().clone();
+                fq.extend_from(&child.fq().suffix_from(owner.fq().len()));
+                let package_segments = child
+                    .package_segment_count()
+                    .checked_sub(owner.package_segment_count())?
+                    .checked_add(code_unit.package_segment_count())?;
+                Some(child.with_rust_placement(
+                    crate_key,
+                    Arc::from(code_unit.rust_placement_container()?),
+                    code_unit.rust_placement_module()?.clone(),
+                    code_unit.rust_placement_crate_root()?.clone(),
+                    code_unit.has_multiple_rust_placements(),
+                    fq,
+                    package_segments,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    }
+
     #[doc(hidden)]
     pub fn unit_matches_relational_request(
         &self,
@@ -26343,8 +30995,8 @@ struct RelationalRequestKey {
     query: RelationalDefinitionQuery,
 }
 
-fn unit_matches_relational_request<A: LanguageAdapter>(
-    adapter: &A,
+fn unit_matches_relational_request(
+    adapter: &dyn LanguageAdapter,
     unit: &CodeUnit,
     request: &RelationalDefinitionRequest,
 ) -> bool {
@@ -26438,8 +31090,8 @@ fn unit_matches_relational_request<A: LanguageAdapter>(
 /// Placement never changes a declaration's source file, kind, simple type name,
 /// or terminal identifier, so dirty files that cannot match any request in a
 /// batch do not need placement reads and cannot fail unrelated lookups.
-fn unit_could_match_relational_request_after_placement<A: LanguageAdapter>(
-    adapter: &A,
+fn unit_could_match_relational_request_after_placement(
+    adapter: &dyn LanguageAdapter,
     unit: &CodeUnit,
     request: &RelationalDefinitionRequest,
 ) -> bool {
@@ -26513,8 +31165,8 @@ fn unit_could_match_relational_request_after_placement<A: LanguageAdapter>(
 }
 
 #[doc(hidden)]
-pub fn merge_dirty_relational_value<A: LanguageAdapter>(
-    adapter: &A,
+pub fn merge_dirty_relational_value(
+    adapter: &dyn LanguageAdapter,
     request: &RelationalDefinitionRequest,
     dirty_states: &[Arc<FileState>],
     dirty_paths: &HashSet<ProjectFile>,
@@ -26613,10 +31265,7 @@ pub fn merge_dirty_relational_value<A: LanguageAdapter>(
     }
 }
 
-impl<A> RelationalDefinitionLookup for TreeSitterAnalyzer<A>
-where
-    A: LanguageAdapter,
-{
+impl RelationalDefinitionLookup for TreeSitterAnalyzerCore {
     fn batch(
         &self,
         requests: &[RelationalDefinitionRequest],
@@ -26728,10 +31377,16 @@ where
                     else {
                         continue;
                     };
-                    let Some(placements) = self.declaration_placements(provider, &file) else {
-                        return RelationalBatchOutcome::Failed(RelationalBatchError::new(format!(
-                            "Declaration placements are unavailable for {file}"
-                        )));
+                    let placements = match self.declaration_placements_or_stop(provider, &file) {
+                        Ok(placements) => placements,
+                        Err(stop) => {
+                            let message =
+                                format!("Declaration placements are unavailable for {file}");
+                            return RelationalBatchOutcome::Failed(match stop {
+                                Some(stop) => RelationalBatchError::proof_stopped(stop, message),
+                                None => RelationalBatchError::new(message),
+                            });
+                        }
                     };
                     dirty_placements.insert(file, placements);
                     relevant.push(state);
@@ -26777,10 +31432,9 @@ where
                 }
                 None => None,
             };
-            let current = self
-                .store_context
-                .store
-                .relational_definition_values_with_placement_overlay(
+            let current =
+                AnalyzerStoreRelationalApi::relational_definition_values_with_placement_overlay(
+                    self.store_context.store.as_ref(),
                     self.adapter.as_ref(),
                     self.project.root(),
                     self.store_context.generations.as_ref(),
@@ -26790,7 +31444,7 @@ where
                     cancellation,
                     &candidate_fq,
                     placement_overlay.as_deref(),
-                    |values| {
+                    &mut |values| {
                         assert_eq!(values.len(), unique.len());
                         for (request, value) in unique.iter().zip(values) {
                             merge_dirty_relational_value(
@@ -26824,6 +31478,16 @@ where
                     return RelationalBatchOutcome::Cancelled;
                 }
                 Err(error) => {
+                    if let Some(stop) = error.rust_placement_proof_stop() {
+                        use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
+                        self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                            stop: ProofStop::Provider(stop),
+                            scope: QueryReadIncomplete::GLOBAL_STOP,
+                        });
+                        return RelationalBatchOutcome::Failed(
+                            RelationalBatchError::proof_stopped(stop, error.to_string()),
+                        );
+                    }
                     self.record_store_error(error.clone());
                     return RelationalBatchOutcome::Failed(RelationalBatchError::new(
                         error.to_string(),
@@ -26863,8 +31527,8 @@ where
 /// subject may be empty -- and an exact-key membership test can verify
 /// neither, so those record the whole-language scope instead of an `Index` key
 /// that would look precise and verify unsoundly.
-fn push_relational_request_reads<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+fn push_relational_request_reads(
+    analyzer: &TreeSitterAnalyzerCore,
     request: &RelationalDefinitionRequest,
     sink: &mut ReadKeySink<'_>,
 ) {
@@ -26906,10 +31570,7 @@ fn push_relational_request_reads<A: LanguageAdapter>(
     }
 }
 
-impl<A> crate::analyzer::CodeUnitIndex for TreeSitterAnalyzer<A>
-where
-    A: LanguageAdapter,
-{
+impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
     /// The request-memoized [`ClassRangeIndex`] (#2679). With no scope open
     /// there is no memo and the behaviour is exactly the unmemoized build,
     /// like `definition_parent_unit`.
@@ -27013,9 +31674,6 @@ where
             "TreeSitterAnalyzer::{:?}::summary_file_projection",
             self.adapter.language()
         ));
-        if self.project.has_overlay(file) {
-            return None;
-        }
         let storage_key = self.adapter.storage_language_key_for_file(file);
         // Multi-analyzer consumers may fan out a file to every provider. A
         // foreign file has no summary in this analyzer and, critically, no
@@ -27076,8 +31734,91 @@ where
         self.analyzed_live_files()
     }
 
+    /// The listing this analyzer owns, or an empty one for another language.
+    ///
+    /// The default filters [`CodeUnitIndex::analyzed_files`] by
+    /// `language_for_file`, which drops adopted unclaimed-extension includes
+    /// (#14695) that the analyzer does analyze. A multi-analyzer's override
+    /// delegates its language's whole listing, so answering the same way here
+    /// keeps the two analyzers consistent; a file is in this analyzer's
+    /// listing exactly when the adapter owns it.
+    fn analyzed_files_for_language(&self, language: Language) -> Vec<ProjectFile> {
+        if language == self.adapter.language() {
+            self.analyzed_files()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn indexed_source(&self, file: &ProjectFile) -> Option<String> {
         self.file_source(file)
+    }
+
+    fn shared_usage_parse(
+        &self,
+        file: &ProjectFile,
+        source: std::borrow::Cow<'_, str>,
+        spec_id: &'static str,
+        spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+        cancellation: &CancellationToken,
+    ) -> Result<
+        Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>,
+        brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure,
+    > {
+        use brokk_bifrost_core::retention_budget::BudgetedValue;
+        if cancellation.is_cancelled() {
+            return Err(
+                brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure::Cancelled,
+            );
+        }
+        let memo = crate::analyzer::i_analyzer::current_outer_request().and_then(|request| {
+            let memo = request
+                .resource::<ParsedUsageMemo, std::convert::Infallible>(
+                    brokk_bifrost_core::analyzer::outer_request::RequestEntryKey::UsageSyntax,
+                    || Ok(Arc::default()),
+                )
+                .ok()?;
+            let region = memo.regions.region(self, "request-usage-syntax")?;
+            let key = ParsedUsageKey {
+                file: file.clone(),
+                oid: crate::analyzer::semantic::ContentIdentity::hash_bytes(source.as_bytes()),
+                spec: spec_id,
+            };
+            Some((memo, region, key))
+        });
+        // Guard against a content identity collision with an exact source check.
+        let mut key_collision = false;
+        if let Some((_, region, key)) = &memo
+            && let Some(entry) = region.get(key)
+        {
+            if entry.parsed.source.as_str() == source.as_ref() {
+                self.usage_parse_counts
+                    .1
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(Arc::new(ParsedUsageHandle(BudgetedValue::Retained(entry))));
+            }
+            key_collision = true;
+        }
+        let parsed =
+            brokk_bifrost_core::analyzer::usages::parsed_tree::parse_tree_sitter_source_result(
+                source.into_owned(),
+                spec,
+            )?;
+        self.usage_parse_counts
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tree_bytes =
+            native_syntax_tree_bytes(parsed.source.len(), parsed.tree.included_ranges().len());
+        let entry = ParsedUsageEntry { parsed, tree_bytes };
+        // Concurrent misses may both parse. Insertion replaces the previous
+        // resident entry, whose charge remains only while its handles are live.
+        let entry = match memo {
+            Some((memo, region, key)) if !key_collision && !cancellation.is_cancelled() => {
+                memo.regions.insert(&region, key, entry)
+            }
+            _ => BudgetedValue::request_only(entry),
+        };
+        Ok(Arc::new(ParsedUsageHandle(entry)))
     }
 
     fn owns_source_file(&self, file: &ProjectFile) -> bool {
@@ -27121,7 +31862,9 @@ where
             .all_paths()
             .filter_map(|file| self.rebase_live_file_to_project_root(file))
             .filter(|file| self.adapter_owns_file(file, &self.indexed_live_snapshot))
-            .filter(|file| !refused_paths.contains(file.rel_path()))
+            .filter(|file| {
+                !refused_paths.contains(file.rel_path()) && !self.live_oid_path_denied(file)
+            })
             .collect();
         let inspected = rows.len();
         let mut known_non_indexed: Vec<KnownNonIndexedFile> =
@@ -27132,16 +31875,16 @@ where
             .indexed_membership
             .as_ref()
             .and_then(|membership| membership.listing().ok())
-            .map(|(_, omissions)| Arc::clone(omissions))
+            .map(|listing| Arc::clone(listing.omissions()))
             .or_else(|| {
                 self.store_context
                     .membership
                     .as_ref()
                     .and_then(|membership| membership.listing().ok())
-                    .map(|(_, omissions)| Arc::clone(omissions))
+                    .map(|listing| Arc::clone(listing.omissions()))
             })
             .or_else(|| self.project.cached_omissions_if_available().ok().flatten());
-        if let Some(omissions) = omissions {
+        if let Some(omissions) = &omissions {
             for omission in omissions.iter() {
                 match KnownNonIndexedFile::classify_listing_omission(omission.clone(), |o| {
                     omission_hides_source(language, o)
@@ -27151,7 +31894,8 @@ where
                 }
             }
         }
-        let complete = self.workspace_inventory_accounted()
+        let complete = !self.live_oid_inventory_incomplete()
+            && self.workspace_inventory_accounted()
             && self.state.workspace_inventory.is_listed()
             && incomplete_reasons.is_empty();
         if complete {
@@ -27162,7 +31906,11 @@ where
             )
         } else {
             use brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason;
-            if incomplete_reasons.is_empty() || !self.workspace_inventory_accounted() {
+            if incomplete_reasons.is_empty()
+                || !self.workspace_inventory_accounted_for_listing(
+                    omissions.as_deref().map(Vec::as_slice),
+                )
+            {
                 // Missing facts, transient stops, or an unobserved listing leave an unknown domain.
                 incomplete_reasons.push(QueryIncompleteReason::unknown_inventory());
             }
@@ -27183,10 +31931,13 @@ where
         let Some(indexed_oid) = self.indexed_live_snapshot.oid_for_path(file) else {
             return false;
         };
-        self.content_oid_of(file, source) == Some(indexed_oid)
+        self.source_matches_blob_oid(file, source, indexed_oid)
     }
 
     fn is_analyzed(&self, file: &ProjectFile) -> bool {
+        if !self.project.admits_source_path(file.rel_path()) {
+            return false;
+        }
         let Some(oid) = self.resolve_live_oid_for_file(file) else {
             return false;
         };
@@ -27239,7 +31990,9 @@ where
         // first so they cost one query between them, not one each.
         let mut persisted_candidates = Vec::new();
         for candidate in candidates {
-            if !self.adapter_owns_file(candidate, &snapshot) {
+            if !self.project.admits_source_path(candidate.rel_path())
+                || !self.adapter_owns_file(candidate, &snapshot)
+            {
                 continue;
             }
             let Some(oid) = self.resolve_live_oid_for_file(candidate) else {
@@ -27500,7 +32253,7 @@ where
     }
 
     fn prefetch_definitions(&self, fq_names: &[String]) {
-        TreeSitterAnalyzer::prefetch_definitions(self, fq_names);
+        TreeSitterAnalyzerCore::prefetch_definitions(self, fq_names);
     }
 
     /// Seek the terminal identifier, then compare whole names.
@@ -27528,11 +32281,19 @@ where
         }
 
         let in_file = self.direct_children_in_file(code_unit);
+        if let Some(provider) = self.declaration_placement_provider()
+            && self
+                .declaration_placements(provider, code_unit.source())
+                .is_none()
+        {
+            return in_file;
+        }
         match self
             .adapter
             .cross_file_children(self, code_unit, usize::MAX)
         {
             Some(cross_file) => {
+                debug_assert!(self.adapter.supports_cross_file_children());
                 if !cross_file.complete {
                     // This API returns no completeness; the request still reports it.
                     self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
@@ -27549,17 +32310,14 @@ where
         if !self.workspace_declaration_identities_authoritative() {
             return Vec::new();
         }
-        self.fetch_file_state(code_unit.source())
-            .and_then(|state| {
-                let mut children = state.children.get(code_unit.physical_unit()).cloned()?;
-                Self::canonicalize_children(&mut children, &state.ranges);
-                Some(children)
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .flat_map(|unit| self.place_declaration(unit))
-            .filter(|child| self.at_same_declaration_placement(code_unit, child))
-            .collect()
+        self.children_in_file_from_state(code_unit, self.fetch_file_state(code_unit.source()))
+    }
+
+    fn location_children_in_file(&self, code_unit: &CodeUnit) -> Vec<CodeUnit> {
+        if !self.workspace_declaration_identities_authoritative() {
+            return Vec::new();
+        }
+        self.children_in_file_from_state(code_unit, self.structural_file_state(code_unit.source()))
     }
 
     fn ranges(&self, code_unit: &CodeUnit) -> Vec<Range> {
@@ -28037,10 +32795,7 @@ mod retention_census_support {
         );
     }
 
-    pub(super) fn analyzer<A: LanguageAdapter>(
-        analyzer: &TreeSitterAnalyzer<A>,
-        census: &mut RetentionCensus,
-    ) {
+    pub(super) fn analyzer(analyzer: &TreeSitterAnalyzerCore, census: &mut RetentionCensus) {
         source_index(&analyzer.source_snapshot_file_states, census);
         summaries(&analyzer.summary_file_projections, census);
         let state = &analyzer.state;
@@ -28142,12 +32897,164 @@ mod retention_census_support {
     }
 }
 
-impl<A> crate::analyzer::IAnalyzer for TreeSitterAnalyzer<A>
-where
-    A: LanguageAdapter,
-{
+impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
+    fn source_publication_incomplete_languages(&self) -> Vec<Language> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .workspace_inventory_unaccounted_for_test
+            .load(Ordering::Relaxed)
+        {
+            return vec![self.adapter.language()];
+        }
+        if self.state.source_publication_incomplete() {
+            vec![self.adapter.language()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn supports_cross_file_children(&self, language: Language) -> bool {
+        self.adapter.language() == language && self.adapter.supports_cross_file_children()
+    }
+
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &CancellationToken,
+        wait: &CancellationToken,
+    ) -> Result<crate::analyzer::ResolutionEnsureOutcome, StoreError> {
+        let registered = self
+            .query_read_cache
+            .read()
+            .expect("query read cache poisoned")
+            .contexts
+            .clone();
+        let _tier_attribution = crate::analyzer::i_analyzer::install_tier_attribution(&registered);
+        let clone = self.clone();
+        crate::analyzer::resolution_backfill::ensure_standalone_resolution(
+            self.adapter.language(),
+            Arc::new(clone),
+            build,
+            wait,
+        )
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn indexed_source_read_identity(&self, file: &ProjectFile) -> Option<Oid> {
+        self.resolve_live_oid_for_file(file)
+    }
+
+    fn record_indexed_source_read(&self, file: &ProjectFile, expected: Oid) -> Option<Oid> {
+        let oid = self.resolve_live_oid_for_file(file)?;
+        if oid != expected {
+            return None;
+        }
+        self.record_file_read(file, oid);
+        Some(oid)
+    }
+
+    fn retained_identity_metadata_path(
+        &self,
+        language: Language,
+        file: &ProjectFile,
+    ) -> Option<crate::analyzer::read_ledger::MetadataPathState> {
+        (self.adapter.language() == language)
+            .then(|| self.adapter.retained_identity_metadata_path(file))
+            .flatten()
+    }
+
+    fn workspace_package_identity_input_answer(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<IdentityWalkAnswer> {
+        TreeSitterAnalyzerCore::workspace_package_identity_input_answer(self, file)
+    }
+
+    fn selected_source_admission_refused(&self, path: &std::path::Path) -> Option<bool> {
+        Some(self.state.refused_sources.contains(path))
+    }
+
+    fn selected_claim_derivations_complete(&self) -> Option<bool> {
+        if !self.adapter.claims_included_files() {
+            return Some(true);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.claim_receipt_override_for_test.load(Ordering::Relaxed) == 1 {
+            return None;
+        }
+        Some(
+            crate::analyzer::read_verification::WorkspaceFactIndex::claim_derivation_complete(self),
+        )
+    }
+
+    fn selected_host_generation_complete(&self) -> bool {
+        let has_generation_listing = self
+            .indexed_membership
+            .as_ref()
+            .and_then(|membership| membership.listing().ok())
+            .is_some()
+            || self
+                .store_context
+                .membership
+                .as_ref()
+                .and_then(|membership| membership.listing().ok())
+                .is_some();
+        has_generation_listing
+            && crate::analyzer::IAnalyzer::indexed_source_inventory_is_complete(self)
+    }
+
+    fn indexed_source_inventory_is_complete(&self) -> bool {
+        !self.live_oid_inventory_incomplete()
+            && self.workspace_inventory_accounted()
+            && self.state.workspace_inventory.is_listed()
+            && *self.state.inventory_listing_complete.get_or_init(|| {
+                let omissions = self.indexed_membership.as_ref()
+                    .and_then(|m| m.listing().ok()).map(|listing| Arc::clone(listing.omissions()))
+                    .or_else(|| self.store_context.membership.as_ref()
+                        .and_then(|m| m.listing().ok()).map(|listing| Arc::clone(listing.omissions())))
+                    .or_else(|| self.project.cached_omissions_if_available().ok().flatten());
+                omissions.is_none_or(|omissions| omissions.iter().all(|omission| {
+                    brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile::classify_listing_omission(
+                        omission.clone(), |o| omission_hides_source(self.adapter.language(), o)
+                    ).is_ok()
+                }))
+            })
+    }
+
+    fn has_selected_path_evidence_denials(&self) -> bool {
+        self.live_oid_inventory_incomplete()
+    }
+
+    fn additional_render_aliases_may_exist(&self) -> bool {
+        self.store_context.live_paths.may_have_lossy_native_path()
+            || !self.state.refused_sources.is_empty()
+            || self.live_oid_inventory_incomplete()
+    }
+
+    fn selected_path_evidence_denials(&self) -> Vec<(Language, ProjectFile)> {
+        self.state
+            .live_oid_refusals
+            .lock()
+            .expect("live OID refusal mutex poisoned")
+            .keys()
+            .chain(self.state.live_oid_incomplete.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|file| {
+                let file = self.rebase_live_file_to_project_root(&file).unwrap_or(file);
+                (self.adapter.language(), file)
+            })
+            .collect()
+    }
+
+    fn selected_path_evidence_denied(
+        &self,
+        _language: Language,
+        rel_path: &std::path::Path,
+    ) -> bool {
+        self.live_oid_path_denied(&ProjectFile::new(self.project.root(), rel_path))
+    }
+
     fn configuration_external_inputs_unchanged(&self) -> bool {
-        TreeSitterAnalyzer::configuration_external_inputs_unchanged(self)
+        TreeSitterAnalyzerCore::configuration_external_inputs_unchanged(self)
     }
 
     #[cfg(feature = "test-support")]
@@ -28156,6 +33063,63 @@ where
         census: &mut brokk_bifrost_core::retention_census::RetentionCensus,
     ) {
         retention_census_support::analyzer(self, census);
+    }
+
+    fn selected_file_real_declarations(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<Vec<(CodeUnit, Vec<crate::analyzer::Range>)>, QueryReadIncomplete> {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome;
+        crate::analyzer::i_analyzer::capture_lookup_answer(self, || {
+            if !self.workspace_declaration_identities_authoritative() {
+                return LookupOutcome::Incomplete(
+                    QueryReadIncomplete::SemanticEvidenceUnavailable(
+                        "workspace declaration identities are unavailable".into(),
+                    ),
+                );
+            }
+            let Some(state) = self.fetch_file_state(file) else {
+                return LookupOutcome::Incomplete(
+                    QueryReadIncomplete::SemanticEvidenceUnavailable(
+                        "selected real declaration file state is unavailable".into(),
+                    ),
+                );
+            };
+            // Resolve the selected file's complete placement set once, using
+            // the same provider and receipt as other declaration lookups. The
+            // ranges remain from this file state; never ask ranges_of for a
+            // placed unit, which can consult an alternate header reading.
+            let placements = if let Some(provider) = self.declaration_placement_provider() {
+                let Some(placements) = self.declaration_placements(provider, file) else {
+                    return LookupOutcome::Incomplete(
+                        QueryReadIncomplete::SemanticEvidenceUnavailable(
+                            "selected declaration placements are unavailable".into(),
+                        ),
+                    );
+                };
+                Some(placements)
+            } else {
+                None
+            };
+            let mut declarations = Vec::new();
+            for unit in state
+                .declarations
+                .iter()
+                .filter(|unit| !unit.is_synthetic() && !unit.is_file_scope())
+            {
+                let ranges = state.ranges.get(unit).cloned().unwrap_or_default();
+                if let Some(placements) = &placements {
+                    for placed in placements.place_declaration(self.adapter.as_ref(), unit.clone())
+                    {
+                        declarations.push((placed, ranges.clone()));
+                    }
+                } else {
+                    declarations.push((unit.clone(), ranges));
+                }
+            }
+            LookupOutcome::Found(declarations)
+        })
+        .into_inventory_result()
     }
 
     fn declaration_candidates_for_question(
@@ -28201,7 +33165,10 @@ where
         expected: &crate::analyzer::store::resolution_operation::SelectedSourceFileCertificate<'_>,
     ) -> bool {
         if expected.file.language() != self.adapter.language()
-            || expected.producer_epoch != self.adapter.resolution_producer_epoch()
+            || expected.producer_epoch
+                != brokk_bifrost_resolution_api::backend::resolution_producer_epoch(
+                    self.adapter.as_ref(),
+                )
             || self.selected_parse_variant(expected.file) != Some(expected.parse_variant)
             || self.resolve_live_oid_for_file(expected.file) != Some(expected.oid)
         {
@@ -28217,6 +33184,36 @@ where
                 expected.parse_variant,
             )));
         });
+        true
+    }
+
+    fn mutation_fact_blob_key(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<crate::analyzer::store::BlobKey> {
+        if self.live_oid_path_denied(file) {
+            return None;
+        }
+        match self.selected_blob_key(file) {
+            crate::analyzer::semantic::SelectedBlobKey::Persisted { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    fn record_mutation_fact_read(
+        &self,
+        file: &ProjectFile,
+        key: &crate::analyzer::store::BlobKey,
+    ) -> bool {
+        let live = self.store_context.live_paths.snapshot();
+        if self.live_oid_path_denied(file)
+            || live.is_overlay_path(file)
+            || live.reusable_oid_for_path(file) != Some(key.oid)
+            || !matches!(self.selected_blob_key(file), crate::analyzer::semantic::SelectedBlobKey::Persisted { key: selected, .. } if selected == *key)
+        {
+            return false;
+        }
+        self.record_file_read(file, key.oid);
         true
     }
 
@@ -28278,16 +33275,23 @@ where
         let execution_reason = value.reason.is_some_and(|reason| {
             crate::analyzer::read_ledger::DerivationExecutionCause::from_reason(reason).is_some()
         });
-        let execution_dependent = execution_reason
+        let other_execution = execution_reason
             || self.project().analysis_generation() != generation_before
-            || reads.execution_dependences() > 0
             || cancellation.is_some_and(crate::CancellationToken::is_cancelled);
+        let execution_dependent = other_execution || reads.execution_dependences() > 0;
+        let refused_only = refused_execution_only(&reads, other_execution);
         if execution_dependent || reads.reuse_refused() {
             crate::analyzer::i_analyzer::replay_query_read_receipt(
                 self,
                 [],
                 brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
                     execution_dependences: usize::from(execution_dependent),
+                    refused_dependences: usize::from(refused_only),
+                    verdict_causes: if refused_only {
+                        brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::ReuseRefused).cause_bit()
+                    } else {
+                        0
+                    },
                     reuse_refused: reads.reuse_refused(),
                     store_failed: reads.store_failed(),
                     ..Default::default()
@@ -28383,16 +33387,18 @@ where
                 ),
             ));
         }
-        let execution_dependent = execution_reason
+        let other_execution = execution_reason
             || self.project().analysis_generation() != generation_before
-            || reads.execution_dependences() > 0
             || cancellation.is_some_and(crate::CancellationToken::is_cancelled);
+        let execution_dependent = other_execution || reads.execution_dependences() > 0;
+        let refused_only = refused_execution_only(&reads, other_execution);
         publish_statement_assessments(
             self,
             self.store_context.store.retention_budget(),
             permit,
             value,
             execution_dependent,
+            refused_only,
             &reads,
         )
     }
@@ -28422,7 +33428,7 @@ where
     ) -> brokk_bifrost_store_api::error::Result<
         crate::analyzer::semantic_model::DependencyFileEvidence,
     > {
-        if !crate::analyzer::store::dependency_file_evidence::publishes_dependency_evidence(
+        if !brokk_bifrost_resolution_api::store_dependency_evidence_api::publishes_dependency_evidence(
             self.adapter.language(),
         ) {
             return Err(brokk_bifrost_store_api::error::StoreError::new(
@@ -28594,18 +33600,33 @@ where
         if let Some(failure) = self.state.update_resolution_error.clone() {
             context.record_store_error(failure.into_error());
         }
-        let mut cache = self
-            .query_read_cache
-            .write()
-            .expect("query read cache poisoned");
-        let was_active = cache.is_active();
-        let registered = cache.begin(context);
-        if registered && context.read_ledger().is_some() {
-            self.attached_read_ledgers.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut cache = self
+                .query_read_cache
+                .write()
+                .expect("query read cache poisoned");
+            let was_active = cache.is_active();
+            let registered = cache.begin(context);
+            if registered && context.read_ledger().is_some() {
+                self.attached_read_ledgers.fetch_add(1, Ordering::Relaxed);
+            }
+            if !was_active {
+                self.live_source_snapshot.store(None);
+                self.query_file_state_snapshot.store(None);
+            }
         }
-        if !was_active {
-            self.live_source_snapshot.store(None);
-            self.query_file_state_snapshot.store(None);
+        let mut generic_dirty = self.state.has_dirty_path_symbol_rows();
+        if let Some(error) = &self.state.dirty_source_publication_error {
+            if error.kind == brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Generic {
+                generic_dirty = true;
+            } else {
+                context.record_store_error(error.clone());
+            }
+        }
+        if generic_dirty {
+            // Unfenced dirty facts remain usable in memory. Their reads
+            // cannot certify a persisted product.
+            IAnalyzer::mark_execution_dependent_reads(self, 1);
         }
     }
 
@@ -28633,11 +33654,34 @@ where
     }
 
     fn record_read(&self, key: crate::analyzer::read_ledger::ReadKey) {
-        TreeSitterAnalyzer::record_read_key(self, key);
+        TreeSitterAnalyzerCore::record_read_key(self, key);
     }
 
     fn record_read_obligation(&self, key: &crate::analyzer::ReadKey) {
         self.adapter.record_read_obligation(self, key);
+    }
+
+    fn record_membership_obligation(&self, key: &crate::analyzer::ReadKey) {
+        // Only a language scope is a membership/listing read. A File key is an
+        // exact single-file read: it keeps master's per-file unseen-branch
+        // obligation (record_read_obligation) and no workspace-inventory check,
+        // so one exact read never reports another C# source's inventory gap.
+        if self.adapter.language() != Language::CSharp {
+            return;
+        }
+        if matches!(
+            key,
+            crate::analyzer::ReadKey::Scope { languages, .. }
+                if languages.contains(&Language::CSharp)
+        ) {
+            self.record_csharp_inventory_obligation();
+        }
+    }
+
+    fn record_membership_language_obligation(&self, language: Language) {
+        if language == self.adapter.language() && language == Language::CSharp {
+            self.record_csharp_inventory_obligation();
+        }
     }
 
     fn record_read_receipt(&self, keys: &Arc<[crate::analyzer::ReadKey]>) {
@@ -28647,6 +33691,22 @@ where
             self.read_ledger_contexts()
         };
         crate::analyzer::i_analyzer::record_receipt_on_active_ledgers(&contexts, keys);
+    }
+
+    fn record_read_snapshot(
+        &self,
+        receipt: &Arc<
+            dyn brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads<
+                    crate::analyzer::ReadKey,
+                >,
+        >,
+    ) {
+        let contexts = if crate::analyzer::i_analyzer::has_read_attribution_ledgers() {
+            Vec::new()
+        } else {
+            self.read_ledger_contexts()
+        };
+        crate::analyzer::i_analyzer::record_snapshot_on_active_ledgers(&contexts, receipt);
     }
 
     fn record_read_capture(&self, reads: &crate::analyzer::ReadLedger) {
@@ -28671,7 +33731,7 @@ where
 
     #[track_caller]
     fn record_unattributed_reads(&self, count: usize) {
-        TreeSitterAnalyzer::record_unattributed_reads(self, count);
+        TreeSitterAnalyzerCore::record_unattributed_reads(self, count);
     }
 
     #[track_caller]
@@ -28766,7 +33826,10 @@ where
             &services,
             cancellation,
         )?;
-        let crate::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) = outcome else {
+        let crate::analyzer::store::resolution_operation::SelectedOperationOpenOutcome::Ready(
+            operation,
+        ) = outcome
+        else {
             self.refuse_read_reuse();
             return Ok(vec![None; questions.len()]);
         };
@@ -28794,7 +33857,7 @@ where
             &services,
             cancellation,
         )?;
-        let crate::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(
+        let crate::analyzer::store::resolution_operation::SelectedOperationOpenOutcome::Ready(
             operation,
         ) = outcome
         else {
@@ -28817,8 +33880,12 @@ where
         self.request_workspace_snapshots().ok()
     }
 
+    fn analyzer_store_for_reads(&self) -> Option<&Arc<crate::analyzer::store::AnalyzerStore>> {
+        Some(&self.store_context.store)
+    }
+
     fn read_ledger_attached(&self) -> bool {
-        TreeSitterAnalyzer::read_ledger_attached(self)
+        TreeSitterAnalyzerCore::read_ledger_attached(self)
     }
 
     fn request_memo_owner_id(&self) -> u64 {
@@ -28838,23 +33905,29 @@ where
     }
 
     fn active_query_cancellation(&self) -> Option<CancellationToken> {
-        TreeSitterAnalyzer::active_query_cancellation(self)
+        TreeSitterAnalyzerCore::active_query_cancellation(self)
     }
 
     fn prefetch_definitions(&self, fq_names: &[String]) {
-        TreeSitterAnalyzer::prefetch_definitions(self, fq_names);
+        TreeSitterAnalyzerCore::prefetch_definitions(self, fq_names);
+    }
+
+    fn active_query_semantic_model_input(
+        &self,
+    ) -> Option<crate::analyzer::semantic_model::SemanticModelInput> {
+        TreeSitterAnalyzerCore::active_query_semantic_model_input(self)
     }
 
     fn active_query_semantic_model_overlay_read(
         &self,
     ) -> Option<crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead> {
-        TreeSitterAnalyzer::active_query_semantic_model_overlay_read(self)
+        TreeSitterAnalyzerCore::active_query_semantic_model_overlay_read(self)
     }
 
     fn active_query_semantic_model_overlay(
         &self,
     ) -> Option<Option<Arc<crate::analyzer::semantic_model::SemanticModelOverlay>>> {
-        TreeSitterAnalyzer::active_query_semantic_model_overlay(self)
+        TreeSitterAnalyzerCore::active_query_semantic_model_overlay(self)
     }
 
     fn active_query_host_activation_context(
@@ -28869,15 +33942,15 @@ where
     fn active_query_semantic_model_snapshot(
         &self,
     ) -> Option<Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>> {
-        TreeSitterAnalyzer::active_query_semantic_model_snapshot(self)
+        TreeSitterAnalyzerCore::active_query_semantic_model_snapshot(self)
     }
 
     fn begin_streaming_file_read(&self, file: &ProjectFile) {
-        TreeSitterAnalyzer::begin_streaming_file_read(self, file);
+        TreeSitterAnalyzerCore::begin_streaming_file_read(self, file);
     }
 
     fn end_streaming_file_read(&self, file: &ProjectFile) {
-        TreeSitterAnalyzer::end_streaming_file_read(self, file);
+        TreeSitterAnalyzerCore::end_streaming_file_read(self, file);
     }
 
     fn workspace_file_index_cell(&self) -> Option<crate::analyzer::WorkspaceFileIndexCell> {
@@ -28903,7 +33976,7 @@ where
     }
 
     fn record_query_incomplete(&self, reason: QueryReadIncomplete) {
-        TreeSitterAnalyzer::record_query_incomplete(self, reason);
+        TreeSitterAnalyzerCore::record_query_incomplete(self, reason);
     }
 
     fn declaration_syntax_kind(&self, code_unit: &CodeUnit) -> Option<&'static str> {
@@ -28947,6 +34020,12 @@ where
         listing: Option<&SharedWorkspaceFileListing>,
     ) -> (Self, crate::analyzer::read_verification::UpdateEffects) {
         use crate::analyzer::read_verification::UpdateEffects;
+        if self.store_context.read_only_view {
+            return (
+                self.failed_configured_update(StoreError::read_only_workspace()),
+                UpdateEffects::AllMayHaveChanged("read-only workspace"),
+            );
+        }
         let mut effects = UpdateEffects::AllMayHaveChanged("broad delegate update");
         if self.full_refresh_pending {
             return (
@@ -28979,9 +34058,11 @@ where
             super::pending_update_paths(changed_files, &self.pending_updates)
         };
         let changed_files = &pending;
+        let mut working = Cow::Borrowed(self);
+        let mut resolved_update_paths = BTreeSet::new();
         let mut updated = without_project_reads(|| {
-            let snapshots = self.selected_workspace_snapshots();
-            let base_incarnations = match self
+            let snapshots = working.selected_workspace_snapshots();
+            let base_incarnations = match working
                 .store_context
                 .store
                 .capture_workspace_projection_incarnations(&snapshots)
@@ -28998,27 +34079,28 @@ where
                 before_points,
                 mut resolved_files,
             } = match capture_update_listing(
-                self.project.as_ref(),
+                working.project.as_ref(),
                 changed_files,
                 listing,
-                &|file| self.is_configuration_input(file) || self.has_probed_path(file),
+                working.generation_membership().listing().ok(),
+                &|file| working.is_configuration_input(file) || working.has_probed_path(file),
             ) {
                 Ok(capture) => capture,
                 Err(error) => return self.failed_configured_update(error),
             };
             let membership = if supplied_listing {
-                match self.membership_for_listing(&refreshed_listing) {
+                match working.membership_for_listing(&refreshed_listing) {
                     Ok(membership) => membership,
                     Err(error) => return self.failed_configured_update(error.into()),
                 }
             } else {
                 GenerationWorkspaceMembership::observe_update(
-                    self.generation_membership(),
+                    working.generation_membership(),
                     before_points,
                     observed.take(),
                     &resolved_files,
-                    self.project.as_ref(),
-                    self.store_context.store.retention_budget(),
+                    working.project.as_ref(),
+                    working.store_context.store.retention_budget(),
                 )
             };
             if let Some(error) = membership.selection_error() {
@@ -29027,7 +34109,7 @@ where
             // The owner alone certifies whether this generation's ignore inputs
             // survived outer revalidation. Never substitute a freshly captured
             // receipt for the indexed generation's receipt.
-            let ignore_inputs_verified = self.ignore_inputs_verified();
+            let ignore_inputs_verified = working.ignore_inputs_verified();
             #[cfg(any(test, feature = "test-support"))]
             if !ignore_inputs_verified {
                 // An uncertified receipt reselects the workspace, whether the
@@ -29036,22 +34118,40 @@ where
                     .lock()
                     .unwrap()
                     .get_or_insert_with(HashMap::default)
-                    .entry(self.project.root().to_path_buf())
+                    .entry(working.project.root().to_path_buf())
                     .or_default() += 1;
             }
             if membership_update(
-                self.generation_membership(),
+                working.generation_membership(),
                 &membership,
                 &resolved_files,
-                self.project.as_ref(),
-                &|file| self.is_configuration_input(file) || self.has_probed_path(file),
+                working.project.as_ref(),
+                &|file| working.is_configuration_input(file) || working.has_probed_path(file),
             )
             .apply(&mut resolved_files)
             .is_err()
             {
                 effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                return self.update_all_with_membership(None, membership);
+                return working.update_all_with_membership(None, membership);
             }
+            let rust_added_absences = if working.adapter.language() == Language::Rust {
+                let added: Vec<_> = resolved_files
+                    .iter()
+                    .filter(|file| {
+                        file.language() == Language::Rust
+                            && working.indexed_live_snapshot.oid_for_path(file).is_none()
+                            && membership.selection.as_ref().is_some_and(|selection| {
+                                selection
+                                    .as_ref()
+                                    .is_ok_and(|selected| selected.contains(file))
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                rust_added_identity_absences(working.project.as_ref(), &added)
+            } else {
+                HashMap::default()
+            };
             // Polluted-state recovery (#13077): a generation indexed before the
             // named-ignored-source repair can hold a file the selection never
             // contained, which no membership difference reports. Reselect only
@@ -29064,28 +34164,101 @@ where
                 };
                 // An existing withdrawal rebuilds. A missing one joins ordinary
                 // deletion handling, preserving the semantic overlay.
-                for file in self.indexed_live_snapshot.all_paths().filter(|file| {
-                    self.adapter_owns_file(file, &self.indexed_live_snapshot)
+                for file in working.indexed_live_snapshot.all_paths().filter(|file| {
+                    working.adapter_owns_file(file, &working.indexed_live_snapshot)
                         && file.language() != Language::None
                         && !selected.contains(file)
-                        && !self.is_configuration_input(file)
+                        && !working.is_configuration_input(file)
                 }) {
-                    if file.exists() || self.project.has_overlay(file) {
+                    if project_path_exists(working.project.as_ref(), file) {
                         effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                        return self.update_all_with_membership(None, membership);
+                        return working.update_all_with_membership(None, membership);
                     }
                     resolved_files.insert(file.clone());
+                }
+            }
+            // A failed update must retry paths discovered from membership as
+            // well as paths the caller reported.
+            resolved_update_paths.extend(resolved_files.iter().cloned());
+            // Compare only resolved paths against the indexed and newly selected
+            // memberships. This includes renames and unreported deletions while
+            // avoiding a whole-source-set scan on ordinary edits.
+            if working.adapter.identity_generation_tracks_membership() {
+                let old = working
+                    .indexed_membership
+                    .as_ref()
+                    .and_then(|membership| membership.selection.as_ref())
+                    .and_then(|selection| selection.as_ref().ok());
+                let new = membership
+                    .selection
+                    .as_ref()
+                    .and_then(|selection| selection.as_ref().ok());
+                let (Some(old), Some(new)) = (old, new) else {
+                    effects = UpdateEffects::UnboundedSources("identity membership unavailable");
+                    return working.update_all_with_membership(None, Arc::clone(&membership));
+                };
+                let mut added = Vec::new();
+                let mut removed = Vec::new();
+                let mut retained = working.retained_identity_owners.clone();
+                let mut witnesses_changed = false;
+                let budget = working.store_context.store.retention_budget();
+                for file in resolved_files
+                    .iter()
+                    .filter(|file| file.language() == working.adapter.language())
+                {
+                    let pinned_indexed = working.indexed_live_snapshot.oid_for_path(file).is_some()
+                        && working
+                            .store_context
+                            .revision_blobs
+                            .as_deref()
+                            .and_then(|blobs| blobs.oid_for(file))
+                            .is_some();
+                    match (old.contains(file), new.contains(file)) {
+                        (true, false) if pinned_indexed => {
+                            assert!(
+                                !retained.contains(file),
+                                "selected source has no retained owner witness"
+                            );
+                            retained = retained.insert(file, budget);
+                            witnesses_changed = true;
+                        }
+                        (true, false) => removed.push(file.clone()),
+                        (false, true) if retained.contains(file) => {
+                            retained = retained.remove(file, budget);
+                            witnesses_changed = true;
+                        }
+                        (false, true) => added.push(file.clone()),
+                        (false, false) if !pinned_indexed && retained.contains(file) => {
+                            retained = retained.remove(file, budget);
+                            witnesses_changed = true;
+                            removed.push(file.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if witnesses_changed {
+                    working.to_mut().retained_identity_owners = retained;
+                }
+                if (!added.is_empty() || !removed.is_empty())
+                    && let Some(adapter) = working.adapter.dyn_fork_identity_generation(
+                        working.project.as_ref(),
+                        &added,
+                        &removed,
+                        working.store_context.store.retention_budget(),
+                    )
+                {
+                    working.to_mut().adapter = adapter;
                 }
             }
             // A signature file is not a source: its facts are published here
             // and the rest of the update never sees it.
             let (signature_changes, resolved_files): (BTreeSet<_>, BTreeSet<_>) = resolved_files
                 .into_iter()
-                .partition(|file| Self::signature_input(self.adapter.as_ref(), file));
+                .partition(|file| Self::signature_input(working.adapter.as_ref(), file));
             let listing = Some(&refreshed_listing);
             let changed_files = &resolved_files;
-            let rust_listing_changed = if self.adapter.language() == Language::Rust {
-                match self.rust_listing_changed(listing) {
+            let rust_listing_changed = if working.adapter.language() == Language::Rust {
+                match working.rust_listing_changed(listing) {
                     Ok(changed) => changed,
                     Err(error) if error.is_stale_generation() => {
                         return self.failed_stale_incremental_update(error);
@@ -29098,30 +34271,42 @@ where
             } else {
                 false
             };
-            let listing_withdrawn =
-                listing_may_withdraw_proof(self.project.as_ref(), listing, self.adapter.language())
-                    .unwrap_or_else(|error| {
-                        listing_read_error = Some(error);
-                        true
-                    });
-            // Hard-won: #13641: hiding omission withdrawal never cleared after
-            // the omission disappeared. The withdrawal and the sticky listing
-            // fact cannot be undone in place, because another cause may hold
-            // them; one full sync recomputes them exactly as a cold build
-            // does. A persisting omission or a failed listing read keeps
-            // `listing_withdrawn` true, so this runs once per clearing.
-            if self.state.workspace_inventory.has_hiding_omission() && !listing_withdrawn {
+            let listing_withdrawn = listing_may_withdraw_proof(
+                working.project.as_ref(),
+                listing,
+                working.adapter.language(),
+            )
+            .unwrap_or_else(|error| {
+                listing_read_error = Some(error);
+                true
+            });
+            // Hard-won: #13641 and #19223: the sticky meet cannot clear an
+            // incomplete inventory or a cleared hiding omission. Accounted
+            // refusals need a sync only when their paths or selection inputs
+            // change; unrelated edits retain their recorded exclusions.
+            let inventory = &working.state.workspace_inventory;
+            let refused = &working.state.refused_sources;
+            if !inventory.accounted
+                || working.state.workspace_package_inventory_error.is_some()
+                || (inventory.has_hiding_omission() && !listing_withdrawn)
+                || (!inventory.indexed
+                    && (refused.is_empty()
+                        || changed_files.iter().any(|file| {
+                            refused.contains_path_or_descendant(file.rel_path())
+                                || working.is_configuration_input(file)
+                        })))
+            {
                 effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                return self.update_all_with_membership(None, Arc::clone(&membership));
+                return working.update_all_with_membership(None, Arc::clone(&membership));
             }
             // The acquisition a configuration edit republished with, when the
             // edit leaves the acquired configuration's meaning unchanged.
             let mut refreshed_acquisition = None;
-            if self.adapter.language() == Language::Rust {
+            if working.adapter.language() == Language::Rust {
                 // Configuration bytes and native acquisition inputs can change with the same members.
-                if !self.configuration_external_inputs_unchanged() {
+                if !working.configuration_external_inputs_unchanged() {
                     effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                    return self.update_all_with_membership(None, Arc::clone(&membership));
+                    return working.update_all_with_membership(None, Arc::clone(&membership));
                 }
                 // An edited configuration input rebuilds only when what the
                 // acquired configuration means changed. The effective digest
@@ -29129,7 +34314,7 @@ where
                 // atoms, build mode, extern flags, source effect and layer
                 // paths. A manifest or Cargo configuration edit that keeps it,
                 // and keeps its package identity digest below, rekeys nothing.
-                let selected = self
+                let selected = working
                     .state
                     .selected_configuration
                     .as_ref()
@@ -29138,24 +34323,24 @@ where
                 // nor a package-identity input (a Cargo `include`d file) has no
                 // in-place republication below, so its edit still rebuilds.
                 if changed_files.iter().any(|file| {
-                    !Self::workspace_configuration_input(self.adapter.as_ref(), file)
+                    !Self::workspace_configuration_input(working.adapter.as_ref(), file)
                         && selected
                             .contains_input(crate::path_utils::rel_path_string(file).as_str())
                 }) {
                     effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                    return self.update_all_with_membership(None, Arc::clone(&membership));
+                    return working.update_all_with_membership(None, Arc::clone(&membership));
                 }
                 if changed_files
                     .iter()
-                    .any(|file| Self::workspace_configuration_input(self.adapter.as_ref(), file))
+                    .any(|file| Self::workspace_configuration_input(working.adapter.as_ref(), file))
                 {
                     let Ok(inputs) = Self::workspace_configuration_inputs(
-                        self.project.as_ref(),
-                        self.adapter.as_ref(),
+                        working.project.as_ref(),
+                        working.adapter.as_ref(),
                         None,
                     ) else {
                         effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                        return self.update_all_with_membership(None, Arc::clone(&membership));
+                        return working.update_all_with_membership(None, Arc::clone(&membership));
                     };
                     let fresh = SelectedConfiguration::from_inputs(&inputs);
                     if !fresh.rust_cargo_acquisition_complete
@@ -29163,7 +34348,7 @@ where
                         || fresh.rust_cargo_effective_digest != selected.rust_cargo_effective_digest
                     {
                         effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                        return self.update_all_with_membership(None, Arc::clone(&membership));
+                        return working.update_all_with_membership(None, Arc::clone(&membership));
                     }
                     refreshed_acquisition =
                         WorkspaceConfigurationInput::rust_cargo_acquisition(&inputs).cloned();
@@ -29173,24 +34358,25 @@ where
             // left to withdraw, so an update with no changed file stays a no-op.
             if changed_files.is_empty()
                 && signature_changes.is_empty()
-                && self.state.update_resolution_error.is_none()
+                && working.state.update_resolution_error.is_none()
                 && !rust_listing_changed
                 && !(listing_withdrawn
-                    && crate::analyzer::read_verification::WorkspaceFactIndex::holds_workspace_listing_proof(self))
+                    && crate::analyzer::read_verification::WorkspaceFactIndex::holds_workspace_listing_proof(working.as_ref()))
             {
                 effects = UpdateEffects::no_changes();
                 // The old indexed paths were checked above, or their receipt
                 // remained verified. Advance that receipt anchor without
                 // replacing the indexed blobs or dropping the semantic overlay.
-                let mut unchanged = self.with_generation_membership(Arc::clone(&membership));
+                let mut unchanged = working.with_generation_membership(Arc::clone(&membership));
                 unchanged.indexed_membership = Some(membership);
                 return unchanged;
             }
             let parse_configuration = match snapshots
-                .get(self.adapter.language().config_label())
+                .get(working.adapter.language().config_label())
                 .map(|snapshot| {
-                    self.adapter
-                        .snapshot_parse_configuration(&self.store_context.store, snapshot)
+                    working
+                        .adapter
+                        .snapshot_parse_configuration(&*working.store_context.store, snapshot)
                 })
                 .transpose()
             {
@@ -29206,8 +34392,8 @@ where
             // Without a captured configuration, naming reads manifests directly
             // and there is no capture to fall behind.
             if let (Language::Rust, Some(configuration)) = (
-                self.adapter.language(),
-                self.state.selected_configuration.as_ref(),
+                working.adapter.language(),
+                working.state.selected_configuration.as_ref(),
             ) {
                 for file in changed_files.iter().filter(|file| {
                     brokk_bifrost_core::analyzer::project::is_rust_target_layout_main(
@@ -29217,15 +34403,25 @@ where
                     let captured = configuration
                         .present_blobs
                         .contains_key(crate::path_utils::rel_path_string(file).as_str());
-                    match file.abs_path().try_exists() {
-                        Ok(present) if present == captured => {}
-                        Ok(_) => {
-                            target_layout_changed = true;
-                            break;
+                    // Leaf presence through the selected view's own decision. A
+                    // directory or other nonregular entry is not a target main
+                    // file; a refused or unclassifiable path is a failure, never
+                    // absence.
+                    let present = match working.project.observe_rel_path(file.rel_path()).kind {
+                        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File => true,
+                        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Absent
+                        | brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Directory
+                        | brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Other => false,
+                        kind => {
+                            return self.failed_configured_update(StoreError::new(format!(
+                                "cannot classify target layout input {}: {kind:?}",
+                                file.rel_path().display()
+                            )));
                         }
-                        Err(error) => {
-                            return self.failed_configured_update(StoreError::from(error));
-                        }
+                    };
+                    if present != captured {
+                        target_layout_changed = true;
+                        break;
                     }
                 }
                 let mut added_sources = changed_files
@@ -29234,7 +34430,7 @@ where
                         file.rel_path()
                             .extension()
                             .is_some_and(|extension| extension == "rs")
-                            && self.indexed_live_snapshot.oid_for_path(file).is_none()
+                            && working.indexed_live_snapshot.oid_for_path(file).is_none()
                     })
                     .peekable();
                 if added_sources.peek().is_some() {
@@ -29245,20 +34441,26 @@ where
                     {
                         let manifest = directory.join("Cargo.toml");
                         let relative = crate::path_utils::rel_path_string(&ProjectFile::new(
-                            self.project.root(),
+                            working.project.root(),
                             &manifest,
                         ));
                         if configuration.present_blobs.contains_key(relative.as_str()) {
                             continue;
                         }
-                        match self.project.root().join(&manifest).try_exists() {
-                            Ok(true) => {
+                        match working.project.observe_rel_path(&manifest).kind {
+                            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File => {
                                 added_rust_manifest = true;
                                 break;
                             }
-                            Ok(false) => {}
-                            Err(error) => {
-                                return self.failed_configured_update(StoreError::from(error));
+                            // A directory or other nonregular entry is not a manifest.
+                            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Absent
+                            | brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Directory
+                            | brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Other => {}
+                            kind => {
+                                return self.failed_configured_update(StoreError::new(format!(
+                                    "cannot classify manifest candidate {}: {kind:?}",
+                                    manifest.display()
+                                )));
                             }
                         }
                     }
@@ -29269,16 +34471,16 @@ where
             // capture, just like a created package-identity input below.
             if added_rust_manifest || target_layout_changed {
                 effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                return self.update_all_with_membership(None, Arc::clone(&membership));
+                return working.update_all_with_membership(None, Arc::clone(&membership));
             }
             if parse_configuration.is_some()
                 && changed_files
                     .iter()
-                    .any(|file| Self::workspace_configuration_input(self.adapter.as_ref(), file))
+                    .any(|file| Self::workspace_configuration_input(working.adapter.as_ref(), file))
             {
                 effects = UpdateEffects::UnboundedSources("configured source rebuild");
-                return self
-                    .update_configured_sources(Arc::clone(&membership))
+                return working
+                    .update_configured_sources(Arc::clone(&membership), self)
                     .unwrap_or_else(|error| self.failed_configured_update(error));
             }
             // A changed package-identity input rekeys declarations in files it did
@@ -29291,24 +34493,24 @@ where
             // generation, not a request overlay.
             let mut identity_inputs = Vec::new();
             let mut configuration_inputs = Vec::new();
+            let mut identity_refresh = Vec::new();
             for file in changed_files {
                 let configuration =
-                    Self::workspace_configuration_input(self.adapter.as_ref(), file);
-                if !self.adapter.workspace_package_identity_input(file) {
+                    Self::workspace_configuration_input(working.adapter.as_ref(), file);
+                if !working.adapter.workspace_package_identity_input(file) {
                     if configuration {
                         effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                        return self.update_all_with_membership(None, Arc::clone(&membership));
+                        return working.update_all_with_membership(None, Arc::clone(&membership));
                     }
                     continue;
                 }
-                let Ok(source) =
-                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
-                else {
+                let Ok(source) = read_generation_input(working.project.as_ref(), file) else {
                     effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                    return self.update_all_with_membership(None, Arc::clone(&membership));
+                    return working.update_all_with_membership(None, Arc::clone(&membership));
                 };
-                let digest = PackageIdentityInputDigest::new(self.adapter.as_ref(), file, &source);
-                let previous = self
+                let digest =
+                    PackageIdentityInputDigest::new(working.adapter.as_ref(), file, &source);
+                let previous = working
                     .state
                     .workspace_package_identity_input_digests
                     .get(file);
@@ -29316,15 +34518,18 @@ where
                     || previous.is_none_or(|previous| previous.identity != digest.identity)
                 {
                     effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                    return self.update_all_with_membership(None, Arc::clone(&membership));
+                    return working.update_all_with_membership(None, Arc::clone(&membership));
                 }
                 identity_inputs.push((file.clone(), digest));
+                if working.adapter.language() == Language::Go {
+                    identity_refresh.push((file.clone(), source.clone()));
+                }
                 if configuration {
                     // A generation that failed to capture configuration has no
                     // baseline row to replace.
-                    if self.state.selected_configuration.is_none() {
+                    if working.state.selected_configuration.is_none() {
                         effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                        return self.update_all_with_membership(None, Arc::clone(&membership));
+                        return working.update_all_with_membership(None, Arc::clone(&membership));
                     }
                     configuration_inputs.push(WorkspaceConfigurationInput::new(
                         crate::path_utils::rel_path_string(file),
@@ -29332,35 +34537,48 @@ where
                     ));
                 }
             }
+            if !identity_refresh.is_empty() {
+                match working.adapter.dyn_refresh_identity_generation(
+                    &identity_refresh,
+                    working.store_context.store.retention_budget(),
+                ) {
+                    Ok(Some(adapter)) => working.to_mut().adapter = adapter,
+                    Ok(None) => {}
+                    Err(IdentityGenerationMismatch) => {
+                        effects =
+                            UpdateEffects::UnboundedSources("captured package placement changed");
+                        return working.update_all_with_membership(None, Arc::clone(&membership));
+                    }
+                }
+            }
             let unchanged_meaning = identity_inputs
                 .iter()
                 .map(|(file, _)| file.clone())
                 .collect::<BTreeSet<_>>();
 
-            let mut store_context = self.store_context.clone();
+            let mut store_context = working.store_context.clone();
             store_context.membership = Some(Arc::clone(&membership));
             store_context.live_paths = Arc::new(
-                self.store_context
+                working
+                    .store_context
                     .live_paths
-                    .fork_from_snapshot(Arc::clone(&self.indexed_live_snapshot)),
+                    .fork_from_snapshot(Arc::clone(&working.indexed_live_snapshot)),
             );
             let mut relational_workspace_snapshots = snapshots.as_ref().clone();
             let mut to_update = Vec::new();
             let mut claim_roots = Vec::new();
             let mut claimable_set_moved = false;
-            let mut dirty_file_states = self.state.dirty_snapshot();
-            let mut dirty_path_symbol_rows = self.state.dirty_path_symbol_snapshot();
-            let live = self.live_snapshot();
+            let mut dirty_file_states = working.state.dirty_snapshot();
+            let mut dirty_path_symbol_rows = working.state.dirty_path_symbol_snapshot();
+            let live = working.live_snapshot();
 
             for file in changed_files {
                 Self::remove_dirty_for_file(&mut dirty_file_states, file);
-                if membership_path_is_retirable(self.project.as_ref(), file) {
+                // A pinned revision is independent of a missing working-tree leaf (#14723).
+                if path_is_retirable(working.project.as_ref(), &store_context, file) {
                     store_context
                         .live_paths
                         .remove(std::iter::once(file.clone()));
-                    if let Some(liveness) = store_context.liveness.as_ref() {
-                        liveness.remove_overlay_paths(std::iter::once(file.clone()));
-                    }
                     // A deleted file contributes no claim edges. Feeding it to the
                     // inference roots is what retires the ones it used to own.
                     claim_roots.push(file.clone());
@@ -29368,9 +34586,9 @@ where
                     // includer's resolution to another candidate, exactly as a
                     // created one can (below), so it re-derives the relation
                     // under the same demand screen (#14737).
-                    claimable_set_moved |= self.adapter.claims_included_files()
+                    claimable_set_moved |= working.adapter.claims_included_files()
                         && file.has_unclaimed_extension()
-                        && self
+                        && working
                             .state
                             .tier_demand
                             .is_demanded(InformationTier::Imports, file);
@@ -29379,7 +34597,7 @@ where
                 // A changed file whose extension names no language reaches this
                 // adapter only once inference has claimed it (#1837); an unclaimed
                 // one must not be parsed as this language.
-                if !self.adapter_owns_file(file, &live) {
+                if !working.adapter_owns_file(file, &live) {
                     // A claimable file that did not exist last generation can turn
                     // an `#include` that resolved to nothing into a claim, and the
                     // includer itself did not change. Re-deriving the whole relation
@@ -29389,9 +34607,9 @@ where
                     // workspace) is local to itself: the demand record is written
                     // from the same import facts the derivation reads, so a miss is
                     // proof that re-deriving would claim nothing new.
-                    claimable_set_moved |= self.adapter.claims_included_files()
+                    claimable_set_moved |= working.adapter.claims_included_files()
                         && file.has_unclaimed_extension()
-                        && self
+                        && working
                             .state
                             .tier_demand
                             .is_demanded(InformationTier::Imports, file);
@@ -29404,8 +34622,8 @@ where
             let (mut state, path_decisions) = if let Some(configuration) = parse_configuration {
                 let mut parse_errors = HashMap::default();
                 let file_oids = match Self::resolve_package_admitted_live_oids(
-                    self.project.as_ref(),
-                    self.adapter.as_ref(),
+                    working.project.as_ref(),
+                    working.adapter.as_ref(),
                     &to_update,
                     &store_context,
                     false,
@@ -29420,19 +34638,20 @@ where
                     dirty_path_symbol_rows,
                     Vec::new(),
                 );
+                state.apply_live_oid_plan(&file_oids);
                 state
                     .workspace_inventory
-                    .require(file_oids.len() == to_update.len());
+                    .require(file_oids.len() + file_oids.incomplete.len() == to_update.len());
                 match Self::reconcile_configured_paths(
-                    self.project.as_ref(),
-                    self.adapter.as_ref(),
-                    &self.config,
+                    working.project.as_ref(),
+                    working.adapter.as_ref(),
+                    &working.config,
                     None,
                     &store_context,
                     &to_update,
                     &file_oids,
                     configuration,
-                    Some((&snapshots, &self.indexed_live_snapshot)),
+                    Some((&snapshots, &working.indexed_live_snapshot)),
                     state,
                 ) {
                     Ok(result) => result,
@@ -29441,9 +34660,9 @@ where
             } else {
                 (
                     Self::reconcile_file_states(
-                        self.project.as_ref(),
-                        self.adapter.as_ref(),
-                        &self.config,
+                        working.project.as_ref(),
+                        working.adapter.as_ref(),
+                        &working.config,
                         &store_context,
                         ReconcileFileStates {
                             files: to_update,
@@ -29456,33 +34675,110 @@ where
                     HashMap::default(),
                 )
             };
-            // Rust topology publication consumes persisted source facts. A
-            // dirty source cannot support an incremental topology update.
-            if self.adapter.language() == Language::Rust
-                && state.update_resolution_error.is_none()
-                && let Some(error) = state.dirty_source_publication_error.take()
+            if state.dirty_source_publication_error.is_none() && state.has_dirty_publication_state()
             {
-                state.update_resolution_error =
-                    Some(UpdateResolutionFailure::SourcePublication(error));
-                state
-                    .pending_source_updates
-                    .extend(changed_files.iter().cloned());
+                state.dirty_source_publication_error =
+                    working.state.dirty_source_publication_error.clone();
+            }
+            // Candidate selection and Rust reconciliation require persisted source facts.
+            if state.update_resolution_error.is_none()
+                && (working.adapter.language() == Language::Rust
+                    || working.candidate_publication_active())
+            {
+                let error = state.dirty_source_publication_error.take().or_else(|| {
+                    state.has_dirty_publication_state().then(|| {
+                        StoreError::new("source publication left unpublished dirty file state")
+                    })
+                });
+                if let Some(error) = error {
+                    state.update_resolution_error =
+                        Some(UpdateResolutionFailure::SourcePublication(error));
+                    state
+                        .pending_source_updates
+                        .extend(changed_files.iter().cloned());
+                }
             }
             if state.update_resolution_error.is_some() {
                 return self.failed_source_reconciliation(state);
             }
+            {
+                let new_reasons = state
+                    .live_oid_refusals
+                    .get_mut()
+                    .expect("live OID refusal mutex poisoned");
+                let old_reasons = working
+                    .state
+                    .live_oid_refusals
+                    .lock()
+                    .expect("live OID refusal mutex poisoned");
+                let old_witnesses = working
+                    .state
+                    .live_oid_listing_witnesses
+                    .lock()
+                    .expect("listing witness mutex poisoned");
+                let new_witnesses = state
+                    .live_oid_listing_witnesses
+                    .get_mut()
+                    .expect("listing witness mutex poisoned");
+                for file in working
+                    .state
+                    .live_oid_incomplete
+                    .iter()
+                    .chain(old_reasons.keys())
+                {
+                    if !changed_files.contains(file) && !state.live_oid_retired.contains(file) {
+                        if !old_witnesses.contains(file) {
+                            new_witnesses.remove(file);
+                        } else if !new_reasons.contains_key(file)
+                            && !state.live_oid_incomplete.contains(file)
+                        {
+                            new_witnesses.insert(file.clone());
+                        }
+                    }
+                }
+                for (file, reason) in old_reasons.iter() {
+                    if !changed_files.contains(file) && !state.live_oid_retired.contains(file) {
+                        new_reasons
+                            .entry(file.clone())
+                            .or_insert_with(|| reason.clone());
+                    }
+                }
+                state.live_oid_incomplete.extend(
+                    working
+                        .state
+                        .live_oid_incomplete
+                        .iter()
+                        .filter(|file| {
+                            !changed_files.contains(*file)
+                                && !state.live_oid_retired.contains(*file)
+                        })
+                        .cloned(),
+                );
+            }
+            state.live_oid_retired.extend(
+                state
+                    .live_oid_refusals
+                    .get_mut()
+                    .expect("live OID refusal mutex poisoned")
+                    .keys()
+                    .cloned(),
+            );
+            store_context.live_paths.refresh_and_retire_disk(
+                std::iter::empty(),
+                state.live_oid_retired.iter().cloned(),
+            );
             state
                 .workspace_inventory
-                .meet(self.state.workspace_inventory);
+                .meet(working.state.workspace_inventory);
             // The current listing's omissions, from the same source the Rust
             // listing certificate reads. An update with neither a cached
             // listing nor the enclosing update's listing cannot know whether
             // a new omission appeared, so the fact is cleared, as the Rust
             // certificate reports it unavailable.
-            match current_listing_omissions(self.project.as_ref(), listing) {
+            match current_listing_omissions(working.project.as_ref(), listing) {
                 Ok(omissions) => state.workspace_inventory.require_observed_listing(
                     omissions.as_ref().map(|omissions| omissions.as_slice()),
-                    self.adapter.language(),
+                    working.adapter.language(),
                 ),
                 Err(error) => state.record_workspace_package_inventory_error(error),
             }
@@ -29494,12 +34790,20 @@ where
             // forward only when this update has none.
             if state.workspace_package_inventory_error.is_none() {
                 state.workspace_package_inventory_error =
-                    self.state.workspace_package_inventory_error.clone();
+                    working.state.workspace_package_inventory_error.clone();
             }
-            state.workspace_package_identity_input_digests =
-                self.state.workspace_package_identity_input_digests.clone();
-            state.signature_inputs = self.edited_signature_inputs(&signature_changes);
-            state.selected_configuration = self.state.selected_configuration.clone();
+            state.workspace_package_identity_input_digests = working
+                .state
+                .workspace_package_identity_input_digests
+                .clone();
+            state.inherit_package_identity_walk_answers(
+                &working.state,
+                rust_added_absences,
+                &identity_inputs,
+                working.store_context.store.retention_budget(),
+            );
+            state.signature_inputs = working.edited_signature_inputs(&signature_changes);
+            state.selected_configuration = working.state.selected_configuration.clone();
             state
                 .workspace_package_identity_input_digests
                 .extend(identity_inputs);
@@ -29508,12 +34812,12 @@ where
             // forward: the whole relation is derived again from every source,
             // as a build derives it, which also recovers a generation an
             // earlier derivation left incomplete (#14737).
-            let rules_moved = self.adapter.claims_included_files()
-                && self
+            let rules_moved = working.adapter.claims_included_files()
+                && working
                     .project
                     .ignore_rules_digest()
                     .ok()
-                    .is_none_or(|digest| self.state.claim_ignore_rules != Some(digest));
+                    .is_none_or(|digest| working.state.claim_ignore_rules != Some(digest));
             // A build's roots are the extension-owned sources; an adopted
             // file is reached through them and passes the ignore probe on the
             // way. Under moved rules only extension-owned roots are kept, the
@@ -29522,7 +34826,7 @@ where
             // edited is probed rather than read as a root.
             if rules_moved {
                 claim_roots.retain(|file| {
-                    crate::analyzer::common::language_for_file(file) == self.adapter.language()
+                    crate::analyzer::common::language_for_file(file) == working.adapter.language()
                 });
             }
             if claimable_set_moved || rules_moved {
@@ -29530,23 +34834,41 @@ where
                     live.all_paths()
                         .filter(|file| {
                             crate::analyzer::common::language_for_file(file)
-                                == self.adapter.language()
+                                == working.adapter.language()
                         })
                         .cloned(),
                 );
                 claim_roots.sort();
                 claim_roots.dedup();
             }
+            claim_roots.extend(state.live_oid_retired.iter().cloned());
+            {
+                let retired = &state.live_oid_retired;
+                state.claim_edges.retain(|file, _| !retired.contains(file));
+                let mut dirty = state
+                    .dirty_file_states
+                    .lock()
+                    .expect("dirty file-state mutex poisoned");
+                for file in retired {
+                    Self::remove_dirty_for_file(&mut dirty, file);
+                }
+            }
             let retained = if rules_moved {
                 RetainedClaimRelation::default()
             } else {
-                state.claim_ignore_rules = self.state.claim_ignore_rules;
+                state.claim_ignore_rules = working.state.claim_ignore_rules;
                 RetainedClaimRelation {
-                    edges: self.state.claim_edges.clone(),
-                    demand: self.state.tier_demand.clone(),
+                    edges: working
+                        .state
+                        .claim_edges
+                        .iter()
+                        .filter(|(file, _)| !state.live_oid_retired.contains(*file))
+                        .map(|(file, edges)| (file.clone(), edges.clone()))
+                        .collect(),
+                    demand: working.state.tier_demand.clone(),
                     // A moved claimable set re-reads every root, above.
                     demanded_claimable_paths: (!claimable_set_moved)
-                        .then(|| Arc::clone(&self.state.demanded_claimable_paths)),
+                        .then(|| Arc::clone(&working.state.demanded_claimable_paths)),
                 }
             };
             // This pass's own failure, apart from one the previous generation
@@ -29556,9 +34878,9 @@ where
             // above; only one this pass records names its own failure.
             let inventory_error_inherited = state.workspace_package_inventory_error.is_some();
             let claim_delta = Self::reconcile_claimed_files(
-                self.project.as_ref(),
-                self.adapter.as_ref(),
-                &self.config,
+                working.project.as_ref(),
+                working.adapter.as_ref(),
+                &working.config,
                 &store_context,
                 &claim_roots,
                 retained,
@@ -29576,7 +34898,7 @@ where
             // carries forward; the generation stays incomplete until the
             // relation is derived again from every source.
             if !rules_moved && !claim_delta.from_scratch {
-                state.claim_derivation_incomplete |= self.state.claim_derivation_incomplete;
+                state.claim_derivation_incomplete |= working.state.claim_derivation_incomplete;
             }
             if failed_now && state.update_resolution_error.is_none() {
                 // The pass's own recorded failure names its cause and paths
@@ -29588,7 +34910,7 @@ where
                     .unwrap_or_else(|| {
                         StoreError::new(format!(
                             "{:?} claim derivation was incomplete",
-                            self.adapter.language()
+                            working.adapter.language()
                         ))
                     });
                 state.update_resolution_error = Some(UpdateResolutionFailure::SourcePaths(cause));
@@ -29600,6 +34922,7 @@ where
                 return self.failed_source_reconciliation(state);
             }
             let mut workspace_paths_to_refresh = changed_files.clone();
+            workspace_paths_to_refresh.extend(state.live_oid_retired.iter().cloned());
             workspace_paths_to_refresh.extend(claim_delta.added);
             workspace_paths_to_refresh.extend(claim_delta.dropped);
             dirty_path_symbol_rows = state.dirty_path_symbol_snapshot();
@@ -29614,17 +34937,18 @@ where
             // would call the listing complete without them. Those revisions
             // stay uncertified (incomplete) and the final revision, which
             // holds every change, is never observable without its certificate.
-            let rust_listing = if self.adapter.language() == Language::Rust {
+            let rust_listing = if working.adapter.language() == Language::Rust {
                 match Self::incremental_rust_listing_failures(
-                    self.project.as_ref(),
-                    self.adapter.as_ref(),
+                    working.project.as_ref(),
+                    working.adapter.as_ref(),
                     &store_context,
                     previous.get("rust"),
                     &workspace_paths_to_refresh,
                     listing,
+                    &state,
                 ) {
                     Ok(failures) => {
-                        match current_listing_omissions(self.project.as_ref(), listing) {
+                        match current_listing_omissions(working.project.as_ref(), listing) {
                             Ok(omissions) => Some(rust_listing_input(
                                 failures,
                                 omissions.as_deref().map_or(&[][..], Vec::as_slice),
@@ -29636,7 +34960,8 @@ where
                         }
                     }
                     Err(error) if error.is_stale_generation() => {
-                        return self.failed_stale_incremental_update(error);
+                        return self
+                            .failed_stale_incremental_update_with_observations(error, &state);
                     }
                     Err(error) => {
                         state.record_workspace_package_inventory_error(error);
@@ -29653,22 +34978,24 @@ where
             let mut certifiable = true;
             let mut updated_refused = None;
             if let Err(error) = Self::refresh_path_symbol_units(
-                self.project.as_ref(),
-                self.adapter.as_ref(),
+                working.project.as_ref(),
+                working.adapter.as_ref(),
                 &workspace_paths_to_refresh,
                 &store_context,
                 &mut relational_workspace_snapshots,
                 &base_incarnations,
                 &mut dirty_path_symbol_rows,
                 &mut state.workspace_inventory,
-                self.state.refused_sources.as_ref(),
+                working.state.refused_sources.as_ref(),
                 &mut updated_refused,
                 &path_decisions,
                 &mut state.fresh_parse_errors,
                 rust_listing.as_ref().filter(|_| configuration_inputs_empty),
+                &state.live_oid_refusals,
+                &state.live_oid_listing_witnesses,
             ) {
                 if error.is_stale_generation() {
-                    return self.failed_stale_incremental_update(error);
+                    return self.failed_stale_incremental_update_with_observations(error, &state);
                 }
                 certifiable = false;
                 state.record_workspace_package_inventory_error(error);
@@ -29678,37 +35005,75 @@ where
                     refused_sources,
                     store_context.store.retention_budget(),
                 ),
-                None => Arc::clone(&self.state.refused_sources),
+                None => Arc::clone(&working.state.refused_sources),
             };
             *state
                 .dirty_path_symbol_rows
                 .lock()
                 .expect("dirty path-symbol mutex poisoned") = dirty_path_symbol_rows;
-            let certifiable = if configuration_inputs_empty {
-                certifiable
-            } else {
-                match publish_update_configuration(
-                    self.adapter.as_ref(),
-                    &store_context,
-                    &mut relational_workspace_snapshots,
-                    &base_incarnations,
-                    &mut state,
-                    configuration_inputs,
-                    refreshed_acquisition.as_ref(),
-                    rust_listing.as_ref(),
-                    certifiable,
-                ) {
-                    Ok(certifiable) => certifiable,
-                    Err(error) => return self.failed_stale_incremental_update(error),
+            let configuration_input_count = configuration_inputs.len();
+            for (index, input) in configuration_inputs.into_iter().enumerate() {
+                let storage_languages = working
+                    .adapter
+                    .storage_language_keys()
+                    .into_iter()
+                    .map(|(lang, _)| lang)
+                    .collect::<Vec<_>>();
+                let generations = storage_languages
+                    .iter()
+                    .map(|lang| (lang.clone(), store_context.generations[lang]))
+                    .collect::<HashMap<_, _>>();
+                let mut input = input;
+                // The republished revision records the acquisition that saw
+                // these exact bytes, so its local input references stay valid.
+                if let Some(view) = &refreshed_acquisition {
+                    WorkspaceConfigurationInput::attach_rust_cargo_acquisition(
+                        std::slice::from_mut(&mut input),
+                        view.clone(),
+                    );
                 }
-            };
+                let path = input.relative_path().to_owned();
+                assert!(input.file_present, "only present inputs are republished");
+                let blob = input.content_oid();
+                match brokk_bifrost_resolution_api::store_api::AnalyzerStoreApi::replace_configuration_input(store_context.store.as_ref(),
+                    &store_context.workspace_id,
+                    &relational_workspace_snapshots,
+                    &base_incarnations,
+                    &storage_languages,
+                    &generations,
+                    input,
+                    rust_listing
+                        .as_ref()
+                        .filter(|_| certifiable && index + 1 == configuration_input_count),
+                ) {
+                    Ok((snapshots, digest)) => {
+                        relational_workspace_snapshots.extend(snapshots);
+                        // The update above refused to run without a baseline.
+                        let previous = state.selected_configuration.take().expect(
+                            "a configuration input is republished onto a captured baseline",
+                        );
+                        state.selected_configuration =
+                            Some(previous.with_replaced_input(&path, blob, digest));
+                    }
+                    Err(error) if error.is_stale_generation() => {
+                        return self
+                            .failed_stale_incremental_update_with_observations(error, &state);
+                    }
+                    Err(error) => {
+                        certifiable = false;
+                        state.record_workspace_package_inventory_error(
+                            error.context(format!("configuration input {path:?} after update")),
+                        );
+                    }
+                }
+            }
             // An incremental update knows which paths moved, and the crate rows
             // know which crates place them, so this reconcile derives those and
             // their surface-changed dependents instead of every crate in the
             // workspace. The full pass still runs when the change can move crate
             // membership itself.
             if let Some(mut snapshot) = relational_workspace_snapshots.get("rust").cloned()
-                && self.adapter.language() == Language::Rust
+                && working.adapter.language() == Language::Rust
             {
                 let store = &store_context.store;
                 let base_incarnation = base_incarnations.get("rust").copied();
@@ -29722,29 +35087,32 @@ where
                     // boundary, including includes and Cargo home. A changed
                     // capture needs configuration publication before certification.
                     let captured = match Self::workspace_configuration_inputs(
-                        self.project.as_ref(),
-                        self.adapter.as_ref(),
+                        working.project.as_ref(),
+                        working.adapter.as_ref(),
                         None,
                     ) {
                         Ok(captured) => captured,
                         Err(error) => return self.failed_configured_update(error.into()),
                     };
                     let selected = SelectedConfiguration::from_inputs(&captured);
-                    if self
+                    if working
                         .state
                         .selected_configuration
                         .as_ref()
                         .is_none_or(|previous| previous.digest != selected.digest)
                     {
                         effects = UpdateEffects::UnboundedSources("delegate source rebuild");
-                        return self.update_all_with_membership(None, Arc::clone(&membership));
+                        return working.update_all_with_membership(None, Arc::clone(&membership));
                     }
                     let Some(acquired) =
                         WorkspaceConfigurationInput::rust_cargo_acquisition(&captured)
                     else {
-                        return self.failed_configured_update(StoreError::new(
-                            "Rust listing publication requires acquired Cargo configuration",
-                        ));
+                        return self.failed_configured_update_with_observations(
+                            StoreError::new(
+                                "Rust listing publication requires acquired Cargo configuration",
+                            ),
+                            &state,
+                        );
                     };
                     match store.publish_rust_source_listing(
                         &snapshot,
@@ -29757,7 +35125,8 @@ where
                             snapshot = certified;
                         }
                         Err(error) if error.is_stale_generation() => {
-                            return self.failed_stale_incremental_update(error);
+                            return self
+                                .failed_stale_incremental_update_with_observations(error, &state);
                         }
                         Err(error) => state.record_workspace_package_inventory_error(error),
                     }
@@ -29769,7 +35138,9 @@ where
                         match store.rust_listing_certificates_differ(previous, &snapshot) {
                             Ok(differs) => differs,
                             Err(error) if error.is_stale_generation() => {
-                                return self.failed_stale_incremental_update(error);
+                                return self.failed_stale_incremental_update_with_observations(
+                                    error, &state,
+                                );
                             }
                             Err(error) => {
                                 state.record_workspace_package_inventory_error(error);
@@ -29793,66 +35164,97 @@ where
                 // symlink, walk error or path encoding must change. #10382
                 // scopes certificate failures by path so that only the crates
                 // under the changed path reconcile.
-                let reconciled = match snapshots
+                // A failed preparation may have left the selected context old
+                // even when this retry has no changed paths. Reconcile it fully.
+                let retry_rust_context = working
+                    .state
+                    .update_resolution_error
+                    .as_ref()
+                    .and_then(UpdateResolutionFailure::rust_context_error)
+                    .is_some();
+                let previous = snapshots
                     .get("rust")
-                    .filter(|_| !rust_listing_changed && !listing_moved)
-                {
-                    Some(previous) => store.reconcile_rust_crates_after_changes_with_probe(
-                        previous,
-                        &snapshot,
-                        base_incarnation.expect("scoped reconcile has a base Rust snapshot"),
-                        &changed_paths,
-                        Some(&|rel_path| self.project.probe_exact_path_absence(rel_path)),
-                    ),
-                    None => {
-                        #[cfg(any(test, feature = "test-support"))]
-                        if let Some(observe) =
-                            BEFORE_RUST_LISTING_RECONCILE.with(|slot| slot.borrow_mut().take())
-                        {
-                            observe(&snapshot);
-                        }
-                        // Without a base snapshot this update created the projection.
-                        let incarnation = base_incarnation.map_or_else(
-                            || store.capture_workspace_projection_incarnation(&snapshot),
-                            Ok,
-                        );
-                        incarnation.and_then(|incarnation| {
-                            store.reconcile_rust_crates_unless_current_with_probe(
+                    .filter(|_| !retry_rust_context && !rust_listing_changed && !listing_moved)
+                    .cloned();
+                let preparation = (|| {
+                    if working.candidate_publication_active()
+                        && snapshots.get("rust") == Some(&snapshot)
+                    {
+                        if !retry_rust_context {
+                            #[cfg(any(test, feature = "test-support"))]
+                            if RUST_CONTEXT_PREFLIGHT_FAULTS
+                                .lock()
+                                .unwrap()
+                                .as_mut()
+                                .is_some_and(|faults| faults.remove(working.project.root()))
+                            {
+                                return Err(StoreError::new(
+                                    "injected Rust context preflight failure",
+                                ));
+                            }
+                            let probe = |path: &std::path::Path| {
+                                working.project.probe_exact_path_absence(path)
+                            };
+                            let unchanged = store.rust_candidate_context_unchanged(
                                 &snapshot,
-                                incarnation,
-                                Some(&|rel_path| self.project.probe_exact_path_absence(rel_path)),
-                            )
-                        })
+                                &changed_paths,
+                                &probe,
+                            )?;
+                            #[cfg(any(test, feature = "test-support"))]
+                            let unchanged =
+                                rust_context_unchanged_override_for_test(working.project.root())
+                                    .unwrap_or(unchanged);
+                            if unchanged {
+                                return Ok(());
+                            }
+                        }
+                        let carried = store.carry_rust_sources_for_candidate_context(
+                            &snapshot,
+                            base_incarnation.expect("context-only candidate has a predecessor"),
+                        )?;
+                        relational_workspace_snapshots.insert("rust".into(), carried.clone());
+                        // Source-identical re-reconciliation may be required by
+                        // a host probe that has no listed workspace path.
+                        return working.prepare_rust_context(
+                            &store_context,
+                            carried,
+                            None,
+                            base_incarnation,
+                            changed_paths,
+                        );
                     }
-                };
-                match reconciled {
-                    Ok(report) => {
-                        profiling::note_with(|| {
-                            format!("rust_unit_summaries.reconcile after update: {report:?}")
-                        });
-                        self.snapshot_caches
-                            .derivations()
-                            .forget_rust_units(&report);
-                    }
-                    Err(error) if error.is_stale_generation() => {
+                    working.prepare_rust_context(
+                        &store_context,
+                        snapshot,
+                        previous,
+                        base_incarnation,
+                        changed_paths,
+                    )
+                })();
+                if let Err(error) = preparation {
+                    if error.is_stale_generation() {
                         return self.failed_stale_incremental_update(error);
                     }
-                    Err(error) => {
-                        state.mark_workspace_package_inventory_incomplete();
-                        eprintln!("Rust crate reconciliation failed after update: {error}");
-                    }
+                    // A later update retries these paths and can clear this
+                    // failure without withdrawing unrelated inventory errors.
+                    state
+                        .update_resolution_error
+                        .get_or_insert(UpdateResolutionFailure::RustContext(error));
+                    state
+                        .pending_source_updates
+                        .extend(changed_files.iter().cloned());
                 }
             }
             if let Err(error) = finish_update_publication(
-                self.project.root(),
+                working.project.root(),
                 &store_context,
-                &self.state,
+                &working.state,
                 &mut state,
                 &snapshots,
                 &relational_workspace_snapshots,
                 listing_withdrawn,
             ) {
-                return self.failed_stale_incremental_update(error);
+                return self.failed_stale_incremental_update_with_observations(error, &state);
             }
             let relational_workspace_snapshots = Arc::new(relational_workspace_snapshots);
             if certifiable
@@ -29867,20 +35269,22 @@ where
                     });
             }
 
-            Self::from_state_with_file_cache_generation(
-                Arc::clone(&self.project),
-                Arc::clone(&self.adapter),
-                self.config.clone(),
+            let mut published = Self::from_state_with_file_cache_generation(
+                Arc::clone(&working.project),
+                Arc::clone(&working.adapter),
+                working.config.clone(),
                 state,
-                Arc::clone(&self.structural_cache),
-                Arc::clone(&self.structural_index_cache),
-                Arc::new(self.snapshot_caches.carry_content_keyed_values_forward()),
-                self.content_identity_base,
-                self.semantic_cache.clone(),
+                Arc::clone(&working.structural_cache),
+                Arc::clone(&working.structural_index_cache),
+                Arc::new(working.snapshot_caches.carry_content_keyed_values_forward()),
+                working.content_identity_base,
+                working.semantic_cache.clone(),
                 store_context,
                 relational_workspace_snapshots,
-                self.file_cache_generation,
-            )
+                working.file_cache_generation,
+            );
+            published.retained_identity_owners = working.retained_identity_owners.clone();
+            published
         });
         if let UpdateEffects::Paths(paths) = effects {
             effects = UpdateEffects::selected_paths(self, &updated, paths.affected);
@@ -29889,6 +35293,7 @@ where
             || updated.state.update_resolution_error.is_some()
         {
             updated.pending_updates.extend(pending);
+            updated.pending_updates.extend(resolved_update_paths);
             effects = UpdateEffects::UnboundedSources("delegate update failed");
         }
         (updated, effects)
@@ -29908,10 +35313,6 @@ where
 
     fn parse_errors(&self, file: &ProjectFile) -> Option<Vec<crate::analyzer::ParseError>> {
         self.state.fresh_parse_errors.get(file).cloned()
-    }
-
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        self.adapter.extract_call_receiver(reference)
     }
 
     /// The file's import statements in source order, one entry per statement.
@@ -29965,6 +35366,19 @@ where
         Some(self.snapshot_caches())
     }
 
+    fn workspace_scope_read_key(&self, languages: &[Language]) -> crate::analyzer::ReadKey {
+        let identities = match &self.pinned_jvm_workspace {
+            Some((_, identities)) => identities.as_deref().cloned(),
+            None => self.workspace_content_identities(),
+        };
+        let identity = identities
+            .and_then(|ids| ids.scope(|language| languages.contains(&language)))
+            .unwrap_or_else(
+                crate::analyzer::content_identity::WorkspaceContentIdentity::unattested,
+            );
+        crate::analyzer::ReadKey::scope(languages.iter().copied(), identity)
+    }
+
     fn workspace_content_identities(
         &self,
     ) -> Option<crate::analyzer::content_identity::WorkspaceContentIdentities> {
@@ -29984,6 +35398,12 @@ where
     fn workspace_fact_indexes(
         &self,
     ) -> Vec<&dyn crate::analyzer::read_verification::WorkspaceFactIndex> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.adapter.claims_included_files()
+            && self.claim_receipt_override_for_test.load(Ordering::Relaxed) == 1
+        {
+            return Vec::new();
+        }
         vec![self]
     }
 
@@ -30103,8 +35523,8 @@ where
             .map(|state| state.test_region_units.contains(code_unit.physical_unit()))
             .ok_or_else(|| match cause {
                 Some(cause) => crate::analyzer::QueryReadIncomplete::ProofStopped {
-                    reason: "test_region_source_unavailable",
-                    cause: Some(cause),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::TestRegionSourceUnavailable, cause),
+                    scope: crate::analyzer::QueryReadIncomplete::GLOBAL_STOP,
                 },
                 None => crate::analyzer::QueryReadIncomplete::StructureUnavailable(
                     code_unit.source().clone(),
@@ -30114,10 +35534,7 @@ where
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl<A> crate::analyzer::AnalyzerTestHooks for TreeSitterAnalyzer<A>
-where
-    A: LanguageAdapter,
-{
+impl crate::analyzer::AnalyzerTestHooks for TreeSitterAnalyzerCore {
     fn arm_selector_continuation_semantic_cache_invalidation_for_test(&self) {
         self.semantic_cache
             .arm_selector_continuation_invalidation_for_test();
@@ -30162,62 +35579,64 @@ where
     }
 
     fn reset_definition_candidates_query_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_definition_candidates_query_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_definition_candidates_query_count_for_test(self);
     }
 
     fn reset_definition_prefetch_batch_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_definition_prefetch_batch_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_definition_prefetch_batch_count_for_test(self);
     }
 
     fn definition_prefetch_batch_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::definition_prefetch_batch_count_for_test(self)
+        TreeSitterAnalyzerCore::definition_prefetch_batch_count_for_test(self)
     }
 
     fn reset_relational_definition_batch_call_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_relational_definition_batch_call_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_relational_definition_batch_call_count_for_test(self);
     }
 
     fn relational_definition_batch_call_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::relational_definition_batch_call_count_for_test(self)
+        TreeSitterAnalyzerCore::relational_definition_batch_call_count_for_test(self)
     }
 
     fn relational_definition_batch_callback_for_test(
         &self,
         callback: Arc<RelationalBatchTestCallback>,
     ) -> RelationalDefinitionBatchTestGuard {
-        TreeSitterAnalyzer::relational_definition_batch_callback_for_test(self, callback)
+        TreeSitterAnalyzerCore::relational_definition_batch_callback_for_test(self, callback)
     }
 
     fn record_resolve_definition_batch_with_source_call_for_test(&self) {
-        TreeSitterAnalyzer::record_resolve_definition_batch_with_source_call_for_test(self);
+        TreeSitterAnalyzerCore::record_resolve_definition_batch_with_source_call_for_test(self);
     }
 
     fn reset_resolve_definition_batch_with_source_call_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_resolve_definition_batch_with_source_call_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_resolve_definition_batch_with_source_call_count_for_test(
+            self,
+        );
     }
 
     fn resolve_definition_batch_with_source_call_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::resolve_definition_batch_with_source_call_count_for_test(self)
+        TreeSitterAnalyzerCore::resolve_definition_batch_with_source_call_count_for_test(self)
     }
 
     fn reset_definition_candidate_row_read_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_definition_candidate_row_read_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_definition_candidate_row_read_count_for_test(self);
     }
 
     fn definition_candidate_row_read_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::definition_candidate_row_read_count_for_test(self)
+        TreeSitterAnalyzerCore::definition_candidate_row_read_count_for_test(self)
     }
 
     fn reset_search_candidate_hydration_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_search_candidate_hydration_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_search_candidate_hydration_count_for_test(self);
     }
 
     fn search_candidate_hydration_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::search_candidate_hydration_count_for_test(self)
+        TreeSitterAnalyzerCore::search_candidate_hydration_count_for_test(self)
     }
 
     fn definition_candidates_query_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::definition_candidates_query_count_for_test(self)
+        TreeSitterAnalyzerCore::definition_candidates_query_count_for_test(self)
     }
 
     fn csharp_unseen_branch_query_count_for_test(&self) -> usize {
@@ -30226,60 +35645,81 @@ where
     }
 
     fn reset_full_declaration_scan_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_full_declaration_scan_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_full_declaration_scan_count_for_test(self);
     }
 
     fn full_declaration_scan_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::full_declaration_scan_count_for_test(self)
+        TreeSitterAnalyzerCore::full_declaration_scan_count_for_test(self)
     }
 
     fn reset_package_declaration_scan_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_package_declaration_scan_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_package_declaration_scan_count_for_test(self);
     }
 
     fn package_declaration_scan_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::package_declaration_scan_count_for_test(self)
+        TreeSitterAnalyzerCore::package_declaration_scan_count_for_test(self)
     }
 
     fn reset_candidate_hydration_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_full_hydration_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_full_hydration_count_for_test(self);
     }
 
     fn full_candidate_hydration_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::full_hydration_count_for_test(self)
+        TreeSitterAnalyzerCore::full_hydration_count_for_test(self)
     }
 
     fn bulk_candidate_hydration_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::bulk_hydration_count_for_test(self)
+        TreeSitterAnalyzerCore::bulk_hydration_count_for_test(self)
     }
 
-    fn reset_java_usage_evidence_cache_stats_for_test(&self) {
-        self.snapshot_caches()
-            .reset_java_usage_evidence_stats_for_test();
+    fn reset_usage_evidence_cache_stats_for_test(&self) {
+        self.snapshot_caches().reset_usage_evidence_stats_for_test();
     }
 
-    fn java_usage_evidence_cache_stats_for_test(
-        &self,
-    ) -> crate::analyzer::JavaUsageEvidenceCacheStats {
-        self.snapshot_caches()
-            .java_usage_evidence()
-            .stats_for_test()
+    fn usage_evidence_cache_stats_for_test(&self) -> crate::analyzer::UsageEvidenceCacheStats {
+        self.snapshot_caches().usage_evidence().stats_for_test()
     }
 
     fn reset_workspace_path_scan_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_workspace_path_scan_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_workspace_path_scan_count_for_test(self);
     }
 
     fn workspace_path_scan_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::workspace_path_scan_count_for_test(self)
+        TreeSitterAnalyzerCore::workspace_path_scan_count_for_test(self)
+    }
+
+    fn reset_analyzed_listing_cold_derivation_count_for_test(&self) {
+        TreeSitterAnalyzerCore::reset_analyzed_listing_cold_derivation_count_for_test(self);
+    }
+
+    fn analyzed_listing_cold_derivation_count_for_test(&self) -> usize {
+        TreeSitterAnalyzerCore::analyzed_listing_cold_derivation_count_for_test(self)
+    }
+
+    fn mark_workspace_inventory_unaccounted_for_test(&self) {
+        self.workspace_inventory_unaccounted_for_test
+            .store(true, Ordering::Relaxed);
+    }
+
+    fn override_claim_receipt_for_test(&self, language: Language, receipt: Option<bool>) {
+        if self.adapter.language() == language {
+            self.claim_receipt_override_for_test.store(
+                match receipt {
+                    None => 1,
+                    Some(false) => 2,
+                    Some(true) => 0,
+                },
+                Ordering::Relaxed,
+            );
+        }
     }
 
     fn reset_blob_hash_count_for_test(&self) {
-        TreeSitterAnalyzer::reset_blob_hash_count_for_test(self);
+        TreeSitterAnalyzerCore::reset_blob_hash_count_for_test(self);
     }
 
     fn blob_hash_count_for_test(&self) -> usize {
-        TreeSitterAnalyzer::blob_hash_count_for_test(self)
+        TreeSitterAnalyzerCore::blob_hash_count_for_test(self)
     }
 }
 
@@ -30418,7 +35858,16 @@ struct PinnedRevisionInputMaps {
     config: BTreeMap<String, (bool, Oid)>,
 }
 
-impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
+impl TreeSitterAnalyzerCore {
+    #[doc(hidden)]
+    pub fn shared_usage_parse_counts(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.usage_parse_counts.0.load(Ordering::Relaxed),
+            self.usage_parse_counts.1.load(Ordering::Relaxed),
+        )
+    }
+
     fn pinned_revision_input_maps(&self) -> Result<PinnedRevisionInputMaps, String> {
         let inventory = &self.state.workspace_inventory;
         if inventory.withdrawal != ListingWithdrawal::NONE
@@ -30532,9 +35981,7 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
 /// over this blob's own content-package facts. A key spelled any other way
 /// would not match the probe that reads it, and verification would pass a
 /// changed input.
-impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
-    for TreeSitterAnalyzer<A>
-{
+impl crate::analyzer::read_verification::WorkspaceFactIndex for TreeSitterAnalyzerCore {
     fn rust_named_declaration_placement_digest(&self, name: &str) -> Option<StableDigest> {
         let provider = self.declaration_placement_provider()?;
         let name = brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path_fq(
@@ -30547,7 +35994,7 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
         let mounts = self.store_query_or_record(
             |_| {},
             provider.mounts_for_name_with_overlay(
-                &self.store_context.store,
+                self.store_context.store.as_ref(),
                 &snapshots,
                 &name,
                 overlay.as_deref(),
@@ -30578,7 +36025,7 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
         self.store_query_or_record(
             |_| {},
             provider.replay_member_ancestor_placement_with_overlay(
-                &self.store_context.store,
+                self.store_context.store.as_ref(),
                 &snapshots,
                 &owner,
                 identifier,
@@ -30597,6 +36044,57 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
             unreachable!("declaration placement read is a lookup")
         };
         Some(digest)
+    }
+
+    fn analyzed_listing(&self) -> Option<crate::analyzer::read_verification::AnalyzedListing> {
+        Some(self.analyzed_live_listing())
+    }
+
+    fn request_listing(&self) -> Option<crate::analyzer::read_verification::AnalyzedListing> {
+        self.active_query_cache_handle(|cache| &cache.analyzed_live_files)
+            .is_some_and(|memo| {
+                memo.read()
+                    .expect("query analyzed-live cache read lock poisoned")
+                    .is_some()
+            })
+            .then(|| self.analyzed_live_listing())
+    }
+
+    fn listing_basis_current(
+        &self,
+        retention: &crate::analyzer::read_verification::ListingRetention,
+    ) -> bool {
+        std::sync::Weak::ptr_eq(&retention.store, &Arc::downgrade(&self.store_context.store))
+            && retention.input_epoch
+                == brokk_bifrost_core::analyzer::project::analyzer_input_epoch()
+            && retention.project_generation == self.project.analysis_generation()
+            && retention.generations.iter().all(|(lang, generation)| {
+                self.store_context.generations.get(lang) == Some(generation)
+            })
+            && !self.state.has_dirty_file_states()
+            && retention
+                .snapshot
+                .upgrade()
+                .is_some_and(|retained| Arc::ptr_eq(&retained, &self.live_snapshot()))
+    }
+
+    fn seed_analyzed_listing(
+        &self,
+        files: &[ProjectFile],
+        retention: &Arc<crate::analyzer::read_verification::ListingRetention>,
+        receipt: &Arc<crate::analyzer::common::QueryCacheBuildReceipt>,
+    ) {
+        let Some(memo) = self.active_query_cache_handle(|cache| &cache.analyzed_live_files) else {
+            return;
+        };
+        let mut memo = memo
+            .write()
+            .expect("query analyzed-live cache write lock poisoned");
+        memo.get_or_insert_with(|| AnalyzedLiveFiles {
+            files: files.to_vec(),
+            reads: AnalyzedListingReads::Retained(Arc::clone(receipt)),
+            retention: Some(Arc::clone(retention)),
+        });
     }
 
     fn fact_index_language(&self) -> Language {
@@ -30666,7 +36164,7 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
     }
 
     fn identity_inputs_digest(&self) -> Option<StableDigest> {
-        Some(TreeSitterAnalyzer::identity_inputs_digest(self))
+        Some(TreeSitterAnalyzerCore::identity_inputs_digest(self))
     }
 
     fn projection_snapshots(&self) -> Option<Arc<WorkspaceSnapshots>> {
@@ -30676,7 +36174,7 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
     fn analyzed_blob_candidates_in(
         &self,
         paths: &[ProjectFile],
-        read: &crate::analyzer::store::UpdateProjectionRead<'_>,
+        read: &dyn UpdateProjectionReadApi,
     ) -> Option<Vec<crate::analyzer::read_verification::AnalyzedBlobCandidate>> {
         let snapshots = self.projection_snapshots()?;
         if self.adapter.language().uses_configured_parse_variants() {
@@ -30745,7 +36243,7 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
         &self,
         file: &ProjectFile,
         blob: Oid,
-        read: &crate::analyzer::store::UpdateProjectionRead<'_>,
+        read: &dyn UpdateProjectionReadApi,
     ) -> Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>> {
         let language = self.adapter.storage_language_key_for_file(file);
         let generation = *self.store_context.generations.get(language)?;
@@ -30805,7 +36303,8 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
     }
 
     fn supports_analyzed_blob_projection(&self) -> bool {
-        !self.full_refresh_pending
+        !self.live_oid_inventory_incomplete()
+            && !self.full_refresh_pending
             && self.pending_updates.is_empty()
             && self.state.workspace_package_inventory_error.is_none()
             && self.state.update_resolution_error.is_none()
@@ -30821,6 +36320,9 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
         &self,
         paths: &[ProjectFile],
     ) -> Option<Vec<crate::analyzer::read_verification::AnalyzedBlobCandidate>> {
+        if self.live_oid_inventory_incomplete() {
+            return None;
+        }
         let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(self);
         let snapshot = self.live_snapshot();
         let files = paths
@@ -30857,18 +36359,34 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
     }
 
     fn analyzed_blobs(&self) -> Option<Vec<(ProjectFile, Oid)>> {
+        self.blobs_of_listing(&|| self.analyzed_live_files())
+    }
+
+    fn blobs_of_listing(
+        &self,
+        listing: &dyn Fn() -> Vec<ProjectFile>,
+    ) -> Option<Vec<(ProjectFile, Oid)>> {
+        if self.live_oid_inventory_incomplete() {
+            return None;
+        }
         // A store failure while listing returns a partial (often empty) list
         // after recording the failure on every capturing scope; observe it
         // here so a caller never reads the missing files as absent.
         let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(self);
-        let blobs = self
-            .analyzed_live_files()
+        let blobs = listing()
             .into_iter()
-            .filter_map(|file| {
-                let oid = self.resolve_live_oid_for_file(&file)?;
+            .map(|file| {
+                let Some(oid) = self.resolve_live_oid_for_file(&file) else {
+                    // The listing named a file whose blob cannot be resolved:
+                    // dropping it would read it as absent.
+                    self.record_store_error(StoreError::new(format!(
+                        "no blob identity for listed file {file:?}"
+                    )));
+                    return None;
+                };
                 Some((file, oid))
             })
-            .collect();
+            .collect::<Option<Vec<_>>>();
         // Only a store failure or a cancelled read can leave the listing
         // itself partial. A semantic gap or a source-admission refusal is a
         // property of one listed file's parse: its path and blob are still
@@ -30881,7 +36399,7 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
                     | crate::analyzer::QueryReadIncomplete::Cancelled
             )
         });
-        (!listing_incomplete).then_some(blobs)
+        blobs.filter(|_| !listing_incomplete)
     }
 
     fn has_workspace_package_identity_inputs(&self) -> bool {
@@ -30912,8 +36430,7 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
                     .contains(crate::path_utils::rel_path_string(file).as_str())
             })
             .map(|(file, retained)| {
-                let bytes =
-                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).ok()?;
+                let bytes = read_generation_input(self.project.as_ref(), file).ok()?;
                 if crate::analyzer::canonical_hash::sha256_bytes(&bytes) != retained.content {
                     return None;
                 }
@@ -31010,21 +36527,20 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
                     }
                 } else {
                     let abs_path = file.abs_path();
-                    if brokk_bifrost_core::cache_db::is_open_store_file(&abs_path) {
+                    if !self
+                        .project
+                        .analyzer_owned_paths()
+                        .admits_live_path(file.rel_path())
+                        || brokk_bifrost_core::cache_db::is_open_store_file(&abs_path)
+                    {
                         return None;
                     }
-                    if let Ok(mut handle) =
-                        brokk_bifrost_core::contained_read::open_file(file.root(), file.rel_path())
+                    if let Ok(bytes) = read_generation_input(self.project.as_ref(), file)
+                        && crate::analyzer::canonical_hash::sha256_bytes(&bytes) == retained.content
+                        && let Ok(oid) = Oid::hash_object(ObjectType::Blob, &bytes)
                     {
-                        let mut bytes = Vec::new();
-                        if std::io::Read::read_to_end(&mut handle, &mut bytes).is_ok()
-                            && crate::analyzer::canonical_hash::sha256_bytes(&bytes)
-                                == retained.content
-                            && let Ok(oid) = Oid::hash_object(ObjectType::Blob, &bytes)
-                        {
-                            present.push((file.clone(), oid));
-                            present_configuration.push((file.clone(), oid));
-                        }
+                        present.push((file.clone(), oid));
+                        present_configuration.push((file.clone(), oid));
                     }
                 }
             }
@@ -31066,7 +36582,7 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
                 ));
             }
             expected_sources.extend(Self::closed_claim_set(
-                &self.adapter,
+                self.adapter.as_ref(),
                 &self.state.claim_edges,
                 &claimable,
             ));
@@ -31123,7 +36639,7 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
         if Self::captures_workspace_configuration(self.adapter.language()) {
             let fresh_config = Self::workspace_configuration_inputs_for_files(
                 self.project.as_ref(),
-                &self.adapter,
+                self.adapter.as_ref(),
                 relisted,
             )
             .map_err(|error| format!("relisting configuration inputs: {error}"))?;
@@ -31190,11 +36706,22 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
                     }
                 }
             } else {
-                let expected_pkg: BTreeSet<String> = relisted
+                let mut expected_pkg: BTreeSet<String> = relisted
                     .iter()
                     .filter(|file| self.adapter.workspace_package_identity_input(file))
                     .map(crate::path_utils::rel_path_string)
                     .collect();
+                if self.adapter.language() == Language::Go {
+                    expected_pkg.extend(without_project_reads(|| {
+                        brokk_bifrost_go::packages::go_identity_metadata_files(
+                            self.project.as_ref(),
+                            relisted,
+                        )
+                        .iter()
+                        .map(crate::path_utils::rel_path_string)
+                        .collect::<BTreeSet<_>>()
+                    }));
+                }
                 let recorded_pkg: BTreeSet<String> = self
                     .state
                     .workspace_package_identity_input_digests
@@ -31219,19 +36746,18 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
                         }
                     } else {
                         let abs_path = file.abs_path();
-                        if brokk_bifrost_core::cache_db::is_open_store_file(&abs_path) {
+                        if !self
+                            .project
+                            .analyzer_owned_paths()
+                            .admits_live_path(file.rel_path())
+                            || brokk_bifrost_core::cache_db::is_open_store_file(&abs_path)
+                        {
                             return Err(format!(
                                 "refusing to read open cache store file {}",
                                 abs_path.display()
                             ));
                         }
-                        let mut handle = brokk_bifrost_core::contained_read::open_file(
-                            file.root(),
-                            file.rel_path(),
-                        )
-                        .map_err(|error| format!("open {rel}: {error}"))?;
-                        let mut bytes = Vec::new();
-                        std::io::Read::read_to_end(&mut handle, &mut bytes)
+                        let bytes = read_generation_input(self.project.as_ref(), file)
                             .map_err(|error| format!("read {rel}: {error}"))?;
                         if crate::analyzer::canonical_hash::sha256_bytes(&bytes) != retained.content
                         {
@@ -31274,7 +36800,13 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
     }
 
     fn claim_derivation_complete(&self) -> bool {
-        !self.state.claim_derivation_incomplete
+        #[cfg(any(test, feature = "test-support"))]
+        if self.adapter.claims_included_files()
+            && self.claim_receipt_override_for_test.load(Ordering::Relaxed) == 2
+        {
+            return false;
+        }
+        !self.live_oid_inventory_incomplete() && !self.state.claim_derivation_incomplete
     }
 
     fn claim_ignore_rules_digest(&self) -> Option<[u8; 32]> {
@@ -31377,7 +36909,7 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
     }
 
     fn definition_inventory_owner(&self) -> Option<usize> {
-        Some(Arc::as_ptr(&self.store_context.store) as usize)
+        Some(Arc::as_ptr(&self.store_context.store).cast::<()>() as usize)
     }
 
     fn definition_inventory_snapshots(
@@ -31526,7 +37058,7 @@ impl std::fmt::Display for IndexKeysUnavailable {
 /// The producer half of [`WorkspaceFactIndex`], shared by the mounted and the
 /// store-fed enumerations so that one blob has one key set however it was
 /// reached.
-impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
+impl TreeSitterAnalyzerCore {
     fn blob_index_keys_outcome(
         &self,
         file: &ProjectFile,
@@ -31576,7 +37108,7 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
             StoreError,
         >,
         index_digests: impl Fn(
-            &A,
+            &dyn LanguageAdapter,
             &FileState,
             &BlobKey,
             brokk_bifrost_store_api::snapshot::GenerationId,
@@ -31611,7 +37143,7 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
             .get(storage_key)
             .copied()
             .ok_or_else(|| IndexKeysUnavailable::NoStorageGeneration(storage_key.to_owned()))?;
-        let path_symbol = Self::path_symbol_row(&self.adapter, file, blob);
+        let path_symbol = Self::path_symbol_row(self.adapter.as_ref(), file, blob);
         let package_fact_key = self
             .path_blob_key(Oid::zero(), storage_key, file)
             .ok_or(IndexKeysUnavailable::NoParseVariant)?;
@@ -31635,9 +37167,13 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
             path_symbol.clone(),
         );
         let mut denied = Vec::new();
-        let (packages, package_files, package_edges, _) =
-            Self::workspace_snapshot_relations(&self.adapter, &[entry], &facts.facts, &mut denied)
-                .map_err(IndexKeysUnavailable::SnapshotRelations)?;
+        let (packages, package_files, package_edges, _) = Self::workspace_snapshot_relations(
+            self.adapter.as_ref(),
+            &[entry],
+            &facts.facts,
+            &mut denied,
+        )
+        .map_err(IndexKeysUnavailable::SnapshotRelations)?;
         if !denied.is_empty() {
             return Err(IndexKeysUnavailable::IncompletePackageFacts);
         }
@@ -31730,6 +37266,30 @@ pub mod resolution_producer_tests;
 mod inventory_completeness_tests {
     use super::{ListingWithdrawal, UnpublishedSource, WorkspaceInventoryCompleteness};
     use crate::analyzer::semantic::source_admission::{AdmissionDimension, SourceAdmissionRefusal};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#19441: path evidence denial must remain scoped")]
+    fn path_evidence_denial_does_not_create_a_language_wide_gap() {
+        let mut state = super::AnalyzerRuntimeState::new(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+        );
+        let file = crate::analyzer::ProjectFile::new(
+            std::env::temp_dir(),
+            std::path::Path::new("caller.java"),
+        );
+        state.live_oid_incomplete.insert(file.clone());
+        state
+            .live_oid_refusals
+            .lock()
+            .unwrap()
+            .insert(file.clone(), "denied".to_owned());
+        assert!(!state.source_publication_incomplete());
+        state.live_oid_refusals.lock().unwrap().remove(&file);
+        assert!(state.source_publication_incomplete());
+    }
 
     /// Every refusal kind is deterministic in the source bytes, the adapter and
     /// the admission policy, so each one leaves the inventory accounted for
@@ -31925,7 +37485,7 @@ mod inventory_completeness_tests {
         assert!(parse_source_admission_refusal_code(r#"{"code":"unknown"}"#).is_err());
         assert!(parse_source_admission_refusal_code("not-json").is_err());
 
-        let budget = RetentionBudget::new(1024 * 1024);
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
         let oid = git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap();
         let mut map = BTreeMap::new();
         map.insert(
@@ -31934,11 +37494,40 @@ mod inventory_completeness_tests {
         );
         let retained = RetainedRefusedSources::from_map(map.clone(), &budget);
         assert!(retained.matches_map(&map));
+        assert!(retained.contains(std::path::Path::new("src/bad.rs")));
+        assert!(!retained.contains(std::path::Path::new("src/good.rs")));
         map.insert(
             PathBuf::from("src/bad.rs"),
             (oid, SourceAdmissionRefusalCode::Binary),
         );
         assert!(!retained.matches_map(&map));
+    }
+
+    #[test]
+    fn retained_refused_sources_warm_digest_matches_the_retained_set() {
+        use super::RetainedRefusedSources;
+        use brokk_bifrost_core::analyzer::query_batch::SourceAdmissionRefusalCode;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let oid = git2::Oid::from_str("2222222222222222222222222222222222222222").unwrap();
+        let mut map = BTreeMap::new();
+        map.insert(
+            PathBuf::from("src/bad.rs"),
+            (oid, SourceAdmissionRefusalCode::Binary),
+        );
+        let first = RetainedRefusedSources::from_map(map.clone(), &budget);
+        let same = RetainedRefusedSources::from_map(map.clone(), &budget);
+        assert_eq!(first.warm_digest(), same.warm_digest());
+        assert_eq!(first.warm_digest(), first.warm_digest());
+        map.insert(
+            PathBuf::from("src/other.rs"),
+            (oid, SourceAdmissionRefusalCode::StructuralLine),
+        );
+        let changed = RetainedRefusedSources::from_map(map, &budget);
+        assert_ne!(first.warm_digest(), changed.warm_digest());
     }
 }
 
@@ -32098,6 +37687,7 @@ mod memo_input_tests {
                         Some(permit),
                         value,
                         false,
+                        false,
                         &reads,
                     );
                 });
@@ -32108,6 +37698,49 @@ mod memo_input_tests {
                 );
             }
             assert_eq!(fills, expected_fills, "key {key}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#18518: statement assessment replay must retain a refused execution cause")]
+    fn statement_assessments_replays_refused_execution_without_provider() {
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        for mixed in [false, true] {
+            let reads = Arc::new(crate::analyzer::ReadLedger::new());
+            reads.refuse_read_reuse();
+            reads.mark_refused_dependences(1);
+            if mixed {
+                reads.mark_execution_dependent();
+            }
+            let refused_only = refused_execution_only(&reads, false);
+            assert_eq!(refused_only, !mixed);
+            let (_, consumer) = capture_query_reads(&analyzer, || {
+                publish_statement_assessments::<u32>(
+                    &analyzer,
+                    &budget,
+                    None,
+                    crate::analyzer::semantic::StatementAssessments {
+                        rows: Vec::new(),
+                        complete: true,
+                        reason: None,
+                        execution_cause: None,
+                    },
+                    true,
+                    refused_only,
+                    &reads,
+                );
+            });
+            assert!(consumer.reuse_refused());
+            assert_eq!(
+                consumer.ambient_verdict(),
+                ReuseVerdict::ExecutionDependent(if mixed {
+                    ExecutionCause::Other
+                } else {
+                    ExecutionCause::ReuseRefused
+                })
+            );
         }
     }
 
@@ -32270,8 +37903,7 @@ impl brokk_bifrost_core::analyzer::project_reads::ErasedReadAttribution for Proj
     ) {
         self.record_keys(
             &self.contexts(),
-            crate::analyzer::workspace_authority::project_inventory_read_key(receipt, &self.root)
-                .map(|key| vec![key]),
+            crate::analyzer::workspace_authority::project_inventory_read_keys(receipt, &self.root),
         );
     }
     fn record(
@@ -32281,6 +37913,18 @@ impl brokk_bifrost_core::analyzer::project_reads::ErasedReadAttribution for Proj
         receipt: brokk_bifrost_core::analyzer::project_reads::ProjectReadReceipt,
     ) {
         let contexts = self.contexts();
+        let windowed = crate::analyzer::workspace_authority::windowed_exact_absence(
+            project, &self.root, read, &receipt,
+        );
+        if windowed
+            && matches!(
+                read,
+                brokk_bifrost_core::analyzer::project_reads::ProjectRead::GitIgnore { .. }
+            )
+        {
+            crate::analyzer::workspace_authority::record_windowed_exact_absence(&contexts);
+            return;
+        }
         let routed = self.queries.upgrade().and_then(|queries| {
             let queries = queries.read().expect("query read cache poisoned");
             let cache = crate::analyzer::i_analyzer::current_request_cache_domain_owner()
@@ -32310,7 +37954,11 @@ impl brokk_bifrost_core::analyzer::project_reads::ErasedReadAttribution for Proj
             read,
             receipt,
         );
+        let pin = windowed && keys.is_ok();
         self.record_keys(&contexts, keys);
+        if pin {
+            crate::analyzer::workspace_authority::record_windowed_exact_absence(&contexts);
+        }
     }
 }
 impl ProjectReadAttribution {
@@ -32458,6 +38106,15 @@ pub(crate) struct ProjectReadRegistry {
     attached: Arc<AtomicUsize>,
 }
 impl ProjectReadRegistry {
+    pub(super) fn semantic_model_input(
+        &self,
+    ) -> Option<crate::analyzer::semantic_model::SemanticModelInput> {
+        self.queries
+            .read()
+            .expect("query read cache poisoned")
+            .active_semantic_model_input()
+    }
+
     pub(super) fn host_activation_context(
         &self,
     ) -> Option<Option<Arc<crate::analyzer::semantic_model::HostActivationContext>>> {
@@ -32470,6 +38127,19 @@ impl ProjectReadRegistry {
     pub(super) fn new(project: &Arc<dyn Project>) -> Self {
         let attached = Arc::new(AtomicUsize::new(0));
         let queries = install_project_read_recorder(project, QueryReadCache::default(), &attached);
+        Self { queries, attached }
+    }
+    pub(super) fn new_with_variant(
+        project: &Arc<dyn Project>,
+        reader: ProjectVariantReader,
+    ) -> Self {
+        let attached = Arc::new(AtomicUsize::new(0));
+        let queries = install_project_read_recorder_with_variant(
+            project,
+            QueryReadCache::default(),
+            &attached,
+            Some(reader),
+        );
         Self { queries, attached }
     }
     /// Arbitrary borrowed Projects need not support installing a recorder.
@@ -32515,6 +38185,13 @@ impl ProjectReadRegistry {
         }
         (result, reads)
     }
+    pub(super) fn set_variant_reader(&self, reader: ProjectVariantReader) {
+        self.queries
+            .write()
+            .expect("query read cache poisoned")
+            .owner_variant_reader = Some(reader);
+    }
+
     pub(super) fn begin_query(&self, context: &Arc<crate::analyzer::AnalyzerQueryContext>) {
         if self
             .queries
@@ -32623,6 +38300,235 @@ pub(crate) mod construction_selection_observer {
     }
 }
 
+/// A raw tree-sitter analyzer is a complete language delegate by itself.
+///
+/// A concrete language analyzer wraps `TreeSitterAnalyzer` to add its own memo
+/// caches and a real [`ProgramSemanticsProvider`]. A fixture that exercises
+/// only the shared tree-sitter machinery can hand the tree-sitter analyzer out
+/// directly, with no semantic lowering, instead of writing a second forwarding
+/// wrapper whose method list could silently drift from the analyzer it
+/// forwards to.
+#[cfg(any(test, feature = "test-support"))]
+impl crate::analyzer::semantic::ProgramSemanticsProvider for TreeSitterAnalyzerCore {
+    fn current_artifact_source(
+        &self,
+        file: &ProjectFile,
+        max_source_bytes: usize,
+    ) -> Result<
+        crate::analyzer::semantic::SemanticArtifactSourceOutcome<
+            crate::analyzer::semantic::SemanticArtifactSourceSnapshot,
+        >,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        crate::analyzer::semantic::ProgramSemanticsProvider::current_artifact_source(
+            &crate::analyzer::semantic::UNSUPPORTED_PROGRAM_SEMANTICS,
+            file,
+            max_source_bytes,
+        )
+    }
+
+    fn materialize(
+        &self,
+        file: &ProjectFile,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<
+        crate::analyzer::semantic::SemanticOutcome<
+            std::sync::Arc<crate::analyzer::semantic::SemanticArtifact>,
+        >,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        crate::analyzer::semantic::ProgramSemanticsProvider::materialize(
+            &crate::analyzer::semantic::UNSUPPORTED_PROGRAM_SEMANTICS,
+            file,
+            request,
+        )
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<A> crate::analyzer::multi_analyzer::LanguageAnalyzer for TreeSitterAnalyzer<A>
+where
+    A: LanguageAdapter,
+{
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<&dyn crate::analyzer::resolution_backfill::ResolutionBackfillProvider> {
+        Some(self)
+    }
+    fn seed_epochs(&self) -> Vec<brokk_bifrost_store_api::snapshot::SeedWorkspaceEpochs> {
+        TreeSitterAnalyzerCore::seed_epochs(&self.core)
+    }
+    fn paired_stamp_producers(&self) -> Vec<crate::analyzer::multi_analyzer::PairedStampProducer> {
+        TreeSitterAnalyzerCore::paired_stamp_producers(&self.core)
+    }
+    fn primary_storage_language(&self, file: &ProjectFile) -> Option<&'static str> {
+        Some(self.adapter.storage_language_key_for_file(file))
+    }
+    fn detach_selected_workspace_snapshots(&mut self) {
+        self.core.relational_workspace_snapshots = Arc::new(arc_swap::ArcSwap::from(
+            self.core.relational_workspace_snapshots.load_full(),
+        ));
+    }
+    fn source_publication_error(&self) -> Option<&StoreError> {
+        TreeSitterAnalyzerCore::source_publication_error(&self.core)
+    }
+
+    fn require_matching_build_epochs(&self) -> Result<(), StoreError> {
+        TreeSitterAnalyzerCore::require_matching_build_epochs(&self.core)
+    }
+
+    fn ignore_inputs_verified(&self) -> bool {
+        TreeSitterAnalyzerCore::ignore_inputs_verified(&self.core)
+    }
+
+    fn analyzer(&self) -> &dyn IAnalyzer {
+        self
+    }
+
+    fn program_semantics_provider(
+        &self,
+    ) -> &dyn crate::analyzer::semantic::ProgramSemanticsProvider {
+        self
+    }
+
+    fn clone_with_project(
+        &self,
+        project: Arc<dyn Project>,
+    ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
+        // Every entry point that accepts a legacy `Project` establishes the
+        // custom-Project facade itself, even when it then delegates to the
+        // inherent clone that installs it again. The install is idempotent: a
+        // project that already carries a read slot is returned unchanged.
+        let project = super::project_read_facade::with_project_read_slot(project);
+        Box::new(TreeSitterAnalyzer::clone_with_project(self, project))
+    }
+
+    fn clone_for_index_warm(
+        &self,
+        project: Arc<dyn Project>,
+    ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
+        Box::new(TreeSitterAnalyzer::clone_with_project(self, project))
+    }
+
+    fn import_analysis_provider(&self) -> Option<&dyn crate::analyzer::ImportAnalysisProvider> {
+        None
+    }
+
+    fn type_hierarchy_provider(
+        &self,
+    ) -> Option<&dyn brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider> {
+        None
+    }
+
+    fn type_alias_provider(
+        &self,
+    ) -> Option<&dyn brokk_bifrost_core::analyzer::capabilities::TypeAliasProvider> {
+        None
+    }
+
+    fn test_detection_provider(
+        &self,
+    ) -> Option<&dyn brokk_bifrost_core::analyzer::capabilities::TestDetectionProvider> {
+        None
+    }
+
+    fn update(
+        &self,
+        changed_files: &BTreeSet<ProjectFile>,
+        listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+    ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
+        Box::new(IAnalyzer::update_with_listing(self, changed_files, listing))
+    }
+
+    fn update_all_with_progress(
+        &self,
+        progress: Option<BuildProgress>,
+    ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
+        Box::new(TreeSitterAnalyzer::update_all_with_progress(self, progress))
+    }
+
+    fn update_all_with_membership(
+        &self,
+        progress: Option<BuildProgress>,
+        membership: Arc<GenerationWorkspaceMembership>,
+    ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
+        Box::new(TreeSitterAnalyzer::update_all_with_membership(
+            self, progress, membership,
+        ))
+    }
+
+    fn with_generation_membership(
+        &self,
+        membership: Arc<GenerationWorkspaceMembership>,
+    ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
+        Box::new(TreeSitterAnalyzer::with_generation_membership(
+            self, membership,
+        ))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn clone_box(&self) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
+        Box::new(self.clone())
+    }
+
+    fn set_pinned_jvm_workspace_snapshots(
+        &mut self,
+        snapshots: Option<Arc<WorkspaceSnapshots>>,
+        identities: Option<Arc<crate::analyzer::content_identity::WorkspaceContentIdentities>>,
+    ) {
+        TreeSitterAnalyzerCore::set_pinned_jvm_workspace_snapshots(
+            &mut self.core,
+            snapshots,
+            identities,
+        );
+    }
+
+    fn clone_pinned_view(
+        &self,
+        allow_resolution_backfill: bool,
+    ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
+        Box::new(
+            TreeSitterAnalyzer::clone_pinned_view_with_resolution_backfill(
+                self,
+                allow_resolution_backfill,
+            ),
+        )
+    }
+
+    fn pin_source_bytes_for_view(
+        &mut self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        paths: &Arc<crate::analyzer::PinnedPathIndex>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
+        TreeSitterAnalyzerCore::pin_source_bytes_for_view(
+            &mut self.core,
+            budget,
+            paths,
+            cancellation,
+        )
+    }
+
+    fn pinned_source_bytes(&self) -> Option<&PinnedSourceBytes> {
+        TreeSitterAnalyzerCore::pinned_source_bytes(&self.core)
+    }
+
+    fn pins_source_against_live_disk(&self) -> bool {
+        TreeSitterAnalyzerCore::pins_source_against_live_disk(&self.core)
+    }
+
+    fn pinned_project_view(&self) -> Option<Arc<dyn Project>> {
+        TreeSitterAnalyzerCore::pinned_project_view(&self.core)
+    }
+
+    fn pinned_delegate_sources(&self) -> Option<(Arc<LiveSnapshot>, Arc<PinnedSourceBytes>)> {
+        TreeSitterAnalyzerCore::pinned_delegate_sources(&self.core)
+    }
+}
+
 #[cfg(test)]
 mod declaration_limit_tests;
 
@@ -32647,7 +38553,7 @@ mod produced_unseen_branch_index_tests {
         use brokk_bifrost_core::gitblob::ParseVariant;
         for count in [8, 16] {
             let mut produced = ProducedUnseenBranches::default();
-            let chain = crate::analyzer::store::UndecidedChainRow {
+            let chain = brokk_bifrost_store::analyzer::store::UndecidedChainRow {
                 chain: 0,
                 directive_start: 0,
                 directive_end: 10,
@@ -32709,10 +38615,13 @@ mod shared_build_listing_tests {
     fn workspace_build_membership_is_required_owner_state() {
         let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(0);
         let record = GenerationWorkspaceMembership::new(
-            Some((Arc::new(BTreeSet::new()), Arc::new(Vec::new()))),
+            Some(SharedWorkspaceFileListing::new(
+                Arc::new(BTreeSet::new()),
+                Arc::new(Vec::new()),
+            )),
             &budget,
         );
-        assert!(record.listing().unwrap().0.is_empty());
+        assert!(record.listing().unwrap().files().is_empty());
         let bytes = record.accounted_bytes();
         assert!(bytes > 0);
         assert_eq!(budget.accounted_bytes(), bytes);
@@ -32752,7 +38661,10 @@ mod shared_build_listing_tests {
         let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(0);
         let membership = || {
             GenerationWorkspaceMembership::new(
-                Some((Arc::new(BTreeSet::new()), Arc::new(Vec::new()))),
+                Some(SharedWorkspaceFileListing::new(
+                    Arc::new(BTreeSet::new()),
+                    Arc::new(Vec::new()),
+                )),
                 &budget,
             )
         };
@@ -32769,6 +38681,391 @@ mod shared_build_listing_tests {
             plain.accounted_bytes() + expected
         );
         assert_eq!(budget.accounted_bytes(), before + charged.accounted_bytes());
+        assert_eq!(
+            charged.listing_render_alias_evidence(&charged, "src/main.rs"),
+            RenderAliasEvidence::Clear
+        );
+
+        #[cfg(unix)]
+        {
+            let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+                1024 * 1024,
+            );
+            let files = Some(SharedWorkspaceFileListing::new(
+                Arc::new(BTreeSet::from([ProjectFile::new(&root, r"src\main.rs")])),
+                Arc::new(Vec::new()),
+            ));
+            let predecessor = GenerationWorkspaceMembership::new(files.clone(), &budget);
+            let mut successor = GenerationWorkspaceMembership::new(files, &budget);
+            Arc::get_mut(&mut successor).unwrap().render_alias_index =
+                predecessor.render_alias_index.clone();
+            assert_eq!(
+                predecessor.listing_render_alias_evidence(&predecessor, "src/main.rs"),
+                RenderAliasEvidence::Ambiguous
+            );
+            let successor = GenerationWorkspaceMembership::with_ignore_observation(
+                successor,
+                RetainedIgnoreObservation::InputsUnconfirmed(cause),
+                &budget,
+            );
+            assert_eq!(
+                successor.listing_render_alias_evidence(&successor, "src/main.rs"),
+                RenderAliasEvidence::Unknown
+            );
+            assert_eq!(
+                predecessor.listing_render_alias_evidence(&predecessor, "src/main.rs"),
+                RenderAliasEvidence::Ambiguous
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: equal-membership rule change double-charged the shared file set"
+    )]
+    fn equal_membership_rules_change_reuses_listing_charges() {
+        use brokk_bifrost_core::analyzer::project::{
+            IgnoreTestEnvironment, publishing_workspace_listing,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let root = temp.path().join("repo");
+        git2::Repository::init(&root).unwrap();
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join(".bifrostignore"), "unused-a.rs\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let project = FilesystemProject::new(&root).unwrap();
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(100_000_000);
+        let first = GenerationWorkspaceMembership::capture(&project, &budget);
+        std::fs::write(root.join(".bifrostignore"), "unused-b.rs\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let mut observed =
+            publishing_workspace_listing(|| project.all_files_with_ignore_observation()).unwrap();
+        let old_listing = first.listing.as_ref().unwrap();
+        assert_eq!(old_listing.files(), observed.listing.files());
+        // Model the equal-membership cache revalidation: it retains the file
+        // and alias backings but rotates omissions and the outer value.
+        observed.listing = SharedWorkspaceFileListing::from_parts(
+            Arc::clone(old_listing.files()),
+            Arc::new((**old_listing.omissions()).clone()),
+            Arc::clone(old_listing.aliases()),
+        );
+        assert!(!first.listing.as_ref().unwrap().ptr_eq(&observed.listing));
+        let second = GenerationWorkspaceMembership::observe_captured_update(
+            &first,
+            first.lineage,
+            observed,
+            &BTreeSet::new(),
+            &project,
+            &budget,
+        );
+        assert!(Arc::ptr_eq(
+            &first.listing_storage.as_ref().unwrap().files,
+            &second.listing_storage.as_ref().unwrap().files
+        ));
+        let (Some(IgnoreRulesEvidence::Known(before)), Some(IgnoreRulesEvidence::Known(after))) =
+            (&first.rules_evidence, &second.rules_evidence)
+        else {
+            panic!("expected known rules evidence");
+        };
+        assert_ne!(before, after);
+        let old = first.listing_storage.as_ref().unwrap();
+        let new = second.listing_storage.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&old.aliases, &new.aliases));
+        assert!(!Arc::ptr_eq(&old.outer, &new.outer));
+        assert!(!Arc::ptr_eq(&old.omissions, &new.omissions));
+    }
+
+    fn witness_fixture() -> (
+        tempfile::TempDir,
+        brokk_bifrost_core::analyzer::project::IgnoreTestEnvironment,
+        std::path::PathBuf,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let env = brokk_bifrost_core::analyzer::project::IgnoreTestEnvironment::new(
+            &temp.path().join("home"),
+        );
+        let root = temp.path().join("repo");
+        git2::Repository::init(&root).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "hidden.rs\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        (temp, env, root)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: an update decision certified ignore inputs without equal present witnesses on two Ok generations"
+    )]
+    fn ignore_inputs_unchanged_needs_equal_present_witnesses_and_ok_observations() {
+        use crate::analyzer::read_verification::ignore_inputs_unchanged;
+        use brokk_bifrost_core::analyzer::project::{
+            RetainedIgnoreObservation, SharedWorkspaceFileListing, age_ignore_test_inputs,
+        };
+        let (_temp, _env, root) = witness_fixture();
+        let project = FilesystemProject::new(&root).unwrap();
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        let observe = || {
+            project.invalidate_cached_file_listing();
+            project.all_files_with_ignore_observation().unwrap()
+        };
+        let membership =
+            |observed| GenerationWorkspaceMembership::observe_captured(observed, &project, &budget);
+        let old = membership(observe());
+        assert!(matches!(
+            old.ignore_observation(),
+            RetainedIgnoreObservation::Ok
+        ));
+        assert!(old.listing().unwrap().witness().is_some());
+        // The same evidence on a new generation: certified.
+        let same = membership(observe());
+        assert!(ignore_inputs_unchanged(&old, &same));
+        // A changed ignore input: present but different, so not certified.
+        std::fs::write(root.join(".gitignore"), "hidden.rs\nmore.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        let changed = membership(observe());
+        assert!(changed.listing().unwrap().witness().is_some());
+        assert!(!ignore_inputs_unchanged(&old, &changed));
+        assert!(ignore_inputs_unchanged(&changed, &changed));
+        // No witness on either side is never equal, even to itself.
+        let mut bare = observe();
+        bare.listing = SharedWorkspaceFileListing::from_parts(
+            Arc::clone(bare.listing.files()),
+            Arc::clone(bare.listing.omissions()),
+            Arc::clone(bare.listing.aliases()),
+        );
+        let bare = membership(bare);
+        assert!(!ignore_inputs_unchanged(&bare, &bare));
+        assert!(!ignore_inputs_unchanged(&changed, &bare));
+        // A witness cannot cure an observation that is not Ok.
+        let mut unconfirmed = observe();
+        unconfirmed.ignore_observation = RetainedIgnoreObservation::Unavailable;
+        let unconfirmed = membership(unconfirmed);
+        assert!(unconfirmed.listing().unwrap().witness().is_some());
+        assert!(!ignore_inputs_unchanged(&changed, &unconfirmed));
+        assert!(!ignore_inputs_unchanged(&unconfirmed, &changed));
+        assert!(!ignore_inputs_unchanged(
+            GenerationWorkspaceMembership::unavailable(),
+            &changed
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: a request that held a private listing refused the owner's handle or trusted a witness it never earned"
+    )]
+    fn request_with_a_private_walk_falls_back_without_a_stale_listing_error() {
+        use crate::analyzer::read_verification::ignore_inputs_unchanged;
+        use brokk_bifrost_core::analyzer::carried_context::push_request_state;
+        use brokk_bifrost_core::analyzer::project::sharing_workspace_listing;
+        let (_temp, _env, root) = witness_fixture();
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        let old = {
+            let project = FilesystemProject::new(&root).unwrap();
+            GenerationWorkspaceMembership::observe_captured(
+                project.all_files_with_ignore_observation().unwrap(),
+                &project,
+                &budget,
+            )
+        };
+        assert!(old.listing().unwrap().witness().is_some());
+        // The head project's seed is certified at construction. A racy rewrite
+        // of the same rules then makes this request's private walk
+        // uncertifiable although it reads the same members.
+        let head = FilesystemProject::new(&root).unwrap();
+        std::fs::write(root.join(".gitignore"), "hidden.rs\n").unwrap();
+        std::fs::File::open(root.join(".gitignore"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+        let _request = push_request_state(Some(Arc::new(())));
+        assert!(
+            !head
+                .is_bifrostignored(std::path::Path::new("main.rs"))
+                .unwrap()
+        );
+        let observed =
+            sharing_workspace_listing(|| head.all_files_with_ignore_observation()).unwrap();
+        // The owner's handle stays the request's, so the owner still binds it.
+        let supplied =
+            GenerationWorkspaceMembership::observe_supplied(&observed.listing, &head, &budget)
+                .expect("no stale listing error");
+        assert!(supplied.listing().unwrap().ptr_eq(&observed.listing));
+        // The request's own observation does not trust the witness.
+        let direct = GenerationWorkspaceMembership::observe_captured(observed, &head, &budget);
+        assert!(!ignore_inputs_unchanged(&old, &direct));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: consecutive watcher point updates must retain the generation's ignore witness"
+    )]
+    fn consecutive_point_updates_keep_the_listing_witness() {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileListingCache;
+        let (_temp, _env, root) = witness_fixture();
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = FilesystemProject::with_cached_listing(&root, Arc::clone(&cache)).unwrap();
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        let initial = project.all_files_with_ignore_observation().unwrap();
+        let mut generation =
+            GenerationWorkspaceMembership::observe_captured(initial, &project, &budget);
+        let witness = generation
+            .listing()
+            .unwrap()
+            .witness()
+            .expect("confirmed inputs");
+        for n in 0..2 {
+            let before = project
+                .membership_point_observation(generation.listing().unwrap())
+                .unwrap()
+                .lineage;
+            let file = ProjectFile::new(&root, format!("added{n}.rs"));
+            std::fs::write(file.abs_path(), "fn added() {}\n").unwrap();
+            let changed = BTreeSet::from([file.clone()]);
+            cache.revalidate_symlink_omissions(&changed);
+            assert!(cache.update_path_in(&project, &file, true));
+            let observed = project.all_files_with_ignore_observation().unwrap();
+            assert!(observed.listing.files().contains(&file));
+            let next = GenerationWorkspaceMembership::observe_captured_update(
+                &generation,
+                Some(before),
+                observed,
+                &changed,
+                &project,
+                &budget,
+            );
+            assert_eq!(next.point_predecessor, Some(generation.id));
+            assert!(
+                !next
+                    .listing()
+                    .unwrap()
+                    .ptr_eq(generation.listing().unwrap())
+            );
+            assert_eq!(next.listing().unwrap().witness(), Some(witness));
+            assert!(crate::analyzer::read_verification::ignore_inputs_unchanged(
+                &generation,
+                &next
+            ));
+            generation = next;
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20216: generation facade fabricated unignored decisions for .bifrostignore-excluded files"
+    )]
+    fn captured_ignore_decisions_follow_the_project_through_point_updates() {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileListingCache;
+        // Not a Git repository: a filesystem walk lists ignored paths too.
+        let temp = tempfile::tempdir().unwrap();
+        let _env = brokk_bifrost_core::analyzer::project::IgnoreTestEnvironment::new(
+            &temp.path().join("home"),
+        );
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join(".bifrostignore"), "hidden.rs\nignored/\n").unwrap();
+        std::fs::create_dir(root.join("ignored")).unwrap();
+        for path in ["hidden.rs", "kept.rs", "Cargo.toml", "ignored/Cargo.toml"] {
+            std::fs::write(root.join(path), "x\n").unwrap();
+        }
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = FilesystemProject::with_cached_listing(&root, Arc::clone(&cache)).unwrap();
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        let mut generation = GenerationWorkspaceMembership::observe_captured(
+            project.all_files_with_ignore_observation().unwrap(),
+            &project,
+            &budget,
+        );
+        let assert_matches_project = |generation: &GenerationWorkspaceMembership| {
+            let all = Arc::clone(generation.listing().unwrap().files());
+            let subset = all
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index % 2 == 0)
+                .map(|(_, file)| file.clone())
+                .collect::<BTreeSet<_>>();
+            for files in [&*all, &subset] {
+                let got = generation
+                    .captured_ignore_observation(files)
+                    .expect("the generation captured its decisions");
+                let want = project.ignore_observation_for_files(files).unwrap();
+                assert_eq!(got.ignored, want.ignored, "{files:?}");
+                assert_eq!(got.selected, want.selected, "{files:?}");
+                assert_eq!(
+                    format!("{:?}", got.rules_evidence),
+                    format!("{:?}", want.rules_evidence)
+                );
+            }
+        };
+        assert_matches_project(&generation);
+        let ignored_count = |generation: &GenerationWorkspaceMembership| {
+            let files = generation.listing().unwrap().files();
+            generation
+                .captured_ignore_observation(files)
+                .unwrap()
+                .ignored
+                .iter()
+                .filter(|ignored| **ignored)
+                .count()
+        };
+        assert_eq!(
+            ignored_count(&generation),
+            2,
+            "hidden.rs and ignored/Cargo.toml are listed and ignored"
+        );
+        // Each step adds or removes an ignored or an unignored, analyzable or
+        // manifest path through the point-update path.
+        let steps: [(&str, bool); 6] = [
+            ("ignored/new.rs", true),
+            ("fresh.rs", true),
+            ("ignored/pom.xml", true),
+            ("hidden.rs", false),
+            ("kept.rs", false),
+            ("ignored/Cargo.toml", false),
+        ];
+        for (relative, listed) in steps {
+            let file = ProjectFile::new(&root, relative);
+            if listed {
+                std::fs::create_dir_all(file.abs_path().parent().unwrap()).unwrap();
+                std::fs::write(file.abs_path(), "fn f() {}\n").unwrap();
+            } else {
+                std::fs::remove_file(file.abs_path()).unwrap();
+            }
+            let before = project
+                .membership_point_observation(generation.listing().unwrap())
+                .unwrap()
+                .lineage;
+            let changed = BTreeSet::from([file.clone()]);
+            cache.revalidate_symlink_omissions(&changed);
+            assert!(
+                cache.update_path_in(&project, &file, listed),
+                "{relative} is patched, not relisted"
+            );
+            let observed = project.all_files_with_ignore_observation().unwrap();
+            let next = GenerationWorkspaceMembership::observe_captured_update(
+                &generation,
+                Some(before),
+                observed,
+                &changed,
+                &project,
+                &budget,
+            );
+            assert_eq!(
+                next.point_predecessor,
+                Some(generation.id),
+                "{relative} took the point-update path"
+            );
+            assert_matches_project(&next);
+            generation = next;
+        }
     }
 
     #[test]
@@ -32782,13 +39079,13 @@ mod shared_build_listing_tests {
         let listing = project.all_files_with_omissions().unwrap();
         let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(0);
         let record = GenerationWorkspaceMembership::new(Some(listing), &budget);
-        let count = record.listing().unwrap().0.len();
+        let count = record.listing().unwrap().files().len();
         assert_eq!(budget.accounted_bytes(), record.accounted_bytes());
         eprintln!(
             "generation_membership root={} files={} omissions={} bytes={} bytes_per_file={:.2}",
             root.display(),
             count,
-            record.listing().unwrap().1.len(),
+            record.listing().unwrap().omissions().len(),
             record.accounted_bytes(),
             record.accounted_bytes() as f64 / count.max(1) as f64
         );
@@ -32812,10 +39109,2296 @@ mod shared_build_listing_tests {
         std::fs::write(root.path().join("later.go"), "package later\n").unwrap();
         let second =
             WorkspaceBuildSnapshot::from_listing(&project, None, &[Language::Go], listing.clone());
-        assert!(Arc::ptr_eq(&first.files, &second.files));
-        assert!(Arc::ptr_eq(&first.omissions, &second.omissions));
-        assert!(Arc::ptr_eq(&first.files, &listing.0));
-        assert_eq!(first.files.len(), 1);
-        assert_eq!(second.files.len(), 1);
+        assert!(first.shared_listing().ptr_eq(&second.shared_listing()));
+        assert!(first.shared_listing().ptr_eq(&listing));
+        assert_eq!(first.files().len(), 1);
+        assert_eq!(second.files().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod listing_witness_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19359: a same-path independent refusal must not be masked by a hiding omission"
+    )]
+    fn independent_refusal_dominates_same_path_listing_witness() {
+        let file = ProjectFile::new(std::env::temp_dir(), "hidden");
+        let mut state = AnalyzerRuntimeState::new(
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Vec::new(),
+        );
+        state
+            .live_oid_refusals
+            .get_mut()
+            .unwrap()
+            .insert(file.clone(), "listing witness".into());
+        state.live_oid_incomplete.insert(file.clone());
+        state
+            .live_oid_listing_witnesses
+            .get_mut()
+            .unwrap()
+            .insert(file.clone());
+        assert!(state.live_oid_witnesses_accounted(|path| path == &file));
+        assert!(!state.live_oid_witnesses_accounted(|_| false));
+        let mut plan = LiveOidPlan::default();
+        plan.incomplete.insert(file.clone());
+        state.apply_live_oid_plan(&plan);
+        assert!(
+            state
+                .live_oid_refusals
+                .get_mut()
+                .unwrap()
+                .contains_key(&file)
+        );
+        assert!(!state.live_oid_witnesses_accounted(|path| path == &file));
+    }
+}
+
+#[cfg(test)]
+mod rust_added_identity_absence_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::project::{FileSetProject, FilesystemProject, TestProject};
+
+    #[test]
+    fn unchanged_answers_share_one_charge_and_changes_fork() {
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let file = ProjectFile::new(std::env::temp_dir(), "src/Cargo.toml");
+        let added = (0..10_000)
+            .map(|i| ProjectFile::new(std::env::temp_dir(), format!("src/nested{i}/Cargo.toml")))
+            .find(|candidate| IdentityAnswers::bucket(candidate) != IdentityAnswers::bucket(&file))
+            .expect("a different bucket");
+        let mut original = AnalyzerRuntimeState::new(
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Vec::new(),
+        );
+        original.set_package_identity_walk_answers(
+            HashMap::from_iter([(file.clone(), IdentityWalkAnswer::Absent)]),
+            &budget,
+        );
+        let bytes = budget.accounted_bytes();
+        assert!(bytes > 0);
+        let mut unchanged = AnalyzerRuntimeState::new(
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Vec::new(),
+        );
+        unchanged.inherit_package_identity_walk_answers(
+            &original,
+            HashMap::from_iter([(file.clone(), IdentityWalkAnswer::Absent)]),
+            &[],
+            &budget,
+        );
+        assert!(Arc::ptr_eq(
+            &original.package_identity_walk_answers,
+            &unchanged.package_identity_walk_answers
+        ));
+        assert_eq!(budget.accounted_bytes(), bytes);
+        let mut updated = AnalyzerRuntimeState::new(
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Vec::new(),
+        );
+        updated.inherit_package_identity_walk_answers(
+            &unchanged,
+            HashMap::from_iter([(added.clone(), IdentityWalkAnswer::Absent)]),
+            &[],
+            &budget,
+        );
+        assert!(!Arc::ptr_eq(
+            &original.package_identity_walk_answers,
+            &updated.package_identity_walk_answers
+        ));
+        let original_bucket = IdentityAnswers::bucket(&file);
+        assert!(Arc::ptr_eq(
+            original.package_identity_walk_answers.buckets[original_bucket]
+                .as_ref()
+                .unwrap(),
+            updated.package_identity_walk_answers.buckets[original_bucket]
+                .as_ref()
+                .unwrap(),
+        ));
+        assert!(original.package_identity_walk_answers.get(&added).is_none());
+        assert_eq!(
+            updated.package_identity_walk_answers.get(&added),
+            Some(&IdentityWalkAnswer::Absent)
+        );
+        assert!(budget.accounted_bytes() > bytes);
+        drop(original);
+        assert!(budget.accounted_bytes() > bytes);
+        drop(unchanged);
+        assert!(budget.accounted_bytes() > 0);
+        drop(updated);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn copying_one_bucket_shares_existing_key_charges() {
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let file = ProjectFile::new(std::env::temp_dir(), "src/Cargo.toml");
+        let collision = (0..10_000)
+            .map(|i| ProjectFile::new(std::env::temp_dir(), format!("src/other{i}/Cargo.toml")))
+            .find(|candidate| IdentityAnswers::bucket(candidate) == IdentityAnswers::bucket(&file))
+            .expect("a matching bucket");
+        let mut original = AnalyzerRuntimeState::new(
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Vec::new(),
+        );
+        original.set_package_identity_walk_answers(
+            HashMap::from_iter([(file.clone(), IdentityWalkAnswer::Absent)]),
+            &budget,
+        );
+        let mut updated = AnalyzerRuntimeState::new(
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Vec::new(),
+        );
+        updated.inherit_package_identity_walk_answers(
+            &original,
+            HashMap::from_iter([(collision.clone(), IdentityWalkAnswer::Absent)]),
+            &[],
+            &budget,
+        );
+        let index = IdentityAnswers::bucket(&file);
+        let old_bucket = original.package_identity_walk_answers.buckets[index]
+            .as_ref()
+            .unwrap();
+        let new_bucket = updated.package_identity_walk_answers.buckets[index]
+            .as_ref()
+            .unwrap();
+        assert!(!Arc::ptr_eq(old_bucket, new_bucket));
+        assert!(Arc::ptr_eq(
+            &old_bucket.entries[&file].1,
+            &new_bucket.entries[&file].1
+        ));
+        assert!(
+            original
+                .package_identity_walk_answers
+                .get(&collision)
+                .is_none()
+        );
+        assert_eq!(
+            updated.package_identity_walk_answers.get(&collision),
+            Some(&IdentityWalkAnswer::Absent)
+        );
+        drop(original);
+        assert!(budget.accounted_bytes() > 0);
+        drop(updated);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn added_source_captures_only_proven_ancestor_absences() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='x'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let source = ProjectFile::new(root.path(), "src/nested/new.rs");
+        let project = TestProject::new(root.path(), Language::Rust);
+        let answers = rust_added_identity_absences(&project, &[source]);
+        assert_eq!(
+            answers.get(&ProjectFile::new(root.path(), "src/nested/Cargo.toml")),
+            Some(&IdentityWalkAnswer::Absent)
+        );
+        assert_eq!(
+            answers.get(&ProjectFile::new(root.path(), "src/Cargo.toml")),
+            Some(&IdentityWalkAnswer::Absent)
+        );
+        assert!(!answers.contains_key(&ProjectFile::new(root.path(), "Cargo.toml")));
+    }
+
+    #[test]
+    fn scoped_and_missing_revision_use_build_authority() {
+        let root_dir = tempfile::tempdir().unwrap();
+        // FilesystemProject stores the canonical root (macOS /private/var, Windows long
+        // names instead of an 8.3 TEMP spelling); with_project_build requires the
+        // scoped project to share it.
+        let root = root_dir.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir_all(root.as_path().join("src/nested")).unwrap();
+        std::fs::write(
+            root.as_path().join("src/Cargo.toml"),
+            "[package]\nname='inner'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let source = ProjectFile::new(root.as_path(), "src/nested/new.rs");
+        let delegate = Arc::new(FilesystemProject::new(root.as_path()).unwrap());
+        let scope = FileSetProject::new(
+            root.as_path(),
+            [std::path::PathBuf::from("src/nested/new.rs")],
+        )
+        .with_project_build(delegate);
+        let answers = rust_added_identity_absences(&scope, std::slice::from_ref(&source));
+        assert_eq!(
+            answers.get(&ProjectFile::new(root.as_path(), "src/nested/Cargo.toml")),
+            Some(&IdentityWalkAnswer::Absent)
+        );
+        assert!(!answers.contains_key(&ProjectFile::new(root.as_path(), "src/Cargo.toml")));
+        let missing = FileSetProject::new(
+            root.as_path(),
+            [std::path::PathBuf::from("src/nested/new.rs")],
+        )
+        .with_missing_revision_build_authority();
+        assert!(rust_added_identity_absences(&missing, &[source]).is_empty());
+    }
+}
+
+impl crate::analyzer::resolution_backfill::ResolutionBackfillProvider for TreeSitterAnalyzerCore {
+    fn indexed_files(&self) -> Vec<ProjectFile> {
+        self.indexed_files_for_semantic_ir()
+    }
+
+    fn selected_blob_key(&self, file: &ProjectFile) -> crate::analyzer::semantic::SelectedBlobKey {
+        TreeSitterAnalyzerCore::selected_blob_key(self, file)
+    }
+
+    fn selected_snapshots(&self) -> Arc<crate::analyzer::store::WorkspaceSnapshots> {
+        self.selected_workspace_snapshots()
+    }
+
+    fn store(&self) -> &Arc<crate::analyzer::store::AnalyzerStore> {
+        &self.store_context.store
+    }
+
+    fn can_write(&self) -> bool {
+        self.store_context.can_write_resolution()
+    }
+
+    fn resolution_epoch(&self) -> &'static str {
+        brokk_bifrost_resolution_api::backend::resolution_producer_epoch(self.adapter.as_ref())
+    }
+
+    fn warm_view_identity(
+        &self,
+    ) -> Option<(
+        std::sync::Weak<dyn std::any::Any + Send + Sync>,
+        crate::analyzer::semantic::StableDigest,
+    )> {
+        self.semantic_ir_warm_view_identity()
+    }
+
+    fn possible_projections(&self, file: &ProjectFile) -> &'static [&'static str] {
+        self.adapter
+            .possible_additional_storage_language_keys_for_file(file)
+    }
+
+    fn prepare_resolution(
+        &self,
+        file: &ProjectFile,
+        key: &brokk_bifrost_core::gitblob::BlobKey,
+        max_source_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<brokk_bifrost_resolution_api::store_api::PreparedResolutionRows>, StoreError>
+    {
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        let scope = crate::analyzer::AnalyzerQueryScope::new(self);
+        let (oid, syntax) = match self.prepared_syntax_limited_cancellable(
+            scope.token(),
+            file,
+            max_source_bytes,
+            Some(cancellation),
+        ) {
+            PreparedSyntaxLimitedOutcome::Available(oid, syntax) => (oid, syntax),
+            PreparedSyntaxLimitedOutcome::Exceeded(_)
+            | PreparedSyntaxLimitedOutcome::Stopped(_)
+            | PreparedSyntaxLimitedOutcome::Refused(_)
+            | PreparedSyntaxLimitedOutcome::Cancelled
+            | PreparedSyntaxLimitedOutcome::Unavailable => return Ok(None),
+        };
+        if oid != key.oid || syntax.parse_variant() != key.variant {
+            return Ok(None);
+        }
+        let parse = self.path_parse_for_source_with_oid(file, syntax.source(), Some(oid))?;
+        if parse.variant != key.variant || cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        if SourceAdmissionPolicy::current()
+            .requires_proof(self.adapter.as_ref(), syntax.source())
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let Some(state) = Self::analyze_prepared_syntax(
+            self.adapter.as_ref(),
+            file,
+            &syntax,
+            syntax.source().to_owned(),
+        ) else {
+            return Ok(None);
+        };
+        let state = if self.adapter.storage_language_key_for_file(file) == key.lang {
+            Arc::new(state)
+        } else {
+            let Some((_, projection)) = state
+                .additional_projections
+                .into_iter()
+                .find(|(lang, _)| *lang == key.lang)
+            else {
+                return Ok(None);
+            };
+            projection
+        };
+        self.store_context.store.prepare_resolution_bundle_rows(
+            &syntax,
+            key,
+            self.adapter.as_ref(),
+            state,
+            cancellation,
+        )
+    }
+}
+
+/// Typed language wrapper around the non-generic [`TreeSitterAnalyzerCore`].
+///
+/// Keeping the shared analyzer state and implementation on
+/// [`TreeSitterAnalyzerCore`] ensures the ~30k-line engine compiles once in
+/// `brokk-bifrost-analysis` instead of monomorphizing once per language adapter
+/// across all nine language analysis crates.
+pub struct TreeSitterAnalyzer<A> {
+    #[doc(hidden)]
+    pub adapter: Arc<A>,
+    core: TreeSitterAnalyzerCore,
+}
+
+impl<A> std::ops::Deref for TreeSitterAnalyzer<A> {
+    type Target = TreeSitterAnalyzerCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl<A> std::ops::DerefMut for TreeSitterAnalyzer<A> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
+}
+
+impl<A: LanguageAdapter> Clone for TreeSitterAnalyzer<A> {
+    fn clone(&self) -> Self {
+        Self::from_core(self.core.clone())
+    }
+}
+
+impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
+    fn from_core(core: TreeSitterAnalyzerCore) -> Self {
+        let adapter = Arc::clone(&core.adapter)
+            .as_any_arc()
+            .downcast::<A>()
+            .expect("TreeSitterAnalyzerCore adapter must match TreeSitterAnalyzer<A>");
+        Self { adapter, core }
+    }
+
+    fn sync_adapter(&mut self) {
+        self.adapter = Arc::clone(&self.core.adapter)
+            .as_any_arc()
+            .downcast::<A>()
+            .expect("TreeSitterAnalyzerCore adapter must match TreeSitterAnalyzer<A>");
+    }
+
+    pub fn adapter(&self) -> &A {
+        self.adapter.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(project: Arc<dyn Project>, adapter: A) -> Self {
+        Self::new_with_config(project, adapter, AnalyzerConfig::default())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_with_config(project: Arc<dyn Project>, adapter: A, config: AnalyzerConfig) -> Self {
+        let store_context = ephemeral_store_context_with_config(project.as_ref(), &config)
+            .expect("failed to initialize in-memory analyzer store");
+        Self::new_with_config_storage_context_and_progress(
+            project,
+            adapter,
+            config,
+            store_context,
+            None,
+        )
+        .expect("failed to initialize in-memory analyzer store")
+    }
+
+    pub fn new_with_config_storage_context_and_progress(
+        project: Arc<dyn Project>,
+        adapter: A,
+        config: AnalyzerConfig,
+        store_context: AnalyzerStoreContext,
+        progress: Option<BuildProgress>,
+    ) -> std::result::Result<Self, StoreError> {
+        let adapter = adapter.for_config(&config);
+        let dyn_adapter: Arc<dyn DynLanguageAdapter> = Arc::new(adapter);
+        let core = TreeSitterAnalyzerCore::new_internal(
+            project,
+            dyn_adapter,
+            config,
+            progress,
+            store_context,
+        )?;
+        Ok(Self::from_core(core))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_with_progress<F>(project: Arc<dyn Project>, adapter: A, progress: F) -> Self
+    where
+        F: Fn(BuildProgressEvent) + Send + Sync + 'static,
+    {
+        Self::new_with_config_and_progress(project, adapter, AnalyzerConfig::default(), progress)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_with_config_and_progress<F>(
+        project: Arc<dyn Project>,
+        adapter: A,
+        config: AnalyzerConfig,
+        progress: F,
+    ) -> Self
+    where
+        F: Fn(BuildProgressEvent) + Send + Sync + 'static,
+    {
+        let store_context = ephemeral_store_context_with_config(project.as_ref(), &config)
+            .expect("failed to initialize in-memory analyzer store");
+        Self::new_with_config_storage_context_and_progress(
+            project,
+            adapter,
+            config,
+            store_context,
+            Some(Arc::new(progress)),
+        )
+        .expect("failed to initialize in-memory analyzer store")
+    }
+
+    pub fn wrap_with_config<T>(
+        config: AnalyzerConfig,
+        construct: impl FnOnce(AnalyzerConfig) -> Self,
+        wrap: impl FnOnce(Self, u64) -> T,
+    ) -> T {
+        let memo_budget = config.memo_cache_budget_bytes();
+        wrap(construct(config), memo_budget)
+    }
+
+    pub fn try_wrap_with_config<T>(
+        config: AnalyzerConfig,
+        construct: impl FnOnce(AnalyzerConfig) -> Result<Self, StoreError>,
+        wrap: impl FnOnce(Self, u64) -> T,
+    ) -> Result<T, StoreError> {
+        let memo_budget = config.memo_cache_budget_bytes();
+        Ok(wrap(construct(config)?, memo_budget))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn from_state(
+        project: Arc<dyn Project>,
+        adapter: Arc<A>,
+        config: AnalyzerConfig,
+        state: AnalyzerRuntimeState,
+        structural_cache: Arc<crate::analyzer::structural::provider::StructuralFactsCache>,
+        structural_index_cache: Arc<
+            crate::analyzer::structural::provider::StructuralFactSnapshotCache,
+        >,
+        snapshot_caches: Arc<crate::analyzer::AnalyzerSnapshotCaches>,
+        content_identity_base: StableDigest,
+        semantic_cache: crate::analyzer::semantic::service::CompleteSemanticArtifactCache,
+        store_context: AnalyzerStoreContext,
+        relational_workspace_snapshots: Arc<WorkspaceSnapshots>,
+    ) -> Self {
+        let project = super::project_read_facade::with_project_read_slot(project);
+        let dyn_adapter: Arc<dyn DynLanguageAdapter> = adapter;
+        Self::from_core(TreeSitterAnalyzerCore::from_state(
+            project,
+            dyn_adapter,
+            config,
+            state,
+            structural_cache,
+            structural_index_cache,
+            snapshot_caches,
+            content_identity_base,
+            semantic_cache,
+            store_context,
+            relational_workspace_snapshots,
+        ))
+    }
+
+    #[doc(hidden)]
+    pub fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
+        let project = super::project_read_facade::with_project_read_slot(project);
+        Self::from_core(self.core.clone_with_project(project))
+    }
+
+    #[doc(hidden)]
+    pub fn clone_pinned_view(&self) -> Self {
+        Self::from_core(self.core.clone_pinned_view())
+    }
+
+    #[doc(hidden)]
+    pub fn clone_pinned_view_with_resolution_backfill(
+        &self,
+        allow_resolution_backfill: bool,
+    ) -> Self {
+        Self::from_core(
+            self.core
+                .clone_pinned_view_with_resolution_backfill(allow_resolution_backfill),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn pin_source_bytes_for_view(
+        &mut self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        paths: &Arc<crate::analyzer::PinnedPathIndex>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
+        let res = self
+            .core
+            .pin_source_bytes_for_view(budget, paths, cancellation);
+        self.sync_adapter();
+        res
+    }
+
+    pub fn reproject_workspace(&self) -> Self {
+        Self::from_core(self.core.reproject_workspace())
+    }
+
+    pub fn update_all_with_progress(&self, progress: Option<BuildProgress>) -> Self {
+        Self::from_core(self.core.update_all_with_progress(progress))
+    }
+
+    #[doc(hidden)]
+    pub fn with_workspace_identity_extension(
+        self,
+        extension: Arc<dyn crate::analyzer::content_identity::WorkspaceIdentityExtension>,
+    ) -> Self {
+        Self::from_core(self.core.with_workspace_identity_extension(extension))
+    }
+
+    #[doc(hidden)]
+    pub fn with_generation_membership(
+        &self,
+        membership: Arc<GenerationWorkspaceMembership>,
+    ) -> Self {
+        Self::from_core(self.core.with_generation_membership(membership))
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_generation_rebuild(
+        &self,
+        membership: Arc<GenerationWorkspaceMembership>,
+    ) -> Self {
+        Self::from_core(self.core.prepare_generation_rebuild(membership))
+    }
+
+    #[doc(hidden)]
+    pub fn update_all_with_membership(
+        &self,
+        progress: Option<BuildProgress>,
+        membership: Arc<GenerationWorkspaceMembership>,
+    ) -> Self {
+        Self::from_core(self.core.update_all_with_membership(progress, membership))
+    }
+
+    #[doc(hidden)]
+    pub fn clone_for_read_attribution(&self) -> Self {
+        Self::from_core(self.core.clone_for_read_attribution())
+    }
+
+    pub fn build_structural_cache(
+        config: &AnalyzerConfig,
+        store_context: &AnalyzerStoreContext,
+    ) -> crate::analyzer::structural::provider::StructuralFactsCache {
+        TreeSitterAnalyzerCore::build_structural_cache(config, store_context)
+    }
+
+    pub fn build_structural_index_cache(
+        config: &AnalyzerConfig,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> crate::analyzer::structural::provider::StructuralFactSnapshotCache {
+        TreeSitterAnalyzerCore::build_structural_index_cache(config, budget)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn build_snapshot_caches(
+        config: &AnalyzerConfig,
+    ) -> crate::analyzer::AnalyzerSnapshotCaches {
+        TreeSitterAnalyzerCore::build_snapshot_caches(config)
+    }
+
+    pub fn build_content_identity_base(config: &AnalyzerConfig, adapter: &A) -> StableDigest {
+        TreeSitterAnalyzerCore::build_content_identity_base(config, adapter)
+    }
+
+    pub fn build_parser(language: TsLanguage) -> Parser {
+        TreeSitterAnalyzerCore::build_parser(language)
+    }
+
+    pub fn analyze_source(
+        parser: &mut Parser,
+        adapter: &A,
+        file: &ProjectFile,
+        source: String,
+    ) -> Option<AnalyzedSource> {
+        TreeSitterAnalyzerCore::analyze_source(parser, adapter, file, source)
+    }
+
+    pub fn transient_cache_key(oid: Oid, file: &ProjectFile) -> FileStateCacheKey {
+        TreeSitterAnalyzerCore::transient_cache_key(oid, file)
+    }
+
+    #[doc(hidden)]
+    pub fn dirty_file_state(
+        state: Arc<FileState>,
+        generations: Arc<HashMap<String, GenerationId>>,
+        required_existing_additional_storage_languages: Vec<String>,
+        attempts: usize,
+        last_error: String,
+        status: DirtyFileStateStatus,
+    ) -> DirtyFileState {
+        TreeSitterAnalyzerCore::dirty_file_state(
+            state,
+            generations,
+            required_existing_additional_storage_languages,
+            attempts,
+            last_error,
+            status,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn file_state_from_parsed(
+        source: String,
+        parsed: ParsedFile,
+        contains_tests: bool,
+        parse_errors: Option<Vec<crate::analyzer::ParseError>>,
+        parse_complete: bool,
+    ) -> FileState {
+        TreeSitterAnalyzerCore::file_state_from_parsed(
+            source,
+            parsed,
+            contains_tests,
+            parse_errors,
+            parse_complete,
+        )
+    }
+
+    pub fn retained_source_declaration_units(
+        state: &FileState,
+        keep_going: impl FnMut() -> bool,
+    ) -> Option<
+        HashMap<brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId, Vec<CodeUnit>>,
+    > {
+        TreeSitterAnalyzerCore::retained_source_declaration_units(state, keep_going)
+    }
+
+    #[doc(hidden)]
+    pub fn snapshot_caches(&self) -> &crate::analyzer::AnalyzerSnapshotCaches {
+        self.core.snapshot_caches()
+    }
+
+    #[doc(hidden)]
+    pub fn prefetch_definitions(&self, fq_names: &[String]) {
+        self.core.prefetch_definitions(fq_names)
+    }
+
+    pub fn project(&self) -> &dyn Project {
+        self.core.project()
+    }
+
+    #[doc(hidden)]
+    pub fn selected_blob_key(
+        &self,
+        file: &ProjectFile,
+    ) -> crate::analyzer::semantic::SelectedBlobKey {
+        self.core.selected_blob_key(file)
+    }
+
+    #[doc(hidden)]
+    pub fn active_query_cancellation(&self) -> Option<CancellationToken> {
+        self.core.active_query_cancellation()
+    }
+
+    #[doc(hidden)]
+    pub fn record_query_incomplete(&self, reason: QueryReadIncomplete) {
+        self.core.record_query_incomplete(reason)
+    }
+
+    pub fn configuration_external_inputs_unchanged(&self) -> bool {
+        self.core.configuration_external_inputs_unchanged()
+    }
+
+    #[doc(hidden)]
+    pub fn workspace_package_identity_input_answer(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<IdentityWalkAnswer> {
+        self.core.workspace_package_identity_input_answer(file)
+    }
+
+    #[doc(hidden)]
+    pub fn workspace_configuration_inputs(
+        project: &dyn Project,
+        adapter: &A,
+        workspace_snapshot: Option<&WorkspaceBuildSnapshot>,
+    ) -> std::io::Result<Vec<WorkspaceConfigurationInput>> {
+        TreeSitterAnalyzerCore::workspace_configuration_inputs(project, adapter, workspace_snapshot)
+    }
+
+    #[doc(hidden)]
+    pub fn resolve_live_oids(
+        project: &dyn Project,
+        files: &[ProjectFile],
+        store_context: &AnalyzerStoreContext,
+        replace_live_paths: bool,
+    ) -> Result<LiveOidPlan, String> {
+        TreeSitterAnalyzerCore::resolve_live_oids(project, files, store_context, replace_live_paths)
+    }
+
+    #[doc(hidden)]
+    pub fn path_symbol_row(
+        adapter: &A,
+        file: &ProjectFile,
+        blob_oid: Oid,
+    ) -> Option<PathSymbolRow> {
+        TreeSitterAnalyzerCore::path_symbol_row(adapter, file, blob_oid)
+    }
+
+    #[doc(hidden)]
+    pub fn pinned_source_bytes(&self) -> Option<&PinnedSourceBytes> {
+        self.core.pinned_source_bytes()
+    }
+
+    #[doc(hidden)]
+    pub fn pins_source_against_live_disk(&self) -> bool {
+        self.core.pins_source_against_live_disk()
+    }
+
+    #[doc(hidden)]
+    pub fn pinned_project_view(&self) -> Option<Arc<dyn Project>> {
+        self.core.pinned_project_view()
+    }
+
+    #[doc(hidden)]
+    pub fn pinned_delegate_sources(&self) -> Option<(Arc<LiveSnapshot>, Arc<PinnedSourceBytes>)> {
+        self.core.pinned_delegate_sources()
+    }
+
+    pub fn structural_selection_authority(&self) -> StableDigest {
+        self.core.structural_selection_authority()
+    }
+
+    #[doc(hidden)]
+    pub fn ignore_inputs_verified(&self) -> bool {
+        self.core.ignore_inputs_verified()
+    }
+
+    #[doc(hidden)]
+    pub fn stored_footprint_coverage(
+        &self,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<
+        crate::analyzer::semantic::FootprintAdmission,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        self.core.stored_footprint_coverage(procedure, request)
+    }
+
+    #[doc(hidden)]
+    pub fn stored_call_control_coverage(
+        &self,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<
+        crate::analyzer::semantic::FootprintAdmission,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        self.core.stored_call_control_coverage(procedure, request)
+    }
+
+    #[doc(hidden)]
+    pub fn stored_partial_flows(
+        &self,
+        file: &ProjectFile,
+        key: &crate::analyzer::semantic::SemanticArtifactKey,
+        procedure: crate::analyzer::semantic::ProcedureId,
+    ) -> Result<
+        Option<crate::analyzer::semantic::partial_flow::ProcedurePartialFlows>,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        self.core.stored_partial_flows(file, key, procedure)
+    }
+
+    #[doc(hidden)]
+    pub fn selected_candidate_alternate_flows(
+        &self,
+        analyzer: &dyn crate::analyzer::IAnalyzer,
+        file: &ProjectFile,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<
+        crate::analyzer::semantic::SemanticOutcome<
+            Option<crate::analyzer::semantic::partial_flow::ProcedurePartialFlows>,
+        >,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        self.core
+            .selected_candidate_alternate_flows(analyzer, file, procedure, request)
+    }
+
+    #[doc(hidden)]
+    pub fn selected_procedure_handle(
+        &self,
+        analyzer: &dyn crate::analyzer::IAnalyzer,
+        file: &ProjectFile,
+        base: &crate::analyzer::semantic::ProcedureHandle,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<
+        crate::analyzer::semantic::SemanticOutcome<
+            crate::analyzer::semantic::service::SelectedProcedureHandle,
+        >,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        self.core
+            .selected_procedure_handle(analyzer, file, base, request)
+    }
+
+    #[doc(hidden)]
+    pub fn selected_procedure_and_flows(
+        &self,
+        analyzer: &dyn crate::analyzer::IAnalyzer,
+        file: &ProjectFile,
+        base: &crate::analyzer::semantic::ProcedureHandle,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<
+        crate::analyzer::semantic::service::CandidateProcedureOutcome<()>,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        self.core
+            .selected_procedure_and_flows(analyzer, file, base, request)
+    }
+
+    #[doc(hidden)]
+    pub fn stored_candidate_macro_artifact(
+        &self,
+        file: &ProjectFile,
+        base: &crate::analyzer::semantic::SemanticArtifact,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<
+        crate::analyzer::semantic::SemanticOutcome<
+            Option<crate::analyzer::semantic::StoredCandidateMacroArtifact>,
+        >,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        self.core
+            .stored_candidate_macro_artifact(file, base, request)
+    }
+
+    #[doc(hidden)]
+    pub fn stored_semantic_ir_procedure(
+        &self,
+        file: &ProjectFile,
+        key: &crate::analyzer::semantic::SemanticArtifactKey,
+        procedure: crate::analyzer::semantic::ProcedureId,
+    ) -> Result<
+        Option<crate::analyzer::semantic::ProcedureSemanticsParts>,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        self.core.stored_semantic_ir_procedure(file, key, procedure)
+    }
+
+    #[doc(hidden)]
+    pub fn has_complete_semantic_ir_rows(
+        &self,
+        file: &ProjectFile,
+        key: &crate::analyzer::semantic::SemanticArtifactKey,
+    ) -> Result<bool, crate::analyzer::semantic::SemanticProviderError> {
+        self.core.has_complete_semantic_ir_rows(file, key)
+    }
+
+    #[doc(hidden)]
+    pub fn has_probed_path(&self, file: &ProjectFile) -> bool {
+        self.core.has_probed_path(file)
+    }
+
+    pub fn is_configuration_input(&self, file: &ProjectFile) -> bool {
+        self.core.is_configuration_input(file)
+    }
+
+    #[doc(hidden)]
+    pub fn indexed_files_for_semantic_ir(&self) -> Vec<ProjectFile> {
+        self.core.indexed_files_for_semantic_ir()
+    }
+
+    #[doc(hidden)]
+    pub fn mark_semantic_ir_ensured(&self) {
+        self.core.mark_semantic_ir_ensured()
+    }
+
+    #[doc(hidden)]
+    pub fn semantic_ir_warm_view_identity(
+        &self,
+    ) -> Option<(
+        std::sync::Weak<dyn std::any::Any + Send + Sync>,
+        crate::analyzer::semantic::StableDigest,
+    )> {
+        self.core.semantic_ir_warm_view_identity()
+    }
+
+    #[doc(hidden)]
+    pub fn detach_selected_workspace_snapshots(&mut self) {
+        self.core.detach_selected_workspace_snapshots()
+    }
+
+    #[doc(hidden)]
+    pub fn source_publication_error(&self) -> Option<&StoreError> {
+        self.core.source_publication_error()
+    }
+
+    #[doc(hidden)]
+    pub fn require_matching_build_epochs(&self) -> Result<(), StoreError> {
+        self.core.require_matching_build_epochs()
+    }
+
+    #[doc(hidden)]
+    pub fn seed_epochs(&self) -> Vec<brokk_bifrost_store_api::snapshot::SeedWorkspaceEpochs> {
+        self.core.seed_epochs()
+    }
+
+    #[doc(hidden)]
+    pub fn paired_stamp_producers(
+        &self,
+    ) -> Vec<crate::analyzer::multi_analyzer::PairedStampProducer> {
+        self.core.paired_stamp_producers()
+    }
+
+    #[doc(hidden)]
+    pub fn set_pinned_jvm_workspace_snapshots(
+        &mut self,
+        snapshots: Option<Arc<WorkspaceSnapshots>>,
+        identities: Option<Arc<crate::analyzer::content_identity::WorkspaceContentIdentities>>,
+    ) {
+        self.core
+            .set_pinned_jvm_workspace_snapshots(snapshots, identities)
+    }
+}
+
+impl<A: LanguageAdapter> RelationalDefinitionLookup for TreeSitterAnalyzer<A> {
+    fn batch(
+        &self,
+        requests: &[RelationalDefinitionRequest],
+        cancellation: &CancellationToken,
+    ) -> RelationalBatchOutcome {
+        <TreeSitterAnalyzerCore as RelationalDefinitionLookup>::batch(
+            &self.core,
+            requests,
+            cancellation,
+        )
+    }
+}
+
+impl<A: LanguageAdapter> crate::analyzer::CodeUnitIndex for TreeSitterAnalyzer<A> {
+    fn class_range_index(&self, file: &ProjectFile) -> Arc<ClassRangeIndex> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::class_range_index(
+            &self.core, file,
+        )
+    }
+    fn enclosing_code_unit(&self, file: &ProjectFile, range: &Range) -> Option<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::enclosing_code_unit(
+            &self.core, file, range,
+        )
+    }
+    fn enclosing_code_unit_for_lines(
+        &self,
+        file: &ProjectFile,
+        start_line: usize,
+        end_line: usize,
+    ) -> Option<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::enclosing_code_unit_for_lines(
+            &self.core, file, start_line, end_line,
+        )
+    }
+    fn top_level_declarations(&self, file: &ProjectFile) -> Vec<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::top_level_declarations(
+            &self.core, file,
+        )
+    }
+    fn summary_file_projection(&self, file: &ProjectFile) -> Option<Arc<SummaryFileProjection>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::summary_file_projection(
+            &self.core, file,
+        )
+    }
+    fn analyzed_files(&self) -> Vec<ProjectFile> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::analyzed_files(&self.core)
+    }
+    fn analyzed_files_for_language(&self, language: Language) -> Vec<ProjectFile> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::analyzed_files_for_language(
+            &self.core, language,
+        )
+    }
+    fn indexed_source(&self, file: &ProjectFile) -> Option<String> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::indexed_source(&self.core, file)
+    }
+    fn shared_usage_parse(
+        &self,
+        file: &ProjectFile,
+        source: std::borrow::Cow<'_, str>,
+        spec_id: &'static str,
+        spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+        cancellation: &CancellationToken,
+    ) -> Result<
+        Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>,
+        brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure,
+    > {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::shared_usage_parse(
+            &self.core,
+            file,
+            source,
+            spec_id,
+            spec,
+            cancellation,
+        )
+    }
+    fn owns_source_file(&self, file: &ProjectFile) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::owns_source_file(
+            &self.core, file,
+        )
+    }
+    fn known_refused_sources(
+        &self,
+    ) -> Vec<(
+        Language,
+        brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile,
+    )> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::known_refused_sources(
+            &self.core,
+        )
+    }
+    fn indexed_source_files(&self) -> crate::analyzer::QueryBatch<ProjectFile> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::indexed_source_files(&self.core)
+    }
+    fn indexed_blob_oid(&self, file: &ProjectFile) -> Option<Oid> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::indexed_blob_oid(
+            &self.core, file,
+        )
+    }
+    fn indexed_source_matches(&self, file: &ProjectFile, source: &str) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::indexed_source_matches(
+            &self.core, file, source,
+        )
+    }
+    fn is_analyzed(&self, file: &ProjectFile) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::is_analyzed(&self.core, file)
+    }
+    fn retain_analyzed(&self, candidates: &[ProjectFile]) -> Vec<ProjectFile> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::retain_analyzed(
+            &self.core, candidates,
+        )
+    }
+    fn languages(&self) -> BTreeSet<Language> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::languages(&self.core)
+    }
+    fn project(&self) -> &dyn Project {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::project(&self.core)
+    }
+    fn declarations_for_files_answer(
+        &self,
+        files: &[ProjectFile],
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::declarations_for_files_answer(
+            &self.core, files,
+        )
+    }
+    fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::all_declarations(&self.core)
+    }
+    fn all_declarations_with_primary_ranges(&self) -> Vec<(CodeUnit, Option<Range>)> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::all_declarations_with_primary_ranges(&self.core)
+    }
+    fn materialization_records(&self, file: &ProjectFile) -> Vec<MaterializationRecord> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::materialization_records(
+            &self.core, file,
+        )
+    }
+    fn parse_completeness(&self, file: &ProjectFile) -> crate::analyzer::ParseCompleteness {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::parse_completeness(
+            &self.core, file,
+        )
+    }
+    fn location_declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::location_declarations(
+            &self.core, file,
+        )
+    }
+    fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::declarations(&self.core, file)
+    }
+    fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::declares(&self.core, file, unit)
+    }
+    fn declarations_named(&self, file: &ProjectFile, identifier: &str) -> Vec<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::declarations_named(
+            &self.core, file, identifier,
+        )
+    }
+    fn declarations_of_files(
+        &self,
+        files: &[ProjectFile],
+    ) -> crate::hash::HashMap<ProjectFile, BTreeSet<CodeUnit>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::declarations_of_files(
+            &self.core, files,
+        )
+    }
+    fn definitions(&self, fq_name: &str) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::definitions(&self.core, fq_name)
+    }
+    fn prefetch_definitions(&self, fq_names: &[String]) {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::prefetch_definitions(
+            &self.core, fq_names,
+        )
+    }
+    fn declarations_sharing_name(&self, unit: &CodeUnit) -> Vec<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::declarations_sharing_name(
+            &self.core, unit,
+        )
+    }
+    fn direct_children(&self, code_unit: &CodeUnit) -> Vec<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::direct_children(
+            &self.core, code_unit,
+        )
+    }
+    fn direct_children_in_file(&self, code_unit: &CodeUnit) -> Vec<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::direct_children_in_file(
+            &self.core, code_unit,
+        )
+    }
+    fn location_children_in_file(&self, code_unit: &CodeUnit) -> Vec<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::location_children_in_file(
+            &self.core, code_unit,
+        )
+    }
+    fn ranges(&self, code_unit: &CodeUnit) -> Vec<Range> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::ranges(&self.core, code_unit)
+    }
+    fn location_ranges(&self, code_unit: &CodeUnit) -> Vec<Range> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::location_ranges(
+            &self.core, code_unit,
+        )
+    }
+    fn ranges_with_limit(
+        &self,
+        code_unit: &CodeUnit,
+        max_ranges: usize,
+        cancellation: &crate::CancellationToken,
+    ) -> (Vec<Range>, usize, bool) {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::ranges_with_limit(
+            &self.core,
+            code_unit,
+            max_ranges,
+            cancellation,
+        )
+    }
+    fn get_skeleton(&self, code_unit: &CodeUnit) -> Option<String> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::get_skeleton(
+            &self.core, code_unit,
+        )
+    }
+    fn get_skeleton_header(&self, code_unit: &CodeUnit) -> Option<String> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::get_skeleton_header(
+            &self.core, code_unit,
+        )
+    }
+    fn get_sources(&self, code_unit: &CodeUnit, include_comments: bool) -> BTreeSet<String> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::get_sources(
+            &self.core,
+            code_unit,
+            include_comments,
+        )
+    }
+    fn search_definitions(&self, pattern: &str, auto_quote: bool) -> BTreeSet<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::search_definitions(
+            &self.core, pattern, auto_quote,
+        )
+    }
+    fn search_definitions_by_suffix_pattern(
+        &self,
+        pattern: &str,
+        terminal_identifiers: &[String],
+        _language: Language,
+    ) -> BTreeSet<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::search_definitions_by_suffix_pattern(&self.core, pattern, terminal_identifiers, _language)
+    }
+    fn lookup_candidates_by_short_name(&self, symbol: &str) -> BTreeSet<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::lookup_candidates_by_short_name(
+            &self.core, symbol,
+        )
+    }
+    fn lookup_candidates_by_identifier(&self, identifier: &str) -> BTreeSet<CodeUnit> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::lookup_candidates_by_identifier(
+            &self.core, identifier,
+        )
+    }
+    fn has_complete_symbol_lookup_index(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::has_complete_symbol_lookup_index(
+            &self.core,
+        )
+    }
+    fn signatures(&self, code_unit: &CodeUnit) -> Vec<String> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::signatures(
+            &self.core, code_unit,
+        )
+    }
+    fn signature_metadata(&self, code_unit: &CodeUnit) -> Vec<SignatureMetadata> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::signature_metadata(
+            &self.core, code_unit,
+        )
+    }
+}
+
+impl<A: LanguageAdapter> crate::analyzer::IAnalyzer for TreeSitterAnalyzer<A> {
+    fn source_publication_incomplete_languages(&self) -> Vec<Language> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::source_publication_incomplete_languages(
+            &self.core,
+        )
+    }
+    fn supports_cross_file_children(&self, language: Language) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::supports_cross_file_children(
+            &self.core, language,
+        )
+    }
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &CancellationToken,
+        wait: &CancellationToken,
+    ) -> Result<crate::analyzer::ResolutionEnsureOutcome, StoreError> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::ensure_resolution_for_tool(
+            &self.core, build, wait,
+        )
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn indexed_source_read_identity(&self, file: &ProjectFile) -> Option<Oid> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::indexed_source_read_identity(
+            &self.core, file,
+        )
+    }
+    fn record_indexed_source_read(&self, file: &ProjectFile, expected: Oid) -> Option<Oid> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_indexed_source_read(
+            &self.core, file, expected,
+        )
+    }
+    fn retained_identity_metadata_path(
+        &self,
+        language: Language,
+        file: &ProjectFile,
+    ) -> Option<crate::analyzer::read_ledger::MetadataPathState> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::retained_identity_metadata_path(
+            &self.core, language, file,
+        )
+    }
+    fn workspace_package_identity_input_answer(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<IdentityWalkAnswer> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::workspace_package_identity_input_answer(&self.core, file)
+    }
+    fn selected_source_admission_refused(&self, path: &std::path::Path) -> Option<bool> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::selected_source_admission_refused(
+            &self.core, path,
+        )
+    }
+    fn selected_claim_derivations_complete(&self) -> Option<bool> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::selected_claim_derivations_complete(
+            &self.core,
+        )
+    }
+    fn selected_host_generation_complete(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::selected_host_generation_complete(
+            &self.core,
+        )
+    }
+    fn indexed_source_inventory_is_complete(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::indexed_source_inventory_is_complete(
+            &self.core,
+        )
+    }
+    fn has_selected_path_evidence_denials(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::has_selected_path_evidence_denials(
+            &self.core,
+        )
+    }
+    fn additional_render_aliases_may_exist(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::additional_render_aliases_may_exist(
+            &self.core,
+        )
+    }
+    fn selected_path_evidence_denials(&self) -> Vec<(Language, ProjectFile)> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::selected_path_evidence_denials(
+            &self.core,
+        )
+    }
+    fn selected_path_evidence_denied(
+        &self,
+        _language: Language,
+        rel_path: &std::path::Path,
+    ) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::selected_path_evidence_denied(
+            &self.core, _language, rel_path,
+        )
+    }
+    fn configuration_external_inputs_unchanged(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::configuration_external_inputs_unchanged(&self.core)
+    }
+    #[cfg(feature = "test-support")]
+    fn retention_census_for_test(
+        &self,
+        census: &mut brokk_bifrost_core::retention_census::RetentionCensus,
+    ) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::retention_census_for_test(
+            &self.core, census,
+        )
+    }
+    fn selected_file_real_declarations(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<Vec<(CodeUnit, Vec<crate::analyzer::Range>)>, QueryReadIncomplete> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::selected_file_real_declarations(
+            &self.core, file,
+        )
+    }
+    fn declaration_candidates_for_question(
+        &self,
+        file: &ProjectFile,
+        question: &LookupQuestion,
+    ) -> Option<Vec<CodeUnit>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::declaration_candidates_for_question(
+            &self.core, file, question,
+        )
+    }
+    fn prefetch_parse_variants(&self, files: &[ProjectFile]) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::prefetch_parse_variants(
+            &self.core, files,
+        )
+    }
+    fn project_parse_variant_reader(&self) -> Option<ProjectVariantReader> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::project_parse_variant_reader(
+            &self.core,
+        )
+    }
+    fn set_project_parse_variant_reader(&self, reader: ProjectVariantReader) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::set_project_parse_variant_reader(
+            &self.core, reader,
+        )
+    }
+    fn certify_selected_source_file(
+        &self,
+        expected: &crate::analyzer::store::resolution_operation::SelectedSourceFileCertificate<'_>,
+    ) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::certify_selected_source_file(
+            &self.core, expected,
+        )
+    }
+    fn mutation_fact_blob_key(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<crate::analyzer::store::BlobKey> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::mutation_fact_blob_key(
+            &self.core, file,
+        )
+    }
+    fn record_mutation_fact_read(
+        &self,
+        file: &ProjectFile,
+        key: &crate::analyzer::store::BlobKey,
+    ) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_mutation_fact_read(
+            &self.core, file, key,
+        )
+    }
+    fn selected_parse_variant(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<brokk_bifrost_core::gitblob::ParseVariant> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::selected_parse_variant(
+            &self.core, file,
+        )
+    }
+    fn loop_candidates_for(
+        &self,
+        workspace: &crate::analyzer::WorkspaceAnalyzer,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> Result<Arc<Accounted<crate::analyzer::LoopCandidates>>, crate::analyzer::QueryReadIncomplete>
+    {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::loop_candidates_for(
+            &self.core,
+            workspace,
+            procedure,
+            cancellation,
+        )
+    }
+    fn statement_assessments_for(
+        &self,
+        workspace: &crate::analyzer::WorkspaceAnalyzer,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> Arc<Accounted<crate::analyzer::semantic::statement_entries::AccountedStatementAssessments>>
+    {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::statement_assessments_for(
+            &self.core,
+            workspace,
+            procedure,
+            cancellation,
+        )
+    }
+    fn dependency_file_locations(
+        &self,
+    ) -> brokk_bifrost_store_api::error::Result<
+        Vec<(
+            String,
+            crate::analyzer::semantic_model::DependencyEvidenceLocation,
+        )>,
+    > {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::dependency_file_locations(
+            &self.core,
+        )
+    }
+    fn dependency_file_evidence(
+        &self,
+    ) -> brokk_bifrost_store_api::error::Result<
+        crate::analyzer::semantic_model::DependencyFileEvidence,
+    > {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::dependency_file_evidence(&self.core)
+    }
+    fn reference_names_in_files(
+        &self,
+        request: crate::analyzer::i_analyzer::ReferenceNamesInFilesRequest<'_>,
+    ) -> brokk_bifrost_store_api::error::Result<
+        crate::analyzer::i_analyzer::ReferenceNamesInFilesResult,
+    > {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::reference_names_in_files(
+            &self.core, request,
+        )
+    }
+    fn source_file_inventory(&self) -> crate::analyzer::QueryBatch<ProjectFile> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::source_file_inventory(&self.core)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn test_hooks(&self) -> &dyn crate::analyzer::AnalyzerTestHooks {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::test_hooks(&self.core)
+    }
+    fn claimed_files(&self) -> Vec<ProjectFile> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::claimed_files(&self.core)
+    }
+    fn workspace_declarations_with_primary_ranges(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Option<Vec<(CodeUnit, Option<Range>)>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::workspace_declarations_with_primary_ranges(&self.core, cancellation)
+    }
+    fn invalidate_cached_file_identities(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::invalidate_cached_file_identities(
+            &self.core,
+        )
+    }
+    fn invalidate_cached_file_identities_for(&self, changed_files: &BTreeSet<ProjectFile>) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::invalidate_cached_file_identities_for(&self.core, changed_files)
+    }
+    fn working_tree_identity(&self) -> Option<Arc<gitblob::WorkingTreeIdentity>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::working_tree_identity(&self.core)
+    }
+    fn begin_query(&self, context: &Arc<crate::analyzer::AnalyzerQueryContext>) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::begin_query(&self.core, context)
+    }
+    fn end_query(&self, context: &Arc<crate::analyzer::AnalyzerQueryContext>) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::end_query(&self.core, context)
+    }
+    fn supports_selected_read_recording(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::supports_selected_read_recording(
+            &self.core,
+        )
+    }
+    fn record_read(&self, key: crate::analyzer::read_ledger::ReadKey) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_read(&self.core, key)
+    }
+    fn record_read_obligation(&self, key: &crate::analyzer::ReadKey) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_read_obligation(
+            &self.core, key,
+        )
+    }
+    fn record_membership_obligation(&self, key: &crate::analyzer::ReadKey) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_membership_obligation(
+            &self.core, key,
+        )
+    }
+    fn record_membership_language_obligation(&self, language: Language) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_membership_language_obligation(&self.core, language)
+    }
+    fn record_read_receipt(&self, keys: &Arc<[crate::analyzer::ReadKey]>) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_read_receipt(
+            &self.core, keys,
+        )
+    }
+    fn record_read_capture(&self, reads: &crate::analyzer::ReadLedger) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_read_capture(
+            &self.core, reads,
+        )
+    }
+    fn relational_frontier_read_recorder(
+        &self,
+    ) -> crate::analyzer::relational_frontier::FrontierReadRecorder {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::relational_frontier_read_recorder(
+            &self.core,
+        )
+    }
+    #[track_caller]
+    fn record_unattributed_reads(&self, count: usize) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_unattributed_reads(
+            &self.core, count,
+        )
+    }
+    #[track_caller]
+    fn refuse_read_reuse(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::refuse_read_reuse(&self.core)
+    }
+    fn mark_execution_dependent_reads(&self, count: usize) {
+        // The core owns the ambient ledger; this wrapper only forwards the call
+        // the de-monomorphized engine already records through that carrier.
+        // dual-write: core
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::mark_execution_dependent_reads(
+            &self.core, count,
+        )
+    }
+    fn join_reuse_verdict(
+        &self,
+        verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+    ) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::join_reuse_verdict(
+            &self.core, verdict,
+        )
+    }
+    fn record_attributed_dependences(
+        &self,
+        record: crate::analyzer::i_analyzer::AttributeDependences,
+        count: usize,
+    ) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_attributed_dependences(
+            &self.core, record, count,
+        )
+    }
+    fn records_query_reads(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::records_query_reads(&self.core)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn selected_receiver_proofs_after_transfer_batch_for_test(
+        &self,
+        file: &ProjectFile,
+        questions: &[crate::analyzer::semantic::read_ledger::SelectedReceiverProofQuestion],
+        cancellation: &crate::CancellationToken,
+    ) -> brokk_bifrost_store_api::error::Result<
+        Vec<Option<crate::analyzer::semantic::read_ledger::SelectedReceiverProofAnswer>>,
+    > {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::selected_receiver_proofs_after_transfer_batch_for_test(&self.core, file, questions, cancellation)
+    }
+    fn selected_receiver_proof_read(
+        &self,
+        file: &ProjectFile,
+        question: &crate::analyzer::semantic::read_ledger::SelectedReceiverProofQuestion,
+        cancellation: &crate::CancellationToken,
+    ) -> brokk_bifrost_store_api::error::Result<
+        Option<crate::analyzer::semantic::read_ledger::SelectedReceiverProofAnswer>,
+    > {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::selected_receiver_proof_read(
+            &self.core,
+            file,
+            question,
+            cancellation,
+        )
+    }
+    fn selected_workspace_snapshots_for_reads(
+        &self,
+    ) -> Option<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::selected_workspace_snapshots_for_reads(&self.core)
+    }
+    fn request_workspace_snapshots_for_reads(
+        &self,
+    ) -> Option<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::request_workspace_snapshots_for_reads(&self.core)
+    }
+    fn analyzer_store_for_reads(&self) -> Option<&Arc<crate::analyzer::store::AnalyzerStore>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::analyzer_store_for_reads(&self.core)
+    }
+    fn read_ledger_attached(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::read_ledger_attached(&self.core)
+    }
+    fn request_memo_owner_id(&self) -> u64 {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::request_memo_owner_id(&self.core)
+    }
+    fn read_ledger_contexts(&self) -> Vec<Arc<crate::analyzer::AnalyzerQueryContext>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::read_ledger_contexts(&self.core)
+    }
+    fn current_thread_read_ledger(&self) -> Option<Arc<crate::analyzer::read_ledger::ReadLedger>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::current_thread_read_ledger(
+            &self.core,
+        )
+    }
+    fn active_query_cancellation(&self) -> Option<CancellationToken> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::active_query_cancellation(
+            &self.core,
+        )
+    }
+    fn prefetch_definitions(&self, fq_names: &[String]) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::prefetch_definitions(
+            &self.core, fq_names,
+        )
+    }
+    fn active_query_semantic_model_input(
+        &self,
+    ) -> Option<crate::analyzer::semantic_model::SemanticModelInput> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::active_query_semantic_model_input(
+            &self.core,
+        )
+    }
+    fn active_query_semantic_model_overlay_read(
+        &self,
+    ) -> Option<crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::active_query_semantic_model_overlay_read(&self.core)
+    }
+    fn active_query_semantic_model_overlay(
+        &self,
+    ) -> Option<Option<Arc<crate::analyzer::semantic_model::SemanticModelOverlay>>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::active_query_semantic_model_overlay(
+            &self.core,
+        )
+    }
+    fn active_query_host_activation_context(
+        &self,
+    ) -> Option<Option<Arc<crate::analyzer::semantic_model::HostActivationContext>>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::active_query_host_activation_context(
+            &self.core,
+        )
+    }
+    fn active_query_semantic_model_snapshot(
+        &self,
+    ) -> Option<Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::active_query_semantic_model_snapshot(
+            &self.core,
+        )
+    }
+    fn begin_streaming_file_read(&self, file: &ProjectFile) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::begin_streaming_file_read(
+            &self.core, file,
+        )
+    }
+    fn end_streaming_file_read(&self, file: &ProjectFile) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::end_streaming_file_read(
+            &self.core, file,
+        )
+    }
+    fn workspace_file_index_cell(&self) -> Option<crate::analyzer::WorkspaceFileIndexCell> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::workspace_file_index_cell(
+            &self.core,
+        )
+    }
+    fn workspace_file_inventory_cell(&self) -> Option<crate::analyzer::WorkspaceFileInventoryCell> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::workspace_file_inventory_cell(
+            &self.core,
+        )
+    }
+    fn owned_lookup_memo(
+        &self,
+    ) -> Option<Arc<crate::analyzer::read_verification::OwnedLookupMemo>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::owned_lookup_memo(&self.core)
+    }
+    fn definition_lookup_memo(&self) -> Option<Arc<crate::analyzer::DefinitionLookupMemo>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::definition_lookup_memo(&self.core)
+    }
+    fn current_query_read_completion(&self) -> Result<(), QueryReadIncomplete> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::current_query_read_completion(
+            &self.core,
+        )
+    }
+    fn record_query_incomplete(&self, reason: QueryReadIncomplete) {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::record_query_incomplete(
+            &self.core, reason,
+        )
+    }
+    fn declaration_syntax_kind(&self, code_unit: &CodeUnit) -> Option<&'static str> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::declaration_syntax_kind(
+            &self.core, code_unit,
+        )
+    }
+    fn update_with_listing(
+        &self,
+        changed_files: &BTreeSet<ProjectFile>,
+        listing: Option<&SharedWorkspaceFileListing>,
+    ) -> Self {
+        Self::from_core(
+            <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::update_with_listing(
+                &self.core,
+                changed_files,
+                listing,
+            ),
+        )
+    }
+    fn update_with_listing_report(
+        &self,
+        changed_files: &BTreeSet<ProjectFile>,
+        listing: Option<&SharedWorkspaceFileListing>,
+    ) -> (Self, crate::analyzer::read_verification::UpdateEffects) {
+        let (core, effects) =
+            <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::update_with_listing_report(
+                &self.core,
+                changed_files,
+                listing,
+            );
+        (Self::from_core(core), effects)
+    }
+    fn update_all(&self) -> Self {
+        Self::from_core(
+            <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::update_all(&self.core),
+        )
+    }
+    fn relational_definition_batch(
+        &self,
+        requests: &[RelationalDefinitionRequest],
+        cancellation: &CancellationToken,
+    ) -> RelationalBatchOutcome {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::relational_definition_batch(
+            &self.core,
+            requests,
+            cancellation,
+        )
+    }
+    fn parse_errors(&self, file: &ProjectFile) -> Option<Vec<crate::analyzer::ParseError>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::parse_errors(&self.core, file)
+    }
+    fn import_statements(&self, file: &ProjectFile) -> Vec<String> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::import_statements(&self.core, file)
+    }
+    fn structural_fact_providers(
+        &self,
+    ) -> Vec<&dyn crate::analyzer::structural::StructuralFactProvider> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::structural_fact_providers(
+            &self.core,
+        )
+    }
+    fn generation_membership(&self) -> &Arc<GenerationWorkspaceMembership> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::generation_membership(&self.core)
+    }
+    fn snapshot_caches(&self) -> Option<&crate::analyzer::AnalyzerSnapshotCaches> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::snapshot_caches(&self.core)
+    }
+    fn workspace_scope_read_key(&self, languages: &[Language]) -> crate::analyzer::ReadKey {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::workspace_scope_read_key(
+            &self.core, languages,
+        )
+    }
+    fn workspace_content_identities(
+        &self,
+    ) -> Option<crate::analyzer::content_identity::WorkspaceContentIdentities> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::workspace_content_identities(
+            &self.core,
+        )
+    }
+    fn workspace_fact_indexes(
+        &self,
+    ) -> Vec<&dyn crate::analyzer::read_verification::WorkspaceFactIndex> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::workspace_fact_indexes(&self.core)
+    }
+    fn is_access_expression(
+        &self,
+        _file: &ProjectFile,
+        _start_byte: usize,
+        _end_byte: usize,
+    ) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::is_access_expression(
+            &self.core,
+            _file,
+            _start_byte,
+            _end_byte,
+        )
+    }
+    fn find_nearest_declaration(
+        &self,
+        _file: &ProjectFile,
+        _start_byte: usize,
+        _end_byte: usize,
+        _ident: &str,
+    ) -> Option<DeclarationInfo> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::find_nearest_declaration(
+            &self.core,
+            _file,
+            _start_byte,
+            _end_byte,
+            _ident,
+        )
+    }
+    fn compute_cognitive_complexities(&self, file: &ProjectFile) -> Vec<(CodeUnit, u32)> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::compute_cognitive_complexities(
+            &self.core, file,
+        )
+    }
+    fn search_symbol_candidates(
+        &self,
+        patterns: &SearchSymbolPatternBatch,
+        cancellation: Option<&CancellationToken>,
+    ) -> SearchSymbolCandidates {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::search_symbol_candidates(
+            &self.core,
+            patterns,
+            cancellation,
+        )
+    }
+    fn metrics(&self) -> CodeBaseMetrics {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::metrics(&self.core)
+    }
+    fn contains_tests(&self, file: &ProjectFile) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::contains_tests(&self.core, file)
+    }
+    fn in_test_region(
+        &self,
+        code_unit: &CodeUnit,
+    ) -> Result<bool, crate::analyzer::QueryReadIncomplete> {
+        <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::in_test_region(
+            &self.core, code_unit,
+        )
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<A: LanguageAdapter> crate::analyzer::AnalyzerTestHooks for TreeSitterAnalyzer<A> {
+    fn arm_selector_continuation_semantic_cache_invalidation_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::arm_selector_continuation_semantic_cache_invalidation_for_test(&self.core)
+    }
+    fn invalidate_selector_continuation_semantic_cache_if_armed_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::invalidate_selector_continuation_semantic_cache_if_armed_for_test(&self.core)
+    }
+    fn selector_continuation_semantic_cache_revival_census_for_test(
+        &self,
+    ) -> crate::analyzer::semantic::SemanticCacheRevivalCensus {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::selector_continuation_semantic_cache_revival_census_for_test(&self.core)
+    }
+    fn arm_evaluation_root_continuation_semantic_cache_invalidation_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::arm_evaluation_root_continuation_semantic_cache_invalidation_for_test(&self.core)
+    }
+    fn invalidate_evaluation_root_continuation_semantic_cache_if_armed_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::invalidate_evaluation_root_continuation_semantic_cache_if_armed_for_test(&self.core)
+    }
+    fn evaluation_root_continuation_semantic_cache_revival_census_for_test(
+        &self,
+    ) -> crate::analyzer::semantic::SemanticCacheRevivalCensus {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::evaluation_root_continuation_semantic_cache_revival_census_for_test(&self.core)
+    }
+    fn semantic_materialization_census_for_test(
+        &self,
+    ) -> Vec<(
+        crate::analyzer::semantic::WorkspaceRelativePath,
+        crate::analyzer::semantic::SemanticMaterializationCensus,
+    )> {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::semantic_materialization_census_for_test(&self.core)
+    }
+    fn reset_definition_candidates_query_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_definition_candidates_query_count_for_test(&self.core)
+    }
+    fn reset_definition_prefetch_batch_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_definition_prefetch_batch_count_for_test(&self.core)
+    }
+    fn definition_prefetch_batch_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::definition_prefetch_batch_count_for_test(&self.core)
+    }
+    fn reset_relational_definition_batch_call_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_relational_definition_batch_call_count_for_test(&self.core)
+    }
+    fn relational_definition_batch_call_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::relational_definition_batch_call_count_for_test(&self.core)
+    }
+    fn relational_definition_batch_callback_for_test(
+        &self,
+        callback: Arc<RelationalBatchTestCallback>,
+    ) -> RelationalDefinitionBatchTestGuard {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::relational_definition_batch_callback_for_test(&self.core, callback)
+    }
+    fn record_resolve_definition_batch_with_source_call_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::record_resolve_definition_batch_with_source_call_for_test(&self.core)
+    }
+    fn reset_resolve_definition_batch_with_source_call_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_resolve_definition_batch_with_source_call_count_for_test(&self.core)
+    }
+    fn resolve_definition_batch_with_source_call_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::resolve_definition_batch_with_source_call_count_for_test(&self.core)
+    }
+    fn reset_definition_candidate_row_read_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_definition_candidate_row_read_count_for_test(&self.core)
+    }
+    fn definition_candidate_row_read_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::definition_candidate_row_read_count_for_test(&self.core)
+    }
+    fn reset_search_candidate_hydration_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_search_candidate_hydration_count_for_test(&self.core)
+    }
+    fn search_candidate_hydration_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::search_candidate_hydration_count_for_test(&self.core)
+    }
+    fn definition_candidates_query_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::definition_candidates_query_count_for_test(&self.core)
+    }
+    fn csharp_unseen_branch_query_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::csharp_unseen_branch_query_count_for_test(&self.core)
+    }
+    fn reset_full_declaration_scan_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_full_declaration_scan_count_for_test(&self.core)
+    }
+    fn full_declaration_scan_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::full_declaration_scan_count_for_test(&self.core)
+    }
+    fn reset_package_declaration_scan_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_package_declaration_scan_count_for_test(&self.core)
+    }
+    fn package_declaration_scan_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::package_declaration_scan_count_for_test(&self.core)
+    }
+    fn reset_candidate_hydration_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_candidate_hydration_count_for_test(&self.core)
+    }
+    fn full_candidate_hydration_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::full_candidate_hydration_count_for_test(&self.core)
+    }
+    fn bulk_candidate_hydration_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::bulk_candidate_hydration_count_for_test(&self.core)
+    }
+    fn reset_usage_evidence_cache_stats_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_usage_evidence_cache_stats_for_test(&self.core)
+    }
+    fn usage_evidence_cache_stats_for_test(&self) -> crate::analyzer::UsageEvidenceCacheStats {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::usage_evidence_cache_stats_for_test(&self.core)
+    }
+    fn reset_workspace_path_scan_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_workspace_path_scan_count_for_test(&self.core)
+    }
+    fn workspace_path_scan_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::workspace_path_scan_count_for_test(&self.core)
+    }
+    fn reset_analyzed_listing_cold_derivation_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_analyzed_listing_cold_derivation_count_for_test(&self.core)
+    }
+    fn analyzed_listing_cold_derivation_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::analyzed_listing_cold_derivation_count_for_test(&self.core)
+    }
+    fn mark_workspace_inventory_unaccounted_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::mark_workspace_inventory_unaccounted_for_test(&self.core)
+    }
+    fn override_claim_receipt_for_test(&self, language: Language, receipt: Option<bool>) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::override_claim_receipt_for_test(&self.core, language, receipt)
+    }
+    fn reset_blob_hash_count_for_test(&self) {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::reset_blob_hash_count_for_test(&self.core)
+    }
+    fn blob_hash_count_for_test(&self) -> usize {
+        <TreeSitterAnalyzerCore as crate::analyzer::AnalyzerTestHooks>::blob_hash_count_for_test(
+            &self.core,
+        )
+    }
+}
+
+impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
+    for TreeSitterAnalyzer<A>
+{
+    fn rust_named_declaration_placement_digest(&self, name: &str) -> Option<StableDigest> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::rust_named_declaration_placement_digest(&self.core, name)
+    }
+    fn rust_member_ancestor_placement_digest(
+        &self,
+        owner: &str,
+        identifier: Option<&str>,
+    ) -> Option<StableDigest> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::rust_member_ancestor_placement_digest(&self.core, owner, identifier)
+    }
+    fn rust_declaration_placement_digest(&self, file: &ProjectFile) -> Option<StableDigest> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::rust_declaration_placement_digest(&self.core, file)
+    }
+    fn analyzed_listing(&self) -> Option<crate::analyzer::read_verification::AnalyzedListing> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::analyzed_listing(&self.core)
+    }
+    fn request_listing(&self) -> Option<crate::analyzer::read_verification::AnalyzedListing> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::request_listing(&self.core)
+    }
+    fn listing_basis_current(
+        &self,
+        retention: &crate::analyzer::read_verification::ListingRetention,
+    ) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::listing_basis_current(&self.core, retention)
+    }
+    fn seed_analyzed_listing(
+        &self,
+        files: &[ProjectFile],
+        retention: &Arc<crate::analyzer::read_verification::ListingRetention>,
+        receipt: &Arc<crate::analyzer::common::QueryCacheBuildReceipt>,
+    ) {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::seed_analyzed_listing(&self.core, files, retention, receipt)
+    }
+    fn fact_index_language(&self) -> Language {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::fact_index_language(&self.core)
+    }
+    fn holds_workspace_listing_proof(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::holds_workspace_listing_proof(&self.core)
+    }
+    fn hiding_omission_hidden(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::hiding_omission_hidden(&self.core)
+    }
+    fn declaration_facts_digest(&self, declaration: &CodeUnit) -> StableDigest {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::declaration_facts_digest(&self.core, declaration)
+    }
+    fn signature_metadata_digest(&self, declaration: &CodeUnit) -> StableDigest {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::signature_metadata_digest(&self.core, declaration)
+    }
+    fn definition_answer_digest(&self, name: &str) -> StableDigest {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::definition_answer_digest(&self.core, name)
+    }
+    fn normalized_tail_candidates(&self, key: &str) -> Option<Vec<CodeUnit>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::normalized_tail_candidates(&self.core, key)
+    }
+    fn identifier_candidate_answer_digest(&self, name: &str) -> StableDigest {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::identifier_candidate_answer_digest(&self.core, name)
+    }
+    fn short_name_candidate_answer_digest(&self, name: &str) -> StableDigest {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::short_name_candidate_answer_digest(&self.core, name)
+    }
+    fn path_synthetic_module_answer_digest(&self, file: &ProjectFile) -> Option<StableDigest> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::path_synthetic_module_answer_digest(&self.core, file)
+    }
+    fn path_synthetic_modules_answer_digest(&self) -> Option<StableDigest> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::path_synthetic_modules_answer_digest(&self.core)
+    }
+    fn identity_inputs_digest(&self) -> Option<StableDigest> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::identity_inputs_digest(&self.core)
+    }
+    fn projection_snapshots(&self) -> Option<Arc<WorkspaceSnapshots>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::projection_snapshots(&self.core)
+    }
+    fn analyzed_blob_candidates_in(
+        &self,
+        paths: &[ProjectFile],
+        read: &dyn UpdateProjectionReadApi,
+    ) -> Option<Vec<crate::analyzer::read_verification::AnalyzedBlobCandidate>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::analyzed_blob_candidates_in(&self.core, paths, read)
+    }
+    fn blob_index_keys_in(
+        &self,
+        file: &ProjectFile,
+        blob: Oid,
+        read: &dyn UpdateProjectionReadApi,
+    ) -> Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::blob_index_keys_in(&self.core, file, blob, read)
+    }
+    fn projection_generations(
+        &self,
+    ) -> Option<&HashMap<String, brokk_bifrost_store_api::snapshot::GenerationId>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::projection_generations(&self.core)
+    }
+    fn supports_analyzed_blob_projection(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::supports_analyzed_blob_projection(&self.core)
+    }
+    fn analyzed_blob_candidates(
+        &self,
+        paths: &[ProjectFile],
+    ) -> Option<Vec<crate::analyzer::read_verification::AnalyzedBlobCandidate>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::analyzed_blob_candidates(&self.core, paths)
+    }
+    fn admitted_blob_oid(&self, file: &ProjectFile) -> Option<Oid> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::admitted_blob_oid(&self.core, file)
+    }
+    fn analyzed_blobs(&self) -> Option<Vec<(ProjectFile, Oid)>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::analyzed_blobs(&self.core)
+    }
+    fn blobs_of_listing(
+        &self,
+        listing: &dyn Fn() -> Vec<ProjectFile>,
+    ) -> Option<Vec<(ProjectFile, Oid)>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::blobs_of_listing(&self.core, listing)
+    }
+    fn has_workspace_package_identity_inputs(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::has_workspace_package_identity_inputs(&self.core)
+    }
+    fn is_package_identity_input(&self, path: &std::path::Path) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::is_package_identity_input(&self.core, path)
+    }
+    fn package_identity_input_blobs(&self) -> Option<Vec<(ProjectFile, Oid)>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::package_identity_input_blobs(&self.core)
+    }
+    fn is_selected_configuration_input(&self, path: &std::path::Path) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::is_selected_configuration_input(&self.core, path)
+    }
+    fn selected_configuration_input_blobs(&self) -> Option<Vec<(ProjectFile, Oid)>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::selected_configuration_input_blobs(&self.core)
+    }
+    fn recorded_revision_inputs(
+        &self,
+    ) -> Option<crate::analyzer::read_verification::RecordedRevisionInputs> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::recorded_revision_inputs(&self.core)
+    }
+    fn verify_closing_revision_inputs(
+        &self,
+        relisted: &BTreeSet<ProjectFile>,
+    ) -> Result<(), String> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::verify_closing_revision_inputs(&self.core, relisted)
+    }
+    fn retained_configuration_input_paths(&self) -> Option<Vec<ProjectFile>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::retained_configuration_input_paths(&self.core)
+    }
+    fn refused_source_blobs(&self) -> Result<Vec<(ProjectFile, Oid)>, StoreError> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::refused_source_blobs(&self.core)
+    }
+    fn demanded_claimable_paths(&self) -> Arc<crate::hash::HashSet<Box<str>>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::demanded_claimable_paths(&self.core)
+    }
+    fn claim_derivation_complete(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::claim_derivation_complete(&self.core)
+    }
+    fn claim_ignore_rules_digest(&self) -> Option<[u8; 32]> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::claim_ignore_rules_digest(&self.core)
+    }
+    fn claim_demand_file_names(&self) -> Option<crate::hash::HashSet<&str>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::claim_demand_file_names(&self.core)
+    }
+    fn claim_demanded(&self, rel_path: &str) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::claim_demanded(&self.core, rel_path)
+    }
+    fn stored_fact_blobs(
+        &self,
+        files: &[(ProjectFile, Oid)],
+    ) -> Result<crate::hash::HashSet<Oid>, StoreError> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::stored_fact_blobs(&self.core, files)
+    }
+    fn blob_index_keys(
+        &self,
+        file: &ProjectFile,
+        blob: Oid,
+    ) -> Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::blob_index_keys(&self.core, file, blob)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn blob_index_keys_failure(&self, file: &ProjectFile, blob: Oid) -> Option<String> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::blob_index_keys_failure(&self.core, file, blob)
+    }
+    fn stored_blob_index_keys(
+        &self,
+        file: &ProjectFile,
+        blob: Oid,
+        source: &str,
+    ) -> Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::stored_blob_index_keys(&self.core, file, blob, source)
+    }
+    fn definition_inventory_owner(&self) -> Option<usize> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::definition_inventory_owner(&self.core)
+    }
+    fn definition_inventory_snapshots(
+        &self,
+    ) -> Option<brokk_bifrost_store_api::snapshot::ListedSnapshots> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::definition_inventory_snapshots(&self.core)
+    }
+    fn definition_inventory_entries(
+        &self,
+        family: crate::analyzer::read_ledger::IndexFamily,
+        key: &[u8],
+    ) -> Option<Vec<(String, String, crate::analyzer::semantic::ids::StableDigest)>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::definition_inventory_entries(&self.core, family, key)
+    }
+    fn callable_metrics_for_file(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<
+        Vec<(
+            CodeUnit,
+            brokk_bifrost_core::analyzer::cognitive_complexity::CallableMetrics,
+        )>,
+    > {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::callable_metrics_for_file(&self.core, file)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<A: LanguageAdapter> crate::analyzer::semantic::ProgramSemanticsProvider
+    for TreeSitterAnalyzer<A>
+{
+    fn current_artifact_source(
+        &self,
+        file: &ProjectFile,
+        max_source_bytes: usize,
+    ) -> Result<
+        crate::analyzer::semantic::SemanticArtifactSourceOutcome<
+            crate::analyzer::semantic::SemanticArtifactSourceSnapshot,
+        >,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        <TreeSitterAnalyzerCore as crate::analyzer::semantic::ProgramSemanticsProvider>::current_artifact_source(&self.core, file, max_source_bytes)
+    }
+    fn materialize(
+        &self,
+        file: &ProjectFile,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<
+        crate::analyzer::semantic::SemanticOutcome<
+            std::sync::Arc<crate::analyzer::semantic::SemanticArtifact>,
+        >,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        <TreeSitterAnalyzerCore as crate::analyzer::semantic::ProgramSemanticsProvider>::materialize(
+            &self.core, file, request,
+        )
+    }
+}
+
+impl<A: LanguageAdapter> crate::analyzer::resolution_backfill::ResolutionBackfillProvider
+    for TreeSitterAnalyzer<A>
+{
+    fn indexed_files(&self) -> Vec<ProjectFile> {
+        <TreeSitterAnalyzerCore as crate::analyzer::resolution_backfill::ResolutionBackfillProvider>::indexed_files(&self.core)
+    }
+    fn selected_blob_key(&self, file: &ProjectFile) -> crate::analyzer::semantic::SelectedBlobKey {
+        <TreeSitterAnalyzerCore as crate::analyzer::resolution_backfill::ResolutionBackfillProvider>::selected_blob_key(&self.core, file)
+    }
+    fn selected_snapshots(&self) -> Arc<crate::analyzer::store::WorkspaceSnapshots> {
+        <TreeSitterAnalyzerCore as crate::analyzer::resolution_backfill::ResolutionBackfillProvider>::selected_snapshots(&self.core)
+    }
+    fn store(&self) -> &Arc<crate::analyzer::store::AnalyzerStore> {
+        <TreeSitterAnalyzerCore as crate::analyzer::resolution_backfill::ResolutionBackfillProvider>::store(&self.core)
+    }
+    fn can_write(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::resolution_backfill::ResolutionBackfillProvider>::can_write(&self.core)
+    }
+    fn resolution_epoch(&self) -> &'static str {
+        <TreeSitterAnalyzerCore as crate::analyzer::resolution_backfill::ResolutionBackfillProvider>::resolution_epoch(&self.core)
+    }
+    fn warm_view_identity(
+        &self,
+    ) -> Option<(
+        std::sync::Weak<dyn std::any::Any + Send + Sync>,
+        crate::analyzer::semantic::StableDigest,
+    )> {
+        <TreeSitterAnalyzerCore as crate::analyzer::resolution_backfill::ResolutionBackfillProvider>::warm_view_identity(&self.core)
+    }
+    fn possible_projections(&self, file: &ProjectFile) -> &'static [&'static str] {
+        <TreeSitterAnalyzerCore as crate::analyzer::resolution_backfill::ResolutionBackfillProvider>::possible_projections(&self.core, file)
+    }
+    fn prepare_resolution(
+        &self,
+        file: &ProjectFile,
+        key: &brokk_bifrost_core::gitblob::BlobKey,
+        max_source_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<brokk_bifrost_resolution_api::store_api::PreparedResolutionRows>, StoreError>
+    {
+        <TreeSitterAnalyzerCore as crate::analyzer::resolution_backfill::ResolutionBackfillProvider>::prepare_resolution(&self.core, file, key, max_source_bytes, cancellation)
     }
 }

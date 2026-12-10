@@ -262,59 +262,6 @@ fn strip_location_suffix(input: &str) -> String {
     head.to_string()
 }
 
-pub fn extract_java_call_receiver(reference: &str) -> Option<String> {
-    let trimmed = reference.trim();
-    if trimmed.is_empty() || !trimmed.is_ascii() {
-        return None;
-    }
-
-    let before_args = trimmed
-        .split_once('(')
-        .map(|(head, _)| head)
-        .unwrap_or(trimmed)
-        .trim();
-    let (receiver, method_name) = before_args.rsplit_once('.')?;
-    if receiver.is_empty() || method_name.is_empty() || receiver.contains('$') {
-        return None;
-    }
-
-    if !looks_like_java_method_name(method_name) {
-        return None;
-    }
-
-    let segments: Vec<_> = receiver.split('.').collect();
-    let last = *segments.last()?;
-    if !looks_like_pascal_identifier(last) {
-        return None;
-    }
-
-    for segment in &segments {
-        if segment.is_empty()
-            || !segment
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        {
-            return None;
-        }
-
-        let first = segment.as_bytes()[0] as char;
-        if !first.is_ascii_lowercase() && !first.is_ascii_uppercase() {
-            return None;
-        }
-    }
-
-    Some(receiver.to_string())
-}
-
-fn looks_like_java_method_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-
-    first.is_ascii_lowercase() && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
-
 pub(super) fn looks_like_pascal_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -2364,6 +2311,9 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
         let mut metadata = SignatureMetadata::new(facts.signature, Vec::new())
             .with_class_like_interface(facts.is_interface)
             .with_class_like_static(facts.is_static)
+            .with_class_like_sealed(
+                java_modifier_keywords(node).any(|modifier| modifier == "sealed"),
+            )
             .with_recorded_type_parameters(
                 java_declared_type_parameters(node)
                     .into_iter()
@@ -2442,7 +2392,10 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
             unit.clone(),
             SignatureMetadata::new(facts.signature, Vec::new())
                 .with_class_like_interface(facts.is_interface)
-                .with_class_like_static(facts.is_static),
+                .with_class_like_static(facts.is_static)
+                .with_class_like_sealed(
+                    java_modifier_keywords(node).any(|modifier| modifier == "sealed"),
+                ),
         );
         self.declaration_contexts.push(JavaDeclarationContext {
             unit,
@@ -2680,8 +2633,9 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
                 .structural
                 .role_sink(self.resolution.source_collector_mut());
             JAVA_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
+            let parts = sink.into_parts();
             self.structural
-                .accept_roles(fact_id, sink.into_parts())
+                .accept_roles(fact_id, parts)
                 .expect("complete Java preparation has no structural admission limit");
             structural_parent = Some(fact_id);
         }
@@ -3217,6 +3171,16 @@ mod source_shape_tests {
             .flat_map(|rows| rows.iter())
             .find(|metadata| metadata.label().starts_with(prefix))
             .unwrap_or_else(|| panic!("missing Java metadata beginning with {prefix:?}"))
+    }
+
+    #[test]
+    fn java_class_metadata_records_sealed_modifier() {
+        let parsed = parse(
+            "sealed interface Locked permits Open {} non-sealed interface Open extends Locked {} interface Plain {}",
+        );
+        assert!(metadata(&parsed, "sealed interface Locked").class_like_is_sealed());
+        assert!(!metadata(&parsed, "non-sealed interface Open").class_like_is_sealed());
+        assert!(!metadata(&parsed, "interface Plain").class_like_is_sealed());
     }
 
     #[test]

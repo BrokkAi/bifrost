@@ -160,21 +160,6 @@ pub fn commit_paths(
 
 #[allow(dead_code)]
 #[doc(hidden)]
-pub fn commit_paths_without_parent(
-    repo: &Repository,
-    paths: &[&str],
-    message: &str,
-    signature: &Signature<'_>,
-) -> Oid {
-    let mut index = repo.index().expect("repository index");
-    for path in paths {
-        index.add_path(Path::new(path)).expect("stage fixture path");
-    }
-    commit_index_without_parent(repo, index, message, signature)
-}
-
-#[allow(dead_code)]
-#[doc(hidden)]
 pub fn commit_paths_with_removals(
     repo: &Repository,
     add: &[&str],

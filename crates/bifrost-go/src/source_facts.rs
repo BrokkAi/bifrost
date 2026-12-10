@@ -5,6 +5,7 @@ use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::source_facts::{SourceDeclarationId, SourceFactRows};
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
 use brokk_bifrost_core::hash::HashMap;
+use brokk_bifrost_core::retention_budget::Accounted;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -31,5 +32,5 @@ pub trait GoSourceFactProvider: Send + Sync {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Option<Arc<GoFileSourceFacts>>;
+    ) -> Option<Arc<Accounted<GoFileSourceFacts>>>;
 }

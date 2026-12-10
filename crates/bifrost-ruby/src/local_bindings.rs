@@ -16,7 +16,6 @@
 //! binding rule.
 
 use brokk_bifrost_core::analyzer::common::try_node_source_text;
-use brokk_bifrost_core::analyzer::tree_walk::named_children_vec as named_children;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -35,10 +34,59 @@ pub trait LocalBindingBudget {
     fn before_insert(&mut self) -> Result<(), Self::Error>;
     /// Charge the owned bytes of a newly recorded name.
     fn charge_name(&mut self, name: &str) -> Result<(), Self::Error>;
+
+    /// Optional execution-memory owner for structural preparation.
+    fn memory_admission(
+        &mut self,
+    ) -> Option<&mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission>
+    {
+        None
+    }
+
+    /// Convert a refusal from an owner returned by `memory_admission`.
+    fn memory_error(
+        error: brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    ) -> Self::Error {
+        panic!("unbounded local binding budget cannot refuse memory: {error:?}")
+    }
 }
 
-/// The unbudgeted cost model for per-file structural precomputation, which is
-/// bounded by the extraction driver's own source-byte and fact-count limits.
+pub(crate) fn push_admitted<T, B: LocalBindingBudget>(
+    values: &mut Vec<T>,
+    value: T,
+    budget: &mut B,
+) -> Result<(), B::Error> {
+    if let Some(admission) = budget.memory_admission() {
+        brokk_bifrost_core::analyzer::structural::admission::try_push(values, value, admission)
+            .map_err(B::memory_error)
+    } else {
+        values.push(value);
+        Ok(())
+    }
+}
+
+pub(crate) fn drop_admitted_vec<T, B: LocalBindingBudget>(values: Vec<T>, budget: &mut B) {
+    let bytes =
+        brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<T>(values.capacity())
+            .expect("admitted vector capacity");
+    drop(values);
+    if let Some(admission) = budget.memory_admission() {
+        admission.release(bytes);
+    }
+}
+
+fn admit_name<B: LocalBindingBudget>(name: &str, budget: &mut B) -> Result<(), B::Error> {
+    if let Some(admission) = budget.memory_admission() {
+        brokk_bifrost_core::analyzer::structural::admission::reserve_array::<u8>(
+            name.len(),
+            admission,
+        )
+        .map_err(B::memory_error)?;
+    }
+    Ok(())
+}
+
+/// The unbudgeted cost model for callers without an execution-memory owner.
 #[derive(Debug, Default)]
 pub struct UnboundedLocalBindingBudget;
 
@@ -109,10 +157,6 @@ pub struct LocalBindingCollection {
     pub has_parameter_defaults: bool,
 }
 
-fn children_by_field_name<'tree>(node: Node<'tree>, field: &str) -> Vec<Node<'tree>> {
-    node.child_by_field_name(field).into_iter().collect()
-}
-
 struct LocalBindingCollector<'source, 'request, B: LocalBindingBudget> {
     source: &'source str,
     timeline: LocalBindingTimeline,
@@ -141,8 +185,18 @@ impl<'source, 'request, B: LocalBindingBudget> LocalBindingCollector<'source, 'r
         }
         if self.timeline.activations.remove(name).is_none() {
             self.budget.charge_name(name)?;
+            admit_name(name, self.budget)?;
         }
-        self.timeline.entry_bindings.insert(name.into());
+        if let Some(admission) = self.budget.memory_admission() {
+            brokk_bifrost_core::analyzer::structural::admission::try_insert_set(
+                &mut self.timeline.entry_bindings,
+                name.into(),
+                admission,
+            )
+            .map_err(B::memory_error)?;
+        } else {
+            self.timeline.entry_bindings.insert(name.into());
+        }
         Ok(())
     }
 
@@ -156,7 +210,18 @@ impl<'source, 'request, B: LocalBindingBudget> LocalBindingCollector<'source, 'r
             return Ok(());
         }
         self.budget.charge_name(name)?;
-        self.timeline.activations.insert(name.into(), source_byte);
+        admit_name(name, self.budget)?;
+        if let Some(admission) = self.budget.memory_admission() {
+            brokk_bifrost_core::analyzer::structural::admission::try_insert(
+                &mut self.timeline.activations,
+                name.into(),
+                source_byte,
+                admission,
+            )
+            .map_err(B::memory_error)?;
+        } else {
+            self.timeline.activations.insert(name.into(), source_byte);
+        }
         Ok(())
     }
 
@@ -179,8 +244,10 @@ impl<'source, 'request, B: LocalBindingBudget> LocalBindingCollector<'source, 'r
     }
 
     fn collect_parameters(&mut self, node: Node<'_>) -> Result<(), B::Error> {
-        let mut stack = vec![node];
-        while let Some(current) = stack.pop() {
+        use brokk_bifrost_core::analyzer::tree_walk::{
+            WalkControl, try_walk_named_children_preorder_control,
+        };
+        try_walk_named_children_preorder_control(node, |current| {
             self.visit()?;
             match current.kind() {
                 "identifier" => self.insert_entry_identifier(current)?,
@@ -199,19 +266,18 @@ impl<'source, 'request, B: LocalBindingBudget> LocalBindingCollector<'source, 'r
                 "method_parameters"
                 | "lambda_parameters"
                 | "block_parameters"
-                | "destructured_parameter" => {
-                    stack.extend(named_children(current).into_iter().rev());
-                }
-                "forward_parameter" | "hash_splat_nil" => {}
+                | "destructured_parameter" => return Ok(WalkControl::Continue),
                 _ => {}
             }
-        }
-        Ok(())
+            Ok(WalkControl::SkipChildren)
+        })
     }
 
     fn collect_assignment(&mut self, node: Node<'_>) -> Result<(), B::Error> {
-        let mut stack = vec![node];
-        while let Some(current) = stack.pop() {
+        use brokk_bifrost_core::analyzer::tree_walk::{
+            WalkControl, try_walk_named_children_preorder_control,
+        };
+        try_walk_named_children_preorder_control(node, |current| {
             self.visit()?;
             match current.kind() {
                 "identifier" => self.insert_activation_identifier(current)?,
@@ -219,17 +285,16 @@ impl<'source, 'request, B: LocalBindingBudget> LocalBindingCollector<'source, 'r
                 | "right_assignment_list"
                 | "destructured_left_assignment"
                 | "rest_assignment"
-                | "exception_variable" => {
-                    stack.extend(named_children(current).into_iter().rev());
-                }
+                | "exception_variable" => return Ok(WalkControl::Continue),
                 _ => {}
             }
-        }
-        Ok(())
+            Ok(WalkControl::SkipChildren)
+        })
     }
 
     fn collect_pattern(&mut self, node: Node<'_>) -> Result<(), B::Error> {
-        let mut stack = vec![node];
+        let mut stack = Vec::new();
+        push_admitted(&mut stack, node, self.budget)?;
         while let Some(current) = stack.pop() {
             self.visit()?;
             match current.kind() {
@@ -238,11 +303,13 @@ impl<'source, 'request, B: LocalBindingBudget> LocalBindingCollector<'source, 'r
                     if let Some(name) = current.child_by_field_name("name") {
                         self.insert_activation_identifier(name)?;
                     }
-                    stack.extend(children_by_field_name(current, "value"));
+                    if let Some(value) = current.child_by_field_name("value") {
+                        push_admitted(&mut stack, value, self.budget)?;
+                    }
                 }
                 "keyword_pattern" => {
                     if let Some(value) = current.child_by_field_name("value") {
-                        stack.push(value);
+                        push_admitted(&mut stack, value, self.budget)?;
                     } else if let Some(key) = current.child_by_field_name("key")
                         && let Some(name) = try_node_source_text(key, self.source)
                     {
@@ -260,18 +327,23 @@ impl<'source, 'request, B: LocalBindingBudget> LocalBindingCollector<'source, 'r
                 "variable_reference_pattern" | "expression_reference_pattern" => {}
                 "array_pattern" | "find_pattern" | "hash_pattern" => {
                     let class_id = current.child_by_field_name("class").map(|class| class.id());
-                    let children = named_children(current)
-                        .into_iter()
-                        .filter(|child| Some(child.id()) != class_id)
-                        .collect::<Vec<_>>();
-                    stack.extend(children.into_iter().rev());
+                    for index in (0..current.named_child_count()).rev() {
+                        let child = current.named_child(index).expect("named child exists");
+                        if Some(child.id()) != class_id {
+                            push_admitted(&mut stack, child, self.budget)?;
+                        }
+                    }
                 }
                 "alternative_pattern" | "parenthesized_pattern" => {
-                    stack.extend(named_children(current).into_iter().rev());
+                    for index in (0..current.named_child_count()).rev() {
+                        let child = current.named_child(index).expect("named child exists");
+                        push_admitted(&mut stack, child, self.budget)?;
+                    }
                 }
                 _ => {}
             }
         }
+        drop_admitted_vec(stack, self.budget);
         Ok(())
     }
 
@@ -359,24 +431,32 @@ pub fn collect_local_bindings<B: LocalBindingBudget>(
         }
     }
     if let Some((inherited, source_byte)) = inherited {
-        for name in inherited.active_names_at(source_byte) {
+        let mut names = Vec::new();
+        for name in inherited.entry_bindings.iter().map(Box::as_ref).chain(
+            inherited
+                .activations
+                .iter()
+                .filter(|(_, activation)| **activation <= source_byte)
+                .map(|(name, _)| name.as_ref()),
+        ) {
+            push_admitted(&mut names, name, collector.budget)?;
+        }
+        names.sort_unstable();
+        for &name in &names {
             collector.insert_entry_name(name)?;
         }
+        drop_admitted_vec(names, collector.budget);
     }
 
-    let mut stack = vec![body];
-    if let Some(parameters) = parameters.filter(|parameters| {
-        parameters.start_byte() < body.start_byte() || parameters.end_byte() > body.end_byte()
-    }) {
-        stack.push(parameters);
-    }
-    while let Some(node) = stack.pop() {
-        collector.visit()?;
-        collector.collect_write(node)?;
-        for child in named_children(node).into_iter().rev() {
-            if child.id() != body.id()
+    let mut walk = |root| {
+        use brokk_bifrost_core::analyzer::tree_walk::{
+            WalkControl, try_walk_named_children_preorder_control,
+        };
+        try_walk_named_children_preorder_control(root, |node| {
+            if node != root
+                && node.id() != body.id()
                 && matches!(
-                    child.kind(),
+                    node.kind(),
                     "method"
                         | "singleton_method"
                         | "lambda"
@@ -387,11 +467,19 @@ pub fn collect_local_bindings<B: LocalBindingBudget>(
                         | "singleton_class"
                 )
             {
-                continue;
+                return Ok(WalkControl::SkipChildren);
             }
-            stack.push(child);
-        }
+            collector.visit()?;
+            collector.collect_write(node)?;
+            Ok(WalkControl::Continue)
+        })
+    };
+    if let Some(parameters) = parameters.filter(|parameters| {
+        parameters.start_byte() < body.start_byte() || parameters.end_byte() > body.end_byte()
+    }) {
+        walk(parameters)?;
     }
+    walk(body)?;
     Ok(collector.finish())
 }
 

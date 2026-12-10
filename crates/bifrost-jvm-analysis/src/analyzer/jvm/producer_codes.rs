@@ -34,19 +34,25 @@ macro_rules! codes {
 }
 
 codes! {
+    JVM_MANIFEST_PARTIAL = "jvm.manifest.partial" => Gap,
     JVM_INVENTORY_SEALED = "jvm.inventory.sealed" => Artifact,
     JAVA_ARCHIVE_ENTRY = "java.archive.entry" => Gap,
     JAVA_ARCHIVE_ENTRY_NAME = "java.archive.entry_name" => Gap,
     JAVA_ARCHIVE_ENTRY_READ = "java.archive.entry_read" => Gap,
     JAVA_ARCHIVE_INVALID = "java.archive.invalid" => Artifact,
     JAVA_ARCHIVE_NO_EXTERNAL_DECLARATIONS = "java.archive.no_external_declarations" => Artifact,
+    JAVA_CLASS_UNKNOWN_CONSTANT_TAG = "java.class.unknown_constant_tag" => Artifact,
     JAVA_CLASS_INVALID = "java.class.invalid" => Artifact,
+    JAVA_CLASS_MULTI_RELEASE_UNSELECTED = "java.class.multi_release_unselected" => Artifact,
     JAVA_CLASS_UNSUPPORTED_FIELD_SIGNATURE = "java.class.unsupported_field_signature" => Gap,
     JAVA_CLASS_UNSUPPORTED_METHOD_NAME = "java.class.unsupported_method_name" => Gap,
     JAVA_CLASS_UNSUPPORTED_METHOD_SIGNATURE = "java.class.unsupported_method_signature" => Gap,
     JAVA_CLASS_UNSUPPORTED_SIGNATURE = "java.class.unsupported_signature" => Gap,
     JAVA_SOURCE_ENCODING = "java.source.encoding" => Gap,
     JAVA_SOURCE_PARSE = "java.source.parse" => Gap,
+    JAVA_SOURCE_INDEX_INCOMPLETE = "java.source.index_incomplete" => Gap,
+    JAVA_SOURCE_INDEX_UNAVAILABLE = "java.source.index_unavailable" => Fallback,
+    JAVA_SOURCE_DIAGNOSTICS_SUPPRESSED = "java.source.diagnostics_suppressed" => Fallback,
     JAVA_SOURCE_UNSUPPORTED_FIELD_TYPE = "java.source.unsupported_field_type" => Gap,
     JAVA_SOURCE_UNSUPPORTED_HIERARCHY_TYPE = "java.source.unsupported_hierarchy_type" => Gap,
     JAVA_SOURCE_UNSUPPORTED_PARAMETER_TYPE = "java.source.unsupported_parameter_type" => Gap,
@@ -64,6 +70,9 @@ codes! {
     LIMIT_LOCATOR_PATH = "limit.locator_path" => Gap,
     LIMIT_ARCHIVE_DIRECTORY = "limit.archive_directory" => Gap,
     LIMIT_ARCHIVE_ENTRIES = "limit.archive_entries" => Gap,
+    LIMIT_JMOD_ENCLOSING_ANCESTRY = "limit.jmod_enclosing_ancestry" => Gap,
+    JVM_SCALA_SOURCES_UNAVAILABLE = "jvm.scala_sources_unavailable" => Gap,
+    JVM_SBT_SCALA_VERSION_CONFLICT = "jvm.sbt.scala_version_conflict" => Gap,
     JVM_DEPENDENCY_UNRESOLVED = "jvm.dependency_unresolved" => Artifact,
     JVM_DEPENDENCY_UNAVAILABLE = "jvm.dependency_unavailable" => Provider,
     JVM_DISCOVERY_SUPPRESSED = "jvm.discovery.suppressed" => Provider,
@@ -73,6 +82,7 @@ codes! {
     KOTLIN_CLASSIFICATION_CAPPED = "kotlin.classification_capped" => Artifact,
     KOTLIN_CLASSIFICATION_MALFORMED = "kotlin.classification_malformed" => Artifact,
     JDK_HOME_UNAVAILABLE = "jdk.home.unavailable" => Artifact,
+    JDK_JMOD_MODULE_NAME_MISMATCH = "jdk.jmod.module_name_mismatch" => Artifact,
     JVM_INDEX_UNREAD_ENTRIES = "jvm.index.unread_entries" => Fallback,
     JDK_HOME_INVALID = "jdk.home.invalid" => Fallback,
     KOTLIN_CLASSIFICATION_INCOMPLETE = "kotlin.classification_incomplete" => Fallback,
@@ -94,18 +104,21 @@ pub(crate) fn classify(diagnostic: &ProducerDiagnostic) -> QueryReadIncomplete {
             ),
             std::iter::once((&diagnostic.code, &diagnostic.message)),
         )
+        .into_string()
         .into_boxed_str()
     };
     match class_of(&diagnostic.code) {
-        Some(CodeClass::Gap) => QueryReadIncomplete::SemanticEvidenceGap(detail()),
+        Some(CodeClass::Gap) => QueryReadIncomplete::SemanticEvidenceGap(detail().into()),
         Some(CodeClass::Artifact) => QueryReadIncomplete::ArtifactUnavailable(detail()),
         Some(CodeClass::Budget) => QueryReadIncomplete::ProofStopped {
-            reason: "jvm_index_runtime_budget",
-            cause: Some(
-                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Budget,
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                "jvm_index_runtime_budget",
             ),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         },
-        Some(CodeClass::Provider) => QueryReadIncomplete::SemanticEvidenceUnavailable(detail()),
+        Some(CodeClass::Provider) => {
+            QueryReadIncomplete::SemanticEvidenceUnavailable(detail().into())
+        }
         Some(CodeClass::Fallback) | None => {
             brokk_bifrost_analysis::analyzer::common::external_index_incompleteness(diagnostic)
         }
@@ -117,6 +130,22 @@ mod tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
     use brokk_bifrost_analysis::analyzer::semantic_model::ProducerDiagnosticSeverity;
+
+    #[test]
+    fn jmod_module_name_mismatch_is_an_artifact_failure() {
+        let diagnostic = ProducerDiagnostic {
+            severity: ProducerDiagnosticSeverity::Error,
+            code: JDK_JMOD_MODULE_NAME_MISMATCH.code.into(),
+            location: None,
+            source_entry: None,
+            declaration: None,
+            message: "module descriptor names another module".into(),
+        };
+        assert!(matches!(
+            classify(&diagnostic),
+            QueryReadIncomplete::ArtifactUnavailable(_)
+        ));
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -137,13 +166,13 @@ mod tests {
                 message: "fits".into(),
             };
             let gap = classify(&fitting);
-            let text = match &gap {
-                QueryReadIncomplete::SemanticEvidenceGap(x)
-                | QueryReadIncomplete::ArtifactUnavailable(x)
-                | QueryReadIncomplete::SemanticEvidenceUnavailable(x) => x,
+            let text: &str = match &gap {
+                QueryReadIncomplete::SemanticEvidenceGap(x) => x.as_ref(),
+                QueryReadIncomplete::ArtifactUnavailable(x) => x,
+                QueryReadIncomplete::SemanticEvidenceUnavailable(x) => x,
                 _ => panic!("text producer"),
             };
-            assert_eq!(text.as_ref(), format!("{}: fits", code.code));
+            assert_eq!(text, format!("{}: fits", code.code));
             let huge = ProducerDiagnostic {
                 message: "x".repeat(10_000),
                 ..fitting
@@ -153,10 +182,10 @@ mod tests {
                 std::mem::discriminant(&gap),
                 std::mem::discriminant(&bounded)
             );
-            let text = match &bounded {
-                QueryReadIncomplete::SemanticEvidenceGap(x)
-                | QueryReadIncomplete::ArtifactUnavailable(x)
-                | QueryReadIncomplete::SemanticEvidenceUnavailable(x) => x,
+            let text: &str = match &bounded {
+                QueryReadIncomplete::SemanticEvidenceGap(x) => x.as_ref(),
+                QueryReadIncomplete::ArtifactUnavailable(x) => x,
+                QueryReadIncomplete::SemanticEvidenceUnavailable(x) => x,
                 _ => panic!("text producer"),
             };
             assert!(text.len() <= brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES);
@@ -188,8 +217,10 @@ mod tests {
             assert!(reason.stable_replay_reason().is_none());
         }
         let fixed = QueryReadIncomplete::ProofStopped {
-            reason: "fixed_limit",
-            cause: None,
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                "fixed_limit",
+            ),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         };
         assert_eq!(fixed.execution_cause(), None);
         assert_eq!(

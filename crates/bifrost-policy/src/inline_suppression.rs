@@ -15,17 +15,13 @@ use brokk_bifrost_core::retention_budget::{
     AllocationCharge, BudgetRegion, ENTRY_OVERHEAD_BYTES, RetentionBudget, SelfCharged,
     SharedAllocation,
 };
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
-
+use brokk_bifrost_analysis::analyzer::structural::NormalizedKind;
 use brokk_bifrost_analysis::analyzer::structural::{FileFacts, Span};
 use brokk_bifrost_analysis::analyzer::{ProjectFile, WorkspaceAnalyzer};
-use brokk_bifrost_rql::structural::NormalizedKind;
 
 use super::classification::{TextValidationError, validate_single_line_text};
 use super::definition::PolicyId;
@@ -33,96 +29,18 @@ use super::finding::PolicyRun;
 use super::retained::{RetainedSize, retained_extra};
 
 /// The word a directive starts with when no host chooses another.
-pub const DEFAULT_INLINE_SUPPRESSION_PREFIX: &str = "bifrost";
-pub const MAX_INLINE_SUPPRESSION_PREFIX_BYTES: usize = 32;
+pub use brokk_bifrost_policy_api::DEFAULT_INLINE_SUPPRESSION_PREFIX;
+pub use brokk_bifrost_policy_api::MAX_INLINE_SUPPRESSION_PREFIX_BYTES;
 pub const MAX_INLINE_SUPPRESSION_REASON_BYTES: usize = 4_096;
 /// Directives retained in one report's audit. Later ones still apply; the
 /// audit counts them in `omitted_directives`.
-pub const MAX_INLINE_SUPPRESSION_REVIEWS: usize = 4_096;
+pub use brokk_bifrost_policy_api::MAX_INLINE_SUPPRESSION_REVIEWS;
 
 const DIRECTIVE_WORD: &str = "ignore";
 
-/// The word before the colon of a directive, for example `bifrost` in
-/// `// bifrost: ignore`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
-pub struct InlineSuppressionPrefix(Cow<'static, str>);
-
-impl InlineSuppressionPrefix {
-    pub fn new(word: &str) -> Result<Self, InlineSuppressionPrefixError> {
-        if word.is_empty() || word.len() > MAX_INLINE_SUPPRESSION_PREFIX_BYTES {
-            return Err(InlineSuppressionPrefixError::Length {
-                max_bytes: MAX_INLINE_SUPPRESSION_PREFIX_BYTES,
-            });
-        }
-        if !word
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
-            return Err(InlineSuppressionPrefixError::Character);
-        }
-        Ok(Self(Cow::Owned(word.to_owned())))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl InlineSuppressionPrefix {
-    pub const DEFAULT: Self = Self(Cow::Borrowed(DEFAULT_INLINE_SUPPRESSION_PREFIX));
-}
-
-impl Default for InlineSuppressionPrefix {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-impl fmt::Display for InlineSuppressionPrefix {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InlineSuppressionPrefixError {
-    Length { max_bytes: usize },
-    Character,
-}
-
-impl fmt::Display for InlineSuppressionPrefixError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Length { max_bytes } => write!(
-                formatter,
-                "an inline suppression prefix must be 1 to {max_bytes} bytes"
-            ),
-            Self::Character => formatter.write_str(
-                "an inline suppression prefix may contain only ASCII letters, digits, `-` and `_`",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for InlineSuppressionPrefixError {}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PolicyInlineSuppressionOptions {
-    prefix: InlineSuppressionPrefix,
-}
-
-impl PolicyInlineSuppressionOptions {
-    pub const DEFAULT: Self = Self::new(InlineSuppressionPrefix::DEFAULT);
-
-    pub const fn new(prefix: InlineSuppressionPrefix) -> Self {
-        Self { prefix }
-    }
-
-    pub const fn prefix(&self) -> &InlineSuppressionPrefix {
-        &self.prefix
-    }
-}
+pub use brokk_bifrost_policy_api::{
+    InlineSuppressionPrefix, InlineSuppressionPrefixError, PolicyInlineSuppressionOptions,
+};
 
 /// One parsed directive. An empty policy list is a blanket directive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,146 +200,10 @@ fn has_code(source: &str, comments: &[Span], start: usize, end: usize) -> bool {
     cursor < end && !source[cursor..end].trim().is_empty()
 }
 
-/// The directive that accepted a finding, attached to the finding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyFindingInlineSuppression {
-    /// One-based line of the directive's comment.
-    line: u64,
-    /// The policies the directive names; empty for a blanket directive.
-    policies: Vec<PolicyId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<Box<str>>,
-}
-
-impl PolicyFindingInlineSuppression {
-    pub const fn line(&self) -> u64 {
-        self.line
-    }
-
-    pub fn policies(&self) -> &[PolicyId] {
-        &self.policies
-    }
-
-    pub fn reason(&self) -> Option<&str> {
-        self.reason.as_deref()
-    }
-}
-
-impl RetainedSize for PolicyFindingInlineSuppression {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(retained_extra(&self.policies))
-            .saturating_add(retained_extra(&self.reason))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolicyInlineSuppressionState {
-    /// The directive accepted at least one finding.
-    Applied,
-    /// The directive is valid but no finding of this run starts on the line
-    /// it covers.
-    Unused,
-    /// A blanket directive without a reason accepts nothing.
-    MissingReason,
-    /// The directive starts as `<prefix>: ignore` but does not parse.
-    Malformed,
-}
-
-/// Audit entry for one directive found in a file with findings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyInlineSuppressionEntry {
-    path: Box<str>,
-    line: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    covered_line: Option<u64>,
-    policies: Vec<PolicyId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<Box<str>>,
-    state: PolicyInlineSuppressionState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<Box<str>>,
-    matched_findings: u64,
-}
-
-impl PolicyInlineSuppressionEntry {
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    pub const fn line(&self) -> u64 {
-        self.line
-    }
-
-    pub const fn covered_line(&self) -> Option<u64> {
-        self.covered_line
-    }
-
-    pub fn policies(&self) -> &[PolicyId] {
-        &self.policies
-    }
-
-    pub fn reason(&self) -> Option<&str> {
-        self.reason.as_deref()
-    }
-
-    pub const fn state(&self) -> PolicyInlineSuppressionState {
-        self.state
-    }
-
-    pub fn detail(&self) -> Option<&str> {
-        self.detail.as_deref()
-    }
-
-    pub const fn matched_findings(&self) -> u64 {
-        self.matched_findings
-    }
-}
-
-impl RetainedSize for PolicyInlineSuppressionEntry {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(retained_extra(&self.path))
-            .saturating_add(retained_extra(&self.policies))
-            .saturating_add(retained_extra(&self.reason))
-            .saturating_add(retained_extra(&self.detail))
-    }
-}
-
-/// The report's audit of every directive read in this run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyInlineSuppressionReview {
-    prefix: InlineSuppressionPrefix,
-    entries: Vec<PolicyInlineSuppressionEntry>,
-    #[serde(skip_serializing_if = "crate::is_zero")]
-    omitted_entries: u64,
-}
-
-impl PolicyInlineSuppressionReview {
-    pub const fn prefix(&self) -> &InlineSuppressionPrefix {
-        &self.prefix
-    }
-
-    pub fn entries(&self) -> &[PolicyInlineSuppressionEntry] {
-        &self.entries
-    }
-
-    pub const fn omitted_entries(&self) -> u64 {
-        self.omitted_entries
-    }
-}
-
-impl RetainedSize for PolicyInlineSuppressionReview {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(match &self.prefix.0 {
-                Cow::Borrowed(_) => 0,
-                Cow::Owned(word) => word.capacity(),
-            })
-            .saturating_add(retained_extra(&self.entries))
-    }
-}
+pub use brokk_bifrost_policy_api::{
+    PolicyFindingInlineSuppression, PolicyInlineSuppressionEntry, PolicyInlineSuppressionReview,
+    PolicyInlineSuppressionState,
+};
 
 /// One request's lazily scanned files. Retention and report joins share the
 /// same parse, including empty results. The owner charge pins each answer for
@@ -599,17 +381,7 @@ pub(crate) fn apply_inline_suppressions(
             entries.push(match_directive(&path, directive.clone(), runs));
         }
     }
-    let omitted_entries = entries.len().saturating_sub(MAX_INLINE_SUPPRESSION_REVIEWS);
-    entries.truncate(MAX_INLINE_SUPPRESSION_REVIEWS);
-    entries.shrink_to_fit();
-    if entries.is_empty() {
-        return None;
-    }
-    Some(PolicyInlineSuppressionReview {
-        prefix: options.prefix().clone(),
-        entries,
-        omitted_entries: u64::try_from(omitted_entries).unwrap_or(u64::MAX),
-    })
+    PolicyInlineSuppressionReview::from_entries(options.prefix().clone(), entries)
 }
 
 fn match_directive(
@@ -626,40 +398,29 @@ fn match_directive(
     let directive = match directive {
         Ok(directive) => directive,
         Err(detail) => {
-            return PolicyInlineSuppressionEntry {
-                path: path.into(),
+            return PolicyInlineSuppressionEntry::malformed(
+                path.into(),
                 line,
                 covered_line,
-                policies: Vec::new(),
-                reason: None,
-                state: PolicyInlineSuppressionState::Malformed,
-                detail: Some(detail.into()),
-                matched_findings: 0,
-            };
+                detail.into(),
+            );
         }
     };
-    let mut entry = PolicyInlineSuppressionEntry {
-        path: path.into(),
+    let mut entry = PolicyInlineSuppressionEntry::new(
+        path.into(),
         line,
         covered_line,
-        policies: directive.policies.clone(),
-        reason: directive.reason.clone(),
-        state: PolicyInlineSuppressionState::Unused,
-        detail: None,
-        matched_findings: 0,
-    };
-    if directive.policies.is_empty() && directive.reason.is_none() {
-        entry.state = PolicyInlineSuppressionState::MissingReason;
+        directive.policies.clone(),
+        directive.reason.clone(),
+    );
+    if entry.state() == PolicyInlineSuppressionState::MissingReason {
         return entry;
     }
     let Some(_) = covered_line else {
         return entry;
     };
-    let attachment = PolicyFindingInlineSuppression {
-        line,
-        policies: directive.policies,
-        reason: directive.reason,
-    };
+    let attachment =
+        PolicyFindingInlineSuppression::new(line, directive.policies, directive.reason);
     for run in runs.values_mut() {
         for finding in run.findings_mut() {
             if finding.is_explicitly_accepted()
@@ -668,11 +429,8 @@ fn match_directive(
                 continue;
             }
             finding.attach_inline_suppression(attachment.clone());
-            entry.matched_findings += 1;
+            entry.record_match();
         }
-    }
-    if entry.matched_findings > 0 {
-        entry.state = PolicyInlineSuppressionState::Applied;
     }
     entry
 }

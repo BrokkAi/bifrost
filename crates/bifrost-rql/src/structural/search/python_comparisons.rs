@@ -1688,6 +1688,7 @@ fn unsupported(
         super::results::CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
         brokk_bifrost_rql::Incompleteness::Content,
         None,
+        false,
     );
 }
 
@@ -1703,6 +1704,7 @@ fn local_unsupported(
         super::results::CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
         brokk_bifrost_rql::Incompleteness::Content,
         super::attributed_rows_path(&seed.file),
+        true,
     );
 }
 
@@ -1720,6 +1722,7 @@ fn resolution_incomplete(
         super::results::CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete,
         incompleteness,
         None,
+        false,
     );
 }
 
@@ -1738,6 +1741,7 @@ fn local_resolution_incomplete(
         super::results::CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete,
         incompleteness,
         super::attributed_rows_path(&seed.file),
+        true,
     );
 }
 
@@ -1749,10 +1753,11 @@ fn push_incomplete_diagnostic(
 
     incompleteness: brokk_bifrost_rql::Incompleteness,
     withheld_rows_path: Option<String>,
+    origin_is_local: bool,
 ) {
     use super::results::{CodeQueryDiagnostic, CodeQueryDiagnosticImpact};
     let comparison = seed.facts.node(seed.fact_match.node);
-    let message = format!(
+    let message = brokk_bifrost_core::bounded_prose!(
         "{detail} in {} at bytes {}..{}",
         rel_path_string(&seed.file),
         comparison.range.start_byte,
@@ -1765,11 +1770,42 @@ fn push_incomplete_diagnostic(
     }) {
         return;
     }
+    if origin_is_local {
+        let start = seed.facts.line_of_byte(comparison.range.start_byte);
+        let end_byte = if comparison.range.end_byte > comparison.range.start_byte {
+            comparison.range.end_byte - 1
+        } else {
+            comparison.range.start_byte
+        };
+        let end = seed.facts.line_of_byte(end_byte);
+        let location = u32::try_from(start)
+            .ok()
+            .zip(u32::try_from(end).ok())
+            .and_then(|lines| super::GapSiteLocation::new(None, Some(lines)));
+        super::GapCapture::record_gap_site(
+            code,
+            super::WorkspaceRelativePath::try_from_path(seed.file.rel_path())
+                .ok()
+                .and_then(|path| super::GapSite::site(path, location, detail)),
+        );
+    }
+    // Only the AST-local caller supplies a path; resolution and execution
+    // stops without that proof keep the gap global.
+    let _proof = (incompleteness == brokk_bifrost_rql::Incompleteness::Content)
+        .then_some(withheld_rows_path.as_deref())
+        .flatten()
+        .map(|path| {
+            super::GapCapture::local_diagnostic_proof(
+                code,
+                super::WorkspaceRelativePath::new(path).ok(),
+            )
+        });
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         origin_paths: super::DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness,

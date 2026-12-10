@@ -79,7 +79,6 @@ RQL is the [Rune Query Language](/rune-query-language/), a human-friendly syntax
 | MCP `symbol\|extended` | Yes | Yes | No | Yes, through `query_file` |
 | MCP `searchtools` | Yes | Yes | No | Yes, through `query_file` |
 | CLI | Yes | `--tool query_code` | REPL | `--query-file` |
-| VS Code extension RQL Play action | Through the separate language server | No | Yes, including unsaved text | Yes |
 
 RQL text is the single authoring syntax. Generate canonical JSON from a decoded `CodeQuery` (for example, with REPL `:json`) for machine calls. For MCP, call `query_code` with either inline canonical JSON fields or one `query_file` field naming a workspace-relative `.rql` or `.json` file. `query_file` is exclusive: filters, limits, execution mode, and other query fields must be inside the referenced file. MCP never accepts raw inline RQL text. Inline JSON can set `execution_mode` to `explain` or `profile`; a saved RQL file can use the equivalent wrappers. The versioned response contracts are documented under [Explain and Profile CodeQuery](/code-query-explain-profile/).
 
@@ -171,9 +170,9 @@ Counters contain no file labels, absolute paths, source text, or diagnostic stri
 
 ## Tasks
 
-Bifrost implements the MCP Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) for explicitly batch-shaped work, and advertises it through both `initialize` and `server/discover`. Only a single-workspace server offers tasks. A server started with `--workspace` does not advertise the extension and runs every call synchronously. Exactly one tool is eligible: `run_policy`, whose runtime scales with the whole corpus times the policy count. A `2026-07-28` request that declares the extension in its client capabilities and calls `run_policy` receives a durable task handle (`resultType: "task"`) instead of blocking on the result; the client polls `tasks/get` until the task is terminal, and the terminal response embeds exactly the `CallToolResult` a synchronous call would have produced, including the structured policy report and the `run_policy` correlation id. `tasks/cancel` requests cooperative cancellation and the task settles as `cancelled`. Clients that do not declare the extension -- and legacy `2025-11-25` clients even when they do -- keep the fully synchronous behavior and never see a task-shaped result. Navigation tools are deliberately ineligible: waiting out cold initialization is the intended readiness model, not a reason to hand back a task handle.
+Bifrost implements the MCP Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) for explicitly batch-shaped work, and advertises it through both `initialize` and `server/discover`. Only a single-workspace server offers tasks. A server started with `--workspace` does not advertise the extension and runs every call synchronously. Exactly one tool is eligible: `run_policy`, whose runtime scales with the whole corpus times the policy count. A `2026-07-28` request that declares the extension in its client capabilities and calls `run_policy` receives a durable task handle (`resultType: "task"`) instead of blocking on the result; the client polls `tasks/get` until the task is terminal, and the terminal response embeds exactly the `CallToolResult` a synchronous call would have produced, including the structured policy report and the `run_policy` correlation id. `tasks/cancel` requests cooperative cancellation and the task settles as `cancelled`. Clients that do not declare the extension -- and legacy `2025-11-25` clients even when they do -- keep the fully synchronous behavior and never see a task-shaped result. Navigation tools are ineligible for tasks; synchronous calls return `workspace_not_ready` while initialization continues.
 
-Task execution runs under the same discipline as a synchronous call: it waits for workspace readiness, queues for a real analyzer slot, and is bound to the workspace authorization it was created under. If the client rebinds or revokes its workspace, running task work is cancelled promptly and every outstanding handle is refused from then on -- a task can never carry results across a workspace boundary. Tasks live for ten minutes by default (`BIFROST_MCP_TASK_TTL_MS` overrides this, in whole milliseconds); the TTL is also the execution deadline, so an expired task is marked `failed` at the same moment its analyzer work is cooperatively cancelled, and its terminal result stays pollable for one further TTL window before eviction. The advertised polling interval is one second. At most 32 tasks can run at once; Bifrost refuses a new task request while 32 are running. Each running task still waits for one of the four analyzer slots.
+Task execution runs under the same discipline as a synchronous call: it waits for workspace readiness, queues for a real analyzer slot, and is bound to the workspace authorization it was created under. If the client rebinds or revokes its workspace, running task work is cancelled promptly and every outstanding handle is refused from then on -- a task can never carry results across a workspace boundary. A handle whose authorization record has expired is answered as an unknown task, never passed through. The work deadline is ten minutes by default (`BIFROST_MCP_TASK_TTL_MS` overrides this, in whole milliseconds). The advertised `ttlMs` adds a one-second grace to the configured TTL for recording the final result; readiness, admission, and execution use the configured TTL. If the workspace is still preparing when the readiness window ends, the task completes with the same `workspace_not_ready` result as a synchronous call; resubmit it. A task that expires during admission or execution is marked `failed` and its analyzer work is cooperatively cancelled. Its terminal result stays pollable for one further advertised TTL window before eviction. The advertised polling interval is one second. At most 32 tasks can run at once; Bifrost refuses a new task request while 32 are running. Each running task still waits for one of the four analyzer slots.
 
 The durability boundary is the process. Bifrost's MCP transport is stdio, so one connection is one process: a task survives the request that created it, which is the point, but not a process restart. If a launcher restarts Bifrost, every handle is gone and polling it fails with an unknown-task error. Progress notifications (above) remain the lighter mechanism for bounded interactive requests; tasks are for work that may legitimately outlive the request.
 
@@ -391,14 +390,37 @@ When standard roots or sandbox-state metadata controls a rootless connection, `a
 | `symbol` | Find declarations, read symbol source and summaries, find usages, definitions, declarations, and types, rename symbols, and build usage graphs. |
 | `workspace` | Rebuild the index, switch the active workspace, and report the active workspace. |
 | `diff` | Review a Git diff: semantic changes, reached test files, complexity changes, untested changes, and maintenance features. |
-| `extended` | Run CodeQuery and saved RQL, list, run, and explain policies, locate symbols and ancestors, and rank related files. |
+| `extended` | Run CodeQuery and saved RQL, page query diagnostics, list, run, and explain policies, locate symbols and ancestors, and rank related files. |
 | `text` | Read files and search file contents with regular expressions. |
 | `slopcop` | Code-quality reports: complexity, comment density, exception handling, hotspots, test assertions, clones, long methods, dead code, and secrets. |
+| `lsp` | One tool, `lsp`, with the input and result text of Claude Code's built-in LSP tool. Only selected by name. |
 
 `core` expands to `symbol|workspace|diff`. `searchtools` expands to every
 toolset above in this order: `symbol|workspace|diff|extended|text|slopcop`.
 [MCP Tools Reference](/reference/mcp-tools/) lists the tools in each toolset
 and the rules of the `--mcp` expression.
+
+### The `lsp` toolset
+
+`bifrost --mcp lsp --root <workspace>` starts a server that lists exactly one
+tool, `lsp`. Its input fields (`operation`, `filePath`, `line`, `character`,
+and `query` for `workspaceSymbol`) and its result text copy Claude Code's
+built-in LSP tool, so an agent that knows that tool can use this one
+unchanged. Bifrost's analyzer answers the questions; no language server runs.
+The toolset is not part of `core`, `searchtools`, or the packaged plugin
+default. See
+[MCP Tools Reference](/reference/mcp-tools/#lsp-toolset) for the operations,
+the coordinate rules, and how incomplete answers are reported.
+
+Because the server lists only `lsp`, there is no `get_active_workspace` tool to
+poll. A call that arrives while the first workspace build is still running
+waits for it within the request's time budget. If the build takes longer, the
+call returns the standard "workspace not ready" tool error; retry it.
+
+A host that discards git-ignored files between runs (for example a session
+manager that keeps only Git state) loses the default store under
+`.bifrost/cache` and starts every server cold. Such a host should set
+`BIFROST_CACHE_ROOT` to a durable machine-local directory.
 
 `classify_test_files` is not part of any toolset. `bifrost --mcp cli`, and
 any expression that names `cli`, fails with a structured error. Call it
@@ -561,12 +583,6 @@ Only the Pi manifest lists the skills. Claude Code, Cursor, Codex, and other
 hosts load skills from the package's `skills/` directory only if their own
 plugin convention does so.
 
-The Claude Code manifest also registers an LSP server through `.lsp.json`. It
-runs the launcher with `--lsp`. That works only with the pinned release 0.12.0.
-Later Bifrost builds reject `--lsp`, because the language server is now the
-separate `bifrost-lsp` program. See [Claude Code](/claude-code/) and [LSP
-Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md).
-
 Skills:
 
 | Skill | What it teaches the agent |
@@ -595,7 +611,6 @@ Launcher arguments and commands:
 | --- | --- |
 | `--root DIR`, `--workspace-root DIR` | Workspace root to pass to Bifrost as `--root`. |
 | `--mcp TOOLSETS`, `--toolset TOOLSETS` | Toolset expression. Default `symbol\|extended`. |
-| `--lsp` | Pass `--lsp` to Bifrost instead of starting MCP. Cannot be combined with `--mcp` or `--toolset`. Works only with Bifrost 0.12.0; later builds reject `--lsp`. |
 | `prepare [--json]` | Download and verify the pinned binary now, then report its status. Exit status 0 means ready. |
 | `doctor [--json]` | Report the binary the launcher would use, without downloading. Exit status 0 means ready. |
 

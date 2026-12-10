@@ -2,7 +2,7 @@
 mod rust_indirect_table_tests {
     use brokk_bifrost_test_macros::hardwon;
 
-    use brokk_bifrost_analysis::analyzer::store::gc::run_gc;
+    use brokk_bifrost_store::analyzer::store::gc::run_gc;
 
     use crate::store_test_support::collection_fixtures::two_revision_collection_fixture;
 

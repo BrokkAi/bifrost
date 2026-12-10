@@ -635,4 +635,434 @@ void advance(ring_t *ring) { get(ring, ring->count - 2)->next = 0; }
 
         assert!(matches!(outcome, BoundedResolution::Cancelled { .. }));
     }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18728: prefetched C++ sibling dispatch cache hits dropped the chunk read receipt"
+    )]
+    fn cpp_prefetched_sibling_navigation_read_gap_receipt_18728() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallRelationService, test_support::call_span,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::{
+            cpp_retained_censuses, dispatch_batch_sizes, with_navigation_gap,
+        };
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use std::sync::Arc;
+        let source: Arc<str> =
+            Arc::from("void first() {}\nvoid second() {}\nvoid caller() { first(); second(); }\n");
+        let fixture = AnalyzerFixture::new_for_language(Language::Cpp, &[("sample.cpp", &source)]);
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "sample.cpp");
+        let mut first = call_span(&source, "first();");
+        first.end_byte -= 1;
+        let mut second = call_span(&source, "second();");
+        second.end_byte -= 1;
+        let gap_byte = source.rfind("second();").unwrap();
+        let mut session = CallRelationService::dispatch_session_retained_across_calls(
+            file.clone(),
+            Arc::clone(&source),
+        );
+        let before = dispatch_batch_sizes().len();
+        let ((first_answer, first_receipt), (second_answer, second_receipt), (_, cold_receipt)) =
+            with_navigation_gap(gap_byte, || {
+                let first_result = QueryReadReceipt::capture(analyzer, || {
+                    let scope = AnalyzerQueryScope::new(analyzer);
+                    session.dispatch_at_bounded(analyzer, scope.token(), &first, 100, None)
+                });
+                let second_result = QueryReadReceipt::capture(analyzer, || {
+                    let scope = AnalyzerQueryScope::new(analyzer);
+                    session.dispatch_at_bounded(analyzer, scope.token(), &second, 100, None)
+                });
+                let mut cold = CallRelationService::dispatch_session_retained_across_calls(
+                    file.clone(),
+                    Arc::clone(&source),
+                );
+                let cold_result = QueryReadReceipt::capture(analyzer, || {
+                    let scope = AnalyzerQueryScope::new(analyzer);
+                    cold.dispatch_at_bounded(analyzer, scope.token(), &second, 100, None)
+                });
+                (first_result, second_result, cold_result)
+            });
+        assert!(
+            dispatch_batch_sizes()[before..].contains(&2),
+            "batch did not run"
+        );
+        assert!(!first_answer.targets.is_empty() && !second_answer.targets.is_empty());
+        assert!(first_answer.work.scanned_files > 0);
+        assert_eq!(second_answer.work.scanned_files, 0);
+        let censuses = cpp_retained_censuses();
+        let retained = session.retained_bytes();
+        for _ in 0..3 {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            session.dispatch_at_bounded(analyzer, scope.token(), &second, 100, None);
+            assert_eq!(session.retained_bytes(), retained);
+        }
+        assert_eq!(
+            cpp_retained_censuses(),
+            censuses,
+            "cache hits must not repeat the batch census"
+        );
+        // A different candidate limit rebuilds the chunk at that limit, so a
+        // warm session answers like a cold one at the same limit.
+        let ((warm_limit_answer, warm_limit_receipt), (cold_limit_answer, cold_limit_receipt)) =
+            with_navigation_gap(gap_byte, || {
+                let warm = QueryReadReceipt::capture(analyzer, || {
+                    let scope = AnalyzerQueryScope::new(analyzer);
+                    session.dispatch_at_bounded(analyzer, scope.token(), &first, 1, None)
+                });
+                let mut cold = CallRelationService::dispatch_session_retained_across_calls(
+                    file.clone(),
+                    Arc::clone(&source),
+                );
+                let cold = QueryReadReceipt::capture(analyzer, || {
+                    let scope = AnalyzerQueryScope::new(analyzer);
+                    cold.dispatch_at_bounded(analyzer, scope.token(), &first, 1, None)
+                });
+                (warm, cold)
+            });
+        assert!(!cold_limit_receipt.incomplete_reasons().is_empty());
+        assert_eq!(
+            warm_limit_receipt.incomplete_reasons(),
+            cold_limit_receipt.incomplete_reasons(),
+            "a chunk held at another candidate limit must answer like a cold session"
+        );
+        assert_eq!(
+            warm_limit_answer.targets.len(),
+            cold_limit_answer.targets.len()
+        );
+        assert_eq!(session.cpp_limit_rebuilds_for_test(), 1);
+        let scope = AnalyzerQueryScope::new(analyzer);
+        session.dispatch_at_bounded(analyzer, scope.token(), &first, 100, None);
+        session.dispatch_at_bounded(analyzer, scope.token(), &first, 1, None);
+        assert_eq!(session.cpp_limit_rebuilds_for_test(), 1);
+        assert!(!first_receipt.incomplete_reasons().is_empty());
+        assert!(!cold_receipt.incomplete_reasons().is_empty());
+        assert_eq!(
+            second_receipt.incomplete_reasons(),
+            cold_receipt.incomplete_reasons(),
+            "prefetched sibling must retain its read gap"
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18728: prefetched C++ sibling dispatch cache hits dropped the chunk read receipt"
+    )]
+    fn cpp_prefetch_chunk_receipts_are_demand_order_independent_18728() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationService;
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::{
+            cpp_index_visits, dispatch_batch_sizes, with_cpp_prefetch_cap, with_navigation_gap,
+        };
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use std::sync::Arc;
+        let source: Arc<str> = Arc::from(format!(
+            "void target() {{}} void caller() {{ {} }}",
+            "target(); ".repeat(6)
+        ));
+        let fixture = AnalyzerFixture::new_for_language(Language::Cpp, &[("sample.cpp", &source)]);
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "sample.cpp");
+        let facts = analyzer
+            .structural_fact_providers()
+            .into_iter()
+            .find_map(|provider| provider.structural_facts(&file))
+            .expect("indexed C++ facts");
+        assert_eq!(
+            brokk_bifrost_analysis::analyzer::usages::call_shape::call_shapes_in_file(
+                &facts,
+                &file,
+                usize::MAX
+            )
+            .len(),
+            6
+        );
+
+        let spans = source
+            .match_indices("target();")
+            .map(|(start, _)| Range {
+                start_byte: start,
+                end_byte: start + "target()".len(),
+                start_line: 0,
+                end_line: 0,
+            })
+            .collect::<Vec<_>>();
+        let last = *spans.last().unwrap();
+        let mut warm = CallRelationService::dispatch_session_retained_across_calls(
+            file.clone(),
+            Arc::clone(&source),
+        );
+        let mut cold = CallRelationService::dispatch_session_retained_across_calls(file, source);
+        let before = dispatch_batch_sizes().len();
+        let visits = cpp_index_visits();
+        let run = |session: &mut brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchSession, span: &Range| QueryReadReceipt::capture(analyzer, || {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            session.dispatch_at_bounded(analyzer, scope.token(), span, 100, None)
+        });
+        with_cpp_prefetch_cap(4, || {
+            with_navigation_gap(last.start_byte, || {
+                let first = run(&mut warm, &spans[0]);
+                let warm_last = run(&mut warm, &last);
+                let cold_last = run(&mut cold, &last);
+                assert!(
+                    !first.0.targets.is_empty(),
+                    "over-cap scalar lookup={:#?}; receipt={:?}",
+                    first.0,
+                    first.1.incomplete_reasons()
+                );
+                assert!(first.1.incomplete_reasons().is_empty());
+                assert!(!cold_last.1.incomplete_reasons().is_empty());
+                assert_eq!(warm_last.0.targets, cold_last.0.targets);
+                assert_eq!(warm_last.1.digest(), cold_last.1.digest());
+                assert_eq!(warm_last.1.channels(), cold_last.1.channels());
+                assert_eq!(
+                    warm_last.1.incomplete_reasons(),
+                    cold_last.1.incomplete_reasons()
+                );
+            })
+        });
+        assert_eq!(
+            cpp_index_visits() - visits,
+            10,
+            "each file index must stop after five distinct sites"
+        );
+        assert_eq!(
+            &dispatch_batch_sizes()[before..],
+            &[1, 1, 1],
+            "above-cap calls must be scalar"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18728: optional C++ index failures polluted scalar dispatch receipts"
+    )]
+    fn cpp_failed_index_preparation_does_not_change_scalar_receipt_18728() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallRelationService, test_support::call_span,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::{
+            dispatch_batch_sizes, with_cpp_index_failure,
+        };
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use std::sync::Arc;
+        let source: Arc<str> = Arc::from("void first() {} void caller() { first(); }");
+        let fixture = AnalyzerFixture::new_for_language(Language::Cpp, &[("sample.cpp", &source)]);
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "sample.cpp");
+        let mut span = call_span(&source, "first();");
+        span.end_byte -= 1;
+        let mut session = CallRelationService::dispatch_session_retained_across_calls(
+            file.clone(),
+            Arc::clone(&source),
+        );
+        let mut cold = CallRelationService::dispatch_session_for_one_call(file, source);
+        let run = |session: &mut brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchSession| QueryReadReceipt::capture(analyzer, || {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            session.dispatch_at_bounded(analyzer, scope.token(), &span, 100, None)
+        });
+        let before = dispatch_batch_sizes().len();
+        let first = with_cpp_index_failure(|| run(&mut session));
+        let second = run(&mut session);
+        let cold = run(&mut cold);
+        assert!(!first.0.targets.is_empty());
+        assert_eq!(first.0.targets, second.0.targets);
+        assert_eq!(first.0.targets, cold.0.targets);
+        for receipt in [&second.1, &cold.1] {
+            assert_eq!(first.1.digest(), receipt.digest());
+            assert_eq!(first.1.channels(), receipt.channels());
+            assert_eq!(first.1.incomplete_reasons(), receipt.incomplete_reasons());
+        }
+        assert_eq!(&dispatch_batch_sizes()[before..], &[1, 1, 1]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18728: operational batch failures were retained for later dispatches"
+    )]
+    fn cpp_operational_batch_is_not_retained_18728() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallRelationService, test_support::call_span,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::{
+            dispatch_batch_sizes, dispatch_parse_count, with_navigation_failure,
+        };
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use std::sync::Arc;
+        let source: Arc<str> =
+            Arc::from("void first() {} void second() {} void caller() { first(); second(); }");
+        let fixture = AnalyzerFixture::new_for_language(Language::Cpp, &[("sample.cpp", &source)]);
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "sample.cpp");
+        let mut first = call_span(&source, "first();");
+        first.end_byte -= 1;
+        let mut second = call_span(&source, "second();");
+        second.end_byte -= 1;
+        let mut session = CallRelationService::dispatch_session_retained_across_calls(
+            file.clone(),
+            Arc::clone(&source),
+        );
+        let before_batch = dispatch_batch_sizes().len();
+        let before_parse = dispatch_parse_count();
+        let (_, failed) = with_navigation_failure(second.start_byte, || {
+            QueryReadReceipt::capture(analyzer, || {
+                let scope = AnalyzerQueryScope::new(analyzer);
+                session.dispatch_at_bounded(analyzer, scope.token(), &first, 100, None)
+            })
+        });
+        assert!(failed.incomplete_reasons().iter().any(|r| matches!(
+            r,
+            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(_)
+        )));
+        assert_eq!(
+            dispatch_parse_count() - before_parse,
+            1,
+            "batch must reuse session parse"
+        );
+        assert_eq!(&dispatch_batch_sizes()[before_batch..], &[2]);
+        let mut cold = CallRelationService::dispatch_session_retained_across_calls(file, source);
+        let run = |session: &mut brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchSession| QueryReadReceipt::capture(analyzer, || {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            session.dispatch_at_bounded(analyzer, scope.token(), &second, 100, None)
+        });
+        let (_, later) = run(&mut session);
+        let (_, cold_receipt) = with_navigation_failure(first.start_byte, || run(&mut cold));
+        assert!(later.incomplete_reasons().is_empty());
+        // Cold's failed speculative batch replays the injected failure; compare with a
+        // second cold request after it has discarded that batch.
+        assert!(!cold_receipt.incomplete_reasons().is_empty());
+        let (_, cold_scalar) = run(&mut cold);
+        assert_eq!(later.digest(), cold_scalar.digest());
+        assert_eq!(later.channels(), cold_scalar.channels());
+        assert_eq!(later.incomplete_reasons(), cold_scalar.incomplete_reasons());
+        assert_eq!(&dispatch_batch_sizes()[before_batch..], &[2, 1, 2, 1]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18728: automatic C++ batch receipts depended on demand order"
+    )]
+    fn cpp_whole_file_receipts_are_order_independent_18728() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallRelationService, test_support::call_span,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::with_navigation_gap;
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use std::sync::Arc;
+        let source: Arc<str> =
+            Arc::from("void first() {} void second() {} void caller() { first(); second(); }");
+        let fixture = AnalyzerFixture::new_for_language(Language::Cpp, &[("sample.cpp", &source)]);
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "sample.cpp");
+        let mut first = call_span(&source, "first();");
+        first.end_byte -= 1;
+        let mut second = call_span(&source, "second();");
+        second.end_byte -= 1;
+        let mut a = CallRelationService::dispatch_session_retained_across_calls(
+            file.clone(),
+            Arc::clone(&source),
+        );
+        let mut b = CallRelationService::dispatch_session_retained_across_calls(file, source);
+        let run = |session: &mut brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchSession, span: &Range| QueryReadReceipt::capture(analyzer, || {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            session.dispatch_at_bounded(analyzer, scope.token(), span, 100, None)
+        });
+        with_navigation_gap(second.start_byte, || {
+            let a1 = run(&mut a, &first);
+            let a2 = run(&mut a, &second);
+            let b2 = run(&mut b, &second);
+            let b1 = run(&mut b, &first);
+            for (left, right) in [(&a1, &b1), (&a2, &b2)] {
+                assert!(!left.0.targets.is_empty());
+                assert_eq!(left.0.targets, right.0.targets);
+                assert_eq!(left.1.digest(), right.1.digest());
+                assert_eq!(left.1.channels(), right.1.channels());
+                assert_eq!(left.1.incomplete_reasons(), right.1.incomplete_reasons());
+                assert!(!left.1.incomplete_reasons().is_empty());
+            }
+        });
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18728: cancelled automatic batches disabled later requests"
+    )]
+    fn cpp_cancelled_batch_can_retry_18728() {
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallRelationService, test_support::call_span,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::{
+            dispatch_batch_sizes, with_navigation_cancellation,
+        };
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use std::sync::Arc;
+        let source: Arc<str> =
+            Arc::from("void first() {} void second() {} void caller() { first(); second(); }");
+        let fixture = AnalyzerFixture::new_for_language(Language::Cpp, &[("sample.cpp", &source)]);
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "sample.cpp");
+        let mut first = call_span(&source, "first();");
+        first.end_byte -= 1;
+        let token = CancellationToken::default();
+        let mut session = CallRelationService::dispatch_session_retained_across_calls(file, source);
+        let before = dispatch_batch_sizes().len();
+        with_navigation_cancellation(first.start_byte, &token, || {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            session.dispatch_at_bounded(analyzer, scope.token(), &first, 100, Some(&token));
+        });
+        assert!(token.is_cancelled());
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let answer = session.dispatch_at_bounded(analyzer, scope.token(), &first, 100, None);
+        assert!(!answer.targets.is_empty());
+        assert_eq!(&dispatch_batch_sizes()[before..], &[2, 2]);
+    }
+    #[test]
+    #[hardwon("#19624: callable member fields must hide same-named base methods")]
+    fn cpp_bounded_callable_field_hides_base_method_19624() {
+        let source = "struct Fun { void operator()(int); }; struct Base { void fp(int); void fun(int); void inherited(int); }; struct Derived : Base { void (*fp)(int); Fun fun; }; void use(Derived obj) { (obj.fp)(1); obj.fp(1); (obj.fun)(1); obj.fun(1); (obj.inherited)(1); }";
+        let fixture = AnalyzerFixture::new_for_language(Language::Cpp, &[("field.cpp", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "field.cpp");
+        let tree = parse_cpp_tree(source).expect("C++ tree");
+        let mut failures = Vec::new();
+        for (anchor, name, expected, is_field) in [
+            ("(obj.fp)(1)", "fp", "Derived.fp", true),
+            ("obj.fp(1)", "fp", "Derived.fp", true),
+            ("(obj.fun)(1)", "fun", "Derived.fun", true),
+            ("obj.fun(1)", "fun", "Derived.fun", true),
+            ("(obj.inherited)(1)", "inherited", "Base.inherited", false),
+        ] {
+            let start = source.find(anchor).expect("anchor") + anchor.find(name).unwrap();
+            let site = ResolvedReferenceSite {
+                path: rel_path_string(&file),
+                text: name.to_string(),
+                range: Range {
+                    start_byte: start,
+                    end_byte: start + name.len(),
+                    start_line: 1,
+                    end_line: 1,
+                },
+                focus_start_byte: start,
+                focus_end_byte: start + name.len(),
+            };
+            let result = resolve_cpp_bounded(
+                fixture.analyzer.analyzer(),
+                &file,
+                source,
+                Some(&tree),
+                &site,
+                ReceiverAnalysisBudget::default(),
+                None,
+            );
+            match result {
+                BoundedResolution::Complete { value, .. }
+                    if value.definitions.len() == 1
+                        && value.definitions[0].is_field() == is_field
+                        && value.definitions[0].fq_name() == expected => {}
+                _ => failures.push(anchor),
+            }
+        }
+        assert!(failures.is_empty(), "wrong results: {failures:?}");
+    }
 }

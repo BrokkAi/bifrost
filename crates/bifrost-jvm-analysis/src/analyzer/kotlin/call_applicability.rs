@@ -1,46 +1,45 @@
-use brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallableParameterApplicability;
+use brokk_bifrost_resolution::resolution::typed_fact_lowering::LoweredCallableParameterApplicability;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::AnswerMap;
+use brokk_bifrost_resolution::resolution::fact_resolution::AnswerMap;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CandidateAssessment;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CandidateAssessment;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::ConversionEvidence;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ConversionEvidence;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::FactEvaluation;
+use brokk_bifrost_resolution::resolution::fact_resolution::FactEvaluation;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::ImplicitReceiverLookup;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ImplicitReceiverLookup;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::ImplicitReceiverScopeKind;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ImplicitReceiverScopeKind;
 
-use brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallApplicabilityObligation;
+use brokk_bifrost_resolution::resolution::typed_fact_lowering::LoweredCallApplicabilityObligation;
 
-use brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallableSignatureProperty;
+use brokk_bifrost_resolution::resolution::typed_fact_lowering::LoweredCallableSignatureProperty;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::MappingAssessment;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::MappingAssessment;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::PartialOrder;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::PartialOrder;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ReferenceConversion;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionSlotValue;
+use brokk_bifrost_resolution::resolution::model::ResolutionSlotValue;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionTypeRef;
+use brokk_bifrost_resolution::resolution::model::ResolutionTypeRef;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
+use brokk_bifrost_resolution::resolution::model::SemanticId;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::StateMap;
+use brokk_bifrost_resolution::resolution::fact_resolution::StateMap;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::TypeInCallPosition;
-
-use brokk_bifrost_analysis::analyzer::resolution::model::TypedFrontierState;
+use brokk_bifrost_resolution::resolution::model::TypedFrontierState;
 
 use brokk_bifrost_analysis::analyzer::store::Result;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::FormalSubtypeRelations;
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionScopeKind;
 use brokk_bifrost_core::analyzer::structural::callable::CallableRejectionReason;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::FormalSubtypeRelations;
 
 pub(crate) static KOTLIN_CALL_APPLICABILITY_ADAPTER: KotlinCallApplicabilityAdapter =
     KotlinCallApplicabilityAdapter;
@@ -48,6 +47,61 @@ pub(crate) static KOTLIN_CALL_APPLICABILITY_ADAPTER: KotlinCallApplicabilityAdap
 pub(crate) struct KotlinCallApplicabilityAdapter;
 
 impl CallApplicabilityAdapter for KotlinCallApplicabilityAdapter {
+    fn reference_frontier_conversion(
+        &self,
+        evaluation: &mut FactEvaluation<'_, '_>,
+        operand_slots: [SemanticId; 2],
+        target: ResolutionTypeRef,
+        states: &StateMap,
+    ) -> Result<Option<ReferenceConversion>> {
+        let Some(state) = states.get(&operand_slots[0]) else {
+            return Ok(Some(ReferenceConversion::Unproven));
+        };
+        if state.completion() != &ResolutionCompletion::Complete
+            || state.possible_values().len() < 2
+        {
+            return Ok(Some(ReferenceConversion::Unproven));
+        }
+        let mut aggregate = None;
+        for value in state.possible_values() {
+            let ResolutionSlotValue::Runtime { ty, .. } = value else {
+                return Ok(Some(ReferenceConversion::Unproven));
+            };
+            let conversion = if *ty == target {
+                ReferenceConversion::Proven
+            } else {
+                if ty.indirection() != 0
+                    || target.indirection() != 0
+                    || ty.reference_indirection() != target.reference_indirection()
+                {
+                    return Ok(Some(ReferenceConversion::Unproven));
+                }
+                let Some(conversion) =
+                    evaluation.kotlin_reference_conversion(operand_slots, *ty, target, states)?
+                else {
+                    return Ok(None);
+                };
+                conversion
+            };
+            aggregate = Some(match aggregate {
+                None => conversion,
+                Some(previous) if previous == conversion => conversion,
+                Some(_) => ReferenceConversion::Unproven,
+            });
+        }
+        Ok(Some(aggregate.unwrap_or(ReferenceConversion::Unproven)))
+    }
+
+    fn reference_conversion(
+        &self,
+        evaluation: &mut FactEvaluation<'_, '_>,
+        operand_slots: [SemanticId; 2],
+        source: ResolutionTypeRef,
+        target: ResolutionTypeRef,
+        states: &StateMap,
+    ) -> Result<Option<ReferenceConversion>> {
+        evaluation.kotlin_reference_conversion(operand_slots, source, target, states)
+    }
     fn implicit_receiver_lookup(&self) -> Option<ImplicitReceiverLookup> {
         Some(ImplicitReceiverLookup::FirstApplicable)
     }
@@ -148,16 +202,12 @@ impl CallApplicabilityAdapter for KotlinCallApplicabilityAdapter {
         true
     }
 
-    fn type_in_call_position(&self) -> TypeInCallPosition {
-        TypeInCallPosition::Constructors
-    }
-
     fn map_arguments(
         &self,
         call: &LoweredCallApplicabilityObligation,
         signature: &LoweredCallableSignatureProperty,
     ) -> MappingAssessment {
-        brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::map_call_shape(
+        brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::map_call_shape(
             call,
             signature,
             true,
@@ -174,7 +224,7 @@ impl CallApplicabilityAdapter for KotlinCallApplicabilityAdapter {
         call: &LoweredCallApplicabilityObligation,
         signature: &LoweredCallableSignatureProperty,
         call_inventory_complete: bool,
-        _previous_answers: &AnswerMap,
+        previous_answers: &AnswerMap,
         previous_states: &StateMap,
         completion: &mut ResolutionCompletion,
     ) -> Result<Option<CandidateAssessment>> {
@@ -198,6 +248,7 @@ impl CallApplicabilityAdapter for KotlinCallApplicabilityAdapter {
                     signature,
                     &bindings,
                     used_vararg,
+                    previous_answers,
                     previous_states,
                     completion,
                 )?
@@ -231,7 +282,7 @@ impl CallApplicabilityAdapter for KotlinCallApplicabilityAdapter {
         signature: &LoweredCallableSignatureProperty,
         states: &StateMap,
     ) -> Option<ResolutionCompletion> {
-        brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::unresolved_argument_conversion_completion(
+        brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::unresolved_argument_conversion_completion(
             assessment, call, signature, states,
         )
     }
@@ -252,7 +303,7 @@ impl CallApplicabilityAdapter for KotlinCallApplicabilityAdapter {
         right: ConversionEvidence,
         subtype_relations: &FormalSubtypeRelations,
     ) -> PartialOrder {
-        brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::compare_formal_types(
+        brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::compare_formal_types(
             left, right, subtype_relations,
         )
     }

@@ -1,82 +1,12 @@
 //! Request-local interface families from selected Go facts, never pair rows.
 use super::*;
 use crate::analyzer::resolution::{GoInterfaceSatisfaction, GoMethodSatisfaction};
+use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
 use rusqlite::{OptionalExtension, params};
 
-#[derive(Clone, Debug)]
-#[doc(hidden)]
-pub struct GoFamilyInterface {
-    pub(crate) owner: SemanticId,
-    #[doc(hidden)]
-    pub name: String,
-    pub(crate) package_id: i64,
-    pub(crate) methods: Vec<SemanticId>,
-    /// The interface declares the queried name itself, rather than reaching
-    /// the family only through its embedding clause.
-    pub(crate) declares_target: bool,
-    #[doc(hidden)]
-    pub outcome: GoMethodSatisfaction,
-}
+pub use brokk_bifrost_resolution::operation::go::GoFamilyInterface;
 
-impl GoFamilyInterface {
-    /// Whether this interface has a known route to the queried method: it
-    /// declares the name itself, or a resolved embedding promoted it.
-    #[doc(hidden)]
-    pub fn has_known_target_route(&self) -> bool {
-        self.declares_target || !self.methods.is_empty()
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-#[doc(hidden)]
-pub struct GoMethodFamily {
-    #[doc(hidden)]
-    pub interfaces: Vec<GoFamilyInterface>,
-}
-
-impl GoMethodFamily {
-    #[doc(hidden)]
-    pub fn contains(&self, method: SemanticId) -> bool {
-        self.interfaces.iter().any(|interface| {
-            interface.outcome == GoMethodSatisfaction::Satisfies
-                && interface.methods.contains(&method)
-        })
-    }
-
-    pub(crate) fn packages(&self) -> Vec<i64> {
-        let mut packages = self
-            .interfaces
-            .iter()
-            .filter(|interface| interface.outcome == GoMethodSatisfaction::Satisfies)
-            .map(|interface| interface.package_id)
-            .collect::<Vec<_>>();
-        packages.sort_unstable();
-        packages.dedup();
-        packages
-    }
-
-    #[doc(hidden)]
-    pub fn rename_refusal(&self) -> Option<(&'static str, String)> {
-        if self.interfaces.is_empty() {
-            return None;
-        }
-        let proven = self
-            .interfaces
-            .iter()
-            .any(|interface| interface.outcome == GoMethodSatisfaction::Satisfies);
-        Some((
-            if proven {
-                "interface_method_coupling"
-            } else {
-                "unknown_interface_method_coupling"
-            },
-            format!(
-                "native Go rename cannot rename one member of an interface method family: {:?}",
-                self.interfaces
-            ),
-        ))
-    }
-}
+pub use brokk_bifrost_resolution::operation::go::GoMethodFamily;
 
 impl SelectedResolutionOperation<'_, '_> {
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -179,8 +109,8 @@ impl SelectedResolutionOperation<'_, '_> {
             }
         };
         let blueprint = match self.ready.collect_blueprint(context, cancellation)? {
-            SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-            SelectedFactOperationBlueprintConstruction::Cancelled { .. } => {
+            ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+            ConcreteFactOperationBlueprintConstruction::Cancelled { .. } => {
                 return Err(StoreError::new("Go method family was cancelled"));
             }
         };

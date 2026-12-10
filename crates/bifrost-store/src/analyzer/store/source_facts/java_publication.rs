@@ -1,5 +1,9 @@
-//! Relational publication of Java declaration type syntax.
+//! Publication of Java declaration type syntax as one JSONB arena per blob.
 
+use crate::analyzer::store::source_facts::{
+    SourceManifestLanguage, require_source_manifest_inputs,
+};
+use brokk_bifrost_core::analyzer::store_error::StoreError;
 use brokk_bifrost_core::cancellation::CancellationToken;
 
 use crate::analyzer::store::source_facts::check_cancelled;
@@ -8,12 +12,13 @@ use crate::analyzer::store::Result;
 
 use crate::analyzer::store::source_facts::SourceFactStorage;
 
+use crate::analyzer::store::source_facts::arena_json::{Value, insert_arena, json};
 use crate::analyzer::store::usize_to_i64;
 use brokk_bifrost_core::analyzer::java_facts::*;
 use brokk_bifrost_core::analyzer::parsed_file::ParsedSourceFacts;
 use rusqlite::{Transaction, params};
 
-pub static SOURCE_STORAGE: SourceFactStorage = SourceFactStorage {
+pub(crate) static SOURCE_STORAGE: SourceFactStorage = SourceFactStorage {
     cost: |source| source.java.as_ref().map(cost),
     insert,
 };
@@ -54,6 +59,124 @@ pub fn cost(facts: &JavaSourceFacts) -> (usize, usize) {
     (rows, bytes)
 }
 
+pub(crate) const JAVA_ARENA_INSERT_SQL: &str =
+    "INSERT INTO source_java_arenas(blob_id, payload_jsonb) VALUES(?1, jsonb(?2))";
+
+fn encode_type(fact: &JavaTypeSyntaxFact) -> Value {
+    let occurrence = fact.occurrence.get();
+    match &fact.shape {
+        JavaTypeSyntaxShape::Named { name, parameter } => json!([
+            occurrence,
+            0,
+            parameter.map(|id| id.get()),
+            name.is_absolute(),
+            name.path(),
+            name.lexical_scope(),
+        ]),
+        JavaTypeSyntaxShape::Generic { base, arguments } => json!([
+            occurrence,
+            1,
+            base.get(),
+            arguments.iter().map(|id| id.get()).collect::<Vec<_>>(),
+        ]),
+        JavaTypeSyntaxShape::Array {
+            element,
+            dimensions,
+        } => json!([occurrence, 2, element.get(), dimensions]),
+        JavaTypeSyntaxShape::Annotated(inner) => json!([occurrence, 3, inner.get()]),
+        JavaTypeSyntaxShape::NonNominal => json!([occurrence, 4]),
+        JavaTypeSyntaxShape::Unknown => json!([occurrence, 5]),
+    }
+}
+
+/// `[types, type_parameters, callable_returns, local_types, anonymous_returns,
+/// declaration_owners]`, each a positional array:
+/// * types, in arena order (the array index is the type id); the second
+///   element is the kind and selects the remaining elements:
+///   named `[occurrence_id, 0, parameter_declaration_id_or_null, absolute,
+///   path, lexical_scope]`, generic `[occurrence_id, 1, base_type_id,
+///   argument_type_ids]`, array `[occurrence_id, 2, element_type_id,
+///   dimensions]`, annotated `[occurrence_id, 3, inner_type_id]`,
+///   non-nominal `[occurrence_id, 4]` and unknown `[occurrence_id, 5]`;
+///   `path` and `lexical_scope` are arrays of nonempty names;
+/// * type parameter `[declaration_id, owner_declaration_id, ordinal, name,
+///   bound_type_ids]`;
+/// * callable return `[callable_declaration_id, type_id_or_null]`;
+/// * local type `[declaration_id, lexical_scope_occurrence_id]`;
+/// * anonymous return `[callable_declaration_id, status, entries]` where
+///   status is 0 (all anonymous) or 1 (unknown) and an entry is
+///   `[return_occurrence_id, object_creation_occurrence_id, declared_type_id]`;
+/// * declaration owner `[declaration_id, owner_declaration_id]`.
+///
+/// Every list keyed by declaration is written in ascending declaration order,
+/// which the old child tables returned through their primary keys, and the
+/// decoder requires it. Every text value in the payload is a counted name, so
+/// the payload bytes are the UTF-8 length of all text values (see `cost` and
+/// the `source_java_declaration_costs` view).
+pub(crate) fn encode_arena(facts: &JavaSourceFacts) -> Value {
+    fn ascending_by<T, K: Ord + Copy>(items: &[T], key: impl Fn(&T) -> K) -> Vec<&T> {
+        let mut sorted: Vec<&T> = items.iter().collect();
+        sorted.sort_by_key(|item| key(*item));
+        sorted
+    }
+    let types: Vec<Value> = facts.types.iter().map(encode_type).collect();
+    let type_parameters: Vec<Value> = ascending_by(&facts.type_parameters, |fact| fact.declaration)
+        .into_iter()
+        .map(|fact| {
+            json!([
+                fact.declaration.get(),
+                fact.owner.get(),
+                fact.ordinal,
+                fact.name,
+                fact.bounds.iter().map(|id| id.get()).collect::<Vec<_>>(),
+            ])
+        })
+        .collect();
+    let callable_returns: Vec<Value> = ascending_by(&facts.callable_returns, |fact| fact.callable)
+        .into_iter()
+        .map(|fact| json!([fact.callable.get(), fact.ty.map(|id| id.get())]))
+        .collect();
+    let local_types: Vec<Value> = ascending_by(&facts.local_types, |fact| fact.declaration)
+        .into_iter()
+        .map(|fact| json!([fact.declaration.get(), fact.lexical_scope.get()]))
+        .collect();
+    let anonymous_returns: Vec<Value> =
+        ascending_by(&facts.anonymous_returns, |fact| fact.callable)
+            .into_iter()
+            .map(|fact| {
+                let status = match fact.status {
+                    JavaAnonymousReturnStatus::AllAnonymous => 0,
+                    JavaAnonymousReturnStatus::Unknown => 1,
+                };
+                let entries: Vec<Value> = fact
+                    .returns
+                    .iter()
+                    .map(|entry| {
+                        json!([
+                            entry.return_occurrence.get(),
+                            entry.object_creation_occurrence.get(),
+                            entry.declared_type.get(),
+                        ])
+                    })
+                    .collect();
+                json!([fact.callable.get(), status, entries])
+            })
+            .collect();
+    let declaration_owners: Vec<Value> =
+        ascending_by(&facts.declaration_owners, |(declaration, _)| *declaration)
+            .into_iter()
+            .map(|(declaration, owner)| json!([declaration.get(), owner.get()]))
+            .collect();
+    json!([
+        types,
+        type_parameters,
+        callable_returns,
+        local_types,
+        anonymous_returns,
+        declaration_owners,
+    ])
+}
+
 fn insert(
     tx: &Transaction<'_>,
     blob_id: i64,
@@ -63,177 +186,24 @@ fn insert(
     let Some(facts) = &source.java else {
         return Ok(());
     };
-    assert!(
-        facts.valid_links(&source.occurrences),
-        "invalid Java source links: {facts:?}"
-    );
-    let mut types = tx.prepare_cached("INSERT INTO source_java_types
-        (blob_id,type_id,occurrence_id,kind,child_id,parameter_declaration_id,absolute,array_dimensions)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
-    let mut names = tx.prepare_cached(
-        "INSERT INTO source_java_type_names
-        (blob_id,type_id,axis,ordinal,name) VALUES(?1,?2,?3,?4,?5)",
-    )?;
-    let mut arguments = tx.prepare_cached(
-        "INSERT INTO source_java_type_arguments
-        (blob_id,type_id,ordinal,child_id) VALUES(?1,?2,?3,?4)",
-    )?;
-    for (index, fact) in facts.types.iter().enumerate() {
-        check_cancelled(cancellation)?;
-        let (kind, child, parameter, absolute, dimensions) = match &fact.shape {
-            JavaTypeSyntaxShape::Named { name, parameter } => {
-                (0, None, *parameter, Some(name.is_absolute()), None)
-            }
-            JavaTypeSyntaxShape::Generic { base, .. } => (1, Some(*base), None, None, None),
-            JavaTypeSyntaxShape::Array {
-                element,
-                dimensions,
-            } => (2, Some(*element), None, None, Some(*dimensions)),
-            JavaTypeSyntaxShape::Annotated(inner) => (3, Some(*inner), None, None, None),
-            JavaTypeSyntaxShape::NonNominal => (4, None, None, None, None),
-            JavaTypeSyntaxShape::Unknown => (5, None, None, None, None),
-        };
-        types.execute(params![
-            blob_id,
-            usize_to_i64(index)?,
-            fact.occurrence.get(),
-            kind,
-            child.map(JavaSourceTypeId::get),
-            parameter.map(|id| id.get()),
-            absolute,
-            dimensions
-        ])?;
-        match &fact.shape {
-            JavaTypeSyntaxShape::Named { name, .. } => {
-                for (axis, parts) in [(0, name.path()), (1, name.lexical_scope())] {
-                    for (ordinal, name) in parts.iter().enumerate() {
-                        check_cancelled(cancellation)?;
-                        names.execute(params![
-                            blob_id,
-                            usize_to_i64(index)?,
-                            axis,
-                            usize_to_i64(ordinal)?,
-                            name
-                        ])?;
-                    }
-                }
-            }
-            JavaTypeSyntaxShape::Generic {
-                arguments: children,
-                ..
-            } => {
-                for (ordinal, child) in children.iter().enumerate() {
-                    check_cancelled(cancellation)?;
-                    arguments.execute(params![
-                        blob_id,
-                        usize_to_i64(index)?,
-                        usize_to_i64(ordinal)?,
-                        child.get()
-                    ])?;
-                }
-            }
-            _ => {}
-        }
+    if !facts.valid_links(&source.occurrences) {
+        return Err(StoreError::corrupt(format!(
+            "Java source manifest for blob {blob_id} has invalid ordered syntax or ownership: {facts:?}"
+        )));
     }
-    drop((types, names, arguments));
-    let mut parameters = tx.prepare_cached(
-        "INSERT INTO source_java_type_parameters
-        (blob_id,declaration_id,owner_declaration_id,ordinal,name) VALUES(?1,?2,?3,?4,?5)",
-    )?;
-    let mut bounds = tx.prepare_cached(
-        "INSERT INTO source_java_type_bounds
-        (blob_id,declaration_id,ordinal,type_id) VALUES(?1,?2,?3,?4)",
-    )?;
-    for fact in &facts.type_parameters {
-        check_cancelled(cancellation)?;
-        parameters.execute(params![
-            blob_id,
-            fact.declaration.get(),
-            fact.owner.get(),
-            fact.ordinal,
-            fact.name
-        ])?;
-        for (ordinal, bound) in fact.bounds.iter().enumerate() {
-            check_cancelled(cancellation)?;
-            bounds.execute(params![
-                blob_id,
-                fact.declaration.get(),
-                usize_to_i64(ordinal)?,
-                bound.get()
-            ])?;
-        }
-    }
-    drop((parameters, bounds));
-    let mut statement = tx.prepare_cached(
-        "INSERT INTO source_java_callable_returns
-        (blob_id,declaration_id,type_id) VALUES(?1,?2,?3)",
-    )?;
-    for fact in &facts.callable_returns {
-        check_cancelled(cancellation)?;
-        statement.execute(params![
-            blob_id,
-            fact.callable.get(),
-            fact.ty.map(JavaSourceTypeId::get)
-        ])?;
-    }
-    drop(statement);
-    let mut statement = tx.prepare_cached(
-        "INSERT INTO source_java_local_types(
-           blob_id, declaration_id, lexical_scope_occurrence_id, lexical_scope_start_byte, lexical_scope_end_byte
-         ) VALUES(?1, ?2, ?3, ?4, ?5)",
-    )?;
-    for fact in &facts.local_types {
-        check_cancelled(cancellation)?;
-        let inline_lexical_scope_occurrence = source.occurrences.occurrence(fact.lexical_scope);
-        statement.execute(params![
-            blob_id,
-            fact.declaration.get(),
-            fact.lexical_scope.get(),
-            usize_to_i64(inline_lexical_scope_occurrence.range.start_byte)?,
-            usize_to_i64(inline_lexical_scope_occurrence.range.end_byte)?,
-        ])?;
-    }
-    drop(statement);
-    let mut statement = tx.prepare_cached(
-        "INSERT INTO source_java_anonymous_returns
-        (blob_id,declaration_id,status) VALUES(?1,?2,?3)",
-    )?;
-    let mut entries = tx.prepare_cached(
-        "INSERT INTO source_java_anonymous_return_entries
-        (blob_id,declaration_id,ordinal,return_occurrence_id,object_occurrence_id,type_id)
-        VALUES(?1,?2,?3,?4,?5,?6)",
-    )?;
-    for fact in &facts.anonymous_returns {
-        check_cancelled(cancellation)?;
-        let status = match fact.status {
-            JavaAnonymousReturnStatus::AllAnonymous => 0,
-            JavaAnonymousReturnStatus::Unknown => 1,
-        };
-        statement.execute(params![blob_id, fact.callable.get(), status])?;
-        for (ordinal, entry) in fact.returns.iter().enumerate() {
-            check_cancelled(cancellation)?;
-            entries.execute(params![
-                blob_id,
-                fact.callable.get(),
-                usize_to_i64(ordinal)?,
-                entry.return_occurrence.get(),
-                entry.object_creation_occurrence.get(),
-                entry.declared_type.get()
-            ])?;
-        }
-    }
-    drop((statement, entries));
-    let mut statement = tx.prepare_cached(
-        "INSERT INTO source_java_declaration_owners
-        (blob_id,declaration_id,owner_declaration_id) VALUES(?1,?2,?3)",
-    )?;
-    for (declaration, owner) in &facts.declaration_owners {
-        check_cancelled(cancellation)?;
-        statement.execute(params![blob_id, declaration.get(), owner.get()])?;
-    }
-    drop(statement);
+    let payload = encode_arena(facts);
+    super::java::decode_arena(&payload)?;
+    check_cancelled(cancellation)?;
+    insert_arena(tx, JAVA_ARENA_INSERT_SQL, blob_id, "Java source", &payload)?;
     let (rows, bytes) = cost(facts);
-    tx.execute("INSERT INTO source_java_declaration_manifests(blob_id,facts_version,logical_rows,payload_bytes)
-        VALUES(?1,?2,?3,?4)",params![blob_id,JAVA_SOURCE_FACTS_VERSION,usize_to_i64(rows)?,usize_to_i64(bytes)?])?;
+    require_source_manifest_inputs(
+        tx,
+        SourceManifestLanguage::JavaDeclarations,
+        blob_id,
+        JAVA_SOURCE_FACTS_VERSION,
+        usize_to_i64(rows)?,
+        usize_to_i64(bytes)?,
+    )?;
+    tx.execute("INSERT INTO source_language_manifests(family, blob_id,facts_version,logical_rows,payload_bytes) VALUES(3, ?1,?2,?3,?4)",params![blob_id,JAVA_SOURCE_FACTS_VERSION,usize_to_i64(rows)?,usize_to_i64(bytes)?])?;
     Ok(())
 }

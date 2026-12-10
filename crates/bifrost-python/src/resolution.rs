@@ -2,11 +2,12 @@
 //! separate: a known binding slot is not proof of an initialized value.
 
 use crate::bindings::{
-    PythonLexicalScopeInventory, collect_binding_targets, is_comprehension,
+    PythonLexicalScopeInventory, collect_binding_targets, is_comprehension, python_semantic_name,
     python_type_parameter_binder_node, python_type_parameters,
 };
 use crate::syntax::{
-    python_keyword_argument_label, python_node_is_in_annotation, python_parameter_node,
+    python_is_identifier, python_keyword_argument_label, python_node_is_in_annotation,
+    python_parameter_node,
 };
 use brokk_bifrost_core::analyzer::CodeUnit;
 use brokk_bifrost_core::analyzer::model::DeclarationKind;
@@ -20,6 +21,7 @@ use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
 
 mod exports;
+pub use exports::python_curated_exports;
 mod guards;
 mod imports;
 mod temporal;
@@ -137,21 +139,7 @@ impl Producer<'_, '_> {
     /// occurrence/declaration bridge retains the original public spelling.
     /// Header expressions execute outside the class body being defined.
     fn semantic_name(&mut self, node: Node<'_>) -> Option<ResolutionNameId> {
-        let text = &self.source[node.byte_range()];
-        let lookup = if text.starts_with("__") && !text.ends_with("__") && !text.contains('.') {
-            find_ancestor(node, |class| {
-                class.kind() == "class_definition"
-                    && class.child_by_field_name("body").is_some_and(|body| {
-                        body.start_byte() <= node.start_byte() && node.end_byte() <= body.end_byte()
-                    })
-            })
-            .and_then(|class| class.child_by_field_name("name"))
-            .map(|class| self.source[class.byte_range()].trim_start_matches('_'))
-            .filter(|class| !class.is_empty())
-            .map_or_else(|| text.to_owned(), |class| format!("_{class}{text}"))
-        } else {
-            text.to_owned()
-        };
+        let lookup = python_semantic_name(node, self.source);
         self.facts.intern_name(&mut self.names, &lookup)
     }
 
@@ -211,6 +199,9 @@ pub(super) fn produce<'source, 'unit>(
     let mut pending = vec![(root, None, None, None)];
     let mut node_guards = HashMap::default();
     let mut iterable_scopes = HashMap::default();
+    // Annotation scopes contain the expressions they evaluate, so a lambda or
+    // comprehension there nests under the annotation scope it continues into.
+    let mut annotation_roots = HashSet::default();
     let mut nodes = Vec::new();
     // Scope creation and evaluation routing are independent of slot allocation.
     while let Some((node, containing, evaluating, guard)) = pending.pop() {
@@ -218,6 +209,11 @@ pub(super) fn produce<'source, 'unit>(
             continue;
         }
         let evaluating = iterable_scopes.get(&node.id()).copied().or(evaluating);
+        let containing = if annotation_roots.contains(&node.id()) {
+            evaluating
+        } else {
+            containing
+        };
         let mut body_parent = containing;
         let mut body_evaluation = evaluating;
         // Annotation evaluation can see class locals. Runtime bodies use a
@@ -245,6 +241,7 @@ pub(super) fn produce<'source, 'unit>(
             scopes[runtime.index()].node = formals;
             formal_lists.insert(formals.id());
             iterable_scopes.insert(formals.id(), annotation);
+            annotation_roots.insert(formals.id());
             let mut formal_names = HashSet::default();
             for formal in named_children_iter(formals).filter(|formal| !formal.is_extra()) {
                 if let Some(token) = python_type_parameter_binder_node(formal) {
@@ -262,12 +259,14 @@ pub(super) fn produce<'source, 'unit>(
                 for param in named_children_iter(params) {
                     if let Some(annotation_node) = param.child_by_field_name("type") {
                         iterable_scopes.insert(annotation_node.id(), annotation);
+                        annotation_roots.insert(annotation_node.id());
                     }
                 }
             }
             for field in ["return_type", "superclasses", "right"] {
                 if let Some(expression) = node.child_by_field_name(field) {
                     iterable_scopes.insert(expression.id(), annotation);
+                    annotation_roots.insert(expression.id());
                 }
             }
             body_parent = Some(runtime);
@@ -277,6 +276,7 @@ pub(super) fn produce<'source, 'unit>(
             let annotation = p.scope(&mut scopes, node, evaluating, ResolutionScopeKind::Block);
             if let Some(rhs) = node.child_by_field_name("right") {
                 iterable_scopes.insert(rhs.id(), annotation);
+                annotation_roots.insert(rhs.id());
             }
         }
         let creates = containing.is_none()
@@ -396,9 +396,25 @@ pub(super) fn produce<'source, 'unit>(
                     true
                 })
                 .expect("unbounded inventory");
-            scope.globals = inventory.global_names().map(str::to_owned).collect();
-            scope.nonlocals = inventory.nonlocal_names().map(str::to_owned).collect();
             scope.bindings.extend(inventory.binding_nodes());
+        }
+    }
+    // Resolution owns compiler-visible directive keys. The shared lexical
+    // inventory remains authored so ordinary source identities stay unchanged.
+    let mut private_global_directives = HashSet::default();
+    for &node in &nodes {
+        let scope = node_scopes[&node.id()];
+        let names = match node.kind() {
+            "global_statement" => &mut scopes[scope.index()].globals,
+            "nonlocal_statement" => &mut scopes[scope.index()].nonlocals,
+            _ => continue,
+        };
+        for token in named_children_iter(node).filter(|child| child.kind() == "identifier") {
+            let name = python_semantic_name(token, source);
+            if node.kind() == "global_statement" && name.as_ref() != &source[token.byte_range()] {
+                private_global_directives.insert((scope, name.to_string()));
+            }
+            names.insert(name.into_owned());
         }
     }
     // Slots are allocated after the entire function/module inventories exist.
@@ -412,8 +428,8 @@ pub(super) fn produce<'source, 'unit>(
             if !binding_tokens.insert(token.id()) {
                 continue;
             }
-            let name = source[token.byte_range()].to_owned();
             let operation = binding_operation(token).1;
+            let name = python_semantic_name(token, source).into_owned();
             if operation.kind() == "named_expression" && invalid_walrus(operation, &name, source) {
                 p.gap(
                     token,
@@ -500,7 +516,74 @@ pub(super) fn produce<'source, 'unit>(
             ResolutionNamespace::Value,
         );
         let (kind, operation) = binding_operation(token);
+        let semantic = python_semantic_name(token, source);
+        let unsupported_source_bridge = !matches!(
+            kind,
+            ResolutionBindingEventKind::Delete | ResolutionBindingEventKind::Annotation
+        ) && scope != slot_scope
+            && p.facts.scopes[slot_scope.index()].kind == ResolutionScopeKind::CompilationUnit
+            && (semantic.as_ref() != &source[token.byte_range()]
+                || private_global_directives.contains(&(scope, semantic.into_owned())));
         let authored = match kind {
+            _ if unsupported_source_bridge => {
+                let name = p.semantic_name(token).expect("binding target identifier");
+                p.facts
+                    .add_gap(target, ResolutionGapKind::UnsupportedScopeOrBinder);
+                p.facts.add_route_gap(
+                    target,
+                    ResolutionRouteGap::UnknownBinder {
+                        scope: slot_scope,
+                        name: Some(name),
+                        namespace: Some(ResolutionNamespace::Value),
+                        may_publish: true,
+                    },
+                );
+                if matches!(
+                    kind,
+                    ResolutionBindingEventKind::Function | ResolutionBindingEventKind::Class
+                ) {
+                    // The callable/class body still needs its owner identity,
+                    // but that owner must not bridge to the legacy CodeUnit.
+                    let (site_kind, namespace) = if kind == ResolutionBindingEventKind::Function {
+                        (
+                            ResolutionSiteKind::CallableDeclaration,
+                            ResolutionNamespace::Callable,
+                        )
+                    } else {
+                        (
+                            ResolutionSiteKind::TypeDeclaration,
+                            ResolutionNamespace::Type,
+                        )
+                    };
+                    let authored = p.identifier(
+                        token,
+                        scope,
+                        site_kind,
+                        ResolutionIdentifierRole::Declaration,
+                        namespace,
+                    );
+                    p.facts
+                        .add_gap(authored, ResolutionGapKind::UnsupportedScopeOrBinder);
+                    if kind == ResolutionBindingEventKind::Function {
+                        p.facts
+                            .callable_signatures
+                            .push(ResolutionCallableSignatureFact {
+                                callable: authored,
+                                type_parameter_count: 0,
+                                result_types: Vec::new(),
+                            });
+                        p.facts
+                            .add_gap(authored, ResolutionGapKind::UnsupportedCallApplicability);
+                    }
+                    if let Some(owned) = scope_by_node.get(&operation.id()) {
+                        p.facts.scopes[owned.index()].owner = Some(authored);
+                    }
+                    Some(authored)
+                } else {
+                    None
+                }
+            }
+
             ResolutionBindingEventKind::Function | ResolutionBindingEventKind::Class => {
                 let namespace = if kind == ResolutionBindingEventKind::Class {
                     ResolutionNamespace::Type
@@ -589,8 +672,6 @@ pub(super) fn produce<'source, 'unit>(
                         unit: (*unit).clone(),
                     });
                 } else {
-                    // Supported lexical writes have their own source declaration,
-                    // distinct from the binding slot, without requiring a CodeUnit.
                     p.collector.mark_lexical(
                         declaration,
                         binding_presentation_kind(token, p.facts.scopes[slot_scope.index()].kind),
@@ -724,7 +805,9 @@ pub(super) fn produce<'source, 'unit>(
             p.facts.scopes[runtime.index()],
         ));
     }
-    exports::produce(&mut p, &nodes, &node_scopes, &event_by_token);
+    let hazards = crate::source_facts::PythonDynamicHazards::collect_bounded(root, source, || true)
+        .expect("unbounded hazard collection completes");
+    exports::produce(&mut p, &nodes, &node_scopes, &event_by_token, &hazards);
     // File-local facts use a symbolic package anchor; staging joins only
     // package markers and supplies their selected directory.
     p.facts.python_package_path_extensions = crate::package_paths::appended_path_dirs(root, source)
@@ -753,7 +836,7 @@ pub(super) fn produce<'source, 'unit>(
             "global_statement" | "nonlocal_statement" => {
                 for token in named_children_iter(node).filter(|child| child.kind() == "identifier")
                 {
-                    let name = source[token.byte_range()].to_owned();
+                    let name = python_semantic_name(token, source).into_owned();
                     let kind = if node.kind() == "global_statement" {
                         ResolutionBindingDirectiveKind::Global
                     } else {
@@ -813,7 +896,7 @@ pub(super) fn produce<'source, 'unit>(
                     }
                 }
             }
-            "identifier" | "keyword_identifier" if !binding_tokens.contains(&node.id()) => {
+            _ if python_is_identifier(node) && !binding_tokens.contains(&node.id()) => {
                 if node.parent().is_some_and(|parent| {
                     matches!(parent.kind(), "global_statement" | "nonlocal_statement")
                 }) || python_keyword_argument_label(node)
@@ -928,6 +1011,7 @@ pub(super) fn produce<'source, 'unit>(
         &formal_lists,
         &units,
         receiver_fields,
+        &hazards,
     );
     imports::finish(&mut p);
     temporal::finish(
@@ -1100,8 +1184,8 @@ fn invalid_walrus(mut expression: Node<'_>, name: &str, source: &str) -> bool {
                 {
                     if let Some(target) = clause.child_by_field_name("left") {
                         let mut conflict = false;
-                        collect_binding_targets(target, source, &mut || true, |candidate, _| {
-                            conflict |= candidate == name
+                        collect_binding_targets(target, source, &mut || true, |_, token| {
+                            conflict |= python_semantic_name(token, source) == name;
                         })
                         .expect("unbounded comprehension target inventory");
                         if conflict {
@@ -1114,4 +1198,47 @@ fn invalid_walrus(mut expression: Node<'_>, name: &str, source: &str) -> bool {
         expression = ancestor;
     }
     false
+}
+
+#[cfg(test)]
+mod hazard_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#18463: escaped module mappings publish an unknown binder route")]
+    fn escaped_globals_produce_unknown_binder_route() {
+        for (source, expected) in [
+            ("helper(globals() or {})", true),
+            ("x, d = 1, globals()", true),
+            ("globals().__init__(x=1)", true),
+            ("globals().get('x')", false),
+            ("'x' in globals()", false),
+        ] {
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_python::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            let mut collector = PrimarySourceFactCollector::new(source);
+            let (facts, _, _) = produce(
+                tree.root_node(),
+                source,
+                &mut collector,
+                std::iter::empty(),
+                &HashMap::default(),
+            );
+            let found = facts.gaps.iter().any(|gap| {
+                matches!(
+                    gap.route(),
+                    Some(ResolutionRouteGap::UnknownBinder {
+                        name: None,
+                        may_publish: true,
+                        ..
+                    })
+                )
+            });
+            assert_eq!(found, expected, "{source}");
+        }
+    }
 }

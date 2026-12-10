@@ -3,6 +3,7 @@ use crate::analyzer::DependencyPackEcosystem;
 use crate::analyzer::semantic_model::{
     CatalogCandidate, CatalogError, CatalogPackSourceKind, Completeness, GeneratedProductionKey,
     PackExtractionAccounting, Producer, SemanticPackCatalog,
+    catalog::GeneratedProduction,
     producer::{
         read_exact_artifact_while, read_exact_source_set_seekable_while,
         read_exact_source_set_while,
@@ -10,7 +11,7 @@ use crate::analyzer::semantic_model::{
 };
 use crate::hash::{HashSet, set_with_capacity};
 use brokk_bifrost_core::analyzer::external_selection::JdkAliasRefreshOutcome;
-pub use brokk_bifrost_semantic::analyzer::semantic_model::dependency::*;
+pub use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::*;
 use std::sync::{OnceLock, RwLock};
 pub(crate) type CandidateSelection<T> = (Vec<T>, Vec<(String, CatalogError)>);
 
@@ -24,6 +25,10 @@ pub(crate) trait DependencyProviderReads {
         &self,
         digest: &str,
     ) -> Result<Option<PackExtractionAccounting>, CatalogError>;
+    fn provider_requires_loss_receipt(
+        &self,
+        candidate: &CatalogCandidate,
+    ) -> Result<bool, CatalogError>;
 }
 
 /// One ecosystem's dependency resolver.
@@ -51,6 +56,16 @@ pub trait DependencyResolver: Send + Sync {
     /// bounded file acquisition.
     fn is_discovery_membership_candidate(&self, rel_path: &std::path::Path) -> bool {
         self.is_discovery_candidate(rel_path)
+    }
+
+    /// The languages whose presence in the workspace file set this resolver's
+    /// discovery observes, through a read that an added or removed path cannot
+    /// name. A resolver that answers a different dependency for a workspace
+    /// with and without one of these languages lists it here; the carry gate
+    /// then refuses carried evidence across the transition, while an ordinary
+    /// file of an already present language stays a non-candidate.
+    fn discovery_membership_languages(&self) -> &'static [crate::analyzer::Language] {
+        &[]
     }
 
     /// The pack adapter that produces semantic packs from what this resolver
@@ -160,18 +175,47 @@ pub type SemanticPackAcquisitionHook = fn(
     &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
 ) -> Result<(), String>;
 
-pub(crate) static SEMANTIC_PACK_ACQUISITION_HOOK: OnceLock<
-    RwLock<Option<SemanticPackAcquisitionHook>>,
-> = OnceLock::new();
+#[derive(Default)]
+struct AcquisitionHookSlot {
+    hook: Option<SemanticPackAcquisitionHook>,
+    #[cfg(any(test, feature = "test-support"))]
+    catalog_root: Option<std::path::PathBuf>,
+}
 
-pub(crate) fn acquisition_hook_slot() -> &'static RwLock<Option<SemanticPackAcquisitionHook>> {
-    let is_capturing = crate::analyzer::i_analyzer::has_read_attribution_ledgers();
+static SEMANTIC_PACK_ACQUISITION_HOOK: OnceLock<RwLock<AcquisitionHookSlot>> = OnceLock::new();
+
+fn acquisition_hook_slot() -> &'static RwLock<AcquisitionHookSlot> {
     debug_assert!(
-        !is_capturing,
+        !crate::analyzer::i_analyzer::read_attribution_records_reads(|| false),
         "pack acquisition is host setup before captured reads"
     );
 
-    SEMANTIC_PACK_ACQUISITION_HOOK.get_or_init(|| RwLock::new(None))
+    SEMANTIC_PACK_ACQUISITION_HOOK.get_or_init(|| RwLock::new(AcquisitionHookSlot::default()))
+}
+
+#[cfg(all(test, debug_assertions))]
+mod acquisition_guard_tests {
+    use super::acquisition_hook_slot;
+    use crate::analyzer::i_analyzer::ReadAttribution;
+    use crate::analyzer::{MultiAnalyzer, capture_query_reads};
+
+    #[test]
+    fn acquisition_hook_allows_request_without_capture() {
+        let request = ReadAttribution::for_request();
+        let _guard = request.install();
+        acquisition_hook_slot();
+    }
+
+    #[test]
+    #[should_panic(expected = "pack acquisition is host setup before captured reads")]
+    fn acquisition_hook_refuses_request_with_capture() {
+        let analyzer = MultiAnalyzer::default();
+        let request = ReadAttribution::for_request();
+        let _guard = request.install();
+        capture_query_reads(&analyzer, || {
+            acquisition_hook_slot();
+        });
+    }
 }
 
 /// Install or clear the process-wide semantic-pack acquisition hook.
@@ -184,13 +228,39 @@ pub fn set_semantic_pack_acquisition_hook(
     let mut slot = acquisition_hook_slot()
         .write()
         .expect("semantic-pack acquisition hook mutex poisoned");
-    std::mem::replace(&mut *slot, hook)
+    std::mem::replace(
+        &mut *slot,
+        AcquisitionHookSlot {
+            hook,
+            #[cfg(any(test, feature = "test-support"))]
+            catalog_root: None,
+        },
+    )
+    .hook
 }
 
-pub(crate) fn semantic_pack_acquisition_hook() -> Option<SemanticPackAcquisitionHook> {
-    *acquisition_hook_slot()
+fn semantic_pack_acquisition_hook(
+    catalog: &SemanticPackCatalog,
+) -> Option<SemanticPackAcquisitionHook> {
+    let slot = acquisition_hook_slot()
         .read()
-        .expect("semantic-pack acquisition hook mutex poisoned")
+        .expect("semantic-pack acquisition hook mutex poisoned");
+    #[cfg(any(test, feature = "test-support"))]
+    if slot
+        .catalog_root
+        .as_deref()
+        .is_some_and(|root| root != catalog.root())
+    {
+        return None;
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = catalog;
+    slot.hook
+}
+
+// Artifactless blocked evidence is a complete exclusion, not a missing pack.
+fn terminal_blocked_dependency(dependency: &ResolvedDependency) -> bool {
+    dependency.artifacts.is_empty() && dependency.evidence.authored_block.is_some()
 }
 
 // Keep full preparation and the installed stage on the same curated route.
@@ -200,8 +270,11 @@ fn selects_curated_dependency_pack(
     dependency: &ResolvedDependency,
     release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
 ) -> Result<bool, CatalogError> {
-    if adapter.installed_packs_only(dependency) {
+    if terminal_blocked_dependency(dependency) || adapter.installed_packs_only(dependency) {
         return Ok(true);
+    }
+    if dependency.evidence.authored_block.is_some() {
+        return Ok(false);
     }
     if !adapter.reviewed_pack_supersedes_production(dependency) {
         return Ok(false);
@@ -218,9 +291,9 @@ fn selects_curated_dependency_pack(
 /// same, and its coverage is partial. `dependency_gaps` derives that as a
 /// deterministic `PartialCoverage` gap from the active shard's manifest
 /// completeness, which is replayable through `ReadKey::Models` and
-/// deduplicated with the shard's own gap. `pack_is_activation_ready` is true
-/// for every complete manifest, so uncertified accounting always means a
-/// partial one and that derivation covers it.
+/// deduplicated with the shard's own gap. Complete JVM extractions without a
+/// certified receipt are also prepared as partial; their active surfaces must
+/// independently consult the receipt because the manifest remains complete.
 fn activate_installed_pack(
     installed: PreparedInstalledDependencyPack,
     evidence: &mut Vec<crate::analyzer::semantic_model::runtime::SemanticModelActivationEvidence>,
@@ -273,12 +346,51 @@ pub fn prepare_dependency_semantic_packs_for_release(
     cancellation: Option<&CancellationToken>,
     release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
 ) -> DependencyPackPreparationOutcome {
+    prepare_dependency_semantic_packs_with_installed_route(
+        catalog,
+        adapter,
+        dependencies,
+        limits,
+        cancellation,
+        release_selection,
+        |_| false,
+    )
+}
+
+/// Prepare one request, routing additional dependencies to installed packs only.
+pub fn prepare_dependency_semantic_packs_with_installed_route(
+    catalog: &SemanticPackCatalog,
+    adapter: &dyn DependencyPackAdapter,
+    dependencies: &[ResolvedDependency],
+    limits: &DependencyPackLimits,
+    cancellation: Option<&CancellationToken>,
+    release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    installed_only: impl Fn(&ResolvedDependency) -> bool,
+) -> DependencyPackPreparationOutcome {
+    let truncated = dependencies.len() > limits.max_dependencies;
+    let dependencies = &dependencies[..dependencies.len().min(limits.max_dependencies)];
     // Diagnose obsolete metadata before routing or cache hits can hide it.
     // This is an indexed dependency-coordinate read, not an artifact read.
     let mut revision_diagnostics = BoundedDependencyDiagnostics::new(limits);
-    for dependency in dependencies.iter().take(limits.max_dependencies) {
+    if truncated {
+        revision_diagnostics.error(
+            "limit.dependencies",
+            None,
+            None,
+            format!(
+                "dependency count exceeds configured limit {}",
+                limits.max_dependencies
+            ),
+        );
+    }
+    for dependency in dependencies {
         if is_cancelled(cancellation) {
             break;
+        }
+        // Installed-only rows are probed by the installed route itself, and
+        // blocked artifactless rows are terminal evidence with no producer.
+        if terminal_blocked_dependency(dependency) || installed_only(dependency) {
+            continue;
         }
         if let Err(error) = record_obsolete_dependency_candidates(
             catalog,
@@ -298,6 +410,7 @@ pub fn prepare_dependency_semantic_packs_for_release(
         let (diagnostics, suppressed) = combined.finish();
         outcome.diagnostics = diagnostics;
         outcome.suppressed_diagnostics += suppressed;
+        outcome.complete &= !truncated;
         outcome
     };
     let routes = dependencies
@@ -305,8 +418,9 @@ pub fn prepare_dependency_semantic_packs_for_release(
         // A failed lookup takes the curated route so that full preparation
         // reports it there, instead of producing a second symbol owner.
         .map(|dependency| {
-            selects_curated_dependency_pack(catalog, adapter, dependency, release_selection)
-                .unwrap_or(true)
+            installed_only(dependency)
+                || selects_curated_dependency_pack(catalog, adapter, dependency, release_selection)
+                    .unwrap_or(true)
         })
         .collect::<Vec<_>>();
     if !routes.contains(&true) {
@@ -815,7 +929,7 @@ fn prepare_produced_dependency_semantic_packs(
             cancelled = true;
             break;
         }
-        let production_lock = match catalog.generated_production_lock(&key) {
+        let mut production_lock = match catalog.generated_production_lock(&key) {
             Ok(lock) => lock,
             Err(error) => {
                 diagnostics.catalog(Some(&dependency.id), "production.lock", error);
@@ -898,7 +1012,7 @@ fn prepare_produced_dependency_semantic_packs(
             }
         }
 
-        if let Some(acquire) = semantic_pack_acquisition_hook() {
+        if let Some(acquire) = semantic_pack_acquisition_hook(catalog) {
             if is_cancelled(cancellation) {
                 cancelled = true;
                 break;
@@ -1065,19 +1179,41 @@ fn prepare_produced_dependency_semantic_packs(
             let _scope = crate::profiling::scope_with(|| {
                 format!("semantic_pack.install[{}]", dependency.id)
             });
-            match exact_go_source.as_ref() {
-                Some(source) => catalog.install_generated_with_exact_go_source(
+            if crate::analyzer::semantic_model::producer::generated_requires_loss_receipt(
+                &production.compiled.manifest.language,
+                production.compiled.manifest.schema_version,
+            ) || production.loss_report.exhaustive
+                || !production.loss_report.losses.is_empty()
+            {
+                let error_count = u64::try_from(production.diagnostics.iter().filter(|d| d.severity == crate::analyzer::semantic_model::ProducerDiagnosticSeverity::Error).count()).unwrap_or(u64::MAX);
+                let suppressed_count =
+                    u64::try_from(production.suppressed_diagnostics.total()).unwrap_or(u64::MAX);
+                catalog.install_generated_accounted_typed(
                     &production.key,
                     &production.compiled,
-                    source.artifact,
-                    &source.packages,
                     &verified_raw_slots(&exact_artifacts),
-                ),
-                None => catalog.install_generated(
-                    &production.key,
-                    &production.compiled,
-                    &verified_raw_slots(&exact_artifacts),
-                ),
+                    &production.loss_report,
+                    error_count,
+                    suppressed_count,
+                    exact_go_source
+                        .as_ref()
+                        .map(|source| (source.artifact, source.packages.as_slice())),
+                )
+            } else {
+                match exact_go_source.as_ref() {
+                    Some(source) => catalog.install_generated_with_exact_go_source(
+                        &production.key,
+                        &production.compiled,
+                        source.artifact,
+                        &source.packages,
+                        &verified_raw_slots(&exact_artifacts),
+                    ),
+                    None => catalog.install_generated(
+                        &production.key,
+                        &production.compiled,
+                        &verified_raw_slots(&exact_artifacts),
+                    ),
+                }
             }
         };
         match install {
@@ -1274,6 +1410,10 @@ pub fn prepare_compatible_installed_semantic_packs_for_release(
             failures.push(rejected());
             continue;
         }
+        if terminal_blocked_dependency(dependency) {
+            evidence.push(dependency.evidence.clone());
+            continue;
+        }
         if let Err(error) = record_obsolete_dependency_candidates(
             catalog,
             dependency,
@@ -1444,6 +1584,10 @@ pub fn prepare_installed_dependency_packs_for_release(
             failures.push(rejected());
             continue;
         }
+        if terminal_blocked_dependency(dependency) {
+            evidence.push(dependency.evidence.clone());
+            continue;
+        }
         let mut settled = false;
         match selected_dependency_provider(
             &(catalog, release_selection),
@@ -1566,6 +1710,11 @@ pub(crate) fn reusable_generated_pack(
     let Some(production) = catalog.generated_production_for_release(key, release_selection)? else {
         return Ok(None);
     };
+    // Older local productions have no durable loss receipt and cannot be
+    // reused as if their missing declarations were accounted for.
+    let Some(completeness) = reusable_generated_completeness(catalog, &production)? else {
+        return Ok(None);
+    };
     let Some(slots) = catalog.generated_input_slots(&production.key)? else {
         return Ok(None);
     };
@@ -1574,7 +1723,7 @@ pub(crate) fn reusable_generated_pack(
     evidence.production_input_digest = Some(production.key.input_digest().to_owned());
     Ok(Some(PreparedDependencyPack {
         dependency_id: dependency.id.clone(),
-        completeness: production.completeness,
+        completeness,
         production,
         status: DependencyPackPreparationStatus::Reused,
         evidence,
@@ -1622,6 +1771,11 @@ pub(crate) fn reusable_generated_pack_by_source_identity_for_release(
     else {
         return Ok(None);
     };
+    // Older local productions have no durable loss receipt and cannot be
+    // reused as if their missing declarations were accounted for.
+    let Some(completeness) = reusable_generated_completeness(catalog, &production)? else {
+        return Ok(None);
+    };
     let Some(slots) = catalog.generated_input_slots(&production.key)? else {
         return Ok(None);
     };
@@ -1630,11 +1784,31 @@ pub(crate) fn reusable_generated_pack_by_source_identity_for_release(
     evidence.production_input_digest = Some(production.key.input_digest().to_owned());
     Ok(Some(PreparedDependencyPack {
         dependency_id: dependency.id.clone(),
-        completeness: production.completeness,
+        completeness,
         production,
         status: DependencyPackPreparationStatus::Reused,
         evidence,
     }))
+}
+
+fn reusable_generated_completeness(
+    catalog: &SemanticPackCatalog,
+    production: &GeneratedProduction,
+) -> Result<Option<Completeness>, CatalogError> {
+    if !catalog.generated_requires_loss_receipt(production)? {
+        return Ok(Some(production.completeness));
+    }
+    let Some(accounting) = catalog.extraction_accounting(&production.manifest_digest)? else {
+        return Ok(None);
+    };
+    crate::analyzer::semantic_model::catalog::validate_extraction_accounting(&accounting)?;
+    Ok(Some(
+        if installed_pack_activation_ready(production.completeness, Some(&accounting), true) {
+            production.completeness
+        } else {
+            Completeness::Partial
+        },
+    ))
 }
 
 /// Record the read-free identity under which `key`'s production was observed.
@@ -1763,7 +1937,7 @@ pub(crate) fn resolve_declared_dependency_pack(
         return Ok(None);
     }
 
-    let Some(acquire) = semantic_pack_acquisition_hook() else {
+    let Some(acquire) = semantic_pack_acquisition_hook(catalog) else {
         unavailable(diagnostics, failures);
         return Ok(None);
     };
@@ -1977,6 +2151,9 @@ fn installed_candidates(
     reads: &impl DependencyProviderReads,
     dependency: &ResolvedDependency,
 ) -> Result<CandidateSelection<InstalledPackCandidateEvaluation>, CatalogError> {
+    if dependency.evidence.authored_block.is_some() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let Some(query) = installed_pack_query(dependency) else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -1990,7 +2167,7 @@ fn installed_candidates(
         // carries its production input digest (#14780).
         debug_assert!(
             candidate.origin()
-                == brokk_bifrost_semantic::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
+                == brokk_bifrost_semantic_model::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
             "an installed-pack query selected generated manifest {}",
             candidate.manifest_digest()
         );
@@ -2005,9 +2182,11 @@ fn installed_candidates(
         }
         if accounted_manifests.insert(candidate.manifest_digest().to_owned()) {
             let extraction = reads.provider_extraction(candidate.manifest_digest())?;
-            let candidate_ready = crate::analyzer::semantic_model::pack_is_activation_ready(
+            let requires_receipt = reads.provider_requires_loss_receipt(&candidate)?;
+            let candidate_ready = installed_pack_activation_ready(
                 candidate.completeness(),
                 extraction.as_ref(),
+                requires_receipt,
             );
             candidates.push(InstalledPackCandidateEvaluation {
                 manifest_digest: candidate.manifest_digest().to_owned(),
@@ -2028,6 +2207,20 @@ fn installed_candidates(
     Ok((candidates, findings))
 }
 
+fn installed_pack_activation_ready(
+    completeness: Completeness,
+    extraction: Option<&PackExtractionAccounting>,
+    requires_receipt: bool,
+) -> bool {
+    if requires_receipt {
+        extraction.is_some_and(|receipt| {
+            receipt.source_entries.is_empty() && receipt.warning_only_and_fully_accounted()
+        })
+    } else {
+        crate::analyzer::semantic_model::pack_is_activation_ready(completeness, extraction)
+    }
+}
+
 pub(crate) fn prepared_installed_pack(
     dependency: &ResolvedDependency,
     candidates: &[InstalledPackCandidateEvaluation],
@@ -2044,10 +2237,9 @@ pub(crate) fn prepared_installed_pack(
     Some(PreparedInstalledDependencyPack {
         dependency_id: dependency.id.clone(),
         manifest_digests,
-        completeness: if candidates
-            .iter()
-            .all(|candidate| candidate.completeness == Completeness::Complete)
-        {
+        completeness: if candidates.iter().all(|candidate| {
+            candidate.completeness == Completeness::Complete && candidate.activation_ready
+        }) {
             Completeness::Complete
         } else {
             Completeness::Partial
@@ -2061,9 +2253,8 @@ pub(crate) fn prepared_installed_pack(
 }
 
 /// Explain why one installed candidate is not activation-ready. This is only
-/// called when `pack_is_activation_ready` returned false, which requires
-/// `completeness != Complete`, so the accounting breakdown is the only
-/// variable part.
+/// called when accounting does not establish the candidate's required
+/// activation readiness, including a complete JVM manifest without a receipt.
 pub(crate) fn describe_not_activation_ready(
     candidate: &CatalogCandidate,
     extraction: Option<&PackExtractionAccounting>,
@@ -2073,6 +2264,10 @@ pub(crate) fn describe_not_activation_ready(
         Some(accounting) if accounting.suppressed_reject_count != 0 => format!(
             "suppressed rejects {} != 0",
             accounting.suppressed_reject_count
+        ),
+        Some(accounting) if !accounting.source_entries.is_empty() => format!(
+            "{} rejected source entries leave declaration coverage open",
+            accounting.source_entries.len()
         ),
         Some(accounting) if accounting.error_reject_count != 0 => {
             format!("error rejects {} != 0", accounting.error_reject_count)
@@ -2128,6 +2323,61 @@ pub fn prepare_discovered_dependency_semantic_packs(
 }
 
 #[cfg(test)]
+mod structured_readiness_tests {
+    use super::*;
+    use crate::analyzer::semantic_model::{PackExtractionGap, PackExtractionSourceEntry};
+
+    #[test]
+    fn extracted_jvm_requires_exhaustive_receipt_even_for_complete_pack() {
+        assert!(!installed_pack_activation_ready(
+            Completeness::Complete,
+            None,
+            true
+        ));
+        assert!(installed_pack_activation_ready(
+            Completeness::Complete,
+            None,
+            false
+        ));
+        let mut receipt = PackExtractionAccounting {
+            reject_count: 1,
+            suppressed_reject_count: 0,
+            error_reject_count: 0,
+            gaps: vec![PackExtractionGap {
+                declaration: "p.Owner.method".into(),
+                reason: "unsupported".into(),
+            }],
+            source_entries: Vec::new(),
+        };
+        assert!(installed_pack_activation_ready(
+            Completeness::Partial,
+            Some(&receipt),
+            true
+        ));
+        receipt.gaps.clear();
+        assert!(!installed_pack_activation_ready(
+            Completeness::Complete,
+            Some(&receipt),
+            true
+        ));
+        receipt.source_entries.push(PackExtractionSourceEntry {
+            source_entry: "p/Missing.java".into(),
+            reason: "missing".into(),
+        });
+        assert!(!installed_pack_activation_ready(
+            Completeness::Complete,
+            Some(&receipt),
+            true
+        ));
+        assert!(installed_pack_activation_ready(
+            Completeness::Complete,
+            Some(&receipt),
+            false
+        ));
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod declared_pack_acquisition_tests {
     use super::test_support::*;
 
@@ -2159,6 +2409,7 @@ pub(crate) mod declared_pack_acquisition_tests {
         ResolvedDependency {
             id: "python:stdlib:declared:cpython:3.10.0".to_owned(),
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "python".to_owned(),
                 ecosystem: "python".to_owned(),
                 package: None,
@@ -2176,6 +2427,94 @@ pub(crate) mod declared_pack_acquisition_tests {
             artifacts: Vec::new(),
             scope: DependencyScope::Unknown,
             declared_by: None,
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19864: mixed routes must share the request dependency cap"
+    )]
+    fn mixed_routes_share_dependency_limit() {
+        use super::*;
+        struct Routes;
+        impl DependencyPackAdapter for Routes {
+            fn adapter_name(&self) -> &str {
+                "routes"
+            }
+            fn adapter_version(&self) -> &str {
+                "1"
+            }
+            fn producer(&self) -> Producer {
+                NeverProducingAdapter.producer()
+            }
+            fn installed_packs_only(&self, dependency: &ResolvedDependency) -> bool {
+                dependency.id == "installed"
+            }
+            fn produce(
+                &self,
+                _: &ResolvedDependency,
+                _: &[ExactDependencyArtifact],
+                _: &crate::analyzer::semantic_model::producer::ArtifactProducerLimits,
+                _: Option<&CancellationToken>,
+            ) -> DependencyPackProduction {
+                unimplemented!()
+            }
+        }
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        install_fixture_pack(&catalog, &compiled_pack(CPYTHON_PACK)).unwrap();
+        let mut produced = declared_python_dependency();
+        produced.id = "produced".into();
+        let mut installed = produced.clone();
+        installed.id = "installed".into();
+        for (dependencies, cap, expected, truncated) in [
+            (vec![produced.clone(), installed.clone()], 2, 2, false),
+            (vec![produced.clone(), installed.clone()], 1, 1, true),
+            (vec![installed.clone(), produced.clone()], 1, 1, true),
+            (vec![installed, produced], 0, 0, true),
+        ] {
+            let limits = DependencyPackLimits {
+                max_dependencies: cap,
+                ..Default::default()
+            };
+            let result =
+                prepare_dependency_semantic_packs(&catalog, &Routes, &dependencies, &limits, None);
+            assert_eq!(
+                result.profile.dependencies_considered, expected,
+                "{result:#?}"
+            );
+            let admitted = &dependencies[..expected];
+            for id in ["produced", "installed"] {
+                assert_eq!(
+                    result
+                        .installed_packs
+                        .iter()
+                        .any(|pack| pack.dependency_id == id),
+                    admitted.iter().any(|dependency| dependency.id == id),
+                    "{result:#?}"
+                );
+            }
+            if !truncated {
+                assert!(result.complete, "{result:#?}");
+                assert!(
+                    !result
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "limit.dependencies"),
+                    "{result:#?}"
+                );
+            }
+            if truncated {
+                assert!(!result.complete, "{result:#?}");
+                assert_eq!(
+                    result
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.code == "limit.dependencies")
+                        .count(),
+                    1,
+                    "{result:#?}"
+                );
+            }
         }
     }
 
@@ -2273,14 +2612,15 @@ pub(crate) mod declared_pack_acquisition_tests {
                     cancellation.cancel();
                 }
                 DependencyPackProduction {
+                    loss_report: Default::default(),
                     pack: None,
                     diagnostics: Vec::new(),
                     suppressed_diagnostics: Default::default(),
                 }
             }
         }
-        let _fixture = HookFixture::install(HookBehavior::RecordOnly);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let _fixture = HookFixture::install(HookBehavior::RecordOnly, &catalog);
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("types.pyi");
         std::fs::write(&path, "class NoneType: ...\n").unwrap();
@@ -2330,8 +2670,8 @@ pub(crate) mod declared_pack_acquisition_tests {
         "68cfca6ab74a+f728c64932b3: an unusable installed pack had no terminal preparation record, and then an activated uncertified pack was also recorded as quarantined"
     )]
     fn uncertified_installed_pack_is_active_and_not_a_failure() {
-        let fixture = HookFixture::install(HookBehavior::RecordOnly);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let fixture = HookFixture::install(HookBehavior::RecordOnly, &catalog);
         let partial = CPYTHON_PACK.replacen(
             "\"completeness\": \"complete\"",
             "\"completeness\": \"partial\"",
@@ -2405,14 +2745,15 @@ pub(crate) mod declared_pack_acquisition_tests {
                 pack.producer = self.producer();
                 pack.completeness = Completeness::Partial;
                 DependencyPackProduction {
+                    loss_report: Default::default(),
                     pack: Some(pack),
                     diagnostics: Vec::new(),
                     suppressed_diagnostics: Default::default(),
                 }
             }
         }
-        let _fixture = HookFixture::install(HookBehavior::RecordOnly);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let _fixture = HookFixture::install(HookBehavior::RecordOnly, &catalog);
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("types.pyi");
         std::fs::write(&path, "class NoneType: ...\n").unwrap();
@@ -2461,7 +2802,7 @@ pub(crate) mod declared_pack_acquisition_tests {
         use crate::analyzer::semantic_model::runtime::{
             SemanticModelResolutionOutcome, resolve_active_semantic_models,
         };
-        use brokk_bifrost_semantic::analyzer::semantic_model::runtime::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::{
             SemanticModelActivationRequest, SemanticModelActivationStatus,
             SemanticModelRuntimeLimits,
         };
@@ -2503,14 +2844,15 @@ pub(crate) mod declared_pack_acquisition_tests {
                 pack.compatibility.bifrost = None;
                 pack.producer = self.producer();
                 DependencyPackProduction {
+                    loss_report: Default::default(),
                     pack: Some(pack),
                     diagnostics: Vec::new(),
                     suppressed_diagnostics: Default::default(),
                 }
             }
         }
-        let _fixture = HookFixture::install(HookBehavior::RecordOnly);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let _fixture = HookFixture::install(HookBehavior::RecordOnly, &catalog);
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("types.pyi");
         std::fs::write(&path, "class NoneType: ...\n").unwrap();
@@ -2581,17 +2923,138 @@ pub(crate) mod declared_pack_acquisition_tests {
             active,
             std::collections::BTreeSet::from([new_manifest]),
             "{:#?}",
-            resolved.report
+            resolved.activation_report()
         );
         assert!(
-            resolved.report.explanations.iter().all(|explanation| {
-                (explanation.manifest_digest == *new_manifest
-                    || !manifests.contains(&explanation.manifest_digest))
-                    && explanation.status != SemanticModelActivationStatus::Conflict
-            }),
+            resolved
+                .activation_report()
+                .explanations
+                .iter()
+                .all(|explanation| {
+                    (explanation.manifest_digest == *new_manifest
+                        || !manifests.contains(&explanation.manifest_digest))
+                        && explanation.status != SemanticModelActivationStatus::Conflict
+                }),
             "{:#?}",
-            resolved.report.explanations
+            resolved.activation_report().explanations
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19791: blocked lock-only rows lost their authored block in preparation"
+    )]
+    fn blocked_lock_only_evidence_survives_preparation() {
+        use super::*;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock;
+        struct LockOnlyAdapter;
+        impl DependencyPackAdapter for LockOnlyAdapter {
+            fn adapter_name(&self) -> &str {
+                NeverProducingAdapter.adapter_name()
+            }
+            fn adapter_version(&self) -> &str {
+                NeverProducingAdapter.adapter_version()
+            }
+            fn producer(&self) -> Producer {
+                NeverProducingAdapter.producer()
+            }
+            fn installed_packs_only(&self, _: &ResolvedDependency) -> bool {
+                true
+            }
+            fn produce(
+                &self,
+                _: &ResolvedDependency,
+                _: &[ExactDependencyArtifact],
+                _: &crate::analyzer::semantic_model::producer::ArtifactProducerLimits,
+                _: Option<&CancellationToken>,
+            ) -> DependencyPackProduction {
+                unreachable!("blocked lock-only rows cannot be produced")
+            }
+        }
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let fixture = HookFixture::install(HookBehavior::Fail, &catalog);
+        let mut dependency = declared_python_dependency();
+        dependency.evidence.package = Some(CatalogCoordinate {
+            name: "widget".into(),
+            version: Some(Version::new(1, 0, 0)),
+        });
+        dependency.evidence.authored_block =
+            Some(AuthoredActivationBlock::ambiguous_locked_versions(vec![
+                "1.0.0".into(),
+                "2.0.0".into(),
+            ]));
+        let full = prepare_dependency_semantic_packs(
+            &catalog,
+            &LockOnlyAdapter,
+            std::slice::from_ref(&dependency),
+            &Default::default(),
+            None,
+        );
+        let installed = prepare_installed_dependency_packs(
+            &catalog,
+            &LockOnlyAdapter,
+            std::slice::from_ref(&dependency),
+            &Default::default(),
+            None,
+        );
+        for outcome in [&full, &installed.outcome] {
+            assert!(outcome.complete, "{outcome:#?}");
+            assert_eq!(outcome.evidence, vec![dependency.evidence.clone()]);
+            assert!(outcome.installed_packs.is_empty());
+            assert!(outcome.failures.is_empty());
+        }
+        assert!(installed.pending.is_empty());
+        assert!(fixture.requests().is_empty());
+
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
+            AuthoredSemanticModelPack, SemanticPackOrigin,
+        };
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::{
+            StrictActivationMismatchReason, strict_activation_match, strict_activation_mismatch,
+        };
+        let source = serde_json::json!({
+            "schema_version": 2, "pack_id":"test.widget", "version":"1.0.0", "producer":{"name":"test", "version":"1.0.0"},
+            "language":"python", "ecosystem":"python", "compatibility":{"bifrost":">=0.8.0, <1.0.0"}, "provenance":{"source":"test"},
+            "license":"MIT", "completeness":"complete", "safety":{"generated_code_only":false,"review_required":false},
+            "shards":[{"id":"declarations", "activation":[{"package":{"name":"widget", "version":"=1.0.0"}}],
+                "payload":{"kind":"declaration_facts", "types":[{"id":"type.fixture","name":"fixture","type_kind":"class","visibility":"public","locator":{"kind":"artifact","path":"fixture","symbol":"fixture"}}], "members":[]}}]
+        });
+        let authored: AuthoredSemanticModelPack = serde_json::from_value(source.clone()).unwrap();
+        let compiled = compiled_pack(&source.to_string());
+        let mut explicit = dependency.evidence.clone();
+        explicit.authored_block = None;
+        let selectors = &authored.shards[0].activation;
+        let version = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        assert!(
+            strict_activation_match(
+                &compiled.manifest,
+                selectors,
+                &[explicit.clone()],
+                &version,
+                SemanticPackOrigin::Authored
+            )
+            .is_some()
+        );
+        let rows = [explicit, full.evidence[0].clone()];
+        assert!(
+            strict_activation_match(
+                &compiled.manifest,
+                selectors,
+                &rows,
+                &version,
+                SemanticPackOrigin::Authored
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            strict_activation_mismatch(
+                &compiled.manifest,
+                selectors,
+                &rows,
+                SemanticPackOrigin::Authored
+            ),
+            StrictActivationMismatchReason::AmbiguousLockedVersions { .. }
+        ));
     }
 
     #[test]
@@ -2627,8 +3090,8 @@ pub(crate) mod declared_pack_acquisition_tests {
                 unimplemented!("the curated provider settles this dependency")
             }
         }
-        let _fixture = HookFixture::install(HookBehavior::RecordOnly);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let _fixture = HookFixture::install(HookBehavior::RecordOnly, &catalog);
         let partial = CPYTHON_PACK.replacen(
             "\"completeness\": \"complete\"",
             "\"completeness\": \"partial\"",
@@ -2674,8 +3137,8 @@ pub(crate) mod declared_pack_acquisition_tests {
     )]
     fn preliminary_lookup_error_remains_pending_until_full_preparation_retries() {
         use super::*;
-        let _fixture = HookFixture::install(HookBehavior::RecordOnly);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let _fixture = HookFixture::install(HookBehavior::RecordOnly, &catalog);
         install_fixture_pack(&catalog, &compiled_pack(CPYTHON_PACK)).unwrap();
         catalog
             .connection
@@ -2713,9 +3176,35 @@ pub(crate) mod declared_pack_acquisition_tests {
     // calculated with Python hashlib rather than the producer's hashing helper.
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18398: a process-wide fixture hook affected concurrent foreign catalogs"
+    )]
+    fn fixture_hook_ignores_foreign_catalogs() {
+        for behavior in [HookBehavior::Fail, HookBehavior::Install] {
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let foreign = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let fixture = HookFixture::install(behavior, &catalog);
+            assert!(super::semantic_pack_acquisition_hook(&foreign).is_none());
+            assert!(super::semantic_pack_acquisition_hook(&catalog).is_some());
+            let outcome = prepare(&foreign, declared_python_dependency());
+            assert!(fixture.requests().is_empty());
+            assert!(outcome.installed_packs.is_empty());
+            assert_eq!(
+                super::diagnostic_codes(&outcome.diagnostics),
+                vec![
+                    "dependency.pack_unavailable",
+                    "preparation.unaccounted-dependency"
+                ]
+            );
+            prepare(&catalog, declared_python_dependency());
+            assert_eq!(fixture.requests(), vec!["declared:python:cpython@3.10.0"]);
+        }
+    }
+
+    #[test]
     fn artifact_less_dependency_without_an_installed_pack_reaches_the_hook_once() {
-        let fixture = HookFixture::install(HookBehavior::RecordOnly);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let fixture = HookFixture::install(HookBehavior::RecordOnly, &catalog);
 
         let outcome = prepare(&catalog, declared_python_dependency());
 
@@ -2741,8 +3230,8 @@ pub(crate) mod declared_pack_acquisition_tests {
 
     #[test]
     fn an_installed_compatible_pack_never_reaches_the_hook() {
-        let fixture = HookFixture::install(HookBehavior::RecordOnly);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let fixture = HookFixture::install(HookBehavior::RecordOnly, &catalog);
         install_fixture_pack(&catalog, &compiled_pack(CPYTHON_PACK)).unwrap();
 
         let outcome = prepare(&catalog, declared_python_dependency());
@@ -2755,8 +3244,8 @@ pub(crate) mod declared_pack_acquisition_tests {
 
     #[test]
     fn a_version_near_miss_never_reaches_the_hook() {
-        let fixture = HookFixture::install(HookBehavior::RecordOnly);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let fixture = HookFixture::install(HookBehavior::RecordOnly, &catalog);
         let narrowed = CPYTHON_PACK.replace(">=3.10.0, <3.15.0", "=3.13.0");
         install_fixture_pack(&catalog, &compiled_pack(&narrowed)).unwrap();
 
@@ -2777,8 +3266,8 @@ pub(crate) mod declared_pack_acquisition_tests {
 
     #[test]
     fn a_hook_that_installs_the_pack_yields_an_installed_dependency_pack() {
-        let fixture = HookFixture::install(HookBehavior::Install);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let fixture = HookFixture::install(HookBehavior::Install, &catalog);
 
         let outcome = prepare(&catalog, declared_python_dependency());
 
@@ -2802,8 +3291,8 @@ pub(crate) mod declared_pack_acquisition_tests {
 
     #[test]
     fn a_failed_acquisition_warns_and_leaves_the_dependency_unavailable() {
-        let fixture = HookFixture::install(HookBehavior::Fail);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let fixture = HookFixture::install(HookBehavior::Fail, &catalog);
 
         let outcome = prepare(&catalog, declared_python_dependency());
 
@@ -2873,6 +3362,31 @@ pub fn discovery_membership_unchanged(
             .all(|path| !resolver.is_discovery_membership_candidate(path))
 }
 
+/// Whether every language a resolver's discovery observes is present in the
+/// same way in both generations' memberships.
+///
+/// The recorded `WorkspaceAnalyzerLanguages` read key answers from the project
+/// value, which a live project fixes when it is built, so it cannot see a
+/// language gained or lost by an update. Each generation's membership already
+/// keeps the language counts of its own listing, so the transition is decided
+/// from those counts rather than by walking either listing.
+///
+/// An unavailable listing carries default, empty counts, so the listings must
+/// both be available before either count means anything.
+pub fn discovery_language_membership_unchanged(
+    resolver: &dyn DependencyResolver,
+    old: &crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership,
+    new: &crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership,
+) -> bool {
+    if old.listing().is_err() || new.listing().is_err() {
+        return false;
+    }
+    resolver
+        .discovery_membership_languages()
+        .iter()
+        .all(|language| old.language_present(*language) == new.language_present(*language))
+}
+
 #[cfg(test)]
 mod membership_tests {
     use super::*;
@@ -2923,9 +3437,37 @@ mod membership_tests {
 pub struct CapturedDependencyDiscovery {
     pub outcome: DependencyDiscoveryOutcome,
     pub(crate) rust_cargo_graph: Option<super::RustSelectedCargoGraph>,
+    /// The workspace configuration the discovery read, exactly as the resolver
+    /// saw it. A later activation compares it before consuming the capture.
+    pub config: crate::analyzer::AnalyzerConfig,
+    /// The resolver-adjusted dependency limits the discovery ran under.
+    pub limits: DependencyPackLimits,
     pub project_read_keys: std::sync::Arc<[crate::analyzer::read_ledger::ReadKey]>,
     pub project_read_identity: crate::analyzer::semantic::ids::StableDigest,
     pub external_reads: crate::analyzer::dependency_support::ExternalDiscoveryReads,
+}
+
+impl CapturedDependencyDiscovery {
+    /// Whether a later activation may consume this capture. It must have run
+    /// under exactly `config` and the resolver-adjusted `limits`, and every
+    /// external read it recorded must still match. A capture that fails either
+    /// test is discarded and discovery runs again, so activation never reuses
+    /// evidence computed for a different configuration or a changed host.
+    pub fn matches_activation_inputs(
+        &self,
+        config: &crate::analyzer::AnalyzerConfig,
+        limits: DependencyPackLimits,
+    ) -> bool {
+        self.config == *config
+            && self.limits == limits
+            && DependencyDiscoveryEvidence::carry_eligible_external_reads_for_parts(
+                self.outcome.has_unrecorded_diagnostics(),
+                0,
+                self.external_reads.complete,
+                &self.external_reads.keys,
+            )
+            .is_some_and(|keys| keys.iter().all(ExternalDiscoveryRead::still_matches))
+    }
 }
 
 thread_local! {
@@ -2939,6 +3481,8 @@ pub fn publish_rust_selected_cargo_graph(graph: super::RustSelectedCargoGraph) {
 
 pub fn capture_dependency_discovery(
     analyzer: &dyn crate::analyzer::IAnalyzer,
+    config: &crate::analyzer::AnalyzerConfig,
+    limits: DependencyPackLimits,
     discover: impl FnOnce() -> DependencyDiscoveryOutcome,
 ) -> CapturedDependencyDiscovery {
     RUST_CARGO_GRAPH_CAPTURE.with(|slot| *slot.borrow_mut() = None);
@@ -2959,6 +3503,8 @@ pub fn capture_dependency_discovery(
     CapturedDependencyDiscovery {
         outcome,
         rust_cargo_graph,
+        config: config.clone(),
+        limits,
         project_read_keys: project_reads.canonical_keys(),
         project_read_identity: project_reads.digest().digest(),
         external_reads,

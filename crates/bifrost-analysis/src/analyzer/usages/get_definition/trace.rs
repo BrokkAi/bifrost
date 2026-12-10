@@ -181,6 +181,8 @@ impl TraceCompleteness {
 pub struct ResolutionTraceResult {
     pub candidates: Vec<TraceCandidate>,
     pub completeness: TraceCompleteness,
+    /// A read gap that withholds target or coverage certification, not observed route selections.
+    pub read_incompleteness: Option<super::QueryReadIncomplete>,
 }
 
 impl ResolutionTraceResult {
@@ -948,11 +950,58 @@ pub fn resolve_definition_batch_with_trace(
     source: Arc<str>,
     cancellation: &CancellationToken,
 ) -> Vec<(DefinitionLookupOutcome, ResolutionTraceResult)> {
+    resolve_definition_batch_with_trace_view(
+        analyzer,
+        requests,
+        file,
+        source,
+        cancellation,
+        super::DefinitionLookupView::Ordinary,
+    )
+    .into_iter()
+    .map(|(outcome, trace, _)| (outcome, trace))
+    .collect()
+}
+
+pub(crate) fn resolve_occurrence_definition_batch_with_trace(
+    analyzer: &dyn IAnalyzer,
+    requests: Vec<super::DefinitionLookupRequest>,
+    file: ProjectFile,
+    source: Arc<str>,
+    cancellation: &CancellationToken,
+) -> Vec<(
+    DefinitionLookupOutcome,
+    ResolutionTraceResult,
+    Option<super::QueryReadIncomplete>,
+)> {
+    resolve_definition_batch_with_trace_view(
+        analyzer,
+        requests,
+        file,
+        source,
+        cancellation,
+        super::DefinitionLookupView::Occurrence,
+    )
+}
+
+fn resolve_definition_batch_with_trace_view(
+    analyzer: &dyn IAnalyzer,
+    requests: Vec<super::DefinitionLookupRequest>,
+    file: ProjectFile,
+    source: Arc<str>,
+    cancellation: &CancellationToken,
+    view: super::DefinitionLookupView,
+) -> Vec<(
+    DefinitionLookupOutcome,
+    ResolutionTraceResult,
+    Option<super::QueryReadIncomplete>,
+)> {
     let completeness = trace_completeness_for(&file);
     let session = TraceSession::install();
     let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     let mut context = super::DefinitionBatchContext::new(analyzer, scope.token());
+    context.lookup_view = view;
     context.sources.insert(file.clone(), Ok(source));
     let mut per_request = Vec::with_capacity(requests.len());
     let resolutions = resolve_definition_resolutions(
@@ -969,16 +1018,17 @@ pub fn resolve_definition_batch_with_trace(
 
     resolutions
         .into_iter()
-        .map(|(resolution, _)| resolution.outcome)
+        .map(|(resolution, gap)| (resolution.outcome, gap))
         .zip(
             per_request
                 .into_iter()
                 .chain(std::iter::repeat_with(|| (Vec::new(), None))),
         )
-        .map(|(outcome, (candidates, native_completeness))| {
+        .map(|((outcome, gap), (candidates, native_completeness))| {
             let mut trace = ResolutionTraceResult {
                 candidates,
                 completeness: native_completeness.unwrap_or(completeness),
+                read_incompleteness: None,
             };
             finish_declared_visibility(analyzer, &mut trace);
             finish_boundary(analyzer, &file, &outcome, &mut trace);
@@ -1000,7 +1050,7 @@ pub fn resolve_definition_batch_with_trace(
             {
                 trace.completeness = TraceCompleteness::Full;
             }
-            (outcome, trace)
+            (outcome, trace, gap)
         })
         .collect()
 }
@@ -1178,7 +1228,7 @@ pub(crate) fn call_target_boundary_evidence(
         && evidence.0 == BoundaryStatus::ExternalDeclaredUnindexed
         && !analyzer
             .dependency_discovery_evidence(crate::analyzer::Language::Java)
-            .as_deref()
+            .as_ref()
             .is_some_and(|discovery| {
                 declared_by_retained_discovery(analyzer, crate::analyzer::Language::Java, name)
                     || declared_jvm_import_or_implicit_root(
@@ -1255,7 +1305,7 @@ fn boundary_evidence_for(
                 Some((BoundaryStatus::ExternalUnknown, target)) => {
                     let discovery = analyzer.dependency_discovery_evidence(language);
                     if declared_by_retained_discovery(analyzer, language, name)
-                        || discovery.as_deref().is_some_and(|evidence| {
+                        || discovery.as_ref().is_some_and(|evidence| {
                             declared_jvm_import_or_implicit_root(
                                 analyzer,
                                 file,
@@ -1297,7 +1347,7 @@ fn boundary_evidence_for(
             // retained and `ExternalUnknown` remains the honest answer.
             let evidence = analyzer.dependency_discovery_evidence(language);
             let declared = crate::analyzer::semantic_model::retained_evidence_declares(
-                evidence.as_deref(),
+                evidence.as_ref(),
                 name,
             ) || evidence.is_some_and(|evidence| {
                 declared_import_route(analyzer, file, language, name, &evidence)
@@ -1388,10 +1438,14 @@ pub use crate::analyzer::semantic::trace::DispatchQuality;
 /// `status` is `None` for a lookup that named no status at all (for example
 /// because the site was never checked); `boundary` is only consulted for
 /// [`DefinitionLookupStatus::UnresolvableImportBoundary`], and its absence
-/// there is as unproven as [`BoundaryStatus::ExternalUnknown`].
+/// there is as unproven as [`BoundaryStatus::ExternalUnknown`]. `named_target`
+/// says the caller has target evidence appropriate to its own use: a dispatch
+/// locator for the oracle, or a selected reference identity for the probe.
+/// An indexed category alone does not prove a named target.
 pub fn dispatch_quality_for_status(
     status: Option<DefinitionLookupStatus>,
     boundary: Option<BoundaryStatus>,
+    named_target: bool,
 ) -> DispatchQuality {
     match status {
         Some(DefinitionLookupStatus::Resolved) => DispatchQuality::Complete,
@@ -1416,10 +1470,11 @@ pub fn dispatch_quality_for_status(
         // unindexed dependency leaves the answer partial, and an unknown
         // external root means the resolver never saw the target at all.
         Some(DefinitionLookupStatus::UnresolvableImportBoundary) => match boundary {
-            Some(BoundaryStatus::WorkspaceLocal | BoundaryStatus::ExternalIndexed) => {
-                DispatchQuality::Complete
+            Some(BoundaryStatus::WorkspaceLocal) => DispatchQuality::Complete,
+            Some(BoundaryStatus::ExternalIndexed) if named_target => DispatchQuality::Complete,
+            Some(BoundaryStatus::ExternalIndexed | BoundaryStatus::ExternalDeclaredUnindexed) => {
+                DispatchQuality::Unproven
             }
-            Some(BoundaryStatus::ExternalDeclaredUnindexed) => DispatchQuality::Unproven,
             Some(BoundaryStatus::ExternalUnknown) | None => DispatchQuality::Unknown,
         },
     }
@@ -1437,15 +1492,19 @@ mod dispatch_quality_tests {
         use crate::analyzer::semantic::SemanticCapability;
 
         assert_eq!(
-            dispatch_quality_for_status(Some(DefinitionLookupStatus::Resolved), None),
+            dispatch_quality_for_status(Some(DefinitionLookupStatus::Resolved), None, false),
             DispatchQuality::Complete
         );
         assert_eq!(
-            dispatch_quality_for_status(Some(DefinitionLookupStatus::Ambiguous), None),
+            dispatch_quality_for_status(Some(DefinitionLookupStatus::Ambiguous), None, false),
             DispatchQuality::Ambiguous
         );
         assert_eq!(
-            dispatch_quality_for_status(Some(DefinitionLookupStatus::UnsupportedLanguage), None),
+            dispatch_quality_for_status(
+                Some(DefinitionLookupStatus::UnsupportedLanguage),
+                None,
+                false,
+            ),
             DispatchQuality::Unsupported(SemanticCapability::Calls)
         );
         for status in [
@@ -1455,12 +1514,12 @@ mod dispatch_quality_tests {
             DefinitionLookupStatus::NotFound,
         ] {
             assert_eq!(
-                dispatch_quality_for_status(Some(status), None),
+                dispatch_quality_for_status(Some(status), None, false),
                 DispatchQuality::Unknown
             );
         }
         assert_eq!(
-            dispatch_quality_for_status(Some(DefinitionLookupStatus::Incomplete), None),
+            dispatch_quality_for_status(Some(DefinitionLookupStatus::Incomplete), None, false),
             DispatchQuality::Truncated
         );
         assert_eq!(
@@ -1469,15 +1528,16 @@ mod dispatch_quality_tests {
                     crate::analyzer::usages::receiver_analysis::ReceiverBudgetLimit::ResolutionRounds,
                 )),
                 None,
+                false,
             ),
             DispatchQuality::Truncated
         );
         assert_eq!(
-            dispatch_quality_for_status(Some(DefinitionLookupStatus::Cancelled), None),
+            dispatch_quality_for_status(Some(DefinitionLookupStatus::Cancelled), None, false),
             DispatchQuality::Cancelled
         );
         assert_eq!(
-            dispatch_quality_for_status(None, None),
+            dispatch_quality_for_status(None, None, false),
             DispatchQuality::Unknown
         );
 
@@ -1485,33 +1545,45 @@ mod dispatch_quality_tests {
         assert_eq!(
             dispatch_quality_for_status(
                 Some(boundary_status),
-                Some(BoundaryStatus::WorkspaceLocal)
+                Some(BoundaryStatus::WorkspaceLocal),
+                false,
             ),
             DispatchQuality::Complete
         );
         assert_eq!(
             dispatch_quality_for_status(
                 Some(boundary_status),
-                Some(BoundaryStatus::ExternalIndexed)
+                Some(BoundaryStatus::ExternalIndexed),
+                true,
             ),
             DispatchQuality::Complete
         );
         assert_eq!(
             dispatch_quality_for_status(
                 Some(boundary_status),
-                Some(BoundaryStatus::ExternalDeclaredUnindexed)
+                Some(BoundaryStatus::ExternalIndexed),
+                false,
             ),
             DispatchQuality::Unproven
         );
         assert_eq!(
             dispatch_quality_for_status(
                 Some(boundary_status),
-                Some(BoundaryStatus::ExternalUnknown)
+                Some(BoundaryStatus::ExternalDeclaredUnindexed),
+                false,
+            ),
+            DispatchQuality::Unproven
+        );
+        assert_eq!(
+            dispatch_quality_for_status(
+                Some(boundary_status),
+                Some(BoundaryStatus::ExternalUnknown),
+                false,
             ),
             DispatchQuality::Unknown
         );
         assert_eq!(
-            dispatch_quality_for_status(Some(boundary_status), None),
+            dispatch_quality_for_status(Some(boundary_status), None, false),
             DispatchQuality::Unknown
         );
     }
@@ -1528,7 +1600,7 @@ pub fn declared_by_retained_discovery(
     name: &str,
 ) -> bool {
     crate::analyzer::semantic_model::retained_evidence_declares(
-        analyzer.dependency_discovery_evidence(language).as_deref(),
+        analyzer.dependency_discovery_evidence(language).as_ref(),
         name,
     )
 }
@@ -1543,7 +1615,7 @@ fn declared_jvm_import_or_implicit_root(
     file: &ProjectFile,
     language: crate::analyzer::Language,
     name: &str,
-    evidence: &crate::analyzer::semantic_model::DependencyDiscoveryEvidence,
+    evidence: &crate::analyzer::semantic_model::DependencyBoundaryEvidence,
     include_implicit_root: bool,
 ) -> bool {
     use crate::analyzer::resolution::{JvmImplicitRootProvider, language_implicit_root_providers};
@@ -1592,7 +1664,7 @@ fn declared_import_route(
     file: &ProjectFile,
     language: crate::analyzer::Language,
     name: &str,
-    evidence: &crate::analyzer::semantic_model::DependencyDiscoveryEvidence,
+    evidence: &crate::analyzer::semantic_model::DependencyBoundaryEvidence,
 ) -> bool {
     let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
     let token = scope.token();

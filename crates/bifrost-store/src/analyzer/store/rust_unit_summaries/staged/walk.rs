@@ -1,10 +1,10 @@
 //! C2 child publication from owned worker products, without topology payload reads.
-use super::super::{ForeignReader, GAP_REFERENCES_SQL, ReadKind, UnitInputs, lower_hex_string};
+use super::super::{GAP_REFERENCES_SQL, UnitInputs, lower_hex_string};
 use super::{Result, StoreError, sql};
 use rusqlite::{Connection, params};
 
-// Module containers/sources precede enums in the legacy publication. Invalid
-// source may collide; choose the first construction row on that exact key.
+// Walk admission withholds colliding paths before these sources are staged.
+// Ranking deduplicates repeated reachability of an admitted source.
 const CONTAINERS: &str = "WITH candidates AS (
  SELECT module_path container_path,'module' kind,placement,0 priority,row_ordinal
  FROM $stage.sources WHERE unit_key=?2 AND placement<>'include'
@@ -17,9 +17,12 @@ const CONTAINERS: &str = "WITH candidates AS (
 pub(super) const SOURCES: &str = "WITH placement_candidates AS (
  SELECT unit_key,module_path container_path,blob_id,rel_path,
  CASE placement WHEN 'include' THEN 'include' ELSE 'declared' END source_kind,
- NULL enum_scope_node_key,scope_ordinal,parent_path parent_container_path,0 priority,row_ordinal
- FROM $stage.sources WHERE unit_key=?2
- UNION ALL SELECT unit_key,container_path,blob_id,rel_path,source_kind,enum_scope_node_key,scope_ordinal,parent_container_path,1,row_ordinal
+ NULL enum_scope_node_key,scope_ordinal,parent_path parent_container_path,0 priority,row_ordinal,
+ CASE WHEN placement='include' THEN (SELECT owner.placement FROM $stage.sources owner
+ WHERE owner.unit_key=?2 AND owner.module_path=source.module_path AND owner.placement<>'include'
+ ORDER BY owner.row_ordinal LIMIT 1) ELSE placement END placement
+ FROM $stage.sources source WHERE unit_key=?2
+ UNION ALL SELECT unit_key,container_path,blob_id,rel_path,source_kind,enum_scope_node_key,scope_ordinal,parent_container_path,1,row_ordinal,'enum_declaration'
  FROM $stage.container_sources WHERE unit_key=?2
 ), sources AS (
  SELECT *,row_number() OVER(PARTITION BY container_path,blob_id,rel_path ORDER BY priority,row_ordinal) choice
@@ -61,12 +64,13 @@ pub(super) fn with_inventory_gaps(query: &str) -> String {
          SELECT gap_kind,subject,
            CASE WHEN gap.inventory_detail IS NOT NULL THEN gap.inventory_detail
            WHEN gap.gap_kind='unknown_activation' AND EXISTS(
-             SELECT 1 FROM $stage.discovery_gaps AS discovery WHERE discovery.unit_key=?2
+             SELECT 1 FROM $stage.discovery_gaps AS discovery INDEXED BY $stage_index.discovery_gaps_subject
+             WHERE discovery.unit_key=?2
                AND discovery.gap_kind IS gap.gap_kind AND discovery.subject IS gap.subject
            ) THEN COALESCE((
              SELECT CASE WHEN json_array_length(exporter.detail,'$.evidence')>1
                          THEN COALESCE(exporter.inventory_detail,exporter.detail) END
-             FROM $stage.gaps AS exporter
+             FROM $stage.gaps AS exporter INDEXED BY $stage_index.gaps_subject
              WHERE exporter.unit_key=?2 AND exporter.gap_kind IS gap.gap_kind AND exporter.subject IS gap.subject
              ORDER BY exporter.row_ordinal LIMIT 1
            ),gap.detail) ELSE gap.detail END AS detail
@@ -78,7 +82,7 @@ pub(super) fn with_inventory_gaps(query: &str) -> String {
 // Publish unit gaps and propagate conditional (cfg-unknown) bindings across
 // resolved same-crate and cross-crate module-scope glob edges, resolving
 // relative `pub(in ...)` restrictions through the module tree walk and
-// matching `rust_unit_summary_gaps.sql` (#15024, #14762, #15082).
+// preserving conditional visibility and damaged-evidence handling (#15024, #14762, #15082).
 const STAGED_GAPS_TEMPLATE: &str = ", container_candidates AS (
  SELECT module_path container_path,'module' kind,0 priority,row_ordinal
  FROM $stage.sources WHERE unit_key=?2 AND placement<>'include'
@@ -107,6 +111,7 @@ const STAGED_GAPS_TEMPLATE: &str = ", container_candidates AS (
  CROSS JOIN json_each(gap.detail,'$.evidence') evidence
  WHERE gap.gap_kind='unknown_activation'
  AND evidence.value->>'subject_level'='binding'
+ AND evidence.value->>'binder_scope' IS NULL
 ), decl_sources AS (
  SELECT CASE WHEN item.macro_exported=1 THEN 'crate' ELSE source.container_path END AS module_path,
         source.container_path AS origin_module,
@@ -564,70 +569,69 @@ FROM resolved_reach
 GROUP BY module_path,name";
 
 pub(in crate::analyzer::store) fn gaps_sql() -> String {
+    let sql = sql(&with_inventory_gaps(STAGED_GAPS_TEMPLATE));
+    let insert = "INSERT INTO main.rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail)\nSELECT ?1,gap_kind,subject,jsonb(detail)";
+    assert!(
+        sql.contains(insert),
+        "gap query must contain the expected insertion"
+    );
+    sql.replacen(insert, "SELECT ?1,gap_kind,subject,jsonb(detail)", 1)
+}
+
+#[cfg(test)]
+fn gaps_insert_sql() -> String {
     sql(&with_inventory_gaps(STAGED_GAPS_TEMPLATE))
 }
 
+/// Compute gap rows on the derivation connection using recorded glob selections.
+pub(in crate::analyzer::store::rust_unit_summaries) fn derive_gaps(
+    conn: &Connection,
+    unit: &UnitInputs,
+    foreign_globs: &[([u8; 32], Option<i64>)],
+    spool: &mut super::SummarySpool<'_>,
+) -> Result<()> {
+    let foreign_units: Vec<_> = foreign_globs
+        .iter()
+        .map(|(key, summary)| serde_json::json!([lower_hex_string(key), summary]))
+        .collect();
+    let foreign_json =
+        serde_json::to_string(&foreign_units).expect("foreign conditional units serialize");
+    let query = gaps_sql();
+    let mut statement = conn.prepare_cached(&query)?;
+    let mut rows = statement.query(params![
+        unit.unit_id,
+        unit.unit_key.as_slice(),
+        foreign_json
+    ])?;
+    spool.append(
+        "summary_propagated_gaps",
+        std::iter::from_fn(|| match rows.next() {
+            Ok(Some(row)) => Some((|| Ok(vec![row.get(1)?, row.get(2)?, row.get(3)?]))()),
+            Ok(None) => None,
+            Err(error) => Some(Err(error.into())),
+        }),
+    )
+}
+
+/// Record foreign glob targets during derivation, including unavailable units.
 pub(in crate::analyzer::store::rust_unit_summaries) fn write(
     conn: &Connection,
     unit: &UnitInputs,
     summary: i64,
-    reader: &mut ForeignReader<'_>,
+    cancellation: &crate::CancellationToken,
+    spool: Option<&super::owned::OwnedRows>,
 ) -> Result<usize> {
     let key = unit.unit_key.as_slice();
-    // Verify the same selected witness and discover any foreign module-scope
-    // glob target crates while reading the context, before any child write.
-    // Folding both into this single read avoids extra statements on every unit.
-    let (kind, name, manifest_version, bytes, selected, foreign_glob_keys_json): (
+    let (kind, name, manifest_version, bytes, selected): (
         String,
         String,
         Option<i64>,
         Option<Vec<u8>>,
         bool,
-        String,
     ) = conn
         .prepare_cached(&sql(&format!(
-            "SELECT target_kind,crate_name,manifest_version,manifest_bytes,({}),
-              CASE WHEN EXISTS(
-                SELECT 1 FROM $stage.globs WHERE unit_key=?1 AND target_crate_key<>?1
-              ) THEN (
-                WITH container_candidates AS (
-                 SELECT module_path container_path,'module' kind,0 priority,row_ordinal
-                 FROM $stage.sources WHERE unit_key=?1 AND placement<>'include'
-                 UNION ALL SELECT container_path,kind,1,row_ordinal
-                 FROM $stage.containers WHERE unit_key=?1
-                ), containers AS (
-                 SELECT container_path,kind,row_number() OVER(PARTITION BY container_path ORDER BY priority,row_ordinal) choice
-                 FROM container_candidates
-                ), placement_candidates AS (
-                 SELECT module_path container_path,blob_id,rel_path,scope_ordinal,0 priority,row_ordinal
-                 FROM $stage.sources WHERE unit_key=?1
-                 UNION ALL SELECT container_path,blob_id,rel_path,scope_ordinal,1,row_ordinal
-                 FROM $stage.container_sources WHERE unit_key=?1
-                ), container_sources AS (
-                 SELECT container_path,blob_id,scope_ordinal,
-                        row_number() OVER(PARTITION BY container_path,blob_id,rel_path ORDER BY priority,row_ordinal) choice
-                 FROM placement_candidates
-                )
-                SELECT json_group_array(lower(hex(k))) FROM (
-                 SELECT DISTINCT glob.target_crate_key AS k
-                 FROM $stage.globs glob
-                 CROSS JOIN containers source_module
-                   ON source_module.choice=1
-                  AND source_module.container_path=glob.module_path
-                  AND source_module.kind='module'
-                 CROSS JOIN container_sources source
-                   ON source.choice=1
-                  AND source.container_path=glob.module_path
-                  AND source.blob_id=glob.blob_id
-                 CROSS JOIN main.source_rust_module_scopes scope
-                   ON scope.blob_id=source.blob_id
-                  AND scope.ordinal=source.scope_ordinal
-                  AND scope.resolution_scope=glob.binder_scope
-                 WHERE glob.unit_key=?1 AND glob.target_crate_key<>?1
-                 ORDER BY glob.target_crate_key
-                )
-              ) ELSE '[]' END
-            FROM $stage.context WHERE unit_key=?1",
+            "SELECT target_kind,crate_name,manifest_version,manifest_bytes,({})
+             FROM $stage.context WHERE unit_key=?1",
             super::SELECTED_SQL
         )))?
         .query_row(
@@ -642,7 +646,6 @@ pub(in crate::analyzer::store::rust_unit_summaries) fn write(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
-                    row.get(5)?,
                 ))
             },
         )?;
@@ -663,7 +666,7 @@ pub(in crate::analyzer::store::rust_unit_summaries) fn write(
       SELECT w.*, CASE WHEN w.activation=1 THEN -1 ELSE w.activation END inactive_activation
       FROM $stage.walk w LEFT JOIN counts USING(module_path)
       WHERE w.unit_key=?2 AND w.rel_path IS NOT NULL
-        AND (w.activation<>1 OR (w.blob_id IS NOT NULL AND counts.n>1))
+        AND (w.activation<>1 OR (w.blob_id IS NOT NULL AND (counts.n>1 OR EXISTS(SELECT 1 FROM $stage.discovery_gaps gap WHERE gap.unit_key=?2 AND gap.gap_kind='duplicate_placement' AND gap.subject=w.module_path))))
     ), ranked AS (
       SELECT *,min(inactive_activation) OVER placement_key merged_activation,
         row_number() OVER (placement_key ORDER BY row_ordinal) choice
@@ -678,20 +681,39 @@ pub(in crate::analyzer::store::rust_unit_summaries) fn write(
         ON i.summary_id=?1 AND i.rel_path=p.rel_path AND i.source_role='inactive_source'
       LEFT JOIN surface_sets sets ON sets.blob_id=p.blob_id AND sets.list_digest=?3
       LEFT JOIN surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=7 AND ids.dense_id=p.scope_ordinal");
-    let inactive = conn
-        .prepare_cached(&inactive_sql)?
-        .query_map(params![summary, key, digest], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    use super::super::{MainReadRule, with_writer_insert, with_writer_main_reads};
+    let inactive = with_writer_main_reads(
+        &[
+            MainReadRule {
+                table: "resolution_unit_summary_input_files",
+                columns: Some(&["summary_id", "rel_path", "source_role", "input_ordinal"]),
+            },
+            MainReadRule {
+                table: "surface_sets",
+                columns: Some(&["blob_id", "list_digest", "set_id"]),
+            },
+            MainReadRule {
+                table: "surface_ids",
+                columns: Some(&["set_id", "id_space", "dense_id", "surface_ordinal"]),
+            },
+        ],
+        || {
+            Ok(conn
+                .prepare_cached(&inactive_sql)?
+                .query_map(params![summary, key, digest], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        },
+    )?;
     let mut placements = std::collections::BTreeSet::new();
     for (module, input, placement, scope, activation, blob, dense_scope) in inactive {
         assert!(
@@ -713,60 +735,86 @@ pub(in crate::analyzer::store::rust_unit_summaries) fn write(
     for (ordinal, (module, input, placement, scope, activation)) in
         placements.into_iter().enumerate()
     {
-        written += conn.prepare_cached("INSERT INTO rust_resolution_unit_summary_inactive_placements(summary_id,placement_ordinal,module_path,input_file_ordinal,placement,module_scope_surface_ordinal,activation) VALUES(?1,?2,?3,?4,?5,?6,?7)")?
-            .execute(params![summary,ordinal as i64,module,input,placement,scope,activation])?;
+        written += with_writer_insert(
+            "rust_resolution_unit_summary_inactive_placements",
+            &[],
+            || {
+                Ok(conn.prepare_cached("INSERT INTO rust_resolution_unit_summary_inactive_placements(summary_id,placement_ordinal,module_path,input_file_ordinal,placement,module_scope_surface_ordinal,activation) VALUES(?1,?2,?3,?4,?5,?6,?7)")?
+            .execute(params![summary,ordinal as i64,module,input,placement,scope,activation])?)
+            },
+        )?;
     }
-    for statement in [
-        format!("{CONTAINERS} INSERT INTO rust_resolution_unit_summary_container_attributes
-            SELECT ?1,CASE container_path WHEN 'crate' THEN '' ELSE container_path END,kind
-            FROM ranked WHERE choice=1"),
-        format!("{SOURCES} INSERT INTO rust_resolution_unit_summary_placement_attributes
-            SELECT ?1,CASE s.container_path WHEN 'crate' THEN '' ELSE s.container_path END,
-                m.member_ordinal,c.placement,s.source_kind,s.enum_scope_node_key
-            FROM sources s JOIN containers c USING(container_path)
-            JOIN resolution_unit_summary_members m ON m.summary_id=?1 AND m.rel_path=s.rel_path
-                AND m.source_role=s.source_kind
-            WHERE s.choice=1 AND c.choice=1"),
-        "INSERT INTO rust_resolution_unit_summary_file_naming
+    for (target, statement, rules) in [
+        ("rust_resolution_unit_summary_container_attributes", container_attributes_sql(), &[] as &'static [MainReadRule]),
+        ("rust_resolution_unit_summary_placement_attributes_surface", placement_attributes_sql(), &[
+            MainReadRule { table: "resolution_unit_summary_members", columns: Some(&["summary_id", "rel_path", "source_role", "blob_id", "member_ordinal"]) },
+            MainReadRule { table: "surface_ids", columns: Some(&["surface_ordinal", "set_id", "id_space", "dense_id"]) },
+            MainReadRule { table: "resolution_member_scope_properties", columns: Some(&["blob_id", "definition_semantic_key", "scope_head_node_key", "scope_kind"]) },
+        ]),
+        ("rust_resolution_unit_summary_file_naming", "INSERT INTO rust_resolution_unit_summary_file_naming
             SELECT ?1,m.member_ordinal,jsonb(n.package_components),
-                COALESCE((SELECT group_concat(value,'.') FROM (SELECT value FROM json_each(n.package_components) ORDER BY CAST(key AS INTEGER))),''),jsonb(n.root_components)
+                COALESCE((SELECT group_concat(value,'.' ORDER BY CAST(key AS INTEGER)) FROM json_each(n.package_components)),''),jsonb(n.root_components)
             FROM $stage.naming n JOIN resolution_unit_summary_members m
-                ON m.summary_id=?1 AND m.rel_path=n.rel_path WHERE n.unit_key=?2".into(),
-        format!("{GAPS} INSERT INTO rust_resolution_unit_summary_public_surface_gaps
-            SELECT ?1,gap_kind,subject FROM gaps WHERE subject LIKE 'public-module-surface:%'"),
+                ON m.summary_id=?1 AND m.rel_path=n.rel_path WHERE n.unit_key=?2".into(), &[
+            MainReadRule { table: "resolution_unit_summary_members", columns: Some(&["summary_id", "member_ordinal", "rel_path"]) },
+        ]),
+        ("rust_resolution_unit_summary_public_surface_gaps", format!("{GAPS} INSERT INTO rust_resolution_unit_summary_public_surface_gaps
+            SELECT ?1,gap_kind,subject FROM gaps WHERE subject LIKE 'public-module-surface:%'"), &[]),
     ] {
-        written += conn
-            .prepare_cached(&sql(&statement))?
-            .execute(params![summary, key])?;
+        written += with_writer_insert(target, rules, || Ok(conn.prepare_cached(&sql(&statement))?.execute(params![summary, key])?))?;
     }
-    let foreign_hex_keys: Vec<String> = serde_json::from_str(&foreign_glob_keys_json)
-        .map_err(|e| StoreError::corrupt(format!("invalid foreign glob target list: {e}")))?;
-    let mut foreign_units = Vec::with_capacity(foreign_hex_keys.len());
-    for hex_key in foreign_hex_keys {
-        let mut dep_key = [0u8; 32];
-        if hex_key.len() != 64 {
-            return Err(StoreError::corrupt(format!(
-                "foreign glob target digest has length {}",
-                hex_key.len()
-            )));
-        }
-        for (i, slot) in dep_key.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&hex_key[i * 2..i * 2 + 2], 16)
-                .map_err(|e| StoreError::corrupt(format!("invalid hex digest: {e}")))?;
-        }
-        let dep_summary = reader.consume(dep_key, ReadKind::ClosureBindings)?;
-        foreign_units.push(serde_json::json!([lower_hex_string(&dep_key), dep_summary]));
+    if let Some(spool) = spool {
+        with_writer_insert("rust_resolution_unit_summary_gaps", &[], || {
+            spool.visit("summary_propagated_gaps", 4, |rows, _| {
+                let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(rows.len() * 4);
+                for row in rows {
+                    assert_eq!(row.len(), 3, "propagated gap row: {row:?}");
+                    values.push(&summary);
+                    values.extend(row.iter().map(|value| value as &dyn rusqlite::ToSql));
+                }
+                if !super::super::super::row_batch::insert_rows(
+                    conn,
+                    "INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail) VALUES",
+                    "(?,?,?,?)",
+                    4,
+                    &values,
+                    cancellation,
+                )? {
+                    return Err(StoreError::cancelled("Rust summary gap publication cancelled"));
+                }
+                written += rows.len();
+                Ok(())
+            })
+        })?;
     }
-    let foreign_units_json =
-        serde_json::to_string(&foreign_units).expect("foreign conditional units serialize");
-    written +=
-        conn.prepare_cached(&gaps_sql())?
-            .execute(params![summary, key, foreign_units_json])?;
     // Structured evidence constraints remain enforced by the existing endpoint
     // writer and child CHECKs, including mandatory local/foreign coordinates.
-    written += conn
-        .prepare_cached(GAP_REFERENCES_SQL)?
-        .execute([summary])?;
+    written += with_writer_insert(
+        "rust_resolution_unit_summary_gap_references",
+        &[
+            MainReadRule {
+                table: "rust_resolution_unit_summary_gaps",
+                columns: None,
+            },
+            MainReadRule {
+                table: "resolution_unit_summaries",
+                columns: Some(&["summary_id", "unit_key"]),
+            },
+            MainReadRule {
+                table: "resolution_unit_summary_members",
+                columns: Some(&["summary_id", "blob_id", "member_ordinal"]),
+            },
+            MainReadRule {
+                table: "resolution_unit_summary_placements",
+                columns: Some(&["summary_id", "member_ordinal", "container_path"]),
+            },
+        ],
+        || {
+            Ok(conn
+                .prepare_cached(GAP_REFERENCES_SQL)?
+                .execute([summary])?)
+        },
+    )?;
     assert_eq!(manifest_version.is_some(), bytes.is_some());
     let development_capable = if let Some(bytes) = bytes {
         let manifest: toml::Value = toml::from_str(
@@ -802,11 +850,54 @@ pub(in crate::analyzer::store::rust_unit_summaries) fn write(
         assert_eq!(kind, "detached");
         false
     };
-    let contexts = conn.prepare_cached(&sql("INSERT INTO rust_resolution_unit_summary_contexts
-        SELECT ?1,target_kind,crate_name,edition,prelude,jsonb(cfg_atoms),inventory_complete,?3,broad_complete
-        FROM $stage.context WHERE unit_key=?2"))?.execute(params![summary,key,development_capable])?;
+    let contexts = with_writer_insert(
+        "rust_resolution_unit_summary_contexts",
+        &[MainReadRule {
+            table: "rust_resolution_unit_summary_contexts",
+            columns: Some(&["", "summary_id"]),
+        }],
+        || {
+            Ok(conn.prepare_cached(&sql("INSERT INTO rust_resolution_unit_summary_contexts
+        SELECT ?1,target_kind,crate_name,edition,prelude,jsonb(cfg_atoms),inventory_complete,?3,broad_complete,extern_prelude_open,broad_partial_scope,workspace_root_dir,public_surface_digest
+        FROM $stage.context WHERE unit_key=?2"))?.execute(params![summary,key,development_capable])?)
+        },
+    )?;
     assert_eq!(contexts, 1, "{} has one Rust unit context", unit.label);
-    Ok(written + contexts)
+    let probes = with_writer_insert("rust_resolution_unit_summary_path_probes", &[], || {
+        Ok(conn
+            .prepare_cached(&sql(
+                "INSERT INTO rust_resolution_unit_summary_path_probes(probe_key,summary_id)
+        SELECT DISTINCT probe_key,?1 FROM $stage.path_probes WHERE unit_key=?2",
+            ))?
+            .execute(params![summary, key])?)
+    })?;
+    Ok(written + contexts + probes)
+}
+
+// Each source carries its own placement; path-level container priority cannot classify it.
+pub(super) fn placement_attributes_sql() -> String {
+    format!(
+        "{SOURCES} INSERT INTO rust_resolution_unit_summary_placement_attributes_surface
+            SELECT ?1,CASE s.container_path WHEN 'crate' THEN '' ELSE s.container_path END,
+                m.member_ordinal,s.placement,s.source_kind,{enum_ordinal}
+            FROM sources s JOIN containers c USING(container_path)
+            JOIN resolution_unit_summary_members m ON m.summary_id=?1 AND m.rel_path=s.rel_path
+                AND m.source_role=s.source_kind AND m.blob_id=s.blob_id
+            WHERE s.choice=1 AND c.choice=1",
+        enum_ordinal = super::super::placement_impl::enum_ordinal(
+            "m.member_ordinal",
+            "s.blob_id",
+            "s.enum_scope_node_key"
+        ),
+    )
+}
+
+pub(super) fn container_attributes_sql() -> String {
+    format!(
+        "{CONTAINERS} INSERT INTO rust_resolution_unit_summary_container_attributes
+            SELECT ?1,CASE container_path WHEN 'crate' THEN '' ELSE container_path END,kind
+            FROM ranked WHERE choice=1"
+    )
 }
 
 #[cfg(test)]
@@ -818,7 +909,7 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#15292: staged walk gaps_sql must propagate per-name shadows and fail closed on malformed shadowed arrays"
+        "#15082+#15292: staged gaps must propagate shadows and fail closed on malformed evidence across re-export hops"
     )]
     fn staged_gaps_sql_propagates_shadows_and_fails_closed_on_malformed_shadowed() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
@@ -830,6 +921,7 @@ mod tests {
         let missing_key = [1u8; 32];
         let provider_key = [2u8; 32];
         let facade_key = [3u8; 32];
+        let reexport_key = [4u8; 32];
         let missing_hex = lower_hex_string(&missing_key);
         let provider_hex = lower_hex_string(&provider_key);
 
@@ -857,6 +949,7 @@ mod tests {
         };
         let provider_sum = insert_summary(&provider_key, &[12u8; 32]);
         let facade_sum = insert_summary(&facade_key, &[13u8; 32]);
+        let reexport_sum = insert_summary(&reexport_key, &[14u8; 32]);
 
         let insert_blob = |oid: &str| -> i64 {
             conn.execute(
@@ -884,9 +977,11 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO source_rust_module_manifests(
-                    root_provenance, blob_id, facts_version, root_occurrence_id, root_start_byte, root_end_byte)
-                 VALUES(0, ?1, 1, 0, 0, 0)",
+                "INSERT INTO source_rust_manifests(
+                    blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,
+                    item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,
+                    macro_contexts_version,census_version,impl_count,boundary_count,arguments_version)
+                 VALUES(?1,1,0,0,0,0,2,1,0,1,1,1,1,0,0,1)",
                 [blob_id],
             )
             .unwrap();
@@ -894,12 +989,14 @@ mod tests {
         };
         let provider_blob = insert_blob(&"a".repeat(40));
         let facade_blob = insert_blob(&"b".repeat(40));
+        let reexport_blob = insert_blob(&"c".repeat(40));
 
         for (blob, ordinal, parent, name, scope) in [
             (provider_blob, 0i64, None, "", 0i64),
             (provider_blob, 1, Some(0), "inner", 1),
             (provider_blob, 2, Some(0), "from_inner", 2),
             (facade_blob, 0, None, "", 0),
+            (reexport_blob, 0, None, "", 0),
         ] {
             conn.execute(
                 "INSERT INTO source_rust_module_scopes(
@@ -914,6 +1011,7 @@ mod tests {
             (provider_blob, 1, "missing::upstream"),
             (provider_blob, 2, "crate::inner"),
             (facade_blob, 0, "provider"),
+            (reexport_blob, 0, "facade"),
         ] {
             conn.execute(
                 "INSERT INTO rust_import_targets(
@@ -1059,7 +1157,14 @@ mod tests {
         )
         .unwrap();
 
-        let gaps = gaps_sql();
+        // A second foreign hop exercises the same damaged evidence after it
+        // has been republished by the first facade.
+        conn.execute("INSERT INTO resolution_unit_summary_containers(summary_id,container_path,parent_container_path) VALUES(?1,'',NULL)", [facade_sum]).unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_container_attributes(summary_id,container_path,kind) VALUES(?1,'','module')", [facade_sum]).unwrap();
+        conn.execute(&sql("INSERT INTO $stage.sources(unit_key,row_ordinal,module_path,blob_id,scope_ordinal,rel_path,placement) VALUES(?1,0,'crate',?2,0,'reexport/src/lib.rs','inline')"), params![reexport_key.as_slice(),reexport_blob]).unwrap();
+        conn.execute(&sql("INSERT INTO $stage.globs(unit_key,row_ordinal,module_path,blob_id,import_ordinal,binder_scope,target_crate_key,target_module_path) VALUES(?1,0,'crate',?2,0,0,?3,'crate')"), params![reexport_key.as_slice(),reexport_blob,facade_key.as_slice()]).unwrap();
+
+        let gaps = gaps_insert_sql();
         let unavailable_missing =
             serde_json::json!([[missing_hex, serde_json::Value::Null]]).to_string();
         conn.execute(
@@ -1094,11 +1199,44 @@ mod tests {
         );
 
         let facade_foreign = serde_json::json!([[provider_hex, provider_sum]]).to_string();
+        let assert_worker_rows = |summary, key: &[u8], foreign: &str| {
+            let mut statement = conn.prepare(&gaps_sql()).unwrap();
+            let mut worker = statement
+                .query_map(params![summary, key, foreign], |row| {
+                    Ok((
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let mut statement = conn.prepare("SELECT gap_kind,subject,detail FROM rust_resolution_unit_summary_gaps WHERE summary_id=?1").unwrap();
+            let mut written = statement
+                .query_map([summary], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            worker.sort();
+            written.sort();
+            assert_eq!(
+                worker, written,
+                "worker gap rows must match the original writer bytes"
+            );
+        };
         conn.execute(
             &gaps,
             params![facade_sum, facade_key.as_slice(), facade_foreign],
         )
         .unwrap();
+        assert_worker_rows(facade_sum, facade_key.as_slice(), &facade_foreign);
         let facade_root = detail_json(facade_sum, "module:crate");
         assert_eq!(
             facade_root["evidence"][0]["shadowed"],
@@ -1106,6 +1244,10 @@ mod tests {
             "cross-crate hop must union upstream provider and consumer facade explicit shadows: {facade_root}"
         );
 
+        let original: Vec<u8> = conn.query_row(
+            "SELECT detail FROM rust_resolution_unit_summary_gaps WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='module:crate'",
+            [provider_sum], |row| row.get(0),
+        ).unwrap();
         // Corrupt provider's shadowed array and verify staged walk fails closed on facade.
         conn.execute(
             "UPDATE rust_resolution_unit_summary_gaps
@@ -1124,12 +1266,60 @@ mod tests {
             params![facade_sum, facade_key.as_slice(), facade_foreign],
         )
         .unwrap();
+        assert_worker_rows(facade_sum, facade_key.as_slice(), &facade_foreign);
         let facade_damaged = detail_json(facade_sum, "module:crate");
         assert_eq!(
             facade_damaged["evidence"],
             serde_json::json!([{"reason": "UnknownActivation", "access_domain": null}]),
             "malformed upstream shadowed array must fail closed in staged walk: {facade_damaged}"
         );
+
+        let reexport_foreign =
+            serde_json::json!([[lower_hex_string(&facade_key), facade_sum]]).to_string();
+        for (label, corruption) in [
+            (
+                "non-object",
+                "jsonb('{\"evidence_count\":1,\"evidence\":[\"bad\"]}')",
+            ),
+            (
+                "invalid access",
+                "jsonb_set(detail,'$.evidence[0].access_domain','bogus')",
+            ),
+            (
+                "missing import",
+                "jsonb_remove(detail,'$.evidence[0].import_ordinal')",
+            ),
+            ("count mismatch", "jsonb_set(detail,'$.evidence_count',2)"),
+        ] {
+            conn.execute("UPDATE rust_resolution_unit_summary_gaps SET detail=?2 WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='module:crate'", params![provider_sum,original]).unwrap();
+            conn.execute(&format!("UPDATE rust_resolution_unit_summary_gaps SET detail={corruption} WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='module:crate'"), [provider_sum]).unwrap();
+            conn.execute(
+                "DELETE FROM rust_resolution_unit_summary_gaps WHERE summary_id IN (?1,?2)",
+                params![facade_sum, reexport_sum],
+            )
+            .unwrap();
+            conn.execute(
+                &gaps,
+                params![facade_sum, facade_key.as_slice(), facade_foreign],
+            )
+            .unwrap();
+            conn.execute(
+                &gaps,
+                params![reexport_sum, reexport_key.as_slice(), reexport_foreign],
+            )
+            .unwrap();
+            assert_worker_rows(facade_sum, facade_key.as_slice(), &facade_foreign);
+            assert_worker_rows(reexport_sum, reexport_key.as_slice(), &reexport_foreign);
+            let forwarded = detail_json(reexport_sum, "module:crate");
+            assert!(
+                forwarded["evidence"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["reason"] == "UnknownActivation"),
+                "{label}: {forwarded}"
+            );
+        }
 
         super::super::clear(&conn).unwrap();
     }
@@ -1195,9 +1385,11 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO source_rust_module_manifests(
-                root_provenance, blob_id, facts_version, root_occurrence_id, root_start_byte, root_end_byte)
-             VALUES(0, ?1, 1, 0, 0, 0)",
+            "INSERT INTO source_rust_manifests(
+                blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,
+                item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,
+                macro_contexts_version,census_version,impl_count,boundary_count,arguments_version)
+             VALUES(?1,1,0,0,0,0,2,1,0,1,1,1,1,0,0,1)",
             [blob_id],
         )
         .unwrap();
@@ -1301,7 +1493,7 @@ mod tests {
         let unavailable_missing =
             serde_json::json!([[missing_hex, serde_json::Value::Null]]).to_string();
         conn.execute(
-            &gaps_sql(),
+            &gaps_insert_sql(),
             params![summary_id, unit_key.as_slice(), unavailable_missing],
         )
         .unwrap();

@@ -14,14 +14,14 @@ struct StagedImport {
     staged: tempfile::TempPath,
     destination: PathBuf,
     source: PathBuf,
-    _builder_lock: std::fs::File,
+    _builder_lock: HeldFileLock,
 }
 
 impl StagedImport {
     fn copy_selected_source(
         destination: &Path,
         source: &Path,
-        builder_lock: std::fs::File,
+        builder_lock: HeldFileLock,
     ) -> Result<Self> {
         let source_conn = open_store_connection(
             source,
@@ -232,8 +232,8 @@ pub(super) fn import_newest_older_store(db_path: &Path) -> Result<()> {
     }
     // Held until this function returns, which is after the publish below.
     let upgrade_lock = open_upgrade_lock(cache_dir)?;
-    match upgrade_lock.try_lock() {
-        Ok(()) => {}
+    let upgrade_lock = match upgrade_lock.try_lock() {
+        Ok(()) => HeldFileLock::new(upgrade_lock, cache_dir.join(UPGRADE_LOCK_FILE_NAME)),
         Err(std::fs::TryLockError::WouldBlock) => {
             eprintln!(
                 "Bifrost cache upgrade waiting for another process that is upgrading a store in {}",
@@ -242,11 +242,12 @@ pub(super) fn import_newest_older_store(db_path: &Path) -> Result<()> {
             upgrade_lock
                 .lock()
                 .map_err(|err| format!("cache DB I/O error locking upgrades: {err}"))?;
+            HeldFileLock::new(upgrade_lock, cache_dir.join(UPGRADE_LOCK_FILE_NAME))
         }
         Err(std::fs::TryLockError::Error(err)) => {
             return Err(format!("cache DB I/O error locking upgrades: {err}"));
         }
-    }
+    };
     if db_path.exists() {
         return Ok(());
     }
@@ -274,6 +275,7 @@ pub(super) fn assert_failed_creation_is_unpublished(
     use std::sync::atomic::{AtomicUsize, Ordering};
     let lock = open_upgrade_lock(cache_dir).unwrap();
     lock.lock().unwrap();
+    let lock = HeldFileLock::new(lock, cache_dir.join(UPGRADE_LOCK_FILE_NAME));
     let mut staged = StagedImport::copy_selected_source(destination, source, lock).unwrap();
     let updates = Arc::new(AtomicUsize::new(0));
     let seen = updates.clone();

@@ -9,7 +9,7 @@ use brokk_bifrost_core::analyzer::external_selection::{
 use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::content_digest::ContentDigestCache;
 
-use super::dependency_discovery::DiscoveryInputs;
+use super::dependency_discovery::{DiscoveryInputs, ListingSource};
 use super::external::{
     ExternalProbeOperation, ExternalSelectionFailure, JvmExternalDeclarationIndex,
 };
@@ -35,6 +35,7 @@ pub(crate) fn verify_selection(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn verify_selection_with(
     config: &JvmAnalyzerConfig,
     project: &dyn Project,
@@ -44,10 +45,34 @@ pub(crate) fn verify_selection_with(
     retry: &SelectionRetry,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> Result<VerifiedSelection, SelectionRefused> {
+    verify_selection_from(
+        config,
+        project,
+        &ListingSource::Walk,
+        digests,
+        verifications,
+        question,
+        retry,
+        cancellation,
+    )
+}
+
+/// Verify a selection, reading the workspace listing from `listing`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_selection_from(
+    config: &JvmAnalyzerConfig,
+    project: &dyn Project,
+    listing: &ListingSource,
+    digests: &ContentDigestCache,
+    verifications: &brokk_bifrost_core::analyzer::external_selection::ToolchainVerifications,
+    question: &ExternalSelectionQuestion,
+    retry: &SelectionRetry,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Result<VerifiedSelection, SelectionRefused> {
     match question.kind {
         ExternalSelectionQuestionKind::RustToolchain => Err(SelectionRefused::Stale),
         ExternalSelectionQuestionKind::Dependencies => {
-            verify_dependencies_with_evidence(config, project, question, retry, || {})
+            verify_dependencies_with_evidence(config, project, listing, question, retry, || {})
         }
         ExternalSelectionQuestionKind::Jdk => verify_jdk(
             config,
@@ -77,7 +102,10 @@ fn verify_jdk(
     loop {
         let stamp = project.view_stamp();
         use super::external::{VerifiedJdkRecord, observe_jdk, verify_jdk_record};
-        let observed = observe_jdk(config, project.root());
+        let observed = observe_jdk(
+            config,
+            brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project),
+        );
         let cached = verifications.get::<VerifiedJdkRecord>(&question.digest);
         let same_metadata = cached
             .as_ref()
@@ -93,7 +121,10 @@ fn verify_jdk(
                 return Err(SelectionRefused::Stale);
             }
             let _guard = verifications.lock_verification();
-            let current = observe_jdk(config, project.root());
+            let current = observe_jdk(
+                config,
+                brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project),
+            );
             let record = verifications.get::<VerifiedJdkRecord>(&question.digest);
             if let Some(record) = record.filter(|record| record.matches(&current)) {
                 record.selected.clone()
@@ -109,7 +140,12 @@ fn verify_jdk(
                 .map_err(|_| SelectionRefused::Cancelled)?;
                 // An incomplete selection is not recorded, so the pinned
                 // selection itself is the answer, if the files held still.
-                let after = observe_jdk(config, project.root());
+                let after = observe_jdk(
+                    config,
+                    brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(
+                        project,
+                    ),
+                );
                 if verification
                     .observation
                     .is_none_or(|observation| after.as_ref() != Some(&observation))
@@ -172,12 +208,14 @@ fn dependencies_certifiable(
 pub(crate) fn dependencies_answer_under_basis(
     config: &JvmAnalyzerConfig,
     project_root: &std::path::Path,
+    repository_base: super::external::JvmRepositoryBase<'_>,
     question: &ExternalSelectionQuestion,
     basis: &brokk_bifrost_core::analyzer::external_selection::JvmDependencyBasis,
 ) -> Option<[u8; 32]> {
     let selection = JvmExternalDeclarationIndex::select_under_basis::<std::convert::Infallible>(
         config,
         project_root,
+        repository_base,
         basis,
         |_| Ok(()),
     )?
@@ -197,27 +235,60 @@ fn verify_dependencies_with(
     retry: &SelectionRetry,
     before_validation: impl Fn(),
 ) -> Result<VerifiedSelection, SelectionRefused> {
-    verify_dependencies_with_evidence(config, project, question, retry, before_validation)
+    verify_dependencies_with_evidence(
+        config,
+        project,
+        &ListingSource::Walk,
+        question,
+        retry,
+        before_validation,
+    )
 }
 
-fn verify_dependencies_with_evidence(
+pub(super) fn verify_dependencies_with_evidence(
     config: &JvmAnalyzerConfig,
     project: &dyn Project,
+    listing: &ListingSource,
     question: &ExternalSelectionQuestion,
     retry: &SelectionRetry,
     before_validation: impl Fn(),
 ) -> Result<VerifiedSelection, SelectionRefused> {
-    let inputs = super::dependency_discovery::manifest_scope(project, config);
+    let inputs = super::dependency_discovery::manifest_scope_from(project, config, listing);
+    let retained = inputs.reads_retained_listing();
+    // A selection with discovery disabled reads no manifest, so what a
+    // retained listing says about manifests cannot change its answer.
+    let manifests_read = config.dependency_discovery.mode != JvmDependencyDiscoveryMode::Disabled;
+    let retained_manifests = retained && manifests_read;
     loop {
         // Capture the listing before sampling its owner revision. Observer
         // invalidations move that revision; authoritative scope validation
         // below also detects disk drift without an observer notification.
         let listed = inputs.files_with_omissions();
-        // Only an omission that could hide a manifest makes the selection
-        // incomplete; a symlink to a source file changes no dependency.
-        let omitted: Vec<_> = listed
+        let stamp = project.view_stamp();
+        let mut captured = listed
             .as_ref()
-            .map(|(_, omissions)| {
+            .map(|listing| capture_listing(&inputs, listing.clone()));
+        if retained_manifests && let Ok(captured) = &mut captured {
+            captured.record_retained_checks(project);
+        }
+        if retained_manifests
+            && captured
+                .as_ref()
+                .is_ok_and(|captured| captured.unreadable_listed_manifest().is_some())
+        {
+            // The pinned listing names a manifest the disk no longer gives. No
+            // retry can change a listing that only `update_paths` refreshes,
+            // and no selection fill (jar reads and hashes) is worth running.
+            return Err(SelectionRefused::StaleMembership);
+        }
+        // Only an omission that could hide a manifest makes the selection
+        // incomplete; a symlink to a source file changes no dependency. A
+        // retained listing predates the capture, so it adds the manifests the
+        // disk now holds as links, and the local parent poms the listing lacks.
+        let mut omitted: Vec<_> = listed
+            .as_ref()
+            .map(|listing| {
+                let omissions = listing.omissions();
                 omissions
                     .iter()
                     .filter(|omission| {
@@ -227,9 +298,13 @@ fn verify_dependencies_with_evidence(
                     .collect()
             })
             .unwrap_or_default();
+        if retained_manifests && let Ok(captured) = &captured {
+            omitted.extend(captured.retained_check_paths());
+            // The listing may already name a path the fresh checks name again.
+            let mut seen = std::collections::BTreeSet::new();
+            omitted.retain(|path| seen.insert(path.clone()));
+        }
         let inventory_complete = listed.is_ok() && omitted.is_empty();
-        let stamp = project.view_stamp();
-        let captured = listed.map(|listing| capture_listing(&inputs, listing));
         let (selection, valid) = match captured {
             Ok(captured) => {
                 let mut selection = inputs
@@ -248,22 +323,34 @@ fn verify_dependencies_with_evidence(
                 }
                 if inputs.missing_revision {
                     selection.completeness.record(ExternalSelectionFailure::DependencyGaps(vec![
-                        brokk_bifrost_semantic::analyzer::semantic_model::dependency::JvmDependencyGap::missing_revision_build_authority(),
+                        brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGap::missing_revision_build_authority(),
                     ]));
                 }
                 before_validation();
                 let validation = captured.validate_scope(&inputs);
+                if matches!(
+                    validation,
+                    Err(super::selected_inputs::CaptureDrift::Membership(_))
+                ) {
+                    // The retained listing cannot be refreshed by a retry.
+                    return Err(SelectionRefused::StaleMembership);
+                }
                 // A file set or an absence that the authoritative walk
                 // contradicts came from a cached listing that missed a file
                 // change, and the retry would capture the same stale set. So
                 // drop it first, as the missed event would have. That
                 // advances the view stamp, and the retry refills the listing
                 // and captures under the new one.
-                if matches!(
-                    validation,
-                    Err(super::selected_inputs::CaptureDrift::FileSet(_)
-                        | super::selected_inputs::CaptureDrift::Absence(_))
-                ) {
+                // A retained listing is not a cache of this project's, so
+                // dropping the project's own listing would cost a walk and
+                // change nothing: the retry only recaptures.
+                if !retained
+                    && matches!(
+                        validation,
+                        Err(super::selected_inputs::CaptureDrift::FileSet(_)
+                            | super::selected_inputs::CaptureDrift::Absence(_))
+                    )
+                {
                     inputs.invalidate_listing();
                 }
                 (Some(selection), validation.is_ok())
@@ -327,6 +414,114 @@ pub(super) mod tests {
     use brokk_bifrost_core::analyzer::project::{FilesystemProject, WorkspaceFileListingCache};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    pub(in super::super) fn write_fixture_jar(path: &std::path::Path, identity: &[u8]) {
+        brokk_bifrost_analysis::test_support::zip_helpers::write_zip_unwrap(
+            path,
+            &[("META-INF/fixture-identity", identity)],
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17359+#17358: a partial parent manifest pinned every JVM reader request"
+    )]
+    fn partial_manifest_authority_replays_and_preserves_platform_override() {
+        use super::super::catalog_reader::JvmSelectionAuthority;
+        use super::super::external::{ExternalInventorySelection, ExternalSelectionFailure};
+        use brokk_bifrost_core::analyzer::external_selection::ExternalSelectionAuthority;
+        use brokk_bifrost_core::analyzer::outer_request::OuterRequest;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("module");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(temp.path().join("pom.xml"), "<project><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>managed</artifactId><version>1</version></dependency></dependencies></dependencyManagement></project>").unwrap();
+        let pom = |version: &str, platform: &str| {
+            format!(
+                r#"<project><modelVersion>4.0.0</modelVersion><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>module</artifactId><dependencies><dependency><groupId>g</groupId><artifactId>managed</artifactId></dependency><dependency><groupId>g</groupId><artifactId>missing</artifactId><version>{version}</version></dependency></dependencies>{platform}</project>"#
+            )
+        };
+        std::fs::write(root.join("pom.xml"), pom("1", "")).unwrap();
+        let config = JvmAnalyzerConfig {
+            external_dependencies: brokk_bifrost_core::analyzer::config::JvmExternalDependencies {
+                repository_roots: vec![temp.path().join("empty-repo")],
+                gradle_cache_roots: vec![temp.path().join("empty-gradle")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let authority = JvmSelectionAuthority {
+            config: config.clone(),
+            project: Arc::new(FilesystemProject::new(&root).unwrap()),
+            verifications: Arc::default(),
+            digests: test_digests(),
+        };
+        let question = authority.questions().remove(0);
+        let ask = || {
+            authority
+                .answer(
+                    &OuterRequest::new(),
+                    &question,
+                    &SelectionRetry::default(),
+                    &brokk_bifrost_core::cancellation::CancellationToken::new(),
+                )
+                .unwrap()
+        };
+        let first = ask();
+        assert!(
+            first.verified && first.replayable() && !first.complete && !first.certified,
+            "{first:?}"
+        );
+        let names = |answer: &VerifiedSelection| {
+            answer
+                .records
+                .downcast_ref::<Option<ExternalInventorySelection>>()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .completeness
+                .failures()
+                .iter()
+                .map(|f| f.name())
+                .collect::<Vec<_>>()
+        };
+        assert!(names(&first).contains(&"partial_manifest"));
+        assert!(names(&first).contains(&"dependency_gaps"));
+        assert_eq!(first.answer_digest, ask().answer_digest);
+        assert!(
+            super::super::external::jvm_dependency_basis(&config, authority.project.as_ref())
+                .is_none()
+        );
+        std::fs::write(root.join("pom.xml"), pom("2", "")).unwrap();
+        let changed = ask();
+        assert!(changed.replayable());
+        assert_ne!(first.answer_digest, changed.answer_digest);
+        let platform = "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><compilerArgs><arg>--patch-module</arg></compilerArgs></configuration></plugin></plugins></build>";
+        std::fs::write(root.join("pom.xml"), pom("2", platform)).unwrap();
+        let overridden = ask();
+        let selection = overridden
+            .records
+            .downcast_ref::<Option<ExternalInventorySelection>>()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert!(
+            selection
+                .completeness
+                .failures()
+                .iter()
+                .any(|f| matches!(f, ExternalSelectionFailure::PartialManifest(_)))
+        );
+        assert!(
+            selection
+                .completeness
+                .failures()
+                .iter()
+                .any(|f| matches!(f, ExternalSelectionFailure::PlatformOverride))
+        );
+        assert!(!overridden.replayable());
+    }
+
     // Matching metadata identities reuse a JDK digest on every filesystem, so
     // none of these requests hashes after the first. /var/tmp additionally
     // exercises the FUSE filesystem the content-digest allowlist rejects in the
@@ -335,11 +530,11 @@ pub(super) mod tests {
     #[brokk_bifrost_test_macros::hardwon(
         "#11968: a source subset omitted its project build and could not replay dependency selections"
     )]
-    fn live_subset_build_receipts_track_manifests_overlays_and_scope() {
+    fn live_subset_build_receipts_track_manifests_and_scope() {
         use super::super::catalog_reader::JvmSelectionAuthority;
         use brokk_bifrost_core::analyzer::external_selection::ExternalSelectionAuthority;
         use brokk_bifrost_core::analyzer::outer_request::OuterRequest;
-        use brokk_bifrost_core::analyzer::project::{FileSetProject, OverlayProject};
+        use brokk_bifrost_core::analyzer::project::FileSetProject;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let pom = |version| {
@@ -353,7 +548,12 @@ pub(super) mod tests {
         for version in ["1", "2"] {
             let jar = repository.join(format!("com/example/lib/{version}/lib-{version}.jar"));
             std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
-            std::fs::write(jar, version).unwrap();
+            brokk_bifrost_analysis::test_support::zip_helpers::write_zip_unwrap(
+                &jar,
+                &[("META-INF/fixture-version", version.as_bytes())],
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            );
         }
         let delegate = Arc::new(FilesystemProject::new(&root).unwrap());
         let subset = Arc::new(
@@ -415,10 +615,14 @@ pub(super) mod tests {
         assert_ne!(original.answer_digest, changed.answer_digest);
         let replayed = ask(&live, &OuterRequest::new());
         assert_eq!(changed.answer_digest, replayed.answer_digest);
-        let overlay = Arc::new(OverlayProject::new(subset.clone()));
-        assert!(overlay.set(root.join("pom.xml"), pom("1")));
-        let buffered = ask(&authority(config.clone(), overlay), &OuterRequest::new());
-        assert_eq!(original.answer_digest, buffered.answer_digest);
+        // Restoring the manifest bytes makes the same receipt replay: the
+        // build basis follows the manifest content, not the project object.
+        std::fs::write(root.join("pom.xml"), pom("1")).unwrap();
+        let restored = ask(
+            &authority(config.clone(), subset.clone()),
+            &OuterRequest::new(),
+        );
+        assert_eq!(original.answer_digest, restored.answer_digest);
         let mut opted_config = config.clone();
         opted_config.without_project_build = true;
         let opted = authority(opted_config, subset);
@@ -463,7 +667,7 @@ pub(super) mod tests {
             .downcast_ref::<Option<super::super::external::ExternalInventorySelection>>()
             .unwrap();
         assert!(records.as_ref().unwrap().completeness.gaps().iter().any(|gap|
-            matches!(gap.cause, brokk_bifrost_semantic::analyzer::semantic_model::dependency::JvmDependencyGapCause::MissingRevisionBuildAuthority)));
+            matches!(gap.cause, brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGapCause::MissingRevisionBuildAuthority)));
         #[cfg(unix)]
         {
             std::fs::create_dir(root.join("hidden")).unwrap();
@@ -764,7 +968,7 @@ pub(super) mod tests {
         age_jdk_record(&holder, &question);
         let withheld = holder.get::<VerifiedJdkRecord>(&question.digest).unwrap();
         assert_eq!(withheld.identity_withheld, cfg!(unix));
-        let racy = observe_jdk(&config, project.root());
+        let racy = observe_jdk(&config, Some(project.root()));
         // A host with a background executor refuses a request whose
         // observation differs from the record instead of verifying inline.
         let signals = Arc::new(AtomicUsize::new(0));
@@ -774,7 +978,7 @@ pub(super) mod tests {
         }));
         // The first request comes after the files aged past the granularity.
         JDK_IDENTITY_CLOCK.set(Some(written + std::time::Duration::from_secs(86400)));
-        let aged = observe_jdk(&config, project.root());
+        let aged = observe_jdk(&config, Some(project.root()));
         let answer = verify_selection_with(
             &config,
             &project,
@@ -969,7 +1173,7 @@ pub(super) mod tests {
         let repository = root.join("repo");
         let jar = repository.join("com/example/lib/1.0/lib-1.0.jar");
         std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
-        std::fs::write(&jar, b"not a jar").unwrap();
+        write_fixture_jar(&jar, b"original");
         let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
         let project = FilesystemProject::with_cached_listing(root.clone(), listing).unwrap();
         let config = JvmAnalyzerConfig {
@@ -991,10 +1195,18 @@ pub(super) mod tests {
         assert!(live.complete && live.certified, "{live:?}");
         let basis = super::super::external::jvm_dependency_basis(&config, &project)
             .expect("a recordable tree part");
-        let under = || dependencies_answer_under_basis(&config, &root, &question, &basis);
+        let under = || {
+            dependencies_answer_under_basis(
+                &config,
+                &root,
+                super::super::external::JvmRepositoryBase::ProcessWorkingDirectory,
+                &question,
+                &basis,
+            )
+        };
         assert_eq!(under(), Some(live.answer_digest));
         // The artifact's bytes are the environment part.
-        std::fs::write(&jar, b"other bytes").unwrap();
+        write_fixture_jar(&jar, b"changed");
         assert_ne!(under(), Some(live.answer_digest));
         std::fs::remove_file(&jar).unwrap();
         assert!(under().is_some(), "an unresolved coordinate is replayable");
@@ -1089,10 +1301,10 @@ pub(super) mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         let jar = maven.join("org/example/lib/1.0/lib-1.0.jar");
         std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
-        std::fs::write(&jar, b"maven bytes").unwrap();
+        write_fixture_jar(&jar, b"maven bytes");
         let cached = gradle.join("org.example/other/1.0/abc123/other-1.0.jar");
         std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
-        std::fs::write(&cached, b"gradle bytes").unwrap();
+        write_fixture_jar(&cached, b"gradle bytes");
         let listing = Arc::new(WorkspaceFileListingCache::new(workspace.clone()));
         let project = FilesystemProject::with_cached_listing(workspace, listing).unwrap();
         let verify = |coordinate: JvmMavenCoordinate, gradle_root: std::path::PathBuf| {
@@ -1165,7 +1377,7 @@ pub(super) mod tests {
                 let name = format!("lib{index}");
                 let jar = maven.join(format!("org/example/{name}/1.0/{name}-1.0.jar"));
                 std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
-                std::fs::write(&jar, name.as_bytes()).unwrap();
+                write_fixture_jar(&jar, name.as_bytes());
                 JvmMavenCoordinate::new("org.example", &name, "1.0")
             })
             .collect();
@@ -1217,16 +1429,20 @@ pub(super) mod tests {
         };
         let complete = verify("<project></project>", 0);
         assert!(complete.complete && complete.certified, "{complete:?}");
-        for partial in [
-            "<project><dependencies>",
-            "<settings/>",
-            "<project><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId></dependency></dependencies></project>",
+        for (partial, replayable) in [
+            ("<project><dependencies>", false),
+            ("<settings/>", false),
+            (
+                "<project><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId></dependency></dependencies></project>",
+                true,
+            ),
         ] {
             let answer = verify(partial, 0);
             assert!(
-                !answer.complete && !answer.certified && !answer.replayable(),
+                !answer.complete && !answer.certified,
                 "{partial}: {answer:?}"
             );
+            assert_eq!(answer.replayable(), replayable, "{partial}: {answer:?}");
             // The JDK question is answered from JDK discovery alone; with no
             // JDK configured it is a certified negative answer.
             let jdk = verify(partial, 1);
@@ -1301,7 +1517,7 @@ pub(super) mod tests {
         let maven = root.join("maven");
         let jar = maven.join("org/example/lib/1.0/lib-1.0.jar");
         std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
-        std::fs::write(&jar, b"maven bytes").unwrap();
+        write_fixture_jar(&jar, b"maven bytes");
         let listing = Arc::new(WorkspaceFileListingCache::new(workspace.clone()));
         let project = FilesystemProject::with_cached_listing(workspace, listing).unwrap();
         let verify = |repositories: Vec<std::path::PathBuf>, jdk_lib_is_file: bool| {
@@ -1509,7 +1725,7 @@ pub(super) mod tests {
         use super::super::external::ExternalInventorySelection;
         use brokk_bifrost_core::analyzer::config::JvmMavenCoordinate;
         use brokk_bifrost_core::analyzer::project::TestProject;
-        use brokk_bifrost_semantic::analyzer::semantic_model::dependency::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::{
             JvmDependencyGapCause, JvmProbeOperation,
         };
 
@@ -1523,10 +1739,10 @@ pub(super) mod tests {
         std::fs::create_dir_all(&gradle).unwrap();
         let jar = maven.join("org/example/lib/1.0/lib-1.0.jar");
         std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
-        std::fs::write(&jar, b"maven bytes").unwrap();
+        write_fixture_jar(&jar, b"maven bytes");
         let cached = gradle.join("org.example/cached/1.0/abc123/cached-1.0.jar");
         std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
-        std::fs::write(&cached, b"gradle bytes").unwrap();
+        write_fixture_jar(&cached, b"gradle bytes");
         // Found, but with no jar below it: the listing was observed.
         std::fs::create_dir_all(gradle.join("org.example/hollow/1.0")).unwrap();
         let listing = Arc::new(WorkspaceFileListingCache::new(workspace.clone()));

@@ -1,20 +1,21 @@
 //! Position-free answers for the complete JS/TS workspace authorities.
-use super::providers::{JsTsMemoSource, imported_code_units_of, resolve_js_ts_source};
+use super::providers::{JsTsMemoSource, resolve_js_ts_source, resolved_import_target_files};
 use brokk_bifrost_analysis::analyzer::common::{
     ReplayableQueryCache, ReplayableQueryCacheValue, build_replayable_query_cache,
-    read_replayable_query_cache,
+    read_covered_descendant_cache, read_replayable_query_cache,
 };
 use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
 use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
 use brokk_bifrost_analysis::analyzer::{
-    AuthorityInputs, FactSubject, IAnalyzer, WorkspaceAuthorityMemo, WorkspaceFactFamily,
+    AuthorityInputs, FactSubject, IAnalyzer, LookupKind, LookupQuestion, ReadKey,
+    WorkspaceAuthorityMemo, WorkspaceFactFamily,
 };
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 use brokk_bifrost_core::analyzer::capabilities::{
     DescendantIndexScope, DescendantIndexVariant, DirectDescendantIndex, ReverseFileIndex,
-    memoized_reverse_import_index,
+    build_reverse_file_index,
 };
-use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
+use brokk_bifrost_core::analyzer::pool_memo::pool_safe_parallel;
 use brokk_bifrost_core::analyzer::query_token::{QueryScope, QueryToken};
 use brokk_bifrost_core::analyzer::{CodeUnit, Language};
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -32,23 +33,33 @@ pub(crate) struct DescendantMemos {
     production: WorkspaceAuthorityMemo<ReplayableQueryCache<(), Option<Arc<Descendants>>>>,
 }
 impl DescendantMemos {
-    pub fn new() -> Self {
+    pub fn new(budget: &brokk_bifrost_core::retention_budget::RetentionBudget) -> Self {
         Self {
             whole: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::JsTsDescendants,
-                build_replayable_query_cache(|value: &Option<Arc<Descendants>>| {
-                    value.as_ref().map_or(0, |value| {
-                        std::mem::size_of::<Descendants>() + value.index.estimated_retained_bytes()
-                    })
-                }),
+                build_replayable_query_cache(
+                    budget,
+                    "jsts.direct_descendants.whole",
+                    |value: &Option<Arc<Descendants>>| {
+                        value.as_ref().map_or(0, |value| {
+                            std::mem::size_of::<Descendants>()
+                                + value.index.estimated_retained_bytes()
+                        })
+                    },
+                ),
             ),
             production: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::JsTsProductionDescendants,
-                build_replayable_query_cache(|value: &Option<Arc<Descendants>>| {
-                    value.as_ref().map_or(0, |value| {
-                        std::mem::size_of::<Descendants>() + value.index.estimated_retained_bytes()
-                    })
-                }),
+                build_replayable_query_cache(
+                    budget,
+                    "jsts.direct_descendants.production",
+                    |value: &Option<Arc<Descendants>>| {
+                        value.as_ref().map_or(0, |value| {
+                            std::mem::size_of::<Descendants>()
+                                + value.index.estimated_retained_bytes()
+                        })
+                    },
+                ),
             ),
         }
     }
@@ -59,50 +70,68 @@ pub(crate) struct ReverseImports {
     answer: StableDigest,
 }
 
-pub(crate) fn reverse_import_memo() -> ReplayableQueryCache<(), Arc<ReverseImports>> {
-    build_replayable_query_cache(|value: &Arc<ReverseImports>| {
-        let file_bytes = |file: &brokk_bifrost_core::analyzer::ProjectFile| {
-            std::mem::size_of_val(file)
-                + file.root().as_os_str().len()
-                + file.rel_path().as_os_str().len()
-        };
-        std::mem::size_of::<ReverseImports>()
-            + value.index.capacity()
-                * (std::mem::size_of::<brokk_bifrost_core::analyzer::ProjectFile>()
-                    + std::mem::size_of::<
-                        Arc<
-                            brokk_bifrost_core::hash::HashSet<
-                                brokk_bifrost_core::analyzer::ProjectFile,
+pub(crate) fn reverse_import_memo(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+) -> ReplayableQueryCache<(), Arc<ReverseImports>> {
+    build_replayable_query_cache(
+        budget,
+        "jsts.reverse_imports",
+        |value: &Arc<ReverseImports>| {
+            let file_bytes = |file: &brokk_bifrost_core::analyzer::ProjectFile| {
+                std::mem::size_of_val(file)
+                    + file.root().as_os_str().len()
+                    + file.rel_path().as_os_str().len()
+            };
+            std::mem::size_of::<ReverseImports>()
+                + value.index.capacity()
+                    * (std::mem::size_of::<brokk_bifrost_core::analyzer::ProjectFile>()
+                        + std::mem::size_of::<
+                            Arc<
+                                brokk_bifrost_core::hash::HashSet<
+                                    brokk_bifrost_core::analyzer::ProjectFile,
+                                >,
                             >,
-                        >,
-                    >()
-                    + 1)
-            + value
-                .index
-                .iter()
-                .map(|(file, sources)| {
-                    file_bytes(file)
-                        + sources.capacity()
-                            * (std::mem::size_of::<brokk_bifrost_core::analyzer::ProjectFile>() + 1)
-                        + sources.iter().map(file_bytes).sum::<usize>()
-                })
-                .sum::<usize>()
-    })
+                        >()
+                        + 1)
+                + value
+                    .index
+                    .iter()
+                    .map(|(file, sources)| {
+                        file_bytes(file)
+                            + sources.capacity()
+                                * (std::mem::size_of::<brokk_bifrost_core::analyzer::ProjectFile>()
+                                    + 1)
+                            + sources.iter().map(file_bytes).sum::<usize>()
+                    })
+                    .sum::<usize>()
+        },
+    )
 }
 
 pub(super) fn unit_identity(unit: &CodeUnit) -> StableDigest {
     StableDigest::sha256(unit.declaration_id().as_str())
 }
 
+#[allow(clippy::type_complexity)]
 pub(super) fn descendants(
     host: &dyn JsTsMemoSource,
     scope: &DescendantIndexScope<'_>,
-) -> Option<Arc<Descendants>> {
-    let family = match scope.variant() {
-        DescendantIndexVariant::WholeWorkspace => &host.memo_caches().direct_descendant_index.whole,
-        DescendantIndexVariant::ProductionOnly => {
-            &host.memo_caches().direct_descendant_index.production
-        }
+) -> Option<
+    Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            ReplayableQueryCacheValue<Option<Arc<Descendants>>>,
+        >,
+    >,
+> {
+    let (family, fact_family) = match scope.variant() {
+        DescendantIndexVariant::WholeWorkspace => (
+            &host.memo_caches().direct_descendant_index.whole,
+            WorkspaceFactFamily::JsTsDescendants,
+        ),
+        DescendantIndexVariant::ProductionOnly => (
+            &host.memo_caches().direct_descendant_index.production,
+            WorkspaceFactFamily::JsTsProductionDescendants,
+        ),
     };
     let build = || {
         (|| {
@@ -121,14 +150,14 @@ pub(super) fn descendants(
                     classes.push(class);
                 }
             }
-            let ancestors = classes
-                .iter()
-                .flat_map(|class| {
-                    super::providers::get_direct_ancestors(host, class)
-                        .definite()
-                        .to_vec()
-                })
-                .collect::<Vec<_>>();
+            let mut ancestors = Vec::new();
+            for class in &classes {
+                let answer = super::providers::get_direct_ancestors(host, class);
+                if answer.stopped_short() {
+                    return None;
+                }
+                ancestors.extend_from_slice(answer.definite());
+            }
             classes.extend(ancestors);
             classes.sort();
             classes.dedup();
@@ -174,24 +203,46 @@ pub(super) fn descendants(
     family.read(
         &memo_attribution(host.analyzer()),
         |memo| {
-            let fill = || {
-                brokk_bifrost_analysis::analyzer::common::replayable_descendant_fill(
-                    host.analyzer(),
-                    scope,
-                    || build().map(Arc::new),
-                )
-            };
             if memo.get(&()).is_none() && !(scope.keep_going())() {
                 return None;
             }
-            let entry = read_replayable_query_cache(memo, &(), fill);
-            entry.replay().clone()
+            // The production variant is covered by its own whole-workspace
+            // fact: the only production caller is the usage finder's
+            // test-file exclusion (`scoped_usage_finder` -> `is_test_like_file`,
+            // `is_test_like_path || file_is_test_only`), which is the exact
+            // predicate `answer` re-evaluates for this family, so the fact's
+            // digest is taken over every input the filtered index depends on.
+            // The covering read is the one `record_workspace_authority_read`
+            // records for the same fact, so a hit and a cold fill name the
+            // same key.
+            let entry = read_covered_descendant_cache(
+                host.analyzer(),
+                scope,
+                memo,
+                &(),
+                || build().map(Arc::new),
+                Some(|value: &Arc<Descendants>| {
+                    Some(ReadKey::lookup(
+                        LookupKind::WorkspaceFact,
+                        LookupQuestion::WorkspaceFact {
+                            family: fact_family,
+                            language: host.language(),
+                            subject: FactSubject::Whole,
+                        },
+                        value.answer,
+                    ))
+                }),
+            );
+            // A cold fill already recorded its reads live inside this
+            // capture; only a hit replays, from the helper above.
+            entry.value().as_ref()?;
+            Some(entry)
         },
         |value| match value {
             Some(value) => AuthorityInputs::Fact {
                 language: host.language(),
                 subject: FactSubject::Whole,
-                answer: value.answer,
+                answer: value.replay().as_ref().expect("present descendants").answer,
             },
             None => AuthorityInputs::Unnamed,
         },
@@ -224,34 +275,28 @@ fn reverse_value(index: ReverseFileIndex) -> ReverseImports {
 pub(super) fn reverse_imports(
     host: &dyn JsTsMemoSource,
     token: QueryToken<'_>,
-) -> Arc<ReverseImports> {
-    let value = host.memo_caches().reverse_import_index.read(
+) -> Arc<
+    brokk_bifrost_core::retention_budget::Accounted<ReplayableQueryCacheValue<Arc<ReverseImports>>>,
+> {
+    host.memo_caches().reverse_import_index.read(
         &memo_attribution(host.analyzer()),
         |memo| {
             read_replayable_query_cache(memo, &(), || {
                 complete_reverse_import_build(host.analyzer(), || {
-                    let index = {
-                        let build_memo = PoolSafeMemo::new();
-                        memoized_reverse_import_index(
-                            &build_memo,
-                            || host.all_files(),
-                            |file| imported_code_units_of(host, token, file),
-                        )
-                    };
-                    reverse_value(
-                        Arc::try_unwrap(index)
-                            .expect("the query-local build memo has dropped its index"),
-                    )
+                    reverse_value(build_reverse_file_index(
+                        &host.all_files(),
+                        |file| resolved_import_target_files(host, token, file),
+                        pool_safe_parallel(),
+                    ))
                 })
             })
         },
         |value| AuthorityInputs::Fact {
             language: host.language(),
             subject: FactSubject::Whole,
-            answer: value.answer,
+            answer: value.replay().answer,
         },
-    );
-    Arc::clone(value.replay())
+    )
 }
 
 fn complete_reverse_import_build<T>(
@@ -305,15 +350,15 @@ pub(super) fn answer(
     let cancellation = CancellationToken::default();
     match family {
         WorkspaceFactFamily::JsTsWorkspacePackages => Some(StableDigest::from_array(
-            host.alias_resolver().workspace_package_answer(),
+            host.alias_resolver().workspace_package_answer()?,
         )),
         WorkspaceFactFamily::JsTsReverseImports => {
             let scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
-            Some(reverse_imports(host, scope.token()).answer)
+            Some(reverse_imports(host, scope.token()).replay().answer)
         }
         WorkspaceFactFamily::JsTsDescendants => {
             descendants(host, &DescendantIndexScope::whole_workspace(&cancellation))
-                .map(|value| value.answer)
+                .map(|value| value.replay().as_ref().expect("present descendants").answer)
         }
         WorkspaceFactFamily::JsTsProductionDescendants => {
             let excluded = |file: &brokk_bifrost_core::analyzer::ProjectFile| {
@@ -332,7 +377,7 @@ pub(super) fn answer(
                 host,
                 &DescendantIndexScope::excluding_sources(&cancellation, &excluded),
             )
-            .map(|value| value.answer)
+            .map(|value| value.replay().as_ref().expect("present descendants").answer)
         }
         _ => None,
     }
@@ -352,6 +397,948 @@ mod tests {
     #[cfg(test)]
     use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#19331: retained JS/TS resolver was rebuilt from the old membership")]
+    fn retained_typescript_resolver_uses_new_membership_on_direct_update() {
+        use brokk_bifrost_analysis::analyzer::IAnalyzer;
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::{
+            LanguageAnalyzer, MultiAnalyzer, resolve_analyzer,
+        };
+        use brokk_bifrost_core::analyzer::project::{
+            FilesystemProject, Project, WorkspaceFileListingCache,
+        };
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{
+            QueryReadIncomplete, SemanticEvidenceGapKind,
+        };
+        use brokk_bifrost_js_ts::imports::resolve_js_ts_module_binding_candidates;
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(
+            root.join("app.ts"),
+            "import { value } from './new.js'; value();",
+        )
+        .unwrap();
+        std::fs::write(root.join("existing.js"), "export const existing = 1;").unwrap();
+        // Ignore input ctimes must age past the filesystem's two-second race window.
+        std::thread::sleep(std::time::Duration::from_millis(2050));
+        // Model a certified ignore receipt independent of listing identity: the
+        // fixture changes only source membership, never its ignore inputs.
+        struct StableIgnoreProject(FilesystemProject);
+        impl Project for StableIgnoreProject {
+            fn root(&self) -> &std::path::Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(
+                &self,
+            ) -> std::io::Result<
+                std::collections::BTreeSet<brokk_bifrost_analysis::analyzer::ProjectFile>,
+            > {
+                self.0.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<
+                std::collections::BTreeSet<brokk_bifrost_analysis::analyzer::ProjectFile>,
+            > {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(
+                &self,
+                path: &std::path::Path,
+            ) -> Option<brokk_bifrost_analysis::analyzer::ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+            fn all_files_with_ignore_observation(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing>
+            {
+                self.0.all_files_with_ignore_observation()
+            }
+            fn listing_ignore_inputs_verified(
+                &self,
+                _: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+            ) -> bool {
+                true
+            }
+        }
+        let project = Arc::new(StableIgnoreProject(
+            FilesystemProject::with_cached_listing(
+                &root,
+                Arc::new(WorkspaceFileListingCache::new(root.clone())),
+            )
+            .unwrap(),
+        ));
+        let base =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project.clone(), AnalyzerConfig::default())
+                .unwrap()
+                .update(&std::collections::BTreeSet::new());
+        let before = resolve_analyzer::<crate::TypescriptAnalyzer>(base.analyzer()).unwrap();
+        assert!(before.ignore_inputs_verified());
+        let generation = before.inner().language_generation("typescript:ts");
+        assert!(generation.is_some());
+        let target = brokk_bifrost_analysis::analyzer::ProjectFile::new(root.clone(), "new.js");
+        target.write("export function value() {}").unwrap();
+        assert!(project.0.update_cached_listing_for_path(target.rel_path()));
+        let WorkspaceAnalyzer::Multi(multi) = &base else {
+            panic!("expected multi analyzer")
+        };
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&updates);
+        let head = MultiAnalyzer::with_ordered_delegate_updates_for_test(
+            move |language| observed.lock().unwrap().push(language),
+            || multi.update(&std::collections::BTreeSet::from([target])),
+        );
+        assert!(
+            !updates.lock().unwrap().contains(&Language::TypeScript),
+            "TypeScript must be retained"
+        );
+        let ts = resolve_analyzer::<crate::TypescriptAnalyzer>(&head).unwrap();
+        assert_eq!(ts.inner().language_generation("typescript:ts"), generation);
+        let file = brokk_bifrost_analysis::analyzer::ProjectFile::new(root, "app.ts");
+        let answer = |analyzer: &dyn IAnalyzer| {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+            let host = resolve_js_ts_source(analyzer, Language::TypeScript).unwrap();
+            let lookup = AnalyzerDefinitionLookup::new(analyzer, Language::TypeScript);
+            let result = resolve_js_ts_module_binding_candidates(
+                host,
+                &lookup,
+                Language::TypeScript,
+                &file,
+                "./new.js",
+                "value",
+                Some(host.alias_resolver()),
+                true,
+            )
+            .into_result(&file, "./new.js");
+            drop(scope);
+            result.expect_err("foreign target must be reported as incomplete")
+        };
+        let cold =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let expected = answer(cold.analyzer());
+        assert!(
+            matches!(expected.base_cause(), QueryReadIncomplete::SemanticEvidenceGap(gap) if gap.kind == SemanticEvidenceGapKind::CrossLanguageImportTarget),
+            "{expected:?}"
+        );
+        assert_eq!(answer(&head), expected);
+    }
+
+    #[test]
+    #[hardwon("#19331: ignored listing additions left retained import targets stale")]
+    fn ignored_add_on_empty_update_refreshes_retained_typescript_imports() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::{
+            LanguageAnalyzer, resolve_analyzer,
+        };
+        use brokk_bifrost_core::analyzer::project::{
+            FilesystemProject, Project, WorkspaceFileListingCache,
+        };
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(
+            root.join("main.ts"),
+            "import { value } from './peer.js'; value();",
+        )
+        .unwrap();
+        std::fs::write(root.join(".bifrostignore"), "peer.js\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2050));
+        struct StableIgnoreProject(FilesystemProject);
+        impl Project for StableIgnoreProject {
+            fn root(&self) -> &std::path::Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(
+                &self,
+            ) -> std::io::Result<
+                std::collections::BTreeSet<brokk_bifrost_analysis::analyzer::ProjectFile>,
+            > {
+                self.0.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<
+                std::collections::BTreeSet<brokk_bifrost_analysis::analyzer::ProjectFile>,
+            > {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(
+                &self,
+                path: &std::path::Path,
+            ) -> Option<brokk_bifrost_analysis::analyzer::ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+            fn all_files_with_ignore_observation(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing>
+            {
+                self.0.all_files_with_ignore_observation()
+            }
+            fn listing_ignore_inputs_verified(
+                &self,
+                _: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+            ) -> bool {
+                true
+            }
+        }
+        let project = Arc::new(StableIgnoreProject(
+            FilesystemProject::with_cached_listing(
+                &root,
+                Arc::new(WorkspaceFileListingCache::new(root.clone())),
+            )
+            .unwrap(),
+        ));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project.clone(), AnalyzerConfig::default())
+                .unwrap()
+                .update(&std::collections::BTreeSet::new());
+        let before = resolve_analyzer::<crate::TypescriptAnalyzer>(workspace.analyzer()).unwrap();
+        assert!(before.ignore_inputs_verified());
+        let generation = before.inner().language_generation("typescript:ts");
+        assert!(generation.is_some());
+        let importer = brokk_bifrost_analysis::analyzer::ProjectFile::new(root.clone(), "main.ts");
+        let target = brokk_bifrost_analysis::analyzer::ProjectFile::new(root, "peer.js");
+        let query = |workspace: &WorkspaceAnalyzer| {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+            let host = resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+            let targets = super::super::providers::resolved_import_target_files(
+                host,
+                scope.token(),
+                &importer,
+            );
+            let units =
+                super::super::providers::imported_code_units_of(host, scope.token(), &importer);
+            (targets, (**units).clone())
+        };
+        assert!(query(&workspace).0.is_empty());
+        target.write("export function value() {};").unwrap();
+        assert!(project.0.update_cached_listing_for_path(target.rel_path()));
+        let next = workspace.update(&std::collections::BTreeSet::new());
+        let after = resolve_analyzer::<crate::TypescriptAnalyzer>(next.analyzer()).unwrap();
+        assert_eq!(
+            after.inner().language_generation("typescript:ts"),
+            generation
+        );
+        let cold =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let expected = query(&cold);
+        assert!(
+            expected.0.contains(&target),
+            "cold must resolve the ignored target: {expected:?}"
+        );
+        assert_eq!(query(&next), expected);
+    }
+
+    #[test]
+    fn ignored_filesystem_edit_replaces_retained_typescript_bundle() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::{
+            LanguageAnalyzer, resolve_analyzer,
+        };
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, WorkspaceFileListingCache};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join("main.ts"), "export const x = 1;").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.css\n").unwrap();
+        std::fs::write(root.join("ignored.css"), "before").unwrap();
+        // The receipt fences both mtime and ctime. set_times cannot backdate
+        // ctime on Unix, so let the two-second racy window elapse.
+        std::thread::sleep(std::time::Duration::from_millis(2050));
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = Arc::new(FilesystemProject::with_cached_listing(&root, cache).unwrap());
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project.clone(), AnalyzerConfig::default())
+                .unwrap();
+        let workspace = workspace.update(&std::collections::BTreeSet::new());
+        let before = resolve_analyzer::<crate::TypescriptAnalyzer>(workspace.analyzer()).unwrap();
+        assert!(
+            before.ignore_inputs_verified(),
+            "filesystem owner must certify its retained listing"
+        );
+        let generation = before.inner().language_generation("typescript:ts");
+        let host = resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+        let resolver = host.alias_resolver().clone();
+        let bundle = host.memo_caches() as *const _;
+        let ignored =
+            brokk_bifrost_analysis::analyzer::ProjectFile::new(root.clone(), "ignored.css");
+        ignored.write("after").unwrap();
+        let next = workspace.update(&std::collections::BTreeSet::from([ignored]));
+        let after = resolve_analyzer::<crate::TypescriptAnalyzer>(next.analyzer()).unwrap();
+        assert_eq!(
+            after.inner().language_generation("typescript:ts"),
+            generation
+        );
+        let host = resolve_js_ts_source(next.analyzer(), Language::TypeScript).unwrap();
+        assert!(!Arc::ptr_eq(&resolver, host.alias_resolver()));
+        assert_ne!(bundle, host.memo_caches() as *const _);
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        let importer = brokk_bifrost_analysis::analyzer::ProjectFile::new(root.clone(), "main.ts");
+        let query = |workspace: &WorkspaceAnalyzer| {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+            let host = resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+            let value =
+                super::super::providers::imported_code_units_of(host, scope.token(), &importer);
+            ((**value).clone(), scope.captured_read_incompleteness())
+        };
+        let cold =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project.clone(), AnalyzerConfig::default())
+                .unwrap();
+        assert_eq!(query(&next), query(&cold));
+        assert!(resolve_js_ts_source(next.analyzer(), Language::JavaScript).is_none());
+        let old_resolver = host.alias_resolver().clone();
+        let js = brokk_bifrost_analysis::analyzer::ProjectFile::new(root, "new.js");
+        js.write("export const value = 1;").unwrap();
+        use brokk_bifrost_core::analyzer::project::Project;
+        assert!(project.update_cached_listing_for_path(js.rel_path()));
+        let with_js = next.update(&std::collections::BTreeSet::from([js]));
+        assert!(resolve_js_ts_source(with_js.analyzer(), Language::JavaScript).is_some());
+        let ts = resolve_analyzer::<crate::TypescriptAnalyzer>(with_js.analyzer()).unwrap();
+        assert_eq!(ts.inner().language_generation("typescript:ts"), generation);
+        assert!(!Arc::ptr_eq(
+            &old_resolver,
+            resolve_js_ts_source(with_js.analyzer(), Language::TypeScript)
+                .unwrap()
+                .alias_resolver()
+        ));
+    }
+
+    #[test]
+    fn foreign_edits_replace_retained_typescript_memo_bundle() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::{
+            LanguageAnalyzer, resolve_analyzer,
+        };
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        use std::sync::Arc;
+        let project = InlineTestProject::new()
+            .file(
+                "main.ts",
+                "import Widget from './Widget.vue'; export { Widget };\n",
+            )
+            .file("other.js", "export const x = 1;\n")
+            .file("Widget.vue", "<template>before</template>")
+            .file("asset.css", "before")
+            .file("tsconfig.json", "{}")
+            .file("package.json", "{}")
+            .build();
+        let input: Arc<dyn brokk_bifrost_core::analyzer::project::Project> = Arc::new(
+            brokk_bifrost_core::analyzer::project::FileSetProject::from_listing(
+                project.root(),
+                [
+                    "main.ts",
+                    "other.js",
+                    "Widget.vue",
+                    "asset.css",
+                    "tsconfig.json",
+                    "package.json",
+                ]
+                .into_iter()
+                .map(std::path::PathBuf::from),
+                vec![],
+            ),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_persistent(
+                &dir.path().join("retained.sqlite"),
+            )
+            .unwrap();
+        let context =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store(
+                input.as_ref(),
+                Arc::new(store),
+                false,
+            );
+        let mut workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            input.clone(),
+            AnalyzerConfig::default(),
+            context,
+        )
+        .unwrap();
+        let importer = project.file("main.ts");
+        for (path, contents) in [
+            ("other.js", Some("export const x = 2;")),
+            ("Widget.vue", Some("<template>after</template>")),
+            ("Widget.vue", None),
+            ("Widget.vue", Some("<template>restored</template>")),
+            ("asset.css", Some("after")),
+        ] {
+            let before =
+                resolve_analyzer::<crate::TypescriptAnalyzer>(workspace.analyzer()).unwrap();
+            assert!(before.ignore_inputs_verified());
+            let generation = before.inner().language_generation("typescript:ts");
+            assert!(generation.is_some());
+            let host = resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+            let resolver = host.alias_resolver().clone();
+            let bundle = host.memo_caches() as *const _;
+            let scope = AnalyzerQueryScope::new(workspace.analyzer());
+            super::super::providers::imported_code_units_of(host, scope.token(), &importer);
+            drop(scope);
+            let changed = project.file(path);
+            if let Some(contents) = contents {
+                changed.write(contents).unwrap();
+            } else {
+                std::fs::remove_file(changed.abs_path()).unwrap();
+            }
+            let next = workspace.update(&std::collections::BTreeSet::from([changed]));
+            let after = resolve_analyzer::<crate::TypescriptAnalyzer>(next.analyzer()).unwrap();
+            assert_eq!(
+                after.inner().language_generation("typescript:ts"),
+                generation,
+                "{path}"
+            );
+            let next_host = resolve_js_ts_source(next.analyzer(), Language::TypeScript).unwrap();
+            assert!(
+                !Arc::ptr_eq(&resolver, next_host.alias_resolver()),
+                "{path}"
+            );
+            assert_ne!(bundle, next_host.memo_caches() as *const _, "{path}");
+            let query = |workspace: &WorkspaceAnalyzer| {
+                let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+                let host =
+                    resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+                let units =
+                    super::super::providers::imported_code_units_of(host, scope.token(), &importer);
+                ((**units).clone(), scope.captured_read_incompleteness())
+            };
+            let cold_dir = tempfile::tempdir().unwrap();
+            let cold_store =
+                brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_persistent(
+                    &cold_dir.path().join("cold.sqlite"),
+                )
+                .unwrap();
+            let cold_context =
+                brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store(
+                    input.as_ref(),
+                    Arc::new(cold_store),
+                    false,
+                );
+            let cold = WorkspaceAnalyzer::build_with_store_context_for_test(
+                input.clone(),
+                AnalyzerConfig::default(),
+                cold_context,
+            )
+            .unwrap();
+            assert_eq!(query(&next), query(&cold), "{path}");
+            workspace = next;
+        }
+        let WorkspaceAnalyzer::Multi(multi) = &workspace else {
+            panic!("expected multi analyzer")
+        };
+        let before = resolve_js_ts_source(multi.as_ref(), Language::TypeScript)
+            .unwrap()
+            .alias_resolver()
+            .clone();
+        let js = project.file("other.js");
+        js.write("export const x = 3;").unwrap();
+        let direct = brokk_bifrost_analysis::analyzer::IAnalyzer::update(
+            multi.as_ref(),
+            &std::collections::BTreeSet::from([js]),
+        );
+        let direct_ts = resolve_analyzer::<crate::TypescriptAnalyzer>(&direct).unwrap();
+        let old_ts = resolve_analyzer::<crate::TypescriptAnalyzer>(workspace.analyzer()).unwrap();
+        assert_eq!(
+            direct_ts.inner().language_generation("typescript:ts"),
+            old_ts.inner().language_generation("typescript:ts")
+        );
+        assert!(!Arc::ptr_eq(
+            &before,
+            resolve_js_ts_source(&direct, Language::TypeScript)
+                .unwrap()
+                .alias_resolver()
+        ));
+        for (path, contents) in [
+            ("main.ts", "export const changed = 1;"),
+            ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"),
+            ("package.json", "{\"name\":\"changed\"}"),
+        ] {
+            let before = resolve_js_ts_source(workspace.analyzer(), Language::TypeScript)
+                .unwrap()
+                .alias_resolver()
+                .clone();
+            let changed = project.file(path);
+            changed.write(contents).unwrap();
+            workspace = workspace.update(&std::collections::BTreeSet::from([changed]));
+            assert!(
+                !Arc::ptr_eq(
+                    &before,
+                    resolve_js_ts_source(workspace.analyzer(), Language::TypeScript)
+                        .unwrap()
+                        .alias_resolver()
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#18846: oversized inventories must be retained while receipts fail closed")]
+    fn oversized_inventories_are_reused_and_unattributed() {
+        for case in 0..3 {
+            let oversized_manifest = case == 0;
+            let oversized = "x".repeat(1024 * 1024 + 1);
+            let project = InlineTestProject::new()
+                .file("app.js", "import 'library';\n")
+                .file(
+                    "package.json",
+                    if oversized_manifest {
+                        oversized.as_str()
+                    } else {
+                        "{}"
+                    },
+                )
+                .file(
+                    "types.d.ts",
+                    if oversized_manifest {
+                        "export {};"
+                    } else {
+                        oversized.as_str()
+                    },
+                )
+                .build();
+            if case == 2 {
+                std::fs::write(project.file("types.d.ts").abs_path(), [0xff, 0]).unwrap();
+            }
+            let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+            let host = resolve_js_ts_source(workspace.analyzer(), Language::JavaScript).unwrap();
+            let resolver = host.alias_resolver();
+            let file = project.file("app.js");
+            for _ in 0..2 {
+                let (answer, reads) = capture_query_reads(workspace.analyzer(), || {
+                    resolver.npm_module_ownership(&file, "library", Language::JavaScript, None)
+                });
+                assert_eq!(
+                    answer,
+                    brokk_bifrost_js_ts::tsconfig::NpmModuleOwnership::Unknown
+                );
+                assert!(reads.unattributed_reads() > 0, "{reads:?}");
+                let (package_builds, ambient_builds) = resolver.inventory_build_counts_for_test();
+                assert_eq!(package_builds, 1);
+                assert_eq!(ambient_builds, usize::from(!oversized_manifest));
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18846: unavailable memo evidence must not poison unrelated broad receipts")]
+    fn unavailable_memo_is_fail_closed_and_operation_local() {
+        let project = InlineTestProject::new()
+            .file("bad/app.js", "import 'library';\n")
+            .file("bad/tsconfig.json", "{}")
+            .file("good/app.js", "import 'library';\n")
+            .file(
+                "good/tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"library":["./missing"]}}}"#,
+            )
+            .file("package.json", "{}")
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let host = resolve_js_ts_source(workspace.analyzer(), Language::JavaScript).unwrap();
+        let resolver = host.alias_resolver();
+        let bad = project.file("bad/app.js");
+        let good = project.file("good/app.js");
+        std::fs::write(project.file("bad/tsconfig.json").abs_path(), [0xff, 0]).unwrap();
+        for _ in 0..2 {
+            let (_, reads) = capture_query_reads(workspace.analyzer(), || {
+                resolver.npm_module_ownership(&bad, "library", Language::JavaScript, None)
+            });
+            assert!(reads.unattributed_reads() > 0, "{reads:?}");
+        }
+        let (_, reads) = capture_query_reads(workspace.analyzer(), || {
+            resolver.npm_module_ownership(&good, "library", Language::JavaScript, None)
+        });
+        assert_eq!(reads.unattributed_reads(), 0, "{reads:?}");
+        assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == "good/tsconfig.json")), "{reads:?}");
+    }
+
+    #[test]
+    #[hardwon("#18846: mixed JS/TS resolver receipts must verify on the same head")]
+    fn issue_18846_ambient_receipt() {
+        let project = InlineTestProject::new()
+            .file("a.js", "import 'library';\n")
+            .file("types.d.ts", "declare module 'library' {}\n")
+            .file("package.json", "{}")
+            .file("readme.txt", "before")
+            .build();
+        let input = project.certified_project_dyn();
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_persistent(
+                &dir.path().join("store.sqlite"),
+            )
+            .unwrap();
+        let context =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store(
+                input.as_ref(),
+                std::sync::Arc::new(store),
+                false,
+            );
+        let base = WorkspaceAnalyzer::build_with_store_context_for_test(
+            input,
+            AnalyzerConfig::default(),
+            context,
+        )
+        .unwrap()
+        .update(&std::collections::BTreeSet::new());
+        let file = project.file("a.js");
+        let host = resolve_js_ts_source(base.analyzer(), Language::JavaScript).unwrap();
+        let answer = |workspace: &WorkspaceAnalyzer| {
+            let host = resolve_js_ts_source(workspace.analyzer(), Language::JavaScript).unwrap();
+            capture_query_reads(workspace.analyzer(), || {
+                host.alias_resolver().npm_module_ownership(
+                    &file,
+                    "library",
+                    Language::JavaScript,
+                    None,
+                )
+            })
+        };
+        // Capture the retained inventory, not just its construction reads.
+        host.alias_resolver()
+            .npm_module_ownership(&file, "library", Language::JavaScript, None);
+        let (before, reads) = answer(&base);
+        assert_eq!(
+            before,
+            brokk_bifrost_js_ts::tsconfig::NpmModuleOwnership::Unknown
+        );
+        assert_eq!(
+            verify(&base, &ChangedFacts::between(&base, &base), &reads.keys()),
+            ReadVerdict::Unchanged
+        );
+        let unrelated = project.file("readme.txt");
+        unrelated.write("after").unwrap();
+        let head = base.update(&std::collections::BTreeSet::from([unrelated]));
+        assert_eq!(
+            verify(&head, &ChangedFacts::between(&base, &head), &reads.keys()),
+            ReadVerdict::Unchanged
+        );
+        assert_eq!(answer(&head).0, before);
+        let ts = project.file("types.d.ts");
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer;
+        let delegate = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            crate::analyzer::javascript::JavascriptAnalyzer,
+        >(head.analyzer())
+        .unwrap();
+        assert!(delegate.should_receive_changed_file(Language::JavaScript, &ts));
+        ts.write("export {};\n").unwrap();
+        let (stale_answer, stale_reads) = answer(&head);
+        assert_eq!(stale_answer, before);
+        let edited = head.update(&std::collections::BTreeSet::from([ts]));
+        assert!(matches!(
+            verify(
+                &edited,
+                &ChangedFacts::between(&base, &edited),
+                &reads.keys()
+            ),
+            ReadVerdict::Changed(_)
+        ));
+        assert!(matches!(
+            verify(
+                &edited,
+                &ChangedFacts::between(&head, &edited),
+                &stale_reads.keys()
+            ),
+            ReadVerdict::Changed(_)
+        ));
+        let (incremental, _) = answer(&edited);
+        let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        assert_eq!(incremental, answer(&fresh).0);
+        assert_ne!(incremental, before);
+        let manifest = project.file("package.json");
+        manifest
+            .write(r#"{"dependencies":{"library":"file:./local"}}"#)
+            .unwrap();
+        let (stale_package_answer, stale_package_reads) = answer(&edited);
+        assert_eq!(stale_package_answer, incremental);
+        let package_head = edited.update(&std::collections::BTreeSet::from([manifest.clone()]));
+        assert!(matches!(
+            verify(
+                &package_head,
+                &ChangedFacts::between(&edited, &package_head),
+                &stale_package_reads.keys()
+            ),
+            ReadVerdict::Changed(_)
+        ));
+        assert_ne!(answer(&package_head).0, stale_package_answer);
+        manifest.write("{}").unwrap();
+
+        // Explicit production file sets have immutable membership and certify ignore inputs.
+        // First prove an irrelevant TS edit really skips the uninitialized JS resolver.
+        let explicit: std::sync::Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
+            std::sync::Arc::new(
+                brokk_bifrost_core::analyzer::project::FileSetProject::from_listing(
+                    project.root(),
+                    ["a.js", "types.d.ts", "package.json", "readme.txt"]
+                        .into_iter()
+                        .map(std::path::PathBuf::from),
+                    vec![],
+                ),
+            );
+        let explicit_store =
+            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_persistent(
+                &dir.path().join("explicit.sqlite"),
+            )
+            .unwrap();
+        let explicit_context =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store(
+                explicit.as_ref(),
+                std::sync::Arc::new(explicit_store),
+                false,
+            );
+        let explicit_base = WorkspaceAnalyzer::build_with_store_context_for_test(
+            explicit.clone(),
+            AnalyzerConfig::default(),
+            explicit_context,
+        )
+        .unwrap();
+        let js_delegate = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            crate::analyzer::javascript::JavascriptAnalyzer,
+        >(explicit_base.analyzer())
+        .unwrap();
+        assert!(js_delegate.ignore_inputs_verified());
+        let index_generation = js_delegate.inner().language_generation("javascript");
+        assert!(index_generation.is_some());
+        let resolver_before = resolve_js_ts_source(explicit_base.analyzer(), Language::JavaScript)
+            .unwrap()
+            .alias_resolver()
+            .clone();
+        let explicit_ts = project.file("types.d.ts");
+        explicit_ts.write("declare module 'library' {}\n").unwrap();
+        let explicit_skipped =
+            explicit_base.update(&std::collections::BTreeSet::from([explicit_ts.clone()]));
+        let skipped_resolver =
+            resolve_js_ts_source(explicit_skipped.analyzer(), Language::JavaScript)
+                .unwrap()
+                .alias_resolver()
+                .clone();
+        assert!(!std::sync::Arc::ptr_eq(&resolver_before, &skipped_resolver));
+        assert_eq!(answer(&explicit_skipped).0, before);
+        let skipped_delegate =
+            brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+                crate::analyzer::javascript::JavascriptAnalyzer,
+            >(explicit_skipped.analyzer())
+            .unwrap();
+        assert!(skipped_delegate.ignore_inputs_verified());
+        assert_eq!(
+            skipped_delegate.inner().language_generation("javascript"),
+            index_generation
+        );
+        assert!(skipped_delegate.should_receive_changed_file(Language::JavaScript, &explicit_ts));
+        explicit_ts.write("export {};\n").unwrap();
+        let explicit_edited =
+            explicit_skipped.update(&std::collections::BTreeSet::from([explicit_ts]));
+        let edited_resolver =
+            resolve_js_ts_source(explicit_edited.analyzer(), Language::JavaScript)
+                .unwrap()
+                .alias_resolver()
+                .clone();
+        assert!(!std::sync::Arc::ptr_eq(&skipped_resolver, &edited_resolver));
+        let explicit_fresh =
+            WorkspaceAnalyzer::build_ephemeral_footgun(explicit, AnalyzerConfig::default())
+                .unwrap();
+        assert_eq!(answer(&explicit_edited).0, answer(&explicit_fresh).0);
+        let added_ts = project.file("new.d.ts");
+        // The explicit source set is fixed; the event still must reach a warm resolver.
+        answer(&explicit_edited);
+        let edited_delegate = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            crate::analyzer::javascript::JavascriptAnalyzer,
+        >(explicit_edited.analyzer())
+        .unwrap();
+        assert!(edited_delegate.ignore_inputs_verified());
+        assert!(edited_delegate.should_receive_changed_file(Language::JavaScript, &added_ts));
+        added_ts.write("declare module 'library' {}\n").unwrap();
+        let explicit_added = explicit_edited.update(&std::collections::BTreeSet::from([added_ts]));
+        let added_resolver = resolve_js_ts_source(explicit_added.analyzer(), Language::JavaScript)
+            .unwrap()
+            .alias_resolver()
+            .clone();
+        assert!(!std::sync::Arc::ptr_eq(&edited_resolver, &added_resolver));
+        answer(&explicit_added);
+        let removed_ts = project.file("types.d.ts");
+        std::fs::remove_file(removed_ts.abs_path()).unwrap();
+        let explicit_deleted =
+            explicit_added.update(&std::collections::BTreeSet::from([removed_ts]));
+        let deleted_resolver =
+            resolve_js_ts_source(explicit_deleted.analyzer(), Language::JavaScript)
+                .unwrap()
+                .alias_resolver()
+                .clone();
+        assert!(!std::sync::Arc::ptr_eq(&added_resolver, &deleted_resolver));
+
+        let configs = InlineTestProject::new()
+            .file("app.js", "import 'library';\n")
+            .file("other.ts", "export {};\n")
+            .file("package.json", "{}")
+            .file("nested/entry.js", "import 'library';\n")
+            .file("nested/tsconfig.json", r#"{"extends":"../shared.json"}"#)
+            .file("shared.json", "{}")
+            .build();
+        let config_base = configs.certified_workspace_analyzer(AnalyzerConfig::default());
+        let config_file = configs.file("app.js");
+        let config_answer = |ws: &WorkspaceAnalyzer| {
+            let resolver = resolve_js_ts_source(ws.analyzer(), Language::JavaScript)
+                .unwrap()
+                .alias_resolver();
+            capture_query_reads(ws.analyzer(), || {
+                resolver.npm_module_ownership(&config_file, "library", Language::JavaScript, None)
+            })
+        };
+        assert_eq!(
+            config_answer(&config_base).0,
+            brokk_bifrost_js_ts::tsconfig::NpmModuleOwnership::External
+        );
+        // Keep alias-map warming separate from the ambient inventory's resolver.
+        let alias_base = configs.certified_workspace_analyzer(AnalyzerConfig::default());
+        let alias_file = configs.file("nested/entry.js");
+        let alias_resolver = resolve_js_ts_source(alias_base.analyzer(), Language::JavaScript)
+            .unwrap()
+            .alias_resolver();
+        assert!(
+            alias_resolver
+                .candidate_bases(&alias_file, "library")
+                .is_empty()
+        );
+        let shared = configs.file("shared.json");
+        shared
+            .write(r#"{"compilerOptions":{"paths":{"library":["./local"]}}}"#)
+            .unwrap();
+        let (_, old_alias_reads) = capture_query_reads(alias_base.analyzer(), || {
+            alias_resolver.candidate_bases(&alias_file, "library")
+        });
+        let (old_config_answer, old_config_reads) = config_answer(&config_base);
+        assert_eq!(
+            old_config_answer,
+            brokk_bifrost_js_ts::tsconfig::NpmModuleOwnership::External
+        );
+        let config_head = config_base.update(&std::collections::BTreeSet::from([shared]));
+        assert!(matches!(
+            verify(
+                &config_head,
+                &ChangedFacts::between(&alias_base, &config_head),
+                &old_alias_reads.keys()
+            ),
+            ReadVerdict::Changed(_)
+        ));
+        assert!(matches!(
+            verify(
+                &config_head,
+                &ChangedFacts::between(&config_base, &config_head),
+                &old_config_reads.keys()
+            ),
+            ReadVerdict::Changed(_)
+        ));
+
+        let nearest = InlineTestProject::new()
+            .file("a.js", "import 'library';\n")
+            .file("b.ts", "export {};\n")
+            .build();
+        let nearest_base = nearest.certified_workspace_analyzer(AnalyzerConfig::default());
+        let nearest_file = nearest.file("a.js");
+        let resolver = resolve_js_ts_source(nearest_base.analyzer(), Language::JavaScript)
+            .unwrap()
+            .alias_resolver();
+        resolver.candidate_bases(&nearest_file, "library");
+        nearest.file("tsconfig.json").write("{}").unwrap();
+        let (_, nearest_reads) = capture_query_reads(nearest_base.analyzer(), || {
+            resolver.npm_module_ownership(&nearest_file, "library", Language::JavaScript, None)
+        });
+        assert!(nearest_reads.keys().iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "tsconfig.json")), "{nearest_reads:?}");
+        let nearest_head = nearest_base.update(&std::collections::BTreeSet::from([
+            nearest.file("tsconfig.json")
+        ]));
+        assert!(matches!(
+            verify(
+                &nearest_head,
+                &ChangedFacts::between(&nearest_base, &nearest_head),
+                &nearest_reads.keys()
+            ),
+            ReadVerdict::Changed(_)
+        ));
+
+        let js_only = InlineTestProject::with_language(Language::JavaScript)
+            .file("a.js", "import 'library';\n")
+            .file("package.json", "{}")
+            .build();
+        let js_base = js_only.workspace_analyzer(AnalyzerConfig::default());
+        assert_eq!(
+            js_base.analyzer().languages(),
+            [Language::JavaScript].into_iter().collect()
+        );
+        let js_file = js_only.file("a.js");
+        let js_host = resolve_js_ts_source(js_base.analyzer(), Language::JavaScript).unwrap();
+        js_host.alias_resolver().npm_module_ownership(
+            &js_file,
+            "library",
+            Language::JavaScript,
+            None,
+        );
+        let (_, js_reads) = capture_query_reads(js_base.analyzer(), || {
+            js_host.alias_resolver().npm_module_ownership(
+                &js_file,
+                "library",
+                Language::JavaScript,
+                None,
+            )
+        });
+        assert_eq!(
+            verify(
+                &js_base,
+                &ChangedFacts::between(&js_base, &js_base),
+                &js_reads.keys()
+            ),
+            ReadVerdict::Unchanged
+        );
+        let added = js_only.file("new.d.ts");
+        added.write("declare module 'library' {}\n").unwrap();
+        let js_head = js_only.workspace_analyzer(AnalyzerConfig::default());
+        assert_eq!(
+            js_head.analyzer().languages(),
+            [Language::JavaScript].into_iter().collect()
+        );
+        assert!(matches!(
+            verify(
+                &js_head,
+                &ChangedFacts::between(&js_base, &js_head),
+                &js_reads.keys()
+            ),
+            ReadVerdict::Changed(_)
+        ));
+    }
 
     #[test]
     fn path_module_whole_answers_follow_admission_and_identity() {
@@ -734,13 +1721,12 @@ mod tests {
             .live_snapshot()
             .oid_for_path(&fixture.file("module.js"))
             .unwrap();
-        analyzer
-            .inner()
-            .analyzer_store()
-            .mark_parsed_blob_incomplete_for_test(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                oid,
-                "javascript",
-            ));
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner().analyzer_store().as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(
+            &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "javascript"),
+        );
         workspace
             .analyzer()
             .test_hooks()
@@ -823,6 +1809,346 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#18300: mixed-language source admission recorded a mismatched workspace scope")]
+    fn imported_target_membership_receipt_survives_unrelated_mixed_language_edit() {
+        use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        let fixture = InlineTestProject::new()
+            .file(
+                "app.ts",
+                "import { target } from './target.ts'; target();\n",
+            )
+            .file("target.ts", "export function target() {}\n")
+            .file("unrelated.js", "export const other = 1;\n")
+            .file(".bifrostignore", "")
+            .build();
+        let base = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let host = resolve_js_ts_source(base.analyzer(), Language::TypeScript).unwrap();
+        let file = brokk_bifrost_core::analyzer::ProjectFile::new(host.project().root(), "app.ts");
+        let (answer, reads) = capture_query_reads(base.analyzer(), || {
+            resolve_js_ts_binder_module(
+                host.project(),
+                &file,
+                "./target.ts",
+                Language::TypeScript,
+                Some(host.alias_resolver()),
+            )
+        });
+        assert!(
+            matches!(answer, JsTsModuleResolution::Resolved(ref files) if files.iter().any(|f| f.rel_path() == std::path::Path::new("target.ts"))),
+            "{answer:?}"
+        );
+        let keys = reads.keys();
+        assert!(
+            keys.iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    question: LookupQuestion::WorkspaceFact {
+                        family: WorkspaceFactFamily::WorkspaceFileListing,
+                        language: Language::None,
+                        subject: FactSubject::Whole
+                    },
+                    ..
+                }
+            )),
+            "{reads:?}"
+        );
+        fixture
+            .file("unrelated.js")
+            .write("export const other = 2;\n")
+            .unwrap();
+        let unrelated = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        assert_eq!(
+            verify(&unrelated, &ChangedFacts::between(&base, &unrelated), &keys),
+            ReadVerdict::Unchanged,
+            "{keys:?}"
+        );
+        fixture.file(".bifrostignore").write("target.ts\n").unwrap();
+        let excluded = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        assert_ne!(
+            verify(&excluded, &ChangedFacts::between(&base, &excluded), &keys),
+            ReadVerdict::Unchanged,
+            "target membership must invalidate the receipt"
+        );
+    }
+
+    #[test]
+    #[hardwon("#18300: removing an ignored import target must invalidate its incomplete answer")]
+    fn ignored_import_target_deletion_invalidates_receipt() {
+        use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        let fixture = InlineTestProject::new()
+            .file("app.ts", "import { target } from './target'; target();\n")
+            .file("target.ts", "export function target() {}\n")
+            .file(".bifrostignore", "target.ts\n")
+            .build();
+        let base = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let host = resolve_js_ts_source(base.analyzer(), Language::TypeScript).unwrap();
+        let file = brokk_bifrost_core::analyzer::ProjectFile::new(host.project().root(), "app.ts");
+        let (answer, reads) = capture_query_reads(base.analyzer(), || {
+            resolve_js_ts_binder_module(
+                host.project(),
+                &file,
+                "./target",
+                Language::TypeScript,
+                Some(host.alias_resolver()),
+            )
+        });
+        assert!(
+            matches!(answer, JsTsModuleResolution::Unanalyzed(_)),
+            "{answer:?}"
+        );
+        std::fs::remove_file(fixture.file("target.ts").abs_path()).unwrap();
+        let head = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        assert_ne!(
+            verify(&head, &ChangedFacts::between(&base, &head), &reads.keys()),
+            ReadVerdict::Unchanged
+        );
+        let host = resolve_js_ts_source(head.analyzer(), Language::TypeScript).unwrap();
+        assert!(matches!(
+            resolve_js_ts_binder_module(
+                host.project(),
+                &file,
+                "./target",
+                Language::TypeScript,
+                Some(host.alias_resolver())
+            ),
+            JsTsModuleResolution::Unresolved
+        ));
+    }
+
+    #[test]
+    #[hardwon("#19743: Git metadata exact targets must use the replay admission authority")]
+    fn git_metadata_exact_target_receipt_verifies() {
+        use brokk_bifrost_core::analyzer::project_reads::{
+            WorkspacePathKind, observed_path_kind_digest,
+        };
+        use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        let fixture = InlineTestProject::new()
+            .file("app.ts", "import './.git/HEAD';\n")
+            .build();
+        std::fs::create_dir_all(
+            fixture
+                .file("app.ts")
+                .abs_path()
+                .parent()
+                .unwrap()
+                .join(".git"),
+        )
+        .unwrap();
+        std::fs::write(
+            fixture
+                .file("app.ts")
+                .abs_path()
+                .parent()
+                .unwrap()
+                .join(".git/HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        let base = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let host = resolve_js_ts_source(base.analyzer(), Language::TypeScript).unwrap();
+        let file = brokk_bifrost_core::analyzer::ProjectFile::new(host.project().root(), "app.ts");
+        let (answer, reads) = capture_query_reads(base.analyzer(), || {
+            resolve_js_ts_binder_module(
+                host.project(),
+                &file,
+                "./.git/HEAD",
+                Language::TypeScript,
+                Some(host.alias_resolver()),
+            )
+        });
+        let keys = reads.keys();
+        assert_eq!(
+            verify(&base, &ChangedFacts::between(&base, &base), &keys),
+            ReadVerdict::Unchanged,
+            "{keys:?}"
+        );
+        assert!(
+            matches!(answer, JsTsModuleResolution::InventoryUnavailable),
+            "{answer:?}"
+        );
+        let expected = brokk_bifrost_analysis::analyzer::workspace_authority::workspace_fact_key(
+            WorkspaceFactFamily::WorkspacePathKind,
+            FactSubject::File {
+                rel_path: ".git/HEAD".into(),
+            },
+            brokk_bifrost_analysis::analyzer::semantic::ids::StableDigest::from_array(
+                observed_path_kind_digest(WorkspacePathKind::Refused).unwrap(),
+            ),
+        );
+        assert!(keys.contains(&expected), "{keys:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#19743: replacing an absent exact target with a FIFO left its receipt valid")]
+    fn absent_exact_target_fifo_invalidates_receipt() {
+        use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        let fixture = InlineTestProject::new()
+            .file("app.ts", "import './entry';\n")
+            .build();
+        let base = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let host = resolve_js_ts_source(base.analyzer(), Language::TypeScript).unwrap();
+        let file = brokk_bifrost_core::analyzer::ProjectFile::new(host.project().root(), "app.ts");
+        let (answer, reads) = capture_query_reads(base.analyzer(), || {
+            resolve_js_ts_binder_module(
+                host.project(),
+                &file,
+                "./entry",
+                Language::TypeScript,
+                Some(host.alias_resolver()),
+            )
+        });
+        assert!(
+            matches!(answer, JsTsModuleResolution::Unresolved),
+            "{answer:?}"
+        );
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(host.project().root().join("entry"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let head = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        assert_ne!(
+            verify(&head, &ChangedFacts::between(&base, &head), &reads.keys()),
+            ReadVerdict::Unchanged
+        );
+    }
+
+    #[test]
+    #[hardwon("#19474: extensionless target creation and deletion did not invalidate binder reads")]
+    fn extensionless_target_changes_invalidate_receipts() {
+        use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        let fixture = InlineTestProject::new()
+            .file("app.ts", "import './entry';\n")
+            .build();
+        let base = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let host = resolve_js_ts_source(base.analyzer(), Language::TypeScript).unwrap();
+        let file = brokk_bifrost_core::analyzer::ProjectFile::new(host.project().root(), "app.ts");
+        let (answer, absent) = capture_query_reads(base.analyzer(), || {
+            resolve_js_ts_binder_module(
+                host.project(),
+                &file,
+                "./entry",
+                Language::TypeScript,
+                Some(host.alias_resolver()),
+            )
+        });
+        assert!(
+            matches!(answer, JsTsModuleResolution::Unresolved),
+            "{answer:?}"
+        );
+        std::fs::write(host.project().root().join("entry"), "content").unwrap();
+        let created = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        assert_ne!(
+            verify(
+                &created,
+                &ChangedFacts::between(&base, &created),
+                &absent.keys()
+            ),
+            ReadVerdict::Unchanged
+        );
+        let host = resolve_js_ts_source(created.analyzer(), Language::TypeScript).unwrap();
+        let (answer, present) = capture_query_reads(created.analyzer(), || {
+            resolve_js_ts_binder_module(
+                host.project(),
+                &file,
+                "./entry",
+                Language::TypeScript,
+                Some(host.alias_resolver()),
+            )
+        });
+        assert!(
+            matches!(answer, JsTsModuleResolution::Unanalyzed(_)),
+            "{answer:?}"
+        );
+        std::fs::remove_file(host.project().root().join("entry")).unwrap();
+        let deleted = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        assert_ne!(
+            verify(
+                &deleted,
+                &ChangedFacts::between(&created, &deleted),
+                &present.keys()
+            ),
+            ReadVerdict::Unchanged
+        );
+    }
+
+    #[test]
+    #[hardwon("#18300: alias conflict receipts must name the competing source presence")]
+    fn conflicting_alias_source_deletion_invalidates_receipt() {
+        use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        for (config, specifier, source) in [
+            (
+                r#"{"compilerOptions":{"paths":{"@asset":["./x.css","./x.ts"]}}}"#,
+                "@asset",
+                "x.ts",
+            ),
+            (
+                r#"{"compilerOptions":{"paths":{"local-package":["./x.css"]}}}"#,
+                "local-package",
+                "packages/local/index.ts",
+            ),
+        ] {
+            let fixture = InlineTestProject::new()
+                .file("app.ts", "export const app = 1;\n")
+                .file("x.css", "body {}\n")
+                .file("x.ts", "export const x = 1;\n")
+                .file("packages/local/index.ts", "export const x = 2;\n")
+                .file(
+                    "packages/local/package.json",
+                    r#"{"name":"local-package","main":"index.ts"}"#,
+                )
+                .file("tsconfig.json", config)
+                .build();
+            let base = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            let host = resolve_js_ts_source(base.analyzer(), Language::TypeScript).unwrap();
+            let file =
+                brokk_bifrost_core::analyzer::ProjectFile::new(host.project().root(), "app.ts");
+            let (answer, reads) = capture_query_reads(base.analyzer(), || {
+                resolve_js_ts_binder_module(
+                    host.project(),
+                    &file,
+                    specifier,
+                    Language::TypeScript,
+                    Some(host.alias_resolver()),
+                )
+            });
+            assert!(
+                matches!(answer, JsTsModuleResolution::Unanalyzed(ref target) if target.competing_source.as_ref().is_some_and(|file| file.rel_path() == std::path::Path::new(source))),
+                "{specifier}: {answer:?}"
+            );
+            let keys = reads.keys();
+            assert!(keys.iter().any(|key| matches!(key, ReadKey::Lookup { question: LookupQuestion::WorkspaceFact { family: WorkspaceFactFamily::WorkspacePathKind, subject: FactSubject::File { rel_path }, .. }, .. } if rel_path.as_ref() == source)), "{specifier}: {keys:?}");
+            assert_eq!(
+                verify(&base, &ChangedFacts::between(&base, &base), &keys),
+                ReadVerdict::Unchanged,
+                "{specifier}"
+            );
+            std::fs::remove_file(fixture.file(source).abs_path()).unwrap();
+            let head = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            assert_ne!(
+                verify(&head, &ChangedFacts::between(&base, &head), &keys),
+                ReadVerdict::Unchanged,
+                "{specifier}"
+            );
+            let host = resolve_js_ts_source(head.analyzer(), Language::TypeScript).unwrap();
+            let fresh = resolve_js_ts_binder_module(
+                host.project(),
+                &file,
+                specifier,
+                Language::TypeScript,
+                Some(host.alias_resolver()),
+            );
+            assert!(
+                matches!(fresh, JsTsModuleResolution::Resolved(ref files) if files.len() == 1 && files[0].rel_path() == std::path::Path::new("x.css")),
+                "{specifier}: {fresh:?}"
+            );
+        }
+    }
+
+    #[test]
     #[hardwon("#2445: an unresolved relative module specifier recorded none of its probed paths")]
     fn unresolved_alias_and_relative_modules_record_every_absent_probe() {
         use brokk_bifrost_js_ts::imports::{
@@ -842,6 +2168,7 @@ mod tests {
         let mut captures = Vec::new();
         for specifier in ["@/owner", "./owner"] {
             let expected = js_ts_module_specifier_probed_paths(
+                host.project(),
                 &file,
                 specifier,
                 Language::TypeScript,
@@ -854,6 +2181,7 @@ mod tests {
             for _ in 0..2 {
                 let (files, reads) = capture_query_reads(base.analyzer(), || {
                     resolve_js_ts_module_specifier(
+                        host.project(),
                         &file,
                         specifier,
                         Language::TypeScript,
@@ -928,7 +2256,8 @@ mod tests {
                     host.alias_resolver().candidate_bases(&file, "@/owner"),
                     [
                         std::path::PathBuf::from("src/owner"),
-                        std::path::PathBuf::from("fallback/owner")
+                        std::path::PathBuf::from("fallback/owner"),
+                        std::path::PathBuf::from("@/owner")
                     ]
                 );
                 assert!(
@@ -1056,6 +2385,81 @@ mod tests {
         let keys = reads.keys().into_iter().filter(|key| matches!(key, ReadKey::Lookup { question: LookupQuestion::WorkspaceFact { family: recorded, .. }, .. } if *recorded == family)).collect::<Vec<_>>();
         assert_eq!(keys.len(), 1, "{reads:?}");
         keys
+    }
+
+    #[test]
+    #[hardwon("#19473: directory import probes were recorded as absent")]
+    fn warm_usage_index_records_competing_directory_kind() {
+        let fixture = InlineTestProject::new()
+            .file("barrel.ts", "export * from './pkg';\n")
+            .file("pkg/index.ts", "export const value = 1;\n")
+            .build();
+        let dir = fixture.file("pkg.ts").abs_path().to_path_buf();
+        std::fs::create_dir(&dir).unwrap();
+        let base = fixture.workspace_analyzer(AnalyzerConfig::default());
+        let host = resolve_js_ts_source(base.analyzer(), Language::TypeScript).unwrap();
+        let cold = super::super::providers::jsts_usage_index(host).expect("cold index");
+        let (warm, reads) = capture_query_reads(base.analyzer(), || {
+            super::super::providers::jsts_usage_index(host).expect("warm index")
+        });
+        assert!(std::sync::Arc::ptr_eq(&cold, &warm), "index must be reused");
+        let keys = reads.keys();
+        let competing = keys.iter().filter(|key| matches!(key,
+            ReadKey::Lookup { question: LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::WorkspacePathKind,
+                subject: FactSubject::File { rel_path }, .. }, .. } if rel_path.as_ref() == "pkg.ts"
+        )).cloned().collect::<Vec<_>>();
+        assert!(
+            !competing.is_empty(),
+            "directory observation missing: {reads:?}"
+        );
+        assert_eq!(
+            verify(&base, &ChangedFacts::between(&base, &base), &competing),
+            ReadVerdict::Unchanged
+        );
+        assert_eq!(
+            verify(&base, &ChangedFacts::between(&base, &base), &keys),
+            ReadVerdict::Unchanged
+        );
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::write(&dir, "export const value = 2;\n").unwrap();
+        let head = fixture.workspace_analyzer(AnalyzerConfig::default());
+        assert_ne!(
+            verify(&head, &ChangedFacts::between(&base, &head), &competing),
+            ReadVerdict::Unchanged
+        );
+    }
+
+    #[test]
+    #[hardwon("#18928: foreign re-export target deletion invalidates warm usage-index reads")]
+    fn warm_usage_index_records_foreign_reexport_target() {
+        let fixture = InlineTestProject::new()
+            .file("barrel.ts", "export * from './impl.mjs';\n")
+            .file("impl.mjs", "export const value = 1;\n")
+            .build();
+        let base = fixture.workspace_analyzer(AnalyzerConfig::default());
+        let host = resolve_js_ts_source(base.analyzer(), Language::TypeScript).unwrap();
+        let cold = super::super::providers::jsts_usage_index(host).expect("cold index");
+        let (warm, reads) = capture_query_reads(base.analyzer(), || {
+            super::super::providers::jsts_usage_index(host).expect("warm index")
+        });
+        assert!(std::sync::Arc::ptr_eq(&cold, &warm), "index must be reused");
+        let keys = reads.keys().into_iter().filter(|key| matches!(key,
+            ReadKey::Lookup { question: LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::WorkspacePathKind,
+                subject: FactSubject::File { rel_path }, .. }, .. } if rel_path.as_ref() == "impl.mjs"
+        )).collect::<Vec<_>>();
+        assert!(!keys.is_empty(), "foreign path must be captured: {reads:?}");
+        assert_eq!(
+            verify(&base, &ChangedFacts::between(&base, &base), &keys),
+            ReadVerdict::Unchanged
+        );
+        std::fs::remove_file(fixture.file("impl.mjs").abs_path()).unwrap();
+        let head = fixture.workspace_analyzer(AnalyzerConfig::default());
+        assert_ne!(
+            verify(&head, &ChangedFacts::between(&base, &head), &keys),
+            ReadVerdict::Unchanged
+        );
     }
 
     fn verify(head: &WorkspaceAnalyzer, changed: &ChangedFacts, keys: &[ReadKey]) -> ReadVerdict {
@@ -1319,5 +2723,170 @@ mod tests {
                 &FactSubject::Whole
             )
         );
+    }
+
+    /// #19593: a complete JS/TS descendant fill whose receipt is over the
+    /// replay cap is retained under its own whole-workspace fact, for both
+    /// scope variants, so a later lookup replays that one read instead of
+    /// rebuilding the index. An edit that changes the index is never served
+    /// from the retained entry.
+    #[test]
+    #[hardwon(
+        "#19593: oversized JS/TS descendant receipts were refused and the index rebuilt per lookup"
+    )]
+    fn oversized_descendant_fills_are_retained_under_their_facts() {
+        use brokk_bifrost_core::analyzer::ProjectFile;
+        use brokk_bifrost_core::analyzer::capabilities::SourceExclusionUnavailable;
+        use brokk_bifrost_core::analyzer::test_paths::is_test_like_path;
+
+        // Two read keys per file over long paths: enough recorded input to
+        // push the fill's receipt past the 1 MiB replay cap.
+        let files = 500_usize;
+        let levels = 6_usize;
+        let deep = "d".repeat(180);
+        let prefix = vec![deep.as_str(); levels].join("/");
+        let up = "../".repeat(levels);
+        let mut fixture = InlineTestProject::with_language(Language::TypeScript);
+        fixture = fixture.file("base.ts", "export class Base {}\n");
+        for index in 0..files {
+            let source = if index % 10 == 0 {
+                format!(
+                    "import {{Base}} from '{up}base'; export class C{index} extends Base {{}}\n"
+                )
+            } else {
+                format!("import './missing{index}'; export class C{index} {{}}\n")
+            };
+            fixture = fixture.file(format!("{prefix}/mod{index}.ts"), &source);
+        }
+        let project = fixture.build();
+        let base = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        // The production variant's own predicate, as the usage finder's
+        // test-file exclusion states it.
+        let excluded = |analyzer: &dyn IAnalyzer, file: &ProjectFile| {
+            if is_test_like_path(&rel_path_string(file), Language::TypeScript) {
+                return Ok(true);
+            }
+            analyzer.file_is_test_only(file).map_err(|reason| {
+                analyzer.record_query_incomplete(reason);
+                SourceExclusionUnavailable
+            })
+        };
+        let mut retained = Vec::new();
+        for fact_family in [
+            WorkspaceFactFamily::JsTsDescendants,
+            WorkspaceFactFamily::JsTsProductionDescendants,
+        ] {
+            let analyzer = base.analyzer();
+            let host = resolve_js_ts_source(analyzer, Language::TypeScript).unwrap();
+            let production_excluded = |file: &ProjectFile| excluded(analyzer, file);
+            let scope = if fact_family == WorkspaceFactFamily::JsTsDescendants {
+                DescendantIndexScope::whole_workspace(&cancellation)
+            } else {
+                DescendantIndexScope::excluding_sources(&cancellation, &production_excluded)
+            };
+            let base_unit = analyzer
+                .all_declarations()
+                .find(|unit| unit.identifier() == "Base")
+                .expect("Base");
+            let (first, first_reads) = capture_query_reads(analyzer, || descendants(host, &scope));
+            let first = first.expect("the descendant index");
+            let first_value = first.replay().as_ref().expect("present descendants");
+            assert_eq!(
+                first_value.index.answer(&base_unit).edges.len(),
+                files / 10,
+                "{fact_family:?}: the filling request answers from the built index"
+            );
+            // The fill's own receipt is over the replay cap, so the retained
+            // receipt is the single covering read: an uncovered receipt of
+            // this build would carry hundreds of kilobytes of keys.
+            assert!(
+                first.retained_receipt_bytes() < 4096,
+                "{fact_family:?}: the retained receipt is the covering read, not {} bytes",
+                first.retained_receipt_bytes()
+            );
+            let digest = first_value.answer;
+            let covering = ReadKey::lookup(
+                LookupKind::WorkspaceFact,
+                LookupQuestion::WorkspaceFact {
+                    family: fact_family,
+                    language: Language::TypeScript,
+                    subject: FactSubject::Whole,
+                },
+                digest,
+            );
+            let first_keys = first_reads.keys();
+            assert!(
+                first_keys.iter().all(|key| key == &covering),
+                "{fact_family:?}: the filling request records the covering read: {first_keys:?}"
+            );
+            let (second, second_reads) =
+                capture_query_reads(analyzer, || descendants(host, &scope));
+            let second = second.expect("the retained descendant index");
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "{fact_family:?}: the second lookup hit the retained entry instead of rebuilding"
+            );
+            assert_eq!(
+                second
+                    .replay()
+                    .as_ref()
+                    .expect("present descendants")
+                    .answer,
+                digest,
+                "{fact_family:?}: the hit answers from the retained index"
+            );
+            let second_keys = second_reads.keys();
+            assert!(
+                !second_keys.is_empty() && second_keys.iter().all(|key| key == &covering),
+                "{fact_family:?}: a hit records only the covering read: {second_keys:?}"
+            );
+            retained.push(digest);
+        }
+
+        // An edit that changes the index is never served from the retained
+        // entry: the updated analyzer rebuilds and answers the new index.
+        let edited = project.file(format!("{prefix}/mod1.ts"));
+        edited
+            .write(format!(
+                "import {{Base}} from '{up}base'; export class Late extends Base {{}}\n"
+            ))
+            .unwrap();
+        let head = base.update(&std::collections::BTreeSet::from([edited]));
+        for (index, fact_family) in [
+            WorkspaceFactFamily::JsTsDescendants,
+            WorkspaceFactFamily::JsTsProductionDescendants,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let analyzer = head.analyzer();
+            let host = resolve_js_ts_source(analyzer, Language::TypeScript).unwrap();
+            let production_excluded = |file: &ProjectFile| excluded(analyzer, file);
+            let scope = if fact_family == WorkspaceFactFamily::JsTsDescendants {
+                DescendantIndexScope::whole_workspace(&cancellation)
+            } else {
+                DescendantIndexScope::excluding_sources(&cancellation, &production_excluded)
+            };
+            let (after, _) = capture_query_reads(analyzer, || descendants(host, &scope));
+            let after = after.expect("the descendant index after the edit");
+            let value = after.replay().as_ref().expect("present descendants");
+            assert_ne!(
+                value.answer, retained[index],
+                "{fact_family:?} served a stale index after an edit"
+            );
+            let base_unit = analyzer
+                .all_declarations()
+                .find(|unit| unit.identifier() == "Base")
+                .expect("Base");
+            let late = analyzer
+                .all_declarations()
+                .find(|unit| unit.identifier() == "Late")
+                .expect("Late");
+            assert!(
+                value.index.answer(&base_unit).edges.contains(&late),
+                "{fact_family:?}: the edited class is a descendant of Base"
+            );
+        }
     }
 }

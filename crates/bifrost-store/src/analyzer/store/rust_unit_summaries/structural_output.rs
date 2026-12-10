@@ -27,7 +27,7 @@ macro_rules! export_projection {
         identity.identity_digest, alias.identity_digest, exports.target_unit_key,
         exports.target_module_path, exports.target_name, exports.declaration_kind, exports.occurrences",
         $extra,
-        " FROM main.rust_resolution_unit_summary_exports AS exports
+        " FROM main.rust_resolution_unit_summary_exports_surface AS exports
     JOIN main.resolution_identities AS identity ON identity.id = exports.identity_id
     LEFT JOIN main.resolution_identities AS alias ON alias.id = exports.alias_identity_id
 ")
@@ -353,14 +353,14 @@ pub(super) const GENERATED_NAMES_SQL: &str = "SELECT module_path,namespace,name,
 /// order the rows and are not hashed.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) const TRAIT_ENDPOINTS_SQL: &str = "SELECT endpoints.member_ordinal,
-        endpoints.source_relation_key, endpoints.owner_module_path, endpoints.endpoint_role,
+        endpoints.relation_surface_ordinal, endpoints.owner_module_path, endpoints.endpoint_role,
         endpoints.endpoint_state, endpoints.target_unit_key, endpoints.target_module_path,
         identity.identity_digest, endpoints.unresolved_spelling, endpoints.unresolved_reason
-    FROM main.rust_resolution_unit_summary_trait_endpoints AS endpoints
+    FROM main.rust_resolution_unit_summary_trait_endpoints_surface AS endpoints
     LEFT JOIN main.resolution_identities AS identity ON identity.id = endpoints.target_identity_id
     WHERE endpoints.summary_id = ?1
     ORDER BY endpoints.member_ordinal, endpoints.owner_module_path,
-             endpoints.source_relation_key, endpoints.endpoint_role";
+             endpoints.relation_surface_ordinal, endpoints.endpoint_role";
 
 /// One column value, with its type, so that NULL, an empty string and a number differ.
 pub(super) fn put(hash: &mut CanonicalHasher, value: ValueRef<'_>) {
@@ -421,30 +421,40 @@ fn output_projections() -> [Projection; 13] {
 // BindingOpen and Pending select exactly these three gap kinds; GapNames,
 // Uncertain, ForeignConflict, SurfaceInventories and Ambiguity select subsets.
 // Reuse the structural evidence computation while excluding point-only gaps.
-#[cfg(any(test, feature = "test-support"))]
-pub(super) static INTERFACE_GAPS_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        [
-            "SELECT * FROM (",
-            GAPS_SQL,
-            ") WHERE gap_kind IN
-    ('open_export_inventory','unknown_activation','unresolved_visibility')
-    OR (gap_kind='conditional_binding' AND tag IN ('conditional-damaged','conditional-public'))
-    ORDER BY 1,2,3,4,5",
-        ]
-        .concat()
-    });
+// Canonical evidence slots 3/4 identify the zero module owner; slot 5 means
+// no binder scope. Presence survives only if some module evidence survives.
+pub(super) static INTERFACE_GAPS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(
+    || {
+        format!("WITH projected AS MATERIALIZED ({GAPS_SQL})
+ SELECT * FROM projected p WHERE
+ (gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility') AND (
+  (tag<>'presence' AND (json_extract(NULLIF(evidence,''),'$[5]')=1
+   OR (json_extract(NULLIF(evidence,''),'$[3]')=1 AND json_extract(NULLIF(evidence,''),'$[4]')=1)))
+  OR (tag='presence' AND (
+   NOT EXISTS(SELECT 1 FROM projected e WHERE e.gap_kind=p.gap_kind AND e.subject=p.subject AND e.tag='evidence')
+   OR EXISTS(SELECT 1 FROM projected e WHERE e.gap_kind=p.gap_kind AND e.subject=p.subject AND e.tag='evidence'
+    AND (json_extract(NULLIF(e.evidence,''),'$[5]')=1 OR (json_extract(NULLIF(e.evidence,''),'$[3]')=1 AND json_extract(NULLIF(e.evidence,''),'$[4]')=1)))))))
+ OR (gap_kind='conditional_binding' AND tag IN ('conditional-damaged','conditional-public'))
+ ORDER BY 1,2,3,4,5")
+    },
+);
+
+// References belong to evidence items, not to the complete rendered subject.
+macro_rules! interface_gap_reference_condition {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM rust_resolution_unit_summary_gaps g
+ WHERE g.summary_id=rust_resolution_unit_summary_gap_references.summary_id
+ AND g.gap_kind=rust_resolution_unit_summary_gap_references.gap_kind
+ AND g.subject=rust_resolution_unit_summary_gap_references.subject
+ AND json_extract(g.detail,'$.evidence[' || evidence_ordinal || '].binder_scope') IS NOT NULL
+ AND NOT (json_extract(g.detail,'$.evidence[' || evidence_ordinal || '].member_blob') IS 0
+  AND json_extract(g.detail,'$.evidence[' || evidence_ordinal || '].binder_scope') IS 0))"
+    };
+}
 #[cfg(any(test, feature = "test-support"))]
 pub(super) static INTERFACE_GAP_REFERENCES_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
-        [
-            "SELECT * FROM (",
-            GAP_REFERENCES_SQL,
-            ") WHERE gap_kind IN
-    ('open_export_inventory','unknown_activation','unresolved_visibility')
-    ORDER BY 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
-        ]
-        .concat()
+        GAP_REFERENCES_SQL.replace("WHERE summary_id = ?1", &format!("WHERE summary_id = ?1 AND gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility') AND {}", interface_gap_reference_condition!()))
     });
 
 #[cfg(any(test, feature = "test-support"))]
@@ -493,13 +503,13 @@ pub(super) const PLACED_MEMBERS_SQL: &str = "SELECT m.rel_path,p.container_path
 pub(super) const INHERENT_IMPLS_SQL: &str = "SELECT m.rel_path, i.subject_form,
  i.subject_unit_key,i.subject_module_path,i.subject_kind,i.subject_namespace,
  i.subject_name,i.subject_origin,u.exact_fqn,u.kind
- FROM rust_resolution_unit_summary_inherent_impls i
+ FROM rust_resolution_unit_summary_inherent_impls_surface i
  JOIN resolution_unit_summary_members m ON m.summary_id=i.summary_id
  AND m.member_ordinal=i.impl_member_ordinal
  LEFT JOIN resolution_unit_summary_members subject ON subject.summary_id=i.summary_id
  AND subject.member_ordinal=i.subject_member_ordinal
  LEFT JOIN resolution_rust_declaration_authorities a ON a.blob_id=subject.blob_id
- AND a.source_site=i.subject_site
+ AND a.source_site=(SELECT dense_id FROM temp.surface_dense WHERE blob_id=subject.blob_id AND id_space=0 AND surface_ordinal=i.subject_site_surface_ordinal)
  LEFT JOIN source_declaration_units d ON d.blob_id=a.blob_id AND d.declaration_id=a.declaration
  LEFT JOIN code_units u ON u.blob_id=d.blob_id AND u.unit_key=d.unit_key
  WHERE i.summary_id=?1 ORDER BY 1,2,3,4,5,6,7,8,9,10";
@@ -526,7 +536,7 @@ const STREAM_LABELS: [&str; 15] = [
     "inherent-impls",
 ];
 
-pub(crate) const PUBLICATION_DIGESTS_SQL: &str = "SELECT rust_summary_publication_digests(
+pub(crate) const PUBLICATION_DIGESTS_SQL: &str = concat!("SELECT rust_summary_publication_digests(
  (SELECT rust_digest_rows_1(crate_name)
   FROM main.rust_resolution_unit_summary_contexts WHERE summary_id=?1),
  (SELECT rust_digest_rows_4(module_path,target_unit_key,target_module_path,visibility)
@@ -537,7 +547,7 @@ pub(crate) const PUBLICATION_DIGESTS_SQL: &str = "SELECT rust_summary_publicatio
     exports.restricted_module_path,exports.origin,identity.identity_digest,
     alias.identity_digest,exports.target_unit_key,exports.target_module_path,
     exports.target_name,exports.declaration_kind,exports.occurrences,exports.surface)
-  FROM main.rust_resolution_unit_summary_exports AS exports
+  FROM main.rust_resolution_unit_summary_exports_surface AS exports
   JOIN main.resolution_identities AS identity ON identity.id=exports.identity_id
   LEFT JOIN main.resolution_identities AS alias ON alias.id=exports.alias_identity_id
   WHERE exports.summary_id=?1),
@@ -565,7 +575,7 @@ pub(crate) const PUBLICATION_DIGESTS_SQL: &str = "SELECT rust_summary_publicatio
   WHERE g.summary_id=?1),
  (SELECT rust_digest_gap_refs(
     gap_kind,subject,ref_role,ref_form,unit_key,module_path,kind,namespace,name,
-    origin,macro_name,reason,replay_covered,decided,occurrences)
+    origin,macro_name,reason,replay_covered,decided,occurrences, ", interface_gap_reference_condition!(), ")
   FROM rust_resolution_unit_summary_gap_references WHERE summary_id=?1),
  (SELECT rust_digest_rows_4(o.module_path,o.kind,p.module_path,o.closed)
   FROM rust_resolution_unit_summary_binding_owners o
@@ -622,27 +632,27 @@ pub(crate) const PUBLICATION_DIGESTS_SQL: &str = "SELECT rust_summary_publicatio
  (SELECT rust_digest_rows_10(
     m.rel_path,i.subject_form,i.subject_unit_key,i.subject_module_path,i.subject_kind,
     i.subject_namespace,i.subject_name,i.subject_origin,u.exact_fqn,u.kind)
-  FROM rust_resolution_unit_summary_inherent_impls i
+  FROM rust_resolution_unit_summary_inherent_impls_surface i
   JOIN resolution_unit_summary_members m
     ON m.summary_id=i.summary_id AND m.member_ordinal=i.impl_member_ordinal
   LEFT JOIN resolution_unit_summary_members subject
     ON subject.summary_id=i.summary_id AND subject.member_ordinal=i.subject_member_ordinal
   LEFT JOIN resolution_rust_declaration_authorities a
-    ON a.blob_id=subject.blob_id AND a.source_site=i.subject_site
+    ON a.blob_id=subject.blob_id AND a.source_site=(SELECT dense_id FROM temp.surface_dense WHERE blob_id=subject.blob_id AND id_space=0 AND surface_ordinal=i.subject_site_surface_ordinal)
   LEFT JOIN source_declaration_units d
     ON d.blob_id=a.blob_id AND d.declaration_id=a.declaration
   LEFT JOIN code_units u
     ON u.blob_id=d.blob_id AND u.unit_key=d.unit_key
   WHERE i.summary_id=?1),
  (SELECT rust_digest_traits(
-    endpoints.member_ordinal,endpoints.source_relation_key,endpoints.owner_module_path,
+    endpoints.member_ordinal,endpoints.relation_surface_ordinal,endpoints.owner_module_path,
     endpoints.endpoint_role,endpoints.endpoint_state,endpoints.target_unit_key,
     endpoints.target_module_path,identity.identity_digest,endpoints.unresolved_spelling,
     endpoints.unresolved_reason)
-  FROM main.rust_resolution_unit_summary_trait_endpoints AS endpoints
+  FROM main.rust_resolution_unit_summary_trait_endpoints_surface AS endpoints
   LEFT JOIN main.resolution_identities AS identity ON identity.id=endpoints.target_identity_id
   WHERE endpoints.summary_id=?1)
-)";
+)");
 
 // CanonicalHasher framing byte constants (length-prefixed name + length-prefixed value).
 const NULL_FRAME: &[u8] = b"\x00\x00\x00\x00\x00\x00\x00\x04null\x00\x00\x00\x00\x00\x00\x00\x00";
@@ -1016,7 +1026,7 @@ enum StreamPayload {
     Exports(TupleTable<13>),
     Gaps(GapsPayload),
     GapsNeedSqliteExact,
-    GapRefs(TupleTable<15>),
+    GapRefs(TupleTable<16>),
     Names(NamesState),
     Alternatives(AlternativesState),
     Blockers(BlockersState),
@@ -1176,12 +1186,12 @@ fn decoded_detail_bytes(detail: &gap_jsonb::DecodedGapDetail) -> usize {
         + detail
             .before_presence
             .iter()
-            .map(|(_, evidence, payload)| evidence.capacity() + payload.capacity())
+            .map(|(_, evidence, payload, _)| evidence.capacity() + payload.capacity())
             .sum::<usize>()
         + detail
             .targets
             .iter()
-            .map(|(evidence, payload)| evidence.capacity() + payload.capacity())
+            .map(|(evidence, payload, _)| evidence.capacity() + payload.capacity())
             .sum::<usize>()
 }
 
@@ -1343,7 +1353,8 @@ impl rusqlite::functions::Aggregate<TupleTable<13>, Option<i64>> for ExportsAgg 
 }
 
 struct GapRefsState {
-    table: TupleTable<15>,
+    // The last column is interface eligibility, not part of the local row.
+    table: TupleTable<16>,
     seen: HashMap<u64, Vec<usize>, FxBuildHasher>,
     // Heap bytes of the `seen` buckets, counted as their capacity grows.
     seen_bucket_bytes: usize,
@@ -1373,11 +1384,15 @@ impl rusqlite::functions::Aggregate<GapRefsState, Option<i64>> for GapRefsAgg {
             for &idx in bucket.iter() {
                 let existing = &state.table.rows[idx];
                 if (0..15).all(|i| eq_ref_arena(refs[i], existing[i], &state.table.arena)) {
+                    if ctx.get_raw(15) == ValueRef::Integer(1) {
+                        state.table.rows[idx][15] = ArenaVal::Int(1);
+                    }
                     return Ok(());
                 }
             }
             let idx = state.table.rows.len();
-            let row = std::array::from_fn(|i| push_value_ref(&mut state.table.arena, refs[i]));
+            let row =
+                std::array::from_fn(|i| push_value_ref(&mut state.table.arena, ctx.get_raw(i)));
             state.table.rows.push(row);
             let slots = bucket.capacity();
             bucket.push(idx);
@@ -1605,19 +1620,22 @@ mod gap_jsonb {
 
     #[derive(Default)]
     pub(super) struct DecodedGapDetail {
-        /// Deduplicated, sorted (tag_id, evidence, payload) where tag_id is:
+        /// Deduplicated, sorted (tag_id, evidence, payload, module_scope).
+        /// module_scope is interface metadata; the local output omits it.
+        /// tag_id is:
         /// 0 = "conditional-damaged", 1 = "conditional-public",
         /// 2 = "conditional-restricted", 3 = "evidence",
         /// 4 = "inventory-payload", 5 = "macro-payload"
-        pub before_presence: Vec<(u8, String, String)>,
-        /// Deduplicated, sorted (evidence, payload) for tag = "target"
+        pub before_presence: Vec<(u8, String, String, bool)>,
+        /// Deduplicated, sorted (evidence, payload, module_scope) for tag = "target"
         /// (emitted only when gap_kind == "open_export_inventory").
-        pub targets: Vec<(String, String)>,
+        pub targets: Vec<(String, String, bool)>,
     }
 
     #[derive(Clone)]
     struct DecodedEvidence {
         k: String,
+        module_scope: bool,
         macro_payload: Option<String>,
         inventory_payload: Option<String>,
         targets: Vec<String>,
@@ -1855,6 +1873,8 @@ mod gap_jsonb {
         }
 
         Ok(DecodedEvidence {
+            module_scope: matches!(bs, SqlVal::Null)
+                || (matches!(mb, SqlVal::Int(0)) && matches!(bs, SqlVal::Int(0))),
             k,
             macro_payload,
             inventory_payload,
@@ -1919,15 +1939,18 @@ mod gap_jsonb {
     }
 
     fn push_decoded(out: &mut DecodedGapDetail, ev: DecodedEvidence) {
-        out.before_presence.push((3, ev.k.clone(), String::new()));
+        out.before_presence
+            .push((3, ev.k.clone(), String::new(), ev.module_scope));
         if let Some(inv) = ev.inventory_payload {
-            out.before_presence.push((4, ev.k.clone(), inv));
+            out.before_presence
+                .push((4, ev.k.clone(), inv, ev.module_scope));
         }
         if let Some(mac) = ev.macro_payload {
-            out.before_presence.push((5, ev.k.clone(), mac));
+            out.before_presence
+                .push((5, ev.k.clone(), mac, ev.module_scope));
         }
         for target in ev.targets {
-            out.targets.push((ev.k.clone(), target));
+            out.targets.push((ev.k.clone(), target, ev.module_scope));
         }
     }
 
@@ -2099,7 +2122,8 @@ mod gap_jsonb {
                 rel_path.unwrap_or(SqlVal::Null),
                 SqlVal::Int(i64::from(coords_valid)),
             ]);
-            out.before_presence.push((tag_id, ev_json, String::new()));
+            out.before_presence
+                .push((tag_id, ev_json, String::new(), true));
             ecur = eend;
         }
         if actual_count != expected_count {
@@ -2923,11 +2947,19 @@ fn hash_publication_digests(
                         for row in &gaps.rows {
                             let kind = span_bytes(&gaps.arena, row.gap_kind);
                             let subject = span_bytes(&gaps.arena, row.subject);
-                            let in_interface = is_interface_gap_kind(kind);
+                            let in_interface = is_interface_gap_kind(kind)
+                                && (row.detail_id == u32::MAX
+                                    || gaps.decoded_details[row.detail_id as usize]
+                                        .before_presence
+                                        .is_empty()
+                                    || gaps.decoded_details[row.detail_id as usize]
+                                        .before_presence
+                                        .iter()
+                                        .any(|r| r.3));
                             if row.detail_id != u32::MAX {
                                 let detail = &gaps.decoded_details[row.detail_id as usize];
-                                for (tag_id, ev, pay) in &detail.before_presence {
-                                    let row_in_interface = in_interface
+                                for (tag_id, ev, pay, module_scope) in &detail.before_presence {
+                                    let row_in_interface = (in_interface && *module_scope)
                                         || (kind == b"conditional_binding"
                                             && (*tag_id == 0 || *tag_id == 1));
                                     emit(
@@ -2956,12 +2988,12 @@ fn hash_publication_digests(
                             );
                             if row.detail_id != u32::MAX && kind == b"open_export_inventory" {
                                 let detail = &gaps.decoded_details[row.detail_id as usize];
-                                for (ev, pay) in &detail.targets {
+                                for (ev, pay, module_scope) in &detail.targets {
                                     emit(
                                         &mut row_buf,
                                         &mut out_hash,
                                         &mut iface_hash,
-                                        in_interface,
+                                        in_interface && *module_scope,
                                         kind,
                                         subject,
                                         b"target",
@@ -2981,24 +3013,22 @@ fn hash_publication_digests(
                         while let Some(row) = rows.next()? {
                             row_buf.clear();
                             let kind = row.get_ref(0)?;
-                            let tag = row.get_ref(2)?;
-                            let in_interface = matches!(kind, ValueRef::Text(k) if is_interface_gap_kind(k))
-                                || (matches!(kind, ValueRef::Text(b"conditional_binding"))
-                                    && matches!(
-                                        tag,
-                                        ValueRef::Text(
-                                            b"conditional-damaged" | b"conditional-public"
-                                        )
-                                    ));
                             push_value_ref_frame(&mut row_buf, kind);
                             for col in 1..5 {
                                 push_value_ref_frame(&mut row_buf, row.get_ref(col)?);
                             }
                             row_buf.extend_from_slice(ROW_END_FRAME);
                             out_hash.update(row_buf.as_slice());
-                            if in_interface {
-                                iface_hash.update(row_buf.as_slice());
+                        }
+                        let mut stmt = conn.prepare_cached(INTERFACE_GAPS_SQL.as_str())?;
+                        let mut rows = stmt.query([summary_id])?;
+                        while let Some(row) = rows.next()? {
+                            row_buf.clear();
+                            for col in 0..5 {
+                                push_value_ref_frame(&mut row_buf, row.get_ref(col)?);
                             }
+                            row_buf.extend_from_slice(ROW_END_FRAME);
+                            iface_hash.update(row_buf.as_slice());
                         }
                     }
                     _ => return Err(unexpected_stream_error(6, "gaps")),
@@ -3013,10 +3043,13 @@ fn hash_publication_digests(
                 };
                 for row in &table.rows {
                     row_buf.clear();
-                    push_row(&mut row_buf, row, &table.arena);
+                    let output_row: &[ArenaVal; 15] =
+                        row[..15].try_into().expect("15 reference columns");
+                    push_row(&mut row_buf, output_row, &table.arena);
                     out_hash.update(row_buf.as_slice());
                     if matches!(row[0], ArenaVal::Text(_, _))
                         && is_interface_gap_kind(row[0].as_bytes(&table.arena))
+                        && matches!(row[15], ArenaVal::Int(1))
                     {
                         iface_hash.update(row_buf.as_slice());
                     }
@@ -3218,7 +3251,7 @@ pub(in super::super) fn register_functions(conn: &Connection) -> rusqlite::Resul
     )?;
     conn.create_aggregate_function(
         "rust_digest_gap_refs",
-        15,
+        16,
         flags,
         GapRefsAgg {
             staging: Arc::clone(&staging),
@@ -3513,10 +3546,10 @@ mod tests {
         conn.execute_batch("INSERT INTO resolution_identities(id,identity_digest) VALUES(1,zeroblob(32)),(2,x'0101010101010101010101010101010101010101010101010101010101010101');
           INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable)
           VALUES(1,'lib','sample','2021','std',jsonb('[]'),1,0);
-          INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,surface,declaration_kind,occurrences)
+          INSERT INTO rust_resolution_unit_summary_exports_surface(summary_id,module_path,namespace,name,identity_id,visibility,origin,surface,declaration_kind,occurrences)
           VALUES(1,'crate','value','Own',1,'private','declaration','test','function',1),
                 (1,'crate','type','OwnType',2,'private','declaration','test','struct',2);
-          INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,surface,declaration_kind,occurrences,target_unit_key,alias_identity_id,target_module_path,target_name)
+          INSERT INTO rust_resolution_unit_summary_exports_surface(summary_id,module_path,namespace,name,identity_id,visibility,origin,surface,declaration_kind,occurrences,target_unit_key,alias_identity_id,target_module_path,target_name)
           VALUES(1,'crate','value','Hidden',1,'private','reexport','test','function',1,zeroblob(32),2,'crate','Own'),
                 (1,'crate','type','Alias',1,'private','reexport','test','struct',1,zeroblob(32),2,'crate','OwnType');
           INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail)
@@ -3540,7 +3573,7 @@ mod tests {
           INSERT INTO rust_resolution_unit_summary_binding_alternatives
           (summary_id,alternative_handle,owner_handle,namespace,name,target_unit_key,target_module_path,target_name,origin,target_form,target_member_ordinal,visibility,provider_form,provider_member_ordinal)
           SELECT summary_id,2,owner_handle,'value','GlobOnly',target_unit_key,target_module_path,target_name,'glob_import',target_form,target_member_ordinal,visibility,provider_form,provider_member_ordinal FROM rust_resolution_unit_summary_binding_alternatives WHERE alternative_handle=0;
-          INSERT INTO rust_resolution_unit_summary_trait_endpoints(summary_id,member_ordinal,owner_module_path,source_relation_key,endpoint_role,endpoint_state,impl_site,target_unit_key,target_module_path,target_identity_id,unresolved_spelling,unresolved_reason)
+          INSERT INTO rust_resolution_unit_summary_trait_endpoints_surface(summary_id,member_ordinal,owner_module_path,relation_surface_ordinal,endpoint_role,endpoint_state,impl_site_surface_ordinal,target_unit_key,target_module_path,target_identity_id,unresolved_spelling,unresolved_reason)
           VALUES(1,0,'crate',1,'trait','unresolved',0,NULL,NULL,NULL,'Trait','unknown'),
           (1,0,'crate',1,'subject','resolved',0,zeroblob(32),'crate',1,NULL,NULL),
           (1,1,'crate',2,'trait','unresolved',0,NULL,NULL,NULL,'Trait','unknown'),
@@ -3558,7 +3591,7 @@ mod tests {
                 (1,'open_export_inventory','b',1,'inventory',0,'foreign',zeroblob(32),'crate','macro','macro','','declaration','m','unknown',1,0,NULL),
                 (1,'point-only','a',0,'target',0,'foreign',zeroblob(32),'crate','type','type','Item','declaration',NULL,NULL,NULL,NULL,NULL);
           INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal) VALUES(1,'crate',0),(1,'crate',1);
-          INSERT INTO rust_resolution_unit_summary_inherent_impls(summary_id,impl_member_ordinal,impl_site,impl_declaration_id,subject_ordinal,subject_form,subject_unit_key,subject_module_path,subject_kind,subject_namespace,subject_name,subject_origin)
+          INSERT INTO rust_resolution_unit_summary_inherent_impls_surface(summary_id,impl_member_ordinal,impl_site_surface_ordinal,impl_declaration_surface_ordinal,subject_ordinal,subject_form,subject_unit_key,subject_module_path,subject_kind,subject_namespace,subject_name,subject_origin)
           VALUES(1,0,0,0,0,'foreign',zeroblob(32),'crate','struct','type','Item','declaration');").unwrap();
         // Keep each logical query as the oracle for its predicate, column
         // mapping and ordering.
@@ -3735,7 +3768,7 @@ mod tests {
             let name = format!("sym_{i:03}");
             let module = format!("crate::mod_{i:03}");
             conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_exports
+                "INSERT INTO rust_resolution_unit_summary_exports_surface
                  (summary_id,module_path,namespace,name,identity_id,visibility,origin,surface,declaration_kind,occurrences)
                  VALUES(1,?1,'value',?2,1,?3,?4,'test','function',1)",
                 rusqlite::params![
@@ -3820,15 +3853,15 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_inherent_impls
-                 (summary_id,impl_member_ordinal,impl_site,impl_declaration_id,subject_ordinal,subject_form,subject_unit_key,subject_module_path,subject_kind,subject_namespace,subject_name,subject_origin)
+                "INSERT INTO rust_resolution_unit_summary_inherent_impls_surface
+                 (summary_id,impl_member_ordinal,impl_site_surface_ordinal,impl_declaration_surface_ordinal,subject_ordinal,subject_form,subject_unit_key,subject_module_path,subject_kind,subject_namespace,subject_name,subject_origin)
                  VALUES(1,0,?1,?1,0,'foreign',zeroblob(32),?2,'struct','type',?3,'declaration')",
                 rusqlite::params![i + 1, subject, format!("Item_{i:03}")],
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_trait_endpoints
-                 (summary_id,member_ordinal,owner_module_path,source_relation_key,endpoint_role,endpoint_state,impl_site,target_unit_key,target_module_path,target_identity_id,unresolved_spelling,unresolved_reason)
+                "INSERT INTO rust_resolution_unit_summary_trait_endpoints_surface
+                 (summary_id,member_ordinal,owner_module_path,relation_surface_ordinal,endpoint_role,endpoint_state,impl_site_surface_ordinal,target_unit_key,target_module_path,target_identity_id,unresolved_spelling,unresolved_reason)
                  VALUES(1,0,?1,?2,'trait','unresolved',0,NULL,NULL,NULL,'Trait','unknown'),
                        (1,0,?1,?2,'subject','resolved',0,zeroblob(32),?1,1,NULL,NULL)",
                 rusqlite::params![subject, i + 10],
@@ -3911,6 +3944,40 @@ mod tests {
             ACTIVE_STAGING.with(|cell| cell.borrow().is_none()),
             "StagingScope::drop must release abandoned payloads without SQL"
         );
+    }
+
+    #[test]
+    fn scoped_gap_evidence_and_references_stay_out_of_interfaces() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        super::super::output_supplement::tests::authority_fixture(&conn);
+        conn.execute_batch("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable)
+            VALUES(1,'lib','scope','2021','std',jsonb('[]'),1,0)").unwrap();
+        let budget = RetentionBudget::for_tests();
+        let before = digests(&conn, 1, &budget).unwrap();
+        conn.execute_batch(r#"INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'unknown_activation','crate::maybe',jsonb('{"evidence":[{"subject_level":"binding","member_blob":7,"binder_scope":8}]}'));
+            INSERT INTO rust_resolution_unit_summary_gap_references(summary_id,gap_kind,subject,evidence_ordinal,ref_role,ref_ordinal,ref_form,unit_key,module_path,kind,namespace,name,origin)
+            VALUES(1,'unknown_activation','crate::maybe',0,'target',0,'foreign',zeroblob(32),'crate','function','value','same','declaration')"#).unwrap();
+        let local = digests(&conn, 1, &budget).unwrap();
+        assert_eq!(before.interface, local.interface);
+        assert_ne!(before.output_supplement, local.output_supplement);
+        conn.execute_batch(r#"UPDATE rust_resolution_unit_summary_gaps SET detail=jsonb_insert(detail,'$.evidence[#]',jsonb('{"subject_level":"binding","member_blob":0,"binder_scope":0}'));
+            INSERT INTO rust_resolution_unit_summary_gap_references(summary_id,gap_kind,subject,evidence_ordinal,ref_role,ref_ordinal,ref_form,unit_key,module_path,kind,namespace,name,origin)
+            VALUES(1,'unknown_activation','crate::maybe',1,'target',0,'foreign',zeroblob(32),'crate','function','value','same','declaration')"#).unwrap();
+        let mixed = digests(&conn, 1, &budget).unwrap();
+        assert_ne!(local.interface, mixed.interface);
+        for sql in [
+            "UPDATE rust_resolution_unit_summary_gap_references SET name='local_only' WHERE evidence_ordinal=0",
+            "UPDATE rust_resolution_unit_summary_gaps SET detail=jsonb_set(detail,'$.evidence[0].namespace',jsonb('[1,2]'))",
+        ] {
+            conn.execute_batch(sql).unwrap();
+            let actual = digests(&conn, 1, &budget).unwrap();
+            let expected = oracle::digests(&conn, 1).unwrap();
+            assert_eq!(mixed.interface, actual.interface);
+            assert_eq!(actual.interface, expected.interface);
+            assert_eq!(actual.output_supplement, expected.output_supplement);
+        }
     }
 
     #[test]

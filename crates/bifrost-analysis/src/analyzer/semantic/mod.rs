@@ -24,6 +24,64 @@ macro_rules! impl_program_semantics_provider {
                 let lowerer = $lowerer;
                 Some($crate::analyzer::semantic::service::ProgramSemanticsLowerer::identity(&lowerer))
             }
+            fn selected_blob_key(
+                &self,
+                file: &$crate::analyzer::ProjectFile,
+            ) -> $crate::analyzer::semantic::SelectedBlobKey {
+                self.inner.selected_blob_key(file)
+            }
+            fn parse_time_semantic_lowerer(
+                &self,
+            ) -> Option<$crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+                $crate::analyzer::tree_sitter_analyzer::LanguageAdapter::parse_time_semantic_lowerer(
+                    self.inner.adapter(),
+                )
+            }
+            fn indexed_files_for_semantic_ir(
+                &self,
+            ) -> Vec<$crate::analyzer::ProjectFile> {
+                self.inner.indexed_files_for_semantic_ir()
+            }
+            fn mark_semantic_ir_ensured(&self) {
+                self.inner.mark_semantic_ir_ensured()
+            }
+            fn semantic_ir_warm_view_identity(
+                &self,
+            ) -> Option<(
+                std::sync::Weak<dyn std::any::Any + Send + Sync>,
+                $crate::analyzer::semantic::StableDigest,
+            )> {
+                self.inner.semantic_ir_warm_view_identity()
+            }
+            fn semantic_syntax(
+                &self,
+                file: &$crate::analyzer::ProjectFile,
+                max_source_bytes: usize,
+                cancellation: &brokk_bifrost_core::CancellationToken,
+            ) -> Option<(
+                $crate::analyzer::Oid,
+                std::sync::Arc<
+                    brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+                >,
+            )> {
+                let scope = $crate::analyzer::AnalyzerQueryScope::new(self);
+                match self.inner.prepared_syntax_limited_cancellable(
+                    brokk_bifrost_core::analyzer::query_token::QueryScope::token(&scope),
+                    file,
+                    max_source_bytes,
+                    Some(cancellation),
+                ) {
+                    $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Available(
+                        oid,
+                        prepared,
+                    ) => Some((oid, prepared)),
+                    $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Exceeded(_)
+                    | $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Stopped(_)
+                    | $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Refused(_)
+                    | $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Cancelled
+                    | $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Unavailable => None,
+                }
+            }
             #[cfg(any(test, feature = "test-support"))]
             fn lower_with_budget_for_test(
                 &self,
@@ -217,11 +275,10 @@ macro_rules! impl_program_semantics_provider {
             fn stored_candidate_macro_artifact(
                 &self,
                 file: &$crate::analyzer::ProjectFile,
-                key: &$crate::analyzer::semantic::SemanticArtifactKey,
-                capabilities: &$crate::analyzer::semantic::SemanticCapabilities,
+                base: &$crate::analyzer::semantic::SemanticArtifact,
                 request: &mut $crate::analyzer::semantic::SemanticRequest<'_>,
             ) -> Result<$crate::analyzer::semantic::SemanticOutcome<Option<$crate::analyzer::semantic::StoredCandidateMacroArtifact>>, $crate::analyzer::semantic::SemanticProviderError> {
-                self.inner.stored_candidate_macro_artifact(file, key, capabilities, request)
+                self.inner.stored_candidate_macro_artifact(file, base, request)
             }
 
             fn stored_semantic_ir_procedure(
@@ -239,6 +296,68 @@ macro_rules! impl_program_semantics_provider {
     };
     ($analyzer:ty, $lowerer:expr) => {
         impl $crate::analyzer::semantic::ProgramSemanticsProvider for $analyzer {
+            fn lowering_identity(&self) -> Option<$crate::analyzer::semantic::service::SemanticAdapterIdentity> {
+                let lowerer = $lowerer;
+                Some($crate::analyzer::semantic::service::ProgramSemanticsLowerer::identity(&lowerer))
+            }
+            fn selected_blob_key(
+                &self,
+                file: &$crate::analyzer::ProjectFile,
+            ) -> $crate::analyzer::semantic::SelectedBlobKey {
+                self.inner.selected_blob_key(file)
+            }
+            fn parse_time_semantic_lowerer(
+                &self,
+            ) -> Option<$crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+                $crate::analyzer::tree_sitter_analyzer::LanguageAdapter::parse_time_semantic_lowerer(
+                    self.inner.adapter(),
+                )
+            }
+            fn indexed_files_for_semantic_ir(
+                &self,
+            ) -> Vec<$crate::analyzer::ProjectFile> {
+                self.inner.indexed_files_for_semantic_ir()
+            }
+            fn mark_semantic_ir_ensured(&self) {
+                self.inner.mark_semantic_ir_ensured()
+            }
+            fn semantic_ir_warm_view_identity(
+                &self,
+            ) -> Option<(
+                std::sync::Weak<dyn std::any::Any + Send + Sync>,
+                $crate::analyzer::semantic::StableDigest,
+            )> {
+                self.inner.semantic_ir_warm_view_identity()
+            }
+            fn semantic_syntax(
+                &self,
+                file: &$crate::analyzer::ProjectFile,
+                max_source_bytes: usize,
+                cancellation: &brokk_bifrost_core::CancellationToken,
+            ) -> Option<(
+                $crate::analyzer::Oid,
+                std::sync::Arc<
+                    brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+                >,
+            )> {
+                let scope = $crate::analyzer::AnalyzerQueryScope::new(self);
+                match self.inner.prepared_syntax_limited_cancellable(
+                    brokk_bifrost_core::analyzer::query_token::QueryScope::token(&scope),
+                    file,
+                    max_source_bytes,
+                    Some(cancellation),
+                ) {
+                    $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Available(
+                        oid,
+                        prepared,
+                    ) => Some((oid, prepared)),
+                    $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Exceeded(_)
+                    | $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Stopped(_)
+                    | $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Refused(_)
+                    | $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Cancelled
+                    | $crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Unavailable => None,
+                }
+            }
             #[cfg(any(test, feature = "test-support"))]
             fn lower_with_budget_for_test(
                 &self,
@@ -400,11 +519,10 @@ macro_rules! impl_program_semantics_provider {
             fn stored_candidate_macro_artifact(
                 &self,
                 file: &$crate::analyzer::ProjectFile,
-                key: &$crate::analyzer::semantic::SemanticArtifactKey,
-                capabilities: &$crate::analyzer::semantic::SemanticCapabilities,
+                base: &$crate::analyzer::semantic::SemanticArtifact,
                 request: &mut $crate::analyzer::semantic::SemanticRequest<'_>,
             ) -> Result<$crate::analyzer::semantic::SemanticOutcome<Option<$crate::analyzer::semantic::StoredCandidateMacroArtifact>>, $crate::analyzer::semantic::SemanticProviderError> {
-                self.inner.stored_candidate_macro_artifact(file, key, capabilities, request)
+                self.inner.stored_candidate_macro_artifact(file, base, request)
             }
 
             fn stored_semantic_ir_procedure(
@@ -425,6 +543,7 @@ macro_rules! impl_program_semantics_provider {
 #[doc(hidden)]
 pub use crate::impl_program_semantics_provider;
 pub mod cfg_algorithms;
+pub mod handler_exhaustiveness;
 pub mod icfg;
 pub mod ids;
 pub mod ir;
@@ -434,6 +553,7 @@ pub mod lowering;
 pub mod oracle;
 pub mod partial_flow;
 pub mod property_reaching;
+pub mod receiver_passing;
 pub mod render;
 pub mod service;
 pub mod statement_entries;
@@ -443,7 +563,12 @@ pub mod type_flow;
 pub mod value_type_barriers;
 pub mod workspace_oracle;
 pub use crate::cancellation::CancellationToken;
+pub use handler_exhaustiveness::*;
 pub use icfg::*;
+pub use receiver_passing::{
+    DeclaredReceiver, DerefStep, ReceiverAdjustments, ReceiverOnlyRecord, ReceiverPassing,
+    ReceiverPassingMode, UnknownReceiverPassing,
+};
 
 pub use oracle::*;
 pub use service::semantic_artifact_retained_bytes;

@@ -36,36 +36,582 @@ pub const SELECTED_PATTERN_ALIAS_LIMIT_REASON: &str = "formal type exceeds the a
 /// The Rust Drop proof could not acquire the selected inventory.
 pub const RUST_DROP_INVENTORY_UNAVAILABLE_REASON: &str = "drop_inventory_unavailable";
 
-/// Registered unsupported-operation Provider proof-stop labels emitted by
-/// native definition resolution for structural or semantic gaps on the
-/// selected snapshot. Excludes transient acquisition, store, lease, and
-/// unclassified Provider stops such as `"incomplete"`,
-/// `"drop_inventory_unavailable"`, and `"resolution_unclassified"` (#13871).
-pub const REQUEST_REUSABLE_PROVIDER_PROOF_STOP_LABELS: &[&str] = &[
-    "resolution_unsupported_semantic",
-    "resolution_receiver_subclass_obligation",
-    "resolution_cyclic_prefix_dependency",
-    "resolution_open_boundary",
-    "resolution_cyclic_expansion",
-    "resolution_inconsistent_precedence",
-    "resolution_overlay_frontier_unknown",
-    "resolution_unmounted_file",
-    "resolution_macro_expansion_context_required",
-    "resolution_unknown_activation",
-    "resolution_macro_fragment_no_namespace",
-    "resolution_macro_module_head_unbound",
-    "resolution_unprojected_type_frontier",
-    "resolution_unproved_closed_world",
-    "resolution_lexical_binding_unproven",
-];
+/// A callable stored in a field has no enumerated target set.
+pub const FIELD_CALLABLE_TARGETS_NOT_ENUMERATED: &str = "field_callable_targets_not_enumerated";
+
+/// A Python receiver prefix exceeded the shared exact-origin step bound.
+///
+/// The bound is a property of the source expression, not of the request's
+/// work budget: the same prefix is refused on every rerun.
+pub const PYTHON_RECEIVER_PREFIX_BOUND_REASON: &str = "python_receiver_prefix_bound";
+
+/// A Provider proof stop. Each variant requires an explicit request-stability
+/// decision; labels are retained exactly for diagnostics and identity hashes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProviderProofStop {
+    ResolutionUnsupportedSemantic,
+    ResolutionReceiverSubclassObligation,
+    ResolutionCyclicPrefixDependency,
+    ResolutionOpenBoundary,
+    ResolutionCyclicExpansion,
+    ResolutionInconsistentPrecedence,
+    ResolutionOverlayFrontierUnknown,
+    ResolutionUnmountedFile,
+    ResolutionMacroExpansionContextRequired,
+    ResolutionUnknownActivation,
+    ResolutionMacroFragmentNoNamespace,
+    ResolutionMacroModuleHeadUnbound,
+    ResolutionUnprojectedTypeFrontier,
+    ResolutionUnprovedClosedWorld,
+    ResolutionLexicalBindingUnproven,
+    ResolutionInactiveCfgTarget,
+    ResolutionConsultedImportGap,
+    /// A missing route in the request-fenced selected Rust inventory.
+    SelectedGlobRouteMissing,
+    RustLocalGlobNameAbsenceBridgeUnavailable,
+    RustMembershipOverlaid,
+    RustRouteAuthorityUnavailable,
+    RustRouteUnavailable,
+    AnalyzerUnavailable,
+    ConversionSelectionUnavailable,
+    DropInventoryFailed,
+    DropInventoryUnavailable,
+    ExecutableAcquisitionInputsChangedDuringReceiptVerification,
+    ExecutableBodyHasNoAcquiringRequestReceipt,
+    ExecutableCandidateMacroSelectionInputsChangedDuringReceiptVerification,
+    Incomplete,
+    OwnershipMacroRouteProofUnavailable,
+    PythonHierarchyRequestStopped,
+    ResolutionUnclassified,
+    RustPlacementUnpublished,
+    SemanticModelViewShiftedDuringUnpinnedCandidateMacroSelection,
+    SemanticModelViewShiftedDuringUnpinnedOwnershipAcquisition,
+    SourceMismatch,
+    SourceUnavailable,
+    RustPlacementGap,
+    RustPlacementIncomplete,
+    RustHierarchyEvidenceUnavailable,
+    RustAncestorAnchorPlacementUnavailable,
+    TestRegionSourceUnavailable,
+    OwnershipLexicalGuardAcquisitionStopped,
+    CleanupMemberStopped,
+    HeapRecursionCut,
+    HeapNestingCap,
+    ConversionMacroStopped,
+    ModelOwnerDeclaration,
+    SemanticModelLookupOpen,
+    ModelCallableFamilyDeclaration,
+    ModelCatalogOpen,
+    ModelMemberDeclaration,
+    ModelSharedReceiverAdjustment,
+    ModelOwnerInventory,
+    ModelCallableDeclaration,
+    ExternalModelUnavailable,
+    ModelTraitMember,
+    ModelReceiverPassing,
+    ModelReceiverDerefOwner,
+    ResolverDeclarationSelectorMember,
+    ResolverDeclarationSelectorOwner,
+    CppLibcResultObligations,
+    PythonHierarchyBaseFactsUnavailable,
+    GoFunctionValueBindingProofStopped,
+    CppSourceUnavailable,
+    ConfigurationOverlaid,
+    RustMainRouteBridgeUnavailable,
+    RustSelectedInventoryStale,
+    RustSelectedInventoryUnavailable,
+    RustPackageTopologyBridgeUnavailable,
+    AbsoluteExternalCrateIdentityUnavailable,
+    AbsoluteRootContentUnavailable,
+    AbsoluteRootEditionHasNoManifestAuthority,
+    AbsoluteRootInputsUnavailable,
+    AbsoluteRootRouteFrameUnavailable,
+    AbsoluteRootRoutesIncomplete,
+    AbsoluteRootRoutesUnavailable,
+    AbsoluteRootStoreUnavailable,
+    AbsoluteRootTopologyUnavailable,
+    AliasReceiverModelUnavailable,
+    AllocCfgUnavailable,
+    AllocRootSourceUnavailable,
+    AmbiguousAbsoluteRoot,
+    AmbiguousExternCrateBinder,
+    AsyncCaptureCleanupUnknown,
+    CrateRootImportCfgUnavailable,
+    CrateRootImportHasNoSingleCrateRoot,
+    CrateRootImportNamespaceUnavailable,
+    CrateRootSyntaxUnavailable,
+    DetachedStandardRootHasNoCompilationAuthority,
+    DropInventorySnapshotsUnavailable,
+    DropInventoryStoreUnavailable,
+    ExternCrateBinderCfgUnavailable,
+    InputUnavailable,
+    InternalInvariant,
+    LocalRustDependencyHasNoAdmissibleSelectedPublication,
+    ModeledMemberRouteFrameUnavailable,
+    NeverReturnSignatureFactsUnavailable,
+    OperationReadFrameUnavailable,
+    PrimitiveGlobExportProofUnavailable,
+    SelectedImportsUnavailable,
+    SourceTraitScopeUnknown,
+    StandardRootAcquisitionUnavailable,
+    StandardRootAttributesInvalid,
+    StandardRootAttributesUnavailable,
+    StandardRootBinderSourceUnavailable,
+    StandardRootConfigurationFrameUnavailable,
+    StandardRootConfigurationTargetsEmpty,
+    StandardRootConfigurationTargetsUnavailable,
+    StandardRootConfigurationUnavailable,
+    StandardRootProofUnavailable,
+    StandardRootReachabilityUnavailable,
+    StandardRootReadFenceChanged,
+    StandardRootReadFenceUnavailable,
+    StandardRootSourceUnavailable,
+    StandardRootSyntaxUnavailable,
+    StandardRootUnitLacksConfigurationAuthority,
+    StoreError,
+    Unavailable,
+    WorkspaceImplInventoryUnavailable,
+    UnavailableCapital,
+    /// The same glob absence label with an explicit request-stability certificate.
+    CertifiedRustLocalGlobNameAbsenceBridgeUnavailable,
+}
+
+impl std::fmt::Debug for ProviderProofStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl ProviderProofStop {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ResolutionUnsupportedSemantic => "resolution_unsupported_semantic",
+            Self::ResolutionReceiverSubclassObligation => "resolution_receiver_subclass_obligation",
+            Self::ResolutionCyclicPrefixDependency => "resolution_cyclic_prefix_dependency",
+            Self::ResolutionOpenBoundary => "resolution_open_boundary",
+            Self::ResolutionCyclicExpansion => "resolution_cyclic_expansion",
+            Self::ResolutionInconsistentPrecedence => "resolution_inconsistent_precedence",
+            Self::ResolutionOverlayFrontierUnknown => "resolution_overlay_frontier_unknown",
+            Self::ResolutionUnmountedFile => "resolution_unmounted_file",
+            Self::ResolutionMacroExpansionContextRequired => {
+                "resolution_macro_expansion_context_required"
+            }
+            Self::ResolutionUnknownActivation => "resolution_unknown_activation",
+            Self::ResolutionMacroFragmentNoNamespace => "resolution_macro_fragment_no_namespace",
+            Self::ResolutionMacroModuleHeadUnbound => "resolution_macro_module_head_unbound",
+            Self::ResolutionUnprojectedTypeFrontier => "resolution_unprojected_type_frontier",
+            Self::ResolutionUnprovedClosedWorld => "resolution_unproved_closed_world",
+            Self::ResolutionLexicalBindingUnproven => "resolution_lexical_binding_unproven",
+            Self::ResolutionInactiveCfgTarget => "resolution_inactive_cfg_target",
+            Self::ResolutionConsultedImportGap => "resolution_consulted_import_gap",
+            Self::RustLocalGlobNameAbsenceBridgeUnavailable => {
+                "RustLocalGlobNameAbsenceBridgeUnavailable"
+            }
+            Self::RustMembershipOverlaid => "RustMembershipOverlaid",
+            Self::RustRouteAuthorityUnavailable => "RustRouteAuthorityUnavailable",
+            Self::RustRouteUnavailable => "RustRouteUnavailable",
+            Self::AnalyzerUnavailable => "analyzer_unavailable",
+            Self::ConversionSelectionUnavailable => "conversion_selection_unavailable",
+            Self::DropInventoryFailed => "drop_inventory_failed",
+            Self::DropInventoryUnavailable => "drop_inventory_unavailable",
+            Self::ExecutableAcquisitionInputsChangedDuringReceiptVerification => {
+                "executable acquisition inputs changed during receipt verification"
+            }
+            Self::ExecutableBodyHasNoAcquiringRequestReceipt => {
+                "executable body has no acquiring request receipt"
+            }
+            Self::ExecutableCandidateMacroSelectionInputsChangedDuringReceiptVerification => {
+                "executable candidate macro selection inputs changed during receipt verification"
+            }
+            Self::Incomplete | Self::SelectedGlobRouteMissing => "incomplete",
+            Self::OwnershipMacroRouteProofUnavailable => "ownership macro route proof unavailable",
+            Self::PythonHierarchyRequestStopped => "python_hierarchy_request_stopped",
+            Self::ResolutionUnclassified => "resolution_unclassified",
+            Self::RustPlacementUnpublished => "rust_placement_unpublished",
+            Self::SemanticModelViewShiftedDuringUnpinnedCandidateMacroSelection => {
+                "semantic model view shifted during unpinned candidate macro selection"
+            }
+            Self::SemanticModelViewShiftedDuringUnpinnedOwnershipAcquisition => {
+                "semantic model view shifted during unpinned ownership acquisition"
+            }
+            Self::SourceMismatch => "source_mismatch",
+            Self::SourceUnavailable => "source_unavailable",
+            Self::RustPlacementGap => "rust_placement_gap",
+            Self::RustPlacementIncomplete => "rust_placement_incomplete",
+            Self::RustHierarchyEvidenceUnavailable => "rust_hierarchy_evidence_unavailable",
+            Self::RustAncestorAnchorPlacementUnavailable => {
+                "rust_ancestor_anchor_placement_unavailable"
+            }
+            Self::TestRegionSourceUnavailable => "test_region_source_unavailable",
+            Self::OwnershipLexicalGuardAcquisitionStopped => {
+                "ownership lexical guard acquisition stopped"
+            }
+            Self::CleanupMemberStopped => "cleanup_member_stopped",
+            Self::HeapRecursionCut => "heap_recursion_cut",
+            Self::HeapNestingCap => "heap_nesting_cap",
+            Self::ConversionMacroStopped => "conversion_macro_stopped",
+            Self::ModelOwnerDeclaration => "model_owner_declaration",
+            Self::SemanticModelLookupOpen => "semantic_model_lookup_open",
+            Self::ModelCallableFamilyDeclaration => "model_callable_family_declaration",
+            Self::ModelCatalogOpen => "model_catalog_open",
+            Self::ModelMemberDeclaration => "model_member_declaration",
+            Self::ModelSharedReceiverAdjustment => "model_shared_receiver_adjustment",
+            Self::ModelOwnerInventory => "model_owner_inventory",
+            Self::ModelCallableDeclaration => "model_callable_declaration",
+            Self::ExternalModelUnavailable => "external_model_unavailable",
+            Self::ModelTraitMember => "model_trait_member",
+            Self::ModelReceiverPassing => "model_receiver_passing",
+            Self::ModelReceiverDerefOwner => "model_receiver_deref_owner",
+            Self::ResolverDeclarationSelectorMember => "resolver_declaration_selector_member",
+            Self::ResolverDeclarationSelectorOwner => "resolver_declaration_selector_owner",
+            Self::CppLibcResultObligations => "cpp_libc_result_obligations",
+            Self::PythonHierarchyBaseFactsUnavailable => "python_hierarchy_base_facts_unavailable",
+            Self::GoFunctionValueBindingProofStopped => "Go function-value binding proof stopped",
+            Self::CppSourceUnavailable => "cpp_source_unavailable",
+            Self::ConfigurationOverlaid => "ConfigurationOverlaid",
+            Self::RustMainRouteBridgeUnavailable => "RustMainRouteBridgeUnavailable",
+            Self::RustSelectedInventoryStale => "RustSelectedInventoryStale",
+            Self::RustSelectedInventoryUnavailable => "RustSelectedInventoryUnavailable",
+            Self::RustPackageTopologyBridgeUnavailable => "RustPackageTopologyBridgeUnavailable",
+            Self::AbsoluteExternalCrateIdentityUnavailable => {
+                "absolute external crate identity unavailable"
+            }
+            Self::AbsoluteRootContentUnavailable => "absolute root content unavailable",
+            Self::AbsoluteRootEditionHasNoManifestAuthority => {
+                "absolute root edition has no manifest authority"
+            }
+            Self::AbsoluteRootInputsUnavailable => "absolute root inputs unavailable",
+            Self::AbsoluteRootRouteFrameUnavailable => "absolute root route frame unavailable",
+            Self::AbsoluteRootRoutesIncomplete => "absolute root routes incomplete",
+            Self::AbsoluteRootRoutesUnavailable => "absolute root routes unavailable",
+            Self::AbsoluteRootStoreUnavailable => "absolute root store unavailable",
+            Self::AbsoluteRootTopologyUnavailable => "absolute root topology unavailable",
+            Self::AliasReceiverModelUnavailable => "alias_receiver_model_unavailable",
+            Self::AllocCfgUnavailable => "alloc cfg unavailable",
+            Self::AllocRootSourceUnavailable => "alloc root source unavailable",
+            Self::AmbiguousAbsoluteRoot => "ambiguous absolute root",
+            Self::AmbiguousExternCrateBinder => "ambiguous extern crate binder",
+            Self::AsyncCaptureCleanupUnknown => "async_capture_cleanup_unknown",
+            Self::CrateRootImportCfgUnavailable => "crate-root import cfg unavailable",
+            Self::CrateRootImportHasNoSingleCrateRoot => {
+                "crate-root import has no single crate root"
+            }
+            Self::CrateRootImportNamespaceUnavailable => "crate-root import namespace unavailable",
+            Self::CrateRootSyntaxUnavailable => "crate_root_syntax_unavailable",
+            Self::DetachedStandardRootHasNoCompilationAuthority => {
+                "detached standard root has no compilation authority"
+            }
+            Self::DropInventorySnapshotsUnavailable => "drop_inventory_snapshots_unavailable",
+            Self::DropInventoryStoreUnavailable => "drop_inventory_store_unavailable",
+            Self::ExternCrateBinderCfgUnavailable => "extern crate binder cfg unavailable",
+            Self::InputUnavailable => "input unavailable",
+            Self::InternalInvariant => "internal_invariant",
+            Self::LocalRustDependencyHasNoAdmissibleSelectedPublication => {
+                "local Rust dependency has no admissible selected publication"
+            }
+            Self::ModeledMemberRouteFrameUnavailable => "modeled_member_route_frame_unavailable",
+            Self::NeverReturnSignatureFactsUnavailable => {
+                "never_return_signature_facts_unavailable"
+            }
+            Self::OperationReadFrameUnavailable => "operation_read_frame_unavailable",
+            Self::PrimitiveGlobExportProofUnavailable => "primitive glob export proof unavailable",
+            Self::SelectedImportsUnavailable => "selected_imports_unavailable",
+            Self::SourceTraitScopeUnknown => "source_trait_scope_unknown",
+            Self::StandardRootAcquisitionUnavailable => "standard root acquisition unavailable",
+            Self::StandardRootAttributesInvalid => "standard root attributes invalid",
+            Self::StandardRootAttributesUnavailable => "standard root attributes unavailable",
+            Self::StandardRootBinderSourceUnavailable => "standard root binder source unavailable",
+            Self::StandardRootConfigurationFrameUnavailable => {
+                "standard root configuration frame unavailable"
+            }
+            Self::StandardRootConfigurationTargetsEmpty => {
+                "standard root configuration targets empty"
+            }
+            Self::StandardRootConfigurationTargetsUnavailable => {
+                "standard root configuration targets unavailable"
+            }
+            Self::StandardRootConfigurationUnavailable => "standard root configuration unavailable",
+            Self::StandardRootProofUnavailable => "standard root proof unavailable",
+            Self::StandardRootReachabilityUnavailable => "standard root reachability unavailable",
+            Self::StandardRootReadFenceChanged => "standard root read fence changed",
+            Self::StandardRootReadFenceUnavailable => "standard root read fence unavailable",
+            Self::StandardRootSourceUnavailable => "standard root source unavailable",
+            Self::StandardRootSyntaxUnavailable => "standard root syntax unavailable",
+            Self::StandardRootUnitLacksConfigurationAuthority => {
+                "standard root unit lacks configuration authority"
+            }
+            Self::StoreError => "store_error",
+            Self::Unavailable => "unavailable",
+            Self::WorkspaceImplInventoryUnavailable => "workspace_impl_inventory_unavailable",
+            Self::UnavailableCapital => "Unavailable",
+            Self::CertifiedRustLocalGlobNameAbsenceBridgeUnavailable => {
+                "RustLocalGlobNameAbsenceBridgeUnavailable"
+            }
+        }
+    }
+
+    pub const fn request_reusable(self) -> bool {
+        match self {
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionUnsupportedSemantic => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionReceiverSubclassObligation => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionCyclicPrefixDependency => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionOpenBoundary => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionCyclicExpansion => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionInconsistentPrecedence => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionOverlayFrontierUnknown => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionUnmountedFile => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionMacroExpansionContextRequired => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionUnknownActivation => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionMacroFragmentNoNamespace => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionMacroModuleHeadUnbound => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionUnprojectedTypeFrontier => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionUnprovedClosedWorld => true,
+            // Selected resolution gap is pinned by the request fence.
+            Self::ResolutionLexicalBindingUnproven => true,
+            // Selected target cfg and workspace are pinned by the request fence.
+            Self::ResolutionInactiveCfgTarget => true,
+            // Consulted import gaps come from the pinned selected resolution inventory.
+            Self::ResolutionConsultedImportGap => true,
+            // Selected route gaps come from the pinned selected resolution inventory.
+            Self::SelectedGlobRouteMissing => true,
+            // Not yet admitted by the current request-stability policy.
+            Self::RustLocalGlobNameAbsenceBridgeUnavailable => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::RustMembershipOverlaid => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::RustRouteAuthorityUnavailable => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::RustRouteUnavailable => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::AnalyzerUnavailable => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::ConversionSelectionUnavailable => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::DropInventoryFailed => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::DropInventoryUnavailable => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::ExecutableAcquisitionInputsChangedDuringReceiptVerification => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::ExecutableBodyHasNoAcquiringRequestReceipt => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::ExecutableCandidateMacroSelectionInputsChangedDuringReceiptVerification => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::Incomplete => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::OwnershipMacroRouteProofUnavailable => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::PythonHierarchyRequestStopped => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::ResolutionUnclassified => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::RustPlacementUnpublished => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::SemanticModelViewShiftedDuringUnpinnedCandidateMacroSelection => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::SemanticModelViewShiftedDuringUnpinnedOwnershipAcquisition => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::SourceMismatch => false,
+            // This stop can reflect unavailable or unclassified evidence.
+            Self::SourceUnavailable => false,
+            // Acquisition or open model evidence can be transient.
+            Self::RustPlacementGap => false,
+            Self::RustPlacementIncomplete => false,
+            Self::RustHierarchyEvidenceUnavailable => false,
+            // Acquisition or open model evidence can be transient.
+            Self::RustAncestorAnchorPlacementUnavailable => false,
+            // Acquisition or open model evidence can be transient.
+            Self::TestRegionSourceUnavailable => false,
+            // Acquisition or open model evidence can be transient.
+            Self::OwnershipLexicalGuardAcquisitionStopped => false,
+            // Acquisition or open model evidence can be transient.
+            Self::CleanupMemberStopped => false,
+            Self::HeapRecursionCut => false,
+            Self::HeapNestingCap => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ConversionMacroStopped => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ModelOwnerDeclaration => false,
+            // Acquisition or open model evidence can be transient.
+            Self::SemanticModelLookupOpen => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ModelCallableFamilyDeclaration => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ModelCatalogOpen => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ModelMemberDeclaration => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ModelSharedReceiverAdjustment => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ModelOwnerInventory => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ModelCallableDeclaration => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ExternalModelUnavailable => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ModelTraitMember => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ModelReceiverPassing => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ModelReceiverDerefOwner => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ResolverDeclarationSelectorMember => false,
+            // Acquisition or open model evidence can be transient.
+            Self::ResolverDeclarationSelectorOwner => false,
+            // Acquisition or open model evidence can be transient.
+            Self::CppLibcResultObligations => false,
+            // Source or operation acquisition can be transient.
+            Self::PythonHierarchyBaseFactsUnavailable => false,
+            // Source or operation acquisition can be transient.
+            Self::GoFunctionValueBindingProofStopped => false,
+            // Source or operation acquisition can be transient.
+            Self::CppSourceUnavailable => false,
+            // Selected state or route acquisition can be transient.
+            Self::ConfigurationOverlaid => false,
+            // Selected state or route acquisition can be transient.
+            Self::RustMainRouteBridgeUnavailable => false,
+            // Selected state or route acquisition can be transient.
+            Self::RustSelectedInventoryStale => false,
+            // Selected state or route acquisition can be transient.
+            Self::RustSelectedInventoryUnavailable => false,
+            // Selected state or route acquisition can be transient.
+            Self::RustPackageTopologyBridgeUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AbsoluteExternalCrateIdentityUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AbsoluteRootContentUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AbsoluteRootEditionHasNoManifestAuthority => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AbsoluteRootInputsUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AbsoluteRootRouteFrameUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AbsoluteRootRoutesIncomplete => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AbsoluteRootRoutesUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AbsoluteRootStoreUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AbsoluteRootTopologyUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AliasReceiverModelUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AllocCfgUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AllocRootSourceUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AmbiguousAbsoluteRoot => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AmbiguousExternCrateBinder => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::AsyncCaptureCleanupUnknown => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::CrateRootImportCfgUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::CrateRootImportHasNoSingleCrateRoot => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::CrateRootImportNamespaceUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::CrateRootSyntaxUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::DetachedStandardRootHasNoCompilationAuthority => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::DropInventorySnapshotsUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::DropInventoryStoreUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::ExternCrateBinderCfgUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::InputUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::InternalInvariant => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::LocalRustDependencyHasNoAdmissibleSelectedPublication => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::ModeledMemberRouteFrameUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::NeverReturnSignatureFactsUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::OperationReadFrameUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::PrimitiveGlobExportProofUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::SelectedImportsUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::SourceTraitScopeUnknown => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootAcquisitionUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootAttributesInvalid => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootAttributesUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootBinderSourceUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootConfigurationFrameUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootConfigurationTargetsEmpty => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootConfigurationTargetsUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootConfigurationUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootProofUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootReachabilityUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootReadFenceChanged => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootReadFenceUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootSourceUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootSyntaxUnavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StandardRootUnitLacksConfigurationAuthority => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::StoreError => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::Unavailable => false,
+            // Input or operation acquisition is not certified request-stable.
+            Self::WorkspaceImplInventoryUnavailable => false,
+            // Cargo route acquisition can fail transiently.
+            Self::UnavailableCapital => false,
+            // The scoped certificate establishes request-stable glob absence.
+            Self::CertifiedRustLocalGlobNameAbsenceBridgeUnavailable => true,
+        }
+    }
+}
+
 /// A proof stopped on a resolution gap whose origin is certified content.
 pub const CERTIFIED_GAP_ORIGIN_STOP: &str = "resolution_certified_gap_origin";
 
 /// Registered deterministic proof-stop labels, shared by producers and receipt replay.
 pub const DETERMINISTIC_PROOF_STOP_LABELS: &[&str] = &[
+    "standard_root_extern_names_unproven",
+    "standard_root_alloc_binder_unproven",
+    "rust_target_edition_not_provable",
+    "standard_root_rustflags_extern",
+    "standard_root_configuration_unmodeled",
     SELECTED_PATTERN_ALIAS_LIMIT_REASON,
     CERTIFIED_GAP_ORIGIN_STOP,
     "resolution_unprojected_definition",
+    "resolution_unowned_caller",
     "fixed_limit",
     "resolution_cyclic_expansion",
     "depth_limit",
@@ -73,8 +619,12 @@ pub const DETERMINISTIC_PROOF_STOP_LABELS: &[&str] = &[
     "invalid_location",
     "not_found",
     "external_receiver_type_arguments_unknown",
+    "rust_reference_method_rival_unresolved",
     "external_inherent_impl_bound_unproved",
     "drop_review_scope_admission_pending",
+    // The selected stdlib release and the resulting withdrawal are part of
+    // the active-model identity, rather than a failed provider read.
+    "approximate_std_drop_authority_withdrawn",
     "drop_inventory_not_absent",
     RUST_DROP_INVENTORY_UNAVAILABLE_REASON,
     "overlay_inventory_unavailable",
@@ -89,29 +639,451 @@ pub const DETERMINISTIC_PROOF_STOP_LABELS: &[&str] = &[
     "model_alias_arity_mismatch",
     "closure_capture_unresolved",
     "closure_macro_environment",
+    FIELD_CALLABLE_TARGETS_NOT_ENUMERATED,
+    PYTHON_RECEIVER_PREFIX_BOUND_REASON,
 ];
 
+/// The typed cause and diagnostic label of a stopped proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofStop {
+    Provider(ProviderProofStop),
+    Content(&'static str),
+    Cancelled(&'static str),
+    /// An operational limit stopped the proof. Producers include wall-clock
+    /// deadlines, fixed work limits, charges against shared process or request
+    /// state, and causes forwarded from `DerivationExecutionCause::Budget`.
+    /// It reports `DerivationExecutionCause::Budget`, but it is not a claim
+    /// that a rerun repeats the refusal, so the reuse verdict treats it as
+    /// `ExecutionCause::Other`. Only `QueryReadIncomplete::BudgetRefusal`
+    /// makes that claim.
+    Budget(&'static str),
+    Snapshot(&'static str),
+}
+
+impl ProofStop {
+    /// Preserve a provider label across alternative execution causes.
+    pub const fn with_cause(
+        reason: ProviderProofStop,
+        cause: crate::analyzer::derivation_cause::DerivationExecutionCause,
+    ) -> Self {
+        use crate::analyzer::derivation_cause::DerivationExecutionCause as Cause;
+        match cause {
+            Cause::Provider => Self::Provider(reason),
+            Cause::Cancelled => Self::Cancelled(reason.as_str()),
+            Cause::Budget => Self::Budget(reason.as_str()),
+            Cause::Snapshot => Self::Snapshot(reason.as_str()),
+        }
+    }
+
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Provider(reason) => reason.as_str(),
+            Self::Content(reason)
+            | Self::Cancelled(reason)
+            | Self::Budget(reason)
+            | Self::Snapshot(reason) => reason,
+        }
+    }
+
+    pub const fn cause(
+        self,
+    ) -> Option<crate::analyzer::derivation_cause::DerivationExecutionCause> {
+        use crate::analyzer::derivation_cause::DerivationExecutionCause as Cause;
+        match self {
+            Self::Provider(_) => Some(Cause::Provider),
+            Self::Content(_) => None,
+            Self::Cancelled(_) => Some(Cause::Cancelled),
+            Self::Budget(_) => Some(Cause::Budget),
+            Self::Snapshot(_) => Some(Cause::Snapshot),
+        }
+    }
+}
+
+/// How far a proof stop reaches. The scope is in-memory evidence for the
+/// consumer that decides what else the stop invalidates. It is never part of a
+/// replay key, an answer-order key or a persisted receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofStopScope {
+    /// The stop says nothing about other sites: the query, its budget or its
+    /// provider stopped, or the producer did not classify the stop.
+    Global,
+    /// Global Provider stop for a local-glob bridge's Incomplete(Answer).
+    /// Only request fences may trust this marker; presentation, persisted
+    /// receipts and answer digests treat it exactly like Global.
+    GlobalRequestStableGlobAbsence,
+    /// One native resolution exceeded its own per-site receiver budget. The
+    /// stop is a property of that site's resolution, so the declaration that
+    /// owns the site is incomplete and unrelated declarations are unaffected.
+    PerSiteResolutionLimit,
+}
+
+/// Typed cause for [`QueryReadIncomplete::SemanticEvidenceUnavailable`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum SemanticEvidenceUnavailableCause {
+    /// Semantic-pack activation settled in a terminal unavailable state.
+    PackActivationFailed(Box<str>),
+    /// Go's selected package inventory has incomplete source membership.
+    GoPackageInventoryIncomplete,
+    /// A selected file has an incomplete retained parse.
+    CppParseIncomplete(Box<str>),
+    /// Other provider or semantic-evidence unavailability.
+    Detail(Box<str>),
+}
+
+impl SemanticEvidenceUnavailableCause {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::PackActivationFailed(cause)
+            | Self::CppParseIncomplete(cause)
+            | Self::Detail(cause) => cause,
+            Self::GoPackageInventoryIncomplete => "Go package inventory is incomplete",
+        }
+    }
+
+    pub fn into_string(self) -> String {
+        match self {
+            Self::PackActivationFailed(cause)
+            | Self::CppParseIncomplete(cause)
+            | Self::Detail(cause) => cause.into_string(),
+            Self::GoPackageInventoryIncomplete => "Go package inventory is incomplete".to_owned(),
+        }
+    }
+}
+
+impl std::ops::Deref for SemanticEvidenceUnavailableCause {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for SemanticEvidenceUnavailableCause {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<Box<str>> for SemanticEvidenceUnavailableCause {
+    fn from(detail: Box<str>) -> Self {
+        Self::Detail(detail)
+    }
+}
+
+impl From<String> for SemanticEvidenceUnavailableCause {
+    fn from(detail: String) -> Self {
+        Self::Detail(detail.into_boxed_str())
+    }
+}
+
+impl From<&str> for SemanticEvidenceUnavailableCause {
+    fn from(detail: &str) -> Self {
+        Self::Detail(detail.into())
+    }
+}
+
+impl std::fmt::Display for SemanticEvidenceUnavailableCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for SemanticEvidenceUnavailableCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PackActivationFailed(cause) => formatter
+                .debug_tuple("PackActivationFailed")
+                .field(cause)
+                .finish(),
+            Self::Detail(detail) | Self::CppParseIncomplete(detail) => {
+                std::fmt::Debug::fmt(detail, formatter)
+            }
+            Self::GoPackageInventoryIncomplete => std::fmt::Debug::fmt(self.as_str(), formatter),
+        }
+    }
+}
+
+/// A nonempty, canonical set of selected unit keys.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RustRouteUnits(Box<[[u8; 32]]>);
+
+impl<'de> serde::Deserialize<'de> for RustRouteUnits {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let units = <Vec<[u8; 32]> as serde::Deserialize>::deserialize(deserializer)?;
+        if units.is_empty() || units.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(serde::de::Error::custom(
+                "route units must be nonempty and canonical",
+            ));
+        }
+        Ok(Self(units.into_boxed_slice()))
+    }
+}
+
+impl RustRouteUnits {
+    pub fn new(units: &[[u8; 32]]) -> Self {
+        assert!(!units.is_empty(), "route unit evidence must be nonempty");
+        let mut units = units.to_vec();
+        units.sort_unstable();
+        units.dedup();
+        Self(units.into_boxed_slice())
+    }
+}
+
+/// The source of an incomplete Rust route or package answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RustRouteEvidenceGap {
+    Units(RustRouteUnits),
+    SelectedUnitInventory,
+    FileUnitListing(Box<str>),
+    BroadFileUnitListing(Box<str>),
+    OverlayFileOwnership(Box<str>),
+    RootUnitListing(Box<str>),
+    PackageUnitListing(Box<str>),
+    CrateNameUnitListing(Box<str>),
+    AddedEdgeMembership(Box<str>),
+    InactivePlacement(Box<str>),
+    UnrootedReachability(Box<str>),
+    CfgRoutes(Box<str>),
+    CfgTargetMembership(Box<str>),
+    CfgNoTargets(Box<str>),
+    CfgBuildScript(Box<str>),
+    CfgConfigurationIncomplete(Box<str>),
+    CfgConfigurationUnavailable(Box<str>),
+}
+
+impl RustRouteEvidenceGap {
+    pub fn units(units: &[[u8; 32]]) -> Self {
+        Self::Units(RustRouteUnits::new(units))
+    }
+
+    /// Lossless canonical payload for replay and evidence identity, never bounded prose.
+    pub fn canonical_encoding(&self) -> String {
+        serde_json::to_string(self).expect("route evidence gap serializes")
+    }
+
+    pub fn decode_canonical(value: &str) -> Option<Self> {
+        let gap: Self = serde_json::from_str(value).ok()?;
+        (gap.canonical_encoding() == value).then_some(gap)
+    }
+
+    pub fn render(&self) -> String {
+        use RustRouteEvidenceGap::*;
+        match self {
+            Units(units) => crate::bounded_output::bounded_diagnostic_items(
+                format_args!(
+                    "Rust route evidence is incomplete for units {:02x?}",
+                    units.0
+                ),
+                format_args!("Rust route evidence is incomplete for units; detail_kind=UnitKey"),
+                units.0.iter(),
+            )
+            .into_string(),
+            SelectedUnitInventory => {
+                "Rust route evidence is incomplete: selected unit inventory is incomplete".into()
+            }
+            InactivePlacement(file) => format!(
+                "Rust route evidence is incomplete for a file placed only under an inactive or unknown cfg: {file:?}"
+            ),
+            UnrootedReachability(file) => format!(
+                "Rust route reachability is incomplete for a file with no Cargo target roots: {file:?}"
+            ),
+            FileUnitListing(x) => {
+                format!("Rust route evidence is incomplete: file unit listing for {x:?}")
+            }
+            BroadFileUnitListing(x) => {
+                format!(
+                    "Rust route evidence is incomplete: broad file placement unit listing for {x:?}"
+                )
+            }
+            OverlayFileOwnership(x) => {
+                format!("Rust route evidence is incomplete: overlay file ownership for {x:?}")
+            }
+            RootUnitListing(x) => {
+                format!("Rust route evidence is incomplete: root unit listing for {x:?}")
+            }
+            PackageUnitListing(x) => {
+                format!("Rust route evidence is incomplete: package unit listing for {x:?}")
+            }
+            CrateNameUnitListing(x) => {
+                format!("Rust route evidence is incomplete: crate name unit listing for {x:?}")
+            }
+            AddedEdgeMembership(x) => {
+                format!("Rust route evidence is incomplete: added edge membership for {x:?}")
+            }
+            CfgRoutes(x) => format!("Rust route evidence is incomplete: cfg routes for {x:?}"),
+            CfgTargetMembership(x) => {
+                format!("Rust route evidence is incomplete: cfg target membership for {x:?}")
+            }
+            CfgNoTargets(x) => {
+                format!("Rust route evidence is incomplete: no cfg targets for {x:?}")
+            }
+            CfgBuildScript(x) => {
+                format!("Rust route evidence is incomplete: build-script cfg for {x}")
+            }
+            CfgConfigurationIncomplete(x) => {
+                format!("Rust route evidence is incomplete: cfg configuration incomplete for {x}")
+            }
+            CfgConfigurationUnavailable(x) => {
+                format!("Rust route evidence is incomplete: cfg configuration unavailable for {x}")
+            }
+        }
+    }
+
+    pub fn payload_bytes(&self) -> usize {
+        use RustRouteEvidenceGap::*;
+        match self {
+            Units(units) => std::mem::size_of_val(units.0.as_ref()),
+            SelectedUnitInventory => 0,
+            FileUnitListing(x)
+            | BroadFileUnitListing(x)
+            | OverlayFileOwnership(x)
+            | RootUnitListing(x)
+            | PackageUnitListing(x)
+            | CrateNameUnitListing(x)
+            | AddedEdgeMembership(x)
+            | InactivePlacement(x)
+            | UnrootedReachability(x)
+            | CfgRoutes(x)
+            | CfgTargetMembership(x)
+            | CfgNoTargets(x)
+            | CfgBuildScript(x)
+            | CfgConfigurationIncomplete(x)
+            | CfgConfigurationUnavailable(x) => x.len(),
+        }
+    }
+}
+
+/// Countable category of deterministic semantic evidence gaps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SemanticEvidenceGapKind {
+    Detail,
+    UnresolvedImport,
+    UnanalyzedImportTarget,
+    CrossLanguageImportTarget,
+}
+
+/// A deterministic semantic gap and its human-readable context.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SemanticEvidenceGap {
+    pub kind: SemanticEvidenceGapKind,
+    pub detail: Box<str>,
+}
+
+impl SemanticEvidenceGap {
+    pub fn unresolved_import(detail: impl Into<Box<str>>) -> Self {
+        Self {
+            kind: SemanticEvidenceGapKind::UnresolvedImport,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn unanalyzed_import_target(detail: impl Into<Box<str>>) -> Self {
+        Self {
+            kind: SemanticEvidenceGapKind::UnanalyzedImportTarget,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn cross_language_import_target(detail: impl Into<Box<str>>) -> Self {
+        Self {
+            kind: SemanticEvidenceGapKind::CrossLanguageImportTarget,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn into_string(self) -> String {
+        self.detail.into_string()
+    }
+}
+
+impl From<Box<str>> for SemanticEvidenceGap {
+    fn from(detail: Box<str>) -> Self {
+        Self {
+            kind: SemanticEvidenceGapKind::Detail,
+            detail,
+        }
+    }
+}
+impl From<String> for SemanticEvidenceGap {
+    fn from(detail: String) -> Self {
+        detail.into_boxed_str().into()
+    }
+}
+impl From<&str> for SemanticEvidenceGap {
+    fn from(detail: &str) -> Self {
+        Box::<str>::from(detail).into()
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for SemanticEvidenceGap {
+    fn retained_bytes(&self) -> usize {
+        self.detail.len()
+    }
+}
+
+impl std::ops::Deref for SemanticEvidenceGap {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.detail
+    }
+}
+impl AsRef<str> for SemanticEvidenceGap {
+    fn as_ref(&self) -> &str {
+        &self.detail
+    }
+}
+impl std::fmt::Display for SemanticEvidenceGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.detail.fmt(f)
+    }
+}
+impl std::fmt::Debug for SemanticEvidenceGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            SemanticEvidenceGapKind::Detail => std::fmt::Debug::fmt(&self.detail, f),
+            SemanticEvidenceGapKind::UnresolvedImport => f
+                .debug_struct("UnresolvedImport")
+                .field("detail", &self.detail)
+                .finish(),
+            SemanticEvidenceGapKind::UnanalyzedImportTarget => f
+                .debug_struct("UnanalyzedImportTarget")
+                .field("detail", &self.detail)
+                .finish(),
+            SemanticEvidenceGapKind::CrossLanguageImportTarget => f
+                .debug_struct("CrossLanguageImportTarget")
+                .field("detail", &self.detail)
+                .finish(),
+        }
+    }
+}
+
 /// A typed reason a request could not establish a complete read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` renders into public diagnostic text, so it omits a `Global` proof
+/// stop scope: an unclassified stop prints exactly as it did before the scope
+/// existed, and only a per-site stop names its scope.
+#[derive(Clone, PartialEq, Eq)]
 pub enum QueryReadIncomplete {
     /// One source provenance layer around the original cause.
     Attributed(Arc<AttributedQueryReadIncomplete>),
     /// Cooperative cancellation stopped a read before it could establish a
     /// complete answer.
     Cancelled,
+    /// A carried budget refusal stopped execution.
+    BudgetRefusal,
     /// An engine producer violated an internal contract. Never content or reusable.
     InternalInvariant(&'static str),
     /// A language proof stopped before establishing its result. The optional
     /// cause distinguishes operational failure from a deterministic semantic gap.
     ProofStopped {
-        reason: &'static str,
-        cause: Option<crate::analyzer::derivation_cause::DerivationExecutionCause>,
+        stop: ProofStop,
+        scope: ProofStopScope,
     },
     /// The structured source needed by a read was unavailable.
     StructureUnavailable(ProjectFile),
     /// Structured semantic evidence required for a complete answer was
     /// unavailable or incomplete.
-    SemanticEvidenceUnavailable(Box<str>),
+    SemanticEvidenceUnavailable(SemanticEvidenceUnavailableCause),
     /// Semantic models were selected but their overlay has not been published.
     SemanticModelsPending,
     /// A dependency's content or declared configuration deterministically
@@ -119,16 +1091,76 @@ pub enum QueryReadIncomplete {
     ArtifactUnavailable(Box<str>),
     /// Snapshot-deterministic unknown or unsupported semantics. The partial
     /// answer remains incomplete, but its named inputs can be replayed.
-    SemanticEvidenceGap(Box<str>),
+    SemanticEvidenceGap(SemanticEvidenceGap),
+    /// Structured, deterministic Rust route evidence.
+    RouteEvidenceGap(Box<RustRouteEvidenceGap>),
     /// A store failure prevented a read from establishing a complete answer.
     StoreFailure(StoreError),
     /// A persisted resolution gap read with its typed producer origin. Only an
     /// origin certified by `gap_origin_is_deterministic` is content-determined;
     /// every other origin stays an operational Provider stop.
+    ///
+    /// Built only from a persisted resolution-gap row (the `Native::StoredGap`
+    /// fallback of native definition resolution) or from a certified replay of
+    /// one. The request-local inert-Drop memo relies on this: it treats every
+    /// origin as a function of the inputs its key pins. A producer that
+    /// derives an origin from transient state must use another variant.
     GapOrigin(crate::analyzer::structural::resolution::ResolutionGapOrigin),
 }
 
+// The boxed route gap must not grow the baseline's five-word receipt layout.
+const _: () =
+    assert!(std::mem::size_of::<QueryReadIncomplete>() <= 5 * std::mem::size_of::<usize>());
+
+impl std::fmt::Debug for QueryReadIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Attributed(data) => f.debug_tuple("Attributed").field(data).finish(),
+            Self::Cancelled => f.write_str("Cancelled"),
+            Self::BudgetRefusal => f.write_str("BudgetRefusal"),
+            Self::InternalInvariant(detail) => {
+                f.debug_tuple("InternalInvariant").field(detail).finish()
+            }
+            Self::ProofStopped { stop, scope } => {
+                let mut rendered = f.debug_struct("ProofStopped");
+                rendered
+                    .field("reason", &stop.reason())
+                    .field("cause", &stop.cause());
+                if *scope == ProofStopScope::PerSiteResolutionLimit {
+                    rendered.field("scope", scope);
+                }
+                rendered.finish()
+            }
+            Self::StructureUnavailable(file) => {
+                f.debug_tuple("StructureUnavailable").field(file).finish()
+            }
+            Self::SemanticEvidenceUnavailable(detail) => f
+                .debug_tuple("SemanticEvidenceUnavailable")
+                .field(detail)
+                .finish(),
+            Self::SemanticModelsPending => f.write_str("SemanticModelsPending"),
+            Self::ArtifactUnavailable(detail) => {
+                f.debug_tuple("ArtifactUnavailable").field(detail).finish()
+            }
+            Self::SemanticEvidenceGap(detail) => {
+                f.debug_tuple("SemanticEvidenceGap").field(detail).finish()
+            }
+            Self::RouteEvidenceGap(gap) => f
+                .debug_tuple("SemanticEvidenceGap")
+                .field(&gap.render())
+                .finish(),
+            Self::StoreFailure(error) => f.debug_tuple("StoreFailure").field(error).finish(),
+            Self::GapOrigin(origin) => f.debug_tuple("GapOrigin").field(origin).finish(),
+        }
+    }
+}
+
 impl QueryReadIncomplete {
+    /// The scope of every proof stop that is not a per-site resolution limit.
+    /// A construction site names it explicitly so no stop becomes per-site by
+    /// omission.
+    pub const GLOBAL_STOP: ProofStopScope = ProofStopScope::Global;
+
     /// Whether a read gap invalidates positive evidence as well as absence.
     pub fn invalidates_positive_evidence(&self) -> bool {
         self.execution_cause().is_some()
@@ -174,12 +1206,16 @@ impl QueryReadIncomplete {
                     + data.lookup.name.len()
                     + data.cause.retained_payload_bytes()
             }
-            Self::ArtifactUnavailable(text)
-            | Self::SemanticEvidenceGap(text)
-            | Self::SemanticEvidenceUnavailable(text) => text.len(),
+            Self::ArtifactUnavailable(text) => text.len(),
+            Self::SemanticEvidenceGap(text) => text.len(),
+            Self::RouteEvidenceGap(gap) => {
+                std::mem::size_of::<RustRouteEvidenceGap>() + gap.payload_bytes()
+            }
+            Self::SemanticEvidenceUnavailable(cause) => cause.as_str().len(),
             Self::StructureUnavailable(file) => file.retained_heap_bytes(),
             Self::StoreFailure(error) => error.retained_bytes() - std::mem::size_of::<StoreError>(),
             Self::Cancelled
+            | Self::BudgetRefusal
             | Self::InternalInvariant(_)
             | Self::SemanticModelsPending
             | Self::ProofStopped { .. }
@@ -201,12 +1237,17 @@ impl QueryReadIncomplete {
                     + allocation_size(data.lookup.name.len())
                     + data.cause.allocated_payload_bytes()
             }
-            Self::ArtifactUnavailable(text)
-            | Self::SemanticEvidenceGap(text)
-            | Self::SemanticEvidenceUnavailable(text) => allocation_size(text.len()),
+            Self::ArtifactUnavailable(text) => allocation_size(text.len()),
+            Self::SemanticEvidenceGap(text) => allocation_size(text.len()),
+            Self::RouteEvidenceGap(gap) => {
+                allocation_size(std::mem::size_of::<RustRouteEvidenceGap>())
+                    + allocation_size(gap.payload_bytes())
+            }
+            Self::SemanticEvidenceUnavailable(cause) => allocation_size(cause.as_str().len()),
             Self::StructureUnavailable(file) => file.allocated_heap_bytes(),
             Self::StoreFailure(error) => allocation_size(error.retained_message_capacity()),
             Self::Cancelled
+            | Self::BudgetRefusal
             | Self::InternalInvariant(_)
             | Self::SemanticModelsPending
             | Self::ProofStopped { .. }
@@ -242,19 +1283,35 @@ impl QueryReadIncomplete {
             cause => (cause, None),
         };
         let gap_origin;
+        let route_gap;
         let (kind, body) = match cause {
             Self::GapOrigin(origin) if self.has_stable_replay_reason() => {
                 gap_origin = format!("{origin:?}");
                 ("gap-origin", gap_origin.as_str())
             }
+            Self::RouteEvidenceGap(gap) => {
+                route_gap = gap.canonical_encoding();
+                ("route-gap", route_gap.as_str())
+            }
             Self::ArtifactUnavailable(body) => ("artifact", body.as_ref()),
-            Self::SemanticEvidenceGap(body) => ("gap", body.as_ref()),
+            Self::SemanticEvidenceGap(body) => (
+                match body.kind {
+                    SemanticEvidenceGapKind::Detail => "gap",
+                    SemanticEvidenceGapKind::UnresolvedImport => "unresolved-import",
+                    SemanticEvidenceGapKind::UnanalyzedImportTarget => "unanalyzed-import-target",
+                    SemanticEvidenceGapKind::CrossLanguageImportTarget => {
+                        "cross-language-import-target"
+                    }
+                },
+                body.as_ref(),
+            ),
             Self::ProofStopped {
-                reason,
-                cause: None,
+                stop: ProofStop::Content(reason),
+                ..
             } if DETERMINISTIC_PROOF_STOP_LABELS.contains(reason) => ("proof", *reason),
             Self::Attributed(_)
             | Self::Cancelled
+            | Self::BudgetRefusal
             | Self::InternalInvariant(_)
             | Self::ProofStopped { .. }
             | Self::StructureUnavailable(_)
@@ -264,6 +1321,25 @@ impl QueryReadIncomplete {
             | Self::StoreFailure(_) => return None,
         };
         Some(serde_json::to_vec(&(kind, body, lookup)).expect("typed cause fields serialize"))
+    }
+
+    /// The one precedence every merge, completion and presentation order
+    /// shares; the lower rank is reported. Independent of variant and reason:
+    /// 0 an execution-dependent cause that reaches beyond one site, 1 a
+    /// per-site resolution-limit stop (execution-dependent, Budget), 2 a
+    /// deterministic content gap. A per-site stop must not hide a global one,
+    /// and a content gap must not hide a per-site stop: its cause would turn a
+    /// stopped proof into a content answer (#16074).
+    #[doc(hidden)]
+    pub fn precedence_rank(&self) -> u8 {
+        match self.base_cause() {
+            Self::ProofStopped {
+                scope: ProofStopScope::PerSiteResolutionLimit,
+                ..
+            } => 1,
+            _ if self.is_execution_dependent() => 0,
+            _ => 2,
+        }
     }
 
     /// Stable presentation order for completion reasons, independent of capture
@@ -277,24 +1353,41 @@ impl QueryReadIncomplete {
         // concrete lookup, unit identity or other specific refusal. Classify
         // exact producer values only: never parse IDs out of diagnostic prose.
         // Keep this specificity order here, shared by selection and rendering.
-        const EMPTY_UNIT_GAPS: &[&str] = &[
-            "Rust route evidence is incomplete for units []",
-            "selected Rust crate membership is incomplete: []",
-        ];
+        const EMPTY_UNIT_GAPS: &[&str] = &["selected Rust crate membership is incomplete: []"];
         let specificity = match self.base_cause() {
             Self::SemanticEvidenceGap(body) if EMPTY_UNIT_GAPS.contains(&body.as_ref()) => 1,
+            Self::RouteEvidenceGap(gap)
+                if matches!(gap.as_ref(), RustRouteEvidenceGap::SelectedUnitInventory) =>
+            {
+                1
+            }
             _ => 0,
         };
         let (kind, body) = match self.base_cause() {
             Self::Attributed(_) => unreachable!("lookup provenance cannot nest"),
             Self::Cancelled => ("cancelled", String::new()),
+            Self::BudgetRefusal => ("budget_refusal", String::new()),
             Self::InternalInvariant(detail) => ("internal_invariant", (*detail).to_owned()),
-            Self::ProofStopped { reason, cause } => ("proof", format!("{reason}\0{cause:?}")),
+            Self::ProofStopped { stop, .. } => {
+                ("proof", format!("{}\0{:?}", stop.reason(), stop.cause()))
+            }
             Self::StructureUnavailable(file) => ("structure", format!("{file:?}")),
-            Self::SemanticEvidenceUnavailable(text) => ("unavailable", text.to_string()),
+            Self::SemanticEvidenceUnavailable(cause) => match cause {
+                SemanticEvidenceUnavailableCause::PackActivationFailed(text) => {
+                    ("pack_activation_failed", text.to_string())
+                }
+                SemanticEvidenceUnavailableCause::Detail(text)
+                | SemanticEvidenceUnavailableCause::CppParseIncomplete(text) => {
+                    ("unavailable", text.to_string())
+                }
+                SemanticEvidenceUnavailableCause::GoPackageInventoryIncomplete => {
+                    ("unavailable", cause.as_str().to_owned())
+                }
+            },
             Self::SemanticModelsPending => ("models_pending", String::new()),
             Self::ArtifactUnavailable(text) => ("artifact", text.to_string()),
             Self::SemanticEvidenceGap(text) => ("gap", text.to_string()),
+            Self::RouteEvidenceGap(gap) => ("gap", gap.render()),
             Self::StoreFailure(error) => ("store", format!("{error:?}")),
             Self::GapOrigin(origin) => ("gap-origin", format!("{origin:?}")),
         };
@@ -310,18 +1403,26 @@ impl QueryReadIncomplete {
                 lookup.tier,
             )
         });
+        let route_tiebreaker = match self.base_cause() {
+            Self::RouteEvidenceGap(gap) => Some(gap.canonical_encoding()),
+            _ => None,
+        };
         serde_json::to_vec(&(
-            !self.is_execution_dependent(),
+            self.precedence_rank(),
             specificity,
             kind,
             body,
             lookup,
+            route_tiebreaker,
         ))
         .expect("typed presentation fields serialize")
     }
 
     /// Stable replay representation. Unknown typed stops fail closed.
     pub fn stable_replay_reason(&self) -> Option<String> {
+        if let Self::RouteEvidenceGap(gap) = self.base_cause() {
+            return Some(format!("route-gap-v1\0{}", gap.canonical_encoding()));
+        }
         if let Self::GapOrigin(origin) = self.base_cause() {
             return crate::analyzer::structural::resolution::gap_origin_is_deterministic(origin)
                 .then(|| {
@@ -342,6 +1443,7 @@ impl QueryReadIncomplete {
             Self::GapOrigin(origin) => {
                 crate::analyzer::structural::resolution::gap_origin_is_deterministic(origin)
             }
+            Self::RouteEvidenceGap(_) => true,
             _ => self.replay_reason_parts().is_some(),
         }
     }
@@ -349,10 +1451,20 @@ impl QueryReadIncomplete {
     fn replay_reason_parts(&self) -> Option<(&'static str, &str)> {
         match self.base_cause() {
             Self::ArtifactUnavailable(value) => Some(("artifact", value)),
-            Self::SemanticEvidenceGap(value) => Some(("gap", value)),
+            Self::SemanticEvidenceGap(value) => Some((
+                match value.kind {
+                    SemanticEvidenceGapKind::Detail => "gap",
+                    SemanticEvidenceGapKind::UnresolvedImport => "unresolved-import",
+                    SemanticEvidenceGapKind::UnanalyzedImportTarget => "unanalyzed-import-target",
+                    SemanticEvidenceGapKind::CrossLanguageImportTarget => {
+                        "cross-language-import-target"
+                    }
+                },
+                value.as_ref(),
+            )),
             Self::ProofStopped {
-                reason,
-                cause: None,
+                stop: ProofStop::Content(reason),
+                ..
             } if DETERMINISTIC_PROOF_STOP_LABELS.contains(reason) => Some(("proof", reason)),
             _ => None,
         }
@@ -371,11 +1483,12 @@ impl QueryReadIncomplete {
             },
             Self::SemanticModelsPending => "semantic_models_pending",
             Self::Cancelled => "cancelled",
+            Self::BudgetRefusal => "semantic_evidence_unavailable",
             Self::InternalInvariant(_) => "internal_invariant",
             Self::StructureUnavailable(_) => "structure_unavailable",
             Self::SemanticEvidenceUnavailable(_) => "semantic_evidence_unavailable",
             Self::ArtifactUnavailable(_) => "artifact_unavailable",
-            Self::SemanticEvidenceGap(_) => "semantic_evidence_gap",
+            Self::SemanticEvidenceGap(_) | Self::RouteEvidenceGap(_) => "semantic_evidence_gap",
             Self::StoreFailure(_) => "store_failure",
             Self::GapOrigin(origin) => {
                 if crate::analyzer::structural::resolution::gap_origin_is_deterministic(origin) {
@@ -392,13 +1505,11 @@ impl QueryReadIncomplete {
     /// hidden by an earlier stable content gap.
     pub fn merge_optional(first: Option<Self>, second: Option<Self>) -> Option<Self> {
         match (first, second) {
-            (Some(first), Some(second))
-                if !first.is_execution_dependent() && second.is_execution_dependent() =>
-            {
-                Some(second)
-            }
             (Some(first), Some(second)) => Some(
-                if first == second || first.answer_order_key() <= second.answer_order_key() {
+                if first == second
+                    || (first.precedence_rank(), first.answer_order_key())
+                        <= (second.precedence_rank(), second.answer_order_key())
+                {
                     first
                 } else {
                     second
@@ -430,14 +1541,16 @@ impl QueryReadIncomplete {
         use crate::analyzer::derivation_cause::DerivationExecutionCause;
         match self {
             Self::Attributed(data) => data.cause.execution_cause(),
-            Self::ProofStopped { reason, cause } => cause.or_else(|| {
-                (!DETERMINISTIC_PROOF_STOP_LABELS.contains(reason))
+            Self::ProofStopped { stop, .. } => stop.cause().or_else(|| {
+                (!DETERMINISTIC_PROOF_STOP_LABELS.contains(&stop.reason()))
                     .then_some(DerivationExecutionCause::Provider)
             }),
             Self::StructureUnavailable(_)
             | Self::ArtifactUnavailable(_)
-            | Self::SemanticEvidenceGap(_) => None,
+            | Self::SemanticEvidenceGap(_)
+            | Self::RouteEvidenceGap(_) => None,
             Self::Cancelled => Some(DerivationExecutionCause::Cancelled),
+            Self::BudgetRefusal => Some(DerivationExecutionCause::Budget),
             Self::StoreFailure(_)
             | Self::InternalInvariant(_)
             | Self::SemanticEvidenceUnavailable(_)
@@ -497,3 +1610,123 @@ impl std::fmt::Display for QueryReadIncomplete {
 }
 
 impl std::error::Error for QueryReadIncomplete {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#8560: typed C++ parse gaps retain operational classification and accounting")]
+    fn cpp_parse_gap_preserves_provider_semantics() {
+        use crate::analyzer::derivation_cause::DerivationExecutionCause;
+        let text = "parse incomplete";
+        let cause = SemanticEvidenceUnavailableCause::CppParseIncomplete(text.into());
+        assert_eq!(cause.as_str(), text);
+        assert_eq!(cause.to_string(), text);
+        let typed = QueryReadIncomplete::SemanticEvidenceUnavailable(cause);
+        let prior = QueryReadIncomplete::SemanticEvidenceUnavailable(text.into());
+        assert_eq!(
+            typed.execution_cause(),
+            Some(DerivationExecutionCause::Provider)
+        );
+        assert!(typed.is_execution_dependent());
+        assert!(typed.canonical_replay_key().is_none());
+        assert!(!typed.has_stable_replay_reason());
+        assert_eq!(typed.label(), "semantic_evidence_unavailable");
+        assert_eq!(typed.to_string(), prior.to_string());
+        assert_eq!(
+            typed.retained_payload_bytes(),
+            prior.retained_payload_bytes()
+        );
+        assert_eq!(
+            typed.allocated_payload_bytes(),
+            prior.allocated_payload_bytes()
+        );
+    }
+
+    #[test]
+    #[hardwon("#17936: route gaps must name the open evidence rather than an empty unit list")]
+    fn route_gap_is_typed_stable_and_canonical() {
+        let gap = QueryReadIncomplete::RouteEvidenceGap(Box::new(RustRouteEvidenceGap::units(&[
+            [2; 32], [1; 32], [2; 32],
+        ])));
+        let canonical =
+            QueryReadIncomplete::RouteEvidenceGap(Box::new(RustRouteEvidenceGap::units(&[
+                [1; 32], [2; 32],
+            ])));
+        assert_eq!(gap, canonical);
+        assert_eq!(gap.label(), "semantic_evidence_gap");
+        assert_eq!(gap.execution_cause(), None);
+        assert!(!gap.invalidates_positive_evidence());
+        assert!(gap.has_stable_replay_reason());
+        assert!(gap.stable_replay_reason().is_some());
+        assert_eq!(gap.canonical_replay_key(), canonical.canonical_replay_key());
+        assert!(std::panic::catch_unwind(|| RustRouteEvidenceGap::units(&[])).is_err());
+        let selected = QueryReadIncomplete::RouteEvidenceGap(Box::new(
+            RustRouteEvidenceGap::SelectedUnitInventory,
+        ));
+        assert!(gap.answer_order_key() < selected.answer_order_key());
+        assert!(gap.retained_payload_bytes() > selected.retained_payload_bytes());
+        assert!(gap.allocated_payload_bytes() >= gap.retained_payload_bytes());
+    }
+
+    #[test]
+    fn route_gap_codec_round_trips_all_causes_and_rejects_invalid_units() {
+        use RustRouteEvidenceGap as Gap;
+        let payload = || "a\0\"\n/path".into();
+        for gap in [
+            Gap::units(&[[2; 32], [1; 32]]),
+            Gap::SelectedUnitInventory,
+            Gap::FileUnitListing(payload()),
+            Gap::BroadFileUnitListing(payload()),
+            Gap::OverlayFileOwnership(payload()),
+            Gap::RootUnitListing(payload()),
+            Gap::PackageUnitListing(payload()),
+            Gap::CrateNameUnitListing(payload()),
+            Gap::AddedEdgeMembership(payload()),
+            Gap::InactivePlacement(payload()),
+            Gap::UnrootedReachability(payload()),
+            Gap::CfgRoutes(payload()),
+            Gap::CfgTargetMembership(payload()),
+            Gap::CfgNoTargets(payload()),
+            Gap::CfgBuildScript(payload()),
+            Gap::CfgConfigurationIncomplete(payload()),
+            Gap::CfgConfigurationUnavailable(payload()),
+        ] {
+            assert_eq!(Gap::decode_canonical(&gap.canonical_encoding()), Some(gap));
+        }
+        assert!(Gap::decode_canonical(r#"{"Units":[]}"#).is_none());
+        let duplicate = format!(
+            "{{\"Units\":[{0},{0}]}}",
+            serde_json::to_string(&[1u8; 32]).unwrap()
+        );
+        assert!(Gap::decode_canonical(&duplicate).is_none());
+        assert!(Gap::decode_canonical("\"SelectedUnitInventory\" ").is_none());
+    }
+
+    #[test]
+    #[hardwon(
+        "#14377: typed activation-failure payload must preserve Debug/Display bytes for general gaps"
+    )]
+    fn semantic_evidence_unavailable_cause_preserves_detail_rendering_and_distinguishes_pack_failure()
+     {
+        let detail =
+            QueryReadIncomplete::SemanticEvidenceUnavailable("incomplete owner hierarchy".into());
+        assert_eq!(
+            detail.to_string(),
+            "SemanticEvidenceUnavailable(\"incomplete owner hierarchy\")"
+        );
+        let failed = QueryReadIncomplete::SemanticEvidenceUnavailable(
+            SemanticEvidenceUnavailableCause::PackActivationFailed(
+                "incomplete owner hierarchy".into(),
+            ),
+        );
+        assert_ne!(detail, failed);
+        assert_ne!(detail.answer_order_key(), failed.answer_order_key());
+        assert_eq!(
+            failed.to_string(),
+            "SemanticEvidenceUnavailable(PackActivationFailed(\"incomplete owner hierarchy\"))"
+        );
+    }
+}

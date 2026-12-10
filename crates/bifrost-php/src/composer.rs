@@ -86,16 +86,11 @@ impl PhpComposerAutoload {
 }
 
 fn composer_manifest_file(project: &dyn Project) -> Option<ProjectFile> {
-    let rel_path = Path::new("composer.json");
-    project.file_by_rel_path(rel_path).or_else(|| {
-        let file = ProjectFile::new(project.root().to_path_buf(), rel_path);
-        project.has_overlay(&file).then_some(file)
-    })
+    project.file_by_rel_path(Path::new("composer.json"))
 }
 
 fn project_file_exists(project: &dyn Project, rel_path: &Path) -> bool {
     project.file_by_rel_path(rel_path).is_some()
-        || project.has_overlay(&ProjectFile::new(project.root().to_path_buf(), rel_path))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,18 +166,15 @@ fn normalize_rel_path(path: impl AsRef<Path>) -> PathBuf {
 mod tests {
     use super::*;
     use brokk_bifrost_core::analyzer::model::{CodeUnitType, Language, Range};
-    use brokk_bifrost_core::analyzer::project::{FileSetProject, OverlayProject};
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
     use brokk_bifrost_test_macros::hardwon;
     use std::collections::BTreeSet;
-    use std::sync::Arc;
 
     struct Index {
-        project: OverlayProject,
+        project: FilesystemProject,
         owner: CodeUnit,
-        listed: bool,
     }
 
-    // A project may expose unsaved source before its tracked-file index updates.
     impl Project for Index {
         fn root(&self) -> &Path {
             self.project.root()
@@ -197,12 +189,7 @@ mod tests {
             self.project.analyzable_files(language)
         }
         fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
-            (self.listed || path != Path::new("composer.json"))
-                .then(|| self.project.file_by_rel_path(path))
-                .flatten()
-        }
-        fn has_overlay(&self, file: &ProjectFile) -> bool {
-            self.project.has_overlay(file)
+            self.project.file_by_rel_path(path)
         }
         fn read_source(&self, file: &ProjectFile) -> std::io::Result<String> {
             self.project.read_source(file)
@@ -277,21 +264,16 @@ mod tests {
             "autoload-dev": {"psr-4": {"Tests\\": "tests/"}}
         })
         .to_string();
-        let root = std::env::current_dir().unwrap();
-        // Exercise a listed manifest and an overlay-only manifest, with a
-        // conflicting lock file present in both project views.
-        for listed in [true, false] {
-            let files = vec![
-                PathBuf::from("composer.json"),
-                PathBuf::from("composer.lock"),
-                PathBuf::from("sub/Widget.php"),
-            ];
-            let project = OverlayProject::new(Arc::new(FileSetProject::new(root.clone(), files)));
-            assert!(project.set(root.join("composer.json"), manifest.clone()));
-            assert!(project.set(root.join("composer.lock"), "{}".into()));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("composer.json"), &manifest).unwrap();
+        std::fs::write(root.join("composer.lock"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("Widget.php"), "<?php\n").unwrap();
+        {
+            let project = FilesystemProject::new(root.clone()).unwrap();
             let mut index = Index {
                 project,
-                listed,
                 owner: CodeUnit::new(
                     ProjectFile::new(&root, "src/Service.php"),
                     CodeUnitType::Class,
@@ -335,7 +317,7 @@ mod tests {
                 assert_eq!(
                     autoload.class_is_autoloaded(&index, &owner),
                     expected,
-                    "listed={listed}: {owner:?}"
+                    "{owner:?}"
                 );
                 assert_eq!(
                     autoload.target_is_autoloaded(&index, &owner),

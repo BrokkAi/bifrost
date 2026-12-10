@@ -24,6 +24,8 @@ ctor = { version = "1.0.13", default-features = false, features = [
     "proc_macro",
     "std",
 ], optional = true }
+# Test support flushes deferred Moka reclamation (`wait_for_epoch_reclamation`).
+crossbeam-epoch = { version = "0.9.18", optional = true }
 git2 = { version = "0.20.2", default-features = false }
 growable-bloom-filter = "2.1"
 ignore = "0.4.24"
@@ -59,6 +61,10 @@ sha2 = "0.11"
 smallvec = "1"
 tempfile = "3.27.0"
 tree-sitter = "0.25.10"
+unicode-general-category = "1.1.0"
+# Reference-site identifier extents use Unicode XID_Continue.
+unicode-ident = "1"
+unicode-normalization = "0.1"
 workspace-hack.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -76,11 +82,13 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 filetime = "0.2"
+tree-sitter-rust = { package = "brokk-tree-sitter-rust", version = "=0.24.8" }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
 ctor = { version = "1.0.13", default-features = false, features = [
     "proc_macro",
     "std",
 ] }
+crossbeam-epoch = "0.9.18"
 # Generative property tests for the construction-point invariants (FqName
 # round-trips, line tables, workspace-relative paths). See issue #1189 for the
 # model assertion these generators feed.
@@ -93,7 +101,7 @@ randomized-hash = []
 # Mirrors `brokk-bifrost-analysis`'s feature of the same name: the analysis
 # crate's `test-support` turns this on so the cancellation hooks stay a single
 # implementation rather than a copy on each side of the seam.
-test-support = ["dep:ctor"]
+test-support = ["dep:crossbeam-epoch", "dep:ctor"]
 
 [lints]
 workspace = true

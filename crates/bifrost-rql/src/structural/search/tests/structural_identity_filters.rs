@@ -499,6 +499,69 @@ fn argument_mode_scan_work_is_charged_to_the_fact_budget() {
 
 #[test]
 #[brokk_bifrost_test_macros::hardwon(
+    "a5f92e3c58f0: isolated multi-name probe hid fact-budget exhaustion from the seed"
+)]
+fn mixed_name_root_reports_isolated_probe_budget_exhaustion() {
+    let other_names = (0..100)
+        .map(|index| format!("other_{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!("package p\nfunc f() {{\nvar first, second, {other_names} int\n}}\n");
+    let project = InlineTestProject::with_language(Language::Go)
+        .file("main.go", source)
+        .build();
+    let analyzer = GoAnalyzer::from_project(project.project().clone());
+    let run = |query: &CodeQuery, limits| {
+        execute_code_query_with_access_mode(
+            &analyzer,
+            query,
+            limits,
+            StructuralAccessMode::ScanOnly,
+            false,
+        )
+        .expect("scan access is always available")
+    };
+    let baseline_query = CodeQuery::from_json(&json!({
+        "languages": ["go"],
+        "match": {"kind": "identifier", "name": "first"},
+        "limit": 1000
+    }))
+    .unwrap();
+    let baseline = run(&baseline_query, CodeQueryExecutionLimits::default());
+    assert!(!baseline.result.truncated, "{:?}", baseline.result);
+    let fact_limit = usize::try_from(baseline.work.fact_nodes)
+        .unwrap()
+        .saturating_add(20);
+    let limits = CodeQueryExecutionLimits {
+        max_fact_nodes: fact_limit,
+        ..CodeQueryExecutionLimits::default()
+    };
+    let mixed_name_query = CodeQuery::from_json(&json!({
+        "languages": ["go"],
+        "match": {
+            "kind": "identifier",
+            "any": [
+                {"kind": "identifier", "argument_mode": ["ref"]},
+                {"name": "first"}
+            ]
+        },
+        "limit": 1000
+    }))
+    .unwrap();
+    let result = run(&mixed_name_query, limits).result;
+
+    assert!(result.truncated, "{result:?}");
+    assert!(
+        matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+        "{result:?}"
+    );
+    assert!(result.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code() == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+    }));
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
     "#10229: argument-mode climbed from every node outside a call to the root, scanning each enclosing block"
 )]
 fn argument_mode_outside_calls_stops_at_the_role_owner() {
@@ -572,4 +635,382 @@ fn count_probe_restores_each_capture_budget() {
     // The probe's exhausted budget must not reach the sibling `each`, whose
     // one binary expression fits the row budget: the call is a row.
     assert_eq!(result.results.len(), 1, "{result:?}");
+}
+
+#[test]
+fn argument_modes_apply_to_calls_but_not_php_output_operands() {
+    let project = InlineTestProject::with_language(Language::Php)
+        .file(
+            "main.php",
+            "<?php echo $echoed, f($nested); print $printed; f($ordinary);",
+        )
+        .build();
+    let analyzer = PhpAnalyzer::from_project(project.project().clone());
+    let run = |pattern: serde_json::Value| {
+        let query = CodeQuery::from_json(&json!({"match": pattern})).unwrap();
+        execute(&analyzer, &query)
+    };
+    let argument = json!({"argument_mode": ["plain"]});
+    for name in ["echoed", "printed"] {
+        let result = run(json!({"kind": "identifier", "name": name, "argument_mode": ["plain"]}));
+        assert!(result.results.is_empty(), "{name}: {result:?}");
+    }
+    for name in ["nested", "ordinary"] {
+        let result = run(json!({"kind": "identifier", "name": name, "argument_mode": ["plain"]}));
+        assert_eq!(result.results.len(), 1, "{name}: {result:?}");
+    }
+    let output = run(json!({"kind": "output", "args": [argument]}));
+    assert!(output.results.is_empty(), "{output:?}");
+    let call = run(json!({"kind": "call", "args": [{"argument_mode": ["plain"]}]}));
+    assert_eq!(call.results.len(), 2, "{call:?}");
+}
+
+#[test]
+fn argument_modes_retain_decorator_arguments() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("main.py", "@decorate(value)\ndef f():\n    pass\n")
+        .build();
+    let analyzer = PythonAnalyzer::from_project(project.project().clone());
+    let query = CodeQuery::from_json(&json!({
+        "match": {"kind": "decorator", "args": [{"argument_mode": ["plain"]}]}
+    }))
+    .unwrap();
+    let result = execute(&analyzer, &query);
+    assert_eq!(result.results.len(), 1, "{result:?}");
+}
+
+#[test]
+fn argument_modes_check_owner_for_span_only_operands() {
+    let project = InlineTestProject::with_language(Language::Php)
+        .file("main.php", "<?php echo clone $x; f(clone $x);")
+        .build();
+    let analyzer = PhpAnalyzer::from_project(project.project().clone());
+    for (kind, expected) in [("output", 0), ("call", 1)] {
+        let query = CodeQuery::from_json(&json!({
+            "match": {"kind": kind, "args": [{"argument_mode": ["plain"]}]}
+        }))
+        .unwrap();
+        let result = execute(&analyzer, &query);
+        assert_eq!(result.results.len(), expected, "{kind}: {result:?}");
+    }
+}
+
+#[test]
+fn each_capture_budget_does_not_stop_later_files() {
+    let filler = format!("// {}\n", "x".repeat(96)).repeat(6 * 1024);
+    let source = format!("class C {{ int F(int a) {{ M(a\n{filler} + 1); return a; }} }}");
+    let project = InlineTestProject::with_language(Language::CSharp)
+        .file("a.cs", &source)
+        .file("b.cs", "class D { void F(int a) { M(a + 1); } }")
+        .build();
+    let analyzer = CSharpAnalyzer::from_project(project.project().clone());
+    let query = CodeQuery::from_json(&json!({
+        "match": {"kind": "call", "each": {"kind": "binary_expression", "all": [
+            {"capture": "a"}, {"capture": "b"}
+        ]}}
+    }))
+    .unwrap();
+    let result = execute_code_query_with_access_mode(
+        &analyzer,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::ScanOnly,
+        true,
+    )
+    .unwrap();
+    assert_eq!(result.result.results.len(), 1, "{:?}", result.result);
+    assert!(
+        matches!(&result.result.results[0].value, CodeQueryResultValue::StructuralMatch { value } if value.path == "b.cs")
+    );
+    assert_eq!(result.work.scanned_files, 2);
+    assert!(result.result.truncated);
+    let roots = result
+        .result
+        .diagnostics
+        .iter()
+        .flat_map(|diagnostic| &semantic_diagnostic(diagnostic).exhausted_roots)
+        .filter(|root| root.lane == "query/capture_bytes_per_row")
+        .count();
+    assert_eq!(roots, 1, "{:?}", result.result.diagnostics);
+    let profile = result.execution_profile().expect("profile");
+    assert_eq!(profile.cache.seed_result.complete_builds, 0);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "901867385890: inside-iteration fact budget exhaustion kept preparing later files"
+)]
+fn inside_iteration_budget_stops_before_next_file() {
+    let calls = "M();".repeat(200);
+    let source = format!("class C {{ void F() {{ while (true) {{ {calls} }} }} void M() {{ }} }}");
+    let one = InlineTestProject::with_language(Language::CSharp)
+        .file("a.cs", &source)
+        .build();
+    let one_analyzer = CSharpAnalyzer::from_project(one.project().clone());
+    let plain = CodeQuery::from_sexp("(call)").unwrap();
+    let baseline = execute_code_query_with_access_mode(
+        &one_analyzer,
+        &plain,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::ScanOnly,
+        false,
+    )
+    .unwrap();
+    let limits = CodeQueryExecutionLimits {
+        max_fact_nodes: usize::try_from(baseline.work.fact_nodes).unwrap() + 20,
+        ..CodeQueryExecutionLimits::default()
+    };
+    let project = InlineTestProject::with_language(Language::CSharp)
+        .file("a.cs", &source)
+        .file("b.cs", "class D { void F() { M(); } void M() {} }")
+        .build();
+    let analyzer = CSharpAnalyzer::from_project(project.project().clone());
+    let query = CodeQuery::from_sexp(
+        "(union (inside-iteration (loop) (call)) (inside-iteration (loop) (call)))",
+    )
+    .unwrap();
+    let result = execute_code_query_with_access_mode(
+        &analyzer,
+        &query,
+        limits,
+        StructuralAccessMode::ScanOnly,
+        true,
+    )
+    .unwrap();
+    assert!(result.result.truncated);
+    assert_eq!(result.work.scanned_files, 1);
+    let profile = result.execution_profile().expect("profile");
+    assert_eq!(profile.cache.seed_result.complete_builds, 0);
+    assert!(profile.cache.seed_result.incomplete_builds > 0);
+}
+
+#[test]
+#[hardwon("#19594: inline Rust modules conflated sibling and nested import identities")]
+fn rust_inline_module_capture_identity() {
+    let cases = [
+        (
+            "siblings",
+            "mod outer { mod one { use crate::a::V; fn g() { sink1(V); } } mod two { use crate::b::V; fn g() { sink2(V); } } }",
+            false,
+        ),
+        (
+            "globs",
+            "mod outer { mod one { use crate::a::*; fn g() { sink1(V); } } mod two { use crate::b::*; fn g() { sink2(V); } } }",
+            false,
+        ),
+        (
+            "nested",
+            "mod outer { use crate::a::V; fn f(){ sink1(V); } mod inner { use crate::b::V; fn g(){ sink2(V); } } }",
+            false,
+        ),
+        (
+            "one import",
+            "mod outer { mod one { use crate::a::V; fn f(){sink1(V);} } mod two { fn g(){sink2(V);} } }",
+            false,
+        ),
+        (
+            "function boundary",
+            "mod outer { fn f(){ let V = 1; sink1(V); mod inner { fn g(){sink2(V);} } } }",
+            false,
+        ),
+        (
+            "same module",
+            "mod outer { use crate::a::V; fn f(){sink1(V); sink2(V);} }",
+            true,
+        ),
+        (
+            "unbound siblings",
+            "mod outer { mod one { fn f(){sink1(V);} } mod two { fn g(){sink2(V);} } }",
+            false,
+        ),
+        (
+            "parent glob invisible",
+            "mod outer { use crate::a::*; mod inner { use crate::b::V; fn f(){sink1(V); sink2(V);} } }",
+            true,
+        ),
+        (
+            "same module glob",
+            "mod outer { use crate::a::*; fn f(){sink1(V); sink2(V);} }",
+            false,
+        ),
+        (
+            "glob and parameter",
+            "mod outer { use crate::a::*; fn f(V: i32){sink1(V); sink2(V);} }",
+            true,
+        ),
+        (
+            "glob and local",
+            "mod outer { use crate::a::*; fn f(){let V = 1; sink1(V); sink2(V);} }",
+            true,
+        ),
+        (
+            "glob and explicit import",
+            "mod outer { use crate::a::*; use crate::b::V; fn f(){sink1(V); sink2(V);} }",
+            true,
+        ),
+        // Rust items shadow globs, but this lexical environment does not yet
+        // model item declarations as binders, so the name must remain open.
+        (
+            "glob and item",
+            "mod outer { use crate::a::*; const V: i32 = 1; fn f(){sink1(V); sink2(V);} }",
+            false,
+        ),
+    ];
+    let query = CodeQuery::from_json(&json!({"languages":["rust"], "match":{"kind":"module", "name":"outer", "all":[
+        {"each":{"kind":"call", "name":"sink1", "each":{"kind":"identifier", "name":"V", "capture":"left"}}},
+        {"each":{"kind":"call", "name":"sink2", "each":{"kind":"identifier", "name":"V", "capture":"right"}}}]},
+        "steps":[{"op":"identical_captures", "left":"left", "right":"right"}]})).unwrap();
+    let mut failures = Vec::new();
+    for (label, source, identical) in cases {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("main.rs", source)
+            .build();
+        let analyzer = RustAnalyzer::from_project(project.project().clone());
+        let result = execute(&analyzer, &query);
+        let requires_open = matches!(
+            label,
+            "globs"
+                | "one import"
+                | "function boundary"
+                | "unbound siblings"
+                | "same module glob"
+                | "glob and item"
+        );
+        if result.results.len() != usize::from(identical)
+            || (identical && !matches!(result.completion(), CodeQueryCompletion::Complete))
+            || (requires_open && matches!(result.completion(), CodeQueryCompletion::Complete))
+        {
+            failures.push(format!(
+                "{label}: results={} completion={:?} diagnostics={:?}",
+                result.results.len(),
+                result.completion(),
+                result.diagnostics
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+#[hardwon("#19594: glob uncertainty must not open literals or qualified Rust paths")]
+fn rust_glob_does_not_open_unrelated_capture_identity() {
+    for (value, capture) in [
+        ("1", json!({"kind": "numeric_literal"})),
+        (
+            "crate::V",
+            json!({"kind": "identifier", "text": {"regex": "^crate::V$"}}),
+        ),
+        (
+            "super::V",
+            json!({"kind": "identifier", "text": {"regex": "^super::V$"}}),
+        ),
+    ] {
+        let source = format!(
+            "mod outer {{ use crate::a::*; fn f() {{ sink1({value}); sink2({value}); }} }}"
+        );
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("main.rs", &source)
+            .build();
+        let analyzer = RustAnalyzer::from_project(project.project().clone());
+        let mut left = capture.clone();
+        left["capture"] = json!("left");
+        let mut right = capture;
+        right["capture"] = json!("right");
+        let query = CodeQuery::from_json(
+            &json!({"languages":["rust"], "match":{"kind":"module", "name":"outer", "all":[
+            {"each":{"kind":"call", "name":"sink1", "each":left}},
+            {"each":{"kind":"call", "name":"sink2", "each":right}}]},
+            "steps":[{"op":"identical_captures", "left":"left", "right":"right"}]}),
+        )
+        .unwrap();
+        let result = execute(&analyzer, &query);
+        assert_eq!(result.results.len(), 1, "{value}: {result:?}");
+        assert!(
+            matches!(result.completion(), CodeQueryCompletion::Complete),
+            "{value}: {result:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon(
+    "#19594: Rust inline module scopes must not treat external module declarations as scopes"
+)]
+fn rust_external_module_is_not_a_lexical_scope() {
+    use brokk_bifrost_analysis::analyzer::structural::lexical_environment::environment_for_file;
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("main.rs", "mod external; mod inner { fn f() {} }")
+        .build();
+    let analyzer = RustAnalyzer::from_project(project.project().clone());
+    let env = environment_for_file(&analyzer, &project.file("main.rs"));
+    assert_eq!(
+        env.scopes
+            .iter()
+            .filter(|scope| scope.anchor.kind() == Some(NormalizedKind::Module))
+            .count(),
+        1,
+        "{:?}",
+        env.scopes
+    );
+}
+
+#[test]
+#[hardwon("#19632: Rust macro imports do not cross inline module boundaries")]
+fn rust_inline_module_macro_import_boundaries() {
+    use brokk_bifrost_analysis::analyzer::structural::lexical_environment::{
+        BindingOfOutcome, binding_of, environment_for_file,
+    };
+    use brokk_bifrost_core::analyzer::structural::occurrences::Namespace;
+
+    for (source, expected) in [
+        (
+            "use crate::macros::m; mod inner { fn f() { m!(); } }",
+            false,
+        ),
+        ("mod inner { use crate::macros::m; fn f() { m!(); } }", true),
+    ] {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("main.rs", source)
+            .build();
+        let analyzer = RustAnalyzer::from_project(project.project().clone());
+        let env = environment_for_file(&analyzer, &project.file("main.rs"));
+        assert!(
+            !env.bindings_named("m").is_empty(),
+            "import missing: {source}"
+        );
+        let result = binding_of(
+            &env,
+            "m",
+            source.find("m!()").unwrap(),
+            Some(Namespace::Macro),
+        );
+        assert_eq!(
+            matches!(
+                result,
+                BindingOfOutcome::Reached(_) | BindingOfOutcome::Shadowed { .. }
+            ),
+            expected,
+            "{source}: {result:?}"
+        );
+    }
+    // Textual macro_rules bindings and their precedence need a separate follow-up.
+}
+
+#[test]
+#[hardwon("#19632: Rust parent glob imports do not cross inline module boundaries")]
+fn rust_inline_module_macro_glob_boundary() {
+    use brokk_bifrost_analysis::analyzer::structural::lexical_environment::environment_for_file;
+    use brokk_bifrost_core::analyzer::structural::occurrences::Namespace;
+    let source = "use crate::macros::*; mod inner { fn f() { m!(); } }";
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("main.rs", source)
+        .build();
+    let analyzer = RustAnalyzer::from_project(project.project().clone());
+    let env = environment_for_file(&analyzer, &project.file("main.rs"));
+    let glob = &env.bindings[env.bindings_named("*")[0]];
+    let scope = env.innermost_scope(source.find("m!()").unwrap()).unwrap();
+    assert!(
+        !env.lookup_ancestry(scope, Some(Namespace::Macro))
+            .contains(&glob.declaring_scope)
+    );
 }

@@ -1,6 +1,6 @@
 use crate::analyzer::common::{language_for_file, workspace_language_for_file};
 use crate::analyzer::i_analyzer::JavaAnnotationTypeResolution;
-use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+use crate::analyzer::i_analyzer::*;
 use crate::analyzer::usages::call_conversion::{ConversionUnknown, LocalAssignmentProverResult};
 use crate::analyzer::without_project_reads;
 use crate::analyzer::{
@@ -8,25 +8,27 @@ use crate::analyzer::{
     CloneSmellWeights, CodeUnit, CommentDensityStats, DeclarationInfo, DefinitionLanguageScope,
     ExceptionHandlingAnalysis, ExceptionSmellWeights, FileDependencyFacts, ForwardQueryProvider,
     IAnalyzer, ImportAnalysisProvider, ImportInfo, ImportReachability, Language, Project,
-    ProjectFile, QueryReadIncomplete, Range, RelationalBatchError, RelationalBatchOutcome,
-    RelationalDefinitionRequest, RelationalDefinitionResult, RelationalDefinitionValue,
-    SearchSymbolCandidates, SearchSymbolPatternBatch, SignatureMetadata, SummaryFileProjection,
-    TestAssertionAnalysis, TestAssertionSmell, TestAssertionWeights, TestDetectionProvider,
-    TypeAliasProvider, TypeHierarchyProvider,
+    ProjectFile, QueryReadIncomplete, Range, RelationalBatchOutcome, RelationalDefinitionRequest,
+    RelationalDefinitionResult, RelationalDefinitionValue, SearchSymbolCandidates,
+    SearchSymbolPatternBatch, SignatureMetadata, SummaryFileProjection, TestAssertionAnalysis,
+    TestAssertionSmell, TestAssertionWeights, TestDetectionProvider, TypeAliasProvider,
+    TypeHierarchyProvider,
 };
 use crate::analyzer::{AnalyzerQueryScope, QueryScope};
+use crate::cancellation::CancellationToken;
 use brokk_bifrost_core::analyzer::capabilities::{
     Cancelled, DescendantIndexScope, HierarchyAnswer, HierarchyQuery, MemberFamilyAncestors,
 };
 use brokk_bifrost_core::analyzer::project::{
     ObservedWorkspaceFileListing, SharedWorkspaceFileListing,
 };
+use brokk_bifrost_go::package_discovery::GoBuildConfiguration;
+use brokk_bifrost_rust::graph_support::RustCargoRouteError;
 use brokk_bifrost_store_api::error::StoreError;
 
 use crate::hash::{HashMap, HashSet};
 use crate::profiling;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
-use brokk_bifrost_jvm::java::structural::JavaCallResultUse;
 use rayon::prelude::*;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,12 +37,98 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+// Returns (confirmed importer, unresolved hazard) for an explicit import.
+fn jvm_explicit_import_target_match(
+    language: Language,
+    declared_names: Option<&HashSet<String>>,
+    package_segment_count: Option<usize>,
+    declared_types: &[Vec<String>],
+    import: &ImportInfo,
+) -> (bool, bool) {
+    if language != Language::Java {
+        return (false, true);
+    }
+    let Some(path) = import.path.as_ref() else {
+        return (false, true);
+    };
+    if declared_types
+        .iter()
+        .any(|ty| path.segments.starts_with(ty))
+    {
+        return (true, false);
+    }
+    // Generated static members inherited through a peer are invisible here;
+    // the forward route has the same blind spot.
+    let hazard = match (declared_names, package_segment_count) {
+        (Some(names), Some(count)) if count < path.segments.len() => path.segments[count..]
+            .iter()
+            .any(|name| names.contains(name)),
+        _ => true,
+    };
+    (false, hazard)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct LanguageCacheKey(Language);
 
 impl brokk_bifrost_core::retention_budget::RetainedBytes for LanguageCacheKey {
     fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+    }
+}
+
+/// A listing cache follows unchanged delegate readers across membership observations.
+/// Every retained entry is checked against the requesting reader and store fence.
+struct GenerationListingCache {
+    entries: brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache<
+        LanguageCacheKey,
+        RetainedListing,
+    >,
+}
+
+impl std::ops::Deref for GenerationListingCache {
+    type Target = brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache<
+        LanguageCacheKey,
+        RetainedListing,
+    >;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+/// One language's analyzed-file listing, retained across requests on the
+/// snapshot that derived it (#14587). A request reuses it only after the
+/// in-memory basis check and the store fence both pass, so it answers exactly
+/// what a cold derivation would.
+struct RetainedListing {
+    files: Vec<ProjectFile>,
+    /// The reads of the derivation, replayed into every request that adopts
+    /// the listing so its ledger names what a cold derivation would have.
+    receipt: Arc<crate::analyzer::common::QueryCacheBuildReceipt>,
+    /// `None` for a fill that a later request cannot validate; such a value
+    /// is handed to the request that built it and to concurrent waiters only.
+    retention: Option<Arc<crate::analyzer::read_verification::ListingRetention>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type ListingFillHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+/// A listing and the basis a later request can reuse it on.
+type DerivedListing = (
+    Vec<ProjectFile>,
+    Option<Arc<crate::analyzer::read_verification::ListingRetention>>,
+);
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RetainedListing {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.files.retained_bytes()
+            + self.receipt.retained_bytes()
+            + self
+                .retention
+                .as_ref()
+                .map_or(0, |retention| retention.retained_bytes())
     }
 }
 
@@ -72,12 +160,43 @@ pub fn forward_query_provider<T: Any + ForwardQueryProvider>(
 }
 
 /// A language analyzer and the capabilities exposed to the workspace dispatcher.
+#[doc(hidden)]
+pub struct PairedStampProducer {
+    pub storage_language: String,
+    pub language: Language,
+    pub analysis_epoch: &'static str,
+    pub resolution_epoch: &'static str,
+}
+
 pub trait LanguageAnalyzer:
     IAnalyzer + crate::analyzer::semantic::ProgramSemanticsProvider + Any + Send + Sync
 {
+    #[doc(hidden)]
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<&dyn crate::analyzer::resolution_backfill::ResolutionBackfillProvider> {
+        None
+    }
+    fn seed_epochs(&self) -> Vec<brokk_bifrost_store_api::snapshot::SeedWorkspaceEpochs> {
+        Vec::new()
+    }
+    fn paired_stamp_producers(&self) -> Vec<PairedStampProducer> {
+        Vec::new()
+    }
+    fn primary_storage_language(&self, _file: &ProjectFile) -> Option<&'static str> {
+        None
+    }
     fn detach_selected_workspace_snapshots(&mut self) {}
+    fn require_matching_build_epochs(
+        &self,
+    ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
+        Ok(())
+    }
 
     fn source_publication_error(&self) -> Option<&brokk_bifrost_store_api::error::StoreError> {
+        None
+    }
+    fn dependency_inputs_changed(&self) -> Option<Box<dyn LanguageAnalyzer>> {
         None
     }
     fn analyzer(&self) -> &dyn IAnalyzer;
@@ -173,8 +292,65 @@ pub trait LanguageAnalyzer:
     /// (#15006). Non-JVM delegates ignore this.
     fn set_pinned_jvm_workspace_snapshots(
         &mut self,
-        _snapshots: Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>,
+        _snapshots: Option<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>>,
+        _identities: Option<Arc<crate::analyzer::content_identity::WorkspaceContentIdentities>>,
     ) {
+    }
+
+    /// Clone this delegate into a pinned view of its current generation.
+    ///
+    /// The default clones the analyzer as it is; a language analyzer that owns
+    /// a mutable snapshot cell or a build abort overrides this to detach it, so
+    /// the view keeps answering its own generation after the live analyzer
+    /// advances. See `TreeSitterAnalyzer::clone_pinned_view`.
+    fn clone_pinned_view(&self, _allow_resolution_backfill: bool) -> Box<dyn LanguageAnalyzer> {
+        self.clone_box()
+    }
+
+    /// Capture the exact source bytes this delegate can no longer re-read once
+    /// its project's working tree changes, and stop every live-disk source
+    /// fallback. An analyzer already backed by an immutable tree retains
+    /// nothing; see `TreeSitterAnalyzer::pin_source_bytes_for_view`.
+    fn pin_source_bytes_for_view(
+        &mut self,
+        _budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        _paths: &Arc<crate::analyzer::PinnedPathIndex>,
+        _cancellation: &crate::CancellationToken,
+    ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
+        Ok(())
+    }
+
+    /// The bytes this delegate retained when pinned, if it retained any.
+    fn pinned_source_bytes(
+        &self,
+    ) -> Option<&crate::analyzer::tree_sitter_analyzer::PinnedSourceBytes> {
+        None
+    }
+
+    /// Whether this delegate refuses every live-disk source read.
+    fn pins_source_against_live_disk(&self) -> bool {
+        false
+    }
+
+    /// The project view this delegate answers from after
+    /// [`Self::pin_source_bytes_for_view`], when that view replaced a live
+    /// project. The enclosing workspace installs the same pinned view on its
+    /// build context so `analyzer.project()` is pinned too.
+    fn pinned_project_view(&self) -> Option<Arc<dyn Project>> {
+        None
+    }
+
+    /// The identity sources this delegate pinned: its generation's indexed
+    /// live snapshot and the bytes retained for files the object database
+    /// cannot reproduce. A composite workspace joins every delegate's sources
+    /// into one facade, so no delegate's files are invisible to another's.
+    fn pinned_delegate_sources(
+        &self,
+    ) -> Option<(
+        Arc<crate::analyzer::store::liveness::LiveSnapshot>,
+        Arc<crate::analyzer::tree_sitter_analyzer::PinnedSourceBytes>,
+    )> {
+        None
     }
 }
 
@@ -192,6 +368,28 @@ impl Clone for AnalyzerDelegate {
 }
 
 impl AnalyzerDelegate {
+    fn dependency_inputs_changed(&self) -> Self {
+        self.inner
+            .dependency_inputs_changed()
+            .map_or_else(|| self.clone(), |inner| Self { inner })
+    }
+    #[doc(hidden)]
+    pub fn resolution_backfill_provider(
+        &self,
+    ) -> Option<&dyn crate::analyzer::resolution_backfill::ResolutionBackfillProvider> {
+        self.inner.resolution_backfill_provider()
+    }
+    pub(crate) fn primary_storage_language(&self, file: &ProjectFile) -> Option<&'static str> {
+        self.inner.primary_storage_language(file)
+    }
+    pub(crate) fn paired_stamp_producers(&self) -> Vec<PairedStampProducer> {
+        self.inner.paired_stamp_producers()
+    }
+    pub(crate) fn seed_epochs(
+        &self,
+    ) -> Vec<brokk_bifrost_store_api::snapshot::SeedWorkspaceEpochs> {
+        self.inner.seed_epochs()
+    }
     pub fn new(analyzer: impl LanguageAnalyzer + 'static) -> Self {
         Self {
             inner: Box::new(analyzer),
@@ -199,6 +397,12 @@ impl AnalyzerDelegate {
     }
 
     #[doc(hidden)]
+    pub(crate) fn require_matching_build_epochs(
+        &self,
+    ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
+        self.inner.require_matching_build_epochs()
+    }
+
     pub(crate) fn source_publication_error(
         &self,
     ) -> Option<&brokk_bifrost_store_api::error::StoreError> {
@@ -233,6 +437,51 @@ impl AnalyzerDelegate {
         Self {
             inner: LanguageAnalyzer::clone_for_index_warm(self.inner.as_ref(), project),
         }
+    }
+
+    /// Clone into a pinned view of this delegate's current generation.
+    pub(crate) fn clone_pinned_view(&self, allow_resolution_backfill: bool) -> Self {
+        Self {
+            inner: LanguageAnalyzer::clone_pinned_view(
+                self.inner.as_ref(),
+                allow_resolution_backfill,
+            ),
+        }
+    }
+
+    /// Capture this delegate's pinned source bytes, for a view over a live
+    /// project that will stop reading the working tree.
+    pub(crate) fn pin_source_bytes_for_view(
+        &mut self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        paths: &Arc<crate::analyzer::PinnedPathIndex>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
+        LanguageAnalyzer::pin_source_bytes_for_view(
+            self.inner.as_mut(),
+            budget,
+            paths,
+            cancellation,
+        )
+    }
+
+    pub(crate) fn pinned_source_bytes(
+        &self,
+    ) -> Option<&crate::analyzer::tree_sitter_analyzer::PinnedSourceBytes> {
+        LanguageAnalyzer::pinned_source_bytes(self.inner.as_ref())
+    }
+
+    pub(crate) fn pins_source_against_live_disk(&self) -> bool {
+        LanguageAnalyzer::pins_source_against_live_disk(self.inner.as_ref())
+    }
+
+    pub(crate) fn pinned_delegate_sources(
+        &self,
+    ) -> Option<(
+        Arc<crate::analyzer::store::liveness::LiveSnapshot>,
+        Arc<crate::analyzer::tree_sitter_analyzer::PinnedSourceBytes>,
+    )> {
+        LanguageAnalyzer::pinned_delegate_sources(self.inner.as_ref())
     }
 
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {
@@ -278,9 +527,14 @@ impl AnalyzerDelegate {
 
     pub(crate) fn set_pinned_jvm_workspace_snapshots(
         &mut self,
-        snapshots: Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>,
+        snapshots: Option<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>>,
+        identities: Option<Arc<crate::analyzer::content_identity::WorkspaceContentIdentities>>,
     ) {
-        LanguageAnalyzer::set_pinned_jvm_workspace_snapshots(self.inner.as_mut(), snapshots);
+        LanguageAnalyzer::set_pinned_jvm_workspace_snapshots(
+            self.inner.as_mut(),
+            snapshots,
+            identities,
+        );
     }
 }
 
@@ -330,7 +584,12 @@ pub struct WorkspaceBuildContext {
     not_selected_languages: Result<BTreeMap<Language, Option<StoreError>>, StoreError>,
     pub(crate) activation_catalog:
         Arc<std::sync::Mutex<Option<crate::analyzer::packs_document::WorkspaceActivationCatalog>>>,
+    /// The verified selected configuration of this project view, per language
+    /// set, computed once because a view's project does not change.
+    import_graph_configuration: ImportGraphConfigurationMemo,
 }
+
+type ImportGraphConfigurationMemo = Arc<Mutex<HashMap<Vec<String>, Result<String, String>>>>;
 
 impl WorkspaceBuildContext {
     pub(crate) fn new(
@@ -354,6 +613,7 @@ impl WorkspaceBuildContext {
             requested_languages,
             not_selected_languages,
             activation_catalog: Arc::new(std::sync::Mutex::new(None)),
+            import_graph_configuration: Arc::default(),
         }
     }
 
@@ -373,7 +633,7 @@ impl WorkspaceBuildContext {
             .listing()
             .map_err(|_| membership.listing_failure())?;
         let candidates = listing
-            .0
+            .files()
             .iter()
             .map(language_for_file)
             .filter(|language| *language != Language::None && !requested.contains(language))
@@ -386,7 +646,7 @@ impl WorkspaceBuildContext {
                 let selected = membership
                     .selected_files_of(language)
                     .map(Ok)
-                    .unwrap_or_else(|| project.analyzable_files_from(&listing.0, language));
+                    .unwrap_or_else(|| project.analyzable_files_from(listing.files(), language));
                 match selected {
                     Ok(files) if files.is_empty() => None,
                     Ok(_) => Some((language, None)),
@@ -464,6 +724,8 @@ impl WorkspaceBuildContext {
             );
         }
         context.project = project;
+        // Another view can select other configuration bytes, overlays included.
+        context.import_graph_configuration = Arc::default();
         context
     }
 
@@ -476,6 +738,12 @@ impl WorkspaceBuildContext {
     /// behavior a host selects (rather than a per-query budget) lives.
     pub(crate) fn config(&self) -> &AnalyzerConfig {
         &self.config
+    }
+
+    pub(crate) fn set_read_only_view(&mut self) {
+        self.store_context.read_only_view = true;
+        self.store_context.allow_hosted_writes = false;
+        self.store_context.allow_pinned_resolution_backfill = false;
     }
 
     /// The store context every delegate of this workspace was built against.
@@ -536,7 +804,10 @@ impl WorkspaceBuildContext {
                 crate::analyzer::store::WorkspaceImportDirection::Reverse
             }
         };
-        let config_debug = self.import_graph_config_debug();
+        // A view whose configuration cannot be verified admits no stored graph.
+        let Ok(config_debug) = self.import_graph_config_debug(languages) else {
+            return Ok(None);
+        };
         let Some(read) = self.store_context.store.read_workspace_import_graph(
             &self.store_context.workspace_id,
             content_identity.as_bytes(),
@@ -577,17 +848,89 @@ impl WorkspaceBuildContext {
         }))
     }
 
-    fn import_graph_config_debug(&self) -> String {
-        format!("{:?}", self.config)
+    /// The analyzer configuration plus the verified selected configuration
+    /// inputs of these languages, listed or not: each input's workspace path
+    /// and the raw identity of the bytes this view selects, sorted. A stored
+    /// graph is admitted only under the same inputs. An input that cannot be
+    /// discovered or read through the selected view (refused, nonregular,
+    /// indeterminate) is an error, never a missing input or an empty digest.
+    fn import_graph_config_debug(
+        &self,
+        languages: &[String],
+    ) -> crate::analyzer::store::Result<String> {
+        let mut memo = self
+            .import_graph_configuration
+            .lock()
+            .expect("import graph configuration memo poisoned");
+        let signature = memo
+            .entry(languages.to_vec())
+            .or_insert_with(|| {
+                self.selected_configuration_signature(languages)
+                    .map_err(|error| error.to_string())
+            })
+            .clone();
+        signature.map_err(StoreError::new)
+    }
+
+    fn selected_configuration_signature(&self, languages: &[String]) -> std::io::Result<String> {
+        use crate::analyzer::store::WorkspaceConfigurationInput;
+        let project = self.project.as_ref();
+        without_project_reads(|| {
+            let files = project.authoritative_files()?;
+            let mut inputs = BTreeSet::new();
+            for language in Language::ANALYZABLE.iter().copied().filter(|language| {
+                languages
+                    .iter()
+                    .any(|label| label == language.config_label())
+            }) {
+                inputs.extend(
+                    files
+                        .iter()
+                        .filter(|file| {
+                            WorkspaceConfigurationInput::is_native_input(language, file.rel_path())
+                        })
+                        .cloned(),
+                );
+                WorkspaceConfigurationInput::include_native_metadata_paths(
+                    project,
+                    &files,
+                    language,
+                    &mut inputs,
+                )?;
+            }
+            let mut hasher = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+                b"bifrost-import-graph-configuration:v1",
+            );
+            // BTreeSet order is the deterministic path order.
+            for file in &inputs {
+                let snapshot = crate::analyzer::store::workspace_inputs::metadata_project(
+                    project,
+                    file.rel_path(),
+                )
+                .read_file_snapshot(file)?;
+                hasher.field("path", crate::path_utils::rel_path_string(file).as_bytes());
+                hasher.field("oid", snapshot.oid().as_bytes());
+            }
+            let digest = hasher.finish();
+            Ok(format!(
+                "{:?}|configuration:{}",
+                self.config,
+                digest
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            ))
+        })
     }
 
     fn import_graph_resolver_identity(
         &self,
         languages: &[String],
     ) -> brokk_bifrost_store_api::error::Result<[u8; 32]> {
-        self.store_context
-            .store
-            .workspace_import_resolver_identity(self.import_graph_config_debug(), languages)
+        self.store_context.store.workspace_import_resolver_identity(
+            self.import_graph_config_debug(languages)?,
+            languages,
+        )
     }
 
     fn plan_import_graph_refresh(
@@ -722,11 +1065,9 @@ impl WorkspaceBuildContext {
         &self,
         changed_files: &BTreeSet<ProjectFile>,
     ) -> BTreeSet<Language> {
-        self.allowed_languages_for_files(
-            changed_files
-                .iter()
-                .filter(|file| file.exists() || self.project.has_overlay(file)),
-        )
+        self.allowed_languages_for_files(changed_files.iter().filter(|file| {
+            crate::path_utils::project_path_present(&*self.project, file.rel_path())
+        }))
     }
 
     /// The workspace listing read an update takes once: the languages it keeps
@@ -738,7 +1079,7 @@ impl WorkspaceBuildContext {
             self.project.all_files_with_ignore_observation()
         })?;
         Ok((
-            self.allowed_languages_for_files(observed.listing.0.iter()),
+            self.allowed_languages_for_files(observed.listing.files().iter()),
             observed,
         ))
     }
@@ -772,11 +1113,18 @@ impl WorkspaceBuildContext {
         progress: Option<BuildProgress>,
     ) -> Result<AnalyzerDelegate, StoreError> {
         debug_assert!(self.allows_language(language));
+        // Each lazy build is its own fan-out. Sharing the retained context's
+        // abort would let a panic or abort while building one newly discovered
+        // language stop an unrelated lazy build, and would let it stop a
+        // pinned view that shares this context, so this delegate takes a
+        // private one.
+        let mut store_context = self.store_context.clone();
+        store_context.build_abort = Arc::new(crate::analyzer::BuildAbort::default());
         build_language_delegate(
             language,
             Arc::clone(&self.project),
             self.config.clone(),
-            self.store_context.clone(),
+            store_context,
             progress,
         )
     }
@@ -848,6 +1196,8 @@ where
 }
 
 pub struct MultiAnalyzer {
+    pub(crate) generation_snapshot:
+        Option<brokk_bifrost_core::budgeted_value_cache::GenerationSnapshot>,
     pub(crate) pending_updates: BTreeSet<ProjectFile>,
     // A failed full capture owes all changes, including paths no watcher reported.
     pub(crate) full_refresh_pending: bool,
@@ -859,21 +1209,20 @@ pub struct MultiAnalyzer {
     derived_layer_budget_bytes: u64,
     query_contexts: Arc<Mutex<Vec<Arc<crate::analyzer::AnalyzerQueryContext>>>>,
     request_memo_owner_id: u64,
+    inventory_listing_complete: std::sync::OnceLock<bool>,
     /// How many of the open query contexts carry a read ledger. Tracks
     /// `query_contexts`, which a clone starts empty, so it is minted fresh per
     /// clone rather than shared.
     attached_read_ledgers: Arc<AtomicUsize>,
+    // The composite pinned facade has its own slot, distinct from the
+    // delegates and the live project; its reads join these query contexts too.
+    pinned_project_reads: Option<super::tree_sitter_analyzer::ProjectReadRegistry>,
     /// One delegate's own file list is already sorted and single-language;
     /// `analyzed_files_for_language`'s override only has to look it up, but
     /// still re-sorted it on every call until this memoized it (bifrost#15).
     /// Shared like `snapshot_caches`: cloned by reference across a clone of
     /// the same snapshot, rebuilt fresh whenever the snapshot itself is.
-    analyzed_files_by_language: Arc<
-        brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache<
-            LanguageCacheKey,
-            Vec<ProjectFile>,
-        >,
-    >,
+    analyzed_files_by_language: Arc<GenerationListingCache>,
     /// Calls to `resolve_definition_batch_with_source` recorded against this
     /// exact analyzer instance. That function receives whatever `&dyn
     /// IAnalyzer` its caller was given -- for a workspace, this `MultiAnalyzer`
@@ -884,7 +1233,19 @@ pub struct MultiAnalyzer {
     /// concurrently running test inflating the count (issue #3010).
     resolve_definition_batch_with_source_call_count: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
+    jvm_reverse_group_builds: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-support"))]
     operand_probe_action: Arc<AtomicU8>,
+    /// Runs once at the start of the next cold listing fill, after the
+    /// request's probe found nothing and before it acquires the flight. A test
+    /// uses it to stand for another request that publishes in between.
+    #[cfg(any(test, feature = "test-support"))]
+    before_listing_fill_hook: Arc<ListingFillHook>,
+    /// Runs once inside the single-flight *leader*, after the listing is
+    /// derived and before the leader publishes or abandons it. A test uses it
+    /// to hold the leader across a follower's join and cancellation.
+    #[cfg(any(test, feature = "test-support"))]
+    before_listing_publish_hook: Arc<ListingFillHook>,
     #[cfg(any(test, feature = "test-support"))]
     empty_operand_probe_shortcut_count: Arc<AtomicUsize>,
 }
@@ -899,6 +1260,7 @@ impl Default for MultiAnalyzer {
 impl Clone for MultiAnalyzer {
     fn clone(&self) -> Self {
         Self {
+            generation_snapshot: self.generation_snapshot.clone(),
             pending_updates: self.pending_updates.clone(),
             full_refresh_pending: self.full_refresh_pending,
             update_error: self.update_error.clone(),
@@ -908,13 +1270,21 @@ impl Clone for MultiAnalyzer {
             derived_layer_budget_bytes: self.derived_layer_budget_bytes,
             query_contexts: Arc::new(Mutex::new(Vec::new())),
             request_memo_owner_id: super::i_analyzer::next_request_memo_owner_id(),
+            inventory_listing_complete: self.inventory_listing_complete.clone(),
             attached_read_ledgers: Arc::new(AtomicUsize::new(0)),
+            pinned_project_reads: self.pinned_project_reads.clone(),
             analyzed_files_by_language: Arc::clone(&self.analyzed_files_by_language),
             resolve_definition_batch_with_source_call_count: Arc::clone(
                 &self.resolve_definition_batch_with_source_call_count,
             ),
             #[cfg(any(test, feature = "test-support"))]
+            jvm_reverse_group_builds: Arc::clone(&self.jvm_reverse_group_builds),
+            #[cfg(any(test, feature = "test-support"))]
             operand_probe_action: Arc::clone(&self.operand_probe_action),
+            #[cfg(any(test, feature = "test-support"))]
+            before_listing_fill_hook: Arc::clone(&self.before_listing_fill_hook),
+            #[cfg(any(test, feature = "test-support"))]
+            before_listing_publish_hook: Arc::clone(&self.before_listing_publish_hook),
             #[cfg(any(test, feature = "test-support"))]
             empty_operand_probe_shortcut_count: Arc::clone(
                 &self.empty_operand_probe_shortcut_count,
@@ -923,7 +1293,477 @@ impl Clone for MultiAnalyzer {
     }
 }
 
+/// The storage languages whose delegates a composite workspace pins together.
+const JVM_LANGUAGES: [(Language, &str); 3] = [
+    (Language::Java, "java"),
+    (Language::Kotlin, "kotlin"),
+    (Language::Scala, "scala"),
+];
+
+/// The combined Java/Kotlin/Scala snapshot map across every present JVM
+/// delegate, including siblings whose own delegate did not publish.
+fn combined_jvm_workspace_snapshots(
+    delegates: &BTreeMap<Language, AnalyzerDelegate>,
+) -> brokk_bifrost_store_api::snapshot::WorkspaceSnapshots {
+    let mut combined = brokk_bifrost_store_api::snapshot::WorkspaceSnapshots::default();
+    for &(language, storage_language) in &JVM_LANGUAGES {
+        if let Some(delegate) = delegates.get(&language)
+            && let Some(selected) = delegate.analyzer().selected_workspace_snapshots_for_reads()
+            && let Some(snapshot) = selected.get(storage_language)
+        {
+            combined.insert(storage_language.to_owned(), snapshot.clone());
+        }
+    }
+    combined
+}
+
+fn install_pinned_jvm_workspace_snapshots(
+    delegates: &mut BTreeMap<Language, AnalyzerDelegate>,
+    combined: brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
+) {
+    // Pair the identities of this generation with the selected snapshots. A
+    // missing delegate identity refuses scope verification instead of attesting
+    // only a subset of the selected realm.
+    let identities = JVM_LANGUAGES
+        .iter()
+        .filter_map(|(language, _)| delegates.get(language))
+        .map(|delegate| delegate.analyzer().workspace_content_identities())
+        .collect::<Option<Vec<_>>>()
+        .map(|all| {
+            Arc::new(
+                crate::analyzer::content_identity::WorkspaceContentIdentities::new(
+                    all.into_iter().flat_map(|ids| ids.entries().to_vec()),
+                ),
+            )
+        });
+    let pinned = Arc::new(combined);
+    for &(language, _) in &JVM_LANGUAGES {
+        if let Some(delegate) = delegates.get_mut(&language) {
+            delegate
+                .set_pinned_jvm_workspace_snapshots(Some(Arc::clone(&pinned)), identities.clone());
+        }
+    }
+}
+
 impl MultiAnalyzer {
+    /// Arm `hook` to run once at the start of the next cold listing fill.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_before_listing_fill_hook_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_listing_fill_hook
+            .lock()
+            .expect("listing fill hook mutex poisoned") = Some(Box::new(hook));
+    }
+
+    /// Arm `hook` to run once inside the next single-flight listing leader,
+    /// after the derivation and before publication. This is where a test can
+    /// hold a leader while a follower joins its flight and then cancel the
+    /// leader's operation.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_before_listing_publish_hook_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_listing_publish_hook
+            .lock()
+            .expect("listing publish hook mutex poisoned") = Some(Box::new(hook));
+    }
+
+    /// The analyzed files of each of `languages`, in order, each sorted.
+    ///
+    /// A language this request already holds (a delegate memo, derived or
+    /// seeded) answers from it. Otherwise a retained listing whose in-memory
+    /// basis still holds is validated against the store with ONE read
+    /// transaction for every such language, then adopted; anything that fails
+    /// either check is dropped and derived cold once. A language whose fence
+    /// fails refills by itself and never costs another language its listing.
+    fn language_listings(&self, languages: &[Language]) -> Vec<Vec<ProjectFile>> {
+        // The request's own deadline, never the uncancellable default: a
+        // listing read waiting on another request's flight must stop when this
+        // request does, and must not inherit a sibling operation's token.
+        let cancellation = self.active_query_cancellation().unwrap_or_default();
+        let mut answers: Vec<Option<Vec<ProjectFile>>> = vec![None; languages.len()];
+        let mut probes: Vec<(
+            usize,
+            brokk_bifrost_core::retention_budget::BudgetedValue<RetainedListing>,
+        )> = Vec::new();
+        // A requested language with no installed delegate has no listing of
+        // its own to name, and its single-language scope key would carry the
+        // unattested identity that verification rejects on every revision.
+        // One scope over the requested and installed sets attests the present
+        // delegates by the whole installed content and changes when an absent
+        // requested delegate appears (#16598 review).
+        if crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached())
+            && !self.delegates.is_empty()
+            && languages
+                .iter()
+                .any(|language| !self.delegates.contains_key(language))
+        {
+            let mut attested = languages.to_vec();
+            attested.extend(self.delegates.keys().copied());
+            attested.sort_unstable();
+            attested.dedup();
+            let key = self.workspace_scope_read_key(&attested);
+            self.record_membership_read(key.clone());
+            #[cfg(debug_assertions)]
+            if let Some(keys) = crate::analyzer::i_analyzer::innermost_read_ledger() {
+                debug_assert!(
+                    keys.contains_read_key(&key),
+                    "a listing over an absent requested language records its attested scope"
+                );
+            }
+        }
+        for (slot, language) in languages.iter().copied().enumerate() {
+            let Some(delegate) = self.delegates.get(&language) else {
+                answers[slot] = Some(Vec::new());
+                continue;
+            };
+            // The membership obligation is independent of a read ledger: a
+            // listing served from a retained entry still depends on the
+            // selected source inventory. Take the language, not a composite
+            // scope key, which visits every delegate (#16598 review).
+            self.record_membership_language_obligation(language);
+            if crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached()) {
+                let key = self.workspace_scope_read_key(&[language]);
+                self.record_membership_read(key.clone());
+                #[cfg(debug_assertions)]
+                if let Some(keys) = crate::analyzer::i_analyzer::innermost_read_ledger() {
+                    debug_assert!(
+                        keys.contains_read_key(&key),
+                        "language listing hits retain their scope"
+                    );
+                }
+            }
+            let Some(index) = Self::listing_index(delegate, language) else {
+                let mut files = delegate.analyzer().analyzed_files();
+                files.sort();
+                answers[slot] = Some(files);
+                continue;
+            };
+            let key = LanguageCacheKey(language);
+            let retained = self
+                .analyzed_files_by_language
+                .get_ready(&key, &cancellation);
+            if let Some(held) = index.request_listing() {
+                // The request already holds this listing. It needs no fence
+                // when it is the very one the retained entry was seeded from,
+                // or when nothing could retain it. Otherwise a delegate read
+                // derived it first this request: replace the retained entry
+                // with it (a memo hit) rather than leave the language cold
+                // for every later request.
+                let seeded = retained.as_ref().is_some_and(|entry| {
+                    matches!(
+                        (&entry.retention, &held.retention),
+                        (Some(left), Some(right)) if Arc::ptr_eq(left, right)
+                    )
+                });
+                if seeded || held.retention.is_none() {
+                    // Every fill sorts, so the order never depends on which
+                    // caller derived the memo.
+                    debug_assert!(held.files.is_sorted(), "request listings are sorted");
+                    answers[slot] = Some(held.files);
+                } else {
+                    self.analyzed_files_by_language.invalidate(&key);
+                }
+                continue;
+            }
+            match retained {
+                Some(entry)
+                    if entry
+                        .retention
+                        .as_ref()
+                        .is_some_and(|retention| index.listing_basis_current(retention)) =>
+                {
+                    probes.push((slot, entry));
+                }
+                Some(_) => self.analyzed_files_by_language.invalidate(&key),
+                None => {}
+            }
+        }
+        let accepted =
+            self.fence_listings(&probes.iter().map(|(_, entry)| &**entry).collect::<Vec<_>>());
+        for ((slot, entry), accepted) in probes.into_iter().zip(accepted) {
+            let language = languages[slot];
+            if accepted {
+                let index = Self::listing_index(&self.delegates[&language], language)
+                    .expect("a probed language has a listing index");
+                answers[slot] = Some(Self::adopt_listing(index, &entry));
+            } else {
+                self.analyzed_files_by_language
+                    .invalidate(&LanguageCacheKey(language));
+            }
+        }
+        languages
+            .iter()
+            .copied()
+            .zip(answers)
+            .map(|(language, answer)| {
+                answer.unwrap_or_else(|| self.fill_language_listing(language))
+            })
+            .collect()
+    }
+
+    /// The union of `languages`' listings, sorted and deduplicated exactly as
+    /// [`Self::analyzed_files`] does for the whole workspace.
+    fn combined_language_listings(&self, languages: &[Language]) -> Vec<ProjectFile> {
+        let mut files: Vec<ProjectFile> = self
+            .language_listings(languages)
+            .into_iter()
+            .flatten()
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    fn listing_index(
+        delegate: &AnalyzerDelegate,
+        language: Language,
+    ) -> Option<&dyn crate::analyzer::read_verification::WorkspaceFactIndex> {
+        delegate
+            .analyzer()
+            .workspace_fact_indexes()
+            .into_iter()
+            .find(|index| index.fact_index_language() == language)
+    }
+
+    /// Validate every probed retained listing against the store in one read
+    /// transaction per store, returning whether each still holds: no expected
+    /// generation moved, every listed key is still published and no omitted
+    /// candidate has become published.
+    fn fence_listings(&self, probes: &[&RetainedListing]) -> Vec<bool> {
+        let retention_of = |probe: usize| {
+            probes[probe]
+                .retention
+                .as_ref()
+                .expect("a probed listing carries its retention")
+        };
+        let mut accepted = vec![false; probes.len()];
+        let mut groups: Vec<(Arc<crate::analyzer::store::AnalyzerStore>, Vec<usize>)> = Vec::new();
+        for probe in 0..probes.len() {
+            // A store that has been dropped leaves its probes rejected.
+            let Some(store) = retention_of(probe).store.upgrade() else {
+                continue;
+            };
+            match groups
+                .iter_mut()
+                .find(|(known, _)| Arc::ptr_eq(known, &store))
+            {
+                Some((_, members)) => members.push(probe),
+                None => groups.push((store, vec![probe])),
+            }
+        }
+        for (store, members) in groups {
+            let inputs = members
+                .iter()
+                .map(|&probe| {
+                    let retention = retention_of(probe);
+                    brokk_bifrost_store_api::traits::ListingFenceInput {
+                        generations: &retention.generations,
+                        keys: &retention.keys,
+                    }
+                })
+                .collect::<Vec<_>>();
+            // A failed fence leaves every member rejected. Each then refills
+            // cold, and that read reports its own store failure on the
+            // language that suffered it.
+            let Ok(answer) = store.listing_fence(&inputs) else {
+                continue;
+            };
+            for (&probe, moved) in members.iter().zip(&answer.generation_moved) {
+                let retention = retention_of(probe);
+                let (listed, omitted) = retention.keys.split_at(retention.listed);
+                accepted[probe] = !moved
+                    && listed.iter().all(|key| answer.present.contains(key))
+                    && omitted.iter().all(|key| !answer.present.contains(key));
+            }
+        }
+        accepted
+    }
+
+    /// Replay the derivation's reads into this request and seed its delegate
+    /// memo, so the request's other listing reads are memo hits.
+    fn adopt_listing(
+        index: &dyn crate::analyzer::read_verification::WorkspaceFactIndex,
+        entry: &RetainedListing,
+    ) -> Vec<ProjectFile> {
+        entry.receipt.replay();
+        if let Some(retention) = &entry.retention {
+            index.seed_analyzed_listing(&entry.files, retention, &entry.receipt);
+        }
+        entry.files.clone()
+    }
+
+    /// Derive `language`'s listing cold, once across concurrent requests, and
+    /// retain it when a later request can validate it.
+    ///
+    /// A listing this request did not derive itself (a value another request
+    /// published between this request's probe and its acquisition, or a flight
+    /// it joined) is another request's answer: it is adopted only if it carries
+    /// a basis, the basis is current here and the store fence passes. Anything
+    /// else, including every request-owned result, is derived again for this
+    /// request alone, without replacing another request's entry.
+    fn fill_language_listing(&self, language: Language) -> Vec<ProjectFile> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            // Taken before it runs: the hook may start another request, which
+            // reaches this point again.
+            let hook = self
+                .before_listing_fill_hook
+                .lock()
+                .expect("listing fill hook mutex poisoned")
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let delegate = &self.delegates[&language];
+        let index = Self::listing_index(delegate, language)
+            .expect("a language without a listing index is answered uncached");
+        let cancellation = self.active_query_cancellation().unwrap_or_default();
+        let (acquisition, _) = self
+            .analyzed_files_by_language
+            .acquire(&LanguageCacheKey(language), &cancellation);
+        match acquisition {
+            brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition::Cached {
+                value,
+            } => {
+                let current = value
+                    .retention
+                    .as_ref()
+                    .is_some_and(|retention| index.listing_basis_current(retention))
+                    && self.fence_listings(&[&*value])[0];
+                if current {
+                    return Self::adopt_listing(index, &value);
+                }
+                if matches!(
+                    value,
+                    brokk_bifrost_core::retention_budget::BudgetedValue::Retained(_)
+                ) {
+                    self.analyzed_files_by_language
+                        .invalidate(&LanguageCacheKey(language));
+                }
+                let (answer, receipt) = self.derive_listing(delegate, index);
+                receipt.replay();
+                match answer {
+                    Ok((files, _)) | Err((files, _)) => files,
+                }
+            }
+            brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition::Leader {
+                permit,
+            } => {
+                // A cancelled leader must release the single-flight slot
+                // without publishing. Dropping the permit marks the flight
+                // abandoned, so an uncancelled follower retries at once and
+                // its complete listing is the one that is cached. This is the
+                // first of two checks: the second closes the window between
+                // the derivation finishing and the publication.
+                if cancellation.is_cancelled() {
+                    drop(permit);
+                    self.record_query_incomplete(QueryReadIncomplete::Cancelled);
+                    return Vec::new();
+                }
+                let (answer, receipt) = self.derive_listing(delegate, index);
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    // A test can hold the leader here to observe a follower
+                    // joining the flight before this operation is cancelled.
+                    let hook = self
+                        .before_listing_publish_hook
+                        .lock()
+                        .expect("listing publish hook mutex poisoned")
+                        .take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                if cancellation.is_cancelled() {
+                    drop(permit);
+                    self.record_query_incomplete(QueryReadIncomplete::Cancelled);
+                    return Vec::new();
+                }
+                let receipt = Arc::new(receipt);
+                match answer {
+                    Ok((files, Some(retention))) => {
+                        let value = permit.publish_complete(RetainedListing {
+                            files,
+                            receipt,
+                            retention: Some(retention),
+                        });
+                        value.receipt.replay();
+                        value.files.clone()
+                    }
+                    Ok((files, None)) => {
+                        let value = permit.publish_request_owned(RetainedListing {
+                            files,
+                            receipt,
+                            retention: None,
+                        });
+                        value.receipt.replay();
+                        value.files.clone()
+                    }
+                    Err((files, _)) => {
+                        // Never retained: an incomplete fill is answered once.
+                        receipt.replay();
+                        if receipt.store_failed() {
+                            // Concurrent waiters must not take this listing:
+                            // dropping the permit sends each to read for
+                            // itself and record its own store failure.
+                            drop(permit);
+                            files
+                        } else {
+                            permit
+                                .publish_request_owned(RetainedListing {
+                                    files,
+                                    receipt,
+                                    retention: None,
+                                })
+                                .files
+                                .clone()
+                        }
+                    }
+                }
+            }
+            brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition::Cancelled => {
+                self.record_query_incomplete(QueryReadIncomplete::Cancelled);
+                Vec::new()
+            }
+            brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition::Rejected => {
+                // A follower whose leader could not answer reads for itself on
+                // its next attempt; this attempt has no listing to report, and
+                // reporting the leader's refusal as a complete empty listing
+                // would be a false absence.
+                self.record_query_incomplete(QueryReadIncomplete::Cancelled);
+                Vec::new()
+            }
+        }
+    }
+
+    /// One cold derivation of `index`'s listing under a capture, sorted.
+    /// `Ok` is a complete answer; `Err` is this request's best-effort one.
+    fn derive_listing(
+        &self,
+        delegate: &AnalyzerDelegate,
+        index: &dyn crate::analyzer::read_verification::WorkspaceFactIndex,
+    ) -> (
+        Result<DerivedListing, DerivedListing>,
+        crate::analyzer::common::QueryCacheBuildReceipt,
+    ) {
+        crate::analyzer::common::capture_query_cache_build(self, || {
+            crate::analyzer::common::complete_query_cache_fill(self, || {
+                let listing = index.analyzed_listing().unwrap_or_else(|| {
+                    crate::analyzer::read_verification::AnalyzedListing {
+                        files: delegate.analyzer().analyzed_files(),
+                        retention: None,
+                    }
+                });
+                let mut files = listing.files;
+                files.sort();
+                (files, listing.retention)
+            })
+        })
+    }
+
     /// Run one warm on every delegate in parallel, as maintenance with no
     /// query owner even on a request thread.
     fn warm_each_delegate(&self, warm: impl Fn(&dyn IAnalyzer) + Sync) {
@@ -1036,7 +1876,7 @@ impl MultiAnalyzer {
         membership: Arc<crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership>,
     ) -> Self {
         if let Some(error) = membership.selection_error() {
-            let mut failed = self.failed_update(error.into(), &BTreeSet::new());
+            let mut failed = self.failed_update(std::io::Error::from(error), &BTreeSet::new());
             failed.full_refresh_pending = true;
             return failed;
         }
@@ -1052,20 +1892,24 @@ impl MultiAnalyzer {
             if let Some(context) = &build_context {
                 let active_languages = membership
                     .listing()
-                    .map(|listing| context.allowed_languages_for_files(listing.0.iter()))
+                    .map(|listing| context.allowed_languages_for_files(listing.files().iter()))
                     .unwrap_or_default();
                 delegates.retain(|language, _| active_languages.contains(language));
                 for language in active_languages {
                     if let std::collections::btree_map::Entry::Vacant(entry) =
                         delegates.entry(language)
                     {
-                        let delegate = context
+                        let delegate = match context
                             .build_delegate_with_progress(language, progress.clone())
-                            .unwrap_or_else(|error| {
-                                panic!(
-                            "failed to initialize {language:?} analyzer during full update: {error}"
-                        )
-                            });
+                        {
+                            Ok(delegate) => delegate,
+                            Err(error) => {
+                                let mut failed = self.clone();
+                                failed.set_update_failure(error);
+                                failed.full_refresh_pending = true;
+                                return failed;
+                            }
+                        };
                         entry.insert(delegate);
                     }
                 }
@@ -1182,6 +2026,7 @@ impl MultiAnalyzer {
             None => unreachable!("workspace analyzer requires a build context"),
         };
         Self {
+            generation_snapshot: super::i_analyzer::current_generation_snapshot(),
             pending_updates: BTreeSet::new(),
             full_refresh_pending: build_context
                 .as_ref()
@@ -1193,15 +2038,23 @@ impl MultiAnalyzer {
             derived_layer_budget_bytes,
             query_contexts: Arc::new(Mutex::new(Vec::new())),
             request_memo_owner_id: super::i_analyzer::next_request_memo_owner_id(),
+            inventory_listing_complete: std::sync::OnceLock::new(),
             attached_read_ledgers: Arc::new(AtomicUsize::new(0)),
-            analyzed_files_by_language: Arc::new(
-                brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
+            pinned_project_reads: None,
+            analyzed_files_by_language: Arc::new(GenerationListingCache {
+                entries: brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
                     budget.region("analysis.analyzed_files_by_language", None),
                 ),
-            ),
+            }),
             resolve_definition_batch_with_source_call_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
+            jvm_reverse_group_builds: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
             operand_probe_action: Arc::new(AtomicU8::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            before_listing_fill_hook: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
+            before_listing_publish_hook: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             empty_operand_probe_shortcut_count: Arc::new(AtomicUsize::new(0)),
         }
@@ -1211,36 +2064,45 @@ impl MultiAnalyzer {
     /// present JVM delegate and install it on each JVM delegate so query-time
     /// readers stay pinned to this composite generation even when a later
     /// candidate advances store heads (#15006).
-    fn pin_jvm_workspace_snapshots(delegates: &mut BTreeMap<Language, AnalyzerDelegate>) {
-        const JVM_LANGUAGES: [(Language, &str); 3] = [
-            (Language::Java, "java"),
-            (Language::Kotlin, "kotlin"),
-            (Language::Scala, "scala"),
-        ];
+    pub(crate) fn pin_jvm_workspace_snapshots(
+        delegates: &mut BTreeMap<Language, AnalyzerDelegate>,
+    ) {
         if !JVM_LANGUAGES
             .iter()
             .any(|(language, _)| delegates.contains_key(language))
         {
             return;
         }
-        let mut combined = brokk_bifrost_store_api::snapshot::WorkspaceSnapshots::default();
-        for &(language, storage_language) in &JVM_LANGUAGES {
-            if let Some(delegate) = delegates.get(&language)
-                && let Some(selected) = delegate.analyzer().selected_workspace_snapshots_for_reads()
-                && let Some(snapshot) = selected.get(storage_language)
-            {
-                combined.insert(storage_language.to_owned(), snapshot.clone());
-            }
-        }
+        let combined = combined_jvm_workspace_snapshots(delegates);
         if combined.is_empty() {
+            for &(language, _) in &JVM_LANGUAGES {
+                if let Some(delegate) = delegates.get_mut(&language) {
+                    delegate.set_pinned_jvm_workspace_snapshots(None, None);
+                }
+            }
             return;
         }
-        let pinned = Arc::new(combined);
-        for &(language, _) in &JVM_LANGUAGES {
-            if let Some(delegate) = delegates.get_mut(&language) {
-                delegate.set_pinned_jvm_workspace_snapshots(Arc::clone(&pinned));
-            }
+        install_pinned_jvm_workspace_snapshots(delegates, combined);
+    }
+
+    /// Install the JVM pin on a *pinned view*, including an empty map.
+    ///
+    /// A view with JVM delegates but no selected siblings is the authority for
+    /// its generation: an empty pin says "this view selects no JVM revision",
+    /// which is a different answer from whatever live heads say later. The
+    /// ordinary composite keeps the non-empty-only rule above because a
+    /// standalone JVM analyzer legitimately selects heads for its operation.
+    pub(crate) fn pin_jvm_workspace_snapshots_for_view(
+        delegates: &mut BTreeMap<Language, AnalyzerDelegate>,
+    ) {
+        if !JVM_LANGUAGES
+            .iter()
+            .any(|(language, _)| delegates.contains_key(language))
+        {
+            return;
         }
+        let combined = combined_jvm_workspace_snapshots(delegates);
+        install_pinned_jvm_workspace_snapshots(delegates, combined);
     }
 
     /// Adopt the previous generation's content-keyed workspace caches (#2449).
@@ -1248,8 +2110,21 @@ impl MultiAnalyzer {
         self.snapshot_caches = Arc::new(caches);
         self
     }
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn remove_delegate_for_test(&mut self, language: Language) {
+        assert!(self.delegates.remove(&language).is_some());
+        self.reset_listing_cache();
+    }
+
     pub fn delegates(&self) -> &BTreeMap<Language, AnalyzerDelegate> {
         &self.delegates
+    }
+
+    /// The delegates, for installing a pinned view's own generation-wide state
+    /// (the composite JVM snapshot map) after cloning.
+    pub(crate) fn delegates_mut(&mut self) -> &mut BTreeMap<Language, AnalyzerDelegate> {
+        &mut self.delegates
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1262,13 +2137,24 @@ impl MultiAnalyzer {
         self.pending_updates.clear();
     }
 
+    pub(crate) fn set_update_failure(&mut self, error: crate::analyzer::store::StoreError) {
+        self.update_error = Some(error);
+    }
+
+    pub(crate) fn source_publication_error(&self) -> Option<&crate::analyzer::store::StoreError> {
+        self.delegates
+            .values()
+            .find_map(AnalyzerDelegate::source_publication_error)
+            .or(self.update_error.as_ref())
+    }
+
     pub(crate) fn has_update_failure(&self) -> bool {
         self.update_error.is_some()
     }
 
     pub(crate) fn failed_update(
         &self,
-        error: std::io::Error,
+        error: impl Into<crate::analyzer::store::StoreError>,
         paths: &BTreeSet<ProjectFile>,
     ) -> Self {
         let mut failed = self.clone();
@@ -1297,6 +2183,7 @@ impl MultiAnalyzer {
             None => unreachable!("workspace analyzer requires a build context"),
         };
         Self {
+            generation_snapshot: self.generation_snapshot.clone(),
             pending_updates: self.pending_updates.clone(),
             full_refresh_pending: self.full_refresh_pending,
             update_error: self.update_error.clone(),
@@ -1326,15 +2213,23 @@ impl MultiAnalyzer {
             derived_layer_budget_bytes: self.derived_layer_budget_bytes,
             query_contexts: Arc::new(Mutex::new(Vec::new())),
             request_memo_owner_id: super::i_analyzer::next_request_memo_owner_id(),
+            inventory_listing_complete: std::sync::OnceLock::new(),
             attached_read_ledgers: Arc::new(AtomicUsize::new(0)),
-            analyzed_files_by_language: Arc::new(
-                brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
+            pinned_project_reads: None,
+            analyzed_files_by_language: Arc::new(GenerationListingCache {
+                entries: brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
                     budget.region("analysis.analyzed_files_by_language", None),
                 ),
-            ),
+            }),
             resolve_definition_batch_with_source_call_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
+            jvm_reverse_group_builds: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
             operand_probe_action: Arc::new(AtomicU8::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            before_listing_fill_hook: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
+            before_listing_publish_hook: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             empty_operand_probe_shortcut_count: Arc::new(AtomicUsize::new(0)),
         }
@@ -1365,7 +2260,186 @@ impl MultiAnalyzer {
             .build_context
             .as_ref()
             .map(|context| Arc::new(context.clone_with_project(project)));
+        clone.pinned_project_reads = None;
         clone
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn reset_listing_cache(&mut self) {
+        self.analyzed_files_by_language = Arc::new(GenerationListingCache {
+            entries: brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
+                self.snapshot_caches
+                    .retention_budget()
+                    .region("analysis.analyzed_files_by_language", None),
+            ),
+        });
+    }
+
+    /// Clone this workspace into a pinned view of its current generation.
+    ///
+    /// Only content-addressed products stay shared. Everything keyed by
+    /// workspace or by request starts fresh, because the live analyzer may
+    /// advance while this view answers:
+    ///
+    /// - each delegate detaches its selected-snapshot cell and build abort;
+    /// - listing caches are shared only by views of this membership generation;
+    /// - `inventory_listing_complete` remembers one enumeration's completeness;
+    /// - `query_contexts` and `attached_read_ledgers` belong to the requests
+    ///   that opened them, and a view is a different request;
+    /// - `request_memo_owner_id` separates request-owned memo entries.
+    pub(crate) fn clone_pinned_view(&self, allow_resolution_backfill: bool) -> Self {
+        let mut view = self.clone();
+        if let Some(context) = &mut view.build_context {
+            let store_context = &mut Arc::make_mut(context).store_context;
+            store_context.read_only_view = true;
+            store_context.allow_hosted_writes = false;
+            store_context.allow_pinned_resolution_backfill = allow_resolution_backfill;
+        }
+        view.delegates = self
+            .delegates
+            .iter()
+            .map(|(language, delegate)| {
+                (
+                    *language,
+                    delegate.clone_pinned_view(allow_resolution_backfill),
+                )
+            })
+            .collect();
+        view.query_contexts = Arc::new(Mutex::new(Vec::new()));
+        view.attached_read_ledgers = Arc::new(AtomicUsize::new(0));
+        view.request_memo_owner_id = super::i_analyzer::next_request_memo_owner_id();
+        view.inventory_listing_complete = std::sync::OnceLock::new();
+        // A pinned view must answer its own JVM siblings, not whichever
+        // heads the live composite would consult now.
+        Self::pin_jvm_workspace_snapshots_for_view(&mut view.delegates);
+        view
+    }
+
+    /// Capture each delegate's pinned source bytes for a view over a live
+    /// project, after the delegates have been cloned into the view.
+    pub(crate) fn pin_source_bytes_for_view(
+        &mut self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled(
+                "pinning a tree view's source bytes was cancelled",
+            ));
+        }
+        let listing = self.generation_membership().listing().cloned();
+        // Immutable tree projects already serve their own paths and never
+        // install a pinned facade, so do not duplicate their listing.
+        let paths = if self.project().host_external_context().is_some() {
+            crate::analyzer::PinnedPathIndex::new(
+                self.project().root(),
+                &Err(crate::analyzer::tree_sitter_analyzer::GenerationListingUnavailable),
+                budget,
+            )
+        } else {
+            crate::analyzer::PinnedPathIndex::new(self.project().root(), &listing, budget)
+        };
+        let refused = self
+            .delegates
+            .values()
+            .flat_map(|delegate| delegate.analyzer().known_refused_sources())
+            .map(|(_, entry)| entry.path().to_path_buf())
+            .collect();
+        paths.register_source_claims(self.delegates.keys().copied().collect(), refused);
+        for delegate in self.delegates.values_mut() {
+            if cancellation.is_cancelled() {
+                return Err(StoreError::cancelled("pinning workspace view"));
+            }
+            delegate.pin_source_bytes_for_view(budget, &paths, cancellation)?;
+        }
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("pinning workspace view"));
+        }
+        // A mixed-language workspace indexes each file in exactly one
+        // delegate. The build context is what `analyzer.project()` consults for
+        // listing, configuration and metadata reads, so its facade must carry
+        // every delegate's identity source: installing only the first
+        // delegate's facade made the other delegates' files unreadable even
+        // though the pinned listing still held them.
+        let sources = self
+            .delegates
+            .values()
+            .filter_map(AnalyzerDelegate::pinned_delegate_sources)
+            .collect::<Vec<_>>();
+        if sources.is_empty() {
+            return Ok(());
+        }
+        // This is the workspace generation's one listing. Its path index is
+        // what makes path observations answer the pinned generation rather
+        // than the successor working tree.
+        let Some(context) = &self.build_context else {
+            return Ok(());
+        };
+        let selections = self.delegate_selected_snapshots();
+        let project =
+            super::project_read_facade::with_pinned_sources_and_configuration_with_contract(
+                Arc::clone(context.project()),
+                listing,
+                sources,
+                Arc::clone(context.store()),
+                &paths,
+                selections
+                    .iter()
+                    .flat_map(|selection| selection.values().cloned()),
+                self.generation_membership()
+                    .configuration_omissions_complete(),
+            );
+        self.pinned_project_reads = Some(
+            super::tree_sitter_analyzer::ProjectReadRegistry::new_with_variant(
+                &project,
+                self.project_variant_reader(),
+            ),
+        );
+        self.build_context = Some(Arc::new(context.clone_with_project(project)));
+        Ok(())
+    }
+
+    // Readers retain selected snapshots and weak owners, never an analyzer/project cycle.
+    fn project_variant_reader(&self) -> super::tree_sitter_analyzer::ProjectVariantReader {
+        let readers = self
+            .delegates
+            .iter()
+            .filter_map(|(language, delegate)| {
+                language
+                    .uses_configured_parse_variants()
+                    .then(|| {
+                        delegate
+                            .analyzer()
+                            .project_parse_variant_reader()
+                            .map(|reader| (*language, reader))
+                    })
+                    .flatten()
+            })
+            .collect::<BTreeMap<_, _>>();
+        Arc::new(move |file| {
+            if !file.language().uses_configured_parse_variants() {
+                return Ok(Some(brokk_bifrost_core::gitblob::ParseVariant::Empty));
+            }
+            let Some(reader) = readers.get(&file.language()) else {
+                return Ok(None);
+            };
+            reader(file)
+        })
+    }
+
+    /// The first delegate's retained pin, when the view captured one.
+    pub(crate) fn pinned_source_bytes(
+        &self,
+    ) -> Option<&crate::analyzer::tree_sitter_analyzer::PinnedSourceBytes> {
+        self.delegates
+            .values()
+            .find_map(AnalyzerDelegate::pinned_source_bytes)
+    }
+
+    pub(crate) fn pins_source_against_live_disk(&self) -> bool {
+        self.delegates
+            .values()
+            .any(AnalyzerDelegate::pins_source_against_live_disk)
     }
 
     /// The delegate language a file's queries route to.
@@ -1378,9 +2452,11 @@ impl MultiAnalyzer {
     ///
     /// An unclaimed-extension file that inference did NOT adopt routes to that
     /// same delegate and finds nothing there, which is the same empty answer it
-    /// got when it routed nowhere. Asking each delegate whether it analyzed the
-    /// file would be exact, but that is a store round-trip on a path every
-    /// query takes.
+    /// got when it routed nowhere. Synthetic `__bifrost__/` locators that no
+    /// language claims by path are excluded so they route to no delegate
+    /// (#16831); real-file dispatch is unchanged. Asking each delegate whether
+    /// it analyzed the file would be exact, but that is a store round-trip on a
+    /// path every query takes.
     ///
     /// CLAIMS SEAM: see [`crate::analyzer::languages::claim_inferring_languages`].
     /// With two inferring languages this must become a real lookup.
@@ -1388,6 +2464,9 @@ impl MultiAnalyzer {
         let language = language_for_file(file);
         if language != Language::None {
             return language;
+        }
+        if brokk_bifrost_core::analyzer::is_synthetic_locator_path(file.rel_path()) {
+            return Language::None;
         }
         crate::analyzer::languages::claim_inferring_languages()
             .iter()
@@ -1521,31 +2600,387 @@ impl MultiAnalyzer {
     }
 }
 
-/// Record the importers answer for each file the caller asked about.
-///
-/// The answer is a whole-workspace relation: a new importer in a file the
-/// reader never mentions changes it while no per-file key the reader recorded
-/// moves. The digest is over workspace-relative paths only, so it is equal
-/// across two checkouts of the same content.
-///
-/// The batch form records one key per target carrying the digest of the merged
-/// answer rather than of that target's own share, because the merged set is
-/// what the batch actually answered; over-recording is the sound direction.
+/// Preserve a delegate's local file edges and add only peer-language units.
+/// When no file route exists, project every resolved unit to its source.
+fn workspace_import_files(
+    file: &ProjectFile,
+    units: &HashSet<CodeUnit>,
+    delegate_files: Option<HashSet<ProjectFile>>,
+) -> HashSet<ProjectFile> {
+    let mut files = match delegate_files {
+        Some(mut files) => {
+            files.extend(
+                units
+                    .iter()
+                    .map(CodeUnit::source)
+                    .filter(|source| source.declaration_language() != file.declaration_language())
+                    .cloned(),
+            );
+            files
+        }
+        None => units.iter().map(|unit| unit.source().clone()).collect(),
+    };
+    files.remove(file);
+    files
+}
+
 fn record_importer_lookup(
     analyzer: &dyn IAnalyzer,
-    targets: &[ProjectFile],
+    target: &ProjectFile,
     referencing: &HashSet<ProjectFile>,
 ) {
-    if !crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
-        return;
-    }
-    let digest = crate::analyzer::read_ledger::file_set_digest(referencing);
-    for target in targets {
+    if crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
         analyzer.record_read(crate::analyzer::read_ledger::ReadKey::lookup(
             crate::analyzer::read_ledger::LookupKind::Importers,
             crate::analyzer::read_ledger::LookupQuestion::file(target),
-            digest,
+            crate::analyzer::read_ledger::importer_answer_digest(referencing),
         ));
+    }
+}
+
+impl MultiAnalyzer {
+    /// Groupings built by this analyzer and its snapshot clones.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn jvm_reverse_group_builds(&self) -> usize {
+        self.jvm_reverse_group_builds.load(Ordering::Relaxed)
+    }
+
+    /// Language-local indexes cover imports and same-package references, not
+    /// fully qualified uses without an import (see Java and Kotlin import
+    /// indexes). Same-package peers below are possible, not confirmed, users.
+    /// Kotlin's internal JvmPackageName annotation is outside this model; see
+    /// JetBrains/kotlin libraries/stdlib/jvm/runtime/kotlin/jvm/annotations/
+    /// JvmPlatformAnnotations.kt (internal actual annotation class).
+    /// Unknown Kotlin facade wildcards are possible importers and remain open.
+    fn jvm_reverse_import_batch(
+        &self,
+        targets: &HashSet<ProjectFile>,
+        cancellation: &CancellationToken,
+    ) -> (HashMap<ProjectFile, HashSet<ProjectFile>>, bool) {
+        let mut answers: HashMap<_, HashSet<_>> = targets
+            .iter()
+            .cloned()
+            .map(|target| (target, HashSet::default()))
+            .collect();
+        let mut complete = true;
+        for provider in self
+            .delegates
+            .values()
+            .filter_map(AnalyzerDelegate::import_analysis_provider)
+        {
+            if cancellation.is_cancelled() {
+                return (answers, false);
+            }
+            let (shares, done) = provider.referencing_files_of_targets(targets, cancellation);
+            complete &= done;
+            for (target, files) in shares {
+                answers
+                    .get_mut(&target)
+                    .expect("unrequested importer target")
+                    .extend(files);
+            }
+        }
+        let is_jvm = |l| matches!(l, Language::Java | Language::Kotlin | Language::Scala);
+        if !targets
+            .iter()
+            .any(|file| is_jvm(file.declaration_language()))
+        {
+            return (answers, complete && !cancellation.is_cancelled());
+        }
+        let inventory = SourceInventoryPreflight::acquire(self);
+        complete &= inventory.completion.is_complete();
+        let files: Vec<_> = inventory
+            .rows
+            .into_iter()
+            .filter(|file| is_jvm(file.declaration_language()))
+            .collect();
+        let languages: HashSet<_> = files
+            .iter()
+            .map(ProjectFile::declaration_language)
+            .collect();
+        if languages.len() <= 1 {
+            return (answers, complete && !cancellation.is_cancelled());
+        }
+        let mut packages = HashMap::default();
+        for language in &languages {
+            if cancellation.is_cancelled() {
+                return (answers, false);
+            }
+            let group: Vec<_> = files
+                .iter()
+                .filter(|file| file.declaration_language() == *language)
+                .cloned()
+                .collect();
+            let Some(provider) = self
+                .delegates
+                .get(language)
+                .and_then(AnalyzerDelegate::import_analysis_provider)
+            else {
+                complete = false;
+                continue;
+            };
+            match provider.import_packages_for_files(&group) {
+                Some(rows) => {
+                    complete &= rows.len() == group.len();
+                    packages.extend(rows);
+                }
+                None => complete = false,
+            }
+        }
+        let mut facts = HashMap::default();
+        for language in &languages {
+            if cancellation.is_cancelled() {
+                return (answers, false);
+            }
+            let Some(provider) = self
+                .delegates
+                .get(language)
+                .and_then(AnalyzerDelegate::import_analysis_provider)
+            else {
+                continue;
+            };
+            let group: Vec<_> = files
+                .iter()
+                .filter(|file| file.declaration_language() == *language)
+                .cloned()
+                .collect();
+            // Package candidates are needed only for targets owned by another delegate.
+            // Still run the gap inventory for this language even when there are no
+            // such targets, because PR-A reports pathless imports globally.
+            let target_packages: HashSet<_> = targets
+                .iter()
+                .filter(|target| {
+                    is_jvm(target.declaration_language())
+                        && target.declaration_language() != *language
+                })
+                .filter_map(|target| packages.get(target))
+                .collect();
+            let default_target = target_packages.iter().any(|package| package.is_empty());
+            let mut segments: Vec<Vec<String>> = target_packages
+                .iter()
+                .filter(|package| !package.is_empty())
+                .map(|package| {
+                    brokk_bifrost_core::analyzer::fq_name::joined_segments(package, ".")
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .collect();
+            segments.sort_unstable();
+            segments.dedup();
+            let Some((files, done)) =
+                provider.jvm_import_segment_candidates(&segments, &group, cancellation)
+            else {
+                complete = false;
+                continue;
+            };
+            complete &= done;
+            let mut candidates: HashSet<_> = if target_packages.is_empty() {
+                HashSet::default()
+            } else {
+                files
+            };
+            candidates.extend(
+                group
+                    .iter()
+                    .filter(|file| {
+                        default_target
+                            || packages
+                                .get(*file)
+                                .is_some_and(|package| target_packages.contains(package))
+                    })
+                    .cloned(),
+            );
+            let candidates: Vec<_> = candidates
+                .into_iter()
+                .filter(|file| packages.contains_key(file))
+                .collect();
+            match provider.package_import_facts_for_files(&candidates) {
+                Some(mut rows) => {
+                    complete &= rows.len() == candidates.len();
+                    for (_, imports) in rows.values_mut() {
+                        if cancellation.is_cancelled() {
+                            return (answers, false);
+                        }
+                        // A dotted identifier cannot name a JVM package or class.
+                        imports.retain(|import| {
+                            !cancellation.is_cancelled()
+                                && import.path.as_ref().is_none_or(|path| {
+                                    path.segments.iter().all(|segment| !segment.contains('.'))
+                                })
+                        });
+                        if cancellation.is_cancelled() {
+                            return (answers, false);
+                        }
+                    }
+                    facts.extend(rows);
+                }
+                None => complete = false,
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        self.jvm_reverse_group_builds
+            .fetch_add(1, Ordering::Relaxed);
+        let mut by_package: HashMap<String, HashSet<ProjectFile>> = HashMap::default();
+        for (file, (package, imports)) in &facts {
+            if cancellation.is_cancelled() {
+                return (answers, false);
+            }
+            by_package
+                .entry(package.clone())
+                .or_default()
+                .insert(file.clone());
+            for import in imports {
+                if cancellation.is_cancelled() {
+                    return (answers, false);
+                }
+                by_package
+                    .entry(String::new())
+                    .or_default()
+                    .insert(file.clone());
+                let Some(path) = &import.path else {
+                    complete = false;
+                    continue;
+                };
+                let mut prefix = String::new();
+                for segment in &path.segments {
+                    if cancellation.is_cancelled() {
+                        return (answers, false);
+                    }
+                    if !prefix.is_empty() {
+                        prefix.push('.');
+                    }
+                    prefix.push_str(segment);
+                    by_package
+                        .entry(prefix.clone())
+                        .or_default()
+                        .insert(file.clone());
+                }
+            }
+        }
+        let mut resolved = HashMap::default();
+        for target in targets {
+            let language = target.declaration_language();
+            if !is_jvm(language) {
+                continue;
+            }
+            let Some(package) = packages.get(target) else {
+                complete = false;
+                continue;
+            };
+            if languages.iter().any(|other| {
+                *other != language
+                    && (language == Language::Scala
+                        || *other == Language::Scala
+                        || brokk_bifrost_jvm::intrinsics::language_has_implicit_package(
+                            *other, package,
+                        ))
+            }) {
+                complete = false;
+            }
+            let declarations = (language == Language::Java)
+                .then(|| self.selected_file_real_declarations(target).ok())
+                .flatten();
+            let declared_names = declarations.as_ref().map(|units| {
+                units
+                    .iter()
+                    .map(|(unit, _)| unit.terminal_name().to_owned())
+                    .collect::<HashSet<_>>()
+            });
+            let package_segment_count = declarations.as_ref().and_then(|units| {
+                units
+                    .iter()
+                    .find(|(unit, _)| unit.is_class())
+                    .map(|(unit, _)| unit.package_segment_count())
+            });
+            let declared_types: Vec<_> = declarations
+                .as_ref()
+                .into_iter()
+                .flatten()
+                .filter(|(unit, _)| unit.is_class())
+                .map(|(unit, _)| unit.fq_segment_texts())
+                .collect();
+            let type_names: HashSet<_> = self
+                .declarations(target)
+                .into_iter()
+                .filter(CodeUnit::is_class)
+                .map(|unit| unit.fq_name())
+                .collect();
+            for candidate in by_package.get(package).into_iter().flatten() {
+                if cancellation.is_cancelled() {
+                    return (answers, false);
+                }
+                if candidate.declaration_language() == language {
+                    continue;
+                }
+                let (_, imports) = &facts[candidate];
+                let result = resolved.entry(candidate.clone()).or_insert_with(|| {
+                    self.workspace_imported_units_from_infos(candidate, imports)
+                });
+                let same_package = facts[candidate].0 == *package;
+                let mut confirmed = result.units.iter().any(|unit| unit.source() == target);
+                let mut wildcard_match = false;
+                let mut possible_facade = false;
+                let mut unresolved_member = false;
+                for import in imports {
+                    if cancellation.is_cancelled() {
+                        return (answers, false);
+                    }
+                    let Some(path) = &import.path else {
+                        continue;
+                    };
+                    let name = path.render_segments(".");
+                    let under_package = package.is_empty()
+                        || name
+                            .strip_prefix(package)
+                            .is_some_and(|suffix| suffix.starts_with('.'));
+                    if import.is_wildcard {
+                        if name == *package || type_names.contains(&name) {
+                            wildcard_match = true;
+                        } else if under_package {
+                            if language == Language::Kotlin {
+                                possible_facade = true;
+                            } else {
+                                // A star on a peer type can expose inherited members.
+                                unresolved_member = true;
+                            }
+                        }
+                    } else if under_package {
+                        // Forward routes can silently omit inherited members and
+                        // Kotlin facade aliases, including through a different owner.
+                        let (matches, hazard) = jvm_explicit_import_target_match(
+                            language,
+                            declared_names.as_ref(),
+                            package_segment_count,
+                            &declared_types,
+                            import,
+                        );
+                        confirmed |= matches;
+                        unresolved_member |= hazard;
+                    }
+                }
+                if !result.gaps.is_empty()
+                    || (!same_package
+                        && !confirmed
+                        && !wildcard_match
+                        && (possible_facade || unresolved_member))
+                {
+                    complete = false;
+                }
+                if same_package
+                    || confirmed
+                    || wildcard_match
+                    || possible_facade
+                    || !result.gaps.is_empty()
+                {
+                    answers
+                        .get_mut(target)
+                        .expect("requested target")
+                        .insert(candidate.clone());
+                }
+            }
+        }
+        (answers, complete && !cancellation.is_cancelled())
     }
 }
 
@@ -1556,13 +2991,22 @@ impl ImportAnalysisProvider for MultiAnalyzer {
     ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
         let query_scope = AnalyzerQueryScope::new(self);
         let token = query_scope.token();
-        if let Some(imports) = crate::analyzer::languages::language_support_for_hook(
+        if let Some(resolver) = crate::analyzer::languages::language_support_for_hook(
             language_for_file(file),
-            "workspace_imported_code_units",
+            "workspace_import_resolver",
         )
-        .and_then(|support| support.workspace_imported_code_units(self, token, file))
+        .and_then(|support| support.workspace_import_resolver(self))
         {
-            return imports;
+            // This legacy positive-only API cannot carry gaps; callers requiring
+            // completeness use workspace_imported_units_of.
+            let infos = self.import_info_of(token, file);
+            let resolved = resolver.resolve_file(token, file, &infos);
+            if !resolved.gaps.is_empty() {
+                self.record_unattributed_read();
+            }
+            return Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                resolved.units,
+            ));
         }
         self.delegate_for_file(file)
             .and_then(AnalyzerDelegate::import_analysis_provider)
@@ -1575,38 +3019,58 @@ impl ImportAnalysisProvider for MultiAnalyzer {
     }
 
     fn referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile> {
-        let referencing: HashSet<ProjectFile> = self
-            .delegates
-            .values()
-            .filter_map(AnalyzerDelegate::import_analysis_provider)
-            .flat_map(|provider| provider.referencing_files_of(file))
-            .collect();
-        record_importer_lookup(self, std::slice::from_ref(file), &referencing);
-        referencing
+        let targets = HashSet::from_iter([file.clone()]);
+        let (mut answers, _) =
+            self.referencing_files_of_targets(&targets, &CancellationToken::default());
+        answers.remove(file).unwrap_or_default()
     }
 
     fn referencing_files_of_targets(
         &self,
         targets: &HashSet<ProjectFile>,
-        cancellation: &crate::CancellationToken,
-    ) -> HashSet<ProjectFile> {
-        let mut referencing = HashSet::default();
-        for provider in self
-            .delegates
-            .values()
-            .filter_map(AnalyzerDelegate::import_analysis_provider)
-        {
-            if cancellation.is_cancelled() {
-                break;
+        cancellation: &CancellationToken,
+    ) -> (HashMap<ProjectFile, HashSet<ProjectFile>>, bool) {
+        // The private capture contains inventory, bulk package/import facts and
+        // candidate forward resolutions. The Importers lookup replay recomputes
+        // all of these on the head; its digest subsumes their file reads, allowing
+        // reuse when an unrelated body changes. Preserve declaration and signature
+        // reads just as the usages funnel does, since a file set cannot encode them.
+        let ((answers, complete, deterministic), reads) =
+            crate::analyzer::i_analyzer::capture_nested_reads(self, || {
+                let probe = crate::analyzer::common::QueryCacheFill::new(self);
+                let (answers, complete) = self.jvm_reverse_import_batch(targets, cancellation);
+                (answers, complete, probe.is_replay_deterministic())
+            });
+        for key in reads {
+            if matches!(
+                key,
+                crate::analyzer::read_ledger::ReadKey::Lookup {
+                    kind: crate::analyzer::read_ledger::LookupKind::DeclarationFacts
+                        | crate::analyzer::read_ledger::LookupKind::SignatureMetadata,
+                    ..
+                }
+            ) {
+                self.record_read(key);
             }
-            referencing.extend(provider.referencing_files_of_targets(targets, cancellation));
         }
-        if crate::analyzer::read_attribution_records_reads(|| IAnalyzer::read_ledger_attached(self))
-        {
-            let targets = targets.iter().cloned().collect::<Vec<_>>();
-            record_importer_lookup(self, &targets, &referencing);
+        if complete && deterministic {
+            for (target, files) in &answers {
+                record_importer_lookup(self, target, files);
+            }
+        } else {
+            self.record_unattributed_read();
         }
-        referencing
+        (answers, complete && deterministic)
+    }
+
+    fn import_target_paths(
+        &self,
+        file: &ProjectFile,
+        import: &ImportInfo,
+        is_file: &dyn Fn(&std::path::Path) -> bool,
+    ) -> Option<Vec<std::path::PathBuf>> {
+        self.import_analysis_provider_for_file(file)
+            .and_then(|provider| provider.import_target_paths(file, import, is_file))
     }
 
     fn import_info_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Vec<ImportInfo> {
@@ -1738,13 +3202,6 @@ impl ImportAnalysisProvider for MultiAnalyzer {
         })
     }
 
-    fn relevant_imports_for(&self, code_unit: &CodeUnit) -> HashSet<String> {
-        self.delegate_for_code_unit(code_unit)
-            .and_then(AnalyzerDelegate::import_analysis_provider)
-            .map(|provider| provider.relevant_imports_for(code_unit))
-            .unwrap_or_default()
-    }
-
     fn could_import_file(
         &self,
         source_file: &ProjectFile,
@@ -1778,6 +3235,18 @@ impl ImportAnalysisProvider for MultiAnalyzer {
     /// during the previous one; it publishes nothing itself, so stopping leaves
     /// each delegate's request memo exactly as that delegate left it -- the
     /// prefix of a cut-short batch is never memoized as absence.
+    fn import_walk_contexts(
+        &self,
+        files: &[ProjectFile],
+        cancellation: &crate::CancellationToken,
+    ) -> Vec<brokk_bifrost_core::analyzer::capabilities::ImportWalkContext> {
+        let mut contexts = Vec::new();
+        self.for_each_import_provider_group(files, cancellation, |provider, group| {
+            contexts.extend(provider.import_walk_contexts(group, cancellation));
+        });
+        contexts
+    }
+
     fn prefetch_import_targets(
         &self,
         files: &[ProjectFile],
@@ -1787,6 +3256,16 @@ impl ImportAnalysisProvider for MultiAnalyzer {
         self.for_each_import_provider_group(files, cancellation, |provider, group| {
             provider.prefetch_import_targets(group, import_infos, cancellation);
         });
+    }
+
+    fn prefetch_preserves_point_answers(&self) -> bool {
+        let mut providers = self
+            .delegates
+            .values()
+            .filter_map(AnalyzerDelegate::import_analysis_provider)
+            .peekable();
+        providers.peek().is_some()
+            && providers.all(ImportAnalysisProvider::prefetch_preserves_point_answers)
     }
 
     fn prefetch_file_dependency_targets(
@@ -1808,46 +3287,234 @@ impl ImportAnalysisProvider for MultiAnalyzer {
         imports: &[ImportInfo],
         target: &ProjectFile,
     ) -> ImportReachability {
-        self.delegate_for_file(source_file)
+        let verdict = self
+            .delegate_for_file(source_file)
             .and_then(AnalyzerDelegate::import_analysis_provider)
             .map(|provider| provider.import_reachability(source_file, imports, target))
-            .unwrap_or(ImportReachability::Unknown)
+            .unwrap_or(ImportReachability::Unknown);
+        // A language-local negative cannot rule out workspace peer imports or gaps.
+        if verdict == ImportReachability::DoesNotReach
+            && crate::analyzer::languages::language_support_for_hook(
+                language_for_file(source_file),
+                "workspace_import_resolver",
+            )
+            .and_then(|support| support.workspace_import_resolver(self))
+            .is_some()
+        {
+            ImportReachability::Unknown
+        } else {
+            verdict
+        }
     }
 
-    /// Without this override, `MultiAnalyzer` falls back to the trait default (always `None`) instead
-    /// of forwarding to the per-language delegate's implementation -- silently defeating a delegate's
-    /// own `imported_code_units_from_infos` (e.g. Python's) for every workspace-level caller that goes
-    /// through `MultiAnalyzer`, which is the common case for a `scan_usages` on a real checkout.
+    fn workspace_imported_units_of(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits {
+        if let Some(resolver) = crate::analyzer::languages::language_support_for_hook(
+            language_for_file(file),
+            "workspace_import_resolver",
+        )
+        .and_then(|support| support.workspace_import_resolver(self))
+        {
+            let imports = self.import_info_of(token, file);
+            return resolver.resolve_file(token, file, &imports);
+        }
+        self.import_analysis_provider_for_file(file)
+            .map(|provider| provider.workspace_imported_units_of(token, file))
+            .unwrap_or_default()
+    }
+
+    fn workspace_imported_units_from_infos(
+        &self,
+        file: &ProjectFile,
+        imports: &[ImportInfo],
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits {
+        let scope = AnalyzerQueryScope::new(self);
+        if let Some(resolver) = crate::analyzer::languages::language_support_for_hook(
+            language_for_file(file),
+            "workspace_import_resolver",
+        )
+        .and_then(|support| support.workspace_import_resolver(self))
+        {
+            return resolver.resolve(scope.token(), file, imports);
+        }
+        self.import_analysis_provider_for_file(file)
+            .map(|provider| provider.workspace_imported_units_from_infos(file, imports))
+            .unwrap_or_default()
+    }
+
+    fn workspace_imported_files_from_infos(
+        &self,
+        file: &ProjectFile,
+        imports: &[ImportInfo],
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedFiles {
+        let scope = AnalyzerQueryScope::new(self);
+        if let Some(resolver) = crate::analyzer::languages::language_support_for_hook(
+            language_for_file(file),
+            "workspace_import_resolver",
+        )
+        .and_then(|support| support.workspace_import_resolver(self))
+        {
+            let resolved = resolver.resolve(scope.token(), file, imports);
+            let delegate_files = self
+                .import_analysis_provider_for_file(file)
+                .and_then(|provider| provider.imported_files_from_infos(file, imports));
+            let files = workspace_import_files(file, &resolved.units, delegate_files);
+            return brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedFiles {
+                files,
+                gaps: resolved.gaps,
+            };
+        }
+        self.import_analysis_provider_for_file(file)
+            .map(|provider| provider.workspace_imported_files_from_infos(file, imports))
+            .unwrap_or_default()
+    }
+
+    /// Prefer workspace-aware resolution, falling back to the language delegate.
     fn imported_code_units_from_infos(
         &self,
         file: &ProjectFile,
         imports: &[ImportInfo],
     ) -> Option<Arc<HashSet<CodeUnit>>> {
+        let scope = AnalyzerQueryScope::new(self);
+        if let Some(resolver) = crate::analyzer::languages::language_support_for_hook(
+            language_for_file(file),
+            "workspace_import_resolver",
+        )
+        .and_then(|support| support.workspace_import_resolver(self))
+        {
+            // This legacy positive-only API cannot carry gaps; completeness-aware
+            // callers use workspace_imported_units_from_infos.
+            let resolved = resolver.resolve(scope.token(), file, imports);
+            if !resolved.gaps.is_empty() {
+                self.record_unattributed_read();
+            }
+            return Some(Arc::new(resolved.units));
+        }
         self.import_analysis_provider_for_file(file)
             .and_then(|provider| provider.imported_code_units_from_infos(file, imports))
     }
 
-    /// Same omission as the method above, one rung further down: without this
-    /// override `resolve_imported_files_from_infos` gets the trait default
-    /// `None` and degrades to projecting imported *declarations* back to their
-    /// files. An import whose target file declares nothing -- a Ruby
-    /// `require_relative` loader, say -- then contributes no file edge at all,
-    /// so transitive-importer candidate discovery never reaches the files that
-    /// require it. Routing per file is the correct composition: `imports` always
-    /// comes from `import_info_of`, which routes through the same
-    /// `delegate_for_file`, so the two answers stay consistent.
+    /// Preserve delegate file-only targets and add workspace-resolved unit sources
+    /// other than the importing file itself.
     fn imported_files_from_infos(
         &self,
         file: &ProjectFile,
         imports: &[ImportInfo],
     ) -> Option<HashSet<ProjectFile>> {
+        let scope = AnalyzerQueryScope::new(self);
+        if let Some(resolver) = crate::analyzer::languages::language_support_for_hook(
+            language_for_file(file),
+            "workspace_import_resolver",
+        )
+        .and_then(|support| support.workspace_import_resolver(self))
+        {
+            // This legacy positive-only API cannot carry gaps; completeness-aware
+            // callers use workspace_imported_files_from_infos.
+            let resolved = resolver.resolve(scope.token(), file, imports);
+            if !resolved.gaps.is_empty() {
+                self.record_unattributed_read();
+            }
+            let delegate_files = self
+                .import_analysis_provider_for_file(file)
+                .and_then(|provider| provider.imported_files_from_infos(file, imports));
+            return Some(workspace_import_files(
+                file,
+                &resolved.units,
+                delegate_files,
+            ));
+        }
         self.import_analysis_provider_for_file(file)
             .and_then(|provider| provider.imported_files_from_infos(file, imports))
     }
 }
 
 impl MultiAnalyzer {
+    pub(crate) fn tier_query_contexts(&self) -> Vec<Arc<crate::analyzer::AnalyzerQueryContext>> {
+        self.query_contexts
+            .lock()
+            .expect("multi-analyzer query context mutex poisoned")
+            .clone()
+    }
+
     fn complete_workspace_descendants(
+        &self,
+        code_unit: &CodeUnit,
+        scope: &DescendantIndexScope<'_>,
+        token: QueryToken<'_>,
+        descendants: HierarchyAnswer,
+    ) -> Result<HierarchyAnswer, Cancelled> {
+        let descendants = self.merge_workspace_descendants(code_unit, scope, token, descendants)?;
+        Ok(self.record_workspace_descendants(code_unit, descendants))
+    }
+
+    fn record_workspace_descendants(
+        &self,
+        code_unit: &CodeUnit,
+        descendants: HierarchyAnswer,
+    ) -> HierarchyAnswer {
+        if !descendants.is_complete() {
+            // Typed open answers retain definite edges; do not poison later
+            // steps of the same walk with content uncertainty (#12141).
+            self.record_unattributed_read();
+            return descendants;
+        }
+        if crate::analyzer::read_attribution_records_reads(|| IAnalyzer::read_ledger_attached(self))
+        {
+            // Descendants are a cross-file answer: a subclass in a file the
+            // reader never mentions can change the result. Replay asks for the
+            // whole workspace, so a scoped receipt with excluded descendants
+            // fails safe as a recompute; scope-aware receipts are #17622.
+            self.record_read(crate::analyzer::read_ledger::ReadKey::lookup(
+                crate::analyzer::read_ledger::LookupKind::Descendants,
+                crate::analyzer::read_ledger::LookupQuestion::declaration(code_unit),
+                Self::descendants_answer_digest(&descendants).expect("complete answer"),
+            ));
+        }
+        descendants
+    }
+
+    fn descendants_answer_digest(
+        answer: &HierarchyAnswer,
+    ) -> Option<crate::analyzer::semantic::ids::StableDigest> {
+        answer
+            .is_complete()
+            .then(|| crate::analyzer::read_ledger::declaration_set_digest(&answer.edges))
+    }
+
+    pub(crate) fn descendants_lookup_digest(
+        &self,
+        code_unit: &CodeUnit,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<crate::analyzer::semantic::ids::StableDigest>, Cancelled> {
+        Ok(Self::descendants_answer_digest(
+            &self.whole_workspace_descendants(code_unit, cancellation)?,
+        ))
+    }
+
+    fn whole_workspace_descendants(
+        &self,
+        code_unit: &CodeUnit,
+        cancellation: &CancellationToken,
+    ) -> Result<HierarchyAnswer, Cancelled> {
+        let scope = DescendantIndexScope::whole_workspace(cancellation);
+        let query_scope = AnalyzerQueryScope::new(self);
+        let descendants = match self
+            .delegate_for_code_unit(code_unit)
+            .and_then(AnalyzerDelegate::type_hierarchy_provider)
+        {
+            Some(provider) => provider.get_direct_descendants_within(code_unit, &scope)?,
+            None if cancellation.is_cancelled() => return Err(Cancelled),
+            None => HierarchyAnswer::incomplete(
+                brokk_bifrost_core::analyzer::capabilities::HierarchyOpenReason::DescendantIndexUnavailable,
+            ),
+        };
+        self.merge_workspace_descendants(code_unit, &scope, query_scope.token(), descendants)
+    }
+
+    fn merge_workspace_descendants(
         &self,
         code_unit: &CodeUnit,
         scope: &DescendantIndexScope<'_>,
@@ -1860,31 +3527,18 @@ impl MultiAnalyzer {
                 "workspace_additional_direct_descendants",
             )
             .expect("registered delegate has language support");
-            match support.workspace_additional_direct_descendants(self, token, code_unit, scope) {
-                Some(edges) => descendants.merge(HierarchyAnswer::complete(edges.into_iter().collect())),
-                None if scope.cancellation().is_cancelled() => return Err(brokk_bifrost_core::analyzer::capabilities::Cancelled),
-                None => descendants.open.push(brokk_bifrost_core::analyzer::capabilities::HierarchyOpenReason::DescendantIndexUnavailable),
-            }
+            descendants.merge(
+                support.workspace_additional_direct_descendants(self, token, code_unit, scope)?,
+            );
         }
         descendants.edges.sort();
         descendants.edges.dedup();
-        if !descendants.is_complete() {
-            // Typed open answers retain definite edges. Do not poison later
-            // steps of the same walk with content uncertainty (#12141).
-            self.record_unattributed_read();
-            return Ok(descendants);
+        for group in &mut descendants.ambiguous {
+            group.sort();
+            group.dedup();
         }
-        if crate::analyzer::read_attribution_records_reads(|| IAnalyzer::read_ledger_attached(self))
-        {
-            // Descendants are a cross-file answer: a subclass added in a file
-            // the reader never mentions changes it, and no per-file key the
-            // reader recorded moves.
-            self.record_read(crate::analyzer::read_ledger::ReadKey::lookup(
-                crate::analyzer::read_ledger::LookupKind::Descendants,
-                crate::analyzer::read_ledger::LookupQuestion::declaration(code_unit),
-                crate::analyzer::read_ledger::declaration_set_digest(&descendants.edges),
-            ));
-        }
+        descendants.ambiguous.sort();
+        descendants.ambiguous.dedup();
         Ok(descendants)
     }
 
@@ -2099,8 +3753,15 @@ impl HierarchyQuery for WorkspaceHierarchyQuery<'_> {
     ) -> Result<HierarchyAnswer, Cancelled> {
         let query_scope = AnalyzerQueryScope::new(self.workspace);
         let descendants = self.query.direct_descendants_within(unit, scope)?;
-        self.workspace
-            .complete_workspace_descendants(unit, scope, query_scope.token(), descendants)
+        let answer = self.workspace.complete_workspace_descendants(
+            unit,
+            scope,
+            query_scope.token(),
+            descendants,
+        )?;
+        // Descendant queries forward to their provider (including Python's
+        // explicit forwarding), so this merged answer is the provider answer.
+        Ok(answer)
     }
 }
 
@@ -2227,6 +3888,12 @@ impl TypeHierarchyProvider for MultiAnalyzer {
         code_unit: &CodeUnit,
         scope: &crate::analyzer::DescendantIndexScope<'_>,
     ) -> Result<HierarchyAnswer, brokk_bifrost_core::analyzer::capabilities::Cancelled> {
+        if scope.variant()
+            == brokk_bifrost_core::analyzer::capabilities::DescendantIndexVariant::WholeWorkspace
+        {
+            let descendants = self.whole_workspace_descendants(code_unit, scope.cancellation())?;
+            return Ok(self.record_workspace_descendants(code_unit, descendants));
+        }
         let query_scope = AnalyzerQueryScope::new(self);
         let token = query_scope.token();
         let descendants = match self
@@ -2264,6 +3931,19 @@ impl TypeHierarchyProvider for MultiAnalyzer {
 /// from Go sources alone -- and it is also right for C#, whose types no other
 /// realm can extend.
 impl crate::analyzer::usages::MemberFamilyProvider for MultiAnalyzer {
+    fn with_member_owner_selection_batch(
+        &self,
+        member: &CodeUnit,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+        callback: &mut dyn FnMut(),
+    ) {
+        if let Some(provider) = self.member_family_provider_for_code_unit(member) {
+            provider.with_member_owner_selection_batch(member, cancellation, callback);
+        } else {
+            callback();
+        }
+    }
+
     fn member_owner_selections(
         &self,
         member: &CodeUnit,
@@ -2398,97 +4078,80 @@ impl CodeUnitIndex for MultiAnalyzer {
     }
 
     fn analyzed_files(&self) -> Vec<ProjectFile> {
-        // One visible parent for the per-language fan-out: on an 11-language
-        // workspace this is 11 whole-workspace scans and 11 store queries, and
-        // #1738's worst route span held nothing but this (uninstrumented).
+        // One visible parent for the per-language listing: on an 11-language
+        // workspace this was 11 whole-workspace scans and 11 store queries,
+        // and #1738's worst route span held nothing but this.
         let _scope = crate::profiling::scope("analyzer::analyzed_files.fan_out");
-        let mut files: Vec<_> = self
-            .delegates
-            .values()
-            .flat_map(|delegate| delegate.analyzer().analyzed_files())
-            .collect();
-        files.sort();
-        files.dedup();
-        files
+        let languages = self.delegates.keys().copied().collect::<Vec<_>>();
+        self.combined_language_listings(&languages)
     }
 
-    /// Goes straight to the delegate that owns `language` instead of the
-    /// default's fan-out-every-language-then-filter, which would otherwise
-    /// re-pay the whole-workspace, every-language scan and sort above for an
-    /// answer only this one (already single-language) delegate can give
-    /// directly (issue #1738's shape, one call site further out -- see
-    /// `CodeUnitIndex::analyzed_files_for_language`'s default).
-    ///
-    /// Memoized per language: a caller that asks this once per candidate
-    /// declaration -- once per ambiguous target's every overload, on a
-    /// workspace with heavy same-name duplication -- would otherwise still
-    /// re-sort the same (already single-language) file list from scratch on
-    /// every call. `analyzed_files_by_language` shares `snapshot_caches`'s
-    /// lifetime: valid as long as this snapshot is (bifrost#15).
+    /// One language's listing, from the same retained listing as
+    /// [`Self::analyzed_files`] (#14587): reused across requests on this
+    /// snapshot after a store fence, derived once when it cannot be. A caller
+    /// that asks once per candidate declaration neither re-sorts nor re-reads
+    /// the store (bifrost#15, #1738).
     fn analyzed_files_for_language(&self, language: Language) -> Vec<ProjectFile> {
-        if crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached()) {
-            let key = self.workspace_scope_read_key(&[language]);
-            self.record_read(key.clone());
-            #[cfg(debug_assertions)]
-            if let Some(keys) = crate::analyzer::i_analyzer::innermost_read_ledger() {
-                debug_assert!(
-                    keys.contains_read_key(&key),
-                    "language listing hits retain their scope"
-                );
-            }
+        self.language_listings(&[language])
+            .pop()
+            .expect("one listing per requested language")
+    }
+
+    /// Several languages' listings from ONE batched fence, in path order.
+    ///
+    /// `language_listings` groups the retained-listing probes by store and
+    /// fences each store once, so a request that names a set of languages must
+    /// pass the whole set here instead of calling the single-language entry
+    /// point once per language (#16598 review).
+    fn analyzed_files_for_languages(&self, languages: &[Language]) -> Vec<ProjectFile> {
+        if languages.is_empty() {
+            return self.analyzed_files();
         }
-        if !self.delegates.contains_key(&language) {
-            return Vec::new();
-        }
-        let (acquisition, _) = self.analyzed_files_by_language.acquire(
-            &LanguageCacheKey(language),
-            &crate::CancellationToken::default(),
-        );
-        match acquisition {
-            brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition::Cached {
-                value,
-            } => (*value).clone(),
-            brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition::Leader {
-                permit,
-            } => {
-                let (answer, receipt) =
-                    crate::analyzer::common::capture_query_cache_build(self, || {
-                        crate::analyzer::common::complete_query_cache_fill(self, || {
-                            let mut files = self
-                                .delegates
-                                .get(&language)
-                                .map(|delegate| delegate.analyzer().analyzed_files())
-                                .unwrap_or_default();
-                            files.sort();
-                            files
-                        })
-                    });
-                match answer {
-                    Ok(files) => (*permit.publish_complete(files)).clone(),
-                    Err(files) => {
-                        receipt.replay();
-                        if receipt.store_failed() {
-                            // Concurrent waiters must not take this listing:
-                            // dropping the permit sends each to read for
-                            // itself and record its own store failure.
-                            drop(permit);
-                            files
-                        } else {
-                            (*permit.publish_request_owned(files)).clone()
-                        }
-                    }
-                }
-            }
-            brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition::Cancelled
-            | brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition::Rejected => {
-                unreachable!("uncancelled language listing")
-            }
-        }
+        self.combined_language_listings(languages)
     }
 
     fn indexed_source(&self, file: &ProjectFile) -> Option<String> {
         self.delegate_for_file(file)
             .and_then(|delegate| delegate.analyzer().indexed_source(file))
+    }
+
+    fn shared_usage_parse(
+        &self,
+        file: &ProjectFile,
+        source: std::borrow::Cow<'_, str>,
+        spec_id: &'static str,
+        spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<
+        std::sync::Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>,
+        brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure,
+    > {
+        // A file no delegate owns is parsed uncached, as the trait default does;
+        // it must not turn into a parse failure.
+        match self.delegate_for_file(file) {
+            Some(delegate) => {
+                delegate
+                    .analyzer()
+                    .shared_usage_parse(file, source, spec_id, spec, cancellation)
+            }
+            None => {
+                if cancellation.is_cancelled() {
+                    return Err(
+                        brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure::Cancelled,
+                    );
+                }
+                brokk_bifrost_core::analyzer::usages::parsed_tree::parse_tree_sitter_source_result(
+                    source.into_owned(),
+                    spec,
+                )
+                .map(|parsed| {
+                    std::sync::Arc::new(parsed)
+                        as std::sync::Arc<
+                            dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle,
+                        >
+                })
+            }
+        }
     }
 
     fn location_declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit> {
@@ -2546,7 +4209,7 @@ impl CodeUnitIndex for MultiAnalyzer {
             .as_ref()
             .and_then(|context| context.store_context.membership.as_ref())
             .and_then(|membership| membership.listing().ok())
-            .map(|(_, omissions)| Ok(Some(Arc::clone(omissions))))
+            .map(|listing| Ok(Some(Arc::clone(listing.omissions()))))
             .unwrap_or_else(|| self.project().cached_omissions_if_available());
         match cached_omissions {
             Ok(Some(omissions)) => {
@@ -2610,9 +4273,8 @@ impl CodeUnitIndex for MultiAnalyzer {
     }
 
     fn is_analyzed(&self, file: &ProjectFile) -> bool {
-        self.delegates
-            .values()
-            .any(|delegate| delegate.analyzer().is_analyzed(file))
+        self.delegate_for_file(file)
+            .is_some_and(|delegate| delegate.analyzer().is_analyzed(file))
     }
 
     /// Every delegate sees the whole candidate list and keeps the ones it owns,
@@ -2635,6 +4297,18 @@ impl CodeUnitIndex for MultiAnalyzer {
     }
 
     fn project(&self) -> &dyn Project {
+        // A pinned view replaces the build context's project with one composite
+        // facade over every delegate's identity sources and installs
+        // `pinned_project_reads` on it; answering from the first delegate
+        // instead would hide the other languages' files from a direct
+        // `analyzer.project()` read. An ordinary workspace keeps delegating to
+        // the first delegate's project, which may wrap the raw `build_context`
+        // project (for example Python's `SelectedConfigurationProject`).
+        if self.pinned_project_reads.is_some()
+            && let Some(context) = &self.build_context
+        {
+            return context.project().as_ref();
+        }
         self.delegates
             .values()
             .next()
@@ -2778,6 +4452,13 @@ impl CodeUnitIndex for MultiAnalyzer {
         }
     }
 
+    fn location_children_in_file(&self, code_unit: &CodeUnit) -> Vec<CodeUnit> {
+        match self.delegate_for_code_unit(code_unit) {
+            Some(delegate) => delegate.analyzer().location_children_in_file(code_unit),
+            None => Vec::new(),
+        }
+    }
+
     fn parent_of(&self, code_unit: &CodeUnit) -> Option<CodeUnit> {
         self.delegate_for_code_unit(code_unit)
             .and_then(|delegate| delegate.analyzer().parent_of(code_unit))
@@ -2894,6 +4575,48 @@ impl CodeUnitIndex for MultiAnalyzer {
         matches
     }
 
+    fn lookup_candidates_by_identifier_for_language(
+        &self,
+        language: Language,
+        identifier: &str,
+    ) -> BTreeSet<CodeUnit> {
+        let matches = self
+            .delegates
+            .get(&language)
+            .map_or_else(BTreeSet::new, |delegate| {
+                delegate
+                    .analyzer()
+                    .lookup_candidates_by_identifier_for_language(language, identifier)
+            });
+        // Forwarding delegates already record this fact-index receipt during
+        // their lookup. Only C++ projects a different candidate set and needs
+        // a separate fact-index digest. An absent delegate still records its
+        // negative answer so adding the language invalidates that receipt.
+        if (language == Language::Cpp || !self.delegates.contains_key(&language))
+            && crate::analyzer::read_attribution_records_reads(|| {
+                IAnalyzer::read_ledger_attached(self)
+            })
+        {
+            use crate::analyzer::read_ledger::{LookupKind, LookupQuestion, ReadKey};
+            let kind = LookupKind::IdentifierCandidates;
+            let question = LookupQuestion::Name {
+                language: Some(language),
+                name: identifier.into(),
+            };
+            // This key names the fact-index answer, exactly as its verifier
+            // does. A delegate can project extra candidates (C++ macro fields)
+            // whose independent reads were already recorded by the lookup.
+            // Digesting `matches` would conflate those two answer domains.
+            match crate::analyzer::read_verification::name_candidate_lookup_digest(
+                self, kind, &question,
+            ) {
+                Some(digest) => self.record_read(ReadKey::lookup(kind, question, digest)),
+                None => self.record_unattributed_read(),
+            }
+        }
+        matches
+    }
+
     fn search_definitions_persisted(&self, pattern: &str) -> BTreeSet<CodeUnit> {
         // Fan out to each delegate's `search_definitions_persisted` so the
         // FTS5 path is consulted per-language. The default impl on
@@ -2915,7 +4638,293 @@ impl CodeUnitIndex for MultiAnalyzer {
     }
 }
 
+impl MultiAnalyzer {
+    /// The listing this generation offers a request that opens on it, and a
+    /// read-verification replay that re-asks it. `None` when the last update
+    /// failed (its predecessor's membership describes what that update tried
+    /// to read), no delegate names a root, the test disabled the offer, or the
+    /// generation did not enumerate one. Never an absent-as-empty listing.
+    fn retained_manual_listing(&self) -> Option<SharedWorkspaceFileListing> {
+        if self.update_error.is_some() {
+            return None;
+        }
+        let root = self.delegates.values().next()?.analyzer().project().root();
+        if crate::analyzer::tree_sitter_analyzer::manual_listing_offer_disabled_for(root) {
+            return None;
+        }
+        self.generation_membership().manual_listing()
+    }
+
+    /// Record a membership key on the active read ledgers, without selecting a
+    /// declaration/compilation obligation on the owning delegate.
+    ///
+    /// A file-path listing answers which files exist, which no `#if` branch can
+    /// change (#14594), so it names its language scope for invalidation but
+    /// must not make an unrelated query inherit the delegate's unseen-branch
+    /// gap (#16598). The inventory-completeness obligation is separate and is
+    /// recorded by [`IAnalyzer::record_membership_obligation`]; callers that do
+    /// not record it themselves must do so first.
+    fn record_membership_read(&self, key: crate::analyzer::read_ledger::ReadKey) {
+        if crate::analyzer::i_analyzer::record_read_on_attribution_frame(&key)
+            || !IAnalyzer::read_ledger_attached(self)
+        {
+            return;
+        }
+        let contexts = self
+            .query_contexts
+            .lock()
+            .expect("multi-analyzer query context mutex poisoned")
+            .clone();
+        crate::analyzer::i_analyzer::record_read_on_active_ledgers(&contexts, key);
+    }
+}
+
+impl MultiAnalyzer {
+    pub(crate) fn ensure_storeless_resolution(
+        &self,
+        languages: &[Language],
+        build: &crate::CancellationToken,
+        wait: &crate::CancellationToken,
+    ) -> Result<crate::analyzer::ResolutionEnsureOutcome, crate::analyzer::store::StoreError> {
+        let mut report = crate::analyzer::ResolutionEnsureReport::default();
+        for (language, delegate) in &self.delegates {
+            if !languages.contains(language) {
+                continue;
+            }
+            match delegate
+                .analyzer()
+                .ensure_resolution_for_tool(build, wait)?
+            {
+                crate::analyzer::ResolutionEnsureOutcome::Ready(next) => {
+                    report.published += next.published;
+                    report.unchanged_complete += next.unchanged_complete;
+                    report.stale_source += next.stale_source;
+                    report.stale_epoch += next.stale_epoch;
+                    report.statistics_refreshed |= next.statistics_refreshed;
+                }
+                other => return Ok(other),
+            }
+        }
+        Ok(crate::analyzer::ResolutionEnsureOutcome::Ready(report))
+    }
+}
+
 impl IAnalyzer for MultiAnalyzer {
+    fn with_batched_route_reads(&self, f: &mut dyn FnMut()) {
+        if let Some(delegate) = self.delegates.get(&Language::Rust) {
+            delegate.analyzer().with_batched_route_reads(f);
+        } else {
+            f();
+        }
+    }
+
+    fn supports_cross_file_children(&self, language: Language) -> bool {
+        self.delegates
+            .get(&language)
+            .is_some_and(|delegate| delegate.analyzer().supports_cross_file_children(language))
+    }
+
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &crate::CancellationToken,
+        wait: &crate::CancellationToken,
+    ) -> Result<crate::analyzer::ResolutionEnsureOutcome, crate::analyzer::store::StoreError> {
+        let languages = self.languages().into_iter().collect::<Vec<_>>();
+        self.ensure_resolution_for_languages_for_tool(&languages, build, wait)
+    }
+
+    fn ensure_resolution_for_languages_for_tool(
+        &self,
+        languages: &[Language],
+        build: &crate::CancellationToken,
+        wait: &crate::CancellationToken,
+    ) -> Result<crate::analyzer::ResolutionEnsureOutcome, crate::analyzer::store::StoreError> {
+        let _tier_attribution =
+            crate::analyzer::i_analyzer::install_tier_attribution(&self.tier_query_contexts());
+        let present = self.languages();
+        let selected: Vec<_> = languages
+            .iter()
+            .copied()
+            .filter(|language| present.contains(language))
+            .collect();
+        if selected.is_empty() {
+            return Ok(crate::analyzer::ResolutionEnsureOutcome::Ready(
+                Default::default(),
+            ));
+        }
+        if self.build_context().is_none() {
+            return self.ensure_storeless_resolution(&selected, build, wait);
+        }
+        crate::analyzer::WorkspaceAnalyzer::Multi(Box::new(self.clone()))
+            .ensure_resolution_for_languages(&selected, build, wait)
+    }
+    fn manual_listing_for_replay(&self) -> Option<SharedWorkspaceFileListing> {
+        self.retained_manual_listing()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn indexed_source_read_identity(&self, file: &ProjectFile) -> Option<git2::Oid> {
+        self.delegate_for_file(file)
+            .and_then(|delegate| delegate.analyzer().indexed_source_read_identity(file))
+    }
+
+    fn record_indexed_source_read(
+        &self,
+        file: &ProjectFile,
+        expected: git2::Oid,
+    ) -> Option<git2::Oid> {
+        self.delegate_for_file(file).and_then(|delegate| {
+            delegate
+                .analyzer()
+                .record_indexed_source_read(file, expected)
+        })
+    }
+
+    fn selected_source_admission_refused(&self, path: &std::path::Path) -> Option<bool> {
+        let mut refused = false;
+        for delegate in self.delegates.values() {
+            refused |= delegate
+                .analyzer()
+                .selected_source_admission_refused(path)?;
+        }
+        Some(refused)
+    }
+
+    fn selected_claim_derivations_complete(&self) -> Option<bool> {
+        let mut complete = true;
+        for delegate in self.delegates.values() {
+            complete &= delegate.analyzer().selected_claim_derivations_complete()?;
+        }
+        Some(complete)
+    }
+
+    fn selected_host_generation_complete(&self) -> bool {
+        // The aggregate inventory method falls back to the project when its
+        // build context has no listing. A pinned-row observer cannot use that
+        // fallback, even if each delegate separately has a listing.
+        self.build_context
+            .as_ref()
+            .and_then(|context| context.store_context.membership.as_ref())
+            .and_then(|membership| membership.listing().ok())
+            .is_some()
+            && self
+                .delegates
+                .values()
+                .all(|delegate| delegate.analyzer().selected_host_generation_complete())
+            && self.indexed_source_inventory_is_complete()
+    }
+
+    fn generation_snapshot(
+        &self,
+    ) -> Option<&brokk_bifrost_core::budgeted_value_cache::GenerationSnapshot> {
+        self.generation_snapshot.as_ref()
+    }
+
+    fn rust_fact_source(&self) -> Option<&dyn brokk_bifrost_rust::graph_support::RustFactSource> {
+        self.delegates
+            .values()
+            .find_map(|delegate| delegate.analyzer().rust_fact_source())
+    }
+
+    fn indexed_source_inventory_is_complete(&self) -> bool {
+        self.delegates.values().all(|d| d.analyzer().indexed_source_inventory_is_complete())
+            && *self.inventory_listing_complete.get_or_init(|| {
+                let omissions = self.build_context.as_ref()
+                    .and_then(|c| c.store_context.membership.as_ref())
+                    .and_then(|m| m.listing().ok()).map(|listing| Ok(Some(Arc::clone(listing.omissions()))))
+                    .unwrap_or_else(|| self.project().cached_omissions_if_available());
+                match omissions {
+                    Ok(Some(omissions)) => omissions.iter().all(|omission| {
+                        brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile::classify_listing_omission(
+                            omission.clone(), |o| crate::analyzer::languages::omission_hides_workspace_source(self.delegates.keys().copied(), o)
+                        ).is_ok()
+                    }),
+                    Ok(None) => true,
+                    Err(_) => false,
+                }
+            })
+    }
+
+    fn has_selected_path_evidence_denials(&self) -> bool {
+        self.delegates
+            .values()
+            .any(|delegate| delegate.analyzer().has_selected_path_evidence_denials())
+    }
+
+    fn additional_render_aliases_may_exist(&self) -> bool {
+        self.delegates
+            .values()
+            .any(|delegate| delegate.analyzer().additional_render_aliases_may_exist())
+    }
+
+    fn source_publication_incomplete_languages(&self) -> Vec<Language> {
+        let mut languages = self
+            .delegates
+            .values()
+            .flat_map(|delegate| {
+                delegate
+                    .analyzer()
+                    .source_publication_incomplete_languages()
+            })
+            .collect::<Vec<_>>();
+        languages.sort();
+        languages.dedup();
+        languages
+    }
+
+    fn selected_path_evidence_denials(&self) -> Vec<(Language, ProjectFile)> {
+        let mut paths = self
+            .delegates
+            .values()
+            .flat_map(|delegate| delegate.analyzer().selected_path_evidence_denials())
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    fn selected_path_evidence_denied(
+        &self,
+        language: Language,
+        rel_path: &std::path::Path,
+    ) -> bool {
+        self.delegates.get(&language).is_some_and(|delegate| {
+            delegate
+                .analyzer()
+                .selected_path_evidence_denied(language, rel_path)
+        })
+    }
+    fn project_for_language(&self, language: Language) -> &dyn crate::analyzer::Project {
+        self.delegates.get(&language).map_or_else(
+            || self.project(),
+            |delegate| delegate.analyzer().project_for_language(language),
+        )
+    }
+
+    fn retained_identity_metadata_path(
+        &self,
+        language: Language,
+        file: &ProjectFile,
+    ) -> Option<crate::analyzer::read_ledger::MetadataPathState> {
+        self.delegates
+            .get(&language)?
+            .analyzer()
+            .retained_identity_metadata_path(language, file)
+    }
+
+    fn workspace_package_identity_input_answer(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<crate::analyzer::tree_sitter_analyzer::IdentityWalkAnswer> {
+        // A manifest path has no source extension of its own, so ask each
+        // language delegate; only the walk that owns it has a captured answer.
+        self.delegates.values().find_map(|delegate| {
+            delegate
+                .analyzer()
+                .workspace_package_identity_input_answer(file)
+        })
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn selected_callable_result_type_identities(
         &self,
@@ -3029,6 +5038,141 @@ impl IAnalyzer for MultiAnalyzer {
             .native_error_result_obligation(analyzer, target, result_ordinal)
     }
 
+    fn rust_dispatch_topology(
+        &self,
+        file: &ProjectFile,
+        cancellation: &CancellationToken,
+    ) -> Option<RustTopologyAnswer> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .rust_dispatch_topology(file, cancellation)
+    }
+    fn rust_drop_proof(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+        range: Range,
+    ) -> Option<RustDropAnswer> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .rust_drop_proof(analyzer, file, source, range)
+    }
+    fn rust_obligation_proof(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        target: &CodeUnit,
+        ordinal: u32,
+    ) -> Option<RustObligationAnswer> {
+        self.delegates
+            .get(&Language::Rust)?
+            .analyzer()
+            .rust_obligation_proof(analyzer, target, ordinal)
+    }
+    fn rust_field_receiver_declaration(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        content: crate::analyzer::semantic::ContentIdentity,
+        receiver: std::ops::Range<usize>,
+    ) -> Result<(ProjectFile, std::ops::Range<usize>), RustFieldDeclarationRefusal> {
+        self.delegate_for_file(file)
+            .ok_or(RustFieldDeclarationRefusal::NotFound)?
+            .analyzer()
+            .rust_field_receiver_declaration(analyzer, file, content, receiver)
+    }
+    fn rust_function_never_returns(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        target: &CodeUnit,
+    ) -> Option<RustCallReturnAnswer> {
+        self.delegates
+            .get(&Language::Rust)?
+            .analyzer()
+            .rust_function_never_returns(analyzer, target)
+    }
+    fn rust_never_return_units_in_file(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+    ) -> Option<RustNeverReturnUnits> {
+        self.delegates
+            .get(&Language::Rust)?
+            .analyzer()
+            .rust_never_return_units_in_file(analyzer, file)
+    }
+    fn rust_standard_macro_identities(
+        &self,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        source: &str,
+        ranges: &[std::ops::Range<usize>],
+        token: QueryToken<'_>,
+    ) -> Option<Vec<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity>> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .rust_standard_macro_identities(file, syntax, source, ranges, token)
+    }
+    fn rust_std_variant_identities(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        source: &str,
+        requests: &[RustStdVariantRequest],
+        token: QueryToken<'_>,
+    ) -> Option<Vec<RustStdVariantAnswer>> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .rust_std_variant_identities(analyzer, file, syntax, source, requests, token)
+    }
+    fn rust_failure_identities(
+        &self,
+        workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<RustFailureIdentities> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .rust_failure_identities(workspace, file, syntax)
+    }
+    fn rust_failure_shapes(
+        &self,
+        file: &ProjectFile,
+        identities: &RustFailureIdentities,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        callable: Range,
+    ) -> Option<RustHandlerBranches> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .rust_failure_shapes(file, identities, syntax, callable)
+    }
+    fn prepare_macro_inventory(
+        &self,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Option<Box<dyn PreparedMacroInventory>> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .prepare_macro_inventory(file, syntax, keep_going)
+    }
+
+    fn go_selected_build_configuration(&self) -> Option<GoBuildConfiguration> {
+        self.delegates
+            .get(&Language::Go)?
+            .analyzer()
+            .go_selected_build_configuration()
+    }
+    fn rust_public_like_declaration(
+        &self,
+        candidate: &CodeUnit,
+    ) -> Option<Result<bool, RustCargoRouteError>> {
+        self.delegate_for_file(candidate.source())?
+            .analyzer()
+            .rust_public_like_declaration(candidate)
+    }
+
     fn failure_handler_file_body_shapes(
         &self,
         workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
@@ -3092,29 +5236,6 @@ impl IAnalyzer for MultiAnalyzer {
         self.delegate_for_file(file)?
             .analyzer()
             .resolve_annotation_type(workspace, file, source, annotation_range, cancellation)
-    }
-
-    fn java_expression_lambda_result_use(
-        &self,
-        workspace: &dyn IAnalyzer,
-        snapshot: Option<&ActiveSemanticModelSnapshot>,
-        file: &ProjectFile,
-        source: &str,
-        range: Range,
-        remaining_work: &mut usize,
-        cancellation: &crate::CancellationToken,
-    ) -> Option<JavaCallResultUse> {
-        self.delegate_for_file(file)?
-            .analyzer()
-            .java_expression_lambda_result_use(
-                workspace,
-                snapshot,
-                file,
-                source,
-                range,
-                remaining_work,
-                cancellation,
-            )
     }
 
     fn local_assignment_conversion_prover<'a>(
@@ -3227,7 +5348,7 @@ impl IAnalyzer for MultiAnalyzer {
         language: Language,
         snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         input_identity: &[u8; 32],
-        connection: &rusqlite::Connection,
+        connection: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
     ) -> crate::analyzer::store::resolution_operation::ConfigurationCertificate {
         self.delegates.get(&language).map_or(
             crate::analyzer::store::resolution_operation::ConfigurationCertificate::Uncertified,
@@ -3240,6 +5361,19 @@ impl IAnalyzer for MultiAnalyzer {
                 )
             },
         )
+    }
+
+    fn selected_file_real_declarations(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<Vec<(CodeUnit, Vec<crate::analyzer::Range>)>, crate::analyzer::QueryReadIncomplete>
+    {
+        let delegate = self.delegate_for_file(file).ok_or_else(|| {
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                "selected real declarations have no owning analyzer".into(),
+            )
+        })?;
+        delegate.analyzer().selected_file_real_declarations(file)
     }
 
     fn declaration_candidates_for_question(
@@ -3296,6 +5430,24 @@ impl IAnalyzer for MultiAnalyzer {
             return false;
         };
         delegate.analyzer().certify_selected_source_file(expected)
+    }
+
+    fn mutation_fact_blob_key(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<crate::analyzer::store::BlobKey> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .mutation_fact_blob_key(file)
+    }
+
+    fn record_mutation_fact_read(
+        &self,
+        file: &ProjectFile,
+        key: &crate::analyzer::store::BlobKey,
+    ) -> bool {
+        self.delegate_for_file(file)
+            .is_some_and(|delegate| delegate.analyzer().record_mutation_fact_read(file, key))
     }
 
     fn selected_parse_variant(
@@ -3714,6 +5866,12 @@ impl IAnalyzer for MultiAnalyzer {
         if let Some(error) = &self.update_error {
             context.record_store_error(error.clone());
         }
+        // The request pins the listing of the generation it opened on. A
+        // generation whose last update failed keeps its predecessor's
+        // membership, which no longer describes what that update tried to
+        // read, so it offers nothing and its readers walk. A workspace with no
+        // delegates has no catalog reader to offer it to.
+        context.bind_manual_listing(|| self.retained_manual_listing());
         let mut contexts = self
             .query_contexts
             .lock()
@@ -3725,6 +5883,9 @@ impl IAnalyzer for MultiAnalyzer {
             }
         }
         drop(contexts);
+        if let Some(reads) = &self.pinned_project_reads {
+            reads.begin_query(context);
+        }
         self.delegates
             .values()
             .for_each(|delegate| delegate.analyzer().begin_query(context));
@@ -3738,40 +5899,21 @@ impl IAnalyzer for MultiAnalyzer {
         if let Some(first) = cells.next() {
             cells.for_each(|cell| cell.share_listing_with(&first));
         }
-        // Readers retain selected snapshots and weak owners, never an analyzer/project cycle.
-        let readers = self
-            .delegates
-            .iter()
-            .filter_map(|(language, delegate)| {
-                language
-                    .uses_configured_parse_variants()
-                    .then(|| {
-                        delegate
-                            .analyzer()
-                            .project_parse_variant_reader()
-                            .map(|reader| (*language, reader))
-                    })
-                    .flatten()
-            })
-            .collect::<BTreeMap<_, _>>();
-        let reader: crate::analyzer::tree_sitter_analyzer::ProjectVariantReader =
-            Arc::new(move |file| {
-                if !file.language().uses_configured_parse_variants() {
-                    return Ok(Some(brokk_bifrost_core::gitblob::ParseVariant::Empty));
-                }
-                let Some(reader) = readers.get(&file.language()) else {
-                    return Ok(None);
-                };
-                reader(file)
-            });
+        let reader = self.project_variant_reader();
         for delegate in self.delegates.values() {
             delegate
                 .analyzer()
                 .set_project_parse_variant_reader(Arc::clone(&reader));
         }
+        if let Some(registry) = &self.pinned_project_reads {
+            registry.set_variant_reader(reader);
+        }
     }
 
     fn end_query(&self, context: &Arc<crate::analyzer::AnalyzerQueryContext>) {
+        if let Some(reads) = &self.pinned_project_reads {
+            reads.end_query(context);
+        }
         self.delegates
             .values()
             .for_each(|delegate| delegate.analyzer().end_query(context));
@@ -3804,17 +5946,8 @@ impl IAnalyzer for MultiAnalyzer {
 
     fn record_read(&self, key: crate::analyzer::read_ledger::ReadKey) {
         self.record_read_obligation(&key);
-        if crate::analyzer::i_analyzer::record_read_on_attribution_frame(&key)
-            || !IAnalyzer::read_ledger_attached(self)
-        {
-            return;
-        }
-        let contexts = self
-            .query_contexts
-            .lock()
-            .expect("multi-analyzer query context mutex poisoned")
-            .clone();
-        crate::analyzer::i_analyzer::record_read_on_active_ledgers(&contexts, key);
+        self.record_membership_obligation(&key);
+        self.record_membership_read(key);
     }
 
     fn record_read_obligation(&self, key: &crate::analyzer::ReadKey) {
@@ -3842,9 +5975,54 @@ impl IAnalyzer for MultiAnalyzer {
         }
     }
 
+    fn record_membership_obligation(&self, key: &crate::analyzer::ReadKey) {
+        match key {
+            crate::analyzer::ReadKey::File { language, .. } => {
+                if let Some(delegate) = self.delegates.get(language) {
+                    delegate.analyzer().record_membership_obligation(key);
+                }
+            }
+            crate::analyzer::ReadKey::Scope { languages, .. } => {
+                for language in languages.iter() {
+                    if let Some(delegate) = self.delegates.get(language) {
+                        delegate.analyzer().record_membership_obligation(key);
+                    }
+                }
+            }
+            crate::analyzer::ReadKey::Index { .. }
+            | crate::analyzer::ReadKey::PathAbsent { .. }
+            | crate::analyzer::ReadKey::Lookup { .. }
+            | crate::analyzer::ReadKey::Artifact { .. }
+            | crate::analyzer::ReadKey::Models(..)
+            | crate::analyzer::ReadKey::Policy { .. }
+            | crate::analyzer::ReadKey::Configuration(..)
+            | crate::analyzer::ReadKey::Epoch(..) => {}
+        }
+    }
+
+    fn record_membership_language_obligation(&self, language: crate::analyzer::Language) {
+        if let Some(delegate) = self.delegates.get(&language) {
+            delegate
+                .analyzer()
+                .record_membership_language_obligation(language);
+        }
+    }
+
     fn record_read_receipt(&self, keys: &Arc<[crate::analyzer::ReadKey]>) {
         let contexts = self.fallback_read_contexts();
         crate::analyzer::i_analyzer::record_receipt_on_active_ledgers(&contexts, keys);
+    }
+
+    fn record_read_snapshot(
+        &self,
+        receipt: &Arc<
+            dyn brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads<
+                    crate::analyzer::ReadKey,
+                >,
+        >,
+    ) {
+        let contexts = self.fallback_read_contexts();
+        crate::analyzer::i_analyzer::record_snapshot_on_active_ledgers(&contexts, receipt);
     }
 
     fn record_read_capture(&self, reads: &crate::analyzer::ReadLedger) {
@@ -3952,6 +6130,21 @@ impl IAnalyzer for MultiAnalyzer {
             .and_then(|delegate| delegate.analyzer().request_workspace_snapshots_for_reads())
     }
 
+    fn analyzer_store_for_reads(&self) -> Option<&Arc<crate::analyzer::store::AnalyzerStore>> {
+        let mut stores = self
+            .delegates
+            .values()
+            .filter_map(|delegate| delegate.analyzer().analyzer_store_for_reads());
+        let first = stores.next()?;
+        for other in stores {
+            assert!(
+                Arc::ptr_eq(first, other),
+                "MultiAnalyzer delegates must share one AnalyzerStore"
+            );
+        }
+        Some(first)
+    }
+
     fn read_ledger_attached(&self) -> bool {
         self.attached_read_ledgers.load(Ordering::Relaxed) > 0
     }
@@ -3994,6 +6187,23 @@ impl IAnalyzer for MultiAnalyzer {
         crate::analyzer::i_analyzer::current_query_context_value(|context| {
             context.cancellation().cloned()
         })
+    }
+
+    fn active_query_semantic_model_input(
+        &self,
+    ) -> Option<crate::analyzer::semantic_model::SemanticModelInput> {
+        let contexts = self
+            .query_contexts
+            .lock()
+            .expect("multi-analyzer query context mutex poisoned");
+        crate::analyzer::i_analyzer::registered_query_context_value(
+            |context| {
+                contexts
+                    .iter()
+                    .any(|registered| Arc::ptr_eq(registered, context))
+            },
+            |context| context.semantic_model_input(),
+        )
     }
 
     fn active_query_semantic_model_overlay_read(
@@ -4103,9 +6313,8 @@ impl IAnalyzer for MultiAnalyzer {
                 RelationalBatchOutcome::Complete(results) => results,
                 RelationalBatchOutcome::Cancelled => return RelationalBatchOutcome::Cancelled,
                 RelationalBatchOutcome::Failed(error) => {
-                    return RelationalBatchOutcome::Failed(RelationalBatchError::new(format!(
-                        "{language:?} relational definition projection failed: {}",
-                        error.message()
+                    return RelationalBatchOutcome::Failed(error.with_context(format!(
+                        "{language:?} relational definition projection failed"
                     )));
                 }
             };
@@ -4303,12 +6512,6 @@ impl IAnalyzer for MultiAnalyzer {
         self.delegate_for_file(file)
             .map(|delegate| delegate.analyzer().semantic_diagnostics(file, source))
             .unwrap_or_default()
-    }
-
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        self.delegates
-            .values()
-            .find_map(|delegate| delegate.analyzer().extract_call_receiver(reference))
     }
 
     fn import_statements(&self, file: &ProjectFile) -> Vec<String> {
@@ -4511,6 +6714,15 @@ impl IAnalyzer for MultiAnalyzer {
             .and_then(AnalyzerDelegate::import_analysis_provider)
     }
 
+    fn exact_receiver_dispatch_provider_for_file(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<&dyn crate::analyzer::i_analyzer::ExactReceiverDispatch> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .exact_receiver_dispatch_provider_for_file(file)
+    }
+
     fn type_hierarchy_provider(&self) -> Option<&dyn TypeHierarchyProvider> {
         self.any_delegate(|delegate| delegate.type_hierarchy_provider().is_some())
             .then_some(self as &dyn TypeHierarchyProvider)
@@ -4537,6 +6749,17 @@ impl IAnalyzer for MultiAnalyzer {
                     .analyzer()
                     .python_class_hierarchy_provider_for(declaration)
             })
+    }
+
+    /// Model ancestry is language-owned and not tied to one file, so the one
+    /// delegate that supplies it answers for the workspace.
+    fn python_model_ancestry_provider(
+        &self,
+    ) -> Option<&dyn crate::analyzer::usages::python_class_hierarchy::PythonModelAncestryProvider>
+    {
+        self.delegates
+            .values()
+            .find_map(|delegate| delegate.analyzer().python_model_ancestry_provider())
     }
 
     fn test_detection_provider(&self) -> Option<&dyn TestDetectionProvider> {
@@ -4667,6 +6890,9 @@ impl IAnalyzer for MultiAnalyzer {
         crate::analyzer::PersistedImportGraphRefreshOutcome,
         brokk_bifrost_store_api::error::StoreError,
     > {
+        if let Some(error) = self.source_publication_error() {
+            return Err(error.clone());
+        }
         let diagnostics = std::env::var_os("BIFROST_IMPORT_GRAPH_REFRESH_DIAGNOSTICS")
             .is_some_and(|value| value == "1");
         let refresh_started = std::time::Instant::now();
@@ -4774,6 +7000,16 @@ impl IAnalyzer for MultiAnalyzer {
             .collect::<HashSet<_>>();
         // The work this call consumed, reported whether or not a durable graph results, so
         // the caller charges its budget before any fallback (#14219).
+        // The exact-manifest hit below reuses a stored graph, so the selected
+        // configuration, listed or not, is verified and folded into the
+        // resolver identity first. An unverifiable input is reported and no
+        // stored graph is admitted.
+        if let Err(error) = context.import_graph_config_debug(&languages) {
+            return Ok(crate::analyzer::PersistedImportGraphRefreshOutcome {
+                error: Some(error.context("cannot verify the selected configuration inputs")),
+                ..Default::default()
+            });
+        }
         // The resolver identity every attempt must agree on. `sources` carry input
         // digests and binding surfaces computed under it; a changed identity means they
         // describe another resolver, so nothing is published from them.
@@ -5248,7 +7484,7 @@ impl IAnalyzer for MultiAnalyzer {
             {
                 return Some(Arc::new(RefusingRowReaderSource {
                     reason:
-                        brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen::jvm(
+                        brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::jvm(
                             "several JVM selection configurations",
                         ),
                 }));
@@ -5261,9 +7497,10 @@ impl IAnalyzer for MultiAnalyzer {
         let first = sources.next()?;
         if sources.any(|source| source.identity() != first.identity()) {
             Some(Arc::new(RefusingRowReaderSource {
-                reason: brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen::jvm(
-                    "several JVM row-owner providers",
-                ),
+                reason:
+                    brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::jvm(
+                        "several JVM row-owner providers",
+                    ),
             }))
         } else {
             Some(first)
@@ -5340,7 +7577,45 @@ impl IAnalyzer for MultiAnalyzer {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+type BeforeDelegateUpdate = Arc<dyn Fn(Language) + Send + Sync>;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BEFORE_DELEGATE_UPDATE: std::cell::RefCell<Option<BeforeDelegateUpdate>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl MultiAnalyzer {
+    /// Run a real mixed update with a deterministic Rust-before-Python
+    /// schedule. The callback runs immediately before each delegate starts.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_ordered_delegate_updates_for_test<T: Send>(
+        before: impl Fn(Language) + Send + Sync + 'static,
+        update: impl FnOnce() -> T + Send,
+    ) -> T {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("test delegate pool")
+            .install(|| {
+                struct ClearObserver;
+                impl Drop for ClearObserver {
+                    fn drop(&mut self) {
+                        BEFORE_DELEGATE_UPDATE.with_borrow_mut(|slot| {
+                            slot.take().expect("delegate observer installed");
+                        });
+                    }
+                }
+                BEFORE_DELEGATE_UPDATE.with_borrow_mut(|slot| {
+                    assert!(slot.replace(Arc::new(before)).is_none());
+                });
+                let _reset = ClearObserver;
+                update()
+            })
+    }
+
     pub(crate) fn update_with_delegate_reports(
         &self,
         changed_files: &BTreeSet<ProjectFile>,
@@ -5372,7 +7647,22 @@ impl MultiAnalyzer {
         let mut listing_read_error = None;
         let mut updated = without_project_reads(|| {
             // Maintenance inputs have no query owner, even on a request thread.
+            let listings =
+                brokk_bifrost_core::analyzer::carried_context::RequestListingsHandle::current();
             let _maintenance = brokk_bifrost_core::analyzer::carried_context::push(None);
+            let _listings =
+                brokk_bifrost_core::analyzer::carried_context::push_request_listings(&listings);
+            let generation = self.generation_snapshot.clone().map(|token| {
+                Arc::new(
+                    super::i_analyzer::AnalyzerQueryContext::with_generation_snapshot(Some(token)),
+                )
+            });
+            let _generation = generation.as_ref().map(|context| context.enter());
+            let _listings = generation.as_ref().map(|_| {
+                brokk_bifrost_core::analyzer::carried_context::push_current_request_state_with_listings(
+                    &listings,
+                )
+            });
             let carried_context =
                 brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
             let mut delegates = self.delegates.clone();
@@ -5395,7 +7685,7 @@ impl MultiAnalyzer {
                 Some(context) => {
                     let captured = match supplied_listing {
                         Some(listing) => (
-                            context.allowed_languages_for_files(listing.0.iter()),
+                            context.allowed_languages_for_files(listing.files().iter()),
                             listing.clone(),
                         ),
                         None => match context.project_listing() {
@@ -5448,9 +7738,15 @@ impl MultiAnalyzer {
                 .map(|proof| proof.lineage);
             let resolved_files = match (supplied_listing, &mut listing, &mut observed) {
                 (None, Some(listing), Some(observed)) => {
+                    let previous = self
+                        .generation_membership()
+                        .listing()
+                        .unwrap_or(&observed.listing)
+                        .clone();
                     match brokk_bifrost_core::analyzer::project::resolve_observed_update_paths_with_refresh(
-                        self.project(),
+                        self.build_context.as_ref().map_or(self.project(), |context| context.project().as_ref()),
                         changed_files,
+                        &previous,
                         observed,
                         &|file| {
                             self.delegates.values().any(|delegate| {
@@ -5465,7 +7761,7 @@ impl MultiAnalyzer {
                             *listing = observed.listing.clone();
                             if let Some(context) = &self.build_context {
                                 active_languages =
-                                    Some(context.allowed_languages_for_files(listing.0.iter()));
+                                    Some(context.allowed_languages_for_files(listing.files().iter()));
                             }
                             files
                         }
@@ -5485,7 +7781,7 @@ impl MultiAnalyzer {
                 .filter(|old| {
                     supplied_listing.is_some()
                         && listing.as_ref().is_some_and(|new| {
-                            Arc::ptr_eq(&old.0, &new.0) && Arc::ptr_eq(&old.1, &new.1)
+                            old.ptr_eq(new)
                         })
                 })
                 .map(|_| Arc::clone(self.generation_membership()))
@@ -5558,19 +7854,30 @@ impl MultiAnalyzer {
                 .filter(|language| !delegates.contains_key(language))
                 .collect::<BTreeSet<_>>();
             for language in missing_languages.iter().copied() {
-                let delegate = build_context
+                let delegate = match build_context
                     .as_ref()
                     .expect("missing languages require a workspace build context")
                     .build_delegate(language)
-                    .unwrap_or_else(|error| {
-                        panic!("failed to initialize {language:?} analyzer during update: {error}")
-                    });
+                {
+                    Ok(delegate) => delegate,
+                    Err(error) => {
+                        listing_read_error = Some(error);
+                        return self.clone();
+                    }
+                };
                 delegates.insert(language, delegate);
             }
 
-            let updated: Vec<(Language, AnalyzerDelegate, bool, UpdateEffects)> = delegates
-                .iter()
-                .collect::<Vec<_>>()
+            let ordered = delegates.iter().collect::<Vec<_>>();
+            #[cfg(any(test, feature = "test-support"))]
+            let before_delegate_update = BEFORE_DELEGATE_UPDATE.with_borrow(Clone::clone);
+            #[cfg(any(test, feature = "test-support"))]
+            let ordered = if before_delegate_update.is_some() {
+                ordered.into_iter().rev().collect::<Vec<_>>()
+            } else {
+                ordered
+            };
+            let updated: Vec<(Language, AnalyzerDelegate, bool, UpdateEffects)> = ordered
                 .into_par_iter()
                 .map(|(language, delegate)| {
                     carried_context.run(|| {
@@ -5625,6 +7932,10 @@ impl MultiAnalyzer {
                             {
                                 (*language, delegate.clone(), false, UpdateEffects::no_changes())
                             } else {
+                                #[cfg(any(test, feature = "test-support"))]
+                                if let Some(before) = &before_delegate_update {
+                                    before(*language);
+                                }
                                 let prepared = delegate.with_generation_membership(Arc::clone(&membership));
                                 let (inner, report) = prepared.inner.update_report(&relevant, listing.as_ref());
                                 (*language, AnalyzerDelegate { inner }, true, report)
@@ -5637,7 +7948,15 @@ impl MultiAnalyzer {
                 !missing_languages.is_empty() || updated.iter().any(|(_, _, changed, _)| *changed);
             let delegates = updated
                 .into_iter()
-                .map(|(language, delegate, _, report)| {
+                .map(|(language, delegate, changed, report)| {
+                    let delegate = delegate.with_generation_membership(Arc::clone(&membership));
+                    // Updates are event-driven; lazy refill avoids re-parsing or
+                    // re-indexing, while partial predicates kept missing input paths.
+                    let delegate = if !changed && !missing_languages.contains(&language) {
+                        delegate.dependency_inputs_changed()
+                    } else {
+                        delegate
+                    };
                     let retired = active_languages
                         .as_ref()
                         .is_some_and(|active| !active.contains(&language));
@@ -5650,10 +7969,7 @@ impl MultiAnalyzer {
                         observe(Some(language), &report);
                     }
                     effects.combine(report);
-                    (
-                        language,
-                        delegate.with_generation_membership(Arc::clone(&membership)),
-                    )
+                    (language, delegate)
                 })
                 .filter(|(language, _)| {
                     active_languages
@@ -5666,7 +7982,7 @@ impl MultiAnalyzer {
                 effects.combine(UpdateEffects::UnboundedSources("retired language delegate"));
             }
             if any_delegate_changed || retired_delegate {
-                return Self::new_with_build_context(
+                let mut updated = Self::new_with_build_context(
                     delegates,
                     self.derived_layer_budget_bytes,
                     build_context.clone(),
@@ -5676,13 +7992,19 @@ impl MultiAnalyzer {
                 // wrong. Carrying them across is what lets a Rust edit keep the JVM
                 // usage graph and a no-op update keep everything.
                 .with_snapshot_caches(self.snapshot_caches.carry_content_keyed_values_forward());
+                // The per-language listing is also carried across wrapper
+                // reconstruction. Each entry remains conditional on the new
+                // delegate's reader basis and store fence before adoption.
+                updated.analyzed_files_by_language = Arc::clone(&self.analyzed_files_by_language);
+                return updated;
             }
             // No delegate saw a relevant change, so every one of them was cloned
-            // and kept everything it had built.  Keeping the workspace-level
+            // and kept its source state. Keeping the workspace-level
             // derived-layer caches too matches that, and matches what a delegate's
             // own no-op update does.  The caches are generation-guarded, so nothing
             // stale can be served through them either way.
             Self {
+                generation_snapshot: self.generation_snapshot.clone(),
                 pending_updates: self.pending_updates.clone(),
                 full_refresh_pending: self.full_refresh_pending,
                 update_error: self.update_error.clone(),
@@ -5696,13 +8018,21 @@ impl MultiAnalyzer {
                 derived_layer_budget_bytes: self.derived_layer_budget_bytes,
                 query_contexts: Arc::new(Mutex::new(Vec::new())),
                 request_memo_owner_id: super::i_analyzer::next_request_memo_owner_id(),
+                inventory_listing_complete: std::sync::OnceLock::new(),
                 attached_read_ledgers: Arc::new(AtomicUsize::new(0)),
+                pinned_project_reads: None,
                 analyzed_files_by_language: Arc::clone(&self.analyzed_files_by_language),
                 resolve_definition_batch_with_source_call_count: Arc::clone(
                     &self.resolve_definition_batch_with_source_call_count,
                 ),
                 #[cfg(any(test, feature = "test-support"))]
+                jvm_reverse_group_builds: Arc::clone(&self.jvm_reverse_group_builds),
+                #[cfg(any(test, feature = "test-support"))]
                 operand_probe_action: Arc::clone(&self.operand_probe_action),
+                #[cfg(any(test, feature = "test-support"))]
+                before_listing_fill_hook: Arc::clone(&self.before_listing_fill_hook),
+                #[cfg(any(test, feature = "test-support"))]
+                before_listing_publish_hook: Arc::clone(&self.before_listing_publish_hook),
                 #[cfg(any(test, feature = "test-support"))]
                 empty_operand_probe_shortcut_count: Arc::clone(
                     &self.empty_operand_probe_shortcut_count,
@@ -5729,6 +8059,16 @@ impl MultiAnalyzer {
 
 #[cfg(any(test, feature = "test-support"))]
 impl crate::analyzer::AnalyzerTestHooks for MultiAnalyzer {
+    fn override_claim_receipt_for_test(&self, language: Language, receipt: Option<bool>) {
+        self.delegate_test_hooks()
+            .for_each(|hooks| hooks.override_claim_receipt_for_test(language, receipt));
+    }
+
+    fn mark_workspace_inventory_unaccounted_for_test(&self) {
+        self.delegate_test_hooks()
+            .for_each(|hooks| hooks.mark_workspace_inventory_unaccounted_for_test());
+    }
+
     fn record_empty_operand_probe_shortcut_for_test(&self) {
         self.empty_operand_probe_shortcut_count
             .fetch_add(1, Ordering::Relaxed);
@@ -5742,6 +8082,7 @@ impl crate::analyzer::AnalyzerTestHooks for MultiAnalyzer {
         let value = match action {
             crate::analyzer::OperandProbeTestAction::Cancel => 1,
             crate::analyzer::OperandProbeTestAction::IncompleteEmpty => 2,
+            crate::analyzer::OperandProbeTestAction::ReceiptOnlyEmpty => 3,
         };
         assert_eq!(self.operand_probe_action.swap(value, Ordering::AcqRel), 0);
     }
@@ -5753,6 +8094,7 @@ impl crate::analyzer::AnalyzerTestHooks for MultiAnalyzer {
             0 => None,
             1 => Some(crate::analyzer::OperandProbeTestAction::Cancel),
             2 => Some(crate::analyzer::OperandProbeTestAction::IncompleteEmpty),
+            3 => Some(crate::analyzer::OperandProbeTestAction::ReceiptOnlyEmpty),
             value => panic!("invalid operand probe test action {value}"),
         }
     }
@@ -5904,15 +8246,12 @@ impl crate::analyzer::AnalyzerTestHooks for MultiAnalyzer {
         self.sum_delegate_test_hook_counts(|hooks| hooks.bulk_candidate_hydration_count_for_test())
     }
 
-    fn reset_java_usage_evidence_cache_stats_for_test(&self) {
-        self.snapshot_caches
-            .reset_java_usage_evidence_stats_for_test();
+    fn reset_usage_evidence_cache_stats_for_test(&self) {
+        self.snapshot_caches.reset_usage_evidence_stats_for_test();
     }
 
-    fn java_usage_evidence_cache_stats_for_test(
-        &self,
-    ) -> crate::analyzer::JavaUsageEvidenceCacheStats {
-        self.snapshot_caches.java_usage_evidence().stats_for_test()
+    fn usage_evidence_cache_stats_for_test(&self) -> crate::analyzer::UsageEvidenceCacheStats {
+        self.snapshot_caches.usage_evidence().stats_for_test()
     }
 
     fn reset_workspace_path_scan_count_for_test(&self) {
@@ -5957,9 +8296,249 @@ impl crate::analyzer::AnalyzerTestHooks for MultiAnalyzer {
 }
 
 #[cfg(test)]
+mod single_flight_listing_tests {
+    //! A cancelled single-flight listing leader must not publish, and the
+    //! follower waiting on its flight must then retry and succeed.
+
+    use super::*;
+    use crate::analyzer::test_support::pinned_view_fixture;
+    use crate::analyzer::{AnalyzerQueryScope, TestProject};
+    use std::sync::Arc;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn single_flight_listing_leader_cancel_follower_retries_without_caching_partial() {
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.rb"), "def a\n  1\nend\n").unwrap();
+        std::fs::write(root.join("b.rb"), "def b\n  2\nend\n").unwrap();
+        let project: Arc<dyn crate::analyzer::Project> = Arc::new(TestProject::new(
+            root,
+            pinned_view_fixture::FIXTURE_LANGUAGE,
+        ));
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+            AnalyzerConfig::default().retention_budget_bytes(),
+        );
+        let workspace = crate::analyzer::WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+            project,
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .expect("the fixture workspace builds");
+        let crate::analyzer::WorkspaceAnalyzer::Multi(multi) = &workspace else {
+            panic!("the fixture builds one language delegate");
+        };
+        let key = LanguageCacheKey(pinned_view_fixture::FIXTURE_LANGUAGE);
+        let cache = Arc::clone(&multi.analyzed_files_by_language);
+
+        let token_a = crate::CancellationToken::new();
+        let token_b = crate::CancellationToken::new();
+        let leader_entered_fill = Arc::new(Barrier::new(2));
+        let leader_in_fill = Arc::new(AtomicBool::new(false));
+        let leader_derived = Arc::new(AtomicBool::new(false));
+
+        // 1. The leader proves it entered `fill_language_listing` before its
+        //    acquisition; the main thread waits with it, so the leader is
+        //    provably inside its fill.
+        let fill_barrier = Arc::clone(&leader_entered_fill);
+        let fill_entered = Arc::clone(&leader_in_fill);
+        multi.set_before_listing_fill_hook_for_test(move || {
+            fill_entered.store(true, Ordering::SeqCst);
+            fill_barrier.wait();
+        });
+        // 2. Once the leader has derived, it holds the flight until a follower
+        //    is waiting on it, and then cancels its own operation before any
+        //    publication. Both conditions are observed, not timed.
+        let publish_leader_derived = Arc::clone(&leader_derived);
+        let publish_cache = Arc::clone(&cache);
+        let publish_key = key;
+        let leader_token = token_a.clone();
+        multi.set_before_listing_publish_hook_for_test(move || {
+            publish_leader_derived.store(true, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while publish_cache.waiters_for_test(&publish_key) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no follower joined the listing flight"
+                );
+                std::thread::yield_now();
+            }
+            leader_token.cancel();
+        });
+
+        // Each request has its own request memos; only the single-flight cache
+        // is shared, which is exactly the path under test.
+        let follower_workspace = workspace.clone();
+        let (leader_listing, follower_listing) = std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                let _scope = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &token_a);
+                workspace.analyzer().analyzed_files()
+            });
+            let entry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while !leader_in_fill.load(Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < entry_deadline,
+                    "the leader never entered fill_language_listing"
+                );
+                std::thread::yield_now();
+            }
+            leader_entered_fill.wait();
+            while !leader_derived.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            let follower = scope.spawn(|| {
+                let _scope =
+                    AnalyzerQueryScope::with_cancellation(follower_workspace.analyzer(), &token_b);
+                follower_workspace.analyzer().analyzed_files()
+            });
+            (
+                leader.join().expect("the cancelled leader returns"),
+                follower.join().expect("the follower returns"),
+            )
+        });
+        assert!(
+            leader_listing.is_empty(),
+            "a cancelled leader reports no listing: {leader_listing:?}"
+        );
+        let names = |files: &[crate::analyzer::ProjectFile]| {
+            let mut names = files
+                .iter()
+                .map(|file| {
+                    file.rel_path()
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names(&follower_listing),
+            ["a.rb", "b.rb"],
+            "the follower retries as its own leader and answers completely"
+        );
+
+        // The cached value is the follower's complete listing, never the
+        // cancelled leader's empty one.
+        let cached = cache
+            .get_ready(&key, &token_b)
+            .expect("the follower's complete listing is cached");
+        assert_eq!(
+            names(&cached.files),
+            ["a.rb", "b.rb"],
+            "a cancelled leader must not cache its partial answer"
+        );
+    }
+
+    #[test]
+    fn warm_listing_is_reused_after_empty_update_across_fresh_request_scopes() {
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.rb"), "def a\n  1\nend\n").unwrap();
+        let project: Arc<dyn crate::analyzer::Project> = Arc::new(TestProject::new(
+            root,
+            pinned_view_fixture::FIXTURE_LANGUAGE,
+        ));
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+            AnalyzerConfig::default().retention_budget_bytes(),
+        );
+        let workspace = crate::analyzer::WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+            project,
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .expect("the fixture workspace builds");
+        let first_listing = {
+            let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+            workspace.analyzer().analyzed_files()
+        };
+        assert_eq!(first_listing.len(), 1);
+
+        let updated = workspace.update(&BTreeSet::new());
+        let crate::analyzer::WorkspaceAnalyzer::Multi(multi) = &updated else {
+            panic!("the fixture builds one language delegate");
+        };
+
+        let cold_fill_observed = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&cold_fill_observed);
+        multi.set_before_listing_fill_hook_for_test(move || {
+            observed.store(true, Ordering::SeqCst);
+        });
+
+        let second_listing = {
+            let _scope = AnalyzerQueryScope::new(updated.analyzer());
+            updated.analyzer().analyzed_files()
+        };
+        assert_eq!(second_listing, first_listing);
+        assert!(
+            !cold_fill_observed.load(Ordering::SeqCst),
+            "the updated workspace reuses its warm listing"
+        );
+
+        // A separate scope cannot satisfy the query from the previous request's memo.
+        let third_listing = {
+            let _scope = AnalyzerQueryScope::new(updated.analyzer());
+            updated.analyzer().analyzed_files()
+        };
+        assert_eq!(third_listing, first_listing);
+        assert!(
+            !cold_fill_observed.load(Ordering::SeqCst),
+            "a fresh request scope still reuses the cached listing"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17774: maintenance fan-out leaked reads into a request ledger"
+    )]
+    fn maintenance_fanout_detaches_request_read_ledger() {
+        use crate::analyzer::i_analyzer::AnalyzerQueryScope;
+        use crate::analyzer::read_ledger::{ReadKey, ReadLedger};
+        use crate::analyzer::semantic::ids::StableDigest;
+        let root = tempfile::tempdir().unwrap();
+        let delegate = crate::analyzer::packs_document::tests::CatalogWorkspace {
+            project: Arc::new(crate::TestProject::new(root.path(), Language::Java)),
+            language: Language::Java,
+            index: None,
+            definitions: Vec::new(),
+            complete_symbol_index: false,
+        };
+        let analyzer = MultiAnalyzer::new(BTreeMap::from([(
+            Language::Java,
+            AnalyzerDelegate::new(delegate),
+        )]));
+        let ledger = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+        let maintenance = ReadKey::Configuration(StableDigest::sha256(b"maintenance"));
+        let control = ReadKey::Configuration(StableDigest::sha256(b"request"));
+        let ran = AtomicBool::new(false);
+        analyzer.warm_each_delegate(|_| {
+            ran.store(true, Ordering::SeqCst);
+            analyzer.record_read(maintenance.clone());
+        });
+        analyzer.record_read(control.clone());
+        assert!(ran.load(Ordering::SeqCst));
+        let keys = ledger.keys();
+        assert!(
+            keys.contains(&control),
+            "request read must reach the ledger"
+        );
+        assert!(
+            !keys.contains(&maintenance),
+            "maintenance read leaked: {keys:?}"
+        );
+    }
 
     struct Provider {
         language: Language,
@@ -6053,6 +8632,94 @@ mod tests {
         assert_eq!(scala.entries.load(Ordering::SeqCst), 1);
         assert!(!java.active.load(Ordering::SeqCst));
         assert!(!scala.active.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16342: a pinned mixed-language workspace read only its first delegate's files"
+    )]
+    fn mixed_language_pinned_view_reads_every_delegates_files() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        use crate::analyzer::languages::LanguageSupport as _;
+        use crate::analyzer::test_support::pinned_view_fixture;
+        use crate::analyzer::tree_sitter_analyzer::ephemeral_store_context_with_budget;
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, FilesystemProject};
+
+        const SOURCE_A: &str = "def a_target\n  1\nend\n";
+        const SOURCE_B: &str = "def b_target\n  2\nend\n";
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.rb"), SOURCE_A).unwrap();
+        std::fs::write(root.join("b.rb"), SOURCE_B).unwrap();
+
+        let config = AnalyzerConfig::default();
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let files: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        // A production workspace builds every delegate from its one store
+        // context, and a pinned path index requires that single store.
+        let workspace_context =
+            ephemeral_store_context_with_budget(files.as_ref(), &config, &budget)
+                .expect("the workspace's ephemeral store opens");
+        let build_delegate = |files: &[&str]| {
+            let project: Arc<dyn Project> = Arc::new(FileSetProject::new(
+                root.clone(),
+                files.iter().copied().map(std::path::PathBuf::from),
+            ));
+            let context = crate::analyzer::tree_sitter_analyzer::store_context_from_shared_store(
+                project.as_ref(),
+                Arc::clone(&workspace_context.store),
+                true,
+            );
+            pinned_view_fixture::FixtureSupport
+                .build_analyzer(project, config.clone(), context, None)
+                .expect("the fixture delegate builds")
+        };
+        // Each delegate owns exactly one of the two files, as a mixed-language
+        // workspace would index each language's files in its own delegate.
+        let delegate_a = build_delegate(&["a.rb"]);
+        let delegate_b = build_delegate(&["b.rb"]);
+        let build_context = Arc::new(WorkspaceBuildContext::new(
+            Arc::clone(&files),
+            config.clone(),
+            workspace_context,
+            None,
+        ));
+        let mut analyzer = MultiAnalyzer::new_for_workspace(
+            BTreeMap::from([(Language::Ruby, delegate_a), (Language::Java, delegate_b)]),
+            build_context,
+        );
+        let file_a = ProjectFile::new(root.clone(), "a.rb");
+        let file_b = ProjectFile::new(root.clone(), "b.rb");
+
+        analyzer
+            .pin_source_bytes_for_view(&budget, &crate::CancellationToken::new())
+            .expect("an uncancelled pin succeeds");
+        assert!(
+            analyzer
+                .delegates
+                .values()
+                .all(|delegate| delegate.pinned_delegate_sources().is_some()),
+            "every delegate pins its own identity source"
+        );
+        // The successor generation overwrites one file and deletes the other
+        // after the pin; neither may change what the composite view answers.
+        std::fs::write(root.join("a.rb"), "def a_successor\nend\n").unwrap();
+        std::fs::remove_file(root.join("b.rb")).unwrap();
+        let workspace = WorkspaceAnalyzer::Multi(Box::new(analyzer));
+
+        let snapshot_a = workspace
+            .analyzer()
+            .project()
+            .read_source_snapshot(&file_a)
+            .expect("the first delegate's file stays pinned");
+        assert_eq!(snapshot_a.source(), SOURCE_A);
+        let snapshot_b = workspace
+            .analyzer()
+            .project()
+            .read_source_snapshot(&file_b)
+            .expect("the composite project answers the second delegate's file");
+        assert_eq!(snapshot_b.source(), SOURCE_B);
     }
 }
 

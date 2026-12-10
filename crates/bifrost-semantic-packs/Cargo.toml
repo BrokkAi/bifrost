@@ -20,9 +20,10 @@ name = "brokk_bifrost_semantic_packs"
 [features]
 default = []
 release-tooling = [
-    "dep:brokk-bifrost-tools",
+    "dep:brokk-bifrost-language-registry",
     "dep:brokk-bifrost-policy",
     "dep:brokk-bifrost-rql",
+    "dep:brokk-bifrost-store",
     "dep:semver",
     "dep:serde",
     "dep:serde_json",
@@ -50,24 +51,29 @@ download = [
 [[bin]]
 name = "bifrost-semantic-pack"
 path = "src/bin/bifrost-semantic-pack.rs"
+test = false
 required-features = ["release-tooling"]
 
 [dependencies]
-brokk-bifrost-policy = { path = "../bifrost-policy", version = "=0.15.5", optional = true }
-brokk-bifrost-rql = { path = "../bifrost-rql", version = "=0.15.5", optional = true }
-brokk-bifrost-jvm-analysis = { path = "../bifrost-jvm-analysis", version = "=0.15.5" }
-brokk-bifrost-rust-analysis = { path = "../bifrost-rust-analysis", version = "=0.15.5" }
-brokk-bifrost-go-analysis = { path = "../bifrost-go-analysis", version = "=0.15.5" }
-brokk-bifrost-php-analysis = { path = "../bifrost-php-analysis", version = "=0.15.5" }
-brokk-bifrost-python-analysis = { path = "../bifrost-python-analysis", version = "=0.15.5" }
-brokk-bifrost-ruby-analysis = { path = "../bifrost-ruby-analysis", version = "=0.15.5" }
-brokk-bifrost-csharp-analysis = { path = "../bifrost-csharp-analysis", version = "=0.15.5" }
-brokk-bifrost-js-ts-analysis = { path = "../bifrost-js-ts-analysis", version = "=0.15.5" }
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5" }
-brokk-bifrost-flow = { path = "../bifrost-flow", version = "=0.15.5" }
+brokk-bifrost-policy = { path = "../bifrost-policy", version = "=0.16.0", optional = true }
+brokk-bifrost-rql = { path = "../bifrost-rql", version = "=0.16.0", optional = true }
+brokk-bifrost-jvm-analysis = { path = "../bifrost-jvm-analysis", version = "=0.16.0" }
+brokk-bifrost-rust-analysis = { path = "../bifrost-rust-analysis", version = "=0.16.0" }
+brokk-bifrost-go-analysis = { path = "../bifrost-go-analysis", version = "=0.16.0" }
+brokk-bifrost-php-analysis = { path = "../bifrost-php-analysis", version = "=0.16.0" }
+brokk-bifrost-python-analysis = { path = "../bifrost-python-analysis", version = "=0.16.0" }
+brokk-bifrost-ruby-analysis = { path = "../bifrost-ruby-analysis", version = "=0.16.0" }
+brokk-bifrost-csharp-analysis = { path = "../bifrost-csharp-analysis", version = "=0.16.0" }
+brokk-bifrost-js-ts-analysis = { path = "../bifrost-js-ts-analysis", version = "=0.16.0" }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0" }
+# The release-tooling binary links analysis outside its test-support feature,
+# which no longer carries the store provider. This edge and the lib.rs anchor
+# keep __brokk_bifrost_store_backend_v1 in that binary's link graph (#16607).
+brokk-bifrost-store = { path = "../bifrost-store", version = "=0.16.0", optional = true }
+brokk-bifrost-flow = { path = "../bifrost-flow", version = "=0.16.0" }
 # The bifrost-semantic-pack binary links the complete language table, which
-# only brokk-bifrost-tools defines.
-brokk-bifrost-tools = { path = "../bifrost-tools", version = "=0.15.5", optional = true }
+# only brokk-bifrost-language-registry defines.
+brokk-bifrost-language-registry = { path = "../bifrost-language-registry", version = "=0.16.0", optional = true }
 semver = { version = "1.0.28", optional = true }
 serde = { version = "1.0.228", features = ["derive"], optional = true }
 serde_json = { version = "1.0.145", optional = true }
@@ -76,26 +82,26 @@ serde-saphyr = { version = "0.0.29", default-features = false, features = [
 ], optional = true }
 sha2 = { version = "0.11", optional = true }
 tree-sitter = { version = "0.25.10", optional = true }
-tree-sitter-rust = { package = "brokk-tree-sitter-rust", version = "=0.24.7", optional = true }
+tree-sitter-rust = { package = "brokk-tree-sitter-rust", version = "=0.24.8", optional = true }
 tempfile = { version = "3.23.0", optional = true }
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"], optional = true }
 tar = { version = "0.4.44", default-features = false, optional = true }
 ureq = { version = "3.4.0", default-features = false, features = ["rustls"], optional = true }
-zip = { version = "9.0.3", default-features = false, features = ["deflate-flate2", "deflate-zopfli"], optional = true }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2", "deflate-zopfli"], optional = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
-brokk-bifrost-jvm-analysis = { path = "../bifrost-jvm-analysis", version = "=0.15.5", features = ["test-support"] }
-brokk-bifrost-python-analysis = { path = "../bifrost-python-analysis", version = "=0.15.5", features = ["test-support"] }
-brokk-bifrost-js-ts-analysis = { path = "../bifrost-js-ts-analysis", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-jvm-analysis = { path = "../bifrost-jvm-analysis", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-python-analysis = { path = "../bifrost-python-analysis", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-js-ts-analysis = { path = "../bifrost-js-ts-analysis", version = "=0.16.0", features = ["test-support"] }
 
-brokk-bifrost-tools = { path = "../bifrost-tools", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-language-registry = { path = "../bifrost-language-registry", version = "=0.16.0", features = ["test-support"] }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0", features = ["test-support"] }
 jsonschema = { version = "0.48.0", default-features = false }
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 tempfile = "3.23.0"
-zip = { version = "9.0.3", default-features = false, features = ["deflate-flate2", "deflate-zopfli"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2", "deflate-zopfli"] }
 
 [lints]
 workspace = true

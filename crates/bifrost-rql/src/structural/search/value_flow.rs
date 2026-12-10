@@ -1,4 +1,5 @@
 use super::{DerivationExecutionCause, EXECUTION_DEPENDENT, Incompleteness};
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
 use std::sync::Arc;
 
@@ -23,7 +24,6 @@ use crate::analyzer::semantic::{
     ProgramPointHandle, SemanticBudget, SemanticExecutionBudget, SemanticLocator, SemanticRequest,
     WorkspaceIcfgProvider,
 };
-use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use crate::analyzer::workspace::CompositionReadiness;
 use crate::analyzer::{ProjectFile, WorkspaceAnalyzer};
 use crate::cancellation::CancellationToken;
@@ -31,18 +31,28 @@ use crate::hash::HashMap;
 use crate::structural::analysis_context::{
     QueryAnalysisContext, QueryAnalysisContextError, ValueFlowPlanRef,
 };
-use brokk_bifrost_flow::composition::UnitCompositionProvider;
-use brokk_bifrost_flow::dataflow::{
-    DataflowRequest, FactId, PathQuality, SemanticInputStatus, SolverBudget, SolverTermination,
-    WitnessReconstructionLimits, WitnessRetentionLimits,
-};
-use brokk_bifrost_flow::taint::compose::{CompositionBudget, search_value_flow};
-use brokk_bifrost_flow::value_flow::{
-    ValueFlowCache, ValueFlowCarrierKey, ValueFlowMayStatus, ValueFlowMeeting,
-    ValueFlowObservationPhase, ValueFlowPlan, ValueFlowPortKey, ValueFlowScopedRootKind,
-    ValueFlowSelectorKey, ValueFlowSourceSpec, ValueFlowSummaryResult,
-    solve_value_flow_with_witnesses,
-};
+use brokk_bifrost_flow_api::dataflow::FactId;
+use brokk_bifrost_flow_api::dataflow::budget::DataflowRequest;
+use brokk_bifrost_flow_api::dataflow::budget::SolverBudget;
+use brokk_bifrost_flow_api::dataflow::budget::SolverTermination;
+use brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus;
+use brokk_bifrost_flow_api::dataflow::quality::PathQuality;
+use brokk_bifrost_flow_api::dataflow::witness::WitnessReconstructionLimits;
+use brokk_bifrost_flow_api::dataflow::witness::WitnessRetentionLimits;
+use brokk_bifrost_flow_api::value_flow::model::ValueFlowCarrierKey;
+use brokk_bifrost_flow_api::value_flow::model::ValueFlowObservationPhase;
+use brokk_bifrost_flow_api::value_flow::model::ValueFlowPortKey;
+use brokk_bifrost_flow_api::value_flow::model::ValueFlowScopedRootKind;
+use brokk_bifrost_flow_api::value_flow::model::ValueFlowSelectorKey;
+use brokk_bifrost_flow_api::value_flow::model::ValueFlowSourceSpec;
+use brokk_bifrost_flow_api::value_flow::result::ValueFlowMayStatus;
+use brokk_bifrost_flow_api::value_flow::result::ValueFlowMeeting;
+use brokk_bifrost_flow_lib::composition::UnitCompositionProvider;
+use brokk_bifrost_flow_lib::taint::compose::CompositionBudget;
+use brokk_bifrost_flow_lib::taint::compose::search_value_flow;
+use brokk_bifrost_flow_lib::value_flow::plan::ValueFlowPlan;
+use brokk_bifrost_flow_lib::value_flow::provider::ValueFlowCache;
+use brokk_bifrost_flow_lib::value_flow::result::ValueFlowSummaryResult;
 use brokk_bifrost_rql::WitnessTraversal;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -207,14 +217,16 @@ impl ValueFlowQueryState {
         max_materialized_files: usize,
         max_endpoints: usize,
         cancellation: &CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Vec<SemanticFlowEndpointValue> {
         let Some(analysis_context) = analysis_context else {
             push_deduplicated_diagnostic(
                 &mut self.diagnostics,
                 CodeQueryDiagnosticCode::UnresolvedValueFlowPlanReference,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!("value-flow plan reference `{plan_ref}` was not supplied by the host"),
+                brokk_bifrost_core::bounded_prose!(
+                    "value-flow plan reference `{plan_ref}` was not supplied by the host"
+                ),
             );
             return Vec::new();
         };
@@ -224,7 +236,9 @@ impl ValueFlowQueryState {
                 &mut self.diagnostics,
                 CodeQueryDiagnosticCode::UnresolvedValueFlowPlanReference,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!("value-flow plan reference `{plan_ref}` is not registered"),
+                brokk_bifrost_core::bounded_prose!(
+                    "value-flow plan reference `{plan_ref}` is not registered"
+                ),
             );
             return Vec::new();
         };
@@ -251,10 +265,8 @@ impl ValueFlowQueryState {
         let plan = Arc::clone(registration.plan());
         let plan_digest = plan.public_fingerprint().to_string();
         let root = plan.root().clone();
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
-            workspace,
-            active_semantic_model_snapshot,
-        );
+        let provider =
+            WorkspaceIcfgProvider::with_semantic_model_input(workspace, semantic_model_input);
         let engine = match select_value_flow_engine(workspace, &plan, self.witness_requested) {
             Ok(engine) => engine,
             Err(error) => {
@@ -263,7 +275,7 @@ impl ValueFlowQueryState {
                     &mut self.diagnostics,
                     CodeQueryDiagnosticCode::ValueFlowProviderFailed,
                     Incompleteness::Operational(DerivationExecutionCause::Provider),
-                    format!("value-flow readiness failed: {error}"),
+                    brokk_bifrost_core::bounded_prose!("value-flow readiness failed: {error}"),
                 );
                 return Vec::new();
             }
@@ -321,14 +333,15 @@ impl ValueFlowQueryState {
                 };
                 let mut solver_budget = SolverBudget::new(limits.solver_work);
                 let mut request = DataflowRequest::new(&mut solver_budget, cancellation);
-                let solved = match solve_value_flow_with_witnesses(
-                    &root,
-                    &provider,
-                    &plan,
-                    retention,
-                    semantic_budget,
-                    &mut request,
-                ) {
+                let solved = match brokk_bifrost_flow_lib::engine::engine()
+                    .solve_value_flow_with_witnesses(
+                        &root,
+                        &provider,
+                        &plan,
+                        retention,
+                        semantic_budget,
+                        &mut request,
+                    ) {
                     Ok(solved) => solved,
                     Err(error) => {
                         self.work.failed_solves = self.work.failed_solves.saturating_add(1);
@@ -345,7 +358,9 @@ impl ValueFlowQueryState {
                             &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::ValueFlowProviderFailed,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
-                            format!("value-flow analysis failed: {error}"),
+                            brokk_bifrost_core::bounded_prose!(
+                                "value-flow analysis failed: {error}"
+                            ),
                         );
                         replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
                         self.cache.insert(
@@ -377,7 +392,9 @@ impl ValueFlowQueryState {
                             &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::Cancelled,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
-                            "value-flow solver was cancelled".to_string(),
+                            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                                "value-flow solver was cancelled",
+                            ),
                         );
                     }
                     SolverTermination::ExceededBudget(exceeded) => {
@@ -396,7 +413,7 @@ impl ValueFlowQueryState {
                             &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::ValueFlowSolverBudgetExhausted,
                             Incompleteness::Operational(DerivationExecutionCause::Budget),
-                            exceeded.to_string(),
+                            brokk_bifrost_core::bounded_prose!("{exceeded}"),
                         );
                     }
                 }
@@ -411,7 +428,9 @@ impl ValueFlowQueryState {
                         &mut solve_diagnostics,
                         CodeQueryDiagnosticCode::ValueFlowAnalysisPartial,
                         Incompleteness::Operational(DerivationExecutionCause::Provider),
-                        "value-flow analysis retained incomplete semantic evidence".to_string(),
+                        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                            "value-flow analysis retained incomplete semantic evidence",
+                        ),
                     );
                 }
                 let analysis = Arc::new(ValueFlowAnalysisResult {
@@ -452,11 +471,12 @@ impl ValueFlowQueryState {
         max_endpoints: usize,
         cancellation: &CancellationToken,
     ) -> Vec<SemanticFlowEndpointValue> {
-        let provider = brokk_bifrost_flow::value_flow::WorkspaceValueFlowProvider::with_oracle(
-            icfg.oracle().clone(),
-            icfg.behavior_identity(),
-            ValueFlowCache::new(limits.max_retained_bytes as u64),
-        );
+        let provider =
+            brokk_bifrost_flow_lib::value_flow::provider::WorkspaceValueFlowProvider::with_oracle(
+                icfg.oracle().clone(),
+                icfg.behavior_identity(),
+                ValueFlowCache::new(limits.max_retained_bytes as u64),
+            );
         let composition = UnitCompositionProvider::new(
             workspace,
             provider,
@@ -479,7 +499,7 @@ impl ValueFlowQueryState {
                     &mut self.diagnostics,
                     CodeQueryDiagnosticCode::ValueFlowProviderFailed,
                     Incompleteness::Operational(DerivationExecutionCause::Provider),
-                    format!("value-flow composition failed: {error}"),
+                    brokk_bifrost_core::bounded_prose!("value-flow composition failed: {error}"),
                 );
                 return Vec::new();
             }
@@ -493,9 +513,13 @@ impl ValueFlowQueryState {
                 &mut self.diagnostics,
                 CodeQueryDiagnosticCode::ValueFlowAnalysisPartial,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!(
-                    "value-flow composition retained incomplete evidence: {:?}",
-                    outcome.incomplete
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                    format_args!(
+                        "value-flow composition retained incomplete evidence: {:?}",
+                        outcome.incomplete
+                    ),
+                    format_args!("value-flow composition retained incomplete evidence"),
+                    outcome.incomplete.iter(),
                 ),
             );
         }
@@ -651,7 +675,7 @@ impl ValueFlowQueryState {
                     // of one existential answer for each source/sink pair.
                     // Keep every original meeting for its own witnesses.
                     let mut groups: Vec<(
-                        brokk_bifrost_flow::value_flow::ValueFlowSourceId,
+                        brokk_bifrost_flow_lib::value_flow::ValueFlowSourceId,
                         Vec<ValueFlowMeeting>,
                     )> = Vec::new();
                     for meeting in meetings {
@@ -897,7 +921,7 @@ impl ValueFlowQueryState {
                     &mut self.diagnostics,
                     CodeQueryDiagnosticCode::ValueFlowWitnessTruncated,
                     Incompleteness::Operational(DerivationExecutionCause::Budget),
-                    format!(
+                    brokk_bifrost_core::bounded_prose!(
                         "value-flow witness projection omitted at least {removed_steps} step(s)"
                     ),
                 );
@@ -915,7 +939,7 @@ impl ValueFlowQueryState {
                     &mut self.diagnostics,
                     CodeQueryDiagnosticCode::ValueFlowWitnessTruncated,
                     Incompleteness::Operational(DerivationExecutionCause::Budget),
-                    format!(
+                    brokk_bifrost_core::bounded_prose!(
                         "value-flow witness reconstruction or retention omitted at least {} step(s)",
                         witness.omitted_steps_lower_bound()
                     ),
@@ -982,7 +1006,7 @@ impl ValueFlowQueryState {
             &mut self.diagnostics,
             CodeQueryDiagnosticCode::PipelineBudgetExhausted,
             Incompleteness::Operational(DerivationExecutionCause::Budget),
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "value-flow endpoint projection omitted at least {omitted_lower_bound} endpoint(s)"
             ),
         );
@@ -999,7 +1023,7 @@ impl ValueFlowQueryState {
             &mut self.diagnostics,
             CodeQueryDiagnosticCode::ValueFlowWitnessTruncated,
             Incompleteness::Operational(DerivationExecutionCause::Budget),
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "value-flow request witness budget omitted at least {omitted_lower_bound} witness(es)"
             ),
         );
@@ -1015,7 +1039,7 @@ impl ValueFlowQueryState {
                 diagnostics,
                 CodeQueryDiagnosticCode::ValueFlowCapabilityUnsupported,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "value-flow analysis requires unsupported semantic capability `{}`",
                     capability.label()
                 ),
@@ -1026,14 +1050,19 @@ impl ValueFlowQueryState {
                     diagnostics,
                     CodeQueryDiagnosticCode::SemanticBudgetExhausted,
                     Incompleteness::Operational(DerivationExecutionCause::Budget),
-                    format!("value-flow semantic input exceeded its budget: {exceeded}"),
+                    brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                        brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE,
+                        format_args!("value-flow semantic input exceeded its budget: {exceeded}"),
+                    ),
                 );
             }
             SemanticInputStatus::Cancelled => push_deduplicated_diagnostic(
                 diagnostics,
                 CodeQueryDiagnosticCode::Cancelled,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                "value-flow semantic input materialization was cancelled".to_string(),
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "value-flow semantic input materialization was cancelled",
+                ),
             ),
             SemanticInputStatus::Ambiguous
             | SemanticInputStatus::Unknown
@@ -1041,7 +1070,10 @@ impl ValueFlowQueryState {
                 diagnostics,
                 CodeQueryDiagnosticCode::ValueFlowAnalysisPartial,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!("value-flow semantic input is {}", status.label()),
+                brokk_bifrost_core::bounded_prose!(
+                    "value-flow semantic input is {}",
+                    status.label()
+                ),
             ),
             SemanticInputStatus::Complete => {}
         }
@@ -1074,7 +1106,14 @@ impl ValueFlowQueryState {
             &mut self.diagnostics,
             code,
             super::context_error_incompleteness(&error),
-            error.to_string(),
+            brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                if code == CodeQueryDiagnosticCode::SemanticBudgetExhausted {
+                    brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE
+                } else {
+                    0
+                },
+                format_args!("{error}"),
+            ),
         );
     }
 
@@ -1449,7 +1488,7 @@ trait FlowEventSpec {
     fn locator(&self) -> &SemanticLocator;
     fn ordinal(&self) -> u32;
     fn phase_label(&self) -> &'static str;
-    fn carrier(&self) -> &brokk_bifrost_flow::value_flow::ValueFlowCarrier;
+    fn carrier(&self) -> &brokk_bifrost_flow_api::value_flow::model::ValueFlowCarrier;
 }
 
 impl FlowEventSpec for ValueFlowSourceSpec {
@@ -1465,12 +1504,12 @@ impl FlowEventSpec for ValueFlowSourceSpec {
         phase_label(self.phase())
     }
 
-    fn carrier(&self) -> &brokk_bifrost_flow::value_flow::ValueFlowCarrier {
+    fn carrier(&self) -> &brokk_bifrost_flow_api::value_flow::model::ValueFlowCarrier {
         ValueFlowSourceSpec::carrier(self)
     }
 }
 
-impl FlowEventSpec for brokk_bifrost_flow::value_flow::ValueFlowSinkSpec {
+impl FlowEventSpec for brokk_bifrost_flow_api::value_flow::model::ValueFlowSinkSpec {
     fn locator(&self) -> &SemanticLocator {
         self.key().site()
     }
@@ -1483,8 +1522,8 @@ impl FlowEventSpec for brokk_bifrost_flow::value_flow::ValueFlowSinkSpec {
         phase_label(self.phase())
     }
 
-    fn carrier(&self) -> &brokk_bifrost_flow::value_flow::ValueFlowCarrier {
-        brokk_bifrost_flow::value_flow::ValueFlowSinkSpec::carrier(self)
+    fn carrier(&self) -> &brokk_bifrost_flow_api::value_flow::model::ValueFlowCarrier {
+        brokk_bifrost_flow_api::value_flow::model::ValueFlowSinkSpec::carrier(self)
     }
 }
 
@@ -1502,7 +1541,7 @@ fn endpoint_id(
     plan_ref: &ValueFlowPlanRef,
     plan_digest: &str,
     source: &ValueFlowSourceSpec,
-    sink: &brokk_bifrost_flow::value_flow::ValueFlowSinkSpec,
+    sink: &brokk_bifrost_flow_api::value_flow::model::ValueFlowSinkSpec,
 ) -> String {
     let mut digest = LengthDelimitedDigest::new(b"bifrost.code_query.flow_endpoint.v2");
     digest.push(plan_ref.to_string().as_bytes());
@@ -1708,7 +1747,7 @@ fn public_path_quality(quality: PathQuality) -> CodeQuerySemanticEvidence {
 
 pub(crate) fn public_witness_step(
     workspace: &WorkspaceAnalyzer,
-    step: &brokk_bifrost_flow::dataflow::SummaryWitnessStep,
+    step: &brokk_bifrost_flow_api::dataflow::witness::SummaryWitnessStep,
 ) -> CodeQueryFlowWitnessStep {
     let kind = map_witness_step_kind(
         step.kind(),

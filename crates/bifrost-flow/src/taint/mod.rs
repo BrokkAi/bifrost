@@ -2,12 +2,12 @@
 
 mod attributed;
 mod barriers;
-mod client;
-pub mod compose;
-mod finding;
+pub mod client;
+pub use brokk_bifrost_flow_lib::taint::compose;
+pub mod finding;
 mod model;
-pub mod output_product;
-mod plan;
+pub use brokk_bifrost_flow_lib::taint::output_product;
+pub mod plan;
 mod planned;
 mod production;
 mod summary;

@@ -6,7 +6,7 @@
 
 use crate::analyzer::semantic::cfg_algorithms::{GenKillFacts, ReachingSets};
 use crate::analyzer::semantic::{
-    MoveInvalidation, MoveOutFact, MoveOutState, ProcedureSemantics, ProgramPointId,
+    MoveInvalidation, MoveOutFact, MoveOutState, ProcedureBody, ProcedureSemantics, ProgramPointId,
     SemanticEffect, SemanticEvent, SemanticPlace, SemanticValue, SemanticValueKind,
     SourceMappingId, TransferKind, ValueFlowKind, ValueId, ValueUseKind,
 };
@@ -36,20 +36,22 @@ pub trait BindingInitializationIr {
 }
 
 impl BindingInitializationIr for ProcedureSemantics {
+    // The rows live in the shared body; naming it keeps these from resolving to
+    // this trait's own methods on the wrapper.
     fn entry_point(&self) -> ProgramPointId {
-        self.entry_point()
+        ProcedureBody::entry_point(self)
     }
     fn point_count(&self) -> usize {
         self.points().len()
     }
     fn values(&self) -> &[SemanticValue] {
-        self.values()
+        ProcedureBody::values(self)
     }
     fn events_at(&self, point: ProgramPointId) -> &[SemanticEvent] {
         &self.points()[point.index()].events
     }
     fn move_outs(&self) -> &[MoveOutFact] {
-        self.move_outs()
+        ProcedureBody::move_outs(self)
     }
 }
 
@@ -59,6 +61,31 @@ pub struct BindingEventKey {
     pub point: ProgramPointId,
     pub event_index: u32,
     pub source: SourceMappingId,
+}
+
+impl BindingEventKey {
+    /// `u32::MAX` names a parameter-entry pseudo-event, so real event
+    /// ordinals must fit below it as well as fit the stored width.
+    pub fn checked_event_index(index: usize) -> Option<u32> {
+        u32::try_from(index).ok().filter(|index| *index != u32::MAX)
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn event_index_rejects_the_entry_sentinel_and_overflow() {
+    assert_eq!(
+        BindingEventKey::checked_event_index(u32::MAX as usize - 1),
+        Some(u32::MAX - 1)
+    );
+    assert_eq!(
+        BindingEventKey::checked_event_index(u32::MAX as usize),
+        None
+    );
+    assert_eq!(
+        BindingEventKey::checked_event_index(u32::MAX as usize + 1),
+        None
+    );
 }
 
 /// A projected binding read or establishment. The caller owns the dense event id.

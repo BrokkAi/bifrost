@@ -266,6 +266,12 @@ void caller() {
         );
         assert!(reads.execution_dependences() > 0, "{budget:?}");
         assert!(!reads.is_bounded(), "{budget:?}");
+        // The stopped session's own verdict reaches the capture too (#15875).
+        assert_eq!(
+            reads.explicit_verdict(),
+            reads.ambient_verdict(),
+            "{budget:?}"
+        );
     }
 
     #[test]

@@ -12,3 +12,7 @@
 # Replaced the string literal:
 # resolution-bundle-go-v77-compact-identity-digests-9628-8762-anonymous-interface-identity-slot-7509-alias-target-lookup-8387-ranked-synthetic-names-type-assertion-results-7391-classified-route-gaps-5658-root-import-publication-receiver-applicability-binding-result-separation-index-slice-component-projections-stable-transfer-codes-qualified-call-conversions-2026-10-7509-clause-guard-initializer-gap-7509-sole-alias-owner-7509-channel-direction
 11570-slice2a-token-files
+16307-go-method-expression-qualified-type
+8380-canonical-completion-reasons
+# #18832: Go inferred local types no longer depend on later writes.
+18832-go-inferred-local-initializer-type

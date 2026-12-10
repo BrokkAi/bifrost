@@ -2,15 +2,15 @@
 //! The direct binder can decline optional carrier proofs without a prepared
 //! flow; compare admissions separately from the candidate-work assertion.
 use super::*;
-use crate::taint_policy::BoundConditionalSanitizer;
 #[cfg(feature = "test-support")]
 use crate::taint_policy::FrontierEndpointBinder;
+use crate::taint_policy::{BoundConditionalSanitizer, FrontierGap, RefusalNotice};
 #[cfg(feature = "test-support")]
 use brokk_bifrost_flow::taint::{SourceClassId, TaintUniverse};
 use std::collections::HashMap;
 
 #[cfg(feature = "test-support")]
-fn conditional_binding_candidates(handlers: usize) -> (u64, Vec<Result<(), String>>) {
+fn conditional_binding_candidates(handlers: usize) -> (u64, Vec<ConditionalAdmission>) {
     let mut source = String::from(
         "fn source() -> &'static str { \"input\" }\n\
          fn check(_path: &str, _mode: i32) -> bool { true }\n\
@@ -29,6 +29,7 @@ fn conditional_binding_candidates(handlers: usize) -> (u64, Vec<Result<(), Strin
         parallelism: Some(1),
         ..AnalyzerConfig::default()
     });
+    crate::test_support::ensure_test_semantic_ir(&workspace);
     let text = COMPOSED_POLICY.replacen(
         ":sinks",
         ":sanitizers (endpoint-set :entries [\
@@ -85,8 +86,8 @@ fn conditional_binding_candidates(handlers: usize) -> (u64, Vec<Result<(), Strin
     let before = binder.binding_candidate_count_for_test();
     let mut admissions = Vec::new();
     for procedure in &procedures {
-        let selected = binder
-            .conditional_in(procedure)
+        let (selected, _, _, _) = binder
+            .conditional_in_with_observations(procedure, &[], &std::collections::HashSet::new())
             .expect("the handler's guard binds");
         assert_eq!(selected.len(), 1, "one guard belongs to this handler");
         let guard = &selected[0];
@@ -117,7 +118,7 @@ fn conditional_binding_candidate_work_is_linear_in_owned_calls() {
 struct ConditionalGuardSnapshot {
     owner: String,
     guard: String,
-    admission: Result<(), String>,
+    admission: ConditionalAdmission,
 }
 
 fn guard_snapshots(guards: &[BoundConditionalSanitizer]) -> Vec<ConditionalGuardSnapshot> {
@@ -146,6 +147,7 @@ fn compare_conditional_visits_with_legacy(
         parallelism: Some(1),
         ..AnalyzerConfig::default()
     });
+    crate::test_support::ensure_test_semantic_ir(&workspace);
     let text = COMPOSED_POLICY.replacen(
         ":sinks",
         &format!(
@@ -273,11 +275,7 @@ fn conditional_owned_selection_matches_legacy_guards_and_declines() {
                 groups
                     .iter()
                     .flatten()
-                    .any(|guard| guard
-                        .admission
-                        .as_ref()
-                        .is_err_and(|reason| reason
-                            == "required operand does not equal the authored literal"))
+                    .any(|guard| matches!(&guard.admission, ConditionalAdmission::ProvenFalse(reason) | ConditionalAdmission::Unproven(reason) if reason == "required operand does not equal the authored literal"))
             );
         }
     }
@@ -328,9 +326,7 @@ pub fn handler_1() { let path = source(); if check(path, 2) { sink(path); } }
         groups
             .iter()
             .flatten()
-            .filter(|guard| guard.admission.as_ref().is_err_and(
-                |reason| reason == "required operand is not the result of the selected call"
-            ))
+            .filter(|guard| matches!(&guard.admission, ConditionalAdmission::Unproven(reason) if reason == "required operand is not the result of the selected call"))
             .count(),
         1
     );
@@ -371,6 +367,7 @@ fn conditional_owned_reads_exclude_foreign_guard_declarations() {
     let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
     let file = project.file("src/lib.rs");
     let select = |workspace: &WorkspaceAnalyzer, scoped: bool| {
+        crate::test_support::ensure_test_semantic_ir(workspace);
         let mut compiler = TaintPolicyCompiler::new(
             workspace,
             &flow,
@@ -397,13 +394,20 @@ fn conditional_owned_reads_exclude_foreign_guard_declarations() {
             .expect("p1");
         let (rows, reads) = capture_query_reads(workspace.analyzer(), || {
             if scoped {
-                compiler
-                    .selectors
-                    .select_taint_in_procedure(selector, &file, &files, &procedure)
+                compiler.selectors.select_taint_in_procedure(
+                    selector,
+                    TaintSelectorEffect::FlowRemoving,
+                    &file,
+                    &files,
+                    &procedure,
+                )
             } else {
-                compiler
-                    .selectors
-                    .select_taint_in_file(selector, &file, &files)
+                compiler.selectors.select_taint_in_file(
+                    selector,
+                    TaintSelectorEffect::FlowRemoving,
+                    &file,
+                    &files,
+                )
             }
         });
         let rows = rows.expect("guard selection");
@@ -472,6 +476,9 @@ fn conditional_owned_reads_exclude_foreign_guard_declarations() {
         select(&cold, true).0,
         "warm equals cold"
     );
+    // The two edits compare independent successors from equal baseline bytes.
+    let own_baseline = project.workspace_analyzer(AnalyzerConfig::default());
+    assert_eq!(select(&warm, true).0, select(&own_baseline, true).0);
     file.write("mod a; mod b;\npub fn p1(_x: a::A) {}\npub fn p2(x: b::B) { x.check(\"two\"); let y = a::A; y.check(\"one\"); }\n").unwrap();
     let moved = warm.update(&std::collections::BTreeSet::from([file.clone()]));
     assert!(
@@ -492,9 +499,193 @@ fn conditional_owned_reads_exclude_foreign_guard_declarations() {
     let a = project.file("src/a.rs");
     a.write("pub struct A; impl A { pub fn check(&self, _x: &str) -> bool { false } }\n")
         .unwrap();
-    let own_edit = warm.update(&std::collections::BTreeSet::from([a]));
+    let own_edit = own_baseline.update(&std::collections::BTreeSet::from([a]));
     assert!(
         !verify(&own_edit, &owned_reads).is_unchanged(),
         "P1 own declaration edit must invalidate"
     );
+}
+
+fn review_r10_conditional(
+    language: Language,
+    source: &str,
+    selector: &str,
+    operands: &str,
+) -> Vec<(String, Vec<BoundConditionalSanitizer>, Vec<RefusalNotice>)> {
+    let path = if language == Language::Python {
+        "main.py"
+    } else {
+        "main.js"
+    };
+    let project = InlineTestProject::with_language(language)
+        .file(path, source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    crate::test_support::ensure_test_semantic_ir(&workspace);
+    let text = COMPOSED_POLICY.replacen(":sinks", &format!(":sanitizers (endpoint-set :entries [(sanitizer :id guard :selector (rql :schema-version 1 {selector}) :when (result true) {operands} :removes [attacker-controlled])]) :sinks"), 1);
+    let mut registry = crate::registry::test_registry_for_workspace(project.root());
+    let policy = registry
+        .register_policy_bytes(PolicySourceIdentity::new("test:r10.rqlp"), text.as_bytes())
+        .unwrap();
+    let selectors = policy
+        .resolved_selectors()
+        .iter()
+        .map(|s| (&s.path, s))
+        .collect::<HashMap<_, _>>();
+    let cancellation = CancellationToken::default();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let mut compiler = TaintPolicyCompiler::new(
+        &workspace,
+        &flow,
+        None,
+        CodeQueryExecutionLimits::default(),
+        64,
+        &cancellation,
+    );
+    let file = ProjectFile::new(project.root(), path);
+    let artifact = compiler.selectors.materialize(&file).unwrap();
+    artifact
+        .procedures()
+        .iter()
+        .filter_map(|p| {
+            let name = p
+                .locator()
+                .declaration()
+                .segments()
+                .last()?
+                .name()?
+                .to_owned();
+            let procedure = artifact.procedure_handle(p.id()).unwrap();
+            let (guards, _, _, refusals) = compiler
+                .bind_conditional_sanitizers_with_observations(
+                    policy.resolved_taint().unwrap(),
+                    &selectors,
+                    Some((&file, std::slice::from_ref(&file), &procedure)),
+                    None,
+                    None,
+                )
+                .unwrap();
+            Some((name, guards, refusals))
+        })
+        .collect()
+}
+
+#[test]
+#[hardwon("#18620: review r10 keyword row binds the conditional sanitizer actual")]
+fn conditional_keyword_row_binds_actual() {
+    let groups = review_r10_conditional(
+        Language::Python,
+        "def check(value): return True\ndef handler():\n    if check(value=True): pass\n",
+        "(call-argument :formal-index 0 (call-bindings (call-shape (language python (call :callee (name \"check\"))))))",
+        ":sanitizes (argument :index 0) :requires [(argument :index 0 :constant true)]",
+    );
+    let (_, guards, refusals) = groups
+        .iter()
+        .find(|(name, _, _)| name == "handler")
+        .unwrap();
+    assert!(refusals.is_empty());
+    assert_eq!(guards.len(), 1);
+    let guard = &guards[0];
+    let call = guard
+        .procedure
+        .semantics()
+        .call_site(guard.guard.call)
+        .unwrap();
+    assert_eq!(guard.guard.carrier, Some(call.arguments[0].value));
+    // Reaching this later carrier proof means the keyword requirement passed.
+    assert_eq!(
+        guard.admission,
+        ConditionalAdmission::Unproven("carrier has no unique binding origin".into())
+    );
+}
+
+#[test]
+#[hardwon("#18620: review r10 scoped width refusal belongs to the conditional guard")]
+fn conditional_width_refusal_stays_in_owned_procedure() {
+    let groups = review_r10_conditional(
+        Language::JavaScript,
+        "function check(...args) { return true; }\nfunction guarded(value, xs) { if (check(...xs, value)) return value; }\nfunction unrelated(value) { return value; }\n",
+        "(language javascript (call :callee (name \"check\")))",
+        ":sanitizes (argument :index 1)",
+    );
+    let (_, guards, refusals) = groups
+        .iter()
+        .find(|(name, _, _)| name == "guarded")
+        .unwrap();
+    assert!(guards.is_empty());
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].message.contains("sanitizer `guard` argument")
+            && refusals[0].message.contains("EarlierExpandedOperand")
+    );
+    assert_eq!(
+        refusals[0].cause(),
+        brokk_bifrost_flow::taint::compose::IncompleteCause::Content
+    );
+    let gap = FrontierGap::from_refusal(&refusals[0], TaintSelectorEffect::FlowRemoving);
+    assert!(gap.is_content(), "{gap:?}");
+    assert_eq!(gap.refusal.as_ref(), Some(&refusals[0]));
+    let (_, _, other) = groups
+        .iter()
+        .find(|(name, _, _)| name == "unrelated")
+        .unwrap();
+    assert!(other.is_empty(), "{other:?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18639: uncertain Ruby literal modes must not admit constant sanitizer requirements"
+)]
+fn ruby_unknown_literal_mode_declines_constant_requirements() {
+    let project = InlineTestProject::with_language(Language::Ruby)
+        .file("probe.rb", "# frozen_string_literal: \"true\"\ndef check(path, mode)\n true\nend\ndef run(path)\n if check(path, \"x\")\n sink(path)\n end\nend\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    crate::test_support::ensure_test_semantic_ir(&workspace);
+    for requirement in [
+        "(argument :index 1 :constant true)",
+        "(argument :index 1 :equals \"x\")",
+    ] {
+        let text = COMPOSED_POLICY.replace("language rust", "language ruby").replacen(":sinks", &format!(
+            ":sanitizers (endpoint-set :entries [(sanitizer :id guard :selector (rql :schema-version 1 (language ruby (call-argument :formal-index 0 (call-bindings (call-shape (call :callee (name \"check\"))))))) :when (result true) :sanitizes (argument :index 0) :requires [{requirement}] :removes [attacker-controlled])]) :sinks"
+        ), 1);
+        let mut registry = crate::registry::test_registry_for_workspace(project.root());
+        let policy = registry
+            .register_policy_bytes(
+                PolicySourceIdentity::new("test:ruby-unknown.rqlp"),
+                text.as_bytes(),
+            )
+            .unwrap();
+        let spec = policy.resolved_taint().unwrap();
+        let selectors = policy
+            .resolved_selectors()
+            .iter()
+            .map(|selector| (&selector.path, selector))
+            .collect::<HashMap<_, _>>();
+        let cancellation = CancellationToken::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let mut compiler = TaintPolicyCompiler::new(
+            &workspace,
+            &flow,
+            None,
+            CodeQueryExecutionLimits::default(),
+            64,
+            &cancellation,
+        );
+        let guards = compiler
+            .bind_conditional_sanitizers(spec, &selectors, None)
+            .expect("bind guard");
+        assert_eq!(guards.len(), 1, "production guard selected: {requirement}");
+        assert!(
+            matches!(guards[0].admission, ConditionalAdmission::Unproven(_)),
+            "{requirement}: {:?}",
+            guards[0].admission
+        );
+    }
 }

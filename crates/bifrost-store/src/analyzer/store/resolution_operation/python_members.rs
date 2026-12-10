@@ -6,7 +6,6 @@ use crate::analyzer::Language;
 use crate::analyzer::resolution::*;
 use crate::analyzer::store::Result;
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
-use std::cmp::Ordering;
 
 #[derive(Debug)]
 pub(super) struct OrdinaryClassCreation {
@@ -227,269 +226,9 @@ pub(super) fn ordinary_class_creation(
     )))
 }
 
-#[derive(Debug)]
-pub(super) struct PythonHierarchy;
-pub(super) static PYTHON_HIERARCHY: PythonHierarchy = PythonHierarchy;
-impl HierarchyPolicy for PythonHierarchy {
-    fn identity(&self) -> HierarchyPolicyId {
-        HierarchyPolicyId(0x5059_0001)
-    }
-    fn compare_distance(&self, _: HierarchyLookupShape, _: u32, _: u32) -> Ordering {
-        Ordering::Equal
-    }
-    fn retain_owner(&self, _: bool) -> bool {
-        true
-    }
-    fn direct_hit_stops(&self, _: HierarchyLookupShape) -> bool {
-        false
-    }
-    fn evidence_cutoff(&self, _: HierarchyLookupShape, _: Option<u32>) -> Option<u32> {
-        None
-    }
-    fn edge_provider(&self) -> &'static dyn HierarchyEdgeProvider {
-        &PYTHON_HIERARCHY
-    }
-}
-impl HierarchyEdgeProvider for PythonHierarchy {
-    fn base_preservation_rule(&self) -> Option<crate::analyzer::resolution::BasePreservationRule> {
-        Some(super::super::python_member_rows::PYTHON_BASE_PRESERVATION_RULE)
-    }
-
-    fn base_preservation_order(&self) -> Option<&'static dyn HierarchyLinearizationPolicy> {
-        Some(&PYTHON_C3)
-    }
-
-    fn base_preservation_input(
-        &self,
-        owner: SemanticId,
-        source: &dyn SelectedTypedFactSource,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<BasePreservationGuard>> {
-        Ok(source
-            .implicit_base_inputs(owner, cancellation)?
-            .and_then(|input| input.base_preservation))
-    }
-
-    fn implicit_base(
-        &self,
-        owner: SemanticId,
-        written: &[crate::analyzer::resolution::fact_resolution::WrittenHierarchyBase<'_>],
-        source: &dyn SelectedTypedFactSource,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<ImplicitBaseRead>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let inputs = source.implicit_base_inputs(owner, cancellation)?;
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let Some(inputs) = inputs else {
-            return Ok(Some(ImplicitBaseRead {
-                guard: None,
-                base: None,
-                observations: Box::new([]),
-                completion: ResolutionCompletion::incomplete([
-                    ResolutionIncompleteReason::UnsupportedSemantic(owner),
-                ]),
-            }));
-        };
-        let guard = inputs.base_preservation;
-        let ordinary = (inputs.creation == ClassCreationKind::Ordinary || guard.is_some())
-            && inputs.written_inventory_complete;
-        let completion = guard
-            .as_ref()
-            .map_or(inputs.completion, |guard| guard.completion.clone());
-        let provider = HierarchyProviderKey::source(
-            owner,
-            owner,
-            brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type,
-            implicit_authority(inputs.authority.clone()),
-            HierarchyProviderOperand::SupertypeInventory,
-            owner,
-            0,
-        );
-        let observation = HierarchyProviderObservation {
-            provider: provider.clone(),
-            visit: HierarchyProviderVisit::Observed,
-            completion: completion.clone(),
-            inventory_complete: Some(ordinary),
-        };
-        // CPython appends Generic's alias after all written operands. Its
-        // __mro_entries__ omits Generic exactly when Protocol is present; the
-        // later-alias branch cannot fire for this last operand. The selected
-        // source also proves that no workspace typing module supplies the
-        // alias constructor before admitting this bound.
-        let written_targets = written
-            .iter()
-            .flat_map(|base| base.targets.iter().copied())
-            .collect::<Vec<_>>();
-        if let Some(appended) =
-            source.implicit_appended_base(owner, &written_targets, cancellation)?
-        {
-            let factory_open = appended.factory_unmodified == Some(false);
-            let complete = appended.factory_unmodified == Some(true)
-                && ordinary
-                && completion == ResolutionCompletion::Complete
-                && appended.completion == ResolutionCompletion::Complete
-                && appended.written_objects != ImplicitWrittenBaseObjects::Unproven
-                && written.len() == inputs.written_base_count as usize
-                && written.iter().all(|base| base.complete);
-            let definite = appended.written_objects == ImplicitWrittenBaseObjects::Proven;
-            let suppressed = complete
-                && definite
-                && appended
-                    .suppressing_target
-                    .is_some_and(|target| written.iter().any(|base| base.targets == [target]));
-            let ordinal = inputs.written_base_count;
-            let provider = HierarchyProviderKey::source(
-                owner,
-                owner,
-                brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type,
-                implicit_authority(inputs.authority.clone()),
-                HierarchyProviderOperand::SupertypeEdge {
-                    reference: owner,
-                    ordinal,
-                },
-                owner,
-                ordinal,
-            );
-            let completion = if complete {
-                ResolutionCompletion::Complete
-            } else {
-                completion
-                    .combine(&appended.completion)
-                    .combine(&ResolutionCompletion::incomplete([
-                        ResolutionIncompleteReason::UnsupportedSemantic(owner),
-                    ]))
-            };
-            return Ok(Some(ImplicitBaseRead {
-                guard,
-                base: ((complete && !suppressed) || factory_open).then_some(ImplicitBaseFact {
-                    context_completion: ResolutionCompletion::Complete,
-                    binding: None,
-                    rules: None,
-                    kind: crate::analyzer::resolution::ClassifiedSupertypeKind::ImplicitSuperclass,
-                    target: if definite && !factory_open {
-                        appended.target
-                    } else {
-                        None
-                    },
-                    definite: definite && !factory_open,
-                    external: !factory_open,
-                    ordinal,
-                    provider,
-                    occurrence: owner,
-                }),
-                observations: Box::new([HierarchyProviderObservation {
-                    inventory_complete: Some(complete),
-                    completion: completion.clone(),
-                    ..observation
-                }]),
-                completion,
-            }));
-        }
-        let base = if ordinary && inputs.written_base_count == 0 {
-            inputs
-                .root_object
-                .filter(|root| root.identity != owner)
-                .map(|root| {
-                    let provider = HierarchyProviderKey::source(
-                        owner,
-                        owner,
-                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type,
-                        implicit_authority(root.authority),
-                        HierarchyProviderOperand::SupertypeEdge {
-                            reference: root.occurrence,
-                            ordinal: 0,
-                        },
-                        root.occurrence,
-                        0,
-                    );
-                    ImplicitBaseFact {
-                        context_completion: ResolutionCompletion::Complete,
-                        binding: None,
-                        rules: None,
-                        kind: crate::analyzer::resolution::ClassifiedSupertypeKind::ImplicitSuperclass,
-                        target: Some(root.identity),
-                        definite: true,
-                        external: true,
-                        ordinal: 0,
-                        occurrence: root.occurrence,
-                        provider,
-                    }
-                })
-        } else {
-            None
-        };
-        Ok(Some(ImplicitBaseRead {
-            guard,
-            base,
-            observations: Box::new([observation]),
-            completion,
-        }))
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct PythonC3;
-pub(super) static PYTHON_C3: PythonC3 = PythonC3;
-impl HierarchyLinearizationPolicy for PythonC3 {
-    fn identity(&self) -> HierarchyOrderPolicyId {
-        HierarchyOrderPolicyId(0x5059_0001)
-    }
-    fn next(
-        &self,
-        frontier: &HierarchyOrderFrontier<'_>,
-        budget: &mut HierarchyOrderBudget<'_>,
-    ) -> Result<HierarchyOrderDecision> {
-        let first = frontier
-            .heads
-            .first()
-            .expect("shared driver supplies a merge frontier");
-        // The shared frontier retains base-operand order, with the direct-base
-        // sequence last. A legal head is absent from every remaining tail.
-        for candidate in frontier.heads {
-            let mut blocked = false;
-            for sequence in frontier.heads {
-                if !budget.step() {
-                    return Ok(HierarchyOrderDecision::Incomplete {
-                        completion: ResolutionCompletion::Complete,
-                        provenance: candidate.provenance,
-                    });
-                }
-                match frontier.tail_contains(sequence.sequence, candidate.owner, budget) {
-                    HierarchyTailMembership::Present => {
-                        blocked = true;
-                        break;
-                    }
-                    // The shared cursor marks an unsearched suffix incomplete.
-                    // Retain the C3 order of written classes for observations;
-                    // no access exclusion uses an incomplete order.
-                    HierarchyTailMembership::Unknown => {}
-                    HierarchyTailMembership::Absent => {}
-                }
-            }
-            if blocked {
-                continue;
-            }
-            return Ok(HierarchyOrderDecision::Emit {
-                owner: candidate.owner,
-                advance: frontier
-                    .heads
-                    .iter()
-                    .filter(|head| head.owner == candidate.owner)
-                    .map(|head| head.sequence)
-                    .collect(),
-                provenance: candidate.provenance,
-            });
-        }
-        Ok(HierarchyOrderDecision::Incomplete {
-            completion: ResolutionCompletion::Complete,
-            provenance: first.provenance,
-        })
-    }
-}
+pub(super) use crate::analyzer::resolution::python_hierarchy_policy::{
+    PYTHON_C3, PYTHON_HIERARCHY,
+};
 
 use super::demand_closure::*;
 use super::member_access::*;
@@ -501,6 +240,7 @@ use rusqlite::OptionalExtension;
 /// these inputs for one query; this view performs no expression evaluation.
 pub(super) struct PythonMemberContext<'a, 'store, 'input> {
     pub rules: &'a PythonRules<'a, 'store, 'input>,
+    pub reads: Option<&'a dyn super::demand_closure::PollDemandReads>,
     pub reference: SemanticId,
     pub query_obligations: &'a std::cell::RefCell<
         crate::analyzer::resolution::query_obligations::NodeQueryObligations,
@@ -512,6 +252,33 @@ pub(super) struct PythonMemberContext<'a, 'store, 'input> {
     pub super_cursor: Option<&'a super::python_demand::super_context::SuperCursor>,
     pub member_observations: &'a std::cell::RefCell<Vec<HierarchyProviderObservation>>,
     pub rendered_order: &'a std::cell::Cell<bool>,
+}
+
+impl PythonMemberContext<'_, '_, '_> {
+    fn visit_member_owners(
+        &self,
+        owners: &[SemanticId],
+        visitor: &mut FactPageVisitor<'_, SelectedTypedRow<LoweredMemberOwnerProperty>>,
+    ) -> Result<TypedFactReadOutcome> {
+        use crate::analyzer::resolution::DemandOwnerRead;
+        let read = self
+            .reads
+            .expect("member reads have a poll-scoped session")
+            .visit_member_owners_by_owner(owners, &mut |row| {
+                visitor.visit_page(std::slice::from_ref(row))
+            })?;
+        Ok(match read {
+            DemandOwnerRead::Exhausted {
+                completion,
+                inventory,
+            } => TypedFactReadOutcome::exhausted(completion).with_inventory_evidence(inventory),
+            DemandOwnerRead::Stopped {
+                completion,
+                inventory,
+            } => TypedFactReadOutcome::stopped(completion).with_inventory_evidence(inventory),
+            DemandOwnerRead::Cancelled(completion) => TypedFactReadOutcome::cancelled(completion),
+        })
+    }
 }
 
 pub(super) struct PythonMemberRoute<'a> {
@@ -741,7 +508,7 @@ pub(super) fn member_rows(
         .clone()
         .unwrap_or(ResolutionCompletion::Complete);
     let object = builtin(half.rules.ready, "object");
-    let read = half.rules.visit_member_owners(
+    let read = half.visit_member_owners(
         &[owner],
         &mut FactPageVisitor::new(&mut |page| {
             for row in page {
@@ -793,7 +560,7 @@ pub(super) fn member_rows(
             owners.sort_unstable();
             owners.dedup();
             for owners in owners.chunks(MAX_TYPED_FACT_REQUESTS_PER_BATCH) {
-                let read = half.rules.visit_member_owners(
+                let read = half.visit_member_owners(
                     owners,
                     &mut FactPageVisitor::new(&mut |page| {
                         for row in page {
@@ -1142,12 +909,15 @@ pub(super) fn member_rows(
                     half.rules.cancellation,
                 )?,
             );
-            let reason = half.rules.ready.context_identities.named_semantic(
-                digest.finish(),
-                "missing-runtime-binding",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-                "An annotation describes an instance field but supplies no runtime binding",
-            );
+            let reason = half
+                .rules
+                .ready
+                .context_identities
+                .named_unaudited_semantic(
+                    digest.finish(),
+                    brokk_bifrost_store_api::resolution::FrozenLabel::MissingRuntimeBinding,
+                    "An annotation describes an instance field but supplies no runtime binding",
+                );
             row_completion = row_completion.combine(&ResolutionCompletion::incomplete([
                 ResolutionIncompleteReason::UnsupportedSemantic(reason),
             ]));
@@ -1260,15 +1030,13 @@ fn member_role_inputs(
             );
         input.decorators = conn.prepare_cached(
             "SELECT reference.semantic_key,
-                    decorator.role IN (?3,?4,?5) AND receiver.receiver IS NOT NULL,
+                    decorator.role IN (?3,?4,?5) AND decorator.receiver IS NOT NULL,
                     bare.semantic_key
              FROM python_member_decorators decorator
              JOIN resolution_semantic_sites reference ON reference.blob_id=decorator.blob_id
               AND reference.source_site=decorator.expression_site AND reference.semantic_role='reference'
-             LEFT JOIN python_member_decorator_receivers receiver ON receiver.blob_id=decorator.blob_id
-              AND receiver.declaration=decorator.declaration AND receiver.ordinal=decorator.ordinal
-             LEFT JOIN python_member_sites location ON location.blob_id=receiver.blob_id AND location.site=receiver.receiver
-             LEFT JOIN resolution_sites syntax ON syntax.blob_id=receiver.blob_id AND syntax.site=receiver.receiver AND syntax.site_kind=?6
+             LEFT JOIN python_member_sites location ON location.blob_id=decorator.blob_id AND location.site=decorator.receiver
+             LEFT JOIN resolution_sites syntax ON syntax.blob_id=decorator.blob_id AND syntax.site=decorator.receiver AND syntax.site_kind=?6
              LEFT JOIN resolution_semantic_sites bare ON bare.blob_id=syntax.blob_id AND bare.source_site=syntax.site
               AND bare.semantic_role='reference' AND location.scope=?7
               AND NOT EXISTS(SELECT 1 FROM resolution_qualified_routes qualified WHERE qualified.blob_id=bare.blob_id AND qualified.reference=bare.semantic_key)
@@ -1489,6 +1257,14 @@ impl PythonMemberContext<'_, '_, '_> {
     ) -> Result<Read<Option<SelectedMemberRouteTarget>>> {
         if let PythonMemberRow::Model(row) = row {
             let token = self.rules.model_token(&row.symbol);
+            if row.symbol.composed_identity().ambiguous {
+                return Ok(Read::Unavailable {
+                    reason: DemandRootUnavailableReason::IncompletePreparation,
+                    completion: ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::UnsupportedSemantic(token),
+                    ]),
+                });
+            }
             let fragment = self
                 .rules
                 .ready
@@ -1497,15 +1273,20 @@ impl PythonMemberContext<'_, '_, '_> {
                     self.reference.ordinal().expect("selected member reference"),
                 ))?
                 .fragment_id();
-            return Ok(Read::ready(Some(SelectedMemberRouteTarget {
-                target: self.rules.model_target(token, lookup, fragment),
-                location: RouteLocation::Owner {
-                    definition: token,
-                    scope: None,
-                },
-                namespace,
-                material: BridgeMaterial::same_language(Language::Python),
-            })));
+            return Ok(Read::Ready {
+                value: Some(SelectedMemberRouteTarget {
+                    target: self
+                        .rules
+                        .model_target(token, lookup, fragment, &row.completion),
+                    location: RouteLocation::Owner {
+                        definition: token,
+                        scope: None,
+                    },
+                    namespace,
+                    material: BridgeMaterial::same_language(Language::Python),
+                }),
+                completion: row.completion.clone(),
+            });
         }
         let PythonMemberRow::Declared(row) = row else {
             return Ok(Read::ready(None));
@@ -1649,7 +1430,7 @@ impl PythonMemberContext<'_, '_, '_> {
             completion = completion.combine(&selected.completion);
             let object = builtin(self.rules.ready, "object");
             let mut fallback = ResolutionCompletion::Complete;
-            let read = self.rules.visit_member_owners(
+            let read = self.visit_member_owners(
                 &selected.owners,
                 &mut FactPageVisitor::new(&mut |page| {
                     for row in page {
@@ -1774,7 +1555,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
         {
             return Ok(Read::Ready { value, completion });
         }
-        let read = self.rules.visit_member_owners(
+        let read = self.visit_member_owners(
             owners,
             &mut FactPageVisitor::new(&mut |page| {
                 for row in page {
@@ -2144,19 +1925,6 @@ impl MemberAccessRules<PythonMemberRow> for PythonHalf<'_, '_, '_> {
     ) -> Result<AccessRowPoll> {
         self.member_context()
             .classify_row(context, row, target, input)
-    }
-}
-
-fn implicit_authority(
-    authority: crate::analyzer::resolution::ImplicitBaseAuthority,
-) -> HierarchyProviderAuthority {
-    match authority {
-        crate::analyzer::resolution::ImplicitBaseAuthority::Selected(row) => {
-            HierarchyProviderAuthority::Typed(row)
-        }
-        crate::analyzer::resolution::ImplicitBaseAuthority::Intrinsic { descriptor } => {
-            HierarchyProviderAuthority::Intrinsic { descriptor }
-        }
     }
 }
 

@@ -5,9 +5,12 @@
 //! those witnesses. This module retains no data beyond the selected query.
 
 use super::*;
+pub use brokk_bifrost_resolution::operation::rust::{
+    ReverseBatch, ReverseCancellationStage, ReverseSessionReport,
+};
 
 use crate::analyzer::resolution::ResolutionIdentityDigestKey;
-use crate::analyzer::resolution::worker_transport::{WorkerAnswer, schedule_selected_queue};
+use crate::analyzer::store::worker_transport::{WorkerAnswer, schedule_selected_queue};
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit;
 
 pub(super) use super::reverse_candidates::*;
@@ -366,126 +369,6 @@ pub(crate) fn reduce_reverse_site<D: Eq + std::hash::Hash, A, C: ReverseClosure>
     reduced
 }
 
-/// Analysis outcomes remain typed until the consumer's existing boundary.
-#[doc(hidden)]
-pub enum ReverseBatch<T, L> {
-    Ready(T),
-    Bounded(L),
-    Stale(SelectedResolutionStale),
-    Unavailable(SelectedResolutionUnavailable),
-    UnsupportedContext,
-    TimeStopped,
-    Cancelled {
-        stage: ReverseCancellationStage,
-        completion: ResolutionCompletion,
-    },
-}
-
-impl<T, L> ReverseBatch<T, L> {
-    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> ReverseBatch<U, L> {
-        match self {
-            Self::Ready(value) => ReverseBatch::Ready(f(value)),
-            Self::Bounded(limit) => ReverseBatch::Bounded(limit),
-            Self::Stale(reason) => ReverseBatch::Stale(reason),
-            Self::Unavailable(reason) => ReverseBatch::Unavailable(reason),
-            Self::UnsupportedContext => ReverseBatch::UnsupportedContext,
-            Self::TimeStopped => ReverseBatch::TimeStopped,
-            Self::Cancelled { stage, completion } => ReverseBatch::Cancelled { stage, completion },
-        }
-    }
-    pub(crate) fn map_limit<M>(self, f: impl FnOnce(L) -> M) -> ReverseBatch<T, M> {
-        match self {
-            Self::Ready(value) => ReverseBatch::Ready(value),
-            Self::Bounded(limit) => ReverseBatch::Bounded(f(limit)),
-            Self::Stale(reason) => ReverseBatch::Stale(reason),
-            Self::Unavailable(reason) => ReverseBatch::Unavailable(reason),
-            Self::UnsupportedContext => ReverseBatch::UnsupportedContext,
-            Self::TimeStopped => ReverseBatch::TimeStopped,
-            Self::Cancelled { stage, completion } => ReverseBatch::Cancelled { stage, completion },
-        }
-    }
-}
-
-impl<T, L> ReverseBatch<T, L> {
-    /// Separate a ready value from every outcome that stopped the stage, so a
-    /// caller can keep the stop without a payload it does not have.
-    pub(crate) fn into_stop(
-        self,
-    ) -> std::result::Result<T, ReverseBatch<std::convert::Infallible, L>> {
-        match self {
-            Self::Ready(value) => Ok(value),
-            Self::Bounded(limit) => Err(ReverseBatch::Bounded(limit)),
-            Self::Stale(reason) => Err(ReverseBatch::Stale(reason)),
-            Self::Unavailable(reason) => Err(ReverseBatch::Unavailable(reason)),
-            Self::UnsupportedContext => Err(ReverseBatch::UnsupportedContext),
-            Self::TimeStopped => Err(ReverseBatch::TimeStopped),
-            Self::Cancelled { stage, completion } => {
-                Err(ReverseBatch::Cancelled { stage, completion })
-            }
-        }
-    }
-}
-
-impl<L> ReverseBatch<std::convert::Infallible, L> {
-    /// A stop carries no value, so it fits any batch type.
-    pub(crate) fn widen<T>(self) -> ReverseBatch<T, L> {
-        self.map(|never| match never {})
-    }
-}
-
-impl<T, L> From<SelectedResolutionOperationOutcome<T>> for ReverseBatch<T, L> {
-    fn from(value: SelectedResolutionOperationOutcome<T>) -> Self {
-        match value {
-            SelectedResolutionOperationOutcome::Native(value) => Self::Ready(value),
-            SelectedResolutionOperationOutcome::Stale(reason) => Self::Stale(reason),
-            SelectedResolutionOperationOutcome::Unavailable(reason) => Self::Unavailable(reason),
-            SelectedResolutionOperationOutcome::Cancelled(completion) => Self::Cancelled {
-                stage: ReverseCancellationStage::Projection,
-                completion,
-            },
-        }
-    }
-}
-
-/// Explicit association is retained even when one locator has several meanings.
-#[doc(hidden)]
-pub enum ReverseSessionReport<A> {
-    Found {
-        locator: SelectedSemanticLocator,
-        meanings: Vec<(SemanticId, Vec<A>)>,
-    },
-    Missing {
-        locator: SelectedSemanticLocator,
-    },
-    /// The session's receiver budget ran out before this locator finished.
-    /// Nothing was proved or refuted for it. Only a session that keeps its
-    /// finished locators across a budget stop produces this report.
-    Unattempted {
-        locator: SelectedSemanticLocator,
-        limit: ReceiverBudgetLimit,
-    },
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl<A> ReverseSessionReport<A> {
-    #[doc(hidden)]
-    pub fn answers_mut(&mut self) -> impl Iterator<Item = &mut A> {
-        let meanings = match self {
-            Self::Found { meanings, .. } => meanings.as_mut_slice(),
-            Self::Missing { .. } | Self::Unattempted { .. } => &mut [],
-        };
-        meanings.iter_mut().flat_map(|(_, answers)| answers)
-    }
-    #[doc(hidden)]
-    pub fn into_answers(self) -> impl Iterator<Item = A> {
-        let meanings = match self {
-            Self::Found { meanings, .. } => meanings,
-            Self::Missing { .. } | Self::Unattempted { .. } => Vec::new(),
-        };
-        meanings.into_iter().flat_map(|(_, answers)| answers)
-    }
-}
-
 pub(crate) type ReverseSessionOutcome<A, L> = Result<ReverseBatch<Vec<ReverseSessionReport<A>>, L>>;
 
 /// Scoped stage hooks hold language guards without storing self-references.
@@ -630,10 +513,7 @@ pub(crate) fn confirm_reverse_contexts<C, A, L>(
         .collect::<HashMap<_, _>>();
     for (index, context) in domain.iter().enumerate() {
         if cancellation.is_cancelled() {
-            return Ok(ReverseBatch::Cancelled {
-                stage: ReverseCancellationStage::Context,
-                completion: cancelled_completion(),
-            });
+            return Ok(ReverseBatch::cancelled(ReverseCancellationStage::Context));
         }
         let found = reverse_ready!(confirm(context));
         let mut seen = HashSet::default();
@@ -838,18 +718,6 @@ pub(crate) trait ReverseEvaluator {
         reference: SemanticId,
         context: &ReverseContextWitness,
     ) -> Result<Vec<Self::Answer>>;
-}
-
-#[derive(Clone, Copy, Debug)]
-#[doc(hidden)]
-pub enum ReverseCancellationStage {
-    File,
-    Context,
-    Prepare,
-    Blueprint,
-    Register,
-    Locator,
-    Projection,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1077,10 +945,7 @@ where
     fn boundary(&mut self) -> Result<ReverseBatch<(), Self::Limit>> {
         // This adapter has never imposed a soft file deadline.
         Ok(if self.cancellation.is_cancelled() {
-            ReverseBatch::Cancelled {
-                stage: ReverseCancellationStage::File,
-                completion: cancelled_completion(),
-            }
+            ReverseBatch::cancelled(ReverseCancellationStage::File)
         } else {
             ReverseBatch::Ready(())
         })
@@ -1800,23 +1665,7 @@ pub struct ReverseOwnedReference {
 
 /// A selected inverse edge is definite only when route proof is unconditional.
 /// Every language's selected reverse projection calls this in production builds.
-pub fn selected_reverse_proof(
-    route_proven: bool,
-    obligations_outstanding: bool,
-) -> (
-    brokk_bifrost_core::analyzer::usages::model::UsageProof,
-    bool,
-) {
-    use brokk_bifrost_core::analyzer::usages::model::UsageProof;
-    if route_proven && !obligations_outstanding {
-        (UsageProof::Proven, false)
-    } else {
-        (
-            UsageProof::Unproven,
-            route_proven && obligations_outstanding,
-        )
-    }
-}
+pub use brokk_bifrost_resolution::operation::native::selected_reverse_proof;
 
 /// The selected publication's context for one reference. This is query-owned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2208,6 +2057,28 @@ pub(crate) fn fold_reverse_partitions<A, T>(
     SelectedResolutionOperationOutcome::Native(value)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static REVERSE_WORKER_WIDTH_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Make the calling thread's reverse requests use `width` partition workers,
+/// whatever the process's parallelism setting. `None` restores the setting.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_reverse_worker_width_for_test(width: Option<usize>) {
+    REVERSE_WORKER_WIDTH_FOR_TEST.with(|cell| cell.set(width));
+}
+
+fn reverse_worker_width() -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(width) = REVERSE_WORKER_WIDTH_FOR_TEST.with(std::cell::Cell::get) {
+        return width;
+    }
+    crate::analyzer::default_parallelism()
+}
+
 /// Execute whole-blob work on independent selected readers, or on the owning
 /// connection when no reader can be borrowed. The caller supplies checked
 /// payload policy; this boundary owns scheduling and identity transport.
@@ -2226,7 +2097,7 @@ pub(crate) fn execute_reverse_partitions<A: WorkerAnswer>(
     anchors: impl Fn(&A) -> Vec<(ResolutionIdentityDigestKey, ResolutionIdentityDigestKey)>,
 ) -> Result<Vec<ReversePartitionResult<A>>> {
     let partitions = confirmation_partitions(admitted);
-    let worker_count = crate::analyzer::default_parallelism().min(partitions.len().max(1));
+    let worker_count = reverse_worker_width().min(partitions.len().max(1));
     if worker_count == 1 {
         return Ok(vec![ReversePartitionResult {
             range: 0..admitted.len(),
@@ -2317,10 +2188,7 @@ pub(crate) trait ReverseFileHooks<F> {
     fn boundary(&mut self) -> Result<ReverseBatch<(), Self::Limit>> {
         let cancellation = self.cancellation();
         Ok(if cancellation.is_cancelled() {
-            ReverseBatch::Cancelled {
-                stage: ReverseCancellationStage::File,
-                completion: cancelled_completion(),
-            }
+            ReverseBatch::cancelled(ReverseCancellationStage::File)
         } else if cancellation.soft_deadline_passed() {
             ReverseBatch::TimeStopped
         } else {

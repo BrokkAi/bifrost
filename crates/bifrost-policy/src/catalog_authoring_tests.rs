@@ -1,5 +1,5 @@
 use crate::*;
-use brokk_bifrost_rql::structural::CodeQuery;
+use brokk_bifrost_rql_api::query::CodeQuery;
 use serde_json::{Value, json};
 
 fn selector() -> Value {

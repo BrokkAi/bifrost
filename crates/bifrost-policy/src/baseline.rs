@@ -22,9 +22,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use brokk_bifrost_analysis::analyzer::semantic::{
-    WorkspaceRelativePath, WorkspaceRelativePathError,
-};
 use brokk_bifrost_analysis::workspace_document::{
     WorkspaceDocumentError, WorkspaceRoot, read_optional_workspace_document,
 };
@@ -33,26 +30,21 @@ use super::classification::{TextValidationError, validate_required_text};
 use super::definition::{PolicyId, PolicyIdentifierError, Sha256ValueError};
 use super::finding_identity::PolicyFindingId;
 use super::report::PolicyReportDocument;
-use super::retained::{
-    RetainedSize, retained_extra, retained_size_with_extra, retained_size_with_field_extra,
-};
-use super::suppression::{
-    AcceptedPolicyHash, PolicyEvaluationDate, PolicySuppressionPolicyHashState,
-    bounded_json_error_message,
-};
+use super::suppression::{AcceptedPolicyHash, PolicyEvaluationDate, bounded_json_error_message};
 
-pub const DEFAULT_POLICY_BASELINE_PATH: &str = ".bifrost/baseline.json";
+pub use brokk_bifrost_policy_api::DEFAULT_POLICY_BASELINE_PATH;
 pub const MAX_POLICY_BASELINE_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_POLICY_BASELINE_ENTRIES: usize = 100_000;
 pub const MAX_POLICY_BASELINE_REASON_BYTES: usize = 4_096;
 pub const MAX_POLICY_BASELINE_ACCEPTED_BY_BYTES: usize = 256;
-pub const MAX_POLICY_BASELINE_PATH_BYTES: usize = 1_024;
+pub use brokk_bifrost_policy_api::MAX_POLICY_BASELINE_PATH_BYTES;
 
 /// Upper bound on retained per-entry audit reviews in one baseline review.
 ///
 /// The per-state counts always stay exact; only the entry list truncates,
 /// mirroring the diff review's fixed-finding list.
-pub(crate) const MAX_BASELINE_REVIEW_ENTRIES: usize = 256;
+#[cfg(test)]
+pub(crate) use brokk_bifrost_policy_api::MAX_BASELINE_REVIEW_ENTRIES;
 
 const POLICY_BASELINE_SCHEMA_VERSION: u32 = 1;
 
@@ -201,75 +193,9 @@ impl PolicyBaselineDocument {
     }
 }
 
-/// Location used to load one baseline document.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum PolicyBaselineSource {
-    #[default]
-    Conventional,
-    Explicit(WorkspaceRelativePath),
-}
-
-impl PolicyBaselineSource {
-    pub fn explicit_portable(path: impl AsRef<str>) -> Result<Self, PolicyBaselineSourceError> {
-        Self::from_workspace_path(WorkspaceRelativePath::new(path)?)
-    }
-
-    pub fn relative_path(&self) -> &str {
-        match self {
-            Self::Conventional => DEFAULT_POLICY_BASELINE_PATH,
-            Self::Explicit(path) => path.as_str(),
-        }
-    }
-
-    fn from_workspace_path(path: WorkspaceRelativePath) -> Result<Self, PolicyBaselineSourceError> {
-        if crate::is_over_byte_limit(path.as_str(), MAX_POLICY_BASELINE_PATH_BYTES) {
-            return Err(PolicyBaselineSourceError::TooLong {
-                max_bytes: MAX_POLICY_BASELINE_PATH_BYTES,
-            });
-        }
-        Ok(Self::Explicit(path))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct PolicyBaselineOptions {
-    source: PolicyBaselineSource,
-}
-
-impl PolicyBaselineOptions {
-    pub const fn new(source: PolicyBaselineSource) -> Self {
-        Self { source }
-    }
-
-    pub const fn source(&self) -> &PolicyBaselineSource {
-        &self.source
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicyBaselineSourceError {
-    Path(WorkspaceRelativePathError),
-    TooLong { max_bytes: usize },
-}
-
-impl From<WorkspaceRelativePathError> for PolicyBaselineSourceError {
-    fn from(error: WorkspaceRelativePathError) -> Self {
-        Self::Path(error)
-    }
-}
-
-impl fmt::Display for PolicyBaselineSourceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Path(error) => error.fmt(formatter),
-            Self::TooLong { max_bytes } => {
-                write!(formatter, "baseline path must be at most {max_bytes} bytes")
-            }
-        }
-    }
-}
-
-crate::impl_policy_source_error!(PolicyBaselineSourceError);
+pub use brokk_bifrost_policy_api::{
+    PolicyBaselineOptions, PolicyBaselineSource, PolicyBaselineSourceError,
+};
 
 #[cfg(test)]
 #[path = "baseline/contract_tests.rs"]
@@ -279,7 +205,7 @@ pub(crate) fn load_policy_baseline_from_root(
     root: &WorkspaceRoot,
     options: &PolicyBaselineOptions,
 ) -> Result<Option<PolicyBaselineDocument>, PolicyBaselineLoadError> {
-    let relative_path = Path::new(options.source.relative_path());
+    let relative_path = Path::new(options.source().relative_path());
     let document = match read_optional_workspace_document(
         root,
         relative_path,
@@ -626,350 +552,23 @@ impl std::error::Error for PolicyBaselineLoadError {
     }
 }
 
-/// How one baseline entry joined the current run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolicyBaselineMatchState {
-    /// The entry matched a retained strong finding and claimed it.
-    StrongFinding,
-    /// The finding exists but a suppression or scope decision already claimed
-    /// it; the baseline defers to the governed mechanism.
-    FindingClaimed,
-    /// The matching finding's identity is not strong, so the baseline cannot
-    /// claim it.
-    CurrentFindingNotStrong,
-    /// An exhaustive completed run proved the finding absent; the entry is
-    /// stale.
-    FindingAbsent,
-    /// The entry's policy was not part of this evaluation.
-    PolicyNotEvaluated,
-    /// The entry's policy ran but not exhaustively, so absence is unproven.
-    PolicyIncomplete,
-}
+pub use brokk_bifrost_policy_api::{
+    PolicyBaselineEntryReview, PolicyBaselineMatchState, PolicyBaselineReview,
+    PolicyFindingBaseline,
+};
 
-/// Active accepted-decision metadata attached to a retained baselined finding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyFindingBaseline {
-    reason: Box<str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    accepted_by: Option<Box<str>>,
-    accepted_at: PolicyEvaluationDate,
-    policy_hash_state: PolicySuppressionPolicyHashState,
-}
-
-impl PolicyFindingBaseline {
-    pub(crate) fn new(
-        document: &PolicyBaselineDocument,
-        policy_hash_state: PolicySuppressionPolicyHashState,
-    ) -> Self {
-        Self {
-            reason: document.reason.clone(),
-            accepted_by: document.accepted_by.clone(),
-            accepted_at: document.accepted_at,
-            policy_hash_state,
-        }
+impl brokk_bifrost_policy_api::PolicyBaselineDocumentView for PolicyBaselineDocument {
+    fn reason(&self) -> &str {
+        self.reason()
     }
-
-    pub fn reason(&self) -> &str {
-        &self.reason
+    fn accepted_by(&self) -> Option<&str> {
+        self.accepted_by()
     }
-
-    pub fn accepted_by(&self) -> Option<&str> {
-        self.accepted_by.as_deref()
+    fn accepted_at(&self) -> PolicyEvaluationDate {
+        self.accepted_at()
     }
-
-    pub const fn accepted_at(&self) -> PolicyEvaluationDate {
-        self.accepted_at
-    }
-
-    pub const fn policy_hash_state(&self) -> PolicySuppressionPolicyHashState {
-        self.policy_hash_state
-    }
-}
-
-/// Canonical audit disposition for one loaded baseline entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyBaselineEntryReview {
-    policy_id: PolicyId,
-    finding_id: PolicyFindingId,
-    match_state: PolicyBaselineMatchState,
-    policy_hash_state: PolicySuppressionPolicyHashState,
-    applied: bool,
-    stale: bool,
-    result_omitted: bool,
-}
-
-impl PolicyBaselineEntryReview {
-    pub(crate) fn new(
-        policy_id: PolicyId,
-        finding_id: PolicyFindingId,
-        match_state: PolicyBaselineMatchState,
-        policy_hash_state: PolicySuppressionPolicyHashState,
-    ) -> Self {
-        Self {
-            policy_id,
-            finding_id,
-            match_state,
-            policy_hash_state,
-            applied: match_state == PolicyBaselineMatchState::StrongFinding,
-            stale: match_state == PolicyBaselineMatchState::FindingAbsent,
-            result_omitted: false,
-        }
-    }
-
-    pub const fn policy_id(&self) -> &PolicyId {
-        &self.policy_id
-    }
-
-    pub const fn finding_id(&self) -> PolicyFindingId {
-        self.finding_id
-    }
-
-    pub const fn match_state(&self) -> PolicyBaselineMatchState {
-        self.match_state
-    }
-
-    pub const fn policy_hash_state(&self) -> PolicySuppressionPolicyHashState {
-        self.policy_hash_state
-    }
-
-    pub const fn applied(&self) -> bool {
-        self.applied
-    }
-
-    pub const fn stale(&self) -> bool {
-        self.stale
-    }
-
-    pub const fn result_omitted(&self) -> bool {
-        self.result_omitted
-    }
-}
-
-/// Top-level audit of one baseline-aware evaluation.
-///
-/// Present only when a baseline document loaded, so a run without one keeps
-/// its exact schema-version-4 shape. Every count is exact over the complete
-/// document; the `entries` list is bounded and retains only entries that need
-/// attention (anything other than applied-with-matching-hash), so a 100k-entry
-/// onboarding audit stays within the retained-report budget.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyBaselineReview {
-    document_path: Box<str>,
-    reason: Box<str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    accepted_by: Option<Box<str>>,
-    accepted_at: PolicyEvaluationDate,
-    entry_count: u64,
-    applied_count: u64,
-    claimed_count: u64,
-    not_strong_count: u64,
-    stale_count: u64,
-    policy_not_evaluated_count: u64,
-    policy_incomplete_count: u64,
-    drifted_count: u64,
-    result_omitted_count: u64,
-    entries: Vec<PolicyBaselineEntryReview>,
-    entries_truncated: bool,
-}
-
-impl PolicyBaselineReview {
-    /// Fold the complete entry-review vector into exact counts plus the
-    /// bounded needs-attention list. `entries` must arrive in the document's
-    /// canonical order (policies sorted by id, finding ids sorted).
-    pub(crate) fn new(
-        document_path: &str,
-        document: &PolicyBaselineDocument,
-        entries: Vec<PolicyBaselineEntryReview>,
-    ) -> Self {
-        assert_eq!(
-            entries.len(),
-            document.entry_count(),
-            "every baseline entry is reviewed exactly once"
-        );
-        let count = |state: PolicyBaselineMatchState| {
-            u64::try_from(
-                entries
-                    .iter()
-                    .filter(|entry| entry.match_state == state)
-                    .count(),
-            )
-            .expect("bounded entry count fits u64")
-        };
-        let applied_count = count(PolicyBaselineMatchState::StrongFinding);
-        let claimed_count = count(PolicyBaselineMatchState::FindingClaimed);
-        let not_strong_count = count(PolicyBaselineMatchState::CurrentFindingNotStrong);
-        let stale_count = count(PolicyBaselineMatchState::FindingAbsent);
-        let policy_not_evaluated_count = count(PolicyBaselineMatchState::PolicyNotEvaluated);
-        let policy_incomplete_count = count(PolicyBaselineMatchState::PolicyIncomplete);
-        let drifted_count = u64::try_from(
-            entries
-                .iter()
-                .filter(|entry| {
-                    entry.policy_hash_state == PolicySuppressionPolicyHashState::Drifted
-                })
-                .count(),
-        )
-        .expect("bounded entry count fits u64");
-        let entry_count = u64::try_from(entries.len()).expect("bounded entry count fits u64");
-        assert_eq!(
-            entry_count,
-            applied_count
-                + claimed_count
-                + not_strong_count
-                + stale_count
-                + policy_not_evaluated_count
-                + policy_incomplete_count,
-            "baseline match states partition the entries"
-        );
-        let mut notable = entries
-            .into_iter()
-            .filter(|entry| {
-                !(entry.applied
-                    && entry.policy_hash_state == PolicySuppressionPolicyHashState::Matching)
-            })
-            .collect::<Vec<_>>();
-        let entries_truncated = notable.len() > MAX_BASELINE_REVIEW_ENTRIES;
-        notable.truncate(MAX_BASELINE_REVIEW_ENTRIES);
-        notable.shrink_to_fit();
-        Self {
-            document_path: document_path.into(),
-            reason: document.reason.clone(),
-            accepted_by: document.accepted_by.clone(),
-            accepted_at: document.accepted_at,
-            entry_count,
-            applied_count,
-            claimed_count,
-            not_strong_count,
-            stale_count,
-            policy_not_evaluated_count,
-            policy_incomplete_count,
-            drifted_count,
-            result_omitted_count: 0,
-            entries: notable,
-            entries_truncated,
-        }
-    }
-
-    pub fn document_path(&self) -> &str {
-        &self.document_path
-    }
-
-    pub fn reason(&self) -> &str {
-        &self.reason
-    }
-
-    pub fn accepted_by(&self) -> Option<&str> {
-        self.accepted_by.as_deref()
-    }
-
-    pub const fn accepted_at(&self) -> PolicyEvaluationDate {
-        self.accepted_at
-    }
-
-    pub const fn entry_count(&self) -> u64 {
-        self.entry_count
-    }
-
-    pub const fn applied_count(&self) -> u64 {
-        self.applied_count
-    }
-
-    pub const fn claimed_count(&self) -> u64 {
-        self.claimed_count
-    }
-
-    pub const fn not_strong_count(&self) -> u64 {
-        self.not_strong_count
-    }
-
-    pub const fn stale_count(&self) -> u64 {
-        self.stale_count
-    }
-
-    pub const fn policy_not_evaluated_count(&self) -> u64 {
-        self.policy_not_evaluated_count
-    }
-
-    pub const fn policy_incomplete_count(&self) -> u64 {
-        self.policy_incomplete_count
-    }
-
-    pub const fn drifted_count(&self) -> u64 {
-        self.drifted_count
-    }
-
-    pub const fn result_omitted_count(&self) -> u64 {
-        self.result_omitted_count
-    }
-
-    pub fn entries(&self) -> &[PolicyBaselineEntryReview] {
-        &self.entries
-    }
-
-    pub const fn entries_truncated(&self) -> bool {
-        self.entries_truncated
-    }
-
-    /// Record that a baselined finding's result was dropped by the retention
-    /// budget. The count stays exact even when the entry is outside the
-    /// bounded needs-attention list; the per-entry flag flips only for
-    /// retained entries.
-    pub(crate) fn mark_result_omitted(
-        &mut self,
-        policy_id: &PolicyId,
-        finding_id: PolicyFindingId,
-    ) {
-        self.result_omitted_count = self.result_omitted_count.saturating_add(1);
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.policy_id == *policy_id && entry.finding_id == finding_id)
-        {
-            entry.result_omitted = true;
-        }
-    }
-}
-
-impl RetainedSize for PolicyBaselineSource {
-    fn retained_size(&self) -> usize {
-        retained_size_with_extra(
-            self,
-            match self {
-                Self::Conventional => 0,
-                Self::Explicit(path) => retained_extra(path),
-            },
-        )
-    }
-}
-
-impl RetainedSize for PolicyBaselineOptions {
-    fn retained_size(&self) -> usize {
-        retained_size_with_field_extra(self, &self.source)
-    }
-}
-
-impl RetainedSize for PolicyFindingBaseline {
-    fn retained_size(&self) -> usize {
-        std::mem::size_of::<Self>()
-            .saturating_add(self.reason.len())
-            .saturating_add(self.accepted_by.as_deref().map_or(0, str::len))
-    }
-}
-
-impl RetainedSize for PolicyBaselineEntryReview {
-    fn retained_size(&self) -> usize {
-        retained_size_with_extra(self, retained_extra(&self.policy_id))
-    }
-}
-
-impl RetainedSize for PolicyBaselineReview {
-    fn retained_size(&self) -> usize {
-        std::mem::size_of::<Self>()
-            .saturating_add(self.document_path.len())
-            .saturating_add(self.reason.len())
-            .saturating_add(self.accepted_by.as_deref().map_or(0, str::len))
-            .saturating_add(retained_extra(&self.entries))
+    fn entry_count(&self) -> usize {
+        self.entry_count()
     }
 }
 

@@ -1,5 +1,6 @@
 use crate::analyzer::semantic::ids::MemoryLocationId;
 use crate::analyzer::semantic::ids::{ProgramPointId, ValueId};
+use crate::analyzer::semantic::service::ReceiverAdjustmentRetention;
 
 use crate::analyzer::semantic::ids::SemanticArtifactKey;
 
@@ -8,12 +9,6 @@ use brokk_bifrost_core::analyzer::model::LanguageDialect as SemanticLanguage;
 use crate::analyzer::semantic::ids::SemanticLocator;
 
 use crate::analyzer::semantic::ids::SemanticRole;
-
-use crate::analyzer::semantic::ids::SourceAnchor;
-
-use crate::analyzer::semantic::ids::SourcePosition;
-
-use crate::analyzer::semantic::ids::SourceSpan;
 
 use crate::analyzer::semantic::ids::WorkspaceMountId;
 
@@ -64,9 +59,6 @@ use brokk_bifrost_core::analyzer::model::CodeUnit;
 use brokk_bifrost_core::analyzer::model::Language;
 
 use brokk_bifrost_core::analyzer::model::SignatureMetadata;
-use brokk_bifrost_core::path_utils::path_suffix_key;
-use std::borrow::Cow;
-use std::path::Path;
 
 /// One materialized workspace target for an exact semantic call site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -78,6 +70,14 @@ pub enum ReceiverOwnerRelation {
     NotApplicable,
 }
 
+/// Cause of candidate-local incomplete evidence before family sealing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[doc(hidden)]
+pub enum DispatchCandidatePartialCause {
+    ImplementorIdentity,
+    Unattributed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DispatchCandidate {
     #[doc(hidden)]
@@ -86,6 +86,12 @@ pub struct DispatchCandidate {
     pub proof: ProofStatus,
     #[doc(hidden)]
     pub completeness: EvidenceCompleteness,
+    #[doc(hidden)]
+    pub partial_cause: Option<DispatchCandidatePartialCause>,
+    /// Set only when an open member dispatch demotes a statically bound body
+    /// to `Unproven`. The demotion keeps the arm's rendered proof unproven,
+    /// but an exact receiver proof may still close the call.
+    override_demoted: bool,
     pub(crate) native_incomplete_source_reason: Option<Box<str>>,
     member_receiver_preparation: Option<crate::analyzer::semantic::MemberReceiverPreparation>,
     receiver_owner_relation: ReceiverOwnerRelation,
@@ -109,6 +115,8 @@ impl DispatchCandidate {
             target: l_target,
             proof: l_proof,
             completeness: l_completeness,
+            partial_cause: l_partial_cause,
+            override_demoted: l_override_demoted,
             native_incomplete_source_reason: l_native_incomplete_source_reason,
             member_receiver_preparation: l_member_receiver_preparation,
             receiver_owner_relation: l_receiver_owner_relation,
@@ -120,6 +128,8 @@ impl DispatchCandidate {
             target: r_target,
             proof: r_proof,
             completeness: r_completeness,
+            partial_cause: r_partial_cause,
+            override_demoted: r_override_demoted,
             native_incomplete_source_reason: r_native_incomplete_source_reason,
             member_receiver_preparation: r_member_receiver_preparation,
             receiver_owner_relation: r_receiver_owner_relation,
@@ -131,6 +141,8 @@ impl DispatchCandidate {
         l_target == r_target
             && l_proof == r_proof
             && l_completeness == r_completeness
+            && l_partial_cause == r_partial_cause
+            && l_override_demoted == r_override_demoted
             && l_native_incomplete_source_reason == r_native_incomplete_source_reason
             && l_member_receiver_preparation == r_member_receiver_preparation
             && l_receiver_owner_relation == r_receiver_owner_relation
@@ -188,7 +200,10 @@ impl DispatchCandidate {
         Ok(Self {
             target,
             proof,
+            partial_cause: matches!(completeness, EvidenceCompleteness::Partial(_))
+                .then_some(DispatchCandidatePartialCause::Unattributed),
             completeness,
+            override_demoted: false,
             native_incomplete_source_reason: None,
             member_receiver_preparation: None,
             receiver_owner_relation: ReceiverOwnerRelation::NotApplicable,
@@ -276,6 +291,16 @@ impl DispatchCandidate {
         &self.proof
     }
 
+    #[doc(hidden)]
+    pub fn mark_override_demoted(&mut self) {
+        self.override_demoted = true;
+    }
+
+    #[doc(hidden)]
+    pub const fn override_demoted(&self) -> bool {
+        self.override_demoted
+    }
+
     pub fn completeness(&self) -> &EvidenceCompleteness {
         &self.completeness
     }
@@ -297,6 +322,7 @@ impl DispatchCandidate {
         assert!(!reason.is_empty(), "native incompleteness has a reason");
         self.proof = ProofStatus::Unproven(reason.into());
         self.completeness = EvidenceCompleteness::Partial(reason.into());
+        self.partial_cause = Some(DispatchCandidatePartialCause::Unattributed);
         self.native_incomplete_source_reason = Some(reason.into());
         self
     }
@@ -400,7 +426,8 @@ impl DispatchCandidate {
 pub struct ExactExternalProcedureTarget {
     pub receiver_adjustment_call: Option<crate::analyzer::semantic::StableDigest>,
     pub unadmitted_receiver_deref: bool,
-    receiver_adjustments: Box<[crate::analyzer::semantic_model::ReceiverAdjustment]>,
+    receiver_adjustments:
+        Box<[brokk_bifrost_semantic_api::analyzer::semantic_model::ReceiverAdjustment]>,
     artifact: SemanticArtifactKey,
     procedure: SemanticLocator,
     symbol: Box<str>,
@@ -461,13 +488,15 @@ impl ExactExternalProcedureTarget {
 
     pub fn with_receiver_adjustments(
         mut self,
-        steps: Box<[crate::analyzer::semantic_model::ReceiverAdjustment]>,
+        steps: Box<[brokk_bifrost_semantic_api::analyzer::semantic_model::ReceiverAdjustment]>,
     ) -> Self {
         self.receiver_adjustments = steps;
         self
     }
 
-    pub fn receiver_adjustments(&self) -> &[crate::analyzer::semantic_model::ReceiverAdjustment] {
+    pub fn receiver_adjustments(
+        &self,
+    ) -> &[brokk_bifrost_semantic_api::analyzer::semantic_model::ReceiverAdjustment] {
         &self.receiver_adjustments
     }
 
@@ -598,6 +627,36 @@ pub struct PythonFormalCallShape {
 }
 
 impl PythonFormalCallShape {
+    /// Identity of all inputs to the Python call-application judgment. Keep
+    /// the destructure exhaustive so new shape fields cannot silently reuse a
+    /// prior query-local decision.
+    #[doc(hidden)]
+    pub fn push_call_applicability_identity(
+        &self,
+        digest: &mut crate::analyzer::semantic::LengthDelimitedDigest,
+    ) {
+        let Self {
+            formal_parameter_count,
+            defaulted_formals,
+            variadic_formals,
+            actual_to_formal,
+        } = self;
+        digest.push(&formal_parameter_count.to_le_bytes());
+        for flags in [defaulted_formals, variadic_formals] {
+            digest.push(&(flags.len() as u64).to_le_bytes());
+            for flag in flags {
+                digest.push(&[u8::from(*flag)]);
+            }
+        }
+        digest.push(&[u8::from(actual_to_formal.is_some())]);
+        if let Some(mapping) = actual_to_formal {
+            digest.push(&(mapping.len() as u64).to_le_bytes());
+            for formal in mapping {
+                digest.push(&formal.to_le_bytes());
+            }
+        }
+    }
+
     #[doc(hidden)]
     pub fn accepts_arity(&self, arity: u32) -> bool {
         if self.defaulted_formals.len() != self.formal_parameter_count as usize
@@ -642,13 +701,6 @@ pub fn python_actual_to_formal_slots(
         python_binding: None,
     };
     crate::analyzer::semantic::call_binding::bind_semantic_call_arguments(arguments, &layout)
-}
-
-#[doc(hidden)]
-pub fn modeled_external_zero_source_anchor() -> SourceAnchor {
-    let position = SourcePosition::new(0, 0, 0);
-    let span = SourceSpan::new(position, position).expect("zero-width sentinel span is ordered");
-    SourceAnchor::new(span, 0)
 }
 
 /// Normalize the raw IR receiver shape at the external-summary identity
@@ -697,14 +749,6 @@ pub fn normalized_external_has_receiver(
             && normalized_static_owner.is_some_and(|owner| owner == owner_fqn))
 }
 
-/// Stable sentinel mount for synthetic unmaterialized-external identities. The
-/// mount and path are provenance only; both the boundary locator and the bound
-/// summary artifact key use them, so the two compare equal (#1978).
-#[doc(hidden)]
-pub fn unmaterialized_external_mount() -> WorkspaceMountId {
-    WorkspaceMountId::hash_bytes(b"bifrost.unmaterialized-external.mount.v1")
-}
-
 /// Stable sentinel provenance path for synthetic unmaterialized externals.
 #[doc(hidden)]
 pub fn unmaterialized_external_path() -> WorkspaceRelativePath {
@@ -732,31 +776,11 @@ fn is_unmaterialized_external_identity(
     mount == unmaterialized_external_mount() && *path == unmaterialized_external_path()
 }
 
-/// Split a resolved or authored qualified callee symbol into `(owner FQN,
-/// member)`. It strips an optional trailing parameter list, then splits the
-/// final dotted segment as the member. It returns `None` when no owner qualifier
-/// is present. The parameter types are intentionally discarded: an unmaterialized
-/// callee cannot recover them, so the canonical identity never depends on them
-/// (#1978). This reads a resolved or authored call-target string, not a
-/// `CodeUnit` name accessor, so it does not re-infer declaration structure.
-pub fn split_qualified_member(symbol: &str) -> Option<(&str, &str)> {
-    split_owner_member(callable_symbol_head(symbol))
-}
-
-/// Split the final dotted segment of a caller-supplied qualified name value,
-/// not source text. Both sides must be non-empty and are returned trimmed.
-/// A member segment may itself begin with a dot, as CLR special names `.ctor`
-/// and `.cctor` do. Preserve that leading dot instead of moving it to the owner.
-/// Parameter lists remain part of the member spelling for exact-name lookup.
-pub fn split_owner_member(head: &str) -> Option<(&str, &str)> {
-    let (owner, member) = head.rsplit_once('.')?;
-    let (owner, member) = if let Some(prefix) = owner.strip_suffix('.') {
-        (prefix, &head[owner.len()..])
-    } else {
-        (owner, member)
-    };
-    (!owner.is_empty() && !member.is_empty()).then_some((owner.trim(), member.trim()))
-}
+pub use brokk_bifrost_semantic_api::analyzer::semantic::dispatch_identity::{
+    authored_procedure_target_identity, authored_procedure_target_identity_for_pack,
+    modeled_external_zero_source_anchor, module_identity_owner, split_owner_member,
+    split_qualified_member, split_ruby_member_domain, unmaterialized_external_mount,
+};
 
 /// Every possible owner/member boundary in a qualified name value.
 pub fn owner_member_splits(name: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -765,52 +789,6 @@ pub fn owner_member_splits(name: &str) -> impl Iterator<Item = (&str, &str)> {
         let member = &rest[1..];
         (!owner.is_empty() && !member.is_empty()).then_some((owner, member))
     })
-}
-
-/// A callee symbol without its optional trailing parameter list. The parameter
-/// types never enter a canonical identity, so every reader of an authored or
-/// resolved symbol cuts them off the same way (#1978).
-fn callable_symbol_head(symbol: &str) -> &str {
-    symbol.split_once('(').map_or(symbol, |(head, _tail)| head)
-}
-
-/// The owner identity of a module-level declaration: the declaring file's
-/// workspace-relative path with its extension removed, rendered slash-canonical
-/// (#2610).
-///
-/// A module-level function in JavaScript, TypeScript, PHP without a namespace,
-/// or Ruby has no owner segment in its fully-qualified name and no package, so
-/// nothing in the name alone can qualify it. Its module is what does: `src/run`
-/// for `src/run.ts`. The rendering reads [`Path`] components rather than the
-/// platform path string, so a Windows workspace and a Unix one publish the same
-/// owner for the same file, and an authored `path` and a workspace declaration
-/// meet on one spelling.
-pub fn module_identity_owner(rel_path: &Path) -> Option<String> {
-    path_suffix_key(&rel_path.with_extension(""))
-}
-
-/// The canonical `(owner, member)` identity one authored procedure target
-/// names.
-///
-/// An authored target carries a `path` beside its `symbol`, and the symbol has
-/// two forms. A qualified symbol (`Acme.run`) names its own owner and the path
-/// is only provenance. A bare symbol (`run`) is a module-level declaration: the
-/// module the `path` names is its owner, so it keys on
-/// [`module_identity_owner`] of that path. Both forms produce the same identity
-/// the declaration side builds in `modeled_procedure_key`, which is what lets a
-/// reviewed summary bind a workspace declaration.
-pub fn authored_procedure_target_identity<'a>(
-    path: &str,
-    symbol: &'a str,
-) -> Option<(Cow<'a, str>, &'a str)> {
-    if let Some((owner, member)) = split_qualified_member(symbol) {
-        return Some((Cow::Borrowed(owner), member));
-    }
-    let member = callable_symbol_head(symbol).trim();
-    if member.is_empty() {
-        return None;
-    }
-    Some((Cow::Owned(module_identity_owner(Path::new(path))?), member))
 }
 
 /// Split a *call-site* callee spelling into the canonical dot-joined
@@ -851,6 +829,31 @@ pub fn split_canonical_qualified_callee(
         .collect::<Vec<_>>()
         .join(".");
     (!owner.is_empty() && !member.is_empty()).then(|| (owner, member.to_owned()))
+}
+
+/// A local closure passed as an argument to a call that has no candidate body.
+///
+/// The callee is external or unresolved, so nothing proves whether, when, or
+/// with which arguments it invokes the closure. It may invoke it during the
+/// call or later, any number of times. A consumer that admits that possibility
+/// enters the closure as a possible execution of the call; one that does not
+/// leaves the closure unentered and its endpoints open. The creation is in the
+/// calling procedure, so the closure's value captures were bound before the
+/// call and are the same whenever the closure runs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnmodeledCallbackProvenance {
+    closure: ProcedureHandle,
+}
+
+impl UnmodeledCallbackProvenance {
+    pub const fn new(closure: ProcedureHandle) -> Self {
+        Self { closure }
+    }
+
+    /// The closure body the external callee may invoke.
+    pub const fn closure(&self) -> &ProcedureHandle {
+        &self.closure
+    }
 }
 
 /// Provenance of a callable value that one producing call returned.
@@ -1258,6 +1261,20 @@ impl StablePackageValueProvenance {
     pub const fn scope(&self) -> StablePackageValueScope {
         self.scope
     }
+}
+
+/// Call-scoped identity for query-time receiver evidence. Dense IDs stay within
+/// the exact versioned caller artifact, as in CallSiteHandle::durable_key.
+pub fn receiver_adjustment_call_identity(
+    call: &crate::analyzer::semantic::CallSiteHandle,
+) -> crate::analyzer::semantic::StableDigest {
+    let mut digest = crate::analyzer::semantic::LengthDelimitedDigest::new(
+        b"bifrost-receiver-adjustment-call:v1",
+    );
+    digest.push(call.procedure().artifact().key().fingerprint().as_bytes());
+    digest.push(&call.procedure().id().get().to_le_bytes());
+    digest.push(&call.id().get().to_le_bytes());
+    digest.finish()
 }
 
 #[cfg(test)]

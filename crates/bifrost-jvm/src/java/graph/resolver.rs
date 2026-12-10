@@ -79,24 +79,6 @@ impl TargetSpec {
         kind.filter(|_| owner.is_class())
     }
 
-    pub fn from_targets(analyzer: &dyn JavaSource, targets: &[CodeUnit]) -> Option<Self> {
-        let mut spec = Self::from_target(analyzer, targets.first()?)?;
-        if let Some(arities) = spec.callable_arities.as_mut() {
-            for target in &targets[1..] {
-                if target.fq_name() == spec.target.fq_name() && target.is_function() {
-                    let facts = java_callable_facts(analyzer, target)?;
-                    if facts.is_constructor == (spec.kind == TargetKind::Constructor) {
-                        spec.targets.insert(target.clone());
-                        arities.insert(facts.arity);
-                    }
-                }
-            }
-        } else {
-            spec.targets.extend(targets.iter().cloned());
-        }
-        Some(spec)
-    }
-
     pub fn from_target(analyzer: &dyn JavaSource, target: &CodeUnit) -> Option<Self> {
         let kind = Self::kind_for_target(analyzer, target)?;
         if kind == TargetKind::Type {
@@ -607,7 +589,7 @@ fn receiver_type_matches_target_uncached(
         {
             return ReceiverTargetMatch::Incompatible;
         }
-        if java_owner_declares_same_arity_overload(ctx, receiver_type, &ctx.spec.target) {
+        if java_owner_declares_same_arity_overload(ctx, receiver_type, &ctx.spec.target, None) {
             return ReceiverTargetMatch::Unresolved;
         }
         if ancestors
@@ -615,7 +597,7 @@ fn receiver_type_matches_target_uncached(
             .iter()
             .filter(|ancestor| *ancestor != &ctx.spec.owner)
             .any(|ancestor| {
-                java_owner_declares_same_arity_overload(ctx, ancestor, &ctx.spec.target)
+                java_owner_declares_same_arity_overload(ctx, ancestor, &ctx.spec.target, None)
             })
         {
             return ReceiverTargetMatch::Unresolved;
@@ -650,29 +632,94 @@ fn receiver_type_matches_target_uncached(
     ReceiverTargetMatch::Incompatible
 }
 
-fn java_owner_declares_same_arity_overload(
+pub(super) fn java_owner_declares_same_arity_overload(
     ctx: &ScanCtx<'_>,
     owner: &CodeUnit,
     target: &CodeUnit,
+    actual: Option<usize>,
 ) -> bool {
     let members = ctx
         .graph
         .structural_members(owner.fq(), target.identifier());
-    let Some(target_arity) = java_callable_arity(ctx.java, target) else {
-        // A same-named callable whose canonical arity is unavailable keeps
-        // the receiver decision structured-but-unproven instead of claiming
-        // that no overload exists.
-        return members.iter().any(CodeUnit::is_function);
-    };
+    let target_constructor =
+        java_callable_facts(ctx.java, target).map(|facts| facts.is_constructor);
+    let target_arity = java_callable_arity(ctx.java, target);
     members.iter().any(|unit| {
         if !unit.is_function() {
             return false;
         }
+        if let (Some(target_kind), Some(candidate)) =
+            (target_constructor, java_callable_facts(ctx.java, unit))
+            && target_kind != candidate.is_constructor
+        {
+            return false;
+        }
+        let Some(target_arity) = target_arity else {
+            return true;
+        };
         let Some(candidate_arity) = java_callable_arity(ctx.java, unit) else {
             return true;
         };
-        candidate_arity == target_arity && !java_method_signatures_match(ctx.java, target, unit)
+        actual.map_or(candidate_arity == target_arity, |arity| {
+            candidate_arity.accepts(arity)
+        }) && !java_method_signatures_match(ctx.java, target, unit)
     })
+}
+
+/// Resolve the member-lookup scope for a matched explicit or implicit receiver.
+pub(super) fn java_call_receiver_scope(
+    node: Node<'_>,
+    token: QueryToken<'_>,
+    ctx: &ScanCtx<'_>,
+) -> Option<CodeUnit> {
+    match node.child_by_field_name("object") {
+        Some(object) if object.kind() == "field_access" => {
+            field_access_receiver_type(object, token, ctx)
+        }
+        Some(object) if object.kind() == "method_invocation" => {
+            let nominal = receiver_type_from_node_at_depth(object, token, ctx, 0);
+            if nominal.as_ref().is_some_and(|owner| {
+                receiver_type_matches_target(owner, token, ctx) == ReceiverTargetMatch::Matched
+            }) {
+                nominal
+            } else {
+                // The receiver matcher can prove a concrete anonymous return
+                // even when the declared return type does not name the target.
+                let owners =
+                    method_invocation_anonymous_return_types(object, token, ctx)?.into_precise()?;
+                if let [owner] = owners.as_slice() {
+                    class_definition(ctx, owner)
+                } else {
+                    None
+                }
+            }
+        }
+        Some(object) => receiver_type_from_node_at_depth(object, token, ctx, 0),
+        None => enclosing_context_uncached(node, ctx).owner,
+    }
+}
+
+/// Inspect the lookup scope and its ancestors against the actual call arity.
+pub(super) fn java_call_has_competing_overload(
+    node: Node<'_>,
+    scope: Option<&CodeUnit>,
+    ctx: &ScanCtx<'_>,
+) -> bool {
+    let actual = Some(argument_list_arity(node));
+    let Some(scope) = scope else {
+        return true;
+    };
+    let Some(provider) = ctx.graph.hierarchy else {
+        return true;
+    };
+    let ancestors = provider.get_ancestors(scope);
+    // A negative check is only as complete as the hierarchy provider reports.
+    if !ancestors.is_complete() {
+        return true;
+    }
+    std::iter::once(scope)
+        .chain(ancestors.edges.iter())
+        .any(|owner| java_owner_declares_same_arity_overload(ctx, owner, &ctx.spec.target, actual))
 }
 
 fn method_invocation_anonymous_return_match(
@@ -680,6 +727,18 @@ fn method_invocation_anonymous_return_match(
     token: QueryToken<'_>,
     ctx: &ScanCtx<'_>,
 ) -> Option<ReceiverTargetMatch> {
+    anonymous_return_types_match_target(
+        method_invocation_anonymous_return_types(node, token, ctx)?,
+        token,
+        ctx,
+    )
+}
+
+fn method_invocation_anonymous_return_types(
+    node: Node<'_>,
+    token: QueryToken<'_>,
+    ctx: &ScanCtx<'_>,
+) -> Option<ReceiverAnalysisOutcome<String>> {
     let name_node = node.child_by_field_name("name")?;
     let name = node_text(name_node, ctx.source);
     if name.is_empty() {
@@ -694,7 +753,7 @@ fn method_invocation_anonymous_return_match(
     if let Some(outcome) =
         method_anonymous_return_type_for_owner_fqn(&owner.fq_name(), token, name, arity, ctx)
     {
-        return anonymous_return_types_match_target(outcome, token, ctx);
+        return Some(outcome);
     }
     let provider = ctx.graph.hierarchy?;
     let ancestors = provider.get_ancestors(&owner);
@@ -708,9 +767,7 @@ fn method_invocation_anonymous_return_match(
             method_anonymous_return_type_for_owner_fqn(&ancestor.fq_name(), token, name, arity, ctx)
         })
         .collect::<Vec<_>>();
-    (!outcomes.is_empty()).then(|| {
-        anonymous_return_types_match_target(merge_receiver_type_outcomes(outcomes), token, ctx)
-    })?
+    (!outcomes.is_empty()).then(|| merge_receiver_type_outcomes(outcomes))
 }
 
 fn anonymous_return_types_match_target(
@@ -771,6 +828,70 @@ pub fn has_proven_static_import(token: QueryToken<'_>, ctx: &ScanCtx<'_>) -> boo
         }
     }
 
+    target_visible
+}
+
+/// Prove an invocation's static import only when no other imported owner can
+/// supply a method at the call's arity. Unknown owner or hierarchy is open.
+/// Treating a shadowed same-signature on-demand method as a competitor is
+/// conservative.
+pub(super) fn has_proven_static_method_import(
+    node: Node<'_>,
+    token: QueryToken<'_>,
+    ctx: &ScanCtx<'_>,
+) -> bool {
+    let target_owner = ctx.spec.owner.fq_name();
+    let actual = argument_list_arity(node);
+    let mut target_visible = false;
+    for import in ctx.java.import_info_of(token, ctx.file) {
+        let Some(path) = static_import_path(&import) else {
+            continue;
+        };
+        let owner = if import.is_wildcard {
+            path.render_segments(".")
+        } else {
+            let Some((member, owner_parts)) = path.segments.split_last() else {
+                continue;
+            };
+            if owner_parts.is_empty() || member.as_str() != ctx.spec.member_name.as_str() {
+                continue;
+            }
+            owner_parts.join(".")
+        };
+        if owner == target_owner {
+            target_visible = true;
+            continue;
+        }
+        let mut owners = ctx.graph.index.definitions(&owner);
+        let Some(owner) = owners.next() else {
+            return false;
+        };
+        if owners.next().is_some() {
+            return false;
+        }
+        let Some(provider) = ctx.graph.hierarchy else {
+            return false;
+        };
+        let ancestors = provider.get_ancestors(&owner);
+        if !ancestors.is_complete() {
+            return false;
+        }
+        if std::iter::once(&owner)
+            .chain(ancestors.edges.iter())
+            .any(|owner| {
+                ctx.graph
+                    .structural_members(owner.fq(), &ctx.spec.member_name)
+                    .iter()
+                    .any(|candidate| {
+                        candidate.is_function()
+                            && java_callable_facts(ctx.java, candidate)
+                                .is_none_or(|facts| facts.is_static && facts.arity.accepts(actual))
+                    })
+            })
+        {
+            return false;
+        }
+    }
     target_visible
 }
 
@@ -1611,6 +1732,7 @@ fn single_return_class(
         | ReceiverAnalysisOutcome::Incomplete { .. }
         | ReceiverAnalysisOutcome::Ambiguous(_)
         | ReceiverAnalysisOutcome::Unsupported { .. }
+        | ReceiverAnalysisOutcome::Stopped { .. }
         | ReceiverAnalysisOutcome::ExceededBudget { .. }
         | ReceiverAnalysisOutcome::Unknown => None,
     }

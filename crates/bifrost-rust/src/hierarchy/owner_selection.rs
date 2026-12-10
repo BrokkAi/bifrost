@@ -26,6 +26,14 @@ pub struct RustOwnerSelection {
     pub reason: RustOwnerSelectionReason,
 }
 
+/// Verified owner rows and the authority of their enumeration.
+pub struct RustMemberOwnerSelection {
+    pub trait_declaration: CodeUnit,
+    pub owners: Vec<RustOwnerSelection>,
+    pub complete: bool,
+    pub owners_charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+
 /// Resolve the exact trait contract, then read every known impl's own source
 /// table. The trait plan is the same recorded-read route as member families;
 /// unlike that census this reader never stops at an open inventory.
@@ -33,13 +41,18 @@ pub fn rust_member_owner_selections(
     rust: &dyn RustFactSource,
     token: QueryToken<'_>,
     member: &CodeUnit,
-) -> Result<Option<(CodeUnit, Vec<RustOwnerSelection>)>, RustCargoRouteError> {
-    let Some(trait_unit) = owning_trait_of_member(rust, token, member)? else {
+    keep_going: &dyn Fn() -> bool,
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+) -> Result<Option<RustMemberOwnerSelection>, RustCargoRouteError> {
+    check_census(keep_going)?;
+    let Some(trait_unit) = owning_trait_of_member_while(rust, token, member, keep_going)? else {
+        check_census(keep_going)?;
         return Ok(None);
     };
-    let trait_facts = rust.canonical_rust_hierarchy_source_facts(trait_unit.source(), &|| true)?;
+    let trait_facts =
+        rust.canonical_rust_hierarchy_source_facts(trait_unit.source(), keep_going)?;
     let trait_index =
-        RustHierarchyFileIndex::new(rust, trait_unit.source(), &trait_facts, &|| true)?;
+        RustHierarchyFileIndex::new(rust, trait_unit.source(), &trait_facts, keep_going)?;
     let trait_sources: Vec<_> = trait_facts
         .items
         .traits
@@ -54,7 +67,7 @@ pub fn rust_member_owner_selections(
     let [trait_source] = trait_sources.as_slice() else {
         return Ok(None);
     };
-    let impl_arity = authored_impl_method_arity(rust, member)?;
+    let impl_arity = authored_impl_method_arity(rust, member, keep_going)?;
     let contract = match read_trait_method_table(&trait_index, trait_source) {
         TraitMethodTable::Read {
             methods,
@@ -75,38 +88,41 @@ pub fn rust_member_owner_selections(
         _ => None,
     };
     let member = contract.as_ref().map_or(member, |contract| &contract.unit);
-    let properties = rust.declaration_source_properties(trait_unit.source(), &|| true)?;
+    let properties = rust.declaration_source_properties(trait_unit.source(), keep_going)?;
     let trait_syntax = rust.prepared_syntax(token, trait_unit.source());
-    let contract_admission =
-        complete_item_table(&trait_index, trait_source.body, &trait_source.body_children).and_then(
-            |()| {
-                if contract.is_none() {
-                    return Err(RustOwnerSelectionReason::ContractUnavailable);
-                }
-                let syntax = trait_syntax
-                    .as_ref()
-                    .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
-                let node = syntax
-                    .declaration_node(member)
-                    .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
-                source_item_admission(node, syntax.source())?;
-                for unit in [member, &trait_unit] {
-                    let Some([property]) = properties
-                        .get(&unit.physical_declaration_key())
-                        .map(Vec::as_slice)
-                    else {
-                        return Err(RustOwnerSelectionReason::DeclarationLinks);
-                    };
-                    if property.generated_surface {
-                        return Err(RustOwnerSelectionReason::GeneratedSurface);
-                    }
-                    if property.cfg_condition != RustCfgCondition::Always {
-                        return Err(RustOwnerSelectionReason::ConditionalSurface);
-                    }
-                }
-                Ok(())
-            },
-        );
+    let contract_admission = complete_item_table(
+        &trait_index,
+        trait_source.body,
+        &trait_source.body_children,
+        keep_going,
+    )
+    .and_then(|()| {
+        if contract.is_none() {
+            return Err(RustOwnerSelectionReason::ContractUnavailable);
+        }
+        let syntax = trait_syntax
+            .as_ref()
+            .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
+        let node = syntax
+            .declaration_node(member)
+            .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
+        source_item_admission(node, syntax.source(), keep_going)?;
+        for unit in [member, &trait_unit] {
+            let Some([property]) = properties
+                .get(&unit.physical_declaration_key())
+                .map(Vec::as_slice)
+            else {
+                return Err(RustOwnerSelectionReason::DeclarationLinks);
+            };
+            if property.generated_surface {
+                return Err(RustOwnerSelectionReason::GeneratedSurface);
+            }
+            if property.cfg_condition != RustCfgCondition::Always {
+                return Err(RustOwnerSelectionReason::ConditionalSurface);
+            }
+        }
+        Ok(())
+    });
     let default = contract_admission.and_then(|()| {
         let Some(contract) = contract.as_ref() else {
             return Err(RustOwnerSelectionReason::ContractUnavailable);
@@ -128,212 +144,286 @@ pub fn rust_member_owner_selections(
         }
     });
 
-    let plan = TraitImplPlan::read(rust, &trait_unit)?;
+    let (plan, plan_complete) = TraitImplPlan::read_partial(rust, &trait_unit, keep_going)?;
     let mut files: Vec<_> = plan.files().collect();
     files.sort();
     files.dedup();
     let mut owners = Vec::new();
+    let mut owner_heap_bytes = 0usize;
+    let mut census = brokk_bifrost_core::analyzer::model::CodeUnitAllocationCensus::default();
+    let mut complete = plan_complete;
     for file in files {
-        let facts = rust.canonical_rust_hierarchy_source_facts(&file, &|| true)?;
-        let index = RustHierarchyFileIndex::new(rust, &file, &facts, &|| true)?;
-        let syntax = rust.prepared_syntax(token, &file);
-        for source in &facts.items.impls {
-            let Some(trait_type) = source
-                .trait_type
-                .and_then(|id| index.types.get(&id))
-                .copied()
-            else {
-                continue;
-            };
-            let binder = index
-                .contexts
-                .visible_import_binder(&facts, source.context, &|| true)?;
-            let bound = plan
-                .bound
-                .get(&file)
-                .is_some_and(|impls| impls.contains_key(&source.declaration.get()));
-            if !bound
-                && resolve_rust_hierarchy_source_ref(
-                    rust,
-                    token,
-                    &file,
-                    &index.contexts,
-                    &facts,
-                    source.context,
-                    &binder,
-                    trait_type,
-                    |candidate| is_rust_trait_declaration(rust, candidate),
-                )?
-                .as_ref()
-                    != Some(&trait_unit)
-            {
-                continue;
-            }
-            // Resolve only a non-generic nominal Self. No substitution,
-            // unification or blanket applicability is attempted here.
-            let target = source
-                .target_type
-                .and_then(|id| index.types.get(&id))
-                .copied();
-            let generic = index.generics.contains_key(&source.declaration)
-                || matches!(&trait_type.shape, RustTypeSourceShape::Path { segments, .. }
+        check_census(keep_going)?;
+        let read_file = (|| -> Result<(), RustCargoRouteError> {
+            let facts = rust.canonical_rust_hierarchy_source_facts(&file, keep_going)?;
+            let index = RustHierarchyFileIndex::new(rust, &file, &facts, keep_going)?;
+            let syntax = rust.prepared_syntax(token, &file);
+            for source in &facts.items.impls {
+                check_census(keep_going)?;
+                let read_owner = (|| -> Result<(), RustCargoRouteError> {
+                    let Some(trait_type) = source
+                        .trait_type
+                        .and_then(|id| index.types.get(&id))
+                        .copied()
+                    else {
+                        return Ok(());
+                    };
+                    let binder =
+                        index
+                            .contexts
+                            .visible_import_binder(&facts, source.context, keep_going)?;
+                    let bound = plan
+                        .bound
+                        .get(&file)
+                        .is_some_and(|impls| impls.contains_key(&source.declaration.get()));
+                    if !bound
+                        && resolve_rust_hierarchy_source_ref(
+                            rust,
+                            token,
+                            &file,
+                            &index.contexts,
+                            &facts,
+                            source.context,
+                            &binder,
+                            trait_type,
+                            |candidate| is_rust_trait_declaration(rust, candidate),
+                        )?
+                        .as_ref()
+                            != Some(&trait_unit)
+                    {
+                        return Ok(());
+                    }
+                    // Resolve only a non-generic nominal Self. No substitution,
+                    // unification or blanket applicability is attempted here.
+                    let target = source
+                        .target_type
+                        .and_then(|id| index.types.get(&id))
+                        .copied();
+                    let generic = index.generics.contains_key(&source.declaration)
+                        || matches!(&trait_type.shape, RustTypeSourceShape::Path { segments, .. }
                     if segments.iter().any(|segment| segment.generic_arguments.is_some()))
-                || target.is_some_and(|target| match &target.shape {
-                    RustTypeSourceShape::Path { segments, .. } => {
-                        segments.iter().any(|s| s.generic_arguments.is_some())
-                    }
-                    _ => false,
-                });
-            let mut resolved_self = if generic {
-                None
-            } else if let Some(target) = target {
-                if target.wrappers.is_empty() {
-                    match resolve_rust_hierarchy_source_ref(
-                        rust,
-                        token,
-                        &file,
-                        &index.contexts,
-                        &facts,
-                        source.context,
-                        &binder,
-                        target,
-                        |candidate| {
-                            Ok(is_rust_struct_declaration(rust, candidate)?
-                                || is_rust_enum_declaration(rust, candidate)?
-                                || crate::graph_support::is_rust_union_declaration(
-                                    rust, candidate,
-                                )?
-                                || is_rust_type_alias_declaration(rust, candidate)?)
-                        },
-                    )? {
-                        // Hierarchy's nominal alias projection erases reference
-                        // wrappers. It is not an exact Self identity (#13148).
-                        Some(unit) if is_rust_type_alias_declaration(rust, &unit)? => None,
-                        Some(unit) => Some(unit),
-                        None => None,
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            // A bare nominal path may still name a generic declaration whose
-            // required substitution is absent from this source header.
-            let mut generic_self = false;
-            if let Some(unit) = &resolved_self {
-                let self_facts =
-                    rust.canonical_rust_hierarchy_source_facts(unit.source(), &|| true)?;
-                generic_self = self_facts.declaration_units.iter().any(|(id, candidate)| {
-                    candidate == unit.physical_unit()
-                        && self_facts
-                            .items
-                            .generics
-                            .iter()
-                            .any(|row| row.declaration == *id)
-                });
-                if generic_self {
-                    resolved_self = None;
-                }
-            }
-            let selection = (|| {
-                if generic || generic_self {
-                    return Err(RustOwnerSelectionReason::GenericOwner);
-                }
-                if resolved_self.is_none() {
-                    return Err(RustOwnerSelectionReason::UnresolvedSelf);
-                }
-                if source.negation.is_some() {
-                    return Err(RustOwnerSelectionReason::ContractUnavailable);
-                }
-                if !index
-                    .contexts
-                    .is_primary(&facts, source.context)
-                    .map_err(|_| RustOwnerSelectionReason::GeneratedSurface)?
-                {
-                    return Err(RustOwnerSelectionReason::GeneratedSurface);
-                }
-                let syntax = syntax
-                    .as_ref()
-                    .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
-                let &(start, end) = facts
-                    .impl_spans
-                    .get(&source.declaration)
-                    .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
-                let node = syntax
-                    .tree()
-                    .root_node()
-                    .descendant_for_byte_range(start, end)
-                    .filter(|node| {
-                        node.kind() == "impl_item"
-                            && node.start_byte() == start
-                            && node.end_byte() == end
-                    })
-                    .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
-                source_item_admission(node, syntax.source())?;
-                complete_item_table(&index, source.body, &source.body_children)?;
-                contract_admission?;
-                let contract = contract
-                    .as_ref()
-                    .ok_or(RustOwnerSelectionReason::ContractUnavailable)?;
-                let candidates: Vec<_> = source
-                    .body_children
-                    .iter()
-                    // Types and methods have separate Rust namespaces. The
-                    // complete table above still admits every child, but only
-                    // callable items can override this method's contract.
-                    .filter(|child| {
-                        matches!(
-                            child.syntax_kind.as_str(),
-                            "function_item" | "function_signature_item"
-                        )
-                    })
-                    .filter_map(|child| {
-                        let declaration = child.declaration?;
-                        let [unit] = index.declarations.get(&declaration)?.as_slice() else {
-                            return None;
+                        || target.is_some_and(|target| match &target.shape {
+                            RustTypeSourceShape::Path { segments, .. } => {
+                                segments.iter().any(|s| s.generic_arguments.is_some())
+                            }
+                            _ => false,
+                        });
+                    let mut resolved_self = if generic {
+                        None
+                    } else if let Some(target) = target {
+                        if target.wrappers.is_empty() {
+                            match resolve_rust_hierarchy_source_ref(
+                                rust,
+                                token,
+                                &file,
+                                &index.contexts,
+                                &facts,
+                                source.context,
+                                &binder,
+                                target,
+                                |candidate| {
+                                    Ok(is_rust_struct_declaration(rust, candidate)?
+                                        || is_rust_enum_declaration(rust, candidate)?
+                                        || crate::graph_support::is_rust_union_declaration(
+                                            rust, candidate,
+                                        )?
+                                        || is_rust_type_alias_declaration(rust, candidate)?)
+                                },
+                            )? {
+                                // Hierarchy's nominal alias projection erases reference
+                                // wrappers. It is not an exact Self identity (#13148).
+                                Some(unit) if is_rust_type_alias_declaration(rust, &unit)? => None,
+                                Some(unit) => Some(unit),
+                                None => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    // A bare nominal path may still name a generic declaration whose
+                    // required substitution is absent from this source header.
+                    let mut generic_self = false;
+                    if let Some(unit) = &resolved_self {
+                        let self_facts = match rust
+                            .canonical_rust_hierarchy_source_facts(unit.source(), keep_going)
+                        {
+                            Ok(facts) => Some(facts),
+                            Err(RustCargoRouteError::Unavailable) => {
+                                complete = false;
+                                None
+                            }
+                            Err(error) => return Err(error),
                         };
-                        (unit.identifier() == contract.name).then_some((child, unit, declaration))
-                    })
-                    .collect();
-                match candidates.as_slice() {
-                    [] => {
-                        default?;
-                        Ok((member.clone(), RustOwnerSelectionReason::Default))
+                        if let Some(self_facts) = self_facts {
+                            generic_self =
+                                self_facts.declaration_units.iter().any(|(id, candidate)| {
+                                    candidate == unit.physical_unit()
+                                        && self_facts
+                                            .items
+                                            .generics
+                                            .iter()
+                                            .any(|row| row.declaration == *id)
+                                });
+                        } else {
+                            resolved_self = None;
+                        }
+                        if generic_self {
+                            resolved_self = None;
+                        }
                     }
-                    [(child, unit, declaration)] if child.syntax_kind == "function_item" => {
-                        let callable = index
-                            .callables
-                            .get(declaration)
-                            .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
-                        let arity = callable
-                            .parameter_children
-                            .iter()
-                            .filter(|parameter| parameter.syntax_kind != "attribute_item")
-                            .count();
-                        if callable.parameters.is_none() || Some(arity) != contract.arity {
+                    let selection = (|| {
+                        if generic || generic_self {
+                            return Err(RustOwnerSelectionReason::GenericOwner);
+                        }
+                        if resolved_self.is_none() {
+                            return Err(RustOwnerSelectionReason::UnresolvedSelf);
+                        }
+                        if source.negation.is_some() {
                             return Err(RustOwnerSelectionReason::ContractUnavailable);
                         }
-                        Ok(((*unit).clone(), RustOwnerSelectionReason::OwnItem))
-                    }
-                    _ => Err(RustOwnerSelectionReason::DeclarationLinks),
+                        if !index
+                            .contexts
+                            .is_primary(&facts, source.context)
+                            .map_err(|_| RustOwnerSelectionReason::GeneratedSurface)?
+                        {
+                            return Err(RustOwnerSelectionReason::GeneratedSurface);
+                        }
+                        let syntax = syntax
+                            .as_ref()
+                            .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
+                        let &(start, end) = facts
+                            .impl_spans
+                            .get(&source.declaration)
+                            .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
+                        let node = syntax
+                            .tree()
+                            .root_node()
+                            .descendant_for_byte_range(start, end)
+                            .filter(|node| {
+                                node.kind() == "impl_item"
+                                    && node.start_byte() == start
+                                    && node.end_byte() == end
+                            })
+                            .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
+                        source_item_admission(node, syntax.source(), keep_going)?;
+                        complete_item_table(
+                            &index,
+                            source.body,
+                            &source.body_children,
+                            keep_going,
+                        )?;
+                        contract_admission?;
+                        let contract = contract
+                            .as_ref()
+                            .ok_or(RustOwnerSelectionReason::ContractUnavailable)?;
+                        let candidates: Vec<_> = source
+                            .body_children
+                            .iter()
+                            // Types and methods have separate Rust namespaces. The
+                            // complete table above still admits every child, but only
+                            // callable items can override this method's contract.
+                            .filter(|child| {
+                                matches!(
+                                    child.syntax_kind.as_str(),
+                                    "function_item" | "function_signature_item"
+                                )
+                            })
+                            .filter_map(|child| {
+                                let declaration = child.declaration?;
+                                let [unit] = index.declarations.get(&declaration)?.as_slice()
+                                else {
+                                    return None;
+                                };
+                                (unit.identifier() == contract.name).then_some((
+                                    child,
+                                    unit,
+                                    declaration,
+                                ))
+                            })
+                            .collect();
+                        match candidates.as_slice() {
+                            [] => {
+                                default?;
+                                Ok((member.clone(), RustOwnerSelectionReason::Default))
+                            }
+                            [(child, unit, declaration)]
+                                if child.syntax_kind == "function_item" =>
+                            {
+                                let callable = index
+                                    .callables
+                                    .get(declaration)
+                                    .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
+                                let arity = callable
+                                    .parameter_children
+                                    .iter()
+                                    .filter(|parameter| parameter.syntax_kind != "attribute_item")
+                                    .count();
+                                if callable.parameters.is_none() || Some(arity) != contract.arity {
+                                    return Err(RustOwnerSelectionReason::ContractUnavailable);
+                                }
+                                Ok(((*unit).clone(), RustOwnerSelectionReason::OwnItem))
+                            }
+                            _ => Err(RustOwnerSelectionReason::DeclarationLinks),
+                        }
+                    })();
+                    let (selected_method, reason) = match selection {
+                        Ok((method, reason)) => (Some(method), reason),
+                        Err(reason) => (None, reason),
+                    };
+                    let owner = RustOwnerSelection {
+                        file: file.clone(),
+                        declaration: source.declaration,
+                        resolved_self,
+                        selected_method,
+                        reason,
+                    };
+                    owner_heap_bytes = owner_heap_bytes
+                        .saturating_add(owner.file.retained_bytes())
+                        .saturating_add(
+                            owner
+                                .resolved_self
+                                .as_ref()
+                                .map_or(0, |unit| census.allocated_heap_bytes(unit)),
+                        )
+                        .saturating_add(
+                            owner
+                                .selected_method
+                                .as_ref()
+                                .map_or(0, |unit| census.allocated_heap_bytes(unit)),
+                        );
+                    owners.push(owner);
+                    Ok(())
+                })();
+                match read_owner {
+                    Ok(()) => {}
+                    Err(RustCargoRouteError::Unavailable) => complete = false,
+                    Err(error) => return Err(error),
                 }
-            })();
-            let (selected_method, reason) = match selection {
-                Ok((method, reason)) => (Some(method), reason),
-                Err(reason) => (None, reason),
-            };
-            owners.push(RustOwnerSelection {
-                file: file.clone(),
-                declaration: source.declaration,
-                resolved_self,
-                selected_method,
-                reason,
-            });
+            }
+            Ok(())
+        })();
+        match read_file {
+            Ok(()) => {}
+            Err(RustCargoRouteError::Unavailable) => complete = false,
+            Err(error) => return Err(error),
         }
     }
+    check_census(keep_going)?;
+    let bytes = owners
+        .capacity()
+        .saturating_mul(std::mem::size_of::<RustOwnerSelection>())
+        .saturating_add(owner_heap_bytes);
+    let owner_charge =
+        brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(budget, bytes);
     owners.sort_by(|a, b| (&a.file, a.declaration).cmp(&(&b.file, b.declaration)));
-    Ok(Some((trait_unit, owners)))
+    Ok(Some(RustMemberOwnerSelection {
+        trait_declaration: trait_unit,
+        owners,
+        complete,
+        owners_charge: owner_charge,
+    }))
 }
 
 /// Read the same source-owned method discriminator the family census records
@@ -341,8 +431,9 @@ pub fn rust_member_owner_selections(
 fn authored_impl_method_arity(
     rust: &dyn RustFactSource,
     member: &CodeUnit,
+    keep_going: &dyn Fn() -> bool,
 ) -> Result<Option<usize>, RustCargoRouteError> {
-    let facts = rust.canonical_rust_hierarchy_source_facts(member.source(), &|| true)?;
+    let facts = rust.canonical_rust_hierarchy_source_facts(member.source(), keep_going)?;
     let declarations = member_declarations(&facts, member);
     let mut declaration_ids = declarations.iter();
     let (Some(declaration), None) = (declaration_ids.next(), declaration_ids.next()) else {
@@ -356,7 +447,7 @@ fn authored_impl_method_arity(
     let (Some(owner), None) = (owners.next(), owners.next()) else {
         return Ok(None);
     };
-    let index = RustHierarchyFileIndex::new(rust, member.source(), &facts, &|| true)?;
+    let index = RustHierarchyFileIndex::new(rust, member.source(), &facts, keep_going)?;
     let Some([unit]) = index.declarations.get(declaration).map(Vec::as_slice) else {
         return Ok(None);
     };
@@ -395,6 +486,7 @@ fn authored_impl_method_arity(
 fn source_item_admission(
     node: tree_sitter::Node<'_>,
     source: &str,
+    keep_going: &dyn Fn() -> bool,
 ) -> Result<(), RustOwnerSelectionReason> {
     if node.has_error() {
         return Err(RustOwnerSelectionReason::BodyUnavailable);
@@ -405,6 +497,9 @@ fn source_item_admission(
     }
     let mut current = Some(crate::syntax::unwrap_attributes(node));
     while let Some(item) = current {
+        if !keep_going() {
+            return Err(RustOwnerSelectionReason::BodyUnavailable);
+        }
         if crate::resolution::rust_item_has_generated_surface_boundary(item, source) {
             return Err(RustOwnerSelectionReason::GeneratedSurface);
         }
@@ -419,12 +514,16 @@ fn complete_item_table(
     index: &RustHierarchyFileIndex<'_>,
     body: Option<SourceOccurrenceId>,
     children: &[RustItemBodyChildSourceFact],
+    keep_going: &dyn Fn() -> bool,
 ) -> Result<(), RustOwnerSelectionReason> {
     let body = body.ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
     if index.syntax.get(&body) != Some(&false) {
         return Err(RustOwnerSelectionReason::BodyUnavailable);
     }
     for child in children {
+        if !keep_going() {
+            return Err(RustOwnerSelectionReason::BodyUnavailable);
+        }
         if index.syntax.get(&child.occurrence) != Some(&false) {
             return Err(RustOwnerSelectionReason::BodyUnavailable);
         }

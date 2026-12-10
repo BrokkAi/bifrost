@@ -15,3 +15,21 @@
 10561-go-interface-arg-boxing
 10143-go-method-value-typestate
 8590-go-nil-zero-declarations
+10626-go-predeclared-type-shadowing
+17508-go-composite-literal-collapse
+17464-pr-b-go-named-multi-return
+17465-go-untyped-literal-interface-boxing
+17467-go-struct-literal-value-copy
+17463-go-constant-branch-folding
+
+7380-rust-go-compound-assignment
+17532-data-free-boolean-operator-results
+18631-lexical-cell-root-content
+18599-go-cell-copy
+18318-go-struct-literal-keys
+17795-nonrust-value-repairs
+18424-go-method-expression-local-type-r5
+
+# #18327: Go append formal-port backing alternative validation
+18327-go-formal-port-backing-alternative-validation
+18955-go-undefined-temporaries

@@ -31,6 +31,7 @@ use crate::analyzer::semantic::read_ledger::{
     WorkspaceFactFamily,
 };
 use crate::analyzer::semantic::{StoredSemanticIrRead, classify};
+use brokk_bifrost_resolution_api::store_residual_api::UpdateProjectionReadApi;
 use git2::Oid;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -50,13 +51,12 @@ use crate::analyzer::semantic::{
     WorkspaceSemanticOracle,
 };
 use crate::analyzer::structural::index::StructuralIndexAcquisition;
+use crate::analyzer::structural::provider::StructuralRecoveredInventoryOutcome;
+use crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership;
 use crate::analyzer::usages::call_relations::{CallRelationLimits, CallRelationService};
 use crate::analyzer::usages::{DEFAULT_MAX_FILES, DEFAULT_MAX_USAGES, UsageFinder};
 use crate::analyzer::workspace::WorkspaceAnalyzer;
-use crate::analyzer::{
-    AnalyzerQueryScope, CodeUnit, DescendantIndexScope, IAnalyzer, Language, ProjectFile,
-    QueryScope,
-};
+use crate::analyzer::{AnalyzerQueryScope, CodeUnit, IAnalyzer, Language, ProjectFile, QueryScope};
 use crate::cancellation::CancellationToken;
 use crate::hash::{HashMap, HashSet};
 
@@ -262,7 +262,31 @@ pub(crate) enum UpdateDecision<'a> {
     AllMayHaveChanged(&'static str),
 }
 
+/// Whether two generations' immutable memberships prove that no ignore input
+/// changed between them: both observed `Ok`, and their listings carry the same
+/// present witness. A missing witness, a different one, or any observation
+/// that is not `Ok` is not proof, so the caller takes the full comparison.
+pub(crate) fn ignore_inputs_unchanged(
+    old: &GenerationWorkspaceMembership,
+    new: &GenerationWorkspaceMembership,
+) -> bool {
+    use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
+    matches!(old.ignore_observation(), RetainedIgnoreObservation::Ok)
+        && matches!(new.ignore_observation(), RetainedIgnoreObservation::Ok)
+        && matches!(
+            (old.listing(), new.listing()),
+            (Ok(old), Ok(new)) if old.same_ignore_witness(new)
+        )
+}
+
 impl<'a> UpdateDecision<'a> {
+    /// Whether this decision certified a bounded projection instead of taking
+    /// the unchanged full comparison.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn is_certified(&self) -> bool {
+        matches!(self, Self::CertifiedDelta { .. })
+    }
+
     /// Decide whether the update's certified delta may stand in for the full
     /// comparison. Every read here is an optimization: a failure only selects
     /// `AllMayHaveChanged`, after which master's full path reads and records
@@ -273,23 +297,20 @@ impl<'a> UpdateDecision<'a> {
         base: &'a WorkspaceAnalyzer,
         head: &'a WorkspaceAnalyzer,
         effects: UpdateEffects,
-        old_ignore: brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation,
-        read: &crate::analyzer::store::UpdateProjectionRead<'_>,
+        read: &dyn UpdateProjectionReadApi,
         consulted: &HashMap<Language, Vec<ProjectFile>>,
     ) -> Self {
         let _bounded = AnalyzerQueryScope::for_advisory_read(base.analyzer());
-        Self::decide_bounded(base, head, effects, old_ignore, read, consulted)
+        Self::decide_bounded(base, head, effects, read, consulted)
     }
 
     fn decide_bounded(
         base: &'a WorkspaceAnalyzer,
         head: &'a WorkspaceAnalyzer,
         effects: UpdateEffects,
-        old_ignore: brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation,
-        read: &crate::analyzer::store::UpdateProjectionRead<'_>,
+        read: &dyn UpdateProjectionReadApi,
         consulted: &HashMap<Language, Vec<ProjectFile>>,
     ) -> Self {
-        use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
         #[cfg(any(test, feature = "test-support"))]
         if FORCE_FULL_UPDATE_DELTA.get() {
             return Self::AllMayHaveChanged("differential reference");
@@ -313,20 +334,19 @@ impl<'a> UpdateDecision<'a> {
             return Self::AllMayHaveChanged("producer omitted selected-key transitions");
         }
         paths.affected.extend(transition_paths);
-        if !matches!(old_ignore, RetainedIgnoreObservation::Ok)
-            || !matches!(
-                head.analyzer().project().retained_ignore_observation(),
-                RetainedIgnoreObservation::Ok
-            )
-        {
+        // Both endpoints come from the immutable membership their own
+        // generation observed, never from the live mutable project: a later
+        // refill of the project's cache cannot certify an old generation. Each
+        // listing's witness was fixed when it was captured, so equal present
+        // witnesses prove the ignore inputs unchanged between the generations.
+        if !ignore_inputs_unchanged(
+            base.analyzer().generation_membership(),
+            head.analyzer().generation_membership(),
+        ) {
             return Self::AllMayHaveChanged("retained ignore observation unavailable");
         }
-        if base.config() != head.config()
-            || base.analyzer().project().overlay_content().is_some()
-            || head.analyzer().project().overlay_content().is_some()
-            || !identity_inputs_moved(base, head).is_empty()
-        {
-            return Self::AllMayHaveChanged("unreported identity or overlay effect");
+        if base.config() != head.config() || !identity_inputs_moved(base, head).is_empty() {
+            return Self::AllMayHaveChanged("unreported identity effect");
         }
         let old_indexes = fact_indexes_by_language(base);
         let new_indexes = fact_indexes_by_language(head);
@@ -489,9 +509,93 @@ pub struct RecordedRevisionInputs {
     pub external_unchanged: bool,
 }
 
+/// One language's analyzed-file listing, with the basis that lets a later
+/// request reuse it (#14587).
+#[doc(hidden)]
+pub struct AnalyzedListing {
+    pub files: Vec<ProjectFile>,
+    /// Present only when the derivation was complete and rests on nothing a
+    /// later request cannot re-check cheaply.
+    pub retention: Option<std::sync::Arc<ListingRetention>>,
+}
+
+/// What one complete listing derivation rested on. A retained listing is
+/// reused only while every part still holds: the live-path snapshot and the
+/// in-place input epoch (checked in memory by
+/// [`WorkspaceFactIndex::listing_basis_current`]) and the store (checked by
+/// one batched [`crate::analyzer::store::AnalyzerStore::listing_fence`] for all
+/// languages of a request).
+#[doc(hidden)]
+pub struct ListingRetention {
+    /// Weak: a retained listing must not keep a closed analyzer's store (and
+    /// its connections and write-ahead log) open for the life of the budget
+    /// that holds the entry. A store that is gone is a miss.
+    pub(crate) store: std::sync::Weak<crate::analyzer::store::AnalyzerStore>,
+    /// Weak, so a retained listing never pins the path and OID maps of a
+    /// snapshot a refresh has replaced: a released snapshot is a miss.
+    pub(crate) snapshot: std::sync::Weak<crate::analyzer::store::liveness::LiveSnapshot>,
+    pub(crate) input_epoch: u64,
+    /// The project's analysis generation the derivation read under: a
+    /// project-visible edit moves it without moving the live snapshot, and the
+    /// derivation's reads are only those of the generation it saw.
+    pub(crate) project_generation: u64,
+    /// Every `(storage language, generation)` the derivation read at, including
+    /// a language that contributed no key.
+    pub(crate) generations: Vec<(String, crate::analyzer::store::GenerationId)>,
+    /// The candidate keys the store was asked about: the first `listed` were
+    /// present, the rest were omitted.
+    pub(crate) keys: Vec<brokk_bifrost_core::gitblob::BlobKey>,
+    pub(crate) listed: usize,
+}
+
+impl ListingRetention {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        std::mem::size_of::<Self>()
+            + self.keys.retained_bytes()
+            + self.generations.capacity() * std::mem::size_of::<(String, i64)>()
+            + self
+                .generations
+                .iter()
+                .map(|(lang, _)| lang.capacity())
+                .sum::<usize>()
+    }
+}
+
 pub trait WorkspaceFactIndex: Send + Sync {
     /// The language whose analyzed content this index describes.
     fn fact_index_language(&self) -> Language;
+
+    /// This language's analyzed listing, derived once per request and carrying
+    /// the basis a later request can reuse it on. `None` when the index keeps no
+    /// such basis, which the caller treats as "never retained".
+    fn analyzed_listing(&self) -> Option<AnalyzedListing> {
+        None
+    }
+
+    /// The listing this request already holds, derived or seeded, without
+    /// deriving one. Asking for it costs no store read.
+    fn request_listing(&self) -> Option<AnalyzedListing> {
+        None
+    }
+
+    /// The in-memory half of validating `retention`: the same live-path
+    /// snapshot, input epoch, store handle and generations, and no unpersisted
+    /// file state. The store half is the caller's batched fence.
+    fn listing_basis_current(&self, _retention: &ListingRetention) -> bool {
+        false
+    }
+
+    /// Give this request the listing a fence just validated, with the receipt
+    /// of its derivation, so every later listing read in the request is a memo
+    /// hit that replays that receipt.
+    fn seed_analyzed_listing(
+        &self,
+        _files: &[ProjectFile],
+        _retention: &std::sync::Arc<ListingRetention>,
+        _receipt: &std::sync::Arc<crate::analyzer::common::QueryCacheBuildReceipt>,
+    ) {
+    }
 
     /// Whether this analyzer still holds a workspace listing proof, which a
     /// listing omission that may hide source would withdraw. An update with no
@@ -558,8 +662,7 @@ pub trait WorkspaceFactIndex: Send + Sync {
 
     /// A digest of everything this language's content identity folds except
     /// the analyzed file set: the language epoch, the analyzer configuration,
-    /// the selected configuration, the package-identity inputs and the
-    /// overlays.
+    /// the selected configuration and the package-identity inputs.
     ///
     /// Two snapshots whose file sets agree on every path and blob can still
     /// mean different things when this digest differs, because those inputs
@@ -573,6 +676,17 @@ pub trait WorkspaceFactIndex: Send + Sync {
     /// None when the listing could not be read completely (a store failure):
     /// a partial list would read the missing files as absent.
     fn analyzed_blobs(&self) -> Option<Vec<(ProjectFile, Oid)>>;
+
+    /// [`Self::analyzed_blobs`] over the listing `listing` supplies, which runs
+    /// under this index's own completeness scope. None when the listing is
+    /// partial, or when a listed file's blob cannot be resolved: that language
+    /// fails closed instead of reading the file as absent.
+    fn blobs_of_listing(
+        &self,
+        _listing: &dyn Fn() -> Vec<ProjectFile>,
+    ) -> Option<Vec<(ProjectFile, Oid)>> {
+        self.analyzed_blobs()
+    }
 
     fn projection_generations(
         &self,
@@ -589,7 +703,7 @@ pub trait WorkspaceFactIndex: Send + Sync {
     fn analyzed_blob_candidates_in(
         &self,
         _paths: &[ProjectFile],
-        _read: &crate::analyzer::store::UpdateProjectionRead<'_>,
+        _read: &dyn UpdateProjectionReadApi,
     ) -> Option<Vec<AnalyzedBlobCandidate>> {
         None
     }
@@ -598,7 +712,7 @@ pub trait WorkspaceFactIndex: Send + Sync {
         &self,
         _file: &ProjectFile,
         _oid: Oid,
-        _read: &crate::analyzer::store::UpdateProjectionRead<'_>,
+        _read: &dyn UpdateProjectionReadApi,
     ) -> Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>> {
         None
     }
@@ -828,7 +942,7 @@ pub trait WorkspaceFactIndex: Send + Sync {
     ///
     /// This is deliberately a fact-index seam rather than the authority-gated
     /// structural-search provider seam: metrics are source-local, but a stale
-    /// overlay must never be presented as exact. Implementations return
+    /// selection must never be presented as exact. Implementations return
     /// `None` when the current snapshot cannot prove that its prepared facts
     /// are authoritative; callers then publish an explicit `unrecorded` row.
     fn callable_metrics_for_file(
@@ -1005,13 +1119,6 @@ pub struct ChangedDelta {
     /// committed paths with the head's rules, which are the committed tree's
     /// only when the two rule sets are the same (#14737).
     ignore_rules_moved: bool,
-    /// An end of a warm comparison is a project that layers request overlays,
-    /// whether or not a buffer is open now. Two analyzers of one session can
-    /// share a mutable overlay project, so both observe the buffers as they
-    /// are now, including after the last one closed, rather than as the
-    /// earlier snapshot saw them; the overlay state is not frozen per
-    /// analyzer yet (#10493 slice 3).
-    unfrozen_overlays: bool,
     /// No base was compared, so no index difference is known at all.
     without_base: bool,
 }
@@ -1026,7 +1133,6 @@ impl ChangedDelta {
             refused_sources_incomplete: false,
             identity_inputs_moved: Vec::new(),
             ignore_rules_moved: false,
-            unfrozen_overlays: false,
             without_base: false,
         }
     }
@@ -1043,12 +1149,6 @@ impl ChangedDelta {
     pub fn between(old: &WorkspaceAnalyzer, new: &WorkspaceAnalyzer) -> Self {
         let mut delta = compare_workspaces(old, new).0;
         delta.identity_inputs_moved = identity_inputs_moved(old, new);
-        // A project with no overlay concept answers None; an overlay project
-        // answers Some even with no buffer open.
-        let layers_overlays = |analyzer: &WorkspaceAnalyzer| {
-            analyzer.analyzer().project().overlay_content().is_some()
-        };
-        delta.unfrozen_overlays = layers_overlays(old) || layers_overlays(new);
         delta
     }
 
@@ -1068,7 +1168,6 @@ impl ChangedDelta {
             .extend(later.identity_inputs_moved.iter().copied());
         self.refused_sources_incomplete |= later.refused_sources_incomplete;
         self.ignore_rules_moved |= later.ignore_rules_moved;
-        self.unfrozen_overlays |= later.unfrozen_overlays;
         self.without_base |= later.without_base;
         self.unenumerated.sort();
         self.unenumerated.dedup();
@@ -1080,15 +1179,13 @@ impl ChangedDelta {
     }
 
     /// Whether every changed blob's facts were enumerated, every language the
-    /// two analyzers serve published a fact index, no identity input or
-    /// ignore rule moved, and neither end is a project that layers request
-    /// overlays.
+    /// two analyzers serve published a fact index, and no identity input or
+    /// ignore rule moved.
     pub fn is_complete(&self) -> bool {
         self.unenumerated.is_empty()
             && self.languages_without_index.is_empty()
             && self.identity_inputs_moved.is_empty()
             && !self.ignore_rules_moved
-            && !self.unfrozen_overlays
             && !self.refused_sources_incomplete
             && !self.without_base
     }
@@ -1301,6 +1398,8 @@ fn compare_workspaces(
     head: &WorkspaceAnalyzer,
 ) -> (ChangedDelta, HashMap<(Language, Box<str>), Oid>) {
     let mut delta = ChangedDelta::empty();
+    delta.refused_sources_incomplete = base.analyzer().has_selected_path_evidence_denials()
+        || head.analyzer().has_selected_path_evidence_denials();
     let mut head_path_blobs = HashMap::default();
     let base_indexes = fact_indexes_by_language(base);
     let head_indexes = fact_indexes_by_language(head);
@@ -1321,12 +1420,15 @@ fn compare_workspaces(
     for language in languages {
         // A side with no index for the language lists nothing; a side whose
         // listing failed cannot show which of its files are absent.
-        let listed =
-            |indexes: &HashMap<Language, &dyn WorkspaceFactIndex>| match indexes.get(&language) {
-                Some(index) => blob_map(*index),
+        let listed = |analyzer: &WorkspaceAnalyzer,
+                      indexes: &HashMap<Language, &dyn WorkspaceFactIndex>| {
+            match indexes.get(&language) {
+                Some(index) => blob_map(analyzer, *index),
                 None => Some(HashMap::default()),
-            };
-        let (Some(base_blobs), Some(head_blobs)) = (listed(&base_indexes), listed(&head_indexes))
+            }
+        };
+        let (Some(base_blobs), Some(head_blobs)) =
+            (listed(base, &base_indexes), listed(head, &head_indexes))
         else {
             delta.languages_without_index.push(language);
             continue;
@@ -1399,14 +1501,14 @@ impl ChangedFacts {
         let Some(store) = base.store() else {
             return Self::between(base, head);
         };
-        let read = match store.begin_update_projection_read() {
+        let read = match store.begin_update_projection_read_handle() {
             Ok(read) => read,
             Err(error) => {
                 base.analyzer().record_query_failure(error);
                 return Self::between(base, head);
             }
         };
-        Self::between_projection_in(base, head, paths, consulted, &read)
+        Self::between_projection_in(base, head, paths, consulted, read.as_ref())
     }
 
     fn between_projection_in(
@@ -1414,7 +1516,7 @@ impl ChangedFacts {
         head: &WorkspaceAnalyzer,
         paths: &HashMap<Language, Vec<ProjectFile>>,
         consulted: &HashMap<Language, Vec<ProjectFile>>,
-        read: &crate::analyzer::store::UpdateProjectionRead<'_>,
+        read: &dyn UpdateProjectionReadApi,
     ) -> Self {
         // Keep each endpoint's legacy query cache alive across admission and
         // index reads. In particular, selected variants seeded by the frozen
@@ -1426,6 +1528,8 @@ impl ChangedFacts {
         let mut base_blobs = admitted_blob_projection(base, paths, read);
         let mut head_blobs = admitted_blob_projection(head, paths, read);
         let mut delta = ChangedDelta::empty();
+        delta.refused_sources_incomplete = base.analyzer().has_selected_path_evidence_denials()
+            || head.analyzer().has_selected_path_evidence_denials();
         let mut unavailable_listings = HashSet::default();
         for (workspace, indexes) in [(base, &base_indexes), (head, &head_indexes)] {
             for language in workspace.analyzer().languages() {
@@ -1553,9 +1657,11 @@ impl ChangedFacts {
     /// snapshot it is compared against to `head`; this only reads the head's
     /// own path map, which a `ReadKey::File` is checked against.
     pub fn at_head(mut delta: ChangedDelta, head: &WorkspaceAnalyzer) -> Self {
+        delta.refused_sources_incomplete |= head.analyzer().has_selected_path_evidence_denials();
         let mut head_blobs = HashMap::default();
-        for (language, index) in fact_indexes_by_language(head) {
-            let Some(blobs) = blob_map(index) else {
+        let head_indexes = fact_indexes_by_language(head);
+        for (language, index) in head_indexes {
+            let Some(blobs) = blob_map(head, index) else {
                 delta.languages_without_index.push(language);
                 continue;
             };
@@ -1607,6 +1713,8 @@ impl ChangedFacts {
             delta: ChangedDelta::empty(),
             head_blobs: HashMap::default(),
         };
+        facts.delta.refused_sources_incomplete |=
+            head.analyzer().has_selected_path_evidence_denials();
         let head_indexes = fact_indexes_by_language(head);
         for language in head.analyzer().languages() {
             if !head_indexes.contains_key(&language) {
@@ -1617,7 +1725,7 @@ impl ChangedFacts {
             HashMap::default();
         let mut refused_by_language: HashMap<Language, HashMap<Box<str>, Oid>> = HashMap::default();
         for (language, index) in &head_indexes {
-            let Some(blobs) = blob_map(*index) else {
+            let Some(blobs) = blob_map(head, *index) else {
                 facts.delta.languages_without_index.push(*language);
                 continue;
             };
@@ -1882,14 +1990,6 @@ impl ChangedFacts {
             let Some(index) = head_indexes.get(language) else {
                 continue;
             };
-            // A request overlay can report a source's blob while the claims
-            // the analyzer retains came from other bytes, in either direction:
-            // its blobs are no evidence of what was adopted. Like a warm
-            // comparison over an overlay project, this one is incomplete.
-            if head.analyzer().project().overlay_content().is_some() {
-                self.delta.unfrozen_overlays = true;
-                continue;
-            }
             let analyzed = head_by_language.get(language);
             let head_blob = |rel_path: &str| {
                 analyzed
@@ -2255,12 +2355,23 @@ fn fact_indexes_by_language(
 /// spelling -- the one name a base export and a head checkout agree on.
 /// None when the language's listing could not be read; see
 /// [`WorkspaceFactIndex::analyzed_blobs`].
-fn blob_map(index: &dyn WorkspaceFactIndex) -> Option<HashMap<Box<str>, (ProjectFile, Oid)>> {
+///
+/// The paths come from the workspace's one retained listing for the language
+/// ([`IAnalyzer::analyzed_files_for_language`]), not from a listing of the
+/// index's own, so a warm request derives none (#14587).
+fn blob_map(
+    workspace: &WorkspaceAnalyzer,
+    index: &dyn WorkspaceFactIndex,
+) -> Option<HashMap<Box<str>, (ProjectFile, Oid)>> {
     #[cfg(any(test, feature = "test-support"))]
     update_delta_event(UpdateDeltaEvent::FullListing(index.fact_index_language()));
     Some(
         index
-            .analyzed_blobs()?
+            .blobs_of_listing(&|| {
+                workspace
+                    .analyzer()
+                    .analyzed_files_for_language(index.fact_index_language())
+            })?
             .into_iter()
             .map(|(file, blob)| {
                 (
@@ -2282,8 +2393,11 @@ type BlobProjection = HashMap<Language, Option<AdmittedBlobMap>>;
 fn admitted_blob_projection(
     workspace: &WorkspaceAnalyzer,
     paths: &HashMap<Language, Vec<ProjectFile>>,
-    read: &crate::analyzer::store::UpdateProjectionRead<'_>,
+    read: &dyn UpdateProjectionReadApi,
 ) -> BlobProjection {
+    if workspace.analyzer().has_selected_path_evidence_denials() {
+        return paths.keys().map(|language| (*language, None)).collect();
+    }
     let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
     let indexes = fact_indexes_by_language(workspace);
     let mut prepared = HashMap::default();
@@ -2397,6 +2511,8 @@ fn admitted_blob_projection(
 pub struct LookupReplayLimits {
     /// The call-relation funnel's own limits, for `callers` and `callees`.
     pub call_relations: CallRelationLimits,
+    /// Full structural fact/source allowance that produced the receipt.
+    pub structural: crate::analyzer::structural::provider::StructuralRecoveredInventoryLimits,
     /// How many files one usage query may reach.
     pub max_usage_files: usize,
     /// How many usages one usage query may retain.
@@ -2413,10 +2529,12 @@ impl Default for LookupReplayLimits {
     fn default() -> Self {
         Self {
             call_relations: CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: usize::MAX,
                 max_source_bytes: usize::MAX,
                 max_candidates: usize::MAX,
             },
+            structural: Default::default(),
             max_usage_files: DEFAULT_MAX_FILES,
             max_usages: DEFAULT_MAX_USAGES,
             stored_semantic_ir_source_bytes: usize::MAX,
@@ -2531,6 +2649,161 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for OutgoingCoverageEnt
     }
 }
 
+/// What one full-authority exact absence probe concluded for a path. Only
+/// [`FullAbsenceVerdict::ProvenAbsent`] licenses replaying a `PathAbsent`
+/// receipt; a refusal is retained so a repeated path in the same pass does not
+/// pay for the same unprovable probe again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FullAbsenceVerdict {
+    ProvenAbsent,
+    Refused,
+}
+
+/// Full-authority exact absence probes already paid for in one verification
+/// pass, keyed by the full authority's own view identity and the path.
+///
+/// The key is the full authority's identity alone, because the cached verdict
+/// is a function of that authority and the path and of nothing else: the
+/// selected view's own checks run uncached on every call, before the wider
+/// probe is reached. So a scoped view that cannot stamp itself, such as a
+/// language configuration selection over a subset, still shares one probe
+/// across the units of a pass.
+///
+/// The key holds a view identity, never an address: a stamp is the owner's own
+/// revision of the view it names, so an entry can never be read back for a
+/// different view that happens to reuse a freed allocation. An unstamped full
+/// authority is never cached, because no identity of it can be compared, and
+/// its probe is paid on every call.
+#[derive(Debug, Default)]
+pub(crate) struct FullAbsenceMemo {
+    verdicts: HashMap<
+        (
+            brokk_bifrost_core::analyzer::project::ProjectViewStamp,
+            Box<str>,
+        ),
+        FullAbsenceVerdict,
+    >,
+}
+
+impl FullAbsenceMemo {
+    fn verdict(
+        &mut self,
+        full: &brokk_bifrost_core::analyzer::project::ProjectViewStamp,
+        rel_path: &str,
+    ) -> Option<FullAbsenceVerdict> {
+        self.verdicts.get(&(full.clone(), rel_path.into())).copied()
+    }
+
+    fn record(
+        &mut self,
+        full: brokk_bifrost_core::analyzer::project::ProjectViewStamp,
+        rel_path: &str,
+        verdict: FullAbsenceVerdict,
+    ) {
+        self.verdicts.insert((full, rel_path.into()), verdict);
+    }
+}
+
+/// Why a recorded [`ReadKey::PathAbsent`] receipt cannot be replayed against
+/// this head. Every variant is a refusal: absence is never assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathAbsentRefusal {
+    /// An untagged native-manifest receipt cannot say which authority answered.
+    AmbiguousMetadataReceipt,
+    /// The selected path has no reusable content identity in this generation.
+    EvidenceDenied,
+    /// The head has a blob at the path the receipt recorded as absent.
+    PresentInHead(Oid),
+    /// The selected view, or the wider authority a scoped view must also
+    /// consult, cannot prove the path absent.
+    Unproven,
+}
+
+/// Decide whether a recorded absence of `rel_path` still holds.
+///
+/// Selected absence answers only for the selected view. When that view is a
+/// subset of a wider authority, a path it does not select can still exist in
+/// the authority, and the receipt that recorded absence was recorded about the
+/// workspace, not about the subset. So a subset view proves absence twice:
+/// once in its own view, then in the full authority it was scoped from. A
+/// pinned view has no authority for the moment it captured other than its own
+/// frozen membership, so it never reaches the wider probe.
+///
+/// Only the wider probe is shared across the calls of one pass, and only
+/// under the full authority's own view identity: the selected view is
+/// re-checked on every call, so a selected view that changes while a pass
+/// runs can never be answered from an entry recorded for another one.
+pub(crate) fn prove_path_absent(
+    analyzer: &dyn IAnalyzer,
+    language: Language,
+    rel_path: &str,
+    head_blob: impl FnOnce() -> Option<Oid>,
+    full_absence: Option<&mut FullAbsenceMemo>,
+) -> Result<(), PathAbsentRefusal> {
+    use brokk_bifrost_core::analyzer::project::{ProjectBuildAuthority, SelectedPathAbsence};
+    if super::derivation_host::untagged_metadata_receipt_is_ambiguous(analyzer, language, rel_path)
+    {
+        return Err(PathAbsentRefusal::AmbiguousMetadataReceipt);
+    }
+    if analyzer.selected_path_evidence_denied(language, Path::new(rel_path)) {
+        return Err(PathAbsentRefusal::EvidenceDenied);
+    }
+    if let Some(blob) = head_blob() {
+        return Err(PathAbsentRefusal::PresentInHead(blob));
+    }
+    brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+        let project = analyzer.project_for_language(language);
+        if project.file_by_rel_path(Path::new(rel_path)).is_some()
+            || project.probe_selected_path_absence(Path::new(rel_path))
+                != SelectedPathAbsence::Absent
+        {
+            return Err(PathAbsentRefusal::Unproven);
+        }
+        if !project.is_live_sources_subset() {
+            return Ok(());
+        }
+        if project.is_pinned_view() {
+            return Err(PathAbsentRefusal::Unproven);
+        }
+        let ProjectBuildAuthority::Full { project: full, .. } = project.build_authority() else {
+            return Err(PathAbsentRefusal::Unproven);
+        };
+        // The language-specific denial and the selected view above are decided
+        // per key; only the physical probe of the wider authority is shared,
+        // and it is shared under that authority's own identity alone.
+        let full_stamp = full.view_stamp();
+        let verdict = match (full_absence, full_stamp) {
+            (Some(memo), Some(full_stamp)) => match memo.verdict(&full_stamp, rel_path) {
+                Some(cached) => cached,
+                None => {
+                    let verdict = probe_full_absence(full, rel_path);
+                    memo.record(full_stamp, rel_path, verdict);
+                    verdict
+                }
+            },
+            _ => probe_full_absence(full, rel_path),
+        };
+        match verdict {
+            FullAbsenceVerdict::ProvenAbsent => Ok(()),
+            FullAbsenceVerdict::Refused => Err(PathAbsentRefusal::Unproven),
+        }
+    })
+}
+
+fn probe_full_absence(
+    full: &dyn brokk_bifrost_core::analyzer::project::Project,
+    rel_path: &str,
+) -> FullAbsenceVerdict {
+    match full.probe_exact_path_absence(Path::new(rel_path)) {
+        brokk_bifrost_core::analyzer::project::ProjectPathAbsence::ProvenAbsent => {
+            FullAbsenceVerdict::ProvenAbsent
+        }
+        brokk_bifrost_core::analyzer::project::ProjectPathAbsence::PresentOrUnproven => {
+            FullAbsenceVerdict::Refused
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LookupMemo {
     drop_inventory: Option<OwnedLookupMemo>,
@@ -2553,12 +2826,19 @@ pub struct LookupMemo {
         >,
     >,
     lookups_replayed: usize,
+    /// Replays charged against `max_replays`; see `replay_charges_scan_budget`.
+    charged_replays: usize,
     max_replays: Option<usize>,
     replay_budget_exceeded: bool,
     replay_elapsed: Duration,
     selection_request:
         Option<std::sync::Arc<brokk_bifrost_core::analyzer::outer_request::OuterRequest>>,
     raw_blobs: HashMap<(Language, Box<str>), Result<Option<Oid>, ()>>,
+    /// Full-authority exact absence probes already paid for in this pass.
+    full_absence: FullAbsenceMemo,
+    /// Build-authority metadata answers already resolved in this pass, keyed
+    /// like the recorded question. `None` is an unproved answer.
+    metadata_answers: HashMap<(Language, Box<str>), Option<StableDigest>>,
     /// Content-gap acquisitions already verified in this pass; callers that
     /// share a fill share one verdict instead of re-hashing per caller.
     verified_inputs: crate::analyzer::query_content::VerifiedInputs,
@@ -2577,11 +2857,14 @@ impl std::fmt::Debug for LookupMemo {
                     .map(|region| (region.name(), region.namespace(), region.stats())),
             )
             .field("lookups_replayed", &self.lookups_replayed)
+            .field("charged_replays", &self.charged_replays)
             .field("max_replays", &self.max_replays)
             .field("replay_budget_exceeded", &self.replay_budget_exceeded)
             .field("replay_elapsed", &self.replay_elapsed)
             .field("selection_request", &self.selection_request)
             .field("raw_blobs", &self.raw_blobs)
+            .field("full_absence", &self.full_absence)
+            .field("metadata_answers", &self.metadata_answers)
             .field("verified_inputs", &self.verified_inputs)
             .finish()
     }
@@ -2618,17 +2901,18 @@ impl LookupMemo {
     fn try_record_lookup_replay(&mut self, kind: LookupKind) -> bool {
         if self
             .max_replays
-            .is_some_and(|limit| self.lookups_replayed >= limit)
+            .is_some_and(|limit| self.charged_replays >= limit)
         {
             self.replay_budget_exceeded = true;
             return false;
         }
+        self.charged_replays += 1;
         self.lookups_replayed += 1;
         count_lookup_replay(kind);
         true
     }
 
-    fn external_selection_answer<'a>(
+    pub(crate) fn external_selection_answer<'a>(
         &mut self,
         analyzer: &dyn crate::analyzer::IAnalyzer,
         authorities: impl FnOnce() -> Vec<
@@ -2652,7 +2936,16 @@ impl LookupMemo {
             return LookupReplayAnswer::Unavailable;
         }
         let ((answer, cancelled), admissible) = with_quiet_read_verification(analyzer, || {
-            let request = self.selection_request.get_or_insert_with(OuterRequest::new);
+            let request = self.selection_request.get_or_insert_with(|| {
+                let request = OuterRequest::new();
+                // A replay is not bound to the request whose reads it
+                // verifies: membership may have moved since. It pins the
+                // head's own generation listing, so it reads the view the
+                // head's queries read instead of walking, and a successor
+                // generation answers from the listing that moved.
+                request.bind_manual_listing(|| analyzer.manual_listing_for_replay());
+                request
+            });
             let authorities = authorities();
             let answer = if let LookupQuestion::ExternalSelection { question_digest } = question {
                 authorities
@@ -2905,6 +3198,27 @@ impl LookupMemo {
 
     /// The head's blob at one recorded path, read at most once per head
     /// evaluation. Verification must not record its own project reads.
+    /// The head's build-authority answer digest for one recorded metadata
+    /// path, resolved at most once per verification pass. `None` means the
+    /// authority could not prove an answer.
+    fn metadata_answer(
+        &mut self,
+        head: &WorkspaceAnalyzer,
+        language: Language,
+        rel_path: &str,
+    ) -> Option<StableDigest> {
+        *self
+            .metadata_answers
+            .entry((language, rel_path.into()))
+            .or_insert_with(|| {
+                crate::analyzer::workspace_authority::metadata_path_digest(
+                    head.analyzer(),
+                    language,
+                    rel_path,
+                )
+            })
+    }
+
     fn head_blob(
         &mut self,
         head: &WorkspaceAnalyzer,
@@ -2912,6 +3226,12 @@ impl LookupMemo {
         language: Language,
         rel_path: &str,
     ) -> Result<Option<Oid>, ()> {
+        if head
+            .analyzer()
+            .selected_path_evidence_denied(language, Path::new(rel_path))
+        {
+            return Err(());
+        }
         if let Some(blob) = changed.head_blob(language, rel_path) {
             return Ok(Some(blob));
         }
@@ -2946,6 +3266,13 @@ impl LookupMemo {
         self.lookups_replayed
     }
 
+    /// The replays charged against `max_replays`: those that may open a
+    /// source file (`replay_charges_scan_budget`). At most
+    /// [`Self::lookups_replayed`].
+    pub fn charged_replays(&self) -> usize {
+        self.charged_replays
+    }
+
     /// Time spent executing distinct lookup replays against the workspace.
     pub fn replay_elapsed(&self) -> Duration {
         self.replay_elapsed
@@ -2973,50 +3300,6 @@ impl LookupMemo {
         self.answer_for_verification(head, kind, question, limits, summaries)
     }
 
-    // Rust declaration placement reads check already-materialized SQLite
-    // topology metadata rather than opening or parsing source files. Verify
-    // them directly and cache per question without charging the file-opening
-    // `max_replays` (`max_scanned_files`) budget, so verifying cached per-file
-    // or declaration-index units cannot widen spuriously.
-    fn rust_declaration_placement_answer(
-        &mut self,
-        head: &WorkspaceAnalyzer,
-        question: &LookupQuestion,
-        limits: LookupReplayLimits,
-        summaries: &dyn SummaryAnswers,
-    ) -> LookupReplayAnswer {
-        let key = (
-            LookupReplayRoute::Generic,
-            LookupKind::RustDeclarationPlacements,
-            question.clone(),
-            Some(limits),
-        );
-        if let Some(answer) = self.answers.get(&key) {
-            return *answer;
-        }
-        count_lookup_replay(LookupKind::RustDeclarationPlacements);
-        let started = Instant::now();
-        let (answer, admissible) = with_quiet_read_verification(head.analyzer(), || {
-            replay_lookup(
-                head,
-                LookupKind::RustDeclarationPlacements,
-                question,
-                limits,
-                summaries,
-            )
-        });
-        self.replay_elapsed += started.elapsed();
-        let answer = if admissible {
-            LookupReplayAnswer::Answer(answer)
-        } else {
-            LookupReplayAnswer::Unavailable
-        };
-        if !matches!(answer, LookupReplayAnswer::Unavailable) {
-            self.answers.insert(key, answer);
-        }
-        answer
-    }
-
     // The public entry checks product captures. Actual verification already
     // owns an isolated provisional ledger and uses the same computation here.
     fn answer_for_verification(
@@ -3035,7 +3318,11 @@ impl LookupMemo {
         )) {
             return *answer;
         }
-        if !self.try_record_lookup_replay(kind) {
+        let charged = replay_charges_scan_budget(kind, question);
+        if !charged {
+            self.lookups_replayed += 1;
+            count_lookup_replay(kind);
+        } else if !self.try_record_lookup_replay(kind) {
             return LookupReplayAnswer::Unavailable;
         }
         let started = Instant::now();
@@ -3125,7 +3412,11 @@ impl LookupMemo {
         self.replay_elapsed += started.elapsed();
         // Usages returns None for a refused coverage certificate as well as
         // a missing declaration. A refused query never becomes a memo fill.
-        if kind != LookupKind::Usages || matches!(answer, LookupReplayAnswer::Answer(Some(_))) {
+        // An uncharged replay that saw an operational failure stays
+        // retryable: a later unit asking again costs no scan budget.
+        if (kind != LookupKind::Usages || matches!(answer, LookupReplayAnswer::Answer(Some(_))))
+            && (charged || !matches!(answer, LookupReplayAnswer::Unavailable))
+        {
             self.answers.insert(
                 (
                     LookupReplayRoute::Generic,
@@ -3265,41 +3556,13 @@ pub fn replay_lookup(
                 );
                 return None;
             };
-            let file = analyzed_file(analyzer, &q.rel_path)?;
             let cancellation = analyzer.active_query_cancellation().unwrap_or_default();
-            let StoredSemanticIrRead::Observed(observation) = head
-                .stored_semantic_ir_publication_read(
-                    &file,
-                    q.subject,
-                    Some(limits.stored_semantic_ir_source_bytes),
-                    &cancellation,
-                )
-                .ok()?
-            else {
-                return None;
-            };
-            let selection = &observation.selection;
-            if StoredSemanticIrPublicationQuestion::new(
-                selection.rel_path.clone(),
-                selection.storage_language.clone(),
-                q.subject,
-                selection.variant,
-            ) != *q
-            {
-                return None;
-            }
-            let answer = classify(&observation, q.subject);
-            match &answer {
-                StoredSemanticIrPublicationAnswer::Present { .. } => {}
-                StoredSemanticIrPublicationAnswer::NoHead
-                | StoredSemanticIrPublicationAnswer::StaleEpoch => {
-                    if observation.source_content != Some(q.subject) {
-                        return None;
-                    }
-                }
-                StoredSemanticIrPublicationAnswer::ContentMismatch => return None,
-            }
-            Some(answer.canonical_digest())
+            stored_semantic_ir_publication_digest(
+                head,
+                q,
+                limits.stored_semantic_ir_source_bytes,
+                &cancellation,
+            )
         }
         // #9737 M3: derivation replay must verify through the selected engine.
         LookupKind::Derivation(_) => None,
@@ -3337,7 +3600,8 @@ pub fn replay_lookup(
         ),
         LookupKind::StructuralNameInventory
         | LookupKind::StructuralRoleNameInventory
-        | LookupKind::StructuralRecoveredInventory => {
+        | LookupKind::StructuralRecoveredInventory
+        | LookupKind::StructuralUnreadItemInventory => {
             let workspace_before = analyzer.workspace_content_identity()?;
             let cancellation = analyzer.active_query_cancellation().unwrap_or_default();
             if cancellation.is_cancelled() {
@@ -3374,6 +3638,13 @@ pub fn replay_lookup(
                         authority,
                     },
                 ) => (*language, *authority, None, None),
+                (
+                    LookupKind::StructuralUnreadItemInventory,
+                    LookupQuestion::StructuralUnreadItem {
+                        language,
+                        authority,
+                    },
+                ) => (*language, *authority, None, None),
                 _ => return None,
             };
             let provider = analyzer
@@ -3387,6 +3658,24 @@ pub fn replay_lookup(
                 return None;
             }
             let before = provider.structural_content_identity()?;
+            if kind == LookupKind::StructuralRecoveredInventory {
+                // Recovered inventory: answer from the store's canonical
+                // structural publications, never by acquiring the
+                // whole-snapshot posting index this replay cannot afford
+                // (#15246).
+                let StructuralRecoveredInventoryOutcome::Complete(inventory) =
+                    provider.structural_recovered_inventory(None, limits.structural, &cancellation)
+                else {
+                    return None;
+                };
+                if cancellation.is_cancelled()
+                    || provider.structural_content_identity()? != before
+                    || analyzer.workspace_content_identity()? != workspace_before
+                {
+                    return None;
+                }
+                return Some(inventory.digest);
+            }
             let cache = provider.snapshot_structural_index_cache()?;
             let StructuralIndexAcquisition::Ready { index, .. } =
                 cache.inner().acquire(provider, &cancellation)
@@ -3401,10 +3690,10 @@ pub fn replay_lookup(
             }
             let digest = if let Some((role, keyword)) = role {
                 index.role_name_inventory(role, name?, keyword).0
-            } else if let Some(name) = name {
-                index.exact_name_inventory(name).0
+            } else if kind == LookupKind::StructuralUnreadItemInventory {
+                index.unread_item_inventory().0
             } else {
-                index.recovered_inventory().0
+                index.exact_name_inventory(name?).0
             };
             if cancellation.is_cancelled()
                 || provider.structural_content_identity()? != before
@@ -3569,29 +3858,27 @@ pub fn replay_lookup(
         }
         LookupKind::Descendants => {
             let unit = replayed_declaration(analyzer, question)?;
-            let provider = analyzer.type_hierarchy_provider()?;
             let cancellation = CancellationToken::default();
-            let descendants = provider
-                .get_direct_descendants_within(
-                    &unit,
-                    &DescendantIndexScope::whole_workspace(&cancellation),
-                )
-                .ok()?;
-            if !descendants.is_complete() {
-                return None;
+            match head {
+                WorkspaceAnalyzer::Multi(workspace) => workspace
+                    .descendants_lookup_digest(&unit, &cancellation)
+                    .ok()?,
+                WorkspaceAnalyzer::Empty(_) => None,
             }
-            Some(crate::analyzer::read_ledger::declaration_set_digest(
-                &descendants.edges,
-            ))
         }
         LookupKind::Importers => {
             let file = replayed_file(analyzer, question)?;
             let provider = analyzer.import_analysis_provider()?;
-            let referencing = provider
-                .referencing_files_of(&file)
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>();
-            Some(crate::analyzer::read_ledger::file_set_digest(&referencing))
+            let probe = crate::analyzer::common::QueryCacheFill::new(analyzer);
+            let targets = HashSet::from_iter([file.clone()]);
+            let (mut answers, complete) =
+                provider.referencing_files_of_targets(&targets, &CancellationToken::default());
+            if !complete || !probe.is_replay_deterministic() {
+                return None;
+            }
+            Some(crate::analyzer::read_ledger::importer_answer_digest(
+                &answers.remove(&file)?,
+            ))
         }
         LookupKind::Dispatch | LookupKind::ProcedureDispatch => {
             replay_dispatch(head, kind, question, limits)
@@ -3635,6 +3922,26 @@ pub fn replay_lookup(
 /// is computed in this crate gets an arm here. Every other family belongs to
 /// a language adapter and is answered by that language's registered support.
 /// `None` means unanswerable, which invalidates the recorded key.
+pub(crate) fn selected_dependency_evidence_digest(
+    store: &crate::analyzer::store::AnalyzerStore,
+    snapshots: &crate::analyzer::store::WorkspaceSnapshots,
+    language: Language,
+    subject: &FactSubject,
+) -> Option<StableDigest> {
+    if !matches!(subject, FactSubject::Whole)
+        || !crate::analyzer::derivation_host::read_frame::permits_snapshot_only_replay()
+    {
+        return None;
+    }
+    store
+        .selected_dependency_evidence_digest(
+            snapshots,
+            language,
+            &super::workspace_authority::QueryEvidenceReadRecorder,
+        )
+        .ok()?
+}
+
 fn answer_workspace_fact(
     head: &WorkspaceAnalyzer,
     summaries: &dyn SummaryAnswers,
@@ -3645,6 +3952,17 @@ fn answer_workspace_fact(
 ) -> Option<StableDigest> {
     let analyzer = head.analyzer();
     match family {
+        WorkspaceFactFamily::DependencyDiscoveryEvidence
+        | WorkspaceFactFamily::UnitDependencyDiscoveryEvidence => {
+            if !matches!(subject, FactSubject::Whole) {
+                return None;
+            }
+            let sampled =
+                crate::analyzer::i_analyzer::peek_dependency_discovery_evidence(analyzer, language);
+            Some(crate::analyzer::semantic_model::dependency_boundary_digest(
+                sampled.as_deref(),
+            ))
+        }
         WorkspaceFactFamily::SelectedSourceMembership => {
             let FactSubject::File { rel_path } = subject else {
                 return None;
@@ -3653,20 +3971,13 @@ fn answer_workspace_fact(
                 .replay(analyzer, rel_path)
         }
         WorkspaceFactFamily::SelectedDependencyEvidence => {
-            // Overlay evidence has a lease UUID, not a reusable content identity.
-            if !matches!(subject, FactSubject::Whole)
-                || analyzer.project().overlay_content().is_some()
-            {
-                return None;
-            }
             let snapshots = analyzer.request_workspace_snapshots_for_reads()?;
-            head.store()?
-                .selected_dependency_evidence_digest(
-                    &snapshots,
-                    language,
-                    &super::workspace_authority::QueryEvidenceReadRecorder,
-                )
-                .ok()?
+            selected_dependency_evidence_digest(
+                head.store()?.as_ref(),
+                &snapshots,
+                language,
+                subject,
+            )
         }
         WorkspaceFactFamily::WorkspaceFileListing | WorkspaceFactFamily::WorkspaceFileInventory => {
             if language != Language::None || !matches!(subject, FactSubject::Whole) {
@@ -3679,6 +3990,35 @@ fn answer_workspace_fact(
             } else {
                 answers.inventory
             })
+        }
+        WorkspaceFactFamily::SelectedLanguageFileInventory => {
+            if !matches!(subject, FactSubject::Whole) {
+                return None;
+            }
+            super::workspace_authority::selected_language_file_inventory_answer(analyzer, language)
+        }
+        WorkspaceFactFamily::WorkspaceConfigurationOmissions => {
+            if language != Language::None || !matches!(subject, FactSubject::Whole) {
+                return None;
+            }
+            let project = analyzer.project();
+            let (_, omissions, _) = project.all_files_with_omissions().ok()?.into_parts();
+            Some(StableDigest::from_array(
+                brokk_bifrost_core::analyzer::project_reads::workspace_omission_digest(
+                    project.configuration_listing_omissions_complete(),
+                    &omissions,
+                ),
+            ))
+        }
+        WorkspaceFactFamily::WorkspaceOmissionCertification => {
+            if language != Language::None || !matches!(subject, FactSubject::Whole) {
+                return None;
+            }
+            Some(StableDigest::from_array(
+                brokk_bifrost_core::analyzer::project_reads::workspace_omission_certification_digest(
+                    analyzer.project().configuration_listing_omissions_complete(),
+                ),
+            ))
         }
         WorkspaceFactFamily::WorkspaceAnalyzerLanguages => {
             if language != Language::None || !matches!(subject, FactSubject::Whole) {
@@ -3701,10 +4041,8 @@ fn answer_workspace_fact(
             let FactSubject::File { rel_path } = subject else {
                 return None;
             };
-            Some(super::workspace_authority::workspace_path_kind_answer(
-                analyzer.project(),
-                rel_path,
-            ))
+            // An indeterminate observation has no digest and so no answer.
+            super::workspace_authority::workspace_path_kind_answer(analyzer.project(), rel_path)
         }
         WorkspaceFactFamily::WorkspaceDirectory => {
             if language != Language::None {
@@ -3713,27 +4051,19 @@ fn answer_workspace_fact(
             let FactSubject::File { rel_path } = subject else {
                 return None;
             };
-            Some(super::workspace_authority::workspace_directory_answer(
-                analyzer.project(),
-                rel_path,
-            ))
+            // A refused or indeterminate directory observation has no digest.
+            super::workspace_authority::workspace_directory_answer(analyzer.project(), rel_path)
         }
-        WorkspaceFactFamily::WorkspaceOverlayMembership => {
-            if language != Language::None {
+        // A legacy decode-only family: unsaved-buffer overlays no longer
+        // exist, so a recorded answer names no reusable authority.
+        WorkspaceFactFamily::WorkspaceOverlayMembership => None,
+        // The one typed metadata question: re-resolve it through the build
+        // authority the key names and compare the answer digest.
+        WorkspaceFactFamily::WorkspaceMetadata => {
+            let FactSubject::File { rel_path } = subject else {
                 return None;
-            }
-            match subject {
-                FactSubject::Whole => Some(
-                    super::workspace_authority::workspace_overlay_set_answer(analyzer.project()),
-                ),
-                FactSubject::File { rel_path } => Some(
-                    super::workspace_authority::workspace_overlay_membership_answer(
-                        analyzer.project(),
-                        rel_path,
-                    ),
-                ),
-                _ => None,
-            }
+            };
+            super::workspace_authority::metadata_path_digest(analyzer, language, rel_path)
         }
         WorkspaceFactFamily::RustMemberAncestorPlacement => {
             if language != Language::Rust {
@@ -3909,6 +4239,108 @@ fn replayed_file(analyzer: &dyn IAnalyzer, question: &LookupQuestion) -> Option<
 ///
 /// A path that left the analyzed set has no answer to give, which is a change
 /// and not an error.
+pub(crate) fn stored_semantic_ir_publication_digest(
+    head: &WorkspaceAnalyzer,
+    q: &StoredSemanticIrPublicationQuestion,
+    max_source_bytes: usize,
+    cancellation: &CancellationToken,
+) -> Option<StableDigest> {
+    let file = analyzed_file(head.analyzer(), &q.rel_path)?;
+    let StoredSemanticIrRead::Observed(observation) = head
+        .stored_semantic_ir_publication_read(&file, q.subject, Some(max_source_bytes), cancellation)
+        .ok()?
+    else {
+        return None;
+    };
+    let selection = &observation.selection;
+    if StoredSemanticIrPublicationQuestion::new(
+        selection.rel_path.clone(),
+        selection.storage_language.clone(),
+        q.subject,
+        selection.variant,
+    ) != *q
+    {
+        return None;
+    }
+    let answer = classify(&observation, q.subject);
+    match &answer {
+        StoredSemanticIrPublicationAnswer::Present { .. } => {}
+        StoredSemanticIrPublicationAnswer::NoHead
+        | StoredSemanticIrPublicationAnswer::StaleEpoch => {
+            if observation.source_content != Some(q.subject) {
+                return None;
+            }
+        }
+        StoredSemanticIrPublicationAnswer::ContentMismatch => return None,
+    }
+    Some(answer.canonical_digest())
+}
+
+pub(crate) fn rust_declaration_placement_digest(
+    analyzer: &dyn IAnalyzer,
+    question: &LookupQuestion,
+) -> Option<StableDigest> {
+    let index = analyzer
+        .workspace_fact_indexes()
+        .into_iter()
+        .find(|index| index.fact_index_language() == Language::Rust)?;
+    match question {
+        LookupQuestion::File { rel_path } => {
+            let file = analyzed_file(analyzer, rel_path)?;
+            index.rust_declaration_placement_digest(&file)
+        }
+        LookupQuestion::Name {
+            language: Some(Language::Rust),
+            name,
+        } => index.rust_named_declaration_placement_digest(name),
+        _ => None,
+    }
+}
+
+pub(crate) fn name_candidate_lookup_digest(
+    analyzer: &dyn IAnalyzer,
+    kind: LookupKind,
+    question: &LookupQuestion,
+) -> Option<StableDigest> {
+    let LookupQuestion::Name { language, name } = question else {
+        return None;
+    };
+    Some(match language {
+        Some(language) => match analyzer
+            .workspace_fact_indexes()
+            .into_iter()
+            .find(|index| index.fact_index_language() == *language)
+        {
+            Some(index) => match kind {
+                LookupKind::Definitions => index.definition_answer_digest(name),
+                LookupKind::IdentifierCandidates => index.identifier_candidate_answer_digest(name),
+                LookupKind::ShortNameCandidates => index.short_name_candidate_answer_digest(name),
+                _ => return None,
+            },
+            None if !analyzer.languages().contains(language) => {
+                crate::analyzer::read_ledger::declaration_set_digest(&[])
+            }
+            None => return None,
+        },
+        None => match kind {
+            LookupKind::Definitions => crate::analyzer::read_ledger::declaration_set_digest(
+                &analyzer.get_definitions(name),
+            ),
+            LookupKind::IdentifierCandidates => {
+                crate::analyzer::read_ledger::declaration_set_digest(
+                    &analyzer.lookup_candidates_by_identifier(name),
+                )
+            }
+            LookupKind::ShortNameCandidates => {
+                crate::analyzer::read_ledger::declaration_set_digest(
+                    &analyzer.lookup_candidates_by_short_name(name),
+                )
+            }
+            _ => return None,
+        },
+    })
+}
+
 fn analyzed_file(analyzer: &dyn IAnalyzer, rel_path: &str) -> Option<ProjectFile> {
     let file = ProjectFile::new(analyzer.project().root().to_path_buf(), Path::new(rel_path));
     analyzer.is_analyzed(&file).then_some(file)
@@ -4206,6 +4638,17 @@ pub fn analysis_epoch_digest_with_authority(graph_authority: StableDigest) -> St
             language.config_label(),
             crate::analyzer::store::epoch::epoch_for(language, &parser).as_bytes(),
         );
+        if matches!(
+            language,
+            Language::JavaScript | Language::TypeScript | Language::Python
+        ) {
+            hasher.field(
+                "module_member_mutation_producer",
+                brokk_bifrost_resolution_api::backend::store_backend()
+                    .module_member_mutation_producer_epoch()
+                    .as_bytes(),
+            );
+        }
     }
     // The fourth engine input beside the grammars, the configuration
     // fingerprint and the model set: which implementation answers each
@@ -4283,7 +4726,7 @@ impl ReadVerdict {
 /// afford to look" into "the artifact moved", which is a widening the caller
 /// cannot tell from a real change, so it is deliberately unbounded and the
 /// caller's own verification budget decides how many units to verify.
-const ARTIFACT_CURRENCY_SOURCE_BYTES: usize = usize::MAX;
+pub(crate) const ARTIFACT_CURRENCY_SOURCE_BYTES: usize = usize::MAX;
 
 /// Whether every key in `keys` still denotes the same content on `head`.
 ///
@@ -4309,6 +4752,27 @@ pub fn verify_read_set(
         crate::analyzer::read_ledger::read_set_digest(keys).digest(),
     );
     verify_read_set_for_artifact(unit, head, changed, inputs, keys, limits, summaries, memo)
+}
+
+/// Whether replaying `question` counts against the memo's `max_replays`
+/// (`max_scanned_files`) budget, which bounds the source files one
+/// verification pass may open. Rust declaration placements read
+/// materialized store metadata and dependency discovery reads evidence the
+/// analyzer already retains; neither opens a source file, and the memo
+/// keeps each answer it obtains for the rest of the pass.
+fn replay_charges_scan_budget(kind: LookupKind, question: &LookupQuestion) -> bool {
+    !matches!(
+        (kind, question),
+        (LookupKind::RustDeclarationPlacements, _)
+            | (
+                LookupKind::WorkspaceFact,
+                LookupQuestion::WorkspaceFact {
+                    family: WorkspaceFactFamily::DependencyDiscoveryEvidence
+                        | WorkspaceFactFamily::UnitDependencyDiscoveryEvidence,
+                    ..
+                },
+            )
+    )
 }
 
 /// Profiling only (`lookups.replayed.<kind>`): one recorded lookup was
@@ -4625,6 +5089,22 @@ pub fn verify_read_key(
     memo: &mut LookupMemo,
 ) -> KeyVerdict {
     let reason = match key {
+        // An untagged manifest receipt cannot say which authority answered it.
+        // A head whose build authority is a full provider different from its
+        // selected view cannot prove it, so the recorded product recomputes.
+        ReadKey::File {
+            language, rel_path, ..
+        } if super::derivation_host::untagged_metadata_receipt_is_ambiguous(
+            head.analyzer(),
+            *language,
+            rel_path,
+        ) =>
+        {
+            Some(InvalidationReason::VerificationUnavailable {
+                artifact,
+                dependency: key.canonical_digest(),
+            })
+        }
         ReadKey::File {
             language,
             rel_path,
@@ -4657,15 +5137,56 @@ pub fn verify_read_key(
         // Absence must include non-source inputs, whose paths never enter
         // the analyzed map (for example package.json and Gemfile).
         ReadKey::PathAbsent { language, rel_path } => {
-            match memo.head_blob(head, changed, *language, rel_path) {
-                Ok(after) => after.map(|blob| InvalidationReason::InputContentChanged {
-                    artifact,
-                    before: blob_identity(None),
-                    after: blob_identity(Some(blob)),
-                }),
-                Err(_) => Some(InvalidationReason::ContentIdentityEvidenceMissing { artifact }),
+            match prove_path_absent(
+                head.analyzer(),
+                *language,
+                rel_path,
+                || changed.head_blob(*language, rel_path),
+                Some(&mut memo.full_absence),
+            ) {
+                Ok(()) => None,
+                Err(PathAbsentRefusal::AmbiguousMetadataReceipt) => {
+                    Some(InvalidationReason::VerificationUnavailable {
+                        artifact,
+                        dependency: key.canonical_digest(),
+                    })
+                }
+                Err(PathAbsentRefusal::EvidenceDenied | PathAbsentRefusal::Unproven) => {
+                    Some(InvalidationReason::ContentIdentityEvidenceMissing { artifact })
+                }
+                Err(PathAbsentRefusal::PresentInHead(blob)) => {
+                    Some(InvalidationReason::InputContentChanged {
+                        artifact,
+                        before: blob_identity(None),
+                        after: blob_identity(Some(blob)),
+                    })
+                }
             }
         }
+        // A metadata read names the authority it used. Re-resolve the same
+        // question through the head's build authority and compare the typed
+        // answer digest; an answer the authority cannot prove fails closed.
+        ReadKey::Lookup {
+            kind: LookupKind::WorkspaceFact,
+            question:
+                LookupQuestion::WorkspaceFact {
+                    family: WorkspaceFactFamily::WorkspaceMetadata,
+                    language,
+                    subject: FactSubject::File { rel_path },
+                },
+            digest,
+        } => match memo.metadata_answer(head, *language, rel_path) {
+            Some(after) if after == *digest => None,
+            Some(after) => Some(InvalidationReason::DependencyFingerprintChanged {
+                artifact,
+                before: *digest,
+                after,
+            }),
+            None => Some(InvalidationReason::VerificationUnavailable {
+                artifact,
+                dependency: key.canonical_digest(),
+            }),
+        },
         ReadKey::Index { family, key } => {
             if !changed.is_complete() {
                 // A changed-key set that could not be completed is smaller
@@ -4798,27 +5319,6 @@ pub fn verify_read_key(
                 }
                 LookupReplayAnswer::Answer(Some(_)) => None,
             },
-            LookupKind::RustDeclarationPlacements => {
-                match memo.rust_declaration_placement_answer(head, question, limits, summaries) {
-                    LookupReplayAnswer::Answer(None) => {
-                        Some(InvalidationReason::ReverseDependencyEvidenceMissing { artifact })
-                    }
-                    LookupReplayAnswer::Unavailable => {
-                        Some(InvalidationReason::VerificationUnavailable {
-                            artifact,
-                            dependency: key.canonical_digest(),
-                        })
-                    }
-                    LookupReplayAnswer::Answer(Some(replayed)) if replayed != *digest => {
-                        Some(InvalidationReason::DependencyFingerprintChanged {
-                            artifact,
-                            before: *digest,
-                            after: replayed,
-                        })
-                    }
-                    LookupReplayAnswer::Answer(Some(_)) => None,
-                }
-            }
             LookupKind::SelectedReceiverProof
             | LookupKind::StoredSemanticIrPublication
             | LookupKind::RustCopyAbsence
@@ -4835,6 +5335,7 @@ pub fn verify_read_key(
             | LookupKind::StructuralNameInventory
             | LookupKind::StructuralRoleNameInventory
             | LookupKind::StructuralRecoveredInventory
+            | LookupKind::StructuralUnreadItemInventory
             | LookupKind::ResolvedName
             | LookupKind::CertifiedDefinitionAnswer
             | LookupKind::Definitions
@@ -4852,6 +5353,7 @@ pub fn verify_read_key(
             | LookupKind::ProcedureDispatch
             | LookupKind::ArgumentClasses
             | LookupKind::ConditionalDispatch
+            | LookupKind::RustDeclarationPlacements
             | LookupKind::WorkspaceFact => {
                 match memo.answer_for_verification(head, *kind, question, limits, summaries) {
                     LookupReplayAnswer::Answer(None) => {
@@ -4983,7 +5485,7 @@ fn verify_artifact(
 
 /// Ask the project for a path the analyzed source map does not cover. Project
 /// snapshots retain raw-byte blob identity and honor selected configuration
-/// revisions and unsaved overlays.
+/// revisions.
 fn head_path_blob(
     head: &WorkspaceAnalyzer,
     language: Language,
@@ -4996,9 +5498,33 @@ fn head_path_blob(
             .map_or_else(|| head.analyzer(), |delegate| delegate.analyzer()),
         WorkspaceAnalyzer::Empty(_) => head.analyzer(),
     };
-    let project = analyzer.project();
+    selected_head_path_blob(analyzer, language, rel_path)
+}
+
+pub(crate) fn selected_head_path_blob(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
+    language: Language,
+    rel_path: &str,
+) -> std::io::Result<Option<Oid>> {
+    if analyzer.selected_path_evidence_denied(language, Path::new(rel_path)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("selected path unavailable: {rel_path}"),
+        ));
+    }
+    let project = analyzer.project_for_language(language);
     let Some(file) = project.file_by_rel_path(Path::new(rel_path)) else {
-        return Ok(None);
+        use brokk_bifrost_core::analyzer::project::SelectedPathAbsence;
+        return match project.probe_selected_path_absence(Path::new(rel_path)) {
+            SelectedPathAbsence::Absent => Ok(None),
+            SelectedPathAbsence::Unavailable => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("selected path unavailable: {rel_path}"),
+            )),
+            SelectedPathAbsence::Present | SelectedPathAbsence::Unknown => Err(
+                std::io::Error::other(format!("selected path absence unproven: {rel_path}")),
+            ),
+        };
     };
     project
         .read_file_snapshot(&file)
@@ -5018,12 +5544,11 @@ fn blob_identity(blob: Option<Oid>) -> StableDigest {
 mod tests {
     use super::*;
     use crate::analyzer::read_ledger::read_set_digest;
-    use crate::analyzer::store::AnalyzerStore;
-    use crate::analyzer::store::policy_units::{
-        PolicyUnitPartitionRow, PolicyUnitRow, PolicyUnitRowKey,
-    };
     use crate::analyzer::workspace::EmptyAnalyzer;
     use crate::analyzer::{FilesystemProject, Project};
+    use brokk_bifrost_store::analyzer::store::policy_units::{
+        PolicyUnitPartitionRow, PolicyUnitRow, PolicyUnitRowKey,
+    };
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::Arc;
 
@@ -5528,6 +6053,49 @@ mod tests {
         assert!(
             memo.raw_blobs.is_empty(),
             "cancelled pass probed a later file"
+        );
+    }
+
+    #[test]
+    fn selected_language_inventory_verifies_content_edits_and_membership() {
+        let (root, head) = workspace_fixture("first = 1\n");
+        let answer = super::super::workspace_authority::selected_language_file_inventory_answer(
+            head.analyzer(),
+            Language::Python,
+        )
+        .unwrap();
+        let question = LookupQuestion::WorkspaceFact {
+            family: WorkspaceFactFamily::SelectedLanguageFileInventory,
+            language: Language::Python,
+            subject: FactSubject::Whole,
+        };
+        let verify = || {
+            answer_workspace_fact(
+                &head,
+                &NoSummaryAnswers,
+                WorkspaceFactFamily::SelectedLanguageFileInventory,
+                Language::Python,
+                &FactSubject::Whole,
+                LookupReplayLimits::default(),
+            )
+        };
+        assert_eq!(verify(), Some(answer));
+        std::fs::write(root.path().join("app.py"), "first = 2\n").unwrap();
+        assert_eq!(verify(), Some(answer));
+        std::fs::write(root.path().join("added.py"), "second = 1\n").unwrap();
+        assert_ne!(verify(), Some(answer));
+        let key = ReadKey::lookup(LookupKind::WorkspaceFact, question, answer);
+        assert!(
+            !verify_read_set(
+                &head,
+                &ChangedFacts::between(&head, &head),
+                &inputs(),
+                &[key],
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                &mut LookupMemo::new(),
+            )
+            .is_unchanged()
         );
     }
 
@@ -6109,6 +6677,281 @@ mod tests {
     }
 
     #[test]
+    fn icfg_provider_construction_preserves_a_retained_update_error() {
+        use crate::analyzer::semantic::icfg::{IcfgProvider, WorkspaceIcfgProvider};
+        use crate::analyzer::{AnalyzerQueryScope, ReadLedger};
+        use std::sync::Arc;
+
+        let analyzer = crate::analyzer::multi_analyzer::MultiAnalyzer::default().failed_update(
+            std::io::Error::other("failed workspace update"),
+            &std::collections::BTreeSet::new(),
+        );
+        let workspace = WorkspaceAnalyzer::Multi(Box::new(analyzer));
+        let reads = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), Arc::clone(&reads));
+        assert!(reads.store_failed(), "the consumer sees the retained error");
+        let provider = WorkspaceIcfgProvider::new(&workspace);
+        provider.behavior_identity();
+        assert!(
+            reads.store_failed(),
+            "the consumer keeps the retained error"
+        );
+        assert!(
+            reads.keys().iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    question: LookupQuestion::WorkspaceFact {
+                        family: WorkspaceFactFamily::UnitDependencyDiscoveryEvidence,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "provider discovery still reaches the consumer"
+        );
+    }
+
+    #[test]
+    #[hardwon("#18358: ICFG discovery receipts must follow a carried read-attribution frame")]
+    fn icfg_provider_replays_discovery_for_identity_and_exit_profile() {
+        use crate::analyzer::semantic::icfg::{IcfgProvider, WorkspaceIcfgProvider};
+        use crate::analyzer::semantic::ir::go_extraction_support_26::{
+            capabilities, key, minimal_procedure,
+        };
+        use crate::analyzer::semantic::{
+            ProcedureId, SemanticArtifact, SemanticBudget, SemanticRequest,
+        };
+        use crate::analyzer::{AnalyzerQueryScope, ReadLedger};
+        use std::sync::Arc;
+
+        let head = WorkspaceAnalyzer::Multi(Box::default());
+        let evaluation =
+            Arc::new(brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default());
+        let evaluation_scope = evaluation.install();
+        let provider = WorkspaceIcfgProvider::new(&head);
+        let selection =
+            evaluation.selection_reads::<crate::analyzer::read_ledger::EvaluationSelectionReads>();
+        let is_discovery = |key: &ReadKey| {
+            matches!(
+                key,
+                ReadKey::Lookup {
+                    question: LookupQuestion::WorkspaceFact {
+                        family: WorkspaceFactFamily::DependencyDiscoveryEvidence,
+                        ..
+                    },
+                    ..
+                }
+            )
+        };
+        assert!(
+            !selection.keys().iter().any(is_discovery),
+            "unused provider construction must not taint the evaluation selection"
+        );
+        let key = key();
+        let artifact = Arc::new(
+            SemanticArtifact::try_new(
+                key.clone(),
+                capabilities(&[]),
+                vec![minimal_procedure(&key, ProcedureId::new(0), "test", 1)],
+            )
+            .unwrap(),
+        );
+        let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let entry = procedure
+            .point_handle(procedure.semantics().entry_point())
+            .unwrap();
+        let exit = procedure
+            .point_handle(procedure.semantics().normal_exit_point())
+            .unwrap();
+        let capture = |run: &mut dyn FnMut()| {
+            let ledger = Arc::new(ReadLedger::new());
+            let scope = AnalyzerQueryScope::with_read_ledger(head.analyzer(), Arc::clone(&ledger));
+            run();
+            drop(scope);
+            let keys = ledger.publishable_keys().expect("bounded provider reads");
+            for language in [
+                Language::Rust,
+                Language::Python,
+                Language::JavaScript,
+                Language::TypeScript,
+            ] {
+                assert!(keys.iter().any(|key| matches!(key,
+                    ReadKey::Lookup { kind: LookupKind::WorkspaceFact,
+                        question: LookupQuestion::WorkspaceFact { family: WorkspaceFactFamily::UnitDependencyDiscoveryEvidence, language: found, subject: FactSubject::Whole }, .. } if *found == language
+                )), "missing discovery receipt for {language:?}");
+            }
+            keys
+        };
+        let identity_reads = capture(&mut || {
+            provider.behavior_identity();
+        });
+        assert!(
+            !selection.keys().iter().any(is_discovery),
+            "#18614: provider discovery belongs to units, not evaluation selection"
+        );
+        drop(evaluation_scope);
+        let _construction_reads = capture(&mut || {
+            WorkspaceIcfgProvider::new(&head);
+        });
+        let table = crate::analyzer::semantic::icfg::Phase1ClosureOwnershipBuilder::new(
+            &head,
+            crate::analyzer::semantic_model::SemanticModelInput::ModelFree,
+        )
+        .freeze(
+            std::iter::empty(),
+            std::iter::empty(),
+            &mut SemanticBudget::default(),
+        );
+        let frozen = table.icfg_provider();
+        let before_worker = frozen.discovery_replay_count();
+        let _worker_reads = capture(&mut || {
+            let carried = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
+            std::thread::scope(|threads| {
+                threads
+                    .spawn(|| {
+                        carried.run(|| {
+                            assert!(head.analyzer().current_thread_read_ledger().is_none());
+                            frozen.behavior_identity();
+                            frozen.behavior_identity();
+                        });
+                    })
+                    .join()
+                    .expect("provider worker");
+            });
+        });
+        assert_eq!(frozen.discovery_replay_count(), before_worker + 1);
+        let _frozen_reads = capture(&mut || {
+            frozen.behavior_identity();
+        });
+        assert_eq!(frozen.discovery_replay_count(), before_worker + 2);
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let _exit_reads = capture(&mut || {
+            provider
+                .exit_profile(&entry, &exit, &mut request)
+                .expect("exit profile");
+        });
+        let (_root, verify_head) = workspace_fixture("def caller():\n    pass\n");
+        let verify = |keys: &[ReadKey]| {
+            verify_read_set(
+                &verify_head,
+                &ChangedFacts::between(&verify_head, &verify_head),
+                &inputs(),
+                keys,
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                &mut LookupMemo::new(),
+            )
+            .is_unchanged()
+        };
+        assert!(verify(&identity_reads));
+        verify_head.retain_dependency_discovery_evidence(
+            &[Language::Python],
+            &crate::analyzer::semantic_model::DependencyDiscoveryOutcome::complete(Vec::new()),
+        );
+        assert!(!verify(&identity_reads));
+    }
+
+    #[test]
+    fn discovery_evidence_capture_verifies_absent_present_and_changed() {
+        use crate::analyzer::semantic_model::DependencyDiscoveryOutcome;
+        use crate::analyzer::{AnalyzerQueryScope, ReadLedger};
+        use std::sync::Arc;
+
+        let (_root, head) = workspace_fixture("def caller():\n    pass\n");
+        let capture = || {
+            let ledger = Arc::new(ReadLedger::new());
+            let scope = AnalyzerQueryScope::with_read_ledger(head.analyzer(), Arc::clone(&ledger));
+            let evidence = head
+                .analyzer()
+                .dependency_discovery_evidence(Language::Python);
+            drop(scope);
+            let keys = ledger
+                .publishable_keys()
+                .expect("bounded discovery capture");
+            assert!(keys.iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::WorkspaceFact,
+                    question: LookupQuestion::WorkspaceFact {
+                        family: WorkspaceFactFamily::DependencyDiscoveryEvidence,
+                        language: Language::Python,
+                        subject: FactSubject::Whole
+                    },
+                    ..
+                }
+            )));
+            (evidence, keys)
+        };
+        let verify = |keys: &[ReadKey]| {
+            verify_read_set(
+                &head,
+                &ChangedFacts::between(&head, &head),
+                &inputs(),
+                keys,
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                &mut LookupMemo::new(),
+            )
+            .is_unchanged()
+        };
+        let (absent, absent_reads) = capture();
+        assert!(absent.is_none());
+        assert!(verify(&absent_reads));
+        let mut outcome = DependencyDiscoveryOutcome::complete(Vec::new());
+        head.retain_dependency_discovery_evidence(&[Language::Python], &outcome);
+        assert!(!verify(&absent_reads));
+        let (present, present_reads) = capture();
+        assert!(present.is_some());
+        assert!(verify(&present_reads));
+        // The call-transfer memo captures its fill and replays those reads on a
+        // hit. The replay must carry this discovery dependency too.
+        use crate::analyzer::usages::common::{
+            QueryMemoOwner, capture_memo_reads, replay_memo_reads,
+        };
+        let (_, receipt) =
+            capture_memo_reads(QueryMemoOwner::CallTransfer, head.analyzer(), || {
+                head.analyzer()
+                    .dependency_discovery_evidence(Language::Python)
+            });
+        let receipt = receipt.admitted().expect("discovery read is reusable");
+        let replayed = Arc::new(ReadLedger::new());
+        let scope = AnalyzerQueryScope::with_read_ledger(head.analyzer(), Arc::clone(&replayed));
+        replay_memo_reads(&receipt, head.analyzer());
+        drop(scope);
+        assert_eq!(replayed.publishable_keys().unwrap(), present_reads);
+        head.retain_dependency_discovery_evidence(&[Language::Python], &outcome);
+        assert!(verify(&present_reads));
+        outcome.complete = false;
+        head.retain_dependency_discovery_evidence(&[Language::Python], &outcome);
+        assert!(!verify(&present_reads));
+        let (_, changed_reads) = capture();
+        assert!(verify(&changed_reads));
+        let mut conflicting = present_reads;
+        conflicting.extend(changed_reads.clone());
+        assert!(!verify(&conflicting));
+        // A policy evaluation collects selection evidence without a unit
+        // ledger; the read must reach it too.
+        use crate::analyzer::read_ledger::EvaluationSelectionReads;
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let installed = evaluation.install();
+        head.analyzer()
+            .dependency_discovery_evidence(Language::Python);
+        drop(installed);
+        assert_eq!(
+            evaluation
+                .selection_reads::<EvaluationSelectionReads>()
+                .keys(),
+            changed_reads
+                .into_iter()
+                .filter(ReadKey::is_selection_authority)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn a_missing_external_selection_question_verifies_as_changed() {
         let (_root, head) = workspace_fixture("def before():\n    pass\n");
         let key = ReadKey::lookup(
@@ -6307,6 +7150,35 @@ mod tests {
             ),
             ReadKey::path_absent(Language::Python, "config/package.json"),
         ];
+        // Verify the exact keys replayed by a warm detached memo after an edit.
+        let recorder = crate::analyzer::MultiAnalyzer::default();
+        let attribution = crate::analyzer::workspace_authority::memo_attribution(&recorder);
+        let memo = crate::analyzer::workspace_authority::ReplayingMemo::new(());
+        let cell = std::sync::OnceLock::new();
+        let run = || {
+            memo.read(&attribution, |_, capture| {
+                Ok::<_, std::convert::Infallible>(Arc::clone(cell.get_or_init(|| {
+                    Arc::new(capture.build(|| {
+                        for key in &reads {
+                            recorder.record_read(key.clone());
+                        }
+                    }))
+                })))
+            })
+            .unwrap()
+        };
+        run();
+        let (_, warm) = crate::analyzer::capture_query_reads(&recorder, || {
+            run();
+        });
+        let saved = cell.get().unwrap().captured_reads();
+        let expected: std::collections::HashSet<_> =
+            saved.materialize_keys().iter().cloned().collect();
+        let actual: std::collections::HashSet<_> = warm.unordered_keys().into_iter().collect();
+        assert_eq!(actual, expected);
+        assert_eq!(warm.channels(), saved.channels);
+        let reads = warm.keys();
+        assert_eq!(reads.len(), 3);
         let digest = StableDigest::sha256(b"non-source read verification");
         let key = PolicyUnitRowKey {
             policy_semantic_hash: digest.to_string(),
@@ -6316,7 +7188,7 @@ mod tests {
             active_model_set_hash: digest.to_string(),
             engine_epoch: digest.to_string(),
         };
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
         store
             .publish_policy_units(vec![PolicyUnitRow {
                 seed_parse_variant: None,
@@ -6464,5 +7336,397 @@ pub(crate) mod workspace_fact_test_support {
             &NoSummaryAnswers,
             &mut LookupMemo::default(),
         )
+    }
+
+    /// #19426: a scoped view's selected absence is not workspace absence.
+    ///
+    /// These fixtures build the production shape directly: a `FileSetProject`
+    /// scoped from a live root, wrapped the way an analyzer wraps a project, so
+    /// the scope and pin classification must survive both wrappers.
+    mod scoped_path_absent {
+        use super::*;
+        use crate::analyzer::workspace::EmptyAnalyzer;
+        use crate::analyzer::{FilesystemProject, Project};
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, ProjectBuildAuthority, ProjectPathAbsence, ProjectViewStamp,
+            SelectedPathAbsence, SharedWorkspaceFileListing, WorkspaceFileOmission,
+            WorkspaceFileOmissionReason,
+        };
+        use brokk_bifrost_core::path_normalization::NormalizePath;
+        use brokk_bifrost_test_macros::hardwon;
+        use std::collections::BTreeSet;
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// A full build authority whose exact absence probes are counted.
+        struct CountingFull {
+            inner: FilesystemProject,
+            probes: Arc<AtomicUsize>,
+        }
+
+        impl Project for CountingFull {
+            fn root(&self) -> &Path {
+                self.inner.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.inner.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.inner.file_by_rel_path(rel_path)
+            }
+            fn probe_exact_path_absence(&self, rel_path: &Path) -> ProjectPathAbsence {
+                self.probes.fetch_add(1, Ordering::SeqCst);
+                self.inner.probe_exact_path_absence(rel_path)
+            }
+            fn view_stamp(&self) -> Option<ProjectViewStamp> {
+                self.inner.view_stamp()
+            }
+        }
+
+        /// An explicit source selection over a live root, with the wider
+        /// authority kept observable.
+        struct ScopedView {
+            selected: FileSetProject,
+            full: CountingFull,
+            /// `false` models a subset that carries no full build authority.
+            full_authority: bool,
+            pinned: bool,
+            /// A selected-view answer that replaces the subset's own, for the
+            /// refusal and indeterminate cases.
+            selected_answer: Option<SelectedPathAbsence>,
+        }
+
+        impl Project for ScopedView {
+            fn root(&self) -> &Path {
+                self.selected.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.selected.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.selected.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.selected.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.selected.file_by_rel_path(rel_path)
+            }
+            fn probe_selected_path_absence(&self, rel_path: &Path) -> SelectedPathAbsence {
+                self.selected_answer
+                    .unwrap_or_else(|| self.selected.probe_selected_path_absence(rel_path))
+            }
+            fn build_authority(&self) -> ProjectBuildAuthority<'_> {
+                if self.full_authority {
+                    ProjectBuildAuthority::Full {
+                        project: &self.full,
+                        inventory: None,
+                    }
+                } else {
+                    ProjectBuildAuthority::Current
+                }
+            }
+            fn is_live_sources_subset(&self) -> bool {
+                self.selected.is_live_sources_subset()
+            }
+            fn is_pinned_view(&self) -> bool {
+                self.pinned
+            }
+            fn view_stamp(&self) -> Option<ProjectViewStamp> {
+                self.selected.view_stamp()
+            }
+        }
+
+        fn scoped_view(root: &Path, selected: &[&str], probes: Arc<AtomicUsize>) -> ScopedView {
+            let subset = FileSetProject::from_listing(
+                root.to_path_buf(),
+                selected.iter().map(PathBuf::from),
+                vec![WorkspaceFileOmission {
+                    path: PathBuf::new(),
+                    reason: WorkspaceFileOmissionReason::NotSelected,
+                    link_target: None,
+                    bounded: None,
+                }],
+            )
+            .with_project_build(Arc::new(FilesystemProject::new(root).unwrap()))
+            .with_live_sources_subset();
+            ScopedView {
+                selected: subset,
+                full: CountingFull {
+                    inner: FilesystemProject::new(root).unwrap(),
+                    probes,
+                },
+                full_authority: true,
+                pinned: false,
+                selected_answer: None,
+            }
+        }
+
+        fn head_of(project: Arc<dyn Project>) -> WorkspaceAnalyzer {
+            WorkspaceAnalyzer::Empty(EmptyAnalyzer::new(project))
+        }
+
+        fn verify(head: &WorkspaceAnalyzer, key: &ReadKey, memo: &mut LookupMemo) -> KeyVerdict {
+            let zero = StableDigest::sha256(b"unused verifier inputs");
+            verify_read_key(
+                DerivedArtifactId::semantic_artifact(zero),
+                head,
+                &ChangedFacts::between(head, head),
+                &HeadInputs {
+                    models: zero,
+                    policy_semantic_hash: zero,
+                    policy_source: zero,
+                    configuration: zero,
+                    epoch: zero,
+                },
+                key,
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                memo,
+            )
+        }
+
+        fn fixture() -> (tempfile::TempDir, PathBuf, Arc<AtomicUsize>) {
+            let temp = tempfile::tempdir().unwrap();
+            // `FileSetProject` and `FilesystemProject` store the canonical
+            // root. On macOS the temp root spells `/var/...` while
+            // `canonicalize` yields `/private/var/...`, so spell every fixture
+            // path through the canonical, normalized root. Normalize the
+            // Windows verbatim spelling exactly as the project does.
+            let root = temp.path().canonicalize().unwrap().normalize();
+            std::fs::create_dir(root.join("src")).unwrap();
+            std::fs::write(root.join("src/lib.rb"), "pub fn target() {}\n").unwrap();
+            (temp, root, Arc::new(AtomicUsize::new(0)))
+        }
+
+        #[test]
+        #[hardwon(
+            "#19426: a scoped view's selected absence certified a present unselected file absent"
+        )]
+        fn present_unselected_path_refuses_and_true_absence_still_reuses() {
+            let (_temp, root, probes) = fixture();
+            let head = head_of(Arc::new(scoped_view(
+                &root,
+                &["src/lib.rb"],
+                Arc::clone(&probes),
+            )));
+            let key = ReadKey::path_absent(Language::Ruby, "src/missing.rb");
+            assert!(
+                matches!(
+                    verify(&head, &key, &mut LookupMemo::new()),
+                    KeyVerdict::Unchanged
+                ),
+                "a path absent everywhere keeps its receipt"
+            );
+            assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+            // The subset still does not select it; only the wider authority
+            // can see that the receipt no longer holds.
+            std::fs::write(root.join("src/missing.rb"), "pub fn appeared() {}\n").unwrap();
+            let verdict = verify(&head, &key, &mut LookupMemo::new());
+            assert!(
+                matches!(
+                    verdict,
+                    KeyVerdict::MissingEvidence(
+                        InvalidationReason::ContentIdentityEvidenceMissing { .. }
+                    )
+                ),
+                "a present unselected path must refuse: {verdict:?}"
+            );
+            assert_eq!(probes.load(Ordering::SeqCst), 2);
+        }
+
+        #[test]
+        #[hardwon(
+            "#19426: a repeated absent path would re-probe the full authority for every unit"
+        )]
+        fn full_authority_probe_is_paid_once_per_pass_and_never_shared_across_views() {
+            let (_temp, root, probes) = fixture();
+            let key = ReadKey::path_absent(Language::Ruby, "src/missing.rb");
+            let first = head_of(Arc::new(scoped_view(
+                &root,
+                &["src/lib.rb"],
+                Arc::clone(&probes),
+            )));
+            let mut memo = LookupMemo::new();
+            // Three units of one pass name the same absent path.
+            for _ in 0..3 {
+                assert!(matches!(
+                    verify(&first, &key, &mut memo),
+                    KeyVerdict::Unchanged
+                ));
+            }
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                1,
+                "one pass probes the full authority once"
+            );
+
+            // A second view of the same root has its own full authority, so it
+            // is a different question.
+            let second = head_of(Arc::new(scoped_view(
+                &root,
+                &["src/lib.rb"],
+                Arc::clone(&probes),
+            )));
+            assert!(matches!(
+                verify(&second, &key, &mut memo),
+                KeyVerdict::Unchanged
+            ));
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                2,
+                "a memo entry never answers for another full authority"
+            );
+
+            // A fresh pass must observe the disk again.
+            assert!(matches!(
+                verify(&first, &key, &mut LookupMemo::new()),
+                KeyVerdict::Unchanged
+            ));
+            assert_eq!(probes.load(Ordering::SeqCst), 3);
+
+            // The production wrapper for a language configuration selection
+            // cannot stamp itself, and must still share one probe per pass.
+            let selected_files = [ProjectFile::new(root.clone(), "src/lib.rb")];
+            let selected = Arc::new(
+                crate::analyzer::workspace::SelectedConfigurationProject::captured(
+                    crate::analyzer::project_read_facade::with_project_read_slot(Arc::new(
+                        scoped_view(&root, &["src/lib.rb"], Arc::clone(&probes)),
+                    )),
+                    Language::Ruby,
+                    Arc::new(Vec::new()),
+                    &selected_files,
+                ),
+            );
+            assert!(
+                selected.view_stamp().is_none(),
+                "the wrapper offers no generic view certification, so only the \
+                 full authority's identity can key the memo"
+            );
+            let wrapped = head_of(selected);
+            let mut memo = LookupMemo::new();
+            for _ in 0..3 {
+                assert!(matches!(
+                    verify(&wrapped, &key, &mut memo),
+                    KeyVerdict::Unchanged
+                ));
+            }
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                4,
+                "a configuration-selected scoped view shares one probe per pass"
+            );
+        }
+
+        #[test]
+        #[hardwon("#19426: a scoped view without a full build authority proved absence alone")]
+        fn subset_without_full_authority_refuses() {
+            let (_temp, root, probes) = fixture();
+            let mut view = scoped_view(&root, &["src/lib.rb"], Arc::clone(&probes));
+            view.full_authority = false;
+            let head = head_of(Arc::new(view));
+            let verdict = verify(
+                &head,
+                &ReadKey::path_absent(Language::Ruby, "src/missing.rb"),
+                &mut LookupMemo::new(),
+            );
+            assert!(
+                matches!(verdict, KeyVerdict::MissingEvidence(_)),
+                "no authority, no proof: {verdict:?}"
+            );
+            assert_eq!(probes.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        #[hardwon("#19426: a denied or indeterminate selected observation replayed as absence")]
+        fn denied_and_indeterminate_selected_absence_refuse() {
+            for answer in [
+                SelectedPathAbsence::Unavailable,
+                SelectedPathAbsence::Unknown,
+            ] {
+                let (_temp, root, probes) = fixture();
+                let mut view = scoped_view(&root, &["src/lib.rb"], Arc::clone(&probes));
+                view.selected_answer = Some(answer);
+                let head = head_of(Arc::new(view));
+                let verdict = verify(
+                    &head,
+                    &ReadKey::path_absent(Language::Ruby, "src/missing.rb"),
+                    &mut LookupMemo::new(),
+                );
+                assert!(
+                    matches!(verdict, KeyVerdict::MissingEvidence(_)),
+                    "{answer:?} must refuse: {verdict:?}"
+                );
+                assert_eq!(
+                    probes.load(Ordering::SeqCst),
+                    0,
+                    "{answer:?} never reaches the wider authority"
+                );
+            }
+        }
+
+        #[test]
+        #[hardwon("#19426: a pinned scoped view certified an unlisted path from the current disk")]
+        fn pinned_scoped_view_refuses_without_consulting_live_disk() {
+            let (_temp, root, probes) = fixture();
+            std::fs::write(root.join("src/other.rb"), "pub fn other() {}\n").unwrap();
+            let pinned_listing = SharedWorkspaceFileListing::new(
+                Arc::new(BTreeSet::from([
+                    ProjectFile::new(root.clone(), "src/lib.rb"),
+                    ProjectFile::new(root.clone(), "src/retained.rb"),
+                ])),
+                Arc::new(Vec::new()),
+            );
+            let scoped = Arc::new(scoped_view(&root, &["src/lib.rb"], Arc::clone(&probes)));
+            let head = head_of(
+                crate::analyzer::project_read_facade::with_live_empty_pinned_sources(
+                    scoped,
+                    Ok(pinned_listing),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                ),
+            );
+
+            // Unlisted by the frozen view, present on the disk behind it.
+            let unlisted = verify(
+                &head,
+                &ReadKey::path_absent(Language::Ruby, "src/other.rb"),
+                &mut LookupMemo::new(),
+            );
+            assert!(
+                matches!(unlisted, KeyVerdict::MissingEvidence(_)),
+                "a pinned subset cannot certify an unlisted path: {unlisted:?}"
+            );
+
+            // Retained by the frozen view, gone from the disk behind it.
+            std::fs::remove_file(root.join("src/other.rb")).unwrap();
+            let retained = verify(
+                &head,
+                &ReadKey::path_absent(Language::Ruby, "src/retained.rb"),
+                &mut LookupMemo::new(),
+            );
+            assert!(
+                matches!(retained, KeyVerdict::MissingEvidence(_)),
+                "a pinned retained file is still present: {retained:?}"
+            );
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                0,
+                "a pinned view never asks the current disk"
+            );
+        }
     }
 }

@@ -67,7 +67,7 @@ assert.deepStrictEqual(
 );
 assert.deepStrictEqual(
   piManifest.dependencies?.["@modelcontextprotocol/sdk"],
-  "1.29.0",
+  "1.32.0",
   `${piManifestPath} should pin the reviewed MCP SDK`,
 );
 assert.deepStrictEqual(

@@ -52,7 +52,6 @@ pub(super) const RESOLUTION: &[&str] = &[
     "resolution_call_obligations",
     "resolution_type_productions",
     "resolution_binary_operations",
-    "resolution_member_type_coverage",
     "resolution_declaration_types",
     "resolution_definition_unit_crosswalks",
     "resolution_type_arguments",
@@ -79,14 +78,19 @@ pub(super) const UNIT_SUMMARY: &[&str] = &[
     "resolution_unit_summary_containers",
     "resolution_unit_summary_placements",
     "rust_resolution_unit_summary_placement_attributes",
+    "rust_resolution_unit_summary_placement_attributes_surface",
     "rust_resolution_unit_summary_walk_state",
     "rust_resolution_unit_summary_contexts",
+    "rust_resolution_unit_summary_path_probes",
     "rust_resolution_unit_summary_gaps",
     "rust_resolution_unit_summary_gap_references",
     "rust_resolution_unit_summary_exports",
+    "rust_resolution_unit_summary_exports_surface",
+    "rust_summary_coordinate_families",
     "rust_resolution_unit_summary_import_routes",
     "rust_resolution_unit_summary_glob_imports",
     "rust_resolution_unit_summary_trait_endpoints",
+    "rust_resolution_unit_summary_trait_endpoints_surface",
     "rust_resolution_unit_summary_generated_names",
     "rust_resolution_unit_summary_file_naming",
     "rust_resolution_unit_summary_container_attributes",
@@ -95,6 +99,8 @@ pub(super) const UNIT_SUMMARY: &[&str] = &[
     "rust_resolution_unit_summary_root_routes",
     "rust_placement_root_route_publications",
     "rust_placement_root_route_seals",
+    "rust_placement_root_route_selections",
+    "rust_placement_root_route_witnesses",
     "rust_placement_root_routes",
     "resolution_unit_summary_input_files",
     "rust_resolution_unit_summary_binding_owners",
@@ -102,7 +108,9 @@ pub(super) const UNIT_SUMMARY: &[&str] = &[
     "rust_resolution_unit_summary_binding_alternatives",
     "rust_resolution_unit_summary_binding_blockers",
     "rust_resolution_unit_summary_inherent_impls",
+    "rust_resolution_unit_summary_inherent_impls_surface",
     "rust_resolution_unit_summary_unresolved_inherent_impls",
+    "rust_resolution_unit_summary_unresolved_inherent_impls_surface",
     "rust_resolution_unit_summary_public_surface_gaps",
     "rust_resolution_unit_summary_inactive_placements",
     "rust_resolution_unit_summary_dependencies",
@@ -131,58 +139,34 @@ pub(super) const CRATE_TOPOLOGY: &[&str] = &[
     "rust_package_route_source_inputs",
     "rust_package_target_claims",
     "rust_package_unavailable_targets",
-    "rust_crate_binding_owners",
-    "rust_crate_binding_alternatives",
-    "rust_crate_binding_names",
-    "rust_crate_binding_blockers",
-    "rust_crate_gaps",
-    "rust_crate_path_probes",
     "rust_feature_discoveries",
     "rust_feature_projections",
     "rust_feature_projection_packages",
-    "rust_crate_imports",
-    "rust_crate_containers",
-    "rust_crate_container_sources",
 ];
 
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
 pub(super) const BLOB_ROWS: &[&str] = &[
     "code_units",
+    "rust_exports",
+    "rust_import_targets",
     "code_unit_fq_segments",
     "import_statements",
-    "unit_cpp_class_template_alias_components",
-    "unit_cpp_class_template_expressions",
-    "unit_cpp_class_template_parameters",
-    "unit_cpp_class_template_terms",
-    "unit_cpp_class_templates",
+    "unit_cpp_class_template_arenas",
     "unit_signature_metadata",
     "unit_signature_metadata_signatures",
     "unit_signature_parameters",
     "unit_signatures",
+    // Written with the projected blob rows before the source-facts scope.
+    "source_rust_item_macros",
 ];
 
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
 pub(super) const SOURCE_FACTS: &[&str] = &[
-    "source_cpp_alias_components",
-    "source_cpp_base_components",
-    "source_cpp_bases",
-    "source_cpp_declaration_contexts",
+    "source_java_arenas",
+    "source_scala_arenas",
+    "source_cpp_arenas",
     "source_cpp_declaration_paths",
     "source_cpp_declarations",
-    "source_cpp_flattened_namespaces",
-    "source_cpp_guard_edges",
-    "source_cpp_guard_nodes",
-    "source_cpp_guard_roots",
-    "source_cpp_guard_sets",
-    "source_cpp_includes",
-    "source_cpp_manifests",
-    "source_cpp_member_using_scopes",
-    "source_cpp_member_usings",
-    "source_cpp_namespace_alias_paths",
-    "source_cpp_namespace_aliases",
-    "source_cpp_template_expressions",
-    "source_cpp_template_terms",
-    "source_cpp_using_namespaces",
     "source_declaration_access_boundaries",
     "source_declaration_metadata_bridges",
     "source_declaration_units",
@@ -192,7 +176,6 @@ pub(super) const SOURCE_FACTS: &[&str] = &[
     "source_go_callables",
     "source_go_embeddings",
     "source_go_fields",
-    "source_go_manifests",
     "source_go_type_children",
     "source_go_type_declarations",
     "source_go_type_names",
@@ -201,69 +184,51 @@ pub(super) const SOURCE_FACTS: &[&str] = &[
     "source_import_scopes",
     "source_import_segments",
     "source_imports",
-    "source_java_anonymous_return_entries",
-    "source_java_anonymous_returns",
-    "source_java_callable_returns",
-    "source_java_declaration_manifests",
-    "source_java_declaration_owners",
-    "source_java_local_types",
-    "source_java_type_arguments",
-    "source_java_type_bounds",
-    "source_java_type_names",
-    "source_java_type_parameters",
-    "source_java_types",
-    "source_js_ts_bindings",
-    "source_js_ts_component_members",
-    "source_js_ts_declaration_bindings",
-    "source_js_ts_declaration_parameters",
-    "source_js_ts_declarations",
-    "source_js_ts_exports",
-    "source_js_ts_manifests",
-    "source_js_ts_property_receiver_members",
-    "source_js_ts_property_receivers",
-    "source_js_ts_type_children",
-    "source_js_ts_type_members",
-    "source_js_ts_type_names",
-    "source_js_ts_type_parameters",
-    "source_js_ts_types",
+    "source_js_ts_arenas",
+    "source_language_manifests",
     "source_native_declaration_bridges",
     "source_occurrence_arenas",
-    "source_php_aliases",
-    "source_php_context_aliases",
-    "source_php_contexts",
-    "source_php_declarations",
-    "source_php_manifests",
-    "source_php_nominal_arms",
-    "source_php_supertypes",
-    "source_php_write_nominal_arms",
-    "source_php_writes",
-    "source_python_annotation_names",
-    "source_python_annotation_references",
-    "source_python_callable_returns",
-    "source_python_manifests",
-    "source_python_return_names",
-    "source_ruby_load_constants",
-    "source_ruby_loads",
-    "source_ruby_manifests",
-    "source_scala_callable_function_path_cells",
-    "source_scala_callable_function_path_segments",
-    "source_scala_callable_function_paths",
-    "source_scala_callable_lists",
-    "source_scala_callable_parameter_path_segments",
-    "source_scala_callable_parameters",
-    "source_scala_callable_path_segments",
-    "source_scala_callables",
+    "source_php_arenas",
+    "source_python_arenas",
+    "source_ruby_arenas",
     "source_scala_declaration_lexical_prefixes",
     "source_scala_declaration_lexical_scopes",
-    "source_scala_declaration_manifests",
-    "source_scala_declaration_path_segments",
     "source_scala_declarations",
-    "source_scala_generic_owners",
-    "source_scala_generic_parameters",
-    "source_scala_generic_supertypes",
-    "source_scala_type_expression_arguments",
-    "source_scala_type_expression_segments",
-    "source_scala_type_expressions",
+    "source_rust_callable_parameters",
+    "source_rust_constructor_fields",
+    "source_rust_declaration_properties",
+    "source_rust_impl_census_boundaries",
+    "source_rust_import_contexts",
+    "source_rust_inner_attributes",
+    "source_rust_item_body_children",
+    "source_rust_item_contexts",
+    "source_rust_item_generic_parameters",
+    "source_rust_item_import_contexts",
+    "source_rust_item_macro_expansions",
+    "source_rust_item_syntax",
+    "source_rust_items",
+    "source_rust_macro_argument_keys",
+    "source_rust_macro_arms",
+    "source_rust_macro_attribute_paths",
+    "source_rust_macro_attributes",
+    "source_rust_macro_definitions",
+    "source_rust_macro_ident_roles",
+    "source_rust_macro_input_tokens",
+    "source_rust_macro_inputs",
+    "source_rust_macro_invocations",
+    "source_rust_macro_pattern_nodes",
+    "source_rust_manifests",
+    "source_rust_module_declarations",
+    "source_rust_module_inventory",
+    "source_rust_module_route_gates",
+    "source_rust_module_routes",
+    "source_rust_module_scopes",
+    "source_rust_type_children",
+    "source_rust_type_generic_arguments",
+    "source_rust_type_generic_lists",
+    "source_rust_type_segments",
+    "source_rust_type_wrappers",
+    "source_rust_types",
 ];
 
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
@@ -275,20 +240,6 @@ pub(super) const JVM_EXTERNAL_INVENTORY: &[&str] = &[
 
 // Tables a derivation may read under a statement family without an owner
 // scope here, each with the mechanism that pins its rows for an unchanged
-
-/// The owner constants by owner, for the family partition test.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn owner_tables_for_test() -> [(&'static str, &'static [&'static str]); 6] {
-    [
-        ("Resolution", RESOLUTION),
-        ("UnitSummary", UNIT_SUMMARY),
-        ("CrateTopology", CRATE_TOPOLOGY),
-        ("BlobRows", BLOB_ROWS),
-        ("SourceFacts", SOURCE_FACTS),
-        ("JvmExternalInventory", JVM_EXTERNAL_INVENTORY),
-    ]
-}
 
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
 mod enabled {
@@ -576,14 +527,16 @@ mod enabled {
     }
 }
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
-pub(super) use enabled::prepare_cached;
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
 pub(super) use enabled::{CascadeDelete, Scope, check, install};
+#[cfg(any(debug_assertions, test, feature = "test-support"))]
+pub(super) use enabled::{ScopedStatement as PreparedStatement, prepare_cached};
+#[cfg(not(any(debug_assertions, test, feature = "test-support")))]
+pub(super) type PreparedStatement<'conn> = rusqlite::CachedStatement<'conn>;
 #[cfg(not(any(debug_assertions, test, feature = "test-support")))]
 pub(super) fn prepare_cached<'conn>(
     conn: &'conn Connection,
     sql: &str,
-) -> rusqlite::Result<rusqlite::CachedStatement<'conn>> {
+) -> rusqlite::Result<PreparedStatement<'conn>> {
     conn.prepare_cached(sql)
 }
 #[cfg(any(test, feature = "test-support"))]
@@ -623,10 +576,15 @@ mod tests {
             CREATE TABLE parent(id INTEGER PRIMARY KEY);
             CREATE TABLE resolution_paths(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
             CREATE TABLE resolution_unit_summary_members(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
-            CREATE TABLE rust_crate_imports(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+            CREATE TABLE rust_package_route_unit_inputs(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
             CREATE TABLE code_units(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+            CREATE TABLE rust_exports(id INTEGER PRIMARY KEY);
+            CREATE TABLE rust_import_targets(id INTEGER PRIMARY KEY);
             CREATE TABLE unit_signatures(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
             CREATE TABLE source_declarations(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+            CREATE TABLE source_java_arenas(id INTEGER PRIMARY KEY);
+            CREATE TABLE source_scala_arenas(id INTEGER PRIMARY KEY);
+            CREATE TABLE source_cpp_arenas(payload_jsonb BLOB);
             CREATE TABLE jvm_external_owners(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);").unwrap();
         StoreWriter::local(conn)
     }
@@ -663,13 +621,94 @@ mod tests {
     }
 
     #[test]
+    fn source_manifest_children_have_an_owner_or_named_exception() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../../../../bifrost-core/migrations/cache/current-schema.sql"
+        ))
+        .unwrap();
+        let exceptions = [
+            // The pre-existing no_update and no_delete triggers protect the
+            // marker while the blob exists; its PK forbids a second insert.
+            "source_declaration_visibility_manifests",
+            // Neither structural table was guarded before M3a; both are
+            // outside the Rust trigger removal and retain that existing gap.
+            "source_structural_facts",
+            "source_structural_recovered_regions",
+        ];
+        let mut stmt = conn
+            .prepare(
+                r#"SELECT DISTINCT schema.name FROM sqlite_schema AS schema
+             JOIN pragma_foreign_key_list(schema.name) AS fk
+             WHERE schema.type = 'table' AND fk."table" = 'source_fact_manifests'
+               AND fk."from" = 'blob_id' AND fk."to" = 'blob_id'
+             ORDER BY schema.name"#,
+            )
+            .unwrap();
+        let missing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .filter(|table| {
+                !SOURCE_FACTS.contains(&table.as_str()) && !exceptions.contains(&table.as_str())
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "source-manifest children lack SourceFacts ownership: {missing:?}"
+        );
+
+        // These blob projections reference blobs directly, so the FK query
+        // above misses them. Publication writes them under BlobRows, which the
+        // authorizer enforces as writer ownership in place of the removed
+        // per-table source-seal triggers.
+        for table in ["rust_exports", "rust_import_targets"] {
+            assert!(BLOB_ROWS.contains(&table));
+        }
+
+        // Rust child tables with an indirect FK are owned by SourceFacts too.
+        // The one blob projection is written before the source-facts scope and
+        // is owned by BlobRows, even though its deferred declaration FK points
+        // at a source-facts child.
+        let mut rust_tables = conn.prepare(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'source_rust_*' ORDER BY name"
+        ).unwrap();
+        let wrong: Vec<String> = rust_tables
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .filter(|table| {
+                if table == "source_rust_item_macros" {
+                    !BLOB_ROWS.contains(&table.as_str())
+                } else {
+                    !SOURCE_FACTS.contains(&table.as_str())
+                }
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "Rust tables have the wrong owner: {wrong:?}"
+        );
+        let blob_parent: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('source_rust_item_macros') WHERE \"table\"='blobs' AND \"from\"='blob_id' AND \"to\"='id')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(
+            blob_parent,
+            "Rust item macro projection must belong to a blob"
+        );
+    }
+
+    #[test]
     fn sealed_family_writes_require_their_owner() {
         let writer = writer();
         for table in [
             "resolution_paths",
             "resolution_unit_summary_members",
-            "rust_crate_imports",
+            "rust_package_route_unit_inputs",
             "code_units",
+            "rust_exports",
+            "rust_import_targets",
             "unit_signatures",
             "source_declarations",
             "jvm_external_owners",
@@ -808,9 +847,11 @@ mod tests {
 
     #[test]
     fn blob_source_and_inventory_families_deny_direct_dynamic_and_batched_writes() {
-        const FAMILIES: [(&str, Owner); 3] = [
+        const FAMILIES: [(&str, Owner); 5] = [
             ("unit_signatures", Owner::BlobRows),
             ("source_declarations", Owner::SourceFacts),
+            ("source_java_arenas", Owner::SourceFacts),
+            ("source_scala_arenas", Owner::SourceFacts),
             ("jvm_external_owners", Owner::JvmExternalInventory),
         ];
         let denied =
@@ -830,6 +871,27 @@ mod tests {
                     .unwrap_err();
             }),
             "source_declarations",
+        );
+        for table in ["source_java_arenas", "source_scala_arenas"] {
+            denied(
+                &writer(),
+                Box::new(move |conn| {
+                    conn.execute(&format!("UPDATE {table} SET id=1"), [])
+                        .unwrap_err();
+                }),
+                table,
+            );
+        }
+        denied(
+            &writer(),
+            Box::new(|conn| {
+                conn.execute(
+                    "UPDATE source_cpp_arenas SET payload_jsonb = payload_jsonb",
+                    [],
+                )
+                .unwrap_err();
+            }),
+            "source_cpp_arenas",
         );
         for (table, owner) in FAMILIES {
             // SQL assembled at run time, as the JVM inventory publication does.
@@ -911,7 +973,7 @@ mod tests {
         for (id, table, owner) in [
             (1, "resolution_paths", Owner::Resolution),
             (2, "resolution_unit_summary_members", Owner::UnitSummary),
-            (3, "rust_crate_imports", Owner::CrateTopology),
+            (3, "rust_package_route_unit_inputs", Owner::CrateTopology),
             (4, "code_units", Owner::BlobRows),
             (5, "unit_signatures", Owner::BlobRows),
             (6, "source_declarations", Owner::SourceFacts),

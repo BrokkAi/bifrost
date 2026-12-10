@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
@@ -7,27 +9,11 @@ const workflow = readFileSync(
   "utf8",
 );
 
-const CRATE_PACKAGES = [
-  "brokk-bifrost-core",
-  "brokk-bifrost-go",
-  "brokk-bifrost-cpp",
-  "brokk-bifrost-js-ts",
-  "brokk-bifrost-jvm",
-  "brokk-bifrost-csharp",
-  "brokk-bifrost-php",
-  "brokk-bifrost-python",
-  "brokk-bifrost-ruby",
-  "brokk-bifrost-rust",
-  "brokk-bifrost-analysis",
-  "brokk-bifrost-tools",
-  "brokk-bifrost-flow",
-  "brokk-bifrost-rql",
-  "brokk-bifrost-policy",
-  "brokk-bifrost-runtime",
-  "brokk-bifrost-semantic-packs",
-  "brokk-bifrost-mcp",
-  "brokk-bifrost",
-];
+const CRATE_PACKAGES = execFileSync(
+  "bash",
+  ["-c", 'source "$1"; printf "%s\\n" "${RELEASE_CRATES[@]}"', "bash", fileURLToPath(new URL("../lib/release-crates.sh", import.meta.url))],
+  { encoding: "utf8" },
+).trim().split("\n");
 
 const NPM_PACKAGES = [
   "@brokkai/bifrost",
@@ -40,6 +26,10 @@ const NPM_PACKAGES = [
   "@brokkai/bifrost-win32-arm64",
   "@brokkai/dsh-plugin-bifrost",
 ];
+
+test("includes the semantic model crate in the release inventory", () => {
+  assert.ok(CRATE_PACKAGES.includes("brokk-bifrost-semantic-model"));
+});
 
 test("is manually resumable and reusable after promotion with an exact tag", () => {
   assert.match(
@@ -164,12 +154,10 @@ test("source metadata check rebinds the downloaded asset directory in its own st
 });
 
 test("checks all crates.io packages with bounded propagation retries", () => {
-  for (const packageName of CRATE_PACKAGES) {
-    assert.ok(
-      workflow.includes(`        ${packageName}\n`),
-      `missing crate package ${packageName}`,
-    );
-  }
+  const block = workflow.match(/      CRATE_PACKAGES: \|\n((?:        [^\n]+\n)+)/u);
+  assert.ok(block, "post-release crate list is present");
+  const actual = block[1].trim().split("\n").map((line) => line.trim());
+  assert.deepEqual(actual, CRATE_PACKAGES, "smoke checks the full release inventory in order");
   assert.match(
     workflow,
     /crates\.io\/api\/v1\/crates\/\$\{crate\}\/\$\{RELEASE_VERSION\}/u,

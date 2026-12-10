@@ -32,6 +32,7 @@ use crate::compact_graph::CompactDirectedGraph;
 use crate::hash::{HashMap, HashSet};
 use crate::path_utils::rel_path_string;
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+use brokk_bifrost_core::analyzer::capabilities::ImportEdgeFactsVisit;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::util::elapsed_ns;
 
@@ -482,18 +483,32 @@ impl SnapshotDerivedLayerCache {
                             return Err(failure);
                         }
                     };
-                    entry.charge(&self.budget, |key| {
-                        let mut heap = RetainedHeap::allocated();
-                        retained_read_key(&mut heap, key);
-                        heap.total()
-                    });
-                    let charged = brokk_bifrost_core::retention_budget::SelfCharged::allocation_charge(&entry).is_charged();
-                    let entry = Arc::new(entry);
-                    if charged {
-                        permit.publish_complete(SharedAllocation::new(Arc::clone(&entry)));
+                    let entry = if entry.retainable_in(
+                        brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Process,
+                    ) {
+                        entry.charge(&self.budget, |key| {
+                            let mut heap = RetainedHeap::allocated();
+                            retained_read_key(&mut heap, key);
+                            heap.total()
+                        });
+                        let charged = brokk_bifrost_core::retention_budget::SelfCharged::allocation_charge(&entry).is_charged();
+                        let entry = Arc::new(entry);
+                        if charged {
+                            permit.publish_complete(SharedAllocation::new(Arc::clone(&entry)));
+                        } else {
+                            permit.publish_request_owned(SharedAllocation::new(Arc::clone(&entry)));
+                        }
+                        entry
                     } else {
-                        permit.publish_request_owned(SharedAllocation::new(Arc::clone(&entry)));
-                    }
+                        // An execution-dependent layer describes this build's
+                        // execution, which a follower of another request does
+                        // not share: abandon the flight so followers retry
+                        // under their own execution (#9737), and keep the
+                        // layer for this caller only.
+                        brokk_bifrost_core::profile_count!("memo.not_retained.process", 1);
+                        drop(permit);
+                        Arc::new(entry)
+                    };
                     if !content_is_current() {
                         return Err(DerivedLayerAcquisition::Unavailable {
                             reason: "derived-layer workspace content changed during publication".to_string(),
@@ -747,6 +762,7 @@ pub fn build_direct_import_topology(
     let ForwardResolution {
         exhausted,
         over_byte_budget: construction_over_budget,
+        provider_incomplete,
         reuse,
     } = request_graph.resolve_complete_for_snapshot(
         analyzer,
@@ -784,6 +800,25 @@ pub fn build_direct_import_topology(
                 } else {
                     DerivedLayerRejectionScope::RequestBudget
                 }),
+                metrics,
+            },
+            fallback: Some(request_graph),
+            reuse,
+        };
+    }
+
+    if provider_incomplete || !request_graph.coverage_complete() {
+        metrics.elapsed_ns = elapsed_ns(started);
+        let over_budget = request_graph.estimated_working_bytes() > maximum_working_bytes;
+        return DirectImportTopologyBuild {
+            outcome: DerivedLayerBuildOutcome::Unavailable {
+                reason: if over_budget {
+                    "direct import topology construction-byte limit exceeded".to_string()
+                } else {
+                    "direct import topology has incomplete source evidence".to_string()
+                },
+                over_budget,
+                rejection_scope: over_budget.then_some(DerivedLayerRejectionScope::SnapshotBudget),
                 metrics,
             },
             fallback: Some(request_graph),
@@ -867,6 +902,7 @@ pub struct RequestLocalDirectImportGraph {
     compact: Option<CompactDirectedGraph<ProjectFile>>,
     unsupported: HashSet<ProjectFile>,
     budget_omitted: HashSet<ProjectFile>,
+    source_inventory: Option<(bool, Vec<ProjectFile>)>,
     all_files: Vec<ProjectFile>,
     analyzed: HashSet<ProjectFile>,
     attempted_files: usize,
@@ -885,6 +921,7 @@ pub struct RequestLocalDirectImportGraph {
 struct ForwardResolution {
     exhausted: bool,
     over_byte_budget: bool,
+    provider_incomplete: bool,
     reuse: ReuseVerdict,
 }
 
@@ -893,8 +930,14 @@ impl ForwardResolution {
         Self {
             exhausted,
             over_byte_budget,
+            provider_incomplete: false,
             reuse,
         }
+    }
+
+    fn with_provider_incomplete(mut self, provider_incomplete: bool) -> Self {
+        self.provider_incomplete = provider_incomplete;
+        self
     }
 }
 
@@ -1132,7 +1175,9 @@ impl RequestLocalDirectImportGraph {
     }
 
     pub fn forward_relation_complete(&self, files: &[ProjectFile]) -> bool {
-        files.iter().all(|file| self.forward.contains_key(file))
+        files
+            .iter()
+            .all(|file| self.forward.contains_key(file) && !self.unsupported.contains(file))
     }
 
     pub fn has_cached_forward(&self, file: &ProjectFile) -> bool {
@@ -1151,6 +1196,12 @@ impl RequestLocalDirectImportGraph {
 
     pub fn is_complete(&self) -> bool {
         self.complete
+    }
+
+    fn coverage_complete(&self) -> bool {
+        self.all_files
+            .iter()
+            .all(|file| self.forward.contains_key(file) || self.unsupported.contains(file))
     }
 
     pub fn unsupported_languages(&self) -> Vec<Language> {
@@ -1183,7 +1234,7 @@ impl RequestLocalDirectImportGraph {
         }
         // A caller of this boolean API cannot carry the verdict yet; the
         // ambient marks still decide for it.
-        let ForwardResolution { exhausted, .. } = self.resolve_all_canonical_files(
+        let outcome = self.resolve_all_canonical_files(
             analyzer,
             token,
             RequestImportResolutionLimits {
@@ -1194,11 +1245,18 @@ impl RequestLocalDirectImportGraph {
                 files_are_canonical: true,
             },
         );
-        if !exhausted {
+        if outcome.provider_incomplete {
+            analyzer.record_query_incomplete(
+                crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "import route evidence unavailable".into(),
+                ),
+            );
+        }
+        if !outcome.exhausted && !outcome.provider_incomplete && self.coverage_complete() {
             self.complete = true;
         }
         self.freeze();
-        exhausted
+        outcome.exhausted
     }
 
     fn resolve_all_canonical_files(
@@ -1234,7 +1292,7 @@ impl RequestLocalDirectImportGraph {
                 files_are_canonical: true,
             },
         );
-        if !outcome.exhausted {
+        if !outcome.exhausted && !outcome.provider_incomplete && self.coverage_complete() {
             self.complete = true;
         }
         outcome
@@ -1249,7 +1307,7 @@ impl RequestLocalDirectImportGraph {
         max_edges: usize,
         cancellation: Option<&CancellationToken>,
     ) -> bool {
-        self.ensure_forward_inner(
+        let outcome = self.ensure_forward_inner(
             analyzer,
             token,
             files,
@@ -1261,10 +1319,15 @@ impl RequestLocalDirectImportGraph {
                 maximum_working_bytes: None,
                 files_are_canonical: false,
             },
-        )
-        // A caller of this boolean API cannot carry the verdict yet; the
-        // ambient marks still decide for it.
-        .exhausted
+        );
+        if outcome.provider_incomplete {
+            analyzer.record_query_incomplete(
+                crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "import route evidence unavailable".into(),
+                ),
+            );
+        }
+        outcome.exhausted
     }
 
     // These inputs identify distinct demand and snapshot state; an envelope would add indirection.
@@ -1314,6 +1377,7 @@ impl RequestLocalDirectImportGraph {
             files_are_canonical,
         } = limits;
         let mut reuse = ReuseVerdict::Content;
+        let mut provider_incomplete = false;
         let previously_omitted = files.iter().any(|file| self.budget_omitted.contains(file));
         self.refused_file_charge = None;
         if !previously_omitted {
@@ -1363,7 +1427,8 @@ impl RequestLocalDirectImportGraph {
         let mut groups: BTreeMap<Language, Vec<ProjectFile>> = BTreeMap::new();
         for file in pending {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return ForwardResolution::new(true, false, reuse);
+                return ForwardResolution::new(true, false, reuse)
+                    .with_provider_incomplete(provider_incomplete);
             }
             if analyzer.import_analysis_provider_for_file(&file).is_some() {
                 groups
@@ -1378,12 +1443,13 @@ impl RequestLocalDirectImportGraph {
                     .is_some_and(|maximum| self.estimated_working_bytes() > maximum)
                 {
                     reuse.join_in(execution_dependent());
-                    return ForwardResolution::new(true, true, reuse);
+                    return ForwardResolution::new(true, true, reuse)
+                        .with_provider_incomplete(provider_incomplete);
                 }
             }
         }
 
-        for grouped_files in groups.values_mut() {
+        for (language, grouped_files) in &mut groups {
             let Some(provider) = grouped_files
                 .first()
                 .and_then(|file| analyzer.import_analysis_provider_for_file(file))
@@ -1391,7 +1457,8 @@ impl RequestLocalDirectImportGraph {
                 continue;
             };
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return ForwardResolution::new(true, false, reuse);
+                return ForwardResolution::new(true, false, reuse)
+                    .with_provider_incomplete(provider_incomplete);
             }
             if let Err(refused) =
                 brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
@@ -1420,9 +1487,52 @@ impl RequestLocalDirectImportGraph {
                         })
                         .collect()
                 });
-            // The provider has now materialized import information for the
-            // whole canonical batch. Charge that real work even if a later
-            // edge-budget check prevents retaining some resolved relations.
+            // The edge cap limits output, not memory; a cap smaller than the
+            // group would stop early and waste whole-group warming. A bounded
+            // construction cannot admit these temporaries.
+            let prefetch_eligible = if selected_for_group.is_empty()
+                && files_fit
+                && !cancellation.is_some_and(CancellationToken::is_cancelled)
+                && maximum_working_bytes.is_none()
+                && max_edges.saturating_sub(self.attempted_edges) >= grouped_files.len()
+                && provider.prefetch_preserves_point_answers()
+                && bulk_infos
+                    .as_ref()
+                    .is_some_and(|infos| grouped_files.iter().all(|file| infos.contains_key(file)))
+                && self
+                    .all_files
+                    .iter()
+                    .filter(|file| crate::analyzer::common::language_for_file(file) == *language)
+                    .count()
+                    == grouped_files.len()
+            {
+                let (inventory_complete, inventory_rows) =
+                    self.source_inventory.get_or_insert_with(|| {
+                        let _advisory =
+                            crate::analyzer::i_analyzer::AnalyzerQueryScope::for_advisory_read(
+                                analyzer,
+                            );
+                        let inventory =
+                            crate::analyzer::i_analyzer::SourceInventoryPreflight::acquire(
+                                analyzer,
+                            );
+                        (inventory.completion.is_complete(), inventory.rows)
+                    });
+                let language_files = || {
+                    inventory_rows.iter().filter(|file| {
+                        crate::analyzer::common::language_for_file(file) == *language
+                    })
+                };
+                *inventory_complete
+                    && language_files().count() == grouped_files.len()
+                    && language_files().collect::<HashSet<_>>()
+                        == grouped_files.iter().collect::<HashSet<_>>()
+            } else {
+                false
+            };
+            // Charge the batch up front for budget stops. The bulk import-info
+            // read is cheap shared work; a suffix left pending by a provider
+            // refusal is charged when a later demand actually resolves it.
             self.attempted_files = self.attempted_files.saturating_add(grouped_files.len());
             let visited_files = Cell::new(0usize);
             let byte_budget_exhausted = Cell::new(false);
@@ -1432,6 +1542,11 @@ impl RequestLocalDirectImportGraph {
             let mut visit_facts =
                 |file: &ProjectFile, facts: Vec<crate::analyzer::ImportedFileEdgeFacts>| {
                     let file_index = visited_files.get();
+                    assert_eq!(
+                        grouped_files.get(file_index),
+                        Some(file),
+                        "import facts are visited in input order"
+                    );
                     visited_files.set(file_index + 1);
                     if cancellation.is_some_and(CancellationToken::is_cancelled) {
                         return false;
@@ -1541,70 +1656,145 @@ impl RequestLocalDirectImportGraph {
             );
             reuse.join_in(byte_budget_reuse.get());
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return ForwardResolution::new(true, false, reuse);
+                return ForwardResolution::new(true, false, reuse)
+                    .with_provider_incomplete(provider_incomplete);
             }
             if byte_budget_exhausted.get() {
-                return ForwardResolution::new(true, true, reuse);
+                return ForwardResolution::new(true, true, reuse)
+                    .with_provider_incomplete(provider_incomplete);
             }
-            if streamed.is_none() {
-                assert_eq!(visited_files.get(), 0);
-                if !selected_for_group.is_empty() {
-                    self.unsupported.extend(grouped_files.iter().cloned());
+            match streamed {
+                ImportEdgeFactsVisit::Complete => {}
+                ImportEdgeFactsVisit::Incomplete { first_unfinished } => {
+                    assert!(first_unfinished < grouped_files.len());
+                    assert_eq!(
+                        first_unfinished,
+                        visited_files.get(),
+                        "the completed prefix was visited exactly once"
+                    );
+                    debug_assert!(
+                        grouped_files[first_unfinished + 1..]
+                            .iter()
+                            .all(|file| !self.budget_omitted.contains(file))
+                    );
+                    self.attempted_files -= grouped_files.len() - first_unfinished - 1;
+                    provider_incomplete = true;
                     self.compact = None;
+                    reuse.join_in(execution_dependent());
+                    if maximum_working_bytes
+                        .is_some_and(|maximum| self.estimated_working_bytes() > maximum)
+                    {
+                        return ForwardResolution::new(true, true, reuse)
+                            .with_provider_incomplete(provider_incomplete);
+                    }
                     continue;
                 }
-                for file in grouped_files.iter() {
-                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                        return ForwardResolution::new(true, false, reuse);
-                    }
-                    let owned_imports;
-                    let imports = if let Some(imports) =
-                        bulk_infos.as_ref().and_then(|infos| infos.get(file))
+                ImportEdgeFactsVisit::Failed { first_unfinished } => {
+                    assert!(first_unfinished < grouped_files.len());
+                    assert_eq!(first_unfinished, visited_files.get());
+                    debug_assert!(
+                        grouped_files[first_unfinished + 1..]
+                            .iter()
+                            .all(|file| !self.budget_omitted.contains(file))
+                    );
+                    self.attempted_files -= grouped_files.len() - first_unfinished - 1;
+                    self.compact = None;
+                    reuse.join_in(execution_dependent());
+                    if maximum_working_bytes
+                        .is_some_and(|maximum| self.estimated_working_bytes() > maximum)
                     {
-                        imports.as_slice()
-                    } else {
-                        owned_imports = provider.import_info_of(token, file);
-                        &owned_imports
-                    };
-                    let imported_edges = provider
-                        .imported_file_edge_provenance_from_infos(file, imports)
-                        .unwrap_or_else(|| {
-                            let targets = crate::analyzer::resolve_imported_files_from_infos(
-                                provider, file, imports,
-                            );
-                            let provenance = if imports.is_empty() {
-                                serde_json::json!({ "kind": "provider_resolved_import_edge" })
-                            } else {
-                                serde_json::json!({
-                                    "kind": "structured_import_facts",
-                                    "facts": imports
-                                })
-                            };
-                            targets
-                                .into_iter()
-                                .map(|target| (target, vec![provenance.clone()]))
-                                .collect()
-                        });
-                    if !visit_facts(
-                        file,
-                        vec![crate::analyzer::ImportedFileEdgeFacts {
-                            import_ordinal: u32::MAX,
-                            edges: imported_edges,
-                        }],
-                    ) {
-                        reuse.join_in(byte_budget_reuse.get());
+                        return ForwardResolution::new(true, true, reuse)
+                            .with_provider_incomplete(provider_incomplete);
+                    }
+                    continue;
+                }
+                ImportEdgeFactsVisit::Unsupported => {
+                    assert_eq!(visited_files.get(), 0);
+                    if !selected_for_group.is_empty() {
+                        self.unsupported.extend(grouped_files.iter().cloned());
+                        self.compact = None;
+                        continue;
+                    }
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return ForwardResolution::new(true, false, reuse)
+                            .with_provider_incomplete(provider_incomplete);
+                    }
+                    if prefetch_eligible {
                         if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                            return ForwardResolution::new(true, false, reuse);
+                            return ForwardResolution::new(true, false, reuse)
+                                .with_provider_incomplete(provider_incomplete);
                         }
-                        if byte_budget_exhausted.get() {
-                            return ForwardResolution::new(true, true, reuse);
+                        let uncancelled = CancellationToken::default();
+                        {
+                            let _advisory =
+                                crate::analyzer::i_analyzer::AnalyzerQueryScope::for_advisory_read(
+                                    analyzer,
+                                );
+                            provider.prefetch_file_dependency_targets(
+                                grouped_files,
+                                bulk_infos.as_ref(),
+                                cancellation.unwrap_or(&uncancelled),
+                            );
                         }
-                        break;
+                    }
+                    for file in grouped_files.iter() {
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            return ForwardResolution::new(true, false, reuse)
+                                .with_provider_incomplete(provider_incomplete);
+                        }
+                        let owned_imports;
+                        let imports = if let Some(imports) =
+                            bulk_infos.as_ref().and_then(|infos| infos.get(file))
+                        {
+                            imports.as_slice()
+                        } else {
+                            owned_imports = provider.import_info_of(token, file);
+                            &owned_imports
+                        };
+                        let imported_edges = provider
+                            .imported_file_edge_provenance_from_infos(file, imports)
+                            .unwrap_or_else(|| {
+                                // This index uses the language-local delegate; cross-language gaps belong to the workspace graph.
+                                let targets = crate::analyzer::resolve_imported_files_from_infos(
+                                    provider, file, imports,
+                                );
+                                let provenance = if imports.is_empty() {
+                                    serde_json::json!({ "kind": "provider_resolved_import_edge" })
+                                } else {
+                                    serde_json::json!({
+                                        "kind": "structured_import_facts",
+                                        "facts": imports
+                                    })
+                                };
+                                targets
+                                    .into_iter()
+                                    .map(|target| (target, vec![provenance.clone()]))
+                                    .collect()
+                            });
+                        if !visit_facts(
+                            file,
+                            vec![crate::analyzer::ImportedFileEdgeFacts {
+                                import_ordinal: u32::MAX,
+                                edges: imported_edges,
+                            }],
+                        ) {
+                            reuse.join_in(byte_budget_reuse.get());
+                            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                                return ForwardResolution::new(true, false, reuse)
+                                    .with_provider_incomplete(provider_incomplete);
+                            }
+                            if byte_budget_exhausted.get() {
+                                return ForwardResolution::new(true, true, reuse)
+                                    .with_provider_incomplete(provider_incomplete);
+                            }
+                            break;
+                        }
                     }
                 }
             }
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return ForwardResolution::new(true, false, reuse);
+                return ForwardResolution::new(true, false, reuse)
+                    .with_provider_incomplete(provider_incomplete);
             }
             if let Some(dependencies) = provider.import_resolution_dependencies_for_ordinals(
                 grouped_files,
@@ -1639,11 +1829,13 @@ impl RequestLocalDirectImportGraph {
                     .is_some_and(|maximum| self.estimated_working_bytes() > maximum)
                 {
                     reuse.join_in(execution_dependent());
-                    return ForwardResolution::new(true, true, reuse);
+                    return ForwardResolution::new(true, true, reuse)
+                        .with_provider_incomplete(provider_incomplete);
                 }
             }
         }
         ForwardResolution::new(exhausted, false, reuse)
+            .with_provider_incomplete(provider_incomplete)
     }
 }
 
@@ -1683,6 +1875,33 @@ mod tests {
                 retained_bytes,
                 ..DerivedLayerBuildMetrics::default()
             },
+        }
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15812: optional import prefetch failures made successful point resolution incomplete"
+    )]
+    #[test]
+    fn optional_import_prefetch_failures_do_not_invalidate_point_results() {
+        use crate::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+
+        for fail_inventory in [true, false] {
+            let mut analyzer = FiniteImports::new(2, &[(0, 1)]);
+            analyzer.fail_inventory_probe = fail_inventory;
+            analyzer.fail_prefetch = !fail_inventory;
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let mut graph = RequestLocalDirectImportGraph::new(&analyzer);
+            assert!(!graph.ensure_complete(&analyzer, scope.token(), 10, 10, None));
+            assert!(graph.is_complete());
+            analyzer.assert_projection(&graph);
+            assert!(scope.read_completion().is_ok());
+            assert!(scope.store_error().is_none());
+            assert_eq!(
+                analyzer.optional_reads.load(Ordering::Relaxed),
+                if fail_inventory { 1 } else { 2 }
+            );
+            assert_eq!(analyzer.calls.load(Ordering::Relaxed), 2);
         }
     }
 
@@ -1750,6 +1969,11 @@ mod tests {
         edges: Vec<(usize, usize)>,
         unsupported: Option<usize>,
         calls: AtomicUsize,
+        incomplete_after: Option<usize>,
+        reported: Mutex<Vec<crate::analyzer::QueryReadIncomplete>>,
+        fail_inventory_probe: bool,
+        fail_prefetch: bool,
+        optional_reads: AtomicUsize,
     }
 
     impl FiniteImports {
@@ -1763,6 +1987,11 @@ mod tests {
                 edges: edges.to_vec(),
                 unsupported: None,
                 calls: AtomicUsize::new(0),
+                incomplete_after: None,
+                reported: Mutex::new(Vec::new()),
+                fail_inventory_probe: false,
+                fail_prefetch: false,
+                optional_reads: AtomicUsize::new(0),
             }
         }
 
@@ -1837,6 +2066,20 @@ mod tests {
     }
 
     impl IAnalyzer for FiniteImports {
+        fn source_file_inventory(&self) -> crate::analyzer::QueryBatch<ProjectFile> {
+            self.optional_reads.fetch_add(1, Ordering::Relaxed);
+            if self.fail_inventory_probe {
+                self.record_query_failure(brokk_bifrost_store_api::error::StoreError::new(
+                    "injected inventory failure",
+                ));
+                crate::analyzer::QueryBatch::incomplete(Vec::new(), 0)
+            } else {
+                crate::analyzer::QueryBatch::complete(self.files.clone(), self.files.len())
+            }
+        }
+        fn record_query_incomplete(&self, reason: crate::analyzer::QueryReadIncomplete) {
+            self.reported.lock().unwrap().push(reason);
+        }
         fn update_with_listing(
             &self,
             _: &std::collections::BTreeSet<ProjectFile>,
@@ -1868,6 +2111,73 @@ mod tests {
     }
 
     impl crate::analyzer::ImportAnalysisProvider for FiniteImports {
+        fn prefetch_preserves_point_answers(&self) -> bool {
+            self.fail_inventory_probe || self.fail_prefetch
+        }
+        fn import_infos_for_files(
+            &self,
+            files: &[ProjectFile],
+        ) -> Option<HashMap<ProjectFile, Vec<crate::analyzer::ImportInfo>>> {
+            Some(
+                files
+                    .iter()
+                    .cloned()
+                    .map(|file| (file, Vec::new()))
+                    .collect(),
+            )
+        }
+        fn prefetch_file_dependency_targets(
+            &self,
+            _: &[ProjectFile],
+            _: Option<&HashMap<ProjectFile, Vec<crate::analyzer::ImportInfo>>>,
+            _: &CancellationToken,
+        ) {
+            self.optional_reads.fetch_add(1, Ordering::Relaxed);
+            if self.fail_prefetch {
+                self.record_query_failure(brokk_bifrost_store_api::error::StoreError::new(
+                    "injected prefetch failure",
+                ));
+            }
+        }
+        fn for_each_import_edge_facts_from_infos(
+            &self,
+            files: &[ProjectFile],
+            _: Option<&HashMap<ProjectFile, Vec<crate::analyzer::ImportInfo>>>,
+            _: &HashMap<ProjectFile, Vec<u32>>,
+            _: Option<&CancellationToken>,
+            visit: &mut dyn FnMut(
+                &ProjectFile,
+                Vec<crate::analyzer::ImportedFileEdgeFacts>,
+            ) -> bool,
+        ) -> ImportEdgeFactsVisit {
+            let Some(incomplete_file) = self.incomplete_after else {
+                return ImportEdgeFactsVisit::Unsupported;
+            };
+            for (index, file) in files.iter().enumerate() {
+                if self.files.get(incomplete_file) == Some(file) {
+                    return ImportEdgeFactsVisit::Incomplete {
+                        first_unfinished: index,
+                    };
+                }
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let edges = self
+                    .edges
+                    .iter()
+                    .filter(|(source, _)| self.files[*source] == *file)
+                    .map(|(_, target)| (self.files[*target].clone(), Vec::new()))
+                    .collect();
+                if !visit(
+                    file,
+                    vec![crate::analyzer::ImportedFileEdgeFacts {
+                        import_ordinal: 0,
+                        edges,
+                    }],
+                ) {
+                    break;
+                }
+            }
+            ImportEdgeFactsVisit::Complete
+        }
         fn imported_code_units_of(
             &self,
             _: &ProjectFile,
@@ -1894,6 +2204,166 @@ mod tests {
                     .collect(),
             )
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "4ade110fd6c1: streamed imports must stop at budget and report later incomplete evidence"
+    )]
+    fn streamed_import_incompleteness_and_budget_stop_are_not_fallbacks() {
+        use crate::analyzer::{AnalyzerQueryScope, QueryScope};
+        let mut analyzer = FiniteImports::new(3, &[(0, 1), (0, 2), (1, 2), (2, 0)]);
+        analyzer.incomplete_after = Some(1);
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let mut speculative = RequestLocalDirectImportGraph::new(&analyzer);
+        let result = speculative.resolve_complete_for_snapshot(
+            &analyzer,
+            scope.token(),
+            10,
+            10,
+            &CancellationToken::default(),
+            u64::MAX,
+        );
+        assert!(result.provider_incomplete && !speculative.is_complete());
+        assert!(
+            analyzer.reported.lock().unwrap().is_empty(),
+            "an optional snapshot must not report its refusal as a query failure"
+        );
+        analyzer.calls.store(0, Ordering::Relaxed);
+        let mut graph = RequestLocalDirectImportGraph::new(&analyzer);
+        assert!(!graph.ensure_forward(&analyzer, scope.token(), &analyzer.files, 3, 10, None));
+        assert_eq!(
+            graph.resolved_files(),
+            2,
+            "the pending suffix is not charged"
+        );
+        assert_eq!(
+            analyzer.calls.load(Ordering::Relaxed),
+            1,
+            "no fallback replays the first file"
+        );
+        assert!(!graph.forward_relation_complete(&analyzer.files));
+        assert!(!graph.reverse_relation_complete());
+        assert!(graph.supports_source(&analyzer.files[0]));
+        assert!(graph.supports_source(&analyzer.files[1]));
+        assert!(graph.unsupported_languages().is_empty());
+        assert!(!graph.has_cached_forward(&analyzer.files[1]));
+        assert!(!graph.has_cached_forward(&analyzer.files[2]));
+        assert_eq!(
+            graph
+                .imports_of(&analyzer.files[0])
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            HashSet::from_iter([analyzer.files[1].clone(), analyzer.files[2].clone()]),
+        );
+        assert!(!graph.ensure_forward(
+            &analyzer,
+            scope.token(),
+            &[analyzer.files[2].clone()],
+            10,
+            10,
+            None
+        ));
+        assert_eq!(
+            graph.imports_of(&analyzer.files[2]),
+            vec![analyzer.files[0].clone()]
+        );
+        assert_eq!(
+            analyzer.calls.load(Ordering::Relaxed),
+            2,
+            "a later healthy source is resolved on demand"
+        );
+        assert_eq!(
+            graph.resolved_files(),
+            3,
+            "later demand charges the pending file"
+        );
+        assert!(!graph.ensure_complete(&analyzer, scope.token(), 10, 10, None));
+        assert!(!graph.is_complete());
+        assert_eq!(
+            graph.importers_of(&analyzer.files[1]),
+            vec![analyzer.files[0].clone()]
+        );
+        assert!(
+            analyzer
+                .reported
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|reason| matches!(
+                    reason,
+                    crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(_)
+                ))
+        );
+        assert!(analyzer.reported.lock().unwrap().iter().any(|reason| reason.execution_cause() == Some(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Provider)));
+
+        drop(scope);
+        analyzer.incomplete_after = None;
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        assert!(!graph.ensure_complete(&analyzer, scope.token(), 10, 10, None));
+        assert!(
+            graph.reverse_relation_complete(),
+            "a successful retry restores complete coverage"
+        );
+        assert_eq!(graph.importers_of(&analyzer.files[2]).len(), 2);
+        drop(scope);
+        analyzer.incomplete_after = Some(0);
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let mut limited_files = RequestLocalDirectImportGraph::new(&analyzer);
+        assert!(limited_files.ensure_forward(
+            &analyzer,
+            scope.token(),
+            &analyzer.files,
+            2,
+            10,
+            None
+        ));
+        assert_eq!(
+            limited_files.resolved_files(),
+            1,
+            "the unvisited suffix is not charged even when the file limit was exceeded"
+        );
+        assert!(!limited_files.has_cached_forward(&analyzer.files[1]));
+        assert!(!limited_files.ensure_forward(
+            &analyzer,
+            scope.token(),
+            &analyzer.files[1..2],
+            2,
+            10,
+            None
+        ));
+        assert!(limited_files.forward_relation_complete(&analyzer.files[1..2]));
+        assert_eq!(limited_files.resolved_files(), 2);
+        drop(scope);
+        analyzer.calls.store(0, Ordering::Relaxed);
+        analyzer.incomplete_after = Some(usize::MAX);
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let mut bounded = RequestLocalDirectImportGraph::new(&analyzer);
+        assert!(bounded.ensure_forward(&analyzer, scope.token(), &analyzer.files, 3, 1, None));
+        assert_eq!(
+            analyzer.calls.load(Ordering::Relaxed),
+            1,
+            "the refused edge stops later fact computation"
+        );
+
+        let mut cap_analyzer = FiniteImports::new(3, &[]);
+        cap_analyzer.incomplete_after = Some(0);
+        let scope = AnalyzerQueryScope::new(&cap_analyzer);
+        let mut limited = RequestLocalDirectImportGraph::new(&cap_analyzer);
+        let cap = limited.estimated_working_bytes().saturating_sub(1);
+        let result = limited.resolve_complete_for_snapshot(
+            &cap_analyzer,
+            scope.token(),
+            3,
+            10,
+            &CancellationToken::default(),
+            cap,
+        );
+        assert!(
+            result.exhausted && result.over_byte_budget,
+            "an incomplete topology must not bypass the tight construction cap"
+        );
+        assert!(!result.reuse.is_content());
     }
 
     #[test]

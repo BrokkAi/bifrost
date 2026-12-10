@@ -15,7 +15,7 @@ WITH RECURSIVE graph(workspace_id, generation, unit_key, summary_id) AS (
   ON child.workspace_id=graph.workspace_id AND child.generation=graph.generation
  AND child.unit_key=dependency.dependency_unit_key
 )
-SELECT json_object('evidence',json_group_array(json(evidence.value)))
+SELECT json_object('evidence',json_group_array(json(evidence.value) ORDER BY evidence.key))
 FROM graph
 CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
  ON gap.summary_id=graph.summary_id

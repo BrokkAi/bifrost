@@ -1,6 +1,6 @@
 ---
 title: Environment Variables
-description: Every environment variable that the bifrost binary, MCP server, policy runner, semantic-pack loader, agent plugins, bifrost-lsp, and install script read.
+description: Every environment variable that the bifrost binary, MCP server, policy runner, semantic-pack loader, agent plugins, and install script read.
 ---
 
 This page lists every environment variable that changes what Bifrost does.
@@ -10,7 +10,7 @@ differential testing, fuzzing, profiling of Bifrost itself, or Bifrost's own
 test suite are not listed.
 
 Most variables on this page are read by the `bifrost` binary. The sections
-[Agent Plugins](#agent-plugins), [Language Server](#language-server), and
+[Agent Plugins](#agent-plugins) and
 [Install Script](#install-script) list variables that other programs read.
 
 No command-line flag has an environment-variable equivalent. For flags, see
@@ -54,7 +54,7 @@ semantic packs for a workspace. That happens in the MCP server, `--tool`,
 | Variable | Values | Default | Effect | Invalid value |
 | --- | --- | --- | --- | --- |
 | `BIFROST_MCP_REQUEST_BUDGET_SECS` | Positive integer number of seconds | Not set: 60 s for most tools, 240 s for `run_policy`, and no budget for `refresh`, `activate_workspace`, `update_paths`, and `get_active_workspace` | One time budget for analyzer admission and execution. Initial workspace preparation returns workspace_not_ready immediately. | The server does not start; exit 1. |
-| `BIFROST_MCP_TASK_TTL_MS` | Integer of 1 or more, in milliseconds | `600000` (10 minutes) | Lifetime and execution deadline of an MCP task for `run_policy`. | Ignored with a warning on stderr; the default applies. |
+| `BIFROST_MCP_TASK_TTL_MS` | Integer of 1 or more, in milliseconds | `600000` (10 minutes) | Work deadline of an MCP task for `run_policy`. Advertised `ttlMs` adds one second for recording the final result. If readiness runs out, the task completes with `workspace_not_ready`; resubmit it. | Ignored with a warning on stderr; the default applies. |
 | `BIFROST_MCP_FILE_WATCHER` | `on` or `off` | `on` | `off` stops the server from watching workspace files. Call the `refresh` tool after edits. | The server does not start; exit 1. |
 | `BIFROST_MCP_LOG` | `off`, `error`, `warn`, `info`, `debug`, or `trace` | `warn` | Level of MCP protocol diagnostics written to stderr. | The server does not start; exit 1. |
 | `BIFROST_WORKSPACE_SEMANTIC_MODELS` | `on`, `1`, `enabled`, `off`, `0`, or `disabled` | Off | Load reviewed workspace models from `.bifrost/semantic-models/` when a workspace binds. While it is unset and the directory exists, `query_code` answers that can depend on semantic models carry an advisory `workspace_semantic_models_not_loaded` diagnostic; `off` keeps the default without it. | Semantic-pack activation is unavailable for the session, with a message on stderr. |
@@ -115,17 +115,6 @@ either `BIFROST_OPEN_SEMANTIC_PACK_BUNDLE` or
 automatic acquisition. If neither is set, the binary supplies both roots from
 its verified cache; it does not overwrite an explicit
 `BIFROST_SEMANTIC_PACK_CACHE_ROOT`.
-
-## Language Server
-
-The separate `bifrost-lsp` program reads these variables. The `bifrost`
-binary does not. The VS Code extension sets them from its settings. See
-[LSP Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md).
-
-| Variable | Effect |
-| --- | --- |
-| `BIFROST_LSP_DEBUG` | `1` logs the start and end of every LSP request and notification. |
-| `BIFROST_LSP_SLOW_MS` | Logs LSP requests and notifications that take at least this many milliseconds. |
 
 ## Install Script
 

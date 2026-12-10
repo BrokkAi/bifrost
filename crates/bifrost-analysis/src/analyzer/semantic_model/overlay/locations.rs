@@ -1,7 +1,7 @@
 //! Locations supplied by the eager analyzer or a build's authored anchors.
 
 use super::*;
-use brokk_bifrost_semantic::analyzer::semantic_model::validate::is_canonical_relative_path;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::validate::is_canonical_relative_path;
 
 /// Lazy record projection needs source translation only for Source locators.
 #[doc(hidden)]
@@ -220,7 +220,15 @@ impl SourceLocationInputs {
                 continue;
             }
             if let Some((types, members, _)) = shard.decoded().payload().declaration_facts() {
+                let hidden_ids: HashSet<_> = types
+                    .iter()
+                    .filter(|record| record.jvm_hierarchy_only.is_some())
+                    .map(|record| record.id.as_str())
+                    .collect();
                 for record in types {
+                    if hidden_ids.contains(record.id.as_str()) {
+                        continue;
+                    }
                     locators.insert(
                         (
                             shard.manifest.semantic_sha256.as_str(),
@@ -231,6 +239,9 @@ impl SourceLocationInputs {
                     );
                 }
                 for record in members {
+                    if hidden_ids.contains(record.owner.as_str()) {
+                        continue;
+                    }
                     locators.insert(
                         (
                             shard.manifest.semantic_sha256.as_str(),

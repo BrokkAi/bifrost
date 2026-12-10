@@ -9,6 +9,7 @@ pub(crate) struct VersionedRelation {
     pub id_column: &'static str,
     pub key_column: &'static str,
     pub output_digest_column: &'static str,
+    pub preserve_predecessor_inputs: bool,
 }
 
 pub(crate) enum PublicationOutcome {
@@ -75,6 +76,7 @@ impl VersionedRelation {
             id_column,
             key_column,
             output_digest_column,
+            preserve_predecessor_inputs,
         } = self;
         if cancellation.is_cancelled() {
             return Ok(PublicationOutcome::Cancelled);
@@ -84,13 +86,20 @@ impl VersionedRelation {
         };
         // The immediate transaction observes the winner of any concurrent
         // publication before deciding cutoff or closing its open row.
-        let current: Option<(i64, Vec<u8>, i64)> = tx.query_row(
-            &format!("SELECT {id_column},{output_digest_column},valid_from FROM {table} WHERE {key_column}=?1 AND valid_until IS NULL"),
-            [key], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        let current = tx.query_row(
+            &format!("SELECT {id_column},{output_digest_column},valid_from,input_digest FROM {table} WHERE {key_column}=?1 AND valid_until IS NULL"),
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, i64>(2)?, row.get::<_, Vec<u8>>(3)?)),
         ).optional()?;
-        if let Some((row_id, digest, valid_from)) = current {
+        if let Some((row_id, digest, valid_from, current_input)) = current {
             assert!(valid_from <= revision, "cannot replace a later publication");
-            if digest == output_digest {
+            if digest == output_digest
+                && (!preserve_predecessor_inputs
+                    || current_input == input_digest
+                    || valid_from == revision)
+            {
+                // A later revision with new inputs needs its own proof, even
+                // when the output has not changed. Keep the predecessor's
+                // digest valid for readers pinned before the publication.
                 let changed = tx.execute(
                     &format!("UPDATE {table} SET input_digest=?2 WHERE {id_column}=?1 AND valid_until IS NULL AND input_digest<>?2"),
                     params![row_id, input_digest],
@@ -102,7 +111,7 @@ impl VersionedRelation {
                 }
                 return Ok(PublicationOutcome::Unchanged { key, row_id });
             }
-            close_open_interval_in_tx(tx, table, id_column, row_id, revision)?;
+            close_open_intervals_in_tx(tx, table, id_column, &[row_id], revision)?;
         }
         let row_id = insert(tx, key)?;
         if !write_children(tx, row_id)? || cancellation.is_cancelled() {
@@ -141,25 +150,93 @@ impl VersionedRelation {
     }
 }
 
-/// Close a selected interval by its row identity inside the owning writer
-/// transaction. Composite-key relations first seek their row with that key.
-pub(crate) fn close_open_interval_in_tx(
+/// Close selected open intervals by row identity inside the owning writer
+/// transaction. Composite-key relations, and batch writers that cut off
+/// unchanged rows against one read of a partition, first select their open
+/// rows by key in that transaction.
+pub(crate) fn close_open_intervals_in_tx(
     tx: &Transaction<'_>,
     table: &'static str,
     id_column: &'static str,
-    row_id: i64,
+    row_ids: &[i64],
     revision: i64,
 ) -> Result<()> {
-    assert_eq!(tx.execute(
-        &format!("UPDATE {table} SET valid_until=?2 WHERE {id_column}=?1 AND valid_until IS NULL AND valid_from<=?2"),
-        params![row_id, revision],
-    )?,1,"one selected open interval closes by compare-and-swap");
+    let mut close = tx.prepare_cached(&format!(
+        "UPDATE {table} SET valid_until=?2 WHERE {id_column}=?1 AND valid_until IS NULL AND valid_from<=?2"
+    ))?;
+    for row_id in row_ids {
+        assert_eq!(
+            close.execute(params![row_id, revision])?,
+            1,
+            "one selected open interval closes by compare-and-swap"
+        );
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: equal Go outputs with new inputs leave the predecessor proof intact"
+    )]
+    fn equal_output_cannot_rewrite_a_pinned_predecessor_digest() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE versions(id INTEGER PRIMARY KEY,key INTEGER NOT NULL,valid_from INTEGER NOT NULL,valid_until INTEGER,input_digest BLOB,output_digest BLOB);
+             CREATE UNIQUE INDEX opened ON versions(key) WHERE valid_until IS NULL;
+             INSERT INTO versions VALUES(1,1,1,NULL,x'01',x'07');",
+        ).unwrap();
+        let relation = VersionedRelation {
+            table: "versions",
+            id_column: "id",
+            key_column: "key",
+            output_digest_column: "output_digest",
+            preserve_predecessor_inputs: true,
+        };
+        let tx = conn.transaction().unwrap();
+        let outcome = relation
+            .publish_in_tx(
+                &tx,
+                2,
+                &[2],
+                &[7],
+                &CancellationToken::new(),
+                |_| Ok(Some(1)),
+                |tx, key| {
+                    tx.execute(
+                        "INSERT INTO versions VALUES(2,?1,2,NULL,x'02',x'07')",
+                        [key],
+                    )?;
+                    Ok(2)
+                },
+                |_, _| Ok(true),
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            PublicationOutcome::Published { row_id: 2, .. }
+        ));
+        let old: (Vec<u8>, i64) = tx
+            .query_row(
+                "SELECT input_digest,valid_until FROM versions WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(old, (vec![1], 2));
+        tx.rollback().unwrap();
+        let old: (Vec<u8>, Option<i64>) = conn
+            .query_row(
+                "SELECT input_digest,valid_until FROM versions WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(old, (vec![1], None));
+    }
 
     #[test]
     fn caller_rollback_restores_interval_and_other_publication_rows() {
@@ -170,6 +247,7 @@ mod tests {
             id_column: "id",
             key_column: "key",
             output_digest_column: "output_digest",
+            preserve_predecessor_inputs: false,
         };
         let cancellation = CancellationToken::new();
         {

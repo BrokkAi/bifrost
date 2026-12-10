@@ -23,10 +23,10 @@ use brokk_bifrost_core::analyzer::structural::facts::StructuralFactRows;
 use super::kinds::{NormalizedKind, Role};
 use super::occurrences::OccurrenceRole;
 use super::provider::LiveRegistration;
-use crate::analyzer::Range;
 use crate::analyzer::canonical_hash::CanonicalHasher;
 use crate::analyzer::semantic::ContentIdentity;
 use crate::analyzer::semantic::ids::StableDigest;
+use crate::analyzer::{Language, Range};
 use crate::compact_graph::{CompactRows, CompactRowsBuilder};
 use crate::text_utils::compute_line_starts;
 use brokk_bifrost_core::analyzer::structural::callable::{
@@ -130,14 +130,19 @@ impl RecoveredRegion {
     /// whose every kind is statement-level is hidden only by a region inside
     /// a callable. A selection with any other kind, or with no kind
     /// constraint, is hidden by every region. A region whose containment the
-    /// store has not answered may be inside a callable.
-    pub fn may_hide(&self, kinds: &[NormalizedKind]) -> bool {
+    /// store has not answered may be inside a callable. PHP allows executable
+    /// statements at file scope and normalizes ternary expressions as `If`,
+    /// so outside-callable recovery cannot exclude any selected PHP kind.
+    pub fn may_hide(&self, kinds: &[NormalizedKind], language: Language) -> bool {
         if !kinds.is_empty()
             && kinds
                 .iter()
                 .all(|kind| *kind == NormalizedKind::SyntaxError)
         {
             return false;
+        }
+        if language == Language::Php {
+            return true;
         }
         let statement_level =
             !kinds.is_empty() && kinds.iter().all(|kind| kind.is_statement_level());
@@ -596,6 +601,8 @@ impl FileFacts {
                         .collect::<Result<Vec<_>, _>>()?,
                     subtree_end: node.subtree_end,
                     call_site: node.call_site.as_ref().map(|facts| PersistedCallSite {
+                        callee_name_fixed_by_method_syntax: facts
+                            .callee_name_fixed_by_method_syntax,
                         call_kind: facts.call_kind.map(|kind| kind.code()),
                         coverage: facts.coverage.code(),
                         continues_callee_groups: facts.continues_callee_groups,
@@ -837,6 +844,8 @@ impl FileFacts {
                 .call_site
                 .map(|facts| {
                     Ok::<_, StructuralFactsPersistenceError>(CallSiteFacts {
+                        callee_name_fixed_by_method_syntax: facts
+                            .callee_name_fixed_by_method_syntax,
                         call_kind: facts
                             .call_kind
                             .map(|kind| {
@@ -1341,9 +1350,9 @@ mod tests {
         PersistedSpan, RoleTarget, Span,
     };
 
-    use crate::analyzer::Range;
     use crate::analyzer::structural::kinds::{NormalizedKind, Role};
     use crate::analyzer::structural::occurrences::OccurrenceRole;
+    use crate::analyzer::{Language, Range};
     use crate::compact_graph::{CompactRows, CompactRowsBuilder};
     use brokk_bifrost_core::analyzer::structural::callable::{
         CallKind, CallShapeCoverage, CallSiteFacts, CalleeSpelling,
@@ -1429,6 +1438,7 @@ mod tests {
                 extra_names: Vec::new(),
                 subtree_end: 2,
                 call_site: Some(CallSiteFacts {
+                    callee_name_fixed_by_method_syntax: true,
                     callee_provenance: None,
                     call_kind: Some(CallKind::Method),
                     coverage: CallShapeCoverage::Partial,
@@ -1511,6 +1521,26 @@ mod tests {
             occurrence_roles.finish(),
             Vec::new(),
         )
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19880: element coverage could not be decoded and persisted"
+    )]
+    fn persisted_element_coverage_and_old_rows_round_trip() {
+        let fixture = relational_fixture();
+        let mut rows = fixture.persisted_rows().unwrap();
+        rows.nodes[0].kind = NormalizedKind::CollectionLiteral.code();
+        let old = FileFacts::from_persisted_rows(fixture.source().into(), rows.clone()).unwrap();
+        assert_eq!(old.role_coverage(0, Role::Element), None);
+        rows.role_coverage
+            .push((0, Role::Element.code(), 1, Some(vec![0, 1])));
+        let hydrated = FileFacts::from_persisted_rows(fixture.source().into(), rows).unwrap();
+        let persisted = hydrated.persisted_rows().unwrap();
+        assert_eq!(
+            persisted.role_coverage,
+            vec![(0, Role::Element.code(), 1, Some(vec![0, 1]))]
+        );
     }
 
     #[test]
@@ -1717,8 +1747,8 @@ mod tests {
             let unknown = parsed.recovered_regions()[0];
             assert_eq!(unknown.inside_callable, None);
             assert_eq!(unknown.range.start_byte, span.start_byte);
-            assert!(unknown.may_hide(&[NormalizedKind::Return]));
-            assert!(!unknown.may_hide(&[NormalizedKind::SyntaxError]));
+            assert!(unknown.may_hide(&[NormalizedKind::Return], Language::Kotlin));
+            assert!(!unknown.may_hide(&[NormalizedKind::SyntaxError], Language::Kotlin));
             for contained in [false, true] {
                 let rows = super::PersistedStructuralFacts {
                     source_bytes: parsed.source().len() as u32,
@@ -1737,11 +1767,35 @@ mod tests {
                 let hydrated =
                     FileFacts::from_persisted_rows(parsed.source().into(), rows).unwrap();
                 assert_eq!(
-                    hydrated.recovered_regions()[0].may_hide(&[NormalizedKind::Return]),
+                    hydrated.recovered_regions()[0]
+                        .may_hide(&[NormalizedKind::Return], Language::Kotlin),
                     contained
                 );
             }
         }
+    }
+
+    #[test]
+    fn php_outside_callable_recovery_can_hide_statements_and_ternaries() {
+        let region = super::RecoveredRegion {
+            range: Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                end_line: 1,
+            },
+            inside_callable: Some(false),
+        };
+        for kind in [
+            NormalizedKind::If,
+            NormalizedKind::Return,
+            NormalizedKind::WhileLoop,
+        ] {
+            assert!(region.may_hide(&[kind], Language::Php));
+            assert!(!region.may_hide(&[kind], Language::Kotlin));
+        }
+        assert!(!region.may_hide(&[NormalizedKind::SyntaxError], Language::Php));
+        assert!(region.may_hide(&[], Language::Php));
     }
 
     #[cfg(test)]

@@ -9,11 +9,12 @@ use super::demand_closure::*;
 use super::package_context::SelectedPackageRows;
 use super::*;
 use crate::analyzer::resolution::{
-    DemandMemberSelectionRequest, DemandReferenceKey, DemandRootUnavailableReason,
-    EndpointSignature, FactResolutionAnswer, SharedNameInterner,
+    DemandMemberSelectionRequest, DemandReferenceKey, EndpointSignature, FactResolutionAnswer,
+    SharedNameInterner,
 };
 use crate::analyzer::store::WorkspaceSnapshotId;
 use crate::analyzer::store::resolution_lexical::NodeSourceScopes;
+use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -148,8 +149,9 @@ struct CSharpCallerDemand;
 struct CSharpDemandInstaller;
 
 /// Point-owned C# construction over the selected compilation and held connection.
-pub const CSHARP_DEMAND_INSTALLER: NativeDemandInstaller =
-    NativeDemandInstaller(&CSharpDemandInstaller);
+pub const CSHARP_DEMAND_INSTALLER: NativeDemandInstaller = NativeDemandInstaller::new_opaque(
+    &crate::analyzer::store::resolution_operation::StoreDemandInstaller(&CSharpDemandInstaller),
+);
 
 impl DemandInstall for CSharpDemandInstaller {
     fn pre_admit(&self, ready: &ReadySelectedResolution<'_, '_>) -> Result<bool> {
@@ -205,10 +207,9 @@ impl DemandInstall for CSharpDemandInstaller {
         let evidence = format!("method group {groups:?}; explicit base list {bases:?}");
         let mut hash = CanonicalHasher::new(b"csharp-method-applicability:v1");
         hash.field("evidence", evidence.as_bytes());
-        let reason = ready.context_identities.named_semantic(
+        let reason = ready.context_identities.named_unaudited_semantic(
             hash.finish(),
-            "csharp_method_applicability_unmodeled",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::CsharpMethodApplicabilityUnmodeled,
             &evidence,
         );
         Ok(ResolutionCompletion::incomplete([
@@ -529,6 +530,7 @@ type CSharpPlacementAnswer = (String, HashSet<SemanticId>);
 
 struct CSharpHalf<'a, 'store, 'input> {
     rules: &'a CSharpRules<'a, 'store, 'input>,
+    reads: &'a dyn super::demand_closure::PollDemandReads,
     source: &'a SourceHalf,
     fragment: BindingFragmentId,
     scope: ResolutionScopeId,
@@ -550,27 +552,11 @@ impl<'store, 'input> DemandRules for CSharpRules<'_, 'store, 'input> {
         Self: 'a;
     type PreparationKey = ();
     type Certificate = ();
-    fn describe_source(
-        &mut self,
-        endpoint: &EndpointSignature,
-        source: Option<super::source_demand::SourceDemandKey>,
-        halves: Vec<SelectedRootPathHalf>,
-        completion: ResolutionCompletion,
-    ) -> Result<Read<Admission>> {
-        Ok(match source {
-            Some(source) => Read::ready(Admission::SourceOwned(RootFrame::positioned(
-                endpoint, source, halves,
-            ))),
-            None => Read::Unavailable {
-                reason: DemandRootUnavailableReason::MissingSourceProvenance,
-                completion,
-            },
-        })
-    }
     fn admit_endpoint(
         &mut self,
         endpoint: &EndpointSignature,
         retained_completion: Option<&ResolutionCompletion>,
+        _reads: &dyn super::demand_closure::PollDemandReads,
     ) -> Result<Read<EndpointAdmission>> {
         if let Some(completion) = retained_completion {
             return Ok(Read::ready(EndpointAdmission::Ready(completion.clone())));
@@ -625,6 +611,8 @@ impl<'store, 'input> DemandRules for CSharpRules<'_, 'store, 'input> {
         scopes: &'a NodeSourceScopes,
         _lexical: &'a dyn HalfSource,
         _inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &'a dyn super::demand_closure::PollDemandReads,
     ) -> Result<HalfRowsOutcome<Self::Half<'a>>> {
         if self.cancellation.is_cancelled() {
             return Ok(HalfRowsOutcome::Stopped);
@@ -676,10 +664,9 @@ impl<'store, 'input> DemandRules for CSharpRules<'_, 'store, 'input> {
                     evidence.join("; "),
                     record.persisted_relative_path()
                 );
-                let reason = self.ready.context_identities.named_semantic(
+                let reason = self.ready.context_identities.named_unaudited_semantic(
                     hash.finish(),
-                    "csharp_compilation_usings_incomplete",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::CsharpCompilationUsingsIncomplete,
                     &evidence,
                 );
                 self.external_gaps
@@ -725,10 +712,9 @@ impl<'store, 'input> DemandRules for CSharpRules<'_, 'store, 'input> {
                     hash.field("gap_code", gap.code.as_bytes());
                     hash.field("gap_path", gap.path.as_bytes());
                 }
-                let reason = self.ready.context_identities.named_semantic(
+                let reason = self.ready.context_identities.named_unaudited_semantic(
                     hash.finish(),
-                    "csharp_compilation_usings_incomplete",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::CsharpCompilationUsingsIncomplete,
                     &evidence,
                 );
                 self.external_gaps
@@ -751,10 +737,9 @@ impl<'store, 'input> DemandRules for CSharpRules<'_, 'store, 'input> {
                         "compilation {:?} inventory is open: {} at {}: {}",
                         inventory.project_path, gap.code, gap.path, gap.evidence
                     );
-                    let reason = self.ready.context_identities.named_semantic(
+                    let reason = self.ready.context_identities.named_unaudited_semantic(
                         hash.finish(),
-                        "csharp_compilation_usings_incomplete",
-                        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                        brokk_bifrost_store_api::resolution::FrozenLabel::CsharpCompilationUsingsIncomplete,
                         &evidence,
                     );
                     self.external_gaps
@@ -769,11 +754,11 @@ impl<'store, 'input> DemandRules for CSharpRules<'_, 'store, 'input> {
                 | ResolutionRootImportAnchor::Absolute
                 | ResolutionRootImportAnchor::AliasQualified
         ) {
-            Some("csharp_source_anchor_unmodeled")
+            Some(brokk_bifrost_store_api::resolution::FrozenLabel::CsharpSourceAnchorUnmodeled)
         } else if source.is_import {
-            Some("csharp_source_import_unmodeled")
+            Some(brokk_bifrost_store_api::resolution::FrozenLabel::CsharpSourceImportUnmodeled)
         } else if source.demand.namespace() != ResolutionNamespace::Type {
-            Some("csharp_member_access_unmodeled")
+            Some(brokk_bifrost_store_api::resolution::FrozenLabel::CsharpMemberAccessUnmodeled)
         } else {
             None
         };
@@ -792,10 +777,9 @@ impl<'store, 'input> DemandRules for CSharpRules<'_, 'store, 'input> {
                 source.demand.namespace(),
                 source.demand.spelling()
             );
-            let reason = self.ready.context_identities.named_semantic(
+            let reason = self.ready.context_identities.named_unaudited_semantic(
                 hash.finish(),
                 label,
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
                 &evidence,
             );
             OpenHalf::new(ResolutionCompletion::incomplete([
@@ -804,6 +788,7 @@ impl<'store, 'input> DemandRules for CSharpRules<'_, 'store, 'input> {
         });
         Ok(HalfRowsOutcome::Rows(CSharpHalf {
             rules: self,
+            reads: _reads,
             source,
             fragment: *fragment,
             scope: *scope,
@@ -1210,12 +1195,15 @@ impl HalfRules for CSharpHalf<'_, '_, '_> {
                         hash.field("mount", &alias.fragment.ordinal().to_le_bytes());
                         hash.field("compilation", &alias.compilation_id.to_le_bytes());
                         hash.field("source", &self.source.token.get().to_le_bytes());
-                        let reason = self.rules.ready.context_identities.named_semantic(
-                            hash.finish(),
-                            "csharp_alias_cycle",
-                            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-                            "cyclic using alias target",
-                        );
+                        let reason = self
+                            .rules
+                            .ready
+                            .context_identities
+                            .named_unaudited_semantic(
+                                hash.finish(),
+                                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpAliasCycle,
+                                "cyclic using alias target",
+                            );
                         resolved.insert(
                             alias.key(),
                             (
@@ -1492,12 +1480,15 @@ impl HalfRules for CSharpHalf<'_, '_, '_> {
             let mut hash = CanonicalHasher::new(b"csharp-external-unindexed:v1");
             hash.field("source", &self.source.token.get().to_le_bytes());
             hash.field("scope", &self.scope.get().to_le_bytes());
-            let reason = self.rules.ready.context_identities.named_semantic(
-                hash.finish(),
-                "csharp_external_unindexed",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-                &evidence,
-            );
+            let reason = self
+                .rules
+                .ready
+                .context_identities
+                .named_unaudited_semantic(
+                    hash.finish(),
+                    brokk_bifrost_store_api::resolution::FrozenLabel::CsharpExternalUnindexed,
+                    &evidence,
+                );
             self.rules
                 .external_gaps
                 .borrow_mut()
@@ -1513,7 +1504,9 @@ impl HalfRules for CSharpHalf<'_, '_, '_> {
     }
     fn empty_placement(
         &mut self,
+        _: &Self::Placement,
         facts: &PlacementFacts<Self::Target>,
+        _: bool,
         observation: &mut HalfObservation,
     ) -> Result<()> {
         observation.completion = observation.completion.combine(&facts.completion);
@@ -1530,7 +1523,11 @@ impl CSharpHalf<'_, '_, '_> {
         scope: ResolutionScopeId,
         evidence: &str,
     ) -> Read<Option<DemandMemberSelectionRequest>> {
-        let reason = self.record_obligation(scope, "csharp_inherited_types_unmodeled", evidence);
+        let reason = self.record_obligation(
+            scope,
+            brokk_bifrost_store_api::resolution::FrozenLabel::CsharpInheritedTypesUnmodeled,
+            evidence,
+        );
         // An open simple-name tier retains its reason while outer lexical
         // tiers may still supply best-effort candidates.
         Read::Ready {
@@ -1685,12 +1682,15 @@ impl CSharpHalf<'_, '_, '_> {
                 hash.field("target", &target.get().to_le_bytes());
             }
         }
-        let reason = self.rules.ready.context_identities.named_semantic(
-            hash.finish(),
-            "csharp_compilation_usings_incomplete",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-            &format!("compilation answers disagree: {ordered:?}"),
-        );
+        let reason = self
+            .rules
+            .ready
+            .context_identities
+            .named_unaudited_semantic(
+                hash.finish(),
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpCompilationUsingsIncomplete,
+                &format!("compilation answers disagree: {ordered:?}"),
+            );
         Some(reason)
     }
     fn record_target(&self, placement: &CSharpUnitPlacement, definition: SemanticId) {
@@ -1852,10 +1852,13 @@ impl CSharpHalf<'_, '_, '_> {
                 .map(|segment| segment.spelling())
                 .collect::<Vec<_>>()
                 .join(".");
-            let reason = self.rules.ready.context_identities.named_semantic(
+            let reason = self
+                .rules
+                .ready
+                .context_identities
+                .named_unaudited_semantic(
                 hash.finish(),
-                "csharp_compilation_usings_incomplete",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpCompilationUsingsIncomplete,
                 &format!(
                     "using target {route} does not settle to one namespace or type: {locations:?}"
                 ),
@@ -2024,7 +2027,7 @@ impl CSharpHalf<'_, '_, '_> {
                         scope,
                         &namespace_path,
                         lookup,
-                        "csharp_compilation_usings_incomplete",
+                        brokk_bifrost_store_api::resolution::FrozenLabel::CsharpCompilationUsingsIncomplete,
                         "compilation metadata using inventory is incomplete",
                     ));
                 }
@@ -2049,7 +2052,7 @@ impl CSharpHalf<'_, '_, '_> {
                     scope,
                     &namespace_path,
                     lookup,
-                    "csharp_compilation_usings_incomplete",
+                    brokk_bifrost_store_api::resolution::FrozenLabel::CsharpCompilationUsingsIncomplete,
                     "compilation metadata using inventory is unavailable",
                 ));
             }
@@ -2104,12 +2107,12 @@ impl CSharpHalf<'_, '_, '_> {
             )?;
         let diagnostic = if extern_count > 0 && has_alias {
             Some((
-                "csharp_alias_conflict",
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpAliasConflict,
                 "CS1537: extern and using aliases conflict",
             ))
         } else if extern_count > 0 {
             Some((
-                "csharp_extern_alias_unindexed",
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpExternAliasUnindexed,
                 "extern alias provider inventory is unindexed",
             ))
         } else if tier
@@ -2118,12 +2121,12 @@ impl CSharpHalf<'_, '_, '_> {
             .any(|location| matches!(location, RouteLocation::Owner { .. }))
         {
             Some((
-                "csharp_alias_qualified_type",
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpAliasQualifiedType,
                 "CS0431: a type alias cannot qualify ::",
             ))
         } else if tier.edges.len() > 1 {
             Some((
-                "csharp_alias_ambiguous",
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpAliasAmbiguous,
                 "alias does not denote one namespace",
             ))
         } else {
@@ -2259,7 +2262,7 @@ impl CSharpHalf<'_, '_, '_> {
                     // deferred nested lookup through source-defined implicit roots.
                     self.record_obligation(
                         scope,
-                        "csharp_inherited_types_unmodeled",
+                        brokk_bifrost_store_api::resolution::FrozenLabel::CsharpInheritedTypesUnmodeled,
                         &format!(
                             "{}: {} may be inherited by type {}",
                             mount.persisted_relative_path(),
@@ -2278,7 +2281,7 @@ impl CSharpHalf<'_, '_, '_> {
             // with warning CS0436.
             self.record_obligation(
                 scope,
-                "csharp_external_unindexed",
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpExternalUnindexed,
                 &format!(
                     "{}: {} is not declared in {}",
                     mount.persisted_relative_path(),
@@ -2397,7 +2400,7 @@ impl CSharpHalf<'_, '_, '_> {
                         scope,
                         namespace,
                         lookup,
-                        "csharp_compilation_usings_incomplete",
+                        brokk_bifrost_store_api::resolution::FrozenLabel::CsharpCompilationUsingsIncomplete,
                         "compilation metadata using inventory is incomplete",
                     ));
                 }
@@ -2464,7 +2467,7 @@ impl CSharpHalf<'_, '_, '_> {
                 scope,
                 namespace,
                 lookup,
-                "csharp_external_unindexed",
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpExternalUnindexed,
                 "using imports may have unindexed competing types",
             ));
         }
@@ -2486,7 +2489,7 @@ impl CSharpHalf<'_, '_, '_> {
         scope: ResolutionScopeId,
         namespace: &[String],
         lookup: &ResolutionLookupSemanticRecipe,
-        label: &'static str,
+        label: brokk_bifrost_store_api::resolution::FrozenLabel,
         detail: &str,
     ) -> ResolutionCompletion {
         let mut hash = CanonicalHasher::new(b"csharp-using-obligation:v1");
@@ -2494,7 +2497,7 @@ impl CSharpHalf<'_, '_, '_> {
         hash.field("scope", &scope.get().to_le_bytes());
         hash.field("compilation", &placement.compilation_id.to_le_bytes());
         hash.field("lookup", &lookup.name_digest());
-        hash.field("label", label.as_bytes());
+        hash.field("label", label.label().as_bytes());
         let evidence = format!(
             "{} for {} at {}",
             detail,
@@ -2505,12 +2508,11 @@ impl CSharpHalf<'_, '_, '_> {
                 format!("namespace {}", namespace.join("."))
             }
         );
-        let reason = self.rules.ready.context_identities.named_semantic(
-            hash.finish(),
-            label,
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-            &evidence,
-        );
+        let reason = self
+            .rules
+            .ready
+            .context_identities
+            .named_unaudited_semantic(hash.finish(), label, &evidence);
         let mut gaps = self.rules.using_gaps.borrow_mut();
         if !gaps
             .iter()
@@ -2530,25 +2532,24 @@ impl CSharpHalf<'_, '_, '_> {
     fn record_obligation(
         &self,
         scope: ResolutionScopeId,
-        label: &'static str,
+        label: brokk_bifrost_store_api::resolution::FrozenLabel,
         evidence: &str,
     ) -> SemanticId {
-        if label == "csharp_external_unindexed" {
+        if label == brokk_bifrost_store_api::resolution::FrozenLabel::CsharpExternalUnindexed {
             self.rules
                 .external_observations
                 .set(self.rules.external_observations.get() + 1);
         }
         let mut hash = CanonicalHasher::new(b"csharp-lookup-obligation:v1");
-        hash.field("label", label.as_bytes());
+        hash.field("label", label.label().as_bytes());
         hash.field("source", &self.source.token.get().to_le_bytes());
         hash.field("scope", &scope.get().to_le_bytes());
         hash.field("evidence", evidence.as_bytes());
-        let reason = self.rules.ready.context_identities.named_semantic(
-            hash.finish(),
-            label,
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-            evidence,
-        );
+        let reason = self
+            .rules
+            .ready
+            .context_identities
+            .named_unaudited_semantic(hash.finish(), label, evidence);
         let gap = (self.source.identity, reason);
         let mut gaps = self.rules.external_gaps.borrow_mut();
         if !gaps.contains(&gap) {
@@ -2652,16 +2653,6 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for CSharpRouteRules<'_, '_,
             Read::Ready { .. } | Read::Unavailable { .. } => Ok(Read::ready(None)),
             Read::Cancelled(completion) => Ok(Read::Cancelled(completion)),
         }
-    }
-    fn root_starts(
-        &self,
-        start: &WalkCursor<T>,
-        _: &mut ResolutionCompletion,
-    ) -> Result<RouteStarts> {
-        Ok(RouteStarts {
-            locations: vec![start.location.clone()],
-            consumed: 0,
-        })
     }
     fn route_tier(
         &self,
@@ -2837,30 +2828,22 @@ impl CSharpRouteRules<'_, '_, '_, '_> {
 
     fn owner_heads(&self, definition: SemanticId) -> Result<Read<Vec<BindingNodeId>>> {
         let rules = self.half.rules;
-        use crate::analyzer::resolution::{FactPageVisitor, TypedFactRequest};
-        let typed = rules.ready.typed_source();
+        use crate::analyzer::resolution::DemandOwnerRead;
         let mut heads = Vec::new();
-        let outcome = typed.visit_member_scope_pages_for_definitions(
-            TypedFactRequest::new(&[definition]),
-            rules.cancellation,
-            &mut FactPageVisitor::new(&mut |rows| {
-                for row in rows {
+        let outcome =
+            self.half
+                .reads
+                .visit_member_scopes_by_definition(&[definition], &mut |row| {
                     heads.push(row.row().scope_head());
-                }
-                Ok(!rules.cancellation.is_cancelled())
-            }),
-        )?;
-        if outcome.is_cancelled() {
-            return Ok(Read::Cancelled(cancelled_completion()));
-        }
-        // The visitor stops only on cancellation, and a cancellation outranks a
-        // stop, so any other terminal must be Exhausted: only then do the rows
-        // read prove which member scopes the owner has.
-        assert!(
-            outcome.is_exhausted(),
-            "C# owner scope read ended without exhausting: {outcome:?}"
-        );
-        let mut completion = outcome.evidence().clone();
+                    Ok(true)
+                })?;
+        let mut completion = match outcome {
+            DemandOwnerRead::Cancelled(_) => return Ok(Read::Cancelled(cancelled_completion())),
+            DemandOwnerRead::Exhausted { completion, .. } => completion,
+            DemandOwnerRead::Stopped { .. } => {
+                unreachable!("C# owner scope read stopped without cancellation")
+            }
+        };
         if heads.is_empty() {
             // An owner without a member scope row (a delegate, for example)
             // proves nothing about its members.
@@ -2870,10 +2853,9 @@ impl CSharpRouteRules<'_, '_, '_, '_> {
             let mut hash = CanonicalHasher::new(b"csharp-owner-scope-inventory:v1");
             hash.field("owner", &definition.get().to_le_bytes());
             hash.field("compilation", &self.placement.compilation_id.to_le_bytes());
-            let reason = rules.ready.context_identities.named_semantic(
+            let reason = rules.ready.context_identities.named_unaudited_semantic(
                 hash.finish(),
-                "OwnerInventoryOpen",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::OwnerInventoryOpen,
                 &format!(
                     "{}: the owner has no member scope to read",
                     caller.persisted_relative_path()
@@ -2947,10 +2929,9 @@ impl CSharpRouteRules<'_, '_, '_, '_> {
                     hash.field("compilation", &self.placement.compilation_id.to_le_bytes());
                     hash.field("caller", caller.persisted_relative_path().as_bytes());
                     hash.field("segment", &segment.name_digest());
-                    let reason = rules.ready.context_identities.named_semantic(
+                    let reason = rules.ready.context_identities.named_unaudited_semantic(
                         hash.finish(),
-                        "csharp_inherited_types_unmodeled",
-                        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                        brokk_bifrost_store_api::resolution::FrozenLabel::CsharpInheritedTypesUnmodeled,
                         &format!(
                             "{}: {} may be inherited by type {}",
                             caller.persisted_relative_path(),
@@ -2996,10 +2977,9 @@ impl CSharpRouteRules<'_, '_, '_, '_> {
             format!("{owner}.{}", segment.spelling())
         };
         let evidence = format!("{}: {qualified}", mount.persisted_relative_path());
-        let reason = rules.ready.context_identities.named_semantic(
+        let reason = rules.ready.context_identities.named_unaudited_semantic(
             hash.finish(),
-            "csharp_external_unindexed",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::CsharpExternalUnindexed,
             &evidence,
         );
         rules
@@ -3513,6 +3493,107 @@ pub fn probe_type(
     Ok(probe)
 }
 
+/// Resolve references through ONE real provider and FactResolutionOperation,
+/// returning each answer with the member-scope hook reads it caused.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_recorded_scope_probe<T>(
+    operation: &SelectedResolutionOperation<'_, '_>,
+    snapshot: &WorkspaceSnapshotId,
+    locators: &[SelectedSemanticLocator],
+    cancellation: &CancellationToken,
+    run: impl FnOnce(
+        &mut dyn FnMut(
+            usize,
+        ) -> Result<(
+            crate::analyzer::resolution::FactDemandResolution,
+            Vec<(Vec<SemanticId>, bool)>,
+        )>,
+    ) -> Result<T>,
+) -> Result<T> {
+    use super::demand::{ClosedForwardSource, ClosedRelations};
+    let _read = operation.ready.inventory.derivation_read()?;
+    let ready = &operation.ready;
+    let lexical = ready.lexical_source();
+    let mut references = Vec::with_capacity(locators.len());
+    for locator in locators {
+        let LocatedSemantic::Found(reference) =
+            ready.lookup_locator(&lexical, locator, cancellation)?
+        else {
+            return Err(StoreError::new("C# test operation unavailable"));
+        };
+        references.push(reference);
+    }
+    let context = operation.empty_contexts(&ResolutionCompletion::Complete)?;
+    let SelectedResolutionContextValidationOutcome::Ready(inputs) =
+        operation.prepare_context(context, cancellation, &SelectedResolutionContextMetrics)?
+    else {
+        return Err(StoreError::new("C# test operation unavailable"));
+    };
+    let ConcreteFactOperationBlueprintConstruction::Ready(blueprint) =
+        ready.collect_blueprint(inputs, cancellation)?
+    else {
+        return Err(StoreError::new("C# test operation unavailable"));
+    };
+    // Exercise the identical installed policy as native run_point; this
+    // existing probe retains one real operation across its supplied references.
+    let blueprint = super::csharp_access::with_declaration_access(ready, blueprint);
+    let arena = RefCell::new(ClosedRelations::default());
+    let session = ResolutionSession::unbounded();
+    let source = ClosedForwardSource::new(
+        &lexical,
+        &lexical,
+        &arena,
+        &session,
+        crate::analyzer::resolution::CALLER_ENVIRONMENT,
+    );
+    let visited = RefCell::new(Vec::new());
+    let using_gaps = RefCell::new(Vec::new());
+    let external_gaps = RefCell::new(Vec::new());
+    let rules = CSharpRules {
+        ready,
+        snapshot,
+        base: &lexical,
+        cancellation,
+        session: &session,
+        using_gaps: &using_gaps,
+        external_gaps: &external_gaps,
+        external_observations: std::cell::Cell::new(0),
+        placement_answers: RefCell::new(HashMap::default()),
+        arena: &arena,
+        visited: &visited,
+    };
+    let shared = SharedDemand {
+        source_closures: HashMap::default(),
+        rules,
+        arena: &arena,
+        paths: &lexical,
+        ready,
+        projection_memo: None,
+        base: &lexical,
+        session: &session,
+        cancellation,
+        completion: &ResolutionCompletion::Complete,
+    };
+    let mut provider = super::demand::DemandProvider::new(shared);
+    blueprint.with_forward_operation_in_session(
+        &source,
+        &lexical,
+        &ready.typed_source(),
+        &crate::analyzer::resolution::fact_resolution::NOOP_LEXICAL_ANSWER_FINALIZER,
+        cancellation,
+        &session,
+        |facts| {
+            facts.enable_owner_hook_trace_for_test();
+            run(&mut |index| {
+                let before = facts.scope_hook_reads_for_test().len();
+                let answer = facts.resolve_reference_by_demand(references[index], &mut provider)?;
+                Ok((answer, facts.scope_hook_reads_for_test()[before..].to_vec()))
+            })
+        },
+    )
+}
+
 /// Resolve a bounded list through ONE real provider and FactResolutionOperation.
 /// This is test support for retained hierarchy-view isolation in request order.
 #[cfg(any(test, feature = "test-support"))]
@@ -3542,7 +3623,7 @@ pub fn probe_references(
     else {
         return Ok(None);
     };
-    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) =
+    let ConcreteFactOperationBlueprintConstruction::Ready(blueprint) =
         ready.collect_blueprint(inputs, cancellation)?
     else {
         return Ok(None);

@@ -1,8 +1,8 @@
 //! Reverse-specific retained evidence and stable source anchors.
 
 use super::*;
-use crate::analyzer::resolution::worker_transport::WorkerAnswer;
 use crate::analyzer::resolution::{ResolutionIdentityTranslation, SpliceMount};
+use crate::analyzer::store::worker_transport::WorkerAnswer;
 
 fn accumulator(
     value: ResolutionCompletionAccumulator,

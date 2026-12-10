@@ -19,7 +19,25 @@ mod rust_departing_wave3_tests_tests {
         "const KEY: [u8; 4] = [0u8; 4];\nfn use_key(_: &[u8]) {}\nfn caller() { use_key(&KEY); }\n";
 
     fn rust_fixture(files: &[(&str, &str)]) -> AnalyzerFixture {
-        AnalyzerFixture::new_for_language(Language::Rust, files)
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, files);
+        // These tests read stored semantic IR directly instead of going
+        // through a production semantic choke point.
+        let ensure = fixture
+            .analyzer
+            .ensure_semantic_ir_for_languages(
+                &[Language::Rust],
+                &CancellationToken::default(),
+                &CancellationToken::default(),
+            )
+            .expect("ensure fixture semantic IR");
+        assert!(
+            matches!(
+                ensure,
+                brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)
+            ),
+            "{ensure:?}"
+        );
+        fixture
     }
 
     #[test]

@@ -21,12 +21,27 @@ pub enum RequestEntryKey {
     /// This request's Python definition answers, one per selected site
     /// (#13847).
     PythonDefinitionAnswers,
+    /// One selected-source completeness proof for this analyzer and request.
+    PythonParentInventory {
+        owner: u64,
+    },
     /// This request's exact dispatch syntax, one parse per file (#15180).
     DispatchSyntax,
+    /// This request's shared usage syntax parses.
+    UsageSyntax,
     /// This request's Rust inert-Drop gap proofs (#13871).
     InertDropQueryMemo,
     /// This request's opt-in composition admitted-pattern relation deltas (#10213).
     AdmittedPatternDeltas,
+    /// Request-private C++ canonical facts for one analyzer region.
+    CppCanonicalFacts {
+        owner: u64,
+        region: u64,
+    },
+    /// Request-private composed search inputs for a superseded snapshot.
+    ComposedSearchInputs {
+        region: u64,
+    },
     /// The source allocation is retained by the entry's value, so its address
     /// cannot be reused while this request owns its selection.
     WorkspaceSelection {
@@ -43,9 +58,14 @@ pub enum RequestEntryKey {
     },
     /// An activation by its model-set hash and the digest of its request-owned
     /// active shards: the hash ignores which physical shards were selected.
+    /// The project view is part of the key because a reader admitted under one
+    /// view answers that view's listing; a later derivation under a moved view
+    /// must open its own reader instead of reusing the superseded one.
     JvmCatalogActivation {
         activation: String,
         view: [u8; 32],
+        view_stamp: Option<ProjectViewStamp>,
+        generation: u64,
     },
     ExternalSelection {
         question_digest: [u8; 32],
@@ -126,6 +146,10 @@ pub struct OuterRequest {
     /// The request's private listing observations. They belong to the request
     /// itself, so any context or worker that attaches this request shares them.
     listings: super::carried_context::RequestListingsHandle,
+    /// The listing a Manual update enumerated for the generation this request
+    /// pinned, bound once when the request opens ([`Self::bind_manual_listing`]).
+    /// `None` inside means no analyzer offered one, so consumers walk.
+    manual_listing: OnceLock<Option<super::project::SharedWorkspaceFileListing>>,
 }
 
 /// A borrow of one initialized entry in its original request.
@@ -244,6 +268,13 @@ impl std::fmt::Debug for OuterRequest {
 impl OuterRequest {
     #[doc(hidden)]
     pub fn new() -> Arc<Self> {
+        Self::with_listings(super::carried_context::RequestListingsHandle::fresh())
+    }
+
+    /// Create independent request state while lending it an existing listing holder.
+    #[doc(hidden)]
+    pub fn with_listings(listings: super::carried_context::RequestListingsHandle) -> Arc<Self> {
+        debug_assert!(listings.is_present());
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID
             .try_update(
@@ -257,7 +288,8 @@ impl OuterRequest {
             entries: Mutex::new(HashMap::new()),
             resources: Mutex::new(Resources::default()),
             pinned_read_incompleteness: Mutex::new(Vec::new()),
-            listings: super::carried_context::RequestListingsHandle::fresh(),
+            listings,
+            manual_listing: OnceLock::new(),
         })
     }
 
@@ -297,6 +329,26 @@ impl OuterRequest {
 
     pub fn listings(&self) -> &super::carried_context::RequestListingsHandle {
         &self.listings
+    }
+
+    /// Pin the listing that the generation this request reads has from its own
+    /// Manual update, once, when the request opens. The first capture wins, as
+    /// for [`Self::bind_workspace_selection`]: nested scopes and workers share
+    /// it, so the request reads one generation's listing even if the session
+    /// publishes another meanwhile. `capture` returns `None` when the
+    /// generation's listing was not enumerated by an update (a watcher
+    /// maintains it), its last update failed, or it has none; a consumer then
+    /// walks. A listing is never absent-as-empty.
+    pub fn bind_manual_listing(
+        &self,
+        capture: impl FnOnce() -> Option<super::project::SharedWorkspaceFileListing>,
+    ) {
+        self.manual_listing.get_or_init(capture);
+    }
+
+    /// The listing pinned by [`Self::bind_manual_listing`], if one was offered.
+    pub fn manual_listing(&self) -> Option<super::project::SharedWorkspaceFileListing> {
+        self.manual_listing.get().cloned().flatten()
     }
 
     /// Capture an immutable workspace selection once, when its query opens.
@@ -419,10 +471,15 @@ impl OuterRequest {
     }
 
     /// The activation binding is request-local and records only the reader key.
+    /// It is admitted for one project view: a derivation whose view stamp or
+    /// analysis generation moved must not reuse a reader admitted under the
+    /// earlier view.
     pub fn jvm_catalog_binding(
         &self,
         activation: &str,
         view: [u8; 32],
+        view_stamp: Option<ProjectViewStamp>,
+        generation: u64,
     ) -> Option<JvmCatalogReaderKey> {
         self.entries
             .lock()
@@ -430,6 +487,8 @@ impl OuterRequest {
             .get(&RequestEntryKey::JvmCatalogActivation {
                 activation: activation.to_owned(),
                 view,
+                view_stamp,
+                generation,
             })
             .map(|entry| {
                 Arc::downcast::<JvmCatalogReaderKey>(Arc::clone(entry))
@@ -439,17 +498,29 @@ impl OuterRequest {
             })
     }
 
-    pub fn bind_jvm_catalog(&self, activation: String, view: [u8; 32], key: JvmCatalogReaderKey) {
+    pub fn bind_jvm_catalog(
+        &self,
+        activation: String,
+        view: [u8; 32],
+        view_stamp: Option<ProjectViewStamp>,
+        generation: u64,
+        key: JvmCatalogReaderKey,
+    ) {
         let mut entries = self.entries.lock().expect("outer request map poisoned");
         let entry = entries
-            .entry(RequestEntryKey::JvmCatalogActivation { activation, view })
+            .entry(RequestEntryKey::JvmCatalogActivation {
+                activation,
+                view,
+                view_stamp,
+                generation,
+            })
             .or_insert_with(|| Arc::new(key.clone()));
         assert_eq!(
             Arc::downcast::<JvmCatalogReaderKey>(Arc::clone(entry))
                 .expect("JVM activation binding has one answer type")
                 .as_ref(),
             &key,
-            "one activation has one admitted catalog reader in a request"
+            "one activation view has one admitted catalog reader in a request"
         );
     }
 

@@ -19,7 +19,8 @@ use crate::query::{
     KeyedReadKeySelector, QueryRowLiteral, QueryRowPredicate, QueryRowPredicateOperand,
     ResolvedCallIdentity, ResolvedCallReceiverType,
 };
-use brokk_bifrost_flow::type_flow::{AbsentMemberProof, DynamicWriteEvidence};
+use brokk_bifrost_flow_api::type_flow::result::AbsentMemberProof;
+use brokk_bifrost_flow_api::type_flow::site::DynamicWriteEvidence;
 
 #[derive(Debug)]
 struct BudgetedArcInner<T> {
@@ -35,6 +36,14 @@ struct BudgetedArcInner<T> {
 pub(super) struct BudgetedArc<T>(Arc<BudgetedArcInner<T>>);
 
 impl<T> BudgetedArc<T> {
+    /// Adopt an already reserved allocation without charging it twice.
+    pub(super) fn from_reservation(value: T, reservation: MemoryReservation) -> Self {
+        Self(Arc::new(BudgetedArcInner {
+            value,
+            _reservation: reservation,
+        }))
+    }
+
     pub(super) fn allocation_bytes(heap_bytes: usize) -> usize {
         (size_of::<BudgetedArcInner<T>>() + 2 * size_of::<usize>()).saturating_add(heap_bytes)
     }
@@ -81,6 +90,10 @@ impl<T> BudgetedArc<T> {
         Arc::strong_count(&self.0)
     }
 
+    pub(super) fn get_mut(&mut self) -> Option<&mut T> {
+        Arc::get_mut(&mut self.0).map(|inner| &mut inner.value)
+    }
+
     pub(super) fn try_unwrap(self) -> Result<T, Self> {
         Arc::try_unwrap(self.0)
             .map(|inner| inner.value)
@@ -119,7 +132,7 @@ fn opt_string_heap(s: &Option<String>) -> usize {
 }
 
 #[inline]
-fn project_file_heap(file: &ProjectFile) -> usize {
+pub(super) fn project_file_heap(file: &ProjectFile) -> usize {
     file.rel_path().as_os_str().len()
 }
 
@@ -206,6 +219,17 @@ pub(super) fn query_step_heap_bytes(step: &QueryStep) -> usize {
 
     match step {
         Filter(predicates) => predicates.heap_bytes(),
+        SiblingArgument {
+            selector,
+            predicates,
+        } => {
+            predicates.heap_bytes()
+                + match selector {
+                    CallArgumentSelector::FormalName(name)
+                    | CallArgumentSelector::FormalAnnotationType(name) => name.heap_bytes(),
+                    CallArgumentSelector::FormalIndex(_) => 0,
+                }
+        }
         Project(columns) => columns.heap_bytes(),
         CaptureAnchor(name) => name.heap_bytes(),
         IdenticalCaptures { left, right } => left.heap_bytes() + right.heap_bytes(),
@@ -239,6 +263,7 @@ pub(super) fn query_step_heap_bytes(step: &QueryStep) -> usize {
         FieldWriteValue(f) => f.receiver_identity_id.heap_bytes() + f.member_target_id.heap_bytes(),
         ResolvedCall(f) => f.resolves_to.heap_bytes() + f.receiver_type.heap_bytes(),
         ResolvedValue(f) => f.resolves_to.heap_bytes(),
+        ExactExternalCallee(target) => target.heap_bytes(),
         CallArgument(
             CallArgumentSelector::FormalName(name)
             | CallArgumentSelector::FormalAnnotationType(name),
@@ -308,12 +333,13 @@ pub(super) fn query_step_heap_bytes(step: &QueryStep) -> usize {
         | Callers(_)
         | Callees(_)
         | CallSitesTo(_)
+        | ContractCases { .. }
+        | GuardedPaths { .. }
         | CallSitesFrom(_)
         | ReceiverOutcome
         | ReceiverEvidence
         | PointsToCandidates
         | CallShape
-        | ExactExternalCallee
         | CallResults
         | ResultSubjectUses
         | CallArgumentGroups
@@ -394,6 +420,7 @@ pub(super) fn query_step_heap_bytes(step: &QueryStep) -> usize {
         | FieldReadsOf
         | FlowSource
         | FlowTarget
+        | DirectivesOf
         | CppExpressions
         | CppInconsistentLoopDirection
         | CppUnsafeArrayForDaysOfTheYear
@@ -404,6 +431,7 @@ pub(super) fn query_step_heap_bytes(step: &QueryStep) -> usize {
         | RustMarkerImplsOf
         | RustPointerFindings
         | GuardsOf
+        | LocksHeldAt
         | TargetOf
         | SourceSetOf
         | TopologyEdgesOf
@@ -415,13 +443,15 @@ pub(super) fn query_step_heap_bytes(step: &QueryStep) -> usize {
         | ImplementationOf
         | StubsOf
         | ExportTarget
+        | LeftOf
+        | RightOf
         | CallInput(CallInputSelector::Receiver | CallInputSelector::ParameterIndex(_))
         | CallArgument(CallArgumentSelector::FormalIndex(_)) => 0,
     }
 }
 
 pub(super) fn call_site_heap_bytes(site: &CallSiteValue) -> usize {
-    let CallSiteValue(call, _, id, point, site_id, identities, evidence, _) = site;
+    let CallSiteValue(call, _, id, point, site_id, identities, evidence, _, _, _, _) = site;
     project_file_heap(&call.file)
         + call.arguments.capacity()
             * size_of::<crate::analyzer::usages::call_relations::CallArgument>()
@@ -749,7 +779,9 @@ pub(super) fn pipeline_trace_value_heap_bytes(value: &PipelineTraceValue) -> usi
         }
         PipelineTraceValue::NilnessOperation(_) => size_of::<NilnessOperationValue>(),
         PipelineTraceValue::SwitchCoverage(_) => size_of::<SwitchCoverageValue>(),
-        PipelineTraceValue::AssignmentRelation(_) => size_of::<AssignmentRelationValue>(),
+        PipelineTraceValue::AssignmentRelation(value) => {
+            size_of::<AssignmentRelationValue>() + value.name.as_ref().map_or(0, String::capacity)
+        }
         PipelineTraceValue::ClassSetRow(_) => size_of::<ClassSetRowValue>(),
         PipelineTraceValue::AbsentMemberFinding(value) => absent_member_finding_bytes(value),
         PipelineTraceValue::DetachedTaskTransfer(_) => size_of::<DetachedTaskTransferValue>(),
@@ -793,13 +825,17 @@ pub(super) fn pipeline_trace_value_heap_bytes(value: &PipelineTraceValue) -> usi
         PipelineTraceValue::FlowRelation(_) => size_of::<FlowRelationValue>(),
         PipelineTraceValue::ControlRelation(_) => 0,
         PipelineTraceValue::BranchRelation(_) => size_of::<BranchRelationValue>(),
+        PipelineTraceValue::GuardedPath(value) => value.heap_bytes(),
+        PipelineTraceValue::ContractCase(value) => value.heap_bytes(),
         PipelineTraceValue::LoopRelation(_) => size_of::<LoopRelationValue>(),
+        PipelineTraceValue::Directive(_) => 0,
         PipelineTraceValue::CppExpression(_) => size_of::<CppExpressionValue>(),
         PipelineTraceValue::FailureHandlerState(_) => size_of::<FailureHandlerStateValue>(),
         PipelineTraceValue::StatementReachability(_) => size_of::<StatementReachabilityValue>(),
         PipelineTraceValue::PendingCleanupFlow(_) => size_of::<PendingCleanupFlowValue>(),
         PipelineTraceValue::PythonRuleFact(_) => size_of::<PythonRuleFactValue>(),
         PipelineTraceValue::Guard(_) => size_of::<GuardValue>(),
+        PipelineTraceValue::LockHeld(value) => lock_held_heap_bytes(value),
         PipelineTraceValue::SourceSet(_) | PipelineTraceValue::BuildTarget(_) => {
             size_of::<TopologyEntityValue>()
         }
@@ -826,8 +862,8 @@ fn cross_domain_heap_bytes(value: &CrossDomainValue) -> usize {
                 + size_of::<PipelineValue>()
                 + pipeline_value_heap_bytes(&value.code)
         }
-        CrossDomainValue::Correlated { code, key, .. }
-        | CrossDomainValue::ConfigurationCode { code, key, .. } => {
+        CrossDomainValue::Correlated { key, .. } => size_of::<CrossDomainValue>() + key.capacity(),
+        CrossDomainValue::ConfigurationCode { code, key, .. } => {
             size_of::<CrossDomainValue>()
                 + key.capacity()
                 + size_of::<PipelineValue>()
@@ -918,7 +954,9 @@ pub(super) fn pipeline_value_heap_bytes(value: &PipelineValue) -> usize {
         PipelineValue::ResultContractFailureUse(_) => size_of::<ResultContractFailureUseValue>(),
         PipelineValue::NilnessOperation(_) => size_of::<NilnessOperationValue>(),
         PipelineValue::SwitchCoverage(_) => size_of::<SwitchCoverageValue>(),
-        PipelineValue::AssignmentRelation(_) => size_of::<AssignmentRelationValue>(),
+        PipelineValue::AssignmentRelation(value) => {
+            size_of::<AssignmentRelationValue>() + value.name.as_ref().map_or(0, String::capacity)
+        }
         PipelineValue::ClassSetRow(_) => size_of::<ClassSetRowValue>(),
         PipelineValue::AbsentMemberFinding(value) => absent_member_finding_bytes(value),
         PipelineValue::DetachedTaskTransfer(_) => size_of::<DetachedTaskTransferValue>(),
@@ -960,13 +998,17 @@ pub(super) fn pipeline_value_heap_bytes(value: &PipelineValue) -> usize {
         PipelineValue::FlowRelation(_) => size_of::<FlowRelationValue>(),
         PipelineValue::ControlRelation(_) => 0,
         PipelineValue::BranchRelation(_) => size_of::<BranchRelationValue>(),
+        PipelineValue::GuardedPath(value) => value.heap_bytes(),
+        PipelineValue::ContractCase(value) => value.heap_bytes(),
         PipelineValue::LoopRelation(_) => size_of::<LoopRelationValue>(),
+        PipelineValue::Directive(_) => 0,
         PipelineValue::CppExpression(_) => size_of::<CppExpressionValue>(),
         PipelineValue::FailureHandlerState(_) => size_of::<FailureHandlerStateValue>(),
         PipelineValue::StatementReachability(_) => size_of::<StatementReachabilityValue>(),
         PipelineValue::PendingCleanupFlow(_) => size_of::<PendingCleanupFlowValue>(),
         PipelineValue::PythonRuleFact(_) => size_of::<PythonRuleFactValue>(),
         PipelineValue::Guard(_) => size_of::<GuardValue>(),
+        PipelineValue::LockHeld(value) => lock_held_heap_bytes(value),
         PipelineValue::SourceSet(_) | PipelineValue::BuildTarget(_) => {
             size_of::<TopologyEntityValue>()
         }
@@ -979,17 +1021,208 @@ pub(super) fn pipeline_value_heap_bytes(value: &PipelineValue) -> usize {
         PipelineValue::PathSegment(_) => size_of::<SegmentValue>(),
         PipelineValue::ConfigurationFact(_) => size_of::<ConfigurationFactValue>(),
         PipelineValue::CrossDomain(value) => cross_domain_heap_bytes(value),
+        PipelineValue::Pair(_) => 0,
         PipelineValue::DependencyEvidence(_) => size_of::<DependencyEvidenceValue>(),
     }
+}
+
+fn lock_held_heap_bytes(value: &LockHeldValue) -> usize {
+    let row = &value.row;
+    let identity = &row.lock.identity;
+    size_of::<LockHeldValue>()
+        + project_file_heap(&value.file)
+        + row.id.capacity()
+        + row.procedure_id.capacity()
+        + row.path.capacity()
+        + identity.path.capacity() * size_of::<String>()
+        + identity.path.iter().map(String::capacity).sum::<usize>()
+        + identity
+            .root
+            .as_ref()
+            .map_or(0, |root| root.name.capacity())
+        + identity.class.as_ref().map_or(0, String::capacity)
+        + row
+            .cause
+            .as_ref()
+            .and_then(|cause| cause.detail.as_ref())
+            .map_or(0, String::capacity)
+        + row
+            .cause
+            .as_ref()
+            .and_then(|cause| cause.control_gap.as_ref())
+            .map_or(0, |gap| gap.detail.capacity())
+}
+
+// Keys keep the CodeUnit and its source alive after their input rows drop.
+fn pipeline_key_code_unit_heap(unit: &CodeUnit) -> usize {
+    unit.retained_bytes().saturating_sub(size_of::<CodeUnit>())
 }
 
 pub(super) fn pipeline_key_bytes(key: &PipelineKey) -> usize {
     let base = size_of::<(PipelineKey, usize)>() + 16;
     let extra = match key {
-        PipelineKey::ControlRelation(k) => k.procedure.len(),
-        PipelineKey::File(f) => project_file_heap(f),
-        PipelineKey::Declaration(decl) => code_unit_heap(&decl.unit),
-        _ => 0,
+        PipelineKey::Pair(pair) => size_of_val(pair.as_ref())
+            .saturating_add(pipeline_key_bytes(&pair[0]).saturating_sub(base))
+            .saturating_add(pipeline_key_bytes(&pair[1]).saturating_sub(base)),
+        PipelineKey::StructuralMatch(file, _, _)
+        | PipelineKey::File(file)
+        | PipelineKey::ReceiverAnalysis(_, file, _)
+        | PipelineKey::MemberTargetAnalysis(_, file, _) => file.retained_heap_bytes(),
+        PipelineKey::Declaration(decl) => pipeline_key_code_unit_heap(&decl.unit),
+        PipelineKey::ReferenceSite(site) => site
+            .file
+            .retained_heap_bytes()
+            .saturating_add(pipeline_key_code_unit_heap(&site.target.unit))
+            .saturating_add(
+                site.enclosing
+                    .as_ref()
+                    .map_or(0, |d| pipeline_key_code_unit_heap(&d.unit)),
+            ),
+        PipelineKey::CallSite(site) => call_site_heap_bytes(site)
+            .saturating_sub(project_file_heap(&site.0.file))
+            .saturating_add(site.0.file.retained_heap_bytes())
+            .saturating_add(pipeline_key_code_unit_heap(&site.0.caller))
+            .saturating_add(pipeline_key_code_unit_heap(&site.0.callee)),
+        PipelineKey::ExpressionSite(site) => expression_site_heap_bytes(site)
+            .saturating_sub(project_file_heap(&site.call_site.0.file))
+            .saturating_add(site.call_site.0.file.retained_heap_bytes())
+            .saturating_add(pipeline_key_code_unit_heap(&site.call_site.0.caller))
+            .saturating_add(pipeline_key_code_unit_heap(&site.call_site.0.callee)),
+        PipelineKey::JsxAttributeValue(id)
+        | PipelineKey::RuntimeKeyedReadValue(id)
+        | PipelineKey::ResultSubjectUse(id)
+        | PipelineKey::ResultContractUse(id)
+        | PipelineKey::ResultContractFailureUse(id)
+        | PipelineKey::NilnessOperation(id)
+        | PipelineKey::SwitchCoverage(id)
+        | PipelineKey::AssignmentRelation(id)
+        | PipelineKey::ClassSetRow(id)
+        | PipelineKey::AbsentMemberFinding(id)
+        | PipelineKey::DetachedTaskTransfer(id)
+        | PipelineKey::ProcedureEffect(id)
+        | PipelineKey::CallableSignature(id)
+        | PipelineKey::CallableMetrics(id)
+        | PipelineKey::SignatureParameter(id)
+        | PipelineKey::DecoratedParameter(id)
+        | PipelineKey::MemberFamily(id)
+        | PipelineKey::MemberFamilyEdge(id)
+        | PipelineKey::PythonHierarchyFact(id)
+        | PipelineKey::BindingInitializerCall(id)
+        | PipelineKey::FieldWrite(id)
+        | PipelineKey::FieldRead(id)
+        | PipelineKey::GuardedPath(id)
+        | PipelineKey::ContractCase(id)
+        | PipelineKey::LoopRelation(id)
+        | PipelineKey::CppExpression(id)
+        | PipelineKey::StatementReachability(id)
+        | PipelineKey::PendingCleanupFlow(id)
+        | PipelineKey::LockHeld(id)
+        | PipelineKey::BuildConfiguration(id)
+        | PipelineKey::DependencyEvidence(id)
+        | PipelineKey::Directive(id) => id.capacity(),
+        PipelineKey::ReceiverOutcome(file, id)
+        | PipelineKey::ReceiverEvidence(file, id)
+        | PipelineKey::PointsToCandidate(file, id)
+        | PipelineKey::FieldWriteValue(file, id)
+        | PipelineKey::CallShape(file, id)
+        | PipelineKey::CallArgumentGroup(file, id)
+        | PipelineKey::CallArgument(file, id)
+        | PipelineKey::CallBinding(file, id)
+        | PipelineKey::CallEffect(file, id)
+        | PipelineKey::CallResultContract(file, id)
+        | PipelineKey::CallResultObligation(file, id)
+        | PipelineKey::LiteralOccurrence(file, id)
+        | PipelineKey::CallableApplicability(file, id)
+        | PipelineKey::OverloadSelection(file, id)
+        | PipelineKey::MemberSelection(file, id)
+        | PipelineKey::DispatchOutcome(file, id)
+        | PipelineKey::BranchRelation(file, id)
+        | PipelineKey::FailureHandlerState(file, id)
+        | PipelineKey::PythonRuleFact(file, id) => {
+            file.retained_heap_bytes().saturating_add(id.capacity())
+        }
+        PipelineKey::DispatchTarget(file, id, root) => file
+            .retained_heap_bytes()
+            .saturating_add(id.capacity())
+            .saturating_add(root.capacity()),
+        PipelineKey::Occurrence(k) => k.file.retained_heap_bytes(),
+        PipelineKey::LexicalScope(k) => k.file.retained_heap_bytes(),
+        PipelineKey::ResolutionCandidate(k) => k.file.retained_heap_bytes(),
+        PipelineKey::CandidateHop(k) => k.file.retained_heap_bytes(),
+        PipelineKey::GenerationSite(k) => k.file.retained_heap_bytes(),
+        PipelineKey::Export(k) => k.file.retained_heap_bytes(),
+        PipelineKey::DeclarationState(k) => k.file.retained_heap_bytes(),
+        PipelineKey::RewritePath(k) => k.file.retained_heap_bytes(),
+        PipelineKey::QualifiedPath(k) => k.file.retained_heap_bytes(),
+        PipelineKey::PathSegment(k) => k.file.retained_heap_bytes(),
+        PipelineKey::ConfigurationFact(k) => k.file.retained_heap_bytes(),
+        PipelineKey::Binding(k) => k
+            .file
+            .retained_heap_bytes()
+            .saturating_add(k.reached_from.as_ref().map_or(0, String::capacity)),
+        PipelineKey::ReferenceEdge(k) => k
+            .file
+            .retained_heap_bytes()
+            .saturating_add(pipeline_key_code_unit_heap(&k.target))
+            .saturating_add(k.source.as_ref().map_or(0, pipeline_key_code_unit_heap)),
+        PipelineKey::StateEvent(k) => k
+            .file
+            .retained_heap_bytes()
+            .saturating_add(k.procedure.capacity()),
+        PipelineKey::FlowRelation(k) => k
+            .file
+            .retained_heap_bytes()
+            .saturating_add(k.procedure.capacity())
+            .saturating_add(k.selected_relation.as_ref().map_or(0, String::capacity)),
+        PipelineKey::ControlRelation(k) => k.procedure.capacity(),
+        PipelineKey::Guard(k) => k.procedure.capacity(),
+        PipelineKey::SourceSet(k) | PipelineKey::BuildTarget(k) => k.id.capacity(),
+        PipelineKey::TopologyEdge(k) => k.id.capacity(),
+        PipelineKey::CrossDomain(k) => size_of_val(k.as_ref()).saturating_add(match k.as_ref() {
+            cross_domain::CrossDomainKey::DependencyConfiguration(inner, id) => {
+                pipeline_key_bytes(inner)
+                    .saturating_sub(base)
+                    .saturating_add(id.capacity())
+            }
+            cross_domain::CrossDomainKey::Correlated(inner, fact)
+            | cross_domain::CrossDomainKey::ConfigurationCode(inner, fact) => {
+                pipeline_key_bytes(inner)
+                    .saturating_sub(base)
+                    .saturating_add(fact.file.retained_heap_bytes())
+            }
+            cross_domain::CrossDomainKey::ConfigurationCodeAbsent(fact)
+            | cross_domain::CrossDomainKey::ConfigurationWitness(fact) => {
+                fact.file.retained_heap_bytes()
+            }
+            cross_domain::CrossDomainKey::CodeWitness(inner) => {
+                pipeline_key_bytes(inner).saturating_sub(base)
+            }
+        }),
+        PipelineKey::Semantic(key) => match key {
+            SemanticPipelineKey::ProgramPointReference(id)
+            | SemanticPipelineKey::ControlEdgeReference(id)
+            | SemanticPipelineKey::CallResult(id)
+            | SemanticPipelineKey::TypestateFinding(id)
+            | SemanticPipelineKey::TypestateWitness(id)
+            | SemanticPipelineKey::FlowEndpoint(id)
+            | SemanticPipelineKey::FlowWitness(id)
+            | SemanticPipelineKey::AbsentMemberWitness(id)
+            | SemanticPipelineKey::TaintFinding(id)
+            | SemanticPipelineKey::RustMarkerImpl(id)
+            | SemanticPipelineKey::RustPointerFinding(id) => id.capacity(),
+            SemanticPipelineKey::ProcedureReference(reference) => size_of_val(reference.as_ref())
+                .saturating_add(
+                    brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(
+                        &reference.key,
+                    )
+                    .saturating_sub(size_of_val(&reference.key)),
+                )
+                .saturating_add(reference.key.adapter().name().len())
+                .saturating_add(reference.locator.retained_heap_bytes()),
+            SemanticPipelineKey::Procedure(_)
+            | SemanticPipelineKey::ProgramPoint(_)
+            | SemanticPipelineKey::ControlEdge(_) => 0,
+        },
     };
     base.saturating_add(extra)
 }
@@ -1029,6 +1262,16 @@ pub(super) fn diagnostic_bytes(diagnostic: &CodeQueryDiagnostic) -> usize {
         + size_of_val(diagnostic.exhausted_roots.as_slice())
         + size_of_val(diagnostic.related.as_slice())
         + size_of_val(diagnostic.cause_codes.as_slice())
+        + diagnostic
+            .undecided_call_sites
+            .sites()
+            .iter()
+            .map(|site| {
+                size_of_val(site)
+                    + project_file_heap(&site.file)
+                    + site.actual_id.as_ref().map_or(0, |id| string_heap(id))
+            })
+            .sum::<usize>()
 }
 
 pub(super) fn detailed_evidence_bytes(evidence: &DetailedCodeQueryEvidence) -> usize {
@@ -1095,7 +1338,7 @@ macro_rules! inline_only {
     };
 }
 
-inline_only!(u64, usize, CodeQueryDiagnosticCode);
+inline_only!(u32, u64, usize, CodeQueryDiagnosticCode);
 
 impl HeapBytes for serde_json::Value {
     fn heap_bytes(&self) -> usize {
@@ -1229,7 +1472,10 @@ impl<T: HeapBytes> HeapBytes for ReceiverAnalysisOutcome<T> {
             Self::Precise(candidates)
             | Self::Ambiguous(candidates)
             | Self::Incomplete { candidates } => candidates.heap_bytes(),
-            Self::Unknown | Self::Unsupported { .. } | Self::ExceededBudget { .. } => 0,
+            Self::Unknown
+            | Self::Unsupported { .. }
+            | Self::ExceededBudget { .. }
+            | Self::Stopped { .. } => 0,
         }
     }
 }
@@ -1277,7 +1523,7 @@ impl HeapBytes for QueryRowLiteral {
             Self::String(value) | Self::ConstrainedEnum(value) => value.heap_bytes(),
             Self::StringList(values) => values.heap_bytes(),
             Self::IntegerList(values) => vec_storage(values),
-            Self::Integer(_) | Self::Boolean(_) => 0,
+            Self::Integer(_) | Self::Boolean(_) | Self::SiteNull => 0,
         }
     }
 }
@@ -1293,7 +1539,10 @@ impl HeapBytes for QueryRowPredicateOperand {
     }
 }
 
-struct_heap!(ResolvedCallIdentity { identity });
+struct_heap!(ResolvedCallIdentity {
+    identity,
+    callable_name
+});
 struct_heap!(InstantiatedType {
     identity,
     arguments,
@@ -1419,6 +1668,7 @@ impl HeapBytes for crate::query::Pattern {
             + self.label.heap_bytes()
             + self.binding.heap_bytes()
             + self.initializer_of.heap_bytes()
+            + self.block.heap_bytes()
             + self.indices.heap_bytes()
             + self.dimensions.heap_bytes()
             + self.parameters.heap_bytes()
@@ -1670,7 +1920,38 @@ impl HeapBytes for CodeQueryStableOwnerCandidate {
 }
 
 struct_heap!(UnitRowField { name, value });
-struct_heap!(UnitRowUnknownField { name });
+struct_heap!(UnitRowUnknownField { name, reason });
+
+impl HeapBytes for CodeQueryRowFieldUnknownReason {
+    fn heap_bytes(&self) -> usize {
+        use results::{SiteValueNotAnalyzedReason as N, SiteValueUnknownReason as U};
+        match self {
+            Self::CallConversion(_)
+            | Self::ConfigurationValue(_)
+            | Self::BindingName(_)
+            | Self::SelfRecursionBoundUnavailable => 0,
+            Self::SiteValue(value) => {
+                size_of::<U>()
+                    + match value.as_ref() {
+                        U::NotAnalyzed {
+                            cause: N::Unsupported { capability },
+                        } => capability.len(),
+                        U::NotAnalyzed {
+                            cause: N::ExceededBudget { lane, .. },
+                        } => lane.len(),
+                        U::NotAnalyzed {
+                            cause: N::ProviderFailed { message, .. },
+                        } => message.len(),
+                        _ => 0,
+                    }
+            }
+        }
+    }
+}
+
+pub(super) fn row_field_unknown_reason_bytes(reason: &CodeQueryRowFieldUnknownReason) -> usize {
+    reason.heap_bytes()
+}
 
 impl HeapBytes for UnitRowScalar {
     fn heap_bytes(&self) -> usize {
@@ -1681,6 +1962,13 @@ impl HeapBytes for UnitRowScalar {
             | Self::DeclarationIdentity(value) => value.heap_bytes(),
             Self::StringList(value) => value.heap_bytes(),
             Self::IntegerList(value) => value.heap_bytes(),
+            Self::SiteValue(value) => match value {
+                results::SiteConstant::Str(value)
+                | results::SiteConstant::Int {
+                    magnitude: value, ..
+                } => value.heap_bytes(),
+                results::SiteConstant::Bool(_) | results::SiteConstant::Null => 0,
+            },
             Self::Integer(_) | Self::Boolean(_) => 0,
         }
     }
@@ -1715,6 +2003,7 @@ impl HeapBytes for UnitRowItemTerminal {
                     + ancestry_basis.heap_bytes()
             }
             Self::SourcePosition | Self::File => 0,
+            Self::Directive { id, .. } => id.heap_bytes(),
             Self::RustPointerFinding { source_ranges, .. } => source_ranges.heap_bytes(),
             Self::GenerationSite { id, ast_id, kind } => {
                 id.heap_bytes() + ast_id.heap_bytes() + kind.heap_bytes()
@@ -1873,6 +2162,7 @@ struct_heap!(UnitRowItemRef { kind, path, value });
 impl HeapBytes for UnitRowItemRefValue {
     fn heap_bytes(&self) -> usize {
         match self {
+            Self::Directive { id, .. } => id.heap_bytes(),
             Self::PythonHierarchyFact {
                 id,
                 root_id,
@@ -2121,9 +2411,12 @@ impl HeapBytes for DetailedCodeQueryKey {
             | Self::RuntimeKeyedReadValue { id }
             | Self::ResultSubjectUse { id }
             | Self::LiteralOccurrence { id }
+            | Self::Directive { id }
             | Self::CppExpression { id }
             | Self::RustMarkerImpl { id }
             | Self::RustPointerFinding { id } => id.heap_bytes(),
+            Self::GuardedPath { path_id } => path_id.heap_bytes(),
+            Self::ContractCase { case_id } => case_id.heap_bytes(),
             Self::ProgramPoint { id, procedure_id }
             | Self::ControlEdge { id, procedure_id }
             | Self::NilnessOperation { id, procedure_id }
@@ -2390,6 +2683,11 @@ impl HeapBytes for DetailedCodeQueryKey {
                 verdict,
             } => id.heap_bytes() + catch_ast_id.heap_bytes() + verdict.heap_bytes(),
             Self::PythonRuleFact { id, relation } => id.heap_bytes() + relation.heap_bytes(),
+            Self::LockHeld {
+                id,
+                procedure_id,
+                hold,
+            } => id.heap_bytes() + procedure_id.heap_bytes() + hold.heap_bytes(),
             Self::Guard {
                 id,
                 procedure_id,
@@ -2587,15 +2885,102 @@ pub(super) fn selector_item_bytes(item: &SelectorResultItem) -> usize {
 }
 
 pub(super) fn result_item_bytes(item: &CodeQueryResultItem) -> usize {
+    let pair_bytes = match &item.value {
+        CodeQueryResultValue::Pair { value } => size_of::<results::CodeQueryPair>()
+            .saturating_add(result_item_bytes(&value.left))
+            .saturating_add(result_item_bytes(&value.right)),
+        _ => 0,
+    };
     size_of::<CodeQueryResultItem>()
         + size_of_val(item.provenance.as_slice())
         + size_of_val(item.row_projection.as_slice())
+        + pair_bytes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#9440: CodeUnit keys omitted retained qualified-name and placement backing")]
+    fn pipeline_declaration_key_counts_retained_code_unit() {
+        let file = ProjectFile::new(std::env::temp_dir(), "src/declaration.rs");
+        let unit = CodeUnit::new(file, crate::analyzer::CodeUnitType::Function, "pkg", "name");
+        let expected = unit.retained_bytes().saturating_sub(size_of::<CodeUnit>());
+        let key = PipelineKey::Declaration(DeclarationValue {
+            unit,
+            range: crate::analyzer::Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                end_line: 1,
+            },
+            structural_kind: None,
+        });
+        assert!(pipeline_key_bytes(&key) >= size_of::<(PipelineKey, usize)>() + 16 + expected);
+    }
+
+    #[test]
+    #[hardwon("#9440: retained file keys omitted their Arc and root backing")]
+    fn pipeline_file_key_counts_retained_backing() {
+        let file = ProjectFile::new(std::env::temp_dir(), "src/file.rs");
+        let expected = size_of::<(PipelineKey, usize)>() + 16 + file.retained_heap_bytes();
+        assert_eq!(pipeline_key_bytes(&PipelineKey::File(file)), expected);
+    }
+
+    #[test]
+    fn procedure_reference_key_counts_nested_bytes() {
+        use crate::analyzer::semantic::{
+            AdapterSemanticsVersion, ConfigurationFingerprint, ContentIdentity, DeclarationLocator,
+            DeclarationSegment, DeclarationSegmentKind, DependencyFingerprint, SemanticArtifactKey,
+            SemanticIrVersion, SemanticLanguage, SemanticLocator, SemanticProcedureReference,
+            SemanticRole, SourceAnchor, SourcePosition, SourceRevision, SourceSpan,
+            WorkspaceMountId, WorkspaceRelativePath,
+        };
+        let anchor = SourceAnchor::new(
+            SourceSpan::new(SourcePosition::new(0, 0, 0), SourcePosition::new(1, 0, 1)).unwrap(),
+            0,
+        );
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"test mount"),
+            WorkspaceRelativePath::new("src/test.rs").unwrap(),
+            SemanticLanguage::Standard(Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"source"),
+            },
+            AdapterSemanticsVersion::hash_bytes("test", b"adapter").unwrap(),
+            SemanticIrVersion::hash_bytes(b"ir"),
+            ConfigurationFingerprint::hash_bytes(b"configuration"),
+            DependencyFingerprint::hash_bytes(b"dependency"),
+        );
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "target", anchor, 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        let locator = SemanticLocator::new(
+            key.mount(),
+            key.path().clone(),
+            key.language(),
+            declaration,
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let expected_extra = size_of::<SemanticProcedureReference>()
+            + brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&key)
+                .saturating_sub(size_of_val(&key))
+            + key.adapter().name().len()
+            + locator.retained_heap_bytes();
+        let key = PipelineKey::Semantic(SemanticPipelineKey::ProcedureReference(Box::new(
+            SemanticProcedureReference { key, locator },
+        )));
+        assert!(expected_extra > 0);
+        assert_eq!(
+            pipeline_key_bytes(&key),
+            size_of::<(PipelineKey, usize)>() + 16 + expected_extra
+        );
+    }
 
     #[test]
     #[hardwon("#15244: the cross-domain row and trace omitted their owned configuration key")]
@@ -2618,9 +3003,19 @@ mod tests {
             index: 0,
         };
         let bytes = |key: String| {
+            let row = |value| PipelineRow {
+                call_path_evidence: None,
+                value,
+                traces: Vec::new(),
+                provenance_truncated: false,
+                row_projection: Vec::new(),
+                tracked_bytes: 0,
+            };
             let value = CrossDomainValue::Correlated {
-                code: Box::new(PipelineValue::File(file.clone())),
-                configuration: configuration.clone(),
+                pair: BudgetedArc::new_untracked(PipelinePair {
+                    left: row(PipelineValue::File(file.clone())),
+                    right: row(PipelineValue::ConfigurationFact(configuration.clone())),
+                }),
                 key,
                 binding: cross_domain::CrossDomainBinding::Unique,
             };
@@ -2810,6 +3205,7 @@ mod tests {
                 identities: UnitRowIdentities::None,
                 source_slice_sha256: None,
                 provenance: Vec::new(),
+                source_occurrence: None,
             },
         };
         let baseline = unit_row_bytes(&row);
@@ -2917,5 +3313,304 @@ mod shared_allocation_tests {
         assert_eq!(budget.local_live_bytes(), prefix_bytes);
         drop(prefix);
         assert_eq!(budget.local_live_bytes(), 0);
+    }
+}
+
+impl HeapBytes for ContractCaseValue {
+    fn heap_bytes(&self) -> usize {
+        self.row.heap_bytes()
+            + self.procedure_file.heap_bytes()
+            + self
+                .event_location
+                .as_ref()
+                .map_or(0, |(file, _)| file.heap_bytes())
+    }
+}
+struct_heap!(CodeQueryContractCase {
+    case_id,
+    procedure,
+    exit,
+    outcome,
+    origin,
+    operands,
+    guards,
+    collapsed_branches,
+    may_prior,
+    prior,
+    alternatives,
+    loops,
+    open
+});
+struct_heap!(ContractOutcome {
+    written,
+    constructor,
+    operands
+});
+struct_heap!(ContractConstructor { written_callee });
+struct_heap!(ContractErrorOrigin {
+    macro_path,
+    predicate
+});
+struct_heap!(ContractOperand {
+    written,
+    file,
+    base_binding,
+    field_name,
+    callee,
+    reaching_defs
+});
+
+impl HeapBytes for GuardedPathValue {
+    fn heap_bytes(&self) -> usize {
+        self.row.heap_bytes()
+            + self.procedure_file.heap_bytes()
+            + self
+                .event_location
+                .as_ref()
+                .map_or(0, |(file, _)| file.heap_bytes())
+    }
+}
+
+inline_only!(CodeQueryRange);
+struct_heap!(GuardedPathCollapsedBranch { file });
+struct_heap!(CodeQueryGuardedPath {
+    collapsed_branches,
+    path_id,
+    procedure,
+    entry,
+    pivot,
+    event,
+    guards,
+    calls,
+    prior,
+    may_prior,
+    alternatives,
+    held,
+    continuation,
+    loops,
+    open
+});
+/// Nested entries are counted with an explicit stack: their depth follows the
+/// decision structure of the source and is not bounded here.
+impl HeapBytes for GuardedPathAlternatives {
+    fn heap_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut pending = vec![self];
+        while let Some(entry) = pending.pop() {
+            total += entry.file.heap_bytes() + vec_storage(&entry.arms);
+            for arm in &entry.arms {
+                total += arm.guards.heap_bytes()
+                    + arm.held.heap_bytes()
+                    + arm.events.heap_bytes()
+                    + arm.collapsed_branches.heap_bytes()
+                    + vec_storage(&arm.alternatives);
+                pending.extend(arm.alternatives.iter());
+            }
+        }
+        total
+    }
+}
+struct_heap!(GuardedPathProcedureRef {
+    file,
+    name,
+    declaration_id,
+    procedure_id
+});
+struct_heap!(GuardedPathSiteRef {
+    file,
+    call_site_id,
+    ast_id,
+    snippet
+});
+struct_heap!(GuardedPathEvent {
+    file,
+    point_id,
+    containing_invocation,
+    target_or_place,
+    operands,
+    cfg_gate,
+    exit_or_panic_origin
+});
+struct_heap!(GuardedPathGuard {
+    file,
+    normalized,
+    pattern_text,
+    prior_arms_unselected,
+    prior_arm_guards_possible,
+    reaching_defs,
+    avoids_early_exit
+});
+struct_heap!(GuardedPathReachingDef {
+    file,
+    value_version,
+    origin_kind,
+    snippet
+});
+struct_heap!(GuardedPathCallFrame {
+    call_site,
+    callee,
+    bindings
+});
+struct_heap!(GuardedPathBinding {
+    formal,
+    actual,
+    kind
+});
+struct_heap!(GuardedPathPriorEvent {
+    file,
+    target_or_place
+});
+struct_heap!(GuardedPathMayPriorEvent {
+    file,
+    target_or_place
+});
+struct_heap!(GuardedPathHeldValue {
+    binding_name,
+    place_id,
+    acquired_at,
+    receiver_or_place,
+    detail
+});
+struct_heap!(GuardedPathContinuation { file, detail });
+struct_heap!(GuardedPathLoopSummary { header_ranges });
+struct_heap!(GuardedPathOpenFrontier { file, detail });
+
+#[cfg(test)]
+mod guarded_path_alternatives_tests {
+    use super::*;
+    use brokk_bifrost_rql_api::structural::results::guarded_path_fixture;
+
+    const HEAVY: usize = 1000;
+
+    fn heavy() -> String {
+        "x".repeat(HEAVY)
+    }
+
+    fn range() -> CodeQueryRange {
+        CodeQueryRange {
+            start_line: 1,
+            start_column: 1,
+            end_line: 1,
+            end_column: 2,
+        }
+    }
+
+    fn arm() -> GuardedPathArm {
+        GuardedPathArm {
+            guards: Vec::new(),
+            alternatives: Vec::new(),
+            events: Vec::new(),
+            collapsed_branches: Vec::new(),
+            held: Vec::new(),
+        }
+    }
+
+    fn held() -> GuardedPathHeldValue {
+        GuardedPathHeldValue {
+            binding_name: Some(heavy()),
+            place_id: "place".to_owned(),
+            acquired_at: GuardedPathSiteRef {
+                file: "src/lib.rs".to_owned(),
+                range: None,
+                call_site_id: None,
+                ast_id: None,
+                snippet: None,
+            },
+            receiver_or_place: None,
+            status: GuardedPathHeldStatus::Proven,
+            proof_basis: GuardedPathHeldProofBasis::PostEventUse,
+            detail: None,
+        }
+    }
+
+    fn entry() -> GuardedPathAlternatives {
+        GuardedPathAlternatives {
+            file: None,
+            branch: range(),
+            join: None,
+            after_guard: 0,
+            arms: vec![arm(), arm()],
+        }
+    }
+
+    fn row_with(entry: GuardedPathAlternatives) -> CodeQueryGuardedPath {
+        let mut row = guarded_path_fixture();
+        row.alternatives = vec![entry];
+        row
+    }
+
+    /// Every heap-owning field of the folded-decision types must reach the
+    /// row's byte count, at any nesting depth. A field added to one of the
+    /// types without a matching line in `HeapBytes` makes its case fail.
+    #[test]
+    fn alternatives_fields_are_counted_at_every_depth() {
+        let baseline = row_with(entry()).heap_bytes();
+        type Edit = fn(&mut GuardedPathAlternatives);
+        let edits: [(&str, Edit); 8] = [
+            ("entry file", |e| e.file = Some(heavy())),
+            ("arm guard", |e| {
+                e.arms[0].guards.push(GuardedPathGuard {
+                    file: None,
+                    range: None,
+                    kind: GuardedPathGuardKind::Condition,
+                    polarity: Some(true),
+                    normalized: Some(heavy()),
+                    pattern_span: None,
+                    pattern_text: None,
+                    prior_arms_unselected: Vec::new(),
+                    prior_arm_guards_possible: Vec::new(),
+                    reaching_defs: Vec::new(),
+                    avoids_early_exit: None,
+                })
+            }),
+            ("arm event", |e| {
+                e.arms[1].events.push(GuardedPathMayPriorEvent {
+                    kind: GuardedPathEventKind::Call,
+                    file: None,
+                    range: None,
+                    target_or_place: Some(heavy()),
+                })
+            }),
+            ("arm collapsed branch", |e| {
+                e.arms[0]
+                    .collapsed_branches
+                    .push(GuardedPathCollapsedBranch {
+                        file: Some(heavy()),
+                        range: range(),
+                    })
+            }),
+            ("arm held", |e| e.arms[0].held.push(held())),
+            ("nested entry file", |e| {
+                let mut nested = entry();
+                nested.file = Some(heavy());
+                e.arms[0].alternatives.push(nested);
+            }),
+            ("doubly nested arm event", |e| {
+                let mut inner = entry();
+                inner.arms[1].events.push(GuardedPathMayPriorEvent {
+                    kind: GuardedPathEventKind::Call,
+                    file: None,
+                    range: None,
+                    target_or_place: Some(heavy()),
+                });
+                let mut nested = entry();
+                nested.arms[1].alternatives.push(inner);
+                e.arms[1].alternatives.push(nested);
+            }),
+            ("nested arm held", |e| {
+                let mut nested = entry();
+                nested.arms[1].held.push(held());
+                e.arms[0].alternatives.push(nested);
+            }),
+        ];
+        for (name, edit) in edits {
+            let mut changed = entry();
+            edit(&mut changed);
+            let bytes = row_with(changed).heap_bytes();
+            assert!(
+                bytes >= baseline + HEAVY,
+                "{name}: {bytes} bytes did not grow by {HEAVY} over {baseline}"
+            );
+        }
     }
 }

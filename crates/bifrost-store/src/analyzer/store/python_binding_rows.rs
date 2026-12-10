@@ -24,6 +24,47 @@ pub fn namespace_definition_provider()
 pub(crate) const NATIVE_SOURCE_FORMAT: i64 = 8;
 // Dormant inputs also retain dynamic operations and exact/prefix/Any names.
 
+/// Keep the admitted row's cursor open through all dependent reads. SQLite
+/// then holds the same main-database snapshot even outside a stage transaction.
+pub(super) fn with_admitted_python_source<T>(
+    conn: &Connection,
+    blob: i64,
+    read: impl FnOnce() -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+        brokk_bifrost_core::analyzer::model::Language::Python,
+    );
+    with_python_source_identity(conn, blob, identity, || {
+        if !source_is_current(conn, blob)? {
+            return Ok(None);
+        }
+        read()
+    })
+}
+
+fn with_python_source_identity<T>(
+    conn: &Connection,
+    blob: i64,
+    identity: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+    read: impl FnOnce() -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let mut statement = conn.prepare_cached(super::source_facts::ADMITTED_SOURCE_BLOB_SQL)?;
+    let mut rows = statement.query(params![
+        blob,
+        "python",
+        identity.facts_version,
+        identity.witness.as_ref().map(|witness| witness.as_slice()),
+        &[] as &[u8]
+    ])?;
+    if rows.next()?.is_none() {
+        return Ok(None);
+    }
+    let result = read();
+    // Do not let the cursor be exhausted before the dependent reads finish.
+    drop(rows);
+    result
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct BindingScope {
     pub(crate) scope: u32,
@@ -934,12 +975,21 @@ pub enum EnvironmentSourceRow {
 }
 
 pub(crate) const ENVIRONMENT_SOURCE_SQL: &str = r#"WITH selected AS MATERIALIZED (
- SELECT f.rel_path,f.blob_oid,b.id AS blob_id,s.format,
+ SELECT f.rel_path,f.blob_oid,b.id AS blob_id,
+        CASE WHEN meta.is_complete=1
+          AND EXISTS(SELECT 1 FROM source_fact_readiness ready
+                     WHERE ready.blob_id=b.id AND ready.available=1)
+          AND manifest.publication_state='complete' AND manifest.facts_version=?5
+          AND manifest.structural_format_identity IS ?6
+          AND b.generation=COALESCE((SELECT generation FROM analysis_epochs WHERE lang=b.lang),0)
+          THEN s.format END AS format,
         s.export_curated,s.export_wildcard
  FROM workspace_file_versions f
  LEFT JOIN blobs b ON b.blob_oid=f.blob_oid AND b.lang=f.lang AND b.parse_variant=x''
                   AND b.generation=f.generation
  LEFT JOIN python_binding_source s ON s.blob_id=b.id
+ LEFT JOIN blob_meta meta ON meta.blob_id=b.id AND meta.lang=b.lang
+ LEFT JOIN source_fact_manifests manifest ON manifest.blob_id=b.id
  WHERE f.workspace_id=?1 AND f.lang='python' AND f.generation=?2
    AND f.input_kind='source' AND f.valid_from<=?3
    AND (f.valid_until IS NULL OR ?3<f.valid_until)
@@ -990,6 +1040,19 @@ pub(crate) fn read_environment_source_rows(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     cancellation: &CancellationToken,
+    consume: impl FnMut(&Connection, EnvironmentSourceRow) -> Result<()>,
+) -> Result<()> {
+    let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+        brokk_bifrost_core::analyzer::model::Language::Python,
+    );
+    read_environment_source_rows_with_identity(conn, snapshot, cancellation, identity, consume)
+}
+
+fn read_environment_source_rows_with_identity(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    cancellation: &CancellationToken,
+    identity: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
     mut consume: impl FnMut(&Connection, EnvironmentSourceRow) -> Result<()>,
 ) -> Result<()> {
     assert_eq!(snapshot.lang, "python");
@@ -998,7 +1061,9 @@ pub(crate) fn read_environment_source_rows(
         snapshot.workspace_id.as_str(),
         snapshot.generation.get(),
         snapshot.revision,
-        NATIVE_SOURCE_FORMAT
+        NATIVE_SOURCE_FORMAT,
+        identity.facts_version,
+        identity.witness.as_ref().map(|witness| witness.as_slice())
     ])?;
     while let Some(row) = rows.next()? {
         if cancellation.is_cancelled() {
@@ -1340,43 +1405,55 @@ impl PythonBindingRows {
         if cancellation.is_cancelled() {
             return Ok(None);
         }
+        with_admitted_python_source(conn, blob, || {
+            Self::load_admitted(conn, cache, blob, known_oid, cancellation)
+        })
+    }
 
+    fn load_admitted(
+        conn: &Connection,
+        cache: &super::cache_budget::StoreCacheBudget,
+        blob: i64,
+        known_oid: Option<git2::Oid>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<brokk_bifrost_core::retention_budget::BudgetedValue<Self>>> {
         // Row ids can be reused after deletion. The content and producer, not
         // the row id, determine the validity of these unit-local facts.
-        let identity = if let Some(oid) = known_oid {
-            conn.prepare_cached("SELECT format FROM python_binding_source WHERE blob_id=?1")?
-                .query_row([blob], |row| row.get::<_, i64>(0))
-                .optional()?
-                .map(|format| (oid, format))
-        } else {
-            let selected = conn.prepare_cached("SELECT blobs.blob_oid,source.format FROM blobs JOIN python_binding_source source ON source.blob_id=blobs.id WHERE blobs.id=?1 AND blobs.lang='python'")?.query_row(
-                [blob], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            ).optional()?;
-            match selected {
-                Some((oid, format)) => Some((git2::Oid::from_str(&oid)?, format)),
-                None => None,
-            }
-        };
-        let Some((oid, format)) = identity else {
+        let selected = conn
+            .prepare_cached(PYTHON_BINDING_IDENTITY_SQL)?
+            .query_row([blob], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, [u8; 32]>(3)?,
+                ))
+            })
+            .optional()?;
+        let Some((oid, format, producer_epoch, interior_digest)) = selected else {
             return Ok(None);
         };
-        if format != NATIVE_SOURCE_FORMAT {
+        let oid = git2::Oid::from_str(&oid)?;
+        if format != NATIVE_SOURCE_FORMAT || known_oid.is_some_and(|known| known != oid) {
             return Ok(None);
         }
-        let blob_oid = *oid
-            .as_bytes()
-            .first_chunk::<20>()
-            .expect("SHA-1 content identity");
-        if let Some(rows) = cache.python_binding_rows(blob_oid, format) {
+        let key = super::cache_budget::PythonBindingRowsKey {
+            blob_oid: *oid
+                .as_bytes()
+                .first_chunk::<20>()
+                .expect("SHA-1 content identity"),
+            format,
+            producer_epoch,
+            interior_digest,
+        };
+        if let Some(rows) = cache.python_binding_rows(&key) {
             return Ok((!cancellation.is_cancelled())
                 .then_some(brokk_bifrost_core::retention_budget::BudgetedValue::Retained(rows)));
         }
         let Some(result) = Self::read(conn, blob, cancellation)? else {
             return Ok(None);
         };
-        Ok(Some(
-            cache.insert_python_binding_rows(blob_oid, format, result),
-        ))
+        Ok(Some(cache.insert_python_binding_rows(key, result)))
     }
 
     /// A single blob's query-local binding inputs, without installing a cache.
@@ -1456,22 +1533,32 @@ impl PythonBindingRows {
                 }
             })
         );
-        read!(
-            "SELECT reference,kind,target,name FROM resolution_binding_directives WHERE blob_id=?1 ORDER BY reference",
-            directives,
-            |r| Ok(BindingDirective {
-                fact: ResolutionBindingDirectiveFact {
-                    reference: ResolutionSiteId::new(r.get(0)?),
-                    kind: if r.get::<_, i64>(1)? == 0 {
-                        ResolutionBindingDirectiveKind::Global
-                    } else {
-                        ResolutionBindingDirectiveKind::Nonlocal
+        {
+            let mut statement = conn.prepare_cached("SELECT reference,kind,target,name FROM resolution_binding_directives WHERE blob_id=?1 ORDER BY reference")?;
+            let mut rows = statement.query([blob])?;
+            while let Some(r) = rows.next()? {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let kind = match r.get::<_, i64>(1)? {
+                    0 => ResolutionBindingDirectiveKind::Global,
+                    1 => ResolutionBindingDirectiveKind::Nonlocal,
+                    value => {
+                        return Err(StoreError::corrupt(format!(
+                            "invalid Python binding directive kind {value}"
+                        )));
+                    }
+                };
+                result.directives.push(BindingDirective {
+                    fact: ResolutionBindingDirectiveFact {
+                        reference: ResolutionSiteId::new(r.get(0)?),
+                        kind,
+                        target: r.get::<_, Option<u32>>(2)?.map(ResolutionSiteId::new),
                     },
-                    target: r.get::<_, Option<u32>>(2)?.map(ResolutionSiteId::new)
-                },
-                name: r.get(3)?
-            })
-        );
+                    name: r.get(3)?,
+                });
+            }
+        }
         read!(
             "SELECT guard,parent,site,execution_scope,kind,arm,predicate FROM python_binding_guards WHERE blob_id=?1 ORDER BY guard",
             guards,
@@ -1621,11 +1708,17 @@ impl PythonBindingRows {
     }
 }
 
-/// Whether this blob's retained native resolution inputs have the current format.
+pub(super) const PYTHON_BINDING_IDENTITY_SQL: &str = "SELECT blobs.blob_oid,source.format,interior.producer_epoch,interior.interior_digest
+ FROM blobs JOIN python_binding_source source ON source.blob_id=blobs.id
+ JOIN resolution_fragment_interiors interior ON interior.blob_id=blobs.id
+ JOIN resolution_producer_epochs epoch ON epoch.lang='python' AND epoch.producer_epoch=interior.producer_epoch
+ WHERE blobs.id=?1 AND blobs.lang='python' AND interior.lang='python' AND interior.publication_state='complete'";
+
+/// Whether this blob's retained native resolution inputs have the current format and epoch.
 pub fn source_is_current(conn: &Connection, blob: i64) -> Result<bool> {
     Ok(conn
-        .prepare_cached("SELECT format FROM python_binding_source WHERE blob_id=?1")?
-        .query_row([blob], |row| row.get::<_, i64>(0))
+        .prepare_cached(PYTHON_BINDING_IDENTITY_SQL)?
+        .query_row([blob], |row| row.get::<_, i64>(1))
         .optional()?
         == Some(NATIVE_SOURCE_FORMAT))
 }
@@ -2217,6 +2310,172 @@ mod cache_tests {
     use super::*;
 
     #[test]
+    fn invalid_directive_kind_is_corrupt() -> Result<()> {
+        let directory = tempfile::tempdir().unwrap();
+        let store = AnalyzerStore::open_persistent(&directory.path().join("rows.db"))?;
+        store.conn.execute_fixture(|conn| -> Result<()> {
+            conn.pragma_update(None, "foreign_keys", false)?;
+            conn.execute("INSERT INTO resolution_binding_directives(blob_id,reference,kind,name,target) VALUES(42,7,2,'x',NULL)", [])?;
+            let error = PythonBindingRows::read(conn, 42, &CancellationToken::default())
+                .expect_err("production decoder must reject kind 2");
+            assert_eq!(error.kind, brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt);
+            assert!(error.to_string().contains("invalid Python binding directive kind 2"), "{error}");
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn complete_test_source(conn: &Connection, blob: i64, nodes: &str) -> Result<()> {
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            brokk_bifrost_core::analyzer::model::Language::Python,
+        );
+        conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(?1,'python',0,'',0,0,0,0,0,0,0,0,1)", [blob])?;
+        conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,?2,?3,100,0,0,0,0,0,0,1,0,'building')", params![blob, identity.facts_version, identity.witness.as_ref().map(|w| w.as_slice())])?;
+        conn.execute("INSERT INTO source_structural_facts(blob_id,nodes,roles,occurrence_roles,role_coverage) VALUES(?1,jsonb(?2),jsonb('[]'),jsonb('[]'),jsonb('[]'))", params![blob, nodes])?;
+        conn.execute(
+            "UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1",
+            [blob],
+        )?;
+        conn.execute("INSERT OR IGNORE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','fixture')", [])?;
+        conn.execute("INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) VALUES(?1,'python','python','fixture',zeroblob(32),0,1,0,'complete')", [blob])?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_python_projection_refuses_a_different_full_witness() -> Result<()> {
+        use brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snapshot.db");
+        let conn = Connection::open(&path)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL")?;
+        conn.execute_batch(
+            "CREATE TABLE analysis_epochs(lang TEXT, generation INTEGER);
+             CREATE TABLE blobs(id INTEGER, lang TEXT, parse_variant BLOB, generation INTEGER, blob_oid TEXT);
+             CREATE TABLE blob_meta(blob_id INTEGER, lang TEXT, is_complete INTEGER);
+             CREATE TABLE source_fact_readiness(blob_id INTEGER, available INTEGER);
+             CREATE TABLE source_fact_manifests(blob_id INTEGER, publication_state TEXT,
+                facts_version INTEGER, structural_format_identity BLOB);
+             CREATE TABLE source_structural_facts(blob_id INTEGER, nodes TEXT);
+             CREATE TABLE python_member_sites(blob_id INTEGER, site INTEGER, start_byte INTEGER, end_byte INTEGER);
+             CREATE TABLE workspace_file_versions(workspace_id TEXT,lang TEXT,generation INTEGER,
+                input_kind TEXT,valid_from INTEGER,valid_until INTEGER,rel_path TEXT,blob_oid TEXT);
+             CREATE TABLE python_binding_source(blob_id INTEGER,format INTEGER,export_curated INTEGER,export_wildcard INTEGER);
+             CREATE TABLE resolution_binding_slots(blob_id INTEGER,slot INTEGER,scope INTEGER,name TEXT);
+             CREATE TABLE python_binding_imports(blob_id INTEGER,import_site INTEGER,form INTEGER,
+                relative_level INTEGER,module_segments INTEGER,binding_event INTEGER,route TEXT);
+             CREATE TABLE resolution_binding_events(blob_id INTEGER,event INTEGER,slot INTEGER);
+             CREATE TABLE python_binding_export_operations(blob_id INTEGER,ordinal INTEGER,kind INTEGER,readable INTEGER,members TEXT);
+             INSERT INTO analysis_epochs VALUES('python',7);
+             INSERT INTO blobs VALUES(42,'python',x'',7,'abc');
+             INSERT INTO blob_meta VALUES(42,'python',1);
+             INSERT INTO source_fact_readiness VALUES(42,1);
+             INSERT INTO python_member_sites VALUES(42,9,3,8);
+             INSERT INTO source_structural_facts VALUES(42,'invalid JSON');
+             INSERT INTO workspace_file_versions VALUES('workspace','python',7,'source',1,NULL,'a.py','abc');
+             INSERT INTO python_binding_source VALUES(42,8,0,0);",
+        )?;
+        let stored = StructuralFormatIdentity::new(61, Some([1; 32]));
+        let other = StructuralFormatIdentity::new(61, Some([2; 32]));
+        assert_eq!(stored.facts_version, other.facts_version);
+        conn.execute(
+            "INSERT INTO source_fact_manifests VALUES(42,'complete',?1,?2)",
+            params![
+                stored.facts_version,
+                stored.witness.as_ref().unwrap().as_slice()
+            ],
+        )?;
+        let read_literal = || -> Result<Option<String>> {
+            Ok(conn
+                .query_row(
+                    super::super::python_member_rows::PATCH_TARGET_LITERAL_SQL,
+                    params![42, 9],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        };
+        assert_eq!(
+            with_python_source_identity(&conn, 42, other, read_literal)?,
+            None
+        );
+        assert_eq!(
+            super::super::python_member_rows::patch_target_literal(
+                &conn,
+                42,
+                9,
+                &CancellationToken::default()
+            )?,
+            None
+        );
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: super::super::WorkspaceId("workspace".into()),
+            lang: "python".into(),
+            generation: super::super::GenerationId(7),
+            revision: 1,
+        };
+        let error = read_environment_source_rows_with_identity(
+            &conn,
+            &snapshot,
+            &CancellationToken::default(),
+            other,
+            |_, _| panic!("incompatible source rows must not be emitted"),
+        )
+        .unwrap_err();
+        assert!(error.is_missing_required_source_facts());
+
+        // An admitted, compatible tuple really is decoded; a stale generation
+        // or incomplete manifest refuses it before the JSON query executes.
+        conn.execute("UPDATE source_structural_facts SET nodes=?1", [
+            r#"[[0,null,null,3,8,null,null,null,null,null,null,null,null,null,null,null,"pkg.name"]]"#,
+        ])?;
+        assert_eq!(
+            with_python_source_identity(&conn, 42, stored, read_literal)?.as_deref(),
+            Some("pkg.name")
+        );
+        let writer = Connection::open(&path)?;
+        let pinned = with_python_source_identity(&conn, 42, stored, || {
+            writer.execute_batch("BEGIN IMMEDIATE")?;
+            writer.execute(
+                "UPDATE source_fact_manifests SET structural_format_identity=?1",
+                [other.witness.as_ref().unwrap().as_slice()],
+            )?;
+            writer.execute(
+                "UPDATE source_structural_facts SET nodes='invalid JSON'",
+                [],
+            )?;
+            writer.execute_batch("COMMIT")?;
+            read_literal()
+        })?;
+        assert_eq!(
+            pinned.as_deref(),
+            Some("pkg.name"),
+            "the dependent read stays on the admitted snapshot"
+        );
+        assert_eq!(
+            with_python_source_identity(&conn, 42, stored, read_literal)?,
+            None
+        );
+        writer.execute(
+            "UPDATE source_fact_manifests SET structural_format_identity=?1",
+            [stored.witness.as_ref().unwrap().as_slice()],
+        )?;
+        conn.execute("UPDATE analysis_epochs SET generation=8", [])?;
+        assert_eq!(
+            with_python_source_identity(&conn, 42, stored, read_literal)?,
+            None
+        );
+        conn.execute("UPDATE analysis_epochs SET generation=7", [])?;
+        conn.execute(
+            "UPDATE source_fact_manifests SET publication_state='building'",
+            [],
+        )?;
+        assert_eq!(
+            with_python_source_identity(&conn, 42, stored, read_literal)?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#11183: publication writer lacked summary translation views"
     )]
@@ -2266,9 +2525,10 @@ mod cache_tests {
         let database = directory.path().join("format.db");
         let store = AnalyzerStore::open_persistent(&database).unwrap();
         let cache = store.cache_budget.clone();
-        store.conn.execute(move |conn| -> Result<()> {
+        store.conn.execute_fixture(move |conn| -> Result<()> {
             conn.execute("INSERT INTO blobs(blob_oid,lang) VALUES(?1,'python')", ["a".repeat(40)])?;
             let blob = conn.last_insert_rowid();
+            complete_test_source(conn, blob, "[]")?;
             conn.execute("INSERT INTO python_binding_source VALUES(?1,?2,0,0)", params![blob, NATIVE_SOURCE_FORMAT])?;
             conn.execute("INSERT INTO resolution_binding_scopes VALUES(?1,0,NULL)", [blob])?;
             let snapshot = WorkspaceSnapshotId {
@@ -2307,7 +2567,7 @@ mod cache_tests {
             brokk_bifrost_python::declarations::parse_python_file(&project, &file, source, &tree);
         store
             .conn
-            .execute(move |conn| -> Result<()> {
+            .execute_fixture(move |conn| -> Result<()> {
                 let blob = conn.query_row(
                     "SELECT id FROM blobs WHERE blob_oid=?1",
                     ["a".repeat(40)],
@@ -2319,6 +2579,10 @@ mod cache_tests {
                 );
                 let tx = conn.transaction()?;
                 // Replace the stale publication with facts re-derived by the production parser.
+                tx.execute(
+                    "DELETE FROM resolution_fragment_interiors WHERE blob_id=?1",
+                    [blob],
+                )?;
                 tx.execute(
                     "DELETE FROM resolution_binding_scopes WHERE blob_id=?1",
                     [blob],
@@ -2346,8 +2610,13 @@ mod cache_tests {
                     blob,
                     "python",
                     &bundle,
+                    &mut Default::default(),
                     &cancellation
                 )?);
+                tx.execute(
+                    "UPDATE resolution_producer_epochs SET producer_epoch=?1 WHERE lang='python'",
+                    [bundle.producer_epoch()],
+                )?;
                 publish(&tx, blob, &parsed.resolution_facts, &cancellation)?;
                 tx.commit()?;
                 let rows = PythonBindingRows::load(conn, &cache, blob, None, &cancellation)?
@@ -2387,6 +2656,14 @@ mod cache_tests {
                     ["a".repeat(40)],
                 )?;
                 let blob = conn.last_insert_rowid();
+                use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
+                let structural = serde_json::json!([
+                    [NormalizedKind::Module as u8,null,null,0,100,null,null,null,4],
+                    [NormalizedKind::Function as u8,null,null,10,40,null,null,0,3],
+                    [NormalizedKind::Call as u8,null,null,20,30,null,null,1,3],
+                    [NormalizedKind::Class as u8,null,null,50,80,null,null,0,4]
+                ]);
+                complete_test_source(conn, blob, &structural.to_string())?;
                 let scope = ResolutionScopeId::new(0);
                 let site = ResolutionSiteId::new(42);
                 let facts = FileResolutionFacts {
@@ -2459,16 +2736,6 @@ mod cache_tests {
                     "the row read reached the cancellation checkpoint"
                 );
                 assert_eq!(cache.weighted_bytes(), 0);
-                use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
-                let structural = serde_json::json!([
-                    [NormalizedKind::Module as u8,null,null,0,100,null,null,null,4],
-                    [NormalizedKind::Function as u8,null,null,10,40,null,null,0,3],
-                    [NormalizedKind::Call as u8,null,null,20,30,null,null,1,3],
-                    [NormalizedKind::Class as u8,null,null,50,80,null,null,0,4]
-                ]);
-                conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(?1,'python',0,'',0,0,0,0,0,0,0,0,1)",[blob])?;
-                conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,1,100,0,0,0,4,0,0,5,0,'building')",[blob])?;
-                conn.execute("INSERT INTO source_structural_facts(blob_id,nodes,roles,occurrence_roles,role_coverage) VALUES(?1,jsonb(?2),jsonb('[]'),jsonb('[]'),jsonb('[]'))",params![blob,structural.to_string()])?;
                 let cancellation = CancellationToken::default();
                 let first =
                     PythonBindingRows::load(conn, &cache, blob, None, &cancellation)?.unwrap();
@@ -2480,6 +2747,23 @@ mod cache_tests {
                 let again =
                     PythonBindingRows::load(conn, &cache, blob, None, &cancellation)?.unwrap();
                 assert!(std::ptr::eq(&*first, &*again));
+                conn.execute("UPDATE resolution_producer_epochs SET producer_epoch='rotated' WHERE lang='python'", [])?;
+                assert!(PythonBindingRows::load(conn, &cache, blob, None, &cancellation)?.is_none());
+                conn.execute("UPDATE resolution_fragment_interiors SET producer_epoch='rotated', interior_digest=randomblob(32) WHERE blob_id=?1", [blob])?;
+                conn.execute("INSERT INTO resolution_binding_slots(blob_id,slot,scope,name,whole_scope) VALUES(?1,0,0,'rotated',0)", [blob])?;
+                let rotated = PythonBindingRows::load(conn, &cache, blob, None, &cancellation)?.unwrap();
+                assert!(!std::ptr::eq(&*first, &*rotated));
+                assert!(first.slots.is_empty());
+                assert_eq!(rotated.slots[0].name, "rotated");
+                conn.execute("UPDATE resolution_binding_slots SET name='replacement' WHERE blob_id=?1 AND slot=0", [blob])?;
+                conn.execute("UPDATE resolution_fragment_interiors SET interior_digest=randomblob(32) WHERE blob_id=?1", [blob])?;
+                let replaced = PythonBindingRows::load(conn, &cache, blob, None, &cancellation)?.unwrap();
+                assert!(!std::ptr::eq(&*rotated, &*replaced));
+                assert_eq!(replaced.slots[0].name, "replacement");
+                assert_eq!(rotated.slots[0].name, "rotated", "pinned cached rows retain their old contents");
+                conn.execute("DELETE FROM resolution_binding_slots WHERE blob_id=?1 AND slot=0", [blob])?;
+                conn.execute("UPDATE resolution_producer_epochs SET producer_epoch='fixture' WHERE lang='python'", [])?;
+                conn.execute("UPDATE resolution_fragment_interiors SET producer_epoch='fixture', interior_digest=zeroblob(32) WHERE blob_id=?1", [blob])?;
                 let hit_cancel = CancellationToken::cancel_after_checks_for_test(2);
                 assert!(PythonBindingRows::load(conn, &cache, blob, None, &hit_cancel)?.is_none());
                 assert!(hit_cancel.is_cancelled());
@@ -2506,6 +2790,7 @@ mod cache_tests {
                     blob,
                     "SQLite reused the deleted row id"
                 );
+                complete_test_source(conn, blob, "[]")?;
                 conn.execute(
                     "INSERT INTO python_binding_source VALUES(?1,?2,0,0)",
                     params![blob, NATIVE_SOURCE_FORMAT],

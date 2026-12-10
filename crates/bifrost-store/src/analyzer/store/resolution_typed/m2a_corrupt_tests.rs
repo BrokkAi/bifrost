@@ -270,10 +270,15 @@ fn corrupt_type_production_shape_fails_closed() {
             "length token presence",
         ),
     ] {
-        write_ignoring_checks(
-            &fixture.0,
-            &format!("UPDATE resolution_type_productions SET {update}"),
-        );
+        {
+            let conn = fixture.0.conn.lock().unwrap();
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            conn.execute(
+                &format!("UPDATE resolution_type_productions SET {update}"),
+                [],
+            )
+            .unwrap();
+        }
         assert_corrupt(label, read(&fixture), needle);
     }
 }

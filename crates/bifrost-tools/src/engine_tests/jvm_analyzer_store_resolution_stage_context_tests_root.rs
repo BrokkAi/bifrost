@@ -9,13 +9,13 @@ mod tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedContextPathToken;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::codec;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::context::require_context;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::context::require_context;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::BindingFragmentId;
 
@@ -81,7 +81,7 @@ mod tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn read(
-        selection: &brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
+        selection: &brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
         context: SelectedContextPathToken,
         identity: CandidatePathIdentity,
     ) -> PartialPath {
@@ -278,8 +278,8 @@ mod tests {
             serde_json::to_string(&[(source.get(), 0, codec::encode_path_id(identity.path()))])
                 .unwrap();
         for sql in [
-        brokk_bifrost_analysis::analyzer::store::resolution_stage::context::REUSED_CONTEXT_CELL_MEMBERSHIP,
-        brokk_bifrost_analysis::analyzer::store::resolution_stage::context::REUSED_CONTEXT_CELL_COPY,
+        brokk_bifrost_store::analyzer::store::resolution_stage::context::REUSED_CONTEXT_CELL_MEMBERSHIP,
+        brokk_bifrost_store::analyzer::store::resolution_stage::context::REUSED_CONTEXT_CELL_COPY,
     ] {
         let plan = selection
             .connection()

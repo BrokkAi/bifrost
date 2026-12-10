@@ -20,6 +20,24 @@ thread_local! {
     static FRAGMENT_PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Empirically calibrated native allowances, not mathematical bounds. In 159
+/// fresh-process cases, allocator-rounded retained reached 315.86x wrapped
+/// bytes and peak-minus-retained reached 297.0x (the initial 147-case
+/// sample reached 307.2x and 274x with a 16 KiB scratch intercept). 411x
+/// adds 30% headroom to the larger extended slope. Direct scanner libc allocations were not measured.
+pub fn rust_fragment_retained_bytes(n: usize) -> usize {
+    n.checked_mul(411)
+        .and_then(|n| n.checked_add(4096))
+        .unwrap_or(usize::MAX)
+}
+
+/// Empirical transient allowance accompanying `rust_fragment_retained_bytes`.
+pub fn rust_fragment_scratch_bytes(n: usize) -> usize {
+    n.checked_mul(411)
+        .and_then(|n| n.checked_add(32768))
+        .unwrap_or(usize::MAX)
+}
+
 fn parse_rust_tree_for_fragment(source: &str) -> Option<tree_sitter::Tree> {
     #[cfg(test)]
     FRAGMENT_PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + source.len()));
@@ -27,7 +45,7 @@ fn parse_rust_tree_for_fragment(source: &str) -> Option<tree_sitter::Tree> {
     crate::lexical_scope::parse_rust_tree_uncached(source)
 }
 
-fn advance_point(mut point: tree_sitter::Point, text: &str) -> tree_sitter::Point {
+pub(crate) fn advance_point(mut point: tree_sitter::Point, text: &str) -> tree_sitter::Point {
     for byte in text.bytes() {
         if byte == b'\n' {
             point.row += 1;
@@ -103,6 +121,7 @@ pub struct MacroDefinitionInventory {
     tree: tree_sitter::Tree,
     exports: HashMap<String, Vec<(usize, usize)>>,
     textual: HashMap<usize, HashMap<String, Vec<(usize, usize)>>>,
+    imports: Vec<crate::imports::RustProjectedImport>,
 }
 
 impl MacroDefinitionInventory {
@@ -123,6 +142,12 @@ impl MacroDefinitionInventory {
             + self.textual.capacity()
                 * (std::mem::size_of::<(usize, HashMap<String, Vec<(usize, usize)>>)>() + 1)
             + self.textual.values().map(names).sum::<usize>()
+            + crate::cache::vec_buffer_bytes(&self.imports)
+            + self
+                .imports
+                .iter()
+                .map(crate::imports::rust_projected_import_allocated_bytes)
+                .sum::<usize>()
     }
 
     pub fn build(
@@ -136,7 +161,14 @@ impl MacroDefinitionInventory {
             tree: tree.clone(),
             exports: HashMap::default(),
             textual: HashMap::default(),
+            imports: crate::imports::rust_import_projection_while(
+                tree.root_node(),
+                source,
+                "",
+                keep_going,
+            )?,
         };
+        brokk_bifrost_core::profile_count!("rust.macro_identity.prepared_import_builds", 1);
         try_walk_named_tree_preorder(tree.root_node(), true, |node| {
             if !keep_going() {
                 return Err(crate::graph_support::RustCargoRouteError::Cancelled);
@@ -169,8 +201,9 @@ impl MacroDefinitionInventory {
         Ok(inventory)
     }
 
-    pub fn matches_tree(&self, tree: &tree_sitter::Tree) -> bool {
-        self.tree.root_node().id() == tree.root_node().id()
+    /// Canonical import syntax prepared and accounted with this source tree.
+    pub fn projected_imports(&self) -> &[crate::imports::RustProjectedImport] {
+        &self.imports
     }
 
     /// Whether any textual macro_rules definition in this file, in any
@@ -182,13 +215,16 @@ impl MacroDefinitionInventory {
     /// Syntax-only shadow evidence for callers that previously supplied no
     /// export visibility authority. This view does not enable import checks
     /// that the caller's previous `None` deliberately left to the resolver.
-    pub fn exported(&self) -> ExportedMacroDefinitions<'_> {
+    pub fn exported<'tree>(
+        &'tree self,
+        tree: &'tree tree_sitter::Tree,
+    ) -> ExportedMacroDefinitions<'tree> {
         ExportedMacroDefinitions {
             retained: None,
             definitions: Vec::new(),
             inventory: Some(self),
             textual: HashMap::default(),
-            roots: vec![self.tree.root_node().id()],
+            roots: vec![tree.root_node().id()],
         }
     }
 
@@ -855,7 +891,9 @@ fn textual_definition_in_scope<'tree, E>(
 
 /// Same-file evidence using already-known physical roots. The caller chooses
 /// a real cancellation check or an explicit Infallible policy; both execute
-/// this single selection algorithm. Root membership retains its old meaning.
+/// this single selection algorithm. Bare names resolve in the macro namespace;
+/// qualified standard roots resolve in the type namespace. Leading `::` is
+/// treated conservatively like an unprefixed path because the edition is unknown.
 pub fn macro_invocation_is_locally_bound_with_roots<'tree, E, Check: FnMut() -> Result<(), E>>(
     invocation: Node<'tree>,
     invocation_root: Node<'tree>,
@@ -871,26 +909,44 @@ pub fn macro_invocation_is_locally_bound_with_roots<'tree, E, Check: FnMut() -> 
         assert_physical_owner(lexical_context, lexical_root);
     }
     check()?;
-    let Some(name) =
-        crate::declarations::rust_unqualified_macro_invocation_name(invocation, source)
+    let Some(path) = invocation
+        .child_by_field_name("macro")
+        .and_then(crate::graph_support::rust_path_segments)
     else {
         return Ok(false);
     };
-    let name = strip_raw_identifier_prefix(name);
-    if exported.inventory.is_some_and(|inventory| {
-        inventory.exports.contains_key(name) || inventory.exports.contains_key(&format!("r#{name}"))
-    }) {
-        return Ok(true);
+    assert!(!path.is_empty(), "macro paths have a first segment");
+    let qualified = path.len() > 1;
+    let name = if qualified {
+        strip_raw_identifier_prefix(rust_node_text(path[0], source))
+    } else {
+        let Some(name) =
+            crate::declarations::rust_unqualified_macro_invocation_name(invocation, source)
+        else {
+            return Ok(false);
+        };
+        strip_raw_identifier_prefix(name)
+    };
+    if qualified && !matches!(name, "std" | "core" | "alloc") {
+        return Ok(false);
     }
-    for definition in exported.definition_nodes() {
-        check()?;
-        if definition
-            .child_by_field_name("name")
-            .is_some_and(|declared| {
-                strip_raw_identifier_prefix(rust_node_text(declared, source)) == name
-            })
-        {
+    if !qualified {
+        if exported.inventory.is_some_and(|inventory| {
+            inventory.exports.contains_key(name)
+                || inventory.exports.contains_key(&format!("r#{name}"))
+        }) {
             return Ok(true);
+        }
+        for definition in exported.definition_nodes() {
+            check()?;
+            if definition
+                .child_by_field_name("name")
+                .is_some_and(|declared| {
+                    strip_raw_identifier_prefix(rust_node_text(declared, source)) == name
+                })
+            {
+                return Ok(true);
+            }
         }
     }
     let mut bound = false;
@@ -902,22 +958,48 @@ pub fn macro_invocation_is_locally_bound_with_roots<'tree, E, Check: FnMut() -> 
         Some(exported),
         check,
         |scope, covered, check| {
-            if textual_definition_in_scope(invocation, scope, covered, name, source, check)? {
+            if !qualified
+                && textual_definition_in_scope(invocation, scope, covered, name, source, check)?
+            {
                 bound = true;
                 return Ok(std::ops::ControlFlow::Break(()));
             }
-            if crate::format_args::rust_logging_macro("log", name).is_none() {
+            if qualified || crate::format_args::rust_logging_macro("log", name).is_none() {
                 let mut cursor = scope.walk();
                 for item in scope.named_children(&mut cursor) {
                     check()?;
-                    if item.kind() != "use_declaration" {
-                        continue;
+                    if qualified && rust_macro_item_binds_root(item, source, name) {
+                        bound = true;
+                        return Ok(std::ops::ControlFlow::Break(()));
                     }
-                    for import in crate::imports::rust_imports_with_visibility_from_use_declaration(
-                        item, source,
-                    ) {
+                    let imports = match item.kind() {
+                        "use_declaration" => {
+                            crate::imports::rust_imports_with_visibility_from_use_declaration(
+                                item, source,
+                            )
+                        }
+                        "extern_crate_declaration" if qualified => {
+                            crate::imports::rust_external_crate_import(item, source, "")
+                                .map(|(projected, _)| projected.import)
+                                .into_iter()
+                                .collect()
+                        }
+                        _ => continue,
+                    };
+                    // In Rust 2018+, a glob competing with an extern-prelude name
+                    // during macro path resolution is rustc E0659. A compiling
+                    // program cannot shadow std/core/alloc this way; query-time
+                    // identity assumes the same. Rust 2015 and cross-file cases
+                    // remain tracked in #15919.
+                    for import in imports {
                         check()?;
-                        if !import.module_self
+                        let self_rebinding = qualified
+                            && import.info.path.as_ref().is_some_and(|path| {
+                                path.segments.len() == 1
+                                    && strip_raw_identifier_prefix(&path.segments[0]) == name
+                            });
+                        if (qualified || !import.module_self)
+                            && !self_rebinding
                             && crate::imports::rust_import_binding_name(&import.info)
                                 .named()
                                 .is_some_and(|bound| {
@@ -962,10 +1044,27 @@ fn macro_invocation_has_textual_definition<'tree>(
     exported: Option<&ExportedMacroDefinitions<'tree>>,
     lexical_context: Node<'tree>,
 ) -> bool {
+    macro_invocation_has_textual_definition_while(
+        invocation,
+        source,
+        exported,
+        lexical_context,
+        &mut || Ok::<_, std::convert::Infallible>(()),
+    )
+    .unwrap_or_else(|never| match never {})
+}
+
+fn macro_invocation_has_textual_definition_while<'tree, E>(
+    invocation: Node<'tree>,
+    source: &str,
+    exported: Option<&ExportedMacroDefinitions<'tree>>,
+    lexical_context: Node<'tree>,
+    check: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
     let Some(name) =
         crate::declarations::rust_unqualified_macro_invocation_name(invocation, source)
     else {
-        return false;
+        return Ok(false);
     };
     let (root, context_root) = macro_lookup_roots(invocation, lexical_context);
     let mut found = false;
@@ -975,7 +1074,7 @@ fn macro_invocation_has_textual_definition<'tree>(
         lexical_context,
         context_root,
         exported,
-        &mut || Ok::<_, std::convert::Infallible>(()),
+        check,
         |scope, covered, check| {
             found = textual_definition_in_scope(invocation, scope, covered, name, source, check)?;
             Ok(if found {
@@ -984,9 +1083,8 @@ fn macro_invocation_has_textual_definition<'tree>(
                 std::ops::ControlFlow::Continue(())
             })
         },
-    )
-    .unwrap_or_else(|never| match never {});
-    found
+    )?;
+    Ok(found)
 }
 
 /// Whether the invocation's terminal macro name is `matches`, in any path shape.
@@ -1498,37 +1596,302 @@ fn parse_macro_operands_while(
     source: &str,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Vec<ParsedMacroOperand>> {
+    let mut parser = OperandParser {
+        admission: None,
+        failure: None,
+        retained: 0,
+    };
+    parse_macro_operands_while_with(invocation, source, keep_going, &mut parser)
+}
+
+struct OperandParser<'a> {
+    admission:
+        Option<&'a mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission>,
+    failure: Option<brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>,
+    retained: usize,
+}
+
+// Only the parser's transient reservations belong to this guard. Collection
+// allocations made by the callback belong to the enclosing construction frame,
+// since returned vectors and caller-owned vectors can outlive the parse.
+struct FragmentParseAdmission<'a> {
+    parent: &'a mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    temporary: usize,
+}
+
+impl FragmentParseAdmission<'_> {
+    fn reserve_temporary(
+        &mut self,
+        bytes: usize,
+    ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        let total = self
+            .temporary
+            .checked_add(bytes)
+            .ok_or_else(fragment_allocation_overflow)?;
+        self.parent.reserve(bytes)?;
+        self.temporary = total;
+        Ok(())
+    }
+}
+
+impl brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission
+    for FragmentParseAdmission<'_>
+{
+    fn reserve(
+        &mut self,
+        bytes: usize,
+    ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        self.parent.reserve(bytes)
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.parent.release(bytes);
+    }
+}
+
+impl Drop for FragmentParseAdmission<'_> {
+    fn drop(&mut self) {
+        self.parent.release(self.temporary);
+    }
+}
+
+impl OperandParser<'_> {
+    fn scratch_bytes<T>(&mut self, bytes: usize, parse: impl FnOnce() -> Option<T>) -> Option<T> {
+        self.reserve_scratch_bytes(bytes)?;
+        let result = parse();
+        self.release_scratch_bytes(bytes);
+        result
+    }
+
+    fn reserve_scratch_bytes(&mut self, bytes: usize) -> Option<()> {
+        if bytes == usize::MAX {
+            self.failure = Some(fragment_allocation_overflow());
+            return None;
+        }
+        if let Some(admission) = self.admission.as_deref_mut()
+            && let Err(error) = admission.reserve(bytes)
+        {
+            self.failure = Some(error);
+            return None;
+        }
+        Some(())
+    }
+
+    fn release_scratch_bytes(&mut self, bytes: usize) {
+        if let Some(admission) = self.admission.as_deref_mut() {
+            admission.release(bytes);
+        }
+    }
+
+    fn reserve_scratch_table<T>(&mut self, entries: usize) -> Option<usize> {
+        let entry_size = std::mem::size_of::<T>();
+        if entries
+            .checked_mul(entry_size.saturating_add(4))
+            .is_none_or(|bytes| bytes > isize::MAX as usize / 2)
+        {
+            self.failure = Some(fragment_allocation_overflow());
+            return None;
+        }
+        let bytes = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(entries, entry_size);
+        self.reserve_scratch_bytes(bytes)?;
+        Some(bytes)
+    }
+    fn reserve_operands(
+        &mut self,
+        output: &mut Vec<ParsedMacroOperand>,
+        count: usize,
+    ) -> Option<()> {
+        if let Some(admission) = self.admission.as_deref_mut() {
+            if let Err(error) = brokk_bifrost_core::analyzer::structural::spec::forest_vec_reserve(
+                output, count, admission,
+            ) {
+                self.failure = Some(error);
+                return None;
+            }
+            let bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<
+                ParsedMacroOperand,
+            >(output.capacity())
+            .expect("admitted operand capacity is representable");
+            self.retained = self
+                .retained
+                .checked_add(bytes)
+                .expect("admitted charges fit");
+        } else {
+            output.reserve(count);
+        }
+        Some(())
+    }
+    fn parse_bound(
+        &mut self,
+        binding: &MacroBinding,
+        source: &str,
+        point: tree_sitter::Point,
+    ) -> Option<tree_sitter::Tree> {
+        let Some(admission) = self.admission.as_deref_mut() else {
+            return parse_bound_fragment_at(binding, source, point);
+        };
+        match parse_bound_fragment_at_admitted(binding, source, point, admission) {
+            Ok(Some((tree, bytes))) => {
+                self.retained = self
+                    .retained
+                    .checked_add(bytes)
+                    .expect("admitted native charges fit");
+                Some(tree)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                self.failure = Some(error);
+                None
+            }
+        }
+    }
+
+    fn reserve_scratch_vec<T>(&mut self, vec: &mut Vec<T>, additional: usize) -> Option<()> {
+        match reserve_capture_vec(vec, additional, &mut self.admission) {
+            Ok(()) => Some(()),
+            Err(MacroCaptureStop::Memory(error)) => {
+                self.failure = Some(error);
+                None
+            }
+            Err(MacroCaptureStop::Work(_)) => unreachable!("vector growth has no work stop"),
+        }
+    }
+
+    fn drop_scratch_vec<T>(&mut self, vec: Vec<T>) {
+        if let Some(admission) = self.admission.as_deref_mut() {
+            let bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<T>(
+                vec.capacity(),
+            )
+            .expect("admitted vector capacity fits");
+            drop(vec);
+            admission.release(bytes);
+        }
+    }
+
+    fn scratch<T>(
+        &mut self,
+        wrapped: usize,
+        parse: impl FnOnce(&mut OperandParser<'_>) -> Option<T>,
+    ) -> Option<T> {
+        if self.admission.is_none() {
+            return parse(self);
+        }
+        let native = rust_fragment_retained_bytes(wrapped);
+        let scratch = rust_fragment_scratch_bytes(wrapped);
+        let wrapper = brokk_bifrost_core::allocation_size::conservative_heap_bytes(wrapped);
+        if wrapped == usize::MAX
+            || native == usize::MAX
+            || scratch == usize::MAX
+            || wrapper == usize::MAX
+        {
+            self.failure = Some(fragment_allocation_overflow());
+            return None;
+        }
+        let admission = self.admission.as_deref_mut().expect("checked admission");
+        let mut guard = FragmentParseAdmission {
+            parent: admission,
+            temporary: 0,
+        };
+        for bytes in [native, scratch, wrapper] {
+            if let Err(error) = guard.reserve_temporary(bytes) {
+                self.failure = Some(error);
+                return None;
+            }
+        }
+        let mut inner = OperandParser {
+            admission: Some(&mut guard),
+            failure: None,
+            retained: self.retained,
+        };
+        let result = parse(&mut inner);
+        self.retained = inner.retained;
+        self.failure = inner.failure;
+        result
+    }
+}
+
+fn parse_macro_operands_while_with(
+    invocation: Node<'_>,
+    source: &str,
+    keep_going: &dyn Fn() -> bool,
+    parser: &mut OperandParser<'_>,
+) -> Option<Vec<ParsedMacroOperand>> {
     if !keep_going() {
         return None;
     }
     let arguments = crate::declarations::rust_macro_invocation_arguments(invocation)?;
     let path = invocation.child_by_field_name("macro")?;
-    let matches_macro = invocation_names_matches(invocation, source);
-    let captured = capture_macro_input(arguments, source, keep_going).ok()?;
-    let input_tree = MacroInputTree::new(&captured, keep_going).ok()?;
-    let (tokens, end_byte) = input_tree.root().interior(keep_going).ok()?;
+    let path_capacity = path.descendant_count().saturating_mul(4);
+    let path_bytes = match brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<
+        Node<'_>,
+    >(path_capacity)
+    {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            parser.failure = Some(error);
+            return None;
+        }
+    };
+    let (matches_macro, bare, log_name) = parser.scratch_bytes(path_bytes, || {
+        let matches_macro = invocation_names_matches(invocation, source);
+        let segments = crate::graph_support::rust_path_segments(path)?;
+        let bare = segments.len() == 1;
+        let log_name = segments
+            .last()
+            .copied()
+            .map(|name| rust_node_text(name, source))
+            .filter(|name| {
+                (bare || rust_node_text(segments[0], source) == "log")
+                    && crate::format_args::rust_logging_macro("log", name).is_some()
+            });
+        Some((matches_macro, bare, log_name))
+    })?;
+    let captured = match capture_macro_input_with_admission(
+        arguments,
+        source,
+        keep_going,
+        |_| (),
+        &mut parser.admission,
+    ) {
+        Ok((captured, _)) => captured,
+        Err(MacroCaptureStop::Work(_)) => return None,
+        Err(MacroCaptureStop::Memory(error)) => {
+            parser.failure = Some(error);
+            return None;
+        }
+    };
+    let input_tree =
+        match MacroInputTree::new_with_admission(&captured, keep_going, &mut parser.admission) {
+            Ok(tree) => tree,
+            Err(MacroCaptureStop::Work(_)) => return None,
+            Err(MacroCaptureStop::Memory(error)) => {
+                parser.failure = Some(error);
+                return None;
+            }
+        };
+    let (tokens, end_byte) = match input_tree
+        .root()
+        .interior_with_admission(keep_going, &mut parser.admission)
+    {
+        Ok(tokens) => tokens,
+        Err(MacroCaptureStop::Work(_)) => return None,
+        Err(MacroCaptureStop::Memory(error)) => {
+            parser.failure = Some(error);
+            return None;
+        }
+    };
     let mut input = TokenCursor {
         tokens,
         index: 0,
         end_byte,
         source_start: captured.start_byte,
     };
-    let segments = crate::graph_support::rust_path_segments(path)?;
-    let bare = segments.len() == 1;
-    let log_name = segments
-        .last()
-        .copied()
-        .map(|name| rust_node_text(name, source))
-        .filter(|name| {
-            (bare || rust_node_text(segments[0], source) == "log")
-                && crate::format_args::rust_logging_macro("log", name).is_some()
-        });
     let mut roles = Vec::new();
     let log_spans = if let Some(name) = log_name {
         let saved_index = input.index;
-        match parse_log_operand_spans(&mut input, &captured.source, name, &mut roles) {
+        match parse_log_operand_spans(&mut input, &captured.source, name, &mut roles, parser) {
             Some(spans) => Some(spans),
-            None if bare => {
+            None if bare && parser.failure.is_none() => {
                 input.index = saved_index;
                 roles.clear();
                 None
@@ -1541,9 +1904,9 @@ fn parse_macro_operands_while(
     let spans = if let Some(spans) = log_spans {
         spans
     } else if matches_macro {
-        parse_matches_operands(&mut input, &captured.source)?
+        parse_matches_operands(&mut input, &captured.source, parser)?
     } else {
-        parse_expression_list(&mut input, &captured.source)?
+        parse_expression_list(&mut input, &captured.source, parser)?
     };
     if !keep_going() {
         return None;
@@ -1552,50 +1915,86 @@ fn parse_macro_operands_while(
     // large file with many macro invocations; advance from the invocation.
     let mut point = invocation.start_position();
     let mut point_byte = invocation.start_byte();
-    spans
-        .into_iter()
-        .enumerate()
-        .map(|(index, (start_byte, end_byte))| {
-            if !keep_going() {
-                return None;
-            }
-            let binding = MacroBinding {
-                name: String::new(),
-                fragment: if matches_macro && index == 1 {
-                    MacroFragmentKind::Pat
-                } else {
-                    MacroFragmentKind::Expr
-                },
-                start_byte,
-                end_byte,
-                repetition_path: Vec::new(),
-                ident_role: None,
-            };
-            point = advance_point(
-                point,
-                source
-                    .get(point_byte..start_byte)
-                    .expect("macro operand starts after the invocation"),
-            );
-            point_byte = start_byte;
-            let tree = parse_bound_fragment_at(&binding, source, point)?;
-            let node = tree
-                .root_node()
-                .descendant_for_byte_range(start_byte, end_byte)?;
-            if tree.root_node().has_error()
-                || node.start_byte() != start_byte
-                || node.end_byte() != end_byte
-                || crate::declarations::rust_node_is_item(node)
-            {
-                return None;
-            }
-            Some(ParsedMacroOperand {
-                binding,
-                tree,
-                role: roles.get(index).copied(),
-            })
-        })
-        .collect()
+    let mut output = Vec::new();
+    parser.reserve_operands(&mut output, spans.len())?;
+    let spans_bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<(
+        usize,
+        usize,
+    )>(spans.capacity())
+    .ok()?;
+    for (index, (start_byte, end_byte)) in spans.into_iter().enumerate() {
+        if !keep_going() {
+            return None;
+        }
+        let binding = MacroBinding {
+            name: String::new(),
+            fragment: if matches_macro && index == 1 {
+                MacroFragmentKind::Pat
+            } else {
+                MacroFragmentKind::Expr
+            },
+            start_byte,
+            end_byte,
+            repetition_path: Vec::new(),
+            ident_role: None,
+        };
+        point = advance_point(
+            point,
+            source
+                .get(point_byte..start_byte)
+                .expect("macro operand starts after the invocation"),
+        );
+        point_byte = start_byte;
+        let tree = parser.parse_bound(&binding, source, point)?;
+        let node = tree
+            .root_node()
+            .descendant_for_byte_range(start_byte, end_byte)?;
+        if tree.root_node().has_error()
+            || node.start_byte() != start_byte
+            || node.end_byte() != end_byte
+            || crate::declarations::rust_node_is_item(node)
+        {
+            return None;
+        }
+        output.push(ParsedMacroOperand {
+            binding,
+            tree,
+            role: roles.get(index).copied(),
+        });
+    }
+    if let Some(admission) = parser.admission.as_deref_mut() {
+        admission.release(spans_bytes);
+    }
+    Some(output)
+}
+
+/// Admit each final operand's wrapper and native backing before parsing it.
+/// The caller still owns admission for the parser's collection scratch.
+pub(crate) fn parse_macro_operands_for_forest(
+    invocation: Node<'_>,
+    source: &str,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+) -> Result<
+    Option<Vec<ParsedMacroOperand>>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
+    let mut frame = brokk_bifrost_core::analyzer::structural::spec::ForestAdmission::new(admission);
+    let (result, retained, failure) = {
+        let mut parser = OperandParser {
+            admission: Some(&mut frame),
+            failure: None,
+            retained: 0,
+        };
+        let result = parse_macro_operands_while_with(invocation, source, &|| true, &mut parser);
+        (result, parser.retained, parser.failure)
+    };
+    if result.is_some() && failure.is_none() {
+        frame.transfer(retained);
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(result),
+    }
 }
 
 // Separators and keys come from the captured token tree; all values use the
@@ -1605,6 +2004,7 @@ fn parse_log_operand_spans(
     source: &str,
     name: &str,
     roles: &mut Vec<RustLogOperandRole>,
+    parser: &mut OperandParser<'_>,
 ) -> Option<Vec<(usize, usize)>> {
     use RustLogOperandRole::*;
     let mut spans = Vec::new();
@@ -1613,11 +2013,10 @@ fn parse_log_operand_spans(
     {
         input.advance();
         input.advance();
-        spans.push(consume_parsed_fragment(
-            MacroFragmentKind::Expr,
-            input,
-            source,
-        )?);
+        let span = consume_parsed_fragment_with(MacroFragmentKind::Expr, input, source, parser)?;
+        parser.reserve_scratch_vec(&mut spans, 1)?;
+        spans.push(span);
+        parser.reserve_scratch_vec(roles, 1)?;
         roles.push(Target);
         if input.current()?.kind() != "," {
             return None;
@@ -1625,11 +2024,10 @@ fn parse_log_operand_spans(
         input.advance();
     }
     if name == "log" {
-        spans.push(consume_parsed_fragment(
-            MacroFragmentKind::Expr,
-            input,
-            source,
-        )?);
+        let span = consume_parsed_fragment_with(MacroFragmentKind::Expr, input, source, parser)?;
+        parser.reserve_scratch_vec(&mut spans, 1)?;
+        spans.push(span);
+        parser.reserve_scratch_vec(roles, 1)?;
         roles.push(Level);
         if input.current()?.kind() != "," {
             return None;
@@ -1640,29 +2038,54 @@ fn parse_log_operand_spans(
         .iter()
         .any(|token| token.kind() == ";")
     {
-        spans.extend(parse_log_key_values(input, source, roles)?);
+        let separator = log_key_separator(input)?;
+        let start = input.remaining_start()?;
+        let length = input.tokens[separator].start_byte().checked_sub(start)?;
+        let wrapped = operand_list_wrapped_len(length).unwrap_or(usize::MAX);
+        let key_spans = parser.scratch(wrapped, |parser| {
+            parse_log_key_values(input, source, roles, parser)
+        })?;
+        parser.reserve_scratch_vec(&mut spans, key_spans.len())?;
+        spans.extend(key_spans.iter().copied());
+        parser.drop_scratch_vec(key_spans);
     }
-    let expressions = parse_comma_list(input, source)?;
+    let expressions = parse_comma_list_with(input, source, parser)?;
     if expressions.is_empty() {
         return None;
     }
-    for (index, span) in expressions.into_iter().enumerate() {
+    parser.reserve_scratch_vec(&mut spans, expressions.len())?;
+    parser.reserve_scratch_vec(roles, expressions.len())?;
+    for (index, span) in expressions.iter().copied().enumerate() {
         spans.push(span);
         roles.push(if index == 0 { Format } else { FormatArgument });
     }
+    parser.drop_scratch_vec(expressions);
     Some(spans)
 }
 
 // The grammar, rather than token commas, owns list boundaries. In particular,
 // closure parameter and generic argument commas belong to their expressions.
+const OPERAND_LIST_PREFIX: &str = "fn __bifrost_list() { let _ = [";
+const OPERAND_LIST_SUFFIX: &str = "\n]; }";
+
+fn operand_list_wrapped_len(contents: usize) -> Option<usize> {
+    OPERAND_LIST_PREFIX
+        .len()
+        .checked_add(contents)?
+        .checked_add(OPERAND_LIST_SUFFIX.len())
+}
+
 fn parse_operand_list_tree(
     input: &TokenCursor<'_>,
     source: &str,
 ) -> Option<(tree_sitter::Tree, usize, usize)> {
     let start = input.remaining_start()?;
     let contents = source.get(start - input.source_start..input.end_byte - input.source_start)?;
-    let prefix = "fn __bifrost_list() { let _ = [";
-    let wrapped = format!("{prefix}{contents}\n]; }}");
+    let prefix = OPERAND_LIST_PREFIX;
+    let mut wrapped = String::with_capacity(operand_list_wrapped_len(contents.len())?);
+    wrapped.push_str(prefix);
+    wrapped.push_str(contents);
+    wrapped.push_str(OPERAND_LIST_SUFFIX);
     let tree = parse_rust_tree_for_fragment(&wrapped)?;
     if tree.root_node().has_error() {
         return None;
@@ -1672,7 +2095,11 @@ fn parse_operand_list_tree(
 
 // A direct-child semicolon separates expressions; semicolons within blocks,
 // arrays and other balanced token-tree groups remain inside those groups.
-fn parse_expression_list(input: &mut TokenCursor<'_>, source: &str) -> Option<Vec<(usize, usize)>> {
+fn parse_expression_list(
+    input: &mut TokenCursor<'_>,
+    source: &str,
+    parser: &mut OperandParser<'_>,
+) -> Option<Vec<(usize, usize)>> {
     let mut spans = Vec::new();
     let mut segment_start = input.index;
     for segment_end in (input.index..input.tokens.len())
@@ -1690,8 +2117,11 @@ fn parse_expression_list(input: &mut TokenCursor<'_>, source: &str) -> Option<Ve
                 return None;
             }
         } else {
+            let mut segment_tokens = Vec::new();
+            parser.reserve_scratch_vec(&mut segment_tokens, tokens.len())?;
+            segment_tokens.extend_from_slice(tokens);
             let mut segment = TokenCursor {
-                tokens: tokens.to_vec(),
+                tokens: segment_tokens,
                 index: 0,
                 end_byte: input
                     .tokens
@@ -1699,7 +2129,11 @@ fn parse_expression_list(input: &mut TokenCursor<'_>, source: &str) -> Option<Ve
                     .map_or(input.end_byte, |separator| separator.start_byte()),
                 source_start: input.source_start,
             };
-            spans.extend(parse_comma_list(&mut segment, source)?);
+            let segment_spans = parse_comma_list_with(&mut segment, source, parser)?;
+            parser.reserve_scratch_vec(&mut spans, segment_spans.len())?;
+            spans.extend(segment_spans.iter().copied());
+            parser.drop_scratch_vec(segment_spans);
+            parser.drop_scratch_vec(segment.tokens);
         }
         segment_start = segment_end + 1;
     }
@@ -1707,7 +2141,22 @@ fn parse_expression_list(input: &mut TokenCursor<'_>, source: &str) -> Option<Ve
     Some(spans)
 }
 
-fn parse_comma_list(input: &mut TokenCursor<'_>, source: &str) -> Option<Vec<(usize, usize)>> {
+fn parse_comma_list_with(
+    input: &mut TokenCursor<'_>,
+    source: &str,
+    parser: &mut OperandParser<'_>,
+) -> Option<Vec<(usize, usize)>> {
+    let start = input.remaining_start()?;
+    let contents = input.end_byte.checked_sub(start)?;
+    let wrapped = operand_list_wrapped_len(contents).unwrap_or(usize::MAX);
+    parser.scratch(wrapped, |parser| parse_comma_list(input, source, parser))
+}
+
+fn parse_comma_list(
+    input: &mut TokenCursor<'_>,
+    source: &str,
+    parser: &mut OperandParser<'_>,
+) -> Option<Vec<(usize, usize)>> {
     if input.tokens[input.index..]
         .iter()
         .any(|token| token.kind() == ";")
@@ -1726,6 +2175,7 @@ fn parse_comma_list(input: &mut TokenCursor<'_>, source: &str) -> Option<Vec<(us
         if node.kind() == "attribute_item" {
             return None;
         }
+        parser.reserve_scratch_vec(&mut spans, 1)?;
         spans.push((
             start + node.start_byte() - prefix,
             start + node.end_byte() - prefix,
@@ -1743,8 +2193,9 @@ fn parse_comma_list(input: &mut TokenCursor<'_>, source: &str) -> Option<Vec<(us
 fn parse_matches_operands(
     input: &mut TokenCursor<'_>,
     source: &str,
+    parser: &mut OperandParser<'_>,
 ) -> Option<Vec<(usize, usize)>> {
-    let scrutinee = consume_parsed_fragment(MacroFragmentKind::Expr, input, source)?;
+    let scrutinee = consume_parsed_fragment_with(MacroFragmentKind::Expr, input, source, parser)?;
     if input.current()?.kind() != "," {
         return None;
     }
@@ -1758,81 +2209,124 @@ fn parse_matches_operands(
     let start = input.remaining_start()?;
     let body = source.get(start - input.source_start..end - input.source_start)?;
     let prefix = "fn __bifrost_list() { match () { ";
-    let wrapped = format!("{prefix}{body}\n => (), }} }}");
-    let tree = parse_rust_tree_for_fragment(&wrapped)?;
-    if tree.root_node().has_error() {
-        return None;
-    }
-    let expression = named_descendant(tree.root_node(), "match_expression")?;
-    let arms = expression.child_by_field_name("body")?;
-    let mut cursor = arms.walk();
-    let mut children = arms
-        .named_children(&mut cursor)
-        .filter(|node| node.kind() == "match_arm");
-    let arm = children.next()?;
-    if children.next().is_some() {
-        return None;
-    }
-    let pattern = arm.child_by_field_name("pattern")?;
-    let value = arm.child_by_field_name("value")?;
-    let synthetic_value_start = prefix.len() + body.len() + "\n => ".len();
-    // The supplied text must be only this pattern/guard. An injected arm
-    // value or an attribute before the pattern is not an operand list.
-    if pattern.start_byte() != prefix.len()
-        || value.byte_range() != (synthetic_value_start..synthetic_value_start + 2)
-    {
-        return None;
-    }
-    let mut spans = vec![scrutinee];
-    let mut pattern_cursor = pattern.walk();
-    let base_pattern = pattern
-        .children(&mut pattern_cursor)
-        .find(|child| !child.is_extra())?;
-    spans.push((
-        start + base_pattern.start_byte() - prefix.len(),
-        start + base_pattern.end_byte() - prefix.len(),
-    ));
-    if let Some(guard) = pattern.child_by_field_name("condition") {
+    let suffix = "\n => (), } }";
+    let wrapped_len = prefix
+        .len()
+        .checked_add(body.len())
+        .and_then(|len| len.checked_add(suffix.len()))
+        .unwrap_or(usize::MAX);
+    parser.scratch(wrapped_len, |parser| {
+        let mut wrapped = String::with_capacity(wrapped_len);
+        wrapped.push_str(prefix);
+        wrapped.push_str(body);
+        wrapped.push_str(suffix);
+        let tree = parse_rust_tree_for_fragment(&wrapped)?;
+        if tree.root_node().has_error() {
+            return None;
+        }
+        let expression = named_descendant(tree.root_node(), "match_expression")?;
+        let arms = expression.child_by_field_name("body")?;
+        let mut cursor = arms.walk();
+        let mut children = arms
+            .named_children(&mut cursor)
+            .filter(|node| node.kind() == "match_arm");
+        let arm = children.next()?;
+        if children.next().is_some() {
+            return None;
+        }
+        let pattern = arm.child_by_field_name("pattern")?;
+        let value = arm.child_by_field_name("value")?;
+        let synthetic_value_start = prefix.len() + body.len() + "\n => ".len();
+        // The supplied text must be only this pattern/guard. An injected arm
+        // value or an attribute before the pattern is not an operand list.
+        if pattern.start_byte() != prefix.len()
+            || value.byte_range() != (synthetic_value_start..synthetic_value_start + 2)
+        {
+            return None;
+        }
+        let mut spans = Vec::new();
+        parser.reserve_scratch_vec(&mut spans, 1)?;
+        spans.push(scrutinee);
+        let mut pattern_cursor = pattern.walk();
+        let base_pattern = pattern
+            .children(&mut pattern_cursor)
+            .find(|child| !child.is_extra())?;
+        parser.reserve_scratch_vec(&mut spans, 1)?;
         spans.push((
-            start + guard.start_byte() - prefix.len(),
-            start + guard.end_byte() - prefix.len(),
+            start + base_pattern.start_byte() - prefix.len(),
+            start + base_pattern.end_byte() - prefix.len(),
         ));
-    }
-    input.index = input.tokens.len();
-    Some(spans)
+        if let Some(guard) = pattern.child_by_field_name("condition") {
+            parser.reserve_scratch_vec(&mut spans, 1)?;
+            spans.push((
+                start + guard.start_byte() - prefix.len(),
+                start + guard.end_byte() - prefix.len(),
+            ));
+        }
+        input.index = input.tokens.len();
+        Some(spans)
+    })
+}
+
+fn consume_parsed_fragment_with(
+    fragment: MacroFragmentKind,
+    input: &mut TokenCursor<'_>,
+    source: &str,
+    parser: &mut OperandParser<'_>,
+) -> Option<(usize, usize)> {
+    let start = input.remaining_start()?;
+    let rest = source.get(start - input.source_start..input.end_byte - input.source_start)?;
+    let wrapped = wrapped_fragment_len(fragment, rest.len());
+    parser.scratch(wrapped, |_| {
+        consume_parsed_fragment(fragment, input, source)
+    })
 }
 
 // Keys and capture modifiers are token-tree syntax, independent of Rust
 // expression syntax. Replace assignment keys with same-width placeholders in
 // scratch, then let the list grammar select the unchanged value spans.
+fn log_key_separator(input: &TokenCursor<'_>) -> Option<usize> {
+    let remaining = &input.tokens[input.index..];
+    Some(
+        remaining
+            .iter()
+            .enumerate()
+            .find(|(index, token)| {
+                token.kind() == ";"
+                    && !remaining
+                        .get(index + 1)
+                        .is_some_and(|next| matches!(next.kind(), "=" | ":"))
+            })?
+            .0
+            + input.index,
+    )
+}
+
 fn parse_log_key_values(
     input: &mut TokenCursor<'_>,
     source: &str,
     roles: &mut Vec<RustLogOperandRole>,
+    parser: &mut OperandParser<'_>,
 ) -> Option<Vec<(usize, usize)>> {
-    let remaining = &input.tokens[input.index..];
-    let separator = remaining
-        .iter()
-        .enumerate()
-        .find(|(index, token)| {
-            // A semicolon can itself be a token-tree assignment key. Its
-            // assignment/capture continuation distinguishes it from the delimiter.
-            token.kind() == ";"
-                && !remaining
-                    .get(index + 1)
-                    .is_some_and(|next| matches!(next.kind(), "=" | ":"))
-        })?
-        .0
-        + input.index;
-    let key_ends: HashMap<_, _> = input.tokens[input.index..separator]
-        .iter()
-        .map(|token| (token.start_byte(), token.end_byte()))
-        .collect();
+    let separator = log_key_separator(input)?;
     if separator == input.index || input.tokens[separator - 1].kind() == "," {
         return None;
     }
+    let token_count = separator - input.index;
+    let key_bytes = parser.reserve_scratch_table::<(usize, usize)>(token_count)?;
+    let mut key_ends: HashMap<_, _> =
+        HashMap::with_capacity_and_hasher(token_count, Default::default());
+    key_ends.extend(
+        input.tokens[input.index..separator]
+            .iter()
+            .map(|token| (token.start_byte(), token.end_byte())),
+    );
+    let rewritten_bytes =
+        brokk_bifrost_core::allocation_size::conservative_heap_bytes(source.len());
+    parser.reserve_scratch_bytes(rewritten_bytes)?;
     let mut rewritten = source.as_bytes().to_vec();
-    let mut captures = HashMap::default();
+    let capture_bytes = parser.reserve_scratch_table::<(usize, RustLogCapture)>(token_count)?;
+    let mut captures = HashMap::with_capacity_and_hasher(token_count, Default::default());
     let tokens = &input.tokens[input.index..separator];
     for (index, candidate) in tokens.windows(3).enumerate() {
         if candidate[1].kind() != ":"
@@ -1860,7 +2354,11 @@ fn parse_log_key_values(
             ..candidate[2].end_byte() - input.source_start]
             .fill(b' ');
     }
-    let mut rewritten_keys = brokk_bifrost_core::hash::HashSet::default();
+    let keys_bytes = parser.reserve_scratch_table::<usize>(token_count)?;
+    let mut rewritten_keys = brokk_bifrost_core::hash::HashSet::with_capacity_and_hasher(
+        token_count,
+        Default::default(),
+    );
     for (index, token) in tokens.iter().enumerate() {
         if token.kind() != "=" || index == 0 {
             continue;
@@ -1933,13 +2431,23 @@ fn parse_log_key_values(
         let capture = captures
             .remove(&key_start)
             .unwrap_or(RustLogCapture::ToValue);
+        parser.reserve_scratch_vec(roles, 1)?;
         roles.push(RustLogOperandRole::KeyValue { capture });
+        parser.reserve_scratch_vec(&mut spans, 1)?;
         spans.push((
             start + value_start - prefix,
             start + node.end_byte() - prefix,
         ));
     }
     input.index = separator + 1;
+    drop(key_ends);
+    drop(captures);
+    drop(rewritten_keys);
+    drop(rewritten);
+    parser.release_scratch_bytes(key_bytes);
+    parser.release_scratch_bytes(capture_bytes);
+    parser.release_scratch_bytes(keys_bytes);
+    parser.release_scratch_bytes(rewritten_bytes);
     Some(spans)
 }
 
@@ -2244,6 +2752,47 @@ fn parse_bound_fragment_at(
     Some(tree)
 }
 
+pub(crate) fn parse_bound_fragment_at_admitted(
+    binding: &MacroBinding,
+    source: &str,
+    start_position: tree_sitter::Point,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+) -> Result<
+    Option<(tree_sitter::Tree, usize)>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
+    // Canonical-resolution fragment reparses do not yet carry a memory budget.
+    let wrapped = wrapped_fragment_len(binding.fragment, binding.end_byte - binding.start_byte);
+    let native = rust_fragment_retained_bytes(wrapped);
+    let wrapper = brokk_bifrost_core::allocation_size::conservative_heap_bytes(wrapped);
+    if wrapped == usize::MAX || native == usize::MAX || wrapper == usize::MAX {
+        return Err(fragment_allocation_overflow());
+    }
+    let scratch = rust_fragment_scratch_bytes(wrapped);
+    if scratch == usize::MAX {
+        return Err(fragment_allocation_overflow());
+    }
+    let mut frame = brokk_bifrost_core::analyzer::structural::spec::ForestAdmission::new(admission);
+    frame.reserve(native)?;
+    frame.reserve(scratch)?;
+    frame.reserve(wrapper)?;
+    let result = parse_bound_fragment_at(binding, source, start_position);
+    if result.is_some() {
+        frame.transfer(native);
+    }
+    Ok(result.map(|tree| (tree, native)))
+}
+
+pub(crate) fn fragment_allocation_overflow()
+-> brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded {
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded {
+        scope: brokk_bifrost_core::execution_memory_budget::MemoryBudgetScope::Request,
+        attempted_bytes: usize::MAX,
+        live_bytes: 0,
+        capacity_bytes: usize::MAX,
+    }
+}
+
 #[cfg(test)]
 fn parse_bound_fragment_at_reference(
     binding: &MacroBinding,
@@ -2341,31 +2890,30 @@ pub(crate) fn parse_macro_transcriber(node: Node<'_>, source: &str) -> ParsedMac
     }
 }
 
-fn wrap_fragment(fragment: MacroFragmentKind, rest: &str) -> (String, usize) {
+fn fragment_wrapper(fragment: MacroFragmentKind) -> (&'static str, &'static str) {
     match fragment {
-        MacroFragmentKind::Ty | MacroFragmentKind::Path => {
-            let prefix = "type __BifrostFrag = ";
-            (format!("{prefix}{rest};"), prefix.len())
-        }
-        MacroFragmentKind::Expr | MacroFragmentKind::Stmt => {
-            let prefix = "fn __bifrost_frag() { ";
-            (format!("{prefix}{rest} }}"), prefix.len())
-        }
-        MacroFragmentKind::Pat => {
-            let prefix = "fn __bifrost_frag(";
-            (format!("{prefix}{rest}: ()) {{}}"), prefix.len())
-        }
-        MacroFragmentKind::Item => (rest.to_string(), 0),
-        MacroFragmentKind::Block => (rest.to_string(), 0),
-        MacroFragmentKind::Meta => {
-            let prefix = "#[";
-            (
-                format!("{prefix}{rest}]\nstruct __BifrostFrag;"),
-                prefix.len(),
-            )
-        }
-        _ => (rest.to_string(), 0),
+        MacroFragmentKind::Ty | MacroFragmentKind::Path => ("type __BifrostFrag = ", ";"),
+        MacroFragmentKind::Expr | MacroFragmentKind::Stmt => ("fn __bifrost_frag() { ", " }"),
+        MacroFragmentKind::Pat => ("fn __bifrost_frag(", ": ()) {}"),
+        MacroFragmentKind::Meta => ("#[", "]\nstruct __BifrostFrag;"),
+        _ => ("", ""),
     }
+}
+
+pub(crate) fn wrapped_fragment_len(fragment: MacroFragmentKind, source_len: usize) -> usize {
+    let (prefix, suffix) = fragment_wrapper(fragment);
+    source_len
+        .saturating_add(prefix.len())
+        .saturating_add(suffix.len())
+}
+
+fn wrap_fragment(fragment: MacroFragmentKind, rest: &str) -> (String, usize) {
+    let (prefix, suffix) = fragment_wrapper(fragment);
+    let mut wrapped = String::with_capacity(wrapped_fragment_len(fragment, rest.len()));
+    wrapped.push_str(prefix);
+    wrapped.push_str(rest);
+    wrapped.push_str(suffix);
+    (wrapped, prefix.len())
 }
 
 fn parsed_prefix_len(
@@ -3152,13 +3700,32 @@ fn identifier_kind_like(kind: &str) -> bool {
 
 pub(crate) fn macro_children_from_parents(
     child_count: usize,
-    mut parent_at: impl FnMut(usize) -> Result<Option<usize>, MacroMatchError>,
+    parent_at: impl FnMut(usize) -> Result<Option<usize>, MacroMatchError>,
 ) -> Result<Vec<Vec<usize>>, MacroMatchError> {
+    match macro_children_from_parents_with_admission(child_count, parent_at, &mut None) {
+        Ok(children) => Ok(children),
+        Err(MacroCaptureStop::Work(error)) => Err(error),
+        Err(MacroCaptureStop::Memory(_)) => {
+            unreachable!("unbounded macro tree has no memory admission")
+        }
+    }
+}
+
+fn macro_children_from_parents_with_admission(
+    child_count: usize,
+    mut parent_at: impl FnMut(usize) -> Result<Option<usize>, MacroMatchError>,
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) -> Result<Vec<Vec<usize>>, MacroCaptureStop> {
     assert!(child_count > 0, "a macro tree has one root node");
-    let mut children = vec![Vec::new(); child_count];
+    let mut children = Vec::new();
+    reserve_capture_vec(&mut children, child_count, admission)?;
+    children.resize_with(child_count, Vec::new);
     for child in 0..child_count {
-        if let Some(parent) = parent_at(child)? {
+        if let Some(parent) = parent_at(child).map_err(MacroCaptureStop::Work)? {
             assert!(parent < child, "macro parent precedes its children");
+            reserve_capture_vec(&mut children[parent], 1, admission)?;
             children[parent].push(child);
         } else {
             assert_eq!(child, 0, "a macro tree has one root node");
@@ -3224,7 +3791,7 @@ pub(crate) fn capture_macro_input_with<T>(
     arguments: Node<'_>,
     source: &str,
     keep_going: &dyn Fn() -> bool,
-    mut capture: impl FnMut(Node<'_>) -> T,
+    capture: impl FnMut(Node<'_>) -> T,
 ) -> Result<
     (
         brokk_bifrost_core::analyzer::rust_facts::RustMacroTokenTree,
@@ -3232,16 +3799,84 @@ pub(crate) fn capture_macro_input_with<T>(
     ),
     MacroMatchError,
 > {
+    match capture_macro_input_with_admission(arguments, source, keep_going, capture, &mut None) {
+        Ok(result) => Ok(result),
+        Err(MacroCaptureStop::Work(error)) => Err(error),
+        Err(MacroCaptureStop::Memory(_)) => {
+            unreachable!("unbounded capture has no memory admission")
+        }
+    }
+}
+
+enum MacroCaptureStop {
+    Work(MacroMatchError),
+    Memory(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded),
+}
+
+fn reserve_capture_vec<T>(
+    vec: &mut Vec<T>,
+    additional: usize,
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) -> Result<(), MacroCaptureStop> {
+    if let Some(admission) = admission.as_deref_mut() {
+        brokk_bifrost_core::analyzer::structural::spec::forest_vec_reserve(
+            vec, additional, admission,
+        )
+        .map_err(MacroCaptureStop::Memory)
+    } else {
+        vec.reserve(additional);
+        Ok(())
+    }
+}
+
+fn reserve_capture_bytes(
+    bytes: usize,
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) -> Result<(), MacroCaptureStop> {
+    if let Some(admission) = admission.as_deref_mut() {
+        let bytes = brokk_bifrost_core::allocation_size::conservative_heap_bytes(bytes);
+        if bytes == usize::MAX {
+            return Err(MacroCaptureStop::Memory(fragment_allocation_overflow()));
+        }
+        admission.reserve(bytes).map_err(MacroCaptureStop::Memory)?;
+    }
+    Ok(())
+}
+
+fn capture_macro_input_with_admission<T>(
+    arguments: Node<'_>,
+    source: &str,
+    keep_going: &dyn Fn() -> bool,
+    mut capture: impl FnMut(Node<'_>) -> T,
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) -> Result<
+    (
+        brokk_bifrost_core::analyzer::rust_facts::RustMacroTokenTree,
+        Vec<T>,
+    ),
+    MacroCaptureStop,
+> {
     use brokk_bifrost_core::analyzer::rust_facts::{RustMacroInputToken, RustMacroTokenTree};
     let mut tokens = Vec::new();
     let mut captured = Vec::new();
-    let mut pending = vec![(arguments, None)];
+    let mut pending = Vec::new();
+    reserve_capture_vec(&mut pending, 1, admission)?;
+    pending.push((arguments, None));
     while let Some((node, parent)) = pending.pop() {
         if !keep_going() {
-            return Err(MacroMatchError::Interrupted);
+            return Err(MacroCaptureStop::Work(MacroMatchError::Interrupted));
         }
         let index = u32::try_from(tokens.len()).expect("macro token count exceeds u32");
+        reserve_capture_vec(&mut captured, 1, admission)?;
         captured.push(capture(node));
+        reserve_capture_vec(&mut tokens, 1, admission)?;
+        reserve_capture_bytes(node.kind().len(), admission)?;
         tokens.push(RustMacroInputToken {
             parent,
             syntax_kind: node.kind().to_owned(),
@@ -3249,9 +3884,21 @@ pub(crate) fn capture_macro_input_with<T>(
             end_byte: node.end_byte(),
         });
         let mut cursor = node.walk();
-        let children = node.children(&mut cursor).collect::<Vec<_>>();
-        pending.extend(children.into_iter().rev().map(|child| (child, Some(index))));
+        reserve_capture_vec(&mut pending, node.child_count(), admission)?;
+        let first = pending.len();
+        pending.extend(node.children(&mut cursor).map(|child| (child, Some(index))));
+        pending[first..].reverse();
     }
+    if let Some(admission) = admission.as_deref_mut() {
+        let bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<(
+            Node<'_>,
+            Option<u32>,
+        )>(pending.capacity())
+        .expect("admitted pending capacity fits");
+        drop(pending);
+        admission.release(bytes);
+    }
+    reserve_capture_bytes(rust_node_text(arguments, source).len(), admission)?;
     Ok((
         RustMacroTokenTree {
             start_byte: arguments.start_byte(),
@@ -3272,27 +3919,49 @@ impl<'a> MacroInputTree<'a> {
         source: &'a brokk_bifrost_core::analyzer::rust_facts::RustMacroTokenTree,
         keep_going: &dyn Fn() -> bool,
     ) -> Result<Self, MacroMatchError> {
-        let children = macro_children_from_parents(source.tokens.len(), |index| {
-            if !keep_going() {
-                return Err(MacroMatchError::Interrupted);
+        match Self::new_with_admission(source, keep_going, &mut None) {
+            Ok(tree) => Ok(tree),
+            Err(MacroCaptureStop::Work(error)) => Err(error),
+            Err(MacroCaptureStop::Memory(_)) => {
+                unreachable!("unbounded macro tree has no memory admission")
             }
-            let token = &source.tokens[index];
-            assert!(
-                source.start_byte <= token.start_byte
-                    && token.start_byte <= token.end_byte
-                    && token.end_byte <= source.start_byte + source.source.len()
-            );
-            if let Some(parent) = token.parent {
-                let parent = parent as usize;
-                assert!(parent < index, "macro input parent precedes its children");
-                let bounds = &source.tokens[parent];
-                assert!(bounds.start_byte <= token.start_byte && token.end_byte <= bounds.end_byte);
-                Ok(Some(parent))
-            } else {
-                assert_eq!(index, 0, "macro input has one root");
-                Ok(None)
-            }
-        })?;
+        }
+    }
+
+    fn new_with_admission(
+        source: &'a brokk_bifrost_core::analyzer::rust_facts::RustMacroTokenTree,
+        keep_going: &dyn Fn() -> bool,
+        admission: &mut Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+        >,
+    ) -> Result<Self, MacroCaptureStop> {
+        let children = macro_children_from_parents_with_admission(
+            source.tokens.len(),
+            |index| {
+                if !keep_going() {
+                    return Err(MacroMatchError::Interrupted);
+                }
+                let token = &source.tokens[index];
+                assert!(
+                    source.start_byte <= token.start_byte
+                        && token.start_byte <= token.end_byte
+                        && token.end_byte <= source.start_byte + source.source.len()
+                );
+                if let Some(parent) = token.parent {
+                    let parent = parent as usize;
+                    assert!(parent < index, "macro input parent precedes its children");
+                    let bounds = &source.tokens[parent];
+                    assert!(
+                        bounds.start_byte <= token.start_byte && token.end_byte <= bounds.end_byte
+                    );
+                    Ok(Some(parent))
+                } else {
+                    assert_eq!(index, 0, "macro input has one root");
+                    Ok(None)
+                }
+            },
+            admission,
+        )?;
         Ok(Self { source, children })
     }
     fn root(&self) -> MacroInputNode<'_> {
@@ -3385,6 +4054,22 @@ impl<'a> MacroInputNode<'a> {
         self,
         keep_going: &dyn Fn() -> bool,
     ) -> Result<(Vec<Self>, usize), MacroMatchError> {
+        match self.interior_with_admission(keep_going, &mut None) {
+            Ok(tokens) => Ok(tokens),
+            Err(MacroCaptureStop::Work(error)) => Err(error),
+            Err(MacroCaptureStop::Memory(_)) => {
+                unreachable!("unbounded macro tree has no memory admission")
+            }
+        }
+    }
+
+    fn interior_with_admission(
+        self,
+        keep_going: &dyn Fn() -> bool,
+        admission: &mut Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+        >,
+    ) -> Result<(Vec<Self>, usize), MacroCaptureStop> {
         let children = &self.tree.children[self.index];
         if children.len() < 2 {
             return Ok((Vec::new(), self.end_byte()));
@@ -3392,10 +4077,11 @@ impl<'a> MacroInputNode<'a> {
         let close = self
             .child(children.len() - 1)
             .expect("macro delimiter child exists");
-        let mut tokens = Vec::with_capacity(children.len() - 2);
+        let mut tokens = Vec::new();
+        reserve_capture_vec(&mut tokens, children.len() - 2, admission)?;
         for &index in &children[1..children.len() - 1] {
             if !keep_going() {
-                return Err(MacroMatchError::Interrupted);
+                return Err(MacroCaptureStop::Work(MacroMatchError::Interrupted));
             }
             let token = Self {
                 tree: self.tree,
@@ -3478,8 +4164,7 @@ fn first_source_item(root: Node<'_>) -> Option<Node<'_>> {
 
 fn largest_clean_node_starting_at(root: Node<'_>, start: usize) -> Option<Node<'_>> {
     let mut best = None;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(root, true, |node| {
         if node.start_byte() == start
             && node.kind() != "ERROR"
             && node.kind() != "source_file"
@@ -3490,9 +4175,8 @@ fn largest_clean_node_starting_at(root: Node<'_>, start: usize) -> Option<Node<'
                 best = Some((node, span));
             }
         }
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
-    }
+        brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+    });
     best.map(|(node, _)| node)
 }
 
@@ -3859,6 +4543,226 @@ mod tests {
         ResolutionIdentifierRole, ResolutionNamespace,
     };
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#17822: nested macro fragments require native parse scratch before allocation")]
+    fn dense_fragment_refuses_scratch_before_parse_and_releases_it() {
+        use brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission;
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Budget {
+            live: usize,
+            peak: usize,
+            limit: usize,
+        }
+        impl EmbeddedSyntaxAdmission for Budget {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit.saturating_sub(self.live) {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                self.peak = self.peak.max(self.live);
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let fragment = format!("{}x{}", "(".repeat(256), ")".repeat(256));
+        let wrapped = wrapped_fragment_len(MacroFragmentKind::Expr, fragment.len());
+        let binding = MacroBinding {
+            name: "x".into(),
+            fragment: MacroFragmentKind::Expr,
+            start_byte: 0,
+            end_byte: fragment.len(),
+            repetition_path: Vec::new(),
+            ident_role: None,
+        };
+        let retained = rust_fragment_retained_bytes(wrapped);
+        let scratch = rust_fragment_scratch_bytes(wrapped);
+        let mut budget = Budget {
+            live: 0,
+            peak: 0,
+            limit: retained + scratch - 1,
+        };
+        FRAGMENT_PARSED_BYTES.with(|v| v.set(0));
+        assert!(
+            parse_bound_fragment_at_admitted(
+                &binding,
+                &fragment,
+                tree_sitter::Point::new(0, 0),
+                &mut budget
+            )
+            .is_err()
+        );
+        assert_eq!(FRAGMENT_PARSED_BYTES.with(|v| v.get()), 0);
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        let (tree, charge) = parse_bound_fragment_at_admitted(
+            &binding,
+            &fragment,
+            tree_sitter::Point::new(0, 0),
+            &mut budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!tree.root_node().has_error());
+        assert!(tree.root_node().descendant_count() > 256);
+        assert_eq!(charge, retained);
+        assert_eq!(
+            budget.live, retained,
+            "scratch and wrapper were released while the tree remains live"
+        );
+        drop(tree);
+        budget.release(charge);
+        assert_eq!(budget.live, 0);
+        assert!(budget.peak >= retained + scratch);
+    }
+
+    #[test]
+    #[hardwon("#17822: nested fragment scratch released live span and logging role allocations")]
+    fn fragment_scratch_preserves_returned_vector_charges() {
+        use brokk_bifrost_core::analyzer::structural::spec::{
+            EmbeddedSyntaxAdmission, ForestAdmission, forest_vec_bytes,
+        };
+        use brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded;
+        use std::cell::Cell;
+
+        struct Budget<'a> {
+            live: &'a Cell<usize>,
+        }
+        impl EmbeddedSyntaxAdmission for Budget<'_> {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                self.live.set(self.live.get().checked_add(bytes).unwrap());
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live.set(
+                    self.live
+                        .get()
+                        .checked_sub(bytes)
+                        .expect("parent admission underflow"),
+                );
+            }
+        }
+        let dense = format!("{}x{}", "(".repeat(32), ")".repeat(32));
+        let list = std::iter::repeat_n(dense.as_str(), 24)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let keys = (0..24)
+            .map(|i| format!("key{i} = x"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (source, kind) in [
+            (format!("fn f() {{ vec![{list}]; }}"), 0),
+            (
+                format!("fn f() {{ matches!({dense}, Some(v) if v > 0); }}"),
+                1,
+            ),
+            (format!("fn f() {{ info!({keys}; \"{{}}\", x); }}"), 2),
+        ] {
+            let syntax = parse(&source);
+            let invocation = named_descendant(syntax.root_node(), "macro_invocation").unwrap();
+            let arguments =
+                crate::declarations::rust_macro_invocation_arguments(invocation).unwrap();
+            let captured = capture_macro_input(arguments, &source, &|| true).unwrap();
+            let tree = MacroInputTree::new(&captured, &|| true).unwrap();
+            let (tokens, end_byte) = tree.root().interior(&|| true).unwrap();
+            let mut input = TokenCursor {
+                tokens,
+                index: 0,
+                end_byte,
+                source_start: captured.start_byte,
+            };
+            let live = Cell::new(0);
+            let mut budget = Budget { live: &live };
+            budget.reserve(8192).unwrap(); // Unrelated parent charge must not be debited.
+            {
+                let mut parent = ForestAdmission::new(&mut budget);
+                let mut parser = OperandParser {
+                    admission: Some(&mut parent),
+                    failure: None,
+                    retained: 0,
+                };
+                let mut roles = Vec::new();
+                if kind == 2 {
+                    parser.reserve_scratch_vec(&mut roles, 1).unwrap();
+                    roles.push(RustLogOperandRole::Format);
+                }
+                let spans = match kind {
+                    0 => parse_comma_list_with(&mut input, &captured.source, &mut parser),
+                    1 => parse_matches_operands(&mut input, &captured.source, &mut parser),
+                    _ => parse_log_operand_spans(
+                        &mut input,
+                        &captured.source,
+                        "info",
+                        &mut roles,
+                        &mut parser,
+                    ),
+                }
+                .expect("production operand parse");
+                assert!(!spans.is_empty());
+                if kind == 2 {
+                    assert!(roles.len() > 24);
+                }
+                let span_bytes = forest_vec_bytes::<(usize, usize)>(spans.capacity()).unwrap();
+                let role_bytes = forest_vec_bytes::<RustLogOperandRole>(roles.capacity()).unwrap();
+                assert_eq!(
+                    live.get(),
+                    8192 + span_bytes + role_bytes,
+                    "live returned vectors for {source}"
+                );
+                parser.drop_scratch_vec(spans);
+                parser.drop_scratch_vec(roles);
+                assert_eq!(live.get(), 8192, "vectors released once for {source}");
+            }
+            assert_eq!(live.get(), 8192);
+            budget.release(8192);
+            assert_eq!(live.get(), 0);
+        }
+    }
+
+    #[test]
+    fn forward_cursor_walk_preserves_stack_order_and_subtree_boundary() {
+        use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, walk_tree_preorder};
+        let tree = parse("fn f() { alpha(beta(), gamma()); } fn sibling() {}");
+        let root = tree.root_node().named_child(0).unwrap();
+        let mut expected = Vec::new();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            expected.push(node.id());
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.children(&mut cursor).collect();
+            pending.extend(children.into_iter().rev());
+        }
+        let mut actual = Vec::new();
+        walk_tree_preorder(root, true, |node| {
+            actual.push(node.id());
+            WalkControl::Continue
+        });
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn source_definition_debug_renders_a_workspace_relative_slash_path() {
+        use brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId;
+
+        let identity = StandardMacroIdentity::SourceDefinition {
+            file: std::path::Path::new("loose").join("macros.rs"),
+            source_oid: git2::Oid::zero(),
+            declaration: SourceDeclarationId::new(0),
+        };
+        assert_eq!(
+            format!("{identity:?}"),
+            "SourceDefinition { file: \"loose/macros.rs\", declaration: SourceDeclarationId(0) }",
+        );
+    }
 
     #[test]
     #[hardwon("#10972: repeated embedded fragments must retain distinct source IDs and ordinals")]
@@ -6037,6 +6941,42 @@ pub fn lower_selected_macro_input_with_sources(
     }
 }
 
+/// Root prelude evidence obtained from the selected root syntax.
+#[derive(Clone, Copy, Debug)]
+pub struct RootMacroPrelude {
+    pub enabled: bool,
+    pub conditional_no_std: bool,
+    pub conditional_no_core: bool,
+    pub conditional_no_implicit_prelude: bool,
+}
+
+/// Compiler-injected macro bindings that can compete with a block-local glob.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RustImplicitMacroTier {
+    StdOnly,
+    CorePrelude,
+    SurvivesNoImplicitPrelude,
+    MacroUseStdOnly,
+    NeverConflicts,
+}
+
+pub fn rust_implicit_macro_tier(member: &str) -> RustImplicitMacroTier {
+    use RustImplicitMacroTier::*;
+    match member {
+        "println" | "eprintln" | "print" | "eprint" | "format" | "vec" | "dbg" | "thread_local" => {
+            StdOnly
+        }
+        "todo" | "unimplemented" | "assert_eq" | "assert_ne" | "debug_assert"
+        | "debug_assert_eq" | "debug_assert_ne" | "matches" | "write" | "writeln" => CorePrelude,
+        "format_args" | "unreachable" | "panic" | "assert" | "cfg" | "env" | "option_env"
+        | "include" | "include_str" | "include_bytes" | "concat" | "stringify" | "file"
+        | "line" | "column" | "module_path" | "compile_error" | "concat_bytes" | "trace_macros"
+        | "log_syntax" | "cfg_select" => SurvivesNoImplicitPrelude,
+        "format_args_nl" | "assert_matches" => MacroUseStdOnly,
+        _ => NeverConflicts,
+    }
+}
+
 pub fn rust_standard_macro_prelude_owner(member: &str) -> Option<&'static str> {
     match member {
         "format" => Some("alloc"),
@@ -6048,6 +6988,13 @@ pub fn rust_standard_macro_prelude_owner(member: &str) -> Option<&'static str> {
         "vec" => Some("alloc"),
         _ => None,
     }
+}
+
+/// A differing glob-imported macro is E0659 ambiguous with a std prelude macro
+/// in valid code (#16450), except `panic`, where rustc's panic hack can let the
+/// glob win.
+pub fn rust_glob_cannot_shadow_prelude_macro(member: &str) -> bool {
+    member != "panic" && rust_standard_macro_prelude_owner(member).is_some()
 }
 
 pub fn rust_standard_macro_in_crate(owner: &str, member: &str) -> bool {
@@ -6080,12 +7027,180 @@ pub fn rust_standard_macro_in_crate(owner: &str, member: &str) -> bool {
     }
 }
 
+/// Qualified standard macro path spellings recognized by canonical root proof.
+/// `ptr` address macros require `std::ptr::*` / `core::ptr::*` and are never
+/// root-exported as `std::addr_of!` / `core::addr_of!`.
+pub fn rust_standard_macro_qualified_path<'a>(names: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    match names {
+        [
+            owner @ ("std" | "core"),
+            "ptr",
+            member @ ("addr_of" | "addr_of_mut"),
+        ] => Some((*owner, *member)),
+        [owner, member]
+            if rust_standard_macro_in_crate(owner, member)
+                && !matches!(*member, "addr_of" | "addr_of_mut") =>
+        {
+            Some((*owner, *member))
+        }
+        _ => None,
+    }
+}
+
 /// Source scopes supplied by native operand parsing retain original offsets.
 pub struct RustMacroSourceScope<'a> {
     pub byte: usize,
     pub leading_absolute: bool,
     pub fragments: &'a [tree_sitter::Tree],
     pub source: &'a str,
+}
+
+/// Lexical root-binding shadows found in enclosing scopes of the primary tree.
+///
+/// A `mod_item` can legitimately re-export a standard macro and is indexed as a
+/// module start, so callers keep exact certification for it. A non-module
+/// type-namespace item (`struct`/`enum`/`union`/`trait`/`type`) can never be a
+/// macro path root in Rust, so its innermost enclosing scope blocks exact
+/// certification unless a strictly inner `use` binder rebinds the root name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RustMacroPrimaryRootShadow {
+    pub mod_shadow: bool,
+    pub non_module_scope: Option<(usize, usize)>,
+}
+
+/// Bindings written in the physical file are authoritative without treating
+/// every neighboring macro invocation as a possible new path binding.
+pub fn rust_macro_primary_root_shadow(
+    root: Node<'_>,
+    source: &str,
+    byte: usize,
+    root_name: &str,
+) -> RustMacroPrimaryRootShadow {
+    let mut shadow = RustMacroPrimaryRootShadow::default();
+    let mut crossed_module = false;
+    let mut inner_mod_shadow = false;
+    let mut node = root.named_descendant_for_byte_range(byte, byte + 1);
+    while let Some(current) = node {
+        if current.kind() == "mod_item" {
+            crossed_module = true;
+        }
+        let is_non_module_scope = !crossed_module
+            && (current.kind() == "block"
+                || (current.kind() == "declaration_list"
+                    && current
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "mod_item")));
+        if matches!(current.kind(), "block" | "declaration_list") {
+            let mut has_mod = false;
+            let mut has_non_module = false;
+            let mut cursor = current.walk();
+            for child in current.named_children(&mut cursor) {
+                if child.kind() == "mod_item"
+                    && rust_macro_item_name_matches(child, source, root_name)
+                {
+                    has_mod = true;
+                } else if rust_macro_non_module_type_item_binds_root(child, source, root_name) {
+                    has_non_module = true;
+                }
+            }
+            if has_mod && !crossed_module {
+                shadow.mod_shadow = true;
+            }
+            if is_non_module_scope {
+                if has_non_module {
+                    if !inner_mod_shadow && shadow.non_module_scope.is_none() {
+                        shadow.non_module_scope = Some((current.start_byte(), current.end_byte()));
+                    }
+                } else if has_mod {
+                    inner_mod_shadow = true;
+                }
+            }
+        }
+        node = current.parent();
+    }
+    shadow
+}
+
+/// Parsed operand fragments retain their conservative opaque-expansion guard.
+pub fn rust_macro_fragment_root_shadow(
+    root: Node<'_>,
+    source: &str,
+    byte: usize,
+    root_name: &str,
+) -> bool {
+    rust_macro_scope_shadow(root, byte, |child| {
+        if rust_macro_item_binds_root(child, source, root_name) {
+            return true;
+        }
+        let expression = if child.kind() == "expression_statement" {
+            child.named_child(0).unwrap_or(child)
+        } else {
+            child
+        };
+        expression.kind() == "macro_invocation"
+            && !(expression.start_byte() <= byte && byte < expression.end_byte())
+    })
+}
+
+fn rust_macro_item_name_matches(child: Node<'_>, source: &str, root_name: &str) -> bool {
+    child.child_by_field_name("name").is_some_and(|name| {
+        brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+            crate::declarations::rust_node_text(name, source),
+        ) == root_name
+    })
+}
+
+fn rust_macro_non_module_type_item_binds_root(
+    child: Node<'_>,
+    source: &str,
+    root_name: &str,
+) -> bool {
+    matches!(
+        child.kind(),
+        "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item"
+    ) && rust_macro_item_name_matches(child, source, root_name)
+}
+
+fn rust_macro_item_binds_root(child: Node<'_>, source: &str, root_name: &str) -> bool {
+    (child.kind() == "mod_item" && rust_macro_item_name_matches(child, source, root_name))
+        || rust_macro_non_module_type_item_binds_root(child, source, root_name)
+}
+
+fn rust_macro_scope_shadow(
+    root: Node<'_>,
+    byte: usize,
+    shadows: impl Fn(Node<'_>) -> bool,
+) -> bool {
+    let mut node = root.named_descendant_for_byte_range(byte, byte + 1);
+    while let Some(current) = node {
+        if matches!(current.kind(), "block" | "declaration_list") {
+            let mut cursor = current.walk();
+            if current.named_children(&mut cursor).any(&shadows) {
+                return true;
+            }
+        }
+        node = current.parent();
+    }
+    false
+}
+
+/// Like [`rust_macro_root_is_shadowed_in_scopes`], for callers proving a
+/// standard-library (`std`/`core`/`alloc`) root: an explicit non-standard Cargo
+/// dependency under that extern name shadows the sysroot crate (#14956), and an
+/// undecidable target-specific dependency fails closed as `Unavailable`.
+pub fn rust_standard_macro_root_is_shadowed_in_scopes(
+    rust: &dyn crate::graph_support::RustFactSource,
+    walks: &crate::usage_walks::RustUsageWalks<'_>,
+    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+    root_name: &str,
+    scope: &RustMacroSourceScope<'_>,
+) -> Result<bool, crate::graph_support::RustCargoRouteError> {
+    if matches!(root_name, "std" | "core" | "alloc")
+        && rust.selected_declares_non_standard_dependency(file, root_name)?
+    {
+        return Ok(true);
+    }
+    rust_macro_root_is_shadowed_in_scopes(rust, walks, file, root_name, scope)
 }
 
 pub fn rust_macro_root_is_shadowed_in_scopes(
@@ -6120,41 +7235,8 @@ pub fn rust_macro_root_is_shadowed_in_scopes(
                     return Ok(true);
                 }
             }
-            let mut node = root.named_descendant_for_byte_range(byte, byte + 1);
-            while let Some(current) = node {
-                if matches!(current.kind(), "block" | "declaration_list") {
-                    let mut cursor = current.walk();
-                    for child in current.named_children(&mut cursor) {
-                        if matches!(
-                            child.kind(),
-                            "mod_item"
-                                | "struct_item"
-                                | "enum_item"
-                                | "union_item"
-                                | "trait_item"
-                                | "type_item"
-                        ) && child.child_by_field_name("name").is_some_and(|name| {
-                            brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
-                                crate::declarations::rust_node_text(name, scope.source),
-                            ) == root_name
-                        }) {
-                            return Ok(true);
-                        }
-                        // An opaque sibling expansion can introduce a path binding.
-                        // Do not descend into item bodies or sibling lexical scopes.
-                        let expression = if child.kind() == "expression_statement" {
-                            child.named_child(0).unwrap_or(child)
-                        } else {
-                            child
-                        };
-                        if expression.kind() == "macro_invocation"
-                            && !(expression.start_byte() <= byte && byte < expression.end_byte())
-                        {
-                            return Ok(true);
-                        }
-                    }
-                }
-                node = current.parent();
+            if rust_macro_fragment_root_shadow(root, scope.source, byte, root_name) {
+                return Ok(true);
             }
         }
     }
@@ -6294,7 +7376,7 @@ pub fn rust_macro_root_is_shadowed_in_scopes(
 }
 
 /// The library crate that owns a standard macro.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum StandardMacroOwner {
     Std,
     Core,
@@ -6311,7 +7393,7 @@ impl StandardMacroOwner {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum StandardMacroIdentityUnknown {
     Route(crate::graph_support::RustCargoRouteError),
     ExternalGlobInventoryUnavailable,
@@ -6320,7 +7402,7 @@ pub enum StandardMacroIdentityUnknown {
     Unresolved,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 pub enum StandardMacroIdentity {
     Standard {
         owner: StandardMacroOwner,
@@ -6328,46 +7410,178 @@ pub enum StandardMacroIdentity {
     },
     NotStandard,
     LocallyBound,
+    /// A nonstandard macro selected by its canonical source declaration.
+    SourceDefinition {
+        file: std::path::PathBuf,
+        source_oid: git2::Oid,
+        declaration: brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId,
+    },
     Shadowed,
     Unknown(StandardMacroIdentityUnknown),
+}
+
+/// Debug a workspace-relative path with `/` separators on every host.
+///
+/// These identities reach platform-independent diagnostic prose, so the
+/// host's native separator must not leak into it.
+struct SlashPathDebug<'a>(&'a std::path::Path);
+
+impl std::fmt::Debug for SlashPathDebug<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(
+            &brokk_bifrost_core::path_utils::workspace_relative_slash_path(self.0),
+            f,
+        )
+    }
+}
+
+impl std::fmt::Debug for StandardMacroIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Standard { owner, member } => f
+                .debug_struct("Standard")
+                .field("owner", owner)
+                .field("member", member)
+                .finish(),
+            Self::NotStandard => f.write_str("NotStandard"),
+            Self::LocallyBound => f.write_str("LocallyBound"),
+            Self::SourceDefinition {
+                file, declaration, ..
+            } => {
+                // The OID is pinned-read evidence, not rendered identity. Keep
+                // checkout line endings out of platform-independent output.
+                f.debug_struct("SourceDefinition")
+                    .field("file", &SlashPathDebug(file))
+                    .field("declaration", declaration)
+                    .finish()
+            }
+            Self::Shadowed => f.write_str("Shadowed"),
+            Self::Unknown(reason) => f.debug_tuple("Unknown").field(reason).finish(),
+        }
+    }
 }
 
 /// Exact source revision of nightly-2026-08-24's standard library, audited for
 /// enclosing-scope item freedom (#11532). Other selected libraries fail closed.
 pub const ITEM_FREE_MACRO_STDLIB_REVISION: &str = "fb6531d550e0075b9eb9a51464f404805eec87d9";
 
-/// This proves only that no items enter the invocation's enclosing scope.
+/// The lexical item effect a reviewed macro expansion has on the enclosing
+/// scope. The standard-library audit answers only this question.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StandardMacroLexicalEffect {
     NoItemsIntroduced,
     Unknown,
 }
 
-/// Audited expansion shapes at ITEM_FREE_MACRO_STDLIB_REVISION; the member
-/// table is rust_item_free_macro_candidate. An item inside an argument block
-/// remains inside that block, not this scope.
-pub fn standard_macro_lexical_effect(
-    identity: &StandardMacroIdentity,
-    selected_stdlib_revision: &str,
-) -> StandardMacroLexicalEffect {
-    if crate::format_args::rust_std_macro_expands_to_no_items(identity, selected_stdlib_revision) {
-        StandardMacroLexicalEffect::NoItemsIntroduced
-    } else {
-        StandardMacroLexicalEffect::Unknown
+/// One reviewed macro's audited effects.
+///
+/// This is analysis-completeness capability, not product policy: a record
+/// carries no sources, sinks, rules or semantic models. Each consumer reads
+/// only the field its own question names, and a missing field or missing
+/// record stays open or unproven for that consumer.
+///
+/// Consumers:
+/// - the reverse macro-frontier proof (`rust_reverse_rows` in the store) reads
+///   `emitted_identifiers`, `call_site_names` and `synthesizes`;
+/// - the standard-library item-free and lexical discharge
+///   (`standard_macro_lexical_effect`, `rust_std_macro_expands_to_no_items`
+///   and the name-only `rust_item_free_macro_candidate` pre-filter) reads only
+///   `lexical_item_effect`;
+/// - the future #16476 store discharge and #16117 family records read the
+///   fields their own questions require.
+///
+/// A new audited effect, such as #15748's standard-macro result type, is one
+/// more optional field on this record, not a second table keyed by effect.
+/// New reviews extend this module instead of adding another table.
+#[derive(Clone, Copy, Debug)]
+pub struct ReviewedMacro {
+    pub identity: ReviewedMacroIdentity,
+    pub lexical_item_effect: StandardMacroLexicalEffect,
+    /// Every non-metavariable identifier the expansion writes, transitively.
+    /// `None` means this question was not reviewed.
+    pub emitted_identifiers: Option<&'static [&'static str]>,
+    /// Unqualified names the expansion resolves at the invocation site.
+    /// `None` means this question was not reviewed.
+    pub call_site_names: Option<&'static [ReviewedCallSiteName]>,
+    /// Whether the expansion can invent an identifier. `None` means this
+    /// question was not reviewed.
+    pub synthesizes: Option<bool>,
+    /// Inner directives the expansion consumes from its own input. The reverse
+    /// frontier proof walks invocation input tokens and rejects every other
+    /// attribute. `None` means this question was not reviewed.
+    pub input_directives: Option<&'static [ReviewedInputDirective]>,
+}
+
+/// One inner input directive a reviewed expansion consumes itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReviewedInputDirective {
+    pub name: &'static str,
+    pub inner: bool,
+}
+
+/// How a reviewed macro is identified: a standard-library revision plus its
+/// path, or a Cargo package plus its audited exact versions and module path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReviewedMacroIdentity {
+    StandardLibrary {
+        revision: &'static str,
+        path: &'static str,
+    },
+    Package {
+        package: &'static str,
+        versions: &'static [&'static str],
+        /// crates.io checksum the audit was performed against.
+        checksum: &'static str,
+        module: &'static str,
+        name: &'static str,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReviewedCallSiteNamespace {
+    Value,
+    Macro,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReviewedCallSiteName {
+    pub name: &'static str,
+    pub namespace: ReviewedCallSiteNamespace,
+}
+
+/// The complete export inventory of a reviewed glob-exporting module. A name
+/// absent from one of these lists cannot be supplied by that module's glob.
+#[derive(Clone, Copy, Debug)]
+pub struct ReviewedMacroModule {
+    pub package: &'static str,
+    pub versions: &'static [&'static str],
+    pub module: &'static str,
+    pub macros: &'static [&'static str],
+    pub values: &'static [&'static str],
+    pub types: &'static [&'static str],
+}
+
+const fn standard_reviewed_macro(path: &'static str) -> ReviewedMacro {
+    ReviewedMacro {
+        identity: ReviewedMacroIdentity::StandardLibrary {
+            revision: ITEM_FREE_MACRO_STDLIB_REVISION,
+            path,
+        },
+        lexical_item_effect: StandardMacroLexicalEffect::NoItemsIntroduced,
+        emitted_identifiers: None,
+        call_site_names: None,
+        synthesizes: None,
+        input_directives: None,
     }
 }
 
-/// The audit table: the one place the item-free members live. The only
-/// name-only caller is the lowering-time guard pre-filter, which has no resolver;
-/// every admission goes through rust_std_macro_expands_to_no_items. A syntax
-/// candidate only: identity and selected-library audit are required before any
-/// consumer can use the guarded alternate.
-///
-/// Every member below was read at ITEM_FREE_MACRO_STDLIB_REVISION (#11532 for the
-/// first ten, #13259 for the rest). A member qualifies only if every arm and
-/// every owner (std, core, alloc) expands to no items.
+/// The standard-library audit's member list. Every member below was read at
+/// ITEM_FREE_MACRO_STDLIB_REVISION (#11532 for the first ten, #13259 for the
+/// rest). A member qualifies only if every arm and every owner (std, core,
+/// alloc) expands to no items:
 /// - print/eprint create a block with an I/O formatting call; println/eprintln
-///   delegate their empty arm to those macros and otherwise create the same block.
+///   delegate their empty arm to those macros and otherwise create the same
+///   block.
 /// - assert is a compiler expression (rustc_builtin_macros/src/assert.rs).
 /// - assert_eq/assert_ne create block-wrapped match expressions; all locals stay
 ///   in the match arms.
@@ -6393,26 +7607,619 @@ pub fn standard_macro_lexical_effect(
 ///   core's) is a call or a block of one call statement
 ///   (panicking::panic, panic_str_2015, panic_display, panic_fmt,
 ///   rt::begin_panic, rt::panic_display, rt::panic_fmt over const_format_args!).
+pub const REVIEWED_MACROS: &[ReviewedMacro] = &[
+    standard_reviewed_macro("print"),
+    standard_reviewed_macro("println"),
+    standard_reviewed_macro("eprint"),
+    standard_reviewed_macro("eprintln"),
+    standard_reviewed_macro("assert"),
+    standard_reviewed_macro("assert_eq"),
+    standard_reviewed_macro("assert_ne"),
+    standard_reviewed_macro("debug_assert"),
+    standard_reviewed_macro("debug_assert_eq"),
+    standard_reviewed_macro("debug_assert_ne"),
+    standard_reviewed_macro("format"),
+    standard_reviewed_macro("vec"),
+    standard_reviewed_macro("dbg"),
+    standard_reviewed_macro("write"),
+    standard_reviewed_macro("writeln"),
+    standard_reviewed_macro("panic"),
+    PROPTEST_MACRO_PROP_ASSERT,
+    PROPTEST_MACRO_PROP_ASSERT_EQ,
+    PROPTEST_MACRO_PROP_ASSERT_NE,
+    PROPTEST_MACRO_PROP_ASSUME,
+    PROPTEST_MACRO_PROP_COMPOSE,
+    PROPTEST_MACRO_PROP_ONEOF,
+    PROPTEST_MACRO_PROPTEST,
+];
+
+const PROPTEST_VERSIONS: &[&str] = &["1.11.0"];
+/// crates.io sha256 of the reviewed tarball, also recorded in Cargo.lock.
+const PROPTEST_CRATES_IO_CHECKSUM: &str =
+    "4b45fcc2344c680f5025fe57779faef368840d0bd1f42f216291f0dc4ace4744";
+const PROPTEST_PRELUDE_PATH: &str = "prelude";
+const PROPTEST_PRELUDE_MACROS: &[&str] = &[
+    "prop_assert",
+    "prop_assert_eq",
+    "prop_assert_ne",
+    "prop_assume",
+    "prop_compose",
+    "prop_oneof",
+    "proptest",
+];
+
+/// Reviewed external macro capabilities by Cargo package.
+///
+/// proptest 1.11.0 was reviewed from the crates.io tarball whose sha256 is
+/// `4b45fcc2344c680f5025fe57779faef368840d0bd1f42f216291f0dc4ace4744`,
+/// the checksum its Cargo.lock entry records. `src/prelude.rs:27-30` exports
+/// exactly the macro list above; `src/prelude.rs:23-37` exports the value,
+/// type and module names. Only the prelude's macros are reviewed: a macro
+/// imported from any other module stays open.
+pub const REVIEWED_MACRO_MODULES: &[ReviewedMacroModule] = &[ReviewedMacroModule {
+    package: "proptest",
+    versions: PROPTEST_VERSIONS,
+    module: PROPTEST_PRELUDE_PATH,
+    macros: PROPTEST_PRELUDE_MACROS,
+    // src/prelude.rs:23 (any, any_with), :24 (Just).
+    values: &["Just", "any", "any_with"],
+    // src/prelude.rs:23-32 plus the re-exported `prop` module at :37-53.
+    types: &[
+        "Arbitrary",
+        "BoxedStrategy",
+        "ProptestConfig",
+        "ProptestResultExt",
+        "Rng",
+        "RngCore",
+        "SBoxedStrategy",
+        "Strategy",
+        "TestCaseError",
+        "prop",
+    ],
+}];
+
+/// The reviewed macro a glob-importing package and module exports.
+pub fn reviewed_package_macro(
+    package: &str,
+    module: &str,
+    name: &str,
+) -> Option<&'static ReviewedMacro> {
+    REVIEWED_MACROS.iter().find(|record| {
+        matches!(
+            record.identity,
+            ReviewedMacroIdentity::Package {
+                package: record_package,
+                module: record_module,
+                name: record_name,
+                ..
+            } if record_package == package
+                && record_module == module
+                && record_name == name
+        )
+    })
+}
+
+/// The audited exact versions of a reviewed package.
+pub fn reviewed_package_versions(package: &str) -> Option<&'static [&'static str]> {
+    REVIEWED_MACROS
+        .iter()
+        .find_map(|record| match record.identity {
+            ReviewedMacroIdentity::Package {
+                package: record_package,
+                versions,
+                ..
+            } if record_package == package => Some(versions),
+            _ => None,
+        })
+}
+
+/// The crates.io checksum of a reviewed package's audited version.
+pub fn reviewed_package_checksum(package: &str) -> Option<&'static str> {
+    REVIEWED_MACROS
+        .iter()
+        .find_map(|record| match record.identity {
+            ReviewedMacroIdentity::Package {
+                package: record_package,
+                checksum,
+                ..
+            } if record_package == package => Some(checksum),
+            _ => None,
+        })
+}
+
+/// The complete export inventory of a reviewed glob-exporting module.
+pub fn reviewed_package_module(
+    package: &str,
+    module: &str,
+) -> Option<&'static ReviewedMacroModule> {
+    REVIEWED_MACRO_MODULES
+        .iter()
+        .find(|record| record.package == package && record.module == module)
+}
+
+/// Whether the standard-library audit reviewed a macro's lexical item effect at
+/// `selected_stdlib_revision`. A missing record or a different revision answers
+/// [`StandardMacroLexicalEffect::Unknown`].
+pub fn reviewed_standard_macro_lexical_item_effect(
+    owner: &str,
+    member: &str,
+    selected_stdlib_revision: &str,
+) -> StandardMacroLexicalEffect {
+    if selected_stdlib_revision != ITEM_FREE_MACRO_STDLIB_REVISION
+        || !rust_standard_macro_in_crate(owner, member)
+    {
+        return StandardMacroLexicalEffect::Unknown;
+    }
+    REVIEWED_MACROS
+        .iter()
+        .find(|record| {
+            matches!(
+                record.identity,
+                ReviewedMacroIdentity::StandardLibrary { revision, path }
+                    if revision == ITEM_FREE_MACRO_STDLIB_REVISION && path == member
+            )
+        })
+        .map_or(StandardMacroLexicalEffect::Unknown, |record| {
+            record.lexical_item_effect
+        })
+}
+
+/// Audited expansion shapes at ITEM_FREE_MACRO_STDLIB_REVISION. An item inside
+/// an argument block remains inside that block, not this scope.
+pub fn standard_macro_lexical_effect(
+    identity: &StandardMacroIdentity,
+    selected_stdlib_revision: &str,
+) -> StandardMacroLexicalEffect {
+    let StandardMacroIdentity::Standard { owner, member } = identity else {
+        return StandardMacroLexicalEffect::Unknown;
+    };
+    reviewed_standard_macro_lexical_item_effect(owner.as_str(), member, selected_stdlib_revision)
+}
+
+/// The audit table's name-only pre-filter: the one place the item-free member
+/// names live. The only name-only caller is the lowering-time guard
+/// pre-filter, which has no resolver; every admission goes through
+/// `rust_std_macro_expands_to_no_items`. A syntax candidate only: identity and
+/// selected-library audit are required before any consumer can use the guarded
+/// alternate.
 pub fn rust_item_free_macro_candidate(member: &str) -> bool {
-    matches!(
-        member,
-        "print"
-            | "println"
-            | "eprint"
-            | "eprintln"
-            | "assert"
-            | "assert_eq"
-            | "assert_ne"
-            | "debug_assert"
-            | "debug_assert_eq"
-            | "debug_assert_ne"
-            | "format"
-            | "vec"
-            | "dbg"
-            | "write"
-            | "writeln"
-            | "panic"
-    )
+    REVIEWED_MACROS.iter().any(|record| {
+        matches!(
+            record.identity,
+            ReviewedMacroIdentity::StandardLibrary { revision, path }
+                if revision == ITEM_FREE_MACRO_STDLIB_REVISION && path == member
+        ) && record.lexical_item_effect == StandardMacroLexicalEffect::NoItemsIntroduced
+    })
+}
+
+const PROPTEST_MACRO_PROP_ASSERT: ReviewedMacro = ReviewedMacro {
+    identity: ReviewedMacroIdentity::Package {
+        package: "proptest",
+        versions: PROPTEST_VERSIONS,
+        checksum: PROPTEST_CRATES_IO_CHECKSUM,
+        module: PROPTEST_PRELUDE_PATH,
+        name: "prop_assert",
+    },
+    lexical_item_effect: StandardMacroLexicalEffect::Unknown,
+    emitted_identifiers: Some(&[
+        "Err",
+        "Result",
+        "TestCaseError",
+        "alloc",
+        "concat",
+        "core",
+        "fail",
+        "file",
+        "fmt",
+        "format",
+        "line",
+        "message",
+        "prop_assert",
+        "result",
+        "stringify",
+        "test_runner",
+    ]),
+    call_site_names: Some(&[]),
+    synthesizes: Some(false),
+    input_directives: None,
+};
+
+const PROPTEST_MACRO_PROP_ASSERT_EQ: ReviewedMacro = ReviewedMacro {
+    identity: ReviewedMacroIdentity::Package {
+        package: "proptest",
+        versions: PROPTEST_VERSIONS,
+        checksum: PROPTEST_CRATES_IO_CHECKSUM,
+        module: PROPTEST_PRELUDE_PATH,
+        name: "prop_assert_eq",
+    },
+    lexical_item_effect: StandardMacroLexicalEffect::Unknown,
+    emitted_identifiers: Some(&[
+        "Err",
+        "Result",
+        "TestCaseError",
+        "alloc",
+        "concat",
+        "core",
+        "eq",
+        "fail",
+        "file",
+        "fmt",
+        "format",
+        "left",
+        "line",
+        "message",
+        "prop_assert",
+        "result",
+        "right",
+        "stringify",
+        "test_runner",
+    ]),
+    call_site_names: Some(&[ReviewedCallSiteName {
+        name: "concat",
+        namespace: ReviewedCallSiteNamespace::Macro,
+    }]),
+    synthesizes: Some(false),
+    input_directives: None,
+};
+
+const PROPTEST_MACRO_PROP_ASSERT_NE: ReviewedMacro = ReviewedMacro {
+    identity: ReviewedMacroIdentity::Package {
+        package: "proptest",
+        versions: PROPTEST_VERSIONS,
+        checksum: PROPTEST_CRATES_IO_CHECKSUM,
+        module: PROPTEST_PRELUDE_PATH,
+        name: "prop_assert_ne",
+    },
+    lexical_item_effect: StandardMacroLexicalEffect::Unknown,
+    emitted_identifiers: Some(&[
+        "Err",
+        "Result",
+        "TestCaseError",
+        "alloc",
+        "concat",
+        "core",
+        "fail",
+        "file",
+        "fmt",
+        "format",
+        "left",
+        "line",
+        "message",
+        "ne",
+        "prop_assert",
+        "result",
+        "right",
+        "stringify",
+        "test_runner",
+    ]),
+    call_site_names: Some(&[ReviewedCallSiteName {
+        name: "concat",
+        namespace: ReviewedCallSiteNamespace::Macro,
+    }]),
+    synthesizes: Some(false),
+    input_directives: None,
+};
+
+const PROPTEST_MACRO_PROP_ASSUME: ReviewedMacro = ReviewedMacro {
+    identity: ReviewedMacroIdentity::Package {
+        package: "proptest",
+        versions: PROPTEST_VERSIONS,
+        checksum: PROPTEST_CRATES_IO_CHECKSUM,
+        module: PROPTEST_PRELUDE_PATH,
+        name: "prop_assume",
+    },
+    lexical_item_effect: StandardMacroLexicalEffect::Unknown,
+    emitted_identifiers: Some(&[
+        "Err",
+        "Result",
+        "TestCaseError",
+        "alloc",
+        "column",
+        "concat",
+        "core",
+        "file",
+        "fmt",
+        "format",
+        "line",
+        "prop_assume",
+        "reject",
+        "result",
+        "stringify",
+        "test_runner",
+    ]),
+    call_site_names: Some(&[]),
+    synthesizes: Some(false),
+    input_directives: None,
+};
+
+const PROPTEST_MACRO_PROP_COMPOSE: ReviewedMacro = ReviewedMacro {
+    identity: ReviewedMacroIdentity::Package {
+        package: "proptest",
+        versions: PROPTEST_VERSIONS,
+        checksum: PROPTEST_CRATES_IO_CHECKSUM,
+        module: PROPTEST_PRELUDE_PATH,
+        name: "prop_compose",
+    },
+    lexical_item_effect: StandardMacroLexicalEffect::Unknown,
+    emitted_identifiers: Some(&[
+        "Strategy",
+        "Value",
+        "_EXT",
+        "_PAT",
+        "_STRAT",
+        "_WRAP",
+        "_WRAPPAT",
+        "any",
+        "arbitrary",
+        "must_use",
+        "prop_flat_map",
+        "prop_map",
+        "proptest_helper",
+        "strat",
+        "strategy",
+    ]),
+    call_site_names: Some(&[]),
+    synthesizes: Some(false),
+    input_directives: None,
+};
+
+const PROPTEST_MACRO_PROP_ONEOF: ReviewedMacro = ReviewedMacro {
+    identity: ReviewedMacroIdentity::Package {
+        package: "proptest",
+        versions: PROPTEST_VERSIONS,
+        checksum: PROPTEST_CRATES_IO_CHECKSUM,
+        module: PROPTEST_PRELUDE_PATH,
+        name: "prop_oneof",
+    },
+    lexical_item_effect: StandardMacroLexicalEffect::Unknown,
+    emitted_identifiers: Some(&[
+        "Arc",
+        "Strategy",
+        "TupleUnion",
+        "Union",
+        "allow",
+        "arc_with_non_send_sync",
+        "boxed",
+        "clippy",
+        "new",
+        "new_weighted",
+        "prop_oneof",
+        "std_facade",
+        "strategy",
+        "vec",
+    ]),
+    call_site_names: Some(&[ReviewedCallSiteName {
+        name: "vec",
+        namespace: ReviewedCallSiteNamespace::Macro,
+    }]),
+    synthesizes: Some(false),
+    input_directives: None,
+};
+
+const PROPTEST_MACRO_PROPTEST: ReviewedMacro = ReviewedMacro {
+    identity: ReviewedMacroIdentity::Package {
+        package: "proptest",
+        versions: PROPTEST_VERSIONS,
+        checksum: PROPTEST_CRATES_IO_CHECKSUM,
+        module: PROPTEST_PRELUDE_PATH,
+        name: "proptest",
+    },
+    lexical_item_effect: StandardMacroLexicalEffect::Unknown,
+    emitted_identifiers: Some(&[
+        "Config",
+        "Err",
+        "NamedArguments",
+        "Ok",
+        "Option",
+        "Result",
+        "Some",
+        "Strategy",
+        "TestRunner",
+        "_BODY",
+        "_BODY2",
+        "_EXT",
+        "_PAT",
+        "_STR",
+        "_STRAT",
+        "_WRAP",
+        "_WRAPPAT",
+        "_WRAPSTR",
+        "__sugar_to_owned",
+        "any",
+        "arbitrary",
+        "clone",
+        "concat",
+        "config",
+        "contextualize_config",
+        "core",
+        "default",
+        "e",
+        "eq",
+        "file",
+        "fmt",
+        "force_no_fork",
+        "module_path",
+        "names",
+        "ne",
+        "new",
+        "option",
+        "panic",
+        "prop_map",
+        "proptest",
+        "proptest_config",
+        "proptest_helper",
+        "result",
+        "run",
+        "runner",
+        "source_file",
+        "strategy",
+        "stringify",
+        "sugar",
+        "test_name",
+        "test_runner",
+        "values",
+    ]),
+    call_site_names: Some(&[
+        ReviewedCallSiteName {
+            name: "Some",
+            namespace: ReviewedCallSiteNamespace::Value,
+        },
+        ReviewedCallSiteName {
+            name: "file",
+            namespace: ReviewedCallSiteNamespace::Macro,
+        },
+    ]),
+    synthesizes: Some(false),
+    // `proptest!` consumes exactly one `#![proptest_config(expr)]` arm
+    // (proptest 1.11.0 src/sugar.rs:152 and :167); the other macro records do
+    // not read an inner directive.
+    input_directives: Some(&[ReviewedInputDirective {
+        name: "proptest_config",
+        inner: true,
+    }]),
+};
+
+#[cfg(test)]
+mod reviewed_macro_tests {
+    use super::*;
+
+    #[test]
+    fn reviewed_package_macro_lookup_is_exact() {
+        assert!(reviewed_package_macro("proptest", "prelude", "proptest").is_some());
+        assert!(reviewed_package_macro("proptest", "prelude", "prop_assert_eq").is_some());
+        assert!(reviewed_package_macro("proptest", "prelude", "not_a_macro").is_none());
+        assert!(reviewed_package_macro("proptest", "other", "proptest").is_none());
+        assert!(reviewed_package_macro("proptest_helper", "prelude", "proptest").is_none());
+        assert_eq!(
+            reviewed_package_versions("proptest"),
+            Some(["1.11.0"].as_slice()),
+            "only the audited exact version is reviewed"
+        );
+        assert!(reviewed_package_versions("serde").is_none());
+        assert_eq!(
+            reviewed_package_checksum("proptest"),
+            Some("4b45fcc2344c680f5025fe57779faef368840d0bd1f42f216291f0dc4ace4744"),
+            "the audited crates.io checksum is part of package identity"
+        );
+        assert!(reviewed_package_checksum("serde").is_none());
+        assert!(reviewed_package_module("proptest", "prelude").is_some());
+        assert!(reviewed_package_module("proptest", "other").is_none());
+    }
+
+    #[test]
+    fn reviewed_macro_facts_are_ordered_and_consistent() {
+        for record in REVIEWED_MACROS {
+            if let ReviewedMacroIdentity::StandardLibrary { revision, path } = record.identity {
+                assert_eq!(revision, ITEM_FREE_MACRO_STDLIB_REVISION);
+                assert_eq!(
+                    record.emitted_identifiers, None,
+                    "the std audit never reviewed emitted identifiers"
+                );
+                assert_eq!(record.call_site_names, None);
+                assert_eq!(record.synthesizes, None);
+                assert_eq!(record.input_directives, None);
+                assert_eq!(
+                    rust_item_free_macro_candidate(path),
+                    record.lexical_item_effect == StandardMacroLexicalEffect::NoItemsIntroduced,
+                    "a standard record's candidate answer follows its lexical item effect"
+                );
+            }
+        }
+        for module in REVIEWED_MACRO_MODULES {
+            assert!(!module.package.is_empty());
+            assert!(!module.versions.is_empty());
+            assert!(!module.module.is_empty());
+            assert!(is_sorted_and_unique(module.macros));
+            assert!(is_sorted_and_unique(module.values));
+            assert!(is_sorted_and_unique(module.types));
+            for name in module.macros {
+                let record = reviewed_package_macro(module.package, module.module, name)
+                    .expect("every reviewed module macro has a record");
+                let ReviewedMacroIdentity::Package { versions, .. } = record.identity else {
+                    panic!("a reviewed module macro has a package identity");
+                };
+                assert_eq!(versions, module.versions);
+                let emitted = record
+                    .emitted_identifiers
+                    .expect("a package record states its emitted identifiers");
+                assert!(is_sorted_and_unique(emitted));
+                if *name == "proptest" {
+                    assert_eq!(
+                        record.input_directives,
+                        Some(
+                            [ReviewedInputDirective {
+                                name: "proptest_config",
+                                inner: true,
+                            }]
+                            .as_slice()
+                        ),
+                        "proptest! consumes #![proptest_config(..)]"
+                    );
+                } else {
+                    assert_eq!(
+                        record.input_directives, None,
+                        "{name} does not consume an input directive"
+                    );
+                }
+                let call_sites = record
+                    .call_site_names
+                    .expect("a package record states its call-site names");
+                assert_eq!(record.synthesizes, Some(false));
+                for call_site in call_sites {
+                    assert!(
+                        emitted.contains(&call_site.name),
+                        "{name} resolves {} but does not list it as emitted",
+                        call_site.name
+                    );
+                    match call_site.namespace {
+                        ReviewedCallSiteNamespace::Value => assert!(
+                            !module.macros.contains(&call_site.name),
+                            "{} is a reviewed macro, not a value",
+                            call_site.name
+                        ),
+                        ReviewedCallSiteNamespace::Macro => assert!(
+                            !module.values.contains(&call_site.name),
+                            "{} is a value, not a macro",
+                            call_site.name
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reviewed_macro_proptest_emits_its_unqualified_names() {
+        let proptest = reviewed_package_macro("proptest", "prelude", "proptest")
+            .expect("reviewed proptest macro");
+        let emitted = proptest.emitted_identifiers.expect("emitted identifiers");
+        for name in ["Some", "file", "eq", "fmt", "ne"] {
+            assert!(
+                emitted.contains(&name),
+                "proptest! writes {name} and must list it"
+            );
+        }
+        for (macro_name, unqualified) in [("prop_assert_eq", "concat"), ("prop_oneof", "vec")] {
+            let record = reviewed_package_macro("proptest", "prelude", macro_name)
+                .expect("reviewed proptest prelude macro");
+            assert!(
+                record
+                    .emitted_identifiers
+                    .expect("emitted identifiers")
+                    .contains(&unqualified),
+                "{macro_name} writes {unqualified} and must list it"
+            );
+        }
+        assert_eq!(
+            proptest.call_site_names.expect("call-site names").len(),
+            2,
+            "proptest! resolves Some and file at the call site"
+        );
+    }
+
+    fn is_sorted_and_unique<T: Ord + std::fmt::Debug>(values: &[T]) -> bool {
+        values.windows(2).all(|window| window[0] < window[1])
+    }
 }
 
 /// Source candidates of this spelling that cannot be ruled out at the site.
@@ -6437,8 +8244,6 @@ pub fn macro_candidate_roots(
         }
         if walks.macro_declaration_may_be_visible_from(file, site_roots.as_deref(), &declaration)? {
             roots.insert(declaration);
-        } else {
-            note_pruned_macro_root();
         }
     }
     Ok(roots)
@@ -6447,13 +8252,17 @@ pub fn macro_candidate_roots(
 /// Prove standard macro identity independently of a caller's supported operands.
 /// Qualified paths deliberately do not require the implicit prelude: explicit
 /// library paths remain usable when the implicit prelude is disabled.
+/// `tree` is the physical source tree; parsed operand trees belong in
+/// `enclosing_fragments`, even when `invocation` belongs to one of them.
 #[allow(clippy::too_many_arguments)]
 pub fn standard_macro_identity<'tree>(
     analyzer: &dyn crate::graph_support::RustFactSource,
-    walks: &crate::usage_walks::RustUsageWalks<'_>,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    keep_going: &dyn Fn() -> bool,
     file: &brokk_bifrost_core::analyzer::model::ProjectFile,
     invocation: Node<'tree>,
     source: &str,
+    tree: &tree_sitter::Tree,
     exported: Option<&ExportedMacroDefinitions<'tree>>,
     lexical_context: Node<'tree>,
     enclosing_fragments: &[tree_sitter::Tree],
@@ -6494,10 +8303,12 @@ pub fn standard_macro_identity<'tree>(
     for wrapper in wrappers {
         match standard_macro_identity_in_scope(
             analyzer,
-            walks,
+            token,
+            keep_going,
             file,
             wrapper,
             source,
+            tree,
             exported,
             lexical_context,
             enclosing_fragments,
@@ -6506,15 +8317,22 @@ pub fn standard_macro_identity<'tree>(
             StandardMacroIdentity::Unknown(reason) => {
                 return StandardMacroIdentity::Unknown(reason);
             }
-            _ => return StandardMacroIdentity::Unknown(StandardMacroIdentityUnknown::Unresolved),
+            StandardMacroIdentity::NotStandard
+            | StandardMacroIdentity::LocallyBound
+            | StandardMacroIdentity::SourceDefinition { .. }
+            | StandardMacroIdentity::Shadowed => {
+                return StandardMacroIdentity::Unknown(StandardMacroIdentityUnknown::Unresolved);
+            }
         }
     }
     standard_macro_identity_in_scope(
         analyzer,
-        walks,
+        token,
+        keep_going,
         file,
         invocation,
         source,
+        tree,
         exported,
         lexical_context,
         enclosing_fragments,
@@ -6524,74 +8342,43 @@ pub fn standard_macro_identity<'tree>(
 #[allow(clippy::too_many_arguments)]
 fn standard_macro_identity_in_scope<'tree>(
     analyzer: &dyn crate::graph_support::RustFactSource,
-    walks: &crate::usage_walks::RustUsageWalks<'_>,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    keep_going: &dyn Fn() -> bool,
     file: &brokk_bifrost_core::analyzer::model::ProjectFile,
     invocation: Node<'tree>,
     source: &str,
+    tree: &tree_sitter::Tree,
     exported: Option<&ExportedMacroDefinitions<'tree>>,
     lexical_context: Node<'tree>,
     enclosing_fragments: &[tree_sitter::Tree],
 ) -> StandardMacroIdentity {
-    use crate::usage::RustReferenceNamespace;
-    use StandardMacroIdentity::{NotStandard, Unknown};
-    use StandardMacroIdentityUnknown::{Route, Unresolved};
-    let Some(path) = invocation.child_by_field_name("macro") else {
-        return NotStandard;
-    };
-    let Some(segments) = crate::graph_support::rust_path_segments(path) else {
-        return NotStandard;
-    };
-    let names = segments
-        .iter()
-        .map(|node| {
-            brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(rust_node_text(
-                *node, source,
-            ))
-        })
-        .collect::<Vec<_>>();
-    let Some(member) = names.last().copied() else {
-        return NotStandard;
-    };
-    let roots = match macro_candidate_roots(walks, file, member) {
-        Ok(roots) => roots,
-        Err(error) => return Unknown(Route(error)),
-    };
-    // The walker carries the request's cancellation predicate; a cancelled walk
-    // reports cancellation instead of a truncated standard answer.
-    let seeds = match walks.binding_seeds_while(analyzer, &roots, &|| !walks.cancelled()) {
-        Ok(Some(value)) => value,
-        Ok(None) if walks.cancelled() => {
-            return Unknown(Route(crate::graph_support::RustCargoRouteError::Cancelled));
-        }
-        Ok(None) => return Unknown(Unresolved),
-        Err(error) => return Unknown(Route(error)),
-    };
-    let absolute = crate::graph_support::rust_path_is_leading_absolute(path);
-    let resolution = match crate::usage::usage_reference_at_with_walks(
-        analyzer,
-        walks,
+    if !keep_going() {
+        return StandardMacroIdentity::Unknown(StandardMacroIdentityUnknown::Route(
+            crate::graph_support::RustCargoRouteError::Cancelled,
+        ));
+    }
+    let enclosing_fragments = enclosing_fragments.iter().collect::<Vec<_>>();
+    analyzer.selected_standard_macro_identity(
         file,
-        &seeds,
-        &names,
-        path.start_byte(),
-        RustReferenceNamespace::Macro,
-        false,
-        absolute,
-    ) {
-        Ok(resolution) => resolution,
-        Err(error) => return Unknown(Route(error.into())),
-    };
-    standard_macro_identity_with_resolution(
-        analyzer,
-        walks,
-        file,
-        invocation,
-        source,
-        exported,
-        lexical_context,
-        enclosing_fragments,
-        &seeds,
-        &resolution,
+        &StandardMacroInvocation {
+            lexical_caches: analyzer.lexical_caches(),
+            tree,
+            primary_tree: Some(tree),
+            token: Some(token),
+            invocation,
+            source,
+            exported,
+            lexical_context,
+            enclosing_fragments: &enclosing_fragments,
+            import_inventories: &[],
+        },
+        &mut |statements| {
+            use brokk_bifrost_core::analyzer::carried_context::{
+                RustProducerDimension, charge_rust_producer_work,
+            };
+            keep_going()
+                && charge_rust_producer_work(RustProducerDimension::InventoryStatements, statements)
+        },
     )
 }
 
@@ -6611,6 +8398,10 @@ pub enum StandardMacroResolution<'a> {
         crate_root: &'a str,
         member: &'a str,
         is_macro: bool,
+        /// True only when the resolved crate carries verified Rust standard-library
+        /// (sysroot) provenance. Workspace or registry crates merely named `std`,
+        /// `core`, or `alloc` must pass `false` (#14956).
+        is_sysroot: bool,
     },
     Ambiguous,
     Unresolved,
@@ -6635,8 +8426,9 @@ pub fn certify_standard_macro(
             crate_root,
             member,
             is_macro,
+            is_sysroot,
         } => {
-            return if is_macro && rust_standard_macro_in_crate(crate_root, member) {
+            return if is_sysroot && is_macro && rust_standard_macro_in_crate(crate_root, member) {
                 Standard {
                     owner: owner(crate_root),
                     member: member.to_owned(),
@@ -6656,20 +8448,12 @@ pub fn certify_standard_macro(
             };
             (owner, *member)
         }
-        // ptr address macros use the same canonical-root and shadow proof as
-        // the root-exported standard macros. Bare spellings are not a prelude.
-        [
-            owner @ ("std" | "core"),
-            "ptr",
-            member @ ("addr_of" | "addr_of_mut"),
-        ] => (*owner, *member),
-        [owner, member]
-            if rust_standard_macro_in_crate(owner, member)
-                && !matches!(*member, "addr_of" | "addr_of_mut") =>
-        {
-            (*owner, *member)
+        qualified => {
+            let Some((owner, member)) = rust_standard_macro_qualified_path(qualified) else {
+                return NotStandard;
+            };
+            (owner, member)
         }
-        _ => return NotStandard,
     };
     if names.len() == 1 {
         if let Some(identity) = authority.lexical_shadow(member) {
@@ -6687,311 +8471,157 @@ pub fn certify_standard_macro(
     }
 }
 
-/// Classify an invocation using the caller's already-computed macro resolution.
-/// This avoids repeating declaration and binding walks in dispatch.
-#[allow(clippy::too_many_arguments)]
-pub fn standard_macro_identity_with_resolution<'tree>(
-    analyzer: &dyn crate::graph_support::RustFactSource,
-    walks: &crate::usage_walks::RustUsageWalks<'_>,
-    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
-    invocation: Node<'tree>,
-    source: &str,
-    exported: Option<&ExportedMacroDefinitions<'tree>>,
-    lexical_context: Node<'tree>,
-    enclosing_fragments: &[tree_sitter::Tree],
-    seeds: &crate::usage::RustBindingSeeds,
-    resolution: &crate::usage::RustReferenceResolution,
-) -> StandardMacroIdentity {
-    struct Authority<'a, 'walks, 'tree> {
-        analyzer: &'a dyn crate::graph_support::RustFactSource,
-        walks: &'a crate::usage_walks::RustUsageWalks<'walks>,
-        file: &'a brokk_bifrost_core::analyzer::model::ProjectFile,
-        invocation: Node<'tree>,
-        source: &'a str,
-        exported: Option<&'a ExportedMacroDefinitions<'tree>>,
-        lexical_context: Node<'tree>,
-        fragments: &'a [tree_sitter::Tree],
-        seeds: &'a crate::usage::RustBindingSeeds,
-        resolution: &'a crate::usage::RustReferenceResolution,
-        absolute: bool,
-    }
-    impl StandardMacroAuthority for Authority<'_, '_, '_> {
-        fn resolution(&self) -> StandardMacroResolution<'_> {
-            use crate::usage::{RustReferenceResolution as R, RustSymbolNamespace};
-            match self.resolution {
-                R::Ambiguous(_) => StandardMacroResolution::Ambiguous,
-                R::Unresolved => StandardMacroResolution::Unresolved,
-                R::Exact(identity) => StandardMacroResolution::Exact {
-                    crate_root: &identity.module.crate_root,
-                    member: &identity.name,
-                    is_macro: identity.namespace == RustSymbolNamespace::Macro,
-                },
-            }
-        }
-        fn exact_is_locally_bound(&self) -> bool {
-            self.exported.is_some_and(|exported| {
-                local_macro_definition(
-                    self.invocation,
-                    self.source,
-                    Some(exported),
-                    self.lexical_context,
-                )
-                .is_some()
+/// Borrowed syntax authority. Native selected operations and legacy usage
+/// readers supply the same invocation to the selected identity owner.
+pub struct StandardMacroInvocation<'a, 'tree> {
+    pub tree: &'a tree_sitter::Tree,
+    /// Physical source owner, absent only for legacy operand-only callers.
+    pub primary_tree: Option<&'a tree_sitter::Tree>,
+    pub lexical_caches: &'a crate::lexical_scope::RustLexicalCaches,
+    pub token: Option<brokk_bifrost_core::analyzer::query_token::QueryToken<'a>>,
+    pub invocation: Node<'tree>,
+    pub source: &'a str,
+    pub exported: Option<&'a ExportedMacroDefinitions<'tree>>,
+    pub lexical_context: Node<'tree>,
+    pub enclosing_fragments: &'a [&'a tree_sitter::Tree],
+    pub import_inventories: &'a [(&'a tree_sitter::Tree, &'a MacroDefinitionInventory)],
+}
+
+impl StandardMacroInvocation<'_, '_> {
+    /// The file/operand owner supplies immutable inventories for this forest.
+    /// The retained Tree validates the borrow; no global cache key uses its ID.
+    pub fn projected_imports(
+        &self,
+        tree: &tree_sitter::Tree,
+    ) -> Option<&[crate::imports::RustProjectedImport]> {
+        // This compares live borrowed Tree objects in one invocation forest,
+        // never a copied Tree's root or a retained global identity key.
+        let inventory = self
+            .import_inventories
+            .iter()
+            .find_map(|(prepared_tree, inventory)| {
+                std::ptr::eq(*prepared_tree, tree).then_some(*inventory)
             })
-        }
-        fn lexical_shadow(&self, member: &str) -> Option<StandardMacroIdentity> {
-            use StandardMacroIdentity::{LocallyBound, Shadowed};
-            let mut root = self.lexical_context;
-            while let Some(parent) = root.parent() {
-                root = parent;
-            }
-            if crate::lexical_scope::macro_named_import_may_shadow(
-                self.analyzer.lexical_caches(),
-                root,
-                self.source,
-                self.invocation.start_byte(),
-                member,
-            ) {
-                return Some(Shadowed);
-            }
-            for fragment in self.fragments {
-                if crate::lexical_scope::macro_named_import_may_shadow(
-                    self.analyzer.lexical_caches(),
-                    fragment.root_node(),
-                    self.source,
-                    self.invocation.start_byte(),
-                    member,
-                ) {
-                    return Some(Shadowed);
-                }
-            }
-            if let Some(exported) = self.exported {
-                for fragment in self.fragments {
-                    let module = crate::imports::rust_module_extent_at(
-                        fragment.root_node(),
-                        self.source,
-                        self.invocation.start_byte(),
-                    );
-                    for import in crate::imports::rust_import_projection(
-                        fragment.root_node(),
-                        self.source,
-                        "",
-                    ) {
-                        if import
-                            .owner
-                            .visible_at(module, self.invocation.start_byte())
-                            && import.import.binding_name().named() == Some(member)
-                        {
-                            return Some(Shadowed);
-                        }
-                    }
-                }
-                if local_macro_definition(
-                    self.invocation,
-                    self.source,
-                    Some(exported),
-                    self.lexical_context,
-                )
-                .is_some()
-                {
-                    return Some(LocallyBound);
-                }
-                if macro_invocation_is_locally_bound(
-                    self.invocation,
-                    self.source,
-                    exported,
-                    self.lexical_context,
-                ) {
-                    return Some(Shadowed);
-                }
-            }
-            None
-        }
-        fn prelude_shadow(&self, member: &str) -> Option<StandardMacroIdentity> {
-            use StandardMacroIdentity::{Shadowed, Unknown};
-            use StandardMacroIdentityUnknown::{PreludeDisabled, Route, Unresolved};
-            // A prelude fallback needs negative macro-namespace evidence for
-            // every relevant glob, independently of type-namespace absence.
-            let mut root = self.lexical_context;
-            while let Some(parent) = root.parent() {
-                root = parent;
-            }
-            let trees = std::iter::once(root)
-                .chain(self.fragments.iter().map(|fragment| fragment.root_node()))
-                .collect::<Vec<_>>();
-            // A path-based import is visible only in the module that holds it
-            // (and in its block, for a block import); child and sibling
-            // modules do not inherit it.
-            for import in trees.into_iter().flat_map(|tree| {
-                let module = crate::imports::rust_module_extent_at(
-                    tree,
-                    self.source,
-                    self.invocation.start_byte(),
-                );
-                crate::imports::rust_import_projection(tree, self.source, "")
-                    .into_iter()
-                    .filter(move |import| {
-                        import
-                            .owner
-                            .visible_at(module, self.invocation.start_byte())
-                    })
-                    .collect::<Vec<_>>()
-            }) {
-                if import.import.binding_name().is_glob() {
-                    use crate::graph_support::{RustGlobNameAbsence, RustGlobNamespace};
-                    let path = import
-                        .import
-                        .info
-                        .path
-                        .as_ref()
-                        .expect("projected Rust glob has a structured path");
-                    match self.analyzer.local_glob_name_absence(
-                        self.file,
-                        path.declaration_start_byte,
-                        &path.segments,
-                        RustGlobNamespace::Macro,
-                        member,
-                    ) {
-                        RustGlobNameAbsence::ClosedAbsent => (),
-                        RustGlobNameAbsence::Present => return Some(Shadowed),
-                        RustGlobNameAbsence::Incomplete => return Some(Unknown(Unresolved)),
-                        RustGlobNameAbsence::ExternalGlobInventoryUnavailable => {
-                            return Some(Unknown(
-                                StandardMacroIdentityUnknown::ExternalGlobInventoryUnavailable,
-                            ));
-                        }
-                    }
-                }
-            }
-            match self.walks.selected_macro_invocation_candidates_named(
-                self.seeds,
-                self.file,
-                member,
-                self.invocation.start_byte(),
-            ) {
-                Ok(candidates) if !candidates.is_empty() => return Some(Shadowed),
-                Err(error) => return Some(Unknown(Route(error))),
-                _ => {}
-            }
-            match self.walks.unenumerated_macro_use_extern_crates(self.file) {
-                Ok(crates) if crates.is_empty() => {}
-                Ok(_) => return Some(Unknown(Unresolved)),
-                Err(error) => return Some(Unknown(Route(error))),
-            }
-            // Preserve today's behavior: partial routes with nonempty positive
-            // roots still count as prelude-enabled. #11527 tracks tightening this.
-            match self.walks.standard_macro_prelude_enabled(self.file) {
-                Ok(true) => None,
-                Ok(false) => Some(Unknown(PreludeDisabled)),
-                Err(error) => Some(Unknown(Route(error))),
-            }
-        }
-        fn root_shadow(&self, root: &str) -> Option<StandardMacroIdentity> {
-            use StandardMacroIdentity::{Shadowed, Unknown};
-            match rust_macro_root_is_shadowed_in_scopes(
-                self.analyzer,
-                self.walks,
-                self.file,
-                root,
-                &RustMacroSourceScope {
-                    byte: self.invocation.start_byte(),
-                    leading_absolute: self.absolute,
-                    fragments: self.fragments,
-                    source: self.source,
-                },
-            ) {
-                Ok(true) => Some(Shadowed),
-                Ok(false) => None,
-                Err(error) => Some(Unknown(StandardMacroIdentityUnknown::Route(error))),
-            }
-        }
+            .or_else(|| {
+                std::ptr::eq(self.tree, tree)
+                    .then(|| self.exported.and_then(|exports| exports.inventory))
+                    .flatten()
+            })?;
+        brokk_bifrost_core::profile_count!("rust.macro_identity.prepared_import_reads", 1);
+        Some(inventory.projected_imports())
     }
-    let Some(path) = invocation.child_by_field_name("macro") else {
-        return StandardMacroIdentity::NotStandard;
-    };
-    let Some(segments) = crate::graph_support::rust_path_segments(path) else {
-        return StandardMacroIdentity::NotStandard;
-    };
-    let names = segments
-        .iter()
-        .map(|node| {
-            brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(rust_node_text(
-                *node, source,
-            ))
-        })
-        .collect::<Vec<_>>();
-    let absolute = crate::graph_support::rust_path_is_leading_absolute(path);
-    // Native macro-reference lookup does not inventory function-local textual
-    // macro_rules bindings. Check syntax before trusting even an Exact prelude
-    // identity, and do so when the caller has no exported-definition inventory.
-    // A parse error can hide a macro_rules definition from that scan. (The root
-    // node's byte range is not a check: it excludes leading whitespace.)
-    if names.len() == 1 && !absolute {
-        let mut root = lexical_context;
-        while let Some(parent) = root.parent() {
-            root = parent;
+
+    pub fn path(&self) -> Option<(Vec<&str>, bool)> {
+        let path = self.invocation.child_by_field_name("macro")?;
+        let segments = crate::graph_support::rust_path_segments(path)?;
+        Some((
+            segments
+                .iter()
+                .map(|node| {
+                    brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                        rust_node_text(*node, self.source),
+                    )
+                })
+                .collect(),
+            crate::graph_support::rust_path_is_leading_absolute(path),
+        ))
+    }
+
+    /// A binder introduced by an operand fragment has no physical-file
+    /// declaration ID. Keep its local evidence instead of selecting an outer
+    /// declaration from the file's separately parsed facts.
+    pub fn has_fragment_textual_definition(
+        &self,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<bool, crate::graph_support::RustCargoRouteError> {
+        for tree in std::iter::once(self.tree).chain(self.enclosing_fragments.iter().copied()) {
+            let fragment = self.primary_tree.map_or_else(
+                || {
+                    let root = tree.root_node();
+                    self.enclosing_fragments.iter().any(|host| {
+                        let outer = host.root_node();
+                        outer.start_byte() <= root.start_byte()
+                            && root.end_byte() <= outer.end_byte()
+                            && (outer.start_byte() != root.start_byte()
+                                || outer.end_byte() != root.end_byte())
+                    })
+                },
+                |primary| !std::ptr::eq(tree, primary),
+            );
+            if !fragment {
+                continue;
+            }
+            let Some(context) = tree.root_node().named_descendant_for_byte_range(
+                self.invocation.start_byte(),
+                self.invocation.start_byte() + 1,
+            ) else {
+                continue;
+            };
+            // Keep the original invocation's name while walking each operand
+            // host. Its wrapper name (e.g. dbg) is not the queried binder.
+            if macro_invocation_has_textual_definition_while(
+                self.invocation,
+                self.source,
+                self.exported,
+                context,
+                &mut || {
+                    keep_going()
+                        .then_some(())
+                        .ok_or(crate::graph_support::RustCargoRouteError::Cancelled)
+                },
+            )? {
+                return Ok(true);
+            }
         }
+        Ok(false)
+    }
+
+    /// Textual macro_rules scope is not represented by module binding rows.
+    /// Preserve the existing conservative file-wide exported-definition check.
+    pub fn textual_shadow(&self, keep_going: &dyn Fn() -> bool) -> Option<StandardMacroIdentity> {
+        let (names, absolute) = self.path()?;
+        if names.len() != 1 || absolute {
+            return None;
+        }
+        let root = brokk_bifrost_core::analyzer::tree_walk::root_node(self.lexical_context);
         debug_assert!(
-            root.end_byte() <= source.len(),
+            root.end_byte() <= self.source.len(),
             "lexical context from another source"
         );
         if root.has_error() {
-            return StandardMacroIdentity::Unknown(StandardMacroIdentityUnknown::Unresolved);
+            return Some(StandardMacroIdentity::Unknown(
+                StandardMacroIdentityUnknown::Unresolved,
+            ));
         }
         let fallback;
-        let shadow_definitions = if let Some(exported) = exported {
-            Some(exported)
+        let definitions = if let Some(exported) = self.exported {
+            exported
         } else {
-            fallback = match ExportedMacroDefinitions::from_root_while(root, source, &|| {
-                !walks.cancelled()
-            }) {
-                Ok(definitions) => definitions,
-                Err(error) => {
-                    return StandardMacroIdentity::Unknown(StandardMacroIdentityUnknown::Route(
-                        error,
-                    ));
-                }
-            };
-            Some(&fallback)
+            fallback =
+                match ExportedMacroDefinitions::from_root_while(root, self.source, keep_going) {
+                    Ok(definitions) => definitions,
+                    Err(error) => {
+                        return Some(StandardMacroIdentity::Unknown(
+                            StandardMacroIdentityUnknown::Route(error),
+                        ));
+                    }
+                };
+            &fallback
         };
-        if macro_invocation_has_textual_definition(
-            invocation,
-            source,
-            shadow_definitions,
-            lexical_context,
-        ) {
-            return StandardMacroIdentity::LocallyBound;
-        }
-        // Fail closed: local_macro_definition also searches the file-wide
-        // exported inventory. An export in a sibling module need not be in
-        // textual scope, so this can reject an exact standard resolution.
-        // Removing that fallback requires proving textual visibility together
-        // with imports and #[macro_use] routes, including unresolved routes.
-        if local_macro_definition(invocation, source, shadow_definitions, lexical_context).is_some()
-        {
-            return StandardMacroIdentity::LocallyBound;
-        }
+        (macro_invocation_has_textual_definition(
+            self.invocation,
+            self.source,
+            Some(definitions),
+            self.lexical_context,
+        ) || local_macro_definition(
+            self.invocation,
+            self.source,
+            Some(definitions),
+            self.lexical_context,
+        )
+        .is_some())
+        .then_some(StandardMacroIdentity::LocallyBound)
     }
-    // A cached syntax-only view replaces the old no-inventory shadow scan.
-    // Preserve None's downstream visibility semantics: admitting an inventory
-    // must not enable the extra import/fragment checks of legacy export callers.
-    let exported = exported.filter(|definitions| definitions.inventory.is_none());
-    certify_standard_macro(
-        &names,
-        &Authority {
-            analyzer,
-            walks,
-            file,
-            invocation,
-            source,
-            exported,
-            lexical_context,
-            fragments: enclosing_fragments,
-            seeds,
-            resolution,
-            absolute,
-        },
-    )
 }
 
 #[cfg(test)]
@@ -7044,20 +8674,87 @@ mod lexical_effect_tests {
             );
         }
     }
-}
 
-#[cfg(any(test, feature = "test-support"))]
-static PRUNED_MACRO_ROOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn note_pruned_macro_root() {
-    #[cfg(any(test, feature = "test-support"))]
-    PRUNED_MACRO_ROOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Same-named macro declarations the standard-macro proof dropped because
-/// their crate is outside the site's dependency closure, process-wide.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn pruned_macro_roots_for_test() -> u64 {
-    PRUNED_MACRO_ROOTS.load(std::sync::atomic::Ordering::Relaxed)
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14956: certify_standard_macro must require sysroot provenance for Exact endpoints"
+    )]
+    fn certify_standard_macro_requires_sysroot_provenance_for_exact_endpoints() {
+        struct ExactAuthority {
+            crate_root: &'static str,
+            member: &'static str,
+            is_sysroot: bool,
+            locally_bound: bool,
+        }
+        impl StandardMacroAuthority for ExactAuthority {
+            fn resolution(&self) -> StandardMacroResolution<'_> {
+                StandardMacroResolution::Exact {
+                    crate_root: self.crate_root,
+                    member: self.member,
+                    is_macro: true,
+                    is_sysroot: self.is_sysroot,
+                }
+            }
+            fn exact_is_locally_bound(&self) -> bool {
+                self.locally_bound
+            }
+            fn lexical_shadow(&self, _: &str) -> Option<StandardMacroIdentity> {
+                None
+            }
+            fn prelude_shadow(&self, _: &str) -> Option<StandardMacroIdentity> {
+                None
+            }
+            fn root_shadow(&self, _: &str) -> Option<StandardMacroIdentity> {
+                None
+            }
+        }
+        for (crate_root, member, owner) in [
+            ("std", "println", StandardMacroOwner::Std),
+            ("core", "assert", StandardMacroOwner::Core),
+            ("alloc", "vec", StandardMacroOwner::Alloc),
+        ] {
+            assert_eq!(
+                certify_standard_macro(
+                    &[crate_root, member],
+                    &ExactAuthority {
+                        crate_root,
+                        member,
+                        is_sysroot: false,
+                        locally_bound: false,
+                    },
+                ),
+                StandardMacroIdentity::Shadowed,
+                "non-sysroot {crate_root}::{member} must never certify Standard"
+            );
+            assert_eq!(
+                certify_standard_macro(
+                    &[member],
+                    &ExactAuthority {
+                        crate_root,
+                        member,
+                        is_sysroot: false,
+                        locally_bound: true,
+                    },
+                ),
+                StandardMacroIdentity::LocallyBound,
+                "locally bound non-sysroot {crate_root}::{member} must stay LocallyBound"
+            );
+            assert_eq!(
+                certify_standard_macro(
+                    &[crate_root, member],
+                    &ExactAuthority {
+                        crate_root,
+                        member,
+                        is_sysroot: true,
+                        locally_bound: false,
+                    },
+                ),
+                StandardMacroIdentity::Standard {
+                    owner,
+                    member: member.to_owned(),
+                },
+                "verified sysroot {crate_root}::{member} certifies Standard"
+            );
+        }
+    }
 }

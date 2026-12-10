@@ -7,6 +7,9 @@ use crate::analyzer::usages::get_definition::{
     CallApplicationKind, CallTargetLookupOutcome, DefinitionLookupStatus,
 };
 use brokk_bifrost_core::analyzer::model::DispatchExtensibility;
+use brokk_bifrost_rql_api::structural::search::call_reachability_operands::{
+    SelectedSiteKey, SinkEndpoint, SinkProvenance, operand_key,
+};
 
 pub(super) fn static_call_proof(
     lookup: Option<&CallTargetLookupOutcome>,
@@ -157,7 +160,7 @@ impl CallPathProjection<'_, '_> {
             CodeQueryDiagnosticCode::SemanticResultsOmitted,
             Incompleteness::Operational(DiagnosticExecutionCause::Provider),
             language_for_file(self.root.unit.source()).config_label(),
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "call-reachability boundary: body unavailable for {}",
                 target.declaration_id()
             ),
@@ -204,6 +207,7 @@ impl CallPathProjection<'_, '_> {
             diagnostics,
             self.semantic,
             super::relations::SourceCallInventoryMode::Reachability,
+            None,
         );
         if let Err(causes) = completion {
             self.evidence.truncated = true;
@@ -269,7 +273,7 @@ impl CallPathProjection<'_, '_> {
                     CodeQueryDiagnosticCode::SemanticResultsOmitted,
                     Incompleteness::Operational(DiagnosticExecutionCause::Provider),
                     language_for_file(&site.0.file).config_label(),
-                    format!(
+                    brokk_bifrost_core::bounded_prose!(
                         "call-reachability boundary: external body {target} unavailable at {}:{}..{}",
                         rel_path_string(&site.0.file), site.0.range.start_byte, site.0.range.end_byte,
                     ),
@@ -416,10 +420,10 @@ fn lift_projection_advisories(
     }
 }
 
-type SelectedSiteKey = (String, usize, usize, Option<String>);
-
 struct SinkSelection {
     endpoints: SelectionEndpoints,
+    consumed_coverage: consumed_coverage::ConsumedCoverage,
+    gap_receipt: GapReceipt,
     truncated: bool,
     has_withholding: bool,
     diagnostics: std::ops::Range<usize>,
@@ -429,18 +433,6 @@ struct SinkSelection {
     )>,
     #[cfg(any(test, feature = "test-support"))]
     probe: Option<super::reached_sinks::CallReachabilityDemandProbe>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct SinkProvenance {
-    branches: Vec<Vec<usize>>,
-    incomplete: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct SinkEndpoint {
-    pub(super) site: SelectedSiteKey,
-    provenance: SinkProvenance,
 }
 
 pub(super) fn sink_endpoints(rows: &[PipelineRow]) -> Vec<SinkEndpoint> {
@@ -480,23 +472,21 @@ pub(super) fn sink_endpoints(rows: &[PipelineRow]) -> Vec<SinkEndpoint> {
         .collect()
 }
 
-impl SinkEndpoint {
-    fn payload_bytes(&self) -> usize {
-        self.site.0.capacity()
-            + self.site.3.as_ref().map_or(0, String::capacity)
-            + self.provenance.branches.capacity() * std::mem::size_of::<Vec<usize>>()
-            + self
-                .provenance
-                .branches
-                .iter()
-                .map(|branch| branch.capacity() * std::mem::size_of::<usize>())
-                .sum::<usize>()
-    }
+fn sink_endpoint_payload_bytes(endpoint: &SinkEndpoint) -> usize {
+    endpoint.site.0.capacity()
+        + endpoint.site.3.as_ref().map_or(0, String::capacity)
+        + endpoint.provenance.branches.capacity() * std::mem::size_of::<Vec<usize>>()
+        + endpoint
+            .provenance
+            .branches
+            .iter()
+            .map(|branch| branch.capacity() * std::mem::size_of::<usize>())
+            .sum::<usize>()
 }
 
 enum SelectionEndpoints {
     Owned(Vec<SinkEndpoint>),
-    Shared(Arc<units::CallReachabilitySinkProduct>),
+    Shared(Arc<CallReachabilitySinkProduct>),
 }
 
 impl SinkSelection {
@@ -507,7 +497,7 @@ impl SinkSelection {
         endpoints.capacity() * std::mem::size_of::<SinkEndpoint>()
             + endpoints
                 .iter()
-                .map(SinkEndpoint::payload_bytes)
+                .map(sink_endpoint_payload_bytes)
                 .sum::<usize>()
     }
 
@@ -568,19 +558,24 @@ fn select_sinks(
         .scope
         .reachability_operands
         .as_ref()
-        .and_then(|operands| {
-            operands
-                .sinks
-                .get(&units::reachability_operands::operand_key(sinks))
-        })
+        .and_then(|operands| operands.sinks.get(&operand_key(sinks)))
     {
         diagnostics.extend(product.result.diagnostics.clone());
         if let Some(obligations) = state.capability_obligations {
             obligations.prefix_child(1, &mut diagnostics[sink_diagnostic_start..]);
         }
-        let incomplete = product.result.completion != CodeQueryCompletion::Complete;
+        let incomplete = product.result.completion != CodeQueryCompletion::Complete
+            || !matches!(product.result.gap_receipt, GapReceipt::NoGap);
         return SinkSelection {
             endpoints: SelectionEndpoints::Shared(Arc::clone(product)),
+            consumed_coverage: {
+                let mut coverage = consumed_coverage::ConsumedCoverage::default();
+                if state.collect_consumed_coverage {
+                    coverage.mark_unknown();
+                }
+                coverage
+            },
+            gap_receipt: product.result.gap_receipt.clone(),
             truncated: incomplete,
             has_withholding: incomplete && units::plan_contains_difference(sinks),
             diagnostics: sink_diagnostic_start..diagnostics.len(),
@@ -649,9 +644,13 @@ fn select_sinks(
     }
     let mut endpoints = sink_endpoints(&selected.rows);
     endpoints.sort_by(|left, right| left.site.cmp(&right.site));
+    let sink_gap = selected.gap_receipt.clone();
+    let truncated = selected.is_truncated() || !matches!(sink_gap, GapReceipt::NoGap);
     SinkSelection {
         endpoints: SelectionEndpoints::Owned(endpoints),
-        truncated: selected.is_truncated(),
+        consumed_coverage: selected.consumed_coverage,
+        truncated,
+        gap_receipt: sink_gap,
         has_withholding: !selected.withholding.is_empty(),
         diagnostics: sink_diagnostic_start..diagnostics.len(),
         receipt,
@@ -838,6 +837,10 @@ pub(super) fn execute(
     let mut coordinates = PipelineRenderCache::default();
     let mut truncated = sources.is_truncated();
     let source_withholding = !sources.withholding.is_empty();
+    let mut consumed_coverage = sources.consumed_coverage;
+    // Reachability can move findings to other files, so a source gap has no
+    // remaining file-local attribution, even when no source row was retained.
+    let source_gap = sources.gap_receipt.forget_file_attribution();
     let mut source_reservation = sources.reservation;
     for row in sources.rows {
         let Some((root, source)) = source_root(
@@ -868,7 +871,9 @@ pub(super) fn execute(
                     Incompleteness::Content
                 },
                 "workspace",
-                "call-reachability could not certify source ownership".into(),
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "call-reachability could not certify source ownership",
+                ),
                 Vec::new(),
             ));
             truncated = true;
@@ -901,6 +906,8 @@ pub(super) fn execute(
     let mut reached = super::reached_sinks::ReachedSinkSites::default();
     let inventory_selection = SinkSelection {
         endpoints: SelectionEndpoints::Owned(Vec::new()),
+        consumed_coverage: Default::default(),
+        gap_receipt: GapReceipt::NoGap,
         truncated: false,
         has_withholding: false,
         diagnostics: diagnostics.len()..diagnostics.len(),
@@ -992,7 +999,7 @@ pub(super) fn execute(
                 CodeQueryDiagnosticCode::SemanticResultsOmitted,
                 coverage_incompleteness(&inventory.evidence),
                 language_for_file(root.unit.source()).config_label(),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "call-reachability coverage (caller depth {:?}): {:?}",
                     depth.map(std::num::NonZeroUsize::get),
                     inventory.evidence.coverage
@@ -1041,7 +1048,7 @@ pub(super) fn execute(
                 .take_while(|endpoint| {
                     let next = retained
                         .saturating_add(std::mem::size_of::<SinkEndpoint>())
-                        .saturating_add(endpoint.payload_bytes());
+                        .saturating_add(sink_endpoint_payload_bytes(endpoint));
                     if next > allowance {
                         return false;
                     }
@@ -1059,7 +1066,7 @@ pub(super) fn execute(
                 CodeQueryDiagnosticCode::SemanticBudgetExhausted,
                 Incompleteness::Operational(DiagnosticExecutionCause::Budget),
                 "workspace",
-                "call-reachability boundary: sink membership exceeded the semantic retained-byte allowance".into(),
+                brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE, format_args!("call-reachability boundary: sink membership exceeded the semantic retained-byte allowance")),
                 Vec::new(),
             ));
         }
@@ -1273,7 +1280,7 @@ pub(super) fn execute(
                 CodeQueryDiagnosticCode::SemanticResultsOmitted,
                 coverage_incompleteness(&evidence),
                 language_for_file(root.unit.source()).config_label(),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "call-reachability coverage (caller depth {:?}): {:?}",
                     depth.map(std::num::NonZeroUsize::get),
                     evidence.coverage
@@ -1320,9 +1327,25 @@ pub(super) fn execute(
     let sink_withholding = sink_selection
         .as_ref()
         .is_some_and(|selection| selection.has_withholding);
-    drop(sink_selection);
+    let sink_gap = sink_selection
+        .as_ref()
+        .map_or(GapReceipt::NoGap, |selection| {
+            selection.gap_receipt.clone().forget_file_attribution()
+        });
+    if let Some(selection) = sink_selection {
+        consumed_coverage.merge(selection.consumed_coverage);
+    }
     drop(source_reservation);
     let mut execution = PlanExecution::new(rows, truncated, reservation);
+    execution.consumed_coverage = consumed_coverage;
+    let operands_complete =
+        matches!(source_gap, GapReceipt::NoGap) && matches!(sink_gap, GapReceipt::NoGap);
+    let operand_gap = source_gap.union(sink_gap);
+    if !matches!(operand_gap, GapReceipt::NoGap) {
+        execution.gap_receipt = execution.gap_receipt.union(operand_gap);
+        execution.gap_evidence = execution.gap_evidence.union(GapEvidence::unknown());
+    }
+    debug_assert!(!matches!(execution.gap_receipt, GapReceipt::NoGap) || operands_complete);
     execution.withholding.has_unmapped_withheld_rows = source_withholding || sink_withholding;
     if let Some(cap) = terminal_cap
         && execution.rows.len() > cap
@@ -1368,8 +1391,8 @@ mod selector_uncertainty_tests {
                 .with_read_causes(
                     vec![
                         Read::ProofStopped {
-                            reason: "receiver limit",
-                            cause: Some(DiagnosticExecutionCause::Budget),
+                            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget("receiver limit"),
+                            scope: Read::GLOBAL_STOP,
                         },
                         Read::SemanticEvidenceUnavailable("unclassified provider gap".into()),
                     ],
@@ -1406,6 +1429,8 @@ mod selector_uncertainty_tests {
         let mut semantic = None;
         let selection = SinkSelection {
             endpoints: SelectionEndpoints::Owned(Vec::new()),
+            consumed_coverage: Default::default(),
+            gap_receipt: GapReceipt::NoGap,
             truncated: false,
             has_withholding: false,
             diagnostics: 0..0,
@@ -1465,6 +1490,8 @@ mod selector_uncertainty_tests {
         let root_location = location(analyzer, &file, root.range, &mut coordinates).unwrap();
         let selection = SinkSelection {
             endpoints: SelectionEndpoints::Owned(Vec::new()),
+            consumed_coverage: Default::default(),
+            gap_receipt: GapReceipt::NoGap,
             truncated: false,
             has_withholding: false,
             diagnostics: 0..0,
@@ -1600,7 +1627,10 @@ mod selector_uncertainty_tests {
                 CodeQueryDiagnosticCode::SemanticResultsOmitted,
                 coverage_incompleteness(evidence),
                 "rust",
-                format!("call-reachability coverage: {:?}", evidence.coverage),
+                brokk_bifrost_core::bounded_prose!(
+                    "call-reachability coverage: {:?}",
+                    evidence.coverage
+                ),
                 Vec::new(),
             )
         };
@@ -1696,6 +1726,7 @@ mod selector_uncertainty_tests {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: Incompleteness::Content,
@@ -1705,7 +1736,9 @@ mod selector_uncertainty_tests {
                 impact,
                 branch,
                 language: "rust",
-                message: "sink predicate uncertainty".into(),
+                message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "sink predicate uncertainty",
+                ),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
                 step_index: None,

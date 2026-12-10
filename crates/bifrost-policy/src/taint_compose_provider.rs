@@ -26,6 +26,7 @@
 use super::taint_policy::language_intrinsic_call;
 use brokk_bifrost_analysis::analyzer::read_ledger::ReadKey;
 use brokk_bifrost_analysis::analyzer::semantic::IntrinsicCall;
+use brokk_bifrost_analysis::analyzer::semantic::service::PartialFlowOrigin;
 use brokk_bifrost_analysis::analyzer::semantic::service::{
     ArtifactRetentionVisitor, RetainedArtifactWalker,
 };
@@ -34,11 +35,12 @@ use brokk_bifrost_analysis::analyzer::store::cache_budget::{RetainedHeap, retain
 use brokk_bifrost_analysis::analyzer::workspace_authority::{
     ReplayingMemo, ReplayingMemoEntry, memo_attribution,
 };
+use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
 use brokk_bifrost_core::retention_budget::SelfCharged;
-use brokk_bifrost_flow::composition::LocalTransferDiscovery;
+use brokk_bifrost_flow_lib::composition::LocalTransferDiscovery;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use brokk_bifrost_analysis::analyzer::languages::language_support_for_hook;
 use brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::call_port_values;
@@ -46,9 +48,9 @@ use brokk_bifrost_analysis::analyzer::semantic::partial_flow::rules::{
     GuardEdgeKill, conditional_guard_edge_kills,
 };
 use brokk_bifrost_analysis::analyzer::semantic::partial_flow::{
-    ExtendedPartialFlows, ExtraObservation, ExtraSeed, GuardProjectionMode, ImplicitHeapRead,
-    ObservationFilter, PartialFlowPort, ProcedurePartialFlows, compute_partial_flows_filtered,
-    compute_partial_flows_in_mode, compute_partial_flows_with_implicit_reads,
+    CallProjectionMasks, ExtendedPartialFlows, ExtraObservation, ExtraSeed, GuardProjectionMode,
+    ImplicitHeapRead, ObservationFilter, PartialFlowOutcome, PartialFlowPort,
+    ProcedurePartialFlows, compute_partial_flows_in_mode_with_call_masks,
     file_local_procedure_relations, observation_value,
 };
 use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::ProcedureOpenness;
@@ -67,24 +69,27 @@ use brokk_bifrost_analysis::analyzer::semantic::{
     ValueTypePredicate,
 };
 use brokk_bifrost_analysis::analyzer::{Language, ProjectFile, WorkspaceAnalyzer};
-use brokk_bifrost_flow::composition::CallStructureProvider;
-use brokk_bifrost_flow::dataflow::{
-    CuratedCallModel, ExternalSemanticSummarySet, SemanticInputStatus, SemanticProcedureSummary,
-    SummaryEffect, SummaryEffectKey, SummaryExitKind, SummaryOrigin, SummaryPort, SummaryTransfer,
-    UnmodeledCallBehavior,
+use brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior;
+use brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus;
+use brokk_bifrost_flow_api::dataflow::reusable_summary::{
+    CuratedCallModel, ExternalSemanticSummarySet, SemanticProcedureSummary, SummaryEffect,
+    SummaryEffectKey, SummaryExitKind, SummaryPort, SummaryTransfer,
 };
-use brokk_bifrost_flow::taint::compose::{
-    BoundSource, CallModel, Callers, Completeness, CompositionProvider, Dispatch, ExecutionArm,
-    ExecutionCallableInstance, ExecutionDispatch, ExecutionDispatchOutcome,
-    ExecutionEndpointStatus, ExecutionEndpoints, ExecutionTarget, FallbackPorts, HopQuality,
+use brokk_bifrost_flow_api::dataflow::summary_key::SummaryOrigin;
+use brokk_bifrost_flow_lib::composition::CallStructureProvider;
+use brokk_bifrost_flow_lib::taint::compose::{
+    BoundSource, CallModel, Callers, ClosedCallCandidates, ClosedCallDecision, ClosedCallTransfer,
+    Completeness, CompositionProvider, Dispatch, ExecutionArm, ExecutionCallableInstance,
+    ExecutionDispatch, ExecutionDispatchOutcome, ExecutionEndpointStatus, ExecutionEndpoints,
+    ExecutionTarget, FallbackPorts, FrontierInteriors, FrontierProjections, HopQuality,
     InteriorFlows, InteriorObservation, InteriorSeed, InvocationSite, Invocations, ModelTransfer,
     Openness, ProcedureEndpointAnswer, ProcedureEndpoints, StoreChannelLink, StoreChannelLinks,
     StoreWriteObservation, ValueTypeBarrierCheck, retained_port, taint_model_kill,
 };
-use brokk_bifrost_flow::taint::{
+use brokk_bifrost_flow_lib::taint::{
     SourceEventKey, TaintAnalysisPlan, TaintClassSet, TaintEdgeFunction, TaintUniverse,
 };
-use brokk_bifrost_flow::value_flow::{
+use brokk_bifrost_flow_lib::value_flow::{
     AuthoredArmClosure, CallSiteCoverage, DurableCallSiteKey, DurableProcedureKey,
     SummaryCallActual, SummaryCallBinding, ValueFlowCarrier, ValueFlowProvider,
     authored_call_closures, closes_as_resolved_constructor,
@@ -94,9 +99,9 @@ use crate::definition::PolicyId;
 use crate::resolved::ResolvedEndpointIdentity;
 use crate::taint_policy::{
     BoundExternalModel, CallResolutionDiscoveryEvidence, CompiledStoreEnd, CompiledTaintEndpoint,
-    DiscoveryMaterializationCache, ExternalCallSeams, FrontierEndpoint, FrontierEndpointBinder,
-    FrontierGap, FrontierSelector, PolicyDiscoveryProvider, RefusalNotice, SanitizerDecline,
-    TaintPolicyCompileError, UnjudgedSource, intrinsic_call_model,
+    ConditionalAdmission, DiscoveryMaterializationCache, ExternalCallSeams, FrontierEndpoint,
+    FrontierEndpointBinder, FrontierGap, FrontierSelector, PolicyDiscoveryProvider, RefusalNotice,
+    SanitizerDecline, TaintPolicyCompileError, UnjudgedSource, intrinsic_call_model,
     intrinsic_format_result_identity,
 };
 use crate::units::WidenReason;
@@ -134,17 +139,83 @@ impl ProjectionCounter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PartitionSnapshotKind {
+    FileLocalRelations,
+    WorkspaceProcedureSnapshot,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ConditionalPartitions {
     pub(crate) baseline: Option<TaintEdgeFunction>,
     pub(crate) groups: Vec<(TaintEdgeFunction, Vec<GuardEdgeKill>)>,
     pub(crate) guard_declines: Vec<brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingDecline>,
+    /// Per-procedure declines built for this partition; merged into
+    /// `inputs.conditional_declines` in deterministic deduplicated order on
+    /// every return (hit and miss) (#12805).
+    pub(crate) declines: Vec<SanitizerDecline>,
+    pub(crate) selector_gaps: Vec<FrontierGap>,
+    /// Typed operational stops encountered while certifying conditional
+    /// sanitizers (`sanitizer :when`); content declines remain advisory (#12805).
+    pub(crate) sanitizer_operational_stops: Vec<(
+        Box<str>,
+        brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason,
+    )>,
+    /// Procedure-attributed operational selector/proof causes (#12805).
+    pub(crate) procedure_operational_causes:
+        Vec<brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause>,
+    /// Non-complete or budget-limited discharge snapshot status and its
+    /// exhaustive cause from `bifrost_flow::composition::snapshot_incomplete_cause`.
+    pub(crate) snapshot_incomplete: Option<(
+        SemanticInputStatus,
+        brokk_bifrost_flow_lib::taint::compose::IncompleteCause,
+    )>,
+    /// Sorted gap keys whose snapshot discharge was supplied while certifying
+    /// these partitions: `Values` gaps plus the selected pattern certificate's
+    /// atomically paired opaque payload gap. A caller passing an
+    /// already-acquired snapshot reuses this entry only if that snapshot is
+    /// non-operational and certifies the exact same `discharged_value_gaps`
+    /// (#12805, #17795).
+    pub(crate) discharged_value_gaps: Box<[brokk_bifrost_analysis::analyzer::semantic::GapKey]>,
 }
 
-type ConditionalPartialFlows = Vec<(Option<TaintEdgeFunction>, Arc<ProcedurePartialFlows>)>;
+impl ConditionalPartitions {
+    fn has_operational_stop(&self) -> bool {
+        !self.sanitizer_operational_stops.is_empty()
+            || !self.procedure_operational_causes.is_empty()
+            || self
+                .guard_declines
+                .iter()
+                .any(|decline| decline.reason.execution_cause().is_some())
+            || matches!(
+                self.snapshot_incomplete,
+                Some((
+                    _,
+                    brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Operational(_)
+                ))
+            )
+    }
+}
+
+type PartialFlowProduct = (
+    Arc<ProcedurePartialFlows>,
+    PartialFlowOrigin,
+    ExactProcedureIdentity,
+);
+type ConditionalPartialFlows = Vec<(
+    Option<TaintEdgeFunction>,
+    Arc<ProcedurePartialFlows>,
+    PartialFlowOrigin,
+    brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+)>;
 
 type ProcedureMemo<T, K = ExactProcedureIdentity> = RefCell<HashMap<K, AdmittedReplayEntry<T>>>;
-type ModeProcedureKey = (ExactProcedureIdentity, GuardProjectionMode);
+type PartitionProcedureKey = (
+    ExactProcedureIdentity,
+    Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest>,
+    GuardProjectionMode,
+    PartitionSnapshotKind,
+);
 type SweepProcedureKey = (
     ExactProcedureIdentity,
     Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest>,
@@ -156,20 +227,292 @@ type PayloadProcedureKey = (
 );
 type PayloadProcedureMemo<T> = ProcedureMemo<T, PayloadProcedureKey>;
 
+// A receipt names the exact selected interpretation and optional immutable
+// guard recipe. Slots grow geometrically and are prepaid before allocation.
+struct HeadWitnessSelection {
+    identity: ExactProcedureIdentity,
+    origin: PartialFlowOrigin,
+    recipe: Option<Arc<ConditionalPartitions>>,
+    ordinary_mask: Option<Option<HashSet<CallSiteId>>>,
+    _charge: brokk_bifrost_core::execution_memory_budget::ReclaimableMemoryReservation,
+}
+
+#[derive(Default)]
+struct HeadWitnessSelections {
+    entries: Box<[Option<Arc<HeadWitnessSelection>>]>,
+    table_charge: Option<brokk_bifrost_core::execution_memory_budget::ReclaimableMemoryReservation>,
+    /// The first live ID and the next never-issued ID. Dropped IDs stay below
+    /// `base` so an old receipt can never name a later selection.
+    base: usize,
+    len: usize,
+    // Hashes are only a disposable dedup hint. The referenced selection's
+    // complete identity is checked before reusing any receipt.
+    index: HashMap<u64, [brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt; 4]>,
+    index_charge: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// The active provider owns the only evictable reference. A replay pins a
+/// selection itself; a captured input backing freezes the entire owner.
+struct HeadWitnessOwner {
+    state: Mutex<HeadWitnessOwnerState>,
+}
+
+#[derive(Default)]
+struct HeadWitnessBacking {
+    registration: RefCell<
+        Option<
+            brokk_bifrost_core::execution_memory_budget::ReclaimableRegistration<HeadWitnessOwner>,
+        >,
+    >,
+    captured: RefCell<
+        Option<brokk_bifrost_core::execution_memory_budget::ReclaimableOwned<HeadWitnessOwner>>,
+    >,
+    // IDs are issued only once even if the active optional owner is evicted.
+    next: Cell<usize>,
+}
+
+impl HeadWitnessBacking {
+    fn active_owner(
+        &self,
+        budget: &Arc<brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget>,
+    ) -> Option<brokk_bifrost_core::execution_memory_budget::ReclaimableOwnerPin<HeadWitnessOwner>>
+    {
+        if let Some(pin) = self
+            .registration
+            .borrow()
+            .as_ref()
+            .and_then(|owner| owner.pin())
+        {
+            return Some(pin);
+        }
+        // An evicted owner no longer owns its IDs. A later successful owner
+        // starts at the mandatory backing's monotonic high-water mark.
+        drop(self.registration.borrow_mut().take());
+        let base = self.next.get();
+        let registration = budget
+            .try_register_reclaimable_owner(|| HeadWitnessOwner::new(base))
+            .ok()?;
+        let pin = registration.pin()?;
+        *self.registration.borrow_mut() = Some(registration);
+        Some(pin)
+    }
+
+    fn with_owner<R>(&self, f: impl FnOnce(&HeadWitnessOwner) -> R) -> Option<R> {
+        if let Some(owner) = self.captured.borrow().as_ref() {
+            return Some(f(owner));
+        }
+        let owner = { self.registration.borrow().as_ref()?.pin()? };
+        Some(f(&owner))
+    }
+
+    fn pin_receipt(&self, index: usize) -> Option<Arc<HeadWitnessSelection>> {
+        self.with_owner(|owner| {
+            owner
+                .state
+                .lock()
+                .expect("head receipt lock")
+                .selections
+                .get(index)
+                .cloned()
+        })
+        .flatten()
+    }
+
+    #[cfg(test)]
+    fn live_count(&self) -> usize {
+        self.with_owner(|owner| {
+            let state = owner.state.lock().expect("head receipt lock");
+            state.selections.len - state.selections.base
+        })
+        .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum ReceiptComparisonMode {
+    EvictCompared,
+    ChangeRecipe,
+    EvictUnused,
+}
+
+#[cfg(test)]
+#[derive(Default, Debug)]
+pub(crate) struct ReceiptComparisonCounts {
+    pub(crate) visited: usize,
+    pub(crate) changed: usize,
+    pub(crate) issued: usize,
+    pub(crate) evicted: usize,
+    pub(crate) unused_visits: usize,
+    unused_owner: Option<usize>,
+    unused_index: Option<usize>,
+    admitting: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECEIPT_COMPARISON_TEST: RefCell<Option<(ReceiptComparisonMode, ReceiptComparisonCounts)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_receipt_comparison<T>(
+    mode: ReceiptComparisonMode,
+    run: impl FnOnce() -> T,
+) -> (T, ReceiptComparisonCounts) {
+    struct Reset(Option<(ReceiptComparisonMode, ReceiptComparisonCounts)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RECEIPT_COMPARISON_TEST.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = RECEIPT_COMPARISON_TEST.with(|slot| {
+        slot.borrow_mut()
+            .replace((mode, ReceiptComparisonCounts::default()))
+    });
+    let mut reset = Reset(previous);
+    let result = run();
+    let (_, counts) = RECEIPT_COMPARISON_TEST
+        .with(|slot| slot.borrow_mut().take())
+        .expect("receipt comparison test scope");
+    RECEIPT_COMPARISON_TEST.with(|slot| *slot.borrow_mut() = reset.0.take());
+    (result, counts)
+}
+
+struct HeadWitnessOwnerState {
+    selections: HeadWitnessSelections,
+}
+
+impl HeadWitnessOwner {
+    fn new(base: usize) -> Self {
+        Self {
+            state: Mutex::new(HeadWitnessOwnerState {
+                selections: HeadWitnessSelections {
+                    base,
+                    len: base,
+                    ..HeadWitnessSelections::default()
+                },
+            }),
+        }
+    }
+}
+
+impl std::fmt::Debug for HeadWitnessOwner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HeadWitnessOwner")
+            .finish_non_exhaustive()
+    }
+}
+
+impl brokk_bifrost_core::execution_memory_budget::ReclaimableMemoryOwner for HeadWitnessOwner {
+    fn evict(&self) -> bool {
+        // Dropping the unpinned registration reclaims this whole owner after
+        // the callback. Replay-pinned selections retain their own leases.
+        true
+    }
+}
+
+impl HeadWitnessSelections {
+    fn get(&self, index: usize) -> Option<&Arc<HeadWitnessSelection>> {
+        self.entries.get(index.checked_sub(self.base)?)?.as_ref()
+    }
+}
+
+/// The selected immutable procedure admitted to the query-local memo.
+struct ServedProcedure {
+    handle: ProcedureHandle,
+}
+
+impl std::ops::Deref for ServedProcedure {
+    type Target = ProcedureHandle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeOwner {
+    Unit(u64),
+    Run(u64),
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn next_scope_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+struct UnitOwner(ScopeOwner);
+#[cfg(any(test, feature = "test-support"))]
+impl Default for UnitOwner {
+    fn default() -> Self {
+        Self(ScopeOwner::Unit(next_scope_id()))
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+struct RunOwner(ScopeOwner);
+#[cfg(any(test, feature = "test-support"))]
+impl Default for RunOwner {
+    fn default() -> Self {
+        Self(ScopeOwner::Run(next_scope_id()))
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy)]
+struct ScopeReader {
+    unit: ScopeOwner,
+    run: ScopeOwner,
+}
+#[cfg(any(test, feature = "test-support"))]
+fn assert_scope_owner(
+    scope: brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope,
+    owner: ScopeOwner,
+    reader: ScopeReader,
+) {
+    use brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope;
+    let expected = match scope {
+        MemoRetentionScope::Unit => reader.unit,
+        MemoRetentionScope::Run => reader.run,
+        MemoRetentionScope::Process => panic!("unexpected process scope"),
+    };
+    assert_eq!(
+        owner, expected,
+        "memo scope does not match its reader and container owner"
+    );
+}
+
 /// Existing query-local semantic input caches. The provider reads and fills
 /// this same group; extraction moves its admitted owners after report projection.
 /// Keys select coordinates, never certify content or admission by themselves.
 #[derive(Default)]
 pub(crate) struct ProviderInputBacking {
-    pub(crate) served: ProcedureMemo<ProcedureHandle>,
+    #[cfg(any(test, feature = "test-support"))]
+    scope_owner: UnitOwner,
+    head_witness_selections: HeadWitnessBacking,
+    served: ProcedureMemo<ServedProcedure>,
+    served_memo: ProcedureMemo<ServedProcedure>,
     /// Partial flows by procedure: the first read or computation per compile.
-    pub(crate) partial_flows: PayloadProcedureMemo<Arc<ProcedurePartialFlows>>,
-    pub(crate) conditional_partitions: ProcedureMemo<ConditionalPartitions, ModeProcedureKey>,
+    pub(crate) partial_flows: PayloadProcedureMemo<PartialFlowProduct>,
+    partial_flows_memo: PayloadProcedureMemo<PartialFlowProduct>,
+    pub(crate) conditional_partitions: ProcedureMemo<ConditionalPartitions, PartitionProcedureKey>,
     pub(crate) conditional_declines: RefCell<Vec<SanitizerDecline>>,
+    pub(crate) conditional_selector_gaps: RefCell<Vec<FrontierGap>>,
+    /// Deduplicated provider-level operational stops observed while building
+    /// conditional partitions (even if the partition entry was not memoized).
+    pub(crate) conditional_operational_stops: RefCell<
+        std::collections::BTreeSet<
+            brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause,
+        >,
+    >,
     pub(crate) conditional_partial: PayloadProcedureMemo<ConditionalPartialFlows>,
     /// Incoming relation indexes for the compile's immutable procedure snapshots.
     pub(crate) call_storage_indexes: PayloadProcedureMemo<Arc<CallStorageRelationIndex>>,
-    pub(crate) filtered_flows: PayloadProcedureMemo<Arc<ProcedurePartialFlows>>,
+    pub(crate) filtered_flows: PayloadProcedureMemo<PartialFlowProduct>,
     /// Openness per procedure, decided once per compile.
     pub(crate) openness_memo: PayloadProcedureMemo<Openness>,
     /// The gap sweep of each procedure whose partial flows the search read.
@@ -210,12 +553,121 @@ pub(crate) struct ProviderInputBacking {
     pub(crate) barriers: Vec<(Box<str>, ValueTypePredicate)>,
 }
 
+fn retained_conditional_partitions(parts: &ConditionalPartitions, heap: &mut RetainedHeap) {
+    if let Some(function) = &parts.baseline {
+        function.retained_heap(heap);
+    }
+    heap.vec(&parts.guard_declines);
+    for decline in &parts.guard_declines {
+        heap.owned_slice(decline.id.as_bytes());
+        let mut artifacts = RetainedArtifactWalker::new(heap);
+        artifacts.procedure(&decline.procedure);
+        artifacts.finish();
+    }
+    heap.vec(&parts.declines);
+    for decline in &parts.declines {
+        heap.owned_slice(decline.sanitizer.as_bytes());
+        heap.owned_slice(decline.reason.as_bytes());
+        let mut artifacts = RetainedArtifactWalker::new(heap);
+        artifacts.procedure(decline.point.procedure());
+        artifacts.finish();
+    }
+    heap.vec(&parts.sanitizer_operational_stops);
+    for (id, _) in &parts.sanitizer_operational_stops {
+        heap.owned_slice(id.as_bytes());
+    }
+    heap.vec(&parts.procedure_operational_causes);
+    heap.vec(&parts.selector_gaps);
+    for gap in &parts.selector_gaps {
+        gap.retained_heap(heap);
+    }
+    heap.owned_slice(&parts.discharged_value_gaps);
+    heap.vec(&parts.groups);
+    for (function, kills) in &parts.groups {
+        function.retained_heap(heap);
+        heap.vec(kills);
+        let mut artifacts = RetainedArtifactWalker::new(heap);
+        for kill in kills {
+            kill.carrier.retained_artifacts(&mut artifacts);
+        }
+        artifacts.finish();
+    }
+}
+
 impl ProviderInputBacking {
+    pub(crate) fn head_receipt_failure(
+        &self,
+        receipt: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+    ) -> Option<brokk_bifrost_flow_lib::taint::compose::HeadReplayFailure> {
+        use brokk_bifrost_flow_lib::taint::compose::{HeadReplayFailure, HeadReplayReceipt};
+        if receipt == HeadReplayReceipt::BUDGET_REFUSED {
+            return Some(HeadReplayFailure::Budget);
+        }
+        if receipt == HeadReplayReceipt::UNAVAILABLE {
+            return Some(HeadReplayFailure::Content);
+        }
+        let index = receipt.index()?;
+        let Some(present) = self.head_witness_selections.with_owner(|owner| {
+            owner
+                .state
+                .lock()
+                .expect("head receipt lock")
+                .selections
+                .get(index)
+                .is_some()
+        }) else {
+            return Some(if index < self.head_witness_selections.next.get() {
+                HeadReplayFailure::Budget
+            } else {
+                HeadReplayFailure::Content
+            });
+        };
+        if !present {
+            Some(if index < self.head_witness_selections.next.get() {
+                HeadReplayFailure::Budget
+            } else {
+                HeadReplayFailure::Content
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn same_head_receipt(
+        &self,
+        left: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+        other: &Self,
+        right: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+    ) -> bool {
+        use brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt;
+        match (left.index(), right.index()) {
+            (Some(left), Some(right)) => {
+                let left = self.head_witness_selections.pin_receipt(left);
+                let right = other.head_witness_selections.pin_receipt(right);
+                match (left, right) {
+                    (Some(left), Some(right)) => {
+                        left.identity == right.identity
+                            && left.origin == right.origin
+                            && left.ordinary_mask == right.ordinary_mask
+                            && left.recipe == right.recipe
+                    }
+                    _ => false,
+                }
+            }
+            (None, None) => left == HeadReplayReceipt::LEGACY && right == HeadReplayReceipt::LEGACY,
+            _ => false,
+        }
+    }
+
     /// Conservative strict-to-relaxed content correspondence only. The caller
     /// separately proves root/search correspondence, admission, completion and
     /// coverage of every removed frontier sanitizer by its declared kill set.
     /// All domains are checked; unrepresented recipes refuse correspondence.
-    pub(crate) fn has_same_nonkill_inputs(&self, other: &Self) -> bool {
+    pub(crate) fn has_same_nonkill_inputs_with(
+        &self,
+        other: &Self,
+        receipt_budget: &Cell<bool>,
+    ) -> bool {
         // Store and type-barrier correspondence is not represented here yet.
         if !self.store_writes.is_empty()
             || !other.store_writes.is_empty()
@@ -238,18 +690,21 @@ impl ProviderInputBacking {
         {
             return false;
         }
+        if *self.conditional_operational_stops.borrow()
+            != *other.conditional_operational_stops.borrow()
+        {
+            return false;
+        }
+        if *self.conditional_selector_gaps.borrow() != *other.conditional_selector_gaps.borrow() {
+            return false;
+        }
         let declines = self.conditional_declines.borrow();
         let other_declines = other.conditional_declines.borrow();
         if declines.len() != other_declines.len()
             || !declines
                 .iter()
                 .zip(other_declines.iter())
-                .all(|(left, right)| {
-                    left.sanitizer == right.sanitizer
-                        && left.point == right.point
-                        && left.target == right.target
-                        && left.reason == right.reason
-                })
+                .all(|(left, right)| left == right)
         {
             return false;
         }
@@ -259,6 +714,12 @@ impl ProviderInputBacking {
             &other.conditional_partitions,
             |left, right| {
                 left.guard_declines == right.guard_declines
+                    && left.declines == right.declines
+                    && left.selector_gaps == right.selector_gaps
+                    && left.sanitizer_operational_stops == right.sanitizer_operational_stops
+                    && left.procedure_operational_causes == right.procedure_operational_causes
+                    && left.snapshot_incomplete == right.snapshot_incomplete
+                    && left.discharged_value_gaps == right.discharged_value_gaps
                     && left.baseline.is_none()
                     && left.groups.is_empty()
                     && right.baseline.is_none()
@@ -269,10 +730,15 @@ impl ProviderInputBacking {
         }
         // Exact full projected-flow equality is deliberately conservative.
         // Different kill-filtered flows cannot be justified by skipping a map.
-        if !same_provider_memo(&self.served, &other.served, |left, right| left == right && Arc::ptr_eq(left.artifact(), right.artifact()))
+        if !same_provider_memo(&self.served, &other.served, |left, right| left.handle == right.handle && Arc::ptr_eq(left.artifact(), right.artifact()))
             || !same_provider_memo(&self.partial_flows, &other.partial_flows, |left, right| left == right)
             || !same_provider_memo(&self.filtered_flows, &other.filtered_flows, |left, right| left == right)
-            || !same_provider_memo(&self.conditional_partial, &other.conditional_partial, |left, right| left == right && left.iter().all(|(function, _)| function.is_none()))
+            || !same_provider_memo(&self.conditional_partial, &other.conditional_partial, |left, right| {
+                left.len() == right.len() && left.iter().zip(right).all(|((lf, lp, lo, lr), (rf, rp, ro, rr))| {
+                    lf.is_none() && rf.is_none() && lp == rp && lo == ro
+                        && self.compare_head_receipts(*lr, other, *rr, receipt_budget)
+                })
+            })
             // This private index has no complete typed equality. Only the
             // identical immutable owner establishes its whole contents.
             || !same_provider_memo(&self.call_storage_indexes, &other.call_storage_indexes, Arc::ptr_eq)
@@ -335,6 +801,114 @@ impl ProviderInputBacking {
             })
     }
 
+    pub(crate) fn compare_head_receipts(
+        &self,
+        left: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+        other: &Self,
+        right: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+        receipt_budget: &Cell<bool>,
+    ) -> bool {
+        #[cfg(test)]
+        {
+            self.apply_test_receipt_comparison(left);
+            other.observe_test_receipt_comparison(right);
+        }
+        use brokk_bifrost_flow_lib::taint::compose::HeadReplayFailure;
+        if self.head_receipt_failure(left) == Some(HeadReplayFailure::Budget)
+            || other.head_receipt_failure(right) == Some(HeadReplayFailure::Budget)
+        {
+            receipt_budget.set(true);
+            return false;
+        }
+        self.same_head_receipt(left, other, right)
+    }
+
+    #[cfg(test)]
+    fn observe_test_receipt_comparison(
+        &self,
+        receipt: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+    ) {
+        RECEIPT_COMPARISON_TEST.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some((_, counts)) = slot.as_mut() else {
+                return;
+            };
+            if receipt.index() != counts.unused_index || counts.unused_index.is_none() {
+                return;
+            }
+            let owner = self
+                .head_witness_selections
+                .with_owner(|owner| owner as *const HeadWitnessOwner as usize);
+            if owner == counts.unused_owner {
+                counts.unused_visits += 1;
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn apply_test_receipt_comparison(
+        &self,
+        receipt: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+    ) {
+        self.observe_test_receipt_comparison(receipt);
+        RECEIPT_COMPARISON_TEST.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some((mode, counts)) = slot.as_mut() else {
+                return;
+            };
+            counts.visited += 1;
+            if counts.changed != 0 {
+                return;
+            }
+            let Some(index) = receipt.index() else { return };
+            let changed = self
+                .head_witness_selections
+                .with_owner(|owner| {
+                    let mut state = owner.state.lock().expect("head receipt lock");
+                    let selections = &mut state.selections;
+                    let Some(offset) = index.checked_sub(selections.base) else {
+                        return false;
+                    };
+                    match mode {
+                        ReceiptComparisonMode::EvictCompared => selections
+                            .entries
+                            .get_mut(offset)
+                            .is_some_and(|entry| entry.take().is_some()),
+                        ReceiptComparisonMode::EvictUnused => false,
+                        ReceiptComparisonMode::ChangeRecipe => selections
+                            .entries
+                            .get_mut(offset)
+                            .and_then(Option::as_mut)
+                            .and_then(Arc::get_mut)
+                            .is_some_and(|selection| {
+                                use brokk_bifrost_analysis::analyzer::semantic::{
+                                    GapKey, SemanticGapId,
+                                };
+                                let mut recipe =
+                                    selection.recipe.as_deref().cloned().unwrap_or_default();
+                                let mut gaps = recipe.discharged_value_gaps.to_vec();
+                                let marker = GapKey::Gap(SemanticGapId::new(u32::MAX));
+                                if gaps.contains(&marker) {
+                                    gaps.retain(|gap| *gap != marker);
+                                } else {
+                                    gaps.push(marker);
+                                }
+                                recipe.discharged_value_gaps = gaps.into_boxed_slice();
+                                selection.recipe = Some(Arc::new(recipe));
+                                true
+                            }),
+                    }
+                })
+                .unwrap_or(false);
+            counts.changed += usize::from(changed);
+        });
+    }
+
+    #[cfg(test)]
+    fn has_same_nonkill_inputs(&self, other: &Self) -> bool {
+        self.has_same_nonkill_inputs_with(other, &Cell::new(false))
+    }
+
     /// Borrow every sanitizer recipe in the actual consulted frontier. No
     /// lookup-key equality, allocation or additional frontier read is involved.
     pub(crate) fn all_sanitizers_match(
@@ -354,8 +928,46 @@ impl ProviderInputBacking {
     /// Owned children only: the enclosing candidate charges this group's inline
     /// storage. Every visitor shares its bounded census; no owner is reacquired.
     pub(crate) fn retained_heap(&self, heap: &mut RetainedHeap) {
+        let _ = self.head_witness_selections.with_owner(|owner| {
+            heap.allocation(
+                owner as *const HeadWitnessOwner as usize,
+                std::mem::size_of::<HeadWitnessOwner>() + 2 * std::mem::size_of::<usize>(),
+            );
+            let guard = owner.state.lock().expect("head receipt lock");
+            let selections = &guard.selections;
+            heap.owned_slice(&selections.entries);
+            heap.map(&selections.index);
+            if let Some(charge) = &selections.index_charge {
+                heap.allocation(
+                    (&**charge as *const dyn std::any::Any as *const ()) as usize,
+                    std::mem::size_of_val(&**charge),
+                );
+            }
+            for selection in selections.entries.iter().flatten() {
+                heap.arc(selection, |selection, heap| {
+                    if let Some(recipe) = &selection.recipe {
+                        heap.arc(recipe, |recipe, heap| {
+                            retained_conditional_partitions(recipe, heap)
+                        });
+                    }
+                    if let Some(Some(mask)) = &selection.ordinary_mask {
+                        heap.hash_set(mask);
+                    }
+                });
+            }
+        });
         retained_procedure_memo(
             &self.served,
+            heap,
+            retained_exact_procedure_key,
+            |handle, heap| {
+                let mut artifacts = RetainedArtifactWalker::new(heap);
+                artifacts.procedure(handle);
+                artifacts.finish();
+            },
+        );
+        retained_procedure_memo(
+            &self.served_memo,
             heap,
             retained_exact_procedure_key,
             |handle, heap| {
@@ -368,40 +980,25 @@ impl ProviderInputBacking {
             &self.partial_flows,
             heap,
             retained_payload_key,
-            retained_partial_flows,
+            |product, heap| retained_partial_flows(&product.0, heap),
+        );
+        retained_procedure_memo(
+            &self.partial_flows_memo,
+            heap,
+            retained_payload_key,
+            |product, heap| retained_partial_flows(&product.0, heap),
         );
         retained_procedure_memo(
             &self.filtered_flows,
             heap,
             retained_payload_key,
-            retained_partial_flows,
+            |product, heap| retained_partial_flows(&product.0, heap),
         );
         retained_procedure_memo(
             &self.conditional_partitions,
             heap,
             |key, heap| retained_exact_procedure_key(&key.0, heap),
-            |parts, heap| {
-                if let Some(function) = &parts.baseline {
-                    function.retained_heap(heap);
-                }
-                heap.vec(&parts.guard_declines);
-                for decline in &parts.guard_declines {
-                    heap.owned_slice(decline.id.as_bytes());
-                    let mut artifacts = RetainedArtifactWalker::new(heap);
-                    artifacts.procedure(&decline.procedure);
-                    artifacts.finish();
-                }
-                heap.vec(&parts.groups);
-                for (function, kills) in &parts.groups {
-                    function.retained_heap(heap);
-                    heap.vec(kills);
-                    let mut artifacts = RetainedArtifactWalker::new(heap);
-                    for kill in kills {
-                        kill.carrier.retained_artifacts(&mut artifacts);
-                    }
-                    artifacts.finish();
-                }
-            },
+            retained_conditional_partitions,
         );
         retained_procedure_memo(
             &self.conditional_partial,
@@ -409,7 +1006,7 @@ impl ProviderInputBacking {
             retained_payload_key,
             |parts, heap| {
                 heap.vec(parts);
-                for (function, flows) in parts {
+                for (function, flows, _, _) in parts {
                     if let Some(function) = function {
                         function.retained_heap(heap);
                     }
@@ -459,6 +1056,12 @@ impl ProviderInputBacking {
             artifacts.procedure(decline.point.procedure());
             artifacts.finish();
         }
+        let conditional_gaps = self.conditional_selector_gaps.borrow();
+        heap.vec(&conditional_gaps);
+        for gap in conditional_gaps.iter() {
+            gap.retained_heap(heap);
+        }
+        drop(conditional_gaps);
         let models = self.models.borrow();
         heap.map(&models);
         for (call, entry) in models.iter() {
@@ -654,6 +1257,44 @@ pub(crate) struct SourceJudgment {
 
 /// The composition's provider over one workspace, one compile and one plan.
 pub(crate) struct PolicyCompositionProvider<'a> {
+    #[cfg(any(test, feature = "test-support"))]
+    scope_reader: ScopeReader,
+    /// Optional, query-owned replay snapshots for products actually built from
+    /// file-local relations. Each entry is independently admitted and pinned.
+    file_local_witnesses: std::cell::OnceCell<FileLocalWitnessMemo>,
+    #[cfg(test)]
+    test_local_witness_materializations: Cell<usize>,
+    #[cfg(test)]
+    test_partial_builds: RefCell<HashMap<PayloadProcedureKey, usize>>,
+    #[cfg(test)]
+    test_dispatch_builds: Cell<usize>,
+    #[cfg(test)]
+    test_dispatch_budget_stop: Cell<bool>,
+    #[cfg(test)]
+    test_refuse_head_receipts: Cell<bool>,
+    #[cfg(test)]
+    test_first_closed_decision_live_receipts: Cell<Option<usize>>,
+    #[cfg(test)]
+    test_first_closed_decision_exact: Cell<Option<bool>>,
+    #[cfg(test)]
+    test_refused_receipt_creations: Cell<usize>,
+    #[cfg(test)]
+    test_refused_receipt_consults: Cell<usize>,
+    #[cfg(test)]
+    test_call_inputs: HashMap<DurableCallSiteKey, TestCallInputs>,
+    /// Control that reproduces the pre-R9 all-ordinary projection for the
+    /// exact same native procedure and endpoints.
+    #[cfg(test)]
+    test_force_ordinary: bool,
+    #[cfg(test)]
+    test_legacy_empty_inventory: bool,
+    /// Controlled test source at a real call point and exact location.
+    #[cfg(test)]
+    test_location_source: Option<(
+        ExactCallSiteKey,
+        brokk_bifrost_analysis::analyzer::semantic::AbstractLocation,
+    )>,
+    pending_call_models: RefCell<Option<(ExactCallSiteKey, CallModels)>>,
     inputs: ProviderInputBacking,
     workspace: &'a WorkspaceAnalyzer,
     discovery: PolicyDiscoveryProvider<'a, 'a>,
@@ -674,11 +1315,9 @@ pub(crate) struct PolicyCompositionProvider<'a> {
     strict_witnesses: RefCell<
         HashSet<(
             SourceEventKey,
-            brokk_bifrost_flow::value_flow::ValueFlowSinkId,
+            brokk_bifrost_flow_lib::value_flow::ValueFlowSinkId,
         )>,
     >,
-    /// Partial-flow answers read from the store.
-    stored_reads: Cell<u64>,
     /// Partial-flow answers computed at query time.
     computed: Cell<u64>,
     baseline_reads_cost: ProjectionCounter,
@@ -704,6 +1343,16 @@ pub(crate) struct PolicyCompositionProvider<'a> {
     source_evidence_resolved: Cell<u64>,
 }
 
+/// Scoped to one test provider: the real selection and projection code still
+/// consumes these resolver and model inputs at its normal query boundary.
+#[cfg(test)]
+struct TestCallInputs {
+    answer: SemanticOutcome<DispatchResult>,
+    summaries: Option<ExternalSemanticSummarySet>,
+    possible_storage_output: bool,
+    consults: Cell<usize>,
+}
+
 /// What the composition learned over one policy run that its batches share.
 /// A policy's composed batches each build their own provider, and a
 /// procedure or call two batches reach is the same blob under the same
@@ -725,16 +1374,17 @@ pub(crate) struct PolicyCompositionProvider<'a> {
 /// entry records them as it builds; every later unit that hits the entry
 /// replays them, so the read set of a unit does not depend on which unit
 /// reached the shared entry first (#7262).
-type ExecutionDiscovery = (
-    Vec<brokk_bifrost_flow::taint::compose::ExecutionReach>,
-    Vec<brokk_bifrost_flow::taint::compose::Incompleteness>,
-);
+type ExecutionDiscovery = brokk_bifrost_flow_lib::taint::compose::ExecutionDiscovery;
 type ExecutionDiscoveryKey = (PolicyId, usize, usize, usize);
 type ExecutionDiscoveryEntry =
     Arc<AdmittedMemoEntry<ReplayingMemoEntry<ExecutionDiscovery, ReadKey>>>;
 
 #[derive(Default)]
 pub(crate) struct CompositionMemo {
+    #[cfg(any(test, feature = "test-support"))]
+    scope_owner: RunOwner,
+    pub(crate) procedure_relations:
+        std::rc::Rc<RefCell<Option<crate::taint_policy::RunProcedureMemo>>>,
     /// Execution-root discovery depends on the policy's label universe and
     /// the composition limits, not on the anchors a search selects, so every
     /// Output anchor of the policy run reads one answer.
@@ -775,6 +1425,7 @@ type EvidenceEntry = AdmittedMemoEntry<ReplayingMemoEntry<HopQuality, ReadKey>>;
 type AdmittedReplayEntry<T> = Arc<AdmittedMemoEntry<ReplayingMemoEntry<T, ReadKey>>>;
 
 /// A cold fill's admission travels with its value, independently of read replay.
+#[derive(Clone)]
 pub(crate) struct AdmittedMemoEntry<T> {
     value: Arc<T>,
     admission: brokk_bifrost_analysis::analyzer::semantic::SemanticMemoAdmission,
@@ -787,9 +1438,152 @@ impl<T> std::ops::Deref for AdmittedMemoEntry<T> {
 }
 
 impl<T> AdmittedMemoEntry<T> {
+    pub(crate) fn with_value(&self, value: T) -> Self {
+        Self {
+            value: Arc::new(value),
+            admission: self.admission.clone(),
+        }
+    }
+
     /// The admission receipt's owned storage, for a store that charges it.
     pub(crate) fn admission_retained_bytes(&self) -> usize {
         self.admission.retained_bytes()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FileLocalWitnessKey(ExactProcedureIdentity);
+
+impl brokk_bifrost_analysis::retention_budget::RetainedBytes for FileLocalWitnessKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+struct FileLocalWitnessValue {
+    outcome: SemanticOutcome<brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot>,
+    receipt: brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
+}
+
+fn local_witness_cacheable(stopped: bool, value: &FileLocalWitnessValue) -> bool {
+    !stopped
+        // Stable content-partial verdicts are replayable too;
+        // completed_replay excludes cancellation and budget stops.
+        && value.outcome.completed_replay().is_some()
+        && value.outcome.available_value().is_some_and(|snapshot| !snapshot.is_execution_dependent())
+        && value.receipt.reads_allow_request_replay()
+        && value.receipt.reusable_closed_component()
+}
+
+struct WeightedFileLocalWitness {
+    entry: Arc<AdmittedMemoEntry<FileLocalWitnessValue>>,
+    bytes: usize,
+}
+
+impl brokk_bifrost_analysis::retention_budget::RetainedBytes for WeightedFileLocalWitness {
+    fn retained_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+struct FileLocalWitnessMemo {
+    region: brokk_bifrost_analysis::retention_budget::BudgetRegion<
+        FileLocalWitnessKey,
+        WeightedFileLocalWitness,
+    >,
+    scratch: Arc<brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget>,
+}
+
+impl FileLocalWitnessMemo {
+    fn new(
+        budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
+        scratch: Arc<brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget>,
+    ) -> Self {
+        Self {
+            region: budget.region("policy.taint_file_local_witness", None),
+            scratch,
+        }
+    }
+}
+
+impl Drop for FileLocalWitnessMemo {
+    fn drop(&mut self) {
+        self.region.invalidate_all();
+    }
+}
+
+struct FileLocalWitnessHandle(
+    brokk_bifrost_analysis::retention_budget::BudgetedValue<WeightedFileLocalWitness>,
+);
+
+/// The region pin outlives the cloned snapshot. Field drop order matters if
+/// the entry is evicted while this interior computation still uses it.
+struct LocalWitnessSnapshot {
+    outcome: SemanticOutcome<brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot>,
+    _owner: Option<FileLocalWitnessHandle>,
+}
+
+impl std::ops::Deref for FileLocalWitnessHandle {
+    type Target = AdmittedMemoEntry<FileLocalWitnessValue>;
+    fn deref(&self) -> &Self::Target {
+        &self.0.entry
+    }
+}
+
+impl AdmittedMemoStore<FileLocalWitnessKey, FileLocalWitnessValue> for FileLocalWitnessMemo {
+    type Handle = FileLocalWitnessHandle;
+
+    fn get(&self, key: &FileLocalWitnessKey) -> Option<Self::Handle> {
+        self.region.get(key).map(|value| {
+            FileLocalWitnessHandle(
+                brokk_bifrost_analysis::retention_budget::BudgetedValue::Retained(value),
+            )
+        })
+    }
+
+    fn remove(&self, key: &FileLocalWitnessKey) {
+        self.region.invalidate(key);
+    }
+
+    fn insert(
+        &self,
+        key: FileLocalWitnessKey,
+        entry: AdmittedMemoEntry<FileLocalWitnessValue>,
+        keep: bool,
+    ) -> Self::Handle {
+        let entry = Arc::new(entry);
+        let bytes = if keep {
+            // The census is temporary. Its owner registry and traversal stack
+            // are funded incrementally, and dropped before region admission.
+            let mut heap = RetainedHeap::bounded_allocated(usize::MAX, Arc::clone(&self.scratch));
+            retained_admitted_entry(&entry, &mut heap, |value, heap| {
+                value.receipt.retained_heap(heap);
+                if let Some(snapshot) = value.outcome.available_value() {
+                    let mut visitor = RetainedArtifactWalker::new(heap);
+                    snapshot.retained_allocations_for_cache(&mut visitor);
+                    visitor.finish();
+                }
+            });
+            if heap.is_refused() {
+                None
+            } else {
+                heap.bytes()
+                    .checked_add(std::mem::size_of::<WeightedFileLocalWitness>())
+            }
+        } else {
+            None
+        };
+        let value = WeightedFileLocalWitness {
+            entry,
+            bytes: bytes.unwrap_or(0),
+        };
+        if bytes.is_some() {
+            FileLocalWitnessHandle(self.region.insert(key, value))
+        } else {
+            FileLocalWitnessHandle(
+                brokk_bifrost_analysis::retention_budget::BudgetedValue::request_only(value),
+            )
+        }
     }
 }
 
@@ -848,11 +1642,19 @@ pub(crate) fn retained_admitted_replay_entry<T>(
 ) {
     retained_admitted_entry(entry, heap, |entry, heap| {
         let reads = entry.captured_reads();
-        heap.arc(&reads.keys, |keys, heap| {
-            for key in keys {
-                retained_read_key(heap, key);
-            }
-        });
+        if let Some(keys) = reads.replay(
+            |keys| Some(Arc::clone(keys)),
+            |receipt| {
+                receipt.retained_heap(heap);
+                None
+            },
+        ) {
+            heap.arc(&keys, |keys, heap| {
+                for key in keys {
+                    retained_read_key(heap, key);
+                }
+            });
+        }
         for refusal in [&reads.first_refusal, &reads.first_execution_refusal]
             .into_iter()
             .flatten()
@@ -894,7 +1696,47 @@ pub(crate) fn read_admitted<K, T: Send + Sync + 'static, E, S: AdmittedMemoStore
     keep: impl FnOnce(&T) -> bool,
     hit: impl FnOnce(),
 ) -> Result<S::Handle, E> {
-    if let Some(entry) = entries.get(&key) {
+    read_admitted_with_cold(
+        entries,
+        key,
+        None,
+        reacquirer,
+        with_budget,
+        build,
+        keep,
+        hit,
+        |_| false,
+        |_, _| {},
+    )
+}
+
+/// Like `read_admitted`, but lets an eligible retained cold result reuse the
+/// already-open admission interval before it is dropped. Hits never invoke it.
+/// A supplied lookup result avoids probing the same store twice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_admitted_with_cold<
+    K,
+    T: Send + Sync + 'static,
+    E,
+    S: AdmittedMemoStore<K, T>,
+>(
+    entries: &S,
+    key: K,
+    prefetched: Option<Option<S::Handle>>,
+    reacquirer: Option<&dyn brokk_bifrost_analysis::analyzer::semantic::MemoDependencyReacquirer>,
+    with_budget: impl Fn(
+        &mut dyn FnMut(&mut brokk_bifrost_analysis::analyzer::semantic::SemanticBudget),
+    ),
+    build: impl FnOnce() -> Result<T, E>,
+    keep: impl FnOnce(&T) -> bool,
+    hit: impl FnOnce(),
+    eligible: impl FnOnce(&S::Handle) -> bool,
+    cold: impl FnOnce(
+        &brokk_bifrost_analysis::analyzer::semantic::SemanticBudgetReplaySnapshot,
+        &S::Handle,
+    ),
+) -> Result<S::Handle, E> {
+    if let Some(entry) = prefetched.unwrap_or_else(|| entries.get(&key)) {
         let mut accepted = false;
         with_budget(&mut |budget| {
             accepted = budget
@@ -922,15 +1764,23 @@ pub(crate) fn read_admitted<K, T: Send + Sync + 'static, E, S: AdmittedMemoStore
         value,
         admission: admission.unwrap(),
     };
-    Ok(entries.insert(key, entry, keep))
+    let entry = entries.insert(key, entry, keep);
+    if eligible(&entry) {
+        cold(before.as_ref().unwrap(), &entry);
+    }
+    Ok(entry)
 }
 
 /// The entry of `entries` under `key`, built by `build` when absent and kept
-/// when `keep` accepts the built value. The build records its reads into the
-/// entry, and every read replays them into the current capture, whether this
-/// read built the entry or found it.
-fn read_shared<K: Eq + std::hash::Hash, V: Send + Sync + 'static, E>(
+/// when `keep` accepts the built [`ReplayingMemoEntry`] (allowing callers to
+/// check unconditional `entry.execution_dependent()` as well as the value).
+#[allow(clippy::too_many_arguments)]
+fn read_shared_entry<K: Eq + std::hash::Hash, V: Send + Sync + 'static, E>(
     analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    store: &'static str,
+    scope: brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope,
+    #[cfg(any(test, feature = "test-support"))] owner: ScopeOwner,
+    #[cfg(any(test, feature = "test-support"))] reader: ScopeReader,
     entries: &RefCell<HashMap<K, AdmittedReplayEntry<V>>>,
     hits: &Cell<u64>,
     key: K,
@@ -938,8 +1788,10 @@ fn read_shared<K: Eq + std::hash::Hash, V: Send + Sync + 'static, E>(
         &mut dyn FnMut(&mut brokk_bifrost_analysis::analyzer::semantic::SemanticBudget),
     ),
     build: impl FnOnce() -> Result<V, E>,
-    keep: impl FnOnce(&V) -> bool,
+    keep: impl FnOnce(&ReplayingMemoEntry<V, ReadKey>) -> bool,
 ) -> Result<AdmittedReplayValue<V>, E> {
+    #[cfg(any(test, feature = "test-support"))]
+    assert_scope_owner(scope, owner, reader);
     let capability = memo_attribution(analyzer);
     let mut admitted = None;
     let replayed = ReplayingMemo::new(()).read(&capability, |_, capture| {
@@ -948,8 +1800,29 @@ fn read_shared<K: Eq + std::hash::Hash, V: Send + Sync + 'static, E>(
             key,
             None,
             with_budget,
-            || capture.try_build(build),
-            |entry| keep(entry.value()),
+            // The build charges the request's semantic budget directly; its
+            // refusals join the entry's capture as their verdict, beside
+            // their ambient marks.
+            || {
+                capture.try_build(|| {
+                    brokk_bifrost_analysis::analyzer::i_analyzer::join_semantic_refusals(
+                        analyzer, build,
+                    )
+                })
+            },
+            |entry| {
+                let retainable = entry.retainable_in(scope);
+                if !retainable {
+                    let counter = match scope {
+                        brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit => {
+                            "memo.not_retained.unit.policy_shared"
+                        }
+                        _ => "memo.not_retained.run.policy_shared",
+                    };
+                    brokk_bifrost_core::profiling::profile_count_labeled(counter, store, 1);
+                }
+                retainable && keep(entry)
+            },
             || hits.set(hits.get() + 1),
         )?;
         let value = Arc::clone(&entry.value);
@@ -960,6 +1833,43 @@ fn read_shared<K: Eq + std::hash::Hash, V: Send + Sync + 'static, E>(
     Ok(AdmittedReplayValue(
         admitted.expect("a replayed read selected its admitted entry"),
     ))
+}
+
+/// The entry of `entries` under `key`, built by `build` when absent and kept
+/// when `keep` accepts the built value. The build records its reads into the
+/// entry, and every read replays them into the current capture, whether this
+/// read built the entry or found it.
+#[allow(clippy::too_many_arguments)]
+fn read_shared<K: Eq + std::hash::Hash, V: Send + Sync + 'static, E>(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    store: &'static str,
+    scope: brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope,
+    #[cfg(any(test, feature = "test-support"))] owner: ScopeOwner,
+    #[cfg(any(test, feature = "test-support"))] reader: ScopeReader,
+    entries: &RefCell<HashMap<K, AdmittedReplayEntry<V>>>,
+    hits: &Cell<u64>,
+    key: K,
+    with_budget: impl Fn(
+        &mut dyn FnMut(&mut brokk_bifrost_analysis::analyzer::semantic::SemanticBudget),
+    ),
+    build: impl FnOnce() -> Result<V, E>,
+    keep: impl FnOnce(&V) -> bool,
+) -> Result<AdmittedReplayValue<V>, E> {
+    read_shared_entry(
+        analyzer,
+        store,
+        scope,
+        #[cfg(any(test, feature = "test-support"))]
+        owner,
+        #[cfg(any(test, feature = "test-support"))]
+        reader,
+        entries,
+        hits,
+        key,
+        with_budget,
+        build,
+        |entry| keep(entry.value()),
+    )
 }
 
 fn read_shared_unbudgeted<K: Eq + std::hash::Hash, V, E>(
@@ -977,7 +1887,12 @@ fn read_shared_unbudgeted<K: Eq + std::hash::Hash, V, E>(
             return Ok(Arc::clone(entry));
         }
         let entry = Arc::new(capture.try_build(build)?);
-        if keep(entry.value()) {
+        let retainable = entry
+            .retainable_in(brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run);
+        if !retainable {
+            brokk_bifrost_core::profile_count!("memo.not_retained.run.policy_unbudgeted", 1);
+        }
+        if retainable && keep(entry.value()) {
             entries.borrow_mut().insert(key, Arc::clone(&entry));
         }
         Ok(entry)
@@ -1016,7 +1931,7 @@ fn merged_refusals<'m>(
 }
 
 fn normalize_refusals(messages: &mut Vec<RefusalNotice>) {
-    use brokk_bifrost_flow::taint::compose::{BudgetLane, IncompleteCause, OperationalCause};
+    use brokk_bifrost_flow_lib::taint::compose::{BudgetLane, IncompleteCause, OperationalCause};
     let cause_order = |cause| match cause {
         IncompleteCause::Operational(OperationalCause::Provider) => 0,
         IncompleteCause::Operational(OperationalCause::Cancelled) => 1,
@@ -1047,6 +1962,21 @@ fn normalize_refusals(messages: &mut Vec<RefusalNotice>) {
 }
 
 impl CompositionMemo {
+    #[cfg(test)]
+    pub(crate) fn dispatch_count_for_test(&self) -> usize {
+        self.dispatches.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_content_dispatches_for_test(&self) {
+        let entries = self.dispatches.borrow();
+        assert!(!entries.is_empty(), "the fixture must retain dispatches");
+        assert!(
+            entries.values().all(|entry| !entry.execution_dependent()),
+            "dispatch fills must be content-only"
+        );
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_order_probe(
         mut self,
@@ -1090,16 +2020,25 @@ impl CompositionMemo {
         // repeats it under its own budget and decides its own stop.
         let result = read_shared(
             analyzer,
+            "execution",
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+            #[cfg(any(test, feature = "test-support"))]
+            self.scope_owner.0,
+            #[cfg(any(test, feature = "test-support"))]
+            ScopeReader {
+                unit: ScopeOwner::Unit(0),
+                run: self.scope_owner.0,
+            },
             &self.execution,
             &self.hits.execution,
             key,
             with_budget,
             build,
             |discovery| {
-                !discovery.1.iter().any(|gap| {
+                !discovery.incomplete.iter().any(|gap| {
                     matches!(
                         gap.cause(),
-                        brokk_bifrost_flow::taint::compose::IncompleteCause::Operational(_)
+                        brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Operational(_)
                     )
                 })
             },
@@ -1111,6 +2050,7 @@ impl CompositionMemo {
     /// Values are immutable replay receipts; cloning their Arcs preserves reads.
     pub(crate) fn retry_overlay(&self, checkpoint: &ChargedEntriesCheckpoint) -> Self {
         let overlay = Self {
+            procedure_relations: std::rc::Rc::clone(&self.procedure_relations),
             execution: RefCell::new(self.execution.borrow().clone()),
             matches: RefCell::new(self.matches.borrow().clone()),
             widened: RefCell::new(self.widened.borrow().clone()),
@@ -1119,6 +2059,8 @@ impl CompositionMemo {
             std_builtins: RefCell::new(self.std_builtins.borrow().clone()),
             #[cfg(any(test, feature = "test-support"))]
             order_probe: self.order_probe.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            scope_owner: RunOwner(self.scope_owner.0),
             ..Self::default()
         };
         overlay.restore_charged_entries(checkpoint);
@@ -1221,9 +2163,402 @@ pub(crate) struct ChargedEntriesCheckpoint {
 }
 
 impl PolicyCompositionProvider<'_> {
+    fn retain_head_witness_selection(
+        &self,
+        served: &ServedProcedure,
+        origin: PartialFlowOrigin,
+        recipe: Option<&ConditionalPartitions>,
+        masks: Option<CallProjectionMasks<'_>>,
+    ) -> brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt {
+        use brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt;
+        #[cfg(test)]
+        if self.test_refuse_head_receipts.get() {
+            self.test_refused_receipt_creations
+                .set(self.test_refused_receipt_creations.get() + 1);
+            return HeadReplayReceipt::BUDGET_REFUSED;
+        }
+        #[cfg(test)]
+        {
+            // Admit and discard a distinct, real receipt while this owner is
+            // still active. The candidate proof never receives this ID.
+            let admit_extra = RECEIPT_COMPARISON_TEST.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let Some((ReceiptComparisonMode::EvictUnused, counts)) = slot.as_mut() else {
+                    return false;
+                };
+                if counts.issued != 0 || counts.admitting {
+                    return false;
+                }
+                counts.admitting = true;
+                true
+            });
+            if admit_extra {
+                use brokk_bifrost_analysis::analyzer::semantic::{GapKey, SemanticGapId};
+                let extra = ConditionalPartitions {
+                    discharged_value_gaps: vec![GapKey::Gap(SemanticGapId::new(u32::MAX))]
+                        .into_boxed_slice(),
+                    ..Default::default()
+                };
+                let receipt =
+                    self.retain_head_witness_selection(served, origin, Some(&extra), None);
+                let removed = receipt.index().and_then(|index| {
+                    self.inputs
+                        .head_witness_selections
+                        .with_owner(|owner| {
+                            let owner_id = owner as *const HeadWitnessOwner as usize;
+                            let mut state = owner.state.lock().expect("head receipt lock");
+                            let selections = &mut state.selections;
+                            let entry = index
+                                .checked_sub(selections.base)
+                                .and_then(|offset| selections.entries.get_mut(offset))?;
+                            entry.take().map(|_| (owner_id, index))
+                        })
+                        .flatten()
+                });
+                if removed.is_some() {
+                    assert_eq!(
+                        self.inputs.head_receipt_failure(receipt),
+                        Some(brokk_bifrost_flow_lib::taint::compose::HeadReplayFailure::Budget),
+                        "the discarded issued receipt must report a budget eviction"
+                    );
+                }
+                RECEIPT_COMPARISON_TEST.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let (_, counts) = slot.as_mut().expect("receipt test scope");
+                    counts.admitting = false;
+                    if let Some((owner, index)) = removed {
+                        counts.issued += 1;
+                        counts.evicted += 1;
+                        counts.changed += 1;
+                        counts.unused_owner = Some(owner);
+                        counts.unused_index = Some(index);
+                    }
+                });
+            }
+        }
+        let slot = match (origin, recipe.is_none() && masks.is_none()) {
+            (PartialFlowOrigin::FileLocal, true) => 0,
+            (PartialFlowOrigin::Workspace, true) => 1,
+            (PartialFlowOrigin::FileLocal, false) => 2,
+            (PartialFlowOrigin::Workspace, false) => 3,
+        };
+        let identity = served.handle.exact_identity();
+        use std::hash::{Hash, Hasher};
+        let mut identity_hasher = std::collections::hash_map::DefaultHasher::new();
+        identity.hash(&mut identity_hasher);
+        let identity_hint = identity_hasher.finish();
+        let budget = Arc::clone(self.binder.borrow().frontier_memory_budget());
+        let Some(owner_pin) = self.inputs.head_witness_selections.active_owner(&budget) else {
+            return HeadReplayReceipt::BUDGET_REFUSED;
+        };
+        let mut owner = owner_pin.state.lock().expect("head receipt lock");
+        let selections = &mut owner.selections;
+        if let Some(receipt) = selections
+            .index
+            .get(&identity_hint)
+            .map(|recent| recent[slot])
+            && let Some(entry) = receipt.index().and_then(|index| selections.get(index))
+            && entry.identity == identity
+            && entry.origin == origin
+            && entry.recipe.as_deref() == recipe
+            && entry.ordinary_mask.as_ref().map(|mask| mask.as_ref())
+                == masks.map(|mask| mask.ordinary)
+        {
+            return receipt;
+        }
+        let Some(receipt) = HeadReplayReceipt::from_index(selections.len) else {
+            return HeadReplayReceipt::BUDGET_REFUSED;
+        };
+        let mut heap = RetainedHeap::bounded_allocated(usize::MAX, Arc::clone(&budget));
+        if let Some(recipe) = recipe {
+            retained_conditional_partitions(recipe, &mut heap);
+            heap.add_allocation(
+                std::mem::size_of::<ConditionalPartitions>() + 2 * std::mem::size_of::<usize>(),
+            );
+        }
+        if let Some(mask) = masks.and_then(|masks| masks.ordinary) {
+            heap.hash_set(mask);
+        }
+        heap.add_allocation(
+            std::mem::size_of::<HeadWitnessSelection>() + 2 * std::mem::size_of::<usize>(),
+        );
+        let Some(bytes) = (!heap.is_refused()).then(|| heap.bytes()) else {
+            return HeadReplayReceipt::BUDGET_REFUSED;
+        };
+        drop(heap);
+        // Reclaimable optional reservations never invoke pressure callbacks,
+        // so holding the selection lock here cannot reenter this owner.
+        let Ok(charge) = budget.try_reserve_reclaimable_optional(bytes) else {
+            return HeadReplayReceipt::BUDGET_REFUSED;
+        };
+        let live = selections.len - selections.base;
+        if live == selections.entries.len() {
+            let Some(capacity) = selections.entries.len().max(4).checked_mul(2) else {
+                return HeadReplayReceipt::BUDGET_REFUSED;
+            };
+            let Some(raw) =
+                capacity.checked_mul(std::mem::size_of::<Option<Arc<HeadWitnessSelection>>>())
+            else {
+                return HeadReplayReceipt::BUDGET_REFUSED;
+            };
+            let bytes = brokk_bifrost_core::allocation_size::allocation_size(raw);
+            let Ok(table_charge) = budget.try_reserve_reclaimable_optional(bytes) else {
+                return HeadReplayReceipt::BUDGET_REFUSED;
+            };
+            let mut slots = Box::<[Option<Arc<HeadWitnessSelection>>]>::new_uninit_slice(capacity);
+            for slot in &mut slots {
+                slot.write(None);
+            }
+            // SAFETY: each slot was initialized above.
+            let mut slots = unsafe { slots.assume_init() };
+            for (destination, source) in slots.iter_mut().zip(selections.entries.iter_mut()) {
+                *destination = source.take();
+            }
+            let old = std::mem::replace(&mut selections.entries, slots);
+            drop(old);
+            selections.table_charge = Some(table_charge);
+        }
+        let selection = Arc::new(HeadWitnessSelection {
+            identity,
+            origin,
+            recipe: recipe.map(|recipe| Arc::new(recipe.clone())),
+            ordinary_mask: masks.map(|masks| masks.ordinary.cloned()),
+            _charge: charge,
+        });
+        selections.entries[live] = Some(selection);
+        selections.len += 1;
+        self.inputs.head_witness_selections.next.set(selections.len);
+        if !selections.index.contains_key(&identity_hint) {
+            let HeadWitnessSelections {
+                index,
+                index_charge,
+                ..
+            } = &mut *selections;
+            if !brokk_bifrost_flow_lib::taint::compose::grow_frontier_map_with(
+                index,
+                index_charge,
+                |bytes| {
+                    budget
+                        .try_reserve_reclaimable_optional(bytes.saturating_add(
+                            brokk_bifrost_core::allocation_size::allocation_size(
+                                std::mem::size_of::<
+                                    brokk_bifrost_core::execution_memory_budget::ReclaimableMemoryReservation,
+                                >(),
+                            ),
+                        ))
+                        .ok()
+                        .map(|owner| Box::new(owner) as Box<dyn std::any::Any + Send + Sync>)
+                },
+            ) {
+                // The receipt remains valid; only the disposable dedup index
+                // was refused or reset, so a later projection may allocate again.
+                return receipt;
+            }
+        }
+        selections
+            .index
+            .entry(identity_hint)
+            .or_insert([HeadReplayReceipt::LEGACY; 4])[slot] = receipt;
+        receipt
+    }
+
+    fn local_witness_snapshot(
+        &self,
+        handle: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<LocalWitnessSnapshot, TaintPolicyCompileError> {
+        if request.stop_observed() {
+            let outcome =
+                file_local_procedure_relations(handle, &OracleCallContext::empty(), request)
+                    .map_err(TaintPolicyCompileError::semantic_provider)?;
+            return Ok(LocalWitnessSnapshot {
+                outcome,
+                _owner: None,
+            });
+        }
+        let memo = self.file_local_witnesses.get_or_init(|| {
+            FileLocalWitnessMemo::new(
+                self.workspace.retention_budget(),
+                Arc::clone(self.binder.borrow().frontier_memory_budget()),
+            )
+        });
+        let oracle = self.workspace.semantic_oracle_provider();
+        let request = RefCell::new(request);
+        let stopped = Cell::new(false);
+        let hit = Cell::new(false);
+        let owner = read_admitted(
+            memo,
+            FileLocalWitnessKey(handle.exact_identity()),
+            Some(&oracle),
+            |f| f(request.borrow_mut().budget),
+            || {
+                let (outcome, receipt) =
+                    brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture(
+                        self.workspace.analyzer(),
+                        || {
+                            #[cfg(test)]
+                            self.test_local_witness_materializations.set(
+                                self.test_local_witness_materializations
+                                    .get()
+                                    .saturating_add(1),
+                            );
+                            let mut request_ref = request.borrow_mut();
+                            let request = &mut **request_ref;
+                            let outcome = file_local_procedure_relations(
+                                handle,
+                                &OracleCallContext::empty(),
+                                request,
+                            )
+                            .map_err(TaintPolicyCompileError::semantic_provider);
+                            stopped.set(request.stop_observed());
+                            outcome
+                        },
+                    );
+                Ok::<_, TaintPolicyCompileError>(FileLocalWitnessValue {
+                    outcome: outcome?,
+                    receipt,
+                })
+            },
+            |value| local_witness_cacheable(stopped.get(), value),
+            || hit.set(true),
+        )?;
+        owner.receipt.replay(self.workspace.analyzer());
+        let outcome = if hit.get() {
+            owner
+                .outcome
+                .completed_replay()
+                .expect("only completed verdicts are memoized")
+        } else {
+            owner.outcome.clone()
+        };
+        Ok(LocalWitnessSnapshot {
+            outcome,
+            _owner: Some(owner),
+        })
+    }
+
+    fn call_structure(
+        &self,
+        call: &DurableCallSiteKey,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<brokk_bifrost_flow_lib::composition::CallStructureDispatch, TaintPolicyCompileError>
+    {
+        #[cfg(test)]
+        if let Some(input) = self.test_call_inputs.get(call) {
+            input.consults.set(input.consults.get() + 1);
+            let handle = self.procedure(&call.0, request)?;
+            let site = handle
+                .resolve_durable_call(call)
+                .map_err(TaintPolicyCompileError::CandidateLocatorRefusal)?
+                .ok_or_else(|| {
+                    TaintPolicyCompileError::SemanticUnavailable(
+                        "test call is not in its selected procedure".into(),
+                    )
+                })?;
+            return Ok(brokk_bifrost_flow_lib::composition::CallStructureDispatch {
+                handle: site,
+                answer: input.answer.clone(),
+            });
+        }
+        CallStructureProvider::dispatch(&self.discovery, call, request)
+    }
+
+    /// Decide one reached call against the same raw answer and selected models
+    /// that will be used to construct its ordinary dispatch.
+    fn exact_call_eligible(
+        &self,
+        raw: &brokk_bifrost_flow_lib::composition::CallStructureDispatch,
+        models: &CallModels,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<bool, TaintPolicyCompileError> {
+        let handle = raw.handle.procedure();
+        let row = handle
+            .semantics()
+            .call_site(raw.handle.id())
+            .expect("selected call belongs to procedure");
+        if brokk_bifrost_analysis::analyzer::semantic::closed_call_transfer(
+            handle.semantics().certified_call(row.id),
+            brokk_bifrost_analysis::analyzer::semantic::CallContinuationKind::Normal,
+        )
+        .is_none()
+            || self
+                .inputs
+                .store_calls
+                .contains(&(handle.exact_identity(), row.id))
+            || self
+                .external_models
+                .iter()
+                .any(|model| model.call.exact_key() == (handle.exact_identity(), row.id))
+        {
+            return Ok(false);
+        }
+        let (proof, refusal) = request.judged_with_refusal(|request| {
+            brokk_bifrost_analysis::analyzer::semantic::icfg::undischarged_call_evaluation_gaps(
+                self.workspace,
+                handle,
+                row,
+                request,
+            )
+        });
+        let gaps = proof
+            .value
+            .map_err(TaintPolicyCompileError::semantic_provider)?;
+        if request.cancellation.is_cancelled() {
+            self.discovery.require_outcome(
+                &SemanticOutcome::<()>::Cancelled {
+                    partial: None,
+                    work: Default::default(),
+                },
+                "closed-call caller evaluation",
+            )?;
+        }
+        if let Some(refusal) = refusal {
+            self.discovery.require_outcome(
+                &SemanticOutcome::<()>::ExceededBudget {
+                    partial: None,
+                    exceeded: refusal.exceeded,
+                    work: Default::default(),
+                },
+                "closed-call caller evaluation",
+            )?;
+        }
+        if request.stop_observed() || !gaps.is_empty() {
+            return Ok(false);
+        }
+        self.discovery
+            .require_outcome(&raw.answer, "closed-call model selection")?;
+        if brokk_bifrost_analysis::analyzer::semantic::icfg::closed_call_outcome(&raw.answer)
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let conversion = brokk_bifrost_flow_lib::composition::LocalTransferDiscovery::call_conversion_may_run_user_code(
+            &self.discovery, &raw.handle, &raw.answer, request,
+        )?;
+        self.discovery
+            .require_outcome(&conversion, "closed-call conversion")?;
+        let admissible = raw.answer.available_value().is_some_and(|answer| {
+            brokk_bifrost_flow_lib::value_flow::closed_call_arms_admissible(
+                row, handle.semantics().certified_call(row.id),
+                !answer.candidates().is_empty(), answer.coverage(), answer.boundaries().iter(),
+                |boundary| closed_call_summary_eligible(models.summaries.as_ref(), &boundary.kind),
+            ) && !answer.boundaries().iter().any(|boundary| {
+                models.summary_for_boundary(&boundary.kind).is_some_and(|(summary, _)|
+                    !brokk_bifrost_flow_lib::semantic_summary::closed_call_may_replace_summary_flows(summary))
+            })
+        });
+        Ok(admissible
+            && !conversion.available_value().copied().unwrap_or(true)
+            && models.curated.is_none())
+    }
+
     /// Actual matches consulted only through endpoints, not preliminary inventory.
     /// Borrow the retained input owners; do not query or allocate another ledger.
     pub(crate) fn for_each_frontier_gap(&self, mut visit: impl FnMut(&FrontierGap)) {
+        let conditional = self.inputs.conditional_selector_gaps.borrow();
+        for gap in conditional.iter() {
+            visit(gap);
+        }
         let matches = self.inputs.consulted_matches.borrow();
         for entry in matches.values() {
             for gap in &entry.value().gaps {
@@ -1235,6 +2570,58 @@ impl PolicyCompositionProvider<'_> {
 
 #[cfg(test)]
 impl PolicyCompositionProvider<'_> {
+    pub(crate) fn local_witness_materializations_for_test(&self) -> usize {
+        self.test_local_witness_materializations.get()
+    }
+
+    pub(crate) fn refuse_head_receipts_for_test(&self) {
+        self.test_refuse_head_receipts.set(true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_refuse_head_receipts(&self, refuse: bool) {
+        self.test_refuse_head_receipts.set(refuse);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_closed_decision_live_receipts_for_test(&self) -> Option<usize> {
+        self.test_first_closed_decision_live_receipts.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_closed_decision_exact_for_test(&self) -> Option<bool> {
+        self.test_first_closed_decision_exact.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refused_receipt_counts_for_test(&self) -> (usize, usize) {
+        (
+            self.test_refused_receipt_creations.get(),
+            self.test_refused_receipt_consults.get(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_head_receipt_for_test(
+        &self,
+        receipt: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+    ) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        let selection = self
+            .inputs
+            .head_witness_selections
+            .pin_receipt(receipt.index()?)?;
+        Some(Box::new(selection))
+    }
+
+    pub(crate) fn local_witness_outcome_for_test(
+        &self,
+        handle: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticInputStatus, TaintPolicyCompileError> {
+        let snapshot = self.local_witness_snapshot(handle, request)?;
+        Ok(SemanticInputStatus::from_outcome(&snapshot.outcome))
+    }
+
     pub(crate) fn clear_sweeps_for_test(&self) {
         self.inputs.sweeps.borrow_mut().clear();
     }
@@ -1253,6 +2640,16 @@ impl PolicyCompositionProvider<'_> {
                     .expect("selected fixture partial flows");
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_content_partial_flows_for_test(&self) {
+        let entries = self.inputs.partial_flows_memo.borrow();
+        assert!(!entries.is_empty(), "the fixture must retain partial flows");
+        assert!(
+            entries.values().all(|entry| !entry.execution_dependent()),
+            "partial-flow fills must be content-only"
+        );
     }
 
     pub(crate) fn assert_partial_receipts_for_test(
@@ -1275,6 +2672,7 @@ impl PolicyCompositionProvider<'_> {
                 .value()
                 .durable_key();
             self.inputs.partial_flows.borrow_mut().remove(&key);
+            self.inputs.partial_flows_memo.borrow_mut().remove(&key);
             let (fill, reads) = capture_query_reads(self.workspace.analyzer(), || {
                 self.partial_flows(&procedure, request).unwrap()
             });
@@ -1298,6 +2696,68 @@ impl PolicyCompositionProvider<'_> {
         signature
     }
 
+    #[cfg(test)]
+    pub(crate) fn assert_retained_partial_receipts_for_test(
+        &self,
+        request: &mut SemanticRequest<'_>,
+    ) -> Vec<(bool, ProcedurePartialFlows)> {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
+        let mut keys: Vec<_> = self.inputs.partial_flows.borrow().keys().copied().collect();
+        keys.sort_unstable();
+        assert!(!keys.is_empty(), "composition must read a procedure");
+        let mut signature = Vec::new();
+        for key in keys {
+            let procedure = self
+                .inputs
+                .served
+                .borrow()
+                .values()
+                .find(|entry| entry.value().exact_identity() == key.0)
+                .expect("selected owner is served")
+                .value()
+                .durable_key();
+            self.inputs.partial_flows.borrow_mut().remove(&key);
+            self.inputs.partial_flows_memo.borrow_mut().remove(&key);
+            let builds = self
+                .test_partial_builds
+                .borrow()
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
+            let (first, reads) = capture_query_reads(self.workspace.analyzer(), || {
+                self.partial_flows(&procedure, request).unwrap()
+            });
+            let (second, replay) = capture_query_reads(self.workspace.analyzer(), || {
+                self.partial_flows(&procedure, request).unwrap()
+            });
+            assert_eq!(
+                self.test_partial_builds
+                    .borrow()
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(0)
+                    - builds,
+                1,
+                "the unit reuses its execution-dependent fill"
+            );
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "the unit retains the refused fill"
+            );
+            assert!(reads.execution_dependences() > 0 && replay.execution_dependences() > 0);
+            assert_eq!(
+                reads.digest(),
+                replay.digest(),
+                "the hit must replay the named reads"
+            );
+            signature.push((
+                self.served_procedure(&procedure).is_candidate_alternate(),
+                (*second).clone(),
+            ));
+        }
+        signature
+    }
+
     /// Plant a frontier match in the run memo, built by a capture that did or
     /// did not depend on its execution.
     pub(crate) fn plant_match_for_test(
@@ -1311,7 +2771,9 @@ impl PolicyCompositionProvider<'_> {
         let capability = memo_attribution(self.workspace.analyzer());
         let entry = ReplayingMemoEntry::capture(&capability, || {
             if execution_dependent {
-                self.workspace.analyzer().mark_execution_dependent();
+                brokk_bifrost_analysis::analyzer::i_analyzer::join_execution_dependence(
+                    self.workspace.analyzer(),
+                );
             }
             Arc::new(FrontierMatch {
                 by_procedure: HashMap::new(),
@@ -1400,6 +2862,7 @@ pub(crate) struct MemoizedDispatch {
     pub(crate) dispatch: Dispatch,
     pub(crate) model: Option<CallModel>,
     pub(crate) record: (RecordedDispatch, Box<[DispatchBoundary]>),
+    exact_eligible: bool,
 }
 
 /// A frontier source's selected site: the policy, the source endpoint, the
@@ -1531,13 +2994,13 @@ impl RecordedDispatch {
     fn retained_heap(&self, heap: &mut RetainedHeap) {
         heap.vec(&self.coverage.entered);
         heap.vec(&self.coverage.bindings);
-        if let brokk_bifrost_flow::value_flow::DispatchStatus::ProviderError { detail } =
+        if let brokk_bifrost_flow_lib::value_flow::DispatchStatus::ProviderError { detail } =
             &self.coverage.dispatch
         {
             retained_string(detail, heap);
         }
         for binding in &self.coverage.bindings {
-            if let brokk_bifrost_flow::value_flow::BindingCoverage::ProviderError { detail } =
+            if let brokk_bifrost_flow_lib::value_flow::BindingCoverage::ProviderError { detail } =
                 binding
             {
                 retained_string(detail, heap);
@@ -1574,185 +3037,460 @@ impl FrontierMatch {
 }
 
 impl<'a> PolicyCompositionProvider<'a> {
+    pub(crate) fn policy_id(&self) -> &PolicyId {
+        &self.policy
+    }
+
     pub(crate) fn conditional_declines(&self) -> Vec<SanitizerDecline> {
         self.inputs.conditional_declines.borrow().clone()
     }
 
-    fn conditional_partitions(
+    pub(crate) fn for_each_conditional_operational_stop(
+        &self,
+        mut f: impl FnMut(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause),
+    ) {
+        for cause in self.inputs.conditional_operational_stops.borrow().iter() {
+            f(*cause);
+        }
+    }
+
+    fn merge_conditional_declines(&self, declines: &[SanitizerDecline]) {
+        if declines.is_empty() {
+            return;
+        }
+        let mut target = self.inputs.conditional_declines.borrow_mut();
+        for decline in declines {
+            if !target.contains(decline) {
+                target.push(decline.clone());
+            }
+        }
+    }
+
+    fn record_conditional_gaps(&self, partitions: &ConditionalPartitions) {
+        let mut target = self.inputs.conditional_selector_gaps.borrow_mut();
+        for gap in &partitions.selector_gaps {
+            if !target.contains(gap) {
+                target.push(gap.clone());
+            }
+        }
+    }
+
+    fn record_conditional_operational_stops(&self, partitions: &ConditionalPartitions) {
+        use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+        use brokk_bifrost_flow_lib::taint::compose::{IncompleteCause, OperationalCause};
+        if !partitions.has_operational_stop() {
+            return;
+        }
+        let mut stops = self.inputs.conditional_operational_stops.borrow_mut();
+        for (_, reason) in &partitions.sanitizer_operational_stops {
+            if let Some(cause) = reason.execution_cause() {
+                stops.insert(cause);
+            }
+        }
+        for &cause in &partitions.procedure_operational_causes {
+            stops.insert(cause);
+        }
+        for decline in &partitions.guard_declines {
+            if let Some(cause) = decline.reason.execution_cause() {
+                stops.insert(cause);
+            }
+        }
+        if let Some((_, IncompleteCause::Operational(op))) = partitions.snapshot_incomplete {
+            let cause = match op {
+                OperationalCause::Cancelled => DerivationExecutionCause::Cancelled,
+                OperationalCause::Budget(_) => DerivationExecutionCause::Budget,
+                OperationalCause::Provider => DerivationExecutionCause::Provider,
+            };
+            stops.insert(cause);
+        }
+    }
+
+    fn acquire_partition_snapshot(
         &self,
         handle: &ProcedureHandle,
+        kind: PartitionSnapshotKind,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::semantic::SemanticOutcome<
+            brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot,
+        >,
+        TaintPolicyCompileError,
+    > {
+        match kind {
+            PartitionSnapshotKind::WorkspaceProcedureSnapshot => {
+                self.discovery
+                    .procedure_snapshot(handle, &OracleCallContext::empty(), request)
+            }
+            PartitionSnapshotKind::FileLocalRelations => {
+                file_local_procedure_relations(handle, &OracleCallContext::empty(), request)
+                    .map_err(TaintPolicyCompileError::semantic_provider)
+            }
+        }
+    }
+
+    fn build_conditional_partitions(
+        &self,
+        handle: &ProcedureHandle,
+        kind: PartitionSnapshotKind,
+        has_values_gap: bool,
+        provided_snapshot: Option<
+            &brokk_bifrost_analysis::analyzer::semantic::SemanticOutcome<
+                brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot,
+            >,
+        >,
+        request: &mut SemanticRequest<'_>,
+        staged_stopped: &Cell<bool>,
     ) -> Result<ConditionalPartitions, TaintPolicyCompileError> {
+        self.served_procedure(&handle.durable_key());
+        if !self.binder.borrow().has_conditional_sanitizers()
+            && !self.binder.borrow().has_guard_barriers()
+        {
+            return Ok(ConditionalPartitions::default());
+        }
+        let observations = self
+            .plan
+            .value_flow()
+            .sinks()
+            .filter(|(_, sink)| sink.point().procedure().durable_key() == handle.durable_key())
+            .map(|(_, sink)| sink.point().id())
+            .collect::<Vec<_>>();
+        let mut discharged_gaps = HashSet::new();
+        let mut snapshot_incomplete = None;
+        if has_values_gap {
+            let owned_outcome;
+            let outcome = if let Some(provided) = provided_snapshot {
+                provided
+            } else {
+                let mut snapshot_request =
+                    request.staged_with_execution_budget(&self.execution_budget);
+                owned_outcome =
+                    self.acquire_partition_snapshot(handle, kind, &mut snapshot_request)?;
+                if snapshot_request.stop_observed() {
+                    staged_stopped.set(true);
+                }
+                &owned_outcome
+            };
+            let status = SemanticInputStatus::from_outcome(outcome);
+            let admitted =
+                crate::taint_policy::guard_barriers::admit_complete_snapshot_value_gap_discharges(
+                    handle,
+                    outcome.available_value(),
+                    status,
+                );
+            discharged_gaps = admitted.discharged;
+            if let Some(cause) = brokk_bifrost_flow_lib::composition::snapshot_incomplete_cause(
+                handle,
+                status,
+                outcome.available_value(),
+            ) {
+                snapshot_incomplete = Some((status, cause));
+            }
+        }
+        let mut discharged_value_gaps = discharged_gaps.iter().copied().collect::<Vec<_>>();
+        discharged_value_gaps.sort();
+        let (selected, procedure_operational_causes, selector_gaps, refusals) = self
+            .binder
+            .borrow_mut()
+            .conditional_in_with_observations(handle, &observations, &discharged_gaps)?;
+        let mut selector_gaps: Vec<FrontierGap> = selector_gaps
+            .into_iter()
+            .map(FrontierGap::from_selector)
+            .collect();
+        selector_gaps.extend(
+            refusals
+                .iter()
+                .filter(|refusal| {
+                    refusal.impact
+                        == brokk_bifrost_policy_api::PolicyDiagnosticImpact::RunIncomplete
+                })
+                .map(|refusal| {
+                    FrontierGap::from_refusal(
+                        refusal,
+                        crate::selector_compiler::TaintSelectorEffect::FlowRemoving,
+                    )
+                }),
+        );
+        let sanitizer_operational_stops = selected
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .operational_stop
+                    .filter(|reason| reason.execution_cause().is_some())
+                    .map(|reason| (entry.id.clone(), reason))
+            })
+            .collect::<Vec<_>>();
+        let policy_guards =
+            self.binder
+                .borrow_mut()
+                .guards_in(handle, &observations, &discharged_gaps)?;
+        for decline in &policy_guards.declines {
+            let Some(incompleteness) =
+                crate::taint_policy::guard_barriers::selector_incompleteness(decline.reason)
+            else {
+                continue;
+            };
+            selector_gaps.push(FrontierGap {
+                effect: crate::selector_compiler::TaintSelectorEffect::FlowRemoving,
+                message: format!("guard `{}` is undecided: {:?}", decline.id, decline.reason),
+                incompleteness: vec![incompleteness],
+                codes: Vec::new(),
+                truncated: false,
+                refusal_cause: None,
+                refusal: None,
+                selector_causes: Vec::new(),
+            });
+        }
+        if request
+            .staged_with_execution_budget(&self.execution_budget)
+            .stop_observed()
+        {
+            staged_stopped.set(true);
+        }
+        let universe = self.plan.universe();
+        let guards = selected
+            .iter()
+            .map(|entry| entry.guard.clone())
+            .collect::<Vec<_>>();
+        let derived = conditional_guard_edge_kills(handle, &guards);
+        let mut by_sanitizer = vec![Vec::new(); selected.len()];
+        let mut declines = Vec::new();
+        for decline in derived.declines {
+            let kind = if matches!(
+                selected[decline.sanitizer].admission,
+                ConditionalAdmission::ProvenFalse(_)
+            ) {
+                brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::ProvenFalse
+            } else {
+                brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::Unproven
+            };
+            declines.push(SanitizerDecline {
+                crossing: crate::taint_policy::SanitizerDeclineCrossing::Point,
+                policy_id: Some(self.policy.clone()),
+                removes: selected[decline.sanitizer].removes.to_vec(),
+                sanitizer: selected[decline.sanitizer].id.clone(),
+                point: handle
+                    .point_handle(decline.point)
+                    .expect("validated guard point"),
+                target: None,
+                reason: decline.reason.into(),
+                kind,
+            });
+        }
+        for kill in derived.kills {
+            if let ConditionalAdmission::ProvenFalse(reason)
+            | ConditionalAdmission::Unproven(reason) = &selected[kill.sanitizer].admission
+            {
+                let kind = match selected[kill.sanitizer].admission { ConditionalAdmission::ProvenFalse(_) => brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::ProvenFalse, _ => brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::Unproven };
+                declines.push(SanitizerDecline {
+                    crossing: crate::taint_policy::SanitizerDeclineCrossing::Point,
+                    policy_id: Some(self.policy.clone()),
+                    removes: selected[kill.sanitizer].removes.to_vec(),
+                    sanitizer: selected[kill.sanitizer].id.clone(),
+                    point: handle
+                        .point_handle(kill.kill.point)
+                        .expect("validated guard point"),
+                    target: Some(kill.kill.target_point),
+                    reason: reason.clone(),
+                    kind,
+                });
+            } else {
+                by_sanitizer[kill.sanitizer].push(kill.kill);
+            }
+        }
+        for decline in &policy_guards.declines {
+            declines.push(crate::taint_policy::guard_barriers::taint_guard_decline(
+                decline,
+                Some(self.policy.clone()),
+                self.binder.borrow().guard_decline_labels(&decline.id),
+            ));
+        }
+        let mut removes = selected
+            .iter()
+            .map(|entry| {
+                entry
+                    .removes
+                    .iter()
+                    .map(|label| label.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        for guard in &policy_guards.bindings {
+            removes.push(
+                guard
+                    .removes
+                    .taint_labels()
+                    .iter()
+                    .map(|label| label.to_string())
+                    .collect(),
+            );
+            by_sanitizer.push(vec![guard.binding.kill.clone()]);
+        }
+        if by_sanitizer.iter().all(Vec::is_empty) {
+            return Ok(ConditionalPartitions {
+                guard_declines: policy_guards.declines,
+                declines,
+                sanitizer_operational_stops,
+                procedure_operational_causes,
+                selector_gaps,
+                snapshot_incomplete,
+                discharged_value_gaps: discharged_value_gaps.into_boxed_slice(),
+                ..ConditionalPartitions::default()
+            });
+        }
+        let mut classes_by_kills: HashMap<
+            Vec<usize>,
+            Vec<&brokk_bifrost_flow_lib::taint::SourceClassId>,
+        > = HashMap::new();
+        for class in universe.classes() {
+            let kills = removes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, removes)| {
+                    (!by_sanitizer[index].is_empty()
+                        && removes.iter().any(|label| label == class.as_str()))
+                    .then_some(index)
+                })
+                .collect::<Vec<_>>();
+            classes_by_kills.entry(kills).or_default().push(class);
+        }
+        let all = universe
+            .class_set(universe.classes().iter())
+            .expect("the universe contains its own classes");
+        let baseline = classes_by_kills.remove(&Vec::new()).map(|classes| {
+            let keep = universe
+                .class_set(classes)
+                .expect("the universe contains its own classes");
+            TaintEdgeFunction::kill(&all.subtract(&keep))
+        });
+        let mut groups = classes_by_kills
+            .into_iter()
+            .map(|(indexes, classes)| {
+                let keep = universe
+                    .class_set(classes)
+                    .expect("the universe contains its own classes");
+                let function = TaintEdgeFunction::kill(&all.subtract(&keep));
+                let kills = indexes
+                    .into_iter()
+                    .flat_map(|index| by_sanitizer[index].clone())
+                    .collect();
+                (function, kills)
+            })
+            .collect::<Vec<_>>();
+        groups.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(ConditionalPartitions {
+            baseline,
+            groups,
+            guard_declines: policy_guards.declines,
+            declines,
+            sanitizer_operational_stops,
+            procedure_operational_causes,
+            selector_gaps,
+            snapshot_incomplete,
+            discharged_value_gaps: discharged_value_gaps.into_boxed_slice(),
+        })
+    }
+
+    /// Build or read memoized conditional partitions for `(handle, digest, mode, kind)`.
+    ///
+    /// When `provided_snapshot` is `Some`, it MUST be the exact snapshot acquired
+    /// under `kind` so guard `Values`-gap discharges and downstream flow
+    /// projection always share one snapshot outcome (#12805). Before reusing any
+    /// cached entry on a procedure with `Values` gaps, revalidate that
+    /// `provided_snapshot` is neither operationally stopped/truncated nor
+    /// certifying a different `Values`-gap discharge set; otherwise bypass the
+    /// memo so a partial snapshot never inherits kills certified only by an
+    /// earlier snapshot.
+    fn conditional_partitions_with_snapshot(
+        &self,
+        handle: &ProcedureHandle,
+        digest: Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest>,
+        kind: PartitionSnapshotKind,
+        provided_snapshot: Option<
+            &brokk_bifrost_analysis::analyzer::semantic::SemanticOutcome<
+                brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot,
+            >,
+        >,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<ConditionalPartitions, TaintPolicyCompileError> {
+        let mode = self.plan.value_flow().guard_projection_mode();
+        let partition_key = (handle.exact_identity(), digest, mode, kind);
+        let has_values_gap = handle
+            .semantics()
+            .logical_gaps()
+            .any(|gap| gap.base.capability == SemanticCapability::Values);
+        if has_values_gap && let Some(provided) = provided_snapshot {
+            let bypass_memo = {
+                let status = SemanticInputStatus::from_outcome(provided);
+                let provided_operational = matches!(
+                    brokk_bifrost_flow_lib::composition::snapshot_incomplete_cause(
+                        handle,
+                        status,
+                        provided.available_value(),
+                    ),
+                    Some(brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Operational(_))
+                );
+                provided_operational
+                    || self
+                        .inputs
+                        .conditional_partitions
+                        .borrow()
+                        .get(&partition_key)
+                        .is_some_and(|entry| {
+                            !cached_partitions_valid_for_provided_snapshot(
+                                entry.value(),
+                                handle,
+                                provided,
+                            )
+                        })
+            };
+            if bypass_memo {
+                let staged_stopped = Cell::new(false);
+                let fresh = self.build_conditional_partitions(
+                    handle,
+                    kind,
+                    has_values_gap,
+                    Some(provided),
+                    request,
+                    &staged_stopped,
+                )?;
+                self.merge_conditional_declines(&fresh.declines);
+                self.record_conditional_gaps(&fresh);
+                self.record_conditional_operational_stops(&fresh);
+                return Ok(fresh);
+            }
+        }
         let hits = Cell::new(0);
-        let cached = read_shared(
+        let staged_stopped = Cell::new(false);
+        let request = RefCell::new(request);
+        let cached = read_shared_entry(
             self.workspace.analyzer(),
+            "conditional_partitions",
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+            #[cfg(any(test, feature = "test-support"))]
+            self.inputs.scope_owner.0,
+            #[cfg(any(test, feature = "test-support"))]
+            self.scope_reader,
             &self.inputs.conditional_partitions,
             &hits,
-            (
-                handle.exact_identity(),
-                self.plan.value_flow().guard_projection_mode(),
-            ),
+            partition_key,
             |f| f(self.binder.borrow_mut().semantic_budget()),
             || {
-                self.served_procedure(&handle.durable_key());
-                if !self.binder.borrow().has_conditional_sanitizers()
-                    && !self.binder.borrow().has_guard_barriers()
-                {
-                    return Ok(ConditionalPartitions::default());
-                }
-                let selected = self.binder.borrow_mut().conditional_in(handle)?;
-                let observations = self
-                    .plan
-                    .value_flow()
-                    .sinks()
-                    .filter(|(_, sink)| {
-                        sink.point().procedure().durable_key() == handle.durable_key()
-                    })
-                    .map(|(_, sink)| sink.point().id())
-                    .collect::<Vec<_>>();
-                let policy_guards = self.binder.borrow_mut().guards_in(handle, &observations)?;
-                let universe = self.plan.universe();
-                let guards = selected
-                    .iter()
-                    .map(|entry| entry.guard.clone())
-                    .collect::<Vec<_>>();
-                let derived = conditional_guard_edge_kills(handle, &guards);
-                let mut by_sanitizer = vec![Vec::new(); selected.len()];
-                for decline in derived.declines {
-                    self.inputs
-                        .conditional_declines
-                        .borrow_mut()
-                        .push(SanitizerDecline {
-                            sanitizer: selected[decline.sanitizer].id.clone(),
-                            point: handle
-                                .point_handle(decline.point)
-                                .expect("validated guard point"),
-                            target: None,
-                            reason: decline.reason.into(),
-                        });
-                }
-                for kill in derived.kills {
-                    if let Err(reason) = &selected[kill.sanitizer].admission {
-                        self.inputs
-                            .conditional_declines
-                            .borrow_mut()
-                            .push(SanitizerDecline {
-                                sanitizer: selected[kill.sanitizer].id.clone(),
-                                point: handle
-                                    .point_handle(kill.kill.point)
-                                    .expect("validated guard point"),
-                                target: Some(kill.kill.target_point),
-                                reason: reason.clone(),
-                            });
-                    } else {
-                        by_sanitizer[kill.sanitizer].push(kill.kill);
-                    }
-                }
-                for decline in &policy_guards.declines {
-                    let point = decline
-                        .guard
-                        .and_then(|id| {
-                            handle
-                                .semantics()
-                                .guard_facts()
-                                .iter()
-                                .find(|guard| guard.id == id)
-                                .map(|guard| guard.point)
-                        })
-                        .and_then(|point| handle.point_handle(point))
-                        .unwrap_or_else(|| {
-                            handle
-                                .point_handle(handle.semantics().entry_point())
-                                .expect("entry point")
-                        });
-                    self.inputs
-                        .conditional_declines
-                        .borrow_mut()
-                        .push(SanitizerDecline {
-                            sanitizer: decline.id.clone(),
-                            point,
-                            target: None,
-                            reason: format!(
-                                "guard `{}` is undecided: {:?}",
-                                decline.id, decline.reason
-                            ),
-                        });
-                }
-                let mut removes = selected
-                    .iter()
-                    .map(|entry| {
-                        entry
-                            .removes
-                            .iter()
-                            .map(|label| label.as_str().to_owned())
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                for guard in &policy_guards.bindings {
-                    removes.push(
-                        guard
-                            .removes
-                            .taint_labels()
-                            .iter()
-                            .map(|label| label.to_string())
-                            .collect(),
-                    );
-                    by_sanitizer.push(vec![guard.binding.kill.clone()]);
-                }
-                if by_sanitizer.iter().all(Vec::is_empty) {
-                    return Ok(ConditionalPartitions {
-                        guard_declines: policy_guards.declines,
-                        ..ConditionalPartitions::default()
-                    });
-                }
-                let mut classes_by_kills: HashMap<
-                    Vec<usize>,
-                    Vec<&brokk_bifrost_flow::taint::SourceClassId>,
-                > = HashMap::new();
-                for class in universe.classes() {
-                    let kills = removes
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, removes)| {
-                            (!by_sanitizer[index].is_empty()
-                                && removes.iter().any(|label| label == class.as_str()))
-                            .then_some(index)
-                        })
-                        .collect::<Vec<_>>();
-                    classes_by_kills.entry(kills).or_default().push(class);
-                }
-                let all = universe
-                    .class_set(universe.classes().iter())
-                    .expect("the universe contains its own classes");
-                let baseline = classes_by_kills.remove(&Vec::new()).map(|classes| {
-                    let keep = universe
-                        .class_set(classes)
-                        .expect("the universe contains its own classes");
-                    TaintEdgeFunction::kill(&all.subtract(&keep))
-                });
-                let mut groups = classes_by_kills
-                    .into_iter()
-                    .map(|(indexes, classes)| {
-                        let keep = universe
-                            .class_set(classes)
-                            .expect("the universe contains its own classes");
-                        let function = TaintEdgeFunction::kill(&all.subtract(&keep));
-                        let kills = indexes
-                            .into_iter()
-                            .flat_map(|index| by_sanitizer[index].clone())
-                            .collect();
-                        (function, kills)
-                    })
-                    .collect::<Vec<_>>();
-                groups.sort_by(|left, right| left.0.cmp(&right.0));
-                let partitions = ConditionalPartitions {
-                    baseline,
-                    groups,
-                    guard_declines: policy_guards.declines,
-                };
-                Ok(partitions)
+                self.build_conditional_partitions(
+                    handle,
+                    kind,
+                    has_values_gap,
+                    provided_snapshot,
+                    *request.borrow_mut(),
+                    &staged_stopped,
+                )
             },
-            |_| true,
+            |entry| !staged_stopped.get() && !entry.value().has_operational_stop(),
         )?;
+        // Merge declines in deterministic deduplicated order and record any
+        // provider-level operational stops on EVERY return (hits and misses).
+        self.merge_conditional_declines(&cached.declines);
+        self.record_conditional_gaps(&cached);
+        self.record_conditional_operational_stops(&cached);
         Ok(cached.clone())
     }
     #[allow(clippy::too_many_arguments)]
@@ -1766,19 +3504,62 @@ impl<'a> PolicyCompositionProvider<'a> {
         binder: FrontierEndpointBinder<'a>,
         memo: &'a CompositionMemo,
     ) -> Self {
+        {
+            let mut region = memo.procedure_relations.borrow_mut();
+            match &mut *region {
+                Some(region) => region.begin_unit(workspace),
+                None => *region = Some(crate::taint_policy::RunProcedureMemo::new(workspace)),
+            }
+        }
+        let inputs = ProviderInputBacking {
+            barriers: binder.barriers(),
+            endpoint_projections_enabled: binder.has_projected_summary_endpoints()
+                || binder.has_projected_return_sources(),
+            ..ProviderInputBacking::default()
+        };
         Self {
-            inputs: ProviderInputBacking {
-                barriers: binder.barriers(),
-                endpoint_projections_enabled: binder.has_projected_summary_endpoints()
-                    || binder.has_projected_return_sources(),
-                ..ProviderInputBacking::default()
+            #[cfg(any(test, feature = "test-support"))]
+            scope_reader: ScopeReader {
+                unit: inputs.scope_owner.0,
+                run: memo.scope_owner.0,
             },
+            file_local_witnesses: std::cell::OnceCell::new(),
+            #[cfg(test)]
+            test_local_witness_materializations: Cell::new(0),
+            #[cfg(test)]
+            test_partial_builds: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            test_dispatch_builds: Cell::new(0),
+            #[cfg(test)]
+            test_dispatch_budget_stop: Cell::new(false),
+            #[cfg(test)]
+            test_refuse_head_receipts: Cell::new(false),
+            #[cfg(test)]
+            test_first_closed_decision_live_receipts: Cell::new(None),
+            #[cfg(test)]
+            test_first_closed_decision_exact: Cell::new(None),
+            #[cfg(test)]
+            test_refused_receipt_creations: Cell::new(0),
+            #[cfg(test)]
+            test_refused_receipt_consults: Cell::new(0),
+            #[cfg(test)]
+            test_call_inputs: HashMap::new(),
+            #[cfg(test)]
+            test_force_ordinary: false,
+            #[cfg(test)]
+            test_legacy_empty_inventory: false,
+            #[cfg(test)]
+            test_location_source: None,
+            pending_call_models: RefCell::new(None),
+            inputs,
             workspace,
             discovery: PolicyDiscoveryProvider::with_dispatch_pool(
                 workspace,
                 execution_budget.clone(),
                 cache,
-            ),
+            )
+            .with_run_memo(memo)
+            .with_run_scratch(Arc::clone(binder.frontier_memory_budget())),
             execution_budget: execution_budget.clone(),
             plan,
             external_models,
@@ -1793,7 +3574,6 @@ impl<'a> PolicyCompositionProvider<'a> {
             barrier_chop: RefCell::new(HashSet::new()),
             lenient_chop: RefCell::new(HashSet::new()),
             strict_witnesses: RefCell::new(HashSet::new()),
-            stored_reads: Cell::new(0),
             computed: Cell::new(0),
             baseline_reads_cost: ProjectionCounter::default(),
             interior_cost: ProjectionCounter::default(),
@@ -1808,9 +3588,134 @@ impl<'a> PolicyCompositionProvider<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_call_inputs(
+        mut self,
+        call: DurableCallSiteKey,
+        answer: SemanticOutcome<DispatchResult>,
+        summaries: ExternalSemanticSummarySet,
+    ) -> Self {
+        assert!(
+            self.test_call_inputs
+                .insert(
+                    call,
+                    TestCallInputs {
+                        answer,
+                        summaries: Some(summaries),
+                        possible_storage_output: true,
+                        consults: Cell::new(0),
+                    }
+                )
+                .is_none(),
+            "one controlled answer per occurrence"
+        );
+        self
+    }
+
+    /// Supply only a raw resolver answer: real model selection remains active.
+    #[cfg(test)]
+    pub(crate) fn with_test_call_answer(
+        mut self,
+        call: DurableCallSiteKey,
+        answer: SemanticOutcome<DispatchResult>,
+    ) -> Self {
+        assert!(
+            self.test_call_inputs
+                .insert(
+                    call,
+                    TestCallInputs {
+                        answer,
+                        summaries: None,
+                        possible_storage_output: false,
+                        consults: Cell::new(0),
+                    }
+                )
+                .is_none(),
+            "one controlled answer per occurrence"
+        );
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_force_ordinary(mut self) -> Self {
+        self.test_force_ordinary = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_legacy_empty_inventory(mut self) -> Self {
+        self.test_legacy_empty_inventory = true;
+        self
+    }
+
+    #[cfg(test)]
+    fn test_ordinary_calls(
+        &self,
+        procedure: &DurableProcedureKey,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<HashSet<CallSiteId>, TaintPolicyCompileError> {
+        let handle = self.procedure(procedure, request)?;
+        Ok(handle
+            .semantics()
+            .certified_calls()
+            .iter()
+            .map(|row| row.call())
+            .collect())
+    }
+
+    /// Replace the receiver-bound source carrier only for a controlled test
+    /// of a native call site's independently established child location.
+    #[cfg(test)]
+    pub(crate) fn with_test_location_source(
+        mut self,
+        call: ExactCallSiteKey,
+        location: brokk_bifrost_analysis::analyzer::semantic::AbstractLocation,
+    ) -> Self {
+        self.test_location_source = Some((call, location));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_call_refusal(
+        self,
+        call: DurableCallSiteKey,
+        exceeded: brokk_bifrost_analysis::analyzer::semantic::SemanticBudgetExceeded,
+    ) -> Self {
+        self.with_test_call_answer(
+            call,
+            SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded,
+                work: Default::default(),
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_call_consults(&self) -> usize {
+        self.test_call_inputs
+            .values()
+            .map(|input| input.consults.get())
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_call_consults_for(&self, call: &DurableCallSiteKey) -> usize {
+        self.test_call_inputs
+            .get(call)
+            .map_or(0, |input| input.consults.get())
+    }
+
     /// Move the existing admitted query inputs after final source judgment and
     /// diagnostic reads. Ordinary composition simply drops this group with self.
     pub(crate) fn into_input_backing(self) -> ProviderInputBacking {
+        let backing = &self.inputs.head_witness_selections;
+        if let Some(mut registration) = backing.registration.borrow_mut().take()
+            && let Some(pin) = registration.pin()
+            && let Ok(captured) = pin.detach(&mut registration)
+        {
+            *backing.captured.borrow_mut() = Some(captured);
+        }
         self.inputs
     }
 
@@ -1846,7 +3751,7 @@ impl<'a> PolicyCompositionProvider<'a> {
                 .call_site(read.call.id())
                 .expect("a selected store read call is live");
             let output =
-                brokk_bifrost_flow::composition::result_port(row, read.call.id(), value.id())
+                brokk_bifrost_flow_lib::composition::result_port(row, read.call.id(), value.id())
                     .expect("a bound store read output is a call result");
             let key = (read.call.procedure().exact_identity(), output);
             self.inputs
@@ -1882,7 +3787,7 @@ impl<'a> PolicyCompositionProvider<'a> {
                             .locator()
                             .expect("a selected store read call has a locator")
                             .clone(),
-                        read_origin: brokk_bifrost_flow::taint::SourceEventKey::new(
+                        read_origin: brokk_bifrost_flow_lib::taint::SourceEventKey::new(
                             read.event.clone(),
                         ),
                         read_phase: read.phase,
@@ -1917,6 +3822,12 @@ impl<'a> PolicyCompositionProvider<'a> {
         let request = RefCell::new(request);
         let cached = read_shared(
             self.workspace.analyzer(),
+            "call_storage_indexes",
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+            #[cfg(any(test, feature = "test-support"))]
+            self.inputs.scope_owner.0,
+            #[cfg(any(test, feature = "test-support"))]
+            self.scope_reader,
             &self.inputs.call_storage_indexes,
             &hits,
             (
@@ -1989,6 +3900,12 @@ impl<'a> PolicyCompositionProvider<'a> {
         // match. Keep that actual owner when the read below succeeds; the
         // lookup still replays its build reads into this Output's capture.
         let key = (self.policy.clone(), artifact.clone(), selector);
+        #[cfg(any(test, feature = "test-support"))]
+        assert_scope_owner(
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+            self.memo.scope_owner.0,
+            self.scope_reader,
+        );
         let capability = memo_attribution(self.workspace.analyzer());
         // A widened selection is one workspace answer for every blob. Read it
         // outside the per-blob entry: each use replays the shared entry's reads
@@ -2009,7 +3926,18 @@ impl<'a> PolicyCompositionProvider<'a> {
                         self.build_frontier_match(artifact, selector, widened.as_ref())
                     })
                 },
-                |_| true,
+                |entry| {
+                    let retainable = entry.retainable_in(
+                        brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+                    );
+                    if !retainable {
+                        brokk_bifrost_core::profile_count!(
+                            "memo.not_retained.run.policy_matches",
+                            1
+                        );
+                    }
+                    retainable
+                },
                 || self.memo.hits.matches.set(self.memo.hits.matches.get() + 1),
             )?;
             execution_dependent = entry.execution_dependent();
@@ -2030,6 +3958,12 @@ impl<'a> PolicyCompositionProvider<'a> {
         selector: FrontierSelector,
         reason: crate::units::WidenReason,
     ) -> Result<Arc<WidenedRows>, TaintPolicyCompileError> {
+        #[cfg(any(test, feature = "test-support"))]
+        assert_scope_owner(
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+            self.memo.scope_owner.0,
+            self.scope_reader,
+        );
         let widened_key = (self.policy.clone(), selector);
         let capability = memo_attribution(self.workspace.analyzer());
         ReplayingMemo::new(())
@@ -2059,7 +3993,18 @@ impl<'a> PolicyCompositionProvider<'a> {
                             }))
                         })
                     },
-                    |_| true,
+                    |entry| {
+                        let retainable = entry.retainable_in(
+                            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+                        );
+                        if !retainable {
+                            brokk_bifrost_core::profile_count!(
+                                "memo.not_retained.run.policy_widened",
+                                1
+                            );
+                        }
+                        retainable
+                    },
                     || self.memo.hits.widened.set(self.memo.hits.widened.get() + 1),
                 )?;
                 Ok(Arc::clone(&entry.value))
@@ -2124,6 +4069,16 @@ impl<'a> PolicyCompositionProvider<'a> {
         merged_refusals(self.inputs.consulted_matches.borrow().values())
     }
 
+    /// Refusals from conditional sanitizers consulted by this search.
+    pub(crate) fn conditional_refusal_messages(&self) -> Vec<RefusalNotice> {
+        self.inputs
+            .conditional_selector_gaps
+            .borrow()
+            .iter()
+            .filter_map(|gap| gap.refusal.clone())
+            .collect()
+    }
+
     /// Observed source-selector evaluations, including those served by the run memo.
     pub(crate) fn source_gap_observations(&self) -> Vec<(usize, String, bool, Vec<String>)> {
         self.memo
@@ -2158,7 +4113,8 @@ impl<'a> PolicyCompositionProvider<'a> {
     /// The partial-flow answers so far: `(read from the store, computed at
     /// query time)`.
     pub(crate) fn partial_flow_counts(&self) -> (u64, u64) {
-        (self.stored_reads.get(), self.computed.get())
+        let (stored, computed) = self.discovery.selected_flow_origins.get();
+        (stored, computed + self.computed.get())
     }
 
     pub(crate) fn projection_counts(&self) -> ((u64, u64), (u64, u64), (u64, u64)) {
@@ -2180,6 +4136,21 @@ impl<'a> PolicyCompositionProvider<'a> {
     /// The calls this provider dispatched: every distinct call the search
     /// or the openness refinement asked about that the run memo did not
     /// already hold.
+    #[cfg(test)]
+    pub(crate) fn force_dispatch_budget_stop_for_test(&self) {
+        self.test_dispatch_budget_stop.set(true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_dispatches_for_test(&self) -> usize {
+        self.memo.dispatches.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_builds_for_test(&self) -> usize {
+        self.test_dispatch_builds.get()
+    }
+
     pub(crate) fn dispatches_made(&self) -> usize {
         self.dispatches_made.get()
     }
@@ -2220,6 +4191,7 @@ impl<'a> PolicyCompositionProvider<'a> {
                 .map(|recorded| (recorded.handle.durable_key(), recorded.coverage.clone()))
                 .collect(),
             boundaries: self.inputs.dispatch_boundaries.borrow().clone(),
+            stale_summary_calls: Arc::default(),
         }
     }
 
@@ -2254,7 +4226,49 @@ impl<'a> PolicyCompositionProvider<'a> {
                 )
             })
             .unwrap()
+            .handle
             .clone()
+    }
+
+    /// Inspect only the resident procedure requested by a placed observation.
+    pub(crate) fn sample_procedure<R>(
+        &self,
+        key: &DurableProcedureKey,
+        inspect: impl FnOnce(&ProcedureHandle) -> R,
+    ) -> Option<R> {
+        let served = self.inputs.served.borrow();
+        let handle = served.values().find(|entry| {
+            let selected = entry.value().durable_key();
+            selected.0 == key.0 && selected.1 == key.1
+        })?;
+        Some(inspect(handle.value()))
+    }
+
+    /// Inspect a dispatched call without copying the provider's resident maps.
+    pub(crate) fn sample_call<R>(
+        &self,
+        key: &DurableCallSiteKey,
+        inspect: impl FnOnce(&CallSiteHandle, &ProcedureHandle) -> R,
+    ) -> Option<R> {
+        self.sample_procedure(&key.0, |procedure| {
+            let dispatched = self.inputs.dispatched.borrow();
+            let entry = dispatched.get(&(procedure.exact_identity(), key.1))?;
+            Some(inspect(&entry.handle, procedure))
+        })
+        .flatten()
+    }
+
+    /// Check a held locator without reading or enumerating workspace files.
+    pub(crate) fn sample_locator_is_workspace(
+        &self,
+        locator: &brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
+    ) -> bool {
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            WorkspaceMountId, is_unmaterialized_external_artifact_locator,
+        };
+        locator.mount() == WorkspaceMountId::from_root(self.workspace.analyzer().project().root())
+            && !is_unmaterialized_external_artifact_locator(locator)
+            && !brokk_bifrost_core::analyzer::is_synthetic_locator_path(locator.path().as_path())
     }
 
     fn projection_identity(
@@ -2292,6 +4306,20 @@ impl<'a> PolicyCompositionProvider<'a> {
         key: &DurableProcedureKey,
         request: &mut SemanticRequest<'_>,
     ) -> Result<ProcedureHandle, TaintPolicyCompileError> {
+        Ok(self.procedure_entry(key, request)?.handle.clone())
+    }
+
+    fn procedure_entry(
+        &self,
+        key: &DurableProcedureKey,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<AdmittedReplayValue<ServedProcedure>, TaintPolicyCompileError> {
+        #[cfg(any(test, feature = "test-support"))]
+        assert_scope_owner(
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+            self.inputs.scope_owner.0,
+            self.scope_reader,
+        );
         let (selected, receipt) =
             brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture(
                 self.workspace.analyzer(),
@@ -2300,19 +4328,30 @@ impl<'a> PolicyCompositionProvider<'a> {
         let selected = selected?;
         let hits = Cell::new(0);
         let request = RefCell::new(request);
+        let selected_key = selected.exact_identity();
         let handle = read_shared(
             self.workspace.analyzer(),
-            &self.inputs.served,
+            "served_memo",
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+            #[cfg(any(test, feature = "test-support"))]
+            self.inputs.scope_owner.0,
+            #[cfg(any(test, feature = "test-support"))]
+            self.scope_reader,
+            &self.inputs.served_memo,
             &hits,
-            selected.exact_identity(),
+            selected_key,
             |f| f(request.borrow_mut().budget),
             || {
                 receipt.replay(self.workspace.analyzer());
-                Ok::<_, TaintPolicyCompileError>(selected)
+                Ok::<_, TaintPolicyCompileError>(ServedProcedure { handle: selected })
             },
             |_| true,
         )?;
-        Ok(handle.clone())
+        self.inputs
+            .served
+            .borrow_mut()
+            .insert(selected_key, Arc::clone(&handle.0));
+        Ok(handle)
     }
 }
 
@@ -2358,6 +4397,28 @@ impl ObservationFilter for ProcedureBarrierFilter<'_, '_> {
     }
 }
 
+struct FrontierBarrierFilter<'a, 'w> {
+    filter: ProcedureBarrierFilter<'a, 'w>,
+    enabled: bool,
+}
+
+impl ObservationFilter for FrontierBarrierFilter<'_, '_> {
+    type Error = TaintPolicyCompileError;
+    fn permits(
+        &mut self,
+        point: ProgramPointId,
+        phase: ObservationPhase,
+        endpoint: &ValueFlowEndpoint,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<bool, Self::Error> {
+        if self.enabled {
+            self.filter.permits(point, phase, endpoint, request)
+        } else {
+            Ok(true)
+        }
+    }
+}
+
 impl PolicyCompositionProvider<'_> {
     fn source_root_interiors(
         &self,
@@ -2365,6 +4426,7 @@ impl PolicyCompositionProvider<'_> {
         seeds: &[InteriorSeed],
         observations: &[InteriorObservation],
         witnesses: bool,
+        masks: CallProjectionMasks<'_>,
         request: &mut SemanticRequest<'_>,
     ) -> Result<Vec<InteriorFlows>, TaintPolicyCompileError> {
         let _timing = brokk_bifrost_analysis::profiling::scope("taint.compose.interior");
@@ -2379,15 +4441,18 @@ impl PolicyCompositionProvider<'_> {
         let Some(snapshot) = outcome.available_value() else {
             self.interior_cost.record(interior_cpu_start);
             return Ok(vec![
-                brokk_bifrost_flow::composition::unavailable_snapshot_interior(
+                brokk_bifrost_flow_lib::composition::unavailable_snapshot_interior(
                     handle,
                     SemanticInputStatus::from_outcome(&outcome),
                     "the procedure's value-flow snapshot is unavailable",
                 ),
             ]);
         };
-        let flows = brokk_bifrost_flow::composition::interior_source_root_products(
-            self,
+        let flows = brokk_bifrost_flow_lib::composition::interior_source_root_products(
+            &PolicyMaskedInterior {
+                provider: self,
+                masks,
+            },
             handle,
             snapshot,
             seeds,
@@ -2402,50 +4467,592 @@ impl PolicyCompositionProvider<'_> {
     }
 }
 
+enum SelectedFlowError {
+    Changed,
+    Provider(TaintPolicyCompileError),
+}
+
+impl From<TaintPolicyCompileError> for SelectedFlowError {
+    fn from(error: TaintPolicyCompileError) -> Self {
+        Self::Provider(error)
+    }
+}
+
+impl SelectedFlowError {
+    fn into_provider_error(self) -> TaintPolicyCompileError {
+        match self {
+            Self::Changed => TaintPolicyCompileError::SemanticUnavailable(
+                "the selected procedure changed while acquiring flow projections".into(),
+            ),
+            Self::Provider(error) => error,
+        }
+    }
+}
+
 impl PolicyCompositionProvider<'_> {
+    fn check_selected_flow_identity(
+        expected: Option<ExactProcedureIdentity>,
+        actual: ExactProcedureIdentity,
+    ) -> Result<(), SelectedFlowError> {
+        if expected.is_some_and(|expected| expected != actual) {
+            return Err(SelectedFlowError::Changed);
+        }
+        Ok(())
+    }
+
+    fn checked_projected_partial_flows(
+        &self,
+        procedure: &DurableProcedureKey,
+        expected: Option<ExactProcedureIdentity>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<ConditionalPartialFlows, SelectedFlowError> {
+        #[cfg(test)]
+        if self.test_force_ordinary {
+            let ordinary = self.test_ordinary_calls(procedure, request)?;
+            let products = self.projected_partial_flows_for_calls(
+                procedure,
+                CallProjectionMasks {
+                    ordinary: Some(&ordinary),
+                },
+                request,
+            )?;
+            if products.refused {
+                return Err(TaintPolicyCompileError::SemanticUnavailable(
+                    "test ordinary partitions refused".into(),
+                )
+                .into());
+            }
+            return Ok(products.partitions);
+        }
+        use brokk_bifrost_flow_lib::taint::compose::IncompleteCause;
+        let projection_key = self.payload_flow_key(procedure, request)?;
+        Self::check_selected_flow_identity(expected, projection_key.0)?;
+        let budget_receipt = |products: &ConditionalPartialFlows| {
+            products.iter().any(|(_, _, _, receipt)| {
+                self.inputs.head_receipt_failure(*receipt)
+                    == Some(brokk_bifrost_flow_lib::taint::compose::HeadReplayFailure::Budget)
+            })
+        };
+        let stale = self
+            .inputs
+            .conditional_partial
+            .borrow()
+            .get(&projection_key)
+            .is_some_and(|entry| budget_receipt(entry.value()));
+        if stale {
+            self.inputs
+                .conditional_partial
+                .borrow_mut()
+                .remove(&projection_key);
+        }
+        let hits = Cell::new(0);
+        let keep_projection = Cell::new(true);
+        let request = RefCell::new(request);
+        let cached = read_shared_entry(
+            self.workspace.analyzer(),
+            "conditional_partial",
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+            #[cfg(any(test, feature = "test-support"))]
+            self.inputs.scope_owner.0,
+            #[cfg(any(test, feature = "test-support"))]
+            self.scope_reader,
+            &self.inputs.conditional_partial,
+            &hits,
+            projection_key,
+            |f| f(request.borrow_mut().budget),
+            || {
+                let mut request_ref = request.borrow_mut();
+                let request = &mut **request_ref;
+                let (baseline, baseline_origin, baseline_identity) =
+                    self.checked_partial_flow_product(procedure, Some(projection_key.0), request)?;
+                let served = self.procedure_entry(procedure, request)?;
+                let handle = served.handle.clone();
+                Self::check_selected_flow_identity(
+                    Some(projection_key.0),
+                    handle.exact_identity(),
+                )?;
+                let baseline_receipt = |recipe: Option<&ConditionalPartitions>| {
+                    if baseline_identity == served.handle.exact_identity() {
+                        self.retain_head_witness_selection(&served, baseline_origin, recipe, None)
+                    } else {
+                        brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt::UNAVAILABLE
+                    }
+                };
+                let mut fixpoint_request =
+                    request.staged_with_execution_budget(&self.execution_budget);
+                if !self.binder.borrow().has_conditional_sanitizers()
+                    && !self.binder.borrow().has_guard_barriers()
+                {
+                    if fixpoint_request.stop_observed()
+                        || baseline.outcome != PartialFlowOutcome::Complete
+                    {
+                        keep_projection.set(false);
+                    }
+                    let receipt = baseline_receipt(None);
+                    return Ok::<_, SelectedFlowError>(vec![(
+                        None,
+                        baseline,
+                        baseline_origin,
+                        receipt,
+                    )]);
+                }
+                let bypass =
+                    brokk_bifrost_flow_lib::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                        &self.discovery,
+                        &handle,
+                        &mut fixpoint_request,
+                    )?;
+                self.discovery
+                    .require_outcome(&bypass, "conditional projection bypass")?;
+                let bypass_value = bypass.available_value().copied().unwrap_or(false);
+                debug_assert!(
+                    projection_key.1.is_some() || !bypass_value,
+                    "None projection digest must not bypass stored flows"
+                );
+                let kind = if bypass_value {
+                    PartitionSnapshotKind::WorkspaceProcedureSnapshot
+                } else {
+                    PartitionSnapshotKind::FileLocalRelations
+                };
+                let has_values_gap = handle
+                    .semantics()
+                    .logical_gaps()
+                    .any(|gap| gap.base.capability == SemanticCapability::Values);
+                let pre_outcome = if has_values_gap {
+                    Some(self.acquire_partition_snapshot(&handle, kind, &mut fixpoint_request)?)
+                } else {
+                    None
+                };
+                if let Some(snapshot) = pre_outcome.as_ref().and_then(|o| o.available_value()) {
+                    Self::check_selected_flow_identity(
+                        Some(projection_key.0),
+                        snapshot.procedure().exact_identity(),
+                    )?;
+                }
+                let partitions = self.conditional_partitions_with_snapshot(
+                    &handle,
+                    projection_key.1,
+                    kind,
+                    pre_outcome.as_ref(),
+                    &mut fixpoint_request,
+                )?;
+                if partitions.has_operational_stop() || fixpoint_request.stop_observed() {
+                    keep_projection.set(false);
+                }
+                if partitions.groups.is_empty() {
+                    if baseline.outcome != PartialFlowOutcome::Complete {
+                        keep_projection.set(false);
+                    }
+                    let receipt = baseline_receipt(None);
+                    return Ok::<_, SelectedFlowError>(vec![(
+                        None,
+                        baseline,
+                        baseline_origin,
+                        receipt,
+                    )]);
+                }
+                let mut projected = Vec::new();
+                let baseline_receipt = baseline_receipt(Some(&partitions));
+                let group_origin = match kind {
+                    PartitionSnapshotKind::WorkspaceProcedureSnapshot => {
+                        PartialFlowOrigin::Workspace
+                    }
+                    PartitionSnapshotKind::FileLocalRelations => PartialFlowOrigin::FileLocal,
+                };
+                let group_receipt = self.retain_head_witness_selection(
+                    &served,
+                    group_origin,
+                    Some(&partitions),
+                    None,
+                );
+                if let Some(function) = partitions.baseline {
+                    projected.push((
+                        Some(function),
+                        baseline.clone(),
+                        baseline_origin,
+                        baseline_receipt,
+                    ));
+                }
+                let outcome = match pre_outcome {
+                    Some(outcome) => outcome,
+                    None => {
+                        self.acquire_partition_snapshot(&handle, kind, &mut fixpoint_request)?
+                    }
+                };
+                if let Some(snapshot) = outcome.available_value() {
+                    Self::check_selected_flow_identity(
+                        Some(projection_key.0),
+                        snapshot.procedure().exact_identity(),
+                    )?;
+                }
+                let outcome_status = SemanticInputStatus::from_outcome(&outcome);
+                if matches!(
+                    brokk_bifrost_flow_lib::composition::snapshot_incomplete_cause(
+                        &handle,
+                        outcome_status,
+                        outcome.available_value(),
+                    ),
+                    Some(IncompleteCause::Operational(_))
+                ) {
+                    keep_projection.set(false);
+                }
+                for (function, kills) in partitions.groups {
+                    let partial = if let Some(snapshot) = outcome.available_value() {
+                        compute_partial_flows_in_mode_with_call_masks(
+                            &handle,
+                            snapshot,
+                            &[],
+                            &[],
+                            false,
+                            &[],
+                            &kills,
+                            self.plan.value_flow().guard_projection_mode(),
+                            CallProjectionMasks::default(),
+                            &mut ProcedureBarrierFilter {
+                                provider: self,
+                                procedure: &handle,
+                            },
+                            &mut fixpoint_request,
+                        )?
+                        .partial
+                    } else {
+                        (*baseline).clone().with_failed_projection(
+                            "conditional sanitizer projection unavailable".into(),
+                        )
+                    };
+                    if partial.outcome != PartialFlowOutcome::Complete {
+                        keep_projection.set(false);
+                    }
+                    let origin = if outcome.available_value().is_none() {
+                        baseline_origin
+                    } else {
+                        match kind {
+                            PartitionSnapshotKind::WorkspaceProcedureSnapshot => {
+                                PartialFlowOrigin::Workspace
+                            }
+                            PartitionSnapshotKind::FileLocalRelations => {
+                                PartialFlowOrigin::FileLocal
+                            }
+                        }
+                    };
+                    let receipt = if outcome.available_value().is_some() {
+                        group_receipt
+                    } else {
+                        brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt::UNAVAILABLE
+                    };
+                    projected.push((Some(function), Arc::new(partial), origin, receipt));
+                }
+                if fixpoint_request.stop_observed() {
+                    keep_projection.set(false);
+                }
+                Ok(projected)
+            },
+            |entry| keep_projection.get() && !budget_receipt(entry.value()),
+        )?;
+        // Replay admission may itself evict an old receipt. Rebuild a stale
+        // hit once; a freshly refused optional receipt is returned as Budget
+        // and is never admitted to the cache.
+        if hits.get() > 0 && budget_receipt(&cached) {
+            drop(cached);
+            self.inputs
+                .conditional_partial
+                .borrow_mut()
+                .remove(&projection_key);
+            return self.checked_projected_partial_flows(procedure, expected, request.into_inner());
+        }
+        Ok(cached.clone())
+    }
+
+    fn checked_partial_flow_product(
+        &self,
+        procedure: &DurableProcedureKey,
+        expected: Option<ExactProcedureIdentity>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<PartialFlowProduct, SelectedFlowError> {
+        #[cfg(any(test, feature = "test-support"))]
+        assert_scope_owner(
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+            self.inputs.scope_owner.0,
+            self.scope_reader,
+        );
+        #[cfg(test)]
+        if self.test_force_ordinary {
+            let ordinary = self.test_ordinary_calls(procedure, request)?;
+            let products = self.projected_partial_flows_for_calls(
+                procedure,
+                CallProjectionMasks {
+                    ordinary: Some(&ordinary),
+                },
+                request,
+            )?;
+            if products.refused {
+                return Err(TaintPolicyCompileError::SemanticUnavailable(
+                    "test ordinary head refused".into(),
+                )
+                .into());
+            }
+            let head = products.baseline.ok_or_else(|| {
+                TaintPolicyCompileError::SemanticUnavailable(
+                    "test ordinary head unavailable".into(),
+                )
+            })?;
+            let origin = products
+                .partitions
+                .iter()
+                .find_map(|(_, flows, origin, _)| Arc::ptr_eq(flows, &head).then_some(*origin))
+                .unwrap_or(PartialFlowOrigin::Workspace);
+            let identity = self
+                .procedure_entry(procedure, request)?
+                .handle
+                .exact_identity();
+            Self::check_selected_flow_identity(expected, identity)?;
+            return Ok((head, origin, identity));
+        }
+        let projection_key = self.payload_flow_key(procedure, request)?;
+        Self::check_selected_flow_identity(expected, projection_key.0)?;
+        let hits = Cell::new(0);
+        let request = RefCell::new(request);
+        let cached = read_shared(
+            self.workspace.analyzer(),
+            "partial_flows",
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+            #[cfg(any(test, feature = "test-support"))]
+            self.inputs.scope_owner.0,
+            #[cfg(any(test, feature = "test-support"))]
+            self.scope_reader,
+            if self.barrier_chop.borrow().contains(procedure) {
+                &self.inputs.filtered_flows
+            } else {
+                &self.inputs.partial_flows_memo
+            },
+            &hits,
+            projection_key,
+            |f| f(request.borrow_mut().budget),
+            || {
+                #[cfg(test)]
+                {
+                    *self
+                        .test_partial_builds
+                        .borrow_mut()
+                        .entry(projection_key)
+                        .or_default() += 1;
+                }
+                let mut request_ref = request.borrow_mut();
+                let request = &mut **request_ref;
+                if self.barrier_chop.borrow().contains(procedure) {
+                    let handle = self.procedure(procedure, request)?;
+                    Self::check_selected_flow_identity(
+                        Some(projection_key.0),
+                        handle.exact_identity(),
+                    )?;
+                    let mut fixpoint_request =
+                        request.staged_with_execution_budget(&self.execution_budget);
+                    let bypass = brokk_bifrost_flow_lib::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                        &self.discovery,
+                        &handle,
+                        &mut fixpoint_request,
+                    )?;
+                    self.discovery
+                        .require_outcome(&bypass, "barrier projection bypass")?;
+                    let workspace_origin = bypass.available_value().copied().unwrap_or(false);
+                    let outcome = if workspace_origin {
+                        self.discovery.procedure_snapshot(
+                            &handle,
+                            &OracleCallContext::empty(),
+                            &mut fixpoint_request,
+                        )?
+                    } else {
+                        file_local_procedure_relations(
+                            &handle,
+                            &OracleCallContext::empty(),
+                            &mut fixpoint_request,
+                        )
+                        .map_err(TaintPolicyCompileError::semantic_provider)?
+                    };
+                    self.discovery
+                        .require_outcome(&outcome, "barrier partial flows")?;
+                    let snapshot = outcome.available_value().ok_or_else(|| {
+                        TaintPolicyCompileError::SemanticUnavailable(
+                            "barrier partial-flow projection is unavailable".to_owned(),
+                        )
+                    })?;
+                    Self::check_selected_flow_identity(
+                        Some(projection_key.0),
+                        snapshot.procedure().exact_identity(),
+                    )?;
+                    let _timing =
+                        brokk_bifrost_analysis::profiling::scope("taint.barriers.fixpoint");
+                    self.barrier_fixpoints.set(self.barrier_fixpoints.get() + 1);
+                    self.barrier_procedures
+                        .borrow_mut()
+                        .insert(procedure.clone());
+                    let overlay_cpu_start = ProjectionCounter::start();
+                    let filtered = compute_partial_flows_in_mode_with_call_masks(
+                        &handle,
+                        snapshot,
+                        &[],
+                        &[],
+                        false,
+                        &[],
+                        &[],
+                        projection_key.2,
+                        CallProjectionMasks::default(),
+                        &mut ProcedureBarrierFilter {
+                            provider: self,
+                            procedure: &handle,
+                        },
+                        &mut fixpoint_request,
+                    )?
+                    .partial;
+                    self.overlay_cost.record(overlay_cpu_start);
+                    let stored = self.inputs.partial_flows.borrow();
+                    let baseline = stored
+                        .get(&projection_key)
+                        .expect("the chop only names procedures read by the baseline search");
+                    let baseline = &baseline.value().0;
+                    debug_assert!(
+                        filtered
+                            .flows
+                            .iter()
+                            .all(|flow| baseline.flows.iter().any(|original| baseline.ports
+                                [original.from.index()]
+                                == filtered.ports[flow.from.index()]
+                                && baseline.ports[original.to.index()]
+                                    == filtered.ports[flow.to.index()])),
+                        "barrier filtering only removes stored port flows"
+                    );
+                    drop(stored);
+                    let filtered = Arc::new(filtered);
+                    return Ok::<_, SelectedFlowError>((
+                        filtered,
+                        if workspace_origin {
+                            PartialFlowOrigin::Workspace
+                        } else {
+                            PartialFlowOrigin::FileLocal
+                        },
+                        handle.exact_identity(),
+                    ));
+                }
+                let baseline_cpu_start = ProjectionCounter::start();
+                let handle = self.procedure(procedure, request)?;
+                Self::check_selected_flow_identity(
+                    Some(projection_key.0),
+                    handle.exact_identity(),
+                )?;
+                if projection_key.2 == GuardProjectionMode::PolicyProvedOnly {
+                    let mut fixpoint_request =
+                        request.staged_with_execution_budget(&self.execution_budget);
+                    let bypass = brokk_bifrost_flow_lib::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                        &self.discovery,
+                        &handle,
+                        &mut fixpoint_request,
+                    )?;
+                    self.discovery
+                        .require_outcome(&bypass, "policy-proved projection bypass")?;
+                    let workspace_origin = bypass.available_value().copied().unwrap_or(false);
+                    let outcome = if workspace_origin {
+                        self.discovery.procedure_snapshot(
+                            &handle,
+                            &OracleCallContext::empty(),
+                            &mut fixpoint_request,
+                        )?
+                    } else {
+                        file_local_procedure_relations(
+                            &handle,
+                            &OracleCallContext::empty(),
+                            &mut fixpoint_request,
+                        )
+                        .map_err(TaintPolicyCompileError::semantic_provider)?
+                    };
+                    self.discovery
+                        .require_outcome(&outcome, "policy-proved partial flows")?;
+                    if let Some(snapshot) = outcome.available_value() {
+                        Self::check_selected_flow_identity(
+                            Some(projection_key.0),
+                            snapshot.procedure().exact_identity(),
+                        )?;
+                    }
+                    let flows = brokk_bifrost_analysis::analyzer::semantic::partial_flow::partial_flows_from_projection_in_mode_with_call_masks(
+                        &handle, Ok(outcome), projection_key.2,
+                        CallProjectionMasks::default(), &mut fixpoint_request,
+                    ).ok_or_else(|| TaintPolicyCompileError::SemanticUnavailable("unfiltered guard baseline cancelled".into()))?;
+                    self.baseline_reads_cost.record(baseline_cpu_start);
+                    self.computed.set(self.computed.get() + 1);
+                    brokk_bifrost_analysis::profiling::note_with(|| {
+                        format!(
+                            "taint.compose.partial_flow origin=computed procedure={:?}",
+                            handle.semantics().locator()
+                        )
+                    });
+                    self.announce_refinement_calls(&handle, request)?;
+                    return Ok((
+                        Arc::new(flows),
+                        if workspace_origin {
+                            PartialFlowOrigin::Workspace
+                        } else {
+                            PartialFlowOrigin::FileLocal
+                        },
+                        handle.exact_identity(),
+                    ));
+                }
+                let selected = self
+                    .discovery
+                    .selected_procedure_and_flows_handle(&handle, request)?;
+                Self::check_selected_flow_identity(
+                    Some(projection_key.0),
+                    selected.procedure.exact_identity(),
+                )?;
+                let origin = selected.origin;
+                let flows = Arc::new(selected.flows);
+                self.baseline_reads_cost.record(baseline_cpu_start);
+                self.announce_refinement_calls(&selected.procedure, request)?;
+                Ok((flows, origin, selected.procedure.exact_identity()))
+            },
+            |_| true,
+        )?;
+        if !self.barrier_chop.borrow().contains(procedure) {
+            self.inputs
+                .partial_flows
+                .borrow_mut()
+                .insert(projection_key, Arc::clone(&cached.0));
+        }
+        Ok(cached.clone())
+    }
+
     fn stored_source_root_interiors(
         &self,
         procedure: &DurableProcedureKey,
         seeds: &[InteriorSeed],
         observations: &[InteriorObservation],
         witnesses: bool,
+        masks: CallProjectionMasks<'_>,
         request: &mut SemanticRequest<'_>,
     ) -> Result<Vec<InteriorFlows>, TaintPolicyCompileError> {
-        if self.inputs.barriers.is_empty() {
-            return self.source_root_interiors(procedure, seeds, observations, witnesses, request);
-        }
         let interior_cpu_start = ProjectionCounter::start();
-        let handle = self.procedure(procedure, request)?;
+        let served = self.procedure_entry(procedure, request)?;
+        let handle = served.handle.clone();
         handle
             .validate_durable_locator(procedure)
             .map_err(TaintPolicyCompileError::CandidateLocatorRefusal)?;
-        let bypass =
-            brokk_bifrost_flow::composition::LocalTransferDiscovery::bypasses_stored_flows(
-                &self.discovery,
-                &handle,
-                request,
-            )?;
-        self.discovery
-            .require_outcome(&bypass, "stored interior projection")?;
-        let outcome = if bypass.available_value().copied().unwrap_or(false) {
-            self.discovery
-                .procedure_snapshot(&handle, &OracleCallContext::empty(), request)?
-        } else {
-            file_local_procedure_relations(&handle, &OracleCallContext::empty(), request)
-                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
-        };
+        // A stored head was computed from file-local relations. Replaying it
+        // against workspace relations can change native strong updates.
+        let local = self.local_witness_snapshot(&handle, request)?;
+        let outcome = &local.outcome;
         let Some(snapshot) = outcome.available_value() else {
             self.interior_cost.record(interior_cpu_start);
             return Ok(vec![
-                brokk_bifrost_flow::composition::unavailable_snapshot_interior(
+                brokk_bifrost_flow_lib::composition::unavailable_snapshot_interior(
                     handle,
-                    SemanticInputStatus::from_outcome(&outcome),
+                    SemanticInputStatus::from_outcome(outcome),
                     "file-local witness relations are unavailable",
                 ),
             ]);
         };
-        let flows = brokk_bifrost_flow::composition::interior_source_root_products(
-            self,
+        let flows = brokk_bifrost_flow_lib::composition::interior_source_root_products(
+            &PolicyMaskedInterior {
+                provider: self,
+                masks,
+            },
             handle,
             snapshot,
             seeds,
@@ -2460,7 +5067,121 @@ impl PolicyCompositionProvider<'_> {
     }
 }
 
-impl brokk_bifrost_flow::composition::InteriorProjectionClient for PolicyCompositionProvider<'_> {
+struct InteriorProjection<'a> {
+    masks: CallProjectionMasks<'a>,
+    charge: bool,
+}
+
+struct PolicyMaskedInterior<'p, 'w, 'm> {
+    provider: &'p PolicyCompositionProvider<'w>,
+    masks: CallProjectionMasks<'m>,
+}
+
+impl brokk_bifrost_flow_lib::composition::InteriorProjectionClient
+    for PolicyMaskedInterior<'_, '_, '_>
+{
+    type Error = TaintPolicyCompileError;
+    fn selected_entry_workspace(&self) -> &WorkspaceAnalyzer {
+        self.provider.workspace
+    }
+    fn record_value_obligation_accounting(
+        &self,
+        handle: &ProcedureHandle,
+        gaps: &[brokk_bifrost_analysis::analyzer::semantic::GapKey],
+        request: &mut SemanticRequest<'_>,
+    ) {
+        brokk_bifrost_flow_lib::composition::InteriorProjectionClient::record_value_obligation_accounting(self.provider, handle, gaps, request)
+    }
+    fn implicit_heap_reads(&self) -> bool {
+        brokk_bifrost_flow_lib::composition::InteriorProjectionClient::implicit_heap_reads(
+            self.provider,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run_interior_fixpoint(
+        &self,
+        handle: &ProcedureHandle,
+        snapshot: &brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot,
+        seeds: &[ExtraSeed],
+        observations: &[ExtraObservation],
+        witnesses: bool,
+        implicit_reads: &[ImplicitHeapRead],
+        edge_kills: &[GuardEdgeKill],
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<ExtendedPartialFlows, Self::Error> {
+        let procedure = handle.durable_key();
+        let result = if !edge_kills.is_empty()
+            || self.provider.plan.value_flow().guard_projection_mode()
+                == GuardProjectionMode::PolicyProvedOnly
+        {
+            compute_partial_flows_in_mode_with_call_masks(
+                handle,
+                snapshot,
+                seeds,
+                observations,
+                witnesses,
+                implicit_reads,
+                edge_kills,
+                self.provider.plan.value_flow().guard_projection_mode(),
+                self.masks,
+                &mut ProcedureBarrierFilter {
+                    provider: self.provider,
+                    procedure: handle,
+                },
+                request,
+            )
+        } else if self.provider.barrier_chop.borrow().contains(&procedure) {
+            let _timing = brokk_bifrost_analysis::profiling::scope("taint.barriers.fixpoint");
+            self.provider
+                .barrier_fixpoints
+                .set(self.provider.barrier_fixpoints.get() + 1);
+            self.provider
+                .barrier_procedures
+                .borrow_mut()
+                .insert(procedure);
+            compute_partial_flows_in_mode_with_call_masks(
+                handle,
+                snapshot,
+                seeds,
+                observations,
+                witnesses,
+                implicit_reads,
+                &[],
+                GuardProjectionMode::LegacyAutomatic,
+                self.masks,
+                &mut ProcedureBarrierFilter {
+                    provider: self.provider,
+                    procedure: handle,
+                },
+                request,
+            )
+        } else {
+            Ok(brokk_bifrost_analysis::analyzer::semantic::partial_flow::compute_partial_flows_with_implicit_reads_and_call_masks(
+                handle,
+                snapshot,
+                seeds,
+                observations,
+                witnesses,
+                implicit_reads,
+                self.masks,
+                request,
+            ))
+        }?;
+        brokk_bifrost_analysis::profiling::note_with(|| {
+            format!(
+                "taint.compose.interior_projection procedure={:?} witnesses={} outcome={:?}",
+                handle.semantics().locator(),
+                witnesses,
+                result.partial.outcome
+            )
+        });
+        Ok(result)
+    }
+}
+
+impl brokk_bifrost_flow_lib::composition::InteriorProjectionClient
+    for PolicyCompositionProvider<'_>
+{
     type Error = TaintPolicyCompileError;
 
     fn selected_entry_workspace(&self) -> &WorkspaceAnalyzer {
@@ -2508,58 +5229,296 @@ impl brokk_bifrost_flow::composition::InteriorProjectionClient for PolicyComposi
         edge_kills: &[GuardEdgeKill],
         request: &mut SemanticRequest<'_>,
     ) -> Result<ExtendedPartialFlows, Self::Error> {
-        let procedure = handle.durable_key();
-        if !edge_kills.is_empty()
-            || self.plan.value_flow().guard_projection_mode()
-                == GuardProjectionMode::PolicyProvedOnly
-        {
-            compute_partial_flows_in_mode(
-                handle,
-                snapshot,
-                seeds,
-                observations,
-                witnesses,
-                implicit_reads,
-                edge_kills,
-                self.plan.value_flow().guard_projection_mode(),
-                &mut ProcedureBarrierFilter {
-                    provider: self,
-                    procedure: handle,
-                },
-                request,
-            )
-        } else if self.barrier_chop.borrow().contains(&procedure) {
-            let _timing = brokk_bifrost_analysis::profiling::scope("taint.barriers.fixpoint");
-            self.barrier_fixpoints.set(self.barrier_fixpoints.get() + 1);
-            self.barrier_procedures.borrow_mut().insert(procedure);
-            compute_partial_flows_filtered(
-                handle,
-                snapshot,
-                seeds,
-                observations,
-                witnesses,
-                implicit_reads,
-                &mut ProcedureBarrierFilter {
-                    provider: self,
-                    procedure: handle,
-                },
-                request,
-            )
-        } else {
-            Ok(compute_partial_flows_with_implicit_reads(
-                handle,
-                snapshot,
-                seeds,
-                observations,
-                witnesses,
-                implicit_reads,
-                request,
-            ))
-        }
+        brokk_bifrost_flow_lib::composition::InteriorProjectionClient::run_interior_fixpoint(
+            &PolicyMaskedInterior {
+                provider: self,
+                masks: CallProjectionMasks::default(),
+            },
+            handle,
+            snapshot,
+            seeds,
+            observations,
+            witnesses,
+            implicit_reads,
+            edge_kills,
+            request,
+        )
     }
 }
 
-impl brokk_bifrost_flow::composition::CallModelSource for PolicyCompositionProvider<'_> {
+/// Local value coverage never closes an operational refusal or supersedes a
+/// policy-selected store channel. Content-only dispatch gaps are answered by
+/// the local certificate once the selected head's ports are also covered.
+fn permits_closed_call(selected_store: bool, completeness: &Completeness) -> bool {
+    !selected_store
+        && !matches!(
+            completeness,
+            Completeness::Incomplete {
+                cause: brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Operational(_),
+                ..
+            }
+        )
+}
+
+/// The selected summary must have a resolver-validated binding for this
+/// exact target. A same-spelled sibling does not supply that binding.
+fn closed_call_summary_eligible(
+    summaries: Option<&ExternalSemanticSummarySet>,
+    boundary: &DispatchBoundaryKind,
+) -> bool {
+    summaries.and_then(|summaries| summaries.summary_for_boundary(boundary))
+        .is_some_and(|(summary, shape)| {
+            shape.authority == brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryShapeAuthority::ResolverValidated
+                && matches!(summary.origin(), SummaryOrigin::External(_))
+                && brokk_bifrost_flow_lib::semantic_summary::closed_call_may_replace_summary_flows(summary)
+        })
+}
+
+#[cfg(test)]
+mod closed_call_eligibility_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::Language;
+    use brokk_bifrost_analysis::analyzer::semantic::*;
+    use brokk_bifrost_analysis::test_support::source_anchor;
+    use brokk_bifrost_flow_lib::dataflow::*;
+    use brokk_bifrost_flow_lib::taint::compose::{IncompleteCause, OperationalCause};
+
+    #[test]
+    fn exact_value_coverage_keeps_store_channels_and_operational_refusals() {
+        assert!(permits_closed_call(false, &Completeness::Complete));
+        assert!(permits_closed_call(
+            false,
+            &Completeness::content("unresolved target")
+        ));
+        assert!(!permits_closed_call(true, &Completeness::Complete));
+        for cause in [OperationalCause::Cancelled, OperationalCause::Provider] {
+            assert!(!permits_closed_call(
+                false,
+                &Completeness::Incomplete {
+                    cause: IncompleteCause::Operational(cause),
+                    reason: "refused".into(),
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn only_effect_complete_library_summary_can_replace_its_value_flow() {
+        let anchor = source_anchor(0, 0, 0);
+        let locator = SemanticLocator::new(
+            unmaterialized_external_mount(),
+            unmaterialized_external_path(),
+            SemanticLanguage::Standard(Language::Python),
+            DeclarationLocator::new(vec![
+                DeclarationSegment::named(DeclarationSegmentKind::Method, "pop", anchor, 0)
+                    .unwrap(),
+            ])
+            .unwrap(),
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let artifact = SemanticArtifactKey::new(
+            locator.mount(),
+            locator.path().clone(),
+            locator.language(),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"test"),
+            },
+            AdapterSemanticsVersion::hash_bytes("test", b"v1").unwrap(),
+            SemanticIrVersion::current(),
+            ConfigurationFingerprint::hash_bytes(b"test"),
+            DependencyFingerprint::hash_bytes(b"test"),
+        );
+        let identity = ProcedureSummaryIdentity::new(
+            artifact,
+            locator.declaration().clone(),
+            SummarySchemaVersion::CURRENT,
+            SummarySemanticsVersion::hash_bytes(b"test"),
+            SummaryContextKey::hash_bytes(b"test"),
+            SummaryBehaviorKey::hash_bytes(b"test"),
+            SummaryOrigin::Inferred,
+        );
+        let key = ProcedureSummaryKey::try_new(identity, &[], None).unwrap();
+        let build = |reason: Option<SummaryIncompleteReason>, effect_complete: bool| {
+            let completeness = reason
+                .clone()
+                .map_or(SummaryCompleteness::Complete, |reason| {
+                    SummaryCompleteness::partial(vec![reason]).unwrap()
+                });
+            let value = reason.map_or(SummaryDimensionStatus::Complete, |reason| {
+                SummaryDimensionStatus::incomplete(vec![reason]).unwrap()
+            });
+            let effects = if effect_complete {
+                SummaryDimensionStatus::Complete
+            } else {
+                SummaryDimensionStatus::incomplete(vec![SummaryIncompleteReason::SemanticGap(
+                    "unknown effects".into(),
+                )])
+                .unwrap()
+            };
+            SemanticProcedureSummary::try_new_with_coverage(
+                key.clone(),
+                vec![],
+                vec![],
+                vec![],
+                completeness,
+                vec![
+                    SummaryDimensionClaim::new(SummaryDimension::ValueTransfer, value).unwrap(),
+                    SummaryDimensionClaim::new(SummaryDimension::Effect, effects).unwrap(),
+                ],
+            )
+            .unwrap()
+        };
+        let eligible =
+            brokk_bifrost_flow_lib::semantic_summary::closed_call_may_replace_summary_flows;
+        assert!(eligible(&build(None, true)));
+        assert!(eligible(&build(
+            Some(SummaryIncompleteReason::SemanticGap(
+                "flow imprecise".into()
+            )),
+            true
+        )));
+        assert!(!eligible(&build(
+            Some(SummaryIncompleteReason::SemanticGap(
+                "flow imprecise".into()
+            )),
+            false
+        )));
+        assert!(!eligible(&build(
+            Some(SummaryIncompleteReason::Cancelled),
+            true
+        )));
+        assert!(!eligible(&build(
+            Some(SummaryIncompleteReason::BudgetExceeded("limit".into())),
+            true
+        )));
+        assert!(!eligible(&build(
+            Some(SummaryIncompleteReason::DependencyIncomplete(
+                SummaryDependencyFingerprint::from_dependencies(&[])
+            )),
+            true
+        )));
+        let path = vec![PatternProjectionStep::Named("field".into())].into_boxed_slice();
+        let row = |input, output| {
+            SummaryTransfer::try_new(
+                input,
+                SummaryExit::try_new(SummaryExitKind::Normal, output).unwrap(),
+                SummaryEvidence::proven_complete(),
+            )
+            .unwrap()
+        };
+        let with_row = |transfer| {
+            SemanticProcedureSummary::try_new_with_coverage(
+                key.clone(),
+                vec![transfer],
+                vec![],
+                vec![],
+                SummaryCompleteness::Complete,
+                vec![
+                    SummaryDimensionClaim::new(
+                        SummaryDimension::ValueTransfer,
+                        SummaryDimensionStatus::Complete,
+                    )
+                    .unwrap(),
+                    SummaryDimensionClaim::new(
+                        SummaryDimension::Effect,
+                        SummaryDimensionStatus::Complete,
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap()
+        };
+        assert!(eligible(&with_row(row(
+            SummaryPort::Receiver,
+            SummaryPort::NormalReturn
+        ))));
+        assert!(!eligible(&with_row(row(
+            SummaryPort::Receiver,
+            SummaryPort::NormalReturn.projected(Some(&path)),
+        ))));
+        assert!(!eligible(&with_row(row(
+            SummaryPort::Receiver.projected(Some(&path)),
+            SummaryPort::NormalReturn,
+        ))));
+        assert!(!eligible(&with_row(
+            row(SummaryPort::Receiver, SummaryPort::NormalReturn).with_preserved_member_contents(),
+        )));
+        for dimension in [
+            SummaryDimension::AccessPath,
+            SummaryDimension::Protocol,
+            SummaryDimension::Callback,
+        ] {
+            let summary = SemanticProcedureSummary::try_new_with_coverage(
+                key.clone(),
+                vec![row(SummaryPort::Receiver, SummaryPort::NormalReturn)],
+                vec![],
+                vec![],
+                SummaryCompleteness::Complete,
+                vec![
+                    SummaryDimensionClaim::new(
+                        SummaryDimension::ValueTransfer,
+                        SummaryDimensionStatus::Complete,
+                    )
+                    .unwrap(),
+                    SummaryDimensionClaim::new(
+                        SummaryDimension::Effect,
+                        SummaryDimensionStatus::Complete,
+                    )
+                    .unwrap(),
+                    SummaryDimensionClaim::new(
+                        dimension,
+                        SummaryDimensionStatus::incomplete(vec![
+                            SummaryIncompleteReason::SemanticGap(
+                                "uncovered independent behavior".into(),
+                            ),
+                        ])
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+            assert!(
+                !eligible(&summary),
+                "incomplete {dimension:?} must remain ordinary"
+            );
+        }
+        let modeled_sanitizer = SemanticProcedureSummary::try_new_with_coverage(
+            key,
+            vec![],
+            vec![SummaryEffect::new(
+                SummaryEffectKey::sanitize(
+                    SummaryPort::Receiver,
+                    SummaryPort::NormalReturn,
+                    ["alpha"],
+                ),
+                SummaryEvidence::proven_complete(),
+            )],
+            vec![],
+            SummaryCompleteness::Complete,
+            vec![
+                SummaryDimensionClaim::new(
+                    SummaryDimension::ValueTransfer,
+                    SummaryDimensionStatus::Complete,
+                )
+                .unwrap(),
+                SummaryDimensionClaim::new(
+                    SummaryDimension::Effect,
+                    SummaryDimensionStatus::Complete,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            !eligible(&modeled_sanitizer),
+            "explicit model sanitizer must be retained"
+        );
+    }
+}
+
+impl brokk_bifrost_flow_lib::composition::CallModelSource for PolicyCompositionProvider<'_> {
     type Error = TaintPolicyCompileError;
     type Function = TaintEdgeFunction;
 
@@ -2587,11 +5546,11 @@ impl brokk_bifrost_flow::composition::CallModelSource for PolicyCompositionProvi
         &self,
         call: &CallSiteHandle,
         answer: &SemanticOutcome<DispatchResult>,
-    ) -> Result<brokk_bifrost_flow::composition::CallModelDecision<Self::Function>, Self::Error>
+    ) -> Result<brokk_bifrost_flow_lib::composition::CallModelDecision<Self::Function>, Self::Error>
     {
         if self.inputs.store_calls.contains(&call.exact_key()) {
             // A selected store end replaces this call's value transfer.
-            return Ok(brokk_bifrost_flow::composition::CallModelDecision {
+            return Ok(brokk_bifrost_flow_lib::composition::CallModelDecision {
                 model: Some(CallModel {
                     endpoint_projections: false,
                     summary: None,
@@ -2607,7 +5566,12 @@ impl brokk_bifrost_flow::composition::CallModelSource for PolicyCompositionProvi
                 continuation: HopQuality::CERTAIN,
             });
         }
-        let models = self.call_models(call, answer)?;
+        let pending = self.pending_call_models.borrow_mut().take();
+        let models = match pending {
+            Some((key, models)) if key == call.exact_key() => models,
+            Some(_) => panic!("selected models must belong to the dispatched call"),
+            None => self.call_models(call, answer)?,
+        };
         // Use the ordinary summary-to-call-model application for each
         // adjustment, with its return bound to the original receiver port.
         // All admitted records are complete Identity summaries. Fold only the
@@ -2653,7 +5617,7 @@ impl brokk_bifrost_flow::composition::CallModelSource for PolicyCompositionProvi
         );
         let continuation =
             continuation_quality(&models, model.as_ref(), call, answer.available_value());
-        Ok(brokk_bifrost_flow::composition::CallModelDecision {
+        Ok(brokk_bifrost_flow_lib::composition::CallModelDecision {
             continuation,
             model,
         })
@@ -2675,7 +5639,7 @@ impl brokk_bifrost_flow::composition::CallModelSource for PolicyCompositionProvi
     }
 }
 
-impl brokk_bifrost_flow::composition::LocalOpennessClient<PolicyDiscoveryProvider<'_, '_>>
+impl brokk_bifrost_flow_lib::composition::LocalOpennessClient<PolicyDiscoveryProvider<'_, '_>>
     for PolicyCompositionProvider<'_>
 {
     fn value_obligation_accounted(
@@ -2715,14 +5679,56 @@ impl brokk_bifrost_flow::composition::LocalOpennessClient<PolicyDiscoveryProvide
 }
 
 impl CompositionProvider for PolicyCompositionProvider<'_> {
+    fn semantic_provider_error(
+        &self,
+        error: &Self::Error,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError> {
+        match error {
+            TaintPolicyCompileError::SemanticOperational(error) => Some(error.clone()),
+            _ => None,
+        }
+    }
+
+    fn static_loads(
+        &self,
+        procedure: &DurableProcedureKey,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<brokk_bifrost_flow_lib::taint::compose::StaticLoadInventory, Self::Error> {
+        let handle = self.procedure(procedure, request)?;
+        brokk_bifrost_flow_lib::composition::static_load_inventory(
+            &handle,
+            &self.discovery,
+            request,
+        )
+    }
+
+    fn replay_static_loads(
+        &self,
+        procedure: &DurableProcedureKey,
+        recorded: Option<&brokk_bifrost_analysis::analyzer::semantic::ExactProcedureIdentity>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<Option<brokk_bifrost_flow_lib::taint::compose::StaticLoadInventory>, Self::Error>
+    {
+        let handle = self.procedure(procedure, request)?;
+        if recorded == Some(&handle.exact_identity()) {
+            return Ok(None);
+        }
+        brokk_bifrost_flow_lib::composition::static_load_inventory(
+            &handle,
+            &self.discovery,
+            request,
+        )
+        .map(Some)
+    }
+
     type Error = TaintPolicyCompileError;
     type Fact = TaintClassSet;
     type Function = TaintEdgeFunction;
 
     fn candidate_input_support(
         &self,
-    ) -> brokk_bifrost_flow::taint::compose::CompositionProviderInputSupport {
-        brokk_bifrost_flow::taint::compose::CompositionProviderInputSupport::PolicyInputs
+    ) -> brokk_bifrost_flow_lib::taint::compose::CompositionProviderInputSupport {
+        brokk_bifrost_flow_lib::taint::compose::CompositionProviderInputSupport::PolicyInputs
     }
 
     fn endpoint_projections_enabled(&self) -> bool {
@@ -2732,14 +5738,14 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
     fn certify_model_content_refusal(
         &self,
         request: &mut SemanticRequest<'_>,
-    ) -> brokk_bifrost_flow::taint::compose::IncompleteCause {
-        use brokk_bifrost_flow::taint::compose::{IncompleteCause, OperationalCause};
+    ) -> brokk_bifrost_flow_lib::taint::compose::IncompleteCause {
+        use brokk_bifrost_flow_lib::taint::compose::{IncompleteCause, OperationalCause};
         if request.cancellation.is_cancelled() {
             return IncompleteCause::Operational(OperationalCause::Cancelled);
         }
         if request.stop_observed() {
             return IncompleteCause::Operational(OperationalCause::Budget(
-                brokk_bifrost_flow::taint::compose::BudgetLane::Semantic,
+                brokk_bifrost_flow_lib::taint::compose::BudgetLane::Semantic,
             ));
         }
         // Opening a local capture makes the certificate depend on an actual
@@ -2767,17 +5773,9 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
 
     fn execution_discovery<E>(
         &self,
-        budget: brokk_bifrost_flow::taint::compose::CompositionBudget,
+        budget: brokk_bifrost_flow_lib::taint::compose::CompositionBudget,
         request: &mut SemanticRequest<'_>,
-        build: impl FnOnce(
-            &mut SemanticRequest<'_>,
-        ) -> Result<
-            (
-                Vec<brokk_bifrost_flow::taint::compose::ExecutionReach>,
-                Vec<brokk_bifrost_flow::taint::compose::Incompleteness>,
-            ),
-            E,
-        >,
+        build: impl FnOnce(&mut SemanticRequest<'_>) -> Result<ExecutionDiscovery, E>,
     ) -> Result<ExecutionDiscovery, E> {
         let key = (
             self.policy.clone(),
@@ -2798,24 +5796,27 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         &self,
         max_examined: usize,
         request: &mut SemanticRequest<'_>,
-    ) -> Result<brokk_bifrost_flow::taint::compose::ExecutionRootInventory, Self::Error> {
+    ) -> Result<brokk_bifrost_flow_lib::taint::compose::ExecutionRootInventory, Self::Error> {
         let (roots, causes) =
             PolicyCompositionProvider::admitted_execution_roots(self, max_examined, request)?;
-        Ok(brokk_bifrost_flow::taint::compose::ExecutionRootInventory {
-            roots,
-            coverage: if causes.is_empty() {
-                Completeness::Complete
-            } else {
-                Completeness::operational(
-                    brokk_bifrost_flow::taint::compose::OperationalCause::Provider,
-                    brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
-                        format_args!("{}", causes.join("; ")),
-                        format_args!("execution root inventory is incomplete"),
-                        causes.iter(),
-                    ),
-                )
+        Ok(
+            brokk_bifrost_flow_lib::taint::compose::ExecutionRootInventory {
+                roots,
+                coverage: if causes.is_empty() {
+                    Completeness::Complete
+                } else {
+                    Completeness::operational(
+                        brokk_bifrost_flow_lib::taint::compose::OperationalCause::Provider,
+                        brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                            format_args!("{}", causes.join("; ")),
+                            format_args!("execution root inventory is incomplete"),
+                            causes.iter(),
+                        )
+                        .into_string(),
+                    )
+                },
             },
-        })
+        )
     }
 
     fn invocations(
@@ -2843,7 +5844,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
             // Use the same Rust-only, per-value proof as the ICFG consumer.
             if brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::value_flow::logical_gap_is_discharged(
                 &oracle, logical, &handle, request, &mut inert_drop,
-            ).map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))? == brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged {
+            ).map_err(TaintPolicyCompileError::semantic_provider)? == brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged {
                 continue;
             }
             if (gap.capability == SemanticCapability::Calls
@@ -2855,7 +5856,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                 if logical.member.is_none() {
                     let lifetime_verdict = brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::value_flow::RelationProjectionHost::allocation_lifetime_discharged(
                         &oracle, gap, &handle, request, &mut allocation_lifetimes,
-                    ).map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?;
+                    ).map_err(TaintPolicyCompileError::semantic_provider)?;
                     if lifetime_verdict == brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged {
                         continue;
                     }
@@ -2895,25 +5896,27 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
             } else {
                 if semantics.call_sites().len() > MAX_INVOCATIONS {
                     Completeness::operational(
-                        brokk_bifrost_flow::taint::compose::OperationalCause::Budget(
-                            brokk_bifrost_flow::taint::compose::BudgetLane::Hops,
+                        brokk_bifrost_flow_lib::taint::compose::OperationalCause::Budget(
+                            brokk_bifrost_flow_lib::taint::compose::BudgetLane::Hops,
                         ),
                         brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
                             format_args!("{reasons:?}"),
                             format_args!("invocation inventory is incomplete"),
                             reasons.iter(),
-                        ),
+                        )
+                        .into_string(),
                     )
                 } else if budget_gap {
                     Completeness::operational(
-                        brokk_bifrost_flow::taint::compose::OperationalCause::Budget(
-                            brokk_bifrost_flow::taint::compose::BudgetLane::Semantic,
+                        brokk_bifrost_flow_lib::taint::compose::OperationalCause::Budget(
+                            brokk_bifrost_flow_lib::taint::compose::BudgetLane::Semantic,
                         ),
                         brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
                             format_args!("{reasons:?}"),
                             format_args!("invocation inventory is incomplete"),
                             reasons.iter(),
-                        ),
+                        )
+                        .into_string(),
                     )
                 } else {
                     Completeness::content(
@@ -2921,7 +5924,8 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                             format_args!("{reasons:?}"),
                             format_args!("invocation inventory is incomplete"),
                             reasons.iter(),
-                        ),
+                        )
+                        .into_string(),
                     )
                 }
             },
@@ -2931,13 +5935,13 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
     fn execution_dispatch(
         &self,
         call: &DurableCallSiteKey,
-        incoming: Option<&brokk_bifrost_flow::taint::compose::ExecutionArmContext>,
+        incoming: Option<&brokk_bifrost_flow_lib::taint::compose::ExecutionArmContext>,
         request: &mut SemanticRequest<'_>,
     ) -> Result<ExecutionDispatch<Self::Function>, Self::Error> {
         let oracle = self.workspace.semantic_oracle_provider();
         let mut prior_calls = Vec::new();
         if let Some(incoming) = incoming {
-            for step in incoming.certificate.prefix.iter() {
+            for step in incoming.certificate.steps().iter() {
                 let owner = self.procedure(&step.call.0, request)?;
                 prior_calls.push(
                     owner
@@ -2956,7 +5960,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                 .expect("an invocation row belongs to its procedure");
             let answer = oracle
                 .resolve_call_in_context(&site, &context, request)
-                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?;
+                .map_err(TaintPolicyCompileError::semantic_provider)?;
             (site, answer)
         } else {
             let raw = CallStructureProvider::dispatch(&self.discovery, call, request)?;
@@ -3008,9 +6012,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                     .workspace
                     .semantic_oracle_provider()
                     .local_callable_target(&handle, row.callee, request)
-                    .map_err(|error| {
-                        TaintPolicyCompileError::SemanticProvider(error.to_string())
-                    })?;
+                    .map_err(TaintPolicyCompileError::semantic_provider)?;
                 match local {
                     SemanticOutcome::Complete {
                         value: Some(local), ..
@@ -3090,7 +6092,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
     fn execution_endpoints(
         &self,
         _target: &ExecutionTarget,
-        _incoming: Option<&brokk_bifrost_flow::taint::compose::ExecutionArmContext>,
+        _incoming: Option<(&DurableCallSiteKey, usize)>,
         _request: &mut SemanticRequest<'_>,
     ) -> Result<ExecutionEndpoints<Self::Fact>, Self::Error> {
         Ok(ExecutionEndpoints {
@@ -3171,8 +6173,9 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         call: CallSiteId,
         actual: &PartialFlowPort,
         request: &mut SemanticRequest<'_>,
-    ) -> Result<Option<brokk_bifrost_flow::value_flow::CallerContentLocations>, Self::Error> {
-        use brokk_bifrost_flow::value_flow::{
+    ) -> Result<Option<brokk_bifrost_flow_lib::value_flow::CallerContentLocations>, Self::Error>
+    {
+        use brokk_bifrost_flow_lib::value_flow::{
             CallerContentLocations, ValueFlowPlanLimits, caller_content_locations,
         };
         let outcome =
@@ -3213,19 +6216,6 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         call: CallSiteId,
         request: &mut SemanticRequest<'_>,
     ) -> Result<bool, Self::Error> {
-        // With no lowered storage location in this interior there is no
-        // member read for a call writeback to reach. Avoid demanding dispatch
-        // solely because a scalar actual has an untraced origin.
-        if procedure.semantics().memory_locations().is_empty() {
-            return Ok(false);
-        }
-        let outcome =
-            self.discovery
-                .procedure_snapshot(procedure, &OracleCallContext::empty(), request)?;
-        let Some(snapshot) = outcome.available_value() else {
-            return Ok(true);
-        };
-        let index = self.call_storage_index(procedure, snapshot, request)?;
         let call = procedure
             .semantics()
             .call_site(call)
@@ -3240,6 +6230,22 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         {
             return Ok(true);
         }
+        // Without any actual there is no caller storage to pass to the call.
+        // Every other negative requires the sharing oracle, even when no
+        // memory location was lowered in this procedure.
+        if call.receiver.is_none() && call.arguments.is_empty() {
+            return Ok(false);
+        }
+        let outcome =
+            self.discovery
+                .procedure_snapshot(procedure, &OracleCallContext::empty(), request)?;
+        if !outcome.is_complete() {
+            return Ok(true);
+        }
+        let Some(snapshot) = outcome.available_value() else {
+            return Ok(true);
+        };
+        let index = self.call_storage_index(procedure, snapshot, request)?;
         Ok(call
             .receiver
             .into_iter()
@@ -3265,6 +6271,16 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
     ) -> bool {
         use brokk_bifrost_analysis::analyzer::semantic::CallableTarget;
 
+        // The fixture declares a possible output without selecting a model;
+        // the actual call dispatch still proves and projects the writeback.
+        #[cfg(test)]
+        if self
+            .test_call_inputs
+            .get(&(procedure.durable_key(), call))
+            .is_some_and(|input| input.possible_storage_output)
+        {
+            return true;
+        }
         let row = procedure
             .semantics()
             .call_site(call)
@@ -3324,7 +6340,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         use brokk_bifrost_analysis::analyzer::semantic::CallStorageSharing;
         use brokk_bifrost_analysis::analyzer::semantic::partial_flow::heap_selectors;
         use brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::heap_ports_overlap;
-        use brokk_bifrost_flow::value_flow::{ValueFlowPlanLimits, caller_storage_locations};
+        use brokk_bifrost_flow_lib::value_flow::{ValueFlowPlanLimits, caller_storage_locations};
 
         let row = procedure
             .semantics()
@@ -3549,7 +6565,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
     fn retain_strict_value_type_witness(
         &self,
         source: &BoundSource,
-        sink: brokk_bifrost_flow::value_flow::ValueFlowSinkId,
+        sink: brokk_bifrost_flow_lib::value_flow::ValueFlowSinkId,
     ) {
         self.strict_witnesses
             .borrow_mut()
@@ -3559,7 +6575,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
     fn prepare_value_type_witness(
         &self,
         source: &BoundSource,
-        sink: brokk_bifrost_flow::value_flow::ValueFlowSinkId,
+        sink: brokk_bifrost_flow_lib::value_flow::ValueFlowSinkId,
     ) {
         let chop = self.lenient_chop.borrow().clone();
         if self
@@ -3578,233 +6594,243 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         procedure: &DurableProcedureKey,
         request: &mut SemanticRequest<'_>,
     ) -> Result<Arc<ProcedurePartialFlows>, Self::Error> {
-        let projection_key = self.payload_flow_key(procedure, request)?;
-        let hits = Cell::new(0);
-        let request = RefCell::new(request);
-        let cached = read_shared(
-            self.workspace.analyzer(),
-            if self.barrier_chop.borrow().contains(procedure) {
-                &self.inputs.filtered_flows
+        self.checked_partial_flow_product(procedure, None, request)
+            .map(|product| product.0)
+            .map_err(SelectedFlowError::into_provider_error)
+    }
+
+    fn selected_empty_partial_flows(
+        &self,
+        procedure: &DurableProcedureKey,
+        expected: ExactProcedureIdentity,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<Option<(Arc<ProcedurePartialFlows>, ConditionalPartialFlows)>, Self::Error> {
+        let mut pair = || -> Result<_, SelectedFlowError> {
+            let (baseline, _, _) =
+                self.checked_partial_flow_product(procedure, Some(expected), request)?;
+            let partitions =
+                self.checked_projected_partial_flows(procedure, Some(expected), request)?;
+            Ok((baseline, partitions))
+        };
+        match pair() {
+            Ok(products) => Ok(Some(products)),
+            Err(SelectedFlowError::Changed) => Ok(None),
+            Err(SelectedFlowError::Provider(error)) => Err(error),
+        }
+    }
+
+    fn supports_call_frontier(&self) -> bool {
+        true
+    }
+
+    fn reserve_call_frontier(&self, bytes: usize) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.binder
+            .borrow()
+            .frontier_memory_budget()
+            .try_reserve(bytes.saturating_add(
+                brokk_bifrost_core::allocation_size::allocation_size(std::mem::size_of::<
+                    brokk_bifrost_core::execution_memory_budget::MemoryReservation,
+                >()),
+            ))
+            .ok()
+            .map(|reservation| Box::new(reservation) as Box<dyn std::any::Any + Send + Sync>)
+    }
+
+    fn reserve_call_decision(
+        &self,
+        decision: &ClosedCallDecision<TaintEdgeFunction>,
+        conversion_bytes: usize,
+    ) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        let mut heap = RetainedHeap::allocated();
+        decision.retained_heap_with(&mut heap, TaintEdgeFunction::retained_heap);
+        let bytes = heap
+            .bytes()
+            .saturating_add(std::mem::size_of::<ClosedCallDecision<TaintEdgeFunction>>())
+            .saturating_add(conversion_bytes);
+        self.binder
+            .borrow()
+            .frontier_memory_budget()
+            .try_reserve(bytes.saturating_add(
+                brokk_bifrost_core::allocation_size::allocation_size(std::mem::size_of::<
+                    brokk_bifrost_core::execution_memory_budget::MemoryReservation,
+                >()),
+            ))
+            .ok()
+            .map(|reservation| Box::new(reservation) as Box<dyn std::any::Any + Send + Sync>)
+    }
+
+    fn closed_call_candidates(
+        &self,
+        procedure: &DurableProcedureKey,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<ClosedCallCandidates, Self::Error> {
+        #[cfg(test)]
+        if self.test_force_ordinary || self.test_legacy_empty_inventory {
+            return Ok(ClosedCallCandidates::Empty);
+        }
+        let handle = self.procedure(procedure, request)?;
+        let candidates = handle.semantics().certified_calls();
+        if candidates.is_empty() {
+            return Ok(ClosedCallCandidates::SelectedEmpty(handle.exact_identity()));
+        }
+        Ok(ClosedCallCandidates::collect_exact(
+            self,
+            candidates.len(),
+            candidates.iter().map(|row| row.call()),
+        ))
+    }
+
+    fn projected_partial_flows_for_calls(
+        &self,
+        procedure: &DurableProcedureKey,
+        masks: CallProjectionMasks<'_>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<FrontierProjections<TaintEdgeFunction>, Self::Error> {
+        let served = self.procedure_entry(procedure, request)?;
+        let handle = served.handle.clone();
+        let all_exact = masks.ordinary.is_none_or(HashSet::is_empty);
+        if all_exact
+            && self.plan.value_flow().guard_projection_mode()
+                == GuardProjectionMode::LegacyAutomatic
+            && !self.barrier_chop.borrow().contains(procedure)
+            && !self.binder.borrow().has_conditional_sanitizers()
+            && !self.binder.borrow().has_guard_barriers()
+        {
+            let selected = self
+                .discovery
+                .selected_procedure_and_flows_handle(&handle, request)?;
+            self.announce_refinement_calls(&selected.procedure, request)?;
+            let origin = selected.origin;
+            let head = Arc::new(selected.flows);
+            let mut output = FrontierProjections::default();
+            if !output.hold(self, &head) {
+                return Ok(output);
+            }
+            output.baseline = Some(head.clone());
+            let receipt = if selected.procedure.exact_identity() == served.handle.exact_identity() {
+                self.retain_head_witness_selection(&served, origin, None, Some(masks))
             } else {
-                &self.inputs.partial_flows
-            },
-            &hits,
-            projection_key,
-            |f| f(request.borrow_mut().budget),
-            || {
-                let mut request_ref = request.borrow_mut();
-                let request = &mut **request_ref;
-                if self.barrier_chop.borrow().contains(procedure) {
-                    let handle = self.procedure(procedure, request)?;
-                    let mut fixpoint_request =
-                        request.staged_with_execution_budget(&self.execution_budget);
-                    let bypass = brokk_bifrost_flow::composition::LocalTransferDiscovery::bypasses_stored_flows(
-                        &self.discovery,
-                        &handle,
-                        &mut fixpoint_request,
-                    )?;
-                    self.discovery
-                        .require_outcome(&bypass, "barrier projection bypass")?;
-                    let outcome = if bypass.available_value().copied().unwrap_or(false) {
-                        self.discovery.procedure_snapshot(
-                            &handle,
-                            &OracleCallContext::empty(),
-                            &mut fixpoint_request,
-                        )?
-                    } else {
-                        file_local_procedure_relations(
-                            &handle,
-                            &OracleCallContext::empty(),
-                            &mut fixpoint_request,
-                        )
-                        .map_err(|error| {
-                            TaintPolicyCompileError::SemanticProvider(error.to_string())
-                        })?
-                    };
-                    self.discovery
-                        .require_outcome(&outcome, "barrier partial flows")?;
-                    let snapshot = outcome.available_value().ok_or_else(|| {
-                        TaintPolicyCompileError::SemanticUnavailable(
-                            "barrier partial-flow projection is unavailable".to_owned(),
-                        )
-                    })?;
-                    let _timing =
-                        brokk_bifrost_analysis::profiling::scope("taint.barriers.fixpoint");
-                    self.barrier_fixpoints.set(self.barrier_fixpoints.get() + 1);
-                    self.barrier_procedures
-                        .borrow_mut()
-                        .insert(procedure.clone());
-                    let overlay_cpu_start = ProjectionCounter::start();
-                    let filtered = compute_partial_flows_in_mode(
-                        &handle,
-                        snapshot,
-                        &[],
-                        &[],
-                        false,
-                        &[],
-                        &[],
-                        projection_key.2,
-                        &mut ProcedureBarrierFilter {
-                            provider: self,
-                            procedure: &handle,
-                        },
-                        &mut fixpoint_request,
-                    )?
-                    .partial;
-                    self.overlay_cost.record(overlay_cpu_start);
-                    let stored = self.inputs.partial_flows.borrow();
-                    let baseline = stored
-                        .get(&projection_key)
-                        .expect("the chop only names procedures read by the baseline search");
-                    let baseline = baseline.value();
-                    debug_assert!(
-                        filtered
-                            .flows
-                            .iter()
-                            .all(|flow| baseline.flows.iter().any(|original| baseline.ports
-                                [original.from.index()]
-                                == filtered.ports[flow.from.index()]
-                                && baseline.ports[original.to.index()]
-                                    == filtered.ports[flow.to.index()])),
-                        "barrier filtering only removes stored port flows"
-                    );
-                    drop(stored);
-                    let filtered = Arc::new(filtered);
-                    return Ok(filtered);
-                }
-                let baseline_cpu_start = ProjectionCounter::start();
-                let handle = self.procedure(procedure, request)?;
-                if projection_key.2 == GuardProjectionMode::PolicyProvedOnly {
-                    let mut fixpoint_request =
-                        request.staged_with_execution_budget(&self.execution_budget);
-                    let bypass = brokk_bifrost_flow::composition::LocalTransferDiscovery::bypasses_stored_flows(
-                        &self.discovery,
-                        &handle,
-                        &mut fixpoint_request,
-                    )?;
-                    self.discovery
-                        .require_outcome(&bypass, "policy-proved projection bypass")?;
-                    let outcome = if bypass.available_value().copied().unwrap_or(false) {
-                        self.discovery.procedure_snapshot(
-                            &handle,
-                            &OracleCallContext::empty(),
-                            &mut fixpoint_request,
-                        )?
-                    } else {
-                        file_local_procedure_relations(
-                            &handle,
-                            &OracleCallContext::empty(),
-                            &mut fixpoint_request,
-                        )
-                        .map_err(|error| {
-                            TaintPolicyCompileError::SemanticProvider(error.to_string())
-                        })?
-                    };
-                    self.discovery
-                        .require_outcome(&outcome, "policy-proved partial flows")?;
-                    let flows = brokk_bifrost_analysis::analyzer::semantic::partial_flow::partial_flows_from_projection_in_mode(
-                            &handle, Ok(outcome), projection_key.2, &mut fixpoint_request)
-                            .ok_or_else(|| TaintPolicyCompileError::SemanticUnavailable("unfiltered guard baseline cancelled".into()))?;
-                    self.baseline_reads_cost.record(baseline_cpu_start);
-                    self.computed.set(self.computed.get() + 1);
-                    self.announce_refinement_calls(&handle, request)?;
-                    return Ok(Arc::new(flows));
-                }
-                let selected = self
-                    .discovery
-                    .selected_procedure_and_flows_handle(&handle, request)?;
-                let flows = Arc::new(selected.flows);
-                self.baseline_reads_cost.record(baseline_cpu_start);
-                self.computed.set(self.computed.get() + 1);
-                self.announce_refinement_calls(&selected.procedure, request)?;
-                Ok(flows)
-            },
-            |_| true,
+                brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt::UNAVAILABLE
+            };
+            output.partitions.push((None, head, origin, receipt));
+            return Ok(output);
+        }
+        let digest = self.projection_identity(&handle, request)?;
+        let mut staged = request.staged_with_execution_budget(&self.execution_budget);
+        let bypass =
+            brokk_bifrost_flow_lib::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                &self.discovery,
+                &handle,
+                &mut staged,
+            )?;
+        self.discovery
+            .require_outcome(&bypass, "call frontier projection bypass")?;
+        // An ordinary member projection uses the workspace snapshot; all of
+        // its label partitions and witness products use the same call mask.
+        let kind = if bypass.available_value().copied().unwrap_or(false) || !all_exact {
+            PartitionSnapshotKind::WorkspaceProcedureSnapshot
+        } else {
+            PartitionSnapshotKind::FileLocalRelations
+        };
+        let origin = match kind {
+            PartitionSnapshotKind::WorkspaceProcedureSnapshot => PartialFlowOrigin::Workspace,
+            PartitionSnapshotKind::FileLocalRelations => PartialFlowOrigin::FileLocal,
+        };
+        let outcome = self.acquire_partition_snapshot(&handle, kind, &mut staged)?;
+        self.discovery
+            .require_outcome(&outcome, "call frontier partial flows")?;
+        let snapshot = outcome.available_value().ok_or_else(|| {
+            TaintPolicyCompileError::SemanticUnavailable(
+                "call frontier snapshot unavailable".into(),
+            )
+        })?;
+        let run = |kills: &[GuardEdgeKill], request: &mut SemanticRequest<'_>| {
+            compute_partial_flows_in_mode_with_call_masks(
+                &handle,
+                snapshot,
+                &[],
+                &[],
+                false,
+                &[],
+                kills,
+                self.plan.value_flow().guard_projection_mode(),
+                masks,
+                &mut FrontierBarrierFilter {
+                    filter: ProcedureBarrierFilter {
+                        provider: self,
+                        procedure: &handle,
+                    },
+                    enabled: !kills.is_empty()
+                        || self.barrier_chop.borrow().contains(procedure)
+                        || self.plan.value_flow().guard_projection_mode()
+                            == GuardProjectionMode::PolicyProvedOnly,
+                },
+                request,
+            )
+            .map(|flows| Arc::new(flows.partial))
+        };
+        let baseline = run(&[], &mut staged)?;
+        let mut output = FrontierProjections::default();
+        if !output.hold(self, &baseline) {
+            return Ok(output);
+        }
+        output.baseline = Some(baseline.clone());
+        if !self.binder.borrow().has_conditional_sanitizers()
+            && !self.binder.borrow().has_guard_barriers()
+        {
+            let receipt = self.retain_head_witness_selection(&served, origin, None, Some(masks));
+            output.partitions.push((None, baseline, origin, receipt));
+            return Ok(output);
+        }
+        let partitions = self.conditional_partitions_with_snapshot(
+            &handle,
+            digest,
+            kind,
+            Some(&outcome),
+            &mut staged,
         )?;
-        Ok(cached.clone())
+        if partitions.groups.is_empty() {
+            let receipt = self.retain_head_witness_selection(&served, origin, None, Some(masks));
+            output.partitions.push((None, baseline, origin, receipt));
+            return Ok(output);
+        }
+        let partition_count = partitions
+            .groups
+            .len()
+            .saturating_add(usize::from(partitions.baseline.is_some()));
+        let reservation_count = output
+            .reservations
+            .len()
+            .saturating_add(partitions.groups.len());
+        if !output.reserve_metadata(self, partition_count, reservation_count) {
+            return Ok(output);
+        }
+        let receipt =
+            self.retain_head_witness_selection(&served, origin, Some(&partitions), Some(masks));
+        if let Some(function) = partitions.baseline {
+            output
+                .partitions
+                .push((Some(function), baseline, origin, receipt));
+        }
+        for (function, kills) in partitions.groups {
+            let head = run(&kills, &mut staged)?;
+            if !output.hold(self, &head) {
+                return Ok(output);
+            }
+            output
+                .partitions
+                .push((Some(function), head, origin, receipt));
+        }
+        Ok(output)
     }
 
     fn projected_partial_flows(
         &self,
         procedure: &DurableProcedureKey,
         request: &mut SemanticRequest<'_>,
-    ) -> Result<Vec<(Option<TaintEdgeFunction>, Arc<ProcedurePartialFlows>)>, Self::Error> {
-        let projection_key = self.payload_flow_key(procedure, request)?;
-        let hits = Cell::new(0);
-        let request = RefCell::new(request);
-        let cached = read_shared(
-            self.workspace.analyzer(),
-            &self.inputs.conditional_partial,
-            &hits,
-            projection_key,
-            |f| f(request.borrow_mut().budget),
-            || {
-                let mut request_ref = request.borrow_mut();
-                let request = &mut **request_ref;
-                let baseline = self.partial_flows(procedure, request)?;
-                let handle = self.procedure(procedure, request)?;
-                let partitions = self.conditional_partitions(&handle)?;
-                if partitions.groups.is_empty() {
-                    return Ok(vec![(None, baseline)]);
-                }
-                let mut projected = Vec::new();
-                if let Some(function) = partitions.baseline {
-                    projected.push((Some(function), baseline.clone()));
-                }
-                let mut fixpoint_request =
-                    request.staged_with_execution_budget(&self.execution_budget);
-                let bypass =
-                    brokk_bifrost_flow::composition::LocalTransferDiscovery::bypasses_stored_flows(
-                        &self.discovery,
-                        &handle,
-                        &mut fixpoint_request,
-                    )?;
-                self.discovery
-                    .require_outcome(&bypass, "conditional projection bypass")?;
-                let outcome = if bypass.available_value().copied().unwrap_or(false) {
-                    self.discovery.procedure_snapshot(
-                        &handle,
-                        &OracleCallContext::empty(),
-                        &mut fixpoint_request,
-                    )?
-                } else {
-                    file_local_procedure_relations(
-                        &handle,
-                        &OracleCallContext::empty(),
-                        &mut fixpoint_request,
-                    )
-                    .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
-                };
-                for (function, kills) in partitions.groups {
-                    let partial = if let Some(snapshot) = outcome.available_value() {
-                        compute_partial_flows_in_mode(
-                            &handle,
-                            snapshot,
-                            &[],
-                            &[],
-                            false,
-                            &[],
-                            &kills,
-                            self.plan.value_flow().guard_projection_mode(),
-                            &mut ProcedureBarrierFilter {
-                                provider: self,
-                                procedure: &handle,
-                            },
-                            &mut fixpoint_request,
-                        )?
-                        .partial
-                    } else {
-                        (*baseline).clone().with_failed_projection(
-                            "conditional sanitizer projection unavailable".into(),
-                        )
-                    };
-                    projected.push((Some(function), Arc::new(partial)));
-                }
-                Ok(projected)
-            },
-            |_| true,
-        )?;
-        Ok(cached.clone())
+    ) -> Result<ConditionalPartialFlows, Self::Error> {
+        self.checked_projected_partial_flows(procedure, None, request)
+            .map_err(SelectedFlowError::into_provider_error)
     }
 
     fn interior_flows(
@@ -3815,8 +6841,31 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         witnesses: bool,
         request: &mut SemanticRequest<'_>,
     ) -> Result<InteriorFlows, Self::Error> {
-        self.source_root_interiors(procedure, seeds, observations, witnesses, request)
-            .map(brokk_bifrost_flow::composition::merge_interior_source_products)
+        #[cfg(test)]
+        if self.test_force_ordinary {
+            let ordinary = self.test_ordinary_calls(procedure, request)?;
+            return self
+                .source_root_interiors(
+                    procedure,
+                    seeds,
+                    observations,
+                    witnesses,
+                    CallProjectionMasks {
+                        ordinary: Some(&ordinary),
+                    },
+                    request,
+                )
+                .map(brokk_bifrost_flow_lib::composition::merge_interior_source_products);
+        }
+        self.source_root_interiors(
+            procedure,
+            seeds,
+            observations,
+            witnesses,
+            CallProjectionMasks::default(),
+            request,
+        )
+        .map(brokk_bifrost_flow_lib::composition::merge_interior_source_products)
     }
 
     fn projected_interior_flows(
@@ -3827,54 +6876,59 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         witnesses: bool,
         request: &mut SemanticRequest<'_>,
     ) -> Result<Vec<(Option<TaintEdgeFunction>, InteriorFlows)>, Self::Error> {
-        let handle = self.procedure(procedure, request)?;
-        handle
-            .validate_durable_locator(procedure)
-            .map_err(TaintPolicyCompileError::CandidateLocatorRefusal)?;
-        let partitions = self.conditional_partitions(&handle)?;
-        if partitions.groups.is_empty() {
-            return Ok(self
-                .source_root_interiors(procedure, seeds, observations, witnesses, request)?
-                .into_iter()
-                .map(|flows| (None, flows))
-                .collect());
-        }
-        let mut projected = Vec::new();
-        if let Some(function) = partitions.baseline {
-            projected.extend(
-                self.source_root_interiors(procedure, seeds, observations, witnesses, request)?
-                    .into_iter()
-                    .map(|flows| (Some(function.clone()), flows)),
-            );
-        }
-        let outcome =
-            self.discovery
-                .procedure_snapshot(&handle, &OracleCallContext::empty(), request)?;
-        for (function, kills) in partitions.groups {
-            let flows = if let Some(snapshot) = outcome.available_value() {
-                brokk_bifrost_flow::composition::interior_source_root_products(
-                    self,
-                    handle.clone(),
-                    snapshot,
+        #[cfg(test)]
+        if self.test_force_ordinary {
+            let ordinary = self.test_ordinary_calls(procedure, request)?;
+            return self
+                .projected_interior_flows_masked(
+                    procedure,
                     seeds,
                     observations,
                     witnesses,
-                    &kills,
-                    &self.execution_budget,
+                    InteriorProjection {
+                        masks: CallProjectionMasks {
+                            ordinary: Some(&ordinary),
+                        },
+                        charge: false,
+                    },
                     request,
-                )?
-            } else {
-                vec![
-                    brokk_bifrost_flow::composition::unavailable_snapshot_interior(
-                        handle.clone(),
-                        SemanticInputStatus::from_outcome(&outcome),
-                        "conditional sanitizer projection unavailable",
-                    ),
-                ]
-            };
-            projected.extend(flows.into_iter().map(|flow| (Some(function.clone()), flow)));
+                )
+                .map(|products| products.partitions);
         }
-        Ok(projected)
+        self.projected_interior_flows_masked(
+            procedure,
+            seeds,
+            observations,
+            witnesses,
+            InteriorProjection {
+                masks: CallProjectionMasks::default(),
+                charge: false,
+            },
+            request,
+        )
+        .map(|result| result.partitions)
+    }
+
+    fn projected_interior_flows_for_calls(
+        &self,
+        procedure: &DurableProcedureKey,
+        seeds: &[InteriorSeed],
+        observations: &[InteriorObservation],
+        witnesses: bool,
+        masks: CallProjectionMasks<'_>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<FrontierInteriors<TaintEdgeFunction>, Self::Error> {
+        self.projected_interior_flows_masked(
+            procedure,
+            seeds,
+            observations,
+            witnesses,
+            InteriorProjection {
+                masks,
+                charge: true,
+            },
+            request,
+        )
     }
 
     fn stored_interior_flows(
@@ -3885,8 +6939,31 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         witnesses: bool,
         request: &mut SemanticRequest<'_>,
     ) -> Result<InteriorFlows, Self::Error> {
-        self.stored_source_root_interiors(procedure, seeds, observations, witnesses, request)
-            .map(brokk_bifrost_flow::composition::merge_interior_source_products)
+        #[cfg(test)]
+        if self.test_force_ordinary {
+            let ordinary = self.test_ordinary_calls(procedure, request)?;
+            return self
+                .stored_source_root_interiors(
+                    procedure,
+                    seeds,
+                    observations,
+                    witnesses,
+                    CallProjectionMasks {
+                        ordinary: Some(&ordinary),
+                    },
+                    request,
+                )
+                .map(brokk_bifrost_flow_lib::composition::merge_interior_source_products);
+        }
+        self.stored_source_root_interiors(
+            procedure,
+            seeds,
+            observations,
+            witnesses,
+            CallProjectionMasks::default(),
+            request,
+        )
+        .map(brokk_bifrost_flow_lib::composition::merge_interior_source_products)
     }
 
     fn projected_stored_interior_flows(
@@ -3897,72 +6974,193 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         witnesses: bool,
         request: &mut SemanticRequest<'_>,
     ) -> Result<Vec<(Option<TaintEdgeFunction>, InteriorFlows)>, Self::Error> {
-        let handle = self.procedure(procedure, request)?;
-        handle
-            .validate_durable_locator(procedure)
-            .map_err(TaintPolicyCompileError::CandidateLocatorRefusal)?;
-        let partitions = self.conditional_partitions(&handle)?;
-        if partitions.groups.is_empty() {
-            return Ok(self
-                .stored_source_root_interiors(procedure, seeds, observations, witnesses, request)?
-                .into_iter()
-                .map(|flows| (None, flows))
-                .collect());
-        }
-        let mut projected = Vec::new();
-        if let Some(function) = partitions.baseline {
-            projected.extend(
-                self.stored_source_root_interiors(
+        #[cfg(test)]
+        if self.test_force_ordinary {
+            let ordinary = self.test_ordinary_calls(procedure, request)?;
+            return self
+                .projected_stored_interior_flows_masked(
                     procedure,
                     seeds,
                     observations,
                     witnesses,
+                    InteriorProjection {
+                        masks: CallProjectionMasks {
+                            ordinary: Some(&ordinary),
+                        },
+                        charge: false,
+                    },
                     request,
-                )?
-                .into_iter()
-                .map(|flows| (Some(function.clone()), flows)),
-            );
+                )
+                .map(|products| products.partitions);
         }
-        let bypass =
-            brokk_bifrost_flow::composition::LocalTransferDiscovery::bypasses_stored_flows(
-                &self.discovery,
-                &handle,
-                request,
-            )?;
-        self.discovery
-            .require_outcome(&bypass, "conditional stored interior projection")?;
-        let outcome = if bypass.available_value().copied().unwrap_or(false) {
-            self.discovery
-                .procedure_snapshot(&handle, &OracleCallContext::empty(), request)?
-        } else {
-            file_local_procedure_relations(&handle, &OracleCallContext::empty(), request)
-                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
+        self.projected_stored_interior_flows_masked(
+            procedure,
+            seeds,
+            observations,
+            witnesses,
+            InteriorProjection {
+                masks: CallProjectionMasks::default(),
+                charge: false,
+            },
+            request,
+        )
+        .map(|result| result.partitions)
+    }
+
+    fn projected_stored_interior_flows_for_calls(
+        &self,
+        procedure: &DurableProcedureKey,
+        seeds: &[InteriorSeed],
+        observations: &[InteriorObservation],
+        witnesses: bool,
+        masks: CallProjectionMasks<'_>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<FrontierInteriors<TaintEdgeFunction>, Self::Error> {
+        self.projected_stored_interior_flows_masked(
+            procedure,
+            seeds,
+            observations,
+            witnesses,
+            InteriorProjection {
+                masks,
+                charge: true,
+            },
+            request,
+        )
+    }
+
+    fn projected_head_witness_flows(
+        &self,
+        procedure: &DurableProcedureKey,
+        seeds: &[InteriorSeed],
+        observations: &[InteriorObservation],
+        origin: PartialFlowOrigin,
+        receipt: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+        partition_ordinal: usize,
+        partition_function: Option<&TaintEdgeFunction>,
+        masks: Option<CallProjectionMasks<'_>>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<Option<FrontierInteriors<TaintEdgeFunction>>, Self::Error> {
+        use brokk_bifrost_flow_lib::taint::compose::HeadReplayFailure;
+        if self.head_replay_failure(receipt) == Some(HeadReplayFailure::Budget) {
+            return Ok(Some(FrontierInteriors {
+                refused: true,
+                ..FrontierInteriors::default()
+            }));
+        }
+        let Some(index) = receipt.index() else {
+            return Ok(None);
         };
-        for (function, kills) in partitions.groups {
-            let flows = if let Some(snapshot) = outcome.available_value() {
-                brokk_bifrost_flow::composition::interior_source_root_products(
-                    self,
-                    handle.clone(),
-                    snapshot,
-                    seeds,
-                    observations,
-                    witnesses,
-                    &kills,
-                    &self.execution_budget,
-                    request,
-                )?
-            } else {
-                vec![
-                    brokk_bifrost_flow::composition::unavailable_snapshot_interior(
-                        handle.clone(),
-                        SemanticInputStatus::from_outcome(&outcome),
-                        "conditional sanitizer witness projection unavailable",
-                    ),
-                ]
-            };
-            projected.extend(flows.into_iter().map(|flow| (Some(function.clone()), flow)));
+        let Some(selection) = self.inputs.head_witness_selections.pin_receipt(index) else {
+            return Ok(
+                if self.head_replay_failure(receipt) == Some(HeadReplayFailure::Budget) {
+                    Some(FrontierInteriors {
+                        refused: true,
+                        ..FrontierInteriors::default()
+                    })
+                } else {
+                    None
+                },
+            );
+        };
+        if selection.origin != origin
+            || selection.ordinary_mask.as_ref().map(|mask| mask.as_ref())
+                != masks.map(|mask| mask.ordinary)
+        {
+            return Ok(None);
         }
-        Ok(projected)
+        let served = self.procedure_entry(procedure, request)?;
+        if served.handle.exact_identity() != selection.identity {
+            return Ok(None);
+        }
+
+        let (function, kills): (Option<&TaintEdgeFunction>, &[GuardEdgeKill]) =
+            match selection.recipe.as_deref() {
+                None if partition_ordinal == 0 => (None, &[]),
+                None => return Ok(None),
+                Some(recipe) => {
+                    let baseline = usize::from(recipe.baseline.is_some());
+                    if partition_ordinal < baseline {
+                        (recipe.baseline.as_ref(), &[])
+                    } else {
+                        let Some((function, kills)) =
+                            recipe.groups.get(partition_ordinal - baseline)
+                        else {
+                            return Ok(None);
+                        };
+                        (Some(function), kills)
+                    }
+                }
+            };
+        if function != partition_function {
+            return Ok(None);
+        }
+        let charge = masks.is_some();
+        let masks = masks.unwrap_or_default();
+        let handle = served.handle.clone();
+        let local;
+        let workspace;
+        let outcome = match origin {
+            PartialFlowOrigin::FileLocal => {
+                local = self.local_witness_snapshot(&handle, request)?;
+                &local.outcome
+            }
+            PartialFlowOrigin::Workspace => {
+                workspace = self.discovery.procedure_snapshot(
+                    &handle,
+                    &OracleCallContext::empty(),
+                    request,
+                )?;
+                &workspace
+            }
+        };
+        let flows = if let Some(snapshot) = outcome.available_value() {
+            brokk_bifrost_flow_lib::composition::interior_source_root_products(
+                &PolicyMaskedInterior {
+                    provider: self,
+                    masks,
+                },
+                handle,
+                snapshot,
+                seeds,
+                observations,
+                true,
+                kills,
+                &self.execution_budget,
+                request,
+            )?
+        } else {
+            vec![
+                brokk_bifrost_flow_lib::composition::unavailable_snapshot_interior(
+                    handle,
+                    SemanticInputStatus::from_outcome(outcome),
+                    "selected witness relations unavailable",
+                ),
+            ]
+        };
+        let mut output = FrontierInteriors::default();
+        self.append_frontier_interiors(&mut output, function.cloned(), flows, charge);
+        Ok(Some(output))
+    }
+
+    fn same_head_replay_receipt(
+        &self,
+        left: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+        right: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+    ) -> bool {
+        self.inputs.same_head_receipt(left, &self.inputs, right)
+    }
+
+    fn head_replay_failure(
+        &self,
+        receipt: brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt,
+    ) -> Option<brokk_bifrost_flow_lib::taint::compose::HeadReplayFailure> {
+        #[cfg(test)]
+        if receipt == brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt::BUDGET_REFUSED {
+            self.test_refused_receipt_consults
+                .set(self.test_refused_receipt_consults.get() + 1);
+        }
+        self.inputs.head_receipt_failure(receipt)
     }
 
     fn dispatch(
@@ -3970,40 +7168,35 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         call: &DurableCallSiteKey,
         request: &mut SemanticRequest<'_>,
     ) -> Result<(Dispatch, Option<CallModel>), Self::Error> {
-        let selected = self.procedure(&call.0, request)?;
-        selected
-            .validate_durable_locator(&call.0)
-            .map_err(TaintPolicyCompileError::CandidateLocatorRefusal)?;
-        let exact_call = (selected.exact_identity(), call.1);
-        let key = (self.policy.clone(), exact_call);
-        // The run memo outlives each batch's discovery materialization.
-        // Admitted hits replay the fill's reads; rejected entries recompute
-        // under the consuming request's ledger.
-        let request = RefCell::new(request);
-        let memoized = read_shared(
-            self.workspace.analyzer(),
-            &self.memo.dispatches,
-            &self.memo.hits.dispatches,
-            key,
-            |f| f(request.borrow_mut().budget),
-            || {
-                let memoized = self.dispatch_uncached(call, &mut request.borrow_mut())?;
-                self.dispatches_made.set(self.dispatches_made.get() + 1);
-                Ok::<_, TaintPolicyCompileError>(memoized)
-            },
-            // Keep dispatches for later batches whose dependencies remain
-            // resident, avoiding repeated work when admission succeeds (#9095).
-            |_| true,
-        )?;
-        let (record, boundaries) = &memoized.record;
-        self.record_dispatch(record, boundaries);
-        // `authored_models` reads every dispatched call's model.
-        let answer = (memoized.dispatch.clone(), memoized.model.clone());
-        self.inputs
-            .models
-            .borrow_mut()
-            .insert(exact_call, memoized.0);
-        Ok(answer)
+        let decision = self.selected_call_decision(call, None, request)?;
+        Ok((decision.dispatch, decision.model))
+    }
+
+    fn resolve_closed_call(
+        &self,
+        call: &DurableCallSiteKey,
+        scalar_head: &ProcedurePartialFlows,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<ClosedCallDecision<TaintEdgeFunction>, Self::Error> {
+        #[cfg(test)]
+        let first_decision = self
+            .test_first_closed_decision_live_receipts
+            .get()
+            .is_none();
+        #[cfg(test)]
+        if first_decision {
+            self.test_first_closed_decision_live_receipts
+                .set(Some(self.inputs.head_witness_selections.live_count()));
+        }
+        let decision = self.selected_call_decision(call, Some(scalar_head), request)?;
+        #[cfg(test)]
+        if first_decision {
+            self.test_first_closed_decision_exact.set(Some(matches!(
+                &decision.transfer,
+                ClosedCallTransfer::Exact(_)
+            )));
+        }
+        Ok(decision)
     }
 
     fn callers(
@@ -4014,7 +7207,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         CallStructureProvider::callers(
             &self.discovery,
             |call, answer| {
-                brokk_bifrost_flow::composition::CallModelSource::covers_caller_candidate(
+                brokk_bifrost_flow_lib::composition::CallModelSource::covers_caller_candidate(
                     self, call, answer,
                 )
             },
@@ -4069,7 +7262,33 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                 call.1
             ))
         })?;
-        Ok(brokk_bifrost_flow::composition::fallback_ports(row))
+        Ok(brokk_bifrost_flow_lib::composition::fallback_ports(row))
+    }
+
+    fn openness_for_calls(
+        &self,
+        procedure: &DurableProcedureKey,
+        reached: &HashSet<CallSiteId>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<Openness, Self::Error> {
+        #[cfg(test)]
+        if self.test_force_ordinary {
+            return self.decide_openness(procedure, None, request);
+        }
+        self.decide_openness(procedure, Some(reached), request)
+    }
+
+    fn missing_return_openness(
+        &self,
+        procedure: &DurableProcedureKey,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<Openness, Self::Error> {
+        brokk_bifrost_flow_lib::composition::missing_return_openness(
+            &self.discovery,
+            self,
+            procedure,
+            request,
+        )
     }
 
     fn openness(
@@ -4079,9 +7298,16 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
     ) -> Result<Openness, Self::Error> {
         let projection_key = self.payload_flow_key(procedure, request)?;
         let hits = Cell::new(0);
+        let staged_stopped = Cell::new(false);
         let request = RefCell::new(request);
-        let cached = read_shared(
+        let cached = read_shared_entry(
             self.workspace.analyzer(),
+            "openness_memo",
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+            #[cfg(any(test, feature = "test-support"))]
+            self.inputs.scope_owner.0,
+            #[cfg(any(test, feature = "test-support"))]
+            self.scope_reader,
             &self.inputs.openness_memo,
             &hits,
             projection_key,
@@ -4089,10 +7315,28 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
             || {
                 let mut request_ref = request.borrow_mut();
                 let request = &mut **request_ref;
-                let openness = self.decide_openness(procedure, request)?;
+                let openness = self.decide_openness(procedure, None, request)?;
+                if request
+                    .staged_with_execution_budget(&self.execution_budget)
+                    .stop_observed()
+                {
+                    staged_stopped.set(true);
+                }
                 Ok(openness)
             },
-            |_| true,
+            |entry| {
+                !staged_stopped.get()
+                    && !matches!(
+                        entry.value(),
+                        Openness::Open {
+                            cause:
+                                brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Operational(
+                                    _
+                                ),
+                            ..
+                        }
+                    )
+            },
         )?;
         Ok(cached.clone())
     }
@@ -4129,6 +7373,26 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         endpoints.extend(self.binder.borrow().entry_points_in(procedure));
         let (mut answer, sources, unjudged) =
             self.binder.borrow().procedure_endpoints(endpoints)?;
+        #[cfg(test)]
+        if let Some((call, location)) = &self.test_location_source
+            && let Some(source) = answer.sources.iter_mut().find(|source| {
+                source.point.procedure().exact_identity() == call.0
+                    && source
+                        .point
+                        .procedure()
+                        .semantics()
+                        .call_site(call.1)
+                        .is_some_and(|row| row.point == source.point.id())
+            })
+        {
+            source.carrier = ValueFlowCarrier::Location(Box::new(location.clone()));
+            source.phase =
+                brokk_bifrost_flow_lib::value_flow::ValueFlowObservationPhase::BeforeEffects;
+            source.selected_entry = None;
+            source.evidence = brokk_bifrost_flow_lib::taint::compose::EndpointEvidence::Known(
+                HopQuality::CERTAIN,
+            );
+        }
         self.inputs.frontier_sources.borrow_mut().extend(sources);
         self.inputs
             .unjudged
@@ -4165,7 +7429,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                 .find(|cause| {
                     matches!(
                         cause,
-                        brokk_bifrost_flow::taint::compose::IncompleteCause::Operational(_)
+                        brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Operational(_)
                     )
                 })
                 .or_else(|| causes.first().copied())
@@ -4178,11 +7442,11 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         if causes.iter().any(|cause| {
             matches!(
                 cause,
-                brokk_bifrost_flow::taint::compose::IncompleteCause::Operational(_)
+                brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Operational(_)
             )
         }) {
             causes.retain(|cause| {
-                *cause != brokk_bifrost_flow::taint::compose::IncompleteCause::Content
+                *cause != brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Content
             });
         }
 
@@ -4211,6 +7475,12 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         );
         let quality = read_shared(
             self.workspace.analyzer(),
+            "evidence",
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+            #[cfg(any(test, feature = "test-support"))]
+            self.memo.scope_owner.0,
+            #[cfg(any(test, feature = "test-support"))]
+            self.scope_reader,
             &self.memo.evidence,
             &self.memo.hits.evidence,
             key,
@@ -4283,9 +7553,7 @@ impl PolicyCompositionProvider<'_> {
                     let outcome = self
                         .workspace
                         .materialize_program_semantics(&file, request)
-                        .map_err(|error| {
-                            TaintPolicyCompileError::SemanticProvider(error.to_string())
-                        })?;
+                        .map_err(TaintPolicyCompileError::semantic_provider)?;
                     if !outcome.is_complete() {
                         note("Go entry semantic artifact incomplete");
                     }
@@ -4325,6 +7593,373 @@ impl PolicyCompositionProvider<'_> {
         Ok((roots, causes))
     }
 
+    fn selected_call_decision(
+        &self,
+        call: &DurableCallSiteKey,
+        scalar_head: Option<&ProcedurePartialFlows>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<ClosedCallDecision<TaintEdgeFunction>, TaintPolicyCompileError> {
+        let selected = self.procedure(&call.0, request)?;
+        selected
+            .validate_durable_locator(&call.0)
+            .map_err(TaintPolicyCompileError::CandidateLocatorRefusal)?;
+        let exact_call = (selected.exact_identity(), call.1);
+        let key = (self.policy.clone(), exact_call);
+        // The run memo outlives each batch's discovery materialization.
+        // Admitted hits replay the fill's reads; rejected entries recompute
+        // under the consuming request's ledger.
+        let request = RefCell::new(request);
+        let memoized = read_shared(
+            self.workspace.analyzer(),
+            "dispatches",
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+            #[cfg(any(test, feature = "test-support"))]
+            self.memo.scope_owner.0,
+            #[cfg(any(test, feature = "test-support"))]
+            self.scope_reader,
+            &self.memo.dispatches,
+            &self.memo.hits.dispatches,
+            key,
+            |f| f(request.borrow_mut().budget),
+            || {
+                #[cfg(test)]
+                self.test_dispatch_builds
+                    .set(self.test_dispatch_builds.get() + 1);
+                #[allow(unused_mut)]
+                let mut memoized = self.dispatch_uncached(call, &mut request.borrow_mut())?;
+                #[cfg(test)]
+                if self.test_dispatch_budget_stop.get() {
+                    use brokk_bifrost_analysis::analyzer::semantic::SemanticBudgetDimension;
+                    use brokk_bifrost_flow_lib::taint::compose::{
+                        BudgetLane, IncompleteCause, OperationalCause,
+                    };
+                    request
+                        .borrow_mut()
+                        .budget
+                        .note_external_stop(SemanticBudgetDimension::NestedEntries);
+                    memoized.dispatch.completeness = Completeness::Incomplete {
+                        cause: IncompleteCause::Operational(OperationalCause::Budget(
+                            BudgetLane::Semantic,
+                        )),
+                        reason: "test semantic budget stop".into(),
+                    };
+                }
+                self.dispatches_made.set(self.dispatches_made.get() + 1);
+                Ok::<_, TaintPolicyCompileError>(memoized)
+            },
+            // Keep dispatches for later batches whose dependencies remain
+            // resident, avoiding repeated work when admission succeeds (#9095).
+            |_| true,
+        )?;
+        let (record, boundaries) = &memoized.record;
+        self.record_dispatch(record, boundaries);
+        let normal = brokk_bifrost_analysis::analyzer::semantic::closed_call_transfer(
+            record.handle.procedure().semantics().certified_call(call.1),
+            brokk_bifrost_analysis::analyzer::semantic::CallContinuationKind::Normal,
+        );
+        let exact = scalar_head.is_some_and(|flows| {
+            flows.outcome == PartialFlowOutcome::Complete
+                && memoized.exact_eligible
+                && permits_closed_call(
+                    self.inputs.store_calls.contains(&exact_call),
+                    &memoized.dispatch.completeness,
+                )
+                && normal.as_ref().is_some_and(|transfer| {
+                    brokk_bifrost_flow_lib::taint::compose::closed_call_ports_covered(
+                        call.1,
+                        transfer,
+                        &flows.ports,
+                    )
+                })
+        });
+        let exceptional = if exact {
+            brokk_bifrost_analysis::analyzer::semantic::closed_call_transfer(
+                record.handle.procedure().semantics().certified_call(call.1),
+                brokk_bifrost_analysis::analyzer::semantic::CallContinuationKind::Exceptional,
+            )
+        } else {
+            None
+        };
+        let dispatch = memoized.dispatch.clone();
+        let model = memoized.model.clone();
+        let transfer = if exact {
+            // Scalar exactness does not rely on the ordinary authored model.
+            // The decision still carries that model for a member/writeback lane;
+            // the shared search records its provenance when that lane uses it.
+            self.inputs.models.borrow_mut().remove(&exact_call);
+            ClosedCallTransfer::Exact(normal.expect("exact requires a normal certificate"))
+        } else {
+            self.inputs
+                .models
+                .borrow_mut()
+                .insert(exact_call, memoized.0);
+            ClosedCallTransfer::Ordinary
+        };
+        Ok(ClosedCallDecision {
+            transfer,
+            exceptional,
+            dispatch,
+            model,
+        })
+    }
+
+    fn append_frontier_interiors(
+        &self,
+        output: &mut FrontierInteriors<TaintEdgeFunction>,
+        function: Option<TaintEdgeFunction>,
+        flows: Vec<InteriorFlows>,
+        charge: bool,
+    ) -> bool {
+        if charge {
+            let partition_count = output.partitions.len().saturating_add(flows.len());
+            let reservation_count = output.reservations.len().saturating_add(flows.len());
+            if !output.reserve_metadata(self, partition_count, reservation_count) {
+                return false;
+            }
+        }
+        for flow in flows {
+            if charge && !output.hold(self, &flow) {
+                return false;
+            }
+            output.partitions.push((function.clone(), flow));
+        }
+        true
+    }
+
+    fn projected_interior_flows_masked(
+        &self,
+        procedure: &DurableProcedureKey,
+        seeds: &[InteriorSeed],
+        observations: &[InteriorObservation],
+        witnesses: bool,
+        projection: InteriorProjection<'_>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<FrontierInteriors<TaintEdgeFunction>, TaintPolicyCompileError> {
+        let InteriorProjection { masks, charge } = projection;
+        let mut output = FrontierInteriors::default();
+        let handle = self.procedure(procedure, request)?;
+        handle
+            .validate_durable_locator(procedure)
+            .map_err(TaintPolicyCompileError::CandidateLocatorRefusal)?;
+        if !self.binder.borrow().has_conditional_sanitizers()
+            && !self.binder.borrow().has_guard_barriers()
+        {
+            let flows = self.source_root_interiors(
+                procedure,
+                seeds,
+                observations,
+                witnesses,
+                masks,
+                request,
+            )?;
+            self.append_frontier_interiors(&mut output, None, flows, charge);
+            return Ok(output);
+        }
+        let digest = self.projection_identity(&handle, request)?;
+        let kind = PartitionSnapshotKind::WorkspaceProcedureSnapshot;
+        let has_values_gap = handle
+            .semantics()
+            .logical_gaps()
+            .any(|gap| gap.base.capability == SemanticCapability::Values);
+        let pre_outcome = if has_values_gap {
+            Some(self.acquire_partition_snapshot(&handle, kind, request)?)
+        } else {
+            None
+        };
+        let partitions = self.conditional_partitions_with_snapshot(
+            &handle,
+            digest,
+            kind,
+            pre_outcome.as_ref(),
+            request,
+        )?;
+        if partitions.groups.is_empty() {
+            let flows = self.source_root_interiors(
+                procedure,
+                seeds,
+                observations,
+                witnesses,
+                masks,
+                request,
+            )?;
+            self.append_frontier_interiors(&mut output, None, flows, charge);
+            return Ok(output);
+        }
+        if let Some(function) = partitions.baseline {
+            let flows = self.source_root_interiors(
+                procedure,
+                seeds,
+                observations,
+                witnesses,
+                masks,
+                request,
+            )?;
+            if !self.append_frontier_interiors(&mut output, Some(function), flows, charge) {
+                return Ok(output);
+            }
+        }
+        let outcome = match pre_outcome {
+            Some(outcome) => outcome,
+            None => self.acquire_partition_snapshot(&handle, kind, request)?,
+        };
+        for (function, kills) in partitions.groups {
+            let flows = if let Some(snapshot) = outcome.available_value() {
+                brokk_bifrost_flow_lib::composition::interior_source_root_products(
+                    &PolicyMaskedInterior {
+                        provider: self,
+                        masks,
+                    },
+                    handle.clone(),
+                    snapshot,
+                    seeds,
+                    observations,
+                    witnesses,
+                    &kills,
+                    &self.execution_budget,
+                    request,
+                )?
+            } else {
+                vec![
+                    brokk_bifrost_flow_lib::composition::unavailable_snapshot_interior(
+                        handle.clone(),
+                        SemanticInputStatus::from_outcome(&outcome),
+                        "conditional sanitizer projection unavailable",
+                    ),
+                ]
+            };
+            if !self.append_frontier_interiors(&mut output, Some(function), flows, charge) {
+                return Ok(output);
+            }
+        }
+        Ok(output)
+    }
+
+    fn projected_stored_interior_flows_masked(
+        &self,
+        procedure: &DurableProcedureKey,
+        seeds: &[InteriorSeed],
+        observations: &[InteriorObservation],
+        witnesses: bool,
+        projection: InteriorProjection<'_>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<FrontierInteriors<TaintEdgeFunction>, TaintPolicyCompileError> {
+        let InteriorProjection { masks, charge } = projection;
+        let mut output = FrontierInteriors::default();
+        let handle = self.procedure(procedure, request)?;
+        handle
+            .validate_durable_locator(procedure)
+            .map_err(TaintPolicyCompileError::CandidateLocatorRefusal)?;
+        if !self.binder.borrow().has_conditional_sanitizers()
+            && !self.binder.borrow().has_guard_barriers()
+        {
+            let flows = self.stored_source_root_interiors(
+                procedure,
+                seeds,
+                observations,
+                witnesses,
+                masks,
+                request,
+            )?;
+            self.append_frontier_interiors(&mut output, None, flows, charge);
+            return Ok(output);
+        }
+        let digest = self.projection_identity(&handle, request)?;
+        let bypass =
+            brokk_bifrost_flow_lib::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                &self.discovery,
+                &handle,
+                request,
+            )?;
+        self.discovery
+            .require_outcome(&bypass, "conditional stored interior projection")?;
+        let bypass_value = bypass.available_value().copied().unwrap_or(false);
+        debug_assert!(
+            digest.is_some() || !bypass_value,
+            "None projection digest must not bypass stored flows"
+        );
+        let masked = masks.ordinary.is_some_and(|calls| !calls.is_empty());
+        let kind = if bypass_value || masked {
+            PartitionSnapshotKind::WorkspaceProcedureSnapshot
+        } else {
+            PartitionSnapshotKind::FileLocalRelations
+        };
+        let has_values_gap = handle
+            .semantics()
+            .logical_gaps()
+            .any(|gap| gap.base.capability == SemanticCapability::Values);
+        let pre_outcome = if has_values_gap {
+            Some(self.acquire_partition_snapshot(&handle, kind, request)?)
+        } else {
+            None
+        };
+        let partitions = self.conditional_partitions_with_snapshot(
+            &handle,
+            digest,
+            kind,
+            pre_outcome.as_ref(),
+            request,
+        )?;
+        if partitions.groups.is_empty() {
+            let flows = self.stored_source_root_interiors(
+                procedure,
+                seeds,
+                observations,
+                witnesses,
+                masks,
+                request,
+            )?;
+            self.append_frontier_interiors(&mut output, None, flows, charge);
+            return Ok(output);
+        }
+        if let Some(function) = partitions.baseline {
+            let flows = self.stored_source_root_interiors(
+                procedure,
+                seeds,
+                observations,
+                witnesses,
+                masks,
+                request,
+            )?;
+            if !self.append_frontier_interiors(&mut output, Some(function), flows, charge) {
+                return Ok(output);
+            }
+        }
+        let outcome = match pre_outcome {
+            Some(outcome) => outcome,
+            None => self.acquire_partition_snapshot(&handle, kind, request)?,
+        };
+        for (function, kills) in partitions.groups {
+            let flows = if let Some(snapshot) = outcome.available_value() {
+                brokk_bifrost_flow_lib::composition::interior_source_root_products(
+                    &PolicyMaskedInterior {
+                        provider: self,
+                        masks,
+                    },
+                    handle.clone(),
+                    snapshot,
+                    seeds,
+                    observations,
+                    witnesses,
+                    &kills,
+                    &self.execution_budget,
+                    request,
+                )?
+            } else {
+                vec![
+                    brokk_bifrost_flow_lib::composition::unavailable_snapshot_interior(
+                        handle.clone(),
+                        SemanticInputStatus::from_outcome(&outcome),
+                        "conditional sanitizer witness projection unavailable",
+                    ),
+                ]
+            };
+            if !self.append_frontier_interiors(&mut output, Some(function), flows, charge) {
+                return Ok(output);
+            }
+        }
+        Ok(output)
+    }
+
     /// Dispatch one call the run memo does not hold: resolve it, decide its
     /// models, and bind each candidate.
     fn dispatch_uncached(
@@ -4333,14 +7968,40 @@ impl PolicyCompositionProvider<'_> {
         request: &mut SemanticRequest<'_>,
     ) -> Result<MemoizedDispatch, TaintPolicyCompileError> {
         let _timing = brokk_bifrost_analysis::profiling::scope("taint.compose.dispatch");
-        let raw = CallStructureProvider::dispatch(&self.discovery, call, request)?;
-        let local = brokk_bifrost_flow::composition::dispatch_from_structure(
+        let raw = self.call_structure(call, request)?;
+        let is_certified = brokk_bifrost_analysis::analyzer::semantic::closed_call_transfer(
+            raw.handle.procedure().semantics().certified_call(call.1),
+            brokk_bifrost_analysis::analyzer::semantic::CallContinuationKind::Normal,
+        )
+        .is_some();
+        let exact_eligible =
+            if is_certified && !self.inputs.store_calls.contains(&raw.handle.exact_key()) {
+                // A stopped raw selection must be reported before any model lookup.
+                self.discovery
+                    .require_outcome(&raw.answer, "closed-call model selection")?;
+                let models = self.call_models(&raw.handle, &raw.answer)?;
+                let eligible = self.exact_call_eligible(&raw, &models, request)?;
+                assert!(
+                    self.pending_call_models
+                        .borrow_mut()
+                        .replace((raw.handle.exact_key(), models))
+                        .is_none()
+                );
+                eligible
+            } else {
+                false
+            };
+        let local_result = brokk_bifrost_flow_lib::composition::dispatch_from_structure(
             &self.discovery,
             self,
             raw,
             request,
-        )?;
+        );
+        // A conversion failure can return before dispatch_model consumes it.
+        self.pending_call_models.borrow_mut().take();
+        let local = local_result?;
         Ok(MemoizedDispatch {
+            exact_eligible,
             dispatch: local.dispatch,
             model: local.model,
             record: (
@@ -4403,15 +8064,30 @@ impl PolicyCompositionProvider<'_> {
             {
                 unmaterialized.push(target.clone());
             }
+            if let Some(target) = boundary.executed_external_target()
+                && !unmaterialized.contains(target)
+            {
+                unmaterialized.push(target.clone());
+            }
         }
         let _timing =
             brokk_bifrost_analysis::profiling::scope("taint.compose.call_models.summaries");
-        let summaries = self.binder.borrow().external_summaries(
-            &targets,
-            &unmaterialized,
-            call.procedure().artifact().key(),
-            self.unmodeled_call_behavior(),
-        )?;
+        #[cfg(test)]
+        let injected = self
+            .test_call_inputs
+            .get(&call.durable_key())
+            .and_then(|input| input.summaries.clone());
+        #[cfg(not(test))]
+        let injected: Option<ExternalSemanticSummarySet> = None;
+        let summaries = match injected {
+            Some(summaries) => Some(summaries),
+            None => self.binder.borrow().external_summaries(
+                &targets,
+                &unmaterialized,
+                call.procedure().artifact().key(),
+                self.unmodeled_call_behavior(),
+            )?,
+        };
         // Target-set proof is independent of the language and of whether a
         // summary claims all overrides. One proven external target in an
         // exhaustive answer has no residual dynamic-dispatch arm. An open
@@ -4437,6 +8113,12 @@ impl PolicyCompositionProvider<'_> {
         &self,
         call: &CallSiteHandle,
     ) -> Result<Option<IntrinsicCall>, TaintPolicyCompileError> {
+        #[cfg(any(test, feature = "test-support"))]
+        assert_scope_owner(
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+            self.memo.scope_owner.0,
+            self.scope_reader,
+        );
         let builtin = read_shared_unbudgeted(
             self.workspace.analyzer(),
             &self.memo.std_builtins,
@@ -4475,41 +8157,123 @@ impl PolicyCompositionProvider<'_> {
     fn decide_openness(
         &self,
         procedure: &DurableProcedureKey,
+        reached: Option<&HashSet<CallSiteId>>,
         request: &mut SemanticRequest<'_>,
     ) -> Result<Openness, TaintPolicyCompileError> {
-        use brokk_bifrost_flow::taint::compose::{BudgetLane, IncompleteCause, OperationalCause};
-        let mut openness = brokk_bifrost_flow::composition::decide_openness(
+        use brokk_bifrost_flow_lib::taint::compose::{
+            BudgetLane, IncompleteCause, OperationalCause,
+        };
+        let mut openness = brokk_bifrost_flow_lib::composition::decide_openness_for_calls(
             &self.discovery,
             self,
             procedure,
+            reached,
             request,
         )?;
-        if self.plan.value_flow().guard_projection_mode() == GuardProjectionMode::LegacyAutomatic {
+        let mode = self.plan.value_flow().guard_projection_mode();
+        let check_sanitizers = self.binder.borrow().has_conditional_sanitizers();
+        if mode == GuardProjectionMode::LegacyAutomatic && !check_sanitizers {
             return Ok(openness);
         }
         let handle = self.procedure(procedure, request)?;
-        let partitions = self.conditional_partitions(&handle)?;
-        if !partitions.guard_declines.is_empty() {
-            use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason;
-            let cause = partitions
-                .guard_declines
-                .iter()
-                .find_map(|decline| match decline.reason {
-                    GuardBindingReason::Cancelled => {
-                        Some(IncompleteCause::Operational(OperationalCause::Cancelled))
+        let digest = self.projection_identity(&handle, request)?;
+        let bypass =
+            brokk_bifrost_flow_lib::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                &self.discovery,
+                &handle,
+                request,
+            )?;
+        self.discovery
+            .require_outcome(&bypass, "openness conditional partition bypass")?;
+        let bypass_value = bypass.available_value().copied().unwrap_or(false);
+        debug_assert!(
+            digest.is_some() || !bypass_value,
+            "None projection digest must not bypass stored flows"
+        );
+        // Union stops across every snapshot kind a consumer of `procedure` can
+        // use (`WorkspaceProcedureSnapshot` for interior flows + the bypass-
+        // selected kind for partial/stored-interior flows) so openness never
+        // depends on call order (#12805).
+        let kinds: &[PartitionSnapshotKind] = if bypass_value {
+            &[PartitionSnapshotKind::WorkspaceProcedureSnapshot]
+        } else {
+            &[
+                PartitionSnapshotKind::FileLocalRelations,
+                PartitionSnapshotKind::WorkspaceProcedureSnapshot,
+            ]
+        };
+        let derivation_to_incomplete = |cause: DerivationExecutionCause| {
+            IncompleteCause::Operational(match cause {
+                DerivationExecutionCause::Cancelled => OperationalCause::Cancelled,
+                DerivationExecutionCause::Budget => OperationalCause::Budget(BudgetLane::Semantic),
+                DerivationExecutionCause::Provider | DerivationExecutionCause::Snapshot => {
+                    OperationalCause::Provider
+                }
+            })
+        };
+        let include_guard_declines = mode != GuardProjectionMode::LegacyAutomatic;
+        let mut operational_cause: Option<IncompleteCause> = None;
+        let mut snapshot_status: Option<SemanticInputStatus> = None;
+        let mut has_content_decline = false;
+        let mut reasons: Vec<String> = Vec::new();
+        let push_reason = |reasons: &mut Vec<String>, text: String| {
+            if !reasons.contains(&text) {
+                reasons.push(text);
+            }
+        };
+        for &kind in kinds {
+            let partitions =
+                self.conditional_partitions_with_snapshot(&handle, digest, kind, None, request)?;
+            if include_guard_declines {
+                for decline in &partitions.guard_declines {
+                    has_content_decline = true;
+                    if let Some(cause) = decline.reason.execution_cause() {
+                        operational_cause.get_or_insert_with(|| derivation_to_incomplete(cause));
                     }
-                    GuardBindingReason::BudgetExceeded => Some(IncompleteCause::Operational(
-                        OperationalCause::Budget(BudgetLane::Semantic),
-                    )),
-                    _ => None,
-                })
-                .unwrap_or(IncompleteCause::Content);
-            let guard_reason = partitions
-                .guard_declines
-                .iter()
-                .map(|decline| format!("guard `{}` is undecided: {:?}", decline.id, decline.reason))
-                .collect::<Vec<_>>()
-                .join("; ");
+                    push_reason(
+                        &mut reasons,
+                        format!("guard `{}` is undecided: {:?}", decline.id, decline.reason),
+                    );
+                }
+            }
+            for (id, reason) in &partitions.sanitizer_operational_stops {
+                if let Some(cause) = reason.execution_cause() {
+                    operational_cause.get_or_insert_with(|| derivation_to_incomplete(cause));
+                }
+                push_reason(
+                    &mut reasons,
+                    format!("sanitizer `{id}` stopped operationally: {reason:?}"),
+                );
+            }
+            for &cause in &partitions.procedure_operational_causes {
+                operational_cause.get_or_insert_with(|| derivation_to_incomplete(cause));
+                push_reason(
+                    &mut reasons,
+                    format!("conditional sanitizer selector stopped operationally: {cause:?}"),
+                );
+            }
+            if let Some((status, cause)) = partitions.snapshot_incomplete {
+                if matches!(cause, IncompleteCause::Operational(_)) {
+                    snapshot_status.get_or_insert(status);
+                    operational_cause.get_or_insert(cause);
+                    push_reason(
+                        &mut reasons,
+                        format!("guard discharge snapshot incomplete: {status:?}"),
+                    );
+                } else if include_guard_declines && matches!(openness, Openness::Closed) {
+                    has_content_decline = true;
+                    snapshot_status.get_or_insert(status);
+                    push_reason(
+                        &mut reasons,
+                        format!("guard discharge snapshot incomplete: {status:?}"),
+                    );
+                }
+            }
+        }
+        if operational_cause.is_some() || has_content_decline {
+            let cause = operational_cause.unwrap_or(IncompleteCause::Content);
+            let status = snapshot_status.unwrap_or(SemanticInputStatus::Unproven);
+            let guard_reason = reasons.join("; ");
             match &mut openness {
                 Openness::Closed => {
                     openness = Openness::Open {
@@ -4518,7 +8282,7 @@ impl PolicyCompositionProvider<'_> {
                         relation_cause: Some(cause),
                         cause,
                         blocked: None,
-                        status: SemanticInputStatus::Unproven,
+                        status,
                         reason: guard_reason.into(),
                     }
                 }
@@ -4556,6 +8320,12 @@ impl PolicyCompositionProvider<'_> {
         let request = RefCell::new(request);
         let cached = read_shared(
             self.workspace.analyzer(),
+            "sweeps",
+            brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+            #[cfg(any(test, feature = "test-support"))]
+            self.inputs.scope_owner.0,
+            #[cfg(any(test, feature = "test-support"))]
+            self.scope_reader,
             &self.inputs.sweeps,
             &hits,
             key,
@@ -4563,7 +8333,7 @@ impl PolicyCompositionProvider<'_> {
             || {
                 let mut request_ref = request.borrow_mut();
                 let request = &mut **request_ref;
-                let sweep = brokk_bifrost_flow::composition::openness_sweep(
+                let sweep = brokk_bifrost_flow_lib::composition::openness_sweep(
                     &self.discovery,
                     handle,
                     &self.execution_budget,
@@ -4587,8 +8357,19 @@ impl PolicyCompositionProvider<'_> {
     ) -> Result<(), TaintPolicyCompileError> {
         let sweep = self.openness_sweep(handle, request)?;
         let memo = self.memo.dispatches.borrow();
-        let calls = brokk_bifrost_flow::composition::refinement_calls(handle, &sweep, |call| {
-            memo.contains_key(&(self.policy.clone(), (handle.exact_identity(), call)))
+        let mut calls =
+            brokk_bifrost_flow_lib::composition::refinement_calls(handle, &sweep, |call| {
+                memo.contains_key(&(self.policy.clone(), (handle.exact_identity(), call)))
+            });
+        // A certified call is selected only when the query frontier reaches
+        // it. Prefetching it with an unrelated dispatch can spend that
+        // occurrence's budget before it is relevant to the query.
+        calls.retain(|call| {
+            brokk_bifrost_analysis::analyzer::semantic::closed_call_transfer(
+                handle.semantics().certified_call(call.id()),
+                brokk_bifrost_analysis::analyzer::semantic::CallContinuationKind::Normal,
+            )
+            .is_none()
         });
         self.discovery.expect_calls(&calls);
         Ok(())
@@ -5037,14 +8818,14 @@ fn call_model(
             _ => None,
         };
         let output = output.and_then(|root| {
-            brokk_bifrost_flow::project_summary_endpoint(
+            brokk_bifrost_flow_lib::semantic_summary::project_summary_endpoint(
                 call.procedure().semantics().locator(),
                 root,
                 exit.port().projection(),
             )
         });
         let actual = actual.and_then(|root| {
-            brokk_bifrost_flow::project_summary_endpoint(
+            brokk_bifrost_flow_lib::semantic_summary::project_summary_endpoint(
                 call.procedure().semantics().locator(),
                 root,
                 transfer.input().projection(),
@@ -5100,6 +8881,569 @@ fn content_incomplete(reason: impl Into<Box<str>>) -> Completeness {
     Completeness::content(reason)
 }
 
+fn cached_partitions_valid_for_provided_snapshot(
+    cached: &ConditionalPartitions,
+    handle: &ProcedureHandle,
+    provided: &SemanticOutcome<brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot>,
+) -> bool {
+    let status = SemanticInputStatus::from_outcome(provided);
+    let provided_incomplete = brokk_bifrost_flow_lib::composition::snapshot_incomplete_cause(
+        handle,
+        status,
+        provided.available_value(),
+    )
+    .map(|cause| (status, cause));
+    if matches!(
+        provided_incomplete,
+        Some((
+            _,
+            brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Operational(_)
+        ))
+    ) {
+        return false;
+    }
+    if cached.snapshot_incomplete != provided_incomplete {
+        return false;
+    }
+    let mut provided_discharged: Vec<_> =
+        crate::taint_policy::guard_barriers::admit_complete_snapshot_value_gap_discharges(
+            handle,
+            provided.available_value(),
+            status,
+        )
+        .discharged
+        .into_iter()
+        .collect();
+    provided_discharged.sort();
+    cached.discharged_value_gaps.as_ref() == provided_discharged.as_slice()
+}
+
 #[cfg(test)]
 #[path = "taint_compose_provider/override_claim_tests.rs"]
 mod override_claim_tests;
+
+#[cfg(test)]
+mod partition_memo_tests {
+    use super::*;
+
+    use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason;
+    use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+    use brokk_bifrost_flow_lib::taint::compose::{BudgetLane, IncompleteCause, OperationalCause};
+
+    #[test]
+    #[should_panic(expected = "memo scope does not match")]
+    fn unit_label_rejects_run_owned_container() {
+        use brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope;
+        let memo = CompositionMemo::default();
+        assert_scope_owner(
+            MemoRetentionScope::Unit,
+            memo.scope_owner.0,
+            ScopeReader {
+                unit: ScopeOwner::Unit(next_scope_id()),
+                run: memo.scope_owner.0,
+            },
+        );
+    }
+
+    #[test]
+    fn shared_entry_rebuilds_budget_refusal_but_keeps_run_constant_cause() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("main.rs", "fn main() {}")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        for (cause, expected_builds) in [
+            (ExecutionCause::BudgetRefusal, 2),
+            (ExecutionCause::ConfiguredCap, 1),
+        ] {
+            let entries = RefCell::new(HashMap::new());
+            let hits = Cell::new(0);
+            let budget =
+                RefCell::new(brokk_bifrost_analysis::analyzer::semantic::SemanticBudget::default());
+            let builds = Cell::new(0);
+            for _ in 0..2 {
+                let result = read_shared_entry(
+                    workspace.analyzer(),
+                    "test",
+                    brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+                    #[cfg(any(test, feature = "test-support"))]
+                    ScopeOwner::Run(1),
+                    #[cfg(any(test, feature = "test-support"))]
+                    ScopeReader {
+                        unit: ScopeOwner::Unit(2),
+                        run: ScopeOwner::Run(1),
+                    },
+                    &entries,
+                    &hits,
+                    0,
+                    |f| f(&mut budget.borrow_mut()),
+                    || {
+                        builds.set(builds.get() + 1);
+                        workspace
+                            .analyzer()
+                            .join_reuse_verdict(ReuseVerdict::ExecutionDependent(cause));
+                        Ok::<_, ()>(17)
+                    },
+                    |_| true,
+                )
+                .unwrap();
+                assert_eq!(*result, 17);
+            }
+            assert_eq!(builds.get(), expected_builds);
+        }
+    }
+
+    #[test]
+    fn conditional_partitions_operational_stop_distinguishes_content_from_operational() {
+        let mut parts = ConditionalPartitions::default();
+        assert!(!parts.has_operational_stop());
+
+        // Structurally incomplete (Content) snapshot is NOT an operational stop.
+        parts.snapshot_incomplete = Some((SemanticInputStatus::Unproven, IncompleteCause::Content));
+        assert!(!parts.has_operational_stop());
+
+        // Budget-limited or cancelled snapshot IS an operational stop.
+        parts.snapshot_incomplete = Some((
+            SemanticInputStatus::Complete,
+            IncompleteCause::Operational(OperationalCause::Budget(BudgetLane::Semantic)),
+        ));
+        assert!(parts.has_operational_stop());
+
+        parts.snapshot_incomplete = None;
+        parts
+            .procedure_operational_causes
+            .push(DerivationExecutionCause::Provider);
+        assert!(parts.has_operational_stop());
+
+        parts.procedure_operational_causes.clear();
+        parts
+            .sanitizer_operational_stops
+            .push(("san".into(), GuardBindingReason::Cancelled));
+        assert!(parts.has_operational_stop());
+    }
+
+    #[test]
+    fn has_same_nonkill_inputs_compares_conditional_operational_stops() {
+        let left = ProviderInputBacking::default();
+        let right = ProviderInputBacking::default();
+        assert!(left.has_same_nonkill_inputs(&right));
+
+        left.conditional_operational_stops
+            .borrow_mut()
+            .insert(DerivationExecutionCause::Budget);
+        assert!(!left.has_same_nonkill_inputs(&right));
+
+        right
+            .conditional_operational_stops
+            .borrow_mut()
+            .insert(DerivationExecutionCause::Budget);
+        assert!(left.has_same_nonkill_inputs(&right));
+    }
+
+    #[test]
+    fn matching_receipt_numbers_require_matching_owned_semantic_recipe() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, GapKey, SemanticBudget, SemanticGapId,
+        };
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
+        use brokk_bifrost_flow_lib::taint::compose::HeadReplayReceipt;
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/lib.rs",
+                "fn id(x: usize) -> usize { if x < 3 { x } else if x < 7 { x } else { 0 } }",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let handle = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let owner = brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let backing = |recipe| {
+            let backing = ProviderInputBacking::default();
+            let pin = HeadWitnessSelection {
+                identity: handle.exact_identity(),
+                origin: PartialFlowOrigin::FileLocal,
+                recipe: Some(Arc::new(recipe)),
+                ordinary_mask: None,
+                _charge: owner.try_reserve_reclaimable_optional(0).unwrap(),
+            };
+            let mut registration = owner
+                .try_register_reclaimable_owner(|| HeadWitnessOwner::new(0))
+                .unwrap();
+            let owner_pin = registration.pin().unwrap();
+            owner_pin.state.lock().unwrap().selections = HeadWitnessSelections {
+                entries: vec![Some(Arc::new(pin))].into_boxed_slice(),
+                table_charge: None,
+                len: 1,
+                ..HeadWitnessSelections::default()
+            };
+            backing.head_witness_selections.next.set(1);
+            *backing.head_witness_selections.captured.borrow_mut() =
+                Some(owner_pin.detach(&mut registration).unwrap());
+            backing
+        };
+        let left = backing(ConditionalPartitions::default());
+        let same = backing(ConditionalPartitions::default());
+        let different = backing(ConditionalPartitions {
+            discharged_value_gaps: vec![GapKey::Gap(SemanticGapId::new(0))].into_boxed_slice(),
+            ..ConditionalPartitions::default()
+        });
+        let receipt = HeadReplayReceipt::from_index(0).unwrap();
+        assert!(left.same_head_receipt(receipt, &same, receipt));
+        assert!(!left.same_head_receipt(receipt, &different, receipt));
+        assert!(!left.same_head_receipt(
+            HeadReplayReceipt::UNAVAILABLE,
+            &same,
+            HeadReplayReceipt::UNAVAILABLE
+        ));
+
+        let kills =
+            brokk_bifrost_analysis::analyzer::semantic::partial_flow::rules::guard_edge_kills(
+                &handle,
+            );
+        assert!(
+            kills.len() >= 2,
+            "the real procedure supplies two distinct guarded edges"
+        );
+        let universe = TaintUniverse::new(vec![
+            brokk_bifrost_flow_lib::taint::SourceClassId::new("input").unwrap(),
+        ])
+        .unwrap();
+        let function = TaintEdgeFunction::identity(&universe);
+        let guarded = |kill| ConditionalPartitions {
+            groups: vec![(function.clone(), vec![kill])],
+            ..ConditionalPartitions::default()
+        };
+        let first_guard = backing(guarded(kills[0].clone()));
+        let second_guard = backing(guarded(kills[1].clone()));
+        assert!(
+            !first_guard.same_head_receipt(receipt, &second_guard, receipt),
+            "equal label functions do not identify different guarded-edge kills"
+        );
+    }
+
+    #[test]
+    fn local_witness_memo_does_not_retain_failed_or_execution_dependent_reads() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, SemanticBudget, SemanticWork,
+        };
+        use brokk_bifrost_analysis::analyzer::store::StoreError;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "fn id(x: usize) -> usize { x }")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("src/lib.rs"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let handle = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let outcome = file_local_procedure_relations(
+            &handle,
+            &OracleCallContext::empty(),
+            &mut SemanticRequest::new(&mut budget, &cancellation),
+        )
+        .unwrap();
+        assert!(outcome.completed_replay().is_some());
+        assert!(!outcome.available_value().unwrap().is_execution_dependent());
+        let oracle = workspace.semantic_oracle_provider();
+        for failed_read in [true, false] {
+            let memo = FileLocalWitnessMemo::new(
+                workspace.retention_budget(),
+                brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited(),
+            );
+            let query_budget = RefCell::new(SemanticBudget::default());
+            let builds = Cell::new(0);
+            for _ in 0..2 {
+                let result = read_admitted(
+                    &memo,
+                    FileLocalWitnessKey(handle.exact_identity()),
+                    Some(&oracle),
+                    |f| f(&mut query_budget.borrow_mut()),
+                    || {
+                        builds.set(builds.get() + 1);
+                        let (_, receipt) =
+                            QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+                                if failed_read {
+                                    workspace.analyzer().record_query_failure(StoreError::new(
+                                        "injected witness read",
+                                    ));
+                                } else {
+                                    let limited =
+                                        SemanticBudget::new(SemanticWork::uniform(1)).unwrap();
+                                    assert!(
+                                        limited.check_admission(SemanticWork::uniform(2)).is_err()
+                                    );
+                                }
+                            });
+                        let value = FileLocalWitnessValue {
+                            outcome: outcome.clone(),
+                            receipt,
+                        };
+                        assert!(
+                            !value.receipt.reads_allow_request_replay()
+                                || !value.receipt.reusable_closed_component(),
+                            "the captured failure must make this receipt unsuitable for memoization"
+                        );
+                        assert!(!local_witness_cacheable(false, &value));
+                        Ok::<_, TaintPolicyCompileError>(value)
+                    },
+                    |value| local_witness_cacheable(false, value),
+                    || {},
+                )
+                .unwrap();
+                drop(result);
+            }
+            assert_eq!(
+                builds.get(),
+                2,
+                "an operationally dependent result must rebuild"
+            );
+            assert_eq!(
+                memo.region.stats().entries,
+                0,
+                "refused results are request-only"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_partitions_revalidate_against_provided_snapshot_discharges_and_stops() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, GapKey, OracleCallContext, SemanticBudget, SemanticBudgetDimension,
+            SemanticBudgetExceeded, SemanticGapId, SemanticWork, ValueFlowOracle,
+            WorkspaceSemanticOracle,
+        };
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "fn id(x: usize) -> usize { x }")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let proc = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let oracle = WorkspaceSemanticOracle::new(&workspace);
+        let complete = oracle
+            .procedure_relations(&proc, &OracleCallContext::empty(), &mut request)
+            .unwrap();
+        let snapshot = complete
+            .available_value()
+            .cloned()
+            .expect("complete snapshot");
+
+        let matching = ConditionalPartitions::default();
+        assert!(cached_partitions_valid_for_provided_snapshot(
+            &matching, &proc, &complete,
+        ));
+
+        // Cached entry that depended on a Values-gap discharge must NOT be
+        // reused for a snapshot that does not discharge that gap.
+        let with_discharge = ConditionalPartitions {
+            discharged_value_gaps: vec![GapKey::Gap(SemanticGapId::new(0))].into_boxed_slice(),
+            ..ConditionalPartitions::default()
+        };
+        assert!(!cached_partitions_valid_for_provided_snapshot(
+            &with_discharge,
+            &proc,
+            &complete,
+        ));
+
+        // A structurally open snapshot must NOT reuse a partition cached from a
+        // Complete snapshot (which has `snapshot_incomplete == None`), even
+        // when both snapshots have the same discharged Values gap set.
+        let structurally_open = SemanticOutcome::Unknown {
+            partial: Some(snapshot.clone()),
+            work: SemanticWork::default(),
+        };
+        assert!(!cached_partitions_valid_for_provided_snapshot(
+            &matching,
+            &proc,
+            &structurally_open,
+        ));
+        let open_cached = ConditionalPartitions {
+            snapshot_incomplete: Some((SemanticInputStatus::Unknown, IncompleteCause::Content)),
+            ..ConditionalPartitions::default()
+        };
+        assert!(cached_partitions_valid_for_provided_snapshot(
+            &open_cached,
+            &proc,
+            &structurally_open,
+        ));
+
+        // A later operationally stopped snapshot carrying a partial value must
+        // NEVER reuse any cached partition entry.
+        let cancelled = SemanticOutcome::Cancelled {
+            partial: Some(snapshot.clone()),
+            work: SemanticWork::default(),
+        };
+        assert!(!cached_partitions_valid_for_provided_snapshot(
+            &matching, &proc, &cancelled,
+        ));
+        let budget_stopped = SemanticOutcome::ExceededBudget {
+            partial: Some(snapshot),
+            exceeded: SemanticBudgetExceeded::new(SemanticBudgetDimension::Procedures, 1, 2),
+            work: SemanticWork::default(),
+        };
+        assert!(!cached_partitions_valid_for_provided_snapshot(
+            &matching,
+            &proc,
+            &budget_stopped,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod run_cold_capture_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::semantic::{SemanticBudget, SemanticWork};
+
+    #[test]
+    fn run_cold_capture_reuses_per_unit_lookup() {
+        struct CountedStore {
+            entries: RefCell<HashMap<u8, Arc<AdmittedMemoEntry<usize>>>>,
+            lookups: Cell<usize>,
+        }
+        impl AdmittedMemoStore<u8, usize> for CountedStore {
+            type Handle = Arc<AdmittedMemoEntry<usize>>;
+            fn get(&self, key: &u8) -> Option<Self::Handle> {
+                self.lookups.set(self.lookups.get() + 1);
+                self.entries.get(key)
+            }
+            fn remove(&self, key: &u8) {
+                self.entries.remove(key);
+            }
+            fn insert(&self, key: u8, entry: AdmittedMemoEntry<usize>, keep: bool) -> Self::Handle {
+                self.entries.insert(key, entry, keep)
+            }
+        }
+        let entries = CountedStore {
+            entries: RefCell::new(HashMap::new()),
+            lookups: Cell::new(0),
+        };
+        let budget = RefCell::new(SemanticBudget::default());
+        let read = |key, prefetched| {
+            read_admitted_with_cold(
+                &entries,
+                key,
+                prefetched,
+                None,
+                |f| f(&mut budget.borrow_mut()),
+                || Ok::<_, ()>(42),
+                |_| true,
+                || {},
+                |_| false,
+                |_, _| {},
+            )
+            .unwrap()
+        };
+        let _cold = read(1, None);
+        assert_eq!(entries.lookups.get(), 1, "ordinary discovery probes once");
+        let prefetched_hit = entries.get(&1);
+        let _hit = read(1, Some(prefetched_hit));
+        assert_eq!(entries.lookups.get(), 2, "a per-unit hit reuses the probe");
+        let prefetched_miss = entries.get(&2);
+        let _miss = read(2, Some(prefetched_miss));
+        assert_eq!(entries.lookups.get(), 3, "a per-unit miss reuses the probe");
+    }
+
+    #[test]
+    fn run_cold_capture_reuses_admission_snapshot_without_registry_copy() {
+        let entries = RefCell::new(HashMap::<u8, Arc<AdmittedMemoEntry<usize>>>::new());
+        let budget = RefCell::new(SemanticBudget::default());
+        let owner = Arc::new(());
+        let census = SemanticWork {
+            evidence: 1,
+            ..SemanticWork::default()
+        };
+        budget.borrow_mut().admit(census).unwrap();
+        budget.borrow_mut().track_replay_holder(&owner, census);
+        let calls = Cell::new(0);
+        SemanticBudget::replay_snapshot_test_counts(true);
+        let entry = read_admitted_with_cold(
+            &entries,
+            1,
+            None,
+            None,
+            |f| f(&mut budget.borrow_mut()),
+            || Ok::<_, ()>(42usize),
+            |_| true,
+            || panic!("cold fill cannot hit"),
+            |_| true,
+            |before, _| {
+                let _ = budget.borrow().capture_memo_fill(before);
+                calls.set(calls.get() + 1);
+            },
+        )
+        .unwrap();
+        assert_eq!(**entry, 42);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            SemanticBudget::replay_snapshot_test_counts(true),
+            (1, 0),
+            "the run capture must not take a second snapshot or copy the resident map"
+        );
+        let _hit = read_admitted_with_cold(
+            &entries,
+            1,
+            None,
+            None,
+            |f| f(&mut budget.borrow_mut()),
+            || -> Result<usize, ()> { panic!("warm fill") },
+            |_| true,
+            || {},
+            |_| panic!("eligibility on a hit"),
+            |_, _| panic!("callback on a hit"),
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        let failed = read_admitted_with_cold(
+            &entries,
+            2,
+            None,
+            None,
+            |f| f(&mut budget.borrow_mut()),
+            || Err::<usize, _>(()),
+            |_| true,
+            || {},
+            |_| panic!("eligibility after failure"),
+            |_, _| panic!("callback after failure"),
+        );
+        assert!(failed.is_err());
+    }
+}

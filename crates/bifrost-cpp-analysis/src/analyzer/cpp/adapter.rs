@@ -16,8 +16,8 @@ use brokk_bifrost_core::analyzer::model::LanguageDialect;
 use brokk_bifrost_core::analyzer::tree_walk::ParentIndex;
 use brokk_bifrost_core::profiling;
 use brokk_bifrost_cpp::adapter::{
-    CPP_COGNITIVE_CONFIG, CPP_FILE_EXTENSION, cpp_extract_call_receiver, cpp_projections_differ,
-    parse_cpp_file, parse_cpp_file_with_readings,
+    CPP_COGNITIVE_CONFIG, CPP_FILE_EXTENSION, cpp_projections_differ, parse_cpp_file,
+    parse_cpp_file_with_readings,
 };
 use brokk_bifrost_cpp::imports::{claimable_include_demand, included_claimable_files};
 use brokk_bifrost_cpp::queries::CPP_QUERY_DIRECTORY;
@@ -36,6 +36,13 @@ pub(crate) const CPP_C_STORAGE_LANGUAGE_KEY: &str = "cpp:c";
 pub struct CppAdapter;
 
 impl LanguageAdapter for CppAdapter {
+    // This legacy engine does not produce parse-time semantic IR.
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
         brokk_bifrost_cpp::adapter::CPP_LINE_DATA_KINDS
     }
@@ -94,14 +101,10 @@ impl LanguageAdapter for CppAdapter {
         &self,
         _file: &ProjectFile,
         source: &str,
-        _tree: &Tree,
+        tree: &Tree,
         _parsed: &brokk_bifrost_core::analyzer::parsed_file::ParsedFile,
     ) -> bool {
-        cpp_contains_tests(source)
-    }
-
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        cpp_extract_call_receiver(reference)
+        cpp_contains_tests(tree.root_node(), source)
     }
 
     fn parse_file(
@@ -198,13 +201,6 @@ impl LanguageAdapter for CppAdapter {
 }
 
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for CppAdapter {
-    // This legacy engine does not produce parse-time semantic IR.
-    fn parse_time_semantic_lowerer(
-        &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
-
     /// C++ is the one language that adopts files by include (#1837): `.inc`
     /// translation-unit fragments (abseil's `absl/.../*.inc`) hold real
     /// declarations but carry an extension no language owns, so nothing would
@@ -212,11 +208,10 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for CppAdapte
     fn claims_included_files(&self) -> bool {
         true
     }
-    fn source_fact_storage(
+    fn source_fact_writer(
         &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        Some(&crate::analyzer::cpp::source_publication::SOURCE_STORAGE)
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        Some(brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind::Cpp)
     }
     fn requires_source_declaration_metadata_bridges(&self) -> bool {
         true

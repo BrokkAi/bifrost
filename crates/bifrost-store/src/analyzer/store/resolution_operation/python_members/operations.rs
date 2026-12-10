@@ -9,8 +9,8 @@ use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 /// profile it was asked about, its scope and staged rows, and its own TEMP
 /// schema, unowned-write and rollback witnesses. Any difference means the
 /// scan's inputs changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MutationAuthority {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::analyzer::store::resolution_operation) struct MutationAuthority {
     summary: i64,
     profile: super::super::python_lexical::PythonBindingProfile,
     scope: [u8; 32],
@@ -166,14 +166,108 @@ fn certify_mutation_read(
     }
 }
 
+// A cached scan skips SQLite's callback. Replay at least one statement so an
+// unscoped capture records the unattributed refusal, as in read_through_point_share.
+// Observer statement counts can differ from the cold scan's conditional reads.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "obtain the selected reader attribution tag without SQL"
+)]
+fn replay_mutation_statement(
+    selection: &crate::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
+    sql: &str,
+) {
+    let connection =
+        brokk_bifrost_core::cache_db::sql_profile::connection_tag(selection.connection())
+            .unwrap_or(brokk_bifrost_core::attribution::ConnectionTag::NONE);
+    brokk_bifrost_core::attribution::statement_started(sql, connection);
+}
+
 struct MutationConstruction {
     rows: Vec<StructuralMutation>,
     quality: MutationQuality,
 }
 
+pub(in crate::analyzer::store::resolution_operation) struct MutationMemoEntry {
+    authority: MutationAuthority,
+    main: std::sync::Mutex<MainPublication>,
+    rows: std::sync::Arc<[StructuralMutation]>,
+    obligation: Option<QueryObligation>,
+    recorded_steps: usize,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for MutationMemoEntry {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.rows.len() * std::mem::size_of::<StructuralMutation>()
+            + self
+                .rows
+                .iter()
+                .map(|row| {
+                    (row.containers.capacity() + row.names.capacity())
+                        * std::mem::size_of::<String>()
+                        + row.classes.capacity() * std::mem::size_of::<SemanticId>()
+                        + row
+                            .containers
+                            .iter()
+                            .chain(&row.names)
+                            .map(String::capacity)
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+            + self.obligation.as_ref().map_or(0, |o| {
+                o.kind.capacity() + o.subject.capacity() + o.detail.capacity()
+            })
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for MutationAuthority {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+#[derive(Default)]
+pub(in crate::analyzer::store::resolution_operation) struct PythonMutationMemo(
+    std::cell::OnceCell<
+        brokk_bifrost_core::retention_budget::BudgetRegion<MutationAuthority, MutationMemoEntry>,
+    >,
+);
+impl Drop for PythonMutationMemo {
+    fn drop(&mut self) {
+        if let Some(region) = self.0.get() {
+            region.invalidate_all();
+        }
+    }
+}
+impl PythonMutationMemo {
+    fn get(
+        &self,
+        key: &MutationAuthority,
+    ) -> Option<brokk_bifrost_core::retention_budget::Retained<MutationMemoEntry>> {
+        self.0.get()?.get(key)
+    }
+    fn insert(
+        &self,
+        key: MutationAuthority,
+        entry: MutationMemoEntry,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> brokk_bifrost_core::retention_budget::BudgetedValue<MutationMemoEntry> {
+        self.0
+            .get_or_init(|| budget.region("store.python-mutation-inventories", None))
+            .insert(key, entry)
+    }
+    fn invalidate(&self, key: &MutationAuthority) {
+        if let Some(region) = self.0.get() {
+            region.invalidate(key);
+        }
+    }
+}
+
 struct MutationOutcome {
     authority: MutationAuthority,
-    rows: std::rc::Rc<[StructuralMutation]>,
+    rows: std::sync::Arc<[StructuralMutation]>,
+    _retained: Option<brokk_bifrost_core::retention_budget::BudgetedValue<MutationMemoEntry>>,
     quality: MutationQuality,
     spaces: HashMap<Option<SemanticId>, Vec<usize>>,
     obligation: Option<QueryObligation>,
@@ -189,6 +283,7 @@ struct MutationWitness {
 /// inseparable; no result is retained on the selected inventory.
 #[doc(hidden)]
 pub struct PythonMutationQuery<'query, 'store> {
+    memo: std::rc::Rc<PythonMutationMemo>,
     selection:
         &'query crate::analyzer::store::resolution_selection::SelectedResolutionMountInventory<
             'store,
@@ -204,11 +299,32 @@ pub struct PythonMutationQuery<'query, 'store> {
     owner: std::rc::Rc<()>,
     operation: std::sync::Weak<crate::analyzer::resolution::SelectedDemandState>,
     outcome: std::cell::RefCell<Option<MutationOutcome>>,
+    parent_outcome: std::cell::RefCell<Option<MutationConstruction>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static PYTHON_MUTATION_QUERIES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_python_mutation_query_count_for_test() -> usize {
+    PYTHON_MUTATION_QUERIES.with(|count| count.replace(0))
 }
 
 impl<'query, 'store> PythonMutationQuery<'query, 'store> {
     /// The store's content-keyed cache budget, for per-blob reads that this
     /// query's callers repeat (for example Python binding rows).
+    /// The operation's selected inventory; the same one the language hook is given.
+    pub(in crate::analyzer::store) fn selection(
+        &self,
+    ) -> &'query crate::analyzer::store::resolution_selection::SelectedResolutionMountInventory<
+        'store,
+    > {
+        self.selection
+    }
+
     pub(in crate::analyzer::store) fn cache_budget(
         &self,
     ) -> &'store crate::analyzer::store::cache_budget::StoreCacheBudget {
@@ -222,9 +338,12 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         session: &'query ResolutionSession,
         cancellation: &'query CancellationToken,
     ) -> Result<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        PYTHON_MUTATION_QUERIES.with(|count| count.set(count.get() + 1));
         let selection = &*ready.inventory;
         let (authority, main) = MutationAuthority::current(selection, summary, profile)?;
         Ok(Self {
+            memo: ready.python_mutation_memo.clone(),
             selection,
             store: ready.store,
             read_reuse: ready
@@ -237,6 +356,7 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
             owner: std::rc::Rc::new(()),
             operation: std::sync::Arc::downgrade(&ready.operation_demand_state),
             outcome: std::cell::RefCell::new(None),
+            parent_outcome: std::cell::RefCell::new(None),
         })
     }
 
@@ -293,19 +413,59 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         Ok(())
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    fn with_outcome<T>(
-        &self,
-        consume: impl FnOnce(&mut MutationOutcome) -> Result<T>,
-    ) -> Result<T> {
-        self.validate_current_use()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: selected mutation inventory"
+    )]
+    fn ensure_outcome(&self) -> Result<()> {
+        self.validate_current_authority()?;
         if self.outcome.borrow().is_none() {
+            {
+                if let Some(entry) = self.memo.get(&self.authority) {
+                    let main =
+                        std::cell::Cell::new(*entry.main.lock().expect("mutation memo poisoned"));
+                    entry.authority.validate(
+                        self.selection,
+                        &main,
+                        self.cancellation,
+                        "Python mutation memo belongs to stale selected inputs",
+                    )?;
+                    *entry.main.lock().expect("mutation memo poisoned") = main.get();
+                    let steps = entry.recorded_steps;
+                    if steps == 0
+                        || (!self.session.is_stopped()
+                            && steps < self.session.scope_lookahead_limit())
+                    {
+                        if self.session.scope_steps_in_bulk(steps) {
+                            *self.outcome.borrow_mut() = Some(MutationOutcome {
+                                authority: self.authority,
+                                rows: entry.rows.clone(),
+                                _retained: Some(
+                                    brokk_bifrost_core::retention_budget::BudgetedValue::Retained(
+                                        entry.clone(),
+                                    ),
+                                ),
+                                quality: MutationQuality::Completed,
+                                spaces: HashMap::default(),
+                                obligation: entry.obligation.clone(),
+                            });
+                            replay_mutation_statement(self.selection, ALL_STRUCTURAL_MUTATIONS_SQL);
+                            return Ok(());
+                        }
+                        if self.cancellation.is_cancelled() {
+                            return Err(StoreError::cancelled("Python mutation read cancelled"));
+                        }
+                    }
+                }
+            }
+            let steps_before = self.session.scope_step_calls();
             let construction = read_structural_mutations(
                 self.selection,
                 self.authority.summary,
                 self.authority.profile,
                 self.session,
                 self.cancellation,
+                ALL_STRUCTURAL_MUTATIONS_SQL,
                 |blob| {
                     crate::analyzer::store::python_binding_rows::PythonBindingRows::load(
                         self.selection.connection(),
@@ -321,16 +481,53 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
                 construction.quality == MutationQuality::Completed || obligation.is_some(),
                 "a stopped mutation receiver must retain its open obligation"
             );
-            let outcome = MutationOutcome {
+            let mut outcome = MutationOutcome {
                 authority: self.authority,
                 rows: construction.rows.into(),
+                _retained: None,
                 quality: construction.quality,
                 spaces: HashMap::default(),
                 obligation,
             };
-            self.validate_current_use()?;
+            self.validate_current_authority()?;
+            if outcome.quality == MutationQuality::Completed
+                && !self.cancellation.is_cancelled()
+                && !self.session.is_stopped()
+            {
+                let entry = MutationMemoEntry {
+                    authority: self.authority,
+                    main: std::sync::Mutex::new(self.main.get()),
+                    rows: outcome.rows.clone(),
+                    obligation: outcome.obligation.clone(),
+                    recorded_steps: self.session.scope_step_calls() - steps_before,
+                };
+                if self.memo.get(&self.authority).is_none() {
+                    outcome._retained = Some(self.memo.insert(
+                        self.authority,
+                        entry,
+                        self.store.retention_budget(),
+                    ));
+                    // Admission weighs the inventory and settles the owner
+                    // budget, which can outlast the deadline; an inventory
+                    // admitted after cancellation is not left for reuse.
+                    if self.cancellation.is_cancelled() {
+                        self.memo.invalidate(&self.authority);
+                    }
+                }
+            }
             *self.outcome.borrow_mut() = Some(outcome);
+        } else {
+            replay_mutation_statement(self.selection, ALL_STRUCTURAL_MUTATIONS_SQL);
         }
+        Ok(())
+    }
+
+    fn with_outcome<T>(
+        &self,
+        consume: impl FnOnce(&mut MutationOutcome) -> Result<T>,
+    ) -> Result<T> {
+        self.validate_current_use()?;
+        self.ensure_outcome()?;
         let answer = {
             let mut outcome = self.outcome.borrow_mut();
             let outcome = outcome.as_mut().expect("mutation outcome constructed");
@@ -413,6 +610,86 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         .collect::<Vec<_>>();
     Ok(operations)
         })
+    }
+
+    pub(in crate::analyzer::store::resolution_operation) fn parent_write_opens(
+        &self,
+    ) -> Result<(bool, bool)> {
+        Ok(self.parent_write_opens_completed()?.unwrap_or((true, true)))
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "selected parent-write answer is certified by its replayable fact"
+    )]
+    pub(in crate::analyzer::store::resolution_operation) fn parent_write_opens_completed(
+        &self,
+    ) -> Result<Option<(bool, bool)>> {
+        self.validate_current_authority()?;
+        if self.parent_outcome.borrow().is_none() {
+            let construction = read_structural_mutations(
+                self.selection,
+                self.authority.summary,
+                self.authority.profile,
+                self.session,
+                self.cancellation,
+                PARENT_STRUCTURAL_MUTATIONS_SQL,
+                |blob| {
+                    crate::analyzer::store::python_binding_rows::PythonBindingRows::load(
+                        self.selection.connection(),
+                        &self.store.cache_budget,
+                        blob,
+                        None,
+                        self.cancellation,
+                    )
+                },
+            )?;
+            self.validate_current_authority()?;
+            *self.parent_outcome.borrow_mut() = Some(construction);
+        } else {
+            replay_mutation_statement(self.selection, PARENT_STRUCTURAL_MUTATIONS_SQL);
+        }
+        let outcome = self.parent_outcome.borrow();
+        let outcome = outcome
+            .as_ref()
+            .expect("parent mutation outcome constructed");
+        if outcome.quality != MutationQuality::Completed {
+            self.read_reuse.refuse_read_reuse();
+            return Ok(None);
+        }
+        let answer = {
+            let mut bases_open = false;
+            let mut entries_open = false;
+            let mut assumed = 0;
+            for row in &outcome.rows {
+                let literal = row.parent_write_kind().expect("parent candidate");
+                let known = row.known_parent_receiver();
+                if !literal && !known {
+                    assumed += 1;
+                    continue;
+                }
+                if row.matches_name(PARENT_ATTRIBUTE_NAMES[1]) {
+                    entries_open = true;
+                }
+                // A class __dict__ is a read-only mappingproxy, so mapping
+                // writes cannot replace __bases__.
+                if matches!(row.form, 3 | 4) || !row.matches_name(PARENT_ATTRIBUTE_NAMES[0]) {
+                    continue;
+                }
+                // A resolved class binding may have been replaced by a
+                // decorator, so it cannot narrow the affected projections.
+                bases_open = true;
+            }
+            tracing::debug!(
+                assumed,
+                "Python hierarchy assumed non-literal parent writes do not rewrite parents"
+            );
+            (bases_open, entries_open)
+        };
+        self.validate_current_authority()?;
+        self.read_reuse.record_python_parent_write_opens(answer);
+        self.validate_current_authority()?;
+        Ok(Some(answer))
     }
 
     pub(crate) fn dynamic_receiver_obligation(&self) -> Result<Option<QueryObligation>> {
@@ -1236,7 +1513,45 @@ pub(in crate::analyzer::store::resolution_operation) struct StructuralMutation {
     names: Vec<String>,
     name_kind: u8,
 }
+// Assigning __class__ changes an object's type or a class's metaclass; it
+// does not change any class's bases or MRO.
+const PARENT_ATTRIBUTE_NAMES: [&str; 2] = ["__bases__", "__mro_entries__"];
+
 impl StructuralMutation {
+    fn known_parent_receiver(&self) -> bool {
+        // A custom decorator can turn a method into a staticmethod; its first
+        // parameter is then not necessarily a receiver of the declaring class.
+        !self.open_receiver
+            && !self.classes.is_empty()
+            && !matches!(self.receiver_kind, "method_receiver" | "class_receiver")
+    }
+
+    fn parent_write_kind(&self) -> Option<bool> {
+        // Getattr is read-only. Mapping writes can affect __mro_entries__
+        // on a base object but cannot replace a class's __bases__.
+        if !matches!(self.form, 1..=7) {
+            return None;
+        }
+        let names = if matches!(self.form, 3 | 4) {
+            &PARENT_ATTRIBUTE_NAMES[1..]
+        } else {
+            &PARENT_ATTRIBUTE_NAMES[..]
+        };
+        match self.name_kind {
+            0 => self
+                .names
+                .iter()
+                .any(|name| names.contains(&name.as_str()))
+                .then_some(true),
+            1 => self
+                .names
+                .iter()
+                .any(|prefix| names.iter().any(|name| name.starts_with(prefix)))
+                .then_some(false),
+            2 => Some(false),
+            _ => None,
+        }
+    }
     pub(in crate::analyzer::store::resolution_operation) fn could_write_class_member(
         &self,
         owner: SemanticId,
@@ -1342,6 +1657,7 @@ fn structural_mutations(
         profile,
         session,
         cancellation,
+        ALL_STRUCTURAL_MUTATIONS_SQL,
         load_binding_rows,
     )?;
     Ok(rows.rows.into())
@@ -1354,6 +1670,7 @@ fn read_structural_mutations(
     profile: super::super::python_lexical::PythonBindingProfile,
     session: &ResolutionSession,
     cancellation: &CancellationToken,
+    sql: &str,
     mut load_binding_rows: impl FnMut(
         i64,
     ) -> Result<
@@ -1371,7 +1688,7 @@ fn read_structural_mutations(
         selection.connection(),
         cancellation,
         |connection| {
-            let mut statement = connection.prepare_cached(ALL_STRUCTURAL_MUTATIONS_SQL)?;
+            let mut statement = connection.prepare_cached(sql)?;
             let parameters = rusqlite::params![
                 summary,
                 crate::analyzer::store::python_binding_rows::NATIVE_SOURCE_FORMAT
@@ -1482,9 +1799,13 @@ fn read_structural_mutations(
                             bindings.entry(blob)
                         {
                             let Some(rows) = load_binding_rows(blob)? else {
-                                return Err(StoreError::cancelled(
-                                    "module mutation binding read cancelled",
-                                ));
+                                return Err(if cancellation.is_cancelled() {
+                                    StoreError::cancelled("module mutation binding read cancelled")
+                                } else {
+                                    StoreError::missing_required_source_facts(format!(
+                                        "module mutation binding source unavailable for blob {blob}"
+                                    ))
+                                });
                             };
                             entry.insert(rows);
                         }
@@ -1791,7 +2112,7 @@ const ALL_STRUCTURAL_MUTATIONS_SQL: &str = "SELECT mounts.blob_id,op.receiver_re
          CROSS JOIN python_member_operations op ON op.blob_id=mounts.blob_id AND op.effect IN (1,2)
          WHERE mounts.storage_language='python'
          UNION
-         SELECT mounts.blob_id,receiver.source_site,writes.receiver,0,json_array(name.spelling),mounts.mount_ordinal,writes.site,7
+         SELECT mounts.blob_id,receiver.source_site,writes.write_receiver,0,json_array(name.spelling),mounts.mount_ordinal,writes.site,7
          FROM resolution_unit_summary_members member
          CROSS JOIN temp.selected_unit_member_paths selected_member
           ON member.summary_id=?1 AND selected_member.summary_id=member.summary_id
@@ -1800,7 +2121,8 @@ const ALL_STRUCTURAL_MUTATIONS_SQL: &str = "SELECT mounts.blob_id,op.receiver_re
           ON selected_member.mount_blob_id=mounts.blob_id
          AND member.rel_path=mounts.persisted_relative_path
          CROSS JOIN python_binding_source source ON source.blob_id=mounts.blob_id AND source.format=?2
-         CROSS JOIN python_member_receiver_writes writes ON writes.blob_id=mounts.blob_id
+         CROSS JOIN python_member_sites writes INDEXED BY python_member_sites_write_receiver ON writes.blob_id=mounts.blob_id
+          AND writes.write_receiver IS NOT NULL
          CROSS JOIN resolution_semantic_sites target ON target.blob_id=writes.blob_id AND target.source_site=writes.site AND target.semantic_role='reference'
          CROSS JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=target.blob_id AND lookup.semantic_key=target.semantic_key
          CROSS JOIN resolution_identities name ON name.id=lookup.identity_id
@@ -1810,6 +2132,46 @@ const ALL_STRUCTURAL_MUTATIONS_SQL: &str = "SELECT mounts.blob_id,op.receiver_re
          WHERE mounts.storage_language='python'
          ORDER BY 6,7,8";
 
+// The hierarchy reads only writes whose names can affect its parents.
+const PARENT_STRUCTURAL_MUTATIONS_SQL: &str = "SELECT mounts.blob_id,op.receiver_reference,op.receiver_slot,op.name_kind,
+                (SELECT json_group_array(spelling) FROM python_member_operation_names WHERE operation=op.id),
+                mounts.mount_ordinal,op.site,op.form
+         FROM resolution_unit_summary_members member
+         CROSS JOIN temp.selected_unit_member_paths selected_member
+          ON member.summary_id=?1 AND selected_member.summary_id=member.summary_id
+         AND selected_member.member_ordinal=member.member_ordinal
+         CROSS JOIN temp.selected_resolution_mounts mounts
+          ON selected_member.mount_blob_id=mounts.blob_id
+         AND member.rel_path=mounts.persisted_relative_path
+         CROSS JOIN python_binding_source source ON source.blob_id=mounts.blob_id AND source.format=?2
+         CROSS JOIN python_member_operations op INDEXED BY python_member_operations_inventory ON op.blob_id=mounts.blob_id AND op.effect IN (1,2)
+         WHERE mounts.storage_language='python' AND (op.form NOT BETWEEN 0 AND 7 OR (op.form IN (1,2,3,4,5,6,7)
+          AND (op.name_kind=2 OR EXISTS (SELECT 1 FROM python_member_operation_names n
+            WHERE n.operation=op.id AND (
+              (op.name_kind=0 AND (n.spelling='__mro_entries__' OR (op.form NOT IN (3,4) AND n.spelling='__bases__'))) OR
+              (op.name_kind=1 AND (substr('__mro_entries__',1,length(n.spelling))=n.spelling OR
+                 (op.form NOT IN (3,4) AND substr('__bases__',1,length(n.spelling))=n.spelling))))))))
+         UNION
+         SELECT mounts.blob_id,receiver.source_site,writes.write_receiver,0,json_array(name.spelling),mounts.mount_ordinal,writes.site,7
+         FROM resolution_unit_summary_members member
+         CROSS JOIN temp.selected_unit_member_paths selected_member
+          ON member.summary_id=?1 AND selected_member.summary_id=member.summary_id
+         AND selected_member.member_ordinal=member.member_ordinal
+         CROSS JOIN temp.selected_resolution_mounts mounts
+          ON selected_member.mount_blob_id=mounts.blob_id
+         AND member.rel_path=mounts.persisted_relative_path
+         CROSS JOIN python_binding_source source ON source.blob_id=mounts.blob_id AND source.format=?2
+         CROSS JOIN python_member_sites writes INDEXED BY python_member_sites_write_receiver ON writes.blob_id=mounts.blob_id
+          AND writes.write_receiver IS NOT NULL
+         CROSS JOIN resolution_semantic_sites target ON target.blob_id=writes.blob_id AND target.source_site=writes.site AND target.semantic_role='reference'
+         CROSS JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=target.blob_id AND lookup.semantic_key=target.semantic_key
+         CROSS JOIN resolution_identities name ON name.id=lookup.identity_id
+         CROSS JOIN resolution_qualified_routes qualified ON qualified.blob_id=target.blob_id AND qualified.reference=target.semantic_key
+         LEFT JOIN resolution_binding_projections projection ON projection.blob_id=qualified.blob_id AND projection.output_slot=qualified.qualifier_slot AND projection.kind<>2
+         LEFT JOIN resolution_semantic_sites receiver ON receiver.blob_id=projection.blob_id AND receiver.semantic_key=projection.reference AND receiver.semantic_role='reference'
+         WHERE mounts.storage_language='python' AND name.spelling IN ('__bases__','__mro_entries__')
+         ORDER BY 6,7,8";
+
 #[cfg(test)]
 mod tests {
     use super::super::super::python_lexical::PythonBindingProfile;
@@ -1817,7 +2179,7 @@ mod tests {
     use crate::analyzer::store::AnalyzerStore;
     use crate::analyzer::store::resolution_selection::{
         SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
-        tests::qualifier_completion_gap_fixture_in_language,
+        tests::qualifier_completion_gap_fixture_with_source,
     };
     use brokk_bifrost_core::analyzer::Language;
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId;
@@ -1825,10 +2187,21 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[derive(Default)]
-    struct MutationServices(std::sync::atomic::AtomicUsize);
+    // Fields: refusals plus scope reads, scope reads alone, refusals alone.
+    struct MutationServices(
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    );
 
     impl brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal for MutationServices {
         fn refuse_read_reuse(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn record_language_scope_read(&self, language: Language) {
+            assert_eq!(language, Language::Python);
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -1894,6 +2267,7 @@ mod tests {
         let (authority, main) =
             MutationAuthority::current(selection, 9575, PythonBindingProfile::Runtime).unwrap();
         Ok(PythonMutationQuery {
+            memo: Default::default(),
             selection,
             store,
             read_reuse: read_reuse.ok_or_else(|| {
@@ -1906,6 +2280,7 @@ mod tests {
             owner: std::rc::Rc::new(()),
             operation: std::sync::Weak::new(),
             outcome: std::cell::RefCell::new(None),
+            parent_outcome: std::cell::RefCell::new(None),
         })
     }
 
@@ -1917,10 +2292,32 @@ mod tests {
         crate::analyzer::store::WorkspaceId,
         crate::analyzer::store::WorkspaceSnapshots,
     ) {
-        let (store, workspace, snapshots) = qualifier_completion_gap_fixture_in_language(
+        published_mutation_fixture_with_source(true)
+    }
+
+    fn published_mutation_fixture_with_source(
+        python_source: bool,
+    ) -> (
+        AnalyzerStore,
+        crate::analyzer::store::WorkspaceId,
+        crate::analyzer::store::WorkspaceSnapshots,
+    ) {
+        published_mutation_fixture_with_store(
+            python_source,
             AnalyzerStore::open_ephemeral().unwrap(),
-            Language::Python,
-        );
+        )
+    }
+
+    fn published_mutation_fixture_with_store(
+        python_source: bool,
+        store: AnalyzerStore,
+    ) -> (
+        AnalyzerStore,
+        crate::analyzer::store::WorkspaceId,
+        crate::analyzer::store::WorkspaceSnapshots,
+    ) {
+        let (store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_with_source(store, Language::Python, python_source);
         // Publish normalized mutation and summary rows on the selected Python
         // blob. A receiver-free write is open, but its exact name is known.
         store.conn.execute_fixture(|connection| {
@@ -1957,6 +2354,152 @@ mod tests {
             tx.commit().unwrap();
         });
         (store, workspace, snapshots)
+    }
+
+    #[test]
+    #[hardwon("#12614: a dynamic name on a known class can mutate __mro_entries__")]
+    fn dynamic_class_member_name_opens_object_base_hook() {
+        use super::super::super::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        };
+        for (kind, spelling, bases, entries) in [
+            (2, "unused", true, true),
+            (1, "__mro_", false, true),
+            (1, "__bases", true, false),
+        ] {
+            let (store, workspace, snapshots) = published_mutation_fixture();
+            store.conn.execute_fixture(move |connection| {
+                connection
+                    .execute(
+                        "UPDATE python_member_operations SET name_kind=?1 WHERE id=9575",
+                        [kind],
+                    )
+                    .unwrap();
+                if kind == 2 {
+                    connection.execute("DELETE FROM python_member_operation_names WHERE operation=9575", []).unwrap();
+                } else {
+                    connection.execute("UPDATE python_member_operation_names SET spelling=?1 WHERE operation=9575", [spelling]).unwrap();
+                }
+            });
+            let root = tempfile::tempdir().unwrap();
+            let project = crate::analyzer::project::TestProject::new(root.path(), Language::Python);
+            let cancellation = CancellationToken::new();
+            let services = MutationServices::default();
+            let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+            let SelectedResolutionOperationOpenOutcome::Ready(selected) = store
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        &project,
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_read_reuse(&services),
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("selected Python operation")
+            };
+            let session = ResolutionSession::unbounded();
+            let mutations = PythonMutationQuery::new(
+                &selected.ready,
+                9575,
+                PythonBindingProfile::Runtime,
+                &session,
+                &cancellation,
+            )
+            .unwrap();
+            assert!(mutations.dynamic_receiver_obligation().unwrap().is_none());
+            assert_eq!(mutations.parent_write_opens().unwrap(), (bases, entries));
+            for role in ["method_receiver", "class_receiver"] {
+                let mut outcome = mutations.parent_outcome.borrow_mut();
+                let row = &mut outcome.as_mut().unwrap().rows[0];
+                row.receiver_kind = role;
+                drop(outcome);
+                assert_eq!(
+                    mutations.parent_write_opens().unwrap(),
+                    (false, false),
+                    "{role}"
+                );
+            }
+            for role in ["method_receiver", "class_receiver"] {
+                let mut outcome = mutations.parent_outcome.borrow_mut();
+                let row = &mut outcome.as_mut().unwrap().rows[0];
+                row.receiver_kind = role;
+                row.name_kind = 0;
+                row.names = vec!["__bases__".to_owned()];
+                drop(outcome);
+                assert_eq!(
+                    mutations.parent_write_opens().unwrap(),
+                    (true, false),
+                    "{role}"
+                );
+            }
+            for form in [3, 4] {
+                let mut outcome = mutations.parent_outcome.borrow_mut();
+                let row = &mut outcome.as_mut().unwrap().rows[0];
+                row.form = form;
+                row.receiver_kind = "unresolved_name";
+                row.open_receiver = false;
+                row.name_kind = 0;
+                row.names = vec!["__mro_entries__".to_owned()];
+                drop(outcome);
+                assert_eq!(
+                    mutations.parent_write_opens().unwrap(),
+                    (false, true),
+                    "form {form}"
+                );
+                let mut outcome = mutations.parent_outcome.borrow_mut();
+                let row = &mut outcome.as_mut().unwrap().rows[0];
+                row.names = vec!["__bases__".to_owned()];
+                assert_eq!(row.parent_write_kind(), None, "form {form}");
+                row.name_kind = 2;
+                row.names.clear();
+                drop(outcome);
+                assert_eq!(
+                    mutations.parent_write_opens().unwrap(),
+                    (false, true),
+                    "known form {form}"
+                );
+                let mut outcome = mutations.parent_outcome.borrow_mut();
+                let row = &mut outcome.as_mut().unwrap().rows[0];
+                row.open_receiver = true;
+                drop(outcome);
+                assert_eq!(
+                    mutations.parent_write_opens().unwrap(),
+                    (false, false),
+                    "open form {form}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn python_mutation_missing_source_is_not_cancellation() {
+        let (store, workspace, snapshots) = published_mutation_fixture_with_source(false);
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must open its selected inventory");
+        };
+        let session = ResolutionSession::unbounded();
+        let services = MutationServices::default();
+        let mutations =
+            query(&selection, &store, Some(&services), &session, &cancellation).unwrap();
+        let error = mutations.dynamic_receiver_obligation().unwrap_err();
+        assert!(error.is_missing_required_source_facts(), "{error}");
+        assert!(!error.is_cancelled());
     }
 
     #[test]
@@ -2014,6 +2557,420 @@ mod tests {
             .expect_err("a corrupt operation form must fail the structural mutation read");
         assert!(error.is_corrupt(), "{error:?}");
         assert!(error.to_string().contains("form 99"), "{error}");
+        let error = mutations
+            .parent_write_opens()
+            .expect_err("the narrowed read must reject corrupt forms too");
+        assert!(error.is_corrupt(), "{error:?}");
+        assert!(error.to_string().contains("form 99"), "{error}");
+    }
+
+    #[test]
+    #[hardwon("#19347: owner budget refusal must rescan mutation inventories")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: test reads the selected SQL trace connection directly"
+    )]
+    fn mutation_memo_refusal_rescans_same_rows() {
+        use super::super::super::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        };
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1);
+        let store =
+            AnalyzerStore::open_ephemeral_with_config(&Default::default(), &budget).unwrap();
+        let (store, workspace, snapshots) = published_mutation_fixture_with_store(true, store);
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Python);
+        let cancellation = CancellationToken::new();
+        let services = MutationServices::default();
+        let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+        let SelectedResolutionOperationOpenOutcome::Ready(selected) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_read_reuse(&services),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("selected Python operation")
+        };
+        let first_session =
+            ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&cancellation));
+        let first = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &first_session,
+            &cancellation,
+        )
+        .unwrap();
+        first.dynamic_receiver_obligation().unwrap();
+        let rows = first.outcome.borrow().as_ref().unwrap().rows.clone();
+        assert!(!rows.is_empty());
+        assert!(
+            selected
+                .ready
+                .python_mutation_memo
+                .get(&first.authority)
+                .is_none()
+        );
+        let second_session =
+            ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&cancellation));
+        let second = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &second_session,
+            &cancellation,
+        )
+        .unwrap();
+        super::super::super::selected_sql_trace::begin_production_selected_sql_trace_on_connection(
+            selected.ready.inventory.connection(),
+        );
+        second.dynamic_receiver_obligation().unwrap();
+        let trace = super::super::super::selected_sql_trace::finish_production_selected_sql_trace_on_connection(selected.ready.inventory.connection());
+        assert!(trace.statement_count() > 0, "refusal must rescan");
+        let other = second.outcome.borrow();
+        let other_rows = &other.as_ref().unwrap().rows;
+        assert!(!std::sync::Arc::ptr_eq(&rows, other_rows));
+        assert_eq!(format!("{rows:?}"), format!("{other_rows:?}"));
+    }
+
+    #[derive(Default)]
+    struct MutationAttribution(std::sync::Mutex<Vec<String>>);
+    impl brokk_bifrost_core::attribution::AttributionFrame for MutationAttribution {
+        fn mark_unattributed(
+            &self,
+            sql: &str,
+            _: Option<&'static str>,
+            _: brokk_bifrost_core::attribution::ConnectionTag,
+        ) {
+            self.0.lock().unwrap().push(sql.to_owned());
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "test traces the selected reader")]
+    fn mutation_reuse_attribution(parent: bool, memo: bool) {
+        use super::super::super::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        };
+        use brokk_bifrost_core::attribution::{CoverageClass, enter_frame, enter_scope};
+        let (store, workspace, snapshots) = published_mutation_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Python);
+        let cancellation = CancellationToken::new();
+        let services = MutationServices::default();
+        let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+        let SelectedResolutionOperationOpenOutcome::Ready(selected) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_read_reuse(&services),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("selected Python operation")
+        };
+        let session = ResolutionSession::unbounded();
+        let first = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &session,
+            &cancellation,
+        )
+        .unwrap();
+        let second = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &session,
+            &cancellation,
+        )
+        .unwrap();
+        let read = |q: &PythonMutationQuery<'_, '_>| {
+            if parent {
+                q.parent_write_opens_completed().unwrap();
+            } else {
+                q.dynamic_receiver_obligation().unwrap();
+            }
+        };
+        let sql = if parent {
+            PARENT_STRUCTURAL_MUTATIONS_SQL
+        } else {
+            ALL_STRUCTURAL_MUTATIONS_SQL
+        };
+        let cold_query = query(
+            &selected.ready.inventory,
+            &store,
+            Some(&services),
+            &session,
+            &cancellation,
+        )
+        .unwrap();
+        let cold = std::sync::Arc::new(MutationAttribution::default());
+        {
+            let _frame = enter_frame(cold.clone());
+            read(&cold_query);
+        }
+        assert!(
+            cold.0.lock().unwrap().iter().any(|s| s == sql),
+            "cold scan must execute the outer statement"
+        );
+        // Fill the query outside the capture whose reuse is under test.
+        read(&first);
+        let reused = if memo { &second } else { &first };
+        if memo {
+            assert!(
+                selected
+                    .ready
+                    .python_mutation_memo
+                    .get(&first.authority)
+                    .is_some()
+            );
+        }
+        let hit = std::sync::Arc::new(MutationAttribution::default());
+        {
+            let _frame = enter_frame(hit.clone());
+            read(reused);
+        }
+        assert!(
+            hit.0.lock().unwrap().iter().any(|s| s == sql),
+            "cached read must refuse unattributed capture with the outer SQL"
+        );
+        let scoped_memo = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &session,
+            &cancellation,
+        )
+        .unwrap();
+        let scoped_read = if memo { &scoped_memo } else { reused };
+        let _scope = enter_scope("python_mutation_test", CoverageClass::DeclaredInputs);
+        super::super::super::selected_sql_trace::begin_production_selected_sql_trace_on_connection(
+            selected.ready.inventory.connection(),
+        );
+        read(scoped_read);
+        let trace = super::super::super::selected_sql_trace::finish_production_selected_sql_trace_on_connection(selected.ready.inventory.connection());
+        assert_eq!(
+            trace.statement_count(),
+            0,
+            "reuse executed SQL: {:?}",
+            trace.statements
+        );
+    }
+
+    #[test]
+    #[hardwon("#19602: operation mutation memo omitted unattributed refusal")]
+    fn mutation_memo_hit_attribution() {
+        mutation_reuse_attribution(false, true);
+    }
+
+    #[test]
+    #[hardwon("#19617: cached structural mutation outcome omitted unattributed refusal")]
+    fn mutation_cached_outcome_attribution() {
+        mutation_reuse_attribution(false, false);
+    }
+
+    #[test]
+    #[hardwon("#19617: cached parent-write outcome omitted unattributed refusal")]
+    fn mutation_cached_parent_attribution() {
+        mutation_reuse_attribution(true, false);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: test reads the selected SQL trace connection directly"
+    )]
+    fn request_mutation_memo_replays_work_and_keeps_witnesses_private() {
+        use super::super::super::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        };
+        let (store, workspace, snapshots) = published_mutation_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Python);
+        let cancellation = CancellationToken::new();
+        let services = MutationServices::default();
+        let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+        let SelectedResolutionOperationOpenOutcome::Ready(selected) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_read_reuse(&services),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("selected Python operation")
+        };
+        let stopped = ResolutionSession::bounded_with_total_work(
+            ReceiverAnalysisBudget::default(),
+            0,
+            Some(&cancellation),
+        );
+        let stopped_query = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &stopped,
+            &cancellation,
+        )
+        .unwrap();
+        assert!(
+            stopped_query
+                .dynamic_receiver_obligation()
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            selected
+                .ready
+                .python_mutation_memo
+                .get(&stopped_query.authority)
+                .is_none()
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cancelled_query = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &stopped,
+            &cancelled,
+        )
+        .unwrap();
+        assert!(
+            cancelled_query
+                .dynamic_receiver_obligation()
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert!(
+            selected
+                .ready
+                .python_mutation_memo
+                .get(&cancelled_query.authority)
+                .is_none()
+        );
+        let first_session =
+            ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&cancellation));
+        let first = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &first_session,
+            &cancellation,
+        )
+        .unwrap();
+        let scope_before = services.1.load(std::sync::atomic::Ordering::Relaxed);
+        first.dynamic_receiver_obligation().unwrap();
+        let scope_after_first = services.1.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(scope_after_first > scope_before);
+        let steps = first_session.scope_step_calls();
+        assert!(steps > 0);
+        let first_rows = first.outcome.borrow().as_ref().unwrap().rows.clone();
+        let second_session =
+            ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&cancellation));
+        let second = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &second_session,
+            &cancellation,
+        )
+        .unwrap();
+        super::super::super::selected_sql_trace::begin_production_selected_sql_trace_on_connection(
+            selected.ready.inventory.connection(),
+        );
+        second.dynamic_receiver_obligation().unwrap();
+        let hit_sql = super::super::super::selected_sql_trace::finish_production_selected_sql_trace_on_connection(
+            selected.ready.inventory.connection(),
+        );
+        assert_eq!(
+            hit_sql.statement_count(),
+            0,
+            "memo hit issued SQL: {:?}",
+            hit_sql.statements
+        );
+        assert!(services.1.load(std::sync::atomic::Ordering::Relaxed) > scope_after_first);
+        assert!(std::sync::Arc::ptr_eq(
+            &first_rows,
+            &second.outcome.borrow().as_ref().unwrap().rows
+        ));
+        assert_eq!(second_session.finish(()).work().scope_nodes, steps);
+        assert!(
+            second
+                .validate_witness(&first.witness())
+                .unwrap_err()
+                .is_stale_resolution()
+        );
+        let short = ResolutionSession::bounded_with_total_work(
+            ReceiverAnalysisBudget::default(),
+            steps - 1,
+            Some(&cancellation),
+        );
+        let third = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &short,
+            &cancellation,
+        )
+        .unwrap();
+        let refusals_before = services.2.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(third.dynamic_receiver_obligation().unwrap().is_some());
+        assert!(matches!(
+            third.outcome.borrow().as_ref().unwrap().quality,
+            MutationQuality::Stopped(_)
+        ));
+        assert_eq!(
+            services.2.load(std::sync::atomic::Ordering::Relaxed) - refusals_before,
+            1,
+            "a stopped mutation scan must refuse read reuse exactly once"
+        );
+        selected
+            .ready
+            .inventory
+            .with_owned_temp_write(|connection| {
+                connection
+                    .execute_batch("CREATE TEMP TABLE python_mutation_memo_test(x INTEGER)")?;
+                Ok(())
+            })
+            .unwrap();
+        let changed_session =
+            ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&cancellation));
+        let changed = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &changed_session,
+            &cancellation,
+        )
+        .unwrap();
+        changed.dynamic_receiver_obligation().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(
+            &first_rows,
+            &changed.outcome.borrow().as_ref().unwrap().rows
+        ));
+        assert!(changed_session.scope_step_calls() > 0);
     }
 
     #[test]
@@ -2086,6 +3043,45 @@ mod tests {
         // touching a selected row. The operation's stamp memo hides the commit
         // from interior reads.
         store.advance_data_version_for_test();
+        drop(
+            inventory
+                .derivation_read()
+                .unwrap()
+                .expect("reader available"),
+        );
+        let reuse_session = ResolutionSession::unbounded();
+        let reuse = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &reuse_session,
+            &cancellation,
+        )
+        .unwrap();
+        let old_main = selected
+            .ready
+            .python_mutation_memo
+            .get(&reuse.authority)
+            .unwrap()
+            .main
+            .lock()
+            .unwrap()
+            .to_owned();
+        reuse.dynamic_receiver_obligation().unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &mutations.outcome.borrow().as_ref().unwrap().rows,
+            &reuse.outcome.borrow().as_ref().unwrap().rows
+        ));
+        let new_main = selected
+            .ready
+            .python_mutation_memo
+            .get(&reuse.authority)
+            .unwrap()
+            .main
+            .lock()
+            .unwrap()
+            .to_owned();
+        assert_ne!(old_main, new_main);
         still_answers("memoized stamp");
 
         // The reader's first typed read creates its lazy TEMP schema, which
@@ -2124,6 +3120,26 @@ mod tests {
         drop(lease);
         still_answers("after the derivation read");
 
+        // Fill for the current TEMP authority before changing main, so the
+        // fresh query below must validate the entry's older publication.
+        let before_stale_session = ResolutionSession::unbounded();
+        let before_stale = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &before_stale_session,
+            &cancellation,
+        )
+        .unwrap();
+        before_stale.dynamic_receiver_obligation().unwrap();
+        assert!(
+            selected
+                .ready
+                .python_mutation_memo
+                .get(&before_stale.authority)
+                .is_some()
+        );
+
         // A commit that does change a selected input still fails closed, for
         // the scan, its rows and the derived header alike.
         store.conn.execute(|conn| {
@@ -2142,6 +3158,20 @@ mod tests {
                 .derivation_read()
                 .unwrap()
                 .expect("no crate stage holds this reader"),
+        );
+        let stale_session = ResolutionSession::unbounded();
+        let stale = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &stale_session,
+            &cancellation,
+        )
+        .unwrap();
+        assert!(
+            stale
+                .dynamic_receiver_obligation()
+                .is_err_and(|error| error.is_stale_resolution())
         );
         assert!(
             mutations
@@ -2256,6 +3286,34 @@ mod tests {
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert!(read(&session, &cancelled).unwrap_err().is_cancelled());
+
+        // An unavailable source publication is incomplete, not cancellation
+        // or proof that a reflective mutation cannot reach an import.
+        let missing = structural_mutations(
+            &selection,
+            9575,
+            PythonBindingProfile::Runtime,
+            &session,
+            &cancellation,
+            |_| Ok(None),
+        )
+        .unwrap_err();
+        assert!(missing.is_missing_required_source_facts(), "{missing}");
+        assert!(!missing.is_cancelled());
+        let interrupted = CancellationToken::new();
+        let error = structural_mutations(
+            &selection,
+            9575,
+            PythonBindingProfile::Runtime,
+            &session,
+            &interrupted,
+            |_| {
+                interrupted.cancel();
+                Ok(None)
+            },
+        )
+        .unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
 
         // Exercise the same owner-index path as PythonRules, with real SQL
         // and lexical work. Repeated derived reads must not spend a second

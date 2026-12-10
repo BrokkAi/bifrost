@@ -2,24 +2,24 @@
 mod rust_departing_wave2_root_tests {
     use rusqlite::OptionalExtension;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::{ready,roots};
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::{ready,roots};
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::persisted_blob_mutation_cost_fallback_sql;
+    use brokk_bifrost_store::analyzer::store::persisted_blob_mutation_cost_fallback_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::persisted_blob_mutation_cost_fallback_statement;
+    use brokk_bifrost_store::analyzer::store::persisted_blob_mutation_cost_fallback_statement;
 
-    use brokk_bifrost_analysis::analyzer::store::stale_generation_blob_costs_sql;
+    use brokk_bifrost_store::analyzer::store::stale_generation_blob_costs_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::measured_resolution_payload;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::measured_resolution_payload;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
     fn prepared_capsule(
         fixture: &crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::DenseSelectedMacroFixture,
-    ) -> brokk_bifrost_analysis::analyzer::store::resolution_publication::PreparedResolutionCapsule
+    ) -> brokk_bifrost_store::analyzer::store::resolution_publication::PreparedResolutionCapsule
     {
-        brokk_bifrost_analysis::analyzer::store::resolution_publication::prepare_resolution_capsule(
+        brokk_bifrost_store::analyzer::store::resolution_publication::prepare_resolution_capsule(
             fixture.key.clone(),
             fixture.checkpoint,
             fixture.module_scope,
@@ -86,7 +86,7 @@ mod rust_departing_wave2_root_tests {
                     );
                     assert_eq!(references, fixture.references.len());
 
-                    use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionCapsuleReferenceOwner;
+                    use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionCapsuleReferenceOwner;
                     use brokk_bifrost_core::analyzer::Range;
                     let stored_contexts = store.conn.execute(move |conn| {
                     conn.prepare(
@@ -140,7 +140,7 @@ mod rust_departing_wave2_root_tests {
                     assert!(!namespaces.is_empty());
                     for namespace in namespaces {
                         assert_eq!(
-                        brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::namespace_from_code(
+                        brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::namespace_from_code(
                             namespace
                         ).unwrap(),
                         expected_namespace
@@ -190,7 +190,7 @@ mod rust_departing_wave2_root_tests {
                             .unwrap(),
                     );
                     assert_eq!(cached.witness(), &witness);
-                    let reordered = brokk_bifrost_analysis::analyzer::store::resolution_publication::prepare_resolution_capsule(
+                    let reordered = brokk_bifrost_store::analyzer::store::resolution_publication::prepare_resolution_capsule(
                     fixture.key.clone(),
                     fixture.checkpoint,
                     fixture.module_scope,
@@ -258,7 +258,7 @@ mod rust_departing_wave2_root_tests {
                 let blob_id = witness.blob_id();
                 let workspace_id = owner.workspace_id.as_str().to_owned();
                 let (lang, generation, revision) = (owner.lang.clone(), owner.generation.0, owner.revision);
-                let state = |store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore| {
+                let state = |store: &brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore| {
                     store.conn.execute(|conn| {
                         conn.query_row(
                             "SELECT definition_inventory_state FROM workspace_file_versions WHERE rel_path = 'mounted/capsule.rs'",
@@ -279,11 +279,11 @@ mod rust_departing_wave2_root_tests {
                     )
                     .unwrap();
                     let version = tx.last_insert_rowid();
-                    brokk_bifrost_analysis::analyzer::store::replace_workspace_file_definition_inventory(
+                    brokk_bifrost_store::analyzer::store::replace_workspace_file_definition_inventory(
                         &tx,
                         version,
                         &[],
-                        brokk_bifrost_analysis::analyzer::store::DefinitionInventoryState::ProjectionComplete,
+                        brokk_bifrost_store::analyzer::store::DefinitionInventoryState::ProjectionComplete,
                     )
                     .unwrap();
                     tx.execute(
@@ -336,7 +336,7 @@ mod rust_departing_wave2_root_tests {
                     (changed_scope, fixture.host_input_start_line),
                     (fixture.module_scope, fixture.host_input_start_line + 1),
                 ] {
-                    let changed = brokk_bifrost_analysis::analyzer::store::resolution_publication::prepare_resolution_capsule(
+                    let changed = brokk_bifrost_store::analyzer::store::resolution_publication::prepare_resolution_capsule(
                     fixture.key.clone(),
                     fixture.checkpoint,
                     scope,
@@ -351,7 +351,7 @@ mod rust_departing_wave2_root_tests {
                     assert!(matches!(store.publish_selected_resolution_capsule(owner,&fixture.host_path,
             changed,&CancellationToken::default()).unwrap(),
             ResolutionContentPublicationOutcome::Unavailable(
-                brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable::InteriorOwnershipMismatch { .. })));
+                brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionUnavailable::InteriorOwnershipMismatch { .. })));
                 }
                 assert_eq!(store.conn.execute(|conn| conn.total_changes()), before);
                 let original = ready(
@@ -375,7 +375,7 @@ mod rust_departing_wave2_root_tests {
         "#13570: stale Rust capsule replacement must clear only retired references to the old blob"
     )]
     fn stale_rust_capsule_republishes_before_gc() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionCapsuleReferenceOwner;
+        use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionCapsuleReferenceOwner;
         crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::with_dense_selected_macro_fixture(
             |store, owner, fixtures| {
                 let fixture = fixtures.iter().find(|fixture| fixture.references.iter().all(|row| {
@@ -386,24 +386,20 @@ mod rust_departing_wave2_root_tests {
                 ).unwrap()).into_parts().0;
                 let old = publish(owner);
                 let blob_id = old.blob_id();
-                // Capsules normally have no standalone topology placement.
+                // Capsules normally have no standalone summary membership.
                 // Seed one retained direct referrer to exercise the replacement
                 // transaction's shared retirement guard and bounded drain.
-                let topology_id = store.conn.execute_fixture(move |conn| {
+                let summary_id = store.conn.execute_fixture(move |conn| {
                     let id = conn.query_row(
-                        "INSERT INTO rust_crate_topologies(topology_digest,crate_key,producer_epoch,
-                           target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,
-                           export_surface_digest,publication_state,broad_complete)
-                         VALUES(randomblob(32),randomblob(32),'fixture','lib','capsule_fixture',
-                                '2021','std',jsonb('[]'),1,randomblob(32),'complete',1)
-                         RETURNING topology_id", [], |row| row.get::<_,i64>(0),
+                        "INSERT INTO resolution_unit_summaries(lang,unit_kind,unit_key,summary_digest,
+                           producer_epoch,derivation_identity,complete,output_digest,publication_state)
+                         VALUES('rust','rust_crate',randomblob(32),randomblob(32),'fixture',
+                                zeroblob(32),1,randomblob(32),'complete')
+                         RETURNING summary_id", [], |row| row.get::<_,i64>(0),
                     ).unwrap();
                     conn.execute(
-                        "INSERT INTO rust_crate_containers(topology_id,container_path,kind,placement)
-                         VALUES(?1,'crate','module','root')", [id],
-                    ).unwrap();
-                    conn.execute(
-                        "INSERT INTO rust_crate_container_members VALUES(?1,'crate',?2)",
+                        "INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role)
+                         VALUES(?1,0,?2,'capsule.rs','declared')",
                         rusqlite::params![id,blob_id],
                     ).unwrap();
                     id
@@ -425,13 +421,11 @@ mod rust_departing_wave2_root_tests {
                 let replacement = publish(&next);
                 assert_eq!(old.blob_oid(), replacement.blob_oid());
                 assert_ne!(blob_id, replacement.blob_id());
-                let retained: (String, i64) = store.conn.execute(move |conn| conn.query_row(
-                    "SELECT publication_state,
-                       (SELECT count(*) FROM rust_crate_container_members WHERE topology_id=?1)
-                     FROM rust_crate_topologies WHERE topology_id=?1", [topology_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                let retained: i64 = store.conn.execute(move |conn| conn.query_row(
+                    "SELECT count(*) FROM resolution_unit_summary_members WHERE summary_id=?1 AND blob_id=?2",
+                    rusqlite::params![summary_id, blob_id], |row| row.get(0),
                 )).unwrap();
-                assert_eq!(retained, ("reclaiming".into(), 0));
+                assert_eq!(retained, 0, "replacement must withdraw the stale summary referrer");
             },
         );
     }
@@ -540,7 +534,7 @@ mod rust_departing_wave2_root_tests {
                     .reordered
                     .with_generic_node_payloads_for_publication_test();
                 let prepare = |dense| {
-                    brokk_bifrost_analysis::analyzer::store::resolution_publication::prepare_resolution_capsule(
+                    brokk_bifrost_store::analyzer::store::resolution_publication::prepare_resolution_capsule(
                     fixture.key.clone(),
                     fixture.checkpoint,
                     fixture.module_scope,

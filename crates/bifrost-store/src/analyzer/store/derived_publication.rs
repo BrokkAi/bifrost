@@ -2,17 +2,13 @@
 
 use super::*;
 
-/// Authority to retain one exact canonical source publication. This proves no
-/// resolution or IR product: those have independent producer epochs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SourcePublicationWitness {
-    key: BlobKey,
-    generation: GenerationId,
-    blob_id: i64,
-    publication_witness: i64,
-    store_nonce: Vec<u8>,
-}
+pub use brokk_bifrost_resolution::store_api::SourcePublicationWitness;
+
+pub(super) const UPDATE_RESOLUTION_PAYLOAD_COST_SQL: &str =
+    "UPDATE blob_payload_costs SET payload_bytes = ?2 WHERE blob_id = ?1";
+
+pub(super) const RETIRED_RESOLUTION_COST_SQL: &str =
+    "SELECT logical_rows, payload_bytes FROM resolution_fragment_interiors WHERE blob_id = ?1";
 
 const SOURCE_PUBLICATION_SQL: &str = "SELECT blob.id, blob.generation,
        meta.publication_witness, sequence.store_nonce
@@ -26,6 +22,25 @@ const SOURCE_PUBLICATION_SQL: &str = "SELECT blob.id, blob.generation,
          (SELECT generation FROM analysis_epochs WHERE lang = ?2), 0)
        AND meta.publication_witness IS NOT NULL";
 
+pub(super) fn source_format_matches_tx(
+    tx: &Transaction<'_>,
+    blob_id: i64,
+    language: Language,
+) -> Result<bool> {
+    let identity =
+        brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(language);
+    Ok(tx
+        .prepare_cached(super::CURRENT_SOURCE_FORMAT_SQL)?
+        .query_row(
+            params![
+                blob_id,
+                identity.facts_version,
+                identity.witness.as_ref().map(|witness| witness.as_slice())
+            ],
+            |row| row.get(0),
+        )?)
+}
+
 pub(super) fn source_publications_conn(
     conn: &Connection,
     keys: &[BlobKey],
@@ -33,13 +48,14 @@ pub(super) fn source_publications_conn(
     sync_requested_parsed_blobs(conn, keys)?;
     let mut statement = conn.prepare_cached(
         "SELECT requested.blob_oid, requested.lang, requested.parse_variant,
-                blob.id, blob.generation, meta.publication_witness, sequence.store_nonce
+                blob.id, blob.generation, meta.publication_witness, sequence.store_nonce, manifest.source_bytes
          FROM temp.requested_parsed_blobs AS requested
          JOIN blobs AS blob ON blob.blob_oid = requested.blob_oid
            AND blob.lang = requested.lang AND blob.parse_variant = requested.parse_variant
            AND blob.generation = COALESCE(
              (SELECT generation FROM analysis_epochs WHERE lang = requested.lang), 0)
          JOIN blob_meta AS meta ON meta.blob_id = blob.id AND meta.is_complete = 1
+         LEFT JOIN source_fact_manifests AS manifest ON manifest.blob_id = blob.id
          JOIN source_fact_readiness AS readiness
            ON readiness.blob_id = blob.id AND readiness.available = 1
          JOIN blob_publication_witness_sequence AS sequence ON sequence.id = 1
@@ -54,51 +70,48 @@ pub(super) fn source_publications_conn(
             lang: row.get(1)?,
             variant: row.get(2)?,
         };
-        let witness = SourcePublicationWitness {
-            key: key.clone(),
-            blob_id: row.get(3)?,
-            generation: GenerationId(row.get(4)?),
-            publication_witness: row.get(5)?,
-            store_nonce: row.get(6)?,
-        };
+        let witness = SourcePublicationWitness::new(
+            key.clone(),
+            GenerationId(row.get(4)?),
+            row.get(3)?,
+            row.get(5)?,
+            row.get(6)?,
+        )
+        .with_source_bytes(
+            row.get::<_, Option<i64>>(7)?
+                .and_then(|v| u64::try_from(v).ok()),
+        );
         witnesses.insert(key, witness);
     }
     Ok(witnesses)
 }
 
-impl SourcePublicationWitness {
-    pub(super) fn key(&self) -> &BlobKey {
-        &self.key
-    }
+pub(super) trait SourcePublicationWitnessSql: Sized {
+    fn read(conn: &Connection, key: &BlobKey) -> Result<Option<Self>>;
+    fn validate(&self, tx: &Transaction<'_>) -> Result<()>;
+}
 
-    pub(super) fn generation(&self) -> GenerationId {
-        self.generation
-    }
-
-    pub(super) fn blob_id(&self) -> i64 {
-        self.blob_id
-    }
-
-    pub(super) fn read(conn: &Connection, key: &BlobKey) -> Result<Option<Self>> {
+impl SourcePublicationWitnessSql for SourcePublicationWitness {
+    fn read(conn: &Connection, key: &BlobKey) -> Result<Option<Self>> {
         Ok(conn
             .prepare_cached(SOURCE_PUBLICATION_SQL)?
             .query_row(params![key.oid.to_string(), key.lang, key.variant], |row| {
-                Ok(Self {
-                    key: key.clone(),
-                    blob_id: row.get(0)?,
-                    generation: GenerationId(row.get(1)?),
-                    publication_witness: row.get(2)?,
-                    store_nonce: row.get(3)?,
-                })
+                Ok(Self::new(
+                    key.clone(),
+                    GenerationId(row.get(1)?),
+                    row.get(0)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
             })
             .optional()?)
     }
 
     fn validate(&self, tx: &Transaction<'_>) -> Result<()> {
-        if Self::read(tx, &self.key)?.as_ref() != Some(self) {
+        if Self::read(tx, self.key())?.as_ref() != Some(self) {
             return Err(StoreError::stale_resolution(format!(
                 "canonical source publication moved before derived publication: {:?}",
-                self.key
+                self.key()
             )));
         }
         Ok(())
@@ -109,15 +122,15 @@ impl SourcePublicationWitness {
 pub(super) struct PreparedDerivedBlob {
     source: SourcePublicationWitness,
     state: Arc<FileState>,
-    resolution: PreparedResolutionBundle,
-    semantic_ir: Option<PreparedSemanticIr>,
+    resolution: Option<PreparedResolutionBundle>,
+    semantic_language: Language,
     canonical_payload_bytes: usize,
     retained_payload_bytes: usize,
 }
 
 #[derive(Debug)]
 enum PreparedPublicationFragment {
-    Source(Box<PreparedParsedBlob>),
+    Source(Box<PreparedParsedBlobRows>),
     Derived(Box<PreparedDerivedBlob>),
 }
 
@@ -125,11 +138,11 @@ enum PreparedPublicationFragment {
 /// Missing or damaged canonical source uses the ordinary full-source payload.
 #[derive(Debug)]
 #[doc(hidden)]
-pub struct PreparedAnalysisPublication {
+pub struct PreparedAnalysisPublicationRows {
     fragments: Vec<PreparedPublicationFragment>,
 }
 
-impl PreparedAnalysisPublication {
+impl PreparedAnalysisPublicationRows {
     #[doc(hidden)]
     pub fn key(&self) -> &BlobKey {
         PreparedPersistenceEnvelope::key(self)
@@ -166,25 +179,16 @@ impl PreparedAnalysisPublication {
     }
 }
 
-impl PreparedParsedBlob {
+impl PreparedParsedBlobRows {
     pub(super) fn canonical_payload_bytes(&self) -> usize {
-        self.persisted_payload_bytes()
-            .checked_sub(self.resolution.payload_bytes() + self.key.lang.len())
-            .and_then(|bytes| {
-                bytes.checked_sub(
-                    self.semantic_ir
-                        .as_ref()
-                        .map_or(0, PreparedSemanticIr::payload_bytes),
-                )
-            })
-            .expect("prepared payload includes resolution and IR estimates")
+        self.canonical_payload_bytes
     }
 
     #[doc(hidden)]
     pub fn preserve_source_publications(
         mut self,
         sources: &[SourcePublicationWitness],
-    ) -> PreparedAnalysisPublication {
+    ) -> Result<PreparedAnalysisPublicationRows> {
         let additional = std::mem::take(&mut self.additional);
         assert!(
             additional
@@ -199,28 +203,33 @@ impl PreparedParsedBlob {
         let fragments = std::iter::once(self)
             .chain(additional)
             .map(|blob| {
-                let Some(source) = sources.iter().find(|source| source.key == blob.key) else {
-                    return PreparedPublicationFragment::Source(Box::new(blob));
+                let Some(source) = sources.iter().find(|source| source.key() == &blob.key) else {
+                    return Ok(PreparedPublicationFragment::Source(Box::new(blob)));
                 };
-                assert_eq!(source.generation, blob.generation);
+                if source.generation() != blob.generation {
+                    return Err(StoreError::stale_resolution(format!(
+                        "canonical source publication generation differs from prepared blob: {:?}: witness {:?}, prepared {:?}",
+                        blob.key, source.generation(), blob.generation
+                    )));
+                }
                 let canonical_payload_bytes = blob.canonical_payload_bytes();
-                PreparedPublicationFragment::Derived(Box::new(PreparedDerivedBlob {
+                Ok(PreparedPublicationFragment::Derived(Box::new(PreparedDerivedBlob {
                     source: source.clone(),
                     state: blob.state,
                     resolution: blob.resolution,
-                    semantic_ir: blob.semantic_ir,
+                    semantic_language: blob.semantic_language,
                     canonical_payload_bytes,
                     retained_payload_bytes: blob.payload_bytes,
-                }))
+                })))
             })
-            .collect();
-        PreparedAnalysisPublication { fragments }
+            .collect::<Result<Vec<_>>>()?;
+        Ok(PreparedAnalysisPublicationRows { fragments })
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum PreparedPublicationRef<'a> {
-    Source(&'a PreparedParsedBlob),
+    Source(&'a PreparedParsedBlobRows),
     Repair(super::source_publication::ExplicitRepairRef<'a>),
     Derived(&'a PreparedDerivedBlob),
 }
@@ -230,7 +239,7 @@ impl<'a> PreparedPublicationRef<'a> {
         match self {
             Self::Source(blob) => &blob.key,
             Self::Repair(repair) => &repair.prepared().key,
-            Self::Derived(blob) => &blob.source.key,
+            Self::Derived(blob) => blob.source.key(),
         }
     }
     pub(super) fn lang(self) -> &'a str {
@@ -240,43 +249,28 @@ impl<'a> PreparedPublicationRef<'a> {
         match self {
             Self::Source(blob) => blob.generation,
             Self::Repair(repair) => repair.prepared().generation,
-            Self::Derived(blob) => blob.source.generation,
+            Self::Derived(blob) => blob.source.generation(),
         }
     }
-    pub(super) fn resolution(self) -> &'a PreparedResolutionBundle {
+    pub(super) fn resolution(self) -> Option<&'a PreparedResolutionBundle> {
         match self {
-            Self::Source(blob) => &blob.resolution,
-            Self::Repair(repair) => &repair.prepared().resolution,
-            Self::Derived(blob) => &blob.resolution,
-        }
-    }
-    pub(super) fn semantic_ir(self) -> Option<&'a PreparedSemanticIr> {
-        match self {
-            Self::Source(blob) => blob.semantic_ir.as_ref(),
-            Self::Repair(repair) => repair.prepared().semantic_ir.as_ref(),
-            Self::Derived(blob) => blob.semantic_ir.as_ref(),
+            Self::Source(blob) => blob.resolution.as_ref(),
+            Self::Repair(repair) => repair.prepared().resolution.as_ref(),
+            Self::Derived(blob) => blob.resolution.as_ref(),
         }
     }
     pub(super) fn logical_rows(self) -> usize {
         match self {
             Self::Source(blob) => blob.logical_rows(),
             Self::Repair(repair) => repair.prepared().logical_rows(),
-            Self::Derived(blob) => blob.resolution.logical_rows().saturating_add(
-                blob.semantic_ir
-                    .as_ref()
-                    .map_or(0, PreparedSemanticIr::logical_rows),
-            ),
+            Self::Derived(blob) => blob.resolution.as_ref().map_or(0, |r| r.logical_rows()),
         }
     }
     pub(super) fn payload_bytes(self) -> usize {
         match self {
             Self::Source(blob) => blob.payload_bytes(),
             Self::Repair(repair) => repair.prepared().payload_bytes(),
-            Self::Derived(blob) => blob.resolution.payload_bytes().saturating_add(
-                blob.semantic_ir
-                    .as_ref()
-                    .map_or(0, PreparedSemanticIr::payload_bytes),
-            ),
+            Self::Derived(blob) => blob.resolution.as_ref().map_or(0, |r| r.payload_bytes()),
         }
     }
     pub(super) fn grouping_cost(self) -> super::PersistedMutationCost {
@@ -298,7 +292,7 @@ impl<'a> PreparedPublicationRef<'a> {
             (Self::Derived(left), Self::Derived(right)) => {
                 left.source == right.source
                     && left.resolution == right.resolution
-                    && left.semantic_ir == right.semantic_ir
+                    && left.semantic_language == right.semantic_language
                     && left.canonical_payload_bytes == right.canonical_payload_bytes
             }
             _ => false,
@@ -328,7 +322,7 @@ pub(super) trait PreparedPersistenceEnvelope: Send + 'static {
     }
 }
 
-impl PreparedPersistenceEnvelope for PreparedParsedBlob {
+impl PreparedPersistenceEnvelope for PreparedParsedBlobRows {
     fn fragment_count(&self) -> usize {
         self.fragment_count()
     }
@@ -345,7 +339,7 @@ impl PreparedPersistenceEnvelope for PreparedParsedBlob {
     }
 }
 
-impl PreparedPersistenceEnvelope for PreparedAnalysisPublication {
+impl PreparedPersistenceEnvelope for PreparedAnalysisPublicationRows {
     fn fragment_count(&self) -> usize {
         self.fragments.len()
     }
@@ -361,14 +355,13 @@ impl PreparedPersistenceEnvelope for PreparedAnalysisPublication {
 /// complete head needs no writes; a missing head has a zero previous cost.
 pub(super) struct DerivedReplacement {
     resolution: Option<PersistedMutationCost>,
-    semantic_ir: Option<PersistedMutationCost>,
 }
 
 pub(super) struct DerivedProducts<'a> {
     source: &'a SourcePublicationWitness,
     state: &'a FileState,
-    resolution: &'a PreparedResolutionBundle,
-    semantic_ir: Option<&'a PreparedSemanticIr>,
+    resolution: Option<&'a PreparedResolutionBundle>,
+    semantic_language: Language,
     canonical_payload_bytes: usize,
 }
 
@@ -377,8 +370,8 @@ impl PreparedDerivedBlob {
         DerivedProducts {
             source: &self.source,
             state: self.state.as_ref(),
-            resolution: &self.resolution,
-            semantic_ir: self.semantic_ir.as_ref(),
+            resolution: self.resolution.as_ref(),
+            semantic_language: self.semantic_language,
             canonical_payload_bytes: self.canonical_payload_bytes,
         }
     }
@@ -387,15 +380,15 @@ impl PreparedDerivedBlob {
 impl<'a> DerivedProducts<'a> {
     pub(super) fn from_parsed(
         source: &'a SourcePublicationWitness,
-        blob: &'a PreparedParsedBlob,
+        blob: &'a PreparedParsedBlobRows,
     ) -> Self {
-        assert_eq!(source.key, blob.key);
-        assert_eq!(source.generation, blob.generation);
+        assert_eq!(source.key(), &blob.key);
+        assert_eq!(source.generation(), blob.generation);
         Self {
             source,
             state: blob.state.as_ref(),
-            resolution: &blob.resolution,
-            semantic_ir: blob.semantic_ir.as_ref(),
+            resolution: blob.resolution.as_ref(),
+            semantic_language: blob.semantic_language,
             canonical_payload_bytes: blob.canonical_payload_bytes(),
         }
     }
@@ -405,30 +398,43 @@ impl<'a> DerivedProducts<'a> {
 
     pub(super) fn replacement(&self, tx: &Transaction<'_>) -> Result<DerivedReplacement> {
         self.source.validate(tx)?;
+        self.replacement_validated(tx)
+    }
+
+    fn replacement_validated(&self, tx: &Transaction<'_>) -> Result<DerivedReplacement> {
+        let Some(prepared_resolution) = self.resolution else {
+            if !source_format_matches_tx(tx, self.source.blob_id(), self.semantic_language)? {
+                return Err(StoreError::stale_resolution(
+                    "canonical source format changed before adoption",
+                ));
+            }
+            return Ok(DerivedReplacement { resolution: None });
+        };
         let resolution = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT producer_epoch, publication_state, logical_rows, payload_bytes
              FROM resolution_fragment_interiors WHERE blob_id = ?1",
-                [self.source.blob_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        PersistedMutationCost {
-                            logical_rows: row.get(2)?,
-                            payload_bytes: row.get(3)?,
-                        },
-                    ))
-                },
-            )
+            )?
+            .query_row([self.source.blob_id()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    PersistedMutationCost {
+                        logical_rows: row.get(2)?,
+                        payload_bytes: row.get(3)?,
+                    },
+                ))
+            })
             .optional()?;
-        let native_current = store_language_support(self.resolution.semantic_language())
-            .map(|support| support.native_resolution_rows_current(tx, self.source.blob_id))
-            .transpose()?
-            .unwrap_or(true);
+        let native_current = super::native_rows::native_resolution_rows_current(
+            prepared_resolution.semantic_language(),
+            tx,
+            self.source.blob_id(),
+            &self.state.resolution_facts,
+        )?;
         let resolution = match resolution {
             Some((epoch, state, _))
-                if epoch == self.resolution.producer_epoch()
+                if epoch == prepared_resolution.producer_epoch()
                     && state == "complete"
                     && native_current =>
             {
@@ -436,57 +442,33 @@ impl<'a> DerivedProducts<'a> {
             }
             old => Some(old.map_or(PersistedMutationCost::default(), |(_, _, cost)| cost)),
         };
-        let semantic_ir = if let Some(prepared) = &self.semantic_ir {
-            let previous = tx
-                .query_row(
-                    "SELECT producer_epoch, publication_state, logical_rows, payload_bytes
-                 FROM semantic_ir_publications WHERE blob_id = ?1",
-                    [self.source.blob_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            PersistedMutationCost {
-                                logical_rows: row.get(2)?,
-                                payload_bytes: row.get(3)?,
-                            },
-                        ))
-                    },
-                )
-                .optional()?;
-            match previous {
-                Some((epoch, state, _))
-                    if epoch == prepared.producer_epoch() && state == "complete" =>
-                {
-                    None
-                }
-                old => Some(old.map_or(PersistedMutationCost::default(), |(_, _, cost)| cost)),
-            }
-        } else {
-            None
-        };
-        Ok(DerivedReplacement {
-            resolution,
-            semantic_ir,
-        })
+        Ok(DerivedReplacement { resolution })
     }
 
     /// Total payload bytes of the Source plus its stored resolution and IR rows.
+    ///
+    /// The IR term is read from `semantic_ir_publications` rather than taken
+    /// from a prepared payload because semantic IR is persisted on demand, not
+    /// at parse time. Both callers below need it: adopting a healthy Source
+    /// must not rewrite `blob_payload_costs` without already-ensured IR bytes,
+    /// and a resolution-only replacement must not drop them either (#16114).
     fn expected_payload_bytes(&self, tx: &Transaction<'_>) -> Result<i64> {
-        let blob_id = self.source.blob_id;
-        let resolution_bytes: usize = tx.query_row(
-            "SELECT payload_bytes FROM resolution_fragment_interiors WHERE blob_id = ?1",
-            [blob_id],
-            |row| row.get(0),
+        let blob_id = self.source.blob_id();
+        let resolution_bytes = usize::try_from(
+            brokk_bifrost_core::cache_gc::effective_resolution_payload_bytes_tx(tx, blob_id)?,
+        )
+        .map_err(|_| StoreError::corrupt("negative resolution payload"))?;
+        let semantic_bytes: usize = tx.prepare_cached("SELECT COALESCE((SELECT payload_bytes FROM semantic_ir_publications WHERE blob_id = ?1), 0)")?.query_row(
+            [blob_id], |row| row.get(0),
         )?;
-        let semantic_bytes: usize = tx.query_row(
-            "SELECT COALESCE((SELECT payload_bytes FROM semantic_ir_publications WHERE blob_id = ?1), 0)",
+        let mutation_bytes: usize = tx.prepare_cached("SELECT COALESCE((SELECT SUM(payload_bytes) FROM module_member_mutation_facts WHERE blob_id = ?1), 0)")?.query_row(
             [blob_id], |row| row.get(0),
         )?;
         usize_to_i64(
             self.canonical_payload_bytes
                 .saturating_add(resolution_bytes)
-                .saturating_add(semantic_bytes),
+                .saturating_add(semantic_bytes)
+                .saturating_add(mutation_bytes),
         )
     }
 
@@ -495,27 +477,28 @@ impl<'a> DerivedProducts<'a> {
         tx: &Transaction<'_>,
         replacement: DerivedReplacement,
         surfaces: &mut surface_relations::SurfaceBatch,
+        interner: &mut resolution::IdentityInterner,
         cancellation: &CancellationToken,
     ) -> Result<PersistedMutationCost> {
-        if replacement.resolution.is_none() && replacement.semantic_ir.is_none() {
+        if replacement.resolution.is_none() {
             // Adopting a healthy Source writes nothing; a missing or corrupt
             // cost row is repaired (with its cascade cache) only when it differs.
-            let blob_id = self.source.blob_id;
+            let blob_id = self.source.blob_id();
             let expected = self.expected_payload_bytes(tx)?;
             let current: Option<i64> = tx
-                .query_row(
-                    "SELECT payload_bytes FROM blob_payload_costs WHERE blob_id = ?1",
-                    [blob_id],
-                    |row| row.get(0),
-                )
+                .prepare_cached("SELECT payload_bytes FROM blob_payload_costs WHERE blob_id = ?1")?
+                .query_row([blob_id], |row| row.get(0))
                 .optional()?;
             if current != Some(expected) {
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO blob_payload_costs(blob_id, payload_bytes) VALUES(?1, ?2)
                      ON CONFLICT(blob_id) DO UPDATE SET payload_bytes = excluded.payload_bytes",
-                    params![blob_id, expected],
-                )?;
-                tx.execute("UPDATE blobs SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL WHERE id = ?1", [blob_id])?;
+                )?
+                .execute(params![blob_id, expected])?;
+                tx.prepare_cached("UPDATE blobs SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL WHERE id = ?1")?.execute([blob_id])?;
+            }
+            if self.resolution.is_none() {
+                return Ok(PersistedMutationCost::default());
             }
             let (_, cost) =
                 surfaces.ensure_tx(tx, blob_id, self.source.key(), self.source.generation())?;
@@ -524,109 +507,95 @@ impl<'a> DerivedProducts<'a> {
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("derived publication was cancelled"));
         }
-        let blob_id = self.source.blob_id;
-        let key = &self.source.key;
-        if replacement.resolution.is_some() {
-            unit_summaries::withdraw_versions_of_replaced_blob(
-                tx,
-                &key.oid.to_string(),
-                &key.lang,
-                key.variant,
-            )?;
-            {
-                let _cascade = sealed_families::CascadeDelete::new(tx);
-                if let Some(support) = store_language_support(self.resolution.semantic_language()) {
-                    support.retire_native_resolution_rows(tx, blob_id)?;
-                }
-            }
-            csharp_compilation::extent::before_blob_delete(tx, key)?;
-            {
-                let _cascade = sealed_families::CascadeDelete::new(tx);
-                tx.execute(
-                    "DELETE FROM resolution_fragment_interiors WHERE blob_id = ?1",
-                    [blob_id],
-                )?;
-            }
-            if !resolution::insert_prepared_bundle_tx(
-                tx,
-                blob_id,
-                &key.lang,
-                self.resolution,
-                cancellation,
-            )? {
-                return Err(StoreError::cancelled(
-                    "derived resolution publication was cancelled",
-                ));
-            }
-            if let Some(support) = store_language_support(self.resolution.semantic_language()) {
-                support.publish_native_resolution_rows(
-                    tx,
-                    blob_id,
-                    &self.state.resolution_facts,
-                    cancellation,
-                )?;
-            }
-        }
-        if replacement.semantic_ir.is_some() {
-            tx.execute(
-                "DELETE FROM semantic_ir_publications WHERE blob_id = ?1",
-                [blob_id],
-            )?;
-            if !insert_semantic_ir_tx(
-                tx,
-                blob_id,
-                &key.lang,
-                self.semantic_ir
-                    .as_ref()
-                    .expect("IR replacement has prepared rows"),
-                cancellation,
-            )? {
-                return Err(StoreError::cancelled(
-                    "derived IR publication was cancelled",
-                ));
-            }
-        }
+        let blob_id = self.source.blob_id();
+        let key = self.source.key();
+        self.replace_resolution_rows(tx, interner, cancellation)?;
         let payload_bytes = self.expected_payload_bytes(tx)?;
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO blob_payload_costs(blob_id, payload_bytes) VALUES(?1, ?2)
              ON CONFLICT(blob_id) DO UPDATE SET payload_bytes = excluded.payload_bytes",
-            params![blob_id, payload_bytes],
-        )?;
+        )?
+        .execute(params![blob_id, payload_bytes])?;
         // Cached cascade costs cover the old derived products, so invalidate the
         // accounting cache without changing the source's publication witness.
-        tx.execute("UPDATE blobs SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL WHERE id = ?1", [blob_id])?;
+        tx.prepare_cached("UPDATE blobs SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL WHERE id = ?1")?.execute([blob_id])?;
         let (_, surface_cost) = surfaces.ensure_tx(tx, blob_id, key, self.source.generation())?;
         csharp_compilation::extent::content_available(tx, &key.lang, blob_id)?;
         Ok(surface_cost)
     }
+    fn replace_resolution_rows(
+        &self,
+        tx: &Transaction<'_>,
+        interner: &mut resolution::IdentityInterner,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let blob_id = self.source.blob_id();
+        let key = self.source.key();
+        let prepared_resolution = self.resolution.expect("replacement has a resolution");
+        unit_summaries::withdraw_versions_of_replaced_blob(
+            tx,
+            &key.oid.to_string(),
+            &key.lang,
+            key.variant,
+        )?;
+        {
+            let _cascade = sealed_families::CascadeDelete::new(tx);
+            super::native_rows::retire_native_resolution_rows(
+                prepared_resolution.semantic_language(),
+                tx,
+                blob_id,
+            )?;
+        }
+        csharp_compilation::extent::before_blob_delete(tx, key)?;
+        {
+            let _cascade = sealed_families::CascadeDelete::new(tx);
+            sealed_families::prepare_cached(
+                tx,
+                "DELETE FROM resolution_fragment_interiors WHERE blob_id = ?1",
+            )?
+            .execute([blob_id])?;
+        }
+        if !resolution::insert_prepared_bundle_tx(
+            tx,
+            blob_id,
+            &key.lang,
+            prepared_resolution,
+            interner,
+            cancellation,
+        )? {
+            return Err(StoreError::cancelled(
+                "derived resolution publication was cancelled",
+            ));
+        }
+        super::native_rows::publish_native_resolution_rows(
+            prepared_resolution.semantic_language(),
+            tx,
+            blob_id,
+            &self.state.resolution_facts,
+            cancellation,
+        )?;
+        Ok(())
+    }
 }
 
 impl DerivedReplacement {
+    pub(super) fn writes_resolution(&self) -> bool {
+        self.resolution.is_some()
+    }
+
     pub(super) fn cost(&self, blob: &DerivedProducts<'_>) -> PersistedMutationCost {
         let mut cost = PersistedMutationCost::default();
         if let Some(old) = self.resolution {
-            cost.logical_rows = old
-                .logical_rows
-                .saturating_add(blob.resolution.logical_rows());
-            cost.payload_bytes = old
-                .payload_bytes
-                .saturating_add(blob.resolution.payload_bytes());
-        }
-        if let Some(old) = self.semantic_ir {
-            let prepared = blob
-                .semantic_ir
-                .as_ref()
-                .expect("IR replacement has prepared rows");
-            cost.logical_rows = cost
-                .logical_rows
-                .saturating_add(old.logical_rows)
-                .saturating_add(prepared.logical_rows());
-            cost.payload_bytes = cost
-                .payload_bytes
-                .saturating_add(old.payload_bytes)
-                .saturating_add(prepared.payload_bytes());
-        }
-        if self.resolution.is_some() || self.semantic_ir.is_some() {
+            cost.logical_rows = old.logical_rows.saturating_add(
+                blob.resolution
+                    .expect("replacement has resolution")
+                    .logical_rows(),
+            );
+            cost.payload_bytes = old.payload_bytes.saturating_add(
+                blob.resolution
+                    .expect("replacement has resolution")
+                    .payload_bytes(),
+            );
             cost.logical_rows = cost.logical_rows.saturating_add(2);
         }
         cost
@@ -634,21 +603,566 @@ impl DerivedReplacement {
 }
 
 impl AnalyzerStore {
+    /// The exact canonical source publication witnesses for `keys`, in input
+    /// order. A key without a healthy current publication is omitted.
     #[doc(hidden)]
-    pub fn persist_prepared_analysis_publications_with_cancellation(
+    pub fn source_publications(
         &self,
-        prepared: Vec<PreparedAnalysisPublication>,
+        keys: &[super::BlobKey],
+    ) -> Result<Vec<(super::BlobKey, SourcePublicationWitness)>> {
+        let keys = keys.to_vec();
+        self.conn.execute(move |conn| {
+            let witnesses = source_publications_conn(conn, &keys)?;
+            Ok(keys
+                .into_iter()
+                .filter_map(|key| witnesses.get(&key).cloned().map(|witness| (key, witness)))
+                .collect())
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn persist_prepared_analysis_publication_rows_with_cancellation(
+        &self,
+        prepared: Vec<PreparedAnalysisPublicationRows>,
         cancellation: &CancellationToken,
         limits: PersistBatchTargets,
     ) -> (
-        Vec<PersistPreparedOutcome<PreparedAnalysisPublication>>,
+        Vec<PersistPreparedOutcome<PreparedAnalysisPublicationRows>>,
         PersistBatchStats,
     ) {
         let counters = self.prepared_write_counters();
         let cancellation = cancellation.clone();
         self.conn.execute(move |conn| {
             PreparedPersistenceWriter::new(conn, counters, cancellation)
-                .persist_prepared_blobs(prepared, limits)
+                .persist_prepared_blob_rows(prepared, limits)
         })
+    }
+}
+
+fn resolution_grouping_cost(new: (usize, usize), old: (usize, usize)) -> (usize, usize) {
+    (
+        new.0
+            .saturating_add(old.0)
+            .saturating_add(if old.0 > 0 { 2 } else { 0 }),
+        new.1.saturating_add(old.1),
+    )
+}
+
+fn prepared_resolution_grouping_cost(
+    lang: &str,
+    item: &brokk_bifrost_resolution::store_api::PreparedResolutionRows,
+    old: (usize, usize),
+) -> (usize, usize) {
+    let surface = item
+        .inner_ref()
+        .downcast_ref::<super::prepared_blob::PreparedResolutionPayload>()
+        .map_or_else(PersistedMutationCost::default, |(resolution, state)| {
+            surface_relations::prepared_surface_cost_for_bundle(lang, resolution, state)
+        });
+    resolution_grouping_cost(
+        (
+            item.logical_rows().saturating_add(surface.logical_rows),
+            item.payload_bytes().saturating_add(surface.payload_bytes),
+        ),
+        old,
+    )
+}
+
+fn resolution_batch_accepts(
+    limits: PersistBatchTargets,
+    count: usize,
+    cost: (usize, usize),
+    next: (usize, usize),
+) -> bool {
+    count < limits.max_blobs
+        && cost.0.saturating_add(next.0) <= limits.max_rows
+        && cost.1.saturating_add(next.1) <= limits.max_payload_bytes
+}
+
+impl AnalyzerStore {
+    #[doc(hidden)]
+    pub fn publish_prepared_resolutions(
+        &self,
+        prepared: Vec<(
+            SourcePublicationWitness,
+            brokk_bifrost_resolution::store_api::PreparedResolutionRows,
+        )>,
+        cancellation: &CancellationToken,
+        limits: PersistBatchTargets,
+    ) -> Result<Vec<brokk_bifrost_resolution::store_api::ResolutionPublicationOutcome>> {
+        use brokk_bifrost_resolution::store_api::ResolutionPublicationOutcome as Outcome;
+        if cancellation.is_cancelled() {
+            return Ok(vec![Outcome::Cancelled; prepared.len()]);
+        }
+        let limits = limits.normalized();
+        let costs = {
+            let conn = self.active_read_conn()?;
+            let mut stmt = conn.prepare_cached(RETIRED_RESOLUTION_COST_SQL)?;
+            let mut costs = HashMap::default();
+            for (source, _) in &prepared {
+                if cancellation.is_cancelled() {
+                    return Ok(vec![Outcome::Cancelled; prepared.len()]);
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    costs.entry(source.blob_id())
+                {
+                    let cost: Option<(usize, usize)> = stmt
+                        .query_row([source.blob_id()], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()?;
+                    entry.insert(cost.unwrap_or_default());
+                }
+            }
+            costs
+        };
+        let mut remaining = prepared
+            .into_iter()
+            .map(|(source, item)| {
+                let (old_rows, old_bytes) = costs[&source.blob_id()];
+                let cost = prepared_resolution_grouping_cost(
+                    &source.key().lang,
+                    &item,
+                    (old_rows, old_bytes),
+                );
+                ((source, item), cost)
+            })
+            .peekable();
+        let mut outcomes = Vec::new();
+        while let Some(item) = remaining.next() {
+            if cancellation.is_cancelled() {
+                outcomes.push(Outcome::Cancelled);
+                outcomes.extend(std::iter::repeat_n(Outcome::Cancelled, remaining.count()));
+                break;
+            }
+            let (item, (mut rows, mut bytes)) = item;
+            let mut batch = vec![item];
+            while let Some((_, (next_rows, next_bytes))) = remaining.peek() {
+                if !resolution_batch_accepts(
+                    limits,
+                    batch.len(),
+                    (rows, bytes),
+                    (*next_rows, *next_bytes),
+                ) {
+                    break;
+                }
+                let (next, (next_rows, next_bytes)) = remaining.next().expect("peeked item");
+                rows = rows.saturating_add(next_rows);
+                bytes = bytes.saturating_add(next_bytes);
+                batch.push(next);
+            }
+            let _lock = match self.db_path() {
+                Some(path) => {
+                    match brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire_cancellable(
+                        path,
+                        "publishing resolutions",
+                        cancellation,
+                    ) {
+                        Ok(lock) => Some(lock),
+                        Err(_) if cancellation.is_cancelled() => {
+                            outcomes.extend(std::iter::repeat_n(
+                                Outcome::Cancelled,
+                                batch.len() + remaining.count(),
+                            ));
+                            break;
+                        }
+                        Err(error) => {
+                            return Err(StoreError::new(format!("acquiring build lock: {error}")));
+                        }
+                    }
+                }
+                None => None,
+            };
+            let cancellation = cancellation.clone();
+            let result = self
+                .conn
+                .execute(move |conn| publish_resolution_batch_conn(conn, batch, &cancellation))?;
+            let cancelled = result.contains(&Outcome::Cancelled);
+            outcomes.extend(result);
+            if cancelled {
+                outcomes.extend(std::iter::repeat_n(Outcome::Cancelled, remaining.count()));
+                break;
+            }
+        }
+        Ok(outcomes)
+    }
+}
+
+fn restore_blob_payload_cost(tx: &Transaction<'_>, blob_id: i64) -> Result<()> {
+    let cost: i64 = tx
+        .prepare_cached(persisted_blob_payload_cost_by_id_sql())?
+        .query_row([blob_id], |row| row.get(0))?;
+    tx.prepare_cached("INSERT INTO blob_payload_costs(blob_id, payload_bytes) VALUES(?1, ?2) ON CONFLICT(blob_id) DO UPDATE SET payload_bytes = excluded.payload_bytes")?.execute( params![blob_id, cost])?;
+    Ok(())
+}
+
+fn publish_resolution_batch_conn(
+    conn: &mut Connection,
+    batch: Vec<(
+        SourcePublicationWitness,
+        brokk_bifrost_resolution::store_api::PreparedResolutionRows,
+    )>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<brokk_bifrost_resolution::store_api::ResolutionPublicationOutcome>> {
+    use brokk_bifrost_resolution::store_api::ResolutionPublicationOutcome as Outcome;
+    let total = batch.len();
+    if super::candidate_isolation::writer_has_unowned_active_candidate(conn) {
+        return Ok(vec![Outcome::CandidateBuildActive; total]);
+    }
+    if cancellation.is_cancelled() {
+        return Ok(vec![Outcome::Cancelled; total]);
+    }
+    let result = resolution::with_resolution_progress_handler(conn, cancellation, |conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut interner = resolution::IdentityInterner::default();
+        let mut surfaces = surface_relations::SurfaceBatch::default();
+        let mut outcomes = Vec::with_capacity(total);
+        for (source, prepared) in batch {
+            if cancellation.is_cancelled() {
+                return Ok(vec![Outcome::Cancelled; total]);
+            }
+            if prepared.key() != source.key() {
+                return Err(StoreError::corrupt(
+                    "resolution key does not match source witness",
+                ));
+            }
+            let payload = prepared
+                .into_inner()
+                .downcast::<super::prepared_blob::PreparedResolutionPayload>()
+                .map_err(|_| StoreError::corrupt("resolution rows came from another store"))?;
+            let (resolution, state) = *payload;
+            match source.validate(&tx) {
+                Ok(()) => {}
+                Err(error) if error.is_stale_resolution() => {
+                    outcomes.push(Outcome::StaleSource);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            if !source_format_matches_tx(&tx, source.blob_id(), resolution.semantic_language())? {
+                outcomes.push(Outcome::StaleSource);
+                continue;
+            }
+            let active: Option<String> = tx
+                .prepare_cached(
+                    "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang = ?1",
+                )?
+                .query_row([&source.key().lang], |r| r.get(0))
+                .optional()?;
+            if active.as_deref() != Some(resolution.producer_epoch()) {
+                outcomes.push(Outcome::StaleEpoch);
+                continue;
+            }
+            let current: Option<i64> = tx
+                .prepare_cached("SELECT payload_bytes FROM blob_payload_costs WHERE blob_id = ?1")?
+                .query_row([source.blob_id()], |row| row.get(0))
+                .optional()?;
+            let old_effective =
+                brokk_bifrost_core::cache_gc::effective_resolution_payload_bytes_tx(
+                    &tx,
+                    source.blob_id(),
+                )?;
+            let products = DerivedProducts {
+                source: &source,
+                state: &state,
+                resolution: Some(&resolution),
+                semantic_language: resolution.semantic_language(),
+                canonical_payload_bytes: 0,
+            };
+            let replacement = products.replacement_validated(&tx)?;
+            if replacement.resolution.is_none() {
+                let missing_surface = !surface_relations::surface_set_current(
+                    &tx,
+                    source.blob_id(),
+                    &source.key().lang,
+                )?;
+                let repaired_surface = if missing_surface {
+                    let (digest, cost) = surfaces.ensure_tx(
+                        &tx,
+                        source.blob_id(),
+                        source.key(),
+                        source.generation(),
+                    )?;
+                    digest.is_some() || cost.logical_rows > 0
+                } else {
+                    false
+                };
+                let repaired_cost = current.is_none();
+                if repaired_cost {
+                    restore_blob_payload_cost(&tx, source.blob_id())?;
+                }
+                if repaired_surface || repaired_cost {
+                    tx.prepare_cached("UPDATE blobs SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL WHERE id = ?1")?.execute([source.blob_id()])?;
+                }
+                let repaired_extent = csharp_compilation::extent::content_available(
+                    &tx,
+                    &source.key().lang,
+                    source.blob_id(),
+                )?;
+                outcomes.push(if repaired_surface || repaired_extent || repaired_cost {
+                    Outcome::Published
+                } else {
+                    Outcome::UnchangedComplete
+                });
+                continue;
+            }
+            match products.replace_resolution_rows(&tx, &mut interner, cancellation) {
+                Ok(()) => {}
+                Err(error) if error.is_cancelled() => return Ok(vec![Outcome::Cancelled; total]),
+                Err(error) => return Err(error),
+            }
+            let new_effective =
+                brokk_bifrost_core::cache_gc::effective_resolution_payload_bytes_tx(
+                    &tx,
+                    source.blob_id(),
+                )?;
+            if let Some(current) = current {
+                let updated = current
+                    .saturating_sub(old_effective)
+                    .saturating_add(new_effective)
+                    .max(0);
+                tx.prepare_cached(UPDATE_RESOLUTION_PAYLOAD_COST_SQL)?
+                    .execute(params![source.blob_id(), updated])?;
+                #[cfg(debug_assertions)]
+                {
+                    let stored: i64 = tx
+                        .prepare_cached(
+                            "SELECT payload_bytes FROM blob_payload_costs WHERE blob_id = ?1",
+                        )?
+                        .query_row([source.blob_id()], |row| row.get(0))?;
+                    assert_eq!(stored, updated, "resolution publication byte delta");
+                }
+            } else {
+                restore_blob_payload_cost(&tx, source.blob_id())?;
+            }
+            tx.prepare_cached("UPDATE blobs SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL WHERE id = ?1")?.execute([source.blob_id()])?;
+            surfaces.ensure_tx(&tx, source.blob_id(), source.key(), source.generation())?;
+            csharp_compilation::extent::content_available(
+                &tx,
+                &source.key().lang,
+                source.blob_id(),
+            )?;
+            outcomes.push(Outcome::Published);
+        }
+        if cancellation.is_cancelled() {
+            return Ok(vec![Outcome::Cancelled; total]);
+        }
+        tx.commit()?;
+        Ok(outcomes)
+    });
+    match result {
+        Err(error) if error.is_sqlite_interrupted() && cancellation.is_cancelled() => {
+            Ok(vec![Outcome::Cancelled; total])
+        }
+        result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brokk_bifrost_resolution::store_api::{
+        PreparedResolutionRows, ResolutionPublicationOutcome,
+    };
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: replacement batches must account for retired resolution rows"
+    )]
+    fn retired_resolution_cost_splits_batches_by_rows_and_bytes() {
+        let cost = resolution_grouping_cost((1, 1), (10, 100));
+        assert_eq!(cost, (13, 101));
+        let limits = PersistBatchTargets {
+            max_blobs: 10,
+            max_rows: 25,
+            max_payload_bytes: 1000,
+        };
+        assert!(!resolution_batch_accepts(limits, 1, cost, cost));
+        let limits = PersistBatchTargets {
+            max_blobs: 10,
+            max_rows: 100,
+            max_payload_bytes: 201,
+        };
+        assert!(!resolution_batch_accepts(limits, 1, cost, cost));
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: batched resolution omitted surface publication costs"
+    )]
+    fn surface_cost_splits_resolution_batches() {
+        let blob = super::super::tests::empty_publication(Oid::zero(), "python");
+        let surface = surface_relations::prepared_surface_cost_for_bundle(
+            "python",
+            blob.resolution.as_ref().unwrap(),
+            &blob.state,
+        );
+        assert!(surface.logical_rows > 0 && surface.payload_bytes > 0);
+        let rows = PreparedResolutionRows::new(
+            blob.key.clone(),
+            (blob.resolution.unwrap(), blob.state),
+            1,
+            1,
+        );
+        let cost = prepared_resolution_grouping_cost("python", &rows, (0, 0));
+        assert_eq!(cost, (1 + surface.logical_rows, 1 + surface.payload_bytes));
+        let limits = PersistBatchTargets {
+            max_blobs: 10,
+            max_rows: cost.0 * 2 - 1,
+            max_payload_bytes: usize::MAX,
+        };
+        assert!(!resolution_batch_accepts(limits, 1, cost, cost));
+        let limits = PersistBatchTargets {
+            max_blobs: 10,
+            max_rows: usize::MAX,
+            max_payload_bytes: cost.1 * 2 - 1,
+        };
+        assert!(!resolution_batch_accepts(limits, 1, cost, cost));
+    }
+    #[test]
+    fn source_only_blob_publishes_and_reuses_a_resolution() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let mut blob = super::super::tests::empty_publication(Oid::zero(), "java");
+        Arc::get_mut(&mut blob.state).unwrap().source_facts =
+            Some(super::super::structural_format_isolation_tests::empty_facts(123));
+        blob.source_facts_version = Some(
+            brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                Language::Java,
+            )
+            .facts_version,
+        );
+        let resolution = blob.resolution.take().unwrap();
+        blob.logical_rows -= resolution.logical_rows();
+        blob.payload_bytes -= resolution.payload_bytes();
+        blob.mutation_logical_rows = blob.logical_rows;
+        blob.mutation_payload_bytes = blob.payload_bytes;
+        let key = blob.key.clone();
+        let state = Arc::clone(&blob.state);
+        store
+            .ensure_resolution_producer_epoch_value(
+                "java",
+                Language::Java,
+                resolution.producer_epoch(),
+            )
+            .unwrap();
+        let (written, _) =
+            store.persist_prepared_blob_rows(vec![blob], PersistBatchTargets::PRODUCTION);
+        assert!(written[0].error.is_none(), "{:?}", written[0].error);
+        let witness = store
+            .source_publications(std::slice::from_ref(&key))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        assert_eq!(witness.source_bytes(), Some(123));
+        assert_eq!(witness, witness.clone().with_source_bytes(None));
+        let rows = resolution.logical_rows();
+        let bytes = resolution.payload_bytes();
+        let prepared = PreparedResolutionRows::new(key, (resolution, state), rows, bytes);
+        assert_eq!(
+            store
+                .publish_prepared_resolutions(
+                    vec![(witness, prepared)],
+                    &CancellationToken::default(),
+                    PersistBatchTargets::PRODUCTION
+                )
+                .unwrap(),
+            vec![ResolutionPublicationOutcome::Published]
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: C# preprocessor payload was absent from the legacy cost oracle"
+    )]
+    fn source_only_csharp_resolution_preserves_preprocessor_cost() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let mut blob = super::super::tests::empty_publication(Oid::zero(), "csharp");
+        Arc::get_mut(&mut blob.state).unwrap().source_facts =
+            Some(super::super::structural_format_isolation_tests::empty_facts(0));
+        blob.source_facts_version = Some(
+            brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                Language::CSharp,
+            )
+            .facts_version,
+        );
+        let old = blob.resolution.take().unwrap();
+        blob.logical_rows -= old.logical_rows();
+        blob.payload_bytes -= old.payload_bytes();
+        blob.mutation_logical_rows = blob.logical_rows;
+        blob.mutation_payload_bytes = blob.payload_bytes;
+        blob.semantic_language = Language::CSharp;
+        blob.key.variant = ParseVariant::Digest([1; 32]);
+        let key = blob.key.clone();
+        let state = Arc::clone(&blob.state);
+        let blob = blob
+            .with_condition_symbols(vec!["FEATURE".into()])
+            .with_undecided_scan(CSharpUndecidedScan {
+                oid: key.oid,
+                variant: key.variant,
+                chains: vec![UndecidedChainRow {
+                    chain: 0,
+                    directive_start: 0,
+                    directive_end: 1,
+                    omitted_nonblank: true,
+                    invalid_condition: false,
+                    unknown_symbols: vec!["FEATURE".into()],
+                    open_reasons: vec!["unknown".into()],
+                    disagreeing_owners: vec!["owner".into()],
+                }],
+            });
+        let resolution = PreparedResolutionBundle::new(
+            Language::CSharp,
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+            Default::default(),
+            Vec::new(),
+            Default::default(),
+            Vec::new(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        store
+            .ensure_resolution_producer_epoch_value(
+                "csharp",
+                Language::CSharp,
+                resolution.producer_epoch(),
+            )
+            .unwrap();
+        let (written, _) =
+            store.persist_prepared_blob_rows(vec![blob], PersistBatchTargets::PRODUCTION);
+        assert!(written[0].error.is_none(), "{:?}", written[0].error);
+        let witness = store
+            .source_publications(std::slice::from_ref(&key))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        let rows = resolution.logical_rows();
+        let bytes = resolution.payload_bytes();
+        let prepared = PreparedResolutionRows::new(key.clone(), (resolution, state), rows, bytes);
+        assert_eq!(
+            store
+                .publish_prepared_resolutions(
+                    vec![(witness, prepared)],
+                    &CancellationToken::default(),
+                    PersistBatchTargets::PRODUCTION
+                )
+                .unwrap(),
+            vec![ResolutionPublicationOutcome::Published]
+        );
+        let conn = store.conn.lock().unwrap();
+        let oid = key.oid.to_string();
+        let stored: usize = conn
+            .query_row(
+                &stored_blob_cascade_costs_sql(1),
+                params![oid, key.lang, key.variant],
+                |row| row.get(4),
+            )
+            .unwrap();
+        let mut statement = conn
+            .prepare_cached(persisted_blob_mutation_cost_fallback_sql())
+            .unwrap();
+        let physical = persisted_blob_mutation_cost_fallback_statement(&mut statement, &key)
+            .unwrap()
+            .payload_bytes;
+        assert_eq!(stored, physical, "C# preprocessor physical cost");
     }
 }

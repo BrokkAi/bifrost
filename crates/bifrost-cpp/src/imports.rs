@@ -87,6 +87,44 @@ pub fn canonical_include_statement(path: &str, quoted: bool) -> String {
 }
 
 impl IncludeTargetIndex {
+    pub fn allocated_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut bytes = allocation_size(
+            self.by_rel_path
+                .capacity()
+                .saturating_mul(2 * std::mem::size_of::<(PathBuf, Vec<ProjectFile>)>() + 1),
+        )
+        .saturating_add(allocation_size(
+            self.by_file_name
+                .capacity()
+                .saturating_mul(2 * std::mem::size_of::<(String, Vec<ProjectFile>)>() + 1),
+        ));
+        for (path, files) in &self.by_rel_path {
+            bytes = bytes
+                .saturating_add(allocation_size(path.capacity()))
+                .saturating_add(allocation_size(
+                    files
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<ProjectFile>()),
+                ));
+            for file in files {
+                bytes = bytes.saturating_add(file.allocated_heap_bytes());
+            }
+        }
+        for (name, files) in &self.by_file_name {
+            bytes = bytes
+                .saturating_add(allocation_size(name.capacity()))
+                .saturating_add(allocation_size(
+                    files
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<ProjectFile>()),
+                ));
+            for file in files {
+                bytes = bytes.saturating_add(file.allocated_heap_bytes());
+            }
+        }
+        bytes
+    }
     pub fn build<'a>(files: impl IntoIterator<Item = &'a ProjectFile>) -> Self {
         let mut by_rel_path: HashMap<PathBuf, Vec<ProjectFile>> = HashMap::default();
         let mut by_file_name: HashMap<String, Vec<ProjectFile>> = HashMap::default();
@@ -238,6 +276,16 @@ impl IncludeTargetIndex {
     }
 }
 
+impl brokk_bifrost_core::retention_budget::RetainedBytes for IncludeTargetIndex {
+    fn retained_bytes(&self) -> usize {
+        self.allocated_bytes()
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                std::mem::size_of::<brokk_bifrost_core::retention_budget::Accounted<Self>>()
+                    + 2 * std::mem::size_of::<usize>(),
+            ))
+    }
+}
+
 fn string_suffixes(value: &str) -> impl Iterator<Item = &str> {
     value.char_indices().map(|(index, _)| &value[index..])
 }
@@ -265,7 +313,13 @@ pub fn resolve_include_targets(
     let source_root = project.root().to_path_buf();
     for rel_path in direct_include_candidate_paths(project.root(), source_file, include) {
         let file = ProjectFile::new(source_root.clone(), rel_path);
-        if file.exists() {
+        if matches!(
+            project.lookup_literal(file.rel_path()).1,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File
+                | brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Directory
+                | brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Other
+                | brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Refused
+        ) {
             candidates.push(file);
         }
     }
@@ -338,20 +392,10 @@ fn header_template_include_spelling(include: &str) -> Option<String> {
 }
 
 fn project_relative_include_path(project_root: &Path, include_path: &Path) -> Option<PathBuf> {
-    let canonical_root = project_root
-        .canonicalize()
-        .unwrap_or_else(|_| project_root.to_path_buf())
-        .normalize();
-    let canonical_include = include_path
-        .canonicalize()
-        .unwrap_or_else(|_| include_path.to_path_buf())
-        .normalize();
-    strip_path_prefix(&canonical_include, &canonical_root).or_else(|| {
-        strip_path_prefix(
-            &include_path.to_path_buf().normalize(),
-            &project_root.to_path_buf().normalize(),
-        )
-    })
+    strip_path_prefix(
+        &include_path.to_path_buf().normalize(),
+        &project_root.to_path_buf().normalize(),
+    )
 }
 
 /// The claim edges `sources` contribute: for each source file, the workspace

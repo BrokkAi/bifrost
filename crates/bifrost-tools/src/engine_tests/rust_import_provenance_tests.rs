@@ -3,13 +3,13 @@
 //! the differential oracle; production no longer contains it.
 #[cfg(test)]
 mod rust_import_provenance_differential_tests {
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
     use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::persist_alias_fixture;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_access::build_rust_import_provenance_rows_for_test;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_access::take_rust_import_provenance_containment_checks_for_test;
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid;
     use brokk_bifrost_core::analyzer::rust_facts::{RustCfgCondition, decode_rust_cfg_condition};
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_access::build_rust_import_provenance_rows_for_test;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_access::take_rust_import_provenance_containment_checks_for_test;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid;
     use rusqlite::{Connection, OptionalExtension};
 
     /// The pre-#13401 per-token statement, verbatim.
@@ -52,13 +52,13 @@ mod rust_import_provenance_differential_tests {
     type Rows = Vec<(u32, String)>;
 
     struct Fixture {
-        store: AnalyzerStore,
+        store: ConcreteAnalyzerStore,
         blob: i64,
     }
 
     impl Fixture {
         fn new(source: &str) -> Self {
-            let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+            let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
             let content = oid(source);
             let snapshot = persist_alias_fixture(
                 &store,
@@ -89,7 +89,7 @@ mod rust_import_provenance_differential_tests {
             let blob = self.blob;
             self.store.conn.execute(move |conn| {
                 let _fixture =
-                    brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+                    brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
                 unseal(conn);
                 damage(conn, blob);
                 let index = build_rust_import_provenance_rows_for_test(conn, blob).unwrap();

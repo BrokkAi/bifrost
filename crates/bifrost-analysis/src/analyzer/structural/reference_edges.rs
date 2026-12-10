@@ -407,12 +407,16 @@ pub struct ReferenceSiteClassifier<'analyzer> {
     language: Language,
     // A whole role target is positive evidence that the selected name is bare.
     bare_role_targets: HashSet<(usize, usize)>,
+    decorator_names: HashSet<(usize, usize)>,
+    implicit_applications: HashSet<(usize, usize)>,
     containing_nodes: ContainingSpanIndex<u32>,
     nearest_declarations: Box<[Option<NearestDeclaration>]>,
     nearest_assignments: Box<[Option<u32>]>,
     site_identities: SiteIdentityIndex,
-    // The fill can read other files to prove import declarations, so a hit
-    // replays the fill's reads into whichever capture asks.
+    // A hit replays the fill's reads into whichever capture asks. The fill
+    // rereads the file facts this classifier was built from and keeps for its
+    // lifetime, so retaining an execution-dependent fill adds no staleness
+    // beyond `facts`.
     import_bindings: ReplayingCell<Option<HashSet<u32>>>,
 }
 
@@ -497,17 +501,7 @@ pub enum QualifierBindingEvidence {
     Value,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AccessDisposition {
-    Read,
-    Write,
-    ReadWrite,
-    WriteReadUndecided,
-    Neither,
-    Transparent,
-    Undecided,
-}
+use super::syntax_access::AccessDisposition;
 
 fn access_disposition(
     language: Language,
@@ -645,10 +639,11 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
                     && (node.name.is_some_and(exact)
                         || (node.range.start_byte == start_byte && node.range.end_byte == end_byte))
             });
+        let implicit_call = self.implicit_applications.contains(&(start_byte, end_byte));
         let constructor = target.is_class() || target.kind().display_lowercase() == "constructor";
         set(
             ReferenceKind::MethodCall,
-            if call.is_some() && !constructor {
+            if (call.is_some() || implicit_call) && !constructor {
                 FacetProof::Present
             } else {
                 FacetProof::Absent
@@ -656,7 +651,7 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
         );
         set(
             ReferenceKind::ConstructorCall,
-            if call.is_some() && constructor {
+            if (call.is_some() || implicit_call) && constructor {
                 FacetProof::Present
             } else {
                 FacetProof::Absent
@@ -720,6 +715,25 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
                 else {
                     break;
                 };
+                // A member initializer may mutate an existing value through
+                // a nested initializer. Only an exact RHS fact proves this is
+                // an ordinary assignment rather than that unrepresented shape.
+                if self.language == Language::CSharp
+                    && self.facts.node(parent).kind == NormalizedKind::Assignment
+                    && role == Role::Left
+                    && self
+                        .facts
+                        .role_targets(parent, Role::InitializerOf)
+                        .next()
+                        .is_some()
+                    && !self.facts.role_targets(parent, Role::Right).any(|right| {
+                        right
+                            .node
+                            .is_some_and(|id| self.facts.node(id).span() == right.span)
+                    })
+                {
+                    break;
+                }
                 disposition = access_disposition(
                     self.language,
                     self.facts.node(parent).kind,
@@ -782,7 +796,12 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
             set(ReferenceKind::FieldWrite, FacetProof::Absent);
         }
         if target.is_class() {
-            let inheritance = access.is_none()
+            if implicit_call {
+                set(ReferenceKind::SelfTypeAlias, FacetProof::Absent);
+            }
+            let inheritance = !implicit_call
+                && access.is_none()
+                && !self.decorator_names.contains(&(start_byte, end_byte))
                 && self
                     .containing_nodes
                     .best_containing_by_key(start_byte, end_byte, |id| {
@@ -804,7 +823,7 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
             );
             set(
                 ReferenceKind::TypeReference,
-                if inheritance || access.is_some() {
+                if inheritance || access.is_some() || implicit_call {
                     FacetProof::Absent
                 } else {
                     FacetProof::Present
@@ -822,16 +841,21 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
     #[doc(hidden)]
     pub fn new(analyzer: &'analyzer dyn IAnalyzer, file: &ProjectFile) -> Option<Self> {
         let language = crate::analyzer::common::language_for_file(file);
-        let facts = analyzer
+        let provider = analyzer
             .structural_fact_providers()
             .into_iter()
-            .find(|provider| provider.structural_language() == language)?
-            .structural_facts(file)?;
+            .find(|provider| provider.structural_language() == language)?;
+        let implicit_decorators = provider
+            .structural_literal_classifier()
+            .is_some_and(|spec| spec.decorator_callee_is_implicit_application());
+        let facts = provider.structural_facts(file)?;
 
         let mut named_accesses = Vec::new();
         let mut exact_calls = HashMap::default();
         let mut role_owners = HashMap::default();
         let mut bare_role_targets = HashSet::default();
+        let mut decorator_names = HashSet::default();
+        let mut implicit_applications = HashSet::default();
         let mut containing_nodes = Vec::with_capacity(facts.nodes().len());
         let mut site_identity_nodes = HashMap::default();
         let mut nearest_declarations: Vec<Option<NearestDeclaration>> =
@@ -839,7 +863,21 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
         let mut nearest_assignments: Vec<Option<u32>> = Vec::with_capacity(facts.nodes().len());
         for (index, node) in facts.nodes().iter().enumerate() {
             let id = u32::try_from(index).expect("structural fact id must fit u32");
+            // A decorator's callee role marks an implicit application of that
+            // callee to the decorated declaration (`@dec` is `f = dec(f)`).
+            if implicit_decorators && node.kind == NormalizedKind::Decorator {
+                for target in facts.role_targets(id, Role::Callee) {
+                    if let Some(name) = target.name {
+                        implicit_applications.insert((name.start_byte, name.end_byte));
+                    }
+                }
+            }
             containing_nodes.push((node.span(), id));
+            if node.kind == NormalizedKind::Decorator
+                && let Some(name) = node.name
+            {
+                decorator_names.insert((name.start_byte, name.end_byte));
+            }
             for target in facts.roles(id) {
                 let span = target.span;
                 // An edge whose target spans the owner itself (for example the
@@ -915,6 +953,8 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
             role_owners,
             language,
             bare_role_targets,
+            decorator_names,
+            implicit_applications,
             containing_nodes: ContainingSpanIndex::new(containing_nodes),
             nearest_declarations: nearest_declarations.into_boxed_slice(),
             nearest_assignments: nearest_assignments.into_boxed_slice(),
@@ -1028,6 +1068,7 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
         }
 
         if target.is_class()
+            && !self.decorator_names.contains(&(start_byte, end_byte))
             && let Some(nearest) =
                 self.containing_nodes
                     .best_containing_by_key(start_byte, end_byte, |id| {
@@ -1178,7 +1219,14 @@ pub fn classify_reference_kind_scan_oracle(
         }
         return Some(ReferenceKind::FieldRead);
     }
-    if target.is_class() {
+    if target.is_class()
+        && !facts.nodes().iter().any(|node| {
+            node.kind == NormalizedKind::Decorator
+                && node
+                    .name
+                    .is_some_and(|name| name.start_byte == start_byte && name.end_byte == end_byte)
+        })
+    {
         let nearest = facts
             .nodes()
             .iter()
@@ -1519,6 +1567,7 @@ impl EdgeDerivationResult {
                     | EdgeIncompleteReason::ForwardMetadataIncomplete => true,
                     EdgeIncompleteReason::InverseIndexReferenceEnumerationIncomplete
                     | EdgeIncompleteReason::InverseIndexResolutionIncomplete
+                    | EdgeIncompleteReason::RustUnownedReverseCaller
                     | EdgeIncompleteReason::InverseIndexOpenSite(_)
                     | EdgeIncompleteReason::InactiveCfgTarget(_)
                     | EdgeIncompleteReason::InverseIndexQueryObligationsOutstanding
@@ -1667,7 +1716,12 @@ pub fn classify_owner_relation(
 /// not change within a request. The owner holds one memo per stage and drops
 /// it with the stage, so no memo outlives the stage that filled it.
 pub struct OwnerRelationMemo {
-    ancestors: RelationMemo<CodeUnit, Vec<CodeUnit>>,
+    ancestors: RelationMemo<CodeUnit, OwnerAncestors>,
+}
+
+enum OwnerAncestors {
+    Complete(Vec<CodeUnit>),
+    Incomplete(Vec<crate::analyzer::QueryReadIncomplete>),
 }
 
 impl Default for OwnerRelationMemo {
@@ -1694,66 +1748,9 @@ impl OwnerRelationMemo {
                 site_enclosing,
                 target,
                 |hierarchy, site, target| {
-                    ancestors
-                        .read(&memo_attribution(analyzer), |cache, capture| {
-                            if let Some(entry) = cache
-                                .lock()
-                                .expect("owner relation memo poisoned")
-                                .get(site)
-                                .cloned()
-                            {
-                                return Ok::<_, ()>(entry);
-                            }
-                            // A hierarchy can report itself complete while a
-                            // read under it recorded a content gap (an unready
-                            // Rust inventory). Capture those reasons here: an
-                            // entry built from them must not be cached, since a
-                            // replay carries read keys but not completion, and
-                            // the reasons still reach the enclosing answer.
-                            let mut complete = false;
-                            let mut reasons = Vec::new();
-                            let entry = Arc::new(capture.build(|| {
-                                match crate::analyzer::i_analyzer::complete_independent_answer(
-                                    analyzer,
-                                    || hierarchy.get_ancestors(site),
-                                ) {
-                                    Ok(Ok(answer)) => {
-                                        // Open reasons that name only types
-                                        // outside the index leave the
-                                        // indexed ancestors exact (#7363).
-                                        complete = answer.keeps_indexed_edges_exact();
-                                        answer.edges
-                                    }
-                                    Ok(Err(incomplete)) => {
-                                        reasons = incomplete;
-                                        Vec::new()
-                                    }
-                                    // The store error already reached the
-                                    // enclosing scopes.
-                                    Err(_) => Vec::new(),
-                                }
-                            }));
-                            if !complete {
-                                if reasons.is_empty() {
-                                    reasons.push(
-                                        crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
-                                            "incomplete owner hierarchy".into(),
-                                        ),
-                                    );
-                                }
-                                for reason in reasons {
-                                    analyzer.record_query_incomplete(reason);
-                                }
-                                return Err(());
-                            }
-                            cache
-                                .lock()
-                                .expect("owner relation memo poisoned")
-                                .insert(site.clone(), Arc::clone(&entry));
-                            Ok(entry)
-                        })
-                        .ok()
-                        .map(|entry| entry.contains(target))
+                    memo_owner_inherits(ancestors, analyzer, site, target, || {
+                        hierarchy.get_ancestors(site)
+                    })
                 },
             )
         }) {
@@ -1762,6 +1759,125 @@ impl OwnerRelationMemo {
             Err(_error) => OwnerRelation::Unknown,
         }
     }
+}
+
+/// Controls and observes incomplete owner memoization in isolated end-to-end tests.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod incomplete_owner_memo_test {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    pub(super) static OBSERVING: AtomicBool = AtomicBool::new(false);
+    pub(super) static DISABLED: AtomicBool = AtomicBool::new(false);
+    pub(super) static HITS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    pub fn reasons() -> Vec<String> {
+        REASONS.lock().unwrap().clone()
+    }
+
+    pub fn set_disabled(disabled: bool) {
+        DISABLED.store(disabled, Ordering::SeqCst);
+    }
+    pub fn reset_hits() {
+        HITS.store(0, Ordering::SeqCst);
+        REASONS.lock().unwrap().clear();
+        OBSERVING.store(true, Ordering::SeqCst);
+    }
+    pub fn hits() -> usize {
+        HITS.load(Ordering::SeqCst)
+    }
+}
+
+fn memo_owner_inherits(
+    ancestors: &RelationMemo<CodeUnit, OwnerAncestors>,
+    analyzer: &dyn IAnalyzer,
+    site: &CodeUnit,
+    target: &CodeUnit,
+    build: impl FnOnce() -> brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer,
+) -> Option<bool> {
+    ancestors
+        .read(&memo_attribution(analyzer), |cache, capture| {
+            if let Some(entry) = cache
+                .lock()
+                .expect("owner relation memo poisoned")
+                .get(site)
+                .cloned()
+            {
+                #[cfg(feature = "test-support")]
+                if incomplete_owner_memo_test::OBSERVING.load(std::sync::atomic::Ordering::SeqCst)
+                    && matches!(entry.value(), OwnerAncestors::Incomplete(_))
+                {
+                    incomplete_owner_memo_test::HITS
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                return Ok::<_, ()>(entry);
+            }
+            let cancellation = analyzer.active_query_cancellation();
+            let mut retain = false;
+            let entry = Arc::new(capture.build(|| {
+                match crate::analyzer::i_analyzer::complete_independent_answer(analyzer, build) {
+                    Ok(Ok(answer)) if answer.keeps_indexed_edges_exact() => {
+                        OwnerAncestors::Complete(answer.edges)
+                    }
+                    Ok(Err(reasons)) => {
+                        #[cfg(feature = "test-support")]
+                        if incomplete_owner_memo_test::OBSERVING
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            incomplete_owner_memo_test::REASONS
+                                .lock()
+                                .unwrap()
+                                .push(format!("{reasons:?}"));
+                        }
+                        retain = reasons
+                            .iter()
+                            .all(|reason| !reason.is_execution_dependent())
+                            && !analyzer
+                                .active_query_cancellation()
+                                .is_some_and(|token| token.is_cancelled())
+                            && !cancellation
+                                .as_ref()
+                                .is_some_and(|token| token.is_cancelled());
+                        OwnerAncestors::Incomplete(reasons)
+                    }
+                    Ok(Ok(_)) | Err(_) => {
+                        analyzer.record_query_incomplete(
+                            crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                                "incomplete owner hierarchy".into(),
+                            ),
+                        );
+                        OwnerAncestors::Incomplete(Vec::new())
+                    }
+                }
+            }));
+            #[cfg(feature = "test-support")]
+            if incomplete_owner_memo_test::DISABLED.load(std::sync::atomic::Ordering::SeqCst) {
+                retain = false;
+            }
+            if (matches!(entry.value(), OwnerAncestors::Complete(_)) || retain)
+                && !entry.execution_dependent()
+            {
+                // Complete ancestors and non-operational hierarchy gaps are
+                // stable within this stage unless the build's reads depended on
+                // the execution; replay their value and reasons with the reads.
+                cache
+                    .lock()
+                    .expect("owner relation memo poisoned")
+                    .insert(site.clone(), Arc::clone(&entry));
+            }
+            Ok(entry)
+        })
+        .ok()
+        .and_then(|entry| match &*entry {
+            OwnerAncestors::Complete(edges) => Some(edges.contains(target)),
+            OwnerAncestors::Incomplete(reasons) => {
+                for reason in reasons {
+                    analyzer.record_query_incomplete(reason.clone());
+                }
+                None
+            }
+        })
 }
 
 fn classify_owner_relation_by(
@@ -2169,8 +2285,28 @@ impl SelectedInverseEdgeCache {
             "selected_inverse_reference_provider",
         )?
         .selected_inverse_reference_provider()?;
-        let state = self
-            .languages
+        let state = self.language_state(analyzer, language, provider, cancellation);
+        Some(match &*state {
+            SelectedInverseLanguage::Ready(index) => index.inverse_for(declaration),
+            SelectedInverseLanguage::Refused(reason) => EdgeDerivationResult::incomplete(
+                vec![reason.clone()],
+                EdgeProvenance::Inverse,
+                analyzer.project().analysis_generation(),
+            ),
+        })
+    }
+
+    fn language_state(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        language: crate::analyzer::Language,
+        provider: &dyn SelectedInverseReferenceProvider,
+        cancellation: Option<&CancellationToken>,
+    ) -> brokk_bifrost_core::analyzer::memo_attribution::ReplayedMemoValue<
+        SelectedInverseLanguage,
+        ReadKey,
+    > {
+        self.languages
             .read(&memo_attribution(analyzer), |cache, capture| {
                 if let Some(entry) = cache
                     .lock()
@@ -2180,12 +2316,14 @@ impl SelectedInverseEdgeCache {
                 {
                     return Ok::<_, Infallible>(entry);
                 }
+                let mut retain = true;
                 let entry = Arc::new(capture.build(|| {
                     match provider.build_selected_inverse_index(analyzer, cancellation) {
                         SelectedInverseIndexOutcome::Ready(index) => {
                             SelectedInverseLanguage::Ready(index)
                         }
                         SelectedInverseIndexOutcome::Cancelled => {
+                            retain = false;
                             SelectedInverseLanguage::Refused(EdgeIncompleteReason::Cancelled)
                         }
                         SelectedInverseIndexOutcome::Unavailable(reason) => {
@@ -2205,6 +2343,7 @@ impl SelectedInverseEdgeCache {
                             )
                         }
                         SelectedInverseIndexOutcome::StoreError(reason) => {
+                            retain = false;
                             SelectedInverseLanguage::Refused(
                                 EdgeIncompleteReason::SelectedInverseIndexUnavailable {
                                     reason_kind: "store_error".to_string(),
@@ -2214,21 +2353,18 @@ impl SelectedInverseEdgeCache {
                         }
                     }
                 }));
-                cache
-                    .lock()
-                    .expect("selected inverse memo poisoned")
-                    .insert(language, Arc::clone(&entry));
+                // Ready indexes and snapshot admission refusals hold for the
+                // request; cancellation, store errors and execution-dependent
+                // builds are this call's only and rebuild on the next lookup.
+                if retain && !entry.execution_dependent() {
+                    cache
+                        .lock()
+                        .expect("selected inverse memo poisoned")
+                        .insert(language, Arc::clone(&entry));
+                }
                 Ok(entry)
             })
-            .unwrap();
-        Some(match &*state {
-            SelectedInverseLanguage::Ready(index) => index.inverse_for(declaration),
-            SelectedInverseLanguage::Refused(reason) => EdgeDerivationResult::incomplete(
-                vec![reason.clone()],
-                EdgeProvenance::Inverse,
-                analyzer.project().analysis_generation(),
-            ),
-        })
+            .unwrap()
     }
 }
 
@@ -2359,13 +2495,10 @@ pub fn inverse_edge_answer_digest_for_test_support(result: &EdgeDerivationResult
 /// Every forward edge of one file: each reference-class occurrence that the
 /// resolver resolved to declared targets, in the canonical row shape.
 ///
-/// An occurrence whose resolution failed, stopped at a boundary, or landed on
-/// a file-local lexical binding contributes no edge -- that is data about the
-/// forward surface, not incompleteness: the parity comparison finding an
-/// inverse edge with no forward counterpart at such a site is exactly the
-/// mined regression shape this layer exists to expose. Ambiguity is preserved
-/// as uncertainty: a multi-target resolution emits one row per target, each
-/// `Unproven`.
+/// A lexical binding or a definite missing target contributes no source edge.
+/// An undecided or modeled target leaves source projection incomplete; retained
+/// source candidates still contribute edges with `Unproven` proof. A resolved
+/// multi-target answer likewise emits one unproven edge per target.
 pub fn forward_edges_for_file(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
@@ -2438,10 +2571,16 @@ pub fn forward_edges_from_occurrences(
         {
             reasons.push(reason);
         }
-        let OccurrenceTarget::Resolved(units) = &row.target else {
-            continue;
+        let (units, certified) = match &row.target {
+            OccurrenceTarget::Resolved(units) => (units, true),
+            OccurrenceTarget::Unresolved(_) => (&row.forward_candidates, false),
+            OccurrenceTarget::None
+            | OccurrenceTarget::Lexical(_)
+            | OccurrenceTarget::ModeledExternal(_)
+            | OccurrenceTarget::NotDerived => continue,
         };
-        let proof = if row.resolution_status == Some(DefinitionLookupStatus::Resolved)
+        let proof = if certified
+            && row.resolution_status == Some(DefinitionLookupStatus::Resolved)
             && units.len() == 1
         {
             UsageProof::Proven
@@ -2520,6 +2659,18 @@ fn forward_resolution_incomplete_reason(row: &OccurrenceRow) -> Option<EdgeIncom
     if row.class != OccurrenceClass::Reference {
         return None;
     }
+    // Selected-line derivation deliberately leaves off-line rows undemanded.
+    if matches!(row.target, OccurrenceTarget::NotDerived) {
+        return None;
+    }
+    // This edge surface can name only workspace CodeUnits. A modeled target
+    // is resolved, but cannot be represented by an edge on this surface.
+    if row.resolution_status == Some(DefinitionLookupStatus::Cancelled) {
+        return Some(EdgeIncompleteReason::Cancelled);
+    }
+    if row.target.source_projection_incomplete() {
+        return Some(EdgeIncompleteReason::ForwardResolutionIncomplete);
+    }
     match row.resolution_status? {
         DefinitionLookupStatus::Resolved
         | DefinitionLookupStatus::NotAReference
@@ -2564,6 +2715,225 @@ pub mod tests {
 
     #[cfg(test)]
     use super::*;
+
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11089: 81a890cb935f a later edge on an incomplete owner must stay Unknown, not External"
+    )]
+    fn owner_relation_incomplete_replays_order_and_refuses_operational_results() {
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer, QueryReadIncomplete};
+        use brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer;
+        use std::cell::Cell;
+
+        let analyzer = MultiAnalyzer::default();
+        let root = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(root.path(), "owner.rs");
+        let site = CodeUnit::new(
+            file.clone(),
+            crate::analyzer::CodeUnitType::Class,
+            "",
+            "Site",
+        );
+        let target = CodeUnit::new(file, crate::analyzer::CodeUnitType::Class, "", "Target");
+        let gaps = [
+            QueryReadIncomplete::SemanticEvidenceGap("first".into()),
+            QueryReadIncomplete::SemanticEvidenceGap("second".into()),
+        ];
+        let fills = Cell::new(0);
+        let run = |memo: &OwnerRelationMemo, reasons: &[QueryReadIncomplete]| {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let result = memo_owner_inherits(&memo.ancestors, &analyzer, &site, &target, || {
+                fills.set(fills.get() + 1);
+                for reason in reasons {
+                    analyzer.record_query_incomplete(reason.clone());
+                }
+                HierarchyAnswer::complete(vec![])
+            });
+            (result, scope.captured_read_incompleteness())
+        };
+        let cold1 = run(&OwnerRelationMemo::default(), &gaps);
+        let cold2 = run(&OwnerRelationMemo::default(), &gaps);
+        let shared = OwnerRelationMemo::default();
+        let first = run(&shared, &gaps);
+        let second = run(&shared, &gaps);
+        assert_eq!(first, cold1);
+        assert_eq!(second, cold2);
+        assert_eq!(first.1, gaps);
+        assert_eq!(first.0, None);
+        assert_eq!(second.0, None);
+        assert_eq!(fills.get(), 3, "second incomplete lookup must hit");
+        let operational = OwnerRelationMemo::default();
+        let reason = [QueryReadIncomplete::Cancelled];
+        run(&operational, &reason);
+        run(&operational, &reason);
+        assert_eq!(fills.get(), 5, "operational results must rebuild");
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13223: execution-dependent reads with stable hierarchy gaps must rebuild"
+    )]
+    fn owner_relation_incomplete_execution_dependent_capture_rebuilds() {
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer, QueryReadIncomplete};
+        use brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer;
+        use std::cell::Cell;
+
+        let analyzer = MultiAnalyzer::default();
+        let root = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(root.path(), "owner.rs");
+        let site = CodeUnit::new(
+            file.clone(),
+            crate::analyzer::CodeUnitType::Class,
+            "",
+            "Site",
+        );
+        let target = CodeUnit::new(file, crate::analyzer::CodeUnitType::Class, "", "Target");
+        let memo = OwnerRelationMemo::default();
+        let fills = Cell::new(0);
+        let gap = QueryReadIncomplete::SemanticEvidenceGap("inventory".into());
+        for _ in 0..2 {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let result = memo_owner_inherits(&memo.ancestors, &analyzer, &site, &target, || {
+                fills.set(fills.get() + 1);
+                analyzer.mark_execution_dependent();
+                analyzer.record_query_incomplete(gap.clone());
+                HierarchyAnswer::complete(vec![])
+            });
+            assert_eq!(result, None);
+            assert_eq!(scope.captured_read_incompleteness(), vec![gap.clone()]);
+        }
+        assert_eq!(fills.get(), 2, "execution-dependent fills must rebuild");
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17987: complete owner ancestors built from execution-dependent reads were replayed"
+    )]
+    fn owner_relation_complete_execution_dependent_capture_rebuilds() {
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+        use brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer;
+        use std::cell::Cell;
+
+        let analyzer = MultiAnalyzer::default();
+        let root = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(root.path(), "owner.rs");
+        let site = CodeUnit::new(
+            file.clone(),
+            crate::analyzer::CodeUnitType::Class,
+            "",
+            "Site",
+        );
+        let target = CodeUnit::new(file, crate::analyzer::CodeUnitType::Class, "", "Target");
+        let fills = Cell::new(0);
+        let run = |memo: &OwnerRelationMemo, execution_dependent: bool| {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let result = memo_owner_inherits(&memo.ancestors, &analyzer, &site, &target, || {
+                fills.set(fills.get() + 1);
+                if execution_dependent {
+                    analyzer.mark_execution_dependent();
+                }
+                HierarchyAnswer::complete(vec![target.clone()])
+            });
+            assert_eq!(result, Some(true));
+            assert!(scope.captured_read_incompleteness().is_empty());
+        };
+        let dependent = OwnerRelationMemo::default();
+        run(&dependent, true);
+        run(&dependent, true);
+        assert_eq!(
+            fills.get(),
+            2,
+            "execution-dependent complete fills must rebuild"
+        );
+        let independent = OwnerRelationMemo::default();
+        run(&independent, false);
+        run(&independent, false);
+        assert_eq!(fills.get(), 3, "independent complete fills must hit");
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17987: selected inverse memo retained cancelled, store-error and execution-dependent builds"
+    )]
+    fn selected_inverse_memo_rebuilds_operational_and_execution_dependent_builds() {
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Index;
+        impl SelectedInverseReferenceIndex for Index {
+            fn generation(&self) -> u64 {
+                0
+            }
+            fn inverse_for(&self, _target: &CodeUnit) -> EdgeDerivationResult {
+                unimplemented!()
+            }
+        }
+        struct Provider {
+            builds: AtomicUsize,
+            outcome: fn(&dyn IAnalyzer) -> SelectedInverseIndexOutcome,
+        }
+        impl SelectedInverseReferenceProvider for Provider {
+            fn build_selected_inverse_index(
+                &self,
+                analyzer: &dyn IAnalyzer,
+                _cancellation: Option<&CancellationToken>,
+            ) -> SelectedInverseIndexOutcome {
+                self.builds.fetch_add(1, Ordering::SeqCst);
+                (self.outcome)(analyzer)
+            }
+        }
+
+        let analyzer = MultiAnalyzer::default();
+        let builds_for_two_lookups =
+            |outcome: fn(&dyn IAnalyzer) -> SelectedInverseIndexOutcome| {
+                let provider = Provider {
+                    builds: AtomicUsize::new(0),
+                    outcome,
+                };
+                let cache = SelectedInverseEdgeCache::default();
+                for _ in 0..2 {
+                    let _scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+                    cache.language_state(
+                        &analyzer,
+                        crate::analyzer::Language::Rust,
+                        &provider,
+                        None,
+                    );
+                }
+                provider.builds.load(Ordering::SeqCst)
+            };
+        assert_eq!(
+            builds_for_two_lookups(|_| SelectedInverseIndexOutcome::Ready(Arc::new(Index))),
+            1
+        );
+        assert_eq!(
+            builds_for_two_lookups(|_| SelectedInverseIndexOutcome::Unavailable("none".into())),
+            1
+        );
+        assert_eq!(
+            builds_for_two_lookups(|_| SelectedInverseIndexOutcome::Stale("moved".into())),
+            1
+        );
+        assert_eq!(
+            builds_for_two_lookups(|_| SelectedInverseIndexOutcome::Cancelled),
+            2
+        );
+        assert_eq!(
+            builds_for_two_lookups(|_| SelectedInverseIndexOutcome::StoreError("busy".into())),
+            2
+        );
+        assert_eq!(
+            builds_for_two_lookups(|analyzer| {
+                analyzer.mark_execution_dependent();
+                SelectedInverseIndexOutcome::Ready(Arc::new(Index))
+            }),
+            2
+        );
+    }
 
     #[doc(hidden)]
     pub const JAVA_REFERENCE_KIND_SITES: &str = r#"package fixture;
@@ -2840,6 +3210,67 @@ class Child extends Base {
             ContainingSpanIndex::<usize>::new([]).best_containing_by_key(0, 0, |id| id),
             None
         );
+    }
+
+    /// The edge classifier and the native one (#18729) must say the same thing
+    /// about the reasons both sides have. `InactiveCfgTarget` is the single
+    /// exception: edges treat it as content, while the native read stops at the
+    /// provider and the dispatch row is frozen pending the audit in #18931.
+    #[cfg(test)]
+    #[test]
+    fn edge_execution_causes_agree_with_native_classifier() {
+        use crate::analyzer::read_ledger::DerivationExecutionCause::Provider;
+        use crate::analyzer::usages::get_definition::{
+            native_completion_execution_cause, resolution_reason_incomplete_read,
+        };
+        use brokk_bifrost_store_api::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason as Native, SemanticId,
+        };
+        let semantic = SemanticId::for_test("edge-native-agreement");
+        let cfg_site = brokk_bifrost_store_api::reference_vocabulary::InactiveCfgSite {
+            file: "src/lib.rs".to_owned(),
+            line: None,
+            cfg_predicate: "test".to_owned(),
+        };
+        let pairs = [
+            (EdgeIncompleteReason::Cancelled, Native::Cancelled),
+            (
+                EdgeIncompleteReason::TimeBudgetExceeded,
+                Native::TimeBudgetExceeded(semantic),
+            ),
+            (
+                EdgeIncompleteReason::ReceiverBudgetExhausted,
+                Native::ReceiverBudgetExhausted(semantic),
+            ),
+            (
+                EdgeIncompleteReason::RustUnownedReverseCaller,
+                Native::RustUnownedReverseCaller(semantic),
+            ),
+            (
+                EdgeIncompleteReason::InactiveCfgTarget(cfg_site),
+                Native::InactiveCfgTarget(semantic),
+            ),
+        ];
+        for (edge, native) in pairs {
+            let read = resolution_reason_incomplete_read(&native, |_| None).execution_cause();
+            let dispatch = native_completion_execution_cause(
+                &ResolutionCompletion::incomplete([native]),
+                |_| None,
+                |_| None,
+            );
+            if matches!(edge, EdgeIncompleteReason::InactiveCfgTarget(_)) {
+                assert_eq!(edge.execution_cause(), None);
+                assert_eq!(read, Some(Provider));
+                assert_eq!(dispatch, None);
+            } else {
+                assert_eq!(edge.execution_cause(), read, "{edge:?} against {native:?}");
+                assert_eq!(
+                    edge.execution_cause(),
+                    dispatch,
+                    "{edge:?} against {native:?}"
+                );
+            }
+        }
     }
 }
 

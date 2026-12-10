@@ -28,4 +28,28 @@
 11269-actual-borrow-identity
 13639-rust-source-point-identities
 14712-identical-gap-recorded-once
+15587-m3b-ir-jsonb-consolidation
 15472-partial-flow-carrier-liveness
+15950-store-redirect-container-validation
+9440-m1-cfg-lowering-reservations
+16963-call-site-disposition-local-transfer
+17025-infeasible-cfg-edge-propagation
+14261-java-callee-return-types
+17489-aggregate-copy-container-collapse
+18631-lexical-cell-root-content
+# #18599: captured and address-taken lexical cells keep member-read prefix candidates incomplete; persisted partial flows change for unchanged files.
+18599-escaped-cell-prefix-completeness
+
+# Whole reads of captured or address-taken cells can have missing writes.
+18861-captured-cell-whole-read
+18318-go-struct-literal-keys
+
+# #18979: omit unmodelled re-captured capture slots
+18979-recaptured-capture-slot-omission
+# #19045: re-captured capture slots may have unindexed writes.
+19045-recaptured-capture-slots
+17345-keyed-property-wildcard-element
+19123-kotlin-trailing-lambda-last-formal
+
+# #13791: track dropped pointees and initialization writes.
+13791-rust-drop-in-place

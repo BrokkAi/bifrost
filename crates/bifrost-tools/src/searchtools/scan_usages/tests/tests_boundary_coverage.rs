@@ -412,6 +412,7 @@ fn raw_reference_sites_include_model_authored_accessor_call() {
         &catalog,
         pack_id,
         SemanticModelActivationEvidence {
+            authored_block: None,
             language: "java".into(),
             ecosystem: "test".into(),
             package: None,
@@ -442,5 +443,49 @@ fn raw_reference_sites_include_model_authored_accessor_call() {
             .iter()
             .any(|file| file.path == "Caller.java" && file.lines.contains(&1)),
         "{raw:?}"
+    );
+}
+
+#[test]
+fn go_reference_sites_prepare_cold_resolution_and_fail_closed_on_cancel() {
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.com/cold\n\ngo 1.23\n")
+        .file("a.go", "package cold\nfunc Target() {}\n")
+        .file("b.go", "package cold\nfunc Caller() { Target() }\n")
+        .build();
+    let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    let params = ScanUsagesByLocationParams {
+        targets: vec![ScanUsagesTarget {
+            path: "a.go".into(),
+            line: 2,
+            column: None,
+            symbol: None,
+        }],
+        include_tests: true,
+        paths: None,
+        include_same_owner: false,
+    };
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let stopped =
+        scan_usage_reference_sites_by_location(workspace.analyzer(), params.clone(), cancellation);
+    assert_eq!(stopped.len(), 1);
+    assert!(
+        stopped[0].files.is_empty() && stopped[0].incomplete_reason.is_some(),
+        "{stopped:?}"
+    );
+    let result = scan_usage_reference_sites_by_location(
+        workspace.analyzer(),
+        params,
+        CancellationToken::new(),
+    );
+    assert_eq!(result.len(), 1);
+    assert!(result[0].incomplete_reason.is_none(), "{result:?}");
+    assert!(
+        result[0]
+            .files
+            .iter()
+            .any(|file| file.path == "b.go" && file.lines.contains(&2)),
+        "{result:?}"
     );
 }

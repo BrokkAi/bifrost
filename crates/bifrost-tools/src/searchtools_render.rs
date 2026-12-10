@@ -474,27 +474,35 @@ fn render_symbol_sources_mixed_status(result: &SymbolSourcesResult) -> String {
 impl RenderText for SkimFilesResult {
     fn render_text(&self, _options: RenderOptions) -> String {
         let blocks: Vec<String> = self.files.iter().map(render_skim_file).collect();
-        if blocks.is_empty() {
-            return match self.note.as_deref() {
+        let mut text = if blocks.is_empty() {
+            match self.note.as_deref() {
                 Some(note) => format!("No matching files found.\n\nNote: {note}"),
                 None => "No matching files found.".to_string(),
-            };
-        }
-        let mut text = blocks.join("\n\n");
-        if self.truncated {
-            text.push_str(&format!(
-                "\n\nResults truncated: showing {} of {} files selected by recent activity when available. Results are displayed alphabetically.",
-                self.files.len(),
-                self.total_files
-            ));
-        }
-        if let Some(note) = self.note.as_deref() {
-            text.push_str("\n\nNote: ");
-            text.push_str(note);
-        }
-        if !self.ambiguous_paths.is_empty() {
+            }
+        } else {
+            let mut text = blocks.join("\n\n");
+            if self.truncated {
+                text.push_str(&format!(
+                    "\n\nResults truncated: showing {} of {} files selected by recent activity when available. Results are displayed alphabetically.",
+                    self.files.len(),
+                    self.total_files
+                ));
+            }
+            if let Some(note) = self.note.as_deref() {
+                text.push_str("\n\nNote: ");
+                text.push_str(note);
+            }
+            if !self.ambiguous_paths.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&render_ambiguous_paths(&self.ambiguous_paths));
+            }
+            text
+        };
+        if !self.complete {
             text.push_str("\n\n");
-            text.push_str(&render_ambiguous_paths(&self.ambiguous_paths));
+            text.push_str(&crate::searchtools::summaries::read_incomplete_notice(
+                self.incomplete_reason,
+            ));
         }
         text
     }
@@ -542,6 +550,9 @@ impl RenderText for MostRelevantFilesResult {
                 Some(MostRelevantFilesIncompleteReason::UsageGraphIncomplete) => {
                     "the usage graph could not certify a complete edge inventory"
                 }
+                Some(MostRelevantFilesIncompleteReason::HistoryPartial) => "commit-history ranking used partial history because a boundary commit could not be diffed",
+                Some(MostRelevantFilesIncompleteReason::UsageGraphIncompleteAndHistoryPartial) => "the usage graph could not certify a complete edge inventory and commit-history ranking used partial history",
+                Some(MostRelevantFilesIncompleteReason::ImportNeighbourhoodIncompleteAndHistoryPartial) => "the reverse-import neighbourhood could not be certified complete and commit-history ranking used partial history",
                 Some(MostRelevantFilesIncompleteReason::HistoryUnavailable) => {
                     "this repository could not supply recent commit history locally"
                 }
@@ -549,6 +560,15 @@ impl RenderText for MostRelevantFilesResult {
                     MostRelevantFilesIncompleteReason::UsageGraphIncompleteAndHistoryUnavailable,
                 ) => {
                     "the usage graph could not certify a complete edge inventory and this \
+                     repository could not supply recent commit history locally"
+                }
+                Some(MostRelevantFilesIncompleteReason::ImportNeighbourhoodIncomplete) => {
+                    "the reverse-import neighbourhood could not be certified complete"
+                }
+                Some(
+                    MostRelevantFilesIncompleteReason::ImportNeighbourhoodIncompleteAndHistoryUnavailable,
+                ) => {
+                    "the reverse-import neighbourhood could not be certified complete and this \
                      repository could not supply recent commit history locally"
                 }
                 None => "the requested ranking did not complete",
@@ -1396,6 +1416,26 @@ mod tests {
 
         let truncated = render_scan_usages_scope(&scope, true);
         assert!(!truncated.contains("drop or widen paths"), "{truncated}");
+    }
+
+    #[test]
+    fn most_relevant_files_renders_partial_history() {
+        let result = MostRelevantFilesResult {
+            session_subset: None,
+            files: Vec::new(),
+            not_found: Vec::new(),
+            ambiguous_paths: Vec::new(),
+            duplicates: Vec::new(),
+            complete: false,
+            ranking_mode_used: crate::relevance::MostRelevantFilesRankingMode::Cascade,
+            incomplete_reason: Some(MostRelevantFilesIncompleteReason::HistoryPartial),
+        };
+        let text = result.render_text(RenderOptions::default());
+        assert!(text.contains("partial history"), "{text}");
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["incomplete_reason"],
+            "history_partial"
+        );
     }
 
     #[test]

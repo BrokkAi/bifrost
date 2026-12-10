@@ -34,9 +34,10 @@ pub(crate) fn publish_go_discovery_tail_for_test(
         GoContextPublicationOutcome, GoInputObservationOutcome,
     };
 
-    let GoInputObservationOutcome::Ready(after) = store
-        .observe_go_context_inputs(snapshot, project, cancellation)
-        .unwrap()
+    let GoInputObservationOutcome::Ready(after) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store)
+            .observe_go_context_inputs(snapshot, project, cancellation)
+            .unwrap()
     else {
         panic!("{observation_unavailable}");
     };
@@ -54,7 +55,11 @@ pub(crate) fn publish_go_discovery_tail_for_test(
     else {
         panic!("{publication_unavailable}");
     };
-    assert!(analyzer.activate_native_context_profile(snapshot, profile));
+    assert!(
+        analyzer
+            .activate_native_context_profile(snapshot, profile)
+            .unwrap()
+    );
     publication.context_id
 }
 
@@ -68,14 +73,15 @@ pub(crate) fn reconcile_go_summaries_for_test(
 ) -> brokk_bifrost_analysis::analyzer::store::Result<
     brokk_bifrost_analysis::analyzer::store::unit_summaries::UnitSummaryReconciliation,
 > {
-    store.reconcile_unit_summaries(
-        snapshot,
-        brokk_bifrost_analysis::analyzer::store::go_unit_summaries::GoUnitSummaries {
-            context_id,
-            profile,
-        },
-        cancellation,
-    )
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store)
+        .reconcile_unit_summaries(
+            snapshot,
+            brokk_bifrost_analysis::analyzer::store::go_unit_summaries::GoUnitSummaries {
+                context_id,
+                profile,
+            },
+            cancellation,
+        )
 }
 
 pub fn go_discovery_analyzer(
@@ -101,15 +107,16 @@ pub fn go_discovery_analyzer(
         None,
     )
     .unwrap();
-    // Construction already persists source facts and reconciles inventory
-    // summaries. Re-persisting every file repeats the entire cold write.
+    crate::analyzer::go::prepare_go_for_test(&go);
+    // Discovery consumes per-file facts, prepared above on demand.
     let snapshot = go
         .selected_snapshot_for_test()
         .expect("selected Go snapshot");
     let cancellation = CancellationToken::default();
-    let GoInputObservationOutcome::Ready(before) = store
-        .observe_go_context_inputs(&snapshot, project.as_ref(), &cancellation)
-        .unwrap()
+    let GoInputObservationOutcome::Ready(before) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .observe_go_context_inputs(&snapshot, project.as_ref(), &cancellation)
+            .unwrap()
     else {
         panic!("fixture Go inputs must be selected");
     };
@@ -178,7 +185,7 @@ pub fn go_discovery_analyzer(
     );
     let context_id = publish_go_discovery_tail_for_test(
         &go,
-        &store,
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()),
         project.as_ref(),
         project.root(),
         &snapshot,
@@ -189,14 +196,20 @@ pub fn go_discovery_analyzer(
         "fixture Go inputs must remain selected",
         "Go-tool context publication must succeed",
     );
-    let report =
-        reconcile_go_summaries_for_test(&store, &snapshot, profile, context_id, &cancellation)
-            .unwrap();
+    let report = reconcile_go_summaries_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()),
+        &snapshot,
+        profile,
+        context_id,
+        &cancellation,
+    )
+    .unwrap();
     assert!(
         report.failed.is_empty(),
         "Go-tool summary derivations: {:?}",
         report.failed
     );
+    crate::analyzer::go::prepare_go_for_test(&go);
     eprintln!("Go discovery authority=tool, profile={profile:?}");
     (go, store)
 }

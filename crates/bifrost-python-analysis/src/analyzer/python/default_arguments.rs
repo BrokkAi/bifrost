@@ -78,10 +78,14 @@ fn scan_workspace(
             )
             .ok()?;
         let max_source_bytes = remaining_source_bytes.min(MAX_METADATA_SCAN_FILE_BYTES);
-        let (_, prepared) = analyzer
+        let (_, prepared) = match analyzer
             .inner
             .prepared_syntax_limited(token, &file, max_source_bytes)
-            .ok()??;
+            {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return None,
+                Err(brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Exceeded(_) | brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Stopped(_)) => return None,
+            };
         remaining_source_bytes = remaining_source_bytes.saturating_sub(prepared.source().len());
         remaining_nodes = remaining_nodes.saturating_sub(scan_prepared(
             &prepared,
@@ -158,14 +162,18 @@ fn finalize_fact_fingerprint(
             if !paths.contains(&path) {
                 continue;
             }
-            let (_, prepared) = analyzer
+            let (_, prepared) = match analyzer
                 .inner
                 .prepared_syntax_limited(
                     token,
                     &file,
                     (*remaining_source_bytes).min(MAX_METADATA_SCAN_FILE_BYTES),
                 )
-                .ok()??;
+                {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return None,
+                Err(brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Exceeded(_) | brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Stopped(_)) => return None,
+            };
             *remaining_source_bytes =
                 remaining_source_bytes.checked_sub(prepared.source().len())?;
             let mut root = CanonicalHasher::new(b"bifrost-python-saved-default-declaration/v1");

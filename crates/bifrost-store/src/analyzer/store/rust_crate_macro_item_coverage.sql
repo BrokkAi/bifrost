@@ -9,7 +9,7 @@
 -- - it is written in an `impl` or trait body, whose items are members of that
 --   body and add no name to the module; or
 -- - it is written at module level and every direct item of its expansion is
---   either inactive or declared by a `rust_crate_macro_items` row
+--   either inactive or declared by a generated-item row
 --   (`declarable` and active in `cr_macro_item_candidates`, which follows the
 --   bodies of the inline modules the expansion writes), and the expansion
 --   holds nothing a row cannot account for, at any depth of its range: no item

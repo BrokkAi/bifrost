@@ -58,7 +58,10 @@ impl PhpFileSourceFacts {
 
 pub trait PhpSourceFactProvider: Send + Sync {
     /// None is unavailable. A canonical empty file is Some with empty rows.
-    fn php_source_facts(&self, file: &ProjectFile) -> Option<Arc<PhpFileSourceFacts>> {
+    fn php_source_facts(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PhpFileSourceFacts>>> {
         self.php_source_facts_while(file, &|| true)
     }
 
@@ -66,5 +69,5 @@ pub trait PhpSourceFactProvider: Send + Sync {
         &self,
         file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
-    ) -> Option<Arc<PhpFileSourceFacts>>;
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PhpFileSourceFacts>>>;
 }

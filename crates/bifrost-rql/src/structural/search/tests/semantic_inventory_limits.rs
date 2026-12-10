@@ -1,6 +1,34 @@
 //! Public-query contracts for source-bounded procedure inventories.
 use super::*;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_test_macros::hardwon;
+
+#[test]
+fn standalone_structural_query_does_not_enable_authority_recording() {
+    use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
+    use brokk_bifrost_core::analyzer::carried_context::current_evaluation;
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("main.py", "def subject():\n    pass\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    assert!(current_evaluation().is_none());
+    assert!(!memo_attribution(workspace.analyzer()).is_recording_authorities());
+    let query = CodeQuery::from_json(&json!({
+        "execution_mode": "profile",
+        "match": {"kind": "function", "name": "subject"}
+    }))
+    .unwrap();
+    let CodeQueryResponse::Profile(profile) = execute_workspace_request(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    ) else {
+        panic!("profile expected")
+    };
+    assert_eq!(profile.result.results.len(), 1);
+    assert!(current_evaluation().is_none());
+    assert!(!memo_attribution(workspace.analyzer()).is_recording_authorities());
+}
 
 #[test]
 fn call_effects_releases_each_files_semantic_artifact() {
@@ -864,6 +892,8 @@ pub(super) fn retention_query_state(workspace: &WorkspaceAnalyzer) -> Box<QueryE
     let memory_budget = ExecutionMemoryBudget::unlimited();
     let memory_peak = Arc::new(memory_budget.begin_scope_peak());
     Box::new(QueryExecutionState {
+        initially_seed_sliced: false,
+        collect_consumed_coverage: false,
         sink_demand: None,
         analyzer: workspace.analyzer(),
 
@@ -936,6 +966,7 @@ pub(super) fn retention_query_state(workspace: &WorkspaceAnalyzer) -> Box<QueryE
         profile: None,
         retained_value_census: None,
         structural_index_session: QueryStructuralIndexSession::default(),
+        structural_recovered_inventories: Arc::new(Mutex::new(HashMap::default())),
         access_mode: StructuralAccessMode::ScanOnly,
         access_failure: None,
         parallel_seed_budget: None,
@@ -952,9 +983,9 @@ pub(super) fn run_retention_plan(
     let plan = select_physical_plan(query, UnionExecutionStrategy::Sequential, 1, 0)
         .expect("retention query plan");
     state.step_outputs = vec![0; plan.node_count()];
-    let scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+    let scope = AnalyzerQueryScope::with_semantic_model_input(
         state.analyzer,
-        state.analyzer.active_semantic_model_snapshot(),
+        SemanticModelInput::capture(state.analyzer),
     );
     let mut diagnostics = Vec::new();
     let result = execute_plan(
@@ -990,6 +1021,7 @@ fn retained_relation_operands_and_provenance_keep_artifacts_charged() {
         .file("second.go", source("second"))
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
     let mut expected = SemanticWork::default();
     for file in ["first.go", "second.go"] {
         let mut budget = SemanticBudget::default();
@@ -1138,6 +1170,7 @@ fn retained_relation_operands_and_provenance_keep_artifacts_charged() {
         .file("src/lib.rs", "pub struct Meter { pub count: i32 }\npub fn bump(m: &mut Meter) -> i32 { m.count = 1; m.count }\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
     for op in ["field-writes-of", "field-reads-of"] {
         let query = CodeQuery::from_source(&format!(
             "({op} (members (enclosing-decl (class :name \"Meter\"))))"
@@ -1401,8 +1434,14 @@ fn field_macro_syntax_stops_are_reported_without_usages() {
         .unwrap();
     let matching =
         provider.structural_syntax_limited(declaration.unit.source(), facts.source().len(), None);
-    let StructuralSyntaxLimitedOutcome::Available(matching) = matching else {
-        panic!("real matching Rust syntax must be available");
+    let matching = match matching {
+        StructuralSyntaxLimitedOutcome::Available(value) => value,
+        StructuralSyntaxLimitedOutcome::Exceeded { .. }
+        | StructuralSyntaxLimitedOutcome::Stopped(_)
+        | StructuralSyntaxLimitedOutcome::Cancelled
+        | StructuralSyntaxLimitedOutcome::Unavailable => {
+            panic!("real matching Rust syntax must be available")
+        }
     };
     assert_eq!(matching.prepared().source(), facts.source());
     // A second real provider supplies a valid tree for its own source. Returning
@@ -1426,8 +1465,14 @@ fn field_macro_syntax_stops_are_reported_without_usages() {
     assert_eq!(other_facts.source().len(), facts.source().len());
     let mismatched =
         other_provider.structural_syntax_limited(&other_file, other_facts.source().len(), None);
-    let StructuralSyntaxLimitedOutcome::Available(mismatched) = mismatched else {
-        panic!("real second Rust syntax must be available");
+    let mismatched = match mismatched {
+        StructuralSyntaxLimitedOutcome::Available(value) => value,
+        StructuralSyntaxLimitedOutcome::Exceeded { .. }
+        | StructuralSyntaxLimitedOutcome::Stopped(_)
+        | StructuralSyntaxLimitedOutcome::Cancelled
+        | StructuralSyntaxLimitedOutcome::Unavailable => {
+            panic!("real second Rust syntax must be available")
+        }
     };
     assert_ne!(mismatched.prepared().source(), facts.source());
     use brokk_bifrost_core::analyzer::reuse_verdict::{CarriesReuseVerdict, ReuseVerdict};
@@ -1467,6 +1512,13 @@ fn field_macro_syntax_stops_are_reported_without_usages() {
             StructuralSyntaxLimitedOutcome::Exceeded {
                 minimum_source_bytes: facts.source().len() + 1,
             },
+            CodeQueryDiagnosticCode::SemanticBudgetExhausted,
+            Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
+            EXECUTION_DEPENDENT,
+        ),
+        (
+            "deadline",
+            StructuralSyntaxLimitedOutcome::Stopped(brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::SyntaxPreparationStop::Deadline),
             CodeQueryDiagnosticCode::SemanticBudgetExhausted,
             Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
             EXECUTION_DEPENDENT,
@@ -1601,6 +1653,7 @@ fn unit_only_flow_endpoint_matches_selector_after_incomplete_query() {
             None,
             None,
             EdgeTraversalCache::default(),
+            OwnerProofEligibility::QueryResult,
             Truncated(finalizer),
         )
     }
@@ -1673,7 +1726,9 @@ fn except_replays_incomplete_inbound_reference_scan() {
         CodeQueryDiagnosticCode::ReferenceAnalysisFailed,
         Incompleteness::Operational(DerivationExecutionCause::Provider),
         "python",
-        "reference analysis could not inspect a candidate file".to_string(),
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "reference analysis could not inspect a candidate file",
+        ),
         Vec::new(),
     );
     state
@@ -1683,6 +1738,7 @@ fn except_replays_incomplete_inbound_reference_scan() {
             memo.insert(
                 unit,
                 CachedReferenceScan {
+                    gap_sites: Default::default(),
                     hits: Vec::new(),
                     diagnostics: vec![gap],
                     exhausted: false,
@@ -1736,6 +1792,10 @@ fn assert_solver_except_replays(
     let plan = select_physical_plan(&query, UnionExecutionStrategy::Sequential, 1, 0).unwrap();
     let mut state = retention_query_state(workspace);
     state.step_outputs = vec![0; plan.node_count()];
+    let semantic_model_input =
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+            workspace.analyzer(),
+        );
     state.semantic = Some(SemanticQueryContext::new_with_analysis(
         workspace,
         None,
@@ -1745,15 +1805,13 @@ fn assert_solver_except_replays(
         limits.taint,
         7,
         Some(analysis_context),
-        workspace.analyzer().active_semantic_model_snapshot(),
+        semantic_model_input.clone(),
         None,
         None,
         type_flow::CodeQueryRootAllotment::from_execution_limits(&limits),
+        brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited(),
     ));
-    let token = AnalyzerQueryScope::with_active_semantic_model_snapshot(
-        state.analyzer,
-        state.analyzer.active_semantic_model_snapshot(),
-    );
+    let token = AnalyzerQueryScope::with_semantic_model_input(state.analyzer, semantic_model_input);
 
     // Keep the real artifact live over the two operands, as an enclosing
     // handle-bearing row would. The counters must show a request-local hit.
@@ -1986,4 +2044,527 @@ fn typestate_same_root_solver_hit_replays_the_rhs_budget_gap() {
     assert_eq!(work.solves, 1, "{work:#?}");
     assert_eq!(work.cache_hits, 1, "{work:#?}");
     assert_eq!(work.budget_exhausted_solves, 1, "{work:#?}");
+}
+
+#[test]
+fn semantic_row_limits_do_not_partition_the_retained_byte_pool() {
+    let limits = CodeQuerySemanticLimits::default();
+    let work = semantic::semantic_budget_limits(limits);
+    assert!(work.source_mappings > 45_000);
+    for dimension in CodeQuerySemanticRowLimits::ROW_DIMENSIONS {
+        let expected = limits.rows(dimension);
+        let explicit = CodeQuerySemanticLimits {
+            rows_per_dimension: Some(CodeQuerySemanticRowLimits::from_rows(|_| expected)),
+            ..limits
+        };
+        assert_eq!(
+            semantic::semantic_budget_limits(explicit),
+            work,
+            "the default scalar and an equal explicit table must agree"
+        );
+    }
+    // Text remains a byte lane; removing row estimates does not remove its cap.
+    assert_eq!(
+        work.source_bytes,
+        limits.max_source_bytes.min(limits.max_retained_bytes / 2)
+    );
+    assert_eq!(work.owned_text_bytes, limits.max_retained_bytes / 2);
+}
+
+#[test]
+#[hardwon("#15819: review of #15819: large owned result text escaped the interactive output cap")]
+fn long_result_text_reports_output_refusal() {
+    let source = format!(
+        "def subject():\n{}",
+        "    long_variable_name = 1\n".repeat(128)
+    );
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("main.py", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({ "execution_mode": "profile", "match": { "kind": "function", "each": { "kind": "identifier", "name": "long_variable_name", "capture": "name" } }, "result_detail": "full" })).unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let CodeQueryResponse::Profile(full) = execute_workspace_request(&workspace, &flow, &query)
+    else {
+        panic!("profile")
+    };
+    assert_eq!(full.result.results.len(), 1);
+    assert!(serde_json::to_vec(&full.result.results[0]).unwrap().len() > 2048);
+    let CodeQueryResponse::Profile(limited) = execute_workspace_request_with_limits(
+        &workspace,
+        &flow,
+        &query,
+        CodeQueryExecutionLimits {
+            max_rendered_output_bytes: Some(2048),
+            ..Default::default()
+        },
+    ) else {
+        panic!("profile")
+    };
+    assert!(limited.result.truncated, "{limited:#?}");
+    assert!(limited.result.results.is_empty(), "{limited:#?}");
+    assert!(
+        limited
+            .result
+            .diagnostics
+            .iter()
+            .any(|d| d.code() == CodeQueryDiagnosticCode::PipelineBudgetExhausted),
+        "{limited:#?}"
+    );
+}
+
+/// The budget refusal of a call binding truncates the `call_bindings` operator
+/// itself, not only the request.
+///
+/// A caller and a callee of about 27 KB each retain about 40 MB of semantic
+/// rows, far below the interactive byte limit, and `call_bindings` adds well
+/// under 1 MB of retained rows to what `call_sites_to` already holds, so the
+/// byte lane cannot refuse that step alone. The row limit can: measured on this
+/// project, 100,000 rows per dimension refuse `call_sites_to` and 200,000 let it
+/// finish and refuse `call_bindings` while its dispatch is resolved.
+#[test]
+#[hardwon("#13211: the budget refusal must truncate the call_bindings operator itself")]
+fn call_bindings_operator_is_truncated_by_a_semantic_budget_refusal() {
+    let body = |tail: &str| {
+        let mut source = String::from(
+            "pub fn h(a: usize, b: usize) -> usize {\n    a.wrapping_add(b)\n}\n\npub fn run() -> usize {\n    let mut v0: usize = 1;\n",
+        );
+        for step in 1..=1300 {
+            source.push_str(&format!("    v0 = h(v0, {step});\n"));
+        }
+        source.push_str(tail);
+        source.push_str("}\n");
+        source
+    };
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"twolarge\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod large_callee;\npub mod large_caller;\n",
+        )
+        .file(
+            "src/large_callee.rs",
+            format!(
+                "pub fn load_config(model: &str) -> usize {{\n    model.len()\n}}\n\n{}",
+                body("    v0\n")
+            ),
+        )
+        .file(
+            "src/large_caller.rs",
+            body("    v0 + crate::large_callee::load_config(\"gamma\")\n"),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "execution_mode": "profile",
+        "match": { "kind": "function", "name": "load_config" },
+        "where": ["src/large_callee.rs"],
+        "steps": [
+            { "op": "enclosing_decl" },
+            { "op": "call_sites_to" },
+            { "op": "call_shape" },
+            { "op": "call_bindings" },
+            { "op": "call_argument", "formal_name": "model" }
+        ],
+        "result_detail": "full"
+    }))
+    .expect("call bindings query");
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let CodeQueryResponse::Profile(complete) = execute_workspace_request(&workspace, &flow, &query)
+    else {
+        panic!("expected profile");
+    };
+    assert_eq!(complete.result.results.len(), 1, "{complete:#?}");
+    assert!(!complete.work.semantic.budget_exhausted, "{complete:#?}");
+
+    let CodeQueryResponse::Profile(limited) = execute_workspace_request_with_limits(
+        &workspace,
+        &flow,
+        &query,
+        CodeQueryExecutionLimits {
+            semantic: CodeQuerySemanticLimits {
+                max_rows_per_dimension: 200_000,
+                ..CodeQuerySemanticLimits::default()
+            },
+            ..CodeQueryExecutionLimits::default()
+        },
+    ) else {
+        panic!("expected profile");
+    };
+    assert!(limited.work.semantic.budget_exhausted, "{limited:#?}");
+    assert!(
+        limited.result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code() == CodeQueryDiagnosticCode::SemanticBudgetExhausted
+                && diagnostic.impact() == CodeQueryDiagnosticImpact::Incomplete
+        }),
+        "{limited:#?}"
+    );
+    let profile = serde_json::to_value(&limited).expect("profile serializes");
+    let bindings_logical = profile["explain"]["logical_plan"]["nodes"]
+        .as_array()
+        .expect("explain reports the logical plan")
+        .iter()
+        .find(|node| node["operation"]["step"]["op"] == json!("call_bindings"))
+        .expect("plan has a call_bindings step")["id"]
+        .clone();
+    let bindings_physical = profile["explain"]["physical_plan"]["nodes"]
+        .as_array()
+        .expect("explain reports the physical plan")
+        .iter()
+        .find(|node| node["logical_node"] == bindings_logical)
+        .expect("call_bindings has a physical node")["id"]
+        .clone();
+    let truncated = profile["operators"]
+        .as_array()
+        .expect("profile reports operators")
+        .iter()
+        .any(|operator| {
+            operator["node"] == bindings_physical && operator["operator_truncated"] == json!(true)
+        });
+    assert!(truncated, "call_bindings operator truncated: {profile}");
+}
+
+#[test]
+fn resident_payload_is_not_charged_to_the_query_lane_golden() {
+    let source = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-retention/resident-payload/src/lib.rs"
+    ));
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"retention_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let resident = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "execution_mode": "profile",
+        "match": { "kind": "call", "name": "target" },
+        "steps": [{ "op": "call_shape" }, { "op": "call_bindings" }]
+    }))
+    .unwrap();
+    let run = |workspace: &WorkspaceAnalyzer, cap: usize| {
+        let evaluation = std::sync::Arc::new(
+            brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default(),
+        );
+        let _evaluation = evaluation.install();
+        let CodeQueryResponse::Profile(profile) = execute_workspace_request_with_limits(
+            workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+            CodeQueryExecutionLimits {
+                semantic: CodeQuerySemanticLimits {
+                    max_retained_bytes: cap,
+                    ..CodeQuerySemanticLimits::default()
+                },
+                ..CodeQueryExecutionLimits::default()
+            },
+        ) else {
+            panic!("profile expected")
+        };
+        profile
+    };
+    let calibration = run(
+        &resident,
+        CodeQuerySemanticLimits::default().max_retained_bytes,
+    );
+    assert_eq!(calibration.result.results.len(), 64, "{calibration:#?}");
+    // Keep the independent text/source work lanes above their cold census;
+    // this case exercises retained payload ownership, not lowering work caps.
+    let work = calibration.work.semantic.cumulative;
+    let cap = (calibration.work.semantic.retained_bytes as usize)
+        .max(
+            work.owned_text_bytes
+                .max(work.source_bytes)
+                .saturating_mul(2),
+        )
+        .saturating_add(4096);
+    let mut semantic_budget = crate::analyzer::semantic::SemanticBudget::default();
+    let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+    let artifact = resident
+        .materialize_program_semantics(
+            &project.file("src/lib.rs"),
+            &mut crate::analyzer::semantic::SemanticRequest::new(
+                &mut semantic_budget,
+                &cancellation,
+            ),
+        )
+        .unwrap();
+    let artifact = artifact.available_value().expect("published root");
+    assert!(artifact.base_charged_bytes() > 0);
+    let payload = crate::analyzer::semantic::service::semantic_artifact_retained_bytes(artifact);
+    assert!(payload > cap as u64, "payload={payload}, lane={cap}");
+    assert!(
+        payload
+            < resident
+                .retention_budget()
+                .capacity_bytes()
+                .saturating_sub(resident.retention_budget().process_required_bytes())
+    );
+    let published = run(&resident, cap);
+    let uncharged = project.workspace_analyzer(AnalyzerConfig {
+        retention_budget_bytes: Some(0),
+        ..AnalyzerConfig::default()
+    });
+    let fallback = run(&uncharged, cap);
+    let retry = run(&uncharged, cap);
+    let typed =
+        |profile: &CodeQueryProfile| {
+            profile.result.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code() == CodeQueryDiagnosticCode::SemanticBudgetExhausted
+            })
+        };
+    let rendered = format!(
+        "resident rows={} stopped={}\nrequest-only rows={} stopped={} typed={}\nretry attempted={} resident-refused={}\n",
+        published.result.results.len(),
+        published.result.truncated,
+        fallback.result.results.len(),
+        fallback.result.truncated,
+        typed(&fallback),
+        retry.work.semantic.materialization_attempts > 0,
+        retry
+            .result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message().contains("resident_refusals="))
+    );
+    let expected = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/semantic-retention/resident-payload/expected.txt");
+    if std::env::var_os("BIFROST_BLESS").is_some() {
+        std::fs::write(&expected, &rendered).unwrap();
+    }
+    assert_eq!(rendered, std::fs::read_to_string(expected).unwrap());
+}
+
+#[test]
+#[hardwon("#16582: one oversized caller aborted call_bindings before independent files")]
+fn oversized_call_binding_file_keeps_normal_files() {
+    let large = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-retention/resident-payload/src/lib.rs"
+    ));
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"skip_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "mod a_large; mod b_small; mod c_small; mod d_unrelated;",
+        )
+        .file("src/a_large.rs", large)
+        .file("src/b_small.rs", "fn target() {} fn caller() { target(); }")
+        .file("src/c_small.rs", "fn target() {} fn caller() { target(); }")
+        .file("src/d_unrelated.rs", "fn unrelated() {}")
+        .build();
+    let resident = project.workspace_analyzer(AnalyzerConfig::default());
+    let resident_flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_json(&json!({
+        "execution_mode": "profile",
+        "match": {"kind": "call", "name": "target"},
+        "steps": [{"op": "call_shape"}, {"op": "call_bindings"}]
+    }))
+    .unwrap();
+    let run = |workspace: &WorkspaceAnalyzer,
+               flow: &brokk_bifrost_flow::FlowWorkspaceState,
+               query: &CodeQuery,
+               cap| {
+        let CodeQueryResponse::Profile(profile) = execute_workspace_request_with_limits(
+            workspace,
+            flow,
+            query,
+            CodeQueryExecutionLimits {
+                semantic: CodeQuerySemanticLimits {
+                    max_retained_bytes: cap,
+                    ..CodeQuerySemanticLimits::default()
+                },
+                ..CodeQueryExecutionLimits::default()
+            },
+        ) else {
+            panic!("profile expected")
+        };
+        profile
+    };
+    let calibration = run(
+        &resident,
+        &resident_flow,
+        &query,
+        CodeQuerySemanticLimits::default().max_retained_bytes,
+    );
+    assert_eq!(calibration.result.results.len(), 66, "{calibration:#?}");
+    let work = calibration.work.semantic.cumulative;
+    let cap = (calibration.work.semantic.retained_bytes as usize)
+        .max(
+            work.owned_text_bytes
+                .max(work.source_bytes)
+                .saturating_mul(2),
+        )
+        .saturating_add(4096);
+    let uncharged = project.workspace_analyzer(AnalyzerConfig {
+        retention_budget_bytes: Some(0),
+        ..AnalyzerConfig::default()
+    });
+    let uncharged_flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let result = run(&uncharged, &uncharged_flow, &query, cap);
+    assert_eq!(result.result.results.len(), 2, "{result:#?}");
+    assert!(result.result.truncated, "{result:#?}");
+    assert!(result.work.semantic.budget_exhausted, "{result:#?}");
+    let unit_limits = CodeQueryExecutionLimits {
+        semantic: CodeQuerySemanticLimits {
+            max_retained_bytes: cap,
+            ..CodeQuerySemanticLimits::default()
+        },
+        ..CodeQueryExecutionLimits::default()
+    };
+    let unit = execute_code_query_unit(
+        uncharged.analyzer(),
+        &uncharged_flow,
+        Some(&uncharged),
+        &query,
+        unit_limits,
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    assert_eq!(unit.rows.len(), 2, "{unit:#?}");
+    assert!(
+        unit.truncated && unit.work.semantic.budget_exhausted,
+        "{unit:#?}"
+    );
+    assert!(!unit.reuse.is_content(), "{unit:#?}");
+    assert_eq!(
+        brokk_bifrost_rql_api::structural::search::unit_limits::reached_semantic_limit(
+            &unit.work.semantic,
+            &unit_limits.semantic,
+        ),
+        Some(MergedLimit::SemanticBudgetExhausted)
+    );
+    assert!(
+        result.result.diagnostics.iter().any(|d| d.code()
+            == CodeQueryDiagnosticCode::SemanticBudgetExhausted
+            && d.message().contains("skipped file")
+            && d.message().contains("a_large.rs")),
+        "{result:#?}"
+    );
+    let rows = serde_json::to_string(&result.result.results).unwrap();
+    assert!(
+        rows.contains("b_small.rs") && rows.contains("c_small.rs"),
+        "{rows}"
+    );
+    assert!(!rows.contains("a_large.rs"), "{rows}");
+
+    let projected = CodeQuery::from_json(&json!({
+        "execution_mode": "profile",
+        "match": {"kind": "call", "name": "target"},
+        "steps": [
+            {"op": "call_shape"}, {"op": "call_bindings"}, {"op": "file_of"}
+        ]
+    }))
+    .unwrap();
+    let projected = run(&uncharged, &uncharged_flow, &projected, cap);
+    assert_eq!(projected.result.results.len(), 2, "{projected:#?}");
+    assert!(projected.result.truncated, "{projected:#?}");
+    let rows = serde_json::to_string(&projected.result.results).unwrap();
+    assert!(
+        rows.contains("b_small.rs") && rows.contains("c_small.rs"),
+        "{rows}"
+    );
+    assert!(
+        projected.result.diagnostics.iter().any(|d| {
+            d.code() == CodeQueryDiagnosticCode::SemanticBudgetExhausted
+                && d.message().contains("skipped file")
+                && d.message().contains("a_large.rs")
+        }),
+        "{projected:#?}"
+    );
+
+    let except = CodeQuery::from_json(&json!({
+        "execution_mode": "profile",
+        "except": [
+            {"match": {"kind": "function"}, "steps": [{"op": "file_of"}]},
+            {"match": {"kind": "call", "name": "target"}, "steps": [
+                {"op": "call_shape"}, {"op": "call_bindings"}, {"op": "file_of"}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let excluded = run(&uncharged, &uncharged_flow, &except, cap);
+    assert!(excluded.result.results.is_empty(), "{excluded:#?}");
+    assert!(excluded.result.truncated, "{excluded:#?}");
+
+    // A file that fits E must not be skipped after a contention-driven resident
+    // refusal, even when its request-only copy exceeds the lane cap.
+    let pressured = project.workspace_analyzer(AnalyzerConfig {
+        retention_budget_bytes: Some(64 * 1024 * 1024),
+        parallelism: Some(4),
+        ..AnalyzerConfig::default()
+    });
+    let mut census_budget = crate::analyzer::semantic::SemanticBudget::default();
+    let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+    let artifact = resident
+        .materialize_program_semantics(
+            &project.file("src/a_large.rs"),
+            &mut crate::analyzer::semantic::SemanticRequest::new(&mut census_budget, &cancellation),
+        )
+        .unwrap();
+    let need = crate::analyzer::semantic::service::semantic_artifact_retained_bytes(
+        artifact.available_value().unwrap(),
+    );
+    let owner = pressured.retention_budget();
+    let effective = owner
+        .capacity_bytes()
+        .saturating_sub(owner.process_required_bytes());
+    let baseline = owner.accounted_bytes();
+    assert!(need > baseline + 1024 && need <= effective);
+    let foreign_pin = brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+        owner,
+        (effective - baseline - 1024) as usize,
+    );
+    assert!(foreign_pin.is_charged());
+    let pressured_flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    for _ in 0..3 {
+        let evaluation = std::sync::Arc::new(
+            brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default(),
+        );
+        let _execution = evaluation.install();
+        let blocked = run(&pressured, &pressured_flow, &query, cap);
+        let rows = serde_json::to_string(&blocked.result.results).unwrap();
+        assert!(
+            !rows.contains("b_small.rs") && !rows.contains("c_small.rs"),
+            "{blocked:#?}"
+        );
+        assert!(
+            !evaluation.verdict().is_content(),
+            "a pressure stop is never reusable"
+        );
+        assert!(
+            blocked.work.semantic.materialization_attempts > 0,
+            "the next request must recompute a pressure stop: {blocked:#?}"
+        );
+        assert!(blocked.result.truncated, "{blocked:#?}");
+        assert!(
+            blocked.result.diagnostics.iter().any(|d| d.code()
+                == CodeQueryDiagnosticCode::SemanticBudgetExhausted
+                && d.impact() == CodeQueryDiagnosticImpact::Incomplete
+                && d.message().contains("resident_refusals=")),
+            "{blocked:#?}"
+        );
+        assert!(
+            !blocked
+                .result
+                .diagnostics
+                .iter()
+                .any(|d| d.message().contains("skipped file")),
+            "{blocked:#?}"
+        );
+        assert!(
+            need <= owner
+                .capacity_bytes()
+                .saturating_sub(owner.process_required_bytes())
+        );
+    }
+    drop(foreign_pin);
 }

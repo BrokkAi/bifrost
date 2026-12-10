@@ -4,7 +4,7 @@
 // without this import the linker omits the crate that defines them. MSVC
 // resolves the externs before /OPT:REF and fails; GNU ld drops the dead
 // sections. Keep the production assembly in the link.
-use brokk_bifrost_tools as _;
+use brokk_bifrost_language_registry as _;
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

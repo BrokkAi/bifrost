@@ -1,6 +1,10 @@
 //! Stable Rust and CLI facade for the Bifrost workspace packages.
 
+// Anchor __brokk_bifrost_store_backend_v1 for hosts linking this crate.
+extern crate brokk_bifrost_store as _;
+
 pub use brokk_bifrost_analysis::analyzer::PythonSemanticModelWorkspaceContext;
+use brokk_bifrost_language_registry as _;
 pub mod mcp_install;
 pub mod open_packs;
 // OWASP BenchmarkJava taint bakeoff scorer. Like `summary_foundry_demand`, it
@@ -13,7 +17,11 @@ pub mod owasp_benchmark;
 // The OpenSSF CVE Benchmark scorer (#11041), built on the OWASP harness's
 // policy rendering and evaluation.
 pub mod ossf_cve_benchmark;
-mod shard;
+// The SecBench.js scorer (#17159), which reads its cases into the OpenSSF
+// harness's case model and scores them by its rule.
+pub mod secbench_js_benchmark;
+#[doc(hidden)]
+pub mod shard;
 // Stage 4 of the procedure-summary foundry (#1871). It runs generated fixtures
 // through the production policy evaluator, so it needs both the foundry IR from
 // brokk-bifrost-semantic-packs and the evaluator from brokk-bifrost-policy;
@@ -29,8 +37,8 @@ pub use brokk_bifrost_analysis::{
     ImportAnalysisProvider, ImportInfo, ImportReachability, JvmAnalyzerConfig,
     JvmDependencyDiscoveryConfig, JvmDependencyDiscoveryMode, JvmExternalArtifact,
     JvmExternalDependencies, JvmMavenCoordinate, Language, MultiAnalyzer, MultiRootProject,
-    NavigationOperation, OverlayProject, ParseCompleteness, ParseError, ParseErrorKind,
-    PhpAnalyzerConfig, PhpDependencyApiEvidence, Project, ProjectFile, Range, RubyAnalyzerConfig,
+    NavigationOperation, ParseCompleteness, ParseError, ParseErrorKind, PhpAnalyzerConfig,
+    PhpDependencyApiEvidence, Project, ProjectFile, Range, RubyAnalyzerConfig,
     RubyDependencyApiEvidence, RubyGemApiArtifact, SourceContent, TestAssertionSmell,
     TestAssertionWeights, TestDetectionProvider, TestProject, TreeSitterAnalyzer,
     TypeAliasProvider, TypeHierarchyProvider, WorkspaceAnalyzer, collect_workspace_files,
@@ -48,6 +56,10 @@ pub use brokk_bifrost_mcp::{
     rmcp_host, scoped_project, searchtools_service, tool_arguments,
 };
 pub use brokk_bifrost_policy as policy;
+// The facade supplies the policy backend for hosts built without default features.
+use brokk_bifrost_policy as _;
+// The facade owns the RQL executor when host standalone backends are disabled.
+use brokk_bifrost_rql as _;
 pub use brokk_bifrost_rql::{
     self as rql, CodeQuery, CodeQueryExecutionLimits, CodeQueryExecutionMode, CodeQueryExplain,
     CodeQueryProfile, CodeQueryResponse, execute_request, execute_request_with_cancellation,

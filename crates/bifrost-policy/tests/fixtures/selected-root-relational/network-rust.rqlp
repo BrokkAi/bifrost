@@ -1,0 +1,28 @@
+(policy
+  :schema-version 1
+  :id "bifrost.effects.rust.selected-boundary-no-network-io"
+  :name "Selected Rust boundary reaches no network effect"
+  :message "the selected Rust boundary reaches the declared network effect"
+  :severity error
+  :analysis
+    (analysis
+      :type assertion
+      (bind :name selected
+        :query (rql :schema-version 1
+          (language rust
+            (except
+              (enclosing-decl (function))
+              (enclosing-decl (function))))))
+      (bind :name effect
+        :query (rql :schema-version 1
+          (language rust
+            (procedure-effects
+              (except
+                (enclosing-decl (function))
+                (enclosing-decl (function)))))))
+      (join :left selected :right effect :on ((id procedure_id)))
+      (group :name selected-boundary :by (selected.id)
+        (aggregate :name network-effects :op count
+          :where ((effect.effect_id eq "bifrost.network_io")
+                  (effect.derivation eq declared))))
+      (assert :group selected-boundary :value network-effects :cardinality (exactly 0))))

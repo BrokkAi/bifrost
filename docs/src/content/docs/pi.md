@@ -37,7 +37,7 @@ each workspace under its agent directory, in `bifrost/workspaces/`.
 | Capability | Default | Bifrost tools | Toolsets started |
 | --- | --- | --- | --- |
 | Symbols | On | `search_symbols`, `get_symbol_sources`, `get_summaries`, `rename_symbol`, `usage_graph`, `analyze_diff`, and either the location tools (`scan_usages_by_location`, `get_definitions_by_location`, `get_type_by_location`) or the reference tools (`scan_usages_by_reference`, `get_definitions_by_reference`) | `symbol`, `diff`, `slopcop` |
-| Structural queries | On | `query_code`, `get_symbol_locations`, `get_symbol_ancestors` | `extended` |
+| Structural queries | On | `query_code`, `query_code_diagnostics`, `get_symbol_locations`, `get_symbol_ancestors` | `extended` |
 | File discovery | On | `most_relevant_files` | `extended` |
 | Policies | On | `list_policies`, `run_policy` | `extended` |
 | Code quality | Off | The eleven `slopcop` report tools | `slopcop` |

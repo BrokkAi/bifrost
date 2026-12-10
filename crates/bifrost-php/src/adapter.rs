@@ -32,8 +32,3 @@ pub static PHP_COGNITIVE_CONFIG: LazyLock<cognitive_complexity::Config> =
         else_clause_types: &["else_clause"],
         ..cognitive_complexity::Config::empty()
     });
-
-pub fn php_extract_call_receiver(reference: &str) -> Option<String> {
-    brokk_bifrost_core::analyzer::common::extract_call_reference_parts(reference, &["::", "->"])
-        .map(|(receiver, _)| receiver.to_string())
-}

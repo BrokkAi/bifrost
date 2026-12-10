@@ -424,8 +424,44 @@ pub struct MemberOwnerSelection {
     pub reason: MemberOwnerSelectionReason,
 }
 
+impl MemberOwnerSelection {
+    /// Heap retained by an owned selection; inline handles are counted by its container.
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes_with(&mut Default::default())
+    }
+
+    #[doc(hidden)]
+    pub fn allocated_bytes_with(
+        &self,
+        census: &mut brokk_bifrost_core::analyzer::model::CodeUnitAllocationCensus,
+    ) -> usize {
+        self.owner.file.retained_bytes()
+            + self
+                .selected_method
+                .as_ref()
+                .map_or(0, |unit| census.allocated_heap_bytes(unit))
+            + self.resolved_self.as_ref().map_or(0, |resolved| {
+                census.allocated_heap_bytes(&resolved.declaration)
+                    + resolved.substitution.capacity()
+                        * std::mem::size_of::<(
+                            CodeUnit,
+                            brokk_bifrost_core::analyzer::model::StructuredTypeIdentity,
+                        )>()
+                    + resolved
+                        .substitution
+                        .iter()
+                        .map(|(unit, ty)| {
+                            census.allocated_heap_bytes(unit) + ty.estimated_retained_bytes()
+                        })
+                        .sum::<usize>()
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MemberOwnerInventoryReason {
+    Cancelled,
+    ReaderUnavailable(brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause),
     Unsupported,
     ContractUnavailable,
     FactsUnavailable,
@@ -441,22 +477,218 @@ pub enum MemberOwnerInventoryStatus {
     Open(Vec<MemberOwnerInventoryReason>),
 }
 
+/// An immutable inventory whose required allocation remains charged while a
+/// request or consumer holds it.
 #[derive(Debug, Clone)]
+pub struct MemberOwnerRows(
+    Option<
+        std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<MemberOwnerSelection>>>,
+    >,
+    // A filtered clone keeps its source allocation and its charge alive.
+    Option<
+        std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<MemberOwnerSelection>>>,
+    >,
+);
+
+impl MemberOwnerRows {
+    pub fn new(
+        owners: Vec<MemberOwnerSelection>,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Self {
+        if owners.is_empty() {
+            return Self::empty();
+        }
+        let bytes = Self::estimate(&owners)
+            + (owners.capacity() - owners.len()) * std::mem::size_of::<MemberOwnerSelection>();
+        Self(
+            Some(std::sync::Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::charged_required_with_bytes(
+                    budget, owners, bytes,
+                ),
+            )),
+            None,
+        )
+    }
+
+    /// Copy matching rows while retaining the charged source for shared Arc backings.
+    pub fn filtered(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        keep: impl Fn(&MemberOwnerSelection) -> bool,
+    ) -> Self {
+        let count = self.iter().filter(|owner| keep(owner)).count();
+        if count == 0 {
+            return Self::empty();
+        }
+        let clone_heap: usize = self
+            .iter()
+            .filter(|owner| keep(owner))
+            .map(|owner| {
+                owner.resolved_self.as_ref().map_or(0, |resolved| {
+                    resolved.substitution.len()
+                        * std::mem::size_of::<(
+                            CodeUnit,
+                            brokk_bifrost_core::analyzer::model::StructuredTypeIdentity,
+                        )>()
+                        + resolved
+                            .substitution
+                            .iter()
+                            .map(|(_, ty)| ty.estimated_retained_bytes())
+                            .sum::<usize>()
+                })
+            })
+            .sum();
+        let bytes = 2 * std::mem::size_of::<usize>()
+            + std::mem::size_of::<
+                brokk_bifrost_core::retention_budget::Accounted<Vec<MemberOwnerSelection>>,
+            >()
+            + count * std::mem::size_of::<MemberOwnerSelection>()
+            + clone_heap;
+        let charge =
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(budget, bytes);
+        let mut owners = Vec::with_capacity(count);
+        owners.extend(self.iter().filter(|owner| keep(owner)).cloned());
+        drop(charge);
+        Self(
+            Some(std::sync::Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::charged_required_with_bytes(
+                    budget, owners, bytes,
+                ),
+            )),
+            self.1.clone().or_else(|| self.0.clone()),
+        )
+    }
+    fn estimate(owners: &[MemberOwnerSelection]) -> usize {
+        let mut census = Default::default();
+        2 * std::mem::size_of::<usize>()
+            + std::mem::size_of::<
+                brokk_bifrost_core::retention_budget::Accounted<Vec<MemberOwnerSelection>>,
+            >()
+            + std::mem::size_of_val(owners)
+            + owners
+                .iter()
+                .map(|owner| owner.allocated_bytes_with(&mut census))
+                .sum::<usize>()
+    }
+    pub fn empty() -> Self {
+        Self(None, None)
+    }
+}
+impl std::ops::Deref for MemberOwnerRows {
+    type Target = [MemberOwnerSelection];
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().map_or(&[], |rows| rows.as_slice())
+    }
+}
+impl<'a> IntoIterator for &'a MemberOwnerRows {
+    type Item = &'a MemberOwnerSelection;
+    type IntoIter = std::slice::Iter<'a, MemberOwnerSelection>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 pub struct MemberOwnerSelections {
     /// The existing family answer's descendant completion, without promotion.
     pub family_completeness: MemberFamilyCompleteness,
     pub inventory: MemberOwnerInventoryStatus,
-    pub owners: Vec<MemberOwnerSelection>,
+    pub owners: MemberOwnerRows,
+    budget: Option<brokk_bifrost_core::retention_budget::RetentionBudget>,
+    _inventory_charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+
+impl std::fmt::Debug for MemberOwnerSelections {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemberOwnerSelections")
+            .field("family_completeness", &self.family_completeness)
+            .field("inventory", &self.inventory)
+            .field("owners", &self.owners)
+            .finish()
+    }
+}
+impl Clone for MemberOwnerSelections {
+    fn clone(&self) -> Self {
+        match &self.budget {
+            Some(budget) => Self::new(
+                self.family_completeness,
+                self.inventory.clone(),
+                self.owners.clone(),
+                budget,
+            ),
+            None => Self {
+                family_completeness: self.family_completeness,
+                inventory: self.inventory.clone(),
+                owners: self.owners.clone(),
+                budget: None,
+                _inventory_charge: Default::default(),
+            },
+        }
+    }
 }
 
 impl MemberOwnerSelections {
+    pub fn new(
+        family_completeness: MemberFamilyCompleteness,
+        inventory: MemberOwnerInventoryStatus,
+        owners: MemberOwnerRows,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Self {
+        let mut answer = Self {
+            family_completeness,
+            inventory,
+            owners,
+            budget: Some(budget.clone()),
+            _inventory_charge: Default::default(),
+        };
+        answer._inventory_charge =
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                budget,
+                answer.inventory_retain_bytes(),
+            );
+        answer
+    }
+
+    pub fn inventory_has_operational_failure(&self) -> bool {
+        match &self.inventory {
+            MemberOwnerInventoryStatus::Closed => false,
+            MemberOwnerInventoryStatus::Open(reasons) => reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    MemberOwnerInventoryReason::Cancelled
+                        | MemberOwnerInventoryReason::FactsUnavailable
+                        | MemberOwnerInventoryReason::ReaderUnavailable(_)
+                )
+            }),
+        }
+    }
+
+    pub fn inventory_retain_bytes(&self) -> usize {
+        match &self.inventory {
+            MemberOwnerInventoryStatus::Closed => 0,
+            MemberOwnerInventoryStatus::Open(reasons) => {
+                reasons.capacity() * std::mem::size_of::<MemberOwnerInventoryReason>()
+                    + reasons
+                        .iter()
+                        .map(|reason| match reason {
+                            MemberOwnerInventoryReason::ImplementorReadinessUnavailable {
+                                trait_declaration,
+                            } => trait_declaration.allocated_bytes(),
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+            }
+        }
+    }
+
     pub fn unsupported() -> Self {
         Self {
             family_completeness: MemberFamilyAnswer::unsupported_answer().descendants,
             inventory: MemberOwnerInventoryStatus::Open(vec![
                 MemberOwnerInventoryReason::Unsupported,
             ]),
-            owners: Vec::new(),
+            owners: MemberOwnerRows::empty(),
+            budget: None,
+            _inventory_charge: Default::default(),
         }
     }
 }
@@ -526,6 +758,16 @@ pub trait MemberFamilyProvider: CapabilityProvider + Send + Sync {
         ExternalMemberFamilyAnswer::unsupported()
     }
 
+    /// Share the actual selected reader across a synchronous owner-selection batch.
+    fn with_member_owner_selection_batch(
+        &self,
+        _member: &CodeUnit,
+        _cancellation: Option<&CancellationToken>,
+        callback: &mut dyn FnMut(),
+    ) {
+        callback();
+    }
+
     /// Select each workspace impl owner's own item or proven inherited body.
     /// A concrete Self is an exact identity filter, never an applicability or
     /// blanket-impl matcher. Owners whose Self is unresolved are retained as
@@ -541,6 +783,24 @@ pub trait MemberFamilyProvider: CapabilityProvider + Send + Sync {
     ) -> MemberOwnerSelections {
         MemberOwnerSelections::unsupported()
     }
+}
+
+/// Run owner selections in one reader scope without retaining the reader.
+pub fn with_member_owner_selection_batch<T>(
+    analyzer: &dyn IAnalyzer,
+    member: &CodeUnit,
+    cancellation: Option<&CancellationToken>,
+    run: impl FnOnce() -> T,
+) -> T {
+    let mut run = Some(run);
+    let mut result = None;
+    let mut callback = || result = Some(run.take().expect("owner selection batch called once")());
+    if let Some(provider) = analyzer.member_family_provider() {
+        provider.with_member_owner_selection_batch(member, cancellation, &mut callback);
+    } else {
+        callback();
+    }
+    result.expect("owner selection batch callback was called")
 }
 
 /// The shared state of one member's family answer: the two sources the walk
@@ -1088,11 +1348,21 @@ pub struct MemberFacts {
 impl MemberFacts {
     /// Adjudicate members below a successfully resolved external-root hierarchy.
     /// All direct children consume visits before member filtering.
+    ///
+    /// `exclusion` is the language's rule for members that join no family,
+    /// since what a recorded `static` flag means is the language's business
+    /// (see [`MemberFacts::is_static`]). `open` says the hierarchy walk met a
+    /// supertype nothing resolves, which may hide another overrider: the
+    /// proven candidates still answer, but the family is never claimed
+    /// complete (#10497).
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)] // The hierarchy walk's outcome, the member and the visit meter.
     pub fn external_descendant_family(
         analyzer: &dyn IAnalyzer,
-        descendants: Vec<CodeUnit>,
+        exclusion: fn(&MemberFacts) -> Option<MemberFamilyReason>,
+        descendants: &[CodeUnit],
         mut visited: usize,
+        open: bool,
         member_name: &str,
         member_arity: usize,
         max_visits: usize,
@@ -1106,7 +1376,7 @@ impl MemberFacts {
                     visited,
                 );
             }
-            let children = analyzer.direct_children(&descendant);
+            let children = analyzer.direct_children(descendant);
             if children.len() > max_visits.saturating_sub(visited) {
                 return ExternalMemberFamilyAnswer::stopped(
                     ExternalMemberFamilyStatus::BudgetExhausted,
@@ -1125,7 +1395,7 @@ impl MemberFacts {
                         visited,
                     );
                 };
-                if facts.universal_exclusion().is_some() || facts.is_static() {
+                if exclusion(&facts).is_some() {
                     continue;
                 }
                 let Some(arity) = facts.arity() else {
@@ -1152,7 +1422,13 @@ impl MemberFacts {
         candidates.sort();
         candidates.dedup();
         ExternalMemberFamilyAnswer {
-            status: ExternalMemberFamilyStatus::Complete,
+            status: if open {
+                ExternalMemberFamilyStatus::Incomplete(
+                    ExternalMemberFamilyIncompleteReason::ExternalRootUnresolved,
+                )
+            } else {
+                ExternalMemberFamilyStatus::Complete
+            },
             candidates,
             visited,
         }
@@ -1238,6 +1514,15 @@ impl MemberFacts {
         }
         None
     }
+
+    /// The universal exclusions plus `static`, the rule for a language whose
+    /// `static` members are not inherited.
+    pub fn universal_or_static_exclusion(&self) -> Option<MemberFamilyReason> {
+        self.universal_exclusion().or_else(|| {
+            self.is_static
+                .then_some(MemberFamilyReason::StaticMemberExcluded)
+        })
+    }
 }
 
 /// One language's own override rule.
@@ -1285,11 +1570,7 @@ pub trait NominalFamilyRules {
     /// language that records the flag to mean something else must override
     /// this.
     fn exclusion(&self, facts: &MemberFacts) -> Option<MemberFamilyReason> {
-        facts.universal_exclusion().or_else(|| {
-            facts
-                .is_static()
-                .then_some(MemberFamilyReason::StaticMemberExcluded)
-        })
+        facts.universal_or_static_exclusion()
     }
 
     /// Whether `ancestor_member` -- already narrowed to the same terminal

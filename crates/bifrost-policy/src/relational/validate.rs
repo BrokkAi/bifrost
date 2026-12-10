@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use brokk_bifrost_rql::structural::CodeQueryRowScalarType;
+use brokk_bifrost_rql_api::structural::rows::CodeQueryRowScalarType;
 
 use crate::definition::RowLiteral;
 

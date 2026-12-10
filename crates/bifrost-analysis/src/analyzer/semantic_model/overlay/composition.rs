@@ -2,13 +2,22 @@
 
 use super::*;
 pub use crate::analyzer::store::semantic_composition::{
-    ComposedGroup, CompositionGroupKey, RepresentativeIdentity, SemanticModelCompositionDiagnostic,
+    ComposedGroup, CompositionGroupKey, GroupSidecar, JoinedOwnerSidecar, RepresentativeIdentity,
+    SemanticModelCompositionDiagnostic,
 };
 mod decoded;
 mod rows;
 use crate::analyzer::store::active_models::FamilyRows;
-use brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError;
+pub use crate::analyzer::store::active_models::{
+    DeclarationContractBatch, DeclarationContractSignature,
+};
+use crate::analyzer::store::active_models::{
+    authored_owner_representative_with_contracts, declaration_contracts_agree,
+};
+use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::CatalogError;
 pub(super) use decoded::SelectedDecodedReads;
+#[cfg(test)]
+pub(super) use rows::CONTRACTS;
 pub use rows::RowCompositionReads;
 #[cfg(test)]
 pub(super) use rows::SEARCH_OWNER_IDS_FOR_GROUPS;
@@ -75,6 +84,361 @@ pub trait CompositionReads {
         &self,
         key: ProcedureSummaryMemberKey<'_>,
     ) -> ReadResult<Vec<Arc<CompiledProcedureSummary>>>;
+
+    /// Attached declaration contracts of one provider's declaration. `None`
+    /// means the reader cannot prove the contract set, so the caller must not
+    /// join the declaration.
+    fn declaration_contracts(
+        &self,
+        _id: &str,
+        _provider: &ModelProvider,
+    ) -> ReadResult<Option<DeclarationContractSignature>> {
+        Ok(None)
+    }
+}
+
+/// Derive endpoint identity from owners alone. No member or relation is composed.
+pub fn representative_identity(
+    owners: &[&SemanticModelSymbol],
+    active: &(impl CompositionReads + ?Sized),
+) -> ReadResult<RepresentativeIdentity> {
+    let mut result = RepresentativeIdentity {
+        representative_id: None,
+        replacements: Vec::new(),
+        composed: false,
+        disagreement: false,
+    };
+    let artifacts = owners
+        .iter()
+        .copied()
+        .filter(|s| s.provenance.extraction.is_some())
+        .collect::<Vec<_>>();
+    let Some(first_symbol) = artifacts.first() else {
+        return Ok(result);
+    };
+    if owners.len() == 1 {
+        return Ok(result);
+    }
+    let mut scopes = HashSet::default();
+    if artifacts.iter().all(|s| {
+        s.provenance
+            .activation
+            .matched_evidence
+            .artifact_sha256
+            .as_deref()
+            .is_some_and(|digest| {
+                scopes.insert(digest);
+                true
+            })
+    }) && scopes.len() > 1
+    {
+        return Ok(result);
+    }
+    let first = active
+        .all_type_records_with_id(&first_symbol.id)?
+        .into_iter()
+        .find(|r| r.shard.manifest.semantic_sha256 == first_symbol.provenance.pack_digest)
+        .expect("overlay owner comes from an active type");
+    for symbol in &artifacts {
+        result.disagreement |= active
+            .all_type_records_with_id(&symbol.id)?
+            .iter()
+            .any(|other| {
+                other.shard.extraction().is_some()
+                    && !owner_structure_agrees(&first.record, &other.record)
+            });
+    }
+    if result.disagreement {
+        return Ok(result);
+    }
+    result.composed = true;
+    result.representative_id = Some(first_symbol.id.clone());
+    result.replacements = owners
+        .iter()
+        .filter(|s| !std::ptr::eq(**s, *first_symbol))
+        .map(|s| (s.id.clone(), first_symbol.id.clone()))
+        .collect();
+    Ok(result)
+}
+
+/// The symbol merge of one alias group, without relations. Search needs only
+/// these; a full `ComposedGroup` adds the rewritten relations.
+pub(super) struct ComposedSymbols {
+    pub(super) symbols: Vec<SemanticModelSymbol>,
+    source_indices: Vec<usize>,
+    diagnostics: Vec<SemanticModelCompositionDiagnostic>,
+    joined_owners: Vec<JoinedOwnerSidecar>,
+    representative: RepresentativeIdentity,
+}
+
+impl ComposedSymbols {
+    fn with_relations(self, relations: Vec<(usize, SemanticModelRelation)>) -> ComposedGroup {
+        ComposedGroup {
+            symbols: self.symbols,
+            source_indices: self.source_indices,
+            // Round-trip through boxed slices so retained vectors have no spare slots.
+            relations: relations.into_boxed_slice().into_vec(),
+            sidecar: self
+                .diagnostics
+                .into_iter()
+                .map(GroupSidecar::Diagnostic)
+                .chain(
+                    self.joined_owners
+                        .into_iter()
+                        .map(|owner| GroupSidecar::JoinedOwner(Box::new(owner))),
+                )
+                .collect(),
+            representative: self.representative,
+        }
+    }
+}
+
+/// The selected type declarations of one (realm, ID), from the raw read.
+/// Composition decisions use this set, never the declarations that happen to
+/// sit in the current alias group.
+fn realm_type_records(
+    active: &(impl CompositionReads + ?Sized),
+    id: &str,
+    realm: &str,
+) -> ReadResult<Vec<ActivatedSemanticModelRecord<TypeFact>>> {
+    Ok(active
+        .all_type_records_with_id(id)?
+        .into_iter()
+        .filter(|record| {
+            brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                &record.shard.manifest.language,
+            ) == realm
+        })
+        .collect())
+}
+
+/// Whether the selected declarations of one same-ID group can join under the
+/// Python identity rule. `rows` must belong to one realm. Non-joinable groups publish through master's ranked
+/// path and composition leaves them alone.
+pub(super) fn same_id_owner_group_joins(
+    active: &ResolvedActiveSemanticModels,
+    id: &str,
+    rows: &[crate::analyzer::store::active_models::ActivatedSemanticModelRecord<TypeFact>],
+) -> ReadResult<bool> {
+    // Fewer than two distinct providers can never produce a JoinedOwner.
+    if !multiple_record_providers(rows) {
+        return Ok(false);
+    }
+    let providers = record_provider_set(rows);
+    let realm = rows.first().map(|row| {
+        brokk_bifrost_core::analyzer::model::semantic_pack_realm(&row.shard.manifest.language)
+    });
+    Ok(authored_owner_join(
+        &providers,
+        rows,
+        |provider| {
+            active.declaration_contract_signature(id, provider, &mut || {
+                check_composition_cancellation(
+                    crate::analyzer::i_analyzer::current_query_cancellation().as_ref(),
+                )
+            })
+        },
+        || {
+            let mut members = active.activation_owned().all_member_records_with_id(id);
+            Ok(members.rows.any(|row| {
+                Some(brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                    &row.shard.manifest.language,
+                )) == realm
+            }))
+        },
+    )?
+    .is_some())
+}
+
+/// Join proof over the current projection so batched owner/member records are reused.
+/// `rows` must belong to one realm.
+fn row_same_id_owner_group_joins(
+    reads: &(impl CompositionReads + ?Sized),
+    id: &str,
+    rows: &[ActivatedSemanticModelRecord<TypeFact>],
+) -> ReadResult<bool> {
+    if !multiple_record_providers(rows) {
+        return Ok(false);
+    }
+    let providers = record_provider_set(rows);
+    let realm = rows.first().map(|row| {
+        brokk_bifrost_core::analyzer::model::semantic_pack_realm(&row.shard.manifest.language)
+    });
+    Ok(authored_owner_join(
+        &providers,
+        rows,
+        |provider| reads.declaration_contracts(id, provider),
+        || {
+            Ok(reads.all_member_records_with_id(id)?.iter().any(|row| {
+                Some(brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                    &row.shard.manifest.language,
+                )) == realm
+            }))
+        },
+    )?
+    .is_some())
+}
+
+/// The unselected publication decision shared by eager and row projections.
+/// Only a proved join retains provider partitions; every refused group uses
+/// the baseline ranked declaration surface before composition.
+pub(super) fn owner_declaration_families(
+    active: &ResolvedActiveSemanticModels,
+    id: &str,
+    rows: Vec<ActivatedSemanticModelRecord<TypeFact>>,
+) -> ReadResult<Vec<(String, SemanticModelMatch<TypeFact>)>> {
+    partition_by_realm(rows, |rows| {
+        if multiple_record_providers(&rows) && same_id_owner_group_joins(active, id, &rows)? {
+            Ok(provider_declaration_families(rows))
+        } else {
+            Ok(ranked_declaration_families(rows))
+        }
+    })
+}
+
+// Preserve the original allocation on the common single-realm path.
+fn partition_by_realm<T, U>(
+    rows: Vec<ActivatedSemanticModelRecord<T>>,
+    mut publish: impl FnMut(Vec<ActivatedSemanticModelRecord<T>>) -> ReadResult<Vec<U>>,
+) -> ReadResult<Vec<U>> {
+    let realm = |row: &ActivatedSemanticModelRecord<T>| {
+        brokk_bifrost_core::analyzer::model::semantic_pack_realm(&row.shard.manifest.language)
+            .to_owned()
+    };
+    if rows.first().is_none_or(|first| {
+        rows.iter().all(|row| {
+            brokk_bifrost_core::analyzer::model::semantic_pack_realm(&row.shard.manifest.language)
+                == brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                    &first.shard.manifest.language,
+                )
+        })
+    }) {
+        return publish(rows);
+    }
+    let mut groups: Vec<(String, Vec<_>)> = Vec::new();
+    for row in rows {
+        let key = realm(&row);
+        let index = groups
+            .iter()
+            .position(|(realm, _)| *realm == key)
+            .unwrap_or_else(|| {
+                groups.push((key, Vec::new()));
+                groups.len() - 1
+            });
+        groups[index].1.push(row);
+    }
+    let mut result = Vec::new();
+    for (_, rows) in groups {
+        result.extend(publish(rows)?);
+    }
+    Ok(result)
+}
+
+/// A member's provider copies are needed only when at least one of its
+/// owners actually joins. Otherwise member IDs retain their baseline ranked
+/// publication, including pack-local IDs reused under unrelated owners.
+#[derive(Default)]
+pub(super) struct MemberPublication {
+    owners: std::cell::RefCell<HashMap<String, HashMap<String, bool>>>,
+}
+
+fn multiple_record_providers<T>(records: &[ActivatedSemanticModelRecord<T>]) -> bool {
+    records.first().is_some_and(|first| {
+        records.iter().any(|other| {
+            first.shard.manifest.pack_id != other.shard.manifest.pack_id
+                || first.shard.manifest.version != other.shard.manifest.version
+                || first.shard.manifest.semantic_sha256 != other.shard.manifest.semantic_sha256
+        })
+    })
+}
+
+fn ranked_declaration_families<T: Eq + Clone>(
+    rows: Vec<ActivatedSemanticModelRecord<T>>,
+) -> Vec<(String, SemanticModelMatch<T>)> {
+    matches_by_family(with_artifact_declarations(
+        resolve_records(FamilyRows::complete(rows.clone())),
+        rows.into_iter(),
+    ))
+}
+
+fn provider_declaration_families<T: Eq + Clone>(
+    rows: Vec<ActivatedSemanticModelRecord<T>>,
+) -> Vec<(String, SemanticModelMatch<T>)> {
+    let mut providers: HashMap<ModelProvider, Vec<_>> = HashMap::default();
+    for row in rows {
+        providers
+            .entry(record_provider(&row))
+            .or_default()
+            .push(row);
+    }
+    providers
+        .into_values()
+        .flat_map(ranked_declaration_families)
+        .collect()
+}
+
+pub(super) fn member_declaration_families(
+    active: &ResolvedActiveSemanticModels,
+    rows: Vec<ActivatedSemanticModelRecord<MemberFact>>,
+    publication: &MemberPublication,
+) -> ReadResult<Vec<(String, SemanticModelMatch<MemberFact>)>> {
+    publication.families(rows, |realm, owner| {
+        let records = active.activation_owned().all_type_records_with_id(owner);
+        let rows = records
+            .rows
+            .filter(|row| {
+                brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                    &row.shard.manifest.language,
+                ) == realm
+            })
+            .collect::<Vec<_>>();
+        same_id_owner_group_joins(active, owner, &rows)
+    })
+}
+
+impl MemberPublication {
+    pub(super) fn families(
+        &self,
+        rows: Vec<ActivatedSemanticModelRecord<MemberFact>>,
+        mut owner_joins: impl FnMut(&str, &str) -> ReadResult<bool>,
+    ) -> ReadResult<Vec<(String, SemanticModelMatch<MemberFact>)>> {
+        partition_by_realm(rows, |rows| {
+            // Fewer than two providers cannot produce a JoinedOwner. Keep the
+            // common single-provider path allocation- and lookup-free here.
+            if !multiple_record_providers(&rows)
+                || rows.iter().any(|row| row.shard.extraction().is_some())
+            {
+                return Ok(ranked_declaration_families(rows));
+            }
+            for row in &rows {
+                let realm = brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                    &row.shard.manifest.language,
+                );
+                let cached = self
+                    .owners
+                    .borrow()
+                    .get(realm)
+                    .and_then(|owners| owners.get(row.record.owner.as_str()))
+                    .copied();
+                let joined = match cached {
+                    Some(joined) => joined,
+                    None => {
+                        let joined = owner_joins(realm, &row.record.owner)?;
+                        self.owners
+                            .borrow_mut()
+                            .entry(realm.to_owned())
+                            .or_default()
+                            .insert(row.record.owner.clone(), joined);
+                        joined
+                    }
+                };
+                if joined {
+                    return Ok(provider_declaration_families(rows));
+                }
+            }
+            Ok(ranked_declaration_families(rows))
+        })
+    }
 }
 
 struct DecodedCompositionReads<'a> {
@@ -174,6 +538,18 @@ impl CompositionReads for DecodedCompositionReads<'_> {
             .map(|r| r.record)
             .collect())
     }
+    fn declaration_contracts(
+        &self,
+        id: &str,
+        provider: &ModelProvider,
+    ) -> ReadResult<Option<DeclarationContractSignature>> {
+        self.active
+            .declaration_contract_signature(id, provider, &mut || {
+                check_composition_cancellation(
+                    crate::analyzer::i_analyzer::current_query_cancellation().as_ref(),
+                )
+            })
+    }
 }
 
 fn procedure_owner_names(
@@ -204,16 +580,29 @@ fn select_procedure_summaries(
     owners: &[String],
     key: ProcedureSummaryMemberKey<'_>,
 ) -> ReadResult<Vec<Arc<CompiledProcedureSummary>>> {
-    use crate::analyzer::semantic::oracle::dispatch::authored_procedure_target_identity;
+    use crate::analyzer::semantic::oracle::dispatch::authored_procedure_target_identity_for_pack;
     use crate::analyzer::store::active_models::resolve_procedure_records;
-    use brokk_bifrost_semantic::analyzer::semantic_model::runtime::{
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::{
         ProcedureSummaryAcceptance, procedure_claims_agree, procedure_summary_minimum_actual_count,
     };
     let mut candidates = Vec::new();
     for (index, record) in records.iter().enumerate() {
         let target = &record.record.target;
-        let (owner, _) = authored_procedure_target_identity(&target.path, &target.symbol)
-            .expect("member question has target identity");
+        if key.language == "ruby"
+            && record.shard.manifest.schema_version >= brokk_bifrost_semantic_model::analyzer::semantic_model::model::RUBY_MEMBER_DOMAIN_SYMBOLS_MIN_SCHEMA_VERSION
+            && let Some((_, _, is_static)) =
+                crate::analyzer::semantic::split_ruby_member_domain(&target.symbol)
+            && key.ruby_is_static.is_some_and(|domain| domain != is_static)
+        {
+            continue;
+        }
+        let (owner, _) = authored_procedure_target_identity_for_pack(
+            &record.shard.manifest.language,
+            record.shard.manifest.schema_version,
+            &target.path,
+            &target.symbol,
+        )
+        .expect("member question has target identity");
         let owner = owners
             .iter()
             .position(|name| name == &owner)
@@ -248,90 +637,377 @@ fn select_procedure_summaries(
     .collect())
 }
 
-/// Derive endpoint identity from owners alone. No member or relation is composed.
-pub fn representative_identity(
-    owners: &[&SemanticModelSymbol],
+fn realm_member_records(
     active: &(impl CompositionReads + ?Sized),
-) -> ReadResult<RepresentativeIdentity> {
-    let mut result = RepresentativeIdentity {
-        representative_id: None,
-        replacements: Vec::new(),
-        composed: false,
-        disagreement: false,
-    };
-    let artifacts = owners
-        .iter()
-        .copied()
-        .filter(|s| s.provenance.extraction.is_some())
-        .collect::<Vec<_>>();
-    let Some(first_symbol) = artifacts.first() else {
-        return Ok(result);
-    };
-    if owners.len() == 1 {
-        return Ok(result);
-    }
-    let mut scopes = HashSet::default();
-    if artifacts.iter().all(|s| {
-        s.provenance
-            .activation
-            .matched_evidence
-            .artifact_sha256
-            .as_deref()
-            .is_some_and(|digest| {
-                scopes.insert(digest);
-                true
-            })
-    }) && scopes.len() > 1
-    {
-        return Ok(result);
-    }
-    let first = active
-        .all_type_records_with_id(&first_symbol.id)?
+    id: &str,
+    realm: &str,
+) -> ReadResult<Vec<ActivatedSemanticModelRecord<MemberFact>>> {
+    Ok(active
+        .all_member_records_with_id(id)?
         .into_iter()
-        .find(|r| r.shard.manifest.semantic_sha256 == first_symbol.provenance.pack_digest)
-        .expect("overlay owner comes from an active type");
-    for symbol in &artifacts {
-        result.disagreement |= active
-            .all_type_records_with_id(&symbol.id)?
-            .iter()
-            .any(|other| {
-                other.shard.extraction().is_some()
-                    && !owner_structure_agrees(&first.record, &other.record)
-            });
+        .filter(|record| {
+            brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                &record.shard.manifest.language,
+            ) == realm
+        })
+        .collect())
+}
+
+fn sorted_providers(providers: impl IntoIterator<Item = ModelProvider>) -> Vec<ModelProvider> {
+    let mut providers = providers.into_iter().collect::<Vec<_>>();
+    providers.sort();
+    providers.dedup();
+    providers
+}
+
+fn record_provider_set<T>(records: &[ActivatedSemanticModelRecord<T>]) -> Vec<ModelProvider> {
+    let mut providers = records.iter().map(record_provider).collect::<Vec<_>>();
+    providers.sort();
+    providers.dedup();
+    providers
+}
+
+/// Capability to clear ambiguity after the whole authored identity posting has
+/// been checked. Ordinary single-provider publication never requests one.
+struct AuthoredIdentityProof;
+
+impl AuthoredIdentityProof {
+    fn clear(&self, provenance: &mut SemanticModelProvenance) {
+        provenance.ambiguous = false;
     }
-    if result.disagreement {
-        return Ok(result);
+}
+
+fn prove_authored_identity_group<T>(
+    providers: &[ModelProvider],
+    records: &[ActivatedSemanticModelRecord<T>],
+    guard: impl Fn(&T) -> Option<&crate::analyzer::semantic_model::DeclarationGuard>,
+    opposite_kind_present: impl FnOnce() -> ReadResult<bool>,
+) -> ReadResult<Result<AuthoredIdentityProof, ModelIdentityConflictKind>> {
+    if records.is_empty() || providers != record_provider_set(records) {
+        return Ok(Err(ModelIdentityConflictKind::UnreconciledContributors));
     }
-    result.composed = true;
-    result.representative_id = Some(first_symbol.id.clone());
-    result.replacements = owners
+    if opposite_kind_present()? {
+        return Ok(Err(ModelIdentityConflictKind::Kind));
+    }
+    if records.iter().any(|record| {
+        record.shard.extraction().is_some()
+            || !record.shard.guard_proves_applicable(guard(&record.record))
+    }) {
+        return Ok(Err(ModelIdentityConflictKind::GuardUnproven));
+    }
+    Ok(Ok(AuthoredIdentityProof))
+}
+
+/// The full join decides whether publication retains provider partitions or
+/// uses ranked families; composition also uses it to authorize a merge.
+fn authored_owner_join(
+    providers: &[ModelProvider],
+    records: &[ActivatedSemanticModelRecord<TypeFact>],
+    mut contracts: impl FnMut(&ModelProvider) -> ReadResult<Option<DeclarationContractSignature>>,
+    opposite_kind_present: impl FnOnce() -> ReadResult<bool>,
+) -> ReadResult<Option<(JoinedAuthoredOwner, AuthoredIdentityProof)>> {
+    if providers.len() < 2 {
+        return Ok(None);
+    }
+    let Some(representative) = authored_owner_representative_with_contracts(
+        records,
+        |provider, _visit| contracts(provider),
+        &mut || {
+            check_composition_cancellation(
+                crate::analyzer::i_analyzer::current_query_cancellation().as_ref(),
+            )
+        },
+        &mut 0,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Ok(proof) = prove_authored_identity_group(
+        providers,
+        records,
+        |record| record.guard.as_ref(),
+        opposite_kind_present,
+    )?
+    else {
+        return Ok(None);
+    };
+    let owned = records
         .iter()
-        .filter(|s| !std::ptr::eq(**s, *first_symbol))
-        .map(|s| (s.id.clone(), first_symbol.id.clone()))
-        .collect();
-    Ok(result)
+        .map(|record| (record.record.clone(), record_provider(record)))
+        .collect::<Vec<_>>();
+    let facts = owned
+        .iter()
+        .map(|(fact, provider)| (fact.as_ref(), provider))
+        .collect::<Vec<_>>();
+    let joined = joined_authored_owner(&facts, facts[representative])
+        .expect("shared owner decision proved representative and provider limits");
+    Ok(Some((joined, proof)))
 }
 
-/// The symbol merge of one alias group, without relations. Search needs only
-/// these; a full `ComposedGroup` adds the rewritten relations.
-pub(super) struct ComposedSymbols {
-    pub(super) symbols: Vec<SemanticModelSymbol>,
-    source_indices: Vec<usize>,
-    diagnostics: Vec<SemanticModelCompositionDiagnostic>,
-    representative: RepresentativeIdentity,
+fn symbols_have_multiple_providers(symbols: &[SemanticModelSymbol], group: &[usize]) -> bool {
+    group.first().is_some_and(|&first| {
+        group.iter().any(|&other| {
+            let left = &symbols[first].provenance;
+            let right = &symbols[other].provenance;
+            left.pack_id != right.pack_id
+                || left.pack_version != right.pack_version
+                || left.pack_digest != right.pack_digest
+        })
+    })
 }
 
-impl ComposedSymbols {
-    fn with_relations(self, relations: Vec<(usize, SemanticModelRelation)>) -> ComposedGroup {
-        ComposedGroup {
-            symbols: self.symbols,
-            source_indices: self.source_indices,
-            // Round-trip through boxed slices so retained vectors have no spare slots.
-            relations: relations.into_boxed_slice().into_vec(),
-            diagnostics: self.diagnostics,
-            representative: self.representative,
+/// Join one authored same-ID owner group. The dominant raw fact is selected by
+/// the same helper the projection sites consult; the surviving symbol keeps its
+/// own raw fact and receives the other providers only as provenance claims.
+fn compose_authored_same_id_owners(
+    symbols: &mut [SemanticModelSymbol],
+    group: &[usize],
+    members_by_owner: &HashMap<String, Vec<usize>>,
+    active: &(impl CompositionReads + ?Sized),
+    removed: &mut HashSet<usize>,
+) -> ReadResult<Vec<JoinedOwnerSidecar>> {
+    let mut by_id: HashMap<String, Vec<usize>> = HashMap::default();
+    for &index in group {
+        if symbols[index].owner_id.is_none() {
+            by_id
+                .entry(symbols[index].id.clone())
+                .or_default()
+                .push(index);
         }
     }
+    let Some(&first) = group.first() else {
+        return Ok(Vec::new());
+    };
+    let realm = brokk_bifrost_core::analyzer::model::semantic_pack_realm(&symbols[first].language)
+        .to_owned();
+    let mut sidecars = Vec::new();
+    for (id, mut subset) in by_id {
+        subset.sort_unstable();
+        if !symbols_have_multiple_providers(symbols, &subset) {
+            continue;
+        }
+        let providers = sorted_providers(
+            subset
+                .iter()
+                .map(|&index| ModelProvider::from(&symbols[index].provenance)),
+        );
+        let member_indices = members_by_owner.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+        let records = realm_type_records(active, &id, &realm)?;
+        let Some((joined, proof)) = authored_owner_join(
+            &providers,
+            &records,
+            |provider| active.declaration_contracts(&id, provider),
+            || Ok(!realm_member_records(active, &id, &realm)?.is_empty()),
+        )?
+        else {
+            continue;
+        };
+        let rep = subset
+            .iter()
+            .copied()
+            .find(|&index| ModelProvider::from(&symbols[index].provenance) == joined.representative)
+            .expect("joined representative is in the group");
+        if symbols[rep].python_runtime_bases.is_none() {
+            // The full join decision already proved every explicit list agrees.
+            // Preserve an explicit empty list as distinct from abstention.
+            symbols[rep].python_runtime_bases = records
+                .iter()
+                .find_map(|record| record.record.runtime_bases.clone());
+        }
+        proof.clear(&mut symbols[rep].provenance);
+        for &other in &subset {
+            if other == rep {
+                continue;
+            }
+            removed.insert(other);
+            let mut provenance = symbols[other].provenance.clone();
+            proof.clear(&mut provenance);
+            symbols[rep].semantic_contributors.push(provenance);
+            let qualified_name = symbols[other].qualified_name.clone();
+            let other_aliases = symbols[other].aliases.clone();
+            symbols[rep].aliases.push(qualified_name);
+            symbols[rep].aliases.extend(other_aliases);
+        }
+        symbols[rep].aliases.sort();
+        symbols[rep].aliases.dedup();
+        let representative = &mut symbols[rep];
+        representative
+            .aliases
+            .retain(|alias| alias != &representative.qualified_name);
+        let owner_representative = joined.representative.clone();
+        sidecars.push(JoinedOwnerSidecar { symbol_index: rep });
+        compose_authored_same_id_members(
+            symbols,
+            &id,
+            &owner_representative,
+            member_indices,
+            active,
+            removed,
+        )?;
+    }
+    Ok(sidecars)
+}
+
+/// Clear or join the declaration-layer member rows of one joined owner id.
+/// Agreement is decided per (realm, member ID) over every selected declaration
+/// from the raw read. A member whose ID is declared outside this owner group,
+/// or whose declarations disagree, stays ambiguous even when the group contains
+/// only one provider for it.
+fn compose_authored_same_id_members(
+    symbols: &mut [SemanticModelSymbol],
+    owner_id: &str,
+    owner_representative: &ModelProvider,
+    member_indices: &[usize],
+    active: &(impl CompositionReads + ?Sized),
+    removed: &mut HashSet<usize>,
+) -> ReadResult<()> {
+    let mut by_id: HashMap<String, Vec<usize>> = HashMap::default();
+    for &index in member_indices {
+        by_id
+            .entry(symbols[index].id.clone())
+            .or_default()
+            .push(index);
+    }
+    for (member_id, mut subset) in by_id {
+        subset.sort_unstable();
+        let providers = sorted_providers(
+            subset
+                .iter()
+                .map(|&index| ModelProvider::from(&symbols[index].provenance)),
+        );
+        let realm =
+            brokk_bifrost_core::analyzer::model::semantic_pack_realm(&symbols[subset[0]].language);
+        let records = realm_member_records(active, &member_id, realm)?;
+        let record_providers = record_provider_set(&records);
+        let all_in_group = !records.is_empty() && providers == record_providers;
+        let same_owner = records.iter().all(|record| record.record.owner == owner_id);
+        let proof = match prove_authored_identity_group(
+            &providers,
+            &records,
+            |record| record.guard.as_ref(),
+            || Ok(!realm_type_records(active, &member_id, realm)?.is_empty()),
+        )? {
+            Ok(proof) => proof,
+            Err(_cause) => {
+                // This includes GuardUnproven for contributor-only members,
+                // exactly as for mirrored members. No record is cleared.
+                for &index in &subset {
+                    symbols[index].provenance.ambiguous = true;
+                }
+                continue;
+            }
+        };
+        if all_in_group && same_owner && records.len() == 1 {
+            for &index in &subset {
+                proof.clear(&mut symbols[index].provenance);
+            }
+            continue;
+        }
+        if !all_in_group || !same_owner || records.len() < 2 {
+            for &index in &subset {
+                symbols[index].provenance.ambiguous = true;
+            }
+            continue;
+        }
+        // A member merge may drop every copy but one. Every attached
+        // collection-flow, deferred-yield, refinement and callable-values
+        // claim must be known and equal before that is safe.
+        if !declaration_contracts_agree(
+            &providers,
+            |provider, _visit| active.declaration_contracts(&member_id, provider),
+            &mut || {
+                check_composition_cancellation(
+                    crate::analyzer::i_analyzer::current_query_cancellation().as_ref(),
+                )
+            },
+        )? {
+            for &index in &subset {
+                symbols[index].provenance.ambiguous = true;
+            }
+            continue;
+        }
+        // The symmetric authored-member comparator owns correspondence. It is
+        // applied to the projected member shapes with the raw declaration
+        // locators, never the directional curated-to-artifact wildcard.
+        let by_provider = records
+            .iter()
+            .map(|record| (record_provider(record), &record.record))
+            .collect::<HashMap<_, _>>();
+        let mut correspondence = true;
+        'pairs: for (position, &left) in subset.iter().enumerate() {
+            for &right in &subset[position + 1..] {
+                let left_provider = ModelProvider::from(&symbols[left].provenance);
+                let right_provider = ModelProvider::from(&symbols[right].provenance);
+                let (Some(left_fact), Some(right_fact)) = (
+                    by_provider.get(&left_provider),
+                    by_provider.get(&right_provider),
+                ) else {
+                    correspondence = false;
+                    break 'pairs;
+                };
+                if !authored_members_correspond(
+                    &symbols[left],
+                    &symbols[right],
+                    &left_fact.locator,
+                    &right_fact.locator,
+                    active,
+                )? {
+                    correspondence = false;
+                    break 'pairs;
+                }
+            }
+        }
+        let adjudication = if correspondence {
+            adjudicate_same_id_members(&records)
+        } else {
+            SameIdMemberAdjudication::Refused(ModelIdentityConflictKind::MemberIdentity)
+        };
+        match adjudication {
+            SameIdMemberAdjudication::Joined(joined) => {
+                // The member copy kept must be the owner representative's
+                // when that provider declares it, so mirrored members compare
+                // like with like and coverage cannot count them as additions.
+                let rep = subset
+                    .iter()
+                    .copied()
+                    .find(|&index| {
+                        ModelProvider::from(&symbols[index].provenance) == *owner_representative
+                    })
+                    .or_else(|| {
+                        subset.iter().copied().find(|&index| {
+                            ModelProvider::from(&symbols[index].provenance) == joined.representative
+                        })
+                    })
+                    .expect("joined member representative is in the group");
+                proof.clear(&mut symbols[rep].provenance);
+                for &other in &subset {
+                    if other == rep {
+                        continue;
+                    }
+                    removed.insert(other);
+                    let mut provenance = symbols[other].provenance.clone();
+                    proof.clear(&mut provenance);
+                    symbols[rep].semantic_contributors.push(provenance);
+                    let qualified_name = symbols[other].qualified_name.clone();
+                    let other_aliases = symbols[other].aliases.clone();
+                    symbols[rep].aliases.push(qualified_name);
+                    symbols[rep].aliases.extend(other_aliases);
+                }
+                symbols[rep].aliases.sort();
+                symbols[rep].aliases.dedup();
+                let representative = &mut symbols[rep];
+                representative
+                    .aliases
+                    .retain(|alias| alias != &representative.qualified_name);
+            }
+            SameIdMemberAdjudication::Refused(_) | SameIdMemberAdjudication::NotApplicable => {
+                for &index in &subset {
+                    symbols[index].provenance.ambiguous = true;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn finish_symbols(
@@ -339,10 +1015,19 @@ fn finish_symbols(
     removed: HashSet<usize>,
     mut diagnostics: Vec<SemanticModelCompositionDiagnostic>,
     representative: RepresentativeIdentity,
+    mut joined_owners: Vec<JoinedOwnerSidecar>,
 ) -> ComposedSymbols {
     let source_indices: Vec<_> = (0..symbols.len())
         .filter(|i| !removed.contains(i))
         .collect();
+    // The sidecar addresses a retained symbol position; composition carries
+    // the original source order, so translate once here.
+    for owner in &mut joined_owners {
+        owner.symbol_index = source_indices
+            .iter()
+            .position(|&index| index == owner.symbol_index)
+            .expect("joined owner remains published");
+    }
     let mut index = 0;
     symbols.retain(|_| {
         let keep = !removed.contains(&index);
@@ -355,6 +1040,7 @@ fn finish_symbols(
         symbols: symbols.into_boxed_slice().into_vec(),
         source_indices: source_indices.into_boxed_slice().into_vec(),
         diagnostics: diagnostics.into_boxed_slice().into_vec(),
+        joined_owners: joined_owners.into_boxed_slice().into_vec(),
         representative,
     }
 }
@@ -447,11 +1133,30 @@ pub(super) fn compose_symbols(
         .filter(|index| symbols[*index].provenance.extraction.is_some())
         .collect::<Vec<_>>();
     let Some(&selected) = artifacts.first() else {
+        // A JoinedOwner needs distinct providers. Keep even the language
+        // hook lookup and all join setup off the ordinary single-provider path.
+        if !symbols_have_multiple_providers(&symbols, &group) {
+            return Ok(finish_symbols(
+                symbols,
+                removed,
+                diagnostics,
+                representative,
+                Vec::new(),
+            ));
+        }
+        let joined_owners = compose_authored_same_id_owners(
+            &mut symbols,
+            &group,
+            &members_by_owner,
+            active,
+            &mut removed,
+        )?;
         return Ok(finish_symbols(
             symbols,
             removed,
             diagnostics,
             representative,
+            joined_owners,
         ));
     };
     if group.len() == 1 {
@@ -460,6 +1165,7 @@ pub(super) fn compose_symbols(
             removed,
             diagnostics,
             representative,
+            Vec::new(),
         ));
     }
     // #6542: exact artifact facets are selected by the caller. Two
@@ -478,6 +1184,7 @@ pub(super) fn compose_symbols(
             removed,
             diagnostics,
             representative,
+            Vec::new(),
         ));
     }
     let artifact = &symbols[selected];
@@ -581,12 +1288,18 @@ pub(super) fn compose_symbols(
     // have no receiver regardless of a producer's redundant is_static bit.
     // A curated static method can describe an extracted module function:
     // kind is an authoritative structural field, not correspondence (#6542).
-    let mut artifact_families = HashMap::<(String, bool, bool), Vec<usize>>::default();
+    let mut artifact_families =
+        HashMap::<(String, bool, bool, Option<bool>), Vec<usize>>::default();
     for &index in &members {
         if symbols[index].provenance.extraction.is_some() {
             let m = &symbols[index];
             artifact_families
-                .entry((m.name.clone(), m.has_receiver(), member_is_callable(m)))
+                .entry((
+                    m.name.clone(),
+                    m.has_receiver(),
+                    member_is_callable(m),
+                    (m.language == "ruby").then_some(m.is_static),
+                ))
                 .or_default()
                 .push(index);
         }
@@ -600,6 +1313,18 @@ pub(super) fn compose_symbols(
         if symbols[index].qualified_name != canonical_name {
             let previous = std::mem::replace(&mut symbols[index].qualified_name, canonical_name);
             symbols[index].aliases.push(previous);
+        }
+        if symbols[index].language == "ruby"
+            && symbols[index].kind == SemanticModelSymbolKind::Method
+        {
+            let separator = if symbols[index].is_static { "::" } else { "#" };
+            let alias = format!(
+                "{}{separator}{}",
+                symbols[selected].qualified_name, symbols[index].name
+            );
+            if !symbols[index].aliases.contains(&alias) {
+                symbols[index].aliases.push(alias);
+            }
         }
         if symbols[index].provenance.extraction.is_some() {
             // #6542: a curated stub can reuse the artifact's local ID.
@@ -624,6 +1349,7 @@ pub(super) fn compose_symbols(
                 curated.name.clone(),
                 curated.has_receiver(),
                 member_is_callable(&curated),
+                (curated.language == "ruby").then_some(curated.is_static),
             ))
             .map(Vec::as_slice)
             .unwrap_or_default();
@@ -725,6 +1451,7 @@ pub(super) fn compose_symbols(
         removed,
         diagnostics,
         representative,
+        Vec::new(),
     ))
 }
 
@@ -853,6 +1580,117 @@ fn owner_structure_agrees(left: &TypeFact, right: &TypeFact) -> bool {
     normalized == *right
 }
 
+/// The representative is one original row, never a synthesized TypeFact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct JoinedAuthoredOwner {
+    representative: ModelProvider,
+}
+
+fn joined_authored_owner(
+    contributors: &[(&TypeFact, &ModelProvider)],
+    (_, representative): (&TypeFact, &ModelProvider),
+) -> Result<JoinedAuthoredOwner, ModelIdentityConflictKind> {
+    let mut providers = contributors
+        .iter()
+        .map(|(_, provider)| (**provider).clone())
+        .collect::<Vec<_>>();
+    providers.sort();
+    providers.dedup();
+    assert!(
+        providers.len() >= 2,
+        "a joined owner has distinct providers"
+    );
+    if providers.len() > usize::from(u16::MAX) + 1 {
+        return Err(ModelIdentityConflictKind::ProviderLimit);
+    }
+    Ok(JoinedAuthoredOwner {
+        representative: representative.clone(),
+    })
+}
+
+pub(super) fn record_provider<T>(record: &ActivatedSemanticModelRecord<T>) -> ModelProvider {
+    ModelProvider {
+        pack_id: record.shard.manifest.pack_id.clone(),
+        pack_version: record.shard.manifest.version.clone(),
+        pack_digest: record.shard.manifest.semantic_sha256.clone(),
+    }
+}
+
+pub(super) struct JoinedAuthoredMember {
+    pub representative: ModelProvider,
+}
+
+#[allow(dead_code)] // The typed refusal cause is retained for the next consumer.
+pub(super) enum SameIdMemberAdjudication {
+    NotApplicable,
+    Joined(JoinedAuthoredMember),
+    Refused(ModelIdentityConflictKind),
+}
+
+pub(super) fn adjudicate_same_id_members(
+    records: &[ActivatedSemanticModelRecord<MemberFact>],
+) -> SameIdMemberAdjudication {
+    let mut providers = records.iter().map(record_provider).collect::<Vec<_>>();
+    providers.sort();
+    providers.dedup();
+    if records.len() < 2 || providers.len() < 2 {
+        return SameIdMemberAdjudication::NotApplicable;
+    }
+    if records
+        .iter()
+        .any(|record| record.shard.extraction().is_some())
+    {
+        return SameIdMemberAdjudication::NotApplicable;
+    }
+    if records.iter().any(|record| {
+        !record
+            .shard
+            .guard_proves_applicable(record.record.guard.as_ref())
+    }) {
+        return SameIdMemberAdjudication::Refused(ModelIdentityConflictKind::GuardUnproven);
+    }
+    let first = &records[0].record;
+    for record in &records[1..] {
+        let other = &record.record;
+        if other.id != first.id
+            || other.owner != first.owner
+            || other.name != first.name
+            || other.member_kind != first.member_kind
+            || other.visibility != first.visibility
+            || other.is_static != first.is_static
+            || other.locator != first.locator
+        {
+            return SameIdMemberAdjudication::Refused(ModelIdentityConflictKind::MemberIdentity);
+        }
+        if other.signature != first.signature {
+            return SameIdMemberAdjudication::Refused(ModelIdentityConflictKind::MemberSignature);
+        }
+        // Declaration-layer member equality. A contributor that attaches a
+        // different declaration claim is not silently unioned here; it stays
+        // refused until the claim families are reconciled.
+        // Applicability was proved for every contributor above. Retain the
+        // representative's guard, but do not compare the spelling of guards
+        // that establish the same applicable declaration.
+        let mut applicable = other.as_ref().clone();
+        applicable.guard.clone_from(&first.guard);
+        if applicable != **first {
+            return SameIdMemberAdjudication::Refused(ModelIdentityConflictKind::ExactClaim);
+        }
+    }
+    SameIdMemberAdjudication::Joined(JoinedAuthoredMember {
+        representative: providers[0].clone(),
+    })
+}
+
+/// Mark same-ID postings before composition; a successful join clears them.
+pub(super) fn mark_symbol_identity_conflicts_with(symbols: &mut [SemanticModelSymbol]) {
+    // Master's marker runs before composition. A same-ID group stays
+    // ambiguous until a composition join actually succeeds and clears it.
+    brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::mark_symbol_identity_conflicts(
+        symbols,
+    );
+}
+
 fn member_declarations_agree(left: &MemberFact, right: &MemberFact) -> bool {
     let mut normalized = left.clone();
     normalized.owner.clone_from(&right.owner);
@@ -889,7 +1727,7 @@ fn compatible(
             (
                 TypeRef::Wildcard {
                     variance:
-                        brokk_bifrost_semantic::analyzer::semantic_model::WildcardVariance::Any,
+                        brokk_bifrost_semantic_model::analyzer::semantic_model::WildcardVariance::Any,
                     bound: None,
                 },
                 TypeRef::TypeParameter { .. },
@@ -978,6 +1816,9 @@ fn member_corresponds(
     artifact: &SemanticModelSymbol,
     active: &(impl CompositionReads + ?Sized),
 ) -> ReadResult<bool> {
+    if curated.language == "ruby" && curated.is_static != artifact.is_static {
+        return Ok(false);
+    }
     if let Some(a) = &curated.extension_receiver {
         let Some(b) = &artifact.extension_receiver else {
             return Ok(false);
@@ -1002,6 +1843,68 @@ fn member_corresponds(
             Ok(true)
         }
         (None, None) => Ok(curated.receiver == artifact.receiver),
+        _ => Ok(false),
+    }
+}
+
+/// Two authored declarations may share an identity only when neither needs
+/// the curated-to-artifact wildcard accepted by `member_corresponds`. A
+/// missing or conflicting structural claim leaves correspondence unproved.
+fn authored_members_correspond(
+    left: &SemanticModelSymbol,
+    right: &SemanticModelSymbol,
+    left_locator: &crate::analyzer::semantic_model::Locator,
+    right_locator: &crate::analyzer::semantic_model::Locator,
+    active: &(impl CompositionReads + ?Sized),
+) -> ReadResult<bool> {
+    if left.id != right.id
+        || left.name != right.name
+        || left.kind != right.kind
+        || left.has_receiver() != right.has_receiver()
+        || left_locator != right_locator
+    {
+        return Ok(false);
+    }
+    let agrees = |a: &TypeRef, b: &TypeRef| -> ReadResult<bool> {
+        // `compatible` deliberately treats an untyped node as a directional
+        // wildcard. Two authored trees may contain an unknown only when the
+        // whole trees agree; inspect nested nodes as well as their roots.
+        let mut contains_untyped = false;
+        crate::analyzer::semantic::common::visit_type_refs([a, b], |ty| {
+            contains_untyped |= untyped(ty);
+        });
+        Ok((!contains_untyped || a == b) && compatible(a, b, active)? && compatible(b, a, active)?)
+    };
+    match (&left.extension_receiver, &right.extension_receiver) {
+        (Some(a), Some(b)) if !agrees(a, b)? => return Ok(false),
+        (None, None) | (Some(_), Some(_)) => {}
+        _ => return Ok(false),
+    }
+    match (&left.structured_signature, &right.structured_signature) {
+        (Some(a), Some(b)) => {
+            if a.parameters.len() != b.parameters.len()
+                || a.type_parameters != b.type_parameters
+                || a.bounds != b.bounds
+            {
+                return Ok(false);
+            }
+            for (a, b) in a.parameters.iter().zip(&b.parameters) {
+                if a.optional != b.optional
+                    || a.variadic != b.variadic
+                    || a.passing_mode != b.passing_mode
+                    || matches!((&a.name, &b.name), (Some(a), Some(b)) if a != b)
+                    || !agrees(&a.r#type, &b.r#type)?
+                {
+                    return Ok(false);
+                }
+            }
+            match (&a.returns, &b.returns) {
+                (Some(a), Some(b)) => agrees(a, b),
+                (None, None) => Ok(true),
+                _ => Ok(false),
+            }
+        }
+        (None, None) => Ok(left.receiver == right.receiver),
         _ => Ok(false),
     }
 }
@@ -1183,15 +2086,18 @@ fn check_flow_agreement(
     )> = None;
     for &index in corresponding {
         let symbol = &symbols[index];
-        let matched = active.procedure_summaries_for_member(ProcedureSummaryMemberKey::new(
-            &symbol.language,
-            owner,
-            &symbol.name,
-            symbol.has_receiver(),
-            symbol.structured_signature.as_ref().map_or(0, |s| {
-                u32::try_from(s.parameters.len()).expect("validated arity fits u32")
-            }),
-        ))?;
+        let matched = active.procedure_summaries_for_member(
+            ProcedureSummaryMemberKey::new(
+                &symbol.language,
+                owner,
+                &symbol.name,
+                member_has_receiver(symbol),
+                symbol.structured_signature.as_ref().map_or(0, |s| {
+                    u32::try_from(s.parameters.len()).expect("validated arity fits u32")
+                }),
+            )
+            .with_ruby_member_domain((symbol.language == "ruby").then_some(symbol.is_static)),
+        )?;
         for record in matched {
             if let Some((first_id, first_record)) = &first {
                 if !compiled_flow_claims_agree(first_record, &record) {
@@ -1289,7 +2195,7 @@ pub(super) fn compose_eager(
     relations: &mut Vec<SemanticModelRelation>,
     active: &ResolvedActiveSemanticModels,
     cancellation: &crate::CancellationToken,
-) -> Result<Vec<SemanticModelCompositionDiagnostic>, SemanticModelOverlayBuildError> {
+) -> Result<Vec<GroupSidecar>, SemanticModelOverlayBuildError> {
     freeze_symbol_order(symbols);
     freeze_relation_order(relations.iter_mut());
     let groups = alias_groups(symbols, cancellation)?;
@@ -1396,6 +2302,7 @@ pub(super) fn compose_eager(
         &origin_identities,
     );
     let mut diagnostics = Vec::new();
+    let mut joined_owners = Vec::new();
     let mut removed = HashSet::default();
     for (indices, group_relations) in inputs {
         let group_symbols = indices
@@ -1423,11 +2330,38 @@ pub(super) fn compose_eager(
                 removed.insert(source);
             }
         }
+        for entry in result.sidecar {
+            match entry {
+                GroupSidecar::Diagnostic(diagnostic) => diagnostics.push(diagnostic),
+                GroupSidecar::JoinedOwner(mut owner) => {
+                    owner.symbol_index = indices[result.source_indices[owner.symbol_index]];
+                    joined_owners.push(owner);
+                }
+            }
+        }
         for (index, symbol) in result.source_indices.into_iter().zip(result.symbols) {
             symbols[indices[index]] = symbol;
         }
         relation_output.extend(result.relations);
-        diagnostics.extend(result.diagnostics);
+    }
+    // Only joined groups need the old-to-retained index mapping.
+    if !joined_owners.is_empty() {
+        let mut next = 0;
+        let retained_indices = (0..symbols.len())
+            .map(|index| {
+                if removed.contains(&index) {
+                    None
+                } else {
+                    let retained = next;
+                    next += 1;
+                    Some(retained)
+                }
+            })
+            .collect::<Vec<_>>();
+        for owner in &mut joined_owners {
+            owner.symbol_index =
+                retained_indices[owner.symbol_index].expect("joined owner must remain published");
+        }
     }
     let mut index = 0;
     symbols.retain(|_| {
@@ -1438,7 +2372,12 @@ pub(super) fn compose_eager(
     relation_output.sort_by_key(|(i, _)| *i);
     *relations = relation_output.into_iter().map(|(_, r)| r).collect();
     normalize_diagnostics(&mut diagnostics);
-    Ok(diagnostics)
+    let mut sidecar = diagnostics
+        .into_iter()
+        .map(GroupSidecar::Diagnostic)
+        .collect::<Vec<_>>();
+    sidecar.extend(joined_owners.into_iter().map(GroupSidecar::JoinedOwner));
+    Ok(sidecar)
 }
 
 pub(super) fn freeze_symbol_order(symbols: &mut [SemanticModelSymbol]) {
@@ -1502,7 +2441,7 @@ fn debug_assert_group_backing(
 pub(super) fn assert_group_parity(
     analyzer: &dyn IAnalyzer,
     active: &ResolvedActiveSemanticModels,
-    _reader: &crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+    _reader: &dyn crate::analyzer::store::model_catalog::ActivationCatalogReader,
     symbols: &[SemanticModelSymbol],
     relations: &[SemanticModelRelation],
     generated: &[SemanticModelSymbol],
@@ -1622,10 +2561,7 @@ pub(super) fn assert_group_parity(
             expected.representative, actual.representative,
             "representative {key:?}"
         );
-        assert_eq!(
-            expected.diagnostics, actual.diagnostics,
-            "group diagnostics {key:?}"
-        );
+        assert_eq!(expected.sidecar, actual.sidecar, "group sidecar {key:?}");
         let expected = expected
             .relations
             .into_iter()
@@ -1648,7 +2584,9 @@ pub(super) fn assert_group_parity(
 /// target-independent and every reason is an unknown target; any version
 /// uncertainty withholds it (#12360).
 pub(super) fn authored_family_survives(
-    approximation: Option<brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons>,
+    approximation: Option<
+        brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReasons,
+    >,
     claim_is_target_independent: bool,
 ) -> bool {
     match approximation {
@@ -1660,7 +2598,7 @@ pub(super) fn authored_family_survives(
 #[cfg(test)]
 mod authored_family_survival_tests {
     use super::authored_family_survives;
-    use brokk_bifrost_semantic::analyzer::semantic_model::{
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::{
         ApproximationReason::{
             DependencyVersionApproximate, StdlibBuildUnverified, TargetUnknown,
             ToolchainVersionUnknown,
@@ -1693,6 +2631,433 @@ mod authored_family_survival_tests {
                     "{reasons:?}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod authored_member_correspondence_tests {
+    use super::*;
+    use crate::analyzer::semantic_model::overlay::test_support::{class, method};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17651: conflicting diagonal owner bounds previously panicked"
+    )]
+    fn diagonal_conflicts_fail_closed() {
+        let fact: TypeFact = serde_json::from_value(serde_json::json!({
+            "id": "type.example.Owner", "name": "example.Owner", "type_kind": "class", "visibility": "public",
+            "locator": {"kind": "artifact", "path": "example.rs", "symbol": "example.Owner"},
+            "declaration_type_parameter_bounds": [
+                {"parameter": "T", "bounds": []},
+                {"parameter": "T", "bounds": [{"subject": {"kind": "type_parameter", "name": "T"}, "bound": {"trait_type": {"kind": "named", "name": "example.Trait"}, "associated_types": []}, "maybe": false}]}
+            ]
+        })).unwrap();
+        assert_eq!(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::authored_owner_representative(
+                &[&fact],
+                &mut || Ok::<_, ()>(())
+            )
+            .unwrap(),
+            Err(ModelIdentityConflictKind::ExactClaim)
+        );
+        let mut non_reflexive = fact.clone();
+        non_reflexive
+            .declaration_type_parameter_bounds
+            .as_mut()
+            .unwrap()[0]
+            .bounds = None;
+        non_reflexive
+            .declaration_type_parameter_bounds
+            .as_mut()
+            .unwrap()[1]
+            .bounds = Some(vec![]);
+        assert_eq!(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::authored_owner_representative(
+                &[&non_reflexive],
+                &mut || Ok::<_, ()>(())
+            )
+            .unwrap(),
+            Err(ModelIdentityConflictKind::IncomparableOwner)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17651: authored_owner_representative ran two uncancellable O(n^2) passes"
+    )]
+    fn representative_visits_and_checks_all_pairs() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::authored_owner_representative;
+        let base: TypeFact = serde_json::from_value(serde_json::json!({
+            "id": "type.example.Owner", "name": "example.Owner", "type_kind": "class", "visibility": "public",
+            "locator": {"kind": "artifact", "path": "example.rs", "symbol": "example.Owner"}
+        })).unwrap();
+        let mut visits = 0;
+        let result = authored_owner_representative(&[&base, &base, &base], &mut || {
+            visits += 1;
+            Ok::<_, ()>(())
+        });
+        assert_eq!(result, Ok(Ok(0)));
+        assert_eq!(visits, 6);
+        visits = 0;
+        let result = authored_owner_representative(&[&base, &base, &base], &mut || {
+            visits += 1;
+            if visits == 2 { Err("stop") } else { Ok(()) }
+        });
+        assert_eq!(result, Err("stop"));
+        assert_eq!(visits, 2);
+        let mut yes = base.clone();
+        let mut no = base.clone();
+        yes.is_final = Some(true);
+        no.is_final = Some(false);
+        let mut full = base.clone();
+        full.aliases = vec!["one".into(), "two".into()];
+        yes.aliases = vec!["one".into()];
+        no.aliases = vec!["two".into()];
+        let result = authored_owner_representative(&[&full, &yes, &no], &mut || Ok::<_, ()>(()));
+        assert_eq!(result, Ok(Err(ModelIdentityConflictKind::ExactClaim)));
+        yes.aliases.clear();
+        let result = authored_owner_representative(&[&base, &yes, &yes], &mut || Ok::<_, ()>(()));
+        assert_eq!(result, Ok(Ok(1)));
+    }
+
+    struct NoExternalTypes;
+
+    fn join_authored_owner_facts(
+        contributors: &[(&TypeFact, &ModelProvider)],
+    ) -> Result<JoinedAuthoredOwner, ModelIdentityConflictKind> {
+        let mut candidates = contributors.to_vec();
+        candidates.sort_by(|a, b| a.1.cmp(b.1));
+        let facts = candidates.iter().map(|(fact, _)| *fact).collect::<Vec<_>>();
+        let selected =
+            brokk_bifrost_semantic_model::analyzer::semantic_model::authored_owner_representative(
+                &facts,
+                &mut || Ok::<_, std::convert::Infallible>(()),
+            )
+            .unwrap()?;
+        joined_authored_owner(contributors, candidates[selected])
+    }
+
+    #[test]
+    fn authored_owner_declaration_bounds_join_per_parameter() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::model::DeclarationTypeParameterBounds;
+
+        let base: TypeFact = serde_json::from_value(serde_json::json!({
+            "id": "type.example.Owner", "name": "example.Owner",
+            "type_kind": "class", "visibility": "public", "type_parameters": ["T", "U"],
+            "locator": {"kind": "artifact", "path": "example.rs", "symbol": "example.Owner"}
+        }))
+        .unwrap();
+        let provider = |name: &str| ModelProvider {
+            pack_id: name.into(),
+            pack_version: "1".into(),
+            pack_digest: name.into(),
+        };
+        let a = provider("a");
+        let b = provider("b");
+        let mut known = base.clone();
+        known.declaration_type_parameter_bounds = Some(vec![DeclarationTypeParameterBounds {
+            parameter: "T".into(),
+            bounds: Some(Vec::new()),
+        }]);
+        let mut unknown = base.clone();
+        unknown.declaration_type_parameter_bounds = Some(vec![DeclarationTypeParameterBounds {
+            parameter: "T".into(),
+            bounds: None,
+        }]);
+        for sparse in [&base, &unknown] {
+            for pair in [[(sparse, &a), (&known, &b)], [(&known, &b), (sparse, &a)]] {
+                let joined = join_authored_owner_facts(&pair).unwrap();
+                assert_eq!(joined.representative, b);
+                let facts = pair.iter().map(|(fact, _)| *fact).collect::<Vec<_>>();
+                let selected = brokk_bifrost_semantic_model::analyzer::semantic_model::authored_owner_representative(&facts, &mut || Ok::<_, std::convert::Infallible>(())).unwrap().unwrap();
+                assert_eq!(
+                    facts[selected].declaration_type_parameter_bounds,
+                    known.declaration_type_parameter_bounds
+                );
+            }
+        }
+        // Compile both orders through the real pack boundary before composition.
+        let compile_owner = |bindings: serde_json::Value| {
+            use brokk_bifrost_semantic_model::analyzer::semantic_model::{
+                AuthoredSemanticModelPack, CompiledPayload, CompilerOptions, DecodeLimits,
+                compile_pack, decode_shard_for_manifest,
+            };
+            let mut owner = base.clone();
+            owner.id = "type.example.owner".into();
+            owner.declaration_type_parameter_bounds = Some(vec![DeclarationTypeParameterBounds {
+                parameter: "T".into(),
+                bounds: Some(vec![serde_json::from_value(serde_json::json!({
+                    "subject": {"kind": "type_parameter", "name": "T"},
+                    "bound": {"trait_type": {"kind": "named", "name": "example.Trait"}, "associated_types": bindings},
+                    "maybe": false
+                })).unwrap()]),
+            }]);
+            let pack: AuthoredSemanticModelPack = serde_json::from_value(serde_json::json!({
+                "schema_version": 50, "pack_id": "test.bounds", "version": "1.0.0",
+                "producer": {"name": "test", "version": "1.0.0"},
+                "language": "rust", "ecosystem": "cargo", "compatibility": {},
+                "provenance": {"source": "test"}, "license": "MIT", "completeness": "partial",
+                "safety": {"generated_code_only": false, "review_required": false},
+                "shards": [{"id": "bounds", "activation": [{"targets": [], "configurations": []}],
+                    "payload": {"kind": "declaration_facts", "types": [owner], "members": [], "relations": []}}]
+            })).unwrap();
+            let compiled = compile_pack(&pack, &CompilerOptions::default()).unwrap();
+            let shard = decode_shard_for_manifest(
+                &compiled.manifest,
+                &compiled.shards[0].descriptor,
+                &compiled.shards[0].bytes,
+                &DecodeLimits::default(),
+            )
+            .unwrap();
+            let CompiledPayload::DeclarationFacts { types, .. } = shard.payload else {
+                panic!("expected declarations")
+            };
+            types[0].clone()
+        };
+        let binding_a = serde_json::json!({"name":"A", "type":{"kind":"named", "name":"u8"}});
+        let binding_b = serde_json::json!({"name":"B", "type":{"kind":"named", "name":"u32"}});
+        let first = compile_owner(serde_json::json!([binding_a, binding_b]));
+        let reversed = compile_owner(serde_json::json!([binding_b, binding_a]));
+        assert_eq!(
+            first.declaration_type_parameter_bounds,
+            reversed.declaration_type_parameter_bounds
+        );
+        for pair in [
+            [(&*first, &a), (&*reversed, &b)],
+            [(&*reversed, &b), (&*first, &a)],
+        ] {
+            assert!(join_authored_owner_facts(&pair).is_ok());
+        }
+        let mut different = known.clone();
+        different.declaration_type_parameter_bounds.as_mut().unwrap()[0].bounds = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "subject": {"kind": "type_parameter", "name": "T"},
+                "bound": {"trait_type": {"kind": "named", "name": "core.marker.Sized"}, "associated_types": []},
+                "maybe": true
+            })).unwrap(),
+        ]);
+        for pair in [
+            [(&known, &a), (&different, &b)],
+            [(&different, &b), (&known, &a)],
+        ] {
+            assert_eq!(
+                join_authored_owner_facts(&pair),
+                Err(ModelIdentityConflictKind::ExactClaim)
+            );
+        }
+        let mut complementary = base.clone();
+        complementary.declaration_type_parameter_bounds =
+            Some(vec![DeclarationTypeParameterBounds {
+                parameter: "U".into(),
+                bounds: Some(Vec::new()),
+            }]);
+        assert_eq!(
+            join_authored_owner_facts(&[(&known, &a), (&complementary, &b)]),
+            Err(ModelIdentityConflictKind::IncomparableOwner)
+        );
+    }
+
+    impl CompositionReads for NoExternalTypes {
+        fn all_type_records_with_id(
+            &self,
+            _id: &str,
+        ) -> ReadResult<Vec<ActivatedSemanticModelRecord<TypeFact>>> {
+            unreachable!("the fixture uses identical named types")
+        }
+
+        fn types_named(
+            &self,
+            _name: &str,
+        ) -> ReadResult<Vec<ActivatedSemanticModelRecord<TypeFact>>> {
+            unreachable!("the fixture uses identical named types")
+        }
+
+        fn all_member_records_with_id(
+            &self,
+            _id: &str,
+        ) -> ReadResult<Vec<ActivatedSemanticModelRecord<MemberFact>>> {
+            unreachable!("member correspondence does not read members")
+        }
+
+        fn procedure_summaries_for_member(
+            &self,
+            _key: ProcedureSummaryMemberKey<'_>,
+        ) -> ReadResult<Vec<Arc<CompiledProcedureSummary>>> {
+            unreachable!("member correspondence does not read summaries")
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16490: an additive class alias and ancestry from another provider must not erase either claim"
+    )]
+    fn authored_owner_metadata_join_is_symmetric_and_keeps_bases_open_on_conflict() {
+        let original: TypeFact = serde_json::from_value(serde_json::json!({
+            "id": "type.example.Owner", "name": "example.Owner",
+            "type_kind": "class", "visibility": "public",
+            "locator": {"kind": "artifact", "path": "example.pyi", "symbol": "example.Owner"}
+        }))
+        .unwrap();
+        let mut enriched = original.clone();
+        enriched.aliases.push("example.Alias".to_owned());
+        enriched.runtime_bases = Some(vec![TypeRef::Named {
+            name: "builtins.object".into(),
+            arguments: Vec::new(),
+            nullable: false,
+        }]);
+        let a = ModelProvider {
+            pack_id: "a".into(),
+            pack_version: "1".into(),
+            pack_digest: "a".into(),
+        };
+        let b = ModelProvider {
+            pack_id: "b".into(),
+            pack_version: "1".into(),
+            pack_digest: "b".into(),
+        };
+        // Exercise the same representative decision used by the full join.
+        let forward = join_authored_owner_facts(&[(&original, &a), (&enriched, &b)]).unwrap();
+        let reverse = join_authored_owner_facts(&[(&enriched, &b), (&original, &a)]).unwrap();
+        assert_eq!(forward, reverse);
+        assert_eq!(forward.representative, b);
+        let equal = join_authored_owner_facts(&[(&original, &b), (&original, &a)]).unwrap();
+        assert_eq!(equal.representative, a);
+        let mut left_only = original.clone();
+        left_only.is_abstract = true;
+        let mut right_only = original.clone();
+        right_only.is_sealed = true;
+        for pair in [
+            [(&left_only, &a), (&right_only, &b)],
+            [(&right_only, &b), (&left_only, &a)],
+        ] {
+            assert_eq!(
+                join_authored_owner_facts(&pair),
+                Err(ModelIdentityConflictKind::IncomparableOwner)
+            );
+        }
+        // A trait absence proof inspects the representative TypeFact's raw
+        // aliases. The provider with more structure cannot hide a spelling
+        // from its sparser contributor and turn that miss into a negative.
+        let mut sparse_alias = original.clone();
+        sparse_alias.aliases.push("example.SparseAlias".to_owned());
+        for pair in [
+            [(&sparse_alias, &a), (&enriched, &b)],
+            [(&enriched, &b), (&sparse_alias, &a)],
+        ] {
+            assert_eq!(
+                join_authored_owner_facts(&pair),
+                Err(ModelIdentityConflictKind::IncomparableOwner)
+            );
+        }
+        let mut incompatible = enriched.clone();
+        incompatible.runtime_bases = Some(Vec::new());
+        // Runtime bases are an attached contract, not raw declaration
+        // identity. The metadata join records both claims; the contract
+        // comparison refuses the merge.
+        for (left, right) in [(&enriched, &incompatible), (&incompatible, &enriched)] {
+            join_authored_owner_facts(&[(left, &a), (right, &b)])
+                .expect("runtime bases are compared by the contract signature");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16490: authored member correspondence must not depend on provider order or treat an unknown parameter as a wildcard"
+    )]
+    fn authored_members_refuse_directional_wildcards_and_conflicting_identity() {
+        let owner = class("example.Owner", "python");
+        let signature = serde_json::from_value(serde_json::json!({
+            "parameters": [{"type": {"kind": "named", "name": "builtins.str"}}],
+            "returns": {"kind": "named", "name": "builtins.str"}
+        }))
+        .expect("test signature");
+        let first = method(&owner, "member.example", "call", Some(signature));
+        let mut untyped = first.clone();
+        untyped.structured_signature.as_mut().unwrap().parameters[0].r#type = TypeRef::Unknown;
+        let mut other_id = first.clone();
+        other_id.id = "member.other".to_owned();
+        let mut other_return = first.clone();
+        other_return.structured_signature.as_mut().unwrap().returns = Some(TypeRef::Unknown);
+        let mut generic_a = first.clone();
+        generic_a.structured_signature.as_mut().unwrap().parameters[0].r#type = TypeRef::Array {
+            element: Box::new(TypeRef::TypeParameter { name: "T".into() }),
+        };
+        let mut generic_b = generic_a.clone();
+        generic_b.structured_signature.as_mut().unwrap().parameters[0].r#type = TypeRef::Array {
+            element: Box::new(TypeRef::TypeParameter { name: "U".into() }),
+        };
+        let mut top_generic_a = first.clone();
+        top_generic_a
+            .structured_signature
+            .as_mut()
+            .unwrap()
+            .parameters[0]
+            .r#type = TypeRef::TypeParameter { name: "T".into() };
+        let mut top_generic_b = top_generic_a.clone();
+        top_generic_b
+            .structured_signature
+            .as_mut()
+            .unwrap()
+            .parameters[0]
+            .r#type = TypeRef::TypeParameter { name: "U".into() };
+
+        let locator = crate::analyzer::semantic_model::Locator::artifact("example.pyi", "call");
+        let other_locator = crate::analyzer::semantic_model::Locator::artifact("other.pyi", "call");
+        assert!(
+            authored_members_correspond(&first, &first, &locator, &locator, &NoExternalTypes)
+                .unwrap()
+        );
+        assert!(
+            !authored_members_correspond(
+                &first,
+                &first,
+                &locator,
+                &other_locator,
+                &NoExternalTypes
+            )
+            .unwrap()
+        );
+        for other in [&untyped, &other_id, &other_return] {
+            assert!(
+                !authored_members_correspond(&first, other, &locator, &locator, &NoExternalTypes)
+                    .unwrap()
+            );
+            assert!(
+                !authored_members_correspond(other, &first, &locator, &locator, &NoExternalTypes)
+                    .unwrap()
+            );
+        }
+        assert!(member_corresponds(&untyped, &first, &NoExternalTypes).unwrap());
+        assert!(!member_corresponds(&first, &untyped, &NoExternalTypes).unwrap());
+        assert!(
+            !authored_members_correspond(
+                &generic_a,
+                &generic_b,
+                &locator,
+                &locator,
+                &NoExternalTypes
+            )
+            .unwrap()
+        );
+        assert!(
+            !authored_members_correspond(
+                &generic_b,
+                &generic_a,
+                &locator,
+                &locator,
+                &NoExternalTypes
+            )
+            .unwrap()
+        );
+        for (left, right) in [
+            (&top_generic_a, &top_generic_b),
+            (&top_generic_b, &top_generic_a),
+        ] {
+            assert!(
+                !authored_members_correspond(left, right, &locator, &locator, &NoExternalTypes)
+                    .unwrap()
+            );
         }
     }
 }

@@ -3,7 +3,10 @@
 //! Absence is a proof, never the absence of a positive row. The artifact
 //! inventories close only their source set; workspace impls are checked too.
 
+use brokk_bifrost_semantic_model::analyzer::semantic_model::ReceiverAdjustmentModelExt;
+
 use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelNamespace;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority;
 
 use crate::analyzer::RustAnalyzer;
 use crate::analyzer::semantic_model::{
@@ -21,12 +24,533 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
 use brokk_bifrost_rust::declarations::rust_node_text;
 use brokk_bifrost_rust::graph_support::RustFactSource;
-use brokk_bifrost_semantic::analyzer::semantic_model::model::{
+use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
     additional_implementation_may_apply, provably_does_not_implement,
 };
 use std::sync::Arc;
 
 type LoweredSourceType = (Option<Arc<SemanticModelSymbol>>, TypeRef);
+
+/// Select the catalog's Deref identity, never an unqualified spelling.
+fn catalog_deref_trait(overlay: &dyn SelectedModelAuthority) -> Option<Arc<SemanticModelSymbol>> {
+    overlay
+        .rust_deref_type_named("core.ops.Deref")
+        .or_else(|| overlay.rust_deref_type_named("std.ops.Deref"))
+}
+
+pub(super) fn catalog_owner(
+    overlay: &dyn SelectedModelAuthority,
+    ty: &TypeRef,
+) -> Option<Arc<SemanticModelSymbol>> {
+    match ty {
+        TypeRef::Named { name, .. } => {
+            if super::call_conversion::primitive_for_spelling(name).is_some() {
+                overlay.rust_deref_type_named(&format!("core.primitive.{name}"))
+            } else {
+                overlay.rust_deref_type_named(name)
+            }
+        }
+        TypeRef::Declared { id, .. } => overlay.rust_deref_type_id(id),
+        TypeRef::Slice { .. } => overlay.rust_deref_type_named("core.primitive.slice"),
+        TypeRef::FixedArray { .. } => overlay.rust_deref_type_named("core.primitive.array"),
+        TypeRef::Tuple { elements } if elements.is_empty() => overlay
+            .rust_deref_type_named("core.primitive.unit")
+            .or_else(|| overlay.rust_deref_type_named("core.primitive.tuple")),
+        _ => None,
+    }
+}
+
+fn catalog_member(
+    active: &ResolvedActiveSemanticModels,
+    symbol: &SemanticModelSymbol,
+) -> Option<Arc<MemberFact>> {
+    let mut records = active.all_member_records_with_id(&symbol.id);
+    if let Some(open) = records.open_for_language(&symbol.language) {
+        let _cause = SemanticModelOverlay::record_open_proof(
+            open,
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelTraitMember,
+        );
+        return None;
+    }
+    records
+        .rows
+        .find(|record| record.shard.manifest.semantic_sha256 == symbol.provenance.pack_digest)
+        .map(|record| record.into_record())
+}
+
+fn catalog_deref_adjustment(
+    overlay: &dyn SelectedModelAuthority,
+    active: &ResolvedActiveSemanticModels,
+    receiver: &SemanticModelSymbol,
+) -> Option<crate::analyzer::semantic_model::ReceiverAdjustment> {
+    if receiver.provenance.pack_id != "bifrost.rust-stdlib"
+        || receiver.provenance.extraction.is_none()
+    {
+        return None;
+    }
+    let deref = catalog_deref_trait(overlay)?;
+    let family = overlay.rust_deref_members(&receiver.id)?;
+    let mut selected = None;
+    for symbol in &family {
+        if symbol.name != "deref" {
+            continue;
+        }
+        let member = catalog_member(active, symbol)?;
+        let Some(implemented) = member.implemented_trait.as_ref() else {
+            continue;
+        };
+        if !catalog_owner(overlay, implemented).is_some_and(|owner| owner.id == deref.id) {
+            continue;
+        }
+        if selected.replace(member).is_some() {
+            return None;
+        }
+    }
+    let member = selected?;
+    if !matches!(
+        member.self_form,
+        Some(crate::analyzer::semantic_model::RustSelfForm::Shared)
+    ) || !member
+        .signature
+        .as_ref()
+        .is_some_and(|signature| signature.parameters.is_empty())
+    {
+        return None;
+    }
+    let crate::analyzer::semantic_model::Locator::Artifact { path, symbol } = &member.locator
+    else {
+        return None;
+    };
+    let matched = active.procedure_summaries_for(
+        crate::analyzer::semantic_model::ProcedureSummaryTargetKey::new(
+            "rust", path, symbol, true, 0,
+        ),
+    );
+    if matched.applicability
+        != crate::analyzer::semantic_model::ProcedureSummaryApplicability::Complete
+        || matched.disposition
+            != crate::analyzer::semantic_model::SemanticModelMatchDisposition::Unique
+    {
+        return None;
+    }
+    let [summary] = matched.records.as_slice() else {
+        return None;
+    };
+    let adjustment = crate::analyzer::semantic_model::ReceiverAdjustment::from_selected(
+        &member,
+        &summary.record,
+    )?;
+    Some(adjustment)
+}
+
+fn catalog_is_open_type_shape(ty: &TypeRef) -> bool {
+    matches!(
+        ty,
+        TypeRef::Unknown
+            | TypeRef::TypeParameter { .. }
+            | TypeRef::Projection { .. }
+            | TypeRef::Array { .. }
+            | TypeRef::Wildcard { .. }
+            | TypeRef::Function { .. }
+            | TypeRef::Map { .. }
+            | TypeRef::Channel { .. }
+    )
+}
+
+fn catalog_scalar_primitive_name(ty: &TypeRef) -> Option<&str> {
+    let TypeRef::Named {
+        name, arguments, ..
+    } = ty
+    else {
+        return None;
+    };
+    if !arguments.is_empty() {
+        return None;
+    }
+    if super::call_conversion::primitive_for_spelling(name).is_some() {
+        return Some(name.as_str());
+    }
+    name.strip_prefix("core.primitive.")
+        .or_else(|| name.strip_prefix("std.primitive."))
+        .filter(|short| super::call_conversion::primitive_for_spelling(short).is_some())
+}
+
+fn catalog_canonicalize_builtin_shape(
+    overlay: &dyn SelectedModelAuthority,
+    ty: TypeRef,
+) -> TypeRef {
+    match &ty {
+        TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } => {
+            let name = match &ty {
+                TypeRef::Named { name, .. } => Some(name.clone()),
+                TypeRef::Declared { .. } => {
+                    catalog_owner(overlay, &ty).map(|s| s.qualified_name.clone())
+                }
+                _ => None,
+            };
+            match name.as_deref() {
+                Some("core.primitive.slice" | "std.primitive.slice") => TypeRef::Slice {
+                    element: Box::new(arguments.first().cloned().unwrap_or(TypeRef::Unknown)),
+                },
+                Some("core.primitive.array" | "std.primitive.array") => TypeRef::FixedArray {
+                    element: Box::new(arguments.first().cloned().unwrap_or(TypeRef::Unknown)),
+                    length: "_".to_owned(),
+                },
+                Some("core.primitive.unit" | "std.primitive.unit") if arguments.is_empty() => {
+                    TypeRef::Tuple {
+                        elements: Vec::new(),
+                    }
+                }
+                Some(prim_name)
+                    if arguments.is_empty()
+                        && matches!(&ty, TypeRef::Declared { .. })
+                        && prim_name
+                            .strip_prefix("core.primitive.")
+                            .or_else(|| prim_name.strip_prefix("std.primitive."))
+                            .is_some_and(|short| {
+                                short == "str"
+                                    || short == "never"
+                                    || super::call_conversion::primitive_for_spelling(short)
+                                        .is_some()
+                            }) =>
+                {
+                    let short = prim_name
+                        .strip_prefix("core.primitive.")
+                        .or_else(|| prim_name.strip_prefix("std.primitive."))
+                        .expect("checked prefix");
+                    TypeRef::Named {
+                        name: format!("core.primitive.{short}"),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    }
+                }
+                _ => ty,
+            }
+        }
+        _ => ty,
+    }
+}
+
+fn catalog_same_type_head(
+    overlay: &dyn SelectedModelAuthority,
+    left: &TypeRef,
+    right: &TypeRef,
+) -> Option<bool> {
+    let left = catalog_canonicalize_builtin_shape(overlay, left.clone());
+    let right = catalog_canonicalize_builtin_shape(overlay, right.clone());
+    let left = &left;
+    let right = &right;
+    if catalog_is_open_type_shape(left) || catalog_is_open_type_shape(right) {
+        return None;
+    }
+    let left_scalar = catalog_scalar_primitive_name(left);
+    let right_scalar = catalog_scalar_primitive_name(right);
+    if let (Some(l), Some(r)) = (left_scalar, right_scalar) {
+        return Some(l == r);
+    }
+    let left_owner = catalog_owner(overlay, left)?;
+    let right_owner = catalog_owner(overlay, right)?;
+    if (left_owner.kind == crate::analyzer::semantic_model::SemanticModelSymbolKind::TypeAlias
+        && super::call_conversion::modeled_primitive(&left_owner.qualified_name).is_none())
+        || (right_owner.kind == crate::analyzer::semantic_model::SemanticModelSymbolKind::TypeAlias
+            && super::call_conversion::modeled_primitive(&right_owner.qualified_name).is_none())
+    {
+        return None;
+    }
+    Some(left_owner.id == right_owner.id)
+}
+
+/// Model-only selection shared by legacy Deref and the selected receiver bridge.
+/// The callback decides whether an otherwise matching impl's bounds are proved.
+fn catalog_associated_type(
+    overlay: &dyn SelectedModelAuthority,
+    active: &ResolvedActiveSemanticModels,
+    receiver: &SemanticModelSymbol,
+    actual: &TypeRef,
+    trait_: &SemanticModelSymbol,
+    name: &str,
+    mut proves_bounds: impl FnMut(
+        &ImplementedTraitFact,
+        &std::collections::HashMap<String, TypeRef>,
+    ) -> bool,
+) -> Option<TypeRef> {
+    let declaration = owner_declaration(active, receiver)?;
+    let mut target = None;
+    let mut proven = false;
+    for fact in &declaration.implemented_traits {
+        if fact.is_negative
+            || !catalog_owner(overlay, &fact.trait_type).is_some_and(|owner| owner.id == trait_.id)
+        {
+            continue;
+        }
+        let mut bindings = std::collections::HashMap::new();
+        if let Some(pattern) = &fact.self_pattern {
+            pattern
+                .bind_type_arguments(actual, &mut bindings, |left, right| {
+                    catalog_same_type_head(overlay, left, right)
+                })
+                .and_then(|matched| matched.then_some(()))?;
+        }
+        if matches!(&fact.trait_type, TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } if !arguments.is_empty())
+        {
+            return None;
+        }
+        bindings.insert("Self".into(), actual.clone());
+        proven |= proves_bounds(fact, &bindings);
+        let binding = fact
+            .associated_types
+            .iter()
+            .find(|binding| binding.name == name)?;
+        let found = substitute(&binding.r#type, &bindings, 16)?;
+        if target.as_ref().is_some_and(|old| old != &found) {
+            return None;
+        }
+        target = Some(found);
+    }
+    proven.then_some(target).flatten()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogDerefBounds {
+    Unconditional,
+    NeedsDeref(Vec<TypeRef>),
+}
+
+pub enum CatalogDerefAnswer {
+    Proved {
+        target: TypeRef,
+        bounds_class: CatalogDerefBounds,
+        certificate: Option<crate::analyzer::semantic_model::ReceiverAdjustment>,
+    },
+    NoImpl,
+    Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel),
+    Cancelled,
+}
+
+/// Resolve only from the active model. This does not discharge recursive Deref
+/// obligations or consult workspace analysis.
+///
+/// `Proved` does not need closed impl inventories: by coherence at most one
+/// `Deref` impl applies to a type, so a matching catalog impl whose bounds are
+/// proved fixes the unique `Target` whatever other crates contain. The orphan
+/// rule is NOT the argument: `&T`, `&mut T`, `Box<T>` and `Pin<T>` are
+/// fundamental, so another crate may implement `Deref` for them over a local
+/// type. For the same reason `NoImpl` is only a catalog fact, never proof that
+/// no impl exists; the selected receiver hook answers it as incomplete.
+pub fn catalog_deref_step(
+    overlay: &dyn SelectedModelAuthority,
+    active: &ResolvedActiveSemanticModels,
+    receiver: &SemanticModelSymbol,
+    actual: &TypeRef,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> CatalogDerefAnswer {
+    if cancellation.is_cancelled() {
+        return CatalogDerefAnswer::Cancelled;
+    }
+    let Some(deref) = catalog_deref_trait(overlay) else {
+        return CatalogDerefAnswer::Incomplete(
+            brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefTraitUnavailable,
+        );
+    };
+    let Some(declaration) = owner_declaration(active, receiver) else {
+        return CatalogDerefAnswer::Incomplete(
+            brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefOwnerUnavailable,
+        );
+    };
+    if actual.contains_unknown()
+        || actual.contains_erased_rust_type_equality()
+        || !catalog_owner(overlay, actual).is_some_and(|owner| owner.id == receiver.id)
+    {
+        return CatalogDerefAnswer::Incomplete(
+            brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefSubjectUnknown,
+        );
+    }
+    let mut any = false;
+    let mut unknown_trait = false;
+    for fact in &declaration.implemented_traits {
+        if cancellation.is_cancelled() {
+            return CatalogDerefAnswer::Cancelled;
+        }
+        let Some(owner) = catalog_owner(overlay, &fact.trait_type) else {
+            unknown_trait = true;
+            continue;
+        };
+        if owner.id == deref.id {
+            if fact.is_negative || (fact.self_pattern.is_none() && !fact.type_parameters.is_empty())
+            {
+                return CatalogDerefAnswer::Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefSelectionIncomplete);
+            }
+            any = true;
+        }
+    }
+    if !any {
+        if unknown_trait {
+            return CatalogDerefAnswer::Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefTraitIdentityUnknown);
+        }
+        let Some(trait_declaration) = owner_declaration(active, &deref) else {
+            return CatalogDerefAnswer::Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefFamilyIncomplete);
+        };
+        return if declaration.implemented_traits_complete
+            && trait_declaration.generic_trait_impls_complete
+            && trait_declaration.generic_trait_impls.is_empty()
+        {
+            CatalogDerefAnswer::NoImpl
+        } else {
+            CatalogDerefAnswer::Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefFamilyIncomplete)
+        };
+    }
+    if declaration.implemented_traits.iter().any(|fact| {
+        catalog_owner(overlay, &fact.trait_type).is_some_and(|owner| owner.id == deref.id)
+            && fact.associated_types.iter().any(|binding| {
+                binding.name == "Target" && matches!(binding.r#type, TypeRef::Projection { .. })
+            })
+    }) {
+        return CatalogDerefAnswer::Incomplete(
+            brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefProjectionTarget,
+        );
+    }
+    let mut classes = Vec::new();
+    let mut unsupported = None;
+    let target = catalog_associated_type(
+        overlay,
+        active,
+        receiver,
+        actual,
+        &deref,
+        "Target",
+        |fact, bindings| {
+            let mut obligations = Vec::new();
+            for bound in &fact.bounds {
+                if bound.maybe {
+                    continue;
+                }
+                if matches!(
+                    &bound.bound.trait_type,
+                    TypeRef::Named { name, arguments, .. }
+                        if arguments.is_empty() && matches!(name.as_str(), "core.marker.Sized" | "std.marker.Sized")
+                ) {
+                    unsupported = Some(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefSizedRelaxationUnknown);
+                    return false;
+                }
+                let Some(bound_owner) = catalog_owner(overlay, &bound.bound.trait_type) else {
+                    unsupported = Some(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefBoundUnsupported);
+                    return false;
+                };
+                if bound_owner.id == deref.id {
+                    if !matches!(&bound.subject, TypeRef::TypeParameter { name } if fact.type_parameters.contains(name))
+                        || !matches!(&bound.bound.trait_type, TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } if arguments.is_empty())
+                        || bound.bound.is_negative
+                        || !bound.bound.bounds.is_empty()
+                        || !bound.bound.associated_types.is_empty()
+                    {
+                        unsupported = Some(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefBoundUnsupported);
+                        return false;
+                    }
+                    let Some(subject) = substitute(&bound.subject, bindings, 16) else {
+                        unsupported = Some(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefBoundUnsupported);
+                        return false;
+                    };
+                    obligations.push(subject);
+                } else if matches!(
+                    bound_owner.qualified_name.as_str(),
+                    "core.marker.Sized" | "std.marker.Sized"
+                ) {
+                    // Rustdoc's TypeFact currently drops declaration-level ?Sized.
+                    unsupported = Some(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefSizedRelaxationUnknown);
+                    return false;
+                } else {
+                    unsupported = Some(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefBoundUnsupported);
+                    return false;
+                }
+            }
+            classes.push(if obligations.is_empty() {
+                CatalogDerefBounds::Unconditional
+            } else {
+                CatalogDerefBounds::NeedsDeref(obligations)
+            });
+            true
+        },
+    );
+    if cancellation.is_cancelled() {
+        return CatalogDerefAnswer::Cancelled;
+    }
+    if let Some(reason) = unsupported {
+        return CatalogDerefAnswer::Incomplete(reason);
+    }
+    if unknown_trait {
+        return CatalogDerefAnswer::Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefTraitIdentityUnknown);
+    }
+    let Some(trait_declaration) = owner_declaration(active, &deref) else {
+        return CatalogDerefAnswer::Incomplete(
+            brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefFamilyIncomplete,
+        );
+    };
+    for rule in &trait_declaration.generic_trait_impls {
+        let mut bindings = std::collections::HashMap::new();
+        match rule
+            .self_pattern
+            .bind_type_arguments(actual, &mut bindings, |left, right| {
+                catalog_same_type_head(overlay, left, right)
+            }) {
+            Some(false) => continue,
+            None => {
+                return CatalogDerefAnswer::Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefGenericFamilyUnsupported);
+            }
+            Some(true) => {}
+        }
+        let represented = declaration.implemented_traits.iter().any(|fact| {
+            fact.self_pattern.as_ref() == Some(&rule.self_pattern)
+                && fact.type_parameters == rule.type_parameters
+                && fact.bounds == rule.bounds
+                && fact.is_negative == rule.implementation.is_negative
+                && fact.trait_type == rule.implementation.trait_type
+                && fact.associated_types == rule.implementation.associated_types
+        });
+        if !represented {
+            return CatalogDerefAnswer::Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefGenericFamilyUnsupported);
+        }
+    }
+    let Some(target) = target else {
+        return CatalogDerefAnswer::Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefSelectionIncomplete);
+    };
+    if target.contains_unknown() || target.contains_erased_rust_type_equality() {
+        return CatalogDerefAnswer::Incomplete(
+            brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefTargetUnknown,
+        );
+    }
+    let Some(first) = classes.first() else {
+        return CatalogDerefAnswer::Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefSelectionIncomplete);
+    };
+    if classes.iter().any(|class| class != first) {
+        return CatalogDerefAnswer::Incomplete(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefSelectionAmbiguous);
+    }
+    CatalogDerefAnswer::Proved {
+        target,
+        bounds_class: first.clone(),
+        certificate: catalog_deref_adjustment(overlay, active, receiver),
+    }
+}
+
+/// A trait member is not joined to the impl that produced it in legacy packs.
+/// This is the single admission point for a future member-specific impl header.
+pub(super) fn trait_member_applicability(
+    _owner: &SemanticModelSymbol,
+    declaration: &crate::analyzer::semantic_model::TypeFact,
+    _receiver: &TypeRef,
+    _member: Option<&MemberFact>,
+) -> InherentMemberApplicability {
+    if !declaration.type_parameters.is_empty()
+        || declaration.name.starts_with("core.primitive.")
+        || declaration.name.starts_with("std.primitive.")
+    {
+        InherentMemberApplicability::Unknown {
+            stop_reason: "external_receiver_type_arguments_unknown",
+            gap_detail: None,
+        }
+    } else {
+        InherentMemberApplicability::Applicable
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum InherentMemberApplicability {
@@ -51,6 +575,13 @@ pub(super) struct InherentCallContext<'a, 'tree> {
     /// True only for bare-path receiverless associated calls (`Vec::new()`,
     /// `Box::new(val)`, `Wrapper::s_assoc()`) with no turbofish or bracketed type args.
     pub bare_unparameterized_qualifier: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoTrait {
+    Unpin,
+    Send,
+    Sync,
 }
 
 /// Query-local structured type representation used only inside inherent bound
@@ -131,7 +662,31 @@ thread_local! {
     static CALL_ARG_INFERENCE_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-const MAX_CALL_ARG_INFERENCE_DEPTH: u8 = 4;
+pub(super) const MAX_CALL_ARG_INFERENCE_DEPTH: u8 = 4;
+
+/// The nesting of call-argument refinements this thread is inside. Answers
+/// computed under it depend on it, so level-one proof memos key on it (#15461).
+pub(super) fn current_call_arg_inference_depth() -> u8 {
+    CALL_ARG_INFERENCE_DEPTH.with(std::cell::Cell::get)
+}
+
+/// Test hook: run as if already `depth` refinements deep, until dropped.
+#[cfg(test)]
+pub(super) struct CallArgInferenceDepthGuard(u8);
+
+#[cfg(test)]
+impl CallArgInferenceDepthGuard {
+    pub(super) fn enter(depth: u8) -> Self {
+        Self(CALL_ARG_INFERENCE_DEPTH.with(|cell| cell.replace(depth)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for CallArgInferenceDepthGuard {
+    fn drop(&mut self) {
+        CALL_ARG_INFERENCE_DEPTH.with(|cell| cell.set(self.0));
+    }
+}
 
 pub(super) struct ModelApplicability<'a, 'resolver> {
     analyzer: &'a dyn IAnalyzer,
@@ -165,74 +720,11 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
     }
 
     pub(super) fn owner(&self, ty: &TypeRef) -> Option<Arc<SemanticModelSymbol>> {
-        match ty {
-            TypeRef::Named { name, .. } => {
-                // rustdoc preserves primitive Target types by their primitive
-                // spelling; the declaration owner is the canonical primitive.
-                if super::call_conversion::primitive_for_spelling(name).is_some() {
-                    self.overlay
-                        .symbols_named_in_family(
-                            &format!("core.primitive.{name}"),
-                            "rust",
-                            SemanticModelNamespace::TypeOrModule,
-                        )
-                        .unique()
-                } else {
-                    self.overlay
-                        .symbols_named_in_family(name, "rust", SemanticModelNamespace::TypeOrModule)
-                        .unique()
-                }
-            }
-            TypeRef::Declared { id, .. } => {
-                self.overlay.symbols_with_id_in_family(id, "rust").unique()
-            }
-            TypeRef::Slice { .. } => self
-                .overlay
-                .symbols_named_in_family(
-                    "core.primitive.slice",
-                    "rust",
-                    SemanticModelNamespace::TypeOrModule,
-                )
-                .unique(),
-            TypeRef::FixedArray { .. } => self
-                .overlay
-                .symbols_named_in_family(
-                    "core.primitive.array",
-                    "rust",
-                    SemanticModelNamespace::TypeOrModule,
-                )
-                .unique(),
-            TypeRef::Tuple { elements } if elements.is_empty() => self
-                .overlay
-                .symbols_named_in_family(
-                    "core.primitive.unit",
-                    "rust",
-                    SemanticModelNamespace::TypeOrModule,
-                )
-                .unique()
-                .or_else(|| {
-                    self.overlay
-                        .symbols_named_in_family(
-                            "core.primitive.tuple",
-                            "rust",
-                            SemanticModelNamespace::TypeOrModule,
-                        )
-                        .unique()
-                }),
-            _ => None,
-        }
+        catalog_owner(self.overlay, ty)
     }
 
     pub(super) fn member(&self, symbol: &SemanticModelSymbol) -> Option<Arc<MemberFact>> {
-        let mut records = self.active.all_member_records_with_id(&symbol.id);
-        if let Some(open) = records.open_for_language(&symbol.language) {
-            let _cause = SemanticModelOverlay::record_open_proof(open, "model_trait_member");
-            return None;
-        }
-        records
-            .rows
-            .find(|record| record.shard.manifest.semantic_sha256 == symbol.provenance.pack_digest)
-            .map(|record| record.record)
+        catalog_member(self.active, symbol)
     }
 
     pub(super) fn provably_absent(
@@ -241,6 +733,51 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
         trait_: &SemanticModelSymbol,
     ) -> bool {
         self.absent(receiver, trait_, 16)
+    }
+
+    // Method lookup can autoref the nominal receiver repeatedly. A proof that
+    // X does not implement a trait does not exclude an implementation for &X.
+    pub(super) fn reference_rule_may_match(
+        &self,
+        receiver: &SemanticModelSymbol,
+        trait_: &SemanticModelSymbol,
+        nominal_probe: bool,
+    ) -> bool {
+        let Some(declaration) = owner_declaration(self.active, trait_) else {
+            return true;
+        };
+        declaration.generic_trait_impls.iter().any(|rule| {
+            let RustSelfPattern::Reference { inner, .. } = &rule.self_pattern else {
+                return false;
+            };
+            let mut pattern = inner.as_ref();
+            while let RustSelfPattern::Reference { inner, .. } = pattern {
+                pattern = inner;
+            }
+            if self.pattern(receiver, pattern) == Some(false) {
+                return false;
+            }
+            // At an unborrowed nominal probe, a matching &T binds T to X.
+            // Deeper reference patterns cannot match that probe. For borrowed
+            // receivers T may itself be a reference, so do not substitute X.
+            if nominal_probe && let RustSelfPattern::Parameter { name } = pattern {
+                let bindings = [(name.clone(), self.abstract_receiver(receiver))]
+                    .into_iter()
+                    .collect();
+                if rule
+                    .bounds
+                    .iter()
+                    .chain(&rule.implementation.bounds)
+                    .any(|bound| {
+                        !bound.maybe
+                            && self.evaluate_trait_bound(bound, &bindings, 16) == Some(false)
+                    })
+                {
+                    return false;
+                }
+            }
+            true
+        })
     }
 
     pub(super) fn additional_implementation_may_apply(
@@ -1096,23 +1633,7 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
         receiver: &SemanticModelSymbol,
         actual: &TypeRef,
     ) -> Option<TypeRef> {
-        let deref = self
-            .overlay
-            .symbols_named_in_family(
-                "core.ops.Deref",
-                "rust",
-                SemanticModelNamespace::TypeOrModule,
-            )
-            .unique()
-            .or_else(|| {
-                self.overlay
-                    .symbols_named_in_family(
-                        "std.ops.Deref",
-                        "rust",
-                        SemanticModelNamespace::TypeOrModule,
-                    )
-                    .unique()
-            })?;
+        let deref = catalog_deref_trait(self.overlay)?;
         self.selected_associated_type(receiver, actual, &deref, "Target")
     }
 
@@ -1120,6 +1641,75 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
     pub(super) fn implemented_traits_complete(&self, receiver: &SemanticModelSymbol) -> bool {
         owner_declaration(self.active, receiver)
             .is_some_and(|declaration| declaration.implemented_traits_complete)
+    }
+
+    /// A positive owner fact proves a trait item can be called, but cannot
+    /// identify which unjoined member record supplied that implementation.
+    pub(super) fn positive_direct_trait_implementation(
+        &self,
+        receiver: &SemanticModelSymbol,
+        actual: &TypeRef,
+        trait_: &SemanticModelSymbol,
+    ) -> bool {
+        owner_declaration(self.active, trait_).is_some_and(|decl| decl.type_parameters.is_empty())
+            && self.binds_positive_direct_trait_fact(receiver, actual, trait_)
+    }
+
+    /// A positive owner fact proves a generic trait's item can be called when
+    /// every type parameter has a default: the fact's empty argument list then
+    /// names one concrete instantiation (`str: PartialEq` is
+    /// `PartialEq<str>`). The selection names the open trait item, not an
+    /// implementation (#16903).
+    pub(super) fn positive_defaulted_trait_implementation(
+        &self,
+        receiver: &SemanticModelSymbol,
+        actual: &TypeRef,
+        trait_: &SemanticModelSymbol,
+    ) -> bool {
+        owner_declaration(self.active, trait_).is_some_and(|decl| {
+            decl.type_parameter_defaults.len() == decl.type_parameters.len()
+                && decl.type_parameter_defaults.iter().all(Option::is_some)
+                && self.binds_positive_direct_trait_fact(receiver, actual, trait_)
+        })
+    }
+
+    /// Whether `receiver` records a non-negative fact for `trait_` with an
+    /// empty instantiation whose self pattern binds `actual` and whose bounds
+    /// hold.
+    fn binds_positive_direct_trait_fact(
+        &self,
+        receiver: &SemanticModelSymbol,
+        actual: &TypeRef,
+        trait_: &SemanticModelSymbol,
+    ) -> bool {
+        if actual.contains_unknown() || actual.contains_erased_rust_type_equality() {
+            return false;
+        }
+        owner_declaration(self.active, receiver).is_some_and(|declaration| {
+            declaration.implemented_traits.iter().any(|fact| {
+                if fact.is_negative
+                    || !self
+                        .owner(&fact.trait_type)
+                        .is_some_and(|owner| owner.id == trait_.id)
+                    || !matches!(
+                        &fact.trait_type,
+                        TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. }
+                            if arguments.is_empty()
+                    )
+                {
+                    return false;
+                }
+                let Some(pattern) = &fact.self_pattern else {
+                    return false;
+                };
+                let mut bindings = std::collections::HashMap::new();
+                if self.bind_pattern(actual, pattern, &mut bindings).is_none() {
+                    return false;
+                }
+                bindings.insert("Self".into(), actual.clone());
+                self.positive_bounds(&fact.bounds, &bindings, 16)
+            })
+        })
     }
 
     /// The associated type `name` that `receiver`'s implemented-trait facts bind
@@ -1135,123 +1725,22 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
         trait_: &SemanticModelSymbol,
         name: &str,
     ) -> Option<TypeRef> {
-        let declaration = owner_declaration(self.active, receiver)?;
-        let mut target = None;
-        let mut proven = false;
-        for fact in &declaration.implemented_traits {
-            if fact.is_negative
-                || !self
-                    .owner(&fact.trait_type)
-                    .is_some_and(|owner| owner.id == trait_.id)
-            {
-                continue;
-            }
-            let mut bindings = std::collections::HashMap::new();
-            if let Some(pattern) = &fact.self_pattern {
-                self.bind_pattern(actual, pattern, &mut bindings)?;
-            }
-            // A generic trait can have one impl per argument list, each with its
-            // own associated type; the arguments are not matched here.
-            if matches!(&fact.trait_type, TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } if !arguments.is_empty())
-            {
-                return None;
-            }
-            bindings.insert("Self".into(), actual.clone());
-            proven |= self.positive_bounds(&fact.bounds, &bindings, 16);
-            let binding = fact
-                .associated_types
-                .iter()
-                .find(|binding| binding.name == name)?;
-            let found = substitute(&binding.r#type, &bindings, 16)?;
-            if target.as_ref().is_some_and(|old| old != &found) {
-                return None;
-            }
-            target = Some(found);
-        }
-        proven.then_some(target).flatten()
+        catalog_associated_type(
+            self.overlay,
+            self.active,
+            receiver,
+            actual,
+            trait_,
+            name,
+            |fact, bindings| self.positive_bounds(&fact.bounds, bindings, 16),
+        )
     }
 
     pub(super) fn deref_adjustment(
         &self,
         receiver: &SemanticModelSymbol,
     ) -> Option<crate::analyzer::semantic_model::ReceiverAdjustment> {
-        if receiver.provenance.pack_id != "bifrost.rust-stdlib"
-            || receiver.provenance.extraction.is_none()
-        {
-            return None;
-        }
-        let deref = self
-            .overlay
-            .symbols_named_in_family(
-                "core.ops.Deref",
-                "rust",
-                SemanticModelNamespace::TypeOrModule,
-            )
-            .unique()
-            .or_else(|| {
-                self.overlay
-                    .symbols_named_in_family(
-                        "std.ops.Deref",
-                        "rust",
-                        SemanticModelNamespace::TypeOrModule,
-                    )
-                    .unique()
-            })?;
-        let family = self.overlay.members_of_in_family(&receiver.id, "rust");
-        let mut selected = None;
-        for symbol in &family.records {
-            if symbol.name != "deref" {
-                continue;
-            }
-            let member = self.member(symbol)?;
-            let Some(implemented) = member.implemented_trait.as_ref() else {
-                continue;
-            };
-            if !self
-                .owner(implemented)
-                .is_some_and(|owner| owner.id == deref.id)
-            {
-                continue;
-            }
-            if selected.replace(member).is_some() {
-                return None;
-            }
-        }
-        let member = selected?;
-        if !matches!(
-            member.self_form,
-            Some(crate::analyzer::semantic_model::RustSelfForm::Shared)
-        ) || !member
-            .signature
-            .as_ref()
-            .is_some_and(|signature| signature.parameters.is_empty())
-        {
-            return None;
-        }
-        let crate::analyzer::semantic_model::Locator::Artifact { path, symbol } = &member.locator
-        else {
-            return None;
-        };
-        let matched = self.active.procedure_summaries_for(
-            crate::analyzer::semantic_model::ProcedureSummaryTargetKey::new(
-                "rust", path, symbol, true, 0,
-            ),
-        );
-        if matched.applicability
-            != crate::analyzer::semantic_model::ProcedureSummaryApplicability::Complete
-            || matched.disposition
-                != crate::analyzer::semantic_model::SemanticModelMatchDisposition::Unique
-        {
-            return None;
-        }
-        let [summary] = matched.records.as_slice() else {
-            return None;
-        };
-        let adjustment = crate::analyzer::semantic_model::ReceiverAdjustment::from_selected(
-            &member,
-            &summary.record,
-        )?;
-        Some(adjustment)
+        catalog_deref_adjustment(self.overlay, self.active, receiver)
     }
 
     fn bind_pattern(
@@ -1934,8 +2423,11 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
             if !needs_refinement(&formal.r#type, bindings, workspace_bindings) {
                 continue;
             }
-            let current_depth = CALL_ARG_INFERENCE_DEPTH.with(std::cell::Cell::get);
+            let current_depth = current_call_arg_inference_depth();
             if current_depth >= MAX_CALL_ARG_INFERENCE_DEPTH {
+                // A fixed nesting bound, the same stop the other bounded
+                // type walks record: the bindings stay weaker, never silently.
+                super::std_types::incomplete_proof("depth_limit");
                 continue;
             }
             CALL_ARG_INFERENCE_DEPTH.with(|cell| cell.set(current_depth + 1));
@@ -2685,7 +3177,12 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
             self.evaluate_bound_subject_clone(subject, 8, &mut visiting)
                 .then_some(true)
         } else {
-            None
+            let auto_trait = self.auto_trait_of(&bound.bound.trait_type)?;
+            (matches!(subject, BoundSubjectType::InferredNumeric)
+                || subject
+                    .to_type_ref()
+                    .is_some_and(|ty| self.auto_trait_holds(&ty, auto_trait, 8, &mut 64)))
+            .then_some(true)
         }
     }
 
@@ -3355,17 +3852,7 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
     }
 
     fn is_open_type_shape(ty: &TypeRef) -> bool {
-        matches!(
-            ty,
-            TypeRef::Unknown
-                | TypeRef::TypeParameter { .. }
-                | TypeRef::Projection { .. }
-                | TypeRef::Array { .. }
-                | TypeRef::Wildcard { .. }
-                | TypeRef::Function { .. }
-                | TypeRef::Map { .. }
-                | TypeRef::Channel { .. }
-        )
+        catalog_is_open_type_shape(ty)
     }
 
     fn fixed_array_lengths_match(left: &str, right: &str) -> Option<bool> {
@@ -3399,29 +3886,7 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
     }
 
     fn same_type_head(&self, left: &TypeRef, right: &TypeRef) -> Option<bool> {
-        let left = self.canonicalize_builtin_shape(left.clone());
-        let right = self.canonicalize_builtin_shape(right.clone());
-        let left = &left;
-        let right = &right;
-        if Self::is_open_type_shape(left) || Self::is_open_type_shape(right) {
-            return None;
-        }
-        let left_scalar = Self::scalar_primitive_name(left);
-        let right_scalar = Self::scalar_primitive_name(right);
-        if let (Some(l), Some(r)) = (left_scalar, right_scalar) {
-            return Some(l == r);
-        }
-        let left_owner = self.owner(left)?;
-        let right_owner = self.owner(right)?;
-        if (left_owner.kind == crate::analyzer::semantic_model::SemanticModelSymbolKind::TypeAlias
-            && super::call_conversion::modeled_primitive(&left_owner.qualified_name).is_none())
-            || (right_owner.kind
-                == crate::analyzer::semantic_model::SemanticModelSymbolKind::TypeAlias
-                && super::call_conversion::modeled_primitive(&right_owner.qualified_name).is_none())
-        {
-            return None;
-        }
-        Some(left_owner.id == right_owner.id)
+        catalog_same_type_head(self.overlay, left, right)
     }
 
     fn merge_type_argument(&self, q_arg: &TypeRef, s_arg: &TypeRef) -> Option<TypeRef> {
@@ -3533,21 +3998,7 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
     }
 
     fn scalar_primitive_name(ty: &TypeRef) -> Option<&str> {
-        let TypeRef::Named {
-            name, arguments, ..
-        } = ty
-        else {
-            return None;
-        };
-        if !arguments.is_empty() {
-            return None;
-        }
-        if super::call_conversion::primitive_for_spelling(name).is_some() {
-            return Some(name.as_str());
-        }
-        name.strip_prefix("core.primitive.")
-            .or_else(|| name.strip_prefix("std.primitive."))
-            .filter(|short| super::call_conversion::primitive_for_spelling(short).is_some())
+        catalog_scalar_primitive_name(ty)
     }
 
     fn completed_nominal_arguments(&self, ty: &TypeRef) -> Option<Vec<TypeRef>> {
@@ -3568,54 +4019,7 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
     }
 
     fn canonicalize_builtin_shape(&self, ty: TypeRef) -> TypeRef {
-        match &ty {
-            TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } => {
-                let name = match &ty {
-                    TypeRef::Named { name, .. } => Some(name.clone()),
-                    TypeRef::Declared { .. } => self.owner(&ty).map(|s| s.qualified_name.clone()),
-                    _ => None,
-                };
-                match name.as_deref() {
-                    Some("core.primitive.slice" | "std.primitive.slice") => TypeRef::Slice {
-                        element: Box::new(arguments.first().cloned().unwrap_or(TypeRef::Unknown)),
-                    },
-                    Some("core.primitive.array" | "std.primitive.array") => TypeRef::FixedArray {
-                        element: Box::new(arguments.first().cloned().unwrap_or(TypeRef::Unknown)),
-                        length: "_".to_owned(),
-                    },
-                    Some("core.primitive.unit" | "std.primitive.unit") if arguments.is_empty() => {
-                        TypeRef::Tuple {
-                            elements: Vec::new(),
-                        }
-                    }
-                    Some(prim_name)
-                        if arguments.is_empty()
-                            && matches!(&ty, TypeRef::Declared { .. })
-                            && prim_name
-                                .strip_prefix("core.primitive.")
-                                .or_else(|| prim_name.strip_prefix("std.primitive."))
-                                .is_some_and(|short| {
-                                    short == "str"
-                                        || short == "never"
-                                        || super::call_conversion::primitive_for_spelling(short)
-                                            .is_some()
-                                }) =>
-                    {
-                        let short = prim_name
-                            .strip_prefix("core.primitive.")
-                            .or_else(|| prim_name.strip_prefix("std.primitive."))
-                            .expect("checked prefix");
-                        TypeRef::Named {
-                            name: format!("core.primitive.{short}"),
-                            arguments: Vec::new(),
-                            nullable: false,
-                        }
-                    }
-                    _ => ty,
-                }
-            }
-            _ => ty,
-        }
+        catalog_canonicalize_builtin_shape(self.overlay, ty)
     }
 
     fn type_refs_match(&self, left: &TypeRef, right: &TypeRef) -> Option<bool> {
@@ -3739,6 +4143,85 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
                 })
             }
             _ => false,
+        }
+    }
+
+    fn owner_named(&self, ty: &TypeRef, names: &[&str]) -> bool {
+        self.owner(ty).is_some_and(|symbol| {
+            names.contains(&symbol.qualified_name.as_str())
+                || symbol
+                    .aliases
+                    .iter()
+                    .any(|alias| names.contains(&alias.as_str()))
+        })
+    }
+
+    fn auto_trait_of(&self, trait_type: &TypeRef) -> Option<AutoTrait> {
+        let (TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. }) = trait_type
+        else {
+            return None;
+        };
+        [
+            (AutoTrait::Unpin, ["core.marker.Unpin", "std.marker.Unpin"]),
+            (AutoTrait::Send, ["core.marker.Send", "std.marker.Send"]),
+            (AutoTrait::Sync, ["core.marker.Sync", "std.marker.Sync"]),
+        ]
+        .into_iter()
+        .find(|(_, names)| {
+            arguments.is_empty()
+                && (matches!(trait_type, TypeRef::Named { name, .. } if names.contains(&name.as_str()))
+                    || self.owner_named(trait_type, names))
+        })
+        .map(|(auto_trait, _)| auto_trait)
+    }
+
+    /// Positive-only structural proof of `Unpin`/`Send`/`Sync`. `false` means
+    /// unproved, never refuted. Only shapes no user impl can override: primitives,
+    /// `()`, references, raw pointers and canonical `Box` (Unpin only).
+    fn auto_trait_holds(
+        &self,
+        ty: &TypeRef,
+        auto_trait: AutoTrait,
+        depth: u8,
+        budget: &mut usize,
+    ) -> bool {
+        if depth == 0 || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let ty = self.canonicalize_builtin_shape(ty.clone());
+        match &ty {
+            TypeRef::Tuple { elements } => elements.is_empty(),
+            TypeRef::Pointer { .. } => auto_trait == AutoTrait::Unpin,
+            // `TypeRef::ByRef` erases `mut`: `&T: Send` needs `T: Sync` and
+            // `&mut T: Send` needs `T: Send`, so require both.
+            TypeRef::ByRef { element, .. } => match auto_trait {
+                AutoTrait::Unpin => true,
+                AutoTrait::Sync => self.auto_trait_holds(element, auto_trait, depth - 1, budget),
+                AutoTrait::Send => [AutoTrait::Send, AutoTrait::Sync]
+                    .into_iter()
+                    .all(|needed| self.auto_trait_holds(element, needed, depth - 1, budget)),
+            },
+            TypeRef::Named {
+                arguments,
+                nullable: false,
+                ..
+            }
+            | TypeRef::Declared {
+                arguments,
+                nullable: false,
+                ..
+            } if self.owner_named(&ty, &["alloc.boxed.Box", "std.boxed.Box"]) => {
+                auto_trait == AutoTrait::Unpin
+                    && match arguments.as_slice() {
+                        [_] => true,
+                        [_, allocator] => {
+                            self.owner_named(allocator, &["alloc.alloc.Global", "std.alloc.Global"])
+                        }
+                        _ => false,
+                    }
+            }
+            _ => Self::scalar_primitive_name(&ty).is_some(),
         }
     }
 
@@ -3961,7 +4444,7 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
         }
         let mut records = self.active.all_type_records_with_id(&symbol.id);
         if let Some(open) = records.open_for_language(&symbol.language) {
-            let _cause = SemanticModelOverlay::record_open_proof(open, "model_owner_declaration");
+            let _cause = SemanticModelOverlay::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelOwnerDeclaration);
             return None;
         }
         records
@@ -3989,6 +4472,13 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
             && self.is_sized_trait_type(&bound.bound.trait_type)
         {
             return self.evaluate_sized(&subject, depth);
+        }
+        // Positive-only: an unproved auto trait falls through to explicit facts.
+        if Self::is_plain_positive_trait_bound(bound)
+            && let Some(auto_trait) = self.auto_trait_of(&bound.bound.trait_type)
+            && self.auto_trait_holds(&subject, auto_trait, 8, &mut 64)
+        {
+            return Some(true);
         }
         let trait_ = self.owner(&bound.bound.trait_type)?;
         let expected_trait_type = substitute(&bound.bound.trait_type, bindings, depth)?;
@@ -4437,7 +4927,20 @@ pub(crate) fn workspace_trait_spellings(
         blobs.dedup();
         let mut candidate_files = Vec::new();
         for blob in blobs {
-            candidate_files.extend(live.paths_for_oid(blob));
+            let paths = live.paths_for_oid(blob);
+            if paths.is_empty() {
+                return None;
+            }
+            let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(blob, "rust");
+            pending.extend(
+                rust.store_result_or_unavailable(
+                    rust.analyzer_store()
+                        .rust_trait_import_aliases(&key, &spelling),
+                    || format!("reading Rust import aliases for blob {blob}"),
+                )
+                .ok()?,
+            );
+            candidate_files.extend(paths);
         }
         candidate_files.sort_unstable();
         candidate_files.dedup();
@@ -4726,6 +5229,7 @@ fn resolve_trait(
                 } else {
                     let scope = AnalyzerQueryScope::new(analyzer);
                     let imports = model.resolver.import_infos(file, scope.token())?;
+                    let root_name = rust_node_text(root, source);
                     if !crate::analyzer::rust::external_calls::native_external_root_with_resolver(
                         analyzer,
                         file,
@@ -4734,6 +5238,14 @@ fn resolve_trait(
                         root,
                         model.resolver.cancellation(),
                         &imports,
+                        |import| {
+                            model.resolver.glob_name_absent(
+                                file,
+                                import,
+                                brokk_bifrost_rust::graph_support::RustGlobNamespace::Type,
+                                root_name,
+                            )
+                        },
                         |query| model.resolver.resolve(query),
                     ) {
                         return None;
@@ -4815,15 +5327,14 @@ fn resolve_source_definition(
     let resolved =
         brokk_bifrost_analysis::analyzer::usages::get_definition::trace::without_recording(|| {
             model.resolver.resolve(BoundedReceiverQuery {
-        analyzer,
-        file,
-        source,
-        tree: Some(tree),
-        site: &site,
-        budget:
-            brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET,
-        cancellation: model.resolver.cancellation(),
-    })
+                analyzer,
+                file,
+                source,
+                tree: Some(tree),
+                site: &site,
+                budget: super::std_types::native_proof_budget(),
+                cancellation: model.resolver.cancellation(),
+            })
         });
     super::std_types::observe_proof_resolution(&resolved);
     let BoundedResolution::Complete { value, .. } = resolved else {
@@ -5413,7 +5924,7 @@ fn workspace_read<T>(
         Err(error) => {
             eprintln!("reading Rust workspace implementation evidence: {error:?}");
             super::std_types::cargo_route_proof_stop(
-                "workspace_impl_inventory_unavailable",
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::WorkspaceImplInventoryUnavailable,
                 &error,
             );
             None
@@ -5431,10 +5942,21 @@ pub(super) fn macro_may_name_trait(rust: &RustAnalyzer, name: &str) -> Option<bo
     )
 }
 
+#[cfg(feature = "test-support")]
+pub fn legacy_deref_target_for_test(
+    analyzer: &dyn IAnalyzer,
+    overlay: &SemanticModelOverlay,
+    active: &ResolvedActiveSemanticModels,
+    receiver: &SemanticModelSymbol,
+    actual: &TypeRef,
+) -> Option<Option<TypeRef>> {
+    super::std_types::legacy_deref_target_for_test(analyzer, overlay, active, receiver, actual)
+}
+
 #[cfg(test)]
 mod substitution_properties {
     use super::{substitute, substitute_oracle};
-    use brokk_bifrost_semantic::analyzer::semantic_model::TypeRef;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::TypeRef;
     use proptest::prelude::*;
     use std::collections::HashMap;
 
@@ -5444,7 +5966,8 @@ mod substitution_properties {
             Just(TypeRef::TypeParameter { name: "T".into() }),
             Just(TypeRef::named("java.lang.String")),
             Just(TypeRef::Wildcard {
-                variance: brokk_bifrost_semantic::analyzer::semantic_model::WildcardVariance::Any,
+                variance:
+                    brokk_bifrost_semantic_model::analyzer::semantic_model::WildcardVariance::Any,
                 bound: None
             }),
         ]
@@ -5472,5 +5995,203 @@ mod substitution_properties {
             let bindings = HashMap::from([("T".to_owned(), bound)]);
             prop_assert_eq!(substitute(&ty, &bindings, depth), substitute_oracle(&ty, &bindings, depth));
         }
+    }
+}
+
+#[cfg(test)]
+mod issue_19634_tests {
+    use super::workspace_trait_spellings;
+    use crate::analyzer::rust::test_support::certified_project;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn import_spelling_inventory_tracks_edits_and_deletes() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_rust::graph_support::RustFactSource;
+        let initial = "use crate::Trait as OldAlias;";
+        let project = crate::inline_project::InlineTestProject::with_language(
+            brokk_bifrost_core::analyzer::model::Language::Rust,
+        )
+        .file(
+            "Cargo.toml",
+            "[package]\nname='alias-edit'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file("src/lib.rs", "pub trait Trait {}")
+        .file("src/a.rs", initial)
+        .build();
+        let old_oid = git2::Oid::hash_object(git2::ObjectType::Blob, initial.as_bytes()).unwrap();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let rust = resolve_analyzer::<crate::analyzer::RustAnalyzer>(workspace.analyzer()).unwrap();
+        assert!(
+            rust.rust_module_import_candidate_blobs("Trait")
+                .unwrap()
+                .contains(&old_oid)
+        );
+        assert!(
+            workspace_trait_spellings(rust, rust, "Trait")
+                .unwrap()
+                .contains("OldAlias")
+        );
+
+        let file = project.file("src/a.rs");
+        file.write("pub struct NoImport;").unwrap();
+        let updated = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        let rust = resolve_analyzer::<crate::analyzer::RustAnalyzer>(updated.analyzer()).unwrap();
+        assert!(
+            !rust
+                .rust_module_import_candidate_blobs("Trait")
+                .unwrap()
+                .contains(&old_oid)
+        );
+        let spellings =
+            workspace_trait_spellings(rust, rust, "Trait").expect("edited inventory available");
+        assert!(spellings.contains("Trait") && !spellings.contains("OldAlias"));
+
+        std::fs::remove_file(file.abs_path()).unwrap();
+        let deleted = updated.update(&std::collections::BTreeSet::from([file]));
+        let rust = resolve_analyzer::<crate::analyzer::RustAnalyzer>(deleted.analyzer()).unwrap();
+        assert!(
+            !rust
+                .rust_module_import_candidate_blobs("Trait")
+                .unwrap()
+                .contains(&old_oid)
+        );
+        let spellings =
+            workspace_trait_spellings(rust, rust, "Trait").expect("deleted inventory available");
+        assert!(spellings.contains("Trait") && !spellings.contains("OldAlias"));
+    }
+
+    #[test]
+    fn missing_live_mount_fails_closed_for_selected_import_blob() {
+        use brokk_bifrost_rust::graph_support::RustFactSource;
+        let source = "pub trait Trait {} use crate::Trait as OldAlias;";
+        let (_fixture, rust) = certified_project(&[("src/lib.rs", source)]);
+        let file = crate::analyzer::rust::test_support::exact_analyzed_file(&rust, "src/lib.rs");
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+        assert!(
+            rust.rust_module_import_candidate_blobs("Trait")
+                .unwrap()
+                .contains(&oid)
+        );
+        assert!(
+            workspace_trait_spellings(&rust, &rust, "Trait")
+                .unwrap()
+                .contains("OldAlias")
+        );
+        rust.inner.remove_live_source_mount_for_test(&file);
+        assert!(
+            rust.rust_module_import_candidate_blobs("Trait")
+                .unwrap()
+                .contains(&oid)
+        );
+        assert!(workspace_trait_spellings(&rust, &rust, "Trait").is_none());
+    }
+
+    #[test]
+    fn projected_aliases_match_hydration_and_missing_publications() {
+        let source = r#"
+            use crate::r#Trait as ModuleAlias;
+            use crate::r#Trait as ModuleAlias;
+            use crate::r#Trait as _;
+            use crate::*;
+            fn f() { use crate::r#Trait as LocalAlias; }
+            mod nested { use crate::r#Trait as NestedAlias; }
+        "#;
+        let (_fixture, rust) = certified_project(&[("src/lib.rs", source)]);
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+        let facts = rust.rust_usage_facts_of_blob(oid).unwrap();
+        let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust");
+        for spelling in ["Trait", "r#Trait", "*", "missing"] {
+            let old = brokk_bifrost_core::analyzer::rust_facts::rust_trait_import_aliases(
+                &facts, spelling,
+            )
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            let new = rust
+                .analyzer_store()
+                .rust_trait_import_aliases(&key, spelling)
+                .unwrap();
+            assert_eq!(old, new, "{spelling}");
+        }
+        assert!(!facts.import_targets.is_empty());
+        let missing =
+            git2::Oid::hash_object(git2::ObjectType::Blob, b"missing publication 19763").unwrap();
+        let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(missing, "rust");
+        assert!(rust.rust_usage_facts_of_blob(missing).is_err());
+        assert!(
+            rust.analyzer_store()
+                .rust_trait_import_aliases(&key, "Trait")
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[hardwon("#19634: block-local trait aliases were omitted from the spelling closure")]
+    fn block_trait_alias_spellings() {
+        let cases = [
+            (
+                "block",
+                "fn setup() { use crate::other::Trait as Renamed; impl Renamed for Local {} }",
+                "Trait",
+            ),
+            (
+                "const",
+                "const _: () = { use crate::other::Trait as Renamed; impl Renamed for Local {} };",
+                "Trait",
+            ),
+            (
+                "chained",
+                "fn setup() { use crate::other::Trait as First; use First as Renamed; impl Renamed for Local {} }",
+                "Trait",
+            ),
+            (
+                "grouped",
+                "fn setup() { use crate::other::{Trait as Renamed}; impl Renamed for Local {} }",
+                "Trait",
+            ),
+            (
+                "nested module",
+                "fn setup() { mod inner { use crate::other::Trait as Renamed; impl Renamed for crate::Local {} } }",
+                "Trait",
+            ),
+            (
+                "std",
+                "fn setup() { use std::fmt::Debug as Renamed; impl Renamed for Local {} }",
+                "Debug",
+            ),
+            (
+                "module",
+                "use crate::other::Trait as Renamed; impl Renamed for Local {}",
+                "Trait",
+            ),
+        ];
+        let mut missing = Vec::new();
+        for (label, case, seed) in cases {
+            let src = format!("pub mod other {{ pub trait Trait {{}} }} pub struct Local; {case}");
+            let (_fixture, rust) = certified_project(&[("src/lib.rs", src.as_str())]);
+            let result =
+                workspace_trait_spellings(&rust, &rust, seed).expect("inventory available");
+            if !result.contains("Renamed") {
+                missing.push(label);
+            }
+        }
+        assert!(missing.is_empty(), "missing aliases: {missing:?}");
+        // #19748: unresolved re-exports have the same pre-existing limitation
+        // at module and block scope. Both inventories must actually run.
+        for case in [
+            "use unknown::X as Renamed; impl Renamed for Local {}",
+            "fn setup() { use unknown::X as Renamed; impl Renamed for Local {} }",
+        ] {
+            let src = format!("pub trait Trait {{}} pub struct Local; {case}");
+            let (_fixture, rust) = certified_project(&[("src/lib.rs", src.as_str())]);
+            let result =
+                workspace_trait_spellings(&rust, &rust, "Trait").expect("inventory available");
+            assert!(result.contains("Trait"));
+            assert!(!result.contains("Renamed"));
+        }
+        let src = "pub mod other { pub trait Trait {} } pub struct Local; fn setup() { use crate::other as o; impl o::Trait for Local {} }";
+        let (_fixture, rust) = certified_project(&[("src/lib.rs", src)]);
+        let result = workspace_trait_spellings(&rust, &rust, "Trait").expect("inventory available");
+        assert!(result.contains("Trait"));
     }
 }

@@ -5,7 +5,7 @@ use super::*;
 use crate::SchemaVersionOrigin;
 use crate::catalog::{CatalogRegistryLimits, TaintCatalogDefinition, TaintCatalogRegistry};
 use crate::registry::{PolicyRegistry, PolicyRegistryLimits};
-use brokk_bifrost_rql::SCHEMA_VERSION as RQL_SCHEMA_VERSION;
+use brokk_bifrost_rql_api::query::SCHEMA_VERSION as RQL_SCHEMA_VERSION;
 use tempfile::TempDir;
 
 fn loaded_typestate_policy() -> (LoadedPolicy, &'static str) {
@@ -233,10 +233,10 @@ fn duplicate_dependency_provenance_is_rejected() {
     let dependency = loaded
         .endpoint_dependencies
         .iter_mut()
-        .find(|dependency| dependency.identity == identity)
+        .find(|dependency| dependency.identity() == &identity)
         .unwrap();
-    let first = dependency.origins[0].clone();
-    dependency.origins.push(first.clone());
+    let first = dependency.origins()[0].clone();
+    dependency.origins_mut_for_test().push(first.clone());
     loaded.resolved_taint.as_mut().unwrap().sources[0]
         .origins
         .push(first);
@@ -284,7 +284,7 @@ fn composed_endpoint_rejects_role_taint_mismatch() {
         .iter()
         .find(|dependency| {
             matches!(
-                dependency.model.taint,
+                dependency.model().taint,
                 Some(EndpointTaintSemantics::Source { .. })
             )
         })
@@ -292,17 +292,17 @@ fn composed_endpoint_rejects_role_taint_mismatch() {
     let selector = loaded
         .resolved_selectors
         .iter()
-        .find(|selector| selector.path == dependency.selector_path)
+        .find(|selector| &selector.path == dependency.selector_path())
         .unwrap();
-    let mut model = dependency.model.clone();
+    let mut model = dependency.model().clone();
     model.role = EndpointRole::Sink;
     assert!(matches!(
         ResolvedEndpointDependency::from_composed_model(
-            dependency.identity.clone(),
-            dependency.definition_schema.clone(),
+            dependency.identity().clone(),
+            dependency.definition_schema().clone(),
             selector,
             model,
-            dependency.origins.clone(),
+            dependency.origins().to_vec(),
         ),
         Err(LoadedModelError::InvalidResolvedModel { .. })
     ));
@@ -433,7 +433,7 @@ fn missing_source_dependency_reports_model_closure() {
         .clone();
     loaded
         .endpoint_dependencies
-        .retain(|dependency| dependency.identity != source_identity);
+        .retain(|dependency| dependency.identity() != &source_identity);
     assert!(matches!(
         revalidate(loaded, source),
         Err(LoadedModelError::InvalidResolvedModel { .. })
@@ -453,7 +453,7 @@ fn endpoint_terminal_loads_with_resolved_dependency() {
     assert!(
         spec.endpoint_dependencies
             .iter()
-            .any(|dependency| dependency.identity == endpoints[0])
+            .any(|dependency| dependency.identity() == &endpoints[0])
     );
 }
 
@@ -521,7 +521,7 @@ fn typestate_dependency_manifest_requires_exact_hashes() {
         .as_mut()
         .unwrap()
         .endpoint_dependencies[1]
-        .semantic_hash = EndpointSemanticHash::from_bytes([7; 32]);
+        .set_semantic_hash_for_test(EndpointSemanticHash::from_bytes([7; 32]));
     rehash_typestate(&mut loaded);
     assert!(matches!(
         revalidate(loaded, source),
@@ -537,7 +537,7 @@ fn typestate_match_manifest_requires_every_hash() {
     let mut hashes = spec
         .match_manifests
         .iter()
-        .map(|manifest| manifest.semantic_hash)
+        .map(|manifest| manifest.semantic_hash())
         .collect::<Vec<_>>();
     hashes.sort();
     hashes.dedup();
@@ -547,8 +547,8 @@ fn typestate_match_manifest_requires_every_hash() {
     );
     let last = *hashes.last().unwrap();
     for manifest in &mut spec.match_manifests {
-        if manifest.semantic_hash == last {
-            manifest.semantic_hash = MatchSetManifestHash::from_bytes([255; 32]);
+        if manifest.semantic_hash() == last {
+            manifest.set_semantic_hash_for_test(MatchSetManifestHash::from_bytes([255; 32]));
         }
     }
     rehash_typestate(&mut loaded);

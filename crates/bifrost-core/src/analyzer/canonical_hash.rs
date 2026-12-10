@@ -1,6 +1,7 @@
 //! Shared deterministic hashing primitives for analyzer-owned identities.
 
-use sha2::{Digest, Sha256};
+#[doc(hidden)]
+pub use sha2::{Digest, Sha256};
 use std::fmt;
 
 pub struct CanonicalHasher(Sha256);

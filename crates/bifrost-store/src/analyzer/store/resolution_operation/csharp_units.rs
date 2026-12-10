@@ -252,10 +252,9 @@ impl CSharpAccessRules<'_> {
         );
         let mut hash = CanonicalHasher::new(b"bifrost-csharp-compilation-access-unknown:v1");
         hash.field("evidence", evidence.as_bytes());
-        self.identities.named_semantic(
+        self.identities.named_unaudited_semantic(
             hash.finish(),
-            ACCESS_UNKNOWN,
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::CsharpCompilationAccessUnknown,
             &evidence,
         )
     }
@@ -457,10 +456,9 @@ impl CSharpUnitReader<'_, '_> {
             for item in &missing {
                 hash.field("missing", item.as_bytes());
             }
-            let reason = self.identities.named_semantic(
+            let reason = self.identities.named_unaudited_semantic(
                 hash.finish(),
-                "csharp_compilation_usings_incomplete",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpCompilationUsingsIncomplete,
                 &format!("compilation {:?}: {missing:?}", placement.project_path),
             );
             ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
@@ -471,26 +469,4 @@ impl CSharpUnitReader<'_, '_> {
     }
 }
 
-/// The head's digest of one compilation's global-using fact, by label. It runs
-/// the recording query and the digest function the recording site uses, so the
-/// two cannot disagree. None names no unique compilation of the selected set.
-pub fn compilation_global_using_digest(
-    operation: &SelectedResolutionOperation<'_, '_>,
-    label: &str,
-) -> Result<Option<crate::analyzer::semantic::ids::StableDigest>> {
-    use crate::analyzer::store::selected_read::queries::csharp::{
-        CSharpCompilationLabels, global_using_inventory_digest,
-    };
-    let ready = &operation.ready;
-    let selected = SelectedRead::new(ready, ready.csharp_services()?);
-    let labels = selected.selection::<CSharpCompilationLabels>(&())?;
-    let mut matching = labels.iter().filter(|candidate| &*candidate.label == label);
-    let (Some(compilation), None) = (matching.next(), matching.next()) else {
-        return Ok(None);
-    };
-    let inventory = selected.selection::<CSharpGlobalUsingInventory>(&GlobalUsingParams {
-        compilation_id: compilation.compilation_id,
-        label: label.into(),
-    })?;
-    Ok(Some(global_using_inventory_digest(&inventory)))
-}
+pub use super::csharp_access::compilation_global_using_digest;

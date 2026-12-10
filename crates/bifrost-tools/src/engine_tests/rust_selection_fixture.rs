@@ -1,16 +1,17 @@
 use crate::selection_fixture_support::write_fixture_blob;
 use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
 
+use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 use brokk_bifrost_analysis::analyzer::store::resolution_selection::selection_test_support::{
     SelectionFixture, parsed_fixture_state,
 };
-use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, GenerationId};
 use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
+use brokk_bifrost_store::analyzer::store::GenerationId;
 use git2::Oid;
 pub fn with_store(
-    store: AnalyzerStore,
+    store: ConcreteAnalyzerStore,
     mount_count: usize,
     storage_language: &str,
     semantic_language: Language,
@@ -31,7 +32,7 @@ pub fn with_store(
                     Language::Java => {
                         let state = parsed_fixture_state(&JavaAdapter, "src/Model.java", source);
                         store.write_parsed_blob_at_generation(
-                            &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                            &brokk_bifrost_store::analyzer::store::test_blob_file(),
                             &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                                 Oid::from_str(oid).unwrap(),
                                 storage_language,
@@ -45,7 +46,7 @@ pub fn with_store(
                         let state =
                             parsed_fixture_state(&RustAdapter::for_tests(), "src/Model.rs", source);
                         store.write_parsed_blob_at_generation(
-                            &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                            &brokk_bifrost_store::analyzer::store::test_blob_file(),
                             &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                                 Oid::from_str(oid).unwrap(),
                                 storage_language,
@@ -78,7 +79,7 @@ pub trait RustSelectionFixtureExt {
 impl RustSelectionFixtureExt for SelectionFixture {
     fn custom_rust_source(mount_count: usize, source: &str) -> Self {
         with_store(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            ConcreteAnalyzerStore::open_ephemeral().unwrap(),
             mount_count,
             "rust",
             Language::Rust,
@@ -89,7 +90,7 @@ impl RustSelectionFixtureExt for SelectionFixture {
     }
     fn shared_rust_source(mount_count: usize, source: &str) -> Self {
         with_store(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            ConcreteAnalyzerStore::open_ephemeral().unwrap(),
             mount_count,
             "rust",
             Language::Rust,
@@ -111,7 +112,7 @@ impl RustSelectionFixture {
 }
 
 pub(super) fn write_rust_fixture_blob(
-    store: &AnalyzerStore,
+    store: &ConcreteAnalyzerStore,
     oid: &str,
     storage_language: &str,
     generation: GenerationId,
@@ -119,7 +120,7 @@ pub(super) fn write_rust_fixture_blob(
     let state = parsed_fixture_state(&RustAdapter::for_tests(), "src/model.rs", "struct Model;\n");
     store
         .write_parsed_blob_at_generation(
-            &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+            &brokk_bifrost_store::analyzer::store::test_blob_file(),
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                 Oid::from_str(oid).unwrap(),
                 storage_language,

@@ -11,11 +11,27 @@ use brokk_bifrost_analysis::analyzer::usages::{
     ExplicitCandidateProvider, FuzzyResult, UsageFinder, UsageQueryCompletion, find_usages,
     query_usages, reusable_usage_answer_digest, usage_answer_digest,
 };
-use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
+use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, IAnalyzer, Language};
+use brokk_bifrost_core::analyzer::model::CodeUnit;
 use brokk_bifrost_core::analyzer::usages::model::{UsageHitKind, UsageProof, UsageProofAuthority};
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_test_macros::hardwon;
+use std::path::Path;
 use std::sync::Arc;
+
+fn ensure_tool_resolution(analyzer: &dyn IAnalyzer) {
+    let cancellation = CancellationToken::new();
+    let outcome = analyzer
+        .ensure_resolution_for_tool(&cancellation, &cancellation)
+        .expect("test tool resolution");
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
+}
 
 #[test]
 #[hardwon("#11442: a narrow replay memo fill hid a wider fresh usage answer")]
@@ -26,6 +42,7 @@ fn usage_answer_replay_memo_preserves_limits_and_full_publication() {
         .file("b.go", "package census\nfunc Reader() { Target() }\n")
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    ensure_tool_resolution(workspace.analyzer());
     let analyzer = workspace.analyzer();
     let target = analyzer
         .get_declarations(&fixture.file("a.go"))
@@ -102,6 +119,7 @@ fn usage_answer_replay_memo_preserves_limits_and_full_publication() {
     let narrow_callers = LookupReplayLimits {
         call_relations:
             brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: 0,
                 ..wide.call_relations
             },
@@ -162,6 +180,7 @@ fn usage_answer_digest_distinguishes_coverage_and_proof_tiers() {
         .file("b.go", "package census\nfunc Reader() { Target() }\n")
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    ensure_tool_resolution(workspace.analyzer());
     let analyzer = workspace.analyzer();
     let declarations = analyzer.get_declarations(&fixture.file("a.go"));
     let target = declarations
@@ -333,6 +352,7 @@ fn go_package_function_value_refuses_a_write_outside_candidate_budget() {
         )
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    ensure_tool_resolution(workspace.analyzer());
     let analyzer = workspace.analyzer();
     let variable = analyzer
         .get_declarations(&fixture.file("a.go"))
@@ -428,6 +448,7 @@ fn usage_answer_group_fill_replays_per_overload_and_ignores_irrelevant_candidate
     };
     let fixture = build(None);
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    ensure_tool_resolution(workspace.analyzer());
     let analyzer = workspace.analyzer();
     let targets = analyzer
         .get_declarations(&fixture.file("a.go"))
@@ -468,8 +489,10 @@ fn usage_answer_group_fill_replays_per_overload_and_ignores_irrelevant_candidate
     }
     let irrelevant = build(Some("package census\nfunc Unrelated() {}\n"));
     let irrelevant_workspace = irrelevant.workspace_analyzer(AnalyzerConfig::default());
+    ensure_tool_resolution(irrelevant_workspace.analyzer());
     let added_hit = build(Some("package census\nfunc AddedReader() { First() }\n"));
     let added_hit_workspace = added_hit.workspace_analyzer(AnalyzerConfig::default());
+    ensure_tool_resolution(added_hit_workspace.analyzer());
     let digest = usage_answer_digest(&group, &targets[0]);
     let inputs = HeadInputs {
         models: digest,
@@ -527,6 +550,7 @@ fn usage_answer_ranked_sites_replay_prefix_edits_and_reject_target_changes() {
     };
     let base = build(source);
     let workspace = base.workspace_analyzer(AnalyzerConfig::default());
+    ensure_tool_resolution(workspace.analyzer());
     let target = workspace
         .analyzer()
         .get_declarations(&base.file("a.go"))
@@ -572,6 +596,7 @@ fn usage_answer_ranked_sites_replay_prefix_edits_and_reject_target_changes() {
     ] {
         let head = build(&source);
         let head = head.workspace_analyzer(AnalyzerConfig::default());
+        ensure_tool_resolution(head.analyzer());
         let changed = ChangedFacts::between(&workspace, &head);
         let inputs = brokk_bifrost_analysis::test_support::read_ledger_test_inputs();
         let verify = |reads: &[ReadKey]| {
@@ -603,6 +628,7 @@ fn usage_publication_records_unproven_site_positions() {
         .file("unknown.py", "def caller(receiver):\n    receiver.update()\n")
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    ensure_tool_resolution(workspace.analyzer());
     let analyzer = workspace.analyzer();
     let target = analyzer
         .get_definitions("defs.Service.update")
@@ -643,5 +669,670 @@ fn usage_publication_records_unproven_site_positions() {
     let keys = ledger.keys();
     for hit in hits.values().chain(unproven.values()).flatten() {
         assert!(keys.iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == brokk_bifrost_analysis::path_utils::rel_path_string(&hit.file))), "missing file dependency for {hit:?}: {keys:?}");
+    }
+}
+
+#[test]
+#[hardwon("#18128: grouped Java overload receipts must match single-target replay")]
+fn java_grouped_overload_receipts_are_per_declaration() {
+    let project = InlineTestProject::with_language(Language::Java)
+        .file("Service.java", "class Service { static void helper(int x) {} static void helper(boolean x) {} }\n")
+        .file("Caller.java", "class Caller { void intCall() { Service.helper(1); } void boolCall() { Service.helper(true); } }\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let targets = analyzer
+        .get_declarations(&project.file("Service.java"))
+        .into_iter()
+        .filter(|unit| unit.identifier() == "helper")
+        .collect::<Vec<_>>();
+    assert_eq!(targets.len(), 2);
+    let cancellation = CancellationToken::default();
+    cancellation.cancel();
+    let cancelled = UsageFinder::new()
+        .with_cancellation(cancellation)
+        .query(analyzer, &targets, 1000, 1000);
+    assert_eq!(cancelled.completion, UsageQueryCompletion::Cancelled);
+    let ledger = Arc::new(ReadLedger::new());
+    let group = {
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+        query_usages(analyzer, &targets, 1000, 1000)
+    };
+    assert!(!ledger.reuse_refused(), "group usage must remain reusable");
+    let reads = ledger
+        .keys()
+        .into_iter()
+        .filter(|key| {
+            matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::Usages,
+                    ..
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    let inputs = brokk_bifrost_analysis::test_support::read_ledger_test_inputs();
+    let changed = ChangedFacts::between(&workspace, &workspace);
+    assert!(
+        verify_read_set(
+            &workspace,
+            &changed,
+            &inputs,
+            &reads,
+            LookupReplayLimits::default(),
+            &NoSummaryAnswers,
+            &mut LookupMemo::new()
+        )
+        .is_unchanged()
+    );
+    assert!(group.has_complete_coverage(), "{:?}", group.result);
+    let FuzzyResult::Success {
+        hits_by_overload,
+        unproven_by_overload,
+        ..
+    } = &group.result
+    else {
+        panic!("{:?}", group.result)
+    };
+    for target in &targets {
+        assert!(hits_by_overload[target].is_empty(), "{:?}", group.result);
+        let callers = unproven_by_overload[target]
+            .iter()
+            .map(|hit| hit.enclosing.identifier())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(callers, ["boolCall", "intCall"].into_iter().collect());
+    }
+    for target in &targets {
+        let single = UsageFinder::new().query(analyzer, std::slice::from_ref(target), 1000, 1000);
+        assert!(single.has_complete_coverage(), "{:?}", single.result);
+        assert_eq!(
+            reusable_usage_answer_digest(&group, target),
+            reusable_usage_answer_digest(&single, target)
+        );
+        let FuzzyResult::Success {
+            hits_by_overload,
+            unproven_by_overload,
+            ..
+        } = &single.result
+        else {
+            panic!("{:?}", single.result)
+        };
+        assert!(
+            hits_by_overload
+                .get(target)
+                .is_none_or(|hits| hits.is_empty()),
+            "{:?}",
+            single.result
+        );
+        let unproven = &unproven_by_overload[target];
+        assert_eq!(unproven.len(), 2, "{:?}", single.result);
+        let callers = unproven
+            .iter()
+            .map(|hit| hit.enclosing.identifier())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(callers, ["boolCall", "intCall"].into_iter().collect());
+    }
+}
+
+#[test]
+#[hardwon("#13970: grouped content-refused usage receipts failed per-overload replay")]
+fn content_refused_group_usage_receipts_verify_per_overload() {
+    let long = "A".repeat(20_000);
+    let refused = format!("class Refused {{ int a{long} = Service.helper(1); }}\n");
+    for with_refusal in [false, true] {
+        let mut builder = InlineTestProject::with_language(Language::Java)
+            .file("Service.java", "class Service { static int helper(int n) { return n; } static int helper(boolean b) { return 2; } }\n");
+        if with_refusal {
+            builder = builder.file("Refused.java", &refused);
+        }
+        let fixture = builder.build();
+        let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let targets = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .filter(|unit| unit.identifier() == "helper")
+            .collect::<Vec<_>>();
+        assert_eq!(targets.len(), 2);
+        let ledger = Arc::new(ReadLedger::new());
+        let group = {
+            let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+            query_usages(analyzer, &targets, 1000, 1000)
+        };
+        assert_eq!(group.refused_sources.is_empty(), !with_refusal);
+        assert_eq!(group.has_complete_coverage(), !with_refusal);
+        for target in &targets {
+            let digest = reusable_usage_answer_digest(&group, target).unwrap_or_else(|| {
+                panic!(
+                    "reusable group answer: {:?}, graph={:?}",
+                    group.result, group.graph_failure
+                )
+            });
+            assert_eq!(
+                Some(digest),
+                replay_lookup(
+                    &workspace,
+                    LookupKind::Usages,
+                    &LookupQuestion::declaration(target),
+                    LookupReplayLimits::default(),
+                    &NoSummaryAnswers
+                ),
+                "group receipt must verify per overload; refusal={with_refusal}, target={target:?}"
+            );
+            assert!(ledger.keys().iter().any(|key| matches!(key, ReadKey::Lookup { kind: LookupKind::Usages, digest: stored, .. } if *stored == digest)));
+        }
+    }
+}
+
+#[test]
+#[hardwon("#18162: grouped C++ overload receipts must match single-target replay")]
+fn cpp_grouped_overload_receipts_are_per_declaration() {
+    let project = InlineTestProject::with_language(Language::Cpp)
+        .file("service.cc", "void helper(int x) {} void helper(bool x) {} void intCall() { helper(1); } void boolCall() { helper(true); } void control() {} void controlCall() { control(); }\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let declarations = analyzer.get_declarations(&project.file("service.cc"));
+    let targets = declarations
+        .iter()
+        .filter(|unit| unit.identifier() == "helper")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(targets.len(), 2);
+    let ledger = Arc::new(ReadLedger::new());
+    let group = {
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+        query_usages(analyzer, &targets, 1000, 1000)
+    };
+    assert!(!ledger.reuse_refused());
+    let reads = ledger
+        .keys()
+        .into_iter()
+        .filter(|key| {
+            matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::Usages,
+                    ..
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    let inputs = brokk_bifrost_analysis::test_support::read_ledger_test_inputs();
+    let changed = ChangedFacts::between(&workspace, &workspace);
+    assert!(
+        verify_read_set(
+            &workspace,
+            &changed,
+            &inputs,
+            &reads,
+            LookupReplayLimits::default(),
+            &NoSummaryAnswers,
+            &mut LookupMemo::new()
+        )
+        .is_unchanged()
+    );
+    assert!(group.has_complete_coverage(), "{:?}", group.result);
+    for target in &targets {
+        let single = UsageFinder::new().query(analyzer, std::slice::from_ref(target), 1000, 1000);
+        assert!(single.has_complete_coverage(), "{:?}", single.result);
+        assert_eq!(
+            reusable_usage_answer_digest(&group, target),
+            reusable_usage_answer_digest(&single, target)
+        );
+    }
+    let control = declarations
+        .iter()
+        .find(|unit| unit.identifier() == "control")
+        .unwrap();
+    let answer = UsageFinder::new().query(analyzer, std::slice::from_ref(control), 1000, 1000);
+    let FuzzyResult::Success {
+        hits_by_overload, ..
+    } = answer.result
+    else {
+        panic!("control query failed")
+    };
+    assert!(
+        hits_by_overload[control]
+            .iter()
+            .any(|hit| hit.enclosing.identifier() == "controlCall")
+    );
+}
+
+fn cpp_type_family_fixture(
+    included_forwards: usize,
+    consumer_tail: &str,
+) -> crate::inline_project::BuiltInlineTestProject {
+    let mut consumer = String::new();
+    for index in 0..included_forwards {
+        consumer.push_str(&format!("#include \"forward_{index}.h\"\n"));
+    }
+    consumer.push_str(consumer_tail);
+    let mut builder = InlineTestProject::with_language(Language::Cpp);
+    for index in 0..32 {
+        builder = builder.file(
+            format!("forward_{index}.h"),
+            "namespace gfx { class Size; }\n",
+        );
+    }
+    builder
+        .file("definition.h", "namespace gfx { class Size {}; }\n")
+        .file("consumer.cpp", consumer)
+        .build()
+}
+
+fn cpp_type_family_target(
+    analyzer: &dyn IAnalyzer,
+    project: &crate::inline_project::BuiltInlineTestProject,
+    rel_path: &str,
+) -> CodeUnit {
+    let file = project.file(rel_path);
+    analyzer
+        .get_definitions("gfx.Size")
+        .into_iter()
+        .find(|unit| unit.source() == &file)
+        .unwrap_or_else(|| panic!("gfx::Size declaration in {rel_path}"))
+}
+
+#[test]
+#[hardwon("#18162: grouped C++ Type receipts must match single-target replay")]
+fn cpp_grouped_type_receipts_are_per_declaration() {
+    let project =
+        cpp_type_family_fixture(32, "namespace gfx { void consume() { Size* value; } }\n");
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let mut targets = analyzer.get_definitions("gfx.Size");
+    assert_eq!(
+        targets.len(),
+        33,
+        "the fixture must retain every physical gfx::Size declaration"
+    );
+    let definition = project.file("definition.h");
+    let consumer = project.file("consumer.cpp");
+    targets.sort_by_key(|unit| unit.source().rel_path() == Path::new("definition.h"));
+    assert_ne!(targets.first().expect("target").source(), &definition);
+    let forward_order = targets.clone();
+    let mut definition_order = forward_order.clone();
+    definition_order.sort_by_key(|unit| unit.source().rel_path() != Path::new("definition.h"));
+    assert_eq!(
+        definition_order.first().expect("target").source(),
+        &definition
+    );
+
+    for ordered in [&forward_order, &definition_order] {
+        let ledger = Arc::new(ReadLedger::new());
+        let group = {
+            let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+            query_usages(analyzer, ordered, 1000, 1000)
+        };
+        assert!(!ledger.reuse_refused());
+        assert!(group.has_complete_coverage(), "{:?}", group.result);
+        let receipts = ledger
+            .keys()
+            .into_iter()
+            .filter(|key| {
+                matches!(
+                    key,
+                    ReadKey::Lookup {
+                        kind: LookupKind::Usages,
+                        ..
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            receipts.len(),
+            33,
+            "one reusable receipt per physical declaration: {receipts:?}"
+        );
+        let FuzzyResult::Success {
+            hits_by_overload, ..
+        } = &group.result
+        else {
+            panic!("grouped type query must be complete: {:?}", group.result);
+        };
+        for target in ordered {
+            let single =
+                UsageFinder::new().query(analyzer, std::slice::from_ref(target), 1000, 1000);
+            assert!(single.has_complete_coverage(), "{:?}", single.result);
+            assert_eq!(
+                reusable_usage_answer_digest(&group, target),
+                reusable_usage_answer_digest(&single, target),
+                "target={target:?}"
+            );
+            if target.source() == &definition {
+                assert!(
+                    hits_by_overload
+                        .get(target)
+                        .is_none_or(|hits| hits.is_empty()),
+                    "the definition bucket must not inherit the forwards' consumer hit: {:?}",
+                    hits_by_overload.get(target)
+                );
+            } else {
+                let hits = hits_by_overload
+                    .get(target)
+                    .unwrap_or_else(|| panic!("forward bucket missing for {target:?}"));
+                assert_eq!(
+                    hits.len(),
+                    1,
+                    "forward bucket must hold the consumer hit: {target:?}"
+                );
+                assert_eq!(hits.iter().next().expect("hit").file, consumer);
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#18162: asymmetric C++ Type visibility keeps grouped buckets per declaration")]
+fn cpp_grouped_type_receipts_keep_asymmetric_visibility_buckets() {
+    let project = cpp_type_family_fixture(1, "namespace gfx { void consume() { Size* value; } }\n");
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let forward_0 = cpp_type_family_target(analyzer, &project, "forward_0.h");
+    let forward_1 = cpp_type_family_target(analyzer, &project, "forward_1.h");
+    let definition = cpp_type_family_target(analyzer, &project, "definition.h");
+    let targets = vec![forward_0.clone(), forward_1.clone(), definition.clone()];
+    let ledger = Arc::new(ReadLedger::new());
+    let group = {
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+        query_usages(analyzer, &targets, 1000, 1000)
+    };
+    assert!(group.has_complete_coverage(), "{:?}", group.result);
+    assert_eq!(
+        ledger
+            .keys()
+            .into_iter()
+            .filter(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::Usages,
+                    ..
+                }
+            ))
+            .count(),
+        3
+    );
+    let FuzzyResult::Success {
+        hits_by_overload, ..
+    } = &group.result
+    else {
+        panic!("grouped type query must be complete: {:?}", group.result);
+    };
+    for target in &targets {
+        let single = UsageFinder::new().query(analyzer, std::slice::from_ref(target), 1000, 1000);
+        assert!(single.has_complete_coverage(), "{:?}", single.result);
+        assert_eq!(
+            reusable_usage_answer_digest(&group, target),
+            reusable_usage_answer_digest(&single, target),
+            "target={target:?}"
+        );
+    }
+    let forward_0_hits = hits_by_overload.get(&forward_0).expect("forward_0 bucket");
+    assert_eq!(forward_0_hits.len(), 1);
+    assert_eq!(
+        forward_0_hits.iter().next().expect("hit").file,
+        project.file("consumer.cpp")
+    );
+    for empty in [&forward_1, &definition] {
+        assert!(
+            hits_by_overload
+                .get(empty)
+                .is_none_or(|hits| hits.is_empty()),
+            "an invisible declaration's bucket must stay empty: {empty:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#18162: capped grouped C++ Type buckets replay each declaration's sample")]
+fn cpp_grouped_type_receipts_replay_each_owners_cap() {
+    let project = cpp_type_family_fixture(
+        32,
+        "namespace gfx { void consume() { Size* first; Size* second; Size* third; } }\n",
+    );
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let targets = analyzer.get_definitions("gfx.Size");
+    assert_eq!(targets.len(), 33);
+    let group = query_usages(analyzer, &targets, 1000, 2);
+    let FuzzyResult::Incomplete {
+        hits_by_overload,
+        diagnostics,
+        ..
+    } = &group.result
+    else {
+        panic!(
+            "capped grouped type query must be incomplete: {:?}",
+            group.result
+        );
+    };
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.reason_kind == "too_many_callsites"),
+        "the grouped answer must report the callsite cap: {diagnostics:?}"
+    );
+    let definition = project.file("definition.h");
+    let consumer = project.file("consumer.cpp");
+    let mut capped_buckets = 0;
+    for target in &targets {
+        let single = UsageFinder::new().query(analyzer, std::slice::from_ref(target), 1000, 2);
+        match &single.result {
+            FuzzyResult::TooManyCallsites { sample_hits, .. } => {
+                let bucket = hits_by_overload.get(target).cloned().unwrap_or_default();
+                assert_eq!(
+                    bucket.len(),
+                    2,
+                    "a capped forward must keep exactly max_usages hits: {target:?}"
+                );
+                // The accumulator samples one hit past the cap before the
+                // scan stops; grouped assembly trims the union to max_usages.
+                // Compare the group bucket with that same first `max_usages`
+                // slice of the single query's sample.
+                let expected_sample: std::collections::BTreeSet<_> =
+                    sample_hits.iter().take(2).cloned().collect();
+                assert_eq!(
+                    bucket, expected_sample,
+                    "the grouped bucket must replay the first max_usages of the single query's capped sample: {target:?}"
+                );
+                assert!(bucket.iter().all(|hit| hit.file == consumer));
+                capped_buckets += 1;
+            }
+            FuzzyResult::Success {
+                hits_by_overload: single_hits,
+                ..
+            } => {
+                assert!(
+                    single_hits.get(target).is_none_or(|hits| hits.is_empty()),
+                    "the gated owner's single answer is empty"
+                );
+                assert!(
+                    hits_by_overload
+                        .get(target)
+                        .is_none_or(|hits| hits.is_empty()),
+                    "a gated owner's grouped bucket must stay empty: {target:?}"
+                );
+                assert_eq!(target.source(), &definition);
+            }
+            other => panic!("unexpected single capped result for {target:?}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        capped_buckets, 32,
+        "the 32 visible forwards must each keep their own capped sample"
+    );
+}
+
+#[test]
+#[hardwon("#18162: grouped Kotlin overload receipts must match single-target replay")]
+fn kotlin_grouped_overload_receipts_are_per_declaration() {
+    let project = InlineTestProject::with_language(Language::Kotlin)
+        .file(
+            "Service.kt",
+            "package p\n\nfun helper(x: Int) {}\nfun helper(x: Boolean) {}\n",
+        )
+        .file(
+            "Caller.kt",
+            "package p\n\nfun intCall() {\n    helper(1)\n}\n\nfun boolCall() {\n    helper(true)\n}\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    ensure_tool_resolution(analyzer);
+    let targets = analyzer
+        .get_declarations(&project.file("Service.kt"))
+        .into_iter()
+        .filter(|unit| unit.identifier() == "helper")
+        .collect::<Vec<_>>();
+    assert_eq!(targets.len(), 2);
+    let cancellation = CancellationToken::default();
+    cancellation.cancel();
+    let cancelled = UsageFinder::new()
+        .with_cancellation(cancellation)
+        .query(analyzer, &targets, 1000, 1000);
+    assert_eq!(cancelled.completion, UsageQueryCompletion::Cancelled);
+    let ledger = Arc::new(ReadLedger::new());
+    let group = {
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+        query_usages(analyzer, &targets, 1000, 1000)
+    };
+    assert!(!ledger.reuse_refused(), "group usage must remain reusable");
+    let reads = ledger
+        .keys()
+        .into_iter()
+        .filter(|key| {
+            matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::Usages,
+                    ..
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    let inputs = brokk_bifrost_analysis::test_support::read_ledger_test_inputs();
+    let changed = ChangedFacts::between(&workspace, &workspace);
+    assert!(
+        verify_read_set(
+            &workspace,
+            &changed,
+            &inputs,
+            &reads,
+            LookupReplayLimits::default(),
+            &NoSummaryAnswers,
+            &mut LookupMemo::new()
+        )
+        .is_unchanged()
+    );
+    assert!(group.has_complete_coverage(), "{:?}", group.result);
+    let FuzzyResult::Success {
+        hits_by_overload,
+        unproven_by_overload,
+        ..
+    } = &group.result
+    else {
+        panic!("{:?}", group.result)
+    };
+    for target in &targets {
+        assert!(hits_by_overload[target].is_empty(), "{:?}", group.result);
+        let callers = unproven_by_overload[target]
+            .iter()
+            .map(|hit| hit.enclosing.identifier())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(callers, ["boolCall", "intCall"].into_iter().collect());
+    }
+    for target in &targets {
+        let single = UsageFinder::new().query(analyzer, std::slice::from_ref(target), 1000, 1000);
+        assert!(single.has_complete_coverage(), "{:?}", single.result);
+        assert_eq!(
+            reusable_usage_answer_digest(&group, target),
+            reusable_usage_answer_digest(&single, target)
+        );
+        let FuzzyResult::Success {
+            hits_by_overload,
+            unproven_by_overload,
+            ..
+        } = &single.result
+        else {
+            panic!("{:?}", single.result)
+        };
+        assert!(
+            hits_by_overload
+                .get(target)
+                .is_none_or(|hits| hits.is_empty()),
+            "{:?}",
+            single.result
+        );
+        let unproven = &unproven_by_overload[target];
+        assert_eq!(unproven.len(), 2, "{:?}", single.result);
+        let callers = unproven
+            .iter()
+            .map(|hit| hit.enclosing.identifier())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(callers, ["boolCall", "intCall"].into_iter().collect());
+    }
+}
+
+#[test]
+#[hardwon("#18162: grouped C# overload receipts must replay per declaration")]
+fn csharp_grouped_overload_receipts_are_per_declaration() {
+    let project = InlineTestProject::with_language(Language::CSharp)
+        .file("Service.cs", "class Service { public static void Helper() {} public static void Helper(int x) {} } class Caller { void Run() { Service.Helper(); Service.Helper(1); } }")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let targets = analyzer
+        .get_declarations(&project.file("Service.cs"))
+        .into_iter()
+        .filter(|unit| unit.identifier() == "Helper")
+        .collect::<Vec<_>>();
+    assert_eq!(targets.len(), 2);
+    let ledger = Arc::new(ReadLedger::new());
+    let group = {
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+        query_usages(analyzer, &targets, 1000, 1000)
+    };
+    assert!(!ledger.reuse_refused());
+    let reads = ledger
+        .keys()
+        .into_iter()
+        .filter(|key| {
+            matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::Usages,
+                    ..
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    let inputs = brokk_bifrost_analysis::test_support::read_ledger_test_inputs();
+    let changed = ChangedFacts::between(&workspace, &workspace);
+    assert!(
+        verify_read_set(
+            &workspace,
+            &changed,
+            &inputs,
+            &reads,
+            LookupReplayLimits::default(),
+            &NoSummaryAnswers,
+            &mut LookupMemo::new()
+        )
+        .is_unchanged()
+    );
+    assert!(group.has_complete_coverage(), "{:?}", group.result);
+    for target in &targets {
+        let single = UsageFinder::new().query(analyzer, std::slice::from_ref(target), 1000, 1000);
+        assert!(single.has_complete_coverage(), "{:?}", single.result);
+        assert_eq!(
+            reusable_usage_answer_digest(&group, target),
+            reusable_usage_answer_digest(&single, target)
+        );
     }
 }

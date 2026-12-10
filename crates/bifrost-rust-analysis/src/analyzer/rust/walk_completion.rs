@@ -77,7 +77,8 @@ pub(super) fn with_live_binding<T>(
         .selected_workspace_snapshots()
         .get("rust")?
         .clone();
-    let identity = rust_route_question_identity(analyzer, analyzer.analyzer_store(), snapshot);
+    let identity =
+        rust_route_question_identity(analyzer, analyzer.analyzer_store().as_ref(), snapshot);
     read_frame::with_read_frame(
         &identity,
         || Err(UnavailableCause::MissingOperationReadFrame),
@@ -215,9 +216,7 @@ mod tests {
         let workspace = project.workspace_analyzer(Default::default());
         let analyzer = workspace.analyzer();
         let reason = |name: &str| {
-            QueryReadIncomplete::SemanticEvidenceGap(
-                format!("Rust route evidence is incomplete for units {name}").into(),
-            )
+            QueryReadIncomplete::RouteEvidenceGap(Box::new(brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap::FileUnitListing(name.into())))
         };
         for (warm, cold) in [
             (vec!["B", "C"], vec!["C", "B"]),
@@ -283,18 +282,16 @@ mod tests {
             )
             .into(),
         );
-        let empty = QueryReadIncomplete::SemanticEvidenceGap(
-            "Rust route evidence is incomplete for units []".into(),
-        );
+        let empty = QueryReadIncomplete::RouteEvidenceGap(Box::new(brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap::SelectedUnitInventory));
         assert!(specific.answer_order_key() < empty.answer_order_key());
         for empty_first in [false, true] {
             let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
             if empty_first {
-                super::super::route_kinds::record_route_evidence_gap(analyzer, &[]);
+                super::super::route_kinds::record_route_evidence_gap(analyzer, brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap::SelectedUnitInventory);
             }
             analyzer.record_query_incomplete(specific.clone());
             if !empty_first {
-                super::super::route_kinds::record_route_evidence_gap(analyzer, &[]);
+                super::super::route_kinds::record_route_evidence_gap(analyzer, brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap::SelectedUnitInventory);
             }
             assert_eq!(scope.read_completion(), Err(specific.clone()));
             assert_eq!(
@@ -305,7 +302,7 @@ mod tests {
                 super::super::route_kinds::route_evidence_gaps(
                     &scope.captured_read_incompleteness()
                 ),
-                vec!["Rust route evidence is incomplete for units []"],
+                vec!["Rust route evidence is incomplete: selected unit inventory is incomplete"],
             );
         }
     }
@@ -433,8 +430,10 @@ mod tests {
         );
         assert!(
             QueryReadIncomplete::ProofStopped {
-                reason: "unknown_test_stop",
-                cause: None
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    "unknown_test_stop"
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP
             }
             .canonical_replay_key()
             .is_none()
@@ -463,8 +462,8 @@ mod tests {
             workspace.analyzer(),
         )
         .unwrap();
-        workspace.store().unwrap().execute_selection_publication(|conn| {
-            let _fixture = brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref()).execute_selection_publication(|conn| {
+            let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
             for (subject, path) in [("crate::b", "src/b.rs"), ("crate::c", "src/c.rs")] {
                 conn.execute(
                     "INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail) SELECT summary_id,'unknown_activation',?1,jsonb(?2) FROM rust_resolution_unit_summary_contexts",
@@ -550,8 +549,8 @@ mod tests {
             workspace.analyzer(),
         )
         .unwrap();
-        workspace.store().unwrap().execute_selection_publication(|conn| {
-            let _fixture = brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref()).execute_selection_publication(|conn| {
+            let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
             conn.execute(
                 "INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail) SELECT summary_id,'unknown_activation','crate::open',jsonb(?1) FROM rust_resolution_unit_summary_contexts",
                 [r#"{"path":"src/open.rs"}"#],
@@ -668,9 +667,9 @@ mod tests {
         )
         .unwrap();
         let store = workspace.store().unwrap();
-        let summary_count = store.execute_selection_publication(|conn| {
+        let summary_count = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).execute_selection_publication(|conn| {
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
             let summary_count = conn.execute(
                 "UPDATE rust_resolution_unit_summary_contexts SET broad_complete=0",
                 [],
@@ -801,16 +800,16 @@ mod tests {
             let expected =
                 super::super::route_kinds::inactive_placement_gap_text(&project.file(path));
             reasons.iter().any(|cause| {
-                matches!(cause.base_cause(), QueryReadIncomplete::SemanticEvidenceGap(text)
-                    if text.as_ref() == expected)
+                matches!(cause.base_cause(), QueryReadIncomplete::RouteEvidenceGap(gap)
+                    if gap.render() == expected)
             })
         };
         assert!(
             has_placement_gap(&reasons, "src/a.rs"),
             "the returned causes must name the A placement: {reasons:#?}"
         );
-        let open_units: usize = store.execute_selection_publication(|conn| {
-            let _fixture = brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+        let open_units: usize = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).execute_selection_publication(|conn| {
+            let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
             conn.execute("DELETE FROM rust_resolution_unit_summary_gaps WHERE gap_kind='unknown_activation' AND subject='crate::a'", []).unwrap();
             conn.query_row(
                 "SELECT count(*) FROM rust_resolution_unit_summary_contexts WHERE broad_complete=0",
@@ -868,8 +867,8 @@ mod tests {
         drop(scope);
         // The reverse edit adds A back without closing B or changing a broad
         // bit. A newly allocated SQL gap row has the same returned typed cause.
-        store.execute_selection_publication(|conn| {
-            let _fixture = brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).execute_selection_publication(|conn| {
+            let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
             conn.execute(
                 "INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail) SELECT summary_id,'unknown_activation','crate::a',jsonb(?1) FROM rust_resolution_unit_summary_contexts",
                 [r#"{"path":"src/a.rs"}"#],
@@ -911,8 +910,8 @@ mod tests {
             "Open cause addition agrees with scratch"
         );
         for broad in [1, 0] {
-            store.execute_selection_publication(move |conn| {
-                let _fixture = brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).execute_selection_publication(move |conn| {
+                let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
                 conn.execute("DELETE FROM rust_resolution_unit_summary_gaps WHERE gap_kind='unknown_activation' AND subject IN ('crate::a','crate::b')", []).unwrap();
                 conn.execute("UPDATE rust_resolution_unit_summary_contexts SET broad_complete=?1", [broad]).unwrap();
             });
@@ -1168,9 +1167,9 @@ mod tests {
         )
         .unwrap();
         let store = workspace.store().unwrap();
-        store.execute_selection_publication(|conn| {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).execute_selection_publication(|conn| {
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
             conn.execute(
                 "UPDATE rust_resolution_unit_summary_contexts SET broad_complete=0",
                 [],

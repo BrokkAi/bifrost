@@ -7,7 +7,10 @@
 use super::*;
 use rusqlite::params;
 
-fn seal(conn: &Connection, blob_id: i64) -> rusqlite::Result<()> {
+fn seal(
+    conn: &Connection,
+    blob_id: i64,
+) -> std::result::Result<(), crate::analyzer::store_error::StoreError> {
     seal_rust_source_manifest(conn, blob_id)?;
     conn.execute_batch("COMMIT")?;
     Ok(())
@@ -69,10 +72,10 @@ fn seed_macro_blob_building(conn: &mut Connection, seed: &str) -> i64 {
     .unwrap();
 
     conn.execute(
-        "INSERT INTO source_rust_module_manifests(
-               blob_id, facts_version, root_occurrence_id,
-               root_start_byte, root_end_byte, root_provenance)
-             SELECT ?1, 1, 0, json_extract(arena.spans, '$[0][0]'), json_extract(arena.spans, '$[0][1]'), json_extract(arena.spans, '$[0][4]')
+        "INSERT INTO source_rust_manifests(
+               blob_id, module_facts_version, root_occurrence_id,
+               root_start_byte, root_end_byte, root_provenance, item_facts_version, logical_rows, payload_bytes, macro_facts_version, type_forms_version, macro_contexts_version, census_version, impl_count, boundary_count, arguments_version)
+             SELECT ?1, 1, 0, json_extract(arena.spans, '$[0][0]'), json_extract(arena.spans, '$[0][1]'), json_extract(arena.spans, '$[0][4]'), 2, 12, 2, 1, 1, 1, 1, 0, 0, 1
              FROM source_occurrence_arenas AS arena WHERE arena.blob_id = ?1",
         [blob_id],
     )
@@ -89,15 +92,6 @@ fn seed_macro_blob_building(conn: &mut Connection, seed: &str) -> i64 {
         "INSERT INTO source_rust_module_inventory(
            blob_id, ordinal, parent_scope_ordinal, declaration_id, module_name)
          VALUES(?1, 0, 0, NULL, '')",
-        [blob_id],
-    )
-    .unwrap();
-
-    conn.execute(
-        "INSERT INTO source_rust_item_manifests(
-           blob_id, facts_version, logical_rows, payload_bytes,
-           macro_facts_version, type_forms_version)
-         VALUES(?1, 1, 11, 2, 1, 1)",
         [blob_id],
     )
     .unwrap();
@@ -170,7 +164,7 @@ fn seed_fresh_macro_blob_building(
 ) -> i64 {
     let blob_id = seed_macro_blob_building(conn, seed);
     conn.execute(
-        "UPDATE source_rust_item_manifests
+        "UPDATE source_rust_manifests
             SET macro_contexts_version = 1
           WHERE blob_id = ?1",
         [blob_id],
@@ -221,7 +215,7 @@ fn fresh_macro_context_accepts_enclosing_primary_context() {
     let blob_id = seed_fresh_macro_blob(&mut conn, "macro-context-positive", Some(0));
     assert_eq!(
         conn.query_row(
-            "SELECT macro_contexts_version FROM source_rust_item_manifests
+            "SELECT macro_contexts_version FROM source_rust_manifests
               WHERE blob_id = ?1",
             [blob_id],
             |row| row.get::<_, i64>(0),
@@ -292,22 +286,6 @@ fn fresh_macro_context_rejects_missing_wrong_provenance_outside_and_self() {
     )
     .unwrap();
     assert_context_rejected(&conn, blob_id, "self context");
-}
-
-#[test]
-fn sealed_macro_definition_context_is_immutable() {
-    let mut conn = current_rust_connection();
-    let blob_id = seed_fresh_macro_blob(&mut conn, "macro-context-sealed", Some(0));
-    assert!(
-        conn.execute(
-            "UPDATE source_rust_macro_definitions
-                SET context_occurrence_id = 5
-              WHERE blob_id = ?1 AND declaration_id = 0",
-            [blob_id],
-        )
-        .is_err(),
-        "sealed definition context must be immutable"
-    );
 }
 
 #[test]

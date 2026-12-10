@@ -1,5 +1,6 @@
 //! SQL tracing shared by engine tests and tool-surface performance regressions.
 
+#[cfg(any(test, feature = "test-support"))]
 use super::super::AnalyzerStore;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -102,6 +103,27 @@ pub fn point_read_freshness_groups(cost: &ProductionSelectedSqlCost) -> usize {
         );
     }
     let freshness_groups = groups.len();
+    // #19304's retained parallel selections are revalidated by a workspace
+    // selection stamp (epoch + main/temp schema), which is not a data-version
+    // freshness group. Its epoch and schema reads are not grouped by a
+    // main.data_version statement.
+    let selection_stamps = cost
+        .statements
+        .iter()
+        .filter(|sql| sql.contains("FROM main.workspace_selection_epochs"))
+        .count();
+    // A readonly connection's schema lease captures the main schema version
+    // plus a temp schema scan. The version read is schema bookkeeping rather
+    // than one of this group's freshness triples.
+    let schema_leases = cost
+        .statements
+        .iter()
+        .filter(|sql| {
+            sql.starts_with(
+                "SELECT type, name, tbl_name, sql FROM temp.sqlite_schema ORDER BY type, name",
+            )
+        })
+        .count();
     // Only the page containing the demanded lookup issues the keyed wildcard
     // probe. Empty foreign pages still perform their freshness checks.
     for pragma in [
@@ -109,9 +131,14 @@ pub fn point_read_freshness_groups(cost: &ProductionSelectedSqlCost) -> usize {
         "PRAGMA main.schema_version",
         "PRAGMA temp.schema_version",
     ] {
+        let expected = match pragma {
+            "PRAGMA main.data_version" => freshness_groups,
+            "PRAGMA main.schema_version" => freshness_groups + selection_stamps + schema_leases,
+            _ => freshness_groups + selection_stamps,
+        };
         assert_eq!(
             cost.statements.iter().filter(|sql| *sql == pragma).count(),
-            freshness_groups,
+            expected,
             "every emitted selected read group must have one {pragma} boundary"
         );
     }
@@ -324,12 +351,196 @@ fn production_selected_sql_trace_attributes_nested_cursor_rows() {
     assert_eq!(repeated.rows_by_statement, [2]);
 }
 
+// A trace records each matching checkout. Its listener is owned by that
+// ReaderGuard until checkin; weak references allow finish to detach listeners
+// from checkouts that are still active without extending their lifetime.
+#[cfg(any(test, feature = "test-support"))]
+pub(in crate::analyzer::store) type CheckoutTraceListener =
+    std::sync::Arc<Mutex<Option<brokk_bifrost_core::cache_db::sql_profile::ListenerGuard>>>;
+
+#[cfg(any(test, feature = "test-support"))]
+struct ArmedTrace {
+    context: std::sync::Arc<ProductionSelectedSqlTraceContext>,
+    listeners: Mutex<
+        Vec<
+            std::sync::Weak<
+                Mutex<Option<brokk_bifrost_core::cache_db::sql_profile::ListenerGuard>>,
+            >,
+        >,
+    >,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ArmedTrace {
+    fn detach(&self) -> bool {
+        let mut listeners = self
+            .listeners
+            .lock()
+            .expect("armed trace listeners poisoned");
+        let attached = !listeners.is_empty();
+        for listener in listeners.drain(..) {
+            if let Some(listener) = listener.upgrade() {
+                listener
+                    .lock()
+                    .expect("checkout trace listener poisoned")
+                    .take();
+            }
+        }
+        attached
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn armed_traces() -> &'static Mutex<crate::hash::HashMap<usize, std::sync::Arc<ArmedTrace>>> {
+    static TRACES: std::sync::OnceLock<
+        Mutex<crate::hash::HashMap<usize, std::sync::Arc<ArmedTrace>>>,
+    > = std::sync::OnceLock::new();
+    TRACES.get_or_init(Default::default)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn general_armed_traces() -> &'static Mutex<crate::hash::HashMap<usize, std::sync::Arc<ArmedTrace>>>
+{
+    static TRACES: std::sync::OnceLock<
+        Mutex<crate::hash::HashMap<usize, std::sync::Arc<ArmedTrace>>>,
+    > = std::sync::OnceLock::new();
+    TRACES.get_or_init(Default::default)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(in crate::analyzer::store) fn attach_general_armed_trace(
+    store: &AnalyzerStore,
+    connection: &rusqlite::Connection,
+) -> Option<CheckoutTraceListener> {
+    attach_trace(general_armed_traces(), store, connection)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(in crate::analyzer::store) fn attach_armed_trace(
+    store: &AnalyzerStore,
+    connection: &rusqlite::Connection,
+) -> Option<CheckoutTraceListener> {
+    attach_trace(armed_traces(), store, connection)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn attach_trace(
+    registry: &Mutex<crate::hash::HashMap<usize, std::sync::Arc<ArmedTrace>>>,
+    store: &AnalyzerStore,
+    connection: &rusqlite::Connection,
+) -> Option<CheckoutTraceListener> {
+    let traces = registry.lock().expect("armed trace registry poisoned");
+    let trace = traces.get(&(store as *const AnalyzerStore as usize))?;
+    let context = std::sync::Arc::clone(&trace.context);
+    let listener = brokk_bifrost_core::cache_db::sql_profile::attach_listener(
+        connection,
+        std::sync::Arc::new(move |event| record_production_selected_sql(&context, event)),
+    );
+    let listener = std::sync::Arc::new(Mutex::new(Some(listener)));
+    trace
+        .listeners
+        .lock()
+        .expect("armed trace listeners poisoned")
+        .push(std::sync::Arc::downgrade(&listener));
+    Some(listener)
+}
+
+/// Unregisters and detaches even if the traced operation unwinds.
+#[cfg(any(test, feature = "test-support"))]
+pub struct ProductionSelectedSqlTraceScope<'a> {
+    store: &'a AnalyzerStore,
+    trace: std::sync::Arc<ArmedTrace>,
+    registry: &'static Mutex<crate::hash::HashMap<usize, std::sync::Arc<ArmedTrace>>>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ProductionSelectedSqlTraceScope<'_> {
+    /// Certify a cancelled operation never checked out a resolution connection.
+    pub fn assert_no_resolution_checkout(self) {
+        let no_checkout = self
+            .trace
+            .listeners
+            .lock()
+            .expect("armed trace listeners poisoned")
+            .is_empty();
+        assert!(
+            no_checkout,
+            "cancelled operation checked out a resolution connection"
+        );
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ProductionSelectedSqlTraceScope<'_> {
+    fn drop(&mut self) {
+        let key = self.store as *const AnalyzerStore as usize;
+        let mut traces = self.registry.lock().expect("armed trace registry poisoned");
+        if traces
+            .get(&key)
+            .is_some_and(|trace| std::sync::Arc::ptr_eq(trace, &self.trace))
+        {
+            traces.remove(&key);
+            self.trace.detach();
+            PRODUCTION_SELECTED_SQL_TRACE.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn begin_production_selected_sql_trace(store: &AnalyzerStore) {
-    let connection = store
-        .active_read_conn()
-        .expect("check out the next production selected reader");
-    begin_production_selected_sql_trace_on_connection(&connection);
+pub fn begin_production_selected_sql_trace(
+    store: &AnalyzerStore,
+) -> ProductionSelectedSqlTraceScope<'_> {
+    begin_armed_trace(store, armed_traces())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn begin_production_general_sql_trace(
+    store: &AnalyzerStore,
+) -> ProductionSelectedSqlTraceScope<'_> {
+    begin_armed_trace(store, general_armed_traces())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn begin_armed_trace<'a>(
+    store: &'a AnalyzerStore,
+    registry: &'static Mutex<crate::hash::HashMap<usize, std::sync::Arc<ArmedTrace>>>,
+) -> ProductionSelectedSqlTraceScope<'a> {
+    PRODUCTION_SELECTED_SQL_TRACE.with(|slot| {
+        assert!(
+            slot.borrow().is_none(),
+            "production selected SQL trace cannot nest"
+        );
+    });
+    let context = std::sync::Arc::new(ProductionSelectedSqlTraceContext::default());
+    let trace = std::sync::Arc::new(ArmedTrace {
+        context: std::sync::Arc::clone(&context),
+        listeners: Mutex::new(Vec::new()),
+    });
+    let inserted = {
+        let mut traces = registry.lock().expect("armed trace registry poisoned");
+        match traces.entry(store as *const AnalyzerStore as usize) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(std::sync::Arc::clone(&trace));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    };
+    assert!(inserted, "store already has an armed SQL trace");
+    PRODUCTION_SELECTED_SQL_TRACE.with(|slot| {
+        *slot.borrow_mut() = Some(context);
+    });
+    ProductionSelectedSqlTraceScope {
+        store,
+        trace,
+        registry,
+        _thread: std::marker::PhantomData,
+    }
 }
 
 #[doc(hidden)]
@@ -353,12 +564,125 @@ pub fn checkpoint_production_selected_sql_trace() -> ProductionSelectedSqlCost {
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn finish_production_selected_sql_trace(store: &AnalyzerStore) -> ProductionSelectedSqlCost {
-    let connection = store
-        .active_read_conn()
-        .expect("check out the traced production selected reader");
-    let cost = finish_production_selected_sql_trace_on_connection(&connection);
-    drop(connection);
+    finish_armed_trace(
+        store,
+        armed_traces(),
+        "armed SQL trace did not attach to a resolution connection",
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn finish_production_general_sql_trace(store: &AnalyzerStore) -> ProductionSelectedSqlCost {
+    finish_armed_trace(
+        store,
+        general_armed_traces(),
+        "armed SQL trace did not attach to a general reader",
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn finish_armed_trace(
+    store: &AnalyzerStore,
+    registry: &Mutex<crate::hash::HashMap<usize, std::sync::Arc<ArmedTrace>>>,
+    missing: &str,
+) -> ProductionSelectedSqlCost {
+    let trace = registry
+        .lock()
+        .expect("armed trace registry poisoned")
+        .remove(&(store as *const AnalyzerStore as usize))
+        .expect("store has no armed SQL trace");
+    let attached = trace.detach();
+    // The registry entry is already gone. Clear the thread-local trace even
+    // when checkpoint reports a callback failure and unwinds.
+    struct ClearThreadTrace;
+    impl Drop for ClearThreadTrace {
+        fn drop(&mut self) {
+            PRODUCTION_SELECTED_SQL_TRACE.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    let _clear = ClearThreadTrace;
+    let cost = checkpoint_production_selected_sql_trace();
+    assert!(attached, "{missing}");
     cost
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "fb100cc837e6: a callback failure left the trace slot armed after finish"
+)]
+fn failed_trace_finish_allows_another_trace() {
+    use brokk_bifrost_core::cache_db::sql_profile::ListenerEvent;
+    let store = AnalyzerStore::open_ephemeral().unwrap();
+    for general in [false, true] {
+        let scope = if general {
+            begin_production_general_sql_trace(&store)
+        } else {
+            begin_production_selected_sql_trace(&store)
+        };
+        // The listener rejects a named statement event without SQL and records
+        // the callback failure rather than allowing the panic across SQLite.
+        record_production_selected_sql(
+            &scope.trace.context,
+            ListenerEvent::Statement {
+                statement: 1,
+                sql: None,
+            },
+        );
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if general {
+                finish_production_general_sql_trace(&store);
+            } else {
+                finish_production_selected_sql_trace(&store);
+            }
+        }));
+        assert!(failed.is_err());
+        let next = begin_production_general_sql_trace(&store);
+        let reader = store.active_read_conn().unwrap();
+        reader
+            .execute_batch("SELECT 1 AS trace_after_failed_finish")
+            .unwrap();
+        drop(reader);
+        let cost = finish_production_general_sql_trace(&store);
+        assert!(
+            cost.statements
+                .iter()
+                .any(|sql| sql.contains("trace_after_failed_finish"))
+        );
+        drop(next);
+        drop(scope);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "fb100cc837e6: a concurrent trace finish kept a listener after reader checkin"
+)]
+fn checkout_detaches_listener_even_if_slot_is_shared() {
+    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let _scope = begin_production_general_sql_trace(&store);
+    let reader = store.active_read_conn().unwrap();
+    reader
+        .execute_batch("SELECT 1 AS checkout_listener_probe")
+        .unwrap();
+    // Model a concurrent finish that upgraded the trace's weak reference.
+    let shared = std::sync::Arc::clone(reader.trace_listener.as_ref().unwrap());
+    drop(reader);
+    assert!(
+        shared.lock().unwrap().is_none(),
+        "checkin must detach the listener even while its slot is shared"
+    );
+    let cost = finish_production_general_sql_trace(&store);
+    assert!(
+        cost.statements
+            .iter()
+            .any(|sql| sql.contains("checkout_listener_probe"))
+    );
 }

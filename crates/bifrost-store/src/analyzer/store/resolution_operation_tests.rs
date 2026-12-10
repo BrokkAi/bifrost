@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "resolution_operation_cargo_reads_tests.rs"]
+mod cargo_reads_tests;
+
 #[cfg(any(test, feature = "test-support"))]
 #[path = "native_query_plan_tests.rs"]
 #[doc(hidden)]
@@ -408,7 +412,9 @@ mod native_demand_installer_tests {
 
     impl StoreLanguageSupport for FakeInstaller {
         fn demand_installer(&self) -> Option<NativeDemandInstaller> {
-            Some(NativeDemandInstaller(&FakeInstaller))
+            Some(NativeDemandInstaller::new_opaque(
+                &crate::analyzer::store::resolution_operation::StoreDemandInstaller(&FakeInstaller),
+            ))
         }
     }
     impl DemandInstall for FakeInstaller {
@@ -448,7 +454,11 @@ mod native_demand_installer_tests {
         }
     }
     impl DemandRootProvider for FakeInstaller {
-        fn discover(&mut self, _: &DemandRelationKey) -> Result<DemandRootDiscovery> {
+        fn discover(
+            &mut self,
+            _: &DemandRelationKey,
+            _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
+        ) -> Result<DemandRootDiscovery> {
             Ok(DemandRootDiscovery::AlreadyReady {
                 completion: ResolutionCompletion::Complete,
             })
@@ -457,6 +467,8 @@ mod native_demand_installer_tests {
             &mut self,
             _: &DemandRelationKey,
             _: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+            _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
         ) -> Result<RootClosure> {
             Ok(RootClosure::Published(ResolutionCompletion::Complete))
         }
@@ -831,8 +843,9 @@ mod jvm_model_services_tests {
         }
     }
 
-    fn request_owned_jvm_models_with_refusing_source()
-    -> (Arc<ResolvedActiveSemanticModels>, Arc<AtomicUsize>, String) {
+    fn request_owned_jvm_models_with_refusing_source(
+        decoded_only: bool,
+    ) -> (Arc<ResolvedActiveSemanticModels>, Arc<AtomicUsize>, String) {
         let pack_json = serde_json::json!({
             "schema_version": 8,
             "pack_id": "test.java.request-owned",
@@ -866,10 +879,20 @@ mod jvm_model_services_tests {
             &CompilerOptions::default(),
         )
         .unwrap();
+        let decoded = decoded_only.then(|| {
+            let artifact = &compiled.shards[0];
+            crate::analyzer::semantic_model::decode_shard(
+                &artifact.descriptor,
+                &artifact.bytes,
+                &crate::analyzer::semantic_model::DecodeLimits::default(),
+            )
+            .unwrap()
+        });
         let manifest = Arc::new(compiled.manifest);
         let descriptor = manifest.shards[0].clone();
         assert_eq!(descriptor.payload_kind, PayloadKind::DeclarationFacts);
         let evidence = SemanticModelActivationEvidence {
+            authored_block: None,
             language: "java".to_owned(),
             ecosystem: "maven".to_owned(),
             package: None,
@@ -882,6 +905,8 @@ mod jvm_model_services_tests {
         };
         let shard = Arc::new(ActiveSemanticModelShard {
             metadata: Arc::new(ActiveSemanticModelShardMetadata {
+                hidden_ids: None,
+                standard_library_selection: None,
                 approximation: None,
                 assumed_rust_toolchain: false,
                 manifest,
@@ -897,7 +922,7 @@ mod jvm_model_services_tests {
                 source_rank: 0,
                 extraction_deferred: false,
             }),
-            decoded: None,
+            decoded,
         });
         assert!(
             shard.request_owned(),
@@ -915,12 +940,14 @@ mod jvm_model_services_tests {
             SemanticModelActivationReport::default(),
         );
         let calls = Arc::new(AtomicUsize::new(0));
-        active
-            .install_request_source(Some(Arc::new(CountingRefusingJvmRowSource {
-                calls: Arc::clone(&calls),
-                reason: FamilyOpen::jvm("several JVM selection configurations"),
-            })))
-            .unwrap();
+        if !decoded_only {
+            active
+                .install_request_source(Some(Arc::new(CountingRefusingJvmRowSource {
+                    calls: Arc::clone(&calls),
+                    reason: FamilyOpen::jvm("several JVM selection configurations"),
+                })))
+                .unwrap();
+        }
         (Arc::new(active), calls, provider_id)
     }
 
@@ -940,7 +967,7 @@ mod jvm_model_services_tests {
                 Language::Go,
             ),
         ];
-        let (active, calls, jvm_provider_id) = request_owned_jvm_models_with_refusing_source();
+        let (active, calls, jvm_provider_id) = request_owned_jvm_models_with_refusing_source(false);
         let authority: Arc<dyn SelectedModelAuthority + Send + Sync> =
             Arc::new(StubModelAuthority {
                 active: Arc::clone(&active),
@@ -993,7 +1020,8 @@ mod jvm_model_services_tests {
                 Language::Java,
             ),
         ];
-        let (active, _calls, jvm_provider_id) = request_owned_jvm_models_with_refusing_source();
+        let (active, _calls, jvm_provider_id) =
+            request_owned_jvm_models_with_refusing_source(false);
         let authority: Arc<dyn SelectedModelAuthority + Send + Sync> =
             Arc::new(StubModelAuthority {
                 active: Arc::clone(&active),
@@ -1117,6 +1145,9 @@ mod jvm_model_services_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "7affc83ee4ae: decoded JVM activations have no row reader to bind"
+    )]
     fn jvm_selected_operation_with_analyzer_and_no_active_models_preserves_external_inventory_providers()
      {
         let (store, workspace, snapshots) =
@@ -1158,6 +1189,34 @@ mod jvm_model_services_tests {
             "analyzer-provided JAR/JMOD inventory must remain admitted when no semantic-model pack is active"
         );
         assert!(typed.is_jvm_external_provider("jvm-intrinsic"));
+        // #16723: a decoded activation has no row reader to bind during a
+        // declared-type lookup, even when its shard is request-owned.
+        let (active, _, _) = request_owned_jvm_models_with_refusing_source(true);
+        let authority: Arc<dyn SelectedModelAuthority + Send + Sync> =
+            Arc::new(StubModelAuthority { active });
+        let SelectedResolutionOperationOpenOutcome::Ready(decoded_operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services)
+                .with_model_authority(Some(authority)),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("decoded operation opens")
+        };
+        assert!(
+            decoded_operation
+                .jvm_declared_type(Language::Java, "java.lang.Object")
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             operation.ready.selected_jvm_external_providers().unwrap(),
             vec!["jar:example-1.0.jar".to_owned()]

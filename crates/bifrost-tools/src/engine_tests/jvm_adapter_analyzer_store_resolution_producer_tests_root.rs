@@ -2,43 +2,43 @@
 mod jvm_extraction_tests {
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::CompleteAnalysisBlobRequest;
+    use brokk_bifrost_store::analyzer::store::CompleteAnalysisBlobRequest;
 
-    use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    use brokk_bifrost_store::analyzer::store::GenerationId;
 
     use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::ManifestSnapshot;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::producer_test_support::PRIMARY;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::producer_test_support::PRIMARY;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::producer_test_support::PROJECTION;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::producer_test_support::PROJECTION;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchStats;
+    use brokk_bifrost_store::analyzer::store::PersistBatchStats;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
-    use brokk_bifrost_analysis::analyzer::store::PreparedParsedBlob;
+    use brokk_bifrost_store::analyzer::store::PreparedParsedBlob;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::producer_test_support::generations;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::producer_test_support::generations;
 
     use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::manifest_snapshot;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::measured_resolution_payload;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::measured_resolution_payload;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::payload_cost;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::payload_cost;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::persist_one;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::persist_one;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::persisted_physical_logical_rows;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::persisted_physical_logical_rows;
 
     use crate::engine_tests::jvm_producer_helper::fixture::prepare;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::producer_test_support::prepare_with_adapter;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::rewrite_payload_cost;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::rewrite_payload_cost;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::with_projection;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::with_projection;
 
     #[cfg(test)]
     use brokk_bifrost_core::cancellation::CancellationToken;
@@ -63,18 +63,18 @@ mod jvm_extraction_tests {
     #[cfg(test)]
     use brokk_bifrost_analysis::analyzer::resolution::rich_java_resolution_facts_for_test;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
+    use brokk_bifrost_store::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
 
-    #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::resolution_prepare::ResolutionInteriorPreparation;
-    #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::resolution_prepare::prepare_resolution_bundle_with_unit_keys;
-    #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid;
     #[cfg(test)]
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState;
     #[cfg(test)]
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
+    #[cfg(test)]
+    use brokk_bifrost_store::analyzer::store::resolution_prepare::ResolutionInteriorPreparation;
+    #[cfg(test)]
+    use brokk_bifrost_store::analyzer::store::resolution_prepare::prepare_resolution_bundle_with_unit_keys;
+    #[cfg(test)]
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid;
 
     #[cfg(test)]
     use brokk_bifrost_core::analyzer::model::Language;
@@ -91,7 +91,7 @@ mod jvm_extraction_tests {
         let temp = tempfile::tempdir().expect("test directory");
         let base = java_state(temp.path(), true);
         let projected = with_projection(&base);
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let generations = generations(&store);
         let published_oid = oid(b"rich primary and projection");
         let prepared = prepare_legacy_java(published_oid, projected, &generations, &[]);
@@ -109,7 +109,14 @@ mod jvm_extraction_tests {
             panic!("uncancelled resolution preparation must finish")
         };
         assert_eq!(
-            prepared.resolution.family_counts().len(),
+            prepared
+                .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+                .unwrap()
+                .resolution
+                .as_ref()
+                .expect("combined preparation includes resolution")
+                .family_counts()
+                .len(),
             RESOLUTION_MANIFEST_COUNT_COLUMNS.len()
         );
         for family in [
@@ -124,23 +131,68 @@ mod jvm_extraction_tests {
                 .position(|column| *column == family)
                 .expect("rich manifest family");
             assert!(
-                prepared.resolution.family_counts()[index] > 0,
+                prepared.store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>().unwrap().resolution.as_ref().expect("combined preparation includes resolution").family_counts()[index] > 0,
                 "rich producer must exercise {family} insertion"
             );
         }
         assert_eq!(prepared.fragment_count(), 2);
-        assert_eq!(prepared.resolution, *expected);
-        assert_eq!(prepared.additional[0].resolution, *expected);
-        let mut primary_manifest = ManifestSnapshot::expected(&prepared.resolution);
-        let mut projection_manifest =
-            ManifestSnapshot::expected(&prepared.additional[0].resolution);
-        let primary_estimate = prepared.resolution.payload_bytes() + PRIMARY.len();
-        let projection_estimate =
-            prepared.additional[0].resolution.payload_bytes() + PROJECTION.len();
+        assert_eq!(
+            prepared
+                .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+                .unwrap()
+                .resolution
+                .as_ref()
+                .expect("combined preparation includes resolution"),
+            expected.as_ref()
+        );
+        assert_eq!(
+            prepared
+                .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+                .unwrap()
+                .additional[0]
+                .resolution
+                .as_ref()
+                .expect("combined preparation includes resolution"),
+            expected.as_ref()
+        );
+        let mut primary_manifest = ManifestSnapshot::expected(
+            prepared
+                .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+                .unwrap()
+                .resolution
+                .as_ref()
+                .expect("combined preparation includes resolution"),
+        );
+        let mut projection_manifest = ManifestSnapshot::expected(
+            prepared
+                .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+                .unwrap()
+                .additional[0]
+                .resolution
+                .as_ref()
+                .expect("combined preparation includes resolution"),
+        );
+        let primary_estimate = prepared
+            .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+            .unwrap()
+            .resolution
+            .as_ref()
+            .expect("combined preparation includes resolution")
+            .payload_bytes()
+            + PRIMARY.len();
+        let projection_estimate = prepared
+            .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+            .unwrap()
+            .additional[0]
+            .resolution
+            .as_ref()
+            .expect("combined preparation includes resolution")
+            .payload_bytes()
+            + PROJECTION.len();
         let expected_rows = prepared.mutation_logical_rows();
         let expected_bytes = prepared.mutation_payload_bytes();
 
-        let stats = persist_one(&store, prepared);
+        let stats = persist_one(&store, prepared).unwrap();
 
         assert_eq!(stats.transactions, 1);
         assert_eq!(stats.committed_blobs, 1);
@@ -248,7 +300,7 @@ mod jvm_extraction_tests {
     fn complete_analysis_repairs_legacy_and_optional_rows_once_with_directional_ownership() {
         let temp = tempfile::tempdir().expect("test directory");
         let state = java_state(temp.path(), false);
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let generations = generations(&store);
 
         for count in [300, 301] {
@@ -271,7 +323,6 @@ mod jvm_extraction_tests {
                     &requests,
                     &generations,
                     Language::Java,
-                    None,
                 )
                 .expect("chunked complete-analysis carrier");
             assert_eq!(
@@ -327,7 +378,6 @@ mod jvm_extraction_tests {
                 &legacy_request,
                 &generations,
                 Language::Java,
-                None,
             )
             .expect("legacy complete-analysis predicate");
         assert_eq!(missing.len(), 1);
@@ -340,14 +390,14 @@ mod jvm_extraction_tests {
         persist_one(
             &store,
             prepare(legacy_oid, Arc::clone(&state), &generations, &[]),
-        );
+        )
+        .unwrap();
         assert!(
             store
                 .missing_published_complete_analysis_blob_keys_at_generations(
                     &legacy_request,
                     &generations,
                     Language::Java,
-                    None,
                 )
                 .unwrap()
                 .is_empty()
@@ -357,7 +407,8 @@ mod jvm_extraction_tests {
         persist_one(
             &store,
             prepare(absent_optional_oid, Arc::clone(&state), &generations, &[]),
-        );
+        )
+        .unwrap();
         let absent_optional_request = [CompleteAnalysisBlobRequest::new(
             brokk_bifrost_core::gitblob::BlobKey::unvaried(absent_optional_oid, PRIMARY),
             [PROJECTION.to_owned()],
@@ -368,7 +419,6 @@ mod jvm_extraction_tests {
                     &absent_optional_request,
                     &generations,
                     Language::Java,
-                    None,
                 )
                 .unwrap()
                 .is_empty(),
@@ -379,7 +429,8 @@ mod jvm_extraction_tests {
         persist_one(
             &store,
             prepare(optional_oid, with_projection(&state), &generations, &[]),
-        );
+        )
+        .unwrap();
         let optional_oid_text = optional_oid.to_string();
         store.conn.execute_fixture(move |conn| {
             conn.execute(
@@ -401,7 +452,6 @@ mod jvm_extraction_tests {
                 std::slice::from_ref(&owner_request),
                 &generations,
                 Language::Java,
-                None,
             )
             .unwrap();
         assert_eq!(missing.len(), 1);
@@ -417,16 +467,30 @@ mod jvm_extraction_tests {
             missing[0].required_existing_additional_storage_languages(),
         );
         assert_eq!(repaired.fragment_count(), 2);
-        assert_eq!(repaired.additional[0].lang(), PROJECTION);
-        assert!(repaired.additional[0].state().source.is_empty());
-        persist_one(&store, repaired);
+        assert_eq!(
+            repaired
+                .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+                .unwrap()
+                .additional[0]
+                .lang(),
+            PROJECTION
+        );
+        assert!(
+            repaired
+                .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+                .unwrap()
+                .additional[0]
+                .state()
+                .source
+                .is_empty()
+        );
+        persist_one(&store, repaired).unwrap();
         assert!(
             store
                 .missing_published_complete_analysis_blob_keys_at_generations(
                     std::slice::from_ref(&owner_request),
                     &generations,
                     Language::Java,
-                    None,
                 )
                 .unwrap()
                 .is_empty(),
@@ -458,7 +522,6 @@ mod jvm_extraction_tests {
                     &requests,
                     &generations,
                     Language::Java,
-                    None,
                 )
                 .unwrap();
             assert_eq!(missing.len(), 1);
@@ -475,7 +538,7 @@ mod jvm_extraction_tests {
     fn production_writer_stale_generation_and_epoch_are_typed_terminal_failures() {
         let temp = tempfile::tempdir().expect("test directory");
         let state = java_state(temp.path(), false);
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let generations = generations(&store);
         let published_oid = oid(b"production stale writer");
 
@@ -489,11 +552,13 @@ mod jvm_extraction_tests {
             )
             .expect("make producer epoch stale");
         });
-        let (outcomes, stats) = store.persist_prepared_blobs_with_cancellation(
-            vec![stale_epoch],
-            &CancellationToken::default(),
-            PersistBatchTargets::PRODUCTION,
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs_with_cancellation(
+                vec![stale_epoch],
+                &CancellationToken::default(),
+                PersistBatchTargets::PRODUCTION,
+            )
+            .unwrap();
         assert!(
             outcomes[0]
                 .error
@@ -518,11 +583,13 @@ mod jvm_extraction_tests {
             .expect("advance current generation");
         assert_ne!(generations[PRIMARY], newer_generation);
         let stale_generation = prepare(published_oid, state, &generations, &[]);
-        let (outcomes, stats) = store.persist_prepared_blobs_with_cancellation(
-            vec![stale_generation],
-            &CancellationToken::default(),
-            PersistBatchTargets::PRODUCTION,
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs_with_cancellation(
+                vec![stale_generation],
+                &CancellationToken::default(),
+                PersistBatchTargets::PRODUCTION,
+            )
+            .unwrap();
         assert!(
             outcomes[0]
                 .error
@@ -545,18 +612,20 @@ mod jvm_extraction_tests {
         let temp = tempfile::tempdir().expect("test directory");
         let state = java_state(temp.path(), false);
         let rich_state = java_state(temp.path(), true);
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let generations = generations(&store);
         let duplicate_oid = oid(b"duplicate production input");
         let good_oid = oid(b"good production input");
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            vec![
-                prepare(duplicate_oid, Arc::clone(&state), &generations, &[]),
-                prepare(good_oid, Arc::clone(&state), &generations, &[]),
-                prepare_legacy_java(duplicate_oid, rich_state, &generations, &[]),
-            ],
-            PersistBatchTargets::PRODUCTION,
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                vec![
+                    prepare(duplicate_oid, Arc::clone(&state), &generations, &[]),
+                    prepare(good_oid, Arc::clone(&state), &generations, &[]),
+                    prepare_legacy_java(duplicate_oid, rich_state, &generations, &[]),
+                ],
+                PersistBatchTargets::PRODUCTION,
+            )
+            .unwrap();
         assert_eq!(
             outcomes
                 .iter()
@@ -592,14 +661,14 @@ mod jvm_extraction_tests {
     fn production_writer_repairs_corrupt_payload_costs_on_retry() {
         let temp = tempfile::tempdir().expect("test directory");
         let state = java_state(temp.path(), false);
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let generation = store
             .ensure_language_epoch_value(PRIMARY, "resolution-payload-repair-v1")
             .expect("payload repair generation");
         let published_oid = oid(b"production payload repair");
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(published_oid, PRIMARY),
                 generation,
                 &JavaAdapter,
@@ -612,7 +681,7 @@ mod jvm_extraction_tests {
             rewrite_payload_cost(&store, published_oid, PRIMARY, corrupt);
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(published_oid, PRIMARY),
                     generation,
                     &JavaAdapter,
@@ -632,13 +701,14 @@ mod jvm_extraction_tests {
         let temp = tempfile::tempdir().expect("test directory");
         let state = java_state(temp.path(), false);
         let rich_state = java_state(temp.path(), true);
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let generations = generations(&store);
         let published_oid = oid(b"production replacement rollback");
         persist_one(
             &store,
             prepare(published_oid, Arc::clone(&state), &generations, &[]),
-        );
+        )
+        .unwrap();
         let first_manifest = manifest_snapshot(&store, published_oid, PRIMARY);
         let first_payload_cost = payload_cost(&store, published_oid, PRIMARY);
         let targets = PersistBatchTargets {
@@ -649,14 +719,19 @@ mod jvm_extraction_tests {
 
         let mut failed_replacement =
             prepare_legacy_java(published_oid, Arc::clone(&rich_state), &generations, &[]);
-        failed_replacement.inject_invalid_range_for_test();
+        failed_replacement =
+            brokk_bifrost_analysis::analyzer::store::inject_invalid_prepared_range_for_test(
+                failed_replacement,
+            )
+            .unwrap();
         let (outcomes, stats) =
-            brokk_bifrost_analysis::analyzer::store::test_support::repair_prepared_blobs(
+            brokk_bifrost_store::analyzer::store::test_support::repair_prepared_blobs(
                 &store,
                 vec![failed_replacement],
                 &CancellationToken::default(),
                 targets,
-            );
+            )
+            .unwrap();
         assert!(outcomes[0].error.is_some());
         assert_eq!(stats.failed_blobs, 1);
         assert_eq!(
@@ -672,12 +747,13 @@ mod jvm_extraction_tests {
         let cancelled_replacement =
             prepare_legacy_java(published_oid, rich_state, &generations, &[]);
         let (outcomes, stats) =
-            brokk_bifrost_analysis::analyzer::store::test_support::repair_prepared_blobs(
+            brokk_bifrost_store::analyzer::store::test_support::repair_prepared_blobs(
                 &store,
                 vec![cancelled_replacement],
                 &cancellation,
                 targets,
-            );
+            )
+            .unwrap();
         assert!(outcomes[0].error.is_some());
         assert!(cancellation.is_cancelled());
         assert_eq!(stats.failed_blobs, 1);
@@ -696,7 +772,7 @@ mod jvm_extraction_tests {
         let temp = tempfile::tempdir().expect("test directory");
         let state = java_state(temp.path(), false);
         let projected = with_projection(&state);
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let generations = generations(&store);
         let two_fragment_limits = PersistBatchTargets {
             max_blobs: 2,
@@ -704,7 +780,9 @@ mod jvm_extraction_tests {
             max_payload_bytes: usize::MAX,
         };
 
-        let (outcomes, stats) = store.persist_prepared_blobs(Vec::new(), two_fragment_limits);
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(Vec::new(), two_fragment_limits)
+            .unwrap();
         assert!(outcomes.is_empty());
         assert_eq!(stats, PersistBatchStats::default());
 
@@ -712,49 +790,62 @@ mod jvm_extraction_tests {
         let stats = persist_one(
             &store,
             prepare(one_oid, Arc::clone(&state), &generations, &[]),
-        );
+        )
+        .unwrap();
         assert_eq!((stats.transactions, stats.committed_fragments), (1, 1));
 
         let max_oid = oid(b"two fragment exact maximum");
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            vec![prepare(max_oid, Arc::clone(&projected), &generations, &[])],
-            two_fragment_limits,
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                vec![prepare(max_oid, Arc::clone(&projected), &generations, &[])],
+                two_fragment_limits,
+            )
+            .unwrap();
         assert!(outcomes[0].error.is_none());
         assert_eq!((stats.transactions, stats.committed_fragments), (1, 2));
 
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            vec![
-                prepare(
-                    oid(b"three fragments projected"),
-                    Arc::clone(&projected),
-                    &generations,
-                    &[],
-                ),
-                prepare(
-                    oid(b"three fragments primary"),
-                    Arc::clone(&state),
-                    &generations,
-                    &[],
-                ),
-            ],
-            two_fragment_limits,
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                vec![
+                    prepare(
+                        oid(b"three fragments projected"),
+                        Arc::clone(&projected),
+                        &generations,
+                        &[],
+                    ),
+                    prepare(
+                        oid(b"three fragments primary"),
+                        Arc::clone(&state),
+                        &generations,
+                        &[],
+                    ),
+                ],
+                two_fragment_limits,
+            )
+            .unwrap();
         assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
         assert_eq!((stats.transactions, stats.committed_fragments), (2, 3));
         assert_eq!(stats.peak_batch_fragments, 2);
 
         let exact_oid = oid(b"exact row and byte caps");
         let exact = prepare(exact_oid, Arc::clone(&projected), &generations, &[]);
-        let exact_expected_fragment_rows =
-            vec![exact.logical_rows(), exact.additional[0].logical_rows()];
+        let exact_expected_fragment_rows = vec![
+            exact.logical_rows(),
+            exact
+                .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+                .unwrap()
+                .additional[0]
+                .logical_rows(),
+        ];
         let exact_expected_rows = exact.mutation_logical_rows();
         let exact_limits = PersistBatchTargets {
             max_blobs: exact.fragment_count(),
             max_rows: exact_expected_rows,
             max_payload_bytes: exact.mutation_payload_bytes(),
         };
-        let (outcomes, stats) = store.persist_prepared_blobs(vec![exact], exact_limits);
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(vec![exact], exact_limits)
+            .unwrap();
         assert!(outcomes[0].error.is_none());
         assert_eq!(stats.transactions, 1);
         let physical_fragment_rows = persisted_physical_logical_rows(
@@ -797,13 +888,15 @@ mod jvm_extraction_tests {
         ] {
             let oversized_oid = oid(label);
             let peer_oid = oid([label, b"peer"].concat());
-            let (outcomes, stats) = store.persist_prepared_blobs(
-                vec![
-                    prepare(oversized_oid, Arc::clone(&projected), &generations, &[]),
-                    prepare(peer_oid, Arc::clone(&state), &generations, &[]),
-                ],
-                limits,
-            );
+            let (outcomes, stats) = store
+                .persist_prepared_blobs(
+                    vec![
+                        prepare(oversized_oid, Arc::clone(&projected), &generations, &[]),
+                        prepare(peer_oid, Arc::clone(&state), &generations, &[]),
+                    ],
+                    limits,
+                )
+                .unwrap();
             assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
             assert_eq!(
                 stats.transactions, 2,
@@ -847,20 +940,22 @@ mod jvm_extraction_tests {
         let cancelled_oid = oid(b"cancelled combined envelope");
         let starts = store.parsed_blob_transaction_starts_for_test();
         let cancellation = CancellationToken::cancel_after_checks_for_test(4);
-        let (mut outcomes, stats) = store.persist_prepared_blobs_with_cancellation(
-            vec![prepare(
-                cancelled_oid,
-                Arc::clone(&projected),
-                &generations,
-                &[],
-            )],
-            &cancellation,
-            PersistBatchTargets {
-                max_blobs: 1,
-                max_rows: 1,
-                max_payload_bytes: 1,
-            },
-        );
+        let (mut outcomes, stats) = store
+            .persist_prepared_blobs_with_cancellation(
+                vec![prepare(
+                    cancelled_oid,
+                    Arc::clone(&projected),
+                    &generations,
+                    &[],
+                )],
+                &cancellation,
+                PersistBatchTargets {
+                    max_blobs: 1,
+                    max_rows: 1,
+                    max_payload_bytes: 1,
+                },
+            )
+            .unwrap();
         assert!(outcomes[0].error.is_some());
         assert!(cancellation.is_cancelled());
         assert_eq!(stats.failed_fragments, 2);
@@ -882,22 +977,27 @@ mod jvm_extraction_tests {
                 .unwrap()
         );
         let cancelled = outcomes.pop().expect("cancelled outcome").prepared;
-        let retry = persist_one(&store, cancelled);
+        let retry = persist_one(&store, cancelled).unwrap();
         assert_eq!(retry.committed_fragments, 2);
 
         let good_a_oid = oid(b"bisection good a");
         let bad_oid = oid(b"bisection bad combined envelope");
         let good_b_oid = oid(b"bisection good b");
         let mut bad = prepare(bad_oid, Arc::clone(&projected), &generations, &[]);
-        bad.additional[0].inject_invalid_range_for_test();
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            vec![
-                prepare(good_a_oid, Arc::clone(&state), &generations, &[]),
-                bad,
-                prepare(good_b_oid, Arc::clone(&state), &generations, &[]),
-            ],
-            PersistBatchTargets::PRODUCTION,
-        );
+        bad = brokk_bifrost_analysis::analyzer::store::mutate_prepared_blob_for_test(bad, |rows| {
+            rows.additional[0].inject_invalid_range_for_test()
+        })
+        .unwrap();
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                vec![
+                    prepare(good_a_oid, Arc::clone(&state), &generations, &[]),
+                    bad,
+                    prepare(good_b_oid, Arc::clone(&state), &generations, &[]),
+                ],
+                PersistBatchTargets::PRODUCTION,
+            )
+            .unwrap();
         assert_eq!(
             outcomes
                 .iter()
@@ -935,7 +1035,7 @@ mod jvm_extraction_tests {
                 ))
                 .unwrap()
         );
-        let retry = persist_one(&store, prepare(bad_oid, projected, &generations, &[]));
+        let retry = persist_one(&store, prepare(bad_oid, projected, &generations, &[])).unwrap();
         assert_eq!(retry.committed_fragments, 2);
     }
     #[cfg(test)]
@@ -943,7 +1043,10 @@ mod jvm_extraction_tests {
         let file = ProjectFile::new(root.to_path_buf(), "src/Model.java");
         file.write("package demo; class Model { int value; }\n")
             .expect("write Java source");
-        let source = file.read_to_string().expect("read Java source");
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let adapter = JavaAdapter;
         let mut parser = Parser::new();
         parser
@@ -1019,7 +1122,7 @@ mod jvm_extraction_tests {
     #[test]
     fn neutral_lookup_requests_round_trip_source_references_without_changing_bindings() {
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionIdentifierRole;
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let source = "class Model { int value; int read() { return value; } }";
         let content = oid(source);
         let generation = store
@@ -1078,7 +1181,7 @@ mod jvm_extraction_tests {
             .collect::<std::collections::BTreeSet<_>>();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(content, "java"),
                 generation,
                 &JavaAdapter,

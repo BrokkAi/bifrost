@@ -7,28 +7,31 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::str::FromStr;
 
-use brokk_bifrost_analysis::analyzer::identifier::{define_identifier, is_lower_alphanumeric};
 pub use brokk_bifrost_analysis::analyzer::semantic::ValueTypePredicate;
 use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelProvenance;
-use brokk_bifrost_analysis::analyzer::usages::{ReferenceKind, UsageHitKind, UsageHitSurface};
-use brokk_bifrost_analysis::schema_version::SchemaVersionResolution;
-use brokk_bifrost_flow::dataflow::UnmodeledCallBehavior;
-use brokk_bifrost_flow::flow_state::{FlowRelation, FlowStateAxis};
-use brokk_bifrost_rql::structural::CodeQuery;
-use brokk_bifrost_rql::structural::materialization::{DeclarationOrigin, GenerationKind};
-use brokk_bifrost_rql::structural::occurrences::{Namespace, OccurrenceClass, OccurrenceRole};
-use brokk_bifrost_rql::structural::rewrite_path::RewriteDomainKind;
-use brokk_bifrost_rql::structural::{
+use brokk_bifrost_analysis::analyzer::structural::materialization::{
+    DeclarationOrigin, GenerationKind,
+};
+use brokk_bifrost_analysis::analyzer::structural::occurrences::{
+    Namespace, OccurrenceClass, OccurrenceRole,
+};
+use brokk_bifrost_analysis::analyzer::structural::rewrite_path::RewriteDomainKind;
+use brokk_bifrost_analysis::analyzer::structural::{
     BoundaryStatus, OwnerRelation, PrecedenceTier, RouteHopKind, SiteClass,
 };
+use brokk_bifrost_analysis::analyzer::usages::{ReferenceKind, UsageHitKind, UsageHitSurface};
+use brokk_bifrost_analysis::schema_version::SchemaVersionResolution;
+use brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior;
+use brokk_bifrost_flow_lib::flow_state::{FlowRelation, FlowStateAxis};
+use brokk_bifrost_rql_api::query::CodeQuery;
 
 use super::identity::EndpointSetSemanticHash;
 
 // #11466: catalog return-value ports preserve optional typed component paths.
-pub const POLICY_DOCUMENT_SCHEMA_VERSION: u32 = 2;
+// Version 5 adds resolved-value access vocabulary without changing older catalogs.
+pub const POLICY_DOCUMENT_SCHEMA_VERSION: u32 = 5;
 
 /// First catalog schema that can represent projected return ports.
 pub(crate) const PROJECTED_RETURN_VALUE_CATALOG_SCHEMA_VERSION: u32 = 2;
@@ -94,6 +97,12 @@ pub struct PolicyDefinition {
     pub completion_on_depth_bound_reached: bool,
     pub classification: Option<PolicyClassificationSpec>,
     pub report: PolicyReportOptions,
+}
+
+impl PolicyDefinition {
+    pub fn barrier_out_at_sinks(&self) -> bool {
+        matches!(&self.analysis, PolicyAnalysis::Match { spec } if spec.barrier_out_at_sinks)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -214,26 +223,7 @@ pub const FLOW_SET_SEGMENTS: TaintSetSegments = TaintSetSegments {
 /// shared endpoint model requires a non-empty category set.
 pub const FLOW_INTERNAL_CATEGORY: &str = "flow.value";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PolicyAnalysisType {
-    Match,
-    Taint,
-    Typestate,
-    Assertion,
-    Flow,
-}
-
-impl PolicyAnalysisType {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Match => "match",
-            Self::Taint => "taint",
-            Self::Typestate => "typestate",
-            Self::Assertion => "assertion",
-            Self::Flow => "flow",
-        }
-    }
-}
+pub use brokk_bifrost_policy_api::PolicyAnalysisType;
 
 /// One subject selector plus the independent occurrence invariants evaluated at
 /// every node it captures.
@@ -305,6 +295,7 @@ pub enum ResolvedPolicyLocatorKind {
 /// workspace source identities need no activation payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPolicyLocator {
+    pub callable_name: Option<String>,
     pub role: ResolvedPolicyLocatorRole,
     pub kind: ResolvedPolicyLocatorKind,
     pub identity: String,
@@ -516,15 +507,15 @@ pub enum RowPredicateOp {
 impl RowPredicateOp {
     pub const fn label(self) -> &'static str {
         let operator = match self {
-            Self::Eq => brokk_bifrost_rql::query::QueryRowPredicateOp::Eq,
-            Self::Ne => brokk_bifrost_rql::query::QueryRowPredicateOp::Ne,
-            Self::Lt => brokk_bifrost_rql::query::QueryRowPredicateOp::Lt,
-            Self::Le => brokk_bifrost_rql::query::QueryRowPredicateOp::Le,
-            Self::Gt => brokk_bifrost_rql::query::QueryRowPredicateOp::Gt,
-            Self::Ge => brokk_bifrost_rql::query::QueryRowPredicateOp::Ge,
-            Self::IsNull => brokk_bifrost_rql::query::QueryRowPredicateOp::IsNull,
-            Self::IsNotNull => brokk_bifrost_rql::query::QueryRowPredicateOp::IsNotNull,
-            Self::In => brokk_bifrost_rql::query::QueryRowPredicateOp::In,
+            Self::Eq => brokk_bifrost_rql_api::query::QueryRowPredicateOp::Eq,
+            Self::Ne => brokk_bifrost_rql_api::query::QueryRowPredicateOp::Ne,
+            Self::Lt => brokk_bifrost_rql_api::query::QueryRowPredicateOp::Lt,
+            Self::Le => brokk_bifrost_rql_api::query::QueryRowPredicateOp::Le,
+            Self::Gt => brokk_bifrost_rql_api::query::QueryRowPredicateOp::Gt,
+            Self::Ge => brokk_bifrost_rql_api::query::QueryRowPredicateOp::Ge,
+            Self::IsNull => brokk_bifrost_rql_api::query::QueryRowPredicateOp::IsNull,
+            Self::IsNotNull => brokk_bifrost_rql_api::query::QueryRowPredicateOp::IsNotNull,
+            Self::In => brokk_bifrost_rql_api::query::QueryRowPredicateOp::In,
         };
         operator.label()
     }
@@ -870,7 +861,7 @@ impl ResolutionAssert {
     /// assert for which no tier can, so the evaluator never runs a comparison
     /// whose verdict was fixed before it saw a row.
     pub fn is_satisfiable(&self) -> bool {
-        brokk_bifrost_rql::structural::ALL_PRECEDENCE_TIERS
+        brokk_bifrost_analysis::analyzer::structural::ALL_PRECEDENCE_TIERS
             .iter()
             .any(|tier| self.accepts(*tier))
     }
@@ -1394,7 +1385,7 @@ fn with_usage_surface_expectation(
         Some(surface) => format!(
             "{} on the {} surface",
             base.as_ref(),
-            brokk_bifrost_rql::schema::usage_surface_label(surface)
+            brokk_bifrost_rql_api::query::schema::usage_surface_label(surface)
         ),
         None => base.as_ref().to_string(),
     }
@@ -1461,10 +1452,10 @@ impl EdgeClassConstraint {
             ),
             Self::Kind { require, forbid } => (
                 joined(require, |value| {
-                    brokk_bifrost_rql::schema::reference_kind_label(*value)
+                    brokk_bifrost_rql_api::query::schema::reference_kind_label(*value)
                 }),
                 joined(forbid, |value| {
-                    brokk_bifrost_rql::schema::reference_kind_label(*value)
+                    brokk_bifrost_rql_api::query::schema::reference_kind_label(*value)
                 }),
             ),
         };
@@ -1529,64 +1520,20 @@ pub struct PolicyMetadata {
     pub tags: Vec<String>,
     /// A bounded authored explanation that this policy selects only proven rows.
     pub proven_subset_reason: Option<String>,
+    pub certainty_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicyMessageSpec {
-    Static { text: String },
-    Generated { relation: GeneratedRelation },
-}
+pub use brokk_bifrost_policy_api::{
+    GeneratedRelation, PolicyLevel, PolicyMessageSpec, PolicySeveritySpec,
+};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GeneratedRelation {
-    CanReach,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicySeveritySpec {
-    Fixed { level: PolicyLevel },
-    Unrated,
-    Cvss { when_unscored: FindingSeverity },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PolicyLevel {
-    Note,
-    Warning,
-    Error,
-}
-
-impl PolicyLevel {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Note => "note",
-            Self::Warning => "warning",
-            Self::Error => "error",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FindingSeverity {
-    Unrated,
-    Note,
-    Warning,
-    Error,
-}
-
-impl FindingSeverity {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Unrated => "unrated",
-            Self::Note => "note",
-            Self::Warning => "warning",
-            Self::Error => "error",
-        }
-    }
-}
+pub use brokk_bifrost_policy_api::FindingSeverity;
 
 #[derive(Debug, Clone)]
 pub struct MatchPolicySpec {
+    /// Stop pointer invalidation witnesses after their first reached sink on each path.
+    /// The sink set is source independent; omission preserves ordinary propagation.
+    pub barrier_out_at_sinks: bool,
     pub selector: PolicySelector,
     pub guards: PolicyGuardConfiguration,
 }
@@ -1663,52 +1610,7 @@ pub struct MatchEndpointDefinition {
     pub supersedes: Vec<EndpointId>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EndpointRole {
-    Source,
-    Sink,
-}
-
-impl EndpointRole {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Source => "source",
-            Self::Sink => "sink",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicyEndpointBinding {
-    MatchedValue,
-    Receiver,
-    ReturnValue {
-        path: Option<brokk_bifrost_analysis::analyzer::semantic_model::SummaryEndpointPath>,
-    },
-    ResultIndex {
-        index: u32,
-    },
-    ArgumentIndex {
-        index: u32,
-    },
-    ArgumentName {
-        name: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EndpointTaintSemantics {
-    Source {
-        labels: Vec<TaintLabel>,
-        threat_model: Option<TaintThreatModel>,
-        evidence: Option<TaintSourceEvidence>,
-    },
-    Sink {
-        accepts: Vec<TaintLabel>,
-        tags: Vec<TaintTag>,
-        impacts: Vec<TaintImpact>,
-    },
-}
+pub use brokk_bifrost_policy_api::{EndpointRole, EndpointTaintSemantics, PolicyEndpointBinding};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyReportOptions {
@@ -1756,28 +1658,7 @@ impl MayMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum TaintThreatModel {
-    Remote,
-    CommandArgs,
-    Environment,
-    Stdin,
-    File,
-    Database,
-}
-
-impl TaintThreatModel {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Remote => "remote",
-            Self::CommandArgs => "commandargs",
-            Self::Environment => "environment",
-            Self::Stdin => "stdin",
-            Self::File => "file",
-            Self::Database => "database",
-        }
-    }
-}
+pub use brokk_bifrost_policy_api::TaintThreatModel;
 
 /// A secondary taint configuration whose demand is supplied by the primary
 /// policy's exact sink binding. It deliberately has no sink selectors.
@@ -1958,54 +1839,9 @@ pub struct MatchDirectoryRef {
     pub manifest_sha256: Option<MatchSetManifestHash>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DirectoryScope {
-    Direct,
-    Recursive,
-}
+pub use brokk_bifrost_policy_api::{CategoryPredicate, DirectoryScope};
 
-impl DirectoryScope {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Direct => "direct",
-            Self::Recursive => "recursive",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CategoryPredicate {
-    Any { categories: Vec<PolicyCategoryId> },
-    All { categories: Vec<PolicyCategoryId> },
-}
-
-impl CategoryPredicate {
-    pub(crate) fn matches_categories(&self, categories: &[PolicyCategoryId]) -> bool {
-        match self {
-            Self::Any {
-                categories: expected,
-            } => expected
-                .iter()
-                .any(|category| categories.contains(category)),
-            Self::All {
-                categories: expected,
-            } => expected
-                .iter()
-                .all(|category| categories.contains(category)),
-        }
-    }
-}
-
-pub(crate) fn is_valid_namespaced_identifier(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    !bytes.is_empty()
-        && is_lower_alphanumeric(bytes[0])
-        && is_lower_alphanumeric(bytes[bytes.len() - 1])
-        && bytes
-            .iter()
-            .copied()
-            .all(|byte| is_lower_alphanumeric(byte) || matches!(byte, b'.' | b'-' | b'_'))
-}
+pub(crate) use brokk_bifrost_policy_api::is_valid_namespaced_identifier;
 
 #[derive(Debug, Clone)]
 pub struct FindingCombinationSpec {
@@ -2054,9 +1890,8 @@ pub enum PolicyPort {
     ArgumentName {
         name: String,
     },
-    /// One named field of a call-port base object, accepted only as an
-    /// external-model transfer write destination (#2691). The base is an
-    /// argument or the receiver; the decoder enforces both restrictions.
+    /// One named field of an argument used as a sink, or of an argument or
+    /// receiver used as an external-model transfer write destination.
     FieldOf {
         base: Box<PolicyPort>,
         name: String,
@@ -2075,49 +1910,7 @@ pub struct TaintSourceSpec {
     pub evidence: Option<TaintSourceEvidence>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaintSourceEvidence {
-    pub trust_boundary: Option<TaintTrustBoundary>,
-    pub system_entry: Option<TaintSystemEntry>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TaintTrustBoundary {
-    External,
-    Internal,
-    SameTrustZone,
-}
-
-impl TaintTrustBoundary {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::External => "external",
-            Self::Internal => "internal",
-            Self::SameTrustZone => "same_trust_zone",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TaintSystemEntry {
-    VulnerableSystemNetworkStack,
-    DownloadedArtifact,
-    LocalInput,
-    AdjacentNetwork,
-    Physical,
-}
-
-impl TaintSystemEntry {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::VulnerableSystemNetworkStack => "vulnerable_system_network_stack",
-            Self::DownloadedArtifact => "downloaded_artifact",
-            Self::LocalInput => "local_input",
-            Self::AdjacentNetwork => "adjacent_network",
-            Self::Physical => "physical",
-        }
-    }
-}
+pub use brokk_bifrost_policy_api::{TaintSourceEvidence, TaintSystemEntry, TaintTrustBoundary};
 
 #[derive(Debug, Clone)]
 pub struct TaintSinkSpec {
@@ -2391,14 +2184,23 @@ pub struct TaintStoreReadSpec {
 }
 
 /// One framework-invoked entry point (#2692): the selected procedure
-/// declarations are analysis roots whose bound formal parameter carries the
-/// declared labels on entry, with no analyzed caller required.
+/// declarations assert body execution, optionally with a formal parameter
+/// carrying declared labels on entry, with no analyzed caller required.
 #[derive(Debug, Clone)]
 pub struct TaintEntryPointSpec {
     pub id: TaintEntryId,
     pub selector: PolicySelector,
-    pub parameter: PolicyPort,
-    pub labels: Vec<TaintLabel>,
+    pub binding: TaintEntryPointBinding,
+}
+
+/// Entry asserts body execution independently of any tainted value.
+#[derive(Debug, Clone)]
+pub enum TaintEntryPointBinding {
+    ExecutionRoot,
+    ParameterSource {
+        parameter: PolicyPort,
+        labels: Vec<TaintLabel>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -2493,42 +2295,7 @@ pub struct OnUnknownSpec {
     pub verdict: UnknownVerdict,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum UnknownVerdict {
-    /// Retain the findings, publish the inconclusive completion with its typed
-    /// reasons, and let the batch exit unreliable. The fail-safe default.
-    #[default]
-    Abstain,
-    /// Retain the same findings and the same inconclusive completion, mark the
-    /// run so a reader knows its findings are unreliable, and let the batch
-    /// exit on the findings alone.
-    WarnUnreliable,
-    /// Treat the blocked verdict as a gate failure at the policy's own
-    /// severity, and say in a diagnostic which unknown caused it.
-    FailClosed,
-    /// Publish explicit may evidence as possible findings without discharging
-    /// coverage obligations. Existing flow and taint publication is unchanged.
-    TreatMayAsFinding,
-}
-
-impl UnknownVerdict {
-    /// The one spelling this verdict has: authored source, canonical policy
-    /// projection, and report JSON all use it.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Abstain => "abstain",
-            Self::WarnUnreliable => "warn-unreliable",
-            Self::FailClosed => "fail-closed",
-            Self::TreatMayAsFinding => "treat-may-as-finding",
-        }
-    }
-}
-
-impl fmt::Display for UnknownVerdict {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.label())
-    }
-}
+pub use brokk_bifrost_policy_api::UnknownVerdict;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum InconclusivePolicy {
@@ -2616,45 +2383,7 @@ pub enum TypestateCallBinding {
     ArgumentName { name: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PolicySemanticEvent {
-    NormalProcedureExit { scope: TypestateExitScope },
-    ExceptionalProcedureExit { scope: TypestateExitScope },
-    SuspensionBoundary { scope: TypestateExitScope },
-}
-
-impl PolicySemanticEvent {
-    /// The stable snake_case tag, byte-identical to the canonical projection.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::NormalProcedureExit { .. } => "normal_procedure_exit",
-            Self::ExceptionalProcedureExit { .. } => "exceptional_procedure_exit",
-            Self::SuspensionBoundary { .. } => "suspension_boundary",
-        }
-    }
-
-    pub const fn scope(self) -> TypestateExitScope {
-        match self {
-            Self::NormalProcedureExit { scope }
-            | Self::ExceptionalProcedureExit { scope }
-            | Self::SuspensionBoundary { scope } => scope,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TypestateExitScope {
-    AnalysisRoot,
-}
-
-impl TypestateExitScope {
-    /// The stable snake_case tag, byte-identical to the canonical projection.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AnalysisRoot => "analysis_root",
-        }
-    }
-}
+pub use brokk_bifrost_policy_api::{PolicySemanticEvent, TypestateExitScope};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypestateTransitionSpec {
@@ -2684,25 +2413,7 @@ pub enum TypestateTerminalTrigger {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EndpointObservationPhase {
-    AtMatch,
-    BeforeCall,
-    AfterNormalReturn,
-    AfterExceptionalReturn,
-}
-
-impl EndpointObservationPhase {
-    /// The stable snake_case tag, byte-identical to the canonical projection.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AtMatch => "at_match",
-            Self::BeforeCall => "before_call",
-            Self::AfterNormalReturn => "after_normal_return",
-            Self::AfterExceptionalReturn => "after_exceptional_return",
-        }
-    }
-}
+pub use brokk_bifrost_policy_api::EndpointObservationPhase;
 
 #[derive(Debug, Clone)]
 pub struct PolicyClassificationSpec {
@@ -2776,18 +2487,11 @@ pub struct CvssPolicySpec {
     pub metric_rules: Vec<CvssMetricRule>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CvssVersion {
-    V4_0,
-}
-
-impl CvssVersion {
-    pub const fn wire_label(self) -> &'static str {
-        match self {
-            Self::V4_0 => "4.0",
-        }
-    }
-}
+pub use brokk_bifrost_policy_api::{
+    CvssBaseMetric, CvssEnvironmentalOrSupplementalMetric, CvssEvidenceScope, CvssMetric,
+    CvssMetricValue, CvssMetricValueToken, CvssSystemScope, CvssThreatMetric, CvssVersion,
+    InvalidCvssMetricValue,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CvssEmitPolicy {
@@ -2962,268 +2666,6 @@ pub enum CvssEvidencePredicate {
 pub enum PolicyCvssBasis {
     PolicyAssertion,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CvssSystemScope {
-    VulnerableSystem,
-    SubsequentSystem,
-}
-
-impl CvssSystemScope {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::VulnerableSystem => "vulnerable_system",
-            Self::SubsequentSystem => "subsequent_system",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CvssEvidenceScope {
-    Global,
-    System { system: CvssSystemScope },
-}
-
-impl CvssEvidenceScope {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Global => "global",
-            Self::System { system } => system.label(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CvssBaseMetric {
-    Av,
-    Ac,
-    At,
-    Pr,
-    Ui,
-    Vc,
-    Vi,
-    Va,
-    Sc,
-    Si,
-    Sa,
-}
-
-impl CvssBaseMetric {
-    pub const fn first_label(self) -> &'static str {
-        match self {
-            Self::Av => "AV",
-            Self::Ac => "AC",
-            Self::At => "AT",
-            Self::Pr => "PR",
-            Self::Ui => "UI",
-            Self::Vc => "VC",
-            Self::Vi => "VI",
-            Self::Va => "VA",
-            Self::Sc => "SC",
-            Self::Si => "SI",
-            Self::Sa => "SA",
-        }
-    }
-
-    pub const fn required_scope(self) -> CvssEvidenceScope {
-        match self {
-            Self::Av
-            | Self::Ac
-            | Self::At
-            | Self::Pr
-            | Self::Ui
-            | Self::Vc
-            | Self::Vi
-            | Self::Va => CvssEvidenceScope::System {
-                system: CvssSystemScope::VulnerableSystem,
-            },
-            Self::Sc | Self::Si | Self::Sa => CvssEvidenceScope::System {
-                system: CvssSystemScope::SubsequentSystem,
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CvssThreatMetric {
-    E,
-}
-
-impl CvssThreatMetric {
-    pub const fn first_label(self) -> &'static str {
-        match self {
-            Self::E => "E",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CvssEnvironmentalOrSupplementalMetric {
-    Cr,
-    Ir,
-    Ar,
-    Mav,
-    Mac,
-    Mat,
-    Mpr,
-    Mui,
-    Mvc,
-    Mvi,
-    Mva,
-    Msc,
-    Msi,
-    Msa,
-    S,
-    Au,
-    R,
-    V,
-    Re,
-    U,
-}
-
-impl CvssEnvironmentalOrSupplementalMetric {
-    pub const fn first_label(self) -> &'static str {
-        match self {
-            Self::Cr => "CR",
-            Self::Ir => "IR",
-            Self::Ar => "AR",
-            Self::Mav => "MAV",
-            Self::Mac => "MAC",
-            Self::Mat => "MAT",
-            Self::Mpr => "MPR",
-            Self::Mui => "MUI",
-            Self::Mvc => "MVC",
-            Self::Mvi => "MVI",
-            Self::Mva => "MVA",
-            Self::Msc => "MSC",
-            Self::Msi => "MSI",
-            Self::Msa => "MSA",
-            Self::S => "S",
-            Self::Au => "AU",
-            Self::R => "R",
-            Self::V => "V",
-            Self::Re => "RE",
-            Self::U => "U",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CvssMetric {
-    Base {
-        metric: CvssBaseMetric,
-    },
-    Threat {
-        metric: CvssThreatMetric,
-    },
-    EnvironmentalOrSupplemental {
-        metric: CvssEnvironmentalOrSupplementalMetric,
-    },
-}
-
-impl CvssMetric {
-    pub const fn first_label(self) -> &'static str {
-        match self {
-            Self::Base { metric } => metric.first_label(),
-            Self::Threat { metric } => metric.first_label(),
-            Self::EnvironmentalOrSupplemental { metric } => metric.first_label(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CvssMetricValueToken {
-    X,
-    N,
-    A,
-    L,
-    P,
-    H,
-    M,
-    U,
-    S,
-    Y,
-    I,
-    D,
-    C,
-    Clear,
-    Green,
-    Amber,
-    Red,
-}
-
-impl CvssMetricValueToken {
-    pub const fn first_label(self) -> &'static str {
-        match self {
-            Self::X => "X",
-            Self::N => "N",
-            Self::A => "A",
-            Self::L => "L",
-            Self::P => "P",
-            Self::H => "H",
-            Self::M => "M",
-            Self::U => "U",
-            Self::S => "S",
-            Self::Y => "Y",
-            Self::I => "I",
-            Self::D => "D",
-            Self::C => "C",
-            Self::Clear => "Clear",
-            Self::Green => "Green",
-            Self::Amber => "Amber",
-            Self::Red => "Red",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CvssMetricValue {
-    metric: CvssMetric,
-    token: CvssMetricValueToken,
-}
-
-impl CvssMetricValue {
-    pub fn try_new(
-        metric: CvssMetric,
-        token: CvssMetricValueToken,
-    ) -> Result<Self, InvalidCvssMetricValue> {
-        if cvss_token_is_legal(metric, token) {
-            Ok(Self { metric, token })
-        } else {
-            Err(InvalidCvssMetricValue { metric, token })
-        }
-    }
-
-    pub const fn metric(self) -> CvssMetric {
-        self.metric
-    }
-
-    pub const fn token(self) -> CvssMetricValueToken {
-        self.token
-    }
-
-    pub const fn first_label(self) -> &'static str {
-        self.token.first_label()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidCvssMetricValue {
-    pub metric: CvssMetric,
-    pub token: CvssMetricValueToken,
-}
-
-impl fmt::Display for InvalidCvssMetricValue {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "CVSS value {:?} is not legal for metric {:?}",
-            self.token, self.metric
-        )
-    }
-}
-
-impl std::error::Error for InvalidCvssMetricValue {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidCvssMetricRule {
@@ -3469,67 +2911,6 @@ fn validate_required_policy_text(value: &str) -> Result<(), InvalidPolicyText> {
     Ok(())
 }
 
-const fn cvss_token_is_legal(metric: CvssMetric, token: CvssMetricValueToken) -> bool {
-    use CvssBaseMetric as B;
-    use CvssEnvironmentalOrSupplementalMetric as ES;
-    use CvssMetric::{Base, EnvironmentalOrSupplemental, Threat};
-    use CvssMetricValueToken as T;
-
-    match metric {
-        Base { metric: B::Av } => matches!(token, T::N | T::A | T::L | T::P),
-        Base { metric: B::Ac } => matches!(token, T::L | T::H),
-        Base { metric: B::At } => matches!(token, T::N | T::P),
-        Base { metric: B::Pr } => matches!(token, T::N | T::L | T::H),
-        Base { metric: B::Ui } => matches!(token, T::N | T::P | T::A),
-        Base {
-            metric: B::Vc | B::Vi | B::Va | B::Sc | B::Si | B::Sa,
-        } => matches!(token, T::H | T::L | T::N),
-        Threat { .. } => matches!(token, T::X | T::A | T::P | T::U),
-        EnvironmentalOrSupplemental {
-            metric: ES::Cr | ES::Ir | ES::Ar,
-        } => matches!(token, T::X | T::H | T::M | T::L),
-        EnvironmentalOrSupplemental { metric: ES::Mav } => {
-            matches!(token, T::X | T::N | T::A | T::L | T::P)
-        }
-        EnvironmentalOrSupplemental { metric: ES::Mac } => {
-            matches!(token, T::X | T::L | T::H)
-        }
-        EnvironmentalOrSupplemental { metric: ES::Mat } => {
-            matches!(token, T::X | T::N | T::P)
-        }
-        EnvironmentalOrSupplemental { metric: ES::Mpr } => {
-            matches!(token, T::X | T::N | T::L | T::H)
-        }
-        EnvironmentalOrSupplemental { metric: ES::Mui } => {
-            matches!(token, T::X | T::N | T::P | T::A)
-        }
-        EnvironmentalOrSupplemental {
-            metric: ES::Mvc | ES::Mvi | ES::Mva | ES::Msc,
-        } => matches!(token, T::X | T::H | T::L | T::N),
-        EnvironmentalOrSupplemental {
-            metric: ES::Msi | ES::Msa,
-        } => matches!(token, T::X | T::S | T::H | T::L | T::N),
-        EnvironmentalOrSupplemental { metric: ES::S } => {
-            matches!(token, T::X | T::N | T::P)
-        }
-        EnvironmentalOrSupplemental { metric: ES::Au } => {
-            matches!(token, T::X | T::N | T::Y)
-        }
-        EnvironmentalOrSupplemental { metric: ES::R } => {
-            matches!(token, T::X | T::A | T::U | T::I)
-        }
-        EnvironmentalOrSupplemental { metric: ES::V } => {
-            matches!(token, T::X | T::D | T::C)
-        }
-        EnvironmentalOrSupplemental { metric: ES::Re } => {
-            matches!(token, T::X | T::L | T::M | T::H)
-        }
-        EnvironmentalOrSupplemental { metric: ES::U } => {
-            matches!(token, T::X | T::Clear | T::Green | T::Amber | T::Red)
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyEvidenceRef {
     PolicySelf,
@@ -3537,8 +2918,7 @@ pub enum PolicyEvidenceRef {
     Selector { path: PolicySelectorPath },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PolicySelectorPath(Box<str>);
+pub use brokk_bifrost_policy_api::{PolicySelectorPath, PolicySelectorPathError};
 
 /// The key that matches an event's file reference to its loaded selector.
 /// Inline selectors hash this spelling into policy identity, so decoding uses it too.
@@ -3560,88 +2940,6 @@ pub(crate) fn typestate_transfer_selector_path(id: &TypestateEventId) -> String 
 
 pub(crate) fn json_pointer_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
-}
-
-impl PolicySelectorPath {
-    pub fn new(path: impl AsRef<str>) -> Result<Self, PolicySelectorPathError> {
-        let path = path.as_ref();
-        validate_selector_path(path)?;
-        Ok(Self(path.into()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for PolicySelectorPath {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for PolicySelectorPath {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl FromStr for PolicySelectorPath {
-    type Err = PolicySelectorPathError;
-
-    fn from_str(path: &str) -> Result<Self, Self::Err> {
-        Self::new(path)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicySelectorPathError {
-    Empty,
-    MissingLeadingSlash,
-    EmptySegment,
-    InvalidEscape,
-    ControlCharacter,
-}
-
-impl fmt::Display for PolicySelectorPathError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::Empty => "policy selector path must not be empty",
-            Self::MissingLeadingSlash => "policy selector path must begin with `/`",
-            Self::EmptySegment => "policy selector path must not contain an empty segment",
-            Self::InvalidEscape => {
-                "policy selector path must use only JSON Pointer escapes `~0` and `~1`"
-            }
-            Self::ControlCharacter => "policy selector path must not contain control characters",
-        };
-        formatter.write_str(message)
-    }
-}
-
-impl std::error::Error for PolicySelectorPathError {}
-
-fn validate_selector_path(path: &str) -> Result<(), PolicySelectorPathError> {
-    if path.is_empty() {
-        return Err(PolicySelectorPathError::Empty);
-    }
-    if !path.starts_with('/') {
-        return Err(PolicySelectorPathError::MissingLeadingSlash);
-    }
-    for segment in path[1..].split('/') {
-        if segment.is_empty() {
-            return Err(PolicySelectorPathError::EmptySegment);
-        }
-        if segment.chars().any(char::is_control) {
-            return Err(PolicySelectorPathError::ControlCharacter);
-        }
-        let mut bytes = segment.bytes();
-        while let Some(byte) = bytes.next() {
-            if byte == b'~' && !matches!(bytes.next(), Some(b'0' | b'1')) {
-                return Err(PolicySelectorPathError::InvalidEscape);
-            }
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3699,136 +2997,18 @@ impl fmt::Display for CatalogRefError {
 
 impl std::error::Error for CatalogRefError {}
 
-macro_rules! define_sha256_value {
-    ($name:ident) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name([u8; 32]);
+pub use brokk_bifrost_policy_api::{MatchSetManifestHash, TaintCatalogHash};
 
-        impl $name {
-            pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-                Self(bytes)
-            }
-
-            pub const fn as_bytes(&self) -> &[u8; 32] {
-                &self.0
-            }
-
-            pub fn from_lower_hex(value: &str) -> Result<Self, Sha256ValueError> {
-                parse_lower_sha256(value).map(Self)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                for byte in self.0 {
-                    write!(formatter, "{byte:02x}")?;
-                }
-                Ok(())
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = Sha256ValueError;
-
-            fn from_str(value: &str) -> Result<Self, Self::Err> {
-                Self::from_lower_hex(value)
-            }
-        }
-
-        /// The inverse of the `Display` rendering every wire spelling of this
-        /// value uses, so a stored evaluation product that names one is read
-        /// back as the same value or as a load error.
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                let wire = <String as serde::Deserialize>::deserialize(deserializer)?;
-                Self::from_lower_hex(&wire).map_err(serde::de::Error::custom)
-            }
-        }
-    };
-}
-
-define_sha256_value!(TaintCatalogHash);
-define_sha256_value!(MatchSetManifestHash);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sha256ValueError {
-    InvalidLength,
-    Uppercase,
-    InvalidCharacter { index: usize },
-}
-
-impl fmt::Display for Sha256ValueError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLength => formatter.write_str("SHA-256 value must contain 64 hex digits"),
-            Self::Uppercase => formatter.write_str("SHA-256 value must use lowercase hex digits"),
-            Self::InvalidCharacter { index } => {
-                write!(
-                    formatter,
-                    "SHA-256 value has an invalid character at byte {index}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for Sha256ValueError {}
-
-pub(crate) fn parse_lower_sha256(value: &str) -> Result<[u8; 32], Sha256ValueError> {
-    if let Some(digest) =
-        brokk_bifrost_analysis::analyzer::canonical_hash::parse_lower_sha256(value)
-    {
-        return Ok(digest);
-    }
-    if value.len() != 64 {
-        return Err(Sha256ValueError::InvalidLength);
-    }
-    let index = value
-        .bytes()
-        .position(|byte| !(byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-        .expect("a rejected SHA-256 value has a non-lowercase-hex byte");
-    if matches!(value.as_bytes()[index], b'A'..=b'F') {
-        Err(Sha256ValueError::Uppercase)
-    } else {
-        Err(Sha256ValueError::InvalidCharacter { index })
-    }
-}
+pub use brokk_bifrost_policy_api::Sha256ValueError;
+pub(crate) use brokk_bifrost_policy_api::parse_lower_sha256;
 
 pub type PolicyIdentifierError = brokk_bifrost_analysis::analyzer::identifier::IdentifierError;
 
-macro_rules! define_policy_identifier {
-    ($name:ident, $max_bytes:expr, $allow_dot:expr) => {
-        define_identifier! {
-            #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-            pub struct $name {
-                max_bytes: $max_bytes,
-                allow_dot: $allow_dot,
-                error: PolicyIdentifierError,
-            }
-        }
-    };
-}
-
-define_policy_identifier!(PolicyId, 200, true);
-define_policy_identifier!(EndpointId, 200, true);
-define_policy_identifier!(PolicyCategoryId, 128, true);
-
-define_policy_identifier!(TaintEntryId, 128, false);
-define_policy_identifier!(TaintStoreName, 128, false);
-define_policy_identifier!(FindingCombinationId, 128, false);
-define_policy_identifier!(TaintLabel, 128, false);
-define_policy_identifier!(TaintTag, 128, false);
-define_policy_identifier!(TaintImpact, 128, false);
-define_policy_identifier!(TypestateStateId, 128, false);
-define_policy_identifier!(TypestateEventId, 128, false);
-define_policy_identifier!(TypestateExpectationId, 128, false);
-define_policy_identifier!(PolicyAssertId, 128, false);
-define_policy_identifier!(RowBindingName, 128, false);
-define_policy_identifier!(RowGroupName, 128, false);
-define_policy_identifier!(RowAggregateName, 128, false);
+pub use brokk_bifrost_policy_api::{
+    EndpointId, FindingCombinationId, PolicyAssertId, PolicyCategoryId, PolicyId, RowAggregateName,
+    RowBindingName, RowGroupName, TaintEntryId, TaintImpact, TaintLabel, TaintStoreName, TaintTag,
+    TypestateEventId, TypestateExpectationId, TypestateStateId,
+};
 
 #[cfg(test)]
 mod tests {

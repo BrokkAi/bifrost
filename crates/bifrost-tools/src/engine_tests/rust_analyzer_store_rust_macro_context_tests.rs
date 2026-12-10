@@ -15,15 +15,15 @@ mod rust_macro_context_tests {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::declaration_name;
+    use brokk_bifrost_store::analyzer::store::declaration_name;
 
     const MACRO_CONTEXT_SOURCE: &str = r#"
 macro_rules! root_macro {
@@ -117,13 +117,15 @@ passthrough! {
         false
     }
 
-    fn clear_macro_context_marker(store: &AnalyzerStore) {
-        store.conn.execute(|connection| {
+    fn clear_macro_context_marker(store: &ConcreteAnalyzerStore) {
+        store.conn.execute_fixture(|connection| {
             connection
                 .execute_batch(
                     "DROP TRIGGER source_fact_manifests_no_reopen;
                  UPDATE source_fact_manifests SET publication_state = 'building';
-                 UPDATE source_rust_item_manifests SET macro_contexts_version = NULL;
+                 PRAGMA ignore_check_constraints = ON;
+                 UPDATE source_rust_manifests SET macro_contexts_version = 0;
+                 PRAGMA ignore_check_constraints = OFF;
                  UPDATE source_fact_manifests SET publication_state = 'complete';",
                 )
                 .unwrap();
@@ -206,7 +208,8 @@ passthrough! {
 
         let oid = oid_for(MACRO_CONTEXT_SOURCE.as_bytes());
         let path = fixture.root().join("rust-macro-contexts.db");
-        let store = AnalyzerStore::open_persistent(&path).expect("persistent macro context store");
+        let store =
+            ConcreteAnalyzerStore::open_persistent(&path).expect("persistent macro context store");
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -219,7 +222,8 @@ passthrough! {
         drop(store);
         std::fs::remove_file(file.abs_path()).expect("remove source before reopen");
 
-        let reopened = AnalyzerStore::open_persistent(&path).expect("reopen macro context store");
+        let reopened =
+            ConcreteAnalyzerStore::open_persistent(&path).expect("reopen macro context store");
         let actual = reopened
             .rust_hierarchy_source_facts(oid, generation, &RustAdapter::for_tests(), &file, &|| {
                 true
@@ -273,7 +277,7 @@ passthrough! {
         let file = fixture.file("src/lib.rs");
         let state = parse_state(&RustAdapter::for_tests(), &file);
         let oid = oid_for(MACRO_CONTEXT_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -343,7 +347,7 @@ passthrough! {
         let file = fixture.file("src/lib.rs");
         let state = parse_state(&RustAdapter::for_tests(), &file);
         let oid = oid_for(b"");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),

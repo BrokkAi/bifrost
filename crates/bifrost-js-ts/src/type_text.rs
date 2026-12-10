@@ -24,6 +24,8 @@ pub fn ts_clean_type_text(text: &str) -> String {
         .to_string()
 }
 
+/// Prefer candidates in the requested space where an owner-selection step may
+/// still need the other declarations as structural evidence.
 pub fn jsts_value_space_candidates(
     host: &dyn JsTsSource,
     candidates: Vec<CodeUnit>,
@@ -56,6 +58,27 @@ fn retain_matching_candidates_or_all(
     } else {
         matching
     }
+}
+
+/// A binding answer must actually occupy the requested declaration space.
+pub fn jsts_strict_value_space_candidates(
+    host: &dyn JsTsSource,
+    candidates: Vec<CodeUnit>,
+) -> Vec<CodeUnit> {
+    candidates
+        .into_iter()
+        .filter(|candidate| !jsts_unit_is_type_only(host, candidate))
+        .collect()
+}
+
+pub fn jsts_strict_type_space_candidates(
+    host: &dyn JsTsSource,
+    candidates: Vec<CodeUnit>,
+) -> Vec<CodeUnit> {
+    candidates
+        .into_iter()
+        .filter(|candidate| candidate.is_class() || jsts_unit_is_type_only(host, candidate))
+        .collect()
 }
 
 /// The type-alias question goes through [`JsTsSource::is_type_alias`]

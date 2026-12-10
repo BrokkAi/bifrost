@@ -38,14 +38,18 @@ use brokk_bifrost_analysis::analyzer::{
     ChangedFacts, HeadInputs, Language, Oid, ReadKey, ReadSetDigest, WorkspaceAnalyzer,
     analysis_epoch_digest,
 };
-use brokk_bifrost_flow::dataflow::SolverWork;
-use brokk_bifrost_rql::PlanWidenDetail;
-use brokk_bifrost_rql::structural::UnitExecutionResult;
-use brokk_bifrost_rql::structural::identifier_typos::IdentifierTypoTable;
-use brokk_bifrost_rql::structural::{
+use brokk_bifrost_flow_api::dataflow::budget::SolverWork;
+use brokk_bifrost_rql_api::structural::identifier_typos::IdentifierTypoTable;
+use brokk_bifrost_rql_api::structural::results::{
     CodeQueryCompletion, CodeQueryDiagnostic, CodeQueryExecutionWork,
 };
+use brokk_bifrost_rql_api::structural::search::unit_results::UnitExecutionResult;
 use std::sync::Arc;
+
+pub use brokk_bifrost_policy_api::{
+    CompositionSearchMetrics, IncrementalBaseState, IncrementalMode, OutputRefusalCause,
+    PolicyIncrementalReview, PolicyIncrementalRun, WidenReason,
+};
 
 use super::budget::PolicyBudget;
 use super::definition::{PolicyAnalysisType, PolicyId};
@@ -380,6 +384,15 @@ impl AssertFileRetention {
 /// file contributes no findings at all.
 #[derive(Debug, Clone, Serialize)]
 pub struct AssertFileProduct {
+    #[serde(
+        default,
+        skip_serializing_if = "brokk_bifrost_rql_api::structural::results::GapSiteAccumulator::is_empty"
+    )]
+    pub gap_sites: brokk_bifrost_rql_api::structural::results::GapSiteAccumulator<
+        brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode,
+    >,
+    /// Exhaustive withheld-row attribution for this file product.
+    pub gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt,
     #[serde(skip)]
     pub memory_budget_refused: bool,
     pub retention: AssertFileRetention,
@@ -388,6 +401,32 @@ pub struct AssertFileProduct {
     pub row_completions: Vec<CodeQueryCompletion>,
     pub diagnostics: Vec<CodeQueryDiagnostic>,
     pub work: CodeQueryExecutionWork,
+}
+
+impl AssertFileProduct {
+    pub(crate) fn checked_gap_receipt(self) -> Self {
+        assert!(
+            self.gap_receipt_is_consistent(),
+            "an incomplete assertion unit must carry a gap receipt"
+        );
+        self
+    }
+
+    pub(crate) fn gap_receipt_is_consistent(&self) -> bool {
+        use brokk_bifrost_rql_api::structural::results::{CodeQueryDiagnosticImpact, GapReceipt};
+        !matches!(self.gap_receipt, GapReceipt::NoGap)
+            || (self.unconcluded.is_empty()
+                && self.row_completions.iter().all(|completion| {
+                    !matches!(
+                        completion,
+                        CodeQueryCompletion::Incomplete { .. } | CodeQueryCompletion::Cancelled
+                    )
+                })
+                && self
+                    .diagnostics
+                    .iter()
+                    .all(|diagnostic| diagnostic.impact != CodeQueryDiagnosticImpact::Incomplete))
+    }
 }
 
 /// What one iteration of the typestate per-root loop appended.
@@ -406,6 +445,7 @@ pub struct AssertFileProduct {
 /// once over every root's, under the seal minted for this evaluation.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct RootProduct {
+    pub gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt,
     pub findings: Vec<TypestateProjectedFinding>,
     pub gaps: Vec<TypestateGap>,
     pub work: RootWork,
@@ -505,7 +545,7 @@ impl<'a> RootProductSeed<'a> {
 
 /// The field names a root unit product carries, named once so the visitor and
 /// the error it raises for an unknown field cannot disagree.
-const ROOT_FIELDS: &[&str] = &["findings", "gaps", "work"];
+const ROOT_FIELDS: &[&str] = &["gap_receipt", "findings", "gaps", "work"];
 
 impl<'de> DeserializeSeed<'de> for RootProductSeed<'_> {
     type Value = RootProduct;
@@ -543,11 +583,13 @@ impl<'de> Visitor<'de> for RootProductVisitor<'_> {
     where
         A: MapAccess<'de>,
     {
+        let mut gap_receipt = None;
         let mut findings: Option<Vec<TypestateProjectedFinding>> = None;
         let mut gaps: Option<Vec<TypestateGap>> = None;
         let mut work: Option<RootWork> = None;
         while let Some(field) = map.next_key::<String>()? {
             let duplicate = match field.as_str() {
+                "gap_receipt" => gap_receipt.replace(map.next_value()?).is_some(),
                 "findings" => findings
                     .replace(map.next_value_seed(ProjectionListSeed {
                         budget: self.budget,
@@ -562,10 +604,21 @@ impl<'de> Visitor<'de> for RootProductVisitor<'_> {
             }
         }
         let product = RootProduct {
+            gap_receipt: gap_receipt.ok_or_else(|| de::Error::missing_field("gap_receipt"))?,
             findings: findings.ok_or_else(|| de::Error::missing_field("findings"))?,
             gaps: gaps.ok_or_else(|| de::Error::missing_field("gaps"))?,
             work: work.ok_or_else(|| de::Error::missing_field("work"))?,
         };
+        if !product.gaps.is_empty()
+            && matches!(
+                product.gap_receipt,
+                brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap
+            )
+        {
+            return Err(de::Error::custom(
+                "a root with gaps cannot have a no-gap receipt",
+            ));
+        }
         // One retained analysis finding projects to at least one violation and
         // may project to several -- a terminal expectation with two states
         // outside it is two -- so the counter is bounded by the list rather
@@ -684,6 +737,8 @@ impl<'de> Visitor<'de> for AssertFileProductVisitor<'_> {
     where
         A: MapAccess<'de>,
     {
+        let mut gap_receipt = None;
+        let mut gap_sites = None;
         let mut retention: Option<AssertFileRetention> = None;
         let mut findings: Option<Vec<PolicyFinding>> = None;
         let mut unconcluded: Option<Vec<PolicyIncompleteReason>> = None;
@@ -692,6 +747,8 @@ impl<'de> Visitor<'de> for AssertFileProductVisitor<'_> {
         let mut work: Option<CodeQueryExecutionWork> = None;
         while let Some(field) = map.next_key::<String>()? {
             let duplicate = match field.as_str() {
+                "gap_receipt" => gap_receipt.replace(map.next_value()?).is_some(),
+                "gap_sites" => gap_sites.replace(map.next_value()?).is_some(),
                 "retention" => retention.replace(map.next_value()?).is_some(),
                 "findings" => findings
                     .replace(map.next_value_seed(FindingListSeed {
@@ -709,6 +766,8 @@ impl<'de> Visitor<'de> for AssertFileProductVisitor<'_> {
             }
         }
         let product = AssertFileProduct {
+            gap_sites: gap_sites.unwrap_or_default(),
+            gap_receipt: gap_receipt.ok_or_else(|| de::Error::missing_field("gap_receipt"))?,
             memory_budget_refused: false,
             retention: retention.ok_or_else(|| de::Error::missing_field("retention"))?,
             findings: findings.ok_or_else(|| de::Error::missing_field("findings"))?,
@@ -718,6 +777,11 @@ impl<'de> Visitor<'de> for AssertFileProductVisitor<'_> {
             diagnostics: diagnostics.ok_or_else(|| de::Error::missing_field("diagnostics"))?,
             work: work.ok_or_else(|| de::Error::missing_field("work"))?,
         };
+        if !product.gap_receipt_is_consistent() {
+            return Err(de::Error::custom(
+                "an incomplete assertion unit cannot have a no-gap receipt",
+            ));
+        }
         // A verdict over an incomplete row set is never a pass and never a
         // finding, so a file that could not be concluded contributes none. A
         // stored product that reports both would merge findings the run that
@@ -734,6 +798,8 @@ impl<'de> Visitor<'de> for AssertFileProductVisitor<'_> {
 /// The field names an assert unit product carries, named once so the visitor
 /// and the error it raises for an unknown field cannot disagree.
 const FIELDS: &[&str] = &[
+    "gap_receipt",
+    "gap_sites",
     "retention",
     "findings",
     "unconcluded",
@@ -1472,7 +1538,12 @@ fn decode_retained_unit(
     let product = match product_of_row(row, budget) {
         Ok(product) => product,
         // Older selector and diagnostic shapes can be recomputed in place.
-        Err(_) if row.product_kind == "selector" || missing_legacy_diagnostic_cause(row) => {
+        Err(_)
+            if row.product_kind == "selector"
+                || missing_legacy_diagnostic_cause(row)
+                || missing_legacy_gap_receipt(row)
+                || inconsistent_gap_receipt(row) =>
+        {
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -1481,6 +1552,56 @@ fn decode_retained_unit(
         return Ok(None);
     }
     unit_of_row_with_product(key.clone(), row, product, row_node_count).map(Some)
+}
+
+// An internally inconsistent receipt is corrupt evidence, not a reason to
+// fail the request. Recompute this unit without replaying the false NoGap.
+fn inconsistent_gap_receipt(row: &PolicyUnitRow) -> bool {
+    use brokk_bifrost_rql_api::structural::results::{CodeQueryDiagnosticImpact, GapReceipt};
+
+    #[derive(Deserialize)]
+    struct RootProbe {
+        gap_receipt: GapReceipt,
+        gaps: Vec<TypestateGap>,
+        #[serde(rename = "findings")]
+        _findings: serde::de::IgnoredAny,
+        #[serde(rename = "work")]
+        _work: serde::de::IgnoredAny,
+    }
+    #[derive(Deserialize)]
+    struct AssertProbe {
+        gap_receipt: GapReceipt,
+        unconcluded: Vec<PolicyIncompleteReason>,
+        row_completions: Vec<CodeQueryCompletion>,
+        diagnostics: Vec<CodeQueryDiagnostic>,
+        #[serde(rename = "findings")]
+        _findings: serde::de::IgnoredAny,
+        #[serde(rename = "retention")]
+        _retention: serde::de::IgnoredAny,
+        #[serde(rename = "work")]
+        _work: serde::de::IgnoredAny,
+    }
+    match row.product_kind.as_str() {
+        "rows" => serde_json::from_str::<UnitExecutionResult>(&row.product)
+            .is_ok_and(|rows| !rows.gap_receipt_is_consistent()),
+        "root" => serde_json::from_str::<RootProbe>(&row.product).is_ok_and(|root| {
+            matches!(root.gap_receipt, GapReceipt::NoGap) && !root.gaps.is_empty()
+        }),
+        "assert_file" => serde_json::from_str::<AssertProbe>(&row.product).is_ok_and(|product| {
+            matches!(product.gap_receipt, GapReceipt::NoGap)
+                && (!product.unconcluded.is_empty()
+                    || product.row_completions.iter().any(|completion| {
+                        matches!(
+                            completion,
+                            CodeQueryCompletion::Incomplete { .. } | CodeQueryCompletion::Cancelled
+                        )
+                    })
+                    || product.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete
+                    }))
+        }),
+        _ => false,
+    }
 }
 
 /// The store's spelling of one unit key.
@@ -1591,7 +1712,11 @@ pub fn row_key(key: &PolicyUnitKey) -> PolicyUnitRowKey {
 // RQL deliberately omits internal origin provenance from its wire diagnostics.
 // Carry it alongside the row product at the policy store boundary.
 pub(crate) fn serialize_policy_unit_rows(rows: &UnitExecutionResult) -> serde_json::Result<String> {
-    use brokk_bifrost_rql::structural::DiagnosticOriginPaths;
+    assert!(
+        rows.gap_receipt_is_consistent(),
+        "an incomplete unit must carry a gap receipt"
+    );
+    use brokk_bifrost_rql_api::structural::DiagnosticOriginPaths;
     #[derive(Serialize)]
     struct Product<'a> {
         #[serde(flatten)]
@@ -1615,7 +1740,7 @@ pub(crate) fn serialize_policy_unit_rows(rows: &UnitExecutionResult) -> serde_js
 }
 
 pub(crate) fn deserialize_policy_unit_rows(json: &str) -> serde_json::Result<UnitExecutionResult> {
-    use brokk_bifrost_rql::structural::DiagnosticOriginPaths;
+    use brokk_bifrost_rql_api::structural::DiagnosticOriginPaths;
     #[derive(Deserialize)]
     struct Product {
         #[serde(flatten)]
@@ -1627,6 +1752,11 @@ pub(crate) fn deserialize_policy_unit_rows(json: &str) -> serde_json::Result<Uni
         mut rows,
         diagnostic_origins,
     } = serde_json::from_str(json)?;
+    if !rows.gap_receipt_is_consistent() {
+        return Err(de::Error::custom(
+            "an incomplete unit cannot have a no-gap receipt",
+        ));
+    }
     let mut previous = None;
     for (index, origin) in diagnostic_origins {
         if previous.is_some_and(|previous| index <= previous) {
@@ -1654,7 +1784,13 @@ fn unit_row(unit: &PolicyUnit) -> Result<PolicyUnitRow, PolicyUnitStoreError> {
     );
     let product = match &unit.product {
         PolicyUnitProduct::Rows(rows) => serialize_policy_unit_rows(rows),
-        PolicyUnitProduct::AssertFile(product) => serde_json::to_string(product),
+        PolicyUnitProduct::AssertFile(product) => {
+            assert!(
+                product.gap_receipt_is_consistent(),
+                "an incomplete assertion unit must carry a gap receipt"
+            );
+            serde_json::to_string(product)
+        }
         PolicyUnitProduct::Root(product) => serde_json::to_string(product),
         PolicyUnitProduct::Selector(product) => serde_json::to_string(product),
         PolicyUnitProduct::Prefix(product, _) => Ok(product.clone()),
@@ -1689,9 +1825,97 @@ fn unit_row(unit: &PolicyUnit) -> Result<PolicyUnitRow, PolicyUnitStoreError> {
 /// assert unit's product carries findings and a finding's caps are stated in a
 /// budget: a product stored under a wider budget than this run allows is a load
 /// error rather than a finding this run would never have retained.
-/// Only the legacy diagnostic format is an upgrade miss. Other malformed
-/// products retain the store's ProductLoadFailed/full-widening behavior.
+/// Recognizable legacy diagnostic and receipt formats are upgrade misses.
+/// Other malformed products retain the store's ProductLoadFailed behavior.
 /// Stream through ignored fields instead of allocating a second product tree.
+// Recognizable products with missing or unsupported receipt versions must be
+// recomputed. A null or malformed receipt remains a product-load failure.
+fn missing_legacy_gap_receipt(row: &PolicyUnitRow) -> bool {
+    #[derive(Default)]
+    enum ReceiptVersion {
+        #[default]
+        Missing,
+        Present(u64),
+        Null,
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        version: u64,
+        receipt: Option<serde::de::IgnoredAny>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        #[serde(default, deserialize_with = "receipt_version")]
+        gap_receipt: ReceiptVersion,
+        #[serde(default, deserialize_with = "present")]
+        rows: bool,
+        #[serde(default, deserialize_with = "present")]
+        completion: bool,
+        #[serde(default, deserialize_with = "present")]
+        work: bool,
+        #[serde(default, deserialize_with = "present")]
+        budgeted_work: bool,
+        #[serde(default, deserialize_with = "present")]
+        truncated: bool,
+        #[serde(default, deserialize_with = "present")]
+        gaps: bool,
+        #[serde(default, deserialize_with = "present")]
+        retention: bool,
+        #[serde(default, deserialize_with = "present")]
+        findings: bool,
+        #[serde(default, deserialize_with = "present")]
+        unconcluded: bool,
+        #[serde(default, deserialize_with = "present")]
+        row_completions: bool,
+        #[serde(default, deserialize_with = "present")]
+        diagnostics: bool,
+    }
+    fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+    }
+    fn receipt_version<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ReceiptVersion, D::Error> {
+        Option::<Envelope>::deserialize(deserializer).map(|envelope| match envelope {
+            Some(envelope) if envelope.receipt.is_some() => {
+                ReceiptVersion::Present(envelope.version)
+            }
+            Some(_) => ReceiptVersion::Null,
+            None => ReceiptVersion::Null,
+        })
+    }
+    serde_json::from_str::<Probe>(&row.product).is_ok_and(|probe| {
+        let unsupported = match probe.gap_receipt {
+            ReceiptVersion::Missing => true,
+            ReceiptVersion::Present(version) => {
+                version
+                    != u64::from(brokk_bifrost_rql_api::structural::results::GAP_RECEIPT_VERSION)
+            }
+            ReceiptVersion::Null => false,
+        };
+        unsupported
+            && probe.work
+            && match row.product_kind.as_str() {
+                "rows" => {
+                    probe.diagnostics
+                        && probe.rows
+                        && probe.completion
+                        && probe.budgeted_work
+                        && probe.truncated
+                }
+                "root" => probe.findings && probe.gaps,
+                "assert_file" => {
+                    probe.diagnostics
+                        && probe.retention
+                        && probe.findings
+                        && probe.unconcluded
+                        && probe.row_completions
+                }
+                _ => false,
+            }
+    })
+}
+
 fn missing_legacy_diagnostic_cause(row: &PolicyUnitRow) -> bool {
     if !matches!(row.product_kind.as_str(), "rows" | "assert_file") {
         return false;
@@ -1707,7 +1931,7 @@ fn missing_legacy_diagnostic_cause(row: &PolicyUnitRow) -> bool {
         incompleteness: bool,
     }
     fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-        <brokk_bifrost_rql::Incompleteness as serde::Deserialize>::deserialize(deserializer)
+        <brokk_bifrost_rql_api::structural::results::Incompleteness as serde::Deserialize>::deserialize(deserializer)
             .map(|_| true)
     }
     fn missing_cause<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -1860,6 +2084,34 @@ impl WorkspaceUnitInputs {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn without_substrate_token(
+        mut self,
+        workspace: &WorkspaceAnalyzer,
+        token: &str,
+    ) -> Self {
+        let text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/levers/policy-substrate.tokens"
+        ));
+        assert_eq!(text.lines().filter(|line| line.trim() == token).count(), 1);
+        let previous = text
+            .lines()
+            .filter(|line| line.trim() != token)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let identity = LeverTokens::parse(&previous)
+            .expect("remaining tokens are valid")
+            .identity(POLICY_SUBSTRATE_LEVER_NAME);
+        self.epoch = StableDigest::sha256(format!(
+            "{}\u{1}{}\u{1}{}",
+            substrate_identity(identity),
+            analysis_epoch_digest(),
+            workspace.policy_lowering_identity(None),
+        ));
+        self
+    }
+
     /// The inputs `workspace` evaluates under, with `models` as the activation
     /// the run pinned.
     ///
@@ -1878,14 +2130,9 @@ impl WorkspaceUnitInputs {
         typos: Option<&IdentifierTypoTable>,
     ) -> Self {
         let configuration = workspace.config().cloned().unwrap_or_default();
-        let model_set = models.map_or_else(
-            || workspace.analyzer().model_set_digest(None),
-            |models| StableDigest::sha256(models.active_models().active_model_set_hash()),
-        );
+        let model_set = workspace.analyzer().model_snapshot_digest(models);
         Self {
-            model_read_digest: workspace.analyzer().model_set_digest(
-                models.map(|models| models.active_models().active_model_set_hash()),
-            ),
+            model_read_digest: model_set,
             configuration: StableDigest::sha256(format!("{configuration:?}")),
             models: match typos {
                 None => model_set,
@@ -2146,30 +2393,6 @@ pub(crate) struct UnitPhaseMetrics {
     pub(crate) lookups_replayed: u64,
 }
 
-/// Observations of composition searches; never used for evaluation.
-///
-/// A search that ended in an error, or whose provider recorded a failure,
-/// counts in `searches_errored` (and `zero_compiled_errored`) and in none of
-/// the finding or incompleteness counts: an errored search is not a complete
-/// empty search.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct CompositionSearchMetrics {
-    pub searches_total: u64,
-    pub searches_errored: u64,
-    pub zero_compiled_sources: u64,
-    pub zero_compiled_errored: u64,
-    pub zero_compiled_with_frontier_sources: u64,
-    pub zero_compiled_with_findings: u64,
-    pub zero_compiled_incomplete: u64,
-    pub frontier_bound_sources: u64,
-}
-
-impl CompositionSearchMetrics {
-    fn is_empty(&self) -> bool {
-        self.searches_total == 0
-    }
-}
-
 impl<'a> PolicyIncrementalContext<'a> {
     pub fn new(
         store: &'a Mutex<dyn PolicyUnitStore>,
@@ -2218,7 +2441,7 @@ impl<'a> PolicyIncrementalContext<'a> {
     ) -> Option<&[brokk_bifrost_core::analyzer::ProjectFile]> {
         self.embedded_template_files
             .get_or_init(|| {
-                let files = brokk_bifrost_rql::structural::workspace_template_listing(
+                let files = brokk_bifrost_rql_api::structural::search::workspace_template_listing(
                     Some(self.workspace),
                     analyzer,
                 )
@@ -2248,10 +2471,11 @@ impl<'a> PolicyIncrementalContext<'a> {
     }
 
     pub fn with_base_review(mut self, review: Option<&PolicyIncrementalReview>) -> Self {
-        if let Some(review) = review.filter(|review| review.base == IncrementalBaseState::Evaluated)
+        if let Some(review) =
+            review.filter(|review| review.base() == IncrementalBaseState::Evaluated)
         {
             self.base_workspace_widens = review
-                .policies
+                .policies()
                 .iter()
                 .filter_map(|run| match run.widen_reason {
                     Some(
@@ -2602,357 +2826,7 @@ impl<'a> PolicyIncrementalContext<'a> {
                 ..run.clone()
             })
             .collect();
-        PolicyIncrementalReview {
-            base: self.base,
-            policies,
-        }
-    }
-}
-
-/// How this run obtained the base revision's findings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IncrementalBaseState {
-    /// The base revision was exported, built and evaluated by this run.
-    Evaluated,
-    /// An earlier run had already evaluated this exact base, so the identities
-    /// it concluded were read from the store and the base was neither
-    /// exported, built nor evaluated.
-    Reused,
-}
-
-impl IncrementalBaseState {
-    pub const fn stable_label(self) -> &'static str {
-        match self {
-            Self::Evaluated => "evaluated",
-            Self::Reused => "reused",
-        }
-    }
-}
-
-/// Whether one policy was evaluated unit by unit or in full.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IncrementalMode {
-    Sliced,
-    Full,
-}
-
-impl IncrementalMode {
-    pub const fn stable_label(self) -> &'static str {
-        match self {
-            Self::Sliced => "sliced",
-            Self::Full => "full",
-        }
-    }
-}
-
-/// Why one policy was evaluated in full instead of unit by unit.
-///
-/// Widening is always reported. A run that could not bound a unit exactly, or
-/// could not merge its units into the bytes a whole evaluation would have
-/// produced, evaluates the whole policy and says which of these was true --
-/// never silently omits anything, and never claims a reuse it cannot prove.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WidenReason {
-    /// The family has no per-partition product at all (taint and flow today,
-    /// and every family this milestone has not sliced yet).
-    WholePolicyFamily,
-    /// The plan's rows are not the concatenation of its per-seed rows.
-    PlanCrossesSeeds,
-    /// The plan needs workspace-wide preparation that is not safely shared
-    /// across independent seed units. Evaluate it once before attempting units.
-    WorkspacePreparationRequired,
-    /// A unit performed reads the ledger could not name.
-    UnitUnbounded,
-    /// A unit's own execution was truncated or ran under a bounded budget.
-    UnitNotExhaustive,
-    /// A unit reported a query diagnostic, which is not additive across
-    /// partitions.
-    UnitDiagnostics,
-    /// The merged product reached a cap the whole execution enforces globally,
-    /// so the whole execution might have truncated somewhere in its own order.
-    MergedLimitReached,
-    /// Verifying the recorded reads would have cost more than the evaluation
-    /// it is trying to avoid.
-    VerificationBudgetExceeded,
-    /// The evidence a verification needs does not exist: an incomplete
-    /// changed-fact set, a lookup the head cannot answer, or a base
-    /// evaluation the run refused to trust and therefore compared nothing
-    /// against.
-    ReverseDependencyEvidenceMissing,
-    /// A published product could not be loaded.
-    ProductLoadFailed,
-    /// Reuse was turned off for this run (`--no-incremental`, or
-    /// `PolicyEvaluationOptions::with_incremental(false)`). Nothing was
-    /// looked up and nothing was published; the policy was evaluated exactly
-    /// as a run with no units evaluates it.
-    IncrementalDisabled,
-}
-
-impl WidenReason {
-    pub const fn stable_label(self) -> &'static str {
-        match self {
-            Self::WholePolicyFamily => "whole_policy_family",
-            Self::PlanCrossesSeeds => "plan_crosses_seeds",
-            Self::WorkspacePreparationRequired => "workspace_preparation_required",
-            Self::UnitUnbounded => "unit_unbounded",
-            Self::UnitNotExhaustive => "unit_not_exhaustive",
-            Self::UnitDiagnostics => "unit_diagnostics",
-            Self::MergedLimitReached => "merged_limit_reached",
-            Self::VerificationBudgetExceeded => "verification_budget_exceeded",
-            Self::ReverseDependencyEvidenceMissing => "reverse_dependency_evidence_missing",
-            Self::ProductLoadFailed => "product_load_failed",
-            Self::IncrementalDisabled => "incremental_disabled",
-        }
-    }
-}
-
-/// Why one recomputed Output unit was not published, counted per unit in
-/// `PolicyIncrementalRun::output_refusals`. Observational: these labels do
-/// not change publication, keys or diagnostics. One unit can have several
-/// causes, so the counts overlap and do not sum to the number of refused
-/// units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputRefusalCause {
-    DiagnosticsOpen,
-    NotCompleteOrAuthoredProven,
-    AttributionRunExhausted,
-    OmittedFindings,
-    OmittedBarriers,
-    UndecidedBarrierChecks,
-    IncompleteOrTruncatedFinding,
-    IncompleteOrTruncatedWitness,
-    PublishableFalse,
-    /// `OutputUnitSlice::execution_dependent` was true, so the unit's receipt
-    /// was not kept. For Output units that predicate is "report evidence is
-    /// incomplete or diagnostics are open", the same test as not publishable;
-    /// it does not by itself show that the result depended on budget,
-    /// cancellation or other execution state.
-    ExecutionDependentReceipt,
-    UnusableReceipt,
-    InnerEvaluationError,
-    ProjectionFailure,
-}
-
-/// What one policy's evaluation did with its units.
-///
-/// The counts describe the sliced attempt even when it widened, because "this
-/// policy enumerated forty units and recomputed one before the merge reached a
-/// cap" is the diagnosis a reader needs, and a widened policy that reported
-/// zeros would hide it.
-///
-/// The `base_` fields say the same of the base revision's evaluation of this
-/// policy in the same run. They are zero when the run evaluated no base -- it
-/// served the base from a stored evaluation, or reuse was off -- and a base
-/// that reused every unit an earlier scan of that revision published reports
-/// them all as reused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyIncrementalRun {
-    pub policy_id: PolicyId,
-    pub mode: IncrementalMode,
-    pub units_total: u64,
-    pub units_reused: u64,
-    pub units_recomputed: u64,
-    pub units_unbounded: u64,
-    pub lookups_replayed: u64,
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub output_refusals: std::collections::BTreeMap<OutputRefusalCause, u64>,
-    #[serde(skip_serializing_if = "CompositionSearchMetrics::is_empty")]
-    pub composition_searches: CompositionSearchMetrics,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub discarded_source_inventory: Option<Box<crate::finding::DiscardedSourceInventory>>,
-    /// Why the policy was evaluated whole. With `units_total` zero and a
-    /// workspace-total reason (`merged_limit_reached`,
-    /// `verification_budget_exceeded`), the head did not attempt units: the
-    /// reason was predicted from this run's base evaluation rather than
-    /// observed on the head.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub widen_reason: Option<WidenReason>,
-    /// The plan eligibility or merged-limit detail of query-unit widening. Taint selector
-    /// fallback details are not currently copied here; only their widening
-    /// reason is retained in range diagnostics.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub widen_detail: Option<PlanWidenDetail>,
-    pub base_units_reused: u64,
-    pub base_units_recomputed: u64,
-    pub base_lookups_replayed: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_widen_reason: Option<WidenReason>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_widen_detail: Option<PlanWidenDetail>,
-}
-
-impl PolicyIncrementalRun {
-    /// One policy whose family has no per-partition product.
-    ///
-    /// Taint and flow are whole by design: their solve is one batch over
-    /// every region at once, and no partition of it has a product. They are
-    /// evaluated exactly as a run with no units evaluates them, and say so.
-    pub const fn whole_family(policy_id: PolicyId) -> Self {
-        Self::evaluated_in_full(policy_id, WidenReason::WholePolicyFamily)
-    }
-
-    /// One policy evaluated whole, for `reason`.
-    ///
-    /// The counts are zero because nothing was enumerated: a policy that
-    /// never attempted a sliced evaluation has no units to report, which is a
-    /// different statement from a sliced attempt that widened and reports what
-    /// it had enumerated when it did.
-    pub const fn evaluated_in_full(policy_id: PolicyId, reason: WidenReason) -> Self {
-        Self {
-            policy_id,
-            mode: IncrementalMode::Full,
-            units_total: 0,
-            units_reused: 0,
-            units_recomputed: 0,
-            units_unbounded: 0,
-            lookups_replayed: 0,
-            output_refusals: std::collections::BTreeMap::new(),
-            composition_searches: CompositionSearchMetrics {
-                searches_total: 0,
-                searches_errored: 0,
-                zero_compiled_sources: 0,
-                zero_compiled_errored: 0,
-                zero_compiled_with_frontier_sources: 0,
-                zero_compiled_with_findings: 0,
-                zero_compiled_incomplete: 0,
-                frontier_bound_sources: 0,
-            },
-            discarded_source_inventory: None,
-            widen_reason: Some(reason),
-            widen_detail: None,
-            base_units_reused: 0,
-            base_units_recomputed: 0,
-            base_lookups_replayed: 0,
-            base_widen_reason: None,
-            base_widen_detail: None,
-        }
-    }
-
-    /// Record what the base evaluation of the same policy did with its units.
-    fn with_base(mut self, base: &Self) -> Self {
-        assert_eq!(
-            self.policy_id, base.policy_id,
-            "a base run describes the same policy as the head run it annotates"
-        );
-        self.base_units_reused = base.units_reused;
-        self.base_units_recomputed = base.units_recomputed;
-        self.base_lookups_replayed = base.lookups_replayed;
-        self.base_widen_reason = base.widen_reason;
-        self.base_widen_detail = base.widen_detail;
-        self
-    }
-}
-
-/// What one batch reused, per policy.
-///
-/// Carried beside the report rather than inside it: Milestone 3 adds the
-/// report section, its retained-size accounting and its renderer. Until then
-/// this is the structural evidence a test reads to prove that a byte-identical
-/// report was produced by doing less work.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyIncrementalReview {
-    base: IncrementalBaseState,
-    policies: Vec<PolicyIncrementalRun>,
-}
-
-/// The three review enums serialize as their stable labels, which are stated
-/// once beside the variants rather than a second time in a serde attribute:
-/// the label is the wire contract, and a rename that changed one and not the
-/// other would ship two spellings of the same state.
-impl Serialize for IncrementalBaseState {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_stable_label(self.stable_label(), serializer)
-    }
-}
-
-impl Serialize for IncrementalMode {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_stable_label(self.stable_label(), serializer)
-    }
-}
-
-impl Serialize for WidenReason {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_stable_label(self.stable_label(), serializer)
-    }
-}
-
-fn serialize_stable_label<S: serde::Serializer>(
-    label: &str,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(label)
-}
-
-impl PolicyIncrementalReview {
-    /// The review of a diff-base run that reused nothing, with `reason` said
-    /// once per policy that ran.
-    ///
-    /// Every `--diff-base` run carries this section, whether or not it reused
-    /// anything, because the section is charged to the report's retention
-    /// budget: one present in a reusing run and absent in the forced-full run
-    /// it must equal byte for byte would move the retention boundary between
-    /// them. A run that reused nothing evaluated its base itself, which is
-    /// what `Evaluated` says.
-    pub fn evaluated_in_full(
-        policy_ids: impl IntoIterator<Item = PolicyId>,
-        reason: WidenReason,
-    ) -> Self {
-        Self {
-            base: IncrementalBaseState::Evaluated,
-            policies: policy_ids
-                .into_iter()
-                .map(|policy_id| PolicyIncrementalRun::evaluated_in_full(policy_id, reason))
-                .collect(),
-        }
-    }
-
-    pub const fn base(&self) -> IncrementalBaseState {
-        self.base
-    }
-
-    /// This review with each policy annotated by what the base evaluation of
-    /// that policy, in the same run, did with its units.
-    ///
-    /// A policy the base did not evaluate keeps zero base counts: there was
-    /// no base work for it to describe.
-    pub fn with_base_runs(self, base: &Self) -> Self {
-        let policies = self
-            .policies
-            .into_iter()
-            .map(|run| match base.policy(&run.policy_id) {
-                Some(base_run) => run.with_base(base_run),
-                None => run,
-            })
-            .collect();
-        Self {
-            base: self.base,
-            policies,
-        }
-    }
-
-    pub fn policies(&self) -> &[PolicyIncrementalRun] {
-        &self.policies
-    }
-
-    /// How many units this batch reused instead of recomputing.
-    pub fn reused_units(&self) -> u64 {
-        self.policies
-            .iter()
-            .fold(0, |total, run| total.saturating_add(run.units_reused))
-    }
-
-    /// How many units this batch recomputed.
-    pub fn recomputed_units(&self) -> u64 {
-        self.policies
-            .iter()
-            .fold(0, |total, run| total.saturating_add(run.units_recomputed))
-    }
-
-    /// One policy's run, by identifier.
-    pub fn policy(&self, policy_id: &PolicyId) -> Option<&PolicyIncrementalRun> {
-        self.policies.iter().find(|run| &run.policy_id == policy_id)
+        PolicyIncrementalReview::new(self.base, policies)
     }
 }
 
@@ -3007,6 +2881,37 @@ pub fn capture_and_store_policy_unit_for_test<T>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn assertion_file_product_round_trips_gap_observations() {
+        use brokk_bifrost_rql_api::structural::results::{
+            CodeQueryDiagnosticCode, GapSite, GapSiteAccumulator,
+        };
+        let mut sites = GapSiteAccumulator::default();
+        sites.record(
+            CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            Some(GapSite::run("provider stopped")),
+        );
+        let product = AssertFileProduct {
+            gap_sites: sites.clone(),
+            gap_receipt: brokk_bifrost_rql_api::GapReceipt::Gap(
+                brokk_bifrost_rql_api::GapAttribution::Unknown,
+            ),
+            memory_budget_refused: false,
+            retention: AssertFileRetention::None,
+            findings: Vec::new(),
+            unconcluded: vec![PolicyIncompleteReason::PartialDiscovery],
+            row_completions: Vec::new(),
+            diagnostics: Vec::new(),
+            work: Default::default(),
+        };
+        let json = serde_json::to_string(&product).unwrap();
+        let mut deserializer = serde_json::Deserializer::from_str(&json);
+        let restored = AssertFileProductSeed::new(&PolicyBudget::default())
+            .deserialize(&mut deserializer)
+            .unwrap();
+        assert_eq!(restored.gap_sites, sites);
+    }
+
     fn load_unit(
         store: &mut PersistedPolicyUnitStore,
         key: &PolicyUnitKey,
@@ -3023,6 +2928,183 @@ mod tests {
     use brokk_bifrost_analysis::analyzer::IndexFamily;
     use brokk_bifrost_analysis::{AnalyzerConfig, FilesystemProject};
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn value_key_substrate_change_misses_pre_token_persisted_unit() {
+        let tokens = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/levers/policy-substrate.tokens"
+        ));
+        const VALUE_JOIN_TOKEN: &str = "13942-pr2-value-join-keys";
+        assert_eq!(
+            tokens
+                .lines()
+                .filter(|line| line.trim() == VALUE_JOIN_TOKEN)
+                .count(),
+            1
+        );
+        let without_token = tokens
+            .lines()
+            .filter(|line| line.trim() != VALUE_JOIN_TOKEN)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let previous_substrate = substrate_identity(
+            LeverTokens::parse(&without_token)
+                .unwrap()
+                .identity(POLICY_SUBSTRATE_LEVER_NAME),
+        );
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("app.py", "pass\n")
+            .build();
+        let workspace = WorkspaceAnalyzer::build_persisted(
+            Arc::new(FilesystemProject::new(fixture.root()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let sqlite = Arc::clone(workspace.store().unwrap());
+        let digest = StableDigest::sha256("value-join-pre-token");
+        let previous = PolicyUnitKey {
+            policy: PolicySemanticHash::from_lower_hex(&format!("{:064x}", 2)).unwrap(),
+            family: PolicyAnalysisType::Match,
+            partition: UnitPartition::Operand { question: digest },
+            configuration: digest,
+            models: digest,
+            epoch: StableDigest::sha256(format!(
+                "{previous_substrate}\u{1}{}\u{1}{digest}",
+                analysis_epoch_digest()
+            )),
+        };
+        let current = PolicyUnitKey {
+            epoch: policy_substrate_epoch(digest),
+            ..previous.clone()
+        };
+        let mut writer = PersistedPolicyUnitStore::new(Arc::clone(&sqlite));
+        writer.publish(PolicyUnit::new(
+            previous.clone(),
+            None,
+            PolicyUnitProduct::Prefix("null".into(), 0),
+            Vec::new(),
+            BudgetMode::Exhaustive,
+            vec![digest],
+        ));
+        assert_eq!(writer.flush().unwrap(), 1);
+        let mut old_reader = PersistedPolicyUnitStore::new(Arc::clone(&sqlite));
+        old_reader
+            .prefetch(
+                std::slice::from_ref(&previous),
+                &PolicyBudget::default(),
+                None,
+            )
+            .unwrap();
+        assert!(load_unit(&mut old_reader, &previous).unwrap().is_some());
+        let mut new_reader = PersistedPolicyUnitStore::new(sqlite);
+        new_reader
+            .prefetch(
+                std::slice::from_ref(&current),
+                &PolicyBudget::default(),
+                None,
+            )
+            .unwrap();
+        assert!(load_unit(&mut new_reader, &current).unwrap().is_none());
+    }
+
+    #[test]
+    #[hardwon("#16204: an older cached gap receipt must be recomputed, not fail the run")]
+    fn retained_query_unit_with_legacy_receipt_is_a_miss() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("app.py", "pass\n")
+            .build();
+        let workspace = WorkspaceAnalyzer::build_persisted(
+            Arc::new(FilesystemProject::new(fixture.root()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let sqlite = Arc::clone(workspace.store().unwrap());
+        let blob = ChangedFacts::between(&workspace, &workspace)
+            .head_blob(Language::Python, "app.py")
+            .unwrap();
+        let seed_parse_variant = workspace
+            .analyzer()
+            .selected_parse_variant(&fixture.file("app.py"))
+            .expect("the fixture's seed has a selected parse variant");
+        let digest = StableDigest::sha256("legacy receipt");
+        let key = |index| PolicyUnitKey {
+            policy: PolicySemanticHash::from_lower_hex(&format!("{index:064x}")).unwrap(),
+            family: PolicyAnalysisType::Assertion,
+            partition: UnitPartition::Seed {
+                language: Language::Python,
+                rel_path: "app.py".into(),
+                blob,
+            },
+            configuration: digest,
+            models: digest,
+            epoch: digest,
+        };
+        let keys = [key(1), key(2), key(3), key(4)];
+        let make = |key: &PolicyUnitKey| {
+            PolicyUnit::new(
+                key.clone(),
+                Some(seed_parse_variant),
+                PolicyUnitProduct::Rows(UnitExecutionResult {
+                    gap_sites: Default::default(),
+                    except_left_complete_empty: None,
+                    rows: Vec::new(),
+                    work: Default::default(),
+                    budgeted_work: Default::default(),
+                    completion: CodeQueryCompletion::Complete,
+                    gap_receipt: brokk_bifrost_rql_api::GapReceipt::NoGap,
+                    depth_bound_status: None,
+                    depth_answers: Vec::new(),
+                    diagnostics: Vec::new(),
+                    truncated: false,
+                    reuse: Default::default(),
+                    memory_reservation: None,
+                }),
+                Vec::new(),
+                BudgetMode::Exhaustive,
+                vec![digest],
+            )
+        };
+        let mut products = keys
+            .iter()
+            .map(|key| unit_row(&make(key)).unwrap())
+            .collect::<Vec<_>>();
+        for (index, version) in [(0, 2), (2, 99)] {
+            let mut json: serde_json::Value =
+                serde_json::from_str(&products[index].product).unwrap();
+            json["gap_receipt"]["version"] = version.into();
+            products[index].product = serde_json::to_string(&json).unwrap();
+        }
+        let mut malformed: serde_json::Value = serde_json::from_str(&products[3].product).unwrap();
+        malformed["gap_receipt"] = serde_json::Value::Null;
+        products[3].product = serde_json::to_string(&malformed).unwrap();
+        // Each key names a different policy. Publish and look up each in its
+        // own policy scope, as a normal evaluation does.
+        for product in products {
+            assert_eq!(sqlite.publish_policy_units(vec![product]).unwrap(), 1);
+        }
+        for (index, key) in keys.iter().enumerate() {
+            let mut retained = PersistedPolicyUnitStore::new(Arc::clone(&sqlite));
+            retained
+                .prefetch(std::slice::from_ref(key), &PolicyBudget::default(), None)
+                .unwrap();
+            match index {
+                0 | 2 => assert!(load_unit(&mut retained, key).unwrap().is_none()),
+                1 => assert!(load_unit(&mut retained, key).unwrap().is_some()),
+                3 => assert!(load_unit(&mut retained, key).is_err()),
+                _ => unreachable!("the fixture has four policies"),
+            }
+            if index == 0 {
+                retained.publish(make(key));
+                assert_eq!(retained.flush().unwrap(), 1);
+                let mut reopened = PersistedPolicyUnitStore::new(Arc::clone(&sqlite));
+                reopened
+                    .prefetch(std::slice::from_ref(key), &PolicyBudget::default(), None)
+                    .unwrap();
+                assert!(load_unit(&mut reopened, key).unwrap().is_some());
+            }
+        }
+    }
 
     #[test]
     #[hardwon("#15246: a warm relational binding must preserve file and family capability origins")]
@@ -3060,11 +3142,15 @@ mod tests {
             })
             .collect();
         let rows = UnitExecutionResult {
+            gap_sites: Default::default(),
             except_left_complete_empty: None,
             rows: Vec::new(),
             diagnostics,
             work: Default::default(),
             budgeted_work: Default::default(),
+            gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+            ),
             completion: CodeQueryCompletion::Incomplete {
                 codes: vec![brokk_bifrost_rql::CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete],
             },
@@ -3215,11 +3301,13 @@ mod tests {
             old_key.clone(),
             None,
             PolicyUnitProduct::Rows(UnitExecutionResult {
+                gap_sites: Default::default(),
                 memory_reservation: None,
                 except_left_complete_empty: None,
                 rows: Vec::new(),
                 work: old_work,
                 budgeted_work: Default::default(),
+                gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                 completion: CodeQueryCompletion::Complete,
                 depth_bound_status: None,
                 depth_answers: Vec::new(),
@@ -3345,6 +3433,10 @@ mod tests {
                     key.clone(),
                     Some(ParseVariant::Empty),
                     PolicyUnitProduct::AssertFile(AssertFileProduct {
+                        gap_sites: Default::default(),
+                        gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                            brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+                        ),
                         memory_budget_refused: false,
                         retention: AssertFileRetention::None,
                         findings: Vec::new(),
@@ -3395,7 +3487,7 @@ mod tests {
         };
         assert_eq!(
             product.diagnostics[0].incompleteness,
-            brokk_bifrost_rql::Incompleteness::ConfiguredCap
+            brokk_bifrost_rql_api::structural::results::Incompleteness::ConfiguredCap
         );
     }
 
@@ -3543,14 +3635,17 @@ mod tests {
                 large_peak_key.clone(),
                 None,
                 PolicyUnitProduct::Rows(UnitExecutionResult {
+                    gap_sites: Default::default(),
                     memory_reservation: None,
                     except_left_complete_empty: None,
                     rows: Vec::new(),
                     work: Default::default(),
-                    budgeted_work: brokk_bifrost_rql::CodeQueryBudgetedWork {
-                        peak_tracked_bytes: 8 * 1024,
-                        ..Default::default()
-                    },
+                    budgeted_work:
+                        brokk_bifrost_rql_api::structural::results::CodeQueryBudgetedWork {
+                            peak_tracked_bytes: 8 * 1024,
+                            ..Default::default()
+                        },
+                    gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                     completion: CodeQueryCompletion::Complete,
                     depth_bound_status: None,
                     depth_answers: Vec::new(),
@@ -3678,7 +3773,8 @@ mod tests {
                 PolicyUnit::new(
                     key.clone(),
                     None,
-                    PolicyUnitProduct::Rows(brokk_bifrost_rql::structural::UnitExecutionResult {
+                    PolicyUnitProduct::Rows(brokk_bifrost_rql_api::structural::search::unit_results::UnitExecutionResult {
+                        gap_sites: Default::default(),
                         memory_reservation: None,
                         except_left_complete_empty: None,
                         rows: Vec::new(),
@@ -3686,7 +3782,8 @@ mod tests {
                         budgeted_work: Default::default(),
                         depth_bound_status: None,
                         depth_answers: Vec::new(),
-                        completion: brokk_bifrost_rql::structural::CodeQueryCompletion::Complete,
+                        gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
+                        completion: brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete,
                         diagnostics: Vec::new(),
                         truncated: false,
                         reuse: Default::default(),
@@ -3961,6 +4058,8 @@ mod tests {
             WorkspaceUnitInputs::of(&head, None, None).unit_key(policy, UnitPartition::Whole),
             None,
             PolicyUnitProduct::AssertFile(AssertFileProduct {
+                gap_sites: Default::default(),
+                gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                 memory_budget_refused: false,
                 retention: AssertFileRetention::None,
                 findings: Vec::new(),
@@ -4040,9 +4139,9 @@ mod tests {
     fn a_reusing_and_a_forced_full_review_retain_the_same_bytes() {
         let sliced = PolicyId::new("test.dynamic-eval").expect("policy id");
         let whole = PolicyId::new("test.taint-flow").expect("policy id");
-        let reusing = PolicyIncrementalReview {
-            base: IncrementalBaseState::Reused,
-            policies: vec![
+        let reusing = PolicyIncrementalReview::new(
+            IncrementalBaseState::Reused,
+            vec![
                 PolicyIncrementalRun {
                     policy_id: sliced.clone(),
                     mode: IncrementalMode::Sliced,
@@ -4064,7 +4163,7 @@ mod tests {
                 },
                 PolicyIncrementalRun::whole_family(whole.clone()),
             ],
-        };
+        );
         let forced_full = PolicyIncrementalReview::evaluated_in_full(
             [sliced, whole],
             WidenReason::IncrementalDisabled,

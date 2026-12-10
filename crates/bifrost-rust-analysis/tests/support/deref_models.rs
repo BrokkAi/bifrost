@@ -1,4 +1,7 @@
 // Test-only trimmed generated declarations and separate reviewed summaries.
+// These hand-written Deref models carry trait identities absent from released
+// bifrost.rust-stdlib impl facts for Vec, String, Box and others (#18006).
+// They therefore do not represent the released pack data.
 use brokk_bifrost_analysis::analyzer::semantic_model::*;
 use brokk_bifrost_core::cancellation::CancellationToken;
 pub fn activate(
@@ -24,7 +27,7 @@ pub fn activate_with_owned_carrier_claims(
             INTERIOR_MUTABILITY_MIN_SCHEMA_VERSION.into()
         };
         if let Some(types) = declarations["shards"][0]["payload"]["types"].as_array_mut() {
-            for ty in types {
+            for ty in types.iter_mut() {
                 match ty["name"].as_str() {
                     Some("alloc.string.String" | "std.path.PathBuf") => {
                         ty["value_semantics"] = if include_storage_exclusivity {
@@ -46,16 +49,67 @@ pub fn activate_with_owned_carrier_claims(
                     _ => {}
                 }
             }
+            types.push(rust_type("std.fs", "module"));
         }
+        if let Some(members) = declarations["shards"][0]["payload"]["members"].as_array_mut() {
+            members.push(serde_json::json!({
+                "id": "member.fixture.fs-read-to-string",
+                "owner": "type.fixture.std-fs",
+                "name": "read_to_string",
+                "member_kind": "function",
+                "visibility": "public",
+                "is_static": true,
+                "callable_family_complete": true,
+                "signature": {
+                    "parameters": [{"name": "path", "type": {"kind": "named", "name": "alloc.string.String"}}],
+                    "returns": {"kind": "named", "name": "alloc.string.String"}
+                },
+                "locator": {"kind": "artifact", "path": "std.json", "symbol": "std.fs.read_to_string"}
+            }));
+        }
+    }
+    if let Some(companion) = packs.get_mut(1)
+        && let Some(summaries) = companion["shards"][0]["payload"]["summaries"].as_array_mut()
+    {
+        summaries.extend([
+            serde_json::json!({
+                "id": "test.str-contains",
+                "target": {"path": "core.json", "symbol": "core.primitive.str.contains", "has_receiver": true, "parameter_count": 1},
+                "completeness": "complete",
+                "ordinary_heap_unchanged": true,
+                "no_concurrency_effects": true,
+                "transfers": [],
+                "effects": []
+            }),
+            serde_json::json!({
+                "id": "test.fs-read-to-string",
+                "target": {"path": "std.json", "symbol": "std.fs.read_to_string", "has_receiver": false, "parameter_count": 1},
+                "completeness": "complete",
+                "ordinary_heap_unchanged": true,
+                "no_concurrency_effects": true,
+                "transfers": [],
+                "effects": []
+            }),
+        ]);
     }
     activate_models(analyzer, packs)
 }
 
-fn activate_models(
+pub fn activate_models(
     analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
     models: Vec<serde_json::Value>,
 ) -> (SemanticPackCatalog, SemanticModelActivationRequest) {
     let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+    let mut pack_ids = vec![
+        "bifrost.rust-stdlib".to_owned(),
+        "test.std-deref-companion".to_owned(),
+    ];
+    for model in &models {
+        let pack_id = model["pack_id"].as_str().unwrap();
+        if !pack_ids.iter().any(|existing| existing == pack_id) {
+            pack_ids.push(pack_id.to_owned());
+        }
+    }
     for model in models {
         let mut source: AuthoredSemanticModelPack = serde_json::from_value(model.clone()).unwrap();
         if source.pack_id == "bifrost.rust-stdlib" {
@@ -84,6 +138,7 @@ fn activate_models(
         approximate_standard_libraries: vec![],
         bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
         evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
             language: "rust".into(),
             ecosystem: "cargo".into(),
             package: Some(CatalogCoordinate {
@@ -99,13 +154,13 @@ verified_raw_artifacts: (Some(
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             )).into_iter().map(|sha256: String| brokk_bifrost_analysis::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_analysis::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_analysis::analyzer::semantic_model::ExternalArtifactKind::RustdocJson, &sha256)).collect(),
         }],
-        controls: ["bifrost.rust-stdlib", "test.std-deref-companion"]
+        controls: pack_ids
             .into_iter()
             .map(|pack_id| SemanticModelActivationControl {
                 scope: SemanticModelControlScope::Workspace,
                 action: SemanticModelControlAction::Enable,
                 selector: SemanticModelPackSelector {
-                    pack_id: pack_id.into(),
+                    pack_id,
                     version: None,
                     manifest_digest: None,
                 },
@@ -254,7 +309,9 @@ pub fn models(summary: Option<bool>, certified: bool) -> Vec<serde_json::Value> 
         .as_array_mut()
         .unwrap()
         .push(view_summary);
-    std::iter::once(declarations).chain(summary.map(|_| companion)).collect()
+    std::iter::once(declarations)
+        .chain(summary.map(|_| companion))
+        .collect()
 }
 
 fn rust_type(name: &str, type_kind: &str) -> serde_json::Value {

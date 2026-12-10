@@ -3,7 +3,7 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::rust_context::tests::rust_wave2_root_test_support::Context as Context;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::rust_context::tests::rust_wave2_root_test_support::Context as Context;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
@@ -13,12 +13,12 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::fact_source::TypedFactRequest;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::rust_context::tests::insert_context;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::rust_context::tests::insert_context;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::rust_context::visit_rust_reference_context_pages;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::rust_context::visit_rust_reference_context_pages;
 
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
     #[cfg(test)]
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
@@ -158,7 +158,7 @@ mod jvm_extraction_tests {
                                     }
                                 })
                                 .collect::<Vec<_>>();
-                            let payload = brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::semantic_request_json(
+                            let payload = brokk_bifrost_store::analyzer::store::resolution_stage::typed::semantic_request_json(
                             TypedFactRequest::new(&keys),
                         );
                             let plan = selection

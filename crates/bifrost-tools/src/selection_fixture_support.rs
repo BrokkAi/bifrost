@@ -4,7 +4,7 @@ use brokk_bifrost_analysis::analyzer::Language;
 use brokk_bifrost_analysis::analyzer::store::resolution_selection::selection_test_support::{
     SelectionFixture, parsed_fixture_state,
 };
-use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, GenerationId};
+use brokk_bifrost_analysis::analyzer::store::{ConcreteAnalyzerStore, GenerationId};
 use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
 use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
@@ -13,7 +13,7 @@ use git2::Oid;
 
 #[doc(hidden)]
 pub fn write_fixture_blob(
-    store: &AnalyzerStore,
+    store: &ConcreteAnalyzerStore,
     oid: &str,
     storage_language: &str,
     semantic_language: Language,
@@ -30,7 +30,7 @@ pub fn write_fixture_blob(
         Language::Java => {
             let state = parsed_fixture_state(&JavaAdapter, relative_path, source);
             store.write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                     Oid::from_str(oid).unwrap(),
                     storage_language,
@@ -41,22 +41,22 @@ pub fn write_fixture_blob(
             )
         }
         Language::Go => {
-            let state = parsed_fixture_state(&GoAdapter, relative_path, source);
+            let state = parsed_fixture_state(&GoAdapter::default(), relative_path, source);
             store.write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                     Oid::from_str(oid).unwrap(),
                     storage_language,
                 ),
                 generation,
-                &GoAdapter,
+                &GoAdapter::default(),
                 &state,
             )
         }
         Language::Rust => {
             let state = parsed_fixture_state(&RustAdapter::for_tests(), relative_path, source);
             store.write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                     Oid::from_str(oid).unwrap(),
                     storage_language,
@@ -93,7 +93,8 @@ impl JvmSelectionFixture {
 
     pub fn shared_rust_source(mount_count: usize, source: &str) -> SelectionFixture {
         Self::with_store(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_ephemeral()
+                .unwrap(),
             mount_count,
             "rust",
             Language::Rust,
@@ -110,7 +111,8 @@ impl JvmSelectionFixture {
         semantic_language: Language,
     ) -> SelectionFixture {
         Self::with_store(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_ephemeral()
+                .unwrap(),
             mount_count,
             storage_language,
             semantic_language,
@@ -147,7 +149,8 @@ impl JvmSelectionFixture {
         bootstrap: bool,
     ) -> SelectionFixture {
         Self::with_store(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_ephemeral()
+                .unwrap(),
             mount_count,
             storage_language,
             semantic_language,
@@ -159,7 +162,11 @@ impl JvmSelectionFixture {
 
     pub fn persistent(mount_count: usize) -> (tempfile::TempDir, SelectionFixture) {
         let temp = tempfile::tempdir().unwrap();
-        let store = AnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap();
+        let store =
+            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_persistent(
+                &temp.path().join("cache.db"),
+            )
+            .unwrap();
         let fixture = Self::with_store(
             store,
             mount_count,
@@ -173,7 +180,7 @@ impl JvmSelectionFixture {
     }
 
     pub fn with_store(
-        store: AnalyzerStore,
+        store: ConcreteAnalyzerStore,
         mount_count: usize,
         storage_language: &str,
         semantic_language: Language,
@@ -195,7 +202,7 @@ impl JvmSelectionFixture {
                             let state =
                                 parsed_fixture_state(&JavaAdapter, "src/Model.java", source);
                             store.write_parsed_blob_at_generation(
-                                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                                     Oid::from_str(oid).unwrap(),
                                     storage_language,
@@ -212,7 +219,7 @@ impl JvmSelectionFixture {
                                 source,
                             );
                             store.write_parsed_blob_at_generation(
-                                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                                     Oid::from_str(oid).unwrap(),
                                     storage_language,

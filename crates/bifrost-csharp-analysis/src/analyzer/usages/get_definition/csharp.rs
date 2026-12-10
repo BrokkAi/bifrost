@@ -141,11 +141,27 @@ use brokk_bifrost_csharp::syntax::variable_declarator_initializer;
 use brokk_bifrost_csharp::syntax::{
     CSharpNamedArgumentLabel, csharp_arity_preserving_full_name,
     csharp_constant_pattern_type_candidate, csharp_implicit_accessor_value,
-    csharp_is_member_variable_owner_kind, csharp_local_binder_name, csharp_named_argument_label,
-    csharp_nameof_type_candidates, csharp_parameter_name_and_type, csharp_type_node_identity,
-    csharp_using_directive_is_static, csharp_using_directive_target_node,
+    csharp_is_member_variable_owner_kind, csharp_is_write_accessor, csharp_local_binder_name,
+    csharp_named_argument_label, csharp_nameof_type_candidates, csharp_parameter_name_and_type,
+    csharp_type_node_identity, csharp_using_directive_is_static,
+    csharp_using_directive_target_node,
 };
 use std::cell::RefCell;
+
+#[derive(Default)]
+struct CSharpDefinitionState {
+    conditional_compilation: HashMap<ProjectFile, OnceCell<bool>>,
+}
+
+impl brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLanguageState
+    for CSharpDefinitionState
+{
+    fn retention_bytes(&self) -> Option<usize> {
+        // The per-file conditional-compilation cell is pinned to one batch's
+        // source snapshot; refuse reusable retention across requests.
+        None
+    }
+}
 
 pub(crate) struct CSharpDefinitionProvider<'a> {
     csharp: &'a CSharpAnalyzer,
@@ -366,6 +382,13 @@ impl<'a> CSharpDefinitionProvider<'a> {
                 .collect(),
         };
         self.admit_units(found)
+    }
+
+    fn members_for_owner(&self, owner: &CodeUnit, name: &str) -> Vec<CodeUnit> {
+        self.members_for_owner_name(&owner.fq_name(), name)
+            .into_iter()
+            .filter(|candidate| candidate.fq().parent().as_ref() == Some(owner.fq()))
+            .collect()
     }
 
     fn package_exists(&self, package: &str) -> bool {
@@ -686,7 +709,7 @@ impl<'a> CSharpDefinitionProvider<'a> {
             ),
             // The analyzer's own memo cell already holds this map behind an
             // `Arc`, so the unbudgeted path hands it straight back.
-            None => self.csharp.using_aliases_of(token, file),
+            None => Arc::new((**self.csharp.using_aliases_of(token, file)).clone()),
         }
     }
 
@@ -1346,6 +1369,8 @@ fn csharp_external_member_evidence(
             member,
         )),
         authority: DefinitionResolutionAuthority::Incumbent,
+        selection_callable: false,
+        binding_external_call: None,
     }
 }
 
@@ -2085,7 +2110,7 @@ fn csharp_unqualified_call_closed_under_additions(
         if csharp_declares_unindexed_member(definitions, class, member) != Some(false) {
             return false;
         }
-        members.extend(definitions.members_for_owner_name(&class.fq_name(), member));
+        members.extend(definitions.members_for_owner(class, member));
         if members.len() > 1 {
             return false;
         }
@@ -2644,9 +2669,9 @@ fn resolve_csharp_reference(
                 extension_open = extensions.open;
                 model_extension_owners = extensions.model_owners;
                 if let Some(reason) = extensions.open {
-                    let open = brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen::content(
+                    let open = brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::content(
                         reason,
-                        brokk_bifrost_semantic::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGES,
+                        brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGES,
                     );
                     analyzer.record_query_incomplete(
                         brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
@@ -3671,7 +3696,7 @@ fn csharp_dynamic_binding_is_visible(
         identifier.start_byte(),
     );
     for owner in owners {
-        for candidate in definitions.members_for_owner_name(&owner.fq_name(), name) {
+        for candidate in definitions.members_for_owner(&owner, name) {
             if !definitions.scope_step() {
                 return false;
             }
@@ -3723,6 +3748,9 @@ fn csharp_seed_active_path<'tree, T: Clone + Eq + std::hash::Hash>(
         }
         if enters_scope {
             bindings.enter_scope();
+            if csharp_is_write_accessor(node) {
+                bindings.declare_shadow("value");
+            }
         }
 
         if (node.kind() == "parameter" || csharp_is_local_variable_declaration(node))
@@ -4150,6 +4178,17 @@ fn csharp_reference_node<'tree>(
         return Some(CSharpReferenceNode::NamedArgumentLabel { label: node, shape });
     }
 
+    if let Some(brokk_bifrost_csharp::structural::CSharpInitializerLabel::With {
+        typed_receiver,
+        ..
+    }) = brokk_bifrost_csharp::structural::csharp_initializer_label(node)
+    {
+        return Some(CSharpReferenceNode::Member {
+            receiver: typed_receiver?,
+            name: node,
+        });
+    }
+
     let original = node;
     let mut current = node;
     while let Some(parent) = current.parent() {
@@ -4191,10 +4230,15 @@ fn csharp_reference_node<'tree>(
                 && parent
                     .child_by_field_name("subscript")
                     .is_some_and(|subscript| same_node(subscript, current)))
-            || (matches!(
-                parent.kind(),
-                "string_literal" | "character_literal" | "argument" | "bracketed_argument_list"
-            ) && csharp_element_access_ancestor(parent))
+            // A bracket itself names the indexer, including when
+            // its argument is a reference rather than a literal.
+            || (matches!(current.kind(), "[" | "]")
+                && parent.kind() == "bracketed_argument_list"
+                && parent.parent().is_some_and(|element| {
+                    element.kind() == "element_access_expression"
+                        && element.child_by_field_name("subscript") == Some(parent)
+                }))
+            || csharp_indexer_literal_step(current, parent)
             || (parent.kind() == "object_creation_expression"
                 && (parent.child_by_field_name("type") == Some(current)
                     || csharp_first_type_child(parent) == Some(current)))
@@ -4265,26 +4309,51 @@ fn csharp_reference_node<'tree>(
     }
 }
 
-fn csharp_element_access_ancestor(node: Node<'_>) -> bool {
-    let mut current = node;
-    while let Some(parent) = current.parent() {
-        if parent.kind() == "element_access_expression"
-            && parent
-                .child_by_field_name("subscript")
-                .is_some_and(|subscript| same_node(subscript, current))
-        {
-            return true;
-        }
-        if matches!(
-            parent.kind(),
-            "string_literal" | "character_literal" | "argument" | "bracketed_argument_list"
-        ) {
-            current = parent;
-            continue;
-        }
-        return false;
+// Only a literal index has no reference of its own. A reference inside an
+// index expression must never climb out to the containing indexer.
+fn csharp_indexer_literal_step(current: Node<'_>, parent: Node<'_>) -> bool {
+    fn literal(node: Node<'_>) -> bool {
+        matches!(
+            node.kind(),
+            "string_literal"
+                | "verbatim_string_literal"
+                | "raw_string_literal"
+                | "character_literal"
+                | "integer_literal"
+                | "real_literal"
+                | "boolean_literal"
+                | "null_literal"
+        )
     }
-    false
+    let literal_node = match parent.kind() {
+        "argument" if literal(current) => current,
+        "bracketed_argument_list" if current.kind() == "argument" => {
+            let Some(child) = brokk_bifrost_csharp::structural::first_argument_value(current)
+                .filter(|child| literal(*child))
+            else {
+                return false;
+            };
+            child
+        }
+        _ if literal(parent) => parent,
+        _ => return false,
+    };
+    let Some(argument) = literal_node
+        .parent()
+        .filter(|node| node.kind() == "argument")
+    else {
+        return false;
+    };
+    let Some(list) = argument
+        .parent()
+        .filter(|node| node.kind() == "bracketed_argument_list")
+    else {
+        return false;
+    };
+    list.parent().is_some_and(|element| {
+        element.kind() == "element_access_expression"
+            && element.child_by_field_name("subscript") == Some(list)
+    })
 }
 
 /// Whether `node` spells the whole of the attribute name node `name`.
@@ -4717,6 +4786,8 @@ fn csharp_external_constructor_evidence(
             member,
         )),
         authority: DefinitionResolutionAuthority::Incumbent,
+        selection_callable: false,
+        binding_external_call: None,
     }
 }
 
@@ -5662,7 +5733,7 @@ fn csharp_non_constructor_member_candidates(
     }
     let constructor_name = csharp_source_identifier(owner);
     definitions
-        .members_for_owner_name(&owner.fq_name(), name)
+        .members_for_owner(owner, name)
         .into_iter()
         .filter(|candidate| {
             if !definitions.scope_step() {
@@ -6112,7 +6183,7 @@ fn csharp_collection_element_owner_types(
                 if !seen.insert(current.clone()) {
                     continue;
                 }
-                let members = definitions.members_for_owner_name(&current.fq_name(), name);
+                let members = definitions.members_for_owner(&current, name);
                 if !members.is_empty() {
                     return csharp_member_element_type_owners(
                         token,
@@ -7406,10 +7477,7 @@ fn csharp_unindexed_type_qualifier_names(
         return Vec::new();
     }
     for owner in csharp_enclosing_class_chain(analyzer, definitions, file, receiver.start_byte()) {
-        if !definitions
-            .members_for_owner_name(&owner.fq_name(), name)
-            .is_empty()
-        {
+        if !definitions.members_for_owner(&owner, name).is_empty() {
             return Vec::new();
         }
     }
@@ -7487,9 +7555,7 @@ fn csharp_nearest_member_types(
                 if !seen.insert(current.clone()) {
                     continue;
                 }
-                level_declares_member |= !definitions
-                    .members_for_owner_name(&current.fq_name(), name)
-                    .is_empty();
+                level_declares_member |= !definitions.members_for_owner(&current, name).is_empty();
                 csharp_collect_member_types(
                     csharp,
                     token,
@@ -8173,10 +8239,11 @@ fn csharp_member_declared_by_indexed_static_using(
     member: &str,
 ) -> bool {
     csharp_static_using_targets(definitions, token, file).any(|target| {
-        definitions.type_exists(&target)
-            && !definitions
-                .members_for_owner_name(&target, member)
-                .is_empty()
+        definitions
+            .fqn(&target)
+            .into_iter()
+            .filter(CodeUnit::is_class)
+            .any(|owner| !definitions.members_for_owner(&owner, member).is_empty())
     })
 }
 
@@ -8261,6 +8328,9 @@ fn csharp_seed_legacy_active_path(
             }
             if enters_scope {
                 bindings.enter_scope();
+                if csharp_is_write_accessor(node) {
+                    bindings.declare_shadow("value");
+                }
             }
             if (node.kind() == "parameter" || csharp_is_local_variable_declaration(node))
                 && node.end_byte() <= cutoff_start
@@ -8370,7 +8440,8 @@ pub(crate) fn resolve_definition_dispatch<'a>(
                 // exact-source check and conditional result across its sites.
                 definitions.conditional_compilation = Some(
                     context
-                        .language_state::<HashMap<ProjectFile, OnceCell<bool>>>()
+                        .language_state::<CSharpDefinitionState>()
+                        .conditional_compilation
                         .entry(request.file.clone())
                         .or_default(),
                 );
@@ -8818,7 +8889,8 @@ mod tests {
                             panic!("expected the C# definition outcome");
                         };
                         let cached = batch
-                            .language_state_ref::<HashMap<ProjectFile, OnceCell<bool>>>()[file]
+                            .language_state_ref::<CSharpDefinitionState>()
+                            .conditional_compilation[file]
                             .get()
                             .copied();
                         if site_tree.is_none() {

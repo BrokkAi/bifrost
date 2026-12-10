@@ -89,6 +89,50 @@ fn definition_lookup_diagnostics_incomplete_reason(
     )
 }
 
+pub(crate) fn preparation_status(reason: DefinitionLookupIncompleteReason) -> &'static str {
+    match reason {
+        DefinitionLookupIncompleteReason::Cancelled
+        | DefinitionLookupIncompleteReason::TimeBudget => "cancelled",
+        _ => "incomplete",
+    }
+}
+
+pub(crate) fn ensure_definition_resolution(
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> Result<(), (DefinitionLookupIncompleteReason, DefinitionDiagnostic)> {
+    use crate::result_incomplete::ResolutionPrepStop;
+    let stop = match crate::result_incomplete::ensure_resolution_outcome(analyzer, cancellation) {
+        Ok(()) => return Ok(()),
+        Err(stop) => stop,
+    };
+    let (reason, kind, message) = match stop {
+        ResolutionPrepStop::TimeBudget => (
+            DefinitionLookupIncompleteReason::TimeBudget,
+            "definition_time_budget_exceeded",
+            "definition lookup exceeded its time budget; results are incomplete".to_owned(),
+        ),
+        ResolutionPrepStop::Cancelled => (
+            DefinitionLookupIncompleteReason::Cancelled,
+            "cancelled",
+            "definition lookup was cancelled; results are incomplete".to_owned(),
+        ),
+        ResolutionPrepStop::Unavailable(message) => (
+            DefinitionLookupIncompleteReason::AnalysisFailure,
+            "analysis_incomplete",
+            message,
+        ),
+    };
+    Err((
+        reason,
+        DefinitionDiagnostic {
+            claim: None,
+            kind: kind.to_owned(),
+            message,
+        },
+    ))
+}
+
 pub fn get_definitions_by_reference(
     analyzer: &dyn IAnalyzer,
     params: GetDefinitionByReferenceParams,
@@ -101,6 +145,21 @@ pub fn get_definitions_by_reference_with_cancellation(
     params: GetDefinitionByReferenceParams,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> GetDefinitionByReferenceResult {
+    if let Err((reason, diagnostic)) = ensure_definition_resolution(analyzer, cancellation) {
+        return GetDefinitionByReferenceResult {
+            results: params
+                .references
+                .into_iter()
+                .map(|query| DefinitionByReferenceLookupResult {
+                    query,
+                    status: preparation_status(reason).to_owned(),
+                    completion: Completion::incomplete(reason),
+                    definitions: Vec::new(),
+                    diagnostics: vec![diagnostic.clone()],
+                })
+                .collect(),
+        };
+    }
     let scope = cancellation.map_or_else(
         || AnalyzerQueryScope::new(analyzer),
         |cancellation| AnalyzerQueryScope::with_cancellation(analyzer, cancellation),
@@ -135,19 +194,45 @@ pub(crate) fn record_query_read_incomplete(
     reason: QueryReadIncomplete,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) {
-    use crate::result_incomplete::{ToolResultIncomplete, ToolResultIncompleteReason as R};
-    let entry = ToolResultIncomplete::from(reason);
+    let timed_out =
+        cancellation.is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_timed_out);
+    record_lookup_read_incomplete(
+        completion,
+        diagnostics,
+        crate::result_incomplete::ToolResultIncomplete::from(reason),
+        timed_out,
+    );
+}
+
+/// [`record_query_read_incomplete`] for a gap the dispatch tripwire reports as
+/// a summary reason (#15918): every definition, declaration and by-reference
+/// lookup in the result is marked, because the gap cannot be attributed to one.
+pub(crate) fn mark_lookup_read_incomplete(
+    completion: &mut DefinitionLookupCompletion,
+    diagnostics: &mut Vec<DefinitionDiagnostic>,
+    reason: crate::searchtools::summaries::SummaryIncompleteReason,
+) {
+    record_lookup_read_incomplete(
+        completion,
+        diagnostics,
+        reason.into(),
+        reason == crate::searchtools::summaries::SummaryIncompleteReason::TimeBudget,
+    );
+}
+
+fn record_lookup_read_incomplete(
+    completion: &mut DefinitionLookupCompletion,
+    diagnostics: &mut Vec<DefinitionDiagnostic>,
+    entry: crate::result_incomplete::ToolResultIncomplete,
+    timed_out: bool,
+) {
+    use crate::result_incomplete::ToolResultIncompleteReason as R;
     let (kind, incomplete_reason, message) = match entry.reason {
-        R::Cancelled
-            if cancellation
-                .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_timed_out) =>
-        {
-            (
-                "definition_time_budget_exceeded",
-                DefinitionLookupIncompleteReason::TimeBudget,
-                "definition lookup exceeded its time budget; results are incomplete".to_owned(),
-            )
-        }
+        R::Cancelled if timed_out => (
+            "definition_time_budget_exceeded",
+            DefinitionLookupIncompleteReason::TimeBudget,
+            "definition lookup exceeded its time budget; results are incomplete".to_owned(),
+        ),
         R::Cancelled => (
             "cancelled",
             DefinitionLookupIncompleteReason::Cancelled,
@@ -157,6 +242,11 @@ pub(crate) fn record_query_read_incomplete(
             "cpp_navigation_structure_unavailable",
             DefinitionLookupIncompleteReason::StructureUnavailable,
             entry.detail.expect("structure failure describes its file"),
+        ),
+        R::SemanticModelsPending => (
+            "semantic_models_pending",
+            DefinitionLookupIncompleteReason::SemanticModelsPending,
+            "semantic models are still activating; results are incomplete".to_owned(),
         ),
         R::AnalysisFailure | R::SemanticEvidenceIncomplete => (
             "analysis_incomplete",
@@ -174,6 +264,23 @@ pub(crate) fn record_query_read_incomplete(
             kind: kind.to_string(),
             message,
         });
+    }
+}
+
+impl crate::searchtools::summaries::ReadCompleted for GetDefinitionByReferenceResult {
+    fn reports_complete(&self) -> bool {
+        self.results
+            .iter()
+            .all(|result| result.completion.is_complete())
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        for result in &mut self.results {
+            mark_lookup_read_incomplete(&mut result.completion, &mut result.diagnostics, reason);
+        }
     }
 }
 
@@ -379,6 +486,13 @@ pub(crate) fn resolve_definition_context_symbol(
                             item.input,
                             item.matches.join(", ")
                         ),
+                    }]);
+                }
+                Some(PathQualifiedSelector::Blocked { input, kind }) => {
+                    return Err(vec![DefinitionDiagnostic {
+                        claim: None,
+                        kind: blocked_input_kind(kind).to_string(),
+                        message: blocked_input_message(&input, kind),
                     }]);
                 }
                 None => None,

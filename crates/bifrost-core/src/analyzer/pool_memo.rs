@@ -47,11 +47,22 @@ fn unwrap_infallible<T>(result: Result<T, std::convert::Infallible>) -> T {
 const CANCELLABLE_WAIT_INTERVAL: Duration = Duration::from_millis(10);
 
 thread_local! {
+    /// Set on every worker of [`summary_batch_pool`].
+    static ON_SUMMARY_BATCH_POOL: Cell<bool> = const { Cell::new(false) };
     /// Set on every worker of [`dedicated_build_pool`]. Such a worker is running
     /// a dedicated build's own parallelism, so it must never park on a memo: the
     /// build it would wait for can be the very build whose jobs it is running
     /// (the issue #549 shape, one pool inwards).
     static ON_DEDICATED_BUILD_POOL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a whole-workspace build may fan out on rayon from this thread.
+///
+/// Only off the rayon pool. On a worker, a job stolen by the build's own
+/// fan-out can park on a memo whose builder sits lower in the same stack, so
+/// pool-safe builds run serially there.
+pub fn pool_safe_parallel() -> bool {
+    rayon::current_thread_index().is_none()
 }
 
 /// The rayon pool that background index builds run on.
@@ -75,6 +86,36 @@ fn dedicated_build_pool() -> &'static rayon::ThreadPool {
             .build()
             .expect("dedicated index-build pool")
     })
+}
+
+/// The pool that unit-summary batch workers run on.
+///
+/// It is deliberately separate from [`dedicated_build_pool`]: a summary batch
+/// holds the summary-pass gate while its workers run, and an analyzer update
+/// running on the build pool can enter Rust reconciliation and wait on that
+/// same gate. Sharing one pool lets every build-pool worker park on the gate
+/// while the summary pass waits for workers queued behind them.
+fn summary_batch_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(default_parallelism())
+            .thread_name(|index| format!("bifrost-summary-batch-{index}"))
+            .start_handler(|_| ON_SUMMARY_BATCH_POOL.with(|flag| flag.set(true)))
+            .build()
+            .expect("summary batch pool")
+    })
+}
+
+/// Run `task` on [`summary_batch_pool`] and return its value.
+pub fn install_on_summary_batch_pool<R: Send>(task: impl FnOnce() -> R + Send) -> R {
+    let context = super::carried_context::CarriedContext::current();
+    let task = move || context.run(task);
+    if ON_SUMMARY_BATCH_POOL.with(Cell::get) {
+        task()
+    } else {
+        summary_batch_pool().install(task)
+    }
 }
 
 /// Run `task` on [`dedicated_build_pool`] and return immediately.
@@ -440,8 +481,8 @@ impl<T> PoolSafeMemo<T> {
 
         let built = Arc::new(match policy {
             BuildPolicy::ForceParallel => build_parallel(),
-            BuildPolicy::PoolSafe if rayon::current_thread_index().is_some() => build_serial(),
-            BuildPolicy::PoolSafe => build_parallel(),
+            BuildPolicy::PoolSafe if pool_safe_parallel() => build_parallel(),
+            BuildPolicy::PoolSafe => build_serial(),
         });
 
         self.publish(built)
@@ -847,6 +888,32 @@ where
         Self {
             cells: RwLock::new(HashMap::default()),
         }
+    }
+
+    /// Count the table and its cells at a quiescent handoff. `key` and
+    /// `value` return the retained size including their inline representation.
+    /// Empty cells still own their allocation after a failed build.
+    pub fn weigh(&self, key: impl Fn(&K) -> usize, value: impl Fn(&V) -> usize) -> usize {
+        let cells = self
+            .cells
+            .read()
+            .expect("keyed pool memo read lock poisoned");
+        crate::hash::allocated_table_slot_bytes::<(K, Arc<PoolSafeMemo<V>>)>(cells.capacity())
+            + cells
+                .iter()
+                .map(|(k, cell)| {
+                    key(k).saturating_sub(std::mem::size_of::<K>())
+                        + crate::allocation_size::allocation_size(
+                            2 * std::mem::size_of::<usize>()
+                                + std::mem::size_of::<PoolSafeMemo<V>>(),
+                        )
+                        + cell.get().map_or(0, |v| {
+                            crate::allocation_size::allocation_size(
+                                2 * std::mem::size_of::<usize>() + std::mem::size_of::<V>(),
+                            ) + value(&v).saturating_sub(std::mem::size_of::<V>())
+                        })
+                })
+                .sum::<usize>()
     }
 
     /// Every cell, removed so that the caller drops them outside the lock.

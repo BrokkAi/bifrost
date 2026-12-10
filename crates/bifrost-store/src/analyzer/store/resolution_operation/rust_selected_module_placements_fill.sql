@@ -142,7 +142,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  CROSS JOIN temp.selected_unit_member_blobs AS attachment
   ON attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal
  AND attachment.blob_id=changed.base_blob
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS attribute
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS attribute
   ON attribute.summary_id=member.summary_id AND attribute.member_ordinal=member.member_ordinal
  AND attribute.placement NOT IN ('inline','enum_declaration')
  CROSS JOIN main.rust_resolution_unit_summary_contexts AS context ON context.summary_id=member.summary_id
@@ -159,7 +159,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
   INDEXED BY resolution_unit_summary_members_path
   ON included_member.rel_path=cr_join(cr_parent(roots.rel_path), include.relative_path)
  AND included_member.summary_id=roots.summary_id
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS included_attribute
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS included_attribute
   ON included_attribute.summary_id=included_member.summary_id
  AND included_attribute.member_ordinal=included_member.member_ordinal
  AND included_attribute.source_kind='include'
@@ -175,12 +175,12 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  SELECT DISTINCT candidate.summary_id, other.rel_path, other.blob_id, attribute.module_path,
         json(context.cfg_atoms)
  FROM include_candidate AS candidate
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS co
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS co
   ON co.summary_id=candidate.summary_id AND co.container_path=candidate.container_path
  AND co.member_ordinal<>candidate.member_ordinal
  CROSS JOIN main.resolution_unit_summary_members AS other
   ON other.summary_id=co.summary_id AND other.member_ordinal=co.member_ordinal
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS attribute
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS attribute
   ON attribute.summary_id=other.summary_id AND attribute.member_ordinal=other.member_ordinal
  AND attribute.placement NOT IN ('inline','enum_declaration')
  CROSS JOIN main.rust_resolution_unit_summary_contexts AS context ON context.summary_id=other.summary_id
@@ -245,13 +245,13 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  CROSS JOIN temp.selected_unit_member_blobs AS attachment
   ON attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal
  AND attachment.blob_id=changed.base_blob
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS parent_attribute
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS parent_attribute
   ON parent_attribute.summary_id=member.summary_id
  AND parent_attribute.member_ordinal=member.member_ordinal
  AND parent_attribute.placement<>'enum_declaration'
  CROSS JOIN main.resolution_unit_summary_containers AS child
   ON child.summary_id=member.summary_id AND child.parent_container_path=parent_attribute.container_path
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS child_attribute
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS child_attribute
   ON child_attribute.summary_id=child.summary_id AND child_attribute.container_path=child.container_path
  AND child_attribute.placement IN ('mod_declaration','path_attribute')
  AND child_attribute.source_kind='declared'
@@ -263,7 +263,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  -- cfg is true for the unit and no macro gates its route. A cfg-false or
  -- undecided sibling `mod child;` proves nothing, so D's edge is still judged.
  WHERE NOT EXISTS(
-  SELECT 1 FROM main.rust_resolution_unit_summary_placement_attributes AS sibling_attribute
+  SELECT 1 FROM main.rust_resolution_unit_summary_placement_attributes_surface AS sibling_attribute
   CROSS JOIN main.resolution_unit_summary_members AS sibling
    ON sibling.summary_id=sibling_attribute.summary_id
   AND sibling.member_ordinal=sibling_attribute.member_ordinal
@@ -339,13 +339,13 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  CROSS JOIN main.resolution_unit_summary_members AS host_member
   INDEXED BY resolution_unit_summary_members_path
   ON host_member.rel_path=selected.rel_path AND host_member.summary_id=selected.summary_id
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS host
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS host
   ON host.summary_id=host_member.summary_id AND host.member_ordinal=host_member.member_ordinal
  AND host.placement NOT IN ('inline','enum_declaration') AND host.source_kind<>'include'
  CROSS JOIN main.resolution_unit_summary_members AS target
   INDEXED BY resolution_unit_summary_members_path
   ON target.rel_path=selected.target_path AND target.summary_id=selected.summary_id
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS included
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS included
   ON included.summary_id=target.summary_id AND included.member_ordinal=target.member_ordinal
  AND included.source_kind='include' AND included.container_path=host.container_path
  AND included.module_path=selected.parent_module
@@ -361,7 +361,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  CROSS JOIN main.resolution_unit_summary_members AS target
   INDEXED BY resolution_unit_summary_members_path
   ON target.rel_path=selected.target_path AND target.summary_id=selected.summary_id
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS included
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS included
   ON included.summary_id=target.summary_id AND included.member_ordinal=target.member_ordinal
  AND included.source_kind='include' AND included.container_path=alive.container_path
  AND included.module_path=selected.parent_module
@@ -383,7 +383,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  CROSS JOIN main.resolution_unit_summary_placements AS placement
   INDEXED BY resolution_unit_summary_placements_surface_lookup
   ON placement.summary_id=members.summary_id AND placement.member_ordinal=members.member_ordinal
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS attribute
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS attribute
   ON attribute.summary_id=placement.summary_id AND attribute.container_path=placement.container_path
  AND attribute.member_ordinal=placement.member_ordinal
  CROSS JOIN temp.surface_dense AS root_scope
@@ -459,7 +459,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
   INDEXED BY resolution_unit_summary_members_path
   ON included_member.rel_path=cr_join(cr_parent(member.rel_path), include.relative_path)
  AND included_member.summary_id=dead.summary_id
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS included
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS included
   ON included.summary_id=included_member.summary_id
  AND included.member_ordinal=included_member.member_ordinal
  AND included.source_kind='include'
@@ -486,7 +486,7 @@ FROM (
 ) AS unplaced
 CROSS JOIN main.resolution_unit_summary_members AS member
  ON member.summary_id=unplaced.summary_id AND member.member_ordinal=unplaced.member_ordinal
-LEFT JOIN main.rust_resolution_unit_summary_placement_attributes AS attribute
+LEFT JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS attribute
  ON attribute.summary_id=unplaced.summary_id AND attribute.container_path=unplaced.container_path
 AND attribute.member_ordinal=unplaced.member_ordinal;
 
@@ -531,7 +531,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  CROSS JOIN temp.selected_unit_member_blobs AS attachment
   ON attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal
  AND attachment.blob_id=changed.base_blob
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS attribute
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS attribute
   ON attribute.summary_id=member.summary_id AND attribute.member_ordinal=member.member_ordinal
  -- A file included inside an inline module sits in that inline container, so
  -- its include placement is a root even though the container is inline.
@@ -561,7 +561,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  SELECT opening.summary_id, opening.module_path,
         cr_module_file_dir(opening.placement, opener.rel_path), cr_parent(opener.rel_path)
  FROM ancestors
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS opening
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS opening
   ON opening.summary_id=ancestors.summary_id AND opening.module_path=ancestors.module_path
  AND opening.source_kind='declared' AND opening.placement NOT IN ('inline','enum_declaration')
  CROSS JOIN main.resolution_unit_summary_members AS opener
@@ -576,7 +576,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
   ON child.summary_id=below.summary_id
  AND child.container_path=CASE below.module_path WHEN 'crate' THEN '' ELSE below.module_path END
  AND CASE child.parent_container_path WHEN '' THEN 'crate' ELSE child.parent_container_path END=parent.module_path
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS inline
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS inline
   ON inline.summary_id=child.summary_id AND inline.container_path=child.container_path
  AND inline.placement='inline' AND inline.source_kind='declared'
  CROSS JOIN main.resolution_unit_summary_members AS declaring
@@ -719,7 +719,7 @@ WHERE selected.side=1 AND selected.activation<>0 AND NOT selected.gated
      AND ((selected.activation=-1 AND persisted.activation=-1)
           OR (selected.activation=1 AND persisted.activation=1
               AND EXISTS(
-               SELECT 1 FROM main.rust_resolution_unit_summary_placement_attributes AS placed
+               SELECT 1 FROM main.rust_resolution_unit_summary_placement_attributes_surface AS placed
                WHERE placed.summary_id=selected.summary_id
                  AND placed.container_path=selected.child_module
                  AND placed.source_kind='declared'
@@ -761,7 +761,7 @@ WHERE selected.side=1 AND selected.activation<>0
   AND NOT EXISTS(
    SELECT 1 FROM main.resolution_unit_summary_members AS target
     INDEXED BY resolution_unit_summary_members_path
-   CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS placed
+   CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS placed
     ON placed.summary_id=target.summary_id AND placed.member_ordinal=target.member_ordinal
    AND placed.source_kind='include' AND placed.module_path=selected.parent_module
    WHERE selected.activation=1

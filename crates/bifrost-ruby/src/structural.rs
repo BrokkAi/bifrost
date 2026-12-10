@@ -1,8 +1,8 @@
 //! Ruby structural spec for `query_code`.
 
-use crate::local_bindings::{
-    LocalBindingTimeline, UnboundedLocalBindingBudget, collect_local_bindings,
-};
+#[cfg(test)]
+use crate::local_bindings::UnboundedLocalBindingBudget;
+use crate::local_bindings::{LocalBindingTimeline, collect_local_bindings};
 use crate::syntax::{
     RubyWriterPosition, call_method_node, ruby_assigned_value, ruby_call_arguments,
     ruby_call_receiver, ruby_callee_spelling, ruby_callee_token, ruby_element_arguments,
@@ -40,7 +40,9 @@ use brokk_bifrost_core::analyzer::structural::result_use::{
 use brokk_bifrost_core::analyzer::structural::routes::{
     IdentityRouteSupport, NO_IDENTITY_ROUTE_SUPPORT,
 };
-use brokk_bifrost_core::analyzer::structural::spec::{RoleSink, StructuralSpec};
+use brokk_bifrost_core::analyzer::structural::spec::{
+    LoopChildFrequency, RoleSink, StructuralSpec,
+};
 use brokk_bifrost_core::analyzer::tree_walk::first_named_child_of_kind;
 use brokk_bifrost_core::analyzer::{Language, Range};
 use brokk_bifrost_core::hash::HashSet;
@@ -157,9 +159,7 @@ fn has_recovery_descendant(root: Node<'_>) -> bool {
         if node.id() != root.id() && (node.is_error() || node.is_missing()) {
             return true;
         }
-        for index in (0..node.named_child_count()).rev() {
-            stack.push(node.named_child(index).expect("named child exists"));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     false
 }
@@ -198,9 +198,7 @@ impl RubyCallResultUseIndex {
             if node.kind() == "call" {
                 sites.push(ruby_call_result_use(node, source));
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         Self {
             inner: CallResultUseIndex::new(sites),
@@ -256,7 +254,9 @@ pub const RUBY_KIND_TABLE: &[(&str, NormalizedKind)] = &[
     ("if", NormalizedKind::If),
     ("unless", NormalizedKind::If),
     ("while", NormalizedKind::WhileLoop),
+    ("while_modifier", NormalizedKind::WhileLoop),
     ("until", NormalizedKind::WhileLoop),
+    ("until_modifier", NormalizedKind::WhileLoop),
     ("for", NormalizedKind::ForLoop),
 ];
 
@@ -404,9 +404,7 @@ pub fn ruby_unconditional_loop_body<'tree>(node: Node<'tree>, source: &str) -> O
                 return None;
             }
         }
-        for index in (0..current.named_child_count()).rev() {
-            stack.push(current.named_child(index).expect("named child exists"));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
     let block = node
         .child_by_field_name("block")
@@ -505,47 +503,120 @@ pub(crate) fn is_value_read_position(node: Node<'_>) -> bool {
 /// do; identifiers are classified against their scope's precomputed
 /// [`LocalBindingTimeline`], never by a per-identifier backward scan.
 fn bare_call_identifier_starts(root: Node<'_>, source: &str) -> HashSet<usize> {
+    bare_call_identifier_starts_with_admission(root, source, None, None)
+        .expect("unbounded Ruby call-site preparation")
+}
+
+fn bare_call_identifier_starts_with_admission(
+    root: Node<'_>,
+    source: &str,
+    cancellation: Option<&brokk_bifrost_core::CancellationToken>,
+    admission: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+) -> Result<
+    HashSet<usize>,
+    brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop,
+> {
+    use crate::local_bindings::{LocalBindingBudget, drop_admitted_vec, push_admitted};
+    use brokk_bifrost_core::analyzer::structural::admission::{AdmissionFrame, try_insert_set};
+    use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop;
+
+    struct Budget<'a> {
+        admission: Option<
+            &'a mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+        cancellation: Option<&'a brokk_bifrost_core::CancellationToken>,
+    }
+    impl LocalBindingBudget for Budget<'_> {
+        type Error = StructuralFactCollectorStop;
+        fn enter_node(&mut self) -> Result<(), Self::Error> {
+            if self
+                .cancellation
+                .is_some_and(brokk_bifrost_core::CancellationToken::is_cancelled)
+            {
+                Err(StructuralFactCollectorStop::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+        fn before_insert(&mut self) -> Result<(), Self::Error> {
+            self.enter_node()
+        }
+        fn charge_name(&mut self, _: &str) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn memory_admission(
+            &mut self,
+        ) -> Option<&mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission>
+        {
+            self.admission.as_mut().map(|admission| &mut **admission as &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission)
+        }
+        fn memory_error(
+            error: brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+        ) -> Self::Error {
+            StructuralFactCollectorStop::Memory(error)
+        }
+    }
+
+    let mut frame = admission.map(AdmissionFrame::new);
+    let mut budget = Budget {
+        admission: frame.as_mut().map(|frame| frame as &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission),
+        cancellation,
+    };
     let mut starts = HashSet::default();
     let mut timelines: Vec<LocalBindingTimeline> = Vec::new();
-    let mut scopes: Vec<(Node<'_>, Option<usize>)> = vec![(root, None)];
+    let mut scopes: Vec<(Node<'_>, Option<usize>)> = Vec::new();
+    push_admitted(&mut scopes, (root, None), &mut budget)?;
     while let Some((scope, inherited)) = scopes.pop() {
+        budget.enter_node()?;
         let body = scope.child_by_field_name("body").unwrap_or(scope);
         let inherited_bindings = matches!(scope.kind(), "lambda" | "block" | "do_block")
             .then(|| inherited.map(|index| (&timelines[index], scope.start_byte())))
             .flatten();
-        let collection = collect_local_bindings(
-            source,
-            scope,
-            body,
-            inherited_bindings,
-            &mut UnboundedLocalBindingBudget,
-        )
-        .unwrap_or_else(|impossible| match impossible {});
+        let collection =
+            collect_local_bindings(source, scope, body, inherited_bindings, &mut budget)?;
         let timeline_index = timelines.len();
-        timelines.push(collection.timeline);
+        push_admitted(&mut timelines, collection.timeline, &mut budget)?;
         let timeline = &timelines[timeline_index];
-
-        let mut walk = vec![scope];
+        let mut walk = Vec::new();
+        push_admitted(&mut walk, scope, &mut budget)?;
         while let Some(node) = walk.pop() {
+            budget.enter_node()?;
             for index in (0..node.named_child_count()).rev() {
                 let Some(child) = node.named_child(index) else {
                     continue;
                 };
                 if is_nested_scope_root(child) {
-                    scopes.push((child, Some(timeline_index)));
+                    push_admitted(&mut scopes, (child, Some(timeline_index)), &mut budget)?;
                 } else {
-                    walk.push(child);
+                    push_admitted(&mut walk, child, &mut budget)?;
                 }
             }
             if node.kind() == "identifier"
                 && is_value_read_position(node)
                 && !timeline.is_active_at(node_text(node, source), node.start_byte())
             {
-                starts.insert(node.start_byte());
+                if let Some(admission) = budget.memory_admission() {
+                    try_insert_set(&mut starts, node.start_byte(), admission)
+                        .map_err(StructuralFactCollectorStop::Memory)?;
+                } else {
+                    starts.insert(node.start_byte());
+                }
             }
         }
+        drop_admitted_vec(walk, &mut budget);
     }
-    starts
+    let retained = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+        starts.capacity(),
+        std::mem::size_of::<usize>(),
+    );
+    drop(timelines);
+    drop(scopes);
+    if let Some(frame) = frame {
+        frame.transfer(retained);
+    }
+    Ok(starts)
 }
 
 fn attach_argument_roles(sink: &mut RoleSink<'_>, arguments: Node<'_>) {
@@ -664,7 +735,7 @@ pub(crate) fn ruby_string_literal_value(node: Node<'_>, source: &str) -> Option<
     if !matches!(quote, '\'' | '"') {
         return None;
     }
-    let mut value = String::new();
+    let mut value = String::with_capacity(node.end_byte() - node.start_byte());
     let mut cursor = node.walk();
     let mut children = node.named_children(&mut cursor);
     while let Some(child) = children.next() {
@@ -731,7 +802,8 @@ fn ruby_integer_literal_value(node: Node<'_>, source: &str) -> Option<IntegerLit
         return None;
     }
     let text = node_text(literal, source);
-    let compact = text.replace('_', "");
+    let mut compact = String::with_capacity(text.len());
+    compact.extend(text.chars().filter(|&character| character != '_'));
     let (radix, digits) = if let Some(digits) = compact
         .strip_prefix("0x")
         .or_else(|| compact.strip_prefix("0X"))
@@ -987,6 +1059,29 @@ static RUBY_LEXICAL_ENVIRONMENT_SUPPORT: LexicalEnvironmentSupport =
         .supported(EnvironmentAxis::BindingIntervals);
 
 impl StructuralSpec for RubyStructuralSpec {
+    fn boolean_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn null_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn loop_child_frequency(&self, node: Node<'_>, child: Node<'_>) -> LoopChildFrequency {
+        use LoopChildFrequency::{OncePerEntry, PerIteration, Unknown};
+        let is_field = |field| node.child_by_field_name(field) == Some(child);
+        match node.kind() {
+            "for" if is_field("value") => OncePerEntry,
+            "for" if is_field("pattern") || is_field("body") => PerIteration,
+            "while" | "until" | "while_modifier" | "until_modifier"
+                if is_field("condition") || is_field("body") =>
+            {
+                PerIteration
+            }
+            _ => Unknown,
+        }
+    }
+
     fn language(&self) -> Language {
         Language::Ruby
     }
@@ -1005,6 +1100,47 @@ impl StructuralSpec for RubyStructuralSpec {
 
     fn string_literal_value(&self, node: Node<'_>, source: &str) -> Option<String> {
         ruby_string_literal_value(node, source)
+    }
+
+    fn try_string_literal_value(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<Option<String>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        brokk_bifrost_core::analyzer::structural::admission::try_bounded_string(
+            node.end_byte() - node.start_byte(),
+            admission,
+            || ruby_string_literal_value(node, source),
+        )
+    }
+
+    fn try_string_literal_value_may_be_absent(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<bool, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        if !(node.kind() == "string") {
+            return Ok(false);
+        }
+        match admission {
+            Some(admission) => {
+                let mut frame =
+                    brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame::new(
+                        admission,
+                    );
+                Ok(self
+                    .try_string_literal_value(node, source, Some(&mut frame))?
+                    .is_none())
+            }
+            None => Ok(ruby_string_literal_value(node, source).is_none()),
+        }
     }
 
     fn supports_integer_literal_value(&self) -> bool {
@@ -1030,6 +1166,32 @@ impl StructuralSpec for RubyStructuralSpec {
     /// cannot see per node.
     fn call_site_context(&self, root: Node<'_>, source: &str) -> CallSiteContext {
         CallSiteContext::with_identifier_call_starts(bare_call_identifier_starts(root, source))
+    }
+
+    fn call_site_context_limited_with_admission(
+        &self,
+        root: Node<'_>,
+        source: &str,
+        _max_work_items: usize,
+        cancellation: Option<&brokk_bifrost_core::CancellationToken>,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<
+        CallSiteContext,
+        brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop,
+    > {
+        match admission {
+            Some(admission) => Ok(CallSiteContext::with_identifier_call_starts(
+                bare_call_identifier_starts_with_admission(
+                    root,
+                    source,
+                    cancellation,
+                    Some(admission),
+                )?,
+            )),
+            None => Ok(self.call_site_context(root, source)),
+        }
     }
 
     /// A Ruby writer or element access calls a method its grammar node does
@@ -1203,7 +1365,7 @@ impl StructuralSpec for RubyStructuralSpec {
                     attach_argument(sink, expression_target_node(value));
                 }
                 if let Some(block) = node.child_by_field_name("block") {
-                    attach_role_with_derived_name(sink, Role::Arg, block, expression_name_node);
+                    sink.role(Role::Block, block);
                 }
             }
             NormalizedKind::FieldAccess => {
@@ -1311,9 +1473,9 @@ mod tests {
                         "{source}"
                     );
                 }
-                for index in (0..node.named_child_count()).rev() {
-                    stack.push(node.named_child(index).unwrap());
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    node, &mut stack,
+                );
             }
             assert_eq!(found, 1, "{source}");
         }
@@ -1339,9 +1501,9 @@ mod tests {
                         CallResultUse::Open(CallResultUseOpenReason::RecoveredSyntax)
                     );
                 }
-                for index in (0..node.named_child_count()).rev() {
-                    stack.push(node.named_child(index).unwrap());
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    node, &mut stack,
+                );
             }
             assert!(calls > 0);
         }
@@ -1499,9 +1661,7 @@ mod tests {
                     node_text(values[0], source),
                 ));
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).unwrap());
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(
             patterns,
@@ -1586,9 +1746,9 @@ mod tests {
                 {
                     matches.push(node);
                 }
-                for index in (0..node.named_child_count()).rev() {
-                    stack.push(node.named_child(index).unwrap());
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    node, &mut stack,
+                );
             }
             assert_eq!(matches.len(), 1, "line {line}: {name}");
             let node = matches[0];
@@ -1702,11 +1862,7 @@ mod tests {
                     role,
                 ));
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    walk.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut walk);
         }
         found.sort_by_key(|(start, _, _)| *start);
         found
@@ -1949,11 +2105,7 @@ mod tests {
                     activation.activation.start_byte,
                 ));
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    walk.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut walk);
         }
         seen.sort_by_key(|(_, _, _, start)| *start);
         assert_eq!(
@@ -2274,9 +2426,7 @@ end
                     ruby_call_result_use(node, source).default_use(),
                 ));
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         calls
     }
@@ -2325,5 +2475,166 @@ end
             result_use_calls("\"x\".strip\n"),
             vec![("\"x\".strip".to_owned(), CallResultUse::Discarded)]
         );
+    }
+}
+
+#[cfg(test)]
+mod literal_admission_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::structural::admission::{StructuralAdmission, vec_bytes};
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Budget {
+        live: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Budget {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    #[test]
+    fn literal_decoder_refuses_before_allocating() {
+        let source = "x = \"a\\n\"";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_ruby::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut literal = None;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "string" {
+                    literal = Some(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let literal = literal.expect("literal fixture");
+        let mut budget = Budget { live: 0, limit: 0 };
+        assert!(
+            RUBY_STRUCTURAL_SPEC
+                .try_string_literal_value(literal, source, Some(&mut budget))
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        let value = RUBY_STRUCTURAL_SPEC
+            .try_string_literal_value(literal, source, Some(&mut budget))
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, "a\n");
+        let bytes = vec_bytes::<u8>(value.capacity()).unwrap();
+        assert_eq!(budget.live, bytes);
+        drop(value);
+        budget.release(bytes);
+        assert_eq!(budget.live, 0);
+    }
+
+    #[test]
+    fn ruby_context_admits_timelines_and_releases_on_refusal() {
+        use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop;
+        struct Owner {
+            live: usize,
+            peak: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Owner {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit.saturating_sub(self.live) {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                self.peak = self.peak.max(self.live);
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let source =
+            "outer = 1\n[1].each do |arg|\n local = outer\n [arg].each { local + missing }\nend\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_ruby::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let expected = bare_call_identifier_starts(tree.root_node(), source);
+        assert!(!expected.is_empty());
+        let mut owner = Owner {
+            live: 0,
+            peak: 0,
+            limit: usize::MAX,
+        };
+        let actual = bare_call_identifier_starts_with_admission(
+            tree.root_node(),
+            source,
+            None,
+            Some(&mut owner),
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        let peak = owner.peak;
+        let retained = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+            actual.capacity(),
+            std::mem::size_of::<usize>(),
+        );
+        assert_eq!(owner.live, retained);
+        drop(actual);
+        owner.release(retained);
+        for limit in 0..peak {
+            let mut owner = Owner {
+                live: 0,
+                peak: 0,
+                limit,
+            };
+            assert!(matches!(
+                bare_call_identifier_starts_with_admission(
+                    tree.root_node(),
+                    source,
+                    None,
+                    Some(&mut owner)
+                ),
+                Err(StructuralFactCollectorStop::Memory(_))
+            ));
+            assert_eq!(owner.live, 0, "limit {limit}");
+        }
+        let cancellation = brokk_bifrost_core::CancellationToken::new();
+        cancellation.cancel();
+        let mut owner = Owner {
+            live: 0,
+            peak: 0,
+            limit: usize::MAX,
+        };
+        assert!(matches!(
+            bare_call_identifier_starts_with_admission(
+                tree.root_node(),
+                source,
+                Some(&cancellation),
+                Some(&mut owner)
+            ),
+            Err(StructuralFactCollectorStop::Cancelled)
+        ));
+        assert_eq!(owner.live, 0);
     }
 }

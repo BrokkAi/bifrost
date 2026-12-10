@@ -22,6 +22,8 @@
 //! rendered name (#2111).
 
 use std::collections::HashMap;
+use std::io;
+use std::sync::Arc;
 
 use super::{
     AcquisitionCompleteness, AcquisitionGap, CorrespondenceCertainty, CorrespondenceEvidence,
@@ -30,7 +32,43 @@ use super::{
 };
 use crate::analyzer::canonical_hash::{CanonicalHasher, sha256_bytes};
 use crate::analyzer::semantic::{StableDigest, WorkspaceRelativePath};
-use crate::analyzer::{CodeUnit, IAnalyzer};
+use crate::analyzer::{CodeUnit, IAnalyzer, ProjectFile};
+
+/// The source an analyzer's indexed declaration ranges address, read through
+/// the view that analyzer serves.
+///
+/// The bytes come from the analyzer's own project (an overlay or a pinned
+/// revision decides them, never the ambient checkout). They are returned only
+/// when the snapshot's raw blob identity equals the identity the selected
+/// generation indexed for `file` and the generation can name the parse variant
+/// it serves, so a byte range taken from the index cannot be applied to
+/// different bytes. A missing or different identity is an error: it withholds
+/// proof and must not be replaced by a read of another view.
+pub fn selected_indexed_source(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+) -> io::Result<Arc<str>> {
+    let snapshot = analyzer.project().read_source_snapshot(file)?;
+    if analyzer.indexed_blob_oid(file) != Some(snapshot.oid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "selected source of {} does not match the indexed blob",
+                file.rel_path().display()
+            ),
+        ));
+    }
+    if analyzer.selected_parse_variant(file).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "no parse variant is selected for {}",
+                file.rel_path().display()
+            ),
+        ));
+    }
+    Ok(snapshot.into_source())
+}
 
 const DECLARATION_IDENTITY_DOMAIN: &[u8] = b"bifrost.correspondence.declaration-identity.v1";
 const DECLARATION_CONTENT_DOMAIN: &[u8] = b"bifrost.correspondence.declaration-content.v1";
@@ -148,7 +186,9 @@ impl DeclarationCorrespondenceBuilder {
     ///
     /// The traversal is flat: `all_declarations` yields every declaration the
     /// analyzer holds, so there is no tree to recurse over. Each file's bytes
-    /// are read at most once regardless of how many declarations it holds.
+    /// are read at most once regardless of how many declarations it holds, from
+    /// the endpoint analyzer's selected view and only when they match the bytes
+    /// its ranges were indexed from.
     pub fn acquire(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -157,7 +197,10 @@ impl DeclarationCorrespondenceBuilder {
     ) -> DeclarationImage {
         let mut side = RevisionSide::new(endpoint, scope);
         let mut acquired: Vec<AcquiredDeclaration> = Vec::new();
-        let mut file_text: HashMap<std::path::PathBuf, Option<String>> = HashMap::new();
+        // One endpoint's selected source per file, unavailability included, so
+        // a failed or mismatched read is decided once and never retried through
+        // another view. The cache lives in this call, so it is per endpoint.
+        let mut file_text: HashMap<ProjectFile, Option<Arc<str>>> = HashMap::new();
 
         for unit in analyzer.all_declarations() {
             if unit.is_synthetic() {
@@ -190,8 +233,8 @@ impl DeclarationCorrespondenceBuilder {
                 continue;
             };
             let text = file_text
-                .entry(unit.source().abs_path())
-                .or_insert_with(|| unit.source().read_to_string().ok());
+                .entry(unit.source().clone())
+                .or_insert_with(|| selected_indexed_source(analyzer, unit.source()).ok());
             let Some(text) = text.as_deref() else {
                 side.record_gap(AcquisitionGap::SourceUnreadable { path });
                 continue;
@@ -665,6 +708,8 @@ mod digest_properties {
         struct ParsedDeclarations {
             project: TestProject,
             units: Vec<(CodeUnit, Range)>,
+            /// Whether the fixture generation indexed the file's current bytes.
+            indexed: bool,
         }
         impl CodeUnitIndex for ParsedDeclarations {
             fn project(&self) -> &dyn Project {
@@ -675,6 +720,12 @@ mod digest_properties {
             }
             fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
                 Box::new(self.units.iter().map(|(unit, _)| unit.clone()))
+            }
+            fn indexed_blob_oid(&self, file: &ProjectFile) -> Option<crate::analyzer::Oid> {
+                self.indexed
+                    .then(|| self.project.read_source_snapshot(file).ok())
+                    .flatten()
+                    .map(|snapshot| snapshot.oid())
             }
             fn ranges(&self, unit: &CodeUnit) -> Vec<Range> {
                 self.units
@@ -742,6 +793,7 @@ mod digest_properties {
             let mut analyzer = ParsedDeclarations {
                 project: TestProject::new(temp.path(), Language::Python),
                 units: vec![],
+                indexed: true,
             };
             let source = (0..count)
                 .map(|i| format!("def f{i}(): pass\n"))
@@ -796,6 +848,23 @@ mod digest_properties {
                     } else {
                         vec![]
                     }
+                );
+            }
+            if count > 0 {
+                // Ranges the generation did not index from the selected bytes
+                // withhold proof instead of scoring a different source.
+                analyzer.indexed = false;
+                let image = DeclarationCorrespondenceBuilder::default().acquire(
+                    &analyzer,
+                    RevisionEndpoint::WorkingTree,
+                    scope.clone(),
+                );
+                assert!(image.entities.is_empty(), "count={count}");
+                assert_eq!(
+                    image.side.gaps,
+                    vec![AcquisitionGap::SourceUnreadable {
+                        path: WorkspaceRelativePath::new("src/example.py").unwrap()
+                    }]
                 );
             }
         }

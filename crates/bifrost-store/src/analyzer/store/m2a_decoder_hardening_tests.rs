@@ -12,11 +12,6 @@ use brokk_bifrost_test_macros::hardwon;
 
 struct PythonAdapter;
 impl StoreLanguageAdapter for PythonAdapter {
-    fn parse_time_semantic_lowerer(
-        &self,
-    ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
     fn language(&self) -> Language {
         Language::Python
     }
@@ -41,7 +36,15 @@ fn corrupt_parse_completeness_fails_closed_on_single_and_bulk_hydration() {
     let key = BlobKey::unvaried(oid, "python");
     let root = tempfile::tempdir().unwrap();
     let file = ProjectFile::new(root.path().to_path_buf(), "a.py");
-    let read_single = |conn: &Connection| read_blob_meta(conn, &key, &PythonAdapter, &file, "");
+    let read_single = |conn: &Connection| {
+        read_blob_meta(
+            &store.counted_connection(conn),
+            &key,
+            &PythonAdapter,
+            &file,
+            "",
+        )
+    };
     let read_bulk = |conn: &Connection| read_blob_meta_bulk(conn, &key, &[oid.to_string()]);
     let hydrate_single =
         || store.hydrate_file_state_with_source(&key, GenerationId(0), &PythonAdapter, &file, "");
@@ -232,4 +235,33 @@ fn corrupt_summary_dependency_boundary_fails_closed_for_unseeded_references() {
         classify("dropped_dev_cycle"),
         Ok(Class::Unclassified)
     ));
+}
+
+/// A SQL function that rejects a persisted argument must surface as a corrupt
+/// store error through SQLite, not a generic one: rusqlite resets the result
+/// code to SQLITE_ERROR when the function also supplies a message.
+#[test]
+fn corrupt_rust_cfg_udf_inputs_report_store_corruption() {
+    let conn = Connection::open_in_memory().unwrap();
+    rust_crates::register_functions(&conn).unwrap();
+    let valid: i64 = conn
+        .query_row("SELECT cr_authority_cfg('[\"always\"]','[]')", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(valid, 1);
+    for sql in [
+        "SELECT cr_authority_cfg('[\"bogus\"]','[]')",
+        "SELECT cr_authority_cfg('[\"expression\",[]]','[]')",
+        "SELECT cr_authority_cfg('[\"expression\",[\"Not\"]]','[]')",
+        "SELECT cr_cfg('bogus cfg','[]')",
+        "SELECT cr_cfg('expression [{\"All\":2}]','[]')",
+        "SELECT cr_authority_namespace(999)",
+    ] {
+        let error = conn
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap_err();
+        let error = StoreError::from(error);
+        assert!(error.is_corrupt(), "{sql}: {error:?}");
+    }
 }

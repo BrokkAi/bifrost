@@ -27,13 +27,6 @@ pub static GO_COGNITIVE_CONFIG: LazyLock<cognitive_complexity::Config> =
 /// Source file extension for Go.
 pub const GO_FILE_EXTENSION: &str = "go";
 
-/// The receiver of a Go call reference, i.e. everything before the final `.` of
-/// the callee path, with any argument list dropped.
-pub fn go_extract_call_receiver(reference: &str) -> Option<String> {
-    brokk_bifrost_core::analyzer::common::extract_call_reference_parts(reference, &["."])
-        .map(|(receiver, _)| receiver.to_string())
-}
-
 /// Node kinds that carry a Go clone candidate's body.
 pub const GO_CLONE_CANDIDATE_KINDS: &[&str] = &["function_declaration", "method_declaration"];
 

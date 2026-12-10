@@ -7,18 +7,127 @@
 //! https://docs.python.org/3.15/reference/datamodel.html.
 //! Site-installed conveniences and platform-only names are not language rules.
 
+/// One admitted language-identity class decorator.
+#[derive(Clone, Copy, Debug)]
+pub struct MemberPreservingClassDecorator {
+    pub module: &'static str,
+    pub member: &'static str,
+    /// Whether the bare `@module.member` form preserves the class.
+    pub bare: bool,
+    /// Whether the called `@module.member(...)` form preserves the class.
+    pub call: bool,
+    /// Allowed distinct keywords for calls, or None for unrestricted calls.
+    pub call_keywords: Option<&'static [&'static str]>,
+    /// Whether the admitted decorator preserves the class's bases for the
+    /// hierarchy walk. Only the PEP 591 final identity does.
+    pub preserves_bases: bool,
+}
+
 /// Class decorators whose admitted stdlib identity preserves existing members.
-/// This says nothing about members the decorator may add.
-pub const MEMBER_PRESERVING_CLASS_DECORATORS: &[(&str, &str)] = &[
-    ("dataclasses", "dataclass"),
-    ("typing", "final"),
-    ("functools", "total_ordering"),
-    ("enum", "unique"),
-    ("typing", "runtime_checkable"),
-    ("unittest", "skip"),
-    ("unittest", "skipIf"),
-    ("unittest", "skipUnless"),
-    ("unittest", "expectedFailure"),
+/// The applied form must be recorded per entry; any unrecorded form is
+/// unsupported. `preserves_bases` marks the entries the hierarchy walk may use
+/// to keep walking a class's bases: only the PEP 591 final identity does. The
+/// other entries preserve the member surface but the hierarchy still treats
+/// them as unsupported because their generated members are not modelled.
+///
+/// Accepted applied forms: `dataclass` bare and called; `typing.final`,
+/// `typing_extensions.final`, `functools.total_ordering`, `enum.unique` and
+/// `typing.runtime_checkable` bare only; `unittest.skip`, `skipIf` and
+/// `skipUnless` called only (they are decorator factories); and
+/// `unittest.expectedFailure` bare only (a direct decorator that returns the
+/// same class or function).
+pub const MEMBER_PRESERVING_CLASS_DECORATORS: &[MemberPreservingClassDecorator] = &[
+    MemberPreservingClassDecorator {
+        module: "dataclasses",
+        member: "dataclass",
+        bare: true,
+        call: true,
+        call_keywords: Some(&[
+            "init",
+            "repr",
+            "eq",
+            "order",
+            "unsafe_hash",
+            "frozen",
+            "match_args",
+            "kw_only",
+            "slots",
+            "weakref_slot",
+        ]),
+        preserves_bases: false,
+    },
+    MemberPreservingClassDecorator {
+        module: "typing",
+        member: "final",
+        bare: true,
+        call: false,
+        call_keywords: None,
+        preserves_bases: true,
+    },
+    MemberPreservingClassDecorator {
+        module: "typing_extensions",
+        member: "final",
+        bare: true,
+        call: false,
+        call_keywords: None,
+        preserves_bases: true,
+    },
+    MemberPreservingClassDecorator {
+        module: "functools",
+        member: "total_ordering",
+        bare: true,
+        call: false,
+        call_keywords: None,
+        preserves_bases: false,
+    },
+    MemberPreservingClassDecorator {
+        module: "enum",
+        member: "unique",
+        bare: true,
+        call: false,
+        call_keywords: None,
+        preserves_bases: false,
+    },
+    MemberPreservingClassDecorator {
+        module: "typing",
+        member: "runtime_checkable",
+        bare: true,
+        call: false,
+        call_keywords: None,
+        preserves_bases: false,
+    },
+    MemberPreservingClassDecorator {
+        module: "unittest",
+        member: "skip",
+        bare: false,
+        call: true,
+        call_keywords: None,
+        preserves_bases: false,
+    },
+    MemberPreservingClassDecorator {
+        module: "unittest",
+        member: "skipIf",
+        bare: false,
+        call: true,
+        call_keywords: None,
+        preserves_bases: false,
+    },
+    MemberPreservingClassDecorator {
+        module: "unittest",
+        member: "skipUnless",
+        bare: false,
+        call: true,
+        call_keywords: None,
+        preserves_bases: false,
+    },
+    MemberPreservingClassDecorator {
+        module: "unittest",
+        member: "expectedFailure",
+        bare: true,
+        call: false,
+        call_keywords: None,
+        preserves_bases: false,
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

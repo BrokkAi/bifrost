@@ -1,11 +1,39 @@
 use crate::analyzer::Language;
 use crate::git_file::parse_rev_path;
-use crate::git_file::{git_history_path_is_file, read_git_file, resolve_git_file_path};
+use crate::git_file::{PinnedRevisionTree, RevisionPathDecision, resolve_git_file_path};
 use crate::mcp_common::contains_glob_syntax;
 use crate::workspace_document::has_portable_windows_path_prefix;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+pub(crate) fn host_workspace_root(project: &dyn crate::Project) -> Option<&Path> {
+    match project.host_external_context() {
+        Some(context) => context.host_root.as_deref(),
+        None => Some(project.root()),
+    }
+}
+
+pub(crate) fn normalize_query_arguments_for_project(
+    mut arguments: Value,
+    project: &dyn crate::Project,
+) -> Result<Value, String> {
+    let Some(host) = project.host_external_context() else {
+        return normalize_tool_arguments("query_code", arguments, project.root());
+    };
+    let root = host.host_root.as_deref().unwrap_or_else(|| project.root());
+    normalize_query_path_scopes_with(&mut arguments, |raw| {
+        crate::mcp_common::admit_windows_path(raw.trim(), root)?;
+        if looks_like_absolute_path(raw.trim()) {
+            normalize_absolute_path_lexically(raw.trim(), root).map(Some)
+        } else {
+            Ok(None)
+        }
+    })?;
+    normalize_workspace_file_field(&mut arguments, "query_file", root)?;
+    Ok(arguments)
+}
 
 #[derive(Debug, Clone)]
 pub struct GitHistoryOverlay {
@@ -21,12 +49,15 @@ enum ToolPathArgument {
     GetFileContents,
     QueryCodeScopes,
     WorkspaceFile(&'static str),
+    /// The `lsp` tool: validate the whole request, then require `filePath`
+    /// to name an existing file, with the built-in tool's error texts.
+    LspRequest,
 }
 
 fn tool_path_arguments(tool_name: &str) -> &'static [ToolPathArgument] {
     use ToolPathArgument::{
-        GetFileContents, ObjectArrayString, OptionalString, QueryCodeScopes, StringArray,
-        WorkspaceFile,
+        GetFileContents, LspRequest, ObjectArrayString, OptionalString, QueryCodeScopes,
+        StringArray, WorkspaceFile,
     };
 
     const GET_SUMMARIES: &[ToolPathArgument] = &[StringArray("targets")];
@@ -41,6 +72,7 @@ fn tool_path_arguments(tool_name: &str) -> &'static [ToolPathArgument] {
     const QUERY_CODE: &[ToolPathArgument] = &[QueryCodeScopes, WorkspaceFile("query_file")];
     const SEARCH_FILE_CONTENTS: &[ToolPathArgument] = &[OptionalString("file_path")];
     const COMPLEXITY_FILES: &[ToolPathArgument] = &[StringArray("file_paths")];
+    const LSP: &[ToolPathArgument] = &[LspRequest];
 
     match tool_name {
         "get_summaries" => GET_SUMMARIES,
@@ -55,6 +87,7 @@ fn tool_path_arguments(tool_name: &str) -> &'static [ToolPathArgument] {
         "get_file_contents" => GET_FILE_CONTENTS,
         "query_code" => QUERY_CODE,
         "search_file_contents" => SEARCH_FILE_CONTENTS,
+        "lsp" => LSP,
         "list_function_sources" => SCAN_USAGES_BY_REFERENCE,
         "compute_cyclomatic_complexity"
         | "compute_cognitive_complexity"
@@ -98,9 +131,34 @@ pub fn normalize_tool_arguments(
             ToolPathArgument::WorkspaceFile(field) => {
                 normalize_workspace_file_field(&mut arguments, field, workspace_root)?
             }
+            ToolPathArgument::LspRequest => normalize_lsp_request(&mut arguments, workspace_root)?,
         }
     }
     Ok(arguments)
+}
+
+fn normalize_lsp_request(arguments: &mut Value, workspace_root: &Path) -> Result<(), String> {
+    crate::mcp_lsp::validate_arguments(arguments)?;
+    // This is host admission: absolute checkout paths become workspace-relative
+    // paths here, before a project snapshot is available.
+    normalize_optional_string_field(arguments, "filePath", workspace_root)?;
+    let raw = arguments
+        .get("filePath")
+        .and_then(Value::as_str)
+        .expect("a validated lsp request has a string filePath")
+        .to_owned();
+    let relative = normalize_relative_slash_path(&slash_string(raw.trim()))
+        .map_err(|_| format!("File does not exist: {raw}"))?;
+    match std::fs::metadata(workspace_root.join(&relative)) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(format!("Path is not a file: {raw}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("File does not exist: {raw}"));
+        }
+        Err(error) => return Err(format!("Cannot access file: {raw}. {error}")),
+    }
+    arguments["filePath"] = Value::String(relative);
+    Ok(())
 }
 
 /// The workspace files a location request names, after
@@ -123,6 +181,11 @@ pub fn tool_named_files(tool_name: &str, arguments: &Value) -> Vec<String> {
         "scan_usages_by_location" => object_array_paths("targets"),
         "rename_symbol" => arguments
             .get("path")
+            .and_then(Value::as_str)
+            .map(|path| vec![path.trim().to_owned()])
+            .unwrap_or_default(),
+        "lsp" => arguments
+            .get("filePath")
             .and_then(Value::as_str)
             .map(|path| vec![path.trim().to_owned()])
             .unwrap_or_default(),
@@ -165,7 +228,11 @@ pub fn normalize_tool_arguments_for_cli(
                 workspace_root,
                 &mut overlays,
             )?,
-            ToolPathArgument::GetFileContents | ToolPathArgument::WorkspaceFile(_) => {}
+            // `lsp` has no revision paths or overlays; the shared pass below
+            // validates the request and normalizes `filePath` as the MCP path does.
+            ToolPathArgument::GetFileContents
+            | ToolPathArgument::WorkspaceFile(_)
+            | ToolPathArgument::LspRequest => {}
         }
     }
     match tool_name {
@@ -228,6 +295,7 @@ fn normalize_get_file_contents_path(
 
 fn normalize_rev_path_part(path: &str, workspace_root: &Path) -> Result<String, String> {
     let trimmed = path.trim();
+    crate::mcp_common::admit_windows_path(trimmed, workspace_root)?;
     if looks_like_absolute_path(trimmed) {
         match normalize_mcp_path_argument(trimmed, workspace_root) {
             Ok(Some(normalized)) => return Ok(normalized),
@@ -246,15 +314,38 @@ fn normalize_rev_path_part(path: &str, workspace_root: &Path) -> Result<String, 
 #[derive(Default)]
 struct GitHistoryOverlays {
     by_rel_path: HashMap<PathBuf, (String, String)>,
+    /// The pinned tree of each revision this normalization admitted, opened
+    /// once from the approved workspace repository and shared by every probe
+    /// and read of that revision.
+    pinned: HashMap<String, Rc<PinnedRevisionTree>>,
 }
 
 impl GitHistoryOverlays {
+    /// The pinned tree of `rev`, opened once and shared by every probe and
+    /// read of this normalization, so a concurrent ref move between probe and
+    /// read cannot change the bytes or bypass admission.
+    fn pinned_tree(
+        &mut self,
+        workspace_root: &Path,
+        rev: &str,
+    ) -> Result<Rc<PinnedRevisionTree>, String> {
+        if let Some(tree) = self.pinned.get(rev) {
+            return Ok(Rc::clone(tree));
+        }
+        let tree = Rc::new(
+            PinnedRevisionTree::open(workspace_root, rev)
+                .map_err(|err| format!("failed to pin git revision `{rev}`: {err}"))?,
+        );
+        self.pinned.insert(rev.to_string(), Rc::clone(&tree));
+        Ok(tree)
+    }
+
     fn add(
         &mut self,
         raw: &str,
         rev: &str,
         rel_path: PathBuf,
-        abs_path: PathBuf,
+        workspace_root: &Path,
     ) -> Result<(), String> {
         if let Some((existing_rev, _)) = self.by_rel_path.get(&rel_path) {
             if existing_rev == rev {
@@ -265,8 +356,54 @@ impl GitHistoryOverlays {
                 path_to_slash_string(&rel_path)
             ));
         }
-        let content = read_git_file(rev, &abs_path)
+        let tree = self.pinned_tree(workspace_root, rev)?;
+        let oid = match tree.lookup(&rel_path) {
+            Ok(RevisionPathDecision::File { oid, .. }) => oid,
+            Ok(RevisionPathDecision::Absent) => {
+                return Err(format!(
+                    "path `{}` is absent at git revision `{rev}`",
+                    path_to_slash_string(&rel_path)
+                ));
+            }
+            Ok(RevisionPathDecision::Refused) => {
+                return Err(format!(
+                    "git history path `{raw}` is a symbolic link at `{rev}`; it was refused"
+                ));
+            }
+            Ok(RevisionPathDecision::Other) => {
+                return Err(format!(
+                    "git history path `{raw}` is not a regular file at `{rev}`"
+                ));
+            }
+            Ok(RevisionPathDecision::Directory) => {
+                return Err(format!(
+                    "git history path `{raw}` is a directory at `{rev}`"
+                ));
+            }
+            Ok(RevisionPathDecision::Indeterminate) => {
+                return Err(format!(
+                    "git history path `{raw}` is unavailable at `{rev}` (a gitlink or opaque entry)"
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "unable to inspect git history path `{raw}` at `{rev}`: {error}"
+                ));
+            }
+        };
+        let bytes = tree
+            .read_blob(&rel_path, oid)
             .map_err(|err| format!("failed to read git history path `{raw}`: {err}"))?;
+        if looks_binary(&bytes) {
+            return Err(format!(
+                "path `{}` at git revision `{rev}` is binary and cannot be returned as text",
+                path_to_slash_string(&rel_path)
+            ));
+        }
+        // Non-UTF8 text (legacy encodings like Windows-1252/GBK) passes the
+        // binary check above; convert lossily so pinned-revision reads
+        // tolerate the same files a live session does.
+        let content = String::from_utf8_lossy(&bytes).into_owned();
         self.by_rel_path
             .insert(rel_path, (rev.to_string(), content));
         Ok(())
@@ -278,6 +415,13 @@ impl GitHistoryOverlays {
             .map(|(rel_path, (_, content))| GitHistoryOverlay { rel_path, content })
             .collect()
     }
+}
+
+/// The same classification libgit2's `git_blob_is_binary` applies: a NUL byte
+/// in the first 8000 bytes.
+fn looks_binary(bytes: &[u8]) -> bool {
+    const BINARY_SNIFF_BYTES: usize = 8000;
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|byte| *byte == 0)
 }
 
 fn normalize_cli_string_array_field(
@@ -308,9 +452,16 @@ fn normalize_cli_symbol_source_argument(
     overlays: &mut GitHistoryOverlays,
 ) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
-    if let Some((rev, path)) = parse_rev_path(trimmed) {
-        let (history_path, selector) = split_git_history_source_selector(rev, path, workspace_root);
-        if !is_analyzable_source_path(rev) && is_analyzable_source_path(history_path) {
+    crate::mcp_common::admit_windows_path(trimmed, workspace_root)?;
+    if let Some((_, path)) = parse_rev_path(trimmed) {
+        crate::mcp_common::admit_windows_path(path, workspace_root)?;
+    }
+    if let Some((rev, path)) = parse_rev_path(trimmed)
+        && !is_analyzable_source_path(rev)
+    {
+        let (history_path, selector) =
+            split_git_history_source_selector(rev, path, workspace_root, overlays)?;
+        if is_analyzable_source_path(history_path) {
             let normalized = normalize_cli_revision_path_argument(
                 raw,
                 rev,
@@ -346,56 +497,104 @@ fn normalize_cli_symbol_source_argument(
 /// the boundary rule that #1131 (commit c1053b7f) established for
 /// working-tree `path#symbol` anchors in
 /// `split_definition_selector_with_resolver` — prefer the `#`-position whose
-/// left side names a real file — but resolves existence against the git tree
-/// at `rev` (the historical file may not exist in the working tree at all)
-/// and, per #1216's prefix-collision requirement, prefers the *longest*
+/// left side names a real file — but resolves existence against the pinned
+/// tree at `rev` (the historical file may not exist in the working tree at
+/// all) and, per #1216's prefix-collision requirement, prefers the *longest*
 /// resolvable path when more than one candidate exists: the unsplit path
 /// (no selector) outranks every split, and among splits the rightmost `#`
 /// (longest anchor) is tried before earlier ones.
 ///
-/// When no candidate resolves against the historical tree (unknown revision,
-/// non-git workspace, or a path that genuinely does not exist at `rev`), this
-/// falls back to the original first-`#` split so behavior for those cases,
-/// and for `r#`-raw-identifier selectors, is unchanged.
+/// A blocked anchor (symlink, nonregular entry, gitlink or opaque path, or an
+/// unreadable object) terminates the whole input instead of trying another
+/// `#` split or the live filesystem. When no candidate resolves against the
+/// pinned tree (unknown revision, non-git workspace, or a path that
+/// genuinely does not exist at `rev`), this falls back to the original
+/// first-`#` split so behavior for those cases, and for `r#`-raw-identifier
+/// selectors, is unchanged.
 fn split_git_history_source_selector<'a>(
     rev: &str,
     path: &'a str,
     workspace_root: &Path,
-) -> (&'a str, Option<&'a str>) {
+    overlays: &mut GitHistoryOverlays,
+) -> Result<(&'a str, Option<&'a str>), String> {
     if !path.contains('#') {
-        return (path, None);
+        return Ok((path, None));
     }
 
-    if git_history_anchor_is_file(rev, path, workspace_root) {
-        return (path, None);
+    match pinned_historical_anchor(rev, path, workspace_root, overlays) {
+        HistoricalAnchor::File => return Ok((path, None)),
+        HistoricalAnchor::Blocked(reason) => return Err(reason),
+        HistoricalAnchor::NotFile => {}
     }
 
     for (index, _) in path.match_indices('#').rev() {
         let (anchor, rest) = path.split_at(index);
         let selector = &rest[1..];
-        if !anchor.is_empty()
-            && !selector.is_empty()
-            && git_history_anchor_is_file(rev, anchor, workspace_root)
-        {
-            return (anchor, Some(selector));
+        if anchor.is_empty() || selector.is_empty() {
+            continue;
+        }
+        match pinned_historical_anchor(rev, anchor, workspace_root, overlays) {
+            HistoricalAnchor::File => return Ok((anchor, Some(selector))),
+            HistoricalAnchor::Blocked(reason) => return Err(reason),
+            HistoricalAnchor::NotFile => {}
         }
     }
 
-    match path.split_once('#') {
+    Ok(match path.split_once('#') {
         Some((path, selector)) if !path.is_empty() && !selector.is_empty() => {
             (path, Some(selector))
         }
         _ => (path, None),
-    }
+    })
 }
 
-/// Structured (non-text-heuristic) check for whether `anchor` names a real
-/// blob at `rev`: resolves `anchor` the same way [`normalize_cli_revision_path_argument`]
-/// resolves the final historical path, then queries the repository's git
-/// tree via [`git_history_path_is_file`].
-fn git_history_anchor_is_file(rev: &str, anchor: &str, workspace_root: &Path) -> bool {
-    let abs_path = resolve_git_file_path(anchor, workspace_root);
-    git_history_path_is_file(rev, &abs_path)
+/// The pinned admission of one historical anchor candidate.
+enum HistoricalAnchor {
+    /// A regular file of the pinned tree.
+    File,
+    /// Absent, a directory, or an unnormalizable coordinate: try the next
+    /// candidate.
+    NotFile,
+    /// Symlink, nonregular, gitlink, opaque or unreadable coordinate: stop,
+    /// never try another `#` split or the live filesystem.
+    Blocked(String),
+}
+
+/// Lexical admission of `anchor` against the pinned tree of `rev`: the same
+/// tree the overlay acquisition reads from, so a ref move between this probe
+/// and the read cannot decouple them.
+fn pinned_historical_anchor(
+    rev: &str,
+    anchor: &str,
+    workspace_root: &Path,
+    overlays: &mut GitHistoryOverlays,
+) -> HistoricalAnchor {
+    let normalized = match normalize_rev_path_part_inside_workspace(anchor, workspace_root) {
+        Ok(normalized) => normalized,
+        Err(_) => return HistoricalAnchor::NotFile,
+    };
+    let tree = match overlays.pinned_tree(workspace_root, rev) {
+        Ok(tree) => tree,
+        Err(error) => return HistoricalAnchor::Blocked(error),
+    };
+    match tree.lookup(Path::new(&normalized)) {
+        Ok(RevisionPathDecision::File { .. }) => HistoricalAnchor::File,
+        Ok(RevisionPathDecision::Absent | RevisionPathDecision::Directory) => {
+            HistoricalAnchor::NotFile
+        }
+        Ok(RevisionPathDecision::Refused) => HistoricalAnchor::Blocked(format!(
+            "git history anchor `{anchor}` is a symbolic link at `{rev}`; it was refused"
+        )),
+        Ok(RevisionPathDecision::Other) => HistoricalAnchor::Blocked(format!(
+            "git history anchor `{anchor}` is not a regular file at `{rev}`"
+        )),
+        Ok(RevisionPathDecision::Indeterminate) => HistoricalAnchor::Blocked(format!(
+            "git history anchor `{anchor}` is unavailable at `{rev}` (a gitlink or opaque entry)"
+        )),
+        Err(error) => HistoricalAnchor::Blocked(format!(
+            "unable to inspect git history anchor `{anchor}` at `{rev}`: {error}"
+        )),
+    }
 }
 
 fn is_analyzable_source_path(path: &str) -> bool {
@@ -464,8 +663,7 @@ fn normalize_cli_revision_path_argument(
 ) -> Result<String, String> {
     let normalized_path = normalize_rev_path_part_inside_workspace(path, workspace_root)?;
     let rel_path = PathBuf::from(&normalized_path);
-    let abs_path = resolve_git_file_path(&normalized_path, workspace_root);
-    overlays.add(raw, rev, rel_path, abs_path)?;
+    overlays.add(raw, rev, rel_path, workspace_root)?;
     Ok(normalized_path)
 }
 
@@ -474,13 +672,17 @@ fn normalize_rev_path_part_inside_workspace(
     workspace_root: &Path,
 ) -> Result<String, String> {
     let trimmed = path.trim();
+    crate::mcp_common::admit_windows_path(trimmed, workspace_root)?;
     if looks_like_absolute_path(trimmed) {
-        return normalize_absolute_literal_path(trimmed, workspace_root);
+        // Lexical coordinate under the approved workspace spelling: blocked
+        // inputs terminate in the pinned admission, before any live leaf
+        // canonicalization could run.
+        return normalize_absolute_path_lexically(trimmed, workspace_root);
     }
 
     if trimmed.starts_with("~/") {
         let abs_path = resolve_git_file_path(trimmed, workspace_root);
-        return normalize_absolute_literal_path(&abs_path.display().to_string(), workspace_root);
+        return normalize_absolute_path_lexically(&abs_path.display().to_string(), workspace_root);
     }
 
     normalize_relative_path_preserving_escape(trimmed)
@@ -497,6 +699,15 @@ fn normalize_string_array_field(
 }
 
 fn normalize_query_path_scopes(arguments: &mut Value, workspace_root: &Path) -> Result<(), String> {
+    normalize_query_path_scopes_with(arguments, |raw| {
+        normalize_mcp_path_argument(raw, workspace_root)
+    })
+}
+
+fn normalize_query_path_scopes_with(
+    arguments: &mut Value,
+    mut normalize: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<(), String> {
     let mut plans = vec![arguments];
     while let Some(plan) = plans.pop() {
         if let Some(scope) = plan.get_mut("where").and_then(Value::as_array_mut) {
@@ -507,7 +718,7 @@ fn normalize_query_path_scopes(arguments: &mut Value, workspace_root: &Path) -> 
                 };
                 for glob in &mut globs {
                     if let Some(raw) = glob.as_str()
-                        && let Some(normalized) = normalize_mcp_path_argument(raw, workspace_root)?
+                        && let Some(normalized) = normalize(raw)?
                     {
                         *glob = Value::String(normalized);
                     }
@@ -516,10 +727,16 @@ fn normalize_query_path_scopes(arguments: &mut Value, workspace_root: &Path) -> 
         }
         if let Some(object) = plan.as_object_mut() {
             for (field, value) in object {
-                if matches!(field.as_str(), "union" | "intersect" | "except")
-                    && let Some(branches) = value.as_array_mut()
-                {
-                    plans.extend(branches);
+                match (field.as_str(), value) {
+                    ("union" | "intersect" | "except", Value::Array(branches)) => {
+                        plans.extend(branches);
+                    }
+                    ("join", Value::Object(inputs)) => {
+                        plans.extend(inputs.iter_mut().filter_map(|(name, child)| {
+                            matches!(name.as_str(), "left" | "right").then_some(child)
+                        }));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -574,6 +791,7 @@ fn normalize_workspace_file_field(
 
 fn normalize_workspace_file_path(raw: &str, workspace_root: &Path) -> Result<String, String> {
     let trimmed = raw.trim();
+    crate::mcp_common::admit_windows_path(trimmed, workspace_root)?;
     if trimmed.is_empty() {
         return Err("query file path must not be empty".to_string());
     }
@@ -615,6 +833,7 @@ fn normalize_object_array_string_field_with(
 
 fn normalize_mcp_path_argument(raw: &str, workspace_root: &Path) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
+    crate::mcp_common::admit_windows_path(trimmed, workspace_root)?;
     if !looks_like_absolute_path(trimmed) {
         return Ok(None);
     }
@@ -628,6 +847,7 @@ fn normalize_mcp_path_argument(raw: &str, workspace_root: &Path) -> Result<Optio
 
 fn normalize_absolute_literal_path(raw: &str, workspace_root: &Path) -> Result<String, String> {
     let path = Path::new(raw);
+    crate::mcp_common::before_path_probe();
     if let Ok(canonical_path) = path.canonicalize() {
         let canonical_root = workspace_root
             .canonicalize()
@@ -728,7 +948,101 @@ fn slash_separators(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_tool_arguments, normalize_tool_arguments_for_cli, tool_named_files};
+    #[test]
+    fn synthetic_tree_normalizes_host_absolute_query_path() {
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionImageProject, RevisionObjectDatabase,
+        };
+        use brokk_bifrost_core::analyzer::tree_identity::{
+            HostExternalContext, LogicalRepoId, TreeLogicalRoot, TreeScope,
+        };
+        use std::sync::Arc;
+
+        let host = tempfile::tempdir().unwrap();
+        let host_root = host.path().canonicalize().unwrap();
+        std::fs::write(host_root.join("app.rs"), "host contents").unwrap();
+        let objects = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let blob = objects.write_blob(b"tree contents").unwrap();
+        let mut tree = b"100644 app.rs\0".to_vec();
+        tree.extend_from_slice(blob.as_bytes());
+        let tree = objects.write_object(git2::ObjectType::Tree, &tree).unwrap();
+        let logical =
+            TreeLogicalRoot::for_repo(&LogicalRepoId::from_explicit_id("host-translation-test"));
+        let project = RevisionImageProject::from_tree(
+            Arc::clone(&objects),
+            tree.into(),
+            logical.as_path().to_owned(),
+            TreeScope::Whole,
+            HostExternalContext {
+                host_root: Some(host_root.clone()),
+                host_config_dir: None,
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let arguments = normalize_query_arguments_for_project(
+            serde_json::json!({"where": [host_root.join("app.rs").to_string_lossy()]}),
+            &project,
+        )
+        .unwrap();
+        let rel = Path::new(arguments["where"][0].as_str().unwrap());
+        let file = crate::Project::file_by_rel_path(&project, rel).unwrap();
+        assert_eq!(
+            crate::Project::read_file_snapshot(&project, &file)
+                .unwrap()
+                .bytes(),
+            b"tree contents"
+        );
+        std::fs::create_dir_all(host_root.join(".bifrost/semantic-models")).unwrap();
+        let subset = RevisionImageProject::from_tree(
+            objects,
+            tree.into(),
+            logical.as_path().to_owned(),
+            TreeScope::Subset(Arc::new([PathBuf::from("app.rs")].into_iter().collect())),
+            HostExternalContext {
+                host_root: Some(host_root.clone()),
+                host_config_dir: None,
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            brokk_bifrost_analysis::analyzer::packs_document::workspace_models_present(&subset)
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(host_root.join("app.rs")).unwrap();
+            std::os::unix::fs::symlink(host.path().parent().unwrap(), host_root.join("app.rs"))
+                .unwrap();
+            std::os::unix::fs::symlink(host.path().parent().unwrap(), host_root.join("src"))
+                .unwrap();
+            let arguments = normalize_query_arguments_for_project(
+                serde_json::json!({"where": [host_root.join("app.rs").to_string_lossy(), host_root.join("src/*.rs").to_string_lossy()]}),
+                &project,
+            ).unwrap();
+            assert_eq!(
+                arguments["where"],
+                serde_json::json!(["app.rs", "src/*.rs"])
+            );
+            assert!(
+                normalize_tool_arguments(
+                    "query_code",
+                    serde_json::json!({"where": [host_root.join("app.rs").to_string_lossy()]}),
+                    &host_root
+                )
+                .is_err()
+            );
+        }
+    }
+    use super::{
+        normalize_query_arguments_for_project, normalize_tool_arguments,
+        normalize_tool_arguments_for_cli, tool_named_files,
+    };
     use brokk_bifrost_test_macros::hardwon;
     use git2::{Repository, Signature};
     use serde_json::json;
@@ -1004,6 +1318,61 @@ mod tests {
             normalized["where"],
             json!([["src/**"], ["**/*.py", "**/*.rb"]])
         );
+    }
+
+    #[test]
+    fn normalizes_nested_join_operand_scopes() {
+        let root = TempDir::new().expect("temp dir");
+        let left = root.path().join("src/a.rs").to_string_lossy().to_string();
+        let right = root.path().join("src/b.rs").to_string_lossy().to_string();
+        let nested = root.path().join("src/c.rs").to_string_lossy().to_string();
+        let normalized = normalize_tool_arguments(
+            "query_code",
+            json!({
+                "join": {"kind": "anti", "on": ["id", "id"],
+                    "left": {"match": {"kind": "method"}, "where": [left]},
+                    "right": {"union": [
+                        {"match": {"kind": "method"}, "where": [right]},
+                        {"join": {"kind": "inner", "on": ["id", "id"],
+                            "left": {"match": {"kind": "method"}, "where": [nested]},
+                            "right": {"match": {"kind": "method"}}}}
+                    ]}
+                }
+            }),
+            root.path(),
+        )
+        .unwrap();
+        assert_eq!(normalized["join"]["left"]["where"][0], "src/a.rs");
+        assert_eq!(
+            normalized["join"]["right"]["union"][0]["where"][0],
+            "src/b.rs"
+        );
+        assert_eq!(
+            normalized["join"]["right"]["union"][1]["join"]["left"]["where"][0],
+            "src/c.rs"
+        );
+    }
+
+    #[test]
+    fn join_does_not_change_composite_operand_normalization() {
+        let root = TempDir::new().expect("temp dir");
+        let absolute = root.path().join("src/a.rs").to_string_lossy().to_string();
+        let composite = json!({
+            "correlate": {
+                "code": {"match": {"kind": "method"}, "where": [absolute]},
+                "configuration": {"configuration_facts": {}}
+            }
+        });
+        let top = normalize_tool_arguments("query_code", composite.clone(), root.path()).unwrap();
+        let nested = normalize_tool_arguments(
+            "query_code",
+            json!({"join": {"kind": "inner", "on": ["id", "id"],
+                "left": composite.clone(), "right": {"match": {"kind": "method"}}}}),
+            root.path(),
+        )
+        .unwrap();
+        assert_eq!(top, composite);
+        assert_eq!(nested["join"]["left"], composite);
     }
 
     #[test]
@@ -1420,5 +1789,185 @@ mod tests {
 
         assert_eq!(normalized["file_paths"][0], "src/lib.rs");
         assert_eq!(normalized["fq_names"][0], fq_name);
+    }
+
+    #[test]
+    #[hardwon("#14869: plain and absolute historical CLI paths share one pinned tree admission")]
+    fn historical_plain_and_absolute_cli_paths_use_the_pinned_tree() {
+        let root = TempDir::new().expect("workspace");
+        let repo = Repository::init(root.path()).expect("repo");
+        fs::create_dir(root.path().join("src")).expect("src");
+        fs::write(root.path().join("src/A.java"), "class A {}\n").expect("source");
+        commit_paths(&repo, &["src/A.java"], "initial");
+
+        let (plain, plain_overlays) = normalize_tool_arguments_for_cli(
+            "get_summaries",
+            json!({"targets": ["HEAD:src/A.java"]}),
+            root.path(),
+        )
+        .expect("plain revision path");
+        assert_eq!(plain["targets"], json!(["src/A.java"]));
+        assert_eq!(plain_overlays.len(), 1);
+        assert_eq!(plain_overlays[0].content, "class A {}\n");
+
+        let absolute = root.path().join("src/A.java").to_string_lossy().to_string();
+        let (absolute, absolute_overlays) = normalize_tool_arguments_for_cli(
+            "get_summaries",
+            json!({"targets": [format!("HEAD:{absolute}")]}),
+            root.path(),
+        )
+        .expect("absolute revision path");
+        assert_eq!(absolute["targets"], json!(["src/A.java"]));
+        assert_eq!(absolute_overlays.len(), 1);
+        assert_eq!(absolute_overlays[0].content, "class A {}\n");
+    }
+
+    #[test]
+    #[hardwon("#14869: a ref move cannot decouple the CLI historical probe from its pinned read")]
+    fn historical_cli_ref_move_keeps_the_first_pinned_bytes() {
+        let root = TempDir::new().expect("workspace");
+        let repo = Repository::init(root.path()).expect("repo");
+        fs::write(root.path().join("a.txt"), "v1\n").expect("v1");
+        commit_paths(&repo, &["a.txt"], "v1");
+
+        let (_, first_overlays) = normalize_tool_arguments_for_cli(
+            "get_summaries",
+            json!({"targets": ["HEAD:a.txt"]}),
+            root.path(),
+        )
+        .expect("first normalization");
+
+        // Move the ref after the first normalization pinned its tree.
+        fs::write(root.path().join("a.txt"), "v2\n").expect("v2");
+        commit_paths(&repo, &["a.txt"], "v2");
+
+        // The first normalization's overlay is the content its pinned tree
+        // admitted; it cannot be rewritten by the ref move.
+        assert_eq!(first_overlays.len(), 1);
+        assert_eq!(first_overlays[0].content, "v1\n");
+
+        let (_, moved_overlays) = normalize_tool_arguments_for_cli(
+            "get_summaries",
+            json!({"targets": ["HEAD~1:a.txt"]}),
+            root.path(),
+        )
+        .expect("historical revision after the move");
+        assert_eq!(moved_overlays[0].content, "v1\n");
+
+        let (_, head_overlays) = normalize_tool_arguments_for_cli(
+            "get_summaries",
+            json!({"targets": ["HEAD:a.txt"]}),
+            root.path(),
+        )
+        .expect("moved head");
+        assert_eq!(head_overlays[0].content, "v2\n");
+    }
+
+    #[test]
+    #[hardwon("#14869: a `#`-bearing committed filename stays whole under pinned admission")]
+    fn historical_hash_filename_selector_stays_unsplit() {
+        let root = TempDir::new().expect("workspace");
+        let repo = Repository::init(root.path()).expect("repo");
+        fs::create_dir_all(root.path().join("dir")).expect("dir");
+        fs::write(
+            root.path().join("dir/VerifyGeneratedCode#01.verified.cs"),
+            "class Verify {}\n",
+        )
+        .expect("source");
+        commit_paths(
+            &repo,
+            &["dir/VerifyGeneratedCode#01.verified.cs"],
+            "initial",
+        );
+
+        let (normalized, overlays) = normalize_tool_arguments_for_cli(
+            "get_symbol_sources",
+            json!({"symbols": ["HEAD:dir/VerifyGeneratedCode#01.verified.cs"]}),
+            root.path(),
+        )
+        .expect("#-bearing filename stays whole");
+        assert_eq!(
+            normalized["symbols"],
+            json!(["dir/VerifyGeneratedCode#01.verified.cs"])
+        );
+        assert_eq!(overlays.len(), 1);
+        assert_eq!(overlays[0].content, "class Verify {}\n");
+    }
+
+    #[test]
+    #[hardwon("#14869: blocked historical coordinates terminate before any live fallback")]
+    fn historical_blocked_coordinates_terminate() {
+        let root = TempDir::new().expect("workspace");
+        let repo = Repository::init(root.path()).expect("repo");
+        fs::create_dir(root.path().join("src")).expect("src");
+        fs::write(root.path().join("src/A.java"), "class A {}\n").expect("source");
+        commit_paths(&repo, &["src/A.java"], "initial");
+
+        // A symlink and a gitlink enter the tree directly, so this also runs
+        // on hosts without filesystem symlink privileges.
+        let head_tree = repo
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .tree()
+            .unwrap();
+        let blob = repo.blob(b"src/A.java").unwrap();
+        let mut builder = repo.treebuilder(Some(&head_tree)).unwrap();
+        builder
+            .insert("linked.java", blob, 0o120000)
+            .expect("symlink entry");
+        builder
+            .insert("vendored", blob, 0o160000)
+            .expect("gitlink entry");
+        let blocked_tree = builder.write().unwrap();
+        let signature = Signature::now("Bifrost Test", "bifrost@example.com").expect("signature");
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "blocked entries",
+            &repo.find_tree(blocked_tree).unwrap(),
+            &[&parent],
+        )
+        .expect("blocked commit");
+
+        let symlink = normalize_tool_arguments_for_cli(
+            "get_summaries",
+            json!({"targets": ["HEAD:linked.java"]}),
+            root.path(),
+        )
+        .expect_err("symlink is refused");
+        assert!(symlink.contains("symbolic link"), "{symlink}");
+
+        let gitlink = normalize_tool_arguments_for_cli(
+            "get_summaries",
+            json!({"targets": ["HEAD:vendored"]}),
+            root.path(),
+        )
+        .expect_err("gitlink is unavailable");
+        assert!(gitlink.contains("unavailable"), "{gitlink}");
+
+        let directory = normalize_tool_arguments_for_cli(
+            "get_summaries",
+            json!({"targets": ["HEAD:src"]}),
+            root.path(),
+        )
+        .expect_err("directory is not a file");
+        assert!(directory.contains("directory"), "{directory}");
+    }
+
+    #[test]
+    fn cli_symbol_source_with_raw_ident_hash_skips_git_revision_probe() {
+        let root = TempDir::new().expect("tempdir");
+        let (arguments, overlays) = normalize_tool_arguments_for_cli(
+            "get_symbol_sources",
+            json!({"symbols": ["src/lib.rs:r#type"]}),
+            root.path(),
+        )
+        .expect("working-tree source selector with raw identifier must reach tool lookup");
+        assert_eq!(arguments, json!({"symbols": ["src/lib.rs:r#type"]}));
+        assert!(overlays.is_empty());
     }
 }

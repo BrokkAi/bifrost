@@ -228,6 +228,8 @@ The graph reports four kinds of evidence:
   a known target whose edge was not drawn. The name comes from the lowering's
   identifier facts, never from source text at a byte range. A consumer adds a
   candidate edge from the caller to every node with that name, or to the target.
+  Each public row carries a nonempty list of typed reason codes and messages.
+  Rows merge at line granularity, so sites on the same line share their reasons.
   The graph reports separately whether every withheld reference could be named;
   when one could not, that pass gives no evidence of absence.
 - An implicit-caller flag. It marks a method of an `impl Trait for Type` block

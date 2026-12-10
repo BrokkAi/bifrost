@@ -6,279 +6,19 @@
 //! `apply_pipeline_step` in the parent engine calls them directly.
 
 use super::*;
+use crate::analyzer::DeclarationKind;
 pub(crate) use crate::structural::reference_edges::reference_hits_for_target;
 use crate::structural::reference_edges::{
-    reference_hit_for_target, reference_hits_from_bounded_sample,
+    EdgeIncompleteReason, reference_hit_for_target, reference_hits_from_bounded_sample,
 };
 use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
 use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
 use std::borrow::Borrow;
 
-/// A portable exact source occurrence, independent of allocation and artifact handles.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CallPathLocation {
-    pub rel_path: String,
-    pub byte_span: std::ops::Range<usize>,
-    pub display_range: CodeQueryRange,
-}
-
-/// The structured proof used to admit an edge; ordinary UsageProof alone is insufficient.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum StaticCallProof {
-    DirectDeclaration,
-    NonvirtualReceiver,
-    ExactExternalProcedure,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CallPathSource {
-    pub location: CallPathLocation,
-    pub identity: String,
-    pub expansion_origin: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CallPathEdge {
-    pub caller: String,
-    pub call_site: CallPathLocation,
-    pub static_target: String,
-    pub proof: StaticCallProof,
-    /// The closure the call is written in, when it sits in a closure nested in
-    /// `caller`. The edge is then a conservative may-reach: the path does not
-    /// prove that the closure is invoked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via_closure: Option<CallPathLocation>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StaticCallPath {
-    pub source: CallPathSource,
-    pub primary_root: CallPathLocation,
-    pub root_identity: String,
-    /// Root outward, including the final selected sink call.
-    pub edges: Vec<CallPathEdge>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum CallPathGap {
-    UnreadableOwner,
-    UncertifiedDispatch,
-    ExternalBodyUnavailable,
-    MissingExpansionProvenance,
-    RelationIncomplete,
-    DepthBoundReached,
-    ExecutionBudget,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CallPathCoverage {
-    Complete,
-    Incomplete(Vec<CallPathGap>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CallPathEvidence {
-    pub paths: Vec<StaticCallPath>,
-    pub coverage: CallPathCoverage,
-    pub operational_causes: Vec<DiagnosticExecutionCause>,
-    pub truncated: bool,
-}
-
-impl CallPathEvidence {
-    pub fn add_operational_cause(&mut self, cause: DiagnosticExecutionCause) {
-        if !self.operational_causes.contains(&cause) {
-            self.operational_causes.push(cause);
-            self.operational_causes.sort_unstable();
-        }
-    }
-
-    pub fn add_gap(&mut self, gap: CallPathGap) {
-        assert_ne!(
-            gap,
-            CallPathGap::DepthBoundReached,
-            "depth requires caller provenance"
-        );
-        let cause = match gap {
-            CallPathGap::Cancelled => DiagnosticExecutionCause::Cancelled,
-            CallPathGap::ExecutionBudget => DiagnosticExecutionCause::Budget,
-            _ => DiagnosticExecutionCause::Provider,
-        };
-        self.add_caused_gap(gap, cause);
-    }
-
-    pub(super) fn add_caused_gap(&mut self, gap: CallPathGap, cause: DiagnosticExecutionCause) {
-        assert_ne!(
-            gap,
-            CallPathGap::DepthBoundReached,
-            "depth requires caller provenance"
-        );
-        self.add_operational_cause(cause);
-        self.insert_gap(gap);
-    }
-
-    pub(super) fn add_depth_bound(&mut self, caller_depth: std::num::NonZeroUsize) {
-        assert!(caller_depth.get() > 0);
-        self.insert_gap(CallPathGap::DepthBoundReached);
-    }
-
-    fn insert_gap(&mut self, gap: CallPathGap) {
-        let CallPathCoverage::Incomplete(gaps) = &mut self.coverage else {
-            self.coverage = CallPathCoverage::Incomplete(vec![gap]);
-            return;
-        };
-        if !gaps.contains(&gap) {
-            gaps.push(gap);
-            gaps.sort_unstable();
-        }
-    }
-
-    pub fn merge(&mut self, other: Self) {
-        self.paths.extend(other.paths);
-        for cause in other.operational_causes {
-            self.add_operational_cause(cause);
-        }
-        self.truncated |= other.truncated;
-        if let CallPathCoverage::Incomplete(gaps) = other.coverage {
-            for gap in gaps {
-                self.insert_gap(gap);
-            }
-        }
-        self.canonicalize();
-        // The source certificates already paid for their owned buffers. Do not
-        // retain extra growth capacity introduced while combining set rows.
-        self.paths.shrink_to_fit();
-        self.operational_causes.shrink_to_fit();
-        if let CallPathCoverage::Incomplete(gaps) = &mut self.coverage {
-            gaps.shrink_to_fit();
-        }
-    }
-
-    pub fn canonicalize(&mut self) {
-        self.paths.sort_by_cached_key(|path| {
-            (
-                path.source.location.rel_path.clone(),
-                path.source.location.byte_span.start,
-                path.source.location.byte_span.end,
-                path.source.expansion_origin.clone(),
-                path.edges.last().map(|edge| {
-                    (
-                        edge.call_site.rel_path.clone(),
-                        edge.call_site.byte_span.start,
-                        edge.call_site.byte_span.end,
-                        edge.static_target.clone(),
-                    )
-                }),
-                path.edges
-                    .iter()
-                    .map(|edge| {
-                        (
-                            edge.caller.clone(),
-                            edge.call_site.rel_path.clone(),
-                            edge.call_site.byte_span.start,
-                            edge.call_site.byte_span.end,
-                            edge.static_target.clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        });
-        self.paths.dedup();
-    }
-
-    /// Validate both endpoints and every correlated edge on retained-unit hydration.
-    pub fn validate(&self) -> bool {
-        if self
-            .operational_causes
-            .windows(2)
-            .any(|pair| pair[0] >= pair[1])
-            || (self.coverage == CallPathCoverage::Complete && !self.operational_causes.is_empty())
-        {
-            return false;
-        }
-        let valid_location = |location: &CallPathLocation| {
-            !location.rel_path.is_empty()
-                && !std::path::Path::new(&location.rel_path).is_absolute()
-                && std::path::Path::new(&location.rel_path)
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-                && location.byte_span.start < location.byte_span.end
-                && location.display_range.start_line > 0
-                && location.display_range.start_column > 0
-                && location.display_range.end_column > 0
-                && (location.display_range.end_line != location.display_range.start_line
-                    || location.display_range.end_column >= location.display_range.start_column)
-                && location.display_range.end_line >= location.display_range.start_line
-        };
-        !self.paths.is_empty()
-            && self.paths.iter().all(|path| {
-                valid_location(&path.source.location)
-                    && valid_location(&path.primary_root)
-                    && !path.source.identity.is_empty()
-                    && !path.root_identity.is_empty()
-                    && !path.edges.is_empty()
-                    && path.edges.iter().all(|edge| {
-                        valid_location(&edge.call_site)
-                            && !edge.caller.is_empty()
-                            && !edge.static_target.is_empty()
-                            && edge.via_closure.as_ref().is_none_or(|closure| {
-                                valid_location(closure)
-                                    && closure.rel_path == edge.call_site.rel_path
-                                    && closure.byte_span.start <= edge.call_site.byte_span.start
-                                    && edge.call_site.byte_span.end <= closure.byte_span.end
-                            })
-                    })
-                    && path.edges.first().is_some_and(|edge| {
-                        edge.caller == path.root_identity
-                            && edge.call_site.rel_path == path.primary_root.rel_path
-                            && edge.call_site.byte_span.start >= path.primary_root.byte_span.start
-                            && edge.call_site.byte_span.end <= path.primary_root.byte_span.end
-                    })
-                    && path
-                        .edges
-                        .windows(2)
-                        .all(|edges| edges[0].static_target == edges[1].caller)
-            })
-    }
-
-    /// Full owned allocations, including vector capacity and endpoint strings.
-    pub fn retained_bytes(&self) -> usize {
-        let location_heap = |location: &CallPathLocation| location.rel_path.capacity();
-        let mut bytes = std::mem::size_of::<Self>()
-            + self.paths.capacity() * std::mem::size_of::<StaticCallPath>();
-        for path in &self.paths {
-            bytes = bytes
-                .saturating_add(location_heap(&path.source.location))
-                .saturating_add(path.source.identity.capacity())
-                .saturating_add(
-                    path.source
-                        .expansion_origin
-                        .as_ref()
-                        .map_or(0, String::capacity),
-                )
-                .saturating_add(location_heap(&path.primary_root))
-                .saturating_add(path.root_identity.capacity())
-                .saturating_add(path.edges.capacity() * std::mem::size_of::<CallPathEdge>());
-            for edge in &path.edges {
-                bytes = bytes
-                    .saturating_add(edge.caller.capacity())
-                    .saturating_add(edge.static_target.capacity())
-                    .saturating_add(location_heap(&edge.call_site))
-                    .saturating_add(edge.via_closure.as_ref().map_or(0, location_heap));
-            }
-        }
-        if let CallPathCoverage::Incomplete(gaps) = &self.coverage {
-            bytes = bytes.saturating_add(gaps.capacity() * std::mem::size_of::<CallPathGap>());
-        }
-        bytes.saturating_add(
-            self.operational_causes.capacity() * std::mem::size_of::<DiagnosticExecutionCause>(),
-        )
-    }
-}
+pub use brokk_bifrost_rql_api::structural::results::{
+    CallPathCoverage, CallPathEdge, CallPathEvidence, CallPathGap, CallPathLocation,
+    CallPathSource, StaticCallPath, StaticCallProof,
+};
 
 #[derive(Clone)]
 struct CallTraversalWork {
@@ -320,6 +60,7 @@ fn finish_call_declaration_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -334,7 +75,7 @@ fn finish_call_declaration_expansions(
         branch: Vec::new(),
         language: crate::analyzer::common::language_for_file(declaration.unit.source())
             .config_label(),
-        message: format!(
+        message: brokk_bifrost_core::bounded_prose!(
             "{} omitted {omitted} retained call-relation candidate{} for {} because the related declaration had no exact indexed range",
             if incoming { "callers" } else { "callees" },
             if omitted == 1 { "" } else { "s" },
@@ -466,6 +207,9 @@ fn call_relation_stops(
 
 pub(super) struct CallDepthProbeInput {
     enabled: bool,
+    // Join operands need this even when no depth-bound probe is requested.
+    pub(super) collect_filtered_uncertainty: bool,
+    pub(super) filtered_uncertainty: bool,
     members: HashMap<CodeUnit, (DeclarationValue, usize)>,
     pub(super) answer: Option<units::BoundedCallAnswer>,
     pub(super) undecided: bool,
@@ -478,6 +222,8 @@ impl Default for CallDepthProbeInput {
     fn default() -> Self {
         Self {
             enabled: true,
+            collect_filtered_uncertainty: false,
+            filtered_uncertainty: false,
             members: HashMap::default(),
             answer: None,
             undecided: false,
@@ -547,12 +293,25 @@ impl CallDepthProbeInput {
         incoming: bool,
         proof: Option<UsageProof>,
     ) {
+        if self.collect_filtered_uncertainty {
+            self.filtered_uncertainty |= !call_relation_result_complete(result, incoming)
+                || (proof == Some(UsageProof::Proven)
+                    && result
+                        .sites
+                        .iter()
+                        .any(|site| site.proof == UsageProof::Unproven));
+        }
         if !self.enabled {
             return;
         }
-        let diagnostics = result.diagnostics.iter().cloned().map(|diagnostic| {
-            super::relations::map_call_relation_diagnostic("unknown", diagnostic)
-        });
+        let diagnostics = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code != CallRelationDiagnosticCode::SourceAdmissionRefused)
+            .cloned()
+            .map(|diagnostic| {
+                super::relations::map_call_relation_diagnostic("unknown", diagnostic)
+            });
         let stops =
             Self::observe_relation_stops(result, diagnostics, &[], &mut self.operational_causes);
         self.budget_stopped |= stops.shared_budget;
@@ -621,6 +380,9 @@ pub(super) fn call_declaration_expansions(
                 );
             }
             let relation_diagnostic_start = diagnostics.len();
+            // This exact call's omitted-candidate diagnostics are converted
+            // below into the author's explicit declared-subset evidence.
+            let subset_proof = declared_non_exhaustive.then(GapCapture::declared_subset_omissions);
             let result = cached_call_relation(
                 analyzer,
                 token,
@@ -638,6 +400,7 @@ pub(super) fn call_declaration_expansions(
             } else if filter.proof == Some(UsageProof::Proven) {
                 mark_proven_call_ambiguity_incomplete(&result, diagnostics);
             }
+            drop(subset_proof);
             depth_probe.observe_relation(&result, incoming, filter.proof);
             if let Some(projection) = projection.as_deref_mut() {
                 // Read retained relation gaps on every memo hit, independently of
@@ -830,12 +593,15 @@ pub(super) fn call_declaration_expansions(
                 budget.provenance_steps += next_depth;
                 budget.pipeline_rows += 1;
                 let call_site = certified_site.unwrap_or_else(|| {
-                    CallSiteValue::new(
+                    let revision = presentation::indexed_caller_revision(analyzer, &site.file);
+                    let mut value = CallSiteValue::new(
                         site,
                         CallBindingStatus::Unavailable,
                         None,
                         CallSiteIdentityFacts::default(),
-                    )
+                    );
+                    value.8 = revision;
+                    value
                 });
                 let path_tail = paths.len();
                 paths.push(CallPathNode {
@@ -1085,6 +851,7 @@ pub(super) fn probe_call_depth_bound(
                     .any(QueryReadIncomplete::is_execution_dependent)
             {
                 analyzer.mark_execution_dependent();
+                analyzer.join_reuse_verdict(EXECUTION_DEPENDENT);
                 cache.reuse.join_in(EXECUTION_DEPENDENT);
             }
             uncertain |= stops.stopped() || !read_gaps.is_empty();
@@ -1122,6 +889,43 @@ mod depth_probe_tests {
     use super::*;
 
     #[test]
+    fn join_coverage_tracks_filtered_calls_without_a_depth_probe() {
+        use crate::analyzer::CodeUnitType;
+        let file = ProjectFile::new(std::env::temp_dir(), "filtered-call.py");
+        let caller = CodeUnit::new(file.clone(), CodeUnitType::Function, "", "caller");
+        let callee = CodeUnit::new(file.clone(), CodeUnitType::Function, "", "callee");
+        let range = Range {
+            start_byte: 0,
+            end_byte: 1,
+            start_line: 1,
+            end_line: 1,
+        };
+        let mut relation = CallRelationResult {
+            sites: vec![CallSite {
+                file,
+                range,
+                callee_range: range,
+                caller,
+                callee,
+                kind: CallSyntaxKind::Function,
+                proof: UsageProof::Unproven,
+                receiver: None,
+                arguments: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let mut probe = CallDepthProbeInput::for_consumer(false);
+        probe.collect_filtered_uncertainty = true;
+        probe.observe_relation(&relation, false, Some(UsageProof::Proven));
+        assert!(probe.filtered_uncertainty);
+        relation.sites[0].proof = UsageProof::Proven;
+        let mut control = CallDepthProbeInput::for_consumer(false);
+        control.collect_filtered_uncertainty = true;
+        control.observe_relation(&relation, false, Some(UsageProof::Proven));
+        assert!(!control.filtered_uncertainty);
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#14199: depth and cached-frontier coverage lost sibling producer causes before normalization"
     )]
@@ -1149,8 +953,8 @@ mod depth_probe_tests {
                 .with_read_causes(
                     vec![
                         Read::ProofStopped {
-                            reason: "receiver limit",
-                            cause: Some(DiagnosticExecutionCause::Budget),
+                            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget("receiver limit"),
+                            scope: Read::GLOBAL_STOP,
                         },
                         Read::SemanticEvidenceUnavailable("unclassified provider gap".into()),
                         Read::Cancelled,
@@ -1995,8 +1799,10 @@ mod depth_probe_tests {
         )
         .with_read_causes(
             vec![QueryReadIncomplete::ProofStopped {
-                reason: "receiver limit",
-                cause: Some(DiagnosticExecutionCause::Budget),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "receiver limit",
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             }],
             &owner,
         )
@@ -2036,7 +1842,7 @@ mod depth_probe_tests {
         }));
         let result = execute_code_query_detailed_eager_index_in_scope(
             analyzer,
-            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &brokk_bifrost_flow_lib::engine::FlowWorkspaceState::default(),
             &query,
             CodeQueryExecutionLimits {
                 max_scanned_files: 16,
@@ -2129,7 +1935,7 @@ mod depth_probe_tests {
             }));
             let result = execute_code_query_detailed_eager_index_in_scope(
                 analyzer,
-                &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                &brokk_bifrost_flow_lib::engine::FlowWorkspaceState::default(),
                 &query,
                 CodeQueryExecutionLimits::default(),
                 None,
@@ -2444,8 +2250,8 @@ mod depth_probe_tests {
                 )
                 .with_read_causes(
                     vec![Read::ProofStopped {
-                        reason: "resolution_unsupported_semantic",
-                        cause: Some(DiagnosticExecutionCause::Provider),
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic),
+                        scope: Read::GLOBAL_STOP,
                     }],
                     &owner,
                 ),
@@ -2486,8 +2292,8 @@ mod depth_probe_tests {
                 )
                 .with_read_causes(
                     vec![Read::ProofStopped {
-                        reason: "snapshot_stale",
-                        cause: Some(DiagnosticExecutionCause::Snapshot),
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Snapshot("snapshot_stale"),
+                        scope: Read::GLOBAL_STOP,
                     }],
                     &owner,
                 ),
@@ -2651,6 +2457,7 @@ pub(super) fn inbound_reference_expansions(
     max_hits: usize,
     cancellation: Option<&CancellationToken>,
     cache_profile: &mut Option<QueryCacheProfile>,
+    mut producer_unknown: Option<&mut bool>,
 ) -> (Vec<PipelineExpansion>, bool) {
     let inbound = &mut cache.inbound;
     inbound.read_mut(&memo_attribution(analyzer), |inbound| {
@@ -2679,7 +2486,8 @@ pub(super) fn inbound_reference_expansions(
             push_spent_budget_diagnostic(diagnostics, budget, limits, 1);
             return (Vec::new(), true);
         }
-        let mut finder = UsageFinder::new();
+        let capture = GapSiteCapture::enter();
+        let mut finder = UsageFinder::new().with_source_gaps_reported_by_caller();
         if let Some(cancellation) = cancellation {
             finder = finder.with_cancellation(cancellation.clone());
         }
@@ -2739,12 +2547,13 @@ pub(super) fn inbound_reference_expansions(
             let scan = CachedReferenceScan {
                 hits: Vec::new(),
                 diagnostics: scan_diagnostics,
+                gap_sites: Arc::new(capture.finish()),
                 exhausted: true,
             };
             if let Some(profile) = cache_profile {
                 profile.inbound_reference.record_build(Some(false));
             }
-            scan.replay_diagnostics(diagnostics);
+            scan.replay_diagnostics(GapSiteMemoKey::ReferenceInbound(declaration.unit.clone()), diagnostics);
             cache.reporting.inbound.insert(declaration.unit.clone());
             inbound.insert(declaration.unit.clone(), scan);
             return (Vec::new(), true);
@@ -2757,6 +2566,7 @@ pub(super) fn inbound_reference_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
@@ -2767,7 +2577,7 @@ pub(super) fn inbound_reference_expansions(
                 branch: Vec::new(),
                 language: crate::analyzer::common::language_for_file(declaration.unit.source())
                     .config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "references_of source-byte budget truncated candidate files for {}",
                     declaration.unit.fq_name()
                 ),
@@ -2782,6 +2592,7 @@ pub(super) fn inbound_reference_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
@@ -2792,7 +2603,7 @@ pub(super) fn inbound_reference_expansions(
                 branch: Vec::new(),
                 language: crate::analyzer::common::language_for_file(declaration.unit.source())
                     .config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "references_of candidate files were truncated for {}",
                     declaration.unit.fq_name()
                 ),
@@ -2808,15 +2619,16 @@ pub(super) fn inbound_reference_expansions(
         {
             let language = crate::analyzer::common::language_for_file(declaration.unit.source())
                 .config_label();
-            let (cfg_reasons, other_reasons): (Vec<_>, Vec<_>) = reasons
+            let (content_reasons, other_reasons): (Vec<_>, Vec<_>) = reasons
                 .iter()
-                .partition(|d| d.reason_kind == "inactive_cfg_target");
-            for reason in cfg_reasons {
+                .partition(|d| d.execution_cause.is_none());
+            for reason in content_reasons {
                 scan_diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                     origin_paths: DiagnosticOriginPaths::Global,
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -2827,7 +2639,7 @@ pub(super) fn inbound_reference_expansions(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language,
-                    message: reason.reason.clone(),
+                    message: brokk_bifrost_core::bounded_prose!("{}", reason.reason),
                     withheld_rows_path: None,
                     step_index: None,
                     step_op: None,
@@ -2841,6 +2653,7 @@ pub(super) fn inbound_reference_expansions(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
@@ -2881,6 +2694,7 @@ pub(super) fn inbound_reference_expansions(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -2891,7 +2705,7 @@ pub(super) fn inbound_reference_expansions(
                     impact: CodeQueryDiagnosticImpact::Advisory,
                     branch: Vec::new(),
                     language,
-                    message: advisory.reason.clone(),
+                    message: brokk_bifrost_core::bounded_prose!("{}", advisory.reason),
                     withheld_rows_path: None,
                     step_index: None,
                     step_op: None,
@@ -2942,6 +2756,7 @@ pub(super) fn inbound_reference_expansions(
                         origin_paths: DiagnosticOriginPaths::Global,
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
+                        undecided_call_sites: Default::default(),
                         call_relation_facts: None,
                         uses_omissions: Vec::new(),
                         incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
@@ -2956,7 +2771,7 @@ pub(super) fn inbound_reference_expansions(
                             declaration.unit.source(),
                         )
                         .config_label(),
-                        message: format!(
+                        message: brokk_bifrost_core::bounded_prose!(
                             "references_of omitted {omitted} unproven reference candidates for {}",
                             declaration.unit.fq_name()
                         ),
@@ -2987,6 +2802,7 @@ pub(super) fn inbound_reference_expansions(
                     origin_paths: DiagnosticOriginPaths::Global,
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
@@ -2999,7 +2815,7 @@ pub(super) fn inbound_reference_expansions(
                     branch: Vec::new(),
                     language: crate::analyzer::common::language_for_file(declaration.unit.source())
                         .config_label(),
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "references_of found {total_callsites} call sites for {}, exceeding limit {limit}",
                         declaration.unit.fq_name()
                     ),
@@ -3017,6 +2833,7 @@ pub(super) fn inbound_reference_expansions(
                     origin_paths: DiagnosticOriginPaths::Global,
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
@@ -3029,7 +2846,7 @@ pub(super) fn inbound_reference_expansions(
                     branch: Vec::new(),
                     language: crate::analyzer::common::language_for_file(declaration.unit.source())
                         .config_label(),
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "references_of does not support {}: {reason}",
                         declaration.unit.fq_name()
                     ),
@@ -3042,14 +2859,17 @@ pub(super) fn inbound_reference_expansions(
                 }));
             }
         }
-        let scan = CachedReferenceScan { hits, diagnostics: scan_diagnostics, exhausted };
+        let scan = CachedReferenceScan { hits, diagnostics: scan_diagnostics, gap_sites: Arc::new(capture.finish()), exhausted };
         if let Some(profile) = cache_profile {
             profile.inbound_reference.record_build(Some(scan.complete()));
         }
         inbound.entry(declaration.unit.clone()).or_insert(scan)
     };
     if cache.reporting.inbound.insert(declaration.unit.clone()) {
-        scan.replay_diagnostics(diagnostics);
+        scan.replay_diagnostics(GapSiteMemoKey::ReferenceInbound(declaration.unit.clone()), diagnostics);
+    }
+    if let Some(unknown) = producer_unknown.as_deref_mut() {
+        *unknown |= !scan.complete();
     }
     let mut exhausted = scan.exhausted;
 
@@ -3061,7 +2881,7 @@ pub(super) fn inbound_reference_expansions(
         .as_ref()
         .map(|pattern| EnclosingPatternEvaluator::new(analyzer, pattern));
     for hit in scan.hits.iter()
-        .filter(|hit| reference_hit_matches(hit, filter, &mut unclassified))
+        .filter(|hit| reference_hit_matches(hit, filter, &mut unclassified, producer_unknown.as_deref_mut()))
     {
         if let Some(enclosing) = enclosing.as_mut() {
             let site = format!(
@@ -3110,6 +2930,7 @@ pub(super) fn inbound_reference_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -3120,7 +2941,7 @@ pub(super) fn inbound_reference_expansions(
             branch: Vec::new(),
             language: crate::analyzer::common::language_for_file(declaration.unit.source())
                 .config_label(),
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "{} could not project the exact enclosing declaration for {omitted_enclosing_declarations} retained reference candidate{} of {}",
                 step.label(),
                 if omitted_enclosing_declarations == 1 {
@@ -3189,10 +3010,116 @@ pub(super) struct OutboundLookupCandidates {
     pub(super) ambiguous_candidates_complete: bool,
     pub(super) omitted_sites: usize,
     pub(super) omissions: BTreeMap<CodeQueryDiagnosticCode, Vec<UsesOmissionSite>>,
+    /// Sites that are neither a `uses` target nor an omission, with the
+    /// typed reason that proves it.
+    pub(super) skipped: Vec<OutboundSkippedSite>,
+}
+
+/// A lookup site the outbound scan drops without a target or an omission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OutboundSkippedSite {
+    pub(super) range: Option<(usize, usize)>,
+    pub(super) reason: OutboundSkipReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutboundSkipReason {
+    /// The selected producer certified that the range is not a reference.
+    NotAReference,
+    /// The reference resolved, with complete evidence, to a parameter or
+    /// local that the reference's own declaration introduces. The binding has
+    /// no `CodeUnit`, so it is not a `uses` target, and nothing is missing.
+    OwnLexicalBinding(DeclarationKind),
+}
+
+/// Whether a lexical binding of this kind is a parameter or local: a value
+/// binding that its declaration introduces for its own body, which stands for
+/// no other declaration. The match is exhaustive so that a new kind needs a
+/// decision here.
+fn is_parameter_or_local(kind: DeclarationKind) -> bool {
+    match kind {
+        DeclarationKind::Parameter
+        | DeclarationKind::ReceiverParameter
+        | DeclarationKind::LambdaParameter
+        | DeclarationKind::CatchParameter
+        | DeclarationKind::LocalVariable
+        | DeclarationKind::EnhancedForVariable
+        | DeclarationKind::PatternVariable
+        | DeclarationKind::ResourceVariable => true,
+        // An import alias stands for the imported declaration, which is the
+        // real target, and a field belongs to its type, not to the reference's
+        // declaration. Type parameters, labels and block-local items and types
+        // are not value bindings; they keep their omission.
+        DeclarationKind::ImportAlias
+        | DeclarationKind::Field
+        | DeclarationKind::TypeParameter
+        | DeclarationKind::StatementLabel
+        | DeclarationKind::BlockLocalItem
+        | DeclarationKind::BlockLocalType => false,
+    }
+}
+
+/// The kind of the parameter or local that `outcome` resolved to, when the
+/// declaration that contains the reference also declares that binding.
+///
+/// `owner_of` returns the innermost declaration enclosing a range of `file`
+/// (`CodeUnitIndex::enclosing_code_unit` in production). Ownership compares
+/// the reference with its binding, never with a queried declaration, because
+/// the outbound scan runs once per file and its cached result serves every
+/// declaration of that file. A reference only reaches `uses` of its own
+/// enclosing declaration (`outbound_reference_expansions` keeps hits whose
+/// `enclosing_unit` is the input), so a binding of that same declaration is
+/// internal to every query that can see the site. A lambda or other construct
+/// without its own `CodeUnit` belongs to its enclosing declaration; a nested
+/// declaration that reads an outer binding (a captured outer local) has a
+/// different owner and keeps its omission.
+///
+/// Everything else keeps its omission: a status other than `Resolved`
+/// (ambiguous or incomplete lexical resolution), evidence that reports any gap
+/// (an incomplete completion, a recorded reason, or a snapshot stop), a
+/// binding defined in another file (a macro binding records its defining
+/// file), a kind that is not a parameter or local, and a reference at file
+/// scope, which has no owning declaration.
+fn own_lexical_binding_kind(
+    outcome: &DefinitionLookupOutcome,
+    file: &ProjectFile,
+    owner_of: &mut impl FnMut(&Range) -> Option<CodeUnit>,
+) -> Option<DeclarationKind> {
+    if outcome.status != DefinitionLookupStatus::Resolved
+        || !outcome.definitions.is_empty()
+        || !outcome.modeled_definitions.is_empty()
+    {
+        return None;
+    }
+    // `OwnLexicalBinding` certifies a resolution with complete evidence: an
+    // outcome that records any gap keeps its omission. Rust supplies
+    // `Some` evidence with a complete, empty receipt for most own bindings,
+    // so presence alone must not reject a site.
+    if let Some(evidence) = &outcome.incomplete_evidence
+        && (evidence.completion != crate::analyzer::resolution::ResolutionCompletion::Complete
+            || !evidence.reasons.is_empty()
+            || !evidence.snapshot_stops.is_empty())
+    {
+        return None;
+    }
+    let reference = outcome.reference.as_ref()?;
+    let lexical = outcome.lexical_definition.as_ref()?;
+    if !is_parameter_or_local(lexical.kind)
+        || lexical
+            .source_file
+            .as_ref()
+            .is_some_and(|source| source != file)
+    {
+        return None;
+    }
+    let owner = owner_of(&reference.range).filter(|owner| !owner.is_file_scope())?;
+    (owner_of(&lexical.name_range).as_ref() == Some(&owner)).then_some(lexical.kind)
 }
 
 pub(super) fn group_outbound_lookup_candidates(
     outcomes: Vec<DefinitionLookupOutcome>,
+    file: &ProjectFile,
+    mut owner_of: impl FnMut(&Range) -> Option<CodeUnit>,
 ) -> OutboundLookupCandidates {
     let mut grouped = OutboundLookupCandidates {
         by_target: BTreeMap::new(),
@@ -3201,6 +3128,7 @@ pub(super) fn group_outbound_lookup_candidates(
         ambiguous_candidates_complete: true,
         omitted_sites: 0,
         omissions: BTreeMap::new(),
+        skipped: Vec::new(),
     };
 
     for outcome in outcomes {
@@ -3208,8 +3136,20 @@ pub(super) fn group_outbound_lookup_candidates(
             .reference
             .as_ref()
             .map(|r| (r.focus_start_byte, r.focus_end_byte));
+        let skip = if outcome.status == DefinitionLookupStatus::NotAReference {
+            Some(OutboundSkipReason::NotAReference)
+        } else {
+            own_lexical_binding_kind(&outcome, file, &mut owner_of)
+                .map(OutboundSkipReason::OwnLexicalBinding)
+        };
+        if let Some(reason) = skip {
+            grouped.skipped.push(OutboundSkippedSite { range, reason });
+            continue;
+        }
         let omission = match outcome.status {
-            DefinitionLookupStatus::NotAReference => continue,
+            DefinitionLookupStatus::NotAReference => {
+                unreachable!("a certified non-reference is skipped above")
+            }
             DefinitionLookupStatus::Cancelled => Some((
                 CodeQueryDiagnosticCode::Cancelled,
                 UsesOmissionEvidence::Unresolved {
@@ -3312,6 +3252,7 @@ pub(super) fn append_outbound_lookup_diagnostics(
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -3321,7 +3262,7 @@ pub(super) fn append_outbound_lookup_diagnostics(
             impact: CodeQueryDiagnosticImpact::Advisory,
             branch: Vec::new(),
             language: language.config_label(),
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "uses emitted {ambiguous_sites} ambiguous reference site{} in {} as unproven",
                 if ambiguous_sites == 1 { "" } else { "s" },
                 rel_path_string(file)
@@ -3341,6 +3282,7 @@ pub(super) fn append_outbound_lookup_diagnostics(
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions,
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(code.inherent_execution_cause().unwrap_or(brokk_bifrost_rql::DiagnosticExecutionCause::Provider)),
@@ -3350,7 +3292,7 @@ pub(super) fn append_outbound_lookup_diagnostics(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: language.config_label(),
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "uses omitted {omitted} candidate reference site{} in {} because the structured usage analyzer did not confirm every exact edge",
                 if omitted == 1 { "" } else { "s" },
                 rel_path_string(file)
@@ -3376,6 +3318,14 @@ pub(super) fn scan_outbound_reference_hits(
     }
     let language = crate::analyzer::common::language_for_file(file);
     let Some(source) = analyzer.indexed_source(file) else {
+        GapCapture::record_gap_site(
+            CodeQueryDiagnosticCode::UsesIndexedSourceUnavailable,
+            WorkspaceRelativePath::try_from_path(file.rel_path())
+                .ok()
+                .and_then(|path| {
+                    GapSite::site(path, None, "Indexed source snapshot is unavailable")
+                }),
+        );
         brokk_bifrost_core::profiling::note_with(|| {
             format!(
                 "policy.units unbounded origin={}:{} cause=provider:indexed_source",
@@ -3393,6 +3343,7 @@ pub(super) fn scan_outbound_reference_hits(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: vec![UsesOmissionSite {
                     range: None,
@@ -3407,7 +3358,7 @@ pub(super) fn scan_outbound_reference_hits(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: language.config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "uses could not inspect {} because its indexed source snapshot was unavailable",
                     rel_path_string(file)
                 ),
@@ -3471,6 +3422,7 @@ pub(super) fn scan_outbound_reference_hits(
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness,
@@ -3480,7 +3432,10 @@ pub(super) fn scan_outbound_reference_hits(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: language.config_label(),
-            message: format!("uses does not support parsing {}", rel_path_string(file)),
+            message: brokk_bifrost_core::bounded_prose!(
+                "uses does not support parsing {}",
+                rel_path_string(file)
+            ),
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
             step_index: None,
@@ -3532,6 +3487,7 @@ pub(super) fn scan_outbound_reference_hits(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
@@ -3541,7 +3497,7 @@ pub(super) fn scan_outbound_reference_hits(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: language.config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "uses returned a bounded partial scan of {} after reaching the structured reference-candidate limit of {candidate_limit}",
                     rel_path_string(file)
                 ),
@@ -3558,6 +3514,7 @@ pub(super) fn scan_outbound_reference_hits(
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
@@ -3569,7 +3526,7 @@ pub(super) fn scan_outbound_reference_hits(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: language.config_label(),
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "uses has no reference-candidate capacity for {}",
                 rel_path_string(file)
             ),
@@ -3609,7 +3566,9 @@ pub(super) fn scan_outbound_reference_hits(
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return (Vec::new(), true);
     }
-    let grouped = group_outbound_lookup_candidates(outcomes);
+    let grouped = group_outbound_lookup_candidates(outcomes, file, |range| {
+        analyzer.enclosing_code_unit(file, range)
+    });
     let mut retained_candidates = BTreeSet::new();
 
     let mut candidate_files = HashSet::default();
@@ -3621,7 +3580,7 @@ pub(super) fn scan_outbound_reference_hits(
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return (Vec::new(), true);
         }
-        let mut finder = UsageFinder::new();
+        let mut finder = UsageFinder::new().with_source_gaps_reported_by_caller();
         if let Some(cancellation) = cancellation {
             finder = finder.with_cancellation(cancellation.clone());
         }
@@ -3640,37 +3599,58 @@ pub(super) fn scan_outbound_reference_hits(
             ..
         } = &result.result
         {
-            diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                origin_paths: DiagnosticOriginPaths::Global,
-                ambiguity_sites: Vec::new(),
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-                incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
-                    brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
-                ),
-                related: Vec::new(),
-                source: None,
-                exhausted_roots: Vec::new(),
-                code: CodeQueryDiagnosticCode::ReferenceAnalysisFailed,
-                impact: CodeQueryDiagnosticImpact::Incomplete,
-                branch: Vec::new(),
-                language: language.config_label(),
-                message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
-                    format_args!(
-                        "uses analysis is incomplete for {}: {reasons:?}",
-                        target.fq_name()
+            // Only an unowned reverse caller is content here. Treating an
+            // inactive cfg target as content too is #19172 PR-A2.
+            let (content_reasons, other_reasons): (Vec<_>, Vec<_>) =
+                reasons.iter().partition(|reason| {
+                    reason.reason_kind == EdgeIncompleteReason::RustUnownedReverseCaller.label()
+                });
+            for reason in content_reasons {
+                diagnostics.push(incomplete_diagnostic(
+                    CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                    Incompleteness::Content,
+                    language.config_label(),
+                    brokk_bifrost_core::bounded_output::BoundedProse::format(format_args!(
+                        "{}",
+                        reason.reason
+                    )),
+                    Vec::new(),
+                ));
+            }
+            if !other_reasons.is_empty() || reasons.is_empty() {
+                diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
+                    has_non_utf8_refusal: false,
+                    refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
+                    call_relation_facts: None,
+                    uses_omissions: Vec::new(),
+                    incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
+                        brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
                     ),
-                    format_args!("uses analysis is incomplete for {}", target.fq_name()),
-                    reasons.iter(),
-                ),
-                withheld_rows_path: None,
-                step_index: None,
-                step_op: None,
-                no_rows_reason: None,
-                cause_codes: Vec::new(),
-            }));
+                    related: Vec::new(),
+                    source: None,
+                    exhausted_roots: Vec::new(),
+                    code: CodeQueryDiagnosticCode::ReferenceAnalysisFailed,
+                    impact: CodeQueryDiagnosticImpact::Incomplete,
+                    branch: Vec::new(),
+                    language: language.config_label(),
+                    message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                        format_args!(
+                            "uses analysis is incomplete for {}: {other_reasons:?}",
+                            target.fq_name()
+                        ),
+                        format_args!("uses analysis is incomplete for {}", target.fq_name()),
+                        other_reasons.iter(),
+                    ),
+                    withheld_rows_path: None,
+                    step_index: None,
+                    step_op: None,
+                    no_rows_reason: None,
+                    cause_codes: Vec::new(),
+                }));
+            }
         }
         let (target_hits, target_truncated) =
             reference_hits_for_target(analyzer, result.result, target);
@@ -3682,6 +3662,7 @@ pub(super) fn scan_outbound_reference_hits(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
@@ -3691,7 +3672,7 @@ pub(super) fn scan_outbound_reference_hits(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: language.config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "uses retained a bounded positive reference sample for {} after the usage analyzer reached its candidate limit",
                     target.fq_name()
                 ),
@@ -3747,30 +3728,4 @@ pub(super) fn scan_outbound_reference_hits(
         omissions,
     );
     (hits, exhausted)
-}
-
-impl<'de> Deserialize<'de> for CallPathEvidence {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            paths: Vec<StaticCallPath>,
-            coverage: CallPathCoverage,
-            operational_causes: Vec<DiagnosticExecutionCause>,
-            truncated: bool,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let evidence = Self {
-            paths: wire.paths,
-            coverage: wire.coverage,
-            operational_causes: wire.operational_causes,
-            truncated: wire.truncated,
-        };
-        if !evidence.validate() {
-            return Err(serde::de::Error::custom(
-                "invalid static call-path certificate",
-            ));
-        }
-        Ok(evidence)
-    }
 }

@@ -181,11 +181,6 @@ pub fn cpp_projections_differ(left: &ParsedFile, right: &ParsedFile) -> bool {
         || left.resolution_facts != right.resolution_facts
 }
 
-pub fn cpp_extract_call_receiver(reference: &str) -> Option<String> {
-    brokk_bifrost_core::analyzer::common::extract_call_reference_parts(reference, &["::", "."])
-        .map(|(receiver, _)| receiver.to_string())
-}
-
 /// C and C++ data literals, and initializer lists of them such as generated
 /// numeric tables. No source-text classification or semantic inertness claim
 /// is involved.

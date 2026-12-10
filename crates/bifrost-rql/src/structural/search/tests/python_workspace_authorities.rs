@@ -34,6 +34,7 @@ fn capture(
     workspace: &WorkspaceAnalyzer,
     family: WorkspaceFactFamily,
 ) -> (StableDigest, Vec<ReadKey>) {
+    brokk_bifrost_analysis::test_support::prepare_python_resolution_for_test(workspace);
     let (answer, reads) = capture_query_reads(workspace.analyzer(), || {
         brokk_bifrost_analysis::analyzer::languages::language_support(Language::Python)
             .expect("Python support")

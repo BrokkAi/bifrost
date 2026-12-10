@@ -1,5 +1,6 @@
 //! Native Rust broad consumer preparation for the production workspace graph provider.
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
+use brokk_bifrost_analysis::analyzer::operation::stage::GraphStageOperation;
+use brokk_bifrost_analysis::analyzer::operation::{RustSelectedOperation, SelectedOperationExt};
 use brokk_bifrost_analysis::analyzer::store_bridge::rust_graph::RustGraphStageExt;
 
 use crate::analyzer::rust::RustAnalyzer;
@@ -14,13 +15,13 @@ use brokk_bifrost_analysis::analyzer::languages::NativeWorkspaceGraphProvider;
 
 use brokk_bifrost_analysis::analyzer::resolution::fact_reference_edges::FactReferenceEdgeDeclarationDomain;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
 use brokk_bifrost_analysis::analyzer::store::Result;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
@@ -123,7 +124,7 @@ impl NativeWorkspaceGraphProvider for RustNativeWorkspaceGraphProvider {
 
     /// A Rust caller reaches a target only when one of its crates has the
     /// target's crate in its dependency closure; see
-    /// `SelectedResolutionOperation::rust_callers_reaching`. A selection that
+    /// `FullSelectedOperation::rust_callers_reaching`. A selection that
     /// cannot open narrows nothing: the projection that follows opens its
     /// own and reports why it could not.
     fn callers_reaching(
@@ -157,7 +158,7 @@ impl NativeWorkspaceGraphProvider for RustNativeWorkspaceGraphProvider {
             match build_rust_native_workspace_graph_for_files(
                 rust,
                 admitted_callers,
-                brokk_bifrost_analysis::analyzer::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
+                brokk_bifrost_resolution::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
                 cancellation,
             )? {
                 RustNativeWorkspaceGraphOutcome::Complete(graph) => {
@@ -232,10 +233,10 @@ pub fn build_rust_native_workspace_graph_with_progress(
 
 /// Open the selected operation a Rust graph request runs in and hand it to
 /// `run`, or answer the outcome that kept it from opening.
-fn with_rust_graph_operation<T>(
+pub(super) fn with_rust_graph_operation<T>(
     rust: &RustAnalyzer,
     cancellation: &CancellationToken,
-    run: impl FnOnce(SelectedResolutionOperation<'_, '_>) -> Result<T>,
+    run: impl FnOnce(Box<dyn RustSelectedOperation<'_> + '_>) -> Result<T>,
 ) -> Result<std::result::Result<T, RustNativeWorkspaceGraphOutcome>> {
     let snapshots = rust.inner.selected_workspace_snapshots();
     let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
@@ -267,18 +268,18 @@ fn with_rust_graph_operation<T>(
     let operation = match rust
         .inner
         .analyzer_store()
-        .open_selected_resolution_operation(input, cancellation)?
+        .open_selected_operation(input, cancellation)?
     {
-        SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
-        SelectedResolutionOperationOpenOutcome::Cancelled => {
+        SelectedOperationOpenOutcome::Ready(operation) => operation,
+        SelectedOperationOpenOutcome::Cancelled => {
             return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
         }
-        SelectedResolutionOperationOpenOutcome::Stale(reason) => {
+        SelectedOperationOpenOutcome::Stale(reason) => {
             return Ok(Err(RustNativeWorkspaceGraphOutcome::Stale(format!(
                 "{reason:?}"
             ))));
         }
-        SelectedResolutionOperationOpenOutcome::Unavailable(reason) => {
+        SelectedOperationOpenOutcome::Unavailable(reason) => {
             return Ok(Err(RustNativeWorkspaceGraphOutcome::Unavailable(format!(
                 "{reason:?}"
             ))));
@@ -291,7 +292,7 @@ fn with_rust_graph_operation<T>(
 /// graph reducer inside `operation`.
 fn project_rust_graph_in_operation(
     rust: &RustAnalyzer,
-    mut operation: SelectedResolutionOperation<'_, '_>,
+    mut operation: Box<dyn RustSelectedOperation<'_> + '_>,
     generation: u64,
     root_files: &[ProjectFile],
     maximum_batch_size: usize,
@@ -301,7 +302,7 @@ fn project_rust_graph_in_operation(
     // Route questions asked by the projection borrow this operation's
     // selection. The frame is a local, so it drops before the operation, which
     // checks that no frame outlives it.
-    let _frame = rust.operation_read_frame(&operation)?;
+    let _frame = rust.operation_read_frame(&*operation)?;
     let mut admitted_callers = HashSet::default();
     for file in root_files {
         if cancellation.is_cancelled() {
@@ -377,8 +378,8 @@ fn project_rust_graph_in_operation(
         }
         for reference in batch.withheld_references() {
             for unit in reference.site.enclosing.iter().chain(match &reference.callee {
-                brokk_bifrost_analysis::analyzer::resolution::reference_vocabulary::WithheldCallee::Named(_) => None,
-                brokk_bifrost_analysis::analyzer::resolution::reference_vocabulary::WithheldCallee::Declaration(unit) => Some(unit),
+                brokk_bifrost_resolution::resolution::reference_vocabulary::WithheldCallee::Named(_) => None,
+                brokk_bifrost_resolution::resolution::reference_vocabulary::WithheldCallee::Declaration(unit) => Some(unit),
             }) {
                 if is_graph_declaration(unit) && rooted_declarations.insert(unit.clone()) {
                     declarations.push((unit.clone(), rust.ranges(unit)));
@@ -404,7 +405,8 @@ fn project_rust_graph_in_operation(
     // The generic driver keeps each crate's language-owned rows inside one
     // stage, and places unowned request files in a final empty-crate unit.
     let stage_files = admitted_callers.iter().cloned().collect::<Vec<_>>();
-    let summary = match operation.stage_rust_graph_units(
+    let graph: &dyn GraphStageOperation<'_> = &*operation;
+    let summary = match graph.stage_rust_graph_units(
         rust.project().root(),
         rust,
         &stage_files,

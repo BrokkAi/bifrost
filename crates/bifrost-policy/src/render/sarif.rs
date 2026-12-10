@@ -1078,8 +1078,8 @@ impl<'a> SarifNotification<'a> {
                 ),
                 Some(scope) if scope.kind() == PolicyRunScopeKind::SelectedRoots => (
                     "BIFROST_POLICY_SELECTED_ROOTS",
-                    "Bifrost policy evaluation restricted positive starting roots to the selected \
-                     seed files: an empty result claims nothing about unselected roots",
+                    "Bifrost reports findings whose primary location is in the selected files. \
+                     Evaluation may read other files.",
                     SarifNotificationLevel::Note,
                 ),
                 Some(scope) if scope.is_resident_workspace_fallback() => (
@@ -1618,6 +1618,10 @@ mod tests {
     )]
     fn report_diagnostic_notifications_use_their_typed_stable_descriptor_ids() {
         for (code, expected_id) in [
+            (
+                PolicyReportDiagnosticCode::StdlibModelsUnavailable,
+                "stdlib-models-unavailable",
+            ),
             (
                 PolicyReportDiagnosticCode::PolicyParseFailed,
                 "policy-parse-failed",

@@ -1,0 +1,81 @@
+f hit: 1 families
+  routes=2 guards=["!stop", "!other"] prior=[] may_prior=["false_route", "true_route"] collapsed=2 feasibility=represented_cfg_path complete=true
+    decision after guard 2:
+      arm guards=["!flag"] events=["false_route"] collapsed=0
+      arm guards=["flag", "flag"] events=["true_route"] collapsed=0
+f impossible: 0 families
+g return: 1 families
+  routes=1 guards=[] prior=[] may_prior=["probe", "audit"] collapsed=2 feasibility=constant_proven complete=true
+twelve hit: 1 families
+  routes=4096 guards=[] prior=[] may_prior=["b0", "a0", "b1", "a1", "b2", "a2", "b3", "a3", "b4", "a4", "b5", "a5", "b6", "a6", "b7", "a7", "b8", "a8", "b9", "a9", "b10", "a10", "b11", "a11"] collapsed=0 feasibility=represented_cfg_path complete=true
+    decision after guard 0:
+      arm guards=["!c0"] events=["b0"] collapsed=0
+      arm guards=["c0"] events=["a0"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c1"] events=["b1"] collapsed=0
+      arm guards=["c1"] events=["a1"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c2"] events=["b2"] collapsed=0
+      arm guards=["c2"] events=["a2"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c3"] events=["b3"] collapsed=0
+      arm guards=["c3"] events=["a3"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c4"] events=["b4"] collapsed=0
+      arm guards=["c4"] events=["a4"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c5"] events=["b5"] collapsed=0
+      arm guards=["c5"] events=["a5"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c6"] events=["b6"] collapsed=0
+      arm guards=["c6"] events=["a6"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c7"] events=["b7"] collapsed=0
+      arm guards=["c7"] events=["a7"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c8"] events=["b8"] collapsed=0
+      arm guards=["c8"] events=["a8"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c9"] events=["b9"] collapsed=0
+      arm guards=["c9"] events=["a9"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c10"] events=["b10"] collapsed=0
+      arm guards=["c10"] events=["a10"] collapsed=0
+    decision after guard 0:
+      arm guards=["!c11"] events=["b11"] collapsed=0
+      arm guards=["c11"] events=["a11"] collapsed=0
+shared hit: 2 families
+  routes=1 guards=["!c", "!c"] prior=["cond", "a2", "t2"] may_prior=[] collapsed=0 feasibility=represented_cfg_path complete=true
+  routes=1 guards=["c", "c"] prior=["cond", "a1", "t1"] may_prior=[] collapsed=0 feasibility=represented_cfg_path complete=true
+locked hit: 1 families
+  routes=2 guards=[] prior=["m.lock", "m.lock().unwrap"] may_prior=["work", "drop"] collapsed=0 feasibility=represented_cfg_path complete=false
+    decision after guard 0:
+      arm guards=["!c"] events=["work"] collapsed=0
+      arm guards=["c"] events=["drop"] collapsed=0
+early hit: 1 families
+  routes=2 guards=[] prior=[] may_prior=["other"] collapsed=0 feasibility=represented_cfg_path complete=true
+    decision after guard 0:
+      arm guards=["c", "r?"] events=[] collapsed=0
+      arm guards=["!c"] events=["other"] collapsed=0
+value_guarded hit: 1 families
+  routes=2 guards=["v != 0", "v == 1"] prior=["has"] may_prior=[] collapsed=0 feasibility=represented_cfg_path complete=true
+    decision after guard 0:
+      arm guards=["!has(t, k)"] events=[] collapsed=0
+      arm guards=["has(t, k)"] events=[] collapsed=0
+value_ignored hit: 1 families
+  routes=1 guards=[] prior=["has"] may_prior=[] collapsed=1 feasibility=constant_proven complete=true
+held_ten: routes=1024 held_count_range=(0, 10) held=[] complete=true opens=[]
+  arms=[[(Some("g0"), Proven)], []]
+  arms=[[(Some("g1"), Proven)], []]
+  arms=[[(Some("g2"), Proven)], []]
+  arms=[[(Some("g3"), Proven)], []]
+  arms=[[(Some("g4"), Proven)], []]
+  arms=[[(Some("g5"), Proven)], []]
+  arms=[[(Some("g6"), Proven)], []]
+  arms=[[(Some("g7"), Proven)], []]
+  arms=[[(Some("g8"), Proven)], []]
+  arms=[[(Some("g9"), Proven)], []]
+held_mixed: routes=2 held_count_range=(0, 1) held=[] complete=false opens=[(HeldOwnershipEscaped, "ownership of the held value may have moved out of its binding")]
+  arms=[[(Some("g"), Proven)], [(Some("g"), Open)]]
+held_disjoint: routes=2 held_count_range=(1, 1) held=[] complete=true opens=[]
+  arms=[[(Some("g1"), Proven)], [(Some("g2"), Proven)]]

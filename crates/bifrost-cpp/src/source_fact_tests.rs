@@ -1040,3 +1040,78 @@ fn parsed_namespace_levels_keep_their_source_facts() {
         assert_eq!(fact.dependency_type_names, names, "{module}");
     }
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#19730: parenthesized member calls lost structural receiver and callee roles"
+)]
+fn parenthesized_member_call_structural_facts() {
+    use brokk_bifrost_core::analyzer::structural::kinds::Role;
+
+    let source = "void run() { obj.method(1); (obj.method)(1); ((obj.method))(1); (ptr->method)(1); (obj.a, obj.b)(1); new Widget(1); }";
+    let file = ProjectFile::new(std::env::temp_dir(), "calls.cpp");
+    let parsed = parse_cpp_file(&file, source, &tree(source));
+    let facts = parsed.source_facts.as_ref().unwrap();
+    let rows = &facts.structural;
+    let text = |id| {
+        let range = facts.occurrences.occurrence(id).range;
+        &source[range.start_byte..range.end_byte]
+    };
+    let call = |spelling: &str| {
+        rows.nodes()
+            .iter()
+            .enumerate()
+            .find(|(_, node)| {
+                node.kind == NormalizedKind::Call && text(node.occurrence) == spelling
+            })
+            .unwrap()
+    };
+    for (spelling, receiver) in [
+        ("obj.method(1)", "obj"),
+        ("(obj.method)(1)", "obj"),
+        ("((obj.method))(1)", "obj"),
+        ("(ptr->method)(1)", "ptr"),
+    ] {
+        let (id, node) = call(spelling);
+        assert_eq!(node.name.map(text), Some("method"), "{spelling}");
+        let roles = rows.roles(id as u32);
+        assert!(
+            roles
+                .iter()
+                .any(|role| role.role == Role::Receiver && text(role.occurrence) == receiver),
+            "{spelling}: {roles:?}"
+        );
+        assert!(
+            roles
+                .iter()
+                .any(|role| role.role == Role::Callee && role.name.map(text) == Some("method")),
+            "{spelling}: {roles:?}"
+        );
+    }
+    let (id, node) = call("(obj.a, obj.b)(1)");
+    assert_eq!(node.name.map(text), None);
+    assert!(
+        rows.roles(id as u32)
+            .iter()
+            .all(|role| role.role != Role::Receiver)
+    );
+    assert!(
+        rows.roles(id as u32)
+            .iter()
+            .any(|role| role.role == Role::Callee
+                && text(role.occurrence) == "(obj.a, obj.b)"
+                && role.name.is_none())
+    );
+    let (id, node) = call("new Widget(1)");
+    assert_eq!(node.name.map(text), Some("Widget"));
+    assert!(
+        rows.roles(id as u32)
+            .iter()
+            .any(|role| role.role == Role::Callee && role.name.map(text) == Some("Widget"))
+    );
+    assert!(
+        rows.roles(id as u32)
+            .iter()
+            .all(|role| role.role != Role::Receiver)
+    );
+}

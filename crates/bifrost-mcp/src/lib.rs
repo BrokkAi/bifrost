@@ -1,4 +1,5 @@
 //! MCP host implementation for the `brokk-bifrost` facade.
+
 //!
 //! Internal implementation detail of `brokk-bifrost`; no stability guarantees --
 //! depend on `brokk-bifrost` instead.
@@ -9,9 +10,10 @@ pub use brokk_bifrost_analysis::{
     cache_gc, cancellation, collect_workspace_files, git_file, gitblob, hash, panic_report,
     path_normalization, path_utils, profiling, workspace_document,
 };
-pub use brokk_bifrost_flow as flow;
-pub use brokk_bifrost_policy as policy;
-pub use brokk_bifrost_rql::{self as rql, sexp};
+pub use brokk_bifrost_flow_lib as flow;
+use brokk_bifrost_language_registry as _;
+pub use brokk_bifrost_policy_api as policy;
+pub use brokk_bifrost_rql_api::{self as rql, sexp};
 pub use brokk_bifrost_runtime::{CodeIntelligenceRuntime, code_intelligence};
 pub use brokk_bifrost_tools::{
     blast_radius, code_quality, cyclomatic_complexity_diff, diff_analysis, diff_scoring,
@@ -20,17 +22,20 @@ pub use brokk_bifrost_tools::{
 
 pub mod analyzer_pool;
 mod call_path_query;
+mod diagnostic_paging;
 pub mod flow_query;
 pub mod mcp_cli;
 pub mod mcp_common;
 pub mod mcp_core;
 pub mod mcp_diff;
 pub mod mcp_extended;
+mod mcp_lsp;
 pub mod mcp_registry;
 pub mod mcp_slopcop;
 pub mod mcp_text;
 pub mod ordered_transport;
 mod output_schemas;
+mod panic_retirement;
 mod project_watcher;
 mod revision_record;
 pub mod rmcp_host;
@@ -63,3 +68,22 @@ pub mod benchmark_api {
 }
 
 mod workspace_progress;
+
+// Standalone consumers link the RQL executor; the facade supplies its own.
+#[cfg(feature = "standalone-backends")]
+use brokk_bifrost_rql as _;
+
+#[cfg(feature = "standalone-backends")]
+use brokk_bifrost_flow as _;
+
+#[cfg(all(test, not(feature = "standalone-backends")))]
+use brokk_bifrost_flow as _;
+// Unit tests also link the executor when standalone defaults are disabled.
+#[cfg(all(test, not(feature = "standalone-backends")))]
+use brokk_bifrost_rql as _;
+
+// Standalone hosts and no-default unit tests provide the policy backend.
+#[cfg(feature = "standalone-backends")]
+use brokk_bifrost_policy as _;
+#[cfg(all(test, not(feature = "standalone-backends")))]
+use brokk_bifrost_policy as _;

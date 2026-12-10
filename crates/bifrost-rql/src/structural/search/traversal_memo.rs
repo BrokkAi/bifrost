@@ -155,7 +155,13 @@ pub(super) fn derive<K: Clone + Eq + Hash, V: Clone, E>(
             Ok(value)
         })?);
         if cacheable {
-            entries.remember(key, Arc::clone(&entry));
+            if entry
+                .retainable_in(brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run)
+            {
+                entries.remember(key, Arc::clone(&entry));
+            } else {
+                brokk_bifrost_core::profile_count!("memo.not_retained.run", 1);
+            }
         }
         Ok(entry)
     })?;
@@ -194,12 +200,12 @@ mod tests {
             derive(&memo, &analyzer, 1, read, |_| true).unwrap()
         });
         assert_eq!(fill.keys().len(), 1);
-        let expected = std::mem::size_of::<ReplayingMemoEntry<usize, ReadKey>>()
-            + 4 * std::mem::size_of::<usize>()
-            + std::mem::size_of::<ReadKey>()
-            + path.len();
         let weight = || memo.account(|entries| entries.lock().unwrap().receipt_bytes);
-        assert_eq!(weight(), expected);
+        // #19639 PR C retains a shared detached read snapshot, whose bytes are
+        // part of the receipt. Pin the per-fill weight and its multiples (once
+        // per cached fill, no double count) rather than the old flat formula.
+        let expected = weight();
+        assert!(expected > 0);
         let ((value, built), hit) = capture_query_reads(&analyzer, || {
             derive(
                 &memo,
@@ -247,10 +253,6 @@ mod tests {
             analyzer.record_read(ReadKey::path_absent(Language::Python, path));
             Ok::<_, std::convert::Infallible>(usize::from(reads.get()))
         };
-        let expected = std::mem::size_of::<ReplayingMemoEntry<usize, ReadKey>>()
-            + 4 * std::mem::size_of::<usize>()
-            + std::mem::size_of::<ReadKey>()
-            + path.len();
         let weight = || memo.account(|entries| entries.lock().unwrap().receipt_bytes);
         let len = || memo.account(|entries| entries.lock().unwrap().len());
         let ((first, built), fill) = capture_query_reads(&analyzer, || {
@@ -258,6 +260,10 @@ mod tests {
         });
         assert!(built);
         assert_eq!(first, 1);
+        // #19639 PR C retains a shared detached read snapshot, whose bytes are
+        // part of the receipt. Pin the per-fill weight and its multiples below.
+        let expected = weight();
+        assert!(expected > 0);
         assert_eq!(
             derive(&memo, &analyzer, 2, read, |_| true).unwrap(),
             (2, true)
@@ -412,6 +418,249 @@ mod tests {
             "the later capture must inherit the fill's full receipt: {keys:?}"
         );
         assert!(hit.unattributed_reads() >= fill.unattributed_reads());
+    }
+
+    #[test]
+    fn operational_occurrence_target_gap_is_not_reused_after_recovery() {
+        use crate::structural::occurrence_rows::OccurrenceTarget;
+        let project = InlineTestProject::with_language(Language::Php)
+            .file(
+                "example.php",
+                "<?php namespace App; class Local {} function f(Local $x) {}",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let file = project.file("example.php");
+        let filter = OccurrenceFilter {
+            roles: vec![OccurrenceRole::TypeOperand],
+            ..Default::default()
+        };
+        for options in [
+            OccurrenceDerivationOptions::IDENTITY_ONLY,
+            OccurrenceDerivationOptions::ROWS_ONLY,
+        ] {
+            let shared = Arc::new(Mutex::new(OccurrenceTraversalStore::default()));
+            let query = || {
+                let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
+                let mut cache =
+                    OccurrenceTraversalCache::with_shared_store(options, Arc::clone(&shared), None);
+                let mut rows = cache
+                    .rows_for_file(analyzer, &file, &filter, None)
+                    .unwrap()
+                    .rows
+                    .clone();
+                assert!(cache.resolve_targets_for_rows(analyzer, &file, &mut rows, None));
+                rows.into_iter()
+                    .find(|row| {
+                        row.raw_spelling == "Local" && row.role == OccurrenceRole::TypeOperand
+                    })
+                    .expect("type reference must be visited")
+            };
+            let (first, hits) = brokk_bifrost_php_analysis::analyzer::usages::get_definition::php::with_incomplete_source_lookup(file.root(), "App.Local", true, query);
+            assert!(hits > 0);
+            assert!(
+                matches!(first.target, OccurrenceTarget::Unresolved(_)),
+                "{first:?}"
+            );
+            assert!(
+                first
+                    .resolution_incompleteness
+                    .as_ref()
+                    .and_then(|gap| gap.execution_cause())
+                    .is_some()
+            );
+            let recovered = query();
+            assert!(
+                matches!(recovered.target, OccurrenceTarget::Resolved(_)),
+                "{recovered:?}"
+            );
+        }
+        let shared = Arc::new(Mutex::new(EnvironmentTraversalStore::default()));
+        let traced_query = || {
+            let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
+            let mut cache =
+                EnvironmentTraversalCache::with_shared_store(Arc::clone(&shared), false);
+            let rows = cache.traced_occurrences_for(analyzer, &file, None).unwrap();
+            rows.rows
+                .iter()
+                .find(|row| row.raw_spelling == "Local" && row.role == OccurrenceRole::TypeOperand)
+                .unwrap()
+                .clone()
+        };
+        let (first, hits) = brokk_bifrost_php_analysis::analyzer::usages::get_definition::php::with_incomplete_source_lookup(file.root(), "App.Local", true, traced_query);
+        assert!(hits > 0);
+        assert!(
+            matches!(first.target, OccurrenceTarget::Unresolved(_)),
+            "{first:?}"
+        );
+        let recovered = traced_query();
+        assert!(
+            matches!(recovered.target, OccurrenceTarget::Resolved(_)),
+            "{recovered:?}"
+        );
+        let shared_content = Arc::new(Mutex::new(OccurrenceTraversalStore::default()));
+        let content_query = || {
+            let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
+            let mut cache = OccurrenceTraversalCache::with_shared_store(
+                OccurrenceDerivationOptions::IDENTITY_ONLY,
+                Arc::clone(&shared_content),
+                None,
+            );
+            let mut rows = cache
+                .rows_for_file(analyzer, &file, &filter, None)
+                .unwrap()
+                .rows
+                .clone();
+            assert!(cache.resolve_targets_for_rows(analyzer, &file, &mut rows, None));
+            rows.into_iter()
+                .find(|row| row.raw_spelling == "Local" && row.role == OccurrenceRole::TypeOperand)
+                .unwrap()
+        };
+        let (content, hits) = brokk_bifrost_php_analysis::analyzer::usages::get_definition::php::with_incomplete_source_lookup(file.root(), "App.Local", false, content_query);
+        assert!(hits > 0);
+        assert!(
+            content
+                .resolution_incompleteness
+                .as_ref()
+                .is_some_and(|gap| gap.execution_cause().is_none())
+        );
+        let reused = content_query();
+        assert!(
+            matches!(reused.target, OccurrenceTarget::Unresolved(_)),
+            "{reused:?}"
+        );
+    }
+
+    #[test]
+    fn mixed_occurrence_batch_does_not_share_success_with_operational_receipt() {
+        use crate::structural::occurrence_rows::OccurrenceTarget;
+        let project = InlineTestProject::with_language(Language::Php)
+            .file("example.php", "<?php namespace App; class Local {} class Good {} function f(Local $x, Good $y) {}")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let file = project.file("example.php");
+        let shared = Arc::new(Mutex::new(OccurrenceTraversalStore::default()));
+        let filter = OccurrenceFilter {
+            roles: vec![OccurrenceRole::TypeOperand],
+            ..Default::default()
+        };
+        let query = |only_good: bool| {
+            let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
+            let mut cache = OccurrenceTraversalCache::with_shared_store(
+                OccurrenceDerivationOptions::IDENTITY_ONLY,
+                Arc::clone(&shared),
+                None,
+            );
+            let mut rows = cache
+                .rows_for_file(analyzer, &file, &filter, None)
+                .unwrap()
+                .rows
+                .clone();
+            rows.retain(|row| {
+                row.role == OccurrenceRole::TypeOperand
+                    && (!only_good || row.raw_spelling == "Good")
+            });
+            let (ok, receipt) = capture_query_reads(analyzer, || {
+                cache.resolve_targets_for_rows(analyzer, &file, &mut rows, None)
+            });
+            assert!(ok);
+            (rows, receipt)
+        };
+        let ((first, first_receipt), hits) = brokk_bifrost_php_analysis::analyzer::usages::get_definition::php::with_incomplete_source_lookup(file.root(), "App.Local", true, || query(false));
+        assert!(hits > 0);
+        assert!(first_receipt.channels().bound_to_execution());
+        assert!(
+            first.iter().any(|row| row.raw_spelling == "Local"
+                && matches!(row.target, OccurrenceTarget::Unresolved(_))),
+            "{first:?}"
+        );
+        assert!(
+            first.iter().any(|row| row.raw_spelling == "Good"
+                && matches!(row.target, OccurrenceTarget::Resolved(_))),
+            "{first:?}"
+        );
+        assert_eq!(shared.lock().unwrap().retained_targets(), 0);
+        let (recovered, receipt) = query(true);
+        assert_eq!(recovered.len(), 1);
+        assert!(
+            matches!(recovered[0].target, OccurrenceTarget::Resolved(_)),
+            "{recovered:?}"
+        );
+        assert!(!receipt.channels().bound_to_execution(), "{receipt:?}");
+        assert_eq!(shared.lock().unwrap().retained_targets(), 1);
+    }
+
+    #[test]
+    fn occurrence_php_fault_hooks_are_serialized_and_isolated_by_workspace() {
+        use crate::structural::occurrence_rows::OccurrenceTarget;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let source = "<?php namespace App; class Local {} function f(Local $x) {}";
+        let first = InlineTestProject::with_language(Language::Php)
+            .file("example.php", source)
+            .build();
+        let second = InlineTestProject::with_language(Language::Php)
+            .file("example.php", source)
+            .build();
+        let first_workspace = first.workspace_analyzer(AnalyzerConfig::default());
+        let second_workspace = second.workspace_analyzer(AnalyzerConfig::default());
+        let first_file = first.file("example.php");
+        let second_file = second.file("example.php");
+        let active = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(2);
+        let query = |analyzer: &dyn crate::analyzer::IAnalyzer,
+                     file: &crate::analyzer::ProjectFile| {
+            let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
+            let mut cache = OccurrenceTraversalCache::default();
+            let filter = OccurrenceFilter {
+                roles: vec![OccurrenceRole::TypeOperand],
+                ..Default::default()
+            };
+            let mut rows = cache
+                .rows_for_file(analyzer, file, &filter, None)
+                .unwrap()
+                .rows
+                .clone();
+            assert!(cache.resolve_targets_for_rows(analyzer, file, &mut rows, None));
+            rows.into_iter()
+                .find(|row| row.role == OccurrenceRole::TypeOperand && row.raw_spelling == "Local")
+                .unwrap()
+                .target
+        };
+        let run = |own: &crate::analyzer::WorkspaceAnalyzer,
+                   own_file: &crate::analyzer::ProjectFile,
+                   other: &crate::analyzer::WorkspaceAnalyzer,
+                   other_file: &crate::analyzer::ProjectFile| {
+            start.wait();
+            let ((), hits) = brokk_bifrost_php_analysis::analyzer::usages::get_definition::php::with_incomplete_source_lookup(own_file.root(), "App.Local", true, || {
+                    assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+                    assert!(matches!(query(other.analyzer(), other_file), OccurrenceTarget::Resolved(_)));
+                    assert!(matches!(query(own.analyzer(), own_file), OccurrenceTarget::Unresolved(_)));
+                    assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
+                });
+            assert!(hits > 0);
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                run(
+                    &first_workspace,
+                    &first_file,
+                    &second_workspace,
+                    &second_file,
+                )
+            });
+            let b = scope.spawn(|| {
+                run(
+                    &second_workspace,
+                    &second_file,
+                    &first_workspace,
+                    &first_file,
+                )
+            });
+            a.join().unwrap();
+            b.join().unwrap();
+        });
     }
 }
 

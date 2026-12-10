@@ -10,7 +10,7 @@ use std::fs::Metadata;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use git2::{AttrCheckFlags, AttrValue, ErrorCode, IndexEntry, ObjectType, Oid, Repository};
@@ -190,7 +190,8 @@ pub fn primary_repo_root(repo: &Repository) -> Option<PathBuf> {
 }
 
 /// Resolve the generated cache directory under `.bifrost/cache` at the primary
-/// repo root. Non-git roots fall back to the provided workspace root.
+/// repo root. A Git-tracked cache database selects a machine-local fallback;
+/// non-git roots fall back to the provided workspace root.
 ///
 /// This is the single cache-location contract, and every entry point resolves
 /// through it: CLI, LSP, and MCP sessions bound through client roots or Codex
@@ -225,7 +226,8 @@ fn cache_dir_path_with_overrides(
     if let Some(cache_dir) = cache_dir {
         return PathBuf::from(cache_dir).join(CACHE_DIR_STORE_SUBDIR);
     }
-    let primary_root = discover(workspace_root)
+    let repo = discover(workspace_root);
+    let primary_root = repo
         .as_ref()
         .and_then(primary_repo_root)
         .unwrap_or_else(|| workspace_root.to_path_buf());
@@ -233,7 +235,169 @@ fn cache_dir_path_with_overrides(
         let canonical_primary = primary_root.canonicalize().unwrap_or(primary_root);
         return PathBuf::from(cache_root).join(cache_repository_key(&canonical_primary));
     }
-    primary_root.join(PROJECT_DIR_NAME).join(CACHE_SUBDIR_NAME)
+    match repo {
+        Some(_) => default_cache_dir_for_repository(&primary_root),
+        None => primary_root.join(PROJECT_DIR_NAME).join(CACHE_SUBDIR_NAME),
+    }
+}
+
+/// Select once per primary checkout: a running process must not switch stores
+/// if its Git index or HEAD changes after an analyzer has opened the cache.
+static DEFAULT_CACHE_CHOICES: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+
+fn default_cache_dir_for_repository(primary_root: &Path) -> PathBuf {
+    let mut choices = DEFAULT_CACHE_CHOICES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("default cache choice mutex poisoned");
+    choices
+        .entry(primary_root.to_path_buf())
+        .or_insert_with(|| {
+            let default = primary_root.join(PROJECT_DIR_NAME).join(CACHE_SUBDIR_NAME);
+            let probe = Repository::open(primary_root).and_then(|repo| tracked_cache_file(&repo));
+            let reason = match probe {
+                Ok(None) => return default,
+                Ok(Some(path)) => format!("Git tracks cache file {}", primary_root.join(path).display()),
+                Err(error) => format!("could not check Git-tracked cache files in {}: {error}", primary_root.display()),
+            };
+            let (root, temporary) = match platform_cache_root() {
+                Some(root) => (root, false),
+                None => (std::env::temp_dir().join("bifrost-cache"), true),
+            };
+            let fallback = root.join(cache_repository_key(primary_root));
+            eprintln!(
+                "Bifrost {reason}; using {}{} instead. Set BIFROST_CACHE_ROOT to choose a cache location.",
+                fallback.display(),
+                if temporary { " (temporary cache)" } else { "" }
+            );
+            fallback
+        })
+        .clone()
+}
+
+fn is_cache_database_name(name: &str) -> bool {
+    // These platforms normally use case-insensitive paths, even though Git
+    // stores the spelling of each entry.
+    let folded = name.to_ascii_lowercase();
+    let name = if cfg!(any(windows, target_os = "macos")) {
+        folded.as_str()
+    } else {
+        name
+    };
+    crate::cache_db::STORE_FILE_SUFFIXES.iter().any(|suffix| {
+        name.strip_suffix(suffix).is_some_and(|base| {
+            base == crate::cache_db::LEGACY_CACHE_DB_FILE_NAME
+                || crate::cache_db::LEGACY_CLEANUP_DB_FILE_NAMES.contains(&base)
+                || crate::cache_db::store_file_version(base).is_some()
+        })
+    })
+}
+
+/// Original project directory for a default store relocated by this process.
+pub(crate) fn fallback_project_dir(cache_dir: &Path) -> Option<PathBuf> {
+    DEFAULT_CACHE_CHOICES
+        .get()?
+        .lock()
+        .expect("default cache choice mutex poisoned")
+        .iter()
+        .find_map(|(root, chosen)| {
+            let project = root.join(PROJECT_DIR_NAME);
+            (chosen == cache_dir && *chosen != project.join(CACHE_SUBDIR_NAME)).then_some(project)
+        })
+}
+
+fn cache_path_component_matches(actual: &str, expected: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        actual.eq_ignore_ascii_case(expected)
+    } else {
+        actual == expected
+    }
+}
+
+/// Inspect the physical cache owner's index and committed tree, not a linked
+/// worktree's independent index. Old stores can be imported or cleaned up.
+fn tracked_cache_file(repo: &Repository) -> std::result::Result<Option<PathBuf>, git2::Error> {
+    const PREFIX: &str = ".bifrost/cache/";
+    let index = repo.index()?;
+    let start = if cfg!(any(windows, target_os = "macos")) {
+        // Git's index spelling may differ from the case-insensitive disk path.
+        Some(0)
+    } else {
+        match index.find_prefix(PREFIX) {
+            Ok(start) => Some(start),
+            Err(error) if error.code() == ErrorCode::NotFound => None,
+            Err(error) => return Err(error),
+        }
+    };
+    if let Some(start) = start {
+        for position in start..index.len() {
+            let Some(entry) = index.get(position) else {
+                break;
+            };
+            let Ok(path) = std::str::from_utf8(&entry.path) else {
+                continue;
+            };
+            let Some(prefix) = path.get(..PREFIX.len()) else {
+                if cfg!(any(windows, target_os = "macos")) {
+                    continue;
+                }
+                break;
+            };
+            if !cache_path_component_matches(prefix, PREFIX) {
+                if cfg!(any(windows, target_os = "macos")) {
+                    continue;
+                }
+                break;
+            }
+            if is_cache_database_name(&path[PREFIX.len()..]) {
+                return Ok(Some(PathBuf::from(path)));
+            }
+        }
+    }
+    let head = match repo.head() {
+        Ok(head) => head,
+        Err(error) if matches!(error.code(), ErrorCode::NotFound | ErrorCode::UnbornBranch) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let tree = head.peel_to_tree()?;
+    let Some(project) = tree.iter().find(|entry| {
+        entry
+            .name()
+            .is_some_and(|name| cache_path_component_matches(name, ".bifrost"))
+    }) else {
+        return Ok(None);
+    };
+    if project.kind() != Some(ObjectType::Tree) {
+        return Ok(None);
+    }
+    let project_name = project.name().expect("matched UTF-8").to_owned();
+    let project_tree = project.to_object(repo)?.peel_to_tree()?;
+    let Some(directory) = project_tree.iter().find(|entry| {
+        entry
+            .name()
+            .is_some_and(|name| cache_path_component_matches(name, "cache"))
+    }) else {
+        return Ok(None);
+    };
+    if directory.kind() != Some(ObjectType::Tree) {
+        return Ok(None);
+    }
+    let directory_name = directory.name().expect("matched UTF-8").to_owned();
+    let tree = directory.to_object(repo)?.peel_to_tree()?;
+    for entry in &tree {
+        if let Some(name) = entry.name()
+            && is_cache_database_name(name)
+        {
+            return Ok(Some(
+                PathBuf::from(&project_name)
+                    .join(&directory_name)
+                    .join(name),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// Resolve the unified cache database path through [`cache_dir_path`].
@@ -257,14 +421,24 @@ fn cache_db_path_with_overrides(
 
 /// Whether Bifrost itself created `dir` as a store directory, so it may write a
 /// self-ignoring `.gitignore` there: the child of `BIFROST_CACHE_DIR`, or a
-/// `<name>-<16 hex digits>` child of `BIFROST_CACHE_ROOT`. A directory the user
-/// chose, or a direct-API store path, is never owned and never gets a
-/// `.gitignore`, because `*` there would hide the user's own files.
+/// `<name>-<16 hex digits>` child of `BIFROST_CACHE_ROOT`, or a default cache
+/// path selected by this process. A directory the user chose, or a direct-API
+/// store path, is never owned and never gets a `.gitignore`, because `*` there
+/// would hide the user's own files.
 pub fn is_bifrost_created_store_dir(dir: &Path) -> bool {
     // The name alone is not enough: a user may own a directory with the same
     // name. The parent must also be the configured override directory.
     if dir.file_name() == Some(std::ffi::OsStr::new(CACHE_DIR_STORE_SUBDIR)) {
         return parent_is_configured(dir, CACHE_DIR_ENV);
+    }
+    if DEFAULT_CACHE_CHOICES.get().is_some_and(|choices| {
+        choices
+            .lock()
+            .expect("default cache choice mutex poisoned")
+            .values()
+            .any(|chosen| chosen == dir)
+    }) {
+        return true;
     }
     is_cache_root_child(dir)
 }
@@ -762,12 +936,234 @@ pub struct WorkingTreeIdentity {
     invalidated_paths: Mutex<HashSet<String>>,
 }
 
+/// The filesystem observation a working-tree identity answer is paired with.
+///
+/// On Unix the stamp carries every field the analyzers and GC compare to
+/// detect a swap: device, inode, mode, owner, size, mtime and change time.
+/// Elsewhere it carries only `len` and the optional `modified` time; that
+/// stamp never proves strict identity, only that the weaker observation did
+/// not change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkingTreeFileStat {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix: WorkingTreeUnixStat,
+}
+
+/// The Unix half of [`WorkingTreeFileStat`].
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkingTreeUnixStat {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl WorkingTreeFileStat {
+    /// Stamp a capability metadata result, as observed through a
+    /// [`crate::contained_read::ContainedRoot`].
+    pub fn from_cap_metadata(metadata: &cap_std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let unix = {
+            use cap_std::fs::MetadataExt;
+            WorkingTreeUnixStat {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mode: metadata.mode(),
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        };
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok().map(|time| time.into_std()),
+            #[cfg(unix)]
+            unix,
+        }
+    }
+
+    /// Stamp standard metadata, for example from an anchored open handle.
+    pub fn from_std_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let unix = {
+            use std::os::unix::fs::MetadataExt;
+            WorkingTreeUnixStat {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mode: metadata.mode(),
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        };
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            unix,
+        }
+    }
+
+    /// Whether both filesystem clocks precede the capture by a full
+    /// timestamp tick and are outside its wall-clock second. An editor
+    /// can restore mtime after changing bytes, so ctime must qualify too.
+    pub fn predates_saved_capture(&self, started: std::time::SystemTime) -> bool {
+        #[cfg(unix)]
+        {
+            let Ok(start) = started.duration_since(std::time::UNIX_EPOCH) else {
+                return false;
+            };
+            let Some(modified) = self
+                .modified()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            else {
+                return false;
+            };
+            let Ok(seconds) = u64::try_from(self.ctime()) else {
+                return false;
+            };
+            let Ok(nanos) = u32::try_from(self.ctime_nsec()) else {
+                return false;
+            };
+            let changed = Duration::new(seconds, nanos);
+            let newest = changed.max(modified);
+            newest.as_secs() < start.as_secs()
+                && newest < start.saturating_sub(TRUSTED_LOCAL_TIMESTAMP_TICK)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = started;
+            false
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn modified(&self) -> Option<std::time::SystemTime> {
+        self.modified
+    }
+
+    #[cfg(unix)]
+    pub fn dev(&self) -> u64 {
+        self.unix.dev
+    }
+
+    #[cfg(unix)]
+    pub fn ino(&self) -> u64 {
+        self.unix.ino
+    }
+
+    #[cfg(unix)]
+    pub fn mode(&self) -> u32 {
+        self.unix.mode
+    }
+
+    #[cfg(unix)]
+    pub fn uid(&self) -> u32 {
+        self.unix.uid
+    }
+
+    #[cfg(unix)]
+    pub fn gid(&self) -> u32 {
+        self.unix.gid
+    }
+
+    #[cfg(unix)]
+    pub fn ctime(&self) -> i64 {
+        self.unix.ctime
+    }
+
+    #[cfg(unix)]
+    pub fn ctime_nsec(&self) -> i64 {
+        self.unix.ctime_nsec
+    }
+}
+
 /// A working-tree OID paired with the filesystem observation used to resolve
-/// it. Callers can retain the metadata without taking a second stat pass and
+/// it. Callers can retain the stamp without taking a second stat pass and
 /// decide whether the observation is still current at their boundary.
+#[derive(Clone, Debug)]
 pub struct WorkingTreeResolution {
     pub oid: Oid,
-    pub metadata: Metadata,
+    pub stat: WorkingTreeFileStat,
+}
+
+/// The per-path outcome of a live working-tree identity resolution. An
+/// ordinary I/O failure stays an error at the batch boundary; the known
+/// exclusions and instabilities are values.
+#[derive(Clone, Debug)]
+pub enum LiveOidOutcome {
+    /// The file's current bytes, hashed or proven clean against the index.
+    Resolved(WorkingTreeResolution),
+    /// The path names no file in the owning root.
+    Absent,
+    /// The path is a live cache store file of this process, which is not
+    /// source and has no blob identity (#13703).
+    OpenStore,
+    /// The path resolves outside its owning root; the read was refused.
+    Refused(crate::contained_read::ContainedReadRefusal),
+    /// The path names a non-regular file (directory, FIFO, socket, device).
+    NonRegular,
+    /// The file did not hold still for one resolution.
+    Unstable,
+}
+
+/// One path offered to a batch resolution: its Git index key when the owning
+/// root maps into the workdir spelling, and the untouched owning-root-relative
+/// path the contained hasher opens.
+#[derive(Clone, Debug)]
+pub struct WorkingTreePath {
+    /// The path as Git's index spells it, or `None` when the owning root does
+    /// not map into this snapshot's workdir or the spelling is unrepresentable
+    /// (non-UTF-8, or a separator-aliasing backslash). `None` only costs the
+    /// clean-index shortcut; the file still hashes through its owning
+    /// capability.
+    pub index_key: Option<String>,
+    /// The path beneath the owning root, never rewritten against the workdir.
+    pub owning_relative: PathBuf,
+}
+
+/// A working-tree file whose observed stamps did not hold still for one
+/// resolution: its length changed under the reader, or the pre-open,
+/// opened-handle and post-hash stamps disagree. The resolution layer maps
+/// only this typed payload to [`LiveOidOutcome::Unstable`]; unrelated I/O
+/// errors propagate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnstableWorkingTreeFile;
+
+impl std::fmt::Display for UnstableWorkingTreeFile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("working-tree file changed while it was observed")
+    }
+}
+
+impl std::error::Error for UnstableWorkingTreeFile {}
+
+impl UnstableWorkingTreeFile {
+    fn error() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, Self)
+    }
+
+    /// Whether `error` carries this payload.
+    pub fn is(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(|inner| inner.downcast_ref::<UnstableWorkingTreeFile>().is_some())
+    }
 }
 
 struct TrackedIdentity {
@@ -863,12 +1259,13 @@ impl WorkingTreeIdentity {
 
     /// Index OID for `rel` when the file at `abs_path` still carries the
     /// bytes Git recorded: the path was clean at scan time and its current
-    /// size and mtime match the index entry's cached stat. Dirty, untracked,
-    /// ignored, and since-edited paths return `None`; their identity is the
-    /// hash of the visible working bytes.
+    /// size, mtime, change time and inode match the index entry's cached
+    /// stat. Dirty, untracked, ignored, and since-edited paths return `None`;
+    /// their identity is the hash of the visible working bytes.
     #[cfg(test)]
     pub fn clean_index_oid(&self, repo: &Repository, rel: &str, abs_path: &Path) -> Option<Oid> {
-        let (tracked, file_size) = self.stat_clean_entry(rel, abs_path)?;
+        let stat = WorkingTreeFileStat::from_std_metadata(&std::fs::metadata(abs_path).ok()?);
+        let tracked = self.stat_clean_entry(rel, &stat)?;
 
         if self
             .verified_clean_paths
@@ -883,7 +1280,7 @@ impl WorkingTreeIdentity {
         // names the canonical blob. Hash those bytes instead of serving the
         // canonical OID. A line-ending conversion changes the worktree size,
         // while other filters need the attribute guard below.
-        if canonical_blob_size(repo, tracked.oid) != Some(file_size.len())
+        if canonical_blob_size(repo, tracked.oid) != Some(stat.len())
             || has_content_transform(repo, Path::new(rel))
         {
             return None;
@@ -896,8 +1293,8 @@ impl WorkingTreeIdentity {
     }
 
     /// The index OID this scan recorded for `rel` when the path was clean at
-    /// scan time and the file at `abs_path` still carries the size and mtime
-    /// the index entry cached.
+    /// scan time and the file at `abs_path` still carries the stat the index
+    /// entry cached.
     ///
     /// This is [`Self::clean_index_oid`] without its per-path content-transform
     /// verdict, so the caller owes that verdict itself; a production caller
@@ -905,83 +1302,179 @@ impl WorkingTreeIdentity {
     /// [`Self::untransformed_clean_oids`], which batches the verdicts.
     #[cfg(test)]
     pub fn stat_clean_index_oid(&self, rel: &str, abs_path: &Path) -> Option<Oid> {
-        self.stat_clean_entry(rel, abs_path)
-            .map(|(tracked, _)| tracked.oid)
+        let stat = WorkingTreeFileStat::from_std_metadata(&std::fs::metadata(abs_path).ok()?);
+        self.stat_clean_entry(rel, &stat).map(|tracked| tracked.oid)
     }
 
-    /// Resolve a batch of paths while retaining the metadata observed for
-    /// each returned OID. Clean tracked paths use one batched object-database
-    /// size lookup instead of opening the ODB once per path. A path is omitted
-    /// when its bytes were not stable for the duration of its resolution;
-    /// callers can then fall back to point resolution.
+    /// Resolve a batch of paths beneath one owning root, aligned 1:1 with
+    /// `paths`. Clean tracked paths use one batched object-database size
+    /// lookup instead of opening the ODB once per path. Known exclusions are
+    /// per-path outcomes; an ordinary I/O failure aborts the batch with the
+    /// path named.
     pub fn resolve_with_metadata(
         &self,
         repo: &Repository,
-        rel_paths: &[String],
-    ) -> Result<HashMap<String, WorkingTreeResolution>> {
-        let workdir = workdir(repo)?;
-        let clean_candidates: HashMap<String, (Oid, Metadata)> = rel_paths
-            .iter()
-            .filter_map(|rel| {
-                let abs_path = workdir.join(rel);
-                let (tracked, metadata) = self.stat_clean_entry(rel, &abs_path)?;
-                Some((rel.clone(), (tracked.oid, metadata)))
-            })
-            .collect();
-        let blob_sizes = canonical_blob_sizes(repo, clean_candidates.values().map(|(oid, _)| *oid));
-        let mut resolved = HashMap::with_capacity(rel_paths.len());
-        for rel in rel_paths {
-            let abs_path = workdir.join(rel);
-            let Some(metadata_before) = clean_candidates
-                .get(rel)
-                .map(|(_, metadata)| metadata.clone())
-                .or_else(|| std::fs::metadata(&abs_path).ok())
-            else {
+        root: &crate::contained_read::ContainedRoot,
+        paths: &[WorkingTreePath],
+    ) -> Result<Vec<LiveOidOutcome>> {
+        // Initial contained stat per path: classify the typed outcomes and
+        // keep the regular files for the clean/dirty decision.
+        let mut initial: Vec<Option<(WorkingTreeFileStat, cap_std::fs::Metadata)>> =
+            Vec::with_capacity(paths.len());
+        let mut outcomes: Vec<Option<LiveOidOutcome>> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let rel = &path.owning_relative;
+            match root.metadata(rel) {
+                Ok(metadata) if metadata.is_file() => {
+                    initial.push(Some((
+                        WorkingTreeFileStat::from_cap_metadata(&metadata),
+                        metadata,
+                    )));
+                    outcomes.push(None);
+                }
+                Ok(_) => {
+                    initial.push(None);
+                    outcomes.push(Some(LiveOidOutcome::NonRegular));
+                }
+                Err(error) => {
+                    initial.push(None);
+                    if let Some(refusal) = crate::contained_read::refusal(&error) {
+                        outcomes.push(Some(LiveOidOutcome::Refused(refusal.clone())));
+                    } else if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) {
+                        outcomes.push(Some(LiveOidOutcome::Absent));
+                    } else {
+                        return Err(format!("stat {}: {error}", rel.display()));
+                    }
+                }
+            }
+        }
+        // D-4a: the registered open stores exclude a path from the clean
+        // route exactly as the dirty fallback excludes it, before any index
+        // OID is offered.
+        {
+            let guard = crate::cache_db::open_store_read_guard();
+            for (index, path) in paths.iter().enumerate() {
+                let Some((_, metadata)) = &initial[index] else {
+                    continue;
+                };
+                if guard.is_open_store_metadata(root, &path.owning_relative, metadata) {
+                    outcomes[index] = Some(LiveOidOutcome::OpenStore);
+                    initial[index] = None;
+                }
+            }
+        }
+        // Clean candidates. Pin D2: the final component must be a regular
+        // file under the contained root, not a symbolic link, so a contained
+        // alias cannot spoof a regular file's clean stat.
+        let mut clean_candidates: HashMap<usize, Oid> = HashMap::new();
+        for (index, path) in paths.iter().enumerate() {
+            let Some((stat, _)) = &initial[index] else {
                 continue;
             };
-            if !metadata_before.is_file() {
+            let Some(index_key) = path.index_key.as_deref() else {
+                continue;
+            };
+            let not_a_link = root
+                .symlink_metadata(&path.owning_relative)
+                .is_ok_and(|metadata| !metadata.file_type().is_symlink());
+            if !not_a_link {
                 continue;
             }
-
-            let clean_oid = clean_candidates.get(rel).and_then(|(oid, _)| {
-                let verified = self
-                    .verified_clean_paths
-                    .lock()
-                    .expect("working-tree identity verification mutex poisoned")
-                    .contains(rel);
-                let same_size =
-                    blob_sizes.get(oid).copied().flatten() == Some(metadata_before.len());
-                let untransformed = !has_content_transform(repo, Path::new(rel));
-                (verified || (same_size && untransformed)).then_some(*oid)
-            });
-            let oid = if let Some(oid) = clean_oid {
+            if let Some(tracked) = self.stat_clean_entry(index_key, stat) {
+                clean_candidates.insert(index, tracked.oid);
+            }
+        }
+        let blob_sizes = canonical_blob_sizes(repo, clean_candidates.values().copied());
+        let mut clean_oids: Vec<Option<Oid>> = vec![None; paths.len()];
+        for (index, oid) in &clean_candidates {
+            let (stat, _) = initial[*index]
+                .as_ref()
+                .expect("clean candidates kept their stat");
+            let index_key = paths[*index]
+                .index_key
+                .as_deref()
+                .expect("clean candidates have an index key");
+            // The verified set records the transform verdict only: it never
+            // weakens the transform check itself, and the OpenStore exclusion
+            // and post-stat below run for verified and unverified paths alike.
+            let verified = self
+                .verified_clean_paths
+                .lock()
+                .expect("working-tree identity verification mutex poisoned")
+                .contains(index_key);
+            let same_size = blob_sizes.get(oid).copied().flatten() == Some(stat.len());
+            let untransformed = !has_content_transform(repo, Path::new(index_key));
+            if verified || (same_size && untransformed) {
                 self.verified_clean_paths
                     .lock()
                     .expect("working-tree identity verification mutex poisoned")
-                    .insert(rel.clone());
-                oid
-            } else {
-                // A live store file is not source, so it has no identity.
-                let Some(oid) = hash_working_file(workdir, rel)? else {
-                    continue;
-                };
-                oid
-            };
-            let Some(metadata_after) = std::fs::metadata(&abs_path).ok() else {
-                continue;
-            };
-            if !metadata_same(&metadata_before, &metadata_after) {
+                    .insert(index_key.to_string());
+                clean_oids[*index] = Some(*oid);
+            }
+        }
+        for (index, path) in paths.iter().enumerate() {
+            if outcomes[index].is_some() {
                 continue;
             }
-            resolved.insert(
-                rel.clone(),
-                WorkingTreeResolution {
-                    oid,
-                    metadata: metadata_after,
-                },
-            );
+            let Some((pre_stat, _)) = &initial[index] else {
+                continue;
+            };
+            let rel = &path.owning_relative;
+            if let Some(oid) = clean_oids[index] {
+                // The clean offer holds only if the file observed after the
+                // ODB and attribute answers is the file the initial stat saw,
+                // and is still not a live store. A post-stat refusal takes
+                // precedence over the clean offer; a moved, swapped or
+                // missing file is unstable, never clean.
+                #[cfg(any(test, feature = "test-support"))]
+                BEFORE_POST_STAT.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().take() {
+                        hook();
+                    }
+                });
+                let guard = crate::cache_db::open_store_read_guard();
+                outcomes[index] = Some(match root.metadata(rel) {
+                    Ok(post_metadata) if post_metadata.is_file() => {
+                        if guard.is_open_store_metadata(root, rel, &post_metadata) {
+                            LiveOidOutcome::OpenStore
+                        } else {
+                            let post_stat = WorkingTreeFileStat::from_cap_metadata(&post_metadata);
+                            if &post_stat == pre_stat {
+                                LiveOidOutcome::Resolved(WorkingTreeResolution {
+                                    oid,
+                                    stat: post_stat,
+                                })
+                            } else {
+                                LiveOidOutcome::Unstable
+                            }
+                        }
+                    }
+                    Ok(_) => LiveOidOutcome::Unstable,
+                    Err(error) => {
+                        if let Some(refusal) = crate::contained_read::refusal(&error) {
+                            LiveOidOutcome::Refused(refusal.clone())
+                        } else {
+                            LiveOidOutcome::Unstable
+                        }
+                    }
+                });
+                drop(guard);
+                continue;
+            }
+            // Dirty fallback: hash the visible bytes through the contained
+            // hasher.
+            match contained_working_tree_file_outcome(root, rel) {
+                Ok(outcome) => outcomes[index] = Some(outcome),
+                Err(error) => return Err(format!("hashing {}: {error}", rel.display())),
+            }
         }
-        Ok(resolved)
+        Ok(outcomes
+            .into_iter()
+            .map(|outcome| outcome.expect("every path was classified"))
+            .collect())
     }
 
     /// The index OID of every path in `rel_paths` whose working bytes are the
@@ -1001,9 +1494,26 @@ impl WorkingTreeIdentity {
     pub fn untransformed_clean_oids<'a>(
         &self,
         repo: &Repository,
+        root: &crate::contained_read::ContainedRoot,
         rel_paths: impl Iterator<Item = &'a str>,
         index_written: Duration,
     ) -> Result<HashMap<String, Oid>> {
+        Ok(self
+            .untransformed_clean_resolutions(repo, root, rel_paths, index_written)?
+            .into_iter()
+            .map(|(path, resolution)| (path, resolution.oid))
+            .collect())
+    }
+
+    /// The clean OIDs together with the exact filesystem observations that
+    /// certified them. Consumers can use the same observation for file mode.
+    pub fn untransformed_clean_resolutions<'a>(
+        &self,
+        repo: &Repository,
+        root: &crate::contained_read::ContainedRoot,
+        rel_paths: impl Iterator<Item = &'a str>,
+        index_written: Duration,
+    ) -> Result<HashMap<String, WorkingTreeResolution>> {
         // Without a comparable change time no file qualifies (see
         // `change_time_matches`); skip the per-file stat pass.
         if cfg!(not(unix)) {
@@ -1019,77 +1529,125 @@ impl WorkingTreeIdentity {
         // files and index within two seconds would be rehashed on every
         // collection, since Bifrost never rewrites the index.
         let racy_cutoff = index_written.saturating_sub(TRUSTED_LOCAL_TIMESTAMP_TICK);
-        let candidates: Vec<(&str, Oid, Metadata)> = rel_paths
+        let candidates: Vec<(String, Oid, WorkingTreeFileStat)> = rel_paths
             .filter_map(|rel| {
-                let abs_path = workdir.join(rel);
-                let (tracked, metadata) = self.stat_clean_entry(rel, &abs_path)?;
+                let rel_path = Path::new(rel);
+                // Contained initial stat: a path that escapes, is absent or is
+                // not a regular file gets no clean offer; the dirty pass
+                // classifies it.
+                let metadata = root.metadata(rel_path).ok()?;
+                if !metadata.is_file() {
+                    return None;
+                }
+                // D-4a: a live cache store file is never source, on the clean
+                // route exactly as on the dirty one.
+                {
+                    let guard = crate::cache_db::open_store_read_guard();
+                    if guard.is_open_store_metadata(root, rel_path, &metadata) {
+                        return None;
+                    }
+                }
+                // Pin D2: a contained alias must not spoof a regular file's
+                // clean stat.
+                if root
+                    .symlink_metadata(rel_path)
+                    .ok()?
+                    .file_type()
+                    .is_symlink()
+                {
+                    return None;
+                }
+                let stat = WorkingTreeFileStat::from_cap_metadata(&metadata);
+                let tracked = self.stat_clean_entry(rel, &stat)?;
                 // A network file system can serve cached stat data after
                 // another client changed the file; only a trusted local file
                 // system's metadata proves the bytes unchanged (the same test
                 // metadata-based digest reuse applies, per path, since a path
                 // can cross a mount boundary).
                 (recorded_before(tracked, racy_cutoff)
-                    && change_time_matches(tracked, &metadata)
-                    && crate::content_digest::on_trusted_local_file_system(&abs_path))
-                .then_some((rel, tracked.oid, metadata))
+                    && crate::content_digest::contained_on_trusted_local_file_system(
+                        root, rel_path, &stat,
+                    ))
+                .then_some((rel.to_string(), tracked.oid, stat))
             })
             .collect();
         let blob_sizes = canonical_blob_sizes(repo, candidates.iter().map(|(_, oid, _)| *oid));
-        let same_size: Vec<(&str, Oid, Metadata)> = candidates
+        let same_size: Vec<(String, Oid, WorkingTreeFileStat)> = candidates
             .into_iter()
-            .filter(|(_, oid, metadata)| {
-                blob_sizes.get(oid).copied().flatten() == Some(metadata.len())
-            })
+            .filter(|(_, oid, stat)| blob_sizes.get(oid).copied().flatten() == Some(stat.len()))
             .collect();
         // Sorted so each directory's paths are contiguous: Git drops a
         // directory's attribute rules when the batch leaves it and reloads them
         // on return.
-        let mut batch: Vec<&str> = same_size.iter().map(|(rel, _, _)| *rel).collect();
+        let mut batch: Vec<&str> = same_size.iter().map(|(rel, _, _)| rel.as_str()).collect();
         batch.sort_unstable();
         let transformed = content_transformed_paths(workdir, &batch, || false)?;
-        // Observe each file again after the batch: one edited while the size
-        // and attribute answers were gathered is left to the caller to hash.
+        // Observe each file again after the batch, through the contained root:
+        // one edited or swapped while the size and attribute answers were
+        // gathered is left to the caller to hash, and a live store file that
+        // appeared in the window is excluded (D-4a).
         Ok(same_size
             .into_iter()
             .filter(|(rel, _, before)| {
-                !transformed.contains(*rel)
-                    && std::fs::metadata(workdir.join(rel))
-                        .is_ok_and(|after| metadata_same(before, &after))
+                if transformed.contains(rel.as_str()) {
+                    return false;
+                }
+                let rel_path = Path::new(rel);
+                let Ok(post_metadata) = root.metadata(rel_path) else {
+                    return false;
+                };
+                if !post_metadata.is_file()
+                    || !root
+                        .symlink_metadata(rel_path)
+                        .is_ok_and(|metadata| !metadata.file_type().is_symlink())
+                {
+                    return false;
+                }
+                let excluded = {
+                    let guard = crate::cache_db::open_store_read_guard();
+                    guard.is_open_store_metadata(root, rel_path, &post_metadata)
+                };
+                if excluded {
+                    return false;
+                }
+                WorkingTreeFileStat::from_cap_metadata(&post_metadata) == *before
             })
-            .map(|(rel, oid, _)| (rel.to_string(), oid))
+            .map(|(rel, oid, stat)| (rel, WorkingTreeResolution { oid, stat }))
             .collect())
     }
 
-    /// The tracked entry for `rel` and the file's current metadata, when the
-    /// scan saw the path clean and the file still carries the recorded stat.
-    /// One `metadata` call serves the callers above.
-    fn stat_clean_entry(&self, rel: &str, abs_path: &Path) -> Option<(&TrackedIdentity, Metadata)> {
+    /// The tracked entry for `index_key` when the scan saw the path clean and
+    /// the supplied contained stamp still carries the recorded stat.
+    /// One stamp serves the callers above.
+    fn stat_clean_entry(
+        &self,
+        index_key: &str,
+        stamp: &WorkingTreeFileStat,
+    ) -> Option<&TrackedIdentity> {
         if self
             .invalidated_paths
             .lock()
             .expect("working-tree identity invalidation mutex poisoned")
-            .contains(rel)
+            .contains(index_key)
         {
             return None;
         }
-        if self.dirty.contains(rel) {
+        if self.dirty.contains(index_key) {
             return None;
         }
-        let tracked = self.tracked.get(rel)?;
-        // A symbolic link's index OID hashes the link text, but `metadata`
+        let tracked = self.tracked.get(index_key)?;
+        // A symbolic link's index OID hashes the link text, but a by-path read
         // follows the link and the caller wants the target's bytes; a target
         // whose size and mtime happen to match the link's entry must not be
         // served the link-text OID.
         if tracked.mode & 0o170000 == 0o120000 || tracked.unchecked {
             return None;
         }
-        let metadata = std::fs::metadata(abs_path).ok()?;
-        if !metadata.is_file() || metadata.len() != u64::from(tracked.file_size) {
+        if stamp.len() != u64::from(tracked.file_size) {
             return None;
         }
-        let modified = metadata
-            .modified()
-            .ok()?
+        let modified = stamp
+            .modified()?
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?;
         if modified.as_secs() != u64::try_from(tracked.mtime_seconds).ok()? {
@@ -1100,7 +1658,16 @@ impl WorkingTreeIdentity {
         if tracked.mtime_nanoseconds != 0 && modified.subsec_nanos() != tracked.mtime_nanoseconds {
             return None;
         }
-        Some((tracked, metadata))
+        // Pin D2: clean admission requires the stronger scan/index identity
+        // evidence GC already required -- the change time and inode the index
+        // recorded. Size and mtime alone cannot distinguish a contained alias
+        // or another contained file substituted after the dirty scan. Where no
+        // comparable change time exists no file is proven clean; the caller
+        // hashes its bytes instead.
+        if !change_time_matches(tracked, stamp) {
+            return None;
+        }
+        Some(tracked)
     }
 }
 
@@ -1133,26 +1700,24 @@ fn recorded_before(tracked: &TrackedIdentity, written: Duration) -> bool {
 
 /// Whether the file's change time is the one its index entry recorded. A
 /// rewrite that restores size and mtime, even one made before `git status`
-/// ran or where Git ignores ctime, still moves the change time. GC liveness
-/// requires it before trusting an index OID, because omitting live bytes
-/// lets a collection delete their analysis; the analyzers' size-and-mtime fast
-/// path does not. Windows offers no change time comparable with the index
-/// entry's, so there no file is proven unchanged and every one is hashed, as
-/// before #14876.
+/// ran or where Git ignores ctime, still moves the change time. Clean
+/// admission requires it before trusting an index OID: a contained alias or
+/// another contained file can carry a matching size and mtime, but not a
+/// matching inode and change time. Windows offers no change time comparable
+/// with the index entry's, so there no file is proven unchanged and every one
+/// is hashed, as before #14876.
 #[cfg_attr(not(unix), allow(unused_variables))]
-fn change_time_matches(tracked: &TrackedIdentity, metadata: &Metadata) -> bool {
+fn change_time_matches(tracked: &TrackedIdentity, stamp: &WorkingTreeFileStat) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-
         // A zero nanosecond field carries no sub-second evidence (a file
         // system or index with whole-second timestamps), and a rewrite within
         // that second would match; such a file is hashed.
         tracked.ctime_nanoseconds != 0
-            && metadata.ctime() == i64::from(tracked.ctime_seconds)
-            && metadata.ctime_nsec() == i64::from(tracked.ctime_nanoseconds)
+            && stamp.ctime() == i64::from(tracked.ctime_seconds)
+            && stamp.ctime_nsec() == i64::from(tracked.ctime_nanoseconds)
             // Git records the inode's low 32 bits.
-            && metadata.ino() as u32 == tracked.inode
+            && stamp.ino() as u32 == tracked.inode
     }
     #[cfg(not(unix))]
     {
@@ -1191,6 +1756,45 @@ pub fn working_tree_identity(repo: &Repository) -> Result<WorkingTreeIdentity> {
     let mut index = repo.index().map_err(|e| e.to_string())?;
     index.read(true).map_err(|e| e.to_string())?;
     let (dirty, non_utf8_dirty) = dirty_worktree_paths_with_non_utf8(repo, None)?;
+    working_tree_identity_from_parts(repo, index.iter().collect(), dirty, non_utf8_dirty, started)
+}
+
+/// Take a repository-wide identity scan from the index plus NUL-delimited Git
+/// listings for untracked and staged paths. Tracked content is certified only
+/// by the existing strict stat checks; gitlinks retain the established `git
+/// status` handling.
+pub fn working_tree_identity_for_capture(repo: &Repository) -> Result<WorkingTreeIdentity> {
+    let started = std::time::Instant::now();
+    let mut index = repo.index().map_err(|e| e.to_string())?;
+    index.read(true).map_err(|e| e.to_string())?;
+    let entries: Vec<IndexEntry> = index.iter().collect();
+    if entries.iter().any(|entry| entry.mode == 0o160000) {
+        return working_tree_identity(repo);
+    }
+    let (mut dirty, non_utf8_dirty) = capture_dirty_paths(repo)?;
+    let workdir = workdir(repo)?;
+    // The capture listing has no worktree diff. Keep tracked paths whose
+    // filesystem entry disappeared or became a directory out of the snapshot;
+    // `ls-files --others` separately contributes any new descendants.
+    for entry in &entries {
+        if entry.flags & 0x8000 != 0 || entry.flags_extended & 0x4000 != 0 {
+            continue;
+        }
+        let rel = index_path_to_string(entry)?;
+        if !listed_working_tree_kind(&workdir.join(&rel)) {
+            dirty.insert(rel);
+        }
+    }
+    working_tree_identity_from_parts(repo, entries, dirty, non_utf8_dirty, started)
+}
+
+fn working_tree_identity_from_parts(
+    repo: &Repository,
+    entries: Vec<IndexEntry>,
+    dirty: HashSet<String>,
+    non_utf8_dirty: Vec<PathBuf>,
+    started: std::time::Instant,
+) -> Result<WorkingTreeIdentity> {
     // Normalized as the workspace listing normalizes its workdir: a Windows
     // canonical path is verbatim (`\\?\C:\...`), and a project root is not.
     let workdir = workdir(repo)?
@@ -1200,7 +1804,6 @@ pub fn working_tree_identity(repo: &Repository) -> Result<WorkingTreeIdentity> {
     // Keep the startup scan to index and dirty-tree data. Canonical blob sizes
     // and attributes are checked only when an analyzer requests that path.
     // This avoids object-database work for unrelated languages and files.
-    let entries: Vec<IndexEntry> = index.iter().collect();
     let mut tracked = HashMap::with_capacity(entries.len());
     let mut has_gitlinks = false;
     for entry in entries {
@@ -1538,87 +2141,123 @@ pub fn resolve_git_tree_symlink_unless(
     link_path: &str,
     collides: impl Fn(&git2::Tree<'_>, &str) -> bool,
 ) -> GitTreeSymlinkTarget {
-    use GitTreeSymlinkTarget::{Dangling, Directory, File, Unresolved};
-    let mut pending: std::collections::VecDeque<String> =
-        link_path.split('/').map(str::to_owned).collect();
-    // The trees of the resolved real directory, the root first, so each step
-    // opens at most one tree.
-    let mut trees = vec![root.clone()];
-    let mut hops = 0;
-    while let Some(component) = pending.pop_front() {
-        match component.as_str() {
-            "" | "." => continue,
-            ".." => {
-                if trees.len() == 1 {
-                    return Unresolved;
+    try_resolve_git_tree_symlink_unless(repo, root, link_path, collides)
+        .unwrap_or(GitTreeSymlinkTarget::Unresolved)
+}
+
+/// Resolve within an immutable tree while preserving object acquisition failures.
+pub fn try_resolve_git_tree_symlink_unless(
+    repo: &Repository,
+    root: &git2::Tree<'_>,
+    link_path: &str,
+    collides: impl Fn(&git2::Tree<'_>, &str) -> bool,
+) -> std::result::Result<GitTreeSymlinkTarget, crate::git_file::RevisionOdbError> {
+    Ok(
+        match try_resolve_git_tree_link_unless(repo, root, link_path, collides)? {
+            crate::link_resolution::LinkResolution::File { .. } => GitTreeSymlinkTarget::File,
+            crate::link_resolution::LinkResolution::Directory { .. } => {
+                GitTreeSymlinkTarget::Directory
+            }
+            crate::link_resolution::LinkResolution::Dangling => GitTreeSymlinkTarget::Dangling,
+            crate::link_resolution::LinkResolution::Unresolved => GitTreeSymlinkTarget::Unresolved,
+        },
+    )
+}
+
+/// Resolve a Git tree link and retain its real workspace-relative target.
+pub fn try_resolve_git_tree_link_unless<'repo>(
+    repo: &'repo Repository,
+    root: &git2::Tree<'repo>,
+    link_path: &str,
+    collides: impl Fn(&git2::Tree<'_>, &str) -> bool,
+) -> std::result::Result<crate::link_resolution::LinkResolution, crate::git_file::RevisionOdbError>
+{
+    use crate::link_resolution::{LinkEntry, LinkNamespace};
+    struct GitNamespace<'a, 'repo, F> {
+        repo: &'repo Repository,
+        link_path: &'a str,
+        collides: F,
+        trees: std::cell::RefCell<Vec<git2::Tree<'repo>>>,
+    }
+    impl<F: Fn(&git2::Tree<'_>, &str) -> bool> LinkNamespace for GitNamespace<'_, '_, F> {
+        type Error = crate::git_file::RevisionOdbError;
+        fn entry(
+            &self,
+            path: &str,
+            load_link: bool,
+        ) -> std::result::Result<LinkEntry, Self::Error> {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            // Keep only the trees on the active path. A parent component in
+            // a link target can leave a previously visited branch.
+            let depth = if parent.is_empty() {
+                0
+            } else {
+                parent.split('/').count()
+            };
+            let tree = {
+                let mut trees = self.trees.borrow_mut();
+                trees.truncate(depth + 1);
+                trees
+                    .last()
+                    .expect("resolved parent tree is on the stack")
+                    .clone()
+            };
+            if (self.collides)(&tree, name) {
+                return Ok(LinkEntry::Unresolved);
+            }
+            let Some(entry) = tree.get_name(name) else {
+                return Ok(LinkEntry::Missing);
+            };
+            let error = |operation, cause| crate::git_file::RevisionOdbError {
+                operation,
+                path: PathBuf::from(self.link_path),
+                cause,
+            };
+            if entry.filemode() == 0o120000 {
+                if !load_link {
+                    return Ok(LinkEntry::Link(String::new()));
                 }
-                trees.pop();
-                continue;
+                let (size, _) = self
+                    .repo
+                    .odb()
+                    .and_then(|odb| odb.read_header(entry.id()))
+                    .map_err(|cause| error("load symlink blob header", cause))?;
+                if size >= 4096 {
+                    return Ok(LinkEntry::Unresolved);
+                }
+                let blob = self
+                    .repo
+                    .find_blob(entry.id())
+                    .map_err(|cause| error("load symlink blob", cause))?;
+                return Ok(match std::str::from_utf8(blob.content()) {
+                    Ok(target) => LinkEntry::Link(target.to_owned()),
+                    Err(_) => LinkEntry::Unresolved,
+                });
             }
-            _ => {}
-        }
-        let tree = trees.last().expect("the root is never popped").clone();
-        if collides(&tree, &component) {
-            return Unresolved;
-        }
-        let Some(entry) = tree.get_name(&component) else {
-            // Only a missing target reached after following a link is dangling;
-            // a missing `link_path` itself or a component containing `\` (which
-            // Windows treats as a separator under `core.symlinks = true`) stays
-            // fail-closed `Unresolved`.
-            return if hops > 0 && !component.contains('\\') {
-                Dangling
-            } else {
-                Unresolved
-            };
-        };
-        if entry.filemode() == 0o120000 {
-            // Linux MAXSYMLINKS is 40; following another link fails with ELOOP.
-            if hops == 40 {
-                return Unresolved;
-            }
-            hops += 1;
-            // Linux PATH_MAX is 4096 including the NUL, so a longer target
-            // cannot exist; refuse before loading an arbitrarily large blob.
-            let Ok((size, _)) = repo.odb().and_then(|odb| odb.read_header(entry.id())) else {
-                return Unresolved;
-            };
-            if size >= 4096 {
-                return Unresolved;
-            }
-            let Ok(blob) = repo.find_blob(entry.id()) else {
-                return Unresolved;
-            };
-            let Ok(target) = std::str::from_utf8(blob.content()) else {
-                return Unresolved;
-            };
-            if target.is_empty() || target.starts_with('/') || target.contains('\0') {
-                return Unresolved;
-            }
-            // Empty trailing components require a directory, just like `/.`.
-            for part in target.split('/').rev() {
-                pending.push_front(if part.is_empty() { "." } else { part }.to_owned());
-            }
-        } else if entry.kind() == Some(ObjectType::Tree) {
-            let Ok(subtree) = repo.find_tree(entry.id()) else {
-                return Unresolved;
-            };
-            trees.push(subtree);
-        } else if entry.kind() == Some(ObjectType::Commit) {
-            // `.` components (from a trailing separator or `/.`) still name
-            // the gitlink; `..` out of a submodule stays Unresolved.
-            return if pending.iter().all(|part| part == ".") {
-                Directory
-            } else {
-                Unresolved
-            };
-        } else if matches!(entry.filemode(), 0o100644 | 0o100664 | 0o100755) {
-            return if pending.is_empty() { File } else { Unresolved };
-        } else {
-            return Unresolved;
+            Ok(match entry.kind() {
+                Some(ObjectType::Tree) => {
+                    let subtree = self
+                        .repo
+                        .find_tree(entry.id())
+                        .map_err(|cause| error("load symlink target tree", cause))?;
+                    self.trees.borrow_mut().push(subtree);
+                    LinkEntry::Directory
+                }
+                Some(ObjectType::Commit) => LinkEntry::Gitlink,
+                _ if matches!(entry.filemode(), 0o100644 | 0o100664 | 0o100755) => LinkEntry::File,
+                _ => LinkEntry::Unresolved,
+            })
         }
     }
-    Directory
+    crate::link_resolution::resolve_link(
+        &GitNamespace {
+            repo,
+            link_path,
+            collides,
+            trees: std::cell::RefCell::new(vec![root.clone()]),
+        },
+        link_path,
+    )
 }
 
 /// Whether the gitlink at `rel` has no child Git metadata in the working-tree
@@ -1890,11 +2529,34 @@ pub fn working_tree_paths_with_non_utf8(
     Ok((listing.paths, listing.non_utf8))
 }
 
+/// The same Git listing, with index-only facts needed to capture its tree.
+pub struct WorkingTreeCaptureListing {
+    pub paths: HashSet<String>,
+    pub non_utf8: Vec<PathBuf>,
+    pub uninitialized_gitlinks: Vec<(String, Oid)>,
+    pub skip_worktree: HashSet<String>,
+}
+
+pub fn working_tree_paths_for_capture(
+    repo: &Repository,
+    subtree: Option<&str>,
+) -> Result<WorkingTreeCaptureListing> {
+    let listing = working_tree_listing_with_inputs(repo, subtree, None, None)?;
+    Ok(WorkingTreeCaptureListing {
+        paths: listing.paths,
+        non_utf8: listing.non_utf8,
+        uninitialized_gitlinks: listing.uninitialized_gitlinks,
+        skip_worktree: listing.skip_worktree,
+    })
+}
+
 pub(crate) struct WorkingTreeListing {
     pub paths: HashSet<String>,
     pub non_utf8: Vec<PathBuf>,
     pub directories: Result<std::collections::BTreeSet<PathBuf>>,
     pub index_receipt: std::io::Result<crate::analyzer::project::ignore_inputs::IndexReceipt>,
+    uninitialized_gitlinks: Vec<(String, Oid)>,
+    skip_worktree: HashSet<String>,
 }
 
 /// `owned` is the listing's analyzer-owned path set. Its entries, and the
@@ -1913,6 +2575,8 @@ pub(crate) fn working_tree_listing_with_inputs(
     let mut census_failure = None;
     let mut paths = HashSet::new();
     let mut non_utf8 = Vec::new();
+    let mut uninitialized_gitlinks = Vec::new();
+    let mut skip_worktree = HashSet::new();
     // Strict descendant workdirs make traversal acyclic. The stack and full
     // listing belong to this query only, not to a retained workspace index.
     let mut pending = vec![(
@@ -1987,6 +2651,12 @@ pub(crate) fn working_tree_listing_with_inputs(
         let mut tracked = Vec::new();
         for entry in index.iter() {
             let rel = index_path_to_string(&entry)?;
+            if entry.flags & 0x3000 == 0
+                && entry.flags_extended & git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits() != 0
+                && scope.as_deref().is_none_or(|scope| rel.starts_with(scope))
+            {
+                skip_worktree.insert(format!("{prefix}{rel}"));
+            }
             if scope.as_deref().is_none_or(|scope| rel.starts_with(scope)) {
                 record_entry(Path::new(&rel));
             }
@@ -2011,6 +2681,8 @@ pub(crate) fn working_tree_listing_with_inputs(
                         format!("{prefix}{child_prefix}"),
                         child_scope,
                     ));
+                } else if entry.flags & 0x3000 == 0 {
+                    uninitialized_gitlinks.push((format!("{prefix}{rel}"), entry.id));
                 }
                 continue;
             }
@@ -2035,6 +2707,8 @@ pub(crate) fn working_tree_listing_with_inputs(
         non_utf8,
         directories: census_failure.map_or(Ok(directories), Err),
         index_receipt,
+        uninitialized_gitlinks,
+        skip_worktree,
     })
 }
 
@@ -2065,7 +2739,6 @@ pub fn working_tree_path_is_listed(repo: &Repository, rel_path: &Path) -> Result
 /// One index snapshot shared by a batch of point-membership probes.
 pub(crate) struct WorkingTreeMembership {
     repo: Repository,
-    index: git2::Index,
     workdir: PathBuf,
     normalized_workdir: PathBuf,
 }
@@ -2122,9 +2795,9 @@ impl WorkingTreeMembership {
         let normalized_workdir = workdir.to_path_buf().normalize();
         let mut index = repo.index().map_err(|error| error.to_string())?;
         index.read(true).map_err(|error| error.to_string())?;
+        drop(index);
         Ok(Self {
             repo,
-            index,
             workdir,
             normalized_workdir,
         })
@@ -2140,6 +2813,7 @@ impl WorkingTreeMembership {
         let mut child_membership = None;
         loop {
             let membership = child_membership.as_ref().unwrap_or(self);
+            let index = membership.repo.index().map_err(|error| error.to_string())?;
             // A gitlink can only be an ancestor of this path. Point membership
             // probes those index entries instead of scanning the whole index.
             let gitlink = relative
@@ -2147,7 +2821,7 @@ impl WorkingTreeMembership {
                 .filter(|path| !path.as_os_str().is_empty())
                 .find_map(|path| {
                     (0..=3)
-                        .filter_map(|stage| membership.index.get_path(path, stage))
+                        .filter_map(|stage| index.get_path(path, stage))
                         .find(|entry| entry.mode == 0o160000)
                 })
                 .map(|entry| index_path_to_string(&entry))
@@ -2170,7 +2844,7 @@ impl WorkingTreeMembership {
             if in_child && !contained_child_file(&membership.workdir, &relative)? {
                 return Ok(false);
             }
-            if membership.index.get_path(&relative, 0).is_some() {
+            if index.get_path(&relative, 0).is_some() {
                 return Ok(true);
             }
             // Native Git does not enumerate the contents of an untracked nested
@@ -2375,6 +3049,11 @@ pub fn existing_working_tree_oids(root: &Path) -> Result<HashSet<String>> {
     let repo = Repository::open(root)
         .map_err(|error| format!("opening GC worktree {}: {error}", root.display()))?;
     let workdir = workdir(&repo)?;
+    // Every stat and hash in this pass resolves beneath the one selected
+    // worktree root, so a link or mount swapped after listing cannot make GC
+    // observe bytes outside the worktree.
+    let checkout = crate::contained_read::ContainedRoot::open(workdir)
+        .map_err(|error| format!("opening GC worktree {}: {error}", workdir.display()))?;
     // A clean file's bytes are the bytes Git recorded, so its index OID is its
     // identity and it need not be read: the scan costs about what `git status`
     // costs, and only dirty, untracked, transformed or since-edited files are
@@ -2407,9 +3086,12 @@ pub fn existing_working_tree_oids(root: &Path) -> Result<HashSet<String>> {
         _ => None,
     };
     let clean = match index_written {
-        Some(written) => {
-            identity.untransformed_clean_oids(&repo, paths.iter().map(String::as_str), written)?
-        }
+        Some(written) => identity.untransformed_clean_oids(
+            &repo,
+            &checkout,
+            paths.iter().map(String::as_str),
+            written,
+        )?,
         None => HashMap::new(),
     };
     let mut out = HashSet::new();
@@ -2418,33 +3100,60 @@ pub fn existing_working_tree_oids(root: &Path) -> Result<HashSet<String>> {
             out.insert(oid.to_string());
             continue;
         }
-        let path = workdir.join(&rel);
-        let metadata = match std::fs::metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+        let rel_path = Path::new(&rel);
+        match stat_regular_file(&checkout, rel_path) {
+            Ok(_) => {}
+            // Leaf disappearance, a typed escape, and a non-regular file are
+            // skips, never aborts.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if crate::contained_read::refusal(&error).is_some() => continue,
+            Err(error) if crate::contained_read::NonRegularFile::is(&error) => continue,
+            // A transient says nothing about the path; skipping could drop a live keep witness, so the next GC run retries.
+            Err(error) if crate::contained_read::transient(&error).is_some() => {
+                return Err(format!(
+                    "inspecting GC file {}: {error}",
+                    rel_path.display()
+                ));
+            }
             // A symlink whose target cannot be resolved (a loop, a link
             // through a regular file, a directory that cannot be read) is only
             // an omission in the listing, so no analyzer reads bytes through
             // it. Skipping it may let GC drop cached analysis of a target that
             // becomes readable again later; that analysis is re-derived on
             // demand. Aborting instead would stop GC on every run for as long
-            // as the link exists. A path that is not a link and cannot be
-            // inspected still aborts collection.
+            // as the link exists. The final component is proved to be a link
+            // through the same contained root, without following it; a path
+            // that is not a link and cannot be inspected still aborts
+            // collection.
             Err(_)
-                if path
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| metadata.is_symlink()) =>
+                if checkout
+                    .symlink_metadata(rel_path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
             {
                 continue;
             }
-            Err(error) => return Err(format!("inspecting GC file {}: {error}", path.display())),
-        };
-        if metadata.is_file() {
-            let oid = hash_working_file(workdir, &rel)
-                .map_err(|error| format!("hashing GC file {}: {error}", path.display()))?;
+            Err(error) => {
+                return Err(format!(
+                    "inspecting GC file {}: {error}",
+                    rel_path.display()
+                ));
+            }
+        }
+        match hash_working_file(&checkout, rel_path) {
+            Ok(Some(resolution)) => {
+                out.insert(resolution.oid.to_string());
+            }
             // A live store file is not source, so it has no blob identity.
-            if let Some(oid) = oid {
-                out.insert(oid.to_string());
+            Ok(None) => {}
+            // Definitive non-source/missing outcomes are skips; an unstable
+            // observation (concurrent rewrite) or unrelated I/O error aborts
+            // the destructive scan so GC never drops a live keep witness.
+            // The earlier lstat never excuses a later, unrelated hash error.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if crate::contained_read::refusal(&error).is_some() => continue,
+            Err(error) if crate::contained_read::NonRegularFile::is(&error) => continue,
+            Err(error) => {
+                return Err(format!("hashing GC file {}: {error}", rel_path.display()));
             }
         }
     }
@@ -2485,6 +3194,9 @@ fn background_git(workdir: &Path) -> Command {
 /// analysis request. The fixed hardening set is:
 ///
 /// - `-c core.fsmonitor=false`: no fsmonitor hook process;
+/// - `-c core.untrackedCache=false`: Git drops the index's untracked-cache
+///   extension when it reads the index, so status scans every directory
+///   instead of trusting directory stat data the receipts do not model;
 /// - `-c core.hooksPath=/dev/null`: no hook can run;
 /// - `-c submodule.recurse=false`, and `--ignore-submodules=all` on status:
 ///   Git must not descend into a submodule, whose own configuration can
@@ -2524,6 +3236,8 @@ fn hardened_git_request_with_filters(
         "--no-pager".into(),
         "-c".into(),
         "core.fsmonitor=false".into(),
+        "-c".into(),
+        "core.untrackedCache=false".into(),
         "-c".into(),
         "core.hooksPath=/dev/null".into(),
         "-c".into(),
@@ -2591,7 +3305,7 @@ pub(crate) fn filter_drivers_from_keys<'a>(
 /// receipts model as inputs, so status must read the same files they certify.
 /// Added: `GIT_OPTIONAL_LOCKS=0` (see [`background_git`]), `GIT_NO_LAZY_FETCH=1`
 /// (a partial clone must not reach the network) and `GIT_TERMINAL_PROMPT=0`.
-fn hardened_git_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+pub(crate) fn hardened_git_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     hardened_git_environment_from(std::env::vars_os())
 }
 
@@ -3602,13 +4316,65 @@ pub fn tracked_symlink_observations_in_scope(
 }
 
 /// `None` when the entry is a live cache store file, which has no blob identity.
+///
+/// The entry's working bytes are resolved through the contained hasher even
+/// when the index records a symbolic link: a link that stays inside the
+/// workdir contributes its target's bytes, and an escaping link is refused.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_index_entry_oid(workdir: &Path, entry: &IndexEntry) -> Result<Option<Oid>> {
     let rel = index_path_to_string(entry)?;
-    hash_working_file(workdir, &rel)
+    let checkout = crate::contained_read::ContainedRoot::open(workdir)
+        .map_err(|error| format!("opening workdir {}: {error}", workdir.display()))?;
+    contained_working_tree_file_oid_in_root(&checkout, Path::new(&rel))
+        .map_err(|error| error.to_string())
 }
 
 pub fn index_path_to_string(entry: &IndexEntry) -> Result<String> {
     String::from_utf8(entry.path.clone()).map_err(|err| format!("non-UTF-8 git index path: {err}"))
+}
+
+fn capture_dirty_paths(repo: &Repository) -> Result<(HashSet<String>, Vec<PathBuf>)> {
+    let workdir = workdir(repo)?;
+    let filter_drivers = git_filter_drivers(workdir)?;
+    let commands: [&[&str]; 2] = [
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+        ],
+    ];
+    let mut dirty = HashSet::new();
+    let mut non_utf8 = Vec::new();
+    for args in commands {
+        let description = format!("git {} in {}", args[0], workdir.display());
+        let request =
+            hardened_git_request_with_filters(workdir, args, None, description, &filter_drivers)?;
+        let output = crate::process::run_bounded_process(&request, || false)?;
+        if !output.status.success() {
+            return Err(format!(
+                "git {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        for path in output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+        {
+            if std::str::from_utf8(path).is_err() {
+                non_utf8.push(bytes_to_path(path));
+            }
+            dirty.insert(String::from_utf8_lossy(path).into_owned());
+        }
+    }
+    Ok((dirty, non_utf8))
 }
 
 fn dirty_worktree_paths_with_non_utf8(
@@ -3619,12 +4385,33 @@ fn dirty_worktree_paths_with_non_utf8(
     Ok((dirty, invalid))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static STATUS_SCAN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count status scans on the current thread during a directed test.
+#[cfg(any(test, feature = "test-support"))]
+pub fn measure_status_scans<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = STATUS_SCAN_COUNT.with(std::cell::Cell::get);
+    let result = f();
+    let after = STATUS_SCAN_COUNT.with(std::cell::Cell::get);
+    (result, after - before)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn current_status_scan_count() -> usize {
+    STATUS_SCAN_COUNT.with(std::cell::Cell::get)
+}
+
 fn dirty_worktree_paths_and_ignored(
     repo: &Repository,
     subtree: Option<&str>,
     pre_inputs: Option<&crate::analyzer::project::ignore_inputs::GitPreInputs>,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<(HashSet<String>, Vec<PathBuf>, Vec<PathBuf>)> {
+    #[cfg(any(test, feature = "test-support"))]
+    STATUS_SCAN_COUNT.with(|count| count.set(count.get() + 1));
     let _scope = crate::profiling::scope("gitblob::dirty_worktree_paths");
     let workdir = workdir(repo)?;
     // libgit2's recursive index-to-worktree diff can rescan very large trees
@@ -3659,11 +4446,10 @@ fn dirty_worktree_paths_and_ignored(
     // A receipt's drivers may come from an earlier capture. Re-prove its
     // config inputs just before the spawn, so a driver added since then is
     // still neutralized; this leaves the same window as reading the config
-    // here. The receipt read its config under the inherited environment, so
-    // it names this status's drivers only when that environment carries no
-    // variable hardening strips (an inherited `GIT_DIR` names another
-    // repository's config). Any doubt, or a failed stat, takes the reading
-    // path.
+    // here. The receipt reads its config under the same hardened environment
+    // as this status. Reuse is still declined when the inherited environment
+    // carries variables hardening strips (an inherited `GIT_DIR`), and on any
+    // doubt or failed stat the reading path runs.
     let receipt_drivers = pre_inputs
         .filter(|pre_inputs| {
             inherited_git_environment_is_hardened() && matches!(pre_inputs.inputs.valid(), Ok(true))
@@ -3733,10 +4519,245 @@ pub(crate) fn bytes_to_path(bytes: &[u8]) -> std::path::PathBuf {
     }
 }
 
-fn hash_working_file(workdir: &Path, rel: &str) -> Result<Option<Oid>> {
+/// Stamp a regular file for saved-disk blob reuse only on trusted local
+/// storage and after excluding registered stores, including inode aliases.
+pub fn reusable_capture_stat(
+    root: &crate::contained_read::ContainedRoot,
+    rel: &Path,
+    metadata: &cap_std::fs::Metadata,
+) -> Option<WorkingTreeFileStat> {
+    if !metadata.is_file()
+        || crate::cache_db::open_store_read_guard().is_open_store_metadata(root, rel, metadata)
+    {
+        return None;
+    }
+    let stat = WorkingTreeFileStat::from_cap_metadata(metadata);
+    crate::content_digest::contained_on_trusted_local_file_system(root, rel, &stat).then_some(stat)
+}
+
+/// Contained stat of the regular file at `rel` beneath `root`, stamped for
+/// identity comparison. Anything but a regular file is [`NonRegularFile`]'s
+/// error; a path that resolves outside the root carries the typed refusal.
+pub fn stat_regular_file(
+    root: &crate::contained_read::ContainedRoot,
+    rel: &Path,
+) -> io::Result<WorkingTreeFileStat> {
+    let metadata = root.metadata(rel)?;
+    if !metadata.is_file() {
+        return Err(crate::contained_read::NonRegularFile::error());
+    }
+    Ok(WorkingTreeFileStat::from_cap_metadata(&metadata))
+}
+
+/// Hash the regular file at `rel` beneath `root` as a Git blob through the
+/// contained opener, streaming in bounded memory and skipping any live cache
+/// store registered in this process (#13703).
+///
+/// The returned resolution is paired with the stamp observed on the opened
+/// handle. The stamps must agree at every observation: the pre-open path stat,
+/// the opened handle before and after hashing, and the post-hash path stat.
+/// A disagreement is [`UnstableWorkingTreeFile`]'s typed error, so the
+/// resolution layer can map only genuine length/stamp instability to
+/// [`LiveOidOutcome::Unstable`] while unrelated I/O errors propagate. A
+/// containment refusal at the post-hash stat takes precedence over both.
+pub fn hash_working_file(
+    root: &crate::contained_read::ContainedRoot,
+    rel: &Path,
+) -> io::Result<Option<WorkingTreeResolution>> {
+    Ok(with_stable_working_file(root, rel, |handle, len| {
+        hash_blob_reader(handle, len, None).map_err(|error| {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) {
+                UnstableWorkingTreeFile::error()
+            } else {
+                error
+            }
+        })
+    })?
+    .map(|(oid, stat)| WorkingTreeResolution { oid, stat }))
+}
+
+/// Read visible bytes through the same guarded, stable observation used by the
+/// streaming hasher. A live registered store returns `None` without opening it.
+pub fn read_working_file(
+    root: &crate::contained_read::ContainedRoot,
+    rel: &Path,
+) -> io::Result<Option<(Vec<u8>, WorkingTreeFileStat)>> {
+    with_stable_working_file(root, rel, |mut handle, len| {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut handle, &mut bytes)?;
+        if bytes.len() as u64 != len {
+            return Err(UnstableWorkingTreeFile::error());
+        }
+        Ok(bytes)
+    })
+}
+
+/// Scan visible bytes through the same guarded, stable observation used by
+/// [`read_working_file`]: the scan receives the opened regular file and its
+/// recorded length, and a live registered store returns `None` without opening
+/// it, so closing the data descriptor cannot release the store's POSIX locks.
+pub fn scan_working_file<T>(
+    root: &crate::contained_read::ContainedRoot,
+    rel: &Path,
+    scan: impl FnOnce(&std::fs::File, u64) -> io::Result<T>,
+) -> io::Result<Option<(T, WorkingTreeFileStat)>> {
+    with_stable_working_file(root, rel, scan)
+}
+
+fn with_stable_working_file<T>(
+    root: &crate::contained_read::ContainedRoot,
+    rel: &Path,
+    read: impl FnOnce(&std::fs::File, u64) -> io::Result<T>,
+) -> io::Result<Option<(T, WorkingTreeFileStat)>> {
+    let stores = crate::cache_db::open_store_read_guard();
+    let metadata = root.metadata(rel)?;
+    if !metadata.is_file() {
+        return Err(crate::contained_read::NonRegularFile::error());
+    }
+    // A live store file is not source, so it has no identity. On Linux the
+    // check runs again against the pinned inode below, because this path stat
+    // can race a rename that substitutes a registered store.
+    #[cfg(not(target_os = "linux"))]
+    if stores.is_open_store_contained(root, rel, &metadata) {
+        return Ok(None);
+    }
+    let pre_stat = WorkingTreeFileStat::from_cap_metadata(&metadata);
     #[cfg(test)]
-    HASH_WORKING_FILE_CALLS.with(|calls| calls.set(calls.get() + 1));
-    working_tree_file_oid(&workdir.join(rel))
+    {
+        HASH_WORKING_FILE_CALLS.with(|calls| calls.set(calls.get() + 1));
+        BEFORE_WORKING_TREE_HASH.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+    }
+    // The pre-stat above already observed a regular file; losing it or seeing a
+    // non-regular replacement before open is an interrupted observation and
+    // carries the same instability as a post-open loss. A containment refusal
+    // remains the stronger typed signal.
+    fn observation_error(error: io::Error) -> io::Error {
+        if crate::contained_read::refusal(&error).is_some() {
+            return error;
+        }
+        if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ) || crate::contained_read::NonRegularFile::is(&error)
+        {
+            return UnstableWorkingTreeFile::error();
+        }
+        error
+    }
+    // The inode is pinned by an `O_PATH` descriptor and judged before any data
+    // descriptor exists, so a path swapped for a live store between the stat
+    // above and the open cannot be opened, and its POSIX locks are never
+    // released (#13703).
+    #[cfg(target_os = "linux")]
+    let handle = match root.open_regular_file_if_allowed(rel, |dev, ino| {
+        stores.is_open_store_identity(root, rel, dev, ino)
+    }) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return Ok(None),
+        Err(error) => return Err(observation_error(error)),
+    };
+    // Elsewhere the identity is read by path and the file opened afterwards, so
+    // a store swapped in between is still opened. Judging the opened descriptor
+    // instead cannot help: closing it releases the store's POSIX locks
+    // (#13703), and bundled SQLite has no open-file-description lock VFS.
+    #[cfg(not(target_os = "linux"))]
+    let handle = match root.open_file(rel) {
+        Ok(handle) => handle,
+        Err(error) => return Err(observation_error(error)),
+    };
+    let open_pre_stat = WorkingTreeFileStat::from_std_metadata(&handle.metadata()?);
+    if open_pre_stat != pre_stat {
+        return Err(UnstableWorkingTreeFile::error());
+    }
+    let len = open_pre_stat.len();
+    let value = read(&handle, len)?;
+    let open_post_stat = WorkingTreeFileStat::from_std_metadata(&handle.metadata()?);
+    // hash_blob_reader has consumed `handle`; close it before registration of
+    // a live store may proceed, and only then drop the guard.
+    drop(handle);
+    drop(stores);
+    if open_post_stat != open_pre_stat {
+        return Err(UnstableWorkingTreeFile::error());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    BEFORE_POST_STAT.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    let post_path_stat = match stat_regular_file(root, rel) {
+        Ok(stat) => stat,
+        Err(error) => {
+            // A containment refusal takes precedence over an unstable or
+            // resolved verdict: it is the stronger, typed signal.
+            if crate::contained_read::refusal(&error).is_some() {
+                return Err(error);
+            }
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) || crate::contained_read::NonRegularFile::is(&error)
+            {
+                return Err(UnstableWorkingTreeFile::error());
+            }
+            return Err(error);
+        }
+    };
+    if post_path_stat != open_pre_stat {
+        return Err(UnstableWorkingTreeFile::error());
+    }
+    Ok(Some((value, open_pre_stat)))
+}
+
+/// The typed outcome of hashing `rel` beneath `root`, for the resolution
+/// layer. Only an unrelated I/O failure is an error.
+pub fn contained_working_tree_file_outcome(
+    root: &crate::contained_read::ContainedRoot,
+    rel: &Path,
+) -> io::Result<LiveOidOutcome> {
+    match hash_working_file(root, rel) {
+        Ok(Some(resolution)) => Ok(LiveOidOutcome::Resolved(resolution)),
+        Ok(None) => Ok(LiveOidOutcome::OpenStore),
+        Err(error) => {
+            if let Some(refusal) = crate::contained_read::refusal(&error) {
+                Ok(LiveOidOutcome::Refused(refusal.clone()))
+            } else if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) {
+                Ok(LiveOidOutcome::Absent)
+            } else if crate::contained_read::NonRegularFile::is(&error) {
+                Ok(LiveOidOutcome::NonRegular)
+            } else if UnstableWorkingTreeFile::is(&error) {
+                Ok(LiveOidOutcome::Unstable)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Hash one working-tree file beneath `root` as a Git blob through the
+/// contained opener, streaming in bounded memory and skipping any live cache
+/// store registered in this process (#13703).
+pub fn contained_working_tree_file_oid(root: &Path, rel_path: &Path) -> io::Result<Option<Oid>> {
+    let checkout = crate::contained_read::ContainedRoot::open(root)?;
+    contained_working_tree_file_oid_in_root(&checkout, rel_path)
+}
+
+/// [`contained_working_tree_file_oid`] over an already-opened root, for loops.
+pub fn contained_working_tree_file_oid_in_root(
+    root: &crate::contained_read::ContainedRoot,
+    rel_path: &Path,
+) -> io::Result<Option<Oid>> {
+    hash_working_file(root, rel_path).map(|resolved| resolved.map(|resolution| resolution.oid))
 }
 
 /// Hash an open byte stream as a Git blob. The caller supplies its length from
@@ -3785,21 +4806,18 @@ pub fn hash_blob_reader(
 
 /// Hash one working-tree file as a Git blob without resolving it through an index.
 ///
-/// Every by-path read of a working-tree file goes through here. Hashing opens
-/// and closes the file, which would release the SQLite locks this process
-/// holds on a live cache store that sits in the working tree (#13703), so a
-/// store file returns `None` instead: it is not source and has no identity.
+/// This is the ambient, uncontained spelling retained for the hard-won store
+/// tests that predate the contained hasher; production by-path reads go
+/// through [`hash_working_file`] (D-4d). Hashing opens and closes the file,
+/// which would release the SQLite locks this process holds on a live cache
+/// store that sits in the working tree (#13703), so a store file returns
+/// `None` instead: it is not source and has no identity.
+#[cfg(any(test, feature = "test-support"))]
 pub fn working_tree_file_oid(path: &Path) -> Result<Option<Oid>> {
     let stores = crate::cache_db::open_store_read_guard();
     if stores.is_open_store_file(path) {
         return Ok(None);
     }
-    #[cfg(test)]
-    BEFORE_WORKING_TREE_HASH.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().take() {
-            hook();
-        }
-    });
     #[expect(
         clippy::disallowed_methods,
         reason = "#13703: the chokepoint that skips live stores"
@@ -3812,28 +4830,41 @@ pub fn working_tree_file_oid(path: &Path) -> Result<Option<Oid>> {
     oid
 }
 
-/// Hash one working-tree file beneath `root` as a Git blob through the
-/// contained opener, streaming in bounded memory and skipping any live cache
-/// store registered in this process (#13703).
-pub fn contained_working_tree_file_oid(root: &Path, rel_path: &Path) -> io::Result<Option<Oid>> {
-    let checkout = crate::contained_read::ContainedRoot::open(root)?;
-    let stores = crate::cache_db::open_store_read_guard();
-    let metadata = checkout.metadata(rel_path)?;
-    if stores.is_open_store_contained(&checkout, rel_path, &metadata) {
-        return Ok(None);
-    }
-    let handle = checkout.open_file(rel_path)?;
-    let len = handle.metadata()?.len();
-    let oid = hash_blob_reader(handle, len, None)?;
-    // hash_blob_reader has closed `handle` before registration can proceed.
-    drop(stores);
-    Ok(Some(oid))
-}
-
 #[cfg(test)]
 thread_local! {
-    static BEFORE_WORKING_TREE_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-    static HASH_WORKING_FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+   static BEFORE_WORKING_TREE_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+   static HASH_WORKING_FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Fired once before validating a resolved file's path again.
+    static BEFORE_POST_STAT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Exercise a path substitution between resolution and contained post-stat.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_before_working_tree_post_stat_for_test<T>(
+    hook: impl FnOnce() + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_POST_STAT.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    BEFORE_POST_STAT.with(|slot| {
+        assert!(
+            slot.borrow_mut().replace(Box::new(hook)).is_none(),
+            "one post-stat observer at a time"
+        );
+    });
+    let _reset = Reset;
+    run()
 }
 
 /// Throwaway repositories for tests, not published API. The analyzer store,
@@ -3887,18 +4918,312 @@ pub mod test_repo {
             modified.subsec_nanos(),
         );
         entry.mtime = index_time;
-        entry.ctime = index_time;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            entry.ctime = IndexTime::new(
+                i32::try_from(metadata.ctime()).unwrap(),
+                u32::try_from(metadata.ctime_nsec()).unwrap(),
+            );
+            // Git records the inode's low 32 bits.
+            entry.ino = metadata.ino() as u32;
+        }
+        #[cfg(not(unix))]
+        {
+            entry.ctime = index_time;
+        }
         index.add(&entry).unwrap();
         index.write().unwrap();
         oid
     }
 }
 
+/// Resolve test paths through the production batch API, mapping each
+/// workdir-relative spelling to its working-tree path pair.
+#[cfg(test)]
+fn resolve_with_contained_root(
+    identity: &WorkingTreeIdentity,
+    repo: &Repository,
+    rels: &[&str],
+) -> Vec<LiveOidOutcome> {
+    let root = crate::contained_read::ContainedRoot::open(workdir(repo).unwrap()).unwrap();
+    let paths: Vec<WorkingTreePath> = rels
+        .iter()
+        .map(|rel| WorkingTreePath {
+            index_key: Some((*rel).to_string()),
+            owning_relative: PathBuf::from(rel),
+        })
+        .collect();
+    identity.resolve_with_metadata(repo, &root, &paths).unwrap()
+}
+
+/// The resolved outcome for one path, panicking on any other outcome.
+#[cfg(test)]
+fn expect_resolved<'a>(outcome: &'a LiveOidOutcome, rel: &str) -> &'a WorkingTreeResolution {
+    match outcome {
+        LiveOidOutcome::Resolved(resolution) => resolution,
+        other => panic!("{rel}: expected a resolved outcome, got {other:?}"),
+    }
+}
+
+#[cfg(test)]
+fn resolved_oid_at(outcomes: &[LiveOidOutcome], rels: &[&str], rel: &str) -> Oid {
+    let index = rels.iter().position(|candidate| candidate == &rel).unwrap();
+    expect_resolved(&outcomes[index], rel).oid
+}
+
+/// Whether this platform's working-tree identity can admit a stat-clean path
+/// from the index. Clean admission needs the change time and inode the index
+/// recorded ([`change_time_matches`]); Windows has no comparable change time,
+/// so both index forms decline and every file's visible bytes are hashed.
+#[cfg(test)]
+const STAT_CLEAN_INDEX_ADMISSION: bool = cfg!(unix);
+
 #[cfg(test)]
 mod tests {
+
     use super::test_repo::{commit_all, commit_paths, init_repo};
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    fn stage_cache_file(repo: &Repository, relative: &str) {
+        let path = repo.workdir().unwrap().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"test cache").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new(relative)).unwrap();
+        index.write().unwrap();
+    }
+
+    #[test]
+    fn tracked_cache_families_are_detected_in_index_and_head() {
+        for name in [
+            crate::cache_db::cache_db_file_name().to_owned(),
+            crate::cache_db::cache_db_file_name_for_version(123),
+            crate::cache_db::LEGACY_CACHE_DB_FILE_NAME.to_owned(),
+            crate::cache_db::LEGACY_ANALYZER_DB_FILE_NAME.to_owned(),
+            format!("{}-wal", crate::cache_db::LEGACY_ANALYZER_DB_FILE_NAME),
+            format!("{}-wal", crate::cache_db::cache_db_file_name()),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let repo = init_repo(temp.path());
+            let relative = format!(".bifrost/cache/{name}");
+            stage_cache_file(&repo, &relative);
+            assert_eq!(
+                tracked_cache_file(&repo).unwrap(),
+                Some(PathBuf::from(&relative))
+            );
+            commit_all(&repo, "cache");
+            let mut index = repo.index().unwrap();
+            index.remove_path(Path::new(&relative)).unwrap();
+            index.write().unwrap();
+            assert_eq!(
+                tracked_cache_file(&repo).unwrap(),
+                Some(PathBuf::from(&relative))
+            );
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn tracked_cache_spelling_respects_case_insensitive_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path());
+        let relative = format!(
+            ".BIFROST/CACHE/{}",
+            crate::cache_db::cache_db_file_name().to_ascii_uppercase()
+        );
+        stage_cache_file(&repo, &relative);
+        assert_eq!(
+            tracked_cache_file(&repo).unwrap(),
+            Some(PathBuf::from(&relative))
+        );
+        commit_all(&repo, "cache");
+        let mut index = repo.index().unwrap();
+        index.remove_path(Path::new(&relative)).unwrap();
+        index.write().unwrap();
+        assert_eq!(
+            tracked_cache_file(&repo).unwrap(),
+            Some(PathBuf::from(&relative))
+        );
+    }
+
+    #[test]
+    fn default_cache_keeps_untracked_and_gitignore_only_repositories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        stage_cache_file(&repo, ".bifrost/cache/.gitignore");
+        let untracked = root
+            .join(".bifrost/cache")
+            .join(crate::cache_db::cache_db_file_name());
+        std::fs::write(&untracked, b"untracked").unwrap();
+        assert_eq!(tracked_cache_file(&repo).unwrap(), None);
+        assert_eq!(
+            cache_dir_path_with_overrides(&root, None, None),
+            root.join(".bifrost/cache")
+        );
+        // The process keeps the already selected path even if its index changes.
+        let mut index = repo.index().unwrap();
+        index
+            .add_path(
+                Path::new(".bifrost/cache")
+                    .join(crate::cache_db::cache_db_file_name())
+                    .as_path(),
+            )
+            .unwrap();
+        index.write().unwrap();
+        assert_eq!(
+            cache_dir_path_with_overrides(&root, None, None),
+            root.join(".bifrost/cache")
+        );
+    }
+
+    #[test]
+    fn tracked_primary_cache_falls_back_for_linked_worktrees_and_respects_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("primary");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let repo = init_repo(&root);
+        std::fs::write(root.join("source.rs"), "fn main() {}\n").unwrap();
+        commit_all(&repo, "initial");
+        let linked = temp.path().join("linked");
+        repo.worktree("linked", &linked, None).unwrap();
+        let relative = format!(".bifrost/cache/{}", crate::cache_db::cache_db_file_name());
+        stage_cache_file(&repo, &relative);
+        assert_eq!(
+            tracked_cache_file(&Repository::open(&linked).unwrap()).unwrap(),
+            None
+        );
+        let first = cache_dir_path_with_overrides(&root, None, None);
+        assert_ne!(first, root.join(".bifrost/cache"));
+        assert_eq!(first, cache_dir_path_with_overrides(&linked, None, None));
+        let chosen = temp.path().join("explicit");
+        assert_eq!(
+            cache_dir_path_with_overrides(&root, Some(chosen.clone().into_os_string()), None),
+            chosen.join(CACHE_DIR_STORE_SUBDIR)
+        );
+        assert_eq!(
+            cache_dir_path_with_overrides(&root, None, Some(chosen.clone().into_os_string())),
+            chosen.join(cache_repository_key(&root))
+        );
+    }
+
+    #[test]
+    fn nongit_cache_keeps_workspace_default() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            cache_dir_path_with_overrides(temp.path(), None, None),
+            temp.path().join(".bifrost/cache")
+        );
+        let bare = temp.path().join("bare.git");
+        Repository::init_bare(&bare).unwrap();
+        assert_eq!(
+            cache_dir_path_with_overrides(&bare, None, None),
+            bare.join(".bifrost/cache")
+        );
+    }
+
+    #[test]
+    fn tracked_cache_warning_names_file_and_fallback() {
+        const CHILD: &str = "BIFROST_16768_WARNING_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let selected = cache_dir_path(Path::new(&root));
+            assert_eq!(selected, cache_dir_path(Path::new(&root)));
+            crate::cache_db::open_unified_connection(
+                &selected.join(crate::cache_db::cache_db_file_name()),
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(selected.join(".gitignore")).unwrap(),
+                "*\n"
+            );
+            println!("SELECTED={}", selected.display());
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let repo = init_repo(&root);
+        let relative = format!(
+            ".bifrost/cache/{}",
+            crate::cache_db::LEGACY_ANALYZER_DB_FILE_NAME
+        );
+        stage_cache_file(&repo, &relative);
+        for temporary in [false, true] {
+            std::fs::write(root.join(".bifrost/.gitignore"), "*\n").unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "gitblob::tests::tracked_cache_warning_names_file_and_fallback",
+                    "--nocapture",
+                ])
+                .env(CHILD, &root)
+                .env_remove(CACHE_ROOT_ENV)
+                .env_remove(CACHE_DIR_ENV)
+                .env("TMPDIR", temp.path());
+            if temporary {
+                child
+                    .env_remove("HOME")
+                    .env_remove("XDG_CACHE_HOME")
+                    .env_remove("LOCALAPPDATA");
+            } else {
+                child
+                    .env("HOME", temp.path())
+                    .env("XDG_CACHE_HOME", temp.path())
+                    .env("LOCALAPPDATA", temp.path());
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "{:?}", output);
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let selected = stdout
+                .split("SELECTED=")
+                .nth(1)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap();
+            assert!(
+                stderr.contains(&root.join(&relative).display().to_string()),
+                "{stderr}"
+            );
+            assert!(stderr.contains(selected), "{stderr}");
+            assert_eq!(stderr.contains("temporary cache"), temporary);
+            assert_eq!(
+                stderr.matches("Git tracks cache file").count(),
+                1,
+                "{stderr}"
+            );
+            assert!(selected.ends_with(&cache_repository_key(&root.canonicalize().unwrap())));
+            assert_eq!(std::fs::read(root.join(&relative)).unwrap(), b"test cache");
+            assert_eq!(
+                std::fs::read(root.join(".bifrost/.gitignore")).unwrap(),
+                b"/.gitignore\n/bifrost_cache.db\n/bifrost_cache.db-wal\n/bifrost_cache.db-shm\n/bifrost_cache.db-journal\n"
+            );
+        }
+        let explicit = temp.path().join("explicit-root");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gitblob::tests::tracked_cache_warning_names_file_and_fallback",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env_remove(CACHE_DIR_ENV)
+            .env(CACHE_ROOT_ENV, &explicit)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert!(
+            !String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("Git tracks cache file")
+        );
+    }
 
     /// Repository attributes choose filter drivers that host configuration
     /// defines as commands. The control proves that a plain `git status` on
@@ -4430,13 +5755,12 @@ mod tests {
 
         let identity = working_tree_identity(&repo).unwrap();
         assert_eq!(identity.stat_clean_index_oid("link.txt", &link), None);
-        let resolved = identity
-            .resolve_with_metadata(&repo, &["link.txt".to_string(), "plain.txt".to_string()])
-            .unwrap();
+        let rels = ["link.txt", "plain.txt"];
+        let resolved = resolve_with_contained_root(&identity, &repo, &rels);
         let content = Oid::hash_object(git2::ObjectType::Blob, b"0123456789").unwrap();
         let link_text = Oid::hash_object(git2::ObjectType::Blob, b"target.txt").unwrap();
-        assert_eq!(resolved["link.txt"].oid, content);
-        assert_eq!(resolved["plain.txt"].oid, link_text);
+        assert_eq!(resolved_oid_at(&resolved, &rels, "link.txt"), content);
+        assert_eq!(resolved_oid_at(&resolved, &rels, "plain.txt"), link_text);
     }
 
     #[cfg(unix)]
@@ -4521,7 +5845,7 @@ mod tests {
             .unwrap();
         let (checked_tx, checked_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
-        let hash_path = path.clone();
+        let hash_root = temp.path().to_path_buf();
         let hash = std::thread::spawn(move || {
             BEFORE_WORKING_TREE_HASH.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
@@ -4529,7 +5853,12 @@ mod tests {
                     resume_rx.recv().unwrap();
                 }));
             });
-            working_tree_file_oid(&hash_path).unwrap().unwrap()
+            // The before-hash hook fires at the contained choke point: the
+            // guard is held from the open-store check until the hashed file
+            // is closed.
+            contained_working_tree_file_oid(&hash_root, Path::new("registration-race.db"))
+                .unwrap()
+                .unwrap()
         });
         checked_rx.recv().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
@@ -4575,6 +5904,128 @@ mod tests {
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "lock probe failed: {output:?}"
         );
+        conn.execute_batch("ROLLBACK").unwrap();
+    }
+
+    /// A live store in a workspace: `store.db` registered and holding a write
+    /// lock. Returns the workspace root, the store path and the connection.
+    #[cfg(target_os = "linux")]
+    fn locked_store_workspace(wal: bool) -> (tempfile::TempDir, PathBuf, rusqlite::Connection) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let db = root.join("store.db");
+        let seed = rusqlite::Connection::open(&db).unwrap();
+        if wal {
+            seed.pragma_update(None, "journal_mode", "wal").unwrap();
+        }
+        seed.execute_batch("CREATE TABLE example(value INTEGER)")
+            .unwrap();
+        drop(seed);
+        let conn =
+            crate::cache_db::open_owned_sqlite(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO example VALUES (1)")
+            .unwrap();
+        (temp, db, conn)
+    }
+
+    /// A separate process cannot take the write lock only while this one still
+    /// holds its POSIX locks.
+    #[cfg(target_os = "linux")]
+    fn assert_store_still_locked(db: &Path) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gitblob::tests::store_registration_lock_probe",
+                "--nocapture",
+            ])
+            .env("BIFROST_STORE_REGISTRATION_LOCK_PROBE", db)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the store lost its locks: {output:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[hardwon(
+        "#15494: a hard link to a live store under another name was opened and closed, releasing its locks"
+    )]
+    fn contained_hash_skips_store_files_under_other_names_and_keeps_their_locks() {
+        for wal in [false, true] {
+            let (temp, db, conn) = locked_store_workspace(wal);
+            let root = temp.path();
+            let mut linked = Vec::new();
+            for suffix in crate::cache_db::STORE_FILE_SUFFIXES {
+                let target = PathBuf::from(format!("{}{suffix}", db.display()));
+                if target.exists() {
+                    let alias = format!("alias{}.rs", suffix.replace('-', "_"));
+                    std::fs::hard_link(&target, root.join(&alias)).unwrap();
+                    linked.push(alias);
+                }
+            }
+            assert!(linked.len() >= 2, "wal={wal}: {linked:?}");
+            for alias in &linked {
+                assert_eq!(
+                    contained_working_tree_file_oid(root, Path::new(alias)).unwrap(),
+                    None,
+                    "wal={wal}: {alias}"
+                );
+                assert_store_still_locked(&db);
+                let checkout = crate::contained_read::ContainedRoot::open(root).unwrap();
+                assert!(
+                    read_working_file(&checkout, Path::new(alias))
+                        .unwrap()
+                        .is_none()
+                );
+                assert_store_still_locked(&db);
+            }
+            conn.execute_batch("ROLLBACK").unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[hardwon(
+        "#15494: a source file swapped for a live store between the identity check and the open lost the store's locks"
+    )]
+    fn contained_hash_survives_a_swap_for_a_store_around_the_pin() {
+        let (temp, db, conn) = locked_store_workspace(false);
+        let root = temp.path();
+        let swapped_in = root.join("swapped-in.rs");
+
+        // A swap before the pin is a forbidden identity: nothing is opened.
+        std::fs::write(root.join("before.rs"), "ordinary\n").unwrap();
+        std::fs::hard_link(&db, &swapped_in).unwrap();
+        std::fs::rename(&swapped_in, root.join("before.rs")).unwrap();
+        assert_eq!(
+            contained_working_tree_file_oid(root, Path::new("before.rs")).unwrap(),
+            None
+        );
+        assert_store_still_locked(&db);
+
+        // A swap after the pin cannot redirect the open: the pinned ordinary
+        // file is hashed, and the store is never opened.
+        std::fs::write(root.join("after.rs"), "ordinary\n").unwrap();
+        std::fs::hard_link(&db, &swapped_in).unwrap();
+        let swap_to = root.join("after.rs");
+        crate::contained_read::after_path_pin_once(move || {
+            std::fs::rename(swapped_in, swap_to).unwrap();
+        });
+        // The open is still pinned to the ordinary file, but the path no
+        // longer names the pinned bytes. The post-hash path stat observes the
+        // substitution, so the hash reports the observation as unstable rather
+        // than certifying bytes the path no longer holds. The store itself is
+        // never opened, so its locks survive.
+        let error = contained_working_tree_file_oid(root, Path::new("after.rs"))
+            .expect_err("a post-pin substitution is an unstable observation");
+        assert!(
+            UnstableWorkingTreeFile::is(&error),
+            "expected typed instability, got {error:?}"
+        );
+        assert_store_still_locked(&db);
         conn.execute_batch("ROLLBACK").unwrap();
     }
 
@@ -5105,12 +6556,10 @@ mod tests {
         let oid = Oid::hash_object(ObjectType::Blob, changed)
             .unwrap()
             .to_string();
-        let rel = "vendor/child/nested/tracked.py".to_string();
-        let resolved = working_tree_identity(&parent)
-            .unwrap()
-            .resolve_with_metadata(&parent, std::slice::from_ref(&rel))
-            .unwrap();
-        assert_eq!(resolved[&rel].oid.to_string(), oid);
+        let rel = "vendor/child/nested/tracked.py";
+        let identity = working_tree_identity(&parent).unwrap();
+        let resolved = resolve_with_contained_root(&identity, &parent, &[rel]);
+        assert_eq!(resolved_oid_at(&resolved, &[rel], rel).to_string(), oid);
         assert!(
             existing_working_tree_oids(temp.path())
                 .unwrap()
@@ -5328,38 +6777,46 @@ mod tests {
 
         let identity = working_tree_identity(&repo).unwrap();
         reset_hash_calls();
-        let resolved = identity
-            .resolve_with_metadata(
-                &repo,
-                &[
-                    "clean.txt".to_string(),
-                    "dirty.txt".to_string(),
-                    "new.txt".to_string(),
-                ],
-            )
-            .unwrap();
+        let rels = ["clean.txt", "dirty.txt", "new.txt"];
+        let resolved = resolve_with_contained_root(&identity, &repo, &rels);
 
         for (path, bytes) in [
             ("clean.txt", b"clean\n".as_slice()),
             ("dirty.txt", b"working\n".as_slice()),
             ("new.txt", b"fresh\n".as_slice()),
         ] {
-            let resolution = &resolved[path];
+            let resolution = expect_resolved(
+                &resolved[rels
+                    .iter()
+                    .position(|candidate| candidate == &path)
+                    .unwrap()],
+                path,
+            );
             assert_eq!(
                 resolution.oid,
                 Oid::hash_object(ObjectType::Blob, bytes).unwrap()
             );
-            assert_eq!(resolution.metadata.len(), bytes.len() as u64);
-            assert!(metadata_same(
-                &resolution.metadata,
-                &std::fs::metadata(temp.path().join(path)).unwrap()
-            ));
+            assert_eq!(resolution.stat.len(), bytes.len() as u64);
+            assert_eq!(
+                resolution.stat,
+                WorkingTreeFileStat::from_std_metadata(
+                    &std::fs::metadata(temp.path().join(path)).unwrap()
+                )
+            );
         }
-        assert_eq!(
-            hash_calls(),
-            2,
-            "only dirty and untracked files should read visible bytes"
-        );
+        if STAT_CLEAN_INDEX_ADMISSION {
+            assert_eq!(
+                hash_calls(),
+                2,
+                "only dirty and untracked files should read visible bytes"
+            );
+        } else {
+            assert_eq!(
+                hash_calls(),
+                3,
+                "without a comparable change time every file reads visible bytes"
+            );
+        }
     }
 
     #[test]
@@ -5374,26 +6831,30 @@ mod tests {
         let identity = working_tree_identity(&repo).unwrap();
         identity.invalidate_paths(["changed.txt".to_string()]);
         reset_hash_calls();
-        let resolved = identity
-            .resolve_with_metadata(
-                &repo,
-                &["changed.txt".to_string(), "untouched.txt".to_string()],
-            )
-            .unwrap();
+        let rels = ["changed.txt", "untouched.txt"];
+        let resolved = resolve_with_contained_root(&identity, &repo, &rels);
 
         assert_eq!(
-            resolved["changed.txt"].oid,
+            resolved_oid_at(&resolved, &rels, "changed.txt"),
             Oid::hash_object(ObjectType::Blob, b"before!\n").unwrap()
         );
         assert_eq!(
-            resolved["untouched.txt"].oid,
+            resolved_oid_at(&resolved, &rels, "untouched.txt"),
             Oid::hash_object(ObjectType::Blob, b"stable\n").unwrap()
         );
-        assert_eq!(
-            hash_calls(),
-            1,
-            "only the explicitly invalidated path should leave the index fast path"
-        );
+        if STAT_CLEAN_INDEX_ADMISSION {
+            assert_eq!(
+                hash_calls(),
+                1,
+                "only the explicitly invalidated path should leave the index fast path"
+            );
+        } else {
+            assert_eq!(
+                hash_calls(),
+                2,
+                "without a comparable change time both paths leave the index fast path"
+            );
+        }
     }
 
     #[test]
@@ -5431,31 +6892,43 @@ mod tests {
     #[brokk_bifrost_test_macros::hardwon(
         "#10321: an unresolvable untracked symlink aborted cache GC once Git listed every symlink"
     )]
+    #[hardwon("#14723: a worktree link that escapes is refused, never read, during GC liveness")]
     fn gc_oids_skip_unresolvable_symlinks_and_keep_file_links() {
         let temp = tempfile::TempDir::new().unwrap();
         let repo = init_repo(temp.path());
         std::fs::write(temp.path().join("clean.txt"), "clean\n").unwrap();
         commit_all(&repo, "init");
+        std::fs::write(temp.path().join("target.txt"), "linked\n").unwrap();
         let outside = tempfile::TempDir::new().unwrap();
-        std::fs::write(outside.path().join("target.txt"), "linked\n").unwrap();
+        std::fs::write(outside.path().join("target.txt"), "outside\n").unwrap();
         std::os::unix::fs::symlink("loop", temp.path().join("loop")).unwrap();
         // A loop in an intermediate component, and a link through a regular
         // file, fail to resolve just as a direct loop does.
         std::os::unix::fs::symlink("loop/file", temp.path().join("through-loop")).unwrap();
         std::os::unix::fs::symlink("clean.txt/inner", temp.path().join("through-file")).unwrap();
+        std::os::unix::fs::symlink("target.txt", temp.path().join("linked.txt")).unwrap();
         std::os::unix::fs::symlink(
             outside.path().join("target.txt"),
-            temp.path().join("linked.txt"),
+            temp.path().join("escape.txt"),
         )
         .unwrap();
 
         let oids = existing_working_tree_oids(temp.path()).unwrap();
-        // A link to a regular file is analyzed through the link, so its bytes
-        // stay live.
+        // A link that stays inside is analyzed through the link, so its
+        // target's bytes stay live.
         let linked = Oid::hash_object(ObjectType::Blob, b"linked\n")
             .unwrap()
             .to_string();
         assert!(oids.contains(&linked), "missing linked OID {linked}");
+        // A link that escapes is refused: the outside bytes are never read
+        // and never kept.
+        let escaped = Oid::hash_object(ObjectType::Blob, b"outside\n")
+            .unwrap()
+            .to_string();
+        assert!(
+            !oids.contains(&escaped),
+            "an escaping link must not keep outside bytes {escaped}"
+        );
     }
 
     #[test]
@@ -5474,6 +6947,8 @@ mod tests {
         root.insert("slash", blob(b"dir/file"), 0o120000).unwrap();
         root.insert("backslash", blob(b"dir\\file"), 0o120000)
             .unwrap();
+        root.insert("drive", blob(b"C:config.json"), 0o120000)
+            .unwrap();
         let root = repo.find_tree(root.write().unwrap()).unwrap();
 
         assert_eq!(
@@ -5485,6 +6960,115 @@ mod tests {
             resolve_git_tree_symlink(&repo, &root, "backslash"),
             GitTreeSymlinkTarget::Unresolved
         );
+        // Construct a Git tree directly: the host cannot create this name on
+        // Windows, but Git's tree namespace can contain it on every host.
+        // `C:config.json` sorts before every other name, so it comes first.
+        let mut raw = b"100644 C:config.json\0".to_vec();
+        raw.extend_from_slice(blob(b"drive literal").as_bytes());
+        for entry in root.iter() {
+            // `dir\file` sorts after `dir/` and before `drive`.
+            if entry.name() == Some("drive") {
+                raw.extend_from_slice(b"100644 dir\\file\0");
+                raw.extend_from_slice(blob(b"literal").as_bytes());
+            }
+            raw.extend_from_slice(format!("{:o} ", entry.filemode()).as_bytes());
+            raw.extend_from_slice(entry.name_bytes());
+            raw.push(0);
+            raw.extend_from_slice(entry.id().as_bytes());
+        }
+        let tree_oid = repo.odb().unwrap().write(ObjectType::Tree, &raw).unwrap();
+        let with_literal = repo.find_tree(tree_oid).unwrap();
+        assert_eq!(
+            resolve_git_tree_symlink(&repo, &with_literal, "backslash"),
+            GitTreeSymlinkTarget::File
+        );
+    }
+
+    #[test]
+    fn link_target_respects_host_component_names() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        let mut names = vec![
+            "CON",
+            "prn.txt",
+            "aux  .txt",
+            "nul\u{2003}.rs",
+            "conin$",
+            "ConOut$.log",
+            "COM0.txt",
+            "lpt9 .txt",
+            "COM¹ .txt",
+            "settings.json.",
+            "settings.json ",
+            "settings.json:backup",
+            "file:ads",
+            "C:config.json",
+            "dir\\file",
+        ]
+        .into_iter()
+        .map(|name| (name.to_owned(), false))
+        .collect::<Vec<_>>();
+        for prefix in ["COM", "lpt"] {
+            for digit in [
+                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³",
+            ] {
+                let name = format!("{prefix}{digit} .txt");
+                if !names.iter().any(|(existing, _)| existing == &name) {
+                    names.push((name, false));
+                }
+            }
+        }
+        names.extend(
+            [
+                ".CON",
+                ".CON.txt",
+                "COM",
+                "COM10",
+                "LPT⁴",
+                "console",
+                "con x",
+                "conin$x",
+                "ordinary.txt",
+            ]
+            .into_iter()
+            .map(|name| (name.to_owned(), true)),
+        );
+        let data = repo.blob(b"data").unwrap();
+        let mut entries = Vec::new();
+        for (i, (name, _)) in names.iter().enumerate() {
+            entries.push((name.to_string(), data, 0o100644));
+            entries.push((
+                format!("link{i:02}"),
+                repo.blob(name.as_bytes()).unwrap(),
+                0o120000,
+            ));
+        }
+        entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut raw = Vec::new();
+        for (name, oid, mode) in entries {
+            raw.extend_from_slice(format!("{mode:o} {name}\0").as_bytes());
+            raw.extend_from_slice(oid.as_bytes());
+        }
+        let oid = repo.odb().unwrap().write(ObjectType::Tree, &raw).unwrap();
+        let tree = repo.find_tree(oid).unwrap();
+        for (i, (name, windows_legal)) in names.iter().enumerate() {
+            let result =
+                try_resolve_git_tree_link_unless(&repo, &tree, &format!("link{i:02}"), |_, _| {
+                    false
+                })
+                .unwrap();
+            assert_eq!(
+                result,
+                crate::link_resolution::LinkResolution::File {
+                    target: if cfg!(windows) && !windows_legal {
+                        None
+                    } else {
+                        Some(PathBuf::from(name))
+                    },
+                },
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -5637,17 +7221,22 @@ mod tests {
     /// A tracked symbolic link's index OID hashes the link text, while GC
     /// keeps the bytes reached through it. A target whose size and mtime match
     /// the link's index entry must still be hashed, not served the link-text
-    /// OID; the target here lies outside the worktree, so only the link keeps
-    /// its bytes live.
+    /// OID. A target outside the worktree is refused (#14723): only a target
+    /// inside keeps its bytes live through the link.
     #[cfg(unix)]
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14723: a worktree link's outside target was hashed and kept by GC liveness"
+    )]
     fn worktree_liveness_hashes_a_symlinks_target_even_when_its_stat_matches() {
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().join("main");
         std::fs::create_dir_all(&root).unwrap();
         let repo = init_repo(&root);
-        let target = temp.path().join("t");
-        std::os::unix::fs::symlink(&target, root.join("link")).unwrap();
+        let target = root.join("t");
+        // The target is ignored, so only the link can keep its bytes live.
+        std::fs::write(root.join(".gitignore"), "t\n").unwrap();
+        std::os::unix::fs::symlink("t", root.join("link")).unwrap();
         std::fs::write(&target, b"x").unwrap();
         commit_all(&repo, "link");
         let entry = repo
@@ -5656,7 +7245,7 @@ mod tests {
             .get_path(Path::new("link"), 0)
             .unwrap();
         // Same size as the link text, and the link entry's recorded mtime.
-        let link_text_len = target.as_os_str().len();
+        let link_text_len = Path::new("t").as_os_str().len();
         std::fs::write(&target, vec![b'x'; link_text_len]).unwrap();
         assert_eq!(entry.file_size as usize, link_text_len);
         filetime::set_file_mtime(
@@ -5667,11 +7256,20 @@ mod tests {
             ),
         )
         .unwrap();
+        // A second link escapes the worktree: refused, never read, never kept.
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("t"), b"outside-bytes").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("t"), root.join("escape")).unwrap();
         let live = existing_working_tree_oids(&root).unwrap();
         let target_oid = Oid::hash_object(ObjectType::Blob, &vec![b'x'; link_text_len]).unwrap();
         assert!(
             live.contains(&target_oid.to_string()),
             "the bytes reached through the link must be live, not the link text: {live:?}"
+        );
+        let outside_oid = Oid::hash_object(ObjectType::Blob, b"outside-bytes").unwrap();
+        assert!(
+            !live.contains(&outside_oid.to_string()),
+            "an escaping link must not keep outside bytes: {live:?}"
         );
     }
 
@@ -6004,8 +7602,9 @@ mod tests {
         )
         .unwrap();
         let identity = working_tree_identity(&repo).unwrap();
+        let checkout = crate::contained_read::ContainedRoot::open(&root).unwrap();
         let clean = identity
-            .untransformed_clean_oids(&repo, ["old.rs", "racy.rs"].into_iter(), written)
+            .untransformed_clean_oids(&repo, &checkout, ["old.rs", "racy.rs"].into_iter(), written)
             .unwrap();
         if old_entry.ctime.nanoseconds() != 0
             && crate::content_digest::on_trusted_local_file_system(&root)
@@ -6160,6 +7759,336 @@ mod tests {
             Some(one)
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: the clean-index shortcut served a live store file's OID (D-4a)")]
+    fn clean_index_and_gc_clean_route_exclude_a_live_store_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::write(temp.path().join("clean.rs"), b"fn clean() {}\n").unwrap();
+        // A live cache store inside the workdir, registered in this process.
+        let db = temp.path().join("store.db");
+        let conn = crate::cache_db::open_owned_sqlite(
+            &db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TABLE t(v INTEGER)").unwrap();
+        commit_all(&repo, "init");
+
+        let identity = working_tree_identity(&repo).unwrap();
+        let rels = ["clean.rs", "store.db"];
+        let resolved = resolve_with_contained_root(&identity, &repo, &rels);
+        let store_index = rels.iter().position(|rel| rel == &"store.db").unwrap();
+        assert!(
+            matches!(resolved[store_index], LiveOidOutcome::OpenStore),
+            "D-4a: the clean-index shortcut must exclude a live store: {:?}",
+            resolved[store_index]
+        );
+        assert_eq!(
+            resolved_oid_at(&resolved, &rels, "clean.rs"),
+            Oid::hash_object(ObjectType::Blob, b"fn clean() {}\n").unwrap()
+        );
+
+        // The GC clean route applies the same exclusion.
+        let checkout = crate::contained_read::ContainedRoot::open(temp.path()).unwrap();
+        let written = std::fs::metadata(repo.path().join("index"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let clean = identity
+            .untransformed_clean_oids(&repo, &checkout, rels.into_iter(), written)
+            .unwrap();
+        assert!(
+            !clean.contains_key("store.db"),
+            "D-4a: the GC clean route must exclude a live store: {clean:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: a contained alias spoofed a regular file's clean-index stat (Pin D2)")]
+    fn clean_index_shortcut_denies_current_aliases() {
+        // The file is renamed aside, preserving inode and change time, and its
+        // path becomes a symlink after the identity scan. Size, mtime, ctime
+        // and inode still match the index, but the path is now an alias, so
+        // the clean shortcut must hash the target bytes instead.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::write(temp.path().join("victim.txt"), b"0123456789").unwrap();
+        commit_all(&repo, "init");
+        let identity = working_tree_identity(&repo).unwrap();
+        std::fs::rename(temp.path().join("victim.txt"), temp.path().join("real.txt")).unwrap();
+        std::os::unix::fs::symlink("real.txt", temp.path().join("victim.txt")).unwrap();
+
+        reset_hash_calls();
+        let rels = ["victim.txt"];
+        let resolved = resolve_with_contained_root(&identity, &repo, &rels);
+        assert_eq!(
+            resolved_oid_at(&resolved, &rels, "victim.txt"),
+            Oid::hash_object(ObjectType::Blob, b"0123456789").unwrap()
+        );
+        assert_eq!(
+            hash_calls(),
+            1,
+            "a current alias must hash the target bytes, never serve the clean index OID"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: size and mtime alone could not prove clean-index identity (Pin D2)")]
+    fn clean_index_requires_the_index_recorded_change_time_and_inode() {
+        // A same-length rewrite with the mtime restored keeps every stat the
+        // old shortcut compared; only the change time and inode convict it.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::write(temp.path().join("a.rs"), b"fn a() {}\n").unwrap();
+        commit_all(&repo, "init");
+        let entry_mtime = repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("a.rs"), 0)
+            .unwrap()
+            .mtime;
+        let identity = working_tree_identity(&repo).unwrap();
+        std::fs::write(temp.path().join("a.rs"), b"fn b() {}\n").unwrap();
+        filetime::set_file_mtime(
+            temp.path().join("a.rs"),
+            filetime::FileTime::from_unix_time(
+                i64::from(entry_mtime.seconds()),
+                entry_mtime.nanoseconds(),
+            ),
+        )
+        .unwrap();
+
+        reset_hash_calls();
+        let rels = ["a.rs"];
+        let resolved = resolve_with_contained_root(&identity, &repo, &rels);
+        assert_eq!(
+            resolved_oid_at(&resolved, &rels, "a.rs"),
+            Oid::hash_object(ObjectType::Blob, b"fn b() {}\n").unwrap()
+        );
+        assert_eq!(
+            hash_calls(),
+            1,
+            "a ctime/inode mismatch must leave the clean shortcut and hash"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: a post-stat refusal lost to a clean-index offer")]
+    fn post_stat_refusal_takes_precedence_over_a_clean_offer() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::write(temp.path().join("a.rs"), b"fn a() {}\n").unwrap();
+        commit_all(&repo, "init");
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("target.rs"), b"fn outside() {}\n").unwrap();
+        let identity = working_tree_identity(&repo).unwrap();
+
+        // The clean offer is assembled from the initial stat; the file is
+        // swapped for an escaping alias before the post-stat.
+        let path = temp.path().join("a.rs");
+        let target = outside.path().join("target.rs");
+        BEFORE_POST_STAT.with(|hook| {
+            let swap_path = path.clone();
+            let target = target.clone();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&swap_path).unwrap();
+                std::os::unix::fs::symlink(&target, &swap_path).unwrap();
+            }));
+        });
+        let rels = ["a.rs"];
+        let resolved = resolve_with_contained_root(&identity, &repo, &rels);
+        assert!(
+            matches!(resolved[0], LiveOidOutcome::Refused(_)),
+            "a post-stat refusal beats the clean offer: {:?}",
+            resolved[0]
+        );
+
+        // A swap to a different regular file instead is instability, never a
+        // clean offer and never a resolution.
+        let identity = working_tree_identity(&repo).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"fn a() {}\n").unwrap();
+        let swap = temp.path().join("a.rs");
+        BEFORE_POST_STAT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&swap, b"fn zzzzzzzzzzzzz() {}\n").unwrap();
+            }));
+        });
+        let resolved = resolve_with_contained_root(&identity, &repo, &rels);
+        assert!(
+            matches!(resolved[0], LiveOidOutcome::Unstable),
+            "a post-stat stamp mismatch is instability: {:?}",
+            resolved[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: a post-stat refusal was reported as instability")]
+    fn contained_hash_post_stat_refusal_beats_instability() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(temp.path().join("a.rs"), b"fn a() {}\n").unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("target.rs"), b"fn outside() {}\n").unwrap();
+        let root = crate::contained_read::ContainedRoot::open(temp.path()).unwrap();
+
+        // Swapped for an escaping alias after the open: the refusal is the
+        // stronger signal, never instability.
+        let path = temp.path().join("a.rs");
+        let target = outside.path().join("target.rs");
+        BEFORE_POST_STAT.with(|hook| {
+            let swap_path = path.clone();
+            let target = target.clone();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&swap_path).unwrap();
+                std::os::unix::fs::symlink(&target, &swap_path).unwrap();
+            }));
+        });
+        let error = hash_working_file(&root, Path::new("a.rs")).unwrap_err();
+        assert!(
+            crate::contained_read::refusal(&error).is_some(),
+            "a post-stat refusal takes precedence: {error:?}"
+        );
+
+        // Swapped for a different regular file: typed instability.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"fn a() {}\n").unwrap();
+        let swap = temp.path().join("a.rs");
+        BEFORE_POST_STAT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&swap, b"fn zzzzzzzzzzzzz() {}\n").unwrap();
+            }));
+        });
+        let error = hash_working_file(&root, Path::new("a.rs")).unwrap_err();
+        assert!(
+            UnstableWorkingTreeFile::is(&error),
+            "a post-stat stamp mismatch is instability: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: GC keep sets read outside the worktree through swapped links")]
+    fn gc_contained_keep_sets_observe_owner_and_link_modes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::write(temp.path().join("clean.txt"), "clean\n").unwrap();
+        std::fs::write(temp.path().join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::create_dir(temp.path().join("ignored")).unwrap();
+        // An ignored, never-listed target kept alive only through the alias.
+        std::fs::write(temp.path().join("ignored/target.txt"), "target\n").unwrap();
+        std::os::unix::fs::symlink("ignored/target.txt", temp.path().join("link.txt")).unwrap();
+        commit_all(&repo, "init");
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret\n").unwrap();
+        // A tracked alias that escapes.
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            temp.path().join("escape.txt"),
+        )
+        .unwrap();
+        // An untracked alias that escapes.
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            temp.path().join("untracked-escape.txt"),
+        )
+        .unwrap();
+        // A broken link and a FIFO: skips, never aborts.
+        std::os::unix::fs::symlink("missing/target", temp.path().join("broken.txt")).unwrap();
+        let fifo = temp.path().join("pipe.txt");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        let oids = existing_working_tree_oids(temp.path()).unwrap();
+        let target_oid = Oid::hash_object(ObjectType::Blob, b"target\n")
+            .unwrap()
+            .to_string();
+        assert!(
+            oids.contains(&target_oid),
+            "a valid tracked alias keeps its unlisted target's bytes"
+        );
+        let secret_oid = Oid::hash_object(ObjectType::Blob, b"secret\n")
+            .unwrap()
+            .to_string();
+        assert!(
+            !oids.contains(&secret_oid),
+            "an escaping alias never keeps outside bytes"
+        );
+        let clean_oid = Oid::hash_object(ObjectType::Blob, b"clean\n")
+            .unwrap()
+            .to_string();
+        assert!(oids.contains(&clean_oid));
+        let link_text_oid = Oid::hash_object(ObjectType::Blob, b"ignored/target.txt")
+            .unwrap()
+            .to_string();
+        assert!(
+            !oids.contains(&link_text_oid),
+            "a link's index OID hashes its text, which is not an identity"
+        );
+
+        // The GC clean route also denies a current alias, even one whose
+        // inode and change time still match the index.
+        let victim = tempfile::TempDir::new().unwrap();
+        let victim_repo = init_repo(victim.path());
+        std::fs::write(victim.path().join("victim.txt"), b"0123456789").unwrap();
+        commit_all(&victim_repo, "init");
+        let identity = working_tree_identity(&victim_repo).unwrap();
+        std::fs::rename(
+            victim.path().join("victim.txt"),
+            victim.path().join("real.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("real.txt", victim.path().join("victim.txt")).unwrap();
+        // Age the index out of the racy window, so the recorded stat is old
+        // enough that only the alias veto can deny the clean offer.
+        std::thread::sleep(TRUSTED_LOCAL_TIMESTAMP_TICK * 3);
+        let index_path = victim_repo.path().join("index");
+        filetime::set_file_mtime(&index_path, filetime::FileTime::now()).unwrap();
+        let checkout = crate::contained_read::ContainedRoot::open(victim.path()).unwrap();
+        let written = std::fs::metadata(&index_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let clean = identity
+            .untransformed_clean_oids(&victim_repo, &checkout, ["victim.txt"].into_iter(), written)
+            .unwrap();
+        assert!(
+            !clean.contains_key("victim.txt"),
+            "a current alias gets no clean offer on the GC route: {clean:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: an unexplained healthy-file error must abort the destructive GC scan")]
+    fn gc_aborts_on_an_unexplained_inspection_error() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::create_dir(temp.path().join("spin")).unwrap();
+        std::fs::write(temp.path().join("spin/file.txt"), "data\n").unwrap();
+        commit_all(&repo, "init");
+        // The tracked file's parent becomes a symlink loop: the leaf cannot
+        // be proved to be a link, so the scan must abort rather than drop
+        // the file's bytes.
+        std::fs::remove_dir_all(temp.path().join("spin")).unwrap();
+        std::os::unix::fs::symlink("spin", temp.path().join("spin")).unwrap();
+
+        let error = existing_working_tree_oids(temp.path()).unwrap_err();
+        assert!(
+            error.contains("spin/file.txt"),
+            "an unexplained inspection error aborts with path context: {error}"
+        );
+    }
 }
 
 /// Cache-identity tests on real repositories. The oracles are git2's own
@@ -6232,10 +8161,8 @@ mod working_tree_identity_tests {
         // The production path, `resolve_with_metadata`, answers from the same
         // snapshot and the same verified-clean memo.
         let resolve = |rel: &str| {
-            identity
-                .resolve_with_metadata(&repo, &[rel.to_string()])
-                .unwrap()[rel]
-                .oid
+            let outcomes = resolve_with_contained_root(&identity, &repo, &[rel]);
+            resolved_oid_at(&outcomes, &[rel], rel)
         };
         let modified = |rel: &str| {
             status_file(&repo, Path::new(rel))
@@ -6243,10 +8170,18 @@ mod working_tree_identity_tests {
                 .contains(git2::Status::WT_MODIFIED)
         };
         let committed_oid = blob_oid(committed);
+        let admitted = |oid: Oid| {
+            if STAT_CLEAN_INDEX_ADMISSION {
+                (Some(oid), Some(oid))
+            } else {
+                (None, None)
+            }
+        };
 
-        assert_eq!(both("a.rs"), (Some(committed_oid), Some(committed_oid)));
-        // Served again from the verified-clean memo.
-        assert_eq!(both("a.rs"), (Some(committed_oid), Some(committed_oid)));
+        assert_eq!(both("a.rs"), admitted(committed_oid));
+        // Served again from the verified-clean memo where the platform admits
+        // a clean entry.
+        assert_eq!(both("a.rs"), admitted(committed_oid));
 
         // A different size alone stops the fast path, even with the recorded
         // mtime and a path already in the verified-clean memo.
@@ -6262,9 +8197,12 @@ mod working_tree_identity_tests {
         write_file(&file, b"fn z() {}\n", 2);
         assert_eq!(both("a.rs"), (None, None));
 
-        // Restoring the bytes and mtime restores the identity.
+        // Restoring the bytes and mtime does not restore the clean shortcut:
+        // the rewrite moved the change time (Pin D2, #14723), so the bytes
+        // are hashed -- the resolution is the same OID because the bytes are
+        // genuinely the committed ones.
         write_file(&file, committed, 0);
-        assert_eq!(both("a.rs"), (Some(committed_oid), Some(committed_oid)));
+        assert_eq!(both("a.rs"), (None, None));
         assert_eq!(resolve("a.rs"), committed_oid);
 
         // A same-size edit that keeps the whole-second mtime but changes the
@@ -6300,20 +8238,16 @@ mod working_tree_identity_tests {
             );
         }
 
-        // Racy case: a same-size edit that restores the mtime is invisible to
-        // the stat check, so the snapshot still serves the old OID. The
-        // caller-supplied invalidation is the remedy and applies per path.
+        // A same-size edit that restores the mtime used to be invisible to
+        // the stat check. Under Pin D2 (#14723) the moved change time convicts
+        // it, so the snapshot declines and hashes instead of serving the old
+        // OID. Caller-supplied invalidation applies per path as before.
         write_file(&file, b"fn z() {}\n", 0);
-        assert_eq!(both("a.rs"), (Some(committed_oid), Some(committed_oid)));
+        assert_eq!(both("a.rs"), (None, None));
+        assert_eq!(resolve("a.rs"), blob_oid(b"fn z() {}\n"));
         identity.invalidate_paths(["a.rs".to_string()]);
         assert_eq!(both("a.rs"), (None, None));
-        assert_eq!(
-            both("other.rs"),
-            (
-                Some(blob_oid(b"fn o() {}\n")),
-                Some(blob_oid(b"fn o() {}\n"))
-            )
-        );
+        assert_eq!(both("other.rs"), admitted(blob_oid(b"fn o() {}\n")));
 
         // Missing and untracked paths have no index identity.
         write_file(&temp.path().join("new.rs"), b"fn n() {}\n", 0);
@@ -6371,7 +8305,16 @@ mod working_tree_identity_tests {
         let abs = |rel: &str| temp.path().join(rel);
 
         // Transformed or unverifiable: the checked form declines (the caller
-        // must hash the visible bytes), the stat form still names the index OID.
+        // must hash the visible bytes). Both forms admit an index OID only
+        // where the platform can prove the entry's change time and inode
+        // (Unix); elsewhere they decline and every file is hashed.
+        let admitted = |index: Oid| {
+            if STAT_CLEAN_INDEX_ADMISSION {
+                Some(index)
+            } else {
+                None
+            }
+        };
         for (rel, index) in [
             ("eol.cs", eol_oid),
             ("filtered.txt", blob_oid(b"hello\n")),
@@ -6384,13 +8327,13 @@ mod working_tree_identity_tests {
             );
             assert_eq!(
                 identity.stat_clean_index_oid(rel, &abs(rel)),
-                Some(index),
+                admitted(index),
                 "{rel}"
             );
         }
         assert_eq!(
             identity.clean_index_oid(&repo, "plain.txt", &abs("plain.txt")),
-            Some(blob_oid(b"plain\n"))
+            admitted(blob_oid(b"plain\n"))
         );
     }
 
@@ -6452,18 +8395,25 @@ mod working_tree_identity_tests {
         }
 
         let identity = working_tree_identity(&repo).unwrap();
-        let rels: Vec<String> = cases.iter().map(|(rel, _, _)| rel.to_string()).collect();
-        let resolved = identity.resolve_with_metadata(&repo, &rels).unwrap();
+        let rels: Vec<&str> = cases.iter().map(|(rel, _, _)| *rel).collect();
+        let resolved = resolve_with_contained_root(&identity, &repo, &rels);
         for (rel, committed, visible) in &cases {
             let abs = temp.path().join(rel);
-            // The scan saw the path clean with a matching stat, so the index
-            // fast path was available to every resolver below.
+            // The scan saw the path clean with a matching stat, so where the
+            // platform can prove the entry's change time and inode (Unix) the
+            // index fast path was available to every resolver below. Elsewhere
+            // every path is hashed and the visible bytes still win.
+            let stat_form = if STAT_CLEAN_INDEX_ADMISSION {
+                Some(blob_oid(committed))
+            } else {
+                None
+            };
+            assert_eq!(identity.stat_clean_index_oid(rel, &abs), stat_form, "{rel}");
             assert_eq!(
-                identity.stat_clean_index_oid(rel, &abs),
-                Some(blob_oid(committed)),
+                resolved_oid_at(&resolved, &rels, rel),
+                blob_oid(visible),
                 "{rel}"
             );
-            assert_eq!(resolved[*rel].oid, blob_oid(visible), "{rel}");
             assert_eq!(identity.clean_index_oid(&repo, rel, &abs), None, "{rel}");
         }
     }
@@ -6638,5 +8588,93 @@ mod working_tree_identity_tests {
         Repository::init_bare(&bare).unwrap();
         assert!(has_object_database(&bare));
         assert!(discover(&bare).is_none());
+    }
+
+    #[test]
+    #[hardwon(
+        "#14723: a file removed between pre-stat and open reported Absent instead of Unstable"
+    )]
+    fn hash_working_file_reports_unstable_when_file_vanishes_before_open() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root_path = temp.path().canonicalize().unwrap();
+        let target = root_path.join("vanish.rs");
+        std::fs::write(&target, b"fn vanish() {}\n").unwrap();
+        let root = crate::contained_read::ContainedRoot::open(&root_path).unwrap();
+        let target_for_hook = target.clone();
+        BEFORE_WORKING_TREE_HASH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&target_for_hook).unwrap();
+            }));
+        });
+        let outcome = contained_working_tree_file_outcome(&root, Path::new("vanish.rs")).unwrap();
+        assert!(
+            matches!(outcome, LiveOidOutcome::Unstable),
+            "vanishing between pre-stat and open must report Unstable, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14723: replacing a parent directory with a regular file before post-stat aborted hashing instead of reporting Unstable"
+    )]
+    fn hash_working_file_reports_unstable_when_parent_becomes_file_before_post_stat() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root_path = temp.path().canonicalize().unwrap();
+        let parent = root_path.join("dir");
+        std::fs::create_dir(&parent).unwrap();
+        let target = parent.join("child.rs");
+        std::fs::write(&target, b"fn child() {}\n").unwrap();
+        let root = crate::contained_read::ContainedRoot::open(&root_path).unwrap();
+        let parent_for_hook = parent.clone();
+        let target_for_hook = target.clone();
+        BEFORE_POST_STAT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&target_for_hook).unwrap();
+                std::fs::remove_dir(&parent_for_hook).unwrap();
+                std::fs::write(&parent_for_hook, b"now a regular file").unwrap();
+            }));
+        });
+        let outcome =
+            contained_working_tree_file_outcome(&root, Path::new("dir/child.rs")).unwrap();
+        assert!(
+            matches!(outcome, LiveOidOutcome::Unstable),
+            "parent replaced by regular file before post-stat must report Unstable, got {outcome:?}"
+        );
+        // A subsequent point observation against the already-replaced parent
+        // observes NotADirectory on initial stat and classifies it as Absent,
+        // matching batch resolution.
+        let after = contained_working_tree_file_outcome(&root, Path::new("dir/child.rs")).unwrap();
+        assert!(
+            matches!(after, LiveOidOutcome::Absent),
+            "non-directory ancestor on initial point stat must report Absent, got {after:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14723: destructive GC skipped an unstable live file rewrite instead of aborting collection"
+    )]
+    fn existing_working_tree_oids_aborts_when_file_is_unstable() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root_path = temp.path().canonicalize().unwrap();
+        let repo = init_repo(&root_path);
+        let tracked = root_path.join("live.rs");
+        write_file(&tracked, b"fn v1() {}\n", 0);
+        commit_all(&repo, "init");
+        // Dirty the tracked file so GC takes the byte-hashing path, then
+        // rewrite it between hash and post-stat to trigger UnstableWorkingTreeFile.
+        write_file(&tracked, b"fn v2_dirty() {}\n", 10);
+        let tracked_for_hook = tracked.clone();
+        BEFORE_POST_STAT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&tracked_for_hook, b"fn v3_rewritten_during_gc() {}\n").unwrap();
+            }));
+        });
+        let err = existing_working_tree_oids(&root_path)
+            .expect_err("unstable rewrite during destructive GC must abort the scan");
+        assert!(
+            err.contains("live.rs"),
+            "GC abort error should name the unstable path, got: {err}"
+        );
     }
 }

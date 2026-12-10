@@ -101,6 +101,25 @@ pub(crate) fn compose_taint_policy(
         })
         .collect::<Result<Vec<_>, CompositionError>>()?;
     let entry_points = select_entry_points(policy_id, &spec.entry_points, &universe, limits)?;
+    let execution_roots = spec
+        .entry_points
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.binding, TaintEntryPointBinding::ExecutionRoot))
+        .map(|entry| {
+            Ok(ResolvedTaintExecutionRoot {
+                identity: ResolvedEndpointIdentity::Local {
+                    policy_id: policy_id.clone(),
+                    entry_id: entry.id.clone(),
+                },
+                selector_path: PolicySelectorPath::new(taint_entry_selector_path(
+                    segments.entry_points,
+                    entry.id.as_str(),
+                ))
+                .map_err(|error| CompositionError::LoadedModel(error.to_string()))?,
+            })
+        })
+        .collect::<Result<Vec<_>, CompositionError>>()?;
     let transforms = compose_auxiliary_set(
         policy_id,
         &spec.transforms,
@@ -207,6 +226,7 @@ pub(crate) fn compose_taint_policy(
         combinations.combinations,
         barriers,
     );
+    resolved_spec.execution_roots = execution_roots;
     resolved_spec.guard_barriers = spec
         .guards
         .barriers
@@ -480,14 +500,14 @@ fn validate_endpoint_model(
     taint: &EndpointTaintSemantics,
     dependency: &ResolvedEndpointDependency,
 ) -> Result<(), CompositionError> {
-    if dependency.model.display_name != display_name
-        || dependency.model.categories != categories
-        || &dependency.model.binding != binding
-        || dependency.model.taint.as_ref() != Some(taint)
-        || !dependency.model.supersedes.is_empty()
+    if dependency.model().display_name != display_name
+        || dependency.model().categories != categories
+        || &dependency.model().binding != binding
+        || dependency.model().taint.as_ref() != Some(taint)
+        || !dependency.model().supersedes.is_empty()
     {
         return Err(CompositionError::EndpointHashCollision {
-            identity: dependency.identity.clone(),
+            identity: dependency.identity().clone(),
         });
     }
     Ok(())
@@ -498,11 +518,11 @@ fn resolved_taint_endpoint<D>(
     definition: D,
 ) -> ResolvedTaintEndpoint<D> {
     ResolvedTaintEndpoint::new(
-        dependency.identity.clone(),
-        dependency.semantic_hash,
-        dependency.analysis_projection_hash,
+        dependency.identity().clone(),
+        dependency.semantic_hash(),
+        dependency.analysis_projection_hash(),
         definition,
-        dependency.origins.clone(),
+        dependency.origins().to_vec(),
     )
 }
 
@@ -513,11 +533,11 @@ fn resolved_source_from_dependency(
         labels,
         threat_model,
         evidence,
-    }) = &dependency.model.taint
+    }) = &dependency.model().taint
     else {
         return Err(
             CompositionError::EndpointMissingOrMismatchedTaintSemantics {
-                identity: dependency.identity.clone(),
+                identity: dependency.identity().clone(),
                 expected: EndpointRole::Source,
             },
         );
@@ -525,10 +545,10 @@ fn resolved_source_from_dependency(
     Ok(resolved_taint_endpoint(
         dependency,
         ResolvedTaintSourceDefinition {
-            display_name: dependency.model.display_name.clone(),
-            categories: dependency.model.categories.clone(),
-            selector_path: dependency.selector_path.clone(),
-            bind: crate::catalog::endpoint_binding_to_port(&dependency.model.binding),
+            display_name: dependency.model().display_name.clone(),
+            categories: dependency.model().categories.clone(),
+            selector_path: dependency.selector_path().clone(),
+            bind: crate::catalog::endpoint_binding_to_port(&dependency.model().binding),
             labels: labels.clone(),
             threat_model: *threat_model,
             evidence: evidence.clone(),
@@ -543,11 +563,11 @@ fn resolved_sink_from_dependency(
         accepts,
         tags,
         impacts,
-    }) = &dependency.model.taint
+    }) = &dependency.model().taint
     else {
         return Err(
             CompositionError::EndpointMissingOrMismatchedTaintSemantics {
-                identity: dependency.identity.clone(),
+                identity: dependency.identity().clone(),
                 expected: EndpointRole::Sink,
             },
         );
@@ -555,10 +575,12 @@ fn resolved_sink_from_dependency(
     Ok(resolved_taint_endpoint(
         dependency,
         ResolvedTaintSinkDefinition {
-            display_name: dependency.model.display_name.clone(),
-            categories: dependency.model.categories.clone(),
-            selector_path: dependency.selector_path.clone(),
-            dangerous_operand: crate::catalog::endpoint_binding_to_port(&dependency.model.binding),
+            display_name: dependency.model().display_name.clone(),
+            categories: dependency.model().categories.clone(),
+            selector_path: dependency.selector_path().clone(),
+            dangerous_operand: crate::catalog::endpoint_binding_to_port(
+                &dependency.model().binding,
+            ),
             accepts: accepts.clone(),
             tags: tags.clone(),
             impacts: impacts.clone(),
@@ -710,6 +732,12 @@ fn select_entry_points(
     }
     set.entries
         .iter()
+        .filter(|entry| {
+            matches!(
+                entry.binding,
+                TaintEntryPointBinding::ParameterSource { .. }
+            )
+        })
         .map(|entry| {
             let identity = ResolvedEndpointIdentity::Local {
                 policy_id: policy_id.clone(),
@@ -920,19 +948,19 @@ fn merge_manifests(
 ) -> Result<Vec<ResolvedMatchDirectoryManifest>, CompositionError> {
     let mut by_path: HashMap<_, ResolvedMatchDirectoryManifest> = HashMap::new();
     for manifest in manifests {
-        if let Some(existing) = by_path.get(&manifest.path) {
-            if existing.semantic_hash != manifest.semantic_hash {
+        if let Some(existing) = by_path.get(manifest.path()) {
+            if existing.semantic_hash() != manifest.semantic_hash() {
                 return Err(CompositionError::LoadedModel(format!(
                     "match manifest path {} resolves to conflicting hashes",
-                    manifest.path
+                    manifest.path()
                 )));
             }
             continue;
         }
-        by_path.insert(manifest.path.clone(), manifest);
+        by_path.insert(manifest.path().clone(), manifest);
     }
     let mut result: Vec<_> = by_path.into_values().collect();
-    result.sort_by(|left, right| left.path.cmp(&right.path));
+    result.sort_by(|left, right| left.path().cmp(right.path()));
     Ok(result)
 }
 
@@ -952,7 +980,7 @@ mod tests {
     use super::*;
     use crate::test_support::inline_match_selector as selector;
     use brokk_bifrost_analysis::schema_version::{SchemaVersionOrigin, SchemaVersionResolution};
-    use brokk_bifrost_rql::structural::SCHEMA_VERSION;
+    use brokk_bifrost_rql_api::query::SCHEMA_VERSION;
 
     fn source(id: &str) -> TaintSourceSpec {
         crate::test_support::taint_source_spec(id, &format!("source {id}"), id, "user-controlled")

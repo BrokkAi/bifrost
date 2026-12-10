@@ -1,5 +1,12 @@
 //! Request-local Go carrier proofs from the selected native type frontier.
 
+const BUDGET_STOP: brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason =
+    brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason::OperationalStop {
+        cause: brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget,
+    };
+
+use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -24,9 +31,7 @@ use super::GoAnalyzer;
 use super::native_points::{GoNativePointRequest, GoNativePointRequestOpen};
 use super::type_identity_proof::{CarrierType, ObservedCarrierType, go_selected_carrier_type};
 use ValueTypeBarrierDecision::{ProvenNonMatch, Undecided};
-use ValueTypeBarrierReason::{
-    BudgetExceeded, Cancelled, IncompleteType, UnavailableObservation, UnknownType,
-};
+use ValueTypeBarrierReason::{Cancelled, IncompleteType, UnavailableObservation, UnknownType};
 
 struct DeclaredCarrierSyntax {
     file: ProjectFile,
@@ -38,8 +43,7 @@ struct DeclaredCarrierSyntax {
 
 struct GoBarrierContext<'a> {
     analyzer: &'a dyn IAnalyzer,
-    snapshot:
-        Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     state: brokk_bifrost_analysis::analyzer::workspace_authority::CaptureScopedMemo<
         GoBarrierState<'a>,
     >,
@@ -58,7 +62,7 @@ struct GoBarrierState<'a> {
 pub(crate) fn open(analyzer: &dyn IAnalyzer) -> Box<dyn ValueTypeBarrierContext + '_> {
     Box::new(GoBarrierContext {
         analyzer,
-        snapshot: super::selected_go_model_snapshot(analyzer),
+        semantic_model_input: SemanticModelInput::capture(analyzer),
         state: brokk_bifrost_analysis::analyzer::workspace_authority::CaptureScopedMemo::new(
             GoBarrierState {
                 analyzer,
@@ -80,7 +84,10 @@ impl ValueTypeBarrierContext for GoBarrierContext<'_> {
         observation: &BarrierObservation,
         request: &mut SemanticRequest<'_>,
     ) -> Result<ObservedValueType, SemanticProviderError> {
-        let _model_scope = match brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_compatible_selected_model_snapshot(self.analyzer, self.snapshot.clone()) {
+        let _model_scope = match AnalyzerQueryScope::with_compatible_semantic_model_input(
+            self.analyzer,
+            self.semantic_model_input.clone(),
+        ) {
             Ok(scope) => scope,
             Err(_) => return Ok(ObservedValueType::Undecided(IncompleteType)),
         };
@@ -96,7 +103,10 @@ impl ValueTypeBarrierContext for GoBarrierContext<'_> {
         predicate: ValueTypePredicate,
         request: &mut SemanticRequest<'_>,
     ) -> Result<ValueTypeBarrierDecision, SemanticProviderError> {
-        let _model_scope = match brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_compatible_selected_model_snapshot(self.analyzer, self.snapshot.clone()) {
+        let _model_scope = match AnalyzerQueryScope::with_compatible_semantic_model_input(
+            self.analyzer,
+            self.semantic_model_input.clone(),
+        ) {
             Ok(scope) => scope,
             Err(_) => return Ok(Undecided(IncompleteType)),
         };
@@ -155,7 +165,7 @@ impl GoBarrierState<'_> {
                 break ObservedValueType::Undecided(Cancelled);
             }
             if !request.charge_execution_traversal(1) {
-                break ObservedValueType::Undecided(BudgetExceeded);
+                break ObservedValueType::Undecided(BUDGET_STOP);
             }
             let prepared = match prepare_value_type_barrier_source(
                 &self.go.inner,
@@ -234,7 +244,9 @@ impl GoBarrierState<'_> {
                 }
             }
         };
-        self.observed.borrow_mut().insert(value, answer.clone());
+        if !matches!(answer, ObservedValueType::Undecided(reason) if reason.is_operational()) {
+            self.observed.borrow_mut().insert(value, answer.clone());
+        }
         Ok(answer)
     }
 
@@ -259,10 +271,10 @@ impl GoBarrierState<'_> {
         // The native receiver budget is fixed for this request. Never retry a
         // refused proof just because another observation warmed native caches.
         if self.native_refusals.borrow().contains(&key) {
-            return Ok(Undecided(BudgetExceeded));
+            return Ok(Undecided(BUDGET_STOP));
         }
         let decision = self.classify_observation(observation, predicate, request)?;
-        if !matches!(decision, Undecided(BudgetExceeded | Cancelled)) {
+        if !matches!(decision, Undecided(reason) if reason.is_operational()) {
             self.decisions.borrow_mut().insert(key, decision);
         }
         Ok(decision)
@@ -337,7 +349,7 @@ impl GoBarrierState<'_> {
         }
         while !matches!(declaration.kind(), "type_spec" | "type_alias") {
             if !request.charge_execution_traversal(1) {
-                return Err(BudgetExceeded);
+                return Err(BUDGET_STOP);
             }
             if request.cancellation.is_cancelled() {
                 return Err(Cancelled);
@@ -444,12 +456,12 @@ impl GoBarrierState<'_> {
         if !request
             .charge_execution_traversal(work.scope_nodes.saturating_add(work.hierarchy_order_steps))
         {
-            return Ok(Err(BudgetExceeded));
+            return Ok(Err(BUDGET_STOP));
         }
         match result {
             BoundedResolution::Cancelled { .. } => return Ok(Err(Cancelled)),
             BoundedResolution::Exceeded { .. } => {
-                return Ok(Err(BudgetExceeded));
+                return Ok(Err(BUDGET_STOP));
             }
             BoundedResolution::Unavailable { .. } => return Ok(Err(IncompleteType)),
             BoundedResolution::Complete { value, .. } => {
@@ -499,7 +511,7 @@ impl GoBarrierState<'_> {
                 return Ok(Undecided(Cancelled));
             }
             if !request.charge_execution_traversal(1) {
-                return Ok(Undecided(BudgetExceeded));
+                return Ok(Undecided(BUDGET_STOP));
             }
             request.budget.charge_work(SemanticWork {
                 events: 1,
@@ -529,7 +541,7 @@ impl GoBarrierState<'_> {
                 })? {
                     Ok(carrier) => carrier,
                     Err(reason) => {
-                        if reason == BudgetExceeded {
+                        if reason == BUDGET_STOP {
                             let value = observation
                                 .point()
                                 .procedure()
@@ -576,6 +588,103 @@ mod memo_tests {
         capture_query_reads,
         workspace_authority::{CaptureScopedMemo, memo_attribution},
     };
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18732: value-type barrier cached an operational syntax stop"
+    )]
+    fn observed_stop_is_transient_within_request() {
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            ObservationPhase, SemanticBudget, SemanticRequest,
+        };
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
+            FORCED_PARSE_STORE_FAILURE_PATHS, FORCED_PARSE_TIMEOUT_PATHS,
+        };
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::cancellation::CancellationToken;
+        struct Guard(
+            &'static std::sync::Mutex<Vec<std::path::PathBuf>>,
+            std::path::PathBuf,
+        );
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().retain(|path| path != &self.1);
+            }
+        }
+        for (fault, expected) in [
+            (&FORCED_PARSE_TIMEOUT_PATHS, "Budget"),
+            (&FORCED_PARSE_STORE_FAILURE_PATHS, "Provider"),
+        ] {
+            let project = crate::inline_project::InlineTestProject::with_language(Language::Go)
+                .file("go.mod", "module example.com/retry\n\ngo 1.22\n")
+                .file(
+                    "main.go",
+                    "package main\nfunc sink(v int) {}\nfunc probe() { sink(1) }\n",
+                )
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let go = GoAnalyzer::new(project.project_dyn());
+            let analyzer: &dyn IAnalyzer = &go;
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let file = project.file("main.go");
+            let artifact = workspace
+                .materialize_program_semantics(&file, &mut request)
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+            let procedure = artifact
+                .procedures()
+                .iter()
+                .find(|p| !p.call_sites().is_empty())
+                .and_then(|p| artifact.procedure_handle(p.id()))
+                .unwrap();
+            let call = &procedure.semantics().call_sites()[0];
+            let observation = BarrierObservation::new(
+                procedure.point_handle(call.point).unwrap(),
+                call.arguments[0].value,
+                ObservationPhase::BeforeEffects,
+            );
+            let state = GoBarrierState {
+                analyzer,
+                go: &go,
+                native: RefCell::new(None),
+                decisions: RefCell::new(HashMap::default()),
+                syntax: RefCell::new(HashMap::default()),
+                native_refusals: RefCell::new(HashSet::default()),
+                observed: RefCell::new(HashMap::default()),
+            };
+            let guard = Guard(fault, file.abs_path());
+            fault.lock().unwrap().push(guard.1.clone());
+            let ((stopped, recovered), ledger) = capture_query_reads(analyzer, || {
+                let stopped = state.observed_type(&observation, &mut request).unwrap();
+                assert!(
+                    state.observed.borrow().is_empty(),
+                    "a stopped observation must not be retained: {stopped:?}"
+                );
+                assert!(state.syntax.borrow().is_empty());
+                drop(guard);
+                let recovered = state.observed_type(&observation, &mut request).unwrap();
+                (stopped, recovered)
+            });
+            assert!(
+                format!("{stopped:?}").contains(&format!("cause: {expected}")),
+                "{stopped:?}"
+            );
+            assert!(!ledger.ambient_verdict().is_content());
+            assert!(
+                !format!("{recovered:?}").contains("OperationalStop"),
+                "{recovered:?}"
+            );
+            assert!(
+                !state.syntax.borrow().is_empty(),
+                "retry reached preparation"
+            );
+        }
+    }
 
     #[test]
     fn barrier_state_refuses_a_foreign_capture() {

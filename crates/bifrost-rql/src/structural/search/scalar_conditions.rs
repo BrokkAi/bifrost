@@ -7,10 +7,12 @@
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
 use brokk_bifrost_core::analyzer::tree_walk::has_child_of_kind as has_direct_token;
-use brokk_bifrost_flow::scalar_state::{
-    ScalarCallEffects, ScalarStateDerivation, ScalarTyping, declared_scalar_seeds, guard_decides,
-    java_scalar_seeds,
-};
+use brokk_bifrost_flow_api::scalar_state::ScalarTyping;
+use brokk_bifrost_flow_lib::scalar_state::ScalarCallEffects;
+use brokk_bifrost_flow_lib::scalar_state::ScalarStateDerivation;
+use brokk_bifrost_flow_lib::scalar_state::declared_scalar_seeds;
+use brokk_bifrost_flow_lib::scalar_state::guard_decides;
+use brokk_bifrost_flow_lib::scalar_state::java_scalar_seeds;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -34,10 +36,10 @@ use crate::analyzer::semantic::{
 };
 use crate::analyzer::{Language, ProjectFile, WorkspaceAnalyzer};
 use crate::cancellation::CancellationToken;
-use brokk_bifrost_flow::flow_state::{
-    cleanup_has_retained_destination, destructor_style_cleanup, gap_has_exit_only_control,
-    points_before_exit_only_exceptions,
-};
+use brokk_bifrost_flow_lib::flow_state::cleanup_has_retained_destination;
+use brokk_bifrost_flow_lib::flow_state::destructor_style_cleanup;
+use brokk_bifrost_flow_lib::flow_state::gap_has_exit_only_control;
+use brokk_bifrost_flow_lib::flow_state::points_before_exit_only_exceptions;
 
 // Language facts augment the predicate/typing table below. A new true entry
 // requires checking the producer, including every by-reference argument form.
@@ -1146,6 +1148,10 @@ trait ConditionSyntax {
         node.kind() == "if_statement"
     }
 
+    fn condition<'tree>(&self, owner: Node<'tree>) -> Option<Node<'tree>> {
+        owner.child_by_field_name("condition")
+    }
+
     fn shape<'tree>(&self, node: Node<'tree>) -> ConditionShape<'tree> {
         c_family_shape(node)
     }
@@ -1171,9 +1177,46 @@ trait ConditionSyntax {
     ) -> Result<Node<'tree>, ScalarConditionGap>;
 }
 
+/// Read only recognized owners; `None` means unsupported owner or language.
+pub(super) fn condition_for_owner<'tree>(
+    language: Language,
+    source: &str,
+    owner: Node<'tree>,
+) -> Option<Option<Node<'tree>>> {
+    fn read<'tree>(
+        syntax: &impl ConditionSyntax,
+        owner: Node<'tree>,
+    ) -> Option<Option<Node<'tree>>> {
+        syntax.is_owner(owner).then(|| syntax.condition(owner))
+    }
+    match language {
+        Language::Java => read(&JavaConditionSyntax, owner),
+        Language::JavaScript | Language::TypeScript => read(&JsTsConditionSyntax, owner),
+        Language::Python => read(&PythonConditionSyntax, owner),
+        Language::CSharp => read(&CSharpConditionSyntax, owner),
+        Language::Rust => read(&RustConditionSyntax, owner),
+        Language::Kotlin => read(&KotlinConditionSyntax, owner),
+        Language::Go => read(
+            &GoConditionSyntax {
+                negation_guards: HashSet::new(),
+            },
+            owner,
+        ),
+        Language::Scala => read(&ScalaConditionSyntax, owner),
+        Language::Cpp => read(&CppConditionSyntax, owner),
+        Language::Php => read(&PhpConditionSyntax, owner),
+        Language::Ruby => read(&RubyConditionSyntax { source }, owner),
+        _ => None,
+    }
+}
+
 struct JavaConditionSyntax;
 
 impl ConditionSyntax for JavaConditionSyntax {
+    fn is_owner(&self, node: Node<'_>) -> bool {
+        matches!(node.kind(), "if_statement" | "ternary_expression")
+    }
+
     fn false_destination<'tree>(
         &self,
         owner: Node<'tree>,
@@ -1210,7 +1253,7 @@ struct CSharpConditionSyntax;
 
 impl ConditionSyntax for CSharpConditionSyntax {
     fn is_owner(&self, node: Node<'_>) -> bool {
-        node.kind() == "if_statement"
+        matches!(node.kind(), "if_statement" | "conditional_expression")
     }
 
     fn shape<'tree>(&self, node: Node<'tree>) -> ConditionShape<'tree> {
@@ -1437,9 +1480,17 @@ impl ConditionSyntax for ScalaConditionSyntax {
 struct PhpConditionSyntax;
 
 impl ConditionSyntax for PhpConditionSyntax {
+    fn is_owner(&self, node: Node<'_>) -> bool {
+        matches!(
+            node.kind(),
+            "if_statement" | "conditional_expression" | "else_if_clause"
+        )
+    }
+
     fn consequence<'tree>(&self, owner: Node<'tree>) -> Result<Node<'tree>, ScalarConditionGap> {
         owner
             .child_by_field_name("body")
+            .or_else(|| (owner.kind() == "conditional_expression").then_some(owner))
             .ok_or(ScalarConditionGap::IncompleteCondition)
     }
 
@@ -1468,6 +1519,25 @@ impl ConditionSyntax for PhpConditionSyntax {
         &self,
         owner: Node<'tree>,
     ) -> Result<Node<'tree>, ScalarConditionGap> {
+        if owner.kind() == "else_if_clause" {
+            let parent = owner
+                .parent()
+                .ok_or(ScalarConditionGap::IncompleteCondition)?;
+            let mut cursor = parent.walk();
+            return match parent
+                .children_by_field_name("alternative", &mut cursor)
+                .find(|alternative| alternative.start_byte() > owner.start_byte())
+            {
+                Some(next) if next.kind() == "else_if_clause" => next
+                    .child_by_field_name("condition")
+                    .ok_or(ScalarConditionGap::IncompleteCondition),
+                Some(next) if next.kind() == "else_clause" => next
+                    .child_by_field_name("body")
+                    .ok_or(ScalarConditionGap::IncompleteCondition),
+                Some(_) => Err(ScalarConditionGap::IncompleteCondition),
+                None => following_statement(parent, "compound_statement"),
+            };
+        }
         match owner.child_by_field_name("alternative") {
             Some(alternative) if alternative.kind() == "else_clause" => alternative
                 .named_child(0)
@@ -1560,8 +1630,32 @@ fn c_family_shape(node: Node<'_>) -> ConditionShape<'_> {
 struct PythonConditionSyntax;
 
 impl ConditionSyntax for PythonConditionSyntax {
+    fn condition<'tree>(&self, owner: Node<'tree>) -> Option<Node<'tree>> {
+        if owner.kind() == "conditional_expression" {
+            if owner.has_error() {
+                return None;
+            }
+            return brokk_bifrost_python::syntax::python_conditional_expression_operands(owner)
+                .map(|parts| parts[1]);
+        }
+        owner.child_by_field_name("condition")
+    }
+
+    fn consequence<'tree>(&self, owner: Node<'tree>) -> Result<Node<'tree>, ScalarConditionGap> {
+        if owner.kind() == "conditional_expression" {
+            return brokk_bifrost_python::syntax::python_conditional_expression_operands(owner)
+                .map(|parts| parts[0])
+                .ok_or(ScalarConditionGap::IncompleteCondition);
+        }
+        owner
+            .child_by_field_name("consequence")
+            .ok_or(ScalarConditionGap::IncompleteCondition)
+    }
     fn is_owner(&self, node: Node<'_>) -> bool {
-        matches!(node.kind(), "if_statement" | "elif_clause")
+        matches!(
+            node.kind(),
+            "if_statement" | "elif_clause" | "conditional_expression"
+        )
     }
 
     fn shape<'tree>(&self, node: Node<'tree>) -> ConditionShape<'tree> {
@@ -1611,6 +1705,11 @@ impl ConditionSyntax for PythonConditionSyntax {
         &self,
         owner: Node<'tree>,
     ) -> Result<Node<'tree>, ScalarConditionGap> {
+        if owner.kind() == "conditional_expression" {
+            return brokk_bifrost_python::syntax::python_conditional_expression_operands(owner)
+                .map(|parts| parts[2])
+                .ok_or(ScalarConditionGap::IncompleteCondition);
+        }
         let statement = if owner.kind() == "elif_clause" {
             owner
                 .parent()
@@ -1830,7 +1929,7 @@ impl ComposedConditions<'_> {
                     return Err(ScalarConditionGap::WorkLimit);
                 }
                 if syntax.is_owner(ancestor)
-                    && let Some(condition) = ancestor.child_by_field_name("condition")
+                    && let Some(condition) = syntax.condition(ancestor)
                     && condition.start_byte() <= start
                     && end <= condition.end_byte()
                 {
@@ -1862,8 +1961,8 @@ impl ComposedConditions<'_> {
             if self.cancellation.is_cancelled() {
                 return Err(ScalarConditionGap::Cancelled);
             }
-            let raw_condition = owner
-                .child_by_field_name("condition")
+            let raw_condition = syntax
+                .condition(owner)
                 .expect("grouped owner has a condition");
             let (condition, leaves) = match composed_leaves(syntax, raw_condition) {
                 Ok(Some(parts)) => parts,
@@ -2156,7 +2255,6 @@ mod gap_relevance_tests {
                 brokk_bifrost_core::text_utils::compute_line_starts(&source),
                 crate::analyzer::LanguageDialect::Standard(Language::Rust),
                 brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceOrigin::Disk,
-                None,
             ));
             let derived = scalar_condition_outcomes(
                 &workspace,
@@ -2271,6 +2369,7 @@ mod gap_relevance_tests {
                 original.kind(),
                 original.source(),
                 original.evidence(),
+                ProcedureSemanticsParts::may_replace_properties(),
             );
             parts.properties = original.properties();
             parts.values = original.values().to_vec();

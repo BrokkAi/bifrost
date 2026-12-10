@@ -1,3 +1,4 @@
+use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
 use brokk_bifrost_core::analyzer::structural::edges::EdgeAxis;
 use brokk_bifrost_core::analyzer::structural::edges::EdgeProvenance;
 use brokk_bifrost_core::analyzer::structural::edges::OwnerRelation;
@@ -32,11 +33,77 @@ pub struct EdgeSite {
     pub enclosing: Option<CodeUnit>,
 }
 
+/// Why one callable receiver cannot yet be assigned to an edge channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactReferenceReceiverGap {
+    MissingOrigin,
+    UnresolvedReceiver,
+    AmbiguousReceiver,
+}
+
+/// The precise cause of withholding one reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithheldReferenceReason {
+    IncompleteBinding,
+    /// The binding is closed, but its callable receiver is undecided, so
+    /// another receiver member may still be reached.
+    UndecidedCallableReceiver,
+    ReceiverAdmission(FactReferenceReceiverGap),
+    /// The reference owner is known, but its relation to the target (for
+    /// example through an unavailable type hierarchy) is not.
+    UnclassifiedOwnerRelation,
+    MissingSiteMetadata,
+    UnknownReferenceOwner,
+    OutOfGraphReferenceOwner,
+    LegacyUnprovenSite,
+}
+
+impl WithheldReferenceReason {
+    pub fn edge_reason(self) -> EdgeIncompleteReason {
+        match self {
+            Self::IncompleteBinding
+            | Self::UndecidedCallableReceiver
+            | Self::LegacyUnprovenSite => EdgeIncompleteReason::ForwardResolutionIncomplete,
+            Self::ReceiverAdmission(_) | Self::UnclassifiedOwnerRelation => {
+                EdgeIncompleteReason::ForwardAdmissionIncomplete
+            }
+            Self::MissingSiteMetadata => EdgeIncompleteReason::ForwardMetadataIncomplete,
+            Self::UnknownReferenceOwner | Self::OutOfGraphReferenceOwner => {
+                EdgeIncompleteReason::AxisUnsupported(EdgeAxis::OwnerClassification)
+            }
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::IncompleteBinding => "The reference binding is incomplete.",
+            Self::UndecidedCallableReceiver => "The callable receiver is undecided.",
+            Self::UnclassifiedOwnerRelation => {
+                "The relation between the reference owner and the target is unknown."
+            }
+            Self::ReceiverAdmission(FactReferenceReceiverGap::MissingOrigin) => {
+                "The receiver origin is missing."
+            }
+            Self::ReceiverAdmission(FactReferenceReceiverGap::UnresolvedReceiver) => {
+                "The receiver is unresolved."
+            }
+            Self::ReceiverAdmission(FactReferenceReceiverGap::AmbiguousReceiver) => {
+                "The receiver is ambiguous."
+            }
+            Self::MissingSiteMetadata => "The reference site metadata is missing.",
+            Self::UnknownReferenceOwner => "The reference owner is unknown.",
+            Self::OutOfGraphReferenceOwner => "The reference owner is outside the graph.",
+            Self::LegacyUnprovenSite => "The legacy resolver could not prove the reference target.",
+        }
+    }
+}
+
 /// A possible inbound reference whose edge was withheld by projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WithheldReference {
     pub site: EdgeSite,
     pub callee: WithheldCallee,
+    pub reason: WithheldReferenceReason,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,9 +297,8 @@ pub enum EdgeIncompleteReason {
     /// The native selected source could not prove that it enumerated every
     /// reference occurrence in the requested snapshot.
     ReferenceEnumerationIncomplete,
-    /// One admitted native reference retained an open binding, so omitted
-    /// target edges may still exist even though every retained target remains
-    /// available as unproven inventory.
+    /// A reference has an open binding or a legacy site has an unproven
+    /// target, so omitted target edges may still exist.
     ForwardResolutionIncomplete,
     /// One native reference retained an open receiver/admission boundary, so
     /// its known channels remain available but another graph channel may
@@ -247,6 +313,8 @@ pub enum EdgeIncompleteReason {
     /// A selected native inverse index retained an open binding, so a target's
     /// indexed incoming rows may omit additional references.
     InverseIndexResolutionIncomplete,
+    /// A Rust reverse candidate is outside every selected compiling crate.
+    RustUnownedReverseCaller,
     /// One persisted gap site kept a selected inverse index's reference
     /// inventory open. It accompanies `InverseIndexResolutionIncomplete` and
     /// names the typed gap reason, the site's file and line, and the macro
@@ -272,6 +340,73 @@ pub enum EdgeIncompleteReason {
     /// The target declaration is inactive under the selected Rust `#[cfg(...)]`
     /// configuration, so callers under that configuration were not enumerated.
     InactiveCfgTarget(InactiveCfgSite),
+}
+
+impl EdgeIncompleteReason {
+    /// Stable snake_case name of the reason, without its data.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::AxisUnsupported(_) => "axis_unsupported",
+            Self::NoStructuralAdapter => "no_structural_adapter",
+            Self::UsageListingTruncated => "usage_listing_truncated",
+            Self::UsageAnalysisFailed { .. } => "usage_analysis_failed",
+            Self::Cancelled => "cancelled",
+            Self::TimeBudgetExceeded => "time_budget",
+            Self::ReceiverBudgetExhausted => "receiver_budget",
+            Self::OccurrenceRowsIncomplete { .. } => "occurrence_rows_incomplete",
+            Self::ReferenceEnumerationIncomplete => "reference_enumeration_incomplete",
+            Self::ForwardResolutionIncomplete => "forward_resolution_incomplete",
+            Self::ForwardAdmissionIncomplete => "forward_admission_incomplete",
+            Self::ForwardMetadataIncomplete => "forward_metadata_incomplete",
+            Self::InverseIndexReferenceEnumerationIncomplete => {
+                "inverse_index_reference_enumeration_incomplete"
+            }
+            Self::RustUnownedReverseCaller => "rust_unowned_reverse_caller",
+            Self::InverseIndexResolutionIncomplete => "inverse_index_resolution_incomplete",
+            Self::InverseIndexOpenSite(_) => "inverse_index_open_site",
+            Self::InverseIndexQueryObligationsOutstanding => {
+                "inverse_index_query_obligations_outstanding"
+            }
+            Self::InverseIndexAdmissionIncomplete => "inverse_index_admission_incomplete",
+            Self::InverseIndexMetadataIncomplete => "inverse_index_metadata_incomplete",
+            Self::InverseIndexTargetUncovered => "inverse_index_target_uncovered",
+            Self::SelectedInverseIndexUnavailable { .. } => "selected_inverse_index_unavailable",
+            Self::InactiveCfgTarget(_) => "inactive_cfg_target",
+        }
+    }
+
+    /// Why a rerun could change this reason, or `None` when the reason is a
+    /// deterministic property of the content (an unsupported axis, an inactive
+    /// cfg target, a candidate no selected crate compiles). Every other reason
+    /// is operational, so an unaudited reason fails closed.
+    pub fn execution_cause(&self) -> Option<DerivationExecutionCause> {
+        match self {
+            Self::AxisUnsupported(_)
+            | Self::RustUnownedReverseCaller
+            | Self::InactiveCfgTarget(_) => None,
+            Self::Cancelled => Some(DerivationExecutionCause::Cancelled),
+            Self::UsageListingTruncated
+            | Self::TimeBudgetExceeded
+            | Self::ReceiverBudgetExhausted => Some(DerivationExecutionCause::Budget),
+            Self::NoStructuralAdapter
+            | Self::UsageAnalysisFailed { .. }
+            | Self::OccurrenceRowsIncomplete { .. }
+            | Self::ReferenceEnumerationIncomplete
+            | Self::ForwardResolutionIncomplete
+            | Self::ForwardAdmissionIncomplete
+            | Self::ForwardMetadataIncomplete
+            | Self::InverseIndexReferenceEnumerationIncomplete
+            | Self::InverseIndexResolutionIncomplete
+            | Self::InverseIndexOpenSite(_)
+            | Self::InverseIndexQueryObligationsOutstanding
+            | Self::InverseIndexAdmissionIncomplete
+            | Self::InverseIndexMetadataIncomplete
+            | Self::InverseIndexTargetUncovered
+            | Self::SelectedInverseIndexUnavailable { .. } => {
+                Some(DerivationExecutionCause::Provider)
+            }
+        }
+    }
 }
 
 /// Which axes this derivation layer answers.
@@ -323,6 +458,7 @@ impl EdgeCompleteness {
                 ),
                 EdgeIncompleteReason::InverseIndexReferenceEnumerationIncomplete
                 | EdgeIncompleteReason::InverseIndexResolutionIncomplete
+                | EdgeIncompleteReason::RustUnownedReverseCaller
                 | EdgeIncompleteReason::InverseIndexOpenSite(_)
                 | EdgeIncompleteReason::InverseIndexQueryObligationsOutstanding
                 | EdgeIncompleteReason::InverseIndexAdmissionIncomplete
@@ -352,4 +488,145 @@ impl EdgeCompleteness {
 #[doc(hidden)]
 pub fn is_same_owner_member_reference(relation: OwnerRelation, target: &CodeUnit) -> bool {
     relation == OwnerRelation::SameOwner && target.fq().namespace_prefix().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new variant fails to compile here until it is given an index, and the
+    /// table below fails until it holds that many rows.
+    fn ordinal(reason: &EdgeIncompleteReason) -> usize {
+        match reason {
+            EdgeIncompleteReason::AxisUnsupported(_) => 0,
+            EdgeIncompleteReason::NoStructuralAdapter => 1,
+            EdgeIncompleteReason::UsageListingTruncated => 2,
+            EdgeIncompleteReason::UsageAnalysisFailed { .. } => 3,
+            EdgeIncompleteReason::Cancelled => 4,
+            EdgeIncompleteReason::TimeBudgetExceeded => 5,
+            EdgeIncompleteReason::ReceiverBudgetExhausted => 6,
+            EdgeIncompleteReason::OccurrenceRowsIncomplete { .. } => 7,
+            EdgeIncompleteReason::ReferenceEnumerationIncomplete => 8,
+            EdgeIncompleteReason::ForwardResolutionIncomplete => 9,
+            EdgeIncompleteReason::ForwardAdmissionIncomplete => 10,
+            EdgeIncompleteReason::ForwardMetadataIncomplete => 11,
+            EdgeIncompleteReason::InverseIndexReferenceEnumerationIncomplete => 12,
+            EdgeIncompleteReason::InverseIndexResolutionIncomplete => 13,
+            EdgeIncompleteReason::RustUnownedReverseCaller => 14,
+            EdgeIncompleteReason::InverseIndexOpenSite(_) => 15,
+            EdgeIncompleteReason::InverseIndexQueryObligationsOutstanding => 16,
+            EdgeIncompleteReason::InverseIndexAdmissionIncomplete => 17,
+            EdgeIncompleteReason::InverseIndexMetadataIncomplete => 18,
+            EdgeIncompleteReason::InverseIndexTargetUncovered => 19,
+            EdgeIncompleteReason::SelectedInverseIndexUnavailable { .. } => 20,
+            EdgeIncompleteReason::InactiveCfgTarget(_) => 21,
+        }
+    }
+
+    /// Every reason's class, as each reporting surface decided it before
+    /// `execution_cause` existed: `None` is content (edges.rs, the references_of
+    /// partition); the rest are the generic edge arm's causes.
+    #[test]
+    fn execution_cause_of_every_edge_reason() {
+        use DerivationExecutionCause::{Budget, Cancelled, Provider};
+        let open_site = OpenInventorySite {
+            reason_kind: "gap".to_owned(),
+            file: "src/lib.rs".to_owned(),
+            line: 1,
+            macro_name: None,
+        };
+        let cfg_site = InactiveCfgSite {
+            file: "src/lib.rs".to_owned(),
+            line: Some(1),
+            cfg_predicate: "test".to_owned(),
+        };
+        let table = [
+            (
+                EdgeIncompleteReason::AxisUnsupported(EdgeAxis::InverseProjection),
+                None,
+            ),
+            (EdgeIncompleteReason::NoStructuralAdapter, Some(Provider)),
+            (EdgeIncompleteReason::UsageListingTruncated, Some(Budget)),
+            (
+                EdgeIncompleteReason::UsageAnalysisFailed {
+                    reason_kind: String::new(),
+                    reason: String::new(),
+                },
+                Some(Provider),
+            ),
+            (EdgeIncompleteReason::Cancelled, Some(Cancelled)),
+            (EdgeIncompleteReason::TimeBudgetExceeded, Some(Budget)),
+            (EdgeIncompleteReason::ReceiverBudgetExhausted, Some(Budget)),
+            (
+                EdgeIncompleteReason::OccurrenceRowsIncomplete {
+                    uncovered_roles: Vec::new(),
+                },
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::ReferenceEnumerationIncomplete,
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::ForwardResolutionIncomplete,
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::ForwardAdmissionIncomplete,
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::ForwardMetadataIncomplete,
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::InverseIndexReferenceEnumerationIncomplete,
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::InverseIndexResolutionIncomplete,
+                Some(Provider),
+            ),
+            (EdgeIncompleteReason::RustUnownedReverseCaller, None),
+            (
+                EdgeIncompleteReason::InverseIndexOpenSite(open_site),
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::InverseIndexQueryObligationsOutstanding,
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::InverseIndexAdmissionIncomplete,
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::InverseIndexMetadataIncomplete,
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::InverseIndexTargetUncovered,
+                Some(Provider),
+            ),
+            (
+                EdgeIncompleteReason::SelectedInverseIndexUnavailable {
+                    reason_kind: String::new(),
+                    reason: String::new(),
+                },
+                Some(Provider),
+            ),
+            (EdgeIncompleteReason::InactiveCfgTarget(cfg_site), None),
+        ];
+        let mut seen = vec![false; table.len()];
+        for (reason, expected) in &table {
+            let ordinal = ordinal(reason);
+            assert!(!seen[ordinal], "{reason:?} repeats ordinal {ordinal}");
+            seen[ordinal] = true;
+            assert_eq!(reason.execution_cause(), *expected, "{reason:?}");
+        }
+        assert!(
+            seen.iter().all(|seen| *seen),
+            "a variant is missing from the table"
+        );
+    }
 }

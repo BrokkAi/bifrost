@@ -82,7 +82,6 @@ use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_core::analyzer::BoundedDefinitionLookup;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::tree_walk::ParentIndex;
-use brokk_bifrost_core::text_utils::compute_line_starts;
 use brokk_bifrost_jvm::scala::graph::inverted::ScalaProjectTypesSeed;
 use brokk_bifrost_jvm::scala::graph::query::{
     ScalaCatalogBuildError, ScalaFileEligibility, ScalaQueryHitSink, ScalaQueryTargetCatalog,
@@ -264,10 +263,8 @@ impl ScalaWorkspaceSource for ScalaFrontierDispatch<'_> {
 pub(crate) struct PreparedScalaFile {
     pub(crate) file: ProjectFile,
     eligibility: ScalaFileEligibility,
-    source: String,
-    tree: tree_sitter::Tree,
+    parsed: std::sync::Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>,
     class_ranges: ClassRangeIndex,
-    line_starts: Vec<usize>,
 }
 
 /// Read, parse and index the files one frontier scan walks. `keep_source` is
@@ -279,33 +276,41 @@ pub(crate) fn prepare_scala_files(
     files: Vec<(ProjectFile, ScalaFileEligibility)>,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     keep_source: impl Fn(&str) -> bool,
-) -> Vec<PreparedScalaFile> {
+) -> (
+    Vec<PreparedScalaFile>,
+    Vec<brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure>,
+) {
     let mut prepared = Vec::with_capacity(files.len());
+    let mut failures = Vec::new();
     for (file, eligibility) in files {
         if cancellation.is_cancelled() {
             break;
         }
         let Some(source) = analyzer.indexed_source(&file) else {
+            failures.push(brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure::operational(file, "indexed source unavailable"));
             continue;
         };
-        if !keep_source(&source) {
+        if source.is_empty() || !keep_source(&source) {
             continue;
         }
-        let Some(tree) = parse_scala_query_file(scala, &source) else {
-            continue;
+        use brokk_bifrost_core::analyzer::usages::parsed_tree::UsageCandidateParse;
+        let parsed = match parse_scala_query_file(scala, analyzer, &file, source, cancellation) {
+            UsageCandidateParse::Parsed(parsed) => parsed,
+            UsageCandidateParse::Omitted(failure) => {
+                failures.push(failure);
+                continue;
+            }
+            UsageCandidateParse::Cancelled => break,
         };
         let class_ranges = ClassRangeIndex::build(analyzer, &file);
-        let line_starts = compute_line_starts(&source);
         prepared.push(PreparedScalaFile {
             file,
             eligibility,
-            source,
-            tree,
+            parsed,
             class_ranges,
-            line_starts,
         });
     }
-    prepared
+    (prepared, failures)
 }
 
 /// What one file's walk produced, per target.
@@ -413,7 +418,7 @@ impl<'a> ScalaFrontierScan<'a> {
         // per prepared tree and share it across those evaluations.
         let parent_indexes = prepared
             .iter()
-            .map(|item| ParentIndex::new(item.tree.root_node()))
+            .map(|item| ParentIndex::new(item.parsed.tree().root_node()))
             .collect::<Vec<_>>();
         let parent_index_by_file = prepared
             .iter()
@@ -441,9 +446,9 @@ impl<'a> ScalaFrontierScan<'a> {
                     file: &item.file,
                     file_scope_range: Range {
                         start_byte: 0,
-                        end_byte: item.source.len(),
+                        end_byte: item.parsed.source().len(),
                         start_line: 0,
-                        end_line: item.line_starts.len().saturating_sub(1),
+                        end_line: item.parsed.line_starts().len().saturating_sub(1),
                     },
                     realm: realm_languages.map(|languages| ForeignJvmRealm {
                         analyzer,
@@ -455,13 +460,13 @@ impl<'a> ScalaFrontierScan<'a> {
                 let mut observed = budget.empty_like();
                 let mut unproven_hits = BTreeSet::new();
                 let mut sink = ScalaQueryHitSink {
-                    tree: &item.tree,
+                    tree: item.parsed.tree(),
                     analyzer: &dispatch,
                     scala: self.scala,
                     file: &item.file,
-                    source: &item.source,
+                    source: item.parsed.source(),
                     class_ranges: item.class_ranges.clone(),
-                    line_starts: item.line_starts.clone(),
+                    line_starts: item.parsed.line_starts().to_vec(),
                     catalog,
                     eligibility: &item.eligibility,
                     hits: &mut hits,
@@ -481,8 +486,8 @@ impl<'a> ScalaFrontierScan<'a> {
                         &types,
                         &dispatch,
                         &item.file,
-                        &item.source,
-                        &item.tree,
+                        item.parsed.source(),
+                        item.parsed.tree(),
                         item.class_ranges.clone(),
                         &mut sink,
                         Some(self.cancellation),
@@ -596,7 +601,7 @@ impl<'a> UsageQueryResolver<'a> for ScalaQueryResolver<'a> {
         files.sort_by(|(left, _), (right, _)| left.cmp(right));
         let scan_files: Vec<ProjectFile> = files.iter().map(|(file, _)| file.clone()).collect();
         scan.prefetch_file_facts(&scan_files);
-        let prepared_files =
+        let (prepared_files, mut source_failures) =
             prepare_scala_files(analyzer, self.scala, files, cancellation, |_| true);
         let file_results = match scan.scan(
             analyzer,
@@ -651,27 +656,40 @@ impl<'a> UsageQueryResolver<'a> for ScalaQueryResolver<'a> {
                 candidate_files,
                 target,
                 &mut cross,
+                cancellation,
+                &mut source_failures,
             );
             crate::analyzer::usages::kotlin_graph::scan_kotlin_files_for_jvm_type(
                 analyzer,
                 candidate_files,
                 target,
                 &mut cross,
+                cancellation,
+                &mut source_failures,
             );
             hits[0] = cross.hits().clone();
             observed.absorb(cross);
         }
 
         if observed.limit_reached() {
-            return GraphUsageOutcome::Resolved(observed.finish(&overloads[0], 0));
+            return GraphUsageOutcome::source_incomplete(
+                &overloads[0],
+                observed.finish(&overloads[0], 0),
+                source_failures,
+            );
         }
-        let hits_by_overload = overloads.iter().cloned().zip(hits).collect();
-
-        GraphUsageOutcome::Resolved(FuzzyResult::Success {
-            hits_by_overload,
-            unproven_by_overload: HashMap::default(),
-            unproven_total_by_overload: HashMap::default(),
-        })
+        let assembled = brokk_bifrost_core::analyzer::usages::outcome::assemble_overload_usages(
+            overloads.iter().cloned().zip(hits).map(|(target, hits)| {
+                let result = FuzzyResult::success(target.clone(), hits);
+                (target, GraphUsageOutcome::Resolved(result))
+            }),
+            max_usages,
+        );
+        GraphUsageOutcome::source_incomplete(
+            &overloads[0],
+            assembled.into_fuzzy_result(),
+            source_failures,
+        )
     }
 }
 

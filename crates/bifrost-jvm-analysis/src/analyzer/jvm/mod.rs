@@ -13,6 +13,7 @@ pub(crate) mod dependency_discovery;
 pub mod dependency_evidence;
 #[doc(hidden)]
 pub mod external;
+pub(crate) mod field_identity;
 mod gradle_sbt_evidence;
 pub(crate) mod hierarchy;
 pub(crate) mod import_routes;
@@ -20,7 +21,6 @@ pub(crate) mod java_artifact;
 pub(crate) mod jdk_artifact;
 pub(crate) mod jmod_artifact;
 pub(crate) mod kotlin_artifact;
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod native_hierarchy;
 #[doc(hidden)]
 pub mod native_points;
@@ -40,9 +40,9 @@ pub(crate) mod verified_selection;
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProduction;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProduction;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Completeness;
 
@@ -52,11 +52,11 @@ use brokk_bifrost_analysis::analyzer::semantic_model::Visibility;
 
 use brokk_bifrost_core::analyzer::parsed_file::ParsedFile;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::IntrinsicCallType;
 use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_jvm::proof::{
     JvmActiveSemanticModel, JvmModelDisposition, JvmRetainedExternalIndex,
 };
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::IntrinsicCallType;
 
 use crate::analyzer::jvm::external::JvmExternalDeclarationIndex;
 use tree_sitter::{Language, Node, Parser, Tree};
@@ -84,30 +84,7 @@ pub(crate) fn intrinsic_call_type_converts(
     primitive_converts(primitive(source), primitive(target))
 }
 
-pub(crate) fn take_artifact_record(remaining: &mut usize, record_limit_hit: &mut bool) -> bool {
-    if *remaining == 0 {
-        *record_limit_hit = true;
-        return false;
-    }
-    *remaining -= 1;
-    true
-}
-
-pub(crate) fn visibility_from_java_access_flags(
-    public: bool,
-    protected: bool,
-    private: bool,
-) -> Visibility {
-    if public {
-        Visibility::Public
-    } else if protected {
-        Visibility::Protected
-    } else if private {
-        Visibility::Private
-    } else {
-        Visibility::Package
-    }
-}
+pub(crate) use brokk_bifrost_semantic_model::analyzer::semantic_model::java_classfile::take_record as take_artifact_record;
 
 /// Count Java array axes from their structural opening-bracket tokens.
 ///
@@ -127,7 +104,17 @@ pub(crate) fn java_array_dimension_count(dimensions: Node<'_>) -> usize {
 
 // #10572: unchanged JVM artifacts must regenerate distinct class-finality facts.
 // #13800: unchanged source-bearing artifacts must regenerate complete merged packs.
-const JVM_PACK_PRODUCER_VERSION: u32 = 2;
+// #17011: source extraction-loss accounting and hidden-ancestor retention change
+// class-pack facts for an unchanged jar or source zip.
+// #17522: source attachment omits explicit java.lang.Object bound conjuncts so
+// source and binary pack bounds agree.
+// #12428: archive entries whose decoded length disagrees with the ZIP directory
+// are rejected (previously accepted when under the per-entry cap).
+// #17669: same-file direct member types now certify nested source hierarchy.
+// #19009: member identity folds in declared method type-parameter bounds, so
+// bound-only overloads stop sharing one stable id.
+// #19561: correctly bounded nested annotations restore valid class declarations.
+const JVM_PACK_PRODUCER_VERSION: u32 = 14;
 
 pub(crate) fn jvm_pack_producer_version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -144,7 +131,14 @@ pub(crate) fn equivalent_java_type_identity(left: &TypeFact, right: &TypeFact) -
         && left.name == right.name
         && left.type_kind == right.type_kind
         && left.visibility == right.visibility
-        && left.is_abstract == right.is_abstract
+        // Source enum false is unknown: constant bodies may implement an
+        // inherited abstract method. Binary-to-binary checks remain exact.
+        && (left.is_abstract == right.is_abstract
+            || (left.type_kind == brokk_bifrost_analysis::analyzer::semantic_model::TypeKind::Enum
+                && !left.is_abstract
+                && right.is_abstract
+                && matches!(&left.locator, brokk_bifrost_analysis::analyzer::semantic_model::Locator::Source { .. })
+                && matches!(&right.locator, brokk_bifrost_analysis::analyzer::semantic_model::Locator::Artifact { .. })))
         && left.is_sealed == right.is_sealed
         && (left.is_final.is_none() || right.is_final.is_none() || left.is_final == right.is_final)
         && left.type_parameters == right.type_parameters
@@ -153,13 +147,13 @@ pub(crate) fn equivalent_java_type_identity(left: &TypeFact, right: &TypeFact) -
 #[cfg(test)]
 pub(crate) fn jdk_artifact_request(
     path: std::path::PathBuf,
-    artifact_kind: brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind,
+    artifact_kind: brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind,
     version: &str,
     targets: Vec<String>,
-) -> brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProductionRequest {
+) -> brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProductionRequest {
     use brokk_bifrost_analysis::analyzer::semantic_model::ActivationSelector;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProductionRequest;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProductionRequest;
 
     use brokk_bifrost_analysis::analyzer::semantic_model::Compatibility;
 
@@ -209,16 +203,23 @@ pub(crate) fn jdk_artifact_request(
     }
 }
 
+// A central-directory header needs at least 46 bytes; the byte budget bounds
+// pre-allocation independently of the smaller source extraction limit.
+const MAX_SOURCE_ARCHIVE_DIRECTORY_ENTRIES: usize =
+    (java_artifact::MAX_CENTRAL_DIRECTORY_BYTES / 46) as usize;
+
 /// Shared bounded source-JAR walk. Both full producers and the offline name
 /// generator consume these exact entries; extraction warnings never disappear.
+#[allow(clippy::too_many_arguments)]
 fn source_archive_entries(
-    artifact: &brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact,
+    artifact: &brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact,
     extensions: &[&str],
     diagnostic_prefix: &str,
     max_locator_path_bytes: usize,
-    limits: &brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits,
+    limits: &brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
     diagnostics: &mut BoundedProducerDiagnostics,
+    semantic_loss: &mut bool,
 ) -> Result<Vec<(String, String)>, Box<ArtifactProduction>> {
     use crate::analyzer::jvm::java_artifact::MAX_ARCHIVE_ENTRIES;
 
@@ -232,18 +233,92 @@ fn source_archive_entries(
     } else {
         fallback_invalid_code.as_str()
     };
+    let cancelled = || {
+        cancellation.is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
+    };
+    let status = java_artifact::zip_directory_status_seekable(
+        &mut Cursor::new(artifact.bytes()),
+        MAX_SOURCE_ARCHIVE_DIRECTORY_ENTRIES,
+        java_artifact::MAX_CENTRAL_DIRECTORY_BYTES,
+        cancelled,
+    );
+    if status != java_artifact::ZipDirectoryStatus::Valid {
+        let (code, message) = if cancelled() {
+            (
+                "artifact.cancelled",
+                "source archive production was cancelled",
+            )
+        } else if status == java_artifact::ZipDirectoryStatus::Exceeded {
+            (
+                "limit.archive_directory",
+                "source archive central directory exceeds the structural budget",
+            )
+        } else {
+            (invalid_code, "source archive central directory is invalid")
+        };
+        let mut failed = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production(code, message, limits);
+        failed.artifact_sha256 = Some(artifact.sha256().to_owned());
+        return Err(Box::new(failed));
+    }
+    if !java_artifact::zip_raw_directory_matches_seekable(
+        &mut Cursor::new(artifact.bytes()),
+        MAX_SOURCE_ARCHIVE_DIRECTORY_ENTRIES,
+        java_artifact::MAX_CENTRAL_DIRECTORY_BYTES,
+        cancelled,
+    ) {
+        let (code, message) = if cancelled() {
+            (
+                "artifact.cancelled",
+                "source archive production was cancelled",
+            )
+        } else {
+            (
+                invalid_code,
+                "source archive raw central directory is malformed",
+            )
+        };
+        let mut failed = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production(code, message, limits);
+        failed.artifact_sha256 = Some(artifact.sha256().to_owned());
+        return Err(Box::new(failed));
+    }
     let mut archive = zip::ZipArchive::new(Cursor::new(artifact.bytes()))
         .map_err(|_| {
-            brokk_bifrost_semantic::analyzer::semantic_model::producer::failed_artifact_production(
+            let mut failed = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production(
                 invalid_code,
                 "artifact is not a readable ZIP/JAR archive",
                 limits,
-            )
+            );
+            failed.artifact_sha256 = Some(artifact.sha256().to_owned());
+            failed
         })
         .map_err(Box::new)?;
+    if !java_artifact::zip_directory_matches_seekable(
+        &mut Cursor::new(artifact.bytes()),
+        archive.central_directory_start(),
+        archive.len(),
+        MAX_SOURCE_ARCHIVE_DIRECTORY_ENTRIES,
+        java_artifact::MAX_CENTRAL_DIRECTORY_BYTES,
+        cancelled,
+    ) {
+        let (code, message) = if cancelled() {
+            (
+                "artifact.cancelled",
+                "source archive production was cancelled",
+            )
+        } else {
+            (
+                invalid_code,
+                "source archive central directory does not match retained entries",
+            )
+        };
+        let mut failed = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production(code, message, limits);
+        failed.artifact_sha256 = Some(artifact.sha256().to_owned());
+        return Err(Box::new(failed));
+    }
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
+        *semantic_loss = true;
         diagnostics.warning(
             producer_codes::LIMIT_ARCHIVE_ENTRIES.code,
             None,
@@ -254,13 +329,16 @@ fn source_archive_entries(
         if cancellation
             .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
         {
-            return Err(Box::new(brokk_bifrost_semantic::analyzer::semantic_model::producer::failed_artifact_production(
+            let mut failed = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production(
                 "artifact.cancelled",
                 "source archive production was cancelled",
                 limits,
-            )));
+            );
+            failed.artifact_sha256 = Some(artifact.sha256().to_owned());
+            return Err(Box::new(failed));
         }
         let Ok(mut entry) = archive.by_index(index) else {
+            *semantic_loss = true;
             diagnostics.warning(
                 if diagnostic_prefix == "scala" {
                     producer_codes::SCALA_ARCHIVE_ENTRY.code.to_owned()
@@ -275,6 +353,7 @@ fn source_archive_entries(
         let name = match entry.name() {
             Ok(name) => name.into_owned(),
             Err(error) => {
+                *semantic_loss = true;
                 diagnostics.warning(
                     if diagnostic_prefix == "scala" {
                         producer_codes::SCALA_ARCHIVE_ENTRY_NAME.code.to_owned()
@@ -294,6 +373,7 @@ fn source_archive_entries(
             continue;
         }
         if name.len() > max_locator_path_bytes {
+            *semantic_loss = true;
             diagnostics.warning(
                 producer_codes::LIMIT_LOCATOR_PATH.code,
                 None,
@@ -303,6 +383,7 @@ fn source_archive_entries(
         }
         let next_total = total_bytes.saturating_add(entry.size());
         if entry.size() > MAX_SOURCE_ENTRY_BYTES || next_total > MAX_TOTAL_ARCHIVE_BYTES {
+            *semantic_loss = true;
             diagnostics.warning(
                 "limit.archive_bytes",
                 Some(name),
@@ -319,6 +400,7 @@ fn source_archive_entries(
             .is_err()
             || bytes.len() as u64 > MAX_SOURCE_ENTRY_BYTES
         {
+            *semantic_loss = true;
             diagnostics.warning(
                 if diagnostic_prefix == "scala" {
                     producer_codes::SCALA_ARCHIVE_ENTRY_READ.code.to_owned()
@@ -332,15 +414,18 @@ fn source_archive_entries(
         }
         match String::from_utf8(bytes) {
             Ok(source) => entries.push((name, source)),
-            Err(_) => diagnostics.warning(
-                if diagnostic_prefix == "scala" {
-                    producer_codes::SCALA_SOURCE_ENCODING.code.to_owned()
-                } else {
-                    format!("{diagnostic_prefix}.source.encoding")
-                },
-                Some(name),
-                "source entry is not valid UTF-8",
-            ),
+            Err(_) => {
+                *semantic_loss = true;
+                diagnostics.warning(
+                    if diagnostic_prefix == "scala" {
+                        producer_codes::SCALA_SOURCE_ENCODING.code.to_owned()
+                    } else {
+                        format!("{diagnostic_prefix}.source.encoding")
+                    },
+                    Some(name),
+                    "source entry is not valid UTF-8",
+                );
+            }
         }
     }
     entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
@@ -367,14 +452,7 @@ pub(crate) fn parent_index(parsed: &ParsedFile) -> HashMap<CodeUnit, CodeUnit> {
     parents
 }
 
-pub(crate) fn restrict_visibility(declared: Visibility, enclosing: Visibility) -> Visibility {
-    match (declared, enclosing) {
-        (Visibility::Private, _) | (_, Visibility::Private) => Visibility::Private,
-        (Visibility::Package, _) | (_, Visibility::Package) => Visibility::Package,
-        (Visibility::Protected, _) | (_, Visibility::Protected) => Visibility::Protected,
-        _ => Visibility::Public,
-    }
-}
+pub(crate) use brokk_bifrost_semantic_model::analyzer::semantic_model::java_classfile::restrict_visibility;
 
 pub(crate) fn restrict_effective_visibility(
     declared: Visibility,
@@ -413,6 +491,7 @@ pub(crate) fn failed_with_diagnostics(
 ) -> ArtifactProduction {
     let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
     ArtifactProduction {
+        loss_report: Default::default(),
         artifact_sha256: Some(artifact_sha256.to_owned()),
         pack: None,
         completeness: Completeness::Partial,
@@ -535,7 +614,7 @@ impl JvmActiveSemanticModel for JvmOverlayModel<'_> {
                 if let Some(snapshot) = self.analyzer.active_semantic_model_snapshot() {
                     for gap in
                         brokk_bifrost_analysis::analyzer::semantic_model::overlay::dependency_gaps(
-                            &snapshot.active_models().preparation_failures,
+                            snapshot.active_models().preparation_failures(),
                             snapshot.active_models(),
                         )
                     {
@@ -608,7 +687,7 @@ pub(crate) fn native_member_attribution(
     let direct = context.owner_path.len() == 1;
     brokk_bifrost_analysis::analyzer::languages::NativeMemberAttribution {
         dispatch_tier: if context.route_kind
-            == brokk_bifrost_analysis::analyzer::resolution::fact_resolution::FactMemberRouteKind::TypeQualified
+            == brokk_bifrost_resolution::resolution::fact_resolution::FactMemberRouteKind::TypeQualified
         {
             MemberDispatchTier::StaticOrCompanion
         } else if direct {
@@ -626,8 +705,6 @@ pub(crate) fn native_member_attribution(
 }
 
 pub(crate) mod dependency_packs {
-
-    use brokk_bifrost_analysis::analyzer::dependency_support::resolve_dependency_path as resolve_path;
 
     use crate::analyzer::jvm::external::jdk_home_for_dependency;
     use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationEvidence;
@@ -670,20 +747,7 @@ pub(crate) mod dependency_packs {
         }
 
         fn dependency_inputs(&self) -> &'static [&'static str] {
-            // `is_jvm_dependency_input` is the reader-side predicate for the same
-            // inputs; these are its base names.
-            &[
-                "pom.xml",
-                "settings.xml",
-                "build.gradle",
-                "build.gradle.kts",
-                "settings.gradle",
-                "settings.gradle.kts",
-                "gradle.properties",
-                "gradle.lockfile",
-                "libs.versions.toml",
-                "gradle-wrapper.properties",
-            ]
+            super::dependency_discovery::JVM_DEPENDENCY_INPUT_NAMES
         }
 
         fn bounds(&self, config: &AnalyzerConfig) -> DependencyResolverBounds {
@@ -723,7 +787,7 @@ pub(crate) mod dependency_packs {
     /// prepared evidence's artifact digest authorizes later call applicability.
     pub(crate) fn prepared_jdk_artifacts_for_source_bindings(
         config: &AnalyzerConfig,
-        project_root: &Path,
+        host_root: Option<&Path>,
         outcomes: &[DependencyPackEcosystemOutcome],
     ) -> Option<HashMap<PathBuf, SemanticModelActivationEvidence>> {
         let jvm = outcomes
@@ -750,7 +814,14 @@ pub(crate) mod dependency_packs {
         }
         let mut selected = HashMap::default();
         for binding in &config.jvm.standard_library_discovery.source_toolchains {
-            let candidate = resolve_path(project_root, binding.jdk_home());
+            let home = binding.jdk_home();
+            let candidate = if home.is_absolute() {
+                home.to_path_buf()
+            } else if let Some(root) = host_root {
+                root.join(home)
+            } else {
+                continue;
+            };
             if let Ok(home) = std::fs::canonicalize(candidate)
                 && let Some(evidence) = by_home.get(&home)
             {
@@ -762,11 +833,10 @@ pub(crate) mod dependency_packs {
 
     pub(crate) fn configure_dependency_workspace(
         config: &mut AnalyzerConfig,
-        project_root: &Path,
+        project: &dyn brokk_bifrost_analysis::analyzer::Project,
     ) -> Result<(), StoreError> {
-        for binding in
-            crate::analyzer::jvm::toolchains_document::load_source_toolchains(project_root)
-                .map_err(StoreError::new)?
+        for binding in crate::analyzer::jvm::toolchains_document::load_source_toolchains(project)
+            .map_err(StoreError::new)?
         {
             let bindings = &mut config.jvm.standard_library_discovery.source_toolchains;
             if !bindings.contains(&binding) {
@@ -780,5 +850,254 @@ pub(crate) mod dependency_packs {
 #[cfg(test)]
 mod intrinsic_inventory_generator;
 
+#[cfg(test)]
+mod manual_listing_tests;
+
 #[doc(hidden)]
 pub mod native_graph;
+
+#[cfg(test)]
+mod source_archive_limit_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        AuthoredPayload, Completeness, Provenance,
+    };
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::{
+        ArtifactProducerLimits, ExternalArtifactKind, ExternalArtifactPackProducer, ProductionLoss,
+    };
+    use std::io::Write;
+
+    #[test]
+    fn kotlin_and_scala_extract_source_jar_with_optional_zip64_footer() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("zip64-sources.jar");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        for (name, source) in [
+            ("demo/K.kt", "package demo\nclass KotlinInside"),
+            ("demo/S.scala", "package demo\nclass ScalaInside"),
+        ] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(source.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut bytes = std::fs::read(&archive).unwrap();
+        let eocd = bytes.len() - 22;
+        assert_eq!(&bytes[eocd..eocd + 4], b"PK\x05\x06");
+        let directory_size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap());
+        let directory_offset = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap());
+        let tail = bytes.split_off(eocd);
+        let mut record = [0u8; 56];
+        record[..4].copy_from_slice(b"PK\x06\x06");
+        record[4..12].copy_from_slice(&44u64.to_le_bytes());
+        record[12..14].copy_from_slice(&45u16.to_le_bytes());
+        record[14..16].copy_from_slice(&45u16.to_le_bytes());
+        record[24..32].copy_from_slice(&2u64.to_le_bytes());
+        record[32..40].copy_from_slice(&2u64.to_le_bytes());
+        record[40..48].copy_from_slice(&u64::from(directory_size).to_le_bytes());
+        record[48..56].copy_from_slice(&u64::from(directory_offset).to_le_bytes());
+        bytes.extend_from_slice(&record);
+        let mut locator = [0u8; 20];
+        locator[..4].copy_from_slice(b"PK\x06\x07");
+        locator[8..16].copy_from_slice(&(eocd as u64).to_le_bytes());
+        locator[16..20].copy_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&locator);
+        bytes.extend_from_slice(&tail);
+        std::fs::write(&archive, &bytes).unwrap();
+        let request = |kind, language| {
+            brokk_bifrost_analysis::test_support::jvm_source_jar_request(
+                archive.clone(),
+                kind,
+                "test.optional-zip64",
+                language,
+                "test:library",
+                "1.0.0",
+                Vec::new(),
+                Provenance {
+                    rust_artifact_approximation: None,
+                    source: "fixture".into(),
+                    revision: None,
+                },
+            )
+        };
+        let limits = ArtifactProducerLimits::default();
+        for (production, expected) in [
+            (
+                kotlin_artifact::KotlinSourceJarPackProducer.produce_exact_artifact(
+                    &request(ExternalArtifactKind::KotlinSourceJar, "kotlin"),
+                    &limits,
+                ),
+                "demo.KotlinInside",
+            ),
+            (
+                scala_artifact::ScalaSourceJarPackProducer.produce_exact_artifact(
+                    &request(ExternalArtifactKind::ScalaSourceJar, "scala"),
+                    &limits,
+                ),
+                "demo.ScalaInside",
+            ),
+        ] {
+            let pack = production
+                .pack
+                .expect("optional ZIP64 source archive is accepted");
+            assert!(pack.shards.iter().any(|shard| match &shard.payload {
+                AuthoredPayload::DeclarationFacts { types, .. } =>
+                    types.iter().any(|ty| ty.name == expected),
+                _ => false,
+            }));
+        }
+        // An otherwise well-formed footer that disagrees with the writer's
+        // classic directory metadata must fail before declaration selection.
+        bytes[eocd + 40] ^= 1;
+        std::fs::write(&archive, bytes).unwrap();
+        assert!(
+            kotlin_artifact::KotlinSourceJarPackProducer
+                .produce_exact_artifact(
+                    &request(ExternalArtifactKind::KotlinSourceJar, "kotlin"),
+                    &limits
+                )
+                .pack
+                .is_none()
+        );
+        assert!(
+            scala_artifact::ScalaSourceJarPackProducer
+                .produce_exact_artifact(
+                    &request(ExternalArtifactKind::ScalaSourceJar, "scala"),
+                    &limits
+                )
+                .pack
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn kotlin_and_scala_accept_verified_directory_beyond_extraction_cap_as_partial() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("large-sources.jar");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, source) in [
+            ("demo/K.kt", "package demo\nclass KotlinInside"),
+            ("demo/S.scala", "package demo\nclass ScalaInside"),
+        ] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(source.as_bytes()).unwrap();
+        }
+        // Two source files plus 9,998 unrelated entries fill the inspected
+        // prefix; the final source is outside the 10,000-entry cap.
+        for index in 0..9_998 {
+            writer
+                .start_file(format!("other/{index}"), options)
+                .unwrap();
+        }
+        writer.start_file("demo/Outside.kt", options).unwrap();
+        writer.write_all(b"package demo\nclass Outside").unwrap();
+        writer.finish().unwrap();
+        let raw = std::fs::read(&archive).unwrap();
+        assert_eq!(
+            java_artifact::zip_directory_declared_entries(&raw),
+            Some(10_001)
+        );
+        let mut cursor = std::io::Cursor::new(&raw);
+        cursor.set_position(7);
+        assert!(java_artifact::zip_raw_directory_matches_seekable(
+            &mut cursor,
+            MAX_SOURCE_ARCHIVE_DIRECTORY_ENTRIES,
+            java_artifact::MAX_CENTRAL_DIRECTORY_BYTES,
+            || false,
+        ));
+        assert_eq!(cursor.position(), 7);
+        assert!(!java_artifact::zip_raw_directory_matches_seekable(
+            &mut cursor,
+            MAX_SOURCE_ARCHIVE_DIRECTORY_ENTRIES,
+            java_artifact::MAX_CENTRAL_DIRECTORY_BYTES,
+            || true,
+        ));
+        assert_eq!(cursor.position(), 7);
+
+        let request = |kind, language| {
+            brokk_bifrost_analysis::test_support::jvm_source_jar_request(
+                archive.clone(),
+                kind,
+                "test.source-limit",
+                language,
+                "test:library",
+                "1.0.0",
+                Vec::new(),
+                Provenance {
+                    rust_artifact_approximation: None,
+                    source: "fixture".into(),
+                    revision: None,
+                },
+            )
+        };
+        let limits = ArtifactProducerLimits::default();
+        let kotlin = kotlin_artifact::KotlinSourceJarPackProducer.produce_exact_artifact(
+            &request(ExternalArtifactKind::KotlinSourceJar, "kotlin"),
+            &limits,
+        );
+        let scala = scala_artifact::ScalaSourceJarPackProducer.produce_exact_artifact(
+            &request(ExternalArtifactKind::ScalaSourceJar, "scala"),
+            &limits,
+        );
+        for (production, expected) in [(kotlin, "demo.KotlinInside"), (scala, "demo.ScalaInside")] {
+            assert_eq!(
+                production.completeness,
+                Completeness::Partial,
+                "{:#?}",
+                production.diagnostics
+            );
+            assert!(
+                production
+                    .loss_report
+                    .losses
+                    .contains(&ProductionLoss::Unscoped)
+            );
+            let pack = production.pack.expect("valid prefix remains available");
+            let names = pack
+                .shards
+                .iter()
+                .flat_map(|shard| match &shard.payload {
+                    AuthoredPayload::DeclarationFacts { types, .. } => {
+                        types.iter().map(|ty| ty.name.as_str()).collect::<Vec<_>>()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect::<Vec<_>>();
+            assert!(names.contains(&expected), "{names:?}");
+            assert!(!names.contains(&"demo.Outside"));
+        }
+
+        // A forged end record must not turn an inconsistent directory into a
+        // seemingly valid bounded prefix.
+        let mut bytes = std::fs::read(&archive).unwrap();
+        let end = bytes
+            .windows(4)
+            .rposition(|window| window == b"PK\x05\x06")
+            .unwrap();
+        let forged = 10_000u16.to_le_bytes();
+        bytes[end + 8..end + 10].copy_from_slice(&forged);
+        bytes[end + 10..end + 12].copy_from_slice(&forged);
+        let mut cursor = std::io::Cursor::new(&bytes);
+        cursor.set_position(7);
+        assert!(!java_artifact::zip_raw_directory_matches_seekable(
+            &mut cursor,
+            MAX_SOURCE_ARCHIVE_DIRECTORY_ENTRIES,
+            java_artifact::MAX_CENTRAL_DIRECTORY_BYTES,
+            || false,
+        ));
+        assert_eq!(cursor.position(), 7);
+        std::fs::write(&archive, bytes).unwrap();
+        let kotlin = kotlin_artifact::KotlinSourceJarPackProducer.produce_exact_artifact(
+            &request(ExternalArtifactKind::KotlinSourceJar, "kotlin"),
+            &limits,
+        );
+        let scala = scala_artifact::ScalaSourceJarPackProducer.produce_exact_artifact(
+            &request(ExternalArtifactKind::ScalaSourceJar, "scala"),
+            &limits,
+        );
+        assert!(kotlin.pack.is_none());
+        assert!(scala.pack.is_none());
+    }
+}

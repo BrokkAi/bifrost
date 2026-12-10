@@ -258,10 +258,86 @@ pub fn maximal_data_subtrees(
     }
 }
 
-fn try_walk_tree_preorder<'tree, Error>(
+pub fn try_walk_tree_preorder<'tree, Error>(
     root: Node<'tree>,
     include_root: bool,
     mut visit: impl FnMut(Node<'tree>) -> Result<WalkControl, Error>,
+) -> Result<(), Error> {
+    try_walk_preorder_tracking(root, include_root, &mut NoParentPath, |node, _| visit(node))
+}
+
+/// Preorder walk that hands each visited node its parent from the cursor's
+/// path. `parent.get() == node.parent()` holds for every visited node,
+/// including a subtree root. The root lookup happens only on `get()`.
+/// Plain walks do not pay for the parent path.
+pub fn try_walk_tree_preorder_with_parent<'tree, Error>(
+    root: Node<'tree>,
+    include_root: bool,
+    visit: impl FnMut(Node<'tree>, PreorderParent<'tree>) -> Result<WalkControl, Error>,
+) -> Result<(), Error> {
+    let mut path = ParentStack {
+        root,
+        nodes: Vec::new(),
+    };
+    try_walk_preorder_tracking(root, include_root, &mut path, visit)
+}
+
+/// A tracked parent, or a walk root whose parent is resolved on demand.
+#[derive(Clone, Copy)]
+pub struct PreorderParent<'tree> {
+    tracked: Option<Node<'tree>>,
+    root: Node<'tree>,
+}
+
+impl<'tree> PreorderParent<'tree> {
+    pub fn get(self) -> Option<Node<'tree>> {
+        self.tracked.or_else(|| self.root.parent())
+    }
+}
+
+/// What a preorder walk remembers about the nodes above the current one.
+trait PreorderPath<'tree> {
+    type Parent;
+    fn descend(&mut self, node: Node<'tree>);
+    fn ascend(&mut self);
+    fn parent(&self) -> Self::Parent;
+}
+
+struct NoParentPath;
+
+impl<'tree> PreorderPath<'tree> for NoParentPath {
+    type Parent = ();
+    fn descend(&mut self, _node: Node<'tree>) {}
+    fn ascend(&mut self) {}
+    fn parent(&self) {}
+}
+
+struct ParentStack<'tree> {
+    root: Node<'tree>,
+    nodes: Vec<Node<'tree>>,
+}
+
+impl<'tree> PreorderPath<'tree> for ParentStack<'tree> {
+    type Parent = PreorderParent<'tree>;
+    fn descend(&mut self, node: Node<'tree>) {
+        self.nodes.push(node);
+    }
+    fn ascend(&mut self) {
+        self.nodes.pop();
+    }
+    fn parent(&self) -> PreorderParent<'tree> {
+        PreorderParent {
+            tracked: self.nodes.last().copied(),
+            root: self.root,
+        }
+    }
+}
+
+fn try_walk_preorder_tracking<'tree, Error, Path: PreorderPath<'tree>>(
+    root: Node<'tree>,
+    include_root: bool,
+    path: &mut Path,
+    mut visit: impl FnMut(Node<'tree>, Path::Parent) -> Result<WalkControl, Error>,
 ) -> Result<(), Error> {
     let mut cursor = root.walk();
     let mut is_root = true;
@@ -269,7 +345,7 @@ fn try_walk_tree_preorder<'tree, Error>(
     loop {
         let node = cursor.node();
         let should_descend = if include_root || !is_root {
-            match visit(node)? {
+            match visit(node, path.parent())? {
                 WalkControl::Continue => true,
                 WalkControl::SkipChildren => false,
                 WalkControl::Break => return Ok(()),
@@ -279,6 +355,7 @@ fn try_walk_tree_preorder<'tree, Error>(
         };
 
         if should_descend && cursor.goto_first_child() {
+            path.descend(node);
             is_root = false;
             continue;
         }
@@ -291,6 +368,7 @@ fn try_walk_tree_preorder<'tree, Error>(
             if !cursor.goto_parent() {
                 return Ok(());
             }
+            path.ascend();
         }
     }
 }
@@ -306,6 +384,32 @@ pub fn walk_named_tree_preorder<'tree>(
         Ok(()) => {}
         Err(error) => match error {},
     }
+}
+
+/// Visit named nodes in source preorder, charging once per visited node before
+/// the visitor and once per named child after a Continue. SkipChildren and
+/// Break incur no child enumeration charge. Any denied charge or visitor
+/// denial stops the walk and returns None; the visitor may charge extra work.
+pub fn walk_named_tree_preorder_with_scope<'tree, Step: FnMut() -> bool>(
+    root: Node<'tree>,
+    scope_step: &mut Step,
+    mut visit: impl FnMut(Node<'tree>, &mut Step) -> Option<WalkControl>,
+) -> Option<()> {
+    try_walk_named_tree_preorder(root, true, |node| {
+        if !scope_step() {
+            return Err(());
+        }
+        let control = visit(node, scope_step).ok_or(())?;
+        if matches!(control, WalkControl::Continue) {
+            for _ in 0..node.named_child_count() {
+                if !scope_step() {
+                    return Err(());
+                }
+            }
+        }
+        Ok(control)
+    })
+    .ok()
 }
 
 /// Collect trimmed text from named nodes selected by `include`.
@@ -339,6 +443,50 @@ pub fn try_walk_named_tree_preorder<'tree, Error>(
         } else {
             Ok(WalkControl::Continue)
         }
+    })
+}
+
+/// Named-node preorder walk that hands each visited node its parent; see
+/// `try_walk_tree_preorder_with_parent`.
+pub fn try_walk_named_tree_preorder_with_parent<'tree, Error>(
+    root: Node<'tree>,
+    include_root: bool,
+    mut visit: impl FnMut(Node<'tree>, PreorderParent<'tree>) -> Result<WalkControl, Error>,
+) -> Result<(), Error> {
+    try_walk_tree_preorder_with_parent(root, include_root, |node, parent| {
+        if node.is_named() {
+            visit(node, parent)
+        } else {
+            Ok(WalkControl::Continue)
+        }
+    })
+}
+
+/// Visit the root and descendants reached through named children only.
+/// Anonymous children are pruned, matching a walk that pushes named children
+/// onto an explicit stack.
+pub fn try_walk_named_children_preorder<'tree, Error>(
+    root: Node<'tree>,
+    mut visit: impl FnMut(Node<'tree>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    try_walk_named_children_preorder_control(root, |node| {
+        visit(node)?;
+        Ok(WalkControl::Continue)
+    })
+}
+
+/// Fallible named-child preorder with explicit subtree pruning and early exit.
+pub fn try_walk_named_children_preorder_control<'tree, Error>(
+    root: Node<'tree>,
+    mut visit: impl FnMut(Node<'tree>) -> Result<WalkControl, Error>,
+) -> Result<(), Error> {
+    let mut first = true;
+    try_walk_tree_preorder(root, true, |node| {
+        let root = std::mem::replace(&mut first, false);
+        if !root && !node.is_named() {
+            return Ok(WalkControl::SkipChildren);
+        }
+        visit(node)
     })
 }
 
@@ -695,16 +843,36 @@ pub fn push_named_children_reversed_as<'tree, Frame>(
 pub fn push_named_children_reversed_where_as<'tree, Frame>(
     node: Node<'tree>,
     stack: &mut Vec<Frame>,
-    mut predicate: impl FnMut(Node<'tree>) -> bool,
+    predicate: impl FnMut(Node<'tree>) -> bool,
     frame: impl FnMut(Node<'tree>) -> Frame,
 ) {
-    let first_pushed = stack.len();
-    stack.extend(
-        named_children_iter(node)
-            .filter(|child| predicate(*child))
-            .map(frame),
-    );
-    stack[first_pushed..].reverse();
+    push_named_children_reversed_where_as_with_scope(node, stack, || true, predicate, frame)
+        .expect("an unmetered child push is never denied");
+}
+
+/// Metered [`push_named_children_reversed_where_as`]: `scope_step` is charged
+/// once for every enumerated named child before `predicate` sees it, so
+/// rejected children are charged too. Accepted children pop in source order.
+/// On denial the stack is restored to its original length and `None` returned.
+pub fn push_named_children_reversed_where_as_with_scope<'tree, Frame>(
+    node: Node<'tree>,
+    stack: &mut Vec<Frame>,
+    mut scope_step: impl FnMut() -> bool,
+    mut predicate: impl FnMut(Node<'tree>) -> bool,
+    mut frame: impl FnMut(Node<'tree>) -> Frame,
+) -> Option<()> {
+    let first = stack.len();
+    for child in named_children_iter(node) {
+        if !scope_step() {
+            stack.truncate(first);
+            return None;
+        }
+        if predicate(child) {
+            stack.push(frame(child));
+        }
+    }
+    stack[first..].reverse();
+    Some(())
 }
 
 /// The first direct named child of `node` accepted by `predicate`.
@@ -799,10 +967,15 @@ pub fn try_walk_ancestor_path<'tree, E, Check: FnMut() -> Result<(), E>>(
     }
 }
 
+/// The first named child that is not an extra, such as a comment.
+pub fn first_non_extra_named_child(node: Node<'_>) -> Option<Node<'_>> {
+    named_children_iter(node).find(|child| !child.is_extra())
+}
+
 /// Unwrap expression wrappers that contain one named child.
 pub fn expression_target_node(mut node: Node<'_>) -> Node<'_> {
     while matches!(node.kind(), "expression" | "parenthesized_expression") {
-        let Some(child) = named_children_iter(node).next() else {
+        let Some(child) = first_non_extra_named_child(node) else {
             break;
         };
         node = child;
@@ -812,7 +985,7 @@ pub fn expression_target_node(mut node: Node<'_>) -> Node<'_> {
 
 /// Reduce nested `parenthesized_expression` nodes to their innermost named child.
 pub fn unwrap_parenthesized_expression(node: Node<'_>) -> Node<'_> {
-    unwrap_parenthesized_expression_with(node, |node| node.named_child(0))
+    unwrap_parenthesized_expression_with(node, first_non_extra_named_child)
 }
 
 /// Unwrap parentheses using a language-specific first-child selector.
@@ -915,6 +1088,24 @@ pub fn has_token_child(node: Node<'_>, token: &str) -> bool {
 
 /// Whether a grammar-selected operand is a numeric literal wrapped by a sign
 /// token. Each language supplies its own operand and operator extraction.
+/// Whether `node` is a `unary_kind` node spelling a signed numeric literal
+/// (`-1`, `+2.5`): its leading token is `+` or `-` and its single named child
+/// satisfies `is_numeric_literal`. For grammars whose unary node has no
+/// operator/operand fields.
+pub fn is_signed_numeric_literal(
+    node: Node<'_>,
+    unary_kind: &str,
+    is_numeric_literal: impl FnOnce(Node<'_>) -> bool,
+) -> bool {
+    node.kind() == unary_kind
+        && node.named_child_count() == 1
+        && is_signed_numeric_operand(
+            node.named_child(0),
+            node.child(0).map(|token| token.kind()),
+            is_numeric_literal,
+        )
+}
+
 pub fn is_signed_numeric_operand(
     operand: Option<Node<'_>>,
     operator: Option<&str>,
@@ -1172,6 +1363,35 @@ impl<'tree> ParentIndex<'tree> {
         Self::new_with_visit(root, |_| {})
     }
 
+    /// Build an index while admitting both the traversal stack and its table.
+    /// The caller keeps the table's admission alive until the index is dropped.
+    pub fn try_new(
+        root: Node<'tree>,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Self, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        let mut index = Self::unindexed();
+        let mut stack = Vec::new();
+        crate::analyzer::structural::admission::try_push(&mut stack, root, admission)?;
+        let mut cursor = root.walk();
+        while let Some(node) = stack.pop() {
+            cursor.reset(node);
+            let before = stack.len();
+            for child in node.children(&mut cursor) {
+                index.try_record_parent(child, node, admission)?;
+                crate::analyzer::structural::admission::try_push(&mut stack, child, admission)?;
+            }
+            stack[before..].reverse();
+        }
+        let stack_charge = crate::allocation_size::conservative_heap_bytes(
+            stack
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Node<'tree>>()),
+        );
+        drop(stack);
+        admission.release(stack_charge);
+        Ok(index)
+    }
+
     /// Build the parent index while visiting each node once in AST preorder.
     pub fn new_with_visit(root: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) -> Self {
         let mut parents = crate::hash::HashMap::default();
@@ -1222,6 +1442,40 @@ impl<'tree> ParentIndex<'tree> {
         }
     }
 
+    /// Record an edge after admitting a replacement table. Start with an empty
+    /// index and use this method for every insertion. The same admission owner
+    /// must hold the table's charge until this index is dropped.
+    pub fn try_record_parent(
+        &mut self,
+        child: Node<'tree>,
+        parent: Node<'tree>,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        let previous = crate::analyzer::structural::admission::try_insert(
+            &mut self.parents,
+            child.id(),
+            parent,
+            admission,
+        )?;
+        if let Some(previous) = previous {
+            assert_eq!(previous.id(), parent.id(), "a parser node has one parent");
+        }
+        Ok(())
+    }
+
+    /// Admit and record each visible child in the index.
+    pub fn try_record_children(
+        &mut self,
+        node: Node<'tree>,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            self.try_record_parent(child, node, admission)?;
+        }
+        Ok(())
+    }
+
     /// Record `node` as the parent of each of its visible children.
     ///
     /// A traversal that already reaches every node calls this as it enters one
@@ -1255,6 +1509,14 @@ impl<'tree> ParentIndex<'tree> {
     /// The root itself is deliberately excluded; callers compare its identity separately.
     pub fn contains(&self, node: Node<'_>) -> bool {
         self.parents.contains_key(&node.id())
+    }
+
+    /// Conservative backing-table weight for an admission-owned index.
+    pub fn admitted_heap_bytes(&self) -> usize {
+        crate::allocation_size::hash_table_heap_bytes(
+            self.parents.capacity(),
+            std::mem::size_of::<(usize, Node<'tree>)>(),
+        )
     }
 
     /// Every ancestor of `node`, innermost first, ending at the root.
@@ -1364,6 +1626,124 @@ mod tests {
     use super::expanded_comment_start;
     use crate::analyzer::model::Language;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn named_preorder_parent_for_subtree_and_control_flow() {
+        use super::{
+            WalkControl, try_walk_named_tree_preorder, try_walk_named_tree_preorder_with_parent,
+        };
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser
+            .parse("fn example() { let x = 1; let y = 2; return x + y; }", None)
+            .unwrap();
+        let root = tree.root_node().named_child(0).unwrap();
+        assert!(root.parent().is_some());
+        for include_root in [false, true] {
+            for stop in [false, true] {
+                let control = |node: tree_sitter::Node<'_>| {
+                    if stop && node.kind() == "return_expression" {
+                        WalkControl::Break
+                    } else if node.kind() == "let_declaration" {
+                        WalkControl::SkipChildren
+                    } else {
+                        WalkControl::Continue
+                    }
+                };
+                let mut old = Vec::new();
+                try_walk_named_tree_preorder(root, include_root, |node| {
+                    old.push(node.id());
+                    Ok::<_, ()>(control(node))
+                })
+                .unwrap();
+                let mut new = Vec::new();
+                try_walk_named_tree_preorder_with_parent(root, include_root, |node, parent| {
+                    assert_eq!(parent.get(), node.parent());
+                    new.push(node.id());
+                    Ok::<_, ()>(control(node))
+                })
+                .unwrap();
+                assert_eq!(old, new);
+                assert!(new.len() > 1);
+            }
+        }
+        let result = try_walk_named_tree_preorder_with_parent(root, true, |_, _| {
+            Err::<WalkControl, _>("stop")
+        });
+        assert_eq!(result, Err("stop"));
+    }
+
+    #[test]
+    #[hardwon("#19158: parenthesized expressions selected comment extras instead of operands")]
+    fn parenthesized_expression_skips_comments() {
+        use super::{expression_target_node, unwrap_parenthesized_expression};
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        for expression in [
+            "(/* c */ a)",
+            "(// c\n a)",
+            "((/* c1 */ (/* c2 */ a)))",
+            "(a /* trailing */)",
+        ] {
+            let source = format!("fn f() {{ let _ = {expression}; }}");
+            let tree = parser.parse(&source, None).unwrap();
+            let mut stack = vec![tree.root_node()];
+            let wrapper = loop {
+                let node = stack.pop().expect("parenthesized expression");
+                if node.kind() == "parenthesized_expression" {
+                    break node;
+                }
+                stack.extend(super::named_children_iter(node));
+            };
+            for result in [
+                expression_target_node(wrapper),
+                unwrap_parenthesized_expression(wrapper),
+            ] {
+                assert_eq!(
+                    result.utf8_text(source.as_bytes()).unwrap(),
+                    "a",
+                    "{expression}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#9440: Tree-sitter 0.25 reverse cursor skipped earlier siblings at raw index 255")]
+    fn preorder_preserves_all_wide_siblings() {
+        use super::{WalkControl, walk_tree_preorder};
+        let source: String = (0..320).map(|i| format!("fn f{i}() {{}}\n")).collect();
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&source, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error());
+        assert_eq!(root.named_child_count(), 320);
+        let mut visited = Vec::new();
+        walk_tree_preorder(root, true, |node| {
+            if node == root {
+                WalkControl::Continue
+            } else {
+                visited.push(node.utf8_text(source.as_bytes()).unwrap());
+                WalkControl::SkipChildren
+            }
+        });
+        let expected: Vec<_> = (0..320).map(|i| format!("fn f{i}() {{}}")).collect();
+        assert_eq!(visited, expected);
+        let child = root.named_child(255).unwrap();
+        let mut count = 0;
+        walk_tree_preorder(child, true, |_| {
+            count += 1;
+            WalkControl::SkipChildren
+        });
+        assert_eq!(count, 1, "a subtree walk must not escape its root");
+    }
 
     /// The boost preprocessor limit-header shape from #1775.
     const BOOST_SHAPE: &str = "\

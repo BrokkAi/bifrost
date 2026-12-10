@@ -122,7 +122,8 @@ apply to policy mode:
   `execution.timed_out_policy_ids` lists it, while the other policies keep
   running.
 - `--policy-timings` adds each policy's elapsed evaluation time to its report
-  work metrics. It also prints the stage timings to standard error as one
+  work metrics and adds the report's `index` section, the size of the index
+  the run read. It also prints the stage timings to standard error as one
   JSON object after the text `bifrost: policy stage timings`.
 
 ## Built-in policy catalog
@@ -275,10 +276,7 @@ Every row is category `effects`, severity `error`, analysis `assertion`, activat
 
 ## RQLP vocabulary
 
-RQLP supports the original document schema version `1` and the current compatible head `2`. Nested RQL selectors also have one
-schema version, `1`. Omitting a version selects `1`. Pinning any other value
-fails with `unsupported-policy-schema-version` or
-`unsupported-rql-schema-version`.
+RQLP supports document schema versions `1` through `5`. Version `2` adds projected return ports, version `3` adds certainty reasons, version `4` adds field sink operands, and version `5` adds the `resolved-value` access option. Omitted document versions are inferred from the constructs used. Nested RQL selectors support version `1`. Unsupported pins fail with `unsupported-policy-schema-version` or `unsupported-rql-schema-version`.
 
 A `.rqlp` file holds exactly one top-level document: `policy`, `endpoint`,
 `endpoint-set-document`, or `declaration-selection-document`. Only `policy` is
@@ -326,10 +324,15 @@ Define one executable static-analysis policy. Top-level document of a policy fil
 | `:description` | optional | bounded human-readable descriptive text | `:description "text"`. Add bounded descriptive text. |
 | `:help-uri` | optional | an absolute HTTP or HTTPS URI | `:help-uri "https://..."`. Link to absolute HTTP(S) remediation help. |
 | `:tags` | optional | policy tags; set (no duplicates) of 0 to 64 items | `:tags [TAG...]`. Attach a duplicate-free set of bounded policy tags. |
+| `:certainty` | optional | `(possible :reason "text")` | Caps every finding at possible with the supplied reason. |
 | `:coverage` | optional | `(proven-subset :reason "text")` | Declares that a match or taint policy reports a proven subset. The bounded, non-empty reason appears in the run diagnostic; findings and the run remain non-exhaustive. Other analysis types reject this field. |
 | `:analysis` | required | an analysis record whose fields agree with its explicit type | `:analysis (analysis ...)`. Provide the explicitly typed diagnostic-neutral analysis declaration. |
 | `:classification` | optional | a classification record | `:classification (classification ...)`. Add broad/refined taxonomy and optional CVSS policy. |
 | `:report` | optional | a report record | `:report (report ...)`. Override bounded report retention defaults. |
+
+#### `possible`
+
+A policy may declare `:certainty (possible :reason "...")` for any analysis kind. The reason must be nonblank, single-line, and at most 512 bytes. Findings carry `policy_declared` and the reason alongside any existing uncertainty reasons. At the 256-reason limit, the last existing reason in canonical order is dropped to retain the declaration. The declaration changes finding certainty only: a possible finding may still have proven proof and complete evidence. Omission preserves the existing behavior. This declaration requires policy document schema 3.
 
 #### `proven-subset`
 
@@ -460,7 +463,7 @@ Select and configure exactly one policy analysis kind. Legal in: policy, every a
 | `:on-unknown` | optional | policy, every analysis type | an on-unknown record | `:on-unknown (on-unknown :verdict abstain\|warn-unreliable\|fail-closed\|treat-may-as-finding)`. Choose what a verdict blocked by unknown evidence does; omission defaults to abstain. |
 | `:completion` | optional | policy, `match` | an inconclusive-on record | `:completion (inconclusive-on [depth_bound_reached])`. Treat a reached or undecidable call-depth bound as run incompleteness while retaining findings. |
 | `:languages` | optional | policy, every analysis type | one or more language labels, the aliases `c++` and `c#`, file extensions that one language owns (such as `py` or `tsx`), or the family aliases `jvm` and `js-ts`; list (source order kept) of 1 to 64 items | `:languages [LANGUAGE...]`. Conjoin one shared language scope with every inline RQL and referenced RQL selector in this analysis; `jvm` expands to [java, kotlin, scala] and `js-ts` expands to [javascript, typescript]. A label or extension ignores case, a leading dot, `-`, and `_`; family aliases must be exact. An unknown entry is `invalid-language-label`. |
-| `:where` | optional | policy, every analysis type | one or more workspace-relative path globs; list (source order kept) of 1 to 64 items | `:where ["GLOB"...]`. Conjoin one shared workspace-relative path-glob scope with every inline RQL and referenced RQL selector in this analysis. |
+| `:where` | optional | policy, every analysis type | one or more workspace-relative path entries; list (source order kept) of 1 to 64 items | `:where ["ENTRY"...]`. Conjoin one shared workspace-relative path scope with every inline RQL and referenced RQL selector in this analysis. An entry with no glob syntax is a path prefix that selects the path and every path under it; a trailing `/` is ignored. |
 | `:rql-schema-version` | optional | policy, every analysis type | a supported positive schema version | `:rql-schema-version N`. Pin the RQL schema version for selectors that omit their own; explicit selector pins must agree. This is independent of the RQLP document schema version. |
 | `:sources` | required | policy, `taint` | an endpoint-set record | `:sources (endpoint-set ...)`. Compose the complete taint source set. |
 | `:sinks` | required | policy, `taint` | an endpoint-set record | `:sinks (endpoint-set ...)`. Compose the complete taint sink set. |
@@ -497,12 +500,24 @@ or `ordering` with `:operand lesser` or `greater`. A `call-guard` instead names
 `:selector (rql ...)` and an operand such as `(argument :index 0)` or `receiver`;
 its selected result must control the branch.
 
-Storage proof currently supports inline owned values with complete nonescape
-evidence. References, raw pointers, opaque heap payloads, interior-mutable
-payloads, and unavailable evidence keep findings with a typed decline
-diagnostic. Escaping borrows and captures also prevent removal. An operand
-read before a later argument reassigns it describes the earlier version;
-the new value remains unguarded.
+Storage proof supports inline owned values and reviewed external carriers whose
+activated semantic model certifies both exclusive storage ownership
+(`storage_exclusivity: exclusive`) and absent interior mutability
+(`interior_mutability: absent`), with complete nonescape evidence. When a guard
+tests a single-hop certified shared view of that owned binding (such as a pure
+identity `Shared`-receiver view method like `String::as_str` consumed directly
+as the predicate call's receiver with no other IR use), the proof binds the
+underlying owned carrier. References, raw pointers, shared-ownership handles,
+unreviewed external types (where omitted `storage_exclusivity` or
+`interior_mutability` means unknown), interior-mutable payloads, workspace
+callees receiving alias operands, external accepting-slice calls without a
+reviewed effect-free summary, and unavailable evidence keep findings with a
+typed decline diagnostic. Escaping borrows, mutating calls, and captures also
+prevent removal. An operand read before a later argument reassigns it describes
+the earlier version; the new value remains unguarded. For destructured
+pattern-bound carriers (such as `Query(file_name): Query<String>`), `Values`
+gap discharge comes solely from a complete workspace snapshot under the
+composition engine; plain ICFG conservatively retains the finding.
 
 These records are accepted by both match and taint source forms. Match
 `without-flow` guard removals are not yet applied by the evaluator.
@@ -575,7 +590,7 @@ Reference one workspace-relative RQL selector for deferred loading. Legal in: ev
 (argument :index N) | (argument :name "NAME")
 ```
 
-Bind a zero-based argument index or exact formal argument name. Legal in: every document.
+`(argument :index N)` is the zero-based runtime positional argument; selected call-binding rows and named arguments are written-operand identities. Bind an exact formal argument name with `:name`. Legal in: every document.
 
 | Field | Required | Value | Meaning |
 | --- | --- | --- | --- |
@@ -600,12 +615,12 @@ Bind one zero-based normal call result. Legal in: every document.
 (field :name "NAME" :of (argument ...)|receiver)
 ```
 
-Bind one named field of an argument or receiver as an external-model write destination. Legal in: policy, `taint`.
+Bind a named field of an argument as a sink or of an argument or receiver as an external-model write destination. Field sink operands require policy schema version `4` or newer; external-model field writes remain supported by earlier versions. Legal in: policy, `taint`.
 
 | Field | Required | Value | Meaning |
 | --- | --- | --- | --- |
-| `:name` | required | a bounded human-readable name | `:name "field-name"`. Name the written field on the base port's object. |
-| `:of` | required | receiver, return-value, an indexed result record, or an argument record; matched-value is forbidden | `:of (argument ...)\|receiver`. Bind the object whose field is written: an argument or the receiver. |
+| `:name` | required | a bounded human-readable name | `:name "field-name"`. Name the selected field on the base port's object. |
+| `:of` | required | receiver, return-value, an indexed result record, or an argument record; matched-value is forbidden | `:of (argument ...)\|receiver`. Bind the object whose field is selected: an argument, or the receiver for model writes. |
 
 ### Endpoint semantics and evidence
 
@@ -905,7 +920,7 @@ Declare one policy-local taint sink. Legal in: policy, `taint`.
 | `:display-name` | required | bounded human-readable display text | `:display-name "phrase"`. Set the generated-message phrase for this sink. |
 | `:categories` | required | opaque exact endpoint categories; set (no duplicates) of 1 to 64 items | `:categories [CATEGORY...]`. Attach exact sink categories. |
 | `:selector` | required | an inline rql or deferred rql-file selector | `:selector SELECTOR`. Select the sink sites. |
-| `:dangerous-operand` | required | matched-value, receiver, return-value, an indexed result record, or an argument record | `:dangerous-operand PORT`. Bind the sink operand that consumes tainted data. |
+| `:dangerous-operand` | required | a policy port or a field of an argument used as a sink | `:dangerous-operand PORT`. Bind the sink operand that consumes tainted data. |
 | `:accepts` | required | normalized taint labels; set (no duplicates) of 1 to 64 items | `:accepts [LABEL...]`. Declare the non-empty labels accepted by the sink. |
 | `:tags` | optional | normalized sink tags; set (no duplicates) of 0 to 64 items | `:tags [TAG...]`. Attach exact sink tags. |
 | `:impacts` | optional | normalized sink impacts; set (no duplicates) of 0 to 64 items | `:impacts [IMPACT...]`. Attach exact sink impacts. |
@@ -951,9 +966,17 @@ rejected where the call's arity is known.
 For a multi-result call, supply `:index k` for the tested result.
 Conditional sanitizers require a direct condition on the call result;
 storing that result in a local and testing it later declines. The
-sanitized carrier needs a unique binding origin and a resolved type whose
-referent is immutable. The guard declines when the language cannot report
-the carrier's type, or when the type is unknown or its referent is mutable.
+sanitized carrier needs either (1) a unique binding origin and a resolved type
+whose referent is immutable, or (2) a resolved nominal type with an affirmative
+owned-carrier stability proof under the same exclusive-storage,
+interior-immutability, and nonescape contract as `:guard-barriers` (including a
+single-hop certified shared view such as `String::as_str`). The guard declines
+when neither proof succeeds—for example when the language cannot report the
+carrier's type, the type's ownership or interior mutability is unreviewed or
+shared/mutable, a workspace callee receives an alias operand, or a mutating
+borrow, alias, or capture intervenes. Destructured pattern-bound carriers
+require composition's complete-snapshot `Values`-gap discharge and decline
+conservatively in plain ICFG.
 
 Example fragment for a test predicate contract and a policy-defined label:
 
@@ -1010,17 +1033,17 @@ Declare that the selected call's output port returns data from the named persist
 #### `entry-point`
 
 ```lisp
-(entry-point :id ID :selector SELECTOR :parameter (argument ...) :labels [LABEL...])
+(entry-point :id ID :selector SELECTOR [:parameter (argument ...) :labels [LABEL...]])
 ```
 
-Declare one framework-invoked entry point: the analysis roots the selected procedure declaration and taints the bound formal parameter on entry. Legal in: policy, `taint`.
+Declare an explicit body execution entry: the analysis roots the selected procedure declaration. Supply both `:parameter` and non-empty `:labels` to also taint a formal parameter, or omit both to enter the body without creating a taint source. A policy still needs meaningful source declarations. Entry is an authored execution premise; it does not prove framework registration, decorator behavior, or captured state. Legal in: policy, `taint`.
 
 | Field | Required | Value | Meaning |
 | --- | --- | --- | --- |
 | `:id` | required | a lowercase local entry identifier | `:id "entry-id"`. Set the entry-point identity. |
 | `:selector` | required | an inline rql or deferred rql-file selector | `:selector SELECTOR`. Select the entry-point procedure declarations. |
-| `:parameter` | required | an argument record naming the tainted formal parameter | `:parameter (argument :index N)\|(argument :name "NAME")`. Bind the formal parameter tainted on entry. |
-| `:labels` | required | normalized taint labels; set (no duplicates) of 1 to 64 items | `:labels [LABEL...]`. Declare the non-empty labels the parameter carries on entry. |
+| `:parameter` | required with `:labels`; otherwise omitted | an argument record naming the tainted formal parameter | `:parameter (argument :index N)\|(argument :name "NAME")`. Bind the formal parameter tainted on entry. |
+| `:labels` | required with `:parameter`; otherwise omitted | normalized taint labels; set (no duplicates) of 1 to 64 items | `:labels [LABEL...]`. Declare the non-empty labels the parameter carries on entry. |
 
 #### `transform` (entry)
 
@@ -2203,6 +2226,8 @@ Used by `(metric :evidence-refs [...])`.
 | `policy:self` | Reference the policy assertion itself. |
 | `selector:PATH` (prefix `selector:`) | Reference one stable selector semantic path. |
 
+Occurrence target fields include `target_fq_name` for uniquely resolved workspace or modeled declarations. A `modeled_external` target includes the model provenance and has no source declaration.
+
 #### Occurrence role
 
 Used by `:role`, `:equals-role`, `:to-role` on specialized assertions.
@@ -2437,7 +2462,7 @@ A run is unreliable, and exits 2, when any of these is true:
 - The CLI rejected an argument, a selector, or a combination of options.
 - The run stopped at its deadline (`execution.termination` is set).
 - The report has a report diagnostic with severity `error`. Every report
-  diagnostic code except `workspace-model-inert` has severity `error`.
+  diagnostic severity is stated in the report.
 - The report dropped diagnostics (`diagnostics_truncated: true`).
 - A policy run's completion is `unsupported` or `failed`, or it is `not_run`
   after the user explicitly named its policy ID.
@@ -2450,6 +2475,8 @@ A run is unreliable, and exits 2, when any of these is true:
 
 An active finding is a finding that no suppression, scope entry, or baseline
 entry claims, and, under `--diff-base`, whose disposition is `new`.
+
+`--fail-on` uses severity and ignores finding certainty, including policy declarations.
 
 `--fail-on` thresholds:
 
@@ -2533,13 +2560,14 @@ retention, is `run`.
 
 `inconclusive` reasons: `cancelled`, `deadline_exceeded`,
 `query_result_limit`, `batch_finding_limit`, `scanned_file_budget`,
-`source_byte_budget`, `fact_node_budget`, `pipeline_row_budget`,
+`source_byte_budget`, `fact_node_budget`, `pipeline_row_budget`, `execution_memory_budget`,
 `import_graph_budget`, `reference_candidate_budget`, `no_analyzable_files`,
 `partial_discovery`, `capability_incomplete`,
 `endpoint_dominance_undecidable`, `stable_anchor_unavailable`,
 `report_retention_budget`, `cvss_variant_budget`,
 `projection_scenario_membership_budget`,
-`organizational_risk_overlay_budget`, `rule_deadline_exceeded`.
+`organizational_risk_overlay_budget`, `rule_deadline_exceeded`,
+`stale_workspace_membership`.
 
 Until causal attribution is implemented for Match and Assertion (#10189),
 Typestate (#10198), and composed Taint and Flow (#10212),
@@ -2567,8 +2595,19 @@ it while the other policies went on. Such a run reached no verdict, so it
 makes the exit status 2 unless the policy's `on-unknown` verdict is
 `warn-unreliable` or `fail-closed`.
 
-`failed` reasons: `endpoint_role_unresolved` (an empty endpoint role whose own
-selectors could not finish discovery), `invalid_execution_plan`,
+`stale_workspace_membership` means a summary the policy consumed could not be
+read because the resident workspace's listing names a JVM build manifest that
+is gone or unreadable. It parallels the RPC error code
+`stale_workspace_generation`. Call `update_paths` and run the policy again. The
+run stays `inconclusive` until then, and the reason accompanies the broader one
+(`partial_discovery`) rather than replacing it. A policy that reached no summary
+does not carry it.
+
+An empty endpoint role with selector gaps reports `inconclusive` with
+`partial_discovery` and gap sites. The `endpoint_role_unresolved` failure reason
+is retained only to read older reports; current runs do not emit it.
+
+`failed` reasons: `invalid_execution_plan`,
 `workspace_snapshot_unavailable`, `source_read_failed`, `workspace_io`,
 `ambiguous_endpoint_dominance`, `ambiguous_typestate_binding`,
 `conflicting_organizational_risk_overlay`, `internal_invariant`.
@@ -2585,9 +2624,26 @@ selectors could not finish discovery), `invalid_execution_plan`,
 ## Canonical JSON report
 
 `--format json` prints the canonical policy report. MCP `run_policy` returns
-the same document. Its `schema_version` is `19`. The human and SARIF renderers
+the same document. Its `schema_version` is `34`. The human and SARIF renderers
 read the same document, so the three formats agree on finding IDs, hashes,
 locations, severity, certainty, completion, evidence, and classifications.
+
+Version `29` adds the `policy_declared` certainty reason,
+`{"type": "policy_declared", "reason": "..."}`, carried by findings of a policy
+that declares `:certainty (possible :reason "...")`.
+
+Version `28` added `gap_sites` to inconclusive completions. Its `items` sample
+names each observed reason and cause at a workspace-relative file and optional
+callable or inclusive line range, or at run scope when no site is available.
+Identical placed observations are grouped with `occurrences`. A run-scoped
+condition has `occurrences` 1, even if multiple producers encounter it.
+`omitted_count` counts unshown placed observations and distinct run-scoped
+conditions, not hypothetical sites.
+An observation is a producer event that records an incomplete reason; for
+flagged facts it is one flagged fact per candidate-file evaluation, located at
+the fact's own file. The sample is independent of the verdict's `scope` and
+cannot establish coverage or absence. Older reports can omit `gap_sites` when
+this evidence is unavailable.
 
 Version `7` added request-local selected and undecided typestate subjects.
 Version `8` added the optional finding `evaluation_location`. It changes neither
@@ -2616,7 +2672,7 @@ they do not apply.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `schema_version` | integer | Always `19`. |
+| `schema_version` | integer | Always `34`. |
 | `evaluation` | object | The evaluation date and the review file sources. See below. |
 | `execution` | object | Timing and progress metadata. See below. |
 | `rules` | array | One rule descriptor per loaded policy. |
@@ -2627,6 +2683,7 @@ they do not apply.
 | `incremental` | object, when present | What the run reused from the policy-unit cache. |
 | `packs` | object, when present | Semantic-model pack activation decisions. |
 | `baseline` | object, when present | The baseline review. Present only when a baseline document loaded. |
+| `index` | object, when present | The size of the index the run read. Present only with `--policy-timings`. |
 | `diagnostics` | array | Report diagnostics. See [Report diagnostic codes](#report-diagnostic-codes). |
 | `diagnostics_truncated` | Boolean | True when diagnostics were dropped. This makes the run exit 2. |
 | `omitted_diagnostics_lower_bound` | integer | At least this many diagnostics were dropped. |
@@ -2687,7 +2744,7 @@ Each `rules[]` entry describes one loaded policy.
 | `findings` | Retained findings. |
 | `subjects` | When present, bounded typestate subject verdicts. Selector enumeration is `certified` or `uncertified`; selected sites carry finding references, and undecided sites carry reasons; omission counts make truncation explicit. |
 | `diagnostics` | Run diagnostics. Each has `code` (tagged by `type`), `severity`, `impact`, `family`, `message`, `family_count`, `primary`, and `related`. |
-| `diagnostics_truncated` | True when run diagnostics were folded or dropped. |
+| `diagnostics_truncated` | True when run diagnostics were folded or dropped. A fold keeps one entry per family (`family`, `code`, `severity`, `impact`) with the exact `family_count` and the least `primary` location of the family's diagnostics; the number of families does not grow with repository size. Every fold records the `report_retention_budget` cause with `detail_retention` in `diagnostic_causes`. |
 | `worst_omitted_diagnostic_severity` | Always present: null when no diagnostic was omitted, otherwise the maximum omitted severity (`note`, `warning`, `error`). Missing older metadata is unknown, never proof that no Error was lost. |
 | `diagnostic_causes` | Always-present deduplicated `{code, impact, execution_cause}` entries captured before diagnostic detail retention. Empty proves no causes; missing in older reports is unknown. |
 | `obligations` | Unmet negative-proof obligations of an assertion policy. Each names the `assertion`, the `kind` (`absence_requires_exhaustive_coverage` or `verdict_requires_witnessed_rows`), the `group`, and the `group_key`. |
@@ -2751,11 +2808,19 @@ at most eight route entries are retained. This explains which external field
 was selected without claiming its Copy or Move behavior.
 
 `certainty` `possible` reasons and `completeness` `partial` reasons are typed
-lists. Finding `partial` reasons: `query_provenance_truncated`,
+lists. A `policy_declared` reason carries the policy's authored `reason`
+text. Finding `partial` reasons: `query_provenance_truncated`,
 `related_locations_truncated`, `origins_truncated`,
 `source_scenarios_truncated`, `typestate_scenarios_truncated`,
 `witness_truncated`, `evidence_truncated`, `declared_non_exhaustive`,
 `proof_partial`, `stable_anchor_weak`.
+
+Taint findings can carry analyzer ambiguity reasons. `taint-unproven-path`
+means the flow path is not proven. `taint-kill-selector-incomplete` means a
+selector that could remove a flow did not finish in the finding's region.
+`taint-sanitizer-proof-unproven` means a conditional sanitizer's proof was
+unavailable on a witnessed path, or witness truncation prevents ruling that out.
+These reasons make the finding possible even when the path itself is proven.
 
 ### Review objects
 
@@ -2807,9 +2872,22 @@ Pack activation review (`packs`):
 | `dependency_mode` | `default` (no packs document), `configured`, or `disabled` (empty `ecosystems`). |
 | `ecosystems` | Ecosystems considered. |
 | `complete` | True when activation evidence was complete. |
-| `decisions` | `{pack, status, reason}` per pack. `reason` is omitted when there is none. `status` is `selected`, `version_mismatch`, `missing`, `incompatible`, or `rejected`. Each Python, PHP, Rust, TypeScript, and JavaScript workspace has a row for its expected standard-library pack, whose `reason` starts with the language. A row whose `pack` is `node:<module>` is a Node built-in module the workspace imports that no active pack declares. |
+| `decisions` | `{pack, status, reason, summary_matches_complete}` per pack, plus `summary_matches` and `summary_matches_truncated` when a selected pack's procedure-summary reach was scanned. `summary_matches_complete` is always present: it is `false`, with `summary_matches_incomplete_reason` (the registered read-incomplete label), when a read behind the scan was refused or failed, and `summary_matches` is then withheld rather than reported as zero counts. `reason` is omitted when there is none. `status` is `selected`, `version_mismatch`, `missing`, `incompatible`, or `rejected`. Each Python, PHP, Rust, TypeScript, and JavaScript workspace has a row for its expected standard-library pack, whose `reason` starts with the language. A row whose `pack` is `node:<module>` is a Node built-in module the workspace imports that no active pack declares. |
 | `decisions_truncated` | True when decisions were dropped. |
 | `catalogs` | Matched taint catalog identities as `{name, version, sha256}`. Omitted when none matched. |
+
+Index statistics (`index`) describe the index the run read: every source
+file of the workspace, or only the `--sources` files when the run names them.
+The counts are facts of the files' content, so a warm, reused index and a cold
+build of the same tree report the same numbers. They are counts only, with no
+names, paths, or source.
+
+| Field | Meaning |
+| --- | --- |
+| `files` | Source files the index holds. Files in no analyzed language are not counted. |
+| `declarations` | Declaration units the index stores for those files: types, functions and methods (closures and lambdas included), fields and other named values, and module units. |
+| `references` | Entries in the index's reference-identifier table for those files: the distinct names each file's reference lookup records, summed over the files. Which names a language records is its own: Python and Go record every identifier, while PHP records only imported type names. Compare this figure within one language, not across languages. |
+| `languages` | One `{language, files, declarations, references}` per storage language key, such as `python` or `cpp:c`, sorted by key. The totals above are their sums. |
 
 Baseline review (`baseline`):
 
@@ -2965,7 +3043,7 @@ optional `byte_range`, and `related` locations. Use the code for automation;
 message wording can change.
 
 Every code has severity `error`, and so makes the run exit 2, except
-`workspace-model-inert`, which is a `warning`, and
+`workspace-model-inert` and `stdlib-models-unavailable`, which are warnings, and
 `diff-base-policy-unqualified` for a base run that was `inconclusive`, which is
 also a `warning`.
 
@@ -2982,6 +3060,7 @@ also a `warning`.
 | `baseline-load-failed` | The baseline file is malformed or exceeds a limit. None of it applies. | Fix or regenerate the file with `--accept-current`. |
 | `baseline-audit-retention-exceeded` | Baselined finding results did not fit the report retention budget. | Narrow the selection. |
 | `packs-load-failed` | `.bifrost/packs.json` could not be read or parsed. | Fix the packs document. |
+| `stdlib-models-unavailable` | A checked language has no active standard-library semantic models; results may be incomplete. | Read the message for the affected language and refusal reasons. |
 | `pack-activation-failed` | Semantic-model pack activation failed. | Read the named pack and reason in the message. |
 | `identifier-typos-incomplete` | A policy that reads the identifier typo table (the `js/misspelled-identifier` language rule) ran while the table the rules packs supply may be incomplete: the built-in catalog failed to load, or it rejected a pack that may have supplied typos. Other policies are unaffected. | Fix the catalog or the rejected pack named in the message. |
 | `builtin-policy-rejected` | The built-in policy catalog rejected one policy of a loaded pack, for example because its pinned identity is stale for this engine; the pack's other policies loaded. An `error` when the run's selection names no policy ID and its packs and categories would have included the policy, which is not opt-in, or when the selection names its ID, which another pack also provides; otherwise a `warning`. | Re-pin the pack against this engine, or read the policy and reason in the message. |
@@ -3134,7 +3213,9 @@ whose ID or category is listed. Categories exist only for built-in policies.
 `path` matches by whole path components: `test` covers `test/a.py` but not
 `tests/a.py`. Two entries may share a path only when their selectors differ.
 `exclude_roots: true` also removes matching files as analysis starting roots;
-taint, flow, and typestate policies cannot honor it and run unreliable.
+Typestate honors it when every subject selector has a scope-aware source and
+its rows stay in their seed file;
+taint and flow policies cannot honor it and run unreliable.
 
 ### Baseline file
 
@@ -3197,7 +3278,7 @@ dependence). When the product metadata is unavailable, it is `unknown`, never nu
 array is deduplicated by `(code, execution_cause)`; distinct null and contextual
 causes remain separate, while a pair retains its strongest impact. It is
 captured before diagnostic detail retention;
-site paths, scope payloads and messages are not part of a cause.
+Schema 33 adds `origins` to every cause entry and an optional `origins_truncated` key. In schema 33 reports `origins` is always present and non-empty; reports with earlier schema versions have neither key. Each origin has exactly one key: `diagnostic_code` for a registered diagnostic code, or `reason` for a registered policy incompleteness reason. Direct causes carry their own code; summaries carry upstream origins unchanged, and mapped incompleteness reasons carry their reason label. The list is sorted, deduplicated, and bounded to four; `origins_truncated: true` means additional origins were omitted. Origins have a constant bound and are not counted in retained-report bytes. Source paths remain in `diagnostics[]`.
 
 Retention causes distinguish display detail from missing answers.
 `detail_retention` certifies that no finding was omitted and that every

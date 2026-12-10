@@ -1,5 +1,7 @@
+pub use brokk_bifrost_rql_api::structural::host_reports::*;
 use std::fmt;
 
+pub use brokk_bifrost_rql_api::structural::search::unit_limits::StepOutputCap;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -10,7 +12,7 @@ use brokk_bifrost_rql::schema::QuerySemanticFacet;
 use brokk_bifrost_rql::{
     BindingSeed, CodeQuery, CodeQueryPlan, CodeQueryPlanSource, CodeQuerySeed,
     ConfigurationFactsSeed, CrossDomainRelation, DependencyEvidenceSeed, ExportSeed,
-    GenerationSiteSeed, OccurrenceSeed, PathSeed, QueryError, QueryRowPredicate,
+    GenerationSiteSeed, JoinKind, OccurrenceSeed, PathSeed, QueryError, QueryRowPredicate,
     QueryRowPredicateOperand, QueryRowProjectionColumn, QueryStep, QueryValueKind, ScopeSeed,
     SetOperator,
 };
@@ -70,6 +72,7 @@ pub(crate) enum LogicalQueryOperator {
         /// The sequential executor needs this to preserve partial-row behavior on
         /// cancellation after splitting a suffix into individual DAG nodes.
         final_in_authored_suffix: bool,
+        call_binding_filter: Option<Box<brokk_bifrost_rql::ResolvedCallFilter>>,
     },
     Set {
         op: SetOperator,
@@ -100,26 +103,17 @@ pub(crate) enum LogicalQueryOperator {
     RequireBoth {
         inputs: [LogicalQueryNodeId; 2],
     },
+    Join {
+        kind: JoinKind,
+        on: [String; 2],
+        inputs: [LogicalQueryNodeId; 2],
+        left: Box<CodeQueryPlan>,
+        right: Box<CodeQueryPlan>,
+    },
     Limit {
         input: LogicalQueryNodeId,
         count: usize,
     },
-}
-
-/// The output allowance of one physical pipeline step.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum StepOutputCap {
-    PipelineRows,
-    Terminal(usize),
-}
-
-impl StepOutputCap {
-    pub(crate) fn resolve(self, max_pipeline_rows: usize) -> usize {
-        match self {
-            Self::PipelineRows => max_pipeline_rows,
-            Self::Terminal(cap) => cap,
-        }
-    }
 }
 
 impl LogicalQueryOperator {
@@ -151,9 +145,19 @@ impl LogicalQueryOperator {
             | Self::Limit { input, .. }
             | Self::CallReachability { input, .. } => std::slice::from_ref(input),
             Self::Set { inputs, .. } => inputs,
-            Self::Correlate { inputs, .. } | Self::RequireBoth { inputs } => inputs,
+            Self::Correlate { inputs, .. }
+            | Self::RequireBoth { inputs }
+            | Self::Join { inputs, .. } => inputs,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub(crate) enum PythonReceiverDemand {
+    #[default]
+    None,
+    SyntaxOnly,
+    Full,
 }
 
 /// An arena entry in a [`LogicalQueryPlan`].
@@ -161,6 +165,9 @@ impl LogicalQueryOperator {
 pub(crate) struct LogicalQueryNode {
     operator: LogicalQueryOperator,
     output_kind: QueryValueKind,
+    site_filter: bool,
+    recursion_demand: bool,
+    callable_signature_python_receiver_demand: PythonReceiverDemand,
     depth_bound_key: Option<String>,
     /// Zero-based position of a step node in the `steps` array of the
     /// authored plan that owns it. Kept off the operator so plan JSON is
@@ -170,6 +177,15 @@ pub(crate) struct LogicalQueryNode {
 }
 
 impl LogicalQueryNode {
+    pub(crate) const fn site_filter(&self) -> bool {
+        self.site_filter
+    }
+    pub(crate) const fn recursion_demand(&self) -> bool {
+        self.recursion_demand
+    }
+    pub(crate) const fn callable_signature_python_receiver_demand(&self) -> PythonReceiverDemand {
+        self.callable_signature_python_receiver_demand
+    }
     pub(crate) const fn authored_step_index(&self) -> Option<usize> {
         self.authored_step_index
     }
@@ -213,7 +229,7 @@ impl LogicalQueryPlan {
             },
             output_kind,
         );
-        let plan = Self {
+        let mut plan = Self {
             nodes: builder.nodes,
             root,
         };
@@ -222,6 +238,7 @@ impl LogicalQueryPlan {
                 path: "plan".to_owned(),
                 message: error.to_string(),
             })?;
+        plan.compute_callable_signature_receiver_demand();
         Ok(plan)
     }
 
@@ -231,6 +248,87 @@ impl LogicalQueryPlan {
 
     pub(crate) const fn root(&self) -> LogicalQueryNodeId {
         self.root
+    }
+
+    fn compute_callable_signature_receiver_demand(&mut self) {
+        if !self.nodes.iter().any(|node| {
+            matches!(
+                node.operator,
+                LogicalQueryOperator::Step {
+                    step: QueryStep::CallableSignature,
+                    ..
+                }
+            )
+        }) {
+            return;
+        }
+        fn field_demand(field: &str) -> PythonReceiverDemand {
+            match field.rsplit('.').next().unwrap_or(field) {
+                "python_method_kind"
+                | "python_owner_is_metaclass"
+                | "python_owner_is_zope_interface"
+                | "python_used_in_class_body" => PythonReceiverDemand::Full,
+                "python_no_args_with_decorator" => PythonReceiverDemand::SyntaxOnly,
+                _ => PythonReceiverDemand::None,
+            }
+        }
+        let mut has_consumer = vec![false; self.nodes.len()];
+        for node in &self.nodes {
+            for dep in node.operator.dependencies() {
+                has_consumer[dep.index()] = true;
+            }
+        }
+        let mut needs: Vec<PythonReceiverDemand> = has_consumer
+            .iter()
+            .enumerate()
+            .map(|(index, has)| {
+                if index == self.root.index() || !has {
+                    PythonReceiverDemand::Full
+                } else {
+                    PythonReceiverDemand::None
+                }
+            })
+            .collect();
+        for index in (0..self.nodes.len()).rev() {
+            let node = &self.nodes[index];
+            let demand = match &node.operator {
+                LogicalQueryOperator::Step {
+                    step: QueryStep::SignatureParameters | QueryStep::FileOf,
+                    ..
+                } => PythonReceiverDemand::None,
+                LogicalQueryOperator::Step {
+                    step: QueryStep::Project(columns),
+                    ..
+                } => columns
+                    .iter()
+                    .fold(PythonReceiverDemand::None, |acc, column| {
+                        acc.max(field_demand(column.source.as_str()))
+                    }),
+                LogicalQueryOperator::Step {
+                    step: QueryStep::Filter(predicates),
+                    ..
+                } => predicates.iter().fold(needs[index], |acc, predicate| {
+                    let operand_demand = match &predicate.operand {
+                        QueryRowPredicateOperand::Field(field) => field_demand(field.as_str()),
+                        QueryRowPredicateOperand::Literal(_)
+                        | QueryRowPredicateOperand::Set(_)
+                        | QueryRowPredicateOperand::None => PythonReceiverDemand::None,
+                    };
+                    acc.max(field_demand(predicate.field.as_str()))
+                        .max(operand_demand)
+                }),
+                LogicalQueryOperator::Set { .. } | LogicalQueryOperator::Limit { .. } => {
+                    needs[index]
+                }
+                _ => PythonReceiverDemand::Full,
+            };
+            for dep in node.operator.dependencies() {
+                needs[dep.index()] = needs[dep.index()].max(demand);
+            }
+        }
+        for (node, need) in self.nodes.iter_mut().zip(needs) {
+            node.callable_signature_python_receiver_demand = need;
+        }
     }
 
     /// Locate the source prefix below a validated outer suffix. Lowering adds
@@ -513,21 +611,75 @@ impl LogicalQueryPlanBuilder {
                 );
                 (id, QueryValueKind::CrossDomain)
             }
+            CodeQueryPlanSource::Join(join) => {
+                let (left, left_kind) = self.lower_child_plan(&join.left, 0);
+                let (right, _) = self.lower_child_plan(&join.right, 1);
+                let output_kind = if join.kind == JoinKind::Inner {
+                    QueryValueKind::Pair
+                } else {
+                    left_kind
+                };
+                let id = self.push_node(
+                    LogicalQueryOperator::Join {
+                        kind: join.kind,
+                        on: join.on.clone(),
+                        inputs: [left, right],
+                        left: Box::new(join.left.clone()),
+                        right: Box::new(join.right.clone()),
+                    },
+                    output_kind,
+                );
+                (id, output_kind)
+            }
         };
 
         for (step_index, step) in plan.steps.iter().enumerate() {
-            let step_output = step
-                .output_kind(output_kind)
-                .expect("typed query steps were validated before lowering");
+            let may_have_site = matches!(
+                output_kind,
+                QueryValueKind::ExpressionSite
+                    | QueryValueKind::CallArgument
+                    | QueryValueKind::CallBinding
+                    | QueryValueKind::Pair
+            ) || matches!(
+                plan.source,
+                CodeQueryPlanSource::Set { .. } | CodeQueryPlanSource::Join(_)
+            );
+            let site_filter = may_have_site
+                && matches!(step, QueryStep::Filter(_))
+                && plan.filter_reads_site_value(step_index);
+            let step_output = if matches!(step, QueryStep::LeftOf | QueryStep::RightOf) {
+                plan.value_kind_through_step(step_index)
+            } else {
+                step.output_kind(output_kind)
+                    .expect("typed query steps were validated before lowering")
+            };
             input = self.push_node(
                 LogicalQueryOperator::Step {
                     input,
                     step: step.clone(),
+                    // Bindings requires its direct ResolvedCall consumer. Shape
+                    // also requires the adjacent triple, with no intervening step.
+                    // Authored limit is a query-level output cap, not a step.
+                    call_binding_filter: match (
+                        step,
+                        plan.steps.get(step_index + 1),
+                        plan.steps.get(step_index + 2),
+                    ) {
+                        (QueryStep::CallBindings, Some(QueryStep::ResolvedCall(filter)), _)
+                        | (
+                            QueryStep::CallShape,
+                            Some(QueryStep::CallBindings),
+                            Some(QueryStep::ResolvedCall(filter)),
+                        ) => Some(Box::new(filter.clone())),
+                        _ => None,
+                    },
                     final_in_authored_suffix: step_index + 1 == plan.steps.len(),
                 },
                 step_output,
             );
             let node = &mut self.nodes[input.index()];
+            node.site_filter = site_filter;
+            node.recursion_demand = plan.step_reads_self_recursion_bound(step_index);
             node.authored_step_index = Some(step_index);
             node.authored_step_branch = self.authored_path.clone().into_boxed_slice();
             if matches!(step, QueryStep::Callers(_) | QueryStep::Callees(_)) {
@@ -558,6 +710,9 @@ impl LogicalQueryPlanBuilder {
         self.nodes.push(LogicalQueryNode {
             operator,
             output_kind,
+            site_filter: false,
+            recursion_demand: false,
+            callable_signature_python_receiver_demand: PythonReceiverDemand::None,
             depth_bound_key: None,
             authored_step_index: None,
             authored_step_branch: Box::default(),
@@ -605,6 +760,7 @@ pub(crate) enum PhysicalQueryOperator {
     SequentialExcept,
     CrossDomainCorrelate,
     CrossDomainRequireBoth,
+    KeyedJoin,
     CallReachability,
     Limit,
 }
@@ -617,12 +773,12 @@ pub(crate) struct PhysicalQueryNode {
     dependencies: Box<[PhysicalQueryNodeId]>,
     derived_layer_request: Option<DerivedLayerRequest>,
     semantic_request: Option<CodeQuerySemanticRequest>,
-    diagnostic_relation_predicates: Vec<QueryRowPredicate>,
+    diagnostic_relevance_predicates: Vec<QueryRowPredicate>,
 }
 
 impl PhysicalQueryNode {
-    pub(crate) fn diagnostic_relation_predicates(&self) -> &[QueryRowPredicate] {
-        &self.diagnostic_relation_predicates
+    pub(crate) fn diagnostic_relevance_predicates(&self) -> &[QueryRowPredicate] {
+        &self.diagnostic_relevance_predicates
     }
 
     pub(crate) const fn logical_node(&self) -> LogicalQueryNodeId {
@@ -648,11 +804,12 @@ impl PhysicalQueryNode {
 
 /// Only a unique row-local suffix can establish relevance for a producer's
 /// diagnostics. Never use outcome, proof or completeness to discharge unknowns.
-fn diagnostic_relation_predicates(
+fn diagnostic_relevance_predicates(
     logical: &LogicalQueryPlan,
     consumers: &[Vec<LogicalQueryNodeId>],
     producer: LogicalQueryNodeId,
     boundary: Option<LogicalQueryNodeId>,
+    field_name: &str,
 ) -> Vec<QueryRowPredicate> {
     let mut predicates = Vec::new();
     let mut projection: Vec<QueryRowProjectionColumn> = Vec::new();
@@ -673,16 +830,16 @@ fn diagnostic_relation_predicates(
                 ..
             } => {
                 for predicate in filters {
-                    if source(&predicate.field) != "relation" {
+                    if source(&predicate.field) != field_name {
                         continue;
                     }
                     let mut predicate = predicate.clone();
-                    predicate.field = "relation".to_string();
+                    predicate.field = field_name.to_string();
                     if let QueryRowPredicateOperand::Field(field) = &mut predicate.operand {
-                        if source(field) != "relation" {
+                        if source(field) != field_name {
                             continue;
                         }
-                        *field = "relation".to_string();
+                        *field = field_name.to_string();
                     }
                     predicates.push(predicate);
                 }
@@ -782,6 +939,7 @@ impl PhysicalQueryPlan {
                     LogicalQueryOperator::RequireBoth { .. } => {
                         PhysicalQueryOperator::CrossDomainRequireBoth
                     }
+                    LogicalQueryOperator::Join { .. } => PhysicalQueryOperator::KeyedJoin,
                     LogicalQueryOperator::Limit { .. } => PhysicalQueryOperator::Limit,
                 };
                 let dependencies = node
@@ -816,15 +974,26 @@ impl PhysicalQueryPlan {
                     dependencies,
                     derived_layer_request,
                     semantic_request,
-                    diagnostic_relation_predicates: match node.operator() {
+                    diagnostic_relevance_predicates: match node.operator() {
                         LogicalQueryOperator::Step {
                             step: QueryStep::PythonFormatIssues,
                             ..
-                        } => diagnostic_relation_predicates(
+                        } => diagnostic_relevance_predicates(
                             &logical,
                             &consumers,
                             logical_node,
                             diagnostic_boundary,
+                            "relation",
+                        ),
+                        LogicalQueryOperator::Step {
+                            step: QueryStep::PythonCallRelations,
+                            ..
+                        } => diagnostic_relevance_predicates(
+                            &logical,
+                            &consumers,
+                            logical_node,
+                            diagnostic_boundary,
+                            "fact_kind",
                         ),
                         _ => Vec::new(),
                     },
@@ -858,6 +1027,7 @@ impl PhysicalQueryPlan {
                 LogicalQueryOperator::Set { .. }
                 | LogicalQueryOperator::Correlate { .. }
                 | LogicalQueryOperator::RequireBoth { .. }
+                | LogicalQueryOperator::Join { .. }
                 | LogicalQueryOperator::Step { .. }
                 | LogicalQueryOperator::CallReachability { .. }
                 | LogicalQueryOperator::Limit { .. } => pending.push(dependencies[0]),
@@ -1066,6 +1236,10 @@ enum LogicalQueryOperatorExplain {
         relation: serde_json::Value,
     },
     RequireBoth,
+    Join {
+        join_kind: &'static str,
+        on: [String; 2],
+    },
     CallReachability {
         sinks: serde_json::Value,
         depth: Option<usize>,
@@ -1139,32 +1313,27 @@ impl LogicalQueryOperatorExplain {
                 depth: depth.map(std::num::NonZeroUsize::get),
             },
             LogicalQueryOperator::RequireBoth { .. } => Self::RequireBoth,
+            LogicalQueryOperator::Join { kind, on, .. } => Self::Join {
+                join_kind: kind.label(),
+                on: on.clone(),
+            },
             LogicalQueryOperator::Limit { count, .. } => Self::Limit { count: *count },
         }
     }
 }
 
-/// Stable, versioned explanation of a parsed query and its selected plan.
-///
-/// This is a projection rather than the serialization of the executor's
-/// internal arenas. Plan-local IDs are meaningful only within one report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodeQueryExplain {
-    pub format: &'static str,
-    pub query_schema_version: u64,
-    pub parsed_query: serde_json::Value,
-    pub logical_plan: CodeQueryLogicalPlan,
-    pub physical_plan: CodeQueryPhysicalPlan,
-    pub scheduling: CodeQueryExplainScheduling,
+pub(crate) trait CodeQueryExplainBackend: Sized {
+    fn from_internal_plan(
+        query: &CodeQuery,
+        plan: PhysicalQueryPlanExplain,
+        scheduler_workers: usize,
+    ) -> Self;
 }
-
-impl CodeQueryExplain {
-    pub const FORMAT: &'static str = "bifrost_code_query_explain/v1";
-
+impl CodeQueryExplainBackend for CodeQueryExplain {
     /// Consume an internal plan snapshot into the stable public contract.
     /// Keeping this conversion here prevents callers from accidentally
     /// publishing internal-only explain fields or cloning its JSON payloads.
-    pub(crate) fn from_internal_plan(
+    fn from_internal_plan(
         query: &CodeQuery,
         plan: PhysicalQueryPlanExplain,
         scheduler_workers: usize,
@@ -1249,72 +1418,10 @@ impl CodeQueryExplain {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodeQueryLogicalPlan {
-    pub root: u32,
-    pub nodes: Vec<CodeQueryLogicalNode>,
+trait CodeQueryLogicalOperationBackend: Sized {
+    fn from_internal(operation: LogicalQueryOperatorExplain) -> Self;
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodeQueryLogicalNode {
-    pub id: u32,
-    pub operation: CodeQueryLogicalOperation,
-    pub output_kind: &'static str,
-    /// Ordered logical dependencies. Repeated IDs preserve authored branch
-    /// occurrences that share one logical DAG node.
-    pub dependencies: Vec<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CodeQueryLogicalOperation {
-    Seed {
-        seed: serde_json::Value,
-    },
-    OccurrenceSeed {
-        seed: serde_json::Value,
-    },
-    ScopeSeed {
-        seed: serde_json::Value,
-    },
-    BindingSeed {
-        seed: serde_json::Value,
-    },
-    GenerationSiteSeed {
-        seed: serde_json::Value,
-    },
-    ExportSeed {
-        seed: serde_json::Value,
-    },
-    PathSeed {
-        seed: serde_json::Value,
-    },
-    DependencyEvidenceSeed {
-        seed: serde_json::Value,
-    },
-    ConfigurationFactsSeed {
-        seed: serde_json::Value,
-    },
-    Step {
-        step: serde_json::Value,
-    },
-    Set {
-        op: &'static str,
-    },
-    Correlate {
-        relation: serde_json::Value,
-    },
-    RequireBoth,
-    CallReachability {
-        sinks: serde_json::Value,
-        depth: Option<usize>,
-    },
-    Limit {
-        count: usize,
-    },
-}
-
-impl CodeQueryLogicalOperation {
+impl CodeQueryLogicalOperationBackend for CodeQueryLogicalOperation {
     fn from_internal(operation: LogicalQueryOperatorExplain) -> Self {
         match operation {
             LogicalQueryOperatorExplain::Seed { seed } => Self::Seed { seed },
@@ -1339,46 +1446,16 @@ impl CodeQueryLogicalOperation {
                 Self::CallReachability { sinks, depth }
             }
             LogicalQueryOperatorExplain::RequireBoth => Self::RequireBoth,
+            LogicalQueryOperatorExplain::Join { join_kind, on } => Self::Join { join_kind, on },
             LogicalQueryOperatorExplain::Limit { count } => Self::Limit { count },
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodeQueryPhysicalPlan {
-    pub root: u32,
-    pub nodes: Vec<CodeQueryPhysicalNode>,
+pub(crate) trait CodeQuerySemanticRequestBackend: Sized {
+    fn from_facets(facets: &[QuerySemanticFacet]) -> Option<Self>;
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodeQueryPhysicalNode {
-    pub id: u32,
-    pub logical_node: u32,
-    pub operator: CodeQueryPhysicalOperator,
-    pub output_kind: &'static str,
-    pub dependencies: Vec<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub semantic_request: Option<CodeQuerySemanticRequest>,
-}
-
-/// Semantic IR facets a physical query operator must access when executed.
-///
-/// Explain mode publishes this request without constructing a semantic
-/// artifact. Every field is explicit so clients can distinguish procedure-only
-/// lookup from point or control-edge traversal.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct CodeQuerySemanticRequest {
-    pub procedures: bool,
-    pub dispatch: bool,
-    pub program_points: bool,
-    pub control_edges: bool,
-    pub switch_facts: bool,
-    pub typestate: bool,
-    pub value_flow: bool,
-    pub taint: bool,
-}
-
-impl CodeQuerySemanticRequest {
+impl CodeQuerySemanticRequestBackend for CodeQuerySemanticRequest {
     fn from_facets(facets: &[QuerySemanticFacet]) -> Option<Self> {
         if facets.is_empty() {
             return None;
@@ -1400,31 +1477,11 @@ impl CodeQuerySemanticRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CodeQueryPhysicalOperator {
-    SeedScan,
-    OccurrenceScan,
-    ScopeScan,
-    BindingScan,
-    GenerationSiteScan,
-    ExportScan,
-    PathScan,
-    ConfigurationFactsScan,
-    DependencyEvidenceScan,
-    PipelineStep,
-    SequentialUnion,
-    ParallelUnion,
-    SequentialIntersection,
-    SequentialExcept,
-    CrossDomainCorrelate,
-    CrossDomainRequireBoth,
-    CallReachability,
-    Limit,
+pub(crate) trait CodeQueryPhysicalOperatorBackend: Sized {
+    fn from_internal(operator: PhysicalQueryOperator) -> Self;
 }
-
-impl CodeQueryPhysicalOperator {
-    pub(crate) const fn from_internal(operator: PhysicalQueryOperator) -> Self {
+impl CodeQueryPhysicalOperatorBackend for CodeQueryPhysicalOperator {
+    fn from_internal(operator: PhysicalQueryOperator) -> Self {
         match operator {
             PhysicalQueryOperator::SeedScan => Self::SeedScan,
             PhysicalQueryOperator::OccurrenceScan => Self::OccurrenceScan,
@@ -1443,29 +1500,10 @@ impl CodeQueryPhysicalOperator {
             PhysicalQueryOperator::CrossDomainCorrelate => Self::CrossDomainCorrelate,
             PhysicalQueryOperator::CallReachability => Self::CallReachability,
             PhysicalQueryOperator::CrossDomainRequireBoth => Self::CrossDomainRequireBoth,
+            PhysicalQueryOperator::KeyedJoin => Self::KeyedJoin,
             PhysicalQueryOperator::Limit => Self::Limit,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodeQueryExplainScheduling {
-    pub policy: CodeQuerySchedulingPolicy,
-    pub selected: CodeQuerySelectedScheduling,
-    pub max_concurrency: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CodeQuerySchedulingPolicy {
-    Auto,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CodeQuerySelectedScheduling {
-    Sequential,
-    Parallel,
 }
 
 #[cfg(test)]
@@ -1488,6 +1526,7 @@ mod tests {
             },
             inside: None,
             inside_decl: None,
+            inside_iteration: None,
             not_inside: None,
         }
     }
@@ -1512,6 +1551,183 @@ mod tests {
     fn explain(query: &CodeQuery) -> PhysicalQueryPlanExplain {
         PhysicalQueryPlan::select(LogicalQueryPlan::lower(query).expect("query should lower"))
             .explain()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#17663: language-specific steps scanned unrelated files")]
+    fn intrinsic_language_scopes_respect_set_and_pipeline_boundaries() {
+        use brokk_bifrost_core::analyzer::Language;
+        fn strip_languages(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("languages");
+                    for child in map.values_mut() {
+                        strip_languages(child);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for child in items {
+                        strip_languages(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let seeds = |source: &str| {
+            let query = CodeQuery::from_sexp(source).expect("valid query");
+            let authored = query.to_canonical_json();
+            let mut effective = query.clone();
+            effective.plan = query.plan.with_intrinsic_language_scopes().into_owned();
+            assert_eq!(
+                effective.to_canonical_json(),
+                effective
+                    .with_intrinsic_language_scopes()
+                    .to_canonical_json(),
+                "effective scope must be idempotent"
+            );
+            assert!(
+                matches!(
+                    effective.with_intrinsic_language_scopes(),
+                    std::borrow::Cow::Borrowed(_)
+                ),
+                "already-scoped query must not clone"
+            );
+            let mut authored_shape = authored.clone();
+            let mut effective_shape = effective.to_canonical_json();
+            strip_languages(&mut authored_shape);
+            strip_languages(&mut effective_shape);
+            assert_eq!(
+                authored_shape, effective_shape,
+                "only seed languages may change"
+            );
+            let logical = LogicalQueryPlan::lower(&effective).expect("query lowers");
+            assert_eq!(query.to_canonical_json(), authored);
+            logical
+                .nodes
+                .iter()
+                .filter_map(|node| match node.operator() {
+                    LogicalQueryOperator::Seed(seed) => Some(seed.languages.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for (source, expected) in [
+            (
+                "(python-commented-out-code (function))",
+                vec![vec![Language::Python]],
+            ),
+            (
+                "(python-commented-out-code (language rust (function)))",
+                vec![vec![Language::Rust]],
+            ),
+            (
+                "(python-commented-out-code (intersect (function :name \"a\") (function :name \"b\")))",
+                vec![vec![Language::Python], vec![]],
+            ),
+            (
+                "(python-commented-out-code (except (function :name \"a\") (function :name \"b\")))",
+                vec![vec![Language::Python], vec![]],
+            ),
+            (
+                "(python-commented-out-code (union (function :name \"a\") (function :name \"b\")))",
+                vec![vec![Language::Python], vec![Language::Python]],
+            ),
+            (
+                "(python-documentation (callers (enclosing-decl (function))))",
+                vec![vec![]],
+            ),
+            ("(identical-operands (comparison))", vec![vec![]]),
+            (
+                "(jsx-attribute-value :identity intrinsic (jsx_attribute))",
+                vec![vec![]],
+            ),
+            ("(class-hierarchy (enclosing-decl (class)))", vec![vec![]]),
+            (
+                "(cpp-expressions (python-import-site (function)))",
+                vec![vec![Language::Python]],
+            ),
+            (
+                "(python-documentation (join :kind anti :on (id id) :left (enclosing-decl (function :name \"a\")) :right (enclosing-decl (function :name \"b\"))))",
+                vec![vec![], vec![]],
+            ),
+            (
+                "(python-documentation (call-reachability :sources (enclosing-decl (function)) :sinks (call)))",
+                vec![vec![]],
+            ),
+        ] {
+            assert_eq!(seeds(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17663: inherited language must stop at cross-domain boundaries"
+    )]
+    fn inherited_language_stops_at_cross_domain_sources() {
+        use brokk_bifrost_core::analyzer::Language;
+        for source in [
+            "(require-both :code (call) :configuration (configuration-facts))",
+            "(correlate :relation (configuration-code :match same-project) :code (enclosing-decl (function)) :configuration (configuration-facts :format json :node-kind scalar))",
+        ] {
+            let query = CodeQuery::from_sexp(source).unwrap();
+            let outer = CodeQueryPlan {
+                source: CodeQueryPlanSource::Set {
+                    op: SetOperator::Union,
+                    branches: vec![query.plan.clone(), query.plan],
+                },
+                steps: vec![QueryStep::PythonCommentedOutCode],
+            };
+            let plan = outer.with_intrinsic_language_scopes();
+            let mut pending = vec![plan.as_ref()];
+            while let Some(plan) = pending.pop() {
+                if let CodeQueryPlanSource::Seed(seed) = &plan.source {
+                    assert_eq!(seed.languages, Vec::<Language>::new(), "{source}");
+                }
+                pending.extend(plan.source.child_plans());
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17663: narrowing cross-domain operands invalidated an authored correlation"
+    )]
+    fn intrinsic_steps_inside_configuration_key_remain_authored() {
+        let query = CodeQuery::from_sexp(
+            r#"(correlate
+            :relation (configuration-key :documents ["app.properties"])
+            :code (call-input :parameter-index 0 (call-sites-to :proof proven
+                (enclosing-decl (python-import-site (union (language java (import)) (language python (import)))))))
+            :configuration (configuration-facts :format properties :node-kind member))"#,
+        )
+        .unwrap();
+        let authored = query.to_canonical_json();
+        let effective = query.with_intrinsic_language_scopes();
+        assert!(matches!(effective, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(effective.to_canonical_json(), authored);
+        assert!(effective.validate_steps().is_ok());
+        LogicalQueryPlan::lower(&effective).expect("valid authored correlation must lower");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#17663: unwrapped Python rule enumerated Rust bindings")]
+    fn production_uninitialized_rule_lowers_both_seeds_to_python() {
+        use brokk_bifrost_core::analyzer::Language;
+        let query = CodeQuery::from_sexp("(filter :where ((relation eq undefined_placeholder_variable) (outcome eq may_be_uninitialized) (proof eq proven) (completeness eq complete)) (python-uninitialized-variable (union (binding-uses (bindings)) (occurrences :class reference :role [value_reference receiver_position]))))").unwrap();
+        let plan = LogicalQueryPlan::lower(&query.with_intrinsic_language_scopes()).unwrap();
+        let languages = plan
+            .nodes
+            .iter()
+            .filter_map(|node| match node.operator() {
+                LogicalQueryOperator::BindingSeed(seed) => Some(&seed.languages),
+                LogicalQueryOperator::OccurrenceSeed(seed) => Some(&seed.languages),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            languages,
+            vec![&vec![Language::Python], &vec![Language::Python]]
+        );
     }
 
     #[test]
@@ -1692,6 +1908,41 @@ mod tests {
             "representation_version",
         ] {
             assert!(!serialized.contains(internal_field));
+        }
+    }
+
+    #[test]
+    fn binding_filter_comes_only_from_the_next_authored_step() {
+        for (source, expected) in [
+            (
+                "(resolved-call :resolves-to \"target\" :proof exact (call-bindings (call-shape (call))))",
+                2,
+            ),
+            (
+                "(resolved-call :resolves-to \"target\" :proof exact (union (call-bindings (call-shape (call))) (call-bindings (call-shape (call)))))",
+                0,
+            ),
+            (
+                "(resolved-call :resolves-to \"target\" :proof exact (except (call-bindings (call-shape (call))) (call-bindings (call-shape (call)))))",
+                0,
+            ),
+        ] {
+            let query = CodeQuery::from_sexp(source).unwrap();
+            let logical = LogicalQueryPlan::lower(&query).unwrap();
+            let actual = logical
+                .nodes
+                .iter()
+                .filter(|node| {
+                    matches!(
+                        node.operator(),
+                        LogicalQueryOperator::Step {
+                            call_binding_filter: Some(_),
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(actual, expected, "{source}");
         }
     }
 

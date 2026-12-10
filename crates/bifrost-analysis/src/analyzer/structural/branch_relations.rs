@@ -26,6 +26,7 @@ use super::identity::{
     ComparisonContext, IdentifierRole, IdentityBudget, IdentityOpenReason, IdentityProofs,
     IdentityVerdict, MAX_COMPARISON_TREE_NODES, bounded_non_extra_children, compare_trees,
     identifier_role, is_nested_callable, ordinary_binding, php_callable_has_by_ref_capture,
+    structurally_distinct_condition,
 };
 #[cfg(test)]
 use super::identity::{
@@ -111,6 +112,7 @@ pub enum BranchOpenReason {
     MemberResolutionUnavailable,
     AmbiguousMember,
     DeferredBody,
+    OptionalSyntax,
     UnprovenActivation,
 }
 
@@ -128,6 +130,7 @@ impl BranchOpenReason {
             | Self::MemberResolutionUnavailable
             | Self::AmbiguousMember
             | Self::DeferredBody
+            | Self::OptionalSyntax
             | Self::UnprovenActivation => None,
         }
     }
@@ -145,6 +148,7 @@ impl BranchOpenReason {
             Self::MemberResolutionUnavailable => derivation_reason::MEMBER_RESOLUTION_UNAVAILABLE,
             Self::AmbiguousMember => derivation_reason::AMBIGUOUS_MEMBER,
             Self::DeferredBody => derivation_reason::DEFERRED_BODY,
+            Self::OptionalSyntax => derivation_reason::OPTIONAL_SYNTAX,
             Self::UnprovenActivation => derivation_reason::UNPROVEN_ACTIVATION,
         }
     }
@@ -603,18 +607,20 @@ fn open_pair_rows(
 /// Compare the arms of one `if` node. The range must identify the structural
 /// `if` fact exactly; nested `if` nodes are separate seeds and are not folded
 /// into this result except when they are the syntax of an `else if` chain.
-pub fn relations_for_if(
+pub fn relations_for_if<P: IdentityProofs>(
     syntax: &PreparedSyntaxTree,
+    owner_tree: &tree_sitter::Tree,
     language: Language,
     range: Range,
     env: &EnvironmentFileResult,
-    members: &ReferenceProofs,
+    members: &P,
     regions: &ConditionalRegions,
 ) -> BranchRelations {
     let mut reuse = ReuseVerdict::Content;
     let mut budget = BranchWorkBudget::new();
     let rows = relation_rows_for_if(
         syntax,
+        owner_tree,
         language,
         range,
         env,
@@ -637,23 +643,15 @@ pub struct BranchRelations {
     pub reuse: ReuseVerdict,
 }
 
-impl CarriesReuseVerdict for BranchRelations {
-    fn reuse_verdict(&self) -> ReuseVerdict {
-        self.reuse
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn relation_rows_for_if(
+/// Statement-arm relations are defined over statement arms; value-armed
+/// conditionals and unavailable syntax are decided here without environment
+/// or reference inputs.
+pub fn syntax_only_relation_rows(
     syntax: &PreparedSyntaxTree,
+    owner_tree: &tree_sitter::Tree,
     language: Language,
     range: Range,
-    env: &EnvironmentFileResult,
-    members: &ReferenceProofs,
-    regions: &ConditionalRegions,
-    budget: &mut BranchWorkBudget,
-    reuse: &mut ReuseVerdict,
-) -> Vec<BranchRelationRow> {
+) -> Option<Vec<BranchRelationRow>> {
     let if_kinds: &[&str] = match language {
         Language::Java
         | Language::JavaScript
@@ -665,32 +663,27 @@ fn relation_rows_for_if(
         | Language::Cpp => &["if_statement"],
         Language::Kotlin | Language::Rust | Language::Scala => &["if_expression"],
         Language::Ruby => &["if", "unless"],
-        _ => return Vec::new(),
+        _ => return Some(Vec::new()),
     };
-    let Some(node) = syntax
-        .tree()
+    let Some(node) = owner_tree
         .root_node()
         .named_descendant_for_byte_range(range.start_byte, range.end_byte)
         .filter(|node| node.start_byte() == range.start_byte && node.end_byte() == range.end_byte)
     else {
-        return open_rows(range, BranchOpenReason::SyntaxRecovery);
+        return Some(open_rows(range, BranchOpenReason::SyntaxRecovery));
     };
     if node.has_error() {
-        return open_rows(range, BranchOpenReason::SyntaxRecovery);
+        return Some(open_rows(range, BranchOpenReason::SyntaxRecovery));
     }
     if language == Language::Php && php_unsupported_lexical_ancestor(node) {
-        return open_rows(range, BranchOpenReason::NonLocalReference);
+        return Some(open_rows(range, BranchOpenReason::NonLocalReference));
     }
-    // Other conditionals share the `If` fact (a C# ternary, a Kotlin
-    // `when`). Statement-arm relations do not admit ternary expressions.
-    // Only a Kotlin `when` shaped like an A6 Boolean result gets a
-    // scoped open row; ordinary `when` expressions are outside this policy.
     if !if_kinds.contains(&node.kind()) {
         if language == Language::Kotlin
             && node.kind() == "when_expression"
             && kotlin_when_is_a6_shape(syntax.source(), node)
         {
-            return vec![BranchRelationRow {
+            return Some(vec![BranchRelationRow {
                 kind: BranchRelationKind::RedundantBooleanReturn,
                 verdict: BranchRelationVerdict::Open(BranchOpenReason::UnsupportedCondition),
                 owner: node_range(node),
@@ -699,10 +692,39 @@ fn relation_rows_for_if(
                 earlier_ordinal: 0,
                 later_ordinal: 0,
                 orientation: None,
-            }];
+            }]);
         }
-        return Vec::new();
+        return Some(Vec::new());
     }
+    None
+}
+
+impl CarriesReuseVerdict for BranchRelations {
+    fn reuse_verdict(&self) -> ReuseVerdict {
+        self.reuse
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relation_rows_for_if<P: IdentityProofs>(
+    syntax: &PreparedSyntaxTree,
+    owner_tree: &tree_sitter::Tree,
+    language: Language,
+    range: Range,
+    env: &EnvironmentFileResult,
+    members: &P,
+    regions: &ConditionalRegions,
+    budget: &mut BranchWorkBudget,
+    reuse: &mut ReuseVerdict,
+) -> Vec<BranchRelationRow> {
+    if let Some(rows) = syntax_only_relation_rows(syntax, owner_tree, language, range) {
+        return rows;
+    }
+    let node = owner_tree
+        .root_node()
+        .named_descendant_for_byte_range(range.start_byte, range.end_byte)
+        .filter(|node| node.start_byte() == range.start_byte && node.end_byte() == range.end_byte)
+        .expect("syntax-only check found the exact statement-arm owner");
     let mut rows = Vec::new();
     rows.extend(redundant_boolean_row(syntax, language, node, env, reuse));
     if let Some(empty_arm) = empty_if_arm_relation(node, language, regions) {
@@ -801,37 +823,56 @@ fn relation_rows_for_if(
             else {
                 continue;
             };
-            // An initializer on a later arm executes between the tests. It
-            // affects their stability, never the independent body comparison.
-            let verdict = if arms[earlier_ordinal + 1..=later_ordinal]
+            // Identity and stability are separate: once identity proved the
+            // same condition, no later effect or initializer can refute it.
+            let identity = compare_trees(earlier_condition, later_condition, &chain, budget);
+            let has_initializer = arms[earlier_ordinal + 1..=later_ordinal]
                 .iter()
-                .any(|arm| arm.initializer.is_some())
-            {
-                BranchRelationVerdict::Open(BranchOpenReason::EffectfulCondition)
-            } else {
-                compare_trees(earlier_condition, later_condition, &chain, budget).into()
-            };
-            let verdict = if verdict == BranchRelationVerdict::Proven {
-                let mut verdict = BranchRelationVerdict::Proven;
-                for index in earlier_ordinal..=later_ordinal {
-                    if let Err(reason) = budget.step() {
-                        verdict = BranchRelationVerdict::Open(reason);
-                        break;
-                    }
-                    let Some(condition) = arms[index].condition else {
-                        continue;
-                    };
-                    let stable = *stability[index].get_or_insert_with(|| {
-                        condition_stability(condition, language, syntax, env, budget)
-                    });
-                    if stable != BranchRelationVerdict::Proven {
-                        verdict = stable;
-                        break;
+                .any(|arm| arm.initializer.is_some());
+            let verdict = match identity {
+                IdentityVerdict::Distinct => BranchRelationVerdict::Distinct,
+                IdentityVerdict::Open(
+                    reason @ (IdentityOpenReason::SyntaxRecovery
+                    | IdentityOpenReason::ComparisonBudget),
+                ) => BranchRelationVerdict::Open(reason.into()),
+                IdentityVerdict::Open(reason) => {
+                    match structurally_distinct_condition(
+                        earlier_condition,
+                        later_condition,
+                        &chain,
+                        budget,
+                    ) {
+                        Ok(true) => BranchRelationVerdict::Distinct,
+                        Ok(false) if has_initializer => {
+                            BranchRelationVerdict::Open(BranchOpenReason::EffectfulCondition)
+                        }
+                        Ok(false) => BranchRelationVerdict::Open(reason.into()),
+                        Err(reason) => BranchRelationVerdict::Open(reason.into()),
                     }
                 }
-                verdict
-            } else {
-                verdict
+                IdentityVerdict::Identical if has_initializer => {
+                    BranchRelationVerdict::Open(BranchOpenReason::EffectfulCondition)
+                }
+                IdentityVerdict::Identical => {
+                    let mut verdict = BranchRelationVerdict::Proven;
+                    for index in earlier_ordinal..=later_ordinal {
+                        if let Err(reason) = budget.step() {
+                            verdict = BranchRelationVerdict::Open(reason);
+                            break;
+                        }
+                        let Some(condition) = arms[index].condition else {
+                            continue;
+                        };
+                        let stable = *stability[index].get_or_insert_with(|| {
+                            condition_stability(condition, language, syntax, env, budget)
+                        });
+                        if stable != BranchRelationVerdict::Proven {
+                            verdict = stable;
+                            break;
+                        }
+                    }
+                    verdict
+                }
             };
             if budget.exhausted() {
                 let bodies_pending =
@@ -869,15 +910,38 @@ fn redundant_boolean_row(
     env: &EnvironmentFileResult,
     reuse: &mut ReuseVerdict,
 ) -> Option<BranchRelationRow> {
+    let mut rust_condition_unproven = None;
     if language == Language::Rust {
-        let condition = node.child_by_field_name("condition")?;
+        let mut condition = node.child_by_field_name("condition")?;
         let mut budget = BranchWorkBudget::new();
-        let condition_boolean =
-            rust_boolean_expression_bounded(condition, env, syntax.source(), &mut budget);
+        let mut visited = 0;
+        while condition.kind() == "parenthesized_expression" && condition.named_child_count() == 1 {
+            if let Err(reason) = budget.visit(condition, &mut visited, 0) {
+                reuse.join_in(budget.reuse_verdict());
+                return Some(open_redundant_boolean_row(node, node, node, reason));
+            }
+            condition = condition.named_child(0).expect("one named child");
+        }
+        // Rust pattern conditions are not Boolean expressions and therefore
+        // do not form redundant Boolean-return candidates.
+        if matches!(condition.kind(), "let_condition" | "let_chain") {
+            return None;
+        }
+        let condition_boolean = rust_boolean_expression_bounded(
+            condition,
+            syntax.tree().root_node(),
+            env,
+            syntax.source(),
+            &mut budget,
+        );
         reuse.join_in(budget.reuse_verdict());
         match condition_boolean {
             Ok(true) => {}
-            Ok(false) => return None,
+            Ok(false) => {
+                // Check the arms before deciding whether the unproven
+                // condition belongs to a Boolean-return candidate.
+                rust_condition_unproven = Some(condition);
+            }
             Err(reason) => return Some(open_redundant_boolean_row(node, node, node, reason)),
         }
     }
@@ -1017,6 +1081,28 @@ fn redundant_boolean_row(
     } else {
         classify_boolean_branches(language, syntax.source(), true_body, false_body)?
     };
+    if let Some(condition) = rust_condition_unproven {
+        let mut budget = BranchWorkBudget::new();
+        let non_boolean = rust_condition_declared_non_boolean(
+            condition,
+            syntax.tree().root_node(),
+            env,
+            syntax.source(),
+            &mut budget,
+        );
+        reuse.join_in(budget.reuse_verdict());
+        match non_boolean {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(reason) => return Some(open_redundant_boolean_row(node, node, node, reason)),
+        }
+        return Some(open_redundant_boolean_row(
+            node,
+            true_body,
+            false_body,
+            BranchOpenReason::UnsupportedCondition,
+        ));
+    }
     // The first arm of a Ruby `unless` runs when its condition is false.
     let outcome = match (node.kind(), outcome) {
         ("unless", BooleanBranchOutcome::Condition) => BooleanBranchOutcome::NegatedCondition,
@@ -1072,7 +1158,10 @@ fn open_redundant_boolean_row(
         earlier: node_range(earlier),
         later: node_range(later),
         earlier_ordinal: 0,
-        later_ordinal: 1,
+        // A `later` that is the whole conditional (the Rust condition budget
+        // stop, a Scala recovery with no second arm) identifies no second arm,
+        // so the row names no pair and keeps equal ordinals.
+        later_ordinal: usize::from(later.id() != owner.id()),
         orientation: None,
     }
 }
@@ -1081,6 +1170,25 @@ fn scala_has_else_keyword(node: Node<'_>) -> bool {
     let mut cursor = node.walk();
     node.children(&mut cursor)
         .any(|child| child.kind() == "else")
+}
+
+fn if_arm_parts<'tree>(
+    node: Node<'tree>,
+    language: Language,
+) -> Result<(Option<Node<'tree>>, Node<'tree>), BranchOpenReason> {
+    let condition = node
+        .child_by_field_name("condition")
+        .ok_or(BranchOpenReason::MissingBranchField)?;
+    if language == Language::Cpp && condition.kind() == "condition_clause" {
+        Ok((
+            condition.child_by_field_name("initializer"),
+            condition
+                .child_by_field_name("value")
+                .ok_or(BranchOpenReason::MissingBranchField)?,
+        ))
+    } else {
+        Ok((node.child_by_field_name("initializer"), condition))
+    }
 }
 
 fn collect_arms<'tree>(
@@ -1099,13 +1207,10 @@ fn collect_arms<'tree>(
             return Err(BranchOpenReason::SyntaxRecovery);
         }
         budget.arm()?;
+        let (initializer, condition) = if_arm_parts(current, language)?;
         arms.push(Arm {
-            initializer: current.child_by_field_name("initializer"),
-            condition: Some(
-                current
-                    .child_by_field_name("condition")
-                    .ok_or(BranchOpenReason::MissingBranchField)?,
-            ),
+            initializer,
+            condition: Some(condition),
             body: current
                 .child_by_field_name(body_field)
                 .ok_or(BranchOpenReason::MissingBranchField)?,
@@ -1347,8 +1452,9 @@ fn rust_unary_not_operand(node: Node<'_>) -> Option<Node<'_>> {
     node.named_child(0)
 }
 
-fn rust_boolean_expression_bounded(
-    mut expression: Node<'_>,
+fn rust_boolean_expression_bounded<'tree>(
+    mut expression: Node<'tree>,
+    primary_root: Node<'tree>,
     env: &EnvironmentFileResult,
     source: &str,
     budget: &mut BranchWorkBudget,
@@ -1380,7 +1486,7 @@ fn rust_boolean_expression_bounded(
                     match binding_of(env, name, expression.start_byte(), Some(Namespace::Value)) {
                         BindingOfOutcome::Reached(index)
                         | BindingOfOutcome::Shadowed { winner: index, .. } => {
-                            rust_declared_boolean(env, index, expression, source)
+                            rust_declared_boolean(env, index, expression, primary_root, source)
                         }
                         BindingOfOutcome::NoBinding | BindingOfOutcome::Incomplete(_) => false,
                     },
@@ -1391,23 +1497,61 @@ fn rust_boolean_expression_bounded(
     }
 }
 
-fn rust_declared_boolean(
+/// Find the main-tree macro invocation enclosing an admitted operand node.
+/// Its ancestors, unlike the embedded tree's synthetic wrapper, own the
+/// function and lexical bindings surrounding the macro call.
+fn primary_scope_node<'tree>(primary_root: Node<'tree>, embedded: Node<'_>) -> Option<Node<'tree>> {
+    let host =
+        primary_root.named_descendant_for_byte_range(embedded.start_byte(), embedded.end_byte())?;
+    std::iter::successors(Some(host), |node| node.parent())
+        .find(|node| node.kind() == "macro_invocation")
+}
+
+fn rust_binding_declaration<'tree>(
     env: &EnvironmentFileResult,
     index: usize,
-    reference: Node<'_>,
-    source: &str,
-) -> bool {
+    reference: Node<'tree>,
+    primary_root: Node<'tree>,
+) -> Option<Node<'tree>> {
     let mut root = reference;
     while let Some(parent) = root.parent() {
         root = parent;
     }
     let range = env.bindings[index].range;
-    let Some(name) = root.named_descendant_for_byte_range(range.start_byte, range.end_byte) else {
-        return false;
-    };
+    fn exact_name(scope: Node<'_>, range: Range) -> Option<Node<'_>> {
+        scope
+            .named_descendant_for_byte_range(range.start_byte, range.end_byte)
+            .filter(|name| {
+                name.start_byte() == range.start_byte && name.end_byte() == range.end_byte
+            })
+    }
+    // An operand may itself contain a declaration. Otherwise locate the
+    // invocation in the main tree and climb to the scope holding the binder.
+    let name = exact_name(root, range).or_else(|| {
+        let anchor = primary_scope_node(primary_root, reference)?;
+        let scope = std::iter::successors(Some(anchor), |node| node.parent()).find(|node| {
+            node.start_byte() <= range.start_byte && range.end_byte <= node.end_byte()
+        })?;
+        exact_name(scope, range)
+    });
+    let name = name?;
     let form = std::iter::successors(Some(name), |node| node.parent())
-        .find(|node| matches!(node.kind(), "parameter" | "let_declaration"));
-    let Some(form) = form else {
+        .find(|node| matches!(node.kind(), "parameter" | "let_declaration"))?;
+    let pattern = form.child_by_field_name("pattern")?;
+    if pattern.start_byte() > range.start_byte || range.end_byte > pattern.end_byte() {
+        return None;
+    }
+    Some(form)
+}
+
+fn rust_declared_boolean<'tree>(
+    env: &EnvironmentFileResult,
+    index: usize,
+    reference: Node<'tree>,
+    primary_root: Node<'tree>,
+    source: &str,
+) -> bool {
+    let Some(form) = rust_binding_declaration(env, index, reference, primary_root) else {
         return false;
     };
     if form
@@ -1422,6 +1566,94 @@ fn rust_declared_boolean(
         && form
             .child_by_field_name("value")
             .is_some_and(|value| value.kind() == "boolean_literal")
+}
+
+fn rust_condition_declared_non_boolean<'tree>(
+    condition: Node<'tree>,
+    primary_root: Node<'tree>,
+    env: &EnvironmentFileResult,
+    source: &str,
+    budget: &mut BranchWorkBudget,
+) -> Result<bool, BranchOpenReason> {
+    // `!x` can invoke an overloaded operator, even if x is non-Boolean.
+    if condition.kind() != "identifier" {
+        return Ok(false);
+    }
+    let Some(name) = source.get(condition.byte_range()) else {
+        return Ok(false);
+    };
+    let index = match binding_of(env, name, condition.start_byte(), Some(Namespace::Value)) {
+        BindingOfOutcome::Reached(index) | BindingOfOutcome::Shadowed { winner: index, .. } => {
+            index
+        }
+        BindingOfOutcome::NoBinding | BindingOfOutcome::Incomplete(_) => return Ok(false),
+    };
+    let Some(form) = rust_binding_declaration(env, index, condition, primary_root) else {
+        return Ok(false);
+    };
+    let range = env.bindings[index].range;
+    if !form.child_by_field_name("pattern").is_some_and(|pattern| {
+        pattern.start_byte() == range.start_byte && pattern.end_byte() == range.end_byte
+    }) {
+        return Ok(false);
+    }
+    let Some(ty) = form.child_by_field_name("type") else {
+        return Ok(false);
+    };
+    if ty.kind() == "primitive_type" {
+        return Ok(source.get(ty.byte_range()).is_some_and(|ty| ty != "bool"));
+    }
+    if matches!(
+        ty.kind(),
+        "reference_type" | "pointer_type" | "tuple_type" | "array_type" | "function_type"
+    ) {
+        return Ok(true);
+    }
+    if ty.kind() != "type_identifier" {
+        return Ok(false);
+    }
+    let Some(type_name) = source.get(ty.byte_range()) else {
+        return Ok(false);
+    };
+    // Type parameters and imports may name bool or an alias of it.
+    if !matches!(
+        binding_of(env, type_name, ty.start_byte(), Some(Namespace::Type)),
+        BindingOfOutcome::NoBinding
+    ) {
+        return Ok(false);
+    }
+    let mut visited = 0;
+    for scope in std::iter::successors(ty.parent(), |node| node.parent()) {
+        if !matches!(scope.kind(), "source_file" | "declaration_list" | "block") {
+            continue;
+        }
+        let mut cursor = scope.walk();
+        let mut found = None;
+        for item in scope.named_children(&mut cursor) {
+            budget.visit(item, &mut visited, 0)?;
+            if !matches!(
+                item.kind(),
+                "struct_item" | "enum_item" | "union_item" | "type_item" | "trait_item"
+            ) || item
+                .child_by_field_name("name")
+                .and_then(|name| source.get(name.byte_range()))
+                != Some(type_name)
+            {
+                continue;
+            }
+            if found.is_some() {
+                return Ok(false);
+            }
+            found = Some(matches!(
+                item.kind(),
+                "struct_item" | "enum_item" | "union_item"
+            ));
+        }
+        if let Some(non_boolean) = found {
+            return Ok(non_boolean);
+        }
+    }
+    Ok(false)
 }
 
 fn has_with_ancestor(node: Node<'_>) -> bool {
@@ -1559,8 +1791,7 @@ fn condition_stability(
         return csharp_condition_stability(condition, syntax.source(), env, budget);
     }
     let c_dialect = syntax.dialect() == crate::analyzer::LanguageDialect::CppC;
-    let baseline =
-        basic_condition_stability(condition, language, c_dialect, syntax.source(), env, budget);
+    let baseline = basic_condition_stability(condition, language, c_dialect, syntax, env, budget);
     if language != Language::Java
         || !matches!(
             baseline,
@@ -2288,14 +2519,122 @@ fn csharp_declared_type(node: Node<'_>, source: &str) -> Option<CSharpConditionT
     }
 }
 
+// Restrict typeof to parameters in the function body and initialized locals
+// in a preceding statement of the same block. Source order alone does not
+// establish initialization across a nested function or a switch entry.
+fn js_initialized_binding(
+    env: &EnvironmentFileResult,
+    index: usize,
+    reference: Node<'_>,
+    budget: &mut BranchWorkBudget,
+) -> Result<bool, BranchOpenReason> {
+    // A lexical declaration or parameter that binds the reference encloses
+    // it, so climb to the nearest ancestor holding the binder and descend
+    // from there, charging each node visited.
+    let range = env.bindings[index].range;
+    let contains =
+        |node: Node<'_>| node.start_byte() <= range.start_byte && range.end_byte <= node.end_byte();
+    let mut name = reference;
+    loop {
+        budget.step()?;
+        if contains(name) {
+            break;
+        }
+        let Some(parent) = name.parent() else {
+            return Ok(false);
+        };
+        name = parent;
+    }
+    loop {
+        let mut cursor = name.walk();
+        let mut next = None;
+        for child in name.named_children(&mut cursor) {
+            budget.step()?;
+            if contains(child) {
+                next = Some(child);
+                break;
+            }
+        }
+        let Some(child) = next else {
+            break;
+        };
+        name = child;
+    }
+    if name.start_byte() != range.start_byte || name.end_byte() != range.end_byte {
+        return Ok(false);
+    }
+    let Some(parent) = name.parent() else {
+        return Ok(false);
+    };
+    let block = if parent.kind() == "variable_declarator"
+        && parent.child_by_field_name("name") == Some(name)
+        && parent.child_by_field_name("value").is_some()
+    {
+        let Some(declaration) = parent.parent() else {
+            return Ok(false);
+        };
+        if declaration.kind() != "lexical_declaration" {
+            return Ok(false);
+        }
+        let Some(block) = declaration.parent() else {
+            return Ok(false);
+        };
+        if block.kind() != "statement_block" {
+            return Ok(false);
+        }
+        Some((block, declaration.end_byte()))
+    } else if env.bindings[index].kind == BindingKind::Parameter {
+        let mut owner = None;
+        if parent.kind() == "arrow_function"
+            && parent.child_by_field_name("parameter") == Some(name)
+        {
+            owner = Some(parent);
+        } else {
+            let mut current = parent;
+            loop {
+                budget.step()?;
+                if current.kind() == "formal_parameters" {
+                    owner = current.parent();
+                    break;
+                }
+                let Some(next) = current.parent() else {
+                    break;
+                };
+                current = next;
+            }
+        }
+        owner
+            .and_then(|owner| owner.child_by_field_name("body"))
+            .map(|body| (body, body.start_byte()))
+    } else {
+        None
+    };
+    let Some((block, after)) = block else {
+        return Ok(false);
+    };
+    let mut current = reference;
+    while let Some(parent) = current.parent() {
+        budget.step()?;
+        if parent == block {
+            return Ok(current.start_byte() >= after);
+        }
+        if is_nested_callable(parent, Language::JavaScript) {
+            return Ok(false);
+        }
+        current = parent;
+    }
+    Ok(false)
+}
+
 fn basic_condition_stability(
     condition: Node<'_>,
     language: Language,
     c_dialect: bool,
-    source: &str,
+    syntax: &PreparedSyntaxTree,
     env: &EnvironmentFileResult,
     budget: &mut BranchWorkBudget,
 ) -> BranchRelationVerdict {
+    let source = syntax.source();
     if matches!(language, Language::JavaScript | Language::TypeScript)
         && has_with_ancestor(condition)
     {
@@ -2318,7 +2657,13 @@ fn basic_condition_stability(
             let Some(operand) = rust_unary_not_operand(node) else {
                 return BranchRelationVerdict::Open(BranchOpenReason::UnsupportedCondition);
             };
-            match rust_boolean_expression_bounded(operand, env, source, budget) {
+            match rust_boolean_expression_bounded(
+                operand,
+                syntax.tree().root_node(),
+                env,
+                source,
+                budget,
+            ) {
                 Ok(true) => {}
                 Ok(false) => {
                     return BranchRelationVerdict::Open(BranchOpenReason::UnsupportedCondition);
@@ -2348,6 +2693,9 @@ fn basic_condition_stability(
                     | "!"
                     | "==="
                     | "!=="
+                    | "&&"
+                    | "||"
+                    | "typeof"
                     | "("
                     | ")"
             ),
@@ -2534,6 +2882,17 @@ fn basic_condition_stability(
         if !allowed {
             return BranchRelationVerdict::Open(BranchOpenReason::UnsupportedCondition);
         }
+        if matches!(language, Language::JavaScript | Language::TypeScript)
+            && kind == "unary_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "typeof")
+            && !node
+                .child_by_field_name("argument")
+                .is_some_and(|arg| arg.kind() == "identifier")
+        {
+            return BranchRelationVerdict::Open(BranchOpenReason::UnsupportedCondition);
+        }
         if matches!(kind, "identifier" | "simple_identifier") {
             let Some(name) = source.get(node.byte_range()) else {
                 return BranchRelationVerdict::Open(BranchOpenReason::SyntaxRecovery);
@@ -2545,7 +2904,27 @@ fn basic_condition_stability(
                         && (!matches!(language, Language::Scala | Language::CSharp)
                             || declared_boolean(env, index, node, source))
                         && (language != Language::Cpp
-                            || cpp_stable_declaration(env, index, node, source, c_dialect)) => {}
+                            || cpp_stable_declaration(env, index, node, source, c_dialect)) =>
+                {
+                    if matches!(language, Language::JavaScript | Language::TypeScript)
+                        && node.parent().is_some_and(|parent| {
+                            parent.kind() == "unary_expression"
+                                && parent
+                                    .child_by_field_name("operator")
+                                    .is_some_and(|op| op.kind() == "typeof")
+                        })
+                    {
+                        match js_initialized_binding(env, index, node, budget) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return BranchRelationVerdict::Open(
+                                    BranchOpenReason::NonLocalReference,
+                                );
+                            }
+                            Err(reason) => return BranchRelationVerdict::Open(reason),
+                        }
+                    }
+                }
                 BindingOfOutcome::Reached(_) | BindingOfOutcome::Shadowed { .. } => {
                     return BranchRelationVerdict::Open(BranchOpenReason::NonLocalReference);
                 }
@@ -2840,6 +3219,7 @@ impl From<IdentityOpenReason> for BranchOpenReason {
             IdentityOpenReason::MemberResolutionUnavailable => Self::MemberResolutionUnavailable,
             IdentityOpenReason::AmbiguousMember => Self::AmbiguousMember,
             IdentityOpenReason::DeferredBody => Self::DeferredBody,
+            IdentityOpenReason::OptionalSyntax => Self::OptionalSyntax,
             IdentityOpenReason::UnprovenActivation => Self::UnprovenActivation,
         }
     }
@@ -2903,7 +3283,8 @@ impl IdentityProofs for ReferenceProofs {
             }
             BranchOpenReason::DeferredBody => IdentityOpenReason::DeferredBody,
             BranchOpenReason::UnprovenActivation => IdentityOpenReason::UnprovenActivation,
-            BranchOpenReason::EffectfulBody
+            BranchOpenReason::OptionalSyntax
+            | BranchOpenReason::EffectfulBody
             | BranchOpenReason::EffectfulCondition
             | BranchOpenReason::UnsupportedCondition => {
                 unreachable!("effect reason in member proof")
@@ -3080,7 +3461,7 @@ mod tests {
             assert_eq!(name.kind(), "identifier");
             let env = environment(source, tree.root_node(), &[name]);
             assert_eq!(
-                rust_declared_boolean(&env, 0, name, source),
+                rust_declared_boolean(&env, 0, name, tree.root_node(), source),
                 expected,
                 "{source}"
             );
@@ -3306,7 +3687,6 @@ mod tests {
             crate::text_utils::compute_line_starts(source),
             crate::analyzer::LanguageDialect::for_path(language, Path::new(path)),
             PreparedSourceOrigin::Disk,
-            None,
         )
     }
 
@@ -3360,7 +3740,13 @@ mod tests {
                 .unwrap();
             let env = environment(&source, tree.root_node(), &[]);
             assert_eq!(
-                rust_boolean_expression_bounded(node, &env, &source, &mut BranchWorkBudget::new()),
+                rust_boolean_expression_bounded(
+                    node,
+                    tree.root_node(),
+                    &env,
+                    &source,
+                    &mut BranchWorkBudget::new()
+                ),
                 Ok(true)
             );
         }
@@ -3603,11 +3989,12 @@ mod tests {
             crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
         for expected in [4095, 4096, 4097] {
             let elements = (expected - 4) / 2;
-            let source = format!(
-                "[{}{}]",
-                vec!["0"; elements].join(","),
-                if expected % 2 == 1 { "," } else { "" }
-            );
+            let mut values = vec!["0"; elements];
+            if expected % 2 == 1 {
+                values.pop();
+                values[0] = "(0)";
+            }
+            let source = format!("[{}]", values.join(","));
             let tree = parse(&source, Language::Python, "case.py");
             let root = tree.root_node();
             let mut nodes = vec![root];

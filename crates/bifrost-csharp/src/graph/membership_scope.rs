@@ -23,7 +23,7 @@ use brokk_bifrost_core::analyzer::memo_attribution::CaptureScopedMemo;
 use brokk_bifrost_core::CancellationToken;
 use brokk_bifrost_core::analyzer::capabilities::{
     AdditionalFileDependencies, CSharpCompilationMembershipOpenCause, DescendantIndexScope,
-    FileDependencyFacts, ImportAnalysisProvider, ImportGraphBindingSurface,
+    FileDependencyFacts, ImportAnalysisProvider, ImportEdgeFactsVisit, ImportGraphBindingSurface,
     ImportGraphInputDigests, ImportReachability, ImportResolutionDependencies,
     ImportedFileEdgeFacts, ImportedFileEdgeTargets, TypeHierarchyProvider,
 };
@@ -80,8 +80,12 @@ pub struct MembershipScopedSource<'a> {
     /// print the count stay byte-identical to the former doubt counter.
     events: Arc<AtomicUsize>,
     /// Query-owned filtered type lists shared by the source accessors.
-    static_types: CaptureScopedMemo<OnceLock<std::sync::Arc<Vec<CodeUnit>>>>,
-    usage_static_types: CaptureScopedMemo<OnceLock<std::sync::Arc<Vec<CodeUnit>>>>,
+    static_types: CaptureScopedMemo<
+        OnceLock<std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>>,
+    >,
+    usage_static_types: CaptureScopedMemo<
+        OnceLock<std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>>,
+    >,
 }
 
 /// One assumption a resolution made about the compilation's contents. Every
@@ -1035,7 +1039,7 @@ impl ImportAnalysisProvider for MembershipScopedSource<'_> {
         &self,
         targets: &HashSet<ProjectFile>,
         cancellation: &CancellationToken,
-    ) -> HashSet<ProjectFile> {
+    ) -> (HashMap<ProjectFile, HashSet<ProjectFile>>, bool) {
         self.inner
             .referencing_files_of_targets(targets, cancellation)
     }
@@ -1100,7 +1104,7 @@ impl ImportAnalysisProvider for MembershipScopedSource<'_> {
         selected_ordinals: &HashMap<ProjectFile, Vec<u32>>,
         cancellation: Option<&CancellationToken>,
         visit: &mut dyn FnMut(&ProjectFile, Vec<ImportedFileEdgeFacts>) -> bool,
-    ) -> Option<()> {
+    ) -> ImportEdgeFactsVisit {
         self.inner.for_each_import_edge_facts_from_infos(
             files,
             import_infos,
@@ -1132,6 +1136,15 @@ impl ImportAnalysisProvider for MembershipScopedSource<'_> {
     ) -> Option<AdditionalFileDependencies> {
         self.inner
             .additional_direct_file_dependencies(files, cancellation)
+    }
+
+    fn import_target_paths(
+        &self,
+        file: &ProjectFile,
+        import: &ImportInfo,
+        is_file: &dyn Fn(&std::path::Path) -> bool,
+    ) -> Option<Vec<std::path::PathBuf>> {
+        self.inner.import_target_paths(file, import, is_file)
     }
 
     fn import_info_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Vec<ImportInfo> {
@@ -1193,10 +1206,6 @@ impl ImportAnalysisProvider for MembershipScopedSource<'_> {
     ) -> Option<()> {
         self.inner
             .for_each_imported_file_edges_from_infos(files, import_infos, cancellation, visit)
-    }
-
-    fn relevant_imports_for(&self, code_unit: &CodeUnit) -> HashSet<String> {
-        self.inner.relevant_imports_for(code_unit)
     }
 
     fn could_import_file(
@@ -1569,7 +1578,10 @@ impl CSharpSource for MembershipScopedSource<'_> {
             .using_namespaces_of_limited(file, limit, continue_query)
     }
 
-    fn using_aliases_of(&self, file: &ProjectFile) -> Arc<HashMap<String, String>> {
+    fn using_aliases_of(
+        &self,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>> {
         self.inner.using_aliases_of(file)
     }
 
@@ -1583,7 +1595,9 @@ impl CSharpSource for MembershipScopedSource<'_> {
             .using_aliases_of_limited(file, limit, continue_query)
     }
 
-    fn global_static_using_type_names(&self) -> std::sync::Arc<Vec<String>> {
+    fn global_static_using_type_names(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<String>>> {
         self.inner.global_static_using_type_names()
     }
 
@@ -1596,14 +1610,20 @@ impl CSharpSource for MembershipScopedSource<'_> {
             .global_static_using_type_names_limited(limit, continue_query)
     }
 
-    fn global_static_using_types(&self) -> std::sync::Arc<Vec<CodeUnit>> {
+    fn global_static_using_types(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>> {
         self.static_types.read(
             &self.read_capability.memo_attribution(),
             |static_types_memo| {
                 static_types_memo
                     .get_or_init(|| {
                         std::sync::Arc::new(
-                            self.admit_vec(self.inner.global_static_using_types().iter().cloned()),
+                            brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                                self.admit_vec(
+                                    self.inner.global_static_using_types().iter().cloned(),
+                                ),
+                            ),
                         )
                     })
                     .clone()
@@ -1611,22 +1631,30 @@ impl CSharpSource for MembershipScopedSource<'_> {
         )
     }
 
-    fn usage_global_static_using_types(&self) -> std::sync::Arc<Vec<CodeUnit>> {
+    fn usage_global_static_using_types(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>> {
         self.usage_static_types.read(
             &self.read_capability.memo_attribution(),
             |usage_static_types_memo| {
                 usage_static_types_memo
                     .get_or_init(|| {
-                        std::sync::Arc::new(self.admit_vec(
-                            self.inner.usage_global_static_using_types().iter().cloned(),
-                        ))
+                        std::sync::Arc::new(
+                            brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                                self.admit_vec(
+                                    self.inner.usage_global_static_using_types().iter().cloned(),
+                                ),
+                            ),
+                        )
                     })
                     .clone()
             },
         )
     }
 
-    fn global_using_namespaces(&self) -> std::sync::Arc<HashSet<String>> {
+    fn global_using_namespaces(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<String>>> {
         self.inner.global_using_namespaces()
     }
 
@@ -1647,7 +1675,10 @@ impl CSharpSource for MembershipScopedSource<'_> {
             .global_using_namespaces_limited(limit, continue_query)
     }
 
-    fn global_using_aliases(&self) -> std::sync::Arc<HashMap<String, String>> {
+    fn global_using_aliases(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>>
+    {
         self.inner.global_using_aliases()
     }
 

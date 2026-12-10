@@ -98,13 +98,18 @@ impl SelectedResolutionTypedSource<'_, '_> {
         let captured = reader
             .as_ref()
             .and_then(|reader| reader.inventory_generation);
-        let shared = self.external_inventory_generation.as_ref().or_else(|| {
-            reader
-                .as_ref()
-                .and_then(|reader| reader.inventory_clock.as_ref())
-        });
+        let shared = self
+            .external_inventory_generation
+            .as_ref()
+            .map(|clock| clock.snapshot())
+            .or_else(|| {
+                reader
+                    .as_ref()
+                    .and_then(|reader| reader.inventory_clock.as_ref())
+                    .map(|clock| clock.snapshot())
+            });
         let clock = match shared {
-            Some(clock) => clock.snapshot(),
+            Some(clock) => clock,
             None => super::super::jvm_external_publication::JvmInventoryRequestClock::captured(
                 match captured {
                     Some(generation) => generation,
@@ -144,12 +149,15 @@ impl SelectedResolutionTypedSource<'_, '_> {
         use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
         let reason = self.context_identities.named_semantic(
             CanonicalHasher::new(b"jvm-provider-inventory-changed:v1").finish(),
-            "JVMProviderPublicationUnavailable",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::JVMProviderPublicationUnavailable
+                .label(),
+            crate::analyzer::resolution::ReasonDeterminism::Request {
+                cause: "JVM provider inventory changed",
+            },
             "JVM provider inventory changed during the request",
         );
         TypedFactReadOutcome::exhausted(ResolutionCompletion::incomplete([
-            ResolutionIncompleteReason::UnsupportedSemantic(reason),
+            ResolutionIncompleteReason::ProviderPublicationChanged(reason),
         ]))
     }
 
@@ -534,10 +542,9 @@ impl SelectedResolutionTypedSource<'_, '_> {
             return Ok(JvmInventoryMemoValue::new(false, proof));
         }
         let scopes = decode_external_owner_scopes(owner, row, true)?;
-        Ok(JvmInventoryMemoValue::new(
-            scopes.types_complete && scopes.supertypes_complete,
-            proof,
-        ))
+        // This certifies the selected nominal owner, not its inherited member
+        // surface. Hierarchy consumers carry supertypes_complete separately.
+        Ok(JvmInventoryMemoValue::new(scopes.types_complete, proof))
     }
 
     /// The model-declared counterpart of `external_owner_has_no_static_value`:
@@ -1492,6 +1499,8 @@ impl SelectedResolutionTypedSource<'_, '_> {
             {
                 let callable = matches!(kind.as_str(), "method" | "function" | "constructor");
                 let member = crate::analyzer::resolution::ExternalMemberIdentity {
+                    hidden_owner_record_id: None,
+                    hidden_visible_lookup: None,
                     owner: owner.clone(),
                     ordinal,
                 };
@@ -1612,10 +1621,9 @@ impl SelectedResolutionTypedSource<'_, '_> {
                 let completion = if generic {
                     // No erased signature or unconstrained inference is a proof
                     // of an exact substitution for an external type variable.
-                    let reason = self.context_identities.named_semantic(
+                    let reason = self.context_identities.named_unaudited_semantic(
                         member.jvm_generic_signature_obligation_digest(),
-                        "UnsupportedExternalSignatureTypeVariable",
-                        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                        brokk_bifrost_store_api::resolution::FrozenLabel::UnsupportedExternalSignatureTypeVariable,
                         "The external declaration has an unproven type-variable substitution",
                     );
                     if !generic_parameters {
@@ -1833,7 +1841,7 @@ impl SelectedResolutionTypedSource<'_, '_> {
                         owner.clone(),
                         LoweredIntrinsicTypeDescriptor::new(
                             identity,
-                            IntrinsicTypeKind::LanguageBuiltin,
+                            IntrinsicTypeKind::ExternalOwner,
                             owner.owner_fqn.as_ref(),
                         ),
                     ))
@@ -2041,7 +2049,7 @@ impl TypeTermHooks for JvmTypeTermHooks<'_> {
                 owners.get(name).and_then(Option::as_ref).map(|owner| {
                     (
                         self.identities.external_owner_semantic(owner, self.names),
-                        IntrinsicTypeKind::LanguageBuiltin,
+                        IntrinsicTypeKind::ExternalOwner,
                         name.clone(),
                     )
                 })
@@ -2205,10 +2213,9 @@ pub(super) fn lower_type_term(
             .map_or(term, |(head, _arguments)| head);
         let known = hooks.nominal(head, &memo.owners)?;
         let incomplete_type = || {
-            let reason = identities.named_semantic(
+            let reason = identities.named_unaudited_semantic(
                 digest,
-                "UnsupportedExternalSignatureType",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::UnsupportedExternalSignatureType,
                 "The external declaration type term has no proven exact native substitution",
             );
             ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
@@ -2239,6 +2246,8 @@ pub(super) fn lower_type_term(
         } else {
             (
                 IntrinsicTypeKind::Structural,
+                // No values are published and completion is incomplete, so this
+                // placeholder cannot establish a structural type identity.
                 "unknown-external-type".to_owned(),
                 Vec::new(),
                 incomplete_type(),
@@ -2465,11 +2474,127 @@ mod inventory_generation_tests {
         SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
         tests::qualifier_completion_gap_fixture,
     };
-    use rusqlite::types::Value;
+    use brokk_bifrost_store_api::model_catalog::CatalogValue as Value;
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn external_owner_descriptor_agrees_before_and_after_signature_lowering() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let provider = jvm_external_provider_id("descriptor-order-fixture");
+        let owner = ExternalOwnerIdentity {
+            provider_id: Arc::from(provider.as_str()),
+            owner_fqn: Arc::from("example.Owner"),
+        };
+        let projection = JvmExternalProjection {
+            provider_id: provider.clone(),
+            semantic_sha256: "descriptor-order-fixture".into(),
+            source_identity: "fixture".into(),
+            owners: vec![vec![
+                Value::Text(provider.clone()),
+                Value::Text(owner.owner_fqn.to_string()),
+                Value::Integer(1),
+                Value::Integer(1),
+                Value::Integer(1),
+                Value::Integer(1),
+                Value::Text("[]".into()),
+            ]],
+            members: vec![vec![
+                Value::Text(provider.clone()),
+                Value::Text(owner.owner_fqn.to_string()),
+                Value::Integer(0),
+                Value::Text("get".into()),
+                Value::Text("method".into()),
+                Value::Text("public".into()),
+                Value::Integer(0),
+                Value::Integer(1),
+                Value::Integer(1),
+                Value::Null,
+                Value::Text("[]".into()),
+                Value::Text(r#"{"kind":"named","name":"example.Owner"}"#.into()),
+                Value::Integer(0),
+                Value::Text("[]".into()),
+            ]],
+            supertypes: Vec::new(),
+        };
+        store
+            .publish_jvm_external_projection(|| Ok(Some(projection)), || false)
+            .unwrap();
+        let generation = store.jvm_external_inventory_generation().unwrap();
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must select")
+        };
+        let typed = SelectedResolutionTypedSource::new_on_demand(&selection)
+            .with_external_providers(vec![provider])
+            .with_external_inventory_generation(&store, Some(generation));
+        let names = selection
+            .shared_name_table()
+            .interner(selection.connection());
+        let identity = typed
+            .context_identities
+            .external_owner_semantic(&owner, &names);
+        let definition = typed
+            .context_identities
+            .external_member_semantic(&owner, 0, &names);
+        let read = || {
+            let mut rows = Vec::new();
+            let mut sink = |page: &[SelectedTypedRow<LoweredIntrinsicTypeDescriptor>]| {
+                rows.extend(
+                    page.iter()
+                        .map(|row| (row.row().kind(), row.row().spelling().to_owned())),
+                );
+                Ok(true)
+            };
+            assert!(
+                typed
+                    .visit_external_type_descriptors(
+                        &[identity],
+                        &cancellation,
+                        &mut TypedFactPageVisitor::new(&mut sink)
+                    )
+                    .unwrap()
+                    .is_exhausted()
+            );
+            rows
+        };
+        let before = read();
+        assert_eq!(
+            before,
+            vec![(IntrinsicTypeKind::ExternalOwner, "example.Owner".to_owned())]
+        );
+        assert!(typed.external_signatures.borrow().descriptors.is_empty());
+        assert!(
+            typed
+                .materialize_external_declaration_types(&[definition], &cancellation)
+                .unwrap()
+                .is_exhausted()
+        );
+        assert!(
+            typed
+                .external_signatures
+                .borrow()
+                .descriptors
+                .contains_key(&identity)
+        );
+        assert_eq!(read(), before);
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#12245: evicted JVM declarations and owner authority returned complete answers"
+        "#19188: provider publication drift was memoized as content incomplete; #12245: evicted declarations returned complete answers"
     )]
     #[expect(
         clippy::disallowed_methods,
@@ -2670,16 +2795,66 @@ mod inventory_generation_tests {
                 .evidence(),
             &ResolutionCompletion::Complete
         );
-        store
-            .conn
-            .execute_fixture(move |conn| -> StoreResult<()> {
+        let owner_id = typed
+            .context_identities
+            .external_owner_semantic(&owner, &names);
+        let mut pages = 0;
+        let mut sink = |page: &[_]| {
+            assert!(!page.is_empty());
+            pages += 1;
+            let provider = provider.clone();
+            store.conn.execute_fixture(move |conn| -> StoreResult<()> {
                 conn.execute(
                     "DELETE FROM jvm_external_provider_publications WHERE provider_id=?1",
-                    [provider],
+                    [&provider],
                 )?;
                 Ok(())
+            })?;
+            Ok(true)
+        };
+        let changed = typed
+            .visit_external_member_owners(
+                &[owner_id],
+                &cancellation,
+                &mut TypedFactPageVisitor::with_maximum_rows(&mut sink, 1),
+            )
+            .unwrap();
+        assert_eq!(pages, 1, "the publication changed between pages");
+        let completion = changed.evidence().clone();
+        let ResolutionCompletion::Incomplete(reasons) = &completion else {
+            panic!("publication change must be incomplete");
+        };
+        assert_eq!(reasons.iter().count(), 1);
+        assert!(matches!(
+            reasons.iter().next(),
+            Some(ResolutionIncompleteReason::ProviderPublicationChanged(_))
+        ));
+        assert!(
+            reasons
+                .iter()
+                .all(ResolutionIncompleteReason::is_execution_stop)
+        );
+        assert!(reasons.iter().all(|reason| reason.durable_kind().is_none()));
+        let memo = super::super::ImplicitInputsMemo::default();
+        let mut cold_reads = 0;
+        for _ in 0..2 {
+            memo.read(present, &cancellation, || {
+                cold_reads += 1;
+                Ok(Some(crate::analyzer::resolution::ImplicitBaseInputs {
+                    base_preservation: None,
+                    written_inventory_complete: true,
+                    written_base_count: 0,
+                    creation: crate::analyzer::resolution::ClassCreationKind::Ordinary,
+                    root_object: None,
+                    authority: crate::analyzer::resolution::ImplicitBaseAuthority::Intrinsic {
+                        descriptor: present,
+                    },
+                    completion: completion.clone(),
+                }))
             })
             .unwrap();
+        }
+        assert_eq!(cold_reads, 2, "a publication stop must not be memoized");
         // These exact request-local answers were fully acquired from the
         // sealed provider before eviction, so their snapshot proof survives.
         assert_eq!(

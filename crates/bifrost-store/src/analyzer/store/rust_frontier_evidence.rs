@@ -21,12 +21,23 @@ use super::unit_summaries::ReadKind;
 use super::{Result, StoreError, WorkspaceSnapshotId};
 use crate::CancellationToken;
 
-// #15546 changes the persisted footprint rows and their digest.
+// #15546 changes the persisted footprint rows and their digest; #15547
+// moves the key arrays and footprint rows into shared reader sets.
 // Every reader of rust_content_frontiers.derivation_identity binds this value.
 pub(super) fn producer_identity() -> [u8; 32] {
     let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
-        b"bifrost-rust-frontier-evidence:v4",
+        b"bifrost-rust-frontier-evidence:v5",
     );
+    hash.field(
+        "summary-producer",
+        &super::rust_unit_summaries::rust_unit_summary_derivation_identity(),
+    );
+    hash.finish()
+}
+
+#[cfg(test)]
+pub(super) fn legacy_v4_producer_identity() -> [u8; 32] {
+    let mut hash = CanonicalHasher::new(b"bifrost-rust-frontier-evidence:v4");
     hash.field(
         "summary-producer",
         &super::rust_unit_summaries::rust_unit_summary_derivation_identity(),
@@ -46,12 +57,30 @@ pub(super) fn legacy_v3_producer_identity() -> [u8; 32] {
 
 // Shared snapshot selection: derive reuses this row instead of doing its old
 // post-verification topology lookup; reload folds it into the header SELECT.
-pub(super) const CURRENT_TOPOLOGY_SQL: &str =
-    "SELECT t.topology_id,t.export_surface_digest,t.topology_digest
-    FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id)
-    WHERE v.workspace_id=?1 AND v.lang='rust' AND v.generation=?2 AND v.crate_key=?3
-      AND v.valid_from<=?4 AND (v.valid_until IS NULL OR ?4<v.valid_until)
-      AND t.publication_state='complete'";
+pub(super) const CURRENT_TOPOLOGY_SQL: &str = concat!(
+    "SELECT candidate.summary_id,context.export_surface_digest,publication.digest, candidate.summary_id
+     FROM resolution_unit_summary_versions version
+     JOIN rust_resolution_unit_summary_versions attachment
+       USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+     JOIN resolution_unit_summaries candidate USING(summary_id)
+     JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+     JOIN resolution_unit_summary_reads publication ON publication.summary_id=candidate.summary_id
+       AND publication.kind='context_publication'
+     WHERE version.workspace_id=?1 AND version.lang='rust' AND version.generation=?2
+       AND version.unit_key=?3 AND version.profile_digest=zeroblob(32)
+       AND version.valid_from<=?4 AND (version.valid_until IS NULL OR ?4<version.valid_until)
+       AND candidate.unit_key=version.unit_key AND candidate.lang='rust'
+       AND candidate.unit_kind='rust_crate' AND candidate.publication_state='complete'
+       AND EXISTS(SELECT 1 FROM rust_unit_manifest_bindings binding
+         WHERE binding.workspace_id=?1 AND binding.lang='rust' AND binding.generation=?2
+           AND binding.unit_key=?3 AND binding.eligible=1 AND binding.valid_from<=?4
+           AND (binding.valid_until IS NULL OR ?4<binding.valid_until))
+       AND context.export_surface_digest IS NOT NULL
+       AND candidate.producer_epoch=(SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='rust')
+       AND (SELECT count(*) FROM resolution_unit_summary_reads read
+            WHERE read.summary_id=candidate.summary_id AND read.kind='context_publication')=1
+       AND ", super::unit_summaries::summary_intact!()
+);
 // Member census of the durable frontier `frontier`, for readers that use the
 // stored rows without loading them. It checks the header counts against the
 // provider and reader rows, as the header load does. `changed` is an SQL
@@ -67,22 +96,25 @@ pub(super) fn frontier_member_census_sql(changed: &str) -> String {
     format!(
         "frontier.provider_count=(SELECT count(*)
       FROM rust_frontier_providers provider WHERE provider.frontier_id=frontier.frontier_id)
-    AND frontier.reader_count=(SELECT count(reader.footprint_digest) FROM rust_frontier_providers provider
-      JOIN rust_frontier_readers reader USING(provider_id) WHERE provider.frontier_id=frontier.frontier_id)
-    AND frontier.key_count=(SELECT COALESCE(sum(reader.key_count),0) FROM rust_frontier_providers provider
-      JOIN rust_frontier_readers reader USING(provider_id) WHERE provider.frontier_id=frontier.frontier_id)
+    AND frontier.reader_count=(SELECT count(reader.reader_id) FROM rust_frontier_providers provider
+      JOIN rust_frontier_readers_v2 reader USING(provider_id) WHERE provider.frontier_id=frontier.frontier_id)
+    AND frontier.key_count=(SELECT COALESCE(sum(reader_set.key_count),0) FROM rust_frontier_providers provider
+      JOIN rust_frontier_readers_v2 reader USING(provider_id)
+      JOIN rust_frontier_reader_sets reader_set ON reader_set.reader_set_id=reader.reader_set_id
+      WHERE provider.frontier_id=frontier.frontier_id)
     AND (SELECT count(*) FROM rust_frontier_providers provider
-      JOIN rust_frontier_readers reader USING(provider_id)
-      JOIN rust_frontier_footprints_v2 footprint USING(reader_id)
+      JOIN rust_frontier_readers_v2 reader USING(provider_id)
+      JOIN rust_frontier_footprints_v3 footprint ON footprint.reader_set_id=reader.reader_set_id
       WHERE provider.frontier_id=frontier.frontier_id AND ({changed}))
      BETWEEN CASE WHEN EXISTS(SELECT 1 FROM rust_frontier_providers provider
         WHERE provider.frontier_id=frontier.frontier_id AND NOT ({changed}))
        THEN 0 ELSE frontier.footprint_count END
      AND frontier.footprint_count
     AND NOT EXISTS(SELECT 1 FROM rust_frontier_providers provider
-      JOIN rust_frontier_readers reader USING(provider_id)
+      JOIN rust_frontier_readers_v2 reader USING(provider_id)
+      JOIN rust_frontier_reader_sets reader_set ON reader_set.reader_set_id=reader.reader_set_id
       WHERE provider.frontier_id=frontier.frontier_id AND ({changed})
-        AND (json_type(reader.keys)<>'array' OR json_array_length(reader.keys)<>reader.key_count))"
+        AND (json_type(reader_set.keys)<>'array' OR json_array_length(reader_set.keys)<>reader_set.key_count))"
     )
 }
 static HEADER_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -90,59 +122,86 @@ static HEADER_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     "WITH owner AS ({CURRENT_TOPOLOGY_SQL})
      SELECT f.frontier_id,f.raw_input,f.publication_context,f.provider_count,f.reader_count,f.key_count,f.footprint_count,
             p.provider_id,p.provider_unit,p.captured_publication_digest,p.availability,p.read_kind,
-            r.reader_id,r.reader,r.expected_digest,r.key_count,r.footprint_complete,r.footprint_digest,
-            f.topology_id,owner.topology_id,f.captured_identities_digest
-     FROM rust_content_frontiers f JOIN owner ON owner.topology_digest=f.content_key
+            r.reader_id,r.reader,r.expected_digest,s.key_count,s.footprint_complete,s.footprint_digest,r.reader_set_id,
+            f.summary_id,owner.summary_id,f.captured_identities_digest
+     FROM rust_content_frontiers f JOIN owner ON owner.digest=f.content_key AND owner.summary_id=f.summary_id
      LEFT JOIN rust_frontier_providers p USING(frontier_id)
-     LEFT JOIN rust_frontier_readers r USING(provider_id)
+     LEFT JOIN rust_frontier_readers_v2 r USING(provider_id)
+     LEFT JOIN rust_frontier_reader_sets s ON s.reader_set_id=r.reader_set_id
      WHERE f.workspace_id=?1 AND f.generation=?2 AND f.consumer_unit=?3 AND f.content_key=?5
-       AND f.derivation_identity=?6 AND (?7 IS NULL OR f.raw_input=?7)
+       AND f.attested=1 AND f.derivation_identity=?6 AND (?7 IS NULL OR f.raw_input=?7)
      ORDER BY p.provider_unit,r.reader"
 )
 });
+// Global discovery has no selected workspace owner yet. The frontier and its
+// summary are checked directly, then their members use the same decoder and
+// integrity proof as a workspace-selected frontier.
+const GLOBAL_HEADER_SQL: &str = concat!("SELECT f.frontier_id,f.raw_input,f.publication_context,f.provider_count,f.reader_count,f.key_count,f.footprint_count,
+            p.provider_id,p.provider_unit,p.captured_publication_digest,p.availability,p.read_kind,
+            r.reader_id,r.reader,r.expected_digest,s.key_count,s.footprint_complete,s.footprint_digest,r.reader_set_id,
+            f.summary_id,f.summary_id,f.captured_identities_digest
+     FROM rust_content_frontiers f
+     JOIN resolution_unit_summaries candidate ON candidate.summary_id=f.summary_id
+     JOIN rust_resolution_unit_summary_contexts context ON context.summary_id=candidate.summary_id
+     JOIN resolution_unit_summary_reads publication ON publication.summary_id=candidate.summary_id
+       AND publication.kind='context_publication'
+     LEFT JOIN rust_frontier_providers p USING(frontier_id)
+     LEFT JOIN rust_frontier_readers_v2 r USING(provider_id)
+     LEFT JOIN rust_frontier_reader_sets s ON s.reader_set_id=r.reader_set_id
+     WHERE f.frontier_id=?1 AND f.consumer_unit=?2 AND f.content_key=?3
+       AND f.attested=1 AND f.derivation_identity=?4 AND f.raw_input=?5 AND f.generation=?6
+       AND candidate.unit_key=f.consumer_unit AND candidate.lang='rust'
+       AND candidate.unit_kind='rust_crate' AND candidate.publication_state='complete'
+       AND candidate.producer_epoch=(SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='rust')
+       AND publication.digest=f.content_key AND f.publication_context IS NOT NULL
+       AND (SELECT count(*) FROM resolution_unit_summary_reads read
+            WHERE read.summary_id=candidate.summary_id AND read.kind='context_publication')=1
+       AND ", super::unit_summaries::summary_intact!(), "
+     ORDER BY p.provider_unit,r.reader");
 // Equality is proved by cardinality plus every distinct expected primary key
 // matching all its values. Return only corruption, never the footprint payload.
 const VALIDATE_FOOTPRINTS_SQL: &str = "SELECT 1 WHERE
  (SELECT count(*) FROM json_each(?1) selected
-  CROSS JOIN rust_frontier_readers r ON r.provider_id=selected.value
-  CROSS JOIN rust_frontier_footprints_v2 x ON x.reader_id=r.reader_id)<>?3
+  CROSS JOIN rust_frontier_readers_v2 r ON r.provider_id=selected.value
+  CROSS JOIN rust_frontier_footprints_v3 x ON x.reader_set_id=r.reader_set_id)<>?3
  OR EXISTS(SELECT 1 FROM json_each(?2) expected
-  WHERE NOT EXISTS(SELECT 1 FROM rust_frontier_footprints_v2 x
-   WHERE x.reader_id=expected.value->>0 AND x.family=expected.value->>1
+  WHERE NOT EXISTS(SELECT 1 FROM rust_frontier_footprints_v3 x
+   WHERE x.reader_set_id=expected.value->>0 AND x.family=expected.value->>1
      AND x.module_any=expected.value->>2 AND x.module_path=expected.value->>3
      AND x.name_any=expected.value->>4 AND x.name=expected.value->>5))";
 // A changed bucket meets a footprint that takes any module, one that takes
 // any name in the bucket's module, any footprint in that module when the
 // bucket names no name, or the footprint with the bucket's exact name. Each
-// case is one seek of the (reader, family, module_any, module_path,
+// case is one seek of the (reader_set_id, family, module_any, module_path,
 // name_any, name) index, so the cost follows the changed buckets.
 pub(super) const CONFLICTING_FOOTPRINT_SQL: &str = "SELECT 1
  FROM json_each(?2,'$.buckets') changed
- WHERE EXISTS(SELECT 1 FROM rust_frontier_footprints_v2 x
-    WHERE x.reader_id=?1 AND x.family=changed.value->>0 AND x.module_any=1)
-  OR EXISTS(SELECT 1 FROM rust_frontier_footprints_v2 x
-    WHERE x.reader_id=?1 AND x.family=changed.value->>0 AND x.module_any=0
+ WHERE EXISTS(SELECT 1 FROM rust_frontier_footprints_v3 x
+    WHERE x.reader_set_id=?1 AND x.family=changed.value->>0 AND x.module_any=1)
+  OR EXISTS(SELECT 1 FROM rust_frontier_footprints_v3 x
+    WHERE x.reader_set_id=?1 AND x.family=changed.value->>0 AND x.module_any=0
       AND x.module_path=changed.value->>1 AND x.name_any=1)
-  OR (changed.value->>2='' AND EXISTS(SELECT 1 FROM rust_frontier_footprints_v2 x
-    WHERE x.reader_id=?1 AND x.family=changed.value->>0 AND x.module_any=0
+  OR (changed.value->>2='' AND EXISTS(SELECT 1 FROM rust_frontier_footprints_v3 x
+    WHERE x.reader_set_id=?1 AND x.family=changed.value->>0 AND x.module_any=0
       AND x.module_path=changed.value->>1))
-  OR EXISTS(SELECT 1 FROM rust_frontier_footprints_v2 x
-    WHERE x.reader_id=?1 AND x.family=changed.value->>0 AND x.module_any=0
+  OR EXISTS(SELECT 1 FROM rust_frontier_footprints_v3 x
+    WHERE x.reader_set_id=?1 AND x.family=changed.value->>0 AND x.module_any=0
       AND x.module_path=changed.value->>1 AND x.name_any=0 AND x.name=changed.value->>2)
  LIMIT 1";
-const KEYS_SQL: &str = "SELECT r.reader_id,json(r.keys) FROM json_each(?1) selected
- CROSS JOIN rust_frontier_readers r ON r.provider_id=selected.value";
-// Stream persisted footprints for only the changed readers of excluded
+const KEYS_SQL: &str = "SELECT r.reader_id,json(s.keys) FROM json_each(?1) selected
+ CROSS JOIN rust_frontier_readers_v2 r ON r.provider_id=selected.value
+ JOIN rust_frontier_reader_sets s ON s.reader_set_id=r.reader_set_id";
+// Stream persisted footprints for only the changed readers' sets of excluded
 // frontiers in primary-key order without
-// touching `reader.keys` or unchanged providers' footprints. The LEFT JOIN
-// emits one row with `f.family IS NULL` for 0-footprint readers so empty
+// touching `reader_set.keys` or unchanged providers' footprints. The LEFT JOIN
+// emits one row with `f.family IS NULL` for 0-footprint sets so empty
 // sets are authenticated against their explicit empty digest too.
 const CHANGED_FOOTPRINTS_SQL: &str =
-    "SELECT r.reader_id,f.family,f.module_any,f.module_path,f.name_any,f.name
- FROM rust_frontier_readers r
- LEFT JOIN rust_frontier_footprints_v2 f ON f.reader_id=r.reader_id
- WHERE r.reader_id IN (SELECT value FROM json_each(?1))
- ORDER BY r.reader_id,f.family,f.module_any,f.module_path,f.name_any,f.name";
+    "SELECT s.reader_set_id,f.family,f.module_any,f.module_path,f.name_any,f.name
+ FROM rust_frontier_reader_sets s
+ LEFT JOIN rust_frontier_footprints_v3 f ON f.reader_set_id=s.reader_set_id
+ WHERE s.reader_set_id IN (SELECT value FROM json_each(?1))
+ ORDER BY s.reader_set_id,f.family,f.module_any,f.module_path,f.name_any,f.name";
 
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
@@ -299,9 +358,10 @@ impl FrontierCandidate {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ReaderMetadata {
     provider_id: i64,
+    reader_set_id: i64,
     member: ReaderMember,
     key_count: i64,
     footprint_complete: bool,
@@ -309,6 +369,7 @@ struct ReaderMetadata {
 }
 
 pub(super) struct DurableFrontier {
+    pub(super) global: bool,
     consumer: [u8; 32],
     raw_input: [u8; 32],
     content_key: TopologyDigest,
@@ -329,6 +390,7 @@ pub(super) struct DurableFrontier {
 pub(super) struct ScopedEvidence {
     pub(super) arena: ForeignEvidenceArena,
     // SQLite IDs remain valid only in the acquisition's pinned snapshot.
+    // The value is the member's reader_set_id and its footprint completeness.
     durable_readers: BTreeMap<ReaderMember, (i64, bool)>,
     _charge: AllocationCharge,
 }
@@ -358,13 +420,43 @@ impl ScopedEvidence {
     }
 }
 
+const FRONTIER_INTEGRITY_PREFIX: &str = "Rust durable frontier evidence: ";
 fn corrupt(detail: impl std::fmt::Display) -> StoreError {
-    StoreError::corrupt(format!("Rust durable frontier evidence: {detail}"))
+    StoreError::corrupt(format!("{FRONTIER_INTEGRITY_PREFIX}{detail}"))
+}
+
+// Only errors created by the frontier decoder are optional-candidate
+// failures. In particular, a SQLite database-corrupt error is not one.
+pub(super) fn is_candidate_integrity_error(error: &StoreError) -> bool {
+    error.is_corrupt() && error.to_string().starts_with(FRONTIER_INTEGRITY_PREFIX)
+}
+
+pub(super) fn is_candidate_column_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+    )
+}
+
+fn frontier_column<T: rusqlite::types::FromSql>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    global: bool,
+) -> Result<T> {
+    row.get(index).map_err(|error| {
+        if global && is_candidate_column_error(&error) {
+            corrupt(format!("invalid frontier column {index}: {error}"))
+        } else {
+            error.into()
+        }
+    })
 }
 fn digest(value: Vec<u8>) -> Result<[u8; 32]> {
     super::rust_crates::crate_key_from_row(value).map_err(corrupt)
 }
-/// Streaming canonical digest over one reader's persisted `rust_frontier_footprints_v2`
+/// Streaming canonical digest over one reader set's persisted `rust_frontier_footprints_v3`
 /// rows in primary-key order. Produces an explicit empty digest
 /// when a reader has zero footprint rows (incomplete or empty bucket set).
 struct FootprintDigestHasher {
@@ -696,7 +788,7 @@ pub(super) fn acquire(
                 .is_none_or(|raw| raw == &frontier.frontier.raw_input)
                 .then_some(FrontierCandidate::Hot(frontier))
         } else {
-            load_header(conn, budget, snapshot, consumer, content, raw_input)
+            load_header(conn, budget, snapshot, consumer, content, raw_input, None)
                 .map_err(|error| error.context(format!("reload Rust frontier {consumer:?}")))?
                 .map(FrontierCandidate::Durable)
         };
@@ -706,6 +798,178 @@ pub(super) fn acquire(
     Ok(acquired)
 }
 
+pub(super) enum GlobalFrontierAcquisition {
+    Missing,
+    Corrupt,
+    Acquired(Box<FrontierCandidate>),
+}
+
+pub(super) enum GlobalFrontierCopy {
+    Copied,
+    Missing,
+    Corrupt,
+}
+
+/// Acquire a bounded discovery candidate without importing its workspace's
+/// hot cache. Provider selections are still verified in the caller's snapshot.
+pub(super) fn acquire_global(
+    conn: &Connection,
+    budget: &StoreCacheBudget,
+    snapshot: &WorkspaceSnapshotId,
+    selected: SelectedFrontier,
+    raw_input: &[u8; 32],
+    frontier_id: i64,
+    cancellation: &CancellationToken,
+) -> Result<GlobalFrontierAcquisition> {
+    if cancellation.is_cancelled() {
+        return Err(StoreError::cancelled("frontier reload cancelled"));
+    }
+    let candidate = match load_header(
+        conn,
+        budget,
+        snapshot,
+        selected.unit_key,
+        selected.content_key,
+        Some(raw_input),
+        Some(frontier_id),
+    ) {
+        Ok(Some(candidate)) => {
+            GlobalFrontierAcquisition::Acquired(Box::new(FrontierCandidate::Durable(candidate)))
+        }
+        Ok(None) => GlobalFrontierAcquisition::Missing,
+        Err(error) if is_candidate_integrity_error(&error) => GlobalFrontierAcquisition::Corrupt,
+        Err(error) => return Err(error),
+    };
+    if cancellation.is_cancelled() {
+        return Err(StoreError::cancelled("frontier reload cancelled"));
+    }
+    Ok(candidate)
+}
+
+/// Validate every reader set before it can be imported into another workspace.
+/// Normal verification can skip unchanged providers; publication cannot carry
+/// their unchecked payload across that boundary.
+pub(super) fn validate_global_payload(
+    conn: &Connection,
+    budget: &StoreCacheBudget,
+    candidate: &FrontierCandidate,
+    cancellation: &CancellationToken,
+) -> Result<bool> {
+    let FrontierCandidate::Durable(frontier) = candidate else {
+        unreachable!("global candidates are always durable")
+    };
+    let _provider_charge = AllocationCharge::acquire_required(
+        &budget.owner,
+        allocation_size(
+            frontier.availability.len()
+                * (std::mem::size_of::<[u8; 32]>() + std::mem::size_of::<usize>()),
+        ),
+    );
+    let providers = frontier
+        .availability
+        .iter()
+        .map(|(unit, _, _)| *unit)
+        .collect();
+    match frontier.load_evidence(conn, budget, &providers, cancellation) {
+        Ok(scope) => Ok(if frontier.members.is_empty() {
+            frontier.footprint_count == 0
+        } else {
+            scope.is_some()
+        }),
+        Err(error) if is_candidate_integrity_error(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Copy a previously verified global candidate into the destination while
+/// SQLite's write lock excludes GC and concurrent publication. Reader sets are
+/// immutable shared objects, as in workspace seeding. Keep the source's captured
+/// provider identities: later verification must replay any changed providers.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_global_frontier(
+    conn: &Connection,
+    budget: &StoreCacheBudget,
+    snapshot: &WorkspaceSnapshotId,
+    selected: SelectedFrontier,
+    raw_input: &[u8; 32],
+    frontier_id: i64,
+    original: &FrontierCandidate,
+    summary: i64,
+    context: &[u8; 32],
+    attested: bool,
+    cancellation: &CancellationToken,
+) -> Result<GlobalFrontierCopy> {
+    let current = match acquire_global(
+        conn,
+        budget,
+        snapshot,
+        selected,
+        raw_input,
+        frontier_id,
+        cancellation,
+    )? {
+        GlobalFrontierAcquisition::Acquired(candidate) => match *candidate {
+            FrontierCandidate::Durable(current) => current,
+            FrontierCandidate::Hot(_) => unreachable!("global candidates are durable"),
+        },
+        GlobalFrontierAcquisition::Missing => return Ok(GlobalFrontierCopy::Missing),
+        GlobalFrontierAcquisition::Corrupt => return Ok(GlobalFrontierCopy::Corrupt),
+    };
+    let FrontierCandidate::Durable(original) = original else {
+        unreachable!("global candidates are always durable")
+    };
+    if current.consumer != original.consumer
+        || current.raw_input != original.raw_input
+        || current.content_key != original.content_key
+        || current.availability != original.availability
+        || current.identities != original.identities
+        || current.members != original.members
+        || current.providers != original.providers
+        || current.readers != original.readers
+        || current.footprint_count != original.footprint_count
+    {
+        return Ok(GlobalFrontierCopy::Missing);
+    }
+    let source_workspace: String = conn
+        .prepare_cached("SELECT workspace_id FROM rust_content_frontiers WHERE frontier_id=?1")?
+        .query_row([frontier_id], |row| row.get(0))?;
+    if source_workspace == snapshot.workspace_id.as_str() {
+        conn.prepare_cached("UPDATE rust_content_frontiers SET summary_id=?1,publication_context=?2,attested=?4 WHERE frontier_id=?3")?
+            .execute(params![summary, context.as_slice(), frontier_id, attested])?;
+        return Ok(GlobalFrontierCopy::Copied);
+    }
+    if cancellation.is_cancelled() {
+        return Err(StoreError::cancelled("frontier publication cancelled"));
+    }
+    conn.prepare_cached("DELETE FROM rust_content_frontiers WHERE workspace_id=?1 AND generation=?2 AND consumer_unit=?3 AND content_key=?4")?
+        .execute(params![snapshot.workspace_id.as_str(), snapshot.generation.0,
+            selected.unit_key.as_slice(), selected.content_key.as_slice()])?;
+    conn.prepare_cached("INSERT INTO rust_content_frontiers(workspace_id,generation,consumer_unit,summary_id,attested,raw_input,content_key,derivation_identity,captured_identities_digest,publication_context,provider_count,reader_count,key_count,footprint_count)
+        SELECT ?1,generation,consumer_unit,?3,?5,raw_input,content_key,derivation_identity,captured_identities_digest,?4,provider_count,reader_count,key_count,footprint_count
+        FROM rust_content_frontiers WHERE frontier_id=?2")?
+        .execute(params![snapshot.workspace_id.as_str(), frontier_id, summary, context.as_slice(), attested])?;
+    let destination = conn.last_insert_rowid();
+    if cancellation.is_cancelled() {
+        return Err(StoreError::cancelled("frontier publication cancelled"));
+    }
+    conn.prepare_cached("INSERT INTO rust_frontier_providers(frontier_id,provider_unit,captured_publication_digest,availability,read_kind)
+        SELECT ?1,provider_unit,captured_publication_digest,availability,read_kind
+        FROM rust_frontier_providers WHERE frontier_id=?2")?.execute(params![destination, frontier_id])?;
+    if cancellation.is_cancelled() {
+        return Err(StoreError::cancelled("frontier publication cancelled"));
+    }
+    conn.prepare_cached("INSERT INTO rust_frontier_readers_v2(provider_id,reader,reader_set_id,expected_digest)
+        SELECT dp.provider_id,r.reader,r.reader_set_id,r.expected_digest FROM rust_frontier_providers sp
+        JOIN rust_frontier_providers dp ON dp.frontier_id=?1 AND dp.provider_unit=sp.provider_unit
+        JOIN rust_frontier_readers_v2 r ON r.provider_id=sp.provider_id WHERE sp.frontier_id=?2")?
+        .execute(params![destination, frontier_id])?;
+    if cancellation.is_cancelled() {
+        return Err(StoreError::cancelled("frontier publication cancelled"));
+    }
+    Ok(GlobalFrontierCopy::Copied)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_header(
     conn: &Connection,
     budget: &StoreCacheBudget,
@@ -713,44 +977,67 @@ fn load_header(
     consumer: [u8; 32],
     content: TopologyDigest,
     raw_input: Option<&[u8; 32]>,
+    global_frontier: Option<i64>,
 ) -> Result<Option<DurableFrontier>> {
     let _timing = crate::profiling::scope("rust_crates.frontier_reload.header_sql");
     // Header and member metadata, including an empty frontier's single root.
     let timing = crate::profiling::scope("rust_crates.frontier_reload.header_sql");
-    let mut statement = conn.prepare_cached(HEADER_SQL.as_str())?;
-    let mut rows = statement.query(params![
-        snapshot.workspace_id.as_str(),
-        snapshot.generation.0,
-        consumer.as_slice(),
-        snapshot.revision,
-        content.as_slice(),
-        producer_identity().as_slice(),
-        raw_input.map(|raw| raw.as_slice())
-    ])?;
+    let mut statement = conn.prepare_cached(if global_frontier.is_some() {
+        GLOBAL_HEADER_SQL
+    } else {
+        HEADER_SQL.as_str()
+    })?;
+    let mut rows = if let Some(frontier_id) = global_frontier {
+        statement.query(params![
+            frontier_id,
+            consumer.as_slice(),
+            content.as_slice(),
+            producer_identity().as_slice(),
+            raw_input
+                .expect("global discovery has a raw input")
+                .as_slice(),
+            snapshot.generation.0
+        ])?
+    } else {
+        statement.query(params![
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.0,
+            consumer.as_slice(),
+            snapshot.revision,
+            content.as_slice(),
+            producer_identity().as_slice(),
+            raw_input.map(|raw| raw.as_slice())
+        ])?
+    };
     let Some(first) = rows.next()? else {
         return Ok(None);
     };
-    let owning: i64 = first.get(18)?;
-    let selected_owner: i64 = first.get(19)?;
+    let owning: i64 = frontier_column(first, 19, global_frontier.is_some())?;
+    let selected_owner: i64 = frontier_column(first, 20, global_frontier.is_some())?;
     if owning != selected_owner {
         return Err(corrupt(format!(
-            "owning topology {owning} differs from selected topology {selected_owner}"
+            "owning summary {owning} differs from selected summary {selected_owner}"
         )));
     }
-    let raw_input = digest(first.get(1)?)?;
-    let publication_context = first
-        .get::<_, Option<Vec<u8>>>(2)?
-        .map(digest)
-        .transpose()?;
-    let counts: (i64, i64, i64, i64) = (first.get(3)?, first.get(4)?, first.get(5)?, first.get(6)?);
-    let stored_header_digest = digest(first.get(20)?)?;
+    let raw_input = digest(frontier_column(first, 1, global_frontier.is_some())?)?;
+    let publication_context =
+        frontier_column::<Option<Vec<u8>>>(first, 2, global_frontier.is_some())?
+            .map(digest)
+            .transpose()?;
+    let counts: (i64, i64, i64, i64) = (
+        frontier_column(first, 3, global_frontier.is_some())?,
+        frontier_column(first, 4, global_frontier.is_some())?,
+        frontier_column(first, 5, global_frontier.is_some())?,
+        frontier_column(first, 6, global_frontier.is_some())?,
+    );
+    let stored_header_digest = digest(frontier_column(first, 21, global_frontier.is_some())?)?;
     let mut members = HeaderMembers::default();
     // The member maps and the vectors validate builds are charged as they
     // grow, until the returned frontier's own charge covers what it keeps.
     let mut building = ChunkedCharge::new(&budget.owner);
     let mut row = Some(first);
     while let Some(at) = row {
-        members.push_row(at)?;
+        members.push_row(at, global_frontier.is_some())?;
         building.cover(members.verification_bytes());
         row = rows.next()?;
     }
@@ -776,10 +1063,16 @@ fn load_header(
             + allocated_vec_slot_bytes(&identities)
             + allocated_vec_slot_bytes(&members)
             + allocated_vec_slot_bytes(&providers)
-            + allocation_size(btree_map_slot_bytes(&readers)),
+            + allocation_size(btree_map_slot_bytes(&readers))
+            + if global_frontier.is_some() {
+                allocation_size(std::mem::size_of::<FrontierCandidate>())
+            } else {
+                0
+            },
     );
     drop(building);
     Ok(Some(DurableFrontier {
+        global: global_frontier.is_some(),
         consumer,
         raw_input,
         content_key: content,
@@ -810,7 +1103,7 @@ type ValidatedMembers = (
     BTreeMap<i64, ReaderMetadata>,
 );
 
-// Provider and reader metadata of one frontier header, read from columns 7-17
+// Provider and reader metadata of one frontier header, read from columns 7-18
 // of HEADER_SQL or HEADER_MEMBERS_SQL. Never reads reader keys.
 #[derive(Default)]
 struct HeaderMembers {
@@ -833,30 +1126,31 @@ impl HeaderMembers {
                     + std::mem::size_of::<ReaderFootprintMetadata>())
     }
 
-    fn push_row(&mut self, at: &rusqlite::Row<'_>) -> Result<()> {
-        let Some(provider) = at.get::<_, Option<i64>>(7)? else {
+    fn push_row(&mut self, at: &rusqlite::Row<'_>, global: bool) -> Result<()> {
+        let Some(provider) = frontier_column::<Option<i64>>(at, 7, global)? else {
             return Ok(());
         };
-        let unit = digest(at.get(8)?)?;
-        let identity = at.get::<_, Option<SummaryDigest>>(9)?;
-        let available = availability(&at.get::<_, String>(10)?)?;
-        let kind = read_kind(&at.get::<_, String>(11)?)?;
+        let unit = digest(frontier_column(at, 8, global)?)?;
+        let identity = frontier_column::<Option<SummaryDigest>>(at, 9, global)?;
+        let available = availability(&frontier_column::<String>(at, 10, global)?)?;
+        let kind = read_kind(&frontier_column::<String>(at, 11, global)?)?;
         self.providers
             .insert(provider, (unit, identity, available, kind));
-        if let Some(reader_id) = at.get::<_, Option<i64>>(12)? {
-            let footprint_digest = match at.get::<_, Option<Vec<u8>>>(17)? {
+        if let Some(reader_id) = frontier_column::<Option<i64>>(at, 12, global)? {
+            let footprint_digest = match frontier_column::<Option<Vec<u8>>>(at, 17, global)? {
                 Some(bytes) => digest(bytes)?,
                 None => return Err(corrupt("missing reader footprint digest")),
             };
             let entry = ReaderMetadata {
                 provider_id: provider,
+                reader_set_id: frontier_column(at, 18, global)?,
                 member: (
                     unit,
-                    reader(&at.get::<_, String>(13)?)?,
-                    digest(at.get(14)?)?,
+                    reader(&frontier_column::<String>(at, 13, global)?)?,
+                    digest(frontier_column(at, 14, global)?)?,
                 ),
-                key_count: at.get(15)?,
-                footprint_complete: match at.get::<_, i64>(16)? {
+                key_count: frontier_column(at, 15, global)?,
+                footprint_complete: match frontier_column::<i64>(at, 16, global)? {
                     0 => false,
                     1 => true,
                     value => {
@@ -904,6 +1198,7 @@ impl HeaderMembers {
             .map(|&(unit, _, availability, kind)| TopologyRead {
                 unit_key: unit,
                 selected: None,
+                summary: None,
                 availability,
                 kind,
             })
@@ -952,11 +1247,12 @@ impl HeaderMembers {
 // layout for the members, ordered so each frontier's rows are adjacent.
 const HEADER_MEMBERS_SQL: &str = "SELECT f.frontier_id,f.raw_input,f.content_key,f.provider_count,f.reader_count,f.key_count,f.footprint_count,
             p.provider_id,p.provider_unit,p.captured_publication_digest,p.availability,p.read_kind,
-            r.reader_id,r.reader,r.expected_digest,r.key_count,r.footprint_complete,r.footprint_digest,
+            r.reader_id,r.reader,r.expected_digest,s.key_count,s.footprint_complete,s.footprint_digest,r.reader_set_id,
             f.captured_identities_digest
      FROM json_each(?1) selected JOIN rust_content_frontiers f ON f.frontier_id=selected.value
      LEFT JOIN rust_frontier_providers p USING(frontier_id)
-     LEFT JOIN rust_frontier_readers r USING(provider_id)
+     LEFT JOIN rust_frontier_readers_v2 r USING(provider_id)
+     LEFT JOIN rust_frontier_reader_sets s ON s.reader_set_id=r.reader_set_id
      ORDER BY f.frontier_id,p.provider_unit,r.reader";
 
 /// Run the header-level proof of `load_header` on every frontier in
@@ -999,7 +1295,7 @@ impl<'a> ChunkedCharge<'a> {
 }
 
 /// Which providers' readers inside excluded frontiers should have their
-/// persisted `rust_frontier_footprints_v2` rows streamed and authenticated on the
+/// persisted `rust_frontier_footprints_v3` rows streamed and authenticated on the
 /// family shortcut. Unchanged providers' footprints are never read.
 pub(super) enum ShortcutFootprintScope<'a> {
     /// Authenticate footprints for only the named changed `(provider_unit,
@@ -1042,7 +1338,7 @@ pub(super) fn verify_member_headers(
     fn finish(
         header: Option<Header>,
         scope: &ShortcutFootprintScope<'_>,
-        changed_readers: &mut BTreeMap<i64, [u8; 32]>,
+        changed_sets: &mut BTreeMap<i64, [u8; 32]>,
     ) -> Result<()> {
         let Some(header) = header else {
             return Ok(());
@@ -1058,10 +1354,12 @@ pub(super) fn verify_member_headers(
             .map_err(|error| {
                 StoreError::corrupt(format!("frontier {}: {error}", header.frontier))
             })?;
-        for (reader_id, reader) in readers {
+        // Readers that share a set share its footprint digest, so each set is
+        // authenticated once.
+        for reader in readers.into_values() {
             let &(unit, identity, _, _) = &providers[&reader.provider_id];
             if scope.includes(&(unit, identity)) {
-                changed_readers.insert(reader_id, reader.footprint_digest);
+                changed_sets.insert(reader.reader_set_id, reader.footprint_digest);
             }
         }
         Ok(())
@@ -1069,7 +1367,7 @@ pub(super) fn verify_member_headers(
     let mut statement = conn.prepare_cached(HEADER_MEMBERS_SQL)?;
     let mut rows = statement.query([frontier_ids])?;
     let mut current: Option<Header> = None;
-    let mut changed_readers: BTreeMap<i64, [u8; 32]> = BTreeMap::new();
+    let mut changed_sets: BTreeMap<i64, [u8; 32]> = BTreeMap::new();
     // Charges for the current header only; they end when it is finished.
     let mut building = ChunkedCharge::new(owner);
     // Charges for the changed-reader digest map accumulated across excluded
@@ -1081,10 +1379,10 @@ pub(super) fn verify_member_headers(
             .as_ref()
             .is_none_or(|header| header.frontier != frontier)
         {
-            finish(current.take(), &scope, &mut changed_readers)?;
+            finish(current.take(), &scope, &mut changed_sets)?;
             building.clear();
             changed_charge.cover(brokk_bifrost_core::hash::btree_map_slot_bytes(
-                &changed_readers,
+                &changed_sets,
             ));
             if cancellation.is_cancelled() {
                 return Ok(false);
@@ -1094,59 +1392,59 @@ pub(super) fn verify_member_headers(
                 raw_input: digest(at.get(1)?)?,
                 content: TopologyDigest(digest(at.get(2)?)?),
                 counts: (at.get(3)?, at.get(4)?, at.get(5)?, at.get(6)?),
-                header_digest: digest(at.get(18)?)?,
+                header_digest: digest(at.get(19)?)?,
                 members: HeaderMembers::default(),
             });
         }
         let members = &mut current.as_mut().expect("current frontier header").members;
-        members.push_row(at)?;
+        members.push_row(at, false)?;
         building.cover(members.verification_bytes());
     }
-    finish(current, &scope, &mut changed_readers)?;
+    finish(current, &scope, &mut changed_sets)?;
     building.clear();
     drop(rows);
     drop(statement);
     changed_charge.cover(brokk_bifrost_core::hash::btree_map_slot_bytes(
-        &changed_readers,
+        &changed_sets,
     ));
-    if changed_readers.is_empty() {
+    if changed_sets.is_empty() {
         return Ok(true);
     }
-    verify_changed_footprints(conn, changed_readers, cancellation, owner)
+    verify_changed_footprints(conn, changed_sets, cancellation, owner)
 }
 
 fn verify_changed_footprints(
     conn: &Connection,
-    mut expected_readers: BTreeMap<i64, [u8; 32]>,
+    mut expected_sets: BTreeMap<i64, [u8; 32]>,
     cancellation: &CancellationToken,
     owner: &RetentionBudget,
 ) -> Result<bool> {
     if cancellation.is_cancelled() {
         return Ok(false);
     }
-    let reader_ids: Vec<i64> = expected_readers.keys().copied().collect();
+    let set_ids: Vec<i64> = expected_sets.keys().copied().collect();
     let _ids_vec_charge = AllocationCharge::acquire_required(
         owner,
-        brokk_bifrost_core::hash::allocated_vec_slot_bytes(&reader_ids),
+        brokk_bifrost_core::hash::allocated_vec_slot_bytes(&set_ids),
     );
-    let reader_ids_json = serde_json::to_string(&reader_ids).expect("reader IDs serialize");
+    let set_ids_json = serde_json::to_string(&set_ids).expect("reader set IDs serialize");
     let _ids_json_charge =
-        AllocationCharge::acquire_required(owner, allocation_size(reader_ids_json.capacity()));
-    drop(reader_ids);
+        AllocationCharge::acquire_required(owner, allocation_size(set_ids_json.capacity()));
+    drop(set_ids);
     drop(_ids_vec_charge);
 
     let finish_reader = |current: Option<(i64, FootprintDigestHasher)>,
                          expected: &mut BTreeMap<i64, [u8; 32]>|
      -> Result<()> {
-        let Some((reader_id, hasher)) = current else {
+        let Some((set_id, hasher)) = current else {
             return Ok(());
         };
         let expected_digest = expected
-            .remove(&reader_id)
-            .ok_or_else(|| corrupt(format!("unexpected footprint rows for reader {reader_id}")))?;
+            .remove(&set_id)
+            .ok_or_else(|| corrupt(format!("unexpected footprint rows for reader set {set_id}")))?;
         if hasher.finish() != expected_digest {
             return Err(corrupt(format!(
-                "reader {reader_id} footprint digest mismatch"
+                "reader set {set_id} footprint digest mismatch"
             )));
         }
         Ok(())
@@ -1161,18 +1459,18 @@ fn verify_changed_footprints(
     };
 
     let mut statement = conn.prepare_cached(CHANGED_FOOTPRINTS_SQL)?;
-    let mut rows = statement.query([&reader_ids_json])?;
+    let mut rows = statement.query([&set_ids_json])?;
     let mut current: Option<(i64, FootprintDigestHasher)> = None;
     let mut row_steps = 0usize;
     while let Some(row) = rows.next()? {
         row_steps += 1;
-        let reader_id: i64 = row.get(0)?;
-        if current.as_ref().is_none_or(|&(id, _)| id != reader_id) {
-            finish_reader(current.take(), &mut expected_readers)?;
+        let set_id: i64 = row.get(0)?;
+        if current.as_ref().is_none_or(|&(id, _)| id != set_id) {
+            finish_reader(current.take(), &mut expected_sets)?;
             if cancellation.is_cancelled() {
                 return Ok(false);
             }
-            current = Some((reader_id, FootprintDigestHasher::new()));
+            current = Some((set_id, FootprintDigestHasher::new()));
         } else if row_steps.is_multiple_of(256) && cancellation.is_cancelled() {
             return Ok(false);
         }
@@ -1181,20 +1479,18 @@ fn verify_changed_footprints(
             let module_path: String = row.get(3)?;
             let name_any = parse_flag(row.get(4)?, "name_any")?;
             let name: String = row.get(5)?;
-            current.as_mut().expect("current reader hasher").1.push_row(
-                &family,
-                module_any,
-                &module_path,
-                name_any,
-                &name,
-            );
+            current
+                .as_mut()
+                .expect("current reader set hasher")
+                .1
+                .push_row(&family, module_any, &module_path, name_any, &name);
         }
     }
-    finish_reader(current, &mut expected_readers)?;
-    if !expected_readers.is_empty() {
+    finish_reader(current, &mut expected_sets)?;
+    if !expected_sets.is_empty() {
         return Err(corrupt(format!(
-            "missing changed readers during footprint verification: {:?}",
-            expected_readers.keys().collect::<Vec<_>>()
+            "missing changed reader sets during footprint verification: {:?}",
+            expected_sets.keys().collect::<Vec<_>>()
         )));
     }
     Ok(true)
@@ -1246,17 +1542,20 @@ impl DurableFrontier {
         let mut key_statement = conn.prepare_cached(KEYS_SQL)?;
         let mut key_rows = key_statement.query([&provider_ids_json])?;
         let reader_count = expected_readers.len();
-        let (proof_storage_charge, mut proof_charges, mut proofs) = {
+        let (proof_storage_charge, mut proof_charges, mut proofs, mut proof_readers) = {
             let proof_charges = Vec::with_capacity(reader_count);
             let proofs = Vec::with_capacity(reader_count);
+            // The reader row of each proof, in the same order.
+            let proof_readers: Vec<i64> = Vec::with_capacity(reader_count);
             let charge = AllocationCharge::acquire_required(
                 &budget.owner,
                 allocation_size(proofs.capacity() * std::mem::size_of::<WitnessEvidence>())
                     + allocation_size(
                         proof_charges.capacity() * std::mem::size_of::<AllocationCharge>(),
-                    ),
+                    )
+                    + allocation_size(proof_readers.capacity() * std::mem::size_of::<i64>()),
             );
-            (charge, proof_charges, proofs)
+            (charge, proof_charges, proofs, proof_readers)
         };
         let mut durable_readers = BTreeMap::new();
         let mut key_count = 0;
@@ -1265,7 +1564,7 @@ impl DurableFrontier {
             if cancellation.is_cancelled() {
                 return Err(StoreError::cancelled("frontier reload cancelled"));
             }
-            let reader_id: i64 = row.get(0)?;
+            let reader_id: i64 = frontier_column(row, 0, self.global)?;
             if !expected_readers.remove(&reader_id) {
                 return Err(corrupt(format!("unexpected keys for reader {reader_id}")));
             }
@@ -1273,7 +1572,11 @@ impl DurableFrontier {
             let (unit, reader, expected) = metadata.member;
             let count = metadata.key_count;
             let complete = metadata.footprint_complete;
-            let proof = decode_keys(unit, reader, &row.get::<_, String>(1)?)?;
+            let proof = decode_keys(
+                unit,
+                reader,
+                &frontier_column::<String>(row, 1, self.global)?,
+            )?;
             if proof.digest != expected || proof.keys.len() as i64 != count {
                 return Err(corrupt(format!("reader {reader_id} digest/count mismatch")));
             }
@@ -1284,7 +1587,8 @@ impl DurableFrontier {
                 proof.retained_bytes() - std::mem::size_of_val(&proof),
             ));
             proofs.push(proof);
-            durable_readers.insert(metadata.member, (reader_id, complete));
+            proof_readers.push(reader_id);
+            durable_readers.insert(metadata.member, (metadata.reader_set_id, complete));
         }
         mark(0, &mut lap);
         drop(key_rows);
@@ -1299,11 +1603,12 @@ impl DurableFrontier {
             .serialize_seq(None)
             .map_err(|error| ChargedJson::new(&budget.owner, cancellation).error(error))?;
         let mut footprint_count = 0i64;
-        for proof in &proofs {
+        for (proof, &reader_id) in proofs.iter().zip(&proof_readers) {
             if cancellation.is_cancelled() {
                 return Err(StoreError::cancelled("frontier reload cancelled"));
             }
-            let &(id, complete) = &durable_readers[&(proof.unit_key, proof.reader, proof.digest)];
+            let metadata = &self.readers[&reader_id];
+            let (set_id, complete) = (metadata.reader_set_id, metadata.footprint_complete);
             let buckets: Option<Vec<_>> = proof
                 .keys
                 .iter()
@@ -1320,14 +1625,16 @@ impl DurableFrontier {
             });
             let (rows, _row_charge) =
                 canonical_footprint_rows(buckets.as_deref().unwrap_or_default(), &budget.owner);
-            if reader_footprint_digest(&rows) != self.readers[&id].footprint_digest {
-                return Err(corrupt(format!("reader {id} footprint digest mismatch")));
+            if reader_footprint_digest(&rows) != metadata.footprint_digest {
+                return Err(corrupt(format!(
+                    "reader {reader_id} footprint digest mismatch"
+                )));
             }
             footprint_count += rows.len() as i64;
             for (family, module_any, module_path, name_any, name) in rows {
                 footprints
                     .serialize_element(&(
-                        id,
+                        set_id,
                         family,
                         i64::from(module_any),
                         module_path,
@@ -1375,9 +1682,12 @@ impl DurableFrontier {
         drop(encoded);
         let timing = crate::profiling::scope("rust_crates.frontier_reload.arena");
         let (arena, _) = ForeignEvidenceArena::build(&proofs).map_err(|cause| {
-            StoreError::new(format!(
-                "construct scoped durable frontier arena: {cause:?}"
-            ))
+            let detail = format!("construct scoped durable frontier arena: {cause:?}");
+            if self.global {
+                corrupt(detail)
+            } else {
+                StoreError::new(detail)
+            }
         })?;
         drop(timing);
         crate::profiling::note_with(|| {
@@ -1408,7 +1718,7 @@ impl DurableFrontier {
 }
 
 /// Bind the actual selected captures before publishing a consumer. Only an
-/// intact legacy summary with zero context reads can decline certification.
+/// intact selected summary with its publication context can certify the capture.
 pub(super) fn publication_identities(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
@@ -1416,29 +1726,37 @@ pub(super) fn publication_identities(
     owner: &RetentionBudget,
 ) -> Result<Vec<([u8; 32], Option<SummaryDigest>)>> {
     const SQL: &str = concat!(
-        "WITH cr_foreign(crate_key,topology_id) AS MATERIALIZED (
+        "WITH carried(crate_key,summary_id) AS MATERIALIZED (
            SELECT unhex(value->>0),value->>1 FROM json_each(?5)
-         ), selected AS (",
-        derivation::selected_publication_rows_sql!("cr_foreign"),
-        "), unique_selection AS (
-           SELECT crate_key,min(summary_id) AS summary_id FROM selected
-           GROUP BY crate_key HAVING count(*)=1
          )
-         SELECT cr_foreign.crate_key,
-                CASE WHEN count(context.read_ordinal)=1 THEN candidate.summary_digest END
-         FROM cr_foreign JOIN unique_selection USING(crate_key)
-         JOIN main.resolution_unit_summaries candidate ON candidate.summary_id=unique_selection.summary_id
-         JOIN main.rust_crate_topologies topology ON topology.topology_id=cr_foreign.topology_id
-            AND topology.crate_key=cr_foreign.crate_key AND topology.publication_state='complete'
+         SELECT carried.crate_key,CASE WHEN count(context.read_ordinal)=1 THEN candidate.summary_digest END
+         FROM carried
+         JOIN main.rust_resolution_unit_summary_versions attachment
+           ON attachment.workspace_id=?1 AND attachment.lang='rust' AND attachment.generation=?2
+          AND attachment.unit_key=carried.crate_key AND attachment.profile_digest=zeroblob(32)
+          AND attachment.summary_id=carried.summary_id
+         JOIN main.resolution_unit_summary_versions version
+           ON version.workspace_id=attachment.workspace_id AND version.lang=attachment.lang
+          AND version.generation=attachment.generation AND version.unit_key=attachment.unit_key
+          AND version.profile_digest=attachment.profile_digest AND version.valid_from=attachment.valid_from
+          AND version.summary_id=attachment.summary_id AND version.valid_from<=?3
+          AND (version.valid_until IS NULL OR ?3<version.valid_until)
+         JOIN main.resolution_unit_summaries candidate ON candidate.summary_id=carried.summary_id
+         JOIN main.rust_resolution_unit_summary_contexts unit_context ON unit_context.summary_id=candidate.summary_id
          LEFT JOIN main.resolution_unit_summary_reads context ON context.summary_id=candidate.summary_id
-            AND context.kind='context_publication'
-         WHERE ",
+           AND context.kind='context_publication'
+         WHERE candidate.lang='rust' AND candidate.unit_kind='rust_crate'
+           AND candidate.unit_key=carried.crate_key AND candidate.publication_state='complete'
+           AND EXISTS(SELECT 1 FROM main.rust_unit_manifest_bindings binding
+             WHERE binding.workspace_id=?1 AND binding.lang='rust' AND binding.generation=?2
+               AND binding.unit_key=carried.crate_key AND binding.eligible=1 AND binding.valid_from<=?3
+               AND (binding.valid_until IS NULL OR ?3<binding.valid_until))
+           AND candidate.derivation_identity=?4
+           AND candidate.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+           AND ",
         super::unit_summaries::summary_intact!(),
-        "
-         GROUP BY cr_foreign.crate_key,candidate.summary_id
-         HAVING count(context.read_ordinal)=0 OR
-            (count(context.read_ordinal)=1 AND max(context.digest)=topology.topology_digest)
-         ORDER BY cr_foreign.crate_key"
+        " GROUP BY carried.crate_key,candidate.summary_id
+           HAVING count(context.read_ordinal)<=1 ORDER BY carried.crate_key"
     );
     let mut ordered: Vec<_> = reads.iter().collect();
     ordered.sort_unstable_by_key(|read| read.unit_key);
@@ -1451,8 +1769,8 @@ pub(super) fn publication_identities(
     let selections: Vec<_> = ordered
         .iter()
         .filter_map(|read| {
-            read.selected
-                .map(|id| (lower_hex_string(&read.unit_key), id))
+            read.summary
+                .map(|summary| (lower_hex_string(&read.unit_key), summary))
         })
         .collect();
     let _selections_charge = AllocationCharge::acquire_required(owner, selections.retained_bytes());
@@ -1473,7 +1791,7 @@ pub(super) fn publication_identities(
     };
     let mut identities = Vec::with_capacity(reads.len());
     for read in ordered {
-        let digest = match (read.availability, read.selected) {
+        let digest = match (read.availability, read.summary) {
             (TopologyAvailability::Present, Some(_)) => {
                 let row = rows.next()?.ok_or_else(|| invalid(read.unit_key))?;
                 if row.get::<_, [u8; 32]>(0)? != read.unit_key {
@@ -1492,14 +1810,20 @@ pub(super) fn publication_identities(
     Ok(identities)
 }
 
-/// Called only inside topology publication's transaction. Statement counts
+/// Called only inside summary publication's transaction. Statement counts
 /// depend on typed row_batch chunks; keys stay one whole-reader JSONB value.
 /// Returns false when a selected capture cannot be bound to its publication.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the transaction validates the selected summary, witness, proof, budget, and cancellation together"
+)]
 pub(super) fn persist(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     consumer: [u8; 32],
-    topology: i64,
+    summary: i64,
+    context: &[u8; 32],
+    attested: bool,
     evidence: &RustFrontierEvidence<'_>,
     budget: &StoreCacheBudget,
     cancellation: &CancellationToken,
@@ -1557,7 +1881,10 @@ pub(super) fn persist(
             &budget.owner,
         );
         let fp_digest = reader_footprint_digest(&rows);
-        footprint_meta.insert((witness.unit_key, witness.reader), (complete, fp_digest));
+        footprint_meta.insert(
+            (witness.unit_key, witness.reader),
+            (complete, fp_digest, rows.len()),
+        );
         reader_footprints.push((witness.unit_key, witness.reader, complete, fp_digest));
         footprint_count += rows.len();
     }
@@ -1572,11 +1899,13 @@ pub(super) fn persist(
         snapshot.workspace_id.as_str(),
         snapshot.generation.0,
         consumer.as_slice(),
-        topology,
+        summary,
+        attested,
         evidence.raw_input.as_slice(),
         evidence.content_key.as_slice(),
         producer.as_slice(),
         header_digest.as_slice(),
+        context.as_slice(),
         evidence.reads.len() as i64,
         evidence.witnesses.len() as i64,
         evidence
@@ -1588,8 +1917,8 @@ pub(super) fn persist(
     )];
     if !super::row_batch::insert_typed_rows(
         conn,
-        "INSERT INTO rust_content_frontiers(workspace_id,generation,consumer_unit,topology_id,raw_input,content_key,derivation_identity,captured_identities_digest,provider_count,reader_count,key_count,footprint_count) VALUES",
-        "(?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO rust_content_frontiers(workspace_id,generation,consumer_unit,summary_id,attested,raw_input,content_key,derivation_identity,captured_identities_digest,publication_context,provider_count,reader_count,key_count,footprint_count) VALUES",
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         &header,
         cancellation,
     )? {
@@ -1621,50 +1950,26 @@ pub(super) fn persist(
             return Err(StoreError::cancelled("frontier publication cancelled"));
         }
     }
-    for chunk in evidence.witnesses.chunks(64) {
-        // Each reader's serialized key array is a second copy of its proof,
-        // charged as it is written and while this chunk owns it.
-        let mut charges = Vec::new();
-        let batch: Vec<_> = chunk
-            .iter()
-            .map(|witness| {
-                let mut writer = ChargedJson::new(&budget.owner, cancellation);
-                serde_json::to_writer(&mut writer, &PersistedKeys(witness))
-                    .map_err(|error| writer.error(error))?;
-                charges.extend(writer.charges);
-                let encoded = String::from_utf8(writer.bytes).expect("serde_json writes UTF-8");
-                let (complete, fp_digest) = footprint_meta[&(witness.unit_key, witness.reader)];
-                Ok((
-                    root,
-                    witness.unit_key.as_slice(),
-                    witness.reader.as_str(),
-                    witness.digest.as_slice(),
-                    witness.keys.len() as i64,
-                    complete,
-                    fp_digest.to_vec(),
-                    encoded,
-                ))
-            })
-            .collect::<Result<_>>()?;
-        if !super::row_batch::insert_typed_rows(
-            conn,
-            "INSERT INTO rust_frontier_readers(provider_id,reader,expected_digest,key_count,footprint_complete,footprint_digest,keys) VALUES",
-            "((SELECT provider_id FROM rust_frontier_providers WHERE frontier_id=? AND provider_unit=?),?,?,?,?,?,jsonb(?))",
-            &batch,
-            cancellation,
-        )? {
-            return Err(StoreError::cancelled("frontier publication cancelled"));
-        }
-    }
+    // Reader sets are content addressed and shared by every frontier of the
+    // store. Inside this publication transaction SQLite's single writer makes
+    // find-or-insert atomic. GC clears the digest only for unreferenced sets;
+    // digest probes cannot find retired sets while their footprints drain.
     const FOOTPRINT_CHUNK: usize = 64;
-    let mut chunk = Vec::with_capacity(FOOTPRINT_CHUNK);
-    let mut written = 0usize;
+    struct Encoded<'a> {
+        witness: &'a WitnessEvidence,
+        keys: String,
+        set_digest: [u8; 32],
+        complete: bool,
+        footprint_digest: [u8; 32],
+        footprint_rows: usize,
+    }
+    let mut footprint_chunk = Vec::with_capacity(FOOTPRINT_CHUNK);
     let flush = |chunk: &mut Vec<_>| -> Result<()> {
         if !chunk.is_empty()
             && !super::row_batch::insert_typed_rows(
                 conn,
-                "INSERT INTO rust_frontier_footprints_v2(reader_id,family,module_any,module_path,name_any,name) VALUES",
-                "((SELECT r.reader_id FROM rust_frontier_readers r JOIN rust_frontier_providers p USING(provider_id) WHERE p.frontier_id=? AND p.provider_unit=? AND r.reader=?),?,?,?,?,?)",
+                "INSERT INTO rust_frontier_footprints_v3(reader_set_id,family,module_any,module_path,name_any,name) VALUES",
+                "((SELECT reader_set_id FROM rust_frontier_reader_sets WHERE key_set_digest=?),?,?,?,?,?)",
                 chunk.as_slice(),
                 cancellation,
             )?
@@ -1674,40 +1979,179 @@ pub(super) fn persist(
         chunk.clear();
         Ok(())
     };
-    for witness in evidence.witnesses {
+    for chunk in evidence.witnesses.chunks(64) {
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("frontier publication cancelled"));
         }
-        let Some((buckets, _charge)) = reader_buckets(witness) else {
-            continue;
-        };
-        let (rows, _row_charge) = canonical_footprint_rows(&buckets, &budget.owner);
-        for (family, module_any, module_path, name_any, name) in rows {
-            chunk.push((
-                root,
-                witness.unit_key.to_vec(),
-                witness.reader.as_str(),
-                family,
-                module_any,
-                module_path.to_owned(),
-                name_any,
-                name.to_owned(),
-            ));
-            written += 1;
-            if chunk.len() == FOOTPRINT_CHUNK {
-                flush(&mut chunk)?;
+        // Each reader's serialized key array is a second copy of its proof,
+        // charged as it is written and while this chunk owns it.
+        let mut charges = Vec::new();
+        let encoded: Vec<Encoded<'_>> = chunk
+            .iter()
+            .map(|witness| {
+                let mut writer = ChargedJson::new(&budget.owner, cancellation);
+                serde_json::to_writer(&mut writer, &PersistedKeys(witness))
+                    .map_err(|error| writer.error(error))?;
+                charges.extend(writer.charges);
+                let (complete, footprint_digest, footprint_rows) =
+                    footprint_meta[&(witness.unit_key, witness.reader)];
+                let keys = String::from_utf8(writer.bytes).expect("serde_json writes UTF-8");
+                Ok(Encoded {
+                    witness,
+                    set_digest: reader_set_digest(&producer, witness.reader, keys.as_bytes()),
+                    keys,
+                    complete,
+                    footprint_digest,
+                    footprint_rows,
+                })
+            })
+            .collect::<Result<_>>()?;
+        // One probe finds every set of the chunk that already exists. The
+        // digest is collision free, so a stored row whose metadata differs
+        // from the freshly derived metadata is a damaged row.
+        let mut wanted: Vec<String> = encoded
+            .iter()
+            .map(|entry| lower_hex_string(&entry.set_digest))
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let wanted_json = serde_json::to_string(&wanted).expect("set digests serialize");
+        let _wanted_charge = AllocationCharge::acquire_required(
+            &budget.owner,
+            wanted.retained_bytes() + allocation_size(wanted_json.capacity()),
+        );
+        let mut present: BTreeSet<[u8; 32]> = BTreeSet::new();
+        {
+            let mut probe = conn.prepare_cached(
+                "SELECT key_set_digest,key_count,footprint_complete,footprint_digest
+                 FROM rust_frontier_reader_sets
+                 WHERE key_set_digest IN (SELECT unhex(value) FROM json_each(?1))",
+            )?;
+            let mut rows = probe.query([&wanted_json])?;
+            while let Some(row) = rows.next()? {
+                let set_digest = digest(row.get(0)?)?;
+                let stored = (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    digest(row.get(3)?)?,
+                );
+                let entry = encoded
+                    .iter()
+                    .find(|entry| entry.set_digest == set_digest)
+                    .ok_or_else(|| corrupt("reader set probe returned an unrequested set"))?;
+                let fresh = (
+                    entry.witness.keys.len() as i64,
+                    i64::from(entry.complete),
+                    entry.footprint_digest,
+                );
+                if stored != fresh {
+                    return Err(corrupt(format!(
+                        "stored reader set {} has metadata {stored:?}, derived {fresh:?}",
+                        lower_hex_string(&set_digest)
+                    )));
+                }
+                present.insert(set_digest);
             }
         }
+        // New sets: the first reader of each distinct missing digest.
+        let mut new_sets: Vec<&Encoded<'_>> = Vec::new();
+        for entry in &encoded {
+            if !present.contains(&entry.set_digest)
+                && !new_sets
+                    .iter()
+                    .any(|seen| seen.set_digest == entry.set_digest)
+            {
+                new_sets.push(entry);
+            }
+        }
+        let set_rows: Vec<_> = new_sets
+            .iter()
+            .map(|entry| {
+                (
+                    entry.set_digest.as_slice(),
+                    entry.witness.keys.len() as i64,
+                    entry.complete,
+                    entry.footprint_digest.as_slice(),
+                    entry.keys.as_str(),
+                )
+            })
+            .collect();
+        if !super::row_batch::insert_typed_rows(
+            conn,
+            "INSERT INTO rust_frontier_reader_sets(key_set_digest,key_count,footprint_complete,footprint_digest,keys) VALUES",
+            "(?,?,?,?,jsonb(?))",
+            &set_rows,
+            cancellation,
+        )? {
+            return Err(StoreError::cancelled("frontier publication cancelled"));
+        }
+        // Footprints are written only for the sets just created.
+        for entry in new_sets {
+            if cancellation.is_cancelled() {
+                return Err(StoreError::cancelled("frontier publication cancelled"));
+            }
+            let Some((buckets, _charge)) = reader_buckets(entry.witness) else {
+                continue;
+            };
+            let (rows, _row_charge) = canonical_footprint_rows(&buckets, &budget.owner);
+            assert_eq!(
+                rows.len(),
+                entry.footprint_rows,
+                "footprint rows match the counted rows"
+            );
+            for (family, module_any, module_path, name_any, name) in rows {
+                footprint_chunk.push((
+                    entry.set_digest.to_vec(),
+                    family,
+                    module_any,
+                    module_path.to_owned(),
+                    name_any,
+                    name.to_owned(),
+                ));
+                if footprint_chunk.len() == FOOTPRINT_CHUNK {
+                    flush(&mut footprint_chunk)?;
+                }
+            }
+        }
+        flush(&mut footprint_chunk)?;
+        let readers: Vec<_> = encoded
+            .iter()
+            .map(|entry| {
+                (
+                    root,
+                    entry.witness.unit_key.as_slice(),
+                    entry.witness.reader.as_str(),
+                    entry.set_digest.as_slice(),
+                    entry.witness.digest.as_slice(),
+                )
+            })
+            .collect();
+        if !super::row_batch::insert_typed_rows(
+            conn,
+            "INSERT INTO rust_frontier_readers_v2(provider_id,reader,reader_set_id,expected_digest) VALUES",
+            "((SELECT provider_id FROM rust_frontier_providers WHERE frontier_id=? AND provider_unit=?),?,(SELECT reader_set_id FROM rust_frontier_reader_sets WHERE key_set_digest=?),?)",
+            &readers,
+            cancellation,
+        )? {
+            return Err(StoreError::cancelled("frontier publication cancelled"));
+        }
+        drop(charges);
     }
-    flush(&mut chunk)?;
-    assert_eq!(
-        written, footprint_count,
-        "footprint rows match the header count"
-    );
     if cancellation.is_cancelled() {
         return Err(StoreError::cancelled("frontier publication cancelled"));
     }
     Ok(true)
+}
+
+/// Content address of one reader set. The reader and the producer identity
+/// are part of it: the same keys have different footprints under another
+/// reader, and a changed footprint algorithm must not reuse a stale set.
+fn reader_set_digest(producer: &[u8; 32], reader: Reader, keys: &[u8]) -> [u8; 32] {
+    let mut hasher = CanonicalHasher::new(b"bifrost-rust-frontier-reader-set:v1");
+    hasher.field("producer", producer);
+    hasher.field("reader", reader.as_str().as_bytes());
+    hasher.field("keys", keys);
+    hasher.finish()
 }
 
 /// Attest only the exact selected root, after replay and before summary commit.
@@ -1719,13 +2163,29 @@ pub(super) fn attest(
     context: &[u8; 32],
     summary: i64,
 ) -> Result<()> {
-    conn.prepare_cached("UPDATE rust_content_frontiers SET summary_id=?1,publication_context=?2
-        WHERE workspace_id=?3 AND generation=?4 AND consumer_unit=?5 AND content_key=?6 AND derivation_identity=?7
-          AND topology_id IN (SELECT topology_id FROM rust_crate_versions WHERE workspace_id=?3 AND lang='rust'
-          AND generation=?4 AND crate_key=?5 AND valid_from<=?8 AND (valid_until IS NULL OR ?8<valid_until))
+    conn.prepare_cached("UPDATE rust_content_frontiers SET publication_context=?2,attested=1
+        WHERE summary_id=?1 AND workspace_id=?3 AND generation=?4 AND consumer_unit=?5 AND content_key=?6 AND derivation_identity=?7
+          AND EXISTS(SELECT 1 FROM resolution_unit_summary_versions version
+              JOIN rust_resolution_unit_summary_versions attachment
+                USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+              JOIN resolution_unit_summaries candidate USING(summary_id)
+              JOIN rust_resolution_unit_summary_contexts unit_context USING(summary_id)
+              JOIN resolution_unit_summary_reads publication ON publication.summary_id=candidate.summary_id
+                AND publication.kind='context_publication' AND publication.digest=?6
+              WHERE version.workspace_id=?3 AND version.lang='rust' AND version.generation=?4
+                AND version.unit_key=?5 AND version.profile_digest=zeroblob(32)
+                AND version.summary_id=?1 AND version.valid_from<=?8
+                AND (version.valid_until IS NULL OR ?8<version.valid_until)
+                AND candidate.unit_key=?5 AND candidate.publication_state='complete'
+                AND EXISTS(SELECT 1 FROM rust_unit_manifest_bindings binding
+                  WHERE binding.workspace_id=?3 AND binding.lang='rust' AND binding.generation=?4
+                    AND binding.unit_key=?5 AND binding.eligible=1 AND binding.valid_from<=?8
+                    AND (binding.valid_until IS NULL OR ?8<binding.valid_until))
+                AND (SELECT count(*) FROM resolution_unit_summary_reads read
+                     WHERE read.summary_id=?1 AND read.kind='context_publication')=1)
           AND NOT EXISTS(SELECT 1 FROM resolution_unit_summary_versions v
               WHERE v.workspace_id=?3 AND v.lang='rust' AND v.generation=?4 AND v.unit_key=?5
-                AND v.summary_id=rust_content_frontiers.summary_id AND v.valid_from>?8)")?.execute(
+                AND v.profile_digest=zeroblob(32) AND v.valid_from>?8)")?.execute(
         params![summary,context.as_slice(),snapshot.workspace_id.as_str(),snapshot.generation.0,consumer.as_slice(),content.as_slice(),producer_identity().as_slice(),snapshot.revision])?;
     Ok(())
 }
@@ -1754,7 +2214,7 @@ mod tests {
         brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
         brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
         seed(&mut conn);
-        conn.execute("DELETE FROM rust_frontier_footprints_v2", [])
+        conn.execute("DELETE FROM rust_frontier_footprints_v3", [])
             .unwrap();
 
         let bucket =
@@ -1783,7 +2243,7 @@ mod tests {
         );
         for &(family, module_any, module, name_any, name) in rows.iter().rev() {
             conn.execute(
-                "INSERT INTO rust_frontier_footprints_v2 VALUES(1,?1,?2,?3,?4,?5)",
+                "INSERT INTO rust_frontier_footprints_v3 VALUES(1,?1,?2,?3,?4,?5)",
                 params![family, module_any, module, name_any, name],
             )
             .unwrap();
@@ -1800,66 +2260,123 @@ mod tests {
     }
 
     #[test]
-    #[hardwon("#15546: legacy v3 frontier rows must miss before footprint authentication")]
-    fn legacy_v3_frontier_misses_and_republishes_only_new_footprints() {
+    #[hardwon(
+        "#15546: obsolete frontier producer identities must miss before footprint authentication"
+    )]
+    fn obsolete_frontier_producers_miss_and_republish_current_reader_sets() {
         let mut conn = Connection::open_in_memory().unwrap();
         brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
         brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
         let (snapshot, content, witness) = seed(&mut conn);
-        let legacy = legacy_v3_producer_identity();
-        conn.execute(
-            "UPDATE rust_content_frontiers SET derivation_identity=?1",
-            [legacy.as_slice()],
-        )
-        .unwrap();
-        conn.execute_batch(
-            "INSERT INTO rust_frontier_footprints
-             SELECT reader_id,0,family,module_any,module_path,name_any,name
-             FROM rust_frontier_footprints_v2;
-             DELETE FROM rust_frontier_footprints_v2;",
-        )
-        .unwrap();
         let budget = StoreCacheBudget::new(&RetentionBudget::retain_nothing());
         let cancellation = CancellationToken::default();
         let selected = SelectedFrontier {
             unit_key: [1; 32],
             content_key: content,
         };
-        assert!(
-            acquire(&conn, &budget, &snapshot, selected, None, &cancellation)
-                .unwrap()
-                .is_none()
-        );
-
-        let tx = conn.transaction().unwrap();
-        assert!(
-            persist(
-                &tx,
-                &snapshot,
-                [1; 32],
-                1,
-                &RustFrontierEvidence {
-                    raw_input: [3; 32],
-                    content_key: content,
-                    reads: &[TopologyRead {
-                        unit_key: [2; 32],
-                        selected: None,
-                        availability: TopologyAvailability::Present,
-                        kind: ReadKind::ClosureBindings,
-                    }],
-                    witnesses: &[witness],
-                    identities: vec![([2; 32], Some(SummaryDigest([8; 32])))],
-                },
-                &budget,
-                &cancellation,
+        for identity in [legacy_v3_producer_identity(), legacy_v4_producer_identity()] {
+            conn.execute(
+                "UPDATE rust_content_frontiers SET derivation_identity=?1",
+                [identity.as_slice()],
             )
-            .unwrap()
-        );
-        tx.commit().unwrap();
-        let count = |sql| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
-        assert_eq!(count("SELECT count(*) FROM rust_frontier_footprints"), 0);
-        assert_eq!(count("SELECT count(*) FROM rust_frontier_footprints_v2"), 1);
-        load_all(&conn, &budget, &snapshot, content).unwrap();
+            .unwrap();
+            assert!(
+                acquire(&conn, &budget, &snapshot, selected, None, &cancellation)
+                    .unwrap()
+                    .is_none()
+            );
+            let tx = conn.transaction().unwrap();
+            assert!(
+                persist(
+                    &tx,
+                    &snapshot,
+                    [1; 32],
+                    900000,
+                    &[0; 32],
+                    true,
+                    &RustFrontierEvidence {
+                        raw_input: [3; 32],
+                        content_key: content,
+                        reads: &[TopologyRead {
+                            unit_key: [2; 32],
+                            selected: None,
+                            summary: None,
+                            availability: TopologyAvailability::Present,
+                            kind: ReadKind::ClosureBindings
+                        }],
+                        witnesses: std::slice::from_ref(&witness),
+                        identities: vec![([2; 32], Some(SummaryDigest([8; 32])))],
+                    },
+                    &budget,
+                    &cancellation
+                )
+                .unwrap()
+            );
+            tx.commit().unwrap();
+            assert!(
+                acquire(&conn, &budget, &snapshot, selected, None, &cancellation)
+                    .unwrap()
+                    .is_some()
+            );
+            load_all(&conn, &budget, &snapshot, content).unwrap();
+        }
+    }
+
+    #[test]
+    #[hardwon("#19296: withholding attestation must replace an earlier attested frontier")]
+    fn republishing_a_frontier_preserves_the_current_attestation_decision() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        let (snapshot, content, witness) = seed(&mut conn);
+        let budget = StoreCacheBudget::new(&RetentionBudget::retain_nothing());
+        let cancellation = CancellationToken::default();
+        let selected = SelectedFrontier {
+            unit_key: [1; 32],
+            content_key: content,
+        };
+        for attested in [false, true] {
+            let tx = conn.transaction().unwrap();
+            assert!(
+                persist(
+                    &tx,
+                    &snapshot,
+                    [1; 32],
+                    900000,
+                    &[0; 32],
+                    attested,
+                    &RustFrontierEvidence {
+                        raw_input: [3; 32],
+                        content_key: content,
+                        reads: &[TopologyRead {
+                            unit_key: [2; 32],
+                            selected: None,
+                            summary: None,
+                            availability: TopologyAvailability::Present,
+                            kind: ReadKind::ClosureBindings,
+                        }],
+                        witnesses: std::slice::from_ref(&witness),
+                        identities: vec![([2; 32], Some(SummaryDigest([8; 32])))],
+                    },
+                    &budget,
+                    &cancellation,
+                )
+                .unwrap()
+            );
+            tx.commit().unwrap();
+            let stored: bool = conn
+                .query_row("SELECT attested FROM rust_content_frontiers", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(stored, attested);
+            assert_eq!(
+                acquire(&conn, &budget, &snapshot, selected, None, &cancellation)
+                    .unwrap()
+                    .is_some(),
+                attested
+            );
+        }
     }
 
     /// Publishes one consumer frontier with the providers named by its witnesses.
@@ -1891,20 +2408,38 @@ mod tests {
             .map(|&unit_key| TopologyRead {
                 unit_key,
                 selected: None,
+                summary: None,
                 availability: TopologyAvailability::Present,
                 kind: ReadKind::ClosureBindings,
             })
             .collect();
         let content = derivation::topology_content_key(&[3; 32], &reads, witnesses);
-        conn.execute("INSERT INTO rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state) VALUES(1,?1,?2,'test','lib','consumer','2021','std',jsonb('[]'),1,zeroblob(32),'complete')",params![content.as_slice(),[1u8;32].as_slice()]).unwrap();
-        conn.execute("INSERT INTO rust_crate_versions(workspace_id,lang,generation,crate_key,valid_from,topology_id) VALUES(?1,'rust',0,?2,1,1)",params![snapshot.workspace_id.as_str(),[1u8;32].as_slice()]).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO resolution_producer_epochs VALUES('rust','test')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state,consumed_count) VALUES(900000,'rust','rust_crate',?1,?2,'test',?3,1,zeroblob(32),'complete',0)",params![[1u8;32].as_slice(),[99u8;32].as_slice(),super::super::rust_unit_summaries::rust_unit_summary_derivation_identity()]).unwrap();
+        conn.execute(
+            "INSERT INTO rust_resolution_unit_summary_walk_state VALUES(900000,0,0,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete,export_surface_digest) VALUES(900000,'lib','consumer','2021','std',jsonb('[]'),1,0,1,zeroblob(32))", []).unwrap();
+        conn.execute("INSERT INTO resolution_unit_summary_reads VALUES(900000,0,'context_publication',zeroblob(32),?1)",[content.as_slice()]).unwrap();
+        conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) VALUES(?1,'rust',0,?2,zeroblob(32),1,900000)",params![snapshot.workspace_id.as_str(),[1u8;32].as_slice()]).unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) VALUES(?1,'rust',0,?2,zeroblob(32),1,900000)",params![snapshot.workspace_id.as_str(),[1u8;32].as_slice()]).unwrap();
+        conn.execute("INSERT OR IGNORE INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'rust',0,1)",[snapshot.workspace_id.as_str()]).unwrap();
+        conn.execute("INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible) VALUES(?1,'rust',0,?2,1,1)",params![snapshot.workspace_id.as_str(),[1u8;32].as_slice()]).unwrap();
         let tx = conn.transaction().unwrap();
         assert!(
             persist(
                 &tx,
                 &snapshot,
                 [1; 32],
-                1,
+                900000,
+                &[0; 32],
+                true,
                 &RustFrontierEvidence {
                     raw_input: [3; 32],
                     content_key: content,
@@ -1930,17 +2465,8 @@ mod tests {
     ) -> TopologyRead {
         let unit = [2u8; 32];
         conn.execute(
-            "INSERT INTO resolution_producer_epochs VALUES('rust','test')",
+            "INSERT OR IGNORE INTO resolution_producer_epochs VALUES('rust','test')",
             [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_crate_topologies(
-               topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,
-               edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state
-             ) VALUES(2,zeroblob(32),?1,'test','lib','provider',
-               '2021','std',jsonb('[]'),1,zeroblob(32),'complete')",
-            [unit.as_slice()],
         )
         .unwrap();
         conn.execute(
@@ -1961,7 +2487,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_contexts VALUES(2,'lib','provider','2021','std',jsonb('[]'),1,0,1)",
+            "INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete) VALUES(2,'lib','provider','2021','std',jsonb('[]'),1,0,1)",
             [],
         )
         .unwrap();
@@ -1974,14 +2500,16 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO rust_resolution_unit_summary_versions(
-               workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id,topology_id
-             ) VALUES(?1,'rust',0,?2,zeroblob(32),1,2,2)",
+               workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id
+             ) VALUES(?1,'rust',0,?2,zeroblob(32),1,2)",
             params![snapshot.workspace_id.as_str(), unit.as_slice()],
         )
         .unwrap();
+        conn.execute("INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible) VALUES(?1,'rust',0,?2,1,1)",params![snapshot.workspace_id.as_str(),unit.as_slice()]).unwrap();
         TopologyRead {
             unit_key: unit,
             selected: Some(2),
+            summary: Some(2),
             availability: TopologyAvailability::Present,
             kind: ReadKind::ClosureBindings,
         }
@@ -2013,7 +2541,9 @@ mod tests {
                 &tx,
                 &snapshot,
                 selected.unit_key,
-                1,
+                900000,
+                &[0; 32],
+                true,
                 &RustFrontierEvidence {
                     raw_input: [3; 32],
                     content_key: content,
@@ -2066,7 +2596,7 @@ mod tests {
         let mut publish = || -> Result<()> {
             let tx = conn.transaction().unwrap();
             tx.execute(
-                "UPDATE rust_crate_topologies SET crate_name='replacement' WHERE topology_id=1",
+                "UPDATE rust_resolution_unit_summary_contexts SET crate_name='replacement' WHERE summary_id=900000",
                 [],
             )?;
             publication_identities(&tx, &snapshot, &reads, &owner)?;
@@ -2082,8 +2612,8 @@ mod tests {
         );
         let existing = conn
             .query_row(
-                "SELECT topology.crate_name FROM rust_content_frontiers frontier
-             JOIN rust_crate_topologies topology USING(topology_id)
+                "SELECT context.crate_name FROM rust_content_frontiers frontier
+             JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
              WHERE frontier.content_key=?1",
                 [content.as_slice()],
                 |row| row.get::<_, String>(0),
@@ -2095,200 +2625,169 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(publication_identities(&conn, &snapshot, &reads, &owner).is_err());
+        assert_eq!(
+            publication_identities(&conn, &snapshot, &reads, &owner).unwrap(),
+            [([2; 32], Some(SummaryDigest([8; 32])))]
+        );
     }
 
-    // Companion to a_provider_republished_under_other_topologies_cannot_keep_a_proof_captured_in_between:
-    // exercise the intervening writer against the migrated durable tables.
     #[test]
-    fn reselecting_a_providers_context_cannot_admit_an_intervening_capture() {
+    fn unattested_frontier_is_not_attested_after_a_later_summary_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        let (snapshot, content, _) = seed(&mut conn);
+        conn.execute(
+            "UPDATE resolution_unit_summary_versions SET valid_until=2 WHERE summary_id=900000",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) VALUES(?1,'rust',0,?2,zeroblob(32),2,900000)",params![snapshot.workspace_id.as_str(),[1u8;32].as_slice()]).unwrap();
+        attest(&conn, &snapshot, &[1; 32], &content, &[9; 32], 900000).unwrap();
+        let context: Vec<u8> = conn
+            .query_row(
+                "SELECT publication_context FROM rust_content_frontiers",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            context,
+            vec![0; 32],
+            "a later selected version fences an earlier attestation"
+        );
+        conn.execute(
+            "DELETE FROM resolution_unit_summary_versions WHERE valid_from=2",
+            [],
+        )
+        .unwrap();
+        attest(&conn, &snapshot, &[1; 32], &content, &[9; 32], 900000).unwrap();
+        let context: Vec<u8> = conn
+            .query_row(
+                "SELECT publication_context FROM rust_content_frontiers",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            context,
+            vec![9; 32],
+            "the selected summary can attest without a later version"
+        );
+    }
+
+    #[test]
+    fn attachment_refuses_a_mismatched_context_and_frontier_has_no_publication() {
         let mut conn = Connection::open_in_memory().unwrap();
         brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
         brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
         let (snapshot, _, _) = seed(&mut conn);
-        let fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
         let read = seed_provider_publication(&conn, &snapshot);
-        conn.execute_batch(
-            "DELETE FROM rust_content_frontiers;
-             INSERT INTO resolution_unit_summary_reads
-                VALUES(2,0,'context_publication',zeroblob(32),zeroblob(32));
-             INSERT INTO rust_summary_inventory_seals VALUES(2);
-             INSERT INTO rust_resolution_unit_summary_gaps
-                VALUES(2,'open_export_inventory','crate',jsonb('{\"subject_level\":\"module\"}'));
-             CREATE TEMP TABLE cr_foreign(crate_key BLOB PRIMARY KEY,topology_id INTEGER);
-             CREATE TEMP TABLE cr_foreign_summary(crate_key BLOB PRIMARY KEY,summary_id INTEGER);
-             CREATE TEMP TABLE cr_capture_keys(ordinal INTEGER PRIMARY KEY,crate_key BLOB NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,namespace TEXT NOT NULL,name TEXT NOT NULL) STRICT;
-             CREATE INDEX cr_capture_keys_kind ON cr_capture_keys(kind,ordinal);",
-        )
-        .unwrap();
-        drop(fixture);
+        conn.execute("INSERT INTO resolution_unit_summary_reads VALUES(2,0,'context_publication',zeroblob(32),zeroblob(32))", []).unwrap();
         conn.execute(
-            "INSERT INTO rust_crate_topologies(
-                topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,
-                edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state
-             ) SELECT 8,?1,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,
-                      cfg_atoms,inventory_complete,export_surface_digest,publication_state
-               FROM rust_crate_topologies WHERE topology_id=2",
-            [[8u8; 32].as_slice()],
+            "DELETE FROM rust_resolution_unit_summary_versions WHERE summary_id=2",
+            [],
         )
         .unwrap();
-        let key = LookupKey::Module {
-            unit_key: read.unit_key,
-            module_path: "crate".into(),
-        };
-        let capture =
-            |conn: &Connection, snapshot: &WorkspaceSnapshotId, read: &TopologyRead| {
-                conn.execute_batch("DELETE FROM cr_foreign; DELETE FROM cr_foreign_summary")
-                    .unwrap();
-                conn.execute(
-                    "INSERT INTO cr_foreign VALUES(?1,?2)",
-                    params![read.unit_key.as_slice(), read.selected],
-                )
-                .unwrap();
-                assert_eq!(conn.execute(
-                derivation::SELECTED_PUBLICATION_SQL,
-                params![snapshot.workspace_id.as_str(),snapshot.generation.0,snapshot.revision,
-                    super::super::rust_unit_summaries::rust_unit_summary_derivation_identity()],
-            ).unwrap(), 1);
-                let reader = Reader::BindingOpen;
-                let captured = foreign_capture::capture(
-                    conn,
-                    reader,
-                    std::slice::from_ref(&key),
-                    &RetentionBudget::retain_nothing(),
-                    &CancellationToken::default(),
-                )
-                .unwrap();
-                foreign_capture::evidence(
-                    reader,
-                    captured[0]
-                        .captures
-                        .iter()
-                        .map(|capture| {
-                            (
-                                capture.key.clone(),
-                                foreign_capture::key_digest(reader, capture),
-                            )
-                        })
-                        .collect(),
-                )
-            };
-        let reselect = |conn: &Connection, revision, topology| {
-            conn.execute(
-                "UPDATE resolution_unit_summary_versions SET valid_until=?1 WHERE summary_id=2 AND valid_until IS NULL",
-                [revision],
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
-                 VALUES(?1,'rust',0,?2,zeroblob(32),?3,2)",
-                params![snapshot.workspace_id.as_str(),read.unit_key.as_slice(),revision],
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id,topology_id)
-                 VALUES(?1,'rust',0,?2,zeroblob(32),?3,2,?4)",
-                params![snapshot.workspace_id.as_str(),read.unit_key.as_slice(),revision,topology],
-            ).unwrap();
-            WorkspaceSnapshotId {
-                revision,
-                ..snapshot.clone()
-            }
-        };
-
-        let fresh = capture(&conn, &snapshot, &read);
-        let intervening = reselect(&conn, 2, 8);
-        let intervening_read = TopologyRead {
-            selected: Some(8),
-            ..read.clone()
-        };
-        let intervening_capture = capture(&conn, &intervening, &intervening_read);
-        assert_eq!(
-            intervening_capture[0].digest, fresh[0].digest,
-            "identical selected summaries supply the same obligations"
+        conn.execute_batch("CREATE TEMP TABLE rust_unit_summary_units(unit_id INTEGER PRIMARY KEY,selected_unit_id INTEGER,crate_key BLOB,label TEXT,content_witness BLOB); INSERT INTO rust_unit_summary_units VALUES(1,8,zeroblob(32),'provider',unhex(replace(printf('%064d',0),'0','8')));").unwrap();
+        conn.execute(
+            "UPDATE temp.rust_unit_summary_units SET crate_key=?1",
+            [read.unit_key.as_slice()],
+        )
+        .unwrap();
+        assert!(
+            super::super::rust_unit_summaries::write_selected_version(
+                &conn,
+                &snapshot,
+                &read.unit_key,
+                "provider",
+                2
+            )
+            .is_err_and(|error| error.is_stale_resolution())
         );
-
-        let selection = |read: &TopologyRead, witnesses: &[WitnessEvidence]| SelectedFrontier {
-            unit_key: [1; 32],
-            content_key: derivation::topology_content_key(
-                &[3; 32],
-                std::slice::from_ref(read),
-                witnesses,
-            ),
-        };
-        let cancellation = CancellationToken::default();
-        let budget = StoreCacheBudget::new(&RetentionBudget::retain_nothing());
-        let publish = |conn: &mut Connection,
-                       snapshot: &WorkspaceSnapshotId,
-                       read: &TopologyRead,
-                       witnesses: &[WitnessEvidence]|
-         -> Result<SelectedFrontier> {
-            let tx = conn.transaction()?;
-            let selected = selection(read, witnesses);
-            tx.execute(
-                "UPDATE rust_crate_topologies SET topology_digest=?1 WHERE topology_id=1",
-                [selected.content_key.as_slice()],
-            )?;
-            let reads = std::slice::from_ref(read);
-            let identities = publication_identities(&tx, snapshot, reads, &budget.owner)?;
-            assert!(persist(
-                &tx,
-                snapshot,
-                selected.unit_key,
-                1,
-                &RustFrontierEvidence {
-                    raw_input: [3; 32],
-                    content_key: selected.content_key,
-                    reads,
-                    witnesses,
-                    identities,
-                },
-                &budget,
-                &cancellation,
-            )?);
-            tx.commit()?;
-            Ok(selected)
+        let mismatch = TopologyRead {
+            summary: Some(8),
+            ..read
         };
         assert!(
-            publish(
-                &mut conn,
-                &intervening,
-                &intervening_read,
-                &intervening_capture
+            publication_identities(
+                &conn,
+                &snapshot,
+                &[mismatch],
+                &RetentionBudget::retain_nothing()
             )
             .is_err()
         );
-        assert!(
-            !conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM rust_content_frontiers)",
-                    [],
-                    |row| row.get::<_, bool>(0)
-                )
-                .unwrap()
-        );
+    }
 
-        let restored = reselect(&conn, 3, 2);
-        let verify = |conn: &Connection, selected| {
-            derivation::verify_retained_frontier(
-                conn,
-                &budget,
-                &restored,
-                selected,
-                None,
-                &cancellation,
-                |_| Ok(read.clone()),
-            )
-            .unwrap()
+    #[test]
+    fn frontier_refuses_scheduler_and_attachment_summary_mismatch() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        let (snapshot, _, _) = seed(&mut conn);
+        let read = seed_provider_publication(&conn, &snapshot);
+        conn.execute("INSERT INTO resolution_unit_summary_reads VALUES(2,0,'context_publication',zeroblob(32),zeroblob(32))", []).unwrap();
+        let mismatch = TopologyRead {
+            summary: Some(8),
+            ..read
         };
         assert!(
-            verify(&conn, selection(&intervening_read, &intervening_capture)).is_none(),
-            "the rejected frontier was never persisted"
+            publication_identities(
+                &conn,
+                &snapshot,
+                &[mismatch],
+                &RetentionBudget::retain_nothing()
+            )
+            .is_err()
         );
-        let recovered = capture(&conn, &restored, &read);
-        assert_eq!(recovered[0].digest, fresh[0].digest);
-        let selected = publish(&mut conn, &restored, &read, &recovered).unwrap();
+    }
+
+    #[test]
+    #[hardwon(
+        "#11173: a cold frontier cannot reuse a provider whose selected summary does not match its attachment"
+    )]
+    fn cold_frontier_refuses_a_mismatched_selected_summary() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("frontier.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        let (snapshot, content, _) = seed(&mut conn);
+        let provider = seed_provider_publication(&conn, &snapshot);
+        conn.execute("INSERT INTO resolution_unit_summary_reads VALUES(2,0,'context_publication',zeroblob(32),zeroblob(32))", []).unwrap();
+        drop(conn);
+        let mut conn = Connection::open(&path).unwrap();
+        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+        let budget = StoreCacheBudget::new(&RetentionBudget::retain_nothing());
+        let called = std::cell::Cell::new(false);
+        let result = derivation::verify_retained_frontier(
+            &conn,
+            &budget,
+            &snapshot,
+            SelectedFrontier {
+                unit_key: [1; 32],
+                content_key: content,
+            },
+            None,
+            &CancellationToken::default(),
+            |unit| {
+                assert_eq!(unit, provider.unit_key);
+                called.set(true);
+                Ok(TopologyRead {
+                    summary: Some(8),
+                    ..provider.clone()
+                })
+            },
+        )
+        .unwrap();
         assert!(
-            verify(&conn, selected).is_some(),
-            "a fresh capture under the restored context is reusable"
+            called.get(),
+            "the reopened durable frontier must inspect its provider"
+        );
+        assert!(
+            result.is_none(),
+            "the captured summary does not match the selected summary"
         );
     }
 
@@ -2461,157 +2960,6 @@ mod tests {
     }
 
     #[test]
-    #[hardwon(
-        "#13317: evicted frontier evidence made every dependent re-solve after a private edit"
-    )]
-    fn populated_upgrade_seeds_and_reopens_without_optional_retention() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.sqlite3");
-        let mut conn = Connection::open(&path).unwrap();
-        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
-        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
-        // Reconstruct the exact previous revision's schema, with populated
-        // unrelated content that additive migration must preserve.
-        let previous =
-            brokk_bifrost_core::cache_db::test_pre_reloadable_frontier_evidence_migration_version();
-        brokk_bifrost_core::cache_db::test_rewind_schema_to_migration(&mut conn, previous);
-        conn.execute_batch(
-            "INSERT INTO blobs(blob_oid,lang) VALUES('1111111111111111111111111111111111111111','rust');",
-        )
-        .unwrap();
-        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM blobs", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM rust_content_frontiers", [], |row| row
-                .get::<_, i64>(0))
-                .unwrap(),
-            0,
-            "upgrade invents no proof"
-        );
-        let (snapshot, content, witness) = seed(&mut conn);
-        drop(conn);
-        let conn = Connection::open(&path).unwrap();
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        brokk_bifrost_core::cache_db::sql_profile::install_catalog_session(&conn);
-        let selects = Arc::new(AtomicUsize::new(0));
-        let count = selects.clone();
-        let _trace = brokk_bifrost_core::cache_db::sql_profile::attach_listener(
-            &conn,
-            Arc::new(move |event| {
-                if let brokk_bifrost_core::cache_db::sql_profile::ListenerEvent::Statement {
-                    sql: Some(sql),
-                    ..
-                } = event
-                    && [HEADER_SQL.as_str(), VALIDATE_FOOTPRINTS_SQL, KEYS_SQL]
-                        .contains(&sql.trim())
-                {
-                    count.fetch_add(1, Ordering::Relaxed);
-                }
-            }),
-        );
-        let owner = RetentionBudget::retain_nothing();
-        let budget = StoreCacheBudget::new(&owner);
-        for _ in 0..2 {
-            let before = selects.load(Ordering::Relaxed);
-            let proof = load_all(&conn, &budget, &snapshot, content).unwrap();
-            assert_eq!(
-                selects.load(Ordering::Relaxed) - before,
-                3,
-                "three evidence SELECTs per complete reload"
-            );
-            let reloaded = proof
-                .arena
-                .witness(witness.unit_key, witness.reader, &witness.digest, None)
-                .expect("exact reader arena");
-            assert_eq!(reloaded.keys, witness.keys);
-            assert_eq!(reloaded.key_digests, witness.key_digests);
-            assert_eq!(reloaded.digest, witness.digest);
-            assert!(
-                owner.accounted_bytes() > 0,
-                "refused evidence stays charged through verification"
-            );
-            assert!(budget.rust_content_frontier(&snapshot, &[1; 32]).is_none());
-            drop(proof);
-            assert_eq!(
-                owner.accounted_bytes(),
-                0,
-                "attempt drop releases refused evidence"
-            );
-        }
-        for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
-            state.install(&conn);
-            for name in [
-                "rust_frontier_header",
-                "rust_frontier_validate_footprints",
-                "rust_frontier_keys",
-                "rust_frontier_changed_footprints",
-            ] {
-                let pin = super::super::planner_statistics::pinned_plans::pinned_queries()
-                    .into_iter()
-                    .find(|pin| pin.name == name)
-                    .unwrap();
-                let values: Vec<rusqlite::types::Value> = if name == "rust_frontier_header" {
-                    vec![
-                        snapshot.workspace_id.as_str().to_owned().into(),
-                        0i64.into(),
-                        [1u8; 32].to_vec().into(),
-                        snapshot.revision.into(),
-                        content.as_slice().to_vec().into(),
-                        super::producer_identity().to_vec().into(),
-                        rusqlite::types::Value::Null,
-                    ]
-                } else if name == "rust_frontier_validate_footprints" {
-                    vec!["[1]".to_owned().into(), "[]".to_owned().into(), 0i64.into()]
-                } else {
-                    vec!["[1]".to_owned().into()]
-                };
-                let details: Vec<String> = conn
-                    .prepare(&format!("EXPLAIN QUERY PLAN {}", pin.sql))
-                    .unwrap()
-                    .query_map(rusqlite::params_from_iter(values), |row| row.get(3))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap();
-                assert!(
-                    details.iter().any(|detail| detail.contains(
-                        if name == "rust_frontier_header" {
-                            "rust_frontier_providers_1"
-                        } else if name == "rust_frontier_changed_footprints" {
-                            "USING PRIMARY KEY (reader_id=?) LEFT-JOIN"
-                        } else {
-                            "rust_frontier_readers_1"
-                        }
-                    )),
-                    "{state:?}: {name}: {details:?}"
-                );
-                assert!(
-                    details.iter().all(|detail| !detail.contains("AUTOMATIC")
-                        && (name == "rust_frontier_header" || !detail.contains("TEMP B-TREE"))),
-                    "{state:?}: {name}: {details:?}"
-                );
-                if name == "rust_frontier_header" {
-                    assert!(
-                        details
-                            .iter()
-                            .any(|detail| detail.contains("rust_content_frontiers_1")),
-                        "{state:?}: {details:?}"
-                    );
-                }
-            }
-        }
-        eprintln!(
-            "13317 roundtrip rows: headers=1 providers=1 readers=1 keys=1 footprint_families=1; evidence SELECTs/reload=3"
-        );
-    }
-
-    #[test]
     #[hardwon("#14219: a body edit reloaded unchanged providers' readers and footprints")]
     fn scoped_reload_reads_only_changed_provider_payload_and_validates_it() {
         use brokk_bifrost_core::cache_db::sql_profile::{self, ListenerEvent};
@@ -2696,8 +3044,8 @@ mod tests {
         let count_footprints = |ids: &str| {
             tx.query_row(
                 "SELECT count(*) FROM json_each(?1) selected
-                 CROSS JOIN rust_frontier_readers r ON r.provider_id=selected.value
-                 CROSS JOIN rust_frontier_footprints_v2 x ON x.reader_id=r.reader_id",
+                 CROSS JOIN rust_frontier_readers_v2 r ON r.provider_id=selected.value
+                 CROSS JOIN rust_frontier_footprints_v3 x ON x.reader_set_id=r.reader_set_id",
                 [ids],
                 |row| row.get::<_, i64>(0),
             )
@@ -2714,11 +3062,11 @@ mod tests {
 
         assert_eq!(
             tx.execute(
-                "DELETE FROM rust_frontier_footprints_v2 WHERE
-                (reader_id,family,module_any,module_path,name_any,name)=(
-                SELECT x.reader_id,x.family,x.module_any,x.module_path,x.name_any,x.name
-                FROM rust_frontier_footprints_v2 x
-                JOIN rust_frontier_readers r USING(reader_id)
+                "DELETE FROM rust_frontier_footprints_v3 WHERE
+                (reader_set_id,family,module_any,module_path,name_any,name)=(
+                SELECT x.reader_set_id,x.family,x.module_any,x.module_path,x.name_any,x.name
+                FROM rust_frontier_footprints_v3 x
+                JOIN rust_frontier_readers_v2 r USING(reader_set_id)
                 JOIN rust_frontier_providers p USING(provider_id)
                 WHERE p.provider_unit=?1 AND r.reader='rust_crate_insert_foreign'
                 LIMIT 1)",
@@ -2854,7 +3202,7 @@ mod tests {
                         sql: Some(sql),
                         ..
                     } = event
-                        && sql.starts_with("INSERT INTO rust_frontier_readers")
+                        && sql.starts_with("INSERT INTO rust_frontier_reader_sets")
                     {
                         observed.store(
                             observed_owner.snapshot().accounted_bytes,
@@ -2878,7 +3226,7 @@ mod tests {
         );
         let (header, rows): (i64, i64) = conn
             .query_row(
-                "SELECT footprint_count,(SELECT count(*) FROM rust_frontier_footprints_v2)
+                "SELECT footprint_count,(SELECT count(*) FROM rust_frontier_footprints_v3)
                  FROM rust_content_frontiers",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2966,17 +3314,17 @@ mod tests {
         let (snapshot, content, _) = seed(&mut conn);
         let budget = StoreCacheBudget::new(&RetentionBudget::retain_nothing());
         for mutation in [
-            "DELETE FROM rust_frontier_readers",
-            "DELETE FROM rust_frontier_footprints_v2",
-            "UPDATE rust_frontier_readers SET keys=jsonb('[]')",
-            "UPDATE rust_frontier_readers SET keys=jsonb('[[\"unit\",\"bad\"]]')",
+            "DELETE FROM rust_frontier_readers_v2",
+            "DELETE FROM rust_frontier_footprints_v3",
+            "UPDATE rust_frontier_reader_sets SET keys=jsonb('[]')",
+            "UPDATE rust_frontier_reader_sets SET keys=jsonb('[[\"unit\",\"bad\"]]')",
             // Unknown kinds and wrong field counts or types are refused, never
             // read as a nearby key.
-            "UPDATE rust_frontier_readers SET keys=jsonb('[[\"crate\",\"7777777777777777777777777777777777777777777777777777777777777777\"]]')",
-            "UPDATE rust_frontier_readers SET keys=jsonb('[[\"unit\",\"7777777777777777777777777777777777777777777777777777777777777777\",\"\"]]')",
-            "UPDATE rust_frontier_readers SET keys=jsonb('[[\"impl_source\",\"7777777777777777777777777777777777777777777777777777777777777777\",\"crate\",\"oid\",\"rust\"]]')",
-            "UPDATE rust_frontier_readers SET keys=jsonb('[[\"declaration_identity\",\"7777777777777777777777777777777777777777777777777777777777777777\",\"oid\",\"rust\",\"\",\"3\"]]')",
-            "UPDATE rust_frontier_readers SET expected_digest=zeroblob(32)",
+            "UPDATE rust_frontier_reader_sets SET keys=jsonb('[[\"crate\",\"7777777777777777777777777777777777777777777777777777777777777777\"]]')",
+            "UPDATE rust_frontier_reader_sets SET keys=jsonb('[[\"unit\",\"7777777777777777777777777777777777777777777777777777777777777777\",\"\"]]')",
+            "UPDATE rust_frontier_reader_sets SET keys=jsonb('[[\"impl_source\",\"7777777777777777777777777777777777777777777777777777777777777777\",\"crate\",\"oid\",\"rust\"]]')",
+            "UPDATE rust_frontier_reader_sets SET keys=jsonb('[[\"declaration_identity\",\"7777777777777777777777777777777777777777777777777777777777777777\",\"oid\",\"rust\",\"\",\"3\"]]')",
+            "UPDATE rust_frontier_readers_v2 SET expected_digest=zeroblob(32)",
             "UPDATE rust_frontier_providers SET captured_publication_digest=zeroblob(32)",
             "UPDATE rust_content_frontiers SET captured_identities_digest=zeroblob(32)",
         ] {
@@ -2997,9 +3345,15 @@ mod tests {
             .unwrap();
         tx.rollback().unwrap();
         load_all(&conn, &budget, &snapshot, content).unwrap();
-        conn.execute("DELETE FROM rust_crate_versions", []).unwrap();
-        conn.execute("DELETE FROM rust_crate_topologies", [])
+        conn.execute("DELETE FROM rust_resolution_unit_summary_versions", [])
             .unwrap();
+        conn.execute("DELETE FROM resolution_unit_summary_versions", [])
+            .unwrap();
+        conn.execute(
+            "DELETE FROM resolution_unit_summaries WHERE summary_id=900000",
+            [],
+        )
+        .unwrap();
         assert_eq!(
             conn.query_row("SELECT count(*) FROM rust_content_frontiers", [], |row| row
                 .get::<_, i64>(0))
@@ -3007,6 +3361,318 @@ mod tests {
             0,
             "consumer deletion cascades proof"
         );
+    }
+
+    fn count_rows(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    /// Publishes `witnesses` as the frontier of `snapshot` (consumer [1; 32],
+    /// topology 1) over the providers they name.
+    fn persist_for(
+        conn: &mut Connection,
+        snapshot: &WorkspaceSnapshotId,
+        content: TopologyDigest,
+        witnesses: &[WitnessEvidence],
+    ) -> Result<bool> {
+        let units: BTreeSet<_> = witnesses.iter().map(|witness| witness.unit_key).collect();
+        let reads: Vec<_> = units
+            .iter()
+            .map(|&unit_key| TopologyRead {
+                unit_key,
+                selected: None,
+                summary: None,
+                availability: TopologyAvailability::Present,
+                kind: ReadKind::ClosureBindings,
+            })
+            .collect();
+        let tx = conn.transaction().unwrap();
+        let persisted = persist(
+            &tx,
+            snapshot,
+            [1; 32],
+            900000,
+            &[0; 32],
+            true,
+            &RustFrontierEvidence {
+                raw_input: [3; 32],
+                content_key: content,
+                reads: &reads,
+                witnesses,
+                identities: units
+                    .iter()
+                    .map(|&unit| (unit, Some(SummaryDigest([8; 32]))))
+                    .collect(),
+            },
+            &StoreCacheBudget::new(&RetentionBudget::retain_nothing()),
+            &CancellationToken::default(),
+        )?;
+        if persisted {
+            attest(&tx, snapshot, &[1; 32], &content, &[0; 32], 900000)?;
+        }
+        tx.commit().unwrap();
+        Ok(persisted)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16342: a retired reader set must not be reused while its footprints drain"
+    )]
+    fn retired_reader_set_is_republished_with_a_fresh_set() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        let witnesses = foreign_capture::evidence(
+            Reader::SurfaceLookup,
+            vec![(
+                LookupKey::Name {
+                    unit_key: [2; 32],
+                    module_path: "crate::a".into(),
+                    namespace: "type".into(),
+                    name: "Item".into(),
+                },
+                [7; 32],
+            )],
+        );
+        let (snapshot, content) = seed_witnesses(&mut conn, &witnesses);
+        let (old_id, digest): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT reader_set_id,key_set_digest FROM rust_frontier_reader_sets",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        conn.execute("DELETE FROM rust_content_frontiers", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE rust_frontier_reader_sets SET key_set_digest=NULL WHERE reader_set_id=?1",
+            [old_id],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM rust_frontier_footprints_v3 WHERE reader_set_id=?1",
+            [old_id],
+        )
+        .unwrap();
+        assert!(persist_for(&mut conn, &snapshot, content, &witnesses).unwrap());
+        let new_id: i64 = conn
+            .query_row(
+                "SELECT reader_set_id FROM rust_frontier_reader_sets WHERE key_set_digest=?1",
+                [&digest],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(new_id, old_id);
+        assert_eq!(
+            count_rows(
+                &conn,
+                "SELECT count(*) FROM rust_frontier_reader_sets WHERE key_set_digest IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM rust_frontier_footprints_v3 WHERE reader_set_id=?1",
+                [new_id],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        load_all(
+            &conn,
+            &StoreCacheBudget::new(&RetentionBudget::retain_nothing()),
+            &snapshot,
+            content,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn workspaces_over_one_tree_share_reader_sets_and_verify_identically() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        // Two providers' readers carry the same keys: their keys do not embed
+        // the provider, so the one persisted set serves both readers.
+        let named = |unit_key| {
+            foreign_capture::evidence(
+                Reader::SurfaceLookup,
+                vec![(
+                    LookupKey::Name {
+                        unit_key,
+                        module_path: "crate::a".into(),
+                        namespace: "type".into(),
+                        name: "Item".into(),
+                    },
+                    [7; 32],
+                )],
+            )
+        };
+        let mut witnesses = named([2; 32]);
+        witnesses.extend(named([4; 32]));
+        witnesses.extend(foreign_capture::evidence(
+            Reader::SurfaceBindings,
+            vec![(
+                LookupKey::Module {
+                    unit_key: [4; 32],
+                    module_path: "crate::m".into(),
+                },
+                [9; 32],
+            )],
+        ));
+        let (snapshot_a, content) = seed_witnesses(&mut conn, &witnesses);
+        let snapshot_b = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("b".repeat(64)),
+            ..snapshot_a.clone()
+        };
+        conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) VALUES(?1,'rust',0,?2,zeroblob(32),1,900000)", params![snapshot_b.workspace_id.as_str(), [1u8;32].as_slice()]).unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) VALUES(?1,'rust',0,?2,zeroblob(32),1,900000)", params![snapshot_b.workspace_id.as_str(), [1u8;32].as_slice()]).unwrap();
+        conn.execute("INSERT OR IGNORE INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'rust',0,1)",[snapshot_b.workspace_id.as_str()]).unwrap();
+        conn.execute("INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible) VALUES(?1,'rust',0,?2,1,1)",params![snapshot_b.workspace_id.as_str(),[1u8;32].as_slice()]).unwrap();
+        let (sets, footprints) = (
+            count_rows(&conn, "SELECT count(*) FROM rust_frontier_reader_sets"),
+            count_rows(&conn, "SELECT count(*) FROM rust_frontier_footprints_v3"),
+        );
+        assert_eq!(
+            (sets, footprints),
+            (2, 2),
+            "the two SurfaceLookup readers share one set; SurfaceBindings has its own"
+        );
+        assert_eq!(
+            count_rows(&conn, "SELECT count(*) FROM rust_frontier_readers_v2"),
+            3
+        );
+        assert!(persist_for(&mut conn, &snapshot_b, content, &witnesses).unwrap());
+        assert_eq!(
+            count_rows(&conn, "SELECT count(*) FROM rust_frontier_reader_sets"),
+            sets,
+            "the second workspace reuses every set"
+        );
+        assert_eq!(
+            count_rows(&conn, "SELECT count(*) FROM rust_frontier_footprints_v3"),
+            footprints,
+            "the second workspace writes no footprint row"
+        );
+        assert_eq!(
+            count_rows(&conn, "SELECT count(*) FROM rust_frontier_readers_v2"),
+            6,
+            "reader rows stay per workspace"
+        );
+        let headers: Vec<(i64, i64, i64)> = conn
+            .prepare("SELECT reader_count,key_count,footprint_count FROM rust_content_frontiers ORDER BY workspace_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            headers,
+            [(3, 3, 3), (3, 3, 3)],
+            "footprints are counted once per reader, shared or not"
+        );
+        let budget = StoreCacheBudget::new(&RetentionBudget::retain_nothing());
+        let answers: Vec<_> = [&snapshot_a, &snapshot_b]
+            .into_iter()
+            .map(|snapshot| {
+                let evidence = load_all(&conn, &budget, snapshot, content).unwrap();
+                witnesses
+                    .iter()
+                    .map(|witness| {
+                        let loaded = evidence
+                            .arena
+                            .witness(witness.unit_key, witness.reader, &witness.digest, None)
+                            .expect("every reader reloads");
+                        (
+                            loaded.keys.clone(),
+                            loaded.key_digests.clone(),
+                            loaded.digest,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(answers[0], answers[1]);
+        // Retiring one workspace leaves the other's evidence verifiable.
+        conn.execute(
+            "DELETE FROM rust_content_frontiers WHERE workspace_id=?1",
+            [snapshot_a.workspace_id.as_str()],
+        )
+        .unwrap();
+        assert_eq!(
+            count_rows(&conn, "SELECT count(*) FROM rust_frontier_reader_sets"),
+            sets
+        );
+        load_all(&conn, &budget, &snapshot_b, content).unwrap();
+    }
+
+    #[test]
+    fn identical_keys_under_different_readers_get_distinct_sets_and_footprints() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        let keys = || vec![(LookupKey::Unit { unit_key: [2; 32] }, [7; 32])];
+        let mut witnesses = foreign_capture::evidence(Reader::CrateName, keys());
+        witnesses.extend(foreign_capture::evidence(Reader::Containers, keys()));
+        let (snapshot, content) = seed_witnesses(&mut conn, &witnesses);
+        let rows: Vec<(String, Vec<u8>, Vec<u8>)> = conn
+            .prepare(
+                "SELECT r.reader,s.keys,s.footprint_digest
+                 FROM rust_frontier_readers_v2 r JOIN rust_frontier_reader_sets s USING(reader_set_id)
+                 ORDER BY r.reader",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, rows[1].1, "both readers persist the same keys");
+        assert_ne!(rows[0].2, rows[1].2, "their footprints differ");
+        assert_eq!(
+            count_rows(&conn, "SELECT count(*) FROM rust_frontier_reader_sets"),
+            2
+        );
+        let families: Vec<String> = conn
+            .prepare(
+                "SELECT r.reader||':'||f.family FROM rust_frontier_readers_v2 r
+                 JOIN rust_frontier_footprints_v3 f USING(reader_set_id) ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            families,
+            [
+                format!("{}:containers", Reader::Containers.as_str()),
+                format!("{}:crate_name", Reader::CrateName.as_str()),
+            ]
+        );
+        load_all(
+            &conn,
+            &StoreCacheBudget::new(&RetentionBudget::retain_nothing()),
+            &snapshot,
+            content,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn publishing_over_a_damaged_existing_set_fails_corrupt() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        let (snapshot, content, witness) = seed(&mut conn);
+        conn.execute(
+            "UPDATE rust_frontier_reader_sets SET footprint_digest=zeroblob(32)",
+            [],
+        )
+        .unwrap();
+        let error = persist_for(&mut conn, &snapshot, content, &[witness])
+            .expect_err("a set whose metadata differs from its digest is damaged");
+        assert!(error.is_corrupt(), "{error}");
     }
 
     #[test]
@@ -3031,10 +3697,10 @@ mod tests {
                 workspace_id: WorkspaceId("b".repeat(64)),
                 ..a.clone()
             };
-            conn.execute("INSERT INTO rust_crate_versions(workspace_id,lang,generation,crate_key,valid_from,topology_id) VALUES(?1,'rust',0,?2,1,1)", params![b.workspace_id.as_str(), [1u8; 32].as_slice()]).unwrap();
             let reads = [TopologyRead {
                 unit_key: [2; 32],
                 selected: None,
+                summary: None,
                 availability: TopologyAvailability::Present,
                 kind: ReadKind::ClosureBindings,
             }];
@@ -3043,7 +3709,9 @@ mod tests {
                 &tx,
                 &b,
                 [1; 32],
-                1,
+                900000,
+                &[0; 32],
+                true,
                 &RustFrontierEvidence {
                     raw_input: [3; 32],
                     content_key: content,
@@ -3078,7 +3746,7 @@ mod tests {
                 "A's providers cascade with their root"
             );
             assert_eq!(
-                count(&conn, "SELECT count(*) FROM rust_frontier_readers"),
+                count(&conn, "SELECT count(*) FROM rust_frontier_readers_v2"),
                 1,
                 "A's readers cascade with their root"
             );
@@ -3101,7 +3769,7 @@ mod tests {
                 "a left-behind generation keeps no proof"
             );
             assert_eq!(
-                count(&conn, "SELECT count(*) FROM rust_frontier_readers"),
+                count(&conn, "SELECT count(*) FROM rust_frontier_readers_v2"),
                 0
             );
         }
@@ -3133,16 +3801,16 @@ mod tests {
         // the reader rows, so only the new census terms can see it.
         for mutation in [
             // Key array longer than both reader and header key counts say.
-            "UPDATE rust_frontier_readers SET keys=jsonb_insert(keys,'$[#]',jsonb_extract(keys,'$[0]'))
-               WHERE reader_id=(SELECT min(reader_id) FROM rust_frontier_readers)",
+            "UPDATE rust_frontier_reader_sets SET keys=jsonb_insert(keys,'$[#]',jsonb_extract(keys,'$[0]'))
+               WHERE reader_set_id=(SELECT min(reader_set_id) FROM rust_frontier_reader_sets)",
             // Reader and header key counts moved together, array unchanged.
-            "UPDATE rust_frontier_readers SET key_count=key_count+1
-               WHERE reader_id=(SELECT min(reader_id) FROM rust_frontier_readers);
+            "UPDATE rust_frontier_reader_sets SET key_count=key_count+1
+               WHERE reader_set_id=(SELECT min(reader_set_id) FROM rust_frontier_reader_sets);
              UPDATE rust_content_frontiers SET key_count=key_count+1",
-            "UPDATE rust_frontier_readers SET keys=jsonb('{}')
-               WHERE reader_id=(SELECT min(reader_id) FROM rust_frontier_readers)",
-            "DELETE FROM rust_frontier_footprints_v2 WHERE (reader_id,family,module_any,module_path,name_any,name)=(
-               SELECT reader_id,family,module_any,module_path,name_any,name FROM rust_frontier_footprints_v2 LIMIT 1)",
+            "UPDATE rust_frontier_reader_sets SET keys=jsonb('{}')
+               WHERE reader_set_id=(SELECT min(reader_set_id) FROM rust_frontier_reader_sets)",
+            "DELETE FROM rust_frontier_footprints_v3 WHERE (reader_set_id,family,module_any,module_path,name_any,name)=(
+               SELECT reader_set_id,family,module_any,module_path,name_any,name FROM rust_frontier_footprints_v3 LIMIT 1)",
             "UPDATE rust_content_frontiers SET footprint_count=footprint_count+1",
         ] {
             let tx = conn.transaction().unwrap();
@@ -3187,13 +3855,15 @@ mod tests {
             );
             seed_witnesses(&mut conn, &witnesses);
             let reader: i64 = conn
-                .query_row("SELECT reader_id FROM rust_frontier_readers", [], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT reader_set_id FROM rust_frontier_readers_v2",
+                    [],
+                    |row| row.get(0),
+                )
                 .unwrap();
             let footprints: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM rust_frontier_footprints_v2 WHERE reader_id=?1",
+                    "SELECT count(*) FROM rust_frontier_footprints_v3 WHERE reader_set_id=?1",
                     [reader],
                     |row| row.get(0),
                 )
@@ -3353,7 +4023,7 @@ mod tests {
             let (snapshot, content) = seed_witnesses(&mut conn, &witnesses);
             let unchanged_rows: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM rust_frontier_footprints_v2 JOIN rust_frontier_readers USING(reader_id)
+                    "SELECT count(*) FROM rust_frontier_footprints_v3 JOIN rust_frontier_readers_v2 USING(reader_set_id)
                      JOIN rust_frontier_providers USING(provider_id) WHERE provider_unit=?1",
                     [[4u8; 32].as_slice()],
                     |row| row.get(0),
@@ -3420,8 +4090,8 @@ mod tests {
                 // any `reader.keys`.
                 let changed_reader_ids: String = conn
                     .query_row(
-                        "SELECT json_group_array(r.reader_id)
-                         FROM rust_frontier_readers r
+                        "SELECT json_group_array(r.reader_set_id)
+                         FROM rust_frontier_readers_v2 r
                          JOIN rust_frontier_providers p USING(provider_id)
                          WHERE p.provider_unit=?1",
                         [[2u8; 32].as_slice()],
@@ -3464,7 +4134,7 @@ mod tests {
         let changed = BTreeSet::from([[2u8; 32]]);
         let reader_of = |unit: u8| {
             format!(
-                "(SELECT reader_id FROM rust_frontier_readers JOIN rust_frontier_providers USING(provider_id)
+                "(SELECT reader_set_id FROM rust_frontier_readers_v2 JOIN rust_frontier_providers USING(provider_id)
                   WHERE provider_unit=x'{}')",
                 format!("{unit:02x}").repeat(32)
             )
@@ -3474,30 +4144,30 @@ mod tests {
         for (mutation, refused) in [
             (
                 format!(
-                    "UPDATE rust_frontier_readers SET keys=jsonb('{{}}') WHERE reader_id={}",
+                    "UPDATE rust_frontier_reader_sets SET keys=jsonb('{{}}') WHERE reader_set_id={}",
                     reader_of(4)
                 ),
                 false,
             ),
             (
                 format!(
-                    "DELETE FROM rust_frontier_footprints_v2 WHERE (reader_id,family,module_any,module_path,name_any,name)=(
-                       SELECT reader_id,family,module_any,module_path,name_any,name
-                       FROM rust_frontier_footprints_v2 WHERE reader_id={} LIMIT 1)",
+                    "DELETE FROM rust_frontier_footprints_v3 WHERE (reader_set_id,family,module_any,module_path,name_any,name)=(
+                       SELECT reader_set_id,family,module_any,module_path,name_any,name
+                       FROM rust_frontier_footprints_v3 WHERE reader_set_id={} LIMIT 1)",
                     reader_of(4)
                 ),
                 false,
             ),
             (
                 format!(
-                    "UPDATE rust_frontier_readers SET keys=jsonb('{{}}') WHERE reader_id={}",
+                    "UPDATE rust_frontier_reader_sets SET keys=jsonb('{{}}') WHERE reader_set_id={}",
                     reader_of(2)
                 ),
                 true,
             ),
             (
                 format!(
-                    "UPDATE rust_frontier_readers SET keys=jsonb_insert(keys,'$[#]',jsonb_extract(keys,'$[0]')) WHERE reader_id={}",
+                    "UPDATE rust_frontier_reader_sets SET keys=jsonb_insert(keys,'$[#]',jsonb_extract(keys,'$[0]')) WHERE reader_set_id={}",
                     reader_of(2)
                 ),
                 true,
@@ -3574,8 +4244,8 @@ mod tests {
         // Counts stay equal, so the member census still admits each of these.
         for (mutation, detail) in [
             (
-                "UPDATE rust_frontier_readers SET expected_digest=zeroblob(32)
-                   WHERE reader_id=(SELECT min(reader_id) FROM rust_frontier_readers)",
+                "UPDATE rust_frontier_readers_v2 SET expected_digest=zeroblob(32)
+                   WHERE reader_id=(SELECT min(reader_id) FROM rust_frontier_readers_v2)",
                 "root content digest mismatch",
             ),
             (
@@ -3584,13 +4254,13 @@ mod tests {
                 "frontier header integrity digest mismatch",
             ),
             (
-                "UPDATE rust_frontier_readers SET footprint_digest=zeroblob(32)
-                   WHERE reader_id=(SELECT min(reader_id) FROM rust_frontier_readers)",
+                "UPDATE rust_frontier_reader_sets SET footprint_digest=zeroblob(32)
+                   WHERE reader_set_id=(SELECT min(reader_set_id) FROM rust_frontier_reader_sets)",
                 "frontier header integrity digest mismatch",
             ),
             (
-                "UPDATE rust_frontier_readers SET footprint_complete=0
-                   WHERE reader_id=(SELECT min(reader_id) FROM rust_frontier_readers)",
+                "UPDATE rust_frontier_reader_sets SET footprint_complete=0
+                   WHERE reader_set_id=(SELECT min(reader_set_id) FROM rust_frontier_reader_sets)",
                 "frontier header integrity digest mismatch",
             ),
         ] {
@@ -3670,7 +4340,7 @@ mod tests {
 
     #[test]
     #[hardwon(
-        "#15125: family shortcut must verify changed-provider footprint digests, zero-footprint readers, NULL digests, and multi-family ordering without reading unchanged providers or keys"
+        "#15125: family shortcut must verify changed-provider footprint digests, zero-footprint readers, missing set rows, and multi-family ordering without reading unchanged providers or keys"
     )]
     fn family_shortcut_verifies_changed_footprints_null_digests_incomplete_and_multifamily_readers()
     {
@@ -3683,7 +4353,7 @@ mod tests {
         // - BindingOpen with Name key (multi-family `&["gaps", "bindings"]`,
         //   non-lexicographical slice order vs the family-first SQLite PK),
         // - AuthorityAlternatives (incomplete footprint: `footprint_complete = 0`,
-        //   zero rows in `rust_frontier_footprints_v2`).
+        //   zero rows in `rust_frontier_footprints_v3`).
         // Provider 4 (unchanged) has SurfaceBindings footprints that must not
         // be read when only provider 2 changed.
         let mut witnesses = foreign_capture::evidence(
@@ -3758,9 +4428,9 @@ mod tests {
         );
         load_all(&conn, &budget, &snapshot, content).unwrap();
 
-        let reader_id_of = |unit: [u8; 32], reader: Reader| -> i64 {
+        let reader_set_of = |unit: [u8; 32], reader: Reader| -> i64 {
             conn.query_row(
-                "SELECT r.reader_id FROM rust_frontier_readers r
+                "SELECT r.reader_set_id FROM rust_frontier_readers_v2 r
                  JOIN rust_frontier_providers p USING(provider_id)
                  WHERE p.provider_unit=?1 AND r.reader=?2",
                 params![unit.as_slice(), reader.as_str()],
@@ -3768,12 +4438,12 @@ mod tests {
             )
             .unwrap()
         };
-        let lookup_reader = reader_id_of([2; 32], Reader::SurfaceLookup);
-        let incomplete_reader = reader_id_of([2; 32], Reader::AuthorityAlternatives);
-        let unchanged_reader = reader_id_of([4; 32], Reader::SurfaceBindings);
+        let lookup_reader = reader_set_of([2; 32], Reader::SurfaceLookup);
+        let incomplete_reader = reader_set_of([2; 32], Reader::AuthorityAlternatives);
+        let unchanged_reader = reader_set_of([4; 32], Reader::SurfaceBindings);
         assert_eq!(
             conn.query_row(
-                "SELECT count(*) FROM rust_frontier_footprints_v2 WHERE reader_id=?1",
+                "SELECT count(*) FROM rust_frontier_footprints_v3 WHERE reader_set_id=?1",
                 [incomplete_reader],
                 |row| row.get::<_, i64>(0),
             )
@@ -3788,10 +4458,10 @@ mod tests {
             let tx = conn.transaction().unwrap();
             assert_eq!(
                 tx.execute(
-                    "UPDATE rust_frontier_footprints_v2 SET name='Tampered'
-                     WHERE (reader_id,family,module_any,module_path,name_any,name)=(
-                       SELECT reader_id,family,module_any,module_path,name_any,name
-                       FROM rust_frontier_footprints_v2 WHERE reader_id=?1 AND family='exports' LIMIT 1)",
+                    "UPDATE rust_frontier_footprints_v3 SET name='Tampered'
+                     WHERE (reader_set_id,family,module_any,module_path,name_any,name)=(
+                       SELECT reader_set_id,family,module_any,module_path,name_any,name
+                       FROM rust_frontier_footprints_v3 WHERE reader_set_id=?1 AND family='exports' LIMIT 1)",
                     [lookup_reader],
                 )
                 .unwrap(),
@@ -3814,14 +4484,14 @@ mod tests {
                 .expect("the durable loader must also reject a same-count footprint mutation");
             assert!(load_error.is_corrupt(), "{load_error}");
             // (2) Leaf + payload tamper: mutating BOTH the footprint row AND
-            // `rust_frontier_readers.footprint_digest` to match the tampered row
+            // `rust_frontier_reader_sets.footprint_digest` to match the tampered row
             // is still caught by the header integrity digest.
             let mut tampered = FootprintDigestHasher::new();
             tampered.push_row("exports", false, "crate::a", false, "Tampered");
             let tampered_digest = tampered.finish();
             assert_eq!(
                 tx.execute(
-                    "UPDATE rust_frontier_readers SET footprint_digest=?1 WHERE reader_id=?2",
+                    "UPDATE rust_frontier_reader_sets SET footprint_digest=?1 WHERE reader_set_id=?2",
                     params![tampered_digest.as_slice(), lookup_reader],
                 )
                 .unwrap(),
@@ -3851,7 +4521,7 @@ mod tests {
             let tx = conn.transaction().unwrap();
             assert_eq!(
                 tx.execute(
-                    "INSERT INTO rust_frontier_footprints_v2(reader_id,family,module_any,module_path,name_any,name)
+                    "INSERT INTO rust_frontier_footprints_v3(reader_set_id,family,module_any,module_path,name_any,name)
                      VALUES(?1,'exports',1,'',1,'')",
                     [incomplete_reader],
                 )
@@ -3873,13 +4543,16 @@ mod tests {
             tx.rollback().unwrap();
         }
 
-        // (4) Current-producer row with NULL footprint_digest: refused by
-        // census and fails StoreError::corrupt on both shortcut and load_header.
+        // (4) Current-producer reader whose set row is gone (the foreign key
+        // check is deferred so the damage can be written inside the rolled
+        // back transaction): refused by census and fails StoreError::corrupt
+        // on both shortcut and load_header.
         {
             let tx = conn.transaction().unwrap();
+            tx.execute_batch("PRAGMA defer_foreign_keys=ON").unwrap();
             assert_eq!(
                 tx.execute(
-                    "UPDATE rust_frontier_readers SET footprint_digest=NULL WHERE reader_id=?1",
+                    "UPDATE rust_frontier_readers_v2 SET reader_set_id=?1+1000000 WHERE reader_set_id=?1",
                     [lookup_reader],
                 )
                 .unwrap(),
@@ -3893,7 +4566,7 @@ mod tests {
                 tx.query_row(&census, [], |row| row.get::<_, i64>(0))
                     .unwrap(),
                 0,
-                "census must refuse NULL footprint_digest"
+                "census must refuse a reader without its set row"
             );
             let shortcut_err = verify_member_headers(
                 &tx,
@@ -3928,10 +4601,10 @@ mod tests {
             let tx = conn.transaction().unwrap();
             assert_eq!(
                 tx.execute(
-                    "UPDATE rust_frontier_footprints_v2 SET module_path='crate::other'
-                     WHERE (reader_id,family,module_any,module_path,name_any,name)=(
-                       SELECT reader_id,family,module_any,module_path,name_any,name
-                       FROM rust_frontier_footprints_v2 WHERE reader_id=?1 AND family='exports' LIMIT 1)",
+                    "UPDATE rust_frontier_footprints_v3 SET module_path='crate::other'
+                     WHERE (reader_set_id,family,module_any,module_path,name_any,name)=(
+                       SELECT reader_set_id,family,module_any,module_path,name_any,name
+                       FROM rust_frontier_footprints_v3 WHERE reader_set_id=?1 AND family='exports' LIMIT 1)",
                     [unchanged_reader],
                 )
                 .unwrap(),

@@ -3,20 +3,18 @@
 //! PHP's language knowledge -- the declaration walk, namespace and `use`-alias
 //! resolution, composer PSR-4 visibility, the structural spec, test detection,
 //! clone normalization and the R1 free functions -- lives in the crate. What
-//! stays here is the [`PhpAnalyzer`] struct with its one moka cache, one
-//! `PoolSafeMemo` and the `Arc<PhpComposerAutoload>` it rebuilds when
+//! stays here is the [`PhpAnalyzer`] struct with its memoized query state
+//! and the `Arc<PhpComposerAutoload>` it rebuilds when
 //! `composer.json` changes, the `PhpAdapter` forwarding shell, the core
 //! capability impls the crate resolves through, the `LanguageSupport` SPI block,
 //! and the executable-semantics lowerer.
 
+#[cfg(test)]
 use brokk_bifrost_analysis::analyzer::read_ledger::ReadKey;
 use brokk_bifrost_analysis::analyzer::read_ledger::WorkspaceFactFamily;
-use brokk_bifrost_analysis::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
+use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{
     AuthorityInputs, WorkspaceAuthorityMemo, record_workspace_authority_read,
-};
-use brokk_bifrost_analysis::analyzer::workspace_authority::{
-    ReplayingMemo, ReplayingMemoEntry, memo_attribution,
 };
 use brokk_bifrost_analysis::{
     delegate_inner_methods, delegate_inner_procedure_fact_methods,
@@ -35,11 +33,11 @@ mod external;
 mod imports;
 pub(crate) mod semantic;
 mod source_artifact;
-pub(crate) mod source_publication;
 #[doc(hidden)]
 pub mod source_storage;
 mod structural;
-mod type_flow;
+mod topology;
+pub(crate) mod type_flow;
 
 pub use crate::analyzer::php::dependency_discovery::PHP_MAX_AUTOLOAD_RULES_PER_PACKAGE;
 
@@ -123,8 +121,6 @@ use crate::analyzer::usages::php_graph::dead_code_bulk_eligibility;
 
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
 
-use brokk_bifrost_core::analyzer::weighted_cache::build_weighted_cache;
-
 use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::AnalyzerStoreContext;
@@ -142,8 +138,6 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
 
 use brokk_bifrost_core::analyzer::model::Language;
-
-use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
 
 use brokk_bifrost_core::analyzer::project::Project;
 
@@ -176,7 +170,6 @@ use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_core::analyzer::model::CloneSmell;
 
 use brokk_bifrost_core::analyzer::model::CloneSmellWeights;
-use moka::sync::Cache;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -210,22 +203,22 @@ use crate::analyzer::php::clones::build_php_clone_candidate_data;
 
 type ReverseImports = HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>;
 
-type MemoEntry<T> = Arc<ReplayingMemoEntry<T, ReadKey>>;
-type BoundedMemo<K, V> = Arc<ReplayingMemo<Cache<K, MemoEntry<V>>>>;
-
 #[derive(Clone)]
 pub struct PhpAnalyzer {
     inner: TreeSitterAnalyzer<PhpAdapter>,
     memo_budget: u64,
-    source_facts: Cache<
+    source_facts: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
         (
             brokk_bifrost_analysis::analyzer::store::GenerationId,
             brokk_bifrost_core::gitblob::BlobKey,
             ProjectFile,
         ),
-        Arc<brokk_bifrost_php::source_facts::PhpFileSourceFacts>,
+        brokk_bifrost_php::source_facts::PhpFileSourceFacts,
     >,
-    direct_ancestors: BoundedMemo<CodeUnit, Arc<Vec<CodeUnit>>>,
+    direct_ancestors: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache<
+        CodeUnit,
+        Arc<Vec<CodeUnit>>,
+    >,
     /// Byte-bounded outcomes and read receipts, separated by test-filter
     /// variant (#1748). Cold builds do not wait behind another query's deadline.
     direct_descendant_index: Arc<
@@ -237,14 +230,23 @@ pub struct PhpAnalyzer {
     /// file's blob, so both cells are built fresh by `update` rather than
     /// invalidated per changed file -- the same lifetime `direct_ancestors`
     /// has.
-    imported_code_units: BoundedMemo<
+    imported_code_units: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
         ProjectFile,
-        Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>,
+        HashSet<CodeUnit>,
     >,
     /// Which files import each file, inverted from `imported_code_units` over
     /// the whole workspace in one pass.
-    reverse_import_index: Arc<WorkspaceAuthorityMemo<PoolSafeMemo<ReverseImports>>>,
-    composer_autoload: Arc<PhpComposerAutoload>,
+    reverse_import_index: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<ReverseImports>,
+        >,
+    >,
+    composer_autoload: Arc<std::sync::OnceLock<Arc<PhpComposerAutoload>>>,
+    pinned_composer_probe: std::sync::OnceLock<
+        brokk_bifrost_analysis::analyzer::workspace_authority::PinnedInputProbe,
+    >,
+    #[cfg(test)]
+    pinned_composer_probe_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl_forward_query_provider!(PhpAnalyzer);
@@ -254,7 +256,13 @@ impl brokk_bifrost_php::source_facts::PhpSourceFactProvider for PhpAnalyzer {
         &self,
         file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
-    ) -> Option<Arc<brokk_bifrost_php::source_facts::PhpFileSourceFacts>> {
+    ) -> Option<
+        Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                brokk_bifrost_php::source_facts::PhpFileSourceFacts,
+            >,
+        >,
+    > {
         self.inner
             .canonical_php_source_facts(file, &self.source_facts, keep_going)
     }
@@ -290,9 +298,7 @@ impl PhpAnalyzer {
     }
 
     pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        let mut clone = self.clone();
-        clone.inner = clone.inner.clone_with_project(project);
-        clone
+        Self::from_inner(self.inner.clone_with_project(project), self.memo_budget)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -339,62 +345,68 @@ impl PhpAnalyzer {
     }
 
     fn from_inner(inner: TreeSitterAnalyzer<PhpAdapter>, memo_budget: u64) -> Self {
-        let composer_autoload = Arc::new(PhpComposerAutoload::from_project(inner.project()));
+        let composer_autoload = Self::build_composer_slot(inner.project());
         Self::from_inner_with_composer(inner, memo_budget, composer_autoload)
+    }
+
+    fn build_composer_slot(
+        project: &dyn Project,
+    ) -> Arc<std::sync::OnceLock<Arc<PhpComposerAutoload>>> {
+        let slot = Arc::new(std::sync::OnceLock::new());
+        drop(composer_model_in_slot(
+            &slot,
+            project.selected_failure_counter(),
+            || PhpComposerAutoload::from_project(project),
+        ));
+        slot
     }
 
     fn from_inner_with_composer(
         inner: TreeSitterAnalyzer<PhpAdapter>,
         memo_budget: u64,
-        composer_autoload: Arc<PhpComposerAutoload>,
+        composer_autoload: Arc<std::sync::OnceLock<Arc<PhpComposerAutoload>>>,
     ) -> Self {
+        let budget = inner.analyzer_store().retention_budget().clone();
         Self {
             inner,
             memo_budget,
-            source_facts: build_weighted_cache(
-                memo_budget / 8,
-                |_key, facts: &Arc<brokk_bifrost_php::source_facts::PhpFileSourceFacts>| {
-                    u32::try_from(facts.estimated_retained_bytes())
-                        .unwrap_or(u32::MAX)
-                        .max(1)
+            source_facts: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "php.source_facts", memo_budget / 8,
+                |key: &(brokk_bifrost_analysis::analyzer::store::GenerationId, brokk_bifrost_core::gitblob::BlobKey, ProjectFile)| {
+                    brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&key.2)
                 },
+                |facts: &brokk_bifrost_php::source_facts::PhpFileSourceFacts| facts.estimated_retained_bytes(),
             ),
-            direct_ancestors: Arc::new(ReplayingMemo::new(build_weighted_cache(
-                memo_budget / 8,
-                |_key, entry: &MemoEntry<Arc<Vec<CodeUnit>>>| {
-                    u32::try_from(entry.retained_bytes(|key| {
-                        let mut heap = RetainedHeap::default();
-                        retained_read_key(&mut heap, key);
-                        heap.total()
-                    }))
-                    .unwrap_or(u32::MAX)
-                    .max(1)
-                },
-            ))),
+            direct_ancestors: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache::with_byte_cap(
+                &budget, "php.direct_ancestors", memo_budget / 8,
+                |key: &CodeUnit| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(key),
+            ),
             direct_descendant_index: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::PhpDirectDescendants,
-                brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(),
+                brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(
+                    &budget,
+                    "php.direct_descendant_index",
+                ),
             )),
-            imported_code_units: Arc::new(ReplayingMemo::new(build_weighted_cache(
-                memo_budget / 8,
-                |_key,
-                 entry: &MemoEntry<
-                    Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>,
-                >| {
-                    u32::try_from(entry.retained_bytes(|key| {
-                        let mut heap = RetainedHeap::default();
-                        retained_read_key(&mut heap, key);
-                        heap.total()
-                    }))
-                    .unwrap_or(u32::MAX)
-                    .max(1)
-                },
-            ))),
+            imported_code_units: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(
+                &budget, "php.imported_code_units", memo_budget / 8,
+                |key: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(key),
+            ),
             reverse_import_index: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::PhpReverseImports,
-                PoolSafeMemo::new(),
+                brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::new(
+                    &budget, "php.reverse_import_index", |index: &ReverseImports| {
+                        index.iter().map(|(key, value)| {
+                            brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(key)
+                                + brokk_bifrost_core::analyzer::weighted_cache::weight_project_file_set(key, value) as usize
+                        }).sum()
+                    },
+                ),
             )),
             composer_autoload,
+            pinned_composer_probe: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            pinned_composer_probe_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -508,8 +520,42 @@ impl PhpAnalyzer {
                 WorkspaceFactFamily::PhpComposerAutoload,
                 self.authority_inputs(),
             );
+        } else {
+            brokk_bifrost_analysis::analyzer::workspace_authority::observe_pinned_authority_inputs(
+                self,
+                &self.pinned_composer_probe,
+                || self.inner.pins_source_against_live_disk(),
+                || {
+                    #[cfg(test)]
+                    self.pinned_composer_probe_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.authority_inputs()
+                },
+            );
         }
-        self.composer_autoload.target_is_autoloaded(self, target)
+        let model = composer_model_in_slot(
+            &self.composer_autoload,
+            self.inner.project().selected_failure_counter(),
+            || PhpComposerAutoload::from_project(self.inner.project()),
+        );
+        model.target_is_autoloaded(self, target)
+    }
+}
+
+fn composer_model_in_slot(
+    slot: &std::sync::OnceLock<Arc<PhpComposerAutoload>>,
+    counter: Option<&brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter>,
+    build: impl FnOnce() -> PhpComposerAutoload,
+) -> Arc<PhpComposerAutoload> {
+    if let Some(model) = slot.get() {
+        return Arc::clone(model);
+    }
+    let guard = counter.map(|counter| counter.begin());
+    let model = Arc::new(build());
+    if guard.as_ref().is_none_or(|guard| guard.clean()) {
+        Arc::clone(slot.get_or_init(|| model))
+    } else {
+        model
     }
 }
 
@@ -518,20 +564,21 @@ impl TestDetectionProvider for PhpAnalyzer {}
 impl TypeHierarchyProvider for PhpAnalyzer {
     fn get_direct_ancestors(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
         let ancestors = self.direct_ancestors.read(&memo_attribution(self), |cache, capture| {
-            Ok::<_, std::convert::Infallible>(cache.get(code_unit).unwrap_or_else(|| {
+            Ok::<_, std::convert::Infallible>(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache::get_entry(cache, code_unit).unwrap_or_else(|| {
                 let cache_fill =
                     brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
-                let entry = Arc::new(capture.build_weighted(|| {
+                let entry = capture.build_weighted(|| {
                     let ancestors: Vec<CodeUnit> = self.inner.raw_supertypes_of(code_unit).iter()
                             .filter_map(|raw| php_resolve_declared_supertype(self, code_unit, raw)).collect();
                     let ancestors = Arc::new(ancestors);
                     let bytes = brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_vec_by_unit(code_unit, &ancestors) as usize;
                     (ancestors, bytes)
-                }));
+                });
                 if cache_fill.is_complete() {
-                cache.insert(code_unit.clone(), Arc::clone(&entry));
+                    self.direct_ancestors.retain_entry(cache, code_unit.clone(), entry)
+                } else {
+                    Arc::new(entry)
                 }
-                entry
             }))
         }).expect("ancestor memo build is infallible");
         HierarchyAnswer::complete((**ancestors).clone())
@@ -571,6 +618,17 @@ impl TypeHierarchyProvider for PhpAnalyzer {
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
 impl CodeUnitIndex for PhpAnalyzer {
+    delegate_inner_methods! {
+        fn shared_usage_parse(
+            &self,
+            file: &ProjectFile,
+            source: std::borrow::Cow<'_, str>,
+            spec_id: &'static str,
+            spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+            cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        ) -> Result<std::sync::Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>, brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure>;
+    }
+
     delegate_inner_methods! {
         /// Forwarded so the request-scoped memo on the inner analyzer answers
         /// (#2679); the trait default would rebuild uncached per call.
@@ -661,6 +719,7 @@ impl CodeUnitIndex for PhpAnalyzer {
 
     delegate_inner_methods! {
         fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
+        fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool;
     }
 
     fn definitions(&self, fq_name: &str) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
@@ -756,7 +815,33 @@ impl CodeUnitIndex for PhpAnalyzer {
 }
 
 impl IAnalyzer for PhpAnalyzer {
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &brokk_bifrost_analysis::CancellationToken,
+        wait: &brokk_bifrost_analysis::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        self.inner.ensure_resolution_for_tool(build, wait)
+    }
+
     brokk_bifrost_analysis::forward_query_read_ledger!();
+
+    fn resolve_attribute_type(
+        &self,
+        workspace: &dyn IAnalyzer,
+        _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        _file: &ProjectFile,
+        source: &str,
+        attribute: tree_sitter::Node<'_>,
+    ) -> Option<brokk_bifrost_analysis::analyzer::i_analyzer::AttributeTypeResolution> {
+        Some(
+            crate::analyzer::usages::get_definition::php::resolve_php_attribute_type(
+                workspace, self, source, attribute,
+            ),
+        )
+    }
 
     fn dependency_file_evidence(
         &self,
@@ -886,10 +971,11 @@ impl IAnalyzer for PhpAnalyzer {
             let composer_autoload = if changed_files
                 .iter()
                 .any(PhpComposerAutoload::manifest_changed)
+                || self.composer_autoload.get().is_none()
             {
-                Arc::new(PhpComposerAutoload::from_project(inner.project()))
+                Self::build_composer_slot(inner.project())
             } else {
-                self.composer_autoload.clone()
+                Arc::clone(&self.composer_autoload)
             };
             (
                 Self::from_inner_with_composer(inner, self.memo_budget, composer_autoload),
@@ -917,10 +1003,6 @@ impl IAnalyzer for PhpAnalyzer {
         // The collector now states its own proof for every reference, so the
         // blanket workspace-local wrapper would overstate what it checked.
         diagnostics::collect_php_semantic_diagnostics(self, file, source)
-    }
-
-    delegate_inner_methods! {
-        fn extract_call_receiver(&self, reference: &str) -> Option<String>;
     }
 
     delegate_inner_methods! {
@@ -1070,6 +1152,34 @@ impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
 }
 
 impl LanguageSupport for PhpSupport {
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &["arguments", "array_creation_expression"]
+    }
+
+    fn build_model_provider(
+        &self,
+    ) -> Option<&'static dyn brokk_bifrost_analysis::analyzer::languages::BuildModelProvider> {
+        Some(&topology::COMPOSER_BUILD_MODEL)
+    }
+    fn identity_literal_text_kinds(&self) -> &'static [&'static str] {
+        &["heredoc_body"]
+    }
+
+    fn identity_literal_code_delimiters(&self) -> &'static [(&'static str, &'static str)] {
+        &[("{", "}")]
+    }
+
+    fn supports_light_adapter(&self) -> bool {
+        true
+    }
+
+    fn light_adapter(
+        &self,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter>>
+    {
+        Some(Box::new(self::adapter::PhpAdapter))
+    }
+
     fn declared_scalar_types(
         &self,
         procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
@@ -1156,6 +1266,19 @@ impl LanguageSupport for PhpSupport {
         &self,
     ) -> Option<brokk_bifrost_analysis::analyzer::languages::ProcedureSyntaxRoles> {
         Some(semantic::PROCEDURE_SYNTAX_ROLES)
+    }
+
+    /// A catch clause for the global `\Throwable` catches every exception; see
+    /// [`semantic::dispatcher_handlers_are_exhaustive`].
+    fn handler_dispatcher_is_exhaustive(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        semantics: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
+        dispatcher: brokk_bifrost_analysis::analyzer::semantic::ProgramPointId,
+    ) -> bool {
+        semantic::dispatcher_handlers_are_exhaustive(analyzer, file, syntax, semantics, dispatcher)
     }
 
     fn signature_metadata_limited(
@@ -1485,9 +1608,11 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PhpSuppor
                 .filter(|file| dependency_evidence::is_composer_project_input(file.rel_path())),
         );
         for directory in directories {
-            if let Some(file) = project.file_by_rel_path(&directory.join(".php-version")) {
-                inputs.insert(file);
-            }
+            brokk_bifrost_analysis::analyzer::store::workspace_inputs::admit_optional_metadata_rel(
+                project,
+                &directory.join(".php-version"),
+                inputs,
+            )?;
         }
         Ok(())
     }
@@ -1514,6 +1639,14 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PhpSuppor
 mod source_fact_tests;
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for PhpAnalyzer {
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider,
+    > {
+        Some(&self.inner)
+    }
+
     fn analyzer(&self) -> &dyn IAnalyzer {
         self
     }
@@ -1595,6 +1728,110 @@ mod memo_read_tests {
     use brokk_bifrost_php::source_facts::PhpSourceFactProvider;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18442: a lazy Composer load mixed an edited manifest with an older analyzer snapshot"
+    )]
+    fn composer_model_uses_manifest_at_live_analyzer_construction() {
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Php,
+            &[
+                (
+                    "composer.json",
+                    r#"{"autoload":{"psr-4":{"Example\\":"src/"}}}"#,
+                ),
+                ("src/Thing.php", "<?php namespace Example; class Thing {}"),
+            ],
+        );
+        let analyzer = PhpAnalyzer::from_project(fixture.test_project().clone());
+        assert!(analyzer.composer_autoload.get().is_some());
+        std::fs::write(fixture.project_root().join("composer.json"), "{}").unwrap();
+        let class = analyzer
+            .all_declarations()
+            .find(CodeUnit::is_class)
+            .unwrap();
+        assert!(analyzer.target_has_composer_autoload_visibility(&class));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18442: an unrelated selected-store failure made a clean Composer query incomplete"
+    )]
+    fn unrelated_failure_declines_composer_retention_without_incomplete_query() {
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Php,
+            &[(
+                "composer.json",
+                r#"{"autoload":{"psr-4":{"Example\\":"src/"}}}"#,
+            )],
+        );
+        let analyzer = PhpAnalyzer::from_project(fixture.test_project().clone());
+        let slot = std::sync::OnceLock::new();
+        let counter = analyzer.inner.analyzer_store().selected_failure_counter();
+        let scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&analyzer);
+        let model = composer_model_in_slot(&slot, Some(counter), || {
+            std::thread::scope(|threads| {
+                threads.spawn(|| counter.bump()).join().unwrap();
+            });
+            PhpComposerAutoload::from_project(analyzer.inner.project())
+        });
+        assert!(!model.is_empty(), "the successful Composer read must run");
+        assert!(
+            slot.get().is_none(),
+            "a moved counter must decline retention"
+        );
+        assert_eq!(scope.read_completion(), Ok(()));
+        drop(scope);
+        let model = composer_model_in_slot(&slot, Some(counter), || {
+            PhpComposerAutoload::from_project(analyzer.inner.project())
+        });
+        assert!(!model.is_empty());
+        assert!(slot.get().is_some(), "the next clean fill must be retained");
+    }
+
+    /// An immutable revision view over `root` with exactly `files` visible.
+    /// The view answers from its own tree, so the disk bytes under `root`
+    /// stay unchanged while an analyzer reads the selected content.
+    fn revision_project(
+        root: &std::path::Path,
+        files: &[(&str, &str)],
+    ) -> Arc<dyn brokk_bifrost_core::analyzer::project::Project> {
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionImageProject, RevisionObjectDatabase,
+        };
+        use brokk_bifrost_analysis::revision_input::tree_builder::{
+            SyntheticTreeBuilder, TreeChange,
+        };
+        use brokk_bifrost_core::analyzer::tree_identity::{HostExternalContext, TreeScope};
+        let objects =
+            Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).expect("revision object database"));
+        let changes = files
+            .iter()
+            .map(|(rel_path, source)| TreeChange::UpsertBytes {
+                rel_path: std::path::PathBuf::from(rel_path),
+                bytes: source.as_bytes().to_vec(),
+                mode: 0o100644,
+            })
+            .collect::<Vec<_>>();
+        let tree = SyntheticTreeBuilder::build(&objects, None, &changes).expect("revision tree");
+        Arc::new(
+            RevisionImageProject::from_tree(
+                objects,
+                tree,
+                root.to_path_buf(),
+                TreeScope::Whole,
+                HostExternalContext {
+                    host_root: Some(root.to_path_buf()),
+                    host_config_dir: None,
+                    ..Default::default()
+                },
+                Vec::new(),
+                None,
+            )
+            .expect("revision project"),
+        )
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon("#2445: PHP wrapper dropped workspace authority reads")]
     fn composer_visibility_records_absent_manifest_inputs() {
         let fixture = AnalyzerFixture::new_for_language(
@@ -1613,6 +1850,246 @@ mod memo_read_tests {
         assert!(!visible);
         assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "composer.json")), "{:?}", reads.keys());
         assert_eq!(reads.unattributed_reads(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19428: hidden Composer input cannot certify a negative autoload answer"
+    )]
+    fn pinned_bounded_composer_visibility_is_incomplete() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, multi_analyzer::resolve_analyzer, workspace::WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::project::FileSetProject;
+        use std::path::PathBuf;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Service.php"), "<?php class Service {}\n").unwrap();
+        std::fs::write(
+            root.path().join("composer.json"),
+            r#"{"autoload":{"psr-4":{"":""}}}"#,
+        )
+        .unwrap();
+        let project = Arc::new(FileSetProject::new(
+            root.path(),
+            [PathBuf::from("Service.php")],
+        ));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, Default::default()).unwrap();
+        let view = workspace
+            .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+            .unwrap();
+        let analyzer = view.analyzer().analyzer();
+        let php = resolve_analyzer::<PhpAnalyzer>(analyzer).unwrap();
+        let class = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(CodeUnit::is_class)
+            .unwrap();
+        let full =
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path()).unwrap();
+        assert!(PhpComposerAutoload::from_project(&full).target_is_autoloaded(php, &class));
+        for _ in 0..2 {
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            assert!(!analyzer.read_ledger_attached());
+            php.target_has_composer_autoload_visibility(&class);
+            assert!(
+                matches!(analyzer.current_query_read_completion(), Err(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(file)) if file.rel_path() == std::path::Path::new("composer.json"))
+            );
+        }
+        assert_eq!(
+            php.pinned_composer_probe_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let live_php = resolve_analyzer::<PhpAnalyzer>(workspace.analyzer()).unwrap();
+        assert!(live_php.pinned_composer_probe.get().is_none());
+        let second_view = workspace
+            .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+            .unwrap();
+        let second_php =
+            resolve_analyzer::<PhpAnalyzer>(second_view.analyzer().analyzer()).unwrap();
+        assert!(second_php.pinned_composer_probe.get().is_none());
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        for _ in 0..2 {
+            let ((_, receipt), reads) = capture_query_reads(analyzer, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    php.target_has_composer_autoload_visibility(&class)
+                })
+            });
+            assert!(receipt.incomplete_reasons().iter().any(|reason| matches!(reason, brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(file) if file.rel_path() == std::path::Path::new("composer.json"))), "{:?}", receipt.incomplete_reasons());
+            assert!(!reads.store_failed());
+            assert!(!reads.is_bounded());
+            assert!(!reads.keys().iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "composer.json")));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19428: a pinned Composer directory is not an unavailable manifest"
+    )]
+    fn pinned_composer_directory_is_complete() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, multi_analyzer::resolve_analyzer, workspace::WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::project::FileSetProject;
+        use std::path::PathBuf;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Service.php"), "<?php class Service {}\n").unwrap();
+        std::fs::create_dir(root.path().join("composer.json")).unwrap();
+        std::fs::write(
+            root.path().join("composer.json/child.php"),
+            "<?php class Child {}\n",
+        )
+        .unwrap();
+        let project = Arc::new(FileSetProject::from_listing(
+            root.path(),
+            [
+                PathBuf::from("Service.php"),
+                PathBuf::from("composer.json/child.php"),
+            ],
+            Vec::new(),
+        ));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, Default::default()).unwrap();
+        let view = workspace
+            .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+            .unwrap();
+        let analyzer = view.analyzer().analyzer();
+        let php = resolve_analyzer::<PhpAnalyzer>(analyzer).unwrap();
+        let class = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.identifier() == "Service")
+            .unwrap();
+        assert_eq!(
+            analyzer
+                .project()
+                .lookup_literal(std::path::Path::new("composer.json"))
+                .1,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Directory
+        );
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let ((visible, receipt), reads) = capture_query_reads(analyzer, || {
+            QueryReadReceipt::capture(analyzer, || {
+                php.target_has_composer_autoload_visibility(&class)
+            })
+        });
+        assert!(!visible);
+        assert!(
+            receipt.incomplete_reasons().is_empty(),
+            "{:?}",
+            receipt.incomplete_reasons()
+        );
+        assert!(!reads.store_failed());
+        assert!(reads.unattributed_reads() > 0);
+        assert!(!reads.is_bounded());
+        assert!(!reads.keys().iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "composer.json")));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20291: PHP retained-state source-facts read allocated and charged a new Accounted entry on every hit instead of reusing the cache"
+    )]
+    fn retained_php_source_facts_reuse_cached_accounting() {
+        let source = "<?php class Original {}";
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Php)
+            .file("main.php", source)
+            .build();
+        let file = fixture.file("main.php");
+        let analyzer = PhpAnalyzer::new(fixture.project_dyn());
+        analyzer
+            .inner
+            .prepare_canonical_source_facts(&file, source.to_owned())
+            .unwrap();
+        assert!(
+            analyzer
+                .inner
+                .canonical_source_read(&file, "php")
+                .unwrap()
+                .retained_primary()
+                .is_some()
+        );
+        let first = analyzer.php_source_facts_while(&file, &|| true).unwrap();
+        let bytes = analyzer.source_facts.budget().accounted_bytes();
+        let second = analyzer.php_source_facts_while(&file, &|| true).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(analyzer.source_facts.budget().accounted_bytes(), bytes);
+    }
+
+    #[test]
+    fn php_reprojected_view_keeps_source_facts_isolated() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Php)
+            .file("main.php", "<?php class Original {}")
+            .build();
+        let file = fixture.file("main.php");
+        let analyzer = PhpAnalyzer::new(fixture.project_dyn());
+        let original = analyzer.php_source_facts_while(&file, &|| true).unwrap();
+        let changed_source = "<?php class Changed {}";
+        let view = analyzer.clone_with_project(revision_project(
+            fixture.root(),
+            &[("main.php", changed_source)],
+        ));
+        view.inner
+            .prepare_canonical_source_facts(&file, changed_source.to_owned())
+            .unwrap();
+        let changed = view.php_source_facts_while(&file, &|| true).unwrap();
+        assert!(
+            original
+                .declaration_units
+                .values()
+                .flatten()
+                .any(|unit| unit.fq_name().contains("Original"))
+        );
+        assert!(
+            changed
+                .declaration_units
+                .values()
+                .flatten()
+                .any(|unit| unit.fq_name().contains("Changed"))
+        );
+        assert!(
+            analyzer
+                .php_source_facts_while(&file, &|| true)
+                .unwrap()
+                .declaration_units
+                .values()
+                .flatten()
+                .any(|unit| unit.fq_name().contains("Original"))
+        );
+    }
+
+    #[test]
+    fn identical_php_sources_keep_their_own_placement() {
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Php,
+            &[
+                ("a.php", "<?php class Same {}"),
+                ("nested/b.php", "<?php class Same {}"),
+            ],
+        );
+        let analyzer = PhpAnalyzer::from_project(fixture.test_project().clone());
+        let first = ProjectFile::new(analyzer.project().root().to_path_buf(), "a.php");
+        let second = ProjectFile::new(analyzer.project().root().to_path_buf(), "nested/b.php");
+        let first_facts = analyzer.php_source_facts_while(&first, &|| true).unwrap();
+        let second_facts = analyzer.php_source_facts_while(&second, &|| true).unwrap();
+        assert!(
+            first_facts
+                .declaration_units
+                .values()
+                .flatten()
+                .all(|unit| unit.source() == &first)
+        );
+        assert!(
+            second_facts
+                .declaration_units
+                .values()
+                .flatten()
+                .all(|unit| unit.source() == &second)
+        );
+        assert!(!first_facts.declaration_units.is_empty());
+        assert!(!second_facts.declaration_units.is_empty());
     }
 
     #[test]

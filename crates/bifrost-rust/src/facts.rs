@@ -21,9 +21,10 @@ use brokk_bifrost_core::analyzer::resolution_facts::ResolutionScopeId;
 use brokk_bifrost_core::analyzer::rust_facts::{
     RUST_OCCURRENCE_CODE, RUST_OCCURRENCE_COMMENT, RUST_OCCURRENCE_MACRO, RUST_OCCURRENCE_STRING,
     RustDeclarationKind, RustDeclarationPropertyFact, RustExportFact, RustIdentifierOccurrence,
-    RustImportTargetFact, RustIncludeBindingKind, RustIncludeEdgeFact, RustIncludeHostBindingFact,
-    RustInnerAttributeSourceFact, RustMacroInvocationSourceFact, RustModuleDeclarationSourceFact,
-    RustModuleFact, RustModuleInventorySourceFact, RustModuleRouteFact, RustModuleRouteFacts,
+    RustImplicitPrelude, RustImportTargetFact, RustIncludeBindingKind, RustIncludeEdgeFact,
+    RustIncludeHostBindingFact, RustInnerAttributeSourceFact, RustMacroInvocationSourceFact,
+    RustMacroUseForm, RustModuleDeclarationSourceFact, RustModuleFact,
+    RustModuleInventorySourceFact, RustModuleRouteFact, RustModuleRouteFacts,
     RustModuleRouteSourceFact, RustModuleScopeFact, RustModuleScopeSourceFact,
     RustModuleSourceFacts, RustRulesItemMacroDefinition, RustUsageFacts, RustVisibility,
 };
@@ -106,61 +107,11 @@ impl<'source> RustModuleSourceCollector<'source> {
         }
     }
 
-    /// Record the file's top-level inner attributes from the tree-sitter
-    /// `inner_attribute_item` nodes that are direct children of the file.
-    /// The name is the attribute's path; the arguments are the identifier and
-    /// literal tokens directly inside its argument token tree. Nested token
-    /// trees are not arguments of the attribute itself.
+    /// Record the file's top-level inner attributes; see
+    /// [`rust_root_inner_attributes`].
     pub(crate) fn record_inner_attributes(&mut self, root: Node<'_>) {
-        let text = |node: Node<'_>| {
-            self.source
-                .get(node.start_byte()..node.end_byte())
-                .expect("a tree-sitter node lies inside its source")
-                .to_owned()
-        };
-        let mut cursor = root.walk();
-        for item in root
-            .named_children(&mut cursor)
-            .filter(|node| node.kind() == "inner_attribute_item")
-        {
-            let mut item_cursor = item.walk();
-            let Some(attribute) = item
-                .named_children(&mut item_cursor)
-                .find(|node| node.kind() == "attribute")
-            else {
-                continue;
-            };
-            let Some(path) = attribute
-                .named_child(0)
-                .filter(|path| matches!(path.kind(), "identifier" | "scoped_identifier"))
-            else {
-                continue;
-            };
-            let name = text(path);
-            if name.is_empty() {
-                continue;
-            }
-            let mut arguments = Vec::new();
-            if let Some(tokens) = attribute.child_by_field_name("arguments") {
-                let mut token_cursor = tokens.walk();
-                arguments.extend(
-                    tokens
-                        .named_children(&mut token_cursor)
-                        .filter(|token| {
-                            matches!(
-                                token.kind(),
-                                "identifier"
-                                    | "string_literal"
-                                    | "integer_literal"
-                                    | "boolean_literal"
-                            )
-                        })
-                        .map(text),
-                );
-            }
-            self.inner_attributes
-                .push(RustInnerAttributeSourceFact { name, arguments });
-        }
+        self.inner_attributes
+            .extend(rust_root_inner_attributes(root, self.source));
     }
 
     fn module_metadata(&self, node: Node<'_>) -> Option<(String, Option<String>, bool, bool)> {
@@ -209,6 +160,7 @@ impl<'source> RustModuleSourceCollector<'source> {
             path_attribute,
             macro_use,
             test_gated,
+            implicit_prelude: module_implicit_prelude(node, self.source),
         });
     }
 
@@ -463,6 +415,7 @@ impl<'source> RustUsageFactCollector<'source> {
                 scopes: vec![root_scope],
                 routes: Vec::new(),
                 item_macros: Vec::new(),
+                root_macro_use: RustMacroUseForm::No,
             },
             pending_route_roots: VecDeque::new(),
             route_batches: Vec::new(),
@@ -842,6 +795,8 @@ impl<'source> RustUsageFactCollector<'source> {
         let module_sources = module_sources.finish(inventory);
         let (modules, scopes, routes) =
             module_sources.materialize(source_facts, declaration_properties);
+        self.module_routes.root_macro_use =
+            RustMacroUseForm::of_inner_attributes(&module_sources.inner_attributes);
         self.module_routes.scopes = scopes;
         self.module_routes.routes = routes;
         let mut include_edges = self.include_edges;
@@ -1261,6 +1216,45 @@ fn record_words<'source>(text: &'source str, context: u32, masks: &mut HashMap<&
     }
 }
 
+/// Read only structured outer and inline-body inner attributes. Conditional
+/// attributes remain unknown until configuration can decide them.
+fn module_implicit_prelude(module: Node<'_>, source: &str) -> RustImplicitPrelude {
+    let outer = outer_attributes(module).filter(|node| node.kind() == "attribute_item");
+    let outer_attributes = crate::resolution::rust_effective_attributes(outer, source);
+    let body_attributes = if let Some(body) = module.child_by_field_name("body") {
+        let mut cursor = body.walk();
+        let inner = body
+            .named_children(&mut cursor)
+            .filter(|node| node.kind() == "inner_attribute_item");
+        crate::resolution::rust_effective_attributes(inner, source)
+    } else {
+        Some(Vec::new())
+    };
+    let mut result = if outer_attributes.is_none() || body_attributes.is_none() {
+        RustImplicitPrelude::Unknown
+    } else {
+        RustImplicitPrelude::Enabled
+    };
+    let attributes = outer_attributes
+        .into_iter()
+        .flatten()
+        .chain(body_attributes.into_iter().flatten());
+    for attribute in attributes {
+        if let [path] = attribute.path.as_slice()
+            && source
+                .get(path.byte_range())
+                .map(strip_raw_identifier_prefix)
+                == Some("no_implicit_prelude")
+        {
+            if !attribute.from_cfg_attr {
+                return RustImplicitPrelude::Disabled;
+            }
+            result = RustImplicitPrelude::Unknown;
+        }
+    }
+    result
+}
+
 fn rust_declaration_is_bare_cfg_test_gated(module: Node<'_>, source: &str) -> bool {
     outer_attributes(module)
         .any(|attribute_item| rust_attribute_is_bare_cfg_test(attribute_item, source))
@@ -1311,6 +1305,76 @@ fn rust_path_attribute_value(module: Node<'_>, source: &str) -> Option<String> {
     None
 }
 
+/// The file's top-level inner attributes from the tree-sitter
+/// `inner_attribute_item` nodes that are direct children of the file root.
+/// The name is the attribute's path; the arguments are the identifier and
+/// literal tokens directly inside its argument token tree. Nested token
+/// trees are not arguments of the attribute itself.
+pub(crate) fn rust_root_inner_attributes(
+    root: Node<'_>,
+    source: &str,
+) -> Vec<RustInnerAttributeSourceFact> {
+    let text = |node: Node<'_>| {
+        source
+            .get(node.start_byte()..node.end_byte())
+            .expect("a tree-sitter node lies inside its source")
+            .to_owned()
+    };
+    let mut attributes = Vec::new();
+    let mut cursor = root.walk();
+    for item in root
+        .named_children(&mut cursor)
+        .filter(|node| node.kind() == "inner_attribute_item")
+    {
+        let mut item_cursor = item.walk();
+        let Some(attribute) = item
+            .named_children(&mut item_cursor)
+            .find(|node| node.kind() == "attribute")
+        else {
+            continue;
+        };
+        let Some(path) = attribute
+            .named_child(0)
+            .filter(|path| matches!(path.kind(), "identifier" | "scoped_identifier"))
+        else {
+            continue;
+        };
+        let name = text(path);
+        let name = if path.kind() == "identifier" {
+            strip_raw_identifier_prefix(&name).to_owned()
+        } else {
+            name
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let mut arguments = Vec::new();
+        if let Some(tokens) = attribute.child_by_field_name("arguments") {
+            let mut token_cursor = tokens.walk();
+            arguments.extend(
+                tokens
+                    .named_children(&mut token_cursor)
+                    .filter(|token| {
+                        matches!(
+                            token.kind(),
+                            "identifier" | "string_literal" | "integer_literal" | "boolean_literal"
+                        )
+                    })
+                    .map(|token| {
+                        let value = text(token);
+                        if token.kind() == "identifier" {
+                            strip_raw_identifier_prefix(&value).to_owned()
+                        } else {
+                            value
+                        }
+                    }),
+            );
+        }
+        attributes.push(RustInnerAttributeSourceFact { name, arguments });
+    }
+    attributes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1326,6 +1390,111 @@ mod tests {
 
     fn parsed_file(source: &str) -> ParsedFile {
         crate::test_helpers::parse_rust_fixture(source)
+    }
+
+    #[test]
+    fn module_implicit_prelude_records_outer_and_inline_inner_attributes() {
+        let parsed = parsed_file(
+            r#"
+            mod enabled {}
+            #[no_implicit_prelude] mod outer;
+            mod inner { #![no_implicit_prelude] }
+            #[cfg_attr(feature = "x", no_implicit_prelude)] mod conditional {}
+            mod nested { #![cfg_attr(feature = "x", no_implicit_prelude)] }
+        "#,
+        );
+        let modules = parsed
+            .source_facts
+            .as_ref()
+            .unwrap()
+            .rust_modules
+            .as_ref()
+            .unwrap();
+        let state = |name: &str| {
+            modules
+                .declarations
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap()
+                .implicit_prelude
+        };
+        assert_eq!(state("enabled"), RustImplicitPrelude::Enabled);
+        assert_eq!(state("outer"), RustImplicitPrelude::Disabled);
+        assert_eq!(state("inner"), RustImplicitPrelude::Disabled);
+        assert_eq!(state("conditional"), RustImplicitPrelude::Unknown);
+        assert_eq!(state("nested"), RustImplicitPrelude::Unknown);
+    }
+
+    #[test]
+    fn raw_implicit_prelude_attributes_are_normalized() {
+        let parsed = parsed_file(
+            r##"
+            #![r#no_implicit_prelude]
+            #![r#cfg_attr(feature = "x", r#no_implicit_prelude)]
+            #[r#no_implicit_prelude] mod outer;
+            mod inner { #![r#no_implicit_prelude] }
+            #[r#cfg_attr(feature = "x", r#no_implicit_prelude)] mod conditional {}
+            mod nested { #![r#cfg_attr(feature = "x", r#no_implicit_prelude)] }
+        "##,
+        );
+        let modules = parsed
+            .source_facts
+            .as_ref()
+            .unwrap()
+            .rust_modules
+            .as_ref()
+            .unwrap();
+        let state = |name: &str| {
+            modules
+                .declarations
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap()
+                .implicit_prelude
+        };
+        assert_eq!(state("outer"), RustImplicitPrelude::Disabled);
+        assert_eq!(state("inner"), RustImplicitPrelude::Disabled);
+        assert_eq!(state("conditional"), RustImplicitPrelude::Unknown);
+        assert_eq!(state("nested"), RustImplicitPrelude::Unknown);
+        assert!(
+            modules
+                .inner_attributes
+                .iter()
+                .any(|attribute| attribute.name == "no_implicit_prelude")
+        );
+        assert!(modules.inner_attributes.iter().any(|attribute| {
+            attribute.name == "cfg_attr"
+                && attribute
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == "no_implicit_prelude")
+        }));
+    }
+
+    #[test]
+    #[hardwon("#14438: the selected root syntax fact must report errors deep inside a function")]
+    fn root_syntax_fact_covers_deep_errors() {
+        let parsed = parsed_file("fn outer() { fn inner() { let x = ; } }");
+        let root = parsed
+            .source_facts
+            .as_ref()
+            .unwrap()
+            .rust_modules
+            .as_ref()
+            .unwrap()
+            .root;
+        assert_eq!(
+            parsed
+                .source_facts
+                .as_ref()
+                .unwrap()
+                .rust_items
+                .syntax
+                .iter()
+                .find(|item| item.occurrence == root)
+                .map(|item| item.has_error),
+            Some(true)
+        );
     }
 
     #[test]

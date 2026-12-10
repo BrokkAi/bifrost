@@ -12,3 +12,8 @@
 # Replaced the string literal:
 # resolution-bundle-javascript-v25-compact-identity-digests-9628-positioned-expression-gaps-5375-local-write-joins-5015-2026-10
 11570-slice2a-token-files
+# A binding spelled `undefined` parses as node kind `undefined`; it now gets a
+# binder identity, scope and parameter slot like any identifier (#17176).
+17176-undefined-binding-identifier
+8380-canonical-completion-reasons
+17397-jsts-wrapped-assignment-targets

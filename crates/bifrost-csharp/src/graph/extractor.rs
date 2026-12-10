@@ -1,23 +1,27 @@
 use crate::graph::CSharpGraphSource;
 use crate::graph::hits::{push_hit, push_self_receiver_hit, push_unproven_hit};
 use crate::graph::membership_scope::{DoubtMemo, MembershipScopedSource, Obligation, SiteMark};
+use crate::graph::resolver::method_generic_arity_for_unit;
 use crate::graph::resolver::{
     CSharpBuiltinValueArguments, CSharpCallArgumentOwners, CSharpInitializerOwnerLookups,
     TargetKind, TargetSpec, UnqualifiedMethodGroupResolution,
     applicable_member_candidates_for_owner, argument_count, binding_scope_node,
-    callable_parameter_type_fq_name, class_unit_for_fq_name, collection_target_element_type_node,
-    csharp_invocation_member, enclosing_declared_type, extension_visibility_site_key,
-    filter_call_argument_method_candidates, first_type_child, is_type_reference_node,
-    member_declared_collection_element_type_fq_name, member_name_is_locally_bound,
-    nearest_member_candidates_for_owner, node_text, normalize_type_text,
-    object_initializer_for_label, object_initializer_owners, receiver_targets_owner,
-    reference_type_text, resolve_arity_free_type_fq_name_at, resolve_call_argument_owners,
-    resolve_type_fq_name_at, resolve_unqualified_method_group_for_owner, resolves_to_target,
-    resolves_to_target_at, same_node, seed_visible_bindings_at, type_identity_matches,
+    callable_arity_for_unit, callable_parameter_type_fq_name, class_unit_for_fq_name,
+    collection_target_element_type_node, csharp_invocation_member, enclosing_declared_type,
+    extension_visibility_site_key, filter_call_argument_method_candidates, first_type_child,
+    is_type_reference_node, member_declared_collection_element_type_fq_name,
+    member_name_is_locally_bound, nearest_member_candidates_for_owner, node_text,
+    normalize_type_text, object_initializer_for_label, object_initializer_owners,
+    receiver_targets_owner, reference_type_text, resolve_arity_free_type_fq_name_at,
+    resolve_call_argument_owners, resolve_type_fq_name_at,
+    resolve_unqualified_method_group_for_owner, resolves_to_target, resolves_to_target_at,
+    same_node, seed_visible_bindings_at, type_identity_matches,
     unqualified_member_has_local_binding, unqualified_member_has_structured_shadow,
     unqualified_member_resolves_to_owner, usage_attribute_type_candidates,
-    usage_member_declared_type_fq_name, usage_relational_generic_call_has_type_argument,
-    usage_unqualified_value_member_shadows_type, usage_visible_extension_method_candidates,
+    usage_extension_unknown_competitor, usage_member_declared_type_fq_name,
+    usage_relational_generic_call_has_type_argument, usage_static_import_has_competitor,
+    usage_unqualified_value_member_shadows_type, usage_visible_extension_competitor,
+    usage_visible_extension_method_candidates,
 };
 use crate::graph_support::CSharpSource;
 use crate::syntax::{
@@ -39,11 +43,26 @@ use brokk_bifrost_core::analyzer::usages::local_inference::SymbolResolution;
 use brokk_bifrost_core::analyzer::usages::local_inference::{
     LocalInferenceConfig, LocalInferenceEngine,
 };
-use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
+use brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure;
+use brokk_bifrost_core::analyzer::usages::parsed_tree::{
+    ParsedTreeHandle, UsageCandidateParse, parse_usage_candidate,
+};
+use brokk_bifrost_core::analyzer::{CodeUnit, CodeUnitIndex, ProjectFile};
+use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::hash::HashMap;
-use brokk_bifrost_core::text_utils::compute_line_starts;
+use std::cell::RefCell;
 use std::sync::Arc;
-use tree_sitter::{Node, Tree};
+use tree_sitter::Node;
+
+/// Query-owned conservative extension inventory. It deliberately includes
+/// declarations outside the current file's compilation, so a cache hit never
+/// assumes visibility proved for a different file.
+type ExtensionInventoryKey = (String, Option<usize>, Option<usize>);
+
+#[derive(Default)]
+pub struct ExtensionInventory {
+    by_name_arity: RefCell<HashMap<ExtensionInventoryKey, Vec<CodeUnit>>>,
+}
 
 pub struct BatchScanState<'a> {
     pub spec: &'a TargetSpec,
@@ -51,38 +70,63 @@ pub struct BatchScanState<'a> {
 }
 
 pub struct PreparedCSharpFile {
-    source: String,
-    tree: Tree,
-    line_starts: Vec<usize>,
+    parsed: Arc<dyn ParsedTreeHandle>,
     class_ranges: ClassRangeIndex,
-    using_aliases: Arc<HashMap<String, String>>,
+    using_aliases: Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>>,
+}
+
+pub enum PrepareCSharpFile {
+    Prepared(PreparedCSharpFile),
+    Empty,
+    Omitted(SourceAcquisitionFailure),
+    Cancelled,
 }
 
 pub fn prepare_file(
     csharp: &dyn CSharpSource,
+    index: &dyn CodeUnitIndex,
     file: &ProjectFile,
-    source: String,
-) -> Option<PreparedCSharpFile> {
-    if source.is_empty() {
-        return None;
+    source: Result<String, String>,
+    cancellation: &CancellationToken,
+) -> PrepareCSharpFile {
+    if cancellation.is_cancelled() {
+        return PrepareCSharpFile::Cancelled;
     }
-    if is_unparseable_source(&source) {
-        return None;
+    if let Ok(source) = &source {
+        if source.is_empty() {
+            return PrepareCSharpFile::Empty;
+        }
+        if is_unparseable_source(source) {
+            // The safety limit is configurable, so the refusal is operational.
+            return PrepareCSharpFile::Omitted(SourceAcquisitionFailure::operational(
+                file.clone(),
+                "source is not safe to parse",
+            ));
+        }
     }
-
-    let tree = crate::preprocessor::parse_csharp(source.as_str())?;
-    let line_starts = compute_line_starts(&source);
+    let language = tree_sitter_c_sharp::LANGUAGE.into();
+    let parsed = match parse_usage_candidate(
+        index,
+        file,
+        source.map(std::borrow::Cow::Owned),
+        "csharp:scan",
+        crate::preprocessor::csharp_parse_spec(&language),
+        cancellation,
+    ) {
+        UsageCandidateParse::Parsed(parsed) => parsed,
+        UsageCandidateParse::Omitted(failure) => return PrepareCSharpFile::Omitted(failure),
+        UsageCandidateParse::Cancelled => return PrepareCSharpFile::Cancelled,
+    };
     let class_ranges = ClassRangeIndex::build(csharp, file);
     let using_aliases = csharp.using_aliases_of(file);
-    Some(PreparedCSharpFile {
-        source,
-        tree,
-        line_starts,
+    PrepareCSharpFile::Prepared(PreparedCSharpFile {
+        parsed,
         class_ranges,
         using_aliases,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn scan_prepared_file(
     csharp: &dyn CSharpSource,
     token: QueryToken<'_>,
@@ -91,6 +135,7 @@ pub fn scan_prepared_file(
     prepared: &PreparedCSharpFile,
     spec: &TargetSpec,
     usages: &mut UsageAccumulator,
+    extensions: &ExtensionInventory,
 ) {
     if usages.limit_reached() {
         return;
@@ -107,9 +152,10 @@ pub fn scan_prepared_file(
         prepared,
         spec,
         usages,
+        extensions,
     );
     scan_nodes(
-        prepared.tree.root_node(),
+        prepared.parsed.tree().root_node(),
         token,
         std::slice::from_mut(&mut ctx),
     );
@@ -122,6 +168,7 @@ pub fn scan_prepared_file_batch<'a>(
     file: &'a ProjectFile,
     prepared: &'a PreparedCSharpFile,
     scans: &'a mut [BatchScanState<'a>],
+    extensions: &'a ExtensionInventory,
 ) {
     let membership = MembershipScopedSource::new(csharp, file);
     let mut contexts: Vec<_> = scans
@@ -135,10 +182,11 @@ pub fn scan_prepared_file_batch<'a>(
                 prepared,
                 scan.spec,
                 &mut *scan.usages,
+                extensions,
             )
         })
         .collect();
-    scan_nodes(prepared.tree.root_node(), token, &mut contexts);
+    scan_nodes(prepared.parsed.tree().root_node(), token, &mut contexts);
 }
 
 /// A receiver type, explicit generic arity and call arity.
@@ -164,7 +212,10 @@ pub(super) struct ScanCtx<'a> {
     /// parses the callee's file, so a scan with many sites that pass the same
     /// callee a target-typed `new()` reads that file once.
     callable_parameter_type_cache: DoubtMemo<(CodeUnit, usize), Option<String>>,
-    extension_target_cache: DoubtMemo<ExtensionTargetCacheKey, TargetMemberResolution>,
+    extension_target_cache: DoubtMemo<ExtensionTargetCacheKey, ExtensionTargetResolution>,
+    extensions: &'a ExtensionInventory,
+    owner_competitor_cache: DoubtMemo<(String, Option<usize>, Option<usize>), bool>,
+    static_competitor_cache: DoubtMemo<(usize, usize, Option<usize>, Option<usize>), bool>,
     pub(super) class_ranges: ClassRangeIndex,
     using_aliases: &'a HashMap<String, String>,
     /// Whether this file's compilation sees the target's identity, read once.
@@ -181,6 +232,7 @@ impl<'a> ScanCtx<'a> {
         prepared: &'a PreparedCSharpFile,
         spec: &'a TargetSpec,
         usages: &'a mut UsageAccumulator,
+        extensions: &'a ExtensionInventory,
     ) -> Self {
         Self {
             csharp,
@@ -188,14 +240,17 @@ impl<'a> ScanCtx<'a> {
             site_mark: SiteMark::default(),
             graph,
             file,
-            source: &prepared.source,
-            line_starts: &prepared.line_starts,
+            source: prepared.parsed.source(),
+            line_starts: prepared.parsed.line_starts(),
             spec,
             usages,
             enclosing_cache: HashMap::default(),
             nearest_member_target_cache: DoubtMemo::default(),
             callable_parameter_type_cache: DoubtMemo::default(),
             extension_target_cache: DoubtMemo::default(),
+            extensions,
+            owner_competitor_cache: DoubtMemo::default(),
+            static_competitor_cache: DoubtMemo::default(),
             target_visibility: None,
             class_ranges: prepared.class_ranges.clone(),
             using_aliases: &prepared.using_aliases,
@@ -216,6 +271,14 @@ type ExtensionTargetCacheKey = (
 enum TargetMemberResolution {
     MatchesTarget,
     MatchesEnclosingTarget,
+    KnownOther,
+    NotFound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtensionTargetResolution {
+    MatchesTarget,
+    AmbiguousTarget,
     KnownOther,
     NotFound,
 }
@@ -558,7 +621,17 @@ fn scan_constructor_reference(node: Node<'_>, token: QueryToken<'_>, ctx: &mut S
     {
         return;
     }
-    push_hit(type_node, ctx);
+    if owner_has_competitor(
+        &ctx.spec.owner.clone(),
+        token,
+        Some(argument_count(node, ctx.source)),
+        None,
+        ctx,
+    ) {
+        push_unproven_hit(type_node, ctx);
+    } else {
+        push_hit(type_node, ctx);
+    }
 }
 
 fn scan_member_reference(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCtx<'_>) {
@@ -651,7 +724,17 @@ fn scan_member_reference(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCt
         // Reaching here means the receiver resolved *as a type* to the owner, so a
         // local/parameter value never lands on this branch (it takes the
         // `receiver_targets_owner` path below, where only `this` is same-owner).
-        if csharp_static_receiver_is_same_owner(receiver_node, ctx) {
+        if ctx.spec.kind == TargetKind::Method
+            && owner_has_competitor(
+                &ctx.spec.owner.clone(),
+                token,
+                member_call_arity,
+                explicit_generic_arity,
+                ctx,
+            )
+        {
+            push_unproven_hit(name.identifier, ctx);
+        } else if csharp_static_receiver_is_same_owner(receiver_node, ctx) {
             push_self_receiver_hit(name.identifier, ctx);
         } else {
             push_hit(name.identifier, ctx);
@@ -684,28 +767,60 @@ fn scan_member_reference(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCt
         ) {
             SymbolResolution::Precise(targets) => {
                 let receiver_type_names = targets.into_iter().collect::<Vec<_>>();
-                if extension_call_resolution(
+                let resolution = extension_call_resolution(
                     name.identifier,
                     token,
                     explicit_generic_arity,
                     member_call_arity,
                     &receiver_type_names,
                     ctx,
-                ) == TargetMemberResolution::MatchesTarget
-                {
-                    push_hit(name.identifier, ctx);
+                );
+                if matches!(
+                    resolution,
+                    ExtensionTargetResolution::MatchesTarget
+                        | ExtensionTargetResolution::AmbiguousTarget
+                ) {
+                    // Receiver-typed extension resolution already selected among visible extensions.
+                    if resolution == ExtensionTargetResolution::AmbiguousTarget
+                        || has_unknown_extension_competitor(
+                            name.identifier,
+                            token,
+                            member_call_arity,
+                            explicit_generic_arity,
+                            &receiver_type_names,
+                            ctx,
+                        )
+                        || receiver_type_names.iter().any(|name| {
+                            class_unit_for_fq_name(ctx.csharp, token, name).is_some_and(|owner| {
+                                owner_has_competitor(
+                                    &owner,
+                                    token,
+                                    member_call_arity,
+                                    explicit_generic_arity,
+                                    ctx,
+                                )
+                            })
+                        })
+                    {
+                        push_unproven_hit(name.identifier, ctx);
+                    } else {
+                        push_hit(name.identifier, ctx);
+                    }
                 }
             }
             SymbolResolution::Ambiguous | SymbolResolution::Unknown => {
-                if extension_call_resolution(
-                    name.identifier,
-                    token,
-                    explicit_generic_arity,
-                    member_call_arity,
-                    &[],
-                    ctx,
-                ) == TargetMemberResolution::MatchesTarget
-                {
+                if matches!(
+                    extension_call_resolution(
+                        name.identifier,
+                        token,
+                        explicit_generic_arity,
+                        member_call_arity,
+                        &[],
+                        ctx,
+                    ),
+                    ExtensionTargetResolution::MatchesTarget
+                        | ExtensionTargetResolution::AmbiguousTarget
+                ) {
                     push_unproven_hit(name.identifier, ctx);
                 }
             }
@@ -734,7 +849,27 @@ fn scan_member_reference(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCt
         {
             // A `this.Member` receiver resolves to the enclosing type as the
             // current instance — a same-owner site (#1014 facet B).
-            if receiver_node.kind() == "this_expression" || receiver_node.kind() == "this" {
+            if ctx.spec.kind == TargetKind::Method
+                && (targets.iter().any(|name| {
+                    class_unit_for_fq_name(ctx.csharp, token, name).is_some_and(|owner| {
+                        owner_has_competitor(
+                            &owner,
+                            token,
+                            member_call_arity,
+                            explicit_generic_arity,
+                            ctx,
+                        )
+                    })
+                }) || has_indexed_extension_competitor(
+                    name.identifier,
+                    token,
+                    member_call_arity,
+                    explicit_generic_arity,
+                    ctx,
+                ))
+            {
+                push_unproven_hit(name.identifier, ctx);
+            } else if receiver_node.kind() == "this_expression" || receiver_node.kind() == "this" {
                 push_self_receiver_hit(name.identifier, ctx);
             } else {
                 push_hit(name.identifier, ctx);
@@ -761,6 +896,255 @@ fn csharp_static_receiver_is_same_owner(receiver_node: Node<'_>, ctx: &ScanCtx<'
         .is_some_and(|enclosing| enclosing == ctx.spec.owner.fq_name())
 }
 
+fn enclosing_owner_has_competitor(
+    node: Node<'_>,
+    token: QueryToken<'_>,
+    call_arity: Option<usize>,
+    generic_arity: Option<usize>,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    let Some(name) = ctx.class_ranges.enclosing(node.start_byte()) else {
+        return true;
+    };
+    let Some(mut owner) = class_unit_for_fq_name(ctx.csharp, token, name) else {
+        return true;
+    };
+    loop {
+        if owner_has_competitor(&owner, token, call_arity, generic_arity, ctx) {
+            return true;
+        }
+        if owner.fq_name() == ctx.spec.owner.fq_name() {
+            return false;
+        }
+        match ctx.csharp.parent_of(&owner) {
+            Some(parent) if parent.is_class() => owner = parent,
+            _ => return false,
+        }
+    }
+}
+
+fn static_import_has_competitor(
+    node: Node<'_>,
+    token: QueryToken<'_>,
+    call_arity: Option<usize>,
+    generic_arity: Option<usize>,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    let (start, end) = extension_visibility_site_key(node);
+    let (csharp, source, spec) = (ctx.csharp, ctx.source, ctx.spec);
+    *ctx.static_competitor_cache.get_or_derive(
+        (start, end, call_arity, generic_arity),
+        ctx.membership,
+        || {
+            usage_static_import_has_competitor(
+                csharp,
+                token,
+                source,
+                node,
+                spec,
+                call_arity,
+                generic_arity,
+            )
+        },
+    )
+}
+
+fn is_same_callable_or_override(
+    csharp: &dyn CSharpSource,
+    token: QueryToken<'_>,
+    candidate: &CodeUnit,
+    target: &CodeUnit,
+) -> bool {
+    if candidate == target {
+        return true;
+    }
+    if !candidate
+        .signature()
+        .is_some_and(|signature| Some(signature) == target.signature())
+    {
+        return false;
+    }
+    if candidate.fq_name() == target.fq_name() {
+        return true;
+    }
+    // Same-signature members in one hierarchy represent the same dispatch chain.
+    for (derived, base) in [(candidate, target), (target, candidate)] {
+        let (Some(derived_owner), Some(base_owner)) =
+            (csharp.parent_of(derived), csharp.parent_of(base))
+        else {
+            continue;
+        };
+        let mut pending = vec![derived_owner];
+        let mut seen = brokk_bifrost_core::hash::HashSet::default();
+        while let Some(owner) = pending.pop() {
+            if !seen.insert(owner.clone()) {
+                continue;
+            }
+            for ancestor in
+                crate::hierarchy::logical_direct_ancestors(csharp, token, &owner, true).resolved
+            {
+                if ancestor.fq_name() == base_owner.fq_name() {
+                    return true;
+                }
+                pending.push(ancestor);
+            }
+        }
+    }
+    false
+}
+
+fn owner_has_competitor(
+    owner: &CodeUnit,
+    token: QueryToken<'_>,
+    call_arity: Option<usize>,
+    generic_arity: Option<usize>,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    let key = (owner.fq_name(), call_arity, generic_arity);
+    let (csharp, spec) = (ctx.csharp, ctx.spec);
+    *ctx.owner_competitor_cache
+        .get_or_derive(key, ctx.membership, || {
+            let constructors = spec.kind == TargetKind::Constructor;
+            let mut pending = vec![owner.clone()];
+            let mut seen = brokk_bifrost_core::hash::HashSet::default();
+            while let Some(current) = pending.pop() {
+                if !seen.insert(current.clone()) {
+                    continue;
+                }
+                let mut parts =
+                    crate::graph_support::usage_partial_type_parts(csharp, token, &current);
+                if parts.is_empty() {
+                    parts.push(current.clone());
+                }
+                for part in parts {
+                    let candidates = crate::graph_support::usage_member_candidates_for_owner(
+                        csharp,
+                        token,
+                        &part.fq_name(),
+                        &spec.member_name,
+                    );
+                    if candidates.iter().any(|candidate| {
+                        candidate.fq().parent().as_ref() == Some(part.fq())
+                            && !is_same_callable_or_override(csharp, token, candidate, &spec.target)
+                            && (candidate.is_function() || generic_arity.is_none())
+                            && generic_arity.is_none_or(|count| {
+                                method_generic_arity_for_unit(csharp, candidate, None)
+                                    .is_none_or(|arity| arity == count)
+                            })
+                            && (!candidate.is_function()
+                                || call_arity.is_none_or(|count| {
+                                    callable_arity_for_unit(csharp, candidate, None)
+                                        .is_none_or(|arity| arity.accepts(count))
+                                }))
+                    }) {
+                        return true;
+                    }
+                }
+                if constructors {
+                    continue;
+                }
+                let ancestors =
+                    crate::hierarchy::logical_direct_ancestors(csharp, token, &current, true);
+                if !ancestors.ambiguous.is_empty()
+                    || !ancestors.unindexed.is_empty()
+                    || !ancestors.unread.is_empty()
+                {
+                    return true;
+                }
+                pending.extend(ancestors.resolved);
+            }
+            false
+        })
+}
+
+// Unindexed library extension and static-import scopes are outside this
+// workspace inventory, matching the existing binder boundary (#18409).
+// The members of an unindexed library receiver type contribute no competitor (#18409).
+// A reported gap in a workspace receiver's own hierarchy is a known unknown,
+// while an unindexed library type is the declared boundary; Java's equivalent
+// rule rarely fires on external supertypes today (#18282).
+fn has_indexed_extension_competitor(
+    site: Node<'_>,
+    token: QueryToken<'_>,
+    call_arity: Option<usize>,
+    generic_arity: Option<usize>,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    let key = (ctx.spec.member_name.clone(), call_arity, generic_arity);
+    let mut inventory = ctx.extensions.by_name_arity.borrow_mut();
+    let candidates = inventory
+        .entry(key)
+        .or_insert_with(|| indexed_extension_candidates(token, call_arity, generic_arity, ctx));
+    usage_visible_extension_competitor(
+        ctx.csharp,
+        token,
+        ctx.source,
+        site,
+        candidates,
+        &ctx.spec.target,
+    )
+}
+
+fn indexed_extension_candidates(
+    token: QueryToken<'_>,
+    call_arity: Option<usize>,
+    generic_arity: Option<usize>,
+    ctx: &ScanCtx<'_>,
+) -> Vec<CodeUnit> {
+    crate::graph_support::usage_declaration_candidates_by_identifier(
+        ctx.membership.unscoped(),
+        token,
+        &ctx.spec.member_name,
+    )
+    .into_iter()
+    .filter(|candidate| {
+        let metadata = ctx.csharp.signature_metadata(candidate);
+        candidate.is_function()
+            && (metadata.is_empty()
+                || metadata.iter().any(|metadata| {
+                    metadata.extension_receiver_type_identity().is_some()
+                        || metadata.extension_receiver_type().is_some()
+                }))
+            && generic_arity.is_none_or(|count| {
+                method_generic_arity_for_unit(ctx.csharp, candidate, None)
+                    .is_none_or(|arity| arity == count)
+            })
+            && call_arity.is_none_or(|count| {
+                count.checked_add(1).is_none_or(|count| {
+                    callable_arity_for_unit(ctx.csharp, candidate, None)
+                        .is_none_or(|arity| arity.accepts(count))
+                })
+            })
+    })
+    .collect()
+}
+
+fn has_unknown_extension_competitor(
+    site: Node<'_>,
+    token: QueryToken<'_>,
+    call_arity: Option<usize>,
+    generic_arity: Option<usize>,
+    receiver_types: &[String],
+    ctx: &ScanCtx<'_>,
+) -> bool {
+    let key = (ctx.spec.member_name.clone(), call_arity, generic_arity);
+    let mut inventory = ctx.extensions.by_name_arity.borrow_mut();
+    let candidates = inventory
+        .entry(key)
+        .or_insert_with(|| indexed_extension_candidates(token, call_arity, generic_arity, ctx));
+    usage_extension_unknown_competitor(
+        ctx.csharp,
+        token,
+        ctx.graph,
+        ctx.source,
+        site,
+        candidates,
+        &ctx.spec.target,
+        receiver_types,
+        generic_arity,
+    )
+}
+
 fn extension_call_resolution(
     name: Node<'_>,
     token: QueryToken<'_>,
@@ -768,9 +1152,9 @@ fn extension_call_resolution(
     call_arity: Option<usize>,
     receiver_type_names: &[String],
     ctx: &mut ScanCtx<'_>,
-) -> TargetMemberResolution {
+) -> ExtensionTargetResolution {
     let Some(call_arity) = call_arity else {
-        return TargetMemberResolution::NotFound;
+        return ExtensionTargetResolution::NotFound;
     };
     let mut normalized_receivers = receiver_type_names.to_vec();
     normalized_receivers.sort();
@@ -816,7 +1200,7 @@ fn derive_extension_target_resolution(
     source: &str,
     membership: &MembershipScopedSource<'_>,
     spec: &TargetSpec,
-) -> TargetMemberResolution {
+) -> ExtensionTargetResolution {
     let ordinary_member_is_applicable = receiver_type_names.iter().any(|receiver_fqn| {
         class_unit_for_fq_name(csharp, token, receiver_fqn).is_some_and(|owner| {
             applicable_member_candidates_for_owner(
@@ -833,7 +1217,7 @@ fn derive_extension_target_resolution(
         })
     });
     if ordinary_member_is_applicable {
-        return TargetMemberResolution::KnownOther;
+        return ExtensionTargetResolution::KnownOther;
     }
     let candidates = usage_visible_extension_method_candidates(
         csharp,
@@ -852,11 +1236,20 @@ fn derive_extension_target_resolution(
         });
     }
     if candidates.candidates.contains(&spec.target) {
-        TargetMemberResolution::MatchesTarget
+        if candidates.candidates.iter().any(|candidate| {
+            candidate.fq_name() != spec.target.fq_name()
+                || !candidate
+                    .signature()
+                    .is_some_and(|sig| Some(sig) == spec.target.signature())
+        }) {
+            ExtensionTargetResolution::AmbiguousTarget
+        } else {
+            ExtensionTargetResolution::MatchesTarget
+        }
     } else if candidates.candidates.is_empty() {
-        TargetMemberResolution::NotFound
+        ExtensionTargetResolution::NotFound
     } else {
-        TargetMemberResolution::KnownOther
+        ExtensionTargetResolution::KnownOther
     }
 }
 
@@ -894,6 +1287,24 @@ fn scan_unqualified_member_reference(node: Node<'_>, token: QueryToken<'_>, ctx:
                 // instance — a same-owner site (#1014 facet B), now that csharp's
                 // inverted builder routes same-owner calls to unproven inbound
                 // (#1138). Mirrors Java's `bare_method_context_matches_target`.
+                TargetMemberResolution::MatchesTarget
+                | TargetMemberResolution::MatchesEnclosingTarget
+                    if enclosing_owner_has_competitor(
+                        node,
+                        token,
+                        Some(call_arity),
+                        explicit_generic_arity,
+                        ctx,
+                    ) || static_import_has_competitor(
+                        node,
+                        token,
+                        Some(call_arity),
+                        explicit_generic_arity,
+                        ctx,
+                    ) =>
+                {
+                    push_unproven_hit(node, ctx)
+                }
                 TargetMemberResolution::MatchesTarget => push_self_receiver_hit(node, ctx),
                 TargetMemberResolution::MatchesEnclosingTarget => push_hit(node, ctx),
                 TargetMemberResolution::KnownOther => {}
@@ -943,7 +1354,13 @@ fn scan_unqualified_member_reference(node: Node<'_>, token: QueryToken<'_>, ctx:
                     // is a genuine usage even within the owning type — it is not a
                     // self-receiver *call*, so it stays on the external surface,
                     // matching Java (which reclassifies only method invocations).
-                    push_hit(node, ctx);
+                    if enclosing_owner_has_competitor(node, token, None, None, ctx)
+                        || static_import_has_competitor(node, token, None, None, ctx)
+                    {
+                        push_unproven_hit(node, ctx);
+                    } else {
+                        push_hit(node, ctx);
+                    }
                 }
                 UnqualifiedMethodGroupResolution::Ambiguous(candidates)
                     if candidates.contains(&ctx.spec.target) =>
@@ -970,7 +1387,7 @@ fn scan_unqualified_member_reference(node: Node<'_>, token: QueryToken<'_>, ctx:
                 ctx.source,
                 &mut bindings,
             );
-            match member_label_owner_resolution(node, token, ctx) {
+            match member_label_owner_resolution(node, token, ctx, &bindings) {
                 LabelOwnerResolution::MatchesTarget => {
                     push_hit(node, ctx);
                     return;
@@ -1165,7 +1582,10 @@ fn unqualified_method_call_resolution(
     {
         return TargetMemberResolution::KnownOther;
     }
-    let Some(mut owner) = enclosing_declared_type(node, ctx.csharp, token, ctx.file, ctx.source)
+    let Some(mut owner) = ctx
+        .class_ranges
+        .enclosing(node.start_byte())
+        .and_then(|name| class_unit_for_fq_name(ctx.csharp, token, name))
     else {
         return TargetMemberResolution::NotFound;
     };
@@ -1301,7 +1721,40 @@ fn member_label_owner_resolution(
     node: Node<'_>,
     token: QueryToken<'_>,
     ctx: &mut ScanCtx<'_>,
+    bindings: &LocalInferenceEngine<String>,
 ) -> LabelOwnerResolution {
+    if let Some(crate::structural::CSharpInitializerLabel::With { typed_receiver, .. }) =
+        crate::structural::csharp_initializer_label(node)
+    {
+        let Some(receiver) = typed_receiver else {
+            return LabelOwnerResolution::Unknown;
+        };
+        return match receiver_targets_owner(
+            receiver, ctx.graph, ctx.csharp, token, ctx.file, ctx.source, bindings,
+        ) {
+            SymbolResolution::Precise(targets) => {
+                if targets.iter().any(|owner| {
+                    matches!(
+                        receiver_fqn_target_member_resolution(owner, token, None, None, ctx),
+                        TargetMemberResolution::MatchesTarget
+                            | TargetMemberResolution::MatchesEnclosingTarget
+                    )
+                }) {
+                    LabelOwnerResolution::MatchesTarget
+                } else if targets.iter().all(|owner| {
+                    receiver_fqn_target_member_resolution(owner, token, None, None, ctx)
+                        == TargetMemberResolution::KnownOther
+                }) {
+                    LabelOwnerResolution::KnownOther
+                } else {
+                    LabelOwnerResolution::Unknown
+                }
+            }
+            SymbolResolution::Ambiguous | SymbolResolution::Unknown => {
+                LabelOwnerResolution::Unknown
+            }
+        };
+    }
     let Some(shape) = csharp_named_argument_label(node) else {
         return object_initializer_label_owner_resolution(node, token, ctx);
     };

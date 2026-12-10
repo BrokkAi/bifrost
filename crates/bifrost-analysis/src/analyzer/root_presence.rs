@@ -1,14 +1,12 @@
 //! Export selected JVM root decisions to the owning analyzer read capture.
 
 use crate::analyzer::resolution::JvmSelectedRootPresence;
-use crate::analyzer::store::resolution_operation::{
-    ConsumedJvmRootPresence, SelectedResolutionOperation,
-};
+use crate::analyzer::store::resolution_operation::{ConsumedJvmRootPresence, SelectedOperation};
 use crate::analyzer::{FactSubject, IAnalyzer, WorkspaceFactFamily};
 
 pub fn record_consumed_root_presence(
     analyzer: &dyn IAnalyzer,
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn SelectedOperation<'_>,
 ) {
     record_root_presence_entries(analyzer, &operation.consumed_root_presence());
 }

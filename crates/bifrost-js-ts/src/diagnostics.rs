@@ -35,6 +35,7 @@ use brokk_bifrost_core::analyzer::model::{
 use brokk_bifrost_core::analyzer::semantic_diagnostics::{ScopeStack, node_range};
 use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
 use brokk_bifrost_core::analyzer::tree_walk::collect_parse_errors;
+use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
 use brokk_bifrost_core::analyzer::{CodeUnitIndex, Language, ProjectFile};
 use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_core::text_utils::compute_line_starts;
@@ -313,11 +314,7 @@ impl ExternalModuleClassifier<'_> {
                 }
                 continue;
             }
-            for index in (0..current.named_child_count()).rev() {
-                if let Some(child) = current.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            push_named_children_reversed(current, &mut stack);
         }
         if named == 0 {
             // `export * from 'pkg'` re-exports the whole surface.
@@ -356,8 +353,14 @@ impl ExternalModuleClassifier<'_> {
     /// one module (#2609).
     fn external_specifier<'s>(&self, specifier: &'s str) -> Option<&'s str> {
         let module = js_ts_module_identity(specifier)?;
-        if !resolve_js_ts_module_specifier(self.file, specifier, self.language, Some(self.aliases))
-            .is_empty()
+        if !resolve_js_ts_module_specifier(
+            self.aliases.project(),
+            self.file,
+            specifier,
+            self.language,
+            Some(self.aliases),
+        )
+        .is_empty()
         {
             return None;
         }
@@ -434,7 +437,23 @@ impl ExternalModuleClassifier<'_> {
 /// visible here; a sibling file's ambient declaration is a wider question that
 /// the analyzer's declaration index would have to answer.
 fn locally_declared_modules(root: Node<'_>, source: &str) -> HashSet<String> {
+    ambient_module_declarations(root, source)
+        .0
+        .into_iter()
+        .map(|name| {
+            // Diagnostics treat `node:fs` and `fs` as the same import.
+            js_ts_module_identity(&name)
+                .map(|module| module.specifier.to_owned())
+                .unwrap_or(name)
+        })
+        .collect()
+}
+
+/// The declarations and whether their quoted names were all readable without
+/// interpreting escapes. An uncertain name cannot certify absence of a module.
+pub(crate) fn ambient_module_declarations(root: Node<'_>, source: &str) -> (HashSet<String>, bool) {
     let mut declared = HashSet::default();
+    let mut complete = true;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         // The TypeScript grammar spells `declare module 'x'` as `module` and
@@ -443,27 +462,33 @@ fn locally_declared_modules(root: Node<'_>, source: &str) -> HashSet<String> {
         // module-specifier declaration from a namespace either way.
         if matches!(node.kind(), "module" | "internal_module")
             && let Some(name) = node.child_by_field_name("name")
-            && let Some(text) = module_specifier_text(name, source)
+            && name.kind() == "string"
         {
-            // `declare module 'node:fs'` declares the same module `fs` does.
-            declared.insert(
-                js_ts_module_identity(text)
-                    .map_or(text, |module| module.specifier)
-                    .to_string(),
-            );
+            let mut cursor = name.walk();
+            if name
+                .named_children(&mut cursor)
+                .any(|child| child.kind() != "string_fragment")
+            {
+                complete = false;
+            }
+            let Some(text) = module_specifier_text(name, source) else {
+                complete = false;
+                continue;
+            };
+            // Ownership must match the declared spelling, not the diagnostic
+            // import normalization (`node:*` is not a wildcard for `express`).
+            declared.insert(text.to_owned());
             continue;
         }
-        // Ambient module declarations sit at the top level, directly or under
-        // an `ambient_declaration`. Nothing deeper needs walking.
-        if matches!(node.kind(), "program" | "ambient_declaration") {
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+        // Ambient declarations can also be wrapped by an export statement.
+        if matches!(
+            node.kind(),
+            "program" | "ambient_declaration" | "export_statement"
+        ) {
+            push_named_children_reversed(node, &mut stack);
         }
     }
-    declared
+    (declared, complete)
 }
 
 /// A `string` node's own text carries its quotes; its `string_fragment` child
@@ -707,9 +732,7 @@ fn declare_function_scoped_bindings(root: Node<'_>, source: &str, scopes: &mut S
             }
             continue;
         }
-        for index in (0..node.named_child_count()).rev() {
-            stack.push(node.named_child(index).expect("named child exists"));
-        }
+        push_named_children_reversed(node, &mut stack);
     }
 }
 
@@ -801,11 +824,7 @@ fn declare_binding_pattern(node: Node<'_>, source: &str, scopes: &mut ScopeStack
             }
             continue;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        push_named_children_reversed(node, &mut stack);
     }
 }
 

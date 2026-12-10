@@ -54,6 +54,35 @@ impl ScalaSupertypeLookupPath {
     pub fn decode(value: &str) -> Option<Self> {
         serde_json::from_str(value).ok()
     }
+
+    pub fn estimated_retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let str_vec = |values: &[String], cap: usize| {
+            allocation_size(cap.saturating_mul(std::mem::size_of::<String>())).saturating_add(
+                values
+                    .iter()
+                    .map(|text| allocation_size(text.capacity()))
+                    .fold(0usize, usize::saturating_add),
+            )
+        };
+        std::mem::size_of::<Self>()
+            .saturating_add(str_vec(&self.segments, self.segments.capacity()))
+            .saturating_add(str_vec(
+                &self.package_prefixes,
+                self.package_prefixes.capacity(),
+            ))
+            .saturating_add(allocation_size(
+                self.lexical_scopes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<StructuredImportScope>()),
+            ))
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalaSupertypeLookupPath {
+    fn retained_bytes(&self) -> usize {
+        self.estimated_retained_bytes()
+    }
 }
 
 pub(crate) fn extract_scala_supertypes(

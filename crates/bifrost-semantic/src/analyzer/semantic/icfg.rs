@@ -636,6 +636,30 @@ impl fmt::Display for InvalidIcfgSnapshotLimits {
 
 impl std::error::Error for InvalidIcfgSnapshotLimits {}
 
+/// One call occurrence's non-policy dispatch evidence, captured while this
+/// snapshot is materialized. An absent row is not a negative-flow proof.
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub struct IcfgClosedCallEvidence {
+    pub node: IcfgNodeId,
+    pub call: CallSiteId,
+    pub boundary: DispatchBoundaryKind,
+    pub target_shape: Option<crate::analyzer::semantic::StableDigest>,
+    pub proof: ProofStatus,
+    pub completeness: EvidenceCompleteness,
+    pub outcome: IcfgClosedCallOutcome,
+    pub caller_conversion_may_run_user_code: bool,
+    pub caller_evaluation_complete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum IcfgClosedCallOutcome {
+    Complete,
+    Unproven,
+    Unknown,
+}
+
 /// A bounded, dense, traversal-ready ICFG slice.
 #[derive(Debug, Clone)]
 pub struct IcfgSnapshot {
@@ -645,6 +669,7 @@ pub struct IcfgSnapshot {
     incoming_offsets: Box<[u32]>,
     incoming_edge_ids: Box<[IcfgEdgeId]>,
     boundaries: Box<[IcfgBoundary]>,
+    closed_call_evidence: Box<[IcfgClosedCallEvidence]>,
 }
 
 impl IcfgSnapshot {
@@ -657,6 +682,7 @@ impl IcfgSnapshot {
             incoming_offsets: Box::new([0]),
             incoming_edge_ids: Box::new([]),
             boundaries: Box::new([]),
+            closed_call_evidence: Box::new([]),
         }
     }
 
@@ -734,6 +760,7 @@ impl IcfgSnapshot {
             incoming_offsets: incoming_offsets.into_boxed_slice(),
             incoming_edge_ids: incoming_edge_ids.into_boxed_slice(),
             boundaries: boundaries.into_boxed_slice(),
+            closed_call_evidence: Box::new([]),
         })
     }
 
@@ -761,6 +788,30 @@ impl IcfgSnapshot {
 
     pub fn boundaries(&self) -> &[IcfgBoundary] {
         &self.boundaries
+    }
+
+    /// Request-local facts from the same materialization as this graph.
+    #[doc(hidden)]
+    pub fn closed_call_evidence(&self) -> &[IcfgClosedCallEvidence] {
+        &self.closed_call_evidence
+    }
+
+    /// Attach evidence captured by the graph producer, never a policy decision.
+    #[doc(hidden)]
+    pub fn with_closed_call_evidence(
+        mut self,
+        mut evidence: Vec<IcfgClosedCallEvidence>,
+    ) -> Result<Self, SemanticProviderError> {
+        evidence.sort_by_key(|row| row.node);
+        if evidence.windows(2).any(|rows| rows[0].node == rows[1].node)
+            || evidence.iter().any(|row| self.node(row.node).is_none())
+        {
+            return Err(SemanticProviderError::internal(
+                "invalid ICFG closed-call evidence",
+            ));
+        }
+        self.closed_call_evidence = evidence.into_boxed_slice();
+        Ok(self)
     }
 
     pub fn node(&self, id: IcfgNodeId) -> Option<&IcfgNodeKey> {

@@ -9,6 +9,10 @@ use crate::analyzer::resolution::{
     ClassifiedSupertypeKind, SupertypeClassification, SupertypeKindEvidence,
     classify_supertype_kind,
 };
+use brokk_bifrost_jvm::intrinsics::{
+    language_has_implicit_package, language_implicit_root_precedence,
+    language_implicit_root_providers,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -75,6 +79,7 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 const JVM_IMPORT_ALIAS_COVERAGE_OPEN: &str = "jvm-import-alias-coverage-open";
+pub(super) const JVM_IMPORT_MEMBER_ACCESS_GAP: &str = "jvm-import-member-access-gap";
 
 // A selected member-owner visit certifies absence only after every page and
 // its completion receipt have been consumed. Shared with inherited lookup.
@@ -234,20 +239,39 @@ AND (EXISTS (
 )))
 "#;
 
-// The shared-identity catalog index selects names across blobs; the member
-// lookup index then turns each blob-local name into member hosts.
-const JVM_NAMED_PACKAGE_MEMBER_TARGETS_HEAD: &str = r#"
-SELECT mounted.mount_ordinal, mounted.file_version_id
-FROM json_each(?2) AS requested
-CROSS JOIN main.resolution_semantic_catalog AS lookup
-  ON lookup.shared_identity=requested.value
-CROSS JOIN main.resolution_package_members AS member
-  INDEXED BY resolution_package_members_lookup
-  ON member.blob_id=lookup.blob_id AND member.lookup_key=lookup.local_key
-CROSS JOIN temp.selected_resolution_mounts AS mounted
-  INDEXED BY selected_resolution_mounts_blob_ordinal ON mounted.blob_id=member.blob_id
-CROSS JOIN temp.selected_resolution_scope_mounts AS scope ON scope.mount_ordinal=mounted.mount_ordinal
-WHERE mounted.semantic_language IN (?3,?4,?5)
+// Start with the selected package, then inspect its blob-local members. The
+// catalog-first plan probes every occurrence of common names in the workspace.
+const JVM_NAMED_PACKAGE_MEMBER_ROWS: &str = r#"
+SELECT mount_ordinal, file_version_id FROM (
+  SELECT mounted.mount_ordinal, mounted.file_version_id
+  FROM main.workspace_file_package_rows AS package
+    INDEXED BY idx_workspace_file_package_rows_name
+  CROSS JOIN temp.selected_resolution_mounts AS mounted
+    ON mounted.file_version_id=package.file_version_id
+  CROSS JOIN temp.selected_resolution_scope_mounts AS scope
+    ON scope.mount_ordinal=mounted.mount_ordinal
+  CROSS JOIN json_each(?2) AS requested
+  CROSS JOIN main.resolution_semantic_catalog AS lookup
+    ON lookup.blob_id=mounted.blob_id AND lookup.shared_identity=requested.value
+  CROSS JOIN main.resolution_package_members AS member
+    INDEXED BY resolution_package_members_lookup
+    ON member.blob_id=lookup.blob_id AND member.lookup_key=lookup.local_key
+  WHERE package.package_name=?1 AND mounted.semantic_language IN (?3,?4,?5)
+  UNION ALL
+  SELECT mounted.mount_ordinal, mounted.file_version_id
+  FROM temp.selected_resolution_mounts AS mounted
+  CROSS JOIN main.blob_meta AS meta ON meta.blob_id=mounted.blob_id
+  CROSS JOIN temp.selected_resolution_scope_mounts AS scope
+    ON scope.mount_ordinal=mounted.mount_ordinal
+  CROSS JOIN json_each(?2) AS requested
+  CROSS JOIN main.resolution_semantic_catalog AS lookup
+    ON lookup.blob_id=mounted.blob_id AND lookup.shared_identity=requested.value
+  CROSS JOIN main.resolution_package_members AS member
+    INDEXED BY resolution_package_members_lookup
+    ON member.blob_id=lookup.blob_id AND member.lookup_key=lookup.local_key
+  WHERE mounted.file_version_id IS NULL AND meta.content_package=?1 AND meta.is_complete=1
+    AND mounted.semantic_language IN (?3,?4,?5)
+)
 "#;
 
 const JVM_STAGE_PACKAGE_MEMBER_HOSTS: &str = r#"SELECT mounted.mount_ordinal, mounted.file_version_id
@@ -305,7 +329,11 @@ WHERE mounted.mount_ordinal IN (
 ];
 
 pub(in crate::analyzer::store) fn jvm_named_package_member_targets_sql() -> String {
-    format!("{JVM_NAMED_PACKAGE_MEMBER_TARGETS_HEAD} {JVM_IMPORT_TARGET_PACKAGE_FILTER}")
+    JVM_NAMED_PACKAGE_MEMBER_ROWS.to_owned()
+}
+
+pub(in crate::analyzer::store) fn jvm_named_package_member_presence_sql() -> String {
+    format!("{JVM_NAMED_PACKAGE_MEMBER_ROWS} LIMIT 1")
 }
 
 pub(in crate::analyzer::store) fn jvm_staged_root_member_targets_sql() -> String {
@@ -808,53 +836,14 @@ impl JvmContextPreparation {
     }
 }
 
-/// Identity of one file's base JVM import context, for reuse by later point
-/// operations of the same request. The routing digest and scope cover every
-/// selected row the base build reads; the provider list (artifact content
-/// digests and model shard hashes) covers external declarations; the active
-/// model set covers model authority. Root compilation also reads whether a
-/// native rejection trace is active (it then attaches import routes for
-/// rejection coverage), so a context built without the trace never serves an
-/// operation that has one, or the reverse. The staged epoch is not a field:
-/// only an operation at (0, 0) publishes or restores.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub struct JvmImportContextSnapshotKey {
-    language: Language,
-    path: String,
-    scope: [u8; 32],
-    routing: [u8; 32],
-    providers: Vec<String>,
-    model_set: Option<String>,
-    native_rejection_trace: bool,
-}
-
-impl brokk_bifrost_core::retention_budget::RetainedBytes for JvmImportContextSnapshotKey {
-    fn retained_bytes(&self) -> usize {
-        JvmImportContextSnapshotKey::retained_bytes(self)
-    }
-}
-
-impl JvmImportContextSnapshotKey {
-    #[doc(hidden)]
-    pub fn retained_bytes(&self) -> usize {
-        std::mem::size_of_val(self)
-            + self.path.capacity()
-            + self.providers.capacity() * std::mem::size_of::<String>()
-            + self.providers.iter().map(String::capacity).sum::<usize>()
-            + self.model_set.as_ref().map_or(0, String::capacity)
-    }
-}
-
-/// One file's base JVM import context as a cold build left its operation: the
+/// The store state of one file's base JVM import context as a cold build left its operation: the
 /// identity table, the shared names the build minted, and the operation state
 /// that later reads depend on (the context and preparation memos, the
 /// canonical access policies the context points to, and the on-demand ranks
 /// demand reads). Restoring it into a fresh operation of the same request
 /// reproduces that state, so the restored operation answers as the cold build
 /// would. Immutable once published; every restore copies it.
-#[doc(hidden)]
-pub struct JvmImportContextSnapshot {
+pub(super) struct StoreJvmImportContextSnapshot {
     identities: crate::analyzer::resolution::SelectedContextIdentities,
     shared_names: super::super::resolution::MintedSharedNames,
     max_interned: i64,
@@ -868,16 +857,19 @@ pub struct JvmImportContextSnapshot {
 // Policy evaluation runs points on several threads under one request memo.
 const _: () = {
     const fn shared_across_threads<T: Send + Sync>() {}
-    shared_across_threads::<JvmImportContextSnapshot>();
+    shared_across_threads::<StoreJvmImportContextSnapshot>();
 };
 
-impl JvmImportContextSnapshot {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn minted_digest_for_test(&self) -> [u8; 32] {
-        self.shared_names.first_digest_for_test()
+impl JvmImportContextSnapshotState for StoreJvmImportContextSnapshot {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
-    #[doc(hidden)]
-    pub fn retained_bytes(&self) -> usize {
+
+    fn first_minted_digest(&self) -> Option<[u8; 32]> {
+        self.shared_names.first_digest()
+    }
+
+    fn retained_bytes(&self) -> usize {
         let mut heap = super::super::cache_budget::RetainedHeap::default();
         heap.add(std::mem::size_of_val(self));
         self.identities.charge_retained(&mut heap);
@@ -912,26 +904,6 @@ impl JvmImportContextSnapshot {
 
 /// The least a published snapshot is charged, in bytes.
 const JVM_IMPORT_CONTEXT_SNAPSHOT_FLOOR_BYTES: usize = 64 * 1024;
-
-/// Why an operation neither published nor restored a base context snapshot.
-/// Every refusal leaves the operation unchanged and costs a cold build.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub enum JvmImportContextSnapshotRefusal {
-    /// The operation is past staged epoch (0, 0) or already holds context
-    /// identities or JVM context state.
-    UsedOperation,
-    /// The operation has already minted shared names or admitted aliases.
-    MintedNames,
-    /// The store interned a shared name after the snapshot was published.
-    StoreInternedSincePublish,
-    /// The cold build was not Ready.
-    NotReady,
-    /// The operation reads frozen or bottom inherited member-type knowledge,
-    /// or a JVM decision consumed a walk result. The snapshot key does not
-    /// name that evidence.
-    InheritedTierKnowledge,
-}
 
 type JvmScalaImports = BTreeMap<(BindingNodeId, String), Vec<Vec<ResolutionLookupSemanticRecipe>>>;
 type JvmScalaWildcards = BTreeMap<BindingNodeId, Vec<Vec<ResolutionLookupSemanticRecipe>>>;
@@ -1200,12 +1172,18 @@ pub(super) struct JvmDeclaredType {
     indexed: bool,
 }
 
+pub(super) type JvmOwnerMemoKey = (
+    String,
+    Option<String>,
+    Option<[u8; 32]>,
+    Option<crate::analyzer::store::model_catalog::ReaderBinding>,
+);
 pub(super) type JvmDeclaredTypeMemo = ExactReadMemo<
-    (Language, String),
+    (Language, JvmOwnerMemoKey),
     super::super::jvm_external_publication::JvmInventoryMemoValue<Option<JvmDeclaredType>>,
 >;
 pub(super) type JvmDeclaredOwnerMemo = ExactReadMemo<
-    String,
+    JvmOwnerMemoKey,
     super::super::jvm_external_publication::JvmInventoryMemoValue<
         Option<Option<crate::analyzer::resolution::ExternalOwnerIdentity>>,
     >,
@@ -1433,14 +1411,16 @@ impl JvmSimpleTypeNameDecision {
     /// The scoped gap the selected route must carry when an inherited member
     /// type keeps its selection from being certain. An Open decision also
     /// withholds import and default-import targets below the open tier.
-    fn inherited_lexical_gap(&self) -> Option<&'static str> {
+    fn inherited_lexical_gap(&self) -> Option<brokk_bifrost_store_api::resolution::FrozenLabel> {
         if matches!(&self.decision, TierDecision::Open { possible, .. } if possible.iter().any(|alternative| matches!(alternative, JvmTypeNameAlternative::UnsupportedLexical(_))))
         {
-            return Some("jvm-inherited-member-type-unsupported-form");
+            return Some(brokk_bifrost_store_api::resolution::FrozenLabel::JvmInheritedMemberTypeUnsupportedForm);
         }
         if matches!(&self.decision, TierDecision::Open { .. }) && self.open_inherited_rank.is_some()
         {
-            return Some("jvm-inherited-member-type-open");
+            return Some(
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmInheritedMemberTypeOpen,
+            );
         }
         if !self.consumed_walk {
             return None;
@@ -1449,12 +1429,12 @@ impl JvmSimpleTypeNameDecision {
             matches!(alternative, JvmTypeNameAlternative::InheritedMember(_))
         };
         match &self.decision {
-            TierDecision::Unique { selected, .. } if inherited(selected) => {
-                Some("jvm-inherited-member-type-competing")
-            }
-            TierDecision::Ambiguous { candidates, .. } if candidates.iter().any(inherited) => {
-                Some("jvm-inherited-member-type-competing")
-            }
+            TierDecision::Unique { selected, .. } if inherited(selected) => Some(
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmInheritedMemberTypeCompeting,
+            ),
+            TierDecision::Ambiguous { candidates, .. } if candidates.iter().any(inherited) => Some(
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmInheritedMemberTypeCompeting,
+            ),
             TierDecision::Absent { .. }
             | TierDecision::Open { .. }
             | TierDecision::Unique { .. }
@@ -1637,22 +1617,26 @@ impl crate::analyzer::resolution::fact_resolution::LexicalAnswerFinalizer
             });
         }
         let reason = ResolutionIncompleteReason::UnsupportedSemantic(
-            self.operation.ready.context_identities.named_semantic(
-                CanonicalHasher::new(label.as_bytes()).finish(),
-                label,
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-                "Inherited member type may displace the lexical type",
-            ),
+            self.operation
+                .ready
+                .context_identities
+                .named_unaudited_semantic(
+                    CanonicalHasher::new(label.label().as_bytes()).finish(),
+                    label,
+                    "Inherited member type may displace the lexical type",
+                ),
         );
         let completion = answer
             .completion()
             .combine(&ResolutionCompletion::incomplete([reason]));
-        let withheld = (label == "jvm-inherited-member-type-open").then(|| {
-            crate::analyzer::resolution::batch::WithheldLexicalTargets {
-                targets: answer.targets().to_vec().into_boxed_slice(),
-                reason,
-            }
-        });
+        let withheld = (label
+            == brokk_bifrost_store_api::resolution::FrozenLabel::JvmInheritedMemberTypeOpen)
+            .then(
+                || crate::analyzer::resolution::batch::WithheldLexicalTargets {
+                    targets: answer.targets().to_vec().into_boxed_slice(),
+                    reason,
+                },
+            );
         Ok(FinalizedLexicalAnswer {
             answer: Arc::new(ResolutionAnswer::new([], [], completion)),
             withheld,
@@ -1791,48 +1775,15 @@ pub struct JvmRootExportInventory {
 // inventory for every route. No handle is retained by a later request.
 pub(super) type JvmRootExportMemo = ExactReadMemo<JvmRootExportKey, Arc<JvmRootExportInventory>>;
 
-#[derive(Clone)]
-#[doc(hidden)]
-pub enum JvmImportContext {
-    Ready {
-        context: Box<SelectedResolutionContextSet>,
-        external_static_imports: Vec<JavaExternalStaticImportBoundary>,
-        inventory_reason: Option<SemanticId>,
-        open_jvm_alias_imports: Vec<String>,
-        scoped_gaps: Vec<JvmImportContextGap>,
-    },
-    Unavailable,
-    Cancelled,
-}
+pub use brokk_bifrost_resolution::operation::jvm::{
+    JavaExternalStaticImportBoundary, JavaImportContext, JvmImportContext,
+    JvmImportContextSnapshot, JvmImportContextSnapshotKey, JvmImportContextSnapshotRefusal,
+    JvmImportContextSnapshotState,
+};
 
-/// Kind of the scoped gap that keeps an ambiguous name open (JLS 6.5.2) while a
-/// static import of an unenumerated owner might supply a field of that name.
-/// Never discharge it. The uncertainty concerns classifying the qualifier NAME
-/// as a variable or a type, so an exact member proof on the type does not moot
-/// it, unlike the owner-uncertainty kinds (OwnerInventoryOpen,
-/// jvm-model-declared-type, ...) that such a proof does moot (#13632).
-pub const JVM_IMPORT_MEMBER_ROUTE_OPEN_OBSCURING: &str = "jvm-static-import-field-open";
+pub use crate::analyzer::resolution::named_reasons::JVM_IMPORT_MEMBER_ROUTE_OPEN_OBSCURING;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct JvmImportContextGap {
-    #[doc(hidden)]
-    pub source_token: SemanticId,
-    pub(crate) source_reference: Option<SemanticId>,
-    #[doc(hidden)]
-    pub lookup: ResolutionLookupSemanticRecipe,
-    #[doc(hidden)]
-    pub reason: SemanticId,
-    #[doc(hidden)]
-    pub kind: &'static str,
-    #[doc(hidden)]
-    pub owner: Option<String>,
-    pub(crate) boundary_status: Option<crate::analyzer::structural::BoundaryStatus>,
-    pub(crate) nominal_type_identity: Option<SemanticId>,
-    pub(crate) external_member_targets: Vec<SemanticId>,
-    pub(crate) pack_completion: ResolutionCompletion,
-    suppress_if_same_package_candidate: bool,
-}
+pub use brokk_bifrost_resolution::operation::stage::JvmImportContextGap;
 
 pub(super) fn assert_compatible_scoped_gap_reasons(
     previous: &JvmImportContextGap,
@@ -1904,6 +1855,39 @@ struct JvmAliasImportBridges {
     coverage_gaps: Vec<JvmImportContextGap>,
 }
 
+// The access result belongs to the selected member even when no export
+// half can be paired with it. Give each import attachment its own reason so
+// discharging one import cannot close another import's access gap.
+fn append_unbridged_jvm_access_gaps(
+    operation: &SelectedResolutionOperation<'_, '_>,
+    gaps: &mut Vec<JvmImportContextGap>,
+    completion: &ResolutionCompletion,
+    mut spec: JvmImportContextGapSpec,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    let ResolutionCompletion::Incomplete(reasons) = completion else {
+        return Ok(());
+    };
+    let access_reasons = reasons
+        .iter()
+        .map(|reason| {
+            // Source and declaration access only produce named unsupported
+            // reasons when their incoming completion is Complete.
+            let ResolutionIncompleteReason::UnsupportedSemantic(reason) = reason else {
+                unreachable!("JVM import access completion: {reason:?}");
+            };
+            operation
+                .ready
+                .context_identities
+                .named_reason(*reason)
+                .expect("JVM import access reasons are named")
+        })
+        .collect::<Vec<_>>();
+    spec.detail = format!("Selected import member access is incomplete: {access_reasons:?}");
+    gaps.push(operation.jvm_import_context_gap(spec, cancellation)?);
+    Ok(())
+}
+
 fn jvm_alias_coverage_gaps(
     source_token: SemanticId,
     source_reference: Option<SemanticId>,
@@ -1964,20 +1948,10 @@ pub(in crate::analyzer) struct JvmImportContextGapSpec {
     source: BindingFragmentId,
     source_token: SemanticId,
     source_reference: Option<SemanticId>,
-    kind: &'static str,
+    kind: brokk_bifrost_store_api::resolution::FrozenLabel,
     owner: Option<String>,
     lookup: ResolutionLookupSemanticRecipe,
     detail: String,
-}
-
-#[doc(hidden)]
-pub type JavaImportContext = JvmImportContext;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct JavaExternalStaticImportBoundary {
-    pub member: String,
-    pub owner: String,
 }
 
 #[derive(Clone, Copy)]
@@ -2335,11 +2309,11 @@ impl UnitAccessRules for JvmUnitAccessRules<'_, '_, '_> {
         hash.field("caller_root", caller_root.as_bytes());
         hash.field("target_root", target_root.as_bytes());
         let gap = self.operation.ready.context_identities.named_semantic(
-    hash.finish(),
-    "java-source-access-open",
-        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-    &format!("Source visibility from root `{}` to root `{}` is not established by selected build dependencies or JVM source-set conventions", caller_root, target_root),
-);
+            hash.finish(),
+            brokk_bifrost_store_api::resolution::FrozenLabel::JavaSourceAccessOpen.label(),
+            crate::analyzer::resolution::ReasonDeterminism::RequestPinned { inputs: "selected JVM project/context, source roots and domains, placements, dependencies and context gaps" },
+            &format!("Source visibility from root `{}` to root `{}` is not established by selected build dependencies or JVM source-set conventions", caller_root, target_root),
+        );
         Ok(gap)
     }
 
@@ -2737,7 +2711,7 @@ impl SelectedResolutionOperation<'_, '_> {
     /// Count one import-context snapshot outcome (published, restored, or a
     /// refusal cause) in this operation's `BIFROST_SEAM_PROFILE` record.
     #[doc(hidden)]
-    pub fn profile_jvm_import_context_snapshot(&self, outcome: impl std::fmt::Debug) {
+    pub fn profile_jvm_import_context_snapshot(&self, outcome: &dyn std::fmt::Debug) {
         self.profile_jvm_read("import_context_snapshot", outcome);
     }
 
@@ -2888,7 +2862,7 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let identities = self.ready.context_identities.isolated_clone();
         let file_context_key = self.jvm_file_context_key(source_language, caller_path, None);
-        let snapshot = JvmImportContextSnapshot {
+        let snapshot = JvmImportContextSnapshot::new(Box::new(StoreJvmImportContextSnapshot {
             shared_names: self.ready.inventory.shared_names.minted_names(),
             max_interned,
             preparation: self
@@ -2911,7 +2885,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 .iter()
                 .map(|(identity, rank)| (*identity, *rank))
                 .collect(),
-        };
+        }));
         Ok((context, Ok(snapshot)))
     }
 
@@ -2924,6 +2898,15 @@ impl SelectedResolutionOperation<'_, '_> {
         &self,
         snapshot: &JvmImportContextSnapshot,
     ) -> Result<std::result::Result<JvmImportContext, JvmImportContextSnapshotRefusal>> {
+        let snapshot = snapshot
+            .state()
+            .as_any()
+            .downcast_ref::<StoreJvmImportContextSnapshot>()
+            .ok_or_else(|| {
+                StoreError::corrupt(
+                    "JVM import context snapshot did not originate from brokk-bifrost-store",
+                )
+            })?;
         if let Some(refusal) = self.jvm_import_context_snapshot_refusal() {
             return Ok(Err(refusal));
         }
@@ -3137,10 +3120,9 @@ impl SelectedResolutionOperation<'_, '_> {
             let digest = jvm_inventory_reason_digest(source.fragment(), source_language, |key| {
                 self.ready.identity_content_digest(key, cancellation)
             })?;
-            Some(identities.named_semantic(
+            Some(identities.named_unaudited_semantic(
                 digest,
-                "jvm-context-incomplete",
-        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmContextIncomplete,
                 "Selected JVM facts leave external artifacts, classpath ownership, inherited routes and peer-language inventory open",
             ))
         } else {
@@ -3858,7 +3840,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 source: source.fragment(),
                                 source_token: token,
                                 source_reference: None,
-                                kind: "jvm-import-selector-open",
+                                kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportSelectorOpen,
                                 owner: None,
                                 lookup: demand_recipe.clone(),
                                 detail: format!(
@@ -3882,7 +3864,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 source: source.fragment(),
                                 source_token: token,
                                 source_reference: None,
-                                kind: "jvm-import-receiver-route-open",
+                                kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportReceiverRouteOpen,
                                 owner: None,
                                 lookup: demand_recipe.clone(),
                                 detail: format!(
@@ -3976,7 +3958,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 source: source.fragment(),
                                 source_token: token,
                                 source_reference: None,
-                                kind: "jvm-import-alias-route-open",
+                                kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportAliasRouteOpen,
                                 owner: None,
                                 lookup: source_demand.clone(),
                                 detail: format!(
@@ -4094,7 +4076,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                         source: source.fragment(),
                                         source_token: token,
                                         source_reference: None,
-                                        kind: "jvm-package-alias-route-open",
+                                        kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageAliasRouteOpen,
                                         owner: Some(container),
                                         lookup: source_demand.clone(),
                                         detail: format!("selected package alias `{local_name}` has incomplete source access"),
@@ -4132,7 +4114,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                     source: source.fragment(),
                                     source_token: token,
                                     source_reference: None,
-                                    kind: "jvm-package-alias-route-open",
+                                    kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageAliasRouteOpen,
                                     owner: Some(owner),
                                     lookup: source_demand.clone(),
                                     detail: format!("selected owner of `{}` does not prove package selector `{}`", local_name, source_name),
@@ -4214,7 +4196,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 source: source.fragment(),
                                 source_token: token,
                                 source_reference: None,
-                                kind: "jvm-import-alias-route-open",
+                                kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportAliasRouteOpen,
                                 owner: Some(open_alias.clone()),
                                 lookup: source_demand.clone(),
                                 detail: format!(
@@ -4396,6 +4378,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                             .map(|selector| selector.kind),
                                         completion: &completion,
                                     };
+                                    let bridges_before_member = package_bridges.len();
                                     match append_root_target(
                                         &self.ready,
                                         &binder.half,
@@ -4407,6 +4390,28 @@ impl SelectedResolutionOperation<'_, '_> {
                                         RootBridgeStep::Unavailable | RootBridgeStep::Cancelled => {
                                             return Ok(JvmImportContext::Cancelled);
                                         }
+                                    }
+                                    if package_bridges.len() == bridges_before_member
+                                        && matches!(
+                                            &completion,
+                                            ResolutionCompletion::Incomplete(_)
+                                        )
+                                    {
+                                        append_unbridged_jvm_access_gaps(
+                                            self,
+                                            &mut scoped_gaps,
+                                            &completion,
+                                            JvmImportContextGapSpec {
+                                                source: source.fragment(),
+                                                source_token: token,
+                                                source_reference: None,
+                                                kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportMemberAccessGap,
+                                                owner: Some(format!("{package}.{source_name}")),
+                                                lookup: source_demand.clone(),
+                                                detail: String::new(),
+                                            },
+                                            cancellation,
+                                        )?;
                                     }
                                 }
                             }
@@ -4714,7 +4719,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 source: source.fragment(),
                                 source_token: token,
                                 source_reference: None,
-                                kind: "jvm-pack-package-member",
+                                kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackPackageMember,
                                 owner: Some(package_owner.clone()),
                                 lookup: source_demand.clone(),
                                 detail: format!(
@@ -4740,7 +4745,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     source: source.fragment(),
                     source_token: token,
                     source_reference: None,
-                    kind: "jvm-import-member-route-open",
+                    kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportMemberRouteOpen,
                     owner: Some(owner.clone()),
                     lookup: source_demand.clone(),
                     detail: format!(
@@ -4781,7 +4786,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         source: source.fragment(),
                         source_token: token,
                         source_reference: None,
-                        kind: "jvm-import-owner-open",
+                        kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportOwnerOpen,
                         owner: Some(owner.clone()),
                         lookup: source_demand.clone(),
                         detail: format!(
@@ -4973,9 +4978,7 @@ impl SelectedResolutionOperation<'_, '_> {
         }
 
         self.jvm_complete_static_imports(&prepared, static_import_searches)?;
-        let implicit_root_providers = nominal_language_rules(source_language)
-            .expect("caller belongs to a nominal family")
-            .implicit_root_providers();
+        let implicit_root_providers = language_implicit_root_providers(source_language);
         let import_context = JvmPackageImportContext {
             context_id,
             source_ordinal: source.ordinal(),
@@ -5108,14 +5111,25 @@ impl SelectedResolutionOperation<'_, '_> {
         };
         if source_language == Language::Scala {
             for reference in references {
-                let Some(prefixes) = prepared.scala_reference_packages.get(&reference.token).and_then(Option::as_ref) else {
-                    let Some(mut recipes) = self.jvm_lookup_recipes(source.fragment(), [reference.lookup], cancellation)? else { return Ok(JvmImportContext::Cancelled); };
+                let Some(prefixes) = prepared
+                    .scala_reference_packages
+                    .get(&reference.token)
+                    .and_then(Option::as_ref)
+                else {
+                    let Some(mut recipes) = self.jvm_lookup_recipes(
+                        source.fragment(),
+                        [reference.lookup],
+                        cancellation,
+                    )?
+                    else {
+                        return Ok(JvmImportContext::Cancelled);
+                    };
                     scoped_gaps.push(self.jvm_import_context_boundary_gap_with_same_package_shadow(
                         JvmImportContextGapSpec {
                             source: source.fragment(),
                             source_token: reference.token,
                             source_reference: Some(reference.reference),
-                            kind: "scala-package-clause-boundary-open",
+                            kind: brokk_bifrost_store_api::resolution::FrozenLabel::ScalaPackageClauseBoundaryOpen,
                             owner: None,
                             lookup: recipes.pop().expect("one selected lookup recipe"),
                             detail: "selected Scala reference lacks an enclosing package-clause boundary".to_owned(),
@@ -5125,15 +5139,42 @@ impl SelectedResolutionOperation<'_, '_> {
                     continue;
                 };
                 for package in prefixes.iter().rev() {
-                    if implicit_root_providers.iter().any(|provider| matches!(provider, JvmImplicitRootProvider::Package(name) if *name == package.as_str())) { continue; }
-                    let Some(peers) = self.jvm_package_import_bridges(&import_context, std::slice::from_ref(package), std::slice::from_ref(reference), &mut scoped_gaps, &mut same_package_lookups, cancellation)? else { return Ok(JvmImportContext::Cancelled); };
+                    if language_has_implicit_package(source_language, package) {
+                        continue;
+                    }
+                    let Some(peers) = self.jvm_package_import_bridges(
+                        &import_context,
+                        std::slice::from_ref(package),
+                        std::slice::from_ref(reference),
+                        &mut scoped_gaps,
+                        &mut same_package_lookups,
+                        cancellation,
+                    )?
+                    else {
+                        return Ok(JvmImportContext::Cancelled);
+                    };
                     let found = !peers.is_empty();
                     package_bridges.extend(peers);
-                    if found { break; }
+                    if found {
+                        break;
+                    }
                 }
             }
-        } else if let Some(package) = source_package.as_ref().filter(|package| !implicit_root_providers.iter().any(|provider| matches!(provider, JvmImplicitRootProvider::Package(name) if *name == package.as_str()))) {
-            let Some(peers) = self.jvm_package_import_bridges(&import_context, std::slice::from_ref(package), references, &mut scoped_gaps, &mut same_package_lookups, cancellation)? else { return Ok(JvmImportContext::Cancelled); };
+        } else if let Some(package) = source_package
+            .as_ref()
+            .filter(|package| !language_has_implicit_package(source_language, package))
+        {
+            let Some(peers) = self.jvm_package_import_bridges(
+                &import_context,
+                std::slice::from_ref(package),
+                references,
+                &mut scoped_gaps,
+                &mut same_package_lookups,
+                cancellation,
+            )?
+            else {
+                return Ok(JvmImportContext::Cancelled);
+            };
             package_bridges.extend(peers);
         }
         if cancellation.is_cancelled() {
@@ -5229,9 +5270,9 @@ impl SelectedResolutionOperation<'_, '_> {
                                         source_token,
                                         source_reference: Some(reference),
                                         kind: if winner.package == SCALA_PREDEF_DEFAULT_IMPORT {
-                                            "scala-predef-route-open"
+                                            brokk_bifrost_store_api::resolution::FrozenLabel::ScalaPredefRouteOpen
                                         } else {
-                                            "jvm-import-owner-open"
+                                            brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportOwnerOpen
                                         },
                                         owner: Some(winner.declared.fqn.clone()),
                                         lookup: recipe.clone(),
@@ -5331,10 +5372,9 @@ impl SelectedResolutionOperation<'_, '_> {
             &self.ready.lexical_source(),
             cancellation,
         )?;
-        let access_identity = self.ready.context_identities.named_semantic(
+        let access_identity = self.ready.context_identities.named_unaudited_semantic(
             CanonicalHasher::new(b"jvm-selected-declaration-access:v2-lexical-regions").finish(),
-            "jvm-selected-declaration-access",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::JvmSelectedDeclarationAccess,
             "JVM declaration visibility under exact selected package and lexical ownership",
         );
         let mut context = context;
@@ -5351,10 +5391,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 CanonicalIdentityPart::identity(source.fragment()),
             )?;
             descriptor.field("source", CanonicalIdentityPart::identity(source.fragment()))?;
-            let reason = self.ready.context_identities.named_semantic(
+            let reason = self.ready.context_identities.named_unaudited_semantic(
                 descriptor.finish(),
-                "jvm-import-selector-open",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportSelectorOpen,
                 "A selected JVM import has no supported selector route or selected destination",
             );
             context = context.with_additional_context_owned_inventory_reason(reason);
@@ -5770,15 +5809,6 @@ impl SelectedResolutionOperation<'_, '_> {
         self.install_jvm_inherited_knowledge(
             super::inherited_member_walk::JvmInheritedKnowledge::Frozen(knowledge),
         );
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn install_jvm_inherited_tier_knowledge_for_test(
-        &mut self,
-        knowledge: Arc<InheritedTierKnowledge>,
-    ) {
-        self.install_jvm_inherited_tier_knowledge(knowledge);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -6370,8 +6400,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 .last()
                 .and_then(|(endpoint, _)| evidence.binding_scope_coordinate(*endpoint))
         });
-        let mut packages = rules
-            .implicit_root_providers()
+        let mut packages = language_implicit_root_providers(language)
             .iter()
             .filter_map(|provider| match provider {
                 JvmImplicitRootProvider::Package(package) => {
@@ -6380,8 +6409,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             (*package).to_owned(),
                             super::jvm_demand::JvmBindingPrecedence {
                                 rank,
-                                depth: rules
-                                    .implicit_root_precedence(*provider)
+                                depth: language_implicit_root_precedence(language, *provider)
                                     .unwrap_or(u32::MAX),
                             },
                             None,
@@ -6572,12 +6600,13 @@ impl SelectedResolutionOperation<'_, '_> {
                     continue;
                 }
                 if !rules.imports_nested_types_on_demand()
-                    && !rules.implicit_root_providers().iter().any(|provider| matches!(provider, JvmImplicitRootProvider::Package(name) if *name == package))
+                    && !language_has_implicit_package(language, &package)
                     && self.jvm_declared_type(language, &package)?.is_some()
                 {
                     continue;
                 }
-                let key = (language, fqn.clone());
+                let (owner_key, _) = self.jvm_owner_memo_key(&fqn);
+                let key = (language, owner_key);
                 if self.jvm_declared_type_memo.borrow().get(&key).is_none() {
                     self.profile_jvm_read("on_demand_external_type", (&package, recipe.spelling()));
                 }
@@ -6620,8 +6649,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             } else {
                                 JvmImplicitRootProvider::Package(name)
                             };
-                            if !rules
-                                .implicit_root_precedence(root)
+                            if !language_implicit_root_precedence(language, root)
                                 .is_some_and(|priority| priority < precedence.depth)
                             {
                                 return Some(true);
@@ -6838,7 +6866,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 source: prepared.source.fragment(),
                 source_token: binding.token,
                 source_reference: Some(reference.reference),
-                kind: "jvm-import-owner-open",
+                kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportOwnerOpen,
                 owner: Some(package),
                 lookup: recipe.clone(),
                 detail: format!("{} on-demand type `{}` has competing selected providers or ambiguous provider authority",
@@ -7026,7 +7054,10 @@ impl SelectedResolutionOperation<'_, '_> {
             "source-token",
             CanonicalIdentityPart::identity(spec.source_token),
         )?;
-        descriptor.field("kind", CanonicalIdentityPart::Content(spec.kind.as_bytes()))?;
+        descriptor.field(
+            "kind",
+            CanonicalIdentityPart::Content(spec.kind.label().as_bytes()),
+        )?;
         if let Some(owner) = &spec.owner {
             descriptor.field("owner", CanonicalIdentityPart::Content(owner.as_bytes()))?;
         }
@@ -7034,10 +7065,9 @@ impl SelectedResolutionOperation<'_, '_> {
             "lookup",
             CanonicalIdentityPart::Content(&spec.lookup.name_digest()),
         )?;
-        let reason = self.ready.context_identities.named_semantic(
+        let reason = self.ready.context_identities.named_unaudited_semantic(
             descriptor.finish(),
             spec.kind,
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
             &spec.detail,
         );
         self.ready.context_identities.record_named_reason_lookup(
@@ -7050,7 +7080,7 @@ impl SelectedResolutionOperation<'_, '_> {
             source_reference: spec.source_reference,
             lookup: spec.lookup,
             reason,
-            kind: spec.kind,
+            kind: spec.kind.label(),
             owner: spec.owner,
             boundary_status: None,
             nominal_type_identity: None,
@@ -7642,10 +7672,9 @@ impl SelectedResolutionOperation<'_, '_> {
             }
         }
         if !valid {
-            let reason = self.ready.context_identities.named_semantic(
+            let reason = self.ready.context_identities.named_unaudited_semantic(
                 CanonicalHasher::new(b"jvm-package-alias-route-open:v1").finish(),
-                "jvm-package-alias-route-open",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageAliasRouteOpen,
                 "Selected package alias route changed before replay",
             );
             return Ok(Read::Ready {
@@ -7710,10 +7739,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 cancellation,
             ),
             _ => {
-                let reason = self.ready.context_identities.named_semantic(
+                let reason = self.ready.context_identities.named_unaudited_semantic(
                     CanonicalHasher::new(b"jvm-package-alias-site-ambiguous:v1").finish(),
-                    "jvm-package-alias-route-open",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageAliasRouteOpen,
                     "Competing selected package aliases at one import site",
                 );
                 Ok(Read::Ready {
@@ -7986,7 +8014,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 .iter()
                 .find(|shard| shard.inventory_provider_id() == provider)
                 .expect("the point read uses active shard digests");
-            let complete = shard.manifest.completeness
+            let complete = shard.completeness()
                 == crate::analyzer::semantic_model::Completeness::Complete
                 && family_complete
                 && match namespace {
@@ -8003,10 +8031,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 hash.field("provider", provider.as_bytes());
                 hash.field("package", package.as_bytes());
                 hash.field("name", name.as_bytes());
-                let reason = self.ready.context_identities.named_semantic(
+                let reason = self.ready.context_identities.named_unaudited_semantic(
                     hash.finish(),
-                    "JvmPackPackageMemberOpen",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackPackageMemberOpen,
                     &format!(
                         "{}@{} supplies {}.{} with incomplete package member inventory",
                         shard.manifest.pack_id, shard.manifest.version, package, name
@@ -8020,6 +8047,8 @@ impl SelectedResolutionOperation<'_, '_> {
                 pack_id: shard.manifest.pack_id.clone(),
                 pack_version: shard.manifest.version.clone(),
                 member: crate::analyzer::resolution::ExternalMemberIdentity {
+                    hidden_owner_record_id: None,
+                    hidden_visible_lookup: None,
                     owner: crate::analyzer::resolution::ExternalOwnerIdentity {
                         provider_id: provider.into(),
                         owner_fqn: package.as_str().into(),
@@ -8160,9 +8189,7 @@ impl SelectedResolutionOperation<'_, '_> {
         self.profile_jvm_read("derive_file_package_plan", (language, fragment));
         let rules = nominal_language_rules(language).expect("caller belongs to a nominal family");
         let family = rules.family();
-        let mut packages = nominal_language_rules(language)
-            .expect("caller belongs to a nominal family")
-            .implicit_root_providers()
+        let mut packages = language_implicit_root_providers(language)
             .iter()
             .filter_map(|provider| match provider {
                 JvmImplicitRootProvider::Package(package) => Some((*package).to_owned()),
@@ -8488,9 +8515,6 @@ impl SelectedResolutionOperation<'_, '_> {
             .mount_table()
             .mount_by_ordinal(source_ordinal)?
             .semantic_language();
-        let implicit_root_providers = nominal_language_rules(source_language)
-            .expect("caller belongs to a nominal family")
-            .implicit_root_providers();
         let source_mount = self.mount_table().mount_by_ordinal(source_ordinal)?;
         let mut reference_recipes = Vec::with_capacity(references.len());
         for reference in references {
@@ -8510,11 +8534,9 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let names = self.ready.shared_names();
         let mut candidates = Vec::new();
-        let has_implicit_packages = packages.iter().any(|package| {
-            implicit_root_providers.iter().any(|provider| {
-            matches!(provider, JvmImplicitRootProvider::Package(name) if *name == package.as_str())
-        })
-        });
+        let has_implicit_packages = packages
+            .iter()
+            .any(|package| language_has_implicit_package(source_language, package));
         for (reference, source_recipe) in &reference_recipes {
             if has_implicit_packages
                 && prepared
@@ -8558,9 +8580,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 let planned = package_plan
                     .get(package)
                     .expect("file preparation plans every package import");
-                let is_default_import = implicit_root_providers.iter().any(|provider| {
-                    matches!(provider, JvmImplicitRootProvider::Package(name) if *name == package.as_str())
-                });
+                let is_default_import = language_has_implicit_package(source_language, package);
                 if !is_default_import
                     && lookup.is_some_and(|lookup| source_recipe.spelling() != lookup)
                 {
@@ -8637,7 +8657,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             source: source_mount.fragment(),
                             source_token: reference.token,
                             source_reference: Some(reference.reference),
-                            kind: "jvm-pack-package-member",
+                            kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackPackageMember,
                             owner: Some(package.to_owned()),
                             lookup: source_recipe.clone(),
                             detail: format!(
@@ -8669,7 +8689,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             source: source_mount.fragment(),
                             source_token: reference.token,
                             source_reference: Some(reference.reference),
-                            kind: "jvm-default-import-package-open",
+                            kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmDefaultImportPackageOpen,
                             owner: Some(package.to_owned()),
                             lookup: source_recipe.clone(),
                             detail: if intrinsic_external {
@@ -8760,10 +8780,9 @@ impl SelectedResolutionOperation<'_, '_> {
                         match exact_scala_access.flatten() {
                             Some(true) => Some(ResolutionCompletion::Complete),
                             Some(false) | None => {
-                                let reason = self.ready.context_identities.named_semantic(
+                                let reason = self.ready.context_identities.named_unaudited_semantic(
                                     CanonicalHasher::new(b"jvm-source-domain-open:v1").finish(),
-                                    "jvm-source-domain-open",
-        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                                    brokk_bifrost_store_api::resolution::FrozenLabel::JvmSourceDomainOpen,
                                     "Selected source package and path do not prove a source access domain",
                                 );
                                 Some(ResolutionCompletion::incomplete([
@@ -9153,9 +9172,11 @@ impl SelectedResolutionOperation<'_, '_> {
                 let precedence = super::jvm_demand::JvmBindingPrecedence {
                     rank: binding_origin_rank(source_language, BindingOrigin::DefaultImport)
                         .expect("default rank"),
-                    depth: rules
-                        .implicit_root_precedence(JvmImplicitRootProvider::ScalaPredef)
-                        .expect("Predef rank"),
+                    depth: language_implicit_root_precedence(
+                        source_language,
+                        JvmImplicitRootProvider::ScalaPredef,
+                    )
+                    .expect("Predef rank"),
                 };
                 if !prepared.scala_local_package_by_token.contains_key(&reference.token)
                     && local.is_none_or(|local| local.local_definitions().is_empty())
@@ -9234,7 +9255,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     source: source_mount.fragment(),
                     source_token: reference.token,
                     source_reference: Some(reference.reference),
-                    kind: "scala-predef-route-open",
+                    kind: brokk_bifrost_store_api::resolution::FrozenLabel::ScalaPredefRouteOpen,
                     owner: Some(SCALA_PREDEF_DEFAULT_IMPORT.to_owned()),
                     lookup: source_recipe.clone(),
                     detail: format!(
@@ -9491,6 +9512,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         open_imports.push(alias_fqn);
                         continue;
                     }
+                    let access_completion = completion.clone();
                     let completion = completion.combine(&alias_completion);
                     let mut alias_hash =
                         CanonicalIdentityDescriptor::new(b"bifrost-jvm-alias-fact:v1", |key| {
@@ -9518,10 +9540,9 @@ impl SelectedResolutionOperation<'_, '_> {
                             CanonicalIdentityPart::Content(segment.as_bytes()),
                         )?;
                     }
-                    let alias_identity = self.ready.context_identities.named_semantic(
+                    let alias_identity = self.ready.context_identities.named_unaudited_semantic(
                         alias_hash.finish(),
-                        "jvm-alias-fact",
-        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                        brokk_bifrost_store_api::resolution::FrozenLabel::JvmAliasFact,
                         "Selected JVM alias rows map this binary owner and member to an authored declaration",
                     );
                     if static_alias_import {
@@ -9625,6 +9646,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         target_version,
                         completion: &completion,
                     };
+                    let bridges_before_member = bridges.len();
                     match append_root_target(
                         &self.ready,
                         import.half,
@@ -9634,6 +9656,25 @@ impl SelectedResolutionOperation<'_, '_> {
                     )? {
                         RootBridgeStep::Ready(_) => {}
                         RootBridgeStep::Unavailable | RootBridgeStep::Cancelled => return Ok(None),
+                    }
+                    if bridges.len() == bridges_before_member
+                        && matches!(&access_completion, ResolutionCompletion::Incomplete(_))
+                    {
+                        append_unbridged_jvm_access_gaps(
+                            self,
+                            &mut coverage_gaps,
+                            &access_completion,
+                            JvmImportContextGapSpec {
+                                source: import.source,
+                                source_token: import.token,
+                                source_reference: import.prefix_reference,
+                                kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportMemberAccessGap,
+                                owner: Some(alias_fqn),
+                                lookup: import.demand.clone(),
+                                detail: String::new(),
+                            },
+                            cancellation,
+                        )?;
                     }
                 }
             }
@@ -10584,7 +10625,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         source: source.fragment(),
                         source_token: token,
                         source_reference: None,
-                        kind: "jvm-model-declared-import",
+                        kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmModelDeclaredImport,
                         owner: Some(owner),
                         lookup: demand_recipe.clone(),
                         detail: format!(
@@ -10607,7 +10648,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         source: source.fragment(),
                         source_token: token,
                         source_reference: None,
-                        kind: "jvm-import-owner-open",
+                        kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportOwnerOpen,
                         owner: Some(owner),
                         lookup: demand_recipe.clone(),
                         detail: format!(
@@ -10908,7 +10949,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 source: source.fragment(),
                                 source_token: token,
                                 source_reference: None,
-                                kind: JVM_IMPORT_MEMBER_ROUTE_OPEN_OBSCURING,
+                                kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmStaticImportFieldOpen,
                                 owner: Some(owner.clone()),
                                 lookup: demand_recipe.clone(),
                                 detail: format!(
@@ -10950,7 +10991,7 @@ impl SelectedResolutionOperation<'_, '_> {
             source: source.fragment(),
             source_token: token,
             source_reference: None,
-            kind: "jvm-import-alias-route-open",
+            kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportAliasRouteOpen,
             owner: Some(open_alias.clone()),
             lookup: demand_recipe.clone(),
             detail: format!(
@@ -11108,13 +11149,49 @@ impl SelectedResolutionOperation<'_, '_> {
         )
     }
 
+    fn jvm_owner_memo_key(&self, fqn: &str) -> (JvmOwnerMemoKey, bool) {
+        let authority = self.ready.model_authority();
+        let active = authority.as_ref().and_then(|model| model.active_models());
+        let selection = self.jvm_model_selection.get_or_init(|| {
+            active.as_ref().map(|models| {
+                (
+                    models.active_model_set_hash().to_owned(),
+                    models.model_provider_selection().digest(),
+                    models.has_row_backed_shards(),
+                )
+            })
+        });
+        // Every row-backed lookup binds the request reader, including memo hits.
+        let owners = active
+            .as_ref()
+            .filter(|_| selection.as_ref().is_some_and(|(_, _, rows)| *rows))
+            .map(|models| models.question_row_owners(Some("jvm")));
+        let open = owners
+            .as_ref()
+            .is_some_and(|owners| owners.jvm_open.is_some());
+        (
+            (
+                fqn.to_owned(),
+                selection.as_ref().map(|(hash, _, _)| hash.clone()),
+                selection.as_ref().map(|(_, digest, _)| *digest),
+                owners.as_ref().and_then(|owners| owners.jvm_binding),
+            ),
+            open,
+        )
+    }
+
     /// Whether an indexed artifact, reviewed model, or language-defined root
     /// declares this type. Fixed roots fill unavailable detail only when an
     /// indexed provider has not already supplied its own inventory.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    fn jvm_declared_type(&self, language: Language, fqn: &str) -> Result<Option<JvmDeclaredType>> {
-        let key = (language, fqn.to_owned());
-        if let Some(candidate) = self.jvm_declared_type_memo.borrow().get(&key) {
+    pub(super) fn jvm_declared_type(
+        &self,
+        language: Language,
+        fqn: &str,
+    ) -> Result<Option<JvmDeclaredType>> {
+        let (owner_key, is_open) = self.jvm_owner_memo_key(fqn);
+        let key = (language, owner_key.clone());
+        if !is_open && let Some(candidate) = self.jvm_declared_type_memo.borrow().get(&key) {
             return Ok(candidate
                 .read_cached(self.ready.inventory.connection())?
                 .clone());
@@ -11136,7 +11213,7 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut proof = self
             .jvm_declared_owner_memo
             .borrow()
-            .get(&key.1)
+            .get(&owner_key)
             .map(|entry| entry.proof())
             .unwrap_or(super::super::jvm_external_publication::JvmInventoryMemoProof::Immutable);
         if let Some(owner) = candidate
@@ -11147,13 +11224,21 @@ impl SelectedResolutionOperation<'_, '_> {
             proof = proof.combine(indexed.proof());
         }
         proof.validate_capture(self.ready.jvm_inventory_generation()?)?;
-        self.jvm_declared_type_memo.borrow_mut().insert(
-            key,
-            super::super::jvm_external_publication::JvmInventoryMemoValue::new(
-                candidate.clone(),
-                proof,
-            ),
-        );
+        // An ownerless declaration can represent a stopped model mapping.
+        // Recompute it so the mapping failure is recorded for each request.
+        if !is_open
+            && candidate
+                .as_ref()
+                .is_none_or(|candidate| candidate.owner.is_some())
+        {
+            self.jvm_declared_type_memo.borrow_mut().insert(
+                key,
+                super::super::jvm_external_publication::JvmInventoryMemoValue::new(
+                    candidate.clone(),
+                    proof,
+                ),
+            );
+        }
         Ok(candidate)
     }
 
@@ -11305,15 +11390,16 @@ impl SelectedResolutionOperation<'_, '_> {
         fqn: &str,
     ) -> Result<Option<Option<crate::analyzer::resolution::ExternalOwnerIdentity>>> {
         let providers = self.jvm_external_provider_ids()?;
-        let key = fqn.to_owned();
-        if !providers.is_empty()
+        let authority = self.ready.model_authority();
+        let (key, is_open) = self.jvm_owner_memo_key(fqn);
+        if !is_open
+            && !providers.is_empty()
             && let Some(owner) = self.jvm_declared_owner_memo.borrow().get(&key)
         {
             return Ok(owner
                 .read_cached(self.ready.inventory.connection())?
                 .clone());
         }
-        let authority = self.ready.model_authority();
         let relations = nominal_language_rules(language)
             .expect("caller belongs to a nominal family")
             .family()
@@ -11326,7 +11412,8 @@ impl SelectedResolutionOperation<'_, '_> {
             fqn,
             self.ready.jvm_inventory_generation()?,
         )?;
-        if !providers.is_empty() {
+        // A conflict can also be a stopped canonical mapping; do not cache it.
+        if !is_open && !providers.is_empty() && !matches!(owner.clone().into_value(), Some(None)) {
             self.jvm_declared_owner_memo
                 .borrow_mut()
                 .insert(key, owner.clone());
@@ -11546,8 +11633,9 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let gap = self.ready.context_identities.named_semantic(
             CanonicalHasher::new(b"java-import-declaration-visibility-open:v1").finish(),
-            "java-import-declaration-visibility-open",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::JavaImportDeclarationVisibilityOpen
+                .label(),
+            crate::analyzer::resolution::ReasonDeterminism::RequestPinned { inputs: "selected declaration visibility and boundary rows, caller and target packages and mounts, and boundary access" },
             "Selected declaration visibility does not establish import access",
         );
         Ok(JvmDeclarationAccess::Ready(completion.combine(
@@ -11924,19 +12012,30 @@ fn jvm_singleton_route_identity(
     Ok(descriptor.finish())
 }
 
-fn jvm_implicit_provider_gap_matches(
+/// Gap kinds that leave a language default-import package's inventory open.
+pub(super) fn jvm_implicit_package_gap_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "jvm-default-import-package-open" | "jvm-pack-package-member"
+    )
+}
+
+/// The implicit root, with its language-defined precedence, whose inventory
+/// this gap leaves open. A Predef alias route names its target as the owner,
+/// so a Predef gap is recognized by its kind alone.
+pub(super) fn jvm_implicit_provider_gap_root(
+    language: Language,
     gap: &JvmImportContextGap,
-    provider: JvmImplicitRootProvider,
-) -> bool {
-    match provider {
-        JvmImplicitRootProvider::Package(package) => {
-            gap.kind == "jvm-default-import-package-open" && gap.owner.as_deref() == Some(package)
-        }
-        JvmImplicitRootProvider::ScalaPredef => {
-            gap.kind == "scala-predef-route-open"
-                && gap.owner.as_deref() == Some(SCALA_PREDEF_DEFAULT_IMPORT)
-        }
-    }
+) -> Option<(JvmImplicitRootProvider, u32)> {
+    brokk_bifrost_jvm::intrinsics::language_implicit_roots(language)
+        .iter()
+        .copied()
+        .find(|(provider, _)| match provider {
+            JvmImplicitRootProvider::Package(package) => {
+                jvm_implicit_package_gap_kind(gap.kind) && gap.owner.as_deref() == Some(*package)
+            }
+            JvmImplicitRootProvider::ScalaPredef => gap.kind == "scala-predef-route-open",
+        })
 }
 
 fn jvm_external_provider_type_identity(
@@ -12115,8 +12214,8 @@ fn register_model_declared_jvm_type_identity(
         || model_declared_jvm_type_identity(declared_fqn, names),
         |owner| identities.external_owner_semantic(owner, names),
     );
-    // Type destinations require independent enumeration and closed type and
-    // supertype inventories, just as subsequent member reads do.
+    // The selected type requires independent owner enumeration. Member reads
+    // separately carry any open supertype inventory through their lookup.
     if let Some(owner) = owner
         && operation.jvm_external_type_is_indexed(owner)?
     {
@@ -12148,23 +12247,18 @@ fn model_declared_jvm_boundary_id(
     let intrinsic = owner.is_some_and(|owner| owner.provider_id.as_ref() == "jvm-intrinsic");
     let (kind, detail) = if intrinsic {
         (
-            "jvm-intrinsic-root",
+            brokk_bifrost_store_api::resolution::FrozenLabel::JvmIntrinsicRoot,
             format!("language-defined root `{declared_fqn}` has a fixed complete member inventory"),
         )
     } else {
         (
-            "jvm-model-declared-type",
+            brokk_bifrost_store_api::resolution::FrozenLabel::JvmModelDeclaredType,
             format!(
                 "the reviewed JVM model declares `{declared_fqn}`; its members are enumerated from the model only"
             ),
         )
     };
-    identities.named_semantic(
-        hash.finish(),
-        kind,
-        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-        &detail,
-    )
+    identities.named_unaudited_semantic(hash.finish(), kind, &detail)
 }
 
 /// Selected provider inputs and completed identity groups, owned by one file
@@ -12201,9 +12295,7 @@ fn register_jvm_external_provider_type_identities(
         names,
         cancellation,
     } = registration;
-    let providers = nominal_language_rules(source_language)
-        .expect("caller belongs to a nominal family")
-        .implicit_root_providers();
+    let providers = language_implicit_root_providers(source_language);
     let references_by_route = &blueprint.references_by_route;
     let mut gaps_by_lookup = std::collections::BTreeMap::<
         (SemanticId, ResolutionLookupSemanticRecipe),
@@ -12216,11 +12308,9 @@ fn register_jvm_external_provider_type_identities(
         {
             continue;
         }
-        let Some(provider) = providers
-            .iter()
-            .copied()
-            .find(|provider| jvm_implicit_provider_gap_matches(gap, *provider))
-        else {
+        // Pack package members are Callable or Value, and a Predef alias
+        // route's reference is model-bound, so neither registers here.
+        let Some((provider, _)) = jvm_implicit_provider_gap_root(source_language, gap) else {
             continue;
         };
         if brokk_bifrost_jvm::intrinsics::default_provider_excludes_name(
@@ -12321,10 +12411,9 @@ fn register_jvm_external_provider_type_identities(
             boundary_hash.field("provider-id", owner.provider_id.as_bytes());
             boundary_hash.field("owner-fqn", owner.owner_fqn.as_bytes());
         }
-        let enumeration_boundary = identities.named_semantic(
+        let enumeration_boundary = identities.named_unaudited_semantic(
             boundary_hash.finish(),
-            "jvm-external-provider-type",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::JvmExternalProviderType,
             &format!(
                 "implicit JVM providers {provider_names:?} are unindexed for type `{}`",
                 lookup.spelling()
@@ -12415,10 +12504,9 @@ fn register_jvm_external_provider_type_identities(
                 boundary_hash.field("provider-id", owner.provider_id.as_bytes());
                 boundary_hash.field("owner-fqn", owner.owner_fqn.as_bytes());
             }
-            let enumeration_boundary = identities.named_semantic(
+            let enumeration_boundary = identities.named_unaudited_semantic(
                 boundary_hash.finish(),
-                "jvm-external-provider-type",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmExternalProviderType,
                 &format!(
                     "implicit Java provider java.lang is unindexed for type `{}`",
                     lookup.spelling()
@@ -12441,30 +12529,6 @@ fn register_jvm_external_provider_type_identities(
         }
     }
     Ok(())
-}
-
-impl JvmImportContext {
-    pub(super) fn with_open_inventory_gap(self) -> Self {
-        match self {
-            Self::Ready {
-                context,
-                external_static_imports,
-                inventory_reason,
-                open_jvm_alias_imports,
-                scoped_gaps,
-            } => Self::Ready {
-                context: Box::new((*context).with_additional_context_owned_inventory_reason(
-                    inventory_reason.expect("Java import context has its open inventory reason"),
-                )),
-                external_static_imports,
-                inventory_reason,
-                open_jvm_alias_imports,
-                scoped_gaps,
-            },
-            Self::Unavailable => Self::Unavailable,
-            Self::Cancelled => Self::Cancelled,
-        }
-    }
 }
 
 // This memo retains access-filtered, namespace-selected and ranked bridges.
@@ -12492,10 +12556,20 @@ pub(super) struct JvmMemberImportKey {
     // Reusing a memo hit across those selections would return the wrong bridge.
     selected_name: Option<String>,
     language: Language,
-    // Preserve Complete versus a raw empty Incomplete, and reason order.
-    completion: Option<Vec<ResolutionIncompleteReason>>,
+    // Key on the reason set: order and duplicates do not change the read, but
+    // Complete (None) must never share an entry with any Incomplete (Some).
+    completion: Option<BTreeSet<ResolutionIncompleteReason>>,
     scope: [u8; 32],
     stage_epoch: (u64, u64),
+}
+
+fn member_import_completion_key(
+    completion: &ResolutionCompletion,
+) -> Option<BTreeSet<ResolutionIncompleteReason>> {
+    match completion {
+        ResolutionCompletion::Complete => None,
+        ResolutionCompletion::Incomplete(reasons) => Some(reasons.iter().copied().collect()),
+    }
 }
 
 pub(super) type JvmMemberImportMemo =
@@ -12791,14 +12865,6 @@ impl RootBridgeRules for JvmImportRootRules<'_, '_, '_> {
             .descriptor(pair, &self.route)
             .with_candidate_origin_rank(self.candidate_origin_rank)
     }
-
-    fn fold_completion(
-        &self,
-        _completion: &mut ResolutionCompletion,
-        _descriptor: &SelectedRootBridgeDescriptor,
-    ) {
-        // Import evidence remains on the selected bridge.
-    }
 }
 
 struct JvmAliasTargetRules<'a, 'store, 'input> {
@@ -12991,14 +13057,6 @@ impl RootBridgeRules for JvmAliasRootRules<'_, '_, '_> {
                 target_definition: self.target_definition,
             },
         )
-    }
-
-    fn fold_completion(
-        &self,
-        _completion: &mut ResolutionCompletion,
-        _descriptor: &SelectedRootBridgeDescriptor,
-    ) {
-        // Alias evidence stays on the selected bridge.
     }
 }
 
@@ -13242,14 +13300,6 @@ impl RootBridgeRules for JavaPackageRootRules<'_, '_, '_> {
             )
             .with_selected_export(&self.operation.ready.shared_names(), pair.export_half)
     }
-
-    fn fold_completion(
-        &self,
-        _completion: &mut ResolutionCompletion,
-        _descriptor: &SelectedRootBridgeDescriptor,
-    ) {
-        // Source/declaration evidence remains descriptor-local.
-    }
 }
 
 struct JavaMemberImportDemand<'a> {
@@ -13307,10 +13357,9 @@ impl SelectedResolutionOperation<'_, '_> {
             "owner_anchor",
             CanonicalIdentityPart::identity(owner_anchor),
         )?;
-        Ok(self.ready.context_identities.named_semantic(
+        Ok(self.ready.context_identities.named_unaudited_semantic(
             descriptor.finish(),
-            "jvm-import-owner-open",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportOwnerOpen,
             "The Scala import qualifier does not establish a fully indexed member selection",
         ))
     }
@@ -13681,7 +13730,8 @@ impl SelectedResolutionOperation<'_, '_> {
             &row.content_qualifier,
             target_file,
             |_, _, _| None,
-        )?;
+        )?
+        .ok_or_else(brokk_bifrost_store_api::declaration_candidates::anchor_unavailable_error)?;
         Ok(Some(CodeUnit::from_fq(
             target_file.clone(),
             row.kind,
@@ -13891,12 +13941,7 @@ impl SelectedResolutionOperation<'_, '_> {
             demand: import.demand.clone(),
             selected_name: import.selected_name.map(str::to_owned),
             language: import.language,
-            completion: match completion {
-                ResolutionCompletion::Complete => None,
-                ResolutionCompletion::Incomplete(reasons) => {
-                    Some(reasons.iter().copied().collect())
-                }
-            },
+            completion: member_import_completion_key(completion),
             scope: self.ready.inventory.scope_identity(),
             stage_epoch: self.ready.inventory.staged_read_epoch(),
         };
@@ -14401,7 +14446,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                             &row.content_qualifier,
                                             &target_file,
                                             |_, _, _| None,
-                                        )?;
+                                        )?.ok_or_else(brokk_bifrost_store_api::declaration_candidates::anchor_unavailable_error)?;
                                     let unit = CodeUnit::from_fq(
                                         target_file.clone(),
                                         row.kind,
@@ -15804,10 +15849,9 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let definition = row.definition();
         let Some(ordinal) = definition.ordinal() else {
-            let gap = self.ready.context_identities.named_semantic(
+            let gap = self.ready.context_identities.named_unaudited_semantic(
                 CanonicalHasher::new(b"jvm-external-member-source-unavailable:v1").finish(),
-                "jvm-external-member-source-unavailable",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmExternalMemberSourceUnavailable,
                 "External member has no source declaration to hydrate",
             );
             return Ok(Read::Unavailable {
@@ -15857,10 +15901,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 completion,
             )?
             else {
-                let gap = self.ready.context_identities.named_semantic(
+                let gap = self.ready.context_identities.named_unaudited_semantic(
                     CanonicalHasher::new(b"jvm-source-member-access-unavailable:v1").finish(),
-                    "jvm-source-member-access-unavailable",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::JvmSourceMemberAccessUnavailable,
                     "Source declaration access preparation is unavailable",
                 );
                 return Ok(Read::Unavailable {
@@ -16071,22 +16114,7 @@ impl SelectedResolutionOperation<'_, '_> {
 }
 
 /// Whether selected declaration facts include an extraction-backed JDK inventory.
-pub fn jdk_declaration_extraction_selected(
-    models: &crate::analyzer::store::active_models::ResolvedActiveSemanticModels,
-) -> bool {
-    models.shards().iter().any(|shard| {
-        shard.manifest.ecosystem == "jdk"
-            && shard.extraction().is_some_and(|extraction| {
-                matches!(
-                    extraction.kind,
-                    crate::analyzer::semantic_model::ArtifactExtractionKind::JdkSourceZip
-                        | crate::analyzer::semantic_model::ArtifactExtractionKind::JdkJmodSet
-                )
-            })
-            && shard.descriptor.payload_kind
-                == crate::analyzer::semantic_model::PayloadKind::DeclarationFacts
-    })
-}
+pub use brokk_bifrost_resolution::operation::jvm::jdk_declaration_extraction_selected;
 
 pub(super) fn classify_jvm_package(
     evidence: JvmPackageClassificationEvidence,
@@ -16766,7 +16794,7 @@ mod inherited_decision_tests {
         );
         assert_eq!(
             open.inherited_lexical_gap(),
-            Some("jvm-inherited-member-type-open")
+            Some(brokk_bifrost_store_api::resolution::FrozenLabel::JvmInheritedMemberTypeOpen)
         );
     }
 
@@ -16818,7 +16846,7 @@ mod inherited_decision_tests {
         );
         assert_eq!(
             answer.inherited_lexical_gap(),
-            Some("jvm-inherited-member-type-competing")
+            Some(brokk_bifrost_store_api::resolution::FrozenLabel::JvmInheritedMemberTypeCompeting)
         );
         assert!(matches!(
             answer.on_demand_choice(),
@@ -16853,7 +16881,7 @@ mod inherited_decision_tests {
         assert!(matches!(open.decision, TierDecision::Open { .. }));
         assert_eq!(
             open.inherited_lexical_gap(),
-            Some("jvm-inherited-member-type-open")
+            Some(brokk_bifrost_store_api::resolution::FrozenLabel::JvmInheritedMemberTypeOpen)
         );
     }
 
@@ -16929,6 +16957,24 @@ mod inherited_decision_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn member_import_completion_keys_use_reason_sets() {
+        use super::{
+            ResolutionCompletion as Completion, ResolutionIncompleteReason as Reason,
+            member_import_completion_key as key,
+        };
+        let a = Reason::Cancelled;
+        let b = Reason::UnsupportedSemantic(super::SemanticId::for_test("member"));
+        let set = Completion::incomplete([a, b, a]);
+        assert_eq!(key(&set), key(&Completion::incomplete([b, a])));
+        assert_ne!(
+            key(&Completion::Complete),
+            key(&Completion::incomplete([a]))
+        );
+        assert_ne!(key(&Completion::Complete), key(&set));
+        assert_ne!(key(&Completion::incomplete([a])), key(&set));
+    }
+
+    #[test]
     fn nested_static_owner_observes_preceding_binary_alias() {
         let recipes = ["p", "Outer", "Inner"]
             .into_iter()
@@ -16996,7 +17042,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::analyzer::resolution::language_implicit_root_providers;
     #[cfg(test)]
     use brokk_bifrost_test_macros::hardwon;
 
@@ -17004,9 +17049,7 @@ mod tests {
     #[test]
     fn jvm_default_import_tables_match_language_contracts() {
         let packages = |language| {
-            nominal_language_rules(language)
-                .expect("caller belongs to a nominal family")
-                .implicit_root_providers()
+            language_implicit_root_providers(language)
                 .iter()
                 .filter_map(|provider| match provider {
                     JvmImplicitRootProvider::Package(name) => Some(*name),
@@ -17041,6 +17084,114 @@ mod tests {
                 .all(|provider| *provider != JvmImplicitRootProvider::ScalaPredef)
         );
         assert_eq!(SCALA_PREDEF_DEFAULT_IMPORT, "scala.Predef");
+    }
+
+    /// The JVM demand and import-context registration sites share this one
+    /// admission rule; the table pins it for every implicit-provider gap kind.
+    #[test]
+    fn implicit_provider_gap_root_classifies_every_provider_gap_kind() {
+        use JvmImplicitRootProvider::{Package, ScalaPredef};
+        use ResolutionNamespace::{Callable, Type, Value};
+        let cases: [(Language, &str, &str, ResolutionNamespace, _); 11] = [
+            (
+                Language::Kotlin,
+                "jvm-default-import-package-open",
+                "kotlin.collections",
+                Type,
+                Some((Package("kotlin.collections"), 0)),
+            ),
+            (
+                Language::Kotlin,
+                "jvm-pack-package-member",
+                "kotlin.collections",
+                Callable,
+                Some((Package("kotlin.collections"), 0)),
+            ),
+            (
+                Language::Kotlin,
+                "jvm-default-import-package-open",
+                "java.lang",
+                Value,
+                Some((Package("java.lang"), 1)),
+            ),
+            (
+                Language::Java,
+                "jvm-pack-package-member",
+                "java.lang",
+                Value,
+                Some((Package("java.lang"), 0)),
+            ),
+            (
+                Language::Scala,
+                "jvm-default-import-package-open",
+                "scala",
+                Type,
+                Some((Package("scala"), 1)),
+            ),
+            (
+                Language::Scala,
+                "scala-predef-route-open",
+                SCALA_PREDEF_DEFAULT_IMPORT,
+                Type,
+                Some((ScalaPredef, 0)),
+            ),
+            // A Predef alias route names its unacquired target as the owner.
+            (
+                Language::Scala,
+                "scala-predef-route-open",
+                "java.lang.String",
+                Type,
+                Some((ScalaPredef, 0)),
+            ),
+            (
+                Language::Java,
+                "jvm-default-import-package-open",
+                "kotlin",
+                Type,
+                None,
+            ),
+            (
+                Language::Kotlin,
+                "jvm-pack-package-member",
+                "app.util",
+                Callable,
+                None,
+            ),
+            (
+                Language::Java,
+                "scala-predef-route-open",
+                SCALA_PREDEF_DEFAULT_IMPORT,
+                Type,
+                None,
+            ),
+            (
+                Language::Scala,
+                "jvm-import-owner-open",
+                "scala",
+                Type,
+                None,
+            ),
+        ];
+        for (language, kind, owner, namespace, expected) in cases {
+            let gap = JvmImportContextGap {
+                source_token: SemanticId::local(0, 1),
+                source_reference: None,
+                lookup: ResolutionLookupSemanticRecipe::new(language, namespace, "Name"),
+                reason: SemanticId::local(0, 2),
+                kind,
+                owner: Some(owner.to_owned()),
+                boundary_status: None,
+                nominal_type_identity: None,
+                external_member_targets: Vec::new(),
+                pack_completion: ResolutionCompletion::Complete,
+                suppress_if_same_package_candidate: false,
+            };
+            assert_eq!(
+                jvm_implicit_provider_gap_root(language, &gap),
+                expected,
+                "{language:?} {kind} owned by {owner} in {namespace:?}"
+            );
+        }
     }
 
     #[cfg(test)]
@@ -17406,11 +17557,10 @@ mod tests {
             )
             .unwrap();
 
-        connection
-            .execute_batch(include_str!(
-                "../../../../../bifrost-core/migrations/cache/0186-jvm-alias-member-index.sql"
-            ))
-            .unwrap();
+        brokk_bifrost_core::cache_db::test_install_schema_objects(
+            &connection,
+            &["resolution_jvm_aliases_member_name"],
+        );
 
         let rows = connection
             .prepare(SELECTED_JVM_ALIAS_BY_BLOB_AND_MEMBER)

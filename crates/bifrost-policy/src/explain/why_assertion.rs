@@ -138,6 +138,9 @@ fn assertion_root(
 
     root.push_child(assertion_node(finding, evidence));
     root.push_child(coverage_node(run.completion()));
+    if !finding.certainty().reasons().is_empty() {
+        root.push_child(super::why_flow::certainty_node(finding));
+    }
     for obligation in run
         .obligations()
         .iter()

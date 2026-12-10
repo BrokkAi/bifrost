@@ -109,3 +109,26 @@ pub(crate) fn with_leaf_semantic_summary(
     .expect("synthetic repository fixture");
     body(&workspace, semantic);
 }
+
+/// Ensure the persisted semantic IR these direct-composition fixtures read.
+///
+/// A2's guard assertions fail loudly when a test bypasses the coordinator's
+/// choke point, so every fixture that calls `materialize_program_semantics` or
+/// a composition provider itself prepares the IR first. Ephemeral workspaces
+/// publish into their own in-memory store.
+pub(crate) fn ensure_test_semantic_ir(workspace: &crate::analyzer::WorkspaceAnalyzer) {
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let cancellation = crate::analyzer::semantic::CancellationToken::default();
+    match workspace.ensure_resolution_for_languages(&languages, &cancellation, &cancellation) {
+        Ok(crate::analyzer::ResolutionEnsureOutcome::Ready(_)) => {}
+        other => panic!("fixture resolution was not ready: {other:?}"),
+    }
+    match workspace.ensure_semantic_ir_for_languages(&languages, &cancellation, &cancellation) {
+        Ok(crate::analyzer::SemanticIrEnsureOutcome::Ready(_)) => {}
+        other => panic!("fixture semantic IR was not ready: {other:?}"),
+    }
+}

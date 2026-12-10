@@ -1,3 +1,4 @@
+use crate::analyzer::derivation_cause::DerivationExecutionCause;
 use crate::analyzer::{CodeUnit, ProjectFile, Range};
 use crate::hash::HashMap;
 use std::collections::BTreeSet;
@@ -512,15 +513,58 @@ pub struct ReferenceGraphResult {
     pub external_frontier_specifiers: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallsiteCap {
+    pub total_callsites: usize,
+    pub limit: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct UsageAnalysisDiagnostic {
     pub fq_name: String,
     pub strategy: String,
     pub reason_kind: String,
     pub reason: String,
+    pub callsite_cap: Option<CallsiteCap>,
+    /// Why a rerun could change this diagnostic; `None` only for a verified
+    /// content reason. Not an input to the usage answer digest.
+    pub execution_cause: Option<DerivationExecutionCause>,
+}
+
+impl std::fmt::Debug for UsageAnalysisDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("UsageAnalysisDiagnostic");
+        debug
+            .field("fq_name", &self.fq_name)
+            .field("strategy", &self.strategy)
+            .field("reason_kind", &self.reason_kind)
+            .field("reason", &self.reason);
+        if let Some(cap) = &self.callsite_cap {
+            debug.field("callsite_cap", cap);
+        }
+        debug.finish()
+    }
 }
 
 impl UsageAnalysisDiagnostic {
+    pub fn too_many_callsites(
+        fq_name: impl Into<String>,
+        short_name: &str,
+        total_callsites: usize,
+        limit: usize,
+    ) -> Self {
+        Self {
+            fq_name: fq_name.into(),
+            strategy: "candidate_union".into(),
+            reason_kind: "too_many_callsites".into(),
+            reason: format!("{short_name}: {total_callsites} callsites exceed limit {limit}"),
+            callsite_cap: Some(CallsiteCap {
+                total_callsites,
+                limit,
+            }),
+            execution_cause: Some(DerivationExecutionCause::Budget),
+        }
+    }
     /// A usage query refused because the source inventory it would resolve over
     /// is incomplete. A source the inventory missed may hold a use of the target,
     /// so any answer would be unsound. This is not a missing canonical
@@ -533,21 +577,25 @@ impl UsageAnalysisDiagnostic {
         incomplete_rows: &str,
     ) -> Self {
         Self {
+            callsite_cap: None,
             fq_name: fq_name.into(),
             strategy: strategy.to_string(),
             reason_kind: "unavailable_canonical_facts".to_string(),
             reason: format!(
                 "{strategy}: source_inventory_incomplete: the workspace source inventory is incomplete ({incomplete_rows}), so this query cannot prove which sources use the target and refuses instead of answering unsoundly. Run without --sources, or open a session over the full workspace, to get an answer. If a listed path is a symlink or an entry that could not be read, the sources behind it were not indexed."
             ),
+            execution_cause: Some(DerivationExecutionCause::Provider),
         }
     }
 
     pub fn indexed_source_unavailable(files: &[ProjectFile]) -> Self {
         Self {
+            callsite_cap: None,
             fq_name: String::new(),
             strategy: "source_admission".to_string(),
             reason_kind: "indexed_source_unavailable".to_string(),
             reason: format!("indexed sources unavailable: {files:?}"),
+            execution_cause: Some(DerivationExecutionCause::Provider),
         }
     }
 }
@@ -783,6 +831,17 @@ pub enum ExportEntry {
     Default { local_name: Option<String> },
 }
 
+impl ExportEntry {
+    /// The local declaration selected by this export, if it is not a re-export.
+    pub fn local_binding_name(&self) -> Option<&str> {
+        match self {
+            Self::Local { local_name } => Some(local_name),
+            Self::Default { local_name } => Some(local_name.as_deref().unwrap_or("default")),
+            Self::ReexportedNamed { .. } | Self::ReexportedModule { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ReexportStar {
     pub module_specifier: String,
@@ -868,10 +927,12 @@ mod tests {
         )
         .into_import();
         let diagnostic = UsageAnalysisDiagnostic {
+            callsite_cap: None,
             fq_name: unit.fq_name().to_string(),
             strategy: "native".to_string(),
             reason_kind: "unsupported_reference".to_string(),
             reason: "A structured reference remains unresolved".to_string(),
+            execution_cause: Some(DerivationExecutionCause::Provider),
         };
         for hits in [
             BTreeSet::new(),

@@ -1,12 +1,11 @@
 //! File-local Go import bindings from selected source and package authority.
 
-use super::go_context::{GoContextSelection, GoDotImportContext, GoPackageInventoryState};
+#[cfg(any(test, feature = "test-support"))]
+use super::go_context::GoPackageInventoryState;
+use super::go_context::{GoContextSelection, GoDotImportContext};
 use super::placement_access::read_placement_rows;
 use super::*;
-use crate::analyzer::resolution::selected_context::{
-    PreparedContextIdentityField, PreparedContextIdentityPolicy, PreparedContextPayload,
-    PreparedContextSnapshot,
-};
+use crate::analyzer::resolution::selected_context::PreparedContextSnapshot;
 use crate::analyzer::resolution::{
     LoweredGoPackageImport, SelectedGoImportBindingDescriptor, SharedNameInterner,
 };
@@ -17,118 +16,7 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
 
 pub(super) type GoSourceRoleReadKey = (i64, SelectedResolutionMountOrdinal, [u8; 32], (u64, u64));
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub enum GoExternalPackageProvenance {
-    GoTool {
-        provider_kind: String,
-        module_path: Option<String>,
-        module_version: Option<String>,
-    },
-    SemanticModel {
-        symbol_id: String,
-        pack_id: String,
-        pack_digest: String,
-        record_id: String,
-    },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct GoSelectedExternalImport {
-    #[doc(hidden)]
-    pub source_spelling: String,
-    #[doc(hidden)]
-    pub import_path: String,
-    #[doc(hidden)]
-    pub package_name: String,
-    #[doc(hidden)]
-    pub provenance: GoExternalPackageProvenance,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[doc(hidden)]
-pub struct GoPackageStageUnit {
-    #[doc(hidden)]
-    pub context_id: i64,
-    pub(crate) package_id: i64,
-    #[doc(hidden)]
-    pub source_role: String,
-}
-
-/// Completeness of an immutable prepared context; never persisted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum GoPreparationStage {
-    ImportBase,
-    Full,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum GoPreparedContextKind {
-    File,
-}
-
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct GoDemandContext {
-    #[doc(hidden)]
-    pub context_id: i64,
-    #[doc(hidden)]
-    pub import_packages: HashMap<(SelectedResolutionMountOrdinal, SemanticId), i64>,
-    pub(crate) context_completions: HashMap<SelectedResolutionMountOrdinal, ResolutionCompletion>,
-    // File-local binder names, distinct from whether providers are complete.
-    pub(crate) import_name_completions:
-        HashMap<SelectedResolutionMountOrdinal, ResolutionCompletion>,
-    #[doc(hidden)]
-    /// External binder authority, including source-less GoTool packages.
-    pub modeled_imports:
-        HashMap<(SelectedResolutionMountOrdinal, SemanticId), GoSelectedExternalImport>,
-}
-
-impl GoDemandContext {
-    #[doc(hidden)]
-    pub fn merge(&mut self, other: Self) {
-        assert_eq!(
-            self.context_id, other.context_id,
-            "one selected Go operation uses one publication context"
-        );
-        for (key, package) in other.import_packages {
-            if let Some(previous) = self.import_packages.insert(key, package) {
-                assert_eq!(
-                    previous, package,
-                    "one selected Go import binding has one package provider"
-                );
-            }
-        }
-        for (key, provider) in other.modeled_imports {
-            if let Some(previous) = self.modeled_imports.insert(key, provider.clone()) {
-                assert_eq!(
-                    previous, provider,
-                    "one selected Go import has one model provider"
-                );
-            }
-        }
-        for (mount, completion) in other.context_completions {
-            if let Some(previous) = self.context_completions.insert(mount, completion.clone()) {
-                assert_eq!(
-                    previous, completion,
-                    "one selected Go caller mount has one prepared context completion"
-                );
-            }
-        }
-        for (mount, completion) in other.import_name_completions {
-            if let Some(previous) = self
-                .import_name_completions
-                .insert(mount, completion.clone())
-            {
-                assert_eq!(
-                    previous, completion,
-                    "one Go file has one import-name inventory"
-                );
-            }
-        }
-    }
-}
+pub use brokk_bifrost_resolution::operation::stage::{GoDemandContext, GoPackageStageUnit};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct GoPreparedContextCacheKey {
@@ -143,48 +31,17 @@ pub(crate) struct GoPreparedContextCacheKey {
     active_model_set_hash: Option<String>,
 }
 
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct GoPreparedImportContext {
-    stage: GoPreparationStage,
-    #[doc(hidden)]
-    pub context: SelectedResolutionContextSet,
-    #[doc(hidden)]
-    pub demand: GoDemandContext,
-    #[doc(hidden)]
-    pub source_import_refusals: Vec<super::super::go_package_context::GoSourceImportRefusal>,
-    pub(crate) package_inventory: GoPackageInventoryState,
-    // Validated paths belong to this request's SQL token. Snapshots explicitly
-    // discard this projection before crossing the request boundary.
-    pub(crate) blueprint: Option<std::sync::Arc<SelectedFactOperationBlueprint>>,
-    // Canonical diagnostic evidence shares the prepared context snapshot lifetime.
-    diagnostic_view: Option<GoImportDiagnosticView>,
-}
-
-/// Exact preparation authority. Scope and staged content can change while an
-/// operation prepares more than one file; published context paths are not
-/// staged source content and do not change this identity.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct GoPreparedContextKey {
-    kind: GoPreparedContextKind,
-    stage: GoPreparationStage,
-    context_id: i64,
-    caller_mount: SelectedResolutionMountOrdinal,
-    caller_path: String,
-    source_role: String,
-    scope: [u8; 32],
-    stage_epoch: (u64, u64),
-}
-
-impl GoPreparedContextKey {
-    /// Heap bytes owned by this key, for request-local census accounting.
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.caller_path.capacity() + self.source_role.capacity()
-    }
-}
+pub use brokk_bifrost_resolution::operation::go::GoPreparedImportContext;
 
 pub(super) type GoPreparedContextMemo =
     super::context_preparation::RequestContextMemo<GoPreparedContextKey, GoPreparedImportContext>;
+
+pub use crate::analyzer::resolution::go_external_authority::{
+    GoExternalPackageProvenance, GoSelectedExternalImport,
+};
+pub(crate) use crate::analyzer::resolution::go_external_authority::{
+    GoPreparationStage, GoPreparedContextKey, GoPreparedContextKind,
+};
 
 /// Go retains the shared envelope in the existing store cache.
 pub(crate) type GoPreparedImportContextSnapshot = PreparedContextSnapshot<GoPreparedImportContext>;
@@ -314,324 +171,25 @@ impl SelectedResolutionOperation<'_, '_> {
     }
 }
 
-/// Read-only projection of the import authority sealed by native preparation.
-/// This file-sized value shares the bounded prepared-context cache and its key.
-#[derive(Clone, Debug, Default)]
-#[doc(hidden)]
-pub struct GoImportDiagnosticView {
-    pub bindings: Vec<GoImportDiagnosticBinding>,
-    pub source_authority_gaps: Vec<GoSourceAuthorityGap>,
-}
+pub use brokk_bifrost_resolution::operation::go::GoImportDiagnosticView;
 
-#[derive(Clone, Debug)]
-#[doc(hidden)]
-pub struct GoSourceAuthorityGap {
-    pub code: String,
-    pub file: std::path::PathBuf,
-}
+pub use brokk_bifrost_resolution::operation::go::GoSourceAuthorityGap;
 
-#[derive(Clone, Debug)]
-#[doc(hidden)]
-pub struct GoImportDiagnosticBinding {
-    /// Explicit alias, selected declared identifier, or incomplete presumed name.
-    /// Dot and blank imports retain their literal binder forms.
-    pub local_name: String,
-    pub source_spelling: String,
-    pub provider_package_id: Option<i64>,
-    pub provider_path: Option<String>,
-    pub has_source_declarations: bool,
-    pub completion: ResolutionCompletion,
-    /// Stable content rendering for diagnostics; raw Debug exposes request IDs.
-    pub completion_display: String,
-    pub named_reasons: Vec<(&'static str, Arc<str>)>,
-}
+pub use brokk_bifrost_resolution::operation::go::GoImportDiagnosticBinding;
 
-/// Navigation evidence for one native-selected import. Never retained in a cache.
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct GoSelectedImportNamespace {
-    pub import_start_byte: usize,
-    pub import_end_byte: usize,
-    pub provider: GoSelectedImportNamespaceProvider,
-}
+pub use brokk_bifrost_resolution::operation::go::GoSelectedImportNamespace;
 
-#[derive(Debug)]
-#[doc(hidden)]
-pub enum GoSelectedImportNamespaceProvider {
-    Source,
-    External,
-    UnindexedExternal { provider_path: Arc<str> },
-}
+pub use brokk_bifrost_resolution::operation::go::GoSelectedImportNamespaceProvider;
 
-impl GoPreparedImportContext {
-    /// Project an already resolved binder through this file's prepared authority.
-    /// A missing value projection never establishes namespace authority.
-    #[doc(hidden)]
-    pub fn selected_import_namespace(
+trait RestoredForRequest {
+    fn restored_for_request(
         &self,
-        answer: &crate::analyzer::resolution::fact_resolution::FactResolutionAnswer,
-        session: &ResolutionSession,
-    ) -> Option<GoSelectedImportNamespace> {
-        if !session.observe_cancellation() {
-            return None;
-        }
-        let [binder] = answer.binding().targets() else {
-            return None;
-        };
-        let mount = SelectedResolutionMountOrdinal::new(binder.ordinal()?);
-        let source = self.demand.import_packages.get(&(mount, *binder));
-        let modeled = self.demand.modeled_imports.get(&(mount, *binder));
-        let unindexed = self.context.identity_space().unindexed_go_import(*binder);
-        if source.is_none() && modeled.is_none() && unindexed.is_none() {
-            return None;
-        }
-        // A selected source package or model/tool provider must have completed
-        // its import resolution before it can name a projection. An import
-        // spelling with no provider row is different: its unindexed frontier is
-        // the external-boundary evidence, and a binder presumed from the path's
-        // last segment is still the selected lexical import.
-        let known_provider = source.is_some() || modeled.is_some();
-        if known_provider && answer.binding().completion() != &ResolutionCompletion::Complete {
-            return None;
-        }
-        let mut selected = None;
-        for descriptor in self.context.go_import_bindings_for_mount(mount) {
-            if !session.scope_step() {
-                return None;
-            }
-            if descriptor.import().definition == *binder && selected.replace(descriptor).is_some() {
-                return None;
-            }
-        }
-        let descriptor = selected?;
-        if known_provider && descriptor.completion() != &ResolutionCompletion::Complete {
-            return None;
-        }
-        let mut source_provider = None;
-        if let Some(package) = source {
-            for row in &self.diagnostic_view.as_ref()?.bindings {
-                if !session.scope_step() {
-                    return None;
-                }
-                if row.provider_package_id != Some(*package) {
-                    continue;
-                }
-                let provider = row.provider_path.as_ref()?;
-                if row.completion != ResolutionCompletion::Complete
-                    || provider.is_empty()
-                    || source_provider.is_some_and(|(path, indexed)| {
-                        path != provider || indexed != row.has_source_declarations
-                    })
-                {
-                    return None;
-                }
-                source_provider = Some((provider, row.has_source_declarations));
-            }
-            source_provider?;
-        }
-        let provider = if source_provider.is_some_and(|(_, indexed)| indexed) {
-            GoSelectedImportNamespaceProvider::Source
-        } else {
-            let unindexed = unindexed.filter(|frontier| frontier.member.is_none())?;
-            if let Some(modeled) = modeled {
-                if !modeled.has_authoritative_provenance()
-                    || modeled.source_spelling != unindexed.provider_path.as_ref()
-                {
-                    return None;
-                }
-                GoSelectedImportNamespaceProvider::External
-            } else if source.is_some() {
-                // A resolved package clause without indexed declarations keeps
-                // the existing import-alias projection.
-                GoSelectedImportNamespaceProvider::External
-            } else {
-                GoSelectedImportNamespaceProvider::UnindexedExternal {
-                    provider_path: unindexed.provider_path.clone(),
-                }
-            }
-        };
-        Some(GoSelectedImportNamespace {
-            import_start_byte: descriptor.import().start_byte,
-            import_end_byte: descriptor.import().end_byte,
-            provider,
-        })
-    }
-
-    /// Keep the snapshot's identity allow-list exhaustive, including projections.
-    /// Scalar fields have explicit types so they cannot silently become tokens.
-    fn assert_go_snapshot_safe(&self) {
-        let Self {
-            stage: _,
-            context,
-            demand: _,
-            source_import_refusals: _,
-            package_inventory: _,
-            blueprint: _,
-            diagnostic_view,
-        } = self;
-        let identities = context.identity_space();
-        for completion in self.demand.import_name_completions.values() {
-            assert!(
-                match completion {
-                    ResolutionCompletion::Complete => true,
-                    ResolutionCompletion::Incomplete(reasons) => reasons.iter().all(|reason| {
-                        matches!(reason, ResolutionIncompleteReason::UnsupportedSemantic(id)
-                        if identities.named_reason(*id).is_some())
-                    }),
-                },
-                "import-name snapshots retain only canonical named reasons: {completion:?}"
-            );
-        }
-        identities.assert_snapshot_fields(|field| {
-            use PreparedContextIdentityField::*;
-            match field {
-                UnindexedGoImports | Numbers | NamedReasons => PreparedContextIdentityPolicy::Allow,
-                RustPreludeReferences
-                | ExternalTypeImportPaths
-                | JavaImportRouteGapReasons
-                | JavaImportMemberScopes
-                | JvmExternalTypeIdentities
-                | GoExternalTypeWitnesses
-                | JvmExternalTypeIdentitiesByReference
-                | JvmExternalTypeBoundaries
-                | JvmExternalOwners
-                | ModelMembers
-                | JvmSupertypeNames
-                | JvmExternalMembers
-                | JavaExplicitImportBoundaries
-                | JavaTypeNameOwners => PreparedContextIdentityPolicy::Refuse,
-            }
-        });
-        let Some(GoImportDiagnosticView {
-            bindings,
-            source_authority_gaps,
-        }) = diagnostic_view
-        else {
-            return;
-        };
-        for GoSourceAuthorityGap { code, file } in source_authority_gaps {
-            let _: &String = code;
-            let _: &std::path::PathBuf = file;
-        }
-        for GoImportDiagnosticBinding {
-            local_name,
-            source_spelling,
-            provider_package_id,
-            provider_path,
-            has_source_declarations,
-            completion,
-            completion_display,
-            named_reasons,
-        } in bindings
-        {
-            let _: &String = local_name;
-            let _: &String = source_spelling;
-            let _: &Option<i64> = provider_package_id;
-            let _: &Option<String> = provider_path;
-            let _: &bool = has_source_declarations;
-            let _: &Vec<(&'static str, Arc<str>)> = named_reasons;
-            let _: &String = completion_display;
-            // go_dot_import_context_for_selection builds inventory completion only
-            // from canonical named reasons; go_import_completion_for adds the same.
-            // go_import_binding_context_for_selection returns cancellation separately,
-            // and go_file_import_context_with_role snapshots only Ready preparations.
-            // This preparation path does not run a budgeted resolution session.
-            if let ResolutionCompletion::Incomplete(reasons) = completion {
-                for reason in reasons.iter() {
-                    match reason {
-                        ResolutionIncompleteReason::UnsupportedSemantic(identity)
-                        | ResolutionIncompleteReason::ReceiverSubclassObligation(identity) => {
-                            assert!(
-                                identities.named_reason(*identity).is_some(),
-                                "diagnostic snapshot retains only canonical named reasons: {identity:?}"
-                            )
-                        }
-                        ResolutionIncompleteReason::Cancelled
-                        | ResolutionIncompleteReason::CyclicExpansion(_)
-                        | ResolutionIncompleteReason::CyclicPrefixDependency(_)
-                        | ResolutionIncompleteReason::InconsistentPrecedence(_)
-                        | ResolutionIncompleteReason::OpenBoundary { .. }
-                        | ResolutionIncompleteReason::ReceiverBudgetExhausted(_)
-                        | ResolutionIncompleteReason::TimeBudgetExceeded(_)
-                        | ResolutionIncompleteReason::UnmountedFile { .. }
-                        | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
-                        | ResolutionIncompleteReason::InactiveCfgTarget(_)
-                        | ResolutionIncompleteReason::StoredGap { .. }
-                        | ResolutionIncompleteReason::Unclassified(_) => panic!(
-                            "request-only completion cannot enter a diagnostic snapshot: {reason:?}"
-                        ),
-                    }
-                }
-            }
-        }
-    }
-
-    /// Allowed snapshot identities are bridges in unindexed_go_imports and
-    /// their canonical numbers/named reasons. GoPreparedContextCacheKey covers
-    /// their routing digest, publication identity, caller file/role, derivation
-    /// version and active model-set hash. They travel through cache_snapshot,
-    /// insert_go_prepared_context and restored_for_request under that key.
-    /// Request-minted model owners, members and slots cannot travel this route.
-    fn cache_snapshot(
-        &self,
-        source: &dyn BatchResolutionFragmentSource,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<GoPreparedImportContextSnapshot>> {
-        if let Some(view) = &self.diagnostic_view {
-            for binding in &view.bindings {
-                if let ResolutionCompletion::Incomplete(reasons) = &binding.completion
-                    && reasons
-                        .iter()
-                        .any(|reason| matches!(reason, ResolutionIncompleteReason::Unclassified(_)))
-                {
-                    return Err(StoreError::new(
-                        "reader-local Unclassified completion cannot enter a prepared-context snapshot",
-                    ));
-                }
-            }
-        }
-        PreparedContextSnapshot::capture(self, source, cancellation)
-    }
+        identities: &SelectedContextIdentities,
+        names: &dyn SharedNameInterner,
+    ) -> Result<GoPreparedImportContext>;
 }
 
-impl PreparedContextPayload for GoPreparedImportContext {
-    fn identity_space(&self) -> SelectedContextIdentities {
-        self.context.identity_space()
-    }
-
-    fn isolated_payload(&self, identities: SelectedContextIdentities) -> Self {
-        Self {
-            stage: self.stage,
-            context: self.context.clone().with_identity_space(identities),
-            demand: self.demand.clone(),
-            source_import_refusals: self.source_import_refusals.clone(),
-            package_inventory: self.package_inventory.clone(),
-            blueprint: None,
-            diagnostic_view: self.diagnostic_view.clone(),
-        }
-    }
-
-    fn with_identity_space(mut self, identities: SelectedContextIdentities) -> Self {
-        self.context = self.context.with_identity_space(identities);
-        self
-    }
-
-    fn assert_snapshot_safe(&self) {
-        self.assert_go_snapshot_safe();
-    }
-
-    fn remap_shared_names(
-        &mut self,
-        remap: &mut dyn FnMut(SemanticId) -> Result<SemanticId>,
-    ) -> Result<()> {
-        // Import-name completions contain only the context-local named reasons
-        // checked at capture. Snapshot restore copies that isolated identity
-        // space into an empty request; only bridge shared names need rebinding.
-        self.context.remap_shared_names(remap)
-    }
-}
-
-impl GoPreparedImportContextSnapshot {
+impl RestoredForRequest for GoPreparedImportContextSnapshot {
     fn restored_for_request(
         &self,
         identities: &SelectedContextIdentities,
@@ -641,34 +199,7 @@ impl GoPreparedImportContextSnapshot {
     }
 }
 
-#[doc(hidden)]
-pub enum GoPreparedImportContextOutcome {
-    Ready(Box<GoPreparedImportContext>),
-    Unavailable,
-    Cancelled,
-}
-
-impl GoSelectedExternalImport {
-    #[doc(hidden)]
-    pub fn has_authoritative_provenance(&self) -> bool {
-        match &self.provenance {
-            GoExternalPackageProvenance::GoTool { provider_kind, .. } => {
-                matches!(provider_kind.as_str(), "standard" | "module")
-            }
-            GoExternalPackageProvenance::SemanticModel {
-                symbol_id,
-                pack_id,
-                pack_digest,
-                record_id,
-            } => {
-                !symbol_id.is_empty()
-                    && !pack_id.is_empty()
-                    && !pack_digest.is_empty()
-                    && !record_id.is_empty()
-            }
-        }
-    }
-}
+pub use brokk_bifrost_resolution::operation::go::GoPreparedImportContextOutcome;
 
 pub(crate) static SELECTED_EXTERNAL_IMPORTS: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
@@ -1316,7 +847,7 @@ impl SelectedResolutionOperation<'_, '_> {
         module_path: Option<&str>,
     ) -> Result<super::graph_stage::GraphFileSkipReason> {
         use super::graph_stage::GraphFileSkipReason;
-        let Some(snapshot) = self.captured_input.snapshots.get("go") else {
+        let Some(snapshot) = self.captured_input.snapshots().get("go") else {
             return Ok(GraphFileSkipReason::Unplaced);
         };
         let dir = module_dir.map(selected_path_key);
@@ -2638,121 +2169,6 @@ impl super::super::cache_budget::RetainedBytes for GoPreparedContextCacheKey {
             + self.active_model_set_hash.as_ref().map_or(0, |value| {
                 brokk_bifrost_core::allocation_size::allocation_size(value.capacity())
             })
-    }
-}
-
-impl super::super::cache_budget::RetainedBytes for GoPreparedImportContextSnapshot {
-    fn retained_bytes(&self) -> usize {
-        let mut heap = super::super::cache_budget::RetainedHeap::allocated();
-        heap.add(std::mem::size_of_val(self));
-        assert!(
-            self.payload.blueprint.is_none(),
-            "a cached context retains no request blueprint"
-        );
-        self.payload.context.charge_retained(&mut heap);
-        heap.map(&self.shared_names);
-        let demand = &self.payload.demand;
-        heap.map(&demand.import_packages);
-        heap.map(&demand.context_completions);
-        for completion in demand.context_completions.values() {
-            completion.charge_retained(&mut heap);
-        }
-        heap.map(&demand.import_name_completions);
-        for completion in demand.import_name_completions.values() {
-            completion.charge_retained(&mut heap);
-        }
-        heap.map(&demand.modeled_imports);
-        for provider in demand.modeled_imports.values() {
-            heap.add(
-                heap.allocation_bytes(provider.source_spelling.capacity())
-                    + heap.allocation_bytes(provider.import_path.capacity())
-                    + heap.allocation_bytes(provider.package_name.capacity()),
-            );
-            match &provider.provenance {
-                GoExternalPackageProvenance::GoTool {
-                    provider_kind,
-                    module_path,
-                    module_version,
-                } => {
-                    heap.add(
-                        heap.allocation_bytes(provider_kind.capacity())
-                            + module_path
-                                .as_ref()
-                                .map_or(0, |value| heap.allocation_bytes(value.capacity()))
-                            + module_version
-                                .as_ref()
-                                .map_or(0, |value| heap.allocation_bytes(value.capacity())),
-                    );
-                }
-                GoExternalPackageProvenance::SemanticModel {
-                    symbol_id,
-                    pack_id,
-                    pack_digest,
-                    record_id,
-                } => {
-                    heap.add(
-                        heap.allocation_bytes(symbol_id.capacity())
-                            + heap.allocation_bytes(pack_id.capacity())
-                            + heap.allocation_bytes(pack_digest.capacity())
-                            + heap.allocation_bytes(record_id.capacity()),
-                    );
-                }
-            }
-        }
-        heap.vec(&self.payload.source_import_refusals);
-        for refusal in &self.payload.source_import_refusals {
-            heap.add(
-                heap.allocation_bytes(refusal.importer.capacity())
-                    + heap.allocation_bytes(refusal.spelling.capacity())
-                    + heap.allocation_bytes(refusal.role.capacity())
-                    + refusal
-                        .directory
-                        .as_ref()
-                        .map_or(0, |value| heap.allocation_bytes(value.capacity()))
-                    + refusal
-                        .module_manifest
-                        .as_ref()
-                        .map_or(0, |value| heap.allocation_bytes(value.capacity())),
-            );
-            heap.vec(&refusal.candidates);
-            heap.vec(&refusal.declared_names);
-            heap.add(
-                refusal
-                    .candidates
-                    .iter()
-                    .chain(&refusal.declared_names)
-                    .map(|value| heap.allocation_bytes(value.capacity()))
-                    .sum(),
-            );
-        }
-        heap.map(&self.payload.package_inventory.fragments);
-        if let Some(view) = &self.payload.diagnostic_view {
-            heap.vec(&view.bindings);
-            for binding in &view.bindings {
-                heap.add(
-                    heap.allocation_bytes(binding.local_name.capacity())
-                        + heap.allocation_bytes(binding.source_spelling.capacity())
-                        + heap.allocation_bytes(binding.completion_display.capacity())
-                        + binding
-                            .provider_path
-                            .as_ref()
-                            .map_or(0, |value| heap.allocation_bytes(value.capacity())),
-                );
-                binding.completion.charge_retained(&mut heap);
-                heap.vec(&binding.named_reasons);
-                for (_, reason) in &binding.named_reasons {
-                    heap.arc(reason, |_, _| {});
-                }
-            }
-            heap.vec(&view.source_authority_gaps);
-            for gap in &view.source_authority_gaps {
-                heap.add(
-                    heap.allocation_bytes(gap.code.capacity())
-                        + heap.allocation_bytes(gap.file.capacity()),
-                );
-            }
-        }
-        heap.total()
     }
 }
 

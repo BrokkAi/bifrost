@@ -146,6 +146,7 @@ fn run_budget_with_flow<F: QueryRowsFinalizer<Output = BudgetRun>>(
         Some(&mut keys),
         None,
         EdgeTraversalCache::default(),
+        OwnerProofEligibility::QueryResult,
         finalizer,
     );
     run.published_keys = keys;

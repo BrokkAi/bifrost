@@ -24,6 +24,7 @@ pub mod adapter;
 pub mod binding_identity;
 pub mod cache;
 pub mod cargo_config;
+pub mod cargo_lock_identity;
 pub mod cargo_manifest;
 pub mod cargo_routes;
 pub mod crate_naming;
@@ -31,6 +32,8 @@ mod declaration_properties;
 pub mod declaration_types;
 pub mod declarations;
 pub mod diagnostics;
+#[cfg(any(test, feature = "test-support"))]
+pub mod external_macro_identity;
 pub mod facts;
 pub mod field_roles;
 pub mod format_args;
@@ -38,6 +41,7 @@ pub mod graph_support;
 pub mod hierarchy;
 pub mod hierarchy_source_context;
 pub mod imports;
+pub mod item_free;
 mod item_sources;
 pub mod lexical_scope;
 pub mod macro_matcher;
@@ -47,10 +51,17 @@ pub mod prelude;
 pub mod proof;
 pub mod queries;
 mod resolution;
-pub use resolution::{rust_attribute_item_can_expand, rust_unwrap_operand};
+pub mod root_binding;
+pub mod unit_externs;
+pub use resolution::{
+    RustEffectiveItemAttribute, RustItemDeriveFacts, rust_attribute_item_can_expand,
+    rust_attributes_have_cfg, rust_cfg_attr_inner_attributes, rust_effective_attribute_is_inert,
+    rust_effective_attributes, rust_item_derive_facts, rust_unwrap_operand,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub mod resolution_spike_fixture;
 pub mod selected_context;
+pub mod std_path_frontier;
 pub mod structural;
 pub mod syntax;
 pub mod test_detection;
@@ -59,6 +70,11 @@ pub mod usage;
 pub mod usage_includes;
 pub mod usage_queries;
 pub mod usage_walks;
+
+/// Selected-source owner evidence with replaying read capture.
+pub mod owner_proof {
+    pub use crate::usage_walks::RustOwnerProof;
+}
 
 pub mod cfg;
 mod cfg_if;

@@ -28,6 +28,7 @@ function toolNamesFor(capabilityId) {
   return [
     ...capability.toolRequirements.map((alternatives) => alternatives[0]),
     ...("toolVariants" in capability ? capability.toolVariants[0] : []),
+    ...("optionalTools" in capability ? capability.optionalTools : []),
   ];
 }
 
@@ -69,6 +70,7 @@ const SERVER_TOOL_NAMES_BY_TOOLSET = {
     "score_diff",
   ],
   extended: [
+    "query_code_diagnostics",
     "query_code",
     "list_policies",
     "run_policy",
@@ -499,6 +501,17 @@ test("reconnecting re-registers tools by name so schemas and descriptions refres
   );
 });
 
+test("query continuation is optional on older engines and exposed when advertised", async () => {
+  for (const advertised of [false, true]) {
+    const tools = queryTools().filter((tool) => advertised || tool.name !== "query_code_diagnostics");
+    const pi = fakePi(["read"]);
+    const session = createBifrostSession(pi, dependencies([fakeClient({ listTools: async () => tools })]));
+    await session.start("/workspace", ["query"]);
+    assert.ok(pi.activeNames.includes("bifrost_query_code"));
+    assert.equal(pi.activeNames.includes("bifrost_query_code_diagnostics"), advertised);
+  }
+});
+
 test("disabling a capability without changing the server expression does not reconnect", async () => {
   const client = fakeClient({ listTools: async () => [...queryTools(), ...filesTools()] });
   const pi = fakePi(["read"]);
@@ -509,6 +522,7 @@ test("disabling a capability without changing the server expression does not rec
 
   assert.equal(client.closeCount, 0);
   assert.deepEqual(new Set(pi.activeNames), new Set(["read", ...piNames(QUERY_TOOL_NAMES)]));
+  assert.ok(pi.activeNames.includes("bifrost_query_code_diagnostics"));
   await assert.rejects(
     pi.registered.find((tool) => tool.name === "bifrost_most_relevant_files").execute("call", {}),
     /capability is not active/,

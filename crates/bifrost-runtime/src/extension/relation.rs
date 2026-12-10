@@ -627,6 +627,7 @@ pub enum SemanticRelationBoundaryKind {
 #[serde(rename_all = "snake_case")]
 pub enum SemanticRelationOmissionCause {
     UntransportedReturnMember,
+    RecapturedCaptureSlot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

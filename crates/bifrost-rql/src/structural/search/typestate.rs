@@ -1,5 +1,6 @@
 use super::replay_solver_diagnostics;
 use super::{DerivationExecutionCause, EXECUTION_DEPENDENT, Incompleteness};
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
 use std::sync::Arc;
 
@@ -19,31 +20,38 @@ use crate::analyzer::semantic::{
     IcfgProvider, IcfgProviderBehaviorIdentity, LengthDelimitedDigest, ProcedureHandle,
     SemanticBudget, SemanticLocator, WorkspaceIcfgProvider,
 };
-use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use crate::analyzer::{ProjectFile, WorkspaceAnalyzer};
 use crate::cancellation::CancellationToken;
 use crate::hash::HashMap;
 use crate::structural::analysis_context::{
     ProtocolRef, QueryAnalysisContext, QueryAnalysisContextError,
 };
-use brokk_bifrost_flow::dataflow::{
-    DataflowRequest, SemanticInputStatus, SolverBudget, SolverTermination, SummaryReadRecorder,
-    WitnessReconstructionLimits,
-};
-use brokk_bifrost_flow::typestate::{
-    CompiledProtocol, ProductionSummaryLifecycleCounters, ProductionTypestateExecutionContext,
-    ProtocolStateId, TypestateBindingPlan, TypestateFinding, TypestateFindingCertainty,
-    TypestateFindingKind, TypestateFindingLimits, TypestateFindingReport,
-    TypestateFlowProblemError, TypestateUncertainty, TypestateUncertaintySet,
-    collect_summary_findings_with_limits, solve_typestate_with_production_summaries,
-};
+use brokk_bifrost_flow_api::dataflow::budget::DataflowRequest;
+use brokk_bifrost_flow_api::dataflow::budget::SolverBudget;
+use brokk_bifrost_flow_api::dataflow::budget::SolverTermination;
+use brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus;
+use brokk_bifrost_flow_api::dataflow::summary_key::SummaryReadRecorder;
+use brokk_bifrost_flow_api::dataflow::witness::WitnessReconstructionLimits;
+use brokk_bifrost_flow_api::typestate::binding::TypestateBindingPlan;
+use brokk_bifrost_flow_api::typestate::fact::TypestateFlowProblemError;
+use brokk_bifrost_flow_api::typestate::fact::TypestateUncertainty;
+use brokk_bifrost_flow_api::typestate::fact::TypestateUncertaintySet;
+use brokk_bifrost_flow_api::typestate::finding::TypestateFinding;
+use brokk_bifrost_flow_api::typestate::finding::TypestateFindingCertainty;
+use brokk_bifrost_flow_api::typestate::finding::TypestateFindingKind;
+use brokk_bifrost_flow_api::typestate::finding::TypestateFindingLimits;
+use brokk_bifrost_flow_api::typestate::finding::TypestateFindingReport;
+use brokk_bifrost_flow_api::typestate::production::ProductionSummaryLifecycleCounters;
+use brokk_bifrost_flow_api::typestate::production::ProductionTypestateExecutionContext;
+use brokk_bifrost_flow_api::typestate::protocol::CompiledProtocol;
+use brokk_bifrost_flow_api::typestate::protocol::ProtocolStateId;
 use brokk_bifrost_rql::WitnessTraversal;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TypestateCacheKey {
     root: ProcedureHandle,
-    protocol_hash: brokk_bifrost_flow::typestate::TypestateProtocolHash,
-    binding_plan_hash: brokk_bifrost_flow::typestate::TypestateBindingPlanHash,
+    protocol_hash: brokk_bifrost_flow_api::typestate::hash::TypestateProtocolHash,
+    binding_plan_hash: brokk_bifrost_flow_api::typestate::hash::TypestateBindingPlanHash,
     /// A query cache may outlive one provider construction, so topology is an
     /// explicit key input even though every provider uses one captured Arc.
     provider_behavior: IcfgProviderBehaviorIdentity,
@@ -104,14 +112,14 @@ impl TypestateQueryState {
         semantic_budget: &mut SemanticBudget,
         limits: CodeQueryTypestateLimits,
         cancellation: &CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Vec<SemanticTypestateFindingValue> {
         let Some(analysis_context) = analysis_context else {
             push_deduplicated_diagnostic(
                 &mut self.diagnostics,
                 CodeQueryDiagnosticCode::UnresolvedProtocolReference,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "typestate protocol reference `{protocol_ref}` was not supplied by the host"
                 ),
             );
@@ -122,7 +130,9 @@ impl TypestateQueryState {
                 &mut self.diagnostics,
                 CodeQueryDiagnosticCode::UnresolvedProtocolReference,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!("typestate protocol reference `{protocol_ref}` is not registered"),
+                brokk_bifrost_core::bounded_prose!(
+                    "typestate protocol reference `{protocol_ref}` is not registered"
+                ),
             );
             return Vec::new();
         };
@@ -152,10 +162,8 @@ impl TypestateQueryState {
         // equivalent rematerialization after cache eviction, so execute
         // against the registered root after the durable identity check above.
         let analysis_root = registration.expected_root().clone();
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
-            workspace,
-            active_semantic_model_snapshot,
-        );
+        let provider =
+            WorkspaceIcfgProvider::with_semantic_model_input(workspace, semantic_model_input);
         let cache_key = TypestateCacheKey {
             root: analysis_root.clone(),
             protocol_hash: registration.protocol().hash(),
@@ -184,20 +192,21 @@ impl TypestateQueryState {
                 // funnel attributable under a read ledger exactly as the
                 // policy path's does.
                 let summary_reads = SummaryReadRecorder::new(workspace.analyzer());
-                let solved = solve_typestate_with_production_summaries(
-                    summaries,
-                    &summary_reads,
-                    &analysis_root,
-                    &[],
-                    &provider,
-                    &provider,
-                    Some(workspace),
-                    ProductionTypestateExecutionContext::Workspace,
-                    &protocol,
-                    &bindings,
-                    semantic_budget,
-                    &mut request,
-                );
+                let solved = brokk_bifrost_flow_lib::engine::engine()
+                    .solve_typestate_with_production_summaries(
+                        summaries,
+                        &summary_reads,
+                        &analysis_root,
+                        &[],
+                        &provider,
+                        &provider,
+                        Some(workspace),
+                        ProductionTypestateExecutionContext::Workspace,
+                        &protocol,
+                        &bindings,
+                        semantic_budget,
+                        &mut request,
+                    );
                 let solved = match solved {
                     Ok(solved) => solved,
                     Err(error) => {
@@ -215,7 +224,9 @@ impl TypestateQueryState {
                             &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::TypestateProviderFailed,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
-                            format!("typestate analysis failed: {error}"),
+                            brokk_bifrost_core::bounded_prose!(
+                                "typestate analysis failed: {error}"
+                            ),
                         );
                         replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
                         self.cache.insert(
@@ -244,7 +255,9 @@ impl TypestateQueryState {
                             &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::Cancelled,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
-                            "typestate solver was cancelled".to_string(),
+                            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                                "typestate solver was cancelled",
+                            ),
                         );
                     }
                     SolverTermination::ExceededBudget(exceeded) => {
@@ -263,7 +276,7 @@ impl TypestateQueryState {
                             &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::TypestateSolverBudgetExhausted,
                             Incompleteness::Operational(DerivationExecutionCause::Budget),
-                            exceeded.to_string(),
+                            brokk_bifrost_core::bounded_prose!("{exceeded}"),
                         );
                     }
                 }
@@ -284,13 +297,14 @@ impl TypestateQueryState {
                     limits.max_witness_bytes,
                 )
                 .expect("validated CodeQuery typestate finding limits are bounded");
-                let report = match collect_summary_findings_with_limits(
-                    &protocol,
-                    &bindings,
-                    solved.result(),
-                    finding_limits,
-                    cancellation,
-                ) {
+                let report = match brokk_bifrost_flow_lib::engine::engine()
+                    .collect_summary_findings_with_limits(
+                        &protocol,
+                        &bindings,
+                        solved.result(),
+                        finding_limits,
+                        cancellation,
+                    ) {
                     Ok(report) => report,
                     Err(TypestateFlowProblemError::FindingBudgetExceeded) => {
                         self.work.finding_budget_exhausted = true;
@@ -307,8 +321,9 @@ impl TypestateQueryState {
                             &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::TypestateFindingBudgetExhausted,
                             Incompleteness::Operational(DerivationExecutionCause::Budget),
-                            "typestate finding or witness reconstruction budget was exhausted"
-                                .to_string(),
+                            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                                "typestate finding or witness reconstruction budget was exhausted",
+                            ),
                         );
                         replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
                         self.cache.insert(
@@ -325,7 +340,9 @@ impl TypestateQueryState {
                             &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::Cancelled,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
-                            "typestate finding collection was cancelled".to_string(),
+                            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                                "typestate finding collection was cancelled",
+                            ),
                         );
                         replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
                         self.cache.insert(
@@ -352,7 +369,9 @@ impl TypestateQueryState {
                             &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::TypestateProviderFailed,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
-                            format!("typestate finding collection failed: {error}"),
+                            brokk_bifrost_core::bounded_prose!(
+                                "typestate finding collection failed: {error}"
+                            ),
                         );
                         replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
                         self.cache.insert(
@@ -407,7 +426,7 @@ impl TypestateQueryState {
                         &mut solve_diagnostics,
                         CodeQueryDiagnosticCode::TypestateFindingBudgetExhausted,
                         Incompleteness::Operational(DerivationExecutionCause::Budget),
-                        format!(
+                        brokk_bifrost_core::bounded_prose!(
                             "typestate finding retention omitted at least {} finding(s)",
                             report.omitted()
                         ),
@@ -418,7 +437,9 @@ impl TypestateQueryState {
                         &mut solve_diagnostics,
                         CodeQueryDiagnosticCode::TypestateAnalysisPartial,
                         Incompleteness::Operational(DerivationExecutionCause::Provider),
-                        "typestate analysis retained incomplete semantic evidence".to_string(),
+                        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                            "typestate analysis retained incomplete semantic evidence",
+                        ),
                     );
                 }
                 let analysis = Arc::new(TypestateAnalysisResult {
@@ -551,7 +572,14 @@ impl TypestateQueryState {
             &mut self.diagnostics,
             code,
             super::context_error_incompleteness(&error),
-            error.to_string(),
+            brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                if code == CodeQueryDiagnosticCode::SemanticBudgetExhausted {
+                    brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE
+                } else {
+                    0
+                },
+                format_args!("{error}"),
+            ),
         );
     }
 
@@ -565,7 +593,7 @@ impl TypestateQueryState {
                 diagnostics,
                 CodeQueryDiagnosticCode::TypestateCapabilityUnsupported,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "typestate analysis requires unsupported semantic capability `{}`",
                     capability.label()
                 ),
@@ -576,14 +604,19 @@ impl TypestateQueryState {
                     diagnostics,
                     CodeQueryDiagnosticCode::SemanticBudgetExhausted,
                     Incompleteness::Operational(DerivationExecutionCause::Budget),
-                    format!("typestate semantic input exceeded its budget: {exceeded}"),
+                    brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                        brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE,
+                        format_args!("typestate semantic input exceeded its budget: {exceeded}"),
+                    ),
                 );
             }
             SemanticInputStatus::Cancelled => push_deduplicated_diagnostic(
                 diagnostics,
                 CodeQueryDiagnosticCode::Cancelled,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                "typestate semantic input materialization was cancelled".to_string(),
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "typestate semantic input materialization was cancelled",
+                ),
             ),
             SemanticInputStatus::Complete
             | SemanticInputStatus::Ambiguous
@@ -633,7 +666,9 @@ impl TypestateQueryState {
                 &mut self.diagnostics,
                 CodeQueryDiagnosticCode::TypestateWitnessTruncated,
                 Incompleteness::Operational(DerivationExecutionCause::Budget),
-                format!("typestate witness projection truncated {count} witness(es)"),
+                brokk_bifrost_core::bounded_prose!(
+                    "typestate witness projection truncated {count} witness(es)"
+                ),
             );
         }
     }
@@ -868,7 +903,7 @@ fn public_uncertainty(set: TypestateUncertaintySet) -> Vec<CodeQueryTypestateUnc
 
 fn public_witness_step(
     workspace: &WorkspaceAnalyzer,
-    step: brokk_bifrost_flow::typestate::TypestateWitnessStep<'_>,
+    step: brokk_bifrost_flow_api::typestate::finding::TypestateWitnessStep<'_>,
 ) -> CodeQueryTypestateWitnessStep {
     CodeQueryTypestateWitnessStep {
         kind: map_witness_step_kind(

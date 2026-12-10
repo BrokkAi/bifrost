@@ -15,6 +15,18 @@ pub(super) fn push_seed_provider_omission(
             line!()
         )
     });
+    GapCapture::record_gap_site(
+        CodeQueryDiagnosticCode::SemanticResultsOmitted,
+        WorkspaceRelativePath::try_from_path(file.rel_path())
+            .ok()
+            .and_then(|path| {
+                GapSite::site(
+                    path,
+                    None,
+                    &format!("structural provider returned no {unavailable}"),
+                )
+            }),
+    );
     // The execution-state diagnostic this pushes carries the dependence into
     // the query's reuse verdict.
     analyzer.mark_execution_dependent();
@@ -24,7 +36,7 @@ pub(super) fn push_seed_provider_omission(
             CodeQueryDiagnosticCode::SemanticResultsOmitted,
             brokk_bifrost_rql::Incompleteness::Content,
             language.config_label(),
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "structural seed omitted {} because its provider returned no {unavailable}",
                 rel_path_string(file)
             ),

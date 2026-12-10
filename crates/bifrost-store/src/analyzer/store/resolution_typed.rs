@@ -22,6 +22,31 @@ mod source_access;
 
 use std::collections::{BTreeSet, HashMap};
 
+/// Shared placement proof for ordinary and staged lexical scope readers.
+/// The chain is ordered from the reference outward; absent or ambiguous scopes
+/// never establish a proof.
+pub(super) fn generated_item_scope_proof<T: Eq + Copy>(chain: &[T], binders: &[T], gap: T) -> bool {
+    let [binder] = binders else { return false };
+    let mut gap_positions = chain
+        .iter()
+        .enumerate()
+        .filter_map(|(i, scope)| (*scope == gap).then_some(i));
+    let Some(gap_position) = gap_positions.next() else {
+        return false;
+    };
+    if gap_positions.next().is_some() {
+        return false;
+    }
+    let mut binder_positions = chain
+        .iter()
+        .enumerate()
+        .filter_map(|(i, scope)| (scope == binder).then_some(i));
+    let Some(binder_position) = binder_positions.next() else {
+        return false;
+    };
+    binder_positions.next().is_none() && binder_position <= gap_position
+}
+
 use std::rc::Rc;
 
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
@@ -114,42 +139,39 @@ use super::resolution_selection::SelectedResolutionReadStamp;
 use super::Result as StoreResult;
 use super::StoreError;
 
-/// Hydrated candidate round, owned only by its hierarchy request.
-pub struct JvmHierarchyCandidateRows {
-    pub parents: Vec<LoweredSupertypeProperty>,
-    pub aliases: Vec<(SemanticId, SemanticId)>,
-}
+pub use brokk_bifrost_resolution::operation::jvm::JvmHierarchyCandidateRows;
 
 /// Indexed impl Target read shared by execution and planner pins.
 pub(in crate::analyzer::store) const RUST_RECEIVER_IMPL_TARGETS_SQL: &str = "SELECT DISTINCT target_mount.mount_ordinal, target.semantic_key
 FROM temp.selected_resolution_mounts AS owner_mount
 CROSS JOIN resolution_rust_declaration_authorities AS owner
  ON owner.blob_id=owner_mount.blob_id AND owner.semantic_key=?2
-CROSS JOIN resolution_unit_summary_members AS owner_member
- INDEXED BY resolution_unit_summary_members_blob
+CROSS JOIN temp.selected_rust_unit_members AS owner_member
  ON owner_member.blob_id=owner.blob_id
 AND owner_member.rel_path=owner_mount.persisted_relative_path
+ AND owner_member.workspace_id=owner_mount.workspace_id
+ AND owner_member.generation=owner_mount.generation AND owner_member.revision=owner_mount.revision
 CROSS JOIN selected_rust_unit_summaries AS owner_unit
  ON owner_unit.summary_id=owner_member.summary_id
-CROSS JOIN rust_resolution_unit_summary_exports AS export
- INDEXED BY rust_resolution_unit_summary_exports_declaration
+CROSS JOIN rust_resolution_unit_summary_exports_surface AS export
+ INDEXED BY rust_resolution_unit_summary_exports_surface_declaration
  ON export.summary_id=owner_unit.summary_id
 AND export.declaration_member_ordinal=owner_member.member_ordinal
-AND export.declaration_site=owner.source_site
+AND export.declaration_site_surface_ordinal=(SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=owner.blob_id AND id_space=0 AND dense_id=owner.source_site)
 AND export.namespace='type' AND export.origin='declaration'
-CROSS JOIN rust_resolution_unit_summary_trait_endpoints AS subject
- INDEXED BY rust_resolution_unit_summary_trait_endpoints_target
+CROSS JOIN rust_resolution_unit_summary_trait_endpoints_surface AS subject
+ INDEXED BY rust_resolution_unit_summary_trait_endpoints_surface_target
  ON subject.target_unit_key=owner_unit.unit_key
 AND subject.target_module_path=export.module_path
 AND subject.target_identity_id=export.identity_id
 AND subject.endpoint_role='subject' AND subject.endpoint_state='resolved'
 CROSS JOIN selected_rust_unit_summaries AS impl_unit
  ON impl_unit.summary_id=subject.summary_id
-CROSS JOIN rust_resolution_unit_summary_trait_endpoints AS trait
+CROSS JOIN rust_resolution_unit_summary_trait_endpoints_surface AS trait
  ON trait.summary_id=subject.summary_id AND trait.member_ordinal=subject.member_ordinal
 AND trait.owner_module_path=subject.owner_module_path
-AND trait.source_relation_key=subject.source_relation_key AND trait.endpoint_role='trait'
-CROSS JOIN resolution_unit_summary_members AS impl_member
+AND trait.relation_surface_ordinal=subject.relation_surface_ordinal AND trait.endpoint_role='trait'
+CROSS JOIN temp.selected_rust_unit_members AS impl_member
  ON impl_member.summary_id=subject.summary_id AND impl_member.member_ordinal=subject.member_ordinal
 CROSS JOIN temp.selected_resolution_mounts AS target_mount
  ON target_mount.blob_id=impl_member.blob_id
@@ -157,7 +179,7 @@ AND target_mount.persisted_relative_path=impl_member.rel_path
 AND target_mount.storage_language='rust'
 -- Rust-only derived-from blob until #11183 M3 converts Rust child rows
 CROSS JOIN source_rust_item_body_children AS child
- ON child.blob_id=impl_member.blob_id AND child.owner_declaration_id=subject.impl_declaration_id
+ ON child.blob_id=impl_member.blob_id AND child.owner_declaration_id=(SELECT dense_id FROM temp.surface_dense WHERE blob_id=impl_member.blob_id AND id_space=2 AND surface_ordinal=subject.impl_declaration_surface_ordinal)
 CROSS JOIN resolution_rust_declaration_authorities AS target
  ON target.blob_id=child.blob_id AND target.declaration=child.declaration_id
 CROSS JOIN resolution_deferred_member_owners AS member
@@ -363,8 +385,7 @@ pub struct SelectedResolutionTypedSource<'selection, 'store> {
     >,
     external_models:
         Option<std::sync::Arc<crate::analyzer::semantic_model::ResolvedActiveSemanticModels>>,
-    receiver_proof_services:
-        Option<&'selection dyn super::resolution_operation::SelectedAnalyzerServices>,
+    receiver_proof_services: Option<super::resolution_operation::ReceiverProofBridge<'selection>>,
     nominal_kind_provider: Option<&'selection dyn SelectedNominalKindProvider>,
     go_context_binder: Option<&'selection dyn GoDefinitionContextBinder>,
     type_heads: Option<&'selection dyn super::language_support::SelectedTypeHeadSource>,
@@ -726,6 +747,85 @@ pub struct SelectedDeclarationSourceFacts {
     pub root_candidate: Option<(SemanticId, SemanticId)>,
 }
 
+/// The unexpanded-macro obligations that one own crate-inventory evidence document names.
+pub(super) fn own_inventory_macro_gaps(
+    conn: &Connection,
+    detail: &str,
+    semantic: SemanticId,
+) -> StoreResult<Vec<super::resolution_operation::SelectedRustMacroExpansionGap>> {
+    use super::resolution_operation::SelectedRustMacroExpansionGap;
+    let mut statement = conn.prepare_cached(
+        "SELECT evidence.value ->> '$.reason', evidence.value -> '$.macro',
+                mount.persisted_relative_path, head.start_byte, head.end_byte,
+                (SELECT properties.visibility
+                 FROM source_rust_item_macro_expansions AS expansion
+                 CROSS JOIN source_rust_module_scopes AS scope
+                   ON scope.blob_id=expansion.blob_id
+                 CROSS JOIN source_rust_module_declarations AS module
+                   ON module.blob_id=scope.blob_id AND module.declaration_id=scope.declaration_id
+                 CROSS JOIN source_declarations AS declaration
+                   ON declaration.blob_id=module.blob_id AND declaration.declaration_id=module.declaration_id
+                 CROSS JOIN source_rust_declaration_properties AS properties
+                   ON properties.blob_id=module.blob_id AND properties.declaration_id=module.declaration_id
+                 WHERE expansion.blob_id=evidence.value ->> '$.member_blob'
+                   AND scope.ordinal<>0
+                   AND expansion.invocation_occurrence_id=evidence.value ->> '$.invocation_occurrence'
+                   AND declaration.start_byte<=expansion.invocation_start_byte
+                   AND expansion.invocation_end_byte<=declaration.end_byte
+                 ORDER BY declaration.end_byte-declaration.start_byte
+                 LIMIT 1)
+         FROM json_each(?1, '$.evidence') AS evidence
+         LEFT JOIN source_rust_macro_invocations AS head
+           ON head.blob_id = evidence.value ->> '$.member_blob'
+          AND head.occurrence_id = evidence.value ->> '$.invocation_occurrence'
+         LEFT JOIN temp.selected_resolution_mounts AS mount
+           ON mount.blob_id = head.blob_id AND mount.storage_language = 'rust'",
+    )?;
+    let rows = statement.query_map([detail], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<usize>>(3)?,
+            row.get::<_, Option<usize>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+        ))
+    })?;
+    let mut gaps = Vec::new();
+    for row in rows {
+        let (reason, name, path, start, end, visibility) = row?;
+        if reason.as_deref() != Some("UnsupportedMacroGeneratedModule") {
+            return Ok(Vec::new());
+        }
+        let macro_name = super::rust_macro_invocations::inventory_macro_name(
+            name.map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(|error| StoreError::corrupt(error.to_string()))?
+                .as_ref(),
+        )?;
+        // Prepared overlays can publish evidence before invocation facts are
+        // persisted. Missing coordinates retain an unanchored obligation;
+        // they are not an integrity failure or evidence of model coverage.
+        let anchor = match (path, start, end) {
+            (Some(relative_path), Some(start_byte), Some(end_byte)) => {
+                Some(super::resolution_operation::SelectedRustMacroAnchor {
+                    relative_path,
+                    start_byte,
+                    end_byte,
+                })
+            }
+            _ => None,
+        };
+        gaps.push(SelectedRustMacroExpansionGap {
+            semantic,
+            anchor,
+            macro_name,
+            private_module_route: visibility.is_some_and(|visibility| visibility != "public"),
+        });
+    }
+    Ok(gaps)
+}
+
 impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
     #[doc(hidden)]
     pub fn new_on_demand(selection: &'selection SelectedResolutionMountInventory<'store>) -> Self {
@@ -849,7 +949,8 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         mut self,
         services: Option<&'selection dyn super::resolution_operation::SelectedAnalyzerServices>,
     ) -> Self {
-        self.receiver_proof_services = services;
+        self.receiver_proof_services =
+            services.map(super::resolution_operation::ReceiverProofBridge);
         self
     }
 
@@ -1455,80 +1556,11 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         semantic: SemanticId,
         cancellation: &CancellationToken,
     ) -> StoreResult<Option<Vec<super::resolution_operation::SelectedRustMacroExpansionGap>>> {
-        use super::resolution_operation::SelectedRustMacroExpansionGap;
         if !self.validate_selected_interiors(cancellation)? {
             return Ok(None);
         }
         self.read_statement(cancellation, |conn| {
-    let mut statement = conn.prepare_cached(
-        "SELECT evidence.value ->> '$.reason', evidence.value ->> '$.macro',
-                mount.persisted_relative_path, head.start_byte, head.end_byte,
-                (SELECT properties.visibility
-                 FROM source_rust_item_macro_expansions AS expansion
-                 CROSS JOIN source_rust_module_scopes AS scope
-                   ON scope.blob_id=expansion.blob_id
-                 CROSS JOIN source_rust_module_declarations AS module
-                   ON module.blob_id=scope.blob_id AND module.declaration_id=scope.declaration_id
-                 CROSS JOIN source_declarations AS declaration
-                   ON declaration.blob_id=module.blob_id AND declaration.declaration_id=module.declaration_id
-                 CROSS JOIN source_rust_declaration_properties AS properties
-                   ON properties.blob_id=module.blob_id AND properties.declaration_id=module.declaration_id
-                 WHERE expansion.blob_id=evidence.value ->> '$.member_blob'
-                   AND scope.ordinal<>0
-                   AND expansion.invocation_occurrence_id=evidence.value ->> '$.invocation_occurrence'
-                   AND declaration.start_byte<=expansion.invocation_start_byte
-                   AND expansion.invocation_end_byte<=declaration.end_byte
-                 ORDER BY declaration.end_byte-declaration.start_byte
-                 LIMIT 1)
-         FROM json_each(?1, '$.evidence') AS evidence
-         LEFT JOIN source_rust_macro_invocations AS head
-           ON head.blob_id = evidence.value ->> '$.member_blob'
-          AND head.occurrence_id = evidence.value ->> '$.invocation_occurrence'
-         LEFT JOIN temp.selected_resolution_mounts AS mount
-           ON mount.blob_id = head.blob_id AND mount.storage_language = 'rust'",
-    )?;
-    let rows = statement.query_map([detail], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<usize>>(3)?,
-            row.get::<_, Option<usize>>(4)?,
-            row.get::<_, Option<String>>(5)?,
-        ))
-    })?;
-    let mut gaps = Vec::new();
-    for row in rows {
-        let (reason, name, path, start, end, visibility) = row?;
-        if reason.as_deref() != Some("UnsupportedMacroGeneratedModule") {
-            return Ok(Some(Vec::new()));
-        }
-        let Some(macro_name) = name else {
-            return Err(StoreError::missing_required_source_facts(format!(
-                "Rust macro inventory has no macro name: {detail}"
-            )));
-        };
-        // Prepared overlays can publish evidence before invocation facts are
-        // persisted. Missing coordinates retain an unanchored obligation;
-        // they are not an integrity failure or evidence of model coverage.
-        let anchor = match (path, start, end) {
-            (Some(relative_path), Some(start_byte), Some(end_byte)) => {
-                Some(super::resolution_operation::SelectedRustMacroAnchor {
-                    relative_path,
-                    start_byte,
-                    end_byte,
-                })
-            }
-            _ => None,
-        };
-        gaps.push(SelectedRustMacroExpansionGap {
-            semantic,
-            anchor,
-            macro_name,
-            private_module_route: visibility.is_some_and(|visibility| visibility != "public"),
-        });
-    }
-    Ok(Some(gaps))
+            own_inventory_macro_gaps(conn, detail, semantic).map(Some)
         })
     }
 
@@ -2170,7 +2202,7 @@ impl SelectedResolutionTypedSource<'_, '_> {
             JOIN resolution_identities name ON name.spelling=requested.value
             JOIN resolution_reference_lookup_identities lookup ON lookup.identity_id=name.id
             JOIN resolution_semantic_sites target ON target.blob_id=lookup.blob_id AND target.semantic_key=lookup.semantic_key AND target.semantic_role='reference'
-            JOIN python_member_receiver_writes writes ON writes.blob_id=target.blob_id AND writes.site=target.source_site
+            CROSS JOIN python_member_sites writes ON writes.blob_id=target.blob_id AND writes.site=target.source_site AND writes.write_receiver IS NOT NULL
             JOIN temp.selected_resolution_mounts mounts ON mounts.blob_id=writes.blob_id AND mounts.storage_language='python'
             LEFT JOIN resolution_qualified_routes qualified ON qualified.blob_id=target.blob_id AND qualified.reference=target.semantic_key
             LEFT JOIN resolution_binding_projections direct ON direct.blob_id=qualified.blob_id AND direct.output_slot=qualified.qualifier_slot AND direct.kind<>?2
@@ -2249,10 +2281,10 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
         if uncertain || cancellation.is_cancelled() {
             return Ok(false);
         }
-        let cell_write: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM python_member_receiver_writes writes
+        let cell_write: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM python_member_sites writes
             JOIN resolution_semantic_sites semantic ON semantic.blob_id=writes.blob_id AND semantic.source_site=writes.site AND semantic.semantic_role='reference'
             JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=semantic.blob_id AND lookup.semantic_key=semantic.semantic_key
-            JOIN resolution_identities name ON name.id=lookup.identity_id WHERE writes.blob_id=?1 AND name.spelling='cell_contents')")?
+            JOIN resolution_identities name ON name.id=lookup.identity_id WHERE writes.blob_id=?1 AND writes.write_receiver IS NOT NULL AND name.spelling='cell_contents')")?
             .query_row([mount.blob_id()], |row| row.get(0))?;
         if !cell_write {
             return Ok(true);
@@ -2337,12 +2369,11 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
             return Ok(true);
         };
         // Deliberately coarse within the owning function; cross-function closure reflection is not modeled, as with master.
-        let blocked: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM python_member_receiver_writes writes
+        let blocked: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM python_member_sites writes
             JOIN resolution_semantic_sites semantic ON semantic.blob_id=writes.blob_id AND semantic.source_site=writes.site AND semantic.semantic_role='reference'
             JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=semantic.blob_id AND lookup.semantic_key=semantic.semantic_key
             JOIN resolution_identities name ON name.id=lookup.identity_id
-            JOIN python_member_sites site ON site.blob_id=writes.blob_id AND site.site=writes.site
-            WHERE writes.blob_id=?1 AND name.spelling='cell_contents' AND site.start_byte>=?2 AND site.end_byte<=?3)")?
+            WHERE writes.blob_id=?1 AND writes.write_receiver IS NOT NULL AND name.spelling='cell_contents' AND writes.start_byte>=?2 AND writes.end_byte<=?3)")?
             .query_row(rusqlite::params![mount.blob_id(),start,end], |row| row.get(0))?;
         Ok(!blocked && !cancellation.is_cancelled())
     }
@@ -2657,8 +2688,11 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
 
     fn receiver_proof_services(
         &self,
-    ) -> Option<&dyn super::resolution_operation::SelectedAnalyzerServices> {
+    ) -> Option<&dyn crate::analyzer::resolution::receiver_proof_services::ReceiverProofServices>
+    {
         self.receiver_proof_services
+            .as_ref()
+            .map(|services| services as &dyn crate::analyzer::resolution::receiver_proof_services::ReceiverProofServices)
     }
 
     fn selected_receiver_proof_question(
@@ -3020,22 +3054,343 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
             .flatten())
     }
 
-    fn generated_items_cannot_shadow_bindings(
+    fn generated_item_binding_scope(
         &self,
         reference: SemanticId,
         cancellation: &CancellationToken,
-    ) -> StoreResult<bool> {
+    ) -> StoreResult<brokk_bifrost_core::analyzer::language_knowledge::GeneratedItemBindingScope>
+    {
+        use brokk_bifrost_core::analyzer::language_knowledge::GeneratedItemBindingScope;
         if cancellation.is_cancelled() {
-            return Ok(false);
+            return Ok(GeneratedItemBindingScope::NoGenerator);
         }
         let Some(ordinal) = reference.ordinal() else {
-            return Ok(false);
+            return Ok(GeneratedItemBindingScope::NoGenerator);
         };
         Ok(crate::analyzer::semantic::languages::language_knowledge(
             self.mount(SelectedResolutionMountOrdinal::new(ordinal))?
                 .semantic_language(),
         )
-        .is_some_and(|support| support.generated_items_cannot_shadow_bindings()))
+        .map_or(GeneratedItemBindingScope::NoGenerator, |support| {
+            support.generated_item_binding_scope()
+        }))
+    }
+
+    fn generated_item_dischargeable_reasons(
+        &self,
+        reference: SemanticId,
+        reasons: &[SemanticId],
+        targets: &[SemanticId],
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<BTreeSet<SemanticId>>> {
+        use brokk_bifrost_core::analyzer::language_knowledge::GeneratedItemBindingScope;
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        if self.generated_item_binding_scope(reference, cancellation)?
+            == GeneratedItemBindingScope::NoGenerator
+        {
+            return Ok(Some(BTreeSet::new()));
+        }
+        let mut discharged = BTreeSet::new();
+        let Some(reference_key) = reference.local_key() else {
+            return Ok(Some(discharged));
+        };
+        let mut reasons_by_mount = HashMap::<u32, Vec<(SemanticId, u32)>>::default();
+        // Callers pass only lexical gap reasons: additive (named) reasons are
+        // discharged by the caller before this read, and gap provenance never
+        // carries a shared name. A shared reason has no local key, so it
+        // cannot take the staged branch below and reaches
+        // `ordinary_gap_reason`, which asserts it is not shared.
+        for &reason in reasons {
+            // A staged interior's scope heads and binder paths are not in the
+            // ordinary typed source, so its scope relation is not readable
+            // here. Keep the established discharge for staged reasons rather
+            // than making every staged expansion incomplete. This is a known
+            // rare fail-open for block-level generated items inside staged
+            // interiors; see #16767.
+            if reason
+                .local_key()
+                .is_some_and(|key| !super::resolution_stage::allocation::is_ordinary_key(key))
+            {
+                discharged.insert(reason);
+                continue;
+            }
+            // A reason this source cannot place (no selected mount) keeps its
+            // doubt.
+            let Some((mount, key)) = self.authority.ordinary_gap_reason(reason)? else {
+                continue;
+            };
+            // A lexical reason is opened by the reference's own lookup, so its
+            // gap scope is in the reference's fragment. A reason of another
+            // fragment has no comparable scope and keeps its doubt.
+            if reference.ordinal() != Some(mount.get()) {
+                continue;
+            }
+            // A staged reference has no ordinary lexical paths to place its
+            // scope. Preserve the established discharge for ordinary reasons
+            // until #16767 adds staged positive placement. This inherits its
+            // known rare fail-open for a staged reference in an inner scope.
+            if !super::resolution_stage::allocation::is_ordinary_key(reference_key) {
+                discharged.insert(reason);
+                continue;
+            }
+            reasons_by_mount
+                .entry(mount.get())
+                .or_default()
+                .push((reason, key));
+        }
+        if !targets.is_empty() {
+            for (ordinal, reason_rows) in reasons_by_mount {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let mount = self.mount(SelectedResolutionMountOrdinal::new(ordinal))?;
+                let reason_keys = reason_rows.iter().map(|(_, key)| *key).collect::<Vec<_>>();
+                let target_keys = targets
+                    .iter()
+                    .map(|target| {
+                        if target.ordinal() == Some(ordinal) {
+                            target.local_key().map(i64::from).unwrap_or(-1)
+                        } else {
+                            -1
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let read = self
+                    .authority
+                    .read_authority(&mount, cancellation, |connection| {
+                        // Keep the established discharge for rooted or
+                        // route-only non-first path segments. A terminal with
+                        // a prefix reference inherits its qualifier's doubt
+                        // in the evaluator (#17471); longer paths still lose
+                        // it at their intermediate segments.
+                        if connection.query_row(
+                            typed_rows::GENERATED_ITEM_QUALIFIED_SEGMENT_SQL,
+                            rusqlite::params![mount.blob_id(), reference_key],
+                            |row| row.get::<_, bool>(0),
+                        )? {
+                            return Ok(reason_keys.iter().copied().collect());
+                        }
+                        let mut heads = HashMap::<u32, Vec<i64>>::default();
+                        let mut statement =
+                            connection.prepare_cached(typed_rows::GENERATED_ITEM_GAP_SCOPES_SQL)?;
+                        let rows = statement.query_map(
+                            rusqlite::params![
+                                mount.blob_id(),
+                                serde_json::to_string(&reason_keys).expect("reason keys serialize")
+                            ],
+                            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)),
+                        )?;
+                        for row in rows {
+                            let (reason, head) = row?;
+                            heads.entry(reason).or_default().push(head);
+                        }
+                        let mut nodes =
+                            HashMap::<i64, (Option<i64>, BTreeSet<i64>, bool)>::default();
+                        let mut fallback_nodes = HashMap::<i64, i64>::default();
+                        use crate::analyzer::resolution::LoweringGapOrigin;
+                        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
+                        use brokk_bifrost_core::analyzer::structural::resolution::{
+                            ALL_RESOLUTION_COMPLETION_REASON_KINDS, ResolutionCompletionReasonKind,
+                        };
+                        let unsupported = super::resolution_prepare::resolution_rows::code(
+                            ALL_RESOLUTION_COMPLETION_REASON_KINDS,
+                            ResolutionCompletionReasonKind::UnsupportedSemantic,
+                        );
+                        let fallback_origins = [
+                            ResolutionGapKind::UnexpandedItemMacro,
+                            ResolutionGapKind::UnsupportedHierarchyTraversal,
+                            ResolutionGapKind::UnsupportedPlacementBoundary,
+                        ]
+                        .map(|kind| {
+                            super::resolution_prepare::resolution_rows::gap_origin_code(
+                                LoweringGapOrigin::Extracted(kind),
+                            )
+                        });
+
+                        let mut statement =
+                            connection.prepare_cached(typed_rows::GENERATED_ITEM_ANCESTRY_SQL)?;
+                        let rows = statement.query_map(
+                            rusqlite::params![
+                                mount.blob_id(),
+                                reference_key,
+                                unsupported,
+                                serde_json::to_string(&fallback_origins)
+                                    .expect("fallback origins serialize")
+                            ],
+                            |row| {
+                                Ok((
+                                    row.get::<_, i64>(0)?,
+                                    row.get::<_, Option<i64>>(1)?,
+                                    row.get::<_, Option<i64>>(2)?,
+                                    row.get::<_, bool>(3)?,
+                                    row.get::<_, Option<i64>>(4)?,
+                                    row.get::<_, bool>(5)?,
+                                ))
+                            },
+                        )?;
+                        for row in rows {
+                            let (node, scope, next, seed, catalog, fallback) = row?;
+                            if catalog.is_none() {
+                                return Ok(BTreeSet::new());
+                            }
+                            let entry = nodes
+                                .entry(node)
+                                .or_insert_with(|| (scope, BTreeSet::new(), seed));
+                            if entry.0 != scope {
+                                return Ok(BTreeSet::new());
+                            }
+                            if let Some(next) = next {
+                                if fallback {
+                                    if fallback_nodes
+                                        .insert(next, node)
+                                        .is_some_and(|previous| previous != node)
+                                    {
+                                        return Ok(BTreeSet::new());
+                                    }
+                                } else {
+                                    entry.1.insert(next);
+                                }
+                            }
+                            entry.2 |= seed;
+                        }
+                        let seeds = nodes
+                            .iter()
+                            .filter_map(|(&node, data)| data.2.then_some(node))
+                            .collect::<Vec<_>>();
+                        if seeds.len() != 1 {
+                            return Ok(BTreeSet::new());
+                        }
+                        let mut current = seeds[0];
+                        let mut chain = Vec::new();
+                        let mut seen = BTreeSet::new();
+                        while let Some((scope, next, _)) = nodes.get(&current) {
+                            if !seen.insert(current) || next.len() > 1 {
+                                return Ok(BTreeSet::new());
+                            }
+                            chain.push((current, *scope));
+                            let Some(&following) = next.iter().next() else {
+                                break;
+                            };
+                            current = following;
+                        }
+                        let scope_at = |node: i64| -> Option<i64> {
+                            let node = fallback_nodes.get(&node).copied().unwrap_or(node);
+                            let position = chain.iter().position(|(key, _)| *key == node)?;
+                            chain[position..].iter().find_map(|(_, scope)| *scope)
+                        };
+                        let scopes = chain
+                            .iter()
+                            .filter_map(|(_, scope)| *scope)
+                            .collect::<Vec<_>>();
+                        let mut declarations = Vec::<(usize, i64)>::new();
+                        let mut imports = Vec::<(i64, bool)>::new();
+                        let mut statement = connection
+                            .prepare_cached(typed_rows::GENERATED_ITEM_ENCLOSING_BINDING_SQL)?;
+                        let rows = statement.query_map(
+                            rusqlite::params![
+                                mount.blob_id(),
+                                reference_key,
+                                serde_json::to_string(&target_keys).expect("target keys serialize")
+                            ],
+                            |row| {
+                                Ok((
+                                    row.get::<_, u8>(0)?,
+                                    row.get::<_, Option<usize>>(1)?,
+                                    row.get::<_, i64>(2)?,
+                                    row.get::<_, bool>(3)?,
+                                ))
+                            },
+                        )?;
+                        for row in rows {
+                            let (kind, target, node, glob) = row?;
+                            if !seen.contains(&node) && !fallback_nodes.contains_key(&node) {
+                                continue;
+                            }
+                            let Some(scope) = scope_at(node) else {
+                                return Ok(BTreeSet::new());
+                            };
+                            if kind == 0 {
+                                if let Some(target) = target {
+                                    declarations.push((target, scope));
+                                }
+                            } else {
+                                imports.push((scope, glob));
+                            }
+                        }
+                        let mut result = BTreeSet::<u32>::new();
+                        for (&reason, gap_heads) in &heads {
+                            let [gap_head] = gap_heads.as_slice() else {
+                                continue;
+                            };
+                            let Some(gap) = scope_at(*gap_head) else {
+                                continue;
+                            };
+                            let mut keep = false;
+                            for index in 0..targets.len() {
+                                let declaration_scopes = declarations
+                                    .iter()
+                                    .filter_map(|&(i, scope)| (i == index).then_some(scope))
+                                    .collect::<BTreeSet<_>>();
+                                if !declaration_scopes.is_empty() {
+                                    let binders =
+                                        declaration_scopes.into_iter().collect::<Vec<_>>();
+                                    if !generated_item_scope_proof(&scopes, &binders, gap) {
+                                        keep = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                // Imports are candidate paths, not proof that a
+                                // glob exports this target. An enclosing candidate
+                                // therefore still matters behind a nested glob.
+                                let Some(gap_position) =
+                                    scopes.iter().position(|scope| *scope == gap)
+                                else {
+                                    keep = true;
+                                    break;
+                                };
+                                if !generated_item_scope_proof(&scopes, &[gap], gap)
+                                    || imports.iter().any(|(scope, _)| {
+                                        !generated_item_scope_proof(&scopes, &[*scope], *scope)
+                                    })
+                                {
+                                    keep = true;
+                                    break;
+                                }
+                                if imports.iter().any(|(scope, glob)| *scope == gap && !glob) {
+                                    continue;
+                                }
+                                if imports.iter().any(|(scope, _)| {
+                                    scopes
+                                        .iter()
+                                        .position(|candidate| candidate == scope)
+                                        .is_none_or(|position| position >= gap_position)
+                                }) {
+                                    keep = true;
+                                    break;
+                                }
+                                if !imports.iter().any(|(_, glob)| !glob) {
+                                    keep = true;
+                                    break;
+                                }
+                            }
+                            if !keep {
+                                result.insert(reason);
+                            }
+                        }
+                        Ok(result)
+                    })?;
+                let Some(read) = read else { return Ok(None) };
+                for (reason, key) in reason_rows {
+                    if read.contains(&key) {
+                        discharged.insert(reason);
+                    }
+                }
+            }
+        }
+        Ok(Some(discharged))
     }
 
     fn named_argument_label_for_reference(
@@ -3904,10 +4259,9 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                 );
                 hash.field("source", &record.interior_digest);
                 hash.field("definition", &local.to_le_bytes());
-                let reason = self.context_identities.named_semantic(
+                let reason = self.context_identities.named_unaudited_semantic(
                     hash.finish(),
-                    "partial_type_written_parents_open",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PartialTypeWrittenParentsOpen,
                     &format!(
                         "{}: declaration {} is partial; other parts may supply written parents",
                         record.persisted_relative_path, local
@@ -4112,8 +4466,8 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
         definitions: &[SemanticId],
         cancellation: &CancellationToken,
     ) -> StoreResult<Vec<SemanticId>> {
-        // Most languages do not opt in. In particular, JVM/Rust/Go-only
-        // selections must not even read a mount for namespace classification.
+        // Most languages do not opt in. In particular, JVM/Rust-only
+        // selections without a provider do not read a mount for classification.
         if self.namespace_classifiers.is_empty() {
             return Ok(Vec::new());
         }
@@ -6037,7 +6391,7 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
             },
             typed_rows::CALLABLE_SIGNATURES_BY_DEFINITION_SQL,
             |context, row| {
-                let body: String = row.get(1)?;
+                let body: String = super::stored_json_column(row, 1)?;
                 Ok(SelectedTypedRow::new(
                     context.fragment,
                     typed_rows::decode_callable_signature(context, row.get(0)?, &body)?,
@@ -6238,7 +6592,7 @@ fn decode_rust_reference_context(
             SourceOccurrenceId::new(row.get(3)?),
             row.get::<_, Option<u32>>(4)?.map(SourceDeclarationId::new),
         )
-        .with_cfg_condition(rust_authority::decode_cfg(&row.get::<_, String>(5)?)),
+        .with_cfg_condition(rust_authority::decode_cfg(&row.get::<_, String>(5)?)?),
     ))
 }
 
@@ -6255,11 +6609,12 @@ fn decode_rust_declaration_authority(
             ResolutionSiteId::new(row.get(1)?),
             SourceDeclarationId::new(row.get(2)?),
             row.get::<_, Option<String>>(3)?
-                .map(|body| rust_authority::decode_visibility(&body)),
+                .map(|body| rust_authority::decode_visibility(&body))
+                .transpose()?,
             SourceOccurrenceId::new(row.get(4)?),
             row.get::<_, Option<u32>>(5)?.map(SourceDeclarationId::new),
         )
-        .with_cfg_condition(rust_authority::decode_cfg(&row.get::<_, String>(6)?))
+        .with_cfg_condition(rust_authority::decode_cfg(&row.get::<_, String>(6)?)?)
         .with_activation_reason(
             row.get::<_, Option<i64>>(7)?
                 .map(|key| context.semantic(key)),
@@ -6278,7 +6633,7 @@ fn decode_transfer(
     context: TypedRowContext,
     row: &Row<'_>,
 ) -> StoreResult<SelectedTypedRow<LoweredTypeTransfer>> {
-    let completion: Option<String> = row.get(7)?;
+    let completion: Option<String> = super::stored_json_column(row, 7)?;
     Ok(SelectedTypedRow::new(
         context.fragment,
         typed_rows::decode_type_transfer(
@@ -6300,8 +6655,8 @@ fn decode_intrinsic_seed(
     row: &Row<'_>,
 ) -> StoreResult<SelectedTypedRow<LoweredIntrinsicSeed>> {
     let spelling: String = row.get(2)?;
-    let possible_values: String = row.get(3)?;
-    let completion: Option<String> = row.get(4)?;
+    let possible_values: String = super::stored_json_column(row, 3)?;
+    let completion: Option<String> = super::stored_json_column(row, 4)?;
     Ok(SelectedTypedRow::new(
         context.fragment,
         typed_rows::decode_intrinsic_seed(
@@ -6494,27 +6849,34 @@ fn decode_deferred_member_owner(
     context: TypedRowContext,
     row: &Row<'_>,
 ) -> StoreResult<SelectedTypedRow<LoweredDeferredMemberOwner>> {
-    let body: String = row.get(2)?;
+    let body: String = super::stored_json_column(row, 2)?;
     Ok(SelectedTypedRow::new(
         context.fragment,
         typed_rows::decode_deferred_member_owner(context, row.get(0)?, row.get(1)?, &body)?,
     ))
 }
 
-fn decode_supertype(
+pub(super) fn decode_supertype(
     context: TypedRowContext,
     row: &Row<'_>,
 ) -> StoreResult<SelectedTypedRow<LoweredSupertypeProperty>> {
-    let frontier = context.semantic(row.get(2)?);
-    let arguments: Vec<i64> = serde_json::from_str(&row.get::<_, String>(5)?)
-        .map_err(|error| invalid_fact(format!("supertype arguments: {error}")))?;
+    use super::resolution_prepare::typed_rows::TypedBodyDecoder;
+    let frontier = context.checked_semantic(row.get(2)?)?;
+    let encoded: String = super::stored_json_column(row, 5)?;
+    let arguments: Vec<i64> = serde_json::from_str(&encoded)
+        .map_err(|error| StoreError::corrupt(format!("supertype arguments: {error}")))?;
     let arguments = arguments
         .into_iter()
         .enumerate()
         .map(|(position, argument)| {
-            LoweredDeclaredTypeArgument::new(frontier, position as u32, context.semantic(argument))
+            Ok(LoweredDeclaredTypeArgument::new(
+                frontier,
+                u32::try_from(position)
+                    .map_err(|_| StoreError::corrupt("too many supertype arguments"))?,
+                context.checked_semantic(argument)?,
+            ))
         })
-        .collect::<Vec<_>>();
+        .collect::<StoreResult<Vec<_>>>()?;
     let property = LoweredSupertypeProperty::from_source(
         typed_rows::decode_supertype(
             context,
@@ -6534,10 +6896,10 @@ fn decode_call_obligation(
     context: TypedRowContext,
     row: &Row<'_>,
 ) -> StoreResult<SelectedTypedRow<LoweredCallApplicabilityObligation>> {
-    let arguments: String = row.get(6)?;
-    let rules: String = row.get(7)?;
-    let completion: Option<String> = row.get(8)?;
-    let type_arguments: String = row.get(9)?;
+    let arguments: String = super::stored_json_column(row, 6)?;
+    let rules: String = super::stored_json_column(row, 7)?;
+    let completion: Option<String> = super::stored_json_column(row, 8)?;
+    let type_arguments: String = super::stored_json_column(row, 9)?;
     Ok(SelectedTypedRow::new(
         context.fragment,
         typed_rows::decode_call_obligation(
@@ -7581,7 +7943,7 @@ mod guard_mutation_plan_tests {
                 let unhinted = PYTHON_GUARD_DYNAMIC_WRITES_SQL.replace("INDEXED BY python_member_operations_any_writes", "");
                 let unindexed = conn.prepare(&unhinted).unwrap().query_map(rusqlite::params!["[]", "[]"], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,Option<i64>>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
                 assert_eq!(indexed,unindexed);
-                conn.execute_batch(include_str!("../../../../bifrost-core/migrations/cache/0418-python-member-any-writes.sql")).unwrap();
+                brokk_bifrost_core::cache_db::test_install_schema_objects(conn, &["python_member_operations_any_writes"]);
             }
         });
     }

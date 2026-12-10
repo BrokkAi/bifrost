@@ -35,7 +35,7 @@ use brokk_bifrost_core::analyzer::parsed_file::ParsedFile;
 use brokk_bifrost_core::analyzer::scala_facts::ScalaTypeExpressionPath;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use brokk_bifrost_jvm::scala::supertypes::{ScalaSupertypeLookupPath, scala_type_lookup_segments};
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::{
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::{
     CsmiCollectionFlowBoundaryRoot, CsmiCollectionFlowEntryComponent, CsmiCollectionFlowInvocation,
     CsmiCollectionFlowKind, CsmiCollectionFlowPayload, CsmiCollectionFlowRoot,
     CsmiCollectionFlowShape, CsmiCollectionFlowSubstitution, CsmiCollectionFlowTiming,
@@ -45,10 +45,10 @@ use brokk_bifrost_semantic::analyzer::semantic_model::csmi::{
     CsmiOutputResultRoot, CsmiParameterRootRole, CsmiProjection, CsmiProjectionStep,
     CsmiReceiverRootRole, CsmiResultRootRole, CsmiTypeExpression,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::{
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::{
     MemberIdentity, member_declaration_id,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
 use tree_sitter::Node;
 
 pub(super) const SCALA_MUTABLE_MAP: &str = "scala.collection.mutable.Map";
@@ -489,6 +489,7 @@ pub(super) struct ScalaCollectionProducts {
     /// globally partial, and the overlay binds a call to a partial owner only
     /// through a complete family.
     pub(super) complete_families: Vec<String>,
+    pub(super) semantic_loss: bool,
 }
 
 pub(super) fn scala_standard_collection_contracts(
@@ -501,6 +502,7 @@ pub(super) fn scala_standard_collection_contracts(
         members: Vec::new(),
         flows: Vec::new(),
         complete_families: Vec::new(),
+        semantic_loss: false,
     };
     let names = ArtifactNames::new(types, scopes);
     let Some(map) = names
@@ -537,6 +539,11 @@ pub(super) fn scala_standard_collection_contracts(
         };
         if let Some(flow) = protocol_flow(&member, map, Completeness::Partial) {
             products.flows.push(flow);
+        } else {
+            unproven.push((
+                format!("{SCALA_MUTABLE_MAP}.{name}"),
+                "the protocol member has no representable contract".to_owned(),
+            ));
         }
     }
 
@@ -580,6 +587,7 @@ pub(super) fn scala_standard_collection_contracts(
             "the artifact has no two-parameter HashMap class".to_owned(),
         )),
     }
+    products.semantic_loss = !unproven.is_empty();
     for (declaration, reason) in unproven {
         diagnostics.warning_for_declaration(
             "scala.collection_flow.unproven",
@@ -785,6 +793,8 @@ fn inherited_member(
         parameter_types: &parameter_types,
         parameter_variadics: &parameter_variadics,
         extension_receiver: member.extension_receiver.as_ref(),
+        method_type_parameters: &[],
+        type_parameter_bounds: &[],
         return_type: signature.returns.as_ref(),
     });
     projected.owner = map.id.clone();
@@ -1036,6 +1046,8 @@ fn map_factory_member(
         parameter_types: &[entry],
         parameter_variadics: &[true],
         extension_receiver: None,
+        method_type_parameters: &[],
+        type_parameter_bounds: &[],
         return_type: Some(&returns),
     });
     Some(MemberFact {
@@ -1091,7 +1103,7 @@ fn keyed_shape(key: &str, value: &str) -> CsmiCollectionFlowShape {
 }
 
 fn collection_value_shape(parameter: &str) -> CsmiCollectionFlowShape {
-    brokk_bifrost_semantic::analyzer::semantic_model::csmi::collection_value_shape(&format!(
+    brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::collection_value_shape(&format!(
         "type-parameter.{parameter}"
     ))
 }
@@ -1143,7 +1155,7 @@ fn map_apply_flow(
     value_parameter: &str,
 ) -> CsmiCollectionFlowPayload {
     let mut source_projection =
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::entry_parameter_projection(0);
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::entry_parameter_projection(0);
     source_projection.steps.push(CsmiProjectionStep {
         kind: "entry-value".to_owned(),
         args: None,
@@ -1183,6 +1195,7 @@ fn map_apply_flow(
             },
         }],
         invocations: Vec::new(),
+        sequence_effect: None,
     }
 }
 
@@ -1193,7 +1206,7 @@ fn map_update_flow(
     value_parameter: &str,
 ) -> CsmiCollectionFlowPayload {
     let mut destination_projection =
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::entry_parameter_projection(0);
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::entry_parameter_projection(0);
     destination_projection.steps.push(CsmiProjectionStep {
         kind: "entry-value".to_owned(),
         args: None,
@@ -1237,6 +1250,7 @@ fn map_update_flow(
             },
         }],
         invocations: Vec::new(),
+        sequence_effect: None,
     }
 }
 
@@ -1291,7 +1305,7 @@ fn map_foreach_flow(
                 ],
             }],
             arguments: vec![
-                brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowArgument {
+                brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowArgument {
                     source: CsmiInputLocation {
                         root: input_receiver_root(),
                         projection: Some(entry_all_projection()),
@@ -1301,6 +1315,7 @@ fn map_foreach_flow(
             ],
             timing: CsmiCollectionFlowTiming::DuringCall,
         }],
+        sequence_effect: None,
     }
 }
 

@@ -52,6 +52,7 @@ def caller():
             .build();
         let file = project.file("decorators.py");
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_python_resolution(&analyzer);
         let cancellation = CancellationToken::default();
         let mut materialization_budget = crate::analyzer::semantic::SemanticBudget::default();
         let artifact = analyzer
@@ -224,6 +225,7 @@ def caller():
             .file("app.py", "class Item:\n    def __init__(self):\n        return None\ndef caller():\n    return Item()\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_python_resolution(&analyzer);
         let cancellation = CancellationToken::default();
         let mut budget = crate::analyzer::semantic::SemanticBudget::default();
         let artifact = analyzer

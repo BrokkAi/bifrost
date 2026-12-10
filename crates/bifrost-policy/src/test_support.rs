@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use brokk_bifrost_rql::structural::{CodeQuery, SCHEMA_VERSION};
+use brokk_bifrost_rql_api::query::{CodeQuery, SCHEMA_VERSION};
 
 use crate::catalog::{CatalogRegistryLimits, TaintCatalogRegistry};
 use crate::cvss::{CvssEvidenceBasis, CvssEvidenceContentHash, CvssMetricEvidence};
@@ -286,6 +286,7 @@ fn rust_dependency_snapshot(
     let evidences = versions
         .iter()
         .map(|version| SemanticModelActivationEvidence {
+            authored_block: None,
             language: "rust".to_owned(),
             ecosystem: "cargo".to_owned(),
             package: Some(CatalogCoordinate {
@@ -376,6 +377,7 @@ pub(crate) fn report_with_run_completion(
     let policy = registry.policies().next().expect("one policy");
     let descriptor = PolicyRuleDescriptor::from_loaded(policy);
     let run = PolicyRun::try_new(
+        None,
         policy.definition().metadata.id.clone(),
         policy.semantic_hash(),
         policy.definition().analysis.analysis_type(),
@@ -620,4 +622,29 @@ pub(crate) fn typestate_policy_source(id: &str, name: &str) -> String {
                   :on (normal-procedure-exit :scope analysis-root)
                   :expected-states [closed])])))"#
     )
+}
+
+/// Ensure the persisted semantic IR a direct-composition test fixture reads.
+///
+/// A2's guard assertions fail loudly when a test bypasses the coordinator's
+/// choke point, so every fixture that materializes program semantics or drives
+/// a composition provider itself prepares the IR first. Ephemeral workspaces
+/// publish into their own in-memory store.
+pub(crate) fn ensure_test_semantic_ir(
+    workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
+) {
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let cancellation = brokk_bifrost_analysis::CancellationToken::default();
+    match workspace.ensure_resolution_for_languages(&languages, &cancellation, &cancellation) {
+        Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)) => {}
+        other => panic!("fixture resolution was not ready: {other:?}"),
+    }
+    match workspace.ensure_semantic_ir_for_languages(&languages, &cancellation, &cancellation) {
+        Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)) => {}
+        other => panic!("fixture semantic IR was not ready: {other:?}"),
+    }
 }

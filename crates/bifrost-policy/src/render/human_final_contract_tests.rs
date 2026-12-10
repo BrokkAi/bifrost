@@ -86,6 +86,7 @@ fn changed_run(
     diagnostics: Vec<PolicyDiagnostic>,
 ) -> PolicyRun {
     PolicyRun::try_new(
+        None,
         source.policy_id().clone(),
         source.policy_hash(),
         source.analysis_type(),
@@ -145,6 +146,7 @@ fn authored_proof_names_model_content_and_first_reference() {
     )
     .unwrap();
     let run = PolicyRun::try_new(
+        None,
         run.policy_id().clone(),
         run.policy_hash(),
         run.analysis_type(),

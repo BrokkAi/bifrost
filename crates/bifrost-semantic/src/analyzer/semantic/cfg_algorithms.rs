@@ -1,12 +1,12 @@
 //! Stack-safe, request-bounded algorithms over immutable dense control-flow graphs.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
 use crate::analyzer::semantic::ControlEdgeId;
 
-use crate::analyzer::semantic::ProcedureSemantics;
+use crate::analyzer::semantic::{ProcedureBody, ProcedureSemantics};
 
 use crate::analyzer::semantic::ProgramPointId;
 
@@ -80,6 +80,120 @@ pub trait DenseBidirectionalGraph {
         node: Self::Node,
     ) -> impl DoubleEndedIterator<Item = (Self::Edge, Self::Node)> + ExactSizeIterator + '_;
     fn edge_endpoints(&self, edge: Self::Edge) -> Option<(Self::Node, Self::Node)>;
+}
+
+/// Content-only constant-guard exclusions and the points lost because of them.
+/// Structurally disconnected points are deliberately not classified as dead.
+/// A procedure with no excluded edge keeps both sets empty, so guard-free
+/// procedures pay no per-point or per-edge storage.
+#[derive(Debug, Clone)]
+pub struct ProcedureFeasibility {
+    excluded: Vec<bool>,
+    dead: Vec<bool>,
+}
+
+impl ProcedureFeasibility {
+    pub fn new(procedure: &ProcedureSemantics) -> Self {
+        let mut infeasible = procedure
+            .guard_facts()
+            .iter()
+            .filter_map(|guard| Some((guard.point, guard.infeasible_edge()?)))
+            .peekable();
+        if infeasible.peek().is_none() {
+            return Self {
+                excluded: Vec::new(),
+                dead: Vec::new(),
+            };
+        }
+        // A guard arm is a (target, kind) successor of the guard point, frozen
+        // to the first matching row. Parallel rows that differ only in source
+        // or evidence belong to the same impossible arm, so exclude them all.
+        let mut excluded = vec![false; procedure.control_edges().len()];
+        for (point, arm) in infeasible {
+            let (_, arm) = procedure
+                .successor_edges(point)
+                .find(|(id, _)| *id == arm)
+                .expect("a frozen guard arm is an outgoing edge of its guard point");
+            for (id, edge) in procedure.successor_edges(point) {
+                if edge.target_point == arm.target_point && edge.kind == arm.kind {
+                    excluded[id.index()] = true;
+                }
+            }
+        }
+        let mut dead = vec![false; procedure.points().len()];
+        {
+            let cancellation = CancellationToken::new();
+            let mut budget = CfgAlgorithmBudget::default();
+            let mut request = CfgAlgorithmRequest::new(&mut budget, &cancellation);
+            let before = forward_reachability(procedure, procedure.entry_point(), &mut request)
+                .expect("validated graph and unlimited reachability budget");
+            let after = forward_reachability_with_filtered_successors(
+                procedure,
+                procedure.entry_point(),
+                |_| true,
+                |edge| !excluded[edge.index()],
+                |_| (&[], &[]),
+                &mut request,
+            )
+            .expect("validated graph and unlimited reachability budget");
+            for (index, (before, after)) in before
+                .membership()
+                .iter()
+                .zip(after.membership())
+                .enumerate()
+            {
+                dead[index] = *before && !*after;
+            }
+        }
+        Self { excluded, dead }
+    }
+
+    pub fn excludes_edge(&self, edge: ControlEdgeId) -> bool {
+        !self.excluded.is_empty() && self.excluded[edge.index()]
+    }
+
+    pub fn is_dead(&self, point: ProgramPointId) -> bool {
+        !self.dead.is_empty() && self.dead[point.index()]
+    }
+
+    /// A synthetic call continuation may replace several parallel local edges.
+    /// Keep it if any matching edge survives both independently sourced proofs.
+    /// With no matching row, preserve the provider's continuation as before.
+    pub fn allows_continuation(
+        &self,
+        procedure: &ProcedureSemantics,
+        source: ProgramPointId,
+        target: ProgramPointId,
+        kind: crate::analyzer::semantic::ControlEdgeKind,
+        provider_excluded: &[ControlEdgeId],
+    ) -> bool {
+        let mut found = false;
+        for (id, edge) in procedure.successor_edges(source) {
+            if edge.target_point == target && edge.kind == kind {
+                found = true;
+                if !self.excludes_edge(id) && !provider_excluded.contains(&id) {
+                    return true;
+                }
+            }
+        }
+        !found
+    }
+
+    pub fn excluded_edges(&self) -> impl Iterator<Item = ControlEdgeId> + '_ {
+        self.excluded
+            .iter()
+            .enumerate()
+            .filter(|(_, excluded)| **excluded)
+            .map(|(index, _)| ControlEdgeId::try_from_index(index).expect("validated edge index"))
+    }
+
+    pub fn dead_points(&self) -> impl Iterator<Item = ProgramPointId> + '_ {
+        self.dead
+            .iter()
+            .enumerate()
+            .filter(|(_, dead)| **dead)
+            .map(|(index, _)| ProgramPointId::try_from_index(index).expect("validated point index"))
+    }
 }
 
 /// A procedure-local view that excludes proven infeasible control edges.
@@ -264,7 +378,7 @@ impl DenseBidirectionalGraph for DenseUsizeGraph {
     }
 }
 
-impl DenseBidirectionalGraph for ProcedureSemantics {
+impl DenseBidirectionalGraph for ProcedureBody {
     type Node = ProgramPointId;
     type Edge = ControlEdgeId;
 
@@ -300,6 +414,42 @@ impl DenseBidirectionalGraph for ProcedureSemantics {
     fn edge_endpoints(&self, edge: Self::Edge) -> Option<(Self::Node, Self::Node)> {
         self.control_edge(edge)
             .map(|edge| (edge.source_point, edge.target_point))
+    }
+}
+
+/// A procedure with its attached alternate is the same graph as its shared rows.
+impl DenseBidirectionalGraph for ProcedureSemantics {
+    type Node = ProgramPointId;
+    type Edge = ControlEdgeId;
+
+    fn node_count(&self) -> usize {
+        DenseBidirectionalGraph::node_count(&**self)
+    }
+
+    fn node_at(&self, index: usize) -> Option<Self::Node> {
+        DenseBidirectionalGraph::node_at(&**self, index)
+    }
+
+    fn node_index(&self, node: Self::Node) -> Option<usize> {
+        DenseBidirectionalGraph::node_index(&**self, node)
+    }
+
+    fn successors(
+        &self,
+        node: Self::Node,
+    ) -> impl DoubleEndedIterator<Item = (Self::Edge, Self::Node)> + ExactSizeIterator + '_ {
+        DenseBidirectionalGraph::successors(&**self, node)
+    }
+
+    fn predecessors(
+        &self,
+        node: Self::Node,
+    ) -> impl DoubleEndedIterator<Item = (Self::Edge, Self::Node)> + ExactSizeIterator + '_ {
+        DenseBidirectionalGraph::predecessors(&**self, node)
+    }
+
+    fn edge_endpoints(&self, edge: Self::Edge) -> Option<(Self::Node, Self::Node)> {
+        DenseBidirectionalGraph::edge_endpoints(&**self, edge)
     }
 }
 
@@ -604,6 +754,43 @@ where
     )
 }
 
+/// Fallible forward closure of popped nodes whose continuation is proven.
+/// Callback errors stop the traversal.
+pub fn try_forward_reachability_with_filtered_successors<'a, G, E>(
+    graph: &G,
+    start: G::Node,
+    continue_from: &mut impl FnMut(G::Node) -> Result<bool, E>,
+    edge_allowed: impl Fn(G::Edge) -> bool,
+    added_successors: impl Fn(G::Node) -> (&'a [G::Node], &'a [G::Node]),
+    request: &mut CfgAlgorithmRequest<'_>,
+) -> Result<Reachability<G::Node>, TryReachabilityError<G::Node, E>>
+where
+    G: DenseBidirectionalGraph,
+    G::Node: 'a,
+{
+    let mut proven = vec![false; graph.node_count()];
+    let mut reachable = try_reachability(
+        graph,
+        [start],
+        Direction::Forward,
+        &|_| false,
+        &mut |node| {
+            let result = continue_from(node)?;
+            if result {
+                proven[graph
+                    .node_index(node)
+                    .expect("visited node belongs to graph")] = true;
+            }
+            Ok(result)
+        },
+        &edge_allowed,
+        &added_successors,
+        request,
+    )?;
+    reachable.membership = proven.into_boxed_slice();
+    Ok(reachable)
+}
+
 pub fn reverse_reachability<G>(
     graph: &G,
     start: G::Node,
@@ -653,7 +840,99 @@ where
     )
 }
 
-// Keep all traversals in this one budgeted walker, including proven-edge closure.
+/// Reusable scratch for repeated reachability questions with changing barriers.
+/// Each question visits at most the graph's nodes and edges; epoch stamps avoid
+/// clearing a graph-sized membership array for every short successful question.
+#[derive(Default)]
+pub struct ReachabilityScratch {
+    visited: Vec<u32>,
+    epoch: u32,
+    pending: Vec<usize>,
+}
+
+impl ReachabilityScratch {
+    pub fn reaches_avoiding<G: DenseBidirectionalGraph>(
+        &mut self,
+        graph: &G,
+        start: G::Node,
+        target: G::Node,
+        avoid: impl Fn(G::Node) -> bool,
+        request: &mut CfgAlgorithmRequest<'_>,
+    ) -> Result<bool, CfgAlgorithmError<G::Node>> {
+        request.checkpoint()?;
+        graph
+            .node_index(start)
+            .ok_or(CfgAlgorithmError::InvalidNode(start))?;
+        graph
+            .node_index(target)
+            .ok_or(CfgAlgorithmError::InvalidNode(target))?;
+        if avoid(target) {
+            return Ok(false);
+        }
+        self.reaches_matching_avoiding(graph, start, |node| node == target, avoid, request)
+    }
+
+    /// Stop at any matching node without expanding its successors.
+    pub fn reaches_matching_avoiding<G: DenseBidirectionalGraph>(
+        &mut self,
+        graph: &G,
+        start: G::Node,
+        matches: impl Fn(G::Node) -> bool,
+        avoid: impl Fn(G::Node) -> bool,
+        request: &mut CfgAlgorithmRequest<'_>,
+    ) -> Result<bool, CfgAlgorithmError<G::Node>> {
+        request.checkpoint()?;
+        let start_index = graph
+            .node_index(start)
+            .ok_or(CfgAlgorithmError::InvalidNode(start))?;
+        if self.visited.len() != graph.node_count() {
+            self.visited.resize(graph.node_count(), 0);
+            self.visited.fill(0);
+            self.epoch = 0;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.visited.fill(0);
+            self.epoch = 1;
+        }
+        self.pending.clear();
+        if avoid(start) {
+            return Ok(false);
+        }
+        if matches(start) {
+            return Ok(true);
+        }
+        self.visited[start_index] = self.epoch;
+        self.pending.push(start_index);
+        let mut cursor = 0;
+        while cursor < self.pending.len() {
+            let node = graph
+                .node_at(self.pending[cursor])
+                .expect("validated dense node index");
+            cursor += 1;
+            request.visit_node()?;
+            for (_, next) in graph.successors(node) {
+                request.visit_edge()?;
+                if avoid(next) {
+                    continue;
+                }
+                let index = graph
+                    .node_index(next)
+                    .expect("graph successor belongs to graph");
+                if matches(next) {
+                    return Ok(true);
+                }
+                if self.visited[index] != self.epoch {
+                    self.visited[index] = self.epoch;
+                    self.pending.push(index);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+// Full closure traversals share this walker, including proven-edge closure.
 #[allow(clippy::too_many_arguments)]
 fn reachability<'a, G>(
     graph: &G,
@@ -665,6 +944,49 @@ fn reachability<'a, G>(
     added_successors: &impl Fn(G::Node) -> (&'a [G::Node], &'a [G::Node]),
     request: &mut CfgAlgorithmRequest<'_>,
 ) -> Result<Reachability<G::Node>, CfgAlgorithmError<G::Node>>
+where
+    G: DenseBidirectionalGraph,
+    G::Node: 'a,
+{
+    match try_reachability(
+        graph,
+        starts,
+        direction,
+        avoid,
+        &mut |node| Ok::<_, std::convert::Infallible>(continue_from(node)),
+        edge_allowed,
+        added_successors,
+        request,
+    ) {
+        Ok(result) => Ok(result),
+        Err(TryReachabilityError::Algorithm(error)) => Err(error),
+        Err(TryReachabilityError::Callback(never)) => match never {},
+    }
+}
+
+#[derive(Debug)]
+pub enum TryReachabilityError<N, E> {
+    Algorithm(CfgAlgorithmError<N>),
+    Callback(E),
+}
+
+impl<N, E> From<CfgAlgorithmError<N>> for TryReachabilityError<N, E> {
+    fn from(error: CfgAlgorithmError<N>) -> Self {
+        Self::Algorithm(error)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_reachability<'a, G, E>(
+    graph: &G,
+    starts: impl IntoIterator<Item = G::Node>,
+    direction: Direction,
+    avoid: &impl Fn(G::Node) -> bool,
+    continue_from: &mut impl FnMut(G::Node) -> Result<bool, E>,
+    edge_allowed: &impl Fn(G::Edge) -> bool,
+    added_successors: &impl Fn(G::Node) -> (&'a [G::Node], &'a [G::Node]),
+    request: &mut CfgAlgorithmRequest<'_>,
+) -> Result<Reachability<G::Node>, TryReachabilityError<G::Node, E>>
 where
     G: DenseBidirectionalGraph,
     G::Node: 'a,
@@ -686,7 +1008,7 @@ where
 
     while let Some(node) = stack.pop() {
         request.checkpoint()?;
-        if !continue_from(node) {
+        if !continue_from(node).map_err(TryReachabilityError::Callback)? {
             continue;
         }
         match direction {
@@ -1932,6 +2254,13 @@ pub struct ReachingSets {
 }
 
 impl ReachingSets {
+    /// Allocator-rounded owned dataflow storage.
+    pub fn allocated_heap_bytes(&self) -> usize {
+        brokk_bifrost_core::allocation_size::allocation_size(std::mem::size_of_val(
+            &*self.entry_sets,
+        ))
+    }
+
     pub fn reaches_in(&self, node_index: usize, definition: usize) -> bool {
         assert!(
             node_index < self.node_count,
@@ -2062,9 +2391,7 @@ pub struct LiveValueSets(ReachingSets);
 impl LiveValueSets {
     /// Allocator-rounded owned dataflow storage.
     pub fn allocated_heap_bytes(&self) -> usize {
-        brokk_bifrost_core::allocation_size::allocation_size(std::mem::size_of_val(
-            &*self.0.entry_sets,
-        ))
+        self.0.allocated_heap_bytes()
     }
 
     pub fn live_in(&self, node_index: usize, value: usize) -> bool {
@@ -2134,6 +2461,33 @@ where
     }))
 }
 
+/// Append every structured value a guard predicate reads to `values`.
+///
+/// The subject is a separate [`GuardFact`](crate::analyzer::semantic::GuardFact)
+/// field and is not appended; callers that need the whole read set add it
+/// themselves. Predicates that read no value append nothing.
+pub fn guard_predicate_values(
+    predicate: &crate::analyzer::semantic::GuardPredicate,
+    values: &mut Vec<crate::analyzer::semantic::ValueId>,
+) {
+    use crate::analyzer::semantic::GuardPredicate;
+    match predicate {
+        GuardPredicate::ConstantEquality { constant, .. }
+        | GuardPredicate::OrderedIntegerComparison { constant, .. }
+        | GuardPredicate::OrderedFloatComparison { constant, .. } => values.push(*constant),
+        GuardPredicate::InstanceOf { value, classes }
+        | GuardPredicate::ExactClass { value, classes, .. } => values.extend([*value, *classes]),
+        GuardPredicate::HasMember { value, member } => values.extend([*value, *member]),
+        GuardPredicate::ValueEquality { left, right, .. }
+        | GuardPredicate::ValueOrdering { left, right, .. } => values.extend([*left, *right]),
+        GuardPredicate::Truthy { value } => values.push(*value),
+        GuardPredicate::ConstantBoolean { .. }
+        | GuardPredicate::NullComparison { .. }
+        | GuardPredicate::NanComparison { .. }
+        | GuardPredicate::Opaque { .. } => {}
+    }
+}
+
 /// Construct ordered use/def facts from the IR, without consulting source text.
 /// New effect variants must specify their operand behavior here.
 pub fn value_liveness_facts(
@@ -2141,18 +2495,44 @@ pub fn value_liveness_facts(
     request: &mut CfgAlgorithmRequest<'_>,
 ) -> AlgorithmResult<GenKillFacts, ProgramPointId> {
     use crate::analyzer::semantic::{
-        CaptureSource, GuardPredicate, SemanticEffect, SynchronizationPayload,
+        CallContinuationKind, CaptureSource, SemanticEffect, SynchronizationPayload,
     };
     request.checkpoint()?;
     let mut facts = GenKillFacts::new(procedure.points().len(), procedure.values().len());
     // Keep every IR-described receiver alternative alive at invocation. A
     // callee-value index avoids a whole-procedure selection scan per call;
     // retaining alternatives without dominance filtering is conservative.
+    let mut allocation_definitions = HashMap::<_, HashSet<_>>::new();
+    for allocation in procedure.allocations() {
+        request.visit_node()?;
+        allocation_definitions
+            .entry(allocation.point)
+            .or_default()
+            .insert(allocation.result);
+    }
     let mut receiver_hints = vec![Vec::new(); procedure.values().len()];
     for point in procedure.points() {
         request.visit_node()?;
         for event in &point.events {
             request.visit_node()?;
+            // A call publishes its normal results before its continuation.
+            // Remove overlapping allocation definitions in this existing pass
+            // so event order does not affect the liveness facts below.
+            if let SemanticEffect::CallContinuation {
+                call_site,
+                kind: CallContinuationKind::Normal,
+            } = &event.effect
+                && let Some(results) = allocation_definitions.get_mut(&point.id)
+            {
+                for result in procedure
+                    .call_site(*call_site)
+                    .expect("validated call")
+                    .normal_result_values()
+                {
+                    request.visit_node()?;
+                    results.remove(&result);
+                }
+            }
             if let SemanticEffect::CallableCreation { result, callable }
             | SemanticEffect::CallableReference { result, callable } = &event.effect
             {
@@ -2203,12 +2583,17 @@ pub fn value_liveness_facts(
                 }
                 SemanticEffect::ValueUse { value, .. } => uses.push(*value),
                 SemanticEffect::Allocation { allocation } => {
-                    definitions.push(
-                        procedure
-                            .allocation(*allocation)
-                            .expect("validated allocation")
-                            .result,
-                    );
+                    let result = procedure
+                        .allocation(*allocation)
+                        .expect("validated allocation")
+                        .result;
+                    // The first pass resolved the results this point returns
+                    // normally. An allocation that repeats one of them does not
+                    // define the value again on the continuation; every other
+                    // allocation still defines its result.
+                    if allocation_definitions[&point.id].contains(&result) {
+                        definitions.push(result);
+                    }
                 }
                 SemanticEffect::MemoryLoad {
                     location, result, ..
@@ -2285,21 +2670,7 @@ pub fn value_liveness_facts(
         request.visit_node()?;
         uses.clear();
         uses.extend(guard.subject);
-        match guard.predicate {
-            GuardPredicate::ConstantEquality { constant, .. }
-            | GuardPredicate::OrderedIntegerComparison { constant, .. }
-            | GuardPredicate::OrderedFloatComparison { constant, .. } => uses.push(constant),
-            GuardPredicate::InstanceOf { value, classes }
-            | GuardPredicate::ExactClass { value, classes, .. } => uses.extend([value, classes]),
-            GuardPredicate::HasMember { value, member } => uses.extend([value, member]),
-            GuardPredicate::ValueEquality { left, right, .. }
-            | GuardPredicate::ValueOrdering { left, right, .. } => uses.extend([left, right]),
-            GuardPredicate::Truthy { value } => uses.push(value),
-            GuardPredicate::ConstantBoolean { .. }
-            | GuardPredicate::NullComparison { .. }
-            | GuardPredicate::NanComparison { .. }
-            | GuardPredicate::Opaque { .. } => {}
-        }
+        guard_predicate_values(&guard.predicate, &mut uses);
         for value in &uses {
             request.visit_node()?;
             facts.record_generated(guard.point.index(), value.index());
@@ -2318,7 +2689,13 @@ pub fn value_liveness_facts(
     Ok(facts)
 }
 
-fn location_value_uses(
+/// Append every structured value a memory location's own address computation
+/// reads: the field or property base, the index base and index, the
+/// dereference address, or the lexical/captured binding.
+///
+/// The location must be validated; an unresolvable location is the caller's
+/// decision, not this helper's.
+pub fn location_value_uses(
     procedure: &ProcedureSemantics,
     location: crate::analyzer::semantic::MemoryLocationId,
     uses: &mut Vec<crate::analyzer::semantic::ValueId>,
@@ -2501,6 +2878,28 @@ mod tests {
         cancellation: &'request CancellationToken,
     ) -> CfgAlgorithmRequest<'request> {
         CfgAlgorithmRequest::new(budget, cancellation)
+    }
+
+    #[test]
+    fn fallible_certain_walk_excludes_barrier_and_unvisited_nodes() {
+        let graph = TestGraph::new(4, &[(0, 1, 0), (1, 2, 0), (2, 3, 0)]);
+        let cancellation = CancellationToken::default();
+        let mut budget = CfgAlgorithmBudget::uniform(100);
+        let mut visited = Vec::new();
+        let proven = try_forward_reachability_with_filtered_successors(
+            &graph,
+            0,
+            &mut |node| {
+                visited.push(node);
+                Ok::<_, ()>(node != 1)
+            },
+            |_| true,
+            |_| (&[], &[]),
+            &mut request(&mut budget, &cancellation),
+        )
+        .unwrap();
+        assert_eq!(visited, vec![0, 1]);
+        assert_eq!(proven.iter(&graph).collect::<Vec<_>>(), vec![0]);
     }
 
     #[test]
@@ -3162,8 +3561,18 @@ mod tests {
 }
 #[cfg(test)]
 mod liveness_tests {
+    use std::sync::Arc;
+
+    use brokk_bifrost_core::cancellation::CancellationToken;
+
+    use crate::analyzer::semantic::*;
+
     use super::test_support::SyntheticGraph;
-    use super::*;
+
+    use super::{
+        CfgAlgorithmBudget, CfgAlgorithmError, CfgAlgorithmRequest, GenKillFacts, LiveValueSets,
+        live_values, value_liveness_facts,
+    };
 
     #[test]
     fn live_values_preserves_loop_back_edge_and_exception_only_uses() {
@@ -3220,6 +3629,359 @@ mod liveness_tests {
                 &mut CfgAlgorithmRequest::new(&mut budget, &cancellation)
             ),
             Err(CfgAlgorithmError::ExceededBudget(_))
+        ));
+    }
+
+    const SOURCE: SourceMappingId = SourceMappingId::new(0);
+    const EVIDENCE: EvidenceId = EvidenceId::new(0);
+
+    fn anchor(start: u32) -> SourceAnchor {
+        SourceAnchor::new(
+            SourceSpan::new(
+                SourcePosition::new(start, 0, start),
+                SourcePosition::new(start + 1, 0, start + 1),
+            )
+            .expect("fixture source span"),
+            0,
+        )
+    }
+
+    fn semantic_value(id: u32, kind: SemanticValueKind) -> SemanticValue {
+        SemanticValue {
+            actual_borrow: Default::default(),
+            static_type_origin: None,
+            static_type_class: Default::default(),
+            id: ValueId::new(id),
+            kind,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    fn event(effect: SemanticEffect) -> SemanticEvent {
+        SemanticEvent::new(effect, SOURCE, EVIDENCE)
+    }
+
+    struct ContinuationFixture {
+        artifact: Arc<SemanticArtifact>,
+        invoke: ProgramPointId,
+        continuation: ProgramPointId,
+        normal_exit: ProgramPointId,
+    }
+
+    fn fixture_point(id: u32, events: Vec<SemanticEvent>) -> ProgramPoint {
+        ProgramPoint {
+            id: ProgramPointId::new(id),
+            block: BlockId::new(0),
+            events: events.into_boxed_slice(),
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    fn fixture_allocation(id: u32, point: ProgramPointId, result: ValueId) -> AllocationSite {
+        AllocationSite {
+            id: AllocationId::new(id),
+            point,
+            result,
+            kind: AllocationKind::Object,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    fn fixture_edge(
+        source_point: ProgramPointId,
+        target_point: ProgramPointId,
+        kind: ControlEdgeKind,
+    ) -> ControlEdge {
+        ControlEdge {
+            source_point,
+            target_point,
+            kind,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    /// A call whose result is allocated again on its normal continuation,
+    /// alongside an unrelated allocation there that the normal exit reads.
+    ///
+    /// ```text
+    /// entry -> invoke -normal-> continuation -normal-> normal exit
+    ///             \
+    ///              -exceptional-> exceptional exit
+    /// ```
+    fn continuation_fixture(
+        uses_constructed: bool,
+        allocation_before_continuation: bool,
+    ) -> ContinuationFixture {
+        let mount = WorkspaceMountId::hash_bytes(b"continuation-liveness");
+        let path = WorkspaceRelativePath::try_from_path(std::path::Path::new("Continuation.java"))
+            .expect("fixture path");
+        let language =
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Java);
+        let key = SemanticArtifactKey::new(
+            mount,
+            path.clone(),
+            language,
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"continuation-liveness"),
+            },
+            AdapterSemanticsVersion::new(
+                "continuation-liveness",
+                StableDigest::sha256(b"continuation-liveness"),
+            )
+            .expect("fixture adapter name"),
+            SemanticIrVersion::current(),
+            ConfigurationFingerprint::hash_bytes(b"continuation-liveness"),
+            DependencyFingerprint::hash_bytes(b"continuation-liveness"),
+        );
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(
+                DeclarationSegmentKind::File,
+                "Continuation.java",
+                anchor(0),
+                0,
+            )
+            .expect("fixture file segment"),
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "run", anchor(1), 0)
+                .expect("fixture function segment"),
+        ])
+        .expect("fixture declaration");
+        let locator = SemanticLocator::new(
+            mount,
+            path,
+            language,
+            declaration,
+            SemanticRole::Procedure,
+            anchor(1),
+        );
+        let mut parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(0),
+            locator.clone(),
+            ProcedureKind::Function,
+            SOURCE,
+            EVIDENCE,
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        parts.source_mappings.push(SourceMapping {
+            id: SOURCE,
+            locator,
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        parts.evidence_rows.push(Evidence {
+            id: EVIDENCE,
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            sources: vec![SOURCE].into_boxed_slice(),
+        });
+        let callable = ValueId::new(0);
+        let constructed = ValueId::new(1);
+        let ordinary = ValueId::new(2);
+        parts.values.extend([
+            semantic_value(0, SemanticValueKind::Callable),
+            semantic_value(1, SemanticValueKind::Temporary),
+            semantic_value(2, SemanticValueKind::Temporary),
+        ]);
+        let call_site = CallSiteId::new(0);
+        let entry = ProgramPointId::new(0);
+        let invoke = ProgramPointId::new(1);
+        let continuation = ProgramPointId::new(2);
+        let normal_exit = ProgramPointId::new(3);
+        let exceptional_exit = ProgramPointId::new(4);
+        parts.call_sites.push(SemanticCallSite {
+            id: call_site,
+            point: invoke,
+            invocation_mode: CallInvocationMode::Ordinary,
+            execution_timing: ExecutionTiming::SameEvaluation,
+            callee: callable,
+            receiver: None,
+            member_selection: None,
+            arguments: Box::new([]),
+            normal_results: Box::new([]),
+            result: Some(constructed),
+            thrown: None,
+            declared_targets: CallableTargetResolution::Proven(CallableTarget::Local(
+                ProcedureId::new(0),
+            )),
+            target_evidence: EVIDENCE,
+            normal_continuation: ControlContinuation::Target(continuation),
+            exceptional_continuation: ControlContinuation::Target(exceptional_exit),
+            source: SOURCE,
+            evidence: EVIDENCE,
+        });
+        parts.allocations.extend([
+            fixture_allocation(0, continuation, constructed),
+            fixture_allocation(1, continuation, ordinary),
+        ]);
+        let continuation_event = event(SemanticEffect::CallContinuation {
+            call_site,
+            kind: CallContinuationKind::Normal,
+        });
+        let allocation_events = [
+            event(SemanticEffect::Allocation {
+                allocation: AllocationId::new(0),
+            }),
+            event(SemanticEffect::Allocation {
+                allocation: AllocationId::new(1),
+            }),
+        ];
+        let continuation_events = if allocation_before_continuation {
+            vec![
+                allocation_events[0].clone(),
+                allocation_events[1].clone(),
+                continuation_event,
+            ]
+        } else {
+            vec![
+                continuation_event,
+                allocation_events[0].clone(),
+                allocation_events[1].clone(),
+            ]
+        };
+        let mut normal_exit_events = vec![event(SemanticEffect::ValueUse {
+            kind: ValueUseKind::Dereference,
+            value: ordinary,
+        })];
+        if uses_constructed {
+            normal_exit_events.push(event(SemanticEffect::ValueUse {
+                kind: ValueUseKind::Dereference,
+                value: constructed,
+            }));
+        }
+        normal_exit_events.push(event(SemanticEffect::NormalExit));
+        parts.points.extend([
+            fixture_point(0, vec![event(SemanticEffect::Entry)]),
+            fixture_point(1, vec![event(SemanticEffect::Invoke { call_site })]),
+            fixture_point(2, continuation_events),
+            fixture_point(3, normal_exit_events),
+            fixture_point(
+                4,
+                vec![
+                    event(SemanticEffect::CallContinuation {
+                        call_site,
+                        kind: CallContinuationKind::Exceptional,
+                    }),
+                    event(SemanticEffect::ExceptionalExit),
+                ],
+            ),
+        ]);
+        parts.control_edges.extend([
+            fixture_edge(entry, invoke, ControlEdgeKind::Normal),
+            fixture_edge(invoke, continuation, ControlEdgeKind::Normal),
+            fixture_edge(invoke, exceptional_exit, ControlEdgeKind::Exceptional),
+            fixture_edge(continuation, normal_exit, ControlEdgeKind::Normal),
+        ]);
+        parts.blocks.push(BasicBlock {
+            id: BlockId::new(0),
+            points: vec![entry, invoke, continuation, normal_exit, exceptional_exit]
+                .into_boxed_slice(),
+            source: SOURCE,
+            evidence: EVIDENCE,
+        });
+        let capabilities = tree_sitter_adapter_capabilities().build();
+        let artifact = Arc::new(
+            SemanticArtifact::try_new(key, capabilities, vec![parts]).expect("fixture artifact"),
+        );
+        ContinuationFixture {
+            artifact,
+            invoke,
+            continuation,
+            normal_exit,
+        }
+    }
+
+    fn live_value_sets(fixture: &ContinuationFixture) -> LiveValueSets {
+        let semantics = fixture
+            .artifact
+            .procedure(ProcedureId::new(0))
+            .expect("fixture procedure");
+        let cancellation = CancellationToken::default();
+        let mut budget = CfgAlgorithmBudget::default();
+        let mut request = CfgAlgorithmRequest::new(&mut budget, &cancellation);
+        let facts = value_liveness_facts(semantics, &mut request).expect("fixture liveness facts");
+        live_values(semantics, &facts, &mut request).expect("fixture live value sets")
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16994: a constructor allocation on the normal continuation killed the call result's liveness"
+    )]
+    fn allocation_returned_by_the_normal_continuation_keeps_the_result_live() {
+        // The continuation's events may be in either order; the exclusion is a
+        // point fact, not an ordering accident.
+        for allocation_before_continuation in [false, true] {
+            let fixture = continuation_fixture(true, allocation_before_continuation);
+            let live = live_value_sets(&fixture);
+            assert!(
+                live.live_in(fixture.continuation.index(), 1),
+                "the constructed result is read downstream; allocation_before_continuation={allocation_before_continuation}"
+            );
+            assert!(
+                !live.live_in(fixture.invoke.index(), 1),
+                "the invocation defines the result, so it is not live before it"
+            );
+            assert!(
+                !live.live_in(0, 1),
+                "the fresh result is not live at procedure entry"
+            );
+            assert!(
+                live.live_in(fixture.normal_exit.index(), 2),
+                "the unrelated allocation result is read at the normal exit"
+            );
+            assert!(
+                !live.live_in(fixture.continuation.index(), 2),
+                "an allocation whose result is not this call's normal result still kills it"
+            );
+        }
+
+        let unused = continuation_fixture(false, false);
+        let live = live_value_sets(&unused);
+        assert!(
+            !live.live_in(unused.continuation.index(), 1),
+            "an allocation result no continuation path reads is pruned"
+        );
+    }
+}
+
+#[cfg(test)]
+mod repeated_reachability_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_reachability_respects_barriers_epoch_reuse_and_cancellation() {
+        let graph = DenseUsizeGraph::new(4, [(0, 1), (1, 2), (2, 0), (0, 3)]);
+        let token = CancellationToken::new();
+        let mut budget = CfgAlgorithmBudget::default();
+        let mut request = CfgAlgorithmRequest::new(&mut budget, &token);
+        let mut scratch = ReachabilityScratch::default();
+        assert!(
+            !scratch
+                .reaches_avoiding(&graph, 1, 3, |node| node == 0, &mut request)
+                .unwrap()
+        );
+        assert!(
+            scratch
+                .reaches_avoiding(&graph, 1, 3, |_| false, &mut request)
+                .unwrap()
+        );
+        assert!(
+            !scratch
+                .reaches_avoiding(&graph, 1, 3, |node| node == 3, &mut request)
+                .unwrap()
+        );
+        scratch.epoch = u32::MAX;
+        assert!(
+            scratch
+                .reaches_avoiding(&graph, 1, 3, |_| false, &mut request)
+                .unwrap()
+        );
+        token.cancel();
+        assert!(matches!(
+            scratch.reaches_avoiding(&graph, 1, 3, |_| false, &mut request),
+            Err(CfgAlgorithmError::Cancelled { .. })
         ));
     }
 }

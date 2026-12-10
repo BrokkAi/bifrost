@@ -3,12 +3,88 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, QueryRead
 use schemars::JsonSchema;
 use serde::Serialize;
 
+#[derive(Debug)]
+pub(crate) enum ResolutionPrepStop {
+    TimeBudget,
+    Cancelled,
+    Unavailable(String),
+}
+
+impl std::fmt::Display for ResolutionPrepStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimeBudget => f.write_str("resolution preparation exceeded its time budget"),
+            Self::Cancelled => f.write_str("resolution preparation was cancelled"),
+            Self::Unavailable(message) => f.write_str(message),
+        }
+    }
+}
+
+pub(crate) fn ensure_resolution_outcome(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    wait: Option<&brokk_bifrost_core::CancellationToken>,
+) -> Result<(), ResolutionPrepStop> {
+    use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+    let wait = wait.cloned().unwrap_or_default();
+    let stopped = || {
+        if wait.is_timed_out() {
+            ResolutionPrepStop::TimeBudget
+        } else {
+            ResolutionPrepStop::Cancelled
+        }
+    };
+    if wait.is_cancelled() {
+        return Err(stopped());
+    }
+    let build = brokk_bifrost_core::CancellationToken::new();
+    match analyzer.ensure_resolution_for_tool(&build, &wait) {
+        Ok(ResolutionEnsureOutcome::Ready(_)) => Ok(()),
+        Ok(ResolutionEnsureOutcome::Cancelled | ResolutionEnsureOutcome::StillPreparing { .. })
+            if wait.is_cancelled() =>
+        {
+            Err(stopped())
+        }
+        Ok(ResolutionEnsureOutcome::Cancelled) => Err(ResolutionPrepStop::Cancelled),
+        Ok(ResolutionEnsureOutcome::StillPreparing { completed, total }) => {
+            Err(ResolutionPrepStop::Unavailable(format!(
+                "resolution is still being prepared ({completed}/{total})"
+            )))
+        }
+        Ok(ResolutionEnsureOutcome::NotPrepared { missing_count }) => {
+            Err(ResolutionPrepStop::Unavailable(format!(
+                "resolution is not prepared for {missing_count} file(s)"
+            )))
+        }
+        Err(error) => Err(ResolutionPrepStop::Unavailable(format!(
+            "resolution preparation failed: {error}"
+        ))),
+    }
+}
+
+pub(crate) fn ensure_resolution(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    wait: Option<&brokk_bifrost_core::CancellationToken>,
+) -> Result<(), String> {
+    ensure_resolution_outcome(analyzer, wait).map_err(|stop| stop.to_string())
+}
+
+pub(crate) fn ensure_resolution_allowing_cancellation(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    wait: &brokk_bifrost_core::CancellationToken,
+) -> Result<(), String> {
+    match ensure_resolution_outcome(analyzer, Some(wait)) {
+        Ok(()) | Err(ResolutionPrepStop::Cancelled | ResolutionPrepStop::TimeBudget) => Ok(()),
+        Err(ResolutionPrepStop::Unavailable(message)) => Err(message),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolResultIncompleteReason {
     Cancelled,
     StructureUnavailable,
     AnalysisFailure,
+    SemanticModelsPending,
     SemanticEvidenceIncomplete,
 }
 
@@ -17,6 +93,16 @@ pub struct ToolResultIncomplete {
     pub reason: ToolResultIncompleteReason,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+pub(crate) fn known_rust_evidence_gap(reason: &str) -> bool {
+    matches!(
+        reason,
+        "rust_placement_gap"
+            | "rust_placement_incomplete"
+            | "rust_ancestor_anchor_placement_unavailable"
+            | "rust_hierarchy_evidence_unavailable"
+    )
 }
 
 pub fn query_read_incomplete(scope: &AnalyzerQueryScope<'_>) -> Vec<ToolResultIncomplete> {
@@ -28,6 +114,36 @@ pub fn query_read_incomplete(scope: &AnalyzerQueryScope<'_>) -> Vec<ToolResultIn
         .collect()
 }
 
+/// The reason a tool reports for a read gap that its request folded into a
+/// result's `SummaryIncompleteReason` (the dispatch tripwire, #15918): one
+/// mapping for every search tool whose own incompleteness enum is this one.
+impl From<crate::searchtools::summaries::SummaryIncompleteReason> for ToolResultIncompleteReason {
+    fn from(reason: crate::searchtools::summaries::SummaryIncompleteReason) -> Self {
+        use crate::searchtools::summaries::SummaryIncompleteReason as S;
+        match reason {
+            S::Cancelled | S::TimeBudget => Self::Cancelled,
+            S::StructureUnavailable | S::SourceUnavailable => Self::StructureUnavailable,
+            S::SemanticEvidenceGap => Self::SemanticEvidenceIncomplete,
+            S::SemanticModelsPending => Self::SemanticModelsPending,
+            S::SemanticEvidenceUnavailable
+            | S::ArtifactUnavailable
+            | S::StoreFailure
+            | S::InternalInvariant => Self::AnalysisFailure,
+        }
+    }
+}
+
+impl From<crate::searchtools::summaries::SummaryIncompleteReason> for ToolResultIncomplete {
+    fn from(reason: crate::searchtools::summaries::SummaryIncompleteReason) -> Self {
+        Self {
+            reason: reason.into(),
+            detail: Some(crate::searchtools::summaries::read_incomplete_notice(Some(
+                reason,
+            ))),
+        }
+    }
+}
+
 impl From<QueryReadIncomplete> for ToolResultIncomplete {
     fn from(reason: QueryReadIncomplete) -> Self {
         use ToolResultIncompleteReason as R;
@@ -35,21 +151,25 @@ impl From<QueryReadIncomplete> for ToolResultIncomplete {
             QueryReadIncomplete::Attributed(_) => {
                 unreachable!("base cause has no provenance layer")
             }
-            QueryReadIncomplete::ProofStopped { reason, cause } => (
-                if *cause == Some(brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Cancelled) {
+            QueryReadIncomplete::ProofStopped { stop, .. } => (
+                if stop.cause() == Some(brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Cancelled) {
                     R::Cancelled
-                } else if cause.is_some() {
+                } else if stop.cause() == Some(brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider)
+                    && known_rust_evidence_gap(stop.reason()) {
+                    R::SemanticEvidenceIncomplete
+                } else if stop.cause().is_some() {
                     R::AnalysisFailure
                 } else {
                     R::SemanticEvidenceIncomplete
                 },
-                Some((*reason).into()),
+                Some(stop.reason().into()),
             ),
             QueryReadIncomplete::SemanticModelsPending => (
-                R::AnalysisFailure,
+                R::SemanticModelsPending,
                 Some("semantic models selected but not published".into()),
             ),
             QueryReadIncomplete::Cancelled => (R::Cancelled, None),
+            QueryReadIncomplete::BudgetRefusal => (R::AnalysisFailure, Some("execution budget refused".into())),
             QueryReadIncomplete::InternalInvariant(detail) => (
                 R::AnalysisFailure,
                 Some(format!("internal invariant: {detail}")),
@@ -64,8 +184,13 @@ impl From<QueryReadIncomplete> for ToolResultIncomplete {
             QueryReadIncomplete::SemanticEvidenceGap(detail) => {
                 (R::SemanticEvidenceIncomplete, Some(detail.to_string()))
             }
-            QueryReadIncomplete::SemanticEvidenceUnavailable(detail)
-            | QueryReadIncomplete::ArtifactUnavailable(detail) => {
+            QueryReadIncomplete::RouteEvidenceGap(gap) => {
+                (R::SemanticEvidenceIncomplete, Some(gap.render()))
+            }
+            QueryReadIncomplete::SemanticEvidenceUnavailable(detail) => {
+                (R::AnalysisFailure, Some(detail.to_string()))
+            }
+            QueryReadIncomplete::ArtifactUnavailable(detail) => {
                 (R::AnalysisFailure, Some(detail.to_string()))
             }
             QueryReadIncomplete::StoreFailure(error) => (
@@ -91,6 +216,7 @@ impl std::fmt::Display for ToolResultIncomplete {
             ToolResultIncompleteReason::Cancelled => "cancelled",
             ToolResultIncompleteReason::StructureUnavailable => "structure unavailable",
             ToolResultIncompleteReason::AnalysisFailure => "analysis failed",
+            ToolResultIncompleteReason::SemanticModelsPending => "semantic models pending",
             ToolResultIncompleteReason::SemanticEvidenceIncomplete => {
                 "semantic evidence incomplete"
             }
@@ -106,7 +232,6 @@ impl std::fmt::Display for ToolResultIncomplete {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
@@ -128,9 +253,46 @@ mod tests {
     #[hardwon("#11145: cancelled proof stops surfaced as analysis failures")]
     fn cancelled_proof_stop_uses_public_cancelled_reason() {
         let result = ToolResultIncomplete::from(QueryReadIncomplete::ProofStopped {
-            reason: "cancelled",
-            cause: Some(DerivationExecutionCause::Cancelled),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                "cancelled",
+            ),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         });
         assert_eq!(result.reason, ToolResultIncompleteReason::Cancelled);
+    }
+
+    #[test]
+    #[hardwon("#11173: expected Rust placement gaps surfaced as analysis failures")]
+    fn rust_evidence_gaps_do_not_hide_real_provider_failures() {
+        for (reason, expected) in [
+            (
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementGap,
+                ToolResultIncompleteReason::SemanticEvidenceIncomplete,
+            ),
+            (
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementIncomplete,
+                ToolResultIncompleteReason::SemanticEvidenceIncomplete,
+            ),
+            (
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustAncestorAnchorPlacementUnavailable,
+                ToolResultIncompleteReason::SemanticEvidenceIncomplete,
+            ),
+            (
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustHierarchyEvidenceUnavailable,
+                ToolResultIncompleteReason::SemanticEvidenceIncomplete,
+            ),
+            (
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable,
+                ToolResultIncompleteReason::AnalysisFailure,
+            ),
+        ] {
+            let internal = QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(reason),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
+            };
+            assert!(internal.is_execution_dependent());
+            let result = ToolResultIncomplete::from(internal);
+            assert_eq!(result.reason, expected, "{reason:?}");
+        }
     }
 }

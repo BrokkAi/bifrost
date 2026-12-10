@@ -50,7 +50,7 @@ use brokk_bifrost_analysis::analyzer::semantic::SemanticWork;
 
 use brokk_bifrost_analysis::analyzer::semantic::WorkspaceMountId;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
 
 use brokk_bifrost_core::hash::HashSet;
 use std::path::Path;
@@ -338,7 +338,10 @@ fn identity_matches_file(identity_file: &str, file: &ProjectFile) -> bool {
         .eq(file.rel_path().components())
 }
 
-fn exact_source_for_target<'a>(artifact: &'a ExactArtifact, file: &str) -> Option<&'a str> {
+pub(super) fn exact_source_for_target<'a>(
+    artifact: &'a ExactArtifact,
+    file: &str,
+) -> Option<&'a str> {
     let mut entries = artifact
         .source_entries()
         .iter()

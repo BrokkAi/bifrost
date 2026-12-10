@@ -8,7 +8,8 @@
 //! Compiling a pack does not install or activate it in an analyzer. This module owns only the
 //! versioned source model, validation, canonical compilation, and defensive artifact decoding.
 
-pub use brokk_bifrost_semantic::analyzer::semantic_model::*;
+pub use brokk_bifrost_semantic::analyzer::semantic::receiver_adjustment_call_identity;
+pub use brokk_bifrost_semantic_model::analyzer::semantic_model::*;
 
 pub mod activation_status;
 #[doc(hidden)]
@@ -23,6 +24,8 @@ pub mod catalog;
 pub mod csmi;
 #[doc(hidden)]
 pub mod dependency;
+pub mod macro_effects;
+pub use macro_effects::*;
 pub mod rust_cargo_graph;
 pub mod rust_qualified_path;
 pub use rust_cargo_graph::*;
@@ -33,6 +36,7 @@ pub mod endpoint_projections;
 pub mod overlay;
 pub(crate) use overlay::OverlayIdentity;
 pub mod python_runtime_bases;
+pub mod python_stdlib_surface;
 #[doc(hidden)]
 pub mod runtime;
 pub use artifact::ArtifactEncoding;
@@ -97,7 +101,7 @@ pub use artifact::validate_manifest_inventory;
 pub use authoring::*;
 
 #[doc(hidden)]
-pub use brokk_bifrost_semantic::implement_external_artifact_pack_producer;
+pub use brokk_bifrost_semantic_model::implement_external_artifact_pack_producer;
 
 pub use callable_values::*;
 
@@ -145,3 +149,11 @@ pub use validate::DiagnosticSeverity;
 
 #[doc(hidden)]
 pub use overlay::go_method_signatures_match;
+
+/// Compare two semver strings using the workspace's `semver` parser.
+#[doc(hidden)]
+pub fn compare_semver_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    let left = semver::Version::parse(left).ok()?;
+    let right = semver::Version::parse(right).ok()?;
+    Some(left.cmp(&right))
+}

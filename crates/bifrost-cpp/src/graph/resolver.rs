@@ -1,3 +1,8 @@
+mod retained_bytes_declaration;
+mod retained_bytes_index;
+mod retained_bytes_macro;
+mod retained_bytes_using_include;
+
 use crate::call_match::{CppArgType, normalize_cpp_type_name};
 use crate::compile_context::{CompiledLanguage, CppCompileContext};
 use crate::declarations::cpp_displaced_preprocessor_branch;
@@ -11,7 +16,7 @@ use crate::declarations::{
     recovered_pyobject_head_field,
 };
 use crate::graph::CppGraphSource;
-use crate::graph::extractor::ScanCtx;
+use crate::graph::extractor::{ScanCtx, ScanFileState};
 use crate::graph::syntax::{
     SentinelInput, function_macro_replacement_span, object_macro_replacement_type_references,
     parse_sentinel, qualified_name_parts,
@@ -48,7 +53,9 @@ use brokk_bifrost_core::analyzer::project_reads::{OpaqueReadReceipt, ReadCapabil
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::semantic_diagnostics::contains_node as node_range_contains;
 use brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId;
-use brokk_bifrost_core::analyzer::structural::adapter_helpers::{field_name_in_parent, node_range};
+use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
+    field_name_in_parent, is_spread_argument_node, node_range,
+};
 use brokk_bifrost_core::analyzer::tree_walk::{
     ParentIndex, child_by_field_or_named_child_of_kinds, children_iter, first_named_child_of_kind,
     named_children_iter, node_for_exact_range, push_named_children_reversed,
@@ -92,10 +99,15 @@ struct PreprocessorContextNodeKey {
 /// the bounded subtree scans without retaining anything after one translation
 /// unit is parsed. A full cache falls back to the uncached computation, so its
 /// memory is explicitly capped and its admission cannot affect answers.
+/// Bounded guard-context cache for one parsed tree.
 #[derive(Default)]
-pub(crate) struct PreprocessorContextCache {
+#[doc(hidden)]
+pub struct PreprocessorContextCache {
     displaced_boundaries: HashMap<PreprocessorContextNodeKey, Option<usize>>,
     displaced_branches: HashMap<PreprocessorContextNodeKey, Option<DisplacedBranchDirective>>,
+    include_guard_openers: HashMap<PreprocessorContextNodeKey, bool>,
+    #[cfg(test)]
+    include_guard_proof_computations: usize,
 }
 
 /// The end byte of a [`cpp_displaced_preprocessor_branch`] directive and
@@ -107,6 +119,33 @@ struct DisplacedBranchDirective {
 }
 
 impl PreprocessorContextCache {
+    fn include_guard_opener(&mut self, node: Node<'_>, source: &str) -> bool {
+        if !node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "translation_unit")
+            || !is_canonical_include_guard(node, source)
+        {
+            return false;
+        }
+        let key = PreprocessorContextNodeKey {
+            id: node.id(),
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+        };
+        if let Some(result) = self.include_guard_openers.get(&key) {
+            return *result;
+        }
+        #[cfg(test)]
+        {
+            self.include_guard_proof_computations += 1;
+        }
+        let result = is_recovered_or_exact_include_guard_opener(node, source);
+        if self.include_guard_openers.len() < PREPROCESSOR_CONTEXT_CACHE_CAP {
+            self.include_guard_openers.insert(key, result);
+        }
+        result
+    }
+
     fn displaced_branch(&mut self, conditional: Node<'_>) -> Option<DisplacedBranchDirective> {
         let key = PreprocessorContextNodeKey {
             id: conditional.id(),
@@ -725,7 +764,33 @@ type IncludeProtectionMemo = ReplayingMemo<
         >,
     >,
 >;
-type VisibilityOnce<T> = ReplayingMemo<OnceLock<VisibilityEntry<T>>>;
+type VisibilityOnce<T> = ReplayingMemo<PoolSafeMemo<ReplayingMemoEntry<T, OpaqueReadReceipt>>>;
+
+// A refused success is returned to its builder but is never published by the pool.
+enum VisibilityBuild<E, T> {
+    Failed(E),
+    NotRetained(Box<T>),
+}
+
+fn visibility_pool_value<T, E>(
+    cell: &PoolSafeMemo<ReplayingMemoEntry<T, OpaqueReadReceipt>>,
+    build: impl FnOnce() -> Result<ReplayingMemoEntry<T, OpaqueReadReceipt>, E>,
+) -> Result<Arc<ReplayingMemoEntry<T, OpaqueReadReceipt>>, E> {
+    match cell.get_or_try_build_pool_independent(|| {
+        let entry = build().map_err(VisibilityBuild::Failed)?;
+        if entry.retainable_in(brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run)
+        {
+            Ok(entry)
+        } else {
+            brokk_bifrost_core::profile_count!("memo.not_retained.run", 1);
+            Err(VisibilityBuild::NotRetained(Box::new(entry)))
+        }
+    }) {
+        Ok(entry) => Ok(entry),
+        Err(VisibilityBuild::Failed(error)) => Err(error),
+        Err(VisibilityBuild::NotRetained(entry)) => Ok(Arc::from(entry)),
+    }
+}
 
 fn try_visibility_memo_value<K: Eq + Hash + Clone, V: Clone, E>(
     memo: &VisibilityMemo<K, V>,
@@ -734,9 +799,7 @@ fn try_visibility_memo_value<K: Eq + Hash + Clone, V: Clone, E>(
     build: impl FnOnce() -> Result<V, E>,
 ) -> Result<V, E> {
     let value = memo.read(&reads.memo_attribution(), |entries, capture| {
-        entries
-            .cell(&key)
-            .get_or_try_build_pool_independent(|| capture.try_build(build))
+        visibility_pool_value(&entries.cell(&key), || capture.try_build(build))
     })?;
     Ok((*value).clone())
 }
@@ -777,8 +840,14 @@ fn bounded_visibility_memo_value<K: Eq + Hash + Clone, V: Clone>(
             if let Some(existing) = entries.get(key).cloned() {
                 return Ok(existing);
             }
-            if entries.len() < capacity {
-                entries.insert(key.clone(), Arc::clone(&value));
+            if value
+                .retainable_in(brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run)
+            {
+                if entries.len() < capacity {
+                    entries.insert(key.clone(), Arc::clone(&value));
+                }
+            } else {
+                brokk_bifrost_core::profile_count!("memo.not_retained.run", 1);
             }
             Ok(value)
         })
@@ -793,9 +862,23 @@ fn visibility_once_value<T: Clone>(
 ) -> T {
     let value = memo
         .read(&reads.memo_attribution(), |cell, capture| {
-            Ok::<_, std::convert::Infallible>(Arc::clone(
-                cell.get_or_init(|| Arc::new(capture.build(build))),
-            ))
+            let build = std::cell::RefCell::new(Some(build));
+            let run = || {
+                let entry =
+                    capture.build(build.borrow_mut().take().expect("one builder per caller"));
+                if entry.retainable_in(
+                    brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+                ) {
+                    Ok(entry)
+                } else {
+                    brokk_bifrost_core::profile_count!("memo.not_retained.run", 1);
+                    Err(Box::new(entry))
+                }
+            };
+            Ok::<_, std::convert::Infallible>(match cell.get_or_try_build(run, run) {
+                Ok(entry) => entry,
+                Err(entry) => Arc::from(entry),
+            })
         })
         .expect("infallible C++ visibility cell build");
     (*value).clone()
@@ -818,7 +901,7 @@ impl<T: Clone> VisibilityCell<T> {
     pub fn get(&self) -> Option<T> {
         self.memo
             .read(&self.reads.memo_attribution(), |cell, _| {
-                cell.get().cloned().ok_or(())
+                cell.get().ok_or(())
             })
             .ok()
             .map(|value| (*value).clone())
@@ -865,6 +948,8 @@ struct MacroEnvironmentCheckpoint {
     /// How many of the file's events this environment has applied.
     frontier: usize,
     environment: Arc<MacroEnvironment>,
+    // Decisions for active conditional ancestors at this event frontier.
+    conditional_values: Vec<(usize, Option<bool>)>,
 }
 
 /// The replay checkpoints for one file's macro events, ascending by frontier
@@ -1039,7 +1124,7 @@ impl EffectiveUsingIndex {
         }
     }
 
-    pub fn projection_cell(&self, name: &str) -> EffectiveUsingProjectionCell {
+    pub(crate) fn projection_cell(&self, name: &str) -> EffectiveUsingProjectionCell {
         visibility_memo_value(
             &self.projected_by_name,
             &self.reads,
@@ -1230,6 +1315,9 @@ pub struct VisibilityIndexData {
     pub macro_environment_request_count: AtomicUsize,
     cpp_template_metadata: HashMap<CodeUnit, CppTemplateMetadata>,
     cpp_template_families: HashMap<String, Vec<CodeUnit>>,
+    /// Weight of the maps above that never change after construction, so a
+    /// carried index is not re-walked for them on every handoff.
+    eager_retained_bytes: OnceLock<usize>,
     #[cfg(any(test, feature = "test-support"))]
     qualified_candidate_inspections: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -1970,6 +2058,7 @@ impl MacroEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallArityEvidence {
     Exact(usize),
+    AtLeast(usize),
     Unknown,
 }
 
@@ -1977,12 +2066,16 @@ impl CallArityEvidence {
     pub fn exact(self) -> Option<usize> {
         match self {
             Self::Exact(arity) => Some(arity),
-            Self::Unknown => None,
+            Self::AtLeast(_) | Self::Unknown => None,
         }
     }
 
     pub fn accepts(self, expected: CallableArity) -> Option<bool> {
-        self.exact().map(|arity| expected.accepts(arity))
+        match self {
+            Self::Exact(arity) => Some(expected.accepts(arity)),
+            Self::AtLeast(minimum) if !expected.accepts_at_least(minimum) => Some(false),
+            Self::AtLeast(_) | Self::Unknown => None,
+        }
     }
 }
 
@@ -2052,10 +2145,13 @@ where
 }
 
 impl<'a> VisibilityIndex<'a> {
+    /// The owner may retain this data across calls; other clones must not
+    /// outlive the lookup call that requested them.
     pub fn data(&self) -> Arc<VisibilityIndexData> {
         Arc::clone(&self.data)
     }
 
+    /// The returned index must not outlive the lookup call that requested it.
     pub fn from_data(
         cpp: &'a dyn CppSource,
         token: QueryToken<'a>,
@@ -2227,7 +2323,7 @@ impl<'a> VisibilityIndex<'a> {
                 visible_parser_alias_name_sets: VisibilityMemo::default(),
                 parser_alias_target_matches: VisibilityMemo::default(),
                 ordinary_type_import_cells: VisibilityMemo::default(),
-                project_using_index: ReplayingMemo::new(OnceLock::new()),
+                project_using_index: ReplayingMemo::new(PoolSafeMemo::new()),
                 namespace_alias_sites: VisibilityMemo::default(),
                 callable_reference_specs: VisibilityMemo::default(),
                 structured_include_fact_cells: VisibilityMemo::default(),
@@ -2278,6 +2374,7 @@ impl<'a> VisibilityIndex<'a> {
                 macro_environment_request_count: AtomicUsize::new(0),
                 cpp_template_metadata: HashMap::default(),
                 cpp_template_families: HashMap::default(),
+                eager_retained_bytes: OnceLock::new(),
                 qualified_candidate_inspections: AtomicUsize::new(0),
                 target_preserving_type_resolution_count: AtomicUsize::new(0),
                 visibility_identifier_lookup_count: 0,
@@ -2505,7 +2602,7 @@ impl<'a> VisibilityIndex<'a> {
                 visible_parser_alias_name_sets: VisibilityMemo::default(),
                 parser_alias_target_matches: VisibilityMemo::default(),
                 ordinary_type_import_cells: VisibilityMemo::default(),
-                project_using_index: ReplayingMemo::new(OnceLock::new()),
+                project_using_index: ReplayingMemo::new(PoolSafeMemo::new()),
                 namespace_alias_sites: VisibilityMemo::default(),
                 callable_reference_specs: VisibilityMemo::default(),
                 structured_include_fact_cells: VisibilityMemo::default(),
@@ -2571,6 +2668,7 @@ impl<'a> VisibilityIndex<'a> {
                 macro_environment_request_count: AtomicUsize::new(0),
                 cpp_template_metadata,
                 cpp_template_families,
+                eager_retained_bytes: OnceLock::new(),
                 #[cfg(any(test, feature = "test-support"))]
                 qualified_candidate_inspections: AtomicUsize::new(0),
                 #[cfg(any(test, feature = "test-support"))]
@@ -2647,9 +2745,11 @@ impl<'a> VisibilityIndex<'a> {
                     .unwrap_or_else(|| vec![argument])
             })
             .collect::<Vec<_>>();
-        if arguments
-            .iter()
-            .all(|argument| !argument_shape_may_change_arity(*argument))
+        let has_pack = arguments.iter().copied().any(is_spread_argument_node);
+        if !has_pack
+            && arguments
+                .iter()
+                .all(|argument| !argument_shape_may_change_arity(*argument))
         {
             return CallArityEvidence::Exact(arguments.len() + recovered_c_keyword_arguments);
         }
@@ -2657,6 +2757,9 @@ impl<'a> VisibilityIndex<'a> {
         let mut stack = Vec::new();
         let mut total = recovered_c_keyword_arguments;
         for argument in arguments {
+            if is_spread_argument_node(argument) {
+                continue;
+            }
             if !macro_expansion_shape_is_safe(argument, source, &[], &environment) {
                 return CallArityEvidence::Unknown;
             }
@@ -2667,7 +2770,11 @@ impl<'a> VisibilityIndex<'a> {
             };
             total += spread;
         }
-        CallArityEvidence::Exact(total)
+        if has_pack {
+            CallArityEvidence::AtLeast(total)
+        } else {
+            CallArityEvidence::Exact(total)
+        }
     }
 
     fn argument_arity_evidence(
@@ -2677,6 +2784,9 @@ impl<'a> VisibilityIndex<'a> {
         environment: &MacroEnvironment,
         stack: &mut Vec<(ProjectFile, usize)>,
     ) -> CallArityEvidence {
+        if is_spread_argument_node(argument) {
+            return CallArityEvidence::Unknown;
+        }
         let (name, invocation_arguments, function_like) = match argument.kind() {
             "identifier" => (node_text(argument, source), None, false),
             "call_expression" => {
@@ -3529,6 +3639,7 @@ impl<'a> VisibilityIndex<'a> {
         }
     }
 
+    /// The returned handle must not outlive the lookup call that requested it.
     pub fn macro_event_cell(&self, file: &ProjectFile) -> MacroEventCell {
         visibility_memo_value(&self.macro_event_cells, &self.reads, file.clone(), || {
             Arc::new(VisibilityCell::new(self.reads.clone()))
@@ -3595,8 +3706,15 @@ impl<'a> VisibilityIndex<'a> {
             .fetch_add(1, Ordering::Relaxed);
         let mut environment = checkpoint.environment.as_ref().clone();
         let mut include_stack = HashSet::from_iter([file.clone()]);
+        let mut conditional_values = checkpoint.conditional_values.clone();
         for event in &events[checkpoint.frontier..frontier] {
-            self.apply_macro_event(file, event, &mut environment, &mut include_stack);
+            self.apply_macro_event(
+                file,
+                event,
+                &mut environment,
+                &mut include_stack,
+                &mut conditional_values,
+            );
         }
         Arc::new(environment)
     }
@@ -3629,6 +3747,7 @@ impl<'a> VisibilityIndex<'a> {
         let mut checkpoints = vec![MacroEnvironmentCheckpoint {
             frontier: 0,
             environment: Arc::new(environment.clone()),
+            conditional_values: Vec::new(),
         }];
         // Keep roughly one fixed stride's worth of checkpoints, while taking
         // a checkpoint at every event for event sets no larger than the fixed
@@ -3641,13 +3760,21 @@ impl<'a> VisibilityIndex<'a> {
             .div_ceil(MACRO_ENVIRONMENT_CHECKPOINT_STRIDE)
             .clamp(1, MACRO_ENVIRONMENT_CHECKPOINT_STRIDE);
         let mut include_stack = HashSet::from_iter([file.clone()]);
+        let mut conditional_values = Vec::new();
         for (index, event) in events.iter().enumerate() {
-            self.apply_macro_event(file, event, &mut environment, &mut include_stack);
+            self.apply_macro_event(
+                file,
+                event,
+                &mut environment,
+                &mut include_stack,
+                &mut conditional_values,
+            );
             let frontier = index + 1;
             if frontier % checkpoint_stride == 0 || matches!(event, MacroEvent::Include { .. }) {
                 checkpoints.push(MacroEnvironmentCheckpoint {
                     frontier,
                     environment: Arc::new(environment.clone()),
+                    conditional_values: conditional_values.clone(),
                 });
             }
         }
@@ -4004,8 +4131,15 @@ impl<'a> VisibilityIndex<'a> {
         }
         let cell = self.macro_event_cell(file);
         let events = cell.get_or_init(|| Arc::from(self.collect_macro_events(file)));
+        let mut conditional_values = Vec::new();
         for event in events.iter() {
-            self.apply_macro_event(file, event, environment, include_stack);
+            self.apply_macro_event(
+                file,
+                event,
+                environment,
+                include_stack,
+                &mut conditional_values,
+            );
         }
         include_stack.remove(file);
     }
@@ -4016,6 +4150,7 @@ impl<'a> VisibilityIndex<'a> {
         event: &MacroEvent,
         environment: &mut MacroEnvironment,
         include_stack: &mut HashSet<ProjectFile>,
+        conditional_values: &mut Vec<(usize, Option<bool>)>,
     ) {
         #[cfg(any(test, feature = "test-support"))]
         self.macro_event_application_count
@@ -4026,7 +4161,13 @@ impl<'a> VisibilityIndex<'a> {
                 binding,
                 conditionals,
                 byte,
-            } => match self.macro_event_condition_value(file, *byte, environment, conditionals) {
+            } => match self.macro_event_condition_value(
+                file,
+                *byte,
+                environment,
+                conditionals,
+                conditional_values,
+            ) {
                 Some(true) => environment.insert(name.clone(), binding.clone()),
                 Some(false) => {}
                 None => Self::merge_conditional_macro_definition(
@@ -4041,7 +4182,13 @@ impl<'a> VisibilityIndex<'a> {
                 name,
                 conditionals,
                 byte,
-            } => match self.macro_event_condition_value(file, *byte, environment, conditionals) {
+            } => match self.macro_event_condition_value(
+                file,
+                *byte,
+                environment,
+                conditionals,
+                conditional_values,
+            ) {
                 Some(true) => environment.remove(name),
                 Some(false) => {}
                 None => {
@@ -4055,8 +4202,13 @@ impl<'a> VisibilityIndex<'a> {
                 conditionals,
                 byte,
             } => {
-                let condition =
-                    self.macro_event_condition_value(file, *byte, environment, conditionals);
+                let condition = self.macro_event_condition_value(
+                    file,
+                    *byte,
+                    environment,
+                    conditionals,
+                    conditional_values,
+                );
                 if condition == Some(false) {
                     return;
                 }
@@ -4090,20 +4242,23 @@ impl<'a> VisibilityIndex<'a> {
     /// Evaluate the structured conditional path that owns one macro event.
     ///
     /// `Some(true)` and `Some(false)` are proofs from exact macro bindings at
-    /// this source byte. `None` preserves the old conditional merge when a
+    /// the directive entry. `None` preserves the conditional merge when a
     /// build/configuration input or an unsupported expression is involved.
     ///
     /// `conditionals` is the event's own [`OwningPreprocessorConditionals`]:
     /// which ancestors structurally own the event was decided when the events
-    /// were collected, so all this walk does is find those nodes again and ask
-    /// the environment what their conditions are worth here.
+    /// were collected. A condition is evaluated on its first owned event,
+    /// before that event can change macros, and reused for later arms. Earlier
+    /// untaken arms have no effect; an unknown arm keeps the result uncertain.
     fn macro_event_condition_value(
         &self,
         file: &ProjectFile,
         event_byte: usize,
         environment: &MacroEnvironment,
         conditionals: &OwningPreprocessorConditionals,
+        conditional_values: &mut Vec<(usize, Option<bool>)>,
     ) -> Option<bool> {
+        conditional_values.retain(|(byte, _)| conditionals.contains(byte));
         if conditionals.is_empty() {
             return Some(true);
         }
@@ -4119,15 +4274,32 @@ impl<'a> VisibilityIndex<'a> {
         while let Some(conditional) = current {
             if matches!(
                 conditional.kind(),
-                "preproc_if" | "preproc_ifdef" | "preproc_elif"
+                "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef"
             ) && conditionals.contains(&conditional.start_byte())
             {
-                match self.preprocessor_conditional_branch_value(
+                let value = if let Some((_, value)) = conditional_values
+                    .iter()
+                    .find(|(byte, _)| *byte == conditional.start_byte())
+                {
+                    *value
+                } else {
+                    let value =
+                        self.preprocessor_conditional_value(conditional, source, environment);
+                    conditional_values.push((conditional.start_byte(), value));
+                    value
+                };
+                let branch = match preprocessor_branch_of_descendant(
                     conditional,
                     descendant,
-                    source,
-                    environment,
+                    &mut PreprocessorContextCache::default(),
                 ) {
+                    PreprocessorBranch::Consequence => value,
+                    PreprocessorBranch::Structured(_) | PreprocessorBranch::DisplacedElse => {
+                        value.map(|value| !value)
+                    }
+                    PreprocessorBranch::Unreadable => None,
+                };
+                match branch {
                     Some(true) => {}
                     Some(false) => return Some(false),
                     None => unknown = true,
@@ -4145,13 +4317,35 @@ impl<'a> VisibilityIndex<'a> {
         source: &str,
         environment: &MacroEnvironment,
     ) -> Option<bool> {
-        let value = match conditional.kind() {
-            "preproc_ifdef" => {
-                let name = conditional.child_by_field_name("name")?;
+        let value = self.preprocessor_conditional_value(conditional, source, environment);
+        match preprocessor_branch_of_descendant(
+            conditional,
+            descendant,
+            &mut PreprocessorContextCache::default(),
+        ) {
+            PreprocessorBranch::Consequence => value,
+            PreprocessorBranch::Structured(_) | PreprocessorBranch::DisplacedElse => {
+                value.map(|value| !value)
+            }
+            PreprocessorBranch::Unreadable => None,
+        }
+    }
+
+    fn preprocessor_conditional_value(
+        &self,
+        conditional: Node<'_>,
+        source: &str,
+        environment: &MacroEnvironment,
+    ) -> Option<bool> {
+        match conditional.kind() {
+            "preproc_ifdef" | "preproc_elifdef" => {
+                let name = conditional
+                    .child_by_field_name("name")
+                    .filter(|name| !name.is_missing())?;
                 let defined = self.macro_name_defined_value(environment, node_text(name, source));
                 match conditional.child(0)?.kind() {
-                    "#ifdef" => defined,
-                    "#ifndef" => defined.map(|defined| !defined),
+                    "#ifdef" | "#elifdef" => defined,
+                    "#ifndef" | "#elifndef" => defined.map(|defined| !defined),
                     _ => None,
                 }
             }
@@ -4168,17 +4362,6 @@ impl<'a> VisibilityIndex<'a> {
                 })
                 .map(|value| value != 0),
             _ => unreachable!(),
-        };
-        match preprocessor_branch_of_descendant(
-            conditional,
-            descendant,
-            &mut PreprocessorContextCache::default(),
-        ) {
-            PreprocessorBranch::Consequence => value,
-            PreprocessorBranch::Structured(_) | PreprocessorBranch::DisplacedElse => {
-                value.map(|value| !value)
-            }
-            PreprocessorBranch::Unreadable => None,
         }
     }
 
@@ -4446,8 +4629,8 @@ impl<'a> VisibilityIndex<'a> {
                     .entry(file.clone())
                     .or_insert_with(|| Arc::new(PoolSafeMemo::new()))
                     .clone();
-                Ok::<_, std::convert::Infallible>(cell.get_or_build_pool_independent(|| {
-                    capture.build(|| {
+                visibility_pool_value(&cell, || {
+                    Ok::<_, std::convert::Infallible>(capture.build(|| {
                         self.cpp.prepared_syntax(self.token, file).map_or(
                             MacroIncludeProtection::None,
                             |prepared| {
@@ -4457,8 +4640,8 @@ impl<'a> VisibilityIndex<'a> {
                                 )
                             },
                         )
-                    })
-                }))
+                    }))
+                })
             })
             .expect("infallible include protection build");
         (*value).clone()
@@ -4468,6 +4651,7 @@ impl<'a> VisibilityIndex<'a> {
         collect_macro_events(self.cpp, self.token, file)
     }
 
+    /// The returned handle must not outlive the lookup call that requested it.
     pub fn ordinary_type_import_cell(&self, file: &ProjectFile) -> OrdinaryTypeImportCell {
         visibility_memo_value(
             &self.ordinary_type_import_cells,
@@ -5055,7 +5239,7 @@ impl<'a> VisibilityIndex<'a> {
                 if pending.peek() == Some(&conditional.start_byte()) {
                     pending.next();
                     match conditional.kind() {
-                        "preproc_if" | "preproc_ifdef" | "preproc_elif" => {
+                        "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef" => {
                             let environment =
                                 self.macro_environment(file, conditional.start_byte());
                             if self.preprocessor_conditional_branch_value(
@@ -5130,6 +5314,7 @@ impl<'a> VisibilityIndex<'a> {
                     guards: &guards,
                 }),
             };
+            let mut guard_cache = PreprocessorContextCache::default();
             let mut has_local_declaration = false;
             let mut local_declaration_visible = false;
             for declaration in callable_declaration_nodes(analyzer, prepared.as_ref(), declaration)
@@ -5147,6 +5332,7 @@ impl<'a> VisibilityIndex<'a> {
                     declaration,
                     prepared.source(),
                     &field_reference,
+                    &mut guard_cache,
                 ) && declaration.end_byte() < reference_byte
                 {
                     local_declaration_visible = true;
@@ -10905,6 +11091,7 @@ pub fn infer_cpp_initializer_binding(
             // would take the type of `first()` instead of the type of
             // `first().second()` (#2178). Only the member path can answer for
             // this shape, so route to it from the callee's node kind.
+            let function = cpp_member_call_callee(function);
             if function.kind() == "field_expression" {
                 let arity = visibility.call_arity_evidence(file, node, source).exact()?;
                 return resolve_field_method_call_return_binding(
@@ -11426,14 +11613,18 @@ fn find_include_activation<'guards>(
 ) -> Option<usize> {
     let include_targets = cpp.include_target_index();
     let mut direct_includes = Vec::new();
+    let mut cache = PreprocessorContextCache::default();
     let mut nodes = vec![prepared.tree().root_node()];
     // An include activates for the whole file, so only an unconditional
     // directive counts here.
     while let Some(node) = nodes.pop() {
         if node.kind() == "preproc_include" {
-            let Some(required_guards) =
-                include_directive_guard_requirements(node, prepared.source(), effective_guards)
-            else {
+            let Some(required_guards) = include_directive_guard_requirements(
+                node,
+                prepared.source(),
+                effective_guards,
+                &mut cache,
+            ) else {
                 continue;
             };
             if required_guards.all.is_empty() && required_guards.partial.is_empty() {
@@ -11481,12 +11672,16 @@ fn find_conditional_include_projection_index<'guards>(
     let mut projections_by_source: HashMap<ProjectFile, Vec<ConditionalIncludeProjection>> =
         HashMap::default();
     let mut pending = Vec::new();
+    let mut cache = PreprocessorContextCache::default();
     let mut nodes = vec![prepared.tree().root_node()];
     while let Some(node) = nodes.pop() {
         if node.kind() == "preproc_include" {
-            let Some(required_guards) =
-                include_directive_guard_requirements(node, prepared.source(), effective_guards)
-            else {
+            let Some(required_guards) = include_directive_guard_requirements(
+                node,
+                prepared.source(),
+                effective_guards,
+                &mut cache,
+            ) else {
                 continue;
             };
             for (include, _) in include_path_from_node(node, prepared.source()).into_iter() {
@@ -11550,6 +11745,7 @@ fn find_conditional_include_projection_index<'guards>(
         let Some(current_prepared) = cpp.prepared_syntax(token, &current_file) else {
             continue;
         };
+        let mut cache = PreprocessorContextCache::default();
         let mut nodes = vec![current_prepared.tree().root_node()];
         while let Some(node) = nodes.pop() {
             if node.kind() == "preproc_include" {
@@ -11557,6 +11753,7 @@ fn find_conditional_include_projection_index<'guards>(
                     node,
                     current_prepared.source(),
                     effective_guards,
+                    &mut cache,
                 ) else {
                     continue;
                 };
@@ -11613,12 +11810,16 @@ fn find_conditional_include_projection_for_source<'guards>(
     };
     let include_targets = cpp.include_target_index();
     let mut pending = Vec::new();
+    let mut cache = PreprocessorContextCache::default();
     let mut nodes = vec![prepared.tree().root_node()];
     while let Some(node) = nodes.pop() {
         if node.kind() == "preproc_include" {
-            let Some(required_guards) =
-                include_directive_guard_requirements(node, prepared.source(), effective_guards)
-            else {
+            let Some(required_guards) = include_directive_guard_requirements(
+                node,
+                prepared.source(),
+                effective_guards,
+                &mut cache,
+            ) else {
                 continue;
             };
             if node.end_byte() > reference_byte
@@ -11660,6 +11861,7 @@ fn find_conditional_include_projection_for_source<'guards>(
         let Some(current_prepared) = cpp.prepared_syntax(token, &current_file) else {
             continue;
         };
+        let mut cache = PreprocessorContextCache::default();
         let mut nodes = vec![current_prepared.tree().root_node()];
         while let Some(node) = nodes.pop() {
             if node.kind() == "preproc_include" {
@@ -11667,6 +11869,7 @@ fn find_conditional_include_projection_for_source<'guards>(
                     node,
                     current_prepared.source(),
                     effective_guards,
+                    &mut cache,
                 ) else {
                     continue;
                 };
@@ -11793,12 +11996,16 @@ fn unconditional_include_reaches<'guards>(
         };
         // One cursor for the whole-file walk; see `named_children_iter` (#3097).
         let mut cursor = prepared.tree().walk();
+        let mut cache = PreprocessorContextCache::default();
         let mut nodes = vec![prepared.tree().root_node()];
         while let Some(node) = nodes.pop() {
             if node.kind() == "preproc_include" {
-                let Some(required_guards) =
-                    include_directive_guard_requirements(node, prepared.source(), effective_guards)
-                else {
+                let Some(required_guards) = include_directive_guard_requirements(
+                    node,
+                    prepared.source(),
+                    effective_guards,
+                    &mut cache,
+                ) else {
                     continue;
                 };
                 if required_guards.all.is_empty() && required_guards.partial.is_empty() {
@@ -11953,6 +12160,7 @@ fn declaration_guard_sites(
         return Vec::new();
     };
     let root = prepared.tree().root_node();
+    let mut guard_cache = PreprocessorContextCache::default();
     analyzer
         .declaration_source_occurrences(candidate)
         .into_iter()
@@ -11972,6 +12180,7 @@ fn declaration_guard_sites(
                             node,
                             prepared.source(),
                             reference_byte,
+                            &mut guard_cache,
                         )
                     })
                 },
@@ -12002,12 +12211,15 @@ fn declaration_follows_completed_family_before_reference(
     node: Node<'_>,
     source: &str,
     reference_byte: usize,
+    cache: &mut PreprocessorContextCache,
 ) -> bool {
-    callable_guard_completion_byte(node, source).is_some_and(|end| end > 0 && end <= reference_byte)
+    callable_guard_completion_byte_with_cache(node, source, cache)
+        .is_some_and(|end| end > 0 && end <= reference_byte)
 }
 
 /// Producer-owned completion boundary for all enclosing conditional families.
 /// Zero is the neutral boundary for a declaration outside those families.
+#[cfg(test)]
 pub(crate) fn callable_guard_completion_byte(node: Node<'_>, source: &str) -> Option<usize> {
     let mut cache = PreprocessorContextCache::default();
     callable_guard_completion_byte_with_cache(node, source, &mut cache)
@@ -12021,10 +12233,8 @@ pub(crate) fn callable_guard_completion_byte_with_cache(
     let mut completion_byte = 0;
     let mut ancestor = node.parent();
     while let Some(conditional) = ancestor {
-        if matches!(
-            conditional.kind(),
-            "preproc_if" | "preproc_ifdef" | "preproc_elif"
-        ) && !is_file_covering_include_guard(conditional, source)
+        if is_guard_conditional(conditional)
+            && !cache.include_guard_opener(conditional, source)
             && !is_split_cpp_language_linkage_wrapper(conditional, node, source)
             && preprocessor_conditional_contains_descendant_with_cache(conditional, node, cache)
         {
@@ -12210,7 +12420,7 @@ fn preprocessor_conditional_family_has_terminal_else(
         };
         match alternative.kind() {
             "preproc_else" => return true,
-            "preproc_elif" => conditional = alternative,
+            "preproc_elif" | "preproc_elifdef" => conditional = alternative,
             _ => return false,
         }
     }
@@ -12232,8 +12442,9 @@ fn include_directive_guard_requirements<'guards>(
     node: Node<'_>,
     source: &str,
     effective_guards: &dyn Fn() -> Option<&'guards HashSet<PreprocessorGuard>>,
+    cache: &mut PreprocessorContextCache,
 ) -> Option<PreprocessorGuardEnvironment> {
-    let mut required = preprocessor_guard_environment_by_family(node, source)?;
+    let mut required = preprocessor_guard_environment_by_family_with_cache(node, source, cache)?;
     if !required.all.is_empty() {
         let effective = effective_guards();
         if !guards_compatible_at_reference(&required.all, effective) {
@@ -12257,7 +12468,8 @@ pub fn preprocessor_guard_environment(
     preprocessor_guard_environment_with_cache(node, source, &mut cache)
 }
 
-pub(crate) fn preprocessor_guard_environment_with_cache(
+#[doc(hidden)]
+pub fn preprocessor_guard_environment_with_cache(
     node: Node<'_>,
     source: &str,
     cache: &mut PreprocessorContextCache,
@@ -12298,12 +12510,11 @@ impl PreprocessorGuardEnvironment {
     }
 }
 
-fn preprocessor_guard_environment_by_family(
-    node: Node<'_>,
-    source: &str,
-) -> Option<PreprocessorGuardEnvironment> {
-    let mut cache = PreprocessorContextCache::default();
-    preprocessor_guard_environment_by_family_with_cache(node, source, &mut cache)
+fn is_guard_conditional(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef"
+    )
 }
 
 fn preprocessor_guard_environment_by_family_with_cache(
@@ -12315,10 +12526,8 @@ fn preprocessor_guard_environment_by_family_with_cache(
     let mut partial = HashSet::default();
     let mut ancestor = node.parent();
     while let Some(conditional) = ancestor {
-        if matches!(
-            conditional.kind(),
-            "preproc_if" | "preproc_ifdef" | "preproc_elif"
-        ) && !is_file_covering_include_guard(conditional, source)
+        if is_guard_conditional(conditional)
+            && !cache.include_guard_opener(conditional, source)
             && !is_split_cpp_language_linkage_wrapper(conditional, node, source)
             && preprocessor_conditional_contains_descendant_with_cache(conditional, node, cache)
         {
@@ -12384,14 +12593,6 @@ pub(crate) fn callable_preprocessor_guard_requirements_with_cache(
     Some(guards)
 }
 
-fn callable_preprocessor_ancestor_guards(
-    node: Node<'_>,
-    source: &str,
-) -> Option<Vec<PreprocessorGuard>> {
-    let mut cache = PreprocessorContextCache::default();
-    callable_preprocessor_ancestor_guards_with_cache(node, source, &mut cache)
-}
-
 fn callable_preprocessor_ancestor_guards_with_cache(
     node: Node<'_>,
     source: &str,
@@ -12400,8 +12601,8 @@ fn callable_preprocessor_ancestor_guards_with_cache(
     let mut guards = Vec::new();
     let mut ancestor = node.parent();
     while let Some(conditional) = ancestor {
-        if matches!(conditional.kind(), "preproc_if" | "preproc_ifdef")
-            && !is_file_covering_include_guard(conditional, source)
+        if is_guard_conditional(conditional)
+            && !cache.include_guard_opener(conditional, source)
             && !is_split_cpp_language_linkage_wrapper(conditional, node, source)
             && preprocessor_conditional_contains_descendant_with_cache(conditional, node, cache)
         {
@@ -12487,7 +12688,10 @@ pub(crate) fn preprocessor_guard_for_descendant(
         // descendant in any later branch must first exclude the parent branch,
         // then collect the nested `preproc_elif` guard from its own ancestor.
         PreprocessorBranch::Structured(alternative)
-            if matches!(alternative.kind(), "preproc_else" | "preproc_elif") =>
+            if matches!(
+                alternative.kind(),
+                "preproc_else" | "preproc_elif" | "preproc_elifdef"
+            ) =>
         {
             Some(guard.negated())
         }
@@ -12574,12 +12778,14 @@ pub fn merge_preprocessor_guards(
 }
 
 fn simple_preprocessor_guard(conditional: Node<'_>, source: &str) -> Option<PreprocessorGuard> {
-    if conditional.kind() == "preproc_ifdef" {
-        let name = conditional.child_by_field_name("name")?;
+    if matches!(conditional.kind(), "preproc_ifdef" | "preproc_elifdef") {
+        let name = conditional
+            .child_by_field_name("name")
+            .filter(|name| !name.is_missing())?;
         let name = node_text(name, source).to_string();
         return match conditional.child(0)?.kind() {
-            "#ifdef" => Some(PreprocessorGuard::Defined(name)),
-            "#ifndef" => Some(PreprocessorGuard::Undefined(name)),
+            "#ifdef" | "#elifdef" => Some(PreprocessorGuard::Defined(name)),
+            "#ifndef" | "#elifndef" => Some(PreprocessorGuard::Undefined(name)),
             _ => None,
         };
     }
@@ -12896,9 +13102,10 @@ fn callable_declaration_guard_requirements(
     node: Node<'_>,
     source: &str,
     reference: &CallableReferenceContext<'_>,
+    cache: &mut PreprocessorContextCache,
 ) -> Option<HashSet<PreprocessorGuard>> {
     let mut required = HashSet::default();
-    for guard in callable_preprocessor_ancestor_guards(node, source)? {
+    for guard in callable_preprocessor_ancestor_guards_with_cache(node, source, cache)? {
         match guard {
             PreprocessorGuard::Constant(true) => {}
             PreprocessorGuard::Constant(false) => return None,
@@ -12924,8 +13131,10 @@ fn callable_preprocessor_context_is_visible_for_reference(
     node: Node<'_>,
     source: &str,
     reference: &CallableReferenceContext<'_>,
+    cache: &mut PreprocessorContextCache,
 ) -> bool {
-    let Some(required) = callable_declaration_guard_requirements(node, source, reference) else {
+    let Some(required) = callable_declaration_guard_requirements(node, source, reference, cache)
+    else {
         return false;
     };
     if required.is_empty() || guard_requirements_hold_at_reference(&required, reference.guards()) {
@@ -12933,7 +13142,12 @@ fn callable_preprocessor_context_is_visible_for_reference(
     }
     reference.position.as_ref().is_some_and(|position| {
         guards_compatible_at_reference(&required, reference.guards())
-            && declaration_follows_completed_family_before_reference(node, source, position.byte)
+            && declaration_follows_completed_family_before_reference(
+                node,
+                source,
+                position.byte,
+                cache,
+            )
     })
 }
 
@@ -13066,7 +13280,7 @@ fn recovered_macro_namespace_name(function: Node<'_>, source: &str) -> Option<St
 /// macro-decorated class head or a namespace-opening macro token. A declaration
 /// in such a body keeps class or namespace scope, so a scope walk must step over
 /// the wrapper instead of treating the declaration as block local.
-pub(crate) fn is_recovered_declaration_scope_container(node: Node<'_>, source: &str) -> bool {
+pub fn is_recovered_declaration_scope_container(node: Node<'_>, source: &str) -> bool {
     crate::declarations::is_recovered_exported_class_container(node, source)
         || crate::declarations::is_recovered_fragmented_partial_specialization_container(
             node, source,
@@ -13242,10 +13456,18 @@ pub(crate) fn direct_unmatched_closing_brace(node: Node<'_>) -> bool {
 /// directive, or a namespace alias) stands under, or `None` when its guard
 /// environment cannot be represented.
 pub fn binding_site_guards(node: Node<'_>, source: &str) -> Option<HashSet<PreprocessorGuard>> {
+    binding_site_guards_with_cache(node, source, &mut PreprocessorContextCache::default())
+}
+
+pub(crate) fn binding_site_guards_with_cache(
+    node: Node<'_>,
+    source: &str,
+    cache: &mut PreprocessorContextCache,
+) -> Option<HashSet<PreprocessorGuard>> {
     if callable_preprocessor_context_is_visible(node, source) {
         Some(HashSet::default())
     } else {
-        preprocessor_guard_environment(node, source)
+        preprocessor_guard_environment_with_cache(node, source, cache)
     }
 }
 
@@ -13749,6 +13971,26 @@ pub fn cast_expression_type_node(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+/// Unwrap parentheses only when they contain a member access.
+pub fn cpp_member_call_callee(node: Node<'_>) -> Node<'_> {
+    let inner = brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression_with(
+        node,
+        |group| {
+            let mut cursor = group.walk();
+            let mut children = group
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() != "comment");
+            let child = children.next()?;
+            children.next().is_none().then_some(child)
+        },
+    );
+    if inner.kind() == "field_expression" {
+        inner
+    } else {
+        node
+    }
+}
+
 /// The expression a field access reads its member from.
 ///
 /// That is normally the node in the `argument` field. A preprocessor
@@ -13781,7 +14023,7 @@ pub fn cpp_field_expression_receiver(field: Node<'_>) -> Option<Node<'_>> {
 
 pub fn field_initializer_constructs_target(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
     owner: &CodeUnit,
 ) -> bool {
     // A qualified name in a constructor initializer denotes a base
@@ -13818,13 +14060,13 @@ pub fn field_initializer_constructs_target(
 /// `Owner` as the receiver type a member access through them resolves (#3286).
 /// A member whose declaration the index cannot decode keeps the by-value
 /// reading, which is what the declared-type match already assumed.
-fn field_holds_subobject(unit: &CodeUnit, ctx: &ScanCtx<'_>) -> bool {
+fn field_holds_subobject(unit: &CodeUnit, ctx: &ScanCtx<'_, '_>) -> bool {
     field_initializer_holds_subobject(&ctx.analyzer, ctx.visibility, unit)
 }
 
 fn qualified_base_initializer_constructs_target(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
     owner: &CodeUnit,
 ) -> bool {
     let Some(qualified) = first_named_child_of_kind(node, "qualified_identifier") else {
@@ -13865,7 +14107,7 @@ fn qualified_base_initializer_constructs_target(
         && resolves_target(&components[..components.len() - 1])
 }
 
-fn field_declares_type(unit: &CodeUnit, ctx: &ScanCtx<'_>, owner: &CodeUnit) -> bool {
+fn field_declares_type(unit: &CodeUnit, ctx: &ScanCtx<'_, '_>, owner: &CodeUnit) -> bool {
     ctx.visibility
         .field_declared_type_fact(&ctx.analyzer, unit)
         .is_some_and(|fact| {
@@ -14625,7 +14867,7 @@ fn normalize_field_type_text(type_text: &str) -> String {
     }
 }
 
-pub fn declaration_mentions_type(node: Node<'_>, ctx: &ScanCtx<'_>, owner: &CodeUnit) -> bool {
+pub fn declaration_mentions_type(node: Node<'_>, ctx: &ScanCtx<'_, '_>, owner: &CodeUnit) -> bool {
     let Some(type_node) = node.child_by_field_name("type") else {
         return false;
     };
@@ -14637,7 +14879,7 @@ pub fn declaration_mentions_type(node: Node<'_>, ctx: &ScanCtx<'_>, owner: &Code
     )
 }
 
-pub fn declaration_is_object_construction_candidate(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+pub fn declaration_is_object_construction_candidate(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     !ctx.analyzer
         .declarations(ctx.file)
         .into_iter()
@@ -14695,7 +14937,7 @@ pub fn declaration_constructor_initializer(
     DeclarationConstructorInitializer::Empty
 }
 
-pub fn declaration_constructor_arity(node: Node<'_>, _ctx: &ScanCtx<'_>) -> usize {
+pub fn declaration_constructor_arity(node: Node<'_>, _ctx: &ScanCtx<'_, '_>) -> usize {
     match declaration_constructor_initializer(node) {
         DeclarationConstructorInitializer::Arguments(arguments) => {
             argument_children(arguments).count()
@@ -14722,7 +14964,7 @@ fn first_descendant_of_kind<'tree>(root: Node<'tree>, kind: &str) -> Option<Node
     brokk_bifrost_core::analyzer::tree_walk::first_named_descendant_of_kind_inclusive(root, kind)
 }
 
-fn argument_shape_may_change_arity(node: Node<'_>) -> bool {
+pub(crate) fn argument_shape_may_change_arity(node: Node<'_>) -> bool {
     if node.kind() == "identifier" {
         return true;
     }
@@ -14871,6 +15113,7 @@ fn has_unresolved_include_visible_before_in_prepared(
         }),
     };
     let root = prepared.tree().root_node();
+    let mut guard_cache = PreprocessorContextCache::default();
     facts
         .iter()
         .filter(|fact| fact.end_byte <= before_byte)
@@ -14887,6 +15130,7 @@ fn has_unresolved_include_visible_before_in_prepared(
                 node,
                 prepared.source(),
                 &reference,
+                &mut guard_cache,
             ) && resolve_include_targets_with_index(file, &fact.path, include_targets).is_empty()
         })
 }
@@ -14940,6 +15184,83 @@ fn owning_preprocessor_conditionals(
         current = conditional.parent();
     }
     owners.into_boxed_slice()
+}
+
+// Count the actual directive tokens in document order, not the parsed
+// conditional nesting: recovery can assign an inner #endif to the outer
+// node. Missing tokens are synthetic and do not close a source conditional.
+fn is_recovered_or_exact_include_guard_opener(node: Node<'_>, source: &str) -> bool {
+    let Some(root) = node
+        .parent()
+        .filter(|parent| parent.kind() == "translation_unit")
+    else {
+        return false;
+    };
+    if named_children_iter(root)
+        .find(|child| child.kind() != "comment" && !is_pragma_once(*child, source))
+        != Some(node)
+        || !is_canonical_include_guard(node, source)
+    {
+        return false;
+    }
+    if is_file_covering_include_guard(node, source) {
+        return true;
+    }
+    if !root.has_error() {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut closed = false;
+    let mut stack = vec![root];
+    while let Some(current) = stack.pop() {
+        if current.is_missing() || current.kind() == "comment" || is_pragma_once(current, source) {
+            continue;
+        }
+        let directive = if current.kind() == "preproc_call" {
+            match current.child_by_field_name("directive") {
+                Some(directive) => Some(node_text(directive, source)),
+                None => return false,
+            }
+        } else if current.child_count() == 0 && current.kind().starts_with('#') {
+            Some(current.kind())
+        } else if current.child_count() == 0 && current.kind() == "preproc_directive" {
+            Some(node_text(current, source))
+        } else {
+            None
+        };
+        if let Some(directive) = directive {
+            if closed {
+                return false;
+            }
+            let Some(keyword) = directive.strip_prefix('#').map(str::trim_start) else {
+                return false;
+            };
+            match keyword {
+                "if" | "ifdef" | "ifndef" => depth += 1,
+                "else" | "elif" | "elifdef" | "elifndef" if depth <= 1 => return false,
+                "endif" => {
+                    let Some(next) = depth.checked_sub(1) else {
+                        return false;
+                    };
+                    depth = next;
+                    closed = depth == 0;
+                }
+                "" => return false,
+                _ => {}
+            }
+            continue;
+        }
+        if current.child_count() == 0 {
+            if closed {
+                return false;
+            }
+            continue;
+        }
+        let mut cursor = current.walk();
+        let children: Vec<_> = current.children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    closed && depth == 0
 }
 
 fn is_file_covering_include_guard(node: Node<'_>, source: &str) -> bool {
@@ -15417,6 +15738,50 @@ pub struct OrphanedNamespaceScopeIndex {
 }
 
 impl OrphanedNamespaceScopeIndex {
+    pub fn allocated_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut bytes = allocation_size(
+            self.brace_closes
+                .capacity()
+                .saturating_mul(2 * std::mem::size_of::<(usize, Range)>() + 1),
+        )
+        .saturating_add(allocation_size(
+            self.regions
+                .capacity()
+                .saturating_mul(std::mem::size_of::<RecoveredNamespaceRegion>()),
+        ));
+        for region in &self.regions {
+            bytes = bytes
+                .saturating_add(allocation_size(
+                    region
+                        .components
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                ))
+                .saturating_add(allocation_size(
+                    region
+                        .component_ranges
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Range>()),
+                ))
+                .saturating_add(allocation_size(
+                    region
+                        .component_name_ranges
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Range>()),
+                ))
+                .saturating_add(allocation_size(
+                    region
+                        .component_closes
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Option<Range>>()),
+                ));
+            for name in &region.components {
+                bytes = bytes.saturating_add(allocation_size(name.capacity()));
+            }
+        }
+        bytes
+    }
     pub fn build(root: Node<'_>, source: &str) -> Self {
         if !root.has_error() {
             return Self::default();
@@ -16591,11 +16956,7 @@ fn parameter_declaration_is_local_expression<T: Clone + Eq + Hash>(
     bindings: &LocalInferenceEngine<T>,
 ) -> bool {
     let text = node_text(parameter, source).trim();
-    if text
-        .chars()
-        .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
-        && bindings.is_shadowed(text)
-    {
+    if brokk_bifrost_core::text_utils::is_cpp_identifier(text) && bindings.is_shadowed(text) {
         return true;
     }
 
@@ -18509,7 +18870,7 @@ pub fn recovered_relational_template_member_call(
 fn parenthesized_call_argument_arity(arguments: Node<'_>) -> Option<usize> {
     let expression = arguments.named_child(0)?;
     if expression.kind() != "comma_expression" {
-        return Some(1);
+        return (!is_spread_argument_node(expression)).then_some(1);
     }
     let mut arity = 0usize;
     let mut stack = vec![expression];
@@ -18517,6 +18878,8 @@ fn parenthesized_call_argument_arity(arguments: Node<'_>) -> Option<usize> {
         if node.kind() == "comma_expression" {
             stack.push(node.child_by_field_name("right")?);
             stack.push(node.child_by_field_name("left")?);
+        } else if is_spread_argument_node(node) {
+            return None;
         } else {
             arity += 1;
         }
@@ -19414,7 +19777,10 @@ fn indexed_c_tag_kind(analyzer: &CppGraphSource<'_>, code_unit: &CodeUnit) -> Op
     None
 }
 
-pub fn visible_owner_from_member_name(ctx: &ScanCtx<'_>, code_unit: &CodeUnit) -> Option<CodeUnit> {
+pub fn visible_owner_from_member_name(
+    ctx: &ScanFileState<'_>,
+    code_unit: &CodeUnit,
+) -> Option<CodeUnit> {
     if !code_unit.owner_is_type_scope() {
         return None;
     }
@@ -19623,6 +19989,26 @@ pub fn cpp_canonical_alias_target_text(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18801: pack arity lower bounds cannot discard variadic and defaulted targets"
+    )]
+    fn pack_minimum_arity_evidence() {
+        use super::CallArityEvidence;
+        use brokk_bifrost_core::analyzer::model::CallableArity;
+        let minimum = CallArityEvidence::AtLeast(2);
+        assert_eq!(minimum.exact(), None);
+        assert_eq!(
+            minimum.accepts(CallableArity::new(0, 1, false)),
+            Some(false)
+        );
+        assert_eq!(minimum.accepts(CallableArity::new(0, 2, false)), None);
+        assert_eq!(minimum.accepts(CallableArity::new(0, 0, true)), None);
+        assert_eq!(
+            CallArityEvidence::Unknown.accepts(CallableArity::exact(0)),
+            None
+        );
+    }
 
     #[test]
     fn resolver_displaced_conditional_grammar_boundary() {
@@ -20153,7 +20539,6 @@ mod tests {
             compute_line_starts(source),
             LanguageDialect::Standard(Language::Cpp),
             PreparedSourceOrigin::Disk,
-            None,
         )
     }
 
@@ -20782,6 +21167,160 @@ consteval int leading_zeroes(uint64_t input_num, int last_bit = 0) {
     }
 
     #[test]
+    #[hardwon(
+        "#6398: recovered file guards must not hide completed callable families or compiler directives"
+    )]
+    fn recovered_guard_keeps_complete_callable_family_and_ident_directives() {
+        let parse = |source: &str| {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_cpp::LANGUAGE.into())
+                .unwrap();
+            parser.parse(source, None).unwrap()
+        };
+        let clean = "#ifndef G\n#define G\n#ident \"example\"\nvoid f();\n#endif\n";
+        let tree = parse(clean);
+        let root = tree.root_node();
+        let opener = named_children_iter(root).next().unwrap();
+        assert!(is_recovered_or_exact_include_guard_opener(opener, clean));
+        let recovered = "#ifndef G\n#define G\n#ident \"example\"\nnamespace a = x;\nnamespace b = y;\nnamespace c = z;\n#if X\nvoid target();\n#else\nvoid other();\n#endif\nvoid use() { target(); }\nFMT_BEGIN_EXPORT\ntemplate <typename C> class V {\n#if A\nATTR\n#endif\nX V(const C* s) {\n#if B\nif (s) { return; }\n#endif\nint n = 0;\n}\n};\n#endif\n";
+        let tree = parse(recovered);
+        let root = tree.root_node();
+        assert!(root.has_error());
+        let opener = named_children_iter(root).next().unwrap();
+        assert!(
+            is_recovered_or_exact_include_guard_opener(opener, recovered),
+            "{}",
+            root.to_sexp()
+        );
+        let mut cache = PreprocessorContextCache::default();
+        let aliases: Vec<_> = named_children_iter(opener)
+            .filter(|node| node.kind() == "namespace_alias_definition")
+            .collect();
+        assert_eq!(aliases.len(), 3);
+        for alias in aliases {
+            assert_eq!(
+                binding_site_guards_with_cache(alias, recovered, &mut cache),
+                Some(HashSet::default())
+            );
+        }
+        assert_eq!(cache.include_guard_proof_computations, 1);
+        let offset = recovered.find("target").unwrap();
+        let target = root
+            .descendant_for_byte_range(offset, offset + "target".len())
+            .unwrap();
+        let completion = callable_guard_completion_byte(target, recovered);
+        let use_offset = recovered.find("void use").unwrap();
+        assert!(
+            completion.is_some_and(|end| end > 0 && end <= use_offset),
+            "{completion:?}"
+        );
+        assert_eq!(
+            preprocessor_guard_environment(target, recovered),
+            Some(HashSet::from_iter([PreprocessorGuard::Boolean(
+                BooleanGuardExpression::Truthy("X".into())
+            )]))
+        );
+    }
+
+    #[test]
+    #[hardwon("#6398: recovered include guard proof must retain real conditional branches")]
+    fn recovered_include_guard_requires_balanced_final_terminator() {
+        let parse = |source: &str| {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_cpp::LANGUAGE.into())
+                .unwrap();
+            parser.parse(source, None).unwrap()
+        };
+        for source in [
+            "#ifndef G\n#define G\nint before;\n#endif\nint after = ;\n",
+            "#ifndef G\n#define G\nint a;\n#else\nint b;\n#endif\n",
+            "#ifndef G\n#define G\nint a;\n#elif FEATURE\nint b;\n#endif\n",
+        ] {
+            let tree = parse(source);
+            let root = tree.root_node();
+            if source.contains("int after = ;") {
+                assert!(root.has_error(), "partial guard must exercise recovery");
+                let byte = source.find("before").unwrap();
+                let name = root
+                    .descendant_for_byte_range(byte, byte + "before".len())
+                    .unwrap();
+                assert_eq!(
+                    preprocessor_guard_environment(name, source),
+                    Some(HashSet::from_iter([PreprocessorGuard::Undefined(
+                        "G".into()
+                    )]))
+                );
+            }
+            let opener = named_children_iter(root).next().expect("opener");
+            assert!(
+                !is_recovered_or_exact_include_guard_opener(opener, source),
+                "{source}"
+            );
+        }
+        // The pre-existing exact predicate accepts a sole guard node even
+        // when its terminator is missing. Exercise the recovery proof with
+        // top-level siblings and an unmatched inner conditional instead.
+        let unclosed = "#ifndef G\n#define G\nFMT_BEGIN_EXPORT\ntemplate <typename C> class V {\n#if A\nATTR\n#endif\nX V(const C* s) {\n#if B\nif (s) { return; }\n#endif\nint n = 0;\n}\n};\n#if UNFINISHED\nint x;\n";
+        let tree = parse(unclosed);
+        let root = tree.root_node();
+        assert!(root.has_error());
+        assert!(
+            named_children_iter(root)
+                .filter(|n| n.kind() != "comment")
+                .count()
+                > 1
+        );
+        let opener = named_children_iter(root).next().unwrap();
+        assert!(!is_recovered_or_exact_include_guard_opener(
+            opener, unclosed
+        ));
+        let spaced = "#ifndef G\n#define G\n# if FEATURE\nint a;\n#  endif\n#endif\n";
+        let tree = parse(spaced);
+        let opener = named_children_iter(tree.root_node()).next().unwrap();
+        assert!(is_recovered_or_exact_include_guard_opener(opener, spaced));
+        // The generic environment collects the nested #elif node separately.
+        let conditional = "#ifndef G\n#define G\n#ifdef FEATURE\nint feature;\n#elif OTHER\nint other;\n#endif\n#endif\n";
+        let tree = parse(conditional);
+        let root = tree.root_node();
+        let at = |name: &str| {
+            let byte = conditional.find(name).unwrap();
+            root.descendant_for_byte_range(byte, byte + name.len())
+                .unwrap()
+        };
+        assert_eq!(
+            preprocessor_guard_environment(at("feature"), conditional),
+            Some(HashSet::from_iter([PreprocessorGuard::Defined(
+                "FEATURE".into()
+            )]))
+        );
+        let other =
+            preprocessor_guard_environment(at("other"), conditional).expect("readable elif");
+        assert!(other.contains(&PreprocessorGuard::Undefined("FEATURE".into())));
+        assert!(
+            other.contains(&PreprocessorGuard::Boolean(BooleanGuardExpression::Truthy(
+                "OTHER".into()
+            )))
+        );
+        let source = "#ifndef G\n#define G\n#undef G\n#ifndef G\nint guarded;\n#endif\n#endif\n";
+        let tree = parse(source);
+        let root = tree.root_node();
+        let opener = named_children_iter(root).next().expect("opener");
+        assert!(is_recovered_or_exact_include_guard_opener(opener, source));
+        let byte = source.find("guarded").unwrap();
+        let target = root
+            .descendant_for_byte_range(byte, byte + "guarded".len())
+            .unwrap();
+        assert_eq!(
+            preprocessor_guard_environment(target, source),
+            Some(HashSet::from_iter([PreprocessorGuard::Undefined(
+                "G".into()
+            )]))
+        );
+    }
+
+    #[test]
     #[hardwon("6ffe85773652: C++ declaration recovery regressed for this structured syntax edge")]
     fn structured_conditional_array_bound_preserves_the_real_guard() {
         let damaged = "#ifndef API_H\n#define API_H\nextern char option_buffer[\n#ifdef FEATURE_X\n    16 +\n#endif\n    1];\n\nvoid target(void);\n#endif\n";
@@ -21090,6 +21629,85 @@ consteval int leading_zeroes(uint64_t input_num, int last_bit = 0) {
                 !macro_modifier_decorated_type_node(node),
                 "{declared} is outside the macro-decorated head scope: {}",
                 node.parent().expect("parent").to_sexp()
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#19562: callable elif branches lost their own conditions")]
+    fn callable_elif_chain_guards() {
+        let source = "#if A\nint first();\n#elif B\nint second();\n#elif C\nint third();\n#else\nint last();\n#endif\n";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let a = PreprocessorGuard::Boolean(BooleanGuardExpression::Truthy("A".into()));
+        let b = PreprocessorGuard::Boolean(BooleanGuardExpression::Truthy("B".into()));
+        let c = PreprocessorGuard::Boolean(BooleanGuardExpression::Truthy("C".into()));
+        for (name, expected) in [
+            ("second", vec![a.negated(), b.clone()]),
+            ("third", vec![a.negated(), b.negated(), c.clone()]),
+            ("last", vec![a.negated(), b.negated(), c.negated()]),
+        ] {
+            let start = source.find(name).unwrap();
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + name.len())
+                .unwrap();
+            let expected = expected.into_iter().collect::<HashSet<_>>();
+            let mut cache = PreprocessorContextCache::default();
+            assert_eq!(
+                callable_preprocessor_guard_requirements_with_cache(node, source, &mut cache),
+                Some(expected.clone()),
+                "{name}"
+            );
+            assert_eq!(
+                preprocessor_guard_environment(node, source),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#19562: elifdef and elifndef branches lost their conditions")]
+    fn callable_elifdef_chain_guards() {
+        let source = "#if A\nint first();\n#elifdef B\nint second();\n#elifndef C\nint third();\n#else\nint last();\n#endif\n";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let a = PreprocessorGuard::Boolean(BooleanGuardExpression::Truthy("A".into()));
+        let b = PreprocessorGuard::Defined("B".into());
+        let c = PreprocessorGuard::Undefined("C".into());
+        for (name, expected) in [
+            ("second", vec![a.negated(), b.clone()]),
+            ("third", vec![a.negated(), b.negated(), c.clone()]),
+            ("last", vec![a.negated(), b.negated(), c.negated()]),
+        ] {
+            let start = source.find(name).unwrap();
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + name.len())
+                .unwrap();
+            let expected = expected.into_iter().collect::<HashSet<_>>();
+            let mut cache = PreprocessorContextCache::default();
+            assert_eq!(
+                callable_preprocessor_guard_requirements_with_cache(node, source, &mut cache),
+                Some(expected.clone()),
+                "{name}"
+            );
+            assert_eq!(
+                preprocessor_guard_environment(node, source),
+                Some(expected),
+                "{name}"
             );
         }
     }
@@ -21996,3 +22614,12 @@ mod resolver_lookup_key_properties {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "receipt_inventory_tests.rs"]
+mod receipt_inventory_tests;
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[path = "receipt_test_support.rs"]
+pub mod receipt_test_support;

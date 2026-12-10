@@ -11,7 +11,7 @@
 -- inventory evidence. This finite fixed point also reaches chains beyond 64
 -- hops without silently losing their terminal declarations or open inventory.
 WITH RECURSIVE root_coverage AS MATERIALIZED (
- SELECT authority_digest,derivation_identity FROM temp.selected_rust_root_route_coverage
+ SELECT * FROM temp.selected_rust_root_route_coverage
 ), targets(summary_id, module_path, name, followed) AS (
  SELECT ?1, ?2, ?4, 0
  UNION
@@ -38,7 +38,7 @@ WITH RECURSIVE root_coverage AS MATERIALIZED (
   -- Test the module traversed here, not the requesting descendant; otherwise
   -- `use super::execution::...` can pick up the requester's child module
   -- through its parent's `pub use search::*`.
-  AND NOT EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_exports AS declared
+  AND NOT EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_exports_surface AS declared
                  WHERE declared.summary_id=owner.summary_id
                    AND declared.module_path=targets.module_path
                    AND declared.namespace=?3 AND declared.name=targets.name
@@ -163,9 +163,15 @@ WITH RECURSIVE root_coverage AS MATERIALIZED (
                      WHERE dense.blob_id=attachment.blob_id AND dense.id_space=7
                        AND dense.surface_ordinal=placed.scope_surface_ordinal)
  CROSS JOIN root_coverage AS coverage
+ CROSS JOIN main.rust_placement_root_route_selections AS selection
+  ON selection.workspace_id=coverage.workspace_id AND selection.lang='rust'
+ AND selection.generation=coverage.generation AND selection.unit_key=owner.unit_key
+ AND selection.rel_path=attachment.rel_path AND selection.summary_id=source.summary_id AND selection.blob_id=attachment.blob_id
+ AND selection.valid_from<=coverage.revision
+ AND (selection.valid_until IS NULL OR coverage.revision<selection.valid_until)
  CROSS JOIN main.rust_placement_root_route_seals AS seal
   ON seal.summary_id=source.summary_id AND seal.rel_path=attachment.rel_path
- AND seal.blob_id=attachment.blob_id AND seal.authority_digest=coverage.authority_digest
+ AND seal.blob_id=attachment.blob_id AND seal.authority_digest=selection.product_digest
  AND seal.derivation_identity=coverage.derivation_identity
  CROSS JOIN main.source_rust_import_targets AS imported
   ON imported.blob_id=scope.blob_id AND imported.native_scope=scope.resolution_scope
@@ -187,7 +193,7 @@ WITH RECURSIVE root_coverage AS MATERIALIZED (
  UNION
  -- A module's own glob imports bind names in that module and in the modules
  -- it declares, whether or not the glob re-exports them.
- -- `rust_crate_glob_reexport_routes` carries only the non-private globs, so a
+ -- The summary glob-reexport relation carries only the non-private globs, so a
  -- private `use crate::*;` was invisible here and a name it binds looked like
  -- a route that left the workspace. The binding is private to the module that
  -- writes it, and a private binding is in scope in that module's descendants:
@@ -236,7 +242,7 @@ WITH RECURSIVE root_coverage AS MATERIALIZED (
   -- only within it, and does not match here. `data/src/dim/tree.rs` holds a
   -- function-local `use super::super::sym::SymbolValues;` while the module
   -- globs `sym::*`, and both the glob route and the local binding are right.
-  AND NOT EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_exports AS declared
+  AND NOT EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_exports_surface AS declared
                  WHERE declared.summary_id=owner.summary_id
                    AND declared.module_path=targets.module_path
                    AND declared.namespace=?3 AND declared.name=targets.name

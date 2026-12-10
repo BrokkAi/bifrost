@@ -8,29 +8,31 @@ mod tests {
 
     use brokk_bifrost_analysis::analyzer::store::test_support::assert_prior_parsed_blob_invalidated;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    pub(super) use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
+    #[cfg(unix)]
+    pub(super) use brokk_bifrost_store::analyzer::store::AnalyzerStore;
 
     pub(super) use std::sync::Arc;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    pub(super) use brokk_bifrost_store::analyzer::store::GenerationId;
 
     pub(super) use brokk_bifrost_core::hash::HashMap;
 
     pub(super) use brokk_bifrost_core::analyzer::model::Language;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::MAX_LIMITED_QUERY_ROW_BYTES;
+    pub(super) use brokk_bifrost_store::analyzer::store::MAX_LIMITED_QUERY_ROW_BYTES;
 
     pub(super) use brokk_bifrost_core::analyzer::model::PackageAnchor;
 
     pub(super) use brokk_bifrost_core::analyzer::model::ProjectFile;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::epoch;
+    pub(super) use brokk_bifrost_store::analyzer::store::epoch;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    pub(super) use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     pub(super) use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::usize_to_i64;
+    pub(super) use brokk_bifrost_store::analyzer::store::usize_to_i64;
 
     use brokk_bifrost_core::test_support::write_file;
 
@@ -42,10 +44,10 @@ mod tests {
             "main.go",
             "package sample\nimport \"fmt\"\nfunc run() { fmt.Println(\"ok\") }\n",
         );
-        let state = parse_state(&GoAdapter, &file);
+        let state = parse_state(&GoAdapter::default(), &file);
         assert_eq!(state.imports.len(), 1, "fixture should persist one import");
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("go", "limited-import-row-bytes-v1")
             .unwrap();
@@ -54,7 +56,7 @@ mod tests {
                 &crate::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                 generation,
-                &GoAdapter,
+                &GoAdapter::default(),
                 &state,
             )
             .unwrap();
@@ -74,8 +76,6 @@ mod tests {
                 brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
             // Corrupt one canonical row deliberately; ordinary publication
             // cannot mutate sealed import facts.
-            conn.execute_batch("DROP TRIGGER source_imports_no_update_after_seal")
-                .unwrap();
             assert_eq!(
                 conn.execute(
                     // `hex` doubles its argument's length, so this writes a
@@ -113,10 +113,10 @@ mod tests {
             "main.go",
             "package sample\nimport (\n  \"fmt\"\n  \"os\"\n)\nfunc run() { fmt.Println(os.Args) }\n",
         );
-        let state = parse_state(&GoAdapter, &file);
+        let state = parse_state(&GoAdapter::default(), &file);
         assert_eq!(state.imports.len(), 2, "fixture should persist two imports");
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("go", "limited-import-count-integrity-v1")
             .unwrap();
@@ -125,7 +125,7 @@ mod tests {
                 &crate::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                 generation,
-                &GoAdapter,
+                &GoAdapter::default(),
                 &state,
             )
             .unwrap();
@@ -174,9 +174,9 @@ mod tests {
             .build();
         let file = fixture.file("main.go");
         let oid = oid_for(content.as_bytes());
-        let adapter = GoAdapter;
+        let adapter = GoAdapter::default();
         let state = parse_state(&adapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generations = HashMap::from_iter([("go".to_string(), GenerationId::BOOTSTRAP)]);
         let entry = [(
             file.clone(),
@@ -200,11 +200,9 @@ mod tests {
             let _fixture =
                 brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
             // Deliberately damage publication witnesses, not their sealed
-            // children. The Go family seal otherwise correctly rejects the
-            // source-manifest cascade through occurrence-linked type rows.
+            // children.
             conn.execute_batch(
-                "DROP TRIGGER source_go_manifests_no_delete_after_seal;
-                 DELETE FROM source_go_manifests;
+                "DELETE FROM source_language_manifests WHERE family=2;
                  DROP TRIGGER source_fact_manifests_no_direct_delete;",
             )
             .unwrap();
@@ -242,13 +240,13 @@ mod tests {
     )]
     fn go_vendor_attribution_records_fresh_locator_inputs() {
         use brokk_bifrost_analysis::analyzer::{
-            AnalyzerQueryScope, ReadKey, ReadLedger,
+            AnalyzerQueryScope, ReadLedger,
             languages::language_support,
+            read_ledger::{MetadataPathState, workspace_metadata_read_key},
             semantic_model::{SemanticModelMatchedCoordinate, SemanticModelMatchedEvidence},
-            tree_sitter_analyzer::record_owned_identity_walk_inputs,
+            tree_sitter_analyzer::{IdentityWalkAnswer, record_owned_identity_walk_inputs},
         };
         use brokk_bifrost_analysis::test_support::AnalyzerFixture;
-        use brokk_bifrost_core::gitblob::ParseVariant;
 
         let original = "# example.com/dep v1.0.0\nexample.com/dep\n";
         let updated = "# example.com/dep v1.2.0\nexample.com/dep\n";
@@ -284,13 +282,21 @@ mod tests {
         };
         let lookup = |ledger: &Arc<ReadLedger>| {
             let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(ledger));
-            support.is_vendored_copy_of(&file, &evidence, &mut |input| {
+            support.is_vendored_copy_of(analyzer.project(), &file, &evidence, &mut |input| {
                 record_owned_identity_walk_inputs(
                     analyzer,
                     Language::Go,
                     file.root(),
                     [input],
-                    |_, _| true,
+                    // This test drives the fresh-bytes locator path, so it
+                    // stands in for a generation captured at this content.
+                    |file| match std::fs::read(file.abs_path()) {
+                        Ok(bytes) => Some(IdentityWalkAnswer::Present {
+                            content_digest:
+                                brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(&bytes),
+                        }),
+                        Err(_) => Some(IdentityWalkAnswer::Absent),
+                    },
                 );
             })
         };
@@ -305,17 +311,17 @@ mod tests {
         source.write(updated).unwrap();
         let fresh = Arc::new(ReadLedger::new());
         assert!(lookup(&fresh));
-        let changed = ReadKey::file(
+        // The vendor listing is project metadata: the walk records the
+        // build-authority answer, not an untagged file read.
+        let changed = workspace_metadata_read_key(
             Language::Go,
             listing,
-            oid_for(updated.as_bytes()),
-            ParseVariant::Empty,
+            MetadataPathState::Present(oid_for(updated.as_bytes())),
         );
-        let stale = ReadKey::file(
+        let stale = workspace_metadata_read_key(
             Language::Go,
             listing,
-            oid_for(original.as_bytes()),
-            ParseVariant::Empty,
+            MetadataPathState::Present(oid_for(original.as_bytes())),
         );
         assert!(fresh.keys().contains(&changed));
         assert!(!fresh.keys().contains(&stale));
@@ -354,14 +360,20 @@ mod tests {
         let workspace = WorkspaceId::for_root(temp.path());
         let langs = vec!["go".to_owned()];
         let (generation, key) = {
-            let state = parse_state(&GoAdapter, &file);
+            let state = parse_state(&GoAdapter::default(), &file);
             let key = BlobKey::unvaried(oid_for(state.source.as_bytes()), "go");
             let store = AnalyzerStore::open_persistent(&db).unwrap();
             let generation = store
                 .ensure_language_epoch_value("go", &epoch::go_epoch_before_contained_module_probe())
                 .unwrap();
             store
-                .write_parsed_blob_at_generation(&file, &key, generation, &GoAdapter, &state)
+                .write_parsed_blob_at_generation(
+                    &file,
+                    &key,
+                    generation,
+                    &GoAdapter::default(),
+                    &state,
+                )
                 .unwrap();
             let snapshot = store
                 .sync_workspace_inputs_for_workspace(
@@ -453,7 +465,11 @@ mod tests {
 
         let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
         let project = Arc::new(FilesystemProject::new(temp.path().to_path_buf()).unwrap());
-        let context = store_context_from_shared_store(project.as_ref(), Arc::clone(&store), false);
+        let context = store_context_from_shared_store(
+            project.as_ref(),
+            crate::engine_tests::shared_store_for_test(Arc::clone(&store)),
+            false,
+        );
         let go = GoAnalyzer::new_with_config_store_context(
             project,
             AnalyzerConfig::default(),
@@ -508,17 +524,17 @@ mod tests {
             "client.go",
             "package shop\n\ntype Client struct{}\n\nfunc (c *Client) Send(orderID string) {}\n\nfunc Total(orderID string) int64 { return 0 }\n",
         );
-        let state = Arc::new(parse_state(&GoAdapter, &file));
+        let state = Arc::new(parse_state(&GoAdapter::default(), &file));
         let prior_epoch = epoch::go_epoch_before_callable_modifier_metadata();
-        assert_prior_parsed_blob_invalidated(&GoAdapter, state.as_ref(), &prior_epoch);
+        assert_prior_parsed_blob_invalidated(&GoAdapter::default(), state.as_ref(), &prior_epoch);
     }
     #[test]
     fn go_source_membership_digest_epoch_invalidates_prior_parsed_blobs() {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "client.go", "package shop\n\nfunc Send() {}\n");
-        let state = Arc::new(parse_state(&GoAdapter, &file));
+        let state = Arc::new(parse_state(&GoAdapter::default(), &file));
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let prior_epoch = epoch::go_epoch_before_source_membership_digest();
         let prior_generation = store
             .ensure_language_epoch_value("go", &prior_epoch)
@@ -528,7 +544,7 @@ mod tests {
                 &ProjectFile::new(temp.path(), "client.go"),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                 prior_generation,
-                &GoAdapter,
+                &GoAdapter::default(),
                 state.as_ref(),
             )
             .unwrap();
@@ -538,7 +554,7 @@ mod tests {
                 .unwrap()
         );
 
-        let current_generation = store.ensure_language_epoch(&GoAdapter).unwrap();
+        let current_generation = store.ensure_language_epoch(&GoAdapter::default()).unwrap();
 
         assert_ne!(current_generation, prior_generation);
         assert!(
@@ -559,17 +575,17 @@ mod tests {
     fn go_source_owned_package_lookup_epoch_invalidates_prior_parsed_blobs() {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "client.go", "package shop\n\nfunc Send() {}\n");
-        let state = Arc::new(parse_state(&GoAdapter, &file));
+        let state = Arc::new(parse_state(&GoAdapter::default(), &file));
         let prior_epoch = epoch::go_epoch_before_source_owned_package_lookups();
-        assert_prior_parsed_blob_invalidated(&GoAdapter, state.as_ref(), &prior_epoch);
+        assert_prior_parsed_blob_invalidated(&GoAdapter::default(), state.as_ref(), &prior_epoch);
     }
     #[test]
     fn go_argument_independent_call_coverage_epoch_invalidates_prior_parsed_blobs() {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "client.go", "package shop\n\nfunc Send() {}\n");
-        let state = Arc::new(parse_state(&GoAdapter, &file));
+        let state = Arc::new(parse_state(&GoAdapter::default(), &file));
         let prior_epoch = epoch::go_epoch_before_argument_independent_call_reference_coverage();
-        assert_prior_parsed_blob_invalidated(&GoAdapter, state.as_ref(), &prior_epoch);
+        assert_prior_parsed_blob_invalidated(&GoAdapter::default(), state.as_ref(), &prior_epoch);
     }
     /// The anchored encoding changes only Rust rows. Rust blobs cached under
     /// the pre-change salt must be discarded, and a Go blob cached alongside
@@ -591,10 +607,10 @@ mod tests {
             "internal/service/service.go",
             "package service\ntype Client struct{}\n",
         );
-        let go_state = Arc::new(parse_state(&GoAdapter, &go_file));
+        let go_state = Arc::new(parse_state(&GoAdapter::default(), &go_file));
         let go_oid = oid_for(go_state.source.as_bytes());
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let prior_rust_generation = store
             .ensure_language_epoch_value("rust", &epoch::rust_epoch_before_anchored_fq_encoding())
             .unwrap();
@@ -607,13 +623,13 @@ mod tests {
                 rust_state.as_ref(),
             )
             .unwrap();
-        let go_generation = store.ensure_language_epoch(&GoAdapter).unwrap();
+        let go_generation = store.ensure_language_epoch(&GoAdapter::default()).unwrap();
         store
             .write_parsed_blob_at_generation(
                 &crate::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(go_oid, "go"),
                 go_generation,
-                &GoAdapter,
+                &GoAdapter::default(),
                 go_state.as_ref(),
             )
             .unwrap();
@@ -645,7 +661,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            store.ensure_language_epoch(&GoAdapter).unwrap(),
+            store.ensure_language_epoch(&GoAdapter::default()).unwrap(),
             go_generation,
             "the Rust salt bump must not move Go's epoch"
         );
@@ -666,9 +682,9 @@ mod tests {
         let file_a = write_file(root, "alpha/client.go", content);
         let file_b = write_file(root, "beta/client.go", content);
         let oid = oid_for(content.as_bytes());
-        let adapter = GoAdapter;
+        let adapter = GoAdapter::default();
         let state = parse_state(&adapter, &file_a);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
 
         store
             .write_parsed_blob(
@@ -682,6 +698,11 @@ mod tests {
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                 &adapter,
                 &file_a,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_a.root(), file_a.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -690,6 +711,11 @@ mod tests {
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                 &adapter,
                 &file_b,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_b.root(), file_b.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -718,12 +744,12 @@ mod tests {
         let source = "package service\n";
         let file = write_file(temp.path(), "service/service.go", source);
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
-                &GoAdapter,
-                &parse_state(&GoAdapter, &file),
+                &GoAdapter::default(),
+                &parse_state(&GoAdapter::default(), &file),
             )
             .unwrap();
 
@@ -755,12 +781,12 @@ mod tests {
         let file = write_file(temp.path(), "service/service.go", source);
         let persisted_oid = oid_for(source.as_bytes());
         let missing_oid = oid_for(b"package missing\n");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(persisted_oid, "go"),
-                &GoAdapter,
-                &parse_state(&GoAdapter, &file),
+                &GoAdapter::default(),
+                &parse_state(&GoAdapter::default(), &file),
             )
             .unwrap();
 

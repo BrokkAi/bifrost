@@ -5,19 +5,20 @@ use super::graph_unit::{
     GraphUnitFile, GraphUnitRules, project_native_graph_definitions, stage_unit_reference_edges,
 };
 use crate::CancellationToken;
-use crate::analyzer::resolution::fact_resolution::SelectedFactOperationBlueprint;
+use crate::analyzer::operation::stage::{
+    GraphStageOperation, JvmForwardOperationContext, JvmGraphFileContext, JvmImportContextGap,
+};
 use crate::analyzer::resolution::*;
 use crate::analyzer::store::resolution_operation::graph_stage::*;
-use crate::analyzer::store::resolution_operation::jvm_context::{
-    JvmGraphStageTables, JvmImportContext, JvmImportContextGap,
-};
-use crate::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
 use crate::analyzer::store::resolution_operation::*;
 use crate::analyzer::store::*;
 use crate::analyzer::{IAnalyzer, Language, ProjectFile};
 use crate::hash::HashMap;
 use brokk_bifrost_core::analyzer::common::language_for_file;
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+use brokk_bifrost_resolution_api::resolution::snapshot_api::{
+    SelectedFactResolutionBlueprintApi, SelectedFactResolutionBlueprintHandle,
+};
 use brokk_bifrost_store_api::selection::SelectedResolutionUnavailable;
 use std::collections::BTreeMap;
 
@@ -42,10 +43,10 @@ impl GraphStageAdapter for JvmGraphStageAdapter<'_> {
 
     type Unit = &'static str;
     type Payload = GraphStageBatches<JvmGraphBatch>;
-    type HelperTables<'stage> = JvmGraphStageTables<'stage>;
+    type HelperTables<'stage> = Box<dyn GraphStageHelperTables + 'stage>;
     fn units(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn GraphStageOperation<'_>,
         files: &[ProjectFile],
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<GraphStageAdmission<Self::Unit>>> {
@@ -90,18 +91,18 @@ impl GraphStageAdapter for JvmGraphStageAdapter<'_> {
     }
     fn helper_tables<'stage>(
         &self,
-        operation: &'stage SelectedResolutionOperation<'_, '_>,
+        operation: &'stage dyn GraphStageOperation<'_>,
         _unit: &Self::Unit,
     ) -> Result<Self::HelperTables<'stage>> {
         Ok(operation.jvm_graph_stage_tables())
     }
     #[allow(clippy::too_many_arguments)]
-    fn run_unit<'operation, 'store, 'input>(
+    fn run_unit<'operation, 'input>(
         &self,
-        operation: &'operation SelectedResolutionOperation<'store, 'input>,
+        operation: &'operation dyn GraphStageOperation<'input>,
         unit: &Self::Unit,
         files: &[ProjectFile],
-        _guard: &mut GraphStageGuard<'operation, 'store, Self::HelperTables<'operation>>,
+        _guard: &mut GraphStageGuard<'operation, Self::HelperTables<'operation>>,
         maximum_batch_size: usize,
         cancellation: &CancellationToken,
         context_metrics: &mut SelectedResolutionContextMetrics,
@@ -119,7 +120,6 @@ impl GraphStageAdapter for JvmGraphStageAdapter<'_> {
             language,
             import_gaps: HashMap::default(),
         };
-        let ready = operation.ready();
         let mut batches = Vec::new();
         let outcome = stage_unit_reference_edges(
             operation,
@@ -131,7 +131,7 @@ impl GraphStageAdapter for JvmGraphStageAdapter<'_> {
             &mut NativeReferenceEdgeBatchProjector::new(self.analyzer),
             |projector, definitions, session, missing| {
                 project_native_graph_definitions(
-                    ready,
+                    operation,
                     projector,
                     definitions,
                     cancellation,
@@ -161,43 +161,47 @@ impl GraphUnitRules for JvmGraphUnitRules {
     }
     fn prepare_file_context(
         &mut self,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn GraphStageOperation<'_>,
         path: &str,
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<Option<SelectedResolutionContextSet>>> {
         Ok(
-            match operation.jvm_import_context(self.language, path, cancellation)? {
-                JvmImportContext::Ready {
+            match operation.jvm_graph_file_context(self.language, path, cancellation)? {
+                JvmGraphFileContext::Ready {
                     context,
                     scoped_gaps,
-                    ..
                 } => {
                     self.import_gaps.insert(path.to_owned(), scoped_gaps);
                     SelectedResolutionOperationOutcome::Native(Some(*context))
                 }
-                JvmImportContext::Cancelled => {
+                JvmGraphFileContext::Cancelled => {
                     SelectedResolutionOperationOutcome::Cancelled(cancelled_completion())
                 }
-                JvmImportContext::Unavailable => SelectedResolutionOperationOutcome::Unavailable(
-                    SelectedResolutionUnavailable::JvmContextUnavailable {
-                        storage_language: self.storage.to_owned(),
-                        persisted_relative_path: path.to_owned(),
-                    },
-                ),
+                JvmGraphFileContext::Unavailable => {
+                    SelectedResolutionOperationOutcome::Unavailable(
+                        SelectedResolutionUnavailable::JvmContextUnavailable {
+                            storage_language: self.storage.to_owned(),
+                            persisted_relative_path: path.to_owned(),
+                        },
+                    )
+                }
             },
         )
     }
-    fn projection_memo<'a>(
+    fn publish_context(
         &self,
-        operation: &'a SelectedResolutionOperation<'_, '_>,
-    ) -> Option<&'a ContextBlueprintMemo> {
-        Some(&operation.jvm_context_blueprints)
+        operation: &dyn GraphStageOperation<'_>,
+        context: SelectedResolutionContextInputs,
+        cancellation: &CancellationToken,
+        session: &ResolutionSession,
+    ) -> Result<Option<SelectedFactResolutionBlueprintHandle>> {
+        operation.publish_jvm_graph_context(context, cancellation, session)
     }
     #[allow(clippy::too_many_arguments)]
     fn stage_unit_batches(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
-        blueprint: &SelectedFactOperationBlueprint,
+        operation: &dyn GraphStageOperation<'_>,
+        blueprint: &dyn SelectedFactResolutionBlueprintApi,
         files: &[GraphUnitFile<'_>],
         _lexical: &dyn BatchResolutionFragmentSource,
         typed: &dyn SelectedTypedFactSource,
@@ -212,11 +216,8 @@ impl GraphUnitRules for JvmGraphUnitRules {
             if cancellation.is_cancelled() {
                 break;
             }
-            let lexical = operation
-                .ready()
-                .lexical_source()
-                .with_forward_reference_fragments(&fragments);
-            let lexical = SeamProfiled::observing(&lexical);
+            let lexical = operation.forward_lexical_source(&fragments);
+            let lexical = SeamProfiled::observing(&*lexical);
             summary.accumulate(
                 operation.stage_jvm_reference_batches(
                     JvmForwardOperationContext {
@@ -254,7 +255,7 @@ pub trait JvmGraphStageExt {
         stage: &mut JvmBatchStager<'_>,
     ) -> Result<SelectedResolutionOperationOutcome<GraphStageResult>>;
 }
-impl JvmGraphStageExt for SelectedResolutionOperation<'_, '_> {
+impl JvmGraphStageExt for dyn FullSelectedOperation<'_> + '_ {
     #[allow(clippy::too_many_arguments)]
     fn stage_jvm_graph_units(
         &self,

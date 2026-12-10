@@ -4,10 +4,6 @@ description: Install and validate Bifrost MCP tools in Cursor Agents.
 ---
 
 The Bifrost agent plugin lets Cursor Agents call analyzer tools through MCP.
-For editor features such as definitions, references, hover and rename, use the
-separate [Cursor LSP guide](https://github.com/BrokkAi/bifrost-lsp/blob/c3e7caaed7c3e8db54521edc985a7ff1fc51cdf2/docs/cursor.md).
-The extension and its language server are maintained in
-[BrokkAi/bifrost-lsp](https://github.com/BrokkAi/bifrost-lsp).
 
 ## Install the Agent Plugin From GitHub
 

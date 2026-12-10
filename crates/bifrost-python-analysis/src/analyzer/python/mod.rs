@@ -1,8 +1,8 @@
 //! The analyzer-owned shim over [`brokk_bifrost_python`].
 //!
 //! What lives here is everything the language crate cannot name: the
-//! [`PythonAnalyzer`] newtype and its seven moka caches and four
-//! `PoolSafeMemo`s; the accessors that implement
+//! [`PythonAnalyzer`] newtype and its memo caches and budgeted query
+//! cells; the accessors that implement
 //! [`brokk_bifrost_python::graph_support::PythonSource`] and
 //! [`brokk_bifrost_python::graph_support::PythonUsageSource`] out of them; the
 //! `PythonAdapter` forwarding shell; the `IAnalyzer`/`CodeUnitIndex` impls; and
@@ -10,6 +10,8 @@
 
 #[doc(hidden)]
 pub mod adapter;
+#[cfg(test)]
+mod build_import_roots_tests;
 mod cache;
 mod clones;
 mod default_arguments;
@@ -40,9 +42,6 @@ fn query_reason_is_scope(kind: &str) -> bool {
     QUERY_SCOPE_REASONS.contains(&kind)
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub use crate::analyzer::usages::python_graph::python_legacy_dead_code_requests_for_test;
 #[doc(hidden)]
 pub mod native_environment;
 #[doc(hidden)]
@@ -57,7 +56,6 @@ pub(crate) mod runtime_environment;
 pub(crate) mod runtime_provider;
 mod selected_reverse;
 mod semantic;
-pub(crate) mod source_publication;
 #[doc(hidden)]
 pub mod source_storage;
 mod structural;
@@ -122,8 +120,6 @@ use brokk_bifrost_core::analyzer::usages::model::ExportIndex;
 
 use brokk_bifrost_core::analyzer::usages::model::ImportBinder;
 
-use brokk_bifrost_core::analyzer::weighted_cache::build_weighted_cache;
-
 use brokk_bifrost_core::analyzer::weighted_cache::weight_export_index;
 
 use brokk_bifrost_core::analyzer::weighted_cache::weight_project_file_set;
@@ -149,8 +145,6 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
 
 use brokk_bifrost_core::analyzer::model::Language;
-
-use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
 
 use brokk_bifrost_core::analyzer::project::Project;
 
@@ -184,7 +178,6 @@ use brokk_bifrost_python::imports::{
     python_import_infos_from_node,
 };
 use brokk_bifrost_python::syntax::{python_plain_string_literal, python_static_attribute_path};
-use moka::sync::Cache;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -207,17 +200,9 @@ use brokk_bifrost_python::usage_index::PythonUsageIndex;
 
 use crate::analyzer::python::cache::PythonClassMutationKey;
 
-use crate::analyzer::python::cache::PythonModuleMemberMutationKey;
-
-use crate::analyzer::python::cache::PythonUsageEdgesKey;
-
 use crate::analyzer::python::cache::build_python_class_mutation_cache;
 
-use crate::analyzer::python::cache::build_python_module_member_mutation_cache;
-
 use crate::analyzer::python::cache::weight_import_binder;
-
-use crate::analyzer::python::cache::weight_module_global_source_facts;
 
 use crate::analyzer::python::clones::build_clone_candidate_data;
 
@@ -230,9 +215,16 @@ pub use brokk_bifrost_python::imports::PythonImportBinding;
 use brokk_bifrost_analysis::analyzer::read_ledger::{FactSubject, ReadKey, WorkspaceFactFamily};
 use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{
-    AuthorityInputs, ReplayingMemo, ReplayingMemoEntry, WorkspaceAuthorityMemo, memo_attribution,
+    AuthorityInputs, WorkspaceAuthorityMemo, memo_attribution,
 };
-use cache::{PythonMemo, read_memo, replaying_cache};
+
+#[cfg(test)]
+thread_local! {
+    static REVERSE_PREFETCH_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static REVERSE_PREFETCH_IMPORTERS: std::cell::RefCell<Vec<ProjectFile>> = const { std::cell::RefCell::new(Vec::new()) };
+    static REVERSE_BEFORE_PUBLICATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static REVERSE_IMPORTER_BYTES_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
 type PythonWholeAuthority<M> = Arc<
     WorkspaceAuthorityMemo<(
@@ -268,12 +260,16 @@ type DescendantDigests = std::sync::Mutex<
 >;
 const DESCENDANT_DIGEST_VIEWS: usize = 4;
 
-fn new_descendant_index() -> Arc<WorkspaceAuthorityMemo<(PythonDescendantMemo, DescendantDigests)>>
-{
+fn new_descendant_index(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+) -> Arc<WorkspaceAuthorityMemo<(PythonDescendantMemo, DescendantDigests)>> {
     Arc::new(WorkspaceAuthorityMemo::new(
         WorkspaceFactFamily::PythonDescendants,
         (
-            brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(),
+            brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(
+                budget,
+                "python.direct_descendant_index",
+            ),
             DescendantDigests::default(),
         ),
     ))
@@ -282,6 +278,7 @@ fn new_descendant_index() -> Arc<WorkspaceAuthorityMemo<(PythonDescendantMemo, D
 fn descendant_digest(
     digests: &DescendantDigests,
     wanted: DescendantView,
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> Arc<brokk_bifrost_analysis::analyzer::common::QueryCacheCell<StableDigest>> {
     let mut views = digests.lock().expect("Python descendant digests poisoned");
     if let Some((_, cell)) = views.iter().find(|(view, _)| *view == wanted) {
@@ -290,9 +287,26 @@ fn descendant_digest(
     if views.len() == DESCENDANT_DIGEST_VIEWS {
         views.remove(0);
     }
-    let cell = Arc::new(brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new());
+    let cell = Arc::new(
+        brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new_budgeted(
+            budget,
+            "python.descendant_digest",
+            |_| std::mem::size_of::<StableDigest>(),
+        ),
+    );
     views.push((wanted, Arc::clone(&cell)));
     cell
+}
+
+#[derive(Clone)]
+struct PythonSummaryReady {
+    generation: u64,
+    snapshot: brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+    profile: brokk_bifrost_analysis::analyzer::store::python_unit_summaries::PythonSummaryProfile,
+    epoch: String,
+    stamp: Option<(u64, i64)>,
+    witness: brokk_bifrost_analysis::analyzer::store::python_unit_summaries::PythonEnvironmentReadyWitness,
+    candidate: Option<String>,
 }
 
 const FILE_STATE_BATCH_SIZE: usize = 256;
@@ -302,13 +316,24 @@ pub struct PythonAnalyzer {
     #[cfg(any(test, feature = "test-support"))]
     hierarchy_stop_for_test: Option<(String, Option<&'static str>)>,
     inner: TreeSitterAnalyzer<PythonAdapter>,
+    #[cfg(any(test, feature = "test-support"))]
+    fail_reconcile_for_test: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(any(test, feature = "test-support"))]
+    fail_post_reconcile_ready_for_test: Arc<std::sync::atomic::AtomicU8>,
     native_environment_reconcile: Arc<
         WorkspaceAuthorityMemo<std::sync::RwLock<native_request::PythonEnvironmentReconcileState>>,
     >,
+    summary_receipts: Arc<std::sync::Mutex<Vec<PythonSummaryReady>>>,
+    #[cfg(test)]
+    readiness_full_scans: Arc<std::sync::atomic::AtomicUsize>,
     memo_budget: u64,
     // Cross-request memos, rebuilt when the analyzer input epoch moves
     // (#14817). Clones share them, as they shared the fields before.
     memos: Arc<std::sync::RwLock<Arc<PythonMemoBundle>>>,
+    // A test's private analyzer input epoch (see
+    // `isolate_input_epoch_for_test`). Clones share it, as they share `memos`.
+    #[cfg(test)]
+    isolated_input_epoch: Arc<std::sync::OnceLock<std::sync::atomic::AtomicU64>>,
 }
 
 /// The cross-request memos of one [`PythonAnalyzer`], built for one analyzer
@@ -318,143 +343,484 @@ pub struct PythonAnalyzer {
 /// keep their existing handling: a new analyzer or a re-projected clone.
 #[derive(Clone)]
 struct PythonMemoBundle {
+    selected_summary_receipts: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        native_request::PythonSelectedSummaryReceiptKey,
+        native_request::PythonCachedSummary,
+    >,
+    module_mutation_refusals: brokk_bifrost_analysis::analyzer::mutation_memo::EpochAnswerCache<
+        mutation_facts::RefusalKey,
+        mutation_facts::Refusal,
+    >,
     generation: u64,
     imported_code_units: Arc<
-        PythonMemo<ProjectFile, brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>,
+        brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+            ProjectFile,
+            HashSet<CodeUnit>,
+        >,
     >,
-    source_facts: Cache<
+    source_facts: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
         (
             brokk_bifrost_analysis::analyzer::store::GenerationId,
             brokk_bifrost_core::gitblob::BlobKey,
             ProjectFile,
         ),
-        Arc<brokk_bifrost_python::source_facts::PythonFileSourceFacts>,
+        brokk_bifrost_python::source_facts::PythonFileSourceFacts,
     >,
-    module_global_source_facts: Cache<
+    module_global_source_facts: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
         (
             brokk_bifrost_analysis::analyzer::store::GenerationId,
             git2::Oid,
             ProjectFile,
         ),
-        Arc<brokk_bifrost_python::source_facts::PythonModuleGlobalSourceFacts>,
+        brokk_bifrost_python::source_facts::PythonModuleGlobalSourceFacts,
     >,
     // Every source file this file's imports resolve to, keyed on the file itself -- NOT deduped by
     // binding name like `imported_code_units` (a HashMap<String, CodeUnit> would silently drop an
     // import whose binding name collides with another's). `could_import_file` needs the undeduped
     // set to answer "does ANY import here resolve into `target`" without re-resolving every import
     // on every call (previously uncached, called once per (candidate file, target) pair).
-    imported_target_files: Arc<PythonMemo<ProjectFile, HashSet<ProjectFile>>>,
-    referencing_files: Arc<PythonMemo<ProjectFile, HashSet<ProjectFile>>>,
+    imported_target_files: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+            ProjectFile,
+            HashSet<ProjectFile>,
+        >,
+    >,
+    referencing_files: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+            ProjectFile,
+            HashSet<ProjectFile>,
+        >,
+    >,
     // Re-export resolution memoizes the source-owned import/order projection
     // once per file and analyzer generation, including unsaved overlays.
-    export_index: Arc<PythonMemo<ProjectFile, ExportIndex>>,
+    export_index: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+            ProjectFile,
+            ExportIndex,
+        >,
+    >,
     // Uncached, this rebuilt the whole per-file binding map -- including a store lookup per
     // from-import through `resolve_module_code_unit` -- for every single `.bindings.get(name)` the
     // receiver-type and annotation resolvers do. One binder per file serves all of them.
-    import_binder: Arc<PythonMemo<ProjectFile, ImportBinder>>,
+    import_binder: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+            ProjectFile,
+            ImportBinder,
+        >,
+    >,
     /// Keyed by the model input identity the fill read as well: the native
     /// request resolves external bases through the request's models (#14951).
-    direct_ancestors: Arc<PythonMemo<hierarchy::AncestorKey, hierarchy::DirectAncestors>>,
-    // Dead-code analysis scans the stable caller domain but resolves a bounded
-    // callee target set. Cache that exact pair for warm requests so repeated
-    // queries do not reparse the entire Python workspace.
-    usage_edges: Arc<
-        PythonMemo<
-            PythonUsageEdgesKey,
-            brokk_bifrost_core::analyzer::usages::inverted_edges::UsageEdges,
+    direct_ancestors: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+            hierarchy::AncestorKey,
+            hierarchy::DirectAncestors,
         >,
     >,
-    class_member_mutation_free: Arc<
-        brokk_bifrost_analysis::analyzer::workspace_authority::ReplayingMemo<
-            cache::PythonClassMutationCache,
-        >,
+    class_member_mutation_free: Arc<cache::PythonClassMutationCache>,
+    module_member_mutation_free: Arc<
+        WorkspaceAuthorityMemo<brokk_bifrost_analysis::analyzer::mutation_memo::MemberCache<bool>>,
     >,
-    module_member_mutation_free:
-        Arc<WorkspaceAuthorityMemo<Cache<PythonModuleMemberMutationKey, bool>>>,
     /// Byte-bounded outcomes and read receipts, separated by test-filter
     /// variant (#1748). Cold builds do not wait behind another query's deadline.
     /// One index per model input identity, see `descendant_index`.
     direct_descendant_index: Arc<WorkspaceAuthorityMemo<(PythonDescendantMemo, DescendantDigests)>>,
-    reverse_import_index:
-        PythonWholeAuthority<PoolSafeMemo<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>>>,
-    // PoolSafeMemo, not OnceLock: this cell is reached from inside rayon workers -- the graph
-    // extractor's per-file fan-out resolves module bindings through it. The builder is serial, so
-    // the same closure serves both memo arms; what the memo buys is the non-blocking claim
-    // protocol, which stops a cold whole-workspace build from parking every worker that arrives
-    // behind the one thread running the initializer.
-    usage_index: PythonWholeAuthority<PoolSafeMemo<PythonUsageIndex>>,
-    module_binding_timelines:
-        Arc<PythonMemo<ProjectFile, brokk_bifrost_python::usage_index::ModuleBindingTimeline>>,
-    scope_facts_by_file:
-        Arc<PythonMemo<ProjectFile, brokk_bifrost_python::usage_index::PythonScopeFacts>>,
-    // PoolSafeMemo for the same reason as `usage_index`: the import resolver
-    // reaches this from rayon workers. The build is path math over the
-    // workspace listing, but every import that names no indexed module asks
-    // for it, so it must not be recomputed per import.
-    module_spellings: PythonWholeAuthority<PoolSafeMemo<PythonModuleSpellings>>,
+    reverse_import_index: PythonWholeAuthority<
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    >,
+    usage_index: PythonWholeAuthority<
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<PythonUsageIndex>,
+    >,
+    module_binding_timelines: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+            ProjectFile,
+            brokk_bifrost_python::usage_index::ModuleBindingTimeline,
+        >,
+    >,
+    scope_facts_by_file: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+            ProjectFile,
+            brokk_bifrost_python::usage_index::PythonScopeFacts,
+        >,
+    >,
+    module_spellings: PythonWholeAuthority<
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<PythonModuleSpellings>,
+    >,
     // Share capped per-kind evidence across oracles in this generation (#5112).
-    saved_default_arguments: Arc<WorkspaceAuthorityMemo<PoolSafeMemo<SavedDefaultArgumentSafety>>>,
+    saved_default_arguments: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedSelfChargedCell<
+                SavedDefaultArgumentSafety,
+            >,
+        >,
+    >,
 }
 
 impl_forward_query_provider!(PythonAnalyzer);
 
+// Owned by one authority or reverse-index computation, never by the analyzer.
+struct BuildImportRoots {
+    configs: brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo<
+        std::path::PathBuf,
+        (
+            Option<String>,
+            brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
+        ),
+    >,
+    memberships: brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo<
+        std::path::PathBuf,
+        (
+            bool,
+            brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
+        ),
+    >,
+    #[cfg(test)]
+    fills: std::sync::atomic::AtomicUsize,
+    effective: brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo<
+        std::path::PathBuf,
+        (
+            std::path::PathBuf,
+            brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
+        ),
+    >,
+    declared: brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo<
+        std::path::PathBuf,
+        (
+            Option<std::path::PathBuf>,
+            brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
+        ),
+    >,
+}
+
+impl BuildImportRoots {
+    fn new() -> Self {
+        Self {
+            #[cfg(test)]
+            fills: Default::default(),
+            configs: Default::default(),
+            memberships: Default::default(),
+            declared: Default::default(),
+            effective: Default::default(),
+        }
+    }
+
+    fn read<T: Clone>(
+        &self,
+        analyzer: &PythonAnalyzer,
+        file: &ProjectFile,
+        memo: &brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo<
+            std::path::PathBuf,
+            (
+                T,
+                brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
+            ),
+        >,
+        build: impl FnOnce() -> T,
+    ) -> T {
+        let key = file
+            .rel_path()
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""))
+            .to_path_buf();
+        let cell = memo.cell(&key);
+        let built = std::cell::Cell::new(false);
+        let value = cell.get_or_try_build_pool_independent(|| {
+            #[cfg(test)]
+            self.fills
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            built.set(true);
+            let (root, receipt) =
+                brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
+                    analyzer, build,
+                );
+            if receipt.is_complete() && receipt.unattributed_reads() == 0 {
+                Ok((root, receipt))
+            } else {
+                Err(root)
+            }
+        });
+        match value {
+            Ok(value) => {
+                if !built.get() {
+                    value.1.replay();
+                }
+                value.0.clone()
+            }
+            Err(root) => root,
+        }
+    }
+
+    fn declared(
+        &self,
+        analyzer: &PythonAnalyzer,
+        project: &dyn brokk_bifrost_core::analyzer::project::Project,
+        file: &ProjectFile,
+    ) -> Option<std::path::PathBuf> {
+        self.read(analyzer, file, &self.declared, || {
+            let parent = file
+                .rel_path()
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())?;
+            brokk_bifrost_python::declarations::python_configured_import_root(
+                file.root(),
+                parent,
+                &RootInputs {
+                    analyzer,
+                    project,
+                    roots: self,
+                },
+            )
+            .expect("project inputs are infallible")
+        })
+    }
+}
+
+struct RootInputs<'a> {
+    analyzer: &'a PythonAnalyzer,
+    project: &'a dyn brokk_bifrost_core::analyzer::project::Project,
+    roots: &'a BuildImportRoots,
+}
+
+impl brokk_bifrost_python::declarations::PythonImportRootInputs for RootInputs<'_> {
+    fn contains(&self, path: &std::path::Path) -> bool {
+        let cell = self.roots.memberships.cell(&path.to_path_buf());
+        let built = std::cell::Cell::new(false);
+        let value = cell.get_or_try_build_pool_independent(|| {
+            built.set(true);
+            let (present, receipt) =
+                brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
+                    self.analyzer,
+                    || self.project.file_by_rel_path(path).is_some(),
+                );
+            if receipt.is_complete() && receipt.unattributed_reads() == 0 {
+                Ok((present, receipt))
+            } else {
+                Err(present)
+            }
+        });
+        match value {
+            Ok(value) => {
+                if !built.get() {
+                    value.1.replay();
+                }
+                value.0
+            }
+            Err(present) => present,
+        }
+    }
+
+    fn configuration_source(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<Option<std::borrow::Cow<'_, str>>> {
+        let cell = self.roots.configs.cell(&path.to_path_buf());
+        let built = std::cell::Cell::new(false);
+        let value = cell.get_or_try_build_pool_independent(|| {
+            built.set(true);
+            let (value, receipt) =
+                brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
+                    self.analyzer,
+                    || {
+                        brokk_bifrost_python::declarations::ProjectImportRootInputs(self.project)
+                            .configuration_source(path)
+                            .expect("project inputs are infallible")
+                            .map(std::borrow::Cow::into_owned)
+                    },
+                );
+            if receipt.is_complete() && receipt.unattributed_reads() == 0 {
+                Ok((value, receipt))
+            } else {
+                Err(value)
+            }
+        });
+        Ok(match value {
+            Ok(value) => {
+                if !built.get() {
+                    value.1.replay();
+                }
+                value.0.clone()
+            }
+            Err(value) => value,
+        }
+        .map(std::borrow::Cow::Owned))
+    }
+}
+
+struct OperationRoots<'a> {
+    analyzer: &'a PythonAnalyzer,
+    roots: &'a BuildImportRoots,
+    prefetched:
+        Option<&'a brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PrefetchedPathSymbols>,
+}
+
+impl brokk_bifrost_python::source_support::PythonImportRoots for OperationRoots<'_> {
+    fn operation_roots(
+        &self,
+    ) -> Option<&dyn brokk_bifrost_python::source_support::PythonImportRoots> {
+        Some(self)
+    }
+    fn prefetched_module_name(&self, file: &ProjectFile) -> Option<Option<String>> {
+        self.analyzer
+            .inner
+            .prefetched_module_name(self.prefetched?, file)
+    }
+    fn prefetched_path_module_fqn(&self, module_fq: &str) -> Option<Vec<CodeUnit>> {
+        self.prefetched?;
+        if !self
+            .analyzer
+            .inner
+            .workspace_declaration_identities_authoritative()
+        {
+            return Some(Vec::new());
+        }
+        self.prefetched_batch_path_module_fqn(module_fq)
+    }
+    fn prefetched_batch_path_module_fqn(&self, module_fq: &str) -> Option<Vec<CodeUnit>> {
+        use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
+        let prefetched = self.prefetched?;
+        self.analyzer.inner.forward_prefetched_path_module_fqn(
+            prefetched,
+            module_fq,
+            &|file, anchor| {
+                let adapter = self.analyzer.inner.adapter();
+                match anchor {
+                    Some(Some(name)) => {
+                        adapter.path_synthetic_module_from_published_name(file, name)
+                    }
+                    Some(None) => {
+                        let root =
+                            brokk_bifrost_python::source_support::PythonImportRoots::effective(
+                                self,
+                                self.analyzer.project(),
+                                file,
+                            );
+                        let components =
+                            brokk_bifrost_python::declarations::python_module_components_from_root(
+                                file, &root,
+                            );
+                        Ok(
+                            brokk_bifrost_python::declarations::module_code_unit_from_components(
+                                file,
+                                &components,
+                            ),
+                        )
+                    }
+                    None => adapter.hydrate_path_synthetic_module_unit(file),
+                }
+            },
+        )
+    }
+    fn declared(
+        &self,
+        project: &dyn brokk_bifrost_core::analyzer::project::Project,
+        file: &ProjectFile,
+    ) -> Option<std::path::PathBuf> {
+        self.roots.declared(self.analyzer, project, file)
+    }
+    fn effective(
+        &self,
+        project: &dyn brokk_bifrost_core::analyzer::project::Project,
+        file: &ProjectFile,
+    ) -> std::path::PathBuf {
+        self.roots
+            .read(self.analyzer, file, &self.roots.effective, || {
+                brokk_bifrost_python::declarations::python_import_root_with_inputs(
+                    file.root(),
+                    file.rel_path(),
+                    &RootInputs {
+                        analyzer: self.analyzer,
+                        project,
+                        roots: self.roots,
+                    },
+                )
+                .expect("project inputs are infallible")
+            })
+    }
+}
+
 impl PythonMemoBundle {
-    fn new(memo_budget: u64, generation: u64) -> Self {
+    fn retain_selected_summary(
+        &self,
+        key: native_request::PythonSelectedSummaryReceiptKey,
+        summary_id: i64,
+        receipt: Arc<brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt>,
+    ) {
+        if !receipt.has_execution_dependences()
+            && receipt.unattributed_reads() == 0
+            && receipt.replayable_within_cap_labeled("python.selected_summary", || {
+                format!("{:?}", key.snapshot)
+            })
+        {
+            self.selected_summary_receipts.insert(
+                key,
+                native_request::PythonCachedSummary {
+                    summary_id,
+                    receipt,
+                },
+            );
+        }
+    }
+    fn new(
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        memo_budget: u64,
+        generation: u64,
+    ) -> Self {
         Self {
             generation,
-            imported_code_units: Arc::new(replaying_cache(memo_budget / 4)),
-            source_facts: build_weighted_cache(
-                memo_budget / 8,
-                |_, value: &Arc<brokk_bifrost_python::source_facts::PythonFileSourceFacts>| {
-                    u32::try_from(value.estimated_retained_bytes()).unwrap_or(u32::MAX)
-                },
+            selected_summary_receipts: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_entry_cap(budget, "python.selected_summary", Some(32), |key: &native_request::PythonSelectedSummaryReceiptKey| key.heap_bytes(), |value: &native_request::PythonCachedSummary| std::mem::size_of::<native_request::PythonCachedSummary>() + value.receipt.allocated_bytes()),
+            module_mutation_refusals: brokk_bifrost_analysis::analyzer::mutation_memo::epoch_answer_cache(budget, "python.module_mutation_refusals"),
+            imported_code_units: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(
+                budget, "python.imported_code_units", memo_budget / 16,
+                |file: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file),
+            )),
+            source_facts: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                budget, "python.source_facts", memo_budget / 16,
+                |key: &(brokk_bifrost_analysis::analyzer::store::GenerationId, brokk_bifrost_core::gitblob::BlobKey, ProjectFile)| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&key.2),
+                |facts: &brokk_bifrost_python::source_facts::PythonFileSourceFacts| facts.estimated_retained_bytes(),
             ),
-            module_global_source_facts: build_weighted_cache(
-                memo_budget / 16,
-                weight_module_global_source_facts,
+            module_global_source_facts: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                budget, "python.module_global_source_facts", memo_budget / 16,
+                |key: &(brokk_bifrost_analysis::analyzer::store::GenerationId, git2::Oid, ProjectFile)| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&key.2),
+                |facts: &brokk_bifrost_python::source_facts::PythonModuleGlobalSourceFacts| facts.estimated_retained_bytes(),
             ),
-            imported_target_files: Arc::new(replaying_cache(memo_budget / 8)),
-            referencing_files: Arc::new(replaying_cache(memo_budget / 8)),
-            export_index: Arc::new(replaying_cache(memo_budget / 8)),
-            import_binder: Arc::new(replaying_cache(memo_budget / 8)),
-            direct_ancestors: Arc::new(replaying_cache(memo_budget / 8)),
-            usage_edges: Arc::new(replaying_cache(memo_budget / 8)),
-            class_member_mutation_free: Arc::new(
-                brokk_bifrost_analysis::analyzer::workspace_authority::ReplayingMemo::new(
-                    build_python_class_mutation_cache(),
-                ),
-            ),
+            imported_target_files: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(budget, "python.imported_target_files", memo_budget / 16, |file: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file))),
+            referencing_files: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(budget, "python.referencing_files", memo_budget / 16, |file: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file))),
+            export_index: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(budget, "python.export_index", memo_budget / 16, |file: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file))),
+            import_binder: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(budget, "python.import_binder", memo_budget / 16, |file: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file))),
+            direct_ancestors: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(budget, "python.direct_ancestors", memo_budget / 16, |key: &hierarchy::AncestorKey| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&key.0))),
+            class_member_mutation_free: Arc::new(build_python_class_mutation_cache(budget)),
             module_member_mutation_free: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::PythonModuleMemberMutation,
-                build_python_module_member_mutation_cache(),
+                brokk_bifrost_analysis::analyzer::mutation_memo::member_cache(budget, "python.module_member_mutation_free"),
             )),
-            direct_descendant_index: new_descendant_index(),
+            direct_descendant_index: new_descendant_index(budget),
             reverse_import_index: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::PythonReverseImports,
                 (
-                    PoolSafeMemo::new(),
-                    brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                    brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::new(budget, "python.reverse_import_index", |index: &HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>| index.iter().map(|(file, files)| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file) + brokk_bifrost_core::analyzer::weighted_cache::weight_project_file_set(file, files) as usize).sum()),
+                    brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new_budgeted(budget, "python.reverse_import_digest", |_| std::mem::size_of::<StableDigest>()),
                 ),
             )),
             usage_index: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::PythonUsageIndex,
                 (
-                    PoolSafeMemo::new(),
-                    brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                    brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::new(budget, "python.usage_index", PythonUsageIndex::estimated_retained_bytes),
+                    brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new_budgeted(budget, "python.usage_index_digest", |_| std::mem::size_of::<StableDigest>()),
                 ),
             )),
             module_spellings: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::PythonModuleSpellings,
                 (
-                    PoolSafeMemo::new(),
-                    brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                    brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::new(budget, "python.module_spellings", PythonModuleSpellings::estimated_retained_bytes),
+                    brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new_budgeted(budget, "python.module_spellings_digest", |_| std::mem::size_of::<StableDigest>()),
                 ),
             )),
-            module_binding_timelines: Arc::new(cache::syntax_memo()),
-            scope_facts_by_file: Arc::new(cache::syntax_memo()),
+            module_binding_timelines: Arc::new(cache::syntax_memo(budget, "python.module_binding_timelines")),
+            scope_facts_by_file: Arc::new(cache::syntax_memo(budget, "python.scope_facts_by_file")),
             saved_default_arguments: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::PythonSavedDefaults,
-                PoolSafeMemo::new(),
+                brokk_bifrost_analysis::analyzer::common::BudgetedSelfChargedCell::new(budget, "python.saved_default_arguments", SavedDefaultArgumentSafety::charge_to_budget),
             )),
         }
     }
@@ -462,49 +828,44 @@ impl PythonMemoBundle {
 
 fn read_complete_memo<K, V>(
     analyzer: &PythonAnalyzer,
-    memo: &PythonMemo<K, V>,
+    memo: &brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<K, V>,
     key: K,
     build: impl FnOnce() -> Result<Arc<V>, Arc<V>>,
     weight: impl Fn(&K, &Arc<V>) -> u32,
-) -> Arc<V>
+) -> Arc<brokk_bifrost_core::retention_budget::Accounted<V>>
 where
     K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
     V: Send + Sync + 'static,
 {
-    let value = memo
-        .read(&memo_attribution(analyzer), |memo, capture| {
-            let entry = brokk_bifrost_analysis::analyzer::common::query_cache_moka(
-                analyzer,
-                memo,
-                &key,
-                || {
-                    capture
-                        .try_build_weighted(|| {
-                            build().map(|value| {
-                                let bytes = weight(&key, &value) as usize;
-                                (value, bytes)
-                            })
-                        })
-                        .map(Arc::new)
-                },
-            )
-            .unwrap_or_else(|value| {
-                Arc::new(capture.build_weighted(|| {
-                    let value = Arc::clone(value.as_ref());
-                    let bytes = weight(&key, &value) as usize;
-                    (value, bytes)
-                }))
+    let value = memo.read(&memo_attribution(analyzer), |region, capture| {
+        let entry = if let Some(entry) = brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::get_entry(region, &key) {
+            entry
+        } else {
+            let (attempt, receipt) = brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(analyzer, || {
+                capture.try_build(|| {
+                    let result = build();
+                    let charge = |value: Arc<V>| {
+                        let bytes = weight(&key, &value) as usize;
+                        let value = Arc::try_unwrap(value).ok().expect("memo builder returns a uniquely owned value");
+                        Arc::new(brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(memo.budget(), value, bytes))
+                    };
+                    result.map(charge).map_err(charge)
+                })
             });
-            Ok::<_, std::convert::Infallible>(entry)
-        })
-        .expect("infallible complete memo read");
+            match attempt {
+                Ok(entry) => memo.retain_entry(region, key, entry),
+                Err(value) => { receipt.replay(); Arc::new(capture.build(|| value)) }
+            }
+        };
+        Ok::<_, std::convert::Infallible>(entry)
+    }).expect("infallible complete memo read");
     Arc::clone(&value)
 }
 
 // A digest and the value it certifies are published together semantically:
 // failed local values never initialize the shared certificate cell.
-fn complete_whole_fact<T>(
-    memo: &PoolSafeMemo<T>,
+fn complete_whole_fact<T: Send + Sync + 'static>(
+    memo: &brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<T>,
     digest: &brokk_bifrost_analysis::analyzer::common::QueryCacheCell<StableDigest>,
     compute: impl FnOnce(&T) -> StableDigest,
 ) -> Option<StableDigest> {
@@ -525,14 +886,6 @@ impl PythonAnalyzer {
         })
     }
 
-    pub(crate) fn install_python_runtime_snapshot(
-        &self,
-        base: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
-        published: brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
-    ) -> Result<(), brokk_bifrost_analysis::analyzer::store::StoreError> {
-        self.inner.install_python_runtime_snapshot(base, published)
-    }
-
     /// Runtime-environment disk checks the current outer request performed.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -540,6 +893,18 @@ impl PythonAnalyzer {
         runtime_provider::request_runtime_verification()
             .expect("an open outer request")
             .disk_checks()
+    }
+
+    /// Inject a live snapshot move without changing the Store head.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn move_live_python_runtime_for_test(&self) -> impl Fn() + Send + Sync + 'static {
+        let snapshots = std::sync::Arc::clone(&self.inner.relational_workspace_snapshots);
+        move || {
+            let mut current = snapshots.load_full().as_ref().clone();
+            current.get_mut("python").unwrap().revision += 10;
+            snapshots.store(std::sync::Arc::new(current));
+        }
     }
 
     pub(crate) fn python_runtime_store_snapshot(
@@ -669,67 +1034,40 @@ impl PythonAnalyzer {
         self.inner.prepared_syntax_parse_count_for_test(file)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fail_next_runtime_reconciliation_for_test(&self) {
+        self.fail_reconcile_for_test
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fail_next_post_reconcile_readiness_for_test(&self) {
+        self.fail_post_reconcile_ready_for_test
+            .store(1, std::sync::atomic::Ordering::Release);
+    }
+
     #[doc(hidden)]
     pub fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
         let mut clone = self.clone();
         clone.inner = clone.inner.clone_with_project(project);
         if clone.inner.workspace_configuration_changed() {
             let clone = Self::from_inner(clone.inner.reproject_workspace(), self.memo_budget);
-            if let Err(error) = clone.reconcile_native_environment(
-                &brokk_bifrost_core::cancellation::CancellationToken::new(),
-            ) {
-                clone.record_query_failure(error);
-            }
             return clone;
         }
-        // Both products describe the snapshot's file view, not just the
-        // analyzer's parsed content: the usage index holds the module index
-        // and the source-root spelling index the snapshot's own package
-        // markers built, and a re-projected analyzer must not answer an
-        // overlay with the candidates of the project it was cloned from
-        // (#3506). Content-keyed cells stay: a re-projection is a same-root
-        // overlay operation, so the files a caller resolves against are the
-        // files these were built from.
-        // The copy keeps the epoch its shared cells were built for, so an
-        // epoch advance after this point still retires them on the clone.
-        let mut memos = PythonMemoBundle::clone(&self.memos());
-        memos.module_spellings = Arc::new(WorkspaceAuthorityMemo::new(
-            WorkspaceFactFamily::PythonModuleSpellings,
-            (
-                PoolSafeMemo::new(),
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
-            ),
-        ));
-        memos.usage_index = Arc::new(WorkspaceAuthorityMemo::new(
-            WorkspaceFactFamily::PythonUsageIndex,
-            (
-                PoolSafeMemo::new(),
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
-            ),
-        ));
-        memos.module_binding_timelines = Arc::new(cache::syntax_memo());
-        memos.scope_facts_by_file = Arc::new(cache::syntax_memo());
-        // The hierarchy answers read the clone's own source view: an overlay
-        // can change a class's bases while the epoch and the model view stay
-        // the same, so neither memo is shared with the cloned analyzer. A
-        // retained whole-workspace index would otherwise serve the cloned
-        // view's edges as complete (#14951).
-        memos.direct_ancestors = Arc::new(replaying_cache(self.memo_budget / 8));
-        memos.direct_descendant_index = new_descendant_index();
-        memos.usage_edges = Arc::new(replaying_cache(self.memo_budget / 8));
-        memos.class_member_mutation_free = Arc::new(
-            brokk_bifrost_analysis::analyzer::workspace_authority::ReplayingMemo::new(
-                build_python_class_mutation_cache(),
-            ),
+        clone.detach_reconcile_state();
+        // Workspace-derived results, including negative proofs, are view-local.
+        // Only source facts keyed by generation, content and placement can be
+        // shared safely between reprojected snapshots.
+        let previous = self.memos();
+        let mut memos = PythonMemoBundle::new(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget,
+            previous.generation,
         );
-        memos.module_member_mutation_free = Arc::new(WorkspaceAuthorityMemo::new(
-            WorkspaceFactFamily::PythonModuleMemberMutation,
-            build_python_module_member_mutation_cache(),
-        ));
-        memos.saved_default_arguments = Arc::new(WorkspaceAuthorityMemo::new(
-            WorkspaceFactFamily::PythonSavedDefaults,
-            PoolSafeMemo::new(),
-        ));
+        memos.source_facts = previous.source_facts.clone();
+        memos.module_global_source_facts = previous.module_global_source_facts.clone();
         clone.memos = Arc::new(std::sync::RwLock::new(Arc::new(memos)));
         clone
     }
@@ -741,20 +1079,11 @@ impl PythonAnalyzer {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_with_config(project: Arc<dyn Project>, config: AnalyzerConfig) -> Self {
-        let analyzer = TreeSitterAnalyzer::wrap_with_config(
+        TreeSitterAnalyzer::wrap_with_config(
             config,
             |config| TreeSitterAnalyzer::new_with_config(project, PythonAdapter::default(), config),
             Self::from_inner,
-        );
-        // Native requests answer only for a reconciled snapshot. Like the
-        // re-projected clone, this constructor cannot return the error, so
-        // it records the failure for every later query to report.
-        if let Err(error) = analyzer.reconcile_native_environment(
-            &brokk_bifrost_core::cancellation::CancellationToken::new(),
-        ) {
-            analyzer.record_query_failure(error);
-        }
-        analyzer
+        )
     }
 
     pub(crate) fn new_with_config_store_context(
@@ -776,35 +1105,83 @@ impl PythonAnalyzer {
             },
             Self::from_inner,
         )?;
-        analyzer.reconcile_native_environment(
-            &brokk_bifrost_core::cancellation::CancellationToken::new(),
-        )?;
         Ok(analyzer)
     }
 
     fn from_inner(inner: TreeSitterAnalyzer<PythonAdapter>, memo_budget: u64) -> Self {
         let generation = brokk_bifrost_core::analyzer::project::analyzer_input_epoch();
+        let budget = inner.analyzer_store().retention_budget().clone();
         Self {
             #[cfg(any(test, feature = "test-support"))]
             hierarchy_stop_for_test: None,
             inner,
+            #[cfg(any(test, feature = "test-support"))]
+            fail_reconcile_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-support"))]
+            fail_post_reconcile_ready_for_test: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             native_environment_reconcile: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::PythonEnvironmentBinding,
-                std::sync::RwLock::new(None),
+                std::sync::RwLock::new(Default::default()),
             )),
+            summary_receipts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            #[cfg(test)]
+            readiness_full_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             memo_budget,
             memos: Arc::new(std::sync::RwLock::new(Arc::new(PythonMemoBundle::new(
+                &budget,
                 memo_budget,
                 generation,
             )))),
+            #[cfg(test)]
+            isolated_input_epoch: Arc::default(),
         }
+    }
+
+    /// The analyzer input epoch this analyzer's memos are keyed by: the
+    /// process-wide one, unless a test isolated this analyzer (#17437).
+    pub(crate) fn input_epoch(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(epoch) = self.isolated_input_epoch.get() {
+            return epoch.load(std::sync::atomic::Ordering::Acquire);
+        }
+        brokk_bifrost_core::analyzer::project::analyzer_input_epoch()
+    }
+
+    /// Key this analyzer and its clones to a private input epoch, starting at
+    /// the current memo bundle's, so no memo retires now and only
+    /// [`Self::advance_isolated_input_epoch_for_test`] retires them later.
+    /// Tests that count memo fills or reuse call this: tests sharing the
+    /// process advance the global epoch through production paths and would
+    /// otherwise retire memos between two reads (#17437).
+    #[cfg(test)]
+    pub(crate) fn isolate_input_epoch_for_test(&self) {
+        let generation = self
+            .memos
+            .read()
+            .expect("Python memo bundle poisoned")
+            .generation;
+        assert!(
+            self.isolated_input_epoch
+                .set(std::sync::atomic::AtomicU64::new(generation))
+                .is_ok(),
+            "the input epoch is already isolated"
+        );
+    }
+
+    /// What an in-place input change does to an isolated analyzer.
+    #[cfg(test)]
+    pub(crate) fn advance_isolated_input_epoch_for_test(&self) {
+        self.isolated_input_epoch
+            .get()
+            .expect("isolate the input epoch first")
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// The memos for the current analyzer input epoch; an advanced epoch
     /// installs an empty bundle first, so no answer survives an in-place input
     /// change (#14817).
     fn memos(&self) -> Arc<PythonMemoBundle> {
-        let generation = brokk_bifrost_core::analyzer::project::analyzer_input_epoch();
+        let generation = self.input_epoch();
         let current = Arc::clone(&self.memos.read().expect("Python memo bundle poisoned"));
         if current.generation == generation {
             return current;
@@ -812,9 +1189,13 @@ impl PythonAnalyzer {
         let mut slot = self.memos.write().expect("Python memo bundle poisoned");
         // Read the epoch again under the lock: a reader that sampled an older
         // epoch must not replace a bundle another reader built for a newer one.
-        let generation = brokk_bifrost_core::analyzer::project::analyzer_input_epoch();
+        let generation = self.input_epoch();
         if slot.generation != generation {
-            *slot = Arc::new(PythonMemoBundle::new(self.memo_budget, generation));
+            *slot = Arc::new(PythonMemoBundle::new(
+                self.inner.analyzer_store().retention_budget(),
+                self.memo_budget,
+                generation,
+            ));
         }
         Arc::clone(&slot)
     }
@@ -827,9 +1208,10 @@ impl PythonAnalyzer {
             self.memos().saved_default_arguments.read(
                 &memo_attribution(self),
                 |memo| {
-                    brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool_independent(
+                    brokk_bifrost_analysis::analyzer::common::complete_budgeted_self_charged_cell_pool(
                         self,
                         memo,
+                        || default_arguments::saved_default_argument_safety(self),
                         || default_arguments::saved_default_argument_safety(self),
                     )
                 },
@@ -850,11 +1232,16 @@ impl PythonAnalyzer {
         Self::new(Arc::new(project))
     }
 
+    /// `scan` returns `None` when no completed answer exists (an unreadable or
+    /// malformed source, an exhausted node budget, a stopped caller). That
+    /// declines the memo fill and replays the operational receipt: the
+    /// conservative `false` is returned but never published as a completed
+    /// result.
     pub(crate) fn cached_class_member_mutation_free(
         &self,
         identity_groups: &[Vec<&str>],
         member: &str,
-        scan: impl FnOnce() -> bool,
+        scan: impl FnOnce() -> Option<bool>,
     ) -> bool {
         bundle_fill("class_member_mutation_free", || {
             let answer = self
@@ -862,19 +1249,26 @@ impl PythonAnalyzer {
                 .class_member_mutation_free
                 .read(&memo_attribution(self), |memo, capture| {
                     let key = PythonClassMutationKey::new(identity_groups, member);
-                    let entry = memo
-                        .try_get_with(key, || {
-                            let (attempt, receipt) = brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
-                                self, || capture.try_build(|| {
-                                    brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(self, scan)
-                                }).map(Arc::new),
-                            );
-                            attempt.map_err(|value| (value, receipt))
-                        })
-                        .unwrap_or_else(|failure| {
-                            failure.1.replay();
-                            Arc::new(capture.build(|| failure.0))
-                        });
+                    let entry = if let Some(entry) = cache::PythonClassMutationCache::get_entry(memo, &key) {
+                        entry
+                    } else {
+                        let (attempt, receipt) = brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
+                            self, || capture.try_build(|| {
+                                match brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(self, scan) {
+                                    Ok(Some(answer)) => Ok(answer),
+                                    Ok(None) => Err(false),
+                                    Err(partial) => Err(partial.unwrap_or(false)),
+                                }
+                            }),
+                        );
+                        match attempt {
+                            Ok(entry) => self.memos().class_member_mutation_free.retain_entry(memo, key, entry),
+                            Err(value) => {
+                                receipt.replay();
+                                Arc::new(capture.build(|| value))
+                            }
+                        }
+                    };
                     Ok::<_, std::convert::Infallible>(entry)
                 })
                 .expect("infallible class-mutation memo");
@@ -882,6 +1276,9 @@ impl PythonAnalyzer {
         })
     }
 
+    /// `scan` returns `None` for no completed answer. Nothing is memoized
+    /// for it and the conservative `false` is applied after the memo read, so
+    /// it is never attributed as a completed fact.
     pub(crate) fn cached_module_member_mutation_free(
         &self,
         module: &str,
@@ -889,17 +1286,15 @@ impl PythonAnalyzer {
         scan: impl FnOnce() -> Option<bool>,
     ) -> bool {
         bundle_fill("module_member_mutation_free", || {
-            self.memos().module_member_mutation_free.read(
-                &memo_attribution(self),
-                |memo| {
-                    memo.optionally_get_with(
-                        PythonModuleMemberMutationKey::new(module, member),
-                        scan,
-                    )
-                    .unwrap_or(false)
-                },
-                |answer| mutation_facts::module_inputs(module, member, *answer),
+            brokk_bifrost_analysis::analyzer::mutation_memo::read_completed_member(
+                &self.memos().module_member_mutation_free,
+                self,
+                module,
+                member,
+                scan,
+                |answer| mutation_facts::module_read_inputs(module, member, answer),
             )
+            .unwrap_or(false)
         })
     }
 
@@ -908,9 +1303,22 @@ impl PythonAnalyzer {
         file: &ProjectFile,
         prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
         keep_going: &dyn Fn() -> bool,
-    ) -> Option<Arc<brokk_bifrost_python::source_facts::PythonModuleGlobalSourceFacts>> {
+    ) -> Option<
+        Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                brokk_bifrost_python::source_facts::PythonModuleGlobalSourceFacts,
+            >,
+        >,
+    > {
         bundle_fill("module_global_source_facts", || {
+            if !keep_going() {
+                return None;
+            }
             let oid = self.inner.resolve_live_oid_for_file(file)?;
+            if self.inner.content_oid_of(file, prepared.source()) != Some(oid) {
+                return None;
+            }
+            let generation = self.inner.language_generation("python")?;
             let keys = self.inner.file_read_key(
                 file,
                 oid,
@@ -918,12 +1326,22 @@ impl PythonAnalyzer {
             );
             debug_assert!(matches!(keys, ReadKey::File { .. }));
             self.record_read(keys);
-            self.inner.cached_python_module_global_source_facts(
-                file,
-                prepared,
-                &self.memos().module_global_source_facts,
+            let memos = self.memos();
+            let cache = &memos.module_global_source_facts;
+            let key = (generation, oid, file.clone());
+            if let Some(facts) = cache.get(&key) {
+                return keep_going().then_some(facts);
+            }
+            let facts = brokk_bifrost_python::source_facts::python_module_global_source_facts(
+                prepared.tree().root_node(),
+                prepared.source(),
+                200_000,
                 keep_going,
-            )
+            )?;
+            if !keep_going() {
+                return None;
+            }
+            Some(cache.insert(key, facts))
         })
     }
 
@@ -937,7 +1355,7 @@ impl PythonAnalyzer {
         &self,
         token: QueryToken<'_>,
         keep_going: &impl Fn() -> bool,
-    ) -> Option<Arc<PythonUsageIndex>> {
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PythonUsageIndex>>> {
         self.usage_index_in(&self.memos(), token, keep_going)
     }
 
@@ -948,7 +1366,13 @@ impl PythonAnalyzer {
         memos: &PythonMemoBundle,
         token: QueryToken<'_>,
         keep_going: &impl Fn() -> bool,
-    ) -> Option<Arc<PythonUsageIndex>> {
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PythonUsageIndex>>> {
+        let roots = BuildImportRoots::new();
+        let resolver = OperationRoots {
+            analyzer: self,
+            roots: &roots,
+            prefetched: None,
+        };
         bundle_fill("usage_index", || {
             memos
                 .usage_index
@@ -957,18 +1381,20 @@ impl PythonAnalyzer {
                     |(memo, digest)| {
                         // Cancelled builds never publish a partial value or digest.
                         let value =
-                            brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool_while(
+                            brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool_while(
                                 self,
                                 memo,
                                 keep_going,
-                                || PythonUsageIndex::build(self, token, keep_going),
-                                || PythonUsageIndex::build(self, token, keep_going),
+                                || PythonUsageIndex::build_with_roots(self, token, keep_going, &resolver),
+                                || PythonUsageIndex::build_with_roots(self, token, keep_going, &resolver),
                             )?;
-                        let answer = *digest.get_or_init(|| authority_digest(value.authority_rows()));
+                        let answer = complete_whole_fact(memo, digest, |value| {
+                            authority_digest(value.authority_rows_with(|file| roots.declared(self, self.project(), file)))
+                        });
                         Some((value, answer))
                     },
                     |value| match value {
-                        Some((_, answer)) => whole_fact(*answer),
+                        Some((_, answer)) => answer.map_or(AuthorityInputs::Unnamed, whole_fact),
                         None => AuthorityInputs::Unnamed,
                     },
                 )
@@ -977,7 +1403,11 @@ impl PythonAnalyzer {
     }
 
     /// Coalesce concurrent first lookups of the same source-owned export facts.
-    pub fn export_index_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Arc<ExportIndex> {
+    pub fn export_index_of(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ExportIndex>> {
         bundle_fill("export_index", || {
             read_complete_memo(
                 self,
@@ -994,9 +1424,37 @@ impl PythonAnalyzer {
         })
     }
 
+    fn export_index_with_operation_roots(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        roots: &dyn brokk_bifrost_python::source_support::PythonImportRoots,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ExportIndex>> {
+        bundle_fill("export_index", || {
+            read_complete_memo(
+                self,
+                &self.memos().export_index,
+                file.clone(),
+                || {
+                    brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
+                        self,
+                        || {
+                            Arc::new(brokk_bifrost_python::source_support::compute_export_index_with_roots(self, token, file, roots))
+                        },
+                    )
+                },
+                weight_export_index,
+            )
+        })
+    }
+
     /// `get_with` for the same reason as `export_index_of`: the receiver-type and annotation
     /// resolvers ask for this from the parallelized candidate walk.
-    pub fn import_binder_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Arc<ImportBinder> {
+    pub fn import_binder_of(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ImportBinder>> {
         bundle_fill("import_binder", || {
             read_complete_memo(
                 self,
@@ -1019,6 +1477,32 @@ impl PythonAnalyzer {
         })
     }
 
+    fn import_binder_with_operation_roots(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        roots: &dyn brokk_bifrost_python::source_support::PythonImportRoots,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ImportBinder>> {
+        bundle_fill("import_binder", || {
+            read_complete_memo(
+                self,
+                &self.memos().import_binder,
+                file.clone(),
+                || {
+                    brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
+                        self,
+                        || {
+                            Arc::new(brokk_bifrost_python::source_support::import_binder_from_imports_with_roots(
+                        self, file, &self.inner.import_info_of(token, file), roots,
+                    ))
+                        },
+                    )
+                },
+                weight_import_binder,
+            )
+        })
+    }
+
     /// The set of files any of `file`'s imports resolve into, cached per file. Unlike
     /// `resolve_import_bindings` (keyed by binding name, so a name collision drops an entry), this
     /// keeps every resolved target so `could_import_file` can do an exact membership check.
@@ -1031,9 +1515,9 @@ impl PythonAnalyzer {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<HashSet<ProjectFile>> {
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>> {
         bundle_fill("imported_target_files", || {
-            read_memo(
+            cache::read_budgeted_memo(
                 self,
                 &self.memos().imported_target_files,
                 file.clone(),
@@ -1052,14 +1536,24 @@ impl PythonAnalyzer {
         })
     }
 
-    fn build_reverse_import_index(&self) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    fn build_reverse_import_index(
+        &self,
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    > {
         self.build_reverse_import_index_in(&self.memos())
     }
 
     fn build_reverse_import_index_in(
         &self,
         memos: &PythonMemoBundle,
-    ) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    > {
         bundle_fill("reverse_import_index", || {
             memos
                 .reverse_import_index
@@ -1067,7 +1561,7 @@ impl PythonAnalyzer {
                     &memo_attribution(self),
                     |(memo, digest)| {
                         let value =
-                            brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+                            brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
                                 self,
                                 memo,
                                 || self.compute_reverse_import_index(true),
@@ -1088,8 +1582,136 @@ impl PythonAnalyzer {
     ) -> HashMap<ProjectFile, Arc<HashSet<ProjectFile>>> {
         let _scope = profiling::scope("PythonAnalyzer::build_reverse_import_index");
         let files: Vec<_> = self.inner.all_files();
-        let reverse =
-            build_reverse_import_index(&files, |file| self.imported_code_units_of(file), parallel);
+        let roots = BuildImportRoots::new();
+        let memos = self.memos();
+        let cold_files: Vec<_> = files
+            .iter()
+            .filter(|file| !memos.imported_code_units.contains_live(file))
+            .cloned()
+            .collect();
+        if cold_files.is_empty() {
+            let resolver = OperationRoots {
+                analyzer: self,
+                roots: &roots,
+                prefetched: None,
+            };
+            return build_reverse_import_index(
+                &files,
+                |file| self.imported_code_units_without_fill(file, &resolver),
+                parallel,
+            );
+        }
+        const MAX_QUESTION_BYTES: usize = 8 * 1024 * 1024;
+        let mut questions = HashSet::default();
+        // Same bound as the anchor reader's path budget: importers past it are
+        // not prefetched and resolve their own package through point reads.
+        #[cfg(not(test))]
+        let max_importer_bytes: usize = 16 * 1024 * 1024;
+        #[cfg(test)]
+        let max_importer_bytes: usize =
+            REVERSE_IMPORTER_BYTES_CAP.with(|cap| cap.get().unwrap_or(16 * 1024 * 1024));
+        let mut relative_importers = Vec::new();
+        let mut importer_bytes = 0usize;
+        let mut question_bytes = 0usize;
+        let cancellation = self.active_query_cancellation().unwrap_or_default();
+        let keep_going = || !cancellation.is_cancelled();
+        'chunks: for files_chunk in cold_files.chunks(128) {
+            if !keep_going() {
+                break;
+            }
+            #[cfg(test)]
+            REVERSE_PREFETCH_READS.with(|c| {
+                let (a, b) = c.get();
+                c.set((a + 1, b));
+            });
+            let (imports, _) =
+                brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                    self,
+                    || {
+                        self.inner
+                            .bulk_import_infos_unretained(files_chunk, &cancellation)
+                    },
+                );
+            for (file, imports) in imports {
+                let imports = imports.imports();
+                let mut relative = false;
+                for import in imports {
+                    if !keep_going() {
+                        break 'chunks;
+                    }
+                    if matches!(python_import_details(import),
+                        Some(PythonImportDetails::FromImport { module, .. }) if module.starts_with('.'))
+                    {
+                        relative = true;
+                        break;
+                    }
+                }
+                if relative {
+                    let weight =
+                        file.rel_path().as_os_str().len() + std::mem::size_of::<ProjectFile>();
+                    if importer_bytes.saturating_add(weight) <= max_importer_bytes {
+                        importer_bytes += weight;
+                        relative_importers.push(file.clone());
+                    }
+                }
+                let (names, global_full) = brokk_bifrost_python::imports::prefetch_module_questions(
+                    &file,
+                    imports,
+                    MAX_QUESTION_BYTES.saturating_sub(question_bytes),
+                    &keep_going,
+                );
+                for name in names {
+                    if question_bytes.saturating_add(name.len() + std::mem::size_of::<String>())
+                        <= MAX_QUESTION_BYTES
+                        && questions.insert(name.clone())
+                    {
+                        question_bytes += name.len() + std::mem::size_of::<String>();
+                    }
+                }
+                if global_full || !keep_going() {
+                    break 'chunks;
+                }
+            }
+        }
+        let mut questions: Vec<_> = questions.into_iter().collect();
+        questions.sort();
+        #[cfg(test)]
+        REVERSE_PREFETCH_READS.with(|c| {
+            let (a, b) = c.get();
+            c.set((a, b + 1));
+        });
+        #[cfg(test)]
+        REVERSE_PREFETCH_IMPORTERS.with(|files| *files.borrow_mut() = relative_importers.clone());
+        let prefetched =
+            self.inner
+                .prefetch_path_symbols(&questions, &relative_importers, &cancellation);
+        let resolver = OperationRoots {
+            analyzer: self,
+            roots: &roots,
+            prefetched: Some(&prefetched),
+        };
+        let reverse = build_reverse_import_index(
+            &files,
+            |file| self.imported_code_units_without_fill(file, &resolver),
+            parallel,
+        );
+
+        #[cfg(test)]
+        REVERSE_BEFORE_PUBLICATION.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+
+        if !self.inner.prefetched_path_symbols_current(&prefetched) {
+            self.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(
+                    brokk_bifrost_analysis::analyzer::store::StoreError::stale_generation(
+                        "path prefetch publication changed during reverse import build",
+                    ),
+                ),
+            );
+        }
 
         if profiling::enabled() {
             profiling::note(format!(
@@ -1109,7 +1731,13 @@ impl PythonSourceFactProvider for PythonAnalyzer {
         _token: QueryToken<'_>,
         file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
-    ) -> Option<Arc<brokk_bifrost_python::source_facts::PythonFileSourceFacts>> {
+    ) -> Option<
+        Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                brokk_bifrost_python::source_facts::PythonFileSourceFacts,
+            >,
+        >,
+    > {
         bundle_fill("source_facts", || {
             self.inner
                 .canonical_python_source_facts(file, &self.memos().source_facts, keep_going)
@@ -1156,17 +1784,71 @@ impl PythonSource for PythonAnalyzer {
         self.inner.forward_definition_fqn(fqn)
     }
 
-    fn module_spellings(&self) -> Arc<PythonModuleSpellings> {
+    fn module_spellings(
+        &self,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<PythonModuleSpellings>> {
         self.module_spellings_in(&self.memos())
     }
 
-    fn import_binder_of(&self, file: &ProjectFile) -> Arc<ImportBinder> {
+    fn with_workspace_roots(
+        &self,
+        roots: &dyn brokk_bifrost_python::source_support::PythonImportRoots,
+        scan: &mut dyn FnMut(&dyn brokk_bifrost_python::source_support::PythonImportRoots),
+    ) {
+        if let Some(roots) = roots.operation_roots() {
+            scan(roots);
+        } else {
+            let roots = BuildImportRoots::new();
+            scan(&OperationRoots {
+                analyzer: self,
+                roots: &roots,
+                prefetched: None,
+            });
+        }
+    }
+
+    fn module_spellings_with_roots(
+        &self,
+        roots: &dyn brokk_bifrost_python::source_support::PythonImportRoots,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<PythonModuleSpellings>> {
+        let mut result = None;
+        self.with_workspace_roots(roots, &mut |roots| {
+            result = Some(self.module_spellings_with_operation_roots(&self.memos(), roots));
+        });
+        result.expect("workspace root callback runs once")
+    }
+
+    fn import_binder_with_roots(
+        &self,
+        file: &ProjectFile,
+        roots: &dyn brokk_bifrost_python::source_support::PythonImportRoots,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ImportBinder>> {
+        let scope = AnalyzerQueryScope::new(self);
+        self.import_binder_with_operation_roots(scope.token(), file, roots)
+    }
+
+    fn export_index_with_roots(
+        &self,
+        file: &ProjectFile,
+        roots: &dyn brokk_bifrost_python::source_support::PythonImportRoots,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ExportIndex>> {
+        let scope = AnalyzerQueryScope::new(self);
+        self.export_index_with_operation_roots(scope.token(), file, roots)
+    }
+
+    fn import_binder_of(
+        &self,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ImportBinder>> {
         brokk_bifrost_analysis::analyzer::i_analyzer::with_query_scope(self, |token| {
             self.import_binder_of(token, file)
         })
     }
 
-    fn export_index_of(&self, file: &ProjectFile) -> Arc<ExportIndex> {
+    fn export_index_of(
+        &self,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ExportIndex>> {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
         self.export_index_of(token, file)
@@ -1213,9 +1895,13 @@ impl PythonUsageSource for PythonAnalyzer {
         &self,
         file: &ProjectFile,
         build: &mut dyn FnMut() -> brokk_bifrost_python::usage_index::ModuleBindingTimeline,
-    ) -> Arc<brokk_bifrost_python::usage_index::ModuleBindingTimeline> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            brokk_bifrost_python::usage_index::ModuleBindingTimeline,
+        >,
+    > {
         bundle_fill("module_binding_timelines", || {
-            read_memo(
+            cache::read_budgeted_memo(
                 self,
                 &self.memos().module_binding_timelines,
                 file.clone(),
@@ -1233,7 +1919,35 @@ impl PythonUsageSource for PythonAnalyzer {
                     }
                     Arc::new(build())
                 },
-                |_, _| 1,
+                |_, timeline| {
+                    use brokk_bifrost_python::usage_index::ModuleBindingEventKind;
+                    u32::try_from(
+                        timeline
+                            .iter()
+                            .map(|(name, events)| {
+                                name.capacity()
+                                    + events.capacity()
+                                        * std::mem::size_of::<
+                                            brokk_bifrost_python::usage_index::ModuleBindingEvent,
+                                        >()
+                                    + events
+                                        .iter()
+                                        .map(|event| match &event.kind {
+                                            ModuleBindingEventKind::ImportModule {
+                                                module, ..
+                                            } => module.capacity(),
+                                            ModuleBindingEventKind::FromImport {
+                                                module,
+                                                imported_name,
+                                            } => module.capacity() + imported_name.capacity(),
+                                            ModuleBindingEventKind::Other => 0,
+                                        })
+                                        .sum::<usize>()
+                            })
+                            .sum::<usize>(),
+                    )
+                    .unwrap_or(u32::MAX)
+                },
             )
         })
     }
@@ -1242,19 +1956,34 @@ impl PythonUsageSource for PythonAnalyzer {
         &self,
         file: &ProjectFile,
         build: &mut dyn FnMut() -> Option<brokk_bifrost_python::usage_index::PythonScopeFacts>,
-    ) -> Option<Arc<brokk_bifrost_python::usage_index::PythonScopeFacts>> {
+    ) -> Option<
+        Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                brokk_bifrost_python::usage_index::PythonScopeFacts,
+            >,
+        >,
+    > {
         bundle_fill("scope_facts_by_file", || {
             cache::read_optional_memo(
                 self,
                 &self.memos().scope_facts_by_file,
                 file.clone(),
                 || build().map(Arc::new),
-                |_, _| 1,
+                |_, facts| {
+                    u32::try_from(
+                        brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(
+                            facts.as_ref(),
+                        ),
+                    )
+                    .unwrap_or(u32::MAX)
+                },
             )
         })
     }
 
-    fn usage_index(&self) -> Arc<PythonUsageIndex> {
+    fn usage_index(
+        &self,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<PythonUsageIndex>> {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
         self.usage_index(token, &|| true)
@@ -1264,13 +1993,21 @@ impl PythonUsageSource for PythonAnalyzer {
     fn usage_index_with_cancellation(
         &self,
         cancellation: &brokk_bifrost_core::CancellationToken,
-    ) -> Option<Arc<PythonUsageIndex>> {
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PythonUsageIndex>>> {
         let scope = AnalyzerQueryScope::new(self);
         self.usage_index(scope.token(), &|| !cancellation.is_cancelled())
     }
 }
 
 impl CodeUnitIndex for PythonAnalyzer {
+    delegate_inner_methods! {
+        fn shared_usage_parse(
+            &self, file: &ProjectFile, source: std::borrow::Cow<'_, str>, spec_id: &'static str,
+            spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+            cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        ) -> Result<std::sync::Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>, brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure>;
+    }
+
     delegate_inner_methods! {
         /// Forwarded so the request-scoped memo on the inner analyzer answers
         /// (#2679); the trait default would rebuild uncached per call.
@@ -1367,6 +2104,7 @@ impl CodeUnitIndex for PythonAnalyzer {
 
     delegate_inner_methods! {
         fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
+        fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool;
     }
 
     fn materialization_records(
@@ -1496,6 +2234,22 @@ impl CodeUnitIndex for PythonAnalyzer {
 }
 
 impl IAnalyzer for PythonAnalyzer {
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &brokk_bifrost_core::CancellationToken,
+        wait: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ensure_standalone_resolution(
+            Language::Python,
+            Arc::new(self.clone()),
+            build,
+            wait,
+        )
+    }
+
     brokk_bifrost_analysis::forward_query_read_ledger!();
     delegate_inner_procedure_fact_methods!();
 
@@ -1596,10 +2350,6 @@ impl IAnalyzer for PythonAnalyzer {
     }
 
     delegate_inner_methods! {
-        fn extract_call_receiver(&self, reference: &str) -> Option<String>;
-    }
-
-    delegate_inner_methods! {
         fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool;
     }
 
@@ -1633,6 +2383,13 @@ impl IAnalyzer for PythonAnalyzer {
         &self,
         _declaration: &CodeUnit,
     ) -> Option<&dyn brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonClassHierarchyProvider>
+{
+        Some(self)
+    }
+
+    fn python_model_ancestry_provider(
+        &self,
+    ) -> Option<&dyn brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonModelAncestryProvider>
 {
         Some(self)
     }
@@ -1721,6 +2478,21 @@ impl IAnalyzer for PythonAnalyzer {
 
 #[cfg(any(test, feature = "test-support"))]
 impl brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks for PythonAnalyzer {
+    brokk_bifrost_analysis::delegate_inner_test_hook_methods! {
+        fn mark_workspace_inventory_unaccounted_for_test(&self);
+    }
+
+    delegate_inner_test_hook_methods! {
+        fn semantic_materialization_census_for_test(&self) -> Vec<(brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath, brokk_bifrost_analysis::analyzer::semantic::SemanticMaterializationCensus)>;
+    }
+    delegate_inner_test_hook_methods! {
+        fn reset_analyzed_listing_cold_derivation_count_for_test(&self);
+    }
+
+    delegate_inner_test_hook_methods! {
+        fn analyzed_listing_cold_derivation_count_for_test(&self) -> usize;
+    }
+
     delegate_inner_test_hook_methods! {
         fn reset_relational_definition_batch_call_count_for_test(&self);
     }
@@ -1830,8 +2602,40 @@ fn ctypes_library_identity(value: &str) -> Option<String> {
     (!name.is_empty()
         && name
             .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '_'))
+            .all(brokk_bifrost_core::text_utils::is_unicode_identifier_char))
     .then(|| name.to_owned())
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#19003: ctypes library identities must be safe single segments"
+)]
+fn ctypes_library_identity_segments() {
+    for (input, expected) in [
+        ("libc.so", Some("c")),
+        ("/usr/lib/libc.so.1", Some("c")),
+        ("libABC_123.dylib", Some("ABC_123")),
+        ("foo.dll", Some("foo")),
+        ("libcaf\u{e9}.so.1", Some("caf\u{e9}")),
+        ("", None),
+        (".", None),
+        ("..", None),
+        ("lib.so", None),
+        ("liba b.so", None),
+        ("liba\n.so", None),
+        ("liba\0.so", None),
+        ("liba.b.so", None),
+        ("liba-b.so", None),
+    ] {
+        assert_eq!(
+            ctypes_library_identity(input).as_deref(),
+            expected,
+            "{input:?}"
+        );
+    }
+    #[cfg(not(windows))]
+    assert_eq!(ctypes_library_identity(r"liba\b.so"), None);
 }
 
 fn imported_python_module_path(
@@ -2288,6 +3092,19 @@ fn python_imports_ctypes(
 }
 
 impl LanguageSupport for PythonSupport {
+    fn identity_optional_child(
+        &self,
+        parent: tree_sitter::Node<'_>,
+        children: &[(Option<&'static str>, tree_sitter::Node<'_>)],
+        index: usize,
+    ) -> bool {
+        parent.kind() == "block" && !children[index].1.is_named() && children[index].1.kind() == ";"
+    }
+
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &["argument_list", "list", "dictionary"]
+    }
+
     fn member_name_is_one_runtime_callable(&self) -> bool {
         true
     }
@@ -2296,6 +3113,10 @@ impl LanguageSupport for PythonSupport {
         &self,
     ) -> brokk_bifrost_analysis::analyzer::structural::identity::ReceiverLookupPolicy {
         brokk_bifrost_analysis::analyzer::structural::identity::ReceiverLookupPolicy::ReceiverOnly
+    }
+
+    fn identity_literal_text_kinds(&self) -> &'static [&'static str] {
+        &["string_content", "format_specifier"]
     }
 
     fn policy_lowering_identity(
@@ -2344,43 +3165,10 @@ impl LanguageSupport for PythonSupport {
         )
         .with_selected_snapshot(request.snapshot);
         match authority
-            .check(&request.selected.boundary, request.path)
+            .check_selected(&request.selected.boundary, request.path)
             .as_ref()
         {
             PythonExternalAuthorityResult::Checked(identity) => {
-                // A field's declared type describes the module's own value.
-                // Reuse the existing source authority before admitting that
-                // value binding; a write or escaped module withholds it.
-                if identity.kind()
-                    == external_authority::native::PythonExternalIdentityKind::ModuleValue
-                {
-                    let canonical = external_authority::native::imported_spelling(
-                        &request.selected.boundary,
-                        &request.selected.remaining_member_path,
-                    );
-                    let Some((member, module)) = canonical.split_last() else {
-                        return Read::unavailable();
-                    };
-                    let Some(python) = resolve_analyzer::<PythonAnalyzer>(analyzer) else {
-                        return Read::unavailable();
-                    };
-                    let module = module.join(".");
-                    let unchanged = python.cached_module_member_mutation_free(&module, member, || {
-                        brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::python_workspace_module_member_mutation_free(
-                            analyzer, &module, member, 200_000, &|| !cancellation.is_cancelled())
-                    });
-                    if cancellation.is_cancelled() {
-                        return Read::Cancelled;
-                    }
-                    if !unchanged {
-                        return Read::Refused {
-                            code: "python_runtime_provider_incomplete",
-                            detail: format!(
-                                "module field {canonical:?} is written or its module escapes"
-                            ),
-                        };
-                    }
-                }
                 match identity.model_symbol(analyzer) {
                     Ok(symbol) => Read::Admitted(Box::new((*symbol).clone())),
                     Err(refusal) => Read::Refused {
@@ -2389,7 +3177,8 @@ impl LanguageSupport for PythonSupport {
                     },
                 }
             }
-            PythonExternalAuthorityResult::Open(refusal)
+            PythonExternalAuthorityResult::Replaced(refusal)
+            | PythonExternalAuthorityResult::Open(refusal)
             | PythonExternalAuthorityResult::Stale(refusal)
             | PythonExternalAuthorityResult::Ambiguous(refusal) => Read::Refused {
                 code: refusal.kind.code(),
@@ -2414,7 +3203,7 @@ impl LanguageSupport for PythonSupport {
     fn reconcile_workspace_build_context(
         &self,
         workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
-        _changed: Option<&BTreeSet<ProjectFile>>,
+        changed: Option<&BTreeSet<ProjectFile>>,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         brokk_bifrost_analysis::analyzer::read_verification::UpdateEffects,
     > {
@@ -2425,20 +3214,10 @@ impl LanguageSupport for PythonSupport {
                 ),
             );
         };
-        let snapshots = python.inner.selected_workspace_snapshots();
-        let snapshot = snapshots.get("python").expect("selected Python snapshot");
-        if python.reconcile_outcome_for(snapshot).is_some() {
-            return Ok(
-                brokk_bifrost_analysis::analyzer::read_verification::UpdateEffects::Paths(
-                    Default::default(),
-                ),
-            );
+        if let Some(changed) = changed && !changed.iter().any(|file| file.rel_path().extension().is_some_and(|extension| extension == "py") || <Self as brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport>::is_configuration_input_path(self, file.rel_path())) {
+            return Ok(brokk_bifrost_analysis::analyzer::read_verification::UpdateEffects::no_changes());
         }
-        python.reconcile_native_environment(
-            &brokk_bifrost_core::cancellation::CancellationToken::new(),
-        )?;
-        // This producer reconciles native unit summaries for the already
-        // published snapshot; it never replaces source versions or parse keys.
+        python.set_reconcile_state(None);
         Ok(brokk_bifrost_analysis::analyzer::read_verification::UpdateEffects::no_changes())
     }
 
@@ -2558,28 +3337,28 @@ impl LanguageSupport for PythonSupport {
                 | WorkspaceFactFamily::PythonUsageIndex,
                 FactSubject::Whole,
             ) => python.workspace_authority_answer(family),
+            (WorkspaceFactFamily::PythonParentWriteOpens, FactSubject::Whole) => {
+                native_request::parent_write_answer(python)
+            }
             (WorkspaceFactFamily::PythonSavedDefaults, FactSubject::Whole) => {
                 Some(python.saved_default_argument_safety().fact_fingerprint())
             }
             (
                 WorkspaceFactFamily::PythonModuleMemberMutation,
                 FactSubject::NamedMember { owner, member },
-            ) => Some(mutation_facts::answer_digest(
-                mutation_facts::module_member_mutation_free(
-                    analyzer,
-                    owner,
-                    member,
-                    200_000,
-                    &|| true,
-                )
-                .unwrap_or(false),
-            )),
+            ) => mutation_facts::module_member_mutation_free(
+                analyzer,
+                owner,
+                member,
+                200_000,
+                &|| true,
+            )
+            .map(mutation_facts::answer_digest),
             (
                 WorkspaceFactFamily::PythonClassMemberMutation,
                 FactSubject::NameGroupMember { names, member },
-            ) => Some(mutation_facts::answer_digest(
-                mutation_facts::class_member_mutation_free(analyzer, names, member),
-            )),
+            ) => mutation_facts::class_member_mutation_free(analyzer, names, member)
+                .map(mutation_facts::answer_digest),
             (WorkspaceFactFamily::PythonEnvironmentBinding, FactSubject::Named { name })
                 if name.as_ref() == "reconcile" =>
             {
@@ -2729,17 +3508,17 @@ impl LanguageSupport for PythonSupport {
         Some(&dependency_packs::PythonDependencyResolver)
     }
 
-    fn publish_dependency_runtime(
+    fn prepare_dependency_runtime<'a>(
         &self,
-        workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+        workspace: &'a brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
         config: &brokk_bifrost_core::analyzer::config::AnalyzerConfig,
         activation: &mut brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRequest,
         context: &brokk_bifrost_analysis::analyzer::workspace::DependencyPackWorkspaceContext<'_>,
     ) -> Result<
-        Option<brokk_bifrost_analysis::analyzer::store::python_runtime::PythonRuntimeProviderPublication>,
+        Option<brokk_bifrost_analysis::analyzer::workspace::PreparedDependencyRuntime<'a>>,
         brokk_bifrost_analysis::analyzer::store::StoreError,
-    >{
-        dependency_packs::python_runtime_publication(workspace, config, activation, context)
+    > {
+        dependency_packs::prepare_python_runtime(workspace, config, activation, context)
     }
 
     fn reference_usage_strategy(
@@ -2782,14 +3561,6 @@ impl LanguageSupport for PythonSupport {
         )
     }
 
-    fn release_definition_file(
-        &self,
-        context: &mut brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionBatchContext<'_, '_>,
-        file: &brokk_bifrost_core::analyzer::model::ProjectFile,
-    ) {
-        crate::analyzer::usages::get_definition::python::release_definition_file(context, file);
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn definition_tree(
         &self,
@@ -2816,7 +3587,7 @@ impl LanguageSupport for PythonSupport {
         token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
         file: &brokk_bifrost_core::analyzer::model::ProjectFile,
         leading: &str,
-        evidence: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryEvidence,
+        evidence: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyBoundaryEvidence,
     ) -> bool {
         let Some(provider) = analyzer.import_analysis_provider_for_file(file) else {
             return false;
@@ -2856,39 +3627,6 @@ impl LanguageSupport for PythonSupport {
         >,
     > {
         crate::analyzer::usages::get_definition::python::definition_batch_resolver(analyzer)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn resolve_definition_dispatch<'a>(
-        &self,
-        analyzer: &'a dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-        token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-        context: &mut brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionBatchContext<'a, '_>,
-        request: &brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest,
-        source: &std::sync::Arc<str>,
-        tree: &Option<tree_sitter::Tree>,
-        site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
-        operation: Option<brokk_bifrost_analysis::navigation::NavigationOperation>,
-        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-        go_session: Option<
-            &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
-        >,
-    ) -> std::ops::ControlFlow<
-        brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolution,
-        brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolution,
-    > {
-        crate::analyzer::usages::get_definition::python::resolve_definition_dispatch(
-            analyzer,
-            token,
-            context,
-            request,
-            source,
-            tree,
-            site,
-            operation,
-            cancellation,
-            go_session,
-        )
     }
 
     fn definition_call_reference_candidate(&self, node: tree_sitter::Node<'_>) -> bool {
@@ -2946,6 +3684,19 @@ impl LanguageSupport for PythonSupport {
         Some(&type_flow::PythonTypeFlowAdapter)
     }
 
+    /// A bare `except:` or an unshadowed `except BaseException` catches every
+    /// exception; see [`semantic::dispatcher_handlers_are_exhaustive`].
+    fn handler_dispatcher_is_exhaustive(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        semantics: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
+        dispatcher: brokk_bifrost_analysis::analyzer::semantic::ProgramPointId,
+    ) -> bool {
+        semantic::dispatcher_handlers_are_exhaustive(analyzer, file, syntax, semantics, dispatcher)
+    }
+
     /// Protected: these are the importer files of the target's inferred export names,
     /// which the generic import-graph walk misses whenever the import goes through a
     /// package `__init__` re-export rather than the defining module.
@@ -2984,7 +3735,368 @@ impl StructuralReceiverResolver for PythonSupport {
     }
 }
 
+impl PythonAnalyzer {
+    pub(super) fn verify_resolution_context_ready(
+        &self,
+        store: &Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore>,
+        epoch: &str,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<Option<brokk_bifrost_analysis::analyzer::store::python_unit_summaries::PythonEnvironmentReadyWitness>, brokk_bifrost_analysis::analyzer::store::StoreError>{
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let snapshots = self.inner.selected_workspace_snapshots();
+        let Some(snapshot) = snapshots.get("python") else {
+            return Ok(None);
+        };
+        let generation = self.reconcile_generation_for(snapshot);
+        let profile = match native_request::workspace_profile(self, cancellation) {
+            Ok(profile) => profile,
+            Err(runtime_environment::PythonDeclaredEnvironmentError::Cancelled) => {
+                return Ok(None);
+            }
+            Err(_) if cancellation.is_cancelled() => return Ok(None),
+            Err(error) => {
+                return Err(brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                    error.to_string(),
+                ));
+            }
+        };
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        if matches!(self.reconcile_outcome_for(snapshot), Some(Err(_))) {
+            return Ok(None);
+        }
+        let stamp = store.publication_stamp();
+        let candidate_active =
+            brokk_bifrost_core::analyzer::carried_context::has_candidate_publication();
+        let candidate = if candidate_active {
+            store.current_candidate_fence_id(&snapshot.workspace_id)
+        } else {
+            None
+        };
+        if candidate_active && candidate.is_none() {
+            return Ok(None);
+        }
+        let matches = |receipt: &PythonSummaryReady| {
+            receipt.generation == generation
+                && receipt.snapshot == *snapshot
+                && receipt.profile == profile
+                && receipt.epoch == epoch
+                && receipt.candidate == candidate
+        };
+        let existing = self
+            .summary_receipts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|receipt| matches(receipt))
+            .cloned();
+        if stamp.is_some()
+            && matches!(self.reconcile_outcome_for(snapshot), Some(Ok(())))
+            && existing
+                .as_ref()
+                .is_some_and(|receipt| receipt.stamp == stamp)
+        {
+            return Ok(existing.as_ref().map(|receipt| receipt.witness));
+        }
+        let witness = if let Some(existing) = existing.as_ref() {
+            let current = store.python_environment_witness_current(
+                snapshot,
+                &profile,
+                epoch,
+                existing.witness,
+                cancellation,
+            )?;
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            current.then_some(existing.witness)
+        } else {
+            None
+        };
+        let witness = if let Some(witness) = witness {
+            Some(witness)
+        } else {
+            #[cfg(test)]
+            self.readiness_full_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            store.python_environment_ready_witness(
+                snapshot,
+                &profile,
+                epoch,
+                Box::new(native_environment::python_environment_root(
+                    self.inner.project().root().to_owned(),
+                )),
+                cancellation,
+            )?
+        };
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let Some(witness) = witness else {
+            self.summary_receipts.lock().unwrap().retain(|receipt| {
+                !(receipt.snapshot == *snapshot
+                    && receipt.profile == profile
+                    && receipt.candidate == candidate)
+            });
+            return Ok(None);
+        };
+        if !self.finish_reconcile(generation, Some(Ok(snapshot.clone()))) {
+            return Ok(None);
+        }
+        let mut cached_stamp = stamp.filter(|value| store.publication_stamp() == Some(*value));
+        let mut summary = None;
+        if cached_stamp.is_some() && witness.summary_id.is_some() {
+            let (result, receipt) =
+                brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(self, || {
+                    store.python_selected_summary(snapshot, &profile)
+                });
+            if store.publication_stamp() != cached_stamp {
+                cached_stamp = None;
+            } else if let Ok(Some(id)) = result
+                && Some(id) == witness.summary_id
+            {
+                summary = Some((id, Arc::new(receipt)));
+            }
+        }
+        let mut receipts = self.summary_receipts.lock().unwrap();
+        receipts.retain(|receipt| {
+            !(receipt.snapshot == *snapshot
+                && receipt.profile == profile
+                && receipt.candidate == candidate)
+        });
+        if receipts.len() >= 32 {
+            receipts.remove(0);
+        }
+        receipts.push(PythonSummaryReady {
+            generation,
+            snapshot: snapshot.clone(),
+            profile,
+            epoch: epoch.to_owned(),
+            stamp: cached_stamp,
+            witness,
+            candidate,
+        });
+        let retain_key = native_request::PythonSelectedSummaryReceiptKey::from_ready(
+            receipts.last().expect("inserted Python readiness"),
+        );
+        drop(receipts);
+        if let (Some((id, receipt)), Some(key)) = (summary, retain_key) {
+            self.memos().retain_selected_summary(key, id, receipt);
+        }
+        Ok(Some(witness))
+    }
+}
+
+impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider
+    for PythonAnalyzer
+{
+    fn resolution_epoch_rotated(&self) {
+        self.set_reconcile_state(None);
+    }
+    fn indexed_files(&self) -> Vec<ProjectFile> {
+        self.inner.indexed_files_for_semantic_ir()
+    }
+    fn selected_blob_key(
+        &self,
+        file: &ProjectFile,
+    ) -> brokk_bifrost_analysis::analyzer::semantic::SelectedBlobKey {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::selected_blob_key(&self.inner, file)
+    }
+    fn selected_snapshots(
+        &self,
+    ) -> Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots> {
+        self.inner.selected_workspace_snapshots()
+    }
+    fn store(&self) -> &Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore> {
+        self.inner.analyzer_store()
+    }
+    fn can_write(&self) -> bool {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::can_write(
+            &self.inner,
+        )
+    }
+    fn resolution_epoch(&self) -> &'static str {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(&self.inner)
+    }
+    fn warm_view_identity(
+        &self,
+    ) -> Option<(
+        std::sync::Weak<dyn std::any::Any + Send + Sync>,
+        StableDigest,
+    )> {
+        let snapshots = self.inner.selected_workspace_snapshots();
+        let snapshot = snapshots.get("python")?;
+        if !matches!(self.reconcile_outcome_for(snapshot), Some(Ok(()))) {
+            return None;
+        }
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::warm_view_identity(&self.inner)
+    }
+    fn possible_projections(&self, file: &ProjectFile) -> &'static [&'static str] {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::possible_projections(&self.inner, file)
+    }
+    fn prepare_resolution(
+        &self,
+        file: &ProjectFile,
+        key: &brokk_bifrost_analysis::analyzer::store::BlobKey,
+        max_source_bytes: usize,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<
+        Option<brokk_bifrost_analysis::analyzer::store::PreparedResolutionRows>,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::prepare_resolution(&self.inner, file, key, max_source_bytes, cancellation)
+    }
+    fn resolution_context_ready(
+        &self,
+        store: &Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore>,
+        epoch: &str,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<bool, brokk_bifrost_analysis::analyzer::store::StoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .fail_post_reconcile_ready_for_test
+            .compare_exchange(
+                2,
+                0,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .verify_resolution_context_ready(store, epoch, cancellation)?
+            .is_some())
+    }
+    fn ensure_resolution_context(
+        &self,
+        store: &Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore>,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome as Outcome;
+        let snapshots = self.inner.selected_workspace_snapshots();
+        let Some(snapshot) = snapshots.get("python") else {
+            return Ok(Outcome::NotPrepared);
+        };
+        let generation = self.reconcile_generation_for(snapshot);
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .fail_reconcile_for_test
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if !self.finish_reconcile(
+                generation,
+                Some(Err((
+                    snapshot.clone(),
+                    "Python runtime environment reconciliation failed: induced test failure".into(),
+                ))),
+            ) {
+                return Ok(Outcome::NotPrepared);
+            }
+            return Ok(Outcome::Failed);
+        }
+        let result = native_request::workspace_profile(self, cancellation)
+            .map_err(|error| match error {
+                runtime_environment::PythonDeclaredEnvironmentError::Cancelled => {
+                    brokk_bifrost_analysis::analyzer::store::StoreError::cancelled(
+                        "Python environment profile discovery cancelled",
+                    )
+                }
+                other => {
+                    brokk_bifrost_analysis::analyzer::store::StoreError::new(other.to_string())
+                }
+            })
+            .and_then(|profile| self.reconcile_prepared_runtime_environment(profile, cancellation));
+        if result.is_ok() {
+            store.mark_pending_resolution_statistics();
+        }
+        if cancellation.is_cancelled() || result.as_ref().is_err_and(|error| error.is_cancelled()) {
+            return Ok(Outcome::Cancelled);
+        }
+        if let Err(error) = result {
+            if error.is_stale_generation() || error.is_busy() {
+                return Err(error);
+            }
+            if error.is_candidate_build_active() {
+                return Ok(Outcome::NotPrepared);
+            }
+            if !self.finish_reconcile(
+                generation,
+                Some(Err((
+                    snapshot.clone(),
+                    format!("Python runtime environment reconciliation failed: {error}"),
+                ))),
+            ) {
+                return Ok(Outcome::NotPrepared);
+            }
+            return Ok(Outcome::Failed);
+        }
+        let version = store.pending_resolution_statistics_version();
+        let lock = match store.db_path() {
+            Some(path) => {
+                match brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire_cancellable(
+                    path,
+                    "refreshing Python summary planner statistics",
+                    cancellation,
+                ) {
+                    Ok(lock) => Ok(Some(lock)),
+                    Err(_) if cancellation.is_cancelled() => {
+                        return Ok(Outcome::Cancelled);
+                    }
+                    Err(error) => Err(format!("could not lock analyzer cache: {error}")),
+                }
+            }
+            None => Ok(None),
+        };
+        if cancellation.is_cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        match lock {
+            Ok(_lock) => match store.refresh_planner_statistics_if_stale() {
+                Ok(_) => store.clear_pending_resolution_statistics(version),
+                Err(error) if cancellation.is_cancelled() || error.is_cancelled() => {
+                    return Ok(Outcome::Cancelled);
+                }
+                Err(error) => {
+                    eprintln!("bifrost: Python summary planner-statistics refresh failed: {error}");
+                }
+            },
+            Err(error) => {
+                eprintln!("bifrost: Python summary planner-statistics refresh failed: {error}");
+            }
+        }
+        if !self.finish_reconcile(generation, Some(Ok(snapshot.clone()))) {
+            return Ok(Outcome::NotPrepared);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let _ = self.fail_post_reconcile_ready_for_test.compare_exchange(
+                1,
+                2,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+        }
+        Ok(Outcome::Ready)
+    }
+}
+
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for PythonAnalyzer {
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider,
+    > {
+        Some(self)
+    }
+
     fn analyzer(&self) -> &dyn IAnalyzer {
         self
     }
@@ -3042,7 +4154,7 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for Pyth
         Box::new(PythonAnalyzer::update_all_with_progress(self, progress))
     }
 
-    brokk_bifrost_analysis::delegate_generation_membership_updates!(PythonAnalyzer);
+    brokk_bifrost_analysis::delegate_generation_membership_updates!(PythonAnalyzer, |next: &mut PythonAnalyzer| next.detach_reconcile_state(), pin: |next: &mut PythonAnalyzer| next.detach_reconcile_state(), detach: |next: &mut PythonAnalyzer| next.detach_reconcile_state());
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -3088,6 +4200,26 @@ mod dependency_packs {
     pub(crate) struct PythonDependencyResolver;
 
     impl DependencyResolver for PythonDependencyResolver {
+        fn is_discovery_candidate(&self, rel_path: &std::path::Path) -> bool {
+            // Adding or removing an ordinary `.py` file cannot change what
+            // discovery reads, so it must not discard carried evidence
+            // (#19534). The full negative proof is on
+            // `is_python_dependency_discovery_input`.
+            crate::analyzer::python::external::is_python_dependency_discovery_input(rel_path)
+        }
+
+        fn discovery_membership_languages(
+            &self,
+        ) -> &'static [brokk_bifrost_core::analyzer::Language] {
+            // Discovery resolves the assumed standard library only for a
+            // workspace whose analyzer languages contain Python, so the first
+            // added and the last removed `.py` file change its answer. The
+            // recorded analyzer-language read key answers from the project
+            // value, which a live project fixes when it is built, so the
+            // carry gate decides this transition from the generation listings.
+            &[brokk_bifrost_core::analyzer::Language::Python]
+        }
+
         fn adapter(&self) -> &'static dyn DependencyPackAdapter {
             &PythonDependencyPackAdapter
         }
@@ -3142,19 +4274,73 @@ mod dependency_packs {
         }
     }
 
-    pub(crate) fn python_runtime_publication(
-        workspace: &WorkspaceAnalyzer,
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19534: every Python file counted as a dependency-discovery input, so any .py addition or removal discarded carried evidence"
+    )]
+    fn python_discovery_membership_names_exactly_the_files_discovery_reads() {
+        use std::path::PathBuf;
+        let resolver = PythonDependencyResolver;
+        let same = [0u8; 32];
+        let unchanged = |path: &str| {
+            brokk_bifrost_analysis::analyzer::semantic_model::discovery_membership_unchanged(
+                &resolver,
+                &[PathBuf::from(path)],
+                &[],
+                &same,
+                &same,
+            )
+        };
+        // No discovery mode reads these, and none of them can change the
+        // workspace language set while Python is already present.
+        for path in [
+            "src/new.py",
+            "pkg/__init__.py",
+            "conftest.py",
+            "requirements-dev.txt",
+            "Pipfile",
+            "Pipfile.lock",
+            "pdm.lock",
+            "pyvenv.cfg",
+            "environment.yml",
+            "README.md",
+        ] {
+            assert!(unchanged(path), "{path}");
+        }
+        // Both discovery families read these by file name.
+        for path in [
+            "pyproject.toml",
+            "nested/pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            ".python-version",
+            "uv.lock",
+            "poetry.lock",
+            "requirements.txt",
+            "sub/requirements.txt",
+        ] {
+            assert!(!unchanged(path), "{path}");
+        }
+    }
+
+    pub(crate) fn prepare_python_runtime<'a>(
+        workspace: &'a WorkspaceAnalyzer,
         config: &AnalyzerConfig,
         activation: &mut SemanticModelActivationRequest,
         context: &DependencyPackWorkspaceContext<'_>,
     ) -> Result<
-        Option<brokk_bifrost_analysis::analyzer::store::python_runtime::PythonRuntimeProviderPublication>,
+        Option<brokk_bifrost_analysis::analyzer::workspace::PreparedDependencyRuntime<'a>>,
         StoreError,
-    >{
+    > {
         use crate::analyzer::python::runtime_artifact as verified;
 
         use brokk_bifrost_analysis::analyzer::store::python_runtime as stored;
-        if config.python.runtime_environments.is_empty() {
+        use brokk_bifrost_analysis::analyzer::workspace::{
+            PreparedDependencyRuntime, PythonRuntimeSelectionChange,
+        };
+        let withdrawing = config.python.runtime_environments.is_empty();
+        if withdrawing && !workspace.has_committed_python_runtime() {
             return Ok(None);
         }
         let python = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
@@ -3165,8 +4351,24 @@ mod dependency_packs {
             StoreError::stale_generation("Python runtime configuration has no selected snapshot")
         })?;
         let incarnation = store.capture_workspace_projection_incarnation(&snapshot)?;
-        let report = verified::verify_python_runtime_artifacts(
-            workspace.analyzer().project().root(),
+        let prepared = |selection| {
+            Ok(Some(PreparedDependencyRuntime {
+                selection,
+                store,
+                snapshots: std::sync::Arc::clone(&python.inner.relational_workspace_snapshots),
+                base_snapshot: snapshot,
+                incarnation,
+                reconcile: Box::new(move |_| {
+                    python.set_reconcile_state(None);
+                    Ok(())
+                }),
+            }))
+        };
+        if withdrawing {
+            return prepared(PythonRuntimeSelectionChange::Withdraw);
+        }
+        let report = verified::verify_python_runtime_artifacts_for_project(
+            workspace.analyzer().project(),
             &config.python.runtime_environments,
             &context.limits,
             Some(context.cancellation),
@@ -3242,6 +4444,7 @@ mod dependency_packs {
                     .collect();
                 if let Some(identity) = &artifact.identity {
                     activation.evidence.push(SemanticModelActivationEvidence {
+            authored_block: None,
                         language: "python".into(),
                         ecosystem: "python".into(),
                         package: Some(
@@ -3255,7 +4458,7 @@ mod dependency_packs {
                         target: None,
                         configuration: None,
                         production_input_digest: None,
-verified_raw_artifacts: (Some(identity.archive_sha256().to_owned())).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
+verified_raw_artifacts: (Some(identity.archive_sha256().to_owned())).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
                     });
                 }
                 artifacts.push(stored::PythonRuntimeArtifactInput {
@@ -3365,28 +4568,14 @@ verified_raw_artifacts: (Some(identity.archive_sha256().to_owned())).into_iter()
         digest_input.extend(format!("{environments:?}").as_bytes());
         let evidence_digest =
             brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(&digest_input);
-        let publication = store.publish_python_runtime_providers(
-            &snapshot,
-            incarnation,
-            Some(brokk_bifrost_analysis::analyzer::store::workspace_inputs::WorkspaceConfigurationInput::new(
-                ".bifrost/python-runtime-selection.json".into(),
-                configuration.into_boxed_slice(),
-            )),
+        prepared(PythonRuntimeSelectionChange::Select {
             evidence_digest,
+            configuration: brokk_bifrost_analysis::analyzer::store::workspace_inputs::WorkspaceConfigurationInput::new(
+                stored::PYTHON_RUNTIME_SELECTION_PATH.into(),
+                configuration.into_boxed_slice(),
+            ),
             environments,
-            context.cancellation,
-        )?;
-        python.install_python_runtime_snapshot(&snapshot, publication.snapshot.clone())?;
-        // Publication advances the selected revision even when source bytes stay
-        // unchanged. Reconcile that revision before native product queries open.
-        python.reconcile_native_environment(context.cancellation)?;
-        // A lookup between the install and the reconcile saw the revision as
-        // unreconciled and may have cached an unread answer: retire it now
-        // that the revision is usable (#14817).
-        if publication.snapshot != snapshot {
-            brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
-        }
-        Ok(Some(publication))
+        })
     }
 }
 
@@ -3414,24 +4603,20 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
 
     fn selected_definition_module_anchor(
         &self,
-        selection: &brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
+        selection: &dyn brokk_bifrost_analysis::analyzer::inventory::SelectedMountInventory,
         mount: brokk_bifrost_analysis::analyzer::resolution::SelectedResolutionMountOrdinal,
         project: &dyn brokk_bifrost_analysis::analyzer::Project,
         file: &ProjectFile,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         Option<brokk_bifrost_core::analyzer::fq_name::FqName>,
     > {
-        if selection
-            .mount_record_by_ordinal(mount)?
-            .file_version_id()
-            .is_none()
-        {
+        if selection.mount_file_version_id(mount)?.is_none() {
             // An unpublished overlay has no retained file projection yet.
             return Ok(Some(brokk_bifrost_python::declarations::python_module_fq(
                 project, file,
             )));
         }
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::python_definition_module_anchor(selection, mount, file)
+        selection.python_definition_module_anchor(mount, file)
     }
 
     fn selected_module_definition(
@@ -3482,10 +4667,26 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
         })) {
             for name in ["pyproject.toml", "setup.py", "__init__.py"] {
                 let path = std::path::Path::new(name);
-                if self.is_configuration_input_path(path)
-                    && let Some(file) = project.file_by_rel_path(&directory.join(path))
-                {
-                    inputs.insert(file);
+                if self.is_configuration_input_path(path) {
+                    use brokk_bifrost_analysis::analyzer::store::workspace_inputs::lookup_optional_metadata_rel;
+                    let path = directory.join(path);
+                    match lookup_optional_metadata_rel(project, &path) {
+                        Ok(Some(file)) => {
+                            inputs.insert(file);
+                        }
+                        Ok(None) => {}
+                        Err(error)
+                            if brokk_bifrost_core::contained_read::NonRegularFile::is(&error)
+                                || brokk_bifrost_core::contained_read::refusal(&error)
+                                    .is_some() =>
+                        {
+                            // The lookup retains the unavailable observation. Do
+                            // not capture bytes or claim absence: discovery must
+                            // remain incomplete and cannot certify carry.
+                            inputs.remove(&ProjectFile::new(project.root(), path));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }
@@ -3504,73 +4705,38 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
         &REGISTRATION
     }
 
-    fn native_resolution_rows_current(
-        &self,
-        conn: &rusqlite::Connection,
-        blob: i64,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<bool> {
-        brokk_bifrost_analysis::analyzer::store::python_binding_rows::source_is_current(conn, blob)
-    }
-
-    fn retire_native_resolution_rows(
-        &self,
-        tx: &rusqlite::Transaction<'_>,
-        blob: i64,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<()> {
-        brokk_bifrost_analysis::analyzer::store::python_binding_rows::retire(tx, blob)
-    }
-
-    fn publish_native_resolution_rows(
-        &self,
-        tx: &rusqlite::Transaction<'_>,
-        blob: i64,
-        facts: &brokk_bifrost_core::analyzer::resolution_facts::FileResolutionFacts,
-        cancellation: &brokk_bifrost_analysis::CancellationToken,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<()> {
-        use brokk_bifrost_analysis::analyzer::store::{python_binding_rows, python_member_rows};
-        python_binding_rows::publish(tx, blob, facts, cancellation)?;
-        python_member_rows::publish(tx, blob, facts, cancellation)?;
-        python_binding_rows::publish_import_module_operands(tx, blob, facts, cancellation)?;
-        python_binding_rows::publish_module_registry_writes(tx, blob, facts, cancellation)
-    }
-
     fn has_conditional_type_seeds(&self) -> bool {
         true
     }
 
     fn selected_conditional_type_seed(
         &self,
-        selection: &brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
+        selection: &dyn brokk_bifrost_analysis::analyzer::inventory::SelectedMountInventory,
         slot: brokk_bifrost_analysis::analyzer::resolution::SemanticId,
         context: &brokk_bifrost_analysis::analyzer::resolution::ConditionalTypeSeedContext<'_>,
         cancellation: &brokk_bifrost_analysis::CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         brokk_bifrost_analysis::analyzer::resolution::ConditionalTypeSeedRead,
     > {
-        brokk_bifrost_analysis::analyzer::store::python_member_rows::receiver_seed(
-            selection,
-            slot,
-            context,
-            cancellation,
-        )
+        selection.python_receiver_seed(slot, context, cancellation)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn selected_implicit_base_inputs(
         &self,
-        selection: &brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
+        selection: &dyn brokk_bifrost_analysis::analyzer::inventory::SelectedMountInventory,
         identities: &brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedContextIdentities,
         environment: i64,
         declared_version: Option<(u16, u16)>,
         owner: brokk_bifrost_analysis::analyzer::resolution::SemanticId,
         cancellation: &brokk_bifrost_analysis::CancellationToken,
-        mutations: &brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonMutationQuery<'_, '_>,
+        mutations: &dyn brokk_bifrost_analysis::analyzer::store::language_support::PythonMutationQueryApi,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         Option<brokk_bifrost_analysis::analyzer::resolution::ImplicitBaseInputs>,
     > {
         use brokk_bifrost_analysis::analyzer::resolution::{
             ClassCreationKind, ImplicitBaseAuthority, ImplicitBaseInputs, ImplicitRootObject,
-            ResolutionCompletion, SemanticId, SharedNameInterner, universe,
+            ResolutionCompletion, SemanticId, universe,
         };
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
         use brokk_bifrost_python::intrinsics::{PythonVersion, implicit_base};
@@ -3603,14 +4769,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
             }));
         }
         let Some(mut inputs) =
-            brokk_bifrost_analysis::analyzer::store::python_member_rows::implicit_inputs(
-                selection,
-                identities,
-                environment,
-                owner,
-                cancellation,
-                mutations,
-            )?
+            mutations.implicit_inputs(identities, environment, owner, cancellation)?
         else {
             return Ok(None);
         };
@@ -3892,8 +5051,9 @@ impl PythonAnalyzer {
                 );
             let query_scope = AnalyzerQueryScope::capturing_read_incompleteness(self);
             let answer = memos.direct_descendant_index.read(&memo_attribution(self), |(memo, digests)| {
-                let digest = descendant_digest(digests, view);
+                let digest = descendant_digest(digests, view, self.inner.analyzer_store().retention_budget());
                 brokk_bifrost_analysis::analyzer::common::complete_query_cache_cell(self, &digest, || {
+                    #[allow(clippy::result_large_err)]
                     let fill = || brokk_bifrost_analysis::analyzer::common::replayable_descendant_fill(self, &scope, || {
                         brokk_bifrost_core::analyzer::capabilities::build_direct_descendant_index(self, self, &scope)
                     });
@@ -3980,7 +5140,24 @@ impl PythonAnalyzer {
     }
 
     /// [`PythonSource::module_spellings`] in one memo bundle (#14817).
-    fn module_spellings_in(&self, memos: &PythonMemoBundle) -> Arc<PythonModuleSpellings> {
+    fn module_spellings_in(
+        &self,
+        memos: &PythonMemoBundle,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<PythonModuleSpellings>> {
+        let roots = BuildImportRoots::new();
+        let resolver = OperationRoots {
+            analyzer: self,
+            roots: &roots,
+            prefetched: None,
+        };
+        self.module_spellings_with_operation_roots(memos, &resolver)
+    }
+
+    fn module_spellings_with_operation_roots(
+        &self,
+        memos: &PythonMemoBundle,
+        roots: &dyn brokk_bifrost_python::source_support::PythonImportRoots,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<PythonModuleSpellings>> {
         bundle_fill("module_spellings", || {
             // `workspace_language_files`, not the analyzed set: this answers a
             // question about file identity, and a workspace file that has not been
@@ -3993,7 +5170,7 @@ impl PythonAnalyzer {
                     &memo_attribution(self),
                     |(memo, digest)| {
                         let value =
-                            brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+                            brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
                                 self,
                                 memo,
                                 || {
@@ -4010,7 +5187,7 @@ impl PythonAnalyzer {
                                 },
                             );
                         let answer = complete_whole_fact(memo, digest, |value| {
-                            authority_digest(value.authority_rows())
+                            authority_digest(value.authority_rows_with(|file| roots.declared(self.project(), file)))
                         });
                         (value, answer)
                     },
@@ -4074,6 +5251,61 @@ mod cancellation_tests {
     use std::cell::Cell;
 
     #[test]
+    #[hardwon(
+        "#19332: since 633e21c2be8e a pool-rejected usage index could fix the authority digest reused by a later fill"
+    )]
+    fn rejected_usage_index_does_not_poison_authority_digest() {
+        let first = InlineTestProject::with_language(Language::Python)
+            .file("old.py", "class Old:\n    pass\n")
+            .build();
+        let old = PythonAnalyzer::new(first.project_dyn());
+        let current = &old;
+        old.isolate_input_epoch_for_test();
+        let memos = old.memos();
+        let scope = AnalyzerQueryScope::new(&old);
+        let polls = Cell::new(0);
+        // Simulate an interrupted file-facts visit that returns a best-effort
+        // index, while forcing the enclosing fill to reject that index.
+        let reject = || {
+            let count = polls.get() + 1;
+            polls.set(count);
+            old.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::BudgetRefusal,
+            );
+            count != 4
+        };
+        let rejected = old
+            .usage_index_in(&memos, scope.token(), &reject)
+            .expect("best effort");
+        assert!(polls.get() >= 2);
+        assert!(!memos.usage_index.read(
+            &memo_attribution(&old),
+            |(memo, _)| memo.is_ready(),
+            |_| AuthorityInputs::Unnamed
+        ));
+        drop(scope);
+        let scope = AnalyzerQueryScope::new(current);
+        let index = current
+            .usage_index_in(&memos, scope.token(), &|| true)
+            .expect("retry");
+        let roots = BuildImportRoots::new();
+        let expected = authority_digest(
+            index.authority_rows_with(|file| roots.declared(current, current.project(), file)),
+        );
+        let roots = BuildImportRoots::new();
+        let old_digest = authority_digest(
+            rejected.authority_rows_with(|file| roots.declared(&old, old.project(), file)),
+        );
+        assert_ne!(old_digest, expected);
+        let actual = memos.usage_index.read(
+            &memo_attribution(current),
+            |(_, digest)| digest.get().copied(),
+            |_| AuthorityInputs::Unnamed,
+        );
+        assert_eq!(actual, Some(expected));
+    }
+
+    #[test]
     #[hardwon("#7515: cancelled Python usage index builds must not publish partial state")]
     fn cancelled_usage_index_can_retry_without_partial_state() {
         let fixture = InlineTestProject::with_language(Language::Python)
@@ -4081,6 +5313,7 @@ mod cancellation_tests {
             .file("b.py", "from a import Target\n")
             .build();
         let analyzer = PythonAnalyzer::new(fixture.project_dyn());
+        analyzer.isolate_input_epoch_for_test();
         let scope = AnalyzerQueryScope::new(&analyzer);
         let polls = Cell::new(0);
         let keep_going = || {
@@ -4112,72 +5345,5 @@ mod cancellation_tests {
                 .usage_index(scope.token(), &|| true)
                 .expect("complete index cached")
         ));
-    }
-}
-
-#[cfg(test)]
-mod request_read_tests {
-    use super::*;
-    use brokk_bifrost_test_macros::hardwon;
-
-    #[test]
-    #[hardwon(
-        "#11516: absent source hits lost their inputs and later queries must see new overlays"
-    )]
-    fn request_sources_replay_absence_and_refresh_overlay_between_queries() {
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        let original = "value = 1\n";
-        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
-            .file("app.py", original)
-            .build();
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        let project: Arc<dyn brokk_bifrost_core::analyzer::project::Project> = overlay.clone();
-        let store =
-            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context(
-                project.as_ref(),
-            )
-            .expect("pooled source store");
-        let python =
-            PythonAnalyzer::new_with_config_store_context(project, Default::default(), store, None)
-                .expect("Python analyzer");
-        let app = fixture.file("app.py");
-        let (before, before_reads) = {
-            let _query = AnalyzerQueryScope::new(&python);
-            brokk_bifrost_analysis::analyzer::capture_query_reads(&python, || {
-                python.inner.file_source(&app)
-            })
-        };
-        assert_eq!(before.as_deref(), Some(original));
-        let missing = fixture.file("missing.py");
-        {
-            let _query = AnalyzerQueryScope::new(&python);
-            let (first, first_reads) =
-                brokk_bifrost_analysis::analyzer::capture_query_reads(&python, || {
-                    python.inner.resolve_live_oid_for_file(&missing)
-                });
-            let (second, second_reads) =
-                brokk_bifrost_analysis::analyzer::capture_query_reads(&python, || {
-                    python.inner.resolve_live_oid_for_file(&missing)
-                });
-            assert!(first.is_none() && second.is_none());
-            assert_eq!(first_reads.keys(), second_reads.keys());
-            assert_eq!(first_reads.channels(), second_reads.channels());
-            assert!(first_reads.keys().iter().any(|key| matches!(key, ReadKey::Lookup {
-                question: brokk_bifrost_analysis::analyzer::read_ledger::LookupQuestion::WorkspaceFact {
-                    family: brokk_bifrost_analysis::analyzer::read_ledger::WorkspaceFactFamily::WorkspaceOverlayMembership,
-                    subject: brokk_bifrost_analysis::analyzer::read_ledger::FactSubject::File { rel_path }, ..
-                }, ..
-            } if rel_path.as_ref() == "missing.py")), "{:?}", first_reads.keys());
-        }
-        let edited = "value = 2\n";
-        assert!(overlay.set(app.abs_path().to_path_buf(), edited.to_owned()));
-        let (after, after_reads) = {
-            let _query = AnalyzerQueryScope::new(&python);
-            brokk_bifrost_analysis::analyzer::capture_query_reads(&python, || {
-                python.inner.file_source(&app)
-            })
-        };
-        assert_eq!(after.as_deref(), Some(edited));
-        assert_ne!(before_reads.keys(), after_reads.keys());
     }
 }

@@ -1,272 +1,40 @@
 //! Durable, content-selected inventories for independently enumerated JVM owners.
 
-use super::jvm_external_publication::{
-    JvmExternalProjection, jvm_external_projection_identity, jvm_external_provider_id,
-};
+pub use brokk_bifrost_store_api::jvm_external_inventory::JvmExternalInventoryWrite;
+
+use super::jvm_external_publication::{jvm_external_projection_identity, jvm_external_provider_id};
 use super::{AnalyzerStore, Result, StoreError};
+#[cfg(any(test, feature = "test-support"))]
+use crate::analyzer::semantic_model::TypeRef;
 use crate::analyzer::semantic_model::{
     ActiveSemanticModelShard, Completeness, MemberFact, PayloadKind, ResolvedActiveSemanticModels,
-    TypeFact, TypeRef, Visibility,
+    TypeFact,
 };
 use crate::analyzer::store::model_catalog::CatalogRowReaderStoreExt;
 use crate::hash::HashMap;
-use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
+use brokk_bifrost_store_api::model_catalog::CatalogValue as Value;
 use rusqlite::params;
-use rusqlite::types::Value;
 
-/// A projected declaration parameter. Missing bounds cannot prove unboundedness.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct JvmExternalTypeParameter {
-    pub name: String,
-    pub bounds: JvmExternalTypeParameterBounds,
-}
+pub use brokk_bifrost_resolution::jvm_external_inventory::*;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(
-    tag = "state",
-    content = "types",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub enum JvmExternalTypeParameterBounds {
-    Unknown,
-    Known(Vec<TypeRef>),
-}
-
-/// SQL NULL preserves the distinction between an old projection and no formals.
-pub fn decode_jvm_external_type_parameters(
-    encoded: Option<&str>,
-) -> Result<Option<Vec<JvmExternalTypeParameter>>> {
-    encoded
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|error| StoreError::new(format!("external type parameters: {error}")))
-}
-
-fn unknown_type_parameters(names: &[String]) -> Result<String> {
-    json_value(
-        &names
-            .iter()
-            .map(|name| JvmExternalTypeParameter {
-                name: name.clone(),
-                bounds: JvmExternalTypeParameterBounds::Unknown,
-            })
-            .collect::<Vec<_>>(),
-    )
-}
-
-/// Convert one declaration shard to the exact inventory table column order.
-pub fn jvm_external_projection<'a>(
-    semantic_sha256: String,
-    source_identity: String,
-    types: impl IntoIterator<Item = &'a crate::analyzer::semantic_model::TypeFact>,
-    members: impl IntoIterator<Item = &'a MemberFact>,
-    complete: bool,
-) -> Result<JvmExternalProjection> {
-    let provider_id = jvm_external_provider_id(&semantic_sha256);
-    let types = types.into_iter().collect::<Vec<_>>();
-    let members = members.into_iter().collect::<Vec<_>>();
-    let names_by_id = types
-        .iter()
-        .map(|owner| (owner.id.as_str(), owner.name.as_str()))
-        .collect::<HashMap<_, _>>();
-    let mut owners_by_name = HashMap::<&str, usize>::default();
-    for owner in &types {
-        *owners_by_name.entry(&owner.name).or_default() += 1;
-    }
-    let mut members_by_owner = HashMap::<&str, Vec<&MemberFact>>::default();
-    for member in members {
-        members_by_owner
-            .entry(&member.owner)
-            .or_default()
-            .push(member);
-    }
-    let mut projection = JvmExternalProjection {
-        semantic_sha256,
-        provider_id: provider_id.clone(),
-        source_identity,
-        owners: Vec::new(),
-        members: Vec::new(),
-        supertypes: Vec::new(),
-    };
-    let mut projected_names = crate::hash::HashSet::default();
-    for owner in types {
-        // A duplicate fact must not contribute rows to the first fact's owner.
-        if !projected_names.insert(owner.name.as_str()) {
-            continue;
-        }
-        let owner_members = members_by_owner.get(owner.id.as_str());
-        let additional_members = owner
-            .jvm_inventory
-            .iter()
-            .flat_map(|inventory| &inventory.additional_members);
-        let hierarchy = owner
-            .jvm_inventory
-            .as_ref()
-            .map_or(owner.hierarchy.as_slice(), |inventory| {
-                inventory.supertypes.as_slice()
-            });
-        let owner_complete = (complete || owner.jvm_inventory.is_some())
-            && owners_by_name[owner.name.as_str()] == 1
-            && owner.guard.is_none()
-            && owner_members.is_none_or(|members| members.iter().all(|member| member.guard.is_none()))
-            && additional_members.clone().all(|member| member.guard.is_none())
-            && hierarchy.iter().all(|parent| {
-                matches!(&parent.target, TypeRef::Named { name, .. } if !name.is_empty())
-                    || matches!(&parent.target, TypeRef::Declared { id, .. } if names_by_id.contains_key(id.as_str()))
-            });
-        let text = |value: &str| Value::Text(value.to_owned());
-        let boolean = |value: bool| Value::Integer(i64::from(value));
-        projection.owners.push(vec![
-            text(&provider_id),
-            text(&owner.name),
-            boolean(
-                owner_complete
-                    && owner
-                        .jvm_inventory
-                        .as_ref()
-                        .is_some_and(|inventory| inventory.callables_complete),
-            ),
-            boolean(
-                owner_complete
-                    && owner
-                        .jvm_inventory
-                        .as_ref()
-                        .is_some_and(|inventory| inventory.values_complete),
-            ),
-            boolean(
-                owner_complete
-                    && owner
-                        .jvm_inventory
-                        .as_ref()
-                        .is_some_and(|inventory| inventory.types_complete),
-            ),
-            boolean(
-                owner_complete
-                    && owner
-                        .jvm_inventory
-                        .as_ref()
-                        .is_some_and(|inventory| inventory.supertypes_complete),
-            ),
-            text(&unknown_type_parameters(&owner.type_parameters)?),
-        ]);
-        let mut ordinal = 0i64;
-        for member in owner_members
-            .into_iter()
-            .flatten()
-            .copied()
-            .chain(additional_members)
-            .filter(|member| member.guard.is_none())
-        {
-            let signature = member.signature.as_ref();
-            projection.members.push(vec![
-                text(&provider_id),
-                text(&owner.name),
-                Value::Integer(ordinal),
-                text(&member.name),
-                text(&enum_label(&member.member_kind)?),
-                text(jvm_declared_visibility(member.visibility).label()),
-                boolean(member.is_static),
-                boolean(signature.is_some()),
-                boolean(member.callable_family_complete),
-                member
-                    .non_overridable
-                    .as_ref()
-                    .map(enum_label)
-                    .transpose()?
-                    .map_or(Value::Null, Value::Text),
-                text(&json_value(
-                    &signature
-                        .map(|signature| &signature.parameters)
-                        .unwrap_or(&Vec::new()),
-                )?),
-                signature
-                    .and_then(|signature| signature.returns.as_ref())
-                    .map(json_value)
-                    .transpose()?
-                    .map_or(Value::Null, Value::Text),
-                boolean(member.is_abstract),
-                signature
-                    .map(|signature| {
-                        json_value(
-                            &signature
-                                .type_parameters
-                                .iter()
-                                .map(|name| JvmExternalTypeParameter {
-                                    name: name.clone(),
-                                    bounds: match &signature.bounds {
-                                        None => JvmExternalTypeParameterBounds::Unknown,
-                                        Some(bounds) => JvmExternalTypeParameterBounds::Known(bounds.iter()
-                                            .filter(|bound| matches!(&bound.subject, TypeRef::TypeParameter { name: subject } if subject == name))
-                                            .map(|bound| bound.bound.trait_type.clone()).collect()),
-                                    },
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .transpose()?
-                    .map_or(Value::Null, Value::Text),
-            ]);
-            ordinal += 1;
-        }
-        for nested in owner
-            .jvm_inventory
-            .iter()
-            .flat_map(|inventory| &inventory.nested_types)
-        {
-            projection.members.push(vec![
-                text(&provider_id),
-                text(&owner.name),
-                Value::Integer(ordinal),
-                text(&nested.name),
-                text("nested_type"),
-                text(jvm_declared_visibility(nested.visibility).label()),
-                boolean(nested.is_static),
-                boolean(false),
-                boolean(false),
-                Value::Null,
-                text("[]"),
-                text(&json_value(&TypeRef::named(&nested.owner_fqn))?),
-                Value::Null,
-                text("[]"),
-            ]);
-            ordinal += 1;
-        }
-        for (ordinal, parent) in hierarchy.iter().enumerate() {
-            let fqn = match &parent.target {
-                TypeRef::Named { name, .. } => Some(name.as_str()),
-                TypeRef::Declared { id, .. } => names_by_id.get(id.as_str()).copied(),
-                _ => None,
-            };
-            if let Some(fqn) = fqn {
-                projection.supertypes.push(vec![
-                    text(&provider_id),
-                    text(&owner.name),
-                    text(fqn),
-                    Value::Integer(ordinal as i64),
-                    text(&json_value(match &parent.target {
-                        TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } => {
-                            arguments
-                        }
-                        _ => unreachable!("projected parent has a nominal target"),
-                    })?),
-                ]);
-            }
-        }
-    }
-    Ok(projection)
-}
-
-/// Result of an uncertified inventory write for one provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JvmExternalInventoryWrite {
-    Written,
-    AlreadyPresent,
-    Sealed,
-}
+type JvmPackNames = HashMap<String, String>;
+type JvmPackNameMemo = HashMap<String, Option<JvmPackNames>>;
 
 impl AnalyzerStore {
+    /// Publish one activation pass, sharing pack-wide names only after a
+    /// missing-owner check establishes that a provider needs writing.
+    #[doc(hidden)]
+    pub fn publish_jvm_external_owner_inventories_from_activation(
+        &self,
+        active: &ResolvedActiveSemanticModels,
+    ) -> Result<()> {
+        let mut names_by_pack = HashMap::default();
+        for shard in &active.shards {
+            self.publish_jvm_external_owner_inventory_with_memo(shard, active, &mut names_by_pack)?;
+        }
+        Ok(())
+    }
+
     /// Publication handles one activation-owned declaration shard. The temporary
     /// owner join and insert bindings die with this writer transaction; only
     /// relational inventory rows survive it.
@@ -275,6 +43,15 @@ impl AnalyzerStore {
         &self,
         shard: &ActiveSemanticModelShard,
         active: &ResolvedActiveSemanticModels,
+    ) -> Result<()> {
+        self.publish_jvm_external_owner_inventory_with_memo(shard, active, &mut HashMap::default())
+    }
+
+    fn publish_jvm_external_owner_inventory_with_memo(
+        &self,
+        shard: &ActiveSemanticModelShard,
+        active: &ResolvedActiveSemanticModels,
+        names_by_pack: &mut JvmPackNameMemo,
     ) -> Result<()> {
         if shard.request_owned() || shard.descriptor.payload_kind != PayloadKind::DeclarationFacts {
             return Ok(());
@@ -330,16 +107,89 @@ impl AnalyzerStore {
                 .map_err(|error| StoreError::new(format!("JVM inventory members unavailable: {error:?}")))?;
             (row_types.as_slice(), row_members.as_slice())
         };
+        // A decoded workspace shard can be supplied before activation's
+        // public projection. Its own payload is not a privacy boundary: a
+        // hidden owner may live in another shard of the same manifest. Use
+        // the verified manifest-wide set already held by decoded metadata,
+        // never inflate inactive shards while publishing an owner.
+        let privacy = if shard.decoded.is_some() && shard.manifest.schema_version >= crate::analyzer::semantic_model::model::HIDDEN_ANCESTOR_HIERARCHY_MIN_SCHEMA_VERSION {
+            Some(shard.hidden_ids.as_ref().ok_or_else(|| {
+                StoreError::new("decoded JVM declaration shard has no verified privacy set")
+            })?)
+        } else {
+            None
+        };
         let enumerated_types = types
             .iter()
             .map(AsRef::as_ref)
             .filter(|owner| shard.admits_jvm_owner_declaration(owner))
+            .map(|owner| {
+                let Some(hidden) = privacy else {
+                    return std::borrow::Cow::Borrowed(owner);
+                };
+                let affected = owner
+                    .hierarchy
+                    .iter()
+                    .chain(
+                        owner
+                            .jvm_inventory
+                            .iter()
+                            .flat_map(|inventory| &inventory.supertypes),
+                    )
+                    .any(|edge| {
+                        crate::analyzer::semantic_model::model::hierarchy_target_is_hidden(
+                            &edge.target,
+                            hidden,
+                        )
+                    })
+                    || owner.jvm_inventory.as_ref().is_some_and(|inventory| {
+                        inventory
+                            .nested_types
+                            .iter()
+                            .any(|nested| hidden.fqns.contains(&nested.owner_fqn))
+                    });
+                if !affected {
+                    return std::borrow::Cow::Borrowed(owner);
+                }
+                let mut public = owner.clone();
+                crate::analyzer::semantic_model::model::redact_hidden_type_fact(
+                    &mut public,
+                    hidden,
+                );
+                std::borrow::Cow::Owned(public)
+            })
             .collect::<Vec<_>>();
-        match self.publish_jvm_external_inventory_facts(
+        // Check durable membership before copying any member payload. A cache
+        // hit must not rematerialize the decoded declaration pack per request.
+        let provider = jvm_external_provider_id(&shard.manifest.semantic_sha256);
+        if !self.jvm_inventory_owners_missing(
+            &provider,
+            enumerated_types.iter().map(|owner| owner.name.as_ref()),
+        )? {
+            return Ok(());
+        }
+        // Read every indexed declaration shard of this pack, including ones
+        // excluded by selectors. Never persist an incomplete projection when
+        // the entire pack is not available: a later activation can retry.
+        let digest = &shard.manifest.semantic_sha256;
+        let names = match names_by_pack.entry(digest.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(jvm_pack_declaration_names(shard, active)?)
+            }
+        };
+        let Some(catalog_names) = names.as_ref() else {
+            return Ok(());
+        };
+        match self.publish_jvm_external_inventory_facts_with_catalog(
             shard.manifest.semantic_sha256.clone(),
-            enumerated_types,
-            members.iter().map(AsRef::as_ref),
-            shard.manifest.completeness == Completeness::Complete,
+            enumerated_types.iter().map(AsRef::as_ref),
+            members
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|member| privacy.is_none_or(|hidden| !hidden.contains(&member.owner))),
+            shard.completeness() == Completeness::Complete,
+            catalog_names,
         )? {
             JvmExternalInventoryWrite::Written | JvmExternalInventoryWrite::AlreadyPresent => {
                 Ok(())
@@ -371,6 +221,25 @@ impl AnalyzerStore {
         members: impl IntoIterator<Item = &'a MemberFact>,
         complete: bool,
     ) -> Result<JvmExternalInventoryWrite> {
+        self.publish_jvm_external_inventory_facts_with_catalog(
+            provider_id,
+            types,
+            members,
+            complete,
+            &HashMap::default(),
+        )
+    }
+
+    /// Same-shard publication with the pack-wide visible declaration names the
+    /// projection needs to keep cross-shard `Declared` parent edges.
+    fn publish_jvm_external_inventory_facts_with_catalog<'a>(
+        &self,
+        provider_id: String,
+        types: impl IntoIterator<Item = &'a crate::analyzer::semantic_model::TypeFact>,
+        members: impl IntoIterator<Item = &'a MemberFact>,
+        complete: bool,
+        catalog_names: &HashMap<String, String>,
+    ) -> Result<JvmExternalInventoryWrite> {
         // This provider is synthesized by the JVM intrinsic inventory and
         // must never acquire durable rows: operation-local owner-index reads
         // rely on its absence throughout the operation.
@@ -380,7 +249,12 @@ impl AnalyzerStore {
         );
         let semantic_sha256 = provider_id;
         let provider_id = jvm_external_provider_id(&semantic_sha256);
-        let enumerated_types = types.into_iter().collect::<Vec<_>>();
+        let types = types.into_iter().collect::<Vec<_>>();
+        let enumerated_types = types
+            .iter()
+            .copied()
+            .filter(|owner| owner.jvm_hierarchy_only.is_none())
+            .collect::<Vec<_>>();
         if enumerated_types.is_empty() {
             return Ok(JvmExternalInventoryWrite::AlreadyPresent);
         }
@@ -395,9 +269,10 @@ impl AnalyzerStore {
         let projection = jvm_external_projection(
             semantic_sha256.clone(),
             String::new(),
-            enumerated_types,
+            types,
             members,
             complete,
+            catalog_names,
         )?;
         let own_clock = super::jvm_external_publication::own_jvm_inventory_publication_clock(self);
         self.conn.execute(move |conn| {
@@ -440,15 +315,21 @@ impl AnalyzerStore {
             let mut member_insert = transaction.prepare_cached("INSERT INTO jvm_external_owner_members(provider_id,owner_fqn,ordinal,member_name,member_kind,visibility,is_static,signature_present,callable_family_complete,non_overridable,parameters_jsonb,return_type_jsonb,is_abstract,type_parameters_jsonb) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,jsonb(?11),jsonb(?12),?13,jsonb(?14))")?;
             let mut supertype_insert = transaction.prepare_cached("INSERT INTO jvm_external_owner_supertypes(provider_id,owner_fqn,supertype_fqn,ordinal,type_arguments_jsonb) VALUES(?1,?2,?3,?4,jsonb(?5))")?;
             for owner in &projection.owners {
-                if owner_insert.execute(rusqlite::params_from_iter(owner))? == 0 {
-                    continue;
+                match owner_insert.execute(rusqlite::params_from_iter((owner).iter().map(crate::analyzer::store::model_catalog::catalog_sql_value))) {
+                    Ok(0) => continue,
+                    Ok(_) => {},
+                    Err(rusqlite::Error::SqliteFailure(error, _))
+                        if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER => {
+                            return Ok(JvmExternalInventoryWrite::Sealed);
+                        }
+                    Err(error) => return Err(error.into()),
                 }
                 let Value::Text(name) = &owner[1] else { unreachable!("projected owner name is text") };
                 for member in members_by_name.get(name.as_str()).into_iter().flatten() {
-                    member_insert.execute(rusqlite::params_from_iter(*member))?;
+                    member_insert.execute(rusqlite::params_from_iter((*member).iter().map(crate::analyzer::store::model_catalog::catalog_sql_value)))?;
                 }
                 for parent in supertypes_by_name.get(name.as_str()).into_iter().flatten() {
-                    supertype_insert.execute(rusqlite::params_from_iter(*parent))?;
+                    supertype_insert.execute(rusqlite::params_from_iter((*parent).iter().map(crate::analyzer::store::model_catalog::catalog_sql_value)))?;
                 }
             }
             drop(owner_insert);
@@ -459,6 +340,65 @@ impl AnalyzerStore {
             Ok(JvmExternalInventoryWrite::Written)
         })
     }
+}
+
+fn jvm_pack_declaration_names(
+    shard: &ActiveSemanticModelShard,
+    active: &ResolvedActiveSemanticModels,
+) -> Result<Option<JvmPackNames>> {
+    use super::model_catalog::CatalogRowReader;
+    use crate::analyzer::semantic_model::CatalogShardDatabase;
+
+    let rows = if let (Some(identity), Some(reader)) = (shard.row_store, active.activation_reader())
+    {
+        let source = match identity.database {
+            CatalogShardDatabase::Durable => "durable",
+            CatalogShardDatabase::Session => "session",
+        };
+        (reader as &dyn CatalogRowReader)
+            .scalar_question(
+                crate::analyzer::semantic_model::catalog::statements::CATALOG_PACK_TYPE_NAMES,
+                brokk_bifrost_store_api::catalog_params! {
+                    ":source_db": source,
+                    ":manifest_digest": shard.manifest.content_sha256.as_str(),
+                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| {
+                StoreError::new(format!("JVM pack declaration names unavailable: {error}"))
+            })?
+    } else {
+        // Standalone decoded fixtures can only supply all pack names when the
+        // whole manifest's declaration payload is already present.
+        let mut rows = Vec::new();
+        for other in &active.shards {
+            if other.manifest.semantic_sha256 != shard.manifest.semantic_sha256 {
+                continue;
+            }
+            let Some(decoded) = &other.decoded else {
+                continue;
+            };
+            let Some((types, _, _)) = decoded.payload().declaration_facts() else {
+                continue;
+            };
+            rows.push((other.descriptor.shard_id.clone(), None, None));
+            rows.extend(
+                types
+                    .iter()
+                    .filter(|fact| fact.jvm_hierarchy_only.is_none())
+                    .map(|fact| {
+                        (
+                            other.descriptor.shard_id.clone(),
+                            Some(fact.id.clone()),
+                            Some(fact.name.clone()),
+                        )
+                    }),
+            );
+        }
+        rows
+    };
+    complete_jvm_pack_declaration_names(&shard.manifest, rows)
+        .map_err(|error| StoreError::new(format!("JVM pack declaration names invalid: {error}")))
 }
 
 /// Whether any requested owner lacks durable inventory rows for the provider.
@@ -479,7 +419,9 @@ fn jvm_inventory_owners_missing_conn(
         .query_row(params![provider_id, requested_owners], |row| row.get(0))?)
 }
 
-fn activation_inventory_records<T: serde::de::DeserializeOwned>(
+fn activation_inventory_records<
+    T: serde::de::DeserializeOwned + super::active_models::ActivatedFact,
+>(
     active: &ResolvedActiveSemanticModels,
     shard: &ActiveSemanticModelShard,
     statement: &str,
@@ -506,31 +448,6 @@ fn activation_inventory_records<T: serde::de::DeserializeOwned>(
                 "JVM inventory declaration rows unavailable: {error}"
             ))
         })
-}
-
-fn jvm_declared_visibility(visibility: Visibility) -> DeclaredVisibility {
-    match visibility {
-        Visibility::Public => DeclaredVisibility::Public,
-        Visibility::Protected => DeclaredVisibility::Protected,
-        Visibility::Package => DeclaredVisibility::PackagePrivate,
-        Visibility::Private => DeclaredVisibility::Private,
-        Visibility::Internal => DeclaredVisibility::Internal,
-        Visibility::ProtectedInternal => {
-            unreachable!("JVM inventories have no protected-internal members")
-        }
-    }
-}
-
-fn json_value<T: serde::Serialize + ?Sized>(value: &T) -> Result<String> {
-    serde_json::to_string(value).map_err(|error| StoreError::new(error.to_string()))
-}
-
-fn enum_label<T: serde::Serialize>(value: &T) -> Result<String> {
-    let value = serde_json::to_value(value).map_err(|error| StoreError::new(error.to_string()))?;
-    Ok(value
-        .as_str()
-        .expect("inventory enum vocabulary is a string")
-        .to_owned())
 }
 
 impl AnalyzerStore {
@@ -573,6 +490,53 @@ mod reserved_provider_tests {
 
     #[test]
     #[hardwon(
+        "#17104: a hidden parent withdrew owner-local callable coverage instead of only hierarchy coverage"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "inspect published test inventory"
+    )]
+    fn hidden_parent_keeps_declared_coverage_and_opens_hierarchy_coverage() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let types: Vec<TypeFact> = serde_json::from_value(serde_json::json!([
+            {"id":"owner", "name":"example.Owner", "type_kind":"class", "visibility":"public",
+             "jvm_inventory":{"callables_complete":true,"values_complete":true,"types_complete":true,
+                "supertypes_complete":true,"supertypes":[{"hierarchy_kind":"extends","target":{"kind":"declared","id":"hidden"}}],
+                "nested_types":[],"additional_members":[]},
+             "locator":{"kind":"artifact","path":"Owner.class","symbol":"owner"}},
+            {"id":"hidden", "name":"example.Hidden", "type_kind":"class", "visibility":"private",
+             "jvm_hierarchy_only":{"module":null,"package":"example","enclosing":[],"declaration":"hidden"},
+             "locator":{"kind":"artifact","path":"Hidden.class","symbol":"hidden"}}
+        ])).unwrap();
+        let members: Vec<MemberFact> = serde_json::from_value(serde_json::json!([
+            {"id":"ctor", "owner":"owner", "name":"<init>", "member_kind":"constructor", "visibility":"public",
+             "locator":{"kind":"artifact","path":"Owner.class","symbol":"<init>"}}
+        ])).unwrap();
+        assert_eq!(
+            store
+                .publish_jvm_external_inventory_facts("test-hidden".into(), &types, &members, true)
+                .unwrap(),
+            JvmExternalInventoryWrite::Written
+        );
+        let connection = store.read_conn().unwrap();
+        let coverage: (bool, bool) = connection.query_row(
+            "SELECT callables_complete,supertypes_complete FROM jvm_external_owners WHERE provider_id=?1 AND owner_fqn='example.Owner'",
+            [jvm_external_provider_id("test-hidden")], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(
+            coverage,
+            (true, false),
+            "declared callable coverage stays complete while only hierarchy coverage opens"
+        );
+        let count: usize = connection.query_row(
+            "SELECT count(*) FROM jvm_external_owner_members WHERE provider_id=?1 AND owner_fqn='example.Owner' AND member_kind='constructor'",
+            [jvm_external_provider_id("test-hidden")], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    #[hardwon(
         "#12445: a projection token replayed old answer rows and the owner-existence shortcut"
     )]
     #[expect(
@@ -596,9 +560,15 @@ mod reserved_provider_tests {
         let members: Vec<MemberFact> = serde_json::from_value(serde_json::json!([
             {"id":"member","owner":"owner","name":"run","member_kind":"method","visibility":"public","locator":{"kind":"artifact","path":"fixture.jar","symbol":"run"}}
         ])).unwrap();
-        let mut old_projection =
-            jvm_external_projection("artifact".into(), String::new(), &types, &members, true)
-                .unwrap();
+        let mut old_projection = jvm_external_projection(
+            "artifact".into(),
+            String::new(),
+            &types,
+            &members,
+            true,
+            &HashMap::default(),
+        )
+        .unwrap();
         for rows in [
             &mut old_projection.owners,
             &mut old_projection.members,
@@ -612,10 +582,10 @@ mod reserved_provider_tests {
         store.conn.execute_fixture(move |conn| -> Result<()> {
             conn.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,'artifact','old-binary',?2,'uncertified')", params![old_id, previous_identity])?;
             for row in old_projection.owners {
-                conn.execute("INSERT INTO jvm_external_owners VALUES(?1,?2,?3,?4,?5,?6,jsonb(?7))", rusqlite::params_from_iter(row))?;
+                conn.execute("INSERT INTO jvm_external_owners VALUES(?1,?2,?3,?4,?5,?6,jsonb(?7))", rusqlite::params_from_iter((row).iter().map(crate::analyzer::store::model_catalog::catalog_sql_value)))?;
             }
             for row in old_projection.members {
-                conn.execute("INSERT INTO jvm_external_owner_members VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,jsonb(?11),jsonb(?12),?13,jsonb(?14))", rusqlite::params_from_iter(row))?;
+                conn.execute("INSERT INTO jvm_external_owner_members VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,jsonb(?11),jsonb(?12),?13,jsonb(?14))", rusqlite::params_from_iter((row).iter().map(crate::analyzer::store::model_catalog::catalog_sql_value)))?;
             }
             Ok(())
         }).unwrap();
@@ -628,7 +598,10 @@ mod reserved_provider_tests {
             let member = query
                 .query_map(params![provider, "example.Owner", 0, selected], |row| {
                     (0..6)
-                        .map(|column| row.get::<_, Value>(column))
+                        .map(|column| {
+                            row.get::<_, rusqlite::types::Value>(column)
+                                .map(crate::analyzer::store::model_catalog::catalog_value)
+                        })
                         .collect::<rusqlite::Result<Vec<_>>>()
                 })
                 .unwrap()
@@ -640,7 +613,10 @@ mod reserved_provider_tests {
                     params![provider, "example.Owner", -1, 10, selected],
                     |row| {
                         (0..6)
-                            .map(|column| row.get::<_, Value>(column))
+                            .map(|column| {
+                                row.get::<_, rusqlite::types::Value>(column)
+                                    .map(crate::analyzer::store::model_catalog::catalog_value)
+                            })
                             .collect::<rusqlite::Result<Vec<_>>>()
                     },
                 )
@@ -653,7 +629,10 @@ mod reserved_provider_tests {
                     params![provider, "example.Owner", -1, 10, selected],
                     |row| {
                         (0..5)
-                            .map(|column| row.get::<_, Value>(column))
+                            .map(|column| {
+                                row.get::<_, rusqlite::types::Value>(column)
+                                    .map(crate::analyzer::store::model_catalog::catalog_value)
+                            })
                             .collect::<rusqlite::Result<Vec<_>>>()
                     },
                 )
@@ -813,18 +792,13 @@ mod reserved_provider_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn sealed_provider_refuses_new_owners_without_child_triggers() {
-        // #15587 drops the child-table seal triggers; the writer itself must
-        // refuse a sealed provider instead of relying on their RAISE.
+        // The child-table seal triggers are gone (#15587); the writer itself
+        // must refuse a sealed provider.
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let provider = jvm_external_provider_id("artifact");
         store
             .conn
             .execute(move |conn| -> Result<()> {
-                conn.execute_batch(
-                    "DROP TRIGGER IF EXISTS jvm_external_owners_no_insert_after_seal;
-                     DROP TRIGGER IF EXISTS jvm_external_owner_members_no_insert_after_seal;
-                     DROP TRIGGER IF EXISTS jvm_external_owner_supertypes_no_insert_after_seal;",
-                )?;
                 conn.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state,projected_rows_sha256,owner_count,member_count,supertype_count) VALUES(?1,'artifact','source',?2,'sealed',zeroblob(32),0,0,0)", params![provider, jvm_external_projection_identity()])?;
                 Ok(())
             })

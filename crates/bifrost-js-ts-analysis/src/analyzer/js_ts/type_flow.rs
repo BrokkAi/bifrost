@@ -5,6 +5,7 @@
 //! on one revision. Missing members become authoritative only after a bounded
 //! class-wide survey proves that the runtime surface is closed.
 
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -198,11 +199,22 @@ fn js_ts_external_symbol(symbol: &SemanticModelSymbol) -> bool {
 
 fn external_type_from_symbols(
     overlay: Option<&SemanticModelOverlay>,
+    language: Language,
     symbols: impl Iterator<Item = Arc<SemanticModelSymbol>>,
 ) -> Option<ExternalType> {
-    let symbols = symbols
+    let mut symbols = symbols
         .filter(|symbol| js_ts_external_symbol(symbol))
         .collect::<Vec<_>>();
+    // Prefer the requesting language only for the same canonical type.
+    // Differently qualified candidates remain ambiguous across the family.
+    let own_names = symbols
+        .iter()
+        .filter(|symbol| symbol.language == language.config_label())
+        .map(|symbol| symbol.qualified_name.clone())
+        .collect::<HashSet<_>>();
+    symbols.retain(|symbol| {
+        symbol.language == language.config_label() || !own_names.contains(&symbol.qualified_name)
+    });
     let symbol = symbols.first()?.clone();
     if symbol.kind == SemanticModelSymbolKind::Class {
         if symbols.iter().any(|candidate| {
@@ -243,20 +255,26 @@ fn external_type_from_symbols(
 /// Resolve a source-spelled external type. Pack aliases are accepted because
 /// imports and annotations can legitimately name them, but the identity stays
 /// the pack's canonical qualified name.
-fn external_type(overlay: Option<&SemanticModelOverlay>, name: &str) -> Option<ExternalType> {
+fn external_type(
+    overlay: Option<&SemanticModelOverlay>,
+    language: Language,
+    name: &str,
+) -> Option<ExternalType> {
     let matched = overlay?.symbols_named(name);
-    external_type_from_symbols(overlay, matched.records.into_iter())
+    external_type_from_symbols(overlay, language, matched.records.into_iter())
 }
 
 /// Resolve an intrinsic runtime type such as String or Object. Exact literal
 /// identities require the canonical bare pack declaration, never an alias.
 fn external_intrinsic_type(
     overlay: Option<&SemanticModelOverlay>,
+    language: Language,
     name: &str,
 ) -> Option<ExternalType> {
     let matched = overlay?.symbols_named(name);
     external_type_from_symbols(
         overlay,
+        language,
         matched
             .records
             .into_iter()
@@ -264,8 +282,12 @@ fn external_intrinsic_type(
     )
 }
 
-fn external_class(overlay: Option<&SemanticModelOverlay>, name: &str) -> Option<ClassIdentity> {
-    match external_type(overlay, name)? {
+fn external_class(
+    overlay: Option<&SemanticModelOverlay>,
+    language: Language,
+    name: &str,
+) -> Option<ClassIdentity> {
+    match external_type(overlay, language, name)? {
         ExternalType::Class(identity) => Some(identity),
         ExternalType::Interface(_) => None,
     }
@@ -307,13 +329,14 @@ fn sort_external_classes(classes: &mut [ClassIdentity]) {
     });
 }
 
-fn exact_external_seed(workspace: &WorkspaceAnalyzer, name: &str) -> ClassSeed {
+fn exact_external_seed(workspace: &WorkspaceAnalyzer, language: Language, name: &str) -> ClassSeed {
     match external_intrinsic_type(
         workspace
             .analyzer()
             .semantic_model_overlay_read()
             .published()
             .as_deref(),
+        language,
         name,
     ) {
         Some(ExternalType::Class(identity)) => ClassSeed::Class(identity),
@@ -354,7 +377,7 @@ fn exact_builtin_string_seed(workspace: &WorkspaceAnalyzer, language: Language) 
     {
         return ClassSeed::Class(identity);
     }
-    let external = external_intrinsic_type(overlay.as_deref(), "String");
+    let external = external_intrinsic_type(overlay.as_deref(), language, "String");
     match external {
         Some(ExternalType::Class(identity)) => ClassSeed::Class(identity),
         Some(ExternalType::Interface(identity)) if language == Language::TypeScript => {
@@ -365,13 +388,22 @@ fn exact_builtin_string_seed(workspace: &WorkspaceAnalyzer, language: Language) 
     }
 }
 
-fn open_external_seed(workspace: &WorkspaceAnalyzer, name: &str) -> ClassSeed {
+/// Prove that the selected JavaScript intrinsic is the external String class.
+fn javascript_has_exact_builtin_string(workspace: &WorkspaceAnalyzer) -> bool {
+    matches!(
+        exact_builtin_string_seed(workspace, Language::JavaScript),
+        ClassSeed::Class(ClassIdentity::External { qualified_name, .. }) if qualified_name.as_ref() == "String"
+    )
+}
+
+fn open_external_seed(workspace: &WorkspaceAnalyzer, language: Language, name: &str) -> ClassSeed {
     match external_intrinsic_type(
         workspace
             .analyzer()
             .semantic_model_overlay_read()
             .published()
             .as_deref(),
+        language,
         name,
     ) {
         Some(ExternalType::Class(identity)) => ClassSeed::ClassWithOpenBound(identity),
@@ -867,7 +899,7 @@ fn constructed_class(
                 .analyzer()
                 .semantic_model_overlay_read()
                 .published();
-            match external_type(overlay.as_deref(), external_name) {
+            match external_type(overlay.as_deref(), language, external_name) {
                 Some(ExternalType::Class(identity))
                     if overlay.as_deref().is_some_and(|overlay| {
                         external_class_surface_is_closed(overlay, &identity)
@@ -914,17 +946,15 @@ fn constant_class(
         "template_string" if is_untagged_template(node) => {
             exact_builtin_string_seed(workspace, language)
         }
-        "true" | "false" => exact_external_seed(workspace, "Boolean"),
+        "true" | "false" => exact_external_seed(workspace, language, "Boolean"),
         // A Number literal is published as a typed numeric value; the
         // `number` tokens still reaching here are BigInt, legacy octal and
         // infinite literals, whose payload-free Constant names no class.
         "number" | "null" => ClassSeed::Unknown(UnknownReason::OpenTypeBound),
-        "undefined" => {
-            let lexical =
-                JsTsLexicalBindingIndex::build(prepared.tree().root_node(), prepared.source());
-            let _shadowed = lexical.is_bound_at("undefined", node.start_byte());
-            ClassSeed::Unknown(UnknownReason::OpenTypeBound)
-        }
+        // A lexically bound (shadowed) `undefined` lowers as a Temporary, not
+        // a Constant, so it never reaches this arm with a confident seed
+        // (#17176); only the unbound global remains, which names no class.
+        "undefined" => ClassSeed::Unknown(UnknownReason::OpenTypeBound),
         _ => ClassSeed::NotApplicable,
     }
 }
@@ -1112,13 +1142,13 @@ fn allocation_class(
         return ClassSeed::NotApplicable;
     };
     match (&allocation.kind, node.kind()) {
-        (AllocationKind::Array, "array") => exact_external_seed(workspace, "Array"),
+        (AllocationKind::Array, "array") => exact_external_seed(workspace, language, "Array"),
         (AllocationKind::Object, "object")
             if object_literal_has_proto_setter(node, prepared.source()) =>
         {
             ClassSeed::Unknown(UnknownReason::OpenTypeBound)
         }
-        (AllocationKind::Object, "object") => exact_external_seed(workspace, "Object"),
+        (AllocationKind::Object, "object") => exact_external_seed(workspace, language, "Object"),
         (AllocationKind::Object, "new_expression") => {
             let Some(constructor) = node
                 .child_by_field_name("constructor")
@@ -1136,7 +1166,7 @@ fn allocation_class(
             if lexical.is_bound_at("Error", constructor.start_byte()) {
                 return ClassSeed::Unknown(UnknownReason::UnresolvedCall);
             }
-            open_external_seed(workspace, "Error")
+            open_external_seed(workspace, language, "Error")
         }
         _ => ClassSeed::NotApplicable,
     }
@@ -1256,6 +1286,7 @@ fn declared_parameter_class(
                     .semantic_model_overlay_read()
                     .published()
                     .as_deref(),
+                language,
                 name,
             ) {
                 Some(ExternalType::Class(identity)) => ClassSeed::ClassWithOpenBound(identity),
@@ -1650,9 +1681,9 @@ pub(super) fn member_surface_fact_answer(
     let workspace = WorkspaceAnalyzer::Multi(Box::new(
         resolve_analyzer::<MultiAnalyzer>(analyzer)?.clone(),
     ));
-    let _semantic_scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+    let _semantic_scope = AnalyzerQueryScope::with_semantic_model_input(
         workspace.analyzer(),
-        analyzer.active_semantic_model_snapshot(),
+        SemanticModelInput::capture(analyzer),
     );
     let (classes, member) = match subject {
         FactSubject::ClassMember { class, member } => {
@@ -1823,6 +1854,7 @@ fn resolve_class_expression(
             .semantic_model_overlay_read()
             .published()
             .as_deref(),
+        language,
         external_name,
     )
     .ok_or(UnknownReason::UnresolvedBase)
@@ -2009,16 +2041,27 @@ fn resolve_prototype_class(
     ))
 }
 
-fn definitely_not_instance(expression: Node<'_>, source: &str) -> bool {
+// The receiver provider has no value for the host objects, and resolving an
+// unbound bare `globalThis`, `exports` or `module.exports` through it scans the
+// preceding scope, which is quadratic over bulk `exports.x = ...` or
+// `globalThis.x = ...` writes. Answer Open directly. Open is fail-closed (it
+// never claims the receiver is not an instance); shadowed bindings and deeper
+// receivers such as `globalThis.inst` still go to the provider.
+fn unbound_host_object_root(
+    expression: Node<'_>,
+    source: &str,
+    lexical: &JsTsLexicalBindingIndex,
+) -> bool {
     let Some(receiver) = static_member_receiver(expression, source) else {
         return false;
     };
     let root = slice(receiver.root, source);
-    (root == "globalThis")
-        || (root == "exports" && receiver.members.is_empty())
-        || (root == "module"
-            && receiver.members.len() == 1
-            && slice(receiver.members[0], source) == "exports")
+    let host_object = match root {
+        "globalThis" | "exports" => receiver.members.is_empty(),
+        "module" => receiver.members.len() == 1 && slice(receiver.members[0], source) == "exports",
+        _ => false,
+    };
+    host_object && !lexical.is_bound_at(root, receiver.root.start_byte())
 }
 
 fn instance_class(value: ReceiverValue) -> Option<ClassIdentity> {
@@ -2055,8 +2098,8 @@ fn mutation_targets(
             Err(_) => JsTsMutationTargets::Open,
         };
     }
-    if definitely_not_instance(expression, prepared.source()) {
-        return JsTsMutationTargets::NotInstance;
+    if unbound_host_object_root(expression, prepared.source(), lexical) {
+        return JsTsMutationTargets::Open;
     }
     match provider.resolve_receiver_node(expression, ReceiverAnalysisBudget::default()) {
         ReceiverAnalysisOutcome::Precise(values) | ReceiverAnalysisOutcome::Ambiguous(values) => {
@@ -2072,7 +2115,8 @@ fn mutation_targets(
                 JsTsMutationTargets::Exact(classes)
             }
         }
-        ReceiverAnalysisOutcome::ExceededBudget { .. } => JsTsMutationTargets::Truncated,
+        ReceiverAnalysisOutcome::ExceededBudget { .. }
+        | ReceiverAnalysisOutcome::Stopped { .. } => JsTsMutationTargets::Truncated,
         ReceiverAnalysisOutcome::Incomplete { .. }
         | ReceiverAnalysisOutcome::Unknown
         | ReceiverAnalysisOutcome::Unsupported { .. } => JsTsMutationTargets::Open,
@@ -2374,9 +2418,7 @@ struct JsTsMemberSurfaceRequest {
     memo: Arc<JsTsMemberSurfaceRequestMemo>,
     key: JsTsMemberSurfaceMemoKey,
     cancellation: Option<CancellationToken>,
-    semantic_snapshot: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::runtime::ActiveSemanticModelSnapshot>,
-    >,
+    semantic_model_input: SemanticModelInput,
 }
 
 fn member_surface_request(
@@ -2392,9 +2434,9 @@ fn member_surface_request_for_analyzer(
     language: Language,
     max_nodes: usize,
 ) -> Option<JsTsMemberSurfaceRequest> {
-    let semantic_snapshot = analyzer.active_semantic_model_snapshot();
-    let semantic_overlay = semantic_snapshot
-        .as_ref()
+    let semantic_model_input = SemanticModelInput::capture(analyzer);
+    let semantic_overlay = semantic_model_input
+        .snapshot()
         .and_then(|snapshot| snapshot.semantic_model_overlay())
         .map(|overlay| Box::<str>::from(overlay.active_model_set_hash()));
     let project_generation = analyzer.project().analysis_generation();
@@ -2429,7 +2471,7 @@ fn member_surface_request_for_analyzer(
             max_nodes,
         },
         cancellation,
-        semantic_snapshot,
+        semantic_model_input,
     })
 }
 
@@ -2454,7 +2496,7 @@ fn unrecorded_member_surface_summary(
     let cell = request.memo.cell(&request.key);
     let wait_cancellation = request.cancellation.clone();
     let build_cancellation = request.cancellation;
-    let semantic_snapshot = request.semantic_snapshot;
+    let semantic_model_input = request.semantic_model_input;
     let memo = Arc::clone(&request.memo);
     let built_here = std::sync::atomic::AtomicBool::new(false);
     let incomplete_build = Mutex::new(None);
@@ -2464,9 +2506,9 @@ fn unrecorded_member_surface_summary(
             .is_none_or(|token| !token.is_cancelled())
     };
     let summary = cell.get_or_build_on_dedicated_pool_while(&keep_going, || {
-        let _semantic_scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _semantic_scope = AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            semantic_snapshot.clone(),
+            semantic_model_input.clone(),
         );
         let _cancellation_scope = build_cancellation
             .as_ref()
@@ -2751,6 +2793,10 @@ macro_rules! impl_js_ts_type_flow_adapter {
                 $language
             }
 
+            fn exact_builtin_string_class(&self, workspace: &WorkspaceAnalyzer) -> bool {
+                $language == Language::JavaScript && javascript_has_exact_builtin_string(workspace)
+            }
+
             fn semantics_version(&self) -> AdapterSemanticsVersion {
                 AdapterSemanticsVersion::hash_bytes($name, $version)
                     .expect("adapter name is non-empty")
@@ -2863,13 +2909,13 @@ impl_js_ts_type_flow_adapter!(
     JavascriptSupport,
     Language::JavaScript,
     "javascript-type-flow",
-    b"javascript-type-flow-imported-constructor-mutations-v8-8025-namespace-name-loads"
+    b"javascript-type-flow-v9-18917-realm-scoped-external-types"
 );
 impl_js_ts_type_flow_adapter!(
     TypescriptSupport,
     Language::TypeScript,
     "typescript-type-flow",
-    b"typescript-type-flow-imported-constructor-mutations-v8-8025-namespace-name-loads"
+    b"typescript-type-flow-v9-18917-realm-scoped-external-types"
 );
 
 #[cfg(test)]
@@ -2887,11 +2933,9 @@ mod tests {
 
     use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-
     use crate::inline_project::InlineTestProject;
-    use brokk_bifrost_core::analyzer::project::Project;
     use brokk_bifrost_test_macros::hardwon;
+    use std::collections::BTreeSet;
     use std::path::Path;
     use tree_sitter::Tree;
 
@@ -2940,7 +2984,81 @@ mod tests {
     }
 
     #[test]
-    fn member_surface_survey_runs_once_per_request_and_resurveys_after_overlay_edit() {
+    #[hardwon(
+        "#18995: spelling-matched globalThis/exports/module.exports receivers dropped instance member mutations"
+    )]
+    fn shadowed_host_receiver_mutations_keep_member_surface_open() {
+        // Every case adds `run` to a C instance (or to a host object that may
+        // have become one), so `run` must stay open on C. The last two cases
+        // show the survey still proves absence when nothing can add `run`.
+        let cases = [
+            (
+                "const globalThis = new C(); Object.assign(globalThis, {run(){}});",
+                true,
+            ),
+            (
+                "function f(exports) { Object.assign(exports, {run(){}}); }",
+                true,
+            ),
+            (
+                "const module = {exports: new C()}; Object.assign(module.exports, {run(){}});",
+                true,
+            ),
+            (
+                "module.exports = new C(); Object.assign(module.exports, {run(){}});",
+                true,
+            ),
+            (
+                "globalThis.inst = new C(); Object.assign(globalThis.inst, {run(){}});",
+                true,
+            ),
+            (
+                "function f() { Object.assign(globalThis, {run(){}}); var globalThis = new C(); }",
+                true,
+            ),
+            (
+                "const globalThis = new C(); globalThis.run = function(){};",
+                true,
+            ),
+            (
+                "Object.setPrototypeOf(exports, C.prototype); exports.run = function(){};",
+                true,
+            ),
+            ("const c = new C(); Object.assign(c, {run(){}});", true),
+            ("", false),
+            ("const c = new C(); Object.assign(c, {other(){}});", false),
+        ];
+        for (body, open) in cases {
+            let source = format!("class C {{ other() {{}} }}\n{body}");
+            let project = InlineTestProject::with_language(Language::JavaScript)
+                .file("app.js", &source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let class = workspace
+                .analyzer()
+                .get_definitions("C")
+                .into_iter()
+                .find(CodeUnit::is_class)
+                .map(ClassIdentity::Workspace)
+                .expect("class C");
+            let actual = member_lookup(
+                &workspace,
+                Language::JavaScript,
+                MemberAccessKind::Call,
+                &class,
+                "run",
+            );
+            let expected = if open {
+                MemberLookup::Unknown(UnknownReason::DynamicAttributes)
+            } else {
+                MemberLookup::Absent
+            };
+            assert_eq!(actual, expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn member_surface_survey_runs_once_per_request_and_resurveys_after_an_edit() {
         const CLOSED: &str = "class Surface {}\n";
         const OPEN: &str = "class Surface { [globalThis.key]() {} }\n";
 
@@ -2951,10 +3069,7 @@ mod tests {
             let project = InlineTestProject::with_language(language)
                 .file(path, CLOSED)
                 .build();
-            let disk_workspace = project.workspace_analyzer(AnalyzerConfig::default());
-            let live = Arc::new(OverlayProject::new(project.project_dyn()));
-            let live_project: Arc<dyn Project> = live.clone();
-            let workspace = disk_workspace.clone_with_project(live_project);
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
             let class = workspace
                 .analyzer()
                 .get_definitions("Surface")
@@ -2975,19 +3090,28 @@ mod tests {
             assert_eq!(first_request.memo.survey_count(), 1);
             drop(first_scope);
 
-            assert!(live.set(project.file(path).abs_path(), OPEN.to_owned()));
+            let file = project.file(path);
+            file.write(OPEN).unwrap();
+            let workspace = workspace.update(&BTreeSet::from([file]));
+            let class = workspace
+                .analyzer()
+                .get_definitions("Surface")
+                .into_iter()
+                .find(CodeUnit::is_class)
+                .map(ClassIdentity::Workspace)
+                .expect("edited fixture has one Surface class");
             let second_scope = AnalyzerQueryScope::new(workspace.analyzer());
             let second_request =
                 member_surface_request(&workspace, language, MAX_JS_TS_MEMBER_SURFACE_NODES)
                     .expect("the new query scope owns a fresh JS/TS surface memo");
             assert_ne!(
                 second_request.key.language_content, first_request.key.language_content,
-                "an overlay edit must rotate prepared-syntax identity"
+                "a saved edit must rotate prepared-syntax identity"
             );
             assert!(!Arc::ptr_eq(&first_request.memo, &second_request.memo));
             assert_eq!(
                 member_lookup(&workspace, language, MemberAccessKind::Call, &class, "nope",),
-                MemberLookup::Unknown(UnknownReason::UncertainFlow)
+                MemberLookup::Unknown(UnknownReason::DynamicAttributes)
             );
             assert_eq!(second_request.memo.survey_count(), 1);
             drop(second_scope);

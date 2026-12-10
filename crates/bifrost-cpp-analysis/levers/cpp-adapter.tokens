@@ -11,3 +11,13 @@
 #
 # Replaced the numbered literal `cpp-cfg-values-v58`.
 11570-slice2a-token-files
+
+18663-recovered-declaration-scopes
+18959-cpp-undefined-temporary-definitions
+18801-cpp-parameter-pack-expansion
+19036-constructor-preserves-allocation
+19624-cpp-parenthesized-member-call
+18848-cpp-pack-call-minimum-arity
+6402-cpp-commented-declarator-name
+6398-cpp-recovery-include-guard
+19553-cpp-unknown-arity-compatible

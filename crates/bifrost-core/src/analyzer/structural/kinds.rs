@@ -93,7 +93,7 @@ normalized_kinds! {
     NumericLiteral => "numeric_literal": "Match a numeric literal.",
     BooleanLiteral => "boolean_literal": "Match a boolean literal.",
     NullLiteral => "null_literal": "Match a null-like literal.",
-    CollectionLiteral => "collection_literal": "Match a collection display literal such as an array, list, set, dictionary, or tuple literal.",
+    CollectionLiteral => "collection_literal": "Match a collection display literal such as an array, list, set, dictionary, or tuple literal; in Go, match any composite literal.",
     // JSX and object-property facts. These kinds describe syntax only; JSX
     // intrinsic/component identity is a resolver-backed projection, not a
     // normalized kind.
@@ -168,6 +168,13 @@ normalized_kinds! {
     UnaryExpression => "unary_expression": "Match a unary expression.",
     Lock => "lock": "Match a synchronized or lock statement.",
     TypeLiteral => "type_literal": "Match an expression whose value is a written type, such as C# `typeof(T)`; its `type` role is the type operand.",
+    Match => "match": "Match a pattern selection expression or statement.",
+    MatchArm => "match_arm": "Match an arm of a pattern selection.",
+    CollectionEntry => "collection_entry": "Match an entry in a collection literal.",
+    Include => "include": "Match a source inclusion expression.",
+    Output => "output": "Match an output construct.",
+    ShellCommand => "shell_command": "Match a shell command expression.",
+    Exit => "exit": "Match a process termination expression.",
 }
 
 impl NormalizedKind {
@@ -232,7 +239,8 @@ impl NormalizedKind {
             | Break
             | Continue => None,
             Yield | Cast | InstanceOf | Subscript | ArrayCreation | UnaryExpression | Lock
-            | TypeLiteral => None,
+            | TypeLiteral | Match | MatchArm | CollectionEntry | Include | Output
+            | ShellCommand | Exit => None,
         }
     }
 
@@ -254,12 +262,8 @@ impl NormalizedKind {
     /// occurs only in executable code: a conditional, a loop, a return, a
     /// throw, a handler or a resource release.
     ///
-    /// Syntax recovery that removes such a node can only hide it inside a
-    /// callable, so a recovered region outside every callable leaves a
-    /// selection of these kinds complete (#3777). Every other kind can also
-    /// occur in an initializer, an annotation, a default value or a
-    /// declaration list, so any recovered region in the file can hide it.
-    /// The subtypes of `loop` are statement-level with it.
+    /// Recovery checks also account for the source language. For example,
+    /// PHP permits file-scope statements and uses `If` for ternary expressions.
     pub fn is_statement_level(self) -> bool {
         use NormalizedKind::*;
         match self {
@@ -288,7 +292,8 @@ impl NormalizedKind {
             | ComparisonChain => false,
             Lock => true,
             Await | Yield | Cast | InstanceOf | Subscript | ArrayCreation | UnaryExpression
-            | TypeLiteral => false,
+            | TypeLiteral | Match | MatchArm | CollectionEntry | Include | Output
+            | ShellCommand | Exit => false,
         }
     }
 }
@@ -310,7 +315,7 @@ macro_rules! roles {
             $($variant,)+
         }
 
-        pub const ALL_ROLES: &[Role] = &[
+        const PERSISTED_ROLES: &[Role] = &[
             $(Role::$variant,)+
         ];
 
@@ -324,7 +329,7 @@ macro_rules! roles {
             }
 
             pub fn from_label(label: &str) -> Option<Role> {
-                ALL_ROLES.iter().copied().find(|role| role.label() == label)
+                PERSISTED_ROLES.iter().copied().find(|role| role.label() == label)
             }
 
             pub fn value_shape(self) -> RoleValueShape {
@@ -364,11 +369,51 @@ macro_rules! roles {
             }
 
             fn from_code(code: u8) -> Option<Role> {
-                ALL_ROLES.get(code as usize).copied()
+                PERSISTED_ROLES.get(code as usize).copied()
             }
         }
     };
 }
+
+/// The public query vocabulary. `PERSISTED_ROLES` also carries internal role
+/// labels so persisted rows and explicit rejection can decode them, but those
+/// roles are not part of any query surface.
+pub const ALL_ROLES: &[Role] = &[
+    Role::Callee,
+    Role::Receiver,
+    Role::Arg,
+    Role::Kwarg,
+    Role::Left,
+    Role::Right,
+    Role::Operator,
+    Role::Module,
+    Role::Decorator,
+    Role::Object,
+    Role::Field,
+    Role::Iterable,
+    Role::Element,
+    Role::Tag,
+    Role::Attributes,
+    Role::Children,
+    Role::Value,
+    Role::Key,
+    Role::TypeArguments,
+    Role::Part,
+    Role::Test,
+    Role::Type,
+    Role::Operand,
+    Role::Consequence,
+    Role::Alternative,
+    Role::Body,
+    Role::Label,
+    Role::Binding,
+    Role::Indices,
+    Role::Dimensions,
+    Role::Parameters,
+    Role::Members,
+    Role::InitializerOf,
+    Role::Block,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoleValueShape {
@@ -485,6 +530,9 @@ roles! {
     Members => "members": PatternList, "Constrain direct members in source order.",
     // Appended to preserve persisted role codes.
     InitializerOf => "initializer_of": Pattern, "Constrain the object creation whose initializer owns this assignment.",
+    LoopPerIteration => "loop-per-iteration": PatternList, "Loop children evaluated per iteration.",
+    LoopOncePerEntry => "loop-once-per-entry": PatternList, "Loop children evaluated once per entry.",
+    Block => "block": Pattern, "Closure attached to a call, not a positional or named argument.",
 }
 
 pub const SINGLE_TARGET_ROLES: &[Role] = &[
@@ -509,6 +557,7 @@ pub const SINGLE_TARGET_ROLES: &[Role] = &[
     Role::Label,
     Role::Binding,
     Role::InitializerOf,
+    Role::Block,
 ];
 
 pub const LIST_TARGET_ROLES: &[Role] = &[
@@ -528,7 +577,7 @@ pub const LIST_TARGET_ROLES: &[Role] = &[
 /// List roles whose owners carry persisted coverage: a certified owner states
 /// whether its list was enumerated completely (#9613). No other role has a
 /// coverage producer, so a coverage row for one is corrupt.
-pub const COVERAGE_ROLES: &[Role] = &[Role::Parameters, Role::Members];
+pub const COVERAGE_ROLES: &[Role] = &[Role::Parameters, Role::Members, Role::Element];
 
 pub const MAP_TARGET_ROLES: &[Role] = &[Role::Kwarg];
 
@@ -545,6 +594,11 @@ impl Role {
         COVERAGE_ROLES.contains(&self)
     }
 
+    /// Element coverage is currently used by counts, not positive list matching.
+    pub fn list_match_checks_coverage(self) -> bool {
+        matches!(self, Role::Parameters | Role::Members)
+    }
+
     /// Whether a fact without an edge for this role proves nothing about the
     /// role until the adapter certifies it (`StructuralSpec::certified_roles`).
     /// A negation such as `:not (assignment :initializer_of (call))` reads
@@ -559,18 +613,52 @@ impl Role {
         MAP_TARGET_ROLES
     }
 
-    /// Whether a pattern of kind `kind` may constrain this role. Validation
-    /// is deliberately based on the *query* kind: constraining `callee` on a
-    /// pattern whose kind is `assignment` is a query error, while a broad
-    /// kind such as `declaration` accepts the union of its subtypes' roles.
+    /// Combinations added by #17115 require an explicit adapter capability.
+    pub fn needs_kind_capability(self, kind: NormalizedKind) -> bool {
+        use NormalizedKind::*;
+        matches!(
+            (kind, self),
+            (Match, Role::Test | Role::Body)
+                | (MatchArm, Role::Element | Role::Value)
+                | (CollectionEntry, Role::Key | Role::Value)
+                | (Include, Role::Operator | Role::Operand)
+                | (Output, Role::Operator | Role::Arg)
+                | (ShellCommand, Role::Part)
+                | (Exit, Role::Value)
+                | (If, Role::Body)
+                | (Loop | WhileLoop | ForLoop, Role::Test)
+                | (ForLoop, Role::Binding)
+        )
+    }
+
+    /// Whether a newly applicable pair is certified by an adapter.
+    pub fn kind_capability_supported(
+        self,
+        kind: NormalizedKind,
+        supported: &[(NormalizedKind, Role)],
+    ) -> bool {
+        !self.needs_kind_capability(kind) || supported.contains(&(kind, self))
+    }
+
+    /// Whether a query kind may constrain this role. Broad kinds accept the
+    /// union of their subtypes' roles.
     pub fn valid_for(self, kind: NormalizedKind) -> bool {
         use NormalizedKind::*;
+        if self.needs_kind_capability(kind) {
+            return true;
+        }
         match self {
             Role::Callee | Role::Receiver => {
                 matches!(kind, Call | ConcurrentSpawn)
             }
-            Role::Arg | Role::Kwarg => matches!(kind, Call | ConcurrentSpawn | Decorator),
-            Role::Left | Role::Right | Role::Operator => matches!(
+            Role::Block => kind == Call,
+            Role::Arg => matches!(kind, Call | ConcurrentSpawn | Decorator),
+            Role::Kwarg => matches!(kind, Call | ConcurrentSpawn | Decorator),
+            Role::Left | Role::Right => matches!(
+                kind,
+                Assignment | BinaryExpression | Comparison | ComparisonChain | UnaryExpression
+            ),
+            Role::Operator => matches!(
                 kind,
                 Assignment | BinaryExpression | Comparison | ComparisonChain | UnaryExpression
             ),
@@ -628,6 +716,7 @@ impl Role {
                 Function | Method | Constructor | Lambda | Callable | Declaration
             ),
             Role::Members => matches!(kind, Class | Declaration),
+            Role::LoopPerIteration | Role::LoopOncePerEntry => kind.satisfies(Loop),
         }
     }
 }
@@ -737,17 +826,36 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18185: appending Block after the internal loop roles exposed loop-per-iteration and dropped Block from the public role list"
+    )]
     fn role_metadata_covers_unique_labels() {
-        let mut labels = std::collections::HashSet::new();
+        use std::collections::HashSet;
+
+        let mut labels = HashSet::new();
         for role in ALL_ROLES {
             assert!(labels.insert(role.label()), "duplicate label for {role:?}");
             assert_eq!(Role::from_label(role.label()), Some(*role));
         }
+
+        let public = ALL_ROLES.iter().copied().collect::<HashSet<_>>();
+        let internal = [Role::LoopPerIteration, Role::LoopOncePerEntry]
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let persisted = PERSISTED_ROLES.iter().copied().collect::<HashSet<_>>();
+        assert!(public.is_disjoint(&internal));
         assert_eq!(
-            Role::single_target_roles().len()
-                + Role::list_target_roles().len()
-                + Role::map_target_roles().len(),
-            ALL_ROLES.len()
+            public.union(&internal).copied().collect::<HashSet<_>>(),
+            persisted,
+            "ALL_ROLES must be exactly the persisted roles minus the internal loop roles"
         );
+
+        let advertised = Role::single_target_roles()
+            .iter()
+            .chain(Role::list_target_roles())
+            .chain(Role::map_target_roles())
+            .copied()
+            .collect::<HashSet<_>>();
+        assert_eq!(advertised, public, "every public role must be queryable");
     }
 }

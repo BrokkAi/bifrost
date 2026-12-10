@@ -1,25 +1,25 @@
 #[cfg(test)]
 mod rust_departing_tests_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
-    use brokk_bifrost_analysis::analyzer::store::import_graph::WorkspaceImportDirection;
+    use brokk_bifrost_store::analyzer::store::import_graph::WorkspaceImportDirection;
 
-    use brokk_bifrost_analysis::analyzer::store::import_graph::WorkspaceImportGraphBinding;
+    use brokk_bifrost_store::analyzer::store::import_graph::WorkspaceImportGraphBinding;
 
-    use brokk_bifrost_analysis::analyzer::store::import_graph::WorkspaceImportGraphDependencies;
+    use brokk_bifrost_store::analyzer::store::import_graph::WorkspaceImportGraphDependencies;
 
-    use brokk_bifrost_analysis::analyzer::store::import_graph::WorkspaceImportGraphEdge;
+    use brokk_bifrost_store::analyzer::store::import_graph::WorkspaceImportGraphEdge;
 
-    use brokk_bifrost_analysis::analyzer::store::import_graph::WorkspaceImportGraphSource;
+    use brokk_bifrost_store::analyzer::store::import_graph::WorkspaceImportGraphSource;
 
-    use brokk_bifrost_analysis::analyzer::store::import_graph::rust_tests_test_support::publish_initial_with_dependencies;
+    use brokk_bifrost_store::analyzer::store::import_graph::rust_tests_test_support::publish_initial_with_dependencies;
 
-    use brokk_bifrost_analysis::analyzer::store::import_graph::rust_tests_test_support::stored_import_graph_facts;
+    use brokk_bifrost_store::analyzer::store::import_graph::rust_tests_test_support::stored_import_graph_facts;
     fn rust_graph_sources(
         analyzer: &brokk_bifrost_rust_analysis::RustAnalyzer,
         files: &[brokk_bifrost_core::analyzer::model::ProjectFile],
@@ -155,7 +155,7 @@ mod rust_departing_tests_tests {
     }
 
     fn stored_adjacency(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
         workspace_id: &WorkspaceId,
         identity: &[u8; 32],
         resolver: &[u8; 32],
@@ -180,7 +180,7 @@ mod rust_departing_tests_tests {
 
     #[allow(clippy::too_many_arguments)]
     fn refresh_rust_graph_and_compare_to_fresh(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
         workspace_id: &WorkspaceId,
         previous_identity: &[u8; 32],
         current_identity: &[u8; 32],
@@ -341,7 +341,7 @@ mod rust_departing_tests_tests {
             "route-only invalidation carries missing-module lookup rows without republishing them"
         );
 
-        let fresh_store = AnalyzerStore::open_ephemeral().expect("fresh Rust graph store");
+        let fresh_store = ConcreteAnalyzerStore::open_ephemeral().expect("fresh Rust graph store");
         let fresh_workspace_id = WorkspaceId::for_session();
         let fresh_graph = rust_graph_facts(analyzer, &files, None);
         let (fresh_edges, fresh_dependencies) = store_facts_from_request_graph(&fresh_graph);
@@ -427,7 +427,8 @@ mod rust_departing_tests_tests {
         let initial_graph = rust_graph_facts(&analyzer, &files, None);
         assert_eq!(initial_graph.resolved_files(), files.len());
         let (initial_edges, initial_dependencies) = store_facts_from_request_graph(&initial_graph);
-        let store = AnalyzerStore::open_ephemeral().expect("persistent graph fixture store");
+        let store =
+            ConcreteAnalyzerStore::open_ephemeral().expect("persistent graph fixture store");
         let workspace_id = WorkspaceId::for_session();
         let initial_identity = [91; 32];
         let resolver = [92; 32];
@@ -524,7 +525,7 @@ mod rust_departing_tests_tests {
         let sources = rust_graph_sources(&analyzer, &files);
         let initial_graph = rust_graph_facts(&analyzer, &files, None);
         let (initial_edges, initial_dependencies) = store_facts_from_request_graph(&initial_graph);
-        let store = AnalyzerStore::open_ephemeral().expect("name-granular graph store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("name-granular graph store");
         let workspace_id = WorkspaceId::for_session();
         let initial_identity = [111; 32];
         let resolver = [112; 32];

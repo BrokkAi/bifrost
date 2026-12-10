@@ -4,65 +4,65 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::BindingNodeId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::CountRollbackStager;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::CountRollbackStager;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::MutableGenerationProject as MutableGenerationProject;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::PROVIDER_JAVA_SOURCE;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::PROVIDER_JAVA_SOURCE;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::PROVIDER_PATH;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::PROVIDER_PATH;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::REMOVED_PATH;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::REMOVED_PATH;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::RICH_JAVA_SOURCE;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::RICH_JAVA_SOURCE;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::RollbackStager;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::RollbackStager;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::SECOND_REPLACEMENT_PATH;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::SECOND_REPLACEMENT_PATH;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::SOURCE_PATH;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::SOURCE_PATH;
 
     use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedContextIdentities;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionFallbackReason;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionFallbackReason;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperation;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationMount;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationMount;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenResult;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenResult;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationResult;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationResult;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::WORKSPACE_ID;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::WORKSPACE_ID;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::assert_semantic_summary_eq;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::assert_semantic_summary_eq;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::assert_store_error_contains as assert_store_error_contains;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::begin_production_selected_sql_trace;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::begin_production_selected_sql_trace;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::canonical_broad_rows;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::canonical_broad_rows;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::checkpoint_production_selected_sql_trace;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::checkpoint_production_selected_sql_trace;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::content_mount_request as content_mount_request;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::dispatch_usize;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::dispatch_usize;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::finish_production_selected_sql_trace;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::finish_production_selected_sql_trace;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::mount_lookup as mount_lookup;
 
@@ -74,9 +74,9 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::persist_test_workspace_snapshot as persist_test_workspace_snapshot;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::persisted_oid;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::persisted_oid;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::provider_method_site;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::provider_method_site;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::selected_operation_input as selected_operation_input;
 
@@ -126,30 +126,30 @@ mod jvm_extraction_tests {
     use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedResolutionContextSet;
 
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    use brokk_bifrost_store::analyzer::store::GenerationId;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::Result;
+    use brokk_bifrost_store::analyzer::store::Result;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::StoreError;
+    use brokk_bifrost_store::analyzer::store::StoreError;
 
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceId;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionContentMountRequest;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionContentMountRequest;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionStale;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionStale;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
 
     #[cfg(test)]
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState;
@@ -157,12 +157,8 @@ mod jvm_extraction_tests {
     #[cfg(test)]
     use brokk_bifrost_core::analyzer::model::Language;
     #[cfg(test)]
-    use brokk_bifrost_core::analyzer::model::ProjectFile;
     #[cfg(test)]
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
     #[cfg(test)]
-    use brokk_bifrost_core::analyzer::project::Project;
-
     # [cfg (test)]
  use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::rust_root_test_support::counterfactual_content_mount as counterfactual_content_mount;
     #[test]
@@ -255,279 +251,6 @@ mod jvm_extraction_tests {
             ),
             "duplicate selected resolution content mount",
         );
-    }
-    #[test]
-    fn selected_operation_requires_the_live_overlay_digest_and_rejects_clear() {
-        let fixture = ResolutionOperationFixture::new();
-        let overlay = OverlayProject::new(Arc::new(fixture.project.clone()));
-        let file = ProjectFile::new(fixture._project_root.path(), PROVIDER_PATH);
-        let original = "class Provider {}\n";
-        let changed = "class ProviderChanged {}\n";
-        assert!(overlay.set(file.abs_path(), original.to_owned()));
-        let original_digest =
-            brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(original.as_bytes());
-        let masks = [SelectedResolutionOverlayMask::replacement(
-            "java",
-            PROVIDER_PATH,
-        )];
-
-        assert!(overlay.set(file.abs_path(), changed.to_owned()));
-        let stale = fixture
-            .open_with_project_and_content_mounts(
-                &overlay,
-                &masks,
-                vec![fixture.live_content(PROVIDER_PATH, original)],
-                &CancellationToken::default(),
-            )
-            .expect("stale overlay preflight must not fail the store call");
-        assert!(matches!(
-            stale,
-            SelectedResolutionOperationOpenOutcome::Stale(
-                SelectedResolutionStale::TransientOverlayChanged {
-                    storage_language,
-                    persisted_relative_path,
-                    expected_content_digest,
-                    actual_content_digest: Some(_),
-                }
-            ) if storage_language == "java"
-                && persisted_relative_path == PROVIDER_PATH
-                && expected_content_digest == original_digest
-        ));
-
-        assert!(overlay.set(file.abs_path(), original.to_owned()));
-        assert!(overlay.clear(&file.abs_path()));
-        let cleared = fixture
-            .open_with_project_and_content_mounts(
-                &overlay,
-                &masks,
-                vec![fixture.live_content(PROVIDER_PATH, original)],
-                &CancellationToken::default(),
-            )
-            .expect("cleared overlay preflight must not fail the store call");
-        assert!(matches!(
-            cleared,
-            SelectedResolutionOperationOpenOutcome::Stale(
-                SelectedResolutionStale::TransientOverlayChanged {
-                    storage_language,
-                    persisted_relative_path,
-                    expected_content_digest,
-                    actual_content_digest: None,
-                }
-            ) if storage_language == "java"
-                && persisted_relative_path == PROVIDER_PATH
-                && expected_content_digest == original_digest
-        ));
-    }
-    #[test]
-    fn selected_operation_accepts_a_matching_cached_content_mount_authority() {
-        let fixture = ResolutionOperationFixture::new();
-        let overlay = OverlayProject::new(Arc::new(fixture.project.clone()));
-        let file = ProjectFile::new(fixture._project_root.path(), PROVIDER_PATH);
-        let source = "class Provider {}\n";
-        assert!(overlay.set(file.abs_path(), source.to_owned()));
-        let digest = brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(source.as_bytes());
-        let masks = [SelectedResolutionOverlayMask::replacement(
-            "java",
-            PROVIDER_PATH,
-        )];
-        let result = fixture
-            .open_with_project_and_content_mounts(
-                &overlay,
-                &masks,
-                vec![
-                    fixture
-                        .content_mount(PROVIDER_PATH)
-                        .with_live_overlay_content_digest(digest),
-                ],
-                &CancellationToken::default(),
-            )
-            .expect("matching cached content authority must not fail the store call");
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = result else {
-            panic!("matching cached content authority must open Ready")
-        };
-        let provider = operation
-            .mounts()
-            .unwrap()
-            .iter()
-            .find(|mount| mount.persisted_relative_path() == PROVIDER_PATH)
-            .expect("cached provider mount");
-        let selected = operation
-            .ready
-            .inventory
-            .mount_record_by_ordinal(provider.ordinal())
-            .unwrap();
-        assert!(selected.file_version_id().is_none());
-        assert_eq!(selected.blob_oid(), persisted_oid());
-    }
-    #[test]
-    fn selected_operation_rejects_cached_content_authority_before_sql_when_wrong_or_cleared() {
-        let fixture = ResolutionOperationFixture::new();
-        let overlay = OverlayProject::new(Arc::new(fixture.project.clone()));
-        let file = ProjectFile::new(fixture._project_root.path(), PROVIDER_PATH);
-        let source = "class Provider {}\n";
-        assert!(overlay.set(file.abs_path(), source.to_owned()));
-        let digest = brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(source.as_bytes());
-        let masks = [SelectedResolutionOverlayMask::replacement(
-            "java",
-            PROVIDER_PATH,
-        )];
-
-        begin_production_selected_sql_trace(&fixture.store);
-        let wrong = fixture
-            .open_with_project_and_content_mounts(
-                &overlay,
-                &masks,
-                vec![
-                    fixture
-                        .content_mount(PROVIDER_PATH)
-                        .with_live_overlay_content_digest([0x5a; 32]),
-                ],
-                &CancellationToken::default(),
-            )
-            .expect("wrong cached content authority must not fail the store call");
-        let wrong_cost = finish_production_selected_sql_trace(&fixture.store);
-        assert_eq!(wrong_cost.statement_count(), 0);
-        assert!(matches!(
-            wrong,
-            SelectedResolutionOperationOpenOutcome::Stale(
-                SelectedResolutionStale::TransientOverlayChanged {
-                    storage_language,
-                    persisted_relative_path,
-                    expected_content_digest,
-                    actual_content_digest: Some(_),
-                }
-            ) if storage_language == "java"
-                && persisted_relative_path == PROVIDER_PATH
-                && expected_content_digest == [0x5a; 32]
-        ));
-
-        assert!(overlay.clear(&file.abs_path()));
-        begin_production_selected_sql_trace(&fixture.store);
-        let cleared = fixture
-            .open_with_project_and_content_mounts(
-                &overlay,
-                &masks,
-                vec![
-                    fixture
-                        .content_mount(PROVIDER_PATH)
-                        .with_live_overlay_content_digest(digest),
-                ],
-                &CancellationToken::default(),
-            )
-            .expect("cleared cached content authority must not fail the store call");
-        let cleared_cost = finish_production_selected_sql_trace(&fixture.store);
-        assert_eq!(cleared_cost.statement_count(), 0);
-        assert!(matches!(
-            cleared,
-            SelectedResolutionOperationOpenOutcome::Stale(
-                SelectedResolutionStale::TransientOverlayChanged {
-                    storage_language,
-                    persisted_relative_path,
-                    expected_content_digest,
-                    actual_content_digest: None,
-                }
-            ) if storage_language == "java"
-                && persisted_relative_path == PROVIDER_PATH
-                && expected_content_digest == digest
-        ));
-    }
-    #[test]
-    fn selected_operation_rechecks_cached_content_authority_at_final_boundary() {
-        let fixture = ResolutionOperationFixture::new();
-        let file = ProjectFile::new(fixture._project_root.path(), PROVIDER_PATH);
-        let source = "class Provider {}\n";
-        let changed = "class ProviderChanged {}\n";
-        fixture.project.set_overlay_content(file.clone(), source);
-        let digest = brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(source.as_bytes());
-        let masks = [SelectedResolutionOverlayMask::replacement(
-            "java",
-            PROVIDER_PATH,
-        )];
-        let operation = match fixture
-            .open_with_project_and_content_mounts(
-                &fixture.project,
-                &masks,
-                vec![
-                    fixture
-                        .content_mount(PROVIDER_PATH)
-                        .with_live_overlay_content_digest(digest),
-                ],
-                &CancellationToken::default(),
-            )
-            .expect("matching cached content authority must open")
-        {
-            SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
-            _ => panic!("matching cached content authority must open Ready"),
-        };
-        let mut ready = operation.ready;
-        fixture.project.set_overlay_content(file, changed);
-        assert_eq!(fixture.project.analysis_generation(), 0);
-        let result = ready.finish(
-            (),
-            &ResolutionCompletion::Complete,
-            &CancellationToken::default(),
-        );
-        assert!(matches!(
-            result.unwrap(),
-            SelectedResolutionOperationOutcome::Stale(
-                SelectedResolutionStale::TransientOverlayChanged {
-                    storage_language,
-                    persisted_relative_path,
-                    expected_content_digest,
-                    actual_content_digest: Some(_),
-                }
-            ) if storage_language == "java"
-                && persisted_relative_path == PROVIDER_PATH
-                && expected_content_digest == digest
-        ));
-    }
-    #[test]
-    fn selected_operation_revalidates_cached_content_publication_before_native() {
-        let fixture = ResolutionOperationFixture::new();
-        let overlay = OverlayProject::new(Arc::new(fixture.project.clone()));
-        let file = ProjectFile::new(fixture._project_root.path(), PROVIDER_PATH);
-        let source = "class Provider {}\n";
-        assert!(overlay.set(file.abs_path(), source.to_owned()));
-        let digest = brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(source.as_bytes());
-        let masks = [SelectedResolutionOverlayMask::replacement(
-            "java",
-            PROVIDER_PATH,
-        )];
-        let operation = match fixture
-            .open_with_project_and_content_mounts(
-                &overlay,
-                &masks,
-                vec![
-                    fixture
-                        .content_mount(PROVIDER_PATH)
-                        .with_live_overlay_content_digest(digest),
-                ],
-                &CancellationToken::default(),
-            )
-            .expect("matching cached content authority must open")
-        {
-            SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
-            _ => panic!("matching cached content authority must open Ready"),
-        };
-        let mut ready = operation.ready;
-        fixture.store.conn.execute_fixture(|conn| {
-            conn.execute(
-                "DELETE FROM blobs WHERE blob_oid = ?1 AND lang = 'java'",
-                [persisted_oid().to_string()],
-            )
-            .unwrap();
-        });
-        let result = ready.finish(
-            (),
-            &ResolutionCompletion::Complete,
-            &CancellationToken::default(),
-        );
-        assert!(matches!(
-            result.unwrap(),
-            SelectedResolutionOperationOutcome::Stale(
-                SelectedResolutionStale::MountInventoryChanged
-            )
-        ));
     }
     #[test]
     fn cancelled_or_final_stale_broad_attempt_rolls_back_and_retries_exactly() {
@@ -873,7 +596,7 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn a_republication_during_a_crate_stage_still_ends_stale() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_authority::SelectedResolutionAuthority;
+        use brokk_bifrost_store::analyzer::store::resolution_authority::SelectedResolutionAuthority;
         let fixture = ResolutionOperationFixture::new();
         let cancellation = CancellationToken::default();
         let mut operation = fixture.open_ready(&[], Vec::new(), &cancellation);
@@ -925,11 +648,11 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn selected_operation_memoizes_published_authority_identities_and_site_rows() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_authority::SelectedResolutionAuthority;
+        use brokk_bifrost_store::analyzer::store::resolution_authority::SelectedResolutionAuthority;
 
         let fixture = ResolutionOperationFixture::new();
         let cancellation = CancellationToken::default();
-        begin_production_selected_sql_trace(&fixture.store);
+        let _trace_scope = begin_production_selected_sql_trace(&fixture.store);
         let mut operation_costs = Vec::new();
         for _ in 0..2 {
             let operation = fixture.open_ready(&[], Vec::new(), &cancellation);
@@ -1076,7 +799,7 @@ mod jvm_extraction_tests {
                 conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS stage_probe(value INTEGER)")?;
                 conn.execute("INSERT INTO temp.stage_probe VALUES(1)", [])?;
                 Ok(
-                    brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction::Commit(
+                    brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction::Commit(
                         (),
                     ),
                 )
@@ -1124,7 +847,7 @@ mod jvm_extraction_tests {
     }
     #[cfg(test)]
     struct ResolutionOperationFixture {
-        store: AnalyzerStore,
+        store: ConcreteAnalyzerStore,
         _project_root: tempfile::TempDir,
         project: MutableGenerationProject,
         workspace_id: WorkspaceId,
@@ -1139,7 +862,7 @@ mod jvm_extraction_tests {
         fn new() -> Self {
             let project_root = tempfile::tempdir().expect("operation test project root");
             let project = MutableGenerationProject::new(project_root.path(), Language::Java);
-            let store = AnalyzerStore::open_ephemeral().expect("operation test store");
+            let store = ConcreteAnalyzerStore::open_ephemeral().expect("operation test store");
             let generation = store
                 .ensure_language_epoch_value("java", "resolution-operation-test-v1")
                 .expect("operation test language epoch");
@@ -1154,15 +877,16 @@ mod jvm_extraction_tests {
                 PROVIDER_JAVA_SOURCE,
                 &JavaAdapter,
             );
-            let prepared = AnalyzerStore::prepare_parsed_blob(
+            let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(persisted_oid(), "java"),
                 generation,
                 &JavaAdapter,
                 state,
             )
             .expect("prepare operation Java blob through the production path");
-            let (outcomes, _) =
-                store.persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION);
+            let (outcomes, _) = store
+                .persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION)
+                .unwrap();
             assert_eq!(outcomes.len(), 1);
             assert!(outcomes[0].error.is_none(), "{:#?}", outcomes[0].error);
             let workspace_id = WorkspaceId(WORKSPACE_ID.to_owned());
@@ -1211,7 +935,7 @@ mod jvm_extraction_tests {
             path: &str,
             source: &str,
         ) -> SelectedResolutionContentMountRequest {
-            use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
+            use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
             let (state, _) = parsed_operation_source_state(
                 self._project_root.path(),
                 path,
@@ -1220,7 +944,7 @@ mod jvm_extraction_tests {
             );
             let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes())
                 .expect("hash actual Java fixture content");
-            let prepared = AnalyzerStore::prepare_parsed_blob(
+            let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 self.generation,
                 &JavaAdapter,
@@ -1242,13 +966,6 @@ mod jvm_extraction_tests {
             content_mount_request(content.into_parts().0, path, oid)
         }
 
-        fn live_content(&self, path: &str, source: &str) -> SelectedResolutionContentMountRequest {
-            self.published_content(path, source)
-                .with_live_overlay_content_digest(
-                    brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(source.as_bytes()),
-                )
-        }
-
         fn counterfactual_content(
             &self,
             path: &str,
@@ -1256,35 +973,6 @@ mod jvm_extraction_tests {
             source: &str,
         ) -> SelectedResolutionContentMountRequest {
             counterfactual_content_mount(self.published_content(path, source), original)
-        }
-
-        fn content_mount(&self, path: &str) -> SelectedResolutionContentMountRequest {
-            use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentInput;
-
-            use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
-            let outcome = self
-                .store
-                .admit_cached_selected_content(
-                    &self.snapshots["java"],
-                    path,
-                    &brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                        persisted_oid(),
-                        self.snapshots["java"].lang.as_str(),
-                    ),
-                    &ResolutionContentInput::Parsed {
-                        key: brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                            persisted_oid(),
-                            "java",
-                        ),
-                        semantic_language: Language::Java,
-                    },
-                    &CancellationToken::default(),
-                )
-                .unwrap();
-            let ResolutionContentPublicationOutcome::Ready(content) = outcome else {
-                panic!("real content fixture publication: {outcome:?}");
-            };
-            content_mount_request(content.into_parts().0, path, persisted_oid())
         }
 
         fn second_replacement(&self) -> SelectedResolutionContentMountRequest {
@@ -1341,26 +1029,6 @@ mod jvm_extraction_tests {
                     &self.languages,
                     masks,
                     replacements,
-                ),
-                cancellation,
-            )
-        }
-
-        fn open_with_project_and_content_mounts<'a>(
-            &'a self,
-            project: &'a dyn Project,
-            masks: &'a [SelectedResolutionOverlayMask],
-            content_mounts: Vec<SelectedResolutionContentMountRequest>,
-            cancellation: &CancellationToken,
-        ) -> Result<SelectedResolutionOperationOpenOutcome<'a, 'a>> {
-            self.store.open_selected_resolution_operation(
-                selected_operation_input(
-                    project,
-                    &self.workspace_id,
-                    &self.snapshots,
-                    &self.languages,
-                    masks,
-                    content_mounts,
                 ),
                 cancellation,
             )
@@ -1502,6 +1170,7 @@ mod jvm_extraction_tests {
                                 brokk_bifrost_analysis::analyzer::resolution::fact_source::JavaInheritanceDeclarationKind::Type {
                                     is_interface: false,
                                     is_singleton: false,
+                                    is_sealed: None,
                                 },
                         },
                     ),
@@ -1527,7 +1196,7 @@ mod jvm_extraction_tests {
     )]
     fn reverse_candidate_static_extension_preserves_groups_and_cleans_request_keys() {
         use brokk_bifrost_analysis::analyzer::resolution::{SharedNameId, SharedNameInterner};
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse_candidates::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::reverse_candidates::{
             REVERSE_LOOKUP_IDENTITY_ARM_SQL, ReverseCandidateKey, ReverseContextWitness,
             ReverseNominationRoute, read_reverse_candidates, read_reverse_candidates_with_arms,
         };

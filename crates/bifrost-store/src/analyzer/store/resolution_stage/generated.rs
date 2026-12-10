@@ -71,6 +71,51 @@ impl SelectedResolutionStage<'_, '_> {
         })
     }
 
+    /// Record that an unproven macro binding cannot establish reference absence.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_macro_head_gap(
+        &self,
+        host: &SelectedResolutionMountRecord,
+        reference: SemanticId,
+        reference_node: BindingNodeId,
+        answer: &crate::analyzer::resolution::FactResolutionAnswer,
+        reference_content: [u8; 32],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<()>> {
+        use crate::analyzer::resolution::{
+            LoweringGapOrigin, ResolutionCompletion, ResolutionIdentityTranslation,
+        };
+        use brokk_bifrost_core::analyzer::resolution_facts::{ResolutionGapKind, ResolutionSiteId};
+        debug_assert!(answer.binding().targets().is_empty());
+        debug_assert_eq!(
+            *answer.binding().completion(),
+            ResolutionCompletion::Complete
+        );
+        let mut hash = CanonicalHasher::new(b"bifrost-selected-textual-macro-head-gap:v1");
+        hash.field("reference", &reference_content);
+        let bridge_identity = hash.finish();
+        self.with_generated_admission(cancellation, |connection| {
+            let site = connection.prepare_cached(
+                "SELECT source_site FROM resolution_semantic_sites WHERE blob_id=?1 AND semantic_role='reference' AND semantic_key=?2"
+            )?.query_row(params![host.blob_id(), reference.local_key().expect("macro head is local")],
+                |row| row.get::<_, u32>(0))?;
+            let site = ResolutionSiteId::new(site);
+            let names = self.selection.shared_name_table().interner(connection);
+            let mut builder = ResolutionIdentityCatalogBuilder::new(host.fragment_id(), &names);
+            let reason = builder.gap_reason(site, LoweringGapOrigin::Extracted(ResolutionGapKind::UnprovenActivation));
+            let catalog = builder.finish();
+            let Some(assigned) = allocation::assign_catalog(
+                self.selection, connection, host.ordinal(), &catalog, cancellation,
+            )? else { return Ok(None) };
+            let lexical = LoweredResolutionFragment::selected_macro_head_gap(
+                host.fragment_id(), reference, reference_node, assigned.semantic(reason), site, bridge_identity,
+            );
+            let catalog = catalog.retargeted(&assigned);
+            Ok(self.project_generated_bridge(connection, host, bridge_identity,
+                &lexical, Some(&catalog), &[], &[], cancellation)?.map(|changed| ((), changed)))
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn admit_macro_head_pair(

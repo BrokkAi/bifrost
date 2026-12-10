@@ -22,7 +22,7 @@ pub enum RustMacroDefinitionOutcome<T> {
     Resolved(T),
     Ambiguous,
     UnprovenActivation,
-    Missing,
+    Missing { hazard_visible: bool },
 }
 
 /// Select only after activation proves which visible definition shadows the rest.
@@ -42,7 +42,9 @@ pub fn select_textual_macro<T>(
             }
         }
     }
-    RustMacroDefinitionOutcome::Missing
+    RustMacroDefinitionOutcome::Missing {
+        hazard_visible: false,
+    }
 }
 
 /// Profile-independent activation for source producers.
@@ -88,24 +90,40 @@ fn absent_crate_atom(atoms: &BTreeSet<String>, name: &str) -> RustSelectedActiva
     }
 }
 
-/// The cfg keys whose complete value set a described target fixes, so a value
-/// the set does not hold is false. Every other key stays unknown when absent,
-/// because a build script can set it.
-const TARGET_CFG_KEYS: [&str; 6] = [
-    "target_os",
-    "target_arch",
-    "target_family",
-    "target_pointer_width",
-    "target_endian",
-    "target_has_atomic",
-];
-
-/// Whether an atom set describes its build target, so that a target value or
-/// a bare `unix` or `windows` it does not hold is false. A set from a target
-/// rustc does not know, or from several targets, has no target values, and
-/// every described target has exactly one endianness.
+/// A known target, including a merge with differing endianness, carries an
+/// endianness value or the marker that records its disagreement.
 pub(crate) fn describes_target(contains: impl Fn(&str) -> bool) -> bool {
-    contains("target_endian = \"little\"") || contains("target_endian = \"big\"")
+    contains("target_endian = \"little\"")
+        || contains("target_endian = \"big\"")
+        || contains(&crate::cargo_config::open_target_key_marker(
+            "target_endian",
+        ))
+}
+
+/// Intersect build contexts without treating a partial target description as complete.
+pub fn intersect_cfg_atoms(left: &BTreeSet<String>, right: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut merged: BTreeSet<_> = left.intersection(right).cloned().collect();
+    let unknown_target = !describes_target(|atom| left.contains(atom))
+        || !describes_target(|atom| right.contains(atom));
+    for key in crate::cargo_config::TARGET_CFG_KEYS {
+        let prefix = format!("{key} = ");
+        let values = |atoms: &BTreeSet<String>| {
+            atoms
+                .iter()
+                .filter(|atom| atom.starts_with(&prefix))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        let marker = crate::cargo_config::open_target_key_marker(key);
+        if unknown_target
+            || left.contains(&marker)
+            || right.contains(&marker)
+            || values(left) != values(right)
+        {
+            merged.insert(marker);
+        }
+    }
+    merged
 }
 
 /// The cfg set of a build with no Cargo configuration: the host's.
@@ -130,6 +148,10 @@ pub(crate) fn activation(
     evaluate(
         condition,
         |name| host.contains(name) || profile.cfg_atoms.contains(name),
+        |key| {
+            crate::cargo_config::closed_key_decided(host, key)
+                && crate::cargo_config::closed_key_decided(&profile.cfg_atoms, key)
+        },
         |name| {
             if profile
                 .features
@@ -158,6 +180,7 @@ pub fn detached_activation(
     evaluate(
         condition,
         |name| atoms.contains(name),
+        |key| crate::cargo_config::closed_key_decided(atoms, key),
         |_| RustSelectedActivation::Unknown,
     )
 }
@@ -172,6 +195,7 @@ pub fn crate_activation(
     evaluate(
         condition,
         |name| atoms.contains(name),
+        |key| crate::cargo_config::closed_key_decided(atoms, key),
         |name| absent_crate_atom(atoms, name),
     )
 }
@@ -193,6 +217,7 @@ pub fn crate_site_cfg_activation(
         condition,
         |literal| crate_cfg_literal_activation(atoms, literal),
         |name| atoms.contains(name),
+        |key| crate::cargo_config::closed_key_decided(atoms, key),
         |name| absent_crate_atom(atoms, name),
     )
 }
@@ -206,6 +231,7 @@ pub fn detached_site_cfg_activation(
         condition,
         |literal| detached_cfg_literal_activation(atoms, literal),
         |name| atoms.contains(name),
+        |key| crate::cargo_config::closed_key_decided(atoms, key),
         |_| RustSelectedActivation::Unknown,
     )
 }
@@ -215,6 +241,17 @@ const UNSATISFIABLE_ATOM_LIMIT: usize = 12;
 /// The most formula nodes `is_unsatisfiable` evaluates, which bounds the
 /// memory of its truth tables to 4096 nodes of 4096 bits each.
 const UNSATISFIABLE_NODE_LIMIT: usize = 4096;
+
+/// Whether every assignment of cfg atoms satisfies `condition`, such as `all()`
+/// or `any(a, not(a))`. The same bounded check as `is_unsatisfiable`, applied to
+/// the negation, so "not proven" is the safe answer here too.
+pub fn is_tautology(condition: &RustCfgCondition) -> bool {
+    let mut instructions = condition.instructions();
+    instructions.push(brokk_bifrost_core::analyzer::rust_facts::RustCfgInstruction::Not);
+    is_unsatisfiable(&RustCfgCondition::Expression(
+        instructions.into_boxed_slice(),
+    ))
+}
 
 /// Whether no assignment of cfg atoms satisfies `condition`, such as `any()` or
 /// `all(a, not(a))`. The answer is a fact about the predicate alone, so it does
@@ -342,6 +379,7 @@ pub fn crate_activation_under_site_cfg(
     evaluate_with_assumptions(
         condition,
         |name| atoms.contains(name),
+        |key| crate::cargo_config::closed_key_decided(atoms, key),
         |name| absent_crate_atom(atoms, name),
         assumptions,
     )
@@ -358,6 +396,7 @@ pub fn detached_activation_under_site_cfg(
     evaluate_with_assumptions(
         condition,
         |name| atoms.contains(name),
+        |key| crate::cargo_config::closed_key_decided(atoms, key),
         |_| RustSelectedActivation::Unknown,
         assumptions,
     )
@@ -370,9 +409,10 @@ pub fn detached_activation_under_site_cfg(
 fn evaluate(
     condition: &RustCfgCondition,
     contains: impl Fn(&str) -> bool,
+    key_decided: impl Fn(&str) -> bool,
     absent: impl Fn(&str) -> RustSelectedActivation,
 ) -> RustSelectedActivation {
-    evaluate_with_assumptions(condition, contains, absent, &[])
+    evaluate_with_assumptions(condition, contains, key_decided, absent, &[])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -469,6 +509,7 @@ fn site_cfg_activation(
     condition: &RustCfgCondition,
     literal_activation: impl Fn(&CfgLiteral) -> RustSelectedActivation,
     contains: impl Fn(&str) -> bool,
+    key_decided: impl Fn(&str) -> bool,
     absent: impl Fn(&str) -> RustSelectedActivation,
 ) -> (RustSelectedActivation, bool, Option<RustCfgSiteAssignment>) {
     let Some((formula, root)) = cfg_formula(condition, &literal_activation) else {
@@ -477,7 +518,7 @@ fn site_cfg_activation(
 
     if formula.undecidable.is_empty() {
         return (
-            evaluate_with_assumptions(condition, &contains, &absent, &[]),
+            evaluate_with_assumptions(condition, &contains, &key_decided, &absent, &[]),
             false,
             None,
         );
@@ -660,29 +701,43 @@ fn cfg_sat_literal(variable: usize, positive: bool) -> i32 {
 }
 
 fn cfg_sat_search(clauses: &[Vec<i32>], atom_count: usize, assignment: &mut [i8]) -> bool {
-    if !cfg_sat_propagate(clauses, assignment) {
-        return false;
-    }
-    let decision = (0..atom_count)
-        .rev()
-        .chain(atom_count..assignment.len())
-        .find(|variable| assignment[*variable] == -1);
-    let Some(variable) = decision else {
-        return true;
-    };
+    // Each frame records the start of its branch's assignments and whether
+    // the true branch has already been tried.
+    let mut decisions: Vec<(usize, usize, bool)> = Vec::new();
+    let mut trail = Vec::new();
+    loop {
+        if cfg_sat_propagate(clauses, assignment, &mut trail) {
+            let decision = (0..atom_count)
+                .rev()
+                .chain(atom_count..assignment.len())
+                .find(|variable| assignment[*variable] == -1);
+            let Some(variable) = decision else {
+                return true;
+            };
+            decisions.push((variable, trail.len(), false));
+            assignment[variable] = 0;
+            trail.push(variable);
+            continue;
+        }
 
-    for value in [0, 1] {
-        let mut branch = assignment.to_vec();
-        branch[variable] = value;
-        if cfg_sat_search(clauses, atom_count, &mut branch) {
-            assignment.copy_from_slice(&branch);
-            return true;
+        loop {
+            let Some((variable, start, tried_true)) = decisions.pop() else {
+                return false;
+            };
+            for assigned in trail.drain(start..) {
+                assignment[assigned] = -1;
+            }
+            if !tried_true {
+                decisions.push((variable, start, true));
+                assignment[variable] = 1;
+                trail.push(variable);
+                break;
+            }
         }
     }
-    false
 }
 
-fn cfg_sat_propagate(clauses: &[Vec<i32>], assignment: &mut [i8]) -> bool {
+fn cfg_sat_propagate(clauses: &[Vec<i32>], assignment: &mut [i8], trail: &mut Vec<usize>) -> bool {
     loop {
         let mut changed = false;
         for clause in clauses {
@@ -716,6 +771,7 @@ fn cfg_sat_propagate(clauses: &[Vec<i32>], assignment: &mut [i8]) -> bool {
             match assignment[variable] {
                 -1 => {
                     assignment[variable] = value;
+                    trail.push(variable);
                     changed = true;
                 }
                 current if current == value => {}
@@ -731,6 +787,7 @@ fn cfg_sat_propagate(clauses: &[Vec<i32>], assignment: &mut [i8]) -> bool {
 fn evaluate_with_assumptions(
     condition: &RustCfgCondition,
     contains: impl Fn(&str) -> bool,
+    key_decided: impl Fn(&str) -> bool,
     absent: impl Fn(&str) -> RustSelectedActivation,
     assumptions: &[(CfgLiteral, Option<bool>)],
 ) -> RustSelectedActivation {
@@ -742,7 +799,7 @@ fn evaluate_with_assumptions(
         } else if contains(name) {
             Active
         } else if matches!(name, "test" | "debug_assertions")
-            || (described && matches!(name, "unix" | "windows"))
+            || (described && matches!(name, "unix" | "windows") && key_decided("target_family"))
         {
             Inactive
         } else {
@@ -760,7 +817,7 @@ fn evaluate_with_assumptions(
             assumed_activation(assumption)
         } else if contains(&format!("{key} = {value:?}")) {
             Active
-        } else if described && TARGET_CFG_KEYS.contains(&key) {
+        } else if described && key_decided(key) {
             Inactive
         } else {
             absent(&format!("{key} = {value:?}"))
@@ -869,7 +926,9 @@ fn cfg_literal_activation(
             if atoms.contains(name) {
                 Active
             } else if matches!(name.as_str(), "test" | "debug_assertions")
-                || (described && matches!(name.as_str(), "unix" | "windows"))
+                || (described
+                    && matches!(name.as_str(), "unix" | "windows")
+                    && crate::cargo_config::closed_key_decided(atoms, "target_family"))
             {
                 Inactive
             } else {
@@ -879,7 +938,7 @@ fn cfg_literal_activation(
         CfgLiteral::KeyValue { key, value } => {
             if atoms.contains(&format!("{key} = {value:?}")) {
                 Active
-            } else if described && TARGET_CFG_KEYS.contains(&key.as_str()) {
+            } else if described && crate::cargo_config::closed_key_decided(atoms, key) {
                 Inactive
             } else {
                 Unknown
@@ -1017,6 +1076,93 @@ mod tests {
             .expect("negated wide any has a witness")
             .assumptions;
         assert!(assumptions.iter().all(|(_, value)| *value == Some(false)));
+    }
+
+    #[test]
+    fn iterative_sat_matches_recursive_search() {
+        fn reference(clauses: &[Vec<i32>], atoms: usize, assignment: &mut [i8]) -> bool {
+            if !super::cfg_sat_propagate(clauses, assignment, &mut Vec::new()) {
+                return false;
+            }
+            let Some(variable) = (0..atoms)
+                .rev()
+                .chain(atoms..assignment.len())
+                .find(|&variable| assignment[variable] == -1)
+            else {
+                return true;
+            };
+            for value in [0, 1] {
+                let mut branch = assignment.to_vec();
+                branch[variable] = value;
+                if reference(clauses, atoms, &mut branch) {
+                    assignment.copy_from_slice(&branch);
+                    return true;
+                }
+            }
+            false
+        }
+        let mut seed = 0x123456789abcdef_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..5000 {
+            let variables = (next() % 8 + 1) as usize;
+            let atoms = next() as usize % (variables + 1);
+            let clauses: Vec<Vec<i32>> = (0..next() % 11)
+                .map(|_| {
+                    (0..next() % 5)
+                        .map(|_| {
+                            let var = (next() % variables as u64 + 1) as i32;
+                            if next() & 1 == 0 { var } else { -var }
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut initial = vec![-1; variables];
+            for value in &mut initial {
+                if next() % 5 == 0 {
+                    *value = (next() & 1) as i8;
+                }
+            }
+            let mut expected = initial.clone();
+            let mut actual = initial;
+            let expected_result = reference(&clauses, atoms, &mut expected);
+            let actual_result = super::cfg_sat_search(&clauses, atoms, &mut actual);
+            assert_eq!(
+                (actual_result, actual),
+                (expected_result, expected),
+                "case {case}: {clauses:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#16833: cfg_sat_search recursed once per undecided variable and overflowed the stack on wide cfg formulas"
+    )]
+    fn wide_cfg_sat_search_fits_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let count = 10000;
+                let condition = expression(
+                    (0..count)
+                        .map(|i| RustCfgInstruction::Atom(format!("custom_{i}")))
+                        .chain([RustCfgInstruction::Any(count)])
+                        .collect(),
+                );
+                let (activation, conditional, assignment) =
+                    detached_site_cfg_activation(&BTreeSet::new(), &condition);
+                assert_eq!(activation, RustSelectedActivation::Active);
+                assert!(conditional);
+                assert_eq!(assignment.expect("witness").assumptions.len(), count);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

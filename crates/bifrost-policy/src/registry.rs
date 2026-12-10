@@ -332,7 +332,8 @@ pub struct PolicyRegistry {
     endpoint_set_cache: Vec<EndpointSetCacheEntry>,
     endpoint_set_parse_count: usize,
     endpoint_set_cache_hits: usize,
-    guard_vocabularies: brokk_bifrost_rql::GuardRemovalVocabularyRegistry,
+    guard_vocabularies:
+        brokk_bifrost_rql_api::structural::search::guards::GuardRemovalVocabularyRegistry,
 }
 
 impl PolicyRegistry {
@@ -352,11 +353,25 @@ impl PolicyRegistry {
             return Err(PolicyRegistryError::WorkspaceRootMustBeAbsolute);
         }
         let workspace_root = WorkspaceRoot::open(&workspace_root)?;
-        Ok(Self::with_workspace_root(
+        Ok(Self::new_with_workspace_root(
+            workspace_root,
             catalogs,
             limits,
-            Some(workspace_root),
         ))
+    }
+
+    /// Construct a registry over an already opened workspace capability.
+    ///
+    /// A tree-backed root resolves referenced selectors, endpoint sets and
+    /// match directories beneath the project's pinned tree, so a caller
+    /// evaluating a committed revision reads that revision's own references
+    /// rather than a path on the host's live disk.
+    pub fn new_with_workspace_root(
+        workspace_root: WorkspaceRoot,
+        catalogs: Arc<TaintCatalogRegistry>,
+        limits: PolicyRegistryLimits,
+    ) -> Self {
+        Self::with_workspace_root(catalogs, limits, Some(workspace_root))
     }
 
     fn with_workspace_root(
@@ -376,7 +391,7 @@ impl PolicyRegistry {
             endpoint_set_cache: Vec::new(),
             endpoint_set_parse_count: 0,
             endpoint_set_cache_hits: 0,
-            guard_vocabularies: brokk_bifrost_rql::GuardRemovalVocabularyRegistry::new(),
+            guard_vocabularies: brokk_bifrost_rql_api::structural::search::guards::GuardRemovalVocabularyRegistry::new(),
         }
     }
 
@@ -946,17 +961,17 @@ impl PolicyRegistry {
 
         for dependency in &dependencies {
             let selector = dependency_selectors
-                .remove(&dependency.selector_path)
+                .remove(dependency.selector_path())
                 .ok_or_else(|| PolicyRegistryError::MissingDependencySelector {
-                    path: dependency.selector_path.clone(),
+                    path: dependency.selector_path().clone(),
                 })?;
             if !dependency
-                .selector_schemas
+                .selector_schemas()
                 .same_effective_versions(&ResolvedEndpointSelectorSchemas::from_selector(&selector))
-                || dependency.selector_path != selector.path
+                || dependency.selector_path() != &selector.path
             {
                 return Err(PolicyRegistryError::DependencySelectorMismatch {
-                    path: dependency.selector_path.clone(),
+                    path: dependency.selector_path().clone(),
                 });
             }
             insert_selector(&mut fixed_selectors, selector)?;
@@ -1213,7 +1228,7 @@ impl PolicyRegistry {
             insert_selector(dependency_selectors, selector)?;
             dependencies.push(dependency);
         }
-        // A framework entry point (#2692) is a source-role endpoint: its
+        // A parameter entry point (#2692) is a source-role endpoint: its
         // selector names procedure declarations and its binding names the
         // formal parameter tainted on entry. Minting a full endpoint
         // dependency here gives it the same identity, hashes, and report
@@ -1238,6 +1253,14 @@ impl PolicyRegistry {
                 policy_id: definition.metadata.id.clone(),
                 entry_id: entry_point.id.clone(),
             };
+            let TaintEntryPointBinding::ParameterSource { parameter, labels } =
+                &entry_point.binding
+            else {
+                // Execution roots have no source dependency to promote this
+                // selector later; retain it as a fixed policy input directly.
+                insert_selector(fixed_selectors, selector)?;
+                continue;
+            };
             let dependency = ResolvedEndpointDependency::from_composed_model(
                 identity,
                 EndpointDefinitionSchemaResolution::PolicyDocument {
@@ -1248,9 +1271,9 @@ impl PolicyRegistry {
                     EndpointRole::Source,
                     entry_point.id.as_str().to_owned(),
                     Vec::new(),
-                    policy_port_to_endpoint_binding(&entry_point.parameter),
+                    policy_port_to_endpoint_binding(parameter),
                     Some(EndpointTaintSemantics::Source {
-                        labels: entry_point.labels.clone(),
+                        labels: labels.clone(),
                         threat_model: None,
                         evidence: None,
                     }),
@@ -1714,14 +1737,15 @@ impl PolicyRegistry {
                 Some(usage.role),
                 reference.categories.clone(),
                 selected,
-            )?;
+            )
+            .map_err(LoadedModelError::from)?;
             if let Some(expected) = reference.manifest_sha256
-                && expected != manifest.semantic_hash
+                && expected != manifest.semantic_hash()
             {
                 return Err(PolicyRegistryError::MatchDirectoryManifestMismatch {
                     directory: reference.path.clone(),
                     expected,
-                    actual: manifest.semantic_hash,
+                    actual: manifest.semantic_hash(),
                 });
             }
             manifests.push(manifest);
@@ -2123,10 +2147,7 @@ fn rekey_endpoint_selector(
         "/dependencies/match-endpoints/{}/selector",
         json_pointer_segment(endpoint.definition().id.as_str())
     ))?;
-    let (schema, query) = endpoint
-        .resolved_selector()
-        .as_query()
-        .expect("selectors are RQL queries");
+    let (schema, query) = endpoint.resolved_selector().as_authored_query();
     ResolvedPolicySelector::try_new_with_locators(
         path,
         *schema,
@@ -2179,33 +2200,31 @@ fn insert_selector(
 
 fn merge_endpoint_dependency(
     dependencies: &mut BTreeMap<ResolvedEndpointIdentity, ResolvedEndpointDependency>,
-    mut incoming: ResolvedEndpointDependency,
+    incoming: ResolvedEndpointDependency,
 ) -> Result<(), PolicyRegistryError> {
-    let Some(existing) = dependencies.get_mut(&incoming.identity) else {
-        dependencies.insert(incoming.identity.clone(), incoming);
+    let Some(existing) = dependencies.get_mut(incoming.identity()) else {
+        dependencies.insert(incoming.identity().clone(), incoming);
         return Ok(());
     };
-    if existing.semantic_hash != incoming.semantic_hash
-        || existing.analysis_projection_hash != incoming.analysis_projection_hash
-        || existing.definition_schema.version() != incoming.definition_schema.version()
-        || existing.selector_path != incoming.selector_path
+    if existing.semantic_hash() != incoming.semantic_hash()
+        || existing.analysis_projection_hash() != incoming.analysis_projection_hash()
+        || existing.definition_schema().version() != incoming.definition_schema().version()
+        || existing.selector_path() != incoming.selector_path()
         || !existing
-            .selector_schemas
-            .same_effective_versions(&incoming.selector_schemas)
-        || existing.model != incoming.model
+            .selector_schemas()
+            .same_effective_versions(incoming.selector_schemas())
+        || existing.model() != incoming.model()
     {
         return Err(PolicyRegistryError::EndpointIdentityCollision {
-            identity: incoming.identity,
+            identity: incoming.identity().clone(),
         });
     }
-    existing.origins.append(&mut incoming.origins);
-    existing.origins.sort();
-    existing.origins.dedup();
+    existing.merge_origins(incoming.origins().to_vec());
     let maximum = CompositionLimits::default().max_origins_per_endpoint();
-    if existing.origins.len() > maximum {
+    if existing.origins().len() > maximum {
         return Err(PolicyRegistryError::EndpointOriginLimitExceeded {
-            identity: existing.identity.clone(),
-            found: existing.origins.len(),
+            identity: existing.identity().clone(),
+            found: existing.origins().len(),
             maximum,
         });
     }

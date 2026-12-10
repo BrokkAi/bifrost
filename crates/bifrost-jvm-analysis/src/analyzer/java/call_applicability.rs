@@ -1,47 +1,47 @@
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::compare_formal_types;
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::{
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::compare_formal_types;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::{
     CallFormalType, FormalSubtypeRelations, RepeatedParameterAssessment,
 };
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::AnswerMap;
+use brokk_bifrost_resolution::resolution::fact_resolution::AnswerMap;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::CallTypeSubstitution;
+use brokk_bifrost_resolution::resolution::fact_resolution::CallTypeSubstitution;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CandidateAssessment;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CandidateAssessment;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::ConversionEvidence;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ConversionEvidence;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::FactEvaluation;
+use brokk_bifrost_resolution::resolution::fact_resolution::FactEvaluation;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::ImplicitReceiverLookup;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ImplicitReceiverLookup;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::ImplicitReceiverScopeKind;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ImplicitReceiverScopeKind;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::InternedFactRow;
+use brokk_bifrost_resolution::resolution::fact_resolution::InternedFactRow;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::IntrinsicCallType;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::IntrinsicCallType;
 
-use brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallApplicabilityObligation;
+use brokk_bifrost_resolution::resolution::typed_fact_lowering::LoweredCallApplicabilityObligation;
 
-use brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallableSignatureProperty;
+use brokk_bifrost_resolution::resolution::typed_fact_lowering::LoweredCallableSignatureProperty;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::MappingAssessment;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::MappingAssessment;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::PartialOrder;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::PartialOrder;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::ReferenceConversion;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ReferenceConversion;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionAnswer;
+use brokk_bifrost_resolution::resolution::model::ResolutionAnswer;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_source::SelectedTypedRow;
+use brokk_bifrost_resolution::resolution::fact_source::SelectedTypedRow;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
+use brokk_bifrost_resolution::resolution::model::SemanticId;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::StateMap;
+use brokk_bifrost_resolution::resolution::fact_resolution::StateMap;
 
 use brokk_bifrost_analysis::analyzer::store::Result;
 
@@ -86,7 +86,11 @@ impl CallApplicabilityAdapter for JavaCallApplicabilityAdapter {
         kind: IntrinsicTypeKind,
         spelling: &str,
     ) -> Option<IntrinsicCallType> {
-        if kind == IntrinsicTypeKind::LanguageBuiltin && spelling == "java.lang.String" {
+        if matches!(
+            kind,
+            IntrinsicTypeKind::LanguageBuiltin | IntrinsicTypeKind::ExternalOwner
+        ) && spelling == "java.lang.String"
+        {
             return Some(IntrinsicCallType::String);
         }
         if kind != IntrinsicTypeKind::Primitive {
@@ -124,8 +128,8 @@ impl CallApplicabilityAdapter for JavaCallApplicabilityAdapter {
         evaluation: &mut FactEvaluation<'_, '_>,
         actual_slot: SemanticId,
         formal_slot: SemanticId,
-        actual: brokk_bifrost_analysis::analyzer::resolution::model::ResolutionTypeRef,
-        component: brokk_bifrost_analysis::analyzer::resolution::model::ResolutionTypeRef,
+        actual: brokk_bifrost_resolution::resolution::model::ResolutionTypeRef,
+        component: brokk_bifrost_resolution::resolution::model::ResolutionTypeRef,
         repeated_actual_count: usize,
         states: &StateMap,
     ) -> Result<Option<RepeatedParameterAssessment>> {
@@ -147,7 +151,7 @@ impl CallApplicabilityAdapter for JavaCallApplicabilityAdapter {
         call: &LoweredCallApplicabilityObligation,
         signature: &LoweredCallableSignatureProperty,
     ) -> MappingAssessment {
-        brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::map_call_shape(
+        brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::map_call_shape(
             call,
             signature,
             false,
@@ -236,8 +240,8 @@ impl CallApplicabilityAdapter for JavaCallApplicabilityAdapter {
         &self,
         evaluation: &mut FactEvaluation<'_, '_>,
         operand_slots: [SemanticId; 2],
-        source: brokk_bifrost_analysis::analyzer::resolution::model::ResolutionTypeRef,
-        target: brokk_bifrost_analysis::analyzer::resolution::model::ResolutionTypeRef,
+        source: brokk_bifrost_resolution::resolution::model::ResolutionTypeRef,
+        target: brokk_bifrost_resolution::resolution::model::ResolutionTypeRef,
         states: &StateMap,
     ) -> Result<Option<ReferenceConversion>> {
         Ok(evaluation

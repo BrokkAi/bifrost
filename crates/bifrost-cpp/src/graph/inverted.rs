@@ -39,14 +39,14 @@ use crate::graph::extractor::{
 };
 use crate::graph::resolver::field_declared_binding;
 use crate::graph::resolver::{
-    CppTemplateResolutionError, DesignatedInitializerOwner, EnclosingMemberOwnerResolution,
-    LexicalCallableValueResolution, LexicalTypeResolution, OrdinaryMacroReferenceResolution,
-    OrdinaryTypeImportCell, TargetKind, VisibilityIndex, VisibleMemberResolution,
-    anonymous_aggregate_owner, c_offsetof_member_parts, canonical_cpp_scope_components,
-    cast_expression_type_node, constructor_style_local_declaration, cpp_binding_parts,
-    cpp_callable_arity, cpp_field_expression_receiver, cpp_template_reference_arguments,
-    cpp_type_name_components, declaration_declarator, declarator_name_node,
-    designated_initializer_owner, extract_variable_name, first_type_child,
+    CallArityEvidence, CppTemplateResolutionError, DesignatedInitializerOwner,
+    EnclosingMemberOwnerResolution, LexicalCallableValueResolution, LexicalTypeResolution,
+    OrdinaryMacroReferenceResolution, OrdinaryTypeImportCell, TargetKind, VisibilityIndex,
+    VisibleMemberResolution, anonymous_aggregate_owner, c_offsetof_member_parts,
+    canonical_cpp_scope_components, cast_expression_type_node, constructor_style_local_declaration,
+    cpp_binding_parts, cpp_callable_arity, cpp_field_expression_receiver, cpp_member_call_callee,
+    cpp_template_reference_arguments, cpp_type_name_components, declaration_declarator,
+    declarator_name_node, designated_initializer_owner, extract_variable_name, first_type_child,
     function_local_type_resolution, function_terminal_node, has_ancestor_kind,
     infer_cpp_initializer_binding, infer_cpp_initializer_type,
     initialized_type_declaration_with_cast, is_c_offsetof_member_node,
@@ -63,6 +63,7 @@ use crate::graph::resolver::{
 };
 use crate::graph::syntax::receiver_is_self_like;
 use crate::graph::syntax::{object_macro_replacement_type_references, qualified_callable_value};
+use brokk_bifrost_core::analyzer::model::CodeUnitType;
 use brokk_bifrost_core::analyzer::tree_walk::{TreeWalkAction, walk_tree_iterative};
 use brokk_bifrost_core::analyzer::usages::common::same_node;
 use brokk_bifrost_core::analyzer::usages::inverted_edges::{
@@ -71,7 +72,7 @@ use brokk_bifrost_core::analyzer::usages::inverted_edges::{
 use brokk_bifrost_core::analyzer::usages::local_inference::{
     LocalInferenceConfig, LocalInferenceEngine,
 };
-use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
+use brokk_bifrost_core::analyzer::{CodeUnit, Language, ProjectFile};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -162,6 +163,42 @@ impl CppScan<'_> {
             start,
             end,
         );
+    }
+
+    fn record_unresolved_bare_call(
+        &mut self,
+        name: &str,
+        terminal: Node<'_>,
+        call: Node<'_>,
+        evidence: CallArityEvidence,
+    ) {
+        if self.analyzer.reference_uses_c_semantics(self.file) {
+            return;
+        }
+        for candidate in self
+            .analyzer
+            .index
+            .lookup_candidates_by_identifier_for_language(Language::Cpp, name)
+        {
+            if candidate.kind() == CodeUnitType::Function
+                && self
+                    .visibility
+                    .callable_arity_at_reference(
+                        &self.analyzer,
+                        self.file,
+                        &candidate,
+                        call.start_byte(),
+                    )
+                    .is_none_or(|arity| evidence.accepts(arity) != Some(false))
+            {
+                self.edges.record_unproven(
+                    self.input,
+                    candidate.fq_name(),
+                    terminal.start_byte(),
+                    terminal.end_byte(),
+                );
+            }
+        }
     }
 
     fn record_unproven(&mut self, name: &str, node: Node<'_>) {
@@ -439,7 +476,24 @@ fn record_reference(
             // A `X::m(..)` static/scoped call appears as a `qualified_identifier`
             // function: resolve the `X` qualifier as a type and emit `Owner.m`.
             if let Some(function) = scoped_free_function(node, ctx) {
-                ctx.record(function.fq_name(), function_terminal_node(node));
+                let call = node.parent().expect("scoped call has a parent");
+                let evidence = ctx
+                    .visibility
+                    .call_arity_evidence(ctx.file, call, ctx.source);
+                if !matches!(evidence, CallArityEvidence::AtLeast(_))
+                    || scoped_call_owner(node, ctx).is_some()
+                    || ctx
+                        .visibility
+                        .callable_arity_at_reference(
+                            &ctx.analyzer,
+                            ctx.file,
+                            &function,
+                            call.start_byte(),
+                        )
+                        .is_none_or(|arity| evidence.accepts(arity) != Some(false))
+                {
+                    ctx.record(function.fq_name(), function_terminal_node(node));
+                }
                 return;
             }
             if let Some(call) = node.parent().filter(|parent| {
@@ -1093,11 +1147,56 @@ fn record_call(node: Node<'_>, ctx: &mut CppScan<'_>, bindings: &LocalInferenceE
     let Some(function) = node.child_by_field_name("function") else {
         return;
     };
-    let Some(call_arity) = ctx
+    let function = cpp_member_call_callee(function);
+    let evidence = ctx
         .visibility
-        .call_arity_evidence(ctx.file, node, ctx.source)
-        .exact()
-    else {
+        .call_arity_evidence(ctx.file, node, ctx.source);
+    let Some(call_arity) = evidence.exact() else {
+        if matches!(evidence, CallArityEvidence::AtLeast(_))
+            && (matches!(function.kind(), "identifier" | "template_function")
+                || function.kind() == "qualified_identifier"
+                    && scoped_call_owner(function, ctx).is_none())
+        {
+            let terminal = function
+                .child_by_field_name("field")
+                .or_else(|| function.child_by_field_name("name"))
+                .unwrap_or(function);
+            let analyzer = ctx.analyzer;
+            let visibility = ctx.visibility;
+            let file = ctx.file;
+            ctx.edges.record_unproven_name_filtered(
+                ctx.input,
+                node_text(terminal, ctx.source),
+                terminal.start_byte(),
+                terminal.end_byte(),
+                |fqn| {
+                    let mut declarations = analyzer.definitions(fqn).peekable();
+                    if declarations.peek().is_none() {
+                        return true;
+                    }
+                    declarations.any(|candidate| {
+                        !candidate.is_function()
+                            || visibility
+                                .callable_arity_at_reference(
+                                    &analyzer,
+                                    file,
+                                    &candidate,
+                                    node.start_byte(),
+                                )
+                                .is_none_or(|arity| evidence.accepts(arity) != Some(false))
+                    })
+                },
+            );
+            if matches!(function.kind(), "identifier" | "template_function") {
+                ctx.record_unresolved_bare_call(
+                    node_text(terminal, ctx.source),
+                    terminal,
+                    node,
+                    evidence,
+                );
+            }
+            return;
+        }
         let name_node = function
             .child_by_field_name("field")
             .or_else(|| function.child_by_field_name("name"))
@@ -1269,13 +1368,36 @@ fn record_call(node: Node<'_>, ctx: &mut CppScan<'_>, bindings: &LocalInferenceE
                         ctx.record(unit.fq_name(), function);
                     }
                 }
-                BareCallTargetResolution::UnprovenFreeFunctions(_)
-                | BareCallTargetResolution::CallableShadow
-                | BareCallTargetResolution::Ambiguous => {}
-                BareCallTargetResolution::Missing => {}
+                BareCallTargetResolution::UnprovenFreeFunctions(units)
+                    if units.iter().any(|unit| {
+                        ctx.visibility
+                            .callable_arity_at_reference(
+                                &ctx.analyzer,
+                                ctx.file,
+                                unit,
+                                node.start_byte(),
+                            )
+                            .is_none()
+                    }) =>
+                {
+                    for unit in units {
+                        ctx.edges.record_unproven(
+                            ctx.input,
+                            unit.fq_name(),
+                            terminal.start_byte(),
+                            terminal.end_byte(),
+                        );
+                    }
+                }
+                BareCallTargetResolution::CallableShadow
+                | BareCallTargetResolution::Ambiguous
+                | BareCallTargetResolution::Missing => {
+                    ctx.record_unresolved_bare_call(name, terminal, node, evidence);
+                }
+                BareCallTargetResolution::UnprovenFreeFunctions(_) => {}
             }
             // Direct/self member calls are intentionally omitted above; unique inherited
-            // callable owners are recorded, while an unresolved bare name adds no edge.
+            // callable owners are recorded and unresolved bare calls remain unproven.
         }
         _ => {}
     }

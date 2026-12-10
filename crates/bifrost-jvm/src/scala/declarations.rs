@@ -216,8 +216,9 @@ pub fn parse_scala_file(
                 .expect("complete Scala structural collection");
             let mut sink = structural.role_sink(visitor.collector);
             SCALA_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
+            let parts = sink.into_parts();
             structural
-                .accept_roles(id, sink.into_parts())
+                .accept_roles(id, parts)
                 .expect("complete Scala structural roles");
             parent = Some(id);
         }

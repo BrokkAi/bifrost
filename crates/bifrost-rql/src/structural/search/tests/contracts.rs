@@ -12,6 +12,7 @@ fn diagnostic(
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
+        undecided_call_sites: Default::default(),
         uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
             brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
@@ -22,7 +23,9 @@ fn diagnostic(
         impact,
         branch: Vec::new(),
         language: "workspace",
-        message: "prose deliberately carries no classification words".to_string(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "prose deliberately carries no classification words",
+        ),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
         step_index: None,
@@ -32,21 +35,12 @@ fn diagnostic(
     })
 }
 
-/// Issue #2523. Without a per-dimension table the executor must keep pricing
-/// homogeneous retained-row lanes against half of `max_retained_bytes`, split
-/// across the row dimensions. With a table the caller has priced the lanes
-/// itself against its own ledger, and the estimate must not narrow them.
+/// Row ceilings are independent of the byte reservation, which prices actual allocations.
 #[test]
-#[brokk_bifrost_test_macros::hardwon(
-    "#2523: retained-byte estimates narrowed caller-priced semantic row limits"
-)]
-fn a_per_dimension_row_table_overrides_the_retained_byte_estimate() {
+fn row_limits_are_not_derived_from_retained_byte_estimates() {
     let defaults = CodeQuerySemanticLimits::default();
     let estimated = semantic::semantic_budget_limits(defaults);
-    assert!(
-        estimated.program_points < defaults.max_rows_per_dimension,
-        "the fixed defaults must exercise the estimate: {estimated:?}"
-    );
+    assert_eq!(estimated.program_points, defaults.max_rows_per_dimension);
 
     let requested = defaults.max_rows_per_dimension;
     let published = semantic::semantic_budget_limits(CodeQuerySemanticLimits {
@@ -294,6 +288,7 @@ fn shared_provenance_and_diagnostic_presentation_preserves_order_and_deduplicate
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
+        undecided_call_sites: Default::default(),
         uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
         related: Vec::new(),
@@ -302,7 +297,7 @@ fn shared_provenance_and_diagnostic_presentation_preserves_order_and_deduplicate
         impact: CodeQueryDiagnosticImpact::Advisory,
         branch: vec![1, 0],
         language: "typescript",
-        message: "broad query".to_string(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("broad query"),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
         step_index: None,
@@ -521,10 +516,15 @@ fn semantic_result_contracts_serialize_render_and_retain_source_evidence() {
             provenance: Vec::new(),
             decorated_parameter: None,
             call_path_evidence: None,
+            source_occurrence: None,
             runtime_keyed_read: None,
         }
     };
     let detailed = DetailedCodeQueryResult {
+        terminal_event_certificate: None,
+        dispatch_event_certificate: None,
+        gap_receipt: GapReceipt::NoGap,
+        gap_sites: Default::default(),
         result,
         work: CodeQueryExecutionWork {
             pipeline_rows: 3,
@@ -560,6 +560,7 @@ fn semantic_result_contracts_serialize_render_and_retain_source_evidence() {
                 &edge_id,
             ),
         ],
+        output_admission: None,
         profile: None,
         semantic_receipt: None,
         depth_answers: Vec::new(),
@@ -937,7 +938,7 @@ fn outbound_uses_omission_codes_preserve_evidence_and_skip_certified_nonreferenc
         inventory_evidence: Some(crate::analyzer::store::resolution_operation::ReferenceInventoryCompleteness::Unavailable),
         incomplete_evidence: Some(crate::analyzer::usages::get_definition::DefinitionLookupEvidence {
             completion: crate::analyzer::resolution::ResolutionCompletion::Complete,
-            snapshot_stops: Vec::new(),
+            snapshot_stops: Vec::new(), frozen_reasons: Vec::new(),
             reasons: vec![crate::analyzer::usages::get_definition::DefinitionLookupReason::UnknownActivation],
         }),
         modeled_definitions: Vec::new(),
@@ -972,7 +973,7 @@ fn outbound_uses_omission_codes_preserve_evidence_and_skip_certified_nonreferenc
         },
     ];
     outcomes.extend(additional);
-    let mut grouped = group_outbound_lookup_candidates(outcomes);
+    let mut grouped = group_outbound_lookup_candidates(outcomes, &file, |_| None);
 
     assert_eq!(grouped.omitted_sites, 5);
     assert_eq!(grouped.ambiguous_sites, 2);
@@ -1056,6 +1057,301 @@ fn outbound_uses_omission_codes_preserve_evidence_and_skip_certified_nonreferenc
         CodeQueryCompletion::Incomplete { codes }
             if codes == vec![CodeQueryDiagnosticCode::UsesCandidateUnavailable, CodeQueryDiagnosticCode::UsesCandidateIncomplete, CodeQueryDiagnosticCode::UsesCandidateUnresolved, CodeQueryDiagnosticCode::UsesReferenceProjectionMissing, CodeQueryDiagnosticCode::UsesDefinitionProjectionMissing, CodeQueryDiagnosticCode::UsesInverseUnconfirmed, CodeQueryDiagnosticCode::UsesIndexedSourceUnavailable, CodeQueryDiagnosticCode::UsesTargetRangeUnavailable]
     ));
+}
+
+/// One file with a file scope over bytes 0..200, `outer` over 0..100, and
+/// `outer.inner`, a nested declaration, over 40..80. Each lookup names a
+/// one-byte reference and, when it resolved to one, a one-byte lexical binder.
+struct LexicalOwnershipFixture {
+    file: ProjectFile,
+    owners: [(std::ops::Range<usize>, CodeUnit); 3],
+}
+
+impl LexicalOwnershipFixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join("bifrost-outbound-lexical-ownership");
+        let file = ProjectFile::new(root, "src/App.cs");
+        let owners = [
+            (0..200, CodeUnit::file_scope(file.clone())),
+            (
+                0..100,
+                CodeUnit::new(file.clone(), CodeUnitType::Function, "", "outer"),
+            ),
+            (
+                40..80,
+                CodeUnit::new(file.clone(), CodeUnitType::Function, "", "outer.inner"),
+            ),
+        ];
+        Self { file, owners }
+    }
+
+    fn owner_of(&self, range: &Range) -> Option<CodeUnit> {
+        self.owners
+            .iter()
+            .filter(|(span, _)| span.start <= range.start_byte && range.end_byte <= span.end)
+            .min_by_key(|(span, _)| span.len())
+            .map(|(_, unit)| unit.clone())
+    }
+
+    fn lookup(
+        &self,
+        status: DefinitionLookupStatus,
+        reference: usize,
+        binder: Option<(crate::analyzer::DeclarationKind, usize, Option<ProjectFile>)>,
+    ) -> DefinitionLookupOutcome {
+        let byte = |start: usize| Range {
+            start_byte: start,
+            end_byte: start + 1,
+            start_line: 1,
+            end_line: 1,
+        };
+        DefinitionLookupOutcome {
+            selected_sites: Vec::new(),
+            inventory_evidence: None,
+            incomplete_evidence: None,
+            modeled_definitions: Vec::new(),
+            status,
+            reference: Some(ResolvedReferenceSite {
+                path: "src/App.cs".to_string(),
+                text: "x".to_string(),
+                range: byte(reference),
+                focus_start_byte: reference,
+                focus_end_byte: reference + 1,
+            }),
+            definitions: Vec::new(),
+            lexical_definition: binder.map(|(kind, binder, source_file)| {
+                crate::analyzer::resolution::lexical_definition::LexicalDefinition {
+                    source_file,
+                    identifier: "x".to_string(),
+                    kind,
+                    name_range: byte(binder),
+                    declaration_range: byte(binder),
+                }
+            }),
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#12255: uses counted every parameter and local read as an omitted definition projection"
+)]
+fn outbound_uses_skip_parameters_and_locals_of_the_reference_declaration() {
+    use crate::analyzer::DeclarationKind;
+    let fixture = LexicalOwnershipFixture::new();
+    let resolved = DefinitionLookupStatus::Resolved;
+    let grouped = group_outbound_lookup_candidates(
+        vec![
+            // `outer` reads its own parameter, and `inner` its own local.
+            fixture.lookup(resolved, 30, Some((DeclarationKind::Parameter, 10, None))),
+            fixture.lookup(
+                resolved,
+                60,
+                Some((DeclarationKind::LocalVariable, 50, None)),
+            ),
+            // A binder that names this file as its defining file is still local.
+            fixture.lookup(
+                resolved,
+                31,
+                Some((
+                    DeclarationKind::LambdaParameter,
+                    11,
+                    Some(fixture.file.clone()),
+                )),
+            ),
+            fixture.lookup(DefinitionLookupStatus::NotAReference, 32, None),
+        ],
+        &fixture.file,
+        |range| fixture.owner_of(range),
+    );
+
+    assert_eq!(
+        grouped.skipped,
+        vec![
+            OutboundSkippedSite {
+                range: Some((30, 31)),
+                reason: OutboundSkipReason::OwnLexicalBinding(DeclarationKind::Parameter),
+            },
+            OutboundSkippedSite {
+                range: Some((60, 61)),
+                reason: OutboundSkipReason::OwnLexicalBinding(DeclarationKind::LocalVariable),
+            },
+            OutboundSkippedSite {
+                range: Some((31, 32)),
+                reason: OutboundSkipReason::OwnLexicalBinding(DeclarationKind::LambdaParameter),
+            },
+            OutboundSkippedSite {
+                range: Some((32, 33)),
+                reason: OutboundSkipReason::NotAReference,
+            },
+        ]
+    );
+    assert_eq!(grouped.omitted_sites, 0);
+    assert!(grouped.omissions.is_empty(), "{:?}", grouped.omissions);
+    assert_eq!(grouped.ambiguous_sites, 0);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#12255: only complete bindings of the reference's own declaration may leave the omissions"
+)]
+fn outbound_uses_keep_omissions_for_lexical_bindings_not_proven_internal() {
+    use crate::analyzer::DeclarationKind;
+    let fixture = LexicalOwnershipFixture::new();
+    let other_file = ProjectFile::new(fixture.file.root().to_path_buf(), "src/Macros.h");
+    let resolved = DefinitionLookupStatus::Resolved;
+    let local = |binder| Some((DeclarationKind::LocalVariable, binder, None));
+    let grouped = group_outbound_lookup_candidates(
+        vec![
+            // Ambiguous and incomplete lexical resolutions.
+            fixture.lookup(DefinitionLookupStatus::Ambiguous, 30, local(10)),
+            fixture.lookup(DefinitionLookupStatus::Incomplete, 31, local(11)),
+            // A binder from another file: a macro parameter defined elsewhere.
+            fixture.lookup(
+                resolved,
+                32,
+                Some((DeclarationKind::Parameter, 12, Some(other_file))),
+            ),
+            // An import alias and a field are not parameters or locals.
+            fixture.lookup(resolved, 33, Some((DeclarationKind::ImportAlias, 13, None))),
+            fixture.lookup(resolved, 34, Some((DeclarationKind::Field, 14, None))),
+            // `inner` reads a local of `outer`: a captured outer local.
+            fixture.lookup(resolved, 60, local(15)),
+            // A file-scope read of a file-scope local has no owning declaration.
+            fixture.lookup(resolved, 150, local(120)),
+        ],
+        &fixture.file,
+        |range| fixture.owner_of(range),
+    );
+
+    assert!(grouped.skipped.is_empty(), "{:?}", grouped.skipped);
+    assert_eq!(grouped.omitted_sites, 7);
+    assert_eq!(grouped.ambiguous_sites, 1);
+    assert!(!grouped.ambiguous_candidates_complete);
+    let ranges = |code| {
+        grouped.omissions[&code]
+            .iter()
+            .map(|site| site.range)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        grouped.omissions.keys().copied().collect::<Vec<_>>(),
+        vec![
+            CodeQueryDiagnosticCode::UsesCandidateIncomplete,
+            CodeQueryDiagnosticCode::UsesDefinitionProjectionMissing,
+        ]
+    );
+    assert_eq!(
+        ranges(CodeQueryDiagnosticCode::UsesCandidateIncomplete),
+        vec![Some((31, 32))]
+    );
+    assert_eq!(
+        ranges(CodeQueryDiagnosticCode::UsesDefinitionProjectionMissing),
+        vec![
+            Some((30, 31)),
+            Some((32, 33)),
+            Some((33, 34)),
+            Some((34, 35)),
+            Some((60, 61)),
+            Some((150, 151)),
+        ]
+    );
+    assert!(
+        grouped.omissions[&CodeQueryDiagnosticCode::UsesDefinitionProjectionMissing]
+            .iter()
+            .all(|site| matches!(
+                site.evidence,
+                UsesOmissionEvidence::DefinitionProjectionMissing
+            ))
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#12255: only a resolved own binding with complete evidence may leave the omissions"
+)]
+fn outbound_uses_skip_own_binding_requires_complete_evidence() {
+    use crate::analyzer::DeclarationKind;
+    use crate::analyzer::resolution::{ResolutionCompletion, ResolutionIncompleteReason};
+    use crate::analyzer::usages::get_definition::{
+        DefinitionLookupEvidence, DefinitionLookupReason,
+    };
+    let fixture = LexicalOwnershipFixture::new();
+    let resolved = DefinitionLookupStatus::Resolved;
+
+    // A resolved own parameter carrying a complete, empty evidence receipt:
+    // the shape Rust supplies for most own bindings.
+    let mut complete = fixture.lookup(resolved, 30, Some((DeclarationKind::Parameter, 10, None)));
+    complete.incomplete_evidence = Some(DefinitionLookupEvidence {
+        completion: ResolutionCompletion::Complete,
+        reasons: Vec::new(),
+        snapshot_stops: Vec::new(),
+        frozen_reasons: Vec::new(),
+    });
+    // The same own local with an incomplete completion keeps its omission.
+    let mut incomplete = fixture.lookup(
+        resolved,
+        31,
+        Some((DeclarationKind::LocalVariable, 11, None)),
+    );
+    incomplete.incomplete_evidence = Some(DefinitionLookupEvidence {
+        completion: ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
+        reasons: Vec::new(),
+        snapshot_stops: Vec::new(),
+        frozen_reasons: Vec::new(),
+    });
+    // A complete completion that still records a reason keeps its omission.
+    let mut reasoned = fixture.lookup(
+        resolved,
+        32,
+        Some((DeclarationKind::LocalVariable, 12, None)),
+    );
+    reasoned.incomplete_evidence = Some(DefinitionLookupEvidence {
+        completion: ResolutionCompletion::Complete,
+        reasons: vec![DefinitionLookupReason::UnknownActivation],
+        snapshot_stops: Vec::new(),
+        frozen_reasons: Vec::new(),
+    });
+    // A binding an activated semantic model also claims keeps its omission:
+    // the lexical binding is not the only definition the resolution proved.
+    let mut modeled = fixture.lookup(
+        resolved,
+        33,
+        Some((DeclarationKind::LocalVariable, 13, None)),
+    );
+    modeled.modeled_definitions = vec![std::sync::Arc::new(
+        brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::class(
+            "Fixture.Modeled",
+            "csharp",
+        ),
+    )];
+
+    let grouped = group_outbound_lookup_candidates(
+        vec![complete, incomplete, reasoned, modeled],
+        &fixture.file,
+        |range| fixture.owner_of(range),
+    );
+
+    assert_eq!(
+        grouped.skipped,
+        vec![OutboundSkippedSite {
+            range: Some((30, 31)),
+            reason: OutboundSkipReason::OwnLexicalBinding(DeclarationKind::Parameter),
+        }]
+    );
+    assert_eq!(grouped.omitted_sites, 3);
+    assert_eq!(
+        grouped.omissions.keys().copied().collect::<Vec<_>>(),
+        vec![CodeQueryDiagnosticCode::UsesDefinitionProjectionMissing]
+    );
+    assert_eq!(
+        grouped.omissions[&CodeQueryDiagnosticCode::UsesDefinitionProjectionMissing]
+            .iter()
+            .map(|site| site.range)
+            .collect::<Vec<_>>(),
+        vec![Some((31, 32)), Some((32, 33)), Some((33, 34))]
+    );
 }
 
 #[test]
@@ -1258,6 +1554,49 @@ fn call_declaration_projection_reports_retained_file_scope_target_as_omitted() {
 }
 
 #[test]
+fn reference_proof_filter_records_only_unproven_omissions() {
+    let file = ProjectFile::new(std::env::temp_dir(), "filtered-reference.ts");
+    let unit = CodeUnit::new(file.clone(), CodeUnitType::Function, "", "target");
+    let mut hit = ReferenceHit {
+        file,
+        range: Range {
+            start_byte: 0,
+            end_byte: 1,
+            start_line: 1,
+            end_line: 1,
+        },
+        enclosing_unit: unit.clone(),
+        resolved: unit,
+        kind: brokk_bifrost_core::analyzer::usages::model::facets_from_classified(None),
+        confidence: 1_000_000,
+        usage_kind: UsageHitKind::Reference,
+        proof: UsageProof::Unproven,
+    };
+    let mut filter = ReferenceTraversalFilter {
+        proof: Some(UsageProof::Proven),
+        ..Default::default()
+    };
+    let mut unknown = false;
+    assert!(!relations::reference_hit_matches(
+        &hit,
+        &filter,
+        &mut Vec::new(),
+        Some(&mut unknown)
+    ));
+    assert!(unknown);
+    hit.proof = UsageProof::Proven;
+    filter.proof = Some(UsageProof::Unproven);
+    unknown = false;
+    assert!(!relations::reference_hit_matches(
+        &hit,
+        &filter,
+        &mut Vec::new(),
+        Some(&mut unknown)
+    ));
+    assert!(!unknown, "excluding a proven opposite proof is decisive");
+}
+
+#[test]
 fn outbound_uses_projection_reports_unindexed_target_and_suppresses_advisory() {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical temp dir");
@@ -1314,6 +1653,7 @@ fn outbound_uses_projection_reports_unindexed_target_and_suppresses_advisory() {
         None,
         &mut diagnostics,
         &mut None,
+        None,
     );
 
     assert!(expansions.is_empty());
@@ -1465,6 +1805,7 @@ fn m3_inbound_reference_distinguishes_missing_real_owner_from_file_scope() {
         8,
         None,
         &mut None,
+        None,
     );
 
     assert!(expansions.is_empty());
@@ -1503,6 +1844,7 @@ fn m3_inbound_reference_distinguishes_missing_real_owner_from_file_scope() {
         8,
         None,
         &mut None,
+        None,
     );
 
     assert!(expansions.is_empty());
@@ -1544,11 +1886,15 @@ fn m3_inbound_reference_bounded_samples_remain_positive_and_incomplete() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "a1ec380c6493: missing declaration ranges were certified as content gaps"
+)]
 fn enclosing_declaration_index_retains_exact_owner_and_reports_missing_real_range() {
-    let root = std::env::temp_dir().join("bifrost-enclosing-declaration-completeness");
-    let file = ProjectFile::new(root, "src/app.ts");
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical temp dir");
+    let file = ProjectFile::new(root.clone(), "src/app.ts");
     let exact = CodeUnit::new(file.clone(), CodeUnitType::Function, "", "exact");
-    let missing = CodeUnit::new(file, CodeUnitType::Function, "", "missing");
+    let missing = CodeUnit::new(file.clone(), CodeUnitType::Function, "", "missing");
     let exact_range = Range {
         start_byte: 0,
         end_byte: 20,
@@ -1565,34 +1911,103 @@ fn enclosing_declaration_index_retains_exact_owner_and_reports_missing_real_rang
     index.retain(exact.clone(), [exact_range]);
     index.retain(missing, std::iter::empty());
     index.sort();
-
-    let retained = index.enclosing(seed_range).expect("exact owner survives");
-
-    assert_eq!(retained.unit, exact);
-    assert!(index.projection_omitted);
-    let mut diagnostics = Vec::new();
-    append_semantic_omission_diagnostics(
-        &mut diagnostics,
-        &QueryStep::EnclosingDecl,
-        BTreeMap::from([(
-            (
-                Language::TypeScript,
-                "a real declaration in the seed file had no exact indexed range",
-            ),
-            1,
-        )]),
+    assert_eq!(
+        index.enclosing(seed_range).expect("candidate owner").unit,
+        exact
     );
-    assert!(matches!(
-        CodeQueryResult {
-            depth_bound_status: None,
-            session_subset: None,
-            results: Vec::new(),
-            truncated: index.projection_omitted,
-            diagnostics: diagnostics.into(),
-        }
-        .completion(),
-        CodeQueryCompletion::Incomplete { .. }
-    ));
+    assert!(index.projection_omitted);
+    let analyzer = TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript));
+    let _scope = AnalyzerQueryScope::new(&analyzer);
+    let (_, incompleteness) = enclosing_declaration_gap(&analyzer, &file, &index)
+        .expect("missing ranges leave the owner unknown");
+    assert_eq!(
+        incompleteness,
+        Incompleteness::Operational(DiagnosticExecutionCause::Provider)
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "a1ec380c6493: owner omissions duplicated per row, lost file scope and exceeded prose bounds"
+)]
+fn enclosing_declaration_omission_is_scoped_bounded_and_once_per_file() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical temp dir");
+    let path = format!("{}app.ts", format!("{}/", "a".repeat(200)).repeat(20));
+    let file = ProjectFile::new(root.clone(), &path);
+    let range = Range {
+        start_byte: 0,
+        end_byte: 1,
+        start_line: 1,
+        end_line: 1,
+    };
+    let value = PipelineValue::ReferenceSite(Box::new(ReferenceSiteValue {
+        file: file.clone(),
+        range,
+        target: DeclarationValue::new(
+            CodeUnit::new(file, CodeUnitType::Function, "", "target"),
+            range,
+        ),
+        enclosing: None,
+        usage_kind: UsageHitKind::Reference,
+        proof: UsageProof::Proven,
+        reference_facets: brokk_bifrost_core::analyzer::usages::model::facets_from_classified(None),
+    }));
+    let analyzer = TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript));
+    let _scope = AnalyzerQueryScope::new(&analyzer);
+    let mut diagnostics = Vec::new();
+    let mut declarations = HashMap::default();
+    for _ in 0..3 {
+        assert!(
+            enclosing_declaration_of_located_row(
+                &analyzer,
+                &value,
+                &mut declarations,
+                &mut diagnostics,
+            )
+            .is_none()
+        );
+    }
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        diagnostics[0].withheld_rows_path.as_deref(),
+        Some(path.as_str())
+    );
+    assert_eq!(
+        diagnostics[0].incompleteness,
+        Incompleteness::Operational(DiagnosticExecutionCause::Provider)
+    );
+    assert!(
+        diagnostics[0].message.len()
+            <= brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES
+    );
+}
+
+#[test]
+fn exact_candidates_scan_the_equal_width_band_and_deduplicate() {
+    let file = ProjectFile::new(std::env::temp_dir(), "src/lib.rs");
+    let unit = |name| CodeUnit::new(file.clone(), CodeUnitType::Function, "", name);
+    let range = Range {
+        start_byte: 10,
+        end_byte: 20,
+        start_line: 1,
+        end_line: 1,
+    };
+    let other = Range {
+        start_byte: 30,
+        end_byte: 40,
+        start_line: 1,
+        end_line: 1,
+    };
+    let mut index = EnclosingDeclarationIndex::default();
+    index.retain(unit("a"), [range, range]);
+    index.retain(unit("b"), [other]);
+    index.retain(unit("c"), [range]);
+    index.sort();
+    let candidates = index.exact_candidates(range);
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().any(|value| value.unit == unit("a")));
+    assert!(candidates.iter().any(|value| value.unit == unit("c")));
 }
 
 #[test]
@@ -1871,7 +2286,7 @@ fn final_diagnostic_dedup_preserves_every_field_and_first_occurrence() {
     other.language = "java";
     variants.push(other);
     let mut other = base.clone();
-    other.message.push_str(" distinct");
+    other.message = brokk_bifrost_core::bounded_prose!("{} distinct", other.message);
     variants.push(other);
     let source = CodeQuerySourceSpan {
         path: "src/a.js".to_string(),
@@ -2022,7 +2437,8 @@ fn native_call_relation_budget_causes_survive_diagnostic_mapping() {
     "#14199: selected call diagnostics lost per-reason producer causes"
 )]
 fn native_call_read_causes_survive_public_identity_collapse() {
-    let owner = brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024);
+    let owner =
+        brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
     use brokk_bifrost_analysis::analyzer::QueryReadIncomplete as Read;
     use brokk_bifrost_analysis::analyzer::resolution::{
         ResolutionCompletion, ResolutionIncompleteReason as Native, SemanticId,
@@ -2089,8 +2505,10 @@ fn native_call_read_causes_survive_public_identity_collapse() {
             Read::Cancelled,
             Read::SemanticEvidenceUnavailable("provider has no certificate".into()),
             Read::ProofStopped {
-                reason: "receiver limit",
-                cause: Some(DiagnosticExecutionCause::Budget),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "receiver limit",
+                ),
+                scope: Read::GLOBAL_STOP,
             },
         ],
         &owner,
@@ -2138,8 +2556,10 @@ fn native_call_read_causes_survive_public_identity_collapse() {
         ),
         (
             Read::ProofStopped {
-                reason: "work limit",
-                cause: Some(DiagnosticExecutionCause::Budget),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "work limit",
+                ),
+                scope: Read::GLOBAL_STOP,
             },
             Incompleteness::Operational(DiagnosticExecutionCause::Budget),
         ),
@@ -2149,8 +2569,10 @@ fn native_call_read_causes_survive_public_identity_collapse() {
         ),
         (
             Read::ProofStopped {
-                reason: "unaudited",
-                cause: None,
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    "unaudited",
+                ),
+                scope: Read::GLOBAL_STOP,
             },
             Incompleteness::Operational(DiagnosticExecutionCause::Provider),
         ),
@@ -2186,7 +2608,8 @@ fn native_call_read_causes_survive_public_identity_collapse() {
     "#14199: bounded diagnostic collisions dropped sibling read provenance"
 )]
 fn normalized_call_diagnostics_keep_omitted_read_provenance() {
-    let owner = brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024);
+    let owner =
+        brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
     use brokk_bifrost_analysis::analyzer::QueryReadIncomplete as Read;
     use brokk_bifrost_analysis::analyzer::usages::call_relations::{
         CallRelationCompletion, CallRelationDiagnostic, CallRelationDiagnosticPayload as Payload,
@@ -2340,7 +2763,9 @@ fn certified_call_gap_survives_query_finalization() {
                 vec![Read::SemanticEvidenceGap(
                     "complete snapshot certificate".into(),
                 )],
-                &brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+                    1024 * 1024,
+                ),
             );
             rows.diagnostics
                 .push(super::super::relations::map_call_relation_diagnostic(
@@ -2379,6 +2804,7 @@ fn certified_call_gap_survives_query_finalization() {
         None,
         None,
         EdgeTraversalCache::default(),
+        OwnerProofEligibility::QueryResult,
         CertifiedGap,
     );
     assert_eq!(detailed.result.results.len(), 1);
@@ -2393,4 +2819,95 @@ fn certified_call_gap_survives_query_finalization() {
     ));
     let serialized = serde_json::to_value(&detailed.result).unwrap();
     assert_eq!(serialized["diagnostics"][0]["incompleteness"], "content");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16074: a per-site resolution stop could outrank a global stop in the completion key"
+)]
+fn a_global_stop_keeps_its_code_beside_a_per_site_stop() {
+    use brokk_bifrost_analysis::analyzer::{ProofStopScope, QueryReadIncomplete};
+    let site = QueryReadIncomplete::ProofStopped {
+        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget("exceeded"),
+        scope: ProofStopScope::PerSiteResolutionLimit,
+    };
+    let globals = [
+        (
+            QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "exceeded",
+                ),
+                scope: ProofStopScope::Global,
+            },
+            CodeQueryDiagnosticCode::ExecutionBudgetExhausted,
+        ),
+        (
+            QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "syntax_preparation_deadline",
+                ),
+                scope: ProofStopScope::Global,
+            },
+            CodeQueryDiagnosticCode::ExecutionBudgetExhausted,
+        ),
+        (
+            QueryReadIncomplete::Cancelled,
+            CodeQueryDiagnosticCode::Cancelled,
+        ),
+    ];
+    for (global, expected) in globals {
+        for order in [
+            [site.clone(), global.clone()],
+            [global.clone(), site.clone()],
+        ] {
+            let mut diagnostics = Vec::new();
+            super::super::fold_query_read_incompleteness(&mut diagnostics, order);
+            let codes = diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>();
+            // The probe stops on any budget or cancellation diagnostic that is
+            // not the per-site code.
+            assert!(codes.contains(&expected), "{global:?}: {codes:?}");
+            assert!(
+                codes.contains(&CodeQueryDiagnosticCode::ResolutionBudgetExhausted),
+                "{global:?}: {codes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#19080: unowned Rust reverse caller was classified as a provider stop"
+)]
+fn rust_unowned_reverse_caller_is_content_and_other_causes_remain_operational() {
+    use crate::analyzer::usages::call_relations::{
+        CallRelationDiagnostic, CallRelationDiagnosticPayload as Payload,
+        CallRelationInventoryReason as Reason,
+    };
+    use brokk_bifrost_rql::{DiagnosticExecutionCause, Incompleteness};
+    let diagnostic = |reason| {
+        CallRelationDiagnostic::analysis_failed(
+            Payload::RustInventoryIncomplete {
+                target: "probe.target".into(),
+                reason,
+            },
+            "probe.target".into(),
+            "inventory".into(),
+        )
+    };
+    let content = super::super::relations::map_call_relation_diagnostic(
+        "rust",
+        diagnostic(Reason::RustUnownedReverseCaller),
+    );
+    let other = super::super::relations::map_call_relation_diagnostic(
+        "rust",
+        diagnostic(Reason::InverseIndexResolutionIncomplete),
+    );
+    assert_eq!(content.incompleteness, Incompleteness::Content);
+    assert_eq!(
+        other.incompleteness,
+        Incompleteness::Operational(DiagnosticExecutionCause::Provider)
+    );
 }

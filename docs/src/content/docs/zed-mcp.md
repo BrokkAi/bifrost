@@ -78,7 +78,8 @@ focused code-intelligence profile, the corresponding `settings.json` shape is:
             "tools": {
               "search_symbols": true,
               "get_summaries": true,
-              "query_code": true
+              "query_code": true,
+              "query_code_diagnostics": true
             }
           }
         }

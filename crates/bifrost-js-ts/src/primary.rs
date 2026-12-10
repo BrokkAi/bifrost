@@ -15,6 +15,7 @@ use brokk_bifrost_core::analyzer::source_facts::{
 use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollector;
 use brokk_bifrost_core::analyzer::structural::spec::{CompiledKinds, StructuralSpec};
 use brokk_bifrost_core::analyzer::tree_walk::ParentIndex;
+use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
 use brokk_bifrost_core::analyzer::usages::model::ImportKind;
 use brokk_bifrost_core::analyzer::usages::model::{ExportEntry, ExportIndex};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
@@ -143,6 +144,7 @@ impl<'source> JsTsParsedFile<'source> {
                     crate::syntax::slice(receiver.root, self.source_text).to_string();
                 let binding = match self
                     .lexical_bindings
+                    // Undecodable binders retain the existing persisted classification; see #19349.
                     .binding_is_program_at(&receiver_root, receiver.root.start_byte())
                 {
                     Some(true) => JsTsReceiverBinding::Program,
@@ -612,6 +614,10 @@ impl<'source> JsTsParsedFile<'source> {
         )
     }
 
+    pub fn has_module_imports(&self) -> bool {
+        crate::model::module_has_imports(self.generic_imports.len())
+    }
+
     pub fn add_import_syntaxes(&mut self, syntaxes: Vec<crate::imports::JsTsImportSyntax<'_>>) {
         for syntax in syntaxes {
             let import = self.add_import_syntax(syntax);
@@ -695,11 +701,38 @@ impl<'source> JsTsParsedFile<'source> {
         import
     }
 
-    fn add_exports(&mut self, node: Node<'_>, index: ExportIndex) {
+    fn add_exports(&mut self, node: Node<'_>, index: ExportIndex, source: &str) {
         let occurrence = self.source.intern_node(node);
         let mut named: Vec<_> = index.exports_by_name.into_iter().collect();
         named.sort_by(|left, right| left.0.cmp(&right.0));
         for (name, entry) in named {
+            if node.kind() == "export_statement"
+                && node.child_by_field_name("declaration").is_some()
+            {
+                use brokk_bifrost_core::analyzer::structural::materialization::{
+                    ExportForm, MaterializationRecord,
+                };
+                let is_default = crate::model::export_is_default(node, source);
+                let form = match (&entry, is_default) {
+                    (ExportEntry::Local { .. }, false) => Some(ExportForm::Named),
+                    (
+                        ExportEntry::Default {
+                            local_name: Some(_),
+                        },
+                        true,
+                    ) => Some(ExportForm::DefaultNamed),
+                    _ => None,
+                };
+                if let Some(form) = form {
+                    self.parsed
+                        .record_materialization(MaterializationRecord::Export {
+                            range: brokk_bifrost_core::analyzer::tree_walk::node_range(node),
+                            form,
+                            exported_name: name.clone(),
+                            target: None,
+                        });
+                }
+            }
             let kind = match entry {
                 ExportEntry::Local { local_name } => JsTsExportKind::Local { local_name },
                 ExportEntry::Default { local_name } => JsTsExportKind::Default { local_name },
@@ -816,11 +849,7 @@ pub(crate) fn visit_constructor_assigned_fields(
             );
             continue;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        push_named_children_reversed(node, &mut stack);
     }
 }
 
@@ -914,8 +943,9 @@ pub(crate) fn parse_primary_with_lexical_bindings<'source>(
                     spec.extract_with_parent(node, kind, &mut sink, |node| {
                         parsed.declaration_scopes.parent(node)
                     });
+                    let parts = sink.into_parts();
                     structural
-                        .accept_roles(fact, sink.into_parts())
+                        .accept_roles(fact, parts)
                         .expect("JS/TS structural roles are unbounded");
                     Some(fact)
                 } else {
@@ -945,7 +975,7 @@ pub(crate) fn parse_primary_with_lexical_bindings<'source>(
                         &commonjs,
                         &mut exports,
                     );
-                    parsed.add_exports(node, exports);
+                    parsed.add_exports(node, exports, source);
                 }
                 event(
                     &mut parsed,
@@ -1040,6 +1070,24 @@ mod tests {
             crate::javascript::parse_javascript_file(&file, source, &tree)
         } else {
             crate::typescript::parse_typescript_file(&file, source, &tree)
+        }
+    }
+
+    #[test]
+    #[hardwon("#19309: escaped receiver binders were published as unbound")]
+    fn escaped_receiver_binding_is_local() {
+        for extension in ["js", "ts"] {
+            let parsed = parse(r"function f(\u006f) { o.x = 1; }", extension);
+            let facts = parsed.source_facts.unwrap().js_ts.unwrap();
+            assert!(
+                facts
+                    .property_receivers
+                    .iter()
+                    .any(|fact| fact.receiver_root == "o"
+                        && fact.binding == JsTsReceiverBinding::Local),
+                "{extension}: {:?}",
+                facts.property_receivers
+            );
         }
     }
 

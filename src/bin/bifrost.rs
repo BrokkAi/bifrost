@@ -12,6 +12,133 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+// These callbacks are installed before any of the libraries initialize. Keep
+// them in the executable: an embedding process must retain its own allocators.
+#[cfg(not(any(target_env = "msvc", target_os = "android")))]
+fn install_c_allocators() {
+    use std::ffi::{c_char, c_int, c_void};
+    use tikv_jemalloc_sys as je;
+
+    let (mut major, mut minor, mut revision) = (0, 0, 0);
+    // SAFETY: all three pointers refer to writable integers.
+    let result = unsafe { libgit2_sys::git_libgit2_version(&mut major, &mut minor, &mut revision) };
+    assert_eq!(result, 0, "failed to query libgit2 version");
+    assert_eq!(
+        (major, minor),
+        (1, 9),
+        "recheck GitAllocator against git2/sys/alloc.h for this libgit2 version"
+    );
+
+    unsafe extern "C" fn sqlite_malloc(size: c_int) -> *mut c_void {
+        unsafe { je::malloc(size as usize) }
+    }
+    unsafe extern "C" fn sqlite_realloc(ptr: *mut c_void, size: c_int) -> *mut c_void {
+        unsafe { je::realloc(ptr, size as usize) }
+    }
+    unsafe extern "C" fn sqlite_size(ptr: *mut c_void) -> c_int {
+        unsafe { je::malloc_usable_size(ptr) }.min(c_int::MAX as usize) as c_int
+    }
+    unsafe extern "C" fn sqlite_roundup(size: c_int) -> c_int {
+        debug_assert!(size > 0);
+        // SQLite allocates and reallocates exactly the returned size, so it must
+        // never be smaller than the request. nallocx returns 0 when no size class
+        // holds the request, and its class may exceed c_int; keep the request then.
+        let rounded = unsafe { je::nallocx(size as usize, 0) };
+        match c_int::try_from(rounded) {
+            Ok(rounded) if rounded >= size => rounded,
+            _ => size,
+        }
+    }
+    unsafe extern "C" fn sqlite_init(_: *mut c_void) -> c_int {
+        0
+    }
+    unsafe extern "C" fn sqlite_shutdown(_: *mut c_void) {}
+    unsafe extern "C" fn git_malloc(size: usize, _: *const c_char, _: c_int) -> *mut c_void {
+        unsafe { je::malloc(size) }
+    }
+    unsafe extern "C" fn git_realloc(
+        ptr: *mut c_void,
+        size: usize,
+        _: *const c_char,
+        _: c_int,
+    ) -> *mut c_void {
+        unsafe { je::realloc(ptr, size) }
+    }
+    // tree-sitter's parser dereferences what its allocator returns without a
+    // null check, because its default callbacks abort on failure. Keep that
+    // contract: a failed nonzero allocation aborts with Rust's allocation-failure
+    // report, which does not allocate.
+    fn tree_sitter_allocation_failed(size: usize) -> ! {
+        std::alloc::handle_alloc_error(
+            std::alloc::Layout::from_size_align(size, 1).unwrap_or(std::alloc::Layout::new::<u8>()),
+        )
+    }
+    unsafe extern "C" fn tree_sitter_malloc(size: usize) -> *mut c_void {
+        let result = unsafe { je::malloc(size) };
+        if size > 0 && result.is_null() {
+            tree_sitter_allocation_failed(size);
+        }
+        result
+    }
+    unsafe extern "C" fn tree_sitter_calloc(count: usize, size: usize) -> *mut c_void {
+        let result = unsafe { je::calloc(count, size) };
+        if count > 0 && result.is_null() {
+            tree_sitter_allocation_failed(count.saturating_mul(size));
+        }
+        result
+    }
+    unsafe extern "C" fn tree_sitter_realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
+        let result = unsafe { je::realloc(ptr, size) };
+        if size > 0 && result.is_null() {
+            tree_sitter_allocation_failed(size);
+        }
+        result
+    }
+    // libgit2's git_allocator is not exposed by libgit2-sys; this matches
+    // git2/sys/alloc.h from the linked library.
+    #[repr(C)]
+    struct GitAllocator {
+        malloc: unsafe extern "C" fn(usize, *const c_char, c_int) -> *mut c_void,
+        realloc: unsafe extern "C" fn(*mut c_void, usize, *const c_char, c_int) -> *mut c_void,
+        free: unsafe extern "C" fn(*mut c_void),
+    }
+    let sqlite = rusqlite::ffi::sqlite3_mem_methods {
+        xMalloc: Some(sqlite_malloc),
+        xFree: Some(je::free),
+        xRealloc: Some(sqlite_realloc),
+        xSize: Some(sqlite_size),
+        xRoundup: Some(sqlite_roundup),
+        xInit: Some(sqlite_init),
+        xShutdown: Some(sqlite_shutdown),
+        pAppData: std::ptr::null_mut(),
+    };
+    let git = GitAllocator {
+        malloc: git_malloc,
+        realloc: git_realloc,
+        free: je::free,
+    };
+    // SAFETY: main is single-threaded here, before library initialization; the
+    // libraries copy these tables, and their callbacks remain valid for the process.
+    unsafe {
+        assert_eq!(
+            rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MALLOC, &sqlite),
+            rusqlite::ffi::SQLITE_OK,
+            "SQLite allocator configuration failed"
+        );
+        tree_sitter::set_allocator(
+            Some(tree_sitter_malloc),
+            Some(tree_sitter_calloc),
+            Some(tree_sitter_realloc),
+            Some(je::free),
+        );
+        assert_eq!(
+            libgit2_sys::git_libgit2_opts(libgit2_sys::GIT_OPT_SET_ALLOCATOR as c_int, &git),
+            0,
+            "libgit2 allocator configuration failed"
+        );
+    }
+}
+
 // jemalloc 5.x `MALLCTL_ARENAS_ALL` (`jemalloc/include/jemalloc/jemalloc_macros.h.in`);
 // `tikv-jemalloc-sys` 0.7 binds `mallctl*` without re-exporting the C macro.
 #[cfg(not(any(target_env = "msvc", target_os = "android")))]
@@ -189,9 +316,70 @@ enum PolicyColorMode {
     Never,
 }
 
-const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
+/// Stdout for informational output: version, help, catalog listings and
+/// summaries whose exit status does not depend on the reader receiving them.
+/// A reader that closes the pipe early, as `bifrost --version | head -1`
+/// does, has taken all the output it wanted, so a broken pipe discards the
+/// rest instead of failing the command or panicking in `println!` (#17339).
+/// Rust ignores SIGPIPE, so Unix reports EPIPE here and Windows reports its
+/// closed-pipe errors as the same kind. Every other write error still
+/// reaches the caller.
+///
+/// A report whose exit status describes the report itself (a policy report,
+/// an explanation, a dispatched tool result, a pack admission outcome) uses
+/// [`report_stdout`] instead, so a lost report fails the command (#17689).
+struct CliStdout(io::StdoutLock<'static>);
+
+fn cli_stdout() -> CliStdout {
+    CliStdout(io::stdout().lock())
+}
+
+impl Write for CliStdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.0.write(buf) {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(buf.len()),
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.0.flush() {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        }
+    }
+}
+
+/// Stdout for a machine report whose exit status describes the report. Every
+/// write error, a broken pipe included, reaches the caller, which reports it
+/// as an output failure: a reader that lost the report must not receive a
+/// status claiming the report arrived. See [`CliStdout`] for the other case.
+fn report_stdout() -> io::StdoutLock<'static> {
+    io::stdout().lock()
+}
+
+/// `print!` through [`CliStdout`]; any other write error panics as `print!` does.
+fn print_cli(args: std::fmt::Arguments<'_>) {
+    if let Err(error) = cli_stdout().write_fmt(args) {
+        panic!("failed printing to stdout: {error}");
+    }
+}
+
+macro_rules! out {
+    ($($arg:tt)*) => {
+        print_cli(format_args!($($arg)*))
+    };
+}
+
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        print_cli(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
 
 fn main() -> ExitCode {
+    #[cfg(not(any(target_env = "msvc", target_os = "android")))]
+    install_c_allocators();
     if let Err(message) = brokk_bifrost::rmcp_host::configure_execution_memory_limits() {
         eprintln!("{}", escape_terminal_text(&message));
         return ExitCode::FAILURE;
@@ -228,7 +416,7 @@ fn main() -> ExitCode {
                 // size so every platform has the same headroom.
                 std::thread::Builder::new()
                     .name("bifrost-cli".into())
-                    .stack_size(CLI_STACK_BYTES)
+                    .stack_size(brokk_bifrost_runtime::POLICY_HOST_STACK_BYTES)
                     .spawn(move || run_selected(args, &retention_budget, &selection))
                     .expect("spawn the CLI thread")
                     .join()
@@ -315,7 +503,11 @@ impl HostApprovalSelection {
             }
             None => VerifiedFirstPartyReleaseInventory::compiled_default()?,
         };
-        HostActivationContext::from_inventory(inventory, budget)
+        HostActivationContext::from_inventory_with_acquisition(
+            inventory,
+            budget,
+            brokk_bifrost::open_packs::acquisition_report,
+        )
     }
 }
 
@@ -335,8 +527,40 @@ fn install_semantic_model_packs_for_process() -> Result<(), String> {
     brokk_bifrost::install_bifrost_semantic_model_packs().map_err(|error| error.to_string())
 }
 
+/// The one place that decides an entry point activates semantic packs from the
+/// open-pack release: every such entry point acquires before it installs the
+/// semantic-model bootstrap, so a query never runs against a pack-less session
+/// that acquisition would have filled. One-shot commands acquire before they
+/// run; the MCP server acquires in the background and waits at the consumer
+/// (see `open_packs`).
+fn acquire_open_packs_and_install_semantic_model_packs() -> Result<(), String> {
+    brokk_bifrost::open_packs::acquire_open_packs()?;
+    install_semantic_model_packs_for_process()
+}
+
+/// Whether a `--tool` invocation consumes semantic packs or the open policy
+/// packs. Structural tools (`get_symbol_sources`, `search_symbols`, listings)
+/// and unknown names stay free of acquisition and its network request.
 fn tool_activates_open_packs(tool_name: &str) -> bool {
-    tool_name == "run_policy"
+    matches!(
+        tool_name,
+        "query_code" | "flow_query" | "run_policy" | "explain_policy"
+    )
+}
+
+/// Reject a tool invocation whose arguments the CLI can refuse on their own,
+/// before any open-pack acquisition: the project root, workspace path
+/// arguments, and `query_file` containment.
+fn validate_one_shot_tool_arguments(
+    root: &Path,
+    tool_name: &str,
+    tool_args: &Value,
+) -> Result<(), String> {
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|error| format!("Failed to resolve project root {}: {error}", root.display()))?;
+    normalize_tool_arguments_for_cli(tool_name, tool_args.clone(), &canonical_root)?;
+    Ok(())
 }
 
 /// Keep argument errors on the invocation's exit contract, before authority
@@ -447,7 +671,7 @@ fn run_portable_runtime_command(args: &[String]) -> Option<Result<CliRunResult, 
             if args.len() != 1 {
                 Err("pack-engine-profile takes no arguments".to_owned())
             } else {
-                println!("{}", brokk_bifrost::open_pack_engine_profile());
+                outln!("{}", brokk_bifrost::open_pack_engine_profile());
                 Ok(CliRunResult::Complete)
             }
         }
@@ -520,7 +744,7 @@ fn run_prepare_pack_approval_inventory(args: &[String]) -> Result<CliRunResult, 
     let digest = brokk_bifrost::semantic_packs::approval::write_first_party_approval_inventory(
         output, &inventory,
     )?;
-    println!(
+    outln!(
         "{}",
         json!({"inventory_path": output, "inventory_sha256": digest})
     );
@@ -529,7 +753,7 @@ fn run_prepare_pack_approval_inventory(args: &[String]) -> Result<CliRunResult, 
 
 fn run_policy_source_identity_command(args: &[String]) -> Result<CliRunResult, String> {
     let output = policy_source_identity_json(args)?;
-    println!("{output}");
+    outln!("{output}");
     Ok(CliRunResult::Complete)
 }
 
@@ -659,7 +883,7 @@ fn run_prepare_open_packs(args: &[String]) -> Result<CliRunResult, String> {
         let identity =
             brokk_bifrost_semantic_packs::download::open_packs_cache_identity(&profile, &cache_dir)
                 .map_err(|error| format!("cannot compute open-pack cache identity: {error}"))?;
-        println!("{identity}");
+        outln!("{identity}");
         return Ok(CliRunResult::Complete);
     }
     let receipt_path = receipt_path
@@ -735,7 +959,7 @@ fn run_prepare_open_packs(args: &[String]) -> Result<CliRunResult, String> {
 
     if is_selected {
         let selection = selected.expect("selected acquisition outcome has selected roots");
-        println!("Verified open-pack selection {}", selection.selection_id);
+        outln!("Verified open-pack selection {}", selection.selection_id);
         Ok(CliRunResult::Exit(0))
     } else {
         let failure_class = outcome["failure"]["class"]
@@ -744,7 +968,7 @@ fn run_prepare_open_packs(args: &[String]) -> Result<CliRunResult, String> {
         let failure_message = outcome["failure"]["message"]
             .as_str()
             .expect("failed acquisition outcome has a failure message");
-        println!("Open-pack acquisition failed: {failure_class} ({failure_message})");
+        outln!("Open-pack acquisition failed: {failure_class} ({failure_message})");
         Ok(CliRunResult::Exit(1))
     }
 }
@@ -784,11 +1008,12 @@ fn run_pack_admission(args: &[String]) -> Result<CliRunResult, String> {
     );
     outcome["engine"]["executable_sha256"] = json!(executable_sha256()?);
     let admitted = outcome["status"] == "admitted";
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&outcome)
-            .map_err(|error| format!("cannot encode pack admission outcome: {error}"))?
-    );
+    let encoded = serde_json::to_string_pretty(&outcome)
+        .map_err(|error| format!("cannot encode pack admission outcome: {error}"))?;
+    let mut stdout = report_stdout();
+    writeln!(stdout, "{encoded}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| format!("pack admission outcome output failed: {error}"))?;
     Ok(CliRunResult::Exit(if admitted { 0 } else { 1 }))
 }
 
@@ -820,26 +1045,44 @@ fn pack_command_request(
     })
 }
 
-fn executable_sha256() -> Result<String, String> {
-    let path = env::current_exe().map_err(|error| format!("cannot locate executable: {error}"))?;
-    let mut executable = fs::File::open(&path)
-        .map_err(|error| format!("cannot read executable `{}`: {error}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
+fn sha256_reader(mut reader: impl Read) -> io::Result<[u8; 32]> {
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = vec![0; 256 * 1024];
     loop {
-        let bytes_read = executable
-            .read(&mut buffer)
-            .map_err(|error| format!("cannot hash executable `{}`: {error}", path.display()))?;
+        let bytes_read = reader.read(&mut buffer)?;
         if bytes_read == 0 {
             break;
         }
         hasher.update(&buffer[..bytes_read]);
     }
-    Ok(
-        brokk_bifrost_analysis::analyzer::canonical_hash::lower_hex_string(
-            &hasher.finalize().into(),
-        ),
-    )
+    Ok(hasher
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest length"))
+}
+
+fn executable_sha256() -> Result<String, String> {
+    let path = env::current_exe().map_err(|error| format!("cannot locate executable: {error}"))?;
+    let executable = fs::File::open(&path)
+        .map_err(|error| format!("cannot read executable `{}`: {error}", path.display()))?;
+    let digest = sha256_reader(executable)
+        .map_err(|error| format!("cannot hash executable `{}`: {error}", path.display()))?;
+    Ok(brokk_bifrost_analysis::analyzer::canonical_hash::lower_hex_string(&digest))
+}
+
+#[cfg(test)]
+#[test]
+fn sha256_reader_matches_sha2() {
+    for size in [0, 123, 2 * 256 * 1024, 1024 * 1024 + 123] {
+        let input: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let expected: [u8; 32] = Sha256::digest(&input).into();
+        assert_eq!(
+            sha256_reader(input.as_slice()).unwrap(),
+            expected,
+            "size {size}"
+        );
+    }
 }
 
 fn remove_prepare_output(path: &Path) -> Result<(), String> {
@@ -930,7 +1173,7 @@ fn install_semantic_packs(bundle_dir: &Path, cache_root: &Path) -> Result<CliRun
             "manifest_digest": installation.manifest_digest,
         })).collect::<Vec<_>>(),
     });
-    println!("{output}");
+    outln!("{output}");
     Ok(CliRunResult::Complete)
 }
 
@@ -1514,20 +1757,20 @@ fn run_inner(
             }
             "--version" | "-V" => {
                 let host = selection.build(retention_budget)?;
-                println!("bifrost {}", env!("CARGO_PKG_VERSION"));
-                println!("{}", host_approval_witness(&host));
+                outln!("bifrost {}", env!("CARGO_PKG_VERSION"));
+                outln!("{}", host_approval_witness(&host));
                 // The shipped policy catalog is part of the behavior a version
                 // names, so a catalog change must surface here as a version
                 // event rather than a silent behavior change. The first line
                 // keeps its exact historical shape for existing parsers.
                 let catalog = built_in_policy_catalog().map_err(|error| error.to_string())?;
                 for line in builtin_pack_witness_lines(catalog.document(), catalog.digest()) {
-                    println!("{line}");
+                    outln!("{line}");
                 }
                 return Ok(CliRunResult::Complete);
             }
             "--build-identity" => {
-                println!("{}", brokk_bifrost::BIFROST_BUILD_IDENTITY);
+                outln!("{}", brokk_bifrost::BIFROST_BUILD_IDENTITY);
                 return Ok(CliRunResult::Complete);
             }
             other => {
@@ -1628,7 +1871,7 @@ fn run_inner(
                     })?
                 }
             };
-            println!("{encoded}");
+            outln!("{encoded}");
             return Ok(CliRunResult::Complete);
         }
         if no_builtin_policies {
@@ -1716,8 +1959,7 @@ fn run_inner(
                     .to_string(),
             );
         }
-        brokk_bifrost::open_packs::acquire_open_packs()?;
-        install_semantic_model_packs_for_process()?;
+        acquire_open_packs_and_install_semantic_model_packs()?;
         // Policy-bundle entries run only when named by ID; they never widen a
         // default, pack, or category selection.
         let bundle_inputs = policy_bundles()
@@ -1867,11 +2109,19 @@ fn run_inner(
         if !tool_sources.is_empty() {
             return Err("--query-file cannot be combined with --sources".to_string());
         }
-        install_semantic_model_packs_for_process()?;
+        let query_args = json!({ "query_file": query_file });
+        // Validation and acquisition refusals keep the structured `isError`
+        // output `run_tool` gives every other `--query-file` failure, with
+        // validation still preceding acquisition.
+        if let Err(failure) = validate_one_shot_tool_arguments(&root, "query_code", &query_args)
+            .and_then(|()| acquire_open_packs_and_install_semantic_model_packs())
+        {
+            return Err(report_tool_failure(failure));
+        }
         return run_tool(
             root,
             "query_code",
-            json!({ "query_file": query_file }),
+            query_args,
             ToolSourceScope {
                 sources: &[],
                 options: ScopedProjectOptions::default()
@@ -1895,14 +2145,12 @@ fn run_inner(
         let diff_snapshot_object_dir = diff_snapshot_object_dir
             .map(validate_diff_snapshot_object_dir)
             .transpose()?;
-        let canonical_root = root.canonicalize().map_err(|error| {
-            format!("Failed to resolve project root {}: {error}", root.display())
-        })?;
-        normalize_tool_arguments_for_cli(&tool_name, tool_args.clone(), &canonical_root)?;
+        validate_one_shot_tool_arguments(&root, &tool_name, &tool_args)?;
         if tool_activates_open_packs(&tool_name) {
-            brokk_bifrost::open_packs::acquire_open_packs()?;
+            acquire_open_packs_and_install_semantic_model_packs()?;
+        } else {
+            install_semantic_model_packs_for_process()?;
         }
-        install_semantic_model_packs_for_process()?;
         return run_tool(
             root,
             &tool_name,
@@ -1940,7 +2188,7 @@ fn run_inner(
         if diff_snapshot_object_dir.is_some() {
             return Err("--diff-snapshot-object-dir is only valid with --tool or MCP server mode; it cannot be combined with --repl".to_string());
         }
-        install_semantic_model_packs_for_process()?;
+        acquire_open_packs_and_install_semantic_model_packs()?;
         return run_code_query_repl(root, Arc::clone(&host)).map(|()| CliRunResult::Complete);
     }
 
@@ -2124,7 +2372,7 @@ fn run_scan(
         let catalog = built_in_policy_catalog().map_err(|error| error.to_string())?;
         let encoded = serde_json::to_string_pretty(catalog.document())
             .map_err(|error| format!("failed to serialize built-in policy catalog: {error}"))?;
-        println!("{encoded}");
+        outln!("{encoded}");
         return Ok(CliRunResult::Complete);
     }
 
@@ -2148,8 +2396,7 @@ fn run_scan(
         return Err(format!("scan path is not a directory: {}", root.display()));
     }
 
-    brokk_bifrost::open_packs::acquire_open_packs()?;
-    install_semantic_model_packs_for_process()?;
+    acquire_open_packs_and_install_semantic_model_packs()?;
     let catalog = built_in_policy_catalog().map_err(|error| error.to_string())?;
     let document = catalog.document();
     refuse_default_run_without_runnable_policies(document)?;
@@ -2172,15 +2419,16 @@ fn run_scan(
         // No policy evaluation occurred. Keep that distinct from a clean
         // evaluated report, including when a machine client requested JSON.
         if matches!(format, PolicyOutputFormat::Json) {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "schema_version": 1,
-                    "status": "not-evaluated",
-                    "reason": "no-active-rule-packs",
-                    "findings": [],
-                })
-            );
+            let report = serde_json::json!({
+                "schema_version": 1,
+                "status": "not-evaluated",
+                "reason": "no-active-rule-packs",
+                "findings": [],
+            });
+            let mut stdout = report_stdout();
+            writeln!(stdout, "{report}")
+                .and_then(|()| stdout.flush())
+                .map_err(|error| format!("bifrost: policy report output failed: {error}"))?;
         }
         return Ok(CliRunResult::PolicyStatus(POLICY_EXIT_CLEAN));
     }
@@ -2310,7 +2558,7 @@ fn scan_activation_summary(document: &BuiltInPolicyCatalogManifest, evaluated: u
 }
 
 fn print_scan_help() {
-    println!(
+    outln!(
         "bifrost scan {} — evaluate the host-supplied policy catalog on a project.",
         env!("CARGO_PKG_VERSION")
     );
@@ -2358,7 +2606,7 @@ EXAMPLES:
 For explicit policy selection, suppressions, baselines, and diff gating, use
 the policy options on the flag surface: see `bifrost --help`.
 "#;
-    print!("{body}");
+    out!("{body}");
 }
 
 fn validate_diff_snapshot_object_dir(path: PathBuf) -> Result<PathBuf, String> {
@@ -2633,7 +2881,7 @@ fn write_explanation_json(encoded: &str, output: Option<PathBuf>) -> u8 {
     let written = match output.as_deref() {
         Some(path) => write_explanation_output_file(path, encoded),
         None => {
-            let mut stdout = io::stdout().lock();
+            let mut stdout = report_stdout();
             writeln!(stdout, "{encoded}")
                 .and_then(|()| stdout.flush())
                 .map_err(|error| error.to_string())
@@ -2996,8 +3244,7 @@ fn write_policy_stdout(
     let mut encoded = Vec::new();
     render_policy_report(format, human_options, outcome, &mut encoded)
         .map_err(|error| error.to_string())?;
-    let stdout = io::stdout();
-    let mut stdout = stdout.lock();
+    let mut stdout = report_stdout();
     stdout
         .write_all(&encoded)
         .and_then(|()| stdout.flush())
@@ -3146,13 +3393,19 @@ fn run_tool(
         Ok(Err(failure)) => failure,
         Err(panic) => panic.to_string(),
     };
+    Err(report_tool_failure(failure))
+}
+
+/// Print the structured `isError` object a failed one-shot tool run reports on
+/// stdout, and hand the failure back for the exit path.
+fn report_tool_failure(failure: String) -> String {
     let encoded = serde_json::to_string(&json!({
         "isError": true,
         "error": failure,
     }))
     .expect("an object of two strings serializes");
-    println!("{encoded}");
-    Err(failure)
+    outln!("{encoded}");
+    failure
 }
 
 fn run_dispatched_tool(
@@ -3192,18 +3445,33 @@ fn run_dispatched_tool(
     };
     #[cfg(unix)]
     spawn_orphan_watchdog(cancellation.clone());
-    let output = service.call_tool_output_with_cancellation(
-        tool_name,
-        arguments,
-        RenderOptions {
-            render_line_numbers: render_options.render_line_numbers,
-        },
-        Some(&cancellation),
-    );
+    let output = {
+        // These dispatch branches execute RQL or policy with this token.
+        // Other tools retain normal signal termination, including while the
+        // service is initialized and while their output is rendered.
+        let signals = if matches!(
+            tool_name,
+            "query_code" | "flow_query" | "run_policy" | "explain_policy"
+        ) {
+            Some(cli_progress::QuerySignals::new(cancellation.clone())?)
+        } else {
+            None
+        };
+        let output = service.call_tool_output_with_cancellation(
+            tool_name,
+            arguments,
+            RenderOptions {
+                render_line_numbers: render_options.render_line_numbers,
+            },
+            Some(&cancellation),
+        );
+        drop(signals);
+        output
+    };
     drop(progress);
     let output = output.map_err(|err| err.to_string())?;
 
-    write_dispatched_tool_output(&mut io::stdout().lock(), &output)
+    write_dispatched_tool_output(&mut report_stdout(), &output)
 }
 
 /// Borrow admitted query payloads through the final write without making a
@@ -3218,15 +3486,28 @@ fn write_dispatched_tool_output(
         is_error: bool,
         #[serde(rename = "structuredContent", skip_serializing_if = "Option::is_none")]
         structured_content: Option<&'a T>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<[TextBlock<'a>; 1]>,
     }
 
-    // Mirror the MCP shape without content: CLI stdout stays machine-only.
+    #[derive(serde::Serialize)]
+    struct TextBlock<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        text: &'a str,
+    }
+
+    // Mirror the MCP shape. A structured result omits the text content, which
+    // would only repeat it, so CLI stdout stays machine-only; a text-only
+    // result (the `lsp` tool) has no structured form, so its text is the
+    // payload.
     let result = match output {
         ToolOutput::QueryResponse(response) => serde_json::to_writer(
             &mut *writer,
             &Envelope {
                 is_error: false,
                 structured_content: Some(response.as_ref()),
+                content: None,
             },
         ),
         ToolOutput::Structured { structured, .. } => serde_json::to_writer(
@@ -3234,13 +3515,15 @@ fn write_dispatched_tool_output(
             &Envelope {
                 is_error: false,
                 structured_content: Some(structured),
+                content: None,
             },
         ),
-        ToolOutput::Text(_) => serde_json::to_writer(
+        ToolOutput::Text(text) => serde_json::to_writer(
             &mut *writer,
             &Envelope::<Value> {
                 is_error: false,
                 structured_content: None,
+                content: Some([TextBlock { kind: "text", text }]),
             },
         ),
     };
@@ -3264,7 +3547,7 @@ fn print_help(topic: Option<&str>) -> Result<(), String> {
 }
 
 fn print_general_help() {
-    println!(
+    outln!(
         "bifrost {} — Tree-sitter-backed code analyzer with an MCP server over stdio and one-shot CLI modes.",
         env!("CARGO_PKG_VERSION")
     );
@@ -3455,17 +3738,22 @@ OPTIONS:
         --build-identity   Show the exact embedded source identity and exit
 
 MCP TOOLSETS (--mcp):
-    searchtools   every toolset below
+    searchtools   every toolset below except lsp
     core          symbol + workspace + diff (the set agents typically connect to)
 "#;
-    print!("{top}");
+    out!("{top}");
 
-    for toolset in searchtools_toolset_order() {
+    // `lsp` is selected by name only, so it is not in `searchtools`.
+    for toolset in searchtools_toolset_order()
+        .iter()
+        .copied()
+        .chain(std::iter::once("lsp"))
+    {
         let Ok(spec) = resolve_server_spec(toolset) else {
             continue;
         };
-        let names: Vec<&str> = spec
-            .tool_descriptors
+        let descriptors = brokk_bifrost::rmcp_host::mcp_tool_descriptors(&spec.tool_descriptors);
+        let names: Vec<&str> = descriptors
             .iter()
             .filter_map(|descriptor| descriptor.get("name").and_then(Value::as_str))
             .collect();
@@ -3521,7 +3809,7 @@ EXAMPLES:
 The MCP server speaks its protocol over stdio (no network port). The workspace index is built
 in the background: the server is ready immediately and the first request waits for indexing.
 "#;
-    print!("{bottom}");
+    out!("{bottom}");
 }
 
 #[cfg(test)]
@@ -3657,9 +3945,49 @@ mod portable_runtime_cli_tests {
     use tempfile::tempdir;
 
     #[test]
-    fn only_the_one_shot_policy_tool_requires_open_pack_acquisition() {
-        assert!(tool_activates_open_packs("run_policy"));
-        assert!(!tool_activates_open_packs("get_symbol_sources"));
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15862: --tool query_code and flow_query ran without open packs because only run_policy acquired them"
+    )]
+    fn only_semantic_pack_tools_require_open_pack_acquisition() {
+        for tool in ["query_code", "flow_query", "run_policy", "explain_policy"] {
+            assert!(tool_activates_open_packs(tool), "{tool}");
+        }
+        for tool in [
+            "get_symbol_sources",
+            "search_symbols",
+            "list_policies",
+            "not_a_tool",
+        ] {
+            assert!(!tool_activates_open_packs(tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn one_shot_argument_errors_are_reported_before_open_pack_acquisition() {
+        let workspace = tempdir().expect("workspace");
+        let missing_root = workspace.path().join("missing");
+        let error = validate_one_shot_tool_arguments(
+            &missing_root,
+            "query_code",
+            &json!({ "query_file": "q.rql" }),
+        )
+        .expect_err("a missing project root is refused");
+        assert!(error.contains("Failed to resolve project root"), "{error}");
+
+        let error = validate_one_shot_tool_arguments(
+            workspace.path(),
+            "query_code",
+            &json!({ "query_file": "" }),
+        )
+        .expect_err("an empty query file is refused");
+        assert!(error.contains("empty"), "{error}");
+
+        validate_one_shot_tool_arguments(
+            workspace.path(),
+            "query_code",
+            &json!({ "query_file": "q.rql" }),
+        )
+        .expect("a workspace-relative query file is valid");
     }
 
     #[test]
@@ -3901,14 +4229,14 @@ fn print_toolset_line(toolset: &str, names: &[&str]) {
             line.push_str(name);
         } else if line.chars().count() + 2 + name.chars().count() > WRAP {
             line.push(',');
-            println!("{line}");
+            outln!("{line}");
             line = format!("{indent}{name}");
         } else {
             line.push_str(", ");
             line.push_str(name);
         }
     }
-    println!("{line}");
+    outln!("{line}");
 }
 
 fn print_tool_help(name: &str) -> Result<(), String> {
@@ -3919,21 +4247,34 @@ fn print_tool_help(name: &str) -> Result<(), String> {
     // classify_test_files` and `--tool classify_test_files` still document
     // and run it even though no `--mcp` mode exposes it.
     let spec = resolve_server_spec("searchtools")?;
-    let descriptor = spec
+    let native = spec
         .tool_descriptors
-        .into_iter()
+        .iter()
+        .cloned()
+        .chain(resolve_server_spec("lsp")?.tool_descriptors)
         .chain(single_shot_only_tool_descriptors())
-        .find(|descriptor| descriptor.get("name").and_then(Value::as_str) == Some(name))
-        .ok_or_else(|| {
-            format!("unknown tool: {name}; run `bifrost --help` to list available tools")
-        })?;
+        .find(|descriptor| descriptor.get("name").and_then(Value::as_str) == Some(name));
+    let (descriptor, mcp_only) = if let Some(descriptor) = native {
+        (descriptor, false)
+    } else {
+        let descriptor = brokk_bifrost::rmcp_host::mcp_tool_descriptors(&spec.tool_descriptors)
+            .into_iter()
+            .find(|descriptor| descriptor.get("name").and_then(Value::as_str) == Some(name))
+            .ok_or_else(|| {
+                format!("unknown tool: {name}; run `bifrost --help` to list available tools")
+            })?;
+        (descriptor, true)
+    };
 
     match toolset_of(name) {
-        Some(toolset) => println!("{name}  (toolset: {toolset})"),
-        None => println!("{name}"),
+        Some(toolset) => outln!("{name}  (toolset: {toolset})"),
+        None => outln!("{name}"),
+    }
+    if mcp_only {
+        outln!("\nMCP-only tool; cannot run with --tool.");
     }
     if let Some(description) = descriptor.get("description").and_then(Value::as_str) {
-        println!("\n{description}");
+        outln!("\n{description}");
     }
 
     let schema = descriptor.get("inputSchema");
@@ -3948,22 +4289,22 @@ fn print_tool_help(name: &str) -> Result<(), String> {
 
     match properties {
         Some(properties) if !properties.is_empty() => {
-            println!("\nPARAMETERS:");
+            outln!("\nPARAMETERS:");
             for (param, param_schema) in properties {
                 let summary = param_summary(param_schema, required.contains(param.as_str()));
-                println!("    {param}  ({summary})");
+                outln!("    {param}  ({summary})");
                 if let Some(description) = param_schema.get("description").and_then(Value::as_str) {
                     // A parameter whose schema documents a generated vocabulary
                     // -- `query_code`'s `steps` carries the RQL step reference,
                     // one line per step -- keeps that shape here instead of
                     // collapsing onto one unreadable line.
                     for line in description.lines() {
-                        println!("        {line}");
+                        outln!("        {line}");
                     }
                 }
             }
         }
-        _ => println!("\nPARAMETERS: none"),
+        _ => outln!("\nPARAMETERS: none"),
     }
     Ok(())
 }
@@ -4034,13 +4375,17 @@ fn scalar(value: &Value) -> String {
 /// The first toolset (in registry order) that advertises `name`, for the
 /// tool-detail header.
 fn toolset_of(name: &str) -> Option<&'static str> {
-    searchtools_toolset_order().iter().copied().find(|toolset| {
-        resolve_server_spec(toolset).is_ok_and(|spec| {
-            spec.tool_descriptors
-                .iter()
-                .any(|descriptor| descriptor.get("name").and_then(Value::as_str) == Some(name))
+    searchtools_toolset_order()
+        .iter()
+        .copied()
+        .chain(std::iter::once("lsp"))
+        .find(|toolset| {
+            resolve_server_spec(toolset).is_ok_and(|spec| {
+                brokk_bifrost::rmcp_host::mcp_tool_descriptors(&spec.tool_descriptors)
+                    .iter()
+                    .any(|descriptor| descriptor.get("name").and_then(Value::as_str) == Some(name))
+            })
         })
-    })
 }
 
 /// Flag-level coverage for the three policy explanation flags (issue 2439

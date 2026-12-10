@@ -42,7 +42,7 @@ mod workspace;
 
 pub use artifacts::*;
 pub use brokk_bifrost_analysis::retention_budget::RetentionBudget;
-pub use brokk_bifrost_rql::CodeQuery;
+pub use brokk_bifrost_rql_api::CodeQuery;
 pub use codec::{
     ExtensionDecodeError, ExtensionEncodeError, ExtensionRequest, ExtensionResponse,
     decode_request_json, encode_request_json, encode_response_json,

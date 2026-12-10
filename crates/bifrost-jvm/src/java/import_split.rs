@@ -21,11 +21,10 @@
 //! contribute an inherited nested type, an inventory that cannot prove absence,
 //! and a path with no package segment at all leave the proof open. An open
 //! proof keeps every reading: a caller that reports ambiguity reads them all,
-//! and a caller that needs the legacy single answer reads the first.
+//! and a caller that needs one answer selects the first.
 //!
-//! The theorem is deliberately independent of legacy-compatible public output:
-//! it decides what the import tiers may claim, and callers that only need the
-//! old best-effort answer keep reading [`JavaSingleTypeImportProof::targets`].
+//! The theorem decides what the import tiers may claim; callers can also read
+//! the ordered best-effort candidates from [`JavaSingleTypeImportProof::targets`].
 //!
 //! [`FqName`]: brokk_bifrost_core::analyzer::fq_name::FqName
 
@@ -68,8 +67,8 @@ pub enum JavaSingleTypeImportProof {
     /// No split is proven. `targets` holds every reading of the path the
     /// inventory indexes, replacing-readings first: the exact top-level split
     /// leads, then the nested readings, then any declaration the rendered
-    /// lookup returns that is not a reading of this path at all. The list is
-    /// what the legacy tiers offered as one arbitrary pick.
+    /// lookup returns that is not a reading of this path at all. Within each
+    /// shape, the first inventory row is the chosen representative.
     Open {
         gap: JavaImportSplitGap,
         targets: Vec<CodeUnit>,
@@ -378,8 +377,9 @@ impl ImportReadings {
     ///
     /// A mirrored source tree indexes the same qualified name more than once
     /// with the same shape, and the index already orders those rows; collapsing
-    /// them keeps the tier's legacy first pick and its same-file preference
-    /// (#2045). Distinct shapes are distinct readings of the canonical name,
+    /// them deliberately selects the first inventory row for each shape. The
+    /// lexical same-file preference is handled separately (#2045). Distinct
+    /// shapes are distinct readings of the canonical name,
     /// and each of them stays a peer.
     fn readings(&self) -> Vec<CodeUnit> {
         let mut all: Vec<CodeUnit> = Vec::new();

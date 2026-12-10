@@ -69,7 +69,7 @@ mod ruby_extraction_tests {
         let mut session = fixture
             .analyzer
             .semantic_oracle_provider()
-            .prepare_call_dispatch_session(artifact);
+            .prepare_call_dispatch_session_retained_across_calls(artifact);
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let outcome = session

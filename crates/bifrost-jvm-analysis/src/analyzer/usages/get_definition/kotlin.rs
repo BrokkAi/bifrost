@@ -219,6 +219,21 @@ class Outer {\n\
             .file("Main.kt", source)
             .build();
         let analyzer = KotlinAnalyzer::new(fixture.project_arc());
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+        let result =
+            brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer::ensure_resolution_for_tool(
+                &analyzer,
+                &cancellation,
+                &cancellation,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                result,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{result:?}"
+        );
         let file = fixture.file("Main.kt");
         let start = source.rfind("selected").expect("member reference");
         let request = DefinitionLookupRequest {

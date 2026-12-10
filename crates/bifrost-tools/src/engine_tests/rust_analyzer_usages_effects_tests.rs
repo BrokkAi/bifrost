@@ -89,6 +89,8 @@ fn caller(command: Command) {
         assert_eq!(
             &static_target.arms[0].key,
             &ModeledProcedureKey {
+                ruby_is_static: None,
+                ruby_workspace_source_path: None,
                 language: "rust".to_owned(),
                 owner: "std.process.Command".to_owned(),
                 member: "new".to_owned(),
@@ -130,6 +132,8 @@ fn caller(command: Command) {
         assert_eq!(
             &receiver_target.arms[0].key,
             &ModeledProcedureKey {
+                ruby_is_static: None,
+                ruby_workspace_source_path: None,
                 language: "rust".to_owned(),
                 owner: "std.process.Command".to_owned(),
                 member: "new".to_owned(),

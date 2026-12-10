@@ -56,6 +56,18 @@ impl IntegerLiteralValue {
     }
 }
 
+// Keep in sync with RQL's MAX_STRING_PREDICATE_LENGTH.
+const MAX_QUERYABLE_INTEGER_DECIMAL_LENGTH: usize = 4096;
+
+/// Maximum decimal scratch length for a source spelling of `source_bytes`.
+/// A base-36 digit adds at most two decimal digits; one extra slot holds zero.
+pub fn integer_literal_decimal_capacity(source_bytes: usize) -> Option<usize> {
+    source_bytes
+        .checked_mul(2)?
+        .checked_add(1)
+        .map(|bytes| bytes.min(MAX_QUERYABLE_INTEGER_DECIMAL_LENGTH + 2))
+}
+
 /// Decode the digit sequence of a non-negative integer literal.
 ///
 /// Language adapters own the grammar-specific work of selecting the radix,
@@ -66,12 +78,11 @@ impl IntegerLiteralValue {
 pub fn decode_integer_literal_digits(radix: u32, digits: &[u8]) -> Option<IntegerLiteralValue> {
     assert!((2..=36).contains(&radix));
 
-    // Keep in sync with RQL's MAX_STRING_PREDICATE_LENGTH. Larger canonical
-    // values remain useful for low-bit predicates but cannot be named by an
-    // exact-value query.
-    const MAX_QUERYABLE_INTEGER_DECIMAL_LENGTH: usize = 4096;
-
-    let mut decimal_digits = vec![0u8];
+    // Larger canonical values remain useful for low-bit predicates but cannot
+    // be named by an exact-value query.
+    let capacity = integer_literal_decimal_capacity(digits.len())?;
+    let mut decimal_digits = Vec::with_capacity(capacity);
+    decimal_digits.push(0u8);
     let mut digit_count = 0usize;
     let mut low_bits = 0u32;
     let mut retain_decimal = true;
@@ -109,17 +120,100 @@ pub fn decode_integer_literal_digits(radix: u32, digits: &[u8]) -> Option<Intege
     }
 
     let decimal = retain_decimal.then(|| {
-        decimal_digits
-            .iter()
-            .rev()
-            .map(|digit| char::from(b'0' + *digit))
-            .collect()
+        let mut decimal = String::with_capacity(decimal_digits.len());
+        decimal.extend(
+            decimal_digits
+                .iter()
+                .rev()
+                .map(|digit| char::from(b'0' + *digit)),
+        );
+        decimal
     });
     Some(IntegerLiteralValue {
         decimal,
         low_bits,
         negative: false,
     })
+}
+
+#[cfg(test)]
+mod integer_literal_tests {
+    use super::decode_integer_literal_digits;
+
+    #[test]
+    fn decimal_digit_cap_preserves_low_bits_for_large_base36() {
+        let digits = vec![b'z'; 2700];
+        let value = decode_integer_literal_digits(36, &digits).expect("valid base-36 digits");
+        let expected = digits
+            .iter()
+            .fold(0u32, |bits, _| bits.wrapping_mul(36).wrapping_add(35));
+        assert_eq!(value.decimal, None);
+        assert_eq!(value.low_bits, expected);
+    }
+
+    #[test]
+    fn retained_estimate_includes_nested_structural_fact_allocations() {
+        use super::*;
+        use crate::analyzer::structural::callable::{
+            CalleeProvenance, CalleeProvenanceFact, CalleeTypeShape,
+        };
+        use crate::compact_graph::CompactRowsBuilder;
+        let node = NormalizedNode {
+            kind: NormalizedKind::Call,
+            secondary_kind: None,
+            boolean_value: None,
+            parenthesized: None,
+            assignment_shape: None,
+            integer_literal_value: None,
+            duplicate_key: None,
+            is_async: None,
+            unsafe_context: None,
+            declaration_attributes: None,
+            string_value: None,
+            construct: None,
+            occurrence: SourceOccurrenceId::new(0),
+            parent: None,
+            name: None,
+            extra_names: Vec::new(),
+            subtree_end: 1,
+            call_site: None,
+        };
+        let mut roles = CompactRowsBuilder::with_capacity(1, 0);
+        roles.finish_row();
+        let mut occurrences = CompactRowsBuilder::with_capacity(1, 0);
+        occurrences.finish_row();
+        let mut rows =
+            StructuralFactRows::new(vec![node], roles.finish(), occurrences.finish(), Vec::new());
+        let before = rows.estimated_bytes();
+        let mut modifier = String::with_capacity(32);
+        modifier.push_str("async");
+        let mut kind = String::with_capacity(48);
+        kind.push_str("class");
+        let mut modifiers = Vec::with_capacity(4);
+        modifiers.push(modifier);
+        let mut path = String::with_capacity(64);
+        path.push_str("Trait");
+        let mut bounds = Vec::with_capacity(3);
+        bounds.push(path);
+        let expected = (modifiers.capacity() * std::mem::size_of::<String>()
+            + modifiers[0].capacity()
+            + kind.capacity()
+            + bounds.capacity() * std::mem::size_of::<String>()
+            + bounds[0].capacity()) as u64;
+        rows.nodes[0].declaration_attributes = Some(DeclarationAttributes {
+            modifiers,
+            type_kind: Some(kind),
+        });
+        let mut call = CallSiteFacts::unrefined();
+        call.callee_provenance = Some(CalleeProvenanceFact {
+            provenance: CalleeProvenance::Declared,
+            supplier: None,
+            shape: CalleeTypeShape::Nominal,
+            bounds,
+        });
+        rows.nodes[0].call_site = Some(call);
+        assert_eq!(rows.estimated_bytes() - before, expected);
+    }
 }
 
 impl Span {
@@ -471,18 +565,58 @@ impl StructuralFactRows {
                 self.nodes
                     .iter()
                     .map(|node| {
-                        node.construct.as_ref().map_or(0, String::capacity) as u64
+                        let mut bytes = node.construct.as_ref().map_or(0, String::capacity) as u64
                             + node.string_value.as_ref().map_or(0, String::capacity) as u64
+                            + node.extra_names.capacity() as u64
+                                * std::mem::size_of::<SourceOccurrenceId>() as u64
                             + node
                                 .integer_literal_value
                                 .as_ref()
                                 .and_then(|value| value.decimal.as_ref())
-                                .map_or(0, String::capacity) as u64
+                                .map_or(0, String::capacity) as u64;
+                        if let Some(attributes) = &node.declaration_attributes {
+                            bytes = bytes.saturating_add(
+                                attributes.modifiers.capacity() as u64
+                                    * std::mem::size_of::<String>() as u64,
+                            );
+                            bytes = bytes.saturating_add(
+                                attributes
+                                    .modifiers
+                                    .iter()
+                                    .map(|value| value.capacity() as u64)
+                                    .sum::<u64>(),
+                            );
+                            bytes = bytes.saturating_add(
+                                attributes.type_kind.as_ref().map_or(0, String::capacity) as u64,
+                            );
+                        }
+                        if let Some(provenance) = node
+                            .call_site
+                            .as_ref()
+                            .and_then(|site| site.callee_provenance.as_ref())
+                        {
+                            bytes = bytes.saturating_add(
+                                provenance.bounds.capacity() as u64
+                                    * std::mem::size_of::<String>() as u64,
+                            );
+                            bytes = bytes.saturating_add(
+                                provenance
+                                    .bounds
+                                    .iter()
+                                    .map(|value| value.capacity() as u64)
+                                    .sum::<u64>(),
+                            );
+                        }
+                        bytes
                     })
                     .sum::<u64>(),
             )
             .saturating_add(self.roles.estimated_bytes())
             .saturating_add(self.occurrence_roles.estimated_bytes())
+            .saturating_add(
+                self.coverage.capacity() as u64
+                    * std::mem::size_of::<(u32, Role, super::kinds::RoleCoverage)>() as u64,
+            )
             .saturating_add(
                 (self.recovered_regions.capacity() as u64)
                     .saturating_mul(std::mem::size_of::<Span>() as u64),

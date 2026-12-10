@@ -241,6 +241,14 @@ pub fn missing_tests_at_root(
     let target_context =
         build_target_file_dependency_analyzer(&work.prepared, live_target_analyzer)?;
     let target_analyzer = target_context.analyzer();
+    crate::result_incomplete::ensure_resolution_allowing_cancellation(
+        target_context.analyzer(),
+        cancellation,
+    )?;
+    // The request boundary for every read below: the graph and exact-usage
+    // stages fold their own scopes, and a read recorded anywhere else must not
+    // leave the result reporting a complete answer (#15918).
+    let request_scope = AnalyzerQueryScope::new(target_analyzer);
     let target_evidence = collect_target_evidence(
         target_analyzer,
         &target_diff_paths(&work.prepared),
@@ -266,13 +274,39 @@ pub fn missing_tests_at_root(
     let graph_cancelled = target_evidence.graph_cancelled;
     let graph_incomplete = target_evidence.graph_incomplete;
     let unresolved = target_evidence.unresolved;
-    Ok(finish_missing_tests(
+    let mut result = finish_missing_tests(
         work,
         MissingTestsMode::FileImportsThenExactUsages,
         graph_cancelled,
         graph_incomplete,
         unresolved,
-    ))
+    );
+    crate::searchtools::summaries::fold_root_read_gap(
+        &mut result,
+        &request_scope,
+        Some(cancellation),
+    );
+    Ok(result)
+}
+
+/// A read gap that no stage attributed to a candidate is reported with the
+/// existing usage-analysis reason: the exact scans read incomplete evidence.
+impl crate::searchtools::summaries::ReadCompleted for MissingTestsResult {
+    fn reports_complete(&self) -> bool {
+        self.analysis.incomplete_reasons.is_empty()
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        _reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        let reasons = &mut self.analysis.incomplete_reasons;
+        if !reasons.contains(&MissingTestsIncompleteReason::UsageAnalysisIncomplete) {
+            reasons.push(MissingTestsIncompleteReason::UsageAnalysisIncomplete);
+            reasons.sort();
+        }
+        self.analysis.exact_usage_completion = FileGraphCompletion::Incomplete;
+    }
 }
 
 fn prepare_missing_tests_at_root(
@@ -598,9 +632,16 @@ fn resolve_changed_function(
     let file = analyzer
         .project()
         .file_by_rel_path(Path::new(&symbol.path))?;
-    analyzer
-        .enclosing_code_unit_for_lines(&file, symbol.start_line, symbol.end_line)
-        .filter(|unit| unit.is_function() && unit.fq_name() == symbol.fqn)
+    // Serialized callable symbols carry an FQN and lines, not byte offsets.
+    crate::diff_analysis::declaration_by_fqn_and_lines(
+        analyzer,
+        &file,
+        &symbol.fqn,
+        &symbol.signature,
+        symbol.start_line,
+        symbol.end_line,
+    )
+    .filter(|unit| unit.is_function())
 }
 
 fn scan_target(analyzer: &dyn IAnalyzer, unit: &CodeUnit) -> Option<ScanUsagesTarget> {
@@ -614,6 +655,60 @@ fn scan_target(analyzer: &dyn IAnalyzer, unit: &CodeUnit) -> Option<ScanUsagesTa
         column: None,
         symbol: Some(unit.fq_name()),
     })
+}
+
+/// One caller file's source and line starts, read the first time a hit in
+/// that file carries exact columns. `None` means not read yet; `Some(None)`
+/// means the read failed. It lives for one file group only, so the traversal
+/// never retains more than one caller file's source.
+type CallerSource = Option<Option<(String, Vec<usize>)>>;
+
+fn enclosing_usage_location(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    hit: &crate::searchtools::scan_usages::UsageLocation,
+    caller_source: &mut CallerSource,
+) -> Option<CodeUnit> {
+    let (Some(column), Some(end_column), Some(end_line)) =
+        (hit.column, hit.end_column, hit.end_line)
+    else {
+        return analyzer.enclosing_code_unit_for_lines(
+            file,
+            hit.line,
+            hit.end_line.unwrap_or(hit.line),
+        );
+    };
+    let (source, starts) = caller_source
+        .get_or_insert_with(|| {
+            analyzer.project().read_source(file).ok().map(|source| {
+                let starts = brokk_bifrost_core::text_utils::compute_line_starts(&source);
+                (source, starts)
+            })
+        })
+        .as_ref()?;
+    let (source, starts) = (source.as_str(), starts.as_slice());
+    let offset = |line: usize, column: usize| {
+        if column == 0 {
+            return None;
+        }
+        let start = *starts.get(line.checked_sub(1)?)?;
+        let end = starts.get(line).copied().unwrap_or(source.len());
+        let byte =
+            brokk_bifrost_core::analyzer::usages::reference_site::byte_offset_for_character_column(
+                source, start, end, line, column,
+            )
+            .ok()?;
+        (brokk_bifrost_core::text_utils::line_column_for_offset(source, starts, byte)
+            == (line, column))
+            .then_some(byte)
+    };
+    let range = brokk_bifrost_core::analyzer::model::Range {
+        start_byte: offset(hit.line, column)?,
+        end_byte: offset(end_line, end_column)?,
+        start_line: hit.line,
+        end_line,
+    };
+    analyzer.enclosing_code_unit(file, &range)
 }
 
 fn exact_node_outcome(analyzer: &dyn IAnalyzer, entry: ScanUsagesEntry) -> ExactNodeOutcome {
@@ -666,6 +761,7 @@ fn exact_node_outcome(analyzer: &dyn IAnalyzer, entry: ScanUsagesEntry) -> Exact
                 .insert(MissingTestsIncompleteReason::UsageSiteWithoutEnclosingDeclaration);
             continue;
         };
+        let mut caller_source = CallerSource::None;
         for hit in &group.hits {
             if match test_file_context(analyzer, &file) {
                 Ok(value) => value,
@@ -680,9 +776,7 @@ fn exact_node_outcome(analyzer: &dyn IAnalyzer, entry: ScanUsagesEntry) -> Exact
                 outcome.reaches_test_context = true;
                 continue;
             }
-            let start_line = hit.line;
-            let end_line = hit.end_line.unwrap_or(hit.line);
-            let Some(caller) = analyzer.enclosing_code_unit_for_lines(&file, start_line, end_line)
+            let Some(caller) = enclosing_usage_location(analyzer, &file, hit, &mut caller_source)
             else {
                 outcome
                     .incomplete_reasons
@@ -859,6 +953,46 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
     use git2::Repository;
     use std::fs;
+
+    #[test]
+    #[hardwon(
+        "#12545: same-line caller locations must use character columns to recover the correct owner"
+    )]
+    fn same_line_usage_location_recovers_unicode_caller() {
+        use crate::searchtools::scan_usages::UsageLocation;
+        use brokk_bifrost_analysis::{Language, test_support::no_host_jdk_config};
+        let source =
+            "class Sample { void first() { String s = \"\u{e9}\"; second(); } void second() {} }\n";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("Sample.java", source)
+            .with_git()
+            .build();
+        let file = project.file("Sample.java");
+        let workspace = project.workspace_analyzer(no_host_jdk_config());
+        let analyzer = workspace.analyzer();
+        let start = source.find("second()").unwrap();
+        let starts = brokk_bifrost_core::text_utils::compute_line_starts(source);
+        let (line, column) =
+            brokk_bifrost_core::text_utils::line_column_for_offset(source, &starts, start);
+        let (end_line, end_column) = brokk_bifrost_core::text_utils::line_column_for_offset(
+            source,
+            &starts,
+            start + "second".len(),
+        );
+        let hit = UsageLocation {
+            line,
+            column: Some(column),
+            end_line: Some(end_line),
+            end_column: Some(end_column),
+            enclosing: String::new(),
+            kind: None,
+            reason_kind: None,
+            snippet: None,
+            confidence: 1.0,
+        };
+        let caller = enclosing_usage_location(analyzer, &file, &hit, &mut None).unwrap();
+        assert_eq!(caller.identifier(), "first");
+    }
 
     #[test]
     #[hardwon(

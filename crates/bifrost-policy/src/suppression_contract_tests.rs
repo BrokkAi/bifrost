@@ -1,4 +1,5 @@
 use super::*;
+use crate::scope::{PolicyScopeDocumentState, PolicyScopeOptions};
 use brokk_bifrost_test_macros::hardwon;
 
 fn input(index: usize, reason: String) -> PolicySuppressionAuthoringInput {

@@ -375,7 +375,7 @@ mod contract_tests {
         );
 
         let graph = match outcome {
-            WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph) => graph,
+            WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph, _) => graph,
             WorkspaceFileUsageGraphBuildOutcome::Complete(_) => {
                 panic!("a bulk map missing a requested file is incomplete")
             }
@@ -413,7 +413,7 @@ mod contract_tests {
 
         let graph = match outcome {
             WorkspaceFileUsageGraphBuildOutcome::Complete(graph) => graph,
-            WorkspaceFileUsageGraphBuildOutcome::Incomplete(_) => {
+            WorkspaceFileUsageGraphBuildOutcome::Incomplete(_, _) => {
                 panic!("a complete bulk map with empty entries must be complete")
             }
             WorkspaceFileUsageGraphBuildOutcome::Cancelled => panic!("unexpected cancellation"),
@@ -449,7 +449,7 @@ mod contract_tests {
 
         let graph = match outcome {
             WorkspaceFileUsageGraphBuildOutcome::Complete(graph) => graph,
-            WorkspaceFileUsageGraphBuildOutcome::Incomplete(_) => {
+            WorkspaceFileUsageGraphBuildOutcome::Incomplete(_, _) => {
                 panic!("legacy per-file facts should remain complete")
             }
             WorkspaceFileUsageGraphBuildOutcome::Cancelled => panic!("unexpected cancellation"),
@@ -486,7 +486,7 @@ mod contract_tests {
         );
 
         let graph = match outcome {
-            WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph) => graph,
+            WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph, _) => graph,
             WorkspaceFileUsageGraphBuildOutcome::Complete(_) => {
                 panic!("unavailable additional dependencies must be incomplete")
             }
@@ -523,7 +523,7 @@ mod contract_tests {
         );
 
         let graph = match outcome {
-            WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph) => graph,
+            WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph, _) => graph,
             WorkspaceFileUsageGraphBuildOutcome::Complete(_) => {
                 panic!("an incomplete source inventory cannot publish a complete graph")
             }

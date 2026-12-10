@@ -55,7 +55,9 @@ pub(super) fn hierarchy_incompleteness(reason: Option<PythonHierarchyReason>) ->
             | PythonHierarchyReason::DuplicateBase
             | PythonHierarchyReason::CyclicBases
             | PythonHierarchyReason::InconsistentLinearization
-            | PythonHierarchyReason::NotEffectiveMember,
+            | PythonHierarchyReason::NotEffectiveMember
+            | PythonHierarchyReason::StaleOwner
+            | PythonHierarchyReason::AmbiguousOwner,
         )
         | None => Incompleteness::Content,
     }
@@ -63,71 +65,16 @@ pub(super) fn hierarchy_incompleteness(reason: Option<PythonHierarchyReason>) ->
 
 const PYTHON_HIERARCHY_FACT_ID_DOMAIN: &[u8] = b"bifrost.code_query.python_hierarchy_fact.v2";
 const MAX_PYTHON_BASE_BRANCH_MEMBER_VISITS: usize = 16_384;
-pub(super) const PYTHON_HIERARCHY_FACT_KIND_LABELS: &[&str] = &[
-    "hierarchy",
-    "base",
-    "mro",
-    "member",
-    "override",
-    "call_lifecycle",
-    "call_context",
-    "override_signature",
-    "inference_failure",
-];
-pub(super) const PYTHON_HIERARCHY_OUTCOME_LABELS: &[&str] = &[
-    "complete",
-    "inconsistent",
-    "incomplete",
-    "unsupported",
-    "resolved",
-    "unresolved",
-    "non_class",
-    "external",
-    "selected",
-    "overrides",
-    "no_override",
-    "missing_call",
-    "multiple_calls",
-    "called",
-    "no_issue",
-    "super_mismatch",
-    "explicit_delete_call",
-    "approved_cleanup",
-    "init_calls_subclass",
-];
-pub(super) const PYTHON_HIERARCHY_REASON_LABELS: &[&str] = &[
-    "not_class",
-    "unresolved_base",
-    "non_class_base",
-    "external_base",
-    "implicit_generic_undecided_source_base",
-    "implicit_generic_undecided_factory",
-    "missing_runtime_bases",
-    "conflicting_runtime_bases",
-    "ambiguous_runtime_base",
-    "unsupported_base_expression",
-    "unknown_member_surface",
-    "base_branch_members_unavailable",
-    "duplicate_base",
-    "cyclic_bases",
-    "inconsistent_linearization",
-    "not_effective_member",
-    "visit_limit",
-    "cancelled",
-    "unsupported_language",
-    "unresolved_dispatch",
-    "dynamic_dispatch",
-    "conditional_call",
-    "receiver_binding_unknown",
-    "target_receiver_read_unavailable",
-    "incomplete_hierarchy",
-    "unsupported_call_shape",
-    "unresolved_super_binding",
-    "deferred_body",
-];
-pub(super) const PYTHON_BASE_RESOLUTION_LABELS: &[&str] =
-    &["resolved", "unresolved", "non_class", "external"];
-pub(super) const PYTHON_HIERARCHY_COVERAGE_LABELS: &[&str] = &["complete", "open"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::PYTHON_BASE_RESOLUTION_LABELS;
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::PYTHON_HIERARCHY_COVERAGE_LABELS;
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::PYTHON_HIERARCHY_FACT_KIND_LABELS;
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::PYTHON_HIERARCHY_OUTCOME_LABELS;
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::PYTHON_HIERARCHY_REASON_LABELS;
 
 #[derive(Debug, Clone)]
 pub(super) struct PythonHierarchyFactValue {

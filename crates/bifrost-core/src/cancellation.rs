@@ -1,7 +1,7 @@
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -18,6 +18,23 @@ pub fn is_cancelled_at_checkpoint(cancellation: Option<&CancellationToken>, inde
     index.is_multiple_of(256) && optional_is_cancelled(cancellation)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs where a concurrent host could act after a check returned and
+    /// before its caller used the answer. Lets a test force that interleaving.
+    static AFTER_CHECK_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_check_hook_for_test() {
+    AFTER_CHECK_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
 /// Cloneable cooperative-cancellation flag for bounded in-process work.
 ///
 /// Cancellation is advisory: callers set the shared flag and long-running
@@ -26,9 +43,14 @@ pub fn is_cancelled_at_checkpoint(cancellation: Option<&CancellationToken>, inde
 #[derive(Clone, Debug, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    cancel_wakes: Arc<Mutex<Vec<Weak<CancellationWake>>>>,
+    observed: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
     deadline: Option<Instant>,
     soft_deadline: Option<Instant>,
+    /// Reads as cancelled, on this token's own flag, once a parent's soft
+    /// deadline has passed. See [`CancellationToken::child_stopping_at_soft_deadline`].
+    soft_deadline_stops: bool,
     parent: Option<Arc<CancellationToken>>,
     additional_parent: Option<Arc<CancellationToken>>,
     /// What the work under this token is doing right now. See
@@ -54,6 +76,35 @@ pub struct CancellationToken {
     timeout_after_checks: Option<Arc<AtomicUsize>>,
     #[cfg(any(test, feature = "test-support"))]
     soft_deadline_after_checks: Option<Arc<AtomicUsize>>,
+}
+
+struct CancellationWake(Arc<dyn Fn() + Send + Sync>);
+impl std::fmt::Debug for CancellationWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CancellationWake")
+    }
+}
+
+/// Scoped explicit-cancellation notification. Dropping it unregisters from
+/// every existing parent signal; it never changes cancellation propagation.
+#[must_use]
+pub struct CancellationWakeRegistration {
+    wake: Arc<CancellationWake>,
+    signals: Vec<Arc<Mutex<Vec<Weak<CancellationWake>>>>>,
+}
+impl Drop for CancellationWakeRegistration {
+    fn drop(&mut self) {
+        for signal in &self.signals {
+            signal
+                .lock()
+                .expect("cancellation wake mutex poisoned")
+                .retain(|entry| {
+                    entry
+                        .upgrade()
+                        .is_some_and(|wake| !Arc::ptr_eq(&wake, &self.wake))
+                });
+        }
+    }
 }
 
 /// Restores the phase that was current when it was entered.
@@ -139,7 +190,99 @@ impl CancellationToken {
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let wakes = {
+            let mut registered = self
+                .cancel_wakes
+                .lock()
+                .expect("cancellation wake mutex poisoned");
+            let wakes = registered
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect::<Vec<_>>();
+            registered.retain(|wake| wake.strong_count() != 0);
+            wakes
+        };
+        // Subscribers may take their own condition mutex. Never invoke one
+        // while holding the token's registry (including during parent cancel).
+        for wake in wakes {
+            (wake.0)();
+        }
+    }
+
+    /// Register before checking cancellation and a condition under its mutex.
+    /// The callback must serialize notification on that same condition mutex.
+    /// Hard deadlines remain the waiter's one deadline, not a timer here.
+    pub fn register_cancel_wake(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> CancellationWakeRegistration {
+        let wake = Arc::new(CancellationWake(Arc::new(wake)));
+        let mut signals = Vec::<Arc<Mutex<Vec<Weak<CancellationWake>>>>>::new();
+        let mut pending = vec![self];
+        while let Some(token) = pending.pop() {
+            if !signals
+                .iter()
+                .any(|signal| Arc::ptr_eq(signal, &token.cancel_wakes))
+            {
+                token
+                    .cancel_wakes
+                    .lock()
+                    .expect("cancellation wake mutex poisoned")
+                    .push(Arc::downgrade(&wake));
+                signals.push(Arc::clone(&token.cancel_wakes));
+                if let Some(parent) = &token.parent {
+                    pending.push(parent);
+                }
+                if let Some(parent) = &token.additional_parent {
+                    pending.push(parent);
+                }
+            }
+        }
+        CancellationWakeRegistration { wake, signals }
+    }
+
+    /// Whether work has acknowledged this token's own cancellation by
+    /// observing it, directly or through a descendant. Cancelling a token alone
+    /// does not count as observing it, and neither does a descendant stopping
+    /// on its own deadline or local cancellation while this token was still
+    /// live. Distinct from [`Self::cancellation_observed`], which reports
+    /// whether a signal is present without saying that work saw it.
+    pub fn cancellation_acknowledged(&self) -> bool {
+        self.observed.load(Ordering::Acquire)
+    }
+
+    /// Exercise host delivery after the service's last cancellation check.
+    /// Read the explicit flag directly so the rendezvous does not acknowledge
+    /// cancellation on behalf of work that already finished.
+    #[cfg(all(unix, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn signal_after_work_for_test(&self) {
+        if let Ok(signal) = std::env::var("BIFROST_TEST_QUERY_POLLED_AFTER_WORK") {
+            let signal = match signal.as_str() {
+                "SIGINT" => libc::SIGINT,
+                "SIGTERM" => libc::SIGTERM,
+                _ => panic!("invalid test signal"),
+            };
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            while !self.cancelled.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!self.cancellation_acknowledged());
+        }
+    }
+
+    /// Identity shared by a token and its children, for isolating test probes.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn identity(&self) -> usize {
+        let mut root = self;
+        while let Some(parent) = &root.parent {
+            root = parent;
+        }
+        Arc::as_ptr(&root.cancelled) as usize
     }
 
     /// Return a token with operation-local cancellation that still observes
@@ -156,6 +299,19 @@ impl CancellationToken {
         }
     }
 
+    /// A [`Self::child`] that also reads as cancelled once this token's soft
+    /// deadline has passed, for optional work that must not outlive the soft
+    /// budget. The stop is the child's own: it never cancels this token, never
+    /// records a timeout or deadline phase on it, and a hard cancellation or
+    /// deadline of this token still reaches the child.
+    #[doc(hidden)]
+    pub fn child_stopping_at_soft_deadline(&self) -> Self {
+        Self {
+            soft_deadline_stops: true,
+            ..self.child()
+        }
+    }
+
     /// Observe both independent cancellation chains for one operation.
     pub fn combined_with(&self, other: &Self) -> Self {
         // Clones share a signal, but may carry different deadlines. Retain
@@ -169,6 +325,24 @@ impl CancellationToken {
             additional_parent: (!same_signal).then(|| Arc::new(other.clone())),
             ..Self::default()
         }
+    }
+
+    /// Observe both cancellation chains while reporting this operation's
+    /// phases and partial results through the first token's observers.
+    /// An identical cancellation chain needs no combined token.
+    pub fn combined_with_observing_self(&self, other: &Self) -> Self {
+        if Arc::ptr_eq(&self.cancelled, &other.cancelled)
+            && self.deadline == other.deadline
+            && self.soft_deadline == other.soft_deadline
+        {
+            return self.clone();
+        }
+        let mut combined = self.combined_with(other);
+        combined.phase = Arc::clone(&self.phase);
+        combined.timeout_phase = Arc::clone(&self.timeout_phase);
+        combined.phase_sink = self.phase_sink.clone();
+        combined.result_sink = self.result_sink.clone();
+        combined
     }
 
     /// Record what this token's work is doing, until the guard is dropped.
@@ -276,25 +450,35 @@ impl CancellationToken {
     }
 
     fn recorded_timeout_phase(&self) -> Option<String> {
-        self.timeout_phase
+        // Snapshot this token's record and drop its guard before walking the
+        // parents: `child()` shares both phase mutexes with its parent, so a
+        // recursion that held this lock would relock the same mutex on this
+        // thread and deadlock `deadline_phase()` (#16558).
+        let own = self
+            .timeout_phase
             .lock()
             .expect("cancellation timeout phase lock poisoned")
-            .clone()
-            .or_else(|| {
-                self.parent
-                    .as_ref()
-                    .and_then(|parent| parent.recorded_timeout_phase())
-            })
-            .or_else(|| {
-                self.additional_parent
-                    .as_ref()
-                    .and_then(|parent| parent.recorded_timeout_phase())
-            })
+            .clone();
+        own.or_else(|| {
+            self.parent
+                .as_ref()
+                .and_then(|parent| parent.recorded_timeout_phase())
+        })
+        .or_else(|| {
+            self.additional_parent
+                .as_ref()
+                .and_then(|parent| parent.recorded_timeout_phase())
+        })
     }
 
     /// Mark this token as stopped by its deadline. The first observer also
     /// records the current phase, under the phase lock, so no phase guard can
     /// restore an outer phase between the deadline and the record.
+    ///
+    /// This is the only place that holds one of the token's phase locks while
+    /// taking the other, and it always takes `phase` then `timeout_phase`.
+    /// Nothing may hold `timeout_phase` while taking `phase` or a parent's
+    /// lock, or a thread can hold what another waits for in the reverse order.
     fn record_timeout(&self) {
         if self.timed_out.swap(true, Ordering::AcqRel) {
             return;
@@ -415,9 +599,32 @@ impl CancellationToken {
         timed_out
     }
 
+    /// Side-effect-free cancellation/deadline observation for condition predicates.
+    /// Poll [`Self::is_cancelled`] before taking a condition mutex: polling may
+    /// advance test failpoints, record a timeout, or invoke cancellation wakers.
+    /// This accessor only reads the existing signal and deadline, including parents.
+    pub fn cancellation_observed(&self) -> bool {
+        self.cancellation_observed_at(Instant::now())
+    }
+
+    fn cancellation_observed_at(&self, now: Instant) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || self.deadline.is_some_and(|deadline| now >= deadline)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.cancellation_observed_at(now))
+            || self
+                .additional_parent
+                .as_ref()
+                .is_some_and(|parent| parent.cancellation_observed_at(now))
+    }
+
     #[track_caller]
     pub fn is_cancelled(&self) -> bool {
-        let cancelled = self.is_cancelled_unrecorded();
+        let cancelled = self.check_cancelled_marking_observed();
+        #[cfg(test)]
+        after_check_hook_for_test();
         if cancelled {
             crate::analyzer::execution_census::note_stop_observed();
             crate::analyzer::carried_context::mark_observed("token");
@@ -425,7 +632,29 @@ impl CancellationToken {
         cancelled
     }
 
-    fn is_cancelled_unrecorded(&self) -> bool {
+    /// Check this token and its ancestors, and mark `observed` on every token
+    /// whose flag (or deadline) this check read as set, in the same step that
+    /// read it. The check owns the identity of the tokens that fired; nothing
+    /// re-reads a flag after the check, so a token cancelled after the
+    /// decision (a host signal landing after an operation-local stop) cannot
+    /// be recorded as work that stopped on it. Each token's flag is read once
+    /// and the walk covers every chain, so a host whose flag is set when the
+    /// check runs is marked even when a nearer token also fires (#16036).
+    fn check_cancelled_marking_observed(&self) -> bool {
+        // Not short-circuited: every token in the chain is read exactly once.
+        let own = self.check_own_marking_observed();
+        let parent = self
+            .parent
+            .as_ref()
+            .is_some_and(|parent| parent.check_cancelled_marking_observed());
+        let additional = self
+            .additional_parent
+            .as_ref()
+            .is_some_and(|parent| parent.check_cancelled_marking_observed());
+        own | parent | additional
+    }
+
+    fn check_own_marking_observed(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(remaining) = &self.timeout_after_checks {
             let previous = remaining
@@ -461,7 +690,13 @@ impl CancellationToken {
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             self.record_timeout();
-            self.cancelled.store(true, Ordering::Release);
+            self.cancel();
+            self.observed.store(true, Ordering::Release);
+            return true;
+        }
+        if self.soft_deadline_stops && self.soft_deadline_passed_unrecorded() {
+            self.cancel();
+            self.observed.store(true, Ordering::Release);
             return true;
         }
         // An explicit caller cancellation that arrived before the deadline
@@ -470,15 +705,10 @@ impl CancellationToken {
             // Preserve publication of timeout/phase state on the slow path.
             // A live token still pays for only one relaxed flag load.
             std::sync::atomic::fence(Ordering::Acquire);
+            self.observed.store(true, Ordering::Release);
             return true;
         }
-        self.parent
-            .as_ref()
-            .is_some_and(|parent| parent.is_cancelled_unrecorded())
-            || self
-                .additional_parent
-                .as_ref()
-                .is_some_and(|parent| parent.is_cancelled_unrecorded())
+        false
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -519,6 +749,170 @@ impl CancellationToken {
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#14377: polling a clone's earlier deadline set the shared flag without waking unbounded subscribers"
+    )]
+    fn deadline_on_a_clone_notifies_the_shared_cancellation_signal() {
+        let token = CancellationToken::default();
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let notified = Arc::clone(&notifications);
+        let _registration = token.register_cancel_wake(move || {
+            notified.fetch_add(1, Ordering::AcqRel);
+        });
+        let expired = token.clone().with_timeout(Duration::ZERO);
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| assert!(expired.is_cancelled()))
+                .join()
+                .unwrap();
+        });
+        assert!(token.cancellation_observed());
+        assert!(token.is_timed_out());
+        assert_eq!(notifications.load(Ordering::Acquire), 1);
+        token.cancel();
+        assert_eq!(notifications.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    #[hardwon(
+        "#14377: a condition predicate must not advance failpoints, record timeouts or run cancellation callbacks"
+    )]
+    fn pure_cancellation_observation_has_no_polling_side_effects() {
+        let token = CancellationToken {
+            cancel_after_checks: Some(Arc::new(AtomicUsize::new(3))),
+            timeout_after_checks: Some(Arc::new(AtomicUsize::new(4))),
+            soft_deadline_after_checks: Some(Arc::new(AtomicUsize::new(5))),
+            ..Default::default()
+        };
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let notified = Arc::clone(&notifications);
+        let _registration = token.register_cancel_wake(move || {
+            notified.fetch_add(1, Ordering::AcqRel);
+        });
+        for request in [
+            token.clone(),
+            token.child(),
+            CancellationToken::default().combined_with(&token),
+        ] {
+            for _ in 0..20 {
+                assert!(!request.cancellation_observed());
+            }
+            let expired = request.with_timeout(Duration::ZERO);
+            assert!(expired.cancellation_observed());
+            assert!(!expired.timed_out.load(Ordering::Acquire));
+            assert!(!expired.cancelled.load(Ordering::Acquire));
+        }
+        assert_eq!(
+            token
+                .cancel_after_checks
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            token
+                .timeout_after_checks
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire),
+            4
+        );
+        assert_eq!(
+            token
+                .soft_deadline_after_checks
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire),
+            5
+        );
+        assert!(!token.timed_out.load(Ordering::Acquire));
+        assert!(!token.cancelled.load(Ordering::Acquire));
+        assert_eq!(notifications.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn scoped_cancel_wakes_unregister_and_run_outside_the_registry_lock() {
+        let parent = CancellationToken::default();
+        let child = parent.child();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let callback_token = parent.clone();
+        let registration = child.register_cancel_wake(move || {
+            let _nested = callback_token.register_cancel_wake(|| {});
+            tx.send(()).unwrap();
+        });
+        assert_eq!(parent.cancel_wakes.lock().unwrap().len(), 1);
+        assert_eq!(child.cancel_wakes.lock().unwrap().len(), 1);
+        parent.cancel();
+        rx.recv().unwrap();
+        drop(registration);
+        assert!(parent.cancel_wakes.lock().unwrap().is_empty());
+        assert!(child.cancel_wakes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancellation_observation_requires_a_true_check_and_marks_the_cancelled_ancestor() {
+        let first = CancellationToken::new();
+        let second = CancellationToken::new();
+        let child = first.combined_with(&second).child();
+        assert!(!child.is_cancelled());
+        assert!(!first.cancellation_acknowledged());
+        second.cancel();
+        assert!(!second.cancellation_acknowledged());
+        assert!(!child.cancellation_acknowledged());
+        assert!(is_cancelled_at_checkpoint(Some(&child), 256));
+        assert!(!child.cancellation_acknowledged());
+        assert!(!first.cancellation_acknowledged());
+        assert!(second.cancellation_acknowledged());
+        assert!(second.clone().cancellation_acknowledged());
+    }
+
+    #[test]
+    fn a_check_marks_every_cancelled_token_in_the_chain() {
+        let host = CancellationToken::new();
+        let local = CancellationToken::new();
+        let combined = local.combined_with(&host);
+        local.cancel();
+        host.cancel();
+        assert!(combined.is_cancelled());
+        assert!(local.cancellation_acknowledged());
+        assert!(host.cancellation_acknowledged());
+    }
+
+    #[test]
+    #[hardwon(
+        "#16036: a host signal landing between a check and its observation walk was recorded as observed"
+    )]
+    fn host_cancelled_after_a_local_stop_is_not_marked_observed() {
+        let host = CancellationToken::new();
+        let local = host.child();
+        local.cancel();
+        // The signal watcher cancels the host after the check decided the stop
+        // but before the check's caller continues, which is where the old
+        // after-the-fact walk read the host's flag.
+        let signalled = host.clone();
+        AFTER_CHECK_HOOK
+            .with(|hook| *hook.borrow_mut() = Some(Box::new(move || signalled.cancel())));
+        assert!(local.is_cancelled());
+        AFTER_CHECK_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(!host.cancellation_acknowledged());
+        assert!(host.is_cancelled());
+        assert!(host.cancellation_acknowledged());
+    }
+
+    #[test]
+    fn local_deadline_does_not_acknowledge_a_later_host_cancellation() {
+        let host = CancellationToken::new();
+        let local = host.child().with_timeout(Duration::ZERO);
+        assert!(local.is_cancelled());
+        assert!(!host.cancellation_acknowledged());
+        host.cancel();
+        assert!(!host.cancellation_acknowledged());
+        assert!(host.is_cancelled());
+        assert!(host.cancellation_acknowledged());
+    }
 
     #[test]
     fn child_observes_parent_without_propagating_local_cancellation() {
@@ -665,6 +1059,62 @@ mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "#16558: recorded_timeout_phase held a child's lock while locking its parents, so deadline_phase() could deadlock"
+    )]
+    fn recorded_timeout_phase_does_not_hold_a_childs_lock_while_walking_its_parents() {
+        // `child()` shares the parent's `phase` and `timeout_phase` mutexes.
+        // Looking for a recorded timeout phase must read this token's value,
+        // release that lock, and only then walk the parents. Holding the lock
+        // across the recursion would try to relock the shared mutex on the
+        // same thread, which std::sync::Mutex never grants.
+        let token = CancellationToken::new();
+        let child = token.child();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            sender
+                .send(child.deadline_phase())
+                .expect("the test's receiver lives until after the join");
+        });
+        // The bounded receive is only a failure guard: on the fixed code the
+        // phase arrives immediately, while a regression parks the child thread
+        // on the mutex it already holds. Keep the handle so a panic in the
+        // worker is reported as that panic: a disconnected channel means the
+        // worker unwound before sending, not that it reacquired the lock.
+        let phase = match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(phase) => {
+                if let Err(panic) = worker.join() {
+                    std::panic::resume_unwind(panic);
+                }
+                phase
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match worker.join() {
+                Ok(()) => {
+                    panic!("the deadline phase worker exited without sending a phase or panicking")
+                }
+                Err(panic) => std::panic::resume_unwind(panic),
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Joining now would wait forever on the mutex the worker holds,
+                // so report the regression instead of hanging the test.
+                panic!(
+                    "deadline_phase() on a child reacquired the timeout phase lock it already held"
+                );
+            }
+        };
+        assert_eq!(phase, None);
+
+        // The parent walk itself still finds the nearest recorded phase: a
+        // combined token has its own locks, so its parent's record is reached
+        // only through `recorded_timeout_phase`.
+        let parent = CancellationToken::new().with_deadline(Instant::now());
+        let _parent_phase = parent.enter_phase("parent phase");
+        assert!(parent.is_cancelled());
+        let combined = parent.combined_with(&CancellationToken::new());
+        assert_eq!(combined.deadline_phase().as_deref(), Some("parent phase"));
+    }
+
+    #[test]
     fn soft_deadline_is_inherited_and_never_cancels() {
         let token = CancellationToken::default().with_soft_deadline(Instant::now());
         let child = token.child();
@@ -673,5 +1123,30 @@ mod tests {
         assert!(!child.is_cancelled());
         assert!(!child.is_timed_out());
         assert!(!token.is_cancelled());
+    }
+
+    #[test]
+    #[hardwon("#19708: the combined frontier prefetch ignored the request's soft deadline")]
+    fn soft_stopping_child_stops_alone_without_a_timeout_on_its_parent() {
+        let parent = CancellationToken::default().with_soft_deadline(Instant::now());
+        let phase = parent.enter_phase("serving the request");
+        let child = parent.child_stopping_at_soft_deadline();
+
+        assert!(child.is_cancelled(), "the soft deadline stops the child");
+        assert!(!child.is_timed_out(), "a soft stop is not a timeout");
+        assert!(!parent.is_cancelled());
+        assert!(!parent.is_timed_out());
+        assert_eq!(
+            parent.deadline_phase().as_deref(),
+            Some("serving the request")
+        );
+        assert!(parent.soft_deadline_passed(), "the parent still reports it");
+
+        let hard = CancellationToken::default();
+        let hard_child = hard.child_stopping_at_soft_deadline();
+        assert!(!hard_child.is_cancelled(), "no soft deadline, no stop");
+        hard.cancel();
+        assert!(hard_child.is_cancelled(), "a hard cancel still reaches it");
+        drop(phase);
     }
 }

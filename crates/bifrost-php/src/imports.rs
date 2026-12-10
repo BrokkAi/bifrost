@@ -113,13 +113,19 @@ fn fold_include_expression(
                             .find(|child| !child.is_extra())?,
                     ));
                 }
-                "name" if node_text(node, source).eq_ignore_ascii_case("__DIR__") => {
+                "name"
+                    if crate::php_magic_constant(node_text(node, source))
+                        == Some(crate::PhpMagicConstant::Dir) =>
+                {
                     paths.push(IncludePath::Directory {
                         parents: 0,
                         suffix: String::new(),
                     });
                 }
-                "name" if node_text(node, source).eq_ignore_ascii_case("__FILE__") => {
+                "name"
+                    if crate::php_magic_constant(node_text(node, source))
+                        == Some(crate::PhpMagicConstant::File) =>
+                {
                     paths.push(IncludePath::FileAnchor);
                 }
                 "binary_expression" if binary_operator_is_dot(node, source) => {

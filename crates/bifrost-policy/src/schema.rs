@@ -1,4 +1,4 @@
-//! Executable schema metadata for RQLP schema version 2.
+//! Executable schema metadata for RQLP schema version 5.
 //!
 //! This module is the single vocabulary registry for policy and endpoint
 //! authoring.  The source decoder, hover/completion support, formatter, and
@@ -13,14 +13,20 @@ use brokk_bifrost_analysis::schema_version::{
 use std::sync::OnceLock;
 
 // #11466: typed return-value paths require explicit policy syntax support.
-pub const POLICY_SCHEMA_VERSION: u32 = 2;
+pub const POLICY_SCHEMA_VERSION: u32 = 5;
 
 /// First policy syntax that can represent projected return ports.
 pub(crate) const PROJECTED_RETURN_VALUE_SCHEMA_VERSION: u32 = 2;
 
+/// First policy syntax that represents field ports as sink operands.
+pub(crate) const FIELD_PORT_SCHEMA_VERSION: u32 = 4;
+
 const POLICY_SCHEMA_VERSIONS: &[SchemaVersionDescriptor] = &[
     SchemaVersionDescriptor::new(1, None, true),
-    SchemaVersionDescriptor::new(POLICY_SCHEMA_VERSION, Some(1), true),
+    SchemaVersionDescriptor::new(2, Some(1), true),
+    SchemaVersionDescriptor::new(3, Some(2), true),
+    SchemaVersionDescriptor::new(4, Some(3), true),
+    SchemaVersionDescriptor::new(POLICY_SCHEMA_VERSION, Some(4), true),
 ];
 
 static POLICY_SCHEMA_VERSION_REGISTRY: OnceLock<SchemaVersionRegistry> = OnceLock::new();
@@ -38,6 +44,9 @@ pub fn supported_policy_schema_versions() -> Vec<u32> {
 const POLICY_SCHEMA_CHANGES: &[(u32, SchemaVersionChange)] = &[
     (1, SchemaVersionChange::Additive),
     (2, SchemaVersionChange::Additive),
+    (3, SchemaVersionChange::Additive),
+    (4, SchemaVersionChange::Additive),
+    (5, SchemaVersionChange::Additive),
 ];
 
 fn policy_schema_registry() -> &'static SchemaVersionRegistry {
@@ -342,6 +351,7 @@ policy_records! {
     RqlFile { labels: ["rql-file"], layout: KeywordPairs, owner: OwnerApplicability::BOTH, signature: "(rql-file [:schema-version N] :path \"workspace/relative.rql\")", description: "Reference one workspace-relative RQL selector for deferred loading." }
     GeneratedMessage { labels: ["generated-message"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(generated-message :relation can-reach)", description: "Generate the fixed source-display can-reach sink-display message after proven flow." }
     CvssSeverity { labels: ["cvss-severity"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ALL, signature: "(cvss-severity :when-unscored unrated|note|warning|error)", description: "Derive severity from CVSS with an explicit unscored fallback." }
+    Possible { labels: ["possible"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ALL, signature: "(possible :reason \"text\")", description: "Declare findings possible with a reason." }
     ProvenSubset { labels: ["proven-subset"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ALL, signature: "(proven-subset :reason \"text\")", description: "Declare that the policy reports proven findings but is not exhaustive." }
     ReturnValue { labels: ["return-value"], layout: KeywordPairs, owner: OwnerApplicability::BOTH, signature: "(return-value :path [STEP...])", description: "Bind a typed component of the normal return value." }
     ProjectionElement { labels: ["element"], layout: KeywordPairs, owner: OwnerApplicability::BOTH, signature: "(element)", description: "Select a summarized indexed element." }
@@ -377,14 +387,14 @@ policy_records! {
     Sanitizer { labels: ["sanitizer"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(sanitizer :id ID :selector SELECTOR (:input PORT :output PORT | :when (result VALUE [:index N]) :sanitizes OPERAND [:requires [...]]) :removes [LABEL...])", description: "Declare a transfer sanitizer or a branch-conditioned sanitizer, exclusively." }
     StoreWrite { labels: ["store-write"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(store-write :id ID :selector SELECTOR :store STORE [:key PORT] [:instance PORT] :input PORT)", description: "Declare that the selected call writes its input port's value into the named persistence store, optionally discriminated by a key port and an instance port." }
     StoreRead { labels: ["store-read"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(store-read :id ID :selector SELECTOR :store STORE [:key PORT] [:instance PORT] :output PORT)", description: "Declare that the selected call's output port returns data from the named persistence store under the same optional key and instance dimensions." }
-    EntryPoint { labels: ["entry-point"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(entry-point :id ID :selector SELECTOR :parameter (argument ...) :labels [LABEL...])", description: "Declare one framework-invoked entry point: the analysis roots the selected procedure declaration and taints the bound formal parameter on entry." }
+    EntryPoint { labels: ["entry-point"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(entry-point :id ID :selector SELECTOR [:parameter (argument ...) :labels [LABEL...]])", description: "Assert execution of the selected procedure body; optionally taint a formal with paired parameter and labels." }
     Origin { labels: ["origin"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_FLOW, signature: "(origin :id ID :display-name TEXT :selector SELECTOR :bind PORT)", description: "Declare one value-flow origin: the site and typed port where the tracked value is established." }
     Observation { labels: ["observation"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_FLOW, signature: "(observation :id ID :display-name TEXT :selector SELECTOR :observed-operand PORT)", description: "Declare one value-flow observation: the site and typed port that consumes the tracked value." }
     Kill { labels: ["kill"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_FLOW, signature: "(kill :id ID :selector SELECTOR (:input PORT :output PORT | :when (result VALUE [:index N]) :sanitizes OPERAND [:requires [...]]))", description: "Declare a value-flow kill as a transfer or a branch-conditioned operand sanitizer." }
     TransformEntry { labels: ["transform"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT_OR_FLOW, signature: "(transform :id ID :selector SELECTOR :input PORT :output PORT [:removes [...]] [:adds [...]])", description: "Declare one policy-local input-to-output transform; taint may also rewrite labels." }
     ExternalModel { labels: ["external-model"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(external-model :id ID :selector SELECTOR :transfers [TRANSFER...])", description: "Declare typed transfer behavior for one external API." }
     Transfer { labels: ["transfer"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(transfer :from PORT :to PORT :labels [LABEL...] :effect EFFECT)", description: "Move selected labels between two typed external-model ports." }
-    Field { labels: ["field"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(field :name \"NAME\" :of (argument ...)|receiver)", description: "Bind one named field of an argument or receiver as an external-model write destination." }
+    Field { labels: ["field"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(field :name \"NAME\" :of (argument ...)|receiver)", description: "Bind a named field of an argument as a sink or of an argument or receiver as an external-model write destination." }
     SanitizeEffect { labels: ["sanitize"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(sanitize :removes [LABEL...])", description: "Remove one or more labels during an external transfer." }
     TransformEffect { labels: ["transform"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(transform [:removes [...]] [:adds [...]])", description: "Remove and/or add labels during an external transfer." }
     FindingCombination { labels: ["finding-combination"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(finding-combination :id ID :source PREDICATE :sink PREDICATE :message TEXT ...)", description: "Override generic presentation for one finite source/sink endpoint combination." }
@@ -629,7 +639,7 @@ macro_rules! value_shapes {
                     Self::Severity | Self::FixedOrUnratedSeverity => Some(AtomDomain::Severity),
                     Self::EndpointRole => Some(AtomDomain::EndpointRole),
                     Self::EndpointSetKind => Some(AtomDomain::EndpointSetKind),
-                    Self::EndpointBinding | Self::PolicyPort | Self::TypestateBinding => {
+                    Self::EndpointBinding | Self::PolicyPort | Self::SinkPolicyPort | Self::TypestateBinding => {
                         Some(AtomDomain::Port)
                     }
                     Self::TypestateCallBinding
@@ -700,6 +710,7 @@ macro_rules! value_shapes {
                     | Self::PositiveInteger
                     | Self::AnalysisRecord
                     | Self::WithoutFlowSpec
+                    | Self::PossibleRecord
                     | Self::ProvenSubsetRecord
                     | Self::ReportOptions
                     | Self::WitnessOptions
@@ -801,6 +812,7 @@ macro_rules! value_shapes {
                     Self::SanitizerResult | Self::SanitizerLiteral => &[],
                     Self::AnalysisRecord => &[PolicyRecord::Analysis],
                     Self::WithoutFlowSpec => &[PolicyRecord::WithoutFlow],
+                    Self::PossibleRecord => &[PolicyRecord::Possible],
                     Self::ProvenSubsetRecord => &[PolicyRecord::ProvenSubset],
                     Self::ReportOptions => &[PolicyRecord::Report],
                     Self::WitnessOptions => &[PolicyRecord::Witness],
@@ -821,7 +833,7 @@ macro_rules! value_shapes {
                     | Self::TypestateCallBinding
                     | Self::ExternalModelPort => &[PolicyRecord::Argument, PolicyRecord::Result, PolicyRecord::ReturnValue],
                     Self::TypestateArgumentCondition => &[PolicyRecord::ArgumentCondition],
-                    Self::ExternalModelWritePort => &[
+                    Self::SinkPolicyPort | Self::ExternalModelWritePort => &[
                         PolicyRecord::Argument,
                         PolicyRecord::Result,
                         PolicyRecord::ReturnValue,
@@ -1094,6 +1106,7 @@ value_shapes! {
     Boolean => "true or false",
     AnalysisRecord => "an analysis record whose fields agree with its explicit type",
     WithoutFlowSpec => "a without-flow record with no sink selector",
+    PossibleRecord => "a possible record with a bounded reason",
     ProvenSubsetRecord => "a proven-subset record with a bounded reason",
     ReportOptions => "a report record",
     WitnessOptions => "a witness record",
@@ -1109,6 +1122,7 @@ value_shapes! {
     EndpointSemantics => "source-semantics or sink-semantics matching the endpoint role",
     ProjectionPath => "a non-empty vector of typed component steps",
     PolicyPort => "matched-value, receiver, return-value, an indexed result record, or an argument record",
+    SinkPolicyPort => "a policy port or a field of an argument used as a sink",
     SanitizerWhen => "a result condition: true, false, nil, or non-nil, with optional result index",
     SanitizerResult => "true, false, nil, or non-nil",
     SanitizerOperand => "receiver or an indexed argument",
@@ -1346,6 +1360,8 @@ policy_fields! {
     PolicyDescription { record: Policy, labels: ["description"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: Description, owner: OwnerApplicability::POLICY_ALL, signature: ":description \"text\"", description: "Add bounded descriptive text." }
     PolicyHelpUri { record: Policy, labels: ["help-uri"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: HelpUri, owner: OwnerApplicability::POLICY_ALL, signature: ":help-uri \"https://...\"", description: "Link to absolute HTTP(S) remediation help." }
     PolicyTags { record: Policy, labels: ["tags"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SET_64, shape: PolicyTags, owner: OwnerApplicability::POLICY_ALL, signature: ":tags [TAG...]", description: "Attach a duplicate-free set of bounded policy tags." }
+    PolicyCertainty { record: Policy, labels: ["certainty"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: PossibleRecord, owner: OwnerApplicability::POLICY_ALL, signature: ":certainty (possible :reason \"text\")", description: "Cap findings at possible with an authored reason." }
+    PossibleReason { record: Possible, labels: ["reason"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Description, owner: OwnerApplicability::POLICY_ALL, signature: ":reason \"text\"", description: "Explain why the policy declares findings possible." }
     PolicyCoverage { record: Policy, labels: ["coverage"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: ProvenSubsetRecord, owner: OwnerApplicability::POLICY_ALL, signature: ":coverage (proven-subset :reason \"text\")", description: "Declare a proven subset and the reason the policy is not exhaustive." }
     ProvenSubsetReason { record: ProvenSubset, labels: ["reason"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Description, owner: OwnerApplicability::POLICY_MATCH, signature: ":reason \"text\"", description: "Explain the missing coverage in bounded text." }
     PolicyAnalysis { record: Policy, labels: ["analysis"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: AnalysisRecord, owner: OwnerApplicability::POLICY_ALL, signature: ":analysis (analysis ...)", description: "Provide the explicitly typed diagnostic-neutral analysis declaration." }
@@ -1373,7 +1389,7 @@ policy_fields! {
     DeclarationSelectionDocumentSchemaVersion { record: DeclarationSelectionDocument, labels: ["schema-version"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: SchemaVersion, owner: OwnerApplicability::DECLARATION_SELECTION, signature: ":schema-version N", description: "Pin the standalone declaration-selection document version exactly." }
     DeclarationSelectionDocumentLanguage { record: DeclarationSelectionDocument, labels: ["language"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: SelectorLanguages, owner: OwnerApplicability::DECLARATION_SELECTION, signature: ":language LANGUAGE", description: "Declare the one analyzer language of every selected declaration; it must equal the importing reference's language." }
     DeclarationSelectionDocumentRqlSchemaVersion { record: DeclarationSelectionDocument, labels: ["rql-schema-version"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: SchemaVersion, owner: OwnerApplicability::DECLARATION_SELECTION, signature: ":rql-schema-version N", description: "Provide one inherited RQL schema version default for selectors in this document." }
-    DeclarationSelectionDocumentDeclarations { record: DeclarationSelectionDocument, labels: ["declarations"], placement: FieldPlacement::Keyword, required: Required, multiplicity: ValueMultiplicity::set(1, brokk_bifrost_rql::query::MAX_QUERY_BRANCHES), shape: DeclarationSelectors, owner: OwnerApplicability::DECLARATION_SELECTION, signature: ":declarations [(rql (enclosing-decl ...))...]", description: "List the exact declarations: each an inline enclosing-decl selector of a function, method, or class with an exact name, optionally inside one exactly named owner." }
+    DeclarationSelectionDocumentDeclarations { record: DeclarationSelectionDocument, labels: ["declarations"], placement: FieldPlacement::Keyword, required: Required, multiplicity: ValueMultiplicity::set(1, brokk_bifrost_rql_api::query::MAX_QUERY_BRANCHES), shape: DeclarationSelectors, owner: OwnerApplicability::DECLARATION_SELECTION, signature: ":declarations [(rql (enclosing-decl ...))...]", description: "List the exact declarations: each an inline enclosing-decl selector of a function, method, or class with an exact name, optionally inside one exactly named owner." }
     DeclarationSelectionFilePath { record: DeclarationSelectionFile, labels: ["path"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: WorkspacePath, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":path \"workspace-relative.rqlp\"", description: "Name one workspace-relative declaration-selection document." }
     DeclarationSelectionFileLanguage { record: DeclarationSelectionFile, labels: ["language"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: SelectorLanguages, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":language LANGUAGE", description: "Require the imported document to select declarations of exactly this analyzer language." }
     ProcedureEffectsOfBinding { record: ProcedureEffectsOf, labels: ["binding"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: RowName, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":binding NAME", description: "Name the earlier row binding whose selected declarations feed procedure-effects." }
@@ -1389,6 +1405,7 @@ policy_fields! {
     AnalysisCallModeling { record: Analysis, labels: ["call-modeling"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: CallModelingSpec, owner: OwnerApplicability::POLICY_TAINT_TYPESTATE_OR_FLOW, signature: ":call-modeling (call-modeling :unmodeled paranoid|optimistic|require-model)", description: "Choose fallback behavior for unmodeled calls; omission defaults to paranoid." }
     AnalysisThreatModels { record: Analysis, labels: ["threat-models"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: NON_EMPTY_SET_6, shape: ThreatModels, owner: OwnerApplicability::POLICY_TAINT, signature: ":threat-models [remote|commandargs|environment|stdin|file|database...]", description: "Select the active threat models for source endpoints; omission defaults to [remote]." }
     AnalysisOnUnknown { record: Analysis, labels: ["on-unknown"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: OnUnknownSpec, owner: OwnerApplicability::POLICY_ALL, signature: ":on-unknown (on-unknown :verdict abstain|warn-unreliable|fail-closed|treat-may-as-finding)", description: "Choose what a verdict blocked by unknown evidence does; omission defaults to abstain." }
+    AnalysisBarrierOutAtSinks { record: Analysis, labels: ["barrier-out-at-sinks"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: Boolean, owner: OwnerApplicability::POLICY_MATCH, signature: ":barrier-out-at-sinks true|false", description: "Stop pointer invalidation provenance on outgoing paths at each reached sink; omission is false." }
     AnalysisCompletion { record: Analysis, labels: ["completion"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: CompletionSpec, owner: OwnerApplicability::POLICY_MATCH, signature: ":completion (inconclusive-on [depth_bound_reached])", description: "Treat a reached or undecidable depth bound as run incompleteness." }
     InconclusiveOnMarkers { record: InconclusiveOn, labels: [], placement: FieldPlacement::Positional { index: 0 }, required: Required, multiplicity: SCALAR, shape: CompletionMarkers, owner: OwnerApplicability::POLICY_MATCH, signature: "[depth_bound_reached]", description: "Name the typed query marker that prevents a clean unbounded claim." }
     AnalysisLanguages { record: Analysis, labels: ["languages"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: ValueMultiplicity::sequence(1, 64), shape: SelectorLanguages, owner: OwnerApplicability::POLICY_ALL, signature: ":languages [LANGUAGE...]", description: "Conjoin one shared language scope with every inline RQL and referenced RQL selector in this analysis; `jvm` expands to [java, kotlin, scala] and `js-ts` expands to [javascript, typescript]." }
@@ -1518,7 +1535,7 @@ policy_fields! {
     SinkDisplayName { record: Sink, labels: ["display-name"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: DisplayText, owner: OwnerApplicability::POLICY_TAINT, signature: ":display-name \"phrase\"", description: "Set the generated-message phrase for this sink." }
     SinkCategories { record: Sink, labels: ["categories"], placement: FieldPlacement::Keyword, required: Required, multiplicity: NON_EMPTY_SET_64, shape: Categories, owner: OwnerApplicability::POLICY_TAINT, signature: ":categories [CATEGORY...]", description: "Attach exact sink categories." }
     SinkSelector { record: Sink, labels: ["selector"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Selector, owner: OwnerApplicability::POLICY_TAINT, signature: ":selector SELECTOR", description: "Select the sink sites." }
-    SinkDangerousOperand { record: Sink, labels: ["dangerous-operand"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: PolicyPort, owner: OwnerApplicability::POLICY_TAINT, signature: ":dangerous-operand PORT", description: "Bind the sink operand that consumes tainted data." }
+    SinkDangerousOperand { record: Sink, labels: ["dangerous-operand"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: SinkPolicyPort, owner: OwnerApplicability::POLICY_TAINT, signature: ":dangerous-operand PORT", description: "Bind the sink operand that consumes tainted data." }
     SinkAccepts { record: Sink, labels: ["accepts"], placement: FieldPlacement::Keyword, required: Required, multiplicity: NON_EMPTY_SET_64, shape: TaintLabels, owner: OwnerApplicability::POLICY_TAINT, signature: ":accepts [LABEL...]", description: "Declare the non-empty labels accepted by the sink." }
     SinkTags { record: Sink, labels: ["tags"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SET_64, shape: TaintTags, owner: OwnerApplicability::POLICY_TAINT, signature: ":tags [TAG...]", description: "Attach exact sink tags." }
     SinkImpacts { record: Sink, labels: ["impacts"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SET_64, shape: TaintImpacts, owner: OwnerApplicability::POLICY_TAINT, signature: ":impacts [IMPACT...]", description: "Attach exact sink impacts." }
@@ -1581,8 +1598,8 @@ policy_fields! {
     StoreReadOutput { record: StoreRead, labels: ["output"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: PolicyPort, owner: OwnerApplicability::POLICY_TAINT, signature: ":output PORT", description: "Bind the port that returns data read from the store." }
     EntryPointId { record: EntryPoint, labels: ["id"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: LocalEntryId, owner: OwnerApplicability::POLICY_TAINT, signature: ":id \"entry-id\"", description: "Set the entry-point identity." }
     EntryPointSelector { record: EntryPoint, labels: ["selector"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Selector, owner: OwnerApplicability::POLICY_TAINT, signature: ":selector SELECTOR", description: "Select the entry-point procedure declarations." }
-    EntryPointParameterField { record: EntryPoint, labels: ["parameter"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: EntryPointParameter, owner: OwnerApplicability::POLICY_TAINT, signature: ":parameter (argument :index N)|(argument :name \"NAME\")", description: "Bind the formal parameter tainted on entry." }
-    EntryPointLabels { record: EntryPoint, labels: ["labels"], placement: FieldPlacement::Keyword, required: Required, multiplicity: NON_EMPTY_SET_64, shape: TaintLabels, owner: OwnerApplicability::POLICY_TAINT, signature: ":labels [LABEL...]", description: "Declare the non-empty labels the parameter carries on entry." }
+    EntryPointParameterField { record: EntryPoint, labels: ["parameter"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: EntryPointParameter, owner: OwnerApplicability::POLICY_TAINT, signature: ":parameter (argument :index N)|(argument :name \"NAME\")", description: "Optionally bind the formal parameter tainted on entry; requires non-empty labels." }
+    EntryPointLabels { record: EntryPoint, labels: ["labels"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: NON_EMPTY_SET_64, shape: TaintLabels, owner: OwnerApplicability::POLICY_TAINT, signature: ":labels [LABEL...]", description: "Declare non-empty labels paired with parameter; omit both for execution-only entry." }
     TransformId { record: TransformEntry, labels: ["id"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: LocalEntryId, owner: OwnerApplicability::POLICY_TAINT_OR_FLOW, signature: ":id \"entry-id\"", description: "Set the transform identity." }
     TransformSelector { record: TransformEntry, labels: ["selector"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Selector, owner: OwnerApplicability::POLICY_TAINT_OR_FLOW, signature: ":selector SELECTOR", description: "Select transform calls or values." }
     TransformInput { record: TransformEntry, labels: ["input"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: PolicyPort, owner: OwnerApplicability::POLICY_TAINT_OR_FLOW, signature: ":input PORT", description: "Bind the transform input value." }
@@ -1593,8 +1610,8 @@ policy_fields! {
     ExternalModelSelector { record: ExternalModel, labels: ["selector"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Selector, owner: OwnerApplicability::POLICY_TAINT, signature: ":selector SELECTOR", description: "Select the modeled external calls." }
     ExternalModelTransfers { record: ExternalModel, labels: ["transfers"], placement: FieldPlacement::Keyword, required: Required, multiplicity: ValueMultiplicity::set(1, 256), shape: Transfers, owner: OwnerApplicability::POLICY_TAINT, signature: ":transfers [(transfer ...)...]", description: "Declare a duplicate-free semantic set of typed port transfers." }
     TransferFrom { record: Transfer, labels: ["from"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: ExternalModelPort, owner: OwnerApplicability::POLICY_TAINT, signature: ":from receiver|return-value|(result :index N)|(argument ...)", description: "Bind the transfer input call port; matched-value is forbidden." }
-    FieldName { record: Field, labels: ["name"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Name, owner: OwnerApplicability::POLICY_TAINT, signature: ":name \"field-name\"", description: "Name the written field on the base port's object." }
-    FieldOfBase { record: Field, labels: ["of"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: ExternalModelPort, owner: OwnerApplicability::POLICY_TAINT, signature: ":of (argument ...)|receiver", description: "Bind the object whose field is written: an argument or the receiver." }
+    FieldName { record: Field, labels: ["name"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Name, owner: OwnerApplicability::POLICY_TAINT, signature: ":name \"field-name\"", description: "Name the selected field on the base port's object." }
+    FieldOfBase { record: Field, labels: ["of"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: ExternalModelPort, owner: OwnerApplicability::POLICY_TAINT, signature: ":of (argument ...)|receiver", description: "Bind the object whose field is selected: an argument, or the receiver for model writes." }
     TransferTo { record: Transfer, labels: ["to"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: ExternalModelWritePort, owner: OwnerApplicability::POLICY_TAINT, signature: ":to receiver|return-value|(result :index N)|(argument ...)|(field :name \"NAME\" :of PORT)", description: "Bind the transfer output call port or one written field of an argument or receiver; matched-value is forbidden." }
     TransferLabels { record: Transfer, labels: ["labels"], placement: FieldPlacement::Keyword, required: Required, multiplicity: NON_EMPTY_SET_64, shape: TaintLabels, owner: OwnerApplicability::POLICY_TAINT, signature: ":labels [LABEL...]", description: "Select the non-empty labels affected by this transfer." }
     TransferEffectField { record: Transfer, labels: ["effect"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: TransferEffect, owner: OwnerApplicability::POLICY_TAINT, signature: ":effect propagate|(sanitize ...)|(transform ...)", description: "Choose propagation, sanitization, or transformation." }
@@ -2224,9 +2241,9 @@ mod tests {
     /// analyzer registry entry, and every registry entry is spellable.
     #[test]
     fn assertion_atom_spellings_mirror_the_analyzer_occurrence_registries() {
-        use brokk_bifrost_rql::structural::occurrences::{
-            ALL_NAMESPACES, ALL_OCCURRENCE_CLASSES, ALL_OCCURRENCE_ROLES,
-        };
+        use brokk_bifrost_analysis::analyzer::structural::occurrences::ALL_NAMESPACES;
+        use brokk_bifrost_analysis::analyzer::structural::occurrences::ALL_OCCURRENCE_CLASSES;
+        use brokk_bifrost_analysis::analyzer::structural::occurrences::ALL_OCCURRENCE_ROLES;
 
         let roles = atom_values(AtomDomain::OccurrenceRole)
             .flat_map(|descriptor| descriptor.spellings.iter().copied())

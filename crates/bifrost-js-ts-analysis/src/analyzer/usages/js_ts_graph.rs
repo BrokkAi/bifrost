@@ -126,22 +126,48 @@ fn js_ts_hosts(analyzer: &dyn IAnalyzer) -> JsTsHosts<'_> {
     )
 }
 
+fn rooted_jsts_usage_index(
+    analyzer: &dyn IAnalyzer,
+    hosts: &JsTsHosts<'_>,
+) -> Option<JsTsUsageIndex> {
+    let indices = JS_TS_LANGUAGES
+        .into_iter()
+        .filter_map(|language| {
+            resolve_js_ts_source(analyzer, language).and_then(jsts_usage_index_for_parallel_scan)
+        })
+        .collect::<Vec<_>>();
+    let aliases = hosts.alias_resolver()?;
+    Some(combine_jsts_usage_indices(
+        aliases,
+        indices.iter().map(|index| &***index),
+    ))
+}
+
 fn combined_jsts_usage_index(
     analyzer: &dyn IAnalyzer,
     hosts: &JsTsHosts<'_>,
 ) -> Option<JsTsUsageIndex> {
     let mut cached_indices = Vec::new();
     for language in JS_TS_LANGUAGES {
-        if let Some(index) =
-            resolve_js_ts_source(analyzer, language).and_then(jsts_usage_index_for_parallel_scan)
-        {
-            cached_indices.push(index);
-        }
+        let Some(host) = resolve_js_ts_source(analyzer, language) else {
+            continue;
+        };
+        let Some(index) =
+            jsts_usage_index_for_parallel_scan(host).filter(|index| index.inventory.is_complete())
+        else {
+            host.record_read_gap(
+                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "JS/TS usage index unavailable".into(),
+                ),
+            );
+            return None;
+        };
+        cached_indices.push(index);
     }
     let aliases = hosts.alias_resolver()?;
     Some(combine_jsts_usage_indices(
         aliases,
-        cached_indices.iter().map(std::convert::AsRef::as_ref),
+        cached_indices.iter().map(|index| &***index),
     ))
 }
 
@@ -158,7 +184,7 @@ where
     F: Fn(&ProjectFile) -> bool + Sync + Copy,
 {
     let hosts = js_ts_hosts(analyzer);
-    let combined_index = combined_jsts_usage_index(analyzer, &hosts)?;
+    let combined_index = rooted_jsts_usage_index(analyzer, &hosts)?;
     let prep = inverted::prepare_scoped_scan(analyzer, &combined_index, callers);
     let mut edges: BTreeMap<(UsageNodeKey, UsageNodeKey), Vec<CallSite>> = BTreeMap::new();
     let mut truncated: BTreeMap<UsageNodeKey, usize> = BTreeMap::new();
@@ -248,6 +274,7 @@ where
                 Some(reasons.clone())
             }
         },
+        retention_charge: Default::default(),
     })
 }
 
@@ -288,7 +315,7 @@ pub(crate) fn cached_jsts_index(
     analyzer: &dyn IAnalyzer,
     language: Language,
     cancellation: Option<&CancellationToken>,
-) -> Option<Arc<JsTsUsageIndex>> {
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>> {
     resolve_js_ts_source(analyzer, language)?.complete_usage_index(cancellation)
 }
 
@@ -372,6 +399,7 @@ impl<'a> UsageQueryResolver<'a> for JsTsQueryResolver {
         Some(Self)
     }
 
+    #[allow(clippy::result_large_err)]
     fn find_usages(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -388,8 +416,13 @@ impl<'a> UsageQueryResolver<'a> for JsTsQueryResolver {
         // JavaScript declaration of the same name, and each is scanned against
         // its own dialect's index. The index itself is analyzer-cached, so the
         // repeat lookups a multi-candidate group makes are map hits.
-        let mut hosts: Vec<(Language, &dyn JsTsSource, Arc<JsTsUsageIndex>)> = Vec::new();
-        union_candidate_usages_with_limit(
+        let mut hosts: Vec<(
+            Language,
+            &dyn JsTsSource,
+            Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>,
+        )> = Vec::new();
+        let mut global_coverage_gap = false;
+        let outcome = union_candidate_usages_with_limit(
             overloads,
             max_usages,
             scan_scope.max_unproven(),
@@ -435,7 +468,7 @@ impl<'a> UsageQueryResolver<'a> for JsTsQueryResolver {
                     .iter()
                     .find(|(dialect, _, _)| *dialect == language)
                     .expect("host for this dialect was just resolved");
-                Ok(scan_js_ts_target_usages(
+                let (contribution, target_global_gap) = scan_js_ts_target_usages(
                     *host,
                     scope.token(),
                     analyzer,
@@ -443,9 +476,40 @@ impl<'a> UsageQueryResolver<'a> for JsTsQueryResolver {
                     target,
                     scan_scope,
                     language,
-                ))
+                );
+                global_coverage_gap |= target_global_gap;
+                // A scan file whose selected source could not be acquired is a
+                // post-admission failure: it stays an `Ok` contribution so the
+                // union reports it as incomplete coverage even with no hits,
+                // and the enclosing request learns which file was unavailable.
+                for failure in &contribution.source_failures {
+                    analyzer.record_query_incomplete(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::StructureUnavailable(
+                            failure.file.clone(),
+                        ),
+                    );
+                }
+                Ok(contribution)
             },
-        )
+        );
+        if global_coverage_gap {
+            let target = &overloads[0];
+            outcome.with_incomplete_diagnostic(
+                target,
+                UsageAnalysisDiagnostic {
+                    fq_name: target.fq_name().to_string(),
+                    strategy: JS_TS_STRATEGY.to_string(),
+                    reason_kind: "global_usage_coverage_incomplete".into(),
+                    reason: "JS/TS global declaration usages may be missing".into(),
+                    callsite_cap: None,
+                    execution_cause: Some(
+                        brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Provider,
+                    ),
+                },
+            )
+        } else {
+            outcome
+        }
     }
 }
 

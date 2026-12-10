@@ -13,12 +13,21 @@ use brokk_bifrost_analysis::analyzer::read_verification::{
 use brokk_bifrost_analysis::analyzer::reuse_verdict::{
     Admitted, ReuseVerdict, SelectionView, admit,
 };
-use brokk_bifrost_analysis::analyzer::{EvaluationExecution, join_evaluation_verdict};
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::acquire_active_semantic_models;
+use brokk_bifrost_analysis::analyzer::{
+    BuildProgressEvent, BuildProgressPhase, EvaluationExecution, join_evaluation_verdict,
+};
+use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+use brokk_bifrost_core::cancellation::PhaseGuard;
 use brokk_bifrost_core::execution_memory_budget::{ExecutionMemoryBudget, RequestMemoryBudget};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -29,66 +38,63 @@ use brokk_bifrost_analysis::analyzer::common::language_for_file;
 use brokk_bifrost_analysis::analyzer::packs_document::{
     WORKSPACE_PACKS_DOCUMENT_PATH, WorkspaceActivationError, WorkspaceActivationSources,
     WorkspacePacksActivation, WorkspacePacksConfig, activate_workspace_semantic_sources,
-    imported_node_builtin_modules, load_workspace_packs_config, load_workspace_packs_config_at,
+    imported_node_builtin_modules, load_workspace_packs_config,
+    load_workspace_packs_config_for_project,
 };
+use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
 use brokk_bifrost_analysis::analyzer::semantic::ids::StableDigest;
-use brokk_bifrost_analysis::analyzer::semantic::{
-    ConfigurationFingerprint, WorkspaceRelativePath, authored_procedure_target_identity,
-};
 use brokk_bifrost_analysis::analyzer::semantic_model::{
     ActiveSemanticModelShard, ActiveSemanticModelSnapshot, CatalogPackSourceKind, Completeness,
     DependencyPackDiagnosticSeverity, DependencyPackPreparationOutcome, FamilyOpen, Locator,
-    ResolvedActiveSemanticModels, SemanticModelActivationExplanation,
+    OpenPackAcquisition, ResolvedActiveSemanticModels, SemanticModelActivationExplanation,
     SemanticModelActivationPersistence, SemanticModelActivationRequest,
     SemanticModelActivationStatus, SemanticModelRuntimeOutcome, SemanticPackCatalog,
     StandardLibraryPackExpectation, StandardLibraryPackSelection, TypeKind,
-    WORKSPACE_SEMANTIC_MODEL_DIRECTORY, acquire_active_semantic_models,
-    workspace_semantic_models_not_active,
+    WORKSPACE_SEMANTIC_MODEL_DIRECTORY, workspace_semantic_models_not_active,
 };
 use brokk_bifrost_analysis::analyzer::store::policy_units::{
     PolicyEvaluationPolicyRow, PolicyEvaluationRow, PolicyEvaluationRowKey, PolicyReplayEvidence,
 };
-use brokk_bifrost_analysis::analyzer::usages::effects::ModeledProcedureKey;
-use brokk_bifrost_analysis::analyzer::usages::effects::modeled_procedure_key_for_unit;
+use brokk_bifrost_analysis::analyzer::usages::effects::{
+    ModeledProcedureKey, modeled_procedure_key_for_unit,
+};
 use brokk_bifrost_analysis::analyzer::{
-    AnalyzerConfig, AnalyzerQueryScope, ChangedDelta, ChangedFacts, CodeUnit,
-    DependencyPackActivationOutcome, DependencyPackEcosystem, FilesystemProject, Language, Project,
-    ProjectFile, WorkspaceAnalyzer, WorkspaceFileListingCache,
+    AnalyzerConfig, AnalyzerQueryScope, ChangedFacts, CodeUnit, DependencyPackActivationOutcome,
+    DependencyPackEcosystem, DependencyPackEcosystemOutcome, FilesystemProject, Language, Project,
+    ProjectFile, SemanticIrEnsureOutcome, WorkspaceAnalyzer, WorkspaceFileListingCache,
 };
 use brokk_bifrost_analysis::path_normalization::NormalizePath;
 use brokk_bifrost_analysis::path_utils::rel_path_string;
 use brokk_bifrost_analysis::revision_input::{
     RevisionExport, RevisionSubtree, RevisionWorkspace, changed_buffer_ranges, export_revision,
-    resolve_revision_subtree, worktree_paths_match_head, worktree_tracked_content_is_tree,
+    preflight_partial_clone, resolve_revision_subtree, worktree_paths_match_head,
+    worktree_tracked_content_differences, worktree_tracked_content_is_tree,
 };
 use brokk_bifrost_analysis::schema_version::SchemaVersionOrigin;
 use brokk_bifrost_analysis::workspace_document::WorkspaceRoot;
-use brokk_bifrost_rql::structural::identifier_typos::IdentifierTypoTable;
-use brokk_bifrost_rql::structural::search::CodeQueryExecutionScope;
-use brokk_bifrost_rql::structural::{
+use brokk_bifrost_rql_api::engine::wrappers::plan_option_iii_snapshot_diagnostics;
+use brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope;
+use brokk_bifrost_rql_api::structural::{
     CodeQueryDiagnostic, CodeQueryExecutionLimits, DiagnosticLanguageFamily,
-    plan_option_iii_snapshot_diagnostics,
 };
 
-use super::budget::{PolicySourceCensus, effective_grant};
+use super::budget::{PolicyBatchBudgetReplayCaps, PolicySourceCensus, effective_grant};
 
 use super::baseline::{
     DEFAULT_POLICY_BASELINE_PATH, PolicyBaselineDocument, PolicyBaselineEntryReview,
-    PolicyBaselineMatchState, PolicyBaselineOptions, PolicyBaselineReview, PolicyFindingBaseline,
+    PolicyBaselineMatchState, PolicyBaselineReview, PolicyFindingBaseline,
     load_policy_baseline_from_root,
 };
-use super::builtin::{BuiltInPolicySelectionRecord, BuiltInRejection, BuiltInRejectionNotice};
 use super::catalog::{CatalogRegistryLimits, TaintCatalogRegistry};
-use super::definition::{
-    FindingSeverity, PolicyAnalysis, PolicyCategoryId, PolicyId, RqlpDocument, UnknownVerdict,
-};
+use super::definition::{PolicyAnalysis, PolicyCategoryId, PolicyId, RqlpDocument, UnknownVerdict};
 use super::evaluator::{
     BoundedForwardReachabilityPlan, BoundedReachabilityEvalOutcome, DefaultPolicyEvaluator,
     PolicyEvaluationContext, PolicyEvaluator, RelationalResidentMode,
     ResidentSelectedRootsEligibility, ResidentSelectedRootsFallbackReason,
-    classify_resident_selected_roots_eligibility, policy_supports_execution_scope,
-    policy_uses_only_file_facts, prepared_relational_policy_bindings, resident_file_language,
-    resident_selected_root_gaps, worst_case_bounded_fallback_scope,
+    classify_resident_selected_roots_eligibility, fence_resident_findings,
+    policy_has_file_set_assertion, policy_has_only_file_set_assertions,
+    policy_supports_execution_scope, policy_uses_only_file_facts,
+    prepared_relational_policy_bindings, resident_file_language, resident_selected_root_gaps,
 };
 use super::finding::{FindingDiffDisposition, PolicyFindingDiff};
 use super::finding::{
@@ -104,8 +110,8 @@ use super::registry::{PolicyRegistry, PolicyRegistryError, PolicyRegistryLimits}
 use super::report::{
     MAX_DIFF_FIXED_FINDINGS, PolicyDependencyPackActivationMode, PolicyDiffCounts,
     PolicyDiffFixedFinding, PolicyDiffReview, PolicyDiffUnqualifiedPolicy, PolicyExecutionMetadata,
-    PolicyExecutionProgress, PolicyExecutionStage, PolicyExecutionTermination,
-    PolicyOptionalReviews, PolicyPackActivationReview, PolicyPackDecision,
+    PolicyExecutionProgress, PolicyExecutionStage, PolicyExecutionTermination, PolicyIndexLanguage,
+    PolicyIndexReview, PolicyOptionalReviews, PolicyPackActivationReview, PolicyPackDecision,
     PolicyPackDecisionStatus, PolicyPackProcedureSummaryEvidence, PolicyReportBuilder,
     PolicyReportBuilderError, PolicyReportDiagnostic, PolicyReportDiagnosticCode,
     PolicyReportDocument, PolicyRuleDescriptor, PolicySourceRange, PolicyStageTiming,
@@ -116,13 +122,14 @@ use super::resolved::{
 };
 use super::retained::{RetainedSize, retained_extra};
 use super::scope::{
-    DEFAULT_POLICY_SCOPE_PATH, PolicyScopeDocument, PolicyScopeDocumentState, PolicyScopeOptions,
-    PolicyScopeReview, PolicyScopeSource, load_policy_scope_from_root,
+    DEFAULT_POLICY_SCOPE_PATH, PolicyScopeDocument, PolicyScopeDocumentState, PolicyScopeReview,
+    load_policy_scope_from_root,
 };
 use super::source::{
     PolicySourceDiagnostic, PolicySourceIdentity, PolicySourceIdentityError,
     PolicySourceRelatedDiagnostic, parse_rqlp_source, validate_policy_source_identity,
 };
+use super::suppression::PolicySuppressionRecordExt;
 use super::suppression::{
     CONVENTIONAL_POLICY_SUPPRESSION_PATHS, MAX_SUPPRESSION_REKEY_CANDIDATES, PolicyEvaluationDate,
     PolicyReportEvaluationContext, PolicySuppressionDocument, PolicySuppressionDocumentState,
@@ -141,65 +148,13 @@ use super::taint_policy::{PolicyChangedFile, ProductionTaintPolicyEvaluator};
 use super::typestate_policy::ProductionTypestatePolicyEvaluator;
 use super::{PolicyBatchBudget, PolicyBudget};
 
-pub const POLICY_EXIT_CLEAN: u8 = 0;
-pub const POLICY_EXIT_FINDING: u8 = 1;
-pub const POLICY_EXIT_UNRELIABLE: u8 = 2;
+pub use brokk_bifrost_policy_api::{
+    POLICY_EXIT_CLEAN, POLICY_EXIT_FINDING, POLICY_EXIT_UNRELIABLE,
+};
 
-/// Finding threshold used only after every requested policy ran completely.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicyFailOn {
-    Never,
-    Finding,
-    Note,
-    Warning,
-    Error,
-}
+pub use brokk_bifrost_policy_api::PolicyFailOn;
 
-impl PolicyFailOn {
-    fn matches(self, severity: FindingSeverity) -> bool {
-        match self {
-            Self::Never => false,
-            Self::Finding => true,
-            Self::Note => matches!(
-                severity,
-                FindingSeverity::Note | FindingSeverity::Warning | FindingSeverity::Error
-            ),
-            Self::Warning => {
-                matches!(severity, FindingSeverity::Warning | FindingSeverity::Error)
-            }
-            Self::Error => severity == FindingSeverity::Error,
-        }
-    }
-}
-
-/// What the batch exit status makes of a run whose completion is Bifrost's own
-/// `inconclusive` verdict: it ran, and could not prove there is nothing more
-/// to find (#8111).
-///
-/// A policy's own `(on-unknown :verdict ...)` declaration (#2506) outranks
-/// this caller choice where it says something: `warn-unreliable` keeps the run
-/// advisory and `fail-closed` gates it as a finding, under either value.
-/// `abstain`, the default, and `treat-may-as-finding`, which changes only what
-/// is published, leave the run to this choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PolicyOnInconclusive {
-    /// Advisory: the run is reported, never gates, and the batch exits clean
-    /// when no finding crosses the threshold. This is how SlopCop reads the
-    /// same verdict, so the two never disagree on one report.
-    #[default]
-    Pass,
-    /// The run is unreliable and the batch exits 2, whatever else it found.
-    Unreliable,
-}
-
-impl PolicyOnInconclusive {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Unreliable => "unreliable",
-        }
-    }
-}
+pub use brokk_bifrost_policy_api::PolicyOnInconclusive;
 
 /// How one run bears on the batch exit status. Every consumer of that
 /// decision -- the exit status, the diff base's aggregate verdict, SARIF's
@@ -245,167 +200,13 @@ impl PolicyRunGate {
     }
 }
 
-/// Which changed range a run asks about.
-///
-/// The range narrows only the taint composition's sinks. Every
-/// other run, and every run of the ICFG engine, names the range it did not
-/// narrow instead.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum PolicyRangeRequest {
-    /// Every endpoint of the workspace.
-    #[default]
-    Workspace,
-    /// The changed hunks of the diff base comparison. Sink procedures must
-    /// overlap a hunk. Needs a diff base and incremental reuse.
-    DiffBase,
-    /// Exactly these workspace-relative files.
-    Files(Vec<String>),
-}
+pub use brokk_bifrost_policy_api::PolicyRangeRequest;
 
-/// Advisory expected policy evaluation times, in milliseconds.
-///
-/// An ordered map permits empty hints in the const options constructor.
-#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
-#[serde(try_from = "BTreeMap<String, u64>")]
-pub struct PolicyCostHints(BTreeMap<String, u64>);
+pub use brokk_bifrost_policy_api::{PolicyCostHints, PolicyDeadlines};
 
-impl TryFrom<BTreeMap<String, u64>> for PolicyCostHints {
-    type Error = String;
+pub use brokk_bifrost_policy_api::WarmBase;
 
-    fn try_from(hints: BTreeMap<String, u64>) -> Result<Self, Self::Error> {
-        validate_policy_id_map("policy_cost_hints", &hints)?;
-        Ok(Self(hints))
-    }
-}
-
-/// Caller-owned deadlines for single policies, in milliseconds.
-///
-/// A policy's deadline is the time the batch may spend working on that policy:
-/// preparing it (a taint policy's compile and the flow batches it takes part
-/// in) and evaluating it. The clock runs only while the policy is being
-/// worked on, so time it waits for a pool worker is not counted. When the
-/// allowance is spent, that policy ends inconclusive with
-/// `rule_deadline_exceeded` and the rest of the batch goes on; a policy
-/// without an entry runs until the batch deadline.
-#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
-#[serde(try_from = "BTreeMap<String, u64>")]
-pub struct PolicyDeadlines(BTreeMap<String, u64>);
-
-impl PolicyDeadlines {
-    pub(crate) fn of(&self, policy_id: &PolicyId) -> Option<Duration> {
-        self.0
-            .get(policy_id.as_str())
-            .copied()
-            .map(Duration::from_millis)
-    }
-}
-
-impl TryFrom<BTreeMap<String, u64>> for PolicyDeadlines {
-    type Error = String;
-
-    fn try_from(deadlines: BTreeMap<String, u64>) -> Result<Self, Self::Error> {
-        validate_policy_id_map("policy_deadlines_ms", &deadlines)?;
-        if deadlines.values().any(|&deadline| deadline == 0) {
-            return Err("policy_deadlines_ms deadlines must be at least 1 ms".to_string());
-        }
-        Ok(Self(deadlines))
-    }
-}
-
-fn validate_policy_id_map(name: &str, map: &BTreeMap<String, u64>) -> Result<(), String> {
-    let max_policies = PolicyBatchBudget::default().max_policies();
-    if map.len() > max_policies {
-        return Err(format!("{name} accepts at most {max_policies} entries"));
-    }
-    if map.contains_key("") {
-        return Err(format!("{name} policy ids must be non-empty"));
-    }
-    Ok(())
-}
-
-/// A snapshot a long-lived host last published policy units on, with what
-/// moved since, for a run that names no diff base (#10493).
-///
-/// Units a previous run published carry that run's snapshot. A full scan's own
-/// head only proves the index reads of units published on the head itself, so
-/// after any content edit every unit with index reads is recomputed. A host
-/// that watched the edits can state the snapshot it last published on
-/// (`snapshot`), the snapshot its delta runs up to (`tracked_head`), and the
-/// delta from the first to the second. The coordinator then verifies units
-/// published on `snapshot` against that delta exactly as it verifies a diff
-/// run against its base.
-///
-/// The host owns the claim that `delta` covers everything that moved from
-/// `snapshot` to `tracked_head`; build it from [`ChangedDelta::between`] steps
-/// joined with [`ChangedDelta::union`], so an input that moved without a file
-/// moving leaves it incomplete. The coordinator checks the rest: that
-/// `tracked_head` is the snapshot of the workspace it was handed, and that the
-/// delta is complete. When either fails, the run is an ordinary full scan.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WarmBase {
-    pub snapshot: StableDigest,
-    pub tracked_head: StableDigest,
-    pub delta: ChangedDelta,
-}
-
-/// Complete deterministic host contract for one policy-evaluation batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PolicyEvaluationOptions {
-    evaluation_date: PolicyEvaluationDate,
-    suppressions: PolicySuppressionOptions,
-    inline_suppressions: super::inline_suppression::PolicyInlineSuppressionOptions,
-    scope: PolicyScopeOptions,
-    // The diff base uses the head's normalized execution domain, including no scope.
-    scope_override: Option<Option<PolicyScopeDocument>>,
-    baseline: PolicyBaselineOptions,
-    require_explicit_schema_versions: bool,
-    fail_on: PolicyFailOn,
-    on_inconclusive: PolicyOnInconclusive,
-    diff_base: Option<String>,
-    /// Whether this batch may publish or reuse complete policy units in the
-    /// repository's analyzer cache. Either kind of scan verifies a unit's
-    /// inputs before reuse and publishes the units it recomputes. `false`
-    /// evaluates in full and skips policy-unit cache access on either path.
-    incremental: bool,
-    /// Record each policy's evaluation wall time as the
-    /// [`EVALUATION_ELAPSED_METRIC`] work metric of its run. Off by default:
-    /// a timing changes from run to run, and the canonical report is
-    /// byte-identical across successful runs unless the caller asks for
-    /// timings (`run_policy` asks with `include_stage_timings`).
-    policy_timings: bool,
-    /// Request-owned scheduling advice, excluded from the report and its context.
-    policy_cost_hints: PolicyCostHints,
-    /// Request-owned time limits for single policies; see [`PolicyDeadlines`].
-    policy_deadlines: PolicyDeadlines,
-    /// Publish each policy's run on the request's cancellation token as soon
-    /// as it finishes; see [`PolicyEvaluationOptions::with_run_streaming`].
-    stream_runs: bool,
-    /// The built-in selection this batch was resolved from, recorded in the
-    /// report's evaluation context. Absent when no built-in policy was selected.
-    builtin_selection: Option<BuiltInPolicySelectionRecord>,
-    /// The packs the built-in catalog rejected, as this batch's built-in
-    /// selection reports them; one report diagnostic each.
-    builtin_pack_rejections: Vec<BuiltInRejectionNotice>,
-    /// The changed range the runs are scoped to.
-    range: PolicyRangeRequest,
-    /// Resident selected seed roots, distinct from authored
-    /// `PolicyScopeDocument` root exclusions and changed-range requests.
-    /// `None` means absent (whole workspace); `Some(vec![])` means present-empty
-    /// (zero seed roots for eligible policies).
-    resident_selected_roots: Option<Vec<WorkspaceRelativePath>>,
-    /// The known identifier misspellings the active rules packs supply. Part
-    /// of every unit key, so a different table never reuses a stale answer.
-    identifier_typos: Option<Arc<IdentifierTypoTable>>,
-    /// The host's last published snapshot and what moved since; see
-    /// [`WarmBase`]. Used only by a full scan that names no diff base.
-    warm_base: Option<Arc<WarmBase>>,
-    #[cfg(any(test, feature = "test-support"))]
-    store_error_probe: Option<PolicyId>,
-    /// Test-only: reorders and reports the Output anchors of this evaluation
-    /// alone; see [`crate::OutputOrderProbe`].
-    #[cfg(any(test, feature = "test-support"))]
-    output_order_probe: Option<crate::taint_policy::OutputOrderProbe>,
-}
+pub use brokk_bifrost_policy_api::PolicyEvaluationOptions;
 
 /// Work metric a run carries when [`PolicyEvaluationOptions::policy_timings`]
 /// is on: the policy's own evaluation wall time in milliseconds. The batch's
@@ -423,556 +224,22 @@ const UNIT_VERIFY_METRIC: &str = "units.verify_ms";
 const UNIT_LOOKUP_REPLAY_METRIC: &str = "units.lookup_replay_ms";
 const UNIT_RECOMPUTE_METRIC: &str = "units.recompute_ms";
 
-impl PolicyEvaluationOptions {
-    pub fn new(evaluation_date: PolicyEvaluationDate) -> Self {
-        Self::with_suppressions(evaluation_date, PolicySuppressionOptions::default())
-    }
+pub use brokk_bifrost_policy_api::PolicyBatchOutcome;
+use brokk_bifrost_policy_api::PolicyBatchOutcomeParts;
 
-    pub const fn with_suppressions(
-        evaluation_date: PolicyEvaluationDate,
-        suppressions: PolicySuppressionOptions,
-    ) -> Self {
-        Self {
-            evaluation_date,
-            suppressions,
-            inline_suppressions: super::inline_suppression::PolicyInlineSuppressionOptions::DEFAULT,
-            scope: PolicyScopeOptions::new(PolicyScopeSource::Conventional),
-            scope_override: None,
-            baseline: PolicyBaselineOptions::new(
-                super::baseline::PolicyBaselineSource::Conventional,
-            ),
-            require_explicit_schema_versions: false,
-            fail_on: PolicyFailOn::Never,
-            on_inconclusive: PolicyOnInconclusive::Pass,
-            diff_base: None,
-            incremental: true,
-            policy_timings: false,
-            policy_cost_hints: PolicyCostHints(BTreeMap::new()),
-            policy_deadlines: PolicyDeadlines(BTreeMap::new()),
-            stream_runs: false,
-            builtin_selection: None,
-            builtin_pack_rejections: Vec::new(),
-            range: PolicyRangeRequest::Workspace,
-            resident_selected_roots: None,
-            identifier_typos: None,
-            warm_base: None,
-            #[cfg(any(test, feature = "test-support"))]
-            store_error_probe: None,
-            #[cfg(any(test, feature = "test-support"))]
-            output_order_probe: None,
-        }
-    }
+pub use brokk_bifrost_policy_api::{PolicyCoordinatorError, PolicyCoordinatorErrorKind};
 
-    /// Inject a recorded store failure after the named policy has evaluated.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_store_error_probe(mut self, policy: PolicyId) -> Self {
-        self.store_error_probe = Some(policy);
-        self
-    }
+pub use brokk_bifrost_policy_api::PolicyEvaluationInput;
 
-    /// Verify units published on `base.snapshot` against `base.delta` when
-    /// this run names no diff base and the workspace is the one the delta
-    /// leads to; see [`WarmBase`].
-    pub fn with_warm_base(mut self, base: Arc<WarmBase>) -> Self {
-        self.warm_base = Some(base);
-        self
-    }
-
-    pub fn warm_base(&self) -> Option<&WarmBase> {
-        self.warm_base.as_deref()
-    }
-
-    /// Reorder and report the Output anchors of the evaluations these options
-    /// drive, and no other evaluation. Compiled only for tests.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_output_order_probe(mut self, probe: crate::taint_policy::OutputOrderProbe) -> Self {
-        self.output_order_probe = Some(probe);
-        self
-    }
-
-    /// Report the misspellings `typos` lists instead of those the loaded
-    /// rules packs supply.
-    pub fn with_identifier_typos(mut self, typos: Arc<IdentifierTypoTable>) -> Self {
-        self.identifier_typos = Some(typos);
-        self
-    }
-
-    /// The known identifier misspellings this batch reports against: the
-    /// table set with [`Self::with_identifier_typos`], or else the union of
-    /// the tables the loaded rules packs ship. Every host that runs packs
-    /// therefore activates their table without naming it (#10386).
-    pub fn identifier_typos(&self) -> Option<&IdentifierTypoTable> {
-        self.identifier_typos_shared().map(Arc::as_ref)
-    }
-
-    fn identifier_typos_shared(&self) -> Option<&Arc<IdentifierTypoTable>> {
-        match self.identifier_typos.as_ref() {
-            Some(typos) => Some(typos),
-            // A catalog that failed to load supplies no table here; every
-            // policy that reads typos gets the batch's
-            // identifier-typos-incomplete diagnostic instead.
-            None => super::builtin::catalog_identifier_typos().ok().flatten(),
-        }
-    }
-
-    /// Record the built-in selection this batch was resolved from.
-    pub fn with_builtin_selection(mut self, selection: BuiltInPolicySelectionRecord) -> Self {
-        self.builtin_selection = Some(selection);
-        self
-    }
-
-    /// Report the packs the built-in catalog rejected, as
-    /// [`super::builtin::BuiltInPolicyCatalog::rejection_notices`] gives them
-    /// for this batch's built-in selection.
-    pub fn with_builtin_pack_rejections(mut self, rejections: Vec<BuiltInRejectionNotice>) -> Self {
-        self.builtin_pack_rejections = rejections;
-        self
-    }
-
-    pub fn with_inline_suppressions(
-        mut self,
-        inline_suppressions: super::inline_suppression::PolicyInlineSuppressionOptions,
-    ) -> Self {
-        self.inline_suppressions = inline_suppressions;
-        self
-    }
-
-    pub const fn inline_suppressions(
-        &self,
-    ) -> &super::inline_suppression::PolicyInlineSuppressionOptions {
-        &self.inline_suppressions
-    }
-
-    pub fn with_scope(mut self, scope: PolicyScopeOptions) -> Self {
-        self.scope = scope;
-        self
-    }
-
-    pub fn with_baseline(mut self, baseline: PolicyBaselineOptions) -> Self {
-        self.baseline = baseline;
-        self
-    }
-
-    /// Evaluate the same policies against `revision` too, classify every head
-    /// finding as new or persisting, and gate only on the new ones.
-    ///
-    /// `revision` is any spelling `git rev-parse` accepts; it must peel to a
-    /// commit in the repository that contains the workspace root.
-    pub fn with_diff_base(mut self, revision: String) -> Self {
-        self.diff_base = Some(revision);
-        self
-    }
-
-    pub const fn with_required_schema_versions(mut self, required: bool) -> Self {
-        self.require_explicit_schema_versions = required;
-        self
-    }
-
-    pub const fn with_fail_on(mut self, fail_on: PolicyFailOn) -> Self {
-        self.fail_on = fail_on;
-        self
-    }
-
-    pub const fn with_on_inconclusive(mut self, on_inconclusive: PolicyOnInconclusive) -> Self {
-        self.on_inconclusive = on_inconclusive;
-        self
-    }
-
-    /// Allow policy-unit publication and verified reuse, or force full
-    /// evaluation without policy-unit cache access.
-    pub const fn with_incremental(mut self, incremental: bool) -> Self {
-        self.incremental = incremental;
-        self
-    }
-
-    /// Record each policy's evaluation wall time in its run; see the field.
-    pub const fn with_policy_timings(mut self, policy_timings: bool) -> Self {
-        self.policy_timings = policy_timings;
-        self
-    }
-
-    /// Start unknown policies first, then policies with the largest expected cost.
-    pub fn with_policy_cost_hints(mut self, hints: PolicyCostHints) -> Self {
-        self.policy_cost_hints = hints;
-        self
-    }
-
-    /// Stop each listed policy at its own deadline; see [`PolicyDeadlines`].
-    pub fn with_policy_deadlines(mut self, deadlines: PolicyDeadlines) -> Self {
-        self.policy_deadlines = deadlines;
-        self
-    }
-
-    /// Publish each head policy's run, as [`POLICY_RUN_RESULT_KIND`], on the
-    /// request's cancellation token as soon as that policy finishes, so a host
-    /// can hand it to the caller before the batch ends (#7557).
-    ///
-    /// A published run is evaluated but not yet reviewed: suppressions, the
-    /// scope document, the baseline and the diff classification apply to the
-    /// whole batch once every policy has finished, so they appear only in the
-    /// final report, which stays the authoritative result. The diff base's
-    /// runs are never published.
-    pub const fn with_run_streaming(mut self, stream_runs: bool) -> Self {
-        self.stream_runs = stream_runs;
-        self
-    }
-
-    pub const fn policy_timings(&self) -> bool {
-        self.policy_timings
-    }
-
-    pub const fn evaluation_date(&self) -> PolicyEvaluationDate {
-        self.evaluation_date
-    }
-
-    pub const fn suppressions(&self) -> &PolicySuppressionOptions {
-        &self.suppressions
-    }
-
-    pub const fn scope(&self) -> &PolicyScopeOptions {
-        &self.scope
-    }
-
-    pub const fn baseline(&self) -> &PolicyBaselineOptions {
-        &self.baseline
-    }
-
-    pub const fn require_explicit_schema_versions(&self) -> bool {
-        self.require_explicit_schema_versions
-    }
-
-    pub const fn fail_on(&self) -> PolicyFailOn {
-        self.fail_on
-    }
-
-    pub const fn on_inconclusive(&self) -> PolicyOnInconclusive {
-        self.on_inconclusive
-    }
-
-    pub fn diff_base(&self) -> Option<&str> {
-        self.diff_base.as_deref()
-    }
-
-    pub const fn incremental(&self) -> bool {
-        self.incremental
-    }
-
-    /// Scope the taint runs to a changed range.
-    pub fn with_range(mut self, range: PolicyRangeRequest) -> Self {
-        self.range = range;
-        self
-    }
-
-    pub const fn range(&self) -> &PolicyRangeRequest {
-        &self.range
-    }
-
-    /// Restrict eligible queries' seed files to `seed_files`, including each
-    /// operand of an eligible file-local set. The resident analyzer,
-    /// dependencies, and workspace preparation see the whole workspace.
-    ///
-    /// Canonicalizes `seed_files` into sorted, deduplicated order. Passing an
-    /// empty iterator sets `Some(&[])`, which is distinct from an absent
-    /// selection (`None`). Authored policy-scope root exclusions still apply.
-    /// Cannot be combined with `diff_base` or changed-range requests.
-    pub fn with_resident_selected_roots(
-        mut self,
-        seed_files: impl IntoIterator<Item = WorkspaceRelativePath>,
-    ) -> Self {
-        let mut roots: Vec<WorkspaceRelativePath> = seed_files.into_iter().collect();
-        roots.sort();
-        roots.dedup();
-        self.resident_selected_roots = Some(roots);
-        self
-    }
-
-    /// Selected workspace-relative seed roots for a resident
-    /// evaluation, or `None` when no resident selection was requested.
-    pub fn resident_selected_roots(&self) -> Option<&[WorkspaceRelativePath]> {
-        self.resident_selected_roots.as_deref()
-    }
-}
-
-/// Complete canonical report plus the already precedence-resolved CLI status.
-pub struct PolicyBatchOutcome {
-    cut_hint_digest: Option<[u8; 32]>,
-    report: PolicyReportDocument,
-    /// Out-of-band wall-clock stage attribution for this run.
-    ///
-    /// The canonical report stays byte-identical across successful
-    /// invocations, so successful runs never carry timings inside the
-    /// document (#2611). This side channel always holds the measured stage
-    /// timings; a consumer that wants attribution reads it explicitly and a
-    /// consumer that hashes, diffs, or baselines the report never sees it.
-    stage_attribution: Vec<PolicyStageTiming>,
-    taint_findings: Vec<brokk_bifrost_rql::structural::CodeQueryTaintFinding>,
-    taint_analysis_results: Vec<Arc<crate::ProductionTaintAnalysisResult>>,
-    taint_output_rows: Vec<brokk_bifrost_rql::structural::TaintOutputRows>,
-    status: PolicyReportStatus,
-    max_retained_report_bytes: usize,
-    max_serialized_report_bytes: usize,
-    /// What this batch reused instead of recomputing, when it was allowed to
-    /// reuse anything.
-    ///
-    /// Out of band exactly as the stage timings are: the canonical report
-    /// stays byte-identical whether or not a run reused a unit, so the reuse
-    /// telemetry cannot live inside it. The incremental review carries that
-    /// telemetry separately.
-    incremental: Option<PolicyIncrementalReview>,
-    /// Actual execution limits and certified snapshot volume, never rendered.
-    replay_evidence: Option<PolicyReplayEvidence>,
-    reuse_verdict: ReuseVerdict,
-    /// The selection-authority reads this batch consumed, as the evaluation
-    /// collector saw them.
-    selection_reads: Vec<ReadKey>,
-    /// The snapshot this batch published units on: set when the batch flushed
-    /// its units, so a later run may name it as a [`WarmBase`] snapshot.
-    /// `None` for a batch that published nothing, including a run that
-    /// stopped before its units were flushed.
-    published_snapshot: Option<StableDigest>,
-}
-
-impl PolicyBatchOutcome {
-    pub const fn published_snapshot(&self) -> Option<StableDigest> {
-        self.published_snapshot
-    }
-
-    pub const fn report(&self) -> &PolicyReportDocument {
-        &self.report
-    }
-
-    /// What this batch reused, per policy, or `None` when it could not reuse
-    /// anything: `incremental` off, or a workspace that states no snapshot
-    /// identity. A full scan reports its base as `evaluated`, because it has
-    /// none to replay.
-    pub const fn incremental(&self) -> Option<&PolicyIncrementalReview> {
-        self.incremental.as_ref()
-    }
-
-    pub fn into_report(self) -> PolicyReportDocument {
-        self.report
-    }
-
-    /// Wall-clock stage attribution measured for this run, sorted by stage.
-    ///
-    /// This is the explicit opt-in channel for timings: it is never part of
-    /// the canonical report, which stays byte-identical across successful
-    /// invocations. On a deadline outcome the report's `execution` block
-    /// carries the same stages, because there elapsed time is the reason the
-    /// run stopped.
-    pub fn stage_attribution(&self) -> &[PolicyStageTiming] {
-        &self.stage_attribution
-    }
-
-    pub fn record_preparation_timings(
-        &mut self,
-        selection_elapsed: Duration,
-        suppression_preflight_elapsed: Duration,
-        snapshot_elapsed: Duration,
-    ) {
-        for (stage, elapsed) in [
-            (PolicyExecutionStage::PolicySelection, selection_elapsed),
-            (
-                PolicyExecutionStage::SuppressionPreflight,
-                suppression_preflight_elapsed,
-            ),
-            (PolicyExecutionStage::WorkspaceSnapshot, snapshot_elapsed),
-        ] {
-            if self
-                .stage_attribution
-                .iter()
-                .any(|timing| timing.stage() == stage)
-            {
-                continue;
-            }
-            self.stage_attribution
-                .push(PolicyStageTiming::from_duration(stage, elapsed));
-        }
-        self.stage_attribution.sort_by_key(PolicyStageTiming::stage);
-        let current = self.report.execution();
-        if current.termination().is_none() {
-            return;
-        }
-        let mut stage_timings = current.stage_timings().to_vec();
-        let mut preparation_elapsed_ms = 0_u64;
-        for (stage, elapsed) in [
-            (PolicyExecutionStage::PolicySelection, selection_elapsed),
-            (
-                PolicyExecutionStage::SuppressionPreflight,
-                suppression_preflight_elapsed,
-            ),
-            (PolicyExecutionStage::WorkspaceSnapshot, snapshot_elapsed),
-        ] {
-            if stage_timings.iter().any(|timing| timing.stage() == stage) {
-                continue;
-            }
-            let timing = PolicyStageTiming::from_duration(stage, elapsed);
-            preparation_elapsed_ms = preparation_elapsed_ms.saturating_add(timing.elapsed_ms());
-            stage_timings.push(timing);
-        }
-        let execution = PolicyExecutionMetadata::try_new(
-            current
-                .total_elapsed_ms()
-                .saturating_add(preparation_elapsed_ms),
-            stage_timings,
-            current.termination(),
-            current.terminal_stage(),
-            current.active_policy_id().cloned(),
-            current.progress(),
+impl brokk_bifrost_policy_api::SelectedPolicyInput for super::builtin::SelectedBuiltInPolicy<'_> {
+    fn into_policy_input(self) -> PolicyEvaluationInput {
+        let manifest = self.manifest();
+        PolicyEvaluationInput::embedded_with_selection(
+            self.source_identity(),
+            self.source().to_owned(),
+            manifest.required_capabilities.clone(),
+            Some(self.selection_provenance()),
         )
-        .expect("preparation stages are unique and preserve validated policy progress");
-        let retained_bytes = self
-            .report
-            .retained_size()
-            .saturating_sub(retained_extra(current))
-            .saturating_add(retained_extra(&execution));
-        assert!(
-            retained_bytes <= self.max_retained_report_bytes,
-            "reserved execution metadata must fit the policy report budget"
-        );
-        self.report.replace_execution(execution);
-    }
-
-    /// Diagnostic-neutral taint query rows retained by the same propagation
-    /// runs that produced the policy report.
-    pub fn taint_findings(&self) -> &[brokk_bifrost_rql::structural::CodeQueryTaintFinding] {
-        &self.taint_findings
-    }
-
-    /// Immutable production plan/report pairs retained from the propagation
-    /// runs that produced this policy outcome.
-    pub fn taint_analysis_results(&self) -> &[Arc<crate::ProductionTaintAnalysisResult>] {
-        &self.taint_analysis_results
-    }
-
-    /// Stable composed taint rows from this run, fresh and reused alike.
-    pub fn taint_output_rows(&self) -> &[brokk_bifrost_rql::structural::TaintOutputRows] {
-        &self.taint_output_rows
-    }
-
-    pub fn taint_query_results(
-        &self,
-    ) -> impl ExactSizeIterator<Item = brokk_bifrost_rql::structural::CodeQueryResultValue> + '_
-    {
-        self.taint_findings.iter().cloned().map(|value| {
-            brokk_bifrost_rql::structural::CodeQueryResultValue::TaintFinding {
-                value: Box::new(value),
-            }
-        })
-    }
-
-    pub const fn status(&self) -> PolicyReportStatus {
-        self.status
-    }
-
-    pub const fn exit_status(&self) -> u8 {
-        self.status.exit_status()
-    }
-
-    pub const fn max_serialized_report_bytes(&self) -> usize {
-        self.max_serialized_report_bytes
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicyCoordinatorErrorKind {
-    Other,
-    InternalDispatchMismatch,
-}
-
-#[derive(Debug)]
-pub struct PolicyCoordinatorError {
-    kind: PolicyCoordinatorErrorKind,
-    message: String,
-}
-
-impl PolicyCoordinatorError {
-    fn new(message: impl Into<String>) -> Self {
-        Self {
-            kind: PolicyCoordinatorErrorKind::Other,
-            message: message.into(),
-        }
-    }
-
-    fn internal_dispatch_mismatch(message: impl Into<String>) -> Self {
-        Self {
-            kind: PolicyCoordinatorErrorKind::InternalDispatchMismatch,
-            message: format!("internal_dispatch_mismatch: {}", message.into()),
-        }
-    }
-
-    pub const fn kind(&self) -> PolicyCoordinatorErrorKind {
-        self.kind
-    }
-}
-
-impl fmt::Display for PolicyCoordinatorError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for PolicyCoordinatorError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicyEvaluationInput {
-    WorkspaceFile(PathBuf),
-    Embedded {
-        identity: PolicySourceIdentity,
-        source: String,
-        required_capabilities: Vec<String>,
-        selection_provenance: Option<PolicySelectionProvenance>,
-    },
-}
-
-impl PolicyEvaluationInput {
-    pub fn workspace_file(path: impl Into<PathBuf>) -> Self {
-        Self::WorkspaceFile(path.into())
-    }
-
-    pub fn embedded(identity: PolicySourceIdentity, source: impl Into<String>) -> Self {
-        Self::Embedded {
-            identity,
-            source: source.into(),
-            required_capabilities: Vec::new(),
-            selection_provenance: None,
-        }
-    }
-
-    /// A policy source the caller named by ID outside the catalog, such as a
-    /// verified policy-bundle entry. Like a policy file, it declares no
-    /// catalog capabilities.
-    pub fn explicitly_selected(identity: PolicySourceIdentity, source: String) -> Self {
-        Self::Embedded {
-            identity,
-            source,
-            required_capabilities: Vec::new(),
-            selection_provenance: Some(PolicySelectionProvenance::ExplicitPolicyId),
-        }
-    }
-
-    pub fn selected_builtin(policy: super::builtin::SelectedBuiltInPolicy<'_>) -> Self {
-        let manifest = policy.manifest();
-        Self::Embedded {
-            identity: policy.source_identity(),
-            source: policy.source().to_owned(),
-            required_capabilities: manifest.required_capabilities.clone(),
-            selection_provenance: Some(policy.selection_provenance()),
-        }
-    }
-
-    fn embedded_with_selection(
-        identity: PolicySourceIdentity,
-        source: impl Into<String>,
-        required_capabilities: Vec<String>,
-        selection_provenance: Option<PolicySelectionProvenance>,
-    ) -> Self {
-        Self::Embedded {
-            identity,
-            source: source.into(),
-            required_capabilities,
-            selection_provenance,
-        }
     }
 }
 
@@ -1012,6 +279,141 @@ enum InputOutcome {
 // stay within the report builder's mandatory per-input skeleton allowance.
 const MAX_DUPLICATE_RELATED_DIAGNOSTICS: usize = 2;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static EXPLAIN_PREPARATION_STORE_ERROR: std::cell::RefCell<Option<brokk_bifrost_analysis::analyzer::store::StoreError>> = const { std::cell::RefCell::new(None) };
+}
+
+fn map_policy_resolution(
+    outcome: Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    >,
+) -> Result<(), PolicyCoordinatorError> {
+    use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+    match outcome {
+        Ok(ResolutionEnsureOutcome::Ready(_)) => Ok(()),
+        Ok(ResolutionEnsureOutcome::StillPreparing { completed, total }) => Err(
+            PolicyCoordinatorError::resolution_still_preparing(completed, total),
+        ),
+        Ok(ResolutionEnsureOutcome::NotPrepared { missing_count }) => Err(
+            PolicyCoordinatorError::resolution_not_prepared(missing_count),
+        ),
+        Ok(ResolutionEnsureOutcome::Cancelled) => {
+            Err(PolicyCoordinatorError::resolution_cancelled())
+        }
+        Err(error) => Err(PolicyCoordinatorError::from_store_error(
+            format!("failed to prepare resolution for policy evaluation: {error}"),
+            error,
+        )),
+    }
+}
+
+/// Ensure the persisted semantic IR a policy run or explanation reads.
+///
+/// A policy evaluates every analyzed language of its workspace: taint's
+/// candidate-macro alternates, typestate's reached-callee rows, and footprint
+/// coverage all follow cross-file callees, so a per-language or per-file subset
+/// would make the answer depend on earlier requests. `build_cancellation`
+/// drives the durable ensure flight and must be independent of the request
+/// token; `wait_cancellation` is the caller's own deadline, and the flight
+/// keeps committing after it expires.
+pub(crate) fn ensure_policy_semantic_ir(
+    workspace: &WorkspaceAnalyzer,
+    build_cancellation: Option<&CancellationToken>,
+    wait_cancellation: Option<&CancellationToken>,
+) -> Result<(), PolicyCoordinatorError> {
+    #[cfg(test)]
+    if let Some(error) = EXPLAIN_PREPARATION_STORE_ERROR.with(|slot| slot.borrow_mut().take()) {
+        return map_policy_resolution(Err(error));
+    }
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<Language>>();
+    if languages.is_empty() {
+        return Ok(());
+    }
+    let build_cancellation = build_cancellation.cloned().unwrap_or_default();
+    let wait_cancellation = wait_cancellation.cloned().unwrap_or_default();
+    map_policy_resolution(workspace.ensure_resolution_for_languages(
+        &languages,
+        &build_cancellation,
+        &wait_cancellation,
+    ))?;
+    match workspace.ensure_semantic_ir_for_languages(
+        &languages,
+        &build_cancellation,
+        &wait_cancellation,
+    ) {
+        Ok(SemanticIrEnsureOutcome::Ready(_)) => Ok(()),
+        Ok(SemanticIrEnsureOutcome::StillPreparing { completed, total }) => Err(
+            PolicyCoordinatorError::semantic_ir_still_preparing(completed, total),
+        ),
+        Ok(SemanticIrEnsureOutcome::NotPrepared { missing_count }) => Err(
+            PolicyCoordinatorError::semantic_ir_not_prepared(missing_count),
+        ),
+        Ok(SemanticIrEnsureOutcome::Cancelled) => Err(PolicyCoordinatorError::new(
+            "policy semantic IR preparation was cancelled",
+        )),
+        Err(error) => Err(PolicyCoordinatorError::from_store_error(
+            format!("failed to prepare semantic IR for policy evaluation: {error}"),
+            error,
+        )),
+    }
+}
+
+/// The build-phase writable arm: install IR into the workspace's own isolated
+/// session projection even when this process is a hosted resident server.
+///
+/// A hosted resident read refuses to publish into the SQLite store, so the
+/// ordinary ensure verifies and fails closed. A policy host session that needs
+/// its own analyzer configuration rebuilds an isolated session projection whose
+/// writes cannot touch the resident `workspace_heads`/`workspace_revisions`,
+/// and that projection is exactly where its IR belongs.
+fn ensure_policy_semantic_ir_writable(
+    workspace: &WorkspaceAnalyzer,
+    build_cancellation: Option<&CancellationToken>,
+    wait_cancellation: Option<&CancellationToken>,
+) -> Result<(), PolicyCoordinatorError> {
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<Language>>();
+    if languages.is_empty() {
+        return Ok(());
+    }
+    let build_cancellation = build_cancellation.cloned().unwrap_or_default();
+    let wait_cancellation = wait_cancellation.cloned().unwrap_or_default();
+    map_policy_resolution(workspace.ensure_resolution_for_languages_writable(
+        &languages,
+        &build_cancellation,
+        &wait_cancellation,
+    ))?;
+    match workspace.ensure_semantic_ir_for_languages_writable(
+        &languages,
+        &build_cancellation,
+        &wait_cancellation,
+    ) {
+        Ok(SemanticIrEnsureOutcome::Ready(_)) => Ok(()),
+        Ok(SemanticIrEnsureOutcome::StillPreparing { completed, total }) => Err(
+            PolicyCoordinatorError::semantic_ir_still_preparing(completed, total),
+        ),
+        Ok(SemanticIrEnsureOutcome::NotPrepared { missing_count }) => Err(
+            PolicyCoordinatorError::semantic_ir_not_prepared(missing_count),
+        ),
+        Ok(SemanticIrEnsureOutcome::Cancelled) => Err(PolicyCoordinatorError::new(
+            "policy semantic IR preparation was cancelled",
+        )),
+        Err(error) => Err(PolicyCoordinatorError::from_store_error(
+            format!("failed to prepare semantic IR for policy evaluation: {error}"),
+            error,
+        )),
+    }
+}
+
 /// Load and evaluate the requested workspace-relative policy roots.
 ///
 /// All roots share one immutable registry and one analyzer snapshot. Invalid
@@ -1042,7 +444,7 @@ pub fn evaluate_policy_files_with_analyzer(
     root: impl AsRef<Path>,
     policy_files: &[PathBuf],
     workspace: &WorkspaceAnalyzer,
-    flow_state: &brokk_bifrost_flow::FlowWorkspaceState,
+    flow_state: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
     options: &PolicyEvaluationOptions,
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
@@ -1095,6 +497,7 @@ pub fn evaluate_policy_inputs(
         None,
         None,
         None,
+        None,
         Some(cancellation),
         retention_budget,
     )
@@ -1121,17 +524,23 @@ pub fn evaluate_policy_inputs_with_host_activation_context(
         None,
         None,
         None,
+        None,
         Some(cancellation),
         retention_budget,
     )
 }
 
 /// Evaluate mixed policy inputs against a caller-owned immutable analyzer snapshot.
+///
+/// Incremental units persist across calls only when the analyzer has a
+/// persisted store. An ephemeral analyzer creates a fresh unit store for each
+/// batch. Execution-dependent results cannot be published and are counted as
+/// unbounded, including PartialDiscovery when its cause is execution-dependent.
 pub fn evaluate_policy_inputs_with_analyzer(
     root: impl AsRef<Path>,
     policy_inputs: &[PolicyEvaluationInput],
     workspace: &WorkspaceAnalyzer,
-    flow_state: &brokk_bifrost_flow::FlowWorkspaceState,
+    flow_state: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
     options: &PolicyEvaluationOptions,
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
@@ -1144,6 +553,7 @@ pub fn evaluate_policy_inputs_with_analyzer(
         PolicyRegistryLimits::default(),
         PolicyWorkspaceSource::Supplied(workspace),
         Some(flow_state),
+        None,
         None,
         None,
         None,
@@ -1168,11 +578,40 @@ pub fn evaluate_policy_inputs_with_analyzer(
 /// over the session's project, languages and store -- the files and overlays
 /// the session sees, the facts it already parsed. It activates policy sources itself.
 /// The session's activation is not borrowed.
+///
+/// Incremental units persist across calls only when the session uses a
+/// persisted store. An ephemeral session creates a fresh unit store for each
+/// batch. Execution-dependent results cannot be published and count as
+/// unbounded, including PartialDiscovery when its cause is execution-dependent.
 pub fn evaluate_policy_inputs_for_host_session(
     root: impl AsRef<Path>,
     policy_inputs: &[PolicyEvaluationInput],
     session: &WorkspaceAnalyzer,
     options: &PolicyEvaluationOptions,
+    cancellation: Option<&CancellationToken>,
+    retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
+) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
+    evaluate_policy_inputs_for_host_session_with_build_cancellation(
+        root,
+        policy_inputs,
+        session,
+        options,
+        None,
+        cancellation,
+        retention_budget,
+    )
+}
+
+/// [`evaluate_policy_inputs_for_host_session`] with the host's build-phase
+/// cancellation token, so semantic IR preparation survives the request
+/// deadline and commits durably.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_policy_inputs_for_host_session_with_build_cancellation(
+    root: impl AsRef<Path>,
+    policy_inputs: &[PolicyEvaluationInput],
+    session: &WorkspaceAnalyzer,
+    options: &PolicyEvaluationOptions,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
 ) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
@@ -1187,6 +626,7 @@ pub fn evaluate_policy_inputs_for_host_session(
         None,
         None,
         None,
+        semantic_ir_build_cancellation,
         cancellation,
         retention_budget,
     )
@@ -1199,9 +639,36 @@ pub fn evaluate_policy_inputs_with_analyzer_and_host_activation(
     root: impl AsRef<Path>,
     policy_inputs: &[PolicyEvaluationInput],
     workspace: &WorkspaceAnalyzer,
-    flow_state: &brokk_bifrost_flow::FlowWorkspaceState,
+    flow_state: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
     options: &PolicyEvaluationOptions,
     host_activation: PolicyHostActivationContext<'_>,
+    cancellation: Option<&CancellationToken>,
+    retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
+) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
+    evaluate_policy_inputs_with_analyzer_and_host_activation_with_build_cancellation(
+        root,
+        policy_inputs,
+        workspace,
+        flow_state,
+        options,
+        host_activation,
+        None,
+        cancellation,
+        retention_budget,
+    )
+}
+
+/// [`evaluate_policy_inputs_with_analyzer_and_host_activation`] with the
+/// host's build-phase cancellation token.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_policy_inputs_with_analyzer_and_host_activation_with_build_cancellation(
+    root: impl AsRef<Path>,
+    policy_inputs: &[PolicyEvaluationInput],
+    workspace: &WorkspaceAnalyzer,
+    flow_state: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
+    options: &PolicyEvaluationOptions,
+    host_activation: PolicyHostActivationContext<'_>,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
 ) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
@@ -1216,6 +683,7 @@ pub fn evaluate_policy_inputs_with_analyzer_and_host_activation(
         None,
         Some(host_activation),
         None,
+        semantic_ir_build_cancellation,
         cancellation,
         retention_budget,
     )
@@ -1229,32 +697,44 @@ pub struct PolicySemanticModelContext<'a> {
     pub persistence: Option<SemanticModelActivationPersistence<'a>>,
 }
 
-/// Activation state already owned by a protocol host for one analyzer
-/// snapshot. Policy evaluation borrows this context and never activates packs
-/// itself when it is supplied.
-#[derive(Clone, Copy, Debug)]
-pub struct PolicyHostActivationContext<'a> {
-    pub config: Option<&'a WorkspacePacksConfig>,
-    pub activation: Option<&'a WorkspacePacksActivation>,
-    pub attempted_ecosystems: &'a [DependencyPackEcosystem],
-    pub failure: Option<&'a str>,
-}
-
-impl<'a> PolicyHostActivationContext<'a> {
-    pub const fn new(
-        config: Option<&'a WorkspacePacksConfig>,
-        activation: Option<&'a WorkspacePacksActivation>,
-        attempted_ecosystems: &'a [DependencyPackEcosystem],
-        failure: Option<&'a str>,
-    ) -> Self {
-        Self {
-            config,
-            activation,
-            attempted_ecosystems,
-            failure,
+// A run selecting B must not consume retained A models after B fails. The
+// owner and previously captured queries retain A; only this run is projected.
+fn project_explicit_policy_activation(
+    outcome: SemanticModelRuntimeOutcome,
+    read: SemanticModelActivationRead,
+) -> (
+    Result<Option<SemanticModelInput>, String>,
+    Option<SemanticModelInput>,
+) {
+    let failure = match &outcome {
+        SemanticModelRuntimeOutcome::Ready { .. } => None,
+        SemanticModelRuntimeOutcome::Incomplete { report, .. } => Some(format!(
+            "semantic-model activation was incomplete: {report:?}"
+        )),
+        SemanticModelRuntimeOutcome::Cancelled(report) => Some(format!(
+            "semantic-model activation was cancelled: {report:?}"
+        )),
+        SemanticModelRuntimeOutcome::Unavailable(report) => Some(format!(
+            "semantic-model activation was unavailable: {report:?}"
+        )),
+    };
+    match failure {
+        None => {
+            let input = SemanticModelInput::Activation(read);
+            (Ok(Some(input.clone())), Some(input))
+        }
+        Some(reason) => {
+            let refused = SemanticModelActivationRead::reduce(
+                brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationInput::Runtime {
+                    ecosystems: &[], runtime: Some(&outcome),
+                },
+            );
+            (Err(reason), Some(SemanticModelInput::Activation(refused)))
         }
     }
 }
+
+pub use brokk_bifrost_policy_api::PolicyHostActivationContext;
 
 /// Evaluate mixed policy inputs with one generation-cached semantic-model acquisition.
 #[allow(clippy::too_many_arguments)]
@@ -1262,7 +742,7 @@ pub fn evaluate_policy_inputs_with_analyzer_and_semantic_models(
     root: impl AsRef<Path>,
     policy_inputs: &[PolicyEvaluationInput],
     workspace: &WorkspaceAnalyzer,
-    flow_state: &brokk_bifrost_flow::FlowWorkspaceState,
+    flow_state: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
     options: &PolicyEvaluationOptions,
     semantic_models: PolicySemanticModelContext<'_>,
     cancellation: Option<&CancellationToken>,
@@ -1279,7 +759,37 @@ pub fn evaluate_policy_inputs_with_analyzer_and_semantic_models(
         Some(semantic_models),
         None,
         None,
+        None,
         cancellation,
+        retention_budget,
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_policy_inputs_with_analyzer_and_semantic_models_and_budget_for_test(
+    root: &Path,
+    policy_inputs: &[PolicyEvaluationInput],
+    workspace: &WorkspaceAnalyzer,
+    flow_state: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
+    options: &PolicyEvaluationOptions,
+    semantic_models: PolicySemanticModelContext<'_>,
+    batch_budget: PolicyBatchBudget,
+    retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
+) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
+    evaluate_policy_inputs_with_limits(
+        root,
+        policy_inputs,
+        options,
+        batch_budget,
+        PolicyRegistryLimits::default(),
+        PolicyWorkspaceSource::Supplied(workspace),
+        Some(flow_state),
+        Some(semantic_models),
+        None,
+        None,
+        None,
+        None,
         retention_budget,
     )
 }
@@ -1295,7 +805,7 @@ pub fn evaluate_policy_source(
     source_identity: PolicySourceIdentity,
     source: &str,
     workspace: &WorkspaceAnalyzer,
-    flow_state: &brokk_bifrost_flow::FlowWorkspaceState,
+    flow_state: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
     options: &PolicyEvaluationOptions,
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
@@ -1386,7 +896,7 @@ pub fn suppression_preflight_failure_outcome(
         options.scope(),
         PolicyScopeDocumentState::NotEvaluated,
     )
-    .with_builtin_selection(options.builtin_selection.clone());
+    .with_builtin_selection(options.builtin_selection().cloned());
     let report_started = Instant::now();
     let mut report = PolicyReportDocument::try_new_with_execution(
         evaluation,
@@ -1576,16 +1086,13 @@ fn deadline_before_evaluation_outcome(
         options.scope(),
         scope_document_state,
     )
-    .with_builtin_selection(options.builtin_selection.clone())
+    .with_builtin_selection(options.builtin_selection().cloned())
     .with_budget(super::budget::PolicyBudgetTelemetry {
         effective_grant,
         census,
-        policy_deadlines_ms: options.policy_deadlines.0.clone(),
+        policy_deadlines_ms: options.policy_deadlines().as_map().clone(),
         batch_remaining_ms: Some(0),
-        batch_refusals: super::budget::PolicyBatchBudgetRefusals {
-            deadline: true,
-            ..Default::default()
-        },
+        batch_refusals: super::budget::PolicyBatchBudgetRefusals::deadline_exceeded(),
     });
     let diagnostics = diagnostic.into_iter().collect();
     let total_elapsed_ms = stage_timings.iter().fold(0_u64, |total, timing| {
@@ -1641,7 +1148,7 @@ fn unreliable_empty_policy_outcome(
     stage_attribution: Vec<PolicyStageTiming>,
     batch_budget: PolicyBatchBudget,
 ) -> PolicyBatchOutcome {
-    PolicyBatchOutcome {
+    PolicyBatchOutcome::from_parts(PolicyBatchOutcomeParts {
         cut_hint_digest: None,
         report,
         stage_attribution,
@@ -1657,8 +1164,9 @@ fn unreliable_empty_policy_outcome(
             brokk_bifrost_analysis::analyzer::reuse_verdict::ExecutionCause::Other,
         ),
         selection_reads: Vec::new(),
+        refusal_origin: None,
         published_snapshot: None,
-    }
+    })
 }
 
 /// [`evaluate_policy_files`] under a caller-chosen batch budget.
@@ -1692,16 +1200,17 @@ pub fn evaluate_policy_files_with_limits(
         .cloned()
         .map(PolicyEvaluationInput::WorkspaceFile)
         .collect::<Vec<_>>();
-    let (root, read_root, inputs) = prepare_policy_inputs(root, &policy_inputs, None)?;
+    let (roots, read_root, inputs) = prepare_policy_inputs(root, &policy_inputs, None, None)?;
 
     evaluate_prepared_policy_inputs(
-        &root,
+        &roots,
         &read_root,
         inputs,
         options,
         batch_budget,
         registry_limits,
         PolicyWorkspaceSource::Root,
+        None,
         None,
         None,
         None,
@@ -1720,10 +1229,11 @@ fn evaluate_policy_inputs_with_limits(
     batch_budget: PolicyBatchBudget,
     registry_limits: PolicyRegistryLimits,
     workspace_source: PolicyWorkspaceSource<'_>,
-    supplied_flow_state: Option<&brokk_bifrost_flow::FlowWorkspaceState>,
+    supplied_flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
     semantic_models: Option<PolicySemanticModelContext<'_>>,
     host_activation: Option<PolicyHostActivationContext<'_>>,
     supplied_incremental: Option<&PolicyIncrementalContext<'_>>,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
 ) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
@@ -1739,9 +1249,14 @@ fn evaluate_policy_inputs_with_limits(
         )));
     }
 
-    let (root, read_root, inputs) = prepare_policy_inputs(root, policy_inputs, cancellation)?;
+    let (roots, read_root, inputs) = prepare_policy_inputs(
+        root,
+        policy_inputs,
+        cancellation,
+        workspace_source.tree_backed_project(),
+    )?;
     evaluate_prepared_policy_inputs(
-        &root,
+        &roots,
         &read_root,
         inputs,
         options,
@@ -1753,6 +1268,7 @@ fn evaluate_policy_inputs_with_limits(
         host_activation,
         None,
         supplied_incremental,
+        semantic_ir_build_cancellation,
         cancellation,
         retention_budget,
     )
@@ -1769,6 +1285,31 @@ pub fn evaluate_policy_inputs_for_host_session_with_suppression_preflight(
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
 ) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
+    evaluate_policy_inputs_for_host_session_with_suppression_preflight_and_build_cancellation(
+        root,
+        policy_inputs,
+        session,
+        options,
+        suppression_preflight,
+        None,
+        cancellation,
+        retention_budget,
+    )
+}
+
+/// [`evaluate_policy_inputs_for_host_session_with_suppression_preflight`] with
+/// the host's build-phase cancellation token.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_policy_inputs_for_host_session_with_suppression_preflight_and_build_cancellation(
+    root: impl AsRef<Path>,
+    policy_inputs: &[PolicyEvaluationInput],
+    session: &WorkspaceAnalyzer,
+    options: &PolicyEvaluationOptions,
+    suppression_preflight: PolicySuppressionPreflight,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
+    cancellation: Option<&CancellationToken>,
+    retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
+) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
     evaluate_policy_inputs_with_analyzer_and_suppression_preflight_impl(
         root,
         policy_inputs,
@@ -1777,6 +1318,7 @@ pub fn evaluate_policy_inputs_for_host_session_with_suppression_preflight(
         options,
         suppression_preflight,
         None,
+        semantic_ir_build_cancellation,
         cancellation,
         retention_budget,
     )
@@ -1787,10 +1329,11 @@ fn evaluate_policy_inputs_with_analyzer_and_suppression_preflight_impl(
     root: impl AsRef<Path>,
     policy_inputs: &[PolicyEvaluationInput],
     workspace_source: PolicyWorkspaceSource<'_>,
-    flow_state: Option<&brokk_bifrost_flow::FlowWorkspaceState>,
+    flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
     options: &PolicyEvaluationOptions,
     suppression_preflight: PolicySuppressionPreflight,
     host_activation: Option<PolicyHostActivationContext<'_>>,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
 ) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
@@ -1806,10 +1349,14 @@ fn evaluate_policy_inputs_with_analyzer_and_suppression_preflight_impl(
             batch_budget.max_policies()
         )));
     }
-    let (root, read_root, inputs) =
-        prepare_policy_inputs(root.as_ref(), policy_inputs, cancellation)?;
+    let (roots, read_root, inputs) = prepare_policy_inputs(
+        root.as_ref(),
+        policy_inputs,
+        cancellation,
+        workspace_source.tree_backed_project(),
+    )?;
     evaluate_prepared_policy_inputs(
-        &root,
+        &roots,
         &read_root,
         inputs,
         options,
@@ -1821,26 +1368,90 @@ fn evaluate_policy_inputs_with_analyzer_and_suppression_preflight_impl(
         host_activation,
         Some(suppression_preflight),
         None,
+        semantic_ir_build_cancellation,
         cancellation,
         retention_budget,
     )
 }
 
-/// Total on-disk size and count of the analyzed files in one workspace snapshot.
+/// Total size and count of the analyzed files in one workspace snapshot.
 ///
-/// A file the analyzer knows about but whose metadata is no longer readable
-/// contributes zero bytes; its scan will charge nothing either.
-fn analyzed_source_volume(workspace: &WorkspaceAnalyzer) -> (u64, usize) {
-    let files = workspace.analyzer().analyzed_files();
-    let bytes = files
-        .iter()
-        .map(|file| {
+/// A file the analyzer knows about but whose bytes are no longer readable
+/// contributes zero bytes; its scan will charge nothing either. A tree-backed
+/// snapshot names a synthetic root that no directory backs, so its byte size
+/// comes from the project's immutable revision object header rather than from
+/// source bytes or path metadata.
+fn analyzed_source_volume(
+    workspace: &WorkspaceAnalyzer,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<(u64, usize)>, PolicyCoordinatorError> {
+    let analyzer = workspace.analyzer();
+    let project = analyzer.project();
+    let tree_backed = project.host_external_context().is_some();
+    let is_stopped = || -> Result<bool, PolicyCoordinatorError> {
+        let Some(cancellation) = cancellation else {
+            return Ok(false);
+        };
+        if !cancellation.is_cancelled() {
+            return Ok(false);
+        }
+        if cancellation.is_timed_out() {
+            return Ok(true);
+        }
+        Err(PolicyCoordinatorError::new("policy evaluation cancelled"))
+    };
+    if is_stopped()? {
+        return Ok(None);
+    }
+    let files = analyzer.analyzed_files();
+    if is_stopped()? {
+        return Ok(None);
+    }
+    let mut bytes = 0_u64;
+    for file in &files {
+        if is_stopped()? {
+            return Ok(None);
+        }
+        let file_bytes = if tree_backed {
+            project
+                .revision_blob_size_bytes(file)
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+        } else {
             std::fs::metadata(file.abs_path())
                 .map(|metadata| metadata.len())
                 .unwrap_or(0)
-        })
-        .sum();
-    (bytes, files.len())
+        };
+        bytes = bytes.saturating_add(file_bytes);
+    }
+    if is_stopped()? {
+        return Ok(None);
+    }
+    Ok(Some((bytes, files.len())))
+}
+
+fn committed_source_coverage(
+    workspace: &WorkspaceAnalyzer,
+    revision: &RevisionSubtree,
+) -> Option<()> {
+    let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+    workspace.require_expected_source_roster().ok()?;
+    let listing = workspace
+        .analyzer()
+        .generation_membership()
+        .listing()
+        .ok()?;
+    for index in workspace.analyzer().workspace_fact_indexes() {
+        index.verify_closing_revision_inputs(listing.files()).ok()?;
+    }
+    let changed = ChangedFacts::from_committed_tree(workspace, revision.blobs(), &|blob| {
+        revision.source(blob)
+    });
+    (changed.is_complete()
+        && changed.changed_path_count() == 0
+        && scope.captured_read_incompleteness().is_empty())
+    .then_some(())
 }
 
 /// Certify the volume of the indexed snapshot from its repository's blob headers.
@@ -1848,7 +1459,11 @@ fn analyzed_source_volume(workspace: &WorkspaceAnalyzer) -> (u64, usize) {
 fn certified_source_census(
     workspace: &WorkspaceAnalyzer,
     revision: &RevisionSubtree,
+    cancellation: Option<&CancellationToken>,
 ) -> Option<PolicySourceCensus> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return None;
+    }
     // An inventory can return a useful partial list after a store failure.
     // Capture its nested read failures before treating the count as certified.
     // The nested scope preserves the caller's context and cancellation.
@@ -1856,7 +1471,10 @@ fn certified_source_census(
     let files = workspace.analyzer().analyzed_files();
     let mut bytes = 0_u64;
     for file in &files {
-        if workspace.analyzer().project().has_overlay(file) {
+        // The census is a linear pass over the indexed workspace. Keep it
+        // responsive to the operation that requested the evaluation, even
+        // though each ODB lookup reads only a blob header.
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return None;
         }
         let oid = workspace.analyzer().indexed_blob_oid(file)?;
@@ -2025,10 +1643,10 @@ pub(crate) fn policy_budget_for_workspace(
     workspace: Option<&WorkspaceAnalyzer>,
 ) -> PolicyBudget {
     match workspace {
-        Some(workspace) => {
-            let (bytes, files) = analyzed_source_volume(workspace);
-            budget.scaled_for_workspace(bytes, files)
-        }
+        Some(workspace) => match analyzed_source_volume(workspace, None) {
+            Ok(Some((bytes, files))) => budget.scaled_for_workspace(bytes, files),
+            Ok(None) | Err(_) => budget,
+        },
         None => budget,
     }
 }
@@ -2052,18 +1670,55 @@ pub fn workspace_scaled_query_limits(workspace: &WorkspaceAnalyzer) -> CodeQuery
     policy_budget_for_workspace(PolicyBudget::default(), Some(workspace)).query_limits()
 }
 
-/// Freeze the exact ready semantic-model publication produced by activation.
+/// Freeze the exact semantic-model publication produced by activation.
+#[cfg(test)]
 pub(crate) fn ready_policy_semantic_model_snapshot(
     activation: Option<&WorkspacePacksActivation>,
 ) -> Option<Arc<ActiveSemanticModelSnapshot>> {
-    activation
-        .and_then(|activation| activation.outcome.runtime.as_ref())
-        .and_then(|runtime| match runtime {
-            SemanticModelRuntimeOutcome::Ready { snapshot, .. } => Some(Arc::clone(snapshot)),
-            SemanticModelRuntimeOutcome::Incomplete { .. }
-            | SemanticModelRuntimeOutcome::Cancelled(_)
-            | SemanticModelRuntimeOutcome::Unavailable(_) => None,
-        })
+    activation.and_then(|activation| activation.activation_read.snapshot().cloned())
+}
+
+/// Inspect selector predicates and relational aggregate predicates using the
+/// same validated query-field walker. Joins compare fields and assertions test
+/// aggregate cardinalities; neither carries typed row literals.
+fn uses_typed_site_value_literals(policy: &crate::resolved::LoadedPolicy) -> bool {
+    use crate::definition::{
+        PolicyAnalysis, RowPredicateOperand, relational_binding_selector_path,
+    };
+    let relational = match &policy.definition().analysis {
+        PolicyAnalysis::Assertion { spec } => spec.relational.as_ref(),
+        _ => None,
+    };
+    policy.resolved_selectors().iter().any(|selector| {
+        let Some((_, query)) = selector.as_query() else {
+            return false;
+        };
+        let mut output_fields = Vec::new();
+        if let Some(plan) = relational {
+            for binding in &plan.bindings {
+                if selector.path.as_str() != relational_binding_selector_path(&binding.name) {
+                    continue;
+                }
+                for predicate in plan
+                    .groups
+                    .iter()
+                    .flat_map(|group| &group.aggregates)
+                    .flat_map(|aggregate| &aggregate.predicate)
+                {
+                    if predicate.field.binding != binding.name {
+                        continue;
+                    }
+                    if matches!(
+                        &predicate.operand,
+                        RowPredicateOperand::Literal(_) | RowPredicateOperand::Set(_)
+                    ) {
+                        output_fields.push(predicate.field.field.as_str());
+                    }
+                }
+            }
+        }
+        query.uses_typed_site_value_literals_with_output_fields(&output_fields)
+    })
 }
 
 /// The policy capabilities this engine provides, sorted. A policy that
@@ -2093,27 +1748,34 @@ pub const ENGINE_POLICY_CAPABILITIES: &[&str] = &[
     "configuration-absence",
     "configuration-code",
     "configuration-facts",
+    "configuration-unresolved-interpolation",
     "declaration-attributes",
     "declaration-bounded-containment",
     "declaration-selection-imports",
     "declared-store-boundary",
     "descendant-match",
+    "directive-match-anchor",
     "endpoint-categories",
     "endpoint-set-imports",
     "exact-call-target",
+    "exact-external-callee-rust",
     "exact-result-use",
     "exhaustive-effect-coverage",
     "external-api-identity",
     "failure-edge-control",
+    "failure-handler-selection",
     "failure-handler-state",
+    "field-of-argument-sink",
     "field-write-value",
     "flow",
+    "go-keyed-entry-member-targets",
     "guard-dominance",
     "interprocedural-transfer",
     "javadoc-facts",
     "language-rule-facts",
     "lexical-environment",
     "literal-occurrences",
+    "loop-iteration-containment",
     "loop-relations",
     "module-identity-declaration-selection",
     "native-result-obligation",
@@ -2133,6 +1795,7 @@ pub const ENGINE_POLICY_CAPABILITIES: &[&str] = &[
     "python-declaration-models",
     "python-import-cycles",
     "python-import-site",
+    "python-script-module",
     "reaching-binding-assertion",
     "reaching-definitions",
     "resolved-call-target",
@@ -2149,10 +1812,14 @@ pub const ENGINE_POLICY_CAPABILITIES: &[&str] = &[
     "reviewed-ruby-core-result-obligation",
     "reviewed-typescript-string-result-obligation",
     "rql-call-reachability",
+    "rql-sibling-argument",
+    "rql-typed-site-values",
+    "ruby-member-domain-locators",
     "runtime-keyed-read",
     "same-evaluation",
     "scalar-state",
     "scoped-callable-completeness",
+    "self-recursion-depth-bound",
     "semantic-control-flow",
     "semantic-guard-facts",
     "semantic-model-declared-effects",
@@ -2163,6 +1830,7 @@ pub const ENGINE_POLICY_CAPABILITIES: &[&str] = &[
     "taint",
     "terminal-obligation",
     "transitive-procedure-effects",
+    "typescript-resolved-value-model-field",
     "typestate",
     "value-origin-assertion",
 ];
@@ -2178,13 +1846,11 @@ enum PolicyCapabilityAvailability {
 /// (a zero or inactive-model answer).
 ///
 /// Taint endpoint selectors defer their locators past registration, so a
-/// missing identity used to surface only at compile time, as a failed run
-/// (`endpoint_role_unresolved`). Such a policy can find no flow at all, the
-/// same as a match policy whose locator fails at registration, so it is
-/// reported as not run with the same unavailable-locator capabilities
-/// (#15470). A role with one selector that resolves, or fails for another
-/// reason (an ambiguous, partial or incomplete locator, which leaves flows
-/// possible), still compiles and reports its own gaps.
+/// missing identity used to surface only at compile time. A policy whose role
+/// has no available locator is reported as not run with the same unavailable
+/// capabilities as a match policy (#15470). A role with an ambiguous, partial
+/// or incomplete locator still compiles and reports its discovery gaps; an
+/// empty role with selector gaps is inconclusive.
 fn unavailable_taint_endpoint_identities(
     policy: &LoadedPolicy,
     spec: &crate::resolved::ResolvedTaintPolicySpec,
@@ -2239,29 +1905,295 @@ fn unavailable_taint_endpoint_identities(
     sources.into_iter().chain(sinks).flatten().collect()
 }
 
+/// Why a request has no qualifying Python declaration surface, or `None` when
+/// it has one. The request-local inputs are everything the activation left
+/// behind: the explicit-activation failure, the host's activation transaction
+/// with its discovery and preparation outcomes, the published snapshot, and
+/// what the host launch reported about open-pack acquisition. Nothing here
+/// reruns selection or discovery, and nothing reads the environment.
+///
+/// Each cause that applies is reported, in a fixed order, rather than one
+/// exclusive cause: a missing standard-library pack can accompany either an
+/// absent snapshot or a ready snapshot that publishes other packs.
+struct PythonDeclarationSurfaceInputs<'a> {
+    snapshot: Option<&'a ActiveSemanticModelSnapshot>,
+    /// Every activation error recorded for this request, in recording order:
+    /// the explicit-activation failure, a malformed packs document, a failed
+    /// workspace activation, and a failed host-owned activation.
+    recorded_failures: &'a [String],
+    activation: Option<&'a WorkspacePacksActivation>,
+    acquisition: Option<OpenPackAcquisition>,
+}
+
+fn python_declaration_surface_unavailable(
+    inputs: &PythonDeclarationSurfaceInputs<'_>,
+) -> Option<String> {
+    if inputs
+        .snapshot
+        .is_some_and(ActiveSemanticModelSnapshot::python_stdlib_declaration_surface_qualifies)
+    {
+        return None;
+    }
+    let surface = inputs
+        .snapshot
+        .map(ActiveSemanticModelSnapshot::python_stdlib_declaration_surface);
+    let mut causes = inputs.recorded_failures.to_vec();
+    let mut subjects = Vec::new();
+    if let Some(activation) = inputs.activation {
+        let outcome = &activation.outcome;
+        match outcome.runtime.as_ref() {
+            Some(SemanticModelRuntimeOutcome::Ready { .. }) => {}
+            Some(runtime) => causes.push(nonready_runtime_summary(runtime)),
+            None => causes
+                .push("the semantic-model runtime was not attempted for this workspace".to_owned()),
+        }
+        let runtime_decided = runtime_decided_packs(outcome.runtime.as_ref());
+        for ecosystem in &outcome.ecosystems {
+            for expectation in ecosystem.discovery.standard_library_pack_expectations() {
+                if expectation.language != Language::Python {
+                    continue;
+                }
+                if let StandardLibraryPackSelection::Declared { dependency_ids } =
+                    &expectation.selection
+                {
+                    subjects.extend(dependency_ids.iter().cloned());
+                }
+                // A prepared pack the runtime recorded as not active (review
+                // required, disabled, incompatible, ...) activates no shard,
+                // so name the recorded decision.
+                if let StandardLibraryPackSelection::Declared { dependency_ids } =
+                    &expectation.selection
+                {
+                    let review =
+                        recorded_inactive_decision_causes(outcome, ecosystem, dependency_ids);
+                    if !review.is_empty() {
+                        // The runtime did decide for this dependency, which
+                        // the fallback decision below would misreport as no
+                        // verdict.
+                        causes.extend(review);
+                        continue;
+                    }
+                }
+                let Some((status, reason)) = standard_library_expectation_decision(
+                    outcome,
+                    ecosystem,
+                    expectation,
+                    &runtime_decided,
+                ) else {
+                    continue;
+                };
+                if status == PolicyPackDecisionStatus::Selected {
+                    continue;
+                }
+                let mut cause = format!(
+                    "standard-library pack {} ({}): {reason}",
+                    expectation.pack_id,
+                    status.label()
+                );
+                if let StandardLibraryPackSelection::Declared { dependency_ids } =
+                    &expectation.selection
+                {
+                    for dependency in &ecosystem.discovery.dependencies {
+                        if dependency_ids.contains(&dependency.id)
+                            && !dependency.provenance.is_empty()
+                        {
+                            let provenance = dependency
+                                .provenance
+                                .iter()
+                                .map(|entry| format!("{}={}", entry.key, entry.value))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            cause.push_str(&format!(
+                                " (subject {} declared by {provenance})",
+                                dependency.id
+                            ));
+                        }
+                    }
+                }
+                causes.push(cause);
+            }
+            // Discovery that could not read the toolchain names no
+            // expectation, so its refusal is the only record of why.
+            if !ecosystem.discovery.complete
+                && ecosystem.ecosystem == DependencyPackEcosystem::Python
+            {
+                // The recorded diagnostics are the record: a failed discovery
+                // may carry no typed incomplete reason, so name the codes and
+                // messages in full, and what the diagnostic bound suppressed.
+                let diagnostics = ecosystem
+                    .discovery
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+                    .collect::<Vec<_>>();
+                causes.push(format!(
+                    "python dependency discovery was incomplete (reason {:?}; diagnostics \
+                     {diagnostics:?}; suppressed {:?})",
+                    ecosystem.discovery.incomplete_reason,
+                    ecosystem.discovery.suppressed_diagnostics,
+                ));
+            }
+        }
+    }
+    subjects.sort();
+    subjects.dedup();
+    let subject = (!subjects.is_empty()).then(|| subjects.join(", "));
+    causes.push(match &surface {
+        Some(surface) => surface.unavailable_reason(subject.as_deref()),
+        None => "no semantic-model snapshot is active".to_owned(),
+    });
+    if let Some(acquisition) = inputs
+        .acquisition
+        .as_ref()
+        .filter(|acquisition| acquisition.explains_missing_semantic_packs())
+    {
+        causes.push(acquisition.describe());
+    }
+    Some(causes.join("; "))
+}
+
+/// The non-active decisions the runtime recorded for the packs prepared for
+/// these declared dependencies: a review requirement (which names how to
+/// enable the pack), a disabled or incompatible pack, a conflict, and the
+/// rest. A pack with any active shard is not reported: it did activate.
+fn recorded_inactive_decision_causes(
+    outcome: &DependencyPackActivationOutcome,
+    ecosystem: &DependencyPackEcosystemOutcome,
+    dependency_ids: &[String],
+) -> Vec<String> {
+    let Some(preparation) = ecosystem.preparation.as_ref() else {
+        return Vec::new();
+    };
+    let prepared = preparation
+        .packs
+        .iter()
+        .filter(|pack| dependency_ids.contains(&pack.dependency_id))
+        .map(|pack| pack.production.manifest_digest.as_str())
+        .chain(
+            preparation
+                .installed_packs
+                .iter()
+                .filter(|pack| dependency_ids.contains(&pack.dependency_id))
+                .flat_map(|pack| pack.manifest_digests.iter().map(String::as_str)),
+        )
+        .collect::<HashSet<_>>();
+    let explanations = match outcome.runtime.as_ref() {
+        Some(SemanticModelRuntimeOutcome::Ready { active, .. }) => {
+            active.activation_report().explanations.as_slice()
+        }
+        Some(
+            SemanticModelRuntimeOutcome::Incomplete { report, .. }
+            | SemanticModelRuntimeOutcome::Cancelled(report)
+            | SemanticModelRuntimeOutcome::Unavailable(report),
+        ) => report.explanations.as_slice(),
+        None => &[],
+    };
+    let active = explanations
+        .iter()
+        .filter(|explanation| explanation.status == SemanticModelActivationStatus::Active)
+        .map(|explanation| explanation.manifest_digest.as_str())
+        .collect::<HashSet<_>>();
+    let mut causes = explanations
+        .iter()
+        .filter(|explanation| {
+            explanation.status != SemanticModelActivationStatus::Active
+                && prepared.contains(explanation.manifest_digest.as_str())
+                && !active.contains(explanation.manifest_digest.as_str())
+        })
+        .map(|explanation| {
+            let pack = explanation
+                .pack_id
+                .as_deref()
+                .unwrap_or(explanation.manifest_digest.as_str());
+            match explanation.status {
+                SemanticModelActivationStatus::ReviewRequired => format!(
+                    "pack {pack} requires review: {}. Name `{pack}` in the `enable` list of \
+                     {WORKSPACE_PACKS_DOCUMENT_PATH} to activate it",
+                    explanation.reason
+                ),
+                status => format!(
+                    "pack {pack} is not active ({}): {}",
+                    activation_status_label(status),
+                    explanation.reason
+                ),
+            }
+        })
+        .collect::<Vec<_>>();
+    causes.sort();
+    causes.dedup();
+    causes
+}
+
+const fn activation_status_label(status: SemanticModelActivationStatus) -> &'static str {
+    match status {
+        SemanticModelActivationStatus::Active => "active",
+        SemanticModelActivationStatus::Disabled => "disabled",
+        SemanticModelActivationStatus::Incompatible => "incompatible",
+        SemanticModelActivationStatus::ApproximateDistributedBlocked => {
+            "approximate and distributed, blocked"
+        }
+        SemanticModelActivationStatus::ReviewRequired => "review required",
+        SemanticModelActivationStatus::Shadowed => "shadowed",
+        SemanticModelActivationStatus::Conflict => "in conflict",
+        SemanticModelActivationStatus::Unavailable => "unavailable",
+    }
+}
+
+/// One deterministic summary of a non-ready runtime outcome: its state and
+/// the pack decisions its report recorded, never the raw report.
+fn nonready_runtime_summary(runtime: &SemanticModelRuntimeOutcome) -> String {
+    let (state, report) = match runtime {
+        SemanticModelRuntimeOutcome::Ready { .. } => {
+            unreachable!("a ready runtime is not a non-ready outcome")
+        }
+        SemanticModelRuntimeOutcome::Incomplete { report, .. } => ("incomplete", report),
+        SemanticModelRuntimeOutcome::Cancelled(report) => ("cancelled", report),
+        SemanticModelRuntimeOutcome::Unavailable(report) => ("unavailable", report),
+    };
+    let mut decisions = report
+        .explanations
+        .iter()
+        .map(|explanation| {
+            format!(
+                "{} ({:?}): {}",
+                explanation
+                    .pack_id
+                    .as_deref()
+                    .unwrap_or(explanation.manifest_digest.as_str()),
+                explanation.status,
+                explanation.reason
+            )
+        })
+        .collect::<Vec<_>>();
+    decisions.sort();
+    decisions.dedup();
+    if decisions.is_empty() {
+        format!("semantic-model activation was {state}")
+    } else {
+        format!(
+            "semantic-model activation was {state}: {}",
+            decisions.join("; ")
+        )
+    }
+}
+
 fn policy_capability_availability(
     label: &str,
-    snapshot: Option<&ActiveSemanticModelSnapshot>,
-    workspace_has_python_source: bool,
+    python_declaration_surface_unavailable: Option<&str>,
 ) -> PolicyCapabilityAvailability {
-    match label {
-        "python-declaration-models"
-            if workspace_has_python_source
-                && !snapshot.is_some_and(|snapshot| {
-                    snapshot.publishes_complete_declaration_surface_for("python")
-                }) =>
-        {
-            PolicyCapabilityAvailability::Unavailable {
-                reason: "the active semantic snapshot does not publish a complete Python declaration surface".to_owned(),
-            }
-        }
-        _ if ENGINE_POLICY_CAPABILITIES.binary_search(&label).is_err() => {
-            PolicyCapabilityAvailability::Unavailable {
-                reason: format!("this engine does not provide the `{label}` capability"),
-            }
-        }
-        _ => PolicyCapabilityAvailability::Available,
+    if label == "python-declaration-models"
+        && let Some(reason) = python_declaration_surface_unavailable
+    {
+        return PolicyCapabilityAvailability::Unavailable {
+            reason: reason.to_owned(),
+        };
     }
+    if ENGINE_POLICY_CAPABILITIES.binary_search(&label).is_err() {
+        return PolicyCapabilityAvailability::Unavailable {
+            reason: format!("this engine does not provide the `{label}` capability"),
+        };
+    }
+    PolicyCapabilityAvailability::Available
 }
 
 /// The workspace location to which a pack-activation review is attributed.
@@ -2297,31 +2229,78 @@ fn pack_activation_source_path(
 /// An analyzer without the complete index keeps the full-declaration fallback.
 fn procedure_summary_candidate_declarations(
     analyzer: &dyn IAnalyzer,
-    target_member_identifiers: &HashSet<String>,
+    target_member_identifiers: &BTreeMap<String, HashSet<String>>,
 ) -> BTreeSet<CodeUnit> {
-    let indexed_lookup = analyzer.has_complete_symbol_lookup_index();
-    let candidate_units = if indexed_lookup {
-        target_member_identifiers
-            .iter()
-            .flat_map(|member| analyzer.lookup_candidates_by_identifier(member))
-            .collect::<BTreeSet<_>>()
-    } else {
-        analyzer.all_declarations().collect::<BTreeSet<_>>()
+    let has_target = |unit: &CodeUnit| {
+        let Some(members) =
+            target_member_identifiers.get(language_for_file(unit.source()).config_label())
+        else {
+            return false;
+        };
+        let fq_name = unit.fq_name();
+        // The same member computation as modeled_procedure_key, before the
+        // expensive signature read needed for its receiver/arity fields.
+        let member = brokk_bifrost_analysis::analyzer::semantic::split_qualified_member(&fq_name)
+            .map_or_else(|| unit.terminal_name(), |(_, member)| member);
+        members.contains(member)
     };
-    if !indexed_lookup {
-        return candidate_units;
+    if !analyzer.has_complete_symbol_lookup_index() {
+        // Preserve the complete declaration fallback for indexes that cannot
+        // answer identifier queries; filter before constructing modeled keys.
+        return analyzer.all_declarations().filter(has_target).collect();
     }
 
-    let mut declarations_by_file = HashMap::<_, BTreeSet<_>>::new();
-    candidate_units
+    analyzer
+        .languages()
         .into_iter()
-        .filter(|unit| {
-            declarations_by_file
-                .entry(unit.source().clone())
-                .or_insert_with(|| analyzer.declarations(unit.source()))
-                .contains(unit)
+        .flat_map(|language| {
+            // Exactly modeled_procedure_key_for_unit's language identity: semantic
+            // pack realms (including JVM) do not fold the declaration-side key.
+            target_member_identifiers
+                .get(language.config_label())
+                .into_iter()
+                .flat_map(move |members| {
+                    members.iter().flat_map(move |member| {
+                        analyzer.lookup_candidates_by_identifier_for_language(language, member)
+                    })
+                })
         })
+        .filter(has_target)
+        .filter(|unit| analyzer.declares(unit.source(), unit))
         .collect()
+}
+
+/// The review evidence for the active procedure summaries. A scan whose reads
+/// were refused or failed is not a scan that found zero matches (#12929): it
+/// carries no counts and says why, so the decision of every pack with
+/// procedure summaries reports the evidence incomplete instead of a count of
+/// zero. A pack without them keeps its no-scan state (#16075).
+struct PackSummaryEvidence {
+    matches: BTreeMap<String, Vec<PolicyPackProcedureSummaryEvidence>>,
+    /// The registered label of the first refused or failed read.
+    incomplete_reason: Option<&'static str>,
+}
+
+impl PackSummaryEvidence {
+    /// An open census has no complete counts: it is incomplete evidence with
+    /// the family's own reason, never evidence that reads as complete.
+    fn from_census(
+        census: Result<
+            BTreeMap<String, Vec<PolicyPackProcedureSummaryEvidence>>,
+            brokk_bifrost_analysis::analyzer::semantic_model::FamilyOpen,
+        >,
+    ) -> Self {
+        match census {
+            Ok(matches) => Self {
+                matches,
+                incomplete_reason: None,
+            },
+            Err(open) => Self {
+                matches: BTreeMap::new(),
+                incomplete_reason: Some(open.reason),
+            },
+        }
+    }
 }
 
 /// Count the workspace declarations that reach each active procedure summary
@@ -2337,16 +2316,33 @@ fn procedure_summary_match_evidence(
     brokk_bifrost_analysis::analyzer::semantic_model::FamilyOpen,
 > {
     let mut counts = BTreeMap::<(String, String), u64>::new();
-    let mut target_member_identifiers = HashSet::new();
+    let mut target_member_identifiers = BTreeMap::<String, HashSet<String>>::new();
     let mut summaries_by_key = HashMap::<ModeledProcedureKey, Vec<(String, String)>>::new();
+    let schemas = active
+        .shards()
+        .into_iter()
+        .map(|shard| {
+            (
+                shard.manifest.content_sha256.clone(),
+                shard.manifest.schema_version,
+            )
+        })
+        .collect::<HashMap<_, _>>();
     active.visit_procedure_summary_targets(|manifest_digest, language, targets| {
         for (id, target) in targets {
             if let Some((owner, member)) =
-                authored_procedure_target_identity(&target.path, &target.symbol)
+                brokk_bifrost_analysis::analyzer::semantic::authored_procedure_target_identity_for_pack(language, *schemas.get(manifest_digest).expect("active summary has a manifest"), &target.path, &target.symbol)
             {
-                target_member_identifiers.insert(member.to_owned());
+                target_member_identifiers
+                    .entry(language.to_owned())
+                    .or_default()
+                    .insert(member.to_owned());
                 summaries_by_key
                     .entry(ModeledProcedureKey {
+                        ruby_is_static: (language == "ruby" && schemas[manifest_digest] >= brokk_bifrost_analysis::analyzer::semantic_model::model::RUBY_MEMBER_DOMAIN_SYMBOLS_MIN_SCHEMA_VERSION)
+                            .then(|| brokk_bifrost_analysis::analyzer::semantic::split_ruby_member_domain(&target.symbol))
+                            .flatten().map(|(_, _, domain)| domain),
+                        ruby_workspace_source_path: None,
                         language: language.to_owned(),
                         owner: owner.into_owned(),
                         member: member.to_owned(),
@@ -2365,17 +2361,33 @@ fn procedure_summary_match_evidence(
     // duplicate that #2610 found dropped every module-level declaration before
     // the shared key path ever saw it.
     for unit in procedure_summary_candidate_declarations(analyzer, &target_member_identifiers) {
-        let Some(key) = modeled_procedure_key_for_unit(analyzer, &unit) else {
+        let Some(mut key) = modeled_procedure_key_for_unit(analyzer, &unit) else {
             continue;
         };
-        let Some(summaries) = summaries_by_key.get(&key) else {
-            continue;
-        };
-        for summary in summaries {
-            let count = counts
-                .get_mut(summary)
-                .expect("every active summary target was initialized");
-            *count = count.saturating_add(1);
+        // Dot targets predate member domains and remain eligible for either
+        // Ruby domain in this raw reachability census. Runtime binding still
+        // refuses a dot target if both domains are active.
+        // The raw reachability census compares the canonical procedure identity
+        // a summary target names, not a workspace declaration's source path.
+        // Clear the path discriminator so the census still counts candidate
+        // declarations; runtime binding enforces declaration identity.
+        key.ruby_workspace_source_path = None;
+        let legacy_key = (key.language == "ruby" && key.ruby_is_static.is_some()).then(|| {
+            let mut legacy = key.clone();
+            legacy.ruby_is_static = None;
+            legacy
+        });
+        for summaries in summaries_by_key.get(&key).into_iter().chain(
+            legacy_key
+                .as_ref()
+                .and_then(|legacy| summaries_by_key.get(legacy)),
+        ) {
+            for summary in summaries {
+                let count = counts
+                    .get_mut(summary)
+                    .expect("every active summary target was initialized");
+                *count = count.saturating_add(1);
+            }
         }
     }
 
@@ -2405,7 +2417,7 @@ fn procedure_summary_match_evidence_for_review(
     analyzer: &dyn IAnalyzer,
     config: Option<&WorkspacePacksConfig>,
     activation: &WorkspacePacksActivation,
-) -> Option<BTreeMap<String, Vec<PolicyPackProcedureSummaryEvidence>>> {
+) -> Option<PackSummaryEvidence> {
     let dependency_pack_contributed = activation
         .outcome
         .ecosystems
@@ -2424,8 +2436,52 @@ fn procedure_summary_match_evidence_for_review(
             None
         }
     }?;
-    // Like an unavailable runtime, an open census builds no review evidence.
-    procedure_summary_match_evidence(analyzer, active).ok()
+    // The scan reads placement-backed declaration lists that answer a refusal
+    // with an empty list, so it runs under the same independent-answer capture
+    // the other whole-workspace reads use.
+    match brokk_bifrost_analysis::analyzer::i_analyzer::complete_independent_answer(
+        analyzer,
+        || procedure_summary_match_evidence(analyzer, active),
+    ) {
+        Ok(Ok(census)) => Some(PackSummaryEvidence::from_census(census)),
+        Ok(Err(reasons)) => Some(PackSummaryEvidence {
+            matches: BTreeMap::new(),
+            incomplete_reason: Some(
+                reasons
+                    .first()
+                    .map_or("read_incomplete", |reason| reason.label()),
+            ),
+        }),
+        Err(_) => Some(PackSummaryEvidence {
+            matches: BTreeMap::new(),
+            incomplete_reason: Some("store_failure"),
+        }),
+    }
+}
+
+fn attempted_activation_accounts_for_go(
+    host: Option<PolicyHostActivationContext<'_>>,
+    config: Option<&WorkspacePacksConfig>,
+) -> bool {
+    let attempted = host
+        .map(|host| host.attempted_ecosystems)
+        .or_else(|| config.map(WorkspacePacksConfig::ecosystems));
+    attempted.is_none_or(|ecosystems| {
+        ecosystems.is_empty() || ecosystems.contains(&DependencyPackEcosystem::Go)
+    })
+}
+
+fn runtime_failure_accounts_for_go(
+    failure_accounts_for_go: bool,
+    activation: Option<&WorkspacePacksActivation>,
+) -> bool {
+    failure_accounts_for_go
+        && activation.is_some_and(|activation| {
+            !matches!(
+                activation.outcome.runtime,
+                Some(SemanticModelRuntimeOutcome::Ready { .. })
+            )
+        })
 }
 
 fn usable_active_semantic_models(
@@ -2447,12 +2503,15 @@ fn usable_active_semantic_models(
 fn active_workspace_model_zero_match_diagnostics(
     analyzer: Option<&dyn IAnalyzer>,
     activation: Option<&WorkspacePacksActivation>,
-    summary_evidence: Option<&BTreeMap<String, Vec<PolicyPackProcedureSummaryEvidence>>>,
+    summary_evidence: Option<&PackSummaryEvidence>,
 ) -> Result<Vec<PolicyReportDiagnostic>, PolicyCoordinatorError> {
     let Some(activation) = activation else {
         return Ok(Vec::new());
     };
-    let Some(summary_evidence) = summary_evidence else {
+    // A refused scan has no counts, so no summary can be called zero-match.
+    let Some(summary_evidence) =
+        summary_evidence.filter(|evidence| evidence.incomplete_reason.is_none())
+    else {
         return Ok(Vec::new());
     };
     let Some(active) = usable_active_semantic_models(activation) else {
@@ -2465,7 +2524,7 @@ fn active_workspace_model_zero_match_diagnostics(
     let workspace_files = analyzer.analyzed_files();
     let mut diagnostics = Vec::new();
     for model in &activation.workspace_models {
-        let Some(entries) = summary_evidence.get(&model.manifest_digest) else {
+        let Some(entries) = summary_evidence.matches.get(&model.manifest_digest) else {
             continue;
         };
         let Some(shard) = shards
@@ -2532,7 +2591,7 @@ fn active_workspace_model_zero_match_diagnostics(
             // happens to name a workspace file.
             let mut owner_open = None;
             let external_owner =
-                authored_procedure_target_identity(&summary.target.path, &summary.target.symbol)
+                brokk_bifrost_analysis::analyzer::semantic::authored_procedure_target_identity_for_pack(&shard.manifest.language, shard.manifest.schema_version, &summary.target.path, &summary.target.symbol)
                     .is_some_and(|(owner, _)| {
                         let mut candidates = active.all_type_records_named(&owner);
                         owner_open = candidates.open_for_language(&shard.manifest.language);
@@ -2589,7 +2648,7 @@ fn pack_activation_review(
     activation: Option<&WorkspacePacksActivation>,
     attempted_ecosystems: Option<&[DependencyPackEcosystem]>,
     activation_failure: Option<&str>,
-    summary_evidence: Option<&BTreeMap<String, Vec<PolicyPackProcedureSummaryEvidence>>>,
+    summary_evidence: Option<&PackSummaryEvidence>,
     node_builtin_imports: &BTreeSet<(Language, &'static str)>,
 ) -> Option<PolicyPackActivationReview> {
     let source_path =
@@ -2598,11 +2657,14 @@ fn pack_activation_review(
     let Some(activation) = activation else {
         let decisions = activation_failure
             .map(|failure| {
-                vec![PolicyPackDecision::new(
-                    "workspace-activation".to_owned(),
-                    PolicyPackDecisionStatus::Rejected,
-                    Some(failure.to_owned()),
-                )]
+                vec![
+                    PolicyPackDecision::new(
+                        "workspace-activation".to_owned(),
+                        PolicyPackDecisionStatus::Rejected,
+                        Some(failure.to_owned()),
+                    )
+                    .without_summary_scan(),
+                ]
             })
             .unwrap_or_default();
         return Some(PolicyPackActivationReview::new_with_mode(
@@ -2643,14 +2705,17 @@ fn pack_activation_review(
             {
                 continue;
             }
-            decisions.push(PolicyPackDecision::new(
-                diagnostic
-                    .dependency_id
-                    .clone()
-                    .unwrap_or_else(|| diagnostic.code.clone()),
-                PolicyPackDecisionStatus::Missing,
-                Some(format!("{}: {}", diagnostic.code, diagnostic.message)),
-            ));
+            decisions.push(
+                PolicyPackDecision::new(
+                    diagnostic
+                        .dependency_id
+                        .clone()
+                        .unwrap_or_else(|| diagnostic.code.clone()),
+                    PolicyPackDecisionStatus::Missing,
+                    Some(format!("{}: {}", diagnostic.code, diagnostic.message)),
+                )
+                .without_summary_scan(),
+            );
         }
         let Some(preparation) = &ecosystem.preparation else {
             continue;
@@ -2671,21 +2736,27 @@ fn pack_activation_review(
             (!warnings.is_empty()).then(|| warnings.join("; "))
         };
         for pack in &preparation.packs {
-            decisions.push(PolicyPackDecision::new(
-                pack.dependency_id.clone(),
-                PolicyPackDecisionStatus::Selected,
-                warning_reason(&pack.dependency_id),
-            ));
+            decisions.push(
+                PolicyPackDecision::new(
+                    pack.dependency_id.clone(),
+                    PolicyPackDecisionStatus::Selected,
+                    warning_reason(&pack.dependency_id),
+                )
+                .without_summary_scan(),
+            );
         }
         for pack in &preparation.installed_packs {
             if standard_library_dependencies.contains(pack.dependency_id.as_str()) {
                 continue;
             }
-            decisions.push(PolicyPackDecision::new(
-                pack.dependency_id.clone(),
-                PolicyPackDecisionStatus::Selected,
-                warning_reason(&pack.dependency_id),
-            ));
+            decisions.push(
+                PolicyPackDecision::new(
+                    pack.dependency_id.clone(),
+                    PolicyPackDecisionStatus::Selected,
+                    warning_reason(&pack.dependency_id),
+                )
+                .without_summary_scan(),
+            );
         }
         for diagnostic in &preparation.diagnostics {
             if diagnostic
@@ -2716,14 +2787,17 @@ fn pack_activation_review(
                 }
                 _ => continue,
             };
-            decisions.push(PolicyPackDecision::new(
-                diagnostic
-                    .dependency_id
-                    .clone()
-                    .unwrap_or_else(|| diagnostic.code.clone()),
-                status,
-                Some(format!("{}: {}", diagnostic.code, diagnostic.message)),
-            ));
+            decisions.push(
+                PolicyPackDecision::new(
+                    diagnostic
+                        .dependency_id
+                        .clone()
+                        .unwrap_or_else(|| diagnostic.code.clone()),
+                    status,
+                    Some(format!("{}: {}", diagnostic.code, diagnostic.message)),
+                )
+                .without_summary_scan(),
+            );
         }
     }
     match &activation.outcome.runtime {
@@ -2750,11 +2824,14 @@ fn pack_activation_review(
         activation.outcome.runtime.as_ref(),
     );
     if let Some(failure) = activation_failure {
-        decisions.push(PolicyPackDecision::new(
-            "workspace-activation".to_owned(),
-            PolicyPackDecisionStatus::Rejected,
-            Some(failure.to_owned()),
-        ));
+        decisions.push(
+            PolicyPackDecision::new(
+                "workspace-activation".to_owned(),
+                PolicyPackDecisionStatus::Rejected,
+                Some(failure.to_owned()),
+            )
+            .without_summary_scan(),
+        );
     }
     Some(PolicyPackActivationReview::new_with_mode(
         source_path.to_owned(),
@@ -2954,19 +3031,42 @@ fn workspace_model_warning(
 fn record_active_shards(
     decisions: &mut Vec<PolicyPackDecision>,
     shards: &[Arc<ActiveSemanticModelShard>],
-    summary_evidence: Option<&BTreeMap<String, Vec<PolicyPackProcedureSummaryEvidence>>>,
+    summary_evidence: Option<&PackSummaryEvidence>,
 ) {
+    // A failed census withholds counts only from the packs it had to count:
+    // the ones with a procedure-summary shard. The census keys its counts by
+    // pack manifest, so every shard of such a pack is withheld alike. The
+    // descriptor, not a read, says which packs those are (#16075).
+    let summary_packs = shards
+        .iter()
+        .filter(|shard| {
+            shard.descriptor.payload_kind
+                == brokk_bifrost_analysis::analyzer::semantic_model::PayloadKind::ProcedureSummaries
+        })
+        .map(|shard| shard.manifest.content_sha256.as_str())
+        .collect::<HashSet<_>>();
     for shard in shards {
         let mut decision = PolicyPackDecision::new(
             format!("{}@{}", shard.manifest.pack_id, shard.manifest.version),
             PolicyPackDecisionStatus::Selected,
             None,
         );
-        if let Some(evidence) =
-            summary_evidence.and_then(|evidence| evidence.get(&shard.manifest.content_sha256))
-        {
-            decision = decision.with_summary_matches(evidence.clone());
-        }
+        decision = match summary_evidence {
+            Some(evidence) => match evidence.incomplete_reason {
+                Some(reason) if summary_packs.contains(shard.manifest.content_sha256.as_str()) => {
+                    decision.with_incomplete_summary_matches(reason)
+                }
+                // A pack without procedure summaries had nothing to count.
+                Some(_) => decision.without_summary_scan(),
+                None => match evidence.matches.get(&shard.manifest.content_sha256) {
+                    Some(matches) => decision.with_summary_matches(matches.clone()),
+                    // A shard with no procedure summary has nothing to count.
+                    None => decision.without_summary_scan(),
+                },
+            },
+            // The review requested no evidence (an intrinsic-only activation).
+            None => decision.without_summary_scan(),
+        };
         decisions.push(decision);
     }
 }
@@ -2986,14 +3086,17 @@ fn record_explanations(
         // that admitted this workspace, which is what makes an
         // `external_indexed` answer attributable to a stated version contract
         // (#3465).
-        decisions.push(PolicyPackDecision::new(
-            explanation
-                .pack_id
-                .clone()
-                .unwrap_or_else(|| explanation.manifest_digest.clone()),
-            status,
-            Some(explanation.reason.clone()),
-        ));
+        decisions.push(
+            PolicyPackDecision::new(
+                explanation
+                    .pack_id
+                    .clone()
+                    .unwrap_or_else(|| explanation.manifest_digest.clone()),
+                status,
+                Some(explanation.reason.clone()),
+            )
+            .without_summary_scan(),
+        );
     }
 }
 
@@ -3013,46 +3116,67 @@ fn record_standard_library_packs(
     let runtime_decided = runtime_decided_packs(outcome.runtime.as_ref());
     for ecosystem in &outcome.ecosystems {
         for expectation in ecosystem.discovery.standard_library_pack_expectations() {
-            let language = expectation.language.config_label();
-            let (status, reason) = match &expectation.selection {
-                StandardLibraryPackSelection::NotSelected { reason } => {
-                    (PolicyPackDecisionStatus::Rejected, reason.clone())
-                }
-                StandardLibraryPackSelection::Declared { .. }
-                | StandardLibraryPackSelection::Unpinned
-                | StandardLibraryPackSelection::PinnedOtherRelease { .. }
-                    if runtime_decided.contains(expectation.pack_id) =>
-                {
-                    continue;
-                }
-                StandardLibraryPackSelection::Unpinned => (
-                    PolicyPackDecisionStatus::Missing,
-                    "the project's toolchain is unpinned; no installed standard-library pack is available for approximate activation. Install a Bifrost-packs release with `bifrost install-semantic-packs`".to_owned(),
-                ),
-                StandardLibraryPackSelection::PinnedOtherRelease { channel } => (
-                    PolicyPackDecisionStatus::Missing,
-                    format!("the workspace pins release {channel}; no installed standard-library pack is available for approximate activation. Install a Bifrost-packs release with `bifrost install-semantic-packs`"),
-                ),
-                StandardLibraryPackSelection::Declared { dependency_ids } => {
-                    let assumed = ecosystem.discovery.dependencies.iter().any(|dependency| {
-                        dependency.is_assumed() && dependency_ids.contains(&dependency.id)
-                    });
-                    declared_standard_library_pack_decision(
-                        expectation,
-                        dependency_ids,
-                        assumed,
-                        ecosystem.preparation.as_ref(),
-                        outcome.runtime.as_ref(),
-                    )
-                }
+            let Some((status, reason)) = standard_library_expectation_decision(
+                outcome,
+                ecosystem,
+                expectation,
+                &runtime_decided,
+            ) else {
+                continue;
             };
-            decisions.push(PolicyPackDecision::new(
-                expectation.pack_id.to_owned(),
-                status,
-                Some(format!("{language}: {reason}")),
-            ));
+            let language = expectation.language.config_label();
+            decisions.push(
+                PolicyPackDecision::new(
+                    expectation.pack_id.to_owned(),
+                    status,
+                    Some(format!("{language}: {reason}")),
+                )
+                .without_summary_scan(),
+            );
         }
     }
+}
+
+/// The decision for one standard-library expectation, or `None` when the
+/// runtime already recorded its own decision for the pack.
+fn standard_library_expectation_decision(
+    outcome: &DependencyPackActivationOutcome,
+    ecosystem: &DependencyPackEcosystemOutcome,
+    expectation: &StandardLibraryPackExpectation,
+    runtime_decided: &HashSet<String>,
+) -> Option<(PolicyPackDecisionStatus, String)> {
+    Some(match &expectation.selection {
+        StandardLibraryPackSelection::NotSelected { reason } => {
+            (PolicyPackDecisionStatus::Rejected, reason.clone())
+        }
+        StandardLibraryPackSelection::Declared { .. }
+        | StandardLibraryPackSelection::Unpinned
+        | StandardLibraryPackSelection::PinnedOtherRelease { .. }
+            if runtime_decided.contains(expectation.pack_id) =>
+        {
+            return None;
+        }
+        StandardLibraryPackSelection::Unpinned => (
+            PolicyPackDecisionStatus::Missing,
+            "the project's toolchain is unpinned; no installed standard-library pack is available for approximate activation. Install a Bifrost-packs release with `bifrost install-semantic-packs`".to_owned(),
+        ),
+        StandardLibraryPackSelection::PinnedOtherRelease { channel } => (
+            PolicyPackDecisionStatus::Missing,
+            format!("the workspace pins release {channel}; no installed standard-library pack is available for approximate activation. Install a Bifrost-packs release with `bifrost install-semantic-packs`"),
+        ),
+        StandardLibraryPackSelection::Declared { dependency_ids } => {
+            let assumed = ecosystem.discovery.dependencies.iter().any(|dependency| {
+                dependency.is_assumed() && dependency_ids.contains(&dependency.id)
+            });
+            declared_standard_library_pack_decision(
+                expectation,
+                dependency_ids,
+                assumed,
+                ecosystem.preparation.as_ref(),
+                outcome.runtime.as_ref(),
+            )
+        }
+    })
 }
 
 /// Record each Node built-in module the workspace imports that no active pack
@@ -3087,14 +3211,17 @@ fn record_unmodeled_node_builtins(
         if declared {
             continue;
         }
-        decisions.push(PolicyPackDecision::new(
-            format!("node:{module}"),
-            PolicyPackDecisionStatus::Missing,
-            Some(format!(
-                "{language}: the workspace imports the Node built-in module `{module}`, and no \
+        decisions.push(
+            PolicyPackDecision::new(
+                format!("node:{module}"),
+                PolicyPackDecisionStatus::Missing,
+                Some(format!(
+                    "{language}: the workspace imports the Node built-in module `{module}`, and no \
                  active semantic pack declares it"
-            )),
-        ));
+                )),
+            )
+            .without_summary_scan(),
+        );
     }
 }
 
@@ -3257,7 +3384,7 @@ fn declared_standard_library_runtime_decision(
 
     let complete_active_manifest_digests = shards
         .iter()
-        .filter(|shard| shard.manifest.completeness == Completeness::Complete)
+        .filter(|shard| shard.completeness() == Completeness::Complete)
         .map(|shard| shard.manifest.content_sha256.as_str())
         .collect::<HashSet<_>>();
     if complete_active_manifest_digests.is_empty() {
@@ -3278,7 +3405,7 @@ fn declared_standard_library_runtime_decision(
     if shards.iter().any(|shard| {
         shard.manifest.language == expectation.language.config_label()
             && prepared_manifest_digests.contains(shard.manifest.content_sha256.as_str())
-            && shard.manifest.completeness == Completeness::Complete
+            && shard.completeness() == Completeness::Complete
     }) {
         return Some((
             PolicyPackDecisionStatus::Selected,
@@ -3293,7 +3420,7 @@ fn declared_standard_library_runtime_decision(
 }
 
 /// Where one batch's analyzer snapshot comes from.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PolicyWorkspaceSource<'a> {
     /// The coordinator builds the policy workspace over the root and activates
     /// it: the CLI and the GitHub action.
@@ -3308,12 +3435,51 @@ enum PolicyWorkspaceSource<'a> {
     /// choice: an API caller, or the base half of a diff run, which is built
     /// with the head's configuration and mirrors its activation.
     Supplied(&'a WorkspaceAnalyzer),
-    /// An exported revision has no repository beneath its temporary root.
-    /// Its caller certifies indexed blobs against the original repository.
+    /// A revision image has no repository beneath its synthetic root. Its
+    /// caller certifies indexed blobs against the original repository and
+    /// hands over the image's own project so the policy documents resolve
+    /// from the committed tree.
     Revision {
         workspace: &'a WorkspaceAnalyzer,
         census: Option<PolicySourceCensus>,
+        project: Arc<dyn Project>,
+        /// Every explicitly selected head source is proved absent at this revision.
+        proven_empty_selection: bool,
     },
+}
+
+impl PolicyWorkspaceSource<'_> {
+    /// The tree-backed project this source reads, when its root is a synthetic
+    /// spelling rather than a directory on the host's disk.
+    ///
+    /// A revision source always carries its project, so even an analyzer with
+    /// nothing to parse reads its documents from the committed tree. A supplied
+    /// or host session may be tree-backed too (a pinned revision), and a
+    /// workspace built from languages names its project handle.
+    fn tree_backed_project(&self) -> Option<Arc<dyn Project>> {
+        match self {
+            Self::Revision { project, .. } => Some(Arc::clone(project)),
+            Self::Supplied(workspace) | Self::HostSession(workspace) => {
+                tree_workspace_project(workspace)
+            }
+            Self::Root | Self::RootWithHost(_) => None,
+        }
+    }
+}
+
+/// The owned project of a tree-backed workspace, when the workspace exposes
+/// one.
+///
+/// A workspace assembled directly from delegates still names its project; an
+/// empty one exposes no project handle, and neither can be opened as a tree
+/// root from here, so the caller keeps its disk root and fails loudly if that
+/// root is synthetic rather than reading the host's checkout.
+fn tree_workspace_project(workspace: &WorkspaceAnalyzer) -> Option<Arc<dyn Project>> {
+    workspace.analyzer().project().host_external_context()?;
+    match workspace {
+        WorkspaceAnalyzer::Multi(multi) => Some(Arc::clone(multi.build_context()?.project())),
+        WorkspaceAnalyzer::Empty(_) => None,
+    }
 }
 
 /// One policy's evaluation, before the batch-level bookkeeping that reads
@@ -3330,6 +3496,7 @@ struct EvaluatedPolicy {
     progress: PolicyProgress,
     /// Whether this policy's final verdict gates at the requested threshold.
     fail_closed: bool,
+    selected_execution: bool,
 }
 
 /// What became of one policy's evaluation, read from what the run observed
@@ -3381,9 +3548,14 @@ enum ResidentPolicyDispatch {
         allowed_workspace_files: Vec<ProjectFile>,
         plan: BoundedForwardReachabilityPlan,
     },
-    /// Policy keeps its original authored domain (`U` or authored `scoped_files`)
-    /// with typed resident-fallback attribution.
-    WholeFallback(PolicyRunScope),
+    /// All selected roots are certified outside the positive anchor domain.
+    CertifiedDisjoint { scope: PolicyRunScope },
+    /// Policy keeps its original authored execution domain (`U` or authored
+    /// `scoped_files`); ordinary findings may use the requested fence.
+    WholeFallback {
+        scope: PolicyRunScope,
+        project_findings: bool,
+    },
 }
 
 impl ResidentPolicyDispatch {
@@ -3391,27 +3563,91 @@ impl ResidentPolicyDispatch {
         match self {
             Self::SelectedRoots { scope, .. }
             | Self::BoundedForwardReachability { scope, .. }
-            | Self::WholeFallback(scope) => scope,
+            | Self::WholeFallback { scope, .. }
+            | Self::CertifiedDisjoint { scope } => scope,
         }
     }
 
     const fn uses_selected_roots(&self) -> bool {
         matches!(
             self,
-            Self::SelectedRoots { .. } | Self::BoundedForwardReachability { .. }
+            Self::SelectedRoots { .. }
+                | Self::BoundedForwardReachability { .. }
+                | Self::CertifiedDisjoint { .. }
         )
     }
+}
+
+// Only native spellings changed by the finding renderer can alias a portable path.
+fn lossy_native_render(file: &ProjectFile) -> Option<String> {
+    let native = file.rel_path().to_str();
+    if native.is_some_and(|value| !cfg!(unix) || !value.contains('\\')) {
+        return None;
+    }
+    Some(rel_path_string(file))
+}
+
+#[cfg(all(test, unix))]
+fn native_path_is_render_alias(file: &ProjectFile, selected: &WorkspaceRelativePath) -> bool {
+    lossy_native_render(file).is_some_and(|rendered| rendered == selected.as_str())
+        && file.rel_path() != selected.as_path()
+}
+
+fn selected_may_have_lossy_alias(path: &WorkspaceRelativePath) -> bool {
+    path.as_str().contains('\u{fffd}') || (cfg!(unix) && path.as_str().contains('/'))
+}
+
+// A known omitted directory can hide only native spellings below that
+// component boundary. A separator within a Unix filename still renders as
+// '/', so test the rendered prefix before the remaining lossy suffix.
+fn omission_hides_render_alias(omitted: &ProjectFile, selected: &WorkspaceRelativePath) -> bool {
+    let rendered = rel_path_string(omitted);
+    let Some(suffix) = selected
+        .as_str()
+        .strip_prefix(&rendered)
+        .and_then(|s| s.strip_prefix('/'))
+    else {
+        return false;
+    };
+    lossy_native_render(omitted).is_some()
+        || suffix.contains('\u{fffd}')
+        || (cfg!(unix) && suffix.contains('/'))
+}
+
+struct NativePathAmbiguity {
+    paths: HashSet<WorkspaceRelativePath>,
+    inventory_incomplete: bool,
 }
 
 /// Pre-validated resident selected-roots execution plan for one policy batch.
 struct ResidentSelectionBatch {
     project_root: PathBuf,
+    ambiguous_native_paths: OnceLock<NativePathAmbiguity>,
     active_languages: BTreeSet<Language>,
     unindexed_source_languages: HashMap<WorkspaceRelativePath, BTreeSet<Language>>,
-    workspace_all_rel_paths: Option<HashSet<WorkspaceRelativePath>>,
+    unindexed_paths: Vec<WorkspaceRelativePath>,
+    selected_present_rel_paths: Option<HashSet<WorkspaceRelativePath>>,
     dispatch_by_policy: HashMap<PolicyId, ResidentPolicyDispatch>,
+    /// Time spent on this policy's selection proof, charged once at evaluation.
+    proof_elapsed_by_policy: HashMap<PolicyId, Duration>,
+    /// Selection proofs interrupted by their own policy deadline.
+    proof_timed_out: HashSet<PolicyId>,
     /// Analyzed roots before applying any policy's authored exclusions.
     selected_workspace_files: Vec<ProjectFile>,
+}
+
+// Only selected unindexed paths can be queried by the gap helper. Match the
+// native ProjectFile identity against the retained listing without copying it.
+fn selected_present_paths(
+    files: &BTreeSet<ProjectFile>,
+    selected: &HashMap<ProjectFile, WorkspaceRelativePath>,
+    cancellation: &CancellationToken,
+) -> HashSet<WorkspaceRelativePath> {
+    selected
+        .iter()
+        .take_while(|_| !cancellation.is_cancelled())
+        .filter_map(|(file, path)| files.contains(file).then_some(path.clone()))
+        .collect()
 }
 
 /// Read the resident listing and per-language indexed inventory certificates.
@@ -3423,9 +3659,10 @@ fn resident_option_iii_snapshot_complete(
     use brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
 
     let analyzer = workspace.analyzer();
-    let Ok((_, omissions)) = analyzer.generation_membership().listing() else {
+    let Ok(shared_listing) = analyzer.generation_membership().listing() else {
         return false;
     };
+    let omissions = shared_listing.omissions();
     if matches!(
         analyzer.semantic_model_overlay_read(),
         SemanticModelOverlayRead::Pending(_)
@@ -3441,7 +3678,6 @@ fn resident_option_iii_snapshot_complete(
     }) {
         return false;
     }
-    let overlays = analyzer.project().overlay_content();
     for language in Language::ANALYZABLE {
         if !DiagnosticLanguageFamily::of_language(language).is_some_and(|f| families.contains(&f)) {
             continue;
@@ -3457,15 +3693,8 @@ fn resident_option_iii_snapshot_complete(
             .find(|p| p.structural_language() == language)
         {
             // Indexed completeness also requires successful listing/source
-            // synchronization. A source overlay withdraws the listing proof
-            // even if the overlay itself was indexed.
-            if !provider.structural_inventory_complete()
-                || overlays.as_ref().is_some_and(|overlays| {
-                    overlays.entries().iter().any(|(file, _)| {
-                        language_for_file(file) == language || provider.structural_claims_file(file)
-                    })
-                })
-            {
+            // synchronization.
+            if !provider.structural_inventory_complete() {
                 return false;
             }
         } else if active_languages.contains(&language) {
@@ -3496,7 +3725,300 @@ fn resident_option_iii_snapshot_complete(
     true
 }
 
+// Unit tests can disable the optimization without changing the process environment.
+#[cfg(test)]
+thread_local! {
+    static DISABLE_CERTIFIED_DISJOINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct DisableCertifiedDisjointGuard(bool);
+
+#[cfg(test)]
+impl DisableCertifiedDisjointGuard {
+    fn new() -> Self {
+        Self(DISABLE_CERTIFIED_DISJOINT.with(|disabled| disabled.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for DisableCertifiedDisjointGuard {
+    fn drop(&mut self) {
+        DISABLE_CERTIFIED_DISJOINT.with(|disabled| disabled.set(self.0));
+    }
+}
+
+fn certified_disjoint_disabled() -> bool {
+    #[cfg(test)]
+    if DISABLE_CERTIFIED_DISJOINT.with(std::cell::Cell::get) {
+        return true;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if std::env::var_os("BIFROST_TEST_DISABLE_CERTIFIED_DISJOINT").is_some() {
+        return true;
+    }
+    false
+}
+
+// A disjoint shortcut is limited to policies whose every seed is in the
+// primary anchor's family. Unknown sources and languages decline the proof.
+fn queries_in_anchor_family(
+    queries: &[brokk_bifrost_rql_api::query::CodeQuery],
+    anchors: &BTreeSet<Language>,
+) -> bool {
+    use brokk_bifrost_rql_api::query::CodeQueryPlanSource;
+    use brokk_bifrost_rql_api::structural::DiagnosticLanguageFamily;
+
+    let mut families = anchors
+        .iter()
+        .filter_map(|language| DiagnosticLanguageFamily::of_language(*language));
+    let Some(family) = families.next() else {
+        return false;
+    };
+    if anchors.contains(&Language::None) || families.any(|other| other != family) {
+        return false;
+    }
+    let mut pending: Vec<_> = queries.iter().map(|query| &query.plan).collect();
+    if pending.is_empty() {
+        return false;
+    }
+    while let Some(plan) = pending.pop() {
+        match &plan.source {
+            CodeQueryPlanSource::Seed(seed) => {
+                if seed.languages.is_empty()
+                    || seed
+                        .languages
+                        .iter()
+                        .any(|language| !family.matches_language(*language))
+                {
+                    return false;
+                }
+            }
+            CodeQueryPlanSource::Set { branches, .. } if !branches.is_empty() => {
+                pending.extend(branches)
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+// These steps were not statically admitted before #16759. A match query
+// using either needs the family proof even when the step only appears in an
+// exclusion. Other match queries retain their existing disjoint admissions.
+fn query_uses_expanded_disjoint_admission(query: &brokk_bifrost_rql_api::query::CodeQuery) -> bool {
+    use brokk_bifrost_rql_api::query::{CodeQueryPlanSource, QueryStep};
+    let mut pending = vec![&query.plan];
+    while let Some(plan) = pending.pop() {
+        if plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, QueryStep::EnclosingDecl | QueryStep::ProcedureEffects))
+        {
+            return true;
+        }
+        if let CodeQueryPlanSource::Set { branches, .. } = &plan.source {
+            pending.extend(branches);
+        }
+    }
+    false
+}
+
+fn query_uses_statement_reachability(query: &brokk_bifrost_rql_api::query::CodeQuery) -> bool {
+    use brokk_bifrost_rql_api::query::{CodeQueryPlanSource, QueryStep};
+    let mut pending = vec![&query.plan];
+    while let Some(plan) = pending.pop() {
+        if plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, QueryStep::StatementReachability))
+        {
+            return true;
+        }
+        if let CodeQueryPlanSource::Set { branches, .. } = &plan.source {
+            pending.extend(branches);
+        }
+    }
+    false
+}
+
+fn query_uses_call_result_obligations(query: &brokk_bifrost_rql_api::query::CodeQuery) -> bool {
+    use brokk_bifrost_rql_api::query::{CodeQueryPlanSource, QueryStep};
+    let mut pending = vec![&query.plan];
+    while let Some(plan) = pending.pop() {
+        if plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, QueryStep::CallResultObligations))
+        {
+            return true;
+        }
+        if let CodeQueryPlanSource::Set { branches, .. } = &plan.source {
+            pending.extend(branches);
+        }
+    }
+    false
+}
+
+/// Every query the policy would execute must be free of static capability
+/// gaps, including operands that cannot contribute the primary anchor.
+fn resident_policy_static_capabilities_complete(
+    policy: &LoadedPolicy,
+    analyzer: &dyn IAnalyzer,
+    relational_queries: Option<&[brokk_bifrost_rql_api::query::CodeQuery]>,
+    anchors: &BTreeSet<Language>,
+    cancellation: &CancellationToken,
+) -> bool {
+    let accepts = |query: &brokk_bifrost_rql_api::query::CodeQuery| {
+        !cancellation.is_cancelled()
+            && query.validate_steps().is_ok()
+            && brokk_bifrost_rql_api::engine::wrappers::static_capability_diagnostics_absent(
+                analyzer,
+                &query.plan,
+            )
+    };
+    match &policy.definition().analysis {
+        PolicyAnalysis::Match { .. } => {
+            crate::evaluator::compiled_match_query(policy).is_some_and(|query| {
+                accepts(query)
+                    && (!query_uses_expanded_disjoint_admission(query)
+                        || queries_in_anchor_family(std::slice::from_ref(query), anchors))
+            })
+        }
+        PolicyAnalysis::Assertion { spec } if spec.relational.is_some() => relational_queries
+            .is_some_and(|queries| {
+                !queries.is_empty()
+                    && queries_in_anchor_family(queries, anchors)
+                    && queries.iter().all(accepts)
+            }),
+        // Ordinary assertions can execute generated occurrence, binding,
+        // scope, generation, materialization and other per-subject queries.
+        // Their requirements cannot yet be certified by the executor's
+        // static proof. Checking only the subject would erase their global
+        // capability diagnostics, so keep the whole evaluator until the
+        // complete generated query set has a shared certificate.
+        PolicyAnalysis::Assertion { .. } => false,
+        PolicyAnalysis::Taint { .. }
+        | PolicyAnalysis::Flow { .. }
+        | PolicyAnalysis::Typestate { .. } => false,
+    }
+}
+
+struct SelectedHostLanguageCertificate {
+    languages: BTreeSet<Language>,
+    generation:
+        Arc<brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership>,
+    supplemental_alias_guard_required: bool,
+}
+
+#[cfg(test)]
+type SelectedProofTestHook<F> = std::cell::RefCell<Option<Box<F>>>;
+#[cfg(test)]
+type SelectedProofSnapshotCallback = dyn FnMut(&CancellationToken, &ProjectFile);
+
+// Test-only, thread-scoped semantic checkpoint: simulate an expiring local
+// proof token immediately after a completed snapshot without timing sleeps.
+#[cfg(test)]
+thread_local! {
+    static SELECTED_PROOF_SNAPSHOT_HOOK: SelectedProofTestHook<SelectedProofSnapshotCallback> =
+        std::cell::RefCell::new(None);
+    static SELECTED_PROOF_PUBLISHED_HOOK: SelectedProofTestHook<dyn FnMut(&CancellationToken)> =
+        std::cell::RefCell::new(None);
+}
+
+/// Certify every raw selected path against one pinned generation. The template
+/// executor's generation facade and the alias index must have the same listing
+/// authority; the passive lookup cannot enumerate or publish workspace files.
+fn selected_host_language_certificate(
+    workspace: &WorkspaceAnalyzer,
+    selected_paths: &[WorkspaceRelativePath],
+    workspace_by_rel: &HashMap<&Path, &ProjectFile>,
+    cancellation: &CancellationToken,
+) -> Option<SelectedHostLanguageCertificate> {
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::RenderAliasEvidence;
+
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    let analyzer = workspace.analyzer();
+    let pinned = Arc::clone(analyzer.generation_membership());
+    let listing = pinned.listing().ok()?;
+    let project = workspace.dependency_discovery_project().ok()?;
+    let templates = project.cached_listing_if_available().ok()??;
+    // The pinned generation must hold the project's exact current handle.
+    if !listing.ptr_eq(&templates) {
+        return None;
+    }
+    let (_listing, _, _) = listing.parts();
+    // Each lookup verifies the current generation against the pin; supplemental
+    // live-path evidence is checked around the entire certificate construction.
+    let mut supplemental_alias_guard_required = false;
+    for path in selected_paths {
+        if cancellation.is_cancelled()
+            || analyzer
+                .generation_membership()
+                .listing_render_alias_evidence(&pinned, path.as_str())
+                != RenderAliasEvidence::Clear
+        {
+            return None;
+        }
+        supplemental_alias_guard_required |= selected_may_have_lossy_alias(path);
+    }
+    if supplemental_alias_guard_required && analyzer.additional_render_aliases_may_exist() {
+        return None;
+    }
+    let mut files = Vec::with_capacity(selected_paths.len());
+    for path in selected_paths {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        // The generation's OID and ownership evidence alone do not prove a
+        // parsed publication exists for the selected variant. The coordinator
+        // already captured the analyzed roster used by fallback coverage.
+        files.push((*workspace_by_rel.get(path.as_path())?).clone());
+    }
+    #[cfg(not(test))]
+    let hosts = brokk_bifrost_analysis::analyzer::structural::selected_host_languages::selected_host_languages_cancellable(analyzer, &files, cancellation)?;
+    #[cfg(test)]
+    let hosts = brokk_bifrost_analysis::analyzer::structural::selected_host_languages::selected_host_languages_with_probe_for_test(
+        analyzer, &files, cancellation, |file| {
+            SELECTED_PROOF_SNAPSHOT_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook(cancellation, file);
+                }
+            });
+        },
+    )?;
+    if cancellation.is_cancelled()
+        || (supplemental_alias_guard_required && analyzer.additional_render_aliases_may_exist())
+        || !Arc::ptr_eq(analyzer.generation_membership(), &pinned)
+    {
+        return None;
+    }
+    Some(SelectedHostLanguageCertificate {
+        languages: hosts,
+        generation: pinned,
+        supplemental_alias_guard_required,
+    })
+}
+
 impl ResidentSelectionBatch {
+    // The caller discards this partial batch after observing cancellation.
+    fn stopped(root: &Path) -> Self {
+        Self {
+            project_root: root.to_path_buf(),
+            ambiguous_native_paths: OnceLock::new(),
+            active_languages: BTreeSet::new(),
+            unindexed_source_languages: HashMap::new(),
+            unindexed_paths: Vec::new(),
+            selected_present_rel_paths: None,
+            dispatch_by_policy: HashMap::new(),
+            proof_elapsed_by_policy: HashMap::new(),
+            proof_timed_out: HashSet::new(),
+            selected_workspace_files: Vec::new(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build<'a>(
         selected_paths: &[WorkspaceRelativePath],
@@ -3507,34 +4029,52 @@ impl ResidentSelectionBatch {
         policy_categories: &HashMap<PolicyId, PolicyCategoryId>,
         runnable_policies: impl IntoIterator<Item = &'a LoadedPolicy>,
         per_policy_budget: &PolicyBudget,
+        options: &PolicyEvaluationOptions,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Self, PolicyCoordinatorError> {
+        let uncancelled = CancellationToken::new();
+        let cancellation = cancellation.unwrap_or(&uncancelled);
+        if cancellation.is_cancelled() {
+            return Ok(Self::stopped(root));
+        }
         let project_root = workspace
             .map(|workspace| workspace.analyzer().project().root().to_path_buf())
             .unwrap_or_else(|| root.to_path_buf());
         let active_languages = workspace
             .map(|workspace| workspace.analyzer().languages())
             .unwrap_or_default();
-        let workspace_by_rel: HashMap<&Path, &ProjectFile> = workspace_files
-            .iter()
-            .map(|file| (file.rel_path(), file))
-            .collect();
+        let mut workspace_by_rel: HashMap<&Path, &ProjectFile> = HashMap::new();
+        for file in workspace_files {
+            if cancellation.is_cancelled() {
+                return Ok(Self::stopped(root));
+            }
+            workspace_by_rel.insert(file.rel_path(), file);
+        }
         // The authored-exclusion audit counts the requested roster, including a
         // selected source the analyzer refused at admission: an exclusion that
         // removes it still changed the run.
-        let selected_workspace_files = if scope_document.is_some() {
-            selected_paths
-                .iter()
-                .map(|path| {
+        let mut selected_workspace_files = Vec::new();
+        if scope_document.is_some() {
+            for path in selected_paths {
+                if cancellation.is_cancelled() {
+                    return Ok(Self::stopped(root));
+                }
+                selected_workspace_files.push(
                     workspace_by_rel
                         .get(path.as_path())
                         .map(|file| (*file).clone())
-                        .unwrap_or_else(|| ProjectFile::new(&project_root, path.as_path()))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                        .unwrap_or_else(|| ProjectFile::new(&project_root, path.as_path())),
+                );
+            }
+        }
+
+        // Certify the raw request at most once, only when a fallback has a
+        // known positive domain. Excluded roots still belong to the proof.
+        // Cache completed negative evidence as well as certificates, but never
+        // publish an attempt interrupted by a policy or batch deadline.
+        let mut selected_host_languages: Option<Option<SelectedHostLanguageCertificate>> = None;
+        let mut proof_elapsed_by_policy = HashMap::new();
+        let mut proof_timed_out = HashSet::new();
 
         let mut dispatch_entries = Vec::new();
         let mut all_unindexed_paths = HashSet::<WorkspaceRelativePath>::new();
@@ -3543,9 +4083,10 @@ impl ResidentSelectionBatch {
         let mut refused_sources = None;
         let mut option_iii_workspace_paths = None;
         let mut option_iii_snapshot_completeness = HashMap::new();
-        let uncancelled = CancellationToken::new();
-        let cancellation = cancellation.unwrap_or(&uncancelled);
         'policies: for policy in runnable_policies {
+            if cancellation.is_cancelled() {
+                break 'policies;
+            }
             let policy_id = policy.definition().metadata.id.clone();
             let is_relational = matches!(
                 &policy.definition().analysis,
@@ -3555,7 +4096,10 @@ impl ResidentSelectionBatch {
                 .then(|| prepared_relational_policy_bindings(policy))
                 .flatten();
             let mut eligibility = if is_relational {
-                match prepared.as_ref().map(|prepared| prepared.mode) {
+                match prepared
+                    .as_ref()
+                    .map(|prepared| prepared.selected_roots_mode())
+                {
                     Some(
                         RelationalResidentMode::StrictlyValueLocal
                         | RelationalResidentMode::PresenceOnlyOptionIii,
@@ -3578,12 +4122,12 @@ impl ResidentSelectionBatch {
 
                         let files = all_files.get_or_insert_with(|| {
                             workspace.and_then(|workspace| {
-                                brokk_bifrost_rql::structural::workspace_template_listing(
-                                    Some(workspace),
-                                    workspace.analyzer(),
-                                )
-                                .ok()
-                            })
+                            brokk_bifrost_rql_api::structural::search::workspace_template_listing(
+                                Some(workspace),
+                                workspace.analyzer(),
+                            )
+                            .ok()
+                        })
                         });
                         let refusals = refused_sources.get_or_insert_with(|| {
                             workspace
@@ -3626,28 +4170,73 @@ impl ResidentSelectionBatch {
                     );
                 }
             }
+            let categories = policy_categories
+                .get(&policy_id)
+                .map(std::slice::from_ref)
+                .unwrap_or_default();
+            let effective_paths = || {
+                selected_paths
+                    .iter()
+                    .take_while(|_| !cancellation.is_cancelled())
+                    .filter(|path| {
+                        !scope_document.is_some_and(|doc| {
+                            doc.excludes_root(path.as_str(), &policy_id, categories)
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let file_set = policy_has_file_set_assertion(policy);
+            // File-set assertions describe the workspace, regardless of other
+            // assertions in the same policy.
+            if file_set {
+                eligibility = ResidentSelectedRootsEligibility::WholeFallback(
+                    ResidentSelectedRootsFallbackReason::AssertionOverFileSet,
+                );
+            }
+            // Statement reachability's selected-root proof is currently audited
+            // only for the Rust family. Unknown and other selected families
+            // retain whole-workspace evaluation until their differential passes.
+            if prepared.as_ref().is_some_and(|prepared| {
+                prepared.queries.iter().any(|query| {
+                    query_uses_statement_reachability(query)
+                        || query_uses_call_result_obligations(query)
+                })
+            }) && workspace.is_none_or(|workspace| {
+                effective_paths().iter().any(|path| {
+                    let file = ProjectFile::new(&project_root, path.as_path());
+                    resident_file_language(workspace.analyzer(), &file)
+                        .and_then(DiagnosticLanguageFamily::of_language)
+                        != Some(DiagnosticLanguageFamily::Rust)
+                })
+            }) {
+                eligibility = ResidentSelectedRootsEligibility::WholeFallback(
+                    ResidentSelectedRootsFallbackReason::RelationalAssertion,
+                );
+            }
             match eligibility {
                 eligibility @ (ResidentSelectedRootsEligibility::Eligible
                 | ResidentSelectedRootsEligibility::BoundedForwardReachability(_)) => {
-                    let categories = policy_categories
-                        .get(&policy_id)
-                        .map(std::slice::from_ref)
-                        .unwrap_or_default();
-                    let mut effective_paths = Vec::new();
+                    let effective_paths = effective_paths();
+                    if cancellation.is_cancelled() {
+                        break 'policies;
+                    }
                     let mut seed_files = Vec::new();
                     let mut unindexed_paths = Vec::new();
-                    for path in selected_paths {
-                        if scope_document.is_some_and(|doc| {
-                            doc.excludes_root(path.as_str(), &policy_id, categories)
-                        }) {
-                            continue;
+                    for path in &effective_paths {
+                        if cancellation.is_cancelled() {
+                            break 'policies;
                         }
-                        effective_paths.push(path.clone());
                         if let Some(file) = workspace_by_rel.get(path.as_path()) {
                             seed_files.push((*file).clone());
                         } else {
                             unindexed_paths.push(path.clone());
                         }
+                    }
+                    // The Option III snapshot can fall back to whole evaluation;
+                    // retain the same effective roster for either outcome.
+                    if !policy_uses_only_file_facts(policy) {
+                        all_unindexed_paths.extend(unindexed_paths.iter().cloned());
                     }
                     let snapshot_diagnostics = if let Some(prepared) = prepared.as_ref()
                         && prepared.mode == RelationalResidentMode::PresenceOnlyOptionIii
@@ -3720,20 +4309,28 @@ impl ResidentSelectionBatch {
                                 .collect::<Option<Vec<_>>>()
                         };
                         let Some(diagnostics) = snapshots() else {
-                            let reason =
-                                ResidentSelectedRootsFallbackReason::RelationalSnapshotIncomplete;
-                            let scope = PolicyRunScope::resident_workspace_fallback(vec![
-                                reason.description(),
-                            ]);
-                            dispatch_entries
-                                .push((policy_id, ResidentPolicyDispatch::WholeFallback(scope)));
+                            let scope = PolicyRunScope::try_selected_roots(
+                                effective_paths.clone(),
+                                per_policy_budget,
+                            )
+                            .map_err(|error| {
+                                PolicyCoordinatorError::new(format!(
+                                    "failed to reserve resident selected-roots scope: {error}"
+                                ))
+                            })?;
+                            dispatch_entries.push((
+                                policy_id,
+                                ResidentPolicyDispatch::WholeFallback {
+                                    scope,
+                                    project_findings: true,
+                                },
+                            ));
                             continue 'policies;
                         };
                         Some(diagnostics)
                     } else {
                         None
                     };
-                    all_unindexed_paths.extend(unindexed_paths.iter().cloned());
                     let scope =
                         PolicyRunScope::try_selected_roots(effective_paths, per_policy_budget)
                             .map_err(|error| {
@@ -3777,19 +4374,208 @@ impl ResidentSelectionBatch {
                     dispatch_entries.push((policy_id, dispatch));
                 }
                 ResidentSelectedRootsEligibility::WholeFallback(reason) => {
-                    let scope =
-                        PolicyRunScope::resident_workspace_fallback(vec![reason.description()]);
-                    dispatch_entries
-                        .push((policy_id, ResidentPolicyDispatch::WholeFallback(scope)));
+                    let proof_applicable = !file_set
+                        && !certified_disjoint_disabled()
+                        && (is_relational
+                            || matches!(
+                                policy.definition().analysis,
+                                PolicyAnalysis::Match { .. }
+                            ));
+                    // Charge only the additional proof, starting with anchor
+                    // extraction. Classification and prepared bindings above
+                    // are existing selection work, even when the anchor is unknown.
+                    let proof_deadline = proof_applicable
+                        .then(|| options.policy_deadlines().of(&policy_id))
+                        .flatten();
+                    let proof_started = proof_deadline.map(|_| Instant::now());
+                    let proof_cancellation =
+                        proof_deadline.map(|deadline| cancellation.child().with_timeout(deadline));
+                    let proof_token = proof_cancellation.as_ref().unwrap_or(cancellation);
+                    let anchors = proof_applicable
+                        .then(|| crate::anchor_domain::selected_disjoint_anchor_languages(policy))
+                        .flatten();
+                    // Allow a deterministic timeout at the end of anchor
+                    // extraction, including its unknown-result path.
+                    #[cfg(test)]
+                    if proof_applicable && anchors.is_none() {
+                        SELECTED_PROOF_PUBLISHED_HOOK.with(|hook| {
+                            if let Some(hook) = hook.borrow_mut().as_mut() {
+                                hook(proof_token);
+                            }
+                        });
+                    }
+                    // Some pack failures produce per-file evaluator diagnostics,
+                    // which an empty run cannot recreate. Keep the authored
+                    // evaluation so those diagnostics remain observable.
+                    let needs_pack_evaluation = anchors.is_some()
+                        && (policy_reads_incomplete_pack_data(policy, options)
+                            || (super::builtin::policy_reads_identifier_typos(policy)
+                                && options.identifier_typos_shared().is_none()));
+                    let capabilities_complete = !needs_pack_evaluation
+                        && anchors.as_ref().is_some_and(|anchors| {
+                            workspace.is_some_and(|workspace| {
+                                resident_policy_static_capabilities_complete(
+                                    policy,
+                                    workspace.analyzer(),
+                                    prepared
+                                        .as_ref()
+                                        .map(|bindings| bindings.queries.as_slice()),
+                                    anchors,
+                                    proof_token,
+                                )
+                            })
+                        });
+                    if capabilities_complete && selected_host_languages.is_none() {
+                        let result = workspace.and_then(|workspace| {
+                            selected_host_language_certificate(
+                                workspace,
+                                selected_paths,
+                                &workspace_by_rel,
+                                proof_token,
+                            )
+                        });
+                        if !proof_token.is_cancelled() && !cancellation.is_cancelled() {
+                            selected_host_languages = Some(result);
+                            #[cfg(test)]
+                            SELECTED_PROOF_PUBLISHED_HOOK.with(|hook| {
+                                if let Some(hook) = hook.borrow_mut().as_mut() {
+                                    hook(proof_token);
+                                }
+                            });
+                        }
+                    }
+                    let disjoint = capabilities_complete
+                        && anchors.as_ref().is_some_and(|anchors| {
+                            selected_host_languages
+                                .as_ref()
+                                .and_then(Option::as_ref)
+                                .is_some_and(|certificate| {
+                                    workspace.is_some_and(|workspace| {
+                                        let analyzer = workspace.analyzer();
+                                        (!certificate.supplemental_alias_guard_required
+                                            || !analyzer.additional_render_aliases_may_exist())
+                                            && Arc::ptr_eq(
+                                                analyzer.generation_membership(),
+                                                &certificate.generation,
+                                            )
+                                            && anchors.iter().all(|anchor| {
+                                                brokk_bifrost_rql_api::structural::language_family::DiagnosticLanguageFamily::of_language(*anchor)
+                                                    .is_some_and(|family| certificate.languages.iter().all(|host| {
+                                                        brokk_bifrost_rql_api::structural::language_family::DiagnosticLanguageFamily::of_language(*host)
+                                                            .is_some_and(|host_family| family != host_family)
+                                                    }))
+                                            })
+                                    })
+                                })
+                        });
+                    if cancellation.is_cancelled() {
+                        break 'policies;
+                    }
+                    // End the local clock at the decision. Effective-root and
+                    // scope bookkeeping below also exists in the fallback path.
+                    if let Some(started) = proof_started {
+                        proof_elapsed_by_policy.insert(policy_id.clone(), started.elapsed());
+                        if proof_token.is_cancelled() {
+                            proof_timed_out.insert(policy_id.clone());
+                        }
+                    }
+                    if cancellation.is_cancelled() {
+                        break 'policies;
+                    }
+                    if disjoint {
+                        let effective = effective_paths();
+                        if cancellation.is_cancelled() {
+                            break 'policies;
+                        }
+                        let scope =
+                            PolicyRunScope::try_selected_roots(effective, per_policy_budget)
+                                .map_err(|error| {
+                                    PolicyCoordinatorError::new(format!(
+                                        "failed to reserve resident selected-roots scope: {error}"
+                                    ))
+                                })?;
+                        dispatch_entries.push((
+                            policy_id,
+                            ResidentPolicyDispatch::CertifiedDisjoint { scope },
+                        ));
+                        continue 'policies;
+                    }
+                    // Exercise expiry during existing fallback bookkeeping,
+                    // after the proof's local deadline has stopped accruing.
+                    #[cfg(test)]
+                    if proof_applicable {
+                        SELECTED_PROOF_PUBLISHED_HOOK.with(|hook| {
+                            if let Some(hook) = hook.borrow_mut().as_mut() {
+                                hook(proof_token);
+                            }
+                        });
+                    }
+                    let project_findings = !policy_has_only_file_set_assertions(policy);
+                    if project_findings && !policy_uses_only_file_facts(policy) {
+                        all_unindexed_paths.extend(
+                            selected_paths
+                                .iter()
+                                .take_while(|_| !cancellation.is_cancelled())
+                                .filter(|path| {
+                                    !workspace_by_rel.contains_key(path.as_path())
+                                        && !scope_document.is_some_and(|doc| {
+                                            doc.excludes_root(path.as_str(), &policy_id, categories)
+                                        })
+                                })
+                                .cloned(),
+                        );
+                    }
+                    if cancellation.is_cancelled() {
+                        break 'policies;
+                    }
+                    let scope = if file_set {
+                        let mut widened = vec![reason.description()];
+                        if project_findings {
+                            widened.push("File-set conclusions cover the workspace. Ordinary findings are restricted to the request's selected_roots.".to_owned());
+                        }
+                        PolicyRunScope::resident_workspace_fallback(widened)
+                    } else {
+                        let effective = effective_paths();
+                        if cancellation.is_cancelled() {
+                            break 'policies;
+                        }
+                        PolicyRunScope::try_selected_roots(effective, per_policy_budget).map_err(
+                            |error| {
+                                PolicyCoordinatorError::new(format!(
+                                    "failed to reserve resident selected-roots scope: {error}"
+                                ))
+                            },
+                        )?
+                    };
+                    dispatch_entries.push((
+                        policy_id,
+                        ResidentPolicyDispatch::WholeFallback {
+                            scope,
+                            project_findings,
+                        },
+                    ));
                 }
             }
         }
+
+        // A stopped preparation is discarded by the caller before scope
+        // reservation. Do not inspect the remaining workspace or policies.
+        if cancellation.is_cancelled() {
+            return Ok(Self::stopped(root));
+        }
+
+        let mut unindexed_paths: Vec<_> = all_unindexed_paths.iter().cloned().collect();
+        if cancellation.is_cancelled() {
+            return Ok(Self::stopped(root));
+        }
+        unindexed_paths.sort();
 
         // Preserve language ownership even for roots with no analyzed seed.
         // Read each delegate's refusal evidence once for the selection, then
         // retain only paths that survived at least one policy's authored scope.
         let unindexed_files = all_unindexed_paths
             .into_iter()
+            .take_while(|_| !cancellation.is_cancelled())
             .map(|path| (ProjectFile::new(&project_root, path.as_path()), path))
             .collect::<HashMap<_, _>>();
         let mut unindexed_source_languages: HashMap<_, BTreeSet<_>> = HashMap::new();
@@ -3797,9 +4583,15 @@ impl ResidentSelectionBatch {
             && let Some(WorkspaceAnalyzer::Multi(analyzer)) = workspace
         {
             for (&language, delegate) in analyzer.delegates() {
+                if cancellation.is_cancelled() {
+                    return Ok(Self::stopped(root));
+                }
                 let analyzer = delegate.analyzer();
                 let providers = analyzer.structural_fact_providers();
                 for (file, path) in &unindexed_files {
+                    if cancellation.is_cancelled() {
+                        return Ok(Self::stopped(root));
+                    }
                     if analyzer.owns_source_file(file)
                         || providers
                             .iter()
@@ -3812,6 +4604,9 @@ impl ResidentSelectionBatch {
                     }
                 }
                 for index in analyzer.workspace_fact_indexes() {
+                    if cancellation.is_cancelled() {
+                        return Ok(Self::stopped(root));
+                    }
                     let language = index.fact_index_language();
                     let refusals = index.refused_source_blobs().map_err(|error| {
                         PolicyCoordinatorError::new(format!(
@@ -3820,6 +4615,9 @@ impl ResidentSelectionBatch {
                         ))
                     })?;
                     for (file, _) in refusals {
+                        if cancellation.is_cancelled() {
+                            return Ok(Self::stopped(root));
+                        }
                         if let Some(path) = unindexed_files.get(&file) {
                             unindexed_source_languages
                                 .entry(path.clone())
@@ -3831,35 +4629,145 @@ impl ResidentSelectionBatch {
             }
         }
 
-        let workspace_all_rel_paths = if !unindexed_files.is_empty() {
-            workspace.and_then(|workspace| {
-                brokk_bifrost_rql::structural::workspace_template_listing(
-                    Some(workspace),
-                    workspace.analyzer(),
-                )
-                .ok()
-                .map(|files| {
-                    files
-                        .iter()
-                        .filter_map(|file| {
-                            WorkspaceRelativePath::try_from_path(file.rel_path()).ok()
-                        })
-                        .collect()
+        let selected_present_rel_paths = if !unindexed_files.is_empty() {
+            if cancellation.is_cancelled() {
+                return Ok(Self::stopped(root));
+            }
+            let listing = all_files.get_or_insert_with(|| {
+                workspace.and_then(|workspace| {
+                    brokk_bifrost_rql_api::structural::search::workspace_template_listing(
+                        Some(workspace),
+                        workspace.analyzer(),
+                    )
+                    .ok()
                 })
-            })
+            });
+            listing
+                .as_ref()
+                .map(|files| selected_present_paths(files, &unindexed_files, cancellation))
         } else {
             None
         };
+
+        if cancellation.is_cancelled() {
+            return Ok(Self::stopped(root));
+        }
 
         let dispatch_by_policy = dispatch_entries.into_iter().collect();
 
         Ok(Self {
             project_root,
+            ambiguous_native_paths: OnceLock::new(),
             active_languages,
             unindexed_source_languages,
-            workspace_all_rel_paths,
+            unindexed_paths,
+            selected_present_rel_paths,
             dispatch_by_policy,
+            proof_elapsed_by_policy,
+            proof_timed_out,
             selected_workspace_files,
+        })
+    }
+
+    // Native paths must be compared before rendering: the display identity
+    // replaces separators and may replace invalid UTF-8 with U+FFFD.
+    fn ambiguous_native_paths<'a>(
+        &'a self,
+        selected: &[WorkspaceRelativePath],
+        workspace: Option<&WorkspaceAnalyzer>,
+        workspace_files: &[ProjectFile],
+    ) -> &'a NativePathAmbiguity {
+        self.ambiguous_native_paths.get_or_init(|| {
+            let paths = std::cell::RefCell::new(HashSet::new());
+            let observe = |file: &ProjectFile| {
+                let Some(rendered) = lossy_native_render(file) else {
+                    return;
+                };
+                if let Ok(index) = selected.binary_search_by(|path| path.as_str().cmp(&rendered))
+                    && file.rel_path() != selected[index].as_path()
+                {
+                    paths.borrow_mut().insert(selected[index].clone());
+                }
+            };
+            for file in workspace_files {
+                observe(file);
+            }
+            let mut inventory_incomplete = false;
+            if let Some(workspace) = workspace {
+                let analyzer = workspace.analyzer();
+                for file in analyzer.claimed_files() {
+                    observe(&file);
+                }
+                for (_, file) in analyzer.selected_path_evidence_denials() {
+                    observe(&file);
+                }
+                for (_, refused) in analyzer.known_refused_sources() {
+                    observe(&ProjectFile::new(&self.project_root, refused.path()));
+                }
+                match analyzer.generation_membership().listing() {
+                    Ok(shared_listing) => {
+                        let (files, omissions, _) = shared_listing.parts();
+                        for file in files.iter() {
+                            observe(file);
+                        }
+                        for omission in omissions.iter() {
+                            use brokk_bifrost_core::analyzer::project::{
+                                WorkspaceFileOmissionReason, omission_may_hide_source,
+                            };
+                            if matches!(
+                                omission.reason,
+                                WorkspaceFileOmissionReason::DanglingSymlink
+                                    | WorkspaceFileOmissionReason::NonRegular
+                                    | WorkspaceFileOmissionReason::NonUtf8Name
+                            ) {
+                                continue;
+                            }
+                            if omission.path.is_absolute()
+                                || omission.path.as_os_str().is_empty()
+                                || matches!(
+                                    omission.reason,
+                                    WorkspaceFileOmissionReason::Unknown
+                                        | WorkspaceFileOmissionReason::NotSelected
+                                )
+                            {
+                                inventory_incomplete = true;
+                                continue;
+                            }
+                            let omitted = ProjectFile::new(&self.project_root, &omission.path);
+                            observe(&omitted);
+                            if omission_may_hide_source(omission.reason) {
+                                let prefix = rel_path_string(&omitted);
+                                let start = selected
+                                    .partition_point(|path| path.as_str() < prefix.as_str());
+                                for path in &selected[start..] {
+                                    if !path.as_str().starts_with(&prefix) {
+                                        break;
+                                    }
+                                    if omission_hides_render_alias(&omitted, path) {
+                                        paths.borrow_mut().insert(path.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => inventory_incomplete = true,
+                }
+                match brokk_bifrost_rql_api::structural::search::workspace_template_listing(
+                    Some(workspace),
+                    analyzer,
+                ) {
+                    Ok(files) => {
+                        for file in files.iter() {
+                            observe(file);
+                        }
+                    }
+                    Err(_) => inventory_incomplete = true,
+                }
+            }
+            NativePathAmbiguity {
+                paths: paths.into_inner(),
+                inventory_incomplete,
+            }
         })
     }
 
@@ -3879,10 +4787,24 @@ impl ResidentSelectionBatch {
         })
     }
 
-    fn is_selected_roots(&self, policy_id: &PolicyId) -> bool {
+    // Mixed file-set policies project ordinary findings despite workspace scope.
+    fn projects_workspace_findings(&self, policy_id: &PolicyId) -> bool {
         self.dispatch_by_policy
             .get(policy_id)
-            .is_some_and(ResidentPolicyDispatch::uses_selected_roots)
+            .is_some_and(|dispatch| {
+                matches!(dispatch, ResidentPolicyDispatch::WholeFallback {
+                    scope,
+                    project_findings: true,
+                } if scope.is_resident_workspace_fallback())
+            })
+    }
+
+    fn is_selected_roots(&self, policy_id: &PolicyId) -> bool {
+        self.proof_timed_out.contains(policy_id)
+            || self
+                .dispatch_by_policy
+                .get(policy_id)
+                .is_some_and(ResidentPolicyDispatch::uses_selected_roots)
     }
 }
 
@@ -3949,17 +4871,7 @@ fn reserve_resident_selection_scopes(
                         ))
                     })?;
                 let dispatch = selection.require_dispatch(id)?;
-                let mut scope = dispatch.scope();
-                let fallback_scope;
-                if matches!(
-                    dispatch,
-                    ResidentPolicyDispatch::BoundedForwardReachability { .. }
-                ) {
-                    fallback_scope = worst_case_bounded_fallback_scope();
-                    if retained_extra(&fallback_scope) > retained_extra(scope) {
-                        scope = &fallback_scope;
-                    }
-                }
+                let scope = dispatch.scope();
                 builder
                     .reserve_mandatory_policy_scope(policy, scope)
                     .map_err(|error| {
@@ -4017,6 +4929,23 @@ fn record_peak_tracked_bytes(
     })
 }
 
+fn attribute_policy_panic<T>(policy_id: &str, work: impl FnOnce() -> T) -> T {
+    // The payload is re-raised at once; nothing observes state after the catch.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(value) => value,
+        Err(payload) => {
+            if payload.is::<brokk_bifrost_core::panic_report::PolicyPanic>() {
+                std::panic::resume_unwind(payload);
+            }
+            let message = brokk_bifrost_core::panic_report::panic_payload_message(payload.as_ref());
+            std::panic::resume_unwind(Box::new(brokk_bifrost_core::panic_report::PolicyPanic {
+                policy_id: policy_id.to_owned(),
+                message,
+            }))
+        }
+    }
+}
+
 /// Evaluate exactly one runnable policy.
 ///
 /// The call touches shared immutable state and the thread-safe reuse context
@@ -4030,8 +4959,8 @@ fn evaluate_policy_once(
     evaluator: &DefaultPolicyEvaluator<'_>,
     taint: &ProductionTaintPolicyEvaluator,
     workspace: Option<&WorkspaceAnalyzer>,
-    flow_state: &brokk_bifrost_flow::FlowWorkspaceState,
-    root_memo: &brokk_bifrost_rql::TypeFlowRootMemo,
+    flow_state: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
+    root_memo: &brokk_bifrost_rql_api::structural::search::root_memo::TypeFlowRootMemo,
     cancellation: Option<&CancellationToken>,
     head_incremental: Option<&PolicyIncrementalContext<'_>>,
     scoped_files: &HashMap<PolicyId, ScopedPolicyFiles>,
@@ -4040,7 +4969,7 @@ fn evaluate_policy_once(
     per_policy_budget: PolicyBudget,
     request_memory_budget: Option<Arc<RequestMemoryBudget>>,
     options: &PolicyEvaluationOptions,
-    workspace_has_analyzable_files: bool,
+    workspace_source_evidence_sufficient: bool,
     range: &ChangedRangeResolution,
     acceptance_hint: &crate::AcceptanceHint<'_>,
 ) -> Result<EvaluatedPolicy, PolicyCoordinatorError> {
@@ -4052,12 +4981,25 @@ fn evaluate_policy_once(
     // A child token: the policy's own deadline cancels this evaluation alone,
     // while the batch's deadline and explicit cancellation still reach it.
     // Preparation already spent part of the allowance.
-    let policy_cancellation = options.policy_deadlines.of(&policy_id).map(|deadline| {
+    let policy_cancellation = options.policy_deadlines().of(&policy_id).map(|deadline| {
         let prepared = taint
             .preparation_elapsed
             .get(&policy_id)
             .copied()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .saturating_add(
+                resident_selection
+                    .and_then(|selection| selection.proof_elapsed_by_policy.get(&policy_id))
+                    .copied()
+                    .unwrap_or_default(),
+            );
+        let prepared = if resident_selection
+            .is_some_and(|selection| selection.proof_timed_out.contains(&policy_id))
+        {
+            deadline
+        } else {
+            prepared
+        };
         cancellation
             .map_or_else(CancellationToken::new, CancellationToken::child)
             .with_timeout(deadline.saturating_sub(prepared))
@@ -4066,8 +5008,6 @@ fn evaluate_policy_once(
         .map(|selection| selection.require_dispatch(&policy_id))
         .transpose()?;
     let resident_scope = resident_dispatch.map(ResidentPolicyDispatch::scope);
-    let resident_selected =
-        resident_dispatch.is_some_and(ResidentPolicyDispatch::uses_selected_roots);
     // Reserve the scope, rule descriptor and incomplete-reason allowance
     // before retaining the run's findings and diagnostics.
     let budget_for_scope = |scope: &PolicyRunScope| {
@@ -4081,8 +5021,19 @@ fn evaluate_policy_once(
         )
     };
     let mut evaluation_budget = resident_scope.map_or(per_policy_budget, budget_for_scope);
-    let disable_whole_units = scoped_files.contains_key(&policy_id) || resident_selected;
-    if disable_whole_units && let Some(incremental) = head_incremental {
+    let proof_timed_out =
+        resident_selection.is_some_and(|selection| selection.proof_timed_out.contains(&policy_id));
+    let disable_whole_units = scoped_files.contains_key(&policy_id)
+        || proof_timed_out
+        || resident_dispatch.is_some_and(ResidentPolicyDispatch::uses_selected_roots);
+    let certified_disjoint = matches!(
+        resident_dispatch,
+        Some(ResidentPolicyDispatch::CertifiedDisjoint { .. })
+    );
+    if disable_whole_units
+        && !certified_disjoint
+        && let Some(incremental) = head_incremental
+    {
         incremental.record_run(PolicyIncrementalRun::whole_family(policy_id.clone()));
     }
     let context = PolicyEvaluationContext {
@@ -4111,7 +5062,7 @@ fn evaluate_policy_once(
     crate::phase_cpu::reset();
     let policy_started = Instant::now();
 
-    let mut fallback_scope = None;
+    let mut rolled_back = false;
     let policy_memory_budget = taint
         .memory_by_policy
         .get(&policy_id)
@@ -4145,6 +5096,21 @@ fn evaluate_policy_once(
             None => evaluator.evaluate(policy, &context, budget),
         };
         match resident_dispatch {
+            _ if proof_timed_out => PolicyRun::try_new(
+                policy.definition().metadata.certainty_reason.as_deref(),
+                policy_id.clone(),
+                policy.semantic_hash(),
+                policy.definition().analysis.analysis_type(),
+                PolicyRunCompletion::Complete,
+                Vec::new(),
+                Vec::new(),
+                false,
+                PolicyWorkReport::default(),
+                &evaluation_budget,
+            ),
+            Some(ResidentPolicyDispatch::CertifiedDisjoint { .. }) => {
+                evaluator.assemble_certified_disjoint(policy, &context, &evaluation_budget)
+            }
             Some(ResidentPolicyDispatch::SelectedRoots {
                 seed_files,
                 snapshot_diagnostics,
@@ -4173,9 +5139,16 @@ fn evaluate_policy_once(
             ) {
                 Ok(BoundedReachabilityEvalOutcome::Scoped(run)) => Ok(*run),
                 Ok(BoundedReachabilityEvalOutcome::Fallback { reason }) => {
-                    let scope = PolicyRunScope::resident_workspace_fallback(vec![reason]);
-                    evaluation_budget = budget_for_scope(&scope);
-                    fallback_scope = Some(scope);
+                    #[cfg(any(test, feature = "test-support"))]
+                    observe_resident_rollback(cancellation, &reason);
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    let _ = reason;
+                    // Roll back to the authored execution domain while retaining
+                    // the requested output scope.
+                    evaluation_budget = budget_for_scope(
+                        resident_scope.expect("bounded dispatch has a resident scope"),
+                    );
+                    rolled_back = true;
                     evaluate_authored_scope(&mut evaluation_budget)
                 }
                 Err(error) => Err(error),
@@ -4188,7 +5161,15 @@ fn evaluate_policy_once(
         Ok(run) => run,
         Err(error) => failed_evaluation_run(policy, error.to_string(), &evaluation_budget)?,
     };
-    if options.policy_timings() {
+    if (certified_disjoint || proof_timed_out)
+        && policy_cancellation
+            .as_ref()
+            .or(cancellation)
+            .is_some_and(CancellationToken::is_cancelled)
+    {
+        run.mark_inconclusive(PolicyIncompleteReason::Cancelled);
+    }
+    if options.policy_timings() && !certified_disjoint {
         record_peak_tracked_bytes(&mut run, &policy_memory_budget)?;
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let metric = PolicyWorkMetric::try_new(
@@ -4291,8 +5272,10 @@ fn evaluate_policy_once(
         // Read only after the evaluator returned: every unit-reuse state of
         // this policy (typestate keeps its own inside the session) has dropped
         // by then and flushed its metrics. Reading earlier would miss them.
-        if let Some(metrics) =
-            head_incremental.and_then(|context| context.unit_phase_metrics(&policy_id))
+        if let Some(metrics) = (!certified_disjoint)
+            .then_some(head_incremental)
+            .flatten()
+            .and_then(|context| context.unit_phase_metrics(&policy_id))
         {
             for (name, elapsed) in [
                 (UNIT_PREFETCH_METRIC, metrics.prefetch),
@@ -4318,7 +5301,7 @@ fn evaluate_policy_once(
             }
         }
     }
-    if !workspace_has_analyzable_files && !policy_uses_only_file_facts(policy) {
+    if !workspace_source_evidence_sufficient && !policy_uses_only_file_facts(policy) {
         run.mark_inconclusive(PolicyIncompleteReason::NoAnalyzableFiles);
     }
     // A policy that reads data the rules packs supply cannot be complete
@@ -4328,30 +5311,38 @@ fn evaluate_policy_once(
     if policy_reads_incomplete_pack_data(policy, options) {
         run.mark_inconclusive(PolicyIncompleteReason::CapabilityIncomplete);
     }
-    let gaps = match (
-        resident_dispatch,
-        resident_selection,
-        fallback_scope.is_none(),
-    ) {
-        (
-            Some(
+    let mut gaps = match (resident_dispatch, resident_selection) {
+        (Some(dispatch), Some(selection)) if !policy_uses_only_file_facts(policy) => {
+            let paths: Box<dyn Iterator<Item = &WorkspaceRelativePath> + '_> = match dispatch {
                 ResidentPolicyDispatch::SelectedRoots {
                     unindexed_paths, ..
                 }
                 | ResidentPolicyDispatch::BoundedForwardReachability {
                     unindexed_paths, ..
-                },
-            ),
-            Some(selection),
-            true,
-        ) => resident_selected_root_gaps(
-            policy,
-            unindexed_paths,
-            &selection.project_root,
-            &selection.active_languages,
-            &selection.unindexed_source_languages,
-            selection.workspace_all_rel_paths.as_ref(),
-        ),
+                } => Box::new(unindexed_paths.iter()),
+                ResidentPolicyDispatch::WholeFallback {
+                    scope,
+                    project_findings: true,
+                } => Box::new(selection.unindexed_paths.iter().filter(|path| {
+                    if scope.is_resident_workspace_fallback() {
+                        !acceptance_hint.excludes_root(path.as_str())
+                    } else {
+                        scope.seed_files().binary_search(path).is_ok()
+                    }
+                })),
+                ResidentPolicyDispatch::WholeFallback { .. }
+                | ResidentPolicyDispatch::CertifiedDisjoint { .. } => Box::new(std::iter::empty()),
+            };
+            resident_selected_root_gaps(
+                policy,
+                paths,
+                &selection.project_root,
+                &selection.active_languages,
+                &selection.unindexed_source_languages,
+                selection.selected_present_rel_paths.as_ref(),
+                rolled_back || matches!(dispatch, ResidentPolicyDispatch::WholeFallback { .. }),
+            )
+        }
         _ => Vec::new(),
     };
     for gap in &gaps {
@@ -4396,6 +5387,86 @@ fn evaluate_policy_once(
                 ))
             })?;
     }
+    if let Some(dispatch) = resident_dispatch
+        && (matches!(
+            dispatch,
+            ResidentPolicyDispatch::WholeFallback {
+                project_findings: true,
+                ..
+            }
+        ) || rolled_back)
+    {
+        let workspace_fence = dispatch.scope().is_resident_workspace_fallback();
+        let paths = if workspace_fence {
+            options
+                .resident_selected_roots()
+                .expect("resident dispatch has request roots")
+        } else {
+            dispatch.scope().seed_files()
+        };
+        let selection = resident_selection.expect("resident dispatch has a selection");
+        let ambiguous = paths.iter().any(selected_may_have_lossy_alias).then(|| {
+            selection.ambiguous_native_paths(
+                options.resident_selected_roots().expect("resident roots"),
+                workspace,
+                workspace_files,
+            )
+        });
+        let relevant: Vec<_> = paths
+            .iter()
+            .filter(|path| {
+                ambiguous.is_some_and(|aliases| {
+                    aliases.paths.contains(*path)
+                        || (aliases.inventory_incomplete && selected_may_have_lossy_alias(path))
+                }) && (!workspace_fence || !acceptance_hint.excludes_root(path.as_str()))
+            })
+            .collect();
+        let present: HashSet<_> = relevant.iter().map(|path| (*path).clone()).collect();
+        let domain_gaps = resident_selected_root_gaps(
+            policy,
+            relevant.iter().copied(),
+            &selection.project_root,
+            &selection.active_languages,
+            &selection.unindexed_source_languages,
+            Some(&present),
+            true,
+        );
+        let mut withheld = false;
+        fence_resident_findings(
+            policy,
+            &mut run,
+            |path| {
+                let selected = paths
+                    .binary_search_by(|candidate| candidate.as_str().cmp(path))
+                    .is_ok()
+                    && (!workspace_fence || !acceptance_hint.excludes_root(path));
+                if selected
+                    && relevant
+                        .binary_search_by(|candidate| candidate.as_str().cmp(path))
+                        .is_ok()
+                {
+                    withheld = true;
+                    false
+                } else {
+                    selected
+                }
+            },
+            &evaluation_budget,
+        )
+        .map_err(|error| {
+            PolicyCoordinatorError::new(format!(
+                "failed to project resident policy findings: {error}"
+            ))
+        })?;
+        if withheld || !domain_gaps.is_empty() {
+            run.mark_inconclusive(PolicyIncompleteReason::CapabilityIncomplete);
+            gaps.push(super::evaluator::ResidentSelectedRootGap {
+                code: brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::PathDerivationIncomplete,
+                message: "selected-file coverage is inconclusive because a lossy rendered identity cannot be distinguished".to_owned(),
+                reason: PolicyIncompleteReason::CapabilityIncomplete,
+            });
+        }
+    }
     // The policy's declared handling of a blocked verdict is applied once the
     // run's completion is final, so an unrelated cause of inconclusiveness --
     // an empty workspace, a deadline -- is covered by the same declaration
@@ -4436,7 +5507,9 @@ fn evaluate_policy_once(
                 &policy.definition().metadata.severity,
                 None,
             ));
-    let run = match fallback_scope.as_ref().or(resident_scope) {
+    let selected_execution =
+        resident_dispatch.is_some_and(ResidentPolicyDispatch::uses_selected_roots) && !rolled_back;
+    let run = match resident_scope {
         Some(scope) => run
             .try_with_scope(Some(scope.clone()), &per_policy_budget)
             .map_err(|error| {
@@ -4449,7 +5522,7 @@ fn evaluate_policy_once(
     // Resident selected-roots batches publish only their final report.
     // Other batches serialize evaluations here only when a host listens.
     if resident_selection.is_none()
-        && options.stream_runs
+        && options.stream_runs()
         && let Some(cancellation) = cancellation
         && cancellation.delivers_results()
     {
@@ -4471,6 +5544,7 @@ fn evaluate_policy_once(
         batch_deadline_reached,
         progress,
         fail_closed,
+        selected_execution,
     })
 }
 
@@ -4616,23 +5690,231 @@ fn approximate_dependency_advisories(
     Ok(dependency_advisories)
 }
 
+/// Test-only observation point at every policy evaluation site.
+///
+/// A policy worker may be the outermost query scope on its thread, so the
+/// run's deadline has to be installed where the evaluation starts. A test
+/// installs one closure here and reads the ambient cancellation each site
+/// observes, which is the same hook analyzer reads consult (#14874).
+#[cfg(any(test, feature = "test-support"))]
+type PolicyProbe = Arc<dyn Fn() + Send + Sync>;
+#[cfg(any(test, feature = "test-support"))]
+static POLICY_EVALUATION_PROBES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, PolicyProbe>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Registration for a single run's test probe.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct PolicyEvaluationProbeGuard(CancellationToken);
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for PolicyEvaluationProbeGuard {
+    fn drop(&mut self) {
+        POLICY_EVALUATION_PROBES
+            .lock()
+            .expect("policy probes poisoned")
+            .remove(&self.0.identity());
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn install_policy_evaluation_probe(
+    token: &CancellationToken,
+    probe: Arc<dyn Fn() + Send + Sync>,
+) -> PolicyEvaluationProbeGuard {
+    let id = token.identity();
+    assert!(
+        POLICY_EVALUATION_PROBES
+            .lock()
+            .expect("policy probes poisoned")
+            .insert(id, probe)
+            .is_none()
+    );
+    PolicyEvaluationProbeGuard(token.clone())
+}
+#[cfg(any(test, feature = "test-support"))]
+fn observe_policy_evaluation_cancellation(cancellation: Option<&CancellationToken>) {
+    let probe = cancellation.and_then(|token| {
+        POLICY_EVALUATION_PROBES
+            .lock()
+            .expect("policy probes poisoned")
+            .get(&token.identity())
+            .cloned()
+    });
+    if let Some(probe) = probe {
+        probe();
+    }
+}
+
+/// Test-only observation of the reason a bounded resident attempt rolled back.
+#[cfg(any(test, feature = "test-support"))]
+type ResidentRollbackProbe = Arc<dyn Fn(&str) + Send + Sync>;
+#[cfg(any(test, feature = "test-support"))]
+static RESIDENT_ROLLBACK_PROBES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, ResidentRollbackProbe>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(any(test, feature = "test-support"))]
+pub struct ResidentRollbackProbeGuard(CancellationToken);
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ResidentRollbackProbeGuard {
+    fn drop(&mut self) {
+        RESIDENT_ROLLBACK_PROBES
+            .lock()
+            .expect("rollback probes poisoned")
+            .remove(&self.0.identity());
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_resident_rollback_probe(
+    token: &CancellationToken,
+    probe: Arc<dyn Fn(&str) + Send + Sync>,
+) -> ResidentRollbackProbeGuard {
+    assert!(
+        RESIDENT_ROLLBACK_PROBES
+            .lock()
+            .expect("rollback probes poisoned")
+            .insert(token.identity(), probe)
+            .is_none()
+    );
+    ResidentRollbackProbeGuard(token.clone())
+}
+#[cfg(any(test, feature = "test-support"))]
+fn observe_resident_rollback(cancellation: Option<&CancellationToken>, reason: &str) {
+    let probe = cancellation.and_then(|token| {
+        RESIDENT_ROLLBACK_PROBES
+            .lock()
+            .expect("rollback probes poisoned")
+            .get(&token.identity())
+            .cloned()
+    });
+    if let Some(probe) = probe {
+        probe(reason);
+    }
+}
+
+/// The phase a workspace build reports for one progress event.
+fn build_progress_phase(event: &BuildProgressEvent) -> String {
+    let verb = match event.phase {
+        BuildProgressPhase::Enumerate => "enumerating",
+        BuildProgressPhase::Reconcile => "reconciling",
+        BuildProgressPhase::Parse => "parsing",
+        BuildProgressPhase::Persist => "persisting",
+        BuildProgressPhase::Index => "indexing",
+    };
+    format!(
+        "building the policy analyzer: {verb} {:?} ({} of {})",
+        event.language, event.completed, event.total
+    )
+}
+
+/// Per-policy progress for a long batch, so a scan a host stops mid-run names
+/// the policies that started, the ones that finished, and how long each took.
+///
+/// Only enabled with `--policy-timings`. Every update is serialized, so the
+/// completed count and the phase the batch expects to own stay consistent, but
+/// the token's phase is a single diagnostic string: the most recent update
+/// wins. An update is skipped while a nested phase is current, so a policy's
+/// own detailed phase is not overwritten.
+struct PolicyRunProgress<'a> {
+    cancellation: &'a CancellationToken,
+    phase: Option<&'a PhaseGuard>,
+    total: usize,
+    state: Mutex<PolicyRunProgressState>,
+}
+
+struct PolicyRunProgressState {
+    current: String,
+    completed: usize,
+}
+
+impl<'a> PolicyRunProgress<'a> {
+    fn new(
+        cancellation: &'a CancellationToken,
+        phase: Option<&'a PhaseGuard>,
+        outer: String,
+        total: usize,
+    ) -> Self {
+        Self {
+            cancellation,
+            phase,
+            total,
+            state: Mutex::new(PolicyRunProgressState {
+                current: outer,
+                completed: 0,
+            }),
+        }
+    }
+
+    fn report(&self, text: String) {
+        let Some(phase) = self.phase else {
+            return;
+        };
+        let mut state = self.state.lock().expect("policy progress lock poisoned");
+        if self.cancellation.phase().as_deref() != Some(state.current.as_str()) {
+            // A nested phase (for example one policy's own flow preparation)
+            // owns the display right now. Its guard restores this phase when it
+            // finishes, and the next event reports against it again.
+            return;
+        }
+        phase.update(text.clone());
+        state.current = text;
+    }
+
+    fn started(&self, position: usize, policy_id: &PolicyId) {
+        if self.phase.is_none() {
+            return;
+        }
+        let completed = self
+            .state
+            .lock()
+            .expect("policy progress lock poisoned")
+            .completed;
+        self.report(format!(
+            "evaluating policy {} of {}: `{policy_id}` ({} complete)",
+            position + 1,
+            self.total,
+            completed
+        ));
+    }
+
+    fn finished(&self, policy_id: &PolicyId, elapsed: Duration) {
+        if self.phase.is_none() {
+            return;
+        }
+        let completed = {
+            let mut state = self.state.lock().expect("policy progress lock poisoned");
+            state.completed += 1;
+            state.completed
+        };
+        self.report(format!(
+            "finished policy `{policy_id}` in {:.1}s ({completed} of {} complete)",
+            elapsed.as_secs_f64(),
+            self.total
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_prepared_policy_inputs(
-    root: &Path,
+    roots: &PreparedPolicyRoots,
     read_root: &WorkspaceRoot,
     mut inputs: Vec<InputOutcome>,
     options: &PolicyEvaluationOptions,
     batch_budget: PolicyBatchBudget,
     registry_limits: PolicyRegistryLimits,
     workspace_source: PolicyWorkspaceSource<'_>,
-    supplied_flow_state: Option<&brokk_bifrost_flow::FlowWorkspaceState>,
+    supplied_flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
     semantic_models: Option<PolicySemanticModelContext<'_>>,
     host_activation: Option<PolicyHostActivationContext<'_>>,
     suppression_preflight: Option<PolicySuppressionPreflight>,
     supplied_incremental: Option<&PolicyIncrementalContext<'_>>,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
 ) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
+    let root = &roots.workspace;
+    let repository_root = &roots.repository;
     let execution = Arc::new(EvaluationExecution::default());
     let _execution = execution.install();
     let _product_entry = brokk_bifrost_analysis::analyzer::enter_product_entry();
@@ -4719,16 +6001,20 @@ fn evaluate_prepared_policy_inputs(
     // A rejected pack that may have held selected policies leaves the batch
     // incomplete, so its diagnostic is an error; any other rejection stays
     // visible as a warning (#10941).
-    for notice in &options.builtin_pack_rejections {
-        let rejection = &notice.rejection;
+    for notice in options.builtin_pack_rejections() {
+        let rejection = &notice.message;
         let severity = if notice.selection_incomplete {
             PolicyDiagnosticSeverity::Error
         } else {
             PolicyDiagnosticSeverity::Warning
         };
-        let code = match rejection {
-            BuiltInRejection::Pack(_) => PolicyReportDiagnosticCode::BuiltinPolicyPackRejected,
-            BuiltInRejection::Policy(_) => PolicyReportDiagnosticCode::BuiltinPolicyRejected,
+        let code = match notice.kind {
+            brokk_bifrost_policy_api::CatalogRejectionKind::Pack => {
+                PolicyReportDiagnosticCode::BuiltinPolicyPackRejected
+            }
+            brokk_bifrost_policy_api::CatalogRejectionKind::Policy => {
+                PolicyReportDiagnosticCode::BuiltinPolicyRejected
+            }
         };
         secondary_diagnostics.push(report_diagnostic_with_severity(
             code,
@@ -4744,7 +6030,7 @@ fn evaluate_prepared_policy_inputs(
     let suppression_sources = suppression_load.sources;
     let (scope_document, scope_document_state) = {
         let _scope = brokk_bifrost_analysis::profiling::scope("policy.registration.scope_document");
-        match options.scope_override.as_ref().map_or_else(
+        match options.scope_override().map_or_else(
             || load_policy_scope_from_root(read_root, options.scope()),
             |scope| Ok(scope.clone()),
         ) {
@@ -4794,7 +6080,26 @@ fn evaluate_prepared_policy_inputs(
     let mut packs_load_failure = None;
     let packs_config = {
         let _scope = brokk_bifrost_analysis::profiling::scope("policy.registration.packs_document");
-        match load_workspace_packs_config(read_root) {
+        // A committed diff base reads only its own tree: falling back to the
+        // host checkout would leak an uncommitted `.bifrost/packs.json` into
+        // the historical base. A live snapshot of a tree-backed project does
+        // read the host's untracked copy when the tree does not hold one,
+        // which is how that project's own session activated it (#16501).
+        let packs_document = match &workspace_source {
+            PolicyWorkspaceSource::Revision { .. } => load_workspace_packs_config(read_root),
+            PolicyWorkspaceSource::Supplied(workspace)
+            | PolicyWorkspaceSource::HostSession(workspace)
+                if workspace
+                    .analyzer()
+                    .project()
+                    .host_external_context()
+                    .is_some() =>
+            {
+                load_workspace_packs_config_for_project(workspace.analyzer().project())
+            }
+            _ => load_workspace_packs_config(read_root),
+        };
+        match packs_document {
             Ok(config) => config,
             Err(error) => {
                 let failure = format!("failed to load the workspace packs document: {error}");
@@ -4831,15 +6136,10 @@ fn evaluate_prepared_policy_inputs(
     let catalogs = {
         let _scope =
             brokk_bifrost_analysis::profiling::scope("policy.registration.catalog_registry");
-        let mut catalogs = TaintCatalogRegistry::new_for_workspace(
-            root.to_path_buf(),
+        let mut catalogs = TaintCatalogRegistry::new_with_workspace_root(
+            open_policy_registry_root(root, &workspace_source)?,
             CatalogRegistryLimits::default(),
-        )
-        .map_err(|error| {
-            PolicyCoordinatorError::new(format!(
-                "failed to initialize policy catalog registry: {error}"
-            ))
-        })?;
+        );
         // Installed roots become run inputs only for catalog-dependent policies.
         if inputs.iter().any(|input| matches!(input, InputOutcome::Pending(prepared) if prepared.needs_catalog_registry)) {
             super::builtin::register_run_catalogs(&mut catalogs).map_err(|error| {
@@ -4869,13 +6169,11 @@ fn evaluate_prepared_policy_inputs(
     let mut registry = {
         let _scope =
             brokk_bifrost_analysis::profiling::scope("policy.registration.policy_registry");
-        PolicyRegistry::new_for_workspace(root.to_path_buf(), catalogs, registry_limits).map_err(
-            |error| {
-                PolicyCoordinatorError::new(format!(
-                    "failed to initialize policy registry: {error}"
-                ))
-            },
-        )?
+        PolicyRegistry::new_with_workspace_root(
+            open_policy_registry_root(root, &workspace_source)?,
+            catalogs,
+            registry_limits,
+        )
     };
 
     // Qualified policy locators need the same analyzer snapshot and active
@@ -4885,63 +6183,149 @@ fn evaluate_prepared_policy_inputs(
     let needs_workspace = inputs
         .iter()
         .any(|input| matches!(input, InputOutcome::Pending(_) | InputOutcome::Runnable(_)));
-    let supplied_workspace = match workspace_source {
+    let supplied_workspace = match &workspace_source {
         PolicyWorkspaceSource::Supplied(workspace)
-        | PolicyWorkspaceSource::Revision { workspace, .. } => Some(workspace),
+        | PolicyWorkspaceSource::Revision { workspace, .. } => Some(*workspace),
         PolicyWorkspaceSource::Root
         | PolicyWorkspaceSource::RootWithHost(_)
         | PolicyWorkspaceSource::HostSession(_) => None,
     };
     let policy_config = AnalyzerConfig::default();
-    let mut reused_host_workspace = None;
-    let owned_analyzer = match workspace_source {
+    let mut pinned_host_workspace = None;
+    // `pin_current_view` installs a read-only store view, so the host session
+    // must be ensured before it is pinned, not through the pinned analyzer.
+    let mut host_session_semantic_ir_ensured = false;
+    // Only the freshly owned root analyzer receives this run's authority.
+    // Keep the guard outside the match so every exit revokes it after use,
+    // including when an analyzer or a receipt is retained elsewhere.
+    let mut _exact_absence_window = None;
+    macro_rules! ensure_policy_before_evaluation {
+        ($ensure:expr) => {
+            if let Err(error) = $ensure {
+                if matches!(
+                    error.kind(),
+                    PolicyCoordinatorErrorKind::ResolutionCancelled
+                        | PolicyCoordinatorErrorKind::ResolutionStillPreparing { .. }
+                        | PolicyCoordinatorErrorKind::SemanticIrStillPreparing { .. }
+                ) && cancellation.is_some_and(CancellationToken::is_timed_out)
+                {
+                    return deadline_before_evaluation_outcome(
+                        options,
+                        batch_budget,
+                        None,
+                        None,
+                        suppression_sources.clone(),
+                        scope_document_state,
+                        vec![PolicyStageTiming::from_duration(
+                            PolicyExecutionStage::PolicyRegistration,
+                            registration_started.elapsed(),
+                        )],
+                        PolicyExecutionStage::PolicyRegistration,
+                        requested_policy_ids,
+                        None,
+                    );
+                }
+                return Err(error);
+            }
+        };
+    }
+    let owned_analyzer = match &workspace_source {
         _ if !needs_workspace => None,
         PolicyWorkspaceSource::Supplied(_) | PolicyWorkspaceSource::Revision { .. } => None,
         PolicyWorkspaceSource::HostSession(session) => {
             let _scope =
                 brokk_bifrost_analysis::profiling::scope("policy.registration.host_session");
-            // Workspace content identities hash the complete configuration's
-            // Debug representation. SemanticArtifactKey's configuration is
-            // narrower (intrafile lowering defaults), so it cannot establish
-            // that the host's workspace projection answers this policy request.
-            let defaults_fingerprint =
-                ConfigurationFingerprint::hash_bytes(format!("{policy_config:?}").as_bytes());
-            let host = session
-                .config()
-                .map(|config| {
-                    ConfigurationFingerprint::hash_bytes(format!("{config:?}").as_bytes())
-                })
-                .unwrap_or(defaults_fingerprint);
-            let reuse = host == defaults_fingerprint;
-            brokk_bifrost_analysis::profiling::note_with(|| {
-                format!(
-                    "policy.host_configuration reused={reuse} host={host:?} defaults={defaults_fingerprint:?}"
-                )
+            // Policy answers under the canonical configuration on every entry
+            // point (#3735). A host whose configuration differs only in worker
+            // and cache sizing answers the same, so it is borrowed as is
+            // (#16902); a session without a configuration behaves as the
+            // defaults describe.
+            let expected = brokk_bifrost_analysis::analyzer::workspace::project_configured_config(
+                policy_config.clone(),
+                session.rebuild_project(),
+            );
+            let differing = expected.as_ref().map(|expected| {
+                session
+                    .config()
+                    .unwrap_or(&policy_config)
+                    .answer_field_differences(expected)
+            });
+            let reuse = differing.as_ref().is_ok_and(|fields| fields.is_empty());
+            brokk_bifrost_analysis::profiling::note_with(|| match &differing {
+                Ok(fields) => {
+                    format!("policy.host_configuration reused={reuse} differing={fields:?}")
+                }
+                Err(error) => {
+                    format!("policy.host_configuration reused=false configuration_error={error}")
+                }
             });
             if reuse {
-                reused_host_workspace = Some(session);
-                None
-            } else {
-                Some(
+                ensure_policy_before_evaluation!(ensure_policy_semantic_ir(
+                    session,
+                    semantic_ir_build_cancellation,
+                    cancellation
+                ));
+                host_session_semantic_ir_ensured = true;
+                let uncancelled = CancellationToken::default();
+                pinned_host_workspace = Some(
                     session
-                        .rebuild_with_config(policy_config)
+                        .pin_current_view(cancellation.unwrap_or(&uncancelled))
                         .map_err(|error| {
                             PolicyCoordinatorError::new(format!(
-                                "failed to build the policy workspace over the host session at {}: \
-                                 {error}",
+                                "failed to pin the policy host workspace at {}: {error}",
                                 root.display()
                             ))
                         })?,
-                )
+                );
+                None
+            } else {
+                // Rebuild under the canonical answer fields, but within the
+                // host's own worker and cache sizing.
+                let host_config = session.config().ok_or_else(|| {
+                    PolicyCoordinatorError::new(format!(
+                        "cannot rebuild a policy host workspace without a build configuration at {}: {}",
+                        root.display(),
+                        differing.as_ref().err().map_or_else(
+                            || "project configuration differs from the defaults".to_owned(),
+                            |error| error.to_string(),
+                        )
+                    ))
+                })?;
+                let rebuilt = session
+                    .rebuild_with_config_read_only(AnalyzerConfig {
+                        parallelism: host_config.parallelism,
+                        retention_budget_bytes: host_config.retention_budget_bytes,
+                        ..policy_config
+                    })
+                    .map_err(|error| {
+                        PolicyCoordinatorError::new(format!(
+                            "failed to build the policy workspace over the host session at {}: {error}",
+                            root.display()
+                        ))
+                    })?;
+                // The rebuild owns an isolated session projection. In hosted
+                // resident mode the ordinary ensure refuses to write at all, so
+                // install this projection's IR with the writable arm; the writes
+                // land on the session projection and leave the resident heads
+                // and revisions untouched.
+                ensure_policy_before_evaluation!(ensure_policy_semantic_ir_writable(
+                    &rebuilt,
+                    semantic_ir_build_cancellation,
+                    cancellation,
+                ));
+                host_session_semantic_ir_ensured = true;
+                Some(rebuilt)
             }
         }
         PolicyWorkspaceSource::Root | PolicyWorkspaceSource::RootWithHost(_) => {
-            let project = owned_policy_project(root).map_err(|error| {
-                PolicyCoordinatorError::new(format!(
-                    "failed to construct analyzer project {}: {error}",
-                    root.display()
-                ))
-            })?;
+            let (project, guard) =
+                owned_policy_project_with_absence_window(root).map_err(|error| {
+                    PolicyCoordinatorError::new(format!(
+                        "failed to construct analyzer project {}: {error}",
+                        root.display()
+                    ))
+                })?;
+            _exact_absence_window = Some(guard);
             let project: Arc<dyn Project> = Arc::new(project);
             // Persisted, so consecutive policy runs over one root reuse the
             // blobs the first run parsed instead of re-parsing the world into a
@@ -4949,10 +6333,50 @@ fn evaluate_prepared_policy_inputs(
             Some({
                 let _scope =
                     brokk_bifrost_analysis::profiling::scope("policy.registration.owned_analyzer");
-                WorkspaceAnalyzer::build_persisted_with_budget(
+                // The cold build can run for most of an hour on a large
+                // repository, and it used to run under the caller's single
+                // `evaluating policies` phase. Report the language and build
+                // phase so a host that stops the run still names the work it
+                // stopped in.
+                let phase =
+                    cancellation.map(|token| token.enter_phase("building the policy analyzer"));
+                let token = cancellation.cloned();
+                let reported = Mutex::new((
+                    "building the policy analyzer".to_owned(),
+                    None::<(Language, BuildProgressPhase, bool)>,
+                ));
+                let progress = move |event: BuildProgressEvent| {
+                    let Some(phase) = phase.as_ref() else {
+                        return;
+                    };
+                    let Some(token) = token.as_ref() else {
+                        return;
+                    };
+                    let finished = event.total > 0 && event.completed >= event.total;
+                    let key = (event.language, event.phase, finished);
+                    let mut reported = reported.lock().expect("build progress lock poisoned");
+                    if reported.1 == Some(key)
+                        || token.phase().as_deref() != Some(reported.0.as_str())
+                    {
+                        return;
+                    }
+                    let text = build_progress_phase(&event);
+                    phase.update(text.clone());
+                    reported.0 = text;
+                    reported.1 = Some(key);
+                };
+                // The build stays uncancelled: master's
+                // `build_persisted_with_budget` passed no build cancellation,
+                // and only the progress callback is new here. The caller's
+                // token is still the one the callback checks for phase
+                // ownership.
+                let build_cancellation = CancellationToken::default();
+                WorkspaceAnalyzer::build_persisted_with_budget_and_progress(
                     project,
                     policy_config,
                     retention_budget,
+                    progress,
+                    build_cancellation,
                 )
                 .map_err(|error| {
                     PolicyCoordinatorError::new(format!(
@@ -4963,12 +6387,27 @@ fn evaluate_prepared_policy_inputs(
             })
         }
     };
+    let reused_host_workspace = pinned_host_workspace.as_ref().map(|view| view.analyzer());
     let workspace = supplied_workspace
         .or(reused_host_workspace)
         .or(owned_analyzer.as_ref());
+    // Every policy workspace -- a caller-owned snapshot, a revision view, a
+    // freshly owned root, or a read-only host rebuild -- must have persisted IR
+    // for its evaluated languages before pack activation or any read. A reused
+    // host session was already ensured above, before its read-only pin.
+    if needs_workspace
+        && !host_session_semantic_ir_ensured
+        && let Some(workspace) = workspace
+    {
+        ensure_policy_before_evaluation!(ensure_policy_semantic_ir(
+            workspace,
+            semantic_ir_build_cancellation,
+            cancellation
+        ));
+    }
     if let Some(workspace) = workspace {
-        let host = match workspace_source {
-            PolicyWorkspaceSource::RootWithHost(host) => Some(Arc::clone(host)),
+        let host = match &workspace_source {
+            PolicyWorkspaceSource::RootWithHost(host) => Some(Arc::clone(*host)),
             PolicyWorkspaceSource::HostSession(session) => {
                 session.analyzer().host_activation_context()
             }
@@ -4992,14 +6431,29 @@ fn evaluate_prepared_policy_inputs(
         "policy_request",
         "evaluate",
     );
-    let workspace_has_analyzable_files =
-        workspace.is_some_and(|workspace| !workspace.analyzer().analyzed_files().is_empty());
+    // A pinned host has its own request memo. Defer its listing until that
+    // request is installed below so later policy reads reuse the same result.
+    let workspace_source_evidence_sufficient = pinned_host_workspace.is_none().then(|| {
+        workspace.is_some_and(|workspace| !workspace.analyzer().analyzed_files().is_empty())
+            || matches!(
+                workspace_source,
+                PolicyWorkspaceSource::Revision {
+                    proven_empty_selection: true,
+                    ..
+                }
+            )
+    });
     let uncancelled = CancellationToken::default();
     let semantic_cancellation = cancellation.unwrap_or(&uncancelled);
+    let failure_accounts_for_go =
+        attempted_activation_accounts_for_go(host_activation, packs_config.as_ref());
     let mut workspace_activation_failure = None;
+    let mut workspace_activation_error = None;
+    let mut go_activation_failure = false;
     let workspace_activation = {
         let _scope =
             brokk_bifrost_analysis::profiling::scope("policy.registration.workspace_activation");
+        let _phase = cancellation.map(|token| token.enter_phase("activating the policy workspace"));
         match reused_host_workspace.or(owned_analyzer.as_ref()) {
             Some(_) if packs_load_failure.is_some() => Some(None),
             Some(analyzer_workspace) => {
@@ -5011,6 +6465,15 @@ fn evaluate_prepared_policy_inputs(
                 ) {
                     Ok(activation) => Some(activation),
                     Err(error) => {
+                        go_activation_failure = match &error {
+                            WorkspaceActivationError::Catalog(_) => failure_accounts_for_go,
+                            WorkspaceActivationError::ShippedModels(_)
+                            | WorkspaceActivationError::Reentry { .. }
+                            | WorkspaceActivationError::CurrentnessUnknown(_) => true,
+                            WorkspaceActivationError::WorkspaceModels(_) => false,
+                        };
+                        workspace_activation_error =
+                            Some(format!("workspace pack activation failed: {error}"));
                         // A refused re-entry fails the request closed, as a
                         // failed catalog does (#14705).
                         let failed_configured_catalog = matches!(
@@ -5030,56 +6493,70 @@ fn evaluate_prepared_policy_inputs(
             None => None,
         }
     };
-    let document_semantic_model_snapshot = ready_policy_semantic_model_snapshot(
-        workspace_activation
-            .as_ref()
-            .and_then(Option::as_ref)
-            .or_else(|| host_activation.and_then(|context| context.activation)),
-    );
-    let host_semantic_model_snapshot = supplied_workspace
-        .and_then(|workspace| workspace.analyzer().active_semantic_model_snapshot());
-    let active_semantic_model_snapshot = match semantic_models {
-        None => Ok(document_semantic_model_snapshot.or(host_semantic_model_snapshot)),
+    let mut explicit_activation_failure = None;
+    let document_activation_read = workspace_activation
+        .as_ref()
+        .and_then(Option::as_ref)
+        .or_else(|| host_activation.and_then(|context| context.activation))
+        .map(|activation| SemanticModelInput::Activation(activation.activation_read.clone()));
+    let (active_activation_read, scope_activation_read) = match semantic_models {
+        None => {
+            let read = document_activation_read.or_else(|| {
+                workspace.map(|workspace| SemanticModelInput::capture(workspace.analyzer()))
+            });
+            (Ok(read.clone()), read)
+        }
         Some(context) => {
             let workspace = workspace.ok_or_else(|| {
                 PolicyCoordinatorError::new(
                     "semantic-model policy evaluation requires an analyzer snapshot",
                 )
             })?;
-            match acquire_active_semantic_models(
-                workspace.analyzer(),
-                context.catalog,
-                context.persistence,
-                context.request,
-                semantic_cancellation,
-            ) {
-                SemanticModelRuntimeOutcome::Ready { snapshot, .. } => Ok(Some(snapshot)),
-                SemanticModelRuntimeOutcome::Incomplete { report, .. } => Err(format!(
-                    "semantic-model activation was incomplete: {report:?}"
-                )),
-                SemanticModelRuntimeOutcome::Cancelled(report) => Err(format!(
-                    "semantic-model activation was cancelled: {report:?}"
-                )),
-                SemanticModelRuntimeOutcome::Unavailable(report) => Err(format!(
-                    "semantic-model activation was unavailable: {report:?}"
-                )),
+            let (outcome, read) = brokk_bifrost_analysis::analyzer::semantic_model::acquire_active_semantic_models_with_read(
+                workspace.analyzer(), context.catalog, context.persistence, context.request, semantic_cancellation,
+            );
+            if !matches!(&outcome, SemanticModelRuntimeOutcome::Ready { .. }) {
+                explicit_activation_failure = Some(nonready_runtime_summary(&outcome));
             }
+            project_explicit_policy_activation(outcome, read)
         }
     };
-    let icfg_active_semantic_model_snapshot = active_semantic_model_snapshot
+    let active_semantic_model_snapshot = active_activation_read
         .as_ref()
-        .ok()
-        .and_then(|snapshot| snapshot.as_ref().map(Arc::clone));
-    // Policy registration resolves qualified locators, so it is part of the
-    // same semantic-model transaction as preparation and execution. Pin both a
-    // successful publication and a deliberate absence before registration; a
-    // supplied workspace may publish a newer model set concurrently.
-    let _semantic_model_scope = workspace.map(|workspace| {
-        AnalyzerQueryScope::with_new_outer_request_and_active_semantic_model_snapshot(
+        .map(|read| read.as_ref().and_then(|read| read.snapshot().cloned()))
+        .map_err(Clone::clone);
+    let icfg_active_semantic_model_snapshot = scope_activation_read
+        .as_ref()
+        .and_then(|read| read.snapshot().cloned());
+    // The run's deadline must reach every analyzer read that cannot take a
+    // token, not only the evaluators that receive it explicitly (#14874). The
+    // policy request below resets its outer request, so install the token on
+    // the enclosing thread chain first: registration, preparation, the serial
+    // evaluation path and every nested scope find it through
+    // `current_query_cancellation`, and the per-policy worker scopes below
+    // install it directly because a worker may be the outermost scope on its
+    // thread.
+    let _run_cancellation_scope = match (workspace, cancellation) {
+        (Some(workspace), Some(cancellation)) => Some(AnalyzerQueryScope::with_cancellation(
             workspace.analyzer(),
-            icfg_active_semantic_model_snapshot.clone(),
-        )
-    });
+            cancellation,
+        )),
+        _ => None,
+    };
+    // Registration and execution share the producer's exact publication and status.
+    let _semantic_model_scope =
+        workspace
+            .zip(scope_activation_read.as_ref())
+            .map(|(workspace, read)| {
+                AnalyzerQueryScope::with_new_outer_request_and_semantic_model_input(
+                    workspace.analyzer(),
+                    read.clone(),
+                )
+            });
+    let workspace_source_evidence_sufficient =
+        workspace_source_evidence_sufficient.unwrap_or_else(|| {
+            workspace.is_some_and(|workspace| !workspace.analyzer().analyzed_files().is_empty())
+        });
 
     // Bind existing default RQL registration limits once for the whole policy
     // request, before preparation captures or per-policy resource wrappers.
@@ -5087,8 +6564,7 @@ fn evaluate_prepared_policy_inputs(
         .map(|_| {
             let request = brokk_bifrost_analysis::analyzer::current_outer_request()
                 .expect("policy registration is inside its outer request");
-            brokk_bifrost_rql::ValueFlowPlanRegistrationSet::default()
-                .bind_retention_scope(&request)
+            brokk_bifrost_rql_api::structural::search::value_flow_retention::bind_default_value_flow_retention_scope(&request)
                 .map_err(|error| PolicyCoordinatorError::new(error.to_string()))
         })
         .transpose()?;
@@ -5117,6 +6593,8 @@ fn evaluate_prepared_policy_inputs(
     let registration_locator_memo = crate::locator::RegistrationLocatorMemo::new(
         workspace.map_or(retention_budget, WorkspaceAnalyzer::retention_budget),
     );
+    let registration_phase = cancellation
+        .map(|token| token.enter_phase(format!("registering {} policies", pending_indexes.len())));
     for (input_index, _, source) in pending_indexes {
         if policy_deadline_reached(cancellation)? {
             return deadline_before_evaluation_outcome(
@@ -5226,6 +6704,7 @@ fn evaluate_prepared_policy_inputs(
         }
     }
     drop(registration_locator_memo);
+    drop(registration_phase);
 
     if options.require_explicit_schema_versions() {
         for policy in registry.policies() {
@@ -5261,7 +6740,7 @@ fn evaluate_prepared_policy_inputs(
     // because the catalog failed or rejected a pack that may have supplied
     // them, those policies' answers may be incomplete; other policies are
     // unaffected (#10941).
-    if options.identifier_typos.is_none()
+    if options.identifier_typos_override().is_none()
         && let Some(gap) = super::builtin::catalog_identifier_typos_gap()
     {
         let readers = registry
@@ -5303,6 +6782,31 @@ fn evaluate_prepared_policy_inputs(
     }
 
     let mut not_run_runs = HashMap::new();
+    let recorded_activation_failures = if semantic_models.is_some() {
+        explicit_activation_failure.into_iter().collect::<Vec<_>>()
+    } else {
+        packs_load_failure
+            .iter()
+            .chain(&workspace_activation_error)
+            .cloned()
+            .chain(
+                host_activation
+                    .and_then(|context| context.failure)
+                    .map(|failure| {
+                        format!("host-owned workspace pack activation failed: {failure}")
+                    }),
+            )
+            .collect::<Vec<_>>()
+    };
+    let activation_for_report = semantic_models
+        .is_none()
+        .then(|| {
+            workspace_activation
+                .as_ref()
+                .and_then(Option::as_ref)
+                .or_else(|| host_activation.and_then(|context| context.activation))
+        })
+        .flatten();
     let semantic_snapshot = active_semantic_model_snapshot
         .as_ref()
         .ok()
@@ -5314,6 +6818,36 @@ fn evaluate_prepared_policy_inputs(
             .iter()
             .any(|file| language_for_file(file) == Language::Python)
     });
+    // Assessed once per request, from the activation's own outcome, and only
+    // when a policy in this request can need it.
+    let python_declaration_surface_unavailable = (workspace_has_python_source
+        && registry.policies().any(|policy| {
+            runnable_ids.contains(&policy.definition().metadata.id)
+                && selected_policy_metadata
+                    .get(&policy.definition().metadata.id)
+                    .is_some_and(|metadata| {
+                        metadata
+                            .required_capabilities
+                            .iter()
+                            .any(|label| label == "python-declaration-models")
+                    })
+        }))
+    .then(|| {
+        python_declaration_surface_unavailable(&PythonDeclarationSurfaceInputs {
+            snapshot: semantic_snapshot,
+            recorded_failures: &recorded_activation_failures,
+            activation: activation_for_report,
+            acquisition: semantic_models
+                .is_none()
+                .then(|| {
+                    workspace
+                        .and_then(|workspace| workspace.analyzer().host_activation_context())
+                        .map(|host| host.open_pack_acquisition())
+                })
+                .flatten(),
+        })
+    })
+    .flatten();
     for policy in registry.policies() {
         let policy_id = &policy.definition().metadata.id;
         if !runnable_ids.contains(policy_id) {
@@ -5333,7 +6867,7 @@ fn evaluate_prepared_policy_inputs(
                 while let Some(plan) = pending.pop() {
                     if matches!(
                         &plan.source,
-                        brokk_bifrost_rql::CodeQueryPlanSource::CallReachability(_)
+                        brokk_bifrost_rql_api::query::CodeQueryPlanSource::CallReachability(_)
                     ) {
                         return true;
                     }
@@ -5341,6 +6875,97 @@ fn evaluate_prepared_policy_inputs(
                 }
                 false
             });
+            let uses_rust_external_callee = policy.resolved_selectors().iter().any(|selector| {
+                let Some((_, query)) = selector.as_query() else {
+                    return false;
+                };
+                let mut pending = vec![&query.plan];
+                while let Some(plan) = pending.pop() {
+                    if plan.steps.iter().any(|step| {
+                        matches!(
+                            step,
+                            brokk_bifrost_rql_api::query::QueryStep::ExactExternalCallee(_)
+                        )
+                    }) {
+                        let languages = brokk_bifrost_rql_api::query::plan_code_languages(plan);
+                        if languages.is_empty()
+                            || languages.contains(&brokk_bifrost_analysis::analyzer::Language::Rust)
+                        {
+                            return true;
+                        }
+                    }
+                    pending.extend(plan.source.child_plans());
+                }
+                false
+            });
+            let uses_sibling_argument = policy.resolved_selectors().iter().any(|selector| {
+                let Some((_, query)) = selector.as_query() else {
+                    return false;
+                };
+                let mut pending = vec![&query.plan];
+                while let Some(plan) = pending.pop() {
+                    if plan.steps.iter().any(|step| {
+                        matches!(
+                            step,
+                            brokk_bifrost_rql_api::query::QueryStep::SiblingArgument { .. }
+                        )
+                    }) {
+                        return true;
+                    }
+                    pending.extend(plan.source.child_plans());
+                }
+                false
+            });
+            let uses_recursion_bound = policy.resolved_selectors().iter().any(|selector| {
+                let Some((_, query)) = selector.as_query() else {
+                    return false;
+                };
+                let mut pending = vec![&query.plan];
+                while let Some(plan) = pending.pop() {
+                    if (0..plan.steps.len())
+                        .any(|index| plan.step_reads_self_recursion_bound(index))
+                    {
+                        return true;
+                    }
+                    pending.extend(plan.source.child_plans());
+                }
+                false
+            });
+            if uses_rust_external_callee
+                && !metadata
+                    .required_capabilities
+                    .iter()
+                    .any(|label| label == "exact-external-callee-rust")
+            {
+                unavailable_capabilities.push(UnavailablePolicyCapability {
+                    label: "exact-external-callee-rust".into(),
+                    reason: "the policy pack must declare exact-external-callee-rust in required_capabilities".into(),
+                });
+            }
+            if uses_recursion_bound
+                && !metadata
+                    .required_capabilities
+                    .iter()
+                    .any(|label| label == "self-recursion-depth-bound")
+            {
+                unavailable_capabilities.push(UnavailablePolicyCapability {
+                    label: "self-recursion-depth-bound".into(),
+                    reason: "the policy pack must declare self-recursion-depth-bound in required_capabilities".into(),
+                });
+            }
+            if uses_sibling_argument
+                && !metadata
+                    .required_capabilities
+                    .iter()
+                    .any(|label| label == "rql-sibling-argument")
+            {
+                unavailable_capabilities.push(UnavailablePolicyCapability {
+                    label: "rql-sibling-argument".into(),
+                    reason:
+                        "the policy pack must declare rql-sibling-argument in required_capabilities"
+                            .into(),
+                });
+            }
             if uses_call_reachability
                 && !metadata
                     .required_capabilities
@@ -5348,6 +6973,18 @@ fn evaluate_prepared_policy_inputs(
                     .any(|label| label == "rql-call-reachability")
             {
                 unavailable_capabilities.push(UnavailablePolicyCapability { label: "rql-call-reachability".into(), reason: "the policy pack must declare rql-call-reachability in required_capabilities".into() });
+            }
+            let uses_typed_site_values = uses_typed_site_value_literals(policy);
+            if uses_typed_site_values
+                && !metadata
+                    .required_capabilities
+                    .iter()
+                    .any(|label| label == "rql-typed-site-values")
+            {
+                unavailable_capabilities.push(UnavailablePolicyCapability {
+                    label: "rql-typed-site-values".into(),
+                    reason: "the policy pack must declare rql-typed-site-values in required_capabilities".into(),
+                });
             }
         }
 
@@ -5358,8 +6995,7 @@ fn evaluate_prepared_policy_inputs(
                 .filter_map(|label| {
                     match policy_capability_availability(
                         label,
-                        semantic_snapshot,
-                        workspace_has_python_source,
+                        python_declaration_surface_unavailable.as_deref(),
                     ) {
                         PolicyCapabilityAvailability::Available => None,
                         PolicyCapabilityAvailability::Unavailable { reason } => {
@@ -5390,6 +7026,7 @@ fn evaluate_prepared_policy_inputs(
             }),
         };
         let run = PolicyRun::try_new(
+            policy.definition().metadata.certainty_reason.as_deref(),
             policy.definition().metadata.id.clone(),
             policy.semantic_hash(),
             policy.definition().analysis.analysis_type(),
@@ -5478,7 +7115,7 @@ fn evaluate_prepared_policy_inputs(
     let mut runs = not_run_runs;
     let owned_flow_state = supplied_flow_state
         .is_none()
-        .then(brokk_bifrost_flow::FlowWorkspaceState::new);
+        .then(brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new);
     let flow_state = supplied_flow_state
         .or(owned_flow_state.as_ref())
         .expect("every policy evaluation owns reusable flow state");
@@ -5486,39 +7123,55 @@ fn evaluate_prepared_policy_inputs(
     // follow the audited workspace (#1771).  Scaling is a per-lane max, so an
     // explicitly widened caller budget survives and an explicitly narrowed one
     // is raised back to the fixed defaults.
-    let root_memo = brokk_bifrost_rql::TypeFlowRootMemo::default();
+    let root_memo =
+        brokk_bifrost_rql_api::structural::search::root_memo::TypeFlowRootMemo::default();
     let caller_batch_budget = batch_budget;
-    let certified_census = workspace.and_then(|workspace| match workspace_source {
-        PolicyWorkspaceSource::Revision { census, .. } => census,
+    let certified_census = workspace.and_then(|workspace| match &workspace_source {
+        PolicyWorkspaceSource::Revision { census, .. } => *census,
         _ => resolve_revision_subtree(root, "HEAD")
             .ok()
-            .and_then(|revision| certified_source_census(workspace, &revision)),
+            .and_then(|revision| certified_source_census(workspace, &revision, cancellation)),
     });
-    let census = certified_census.or_else(|| {
-        workspace.map(|workspace| {
-            let (bytes, files) = analyzed_source_volume(workspace);
-            PolicySourceCensus { bytes, files }
-        })
-    });
+    let census = match certified_census {
+        Some(census) => Some(census),
+        None => match workspace {
+            Some(workspace) => analyzed_source_volume(workspace, cancellation)?
+                .map(|(bytes, files)| PolicySourceCensus { bytes, files }),
+            None => None,
+        },
+    };
     let batch_budget = census.map_or(caller_batch_budget, |census| {
         effective_grant(caller_batch_budget, census)
     });
+    // Subprocess-only control for comparing the real evaluator with the
+    // certified dispatch under a small scan grant.
+    #[cfg(feature = "test-support")]
+    let batch_budget = if let Some(limit) =
+        std::env::var_os("BIFROST_TEST_POLICY_MAX_SCANNED_FILES")
+            .and_then(|value| value.to_str().and_then(|value| value.parse::<usize>().ok()))
+    {
+        let policy_budget = batch_budget
+            .per_policy()
+            .with_test_max_scanned_files(limit)
+            .map_err(|error| {
+                PolicyCoordinatorError::new(format!("invalid test scan limit: {error}"))
+            })?;
+        batch_budget.with_scaled_per_policy(policy_budget)
+    } else {
+        batch_budget
+    };
     let replay_evidence =
         certified_census.map(|census| replay_evidence(batch_budget, registry_limits, census));
     let budget_telemetry = super::budget::PolicyBudgetTelemetry {
         effective_grant: batch_budget.replay_caps(registry_limits),
         census,
-        policy_deadlines_ms: options.policy_deadlines.0.clone(),
+        policy_deadlines_ms: options.policy_deadlines().as_map().clone(),
         batch_remaining_ms: cancellation
             .and_then(CancellationToken::remaining_time)
             .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
         batch_refusals: Default::default(),
     };
     let per_policy_budget = *batch_budget.per_policy();
-    let activation_for_report = workspace_activation
-        .as_ref()
-        .and_then(Option::as_ref)
-        .or_else(|| host_activation.and_then(|context| context.activation));
     let activation_config_for_report = match workspace_activation.as_ref() {
         Some(_) => packs_config.as_ref(),
         None => host_activation.and_then(|context| context.config),
@@ -5623,6 +7276,40 @@ fn evaluate_prepared_policy_inputs(
             crate::RelatedLocationOmissions::Known(0),
         )?);
     }
+    // Explicit activation has one transaction; its typed request identifies
+    // the attempted languages, or an empty request leaves its scope unknown.
+    let explicit_failure_accounts_for_go = semantic_models.is_some_and(|models| {
+        !recorded_activation_failures.is_empty()
+            && ((models.request.evidence.is_empty()
+                && models.request.approximate_standard_libraries.is_empty())
+                || models
+                    .request
+                    .evidence
+                    .iter()
+                    .any(|row| row.language == "go")
+                || models
+                    .request
+                    .approximate_standard_libraries
+                    .iter()
+                    .any(|row| row.language == "go"))
+    });
+    let any_failure_accounts_for_go = go_activation_failure
+        || explicit_failure_accounts_for_go
+        || (host_activation_failure.is_some() && failure_accounts_for_go)
+        || runtime_failure_accounts_for_go(failure_accounts_for_go, activation_for_report);
+    let check_go_stdlib = !any_failure_accounts_for_go
+        && !workspace
+            .and_then(|workspace| workspace.analyzer().host_activation_context())
+            .is_some_and(|host| {
+                matches!(host.open_pack_acquisition(), OpenPackAcquisition::Disabled)
+            })
+        && !semantic_snapshot.is_some_and(|snapshot| {
+            snapshot
+                .active_models()
+                .shards()
+                .iter()
+                .any(|shard| shard.manifest.ecosystem == "go-stdlib")
+        });
     // A registered workspace model that never reaches the active set is
     // invisible, and an invisible model decides verdicts by its absence. The
     // review gate is the one honest exception: a `review_required` model with
@@ -5739,6 +7426,7 @@ fn evaluate_prepared_policy_inputs(
     // must not silently model calls it never resolved.
     // Category metadata cannot affect a scope that selects only policy ids or
     // all policies. Avoid loading unrelated rule packs for those runs.
+    let scope_phase = cancellation.map(|token| token.enter_phase("resolving the policy scope"));
     let policy_categories = if scope_document.as_ref().is_some_and(|document| {
         document
             .scopes()
@@ -5762,7 +7450,8 @@ fn evaluate_prepared_policy_inputs(
                 KnownNonIndexedReason, SourceAdmissionRefusalCode,
             };
             let root = workspace.analyzer().project().root();
-            workspace
+            let present_languages = workspace.analyzer().languages();
+            let mut refused_sources = workspace
                 .analyzer()
                 .known_refused_sources()
                 .into_iter()
@@ -5776,17 +7465,50 @@ fn evaluate_prepared_policy_inputs(
                     )
                 })
                 .map(|(_, refused)| rel_path_string(&ProjectFile::new(root, refused.path())))
-                .collect::<Vec<_>>()
+                .chain(
+                    workspace
+                        .analyzer()
+                        .selected_path_evidence_denials()
+                        .into_iter()
+                        .map(|(_, file)| rel_path_string(&file)),
+                )
+                // A known omitted path is refused evidence a scope document can
+                // exclude, exactly like an admission refusal. An omission that
+                // may hide any language (a skipped directory, a root row)
+                // bypasses the admitted-scope filter during execution, so
+                // excluding its coordinate removes no evidence and must not
+                // narrow the policy to explicit seed scope.
+                .chain(
+                    workspace
+                        .analyzer()
+                        .workspace_listing_omissions()
+                        .hiding_source()
+                        .filter(|omission| {
+                            !omission.path.as_os_str().is_empty()
+                                && !brokk_bifrost_core::analyzer::project::omission_may_hide_source(
+                                    omission.reason,
+                                )
+                                && !brokk_bifrost_analysis::analyzer::languages::omission_is_language_wide_input(
+                                    omission,
+                                    &present_languages,
+                                )
+                        })
+                        .map(|omission| rel_path_string(&ProjectFile::new(root, &omission.path))),
+                )
+                .collect::<Vec<_>>();
+            refused_sources.sort();
+            refused_sources.dedup();
+            refused_sources
         }
         _ => Vec::new(),
     };
     // A source that cannot honor scope (configuration facts, dependency
-    // evidence, Taint, Flow, Typestate) may read project files the analyzer
+    // evidence, Taint, Flow, or an unsupported Typestate selector) may read project files the analyzer
     // never parses, such as a JSON configuration file, so its exclusion test
     // runs over every project file rather than only the analyzed ones.
     let project_files = match (workspace, scope_document.as_ref()) {
         (Some(workspace), Some(_)) => Some(
-            brokk_bifrost_rql::structural::workspace_template_listing(
+            brokk_bifrost_rql_api::structural::search::workspace_template_listing(
                 Some(workspace),
                 workspace.analyzer(),
             )
@@ -5848,13 +7570,19 @@ fn evaluate_prepared_policy_inputs(
                             {
                                 // A cancelled pass narrows: the run is stopping, and
                                 // a narrowed run never reports an excluded file.
-                                let gaps = brokk_bifrost_rql::structural::plan_refused_source_gaps(
+                                let gaps = brokk_bifrost_rql_api::engine::wrappers::plan_refused_source_gaps(
                                     workspace.analyzer(),
                                     &query.plan,
                                     |path| excluded_refused_sources.contains(path),
                                     cancellation,
                                 );
-                                gaps.cancelled || !gaps.paths.is_empty()
+                                // A hiding omission bypasses the admitted-filter
+                                // closure, so count only paths the document
+                                // actually excluded.
+                                gaps.cancelled
+                                    || gaps.paths.iter().any(|path| {
+                                        excluded_refused_sources.contains(path.as_str())
+                                    })
                             }
                         })
                 });
@@ -5883,7 +7611,7 @@ fn evaluate_prepared_policy_inputs(
                         .iter()
                         .filter_map(|selector| selector.as_query().map(|(_, query)| query))
                         .any(|query| {
-                            brokk_bifrost_rql::structural::plan_unanalyzed_embedding_diagnostics(
+                            brokk_bifrost_rql_api::structural::search::plan_unanalyzed_embedding_diagnostics(
                                 &query.plan,
                                 &excluded_templates,
                                 |_| true,
@@ -5931,6 +7659,7 @@ fn evaluate_prepared_policy_inputs(
                 })
         })
         .collect::<HashMap<PolicyId, ScopedPolicyFiles>>();
+    drop(scope_phase);
     let resident_selection = match options.resident_selected_roots() {
         Some(selected_paths) => Some(ResidentSelectionBatch::build(
             selected_paths,
@@ -5943,17 +7672,41 @@ fn evaluate_prepared_policy_inputs(
                 .policies()
                 .filter(|policy| runnable_ids.contains(&policy.definition().metadata.id)),
             &per_policy_budget,
+            options,
             cancellation,
         )?),
         None => None,
     };
+    if policy_deadline_reached(cancellation)? {
+        return deadline_before_evaluation_outcome(
+            options,
+            batch_budget,
+            Some(registry_limits),
+            census,
+            suppression_sources.clone(),
+            scope_document_state,
+            vec![
+                PolicyStageTiming::from_duration(
+                    PolicyExecutionStage::PolicyRegistration,
+                    registration_elapsed,
+                ),
+                PolicyStageTiming::from_duration(
+                    PolicyExecutionStage::PolicyPreparation,
+                    preparation_started.elapsed(),
+                ),
+            ],
+            PolicyExecutionStage::PolicyPreparation,
+            evaluation_policy_ids,
+            None,
+        );
+    }
     let report_evaluation = PolicyReportEvaluationContext::new(
         options.evaluation_date(),
         suppression_sources.clone(),
         options.scope(),
         scope_document_state,
     )
-    .with_builtin_selection(options.builtin_selection.clone())
+    .with_builtin_selection(options.builtin_selection().cloned())
     .with_budget(budget_telemetry);
     if let Some(selection) = &resident_selection {
         reserve_resident_selection_scopes(
@@ -5973,6 +7726,36 @@ fn evaluate_prepared_policy_inputs(
     // its inputs is known as soon as registration is done.
     let diff_baseline = match options.diff_base() {
         Some(revision) => {
+            let diff_base_started = Instant::now();
+            let phase_token = cancellation.cloned().unwrap_or_default();
+            let _phase =
+                phase_token.enter_phase(format!("materializing the diff base `{revision}`"));
+            let preflight = preflight_partial_clone(repository_root, revision, cancellation);
+            // Check the request before translating any scan error: a stop must
+            // retain the diff-base phase's cancellation or deadline outcome.
+            if policy_deadline_reached(cancellation)? {
+                return diff_base_deadline_outcome(
+                    options,
+                    batch_budget,
+                    registry_limits,
+                    census,
+                    suppression_sources.clone(),
+                    scope_document_state,
+                    registration_elapsed,
+                    preparation_before_diff,
+                    diff_base_started.elapsed(),
+                    evaluation_policy_ids,
+                    revision,
+                );
+            }
+            let checked_commit = preflight
+                .map_err(|error| {
+                    PolicyCoordinatorError::new(format!(
+                        "failed to materialize diff base `{revision}`: {error}"
+                    ))
+                })?
+                .expect("preflight stops only on cancellation")
+                .to_string();
             let base_inputs = diff_base_sources
                 .iter()
                 .filter(|input| runnable_ids.contains(&input.policy_id))
@@ -5989,26 +7772,37 @@ fn evaluate_prepared_policy_inputs(
                 .policies()
                 .filter(|policy| runnable_ids.contains(&policy.definition().metadata.id))
                 .collect::<Vec<_>>();
+            let source_selection = workspace
+                .map(explicit_project_selection)
+                .transpose()?
+                .flatten();
             let evaluation_key = workspace.map(|head| {
-                base_evaluation_key(
-                    options,
-                    scope_document.as_ref(),
-                    WorkspaceUnitInputs::of(
-                        head,
-                        icfg_active_semantic_model_snapshot.as_deref(),
-                        options.identifier_typos(),
+                with_base_source_selection(
+                    base_evaluation_key(
+                        options,
+                        scope_document.as_ref(),
+                        WorkspaceUnitInputs::of(
+                            head,
+                            icfg_active_semantic_model_snapshot.as_deref(),
+                            options.identifier_typos(),
+                        ),
                     ),
+                    source_selection.as_ref(),
                 )
             });
-            let diff_base_started = Instant::now();
             // An earlier run may have evaluated this exact base already. When
             // it did, its units are the base's own answer and replaying them
             // costs no export, no build and no execution.
-            let reused = match (workspace, unit_store.as_ref(), evaluation_key.as_ref()) {
-                (Some(head), Some(store), Some(key)) => reuse_persisted_diff_baseline(
-                    root,
+            let reused = match (
+                workspace,
+                unit_store.as_ref(),
+                evaluation_key.as_ref(),
+                source_selection.as_ref(),
+            ) {
+                (Some(head), Some(store), Some(key), None) => reuse_persisted_diff_baseline(
+                    repository_root,
                     head,
-                    revision,
+                    &checked_commit,
                     &runnable_policies,
                     store,
                     key,
@@ -6019,10 +7813,14 @@ fn evaluate_prepared_policy_inputs(
                 _ => None,
             };
             let phase = match reused {
-                Some(outcome) => DiffBaselinePhase::Evaluated(Box::new(outcome)),
+                Some(outcome) => {
+                    brokk_bifrost_core::profile_count!("policy_evaluation.base_reused", 1);
+                    DiffBaselinePhase::Evaluated(Box::new(outcome))
+                }
                 None => evaluate_policy_diff_baseline(
-                    root,
+                    repository_root,
                     workspace,
+                    &checked_commit,
                     revision,
                     options,
                     scope_document.as_ref(),
@@ -6032,13 +7830,18 @@ fn evaluate_prepared_policy_inputs(
                     &runnable_policies,
                     evaluation_key,
                     unit_store.as_ref(),
+                    source_selection.as_ref(),
+                    semantic_ir_build_cancellation,
                     cancellation,
                     retention_budget,
                 )?,
             };
             diff_base_elapsed = diff_base_started.elapsed();
             let outcome = match phase {
-                DiffBaselinePhase::Evaluated(outcome) => Some(*outcome),
+                DiffBaselinePhase::Evaluated(mut outcome) => {
+                    outcome.baseline.requested_revision = revision.to_string();
+                    Some(*outcome)
+                }
                 DiffBaselinePhase::DeadlineReached => None,
             };
             // A budget that expired anywhere in the phase -- inside the base
@@ -6070,7 +7873,7 @@ fn evaluate_prepared_policy_inputs(
     // comparison that only that phase produces.
     let range = resolve_changed_range(
         options.range(),
-        root,
+        repository_root,
         diff_baseline
             .as_ref()
             .map(|outcome| outcome.baseline.resolved_commit.as_str()),
@@ -6103,33 +7906,59 @@ fn evaluate_prepared_policy_inputs(
             && base.snapshot != base.tracked_head
             && base.delta.is_complete()
     });
-    let publication_changed = (unit_store.is_some() && diff_baseline.is_none()).then(|| {
-        let workspace = workspace.expect("a policy store requires a workspace");
-        match warm_base {
-            Some(base) => ChangedFacts::at_head(base.delta.clone(), workspace),
-            None => ChangedFacts::between(workspace, workspace),
-        }
-    });
+    let scoped_diff = diff_baseline.is_some()
+        && workspace.is_some_and(|head| head.analyzer().project().coverage().subset().is_some());
+    let publication_changed = (unit_store.is_some() && (diff_baseline.is_none() || scoped_diff))
+        .then(|| {
+            let workspace = workspace.expect("a policy store requires a workspace");
+            match warm_base {
+                Some(base) => ChangedFacts::at_head(base.delta.clone(), workspace),
+                None => ChangedFacts::between(workspace, workspace),
+            }
+        });
     let head_incremental_owned = match (&unit_store, &diff_baseline, workspace, head_snapshot) {
         (Some(store), Some(baseline), Some(head), Some(head_snapshot)) => {
-            baseline.comparison.as_ref().map(|comparison| {
-                PolicyIncrementalContext::new(
-                    store.units(),
-                    head,
-                    &comparison.changed,
-                    WorkspaceUnitInputs::of(
+            baseline
+                .comparison
+                .as_ref()
+                .map(|comparison| {
+                    PolicyIncrementalContext::new(
+                        store.units(),
                         head,
-                        icfg_active_semantic_model_snapshot.as_deref(),
-                        options.identifier_typos(),
-                    ),
-                    baseline.state,
-                    UnitSnapshots {
-                        base: comparison.snapshot,
-                        head: head_snapshot,
-                    },
-                )
-                .with_base_review(baseline.base_review.as_ref())
-            })
+                        &comparison.changed,
+                        WorkspaceUnitInputs::of(
+                            head,
+                            icfg_active_semantic_model_snapshot.as_deref(),
+                            options.identifier_typos(),
+                        ),
+                        baseline.state,
+                        UnitSnapshots {
+                            base: comparison.snapshot,
+                            head: head_snapshot,
+                        },
+                    )
+                    .with_base_review(baseline.base_review.as_ref())
+                })
+                .or_else(|| {
+                    scoped_diff.then(|| {
+                        // Scoped bases have no published units. Preserve head-only
+                        // reuse and publication without attesting anything on the base.
+                        PolicyIncrementalContext::new(
+                            store.units(),
+                            head,
+                            publication_changed
+                                .as_ref()
+                                .expect("scoped head has its own facts"),
+                            WorkspaceUnitInputs::of(
+                                head,
+                                icfg_active_semantic_model_snapshot.as_deref(),
+                                options.identifier_typos(),
+                            ),
+                            IncrementalBaseState::Evaluated,
+                            UnitSnapshots::of(head_snapshot),
+                        )
+                    })
+                })
         }
         (Some(store), None, Some(head), Some(head_snapshot)) => {
             Some(PolicyIncrementalContext::new(
@@ -6167,6 +7996,10 @@ fn evaluate_prepared_policy_inputs(
     // from the base phase and charged to preparation, not to evaluation.
     let late_preparation_started = Instant::now();
     let taint = workspace.map_or_else(ProductionTaintPolicyEvaluator::default, |workspace| {
+        // Keep Err and Ok(None) inside preparation. Only the absence
+        // of an analyzer selects the default evaluator.
+        let activation =
+            active_activation_read.map(|input| input.unwrap_or(SemanticModelInput::ModelFree));
         let count = registry
             .policies()
             .filter(|policy| {
@@ -6178,7 +8011,7 @@ fn evaluate_prepared_policy_inputs(
         let _phase =
             cancellation.map(|token| token.enter_phase(format!("preparing {count} flow policies")));
         ProductionTaintPolicyEvaluator::prepare_in_range(
-            brokk_bifrost_rql::SemanticFlowResources::from_workspace_state(flow_state)
+            brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources::from_workspace_state(flow_state)
                 .with_root_memo(Some(root_memo.clone()))
                 .with_identifier_typos(options.identifier_typos_shared().cloned()),
             registry
@@ -6186,26 +8019,34 @@ fn evaluate_prepared_policy_inputs(
                 .filter(|policy| runnable_ids.contains(&policy.definition().metadata.id))
                 .filter(|policy| !scoped_files.contains_key(&policy.definition().metadata.id)),
             workspace,
-            active_semantic_model_snapshot,
+            activation,
             cancellation,
             &per_policy_budget,
             request_memory_budget.as_ref(),
-            &options.policy_deadlines,
+            options.policy_deadlines(),
             changed_files,
             head_incremental,
             #[cfg(any(test, feature = "test-support"))]
-            options.output_order_probe.clone(),
+            options.output_order_probe().cloned(),
         )
     });
-    let typestate = ProductionTypestatePolicyEvaluator::with_active_semantic_model_snapshot(
-        icfg_active_semantic_model_snapshot.clone(),
+    let typestate = scope_activation_read.clone().map_or_else(
+        ProductionTypestatePolicyEvaluator::default,
+        ProductionTypestatePolicyEvaluator::with_semantic_model_input,
     );
+    let anchor_hosts = crate::anchor_verifier::AnchorHostCache::new(Some(
+        workspace.map_or(retention_budget, WorkspaceAnalyzer::retention_budget),
+    ));
     let evaluator = DefaultPolicyEvaluator::new()
+        .with_anchor_host_cache(anchor_hosts.clone())
         .with_taint(&taint)
-        .with_typestate(&typestate)
-        .with_active_semantic_model_snapshot(icfg_active_semantic_model_snapshot.clone());
+        .with_typestate(&typestate);
+    let evaluator = match scope_activation_read {
+        Some(read) => evaluator.with_semantic_model_input(read),
+        None => evaluator,
+    };
     #[cfg(any(test, feature = "test-support"))]
-    let evaluator = evaluator.with_store_error_probe(options.store_error_probe.clone());
+    let evaluator = evaluator.with_store_error_probe(options.store_error_probe().cloned());
     let preparation_elapsed = preparation_before_diff + late_preparation_started.elapsed();
     if policy_deadline_reached(cancellation)? {
         return deadline_before_evaluation_outcome(
@@ -6236,7 +8077,7 @@ fn evaluate_prepared_policy_inputs(
     // may run on a bounded pool; unit publication and every order-dependent
     // decision stay serial in the merge below.
     let subject_batch = workspace.map(|workspace| {
-        super::evaluator::SubjectQueryBatch::new(
+        super::evaluator::SubjectQueryBatch::new_with_host_cache(
             workspace.analyzer(),
             registry
                 .policies()
@@ -6248,6 +8089,7 @@ fn evaluate_prepared_policy_inputs(
                     })
                 }),
             &per_policy_budget,
+            anchor_hosts.clone(),
         )
     });
     let evaluator = evaluator.with_subject_batch(subject_batch.as_ref());
@@ -6290,10 +8132,43 @@ fn evaluate_prepared_policy_inputs(
     let policy_outer_request =
         workspace.map(|_| brokk_bifrost_analysis::analyzer::current_outer_request_or_transient());
     let parallelism = super::policy_evaluation_parallelism();
+    let run_phase_text = format!(
+        "evaluating {} policies with {parallelism} workers",
+        runnable_policies.len()
+    );
+    let run_phase = options
+        .policy_timings()
+        .then(|| cancellation.map(|token| token.enter_phase(run_phase_text.clone())))
+        .flatten();
+    let policy_progress = cancellation.map(|cancellation| {
+        PolicyRunProgress::new(
+            cancellation,
+            run_phase.as_ref(),
+            run_phase_text,
+            runnable_policies.len(),
+        )
+    });
+    #[cfg(test)]
+    let test_policy =
+        PUBLICATION_TEST.with(|test| test.borrow().as_ref().and_then(|test| test.policy));
+    #[cfg(test)]
+    PUBLICATION_TEST.with(|test| {
+        if test
+            .borrow()
+            .as_ref()
+            .is_some_and(|test| test.policy.is_none())
+        {
+            execution.join(ReuseVerdict::ExecutionDependent(
+                brokk_bifrost_analysis::analyzer::reuse_verdict::ExecutionCause::Other,
+            ));
+        }
+    });
+    // Capture before dispatch: worker joins must not masquerade as ambient preparation.
+    let ambient = execution.verdict();
     let evaluations = if parallelism <= 1 {
         // With one worker the total time is independent of dispatch order.
         let mut evaluations = Vec::with_capacity(runnable_policies.len());
-        for policy in runnable_policies.iter().copied() {
+        for (position, policy) in runnable_policies.iter().copied().enumerate() {
             batch_clock.observe(PolicyExecutionStage::PolicyEvaluation)?;
             let policy_id = &policy.definition().metadata.id;
             let acceptance_hint = acceptance_hints.get(policy_id).ok_or_else(|| {
@@ -6301,25 +8176,40 @@ fn evaluate_prepared_policy_inputs(
                     "runnable policy `{policy_id}` has no acceptance hint"
                 ))
             })?;
-            evaluations.push(evaluate_policy_once(
-                policy,
-                &evaluator,
-                &taint,
-                workspace,
-                flow_state,
-                &root_memo,
-                cancellation,
-                head_incremental,
-                &scoped_files,
-                resident_selection.as_ref(),
-                &workspace_files,
-                per_policy_budget,
-                request_memory_budget.clone(),
-                options,
-                workspace_has_analyzable_files,
-                &range,
-                acceptance_hint,
-            )?);
+            if let Some(progress) = &policy_progress {
+                progress.started(position, policy_id);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            observe_policy_evaluation_cancellation(cancellation);
+            let evaluated = attribute_policy_panic(policy_id.as_str(), || {
+                evaluate_policy_once(
+                    policy,
+                    &evaluator,
+                    &taint,
+                    workspace,
+                    flow_state,
+                    &root_memo,
+                    cancellation,
+                    head_incremental,
+                    &scoped_files,
+                    resident_selection.as_ref(),
+                    &workspace_files,
+                    per_policy_budget,
+                    request_memory_budget.clone(),
+                    options,
+                    workspace_source_evidence_sufficient,
+                    &range,
+                    acceptance_hint,
+                )
+            })?;
+            #[cfg(test)]
+            let mut evaluated = evaluated;
+            #[cfg(test)]
+            inject_worker_verdict(test_policy, &execution, &mut evaluated);
+            if let Some(progress) = &policy_progress {
+                progress.finished(policy_id, evaluated.elapsed);
+            }
+            evaluations.push(evaluated);
         }
         evaluations
     } else {
@@ -6330,8 +8220,8 @@ fn evaluate_prepared_policy_inputs(
             .collect::<Vec<_>>();
         dispatch.sort_by_key(|(index, policy)| {
             let hint = options
-                .policy_cost_hints
-                .0
+                .policy_cost_hints()
+                .as_map()
                 .get(policy.definition().metadata.id.as_str());
             (
                 hint.is_some(),
@@ -6345,36 +8235,55 @@ fn evaluate_prepared_policy_inputs(
                     workspace
                         .zip(policy_outer_request.as_ref())
                         .map(|(workspace, request)| {
-                            AnalyzerQueryScope::with_outer_request(
+                            AnalyzerQueryScope::with_outer_request_and_cancellation(
                                 workspace.analyzer(),
                                 Arc::clone(request),
+                                cancellation,
                             )
                         });
+                #[cfg(any(test, feature = "test-support"))]
+                observe_policy_evaluation_cancellation(cancellation);
                 let policy_id = &policy.definition().metadata.id;
+                if let Some(progress) = &policy_progress {
+                    progress.started(index, policy_id);
+                }
                 let evaluation = match acceptance_hints.get(policy_id) {
-                    Some(acceptance_hint) => evaluate_policy_once(
-                        policy,
-                        &evaluator,
-                        &taint,
-                        workspace,
-                        flow_state,
-                        &root_memo,
-                        cancellation,
-                        head_incremental,
-                        &scoped_files,
-                        resident_selection.as_ref(),
-                        &workspace_files,
-                        per_policy_budget,
-                        request_memory_budget.clone(),
-                        options,
-                        workspace_has_analyzable_files,
-                        &range,
-                        acceptance_hint,
-                    ),
+                    Some(acceptance_hint) => attribute_policy_panic(policy_id.as_str(), || {
+                        evaluate_policy_once(
+                            policy,
+                            &evaluator,
+                            &taint,
+                            workspace,
+                            flow_state,
+                            &root_memo,
+                            cancellation,
+                            head_incremental,
+                            &scoped_files,
+                            resident_selection.as_ref(),
+                            &workspace_files,
+                            per_policy_budget,
+                            request_memory_budget.clone(),
+                            options,
+                            workspace_source_evidence_sufficient,
+                            &range,
+                            acceptance_hint,
+                        )
+                    }),
                     None => Err(PolicyCoordinatorError::internal_dispatch_mismatch(format!(
                         "runnable policy `{policy_id}` has no acceptance hint"
                     ))),
                 };
+                #[cfg(test)]
+                let mut evaluation = evaluation;
+                #[cfg(test)]
+                if let Ok(evaluated) = &mut evaluation {
+                    inject_worker_verdict(test_policy, &execution, evaluated);
+                }
+                if let Ok(evaluated) = &evaluation
+                    && let Some(progress) = &policy_progress
+                {
+                    progress.finished(policy_id, evaluated.elapsed);
+                }
                 (index, evaluation)
             });
         results.sort_unstable_by_key(|(index, _)| *index);
@@ -6386,6 +8295,7 @@ fn evaluate_prepared_policy_inputs(
         }
         evaluations
     };
+    crate::anchor_verifier::emit_counts_if_requested();
     let cut_hint_digest = evaluations
         .iter()
         .any(|evaluated| {
@@ -6413,7 +8323,20 @@ fn evaluate_prepared_policy_inputs(
         // The first interrupted policy in policy order, so the field does not
         // depend on which worker observed the deadline first.
         let mut active_policy_id = None;
+        let mut selected_executions = HashSet::new();
+        let mut refusal_origin = publication_verdict_refused(ambient).then_some((
+            None,
+            ambient,
+            "ambient.before_policy_join",
+        ));
         for evaluated in evaluations {
+            if refusal_origin.is_none() && publication_verdict_refused(evaluated.reuse_verdict) {
+                refusal_origin = Some((
+                    Some(evaluated.policy_id.clone()),
+                    evaluated.reuse_verdict,
+                    "policy.evaluation",
+                ));
+            }
             join_evaluation_verdict(evaluated.reuse_verdict);
             brokk_bifrost_analysis::analyzer::read_ledger::forward_evaluation_selection_reads(
                 &evaluated.selection_reads,
@@ -6435,7 +8358,59 @@ fn evaluate_prepared_policy_inputs(
             if evaluated.fail_closed {
                 fail_closed_gate = true;
             }
+            if evaluated.selected_execution {
+                selected_executions.insert(evaluated.policy_id.clone());
+            }
             runs.insert(evaluated.policy_id, evaluated.run);
+        }
+        if check_go_stdlib
+            && workspace
+                .is_some_and(|workspace| workspace.analyzer().languages().contains(&Language::Go))
+        {
+            let go_in_scope = registry.policies().any(|policy| {
+                let id = &policy.definition().metadata.id;
+                if !runnable_ids.contains(id) {
+                    return false;
+                }
+                // Unknown language domains may include Go.
+                if crate::anchor_domain::positive_anchor_languages(policy)
+                    .is_some_and(|languages| !languages.contains(&Language::Go))
+                {
+                    return false;
+                }
+                let Some(run) = runs.get(id) else {
+                    return false;
+                };
+                let files = scoped_files
+                    .get(id)
+                    .map_or(workspace_files.as_slice(), |scoped| scoped.seeds.as_slice());
+                files.iter().any(|file| {
+                    if language_for_file(file) != Language::Go {
+                        return false;
+                    }
+                    let requested = options.resident_selected_roots().is_none_or(|paths| {
+                        paths.iter().any(|path| path.as_path() == file.rel_path())
+                    });
+                    let effective = run
+                        .scope()
+                        .filter(|scope| scope.kind() == PolicyRunScopeKind::SelectedRoots)
+                        .is_none_or(|scope| {
+                            scope
+                                .seed_files()
+                                .iter()
+                                .any(|path| path.as_path() == file.rel_path())
+                        });
+                    requested && effective
+                })
+            });
+            if go_in_scope {
+                secondary_diagnostics.push(report_diagnostic_with_severity(
+                    PolicyReportDiagnosticCode::StdlibModelsUnavailable,
+                    PolicyDiagnosticSeverity::Warning,
+                    "Go check ran with no Go standard-library semantic models active; results may be incomplete.",
+                    None, None, Vec::new(), crate::RelatedLocationOmissions::Known(0),
+                )?);
+            }
         }
         let evaluation_elapsed = evaluation_started.elapsed();
         brokk_bifrost_analysis::profiling::duration(
@@ -6462,8 +8437,9 @@ fn evaluate_prepared_policy_inputs(
             if let Some(publication) = diff_baseline
                 .as_ref()
                 .and_then(|outcome| outcome.publication.as_ref())
+                && store.publish_evaluation("base", publication)
             {
-                store.publish_evaluation(publication);
+                brokk_bifrost_core::profile_count!("policy_evaluation.base_published", 1);
             }
         }
 
@@ -6525,6 +8501,7 @@ fn evaluate_prepared_policy_inputs(
                 &registry,
                 workspace,
                 &scoped_files,
+                resident_selection.as_ref(),
                 &mut runs,
             )?,
             None => Vec::new(),
@@ -6555,14 +8532,9 @@ fn evaluate_prepared_policy_inputs(
                                 .get(id)
                                 .map(std::slice::from_ref)
                                 .unwrap_or_default();
-                            let selected_roots = resident_selection.as_ref().filter(|_| {
-                                runs.get(id)
-                                    .and_then(PolicyRun::scope)
-                                    .is_some_and(|scope| {
-                                        scope.kind()
-                                            == super::finding::PolicyRunScopeKind::SelectedRoots
-                                    })
-                            });
+                            let selected_roots = resident_selection
+                                .as_ref()
+                                .filter(|_| selected_executions.contains(id));
                             let analyzed_roots: &[ProjectFile] = selected_roots
                                 .map_or(workspace_files.as_slice(), |selection| {
                                     selection.selected_workspace_files.as_slice()
@@ -6666,7 +8638,12 @@ fn evaluate_prepared_policy_inputs(
                 baseline_document
                     .as_ref()
                     .map(|document| {
-                        let entries = apply_policy_baseline(document, &registry, runs)?;
+                        let entries = apply_policy_baseline(
+                            document,
+                            &registry,
+                            resident_selection.as_ref(),
+                            runs,
+                        )?;
                         Ok(PolicyBaselineReview::new(
                             options.baseline().source().relative_path(),
                             document,
@@ -6675,6 +8652,32 @@ fn evaluate_prepared_policy_inputs(
                     })
                     .transpose()
             };
+        // Hosts size their workers from the index the run read (#16268).
+        let index_review = match workspace {
+            Some(workspace) if options.policy_timings() => workspace
+                .index_counts()
+                .map_err(|error| {
+                    PolicyCoordinatorError::new(format!(
+                        "failed to measure the analyzed index: {error}"
+                    ))
+                })?
+                .map(|counts| {
+                    PolicyIndexReview::new(
+                        counts
+                            .into_iter()
+                            .map(|counts| {
+                                PolicyIndexLanguage::new(
+                                    counts.lang,
+                                    counts.files,
+                                    counts.declarations,
+                                    counts.references,
+                                )
+                            })
+                            .collect(),
+                    )
+                }),
+            _ => None,
+        };
         let mut builder = if resident_selection.is_some() {
             let mut audits = Some((suppression_reviews, scope_reviews));
             let mut inline_review = inline_review;
@@ -6716,6 +8719,9 @@ fn evaluate_prepared_policy_inputs(
                     }
                     if let Some(review) = baseline_review {
                         builder.set_baseline(review)?;
+                    }
+                    if let Some(review) = index_review.clone() {
+                        builder.set_index(review)?;
                     }
                     for input in &inputs {
                         match input {
@@ -6890,6 +8896,13 @@ fn evaluate_prepared_policy_inputs(
                 builder.set_baseline(review).map_err(|error| {
                     PolicyCoordinatorError::new(format!(
                         "failed to retain the policy baseline review: {error}"
+                    ))
+                })?;
+            }
+            if let Some(review) = index_review {
+                builder.set_index(review).map_err(|error| {
+                    PolicyCoordinatorError::new(format!(
+                        "failed to retain the index review: {error}"
                     ))
                 })?;
             }
@@ -7125,42 +9138,57 @@ fn evaluate_prepared_policy_inputs(
         // is the answer a later diff base at that commit needs, so it is recorded
         // as one. Only a head this run owns: the base half of a diff run is
         // handed its caller's context and evaluates an exported tree.
+        // A sources-scoped run never publishes under this whole-root key: the
+        // key has no source membership, project kind, or ignore digest, and
+        // its constant NotSelected listing row leaves committed coverage open.
         if deadline_stage.is_none()
             && let Some(store) = unit_store.as_ref()
             && store.persisted().is_some()
             && let Some(incremental) = head_incremental_owned.as_ref()
             && let Some(head) = workspace
+            && head.analyzer().project().coverage().subset().is_none()
             && let Some(publication) = head_evaluation_publication(
                 root,
                 head,
                 options,
-                base_evaluation_key(
-                    options,
-                    scope_document.as_ref(),
-                    WorkspaceUnitInputs::of(
-                        head,
-                        icfg_active_semantic_model_snapshot.as_deref(),
-                        options.identifier_typos(),
+                with_base_source_selection(
+                    base_evaluation_key(
+                        options,
+                        scope_document.as_ref(),
+                        WorkspaceUnitInputs::of(
+                            head,
+                            icfg_active_semantic_model_snapshot.as_deref(),
+                            options.identifier_typos(),
+                        ),
                     ),
+                    None,
                 ),
                 incremental,
                 &report,
                 &runnable_policies,
                 replay_evidence.as_ref(),
                 execution.verdict(),
+                refusal_origin.as_ref(),
                 &execution
                     .selection_reads::<EvaluationSelectionReads>()
                     .keys(),
                 cut_hint_digest,
             )
         {
-            store.publish_evaluation(&publication);
+            assert!(
+                !head.analyzer().project().is_live_sources_subset(),
+                "a live sources-scoped project cannot publish under the whole-root key: \
+                 the key has no source-membership, project-kind or ignore-digest component"
+            );
+            if store.publish_evaluation("head", &publication) {
+                brokk_bifrost_core::profile_count!("policy_evaluation.head_published", 1);
+            }
         }
         let taint_findings = taint.take_public_findings();
         let taint_analysis_results = taint.take_retained_analyses();
         let taint_output_rows = taint.take_retained_output_rows();
         let status = report_status(&report, threshold_exceeded, options.on_inconclusive());
-        Ok(PolicyBatchOutcome {
+        Ok(PolicyBatchOutcome::from_parts(PolicyBatchOutcomeParts {
             cut_hint_digest,
             report,
             stage_attribution,
@@ -7169,6 +9197,7 @@ fn evaluate_prepared_policy_inputs(
             taint_output_rows,
             replay_evidence,
             reuse_verdict: execution.verdict(),
+            refusal_origin,
             selection_reads: execution
                 .selection_reads::<EvaluationSelectionReads>()
                 .keys(),
@@ -7184,7 +9213,7 @@ fn evaluate_prepared_policy_inputs(
                     .as_ref()
                     .map(PolicyIncrementalContext::review)
             }),
-        })
+        }))
     };
     build_outcome()
 }
@@ -7254,10 +9283,15 @@ impl BatchUnitStore {
         }
     }
 
-    /// Record that this run's base evaluation is complete and reusable.
-    fn publish_evaluation(&self, evaluation: &Admitted<PolicyEvaluationRow>) {
+    /// Record that this run's `phase` (base or head) evaluation is complete
+    /// and reusable; the persistence note names the phase.
+    fn publish_evaluation(
+        &self,
+        phase: &'static str,
+        evaluation: &Admitted<PolicyEvaluationRow>,
+    ) -> bool {
         let Some(store) = self.persisted() else {
-            return;
+            return false;
         };
         let published = store
             .lock()
@@ -7265,10 +9299,54 @@ impl BatchUnitStore {
             .store()
             .publish_policy_evaluation(evaluation.clone());
         brokk_bifrost_analysis::profiling::note_with(|| match &published {
-            Ok(()) => "policy.units base_evaluation=published".to_string(),
-            Err(error) => format!("policy.units base_evaluation_failed={error}"),
+            Ok(true) => format!("policy.units {phase}_evaluation=published"),
+            Ok(false) => format!("policy.units {phase}_evaluation=skipped_export_retained"),
+            Err(error) => format!("policy.units {phase}_evaluation_failed={error}"),
         });
+        matches!(published, Ok(true))
     }
+}
+
+/// Explicit project membership includes non-source inputs that policies can
+/// read, and remains distinct from an unscoped workspace with the same files.
+fn explicit_project_selection(
+    head: &WorkspaceAnalyzer,
+) -> Result<Option<std::collections::BTreeSet<PathBuf>>, PolicyCoordinatorError> {
+    let project = head.analyzer().project();
+    if project.coverage().subset().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(
+        project
+            .all_files()
+            .map_err(|error| {
+                PolicyCoordinatorError::new(format!(
+                    "failed to list selected project files: {error}"
+                ))
+            })?
+            .into_iter()
+            .map(|file| file.rel_path().to_path_buf())
+            .collect(),
+    ))
+}
+
+/// Extend only scoped keys. The whole-workspace digest stays byte-identical.
+fn with_base_source_selection(
+    mut key: PolicyEvaluationRowKey,
+    sources: Option<&std::collections::BTreeSet<PathBuf>>,
+) -> PolicyEvaluationRowKey {
+    if let Some(sources) = sources {
+        let mut bytes = b"bifrost-policy-base-explicit-sources:v1\0".to_vec();
+        bytes.extend_from_slice(key.options_digest.as_bytes());
+        bytes.extend_from_slice(&(sources.len() as u64).to_le_bytes());
+        for path in sources {
+            let value = path.as_os_str().as_encoded_bytes();
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(value);
+        }
+        key.options_digest = StableDigest::sha256(bytes).to_string();
+    }
+    key
 }
 
 /// Everything a base evaluation was asked, beyond the tree it read.
@@ -7335,7 +9413,14 @@ pub(crate) fn base_evaluation_key_under_icfg_domains(
     // #14773: v10 retires UNION assertion evaluations from before branch-local undecided selection validation.
     // #14451: v11 (above master v10) retires base evaluations whose findings rested on a Drop or Copy absence that the per-crate extern-prelude premise now withholds.
     // #13869: v12 (above master v11) retires base evaluations that reported a refused or unpinned Rust std as partial discovery.
-    let mut engine = b"bifrost-policy-evaluation-key:engine:v12".to_vec();
+    // #15239: v13 (above master v12) retires base evaluations whose not-run reason named the generic missing Python declaration surface, and those that counted a narrow complete pack as the whole standard library.
+    // #14377: v14 (above master v13) retires base diagnostics that retained an ambient activation
+    // failure beside a later caller-selected catalog publication. The policy
+    // substrate token separately retires units and rows that used an open
+    // Python definition before ordinary scopes carried the selected model.
+    // #17209: v15 (above master v14) retires base evaluations whose JVM pack review reported discovery complete despite a partially read manifest.
+    // #16461: v16 retires base evaluations missing C# unseen-branch scope gaps.
+    let mut engine = b"bifrost-policy-evaluation-key:engine:v16".to_vec();
     for part in [
         inputs.epoch().as_bytes().as_slice(),
         icfg_domains.0,
@@ -7660,7 +9745,8 @@ fn reuse_persisted_diff_baseline(
             format_args!("{}", items.join("; ")),
             format_args!("unqualified base policies"),
             items.iter(),
-        );
+        )
+        .into_string();
         (true, Some(detail))
     };
     Some(PolicyDiffBaselineOutcome {
@@ -7868,7 +9954,7 @@ struct PolicyDiffBaseline {
     aggregate_unreliable: bool,
 }
 
-/// Build the analyzer over the exported base revision, with the very
+/// Build the analyzer over the committed base revision, with the very
 /// configuration the head workspace was built with.
 ///
 /// The analyzer configuration selects dependency discovery, dispatch expansion
@@ -7880,12 +9966,12 @@ struct PolicyDiffBaseline {
 /// configuration and behaves as the defaults describe, so the base takes the
 /// same defaults and parity still holds.
 ///
-/// The base analyzes the whole exported revision through the *head*
-/// repository's shared content-addressed cache: the export's own root is a
-/// self-deleting temp directory that no cache funnel can resolve, while the
-/// revision's blobs are immutable committed content whose parsed facts the
-/// worktree build and every later base run reuse (#2769). The caller must keep
-/// `export` alive for the whole lifetime of the returned workspace.
+/// The base analyzes the whole revision image through the *head* repository's
+/// shared content-addressed cache: the image's root is a synthetic spelling
+/// that no cache funnel can resolve, while the revision's blobs are immutable
+/// committed content whose parsed facts the worktree build and every later
+/// base run reuse (#2769). The workspace keeps the image alive itself, so the
+/// export need not outlive it.
 ///
 /// The configuration is returned with the workspace because base semantic-pack
 /// activation must use the same one.
@@ -7893,11 +9979,23 @@ fn build_diff_base_workspace(
     export: &RevisionExport,
     head_root: &Path,
     head_workspace: &WorkspaceAnalyzer,
+    sources: Option<&std::collections::BTreeSet<PathBuf>>,
     cancellation: &CancellationToken,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
 ) -> Result<(RevisionWorkspace, AnalyzerConfig), String> {
     let config = head_workspace.config().cloned().unwrap_or_default();
-    let base = export.build_workspace(head_root, config.clone(), cancellation, retention_budget)?;
+    let base = match sources {
+        Some(sources) => export.build_workspace_for_sources(
+            head_root,
+            config.clone(),
+            &sources.iter().cloned().collect::<Vec<_>>(),
+            cancellation,
+            retention_budget,
+        )?,
+        None => {
+            export.build_workspace(head_root, config.clone(), cancellation, retention_budget)?
+        }
+    };
     debug_assert_eq!(
         base.workspace().config(),
         Some(&config),
@@ -7919,7 +10017,7 @@ enum DiffBaselinePhase {
     DeadlineReached,
 }
 
-/// Materialize the base revision and evaluate the head's policy sources
+/// Open the base revision and evaluate the head's policy sources
 /// against it, collecting the strong finding identities and the base run's
 /// reliability verdict.
 ///
@@ -7927,7 +10025,7 @@ enum DiffBaselinePhase {
 /// error: an unresolvable base is an unreliable diff request, never a silent
 /// full run. An unreliable base *evaluation* instead degrades, so a broken
 /// base cannot mask new findings. A request whose budget expires mid-phase
-/// stops the phase: the export, the base build and the base evaluation are
+/// stops the phase: the image, the base build and the base evaluation are
 /// each checked, so a spent budget never buys another whole-revision build or
 /// a head evaluation the caller cannot wait for.
 #[allow(clippy::too_many_arguments)]
@@ -7935,6 +10033,7 @@ fn evaluate_policy_diff_baseline(
     head_root: &Path,
     head_workspace: Option<&WorkspaceAnalyzer>,
     revision: &str,
+    requested_revision: &str,
     head_options: &PolicyEvaluationOptions,
     head_scope: Option<&PolicyScopeDocument>,
     base_inputs: Vec<PolicyEvaluationInput>,
@@ -7943,6 +10042,8 @@ fn evaluate_policy_diff_baseline(
     policies: &[&LoadedPolicy],
     evaluation_key: Option<PolicyEvaluationRowKey>,
     unit_store: Option<&BatchUnitStore>,
+    sources: Option<&std::collections::BTreeSet<PathBuf>>,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
 ) -> Result<DiffBaselinePhase, PolicyCoordinatorError> {
@@ -7956,10 +10057,12 @@ fn evaluate_policy_diff_baseline(
     // client watches the phase move (issue #3351).
     let phase_token = cancellation.cloned().unwrap_or_default();
     let export = {
-        let _phase = phase_token.enter_phase(format!("materializing the diff base `{revision}`"));
+        let _phase = phase_token.enter_phase(format!(
+            "materializing the diff base `{requested_revision}`"
+        ));
         export_revision(head_root, revision).map_err(|error| {
             PolicyCoordinatorError::new(format!(
-                "failed to materialize diff base `{revision}`: {error}"
+                "failed to materialize diff base `{requested_revision}`: {error}"
             ))
         })?
     };
@@ -7968,7 +10071,7 @@ fn evaluate_policy_diff_baseline(
             "the head evaluation has no runnable policy, so the base revision was not evaluated";
         return Ok(DiffBaselinePhase::Evaluated(Box::new(
             PolicyDiffBaselineOutcome::without_units(PolicyDiffBaseline {
-                requested_revision: revision.to_string(),
+                requested_revision: requested_revision.to_string(),
                 resolved_commit: export.commit_id().to_string(),
                 identities: HashMap::new(),
                 unqualified_policies: unqualified_without_run(policies, detail),
@@ -7984,18 +10087,20 @@ fn evaluate_policy_diff_baseline(
         .expect("a runnable policy input implies the head analyzer workspace that closed it");
     let uncancelled = CancellationToken::default();
     let (base, base_analyzer_config) = {
-        let _phase =
-            phase_token.enter_phase(format!("building the diff base analyzer for `{revision}`"));
+        let _phase = phase_token.enter_phase(format!(
+            "building the diff base analyzer for `{requested_revision}`"
+        ));
         build_diff_base_workspace(
             &export,
             head_root,
             head_workspace,
+            sources,
             cancellation.unwrap_or(&uncancelled),
             retention_budget,
         )
         .map_err(|error| {
             PolicyCoordinatorError::new(format!(
-                "failed to build the diff base analyzer for `{revision}`: {error}"
+                "failed to build the diff base analyzer for `{requested_revision}`: {error}"
             ))
         })?
     };
@@ -8010,7 +10115,7 @@ fn evaluate_policy_diff_baseline(
     // The catalog is machine-local infrastructure, not revision state, so its
     // configured path resolves beneath the head workspace, where installed
     // packs and generated productions already live; the reviewed models come
-    // from the exported base tree, because they are revision state. A
+    // from the committed base tree, because they are revision state. A
     // malformed base document is not handled here: the base evaluation loads
     // the same document, reports `packs-load-failed`, and the baseline
     // degrades through the standard unreliability path.
@@ -8024,14 +10129,40 @@ fn evaluate_policy_diff_baseline(
                     ))
                 })?;
         }
-        let base_packs = load_workspace_packs_config_at(export.root()).ok().flatten();
+        // The revision image's root is a synthetic spelling that names no
+        // directory, so the base's own documents are read through the image's
+        // project. Opening the project this way never falls back to the head
+        // checkout for `.bifrost/packs.json`: a document the base tree does
+        // not commit stays absent from the base, rather than leaking an
+        // uncommitted working-tree copy into the committed diff base.
+        let base_read_root =
+            WorkspaceRoot::open_for_project(export.project()).map_err(|error| {
+                PolicyCoordinatorError::new(format!(
+                    "failed to open the diff base workspace root {}: {error}",
+                    export.root().display()
+                ))
+            })?;
+        let base_packs = load_workspace_packs_config(&base_read_root).ok().flatten();
+        // The reviewed-model route in `workspace_model_source` falls back to
+        // the host checkout whenever the tree cannot answer for the models
+        // directory. Ask the tree first: only a base that commits
+        // `.bifrost/semantic-models` may activate that route, and when it does
+        // the tree source reads the reviewed models from the committed base.
+        // Passing `None` otherwise keeps the working tree's models out of the
+        // base entirely.
+        let base_commits_semantic_models = !matches!(
+            export
+                .project()
+                .observe_directory(Path::new(WORKSPACE_SEMANTIC_MODEL_DIRECTORY)),
+            WorkspacePathKind::Absent | WorkspacePathKind::Indeterminate
+        );
         let uncancelled = CancellationToken::default();
         if let Err(error) = activate_workspace_semantic_sources(
             base.workspace(),
             &base_analyzer_config,
             WorkspaceActivationSources {
                 catalog_root: head_root,
-                workspace_model_root: Some(export.root()),
+                workspace_model_root: base_commits_semantic_models.then_some(export.root()),
                 config: base_packs.as_ref(),
                 intrinsic_shipped_models: base_activates_shipped_models(head_workspace),
             },
@@ -8043,7 +10174,7 @@ fn evaluate_policy_diff_baseline(
             );
             return Ok(DiffBaselinePhase::Evaluated(Box::new(
                 PolicyDiffBaselineOutcome::without_units(PolicyDiffBaseline {
-                    requested_revision: revision.to_string(),
+                    requested_revision: requested_revision.to_string(),
                     resolved_commit: export.commit_id().to_string(),
                     identities: HashMap::new(),
                     unqualified_policies: unqualified_without_run(policies, &detail),
@@ -8053,6 +10184,38 @@ fn evaluate_policy_diff_baseline(
             )));
         }
     }
+    // Edit 1: the base view's analyzed files need their own persisted IR. IR
+    // rows are keyed by blob id, independent of the head, and a changed
+    // typestate or candidate-macro file only in the base would otherwise be
+    // evaluated from missing rows. `build_diff_base_workspace` constructs a
+    // freshly built revision projection (`WorkspaceId::for_revision`) that
+    // writes base blobs into SQLite without touching resident
+    // `workspace_heads` or `workspace_revisions`. Hosted activation only
+    // pre-installs IR for the head snapshot, never for an arbitrary historical
+    // `diff_base` commit, so the ordinary ensure would switch to verification
+    // and fail closed. The writable arm publishes content-addressed IR heads
+    // for any cold base blobs in that revision projection (still falling back
+    // to read-only verification and `NotPrepared` when the base view itself
+    // has `read_only_view == true`). Ensure after the base's own pack
+    // activation and before `base_snapshot`, its census, and the nested base
+    // evaluation, whose own ordinary ensure then verifies the rows this call
+    // just published.
+    if let Err(error) = ensure_policy_semantic_ir_writable(
+        base.workspace(),
+        semantic_ir_build_cancellation,
+        cancellation,
+    ) {
+        if matches!(
+            error.kind(),
+            PolicyCoordinatorErrorKind::ResolutionCancelled
+                | PolicyCoordinatorErrorKind::ResolutionStillPreparing { .. }
+                | PolicyCoordinatorErrorKind::SemanticIrStillPreparing { .. }
+        ) && cancellation.is_some_and(CancellationToken::is_timed_out)
+        {
+            return Ok(DiffBaselinePhase::DeadlineReached);
+        }
+        return Err(error);
+    }
     // The base run needs raw identities only: no diff base (which would
     // recurse), no gating threshold, and no head suppression configuration.
     // Its execution domain must match the head, even when the committed base
@@ -8060,13 +10223,18 @@ fn evaluate_policy_diff_baseline(
     let mut base_options = PolicyEvaluationOptions::new(head_options.evaluation_date())
         .with_required_schema_versions(head_options.require_explicit_schema_versions())
         .with_on_inconclusive(head_options.on_inconclusive())
-        .with_policy_cost_hints(head_options.policy_cost_hints.clone())
+        .with_policy_cost_hints(head_options.policy_cost_hints().clone())
         // A policy's own limit bounds each evaluation of it, base or head.
-        .with_policy_deadlines(head_options.policy_deadlines.clone());
-    base_options.scope_override = Some(head_scope.cloned());
+        .with_policy_deadlines(head_options.policy_deadlines().clone());
+    base_options.set_scope_override(Some(head_scope.cloned()));
     // The base reports against the same misspellings as the head, or the
     // diff would classify every head finding as new.
-    base_options.identifier_typos = head_options.identifier_typos.clone();
+    base_options.set_identifier_typos_override(head_options.identifier_typos_override().cloned());
+    // Scoped base products have no selection component in their unit keys.
+    // Do not load or publish them under a whole-workspace unit identity.
+    if sources.is_some() {
+        base_options = base_options.with_incremental(false);
+    }
     // The base evaluates unit by unit for the same reason the head does: a
     // whole execution cannot attribute its reads to seed files, so unit-wise
     // execution is the only way to publish a per-unit read set at all. Its
@@ -8075,7 +10243,9 @@ fn evaluate_policy_diff_baseline(
     // on this same base snapshot -- a full scan of this revision, or an
     // earlier evaluation of it -- so it reuses exactly those, after checking
     // their other reads against the base, and recomputes every other unit.
-    let base_snapshot = unit_store.and_then(|_| workspace_snapshot(base.workspace()));
+    let base_snapshot = unit_store
+        .filter(|_| sources.is_none())
+        .and_then(|_| workspace_snapshot(base.workspace()));
     let base_changed =
         base_snapshot.map(|_| ChangedFacts::between(base.workspace(), base.workspace()));
     let base_incremental = match (unit_store, base_changed.as_ref(), base_snapshot) {
@@ -8096,11 +10266,73 @@ fn evaluate_policy_diff_baseline(
         )),
         _ => None,
     };
-    let census = resolve_revision_subtree(head_root, revision)
-        .ok()
-        .and_then(|revision| certified_source_census(base.workspace(), &revision));
+    // A partial listing cannot supply the whole-workspace closing proof that
+    // licenses aggregate publication. Evaluate it afresh on every request.
+    let census = sources
+        .is_none()
+        .then(|| {
+            resolve_revision_subtree(head_root, revision)
+                .ok()
+                .and_then(|revision| {
+                    committed_source_coverage(base.workspace(), &revision)?;
+                    certified_source_census(base.workspace(), &revision, cancellation)
+                })
+        })
+        .flatten();
+    let (missing_sources, proven_empty_selection) = match sources {
+        Some(sources) => {
+            let admitted_sources = base
+                .workspace()
+                .analyzer()
+                .analyzed_files()
+                .into_iter()
+                .map(|file| file.rel_path().to_path_buf())
+                .collect::<std::collections::BTreeSet<_>>();
+            let head_sources = head_workspace
+                .analyzer()
+                .analyzed_files()
+                .into_iter()
+                .map(|file| file.rel_path().to_path_buf())
+                .collect::<std::collections::BTreeSet<_>>();
+            let admitted_files = base
+                .workspace()
+                .analyzer()
+                .project()
+                .all_files()
+                .map_err(|error| {
+                    PolicyCoordinatorError::new(format!(
+                        "failed to list selected base project files: {error}"
+                    ))
+                })?
+                .into_iter()
+                .map(|file| file.rel_path().to_path_buf())
+                .collect::<std::collections::BTreeSet<_>>();
+            let admitted = sources
+                .iter()
+                .filter(|path| {
+                    admitted_files.contains(*path)
+                        && (!head_sources.contains(*path) || admitted_sources.contains(*path))
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            let unadmitted = sources
+                .iter()
+                .filter(|path| !admitted.contains(path))
+                .cloned()
+                .collect::<Vec<_>>();
+            let missing = export.sources_with_unproven_absence(&unadmitted);
+            // Configuration inputs can be admitted even when the source
+            // universe is empty. They do not prevent an exact absence proof
+            // for every selected head source from closing that universe.
+            let proven_empty = !sources.is_disjoint(&head_sources)
+                && admitted_sources.is_empty()
+                && missing.is_empty();
+            (missing, proven_empty)
+        }
+        None => (Vec::new(), false),
+    };
     let outcome = {
-        let _phase = phase_token.enter_phase(format!("evaluating the diff base `{revision}`"));
+        let _phase =
+            phase_token.enter_phase(format!("evaluating the diff base `{requested_revision}`"));
         evaluate_policy_inputs_with_limits(
             export.root(),
             &base_inputs,
@@ -8110,11 +10342,14 @@ fn evaluate_policy_diff_baseline(
             PolicyWorkspaceSource::Revision {
                 workspace: base.workspace(),
                 census,
+                project: export.project(),
+                proven_empty_selection,
             },
             None,
             None,
             None,
             base_incremental.as_ref(),
+            semantic_ir_build_cancellation,
             cancellation,
             retention_budget,
         )?
@@ -8128,7 +10363,7 @@ fn evaluate_policy_diff_baseline(
     let report = outcome.report();
     let report_evidence_incomplete =
         report.execution().termination().is_some() || report.diagnostics_truncated();
-    let identities = if report_evidence_incomplete {
+    let identities = if report_evidence_incomplete || !missing_sources.is_empty() {
         HashMap::new()
     } else {
         exhaustive_run_identities(report.runs())
@@ -8139,13 +10374,28 @@ fn evaluate_policy_diff_baseline(
         changed: ChangedFacts::between(base.workspace(), head_workspace),
         snapshot,
     });
-    let unqualified_policies = unqualified_base_policies(policies, report, &identities);
-    let aggregate_unreliable =
-        diff_base_report_unreliable(report, policies, head_options.on_inconclusive());
-    let unreliable_detail =
-        aggregate_unreliable.then(|| diff_base_unreliable_detail(report, policies));
+    let (unqualified_policies, aggregate_unreliable, unreliable_detail) =
+        if missing_sources.is_empty() {
+            let unqualified = unqualified_base_policies(policies, report, &identities);
+            let unreliable =
+                diff_base_report_unreliable(report, policies, head_options.on_inconclusive());
+            let detail = unreliable.then(|| diff_base_unreliable_detail(report, policies));
+            (unqualified, unreliable, detail)
+        } else {
+            let detail = brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!("the base did not admit selected sources {missing_sources:?}"),
+                format_args!("the base did not admit selected sources"),
+                missing_sources.iter(),
+            )
+            .into_string();
+            (
+                unqualified_without_run(policies, &detail),
+                true,
+                Some(detail),
+            )
+        };
     let baseline = PolicyDiffBaseline {
-        requested_revision: revision.to_string(),
+        requested_revision: requested_revision.to_string(),
         resolved_commit: export.commit_id().to_string(),
         identities,
         unqualified_policies,
@@ -8155,27 +10405,28 @@ fn evaluate_policy_diff_baseline(
     if policy_deadline_reached(cancellation)? {
         return Ok(DiffBaselinePhase::DeadlineReached);
     }
-    let publication =
-        base_incremental
-            .as_ref()
-            .zip(evaluation_key)
-            .and_then(|(incremental, key)| {
-                base_evaluation_publication(
-                    incremental,
-                    key,
-                    export.tree_id(),
-                    report,
-                    policies,
-                    &baseline,
-                    outcome.replay_evidence.as_ref(),
-                    outcome.reuse_verdict,
-                    &outcome.selection_reads,
-                    // Only an export that is a function of its tree vouches for
-                    // a read that tree decides (#11607).
-                    export.is_function_of_tree().then_some(base.workspace()),
-                    outcome.cut_hint_digest,
-                )
-            });
+    let publication = census
+        .and(base_incremental.as_ref())
+        .zip(evaluation_key)
+        .and_then(|(incremental, key)| {
+            base_evaluation_publication(
+                incremental,
+                key,
+                export.tree_id(),
+                report,
+                policies,
+                &baseline,
+                outcome.replay_evidence(),
+                outcome.reuse_verdict(),
+                outcome.refusal_origin(),
+                "base",
+                outcome.selection_reads(),
+                // Only an export that is a function of its tree vouches for
+                // a read that tree decides (#11607).
+                export.is_function_of_tree().then_some(base.workspace()),
+                outcome.cut_hint_digest(),
+            )
+        });
     let base_review = base_incremental
         .as_ref()
         .map(PolicyIncrementalContext::review);
@@ -8220,6 +10471,7 @@ fn head_evaluation_publication(
     policies: &[&LoadedPolicy],
     evidence: Option<&PolicyReplayEvidence>,
     reuse_verdict: ReuseVerdict,
+    refusal_origin: Option<&(Option<PolicyId>, ReuseVerdict, &'static str)>,
     selection_reads: &[ReadKey],
     cut_hint_digest: Option<[u8; 32]>,
 ) -> Option<Admitted<PolicyEvaluationRow>> {
@@ -8255,18 +10507,63 @@ fn head_evaluation_publication(
             return None;
         }
     };
-    let changed =
-        ChangedFacts::from_committed_tree(head, subtree.blobs(), &|blob| subtree.source(blob));
-    if !changed.is_complete() || changed.changed_path_count() != 0 {
-        let changed_paths = changed.changed_paths().collect::<Vec<_>>();
+    // Status reports index flags and libgit2 changes, but does not explicitly
+    // prove that distinct index paths name distinct files on this volume.
+    if committed_paths_fold_collision(subtree.blobs().iter().map(|(path, _)| path.as_ref()))
+        .is_some()
+    {
+        brokk_bifrost_analysis::profiling::note(
+            "policy.units head_unrecorded worktree_differs reason=folded_collision",
+        );
+        return None;
+    }
+    committed_source_coverage(head, &subtree)?;
+    // An edit and subsequent revert during evaluation (ABA) is not detected,
+    // just as with the conventional documents check below. Revision exports
+    // serve regular blobs even under live-excluded cache directories, store
+    // files and nested owned roots; such listing differences refuse publication.
+    // If a submodule is an explicitly nested owned root, its contents are
+    // outside both listings; other live-listed submodule files refuse here.
+    // Git status compares cleaned content, so a clean checkout whose visible
+    // bytes a converting attribute (filter, ident, working-tree-encoding,
+    // eol) changes is not proven equal to the tree (#18555).
+    let listing = head.analyzer().generation_membership().listing().ok()?;
+    let live: BTreeSet<PathBuf> = listing
+        .files()
+        .iter()
+        .map(|file| file.rel_path().to_path_buf())
+        .collect();
+    let committed: BTreeSet<PathBuf> = subtree
+        .blobs()
+        .iter()
+        .map(|(path, _)| PathBuf::from(path.as_ref()))
+        .collect();
+    let differing: Vec<_> = live.symmetric_difference(&committed).collect();
+    if !differing.is_empty() {
         brokk_bifrost_analysis::profiling::note_with(|| {
             format!(
-                "policy.units head_unrecorded changed_paths={} paths={changed_paths:?} complete={}",
-                changed.changed_path_count(),
-                changed.is_complete()
+                "policy.units head_unrecorded worktree_differs reason=membership paths={differing:?}"
             )
         });
         return None;
+    }
+    match worktree_tracked_content_differences(root, subtree.tree_id()) {
+        Ok(Some(paths)) if paths.is_empty() => {}
+        Ok(differences) => {
+            let paths = differences.unwrap_or_else(|| vec!["HEAD changed".to_owned()]);
+            brokk_bifrost_analysis::profiling::note_with(|| {
+                format!(
+                    "policy.units head_unrecorded worktree_differs reason=tracked_content paths={paths:?}"
+                )
+            });
+            return None;
+        }
+        Err(error) => {
+            brokk_bifrost_analysis::profiling::note_with(|| {
+                format!("policy.units head_unrecorded status_failed={error}")
+            });
+            return None;
+        }
     }
     let committed_documents = [
         WORKSPACE_PACKS_DOCUMENT_PATH,
@@ -8315,10 +10612,25 @@ fn head_evaluation_publication(
         &baseline,
         evidence,
         reuse_verdict,
+        refusal_origin,
+        "head",
         selection_reads,
         None,
         cut_hint_digest,
     )
+}
+
+fn committed_paths_fold_collision<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Option<(PathBuf, PathBuf)> {
+    let mut folded_paths = HashMap::new();
+    for path in paths {
+        let key = brokk_bifrost_analysis::revision_input::image::folded_path_key(path);
+        if let Some(previous) = folded_paths.insert(key, PathBuf::from(path)) {
+            return Some((previous, PathBuf::from(path)));
+        }
+    }
+    None
 }
 
 /// What this base evaluation records for a later run to substitute for
@@ -8348,6 +10660,8 @@ fn base_evaluation_publication(
     baseline: &PolicyDiffBaseline,
     evidence: Option<&PolicyReplayEvidence>,
     reuse_verdict: ReuseVerdict,
+    refusal_origin: Option<&(Option<PolicyId>, ReuseVerdict, &'static str)>,
+    phase: &'static str,
     selection_reads: &[ReadKey],
     export_analyzer: Option<&WorkspaceAnalyzer>,
     cut_hint_digest: Option<[u8; 32]>,
@@ -8436,11 +10750,10 @@ fn base_evaluation_publication(
     let evidence_complete = !report.diagnostics_truncated()
         && !tree_diagnostics(report)
             .any(|diagnostic| diagnostic.severity() == PolicyDiagnosticSeverity::Error)
-        && report.runs().iter().all(|run| {
-            run.completion().is_exhaustive()
-                && !run.diagnostics_truncated()
-                && !run.obligations_truncated()
-        })
+        && report
+            .runs()
+            .iter()
+            .all(|run| run.completion().is_exhaustive() && !run.obligations_truncated())
         && policy_rows
             .iter()
             .all(|policy| policy.completion == "complete" && policy.qualified);
@@ -8450,7 +10763,7 @@ fn base_evaluation_publication(
     brokk_bifrost_analysis::profiling::note_with(|| {
         format!("policy.units base_selection_reads={selection_reads:?} evidence={selection:?}")
     });
-    admit(
+    let admitted = admit(
         brokk_bifrost_analysis::analyzer::reuse_verdict::CapBinding::RecordedGrant,
         PolicyEvaluationRow {
             cut_hint_digest,
@@ -8493,7 +10806,117 @@ fn base_evaluation_publication(
         reuse_verdict,
         ReuseVerdict::Content,
         selection,
+    );
+    if admitted.is_none() {
+        note_publication_refusal(phase, reuse_verdict, selection, refusal_origin);
+    }
+    admitted
+}
+
+fn publication_verdict_refused(verdict: ReuseVerdict) -> bool {
+    admit(
+        brokk_bifrost_analysis::analyzer::reuse_verdict::CapBinding::RecordedGrant,
+        (),
+        verdict,
+        ReuseVerdict::Content,
+        brokk_bifrost_analysis::analyzer::reuse_verdict::SelectionEvidence::Complete,
     )
+    .is_none()
+}
+
+#[cfg(test)]
+fn inject_worker_verdict(
+    policy: Option<&str>,
+    batch: &EvaluationExecution,
+    evaluated: &mut EvaluatedPolicy,
+) {
+    if policy == Some(evaluated.policy_id.as_str()) {
+        let verdict = ReuseVerdict::ExecutionDependent(
+            brokk_bifrost_analysis::analyzer::reuse_verdict::ExecutionCause::Other,
+        );
+        batch.join(verdict);
+        evaluated.reuse_verdict.join_in(verdict);
+    }
+}
+
+#[cfg(test)]
+struct PublicationTest {
+    policy: Option<&'static str>,
+    notes: Vec<String>,
+    ambient: Vec<bool>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PUBLICATION_TEST: std::cell::RefCell<Option<PublicationTest>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note_publication_refusal(
+    phase: &str,
+    verdict: ReuseVerdict,
+    selection: brokk_bifrost_analysis::analyzer::reuse_verdict::SelectionEvidence,
+    origin: Option<&(Option<PolicyId>, ReuseVerdict, &'static str)>,
+) {
+    use brokk_bifrost_analysis::analyzer::reuse_verdict::{ExecutionCause, SelectionEvidence};
+    if publication_verdict_refused(verdict) {
+        let (policy, first, tag) = origin.map_or(
+            ("ambient", verdict, "ambient.unattributed"),
+            |(policy, first, tag)| {
+                (
+                    policy.as_ref().map_or("ambient", |id| id.as_str()),
+                    *first,
+                    *tag,
+                )
+            },
+        );
+        let is_ambient = origin.is_none_or(|(policy, _, _)| policy.is_none());
+        let note = || {
+            format!(
+                "policy_evaluation admit_refused phase={phase} policy={policy} verdict={first:?} origin={tag} batch_verdict={verdict:?}"
+            )
+        };
+        #[cfg(test)]
+        PUBLICATION_TEST.with(|test| {
+            if let Some(test) = test.borrow_mut().as_mut() {
+                test.notes.push(note());
+                test.ambient.push(is_ambient);
+            }
+        });
+        brokk_bifrost_analysis::profiling::note_with(note);
+        match verdict {
+            ReuseVerdict::ExecutionDependent(ExecutionCause::Other) => {
+                brokk_bifrost_core::profile_count!(
+                    "policy_evaluation.admit_refused.execution_dependent_other",
+                    1
+                )
+            }
+            ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal) => {
+                brokk_bifrost_core::profile_count!(
+                    "policy_evaluation.admit_refused.execution_dependent_budget_refusal",
+                    1
+                )
+            }
+            ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned) => {
+                brokk_bifrost_core::profile_count!(
+                    "policy_evaluation.admit_refused.execution_dependent_request_pinned",
+                    1
+                )
+            }
+            _ => unreachable!("verdict was accepted"),
+        }
+        if is_ambient {
+            brokk_bifrost_core::profile_count!("policy_evaluation.admit_refused.ambient", 1);
+        }
+    }
+    if selection == SelectionEvidence::Incomplete {
+        brokk_bifrost_analysis::profiling::note_with(|| {
+            format!("policy_evaluation admit_refused phase={phase} cause=selection_unrecordable")
+        });
+        brokk_bifrost_core::profile_count!(
+            "policy_evaluation.admit_refused.selection_unrecordable",
+            1
+        );
+    }
 }
 
 /// The strong finding identities of every run whose evidence is exhaustive,
@@ -8505,8 +10928,9 @@ fn exhaustive_run_identities<'a>(
 ) -> HashMap<PolicyId, HashSet<PolicyFindingId>> {
     let mut identities: HashMap<PolicyId, HashSet<PolicyFindingId>> = HashMap::new();
     for run in runs {
+        // Detail-only loss preserves exhaustive findings (#13204), while
+        // selected-root runs cannot qualify a whole-policy baseline.
         if !run.completion().is_exhaustive()
-            || run.diagnostics_truncated()
             || run.obligations_truncated()
             || run
                 .scope()
@@ -8702,6 +11126,7 @@ fn diff_base_unreliable_detail(
         format_args!("base evaluation was unreliable"),
         parts.iter(),
     )
+    .into_string()
 }
 
 /// Join the head runs against the base identities and attach a diff decision
@@ -8853,6 +11278,7 @@ fn apply_policy_suppressions(
     registry: &PolicyRegistry,
     workspace: Option<&WorkspaceAnalyzer>,
     scoped_files: &HashMap<PolicyId, ScopedPolicyFiles>,
+    resident_selection: Option<&ResidentSelectionBatch>,
     runs: &mut HashMap<PolicyId, PolicyRun>,
 ) -> Result<Vec<PolicySuppressionReview>, PolicyCoordinatorError> {
     let policy_hashes = registry
@@ -8917,6 +11343,9 @@ fn apply_policy_suppressions(
                     if analyzed.contains(path)
                         && !scoped_files.contains_key(record.policy_id())
                         && !run_is_selected_roots
+                        && !resident_selection.is_some_and(|selection| {
+                            selection.projects_workspace_findings(record.policy_id())
+                        })
                     {
                         let candidates =
                             runs.get(record.policy_id()).map_or_else(Vec::new, |run| {
@@ -8969,7 +11398,7 @@ fn policy_reads_incomplete_pack_data(
     policy: &LoadedPolicy,
     options: &PolicyEvaluationOptions,
 ) -> bool {
-    (options.identifier_typos.is_none()
+    (options.identifier_typos_override().is_none()
         && super::builtin::catalog_identifier_typos_gap().is_some()
         && super::builtin::policy_reads_identifier_typos(policy))
         || (super::builtin::catalog_registry_gap().is_some()
@@ -9047,6 +11476,7 @@ fn apply_policy_scope(
 fn apply_policy_baseline(
     document: &PolicyBaselineDocument,
     registry: &PolicyRegistry,
+    resident_selection: Option<&ResidentSelectionBatch>,
     runs: &mut HashMap<PolicyId, PolicyRun>,
 ) -> Result<Vec<PolicyBaselineEntryReview>, PolicyCoordinatorError> {
     let policy_hashes = registry
@@ -9085,6 +11515,8 @@ fn apply_policy_baseline(
         // can accept an observed match, but cannot locate an unmatched ID in
         // its seed roster to prove absence.
         let exhaustive = run.completion().is_exhaustive()
+            && !resident_selection
+                .is_some_and(|selection| selection.projects_workspace_findings(record.policy_id()))
             && !run
                 .scope()
                 .is_some_and(|scope| scope.kind() == PolicyRunScopeKind::SelectedRoots);
@@ -9143,12 +11575,96 @@ fn open_policy_workspace_root(
     Ok((root, workspace))
 }
 
+struct PreparedPolicyRoots {
+    /// Logical root of the policy workspace (the synthetic `project.root()`
+    /// for a tree-backed project, or the canonicalized workspace directory for
+    /// a live-disk workspace).
+    workspace: PathBuf,
+    /// Real repository root used for Git revision resolution (`diff_base`,
+    /// `changed_range`, and diff-base cache sharing). Preserves the caller's
+    /// checkout root (or the tree project's `host_root`) when `workspace` is
+    /// synthetic.
+    repository: PathBuf,
+}
+
+/// Open the policy document root over a tree-backed project.
+///
+/// A tree-backed project's `root()` is a synthetic spelling that names no
+/// directory, so it is never canonicalized or opened on disk. Every document
+/// read resolves through the project's pinned tree, while `repository` keeps
+/// the caller's real checkout root (or `host_root`) for Git revision lookups.
+fn open_tree_policy_workspace_root(
+    caller_root: &Path,
+    project: Arc<dyn Project>,
+) -> Result<(PreparedPolicyRoots, WorkspaceRoot), PolicyCoordinatorError> {
+    let host = project
+        .host_external_context()
+        .expect("a tree-backed policy root must carry its host external context");
+    let workspace_root = project.root().to_path_buf();
+    let repository = if caller_root != workspace_root {
+        std::fs::canonicalize(caller_root).unwrap_or_else(|_| caller_root.to_path_buf())
+    } else if let Some(host_root) = host.host_root.as_deref() {
+        std::fs::canonicalize(host_root).unwrap_or_else(|_| host_root.to_path_buf())
+    } else {
+        workspace_root.clone()
+    };
+    let workspace = WorkspaceRoot::open_for_project(project).map_err(|error| {
+        PolicyCoordinatorError::new(format!(
+            "failed to open policy workspace root {}: {error}",
+            workspace_root.display()
+        ))
+    })?;
+    Ok((
+        PreparedPolicyRoots {
+            workspace: workspace_root,
+            repository,
+        },
+        workspace,
+    ))
+}
+
+/// Open the workspace capability a policy registry resolves its referenced
+/// documents beneath.
+///
+/// A tree-backed source must keep selector imports, endpoint sets, match
+/// directories and catalog paths inside its pinned tree, where a synthetic
+/// root names no directory at all. Every other source opens its live directory
+/// on disk exactly as before.
+fn open_policy_registry_root(
+    root: &Path,
+    workspace_source: &PolicyWorkspaceSource<'_>,
+) -> Result<WorkspaceRoot, PolicyCoordinatorError> {
+    let workspace = match workspace_source.tree_backed_project() {
+        Some(project) => WorkspaceRoot::open_for_project(project),
+        None => WorkspaceRoot::open(root),
+    };
+    workspace.map_err(|error| {
+        PolicyCoordinatorError::new(format!(
+            "failed to open policy workspace root {}: {error}",
+            root.display()
+        ))
+    })
+}
+
 fn prepare_policy_inputs(
     root: &Path,
     policy_inputs: &[PolicyEvaluationInput],
     cancellation: Option<&CancellationToken>,
-) -> Result<(PathBuf, WorkspaceRoot, Vec<InputOutcome>), PolicyCoordinatorError> {
-    let (root, read_root) = open_policy_workspace_root(root)?;
+    tree_project: Option<Arc<dyn Project>>,
+) -> Result<(PreparedPolicyRoots, WorkspaceRoot, Vec<InputOutcome>), PolicyCoordinatorError> {
+    let (roots, read_root) = match tree_project {
+        Some(project) => open_tree_policy_workspace_root(root, project)?,
+        None => {
+            let (root, workspace) = open_policy_workspace_root(root)?;
+            (
+                PreparedPolicyRoots {
+                    repository: root.clone(),
+                    workspace: root,
+                },
+                workspace,
+            )
+        }
+    };
     let mut inputs = Vec::with_capacity(policy_inputs.len());
     for input in policy_inputs {
         check_policy_cancellation(cancellation)?;
@@ -9168,7 +11684,7 @@ fn prepare_policy_inputs(
         });
     }
     exclude_duplicate_policy_ids(&mut inputs)?;
-    Ok((root, read_root, inputs))
+    Ok((roots, read_root, inputs))
 }
 
 fn owned_policy_project(root: &Path) -> std::io::Result<FilesystemProject> {
@@ -9184,6 +11700,15 @@ fn owned_policy_project(root: &Path) -> std::io::Result<FilesystemProject> {
     let root = root.canonicalize()?.normalize();
     let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
     FilesystemProject::with_cached_listing(root, listing)
+}
+
+fn owned_policy_project_with_absence_window(
+    root: &Path,
+) -> std::io::Result<(
+    FilesystemProject,
+    brokk_bifrost_core::analyzer::project::ExactAbsenceAuthorityGuard,
+)> {
+    Ok(owned_policy_project(root)?.with_exact_absence_window())
 }
 
 fn check_policy_cancellation(
@@ -9682,6 +12207,7 @@ fn failed_run_with_diagnostic(
     budget: &PolicyBudget,
 ) -> Result<PolicyRun, PolicyCoordinatorError> {
     PolicyRun::try_new(
+        policy.definition().metadata.certainty_reason.as_deref(),
         policy.definition().metadata.id.clone(),
         policy.semantic_hash(),
         policy.definition().analysis.analysis_type(),
@@ -9699,35 +12225,7 @@ fn failed_run_with_diagnostic(
     })
 }
 
-/// A run's exit status.
-///
-/// The report verdict and its numeric gate, resolved together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicyReportStatus {
-    Clean,
-    Inconclusive,
-    Finding,
-    Unreliable,
-}
-
-impl PolicyReportStatus {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Clean => "clean",
-            Self::Inconclusive => "inconclusive",
-            Self::Finding => "finding",
-            Self::Unreliable => "unreliable",
-        }
-    }
-
-    pub const fn exit_status(self) -> u8 {
-        match self {
-            Self::Clean | Self::Inconclusive => POLICY_EXIT_CLEAN,
-            Self::Finding => POLICY_EXIT_FINDING,
-            Self::Unreliable => POLICY_EXIT_UNRELIABLE,
-        }
-    }
-}
+pub use brokk_bifrost_policy_api::PolicyReportStatus;
 
 /// `threshold_exceeded` is the finding gate. The suppression gate is read off
 /// the report here rather than passed in, so it survives the audit-retention
@@ -9932,9 +12430,17 @@ fn requested_source_identity(path: &Path) -> PolicySourceIdentity {
     PolicySourceIdentity::new(path.to_string_lossy().replace('\\', "/"))
 }
 
+#[cfg(all(test, unix))]
+#[path = "coordinator/contained_liveness_tests.rs"]
+mod contained_liveness_tests;
+
 #[cfg(test)]
 #[path = "coordinator/request_boundaries_tests.rs"]
 mod request_boundaries_tests;
+
+#[cfg(test)]
+#[path = "coordinator/listing_reuse_tests.rs"]
+mod listing_reuse_tests;
 
 #[cfg(test)]
 #[path = "coordinator/activation_failure_tests.rs"]
@@ -10038,11 +12544,49 @@ pub fn assert_acceptance_hint_superset_for_test(
 }
 
 #[cfg(test)]
+#[path = "coordinator_selected_presence_tests.rs"]
+mod selected_presence_tests;
+
+#[cfg(test)]
 #[path = "coordinator_resident_selected_roots_tests.rs"]
 mod resident_selected_roots_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn owned_policy_project_authority_is_per_run_and_revoked() {
+        use brokk_bifrost_core::analyzer::project::Project;
+        let root = tempfile::tempdir().unwrap();
+        let (first, guard) = super::owned_policy_project_with_absence_window(root.path()).unwrap();
+        let retained = first.clone();
+        let first_authority = retained.exact_absence_authority().unwrap();
+        drop(guard);
+        assert!(!first_authority.is_live());
+        assert!(retained.exact_absence_authority().is_none());
+        let (next, _guard) = super::owned_policy_project_with_absence_window(root.path()).unwrap();
+        let next_authority = next.exact_absence_authority().unwrap();
+        assert!(!first_authority.same_window(&next_authority));
+    }
+
+    #[test]
+    fn policy_panic_attribution_preserves_existing_payload() {
+        let payload = std::panic::catch_unwind(|| {
+            super::attribute_policy_panic("outer", || {
+                super::attribute_policy_panic("inner", || panic!("deep evaluator panic"))
+            })
+        })
+        .expect_err("panic must propagate");
+        let policy = payload
+            .downcast_ref::<brokk_bifrost_core::panic_report::PolicyPanic>()
+            .unwrap();
+        assert_eq!(policy.policy_id, "inner");
+        assert_eq!(policy.message, "deep evaluator panic");
+        assert_eq!(
+            brokk_bifrost_core::panic_report::panic_payload_message(payload.as_ref()),
+            "policy `inner` panicked: deep evaluator panic"
+        );
+    }
+
     use crate::PolicyRunScopeKind;
     use brokk_bifrost_test_macros::hardwon;
     use std::collections::HashSet;
@@ -10068,6 +12612,228 @@ mod tests {
         PRIVATE_POLICY_SUPPRESSION_PATH,
     };
     use crate::write_policy_json;
+
+    /// A rendezvous with a bounded wait, so a run that never uses the bounded
+    /// worker pool fails its test instead of hanging.
+    struct ProbeRendezvous {
+        arrived: std::sync::Mutex<usize>,
+        released: std::sync::Condvar,
+        expected: usize,
+        timeout: std::time::Duration,
+    }
+
+    impl ProbeRendezvous {
+        fn new(expected: usize) -> Self {
+            Self {
+                arrived: std::sync::Mutex::new(0),
+                released: std::sync::Condvar::new(),
+                expected,
+                timeout: std::time::Duration::from_secs(20),
+            }
+        }
+
+        fn wait(&self) -> bool {
+            let mut arrived = self.arrived.lock().expect("rendezvous poisoned");
+            *arrived += 1;
+            if *arrived >= self.expected {
+                self.released.notify_all();
+                return true;
+            }
+            let deadline = std::time::Instant::now() + self.timeout;
+            while *arrived < self.expected {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (guard, _) = self
+                    .released
+                    .wait_timeout(arrived, remaining)
+                    .expect("rendezvous poisoned");
+                arrived = guard;
+            }
+            true
+        }
+    }
+
+    /// #14874: every policy evaluation worker exposes the run's deadline as
+    /// the ambient query cancellation, so the analyzer reads that cannot take
+    /// a token still stop on it.
+    #[test]
+    fn policy_evaluation_workers_observe_the_runs_ambient_cancellation_token() {
+        let _parallelism = crate::parallel::test_parallelism(2);
+        assert_eq!(crate::parallel::policy_evaluation_parallelism(), 2);
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"ambient_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", "pub fn target() {}\npub fn helper() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let sources = [
+            PolicyEvaluationInput::embedded(
+                PolicySourceIdentity::new("policies/a.rqlp"),
+                r#"(policy :schema-version 1 :id "test.probe-a" :name "A" :message "target" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (function :name "target")))))"#,
+            ),
+            PolicyEvaluationInput::embedded(
+                PolicySourceIdentity::new("policies/b.rqlp"),
+                r#"(policy :schema-version 1 :id "test.probe-b" :name "B" :message "helper" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (function :name "helper")))))"#,
+            ),
+        ];
+        let token = CancellationToken::default();
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rendezvous = Arc::new(ProbeRendezvous::new(2));
+        let observed = Arc::clone(&observations);
+        let sink = Arc::clone(&rendezvous);
+        let _probe = super::install_policy_evaluation_probe(
+            &token,
+            Arc::new(move || {
+                let ambient =
+                    brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation();
+                observed
+                    .lock()
+                    .expect("observations poisoned")
+                    .push((ambient, std::thread::current().id()));
+                assert!(
+                    sink.wait(),
+                    "both bounded policy workers must reach the probe"
+                );
+            }),
+        );
+        let outcome = evaluate_policy_inputs_with_analyzer(
+            project.root(),
+            &sources,
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &evaluation_options(),
+            Some(&token),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        );
+        let outcome = outcome.expect("the probe policies evaluate");
+        assert_eq!(outcome.report().runs().len(), 2);
+        let observed = observations.lock().expect("observations poisoned").clone();
+        assert_eq!(
+            observed.len(),
+            2,
+            "each policy evaluation site observes the run: {observed:?}"
+        );
+        assert_ne!(
+            observed[0].1, observed[1].1,
+            "the bounded worker pool evaluates the two policies on two workers"
+        );
+        token.cancel();
+        for (ambient, _) in &observed {
+            let ambient = ambient
+                .as_ref()
+                .expect("the run's token must be ambient on every worker");
+            assert!(
+                ambient.is_cancelled(),
+                "the ambient token is the run's token"
+            );
+        }
+    }
+
+    #[test]
+    fn build_progress_phase_names_the_language_and_phase() {
+        use brokk_bifrost_analysis::analyzer::{BuildProgressEvent, BuildProgressPhase};
+        let event = BuildProgressEvent {
+            language: Language::Rust,
+            phase: BuildProgressPhase::Parse,
+            completed: 4,
+            total: 10,
+            file: None,
+        };
+        assert_eq!(
+            build_progress_phase(&event),
+            "building the policy analyzer: parsing Rust (4 of 10)"
+        );
+    }
+
+    #[hardwon(
+        "#15413: a policy scan a host stops mid-run must say whether it was building or which policy it was evaluating"
+    )]
+    #[test]
+    fn policy_run_progress_publishes_started_and_finished_policies() {
+        let phases = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&phases);
+        let cancellation = CancellationToken::new().with_phase_sink(move |phase| {
+            sink.lock()
+                .expect("test phase sink lock poisoned")
+                .push(phase.to_owned());
+        });
+        let outer = cancellation.enter_phase("evaluating 2 policies with 1 workers");
+        let progress = PolicyRunProgress::new(
+            &cancellation,
+            Some(&outer),
+            "evaluating 2 policies with 1 workers".to_owned(),
+            2,
+        );
+        let first = PolicyId::new("test.first").expect("valid policy id");
+        let second = PolicyId::new("test.second").expect("valid policy id");
+        progress.started(0, &first);
+        progress.finished(&first, Duration::from_millis(1234));
+        progress.started(1, &second);
+        drop(outer);
+        let phases = phases.lock().expect("test phase sink lock poisoned");
+        assert!(
+            phases
+                .iter()
+                .any(|phase| { phase == "evaluating policy 1 of 2: `test.first` (0 complete)" }),
+            "{phases:?}"
+        );
+        assert!(
+            phases
+                .iter()
+                .any(|phase| { phase == "finished policy `test.first` in 1.2s (1 of 2 complete)" }),
+            "{phases:?}"
+        );
+        assert!(
+            phases
+                .iter()
+                .any(|phase| { phase == "evaluating policy 2 of 2: `test.second` (1 complete)" }),
+            "{phases:?}"
+        );
+    }
+
+    #[test]
+    fn policy_run_progress_keeps_a_nested_phase() {
+        let phases = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&phases);
+        let cancellation = CancellationToken::new().with_phase_sink(move |phase| {
+            sink.lock()
+                .expect("test phase sink lock poisoned")
+                .push(phase.to_owned());
+        });
+        let outer = cancellation.enter_phase("evaluating 1 policies with 1 workers");
+        let progress = PolicyRunProgress::new(
+            &cancellation,
+            Some(&outer),
+            "evaluating 1 policies with 1 workers".to_owned(),
+            1,
+        );
+        let policy = PolicyId::new("test.nested").expect("valid policy id");
+        {
+            let _nested = cancellation.enter_phase("policy-specific detail");
+            progress.started(0, &policy);
+            let phases = phases.lock().expect("test phase sink lock poisoned");
+            assert!(
+                !phases
+                    .iter()
+                    .any(|phase| phase.starts_with("evaluating policy ")),
+                "a nested phase must not be overwritten: {phases:?}"
+            );
+        }
+        // Dropping the nested guard restores the batch's phase, so the next
+        // event is published against it again.
+        progress.started(0, &policy);
+        let phases = phases.lock().expect("test phase sink lock poisoned");
+        assert!(
+            phases
+                .iter()
+                .any(|phase| { phase == "evaluating policy 1 of 1: `test.nested` (0 complete)" }),
+            "a recovered batch phase must name the policy: {phases:?}"
+        );
+    }
 
     #[test]
     fn t5_session_release_coverage_matches_whole_release_active_set_and_policy_findings() {
@@ -10333,7 +13099,11 @@ mod tests {
             workspace
         };
         let row_ids = |workspace: &WorkspaceAnalyzer| {
-            let conn = workspace.store().unwrap().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             // Source products are keyed independently of A. The same row IDs
             // must survive a host rotation, including existing Rust summaries.
             [
@@ -10397,6 +13167,7 @@ mod tests {
                         controls: Vec::new(),
                         limits: Default::default(),
                         evidence: vec![SemanticModelActivationEvidence {
+                            authored_block: None,
                             language: "rust".into(),
                             ecosystem: "cargo".into(),
                             package: None,
@@ -10573,7 +13344,11 @@ mod tests {
             &root, &inputs, &before, &flow, &options, None, &budget,
         )
         .unwrap();
-        let conn = before.store().unwrap().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            before.store().unwrap().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         let rows: i64 = conn
             .query_row("SELECT count(*) FROM policy_evaluations", [], |r| r.get(0))
             .unwrap();
@@ -10716,16 +13491,16 @@ mod tests {
         let selected_set =
             |snapshots: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots| {
                 let snapshot = &snapshots["rust"];
-                store.read_conn().unwrap().query_row("SELECT set_id FROM dependency_evidence_selections WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3", (snapshot.workspace_id.as_str(), snapshot.generation.get(), snapshot.revision), |row| row.get::<_, i64>(0)).unwrap()
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).read_conn().unwrap().query_row("SELECT set_id FROM dependency_evidence_selections WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3", (snapshot.workspace_id.as_str(), snapshot.generation.get(), snapshot.revision), |row| row.get::<_, i64>(0)).unwrap()
             };
         let fingerprint =
             |snapshots: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots| {
                 use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
-                    SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
+                    SelectedMountInventoryOpenOutcome, SelectedResolutionLanguage,
                 };
                 let snapshot = &snapshots["rust"];
                 match store
-                    .open_selected_resolution_mount_inventory_with_content_mounts(
+                    .open_selected_mount_inventory_with_content_mounts(
                         &snapshot.workspace_id,
                         snapshots,
                         &[SelectedResolutionLanguage::new("rust", Language::Rust)],
@@ -10735,9 +13510,7 @@ mod tests {
                     )
                     .unwrap()
                 {
-                    SelectedResolutionMountInventoryOutcome::Ready(inventory) => {
-                        inventory.fingerprint()
-                    }
+                    SelectedMountInventoryOpenOutcome::Ready(inventory) => inventory.fingerprint(),
                     _ => panic!("probe inventory unavailable"),
                 }
             };
@@ -10753,7 +13526,11 @@ mod tests {
             &root, &inputs, &before, &flow, &options, None, &budget,
         )
         .unwrap();
-        let conn = before.store().unwrap().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            before.store().unwrap().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         let rows: i64 = conn
             .query_row("SELECT count(*) FROM policy_evaluations", [], |r| r.get(0))
             .unwrap();
@@ -10789,7 +13566,7 @@ mod tests {
             &root, &inputs, &after, &flow, &options, None, &budget,
         )
         .unwrap();
-        let review = retained.incremental.as_ref().unwrap();
+        let review = retained.incremental().unwrap();
         assert_eq!(review.policies()[0].units_reused, 0);
         assert_eq!(review.policies()[0].units_recomputed, 1);
         assert_eq!(
@@ -10869,6 +13646,7 @@ mod tests {
         let snapshot = test_snapshot_from_compiled_pack(
             compiled,
             SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 package: Some(CatalogCoordinate {
@@ -10969,15 +13747,46 @@ mod tests {
     }
 
     #[test]
+    fn scoped_base_options_key_is_separate_and_whole_key_is_unchanged() {
+        let project = InlineTestProject::new()
+            .file("a.rs", "fn a() {}")
+            .file("b.rs", "fn b() {}")
+            .file("ignored.rs", "fn ignored() {}")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let key = base_evaluation_key(
+            &evaluation_options(),
+            None,
+            WorkspaceUnitInputs::of(&workspace, None, None),
+        );
+        let whole = with_base_source_selection(key.clone(), None);
+        assert_eq!(
+            whole.options_digest,
+            "7c90ad3a136c44e8d20b4aa7a08a79b272384ad6e92035720929bdc19e9e54cb"
+        );
+        let all = ["a.rs", "b.rs", "ignored.rs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let ignored = [PathBuf::from("ignored.rs")].into_iter().collect();
+        let all = with_base_source_selection(key.clone(), Some(&all));
+        let ignored = with_base_source_selection(key, Some(&ignored));
+        assert_ne!(whole.options_digest, all.options_digest);
+        assert_ne!(whole.options_digest, ignored.options_digest);
+        assert_ne!(all.options_digest, ignored.options_digest);
+    }
+
+    #[test]
     #[hardwon(
         "#4994: base evaluation rows failed the completion CHECK for newer completion labels"
     )]
     fn every_policy_completion_round_trips_through_the_store_writer() {
         use crate::finding::PolicyCapability;
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("policy-cache.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store =
+            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_persistent(&path)
+                .unwrap();
         let digest = "a".repeat(64);
         let key = PolicyEvaluationRowKey {
             base_tree_oid: "b".repeat(40),
@@ -11060,7 +13869,9 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store =
+            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_persistent(&path)
+                .unwrap();
         let loaded = store
             .policy_evaluation_for_key(&key, &[0; 32])
             .unwrap()
@@ -11157,9 +13968,11 @@ mod tests {
                 Some(&replay_evidence(
                     PolicyBatchBudget::default(),
                     PolicyRegistryLimits::default(),
-                    certified_source_census(&workspace, &subtree).unwrap(),
+                    certified_source_census(&workspace, &subtree, None).unwrap(),
                 )),
                 ReuseVerdict::Content,
+                None,
+                "base",
                 &[],
                 None,
                 None,
@@ -11170,6 +13983,7 @@ mod tests {
             assert!(!row.policies[0].qualified);
             assert!(row.policies[0].identities.is_empty());
             store.publish_evaluation(
+                "base",
                 &admit(
                     brokk_bifrost_analysis::analyzer::reuse_verdict::CapBinding::Unbound,
                     row.clone(),
@@ -11232,9 +14046,11 @@ mod tests {
                     Some(&replay_evidence(
                         PolicyBatchBudget::default(),
                         PolicyRegistryLimits::default(),
-                        certified_source_census(&workspace, &subtree).unwrap()
+                        certified_source_census(&workspace, &subtree, None).unwrap()
                     )),
                     ReuseVerdict::Content,
+                    None,
+                    "base",
                     &[],
                     None,
                     None,
@@ -11260,7 +14076,8 @@ mod tests {
         let fast = PolicyId::new("test.fast").unwrap();
         // A zero deadline has passed before the evaluation's first
         // cancellation check, which the public map refuses as a request.
-        let deadlines = PolicyDeadlines(BTreeMap::from([(slow.as_str().to_string(), 0)]));
+        let deadlines =
+            PolicyDeadlines::from_unchecked(BTreeMap::from([(slow.as_str().to_string(), 0)]));
 
         let outcome = evaluate_policy_inputs(
             workspace.path(),
@@ -11284,6 +14101,12 @@ mod tests {
             PolicyRunCompletion::Inconclusive { reasons, .. }
                 if reasons == &[PolicyIncompleteReason::RuleDeadlineExceeded]
         ));
+        let completion = serde_json::to_value(run(&slow).completion()).unwrap();
+        assert_eq!(completion["gap_sites"]["items"][0]["scope"], "run");
+        assert_eq!(
+            completion["gap_sites"]["items"][0]["reason"],
+            "rule_deadline_exceeded"
+        );
         assert_eq!(run(&fast).completion(), &PolicyRunCompletion::Complete);
         assert_eq!(run(&fast).findings().len(), 1);
         let execution = outcome.report().execution();
@@ -11470,8 +14293,10 @@ mod tests {
         for policy in ["test.match", "test.typestate", "test.reach"] {
             for deadline_ms in [0, 2, 20] {
                 let workspace = make_workspace();
-                let deadlines =
-                    PolicyDeadlines(BTreeMap::from([(policy.to_string(), deadline_ms)]));
+                let deadlines = PolicyDeadlines::from_unchecked(BTreeMap::from([(
+                    policy.to_string(),
+                    deadline_ms,
+                )]));
                 let first = evaluate_policy_inputs(
                     workspace.path(),
                     &sources,
@@ -11632,7 +14457,8 @@ mod tests {
         });
         let slow = PolicyId::new("test.slow").unwrap();
         let fast = PolicyId::new("test.fast").unwrap();
-        let deadlines = PolicyDeadlines(BTreeMap::from([(slow.as_str().to_string(), 0)]));
+        let deadlines =
+            PolicyDeadlines::from_unchecked(BTreeMap::from([(slow.as_str().to_string(), 0)]));
 
         let timed_out = evaluate_policy_inputs(
             workspace.path(),
@@ -11851,7 +14677,8 @@ mod tests {
         }
         let policies = registry.policies().collect::<Vec<_>>();
         let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
-        let root_memo = brokk_bifrost_rql::TypeFlowRootMemo::default();
+        let root_memo =
+            brokk_bifrost_rql_api::structural::search::root_memo::TypeFlowRootMemo::default();
         let taint = ProductionTaintPolicyEvaluator::default();
         let evaluator = DefaultPolicyEvaluator::new();
         let workspace_files = workspace.analyzer().analyzed_files();
@@ -12038,21 +14865,73 @@ mod tests {
             "def target():\n    return 1\n",
         )
         .unwrap();
-        let sources = [PolicyEvaluationInput::embedded(
-            PolicySourceIdentity::new("one.rqlp"),
-            r#"(policy :schema-version 1 :id "test.one-owner" :name "Target"
+        let source = r#"(policy :schema-version 1 :id "test.one-owner" :name "Target"
                 :message "Target" :severity warning
                 :analysis (analysis :type match :selector
-                  (rql :schema-version 1 (language python (function :name "target")))))"#,
+                  (rql :schema-version 1 (language python (function :name "target")))))"#;
+        let sources = [PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("one.rqlp"),
+            source,
         )];
         // map_bounded executes a one-item batch on the caller's thread.
-        let (outcome, installations) = brokk_bifrost_analysis::analyzer::i_analyzer::with_policy_completion_install_counter_for_test(|| {
+        let (outcome, installations) = brokk_bifrost_analysis::analyzer::i_analyzer::with_policy_completion_install_counts_for_test(|| {
             evaluate_policy_inputs(workspace.path(), &sources, &evaluation_options(),
                 &Default::default(), &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests()).unwrap()
         });
-        assert_eq!(installations, 1, "coordinator must not add another owner");
+        assert_eq!(
+            installations.evaluations, 1,
+            "coordinator must use one policy owner"
+        );
+        assert!(
+            installations.quiet > 0,
+            "C1 must exercise a private verifier owner"
+        );
+        assert_eq!(
+            installations.total,
+            installations.evaluations + installations.quiet,
+            "unexpected owner installation"
+        );
         assert_eq!(outcome.report().runs().len(), 1);
         assert!(outcome.report().runs()[0].completion().is_complete());
+
+        // Exercise the same source through the direct public evaluator. Both
+        // routes own one policy and isolate C1's quiet verification.
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("target.py", "def target():\n    return 1\n")
+            .build();
+        let direct_workspace = fixture.certified_workspace_analyzer(Default::default());
+        let policy = crate::test_support::load_match_policy(source);
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let context = PolicyEvaluationContext {
+            acceptance_hint: None,
+            analyzer: direct_workspace.analyzer(),
+            workspace: Some(&direct_workspace),
+            flow_state: &flow,
+            root_memo: None,
+            cancellation: None,
+            cvss_overlays: &[],
+            organizational_risk: &[],
+            incremental: None,
+            identifier_typos: None,
+        };
+        let (direct, direct_counts) = brokk_bifrost_analysis::analyzer::i_analyzer::with_policy_completion_install_counts_for_test(|| {
+            DefaultPolicyEvaluator::new().evaluate(&policy, &context, &mut PolicyBudget::default()).unwrap()
+        });
+        assert_eq!(direct_counts.evaluations, installations.evaluations);
+        assert!(
+            direct_counts.quiet > 0,
+            "direct C1 must exercise a private verifier owner"
+        );
+        assert_eq!(
+            direct_counts.total,
+            direct_counts.evaluations + direct_counts.quiet,
+            "unexpected direct owner installation"
+        );
+        assert!(direct.completion().is_complete());
+        assert_eq!(
+            direct.findings().len(),
+            outcome.report().runs()[0].findings().len()
+        );
     }
 
     #[test]
@@ -12088,7 +14967,8 @@ mod tests {
         )
         .unwrap();
         let mut failing_options = options.clone();
-        failing_options.store_error_probe = Some(PolicyId::new("test.alpha").unwrap());
+        failing_options =
+            failing_options.with_store_error_probe(PolicyId::new("test.alpha").unwrap());
         let failed = evaluate_policy_inputs(
             workspace.path(),
             &sources,
@@ -12183,6 +15063,14 @@ mod tests {
         };
 
         let activation = WorkspacePacksActivation {
+            release_bundle_witness: None,
+            activation_read: SemanticModelActivationRead::for_test(
+                None,
+                SemanticModelOverlayStatus::Unavailable {
+                    reason: "generated artifact failed validation".to_owned(),
+                    budget: None,
+                },
+            ),
             ecosystems: vec![DependencyPackEcosystem::Jvm],
             workspace_models: Vec::new(),
             registration_evidence: Vec::new(),
@@ -12226,7 +15114,8 @@ mod tests {
             json!([{
                 "pack": "jdk:21.0.8",
                 "status": "rejected",
-                "reason": "catalog.install: generated artifact failed validation"
+                "reason": "catalog.install: generated artifact failed validation",
+                "summary_matches_complete": true
             }])
         );
     }
@@ -12289,6 +15178,14 @@ mod tests {
         );
         let missing_reason = rust.not_installed_reason();
         let activation = WorkspacePacksActivation {
+            release_bundle_witness: None,
+            activation_read: SemanticModelActivationRead::for_test(
+                None,
+                SemanticModelOverlayStatus::Unavailable {
+                    reason: "declared standard-library packs could not be prepared".to_owned(),
+                    budget: None,
+                },
+            ),
             ecosystems: vec![
                 DependencyPackEcosystem::Python,
                 DependencyPackEcosystem::Composer,
@@ -12353,23 +15250,27 @@ mod tests {
                 {
                     "pack": "bifrost.php-builtin",
                     "status": "rejected",
-                    "reason": "php: the workspace declares no PHP version"
+                    "reason": "php: the workspace declares no PHP version",
+                    "summary_matches_complete": true
                 },
                 {
                     "pack": "bifrost.python-stdlib",
                     "status": "version_mismatch",
-                    "reason": "python: pack bifrost.python-stdlib requires cpython >=3.10.0, <3.15.0"
+                    "reason": "python: pack bifrost.python-stdlib requires cpython >=3.10.0, <3.15.0",
+                    "summary_matches_complete": true
                 },
                 {
                     "pack": "bifrost.rust-stdlib",
                     "status": "missing",
-                    "reason": format!("rust: {missing_reason}")
+                    "reason": format!("rust: {missing_reason}"),
+                    "summary_matches_complete": true
                 },
                 {
                     "pack": "node:fs",
                     "status": "missing",
                     "reason": "javascript: the workspace imports the Node built-in module `fs`, \
-                               and no active semantic pack declares it"
+                               and no active semantic pack declares it",
+                    "summary_matches_complete": true
                 }
             ])
         );
@@ -12552,26 +15453,33 @@ mod tests {
     }
 
     fn intrinsic_summary_activation() -> SummaryActivationFixture {
+        intrinsic_models_activation(&[REVIEW_SUMMARY_MODEL])
+    }
+
+    /// Activate each Go model in `models` as an embedded intrinsic pack.
+    fn intrinsic_models_activation(models: &[&str]) -> SummaryActivationFixture {
         let project = summary_project(false);
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-        let pack = compile_source(
-            SourceFormat::Json,
-            REVIEW_SUMMARY_MODEL.as_bytes(),
-            &CompilerOptions::default(),
-        )
-        .unwrap_or_else(|diagnostics| panic!("summary model must compile: {diagnostics:#?}"));
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default())
             .expect("ephemeral summary catalog");
-        catalog
-            .register_session_pack(
-                &pack,
-                &SessionPackSource {
-                    kind: SessionPackSourceKind::Embedded,
-                    source_id: "test:intrinsic-review-summary".to_owned(),
-                },
+        for (index, model) in models.iter().enumerate() {
+            let pack = compile_source(
+                SourceFormat::Json,
+                model.as_bytes(),
+                &CompilerOptions::default(),
             )
-            .expect("intrinsic summary pack registers");
-        let runtime = acquire_active_semantic_models(
+            .unwrap_or_else(|diagnostics| panic!("model must compile: {diagnostics:#?}"));
+            catalog
+                .register_session_pack(
+                    &pack,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::Embedded,
+                        source_id: format!("test:intrinsic-review-model-{index}"),
+                    },
+                )
+                .expect("intrinsic pack registers");
+        }
+        let (runtime, activation_read) = brokk_bifrost_analysis::analyzer::semantic_model::acquire_active_semantic_models_with_read(
             workspace.analyzer(),
             &catalog,
             None,
@@ -12583,6 +15491,7 @@ mod tests {
                     .parse()
                     .expect("crate version is semver"),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "go".to_owned(),
                     ecosystem: "go".to_owned(),
                     package: None,
@@ -12607,6 +15516,8 @@ mod tests {
             _catalog: Some(catalog),
             workspace,
             activation: WorkspacePacksActivation {
+                release_bundle_witness: None,
+                activation_read,
                 ecosystems: Vec::new(),
                 workspace_models: Vec::new(),
                 registration_evidence: Vec::new(),
@@ -12790,7 +15701,7 @@ pub fn run() {
         let policy_id = PolicyId::new("test.prepared").unwrap();
         // Unit reuse off: each run prepares and evaluates the policy itself.
         let evaluate = |deadline_ms: Option<u64>| {
-            let deadlines = PolicyDeadlines(
+            let deadlines = PolicyDeadlines::from_unchecked(
                 deadline_ms
                     .map(|deadline| (policy_id.as_str().to_string(), deadline))
                     .into_iter()
@@ -12853,6 +15764,126 @@ pub fn run() {
             std::slice::from_ref(&policy_id)
         );
         assert_eq!(outcome.exit_status(), POLICY_EXIT_UNRELIABLE);
+    }
+
+    #[test]
+    #[hardwon("#18457: dirty configuration results published under committed HEAD")]
+    fn dirty_configuration_does_not_publish_head() {
+        let mut modes = vec![
+            "edited",
+            "untracked",
+            "deleted",
+            "assume",
+            "skip",
+            "clean",
+            "ignored",
+        ];
+        if cfg!(unix) {
+            modes.push("symlink");
+        }
+        for mode in modes {
+            let root = tempfile::tempdir().unwrap();
+            init_git_workspace(root.path());
+            fs::write(root.path().join("app.py"), "def f(): pass\n").unwrap();
+            let policy = r#"(policy :schema-version 1 :id "test.config" :name "Config" :message "Config" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (configuration-facts :format json :node-kind member :key "danger"))))"#;
+            write_policy(root.path(), "policies/config.rqlp", policy);
+            let path = root.path().join("settings.json");
+            if mode == "symlink" {
+                fs::write(root.path().join("target.data"), r#"{"danger":true}"#).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("target.data", &path).unwrap();
+            } else if mode != "untracked" {
+                fs::write(
+                    &path,
+                    if mode == "deleted" {
+                        r#"{"danger":true}"#
+                    } else {
+                        r#"{"safe":true}"#
+                    },
+                )
+                .unwrap();
+            }
+            commit_everything(root.path(), "base");
+            if mode == "deleted" {
+                fs::remove_file(&path).unwrap();
+            } else if mode == "ignored" {
+                fs::write(root.path().join(".git/info/exclude"), "ignored.json\n").unwrap();
+                fs::write(root.path().join("ignored.json"), r#"{"danger":true}"#).unwrap();
+            } else if mode != "clean" && mode != "symlink" {
+                if mode == "assume" {
+                    run_git(
+                        root.path(),
+                        &["update-index", "--assume-unchanged", "settings.json"],
+                    );
+                } else if mode == "skip" {
+                    run_git(
+                        root.path(),
+                        &["update-index", "--skip-worktree", "settings.json"],
+                    );
+                }
+                fs::write(&path, r#"{"danger":true}"#).unwrap();
+            }
+            let options = evaluation_options();
+            let outcome = evaluate_policy_files_with_limits(
+                root.path(),
+                &[PathBuf::from("policies/config.rqlp")],
+                &options,
+                PolicyBatchBudget::default(),
+                PolicyRegistryLimits::default(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let findings = outcome.report().runs()[0].findings().len();
+            assert_eq!(
+                findings,
+                if matches!(mode, "deleted" | "clean" | "ignored") {
+                    0
+                } else {
+                    1
+                },
+                "{mode}: {:?}",
+                outcome.report().runs()
+            );
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                Arc::new(owned_policy_project(root.path()).unwrap()),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            let activation = activate_owned_policy_workspace(
+                root.path(),
+                &workspace,
+                None,
+                &CancellationToken::default(),
+            )
+            .unwrap();
+            let models = ready_policy_semantic_model_snapshot(activation.as_ref());
+            let inputs = WorkspaceUnitInputs::of(&workspace, models.as_deref(), None);
+            let revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
+            let key = PolicyEvaluationRowKey {
+                base_tree_oid: revision.tree_id().to_string(),
+                ..base_evaluation_key(&options, None, inputs)
+            };
+            let row = workspace
+                .store()
+                .unwrap()
+                .policy_evaluation_for_key(&key, &[0; 32])
+                .unwrap();
+            assert_eq!(row.is_some(), matches!(mode, "clean" | "ignored"), "{mode}");
+            if mode == "edited" {
+                let diff = evaluate_policy_files_with_limits(
+                    root.path(),
+                    &[PathBuf::from("policies/config.rqlp")],
+                    &options.clone().with_diff_base("HEAD".to_owned()),
+                    PolicyBatchBudget::default(),
+                    PolicyRegistryLimits::default(),
+                    &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+                )
+                .unwrap();
+                let review = diff.report().diff().unwrap();
+                assert!(!review.degraded());
+                assert_eq!((review.new_count(), review.persisting_count()), (1, 0));
+            }
+        }
     }
 
     fn match_policy(policy_id: &str, name: &str) -> String {
@@ -13089,7 +16120,7 @@ pub fn run() {
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
         let report = SemanticModelActivationReport::default();
         let cases = [
-            ("absent", "not attempted", None),
+            ("absent", "not attempted", None, SemanticModelOverlayStatus::Pending { stage: brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelWarmStage::SelectedNotPublished, pending_acquisitions: Vec::new(), shipped_pack_acquisition: None }),
             (
                 "incomplete",
                 "incomplete",
@@ -13097,21 +16128,26 @@ pub fn run() {
                     usable: None,
                     report: report.clone(),
                 }),
+                SemanticModelOverlayStatus::Unavailable { reason: "semantic-model activation did not publish a complete overlay".to_owned(), budget: None },
             ),
             (
                 "cancelled",
                 "cancelled",
                 Some(SemanticModelRuntimeOutcome::Cancelled(report.clone())),
+                SemanticModelOverlayStatus::Unavailable { reason: "Semantic-model activation was cancelled; retry activation before relying on model-dependent answers.".to_owned(), budget: None },
             ),
             (
                 "unavailable",
                 "unavailable",
                 Some(SemanticModelRuntimeOutcome::Unavailable(report)),
+                SemanticModelOverlayStatus::Unavailable { reason: "semantic-model activation did not publish a complete overlay".to_owned(), budget: None },
             ),
         ];
 
-        for (label, message, runtime) in cases {
+        for (label, message, runtime, status) in cases {
             let activation = WorkspacePacksActivation {
+                release_bundle_witness: None,
+                activation_read: SemanticModelActivationRead::for_test(None, status),
                 ecosystems: Vec::new(),
                 workspace_models: Vec::new(),
                 registration_evidence: Vec::new(),
@@ -13322,7 +16358,7 @@ pub fn run() {
 
         let candidates = procedure_summary_candidate_declarations(
             analyzer,
-            &HashSet::from([String::from("run")]),
+            &BTreeMap::from([(String::from("rust"), HashSet::from([String::from("run")]))]),
         );
 
         assert!(
@@ -13805,10 +16841,27 @@ pub fn run() {
         let analyzer =
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("ephemeral workspace should build");
-        // Include the registry's entry and pre-commit cancellation checks, and
-        // the check before the policy starts, so this injection still reaches
-        // evaluation rather than registration or a policy never started.
-        let cancellation = CancellationToken::timeout_after_checks_for_test(12);
+        let preparation = CancellationToken::default();
+        assert!(matches!(
+            analyzer
+                .ensure_resolution_for_languages(
+                    &[Language::TypeScript],
+                    &preparation,
+                    &preparation
+                )
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        // The budget must land inside evaluation, after registration and the
+        // checks before the policy starts. Since #14874 the request's ambient
+        // token also guards the workspace listing reads performed during
+        // preparation, so those checks consume part of the budget. The
+        // merged workspace-inventory work consumes more of them: 22 stops
+        // during preparation and legitimately reports no run, 23 and 24 land
+        // at the evaluation boundary after the only policy completed, and the
+        // evaluation window now spans roughly 23..=36 for this fixture. 30
+        // lands inside it with the policy active.
+        let cancellation = CancellationToken::timeout_after_checks_for_test(30);
 
         let outcome = evaluate_policy_source(
             workspace.path(),
@@ -14810,6 +17863,68 @@ pub fn run() {
     }
 
     #[test]
+    fn deferred_resolution_diff_base_is_prepared_independently_of_head() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        init_git_workspace(workspace.path());
+        let path = workspace.path().join("app.ts");
+        fs::write(&path, "export function target() { return 1; }\n").unwrap();
+        write_policy(
+            workspace.path(),
+            "policies/diff.rqlp",
+            &match_policy("test.diff", "Diff test"),
+        );
+        commit_everything(workspace.path(), "base");
+        let base_oid = brokk_bifrost_core::gitblob::working_tree_file_oid(&path)
+            .unwrap()
+            .unwrap()
+            .to_string();
+        fs::write(&path, "export function target() { return 2; }\n").unwrap();
+        let head_oid = brokk_bifrost_core::gitblob::working_tree_file_oid(&path)
+            .unwrap()
+            .unwrap()
+            .to_string();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(workspace.path()).unwrap());
+        let head = WorkspaceAnalyzer::build_persisted(project, AnalyzerConfig::default()).unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            head.store().unwrap().as_ref(),
+        );
+        let initial = store.conn.execute(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM resolution_fragment_interiors",
+                [],
+                |r| r.get::<_, usize>(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(initial, 0);
+        let options = evaluation_options().with_diff_base("HEAD".to_owned());
+        let result = evaluate_policy_files_with_analyzer(
+            workspace.path(),
+            &[PathBuf::from("policies/diff.rqlp")],
+            &head,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &options,
+            None,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        assert!(!result.report().diff().expect("diff result").degraded());
+        for oid in [base_oid, head_oid.clone()] {
+            let count = store.conn.execute(move |conn| conn.query_row("SELECT count(*) FROM blobs b JOIN resolution_fragment_interiors i ON i.blob_id=b.id WHERE b.lang='typescript:ts' AND b.blob_oid=?1 AND i.publication_state='complete'", [oid], |r| r.get::<_, usize>(0)).unwrap());
+            assert!(
+                count > 0,
+                "both head and historical blobs require their own resolution"
+            );
+        }
+        let head_id =
+            brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(workspace.path())
+                .as_str()
+                .to_owned();
+        let selected = store.conn.execute(move |conn| conn.query_row("SELECT blob_oid FROM workspace_file_versions WHERE workspace_id=?1 AND rel_path='app.ts' AND valid_until IS NULL", [head_id], |r| r.get::<_, String>(0)).unwrap());
+        assert_eq!(selected, head_oid);
+    }
+
+    #[test]
     fn diff_base_gates_only_new_findings_and_reports_fixed() {
         let workspace = tempfile::tempdir().expect("workspace");
         init_git_workspace(workspace.path());
@@ -14929,6 +18044,31 @@ pub fn run() {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: a cold export whose projected analyzer omitted a committed language cannot certify a diff base"
+    )]
+    fn cold_export_with_omitted_language_cannot_certify_source_coverage() {
+        let root = tempfile::tempdir().unwrap();
+        init_git_workspace(root.path());
+        fs::write(root.path().join("app.ts"), "export function target() {}\n").unwrap();
+        fs::write(root.path().join("extra.py"), "def visible(): return 1\n").unwrap();
+        commit_everything(root.path(), "mixed base");
+        let revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
+        let project = || Arc::new(owned_policy_project(root.path()).unwrap());
+        let covered =
+            WorkspaceAnalyzer::build_persisted(project(), AnalyzerConfig::default()).unwrap();
+        assert!(committed_source_coverage(&covered, &revision).is_some());
+        let omitted = WorkspaceAnalyzer::build_persisted_for_languages(
+            project(),
+            AnalyzerConfig::default(),
+            &BTreeSet::from([Language::TypeScript]),
+        )
+        .unwrap();
+        assert!(committed_source_coverage(&omitted, &revision).is_none());
+    }
+
+    #[test]
+    #[hardwon("#14696: an old substrate diff-base row misses under the same v12 discriminator")]
     fn old_engine_retention_rows_remain_stored_but_miss_serving() {
         let root = tempfile::tempdir().unwrap();
         init_git_workspace(root.path());
@@ -15017,36 +18157,37 @@ pub fn run() {
         let diagnostics = serde_json::to_string(&vec![legacy.clone()]).unwrap();
         let new_key = current.clone();
         let old_epoch = old.engine_epoch.clone();
-        store.execute_selection_publication(move |conn| {
-            assert_eq!(
-                conn.execute(
-                    "UPDATE policy_evaluations SET engine_epoch = ?1
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .execute_selection_publication(move |conn| {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE policy_evaluations SET engine_epoch = ?1
                  WHERE base_tree_oid = ?2 AND options_digest = ?3
                    AND configuration_fingerprint = ?4 AND active_model_set_hash = ?5
                    AND engine_epoch = ?6",
-                    (
-                        &old_epoch,
-                        &new_key.base_tree_oid,
-                        &new_key.options_digest,
-                        &new_key.configuration_fingerprint,
-                        &new_key.active_model_set_hash,
-                        &new_key.engine_epoch
-                    ),
-                )
-                .unwrap(),
-                1
-            );
-            assert_eq!(
-                conn.execute(
-                    "UPDATE policy_evaluation_policies SET diagnostics = ?1
+                        (
+                            &old_epoch,
+                            &new_key.base_tree_oid,
+                            &new_key.options_digest,
+                            &new_key.configuration_fingerprint,
+                            &new_key.active_model_set_hash,
+                            &new_key.engine_epoch
+                        ),
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE policy_evaluation_policies SET diagnostics = ?1
                  WHERE evaluation_id IN
                    (SELECT evaluation_id FROM policy_evaluations WHERE engine_epoch = ?2)",
-                    (&diagnostics, &old_epoch),
-                )
-                .unwrap(),
-                1
-            );
-        });
+                        (&diagnostics, &old_epoch),
+                    )
+                    .unwrap(),
+                    1
+                );
+            });
         let stored_old = store
             .policy_evaluation_for_key(&old, &[0; 32])
             .unwrap()
@@ -15091,6 +18232,51 @@ pub fn run() {
                 .policies,
             stored_old.policies
         );
+        // Keep v12 and every input fixed except the policy substrate token.
+        // The previous-token key represents a head before the latest substrate change.
+        let previous_substrate = PolicyEvaluationRowKey {
+            base_tree_oid: current.base_tree_oid.clone(),
+            ..base_evaluation_key(
+                &options,
+                None,
+                inputs.with_previous_epoch(&workspace, models.as_deref()),
+            )
+        };
+        let current_epoch = current.engine_epoch.clone();
+        let previous_epoch = previous_substrate.engine_epoch.clone();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .execute_selection_publication(move |conn| {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE policy_evaluations SET engine_epoch=?1 WHERE engine_epoch=?2",
+                        (&previous_epoch, &current_epoch),
+                    )
+                    .unwrap(),
+                    1
+                );
+            });
+        assert!(
+            store
+                .policy_evaluation_for_key(&previous_substrate, &[0; 32])
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .policy_evaluation_for_key(&current, &[0; 32])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            evaluate().incremental().unwrap().base(),
+            IncrementalBaseState::Evaluated
+        );
+        assert!(
+            store
+                .policy_evaluation_for_key(&current, &[0; 32])
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -15111,7 +18297,8 @@ pub fn run() {
         commit_everything(workspace.path(), "base");
         // A zero deadline has passed before either evaluation's first
         // cancellation check; the public map refuses it as a request.
-        let deadlines = PolicyDeadlines(BTreeMap::from([("test.slow".to_string(), 0)]));
+        let deadlines =
+            PolicyDeadlines::from_unchecked(BTreeMap::from([("test.slow".to_string(), 0)]));
         let options = evaluation_options()
             .with_diff_base("HEAD".to_string())
             .with_policy_deadlines(deadlines);
@@ -15136,8 +18323,134 @@ pub fn run() {
     }
 
     #[test]
+    fn head_publication_refuses_folded_path_collision() {
+        let root = tempfile::tempdir().unwrap();
+        init_git_workspace(root.path());
+        fs::write(root.path().join("A.rs"), "fn upper() {}\n").unwrap();
+        let policy_path = PathBuf::from("policies/test.rqlp");
+        let source = match_policy("test.first", "First");
+        write_policy(root.path(), policy_path.to_str().unwrap(), &source);
+        commit_everything(root.path(), "base");
+        let options = evaluation_options().with_on_inconclusive(PolicyOnInconclusive::Pass);
+        let evaluate = || {
+            evaluate_policy_files_with_limits(
+                root.path(),
+                std::slice::from_ref(&policy_path),
+                &options,
+                PolicyBatchBudget::default(),
+                PolicyRegistryLimits::default(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap()
+        };
+        let check = |expected| {
+            let outcome = evaluate();
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                Arc::new(owned_policy_project(root.path()).unwrap()),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            let store = BatchUnitStore::of(Some(&workspace), None);
+            let catalogs = Arc::new(
+                TaintCatalogRegistry::new_for_workspace(
+                    root.path().to_path_buf(),
+                    CatalogRegistryLimits::default(),
+                )
+                .unwrap(),
+            );
+            let mut registry = PolicyRegistry::new_for_workspace(
+                root.path().to_path_buf(),
+                catalogs,
+                PolicyRegistryLimits::default(),
+            )
+            .unwrap();
+            registry
+                .register_policy_bytes_with_analyzer(
+                    PolicySourceIdentity::new(policy_path.to_str().unwrap()),
+                    source.as_bytes(),
+                    workspace.analyzer(),
+                )
+                .unwrap();
+            let policies = registry.policies().collect::<Vec<_>>();
+            let revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
+            let changed = ChangedFacts::between(&workspace, &workspace);
+            let activation = activate_owned_policy_workspace(
+                root.path(),
+                &workspace,
+                None,
+                &CancellationToken::default(),
+            )
+            .unwrap();
+            let models = ready_policy_semantic_model_snapshot(activation.as_ref());
+            let inputs = WorkspaceUnitInputs::of(&workspace, models.as_deref(), None);
+            let incremental = PolicyIncrementalContext::new(
+                store.units(),
+                &workspace,
+                &changed,
+                inputs,
+                IncrementalBaseState::Evaluated,
+                UnitSnapshots::of(workspace_snapshot(&workspace).unwrap()),
+            );
+            let key = PolicyEvaluationRowKey {
+                base_tree_oid: revision.tree_id().to_string(),
+                ..base_evaluation_key(&options, None, inputs)
+            };
+            assert_eq!(
+                head_evaluation_publication(
+                    root.path(),
+                    &workspace,
+                    &options,
+                    key,
+                    &incremental,
+                    outcome.report(),
+                    &policies,
+                    outcome.replay_evidence(),
+                    ReuseVerdict::Content,
+                    None,
+                    &[],
+                    None,
+                )
+                .is_some(),
+                expected
+            );
+        };
+        check(true);
+        let probe = root.path().join("CaseProbe");
+        fs::write(&probe, "probe").unwrap();
+        let case_sensitive = !root.path().join("caseprobe").exists();
+        fs::remove_file(&probe).unwrap();
+        if !case_sensitive {
+            eprintln!("skipping filesystem collision fixture on case-insensitive volume");
+            return;
+        }
+        fs::write(root.path().join("a.rs"), "fn lower() {}\n").unwrap();
+        commit_everything(root.path(), "collision");
+        let head_tree = resolve_revision_subtree(root.path(), "HEAD").unwrap();
+        let committed_paths = head_tree
+            .blobs()
+            .iter()
+            .map(|(path, _)| path.as_ref())
+            .collect::<Vec<_>>();
+        assert!(
+            committed_paths.contains(&"A.rs"),
+            "HEAD paths: {committed_paths:?}"
+        );
+        assert!(
+            committed_paths.contains(&"a.rs"),
+            "HEAD paths: {committed_paths:?}"
+        );
+        let (first, second) = committed_paths_fold_collision(committed_paths.iter().copied())
+            .expect("the committed fixture has a folded path collision");
+        assert_eq!(
+            HashSet::from([first, second]),
+            HashSet::from([PathBuf::from("A.rs"), PathBuf::from("a.rs"),])
+        );
+        check(false);
+    }
+
+    #[test]
     #[hardwon(
-        "#8856: byte-changing heads invalidated base keys and replay ignored per-record grants"
+        "#8856: replay ignored per-record grants; #13204: baseline rejected detail-only diagnostic folding"
     )]
     fn budget_independent_base_replay_certifies_each_record() {
         let root = tempfile::tempdir().unwrap();
@@ -15218,7 +18531,7 @@ pub fn run() {
         let policies = registry.policies().collect::<Vec<_>>();
         let first = &policies[..1];
         let revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
-        let census = certified_source_census(&workspace, &revision).unwrap();
+        let census = certified_source_census(&workspace, &revision, None).unwrap();
         assert_eq!(census.bytes, source.len() as u64);
         assert_eq!(census.files, 1);
         let changed = ChangedFacts::between(&workspace, &workspace);
@@ -15252,8 +18565,9 @@ pub fn run() {
                 &incremental,
                 outcome.report(),
                 policies,
-                outcome.replay_evidence.as_ref(),
+                outcome.replay_evidence(),
                 ReuseVerdict::Content,
+                None,
                 &[],
                 None,
             )
@@ -15297,7 +18611,82 @@ pub fn run() {
         };
         let complete = publication(&initial, first);
         assert_eq!(complete.evidence_complete, Some(true));
-        assert_eq!(complete.evidence.as_ref(), initial.replay_evidence.as_ref());
+        // #13204: detail-only diagnostic folding keeps both the live diff
+        // identities and the persisted base evidence exhaustive.
+        for entries_dropped in [false, true] {
+            let mut folded_run = initial.report().runs()[0].clone();
+            let mut diagnostics: crate::finding::PolicyDiagnostics = (0..3)
+                .map(|site| {
+                    PolicyDiagnostic::try_new_in_family(
+                        PolicyDiagnosticCode::EvaluationFailure,
+                        PolicyDiagnosticSeverity::Note,
+                        crate::finding::PolicyDiagnosticImpact::Advisory,
+                        "advisory family",
+                        format!("advisory at site {site}"),
+                        None,
+                        Vec::new(),
+                        crate::RelatedLocationOmissions::Known(0),
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+                .into();
+            assert!(crate::finding::normalize_policy_diagnostics_bounded(
+                &mut diagnostics,
+                2,
+            ));
+            if entries_dropped {
+                diagnostics.record_omitted_severity(PolicyDiagnosticSeverity::Note);
+            }
+            folded_run.replace_diagnostics(diagnostics, true);
+            folded_run.reflect_truncated_diagnostics();
+            assert!(folded_run.diagnostics_truncated());
+            let folded_report = PolicyReportDocument::try_new(
+                vec![PolicyRuleDescriptor::from_loaded(first[0])],
+                vec![folded_run],
+                Vec::new(),
+                false,
+                0,
+                None,
+            )
+            .unwrap();
+            let folded_row = head_evaluation_publication(
+                root.path(),
+                &workspace,
+                &options,
+                key.clone(),
+                &incremental,
+                &folded_report,
+                first,
+                initial.replay_evidence(),
+                ReuseVerdict::Content,
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+            assert_eq!(folded_row.evidence_complete, Some(!entries_dropped));
+            assert_eq!(folded_row.policies[0].qualified, !entries_dropped);
+            if entries_dropped {
+                assert!(folded_row.policies[0].identities.is_empty());
+            } else {
+                assert_eq!(
+                    folded_row.policies[0]
+                        .identities
+                        .iter()
+                        .collect::<HashSet<_>>(),
+                    complete.policies[0]
+                        .identities
+                        .iter()
+                        .collect::<HashSet<_>>()
+                );
+            }
+            store.publish_evaluation("base", &folded_row);
+            // A larger grant can reuse exhaustive evidence, but must reject
+            // a baseline whose whole diagnostic was lost.
+            assert_eq!(replays(first, batch(6), registry_limits), !entries_dropped);
+        }
+        assert_eq!(complete.evidence.as_ref(), initial.replay_evidence());
         assert_eq!(complete.policies[0].evidence, complete.evidence);
         let evidence_json: serde_json::Value =
             serde_json::from_str(&complete.evidence.as_ref().unwrap().effective_grant).unwrap();
@@ -15313,7 +18702,7 @@ pub fn run() {
         // #11321: aggregate maps must not be copied into each persisted child.
         let timed_options = options
             .clone()
-            .with_policy_deadlines(PolicyDeadlines(BTreeMap::from([
+            .with_policy_deadlines(PolicyDeadlines::from_unchecked(BTreeMap::from([
                 ("test.first".to_owned(), 100_000),
                 ("test.second".to_owned(), 100_000),
             ])));
@@ -15338,13 +18727,14 @@ pub fn run() {
             &incremental,
             paired.report(),
             &policies,
-            paired.replay_evidence.as_ref(),
+            paired.replay_evidence(),
             ReuseVerdict::Content,
+            None,
             &[],
             None,
         )
         .unwrap();
-        store.publish_evaluation(&paired_row);
+        store.publish_evaluation("base", &paired_row);
         let persisted = workspace
             .store()
             .unwrap()
@@ -15399,6 +18789,7 @@ pub fn run() {
                     row.policy_set_digest = policy_set_digest(&policies);
                 }
                 store.publish_evaluation(
+                    "base",
                     &admit(
                         brokk_bifrost_analysis::analyzer::reuse_verdict::CapBinding::Unbound,
                         row.clone(),
@@ -15435,6 +18826,7 @@ pub fn run() {
                 ..complete.evidence.clone().unwrap()
             });
             store.publish_evaluation(
+                "base",
                 &admit(
                     brokk_bifrost_analysis::analyzer::reuse_verdict::CapBinding::Unbound,
                     legacy.clone(),
@@ -15451,6 +18843,7 @@ pub fn run() {
                 ..complete.evidence.clone().unwrap()
             });
             store.publish_evaluation(
+                "base",
                 &admit(
                     brokk_bifrost_analysis::analyzer::reuse_verdict::CapBinding::Unbound,
                     legacy.clone(),
@@ -15487,6 +18880,27 @@ pub fn run() {
             batch(5),
             registry_limits
         ));
+        // A truncated result recorded with a narrower receiver grant must not
+        // be reused when the effective workspace grant is wider.
+        for dimension in ["receiver.summary_expansions", "receiver.resolution_rounds"] {
+            let mut narrower = capped.clone();
+            let mut grant: serde_json::Value =
+                serde_json::from_str(&narrower.effective_grant).unwrap();
+            let caps = if grant.get("effective_grant").is_some() {
+                &mut grant["effective_grant"]
+            } else {
+                &mut grant
+            };
+            let value = caps[dimension].as_u64().unwrap();
+            caps[dimension] = (value - 1).into();
+            narrower.effective_grant = grant.to_string();
+            assert!(!replay_grant_admits(
+                Some(&narrower),
+                false,
+                batch(5),
+                registry_limits
+            ));
+        }
         for other in [batch(4), batch(6)] {
             assert!(!replay_grant_admits(
                 Some(&capped),
@@ -15505,6 +18919,7 @@ pub fn run() {
         let mut legacy = complete.clone();
         legacy.evidence_complete = None;
         store.publish_evaluation(
+            "base",
             &admit(
                 brokk_bifrost_analysis::analyzer::reuse_verdict::CapBinding::Unbound,
                 legacy.clone(),
@@ -15545,6 +18960,7 @@ pub fn run() {
         // A clean full head seeds replay. The larger next commit has a
         // different effective row grant, while the base keeps its own grant.
         store.publish_evaluation(
+            "base",
             &admit(
                 brokk_bifrost_analysis::analyzer::reuse_verdict::CapBinding::Unbound,
                 complete.clone(),
@@ -15562,7 +18978,7 @@ pub fn run() {
         );
         fs::write(root.path().join("app.ts"), &head_source).unwrap();
         assert_eq!(
-            certified_source_census(&workspace, &revision),
+            certified_source_census(&workspace, &revision, None),
             Some(census),
             "census follows indexed bytes even when live metadata changes"
         );
@@ -15583,7 +18999,7 @@ pub fn run() {
             IncrementalBaseState::Reused
         );
         assert_eq!(loaded().evidence, before.evidence);
-        let head = check.replay_evidence.as_ref().unwrap();
+        let head = check.replay_evidence().unwrap();
         assert_eq!(head.census_bytes, head_source.len() as u64);
         assert_ne!(
             head.effective_grant,
@@ -15640,7 +19056,7 @@ pub fn run() {
         )
         .unwrap();
         let dirty = evaluate(&paths[..1], batch(4), registry_limits);
-        assert!(dirty.replay_evidence.is_none());
+        assert!(dirty.replay_evidence().is_none());
         let after = workspace
             .store()
             .unwrap()
@@ -15656,7 +19072,7 @@ pub fn run() {
         )
         .unwrap();
         let untracked = evaluate(&paths[..1], batch(4), registry_limits);
-        assert!(untracked.replay_evidence.is_none());
+        assert!(untracked.replay_evidence().is_none());
         assert_eq!(
             workspace
                 .store()
@@ -15668,42 +19084,6 @@ pub fn run() {
             before.evidence
         );
         fs::remove_file(root.path().join("untracked.ts")).unwrap();
-        let project: Arc<dyn Project> = Arc::new(owned_policy_project(root.path()).unwrap());
-        // The overlay is keyed by the project's canonical root, which differs from
-        // the raw temp path where `/var` is a symlink to `/private/var` (macOS).
-        let overlay_path = project.root().join("app.ts");
-        let overlay = Arc::new(brokk_bifrost_analysis::analyzer::OverlayProject::new(
-            project,
-        ));
-        // Even an overlay equal to an ODB blob is not certified as disk-backed.
-        assert!(overlay.set(overlay_path, head_source.clone()));
-        let overlay_workspace =
-            WorkspaceAnalyzer::build_persisted(overlay, AnalyzerConfig::default()).unwrap();
-        assert!(certified_source_census(&overlay_workspace, &head_revision).is_none());
-        assert!(
-            base_evaluation_publication(
-                &incremental,
-                key,
-                revision.tree_id(),
-                initial.report(),
-                first,
-                &PolicyDiffBaseline {
-                    requested_revision: "HEAD".to_string(),
-                    resolved_commit: revision.commit_id().to_string(),
-                    identities: HashMap::new(),
-                    unqualified_policies: Vec::new(),
-                    unreliable_detail: None,
-                    aggregate_unreliable: false
-                },
-                None,
-                ReuseVerdict::Content,
-                &[],
-                None,
-                None,
-            )
-            .map(Admitted::into_inner)
-            .is_none()
-        );
 
         // One failed language delegate must not certify the successful
         // delegate's partial inventory. Exercise a real stale-generation
@@ -15717,34 +19097,36 @@ pub fn run() {
         )
         .unwrap();
         let mixed_revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
-        let full_census = certified_source_census(&mixed, &mixed_revision).unwrap();
+        let full_census = certified_source_census(&mixed, &mixed_revision, None).unwrap();
         assert_eq!(full_census.files, 2);
         let mixed_store = mixed.store().unwrap();
-        let generation = mixed_store.execute_selection_publication(|conn| {
-            let generation: i64 = conn
-                .query_row(
-                    "SELECT generation FROM analysis_epochs WHERE lang = 'typescript:ts'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(
-                conn.execute(
-                    "UPDATE analysis_epochs SET generation = generation + 1
+        let generation =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(mixed_store.as_ref())
+                .execute_selection_publication(|conn| {
+                    let generation: i64 = conn
+                        .query_row(
+                            "SELECT generation FROM analysis_epochs WHERE lang = 'typescript:ts'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        conn.execute(
+                            "UPDATE analysis_epochs SET generation = generation + 1
                      WHERE lang = 'typescript:ts'",
-                    [],
-                )
-                .unwrap(),
-                1
-            );
-            generation
-        });
+                            [],
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    generation
+                });
         let failed_census = {
             let cancellation = CancellationToken::default();
             let enclosing = AnalyzerQueryScope::with_cancellation(mixed.analyzer(), &cancellation);
             let capture = AnalyzerQueryScope::capturing_read_incompleteness(mixed.analyzer());
             assert!(mixed.analyzer().active_query_cancellation().is_some());
-            let failed = certified_source_census(&mixed, &mixed_revision);
+            let failed = certified_source_census(&mixed, &mixed_revision, None);
             let partial_files = mixed.analyzer().analyzed_files();
             assert_eq!(partial_files.len(), 1, "{partial_files:?}");
             assert_eq!(partial_files[0].language(), Language::Python);
@@ -15773,18 +19155,19 @@ pub fn run() {
             assert!(mixed.analyzer().active_query_cancellation().is_some());
             failed
         };
-        mixed_store.execute_selection_publication(move |conn| {
-            assert_eq!(
-                conn.execute(
-                    "UPDATE analysis_epochs SET generation = ?1 WHERE lang = 'typescript:ts'",
-                    [generation],
-                )
-                .unwrap(),
-                1
-            );
-        });
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(mixed_store.as_ref())
+            .execute_selection_publication(move |conn| {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE analysis_epochs SET generation = ?1 WHERE lang = 'typescript:ts'",
+                        [generation],
+                    )
+                    .unwrap(),
+                    1
+                );
+            });
         assert_eq!(
-            certified_source_census(&mixed, &mixed_revision),
+            certified_source_census(&mixed, &mixed_revision, None),
             Some(full_census)
         );
         let recovered = evaluate(&paths[..1], batch(5), registry_limits);
@@ -15806,8 +19189,7 @@ pub fn run() {
         );
         assert_eq!(
             recovered
-                .replay_evidence
-                .as_ref()
+                .replay_evidence()
                 .map(|e| (e.census_files, e.census_bytes)),
             Some((full_census.files as u64, full_census.bytes))
         );
@@ -15830,8 +19212,10 @@ pub fn run() {
             recovered.report(),
             first,
             &recovered_baseline,
-            recovered.replay_evidence.as_ref(),
+            recovered.replay_evidence(),
             ReuseVerdict::Content,
+            None,
+            "base",
             &[],
             None,
             None,
@@ -15839,6 +19223,7 @@ pub fn run() {
         .map(Admitted::into_inner)
         .unwrap();
         mixed_units.publish_evaluation(
+            "base",
             &admit(
                 brokk_bifrost_analysis::analyzer::reuse_verdict::CapBinding::Unbound,
                 protected.clone(),
@@ -15862,6 +19247,8 @@ pub fn run() {
                 &recovered_baseline,
                 failed_evidence.as_ref(),
                 ReuseVerdict::Content,
+                None,
+                "base",
                 &[],
                 None,
                 None,
@@ -15882,6 +19269,186 @@ pub fn run() {
             after.policies, before.policies,
             "failed census cannot update any child"
         );
+    }
+
+    /// A committed Rust + undecided-C# workspace for the census and
+    /// listing-completeness tests.
+    fn undecided_csharp_census_fixture() -> (tempfile::TempDir, WorkspaceAnalyzer) {
+        let root = tempfile::tempdir().unwrap();
+        init_git_workspace(root.path());
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(
+            root.path().join("src/lib.rs"),
+            "pub fn compute() -> i32 {\n    23\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("Conditional.cs"),
+            "#if EARLY\nclass Hidden { }\n#else\nclass Visible { }\n#endif\n",
+        )
+        .unwrap();
+        commit_everything(root.path(), "base");
+        let workspace = WorkspaceAnalyzer::build_persisted(
+            Arc::new(owned_policy_project(root.path()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        (root, workspace)
+    }
+
+    /// The certified source census is the replay evidence a hosted run needs
+    /// for its budget grant. An unrelated undecided C# branch must not make it
+    /// fall back to live disk metadata (#16598): the file-path listing that
+    /// names the C# files is membership only.
+    #[test]
+    #[hardwon(
+        "#16598: an undecided C# #if made the certified source census fall back to disk metadata"
+    )]
+    fn certified_source_census_ignores_undecided_csharp_branch() {
+        let (root, workspace) = undecided_csharp_census_fixture();
+        let revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
+        let census = certified_source_census(&workspace, &revision, None)
+            .expect("a rust and csharp workspace with an undecided #if certifies its census");
+        assert_eq!(census.files, 2, "{census:?}");
+        assert_eq!(
+            census.bytes,
+            fs::metadata(root.path().join("src/lib.rs")).unwrap().len()
+                + fs::metadata(root.path().join("Conditional.cs"))
+                    .unwrap()
+                    .len(),
+            "{census:?}"
+        );
+    }
+
+    #[test]
+    fn analyzed_source_volume_stops_when_its_operation_is_cancelled() {
+        let (_root, workspace) = undecided_csharp_census_fixture();
+        let cancellation = CancellationToken::cancel_after_checks_for_test(1);
+        let _operation = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &cancellation);
+
+        assert!(
+            analyzed_source_volume(&workspace, Some(&cancellation))
+                .is_err_and(|error| error.to_string() == "policy evaluation cancelled"),
+            "a cancelled operation must stop the source-volume fallback"
+        );
+        assert!(cancellation.cancel_after_checks_tripped_for_test());
+    }
+
+    #[test]
+    fn analyzed_source_volume_uses_file_metadata_for_live_projects() {
+        let (root, workspace) = undecided_csharp_census_fixture();
+        let files = workspace.analyzer().analyzed_files();
+        let bytes = files
+            .iter()
+            .map(|file| fs::metadata(file.abs_path()).unwrap().len())
+            .sum::<u64>();
+
+        assert_eq!(
+            analyzed_source_volume(&workspace, None).unwrap(),
+            Some((bytes, files.len()))
+        );
+        drop(root);
+    }
+
+    #[test]
+    fn analyzed_source_volume_uses_header_size_for_revision_images() {
+        use brokk_bifrost_analysis::revision_input::tree_builder::revision_project_with_edits;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut source = String::from("export const value = 1;\n/*");
+        source.push_str(&"short admitted comment line\n".repeat(2_048));
+        source.push_str("*/\n");
+        assert!(
+            source.len() < 1024 * 1024,
+            "the integration fixture must stay below the source admission limit"
+        );
+        fs::write(root.path().join("large.ts"), &source).unwrap();
+        let project: Arc<dyn Project> = revision_project_with_edits(root.path(), &[]);
+        let workspace =
+            WorkspaceAnalyzer::build_persisted(project, AnalyzerConfig::default()).unwrap();
+
+        assert_eq!(
+            analyzed_source_volume(&workspace, None).unwrap(),
+            Some((source.len() as u64, 1))
+        );
+    }
+
+    /// A C# source the selected inventory cannot account for may be missing
+    /// from the analyzed-file listing entirely. A membership read must keep
+    /// that obligation even though it no longer selects the conditional-branch
+    /// gap, so the listing stays incomplete and the census refuses.
+    #[test]
+    #[hardwon("#16598: membership read dropped the C# inventory-accounted check (review)")]
+    fn unaccounted_csharp_inventory_keeps_membership_listing_incomplete() {
+        let (root, workspace) = undecided_csharp_census_fixture();
+        workspace
+            .analyzer()
+            .test_hooks()
+            .mark_workspace_inventory_unaccounted_for_test();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+        let files = workspace.analyzer().analyzed_files();
+        let gaps = scope.captured_read_incompleteness();
+        assert!(
+            gaps.iter().any(|reason| matches!(
+                reason,
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    message
+                ) if message.contains("selected C# source inventory")
+            )),
+            "a membership listing must keep the inventory obligation: {gaps:?}; files: {files:?}"
+        );
+        drop(scope);
+        let revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
+        assert!(
+            certified_source_census(&workspace, &revision, None).is_none(),
+            "an unaccounted C# inventory cannot certify a census"
+        );
+    }
+
+    /// An exact single-file C# read keeps master's behaviour: the per-file
+    /// unseen-branch obligation, and no workspace-inventory check. Only a
+    /// membership/listing (scope) read selects the inventory obligation, so a
+    /// single-file read never reports another C# source's inventory gap.
+    #[test]
+    #[hardwon("#16598: a C# File-key read must not carry the workspace-inventory check (review)")]
+    fn unaccounted_csharp_inventory_does_not_taint_a_file_read() {
+        let (root, workspace) = undecided_csharp_census_fixture();
+        workspace
+            .analyzer()
+            .test_hooks()
+            .mark_workspace_inventory_unaccounted_for_test();
+        let file = ProjectFile::new(
+            workspace.analyzer().project().root().to_path_buf(),
+            "Conditional.cs",
+        );
+        let oid = workspace
+            .analyzer()
+            .indexed_blob_oid(&file)
+            .expect("the C# fixture is indexed");
+        let variant = workspace
+            .analyzer()
+            .selected_parse_variant(&file)
+            .expect("the C# fixture has a selected parse variant");
+        let key = brokk_bifrost_analysis::analyzer::ReadKey::file(
+            Language::CSharp,
+            "Conditional.cs",
+            oid,
+            variant,
+        );
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+        workspace.analyzer().record_read(key);
+        let gaps = scope.captured_read_incompleteness();
+        assert!(
+            !gaps.iter().any(|reason| matches!(
+                reason,
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    message
+                ) if message.contains("selected C# source inventory")
+            )),
+            "an exact File read must not inherit the workspace-inventory check: {gaps:?}"
+        );
+        drop(scope);
+        drop(root);
     }
 
     #[test]
@@ -15940,6 +19507,92 @@ pub fn run() {
                 );
             }
             previous = Some(retained);
+        }
+    }
+
+    #[test]
+    fn publication_refusal_identifies_policy_and_ambient_contributions() {
+        for policy in [Some("test.second"), Some("ambient"), None] {
+            let workspace = tempfile::tempdir().unwrap();
+            init_git_workspace(workspace.path());
+            fs::write(
+                workspace.path().join("app.ts"),
+                "export function target() {}\n",
+            )
+            .unwrap();
+            write_policy(
+                workspace.path(),
+                "policies/first.rqlp",
+                &match_policy("test.first", "First"),
+            );
+            write_policy(
+                workspace.path(),
+                "policies/second.rqlp",
+                &match_policy(
+                    if policy == Some("ambient") {
+                        "ambient"
+                    } else {
+                        "test.second"
+                    },
+                    "Second",
+                ),
+            );
+            commit_everything(workspace.path(), "base");
+            let options =
+                PolicyEvaluationOptions::new(PolicyEvaluationDate::from_ymd(2026, 7, 27).unwrap())
+                    .with_diff_base("HEAD".to_string());
+            let paths = [
+                PathBuf::from("policies/first.rqlp"),
+                PathBuf::from("policies/second.rqlp"),
+            ];
+            PUBLICATION_TEST.with(|test| {
+                *test.borrow_mut() = Some(PublicationTest {
+                    policy,
+                    notes: Vec::new(),
+                    ambient: Vec::new(),
+                })
+            });
+            let outcome = evaluate_policy_files_with_limits(
+                workspace.path(),
+                &paths,
+                &options,
+                PolicyBatchBudget::default(),
+                PolicyRegistryLimits::default(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let captured = PUBLICATION_TEST.with(|test| test.borrow_mut().take().unwrap());
+            assert_eq!(outcome.report().runs().len(), 2, "both policies ran");
+            assert_eq!(
+                brokk_bifrost_analysis::test_support::cache_row_count(
+                    workspace.path(),
+                    "policy_evaluations"
+                ),
+                0
+            );
+            let expected = match policy {
+                Some("test.second") => {
+                    "policy=test.second verdict=ExecutionDependent(Other) origin=policy.evaluation"
+                }
+                Some("ambient") => {
+                    "policy=ambient verdict=ExecutionDependent(Other) origin=policy.evaluation"
+                }
+                None => {
+                    "policy=ambient verdict=ExecutionDependent(Other) origin=ambient.before_policy_join"
+                }
+                _ => unreachable!(),
+            };
+            assert!(
+                captured
+                    .notes
+                    .iter()
+                    .zip(&captured.ambient)
+                    .any(|(note, ambient)| note.contains("phase=base")
+                        && note.contains(expected)
+                        && *ambient == policy.is_none()),
+                "{:?}",
+                captured.notes
+            );
         }
     }
 
@@ -16236,6 +19889,80 @@ pub fn run() {
                 .findings()
                 .is_empty()
         );
+    }
+
+    #[test]
+    #[hardwon("#18679: tuple return content gaps incorrectly refused persisted base reuse")]
+    fn python_tuple_content_replays_after_edits() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        init_git_workspace(root);
+        let source = "def mixed(flag, value):\n    if flag:\n        return (1, 2)\n    if value:\n        return (1, 2, 3)\n    return value\n\ndef proven(flag):\n    if flag:\n        return (1, 2)\n    return (1, 2, 3)\n";
+        fs::write(root.join("subject.py"), source).unwrap();
+        fs::write(root.join("unrelated.txt"), "before\n").unwrap();
+        write_policy(
+            root,
+            "policies/tuple.rqlp",
+            include_str!("../tests/fixtures/tuple-return-replay/mixed-tuple-returns.rqlp"),
+        );
+        commit_everything(root, "base");
+        let paths = [PathBuf::from("policies/tuple.rqlp")];
+        let options =
+            PolicyEvaluationOptions::new(PolicyEvaluationDate::from_ymd(2026, 12, 5).unwrap())
+                .with_fail_on(PolicyFailOn::Warning)
+                .with_diff_base("HEAD".to_owned());
+        let run = |options: &PolicyEvaluationOptions| {
+            evaluate_policy_files_with_limits(
+                root,
+                &paths,
+                options,
+                PolicyBatchBudget::default(),
+                PolicyRegistryLimits::default(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap()
+        };
+        let cold = run(&options);
+        assert_eq!(
+            cold.report().incremental().unwrap().base(),
+            IncrementalBaseState::Evaluated
+        );
+        assert!(
+            brokk_bifrost_analysis::test_support::cache_row_count(root, "policy_evaluations") > 0
+        );
+        fs::write(root.join("unrelated.txt"), "after\n").unwrap();
+        let unrelated = run(&options);
+        assert_eq!(
+            unrelated.report().incremental().unwrap().base(),
+            IncrementalBaseState::Reused
+        );
+        let fresh = run(&options.clone().with_incremental(false));
+        let compare = |a: &PolicyBatchOutcome, b: &PolicyBatchOutcome| {
+            assert_eq!(
+                serde_json::to_value(a.report().runs()[0].findings()).unwrap(),
+                serde_json::to_value(b.report().runs()[0].findings()).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(a.report().runs()[0].diagnostics()).unwrap(),
+                serde_json::to_value(b.report().runs()[0].diagnostics()).unwrap()
+            );
+        };
+        assert!(!unrelated.report().runs()[0].diagnostics().is_empty());
+        assert_eq!(unrelated.report().runs()[0].findings().len(), 1);
+        compare(&unrelated, &fresh);
+        fs::write(
+            root.join("subject.py"),
+            source.replace("    return (1, 2, 3)\n", "    return (1, 2)\n"),
+        )
+        .unwrap();
+        let changed = run(&options);
+        assert_eq!(
+            changed.report().incremental().unwrap().base(),
+            IncrementalBaseState::Reused
+        );
+        assert!(changed.incremental().unwrap().policies()[0].units_recomputed > 0);
+        assert!(changed.report().runs()[0].findings().is_empty());
+        compare(&changed, &run(&options.with_incremental(false)));
     }
 
     #[test]
@@ -16713,12 +20440,139 @@ pub fn run() {
             &export,
             &workspace,
             &host,
+            None,
             &CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect("base analyzer workspace");
         assert_eq!(base_config, AnalyzerConfig::default());
         assert_eq!(base.workspace().config(), host.config());
+
+        // Passing a tree-backed host session together with the real checkout
+        // root and `diff_base` must resolve the base revision against the
+        // checkout rather than the tree project's synthetic root.
+        let (roots, _, _) =
+            prepare_policy_inputs(&workspace, &[], None, Some(export.project())).unwrap();
+        assert_eq!(roots.workspace, export.root());
+        assert_eq!(roots.repository, workspace.canonicalize().unwrap());
+    }
+
+    /// A resident host sized differently from the defaults answers policy the
+    /// same, so policy borrows it; only an answer-affecting difference still
+    /// rebuilds under the canonical configuration.
+    #[test]
+    #[hardwon(
+        "#16902: a host whose retention budget differed from the default rebuilt the whole workspace on every policy request"
+    )]
+    fn host_policy_reuses_a_host_that_differs_only_in_sizing() {
+        const CHILD: &str = "BIFROST_16902_HOST_SIZING_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("current test executable"),
+            )
+            .args([
+                "--exact",
+                "coordinator::tests::host_policy_reuses_a_host_that_differs_only_in_sizing",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BIFROST_TIMING", "1")
+            .output()
+            .expect("profile host policy requests");
+            let stderr = String::from_utf8(output.stderr).expect("UTF-8 profile");
+            assert!(output.status.success(), "{stderr}");
+            let trace = |request: &str| {
+                stderr
+                    .split_once(&format!("HOST_SIZING_BEGIN {request}\n"))
+                    .expect("request begins")
+                    .1
+                    .split_once(&format!("HOST_SIZING_END {request}\n"))
+                    .expect("request ends")
+                    .0
+                    .to_owned()
+            };
+            let builds = |trace: &str| {
+                trace
+                    .lines()
+                    .filter(|line| line.trim_end().ends_with("BEGIN WorkspaceAnalyzer::build"))
+                    .count()
+            };
+            for request in ["sized_cold", "sized_warm"] {
+                let trace = trace(request);
+                assert!(
+                    trace.contains("policy.host_configuration reused=true differing=[]"),
+                    "{request}: {trace}"
+                );
+                assert_eq!(builds(&trace), 0, "{request}: {trace}");
+            }
+            let trace = trace("answer_config");
+            assert!(
+                trace.contains(r#"policy.host_configuration reused=false differing=["jvm"]"#),
+                "{trace}"
+            );
+            assert_eq!(builds(&trace), 1, "{trace}");
+            return;
+        }
+        let temp = tempfile::tempdir().expect("workspace");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).expect("workspace root");
+        init_git_workspace(&workspace);
+        fs::write(workspace.join("app.ts"), "export function target() {}\n")
+            .expect("source fixture");
+        write_policy(
+            &workspace,
+            "policies/diff.rqlp",
+            &match_policy("test.diff", "Diff test"),
+        );
+        commit_everything(&workspace, "base");
+        let inputs = [PolicyEvaluationInput::workspace_file(PathBuf::from(
+            "policies/diff.rqlp",
+        ))];
+        let options = PolicyEvaluationOptions::new(
+            PolicyEvaluationDate::from_ymd(2026, 7, 27).expect("fixed test date"),
+        );
+        let host_with = |config: AnalyzerConfig| {
+            WorkspaceAnalyzer::build_persisted(
+                Arc::new(FilesystemProject::new(workspace.as_path()).expect("host project")),
+                config,
+            )
+            .expect("host analyzer")
+        };
+        let evaluate_host = |request: &str, host: &WorkspaceAnalyzer| {
+            eprintln!("HOST_SIZING_BEGIN {request}");
+            let outcome = evaluate_policy_inputs_for_host_session(
+                &workspace,
+                &inputs,
+                host,
+                &options,
+                None,
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .expect("host policy evaluation");
+            eprintln!("HOST_SIZING_END {request}");
+            assert_eq!(outcome.report().runs().len(), 1, "{:?}", outcome.report());
+            assert_eq!(
+                outcome.report().runs()[0].completion(),
+                &PolicyRunCompletion::Complete
+            );
+            assert_eq!(outcome.report().runs()[0].findings().len(), 1);
+            canonical_report_bytes(&outcome)
+        };
+
+        let defaults = AnalyzerConfig::default();
+        let sized = host_with(AnalyzerConfig {
+            parallelism: Some(defaults.parallelism() + 1),
+            retention_budget_bytes: Some(4 * 1024 * 1024 * 1024),
+            ..AnalyzerConfig::default()
+        });
+        let cold = evaluate_host("sized_cold", &sized);
+        let warm = evaluate_host("sized_warm", &sized);
+        assert_eq!(cold, warm);
+
+        let mut answer_config = AnalyzerConfig::default();
+        answer_config.jvm.without_project_build = true;
+        let rebuilt = evaluate_host("answer_config", &host_with(answer_config));
+        assert_eq!(cold, rebuilt);
     }
 
     #[test]
@@ -16780,6 +20634,7 @@ pub fn run() {
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "go".into(),
                 ecosystem: "go".into(),
                 package: None,
@@ -16820,15 +20675,11 @@ pub fn run() {
 
     #[test]
     #[hardwon(
-        "#11902: discovery replaced build membership for scoped, ignored, overlay and non-Git projects"
-    )]
-    #[hardwon(
-        "#12471: the overlay case keyed its buffer by a temp-dir alias of the canonical root and lost it"
+        "#11902: discovery replaced build membership for scoped, ignored, tree-only manifest and non-Git projects"
     )]
     fn host_discovery_membership_matches_generation_views() {
-        use brokk_bifrost_core::analyzer::project::{
-            FileSetProject, MultiRootProject, OverlayProject, Project,
-        };
+        use brokk_bifrost_analysis::revision_input::tree_builder::revision_project_with_edits;
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, MultiRootProject, Project};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let populate = |path: &Path| {
@@ -16853,22 +20704,14 @@ pub fn run() {
             "subset",
             Arc::new(FileSetProject::new(&subset, [PathBuf::from("app.ts")])),
         ));
-        let overlay_root = root.join("overlay");
-        fs::create_dir_all(&overlay_root).unwrap();
-        fs::write(overlay_root.join("app.ts"), "export const present = 1;\n").unwrap();
-        let overlay = Arc::new(OverlayProject::new(Arc::new(
-            FilesystemProject::new(&overlay_root).unwrap(),
-        )));
-        // Key the buffer by the project's own root, as every production caller
-        // does. `FilesystemProject` canonicalizes its root, and the temporary
-        // directory may be spelled through an alias that canonicalizing
-        // removes: a Windows 8.3 short name (`ADMINI~1`) or the macOS `/var`
-        // symlink. A key spelled through the alias lies under no root.
-        assert!(overlay.set(
-            overlay.root().join("package.json"),
-            "{\"name\":\"buffer-only\"}".into()
-        ));
-        cases.push(("overlay-only-manifest", overlay));
+        let tree_root = root.join("tree-manifest");
+        populate(&tree_root);
+        let manifest = tree_root.join("package.json");
+        let tree_project: Arc<dyn Project> = revision_project_with_edits(
+            &tree_root,
+            &[(manifest.as_path(), "{\"name\":\"tree-only\"}")],
+        );
+        cases.push(("tree-only-manifest", tree_project));
         let git = root.join("git");
         populate(&git);
         populate(&git.join("selected"));
@@ -16974,14 +20817,14 @@ pub fn run() {
             let listing = host.analyzer().generation_membership().listing().unwrap();
             let package = ProjectFile::new(project.root(), "package.json");
             if label == "subset" {
-                assert!(!listing.0.contains(&package), "{label}");
+                assert!(!listing.files().contains(&package), "{label}");
             } else if label != "multi-root" && label != "empty" {
-                assert!(listing.0.contains(&package), "{label}: {listing:?}");
+                assert!(listing.files().contains(&package), "{label}: {listing:?}");
             }
             if label == "multi-root" {
                 assert_eq!(
                     listing
-                        .0
+                        .files()
                         .iter()
                         .filter(|file| file
                             .rel_path()
@@ -16994,7 +20837,7 @@ pub fn run() {
             if label == "ignored-subtree" {
                 assert!(
                     !listing
-                        .0
+                        .files()
                         .iter()
                         .any(|file| file.rel_path().starts_with("ignored"))
                 );
@@ -17002,18 +20845,21 @@ pub fn run() {
             if label == "scoped" {
                 assert!(
                     !listing
-                        .0
+                        .files()
                         .iter()
                         .any(|file| file.rel_path().starts_with("outside"))
                 );
             }
             if label == "non-utf8" {
-                assert!(!listing.1.is_empty(), "{label}: missing omission evidence");
+                assert!(
+                    !listing.omissions().is_empty(),
+                    "{label}: missing omission evidence"
+                );
             }
             if label == "submodule" {
                 assert!(
                     listing
-                        .0
+                        .files()
                         .contains(&ProjectFile::new(project.root(), "module/package.json"))
                 );
             }
@@ -17027,12 +20873,18 @@ pub fn run() {
             project.invalidate_cached_file_listing();
             let discovery = host.dependency_discovery_project().unwrap();
             let observed = discovery.all_files_with_omissions().unwrap();
-            assert_eq!(observed.0, listing.0, "{label}");
-            assert!(Arc::ptr_eq(&observed.0, &listing.0), "{label}");
-            assert!(Arc::ptr_eq(&observed.1, &listing.1), "{label}");
+            assert_eq!(observed.files(), listing.files(), "{label}");
+            assert!(Arc::ptr_eq(observed.files(), listing.files()), "{label}");
+            assert!(
+                Arc::ptr_eq(observed.omissions(), listing.omissions()),
+                "{label}"
+            );
             let cached = discovery.cached_listing_if_available().unwrap().unwrap();
-            assert!(Arc::ptr_eq(&cached.0, &listing.0), "{label}");
-            assert!(Arc::ptr_eq(&cached.1, &listing.1), "{label}");
+            assert!(Arc::ptr_eq(cached.files(), listing.files()), "{label}");
+            assert!(
+                Arc::ptr_eq(cached.omissions(), listing.omissions()),
+                "{label}"
+            );
             let result = host.resolve_dependency_discovery(
                 brokk_bifrost_analysis::analyzer::workspace::DependencyPackEcosystem::Npm,
                 &AnalyzerConfig::default(),
@@ -17223,7 +21075,7 @@ pub fn run() {
                 assert_eq!(outcome.report().runs()[0].findings().len(), 1);
                 let evidence = host
                     .analyzer()
-                    .dependency_discovery_evidence(language)
+                    .peek_dependency_discovery_evidence(language)
                     .expect("host request publishes this ecosystem's discovery evidence");
                 evidence
                     .project_read_keys
@@ -17632,6 +21484,111 @@ pub fn run() {
         }
     }
 
+    /// A Go pack with only declaration facts: it has no procedure summary
+    /// for the shared census to count.
+    const REVIEW_DECLARATION_ONLY_MODEL: &str = r#"{
+  "schema_version": 2,
+  "pack_id": "test.review-declarations",
+  "version": "1.0.0",
+  "producer": { "name": "bifrost-test", "version": "1.0.0" },
+  "language": "go",
+  "ecosystem": "go",
+  "compatibility": { "bifrost": ">=0.10.5, <1.0.0", "toolchains": [] },
+  "provenance": { "source": "test:review-declarations", "revision": "reviewed" },
+  "license": "Apache-2.0",
+  "completeness": "complete",
+  "safety": { "generated_code_only": false, "review_required": false },
+  "shards": [{
+    "id": "test.review-declarations.types",
+    "activation": [{}],
+    "payload": {
+      "kind": "declaration_facts",
+      "types": [{
+        "id": "test.review.handle",
+        "name": "example.com/review.Handle",
+        "type_kind": "struct",
+        "visibility": "public",
+        "locator": { "kind": "artifact", "path": "review.json", "symbol": "example.com/review.Handle" }
+      }],
+      "members": [],
+      "relations": []
+    }
+  }]
+}"#;
+
+    #[test]
+    #[hardwon("#16075: a failed summary census marked declaration-only packs incomplete")]
+    fn a_failed_summary_census_withholds_counts_only_from_summary_packs() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::FamilyOpen;
+        let fixture =
+            intrinsic_models_activation(&[REVIEW_SUMMARY_MODEL, REVIEW_DECLARATION_ONLY_MODEL]);
+        let config =
+            parse_workspace_packs_config(r#"{ "schema_version": 1, "ecosystems": ["go"] }"#)
+                .expect("Go pack configuration parses");
+        // Both ways the shared census fails: an open JVM family, and a
+        // refused read under the independent-answer capture.
+        let failures = [
+            (
+                PackSummaryEvidence::from_census(Err(FamilyOpen::jvm("JVM selection incomplete"))),
+                "JVM selection incomplete",
+            ),
+            (
+                PackSummaryEvidence {
+                    matches: BTreeMap::new(),
+                    incomplete_reason: Some("read_incomplete"),
+                },
+                "read_incomplete",
+            ),
+        ];
+        for (evidence, reason) in failures {
+            let review = pack_activation_review(
+                Some(&config),
+                Some(&fixture.activation),
+                None,
+                None,
+                Some(&evidence),
+                &BTreeSet::new(),
+            )
+            .expect("an explicit pack configuration emits a pack review");
+            let decision = |pack: &str| {
+                review
+                    .decisions()
+                    .iter()
+                    .find(|decision| decision.pack() == pack)
+                    .unwrap_or_else(|| panic!("{pack} has a decision: {review:#?}"))
+            };
+            let summary = decision("test.review-summary@1.0.0");
+            assert_eq!(
+                summary.status(),
+                PolicyPackDecisionStatus::Selected,
+                "{summary:?}"
+            );
+            assert!(!summary.summary_matches_complete(), "{summary:?}");
+            assert!(summary.summary_matches().is_empty(), "no zero counts");
+            assert_eq!(summary.summary_matches_incomplete_reason(), Some(reason));
+            let declarations = decision("test.review-declarations@1.0.0");
+            assert_eq!(
+                declarations.status(),
+                PolicyPackDecisionStatus::Selected,
+                "{declarations:?}"
+            );
+            assert!(declarations.summary_matches_complete(), "{declarations:?}");
+            assert!(declarations.summary_matches().is_empty());
+            assert_eq!(declarations.summary_matches_incomplete_reason(), None);
+            assert!(
+                !review.complete(),
+                "the summary pack's withheld counts keep the review incomplete"
+            );
+        }
+        // Fail closed by default: a decision nobody decided is not complete.
+        let undecided = PolicyPackDecision::new(
+            "undecided".to_owned(),
+            PolicyPackDecisionStatus::Selected,
+            None,
+        );
+        assert!(!undecided.summary_matches_complete());
+    }
+
     #[test]
     fn configured_intrinsic_activation_computes_summary_evidence_for_review() {
         let fixture = intrinsic_summary_activation();
@@ -17658,6 +21615,7 @@ pub fn run() {
         );
         assert!(
             evidence
+                .matches
                 .values()
                 .flatten()
                 .any(|summary| summary.summary_id() == "summary.review-open"),
@@ -17885,6 +21843,66 @@ pub fn run() {
                 .message()
                 .contains("more than 2 total entries")
         );
+    }
+
+    #[test]
+    fn match_only_batch_skips_unused_taint_provider() {
+        use crate::taint_policy::{TEST_PREPARATION_PROVIDERS, TEST_PREPARE_EMPTY_PROVIDER};
+        let workspace = tempfile::tempdir().unwrap();
+        fs::write(workspace.path().join("app.ts"), "function target() {}\nfunction source() { return 'x'; }\nfunction sink(x: string) {}\nfunction run() { sink(source()); }\n").unwrap();
+        write_policy(
+            workspace.path(),
+            "match.rqlp",
+            &match_policy("test.match", "Match"),
+        );
+        write_policy(
+            workspace.path(),
+            "taint.rqlp",
+            r#"(policy :schema-version 1 :id "test.taint" :name "Taint" :message "flow" :severity warning
+          :analysis (analysis :type taint :mode may
+            :call-modeling (call-modeling :unmodeled optimistic)
+            :sources (endpoint-set :entries [(source :id source :display-name "source" :categories [input.user]
+              :selector (rql :schema-version 1 (language typescript (call :callee (name "source"))))
+              :bind return-value :labels [attacker-controlled])])
+            :sinks (endpoint-set :entries [(sink :id sink :display-name "sink" :categories [data.sensitive]
+              :selector (rql :schema-version 1 (language typescript (call :callee (name "sink"))))
+              :dangerous-operand (argument :index 0) :accepts [attacker-controlled])])))"#,
+        );
+        let evaluate = |paths: &[PathBuf]| {
+            evaluate_policy_files(
+                workspace.path(),
+                paths,
+                &evaluation_options(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap()
+        };
+        let only_match = [PathBuf::from("match.rqlp")];
+        TEST_PREPARATION_PROVIDERS.with(|count| count.set(0));
+        TEST_PREPARE_EMPTY_PROVIDER.with(|flag| flag.set(true));
+        let before = evaluate(&only_match);
+        TEST_PREPARE_EMPTY_PROVIDER.with(|flag| flag.set(false));
+        assert_eq!(TEST_PREPARATION_PROVIDERS.with(std::cell::Cell::get), 1);
+        TEST_PREPARATION_PROVIDERS.with(|count| count.set(0));
+        let after = evaluate(&only_match);
+        assert_eq!(TEST_PREPARATION_PROVIDERS.with(std::cell::Cell::get), 0);
+        assert_eq!(after.report().runs().len(), 1);
+        assert_eq!(after.report().runs()[0].findings().len(), 1);
+        assert_eq!(
+            canonical_report_bytes(&before),
+            canonical_report_bytes(&after)
+        );
+        assert_eq!(before.selection_reads(), after.selection_reads());
+        let mixed = evaluate(&[PathBuf::from("match.rqlp"), PathBuf::from("taint.rqlp")]);
+        assert_eq!(TEST_PREPARATION_PROVIDERS.with(std::cell::Cell::get), 1);
+        assert_eq!(mixed.report().runs().len(), 2);
+        let taint_run = mixed
+            .report()
+            .runs()
+            .iter()
+            .find(|run| run.policy_id().as_str() == "test.taint")
+            .unwrap();
+        assert!(!taint_run.findings().is_empty(), "{taint_run:?}");
     }
 
     #[test]
@@ -18354,6 +22372,7 @@ class Other { void exec(String[] value) {} }
             approximate_standard_libraries: Vec::new(),
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "jdk".into(),
                 package: None,
@@ -18496,3 +22515,9 @@ class Other { void exec(String[] value) {} }
         }
     }
 }
+
+#[cfg(test)]
+mod selected_activation_tests;
+
+#[cfg(test)]
+mod unit_reuse_harness;

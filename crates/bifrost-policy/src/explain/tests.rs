@@ -12,7 +12,7 @@ use brokk_bifrost_analysis::analyzer::{
     AnalyzerConfig, Language, Project, ProjectFile, TestProject, WorkspaceAnalyzer,
 };
 use brokk_bifrost_js_ts_analysis::TypescriptAnalyzer;
-use brokk_bifrost_rql::structural::CodeQueryExecutionLimits;
+use brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits;
 
 use crate::budget::PolicyBudget;
 use crate::coordinator::{PolicyEvaluationInput, PolicyEvaluationOptions, evaluate_policy_inputs};
@@ -535,6 +535,7 @@ fn prefix_walk_charges_preexecuted_prefixes_that_are_not_presented() {
             2,
             PrefixExecution::AnalyzerOnly,
             budget.max_findings(),
+            false,
         );
 
         assert_eq!(walk.executed(), 2, "the seed and deepest prefix both ran");
@@ -1174,6 +1175,7 @@ impl crate::evaluator::TaintPolicyEvaluator for FakePathAdapter {
         _budget: &PolicyBudget,
     ) -> crate::projection::TaintProjectionPayload {
         crate::projection::TaintProjectionPayload {
+            gap_sites: Default::default(),
             engine: None,
             scope: None,
             projections: vec![fake_projection(spec, self.shape)],
@@ -1510,6 +1512,35 @@ fn why_explains_a_flow_finding_from_its_retained_witness_path() {
             .filter(|node| node.outcome() != ExplanationOutcome::Satisfied)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn every_why_adapter_names_policy_declared_certainty() {
+    let fixture = Fixture::new();
+    let relational = relational_fixture();
+    let runs = [
+        path_run(&fixture, FLOW_POLICY, FakePath::proved()),
+        fixture.run(MEMBERS_POLICY),
+        relational.run(FORBID_READS_RELATIONAL),
+    ];
+    for mut run in runs {
+        let mut findings = run.take_findings();
+        findings[0].declare_possible("review the result");
+        run.replace_findings(findings);
+        let explanation = explain_finding(
+            &run,
+            &only_finding(&run),
+            NO_MODELS,
+            &ExplanationLimits::default(),
+        )
+        .unwrap();
+        let declared = root_child(&explanation, "finding_certainty")
+            .children()
+            .iter()
+            .find(|node| node.label() == "policy_declared_certainty")
+            .unwrap_or_else(|| panic!("{:?}: {explanation:#?}", run.analysis_type()));
+        assert_eq!(declared.actual(), Some("review the result"));
+    }
 }
 
 /// Truncated and unproven evidence is `unknown`, never `failed`, and each
@@ -1857,6 +1888,7 @@ fn why_not_replays_join_witness_at_a_different_source_position() {
             64,
             PrefixExecution::PreferWorkspace,
             1024,
+            false,
         );
         let value = walk.terminal_rows[walk.candidate_rows[0]]
             .field("ast_id")
@@ -1897,7 +1929,7 @@ fn why_not_replays_join_witness_at_a_different_source_position() {
 /// Build IR directly: left joins are deliberately not authored policy syntax.
 fn replay_ir_plan(kind: crate::relational::IrJoinKind) -> crate::relational::RelationalPlanIr {
     use crate::relational::*;
-    use brokk_bifrost_rql::structural::DetailedCodeQueryDomain;
+    use brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain;
     let mut plan = with_policy(SCOPED_FILTER_RELATIONAL, |policy| {
         let crate::definition::PolicyAnalysis::Assertion { spec } = &policy.definition().analysis
         else {
@@ -1954,10 +1986,12 @@ fn replay_occurrence(
     path: &str,
     ast: &str,
     role: &str,
-) -> brokk_bifrost_rql::structural::search::UnitRowItem {
-    use brokk_bifrost_rql::structural::search::{UnitRowField, UnitRowItem, UnitRowScalar};
+) -> brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItem {
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowField;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItem;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowScalar;
     UnitRowItem {
-        domain: brokk_bifrost_rql::structural::DetailedCodeQueryDomain::Occurrence,
+        domain: brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain::Occurrence,
         path: path.into(),
         range: None,
         evidence: None,
@@ -2372,7 +2406,9 @@ impl crate::evaluator::TypestatePolicyEvaluator for FakeProtocolAdapter {
         _policy: &LoadedPolicy,
         _spec: &crate::resolved::ResolvedTypestatePolicySpec,
         _context: &PolicyEvaluationContext<'_>,
-        _subject_scope: brokk_bifrost_rql::structural::search::CodeQueryExecutionScope<'_>,
+        _subject_scope: brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope<
+            '_,
+        >,
         _budget: &PolicyBudget,
     ) -> Result<
         crate::projection::TypestateCompilationHashes,
@@ -3162,6 +3198,7 @@ fn why_not_tracks_a_candidate_across_an_anchor_changing_relation() {
             2,
             PrefixExecution::AnalyzerOnly,
             budget.max_findings(),
+            false,
         );
         assert_eq!(walk.executed(), 2);
         assert!(walk.prefixes_truncated());
@@ -3884,6 +3921,38 @@ fn a_stale_generation_refuses_a_why_request_before_evaluating_the_policy() {
         matches!(stale, ExplainError::StaleWorkspaceGeneration { .. }),
         "{stale:?}"
     );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#19297: standalone explain lost a typed preparation store failure"
+)]
+fn loaded_explain_preserves_preparation_store_failure() {
+    use brokk_bifrost_analysis::analyzer::store::StoreError;
+    let fixture = Fixture::new();
+    let project: Arc<dyn Project> = Arc::new(TestProject::new(
+        fixture._temp.path().to_path_buf(),
+        Language::TypeScript,
+    ));
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
+        .expect("workspace");
+    let mut context = fixture.context();
+    context.workspace = Some(&workspace);
+    let registry = registry(LOOSE_POLICY);
+    let policy = registry.policies().next().expect("policy");
+    let cause = StoreError::stale_generation("injected preparation failure");
+    crate::coordinator::EXPLAIN_PREPARATION_STORE_ERROR
+        .with(|slot| *slot.borrow_mut() = Some(cause.clone()));
+    let error = super::host::explain_loaded_policy(
+        policy,
+        &context,
+        &ExplanationTarget::Candidate(ExplanationCandidate::at_offset("app.ts", 0).unwrap()),
+        None,
+        &mut PolicyBudget::default(),
+        &ExplanationLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error, ExplainError::Store(cause));
 }
 
 #[test]

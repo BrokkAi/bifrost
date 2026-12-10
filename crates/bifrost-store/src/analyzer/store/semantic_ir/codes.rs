@@ -174,9 +174,9 @@ fieldless_codes! {
     SwitchSelectorDomain { Boolean, Open }
     MoveOutState { Uninitialized, PartiallyInitialized, Unknown }
     PointerRelationStrength { Must, May }
-    PointerAccessKind { Read, Write, ReadWrite }
+    PointerAccessKind { Read, Write, ReadWrite, WriteWithoutDrop }
     PointerInvalidationCause {
-        Deallocated, OwnerDropped, OwnershipTransferred, PossibleReallocation,
+        Deallocated, OwnerDropped, OwnershipTransferred, PossibleReallocation, PointeeDropped,
     }
     LifecycleIncompleteReason {
         UnsupportedMacroExpansion, GenericDropObligation, MissingType, PartialMove,
@@ -230,7 +230,7 @@ macro_rules! payload_tags {
 payload_tags! {
     PartialPortTag for PartialFlowPort {
         Receiver, Parameter, NormalReturn, IndexedNormalReturn, ExceptionalReturn, CallReceiver,
-        CallArgument, CallResult, CallThrown, Capture, Heap, CaptureOut,
+        CallArgument, CallResult, CallThrown, Capture, Heap, CaptureOut, CallReceiverSlot,
     }
     HeapSelectorTag for HeapSelector { Field, Property, ConstantIndex, ExactIndex, AnyIndex }
     ValueKindTag for SemanticValueKind {
@@ -242,7 +242,7 @@ payload_tags! {
     ArgumentDomainTag for ArgumentDomain {
         Positional, Keyword, PositionalOrKeyword, LanguageDefined,
     }
-    ExpansionTag for CallArgumentExpansion { Unclassified, Direct, Spread }
+    ExpansionTag for CallArgumentExpansion { Unclassified, Direct, Spread, LastFormal }
     AllocationKindTag for AllocationKind {
         Object, Array, Slice, Callable, ClosureEnvironment, SharedCell, LanguageDefined,
     }
@@ -319,11 +319,12 @@ payload_tags! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brokk_bifrost_test_macros::hardwon;
 
-    /// Round-trip every variant of one coded enumeration and compare its
-    /// largest code with the CHECK bound for the column that stores it. `None`
-    /// marks a column with no CHECK.
-    fn assert_codes<T: RowCode>(bound: Option<i64>) {
+    /// Round-trip every variant of one coded enumeration. The decoder is the
+    /// only validator of a stored code (#15587 M3b), so the codes after the last
+    /// variant must be refused.
+    fn assert_codes<T: RowCode>() {
         for (position, variant) in T::VARIANTS.iter().enumerate() {
             let code = variant.code();
             assert_eq!(
@@ -336,30 +337,29 @@ mod tests {
         let count = i64::try_from(T::VARIANTS.len()).unwrap();
         assert_eq!(T::try_from_code(count), None);
         assert_eq!(T::try_from_code(-1), None);
-        if let Some(bound) = bound {
-            assert_eq!(
-                count - 1,
-                bound,
-                "{} has {count} variants but its column is CHECKed 0..{bound}",
-                std::any::type_name::<T>()
-            );
-        }
     }
 
     #[test]
-    fn semantic_ir_codes_round_trip_and_match_check_bounds() {
-        assert_codes::<ProcedureKind>(Some(8));
-        assert_codes::<ProcedureInvocationKind>(Some(2));
-        assert_codes::<DispatchExtensibility>(Some(1));
-        assert_codes::<ProcedureCallBoundary>(Some(1));
-        assert_codes::<ProcedureReceiverBinding>(Some(1));
-        assert_codes::<ConstructionReturn>(Some(1));
-        assert_codes::<FormalParameterPassingMode>(Some(2));
-        assert_codes::<CallInvocationMode>(Some(1));
-        assert_codes::<ExecutionTiming>(Some(9));
-        assert_codes::<SourceMappingKind>(Some(2));
-        assert_codes::<SemanticGapKind>(Some(4));
-        assert_codes::<SemanticCapability>(Some(33));
+    #[hardwon("#13791: new pointer lifecycle codes must remain stable on disk")]
+    fn dropped_pointee_codes_are_stable() {
+        assert_eq!(PointerAccessKind::WriteWithoutDrop.code(), 3);
+        assert_eq!(PointerInvalidationCause::PointeeDropped.code(), 4);
+    }
+
+    #[test]
+    fn semantic_ir_codes_round_trip() {
+        assert_codes::<ProcedureKind>();
+        assert_codes::<ProcedureInvocationKind>();
+        assert_codes::<DispatchExtensibility>();
+        assert_codes::<ProcedureCallBoundary>();
+        assert_codes::<ProcedureReceiverBinding>();
+        assert_codes::<ConstructionReturn>();
+        assert_codes::<FormalParameterPassingMode>();
+        assert_codes::<CallInvocationMode>();
+        assert_codes::<ExecutionTiming>();
+        assert_codes::<SourceMappingKind>();
+        assert_codes::<SemanticGapKind>();
+        assert_codes::<SemanticCapability>();
         let mut discharge_codes = Vec::new();
         for variant in SemanticGapDischarge::VARIANTS {
             assert_eq!(
@@ -377,76 +377,66 @@ mod tests {
             None
         );
         assert_eq!(SemanticGapDischarge::try_from_code(-1), None);
-        let schema =
-            include_str!("../../../../../bifrost-core/migrations/cache/current-schema.sql");
-        assert_eq!(
-            schema
-                .matches(&format!(
-                    "CHECK(discharge BETWEEN 0 AND {maximum_discharge})"
-                ))
-                .count(),
-            2
-        );
-        assert_codes::<SemanticBudgetDimension>(Some(15));
-        assert_codes::<IndexedLocationIdentity>(Some(1));
-        assert_codes::<MoveInvalidation>(None);
-        assert_codes::<ValuePreservation>(None);
-        assert_codes::<ValueUseKind>(None);
-        assert_codes::<MemoryAccessKind>(None);
-        assert_codes::<SynchronizationOperation>(None);
-        assert_codes::<CallContinuationKind>(None);
-        assert_codes::<AsyncResumeKind>(None);
-        assert_codes::<ControlEdgeKind>(Some(8));
-        assert_codes::<IntegerComparison>(Some(3));
-        assert_codes::<SwitchFactKind>(Some(2));
-        assert_codes::<SwitchSelectorDomain>(Some(1));
-        assert_codes::<MoveOutState>(Some(2));
-        assert_codes::<PointerRelationStrength>(Some(1));
-        assert_codes::<PointerAccessKind>(Some(2));
-        assert_codes::<PointerInvalidationCause>(Some(3));
-        assert_codes::<LifecycleIncompleteReason>(Some(9));
-        assert_codes::<PointerIncompleteReason>(Some(9));
-        assert_codes::<DeclarationSegmentKind>(Some(10));
-        assert_codes::<SemanticRole>(Some(11));
-        assert_codes::<AccessPathTail>(Some(1));
-        assert_codes::<PartialFlowOutcome>(Some(3));
+        assert_codes::<SemanticBudgetDimension>();
+        assert_codes::<IndexedLocationIdentity>();
+        assert_codes::<MoveInvalidation>();
+        assert_codes::<ValuePreservation>();
+        assert_codes::<ValueUseKind>();
+        assert_codes::<MemoryAccessKind>();
+        assert_codes::<SynchronizationOperation>();
+        assert_codes::<CallContinuationKind>();
+        assert_codes::<AsyncResumeKind>();
+        assert_codes::<ControlEdgeKind>();
+        assert_codes::<IntegerComparison>();
+        assert_codes::<SwitchFactKind>();
+        assert_codes::<SwitchSelectorDomain>();
+        assert_codes::<MoveOutState>();
+        assert_codes::<PointerRelationStrength>();
+        assert_codes::<PointerAccessKind>();
+        assert_codes::<PointerInvalidationCause>();
+        assert_codes::<LifecycleIncompleteReason>();
+        assert_codes::<PointerIncompleteReason>();
+        assert_codes::<DeclarationSegmentKind>();
+        assert_codes::<SemanticRole>();
+        assert_codes::<AccessPathTail>();
+        assert_codes::<PartialFlowOutcome>();
 
-        assert_codes::<PartialPortTag>(Some(11));
-        assert_codes::<HeapSelectorTag>(Some(4));
-        assert_codes::<ValueKindTag>(Some(17));
-        assert_codes::<MultiplicityTag>(Some(1));
-        assert_codes::<ArgumentDomainTag>(Some(3));
-        assert_codes::<ExpansionTag>(Some(2));
-        assert_codes::<AllocationKindTag>(Some(6));
-        assert_codes::<MemoryLocationKindTag>(Some(6));
-        assert_codes::<MemoryValueCopyTag>(Some(3));
-        assert_codes::<CaptureModeTag>(Some(6));
-        assert_codes::<CaptureSourceTag>(Some(1));
-        assert_codes::<CallableTargetTag>(Some(3));
-        assert_codes::<TargetResolutionTag>(Some(5));
-        assert_codes::<ContinuationTag>(Some(5));
-        assert_codes::<ProofTag>(Some(1));
-        assert_codes::<CompletenessTag>(Some(1));
-        assert_codes::<GapSubjectTag>(Some(10));
-        assert_codes::<EffectTag>(Some(21));
-        assert_codes::<ValueFlowKindTag>(None);
-        assert_codes::<TransferKindTag>(Some(5));
-        assert_codes::<TransferOperationTag>(Some(4));
-        assert_codes::<BackingStoreOffsetTag>(Some(2));
-        assert_codes::<CallableReferenceKindTag>(None);
-        assert_codes::<SynchronizationPayloadTag>(Some(1));
-        assert_codes::<SynchronizationPayloadCopyTag>(Some(2));
-        assert_codes::<GuardPredicateTag>(Some(12));
-        assert_codes::<PlaceTag>(Some(1));
-        assert_codes::<DropBehaviorTag>(Some(1));
-        assert_codes::<ScopeEndAtTag>(Some(1));
-        assert_codes::<PointerOriginKindTag>(Some(1));
-        assert_codes::<PointerByteOffsetTag>(Some(3));
-        assert_codes::<PointerAccessWidthTag>(Some(2));
-        assert_codes::<PointerInvalidationTargetTag>(Some(1));
-        assert_codes::<IncompleteSubjectTag>(Some(3));
-        assert_codes::<IncompleteReasonTag>(Some(1));
-        assert_codes::<OutcomeTag>(Some(5));
+        assert_codes::<PartialPortTag>();
+        assert_codes::<HeapSelectorTag>();
+        assert_codes::<ValueKindTag>();
+        assert_codes::<MultiplicityTag>();
+        assert_codes::<ArgumentDomainTag>();
+        assert_codes::<ExpansionTag>();
+        assert_codes::<AllocationKindTag>();
+        assert_codes::<MemoryLocationKindTag>();
+        assert_codes::<MemoryValueCopyTag>();
+        assert_codes::<CaptureModeTag>();
+        assert_codes::<CaptureSourceTag>();
+        assert_codes::<CallableTargetTag>();
+        assert_codes::<TargetResolutionTag>();
+        assert_codes::<ContinuationTag>();
+        assert_codes::<ProofTag>();
+        assert_codes::<CompletenessTag>();
+        assert_codes::<GapSubjectTag>();
+        assert_codes::<EffectTag>();
+        assert_codes::<ValueFlowKindTag>();
+        assert_codes::<TransferKindTag>();
+        assert_codes::<TransferOperationTag>();
+        assert_codes::<BackingStoreOffsetTag>();
+        assert_codes::<CallableReferenceKindTag>();
+        assert_codes::<SynchronizationPayloadTag>();
+        assert_codes::<SynchronizationPayloadCopyTag>();
+        assert_codes::<GuardPredicateTag>();
+        assert_codes::<PlaceTag>();
+        assert_codes::<DropBehaviorTag>();
+        assert_codes::<ScopeEndAtTag>();
+        assert_codes::<PointerOriginKindTag>();
+        assert_codes::<PointerByteOffsetTag>();
+        assert_codes::<PointerAccessWidthTag>();
+        assert_codes::<PointerInvalidationTargetTag>();
+        assert_codes::<IncompleteSubjectTag>();
+        assert_codes::<IncompleteReasonTag>();
+        assert_codes::<OutcomeTag>();
     }
 
     /// Stored value-flow kind codes are append-only: a new kind goes after the

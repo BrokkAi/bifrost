@@ -1015,3 +1015,59 @@ fn production_rust_edges_of_covers_module_rows_from_reverse_demands() {
         target_edges.edges
     );
 }
+
+#[test]
+#[hardwon("#19080: unowned Rust reverse edges were classified as an operational provider stop")]
+fn unowned_reverse_edge_gap_does_not_mask_operational_gap() {
+    let fixture = SelectedEdgeFixture::new();
+    let target = fixture.register_target();
+    let generation = fixture.workspace.analyzer().project().analysis_generation();
+    let result = EdgeDerivationResult {
+        edges: Vec::new(),
+        completeness: EdgeCompleteness::Incomplete {
+            reasons: vec![
+                EdgeIncompleteReason::RustUnownedReverseCaller,
+                EdgeIncompleteReason::InverseIndexResolutionIncomplete,
+            ],
+        },
+        advisory_inactive_cfg_sites: Vec::new(),
+        provenance: EdgeProvenance::Inverse,
+        generation,
+    };
+    let index = || {
+        SelectedReferenceInverseIndex::from_forward_rows_for_test_support(
+            generation,
+            vec![target.clone()],
+            EdgeCompleteness::Complete,
+            0,
+            Vec::new(),
+        )
+    };
+    for selected in [false, true] {
+        let mut cache = if selected {
+            EdgeTraversalCache::with_selected_inverse(index(), SelectedEdgesOfTelemetry::default())
+        } else {
+            EdgeTraversalCache::default()
+        };
+        let mut diagnostics = Vec::new();
+        for _ in 0..2 {
+            cache.report_inverse_completeness(
+                fixture.workspace.analyzer(),
+                &target,
+                Language::Rust,
+                &result,
+                &mut diagnostics,
+            );
+        }
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(diagnostics.iter().any(|d| d.code
+            == CodeQueryDiagnosticCode::SemanticResultsOmitted
+            && d.incompleteness == brokk_bifrost_rql::Incompleteness::Content));
+        assert!(diagnostics.iter().any(|d| d.code
+            == CodeQueryDiagnosticCode::EdgeDerivationIncomplete
+            && d.incompleteness
+                == brokk_bifrost_rql::Incompleteness::Operational(
+                    brokk_bifrost_rql::DiagnosticExecutionCause::Provider
+                )));
+    }
+}

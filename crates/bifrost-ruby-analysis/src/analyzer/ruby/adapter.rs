@@ -8,9 +8,7 @@ use crate::analyzer::ruby::*;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 
 use brokk_bifrost_analysis::analyzer::cognitive_complexity;
-use brokk_bifrost_ruby::adapter::{
-    RUBY_COGNITIVE_CONFIG, RUBY_FILE_EXTENSION, parse_ruby_file, ruby_extract_call_receiver,
-};
+use brokk_bifrost_ruby::adapter::{RUBY_COGNITIVE_CONFIG, RUBY_FILE_EXTENSION, parse_ruby_file};
 use brokk_bifrost_ruby::queries::RUBY_QUERY_DIRECTORY;
 use brokk_bifrost_ruby::test_detection::ruby_contains_tests;
 use tree_sitter::Tree;
@@ -19,6 +17,13 @@ use tree_sitter::Tree;
 pub struct RubyAdapter;
 
 impl LanguageAdapter for RubyAdapter {
+    // This legacy engine does not produce parse-time semantic IR.
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn workspace_signature_producer(
         &self,
     ) -> Option<
@@ -64,10 +69,6 @@ impl LanguageAdapter for RubyAdapter {
         ruby_contains_tests(tree.root_node(), source)
     }
 
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        ruby_extract_call_receiver(reference)
-    }
-
     fn parse_file(
         &self,
         file: &ProjectFile,
@@ -83,18 +84,10 @@ impl LanguageAdapter for RubyAdapter {
 }
 
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for RubyAdapter {
-    // This legacy engine does not produce parse-time semantic IR.
-    fn parse_time_semantic_lowerer(
+    fn source_fact_writer(
         &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
-
-    fn source_fact_storage(
-        &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        Some(&crate::analyzer::ruby::source_publication::SOURCE_STORAGE)
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        Some(brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind::Ruby)
     }
     fn requires_source_declaration_metadata_bridges(&self) -> bool {
         true

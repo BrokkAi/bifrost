@@ -117,6 +117,7 @@ mod python_residency_tests {
             &[Language::Python],
             &discovery_declaring_with_stub_artifacts("python", &["requests"]),
         );
+        crate::engine_tests::prepare_python_resolution(&fixture.workspace);
         let result = fixture.traced_result();
         assert_eq!(
             expect_row(&result.rows, fixture.at("requests.get"), "declared read").resolution_status,
@@ -148,6 +149,7 @@ mod python_residency_tests {
             "    return nonsuch.get\n",
         );
         let undiscovered = Fixture::new(Language::Python, "app/client.py", source);
+        crate::engine_tests::prepare_python_resolution(&undiscovered.workspace);
         let trace_rows = undiscovered.traced_result();
         assert_eq!(
             expect_row(
@@ -185,6 +187,7 @@ mod python_residency_tests {
                 &[Language::Python],
                 &discovery_declaring_with_stub_artifacts("python", &["requests"]),
             );
+        crate::engine_tests::prepare_python_resolution(&declared_elsewhere.workspace);
         let result = declared_elsewhere.traced_result();
         assert_eq!(
             expect_row(

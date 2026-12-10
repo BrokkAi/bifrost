@@ -9,11 +9,16 @@ pub(crate) mod fixture {
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
     #[doc(hidden)]
     pub struct SourceStorageFixtureAdapter(
-        pub(crate)  Option<
-            &'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage,
-        >,
+        pub(crate) Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind>,
     );
     impl LanguageAdapter for SourceStorageFixtureAdapter {
+        fn parse_time_semantic_lowerer(
+            &self,
+        ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer>
+        {
+            None
+        }
+
         fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
             JavaAdapter.line_data_kinds()
         }
@@ -23,10 +28,6 @@ pub(crate) mod fixture {
 
         fn file_extension(&self) -> &'static str {
             JavaAdapter.file_extension()
-        }
-
-        fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-            JavaAdapter.extract_call_receiver(reference)
         }
 
         fn parse_file(
@@ -40,22 +41,15 @@ pub(crate) mod fixture {
     }
     impl StoreLanguageAdapter for SourceStorageFixtureAdapter {
         // Test adapter.
-        fn parse_time_semantic_lowerer(
-            &self,
-        ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer>
-        {
-            None
-        }
         fn language(&self) -> Language {
             Language::Java
         }
         fn produces_canonical_source_facts(&self) -> bool {
             true
         }
-        fn source_fact_storage(
+        fn source_fact_writer(
             &self,
-        ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-        {
+        ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
             self.0
         }
     }

@@ -45,6 +45,7 @@ const CALL_SHAPE_ARGUMENT_ID_DOMAIN: &[u8] = b"bifrost.code_query.call_shape_arg
 /// The mandatory terminal row for one analyzed call site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallShapeOutcome {
+    pub callee_name_fixed_by_method_syntax: bool,
     /// Stable row ID; equal to `site_id` because the outcome is one-per-site.
     pub id: String,
     /// Content-scoped stable site identity shared by group and argument rows.
@@ -324,6 +325,10 @@ pub fn call_shape_for_call(
             receiver_range,
             call_kind,
             coverage,
+            callee_name_fixed_by_method_syntax: call
+                .call_site
+                .as_ref()
+                .is_some_and(|site| site.callee_name_fixed_by_method_syntax),
             callee_provenance: call
                 .call_site
                 .as_ref()
@@ -371,6 +376,7 @@ pub fn selection_call_shape(
                 .map(|target| super::range_for_span(facts, target.span)),
             call_kind: CallKind::Method,
             coverage: CallShapeCoverage::Exact,
+            callee_name_fixed_by_method_syntax: false,
             callee_provenance: None,
         },
         groups: Vec::new(),
@@ -406,6 +412,21 @@ pub fn call_shapes_in_file(
         }
     }
     reports
+}
+
+/// Index call-site spans without building argument groups or report identities.
+pub(crate) fn call_site_ranges_in_file(facts: &FileFacts) -> Vec<Range> {
+    call_site_ranges(facts).collect()
+}
+
+pub(crate) fn call_site_ranges(facts: &FileFacts) -> impl Iterator<Item = Range> + '_ {
+    facts.nodes().iter().enumerate().filter_map(|(id, node)| {
+        if !node.kind.satisfies(NormalizedKind::Call) {
+            return None;
+        }
+        let call_id = u32::try_from(id).expect("facts arena node IDs fit u32");
+        (application_root(facts, call_id) == call_id).then_some(node.range)
+    })
 }
 
 /// What the selected procedure does with the candidate invocation at a source

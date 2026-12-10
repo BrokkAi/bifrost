@@ -6,7 +6,7 @@
 //! compiled semantic-pack types. Conversion happens only through the explicit
 //! import and export adapters in this module.
 
-pub use brokk_bifrost_semantic::analyzer::semantic_model::csmi::*;
+pub use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::*;
 pub use python::{CsmiShapeAuthoringError, author_python_callable_shape_evidence};
 
 #[cfg(test)]
@@ -382,9 +382,12 @@ pub(crate) mod tests {
             has_explicit_type_terms: false,
             type_parameters: Vec::new(),
             type_parameter_constraints: Vec::new(),
+            enclosing_type_parameters: Vec::new(),
+            declaration_type_parameter_bounds: None,
             underlying_type: None,
             value_semantics: None,
             jvm_inventory: None,
+            jvm_hierarchy_only: None,
             type_parameter_defaults: Vec::new(),
             implemented_traits: Vec::new(),
             generic_trait_impls: Vec::new(),
@@ -1894,6 +1897,7 @@ pub(crate) mod tests {
             implemented_traits_complete: false,
             generic_trait_impls_complete: false,
             jvm_inventory: None,
+            jvm_hierarchy_only: None,
             type_parameter_defaults: Vec::new(),
             implemented_traits: Vec::new(),
             generic_trait_impls: Vec::new(),
@@ -1910,6 +1914,8 @@ pub(crate) mod tests {
             has_explicit_type_terms: false,
             type_parameters: Vec::new(),
             type_parameter_constraints: Vec::new(),
+            enclosing_type_parameters: Vec::new(),
+            declaration_type_parameter_bounds: None,
             underlying_type: None,
             value_semantics: None,
             embedded_types: Vec::new(),
@@ -1926,6 +1932,7 @@ pub(crate) mod tests {
         let activation = pack.shards[0].activation.clone();
         pack.shards.push(AuthoredShard {
             callable_values: None,
+            macro_effects: None,
             id: "summaries.widget".to_owned(),
             activation,
             payload: AuthoredPayload::ProcedureSummaries {
@@ -2048,6 +2055,7 @@ pub(crate) mod tests {
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".to_owned(),
                 ecosystem: "maven".to_owned(),
                 package: Some(CatalogCoordinate {
@@ -2059,7 +2067,7 @@ pub(crate) mod tests {
                 target: None,
                 configuration: None,
                 production_input_digest: None,
-verified_raw_artifacts: (Some(sha256)).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
+verified_raw_artifacts: (Some(sha256)).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
             }],
             controls: Vec::new(),
             limits: Default::default(),
@@ -4662,6 +4670,7 @@ verified_raw_artifacts: (Some(sha256)).into_iter().map(|sha256: String| brokk_bi
             .expect("whole-pack admission verifies both shards");
         let row = |purl: &str, digest: String| {
             SemanticModelActivationEvidence {
+            authored_block: None,
             language: "python".to_owned(),
             ecosystem: "python".to_owned(),
             package: Some(CatalogCoordinate {
@@ -4673,7 +4682,7 @@ verified_raw_artifacts: (Some(sha256)).into_iter().map(|sha256: String| brokk_bi
             target: None,
             configuration: None,
             production_input_digest: None,
-verified_raw_artifacts: (Some(digest)).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
+verified_raw_artifacts: (Some(digest)).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
         }
         };
         let summary = ProcedureSummaryTargetKey::new(
@@ -4803,6 +4812,7 @@ verified_raw_artifacts: (Some(digest)).into_iter().map(|sha256: String| brokk_bi
         let runtime_purl = "pkg:pypi/beautifulsoup4@4.13.0";
         let row = |purl: &str, digest: String| {
             SemanticModelActivationEvidence {
+            authored_block: None,
             language: "python".to_owned(),
             ecosystem: "python".to_owned(),
             package: Some(CatalogCoordinate {
@@ -4814,7 +4824,7 @@ verified_raw_artifacts: (Some(digest)).into_iter().map(|sha256: String| brokk_bi
             target: None,
             configuration: None,
             production_input_digest: None,
-verified_raw_artifacts: (Some(digest)).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
+verified_raw_artifacts: (Some(digest)).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
         }
         };
         let target = ProcedureSummaryTargetKey::new("python", "bs4", "bs4.parse", false, 1);

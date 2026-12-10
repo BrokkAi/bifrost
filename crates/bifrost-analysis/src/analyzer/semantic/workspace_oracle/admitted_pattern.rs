@@ -397,6 +397,12 @@ impl<'a> AdmittedPatternSemanticOracle<'a> {
                             digest.value(&entry.index.point.get().to_le_bytes());
                             digest.value(&entry.index.placeholder_event.to_le_bytes());
                             digest.value(&(entry.gap.index() as u64).to_le_bytes());
+                            if let Some(payload_gap) = entry.payload_gap {
+                                digest.value(b"payload-gap:some");
+                                digest.value(&(payload_gap.index() as u64).to_le_bytes());
+                            } else {
+                                digest.value(b"payload-gap:none");
+                            }
                             digest.value(entry.field_id.as_bytes());
                             digest.value(entry.pack_digest.as_bytes());
                             digest.value(entry.record_id.as_bytes());
@@ -580,6 +586,11 @@ fn build_admitted_entry(
             candidate_ordinal: candidate.ordinal,
         },
         gap: gap_id,
+        payload_gap: brokk_bifrost_semantic::analyzer::semantic::pattern_placeholder_payload_gap(
+            procedure,
+            candidate.point,
+            candidate.binder,
+        ),
         source,
         target,
         receipt_digest,

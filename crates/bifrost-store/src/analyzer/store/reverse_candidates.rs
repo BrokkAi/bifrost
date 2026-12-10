@@ -293,3 +293,27 @@ fn read_reverse_candidates_sql(
         result => result,
     }
 }
+
+/// The source-owned reference inventory of each candidate fragment, in input
+/// order, with exact active-stage closure claims applied in one batch. A
+/// language chooses the candidate mounts; this owns how their enumeration
+/// completeness is read. None when cancelled.
+pub(crate) fn reverse_mount_inventory_completions(
+    lexical: &SelectedResolutionLexicalSource<'_, '_>,
+    fragments: &[BindingFragmentId],
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<ResolutionCompletion>>> {
+    let session = ResolutionSession::unbounded();
+    let mut completions = Vec::with_capacity(fragments.len());
+    for &fragment in fragments {
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        completions.push(lexical.reference_inventory_completion(
+            fragment,
+            cancellation,
+            &session,
+        )?);
+    }
+    lexical.close_completions(&completions, cancellation)
+}

@@ -82,7 +82,7 @@ pub(in crate::analyzer::store) fn nominal_package_rules(
 }
 
 static JVM_PACKAGE_RULES: JvmPackageRules = JvmPackageRules {
-    languages: &[Language::Java, Language::Kotlin, Language::Scala],
+    languages: brokk_bifrost_resolution::workspace_inputs::JVM_PACKAGE_LANGUAGES,
     storage_languages: &["java", "kotlin", "scala"],
 };
 
@@ -290,15 +290,6 @@ pub(in crate::analyzer) trait NominalLanguageRules: Sync + 'static {
         completion: &crate::analyzer::resolution::ResolutionCompletion,
         cancellation: &CancellationToken,
     ) -> Result<Option<super::jvm_context::JvmRoutePublication>>;
-    /// Required: the language's implicitly imported roots.
-    fn implicit_root_providers(
-        &self,
-    ) -> &'static [crate::analyzer::resolution::JvmImplicitRootProvider];
-    /// Lower values shadow higher values. None keeps same-rank defaults.
-    fn implicit_root_precedence(
-        &self,
-        provider: crate::analyzer::resolution::JvmImplicitRootProvider,
-    ) -> Option<u32>;
     /// Required: source languages eligible for the exact package-peer provider.
     fn package_peer_languages(&self) -> &'static [Language];
     /// Required: the package declared by source clauses, or None when absent.
@@ -563,7 +554,6 @@ struct JvmLanguageRules {
     record_gap: RecordImportGap,
     context_inventory: bool,
     package_inventory: bool,
-    access: crate::analyzer::resolution::JvmDeclarationAccessRules,
     access_source: for<'a, 'b> fn(
         &SelectedResolutionOperation<'a, 'b>,
         super::SemanticId,
@@ -571,7 +561,6 @@ struct JvmLanguageRules {
         std::sync::Arc<dyn crate::analyzer::resolution::SelectedDeclarationAccessSource>,
     >,
     package_access_anchor: PackageAccessAnchor,
-    lexical_package_languages: &'static [Language],
     access_endpoints: bool,
     lexical_access: bool,
     implicit_project_access: bool,
@@ -672,19 +661,6 @@ impl NominalLanguageRules for JvmLanguageRules {
     ) -> Result<Option<super::jvm_context::JvmRoutePublication>> {
         (self.qualified_bridges)(operation, self.language, half, completion, cancellation)
     }
-    fn implicit_root_providers(
-        &self,
-    ) -> &'static [crate::analyzer::resolution::JvmImplicitRootProvider] {
-        crate::analyzer::resolution::language_implicit_root_providers(self.language)
-    }
-    fn implicit_root_precedence(
-        &self,
-        provider: crate::analyzer::resolution::JvmImplicitRootProvider,
-    ) -> Option<u32> {
-        brokk_bifrost_jvm::intrinsics::language_implicit_roots(self.language)
-            .iter()
-            .find_map(|(root, rank)| (*root == provider).then_some(*rank))
-    }
     fn package_peer_languages(&self) -> &'static [Language] {
         self.package_peers
     }
@@ -735,7 +711,10 @@ impl NominalLanguageRules for JvmLanguageRules {
         &JVM_PACKAGE_RULES
     }
     fn declaration_access_rules(&self) -> crate::analyzer::resolution::JvmDeclarationAccessRules {
-        self.access
+        crate::analyzer::resolution::fact_source::language_jvm_declaration_access_rules(
+            self.language,
+        )
+        .expect("a JVM nominal rule table belongs to a JVM language")
     }
     fn declaration_access_source(
         &self,
@@ -749,7 +728,7 @@ impl NominalLanguageRules for JvmLanguageRules {
         self.package_access_anchor
     }
     fn lexical_package_languages(&self) -> &'static [Language] {
-        self.lexical_package_languages
+        crate::analyzer::resolution::fact_source::jvm_lexical_package_languages(self.language)
     }
     fn has_declaration_access_endpoints(&self) -> bool {
         self.access_endpoints
@@ -925,10 +904,8 @@ static JAVA_RULES: JvmLanguageRules = JvmLanguageRules {
     unindexed_implicit_package: Some("java.lang"),
 
     language: Language::Java,
-    access: crate::analyzer::resolution::JvmDeclarationAccessRules::Java,
     access_source: no_declaration_access_source,
     package_access_anchor: PackageAccessAnchor::ImportToken,
-    lexical_package_languages: &[],
     access_endpoints: true,
     lexical_access: false,
     implicit_project_access: false,
@@ -992,10 +969,8 @@ static KOTLIN_RULES: JvmLanguageRules = JvmLanguageRules {
     unindexed_implicit_package: None,
 
     language: Language::Kotlin,
-    access: crate::analyzer::resolution::JvmDeclarationAccessRules::Kotlin,
     access_source: selected_declaration_access_source,
     package_access_anchor: PackageAccessAnchor::LexicalSource,
-    lexical_package_languages: &[Language::Kotlin],
     access_endpoints: false,
     lexical_access: false,
     implicit_project_access: true,
@@ -1058,10 +1033,8 @@ static SCALA_RULES: JvmLanguageRules = JvmLanguageRules {
     unindexed_implicit_package: None,
 
     language: Language::Scala,
-    access: crate::analyzer::resolution::JvmDeclarationAccessRules::Scala,
     access_source: selected_declaration_access_source,
     package_access_anchor: PackageAccessAnchor::LexicalSource,
-    lexical_package_languages: &[Language::Scala],
     access_endpoints: true,
     lexical_access: true,
     implicit_project_access: true,

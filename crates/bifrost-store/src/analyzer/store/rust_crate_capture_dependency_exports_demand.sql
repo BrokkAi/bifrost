@@ -1,1 +1,0 @@
-SELECT DISTINCT r.target_crate_key,'module',r.target_module_path,NULL,NULL FROM (SELECT target_crate_key,target_module_path FROM cr_routes UNION SELECT target_crate_key,target_module_path FROM cr_impl_subject_routes UNION SELECT target_crate_key,target_module_path FROM cr_impl_trait_routes) r WHERE r.target_crate_key<>(SELECT crate_key FROM cr_identity);

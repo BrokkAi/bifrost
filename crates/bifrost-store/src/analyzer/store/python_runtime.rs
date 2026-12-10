@@ -4,6 +4,14 @@
 //! issue their SQL through `with_python_runtime_acquisition`; result rows live
 //! only for that query and no workspace-sized Rust index is retained.
 
+use super::workspace_inputs::WorkspaceConfigurationInputStorage;
+pub use brokk_bifrost_store_api::python_runtime::{
+    PythonRuntimeArtifactInput, PythonRuntimeBindingStatus, PythonRuntimeEnvironmentInput,
+    PythonRuntimeFrontierInput, PythonRuntimeFrontierKind, PythonRuntimeMemberInput,
+    PythonRuntimeMemberRole, PythonRuntimeProviderInput, PythonRuntimeScopeAncestor,
+    PythonRuntimeStatus,
+};
+
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -35,22 +43,10 @@ pub use brokk_bifrost_store_api::python_runtime::{
     PythonRuntimeAcquisitionId, PythonRuntimeProviderPublication,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub enum PythonRuntimeStatus {
-    ArchiveVerified,
-    Incomplete,
-    Unresolved,
-    Conflicting,
-    Cancelled,
-    BytesMatched,
-    StubOnly,
-    MissingInstalled,
-    ContentMismatch,
-    Unsupported,
+trait PythonRuntimeStatusStoreExt: Copy {
+    fn as_sql(self) -> &'static str;
 }
-
-impl PythonRuntimeStatus {
+impl PythonRuntimeStatusStoreExt for PythonRuntimeStatus {
     fn as_sql(self) -> &'static str {
         match self {
             Self::ArchiveVerified => "archive_verified",
@@ -67,16 +63,10 @@ impl PythonRuntimeStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub enum PythonRuntimeMemberRole {
-    Runtime,
-    Stub,
-    RuntimeAndStub,
-    Other,
+trait PythonRuntimeMemberRoleStoreExt: Copy {
+    fn as_sql(self) -> &'static str;
 }
-
-impl PythonRuntimeMemberRole {
+impl PythonRuntimeMemberRoleStoreExt for PythonRuntimeMemberRole {
     fn as_sql(self) -> &'static str {
         match self {
             Self::Runtime => "runtime",
@@ -87,14 +77,10 @@ impl PythonRuntimeMemberRole {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub enum PythonRuntimeBindingStatus {
-    Unresolved,
-    Conflict,
+trait PythonRuntimeBindingStatusStoreExt: Copy {
+    fn as_sql(self) -> &'static str;
 }
-
-impl PythonRuntimeBindingStatus {
+impl PythonRuntimeBindingStatusStoreExt for PythonRuntimeBindingStatus {
     fn as_sql(self) -> &'static str {
         match self {
             Self::Unresolved => "unresolved",
@@ -103,26 +89,28 @@ impl PythonRuntimeBindingStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub enum PythonRuntimeFrontierKind {
-    ExtraInstalledCandidate,
-    SourceShadowCandidate,
-    CompetingRuntimeProvider,
-    NamespaceContributor,
-    PackageInitializerEffects,
-    CandidatePathCollision,
-    CandidateIdentityUnknown,
-    MissingInstalledCandidate,
-    SymlinkSkipped,
-    PathUnreadable,
-    ScanLimit,
-    ScanDepthLimit,
-    ImportPathOrderUnknown,
-    ImportHookSemanticsUnknown,
+trait PythonRuntimeFrontierKindStoreExt: Copy {
+    const ALL: [Self; 14];
+    fn as_sql(self) -> &'static str;
 }
+impl PythonRuntimeFrontierKindStoreExt for PythonRuntimeFrontierKind {
+    const ALL: [Self; 14] = [
+        Self::ExtraInstalledCandidate,
+        Self::SourceShadowCandidate,
+        Self::CompetingRuntimeProvider,
+        Self::NamespaceContributor,
+        Self::PackageInitializerEffects,
+        Self::CandidatePathCollision,
+        Self::CandidateIdentityUnknown,
+        Self::MissingInstalledCandidate,
+        Self::SymlinkSkipped,
+        Self::PathUnreadable,
+        Self::ScanLimit,
+        Self::ScanDepthLimit,
+        Self::ImportPathOrderUnknown,
+        Self::ImportHookSemanticsUnknown,
+    ];
 
-impl PythonRuntimeFrontierKind {
     fn as_sql(self) -> &'static str {
         match self {
             Self::ExtraInstalledCandidate => "extra_installed_candidate",
@@ -143,124 +131,14 @@ impl PythonRuntimeFrontierKind {
     }
 }
 
-/// One configured Python source scope. Invalid or unresolved roots remain as
-/// rows with a NULL normalized scope path and are returned as frontiers for
-/// every provider request; they are never silently dropped.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeEnvironmentInput {
-    #[doc(hidden)]
-    pub source_scope: PathBuf,
-    #[doc(hidden)]
-    pub status: PythonRuntimeStatus,
-    #[doc(hidden)]
-    pub diagnostic: Option<String>,
-    #[doc(hidden)]
-    pub artifacts: Vec<PythonRuntimeArtifactInput>,
-    #[doc(hidden)]
-    pub frontiers: Vec<PythonRuntimeFrontierInput>,
-    #[doc(hidden)]
-    pub declared_environment: Option<PythonDeclaredEnvironmentConfig>,
-    #[doc(hidden)]
-    pub project_config: Option<CsmiArtifactDigest>,
-}
+pub use brokk_bifrost_resolution::store_jvm_python_api::PythonRuntimeScopeRow;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeArtifactInput {
-    /// The exact package URL reported for the archive, when metadata resolved.
-    #[doc(hidden)]
-    pub purl: Option<String>,
-    #[doc(hidden)]
-    pub raw_version: Option<String>,
-    /// SHA-256 of the original archive bytes, distinct from the acquisition
-    /// digest that identifies the complete provider input set.
-    #[doc(hidden)]
-    pub archive_sha256: Option<String>,
-    #[doc(hidden)]
-    pub archive_path: PathBuf,
-    #[doc(hidden)]
-    pub installed_root: PathBuf,
-    #[doc(hidden)]
-    pub status: PythonRuntimeStatus,
-    #[doc(hidden)]
-    pub diagnostic: Option<String>,
-    #[doc(hidden)]
-    pub members: Vec<PythonRuntimeMemberInput>,
-    #[doc(hidden)]
-    pub providers: Vec<PythonRuntimeProviderInput>,
+trait PythonRuntimeScopeRowStoreExt: Sized {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self>;
 }
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeMemberInput {
+impl PythonRuntimeScopeRowStoreExt for PythonRuntimeScopeRow {
     #[doc(hidden)]
-    pub archive_member_path: PathBuf,
-    #[doc(hidden)]
-    pub installed_path: Option<PathBuf>,
-    #[doc(hidden)]
-    pub member_sha256: Option<String>,
-    #[doc(hidden)]
-    pub installed_sha256: Option<String>,
-    #[doc(hidden)]
-    pub installed_bytes_match: Option<bool>,
-    #[doc(hidden)]
-    pub role: PythonRuntimeMemberRole,
-    #[doc(hidden)]
-    pub status: PythonRuntimeStatus,
-    #[doc(hidden)]
-    pub diagnostic: Option<String>,
-}
-
-/// An import-name candidate can point to any member in its artifact. Several
-/// rows for one name are intentional: ambiguity is evidence, not a reason to
-/// pick one provider or prune the others.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeProviderInput {
-    #[doc(hidden)]
-    pub import_name: String,
-    #[doc(hidden)]
-    pub member_index: Option<usize>,
-    #[doc(hidden)]
-    pub status: PythonRuntimeBindingStatus,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeFrontierInput {
-    #[doc(hidden)]
-    pub kind: PythonRuntimeFrontierKind,
-    #[doc(hidden)]
-    pub root: PathBuf,
-    #[doc(hidden)]
-    pub path: Option<PathBuf>,
-    #[doc(hidden)]
-    pub import_name: Option<String>,
-    #[doc(hidden)]
-    pub message: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeScopeRow {
-    #[doc(hidden)]
-    pub environment_id: i64,
-    #[doc(hidden)]
-    pub source_scope: String,
-    #[doc(hidden)]
-    pub scope_path: Option<String>,
-    #[doc(hidden)]
-    pub scope_depth: Option<i64>,
-    #[doc(hidden)]
-    pub status: String,
-    #[doc(hidden)]
-    pub diagnostic: Option<String>,
-}
-
-impl PythonRuntimeScopeRow {
-    #[doc(hidden)]
-    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             environment_id: row.get(0)?,
             source_scope: row.get(1)?,
@@ -272,52 +150,14 @@ impl PythonRuntimeScopeRow {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeProviderCandidateRow {
-    #[doc(hidden)]
-    pub provider_id: i64,
-    #[doc(hidden)]
-    pub environment_id: i64,
-    #[doc(hidden)]
-    pub artifact_id: i64,
-    #[doc(hidden)]
-    pub member_id: Option<i64>,
-    #[doc(hidden)]
-    pub import_name: String,
-    #[doc(hidden)]
-    pub binding_status: String,
-    #[doc(hidden)]
-    pub purl: Option<String>,
-    #[doc(hidden)]
-    pub raw_version: Option<String>,
-    #[doc(hidden)]
-    pub archive_sha256: Option<String>,
-    #[doc(hidden)]
-    pub archive_path: String,
-    #[doc(hidden)]
-    pub installed_root: String,
-    #[doc(hidden)]
-    pub artifact_status: String,
-    #[doc(hidden)]
-    pub archive_member_path: Option<String>,
-    #[doc(hidden)]
-    pub installed_path: Option<String>,
-    #[doc(hidden)]
-    pub member_sha256: Option<String>,
-    #[doc(hidden)]
-    pub installed_sha256: Option<String>,
-    #[doc(hidden)]
-    pub installed_bytes_match: Option<bool>,
-    #[doc(hidden)]
-    pub member_role: Option<String>,
-    #[doc(hidden)]
-    pub member_status: Option<String>,
-}
+pub use brokk_bifrost_resolution::store_jvm_python_api::PythonRuntimeProviderCandidateRow;
 
-impl PythonRuntimeProviderCandidateRow {
+trait PythonRuntimeProviderCandidateRowStoreExt: Sized {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self>;
+}
+impl PythonRuntimeProviderCandidateRowStoreExt for PythonRuntimeProviderCandidateRow {
     #[doc(hidden)]
-    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             provider_id: row.get(0)?,
             environment_id: row.get(1)?,
@@ -335,7 +175,7 @@ impl PythonRuntimeProviderCandidateRow {
             installed_path: row.get(13)?,
             member_sha256: row.get(14)?,
             installed_sha256: row.get(15)?,
-            installed_bytes_match: row.get(16)?,
+            installed_bytes_match: read_installed_bytes_match(row, 16)?,
             member_role: row.get(17)?,
             member_status: row.get(18)?,
         })
@@ -465,10 +305,11 @@ pub const PYTHON_RUNTIME_UNNAMED_SCOPE_FRONTIERS_SQL: &str =
      WHERE acquisition_id = ?1 AND environment_id = ?2 AND import_name IS NULL";
 
 /// Resolve a declared environment only when both its scope row and acquisition
-/// match. The selected declaration ID scopes all three ordered child reads.
+/// match. The roots, config inputs and extras are positional JSONB arrays on
+/// the same row, ordered by ordinal.
 #[doc(hidden)]
 pub const PYTHON_RUNTIME_DECLARED_ENVIRONMENT_SQL: &str =
-    "SELECT declared_environment_id, producer_version, resolver_version,
+    "SELECT producer_version, resolver_version,
             interpreter_path, interpreter_sha256, interpreter_implementation,
             interpreter_python_version, interpreter_abi, interpreter_platform,
             isolation_mode, site_startup_mode, environment_mode, import_path_mode,
@@ -476,61 +317,35 @@ pub const PYTHON_RUNTIME_DECLARED_ENVIRONMENT_SQL: &str =
             entry_mode, entry_root_slot_id, entry_relative_path,
             working_directory_root_slot_id, working_directory,
             project_config_algorithm, project_config_coverage,
-            project_config_canonicalization, project_config_digest
+            project_config_canonicalization, project_config_digest,
+            json(extras_jsonb), json(inputs_jsonb), json(roots_jsonb)
      FROM python_runtime_declared_environments INDEXED BY python_runtime_declared_environments_by_environment
      WHERE acquisition_id = ?1 AND environment_id = ?2";
 
-#[doc(hidden)]
-pub const PYTHON_RUNTIME_DECLARED_ROOTS_SQL: &str =
-    "SELECT ordinal, semantic_id, role, path, artifact_index
-     FROM python_runtime_declared_roots
-     WHERE declared_environment_id = ?1
-     ORDER BY ordinal";
+pub use brokk_bifrost_resolution::store_jvm_python_api::PythonRuntimeFrontierRow;
 
-#[doc(hidden)]
-pub const PYTHON_RUNTIME_DECLARED_INPUTS_SQL: &str = "SELECT ordinal, input_id, role, path, sha256
-     FROM python_runtime_declared_inputs
-     WHERE declared_environment_id = ?1
-     ORDER BY ordinal";
-
-#[doc(hidden)]
-pub const PYTHON_RUNTIME_DECLARED_EXTRAS_SQL: &str = "SELECT ordinal, extra
-     FROM python_runtime_declared_extras
-     WHERE declared_environment_id = ?1
-     ORDER BY ordinal";
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeScopeAncestor {
-    #[doc(hidden)]
-    pub path: String,
-    #[doc(hidden)]
-    pub depth: i64,
+trait PythonRuntimeFrontierRowStoreExt: Sized {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self>;
 }
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeFrontierRow {
+impl PythonRuntimeFrontierRowStoreExt for PythonRuntimeFrontierRow {
     #[doc(hidden)]
-    pub frontier_id: i64,
-    #[doc(hidden)]
-    pub kind: String,
-    #[doc(hidden)]
-    pub root_path: String,
-    #[doc(hidden)]
-    pub path: Option<String>,
-    #[doc(hidden)]
-    pub import_name: Option<String>,
-    #[doc(hidden)]
-    pub message: String,
-}
-
-impl PythonRuntimeFrontierRow {
-    #[doc(hidden)]
-    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let kind: String = row.get(1)?;
+        if !PythonRuntimeFrontierKind::ALL
+            .iter()
+            .any(|candidate| candidate.as_sql() == kind)
+        {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(StoreError::corrupt(format!(
+                    "invalid Python runtime frontier kind {kind:?}"
+                ))),
+            ));
+        }
         Ok(Self {
             frontier_id: row.get(0)?,
-            kind: row.get(1)?,
+            kind,
             root_path: row.get(2)?,
             path: row.get(3)?,
             import_name: row.get(4)?,
@@ -539,34 +354,29 @@ impl PythonRuntimeFrontierRow {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeArtifactMemberRow {
-    #[doc(hidden)]
-    pub member_id: i64,
-    #[doc(hidden)]
-    pub artifact_id: i64,
-    #[doc(hidden)]
-    pub archive_member_path: String,
-    #[doc(hidden)]
-    pub installed_path: Option<String>,
-    #[doc(hidden)]
-    pub member_sha256: Option<String>,
-    #[doc(hidden)]
-    pub installed_sha256: Option<String>,
-    #[doc(hidden)]
-    pub installed_bytes_match: Option<bool>,
-    #[doc(hidden)]
-    pub member_role: String,
-    #[doc(hidden)]
-    pub status: String,
-    #[doc(hidden)]
-    pub diagnostic: Option<String>,
+fn read_installed_bytes_match(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<bool>> {
+    match row.get::<_, Option<i64>>(column)? {
+        None => Ok(None),
+        Some(0) => Ok(Some(false)),
+        Some(1) => Ok(Some(true)),
+        Some(value) => Err(rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Integer,
+            Box::new(StoreError::corrupt(format!(
+                "invalid Python runtime installed_bytes_match {value}: expected NULL, 0 or 1"
+            ))),
+        )),
+    }
 }
 
-impl PythonRuntimeArtifactMemberRow {
+pub use brokk_bifrost_resolution::store_jvm_python_api::PythonRuntimeArtifactMemberRow;
+
+trait PythonRuntimeArtifactMemberRowStoreExt: Sized {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self>;
+}
+impl PythonRuntimeArtifactMemberRowStoreExt for PythonRuntimeArtifactMemberRow {
     #[doc(hidden)]
-    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         let member = Self {
             member_id: row.get(0)?,
             artifact_id: row.get(1)?,
@@ -574,7 +384,7 @@ impl PythonRuntimeArtifactMemberRow {
             installed_path: row.get(3)?,
             member_sha256: row.get(4)?,
             installed_sha256: row.get(5)?,
-            installed_bytes_match: row.get(6)?,
+            installed_bytes_match: read_installed_bytes_match(row, 6)?,
             member_role: row.get(7)?,
             status: row.get(8)?,
             diagnostic: row.get(9)?,
@@ -599,7 +409,6 @@ impl PythonRuntimeArtifactMemberRow {
 }
 
 struct PythonRuntimeDeclaredEnvironmentRow {
-    declared_environment_id: i64,
     producer_version: String,
     resolver_version: String,
     interpreter_path: String,
@@ -624,43 +433,48 @@ struct PythonRuntimeDeclaredEnvironmentRow {
     project_config_coverage: String,
     project_config_canonicalization: String,
     project_config_digest: String,
+    extras_json: String,
+    inputs_json: String,
+    roots_json: String,
 }
 
 impl PythonRuntimeDeclaredEnvironmentRow {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
-            declared_environment_id: row.get(0)?,
-            producer_version: row.get(1)?,
-            resolver_version: row.get(2)?,
-            interpreter_path: row.get(3)?,
-            interpreter_sha256: row.get(4)?,
-            interpreter_implementation: row.get(5)?,
-            interpreter_python_version: row.get(6)?,
-            interpreter_abi: row.get(7)?,
-            interpreter_platform: row.get(8)?,
-            isolation_mode: row.get(9)?,
-            site_startup_mode: row.get(10)?,
-            environment_mode: row.get(11)?,
-            import_path_mode: row.get(12)?,
-            finder_mode: row.get(13)?,
-            editable_installs_mode: row.get(14)?,
-            native_extensions_mode: row.get(15)?,
-            entry_mode: row.get(16)?,
-            entry_root_slot_id: row.get(17)?,
-            entry_relative_path: row.get(18)?,
-            working_directory_root_slot_id: row.get(19)?,
-            working_directory: row.get(20)?,
-            project_config_algorithm: row.get(21)?,
-            project_config_coverage: row.get(22)?,
-            project_config_canonicalization: row.get(23)?,
-            project_config_digest: row.get(24)?,
+            producer_version: row.get(0)?,
+            resolver_version: row.get(1)?,
+            interpreter_path: row.get(2)?,
+            interpreter_sha256: row.get(3)?,
+            interpreter_implementation: row.get(4)?,
+            interpreter_python_version: row.get(5)?,
+            interpreter_abi: row.get(6)?,
+            interpreter_platform: row.get(7)?,
+            isolation_mode: row.get(8)?,
+            site_startup_mode: row.get(9)?,
+            environment_mode: row.get(10)?,
+            import_path_mode: row.get(11)?,
+            finder_mode: row.get(12)?,
+            editable_installs_mode: row.get(13)?,
+            native_extensions_mode: row.get(14)?,
+            entry_mode: row.get(15)?,
+            entry_root_slot_id: row.get(16)?,
+            entry_relative_path: row.get(17)?,
+            working_directory_root_slot_id: row.get(18)?,
+            working_directory: row.get(19)?,
+            project_config_algorithm: row.get(20)?,
+            project_config_coverage: row.get(21)?,
+            project_config_canonicalization: row.get(22)?,
+            project_config_digest: row.get(23)?,
+            extras_json: row.get(24)?,
+            inputs_json: row.get(25)?,
+            roots_json: row.get(26)?,
         })
     }
 }
 
 /// Reconstruct the complete declared import contract for exactly one existing
-/// environment/acquisition pair. Child rows are scoped through the returned
-/// declaration row and ordered by their persisted ordinals.
+/// environment/acquisition pair. Roots, inputs and extras come from the
+/// declaration row's positional JSONB arrays; position is the ordinal.
 #[doc(hidden)]
 pub fn python_runtime_declared_environment(
     tx: &Connection,
@@ -677,111 +491,8 @@ pub fn python_runtime_declared_environment(
     else {
         return Ok(None);
     };
-    let declared_environment_id = row.declared_environment_id;
-    let mut persisted_rows = 1_usize;
-
-    let roots = {
-        let mut statement = tx.prepare_cached(PYTHON_RUNTIME_DECLARED_ROOTS_SQL)?;
-        let remaining = MAX_PUBLICATION_ROWS - persisted_rows;
-        let rows = statement
-            .query_map([declared_environment_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
-                ))
-            })?
-            .take(remaining + 1)
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.len() > remaining {
-            return Err(StoreError::resource_bound(format!(
-                "Python declared-environment read exceeds {MAX_PUBLICATION_ROWS} rows"
-            )));
-        }
-        persisted_rows += rows.len();
-        rows
-    };
-    let root_slots = roots
-        .into_iter()
-        .enumerate()
-        .map(
-            |(position, (ordinal, slot_id, role, path, artifact_index))| {
-                Ok(PythonDeclaredRootSlot {
-                    ordinal: persisted_ordinal(ordinal, position, "root")?,
-                    slot_id,
-                    role: parse_declared_root_role(&role)?,
-                    path: PathBuf::from(path),
-                    artifact_index: artifact_index
-                        .map(|value| persisted_u32(value, "root artifact index"))
-                        .transpose()?,
-                })
-            },
-        )
-        .collect::<Result<Vec<_>>>()?;
-
-    let inputs = {
-        let mut statement = tx.prepare_cached(PYTHON_RUNTIME_DECLARED_INPUTS_SQL)?;
-        let remaining = MAX_PUBLICATION_ROWS - persisted_rows;
-        let rows = statement
-            .query_map([declared_environment_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })?
-            .take(remaining + 1)
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.len() > remaining {
-            return Err(StoreError::resource_bound(format!(
-                "Python declared-environment read exceeds {MAX_PUBLICATION_ROWS} rows"
-            )));
-        }
-        persisted_rows += rows.len();
-        rows
-    };
-    let config_inputs = inputs
-        .into_iter()
-        .enumerate()
-        .map(|(position, (ordinal, input_id, role, path, sha256))| {
-            Ok(PythonDeclaredConfigInput {
-                ordinal: persisted_ordinal(ordinal, position, "config input")?,
-                input_id,
-                role: parse_declared_input_role(&role)?,
-                path: PathBuf::from(path),
-                sha256,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let extras = {
-        let mut statement = tx.prepare_cached(PYTHON_RUNTIME_DECLARED_EXTRAS_SQL)?;
-        let remaining = MAX_PUBLICATION_ROWS - persisted_rows;
-        let rows = statement
-            .query_map([declared_environment_id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
-            .take(remaining + 1)
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.len() > remaining {
-            return Err(StoreError::resource_bound(format!(
-                "Python declared-environment read exceeds {MAX_PUBLICATION_ROWS} rows"
-            )));
-        }
-        rows
-    };
-    let extras = extras
-        .into_iter()
-        .enumerate()
-        .map(|(position, (ordinal, extra))| {
-            persisted_ordinal(ordinal, position, "extra")?;
-            Ok(extra)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (root_slots, config_inputs, extras) =
+        decode_declared_arrays(&row.extras_json, &row.inputs_json, &row.roots_json)?;
 
     let project_config = CsmiArtifactDigest {
         algorithm: parse_declared_digest_algorithm(&row.project_config_algorithm)?,
@@ -866,6 +577,16 @@ pub fn python_runtime_scope_ancestors(
     Ok(ancestors)
 }
 
+/// Reserved configuration row owned by Python runtime publication.
+#[doc(hidden)]
+pub use brokk_bifrost_store_api::python_runtime::PYTHON_RUNTIME_SELECTION_PATH;
+
+enum RuntimeConfigurationChange {
+    Keep,
+    Set(WorkspaceConfigurationInput),
+    Withdraw,
+}
+
 impl AnalyzerStore {
     /// Publish one immutable acquisition atomically with an optional exact
     /// workspace configuration version. The returned ID is an opaque scalar;
@@ -880,6 +601,91 @@ impl AnalyzerStore {
         environments: Vec<PythonRuntimeEnvironmentInput>,
         cancellation: &CancellationToken,
     ) -> Result<PythonRuntimeProviderPublication> {
+        self.publish_python_runtime_providers_with_active_set(
+            base_snapshot,
+            incarnation,
+            configuration_input,
+            evidence_digest,
+            environments,
+            None,
+            None,
+            cancellation,
+        )
+        .map(|(publication, _)| publication)
+    }
+
+    /// Commit the selected Python revision and desired model membership together.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_python_runtime_providers_with_active_set(
+        &self,
+        base_snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+        configuration_input: Option<WorkspaceConfigurationInput>,
+        evidence_digest: [u8; 32],
+        environments: Vec<PythonRuntimeEnvironmentInput>,
+        desired: Option<super::SemanticPackActiveSet>,
+        not_after: Option<i64>,
+        cancellation: &CancellationToken,
+    ) -> Result<(
+        PythonRuntimeProviderPublication,
+        Option<super::PublishedSemanticPackActiveSet>,
+    )> {
+        self.commit_python_runtime_selection(
+            base_snapshot,
+            incarnation,
+            configuration_input.map_or(
+                RuntimeConfigurationChange::Keep,
+                RuntimeConfigurationChange::Set,
+            ),
+            evidence_digest,
+            environments,
+            desired,
+            not_after,
+            cancellation,
+        )
+    }
+
+    /// Close the runtime-owned input and record exact absence at the new head.
+    #[doc(hidden)]
+    pub fn withdraw_python_runtime_providers_with_active_set(
+        &self,
+        base_snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+        desired: Option<super::SemanticPackActiveSet>,
+        not_after: Option<i64>,
+        cancellation: &CancellationToken,
+    ) -> Result<(
+        PythonRuntimeProviderPublication,
+        Option<super::PublishedSemanticPackActiveSet>,
+    )> {
+        self.commit_python_runtime_selection(
+            base_snapshot,
+            incarnation,
+            RuntimeConfigurationChange::Withdraw,
+            crate::analyzer::canonical_hash::sha256_bytes(b"[]"),
+            vec![],
+            desired,
+            not_after,
+            cancellation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_python_runtime_selection(
+        &self,
+        base_snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+        configuration: RuntimeConfigurationChange,
+        evidence_digest: [u8; 32],
+        environments: Vec<PythonRuntimeEnvironmentInput>,
+        desired: Option<super::SemanticPackActiveSet>,
+        not_after: Option<i64>,
+        cancellation: &CancellationToken,
+    ) -> Result<(
+        PythonRuntimeProviderPublication,
+        Option<super::PublishedSemanticPackActiveSet>,
+    )> {
         let row_count = publication_row_count(&environments)?;
         if row_count > MAX_PUBLICATION_ROWS {
             return Err(StoreError::resource_bound(format!(
@@ -892,11 +698,12 @@ impl AnalyzerStore {
         let base_snapshot = base_snapshot.clone();
         let cancellation = cancellation.clone();
         let csharp_rule_budget = self.retention_budget().clone();
-        self.conn.execute(move |conn| -> Result<PythonRuntimeProviderPublication> {
+        self.conn.execute(move |conn| -> Result<(PythonRuntimeProviderPublication, Option<super::PublishedSemanticPackActiveSet>)> {
             if cancellation.is_cancelled() {
                 return Err(StoreError::new("Python runtime provider publication cancelled"));
             }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(not_after) = not_after { Self::check_activation_write_deadline(not_after)?; }
             if base_snapshot.lang != "python" {
                 return Err(StoreError::new(format!(
                     "Python runtime providers require a python workspace snapshot, got {}",
@@ -923,8 +730,15 @@ impl AnalyzerStore {
             }
 
             let mut snapshot = base_snapshot.clone();
-            if let Some(configuration) = configuration_input {
-                configuration.retain(&tx)?;
+            let configuration_path = match &configuration {
+                RuntimeConfigurationChange::Keep => None,
+                RuntimeConfigurationChange::Set(input) => {
+                    input.retain(&tx)?;
+                    Some(input.relative_path())
+                }
+                RuntimeConfigurationChange::Withdraw => Some(PYTHON_RUNTIME_SELECTION_PATH),
+            };
+            if let Some(path) = configuration_path {
                 let old: Option<(i64, String)> = tx.prepare_cached("SELECT file_version_id, blob_oid FROM workspace_file_versions
                          WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3
                            AND input_kind = 'configuration' AND rel_path = ?4
@@ -933,19 +747,22 @@ impl AnalyzerStore {
                             base_snapshot.workspace_id.as_str(),
                             base_snapshot.lang,
                             base_snapshot.generation.0,
-                            configuration.relative_path(),
+                            path,
                         ],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;
-                let new_oid = configuration.content_oid().to_string();
-                if old.as_ref().map(|(_, oid)| oid.as_str()) != Some(new_oid.as_str()) {
+                let replacement = match &configuration {
+                    RuntimeConfigurationChange::Set(input) => Some(input.row()),
+                    _ => None,
+                };
+                let new_oid = replacement.as_ref().map(|row| row.content_oid.to_string());
+                if old.as_ref().map(|(_, oid)| oid) != new_oid.as_ref() {
                     if cancellation.is_cancelled() {
                         return Err(StoreError::new("Python runtime provider publication cancelled"));
                     }
                     let closed = old.map(|(id, _)| id).into_iter().collect::<Vec<_>>();
-                    let replacement = configuration.row();
-                    let replacements = [(WorkspaceInputKind::Configuration, &replacement)];
+                    let replacement = replacement.as_ref().map(|row| (WorkspaceInputKind::Configuration, row));
                     (snapshot, _) = workspace_inputs::publish_workspace_input_changes(
                         &tx,
                         &csharp_rule_budget,
@@ -954,7 +771,7 @@ impl AnalyzerStore {
                         base_snapshot.generation,
                         head,
                         &closed,
-                        &replacements,
+                        replacement.as_slice(),
                         &Default::default(),
                         None,
                     )?;
@@ -993,12 +810,57 @@ impl AnalyzerStore {
             if cancellation.is_cancelled() {
                 return Err(StoreError::new("Python runtime provider publication cancelled"));
             }
+            let published = desired.map(|active_set| {
+                let generation = Self::write_semantic_pack_active_set_on(
+                    &tx, &active_set, crate::cache_db::now_unix_seconds(),
+                )?;
+                Ok::<_, StoreError>(super::PublishedSemanticPackActiveSet { generation, active_set })
+            }).transpose()?;
             tx.commit()?;
-            Ok(PythonRuntimeProviderPublication {
+            Ok((PythonRuntimeProviderPublication {
                 acquisition_id: PythonRuntimeAcquisitionId::from_raw(acquisition_id),
                 snapshot,
                 evidence_digest,
-            })
+            }, published))
+        })
+    }
+
+    /// Recovery may reuse the failed runtime recipe only while this exact
+    /// provider input still belongs to the durable workspace head.
+    #[doc(hidden)]
+    pub fn matches_python_runtime_recovery(
+        &self,
+        publication: &PythonRuntimeProviderPublication,
+    ) -> Result<bool> {
+        let snapshot = &publication.snapshot;
+        self.with_python_runtime_acquisition(publication.acquisition_id, snapshot, |tx| {
+            let mut stmt = tx.prepare_cached(
+                "SELECT EXISTS (
+                    SELECT 1 FROM workspace_heads AS head
+                    JOIN python_runtime_acquisitions AS acquisition
+                      ON acquisition.workspace_id = head.workspace_id
+                     AND acquisition.lang = head.lang
+                     AND acquisition.generation = head.generation
+                     AND acquisition.revision = head.revision
+                    WHERE acquisition.acquisition_id = ?1
+                      AND acquisition.evidence_digest = ?2
+                      AND NOT EXISTS (
+                          SELECT 1 FROM python_runtime_acquisitions AS other
+                          WHERE other.workspace_id = head.workspace_id
+                            AND other.lang = head.lang
+                            AND other.generation = head.generation
+                            AND other.revision = head.revision
+                            AND other.evidence_digest != acquisition.evidence_digest
+                      )
+                )",
+            )?;
+            Ok(stmt.query_row(
+                params![
+                    publication.acquisition_id.get(),
+                    publication.evidence_digest.as_slice()
+                ],
+                |row| row.get(0),
+            )?)
         })
     }
 
@@ -1194,6 +1056,7 @@ fn insert_declared_environment(
         .canonicalization
         .as_deref()
         .expect("project-config canonicalization was validated before publication");
+    let (extras_json, inputs_json, roots_json) = encode_declared_arrays(config)?;
     tx.prepare_cached(
         "INSERT INTO python_runtime_declared_environments(
            environment_id, acquisition_id, producer_version, resolver_version,
@@ -1204,10 +1067,12 @@ fn insert_declared_environment(
            entry_mode, entry_root_slot_id, entry_relative_path,
            working_directory_root_slot_id, working_directory,
            project_config_algorithm, project_config_coverage,
-           project_config_canonicalization, project_config_digest
+           project_config_canonicalization, project_config_digest,
+           extras_jsonb, inputs_jsonb, roots_jsonb
          ) VALUES(
            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-           ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
+           ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
+           jsonb(?27), jsonb(?28), jsonb(?29)
          )",
     )?
     .execute(params![
@@ -1237,71 +1102,205 @@ fn insert_declared_environment(
         digest.coverage,
         canonicalization,
         digest.value,
+        extras_json,
+        inputs_json,
+        roots_json,
     ])?;
-    let declared_environment_id = tx.last_insert_rowid();
-
-    for slot in &config.root_slots {
-        if cancellation.is_cancelled() {
-            return Err(StoreError::new(
-                "Python runtime provider publication cancelled",
-            ));
-        }
-        let path = declared_path(&slot.path)?;
-        tx.prepare_cached(
-            "INSERT INTO python_runtime_declared_roots(
-               declared_environment_id, ordinal, semantic_id, role, path, artifact_index
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        )?
-        .execute(params![
-            declared_environment_id,
-            i64::from(slot.ordinal),
-            slot.slot_id,
-            declared_root_role_sql(slot.role),
-            path,
-            slot.artifact_index.map(i64::from),
-        ])?;
-    }
-
-    for input in &config.config_inputs {
-        if cancellation.is_cancelled() {
-            return Err(StoreError::new(
-                "Python runtime provider publication cancelled",
-            ));
-        }
-        let path = declared_path(&input.path)?;
-        tx.prepare_cached(
-            "INSERT INTO python_runtime_declared_inputs(
-               declared_environment_id, ordinal, input_id, role, path, sha256
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        )?
-        .execute(params![
-            declared_environment_id,
-            i64::from(input.ordinal),
-            input.input_id,
-            declared_input_role_sql(input.role),
-            path,
-            input.sha256,
-        ])?;
-    }
-
-    for (ordinal, extra) in config.extras.iter().enumerate() {
-        if cancellation.is_cancelled() {
-            return Err(StoreError::new(
-                "Python runtime provider publication cancelled",
-            ));
-        }
-        tx.prepare_cached(
-            "INSERT INTO python_runtime_declared_extras(
-               declared_environment_id, ordinal, extra
-             ) VALUES(?1, ?2, ?3)",
-        )?
-        .execute(params![
-            declared_environment_id,
-            i64::try_from(ordinal).expect("declared extras count is bounded"),
-            extra,
-        ])?;
-    }
     Ok(())
+}
+
+/// Positional JSONB wire format of the arrays folded onto
+/// `python_runtime_declared_environments` (migration 0581); position is the
+/// ordinal. extras: `[extra, ...]`; inputs: `[[input_id, role, path, sha256],
+/// ...]`; roots: `[[semantic_id, role, path, artifact_index|null], ...]`.
+/// Publication validates the values (`validate_declared_environment`); the
+/// writer only serializes.
+fn encode_declared_arrays(
+    config: &PythonDeclaredEnvironmentConfig,
+) -> Result<(String, String, String)> {
+    let extras = serde_json::to_string(&config.extras)
+        .map_err(|error| StoreError::new(format!("Python declared extras encode: {error}")))?;
+    let inputs = config
+        .config_inputs
+        .iter()
+        .map(|input| {
+            Ok(serde_json::json!([
+                input.input_id,
+                declared_input_role_sql(input.role),
+                declared_path(&input.path)?,
+                input.sha256,
+            ]))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let roots = config
+        .root_slots
+        .iter()
+        .map(|slot| {
+            Ok(serde_json::json!([
+                slot.slot_id,
+                declared_root_role_sql(slot.role),
+                declared_path(&slot.path)?,
+                slot.artifact_index,
+            ]))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((
+        extras,
+        serde_json::Value::Array(inputs).to_string(),
+        serde_json::Value::Array(roots).to_string(),
+    ))
+}
+
+type DeclaredArrays = (
+    Vec<PythonDeclaredRootSlot>,
+    Vec<PythonDeclaredConfigInput>,
+    Vec<String>,
+);
+
+/// Total, fail-closed decoder of the three persisted arrays. It enforces
+/// every invariant the dropped child tables enforced in SQL: cell sizes,
+/// roles, SHA-256 shape, per-environment ID uniqueness, `artifact_index` in
+/// u32 range, per-array and combined row bounds, and exact element arity.
+fn decode_declared_arrays(
+    extras_json: &str,
+    inputs_json: &str,
+    roots_json: &str,
+) -> Result<DeclaredArrays> {
+    let roots = declared_array(roots_json, "roots")?;
+    let inputs = declared_array(inputs_json, "inputs")?;
+    let extras = declared_array(extras_json, "extras")?;
+    let total = 1_usize
+        .saturating_add(roots.len())
+        .saturating_add(inputs.len())
+        .saturating_add(extras.len());
+    if total > MAX_PUBLICATION_ROWS {
+        return Err(StoreError::corrupt(format!(
+            "Python declared-environment arrays exceed {MAX_PUBLICATION_ROWS} rows: {total}"
+        )));
+    }
+
+    let mut slot_ids = HashSet::with_capacity(roots.len());
+    let mut root_slots = Vec::with_capacity(roots.len());
+    for (position, item) in roots.into_iter().enumerate() {
+        let [slot_id, role, path, artifact_index] = declared_tuple(item, "root")?;
+        let slot_id = declared_cell(slot_id, "root semantic ID")?;
+        if !slot_ids.insert(slot_id.clone()) {
+            return Err(StoreError::corrupt(format!(
+                "duplicate persisted Python declared root semantic ID {slot_id:?}"
+            )));
+        }
+        let role = declared_cell(role, "root role")?;
+        let path = declared_cell(path, "root path")?;
+        let artifact_index = match artifact_index {
+            serde_json::Value::Null => None,
+            serde_json::Value::Number(number) => Some(
+                number
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        StoreError::corrupt(format!(
+                            "persisted Python root artifact index is outside u32 range: {number}"
+                        ))
+                    })?,
+            ),
+            other => {
+                return Err(StoreError::corrupt(format!(
+                    "persisted Python root artifact index is not null or an integer: {other}"
+                )));
+            }
+        };
+        root_slots.push(PythonDeclaredRootSlot {
+            ordinal: u32::try_from(position).expect("declared root count is bounded"),
+            slot_id,
+            role: parse_declared_root_role(&role).map_err(corrupt_from)?,
+            path: PathBuf::from(path),
+            artifact_index,
+        });
+    }
+
+    let mut input_ids = HashSet::with_capacity(inputs.len());
+    let mut config_inputs = Vec::with_capacity(inputs.len());
+    for (position, item) in inputs.into_iter().enumerate() {
+        let [input_id, role, path, sha256] = declared_tuple(item, "config input")?;
+        let input_id = declared_cell(input_id, "config-input ID")?;
+        if !input_ids.insert(input_id.clone()) {
+            return Err(StoreError::corrupt(format!(
+                "duplicate persisted Python declared config-input ID {input_id:?}"
+            )));
+        }
+        let role = declared_cell(role, "config-input role")?;
+        let path = declared_cell(path, "config-input path")?;
+        let sha256 = declared_cell(sha256, "config-input SHA-256")?;
+        validate_digest(Some(&sha256)).map_err(corrupt_from)?;
+        config_inputs.push(PythonDeclaredConfigInput {
+            ordinal: u32::try_from(position).expect("declared input count is bounded"),
+            input_id,
+            role: parse_declared_input_role(&role).map_err(corrupt_from)?,
+            path: PathBuf::from(path),
+            sha256,
+        });
+    }
+
+    let extras = extras
+        .into_iter()
+        .map(|item| declared_cell(item, "extra"))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((root_slots, config_inputs, extras))
+}
+
+fn corrupt_from(error: StoreError) -> StoreError {
+    StoreError::corrupt(error.to_string())
+}
+
+fn declared_array(json: &str, field: &str) -> Result<Vec<serde_json::Value>> {
+    let value = serde_json::from_str::<serde_json::Value>(json).map_err(|error| {
+        StoreError::corrupt(format!("persisted Python declared {field}: {error}"))
+    })?;
+    let serde_json::Value::Array(items) = value else {
+        return Err(StoreError::corrupt(format!(
+            "persisted Python declared {field} is not a JSON array"
+        )));
+    };
+    if items.len() > MAX_PUBLICATION_ROWS {
+        return Err(StoreError::corrupt(format!(
+            "persisted Python declared {field} has {} entries, limit is {MAX_PUBLICATION_ROWS}",
+            items.len()
+        )));
+    }
+    Ok(items)
+}
+
+fn declared_tuple<const N: usize>(
+    item: serde_json::Value,
+    field: &str,
+) -> Result<[serde_json::Value; N]> {
+    let serde_json::Value::Array(items) = item else {
+        return Err(StoreError::corrupt(format!(
+            "persisted Python declared {field} is not a JSON array"
+        )));
+    };
+    let len = items.len();
+    <[serde_json::Value; N]>::try_from(items).map_err(|_| {
+        StoreError::corrupt(format!(
+            "persisted Python declared {field} has {len} elements, expected {N}"
+        ))
+    })
+}
+
+/// A string cell of 1..=MAX_CELL_BYTES bytes; every persisted cell is nonempty.
+fn declared_cell(value: serde_json::Value, field: &str) -> Result<String> {
+    let serde_json::Value::String(value) = value else {
+        return Err(StoreError::corrupt(format!(
+            "persisted Python declared {field} is not a string"
+        )));
+    };
+    if value.is_empty() || value.len() > MAX_CELL_BYTES {
+        return Err(StoreError::corrupt(format!(
+            "persisted Python declared {field} has {} bytes, expected 1..={MAX_CELL_BYTES}",
+            value.len()
+        )));
+    }
+    Ok(value)
 }
 
 fn insert_artifacts(
@@ -1687,24 +1686,6 @@ fn check_nonempty_declared_cell(field: &str, value: &str) -> Result<()> {
     check_cell(value)
 }
 
-fn persisted_ordinal(value: i64, position: usize, field: &str) -> Result<u32> {
-    let ordinal = persisted_u32(value, &format!("{field} ordinal"))?;
-    if usize::try_from(ordinal).ok() != Some(position) {
-        return Err(StoreError::new(format!(
-            "Python declared {field} ordinals are not contiguous: found {ordinal} at position {position}"
-        )));
-    }
-    Ok(ordinal)
-}
-
-fn persisted_u32(value: i64, field: &str) -> Result<u32> {
-    u32::try_from(value).map_err(|_| {
-        StoreError::new(format!(
-            "persisted Python {field} is outside u32 range: {value}"
-        ))
-    })
-}
-
 fn declared_isolation_mode_sql(value: PythonDeclaredIsolationMode) -> &'static str {
     match value {
         PythonDeclaredIsolationMode::Isolated => "isolated",
@@ -1921,6 +1902,152 @@ fn check_optional_cell(value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The configured source scope of one environment of the checked acquisition.
+/// `?1` is the environment row and `?2` is the checked acquisition handle.
+#[doc(hidden)]
+pub const PYTHON_RUNTIME_ENVIRONMENT_SOURCE_SCOPE_SQL: &str =
+    "SELECT source_scope FROM python_runtime_environments
+     WHERE environment_id = ?1 AND acquisition_id = ?2";
+
+/// One installed artifact of an environment, before its members are read.
+pub use brokk_bifrost_resolution::store_jvm_python_api::PythonRuntimeArtifactInventory;
+
+pub use brokk_bifrost_resolution::store_jvm_python_api::PythonRuntimeLookupRows;
+
+/// Provider candidates for `import` read from `source`: the deepest
+/// applicable scopes, every unresolved scope, and each deepest scope's
+/// candidates. Call it inside `with_python_runtime_acquisition`.
+#[doc(hidden)]
+pub fn python_runtime_provider_lookup(
+    tx: &Connection,
+    id: PythonRuntimeAcquisitionId,
+    snapshot: &WorkspaceSnapshotId,
+    source: &Path,
+    import: &str,
+) -> Result<PythonRuntimeLookupRows> {
+    let mut scopes = Vec::new();
+    for ancestor in python_runtime_scope_ancestors(source)? {
+        scopes.extend(
+            tx.prepare_cached(PYTHON_RUNTIME_SCOPE_AT_PATH_SQL)?
+                .query_map(
+                    params![id.get(), ancestor.path],
+                    PythonRuntimeScopeRow::from_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    let unresolved_scopes = tx
+        .prepare_cached(PYTHON_RUNTIME_UNRESOLVED_SCOPES_SQL)?
+        .query_map([id.get()], PythonRuntimeScopeRow::from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let deepest_scope_depth = scopes.iter().filter_map(|scope| scope.scope_depth).max();
+    let selected = scopes
+        .iter()
+        .filter(|scope| scope.scope_depth == deepest_scope_depth)
+        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
+    for scope in &selected {
+        candidates.extend(
+            tx.prepare_cached(PYTHON_RUNTIME_IMPORT_CANDIDATES_SQL)?
+                .query_map(
+                    params![
+                        id.get(),
+                        scope.environment_id,
+                        import,
+                        snapshot.workspace_id.as_str(),
+                        snapshot.lang,
+                        snapshot.generation.get(),
+                        snapshot.revision
+                    ],
+                    PythonRuntimeProviderCandidateRow::from_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    let has_scope_ambiguity = selected.len() > 1;
+    Ok(PythonRuntimeLookupRows {
+        scopes,
+        has_scope_ambiguity,
+        unresolved_scopes,
+        candidates,
+    })
+}
+
+/// The configured source scope of `environment`.
+#[doc(hidden)]
+pub fn python_runtime_environment_source_scope(
+    tx: &Connection,
+    id: PythonRuntimeAcquisitionId,
+    environment: i64,
+) -> Result<String> {
+    Ok(tx
+        .prepare_cached(PYTHON_RUNTIME_ENVIRONMENT_SOURCE_SCOPE_SQL)?
+        .query_row(params![environment, id.get()], |row| row.get(0))?)
+}
+
+#[doc(hidden)]
+pub fn python_runtime_artifacts_for_environment(
+    tx: &Connection,
+    id: PythonRuntimeAcquisitionId,
+    environment: i64,
+) -> Result<Vec<PythonRuntimeArtifactInventory>> {
+    let mut statement = tx.prepare_cached(PYTHON_RUNTIME_ARTIFACTS_FOR_ENVIRONMENT_SQL)?;
+    Ok(statement
+        .query_map(params![environment, id.get()], |row| {
+            Ok(PythonRuntimeArtifactInventory {
+                artifact_id: row.get(0)?,
+                purl: row.get(1)?,
+                raw_version: row.get(2)?,
+                archive_sha256: row.get(3)?,
+                archive_path: row.get(4)?,
+                installed_root: row.get(5)?,
+                status: row.get(6)?,
+                members: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[doc(hidden)]
+pub fn python_runtime_artifact_member_inventory(
+    tx: &Connection,
+    id: PythonRuntimeAcquisitionId,
+    artifact: i64,
+) -> Result<Vec<PythonRuntimeArtifactMemberRow>> {
+    Ok(tx
+        .prepare_cached(PYTHON_RUNTIME_ARTIFACT_MEMBERS_SQL)?
+        .query_map(
+            params![id.get(), artifact],
+            PythonRuntimeArtifactMemberRow::from_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[doc(hidden)]
+pub fn python_runtime_scope_frontiers(
+    tx: &Connection,
+    id: PythonRuntimeAcquisitionId,
+    environment: i64,
+    import: &str,
+) -> Result<Vec<PythonRuntimeFrontierRow>> {
+    let mut rows = tx
+        .prepare_cached(PYTHON_RUNTIME_SCOPE_FRONTIERS_SQL)?
+        .query_map(
+            params![id.get(), environment, import],
+            PythonRuntimeFrontierRow::from_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.extend(
+        tx.prepare_cached(PYTHON_RUNTIME_UNNAMED_SCOPE_FRONTIERS_SQL)?
+            .query_map(
+                params![id.get(), environment],
+                PythonRuntimeFrontierRow::from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    );
+    Ok(rows)
+}
+
 fn validate_member(
     status: &str,
     role: &str,
@@ -1970,15 +2097,94 @@ mod tests {
     use rusqlite::{Connection, params};
 
     use super::*;
-    use crate::analyzer::store::WorkspaceId;
     use crate::analyzer::store::planner_statistics::tests::{explain_pin, pinned};
+    use crate::analyzer::store::{AnalyzerStore as ConcreteAnalyzerStore, WorkspaceId};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15702: unknown persisted Python runtime frontier kinds bypassed row validation"
+    )]
+    fn corrupt_frontier_kind_fails_closed() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch("INSERT INTO python_runtime_scope_frontiers(acquisition_id,environment_id,kind,root_path,message) VALUES(1,1,'scan_limit','/site','limit');").unwrap();
+        let read = || {
+            conn.query_row(
+                PYTHON_RUNTIME_UNNAMED_SCOPE_FRONTIERS_SQL,
+                [1, 1],
+                PythonRuntimeFrontierRow::from_row,
+            )
+        };
+        assert_eq!(read().unwrap().kind, "scan_limit");
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE python_runtime_scope_frontiers SET kind='bogus_kind'; PRAGMA ignore_check_constraints=OFF;").unwrap();
+        let error: StoreError = read().unwrap_err().into();
+        assert!(error.is_corrupt(), "{error:?}");
+        assert!(error.to_string().contains("bogus_kind"), "{error}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15702: non-Boolean persisted installed_bytes_match integers decoded as true"
+    )]
+    fn corrupt_installed_bytes_match_fails_closed_in_member_and_candidate_rows() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch("INSERT INTO python_runtime_artifact_members(artifact_id,environment_id,acquisition_id,archive_member_path,member_role,status,member_sha256,installed_sha256) VALUES(1,1,1,'example.py','runtime','unresolved',printf('%064d',0),printf('%064d',0));").unwrap();
+        let member = || {
+            conn.query_row(
+                PYTHON_RUNTIME_ARTIFACT_MEMBERS_SQL,
+                [1, 1],
+                PythonRuntimeArtifactMemberRow::from_row,
+            )
+        };
+        // The candidate SELECT reads the same member column at position 16.
+        let candidate = || {
+            conn.query_row("SELECT 1,1,artifact_id,member_id,'example','unresolved',NULL,NULL,NULL,'/archives/example.whl','/site','incomplete',archive_member_path,installed_path,member_sha256,installed_sha256,installed_bytes_match,member_role,status FROM python_runtime_artifact_members", [], PythonRuntimeProviderCandidateRow::from_row)
+        };
+        for (value, expected) in [(None, None), (Some(0), Some(false)), (Some(1), Some(true))] {
+            conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+                .unwrap();
+            conn.execute(
+                "UPDATE python_runtime_artifact_members SET installed_bytes_match=?1",
+                [value],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+                .unwrap();
+            assert_eq!(member().unwrap().installed_bytes_match, expected);
+            assert_eq!(candidate().unwrap().installed_bytes_match, expected);
+        }
+        for value in [-1_i64, 2, i64::MAX] {
+            conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+                .unwrap();
+            conn.execute(
+                "UPDATE python_runtime_artifact_members SET installed_bytes_match=?1",
+                [value],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+                .unwrap();
+            for error in [
+                StoreError::from(member().unwrap_err()),
+                StoreError::from(candidate().unwrap_err()),
+            ] {
+                assert!(error.is_corrupt(), "{value}: {error:?}");
+                assert!(
+                    error.to_string().contains("installed_bytes_match"),
+                    "{error}"
+                );
+            }
+        }
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#14727: runtime acquisitions could attach to a recreated projection"
     )]
     fn python_runtime_publication_rejects_recreated_projection() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let workspace = WorkspaceId("a".repeat(64));
         let snapshot = empty_python_snapshot(&store, &workspace, "projection-aba");
         let incarnation = store
@@ -2030,7 +2236,7 @@ mod tests {
 
     #[test]
     fn publication_is_idempotent_snapshot_bound_and_cascades_with_projection_drop() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let workspace_id = WorkspaceId("a".repeat(64));
         let base = empty_python_snapshot(&store, &workspace_id, "python-runtime-publication-v1");
         let digest = [0x5a; 32];
@@ -2108,7 +2314,7 @@ mod tests {
 
     #[test]
     fn publication_read_rejects_a_changed_analysis_generation() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let workspace_id = WorkspaceId("c".repeat(64));
         let snapshot = empty_python_snapshot(&store, &workspace_id, "python-runtime-epoch-a");
         let publication = store
@@ -2140,7 +2346,7 @@ mod tests {
         "#4488: verified installed roots kept Windows verbatim prefixes"
     )]
     fn populated_provider_publication_reads_back_exact_artifact_member_candidate() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let workspace_id = WorkspaceId("f".repeat(64));
         let base_snapshot = empty_python_snapshot(
             &store,
@@ -2272,7 +2478,7 @@ mod tests {
 
     #[test]
     fn python_runtime_pinned_queries_use_indexes_on_populated_store_both_states() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
         populate_runtime_plan_fixture(&conn);
         let plans = [
@@ -2305,12 +2511,13 @@ mod tests {
                 "python_runtime_frontiers_by_scope",
             ),
             (
+                "python_runtime_environment_source_scope",
+                "INTEGER PRIMARY KEY",
+            ),
+            (
                 "python_runtime_declared_environment",
                 "python_runtime_declared_environments_by_environment",
             ),
-            ("python_runtime_declared_roots", "PRIMARY KEY"),
-            ("python_runtime_declared_inputs", "PRIMARY KEY"),
-            ("python_runtime_declared_extras", "PRIMARY KEY"),
         ];
         for state in PlannerStatisticsState::BOTH {
             state.install(&conn);
@@ -2336,7 +2543,7 @@ mod tests {
         }
     }
 
-    fn populate_runtime_plan_fixture(conn: &Connection) {
+    fn populate_runtime_plan_fixture_through_acquisition(conn: &Connection) {
         let workspace_id = "a".repeat(64);
         conn.execute(
             "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision)
@@ -2351,6 +2558,10 @@ mod tests {
             [&workspace_id],
         )
         .unwrap();
+    }
+
+    fn populate_runtime_plan_fixture(conn: &Connection) {
+        populate_runtime_plan_fixture_through_acquisition(conn);
         for index in 0..48_i64 {
             let source_scope = if index == 6 {
                 "src/pkg".to_owned()
@@ -2427,7 +2638,8 @@ mod tests {
                entry_mode, entry_root_slot_id, entry_relative_path,
                working_directory_root_slot_id, working_directory,
                project_config_algorithm, project_config_coverage,
-               project_config_canonicalization, project_config_digest
+               project_config_canonicalization, project_config_digest,
+               extras_jsonb, inputs_jsonb, roots_jsonb
              ) VALUES(
                ?1, 1, 'descriptor-1', 'resolver-1', '.venv/bin/python', ?2,
                'cpython', '3.12.4', 'cp312', 'linux-x86_64', 'isolated',
@@ -2435,32 +2647,18 @@ mod tests {
                'standard_filesystem', 'disabled', 'enabled', 'module',
                'source:app', 'pkg/main.py', 'source:app', '.', 'sha-256',
                'resolver-affecting-config',
-               'https://bifrost.brokk.ai/csmi/python/project-config/rfc8785-v1', ?3
+               'https://bifrost.brokk.ai/csmi/python/project-config/rfc8785-v1', ?3,
+               jsonb('[\"test\"]'),
+               jsonb(json_array(json_array(
+                 'resolver:pyproject', 'resolver_configuration', 'pyproject.toml', ?4))),
+               jsonb('[[\"source:app\",\"source\",\"src\",null]]')
              )",
-            params![environment_id, "b".repeat(64), "e".repeat(64)],
-        )
-        .unwrap();
-        let declared_environment_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO python_runtime_declared_roots(
-               declared_environment_id, ordinal, semantic_id, role, path, artifact_index
-             ) VALUES(?1, 0, 'source:app', 'source', 'src', NULL)",
-            [declared_environment_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO python_runtime_declared_inputs(
-               declared_environment_id, ordinal, input_id, role, path, sha256
-             ) VALUES(?1, 0, 'resolver:pyproject', 'resolver_configuration',
-                     'pyproject.toml', ?2)",
-            params![declared_environment_id, "c".repeat(64)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO python_runtime_declared_extras(
-               declared_environment_id, ordinal, extra
-             ) VALUES(?1, 0, 'test')",
-            [declared_environment_id],
+            params![
+                environment_id,
+                "b".repeat(64),
+                "e".repeat(64),
+                "c".repeat(64)
+            ],
         )
         .unwrap();
         conn.execute(
@@ -2470,6 +2668,157 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn declared_arrays_decode_in_position_order() {
+        let (roots, inputs, extras) = decode_declared_arrays(
+            r#"["test","fast"]"#,
+            &format!(
+                r#"[["a","resolver_configuration","pyproject.toml","{0}"],["b","entry_configuration","e.json","{0}"]]"#,
+                "c".repeat(64)
+            ),
+            r#"[["s","source","src",null],["t","installed_distribution","site",4294967295]]"#,
+        )
+        .unwrap();
+        assert_eq!(extras, ["test", "fast"]);
+        assert_eq!(
+            inputs
+                .iter()
+                .map(|input| (input.ordinal, input.input_id.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "a"), (1, "b")]
+        );
+        assert_eq!(
+            roots
+                .iter()
+                .map(|root| (root.ordinal, root.slot_id.as_str(), root.artifact_index))
+                .collect::<Vec<_>>(),
+            [(0, "s", None), (1, "t", Some(u32::MAX))]
+        );
+        let empty = decode_declared_arrays("[]", "[]", "[]").unwrap();
+        assert!(empty.0.is_empty() && empty.1.is_empty() && empty.2.is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: folding the declared child tables into JSONB dropped 12 SQL CHECKs and 2 unique indexes, so the reader must enforce them"
+    )]
+    fn corrupt_declared_arrays_fail_closed() {
+        let sha = "c".repeat(64);
+        let input = |id: &str, role: &str, path: &str, sha: &str| {
+            format!(r#"["{id}","{role}","{path}","{sha}"]"#)
+        };
+        let good_input = input("a", "resolver_configuration", "p", &sha);
+        let good_root = r#"["s","source","src",null]"#;
+        let decode = |extras: &str, inputs: &str, roots: &str| {
+            decode_declared_arrays(extras, &format!("[{inputs}]"), &format!("[{roots}]"))
+        };
+        decode("[]", &good_input, good_root).unwrap();
+        let cases = [
+            ("empty extra", decode(r#"[""]"#, "", "")),
+            ("non-string extra", decode("[1]", "", "")),
+            ("extras not an array", decode(r#""x""#, "", "")),
+            ("malformed extras", decode("[", "", "")),
+            (
+                "oversized extra",
+                decode(
+                    &format!(r#"["{}"]"#, "x".repeat(MAX_CELL_BYTES + 1)),
+                    "",
+                    "",
+                ),
+            ),
+            (
+                "duplicate input id",
+                decode("[]", &format!("{good_input},{good_input}"), ""),
+            ),
+            (
+                "empty input id",
+                decode("[]", &input("", "resolver_configuration", "p", &sha), ""),
+            ),
+            (
+                "bad input role",
+                decode("[]", &input("a", "bogus", "p", &sha), ""),
+            ),
+            (
+                "empty input path",
+                decode("[]", &input("a", "resolver_configuration", "", &sha), ""),
+            ),
+            (
+                "short sha",
+                decode("[]", &input("a", "resolver_configuration", "p", "abc"), ""),
+            ),
+            (
+                "uppercase sha",
+                decode(
+                    "[]",
+                    &input("a", "resolver_configuration", "p", &"C".repeat(64)),
+                    "",
+                ),
+            ),
+            (
+                "non-hex sha",
+                decode(
+                    "[]",
+                    &input("a", "resolver_configuration", "p", &"g".repeat(64)),
+                    "",
+                ),
+            ),
+            (
+                "input arity 3",
+                decode("[]", r#"["a","resolver_configuration","p"]"#, ""),
+            ),
+            (
+                "input arity 5",
+                decode(
+                    "[]",
+                    &format!(r#"["a","resolver_configuration","p","{sha}","x"]"#),
+                    "",
+                ),
+            ),
+            ("input not an array", decode("[]", r#""a""#, "")),
+            (
+                "duplicate semantic id",
+                decode("[]", "", &format!("{good_root},{good_root}")),
+            ),
+            (
+                "empty semantic id",
+                decode("[]", "", r#"["","source","src",null]"#),
+            ),
+            (
+                "bad root role",
+                decode("[]", "", r#"["s","bogus","src",null]"#),
+            ),
+            (
+                "empty root path",
+                decode("[]", "", r#"["s","source","",null]"#),
+            ),
+            (
+                "negative artifact index",
+                decode("[]", "", r#"["s","source","src",-1]"#),
+            ),
+            (
+                "oversized artifact index",
+                decode("[]", "", r#"["s","source","src",4294967296]"#),
+            ),
+            (
+                "fractional artifact index",
+                decode("[]", "", r#"["s","source","src",1.5]"#),
+            ),
+            (
+                "string artifact index",
+                decode("[]", "", r#"["s","source","src","0"]"#),
+            ),
+            ("root arity 3", decode("[]", "", r#"["s","source","src"]"#)),
+            ("roots not an array", decode("[]", "", "{}")),
+        ];
+        for (name, result) in cases {
+            let error = result.expect_err(name);
+            assert!(error.is_corrupt(), "{name} must be corrupt: {error}");
+        }
+        let too_many = format!("[{}]", vec!["\"x\""; MAX_PUBLICATION_ROWS].join(","));
+        let error = decode_declared_arrays(&too_many, "[]", "[]").expect_err("combined bound");
+        assert!(error.is_corrupt(), "{error}");
     }
 
     #[test]
@@ -2493,7 +2842,7 @@ mod tests {
         "#15587: persisted Python runtime member status and shape were read without the CHECK invariants"
     )]
     fn corrupt_member_status_and_shape_fail_closed_on_both_writer_and_reader() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let workspace_id = WorkspaceId("f".repeat(64));
         let snapshot =
             empty_python_snapshot(&store, &workspace_id, "python-runtime-member-shape-v1");
@@ -2633,7 +2982,7 @@ mod tests {
 
     #[test]
     fn empty_member_digest_is_rejected_as_malformed_evidence() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let workspace_id = WorkspaceId("e".repeat(64));
         let snapshot = empty_python_snapshot(
             &store,

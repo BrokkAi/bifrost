@@ -225,6 +225,7 @@ fn report_outcome(finding: &PolicyFinding, cap: usize) -> Option<crate::PolicyRe
     let mut builder = PolicyReportBuilder::new(budget, 1).ok()?;
     let work = bulky_work();
     let run = PolicyRun::try_new(
+            None,
         loaded.definition().metadata.id.clone(),
         loaded.semantic_hash(),
         PolicyAnalysisType::Match,
@@ -270,80 +271,110 @@ fn minimum_report_cap(finding: &PolicyFinding) -> usize {
     high
 }
 
-fn finding_for_report() -> PolicyFinding {
+fn finding_for_report_with(
+    message: String,
+    proof: ProofMetadata,
+    related: Vec<RelatedPolicyLocation>,
+    witnesses: Vec<BoundedWitness>,
+) -> PolicyFinding {
     let loaded = loaded_match_policy();
-    finding_with(
-        &loaded,
+    PolicyFinding::try_new(
+        loaded.definition().metadata.id.clone(),
+        loaded.semantic_hash(),
+        FindingSeverity::Warning,
+        message,
+        FindingClassification::Unclassified,
+        FindingCertainty::Definite,
+        FindingCompleteness::Complete,
+        location(),
+        related,
+        false,
+        0,
         match_evidence(),
-        vec![],
+        false,
+        0,
         None,
+        None,
+        proof,
+        witnesses,
+        false,
+        0,
         &PolicyBudget::default(),
     )
     .unwrap()
 }
 
+fn finding_for_report() -> PolicyFinding {
+    finding_for_report_with(
+        "finding".to_string(),
+        ProofMetadata::try_new(
+            ProofState::Proven,
+            vec![ProofReason::DirectStructuralMatch],
+            Vec::new(),
+        )
+        .unwrap(),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
 #[test]
 fn finding_text_and_proof_codes_count_toward_report_bytes() {
     let short = finding_for_report();
-    let mut long = short.clone();
-    long.message = "m".repeat(200);
+    let long = finding_for_report_with(
+        "m".repeat(200),
+        short.proof().clone(),
+        Vec::new(),
+        Vec::new(),
+    );
     assert!(minimum_report_cap(&long) >= minimum_report_cap(&short) + 190);
 
-    let mut short = finding_for_report();
-    short.proof = ProofMetadata::try_new(
-        ProofState::Proven,
-        vec![ProofReason::analyzer_evidence("a").unwrap()],
-        vec![],
-    )
-    .unwrap();
-    let mut long = short.clone();
-    long.proof = ProofMetadata::try_new(
-        ProofState::Proven,
-        vec![ProofReason::analyzer_evidence("a".repeat(120)).unwrap()],
-        vec![],
-    )
-    .unwrap();
+    let with_proof = |reason| {
+        finding_for_report_with(
+            "finding".to_string(),
+            ProofMetadata::try_new(ProofState::Proven, vec![reason], vec![]).unwrap(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let short = with_proof(ProofReason::analyzer_evidence("a").unwrap());
+    let long = with_proof(ProofReason::analyzer_evidence("a".repeat(120)).unwrap());
     assert!(minimum_report_cap(&long) >= minimum_report_cap(&short) + 110);
 
-    short.proof = ProofMetadata::try_new(
-        ProofState::Proven,
-        vec![ProofReason::AuthoredArmClosure {
-            model: "model".into(),
-            content: "a".into(),
-            contract_version: 1,
-        }],
-        vec![],
-    )
-    .unwrap();
-    long.proof = ProofMetadata::try_new(
-        ProofState::Proven,
-        vec![ProofReason::AuthoredArmClosure {
-            model: "model".into(),
-            content: "a".repeat(120),
-            contract_version: 1,
-        }],
-        vec![],
-    )
-    .unwrap();
+    let short = with_proof(ProofReason::AuthoredArmClosure {
+        model: "model".into(),
+        content: "a".into(),
+        contract_version: 1,
+    });
+    let long = with_proof(ProofReason::AuthoredArmClosure {
+        model: "model".into(),
+        content: "a".repeat(120),
+        contract_version: 1,
+    });
     assert!(minimum_report_cap(&long) >= minimum_report_cap(&short) + 110);
 }
 
 #[test]
 fn related_labels_count_toward_report_bytes() {
-    let mut short = finding_for_report();
-    short.related = vec![
-        RelatedPolicyLocation::try_new(PolicyLocationRelationship::Evidence, location(), vec![])
-            .unwrap()
-            .with_label("a".into())
-            .unwrap(),
-    ];
-    let mut long = short.clone();
-    long.related = vec![
-        RelatedPolicyLocation::try_new(PolicyLocationRelationship::Evidence, location(), vec![])
-            .unwrap()
-            .with_label("a".repeat(120))
-            .unwrap(),
-    ];
+    let make = |label: String| {
+        let base = finding_for_report();
+        let related = RelatedPolicyLocation::try_new(
+            PolicyLocationRelationship::Evidence,
+            location(),
+            vec![],
+        )
+        .unwrap()
+        .with_label(label)
+        .unwrap();
+        finding_for_report_with(
+            "finding".to_string(),
+            base.proof().clone(),
+            vec![related],
+            Vec::new(),
+        )
+    };
+    let short = make("a".to_string());
+    let long = make("a".repeat(120));
     assert!(long.retained_size() >= short.retained_size() + 110);
     // Optional detail is still charged when present, but the last-resort
     // admission floor is independent of detail that can be omitted safely.
@@ -366,10 +397,19 @@ fn store_identity_bytes_count_toward_report_bytes() {
         )
         .unwrap()
     };
-    let mut short = finding_for_report();
-    short.witnesses = vec![witness("a")];
-    let mut long = short.clone();
-    long.witnesses = vec![witness(&"a".repeat(120))];
+    let base = finding_for_report();
+    let short = finding_for_report_with(
+        "finding".to_string(),
+        base.proof().clone(),
+        Vec::new(),
+        vec![witness("a")],
+    );
+    let long = finding_for_report_with(
+        "finding".to_string(),
+        base.proof().clone(),
+        Vec::new(),
+        vec![witness(&"a".repeat(120))],
+    );
     assert!(long.retained_size() >= short.retained_size() + 110);
     // Optional detail is still charged when present, but the last-resort
     // admission floor is independent of detail that can be omitted safely.
@@ -407,10 +447,19 @@ fn store_read_model_counts_toward_report_bytes() {
         )
         .unwrap()
     };
-    let mut short = finding_for_report();
-    short.witnesses = vec![witness("a")];
-    let mut long = short.clone();
-    long.witnesses = vec![witness(&"a".repeat(120))];
+    let base = finding_for_report();
+    let short = finding_for_report_with(
+        "finding".to_string(),
+        base.proof().clone(),
+        Vec::new(),
+        vec![witness("a")],
+    );
+    let long = finding_for_report_with(
+        "finding".to_string(),
+        base.proof().clone(),
+        Vec::new(),
+        vec![witness(&"a".repeat(120))],
+    );
     assert!(long.retained_size() >= short.retained_size() + 110);
     // Optional detail is still charged when present, but the last-resort
     // admission floor is independent of detail that can be omitted safely.
@@ -420,6 +469,7 @@ fn store_read_model_counts_toward_report_bytes() {
 fn obligation_run(root: &str, group: &str, group_key: &str) -> PolicyRun {
     let loaded = loaded_match_policy();
     let mut run = PolicyRun::try_new(
+            None,
         loaded.definition().metadata.id.clone(),
         loaded.semantic_hash(),
         PolicyAnalysisType::Match,

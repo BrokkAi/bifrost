@@ -839,6 +839,7 @@ fn build_pack(
         deferred_yields: None,
         conditional_type_refinements: None,
         callable_values: None,
+        macro_effects: None,
     }];
     if let Some(declarations) = declarations {
         shards.push(AuthoredShard {
@@ -857,6 +858,7 @@ fn build_pack(
             deferred_yields: None,
             conditional_type_refinements: None,
             callable_values: None,
+            macro_effects: None,
         });
     }
     super::authored_pack(

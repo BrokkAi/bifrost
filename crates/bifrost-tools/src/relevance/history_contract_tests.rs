@@ -68,6 +68,9 @@ fn shallow_boundary_uses_locally_available_cochange_history() {
     write_file(&source, "Peer.java", "class Peer { int version = 0; }");
     let repo = Repository::init(&source).unwrap();
     commit_paths(&repo, &["Seed.java", "Peer.java"], &[]);
+    // Keep the cochange above the shallow boundary so it is a real diff.
+    write_file(&source, "Seed.java", "class Seed { int version = -1; }");
+    commit_paths(&repo, &["Seed.java"], &[]);
     write_file(&source, "Seed.java", "class Seed { int version = 1; }");
     write_file(&source, "Peer.java", "class Peer { int version = 1; }");
     commit_paths(&repo, &["Seed.java", "Peer.java"], &[]);
@@ -76,7 +79,7 @@ fn shallow_boundary_uses_locally_available_cochange_history() {
 
     let status = Command::new("git")
         .arg("clone")
-        .args(["--quiet", "--no-local", "--depth", "2"])
+        .args(["--quiet", "--no-local", "--depth", "3"])
         .arg(&source)
         .arg(&clone)
         .status()
@@ -92,11 +95,23 @@ fn shallow_boundary_uses_locally_available_cochange_history() {
         None,
         &CancellationToken::default(),
     );
-    assert_eq!(history_status, HistoryRankingStatus::Complete);
+    assert_eq!(history_status, HistoryRankingStatus::HistoryPartial);
     assert!(
         ranked.contains(&peer),
         "shallow cochange lost {peer:?}: {ranked:?}"
     );
+    let candidates = [file(&clone, "Seed.java"), peer.clone()];
+    let (tiers, status) =
+        crate::searchtools::navigation::search_symbol_git_tiers(&analyzer, &candidates, None);
+    assert_eq!(status, HistoryRankingStatus::HistoryPartial);
+    assert!(tiers.contains_key(&peer));
+    let (warm_tiers, warm_status) = crate::searchtools::navigation::search_symbol_git_tiers(
+        &analyzer,
+        &candidates,
+        Some(&CancellationToken::default()),
+    );
+    assert_eq!(warm_status, HistoryRankingStatus::HistoryPartial);
+    assert_eq!(warm_tiers, tiers);
 }
 
 #[test]

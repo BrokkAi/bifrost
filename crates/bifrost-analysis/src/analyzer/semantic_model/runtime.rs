@@ -1,6 +1,7 @@
 use crate::CancellationToken;
-use brokk_bifrost_store::analyzer::store::model_catalog::CatalogRowReaderStoreExt;
+use brokk_bifrost_resolution_api::model_catalog::CatalogRowReaderStoreExt;
 
+use crate::analyzer::semantic_model::catalog::ActivationPublicationReceipt;
 use brokk_bifrost_core::budgeted_value_cache::{BudgetedValueAcquisition, BudgetedValueCache};
 use brokk_bifrost_core::retention_budget::{
     AllocationCharge, BudgetRegion, RetentionBudget, SharedAllocation,
@@ -34,7 +35,7 @@ use crate::analyzer::store::{
 use crate::hash::{HashMap, HashSet, map_with_capacity};
 use brokk_bifrost_core::util::elapsed_ns;
 
-pub use brokk_bifrost_semantic::analyzer::semantic_model::runtime::*;
+pub use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::*;
 
 use semver::Version;
 use sha2::{Digest, Sha256};
@@ -43,6 +44,45 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// Select the activated summary for one canonical identity and project its
+/// declarations.
+///
+/// The disposition is the runtime's own: `Conflict` means several activated
+/// packs disagree, which fails closed rather than picking one. A Ruby legacy
+/// dot summary needs the workspace's declared member domains to choose its
+/// domain; evidence that is incomplete or cancelled leaves the evidence-free
+/// match, which is open.
+pub fn procedure_summaries_with_workspace_domain(
+    analyzer: &dyn IAnalyzer,
+    models: &ResolvedActiveSemanticModels,
+    cancellation: Option<&CancellationToken>,
+    key: ProcedureSummaryMemberKey<'_>,
+) -> ProcedureSummaryMatch {
+    let matched = models.procedure_summaries_for_member(key);
+    // Without evidence, a summary whose domain needs it is rejected as
+    // unknown. That makes the match `Open`, or `Conflict` when an explicit
+    // spelling is also present. An `Empty` or `Unique` match consulted no
+    // evidence, so the workspace query cannot change it.
+    if key.language != "ruby"
+        || key.ruby_is_static.is_none()
+        || matches!(
+            matched.disposition,
+            SemanticModelMatchDisposition::Empty | SemanticModelMatchDisposition::Unique
+        )
+    {
+        return matched;
+    }
+    let domain = crate::analyzer::languages::language_support(Language::Ruby).and_then(|support| {
+        support.workspace_member_domains(analyzer, key.owner, key.member, cancellation)
+    });
+    match domain {
+        Some(domains) => {
+            models.procedure_summaries_for_member(key.with_ruby_workspace_domains(domains))
+        }
+        None => matched,
+    }
+}
 
 /// #10189 lifts this hold after Match and Assertion have per-lookup OPEN.
 /// Installed includes a user-supplied local bundle; it is visibly refused
@@ -63,6 +103,7 @@ fn is_distributed_pack_source(kind: CatalogPackSourceKind) -> bool {
 pub enum SemanticModelOverlayRead {
     Published(Arc<SemanticModelOverlay>),
     Pending(crate::analyzer::QueryReadIncomplete),
+    Unavailable(crate::analyzer::QueryReadIncomplete),
     NotSelected,
 }
 
@@ -72,7 +113,7 @@ impl SemanticModelOverlayRead {
     pub fn published(self) -> Option<Arc<SemanticModelOverlay>> {
         match self {
             Self::Published(overlay) => Some(overlay),
-            Self::Pending(reason) => {
+            Self::Pending(reason) | Self::Unavailable(reason) => {
                 crate::analyzer::i_analyzer::record_query_incomplete_on_current_contexts(reason);
                 None
             }
@@ -101,6 +142,11 @@ pub struct ActiveSemanticModelSnapshot {
         Option<brokk_bifrost_store_api::python_runtime::PythonRuntimeProviderPublication>,
     /// Computed once at construction from the private fields it names.
     input_identity: crate::analyzer::semantic::StableDigest,
+    /// Whether a pack provides the Python standard-library surface, derived
+    /// once from the immutable `active_models`. Clones share it. Only the
+    /// verdict is retained; the pack ids and reasons behind a refusal are
+    /// computed when a diagnostic is rendered.
+    pub(super) python_stdlib_qualified: Arc<std::sync::OnceLock<bool>>,
 }
 
 struct OverlayActivation<'a> {
@@ -214,13 +260,43 @@ impl ActiveSemanticModelSnapshot {
             jdk_artifacts_by_configured_home,
             python_runtime,
             input_identity,
+            python_stdlib_qualified: Default::default(),
+        }
+    }
+
+    /// This snapshot with another Python runtime provider. The identity is
+    /// derived by the same function `new` uses, so it names the provider the
+    /// result holds.
+    fn with_python_runtime(
+        &self,
+        python_runtime: Option<
+            brokk_bifrost_store_api::python_runtime::PythonRuntimeProviderPublication,
+        >,
+    ) -> Self {
+        let input_identity = model_input_identity(
+            &self.active_models,
+            self.semantic_model_overlay.as_ref(),
+            &python_runtime,
+            self.rust_cargo_graph.as_deref(),
+        );
+        Self {
+            summary_endpoint_admission: self.summary_endpoint_admission.clone(),
+            active_models: Arc::clone(&self.active_models),
+            rust_cargo_graph: self.rust_cargo_graph.clone(),
+            semantic_model_overlay: self.semantic_model_overlay.clone(),
+            overlay_measurement: self.overlay_measurement,
+            jdk_artifacts_by_configured_home: Arc::clone(&self.jdk_artifacts_by_configured_home),
+            python_runtime,
+            input_identity,
+            // This assessment depends only on the unchanged active-model set.
+            python_stdlib_qualified: Arc::clone(&self.python_stdlib_qualified),
         }
     }
 
     pub fn jvm_dependency_gaps(
         &self,
     ) -> Result<
-        Vec<brokk_bifrost_semantic::analyzer::semantic_model::dependency::JvmDependencyGap>,
+        Vec<brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGap>,
         super::FamilyOpen,
     > {
         super::overlay::active_jvm_dependency_gaps(&self.active_models)
@@ -280,8 +356,42 @@ impl ActiveSemanticModelSnapshot {
         self.admit_procedure_summary_match(self.active_models.procedure_summaries_for(target))
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test_with_overlay(overlay: Arc<SemanticModelOverlay>) -> Arc<Self> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_test_with_active_models(
+        active_models: Arc<ResolvedActiveSemanticModels>,
+        overlay: Arc<SemanticModelOverlay>,
+    ) -> Arc<Self> {
+        Arc::new(Self::new(
+            active_models,
+            None,
+            Some(overlay),
+            Some(SemanticModelOverlayMeasurement::default()),
+            Arc::new(HashMap::default()),
+            None,
+        ))
+    }
+
+    /// An active model publication with no declaration overlay, the shape a
+    /// runtime can publish when it has active models but no overlay facts.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_test_with_active_models_only(
+        active_models: Arc<ResolvedActiveSemanticModels>,
+    ) -> Arc<Self> {
+        Arc::new(Self::new(
+            active_models,
+            None,
+            None,
+            None,
+            Arc::new(HashMap::default()),
+            None,
+        ))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_test_with_overlay(overlay: Arc<SemanticModelOverlay>) -> Arc<Self> {
         Arc::new(Self::new(
             Arc::new(ResolvedActiveSemanticModels::default()),
             None,
@@ -303,7 +413,21 @@ impl ActiveSemanticModelSnapshot {
     ) -> Arc<Self> {
         let mut snapshot = self.clone();
         snapshot.active_models = Arc::new(self.active_models.test_with_question_reader(reader));
+        snapshot.python_stdlib_qualified = Default::default();
         Arc::new(snapshot)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_with_overlay(&self, overlay: Arc<SemanticModelOverlay>) -> Arc<Self> {
+        Arc::new(Self::new(
+            Arc::clone(&self.active_models),
+            self.rust_cargo_graph.clone(),
+            Some(overlay),
+            Some(self.overlay_measurement.unwrap_or_default()),
+            Arc::clone(&self.jdk_artifacts_by_configured_home),
+            self.python_runtime.clone(),
+        ))
     }
 
     pub fn active_models(&self) -> &Arc<ResolvedActiveSemanticModels> {
@@ -343,15 +467,6 @@ impl ActiveSemanticModelSnapshot {
                     cancellation,
                 ) && overlay.source_bindings_unchanged(analyzer, paths)
             })
-    }
-
-    /// Whether this snapshot publishes a complete declaration surface for a
-    /// language. Consumers that make absence claims must use this predicate
-    /// rather than treating any overlay as complete coverage.
-    pub fn publishes_complete_declaration_surface_for(&self, language: &str) -> bool {
-        self.semantic_model_overlay
-            .as_ref()
-            .is_some_and(|overlay| overlay.publishes_complete_declaration_surface_for(language))
     }
 
     pub(crate) fn overlay(&self) -> Option<Arc<SemanticModelOverlay>> {
@@ -460,12 +575,295 @@ pub fn degrade_pack_gap_absences(
     report
 }
 
+/// The existing producer guard's lifetime and terminal admission gate.
+/// Notification callbacks take only this mutex; no callback runs under it.
+#[derive(Default)]
+struct ActivationGate {
+    state: Mutex<ActivationGateState>,
+    changed: std::sync::Condvar,
+}
+#[derive(Default)]
+struct ActivationGateState {
+    held: bool,
+    closed: bool,
+    slot: ActivationWorkerSlot,
+}
+#[derive(Default)]
+enum ActivationWorkerSlot {
+    #[default]
+    Empty,
+    Starting,
+    Running(
+        std::thread::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ),
+}
+
+/// Operational access to the owner's existing gate. It contains no second
+/// admission state and cannot acquire an activation producer.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct SemanticModelWorkerSlot(Arc<ActivationGate>);
+#[doc(hidden)]
+pub struct SemanticModelWorkerStart {
+    gate: Arc<ActivationGate>,
+    admitted: bool,
+}
+impl Drop for SemanticModelWorkerStart {
+    fn drop(&mut self) {
+        if self.admitted {
+            let mut state = self.gate.state.lock().expect("activation gate poisoned");
+            state.slot = ActivationWorkerSlot::Empty;
+            self.gate.changed.notify_all();
+        }
+    }
+}
+impl SemanticModelWorkerStart {
+    /// A refused registration joins the handle outside the gate, keeping
+    /// Starting visible until all worker-owned handles have been released.
+    pub fn register(
+        mut self,
+        worker: std::thread::JoinHandle<()>,
+        exited: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::Result<bool> {
+        let mut state = self.gate.state.lock().expect("activation gate poisoned");
+        if state.closed {
+            drop(state);
+            let result = worker.join();
+            state = self.gate.state.lock().expect("activation gate poisoned");
+            state.slot = ActivationWorkerSlot::Empty;
+            self.admitted = false;
+            self.gate.changed.notify_all();
+            result.map(|()| false)
+        } else {
+            state.slot = ActivationWorkerSlot::Running(worker, exited);
+            self.admitted = false;
+            self.gate.changed.notify_all();
+            Ok(true)
+        }
+    }
+}
+impl SemanticModelWorkerSlot {
+    pub fn claim(&self) -> Option<SemanticModelWorkerStart> {
+        let mut state = self.0.state.lock().expect("activation gate poisoned");
+        if state.closed || !matches!(state.slot, ActivationWorkerSlot::Empty) {
+            return None;
+        }
+        state.slot = ActivationWorkerSlot::Starting;
+        Some(SemanticModelWorkerStart {
+            gate: Arc::clone(&self.0),
+            admitted: true,
+        })
+    }
+    pub fn close_admission(&self) {
+        let mut state = self.0.state.lock().expect("activation gate poisoned");
+        state.closed = true;
+        self.0.changed.notify_all();
+    }
+    pub fn is_closed(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .expect("activation gate poisoned")
+            .closed
+    }
+    pub fn reap_finished(&self) -> std::thread::Result<bool> {
+        let mut state = self.0.state.lock().expect("activation gate poisoned");
+        match &state.slot {
+            ActivationWorkerSlot::Empty => return Ok(true),
+            ActivationWorkerSlot::Starting => return Ok(false),
+            ActivationWorkerSlot::Running(worker, exited)
+                if !exited.load(std::sync::atomic::Ordering::Acquire) && !worker.is_finished() =>
+            {
+                return Ok(false);
+            }
+            ActivationWorkerSlot::Running(..) => {}
+        }
+        let ActivationWorkerSlot::Running(worker, _) =
+            std::mem::replace(&mut state.slot, ActivationWorkerSlot::Starting)
+        else {
+            unreachable!()
+        };
+        drop(state);
+        let result = worker.join();
+        state = self.0.state.lock().expect("activation gate poisoned");
+        state.slot = ActivationWorkerSlot::Empty;
+        self.0.changed.notify_all();
+        result.map(|()| true)
+    }
+    pub fn close_and_join(&self) -> std::thread::Result<()> {
+        self.close_admission();
+        self.drain()
+    }
+    /// Drain only admitted Starting/Running work. This never closes admission
+    /// and never starts a lazy worker. Invocation-scoped retention census uses
+    /// it to join existing work without changing the live owner's state.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn drain_for_test(&self) -> std::thread::Result<()> {
+        self.drain()
+    }
+
+    fn drain(&self) -> std::thread::Result<()> {
+        let mut state = self.0.state.lock().expect("activation gate poisoned");
+        loop {
+            match &state.slot {
+                ActivationWorkerSlot::Empty => return Ok(()),
+                ActivationWorkerSlot::Starting => {
+                    state = self
+                        .0
+                        .changed
+                        .wait(state)
+                        .expect("activation gate poisoned");
+                }
+                ActivationWorkerSlot::Running(..) => {
+                    let ActivationWorkerSlot::Running(worker, _) =
+                        std::mem::replace(&mut state.slot, ActivationWorkerSlot::Starting)
+                    else {
+                        unreachable!()
+                    };
+                    drop(state);
+                    let result = worker.join();
+                    state = self.0.state.lock().expect("activation gate poisoned");
+                    state.slot = ActivationWorkerSlot::Empty;
+                    self.0.changed.notify_all();
+                    result?;
+                }
+            }
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn starting_for_test(&self) -> bool {
+        matches!(
+            self.0.state.lock().unwrap().slot,
+            ActivationWorkerSlot::Starting
+        )
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_worker_for_test(&self) -> Option<std::thread::JoinHandle<()>> {
+        let mut state = self.0.state.lock().unwrap();
+        if matches!(state.slot, ActivationWorkerSlot::Running(..)) {
+            let ActivationWorkerSlot::Running(worker, _) = std::mem::take(&mut state.slot) else {
+                unreachable!()
+            };
+            Some(worker)
+        } else {
+            None
+        }
+    }
+}
+
+struct ActivationGateLease<'a> {
+    gate: &'a ActivationGate,
+    // Producers remain call-bounded and cannot move to another thread.
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+impl Drop for ActivationGateLease<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().expect("activation gate poisoned");
+        state.held = false;
+        self.gate.changed.notify_all();
+    }
+}
+impl ActivationGate {
+    fn wait<'a>(
+        self: &'a Arc<Self>,
+        cancellation: Option<&CancellationToken>,
+        blocked: impl Fn(&ActivationGateState) -> bool,
+        registered: impl FnOnce(),
+    ) -> Result<std::sync::MutexGuard<'a, ActivationGateState>, super::CatalogError> {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(super::CatalogError::Cancelled);
+        }
+        let mut state = self.state.lock().expect("activation gate poisoned");
+        let _wake = cancellation.map(|token| {
+            let gate = Arc::downgrade(self);
+            token.register_cancel_wake(move || {
+                if let Some(gate) = gate.upgrade() {
+                    let _state = gate.state.lock().expect("activation gate poisoned");
+                    gate.changed.notify_all();
+                }
+            })
+        });
+        registered();
+        loop {
+            if cancellation.is_some_and(CancellationToken::cancellation_observed) {
+                drop(state);
+                if let Some(token) = cancellation {
+                    token.is_cancelled();
+                }
+                return Err(super::CatalogError::Cancelled);
+            }
+            if !blocked(&state) {
+                return Ok(state);
+            }
+            state = match cancellation.and_then(CancellationToken::remaining_time) {
+                Some(remaining) => {
+                    self.changed
+                        .wait_timeout(state, remaining)
+                        .expect("activation gate poisoned")
+                        .0
+                }
+                None => self.changed.wait(state).expect("activation gate poisoned"),
+            };
+        }
+    }
+    fn acquire(
+        self: &Arc<Self>,
+        cancellation: Option<&CancellationToken>,
+        registered: impl FnOnce(),
+    ) -> Result<Option<ActivationGateLease<'_>>, super::CatalogError> {
+        let mut state = self.wait(
+            cancellation,
+            |state| state.held && !state.closed,
+            registered,
+        )?;
+        if state.closed {
+            return Ok(None);
+        }
+        state.held = true;
+        Ok(Some(ActivationGateLease {
+            gate: self,
+            _not_send: std::marker::PhantomData,
+        }))
+    }
+    fn wait_idle(
+        self: &Arc<Self>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), super::CatalogError> {
+        drop(self.wait(Some(cancellation), |state| state.held, || {})?);
+        Ok(())
+    }
+    fn held(&self) -> bool {
+        self.state.lock().expect("activation gate poisoned").held
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type AcquisitionObserver = (&'static str, Arc<dyn Fn() + Send + Sync>);
+
 pub(crate) struct SemanticModelRuntimeCache {
     host_activation: std::sync::OnceLock<Arc<super::HostActivationContext>>,
     values: BudgetedValueCache<String, SharedAllocation<ResolvedActiveSemanticModels>>,
-    type_root_memo: BudgetRegion<(Arc<str>, Box<str>), bool>,
+    presence_memo: BudgetRegion<brokk_bifrost_resolution_api::active_models::PresenceMemoKey, bool>,
+    constructor_index: BudgetRegion<
+        brokk_bifrost_resolution_api::active_models::ConstructorIndexKey,
+        brokk_bifrost_resolution_api::active_models::ConstructorIndex,
+    >,
     budget: RetentionBudget,
-    published: Mutex<PublishedSemanticModelState>,
+    published: Arc<Mutex<PublishedSemanticModelState>>,
+    publication_changed: Arc<std::sync::Condvar>,
+    activation: Arc<ActivationGate>,
+    #[cfg(test)]
+    persistence_wait_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    python_commit_admitted: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    #[cfg(test)]
+    admission_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    acquisition_observer: Mutex<Option<AcquisitionObserver>>,
+    explicit_selection_generation: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
+    activation_selections: std::sync::atomic::AtomicU64,
     inventory_store: std::sync::OnceLock<std::sync::Weak<AnalyzerStore>>,
     graph_identities: Mutex<VecDeque<Arc<GraphIdentityMemo>>>,
 }
@@ -477,7 +875,8 @@ impl Drop for SemanticModelRuntimeCache {
         // release this cache's entries before dropping its budget reference.
         // Live callers keep their own activation references until they finish.
         self.values.invalidate_all();
-        self.type_root_memo.invalidate_all();
+        self.presence_memo.invalidate_all();
+        self.constructor_index.invalidate_all();
         self.values.region().run_pending_tasks();
     }
 }
@@ -506,6 +905,7 @@ struct PreparedDependencyEvidence {
 struct StaleCarriedActivation {
     finalized_key: Arc<RetainedActivationKey>,
     same_generation_key: Option<Arc<RetainedActivationKey>>,
+    settled_read: super::SemanticModelActivationRead,
     snapshot: Arc<ActiveSemanticModelSnapshot>,
     models_selected: bool,
     retained: Arc<RetainedActivation>,
@@ -543,26 +943,10 @@ type CompletedDependencyActivation = (
     Arc<RetainedActivation>,
 );
 
-#[derive(Default)]
-pub(crate) struct PublishedSemanticModelState {
-    snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
-    models_selected: bool,
-    /// Per-analyzer publication sequence incremented under `published.lock()`
-    /// on every live snapshot or selection-flag transition (#15503).
-    publication_seq: u64,
-    dependency_evidence:
-        HashMap<Language, Arc<crate::analyzer::semantic_model::DependencyDiscoveryEvidence>>,
-    stale_dependency_ecosystems: Vec<crate::analyzer::DependencyPackEcosystem>,
-    activated_dependency_ecosystems: Option<Vec<crate::analyzer::DependencyPackEcosystem>>,
-    requires_whole_dependency_refresh: bool,
-    captured_dependency_discoveries: HashMap<
-        crate::analyzer::DependencyPackEcosystem,
-        crate::analyzer::semantic_model::CapturedDependencyDiscovery,
-    >,
-    activation_request: Option<ActivationInputs>,
-    dependency_request_evidence:
-        HashMap<crate::analyzer::DependencyPackEcosystem, DependencyRequestEvidence>,
-    prepared_dependency_evidence: Option<Arc<PreparedDependencyEvidence>>,
+#[derive(Clone, Default)]
+pub(crate) struct SemanticModelPublicationData {
+    // Committed atomically with data and its reuse key; observable progress is a view.
+    settled_read: Option<super::SemanticModelActivationRead>,
     /// The finalized key for cross-generation carry, the optional pre-discovery
     /// key for same-generation reuse, and the retained activation. A carry to
     /// the next generation shares the same `Arc`, so a binding holds one charge
@@ -576,6 +960,107 @@ pub(crate) struct PublishedSemanticModelState {
     /// whose composed finalized key matches `finalized_key` promotes it via
     /// Tier 2.
     stale_carried_activation: Option<StaleCarriedActivation>,
+    snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    dependency_evidence:
+        HashMap<Language, Arc<crate::analyzer::semantic_model::DependencyDiscoveryEvidence>>,
+    stale_dependency_ecosystems: Vec<crate::analyzer::DependencyPackEcosystem>,
+    activated_dependency_ecosystems: Option<Vec<crate::analyzer::DependencyPackEcosystem>>,
+    requires_whole_dependency_refresh: bool,
+    activation_request: Option<ActivationInputs>,
+    dependency_request_evidence:
+        HashMap<crate::analyzer::DependencyPackEcosystem, DependencyRequestEvidence>,
+    _metadata_charge: Option<Arc<AllocationCharge>>,
+}
+
+impl SemanticModelPublicationData {
+    fn charge_metadata(&mut self, budget: &RetentionBudget) {
+        // Snapshot/overlay backings have their own shared charges. This copy
+        // owns the request and proof containers until the staged commit ends.
+        let bytes = std::mem::size_of::<Self>()
+            + self.dependency_evidence.capacity()
+                * std::mem::size_of::<(Language, Arc<super::DependencyDiscoveryEvidence>)>()
+                * 2
+            + self.stale_dependency_ecosystems.capacity()
+                * std::mem::size_of::<crate::analyzer::DependencyPackEcosystem>()
+            + self
+                .activated_dependency_ecosystems
+                .as_ref()
+                .map_or(0, |v| {
+                    v.capacity() * std::mem::size_of::<crate::analyzer::DependencyPackEcosystem>()
+                })
+            + format!("{:?}", self.activation_request)
+                .len()
+                .saturating_mul(8)
+            + format!("{:?}", self.dependency_request_evidence)
+                .len()
+                .saturating_mul(8);
+        self._metadata_charge = Some(Arc::new(AllocationCharge::acquire_required_with_control(
+            budget, bytes,
+        )));
+    }
+}
+
+enum ActivationSuccessorHandoff {
+    Update,
+    Recovery(Option<crate::analyzer::workspace::VerifiedPythonRuntimeRecovery>),
+}
+
+type PythonRuntimePublication =
+    crate::analyzer::store::python_runtime::PythonRuntimeProviderPublication;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+enum ActivationOwnerLifecycle {
+    // Initial owners need no predecessor delivery. Speculative successors are
+    // Unarmed until the successful update transfers write responsibility.
+    #[default]
+    Armed,
+    Unarmed,
+    Retiring(Option<PythonRuntimePublication>),
+    RetiredAfterRuntimeCommit(Option<PythonRuntimePublication>),
+    Retired,
+}
+
+impl ActivationOwnerLifecycle {
+    fn admission_closed(&self) -> bool {
+        matches!(
+            self,
+            Self::Retiring(_) | Self::RetiredAfterRuntimeCommit(_) | Self::Retired
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PublishedSemanticModelState {
+    data: SemanticModelPublicationData,
+    staged: Option<SemanticModelPublicationData>,
+    selected_catalog_source: Option<Arc<crate::analyzer::packs_document::SelectedCatalogSource>>,
+    staged_catalog_source: Option<Arc<crate::analyzer::packs_document::SelectedCatalogSource>>,
+    selected_catalog_capability:
+        Option<Arc<crate::analyzer::packs_document::WorkspaceActivationUpdateSource>>,
+    staged_catalog_capability:
+        Option<Arc<crate::analyzer::packs_document::WorkspaceActivationUpdateSource>>,
+    // Read and actual model data move together at the revision-guarded commit.
+    activation_read: Option<super::SemanticModelActivationRead>,
+    models_selected: bool,
+    /// Per-analyzer publication sequence incremented under `published.lock()`
+    /// on every live snapshot or selection-flag transition (#15503).
+    publication_seq: u64,
+    python_runtime_completion_seq: u64,
+    pending_python_runtime_completion: Option<(u64, PythonRuntimePublication)>,
+    revision: u64,
+    candidate_stage: u64,
+    lifecycle: ActivationOwnerLifecycle,
+    producer_revision: Option<u64>,
+    producer_cancellation: Option<CancellationToken>,
+    // Existing predecessor producer locks, oldest first. This is transport of
+    // write ordering, not another publication state or a new synchronization lock.
+    persistence_predecessors: Vec<Arc<ActivationGate>>,
+    persistence_predecessors_charge: Option<AllocationCharge>,
+    captured_dependency_discoveries: HashMap<
+        crate::analyzer::DependencyPackEcosystem,
+        crate::analyzer::semantic_model::CapturedDependencyDiscovery,
+    >,
+    prepared_dependency_evidence: Option<Arc<PreparedDependencyEvidence>>,
 }
 
 /// How long a retained activation's catalog leases protect its active packs
@@ -599,25 +1084,39 @@ const RETAINED_ACTIVATION_LEASE: std::time::Duration = std::time::Duration::from
 static RETAINED_ACTIVATION_REFUSALS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Reuse decisions that republished a retained activation (#14705): Tier 1
-/// replays of a reusable outcome without discovery, and Tier 2
-/// republications after discovery produced an equal finalized key. Each also
-/// writes a profiling note, so measurements can tell the tiers apart.
-static ACTIVATION_REPLAYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ACTIVATION_REPUBLICATIONS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-/// Single ecosystems replayed while other ecosystems ran again.
-static ECOSYSTEM_REPLAYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Test-only reuse counts keyed by workspace, isolated across parallel tests.
+#[cfg(any(test, feature = "test-support"))]
+type ActivationReuseCounts = HashMap<PathBuf, (u64, u64, u64)>;
+#[cfg(any(test, feature = "test-support"))]
+static ACTIVATION_REUSE_COUNTS: std::sync::OnceLock<Mutex<ActivationReuseCounts>> =
+    std::sync::OnceLock::new();
 
-/// The process's (Tier 1 replays, Tier 2 republications, single-ecosystem
-/// replays) so far.
+#[cfg(any(test, feature = "test-support"))]
+fn record_activation_reuse(root: &Path, tier: usize) {
+    let mut counts = ACTIVATION_REUSE_COUNTS
+        .get_or_init(|| Mutex::new(HashMap::default()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let counts = counts.entry(root.to_owned()).or_default();
+    match tier {
+        0 => counts.0 += 1,
+        1 => counts.1 += 1,
+        2 => counts.2 += 1,
+        _ => unreachable!(),
+    }
+}
+
+/// This workspace's (Tier 1, Tier 2, ecosystem) reuse counts.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn activation_reuse_counts() -> (u64, u64, u64) {
-    (
-        ACTIVATION_REPLAYS.load(std::sync::atomic::Ordering::Relaxed),
-        ACTIVATION_REPUBLICATIONS.load(std::sync::atomic::Ordering::Relaxed),
-        ECOSYSTEM_REPLAYS.load(std::sync::atomic::Ordering::Relaxed),
-    )
+pub fn activation_reuse_counts(root: &Path) -> (u64, u64, u64) {
+    ACTIVATION_REUSE_COUNTS
+        .get_or_init(|| Mutex::new(HashMap::default()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(root)
+        .copied()
+        .unwrap_or_default()
 }
 
 /// One ecosystem's retained outcome and what publication needs from it, for a
@@ -695,21 +1194,135 @@ impl PublishedSemanticModelState {
         self.publication_seq = self.publication_seq.wrapping_add(1);
     }
 
-    /// Make `snapshot` the current publication. The caller holds the
-    /// publication lock, so a reader that sees the advanced epoch also sees
-    /// the new snapshot. The epoch advances after the snapshot is replaced: a
-    /// memo that reads the epoch before the models' identity keys an entry
-    /// either to the epoch of the models it read or to a retired one (#14951).
-    fn install_snapshot(&mut self, snapshot: &Arc<ActiveSemanticModelSnapshot>) {
-        let changes_inputs = ActiveSemanticModelSnapshot::changes_analyzer_inputs(
-            self.snapshot.as_deref(),
-            snapshot,
+    #[cfg(any(test, feature = "test-support"))]
+    fn install_snapshot(
+        &mut self,
+        snapshot: &Arc<ActiveSemanticModelSnapshot>,
+    ) -> (
+        Option<SemanticModelPublicationData>,
+        Option<super::SemanticModelActivationRead>,
+        Option<Arc<crate::analyzer::packs_document::WorkspaceActivationUpdateSource>>,
+    ) {
+        let read = super::SemanticModelActivationRead::for_test(
+            Some(Arc::clone(snapshot)),
+            super::SemanticModelOverlayStatus::Ready,
         );
-        self.snapshot = Some(Arc::clone(snapshot));
+        self.commit_staged_read(&read)
+    }
+
+    fn commit_staged_read(
+        &mut self,
+        read: &super::SemanticModelActivationRead,
+    ) -> (
+        Option<SemanticModelPublicationData>,
+        Option<super::SemanticModelActivationRead>,
+        Option<Arc<crate::analyzer::packs_document::WorkspaceActivationUpdateSource>>,
+    ) {
+        let previous_python = self
+            .data
+            .snapshot
+            .as_deref()
+            .and_then(|s| s.python_runtime())
+            .cloned();
+        if read.snapshot().is_none()
+            || previous_python.as_ref() != read.snapshot().and_then(|s| s.python_runtime())
+        {
+            self.pending_python_runtime_completion = None;
+        }
+        let previous_status = self
+            .data
+            .settled_read
+            .as_ref()
+            .map(super::SemanticModelActivationRead::status);
+        let status_changed = match (previous_status, read.status()) {
+            // Initial activation that settles with no models (NotSelected ->
+            // Pending -> NoModels) leaves model-free analyzer inputs unchanged (#14587).
+            (None, super::SemanticModelOverlayStatus::NoModels) => false,
+            (None, _) => true,
+            (Some(previous), next) => previous != next,
+        };
+        let changes_inputs = match read.snapshot() {
+            Some(snapshot) => ActiveSemanticModelSnapshot::changes_analyzer_inputs(
+                self.data.snapshot.as_deref(),
+                snapshot,
+            ),
+            None => self.data.snapshot.is_some(),
+        } || status_changed;
+        let previous_data = self
+            .staged
+            .take()
+            .map(|data| std::mem::replace(&mut self.data, data));
+        let previous_capability = if let Some(source) = self.staged_catalog_source.take() {
+            self.selected_catalog_source = Some(source);
+            let capability = self.staged_catalog_capability.take();
+            std::mem::replace(&mut self.selected_catalog_capability, capability)
+        } else {
+            None
+        };
+        self.data.snapshot = read.snapshot().cloned();
+        self.data.settled_read = Some(read.clone());
+        self.models_selected =
+            read.source() != super::SemanticModelActivationReadSource::NotSelected;
         self.bump_publication_seq();
+        let previous_read = self.activation_read.replace(read.clone());
         if changes_inputs {
+            // Readers that observe the new epoch also observe the committed models (#14817).
             brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
         }
+        (previous_data, previous_read, previous_capability)
+    }
+
+    fn current_producer(&self) -> bool {
+        !self.lifecycle.admission_closed() && self.producer_revision == Some(self.revision)
+    }
+
+    fn producer_refused(&self) -> bool {
+        self.lifecycle.admission_closed()
+            || self
+                .producer_revision
+                .is_some_and(|revision| revision != self.revision)
+    }
+}
+
+impl std::ops::Deref for PublishedSemanticModelState {
+    type Target = SemanticModelPublicationData;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+impl std::ops::DerefMut for PublishedSemanticModelState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
+}
+
+/// The producer lock never protects a query or invalidation. The publication
+/// owner's revision decides whether this producer may commit its staged data.
+pub(crate) struct SemanticModelActivationGuard<'a> {
+    cache: &'a SemanticModelRuntimeCache,
+    _guard: Option<ActivationGateLease<'a>>,
+}
+impl Drop for SemanticModelActivationGuard<'_> {
+    fn drop(&mut self) {
+        if self._guard.is_none() {
+            return;
+        }
+        let staged = {
+            let mut published = self
+                .cache
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            published.producer_revision = None;
+            published.producer_cancellation = None;
+            (
+                published.staged.take(),
+                published.staged_catalog_source.take(),
+                published.staged_catalog_capability.take(),
+            )
+        };
+        drop(staged);
+        self.cache.publication_changed.notify_all();
     }
 }
 
@@ -739,21 +1352,104 @@ impl PendingDependencyPublication {
 }
 
 /// In-process contribution and from-scratch publication eligibility.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DependencyRequestEvidence {
     pub evidence: Vec<SemanticModelActivationEvidence>,
     pub publication_eligible: bool,
 }
 
-/// Identity of a full activation retained by the generation's publication owner.
+/// Pinned input intent for one ecosystem. Settlement outcomes are kept outside
+/// this recipe; a subset replaces only the slices it actually selects.
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedDependencyActivationInputs {
+    pub(crate) ecosystem: crate::analyzer::DependencyPackEcosystem,
+    pub(crate) config: Arc<crate::analyzer::AnalyzerConfig>,
+    pub(crate) limits: super::DependencyPackLimits,
+    pub(crate) inputs: Arc<ActivationInputs>,
+}
+
+/// Resident-only slice identity, derived from exactly the pinned inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedDependencyActivationSliceKey {
+    ecosystem: crate::analyzer::DependencyPackEcosystem,
+    config: Arc<crate::analyzer::AnalyzerConfig>,
+    limits: super::DependencyPackLimits,
+    request: String,
+    graph: Option<String>,
+    reexport_graph: String,
+}
+
+impl SelectedDependencyActivationInputs {
+    pub(crate) fn replace_subset(
+        existing: &[Self],
+        refreshed: impl IntoIterator<Item = Self>,
+    ) -> Vec<Self> {
+        let mut slices = existing
+            .iter()
+            .cloned()
+            .map(|slice| (slice.ecosystem, slice))
+            .collect::<BTreeMap<_, _>>();
+        for slice in refreshed {
+            slices.insert(slice.ecosystem, slice);
+        }
+        slices.into_values().collect()
+    }
+
+    pub(crate) fn slice_key(
+        &self,
+        catalog: &super::SemanticPackCatalogContentIdentity,
+        cache: &SemanticModelRuntimeCache,
+    ) -> Option<SelectedDependencyActivationSliceKey> {
+        if self.ecosystem == crate::analyzer::DependencyPackEcosystem::Python
+            && !self.config.python.runtime_environments.is_empty()
+        {
+            return None;
+        }
+        let request = runtime_request_key(&self.inputs.request).ok()?;
+        let graph = self
+            .inputs
+            .rust_cargo_graph
+            .as_ref()
+            .map(|graph| cargo_graph_digest(graph, &self.inputs.request));
+        let reexport_graph = match &graph {
+            Some(graph) => cache.remembered_graph_identity(&graph_identity_memo_key(
+                &request, "", catalog, graph,
+            ))?,
+            None => String::new(),
+        };
+        Some(SelectedDependencyActivationSliceKey {
+            ecosystem: self.ecosystem,
+            config: Arc::clone(&self.config),
+            limits: self.limits,
+            request,
+            graph,
+            reexport_graph,
+        })
+    }
+}
+
+/// Shared resident binding. Its catalog content identity matches across handles
+/// with equal state (#14705), and its store pointer is process-local.
+/// `runtime_request_key` binds host acquisition authority and global controls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedDependencyActivationBindingKey {
+    pub(crate) request: String,
+    /// What the catalog contains: equal for every handle on one catalog with
+    /// equal in-memory state, so the key matches across handles (#14705).
+    pub(crate) catalog: super::SemanticPackCatalogContentIdentity,
+    /// The host's source-image witness the activation entered with (#10979
+    /// B6). An activation is reused only under an equal witness.
+    pub(crate) currentness: Option<crate::analyzer::packs_document::CurrentnessWitness>,
+    pub(crate) persistence: Option<(String, usize)>,
+}
+
+/// One aggregate question: shared binding, canonical slice set and the complete
+/// runtime request. Runtime/publication settlement belongs to this whole key.
 #[derive(Clone)]
 pub(crate) struct DependencyActivationKey {
-    /// SHA-256 of the configuration's Debug rendering. A key never leaves its
-    /// process, so the rendering is stable for it; a digest keeps the retained
-    /// key small (#14705).
-    config: String,
-    ecosystems: Vec<crate::analyzer::DependencyPackEcosystem>,
-    limits: super::DependencyPackLimits,
+    pub(crate) binding: SelectedDependencyActivationBindingKey,
+    pub(crate) slices: Vec<SelectedDependencyActivationSliceKey>,
+    discovery_ecosystems: Vec<crate::analyzer::DependencyPackEcosystem>,
     request: String,
     /// Acquisition copies the preparation failures into the published
     /// active models, and `request` does not cover them.
@@ -765,38 +1461,30 @@ pub(crate) struct DependencyActivationKey {
     outcomes: Option<String>,
     graph: Option<String>,
     reexport_graph: String,
-    /// What the catalog contains: equal for every handle on one catalog with
-    /// equal in-memory state, so the key matches across handles (#14705).
-    catalog: super::SemanticPackCatalogContentIdentity,
     /// The handle-local identity seen when the key was computed. It is not
     /// part of equality; retention uses it to prove that only this
     /// activation's own writes happened between the key and publication.
     observed: super::SemanticPackCatalogCacheIdentity,
-    /// The host's source-image witness the activation entered with (#10979
-    /// B6). An activation is reused only under an equal witness.
-    currentness: Option<crate::analyzer::packs_document::CurrentnessWitness>,
-    persistence: Option<(String, usize)>,
 }
 
 impl PartialEq for DependencyActivationKey {
     fn eq(&self, other: &Self) -> bool {
-        self.config == other.config
-            && self.ecosystems == other.ecosystems
-            && self.limits == other.limits
+        self.binding == other.binding
+            && self.slices == other.slices
+            && self.discovery_ecosystems == other.discovery_ecosystems
             && self.request == other.request
             && self.preparation_failures == other.preparation_failures
             && self.outcomes == other.outcomes
             && self.graph == other.graph
             && self.reexport_graph == other.reexport_graph
-            && self.catalog == other.catalog
-            && self.currentness == other.currentness
-            && self.persistence == other.persistence
     }
 }
 
 impl Eq for DependencyActivationKey {}
 
 impl DependencyActivationKey {
+    /// Bind a dependency activation's current inputs, using any staged
+    /// selected-catalog slices owned by `cache`.
     pub(crate) fn new(
         config: &crate::analyzer::AnalyzerConfig,
         ecosystems: &[crate::analyzer::DependencyPackEcosystem],
@@ -804,61 +1492,140 @@ impl DependencyActivationKey {
         inputs: &ActivationInputs,
         cache: &SemanticModelRuntimeCache,
     ) -> Option<Self> {
-        // Runtime provider verification reads are not in discovery's external
-        // capture yet. Re-run verification on every configured-runtime request.
-        if !config.python.runtime_environments.is_empty() {
+        Self::current_operation(config, ecosystems, context, inputs, cache)
+    }
+
+    /// Bind fresh update configuration, ecosystem slices, limits, request,
+    /// catalog/persistence identity and recorded discovery/graph inputs. Never
+    /// substitute an outgoing selection's configuration for prospective inputs.
+    pub(crate) fn prospective_update(
+        config: &crate::analyzer::AnalyzerConfig,
+        slices: &[SelectedDependencyActivationInputs],
+        discovery_ecosystems: &[crate::analyzer::DependencyPackEcosystem],
+        context: &crate::analyzer::DependencyPackWorkspaceContext<'_>,
+        inputs: &ActivationInputs,
+        cache: &SemanticModelRuntimeCache,
+    ) -> Option<Self> {
+        Self::from_slices(config, slices, discovery_ecosystems, context, inputs, cache)
+    }
+
+    /// Bind the current operation's selected slices, including retained sibling
+    /// configuration/evidence, plus limits, aggregate request, catalog/store
+    /// identity and recorded discovery/graph inputs. The selected recipe owns
+    /// sibling inputs; the current caller supplies only unselected fallbacks.
+    pub(crate) fn current_operation(
+        config: &crate::analyzer::AnalyzerConfig,
+        ecosystems: &[crate::analyzer::DependencyPackEcosystem],
+        context: &crate::analyzer::DependencyPackWorkspaceContext<'_>,
+        inputs: &ActivationInputs,
+        cache: &SemanticModelRuntimeCache,
+    ) -> Option<Self> {
+        let source = cache.operation_catalog_source();
+        let config = source
+            .as_ref()
+            .and_then(|source| source.dependency_default_config())
+            .unwrap_or(config);
+        let pinned = source
+            .as_ref()
+            .and_then(|source| source.dependency_slices());
+        let slices = pinned
+            .map(<[SelectedDependencyActivationInputs]>::to_vec)
+            .unwrap_or_else(|| {
+                ecosystems
+                    .iter()
+                    .map(|ecosystem| {
+                        pinned
+                            .and_then(|slices| {
+                                slices.iter().find(|slice| slice.ecosystem == *ecosystem)
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| SelectedDependencyActivationInputs {
+                                ecosystem: *ecosystem,
+                                config: Arc::new(config.clone()),
+                                limits: context.limits,
+                                inputs: Arc::new(inputs.clone()),
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            });
+        Self::from_slices(config, &slices, ecosystems, context, inputs, cache)
+    }
+
+    fn from_slices(
+        config: &crate::analyzer::AnalyzerConfig,
+        selected_inputs: &[SelectedDependencyActivationInputs],
+        discovery_ecosystems: &[crate::analyzer::DependencyPackEcosystem],
+        context: &crate::analyzer::DependencyPackWorkspaceContext<'_>,
+        inputs: &ActivationInputs,
+        cache: &SemanticModelRuntimeCache,
+    ) -> Option<Self> {
+        let observed = context.catalog.cache_identity().ok()?;
+        let catalog = context.catalog.content_identity().ok()?;
+        // Provider verification is not a discovery receipt: every configured
+        // runtime request must verify afresh, including a prospective update.
+        if !config.python.runtime_environments.is_empty()
+            || selected_inputs
+                .iter()
+                .any(|slice| !slice.config.python.runtime_environments.is_empty())
+        {
             return None;
         }
+        let mut selected = selected_inputs.iter().collect::<Vec<_>>();
+        selected.sort_by_key(|slice| slice.ecosystem);
+        selected.dedup_by_key(|slice| slice.ecosystem);
+        let slices = selected
+            .into_iter()
+            .map(|slice| slice.slice_key(&catalog, cache))
+            .collect::<Option<Vec<_>>>()?;
         let request = runtime_request_key(&inputs.request).ok()?;
         let graph = inputs
             .rust_cargo_graph
             .as_ref()
             .map(|graph| cargo_graph_digest(graph, &inputs.request));
-        let observed = context.catalog.cache_identity().ok()?;
-        let catalog = context.catalog.content_identity().ok()?;
         let reexport_graph = match &graph {
             Some(graph) => cache.remembered_graph_identity(&graph_identity_memo_key(
                 &request, "", &catalog, graph,
             ))?,
             None => String::new(),
         };
-        Some(Self {
-            config: crate::analyzer::semantic_model::csmi::sha256_hex(
-                format!("{config:?}").as_bytes(),
-            ),
-            ecosystems: {
-                let mut selected = ecosystems.to_vec();
-                selected.extend(inputs.request.evidence.iter().filter_map(|entry| {
-                    crate::analyzer::DependencyPackEcosystem::from_label(&entry.ecosystem)
-                }));
-                selected.extend(
-                    inputs
-                        .request
-                        .approximate_standard_libraries
+        let mut global = inputs.request.clone();
+        let scoped = |language: &str, label: &str| {
+            crate::analyzer::DependencyPackEcosystem::from_activation_evidence(language, label)
+                .is_some_and(|ecosystem| {
+                    selected_inputs
                         .iter()
-                        .filter_map(|entry| {
-                            crate::analyzer::DependencyPackEcosystem::from_label(&entry.ecosystem)
-                        }),
-                );
-                selected.sort();
-                selected.dedup();
-                selected
+                        .any(|slice| slice.ecosystem == ecosystem)
+                })
+        };
+        global
+            .evidence
+            .retain(|entry| !scoped(&entry.language, &entry.ecosystem));
+        global
+            .approximate_standard_libraries
+            .retain(|entry| !scoped(&entry.language, &entry.ecosystem));
+        let mut discovery_ecosystems = discovery_ecosystems.to_vec();
+        discovery_ecosystems.sort();
+        discovery_ecosystems.dedup();
+        Some(Self {
+            binding: SelectedDependencyActivationBindingKey {
+                request: runtime_request_key(&global).ok()?,
+                catalog,
+                currentness: crate::analyzer::packs_document::activation_currentness_witness(),
+                persistence: context.persistence.map(|persistence| {
+                    (
+                        persistence.scope_id.to_owned(),
+                        Arc::as_ptr(persistence.store).cast::<()>() as usize,
+                    )
+                }),
             },
-            limits: context.limits,
+            slices,
+            discovery_ecosystems,
             request,
             preparation_failures: preparation_failures_digest(&inputs.preparation_failures),
             outcomes: None,
             graph,
             reexport_graph,
-            catalog,
             observed,
-            currentness: crate::analyzer::packs_document::activation_currentness_witness(),
-            persistence: context.persistence.map(|persistence| {
-                (
-                    persistence.scope_id.to_owned(),
-                    std::ptr::from_ref(persistence.store) as usize,
-                )
-            }),
         })
     }
 }
@@ -909,7 +1676,7 @@ fn retained_snapshot_is_published(
         && published.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot
                 .active_models()
-                .report
+                .activation_report()
                 .publication_diagnostics
                 .lock()
                 .expect("publication diagnostics lock")
@@ -957,38 +1724,72 @@ fn evidence_still_published(
     })
 }
 
-/// The shared tail of both reuse decisions. The caller holds the publication
-/// mutex from proof through republication. Catalog methods used by `finish`
-/// take their own writer locks, so validate on both sides instead of
-/// recursively acquiring them.
+/// The shared tail of both reuse decisions. Catalog methods used by `finish`
+/// take their own writer locks, so callers release the publication mutex
+/// before invoking this and validate on both sides.
 fn republish_retained(
+    receipt: &ActivationPublicationReceipt<'_>,
     retained: &RetainedActivation,
     key: &DependencyActivationKey,
     catalog: &SemanticPackCatalog,
     finish: impl FnOnce(
         crate::analyzer::DependencyPackActivationOutcome,
-    ) -> Option<crate::analyzer::DependencyPackActivationOutcome>,
-) -> Option<crate::analyzer::DependencyPackActivationOutcome> {
+    ) -> Option<
+        Result<
+            crate::analyzer::DependencyPackActivationOutcome,
+            crate::analyzer::workspace::DependencyActivationRefusal,
+        >,
+    >,
+) -> Option<
+    Result<
+        crate::analyzer::DependencyPackActivationOutcome,
+        crate::analyzer::workspace::DependencyActivationRefusal,
+    >,
+> {
     // The key holds the host's source-image witness from entry. Observe it
     // again before republishing, as acquisition does before it publishes, so
     // an image that moved after entry republishes nothing (#10979 B6).
-    if catalog.content_identity().ok()? != key.catalog
+    if catalog.content_identity().ok()? != key.binding.catalog
         || !crate::analyzer::packs_document::activation_currentness_unchanged()
         || !retained.renew_if_due(catalog)
     {
         return None;
     }
-    let outcome = finish(retained.outcome.clone())?;
-    let (_, expected) = catalog.activation_publication_identity()?;
-    catalog
-        .with_cache_identity(|identity| (Some(identity) == expected).then_some(outcome))
-        .ok()?
+    let outcome = match finish(retained.outcome.clone())? {
+        Ok(outcome) => outcome,
+        Err(refusal) => return Some(Err(refusal)),
+    };
+    let verified = receipt.expected().and_then(|_| {
+        catalog.with_verified_receipt_identity_at_fence(
+            super::catalog::CatalogReadFence::Observe,
+            |_| (),
+        )
+    });
+    match verified {
+        Ok(()) => Some(Ok(outcome)),
+        Err(
+            super::CatalogError::ConcurrentCatalogChange
+            | super::CatalogError::CatalogChangeAfterPublication,
+        ) => {
+            // The callback already published. A JVM provider may be sealed
+            // under the same semantic digest with a different source identity,
+            // so a fresh attempt cannot always overwrite the Store rows.
+            Some(Err(
+                crate::analyzer::workspace::DependencyActivationRefusal {
+                    ecosystems: outcome.ecosystems,
+                    error: super::CatalogError::CatalogChangeAfterPublication,
+                },
+            ))
+        }
+        Err(_) => None,
+    }
 }
 
 fn dependency_activation_key_retained_bytes(key: &DependencyActivationKey) -> usize {
     std::mem::size_of::<DependencyActivationKey>()
-        + brokk_bifrost_core::allocation_size::allocation_size(key.config.capacity())
-        + brokk_bifrost_core::hash::allocated_vec_slot_bytes(&key.ecosystems)
+        + brokk_bifrost_core::hash::allocated_vec_slot_bytes(&key.discovery_ecosystems)
+        + format!("{:?}", key.slices).len().saturating_mul(8)
+        + brokk_bifrost_core::allocation_size::allocation_size(key.binding.request.capacity())
         + brokk_bifrost_core::allocation_size::allocation_size(key.request.capacity())
         + brokk_bifrost_core::allocation_size::allocation_size(key.preparation_failures.capacity())
         + key.outcomes.as_ref().map_or(0, |outcomes| {
@@ -998,7 +1799,7 @@ fn dependency_activation_key_retained_bytes(key: &DependencyActivationKey) -> us
         + key.graph.as_ref().map_or(0, |graph| {
             brokk_bifrost_core::allocation_size::allocation_size(graph.capacity())
         })
-        + key.persistence.as_ref().map_or(0, |(scope, _)| {
+        + key.binding.persistence.as_ref().map_or(0, |(scope, _)| {
             brokk_bifrost_core::allocation_size::allocation_size(scope.capacity())
         })
 }
@@ -1007,7 +1808,7 @@ fn dependency_activation_key_retained_bytes(key: &DependencyActivationKey) -> us
 #[derive(Clone, Debug)]
 pub struct ActivationInputs {
     pub preparation_failures: Vec<
-        brokk_bifrost_semantic::analyzer::semantic_model::dependency::RecordedPreparationFailure,
+        brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::RecordedPreparationFailure,
     >,
     pub request: SemanticModelActivationRequest,
     pub rust_cargo_graph: Option<super::RustSelectedCargoGraph>,
@@ -1059,6 +1860,7 @@ mod carry_request_tests {
     fn stale_ecosystem_is_removed_from_carried_request() {
         let evidence =
             |ecosystem: crate::analyzer::DependencyPackEcosystem| SemanticModelActivationEvidence {
+                authored_block: None,
                 language: ecosystem.languages()[0].config_label().to_owned(),
                 ecosystem: ecosystem.label().to_owned(),
                 package: None,
@@ -1080,7 +1882,7 @@ mod carry_request_tests {
             .into_iter()
             .map(|ecosystem| ApproximateSemanticModelExpectation {
                 pinned_release: None,
-                reasons: brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons::only(brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReason::TargetUnknown),
+                reasons: brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReasons::only(brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReason::TargetUnknown),
                 toolchain: None,
                 language: ecosystem.languages()[0].config_label().to_owned(),
                 ecosystem: ecosystem.label().to_owned(),
@@ -1193,10 +1995,13 @@ mod carry_request_tests {
     }
 }
 
+/// Persistence for a model activation scope. A selection that publishes
+/// declared Python runtime providers must name the workspace analyzer's Store
+/// so the desired active set and Python revision can commit together.
 #[derive(Clone, Copy)]
 pub struct SemanticModelActivationPersistence<'a> {
     pub scope_id: &'a str,
-    pub store: &'a AnalyzerStore,
+    pub store: &'a Arc<AnalyzerStore>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1206,27 +2011,1354 @@ impl Default for SemanticModelRuntimeCache {
     }
 }
 
+/// One owner observation; producer liveness is derived from its existing
+/// revision, not another warm/in-flight flag.
+#[derive(Clone)]
+pub struct SemanticModelActivationObservation {
+    pub read: Option<super::SemanticModelActivationRead>,
+    pub producer_live: bool,
+    pub admission_closed: bool,
+    revision: u64,
+    candidate_stage: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticModelActivationWake {
+    Changed,
+    Retired,
+    Cancelled,
+}
+
 impl SemanticModelRuntimeCache {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn activation_selections_for_test(&self) -> u64 {
+        self.activation_selections
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn worker_slot(&self) -> SemanticModelWorkerSlot {
+        SemanticModelWorkerSlot(Arc::clone(&self.activation))
+    }
+
+    pub(crate) fn begin_activation(&self) -> SemanticModelActivationGuard<'_> {
+        self.begin_activation_with_previous(true).0
+    }
+
+    pub(crate) fn begin_activation_with_previous(
+        &self,
+        publish_pending: bool,
+    ) -> (
+        SemanticModelActivationGuard<'_>,
+        Option<super::SemanticModelActivationRead>,
+    ) {
+        self.begin_activation_at_revision(publish_pending, None)
+    }
+
+    pub(crate) fn activation_observation(&self) -> SemanticModelActivationObservation {
+        let state = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        SemanticModelActivationObservation {
+            read: state.activation_read.clone(),
+            producer_live: state.current_producer(),
+            admission_closed: state.lifecycle.admission_closed(),
+            revision: state.revision,
+            candidate_stage: state.candidate_stage,
+        }
+    }
+
+    pub(crate) fn notify_candidate_stage(&self) {
+        let mut state = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        state.candidate_stage = state.candidate_stage.wrapping_add(1);
+        self.publication_changed.notify_all();
+    }
+
+    pub(crate) fn explicit_selection_generation(&self) -> u64 {
+        self.explicit_selection_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_explicit_selection(&self) {
+        self.explicit_selection_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn wait_for_activation_change(
+        &self,
+        observed: &SemanticModelActivationObservation,
+        cancellation: Option<&CancellationToken>,
+    ) -> SemanticModelActivationWake {
+        self.wait_for_activation_change_registered(observed, cancellation, || {})
+    }
+
+    fn wait_for_activation_change_registered(
+        &self,
+        observed: &SemanticModelActivationObservation,
+        cancellation: Option<&CancellationToken>,
+        registered: impl FnOnce(),
+    ) -> SemanticModelActivationWake {
+        // Polling may synchronously invoke cancellation callbacks. It must run
+        // before taking the same condition mutex those callbacks acquire.
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return SemanticModelActivationWake::Cancelled;
+        }
+        let mut state = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        // Register FIRST while holding the predicate mutex, then check cancel,
+        // predicate and wait. A racing cancel cannot notify before we sleep.
+        let _registration = cancellation.map(|token| {
+            let state = Arc::downgrade(&self.published);
+            let changed = Arc::downgrade(&self.publication_changed);
+            token.register_cancel_wake(move || {
+                if let (Some(state), Some(changed)) = (state.upgrade(), changed.upgrade()) {
+                    let _guard = state
+                        .lock()
+                        .expect("semantic-model publication mutex poisoned");
+                    changed.notify_all();
+                }
+            })
+        });
+        registered();
+        loop {
+            if cancellation.is_some_and(CancellationToken::cancellation_observed) {
+                // Record deadline classification only after releasing the owner.
+                drop(state);
+                if let Some(token) = cancellation {
+                    token.is_cancelled();
+                }
+                return SemanticModelActivationWake::Cancelled;
+            }
+            if state.lifecycle.admission_closed() || state.revision != observed.revision {
+                return SemanticModelActivationWake::Retired;
+            }
+            let same_read = match (&state.activation_read, &observed.read) {
+                (None, None) => true,
+                (Some(left), Some(right)) => left.same_activation(right),
+                _ => false,
+            };
+            if (state.current_producer()) != observed.producer_live
+                || !same_read
+                || state.candidate_stage != observed.candidate_stage
+            {
+                return SemanticModelActivationWake::Changed;
+            }
+            state = match cancellation.and_then(CancellationToken::remaining_time) {
+                Some(remaining) => {
+                    self.publication_changed
+                        .wait_timeout(state, remaining)
+                        .expect("semantic-model publication mutex poisoned")
+                        .0
+                }
+                None => self
+                    .publication_changed
+                    .wait(state)
+                    .expect("semantic-model publication mutex poisoned"),
+            };
+        }
+    }
+
+    pub(crate) fn activation_revision(&self) -> u64 {
+        self.published
+            .lock()
+            .expect("semantic-model publication mutex poisoned")
+            .revision
+    }
+
+    pub(crate) fn mark_successor_unarmed(&self) {
+        let mut published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        if published.lifecycle == ActivationOwnerLifecycle::Armed {
+            published.lifecycle = ActivationOwnerLifecycle::Unarmed;
+        }
+    }
+
+    pub(crate) fn activation_retired(&self) -> bool {
+        self.published
+            .lock()
+            .expect("semantic-model publication mutex poisoned")
+            .lifecycle
+            .admission_closed()
+    }
+
+    pub(crate) fn retire_activation_producer(&self) {
+        self.retire_and_arm_successor(None, false);
+    }
+
+    fn finish_failed_runtime_retirement(&self) {
+        self.retire_and_arm_successor(None, true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_deferred_python_runtime(&self, publication: PythonRuntimePublication) {
+        let mut published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        published.python_runtime_completion_seq =
+            published.python_runtime_completion_seq.wrapping_add(1);
+        published.pending_python_runtime_completion = if published.lifecycle.admission_closed() {
+            None
+        } else {
+            Some((published.python_runtime_completion_seq, publication))
+        };
+    }
+
+    pub(crate) fn pending_python_runtime_token(
+        &self,
+        snapshot: &crate::analyzer::store::WorkspaceSnapshotId,
+    ) -> Option<u64> {
+        let published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        if published.lifecycle.admission_closed() {
+            return None;
+        }
+        published
+            .pending_python_runtime_completion
+            .as_ref()
+            .filter(|(seq, publication)| {
+                *seq == published.python_runtime_completion_seq && publication.snapshot == *snapshot
+            })
+            .map(|(seq, _)| *seq)
+    }
+
+    pub(crate) fn complete_deferred_python_runtime(
+        &self,
+        snapshot: &crate::analyzer::store::WorkspaceSnapshotId,
+        token: u64,
+    ) -> bool {
+        let mut published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        if !published.lifecycle.admission_closed()
+            && published
+                .pending_python_runtime_completion
+                .as_ref()
+                .is_some_and(|(seq, publication)| {
+                    *seq == token
+                        && *seq == published.python_runtime_completion_seq
+                        && publication.snapshot == *snapshot
+                })
+        {
+            published.pending_python_runtime_completion = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn retire_deferred_python_runtime(
+        &self,
+        snapshot: &crate::analyzer::store::WorkspaceSnapshotId,
+        token: u64,
+    ) -> bool {
+        let failed = self.charge_activation_read(super::SemanticModelActivationRead::unavailable(
+            "Python runtime provider reconciliation failed after admission".into(),
+        ));
+        let displaced = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if published.lifecycle.admission_closed()
+                || !published
+                    .pending_python_runtime_completion
+                    .as_ref()
+                    .is_some_and(|(seq, publication)| {
+                        *seq == token
+                            && *seq == published.python_runtime_completion_seq
+                            && publication.snapshot == *snapshot
+                    })
+            {
+                return false;
+            }
+            let (_, publication) = published
+                .pending_python_runtime_completion
+                .take()
+                .expect("matched pending publication");
+            published.lifecycle = ActivationOwnerLifecycle::Retiring(Some(publication));
+            published.commit_staged_read(&failed)
+        };
+        drop(displaced);
+        self.publication_changed.notify_all();
+        self.finish_failed_runtime_retirement();
+        true
+    }
+
+    pub(crate) fn pending_runtime_recovery(&self) -> Option<Option<PythonRuntimePublication>> {
+        let published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        match &published.lifecycle {
+            ActivationOwnerLifecycle::Retiring(publication)
+            | ActivationOwnerLifecycle::RetiredAfterRuntimeCommit(publication) => {
+                Some(publication.clone())
+            }
+            _ => None,
+        }
+    }
+
+    // Capture and retirement are one decision. All guard operations and
+    // required-memory admission happen after releasing the publication lock.
+    fn retire_and_arm_successor(
+        &self,
+        next: Option<(&Self, ActivationSuccessorHandoff)>,
+        settled_runtime_failure: bool,
+    ) -> bool {
+        let (source, capability, mut predecessors, producer_live, staged, cancellation) = {
+            let mut gate = self
+                .activation
+                .state
+                .lock()
+                .expect("activation gate poisoned");
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            let runtime_recovery = match (&published.lifecycle, next.as_ref()) {
+                (ActivationOwnerLifecycle::Retired, _) => return false,
+                (
+                    ActivationOwnerLifecycle::Retiring(publication)
+                    | ActivationOwnerLifecycle::RetiredAfterRuntimeCommit(publication),
+                    Some((_, ActivationSuccessorHandoff::Recovery(verified))),
+                ) => Some(verified.as_ref().filter(|verified| {
+                    publication.as_ref() == Some(&verified.publication)
+                        && match (
+                            &published.selected_catalog_source,
+                            &verified.expected_source,
+                        ) {
+                            (Some(current), Some(expected)) => Arc::ptr_eq(current, expected),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                })),
+                (
+                    ActivationOwnerLifecycle::Retiring(_)
+                    | ActivationOwnerLifecycle::RetiredAfterRuntimeCommit(_),
+                    Some(_),
+                ) => return false,
+                (_, _) => None,
+            };
+            let retain_recipe = runtime_recovery.is_none_or(|verified| verified.is_some());
+            let source = match runtime_recovery {
+                Some(verified) => verified.and_then(|verified| verified.rebound_source.clone()),
+                None => published.selected_catalog_source.clone(),
+            };
+            let lifecycle = match &published.lifecycle {
+                ActivationOwnerLifecycle::Retiring(publication) if settled_runtime_failure => {
+                    ActivationOwnerLifecycle::RetiredAfterRuntimeCommit(publication.clone())
+                }
+                _ if settled_runtime_failure => return false,
+                _ => ActivationOwnerLifecycle::Retired,
+            };
+            if !gate.closed {
+                published.revision = published
+                    .revision
+                    .checked_add(1)
+                    .expect("semantic-model binding revision space exhausted");
+                gate.closed = true;
+                self.activation.changed.notify_all();
+            }
+            published.lifecycle = lifecycle;
+            (
+                source,
+                published
+                    .selected_catalog_capability
+                    .clone()
+                    .filter(|_| retain_recipe),
+                std::mem::take(&mut published.persistence_predecessors),
+                gate.held,
+                (
+                    published.staged.take(),
+                    published.staged_catalog_source.take(),
+                    published.staged_catalog_capability.take(),
+                    published.persistence_predecessors_charge.take(),
+                ),
+                published.producer_cancellation.clone(),
+            )
+        };
+        self.publication_changed.notify_all();
+        drop(staged);
+        if let Some((next, mode)) = next {
+            predecessors.retain(|predecessor| predecessor.held());
+            if producer_live {
+                predecessors.push(Arc::clone(&self.activation));
+            }
+            let charge = AllocationCharge::acquire_required_with_control(
+                &next.budget,
+                predecessors.capacity() * std::mem::size_of::<Arc<ActivationGate>>(),
+            );
+            let (retired, next_cancellation) = {
+                let _gate = next
+                    .activation
+                    .state
+                    .lock()
+                    .expect("activation gate poisoned");
+                let mut published = next
+                    .published
+                    .lock()
+                    .expect("semantic-model publication mutex poisoned");
+                let same_source = match (&source, &published.selected_catalog_source) {
+                    (Some(source), Some(carried)) => Arc::ptr_eq(source, carried),
+                    (None, None) => true,
+                    _ => false,
+                };
+                let clearing =
+                    !same_source || matches!(mode, ActivationSuccessorHandoff::Recovery(_));
+                let old_selection = if clearing {
+                    published.pending_python_runtime_completion = None;
+                    // A producer prepared against a speculative selection must
+                    // not persist it after the committed selection changed.
+                    published.revision = published
+                        .revision
+                        .checked_add(1)
+                        .expect("semantic-model binding revision space exhausted");
+                    Some((
+                        std::mem::take(&mut published.data),
+                        published.activation_read.take(),
+                        published.selected_catalog_source.take(),
+                        published.selected_catalog_capability.take(),
+                        published.staged.take(),
+                        published.staged_catalog_source.take(),
+                        published.staged_catalog_capability.take(),
+                    ))
+                } else {
+                    None
+                };
+                let next_cancellation = clearing
+                    .then(|| published.producer_cancellation.clone())
+                    .flatten();
+                published.selected_catalog_source = source;
+                published.selected_catalog_capability = capability;
+                if !clearing {
+                    published.activation_read = published.settled_read.clone();
+                }
+                if clearing {
+                    published.models_selected = published.selected_catalog_source.is_some();
+                }
+                published.bump_publication_seq();
+                if !published.lifecycle.admission_closed() {
+                    published.lifecycle = ActivationOwnerLifecycle::Armed;
+                }
+                (
+                    (
+                        old_selection,
+                        std::mem::replace(&mut published.persistence_predecessors, predecessors),
+                        published.persistence_predecessors_charge.replace(charge),
+                    ),
+                    next_cancellation,
+                )
+            };
+            drop(retired);
+            next.publication_changed.notify_all();
+            next.activation.changed.notify_all();
+            if let Some(cancellation) = next_cancellation {
+                cancellation.cancel();
+            }
+        }
+        if let Some(cancellation) = cancellation {
+            cancellation.cancel();
+        }
+        true
+    }
+
+    /// Successful public updates retain their certified carried data. Only
+    /// write responsibility and the predecessor barrier cross this boundary.
+    pub(crate) fn retire_for_updated_successor(&self, next: &Self) -> bool {
+        self.retire_and_arm_successor(Some((next, ActivationSuccessorHandoff::Update)), false)
+    }
+
+    /// Recovery uses the same retire-and-arm fence, but never carries old
+    /// publication data or an old Read into a freshly rebuilt store owner.
+    pub(crate) fn retire_and_handoff_catalog_selection_to(&self, next: &Self) {
+        self.retire_and_handoff_catalog_selection_with_runtime_verification(next, None);
+    }
+
+    pub(crate) fn retire_and_handoff_catalog_selection_with_runtime_verification(
+        &self,
+        next: &Self,
+        verified: Option<crate::analyzer::workspace::VerifiedPythonRuntimeRecovery>,
+    ) {
+        self.retire_and_arm_successor(
+            Some((next, ActivationSuccessorHandoff::Recovery(verified))),
+            false,
+        );
+    }
+
+    /// Called while this owner's existing producer guard is held. Retirement
+    /// never waits. A successor instead joins every older producer before its
+    /// irreversible write, then checks its own captured revision. Thus an old
+    /// write cannot run after a successor's write, even through an idle successor.
+    pub(crate) fn with_current_persistence<T>(
+        &self,
+        cancellation: &CancellationToken,
+        write: impl FnOnce() -> Result<T, super::CatalogError>,
+    ) -> Result<T, super::CatalogError> {
+        self.with_current_persistence_registered(cancellation, || {}, write)
+    }
+
+    fn with_current_persistence_registered<T>(
+        &self,
+        cancellation: &CancellationToken,
+        before_wait: impl FnOnce(),
+        write: impl FnOnce() -> Result<T, super::CatalogError>,
+    ) -> Result<T, super::CatalogError> {
+        before_wait();
+        #[cfg(test)]
+        {
+            let observer = self.persistence_wait_observer.lock().unwrap().clone();
+            if let Some(observer) = observer {
+                observer();
+            }
+        }
+        // Arming is observed under gate -> publication. Delivery and retirement
+        // notify this same gate; cancellation never takes publication's mutex.
+        let gate = self.activation.wait(
+            Some(cancellation),
+            |_| {
+                let published = self
+                    .published
+                    .lock()
+                    .expect("semantic-model publication mutex poisoned");
+                published.current_producer()
+                    && published.lifecycle == ActivationOwnerLifecycle::Unarmed
+            },
+            || {},
+        )?;
+        if gate.closed {
+            return Err(super::CatalogError::Cancelled);
+        }
+        let predecessors = {
+            let published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if !published.current_producer() {
+                return Err(super::CatalogError::Cancelled);
+            }
+            published.persistence_predecessors.clone()
+        };
+        drop(gate);
+        // Keep ancestry installed until the complete barrier succeeds. A cancelled
+        // attempt must leave the ordering obligation for its next producer.
+        for predecessor in &predecessors {
+            predecessor.wait_idle(cancellation)?;
+        }
+        if cancellation.is_cancelled() {
+            return Err(super::CatalogError::Cancelled);
+        }
+        let retired = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if !published.current_producer() {
+                return Err(super::CatalogError::Cancelled);
+            }
+            (
+                std::mem::take(&mut published.persistence_predecessors),
+                published.persistence_predecessors_charge.take(),
+            )
+        };
+        drop(retired);
+        write()
+    }
+
+    pub(crate) fn begin_activation_at_revision(
+        &self,
+        publish_pending: bool,
+        expected_revision: Option<u64>,
+    ) -> (
+        SemanticModelActivationGuard<'_>,
+        Option<super::SemanticModelActivationRead>,
+    ) {
+        self.begin_activation_at_revision_registered(publish_pending, expected_revision, || {})
+    }
+
+    pub(crate) fn begin_activation_at_revision_registered(
+        &self,
+        publish_pending: bool,
+        expected_revision: Option<u64>,
+        registered: impl FnOnce(),
+    ) -> (
+        SemanticModelActivationGuard<'_>,
+        Option<super::SemanticModelActivationRead>,
+    ) {
+        self.begin_activation_cancellable(publish_pending, expected_revision, None, registered)
+            .expect("unbounded activation admission cannot be cancelled")
+    }
+
+    pub(crate) fn begin_activation_cancellable(
+        &self,
+        publish_pending: bool,
+        expected_revision: Option<u64>,
+        cancellation: Option<&CancellationToken>,
+        registered: impl FnOnce(),
+    ) -> Result<
+        (
+            SemanticModelActivationGuard<'_>,
+            Option<super::SemanticModelActivationRead>,
+        ),
+        super::CatalogError,
+    > {
+        self.begin_activation_inner(
+            publish_pending,
+            expected_revision,
+            cancellation,
+            None,
+            registered,
+        )
+    }
+
+    pub(crate) fn begin_activation_with_parent_cancellation(
+        &self,
+        publish_pending: bool,
+        expected_revision: Option<u64>,
+        parent_cancellation: &CancellationToken,
+    ) -> (
+        SemanticModelActivationGuard<'_>,
+        Option<super::SemanticModelActivationRead>,
+    ) {
+        self.begin_activation_inner(
+            publish_pending,
+            expected_revision,
+            None,
+            Some(parent_cancellation),
+            || {},
+        )
+        .expect("unbounded activation admission cannot be cancelled")
+    }
+
+    fn begin_activation_inner(
+        &self,
+        publish_pending: bool,
+        expected_revision: Option<u64>,
+        wait_cancellation: Option<&CancellationToken>,
+        parent_cancellation: Option<&CancellationToken>,
+        registered: impl FnOnce(),
+    ) -> Result<
+        (
+            SemanticModelActivationGuard<'_>,
+            Option<super::SemanticModelActivationRead>,
+        ),
+        super::CatalogError,
+    > {
+        let Some(guard) = self.activation.acquire(wait_cancellation, || {
+            registered();
+            #[cfg(test)]
+            if let Some(observer) = self.admission_observer.lock().unwrap().clone() {
+                observer();
+            }
+        })?
+        else {
+            return Ok((
+                SemanticModelActivationGuard {
+                    cache: self,
+                    _guard: None,
+                },
+                self.published
+                    .lock()
+                    .expect("semantic-model publication mutex poisoned")
+                    .settled_read
+                    .clone(),
+            ));
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        self.activation_selections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (previous, pending, snapshot, refused, cancellation) = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            published.producer_revision = Some(expected_revision.unwrap_or(published.revision));
+            let cancellation = match parent_cancellation {
+                Some(parent) => parent.child(),
+                None => CancellationToken::new(),
+            };
+            let refused = !published.current_producer() || cancellation.cancellation_observed();
+            published.producer_cancellation = Some(cancellation.clone());
+            (
+                published.activation_read.clone(),
+                published.activation_read.as_ref().is_some_and(|read| {
+                    matches!(
+                        read.status(),
+                        super::SemanticModelOverlayStatus::Pending { .. }
+                    )
+                }),
+                published.snapshot.clone(),
+                refused,
+                cancellation,
+            )
+        };
+        if refused {
+            cancellation.cancel();
+        }
+        self.publication_changed.notify_all();
+        if publish_pending && !pending && !refused {
+            self.publish_activation_progress(super::SemanticModelActivationRead::pending(snapshot));
+        }
+        Ok((
+            SemanticModelActivationGuard {
+                cache: self,
+                _guard: Some(guard),
+            },
+            previous,
+        ))
+    }
+
+    pub(crate) fn operation_catalog_source(
+        &self,
+    ) -> Option<Arc<crate::analyzer::packs_document::SelectedCatalogSource>> {
+        let published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        published
+            .staged_catalog_source
+            .as_ref()
+            .or(published.selected_catalog_source.as_ref())
+            .cloned()
+    }
+
+    pub(crate) fn selected_catalog_source(
+        &self,
+    ) -> Option<Arc<crate::analyzer::packs_document::SelectedCatalogSource>> {
+        self.published
+            .lock()
+            .expect("semantic-model publication mutex poisoned")
+            .selected_catalog_source
+            .clone()
+    }
+
+    pub(crate) fn stage_catalog_source(
+        &self,
+        source: Arc<crate::analyzer::packs_document::SelectedCatalogSource>,
+    ) -> Result<(), super::CatalogError> {
+        let mut published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        if !published.current_producer() {
+            return Err(super::CatalogError::Cancelled);
+        }
+        if published.staged_catalog_capability.is_none() {
+            published.staged_catalog_capability = published
+                .selected_catalog_capability
+                .as_ref()
+                .filter(|capability| source.matches_capability(capability))
+                .cloned();
+        }
+        published.staged_catalog_source = Some(source);
+        Ok(())
+    }
+
+    pub(crate) fn selected_catalog_capability(
+        &self,
+    ) -> Option<Arc<crate::analyzer::packs_document::WorkspaceActivationUpdateSource>> {
+        self.published
+            .lock()
+            .expect("semantic-model publication mutex poisoned")
+            .selected_catalog_capability
+            .clone()
+    }
+
+    /// The exact capability staged by this producer, even before its source is bound.
+    pub(crate) fn staged_catalog_capability(
+        &self,
+    ) -> Option<Arc<crate::analyzer::packs_document::WorkspaceActivationUpdateSource>> {
+        self.published
+            .lock()
+            .expect("semantic-model publication mutex poisoned")
+            .staged_catalog_capability
+            .clone()
+    }
+
+    pub(crate) fn selected_operation_capability(
+        &self,
+    ) -> Option<Arc<crate::analyzer::packs_document::WorkspaceActivationUpdateSource>> {
+        let published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        let capability = published
+            .staged_catalog_capability
+            .as_ref()
+            .or(published.selected_catalog_capability.as_ref());
+        capability
+            .filter(|capability| {
+                published
+                    .staged_catalog_source
+                    .as_ref()
+                    .or(published.selected_catalog_source.as_ref())
+                    .is_some_and(|source| source.matches_capability(capability))
+            })
+            .cloned()
+    }
+
+    pub(crate) fn stage_catalog_capability(
+        &self,
+        capability: Arc<crate::analyzer::packs_document::WorkspaceActivationUpdateSource>,
+    ) -> Result<(), super::CatalogError> {
+        let mut published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        if !published.current_producer() {
+            return Err(super::CatalogError::Cancelled);
+        }
+        let previous = published.staged_catalog_capability.replace(capability);
+        drop(published);
+        drop(previous);
+        Ok(())
+    }
+
+    pub(crate) fn activation_cancellation(&self) -> CancellationToken {
+        let (cancellation, retired) = {
+            let published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            (
+                published.producer_cancellation.clone().unwrap_or_default(),
+                published.lifecycle.admission_closed(),
+            )
+        };
+        if retired {
+            cancellation.cancel();
+        }
+        cancellation
+    }
+
+    pub(crate) fn mark_activation_pending(&self) {
+        let _activation = self.begin_activation();
+        let previous = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if published.lifecycle.admission_closed() {
+                return;
+            }
+            // Withdrawal is invalidation: advance the same publication revision
+            // from which unpublished capture identity is derived.
+            published.revision = published
+                .revision
+                .checked_add(1)
+                .expect("semantic-model binding revision space exhausted");
+            published.models_selected = true;
+            published.bump_publication_seq();
+            published.activation_read.take()
+        };
+        drop(previous);
+    }
+
+    pub(crate) fn select_no_models_in_activation(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<super::SemanticModelActivationRead, super::SemanticModelActivationRead> {
+        let previous = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if published.producer_refused() {
+                None
+            } else {
+                published
+                    .staged
+                    .replace(SemanticModelPublicationData::default())
+            }
+        };
+        drop(previous);
+        self.complete_activation_result_with_cancellation(
+            super::SemanticModelActivationRead::not_selected(),
+            cancellation,
+        )
+    }
+
+    pub(crate) fn complete_activation(
+        &self,
+        read: super::SemanticModelActivationRead,
+    ) -> super::SemanticModelActivationRead {
+        self.complete_activation_result(read)
+            .unwrap_or_else(|stale| stale)
+    }
+
+    pub(crate) fn charge_activation_read(
+        &self,
+        read: super::SemanticModelActivationRead,
+    ) -> super::SemanticModelActivationRead {
+        let charge = AllocationCharge::acquire_required_with_control(
+            &self.budget,
+            read.retained_status_bytes(),
+        );
+        read.with_retention_charge(charge)
+    }
+
+    /// Progress changes only the observable Read. Data and selection intent
+    /// remain staged until the first non-cancelled result commits them together.
+    pub(crate) fn publish_activation_progress(
+        &self,
+        read: super::SemanticModelActivationRead,
+    ) -> bool {
+        let snapshot = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned")
+            .data
+            .snapshot
+            .clone();
+        let read = read.with_served_snapshot(snapshot);
+        let read = self.charge_activation_read(read);
+        let previous = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if !published.current_producer() {
+                return false;
+            }
+            published.bump_publication_seq();
+            published.activation_read.replace(read)
+        };
+        drop(previous);
+        self.publication_changed.notify_all();
+        true
+    }
+
+    /// Cancellation is local to the producer. Restore the last admitted Read
+    /// exactly; its data, quality and selection intent were never replaced.
+    pub(crate) fn restore_cancelled_activation(
+        &self,
+        previous: Option<super::SemanticModelActivationRead>,
+    ) -> bool {
+        let (staged, read, current) = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            let staged = (
+                published.staged.take(),
+                published.staged_catalog_source.take(),
+                published.staged_catalog_capability.take(),
+            );
+            let current = published.current_producer();
+            let read = if current {
+                published.bump_publication_seq();
+                std::mem::replace(&mut published.activation_read, previous)
+            } else {
+                None
+            };
+            (staged, read, current)
+        };
+        drop((staged, read));
+        self.publication_changed.notify_all();
+        current
+    }
+
+    pub(crate) fn complete_activation_result(
+        &self,
+        read: super::SemanticModelActivationRead,
+    ) -> Result<super::SemanticModelActivationRead, super::SemanticModelActivationRead> {
+        self.complete_activation_result_with_cancellation(read, None)
+    }
+
+    // Only empty publication uses a caller token here: it has made no
+    // irreversible writes. Ready publication already fenced those writes.
+    fn complete_activation_result_with_cancellation(
+        &self,
+        read: super::SemanticModelActivationRead,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<super::SemanticModelActivationRead, super::SemanticModelActivationRead> {
+        let (revision, snapshot) = {
+            let published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            (
+                published.producer_revision.unwrap_or(published.revision),
+                published
+                    .staged
+                    .as_ref()
+                    .unwrap_or(&published.data)
+                    .snapshot
+                    .clone(),
+            )
+        };
+        let read = read.with_served_snapshot(snapshot);
+        // Required-memory acquisition may evict values. Do it outside the
+        // owner lock, then make one revision decision for data and its Read.
+        let read = self.charge_activation_read(read);
+        let (previous_data, previous_read, previous_capability) = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if cancellation.is_some_and(CancellationToken::cancellation_observed) {
+                // The caller restores its last committed publication. Do not
+                // consume or commit staged intent on this cancelled attempt.
+                drop(published);
+                return Err(self.charge_activation_read(
+                    super::SemanticModelActivationRead::reduce(
+                        super::SemanticModelActivationInput::Runtime {
+                            ecosystems: &[],
+                            runtime: Some(&SemanticModelRuntimeOutcome::Cancelled(
+                                Default::default(),
+                            )),
+                        },
+                    ),
+                ));
+            }
+            if published.producer_refused()
+                || revision != published.revision
+                || published
+                    .producer_cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::cancellation_observed)
+            {
+                let rejected = (
+                    published.staged.take(),
+                    published.staged_catalog_source.take(),
+                    published.staged_catalog_capability.take(),
+                );
+                drop(published);
+                drop(rejected);
+                let stale = super::SemanticModelActivationRead::unavailable(
+                    "analyzer binding changed during semantic-model activation".into(),
+                );
+                let charge = AllocationCharge::acquire_required_with_control(
+                    &self.budget,
+                    stale.retained_status_bytes(),
+                );
+                return Err(stale.with_retention_charge(charge));
+            }
+            published.commit_staged_read(&read)
+        };
+        drop((previous_data, previous_read, previous_capability));
+        self.publication_changed.notify_all();
+        Ok(read)
+    }
+
+    /// The prepared overlay and its Read are still private to this producer.
+    /// Under publication, admit the final catalog read, the leaf Store write
+    /// and callback-free live CAS, then make the paired state visible.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn complete_prepared_python_runtime(
+        &self,
+        receipt: &ActivationPublicationReceipt<'_>,
+        catalog: &SemanticPackCatalog,
+        prepared: crate::analyzer::workspace::PreparedDependencyRuntime<'_>,
+        snapshot: &Arc<ActiveSemanticModelSnapshot>,
+        read: super::SemanticModelActivationRead,
+        cancellation: &CancellationToken,
+        desired: Option<crate::analyzer::store::SemanticPackActiveSet>,
+        not_after: Option<i64>,
+        post_commit: impl FnOnce(
+            &CancellationToken,
+            Option<crate::analyzer::store::PublishedSemanticPackActiveSet>,
+        ) -> Result<(), super::CatalogError>,
+    ) -> Result<
+        (
+            super::SemanticModelActivationRead,
+            Arc<ActiveSemanticModelSnapshot>,
+        ),
+        PreparedPythonRuntimeFailure,
+    > {
+        let read = self.charge_activation_read(read);
+        let pending =
+            self.charge_activation_read(super::SemanticModelActivationRead::pending(None));
+        let failed = self.charge_activation_read(super::SemanticModelActivationRead::unavailable(
+            "Python runtime provider publication failed after admission".into(),
+        ));
+        let selection_published = !prepared.is_withdrawal();
+        let (commit, reconcile) = prepared.split();
+        #[cfg(test)]
+        let admitted_for_test = self.python_commit_admitted.lock().unwrap().take();
+        if cancellation.is_cancelled() {
+            return Err(PreparedPythonRuntimeFailure::PreCommitRefused(
+                super::CatalogError::Cancelled,
+            ));
+        }
+        // Re-observe the host source image before publication (#10979 B6).
+        if !crate::analyzer::packs_document::activation_currentness_unchanged() {
+            return Err(PreparedPythonRuntimeFailure::StaleSource);
+        }
+        let (committed, displaced) = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if !published.current_producer() || cancellation.cancellation_observed() {
+                return Err(PreparedPythonRuntimeFailure::PreCommitRefused(
+                    super::CatalogError::Cancelled,
+                ));
+            }
+            let committed = with_verified_selected_catalog_at_receipt(
+                receipt,
+                published
+                    .staged_catalog_source
+                    .as_deref()
+                    .or(published.selected_catalog_source.as_deref()),
+                catalog,
+                super::catalog::CatalogReadFence::PythonPublication,
+                |_| {
+                    if cancellation.cancellation_observed() {
+                        return Err(PreparedPythonRuntimeFailure::PreCommitRefused(
+                            super::CatalogError::Cancelled,
+                        ));
+                    }
+                    #[cfg(test)]
+                    if let Some(admitted) = admitted_for_test {
+                        admitted.send(()).unwrap();
+                    }
+                    Ok(commit.commit(desired, not_after))
+                },
+            )
+            .map_err(PreparedPythonRuntimeFailure::PreCommitRefused)??;
+            match committed {
+                Ok((publication, token)) => {
+                    let displaced = published.commit_staged_read(&pending);
+                    (Ok((publication, token)), displaced)
+                }
+                Err(failure) => {
+                    if let Some(publication) = failure.publication {
+                        published.lifecycle = ActivationOwnerLifecycle::Retiring(Some(publication));
+                        (Err(failure.error), published.commit_staged_read(&failed))
+                    } else {
+                        if failure.error.kind() == brokk_bifrost_store_api::error::StoreErrorKind::ActivationWriteDeadline && not_after.is_some() {
+                            return Err(PreparedPythonRuntimeFailure::PreCommitRefused(super::CatalogError::ConcurrentCatalogChange));
+                        }
+                        // The SQLite transaction rolled back before committing any
+                        // durable state (e.g. workspace head moved). Leave the
+                        // owner armed so the caller records an ordinary
+                        // non-retiring Unavailable outcome with the exact error.
+                        return Err(PreparedPythonRuntimeFailure::Refused(
+                            super::CatalogError::Integrity(failure.error.to_string()),
+                        ));
+                    }
+                }
+            }
+        };
+        drop(displaced);
+        self.publication_changed.notify_all();
+        let (publication, token) = match committed {
+            Ok(publication) => publication,
+            Err(error) => {
+                self.finish_failed_runtime_retirement();
+                return Err(PreparedPythonRuntimeFailure::Settled {
+                    read: failed,
+                    error,
+                });
+            }
+        };
+        let admitted = CancellationToken::default();
+        let post_commit = post_commit(&admitted, token)
+            .map_err(|error| crate::analyzer::store::StoreError::new(error.to_string()))
+            .and_then(|()| reconcile(&publication));
+        if let Err(error) = post_commit {
+            let displaced = {
+                let mut published = self
+                    .published
+                    .lock()
+                    .expect("semantic-model publication mutex poisoned");
+                if published.lifecycle == ActivationOwnerLifecycle::Retired {
+                    None
+                } else {
+                    published.lifecycle = ActivationOwnerLifecycle::Retiring(Some(publication));
+                    Some(published.commit_staged_read(&failed))
+                }
+            };
+            drop(displaced);
+            self.finish_failed_runtime_retirement();
+            return Err(PreparedPythonRuntimeFailure::Settled {
+                read: failed,
+                error,
+            });
+        }
+        // The committed snapshot names the provider just published: derive its
+        // identity from that provider, outside both locks.
+        let snapshot = Arc::new(
+            snapshot.with_python_runtime(selection_published.then(|| publication.clone())),
+        );
+        let read = read.with_committed_snapshot(Arc::clone(&snapshot));
+        let installed = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            (published
+                .activation_read
+                .as_ref()
+                .is_some_and(|current| current.same_activation(&pending))
+                && !published.lifecycle.admission_closed())
+            .then(|| {
+                let displaced = published.commit_staged_read(&read);
+                published.python_runtime_completion_seq =
+                    published.python_runtime_completion_seq.wrapping_add(1);
+                published.pending_python_runtime_completion =
+                    Some((published.python_runtime_completion_seq, publication));
+                displaced
+            })
+        };
+        // The owner retired while post-commit work ran: the Read was not
+        // installed, so the publication was refused, never Ready.
+        let Some(displaced) = installed else {
+            return Err(PreparedPythonRuntimeFailure::Refused(
+                super::CatalogError::Cancelled,
+            ));
+        };
+        drop(displaced);
+        self.publication_changed.notify_all();
+        Ok((read, snapshot))
+    }
+
+    pub(crate) fn capture_activation_read(&self) -> super::SemanticModelActivationRead {
+        let (snapshot, revision) = {
+            let published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if let Some(read) = &published.activation_read {
+                return read.clone();
+            }
+            (published.snapshot.clone(), published.revision)
+        };
+        // An unstarted generation is still a typed pending owner read. Charge
+        // its request capture outside the publication lock, just like a result.
+        // Each runtime cache creates a fresh semantic_models region. The budget
+        // owner ID and region namespace use checked, never-recycled counters;
+        // their pair names one owner, and its current revision names this state.
+        let read = super::SemanticModelActivationRead::pending_in_owner(
+            snapshot,
+            self.budget.owner_id(),
+            self.values.region().namespace(),
+            revision,
+        );
+        let charge = AllocationCharge::acquire_required_with_control(
+            &self.budget,
+            read.retained_status_bytes(),
+        );
+        read.with_retention_charge(charge)
+    }
+
+    pub(crate) fn current_activation_read(&self) -> Option<super::SemanticModelActivationRead> {
+        self.published
+            .lock()
+            .expect("semantic-model publication mutex poisoned")
+            .activation_read
+            .clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn observe_acquisition(&self, phase: &str) {
+        let callback = {
+            let mut observer = self.acquisition_observer.lock().unwrap();
+            if observer
+                .as_ref()
+                .is_some_and(|(expected, _)| *expected == phase)
+            {
+                observer.take().map(|(_, callback)| callback)
+            } else {
+                None
+            }
+        };
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
     pub(crate) fn host_activation(&self) -> Option<Arc<super::HostActivationContext>> {
         self.host_activation.get().cloned()
     }
+    // The public cache facade is an explicit host initializer. Root-aware
+    // analyzer entry points prevalidate before they reach this same slot.
     pub(crate) fn bind_host_activation(
         &self,
         host: Arc<super::HostActivationContext>,
     ) -> Result<(), String> {
+        let revision = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned")
+            .revision;
+        self.commit_host_activation(ValidatedHostActivation {
+            host,
+            revision,
+            producer_revision: None,
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    fn commit_host_activation(
+        &self,
+        validated: ValidatedHostActivation,
+    ) -> Result<(), super::CatalogError> {
+        let ValidatedHostActivation {
+            host,
+            revision,
+            producer_revision,
+        } = validated;
         let wanted = host.identity();
-        match self.host_activation.set(host) {
-            Ok(()) => Ok(()),
-            Err(_) if self.host_activation.get().is_some_and(|pinned| pinned.identity() == wanted) => Ok(()),
-            Err(_) => Err("analyzer activation context is immutable; construct a new analyzer for another approval authority".into()),
+        let published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        if published.lifecycle.admission_closed()
+            || published.revision != revision
+            || producer_revision.is_some_and(|expected| {
+                !published.current_producer() || published.producer_revision != Some(expected)
+            })
+        {
+            let current = published.revision;
+            drop(published);
+            return Err(super::CatalogError::ActivationBindingConflict {
+                field: "producer revision",
+                committed: format!(
+                    "analyzer generation changed (captured {revision}, current {current})"
+                ),
+            });
+        }
+        // Identity comparison and OnceLock::set are the complete commit. No
+        // project validation, IO, callbacks or rejected-owner drops under L2.
+        let rejected = self.host_activation.set(host).err();
+        let accepted = rejected.is_none()
+            || self
+                .host_activation
+                .get()
+                .is_some_and(|pinned| pinned.identity() == wanted);
+        drop(published);
+        drop(rejected);
+        if accepted {
+            Ok(())
+        } else {
+            Err(super::CatalogError::ActivationBindingConflict {
+                field: "host",
+                committed: "analyzer activation context is immutable; construct a new analyzer for another approval authority".into(),
+            })
         }
     }
 
     pub(crate) fn clear_dependency_activation(&self) {
-        self.published
+        let mut published = self
+            .published
             .lock()
-            .expect("semantic-model publication mutex poisoned")
-            .completed_dependency_activation = None;
+            .expect("semantic-model publication mutex poisoned");
+        published.data.completed_dependency_activation = None;
+        if let Some(staged) = published.staged.as_mut() {
+            staged.completed_dependency_activation = None;
+        }
     }
 
     /// Reuse the activation retained on this analyzer generation, when it is
@@ -1234,8 +3366,11 @@ impl SemanticModelRuntimeCache {
     /// the pre-discovery inputs, every recorded external read and the published
     /// snapshot still agree. Discovery may then return exactly the retained
     /// result, so it does not need to run again.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reuse_dependency_activation(
         &self,
+        #[cfg(any(test, feature = "test-support"))] workspace_root: &Path,
+        receipt: &ActivationPublicationReceipt<'_>,
         key: Option<&DependencyActivationKey>,
         cancellation: &CancellationToken,
         analyzer: &dyn IAnalyzer,
@@ -1243,8 +3378,21 @@ impl SemanticModelRuntimeCache {
         ecosystems: &[crate::analyzer::DependencyPackEcosystem],
         finish: impl FnOnce(
             crate::analyzer::DependencyPackActivationOutcome,
-        ) -> Option<crate::analyzer::DependencyPackActivationOutcome>,
-    ) -> Option<crate::analyzer::DependencyPackActivationOutcome> {
+        ) -> Option<
+            Result<
+                crate::analyzer::DependencyPackActivationOutcome,
+                crate::analyzer::workspace::DependencyActivationRefusal,
+            >,
+        >,
+    ) -> Option<
+        Result<
+            crate::analyzer::DependencyPackActivationOutcome,
+            crate::analyzer::workspace::DependencyActivationRefusal,
+        >,
+    > {
+        if cancellation.is_cancelled() {
+            return None;
+        }
         let (retained, checked_evidence) = {
             let published = self
                 .published
@@ -1256,7 +3404,8 @@ impl SemanticModelRuntimeCache {
             // Project membership and project reads belong to this immutable analyzer
             // generation. Same-generation reuse therefore revalidates only the
             // external reads and the inputs keyed above.
-            if cancellation.is_cancelled()
+            if cancellation.cancellation_observed()
+                || published.producer_refused()
                 || key != Some(previous)
                 || !outcome
                     .ecosystems
@@ -1283,42 +3432,65 @@ impl SemanticModelRuntimeCache {
             return None;
         }
 
-        let published = self
-            .published
-            .lock()
-            .expect("semantic-model publication mutex poisoned");
-        let (_, previous, current_retained) = published.completed_dependency_activation.as_ref()?;
-        let previous = &previous.as_ref()?.key;
-        let outcome = &current_retained.outcome;
-        if !Arc::ptr_eq(&retained, current_retained)
-            || cancellation.is_cancelled()
-            || key != Some(previous)
-            || !outcome
-                .ecosystems
-                .iter()
-                .map(|outcome| outcome.ecosystem)
-                .eq(ecosystems.iter().copied())
-            || !published.captured_dependency_discoveries.is_empty()
-            || !outcome.reusable_for_unchanged_inputs()
-            || !retained_snapshot_is_published(&published, current_retained)
-            || !evidence_still_published(&published, &checked_evidence)
-        {
-            return None;
-        }
-        for evidence in published.dependency_evidence.values() {
+        let (current_retained, previous, record_evidence) = {
+            let published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            let (_, previous, current_retained) =
+                published.completed_dependency_activation.as_ref()?;
+            let previous = &previous.as_ref()?.key;
+            let outcome = &current_retained.outcome;
+            if !Arc::ptr_eq(&retained, current_retained)
+                || cancellation.cancellation_observed()
+                || published.producer_refused()
+                || key != Some(previous)
+                || !outcome
+                    .ecosystems
+                    .iter()
+                    .map(|outcome| outcome.ecosystem)
+                    .eq(ecosystems.iter().copied())
+                || !published.captured_dependency_discoveries.is_empty()
+                || !outcome.reusable_for_unchanged_inputs()
+                || !retained_snapshot_is_published(&published, current_retained)
+                || !evidence_still_published(&published, &checked_evidence)
+            {
+                return None;
+            }
+            (
+                Arc::clone(current_retained),
+                previous.clone(),
+                published
+                    .dependency_evidence
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for evidence in &record_evidence {
             analyzer.record_read_receipt(&evidence.project_read_keys);
         }
-        republish_retained(current_retained, previous, catalog, finish).inspect(|_| {
-            ACTIVATION_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            crate::profiling::note("semantic_pack.reuse tier=1");
-        })
+        // Catalog I/O and republication do not hold the publication owner.
+        // The producer's revision still guards its final data-and-Read commit.
+        republish_retained(receipt, &current_retained, &previous, catalog, finish).inspect(
+            |outcome| {
+                if outcome.is_ok() {
+                    #[cfg(any(test, feature = "test-support"))]
+                    record_activation_reuse(workspace_root, 0);
+                    crate::profiling::note("semantic_pack.reuse tier=1");
+                }
+            },
+        )
     }
 
     /// Short-circuit a queued Subset activation when a Full activation is
     /// already published on this generation and every ecosystem in the Subset
     /// still passes the Tier 1 reuse check at current receipts (#14705).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reuse_subset_dependency_activation(
         &self,
+        #[cfg(any(test, feature = "test-support"))] workspace_root: &Path,
+        receipt: &ActivationPublicationReceipt<'_>,
         full_same_generation_key: Option<&DependencyActivationKey>,
         cancellation: &CancellationToken,
         analyzer: &dyn IAnalyzer,
@@ -1326,8 +3498,21 @@ impl SemanticModelRuntimeCache {
         ecosystems: &[crate::analyzer::DependencyPackEcosystem],
         finish: impl FnOnce(
             crate::analyzer::DependencyPackActivationOutcome,
-        ) -> Option<crate::analyzer::DependencyPackActivationOutcome>,
-    ) -> Option<crate::analyzer::DependencyPackActivationOutcome> {
+        ) -> Option<
+            Result<
+                crate::analyzer::DependencyPackActivationOutcome,
+                crate::analyzer::workspace::DependencyActivationRefusal,
+            >,
+        >,
+    ) -> Option<
+        Result<
+            crate::analyzer::DependencyPackActivationOutcome,
+            crate::analyzer::workspace::DependencyActivationRefusal,
+        >,
+    > {
+        if cancellation.is_cancelled() {
+            return None;
+        }
         let (retained, checked_evidence) = {
             let published = self
                 .published
@@ -1335,7 +3520,8 @@ impl SemanticModelRuntimeCache {
                 .expect("semantic-model publication mutex poisoned");
             let (_, previous, retained) = published.completed_dependency_activation.as_ref()?;
             let previous = &previous.as_ref()?.key;
-            if cancellation.is_cancelled()
+            if cancellation.cancellation_observed()
+                || published.producer_refused()
                 || full_same_generation_key != Some(previous)
                 || !retained_snapshot_is_published(&published, retained)
                 || ecosystems.iter().any(|ecosystem| {
@@ -1366,51 +3552,68 @@ impl SemanticModelRuntimeCache {
             return None;
         }
 
-        let published = self
-            .published
-            .lock()
-            .expect("semantic-model publication mutex poisoned");
-        let (_, previous, current_retained) = published.completed_dependency_activation.as_ref()?;
-        let previous = &previous.as_ref()?.key;
-        if !Arc::ptr_eq(&retained, current_retained)
-            || cancellation.is_cancelled()
-            || full_same_generation_key != Some(previous)
-            || !retained_snapshot_is_published(&published, current_retained)
-            || ecosystems.iter().any(|ecosystem| {
-                published
-                    .captured_dependency_discoveries
-                    .contains_key(ecosystem)
-            })
-            || !evidence_still_published(&published, &checked_evidence)
-        {
-            return None;
-        }
-        let mut subset_outcomes = Vec::with_capacity(ecosystems.len());
-        for ecosystem in ecosystems {
-            let outcome = current_retained
-                .outcome
-                .ecosystems
-                .iter()
-                .find(|entry| entry.ecosystem == *ecosystem)
-                .filter(|entry| entry.reusable_for_unchanged_inputs())?;
-            subset_outcomes.push(outcome.clone());
-        }
-        for ecosystem in ecosystems {
-            for language in ecosystem.languages() {
-                if let Some(evidence) = published.dependency_evidence.get(language) {
-                    analyzer.record_read_receipt(&evidence.project_read_keys);
+        let (current_retained, previous, subset_outcomes, record_evidence) = {
+            let published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            let (_, previous, current_retained) =
+                published.completed_dependency_activation.as_ref()?;
+            let previous = &previous.as_ref()?.key;
+            if !Arc::ptr_eq(&retained, current_retained)
+                || cancellation.cancellation_observed()
+                || published.producer_refused()
+                || full_same_generation_key != Some(previous)
+                || !retained_snapshot_is_published(&published, current_retained)
+                || ecosystems.iter().any(|ecosystem| {
+                    published
+                        .captured_dependency_discoveries
+                        .contains_key(ecosystem)
+                })
+                || !evidence_still_published(&published, &checked_evidence)
+            {
+                return None;
+            }
+            let mut subset_outcomes = Vec::with_capacity(ecosystems.len());
+            for ecosystem in ecosystems {
+                let outcome = current_retained
+                    .outcome
+                    .ecosystems
+                    .iter()
+                    .find(|entry| entry.ecosystem == *ecosystem)
+                    .filter(|entry| entry.reusable_for_unchanged_inputs())?;
+                subset_outcomes.push(outcome.clone());
+            }
+            let mut record_evidence = Vec::new();
+            for ecosystem in ecosystems {
+                for language in ecosystem.languages() {
+                    if let Some(evidence) = published.dependency_evidence.get(language) {
+                        record_evidence.push(Arc::clone(evidence));
+                    }
                 }
             }
+            (
+                Arc::clone(current_retained),
+                previous.clone(),
+                subset_outcomes,
+                record_evidence,
+            )
+        };
+        for evidence in &record_evidence {
+            analyzer.record_read_receipt(&evidence.project_read_keys);
         }
-        republish_retained(current_retained, previous, catalog, |outcome| {
+        republish_retained(receipt, &current_retained, &previous, catalog, |outcome| {
             finish(crate::analyzer::DependencyPackActivationOutcome {
                 ecosystems: subset_outcomes,
                 ..outcome
             })
         })
-        .inspect(|_| {
-            ACTIVATION_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            crate::profiling::note("semantic_pack.reuse tier=1 subset=short_circuit");
+        .inspect(|outcome| {
+            if outcome.is_ok() {
+                #[cfg(any(test, feature = "test-support"))]
+                record_activation_reuse(workspace_root, 0);
+                crate::profiling::note("semantic_pack.reuse tier=1 subset=short_circuit");
+            }
         })
     }
 
@@ -1423,6 +3626,7 @@ impl SemanticModelRuntimeCache {
     /// compares the finalized key.
     pub(crate) fn replay_ecosystem(
         &self,
+        #[cfg(any(test, feature = "test-support"))] workspace_root: &Path,
         key: Option<&DependencyActivationKey>,
         ecosystem: crate::analyzer::DependencyPackEcosystem,
         analyzer: &dyn IAnalyzer,
@@ -1449,7 +3653,7 @@ impl SemanticModelRuntimeCache {
                     if !carried
                         .snapshot
                         .active_models()
-                        .report
+                        .activation_report()
                         .publication_diagnostics
                         .lock()
                         .expect("publication diagnostics lock")
@@ -1507,7 +3711,7 @@ impl SemanticModelRuntimeCache {
                     if !carried
                         .snapshot
                         .active_models()
-                        .report
+                        .activation_report()
                         .publication_diagnostics
                         .lock()
                         .expect("publication diagnostics lock")
@@ -1540,7 +3744,8 @@ impl SemanticModelRuntimeCache {
         let languages = ecosystem.languages();
         let evidence = published.dependency_evidence.get(&languages[0])?;
         analyzer.record_read_receipt(&evidence.project_read_keys);
-        ECOSYSTEM_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(any(test, feature = "test-support"))]
+        record_activation_reuse(workspace_root, 2);
         crate::profiling::note_with(|| {
             format!("semantic_pack.reuse tier=1 ecosystem={}", ecosystem.label())
         });
@@ -1569,6 +3774,8 @@ impl SemanticModelRuntimeCache {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn republish_equal_activation(
         &self,
+        #[cfg(any(test, feature = "test-support"))] workspace_root: &Path,
+        receipt: &ActivationPublicationReceipt<'_>,
         finalized_key: Option<&DependencyActivationKey>,
         same_generation_key: &mut Option<DependencyActivationKey>,
         is_full: bool,
@@ -1583,159 +3790,232 @@ impl SemanticModelRuntimeCache {
         catalog: &SemanticPackCatalog,
         finish: impl FnOnce(
             crate::analyzer::DependencyPackActivationOutcome,
-        ) -> Option<crate::analyzer::DependencyPackActivationOutcome>,
-    ) -> Option<crate::analyzer::DependencyPackActivationOutcome> {
+        ) -> Option<
+            Result<
+                crate::analyzer::DependencyPackActivationOutcome,
+                crate::analyzer::workspace::DependencyActivationRefusal,
+            >,
+        >,
+    ) -> Option<
+        Result<
+            crate::analyzer::DependencyPackActivationOutcome,
+            crate::analyzer::workspace::DependencyActivationRefusal,
+        >,
+    > {
         let finalized_key = finalized_key?;
-        if cancellation.is_cancelled() {
+        if cancellation.cancellation_observed() {
             return None;
         }
-        let mut published = self
-            .published
-            .lock()
-            .expect("semantic-model publication mutex poisoned");
-        let mut promoted_stale_carry = false;
-        let outcome = if let Some((retained_key, _, retained)) =
-            published.completed_dependency_activation.as_ref()
-        {
-            if &retained_key.key != finalized_key
-                || !retained_snapshot_is_published(&published, retained)
-            {
+        enum Tier2Candidate {
+            Completed {
+                retained: Arc<RetainedActivation>,
+                retained_key: Arc<RetainedActivationKey>,
+            },
+            StaleCarried {
+                carried: Box<StaleCarriedActivation>,
+            },
+        }
+        let candidate = {
+            let published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if published.producer_refused() {
                 return None;
             }
-            let outcome = republish_retained(retained, &retained_key.key, catalog, finish)?;
-            if !matches!(
-                outcome.runtime,
-                Some(SemanticModelRuntimeOutcome::Ready { .. })
-            ) {
-                return Some(outcome);
-            }
-            // The retained outcome is what a fresh activation under this
-            // pre-discovery key returns, so the next activation can replay it.
-            // As in retention, the key names the content after this activation's
-            // own writes, which the publication receipt bounds. Only a Full
-            // activation may adopt a new pre-discovery key here: a Subset can
-            // reinsert withdrawn host evidence via `merge_carried_activation_request`,
-            // so letting it overwrite the Full slot would hide that withdrawal.
-            let initial = catalog
-                .activation_publication_identity()
-                .map(|(initial, _)| initial);
-            if is_full
-                && let Some(key) = same_generation_key
-                    .take()
-                    .filter(|key| Some(key.observed) == initial)
-                && let Some((retained_key, slot, _)) =
-                    published.completed_dependency_activation.as_mut()
+            if let Some((retained_key, _, retained)) =
+                published.completed_dependency_activation.as_ref()
             {
-                let key = DependencyActivationKey {
-                    catalog: retained_key.key.catalog.clone(),
-                    ..key
-                };
-                if slot.as_ref().is_none_or(|old| old.key != key) {
-                    *slot = RetainedActivationKey::admit(key, &self.budget);
+                if &retained_key.key != finalized_key
+                    || !retained_snapshot_is_published(&published, retained)
+                {
+                    return None;
+                }
+                Tier2Candidate::Completed {
+                    retained: Arc::clone(retained),
+                    retained_key: Arc::clone(retained_key),
+                }
+            } else {
+                let carried = published.stale_carried_activation.as_ref()?;
+                if !published
+                    .stale_dependency_ecosystems
+                    .iter()
+                    .all(|stale| refreshed_ecosystems.contains(stale))
+                    || &carried.finalized_key.key != finalized_key
+                    || !carried
+                        .snapshot
+                        .active_models()
+                        .activation_report()
+                        .publication_diagnostics
+                        .lock()
+                        .expect("publication diagnostics lock")
+                        .is_empty()
+                {
+                    return None;
+                }
+                Tier2Candidate::StaleCarried {
+                    carried: Box::new(carried.clone()),
                 }
             }
-            outcome
-        } else {
-            let carried = published.stale_carried_activation.as_ref()?;
-            if !published
-                .stale_dependency_ecosystems
-                .iter()
-                .all(|stale| refreshed_ecosystems.contains(stale))
-                || &carried.finalized_key.key != finalized_key
-                || !carried
-                    .snapshot
-                    .active_models()
-                    .report
-                    .publication_diagnostics
-                    .lock()
-                    .expect("publication diagnostics lock")
-                    .is_empty()
-            {
+        };
+
+        let (retained_ref, check_key) = match &candidate {
+            Tier2Candidate::Completed {
+                retained,
+                retained_key,
+            } => (retained, &retained_key.key),
+            Tier2Candidate::StaleCarried { carried } => (&carried.retained, finalized_key),
+        };
+        let outcome = match republish_retained(receipt, retained_ref, check_key, catalog, finish)? {
+            Ok(outcome) => outcome,
+            Err(refusal) => return Some(Err(refusal)),
+        };
+        if !matches!(
+            outcome.runtime,
+            Some(SemanticModelRuntimeOutcome::Ready { .. })
+        ) {
+            return Some(Ok(outcome));
+        }
+        let initial = receipt.identities().map(|(initial, _)| initial);
+        let mut promoted_stale_carry = false;
+        let displaced = {
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if published.producer_refused() {
                 return None;
             }
-            let outcome = republish_retained(&carried.retained, finalized_key, catalog, finish)?;
-            if !matches!(
-                outcome.runtime,
-                Some(SemanticModelRuntimeOutcome::Ready { .. })
-            ) {
-                return Some(outcome);
+            let displaced = match candidate {
+                Tier2Candidate::Completed { retained, .. } => {
+                    let (retained_key, _, current_retained) =
+                        published.completed_dependency_activation.as_ref()?;
+                    if !Arc::ptr_eq(&retained, current_retained)
+                        || &retained_key.key != finalized_key
+                        || !retained_snapshot_is_published(&published, current_retained)
+                    {
+                        return None;
+                    }
+                    // Only a Full activation may adopt a new pre-discovery key here:
+                    // a Subset can reinsert withdrawn host evidence via
+                    // `merge_carried_activation_request`, so letting it overwrite the
+                    // Full slot would hide that withdrawal (#15282).
+                    if is_full
+                        && let Some(key) = same_generation_key
+                            .take()
+                            .filter(|key| Some(key.observed) == initial)
+                        && let Some((retained_key, slot, _)) =
+                            published.completed_dependency_activation.as_mut()
+                    {
+                        let key = DependencyActivationKey {
+                            binding: SelectedDependencyActivationBindingKey {
+                                catalog: retained_key.key.binding.catalog.clone(),
+                                ..key.binding
+                            },
+                            ..key
+                        };
+                        if slot.as_ref().is_none_or(|old| old.key != key) {
+                            *slot = RetainedActivationKey::admit(key, &self.budget);
+                        }
+                    }
+                    None
+                }
+                Tier2Candidate::StaleCarried { carried } => {
+                    let current_carried = published.stale_carried_activation.as_ref()?;
+                    if !Arc::ptr_eq(&carried.retained, &current_carried.retained)
+                        || !published
+                            .stale_dependency_ecosystems
+                            .iter()
+                            .all(|stale| refreshed_ecosystems.contains(stale))
+                        || &current_carried.finalized_key.key != finalized_key
+                    {
+                        return None;
+                    }
+                    // A Subset promotion may keep the carried Full pre-discovery key
+                    // only when its own unmerged Full pre-discovery key still equals
+                    // the carried one (#15282).
+                    let adopted_same_gen_key = same_generation_key
+                        .take()
+                        .filter(|key| Some(key.observed) == initial)
+                        .map(|key| DependencyActivationKey {
+                            binding: SelectedDependencyActivationBindingKey {
+                                catalog: finalized_key.binding.catalog.clone(),
+                                ..key.binding
+                            },
+                            ..key
+                        })
+                        .filter(|key| {
+                            is_full
+                                || carried
+                                    .same_generation_key
+                                    .as_ref()
+                                    .is_some_and(|carried_key| {
+                                        DependencyActivationKey {
+                                            binding: SelectedDependencyActivationBindingKey {
+                                                catalog: finalized_key.binding.catalog.clone(),
+                                                ..carried_key.key.binding.clone()
+                                            },
+                                            ..carried_key.key.clone()
+                                        } == *key
+                                    })
+                        })
+                        .and_then(|key| {
+                            carried
+                                .same_generation_key
+                                .as_ref()
+                                .filter(|old| old.key == key)
+                                .cloned()
+                                .or_else(|| RetainedActivationKey::admit(key, &self.budget))
+                        });
+                    let mut data = published
+                        .staged
+                        .take()
+                        .unwrap_or_else(|| published.data.clone());
+                    data.snapshot = Some(Arc::clone(&carried.snapshot));
+                    data.activation_request = Some(activation_inputs.clone());
+                    data.dependency_request_evidence = dependency_request_evidence.clone();
+                    data.completed_dependency_activation = Some((
+                        Arc::clone(&carried.finalized_key),
+                        adopted_same_gen_key,
+                        Arc::clone(&carried.retained),
+                    ));
+                    data.stale_carried_activation = None;
+                    data.stale_dependency_ecosystems.clear();
+                    for (languages, value) in dependency_evidence {
+                        let value = Arc::new(value.clone());
+                        for language in languages {
+                            data.dependency_evidence
+                                .insert(*language, Arc::clone(&value));
+                        }
+                    }
+                    published.staged = Some(data);
+                    let displaced = published.commit_staged_read(&carried.settled_read);
+                    published.models_selected = carried.models_selected;
+                    promoted_stale_carry = true;
+                    Some(displaced)
+                }
+            };
+            if !promoted_stale_carry {
+                for (languages, value) in dependency_evidence {
+                    let value = Arc::new(value.clone());
+                    for language in languages {
+                        published
+                            .dependency_evidence
+                            .insert(*language, Arc::clone(&value));
+                    }
+                }
             }
-            let initial = catalog
-                .activation_publication_identity()
-                .map(|(initial, _)| initial);
-            // A Subset promotion may keep the carried Full pre-discovery key
-            // only when its own unmerged Full pre-discovery key still equals
-            // the carried one. If host `additional_evidence` changed (for
-            // example, an item was withdrawn while `merge_carried_activation_request`
-            // reinserted it into the Subset's finalized request), refusing to
-            // adopt the new key forces the next Full activation to miss Tier 1
-            // and drop the withdrawn model.
-            let adopted_same_gen_key = same_generation_key
-                .take()
-                .filter(|key| Some(key.observed) == initial)
-                .map(|key| DependencyActivationKey {
-                    catalog: finalized_key.catalog.clone(),
-                    ..key
-                })
-                .filter(|key| {
-                    is_full
-                        || carried
-                            .same_generation_key
-                            .as_ref()
-                            .is_some_and(|carried_key| {
-                                DependencyActivationKey {
-                                    catalog: finalized_key.catalog.clone(),
-                                    ..carried_key.key.clone()
-                                } == *key
-                            })
-                });
-            let adopted_same_gen_key = adopted_same_gen_key.and_then(|key| {
-                carried
-                    .same_generation_key
-                    .as_ref()
-                    .filter(|old| old.key == key)
-                    .cloned()
-                    .or_else(|| RetainedActivationKey::admit(key, &self.budget))
-            });
-            let finalized_key = Arc::clone(&carried.finalized_key);
-            let snapshot = Arc::clone(&carried.snapshot);
-            let models_selected = carried.models_selected;
-            let retained = Arc::clone(&carried.retained);
-            let changes_inputs = ActiveSemanticModelSnapshot::changes_analyzer_inputs(
-                published.snapshot.as_deref(),
-                &snapshot,
-            );
-            published.snapshot = Some(snapshot);
-            if changes_inputs {
-                brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
-            }
-            published.models_selected = models_selected;
-            published.bump_publication_seq();
-            published.activation_request = Some(activation_inputs.clone());
-            published.dependency_request_evidence = dependency_request_evidence.clone();
-            published.completed_dependency_activation =
-                Some((finalized_key, adopted_same_gen_key, retained));
-            published.stale_carried_activation = None;
-            published.stale_dependency_ecosystems.clear();
-            promoted_stale_carry = true;
-            outcome
+            displaced
         };
-        for (languages, value) in dependency_evidence {
-            let value = Arc::new(value.clone());
-            for language in languages {
-                published
-                    .dependency_evidence
-                    .insert(*language, Arc::clone(&value));
-            }
-        }
-        drop(published);
+        drop(displaced);
         if promoted_stale_carry {
+            self.publication_changed.notify_all();
             if let Some(graph) = &finalized_key.graph {
                 self.remember_graph_identity(
                     graph_identity_memo_key(
                         &finalized_key.request,
                         "",
-                        &finalized_key.catalog,
+                        &finalized_key.binding.catalog,
                         graph,
                     ),
                     finalized_key.reexport_graph.clone(),
@@ -1747,9 +4027,10 @@ impl SemanticModelRuntimeCache {
                 .collect::<Vec<_>>();
             self.record_prepared_dependency_evidence(prepared);
         }
-        ACTIVATION_REPUBLICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(any(test, feature = "test-support"))]
+        record_activation_reuse(workspace_root, 1);
         crate::profiling::note("semantic_pack.reuse tier=2");
-        Some(outcome)
+        Some(Ok(outcome))
     }
 
     pub(crate) fn prepared_dependency_evidence(
@@ -1775,10 +4056,14 @@ impl SemanticModelRuntimeCache {
                 + 2 * std::mem::size_of::<usize>()
                 + format!("{evidence:?}").len().saturating_mul(8),
         );
-        self.published
+        let mut published = self
+            .published
             .lock()
-            .expect("semantic-model publication mutex poisoned")
-            .prepared_dependency_evidence = charge.is_charged().then(|| {
+            .expect("semantic-model publication mutex poisoned");
+        if published.producer_refused() {
+            return;
+        }
+        published.prepared_dependency_evidence = charge.is_charged().then(|| {
             Arc::new(PreparedDependencyEvidence {
                 evidence,
                 _charge: charge,
@@ -1786,7 +4071,10 @@ impl SemanticModelRuntimeCache {
         });
     }
 
-    pub(crate) fn carry_prepared_dependency_evidence_to(&self, next: &Self) {
+    pub(crate) fn carry_selection_and_prepared_evidence_to(&self, next: &Self) {
+        // Selection intent is not reusable evidence. Fresh caches created for
+        // empty/nonempty transitions must retain it even when no reads carry.
+        self.carry_catalog_selection_to(next);
         if let Some(mut evidence) = self.prepared_dependency_evidence() {
             let stale = next.stale_dependency_ecosystems();
             evidence.retain(|entry| {
@@ -1796,6 +4084,45 @@ impl SemanticModelRuntimeCache {
             });
             next.record_prepared_dependency_evidence(evidence);
         }
+    }
+
+    fn carry_catalog_selection_to(&self, next: &Self) {
+        if std::ptr::eq(self, next) {
+            return;
+        }
+        let (source, capability) = {
+            let published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            (
+                published.selected_catalog_source.clone(),
+                published.selected_catalog_capability.clone(),
+            )
+        };
+        let retired = {
+            let mut published = next
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            // This construction-time carry precedes publication of the new
+            // analyzer. A fresh model-free default is not a decision about the
+            // carried source; real activation decisions remain generation-local.
+            let retired = if source.is_some()
+                && published.activation_read.as_ref().is_some_and(|read| {
+                    read.source() == super::SemanticModelActivationReadSource::NotSelected
+                }) {
+                published.data.settled_read = None;
+                published.bump_publication_seq();
+                published.activation_read.take()
+            } else {
+                None
+            };
+            published.selected_catalog_source = source;
+            published.selected_catalog_capability = capability;
+            retired
+        };
+        drop(retired);
     }
 
     /// Carry the retained activation to `next` when stale ecosystems refuse
@@ -1820,6 +4147,9 @@ impl SemanticModelRuntimeCache {
         if !retained_snapshot_is_published(&previous, retained) {
             return;
         }
+        let Some(read) = &previous.settled_read else {
+            return;
+        };
         let Some(snapshot) = &previous.snapshot else {
             return;
         };
@@ -1833,6 +4163,7 @@ impl SemanticModelRuntimeCache {
         let carried = StaleCarriedActivation {
             finalized_key: finalized_key.clone(),
             same_generation_key,
+            settled_read: read.clone(),
             snapshot: Arc::clone(snapshot),
             models_selected: previous.models_selected,
             retained: Arc::clone(retained),
@@ -1843,7 +4174,7 @@ impl SemanticModelRuntimeCache {
                 graph_identity_memo_key(
                     &carried.finalized_key.key.request,
                     "",
-                    &carried.finalized_key.key.catalog,
+                    &carried.finalized_key.key.binding.catalog,
                     graph,
                 ),
                 carried.finalized_key.key.reexport_graph.clone(),
@@ -1949,6 +4280,10 @@ impl SemanticModelRuntimeCache {
         if old_key.key != key {
             return;
         }
+        let Some(read) = &previous.settled_read else {
+            return;
+        };
+        let read = read.clone();
         let Some(snapshot) = &previous.snapshot else {
             return;
         };
@@ -1961,7 +4296,7 @@ impl SemanticModelRuntimeCache {
         }
         if let Some(graph) = &key.graph {
             next.remember_graph_identity(
-                graph_identity_memo_key(&key.request, "", &key.catalog, graph),
+                graph_identity_memo_key(&key.request, "", &key.binding.catalog, graph),
                 key.reexport_graph.clone(),
             );
         }
@@ -1969,21 +4304,26 @@ impl SemanticModelRuntimeCache {
             .published
             .lock()
             .expect("semantic-model publication mutex poisoned");
-        published.snapshot = Some(Arc::clone(snapshot));
-        published.models_selected = previous.models_selected;
-        published.bump_publication_seq();
-        published.activation_request = Some(inputs);
-        published.completed_dependency_activation = Some((
+        let mut data = published.data.clone();
+        data.snapshot = Some(Arc::clone(snapshot));
+        data.activation_request = Some(inputs);
+        data.completed_dependency_activation = Some((
             Arc::clone(old_key),
             same_generation_key,
             Arc::clone(retained),
         ));
+        published.models_selected = previous.models_selected;
+        published.staged = Some(data);
+        drop(published);
+        drop(previous);
+        next.complete_activation(read);
     }
 
     /// Keep the reuse proof and its publication under the same mutex.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn retain_dependency_activation(
         &self,
+        receipt: &ActivationPublicationReceipt<'_>,
         same_generation_key: Option<DependencyActivationKey>,
         finalized_key: Option<DependencyActivationKey>,
         outcome: &crate::analyzer::DependencyPackActivationOutcome,
@@ -2005,7 +4345,7 @@ impl SemanticModelRuntimeCache {
         let Some(finalized_key) = finalized_key else {
             return;
         };
-        let (initial, expected) = match catalog.activation_publication_identity() {
+        let (initial, expected) = match receipt.identities() {
             Some(receipt) => receipt,
             None => {
                 let Some(identity) = publication_catalog else {
@@ -2031,12 +4371,18 @@ impl SemanticModelRuntimeCache {
             return;
         };
         let finalized_key = DependencyActivationKey {
-            catalog: content.clone(),
+            binding: SelectedDependencyActivationBindingKey {
+                catalog: content.clone(),
+                ..finalized_key.binding
+            },
             observed: identity,
             ..finalized_key
         };
         let same_generation_key = same_generation_key.map(|key| DependencyActivationKey {
-            catalog: content,
+            binding: SelectedDependencyActivationBindingKey {
+                catalog: content,
+                ..key.binding
+            },
             observed: identity,
             ..key
         });
@@ -2115,20 +4461,38 @@ impl SemanticModelRuntimeCache {
             .lock()
             .expect("semantic-model publication mutex poisoned");
         let unstored = Arc::clone(&retained);
-        let stored = catalog
-            .with_cache_identity(|current| {
-                let store = finalized_key.key.observed == current;
-                if store {
-                    published.completed_dependency_activation =
-                        Some((finalized_key, same_generation_key, retained));
-                }
-                store
-            })
-            .unwrap_or(false);
+        let stored = if published.producer_refused() {
+            false
+        } else {
+            catalog
+                .with_cache_identity(|current| {
+                    let store = finalized_key.key.observed == current;
+                    if store {
+                        let mut data = published
+                            .staged
+                            .take()
+                            .unwrap_or_else(|| published.data.clone());
+                        data.completed_dependency_activation =
+                            Some((finalized_key, same_generation_key, retained));
+                        published.staged = Some(data);
+                    }
+                    store
+                })
+                .unwrap_or(false)
+        };
         drop(published);
         if !stored {
             release_retention_leases(catalog, &unstored.leases);
         }
+    }
+
+    /// Preserve selection intent when the candidate could not verify its
+    /// predecessor's model publication.
+    pub(crate) fn mark_models_selected(&self) {
+        self.published
+            .lock()
+            .expect("semantic-model publication mutex poisoned")
+            .models_selected = true;
     }
 
     pub(crate) fn models_selected(&self) -> bool {
@@ -2219,6 +4583,16 @@ impl SemanticModelRuntimeCache {
                 published.bump_publication_seq();
             }
             published.activation_request = carried_request;
+            if models_selected
+                && published.snapshot.is_none()
+                && published.activation_read.as_ref().is_some_and(|read| {
+                    matches!(read.status(), super::SemanticModelOverlayStatus::NoModels)
+                })
+            {
+                published.activation_read = None;
+                published.data.settled_read = None;
+                published.bump_publication_seq();
+            }
         }
         published.stale_dependency_ecosystems = stale;
         published.requires_whole_dependency_refresh = activated.is_none();
@@ -2271,9 +4645,14 @@ impl SemanticModelRuntimeCache {
         discovery: crate::analyzer::semantic_model::CapturedDependencyDiscovery,
     ) {
         assert!(!discovery.outcome.cancelled);
-        self.published
+        let mut published = self
+            .published
             .lock()
-            .expect("semantic-model publication mutex poisoned")
+            .expect("semantic-model publication mutex poisoned");
+        if published.producer_refused() {
+            return;
+        }
+        published
             .captured_dependency_discoveries
             .insert(ecosystem, discovery);
     }
@@ -2331,26 +4710,62 @@ impl SemanticModelRuntimeCache {
     }
 
     pub(crate) fn new(budget: &RetentionBudget) -> Self {
-        Self::new_with_host_binding(budget, std::sync::OnceLock::new())
+        Self::new_with_host_binding(
+            budget,
+            std::sync::OnceLock::new(),
+            Some(super::SemanticModelActivationRead::not_selected()),
+        )
     }
 
     fn new_with_host_binding(
         budget: &RetentionBudget,
         host_activation: std::sync::OnceLock<Arc<super::HostActivationContext>>,
+        initial: Option<super::SemanticModelActivationRead>,
     ) -> Self {
+        let activation_read = initial.map(|read| {
+            let charge = AllocationCharge::acquire_required_with_control(
+                budget,
+                read.retained_status_bytes(),
+            );
+            read.with_retention_charge(charge)
+        });
         Self {
             host_activation,
             values: BudgetedValueCache::new(budget.region("semantic_models", None)),
-            type_root_memo: budget.region("semantic_models.type_root_memo", None),
+            presence_memo: budget.region("semantic_models.presence_memo", None),
+            constructor_index: budget
+                .region_with_byte_cap("semantic_models.constructor_index", 32 * 1024 * 1024),
             budget: budget.clone(),
-            published: Mutex::new(PublishedSemanticModelState::default()),
+            published: Arc::new(Mutex::new(PublishedSemanticModelState {
+                data: SemanticModelPublicationData {
+                    settled_read: activation_read.clone(),
+                    ..Default::default()
+                },
+                activation_read,
+                ..Default::default()
+            })),
+            publication_changed: Arc::new(std::sync::Condvar::new()),
+            activation: Arc::new(ActivationGate::default()),
+            #[cfg(test)]
+            persistence_wait_observer: Mutex::new(None),
+            #[cfg(test)]
+            python_commit_admitted: Mutex::new(None),
+            #[cfg(test)]
+            admission_observer: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            acquisition_observer: Mutex::new(None),
+            explicit_selection_generation: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            activation_selections: std::sync::atomic::AtomicU64::new(0),
             inventory_store: std::sync::OnceLock::new(),
             graph_identities: Mutex::new(VecDeque::new()),
         }
     }
 
     pub(crate) fn clone_for_pack_activation(&self) -> Self {
-        let mut next = self.new_for_updated_snapshot(&self.budget);
+        let mut next =
+            Self::new_with_host_binding(&self.budget, self.host_activation.clone(), None);
+        self.carry_catalog_selection_to(&next);
         if let Some(store) = self.native_inventory_store() {
             next.bind_inventory_store(&store);
         }
@@ -2366,34 +4781,46 @@ impl SemanticModelRuntimeCache {
             .published
             .lock()
             .expect("semantic-model publication mutex poisoned");
-        next.published = Mutex::new(PublishedSemanticModelState {
+        next.published = Arc::new(Mutex::new(PublishedSemanticModelState {
             // Pending substitution and verified reuse can read the previous
-            // selection. Republication collects diagnostics separately.
-            snapshot: published.snapshot.clone(),
+            // selection. Republication collects diagnostics separately, and
+            // this candidate owns an independent activation lifecycle so
+            // speculative updates never retire the source owner (#13570, #14377).
+            data: published.data.clone(),
+            staged: None,
+            selected_catalog_source: published.selected_catalog_source.clone(),
+            staged_catalog_source: None,
+            selected_catalog_capability: published.selected_catalog_capability.clone(),
+            staged_catalog_capability: None,
+            activation_read: published.activation_read.clone(),
             models_selected: published.models_selected,
             publication_seq: published.publication_seq,
-            dependency_evidence: published.dependency_evidence.clone(),
-            stale_dependency_ecosystems: published.stale_dependency_ecosystems.clone(),
-            activated_dependency_ecosystems: published.activated_dependency_ecosystems.clone(),
-            requires_whole_dependency_refresh: published.requires_whole_dependency_refresh,
+            python_runtime_completion_seq: published.python_runtime_completion_seq,
+            pending_python_runtime_completion: published.pending_python_runtime_completion.clone(),
+            revision: 0,
+            candidate_stage: 0,
+            lifecycle: ActivationOwnerLifecycle::Armed,
+            producer_revision: None,
+            producer_cancellation: None,
+            persistence_predecessors: Vec::new(),
+            persistence_predecessors_charge: None,
             captured_dependency_discoveries: published.captured_dependency_discoveries.clone(),
-            activation_request: published.activation_request.clone(),
-            dependency_request_evidence: published.dependency_request_evidence.clone(),
             // Share the immutable evidence and its one allocation charge. A
             // replacement owns a separate allocation and charge.
             prepared_dependency_evidence: published.prepared_dependency_evidence.clone(),
-            // Share the keys, outcome, leases and their existing charge. The
-            // publication slots that select them belong to this candidate.
-            completed_dependency_activation: published.completed_dependency_activation.clone(),
-            stale_carried_activation: published.stale_carried_activation.clone(),
-        });
+        }));
         next
     }
 
     /// Publications are generation-local; immutable host authority belongs
     /// to the entire analyzer lifetime, including a generation with no models.
     pub(crate) fn new_for_updated_snapshot(&self, budget: &RetentionBudget) -> Self {
-        Self::new_with_host_binding(budget, self.host_activation.clone())
+        let initial = self
+            .current_activation_read()
+            .filter(|read| read.source() == super::SemanticModelActivationReadSource::NotSelected);
+        let next = Self::new_with_host_binding(budget, self.host_activation.clone(), initial);
+        self.carry_catalog_selection_to(&next);
+        next
     }
 
     fn remembered_graph_identity(&self, key: &str) -> Option<String> {
@@ -2501,11 +4928,70 @@ impl SemanticModelRuntimeCache {
             .collect()
     }
 
+    /// A producer's own failed runtime preparation withdraws proof as part of
+    /// its paired commit; it does not supersede itself with a new revision.
+    pub(crate) fn withdraw_dependency_pack_state_in_activation(&self, languages: &[Language]) {
+        let mut next = {
+            let published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if !published.current_producer() {
+                return;
+            }
+            published.data.clone()
+        };
+        next.snapshot = None;
+        next.settled_read = None;
+        next.completed_dependency_activation = None;
+        for language in languages {
+            next.dependency_evidence.remove(language);
+        }
+        next.dependency_request_evidence.retain(|ecosystem, _| {
+            !ecosystem
+                .languages()
+                .iter()
+                .any(|language| languages.contains(language))
+        });
+        if let Some(inputs) = &mut next.activation_request {
+            inputs.preparation_failures.retain(|failure| {
+                !languages
+                    .iter()
+                    .any(|language| language.config_label() == failure.dependency.evidence.language)
+            });
+        }
+        next.charge_metadata(&self.budget);
+        let mut published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        if published.current_producer() {
+            published.staged = Some(next);
+        }
+    }
+
     pub(crate) fn invalidate_dependency_pack_state(&self, languages: &[Language]) -> bool {
         let mut published = self
             .published
             .lock()
             .expect("semantic-model publication mutex poisoned");
+        if published.lifecycle.admission_closed() {
+            return false;
+        }
+        published.revision = published
+            .revision
+            .checked_add(1)
+            .expect("semantic-model binding revision space exhausted");
+        let cancellation = published.producer_cancellation.clone();
+        let staged = (
+            published.staged.take(),
+            published.staged_catalog_source.take(),
+            published.staged_catalog_capability.take(),
+        );
+        published.completed_dependency_activation = None;
+        published.prepared_dependency_evidence = None;
+        let activation_read_changed = published.activation_read.take().is_some();
+        published.data.settled_read = None;
         let mut evidence_changed = false;
         for language in languages {
             evidence_changed |= published.dependency_evidence.remove(language).is_some();
@@ -2526,12 +5012,23 @@ impl SemanticModelRuntimeCache {
             });
         }
         let snapshot_changed = published.snapshot.take().is_some();
-        if snapshot_changed {
+        if snapshot_changed || languages.contains(&Language::Python) {
+            published.pending_python_runtime_completion = None;
+        }
+        if snapshot_changed || activation_read_changed {
             published.bump_publication_seq();
+        }
+        if snapshot_changed {
             // The live models are withdrawn until a replacement publishes, and
             // the replacement may be deferred or fail: retire memos now
             // (#14817).
             brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
+        }
+        drop(published);
+        drop(staged);
+        self.publication_changed.notify_all();
+        if let Some(cancellation) = cancellation {
+            cancellation.cancel();
         }
         evidence_changed || snapshot_changed
     }
@@ -2540,10 +5037,13 @@ impl SemanticModelRuntimeCache {
     /// place a publication at an exact point of a request.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn publish_snapshot_for_test(&self, snapshot: &Arc<ActiveSemanticModelSnapshot>) {
-        self.published
+        let displaced = self
+            .published
             .lock()
             .expect("semantic-model publication mutex poisoned")
             .install_snapshot(snapshot);
+        drop(displaced);
+        self.publication_changed.notify_all();
     }
 
     pub(crate) fn snapshot(&self) -> Option<Arc<ActiveSemanticModelSnapshot>> {
@@ -2571,17 +5071,19 @@ impl SemanticModelRuntimeCache {
         });
         if let Some(overlay) = overlay {
             SemanticModelOverlayRead::Published(overlay)
-        } else if published.models_selected {
-            SemanticModelOverlayRead::Pending(
-                crate::analyzer::QueryReadIncomplete::SemanticModelsPending,
-            )
         } else {
-            SemanticModelOverlayRead::NotSelected
+            // Missing proof is unknown even when the previous selection was
+            // empty. Delegate both absent-owner Pending and settled owner Read
+            // states through the one Read-owned mapping.
+            match &published.activation_read {
+                Some(read) => read.overlay_read_without_published_overlay(),
+                None => super::SemanticModelActivationRead::pending(None).overlay_read(),
+            }
         }
     }
 
-    /// Sample the effective overlay, snapshot, and per-analyzer live
-    /// publication sequence atomically under one mutex acquisition (#15503).
+    /// Sample the effective overlay, snapshot, activation read, and per-analyzer
+    /// live publication sequence atomically under one mutex acquisition (#15503).
     /// Returns `unpinned_pub_seq == Some(seq)` only when the caller reads live
     /// unpinned state from this analyzer's cache (never when pinned by an
     /// active query snapshot/overlay override).
@@ -2590,11 +5092,31 @@ impl SemanticModelRuntimeCache {
         query_overlay_read: Option<SemanticModelOverlayRead>,
         query_overlay: Option<Option<Arc<SemanticModelOverlay>>>,
         query_snapshot: Option<Option<Arc<ActiveSemanticModelSnapshot>>>,
+        query_input: Option<super::SemanticModelInput>,
     ) -> (
         SemanticModelOverlayRead,
         Option<Arc<ActiveSemanticModelSnapshot>>,
         Option<u64>,
+        Option<super::SemanticModelActivationRead>,
     ) {
+        // A frozen read, snapshot and activation input are a complete view.
+        // A frozen absent overlay without a frozen read still needs live status.
+        if let (Some(snapshot), Some(input)) = (&query_snapshot, &query_input) {
+            let overlay = query_overlay_read.clone().or_else(|| {
+                query_overlay
+                    .as_ref()
+                    .and_then(|overlay| overlay.clone())
+                    .map(SemanticModelOverlayRead::Published)
+            });
+            if let Some(overlay) = overlay {
+                return (
+                    overlay,
+                    snapshot.clone(),
+                    None,
+                    input.activation_read().cloned(),
+                );
+            }
+        }
         let published = self
             .published
             .lock()
@@ -2610,12 +5132,11 @@ impl SemanticModelRuntimeCache {
             });
             if let Some(overlay) = overlay {
                 SemanticModelOverlayRead::Published(overlay)
-            } else if published.models_selected {
-                SemanticModelOverlayRead::Pending(
-                    crate::analyzer::QueryReadIncomplete::SemanticModelsPending,
-                )
             } else {
-                SemanticModelOverlayRead::NotSelected
+                match &published.activation_read {
+                    Some(read) => read.overlay_read_without_published_overlay(),
+                    None => super::SemanticModelActivationRead::pending(None).overlay_read(),
+                }
             }
         });
         let snapshot = match query_snapshot {
@@ -2624,7 +5145,25 @@ impl SemanticModelRuntimeCache {
         };
         let unpinned_pub_seq =
             (reads_live_snapshot || reads_live_overlay).then_some(published.publication_seq);
-        (overlay, snapshot, unpinned_pub_seq)
+        let input_read = query_input
+            .as_ref()
+            .and_then(|input| input.activation_read());
+        let read = if query_input.is_some() {
+            input_read
+        } else {
+            published.activation_read.as_ref()
+        };
+        // Retain the exact Read under the publication lock. Its immutable
+        // snapshot and status travel together when the caller computes the
+        // recorded model digest after releasing the lock.
+        let read = match read {
+            Some(read) => Some(read.clone()),
+            None if query_input.is_none() => Some(super::SemanticModelActivationRead::pending(
+                snapshot.clone(),
+            )),
+            None => None,
+        };
+        (overlay, snapshot, unpinned_pub_seq, read)
     }
 
     fn publish_overlay(
@@ -2641,39 +5180,57 @@ impl SemanticModelRuntimeCache {
             rust_cargo_graph,
         } = activation;
         let RuntimeArtifactPublication {
-            publication_kind,
+            dependency_publication,
             pending_languages,
-            activated_ecosystems,
             pending_previous,
             jdk_artifacts_by_configured_home,
             python_runtime,
+            prepared_python,
             withdrawn_dependency_languages,
-            dependency_request_evidence,
         } = runtime_artifacts;
+        let has_python = python_runtime.is_some() || prepared_python.is_some();
+        let publication_kind = dependency_publication.map(|selection| selection.kind);
         let _scope = crate::profiling::scope("semantic_pack.publish_overlay");
         {
-            let mut published = self
+            let published = self
                 .published
                 .lock()
                 .expect("semantic-model publication mutex poisoned");
-            // Every publication invalidates the retained Full activation. The Full
-            // activation that owns this publication may retain its result afterward.
-            published.completed_dependency_activation = None;
-            if dependency_request_evidence.is_none()
+            if published.producer_refused() {
+                return Err(SemanticModelOverlayBuildError::Cancelled);
+            }
+            // A replacement invalidates its staged Full proof. The committed
+            // triple remains intact until the Data+Read revision commit.
+            if dependency_publication.is_none()
                 && withdrawn_dependency_languages.is_empty()
                 && dependency_evidence.is_none()
                 && jdk_artifacts_by_configured_home.is_none()
-                && python_runtime.is_none()
+                && !has_python
                 && let Some(snapshot) = published.snapshot.as_ref()
                 && Arc::ptr_eq(snapshot.active_models(), active)
                 && snapshot.rust_cargo_graph() == rust_cargo_graph
             {
                 let snapshot = Arc::clone(snapshot);
-                published.activation_request = Some(ActivationInputs {
+                let mut next = dependency_publication.map_or_else(
+                    || published.data.clone(),
+                    |selection| selection.data.clone(),
+                );
+                next.completed_dependency_activation = None;
+                next.activation_request = Some(ActivationInputs {
                     request: request.clone(),
                     rust_cargo_graph: rust_cargo_graph.cloned(),
-                    preparation_failures: active.preparation_failures.clone(),
+                    preparation_failures: active.preparation_failures().to_vec(),
                 });
+                drop(published);
+                next.charge_metadata(&self.budget);
+                let mut published = self
+                    .published
+                    .lock()
+                    .expect("semantic-model publication mutex poisoned");
+                if published.producer_refused() {
+                    return Err(SemanticModelOverlayBuildError::Cancelled);
+                }
+                published.staged = Some(next);
                 return Ok(snapshot);
             }
         }
@@ -2726,30 +5283,48 @@ impl SemanticModelRuntimeCache {
             retained_bytes.try_into().unwrap_or(usize::MAX),
         );
         let overlay = Arc::new(overlay);
-        let mut published = self
+        let published = self
             .published
             .lock()
             .expect("semantic-model publication mutex poisoned");
-        if dependency_request_evidence.is_none()
+        if published.producer_refused() {
+            return Err(SemanticModelOverlayBuildError::Cancelled);
+        }
+        let mut next = dependency_publication.map_or_else(
+            || published.data.clone(),
+            |selection| selection.data.clone(),
+        );
+        next.completed_dependency_activation = None;
+        if dependency_publication.is_none()
             && withdrawn_dependency_languages.is_empty()
             && dependency_evidence.is_none()
             && jdk_artifacts_by_configured_home.is_none()
-            && python_runtime.is_none()
-            && let Some(current) = published.snapshot.as_ref()
+            && !has_python
+            && let Some(current) = next.snapshot.as_ref()
             && Arc::ptr_eq(current.active_models(), active)
             && current.rust_cargo_graph() == rust_cargo_graph
         {
             let current = Arc::clone(current);
-            published.activation_request = Some(ActivationInputs {
+            next.activation_request = Some(ActivationInputs {
                 request: request.clone(),
                 rust_cargo_graph: rust_cargo_graph.cloned(),
-                preparation_failures: active.preparation_failures.clone(),
+                preparation_failures: active.preparation_failures().to_vec(),
             });
+            drop(published);
+            next.charge_metadata(&self.budget);
+            let mut published = self
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            if published.producer_refused() {
+                return Err(SemanticModelOverlayBuildError::Cancelled);
+            }
+            published.staged = Some(next);
             return Ok(current);
         }
         if let Some(previous) = pending_previous
             && !pending_languages.is_empty()
-            && !published
+            && !next
                 .snapshot
                 .as_ref()
                 .zip(previous.snapshot.as_ref())
@@ -2757,45 +5332,19 @@ impl SemanticModelRuntimeCache {
         {
             return Err(SemanticModelOverlayBuildError::Cancelled);
         }
-        if let Some(evidence) = dependency_request_evidence {
-            published.dependency_request_evidence = evidence.clone();
-        }
         if publication_kind == Some(crate::analyzer::workspace::DependencyPackPublicationKind::Full)
         {
-            published
-                .dependency_evidence
+            next.dependency_evidence
                 .retain(|language, _| pending_languages.contains(language));
         }
-        if let Some(kind) = publication_kind {
-            match kind {
-                crate::analyzer::workspace::DependencyPackPublicationKind::Full => {
-                    published.activated_dependency_ecosystems = Some(activated_ecosystems.to_vec());
-                    published.stale_dependency_ecosystems.clear();
-                    published.requires_whole_dependency_refresh = false;
-                }
-                crate::analyzer::workspace::DependencyPackPublicationKind::Subset => {
-                    if let Some(activated) = &mut published.activated_dependency_ecosystems {
-                        for ecosystem in activated_ecosystems {
-                            if !activated.contains(ecosystem) {
-                                activated.push(*ecosystem);
-                            }
-                        }
-                    }
-                    published
-                        .stale_dependency_ecosystems
-                        .retain(|ecosystem| !activated_ecosystems.contains(ecosystem));
-                }
-            }
-        }
         for language in withdrawn_dependency_languages {
-            published.dependency_evidence.remove(language);
+            next.dependency_evidence.remove(language);
         }
         if let Some(evidence) = dependency_evidence {
             for (languages, value) in evidence {
                 let value = Arc::new(value.clone());
                 for language in languages {
-                    published
-                        .dependency_evidence
+                    next.dependency_evidence
                         .insert(*language, Arc::clone(&value));
                 }
             }
@@ -2808,23 +5357,27 @@ impl SemanticModelRuntimeCache {
                 .unwrap_or(u64::MAX),
             retained_bytes,
         };
+        // Carry only an untouched or still-pending provider. Withdrawal is
+        // authoritative for both runtime families, even in a subset operation.
+        let carry_runtime_provider = |language| {
+            !withdrawn_dependency_languages.contains(&language)
+                && (publication_kind
+                    != Some(crate::analyzer::workspace::DependencyPackPublicationKind::Full)
+                    || pending_languages.contains(&language))
+        };
         let jdk_artifacts_by_configured_home = jdk_artifacts_by_configured_home
             .map(|artifacts| Arc::new(artifacts.clone()))
             .or_else(|| {
-                if publication_kind
-                    == Some(crate::analyzer::workspace::DependencyPackPublicationKind::Full)
-                    && !pending_languages.contains(&Language::Java)
-                {
+                if !carry_runtime_provider(Language::Java) {
                     return None;
                 }
-                published
-                    .snapshot
+                next.snapshot
                     .as_ref()
                     .map(|snapshot| Arc::clone(&snapshot.jdk_artifacts_by_configured_home))
             })
             .unwrap_or_default();
-        let omit_overlay = dependency_request_evidence.is_some()
-            && !published
+        let omit_overlay = dependency_publication.is_some()
+            && !next
                 .dependency_request_evidence
                 .values()
                 .any(|record| record.publication_eligible)
@@ -2837,26 +5390,36 @@ impl SemanticModelRuntimeCache {
             (!omit_overlay).then_some(overlay_measurement),
             jdk_artifacts_by_configured_home,
             python_runtime.cloned().or_else(|| {
-                if publication_kind
-                    == Some(crate::analyzer::workspace::DependencyPackPublicationKind::Full)
-                    && !pending_languages.contains(&Language::Python)
+                if matches!(
+                    prepared_python,
+                    Some(PreparedPythonRuntimePublication::Withdraw)
+                ) || !carry_runtime_provider(Language::Python)
                 {
                     return None;
                 }
-                published
-                    .snapshot
+                next.snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot.python_runtime.clone())
             }),
         );
         snapshot.summary_endpoint_admission = summary_endpoint_admission;
         let snapshot = Arc::new(snapshot);
-        published.install_snapshot(&snapshot);
-        published.activation_request = Some(ActivationInputs {
+        next.snapshot = Some(Arc::clone(&snapshot));
+        next.activation_request = Some(ActivationInputs {
             request: request.clone(),
             rust_cargo_graph: rust_cargo_graph.cloned(),
-            preparation_failures: active.preparation_failures.clone(),
+            preparation_failures: active.preparation_failures().to_vec(),
         });
+        drop(published);
+        next.charge_metadata(&self.budget);
+        let mut published = self
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned");
+        if published.producer_refused() {
+            return Err(SemanticModelOverlayBuildError::Cancelled);
+        }
+        published.staged = Some(next);
         Ok(snapshot)
     }
 }
@@ -2931,22 +5494,47 @@ fn close_match_version_admission(
     language: &str,
     ecosystem: &str,
     package_name: &str,
+    origin: crate::analyzer::semantic_model::SemanticPackOrigin,
 ) -> CloseMatchVersionAdmission {
     if evidence.iter().any(|row| {
         row.language == language
             && row.ecosystem == ecosystem
             && row.package.as_ref().is_some_and(|package| {
                 package.name == package_name
-                    && package
-                        .version
-                        .as_ref()
-                        .is_none_or(|version| claim.activation_reason(version).is_err())
+                    && (package.version.as_ref().is_none_or(|version| claim.activation_reason(version).is_err())
+                        || row.authored_block.as_ref().is_some_and(|block| {
+                            use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock;
+                            let AuthoredActivationBlock::AmbiguousLockedVersions { versions } = block;
+                            origin != crate::analyzer::semantic_model::SemanticPackOrigin::Generated
+                                || versions.iter().any(|version| version.parse::<semver::Version>().map_or(true, |v| claim.activation_reason(&v).is_err()))
+                        }))
             })
     }) {
         CloseMatchVersionAdmission::MissingEvidence
     } else {
         CloseMatchVersionAdmission::Covered
     }
+}
+
+fn close_match_ambiguity_reason(
+    evidence: &[SemanticModelActivationEvidence],
+    language: &str,
+    ecosystem: &str,
+    package: &str,
+    claim: &crate::analyzer::semantic_model::RustArtifactApproximation,
+    origin: crate::analyzer::semantic_model::SemanticPackOrigin,
+) -> Option<String> {
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock;
+    evidence.iter().find_map(|row| {
+        if row.language != language || row.ecosystem != ecosystem || !row.package.as_ref().is_some_and(|p| p.name == package) { return None; }
+        let AuthoredActivationBlock::AmbiguousLockedVersions { versions } = row.authored_block.as_ref()?;
+        let prefix = brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::lockfile_diagnostic_prefix(language, ecosystem);
+        let refusal = if origin == crate::analyzer::semantic_model::SemanticPackOrigin::Generated {
+            if versions.iter().all(|version| version.parse::<semver::Version>().is_ok_and(|v| claim.activation_reason(&v).is_ok())) { return None; }
+            "generated close-match claim does not cover every locked version"
+        } else { "authored package models do not activate" };
+        Some(format!("package {package} is locked at versions {:?} ({prefix}.lockfile.ambiguous_activation); {refusal}", versions.iter().map(ToString::to_string).collect::<Vec<_>>()))
+    })
 }
 
 fn retain_pack_winners(
@@ -3570,7 +6158,7 @@ fn resolve_active_semantic_models_with_loader(
         // only an authored pack: a generated production is exact output for
         // one generation identity and activates only through its evidence row
         // (#14780).
-        let requested_reasons = approximate_standard_libraries
+        let requested_stdlib = approximate_standard_libraries
             .iter()
             .filter(|expectation| {
                 loaded.origin == crate::analyzer::semantic_model::SemanticPackOrigin::Authored
@@ -3581,8 +6169,9 @@ fn resolve_active_semantic_models_with_loader(
                     && semantic_pack_language(&expectation.language) == loaded.manifest.language
                     && expectation.ecosystem == loaded.manifest.ecosystem
             })
-            .map(|expectation| expectation.reasons)
-            .reduce(ApproximationReasons::union);
+            .map(|expectation| (expectation.selection.clone(), expectation.reasons))
+            .reduce(|(selection, reasons), (_, other)| (selection, reasons.union(other)));
+        let requested_reasons = requested_stdlib.as_ref().map(|(_, reasons)| *reasons);
         let approximate_stdlib_requested = requested_reasons.is_some();
         let pinned_stdlib_rows = evidence
             .iter()
@@ -3699,6 +6288,7 @@ fn resolve_active_semantic_models_with_loader(
                 .cloned()
                 .collect();
             assumed_evidence.push(SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "rust".into(),
                 ecosystem: loaded.manifest.ecosystem.clone(),
                 package: None,
@@ -3721,6 +6311,7 @@ fn resolve_active_semantic_models_with_loader(
             // pack's toolchain coordinates or artifact digests exist locally.
             // Catalog discovery already checked engine compatibility.
             let row = SemanticModelActivationEvidence {
+                authored_block: None,
                 language: loaded.manifest.language.clone(),
                 ecosystem: loaded.manifest.ecosystem.clone(),
                 package: None,
@@ -3782,12 +6373,34 @@ fn resolve_active_semantic_models_with_loader(
                                 &loaded.manifest.language,
                                 &loaded.manifest.ecosystem,
                                 &package.name,
+                                loaded.origin,
                             ) == CloseMatchVersionAdmission::MissingEvidence
                         })
                     })
                 });
             let mut reason = if excluded {
-                "close-match claim excludes this resolved version".to_owned()
+                loaded
+                    .selectors
+                    .iter()
+                    .filter_map(|selector| selector.package.as_ref())
+                    .find_map(|package| {
+                        close_match_ambiguity_reason(
+                            &evidence,
+                            &loaded.manifest.language,
+                            &loaded.manifest.ecosystem,
+                            &package.name,
+                            loaded
+                                .manifest
+                                .provenance
+                                .rust_artifact_approximation
+                                .as_ref()
+                                .expect("excluded close match has a claim"),
+                            loaded.origin,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        "close-match claim excludes this resolved version".to_owned()
+                    })
             } else {
                 strict_activation_mismatch_reason(
                     &loaded.manifest,
@@ -3853,6 +6466,7 @@ fn resolve_active_semantic_models_with_loader(
                     &matched_evidence.language,
                     &matched_evidence.ecosystem,
                     &package.name,
+                    loaded.origin,
                 ) == CloseMatchVersionAdmission::MissingEvidence
             });
             if excluded_version {
@@ -3865,7 +6479,22 @@ fn resolve_active_semantic_models_with_loader(
                     request.limits,
                     &loaded,
                     SemanticModelActivationStatus::Incompatible,
-                    "close-match claim excludes this resolved version",
+                    &matched_evidence
+                        .package
+                        .as_ref()
+                        .and_then(|package| {
+                            close_match_ambiguity_reason(
+                                &evidence,
+                                &matched_evidence.language,
+                                &matched_evidence.ecosystem,
+                                &package.name,
+                                record,
+                                loaded.origin,
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            "close-match claim excludes this resolved version".to_owned()
+                        }),
                 );
                 continue;
             }
@@ -4002,9 +6631,15 @@ fn resolve_active_semantic_models_with_loader(
                 ActiveSemanticModelShard {
                     metadata: std::sync::Arc::new(
                         crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                            standard_library_selection: if approximate_stdlib {
+                                requested_stdlib.map(|(selection, _)| selection)
+                            } else {
+                                None
+                            },
                             assumed_rust_toolchain: !assumed_evidence.is_empty(),
                             approximation,
                             manifest: loaded.manifest,
+                            hidden_ids: loaded.hidden_ids,
                             descriptor: loaded.descriptor,
                             selectors: loaded.selectors,
                             row_store: None,
@@ -4074,6 +6709,7 @@ fn resolve_active_semantic_models_with_loader(
             && selection.payload_kind == PayloadKind::DeclarationFacts
     };
     let coordinates = |row: &SemanticModelActivationEvidence| SemanticModelActivationEvidence {
+        authored_block: None,
         production_input_digest: None,
         verified_raw_artifacts: Vec::new(),
         ..row.clone()
@@ -4367,6 +7003,10 @@ fn resolve_active_semantic_models_with_loader(
                     manifest.pack_id.clone(),
                     manifest.semantic_sha256.clone(),
                     manifest.completeness,
+                    crate::analyzer::semantic_model::producer::generated_requires_loss_receipt(
+                        &manifest.language,
+                        manifest.schema_version,
+                    ),
                     // A deferred extraction's authority is withdrawn in favour
                     // of the exact one it defers to (#9474).
                     manifest.extraction.is_some() && !selection.active.extraction_deferred,
@@ -4377,8 +7017,13 @@ fn resolve_active_semantic_models_with_loader(
     let mut extraction_gaps = Vec::new();
     let mut extraction_gap_counts = BTreeMap::new();
     let mut packs_naming_every_loss = HashSet::default();
-    for (manifest_digest, (pack_id, semantic_digest, completeness, extracted)) in active_packs {
-        let extraction = match catalog.extraction_accounting(&manifest_digest) {
+    let mut packs_requiring_loss_receipt = HashSet::default();
+    for (
+        manifest_digest,
+        (pack_id, semantic_digest, completeness, jvm_receipt_schema, extracted),
+    ) in active_packs
+    {
+        let extraction = match catalog.extraction_activation(&manifest_digest) {
             Ok(extraction) => extraction,
             Err(error) => {
                 push_request_explanation(
@@ -4394,20 +7039,23 @@ fn resolve_active_semantic_models_with_loader(
         // declarations on purpose and report no reject), and every reject must
         // name a declaration: a rejected source entry is a whole file no
         // declaration-scoped gap covers (#14133).
-        if extracted
-            && crate::analyzer::semantic_model::pack_is_activation_ready(
-                completeness,
-                extraction.as_ref(),
-            )
-            && extraction
-                .as_ref()
-                .is_none_or(|extraction| extraction.source_entries.is_empty())
-        {
+        // The extraction itself is the authority boundary. Curated release
+        // packs may carry the same extracted manifest without generated rows.
+        let requires_receipt = jvm_receipt_schema && extracted;
+        if requires_receipt {
+            packs_requiring_loss_receipt.insert(semantic_digest.clone());
+        }
+        let names_every_loss =
+            extraction_names_every_loss(completeness, extraction.as_ref(), requires_receipt);
+        if extracted && names_every_loss {
             packs_naming_every_loss.insert(semantic_digest);
         }
-        if let Some(extraction) = extraction {
-            extraction_gap_counts.insert(manifest_digest, extraction.gaps.len());
-            extraction_gaps.extend(extraction.gaps.into_iter().map(|gap| {
+        if let Some(crate::analyzer::semantic_model::PackExtractionActivation {
+            accounting, ..
+        }) = extraction
+        {
+            extraction_gap_counts.insert(manifest_digest, accounting.gaps.len());
+            extraction_gaps.extend(accounting.gaps.into_iter().map(|gap| {
                 ActivePackExtractionGap {
                     pack_id: pack_id.clone(),
                     declaration: gap.declaration,
@@ -4448,6 +7096,7 @@ fn resolve_active_semantic_models_with_loader(
         &active,
         &extraction_gaps,
         &packs_naming_every_loss,
+        &packs_requiring_loss_receipt,
         rust_cargo_graph,
         request.host_activation.identity(),
     );
@@ -4487,6 +7136,24 @@ fn resolve_active_semantic_models_with_loader(
             report.phase_measurements
         )
     });
+    // Refuse before opening a catalog reader when the accounting inputs already
+    // exceed the budget; `report.retained_bytes` stays the base subtotal that
+    // `ResolvedActiveSemanticModels::new` normalizes, unless a refusal reports
+    // the full attempted total.
+    let projected_retained_bytes = ResolvedActiveSemanticModels::projected_retained_bytes(
+        report.retained_bytes,
+        &shards,
+        &excluded_shards,
+    );
+    if projected_retained_bytes > request.limits.max_retained_bytes {
+        report.retained_bytes = projected_retained_bytes;
+        push_request_explanation(
+            &mut report,
+            request.limits,
+            "semantic-model retained-byte budget exceeded".to_owned(),
+        );
+        return SemanticModelResolutionOutcome::Unavailable(report);
+    }
     let (source_reader, row_identities) =
         match catalog.runtime_source_reader_with_shard_keys(shards.iter().map(|shard| {
             (
@@ -4497,6 +7164,7 @@ fn resolve_active_semantic_models_with_loader(
         })) {
             Ok(reader) => reader,
             Err(error) => {
+                report.retained_bytes = projected_retained_bytes;
                 push_request_explanation(&mut report, request.limits, error.to_string());
                 return SemanticModelResolutionOutcome::Unavailable(report);
             }
@@ -4516,7 +7184,7 @@ fn resolve_active_semantic_models_with_loader(
     let source_reader = Arc::new(source_reader);
     let request_source = Arc::new(
         crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
-            Arc::clone(&source_reader),
+            source_reader.clone(),
             &active_model_set_hash,
         ),
     );
@@ -4532,9 +7200,13 @@ fn resolve_active_semantic_models_with_loader(
     )
     .with_host_activation(Arc::clone(&request.host_activation));
     resolved.packs_naming_every_loss = packs_naming_every_loss;
+    resolved.packs_requiring_loss_receipt = packs_requiring_loss_receipt;
     resolved
         .install_request_source(Some(request_source))
         .expect("activation source retains its reader");
+    // Every outcome below states the activation's full retained total, the
+    // attempted one when it trips the budget.
+    report.retained_bytes = resolved.retained_bytes();
     // Enforce the retained-byte limit against `resolved.retained_bytes()` as
     // the single owner of activation retention accounting (shards, indexes,
     // host activation, excluded shards, inventory provider ids, etc.).
@@ -4573,6 +7245,28 @@ pub fn acquire_active_semantic_models(
     )
 }
 
+/// Acquire one selection and return its exact read before releasing the
+/// producer lock, even when the caller runs inside an older query scope.
+pub fn acquire_active_semantic_models_with_read(
+    analyzer: &dyn IAnalyzer,
+    catalog: &SemanticPackCatalog,
+    persistence: Option<SemanticModelActivationPersistence<'_>>,
+    request: &SemanticModelActivationRequest,
+    cancellation: &CancellationToken,
+) -> (
+    SemanticModelRuntimeOutcome,
+    super::SemanticModelActivationRead,
+) {
+    acquire_active_semantic_models_with_evidence_and_read(
+        analyzer,
+        catalog,
+        persistence,
+        request,
+        None,
+        cancellation,
+    )
+}
+
 fn resolve_against_snapshot<T: Eq, R>(
     snapshot: &T,
     current: impl FnOnce() -> T,
@@ -4596,37 +7290,481 @@ pub fn acquire_active_semantic_models_with_evidence(
     dependency_evidence: Option<&[DependencyEvidencePublication]>,
     cancellation: &CancellationToken,
 ) -> SemanticModelRuntimeOutcome {
-    acquire_active_semantic_models_with_runtime_artifacts(
+    acquire_active_semantic_models_with_evidence_and_read(
         analyzer,
         catalog,
         persistence,
         request,
         dependency_evidence,
-        RuntimeArtifactPublication::default(),
         cancellation,
     )
+    .0
+}
+
+pub(crate) fn validate_host_binding(
+    analyzer: &dyn IAnalyzer,
+    request: &SemanticModelActivationRequest,
+) -> Result<(), super::CatalogError> {
+    if let Some(committed) = analyzer
+        .snapshot_caches()
+        .and_then(|caches| caches.semantic_models().host_activation())
+        && committed.identity() != request.host_activation.identity()
+    {
+        return Err(super::CatalogError::ActivationBindingConflict {
+            field: "host",
+            committed: format!("{:?}", committed.identity()),
+        });
+    }
+    Ok(())
+}
+
+/// Private receipt for root validation against one captured owner revision.
+/// Internal activation never calls the overridable public trait setter.
+struct ValidatedHostActivation {
+    host: Arc<super::HostActivationContext>,
+    revision: u64,
+    producer_revision: Option<u64>,
+}
+
+fn validate_host_root<A: IAnalyzer + ?Sized>(
+    analyzer: &A,
+    host: &super::HostActivationContext,
+) -> Result<(), String> {
+    if host.requires_analyzed_root_validation() {
+        host.validate_analyzed_root(analyzer.project().root())?;
+    }
+    Ok(())
+}
+
+/// Implementation of the existing provided trait method. Validation runs
+/// before the publication lock, and the sole immutable slot commits under it.
+/// Re-binding the authority already committed on the analyzer's (possibly
+/// shared) cache is a no-op.
+pub(crate) fn bind_analyzer_host_activation<A: IAnalyzer + ?Sized>(
+    analyzer: &A,
+    host: Arc<super::HostActivationContext>,
+) -> Result<(), String> {
+    let cache = analyzer
+        .snapshot_caches()
+        .map(|caches| caches.semantic_models());
+    let revision = cache.map(|cache| {
+        cache
+            .published
+            .lock()
+            .expect("semantic-model publication mutex poisoned")
+            .revision
+    });
+    validate_host_root(analyzer, &host)?;
+    // A derived view (a pinned generation, for example) shares its owner's
+    // activation cache, so this authority may already be committed there.
+    // Binding it again is not a conflict even when the shared generation has
+    // retired and closed admission; a different authority still is.
+    if cache.is_some_and(|cache| {
+        cache
+            .host_activation()
+            .is_some_and(|bound| bound.identity() == host.identity())
+    }) {
+        return Ok(());
+    }
+    match (cache, revision) {
+        (Some(cache), Some(revision)) => cache
+            .commit_host_activation(ValidatedHostActivation {
+                host,
+                revision,
+                producer_revision: None,
+            })
+            .map_err(|error| error.to_string()),
+        _ if host.identity() == super::LIBRARY_NONE_APPROVAL_IDENTITY => Ok(()),
+        _ => Err("host activation requires an analyzer activation-context owner".into()),
+    }
+}
+
+/// Root validation is outside L2; its captured producer revision and authority
+/// commit are one decision under L2, before any source can be staged.
+pub(crate) fn bind_host_authority(
+    analyzer: &dyn IAnalyzer,
+    request: &SemanticModelActivationRequest,
+) -> Result<(), super::CatalogError> {
+    let bind = || -> Result<(), super::CatalogError> {
+        let cache = analyzer
+            .snapshot_caches()
+            .map(|caches| caches.semantic_models());
+        let revision = cache.map(|cache| {
+            let published = cache
+                .published
+                .lock()
+                .expect("semantic-model publication mutex poisoned");
+            (
+                published.revision,
+                published.producer_revision.unwrap_or(published.revision),
+            )
+        });
+        validate_host_root(analyzer, &request.host_activation).map_err(|reason| {
+            super::CatalogError::ActivationBindingConflict {
+                field: "host",
+                committed: reason,
+            }
+        })?;
+        #[cfg(test)]
+        if let Some(cache) = cache {
+            cache.observe_acquisition("host validated");
+        }
+        match (cache, revision) {
+            (Some(cache), Some((revision, producer_revision))) => {
+                cache.commit_host_activation(ValidatedHostActivation {
+                    host: Arc::clone(&request.host_activation),
+                    revision,
+                    producer_revision: Some(producer_revision),
+                })
+            }
+            _ if request.host_activation.identity() == super::LIBRARY_NONE_APPROVAL_IDENTITY => {
+                Ok(())
+            }
+            _ => Err(super::CatalogError::ActivationBindingConflict {
+                field: "host",
+                committed: "host activation requires an analyzer activation-context owner".into(),
+            }),
+        }
+    };
+    bind()
+}
+
+pub fn acquire_active_semantic_models_with_evidence_and_read(
+    analyzer: &dyn IAnalyzer,
+    catalog: &SemanticPackCatalog,
+    persistence: Option<SemanticModelActivationPersistence<'_>>,
+    request: &SemanticModelActivationRequest,
+    dependency_evidence: Option<&[DependencyEvidencePublication]>,
+    cancellation: &CancellationToken,
+) -> (
+    SemanticModelRuntimeOutcome,
+    super::SemanticModelActivationRead,
+) {
+    let cache = analyzer
+        .snapshot_caches()
+        .map(|caches| caches.semantic_models());
+    let refusal = |operation, error| {
+        let outcome = catalog_lifecycle_error(request.limits, operation, error);
+        let read = super::SemanticModelActivationRead::reduce(
+            super::SemanticModelActivationInput::Runtime {
+                ecosystems: &[],
+                runtime: Some(&outcome),
+            },
+        );
+        let read = match cache {
+            Some(cache) => cache.charge_activation_read(read),
+            None => read,
+        };
+        (outcome, read)
+    };
+    if cancellation.is_cancelled() {
+        return refusal(
+            "activation cancelled before selection",
+            super::CatalogError::Cancelled,
+        );
+    }
+    // A same-thread nested call can already hold this owner's lease.
+    if let Err(error) = catalog.refuse_nested_activation_publication() {
+        return refusal("catalog acquisition scope", error);
+    }
+    if let Err(error) = validate_host_binding(analyzer, request) {
+        return refusal("select host authority", error);
+    }
+    let activation = match cache
+        .map(|cache| cache.begin_activation_cancellable(true, None, Some(cancellation), || {}))
+        .transpose()
+    {
+        Ok(activation) => activation,
+        Err(error) => return refusal("activation admission", error),
+    };
+    let restore = || {
+        if let Some(cache) = cache {
+            cache.restore_cancelled_activation(
+                activation
+                    .as_ref()
+                    .and_then(|(_, previous)| previous.clone()),
+            );
+        }
+    };
+    if activation
+        .as_ref()
+        .is_some_and(|(guard, _)| guard._guard.is_none())
+    {
+        return refusal(
+            "activation admission",
+            super::CatalogError::ActivationBindingConflict {
+                field: "producer revision",
+                committed: "activation owner is retired".into(),
+            },
+        );
+    }
+    if cancellation.is_cancelled() {
+        restore();
+        return refusal("activation admission", super::CatalogError::Cancelled);
+    }
+    match catalog.with_activation_publication(|receipt| {
+        // This public raw API stages directly on the runtime cache, bypassing the
+        // transaction's remember_catalog_source boundary. It therefore binds here;
+        // transaction factories bind only at their shared staging boundary.
+        // Another first producer may have bound host authority while we waited.
+        // Refuse before staging a recipe, and restore the publication withdrawn by
+        // admission; the refusal belongs only to this call.
+        if let Err(error) = bind_host_authority(analyzer, request) {
+            let outcome = catalog_lifecycle_error(request.limits, "select host authority", error);
+            let read = super::SemanticModelActivationRead::reduce(
+                super::SemanticModelActivationInput::Runtime {
+                    ecosystems: &[],
+                    runtime: Some(&outcome),
+                },
+            );
+            let read = match cache {
+                Some(cache) => {
+                    cache.restore_cancelled_activation(
+                        activation
+                            .as_ref()
+                            .and_then(|(_, previous)| previous.clone()),
+                    );
+                    cache.charge_activation_read(read)
+                }
+                None => read,
+            };
+            return (outcome, read);
+        }
+        #[cfg(test)]
+        if let Some(cache) = cache {
+            cache.observe_acquisition("raw source");
+        }
+        let selection = cache.map_or(Ok(()), |cache| {
+            let source = crate::analyzer::packs_document::SelectedCatalogSource::runtime(
+                catalog,
+                request,
+                dependency_evidence,
+                persistence,
+                &cache.budget,
+            );
+            let valid = source.validation();
+            cache.stage_catalog_source(source)?;
+            valid
+        });
+        let acquired = match selection {
+            Err(error) => Err(error),
+            Ok(()) => acquire_active_semantic_models_with_runtime_artifacts(
+                receipt,
+                analyzer,
+                catalog,
+                persistence,
+                request,
+                dependency_evidence,
+                RuntimeArtifactPublication::default(),
+                cancellation,
+            ),
+        };
+        let mut outcome = match acquired {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let refused = matches!(
+                    error,
+                    super::CatalogError::ActivationBindingConflict { .. }
+                        | super::CatalogError::ConcurrentCatalogChange
+                );
+                if refused {
+                    if let Some(cache) = cache {
+                        cache.restore_cancelled_activation(
+                            activation
+                                .as_ref()
+                                .and_then(|(_, previous)| previous.clone()),
+                        );
+                    }
+                    // Conversion is call-local and follows restoration. No staged
+                    // source, snapshot or failed status is committed by this arm.
+                    let outcome = catalog_lifecycle_error(request.limits, "select catalog", error);
+                    let read = super::SemanticModelActivationRead::reduce(
+                        super::SemanticModelActivationInput::Runtime {
+                            ecosystems: &[],
+                            runtime: Some(&outcome),
+                        },
+                    );
+                    let read = cache.map_or_else(
+                        || read.clone(),
+                        |cache| cache.charge_activation_read(read.clone()),
+                    );
+                    return (outcome, read);
+                }
+                catalog_lifecycle_error(request.limits, "select catalog", error)
+            }
+        };
+        let read = super::SemanticModelActivationRead::reduce(
+            super::SemanticModelActivationInput::Runtime {
+                ecosystems: &[],
+                runtime: Some(&outcome),
+            },
+        );
+        let read = match cache {
+            Some(cache) if matches!(outcome, SemanticModelRuntimeOutcome::Cancelled(_)) => {
+                let read = if !cache.restore_cancelled_activation(
+                    activation
+                        .as_ref()
+                        .and_then(|(_, previous)| previous.clone()),
+                ) {
+                    outcome = stale_generation_outcome(request.limits);
+                    super::SemanticModelActivationRead::reduce(
+                        super::SemanticModelActivationInput::Runtime {
+                            ecosystems: &[],
+                            runtime: Some(&outcome),
+                        },
+                    )
+                } else {
+                    read
+                };
+                cache.charge_activation_read(read)
+            }
+            Some(cache) => match cache.complete_activation_result(read) {
+                Ok(read) => read,
+                Err(stale) => {
+                    outcome = stale_generation_outcome(request.limits);
+                    stale
+                }
+            },
+            None => read,
+        };
+        (outcome, read)
+    }) {
+        Ok(result) => result,
+        Err(error) => {
+            restore();
+            refusal("catalog acquisition scope", error)
+        }
+    }
+}
+
+/// Dependency selection and its already chosen question reader are operands
+/// of the same publication. This is transaction-local data, not another owner.
+/// The Read commits `data` with the snapshot produced using `row_reader_source`.
+pub(crate) struct SelectedDependencyPublication {
+    kind: crate::analyzer::workspace::DependencyPackPublicationKind,
+    data: SemanticModelPublicationData,
+    jvm_dependency_selected: bool,
+    row_reader_source:
+        Option<Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>>,
+}
+
+impl SelectedDependencyPublication {
+    pub(crate) fn new(
+        analyzer: &dyn IAnalyzer,
+        catalog: &SemanticPackCatalog,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+        kind: crate::analyzer::workspace::DependencyPackPublicationKind,
+        refreshed: &[crate::analyzer::DependencyPackEcosystem],
+        request_evidence: &HashMap<
+            crate::analyzer::DependencyPackEcosystem,
+            DependencyRequestEvidence,
+        >,
+    ) -> Self {
+        use crate::analyzer::workspace::DependencyPackPublicationKind;
+        let mut data = analyzer
+            .snapshot_caches()
+            .map(|caches| {
+                let published = caches
+                    .semantic_models()
+                    .published
+                    .lock()
+                    .expect("semantic-model publication mutex poisoned");
+                published.staged.as_ref().unwrap_or(&published.data).clone()
+            })
+            .unwrap_or_default();
+        data.dependency_request_evidence = request_evidence.clone();
+        if let Some(source) = analyzer
+            .snapshot_caches()
+            .and_then(|caches| caches.semantic_models().operation_catalog_source())
+            && let Some(activated) = &mut data.activated_dependency_ecosystems
+        {
+            activated.retain(|ecosystem| source.retains_dependency_ecosystem(*ecosystem));
+        }
+        if let Some(source) = analyzer
+            .snapshot_caches()
+            .and_then(|caches| caches.semantic_models().operation_catalog_source())
+        {
+            data.dependency_evidence.retain(|language, _| {
+                crate::analyzer::DependencyPackEcosystem::ALL
+                    .iter()
+                    .filter(|ecosystem| ecosystem.languages().contains(language))
+                    .all(|ecosystem| source.retains_dependency_ecosystem(*ecosystem))
+            });
+            data.stale_dependency_ecosystems
+                .retain(|ecosystem| source.retains_dependency_ecosystem(*ecosystem));
+        }
+        match kind {
+            DependencyPackPublicationKind::Full => {
+                data.activated_dependency_ecosystems = Some(refreshed.to_vec());
+                data.stale_dependency_ecosystems.clear();
+                data.requires_whole_dependency_refresh = false;
+            }
+            DependencyPackPublicationKind::Subset => {
+                // None means a Full has not established the whole inventory;
+                // request evidence still names known subset contributions.
+                if let Some(activated) = &mut data.activated_dependency_ecosystems {
+                    for ecosystem in refreshed {
+                        if !activated.contains(ecosystem) {
+                            activated.push(*ecosystem);
+                        }
+                    }
+                }
+                data.stale_dependency_ecosystems
+                    .retain(|ecosystem| !refreshed.contains(ecosystem));
+            }
+        }
+        // Explicit activation evidence can select JVM shards even when JVM
+        // dependency discovery is disabled. Keep the reader available whenever
+        // JVM discovery was selected OR the resolved active set carries a
+        // request-owned JVM shard, without binding a JVM request owner onto an
+        // empty/non-JVM activation whose packs.json disabled JVM discovery.
+        let jvm_dependency_selected = refreshed
+            .contains(&crate::analyzer::DependencyPackEcosystem::Jvm)
+            || data
+                .activated_dependency_ecosystems
+                .as_ref()
+                .is_some_and(|selected| {
+                    selected.contains(&crate::analyzer::DependencyPackEcosystem::Jvm)
+                })
+            || data
+                .dependency_request_evidence
+                .contains_key(&crate::analyzer::DependencyPackEcosystem::Jvm);
+        let row_reader_source = request_row_reader_source(analyzer, catalog, release_selection);
+        Self {
+            kind,
+            data,
+            jvm_dependency_selected,
+            row_reader_source,
+        }
+    }
 }
 
 /// Borrowed runtime-artifact evidence committed with one model publication.
 /// Neither ecosystem can be updated independently of that publication boundary.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RuntimeArtifactPublication<'a> {
-    pub(crate) publication_kind: Option<crate::analyzer::workspace::DependencyPackPublicationKind>,
+    pub(crate) dependency_publication: Option<&'a SelectedDependencyPublication>,
     pub(crate) pending_languages: &'a [Language],
-    pub(crate) activated_ecosystems: &'a [crate::analyzer::DependencyPackEcosystem],
     pub(crate) pending_previous: Option<&'a PendingDependencyPublication>,
-    pub(crate) dependency_request_evidence:
-        Option<&'a HashMap<crate::analyzer::DependencyPackEcosystem, DependencyRequestEvidence>>,
     pub(crate) withdrawn_dependency_languages: &'a [Language],
     pub(crate) jdk_artifacts_by_configured_home:
         Option<&'a HashMap<PathBuf, SemanticModelActivationEvidence>>,
     pub(crate) python_runtime:
         Option<&'a brokk_bifrost_store_api::python_runtime::PythonRuntimeProviderPublication>,
+    pub(crate) prepared_python: Option<PreparedPythonRuntimePublication>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PreparedPythonRuntimePublication {
+    Select([u8; 32]),
+    Withdraw,
 }
 
 /// Publish runtime source-binding evidence with the activated models. Ordinary
 /// acquisition preserves existing evidence when publishing another ecosystem.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_active_semantic_models_with_runtime_artifacts(
+    receipt: &ActivationPublicationReceipt<'_>,
     analyzer: &dyn IAnalyzer,
     catalog: &SemanticPackCatalog,
     persistence: Option<SemanticModelActivationPersistence<'_>>,
@@ -4634,8 +7772,9 @@ pub(crate) fn acquire_active_semantic_models_with_runtime_artifacts(
     dependency_evidence: Option<&[DependencyEvidencePublication]>,
     runtime_artifacts: RuntimeArtifactPublication<'_>,
     cancellation: &CancellationToken,
-) -> SemanticModelRuntimeOutcome {
+) -> Result<SemanticModelRuntimeOutcome, super::CatalogError> {
     acquire_active_semantic_models_with_inputs(
+        receipt,
         analyzer,
         catalog,
         persistence,
@@ -4657,13 +7796,15 @@ pub(crate) fn request_row_reader_source(
         .and_then(|store| {
             analyzer.request_row_reader_source(
                 &catalog
-                    .pinned_catalog_source(&store.cache_budget)
+                    .pinned_catalog_source(store.preparation_cache().composition_cache())
                     .with_release_selection(release_selection.clone()),
             )
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_active_semantic_models_with_inputs(
+    receipt: &ActivationPublicationReceipt<'_>,
     analyzer: &dyn IAnalyzer,
     catalog: &SemanticPackCatalog,
     persistence: Option<SemanticModelActivationPersistence<'_>>,
@@ -4671,9 +7812,20 @@ pub(crate) fn acquire_active_semantic_models_with_inputs(
     dependency_evidence: Option<&[DependencyEvidencePublication]>,
     runtime_artifacts: RuntimeArtifactPublication<'_>,
     cancellation: &CancellationToken,
-) -> SemanticModelRuntimeOutcome {
+) -> Result<SemanticModelRuntimeOutcome, super::CatalogError> {
+    let owner_cancellation = analyzer
+        .snapshot_caches()
+        .map(|caches| caches.semantic_models().activation_cancellation())
+        .unwrap_or_default();
+    let cancellation = cancellation.combined_with(&owner_cancellation);
+    let cancellation = &cancellation;
     let request = &inputs.request;
+    let row_reader_source = match runtime_artifacts.dependency_publication {
+        Some(selection) => selection.row_reader_source.clone(),
+        None => request_row_reader_source(analyzer, catalog, &request.release_selection),
+    };
     acquire_with_resolution(
+        receipt,
         analyzer,
         catalog,
         persistence,
@@ -4683,7 +7835,7 @@ pub(crate) fn acquire_active_semantic_models_with_inputs(
         runtime_artifacts,
         &inputs.preparation_failures,
         cancellation,
-        request_row_reader_source(analyzer, catalog, &request.release_selection),
+        row_reader_source,
         || {
             let context = super::catalog::CatalogActivationLoadContext::default();
             resolve_active_semantic_models_with_loader(
@@ -4705,27 +7857,69 @@ pub fn acquire_eager_semantic_models_for_test(
     request: &SemanticModelActivationRequest,
     cancellation: &CancellationToken,
 ) -> SemanticModelRuntimeOutcome {
-    acquire_with_resolution(
-        analyzer,
-        catalog,
-        None,
-        request,
-        None,
-        None,
-        RuntimeArtifactPublication::default(),
-        &[],
-        cancellation,
-        None,
-        || {
-            resolve_active_semantic_models_with_loader(
+    catalog
+        .with_activation_publication(|receipt| {
+            let cache = analyzer
+                .snapshot_caches()
+                .map(|caches| caches.semantic_models());
+            let activation = cache.map(|cache| cache.begin_activation_with_previous(true));
+            let owner_cancellation = cache
+                .map(|cache| cache.activation_cancellation())
+                .unwrap_or_default();
+            let cancellation = cancellation.combined_with(&owner_cancellation);
+            let cancellation = &cancellation;
+            let outcome = acquire_with_resolution(
+                receipt,
+                analyzer,
                 catalog,
+                None,
                 request,
                 None,
+                None,
+                RuntimeArtifactPublication::default(),
+                &[],
                 cancellation,
-                |candidate| catalog.load_decoded_for_test(candidate),
-            )
-        },
-    )
+                None,
+                || {
+                    resolve_active_semantic_models_with_loader(
+                        catalog,
+                        request,
+                        None,
+                        cancellation,
+                        |candidate| catalog.load_decoded_for_test(candidate),
+                    )
+                },
+            );
+            let mut outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if let Some(cache) = cache {
+                        cache.restore_cancelled_activation(
+                            activation
+                                .as_ref()
+                                .and_then(|(_, previous)| previous.clone()),
+                        );
+                    }
+                    return catalog_lifecycle_error(request.limits, "acquire eager", error);
+                }
+            };
+            if let Some(cache) = cache
+                && cache
+                    .complete_activation_result(super::SemanticModelActivationRead::reduce(
+                        super::SemanticModelActivationInput::Runtime {
+                            ecosystems: &[],
+                            runtime: Some(&outcome),
+                        },
+                    ))
+                    .is_err()
+            {
+                outcome = stale_generation_outcome(request.limits);
+            }
+            outcome
+        })
+        .unwrap_or_else(|error| {
+            catalog_lifecycle_error(request.limits, "eager catalog acquisition scope", error)
+        })
 }
 
 fn request_selects_semantic_models(request: &SemanticModelActivationRequest) -> bool {
@@ -4739,6 +7933,7 @@ fn request_selects_semantic_models(request: &SemanticModelActivationRequest) -> 
 
 #[allow(clippy::too_many_arguments)]
 fn acquire_with_resolution(
+    receipt: &ActivationPublicationReceipt<'_>,
     analyzer: &dyn IAnalyzer,
     catalog: &SemanticPackCatalog,
     persistence: Option<SemanticModelActivationPersistence<'_>>,
@@ -4746,46 +7941,40 @@ fn acquire_with_resolution(
     rust_cargo_graph: Option<&super::RustSelectedCargoGraph>,
     dependency_evidence: Option<&[DependencyEvidencePublication]>,
     runtime_artifacts: RuntimeArtifactPublication<'_>,
-    preparation_failures: &[brokk_bifrost_semantic::analyzer::semantic_model::dependency::RecordedPreparationFailure],
+    preparation_failures: &[brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::RecordedPreparationFailure],
     cancellation: &CancellationToken,
     request_source: Option<Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>>,
     resolve: impl Fn() -> SemanticModelResolutionOutcome,
-) -> SemanticModelRuntimeOutcome {
+) -> Result<SemanticModelRuntimeOutcome, super::CatalogError> {
     debug_assert!(
         !crate::analyzer::workspace_authority::memo_attribution(analyzer).is_capturing(),
         "model acquisition precedes captured reads of the published Models key"
     );
 
-    if let Err(reason) = analyzer.bind_host_activation_context(Arc::clone(&request.host_activation))
-    {
-        let mut report = SemanticModelActivationReport {
-            host_activation: request.host_activation.metadata().map(Box::new),
-            ..Default::default()
-        };
-        push_request_explanation(&mut report, request.limits, reason);
-        return SemanticModelRuntimeOutcome::Unavailable(report);
-    }
+    bind_host_authority(analyzer, request)?;
     let resolve = || {
         let mut outcome = resolve();
-        match &mut outcome {
-            SemanticModelResolutionOutcome::Ready(active)
-            | SemanticModelResolutionOutcome::Incomplete {
+        let (active, sibling_report) = match &mut outcome {
+            SemanticModelResolutionOutcome::Ready(active) => (active, None),
+            SemanticModelResolutionOutcome::Incomplete {
                 usable: Some(active),
-                ..
-            } => {
-                active.preparation_failures = preparation_failures.to_vec();
-                if active.retained_bytes() > request.limits.max_retained_bytes {
-                    let mut report = active.report.clone();
-                    push_request_explanation(
-                        &mut report,
-                        request.limits,
-                        "semantic-model retained-byte budget exceeded by preparation failures"
-                            .to_owned(),
-                    );
-                    return SemanticModelResolutionOutcome::Unavailable(report);
-                }
-            }
-            _ => {}
+                report,
+            } => (active, Some(report)),
+            _ => return outcome,
+        };
+        active.set_preparation_failures(preparation_failures.to_vec());
+        // The sibling report of an incomplete activation states the same total.
+        if let Some(report) = sibling_report {
+            report.retained_bytes = active.retained_bytes();
+        }
+        if active.retained_bytes() > request.limits.max_retained_bytes {
+            let mut report = active.activation_report().clone();
+            push_request_explanation(
+                &mut report,
+                request.limits,
+                "semantic-model retained-byte budget exceeded by preparation failures".to_owned(),
+            );
+            return SemanticModelResolutionOutcome::Unavailable(report);
         }
         outcome
     };
@@ -4807,14 +7996,20 @@ fn acquire_with_resolution(
     let RuntimeArtifactPublication {
         jdk_artifacts_by_configured_home,
         python_runtime,
+        prepared_python,
         ..
     } = runtime_artifacts;
+    let python_digest = match prepared_python {
+        Some(PreparedPythonRuntimePublication::Select(digest)) => Some(digest),
+        Some(PreparedPythonRuntimePublication::Withdraw) => None,
+        None => python_runtime.map(|runtime| runtime.evidence_digest),
+    };
     let request_key = match runtime_request_key(request) {
         Ok(key) => key,
         Err(reason) => {
             let mut report = SemanticModelActivationReport::default();
             push_request_explanation(&mut report, request.limits, reason);
-            return SemanticModelRuntimeOutcome::Unavailable(report);
+            return Ok(SemanticModelRuntimeOutcome::Unavailable(report));
         }
     };
     let request_key = format!(
@@ -4823,21 +8018,40 @@ fn acquire_with_resolution(
     );
     if let Some(persistence) = persistence
         && let Err(error) =
-            catalog.reconcile_workspace_active_set(persistence.scope_id, persistence.store)
+            reconcile_active_models(receipt, analyzer, catalog, persistence, cancellation)
     {
-        return catalog_lifecycle_error(request.limits, "reconcile", error);
+        return acquisition_catalog_error(request.limits, "reconcile", error);
     }
-    let catalog_identity = match catalog.cache_identity() {
+    let catalog_identity = match selected_catalog_read(receipt, analyzer, catalog) {
         Ok(identity) => identity,
-        Err(error) => return catalog_lifecycle_error(request.limits, "identify", error),
+        Err(error) => return acquisition_catalog_error(request.limits, "identify", error),
+    };
+    #[cfg(test)]
+    if let Some(caches) = analyzer.snapshot_caches() {
+        caches
+            .semantic_models()
+            .observe_acquisition("catalog sampled");
+    }
+    let resolve_selected = || -> Result<SemanticModelResolutionOutcome, super::CatalogError> {
+        let outcome = resolve();
+        let outcome = if prepared_python.is_none()
+            || matches!(outcome, SemanticModelResolutionOutcome::Ready(_))
+        {
+            with_python_provider_identity(outcome, python_digest)
+        } else {
+            outcome
+        };
+        if !matches!(outcome, SemanticModelResolutionOutcome::Cancelled(_)) {
+            selected_catalog_read(receipt, analyzer, catalog)?;
+        }
+        Ok(outcome)
     };
     // The graph-identity memo is shared with DependencyActivationKey, so it is
     // keyed on content. A catalog without a content identity skips the memo.
     let content_identity = catalog.content_identity().ok();
-    let provider_identity = python_runtime
-        .map(|publication| {
-            crate::analyzer::canonical_hash::lower_hex_string(&publication.evidence_digest)
-        })
+    let provider_identity = python_digest
+        .as_ref()
+        .map(crate::analyzer::canonical_hash::lower_hex_string)
         .unwrap_or_default();
     let caches = analyzer.snapshot_caches();
     // Selection decides whether reexports are active, and only a reexport-bearing
@@ -4855,6 +8069,29 @@ fn acquire_with_resolution(
     let content_is_current = || {
         analyzer.workspace_content_identity() == snapshot_content
             && crate::analyzer::packs_document::activation_currentness_unchanged()
+    };
+    let request_source_only_for_request_owned_shards = runtime_artifacts
+        .dependency_publication
+        .is_some_and(|selection| !selection.jvm_dependency_selected);
+    let install_request_source = |outcome: &mut SemanticModelResolutionOutcome| {
+        let Some(source) = &request_source else {
+            return Ok(());
+        };
+        match outcome {
+            SemanticModelResolutionOutcome::Ready(active)
+            | SemanticModelResolutionOutcome::Incomplete {
+                usable: Some(active),
+                ..
+            } => {
+                if request_source_only_for_request_owned_shards
+                    && !active.shards.iter().any(|shard| shard.request_owned())
+                {
+                    return Ok(());
+                }
+                active.install_request_source(Some(Arc::clone(source)))
+            }
+            _ => Ok(()),
+        }
     };
     let mut graph_resolved = None;
     let graph_identity = match (caches, rust_cargo_graph) {
@@ -4876,30 +8113,20 @@ fn acquire_with_resolution(
                     let mut outcome = match resolve_against_snapshot(
                         &snapshot_content,
                         || analyzer.workspace_content_identity(),
-                        || with_python_provider_identity(resolve(), python_runtime),
+                        resolve_selected,
                     ) {
-                        Ok(outcome) => outcome,
-                        Err(_) => return stale_generation_outcome(request.limits),
-                    };
-                    if let Some(source) = &request_source {
-                        match &mut outcome {
-                            SemanticModelResolutionOutcome::Ready(active)
-                            | SemanticModelResolutionOutcome::Incomplete {
-                                usable: Some(active),
-                                ..
-                            } => {
-                                if let Err(error) =
-                                    active.install_request_source(Some(Arc::clone(source)))
-                                {
-                                    return catalog_lifecycle_error(
-                                        request.limits,
-                                        "install request source",
-                                        error,
-                                    );
-                                }
-                            }
-                            _ => {}
+                        Ok(outcome) => outcome?,
+                        Err(outcome) => {
+                            outcome?;
+                            return Ok(stale_generation_outcome(request.limits));
                         }
+                    };
+                    if let Err(error) = install_request_source(&mut outcome) {
+                        return acquisition_catalog_error(
+                            request.limits,
+                            "install request source",
+                            error,
+                        );
                     }
                     let identity = reexport_graph_identity(&outcome);
                     // A cancelled or unavailable resolution says nothing about
@@ -4921,8 +8148,13 @@ fn acquire_with_resolution(
     let source_identity = request_source.as_ref().and_then(|source| source.identity());
     let source_suffix = source_identity
         .map(|identity| {
+            let mode = if request_source_only_for_request_owned_shards {
+                ":request-owned-only"
+            } else {
+                ""
+            };
             format!(
-                ":{}",
+                ":{}{mode}",
                 crate::analyzer::canonical_hash::lower_hex_string(&identity)
             )
         })
@@ -4938,78 +8170,62 @@ fn acquire_with_resolution(
     // that states none (an empty workspace) on its previous behavior instead of
     // reporting a permanent mismatch.
     let Some(caches) = caches else {
-        let mut outcome = graph_resolved
-            .take()
-            .unwrap_or_else(|| with_python_provider_identity(resolve(), python_runtime));
-        if let Some(source) = &request_source {
-            match &mut outcome {
-                SemanticModelResolutionOutcome::Ready(active) => {
-                    if let Err(error) = active.install_request_source(Some(Arc::clone(source))) {
-                        return catalog_lifecycle_error(
-                            request.limits,
-                            "install request source",
-                            error,
-                        );
-                    }
-                }
-                SemanticModelResolutionOutcome::Incomplete {
-                    usable: Some(active),
-                    ..
-                } => {
-                    if let Err(error) = active.install_request_source(Some(Arc::clone(source))) {
-                        return catalog_lifecycle_error(
-                            request.limits,
-                            "install request source",
-                            error,
-                        );
-                    }
-                }
-                _ => {}
-            }
+        let mut outcome = graph_resolved.take().map_or_else(resolve_selected, Ok)?;
+        if let Err(error) = install_request_source(&mut outcome) {
+            return acquisition_catalog_error(request.limits, "install request source", error);
         }
         if !content_is_current() {
-            return stale_generation_outcome(request.limits);
+            return Ok(stale_generation_outcome(request.limits));
         }
-        if let SemanticModelResolutionOutcome::Ready(active) = &outcome
-            && let Err(error) = publish_active_models(
+        if prepared_python.is_none()
+            && let SemanticModelResolutionOutcome::Ready(active) = &outcome
+            && let Err(error) = publish_active_models_at_catalog_read(
+                receipt,
                 analyzer,
                 catalog,
                 persistence,
                 active,
-                &active.report.publication_diagnostics,
+                &active.activation_report().publication_diagnostics,
                 cancellation,
             )
         {
-            return catalog_lifecycle_error(request.limits, "publish", error);
+            return acquisition_catalog_error(request.limits, "publish", error);
         }
-        return runtime_outcome(
+        return Ok(runtime_outcome(
             outcome,
             SemanticModelRuntimeLifecycle::Uncached,
             jdk_artifacts_by_configured_home,
             python_runtime,
-        );
+        ));
     };
     let (acquisition, _) = caches.semantic_models().values.acquire(&key, cancellation);
-    match acquisition {
+    Ok(match acquisition {
         BudgetedValueAcquisition::Cached { value } => {
             if let Err(error) =
                 catalog.verify_selected_release_entries_available(&request.release_selection)
             {
-                return catalog_lifecycle_error(request.limits, "verify selected release", error);
+                return Ok(catalog_lifecycle_error(
+                    request.limits,
+                    "verify selected release",
+                    error,
+                ));
             }
             let value = Arc::clone(value.arc());
             if !content_is_current() {
-                return stale_generation_outcome(request.limits);
+                return Ok(stale_generation_outcome(request.limits));
             }
-            if let Err(error) = publish_active_models(
-                analyzer,
-                catalog,
-                persistence,
-                &value,
-                &value.report.publication_diagnostics,
-                cancellation,
-            ) {
-                return catalog_lifecycle_error(request.limits, "publish", error);
+            if prepared_python.is_none()
+                && let Err(error) = publish_active_models_at_catalog_read(
+                    receipt,
+                    analyzer,
+                    catalog,
+                    persistence,
+                    &value,
+                    &value.activation_report().publication_diagnostics,
+                    cancellation,
+                )
+            {
+                return acquisition_catalog_error(request.limits, "publish", error);
             }
             let snapshot = match caches.semantic_models().publish_overlay(
                 analyzer,
@@ -5023,7 +8239,7 @@ fn acquire_with_resolution(
                 cancellation,
             ) {
                 Ok(snapshot) => snapshot,
-                Err(error) => return overlay_build_outcome(&value, error, request.limits),
+                Err(error) => return Ok(overlay_build_outcome(&value, error, request.limits)),
             };
             SemanticModelRuntimeOutcome::Ready {
                 active: value,
@@ -5032,36 +8248,17 @@ fn acquire_with_resolution(
             }
         }
         BudgetedValueAcquisition::Leader { permit } => {
-            let mut outcome = graph_resolved
-                .take()
-                .unwrap_or_else(|| with_python_provider_identity(resolve(), python_runtime));
-            if let Some(source) = &request_source {
-                match &mut outcome {
-                    SemanticModelResolutionOutcome::Ready(active) => {
-                        if let Err(error) = active.install_request_source(Some(Arc::clone(source)))
-                        {
-                            return catalog_lifecycle_error(
-                                request.limits,
-                                "install request source",
-                                error,
-                            );
-                        }
-                    }
-                    SemanticModelResolutionOutcome::Incomplete {
-                        usable: Some(active),
-                        ..
-                    } => {
-                        if let Err(error) = active.install_request_source(Some(Arc::clone(source)))
-                        {
-                            return catalog_lifecycle_error(
-                                request.limits,
-                                "install request source",
-                                error,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
+            let mut outcome = graph_resolved.take().map_or_else(resolve_selected, Ok)?;
+            if let Err(error) = install_request_source(&mut outcome) {
+                return acquisition_catalog_error(request.limits, "install request source", error);
+            }
+            if let SemanticModelResolutionOutcome::Incomplete {
+                usable: Some(active),
+                report,
+            } = &mut outcome
+            {
+                active.attach_constructor_index(&caches.semantic_models().constructor_index);
+                report.retained_bytes = active.retained_bytes();
             }
             debug_assert!(
                 rust_cargo_graph.is_none()
@@ -5070,18 +8267,19 @@ fn acquire_with_resolution(
                 "the remembered graph identity must equal the resolved one"
             );
             let SemanticModelResolutionOutcome::Ready(active) = outcome else {
-                return runtime_outcome(
+                return Ok(runtime_outcome(
                     outcome,
                     SemanticModelRuntimeLifecycle::Built,
                     jdk_artifacts_by_configured_home,
                     python_runtime,
-                );
+                ));
             };
             if !content_is_current() {
-                return stale_generation_outcome(request.limits);
+                return Ok(stale_generation_outcome(request.limits));
             }
             let mut active = active;
-            active.attach_type_root_memo(&caches.semantic_models().type_root_memo);
+            active.attach_presence_memo(&caches.semantic_models().presence_memo);
+            active.attach_constructor_index(&caches.semantic_models().constructor_index);
             // The active models are the analyzer's selected state, published
             // in its snapshot, not an optional cache: their charge cannot be
             // refused (the construction limit already bounds them).
@@ -5090,15 +8288,18 @@ fn acquire_with_resolution(
                 active.retained_bytes().try_into().unwrap_or(usize::MAX),
             );
             let active = Arc::new(active);
-            if let Err(error) = publish_active_models(
-                analyzer,
-                catalog,
-                persistence,
-                &active,
-                &active.report.publication_diagnostics,
-                cancellation,
-            ) {
-                return catalog_lifecycle_error(request.limits, "publish", error);
+            if prepared_python.is_none()
+                && let Err(error) = publish_active_models_at_catalog_read(
+                    receipt,
+                    analyzer,
+                    catalog,
+                    persistence,
+                    &active,
+                    &active.activation_report().publication_diagnostics,
+                    cancellation,
+                )
+            {
+                return acquisition_catalog_error(request.limits, "publish", error);
             }
             let snapshot = match caches.semantic_models().publish_overlay(
                 analyzer,
@@ -5112,9 +8313,11 @@ fn acquire_with_resolution(
                 cancellation,
             ) {
                 Ok(snapshot) => snapshot,
-                Err(error) => return overlay_build_outcome(&active, error, request.limits),
+                Err(error) => return Ok(overlay_build_outcome(&active, error, request.limits)),
             };
-            permit.publish_complete(SharedAllocation::new(Arc::clone(&active)));
+            if prepared_python.is_none() {
+                permit.publish_complete(SharedAllocation::new(Arc::clone(&active)));
+            }
             SemanticModelRuntimeOutcome::Ready {
                 active,
                 snapshot,
@@ -5127,7 +8330,7 @@ fn acquire_with_resolution(
         BudgetedValueAcquisition::Rejected => {
             unreachable!("semantic-model runtime cache never publishes deterministic rejections")
         }
-    }
+    })
 }
 
 pub(crate) fn overlay_build_outcome(
@@ -5149,6 +8352,14 @@ pub(crate) fn overlay_build_outcome(
             );
             SemanticModelRuntimeOutcome::Unavailable(report)
         }
+        SemanticModelOverlayBuildError::ReadIncomplete(label) => {
+            push_request_explanation(
+                &mut report,
+                limits,
+                format!("semantic-model generated declarations were not read completely: {label}"),
+            );
+            SemanticModelRuntimeOutcome::Unavailable(report)
+        }
         SemanticModelOverlayBuildError::GoSurfaceTraversalExceeded => {
             push_request_explanation(
                 &mut report,
@@ -5161,7 +8372,97 @@ pub(crate) fn overlay_build_outcome(
     }
 }
 
+pub(crate) fn selected_catalog_read(
+    receipt: &ActivationPublicationReceipt<'_>,
+    analyzer: &dyn IAnalyzer,
+    catalog: &SemanticPackCatalog,
+) -> Result<super::SemanticPackCatalogCacheIdentity, super::CatalogError> {
+    #[cfg(test)]
+    if let Some(caches) = analyzer.snapshot_caches() {
+        caches.semantic_models().observe_acquisition("catalog read");
+    }
+    let source = analyzer
+        .snapshot_caches()
+        .and_then(|caches| caches.semantic_models().operation_catalog_source());
+    with_verified_selected_catalog_at_receipt(
+        receipt,
+        source.as_deref(),
+        catalog,
+        super::catalog::CatalogReadFence::Observe,
+        |identity| identity,
+    )
+}
+
+fn with_verified_selected_catalog_at_receipt<T>(
+    receipt: &ActivationPublicationReceipt<'_>,
+    source: Option<&crate::analyzer::packs_document::SelectedCatalogSource>,
+    catalog: &SemanticPackCatalog,
+    fence: super::catalog::CatalogReadFence,
+    apply: impl FnOnce(super::SemanticPackCatalogCacheIdentity) -> T,
+) -> Result<T, super::CatalogError> {
+    receipt.expected()?;
+    match source {
+        Some(source) => source.with_verified_catalog_read(catalog, fence, apply),
+        None => catalog.with_verified_receipt_identity_at_fence(fence, apply),
+    }
+}
+
+pub(crate) enum PreparedPythonRuntimeFailure {
+    /// The host source image or the analyzer's workspace content moved after
+    /// activation entry; nothing was committed.
+    StaleSource,
+    PreCommitRefused(super::CatalogError),
+    Refused(super::CatalogError),
+    Settled {
+        read: super::SemanticModelActivationRead,
+        error: crate::analyzer::store::StoreError,
+    },
+}
+
+pub(crate) fn reconcile_active_models(
+    receipt: &ActivationPublicationReceipt<'_>,
+    analyzer: &dyn IAnalyzer,
+    catalog: &SemanticPackCatalog,
+    persistence: SemanticModelActivationPersistence<'_>,
+    cancellation: &CancellationToken,
+) -> Result<(), super::CatalogError> {
+    let reconcile = || {
+        // Reconciliation writes catalog activation rows. Refuse a registration
+        // gap before its first store read/write, after any predecessor wait.
+        selected_catalog_read(receipt, analyzer, catalog)?;
+        if persistence.store.is_ephemeral() {
+            return catalog
+                .reconcile_workspace_active_set(persistence.scope_id, persistence.store.as_ref())
+                .map(|_| ());
+        }
+        catalog
+            .verified_workspace_activation_generation(
+                persistence.scope_id,
+                persistence.store.as_ref(),
+            )
+            .map(|_| ())
+    };
+    match analyzer.snapshot_caches() {
+        Some(caches) => caches
+            .semantic_models()
+            .with_current_persistence(cancellation, reconcile),
+        None => reconcile(),
+    }
+}
+
+/// Observe the existing final catalog fence from a cross-crate fixture.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn before_catalog_publication_for_test(
+    analyzer: &dyn IAnalyzer,
+    before: impl Fn() + Send + Sync + 'static,
+) {
+    let cache = analyzer.snapshot_caches().unwrap().semantic_models();
+    *cache.acquisition_observer.lock().unwrap() = Some(("publication", Arc::new(before)));
+}
+
 pub(crate) fn publish_active_models(
+    receipt: &ActivationPublicationReceipt<'_>,
     analyzer: &dyn IAnalyzer,
     catalog: &SemanticPackCatalog,
     persistence: Option<SemanticModelActivationPersistence<'_>>,
@@ -5169,7 +8470,41 @@ pub(crate) fn publish_active_models(
     diagnostics: &PublicationDiagnostics,
     cancellation: &CancellationToken,
 ) -> Result<(), crate::analyzer::semantic_model::CatalogError> {
-    let _scope = crate::profiling::scope("semantic_pack.publish_active_set");
+    selected_catalog_read(receipt, analyzer, catalog)?;
+    publish_active_models_at_catalog_read(
+        receipt,
+        analyzer,
+        catalog,
+        persistence,
+        active,
+        diagnostics,
+        cancellation,
+    )
+}
+
+pub(crate) fn admit_model_publication(
+    analyzer: &dyn IAnalyzer,
+    cancellation: &CancellationToken,
+) -> Result<(), super::CatalogError> {
+    if let Some(caches) = analyzer.snapshot_caches() {
+        caches
+            .semantic_models()
+            .with_current_persistence(cancellation, || Ok(()))?;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(caches) = analyzer.snapshot_caches() {
+        caches.semantic_models().observe_acquisition("publication");
+    }
+    Ok(())
+}
+
+pub(crate) fn publish_model_outputs(
+    analyzer: &dyn IAnalyzer,
+    persistence: Option<SemanticModelActivationPersistence<'_>>,
+    active: &ResolvedActiveSemanticModels,
+    diagnostics: &PublicationDiagnostics,
+    cancellation: &CancellationToken,
+) -> Result<(), super::CatalogError> {
     if let Some(source) = active.request_source() {
         source.publish_activation_with_diagnostics(active, diagnostics, cancellation)?;
     }
@@ -5179,17 +8514,23 @@ pub(crate) fn publish_active_models(
         .and_then(|caches| caches.semantic_models().inventory_store.get())
         .and_then(std::sync::Weak::upgrade);
     if let Some(store) = native_store.as_ref() {
-        publish_jvm_inventory_rows(store, active)?;
+        publish_jvm_inventory_rows(store.as_ref(), active)?;
     }
     let Some(persistence) = persistence else {
         return Ok(());
     };
     if native_store
         .as_ref()
-        .is_none_or(|store| !std::ptr::eq(store.as_ref(), persistence.store))
+        .is_none_or(|store| !Arc::ptr_eq(store, persistence.store))
     {
-        publish_jvm_inventory_rows(persistence.store, active)?;
+        publish_jvm_inventory_rows(persistence.store.as_ref(), active)?;
     }
+    Ok(())
+}
+
+pub(crate) fn active_model_members(
+    active: &ResolvedActiveSemanticModels,
+) -> Vec<SemanticPackActiveReference> {
     let mut members = active
         .shards
         .iter()
@@ -5202,31 +8543,54 @@ pub(crate) fn publish_active_models(
         .collect::<Vec<_>>();
     members.sort();
     members.dedup();
-    catalog
-        .replace_workspace_active_set(persistence.scope_id, persistence.store, &members)
-        .map(|_| ())
+    members
+}
+
+fn publish_active_models_at_catalog_read(
+    receipt: &ActivationPublicationReceipt<'_>,
+    analyzer: &dyn IAnalyzer,
+    catalog: &SemanticPackCatalog,
+    persistence: Option<SemanticModelActivationPersistence<'_>>,
+    active: &ResolvedActiveSemanticModels,
+    diagnostics: &PublicationDiagnostics,
+    cancellation: &CancellationToken,
+) -> Result<(), super::CatalogError> {
+    let _scope = crate::profiling::scope("semantic_pack.publish_active_set");
+    admit_model_publication(analyzer, cancellation)?;
+    selected_catalog_read(receipt, analyzer, catalog)?;
+    publish_model_outputs(analyzer, persistence, active, diagnostics, cancellation)?;
+    let Some(persistence) = persistence else {
+        return Ok(());
+    };
+    let members = active_model_members(active);
+    let write = || {
+        catalog
+            .replace_workspace_active_set(
+                persistence.scope_id,
+                persistence.store.as_ref(),
+                &members,
+            )
+            .map(|_| ())
+    };
+    match analyzer.snapshot_caches() {
+        Some(caches) => caches
+            .semantic_models()
+            .with_current_persistence(cancellation, write),
+        None => write(),
+    }
 }
 
 pub(crate) fn publish_jvm_inventory_rows(
     store: &AnalyzerStore,
     active: &ResolvedActiveSemanticModels,
 ) -> Result<(), crate::analyzer::semantic_model::CatalogError> {
-    for shard in &active.shards {
-        if shard.request_owned()
-            || shard.descriptor.payload_kind
-                != crate::analyzer::semantic_model::PayloadKind::DeclarationFacts
-        {
-            continue;
-        }
-        store
-            .publish_jvm_external_owner_inventory_from_activation(shard, active)
-            .map_err(|error| {
-                crate::analyzer::semantic_model::CatalogError::Integrity(format!(
-                    "JVM external owner publication failed: {error}"
-                ))
-            })?;
-    }
-    Ok(())
+    store
+        .publish_jvm_external_owner_inventories_from_activation(active)
+        .map_err(|error| {
+            crate::analyzer::semantic_model::CatalogError::Integrity(format!(
+                "JVM external owner publication failed: {error}"
+            ))
+        })
 }
 
 pub(crate) fn activation_source_kind(
@@ -5243,6 +8607,23 @@ pub(crate) fn activation_source_kind(
         CatalogPackSourceKind::EphemeralWorkspace => {
             SemanticPackActivationSourceKind::EphemeralWorkspace
         }
+    }
+}
+
+pub(crate) fn acquisition_catalog_error(
+    limits: SemanticModelRuntimeLimits,
+    operation: &str,
+    error: super::CatalogError,
+) -> Result<SemanticModelRuntimeOutcome, super::CatalogError> {
+    if matches!(
+        error,
+        super::CatalogError::ActivationBindingConflict { .. }
+            | super::CatalogError::ConcurrentCatalogChange
+            | super::CatalogError::CatalogChangeAfterPublication
+    ) {
+        Err(error)
+    } else {
+        Ok(catalog_lifecycle_error(limits, operation, error))
     }
 }
 
@@ -5268,9 +8649,9 @@ pub(crate) fn catalog_lifecycle_error(
 
 pub(crate) fn with_python_provider_identity(
     mut outcome: SemanticModelResolutionOutcome,
-    publication: Option<&brokk_bifrost_store_api::python_runtime::PythonRuntimeProviderPublication>,
+    evidence_digest: Option<[u8; 32]>,
 ) -> SemanticModelResolutionOutcome {
-    if let Some(publication) = publication {
+    if let Some(evidence_digest) = evidence_digest {
         let active = match &mut outcome {
             SemanticModelResolutionOutcome::Ready(active) => Some(active),
             SemanticModelResolutionOutcome::Incomplete { usable, .. } => usable.as_mut(),
@@ -5280,7 +8661,7 @@ pub(crate) fn with_python_provider_identity(
             let mut hasher = Sha256::new();
             hasher.update(b"bifrost.python-runtime-active-set.v1\0");
             hasher.update(active.active_model_set_hash.as_bytes());
-            hasher.update(publication.evidence_digest);
+            hasher.update(evidence_digest);
             active.active_model_set_hash =
                 crate::analyzer::canonical_hash::lower_hex_string(&hasher.finalize().into());
         }
@@ -5361,6 +8742,24 @@ pub(crate) fn compare_selection(left: &CandidateSelection, right: &CandidateSele
         .then_with(|| left.active.source_id.cmp(&right.active.source_id))
 }
 
+fn extraction_names_every_loss(
+    completeness: crate::analyzer::semantic_model::Completeness,
+    extraction: Option<&crate::analyzer::semantic_model::PackExtractionActivation>,
+    requires_receipt: bool,
+) -> bool {
+    if requires_receipt {
+        extraction.is_some_and(|extraction| {
+            extraction.source_entry_count == 0
+                && extraction
+                    .accounting
+                    .warning_only_and_fully_accounted_with(0)
+        })
+    } else {
+        crate::analyzer::semantic_model::pack_is_activation_ready_counting(completeness, extraction)
+            && extraction.is_none_or(|extraction| extraction.source_entry_count == 0)
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn active_model_set_hash(
     active: &[CandidateSelection],
@@ -5381,6 +8780,7 @@ fn active_model_set_hash_with_cargo_graph(
         active,
         extraction_gaps,
         packs_naming_every_loss,
+        &HashSet::default(),
         rust_cargo_graph,
         super::LIBRARY_NONE_APPROVAL_IDENTITY,
     )
@@ -5390,6 +8790,7 @@ fn hash_active_models_in_host_context(
     active: &[CandidateSelection],
     extraction_gaps: &[Arc<ActivePackExtractionGap>],
     packs_naming_every_loss: &HashSet<String>,
+    packs_requiring_loss_receipt: &HashSet<String>,
     rust_cargo_graph: Option<&super::RustSelectedCargoGraph>,
     approval: crate::analyzer::semantic::StableDigest,
 ) -> String {
@@ -5424,11 +8825,32 @@ fn hash_active_models_in_host_context(
             .then_with(|| left.reason.cmp(&right.reason))
     });
     let mut hasher = Sha256::new();
-    hasher.update(b"bifrost.semantic-model.active-set.v4\0");
+    hasher.update(b"bifrost.semantic-model.active-set.v5\0");
     hasher.update(approval.as_bytes());
     hasher.update(SEMANTIC_MODEL_RUNTIME_REPRESENTATION_VERSION.to_be_bytes());
     hasher.update((rows.len() as u64).to_be_bytes());
     for (identity, selection) in rows {
+        if let Some(stdlib) = &selection.active.standard_library_selection {
+            hasher.update(b"standard-library-selection\0");
+            match stdlib {
+                ApproximateStandardLibrarySelection::Pack(id) => {
+                    hasher.update([0]);
+                    hash_key_part(&mut hasher, id);
+                }
+                ApproximateStandardLibrarySelection::ToolchainFloor {
+                    pack_ecosystem,
+                    toolchain,
+                    floor,
+                    ceiling,
+                } => {
+                    hasher.update([1]);
+                    hash_key_part(&mut hasher, pack_ecosystem);
+                    hash_key_part(&mut hasher, toolchain);
+                    hash_key_part(&mut hasher, &floor.to_string());
+                    hash_key_part(&mut hasher, &ceiling.to_string());
+                }
+            }
+        }
         if let Some(reasons) = selection.active.approximation {
             hasher.update(b"approximate\0");
             // Distinct reason sets select different composition answers.
@@ -5455,6 +8877,12 @@ fn hash_active_models_in_host_context(
         }
         if selection.active.extraction_deferred {
             hasher.update(b"extraction_deferred\0");
+        }
+        if packs_requiring_loss_receipt.contains(&selection.active.manifest.semantic_sha256) {
+            hasher.update(b"requires-loss-receipt\0");
+            if packs_naming_every_loss.contains(&selection.active.manifest.semantic_sha256) {
+                hasher.update(b"receipt-names-every-loss\0");
+            }
         }
         // A partial pack whose accounting names every loss proves absence for
         // the declarations no gap names (#14133), so its accounting is part of
@@ -5705,6 +9133,21 @@ pub(crate) fn push_explanation(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn snapshot_from_overlay_fixture(
+    active: Arc<ResolvedActiveSemanticModels>,
+    overlay: Arc<SemanticModelOverlay>,
+) -> Arc<ActiveSemanticModelSnapshot> {
+    Arc::new(ActiveSemanticModelSnapshot::new(
+        active,
+        None,
+        Some(overlay),
+        Some(Default::default()),
+        Arc::new(HashMap::default()),
+        None,
+    ))
+}
+
 /// An active model set published without a declaration overlay, as the
 /// uncached activation path can publish it.
 #[cfg(test)]
@@ -5717,6 +9160,45 @@ pub(crate) fn snapshot_without_overlay_fixture(name: &str) -> Arc<ActiveSemantic
         Arc::new(HashMap::default()),
         None,
     ))
+}
+
+#[cfg(test)]
+pub(crate) fn publish_nonempty_snapshot_fixture(analyzer: &dyn IAnalyzer) {
+    let selection = active_model_set_identity_tests::procedure_selection(
+        "test.nonempty-publication",
+        false,
+        EvidenceRank::VersionedCoordinate,
+    );
+    let active = Arc::new(resolved_active_models_fixture(
+        "test:nonempty-publication",
+        vec![Arc::new(selection.active)],
+    ));
+    let snapshot = Arc::new(ActiveSemanticModelSnapshot::new(
+        Arc::clone(&active),
+        None,
+        None,
+        None,
+        Arc::new(HashMap::default()),
+        None,
+    ));
+    let cache = analyzer.snapshot_caches().unwrap().semantic_models();
+    let _producer = cache.begin_activation();
+    let mut staged = cache.published.lock().unwrap().data.clone();
+    staged.snapshot = Some(Arc::clone(&snapshot));
+    cache.published.lock().unwrap().staged = Some(staged);
+    let outcome = SemanticModelRuntimeOutcome::Ready {
+        active,
+        snapshot,
+        lifecycle: SemanticModelRuntimeLifecycle::Built,
+    };
+    cache
+        .complete_activation_result(super::SemanticModelActivationRead::reduce(
+            super::SemanticModelActivationInput::Runtime {
+                ecosystems: &[],
+                runtime: Some(&outcome),
+            },
+        ))
+        .unwrap();
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -5801,7 +9283,9 @@ pub fn test_snapshot_from_compiled_packs(
             )
             .expect("test pack shard decodes");
             let metadata = Arc::new(
-                crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                brokk_bifrost_store::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                    hidden_ids: None,
+                            standard_library_selection: None,
                     assumed_rust_toolchain: false,
                     approximation: manifest
                         .provenance
@@ -6057,6 +9541,7 @@ pub(crate) mod unmaterialized_call_shape_binding_tests {
 
     fn python_evidence(digest_byte: char) -> SemanticModelActivationEvidence {
         SemanticModelActivationEvidence {
+            authored_block: None,
             language: "python".to_owned(),
             ecosystem: "python".to_owned(),
             package: Some(CatalogCoordinate {
@@ -6068,7 +9553,7 @@ pub(crate) mod unmaterialized_call_shape_binding_tests {
             target: None,
             configuration: None,
             production_input_digest: None,
-verified_raw_artifacts: (Some(std::iter::repeat_n(digest_byte, 64).collect())).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
+verified_raw_artifacts: (Some(std::iter::repeat_n(digest_byte, 64).collect())).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
         }
     }
 
@@ -6102,6 +9587,8 @@ verified_raw_artifacts: (Some(std::iter::repeat_n(digest_byte, 64).collect())).i
         ActiveSemanticModelShard {
             metadata: std::sync::Arc::new(
                 crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                    hidden_ids: None,
+                    standard_library_selection: None,
                     assumed_rust_toolchain: false,
                     descriptor,
                     selectors: decoded.activation().to_vec(),
@@ -6170,6 +9657,7 @@ verified_raw_artifacts: (Some(std::iter::repeat_n(digest_byte, 64).collect())).i
         source["ecosystem"] = "python".into();
         source["shards"][0]["activation"] = serde_json::json!([{}]);
         let evidence = SemanticModelActivationEvidence {
+            authored_block: None,
             language: "python".to_owned(),
             ecosystem: "python".to_owned(),
             package: None,
@@ -6255,6 +9743,7 @@ verified_raw_artifacts: (Some(std::iter::repeat_n(digest_byte, 64).collect())).i
         )
         .expect("schema-14 summary decodes");
         let evidence = SemanticModelActivationEvidence {
+            authored_block: None,
             language: "java".to_owned(),
             ecosystem: "maven".to_owned(),
             package: None,
@@ -6272,6 +9761,8 @@ verified_raw_artifacts: (Some(std::iter::repeat_n(digest_byte, 64).collect())).i
             ActiveSemanticModelShard {
                 metadata: std::sync::Arc::new(
                     crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                        hidden_ids: None,
+                        standard_library_selection: None,
                         assumed_rust_toolchain: false,
                         descriptor: manifest
                             .shards
@@ -6367,6 +9858,31 @@ verified_raw_artifacts: (Some(std::iter::repeat_n(digest_byte, 64).collect())).i
             .expect("empty rest collections and defaulted fixed formals are exact");
         assert_eq!(binding.actual_to_formal(), Some([0].as_slice()));
 
+        // A fallback target counts all semantic actuals, including a literal
+        // block. It must not bind a mapping that omits that block.
+        let block = brokk_bifrost_analysis::analyzer::semantic::SemanticCallArgument::direct(
+            brokk_bifrost_analysis::analyzer::semantic::ValueId::new(7),
+            brokk_bifrost_analysis::analyzer::semantic::ArgumentDomain::LanguageDefined(
+                "ruby.block".into(),
+            ),
+        );
+        let fallback_arguments = [direct(6), block];
+        let fallback = target_for_language(
+            brokk_bifrost_core::analyzer::model::Language::Ruby,
+            "com.acme.Api",
+            "variadic",
+            fallback_arguments.len() as u32,
+        )
+        .with_call_arguments(&fallback_arguments);
+        let summary = &active.shards[0]
+            .decoded()
+            .payload()
+            .procedure_summaries()
+            .unwrap()[0];
+        assert!(
+            procedure_summary_actual_to_formal(&active.shards[0], summary, &fallback).is_none()
+        );
+
         let no_required = [];
         let target = target_for_language(
             brokk_bifrost_core::analyzer::model::Language::Java,
@@ -6403,6 +9919,7 @@ verified_raw_artifacts: (Some(std::iter::repeat_n(digest_byte, 64).collect())).i
         .expect("JDK fixture decodes");
         let evidence = |digest: &str| {
             SemanticModelActivationEvidence {
+            authored_block: None,
             language: "java".to_owned(),
             ecosystem: "jdk".to_owned(),
             package: None,
@@ -6414,7 +9931,7 @@ verified_raw_artifacts: (Some(std::iter::repeat_n(digest_byte, 64).collect())).i
             target: Some("jvm".to_owned()),
             configuration: None,
             production_input_digest: None,
-verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
+verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
         }
         };
         let first = evidence("1");
@@ -6455,6 +9972,7 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
         .expect("JDK fixture decodes");
         let row = |version: &str, digest: &str| {
             SemanticModelActivationEvidence {
+            authored_block: None,
             language: "java".to_owned(),
             ecosystem: "jdk".to_owned(),
             package: None,
@@ -6466,7 +9984,7 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
             target: Some("jvm".to_owned()),
             configuration: None,
             production_input_digest: None,
-verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
+verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
         }
         };
         let java21 = row("21.0.8", "1");
@@ -6518,6 +10036,7 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
         )
         .expect("artifact-bound fixture decodes");
         let declared = SemanticModelActivationEvidence {
+            authored_block: None,
             language: "java".to_owned(),
             ecosystem: "jdk".to_owned(),
             package: None,
@@ -6598,6 +10117,7 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
         }));
         let evidence = |jdk_version: &str, digest: &str| {
             SemanticModelActivationEvidence {
+            authored_block: None,
             language: "java".to_owned(),
             ecosystem: "jdk".to_owned(),
             package: None,
@@ -6609,7 +10129,7 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
             target: Some("jvm".to_owned()),
             configuration: None,
             production_input_digest: None,
-verified_raw_artifacts: (Some(digest.to_owned())).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
+verified_raw_artifacts: (Some(digest.to_owned())).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
         }
         };
 
@@ -6684,6 +10204,7 @@ verified_raw_artifacts: (Some(digest.to_owned())).into_iter().map(|sha256: Strin
         .expect("reviewed JDK obligation decodes");
         let evidence = |version: &str, digest: &str| {
             SemanticModelActivationEvidence {
+            authored_block: None,
             language: "java".to_owned(),
             ecosystem: "jdk".to_owned(),
             package: None,
@@ -6695,7 +10216,7 @@ verified_raw_artifacts: (Some(digest.to_owned())).into_iter().map(|sha256: Strin
             target: Some("jvm".to_owned()),
             configuration: None,
             production_input_digest: None,
-verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
+verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
         }
         };
         let first = evidence("21.0.8", "1");
@@ -6707,6 +10228,8 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
             ActiveSemanticModelShard {
                 metadata: std::sync::Arc::new(
                     crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                        hidden_ids: None,
+                        standard_library_selection: None,
                         assumed_rust_toolchain: false,
                         descriptor: manifest
                             .shards
@@ -6791,6 +10314,8 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
                 ActiveSemanticModelShard {
                     metadata: std::sync::Arc::new(
                         crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                            hidden_ids: None,
+                            standard_library_selection: None,
                             assumed_rust_toolchain: false,
                             descriptor: manifest
                                 .shards
@@ -6840,6 +10365,8 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
             ActiveSemanticModelShard {
                 metadata: std::sync::Arc::new(
                     crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                        hidden_ids: None,
+                        standard_library_selection: None,
                         assumed_rust_toolchain: false,
                         descriptor: manifest
                             .shards
@@ -7122,6 +10649,8 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
             ActiveSemanticModelShard {
                 metadata: std::sync::Arc::new(
                     crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                        hidden_ids: None,
+                        standard_library_selection: None,
                         assumed_rust_toolchain: false,
                         descriptor: manifest
                             .shards
@@ -7455,6 +10984,7 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
         )
         .expect("the compiled call-shape shard decodes");
         let matched_evidence = SemanticModelActivationEvidence {
+            authored_block: None,
             language: "java".to_owned(),
             ecosystem: "maven".to_owned(),
             package: None,
@@ -7472,6 +11002,8 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
             ActiveSemanticModelShard {
                 metadata: std::sync::Arc::new(
                     crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                        hidden_ids: None,
+                        standard_library_selection: None,
                         assumed_rust_toolchain: false,
                         descriptor: manifest
                             .shards
@@ -7579,9 +11111,12 @@ verified_raw_artifacts: (Some(digest.repeat(64))).into_iter().map(|sha256: Strin
 /// assigning their conflicting records opposite matcher precedence.
 #[cfg(test)]
 pub(crate) mod active_model_set_identity_tests {
-    use super::{APPROXIMATE_DISTRIBUTED_SHARDS_ALLOWED, is_distributed_pack_source};
+    use super::{
+        APPROXIMATE_DISTRIBUTED_SHARDS_ALLOWED, CloseMatchVersionAdmission,
+        close_match_version_admission, is_distributed_pack_source,
+    };
 
-    use crate::analyzer::store::active_models::matcher_posting_admission;
+    use brokk_bifrost_store::analyzer::store::active_models::matcher_posting_admission;
 
     use brokk_bifrost_analysis::analyzer::semantic_model::runtime::ActiveSemanticModelShard;
     use sha2::Digest;
@@ -7605,7 +11140,7 @@ pub(crate) mod active_model_set_identity_tests {
     use sha2::Sha256;
 
     use brokk_bifrost_analysis::analyzer::semantic_model::runtime::active_model_set_hash;
-    use brokk_bifrost_semantic::analyzer::semantic_model::{
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::{
         CatalogCoordinate, RustArtifactApproximation, RustArtifactMismatchKind,
     };
 
@@ -7685,6 +11220,7 @@ pub(crate) mod active_model_set_identity_tests {
         )
         .expect("identity fixture decodes");
         let matched_evidence = SemanticModelActivationEvidence {
+            authored_block: None,
             language: "go".to_owned(),
             ecosystem: "go".to_owned(),
             package: None,
@@ -7694,7 +11230,7 @@ pub(crate) mod active_model_set_identity_tests {
             configuration: None,
             production_input_digest: None,
 verified_raw_artifacts: ((evidence_rank == EvidenceRank::ExactArtifact)
-                .then(|| "11".repeat(32))).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::GoSourceSet, &sha256)).collect(),
+                .then(|| "11".repeat(32))).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::GoSourceSet, &sha256)).collect(),
         };
         CandidateSelection {
             semantic_sha256: descriptor.semantic_sha256,
@@ -7709,7 +11245,9 @@ verified_raw_artifacts: ((evidence_rank == EvidenceRank::ExactArtifact)
                 let has_callable_values = decoded.callable_values().is_some();
                 ActiveSemanticModelShard {
                     metadata: std::sync::Arc::new(
-                        crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                        brokk_bifrost_store::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                    hidden_ids: None,
+                            standard_library_selection: None,
                             assumed_rust_toolchain: false,
                             descriptor: manifest
                                 .shards
@@ -7765,10 +11303,114 @@ verified_raw_artifacts: ((evidence_rank == EvidenceRank::ExactArtifact)
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#19791: generated close-match must refuse unparseable locked versions"
+    )]
+    fn close_match_rejects_any_blocked_row_for_package() {
+        use crate::analyzer::semantic_model::SemanticPackOrigin;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::{
+            RustArtifactApproximation, RustArtifactMismatchKind,
+        };
+        let claim = RustArtifactApproximation {
+            built_from_version: "1.0.0".into(),
+            built_from_features: Vec::new(),
+            built_from_cfgs: Vec::new(),
+            target: "target".into(),
+            format_version: 61,
+            toolchain: "nightly".into(),
+            docsrs_build: true,
+            original_sha256: "11".repeat(32),
+            produced_sha256: "11".repeat(32),
+            activation_version_requirement: ">=1.0.0, <2.0.0".into(),
+            mismatch_kinds: vec![RustArtifactMismatchKind::VersionNearby],
+            selection_rule_id: "cargo-compatible-nearest".into(),
+            selection_rule_version: 1,
+        };
+        let mut row = procedure_selection("test.approx", false, EvidenceRank::VersionedCoordinate)
+            .active
+            .metadata
+            .matched_evidence
+            .clone();
+        row.language = "rust".into();
+        row.ecosystem = "cargo".into();
+        row.package = Some(crate::analyzer::semantic_model::CatalogCoordinate {
+            name: "zip".into(),
+            version: Some(semver::Version::new(1, 1, 0)),
+        });
+        assert!(
+            close_match_version_admission(
+                &claim,
+                &[row.clone()],
+                "rust",
+                "cargo",
+                "zip",
+                SemanticPackOrigin::Authored
+            ) == CloseMatchVersionAdmission::Covered
+        );
+        let mut blocked = row.clone();
+        blocked.authored_block = Some(brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock::ambiguous_locked_versions(vec!["1.0.0".to_owned(), "2.0.0".to_owned()]));
+        assert!(
+            close_match_version_admission(
+                &claim,
+                &[row.clone(), blocked.clone()],
+                "rust",
+                "cargo",
+                "zip",
+                SemanticPackOrigin::Authored
+            ) == CloseMatchVersionAdmission::MissingEvidence
+        );
+        assert!(
+            close_match_version_admission(
+                &claim,
+                &[row.clone(), blocked.clone()],
+                "rust",
+                "cargo",
+                "zip",
+                SemanticPackOrigin::Generated
+            ) == CloseMatchVersionAdmission::MissingEvidence
+        );
+        let mut covered = blocked;
+        covered.authored_block = Some(brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock::ambiguous_locked_versions(vec!["1.0.0".to_owned(), "1.2.0".to_owned()]));
+        assert!(
+            close_match_version_admission(
+                &claim,
+                &[row.clone(), covered.clone()],
+                "rust",
+                "cargo",
+                "zip",
+                SemanticPackOrigin::Generated
+            ) == CloseMatchVersionAdmission::Covered
+        );
+        let mut unparseable = covered.clone();
+        unparseable.authored_block = Some(brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock::ambiguous_locked_versions(vec!["1.0.0".into(), "not-semver".into()]));
+        assert!(
+            close_match_version_admission(
+                &claim,
+                &[unparseable],
+                "rust",
+                "cargo",
+                "zip",
+                SemanticPackOrigin::Generated
+            ) == CloseMatchVersionAdmission::MissingEvidence
+        );
+        covered.package.as_mut().unwrap().version = Some(semver::Version::new(2, 0, 0));
+        assert!(
+            close_match_version_admission(
+                &claim,
+                &[row, covered],
+                "rust",
+                "cargo",
+                "zip",
+                SemanticPackOrigin::Generated
+            ) == CloseMatchVersionAdmission::MissingEvidence
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#13674: approximate activations with different typed reasons compose different answers and need different identities"
     )]
     fn active_set_hash_binds_approximation_reasons() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::{
             ApproximationReason::{StdlibReleaseDiffers, TargetUnknown, ToolchainVersionUnknown},
             ApproximationReasons,
         };
@@ -7809,7 +11451,7 @@ verified_raw_artifacts: ((evidence_rank == EvidenceRank::ExactArtifact)
                 procedure_selection("test.raw-inputs", false, EvidenceRank::ExactArtifact);
             let metadata = std::sync::Arc::make_mut(&mut selection.active.metadata);
             metadata.matched_evidence.verified_raw_artifacts =
-                vec![brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(
+                vec![brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(
                     crate::analyzer::semantic_model::dependency::DependencyArtifactRole::Sources,
                     crate::analyzer::semantic_model::ExternalArtifactKind::GoSourceSet,
                     sha,
@@ -7830,6 +11472,43 @@ verified_raw_artifacts: ((evidence_rank == EvidenceRank::ExactArtifact)
             hash(&"a".repeat(64), None),
             hash(&"a".repeat(64), Some(&"c".repeat(64)))
         );
+    }
+
+    #[test]
+    fn required_receipt_blocks_complete_missing_or_unscoped_while_legacy_stays_complete() {
+        use crate::analyzer::semantic_model::{
+            Completeness, PackExtractionAccounting, PackExtractionActivation,
+        };
+        assert!(!super::extraction_names_every_loss(
+            Completeness::Complete,
+            None,
+            true
+        ));
+        assert!(super::extraction_names_every_loss(
+            Completeness::Complete,
+            None,
+            false
+        ));
+        let unscoped = PackExtractionActivation {
+            accounting: PackExtractionAccounting {
+                reject_count: 1,
+                suppressed_reject_count: 0,
+                error_reject_count: 0,
+                gaps: Vec::new(),
+                source_entries: Vec::new(),
+            },
+            source_entry_count: 0,
+        };
+        assert!(!super::extraction_names_every_loss(
+            Completeness::Complete,
+            Some(&unscoped),
+            true
+        ));
+        assert!(super::extraction_names_every_loss(
+            Completeness::Complete,
+            Some(&unscoped),
+            false
+        ));
     }
 
     #[test]
@@ -7875,7 +11554,7 @@ verified_raw_artifacts: ((evidence_rank == EvidenceRank::ExactArtifact)
                 &[],
                 &crate::hash::HashSet::default(),
             ),
-            "66fab5f996817c7473c667420348b554a4104aefbdc72e5b390b6a01ad4ba3a4",
+            "05e3536ab38146866103f9000c5083a2b9d4e9a791a36eecb8cbae6b32403f89",
             "the exact active set binds the explicit library-none authority",
         );
         let make_selection = |version: &str| {
@@ -7885,8 +11564,8 @@ verified_raw_artifacts: ((evidence_rank == EvidenceRank::ExactArtifact)
                 EvidenceRank::VersionedCoordinate,
             );
             let metadata = std::sync::Arc::make_mut(&mut selection.active.metadata);
-            metadata.approximation = Some(brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons::only(
-                brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReason::DependencyVersionApproximate,
+            metadata.approximation = Some(brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReasons::only(
+                brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReason::DependencyVersionApproximate,
             ));
             std::sync::Arc::make_mut(&mut metadata.manifest)
                 .provenance
@@ -8164,10 +11843,10 @@ verified_raw_artifacts: ((evidence_rank == EvidenceRank::ExactArtifact)
             let metadata = std::sync::Arc::make_mut(&mut selected.active.metadata);
             let manifest = std::sync::Arc::make_mut(&mut metadata.manifest);
             manifest.rust_external_reexports.push(
-                brokk_bifrost_semantic::analyzer::semantic_model::RustExternalReexport::ExplicitUse {
+                brokk_bifrost_semantic_model::analyzer::semantic_model::RustExternalReexport::ExplicitUse {
                     facade_path: "sqlx::query".into(),
                     use_item_id: 1,
-                    target: brokk_bifrost_semantic::analyzer::semantic_model::RustExternalReexportTarget {
+                    target: brokk_bifrost_semantic_model::analyzer::semantic_model::RustExternalReexportTarget {
                         namespace: None,
                         external_crate_id: 1,
                         external_crate_name: "sqlx_core".into(),
@@ -8231,7 +11910,7 @@ verified_raw_artifacts: ((evidence_rank == EvidenceRank::ExactArtifact)
         let mut changed_route = reexport();
         let metadata = std::sync::Arc::make_mut(&mut changed_route.active.metadata);
         let manifest = std::sync::Arc::make_mut(&mut metadata.manifest);
-        if let brokk_bifrost_semantic::analyzer::semantic_model::RustExternalReexport::ExplicitUse {
+        if let brokk_bifrost_semantic_model::analyzer::semantic_model::RustExternalReexport::ExplicitUse {
             facade_path,
             ..
         } = &mut manifest.rust_external_reexports[0]
@@ -8303,8 +11982,8 @@ verified_raw_artifacts: ((evidence_rank == EvidenceRank::ExactArtifact)
             procedure_selection("test.exact-wins", false, EvidenceRank::VersionedCoordinate);
         let mut approximate =
             procedure_selection("test.exact-wins", false, EvidenceRank::VersionedCoordinate);
-        std::sync::Arc::make_mut(&mut approximate.active.metadata).approximation = Some(brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons::only(
-            brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReason::DependencyVersionApproximate,
+        std::sync::Arc::make_mut(&mut approximate.active.metadata).approximation = Some(brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReasons::only(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReason::DependencyVersionApproximate,
         ));
         assert_eq!(
             super::compare_selection(&exact, &approximate),
@@ -8527,6 +12206,7 @@ mod model_read_attribution_tests {
         let analyzer = MultiAnalyzer::default();
         let source = analyzer.snapshot_caches().unwrap().semantic_models();
         let evidence = SemanticModelActivationEvidence {
+            authored_block: None,
             language: "rust".into(),
             ecosystem: "cargo".into(),
             package: None,
@@ -8634,7 +12314,6 @@ mod model_read_attribution_tests {
             .unwrap()
             .semantic_models();
         let budget = source.budget.clone();
-        let baseline = budget.accounted_bytes();
         source.remember_graph_identity("graph".into(), "identity".into());
         let source_bytes = budget.accounted_bytes();
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
@@ -8674,20 +12353,31 @@ mod model_read_attribution_tests {
         let inputs = ActivationInputs::from(request.clone());
         let key = DependencyActivationKey::new(&config, &[], &context(), &inputs, source).unwrap();
         let finalized = key.clone().with_outcomes(&[]);
-        source.retain_dependency_activation(
-            Some(key.clone()),
-            Some(finalized.clone()),
-            &DependencyPackActivationOutcome {
-                ecosystems: Vec::new(),
-                runtime: Some(SemanticModelRuntimeOutcome::Ready {
-                    active: Arc::clone(&active),
-                    snapshot: Arc::clone(&snapshot),
-                    lifecycle: SemanticModelRuntimeLifecycle::Uncached,
-                }),
-                diagnostic_refresh_required: false,
-            },
-            &catalog,
-            catalog.cache_identity().ok().as_ref(),
+        catalog
+            .with_activation_publication(|receipt| {
+                source.retain_dependency_activation(
+                    receipt,
+                    Some(key.clone()),
+                    Some(finalized.clone()),
+                    &DependencyPackActivationOutcome {
+                        ecosystems: Vec::new(),
+                        runtime: Some(SemanticModelRuntimeOutcome::Ready {
+                            active: Arc::clone(&active),
+                            snapshot: Arc::clone(&snapshot),
+                            lifecycle: SemanticModelRuntimeLifecycle::Uncached,
+                        }),
+                        diagnostic_refresh_required: false,
+                    },
+                    &catalog,
+                    catalog.cache_identity().ok().as_ref(),
+                );
+            })
+            .unwrap();
+        let _ = source.complete_activation(
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                Some(Arc::clone(&snapshot)),
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+            ),
         );
         let retained_bytes = budget.accounted_bytes();
         assert!(retained_bytes > source_bytes);
@@ -8723,7 +12413,7 @@ mod model_read_attribution_tests {
         ));
         assert!(
             active
-                .report
+                .activation_report()
                 .publication_diagnostics
                 .lock()
                 .unwrap()
@@ -8734,6 +12424,7 @@ mod model_read_attribution_tests {
         assert_eq!(budget.accounted_bytes(), retained_bytes);
 
         let stale = SemanticModelRuntimeCache::new(&budget);
+        let stale_bytes = budget.accounted_bytes();
         stale
             .published
             .lock()
@@ -8742,31 +12433,135 @@ mod model_read_attribution_tests {
             .push(DependencyPackEcosystem::Go);
         source.carry_activation_for_subset_to(&stale, &snapshot, Some(key.clone()));
         let candidate = stale.clone_for_pack_activation();
-        assert_eq!(budget.accounted_bytes(), retained_bytes);
+        assert_eq!(budget.accounted_bytes(), stale_bytes);
         assert!(candidate.snapshot().is_none());
-        catalog.with_activation_publication(|| {
-            candidate
-                .republish_equal_activation(
-                    Some(&finalized),
-                    &mut Some(key),
-                    false,
-                    &[DependencyPackEcosystem::Go],
-                    &inputs,
-                    &HashMap::default(),
-                    &[],
-                    &cancellation,
-                    &catalog,
-                    Some,
-                )
-                .expect("equal rediscovery promotes the cloned stale proof");
-        });
+        catalog
+            .with_activation_publication(|receipt| {
+                candidate
+                    .republish_equal_activation(
+                        catalog.root(),
+                        receipt,
+                        Some(&finalized),
+                        &mut Some(key),
+                        false,
+                        &[DependencyPackEcosystem::Go],
+                        &inputs,
+                        &HashMap::default(),
+                        &[],
+                        &cancellation,
+                        &catalog,
+                        |outcome| Some(Ok(outcome)),
+                    )
+                    .expect("equal rediscovery promotes the cloned stale proof")
+                    .unwrap();
+            })
+            .unwrap();
         assert!(Arc::ptr_eq(&snapshot, &candidate.snapshot().unwrap()));
         assert!(stale.snapshot().is_none());
 
-        drop(workspace);
         drop(stale);
         drop(candidate);
-        assert_eq!(budget.accounted_bytes(), baseline);
+        assert_eq!(budget.accounted_bytes(), retained_bytes);
+        drop(workspace);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    #[hardwon("#16852: fully pinned model reads must not wait for the live publication lock")]
+    fn pinned_model_reads_do_not_lock_live_publication() {
+        use crate::analyzer::AnalyzerQueryScope;
+        use crate::analyzer::i_analyzer::{ReadAttribution, current_model_set_read_digest};
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlayStatus,
+        };
+
+        let analyzer = MultiAnalyzer::default();
+        let snapshot = snapshot_without_overlay_fixture("pinned-no-lock");
+        let digest = analyzer.model_snapshot_digest(Some(&snapshot));
+        let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &analyzer,
+            SemanticModelActivationRead::for_test(
+                Some(snapshot),
+                SemanticModelOverlayStatus::NoModels,
+            ),
+        );
+        let cache = analyzer.snapshot_caches().unwrap().semantic_models();
+        let _poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.published.lock().unwrap();
+            panic!("poison live publication lock");
+        }));
+        {
+            let _verification = ReadAttribution::for_receipt_verification().install();
+            assert!(matches!(
+                analyzer.semantic_model_overlay_read(),
+                SemanticModelOverlayRead::NotSelected
+            ));
+            assert_eq!(current_model_set_read_digest(&analyzer), Some(digest));
+            assert!(analyzer.active_semantic_model_snapshot().is_some());
+        }
+        let (read, ledger) =
+            capture_query_reads(&analyzer, || analyzer.semantic_model_overlay_read());
+        assert!(matches!(read, SemanticModelOverlayRead::NotSelected));
+        assert_eq!(ledger.keys(), vec![ReadKey::Models(digest)]);
+    }
+
+    #[test]
+    #[hardwon(
+        "#16852: a live model read must not combine an absent overlay with another publication's snapshot"
+    )]
+    fn live_overlay_and_snapshot_reads_sample_one_publication() {
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlayStatus,
+        };
+        let analyzer = MultiAnalyzer::default();
+        let cache = analyzer.snapshot_caches().unwrap().semantic_models();
+        let settled = snapshot_without_overlay_fixture("test:settled-models");
+        let pending = snapshot_without_overlay_fixture("test:pending-models");
+        let settled_digest = analyzer.model_snapshot_digest(Some(&settled));
+        let no_models = analyzer.model_set_digest(None);
+        {
+            let mut published = cache.published.lock().unwrap();
+            published.snapshot = Some(Arc::clone(&settled));
+            published.activation_read = Some(SemanticModelActivationRead::for_test(
+                Some(Arc::clone(&settled)),
+                SemanticModelOverlayStatus::NoModels,
+            ));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..100_000 {
+                    let mut published = cache.published.lock().unwrap();
+                    published.snapshot = Some(Arc::clone(&pending));
+                    published.activation_read = Some(SemanticModelActivationRead::pending(Some(
+                        Arc::clone(&pending),
+                    )));
+                    published.bump_publication_seq();
+                    drop(published);
+                    let mut published = cache.published.lock().unwrap();
+                    published.snapshot = Some(Arc::clone(&settled));
+                    published.activation_read = Some(SemanticModelActivationRead::for_test(
+                        Some(Arc::clone(&settled)),
+                        SemanticModelOverlayStatus::NoModels,
+                    ));
+                    published.bump_publication_seq();
+                }
+            });
+            for _ in 0..10_000 {
+                let (read, ledger) =
+                    capture_query_reads(&analyzer, || analyzer.semantic_model_overlay_read());
+                let expected = match read {
+                    SemanticModelOverlayRead::NotSelected => settled_digest,
+                    SemanticModelOverlayRead::Pending(_) => no_models,
+                    other => panic!("unexpected model view: {other:?}"),
+                };
+                assert_eq!(ledger.keys(), vec![ReadKey::Models(expected)]);
+                if let Some(digest) =
+                    crate::analyzer::i_analyzer::current_model_set_read_digest(&analyzer)
+                {
+                    assert_eq!(digest, settled_digest);
+                }
+            }
+        });
     }
 
     #[test]
@@ -8800,15 +12595,21 @@ mod model_read_attribution_tests {
             None,
         ));
         caches.semantic_models().published.lock().unwrap().snapshot = Some(snapshot.clone());
+        caches.semantic_models().complete_activation(
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                Some(snapshot.clone()),
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+            ),
+        );
         for _ in 0..2 {
             let (selected, reads) =
                 capture_query_reads(&analyzer, || analyzer.active_semantic_model_snapshot());
             assert!(Arc::ptr_eq(&selected.unwrap(), &snapshot));
             assert_eq!(
                 reads.keys(),
-                vec![ReadKey::Models(StableDigest::sha256(
-                    active.active_model_set_hash()
-                ))]
+                vec![ReadKey::Models(
+                    analyzer.model_snapshot_digest(Some(&snapshot))
+                )]
             );
             assert_eq!(reads.unattributed_reads(), 0);
         }
@@ -8867,7 +12668,13 @@ mod model_read_attribution_tests {
         );
 
         let (_, reads) = capture_query_reads(&analyzer, || {
-            let _outer = AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, None);
+            let _outer = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    None,
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::NoModels,
+                ),
+            );
             let _pin = AnalyzerQueryScope::pin_selected_model_snapshot(&analyzer).unwrap();
         });
         assert!(
@@ -8876,9 +12683,21 @@ mod model_read_attribution_tests {
         );
 
         caches.semantic_models().published.lock().unwrap().snapshot = Some(first.clone());
+        caches.semantic_models().complete_activation(
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                Some(first.clone()),
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+            ),
+        );
         let (selected, reads) = capture_query_reads(&analyzer, || {
             let _pin = AnalyzerQueryScope::pin_selected_model_snapshot(&analyzer).unwrap();
             caches.semantic_models().published.lock().unwrap().snapshot = Some(second.clone());
+            caches.semantic_models().complete_activation(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(second.clone()),
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                ),
+            );
             analyzer.semantic_model_overlay_read().published().unwrap()
         });
         assert!(Arc::ptr_eq(&selected, &first_overlay));
@@ -8890,24 +12709,75 @@ mod model_read_attribution_tests {
         );
 
         caches.semantic_models().published.lock().unwrap().snapshot = Some(first.clone());
-        let _outer =
-            AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, Some(first_overlay.clone()));
+        caches.semantic_models().complete_activation(
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                Some(first.clone()),
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+            ),
+        );
+        let _outer = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &analyzer,
+            caches.semantic_models().capture_activation_read(),
+        );
         let _matching = AnalyzerQueryScope::pin_selected_model_snapshot(&analyzer).unwrap();
         assert!(Arc::ptr_eq(
             &analyzer.semantic_model_overlay_read().published().unwrap(),
             &first_overlay
         ));
         drop(_matching);
-        caches.semantic_models().published.lock().unwrap().snapshot = Some(second);
-        assert!(AnalyzerQueryScope::pin_selected_model_snapshot(&analyzer).is_err());
+        caches.semantic_models().published.lock().unwrap().snapshot = Some(second.clone());
+        caches.semantic_models().complete_activation(
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                Some(second.clone()),
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+            ),
+        );
+        assert!(
+            AnalyzerQueryScope::pin_selected_model_snapshot(&analyzer)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            AnalyzerQueryScope::with_compatible_semantic_model_input(
+                &analyzer,
+                crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                    caches.semantic_models().capture_activation_read()
+                ),
+            )
+            .is_err()
+        );
         drop(_outer);
 
-        let _outer_none = AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, None);
-        assert!(AnalyzerQueryScope::pin_selected_model_snapshot(&analyzer).is_err());
+        let _outer_none = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &analyzer,
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                None,
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::NoModels,
+            ),
+        );
+        assert!(
+            AnalyzerQueryScope::pin_selected_model_snapshot(&analyzer)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            AnalyzerQueryScope::with_compatible_semantic_model_input(
+                &analyzer,
+                crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                    caches.semantic_models().capture_activation_read()
+                ),
+            )
+            .is_err()
+        );
         drop(_outer_none);
 
-        let _outer_snapshot =
-            AnalyzerQueryScope::with_active_semantic_model_snapshot(&analyzer, None);
+        let _outer_snapshot = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &analyzer,
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                None,
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::NoModels,
+            ),
+        );
         assert!(
             AnalyzerQueryScope::pin_selected_model_snapshot(&analyzer)
                 .unwrap()
@@ -8925,6 +12795,12 @@ mod model_read_attribution_tests {
         drop(_outer_snapshot);
 
         caches.semantic_models().published.lock().unwrap().snapshot = Some(third.clone());
+        caches.semantic_models().complete_activation(
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                Some(third.clone()),
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+            ),
+        );
         let (selected, reads) = capture_query_reads(&analyzer, || {
             let _pin = AnalyzerQueryScope::pin_selected_model_snapshot(&analyzer).unwrap();
             analyzer.semantic_model_overlay_read().published().unwrap()
@@ -8946,7 +12822,9 @@ mod model_read_attribution_tests {
     fn native_inventory_store_cell_returns_the_bound_capability_on_hits() {
         let analyzer = MultiAnalyzer::default();
         let cache = SemanticModelRuntimeCache::default();
-        let store = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let store: Arc<crate::analyzer::store::AnalyzerStore> = Arc::new(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+        );
         cache.bind_inventory_store(&store);
         for _ in 0..2 {
             let (selected, reads) =
@@ -8996,6 +12874,100 @@ mod graph_identity_memo_tests {
     }
 
     #[test]
+    fn selected_jvm_loss_receipt_requirement_is_bound_to_active_identity() {
+        use super::super::catalog::generated_sharing_tests::{
+            generated_fixture_for_language, input_slots,
+        };
+        use crate::analyzer::semantic_model::producer::{ProductionLoss, ProductionLossReport};
+
+        let _language =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Java]);
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) = generated_fixture_for_language(
+            "2.1.0", "2.1.0", "1.0.0", "complete", None, "java", "maven", 48,
+        );
+        assert!(pack.manifest.schema_version >= 48);
+        assert!(pack.manifest.extraction.is_some());
+        catalog
+            .install_generated_accounted_typed(
+                &key,
+                &pack,
+                &input_slots(),
+                &ProductionLossReport {
+                    exhaustive: true,
+                    losses: vec![ProductionLoss::Unscoped],
+                },
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+        let request = request(vec![SemanticModelActivationEvidence {
+            authored_block: None,
+            language: "java".into(),
+            ecosystem: "maven".into(),
+            package: Some(super::super::catalog::CatalogCoordinate {
+                name: "cache:fixture".into(),
+                version: None,
+            }),
+            module: None,
+            toolchain: None,
+            target: None,
+            configuration: None,
+            verified_raw_artifacts: input_slots(),
+            production_input_digest: Some(key.input_digest().into()),
+        }]);
+        let active =
+            match resolve_active_semantic_models(&catalog, &request, &CancellationToken::default())
+            {
+                SemanticModelResolutionOutcome::Ready(active) => active,
+                other => panic!("expected selected activation: {other:?}"),
+            };
+        let shards = active.shards();
+        assert_eq!(shards.len(), 1);
+        let shard = &shards[0];
+        assert_eq!(shard.manifest.content_sha256, pack.manifest.content_sha256);
+        let digest = &shard.manifest.semantic_sha256;
+        assert!(active.packs_requiring_loss_receipt.contains(digest));
+        assert!(!active.packs_naming_every_loss.contains(digest));
+        assert!(active.extraction_gaps().is_empty());
+
+        // Reconstruct the selected hash inputs from the real activation. Change
+        // only the required set, leaving the unscoped receipt and every other
+        // input fixed. This detects loss of the requirement's own hash marker.
+        let selections = vec![CandidateSelection {
+            active: ActiveSemanticModelShard {
+                metadata: Arc::clone(&shard.metadata),
+                decoded: shard.decoded.clone(),
+            },
+            semantic_sha256: shard.descriptor.semantic_sha256.clone(),
+            payload_kind: shard.descriptor.payload_kind,
+            evidence_rank: shard.evidence_rank,
+            matched_requirements: Vec::new(),
+            source_rank: shard.source_rank,
+            extraction_deferred_to: None,
+        }];
+        let hash = |required: &crate::hash::HashSet<String>| {
+            hash_active_models_in_host_context(
+                &selections,
+                &active.extraction_gaps(),
+                &active.packs_naming_every_loss,
+                required,
+                None,
+                super::super::LIBRARY_NONE_APPROVAL_IDENTITY,
+            )
+        };
+        assert_eq!(
+            hash(&active.packs_requiring_loss_receipt),
+            active.active_model_set_hash()
+        );
+        assert_ne!(
+            hash(&active.packs_requiring_loss_receipt),
+            hash(&Default::default())
+        );
+    }
+
+    #[test]
     #[hardwon(
         "#14415: an observed generated object failure left a cached Ready activation reusable"
     )]
@@ -9012,6 +12984,7 @@ mod graph_identity_memo_tests {
                 .install_generated(&key, &pack, &input_slots())
                 .unwrap();
             let request = request(vec![SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: Some(super::super::catalog::CatalogCoordinate {
@@ -9028,22 +13001,33 @@ mod graph_identity_memo_tests {
             let cancellation = CancellationToken::default();
             let resolves = AtomicUsize::new(0);
             let acquire = || {
-                acquire_with_resolution(
-                    &analyzer,
-                    &catalog,
-                    None,
-                    &request,
-                    None,
-                    None,
-                    RuntimeArtifactPublication::default(),
-                    &[],
-                    &cancellation,
-                    None,
-                    || {
-                        resolves.fetch_add(1, AtomicOrdering::SeqCst);
-                        resolve_active_semantic_models(&catalog, &request, &cancellation)
-                    },
-                )
+                let _producer = analyzer
+                    .snapshot_caches()
+                    .unwrap()
+                    .semantic_models()
+                    .begin_activation();
+                catalog
+                    .with_activation_publication(|receipt| {
+                        acquire_with_resolution(
+                            receipt,
+                            &analyzer,
+                            &catalog,
+                            None,
+                            &request,
+                            None,
+                            None,
+                            RuntimeArtifactPublication::default(),
+                            &[],
+                            &cancellation,
+                            None,
+                            || {
+                                resolves.fetch_add(1, AtomicOrdering::SeqCst);
+                                resolve_active_semantic_models(&catalog, &request, &cancellation)
+                            },
+                        )
+                    })
+                    .unwrap()
+                    .unwrap()
             };
             assert!(matches!(
                 acquire(),
@@ -9245,10 +13229,14 @@ mod graph_identity_memo_tests {
     }
 
     #[test]
-    #[hardwon("#12435: failed first activation was reported as no models selected")]
-    fn semantic_model_overlay_first_cancelled_activation_stays_pending() {
+    #[hardwon(
+        "#14377: an already cancelled first activation published shared failure instead of leaving the owner untouched"
+    )]
+    fn semantic_model_overlay_precancelled_first_activation_leaves_owner_untouched() {
         let analyzer = MultiAnalyzer::default();
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let owner = analyzer.snapshot_caches().unwrap().semantic_models();
+        let before = owner.capture_activation_read();
         let cancellation = CancellationToken::default();
         cancellation.cancel();
         let outcome = acquire_active_semantic_models(
@@ -9258,13 +13246,9 @@ mod graph_identity_memo_tests {
             &request(vec![evidence()]),
             &cancellation,
         );
-        assert!(
-            matches!(
-                analyzer.semantic_model_overlay_read(),
-                SemanticModelOverlayRead::Pending(_)
-            ),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, SemanticModelRuntimeOutcome::Cancelled(_)));
+        assert!(before.same_activation(&owner.capture_activation_read()));
+        assert_eq!(owner.activation_selections_for_test(), 0);
     }
 
     #[test]
@@ -9277,8 +13261,15 @@ mod graph_identity_memo_tests {
             SemanticModelOverlayRead::NotSelected
         ));
         let caches = analyzer.snapshot_caches().unwrap();
-        let frozen_empty = AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, None);
+        let frozen_empty = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &analyzer,
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                None,
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::NoModels,
+            ),
+        );
 
+        let _producer = caches.semantic_models().begin_activation();
         caches
             .semantic_models()
             .published
@@ -9298,7 +13289,17 @@ mod graph_identity_memo_tests {
         drop(frozen_empty);
         let outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         let inner = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
-        let _frozen = AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, None);
+        let _frozen = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &analyzer,
+            crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                None,
+                crate::analyzer::semantic_model::SemanticModelOverlayStatus::Pending {
+                    stage: crate::analyzer::semantic_model::SemanticModelWarmStage::SelectedNotPublished,
+                    pending_acquisitions: Vec::new(),
+                    shipped_pack_acquisition: None,
+                },
+            ),
+        );
         caches
             .semantic_models()
             .published
@@ -9324,6 +13325,239 @@ mod graph_identity_memo_tests {
                 .stable_replay_reason()
                 .is_none()
         );
+    }
+
+    #[test]
+    #[hardwon(
+        "#17513: retained publication converted a catalog conflict into a terminal failed read"
+    )]
+    fn retained_publication_catalog_conflict_preserves_committed_read() {
+        use crate::analyzer::{AnalyzerConfig, DependencyPackWorkspaceContext, WorkspaceAnalyzer};
+        let root = tempfile::tempdir().unwrap();
+        let delegate = crate::analyzer::packs_document::tests::CatalogWorkspace {
+            project: Arc::new(crate::TestProject::new(root.path(), Language::Java)),
+            language: Language::Java,
+            index: None,
+            definitions: Vec::new(),
+            complete_symbol_index: false,
+        };
+        let workspace = WorkspaceAnalyzer::Multi(Box::new(MultiAnalyzer::new(
+            std::collections::BTreeMap::from([(
+                Language::Java,
+                crate::analyzer::multi_analyzer::AnalyzerDelegate::new(delegate),
+            )]),
+        )));
+        let (catalog, _) = super::super::catalog::go_extraction_support_22::install_fixture();
+        let config = AnalyzerConfig::default();
+        let request = request(Vec::new());
+        let cancellation = CancellationToken::default();
+        let context = || DependencyPackWorkspaceContext {
+            catalog: &catalog,
+            persistence: None,
+            activation: &request,
+            limits: Default::default(),
+            cancellation: &cancellation,
+        };
+        assert!(
+            workspace
+                .activate_dependency_packs(&config, &[], context())
+                .complete()
+        );
+        let warm = workspace.activate_dependency_packs(&config, &[], context());
+        assert!(
+            matches!(
+                warm.runtime,
+                Some(SemanticModelRuntimeOutcome::Ready {
+                    lifecycle: SemanticModelRuntimeLifecycle::Cached,
+                    ..
+                })
+            ),
+            "the unchanged activation must reach retained reuse"
+        );
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        assert!(
+            cache
+                .published
+                .lock()
+                .unwrap()
+                .completed_dependency_activation
+                .is_some()
+        );
+        let previous = cache.capture_activation_read();
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&called);
+        let path = catalog.root().join("catalog.db");
+        *cache.acquisition_observer.lock().unwrap() = Some((
+            "catalog read",
+            Arc::new(move || {
+                let writer = rusqlite::Connection::open(&path).unwrap();
+                assert!(
+                    writer
+                        .execute(
+                            "UPDATE catalog_sources SET source_id = source_id || '-foreign'",
+                            []
+                        )
+                        .unwrap()
+                        > 0
+                );
+                observed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        ));
+        let outcome = workspace.activate_dependency_packs(&config, &[], context());
+        assert!(
+            called.load(std::sync::atomic::Ordering::SeqCst),
+            "the catalog fence must run"
+        );
+        assert!(
+            !outcome.complete(),
+            "the one-shot entry must refuse the changed catalog"
+        );
+        assert!(
+            previous.same_activation(&cache.capture_activation_read()),
+            "the refusal must preserve the committed read"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#17513: retained activation republication discarded a result after foreign bookkeeping"
+    )]
+    fn retained_republication_tolerates_bookkeeping_but_refuses_content_changes() {
+        use crate::analyzer::{AnalyzerConfig, DependencyPackWorkspaceContext, WorkspaceAnalyzer};
+        let root = tempfile::tempdir().unwrap();
+        let delegate = crate::analyzer::packs_document::tests::CatalogWorkspace {
+            project: Arc::new(crate::TestProject::new(root.path(), Language::Java)),
+            language: Language::Java,
+            index: None,
+            definitions: Vec::new(),
+            complete_symbol_index: false,
+        };
+        let workspace = WorkspaceAnalyzer::Multi(Box::new(MultiAnalyzer::new(
+            std::collections::BTreeMap::from([(
+                Language::Java,
+                crate::analyzer::multi_analyzer::AnalyzerDelegate::new(delegate),
+            )]),
+        )));
+        let (catalog, _) = super::super::catalog::go_extraction_support_22::install_fixture();
+        let config = AnalyzerConfig::default();
+        let request = request(Vec::new());
+        let cancellation = CancellationToken::default();
+        let context = DependencyPackWorkspaceContext {
+            catalog: &catalog,
+            persistence: None,
+            activation: &request,
+            limits: Default::default(),
+            cancellation: &cancellation,
+        };
+        assert!(
+            workspace
+                .activate_dependency_packs(&config, &[], context)
+                .complete()
+        );
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let (key, retained) = {
+            let published = cache.published.lock().unwrap();
+            let (key, _, retained) = published
+                .completed_dependency_activation
+                .as_ref()
+                .expect("completed activation retained");
+            (key.key.clone(), Arc::clone(retained))
+        };
+        let writer = rusqlite::Connection::open(catalog.root().join("catalog.db")).unwrap();
+        catalog.with_activation_publication(|receipt| {
+            let mut finished = false;
+            let result = republish_retained(receipt, &retained, &key, &catalog, |outcome| {
+                finished = true;
+                assert!(writer.execute("UPDATE catalog_packs SET last_used_at = COALESCE(last_used_at, 0) + 1", []).unwrap() > 0);
+                Some(Ok(outcome))
+            });
+            assert!(finished, "retained publication must run");
+            assert!(matches!(result, Some(Ok(_))));
+        }).unwrap();
+        catalog
+            .with_activation_publication(|receipt| {
+                let mut finished = false;
+                let result = republish_retained(receipt, &retained, &key, &catalog, |outcome| {
+                    finished = true;
+                    // Model a completed retained publication followed by a
+                    // foreign commit before the fallback's next fence.
+                    receipt.mark_retained_republished();
+                    assert!(
+                        writer
+                            .execute(
+                                "UPDATE catalog_sources SET source_id = source_id || '-foreign'",
+                                []
+                            )
+                            .unwrap()
+                            > 0
+                    );
+                    assert!(matches!(
+                        catalog.with_verified_receipt_identity_at_fence(
+                            super::super::catalog::CatalogReadFence::Observe,
+                            |_| ()
+                        ),
+                        Err(super::super::CatalogError::CatalogChangeAfterPublication)
+                    ));
+                    Some(Ok(outcome))
+                });
+                assert!(finished, "retained publication must run");
+                assert!(matches!(
+                    result,
+                    Some(Err(
+                        crate::analyzer::workspace::DependencyActivationRefusal {
+                            error: super::super::CatalogError::CatalogChangeAfterPublication,
+                            ..
+                        }
+                    ))
+                ));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[hardwon(
+        "#16852: receipt verification of unsettled models must not make the serving query incomplete"
+    )]
+    fn unsettled_model_verification_does_not_mark_serving_query_incomplete() {
+        use crate::analyzer::AnalyzerQueryScope;
+        use crate::analyzer::i_analyzer::{ReadAttribution, current_model_set_read_digest};
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlayStatus, SemanticModelWarmStage,
+        };
+
+        for status in [
+            SemanticModelOverlayStatus::Pending {
+                stage: SemanticModelWarmStage::SelectedNotPublished,
+                pending_acquisitions: Vec::new(),
+                shipped_pack_acquisition: None,
+            },
+            SemanticModelOverlayStatus::Unavailable {
+                reason: "unavailable fixture".into(),
+                budget: None,
+            },
+        ] {
+            let analyzer = MultiAnalyzer::default();
+            let serving = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let _models = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                SemanticModelActivationRead::for_test(None, status),
+            );
+            {
+                let _verification = ReadAttribution::for_receipt_verification().install();
+                assert!(current_model_set_read_digest(&analyzer).is_none());
+            }
+            assert_eq!(serving.read_completion(), Ok(()));
+            assert!(analyzer.semantic_model_overlay().is_none());
+            assert!(serving.read_completion().is_err());
+        }
     }
 
     #[test]
@@ -9370,10 +13604,14 @@ mod graph_identity_memo_tests {
             .unwrap()
             .semantic_models();
         let inputs = ActivationInputs::from(request.clone());
-        let key = DependencyActivationKey::new(&config, &[], &context(), &inputs, cache).unwrap();
+        let key =
+            DependencyActivationKey::current_operation(&config, &[], &context(), &inputs, cache)
+                .unwrap();
         assert!(
-            cache
-                .reuse_dependency_activation(
+            catalog
+                .with_activation_publication(|receipt| cache.reuse_dependency_activation(
+                    catalog.root(),
+                    receipt,
                     Some(&key),
                     &cancellation,
                     workspace.analyzer(),
@@ -9382,7 +13620,8 @@ mod graph_identity_memo_tests {
                     |_| panic!(
                         "matching normalized keys cannot authorize different discovery work"
                     ),
-                )
+                ))
+                .unwrap()
                 .is_none()
         );
         let before = catalog.cache_identity().unwrap();
@@ -9405,15 +13644,18 @@ mod graph_identity_memo_tests {
         assert_eq!(before.sqlite_data_version, after.sqlite_data_version);
         assert!(before.mutation_generation < after.mutation_generation);
         assert!(
-            cache
-                .reuse_dependency_activation(
+            catalog
+                .with_activation_publication(|receipt| cache.reuse_dependency_activation(
+                    catalog.root(),
+                    receipt,
                     Some(&key),
                     &cancellation,
                     workspace.analyzer(),
                     &catalog,
                     &[],
                     |_| panic!("a stale key must not reach republication"),
-                )
+                ))
+                .unwrap()
                 .is_none()
         );
         cache
@@ -9421,7 +13663,18 @@ mod graph_identity_memo_tests {
             .lock()
             .unwrap()
             .completed_dependency_activation = None;
-        cache.retain_dependency_activation(None, Some(key), &first, &catalog, Some(&before));
+        catalog
+            .with_activation_publication(|receipt| {
+                cache.retain_dependency_activation(
+                    receipt,
+                    None,
+                    Some(key),
+                    &first,
+                    &catalog,
+                    Some(&before),
+                )
+            })
+            .unwrap();
         assert!(
             cache
                 .published
@@ -9506,53 +13759,68 @@ mod graph_identity_memo_tests {
             .unwrap()
             .semantic_models();
         let inputs = ActivationInputs::from(request.clone());
-        catalog.with_activation_publication(|| {
-            assert!(
-                catalog
-                    .remove_source(&DurablePackSource {
-                        kind: DurablePackSourceKind::Installed,
-                        source_id: "callable-values-fixture".to_owned(),
-                    })
-                    .unwrap()
-            );
-            let (_, expected) = catalog.activation_publication_identity().unwrap();
-            assert_eq!(expected, Some(catalog.cache_identity().unwrap()));
-            let key =
-                DependencyActivationKey::new(&config, &[], &context(), &inputs, cache).unwrap();
-            let before = catalog.cache_identity().unwrap();
-            cache
-                .published
-                .lock()
-                .unwrap()
-                .completed_dependency_activation = None;
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        assert!(
-                            catalog
-                                .remove_source(&DurablePackSource {
-                                    kind: DurablePackSourceKind::Installed,
-                                    source_id: "callable-values-fixture-second".to_owned(),
-                                })
-                                .unwrap()
-                        );
-                    })
-                    .join()
-                    .unwrap();
-            });
-            let after = catalog.cache_identity().unwrap();
-            assert_eq!(before.sqlite_data_version, after.sqlite_data_version);
-            assert!(before.mutation_generation < after.mutation_generation);
-            cache.retain_dependency_activation(None, Some(key), &first, &catalog, Some(&before));
-            assert!(
+        catalog
+            .with_activation_publication(|receipt| {
+                assert!(
+                    catalog
+                        .remove_source(&DurablePackSource {
+                            kind: DurablePackSourceKind::Installed,
+                            source_id: "callable-values-fixture".to_owned(),
+                        })
+                        .unwrap()
+                );
+                let (_, expected) = catalog.activation_publication_identity().unwrap();
+                assert_eq!(expected, Some(catalog.cache_identity().unwrap()));
+                let key = DependencyActivationKey::current_operation(
+                    &config,
+                    &[],
+                    &context(),
+                    &inputs,
+                    cache,
+                )
+                .unwrap();
+                let before = catalog.cache_identity().unwrap();
                 cache
                     .published
                     .lock()
                     .unwrap()
-                    .completed_dependency_activation
-                    .is_none()
-            );
-        });
+                    .completed_dependency_activation = None;
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            assert!(
+                                catalog
+                                    .remove_source(&DurablePackSource {
+                                        kind: DurablePackSourceKind::Installed,
+                                        source_id: "callable-values-fixture-second".to_owned(),
+                                    })
+                                    .unwrap()
+                            );
+                        })
+                        .join()
+                        .unwrap();
+                });
+                let after = catalog.cache_identity().unwrap();
+                assert_eq!(before.sqlite_data_version, after.sqlite_data_version);
+                assert!(before.mutation_generation < after.mutation_generation);
+                cache.retain_dependency_activation(
+                    receipt,
+                    None,
+                    Some(key),
+                    &first,
+                    &catalog,
+                    Some(&before),
+                );
+                assert!(
+                    cache
+                        .published
+                        .lock()
+                        .unwrap()
+                        .completed_dependency_activation
+                        .is_none()
+                );
+            })
+            .unwrap();
         assert!(
             workspace
                 .activate_dependency_packs(&config, &[], context())
@@ -9611,8 +13879,11 @@ mod graph_identity_memo_tests {
             let refusals = retained_activation_refusals();
             let budget = RetentionBudget::for_test_capacity(capacity);
             let cache = SemanticModelRuntimeCache::new(&budget);
+            // The current typed activation is required owner state. Only the
+            // optional completed-outcome memo is subject to cache admission.
+            let owner_bytes = budget.occupied_bytes();
             let key = || {
-                DependencyActivationKey::new(
+                DependencyActivationKey::current_operation(
                     &AnalyzerConfig::default(),
                     &[],
                     &context,
@@ -9620,40 +13891,41 @@ mod graph_identity_memo_tests {
                     &cache,
                 )
             };
-            cache.retain_dependency_activation(
-                key(),
-                key(),
-                &outcome,
-                &catalog,
-                catalog.cache_identity().ok().as_ref(),
-            );
-            assert_eq!(
-                cache
-                    .published
-                    .lock()
-                    .unwrap()
-                    .completed_dependency_activation
-                    .is_some(),
-                capacity > 0
-            );
-            assert_eq!(
-                cache
-                    .published
-                    .lock()
-                    .unwrap()
-                    .completed_dependency_activation
+            catalog
+                .with_activation_publication(|receipt| {
+                    cache.retain_dependency_activation(
+                        receipt,
+                        key(),
+                        key(),
+                        &outcome,
+                        &catalog,
+                        catalog.cache_identity().ok().as_ref(),
+                    )
+                })
+                .unwrap();
+            // Retention prepares the memo inside staged Data. Only the
+            // producer's Data+Read commit may make it publication authority.
+            let (retained, full) = {
+                let published = cache.published.lock().unwrap();
+                let entry = published
+                    .staged
                     .as_ref()
-                    .is_some_and(|(_, same_generation, _)| same_generation.is_some()),
-                capacity > 0
-            );
-            assert_eq!(budget.occupied_bytes() > 0, capacity > 0);
+                    .and_then(|data| data.completed_dependency_activation.as_ref());
+                (
+                    entry.is_some(),
+                    entry.is_some_and(|(_, same_generation, _)| same_generation.is_some()),
+                )
+            };
+            assert_eq!(retained, capacity > 0);
+            assert_eq!(full, capacity > 0);
+            assert_eq!(budget.occupied_bytes() > owner_bytes, capacity > 0);
             // A refusal by the full budget is counted, never silent (#14705).
             assert_eq!(
                 retained_activation_refusals() - refusals,
                 u64::from(capacity == 0)
             );
             cache.clear_dependency_activation();
-            assert_eq!(budget.occupied_bytes(), 0);
+            assert_eq!(budget.occupied_bytes(), owner_bytes);
         }
     }
 
@@ -9715,32 +13987,43 @@ mod graph_identity_memo_tests {
         graph: &RustSelectedCargoGraph,
         resolves: &AtomicUsize,
     ) -> String {
-        let outcome = acquire_with_resolution(
-            analyzer,
-            catalog,
-            None,
-            request,
-            Some(graph),
-            None,
-            RuntimeArtifactPublication::default(),
-            &[],
-            &CancellationToken::default(),
-            None,
-            || {
-                resolves.fetch_add(1, AtomicOrdering::SeqCst);
-                let selection = reexport_selection();
-                let hash = active_model_set_hash_with_cargo_graph(
-                    std::slice::from_ref(&selection),
-                    &[],
-                    &crate::hash::HashSet::default(),
+        let _producer = analyzer
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models()
+            .begin_activation();
+        let outcome = catalog
+            .with_activation_publication(|receipt| {
+                acquire_with_resolution(
+                    receipt,
+                    analyzer,
+                    catalog,
+                    None,
+                    request,
                     Some(graph),
-                );
-                SemanticModelResolutionOutcome::Ready(resolved_active_models_fixture(
-                    hash,
-                    vec![Arc::new(selection.active)],
-                ))
-            },
-        );
+                    None,
+                    RuntimeArtifactPublication::default(),
+                    &[],
+                    &CancellationToken::default(),
+                    None,
+                    || {
+                        resolves.fetch_add(1, AtomicOrdering::SeqCst);
+                        let selection = reexport_selection();
+                        let hash = active_model_set_hash_with_cargo_graph(
+                            std::slice::from_ref(&selection),
+                            &[],
+                            &crate::hash::HashSet::default(),
+                            Some(graph),
+                        );
+                        SemanticModelResolutionOutcome::Ready(resolved_active_models_fixture(
+                            hash,
+                            vec![Arc::new(selection.active)],
+                        ))
+                    },
+                )
+            })
+            .unwrap()
+            .unwrap();
         let SemanticModelRuntimeOutcome::Ready { active, .. } = outcome else {
             panic!("activation must be ready: {outcome:?}");
         };
@@ -9802,29 +14085,40 @@ mod graph_identity_memo_tests {
     #[test]
     fn unfinished_resolution_is_not_remembered() {
         let analyzer = MultiAnalyzer::default();
+        let _producer = analyzer
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models()
+            .begin_activation();
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
         let resolves = AtomicUsize::new(0);
         let graph = graph("sqlx-core@1");
         let request = request(vec![evidence()]);
         for expected in 1..=2 {
-            let outcome = acquire_with_resolution(
-                &analyzer,
-                &catalog,
-                None,
-                &request,
-                Some(&graph),
-                None,
-                RuntimeArtifactPublication::default(),
-                &[],
-                &CancellationToken::default(),
-                None,
-                || {
-                    resolves.fetch_add(1, AtomicOrdering::SeqCst);
-                    SemanticModelResolutionOutcome::Cancelled(
-                        SemanticModelActivationReport::default(),
+            let outcome = catalog
+                .with_activation_publication(|receipt| {
+                    acquire_with_resolution(
+                        receipt,
+                        &analyzer,
+                        &catalog,
+                        None,
+                        &request,
+                        Some(&graph),
+                        None,
+                        RuntimeArtifactPublication::default(),
+                        &[],
+                        &CancellationToken::default(),
+                        None,
+                        || {
+                            resolves.fetch_add(1, AtomicOrdering::SeqCst);
+                            SemanticModelResolutionOutcome::Cancelled(
+                                SemanticModelActivationReport::default(),
+                            )
+                        },
                     )
-                },
-            );
+                })
+                .unwrap()
+                .unwrap();
             assert!(matches!(outcome, SemanticModelRuntimeOutcome::Cancelled(_)));
             assert_eq!(resolves.load(AtomicOrdering::SeqCst), expected);
         }
@@ -9835,10 +14129,15 @@ mod graph_identity_memo_tests {
         "#9559: preparation failure records and carried copies exceeded activation memory limits"
     )]
     fn preparation_failures_respect_activation_memory_limit() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::dependency::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::{
             DependencyPreparationFailureCause, RecordedPreparationFailure, ResolvedDependency,
         };
         let analyzer = MultiAnalyzer::default();
+        let _producer = analyzer
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models()
+            .begin_activation();
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
         let mut request = request(vec![]);
         request.limits.max_retained_bytes = 1024;
@@ -9850,36 +14149,51 @@ mod graph_identity_memo_tests {
                 vec![],
             ),
             cause: DependencyPreparationFailureCause::ProducerFailed,
-            inputs: brokk_bifrost_semantic::analyzer::semantic_model::dependency::PreparationFailureInputs::Bound(vec![]),
+            inputs: brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::PreparationFailureInputs::Bound(vec![]),
         };
-        let outcome = acquire_with_resolution(
-            &analyzer,
-            &catalog,
-            None,
-            &request,
-            None,
-            None,
-            RuntimeArtifactPublication::default(),
-            &[failure],
-            &CancellationToken::default(),
-            None,
-            || {
-                SemanticModelResolutionOutcome::Ready(resolved_active_models_fixture(
-                    "same-active-set",
-                    vec![],
-                ))
-            },
-        );
-        assert!(
-            matches!(outcome, SemanticModelRuntimeOutcome::Unavailable(_)),
-            "{outcome:?}"
+        let failure_for_attempt = failure.clone();
+        let outcome = catalog
+            .with_activation_publication(|receipt| {
+                acquire_with_resolution(
+                    receipt,
+                    &analyzer,
+                    &catalog,
+                    None,
+                    &request,
+                    None,
+                    None,
+                    RuntimeArtifactPublication::default(),
+                    &[failure],
+                    &CancellationToken::default(),
+                    None,
+                    || {
+                        SemanticModelResolutionOutcome::Ready(resolved_active_models_fixture(
+                            "same-active-set",
+                            vec![],
+                        ))
+                    },
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let SemanticModelRuntimeOutcome::Unavailable(report) = outcome else {
+            panic!("preparation failures must exceed the retained budget: {outcome:?}");
+        };
+        let mut attempted = resolved_active_models_fixture("same-active-set", vec![]);
+        attempted.set_preparation_failures(vec![failure_for_attempt]);
+        assert_eq!(
+            report.retained_bytes,
+            attempted.retained_bytes(),
+            "the refusal reports the exact attempted total: {report:#?}"
         );
     }
 
     #[test]
-    #[hardwon("#9559: repaired preparation must miss the activation cache and clear old failures")]
-    fn repaired_preparation_misses_activation_cache() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::dependency::{
+    #[hardwon(
+        "#15478: an incomplete activation's report omitted the retained bytes it added after construction"
+    )]
+    fn incomplete_report_states_the_activation_retained_total() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::{
             DependencyPreparationFailureCause, RecordedPreparationFailure, ResolvedDependency,
         };
         let analyzer = MultiAnalyzer::default();
@@ -9893,33 +14207,107 @@ mod graph_identity_memo_tests {
                 vec![],
             ),
             cause: DependencyPreparationFailureCause::ProducerFailed,
-            inputs: brokk_bifrost_semantic::analyzer::semantic_model::dependency::PreparationFailureInputs::Bound(vec![]),
+            inputs: brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::PreparationFailureInputs::Bound(vec![]),
+        };
+        let fixture = resolved_active_models_fixture("same-active-set", vec![]);
+        let base = fixture.retained_bytes();
+        let _producer = analyzer
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models()
+            .begin_activation();
+        let outcome = catalog
+            .with_activation_publication(|receipt| {
+                acquire_with_resolution(
+                    receipt,
+                    &analyzer,
+                    &catalog,
+                    None,
+                    &request,
+                    None,
+                    None,
+                    RuntimeArtifactPublication::default(),
+                    std::slice::from_ref(&failure),
+                    &CancellationToken::default(),
+                    None,
+                    || SemanticModelResolutionOutcome::Incomplete {
+                        usable: Some(fixture.clone()),
+                        report: fixture.activation_report().clone(),
+                    },
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let SemanticModelRuntimeOutcome::Incomplete {
+            usable: Some(active),
+            report,
+        } = outcome
+        else {
+            panic!("expected a usable incomplete activation: {outcome:?}");
+        };
+        assert!(active.retained_bytes() > base);
+        assert_eq!(report.retained_bytes, active.retained_bytes());
+        assert_eq!(
+            active.activation_report().retained_bytes,
+            active.retained_bytes()
+        );
+    }
+
+    #[test]
+    #[hardwon("#9559: repaired preparation must miss the activation cache and clear old failures")]
+    fn repaired_preparation_misses_activation_cache() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::{
+            DependencyPreparationFailureCause, RecordedPreparationFailure, ResolvedDependency,
+        };
+        let analyzer = MultiAnalyzer::default();
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let request = request(vec![]);
+        let failure = RecordedPreparationFailure {
+            dependency: ResolvedDependency::undeclared_scope(
+                "dependency".into(),
+                evidence(),
+                vec![],
+                vec![],
+            ),
+            cause: DependencyPreparationFailureCause::ProducerFailed,
+            inputs: brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::PreparationFailureInputs::Bound(vec![]),
         };
         let resolves = AtomicUsize::new(0);
         for (failures, expected_resolves) in [(vec![failure], 1), (vec![], 2), (vec![], 2)] {
-            let outcome = acquire_with_resolution(
-                &analyzer,
-                &catalog,
-                None,
-                &request,
-                None,
-                None,
-                RuntimeArtifactPublication::default(),
-                &failures,
-                &CancellationToken::default(),
-                None,
-                || {
-                    resolves.fetch_add(1, AtomicOrdering::SeqCst);
-                    SemanticModelResolutionOutcome::Ready(resolved_active_models_fixture(
-                        "same-active-set",
-                        vec![],
-                    ))
-                },
-            );
+            let _producer = analyzer
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models()
+                .begin_activation();
+            let outcome = catalog
+                .with_activation_publication(|receipt| {
+                    acquire_with_resolution(
+                        receipt,
+                        &analyzer,
+                        &catalog,
+                        None,
+                        &request,
+                        None,
+                        None,
+                        RuntimeArtifactPublication::default(),
+                        &failures,
+                        &CancellationToken::default(),
+                        None,
+                        || {
+                            resolves.fetch_add(1, AtomicOrdering::SeqCst);
+                            SemanticModelResolutionOutcome::Ready(resolved_active_models_fixture(
+                                "same-active-set",
+                                vec![],
+                            ))
+                        },
+                    )
+                })
+                .unwrap()
+                .unwrap();
             let SemanticModelRuntimeOutcome::Ready { active, .. } = outcome else {
                 panic!("activation must be ready: {outcome:?}");
             };
-            assert_eq!(active.preparation_failures, failures);
+            assert_eq!(active.preparation_failures(), failures);
             assert_eq!(active.active_model_set_hash(), "same-active-set");
             assert_eq!(resolves.load(AtomicOrdering::SeqCst), expected_resolves);
         }
@@ -9935,71 +14323,93 @@ mod graph_identity_memo_tests {
 
     #[test]
     #[hardwon("#13182: a stored no_models status hid active models from an earlier publication")]
-    fn a_stored_complete_status_must_match_the_served_publication() {
-        use crate::analyzer::AnalyzerQueryScope;
+    fn unchanged_subset_keeps_complete_status_with_the_served_models() {
         use crate::analyzer::semantic_model::{
             SemanticModelActivationInput, SemanticModelActivationRead, SemanticModelOverlayStatus,
         };
-        let stored = |status: &SemanticModelOverlayStatus, analyzer: &dyn IAnalyzer| {
-            SemanticModelActivationRead::reduce(SemanticModelActivationInput::Stored {
-                status,
-                analyzer,
-            })
+        use crate::analyzer::{AnalyzerConfig, DependencyPackWorkspaceContext, WorkspaceAnalyzer};
+        let root = tempfile::tempdir().unwrap();
+        let delegate = crate::analyzer::packs_document::tests::CatalogWorkspace {
+            project: Arc::new(crate::TestProject::new(root.path(), Language::Java)),
+            language: Language::Java,
+            index: None,
+            definitions: vec![],
+            complete_symbol_index: false,
         };
-        let analyzer = MultiAnalyzer::default();
-
-        // An analyzer that serves no publication.
-        let read = stored(&SemanticModelOverlayStatus::Ready, &analyzer);
-        assert!(
-            matches!(
-                read.status(),
-                SemanticModelOverlayStatus::Unavailable { .. }
-            ),
-            "{:?}",
-            read.status()
-        );
-        let read = stored(&SemanticModelOverlayStatus::NoModels, &analyzer);
-        assert_eq!(read.status(), &SemanticModelOverlayStatus::NoModels);
-
-        // The analyzer still serves an earlier publication with active models,
-        // and a later activation that published nothing stored `no_models`.
+        let workspace = WorkspaceAnalyzer::Multi(Box::new(MultiAnalyzer::new(BTreeMap::from([(
+            Language::Java,
+            crate::analyzer::multi_analyzer::AnalyzerDelegate::new(delegate),
+        )]))));
         let selection = procedure_selection(
             "test.stored-status",
             false,
             EvidenceRank::VersionedCoordinate,
         );
+        let active = Arc::new(resolved_active_models_fixture(
+            "test:stored-status",
+            vec![Arc::new(selection.active)],
+        ));
         let served = Arc::new(ActiveSemanticModelSnapshot::new(
-            Arc::new(resolved_active_models_fixture(
-                "test:stored-status",
-                vec![Arc::new(selection.active)],
-            )),
+            Arc::clone(&active),
             None,
             None,
             None,
             Arc::new(HashMap::default()),
             None,
         ));
-        let _served = AnalyzerQueryScope::with_active_semantic_model_snapshot(
-            &analyzer,
-            Some(Arc::clone(&served)),
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        {
+            let _producer = cache.begin_activation();
+            let mut staged = cache.published.lock().unwrap().data.clone();
+            staged.snapshot = Some(Arc::clone(&served));
+            cache.published.lock().unwrap().staged = Some(staged);
+            let outcome = SemanticModelRuntimeOutcome::Ready {
+                active,
+                snapshot: Arc::clone(&served),
+                lifecycle: SemanticModelRuntimeLifecycle::Built,
+            };
+            cache
+                .complete_activation_result(SemanticModelActivationRead::reduce(
+                    SemanticModelActivationInput::Runtime {
+                        ecosystems: &[],
+                        runtime: Some(&outcome),
+                    },
+                ))
+                .unwrap();
+        }
+        let before = workspace.current_semantic_model_activation_read().unwrap();
+        assert_eq!(before.status(), &SemanticModelOverlayStatus::Ready);
+        assert!(!before.active_models().unwrap().shards().is_empty());
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = request(vec![]);
+        let cancellation = CancellationToken::default();
+        let outcome = workspace.refresh_selected_dependency_packs(
+            &AnalyzerConfig::default(),
+            &[crate::analyzer::DependencyPackEcosystem::Jvm],
+            DependencyPackWorkspaceContext {
+                catalog: &catalog,
+                persistence: None,
+                activation: &request,
+                limits: Default::default(),
+                cancellation: &cancellation,
+            },
         );
-        let read = stored(&SemanticModelOverlayStatus::NoModels, &analyzer);
-        assert!(
-            matches!(
-                read.status(),
-                SemanticModelOverlayStatus::Unavailable { .. }
-            ),
-            "{:?}",
-            read.status()
-        );
-        assert!(!read.is_model_complete());
-        assert!(
-            read.snapshot()
-                .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &served)),
-            "the answer keeps the publication the analyzer serves"
-        );
-        let read = stored(&SemanticModelOverlayStatus::Ready, &analyzer);
-        assert_eq!(read.status(), &SemanticModelOverlayStatus::Ready);
+        assert!(outcome.runtime.is_none());
+        let after = workspace.current_semantic_model_activation_read().unwrap();
+        assert!(before.same_activation(&after));
+        assert_eq!(after.status(), &SemanticModelOverlayStatus::Ready);
+        assert!(Arc::ptr_eq(after.snapshot().unwrap(), &served));
+        assert!(Arc::ptr_eq(
+            &workspace
+                .analyzer()
+                .active_semantic_model_snapshot()
+                .unwrap(),
+            &served
+        ));
     }
 }
 
@@ -10011,7 +14421,11 @@ mod assumed_toolchain_tests {
     use serde_json::json;
     use std::cell::{Cell, RefCell};
 
-    fn pack(id: &str, version: &str, activation: serde_json::Value) -> serde_json::Value {
+    pub(super) fn pack(
+        id: &str,
+        version: &str,
+        activation: serde_json::Value,
+    ) -> serde_json::Value {
         json!({
             "schema_version": 2, "pack_id": id, "version": version,
             "producer": {"name": "test-only", "version": "1.0.0"},
@@ -10027,6 +14441,89 @@ mod assumed_toolchain_tests {
                 }], "members": [], "relations": []
             }}]
         })
+    }
+
+    #[test]
+    #[hardwon("#14377: a real uncached nonempty activation keeps missing declarations unavailable")]
+    fn uncached_nonempty_activation_returns_ready_without_an_overlay() {
+        use crate::analyzer::IAnalyzer;
+        use crate::analyzer::packs_document::tests::CatalogWorkspace;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("lib.rs"), "pub fn subject() {}\n").unwrap();
+        let analyzer = CatalogWorkspace {
+            project: Arc::new(
+                crate::TestProject::from_root_with_inferred_languages(root.path()).unwrap(),
+            ),
+            language: Language::Rust,
+            index: None,
+            definitions: Vec::new(),
+            complete_symbol_index: false,
+        };
+        assert!(analyzer.snapshot_caches().is_none());
+        let source = pack(
+            "test.uncached",
+            "1.0.0",
+            json!([{"package":{"name":"app"}}]),
+        );
+        let compiled = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        catalog
+            .register_session_pack(
+                &compiled,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "test-only uncached activation".into(),
+                },
+            )
+            .unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            approximate_standard_libraries: vec![],
+            evidence: vec![SemanticModelActivationEvidence {
+                authored_block: None,
+                language: "rust".into(),
+                ecosystem: "cargo".into(),
+                package: Some(CatalogCoordinate {
+                    name: "app".into(),
+                    version: Some(Version::new(0, 1, 0)),
+                }),
+                toolchain: Some(CatalogCoordinate {
+                    name: "rust".into(),
+                    version: Some(Version::parse("1.100.0-nightly").unwrap()),
+                }),
+                module: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: vec![],
+            }],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let (outcome, read) = acquire_active_semantic_models_with_read(
+            &analyzer,
+            &catalog,
+            None,
+            &request,
+            &CancellationToken::default(),
+        );
+        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = outcome else {
+            panic!("nonempty acquisition must succeed")
+        };
+        assert!(!snapshot.active_models().shards().is_empty());
+        assert!(snapshot.semantic_model_overlay().is_none());
+        assert_eq!(read.status(), &SemanticModelOverlayStatus::Ready);
+        assert!(matches!(
+            read.overlay_read(),
+            SemanticModelOverlayRead::Unavailable(_)
+        ));
     }
 
     /// This inventory is deliberately test-only: a host pin, not a pack label,
@@ -10133,6 +14630,7 @@ mod assumed_toolchain_tests {
             host_activation: HostActivationContext::library_none(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             evidence: vec![SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 toolchain: Some(CatalogCoordinate {
@@ -10360,6 +14858,7 @@ mod assumed_toolchain_tests {
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "rust".into(),
                     ecosystem: "cargo".into(),
                     package: None,
@@ -10375,7 +14874,7 @@ mod assumed_toolchain_tests {
                 }],
                 approximate_standard_libraries: vec![ApproximateSemanticModelExpectation {
                     pinned_release: None,
-                reasons: brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons::only(brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReason::TargetUnknown),
+                reasons: brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReasons::only(brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReason::TargetUnknown),
                     language: "rust".into(),
                     ecosystem: "cargo".into(),
                     selection: ApproximateStandardLibrarySelection::Pack("test.stdlib".into()),
@@ -10403,8 +14902,8 @@ mod assumed_toolchain_tests {
                 assert_eq!(
                     active.and_then(|active| active.shards().first().map(|shard| shard.approximation)),
                     Some(Some(
-                        brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons::only(
-                            brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReason::TargetUnknown,
+                        brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReasons::only(
+                            brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReason::TargetUnknown,
                         )
                     )),
                     "bound={bound}, version={version}, target={target:?}"
@@ -10558,13 +15057,14 @@ mod assumed_toolchain_tests {
                 bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
                 approximate_standard_libraries: vec![ApproximateSemanticModelExpectation {
                     pinned_release: None,
-                reasons: brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons::only(brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReason::TargetUnknown),
+                reasons: brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReasons::only(brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReason::TargetUnknown),
                     language: "rust".into(),
                     ecosystem: "cargo".into(),
                     selection: ApproximateStandardLibrarySelection::Pack("test.stdlib".into()),
                     toolchain: Some("rust".into()),
                 }],
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "rust".into(),
                     ecosystem: "cargo".into(),
                     package: Some(CatalogCoordinate {
@@ -10649,7 +15149,10 @@ mod assumed_toolchain_tests {
                 _ => panic!("{case}: {result:#?}"),
             };
             assert_eq!(
-                active.report.phase_measurements.catalog_sql_statements,
+                active
+                    .activation_report()
+                    .phase_measurements
+                    .catalog_sql_statements,
                 catalog.sql_statement_count().saturating_sub(sql_start),
                 "all catalog work must be reported, including choosing the stdlib assumption"
             );
@@ -10658,7 +15161,7 @@ mod assumed_toolchain_tests {
                 .iter()
                 .find(|shard| shard.manifest.pack_id == "test.companion");
             assert_eq!(
-                active.report.loaded_shards,
+                active.activation_report().loaded_shards,
                 load_counts.borrow().values().sum::<usize>()
                     - usize::from(case == "transient-load"),
                 "the report accounts for every successful hydration"
@@ -10734,7 +15237,7 @@ mod assumed_toolchain_tests {
                 );
                 assert!(
                     active
-                        .report
+                        .activation_report()
                         .explanations
                         .iter()
                         .filter(|explanation| explanation.pack_id.as_deref()
@@ -10750,11 +15253,17 @@ mod assumed_toolchain_tests {
                         .rust_artifact_approximation
                         .is_some()
                 );
-                assert!(active.report.explanations.iter().any(|explanation| {
-                    explanation.pack_id.as_deref() == Some("test.blocked-artifact")
-                        && explanation.status
-                            == SemanticModelActivationStatus::ApproximateDistributedBlocked
-                }));
+                assert!(
+                    active
+                        .activation_report()
+                        .explanations
+                        .iter()
+                        .any(|explanation| {
+                            explanation.pack_id.as_deref() == Some("test.blocked-artifact")
+                                && explanation.status
+                                    == SemanticModelActivationStatus::ApproximateDistributedBlocked
+                        })
+                );
             } else if matches!(case, "no-stdlib" | "no-companion") {
                 assert!(companion.is_none(), "{case}: {result:#?}");
             } else {
@@ -10771,14 +15280,17 @@ mod assumed_toolchain_tests {
 }
 
 fn preparation_failures_digest(
-    failures: &[brokk_bifrost_semantic::analyzer::semantic_model::dependency::RecordedPreparationFailure],
+    failures: &[brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::RecordedPreparationFailure],
 ) -> String {
     crate::analyzer::canonical_hash::lower_hex_string(
-        &brokk_bifrost_semantic::analyzer::semantic_model::dependency::preparation_failures_digest(
+        &brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::preparation_failures_digest(
             failures,
         ),
     )
 }
+
+#[cfg(test)]
+mod selection_reference_model;
 
 #[cfg(test)]
 mod activation_read_tests {
@@ -10790,6 +15302,5152 @@ mod activation_read_tests {
     use crate::analyzer::{
         AnalyzerConfig, DependencyPackEcosystem, DependencyPackEcosystemOutcome,
     };
+
+    #[test]
+    fn deferred_python_runtime_token_rejects_superseded_same_snapshot() {
+        use crate::analyzer::store::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
+        use brokk_bifrost_store_api::python_runtime::PythonRuntimeAcquisitionId;
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let cache = SemanticModelRuntimeCache::new(&budget);
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("a".repeat(64)),
+            lang: "python".into(),
+            generation: GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        let publication = |id| PythonRuntimePublication {
+            acquisition_id: PythonRuntimeAcquisitionId::from_raw(id),
+            snapshot: snapshot.clone(),
+            evidence_digest: [id as u8; 32],
+        };
+        cache.arm_deferred_python_runtime(publication(1));
+        let old = cache.pending_python_runtime_token(&snapshot).unwrap();
+        cache.published.lock().unwrap().bump_publication_seq();
+        cache.arm_deferred_python_runtime(publication(2));
+        let current = cache.pending_python_runtime_token(&snapshot).unwrap();
+        assert_ne!(old, current);
+        assert!(!cache.complete_deferred_python_runtime(&snapshot, old));
+        assert!(!cache.retire_deferred_python_runtime(&snapshot, old));
+        assert_eq!(cache.pending_python_runtime_token(&snapshot), Some(current));
+        assert!(cache.retire_deferred_python_runtime(&snapshot, current));
+        let retired = cache
+            .pending_runtime_recovery()
+            .flatten()
+            .expect("failed publication is retained for recovery");
+        assert_eq!(
+            retired.acquisition_id,
+            PythonRuntimeAcquisitionId::from_raw(2)
+        );
+    }
+
+    #[test]
+    fn deferred_python_runtime_survives_cancelled_activation_progress() {
+        use crate::analyzer::store::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
+        use brokk_bifrost_store_api::python_runtime::PythonRuntimeAcquisitionId;
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let cache = SemanticModelRuntimeCache::new(&budget);
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("b".repeat(64)),
+            lang: "python".into(),
+            generation: GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        let publication = PythonRuntimePublication {
+            acquisition_id: PythonRuntimeAcquisitionId::from_raw(7),
+            snapshot: snapshot.clone(),
+            evidence_digest: [7; 32],
+        };
+        cache.arm_deferred_python_runtime(publication);
+        let token = cache.pending_python_runtime_token(&snapshot).unwrap();
+        let (_guard, previous) = cache.begin_activation_with_previous(false);
+        assert!(cache.publish_activation_progress(SemanticModelActivationRead::pending(None)));
+        assert!(cache.restore_cancelled_activation(previous));
+        assert_eq!(cache.pending_python_runtime_token(&snapshot), Some(token));
+        assert!(cache.retire_deferred_python_runtime(&snapshot, token));
+        assert_eq!(
+            cache
+                .pending_runtime_recovery()
+                .flatten()
+                .unwrap()
+                .acquisition_id,
+            PythonRuntimeAcquisitionId::from_raw(7)
+        );
+    }
+
+    pub(super) fn guard_fixture_pack(
+        id: &str,
+    ) -> crate::analyzer::semantic_model::CompiledSemanticModelPack {
+        let mut source = super::assumed_toolchain_tests::pack(id, "1.0.0", serde_json::json!([{}]));
+        source["compatibility"]["toolchains"] = serde_json::json!([]);
+        crate::test_support::compile_semantic_pack_fixture(serde_json::to_vec(&source).unwrap())
+    }
+
+    pub(super) fn guard_fixture_request() -> SemanticModelActivationRequest {
+        let mut request = empty_selection_request();
+        request.evidence.push(SemanticModelActivationEvidence {
+            authored_block: None,
+            language: "rust".into(),
+            ecosystem: "cargo".into(),
+            package: None,
+            module: None,
+            toolchain: None,
+            target: Some("rust".into()),
+            configuration: None,
+            verified_raw_artifacts: vec![],
+            production_input_digest: None,
+        });
+        request
+    }
+
+    pub(super) fn guard_fixture_catalog(id: &str) -> SemanticPackCatalog {
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        catalog
+            .register_session_pack(
+                &guard_fixture_pack(id),
+                &super::super::SessionPackSource {
+                    kind: super::super::SessionPackSourceKind::Embedded,
+                    source_id: id.into(),
+                },
+            )
+            .unwrap();
+        catalog
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18625: prepared Python runtime publication committed after the host source image moved during preparation"
+    )]
+    fn python_commit_rechecks_host_source_witness() {
+        use crate::analyzer::packs_document::{
+            ActivationCurrentness, CurrentnessUnknown, CurrentnessWitness,
+            with_workspace_activation_lock,
+        };
+        use crate::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+        use crate::analyzer::store::{WorkspaceId, WorkspaceSnapshots};
+        use crate::analyzer::workspace::{
+            DependencyPackActivationOutcome, DependencyPackWorkspaceContext,
+            PreparedDependencyRuntime, PythonRuntimeSelectionChange, WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_store::analyzer::store::python_runtime::test_support::empty_python_snapshot;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct Probe {
+            moved: AtomicBool,
+            observations: AtomicUsize,
+        }
+        impl ActivationCurrentness for Probe {
+            fn observe(&self) -> Result<Option<CurrentnessWitness>, CurrentnessUnknown> {
+                self.observations.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(CurrentnessWitness(
+                    if self.moved.load(Ordering::SeqCst) {
+                        "b"
+                    } else {
+                        "a"
+                    }
+                    .into(),
+                )))
+            }
+        }
+        for moved in [true, false] {
+            let workspace = WorkspaceAnalyzer::Multi(Box::default());
+            let catalog = guard_fixture_catalog("test.python-witness");
+            let probe = Arc::new(Probe {
+                moved: AtomicBool::new(false),
+                observations: AtomicUsize::new(0),
+            });
+            with_workspace_activation_lock(&workspace, probe.clone(), || {
+                let request = guard_fixture_request();
+                let cancellation = CancellationToken::default();
+                let (ready, read) = acquire_active_semantic_models_with_read(
+                    workspace.analyzer(),
+                    &catalog,
+                    None,
+                    &request,
+                    &cancellation,
+                );
+                assert!(matches!(ready, SemanticModelRuntimeOutcome::Ready { .. }));
+                let cache = workspace
+                    .analyzer()
+                    .snapshot_caches()
+                    .unwrap()
+                    .semantic_models();
+                let prior_cache = cache.snapshot();
+                let store = Arc::new(
+                    brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+                );
+                let base = empty_python_snapshot(&store, &WorkspaceId("1".repeat(64)), "test");
+                let snapshots = Arc::new(arc_swap::ArcSwap::from_pointee(
+                    [("python".into(), base.clone())]
+                        .into_iter()
+                        .collect::<WorkspaceSnapshots>(),
+                ));
+                let before_snapshots = snapshots.load_full();
+                let before_active = store.semantic_pack_active_set().unwrap();
+                let prepared = PreparedDependencyRuntime {
+                    store: store.clone(),
+                    snapshots: snapshots.clone(),
+                    incarnation: store
+                        .capture_workspace_projection_incarnation(&base)
+                        .unwrap(),
+                    base_snapshot: base,
+                    selection: PythonRuntimeSelectionChange::Select {
+                        evidence_digest: [9; 32],
+                        configuration: WorkspaceConfigurationInput::new(
+                            ".bifrost/runtime-test".into(),
+                            b"runtime".to_vec().into_boxed_slice(),
+                        ),
+                        environments: vec![],
+                    },
+                    reconcile: Box::new(|_| Ok(())),
+                };
+                let mut outcome = DependencyPackActivationOutcome {
+                    ecosystems: vec![],
+                    runtime: Some(ready),
+                    diagnostic_refresh_required: true,
+                };
+                let context = DependencyPackWorkspaceContext {
+                    catalog: &catalog,
+                    persistence: None,
+                    activation: &request,
+                    limits: Default::default(),
+                    cancellation: &cancellation,
+                };
+                let transaction = workspace.begin_semantic_model_activation();
+                let prior_source = cache.selected_catalog_source();
+                let prior_capability = cache.selected_catalog_capability();
+                let prior_read = cache.current_activation_read().unwrap();
+                let prior_data_charge = cache
+                    .published
+                    .lock()
+                    .unwrap()
+                    .data
+                    ._metadata_charge
+                    .clone()
+                    .unwrap();
+                let prior_settled = cache
+                    .published
+                    .lock()
+                    .unwrap()
+                    .data
+                    .settled_read
+                    .clone()
+                    .unwrap();
+                let staged_source = crate::analyzer::packs_document::SelectedCatalogSource::runtime(
+                    &catalog,
+                    &request,
+                    None,
+                    None,
+                    workspace.retention_budget(),
+                );
+                cache.stage_catalog_source(staged_source.clone()).unwrap();
+                let SemanticModelRuntimeOutcome::Ready { active, .. } =
+                    outcome.runtime.as_ref().unwrap()
+                else {
+                    unreachable!()
+                };
+                cache
+                    .publish_overlay(
+                        workspace.analyzer(),
+                        OverlayActivation {
+                            request: &request,
+                            rust_cargo_graph: None,
+                        },
+                        active,
+                        None,
+                        RuntimeArtifactPublication::default(),
+                        &cancellation,
+                    )
+                    .unwrap();
+                {
+                    let published = cache.published.lock().unwrap();
+                    assert!(!Arc::ptr_eq(
+                        published
+                            .staged
+                            .as_ref()
+                            .unwrap()
+                            ._metadata_charge
+                            .as_ref()
+                            .unwrap(),
+                        &prior_data_charge,
+                    ));
+                    assert!(Arc::ptr_eq(
+                        published.staged_catalog_source.as_ref().unwrap(),
+                        &staged_source
+                    ));
+                    assert!(!Arc::ptr_eq(prior_source.as_ref().unwrap(), &staged_source));
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                *cache.python_commit_admitted.lock().unwrap() = Some(tx);
+                let count = probe.observations.load(Ordering::SeqCst);
+                probe.moved.store(moved, Ordering::SeqCst);
+                let committed = catalog
+                    .with_activation_publication(|receipt| {
+                        transaction.commit_dependency_python_runtime(
+                            receipt,
+                            &context,
+                            prepared,
+                            read,
+                            workspace.analyzer().workspace_content_identity(),
+                            &mut outcome,
+                        )
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert!(probe.observations.load(Ordering::SeqCst) > count);
+                assert_eq!(committed, !moved);
+                if moved {
+                    let Some(SemanticModelRuntimeOutcome::Unavailable(report)) = &outcome.runtime
+                    else {
+                        panic!("expected stale unavailable: {:?}", outcome.runtime)
+                    };
+                    assert!(
+                        format!("{report:?}").contains(
+                            "analyzer generation changed during semantic-model activation"
+                        )
+                    );
+                    assert!(!outcome.diagnostic_refresh_required);
+                    assert!(rx.try_recv().is_err());
+                    assert!(Arc::ptr_eq(&before_snapshots, &snapshots.load_full()));
+                    assert_eq!(store.semantic_pack_active_set().unwrap(), before_active);
+                    let same_arc = |a: Option<&Arc<_>>, b: Option<&Arc<_>>| match (a, b) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    assert!(same_arc(
+                        prior_source.as_ref(),
+                        cache.selected_catalog_source().as_ref()
+                    ));
+                    assert!(
+                        match (&prior_capability, cache.selected_catalog_capability()) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, &b),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                    );
+                    assert!(prior_read.same_activation(&cache.current_activation_read().unwrap()));
+                    let published = cache.published.lock().unwrap();
+                    assert!(
+                        prior_settled
+                            .same_activation(published.data.settled_read.as_ref().unwrap())
+                    );
+                    assert!(Arc::ptr_eq(
+                        published.data._metadata_charge.as_ref().unwrap(),
+                        &prior_data_charge
+                    ));
+                    assert!(published.staged.is_none());
+                    assert!(published.staged_catalog_source.is_none());
+                    assert!(published.staged_catalog_capability.is_none());
+                    drop(published);
+                    assert!(match (prior_cache, cache.snapshot()) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+                        (None, None) => true,
+                        _ => false,
+                    });
+                } else {
+                    assert!(rx.try_recv().is_ok());
+                    assert!(!Arc::ptr_eq(&before_snapshots, &snapshots.load_full()));
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17513: retry discarded the owned catalog capability and left a Ready selection unreplayable"
+    )]
+    fn retry_restages_owned_catalog_capability_for_direct_and_release_selection() {
+        use super::super::catalog::publication_scopes_opened_for_test;
+        use crate::analyzer::{
+            packs_document::{
+                WorkspaceActivationSources, WorkspaceActivationUpdateSource,
+                activate_selected_workspace_semantic_sources_in_catalog_for_release,
+            },
+            workspace::{DependencyPackPublicationKind, WorkspaceAnalyzer},
+        };
+        for direct in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let delegate = crate::analyzer::packs_document::tests::CatalogWorkspace {
+                project: Arc::new(crate::TestProject::new(root.path(), Language::Java)),
+                language: Language::Java,
+                index: None,
+                definitions: Vec::new(),
+                complete_symbol_index: false,
+            };
+            let workspace = WorkspaceAnalyzer::Multi(Box::new(
+                crate::analyzer::MultiAnalyzer::new(std::collections::BTreeMap::from([(
+                    Language::Java,
+                    crate::analyzer::multi_analyzer::AnalyzerDelegate::new(delegate),
+                )])),
+            ));
+            let (catalog, _) = super::super::catalog::go_extraction_support_22::install_fixture();
+            let catalog = Arc::new(catalog);
+            let request = guard_fixture_request();
+            let config = AnalyzerConfig::default();
+            let token = CancellationToken::default();
+            let transaction = workspace.begin_semantic_model_activation();
+            let sources = WorkspaceActivationSources {
+                catalog_root: catalog.root(),
+                workspace_model_root: None,
+                config: None,
+                intrinsic_shipped_models: false,
+            };
+            if !direct {
+                transaction
+                    .ensure_workspace_source(
+                        &catalog,
+                        &config,
+                        sources,
+                        &request.evidence,
+                        &request.release_selection,
+                        &DependencyPackEcosystem::ALL,
+                        DependencyPackPublicationKind::Full,
+                    )
+                    .unwrap();
+                transaction
+                    .retain_catalog_capability(Arc::new(
+                        WorkspaceActivationUpdateSource::new(
+                            Arc::clone(&catalog),
+                            vec![],
+                            None,
+                            workspace.retention_budget(),
+                        )
+                        .unwrap(),
+                    ))
+                    .unwrap();
+            }
+            let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observed = Arc::clone(&changed);
+            let path = catalog.root().join("catalog.db");
+            before_catalog_publication_for_test(workspace.analyzer(), move || {
+                let writer = rusqlite::Connection::open(&path).unwrap();
+                assert!(
+                    writer
+                        .execute(
+                            "UPDATE catalog_sources SET source_id = source_id || '-foreign'",
+                            []
+                        )
+                        .unwrap()
+                        > 0
+                );
+                observed.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let before = publication_scopes_opened_for_test();
+            if direct {
+                assert!(matches!(
+                    transaction
+                        .selection_token()
+                        .acquire_active_semantic_models(
+                            Arc::clone(&catalog),
+                            None,
+                            &request,
+                            &token
+                        ),
+                    SemanticModelRuntimeOutcome::Ready { .. }
+                ));
+            } else {
+                let result = activate_selected_workspace_semantic_sources_in_catalog_for_release(
+                    &transaction,
+                    &config,
+                    &catalog,
+                    sources,
+                    &request.evidence,
+                    &request.release_selection,
+                    &token,
+                    &DependencyPackEcosystem::ALL,
+                    None,
+                )
+                .unwrap()
+                .expect("nonempty evidence activates");
+                assert!(
+                    matches!(
+                        result.outcome.runtime,
+                        Some(SemanticModelRuntimeOutcome::Ready { .. })
+                    ),
+                    "release outcome: {:?}",
+                    result.outcome
+                );
+            }
+            assert!(changed.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(
+                publication_scopes_opened_for_test() >= before + 2,
+                "a fresh receipt must be opened"
+            );
+            assert!(
+                workspace.selected_catalog_capability().is_some(),
+                "direct={direct}: Ready must retain its catalog capability"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17513: a pre-commit Python catalog conflict was converted to a terminal activation outcome"
+    )]
+    fn python_precommit_catalog_conflict_is_returned_for_retry() {
+        use crate::analyzer::store::{WorkspaceId, WorkspaceSnapshots};
+        use crate::analyzer::workspace::{
+            DependencyPackWorkspaceContext, PreparedDependencyRuntime,
+            PythonRuntimeSelectionChange, WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_store::analyzer::store::python_runtime::test_support::empty_python_snapshot;
+        let (catalog, _) = super::super::catalog::go_extraction_support_22::install_fixture();
+        let writer = rusqlite::Connection::open(catalog.root().join("catalog.db")).unwrap();
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let request = guard_fixture_request();
+        let cancellation = CancellationToken::default();
+        let (ready, read) = acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &cancellation,
+        );
+        assert!(matches!(ready, SemanticModelRuntimeOutcome::Ready { .. }));
+        let store = Arc::new(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+        );
+        let base = empty_python_snapshot(&store, &WorkspaceId("1".repeat(64)), "test");
+        let snapshots = Arc::new(arc_swap::ArcSwap::from_pointee(
+            [("python".into(), base.clone())]
+                .into_iter()
+                .collect::<WorkspaceSnapshots>(),
+        ));
+        let prepared = PreparedDependencyRuntime {
+            store: store.clone(),
+            snapshots,
+            incarnation: store
+                .capture_workspace_projection_incarnation(&base)
+                .unwrap(),
+            base_snapshot: base,
+            selection: PythonRuntimeSelectionChange::Withdraw,
+            reconcile: Box::new(|_| Ok(())),
+        };
+        let mut outcome = crate::analyzer::DependencyPackActivationOutcome {
+            ecosystems: vec![],
+            runtime: Some(ready),
+            diagnostic_refresh_required: true,
+        };
+        let context = DependencyPackWorkspaceContext {
+            catalog: &catalog,
+            persistence: None,
+            activation: &request,
+            limits: Default::default(),
+            cancellation: &cancellation,
+        };
+        let transaction = workspace.begin_semantic_model_activation();
+        catalog
+            .with_activation_publication(|receipt| {
+                assert!(
+                    writer
+                        .execute(
+                            "UPDATE catalog_packs SET last_used_at = COALESCE(last_used_at, 0) + 1",
+                            []
+                        )
+                        .unwrap()
+                        > 0
+                );
+                assert!(matches!(
+                    transaction.commit_dependency_python_runtime(
+                        receipt,
+                        &context,
+                        prepared,
+                        read,
+                        workspace.analyzer().workspace_content_identity(),
+                        &mut outcome
+                    ),
+                    Err(super::super::CatalogError::ConcurrentCatalogChange)
+                ));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn queued_raw_acquisition_samples_catalog_after_previous_producer() {
+        use crate::analyzer::WorkspaceAnalyzer;
+
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let catalog = guard_fixture_catalog("test.queued-raw-catalog");
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let producer = cache.begin_activation();
+        let (queued, registered) = std::sync::mpsc::channel();
+        *cache.admission_observer.lock().unwrap() =
+            Some(Arc::new(move || queued.send(()).unwrap()));
+        std::thread::scope(|scope| {
+            let attempt = scope.spawn(|| {
+                acquire_active_semantic_models(
+                    workspace.analyzer(),
+                    &catalog,
+                    None,
+                    &guard_fixture_request(),
+                    &CancellationToken::default(),
+                )
+            });
+            registered.recv().unwrap();
+            catalog
+                .register_session_pack(
+                    &guard_fixture_pack("test.previous-producer-model"),
+                    &super::super::SessionPackSource {
+                        kind: super::super::SessionPackSourceKind::Embedded,
+                        source_id: "test.previous-producer-model".into(),
+                    },
+                )
+                .unwrap();
+            drop(producer);
+            assert!(matches!(
+                attempt.join().unwrap(),
+                SemanticModelRuntimeOutcome::Ready { .. }
+            ));
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15021: Python store publication needs retained preparation until its exact generation is mirrored"
+    )]
+    fn python_commit_retains_preparation_then_mirrors_returned_generation() {
+        use crate::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+        use crate::analyzer::store::{WorkspaceId, WorkspaceSnapshots};
+        use crate::analyzer::workspace::{PreparedDependencyRuntime, WorkspaceAnalyzer};
+        use brokk_bifrost_store::analyzer::store::python_runtime::test_support::empty_python_snapshot;
+        let root = tempfile::tempdir().unwrap();
+        let catalog = SemanticPackCatalog::open(
+            &root.path().join("catalog"),
+            super::super::CatalogOpenMode::ReadWrite,
+            Default::default(),
+        )
+        .unwrap();
+        catalog
+            .install(
+                &guard_fixture_pack("test.python-publication-generation"),
+                &super::super::DurablePackSource {
+                    kind: super::super::DurablePackSourceKind::PreShipped,
+                    source_id: "test.python-publication-generation".into(),
+                },
+            )
+            .unwrap();
+        let store = Arc::new(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
+                &root.path().join("store.sqlite"),
+            )
+            .unwrap(),
+        );
+        store.replace_semantic_pack_active_set(&[]).unwrap();
+        catalog
+            .publish_mirror("scope", store.as_ref(), None)
+            .unwrap();
+        let base = empty_python_snapshot(&store, &WorkspaceId("1".repeat(64)), "test");
+        let snapshots = Arc::new(arc_swap::ArcSwap::from_pointee(
+            [("python".into(), base.clone())]
+                .into_iter()
+                .collect::<WorkspaceSnapshots>(),
+        ));
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let token = CancellationToken::default();
+        let (ready, read) = acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &guard_fixture_request(),
+            &token,
+        );
+        let SemanticModelRuntimeOutcome::Ready {
+            active, snapshot, ..
+        } = ready
+        else {
+            panic!("expected fixture selection")
+        };
+        let desired = catalog
+            .prepare_workspace_active_set("scope", store.as_ref(), &active_model_members(&active))
+            .unwrap();
+        let attempt = catalog
+            .prepare_activation_publication("scope", &desired)
+            .unwrap();
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let _producer = cache.begin_activation();
+        let prepared = PreparedDependencyRuntime {
+            store: store.clone(),
+            snapshots,
+            incarnation: store
+                .capture_workspace_projection_incarnation(&base)
+                .unwrap(),
+            base_snapshot: base,
+            selection: crate::analyzer::workspace::PythonRuntimeSelectionChange::Select {
+                evidence_digest: [8; 32],
+                configuration: WorkspaceConfigurationInput::new(
+                    ".bifrost/runtime-test".into(),
+                    b"runtime".to_vec().into_boxed_slice(),
+                ),
+                environments: vec![],
+            },
+            reconcile: Box::new(|_| Ok(())),
+        };
+        let result = catalog.with_activation_publication(|receipt| {
+            cache.complete_prepared_python_runtime(receipt, &catalog, prepared, &snapshot, read, &token, Some(desired), Some(attempt.not_after), |_, committed| {
+                let committed = committed.expect("Python Store committed a model generation");
+                let count: i64 = catalog.connection.lock().unwrap().query_row("SELECT count(*) FROM catalog_activation_prepared WHERE scope_id='scope'", [], |r| r.get(0)).unwrap();
+                assert_eq!(count, committed.active_set.members.len() as i64);
+                assert!(matches!(catalog.workspace_activation_generation("scope", store.as_ref()), Err(super::super::CatalogError::ActivationGenerationPending)));
+                catalog.publish_mirror("scope", store.as_ref(), Some(attempt))?;
+                assert_eq!(catalog.workspace_activation_generation("scope", store.as_ref()).unwrap(), Some(committed));
+                Ok(())
+            })
+        }).unwrap();
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15021: refused Python publication left its preparation as a permanent GC root"
+    )]
+    fn refused_python_publication_releases_preparation_before_store_commit() {
+        use crate::analyzer::semantic_model::SemanticModelActivationPersistence;
+        use crate::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+        use crate::analyzer::store::{WorkspaceId, WorkspaceSnapshots};
+        use crate::analyzer::workspace::{
+            DependencyPackActivationOutcome, DependencyPackWorkspaceContext,
+            PreparedDependencyRuntime, PythonRuntimeSelectionChange, WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_store::analyzer::store::python_runtime::test_support::empty_python_snapshot;
+
+        let root = tempfile::tempdir().unwrap();
+        let catalog = SemanticPackCatalog::open(
+            &root.path().join("catalog"),
+            super::super::CatalogOpenMode::ReadWrite,
+            Default::default(),
+        )
+        .unwrap();
+        catalog
+            .install(
+                &guard_fixture_pack("test.python-refused-preparation"),
+                &super::super::DurablePackSource {
+                    kind: super::super::DurablePackSourceKind::PreShipped,
+                    source_id: "test.python-refused-preparation".into(),
+                },
+            )
+            .unwrap();
+        let store = Arc::new(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
+                &root.path().join("store.sqlite"),
+            )
+            .unwrap(),
+        );
+        let store_api: Arc<crate::analyzer::store::AnalyzerStore> = store.clone();
+        let initial = store.replace_semantic_pack_active_set(&[]).unwrap();
+        catalog
+            .publish_mirror("scope", store.as_ref(), None)
+            .unwrap();
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let request = guard_fixture_request();
+        let cancellation = CancellationToken::default();
+        let (ready, read) = acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &cancellation,
+        );
+        let SemanticModelRuntimeOutcome::Ready { active, .. } = &ready else {
+            panic!("expected fixture selection")
+        };
+        assert!(!active_model_members(active).is_empty());
+        let base = empty_python_snapshot(&store, &WorkspaceId("1".repeat(64)), "test");
+        let snapshots = Arc::new(arc_swap::ArcSwap::from_pointee(
+            [("python".into(), base.clone())]
+                .into_iter()
+                .collect::<WorkspaceSnapshots>(),
+        ));
+        let prepared = PreparedDependencyRuntime {
+            store: store_api.clone(),
+            snapshots,
+            incarnation: store
+                .capture_workspace_projection_incarnation(&base)
+                .unwrap(),
+            base_snapshot: base,
+            selection: PythonRuntimeSelectionChange::Select {
+                evidence_digest: [9; 32],
+                configuration: WorkspaceConfigurationInput::new(
+                    ".bifrost/runtime-test".into(),
+                    b"runtime".to_vec().into_boxed_slice(),
+                ),
+                environments: vec![],
+            },
+            reconcile: Box::new(|_| Ok(())),
+        };
+        let mut outcome = DependencyPackActivationOutcome {
+            ecosystems: vec![],
+            runtime: Some(ready),
+            diagnostic_refresh_required: true,
+        };
+        let context = DependencyPackWorkspaceContext {
+            catalog: &catalog,
+            persistence: Some(SemanticModelActivationPersistence {
+                scope_id: "scope",
+                store: &store_api,
+            }),
+            activation: &request,
+            limits: Default::default(),
+            cancellation: &cancellation,
+        };
+        let transaction = workspace.begin_semantic_model_activation();
+        cancellation.cancel();
+        let result = catalog
+            .with_activation_publication(|receipt| {
+                transaction.commit_dependency_python_runtime(
+                    receipt,
+                    &context,
+                    prepared,
+                    read,
+                    workspace.analyzer().workspace_content_identity(),
+                    &mut outcome,
+                )
+            })
+            .unwrap();
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(store.semantic_pack_active_set().unwrap(), Some(initial));
+        let prepared_rows: i64 = catalog
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM catalog_activation_prepared WHERE scope_id='scope'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(prepared_rows, 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a crash after Python publication must leave one authoritative model set"
+    )]
+    fn python_commit_reopens_with_one_store_selection_before_catalog_mirror() {
+        use crate::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+        use crate::analyzer::store::{WorkspaceId, WorkspaceSnapshots};
+        use crate::analyzer::workspace::{PreparedDependencyRuntime, WorkspaceAnalyzer};
+        use brokk_bifrost_store::analyzer::store::python_runtime::test_support::empty_python_snapshot;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("store.sqlite");
+        let catalog_path = root.path().join("catalog");
+        let catalog = SemanticPackCatalog::open(
+            &catalog_path,
+            super::super::CatalogOpenMode::ReadWrite,
+            Default::default(),
+        )
+        .unwrap();
+        catalog
+            .install(
+                &guard_fixture_pack("test.python-durable-selection"),
+                &super::super::DurablePackSource {
+                    kind: super::super::DurablePackSourceKind::PreShipped,
+                    source_id: "test.python-durable-selection".into(),
+                },
+            )
+            .unwrap();
+        let store = Arc::new(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(&db).unwrap(),
+        );
+        let old = store.replace_semantic_pack_active_set(&[]).unwrap();
+        let base = empty_python_snapshot(&store, &WorkspaceId("1".repeat(64)), "test");
+        let snapshots = Arc::new(arc_swap::ArcSwap::from_pointee(
+            [("python".into(), base.clone())]
+                .into_iter()
+                .collect::<WorkspaceSnapshots>(),
+        ));
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let request = guard_fixture_request();
+        let token = CancellationToken::default();
+        let (ready, read) = acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &token,
+        );
+        let SemanticModelRuntimeOutcome::Ready {
+            active, snapshot, ..
+        } = ready
+        else {
+            panic!("resolved durable model fixture");
+        };
+        let scope = "test-python-durable";
+        let desired = catalog
+            .prepare_workspace_active_set(scope, store.as_ref(), &active_model_members(&active))
+            .unwrap();
+        assert_ne!(old.active_set, desired);
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let producer = cache.begin_activation();
+        let prepare = || PreparedDependencyRuntime {
+            store: store.clone(),
+            snapshots: Arc::clone(&snapshots),
+            incarnation: store
+                .capture_workspace_projection_incarnation(&base)
+                .unwrap(),
+            base_snapshot: base.clone(),
+            selection: crate::analyzer::workspace::PythonRuntimeSelectionChange::Select {
+                evidence_digest: [9; 32],
+                configuration: WorkspaceConfigurationInput::new(
+                    ".bifrost/runtime-test".into(),
+                    b"runtime-b".to_vec().into_boxed_slice(),
+                ),
+                environments: vec![],
+            },
+            reconcile: Box::new(|_| Ok(())),
+        };
+        let refused = catalog
+            .with_activation_publication(|receipt| {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            catalog
+                                .install(
+                                    &guard_fixture_pack("test.concurrent-durable-model"),
+                                    &super::super::DurablePackSource {
+                                        kind: super::super::DurablePackSourceKind::PreShipped,
+                                        source_id: "test.concurrent-durable-model".into(),
+                                    },
+                                )
+                                .unwrap();
+                        })
+                        .join()
+                        .unwrap()
+                });
+                cache.complete_prepared_python_runtime(
+                    receipt,
+                    &catalog,
+                    prepare(),
+                    &snapshot,
+                    read.clone(),
+                    &token,
+                    Some(desired.clone()),
+                    None,
+                    |_, _| panic!("a refused commit cannot run effects"),
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            refused,
+            Err(PreparedPythonRuntimeFailure::PreCommitRefused(
+                super::super::CatalogError::ActivationBindingConflict { .. },
+            ))
+        ));
+        assert_eq!(
+            store.semantic_pack_active_set().unwrap().as_ref(),
+            Some(&old)
+        );
+        assert_eq!(snapshots.load().get("python"), Some(&base));
+        let attempt = catalog
+            .prepare_activation_publication(scope, &desired)
+            .unwrap();
+        let prepared_before: i64 = catalog
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM catalog_activation_prepared WHERE scope_id=?1",
+                [scope],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(prepared_before, desired.members.len() as i64);
+        let result = catalog
+            .with_activation_publication(|receipt| {
+                cache.complete_prepared_python_runtime(
+                    receipt,
+                    &catalog,
+                    prepare(),
+                    &snapshot,
+                    read,
+                    &token,
+                    Some(desired.clone()),
+                    Some(attempt.not_after),
+                    |_, committed| {
+                        assert!(committed.is_some());
+                        let pending = cache.capture_activation_read();
+                        assert!(matches!(
+                            pending.status(),
+                            SemanticModelOverlayStatus::Pending { .. }
+                        ));
+                        assert!(pending.snapshot().is_none());
+                        Err(super::super::CatalogError::Integrity(
+                            "test stop before catalog mirror".into(),
+                        ))
+                    },
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(PreparedPythonRuntimeFailure::Settled { .. })
+        ));
+        let proof = cache.pending_runtime_recovery().unwrap().unwrap();
+        drop(producer);
+        drop(workspace);
+        drop(catalog);
+        drop(store);
+
+        let store =
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(&db).unwrap();
+        let catalog = SemanticPackCatalog::open(
+            &catalog_path,
+            super::super::CatalogOpenMode::ReadWrite,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(proof.snapshot.revision, base.revision + 1);
+        assert!(store.matches_python_runtime_recovery(&proof).unwrap());
+        assert_eq!(
+            store
+                .semantic_pack_active_set()
+                .unwrap()
+                .map(|p| p.active_set)
+                .as_ref(),
+            Some(&desired)
+        );
+        assert_eq!(
+            catalog
+                .reconcile_workspace_active_set(scope, &store)
+                .unwrap()
+                .map(|p| p.active_set),
+            Some(desired)
+        );
+    }
+
+    #[test]
+    fn recipe_reader_waits_for_leaf_python_commit() {
+        use crate::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+        use crate::analyzer::store::{WorkspaceId, WorkspaceSnapshots};
+        use crate::analyzer::workspace::{PreparedDependencyRuntime, WorkspaceAnalyzer};
+        use brokk_bifrost_store::analyzer::store::python_runtime::test_support::empty_python_snapshot;
+
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let catalog = guard_fixture_catalog("test.python-commit-reader");
+        let live = CancellationToken::default();
+        let (initial, read) = acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &guard_fixture_request(),
+            &live,
+        );
+        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = initial else {
+            panic!("the prior selection must be available");
+        };
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let source = cache.selected_catalog_source().unwrap();
+        let store = Arc::new(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+        );
+        let base = empty_python_snapshot(&store, &WorkspaceId("2".repeat(64)), "test");
+        let snapshots = Arc::new(arc_swap::ArcSwap::from_pointee(
+            [("python".into(), base.clone())]
+                .into_iter()
+                .collect::<WorkspaceSnapshots>(),
+        ));
+        let _producer = cache.begin_activation();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+        *cache.python_commit_admitted.lock().unwrap() = Some(admitted_tx);
+        let reconciles = std::cell::Cell::new(0);
+        std::thread::scope(|scope| {
+            let writer = Arc::clone(&store);
+            scope.spawn(move || {
+                writer.conn.execute(move |_| {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+            });
+            held_rx.recv().unwrap();
+            let catalog_connection = &catalog.connection;
+            let reader = scope.spawn(move || {
+                let admission = admitted_rx.recv();
+                let held = matches!(
+                    cache.published.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                let catalog_held = matches!(
+                    catalog_connection.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                release_tx.send(()).unwrap();
+                admission.unwrap();
+                assert!(held);
+                assert!(
+                    catalog_held,
+                    "a same-handle writer must wait for the Store commit"
+                );
+                cache.operation_catalog_source().unwrap()
+            });
+            let result = catalog
+                .with_activation_publication(|receipt| {
+                    cache.complete_prepared_python_runtime(
+                        receipt,
+                        &catalog,
+                        PreparedDependencyRuntime {
+                            store: store.clone(),
+                            snapshots: Arc::clone(&snapshots),
+                            incarnation: store
+                                .capture_workspace_projection_incarnation(&base)
+                                .unwrap(),
+                            base_snapshot: base.clone(),
+                            selection:
+                                crate::analyzer::workspace::PythonRuntimeSelectionChange::Select {
+                                    evidence_digest: [7; 32],
+                                    configuration: WorkspaceConfigurationInput::new(
+                                        ".bifrost/runtime-test".into(),
+                                        b"reader".to_vec().into_boxed_slice(),
+                                    ),
+                                    environments: vec![],
+                                },
+                            reconcile: Box::new(|_| {
+                                reconciles.set(reconciles.get() + 1);
+                                Ok(())
+                            }),
+                        },
+                        &snapshot,
+                        read,
+                        &live,
+                        None,
+                        None,
+                        |_, _| Ok(()),
+                    )
+                })
+                .unwrap();
+            let Ok((read, snapshot)) = result else {
+                panic!("provider commit must succeed");
+            };
+            let publication = snapshot.python_runtime().unwrap();
+            assert_eq!(publication.snapshot.revision, base.revision + 1);
+            assert_eq!(read.snapshot().unwrap().python_runtime(), Some(publication));
+            assert!(
+                cache
+                    .pending_python_runtime_token(&publication.snapshot)
+                    .is_some()
+            );
+            assert_eq!(reconciles.get(), 1);
+            assert!(Arc::ptr_eq(&reader.join().unwrap(), &source));
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: partial Python runtime commit must retire the owner and hand off only matching durable evidence"
+    )]
+    fn partial_python_runtime_failure_retires_and_guards_one_recovery() {
+        use crate::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+        use crate::analyzer::store::{WorkspaceId, WorkspaceSnapshots};
+        use crate::analyzer::workspace::{PreparedDependencyRuntime, WorkspaceAnalyzer};
+        use brokk_bifrost_store::analyzer::store::python_runtime::test_support::empty_python_snapshot;
+
+        for (fail_cas, verify_recipe) in [(true, true), (false, false)] {
+            let workspace = WorkspaceAnalyzer::Multi(Box::default());
+            let catalog = guard_fixture_catalog("test.python-recovery");
+            let live = CancellationToken::default();
+            let (initial, initial_read) = acquire_active_semantic_models_with_read(
+                workspace.analyzer(),
+                &catalog,
+                None,
+                &guard_fixture_request(),
+                &live,
+            );
+            let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = initial else {
+                panic!("the prior selection must be available");
+            };
+            let cache = workspace
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models();
+            let selected_source = cache.selected_catalog_source().unwrap();
+            let store = Arc::new(
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+            );
+            let base = empty_python_snapshot(&store, &WorkspaceId("3".repeat(64)), "test");
+            let mut selected = base.clone();
+            if fail_cas {
+                selected.revision += 10;
+            }
+            let snapshots = Arc::new(arc_swap::ArcSwap::from_pointee(
+                [("python".into(), selected)]
+                    .into_iter()
+                    .collect::<WorkspaceSnapshots>(),
+            ));
+            let _producer = cache.begin_activation();
+            let result = catalog
+                .with_activation_publication(|receipt| {
+                    cache.complete_prepared_python_runtime(
+                        receipt,
+                        &catalog,
+                        PreparedDependencyRuntime {
+                            store: store.clone(),
+                            snapshots: Arc::clone(&snapshots),
+                            incarnation: store
+                                .capture_workspace_projection_incarnation(&base)
+                                .unwrap(),
+                            base_snapshot: base.clone(),
+                            selection:
+                                crate::analyzer::workspace::PythonRuntimeSelectionChange::Select {
+                                    evidence_digest: [42; 32],
+                                    configuration: WorkspaceConfigurationInput::new(
+                                        ".bifrost/runtime-test".into(),
+                                        b"provider".to_vec().into_boxed_slice(),
+                                    ),
+                                    environments: vec![],
+                                },
+                            reconcile: Box::new(|_| {
+                                Err(crate::analyzer::store::StoreError::new(
+                                    "test reconciliation I/O",
+                                ))
+                            }),
+                        },
+                        &snapshot,
+                        initial_read.clone(),
+                        &live,
+                        None,
+                        None,
+                        |_, _| Ok(()),
+                    )
+                })
+                .unwrap();
+            let Err(PreparedPythonRuntimeFailure::Settled { read, error }) = result else {
+                panic!("an admitted partial commit must return settled failure");
+            };
+            assert_eq!(error.to_string().contains("snapshot moved"), fail_cas);
+            assert!(read.snapshot().is_none());
+            let observed = cache.activation_observation();
+            assert!(observed.admission_closed);
+            assert!(observed.read.unwrap().same_activation(&read));
+
+            let publication = cache.pending_runtime_recovery().unwrap().unwrap();
+            assert_eq!(publication.snapshot.revision, base.revision + 1);
+            assert!(store.matches_python_runtime_recovery(&publication).unwrap());
+            let mut mismatch = publication.clone();
+            mismatch.evidence_digest[0] ^= 1;
+            assert!(!store.matches_python_runtime_recovery(&mismatch).unwrap());
+
+            let next = SemanticModelRuntimeCache::default();
+            next.mark_successor_unarmed();
+            let verified =
+                verify_recipe.then(
+                    || crate::analyzer::workspace::VerifiedPythonRuntimeRecovery {
+                        publication,
+                        expected_source: Some(Arc::clone(&selected_source)),
+                        rebound_source: Some(Arc::clone(&selected_source)),
+                        rebuilt_store: store.clone(),
+                    },
+                );
+            cache.retire_and_handoff_catalog_selection_with_runtime_verification(&next, verified);
+            assert!(cache.pending_runtime_recovery().is_none());
+            assert_eq!(
+                next.selected_catalog_source()
+                    .is_some_and(|source| Arc::ptr_eq(&source, &selected_source)),
+                verify_recipe,
+            );
+            let duplicate = SemanticModelRuntimeCache::default();
+            cache.retire_and_handoff_catalog_selection_to(&duplicate);
+            assert!(duplicate.selected_catalog_source().is_none());
+        }
+    }
+
+    /// One owner and Store for a sequence of Python provider commits.
+    struct PythonCommitFixture {
+        workspace: crate::analyzer::workspace::WorkspaceAnalyzer,
+        catalog: SemanticPackCatalog,
+        live: CancellationToken,
+        store: Arc<AnalyzerStore>,
+        snapshots: Arc<arc_swap::ArcSwap<crate::analyzer::store::WorkspaceSnapshots>>,
+    }
+
+    struct PythonCommit {
+        prepared_identity: crate::analyzer::semantic::StableDigest,
+        result: Result<
+            (
+                super::super::SemanticModelActivationRead,
+                Arc<ActiveSemanticModelSnapshot>,
+            ),
+            PreparedPythonRuntimeFailure,
+        >,
+    }
+
+    impl PythonCommitFixture {
+        fn new(pack_id: &str) -> Self {
+            use crate::analyzer::store::{WorkspaceId, WorkspaceSnapshots};
+            use brokk_bifrost_store::analyzer::store::python_runtime::test_support::empty_python_snapshot;
+
+            let store = Arc::new(
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+            );
+            let base = empty_python_snapshot(&store, &WorkspaceId("5".repeat(64)), "test");
+            Self {
+                workspace: crate::analyzer::workspace::WorkspaceAnalyzer::Multi(Box::default()),
+                catalog: guard_fixture_catalog(pack_id),
+                live: CancellationToken::default(),
+                store,
+                snapshots: Arc::new(arc_swap::ArcSwap::from_pointee(
+                    [("python".into(), base)]
+                        .into_iter()
+                        .collect::<WorkspaceSnapshots>(),
+                )),
+            }
+        }
+
+        fn cache(&self) -> &SemanticModelRuntimeCache {
+            self.workspace
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models()
+        }
+
+        /// Select the provider with this evidence on the Store's current head,
+        /// as `commit_dependency_python_runtime` does for one activation.
+        fn commit(
+            &self,
+            evidence: u8,
+            reconcile: crate::analyzer::workspace::PythonRuntimeReconciliation<'_>,
+            post_commit: impl FnOnce(&CancellationToken) -> Result<(), super::super::CatalogError>,
+        ) -> PythonCommit {
+            use crate::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+            use crate::analyzer::workspace::PreparedDependencyRuntime;
+
+            let (initial, read) = acquire_active_semantic_models_with_read(
+                self.workspace.analyzer(),
+                &self.catalog,
+                None,
+                &guard_fixture_request(),
+                &self.live,
+            );
+            let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = initial else {
+                panic!("the fixture selection must be available");
+            };
+            let base = self.snapshots.load().get("python").unwrap().clone();
+            let cache = self.cache();
+            let _producer = cache.begin_activation();
+            let result = self
+                .catalog
+                .with_activation_publication(|receipt| {
+                    cache.complete_prepared_python_runtime(
+                        receipt,
+                        &self.catalog,
+                        PreparedDependencyRuntime {
+                            store: Arc::clone(&self.store),
+                            snapshots: Arc::clone(&self.snapshots),
+                            incarnation: self
+                                .store
+                                .capture_workspace_projection_incarnation(&base)
+                                .unwrap(),
+                            base_snapshot: base.clone(),
+                            selection:
+                                crate::analyzer::workspace::PythonRuntimeSelectionChange::Select {
+                                    evidence_digest: [evidence; 32],
+                                    configuration: WorkspaceConfigurationInput::new(
+                                        ".bifrost/runtime-test".into(),
+                                        vec![evidence].into_boxed_slice(),
+                                    ),
+                                    environments: vec![],
+                                },
+                            reconcile,
+                        },
+                        &snapshot,
+                        read,
+                        &self.live,
+                        None,
+                        None,
+                        |cancellation, _| post_commit(cancellation),
+                    )
+                })
+                .unwrap();
+            PythonCommit {
+                prepared_identity: snapshot.input_identity(),
+                result,
+            }
+        }
+    }
+
+    // Each provider commit raises the Store revision, and the identity hashes
+    // that revision. So equal evidence published at two revisions (A1, A2) is
+    // two inputs: A2 != A1 is the contract, not content-derived caching.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15303: the 7cea9e408c5 review found a committed snapshot kept the input identity of the provider it replaced"
+    )]
+    fn python_commit_identity_names_the_published_provider_and_revision() {
+        let fixture = PythonCommitFixture::new("test.python-identity");
+        let mut committed = Vec::new();
+        for evidence in [1, 2, 1] {
+            let commit = fixture.commit(evidence, Box::new(|_| Ok(())), |_| Ok(()));
+            let Ok((_, snapshot)) = commit.result else {
+                panic!("the provider commit must succeed");
+            };
+            let rebuilt = ActiveSemanticModelSnapshot::new(
+                Arc::clone(&snapshot.active_models),
+                snapshot.rust_cargo_graph.clone(),
+                snapshot.semantic_model_overlay.clone(),
+                snapshot.overlay_measurement,
+                Arc::clone(&snapshot.jdk_artifacts_by_configured_home),
+                snapshot.python_runtime.clone(),
+            );
+            assert_eq!(
+                snapshot.input_identity(),
+                rebuilt.input_identity(),
+                "the identity must name the provider the snapshot holds"
+            );
+            assert_ne!(
+                snapshot.input_identity(),
+                commit.prepared_identity,
+                "the commit replaced the prepared snapshot's provider"
+            );
+            committed.push(snapshot.input_identity());
+        }
+        let [a1, b, a2] = committed[..] else {
+            unreachable!()
+        };
+        assert_ne!(a1, b);
+        assert_ne!(b, a2);
+        assert_ne!(
+            a1, a2,
+            "equal evidence at another revision is another input"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15303: the 7cea9e408c5 review found a Python publication refused by owner retirement during post-commit work was reported Ready"
+    )]
+    fn python_publication_refused_by_retirement_after_commit_is_not_ready() {
+        for retire_in_reconcile in [false, true] {
+            let fixture = PythonCommitFixture::new("test.python-refused");
+            let cache = fixture.cache();
+            let commit = if retire_in_reconcile {
+                fixture.commit(
+                    7,
+                    Box::new(|_| {
+                        cache.retire_activation_producer();
+                        Ok(())
+                    }),
+                    |_| Ok(()),
+                )
+            } else {
+                fixture.commit(7, Box::new(|_| Ok(())), |_| {
+                    cache.retire_activation_producer();
+                    Ok(())
+                })
+            };
+            assert!(
+                matches!(
+                    commit.result,
+                    Err(PreparedPythonRuntimeFailure::Refused(
+                        super::super::CatalogError::Cancelled
+                    ))
+                ),
+                "retire_in_reconcile={retire_in_reconcile}"
+            );
+            assert!(cache.activation_retired());
+            let read = cache.capture_activation_read();
+            assert!(
+                !matches!(read.status(), SemanticModelOverlayStatus::Ready),
+                "retire_in_reconcile={retire_in_reconcile}: {:?}",
+                read.status()
+            );
+            assert!(read.snapshot().and_then(|s| s.python_runtime()).is_none());
+        }
+    }
+
+    // The provider commit reached the Store, then the owner retired, so the
+    // Store is ahead of every Read. A successor must not serve that commit
+    // without re-deriving it: the retired owner leaves no recovery receipt,
+    // refuses the handoff, and a successor's Read has no provider.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15303: the 7cea9e408c5 review asked whether a successor could serve a Python provider commit whose publication the retired owner refused"
+    )]
+    fn successor_never_serves_a_provider_commit_its_owner_refused() {
+        let fixture = PythonCommitFixture::new("test.python-refused-successor");
+        let cache = fixture.cache();
+        let base_revision = fixture.snapshots.load().get("python").unwrap().revision;
+        let commit = fixture.commit(9, Box::new(|_| Ok(())), |_| {
+            cache.retire_activation_producer();
+            Ok(())
+        });
+        assert!(matches!(
+            commit.result,
+            Err(PreparedPythonRuntimeFailure::Refused(
+                super::super::CatalogError::Cancelled
+            ))
+        ));
+        assert_eq!(
+            fixture.snapshots.load().get("python").unwrap().revision,
+            base_revision + 1,
+            "the Store holds the refused provider commit"
+        );
+        assert!(
+            cache.pending_runtime_recovery().is_none(),
+            "a refused publication leaves no recovery receipt to rebind from"
+        );
+
+        let next = SemanticModelRuntimeCache::default();
+        next.mark_successor_unarmed();
+        assert!(
+            !cache.retire_for_updated_successor(&next),
+            "a retired owner hands nothing to an updated successor"
+        );
+        cache.retire_and_handoff_catalog_selection_with_runtime_verification(&next, None);
+        assert!(next.snapshot().is_none());
+        assert!(
+            next.capture_activation_read()
+                .snapshot()
+                .and_then(|snapshot| snapshot.python_runtime())
+                .is_none()
+        );
+
+        // A rebuilt owner over the same Store derives its Read from its own
+        // activation, which carries no provider.
+        let rebuilt = crate::analyzer::workspace::WorkspaceAnalyzer::Multi(Box::default());
+        let (outcome, read) = acquire_active_semantic_models_with_read(
+            rebuilt.analyzer(),
+            &fixture.catalog,
+            None,
+            &guard_fixture_request(),
+            &fixture.live,
+        );
+        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = outcome else {
+            panic!("the rebuilt owner's selection must be available");
+        };
+        assert!(snapshot.python_runtime().is_none());
+        assert!(read.snapshot().unwrap().python_runtime().is_none());
+    }
+
+    #[test]
+    fn deliberate_close_wins_a_pending_runtime_retirement() {
+        let cache = SemanticModelRuntimeCache::default();
+        {
+            let mut published = cache.published.lock().unwrap();
+            published.lifecycle = ActivationOwnerLifecycle::Retiring(None);
+        }
+        assert!(cache.activation_observation().admission_closed);
+        assert_eq!(cache.pending_runtime_recovery(), Some(None));
+        cache.retire_activation_producer();
+        cache.finish_failed_runtime_retirement();
+        assert!(cache.worker_slot().is_closed());
+        assert!(cache.pending_runtime_recovery().is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a pre-cancelled raw operation opened a catalog receipt before producer admission"
+    )]
+    fn raw_precancellation_opens_no_catalog_receipt() {
+        use super::super::catalog::publication_scopes_opened_for_test;
+
+        let workspace = crate::analyzer::WorkspaceAnalyzer::Multi(Box::default());
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let scopes = publication_scopes_opened_for_test();
+        let (outcome, _) = acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &guard_fixture_request(),
+            &cancelled,
+        );
+        assert!(matches!(outcome, SemanticModelRuntimeOutcome::Cancelled(_)));
+        assert_eq!(publication_scopes_opened_for_test(), scopes);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: empty full or installed activation accepted a catalog registration outside its recipe"
+    )]
+    fn empty_prelude_catalog_movement_preserves_the_selected_read() {
+        use crate::analyzer::{WorkspaceAnalyzer, packs_document::*};
+
+        let mut failures = Vec::new();
+        for installed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let config = AnalyzerConfig::default();
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+                config.clone(),
+            )
+            .unwrap();
+            let a = guard_fixture_catalog("test.empty-read-a");
+            let b = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+            let live = CancellationToken::default();
+            let (ready, prior) = acquire_active_semantic_models_with_read(
+                workspace.analyzer(),
+                &a,
+                None,
+                &guard_fixture_request(),
+                &live,
+            );
+            assert!(matches!(ready, SemanticModelRuntimeOutcome::Ready { .. }));
+            let cache = workspace
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models();
+            let writer = Arc::clone(&b);
+            *cache.acquisition_observer.lock().unwrap() = Some((
+                "empty prelude",
+                Arc::new(move || {
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                writer
+                                    .register_session_pack(
+                                        &guard_fixture_pack("test.empty-read-b"),
+                                        &super::super::SessionPackSource {
+                                            kind: super::super::SessionPackSourceKind::Embedded,
+                                            source_id: "test.empty-read-b".into(),
+                                        },
+                                    )
+                                    .unwrap();
+                            })
+                            .join()
+                            .unwrap();
+                    });
+                }),
+            ));
+            let sources = WorkspaceActivationSources {
+                catalog_root: b.root(),
+                workspace_model_root: None,
+                config: None,
+                intrinsic_shipped_models: false,
+            };
+            let refused = if installed {
+                activate_installed_workspace_semantic_sources_in_catalog(
+                    &workspace,
+                    &config,
+                    &b,
+                    sources,
+                    &[],
+                    &live,
+                )
+                .map(|_| ())
+            } else {
+                activate_workspace_semantic_sources_in_catalog(
+                    &workspace,
+                    &config,
+                    &b,
+                    sources,
+                    &[],
+                    &live,
+                )
+                .map(|_| ())
+            };
+            let same_read = prior.same_activation(&cache.capture_activation_read());
+            if !matches!(
+                refused,
+                Err(WorkspaceActivationError::Catalog(
+                    super::super::CatalogError::ActivationBindingConflict { .. },
+                ))
+            ) || !same_read
+            {
+                failures.push(format!(
+                    "installed={installed}: {refused:?}, same Read={same_read}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: refused stale producers irreversibly bound authority before revision admission"
+    )]
+    fn stale_producer_cannot_bind_host_authority() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        let mut wrong = vec![];
+        for during_validation in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            let cache = workspace
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models();
+            let revision = workspace.semantic_model_activation_revision();
+            let catalog =
+                Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+            let mut refused_request = empty_selection_request();
+            refused_request.host_activation = super::super::HostActivationContext::from_inventory(
+                super::super::VerifiedFirstPartyReleaseInventory::compiled_default().unwrap(),
+                workspace.retention_budget(),
+            )
+            .unwrap();
+            if !during_validation {
+                workspace.request_semantic_model_activation();
+            }
+            let outcome = if during_validation {
+                let (at_tx, at_rx) = std::sync::mpsc::channel();
+                let (go_tx, go_rx) = std::sync::mpsc::channel();
+                let go_rx = std::sync::Mutex::new(go_rx);
+                let publication = Arc::clone(&cache.published);
+                *cache.acquisition_observer.lock().unwrap() = Some((
+                    "host validated",
+                    Arc::new(move || {
+                        assert!(
+                            publication.try_lock().is_ok(),
+                            "host validation callback must be outside L2"
+                        );
+                        at_tx.send(()).unwrap();
+                        go_rx.lock().unwrap().recv().unwrap();
+                    }),
+                ));
+                std::thread::scope(|threads| {
+                    let attempt = threads.spawn(|| {
+                        let transaction =
+                            workspace.begin_semantic_model_activation_at_revision(revision);
+                        transaction
+                            .selection_token()
+                            .acquire_active_semantic_models(
+                                Arc::clone(&catalog),
+                                None,
+                                &refused_request,
+                                &CancellationToken::default(),
+                            )
+                    });
+                    at_rx.recv().unwrap();
+                    cache.invalidate_dependency_pack_state(&[Language::Java]);
+                    go_tx.send(()).unwrap();
+                    attempt.join().unwrap()
+                })
+            } else {
+                let transaction = workspace.begin_semantic_model_activation_at_revision(revision);
+                transaction
+                    .selection_token()
+                    .acquire_active_semantic_models(
+                        Arc::clone(&catalog),
+                        None,
+                        &refused_request,
+                        &CancellationToken::default(),
+                    )
+            };
+            assert!(!matches!(
+                outcome,
+                SemanticModelRuntimeOutcome::Ready { .. }
+            ));
+            let SemanticModelRuntimeOutcome::Unavailable(report) = &outcome else {
+                panic!("stale host binding must return its typed refusal: {outcome:?}");
+            };
+            assert!(
+                report
+                    .explanations
+                    .iter()
+                    .any(|entry| entry.reason.contains("start a new activation transaction"))
+            );
+            let unset = workspace.analyzer().host_activation_context().is_none();
+            let intended = empty_selection_request();
+            let transaction = workspace.begin_semantic_model_activation_at_revision(
+                workspace.semantic_model_activation_revision(),
+            );
+            let live = transaction
+                .selection_token()
+                .acquire_active_semantic_models(
+                    Arc::clone(&catalog),
+                    None,
+                    &intended,
+                    &CancellationToken::default(),
+                );
+            if !unset || !matches!(live, SemanticModelRuntimeOutcome::Ready { .. }) {
+                wrong.push(format!(
+                    "during_validation={during_validation}: slot_unset={unset}, live_ready={}",
+                    matches!(live, SemanticModelRuntimeOutcome::Ready { .. })
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "refused authority poisoned the live owner: {wrong:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a failed candidate-limit resolution skipped the selected-catalog fence and committed another question"
+    )]
+    fn failed_resolution_preserves_the_catalog_read_fence() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let a = guard_fixture_catalog("test.failed-read-a");
+        let b = guard_fixture_catalog("test.failed-read-b1");
+        let live = CancellationToken::default();
+        let request = guard_fixture_request();
+        let (initial, before) = acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &a,
+            None,
+            &request,
+            &live,
+        );
+        assert!(matches!(initial, SemanticModelRuntimeOutcome::Ready { .. }));
+        assert_eq!(
+            before.status(),
+            &SemanticModelOverlayStatus::Ready,
+            "fixture must publish an actual model"
+        );
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let source = cache.selected_catalog_source().unwrap();
+        let snapshot = cache.snapshot().unwrap();
+        let mut limited = request.clone();
+        limited.limits.max_catalog_candidates = 1;
+        let control = resolve_active_semantic_models(&b, &limited, &live);
+        assert!(
+            matches!(control, SemanticModelResolutionOutcome::Ready(_)),
+            "one candidate fits: {control:?}"
+        );
+        let (at_tx, at_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        *cache.acquisition_observer.lock().unwrap() = Some((
+            "catalog sampled",
+            Arc::new(move || {
+                at_tx.send(()).unwrap();
+                go_rx.lock().unwrap().recv().unwrap();
+            }),
+        ));
+        std::thread::scope(|threads| {
+            let attempt = threads.spawn(|| {
+                acquire_active_semantic_models_with_read(
+                    workspace.analyzer(),
+                    &b,
+                    None,
+                    &limited,
+                    &live,
+                )
+            });
+            at_rx.recv().unwrap();
+            b.register_session_pack(
+                &guard_fixture_pack("test.failed-read-b2"),
+                &super::super::SessionPackSource {
+                    kind: super::super::SessionPackSourceKind::Embedded,
+                    source_id: "test.failed-read-b2".into(),
+                },
+            )
+            .unwrap();
+            go_tx.send(()).unwrap();
+            assert!(matches!(
+                attempt.join().unwrap().0,
+                SemanticModelRuntimeOutcome::Unavailable(_)
+            ));
+        });
+        assert!(
+            matches!(
+                resolve_active_semantic_models(&b, &limited, &live),
+                SemanticModelResolutionOutcome::Unavailable(_)
+            ),
+            "two candidates really exceed this request's limit"
+        );
+        assert!(
+            before.same_activation(&cache.capture_activation_read()),
+            "failed resolution must preserve A's Read"
+        );
+        assert!(Arc::ptr_eq(
+            &source,
+            &cache.selected_catalog_source().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&snapshot, &cache.snapshot().unwrap()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: #14817's input epoch must follow the accepted paired publication"
+    )]
+    fn paired_activation_epoch_changes_only_on_accepted_withdrawal() {
+        use brokk_bifrost_core::analyzer::project::analyzer_input_epoch;
+
+        use crate::analyzer::{WorkspaceAnalyzer, packs_document::*};
+
+        // The epoch is process-wide. Isolate this test even when the harness
+        // runs several unit tests inside one process rather than using nextest.
+        const ISOLATED: &str = "BIFROST_PAIRED_ACTIVATION_EPOCH_TEST";
+        if std::env::var_os(ISOLATED).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!(
+                        "{module}::paired_activation_epoch_changes_only_on_accepted_withdrawal"
+                    ),
+                ])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let config = AnalyzerConfig::default();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+            config.clone(),
+        )
+        .unwrap();
+        let a = guard_fixture_catalog("test.input-epoch-a");
+        let b = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        assert!(matches!(
+            acquire_active_semantic_models(
+                workspace.analyzer(),
+                &a,
+                None,
+                &guard_fixture_request(),
+                &CancellationToken::default(),
+            ),
+            SemanticModelRuntimeOutcome::Ready { .. },
+        ));
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let selected = cache.capture_activation_read();
+        assert!(selected.snapshot().is_some());
+        let epoch = analyzer_input_epoch();
+        let token = CancellationToken::default();
+        let stopping = token.clone();
+        *cache.acquisition_observer.lock().unwrap() =
+            Some(("empty prelude", Arc::new(move || stopping.cancel())));
+        let activate_b = |token: &CancellationToken| {
+            activate_workspace_semantic_sources_in_catalog(
+                &workspace,
+                &config,
+                &b,
+                WorkspaceActivationSources {
+                    catalog_root: root.path(),
+                    workspace_model_root: None,
+                    config: None,
+                    intrinsic_shipped_models: false,
+                },
+                &[],
+                token,
+            )
+        };
+        assert!(matches!(
+            activate_b(&token),
+            Err(WorkspaceActivationError::Catalog(
+                super::super::CatalogError::Cancelled
+            )),
+        ));
+        assert!(selected.same_activation(&cache.capture_activation_read()));
+        assert_eq!(analyzer_input_epoch(), epoch);
+
+        cache.acquisition_observer.lock().unwrap().take();
+        assert!(activate_b(&CancellationToken::default()).unwrap().is_none());
+        assert!(cache.capture_activation_read().snapshot().is_none());
+        assert_eq!(analyzer_input_epoch(), epoch + 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: cancellation during an empty prelude published NoModels over the previous selection"
+    )]
+    fn empty_prelude_cancellation_preserves_the_previous_selection() {
+        use crate::analyzer::{WorkspaceAnalyzer, packs_document::*};
+        let mut wrong = vec![];
+        for installed in [false, true] {
+            for deadline in [false, true] {
+                for model_free in [false, true] {
+                    let root = tempfile::tempdir().unwrap();
+                    let config = AnalyzerConfig::default();
+                    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                        Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+                        config.clone(),
+                    )
+                    .unwrap();
+                    let a = guard_fixture_catalog("test.empty-cancel-a");
+                    let b = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+                    if !model_free {
+                        let initial = acquire_active_semantic_models(
+                            workspace.analyzer(),
+                            &a,
+                            None,
+                            &guard_fixture_request(),
+                            &CancellationToken::default(),
+                        );
+                        assert!(matches!(initial, SemanticModelRuntimeOutcome::Ready { .. }));
+                    }
+                    let cache = workspace
+                        .analyzer()
+                        .snapshot_caches()
+                        .unwrap()
+                        .semantic_models();
+                    let before = cache.capture_activation_read();
+                    let snapshot = cache.snapshot();
+                    let token = if deadline {
+                        CancellationToken::default().with_timeout(std::time::Duration::from_secs(5))
+                    } else {
+                        CancellationToken::default()
+                    };
+                    let stopping = token.clone();
+                    *cache.acquisition_observer.lock().unwrap() = Some((
+                        "empty prelude",
+                        Arc::new(move || {
+                            if deadline {
+                                let lock = std::sync::Mutex::new(());
+                                let changed = std::sync::Condvar::new();
+                                let mut guard = lock.lock().unwrap();
+                                // A timed wait can return before its timeout
+                                // (Windows timer granularity), so wait until the
+                                // deadline has actually passed.
+                                while !stopping.is_cancelled() {
+                                    guard = changed
+                                        .wait_timeout(guard, stopping.remaining_time().unwrap())
+                                        .unwrap()
+                                        .0;
+                                }
+                            } else {
+                                stopping.cancel();
+                            }
+                        }),
+                    ));
+                    let sources = WorkspaceActivationSources {
+                        catalog_root: root.path(),
+                        workspace_model_root: None,
+                        config: None,
+                        intrinsic_shipped_models: false,
+                    };
+                    let result = if installed {
+                        activate_installed_workspace_semantic_sources_in_catalog(
+                            &workspace,
+                            &config,
+                            &b,
+                            sources,
+                            &[],
+                            &token,
+                        )
+                        .map(|_| ())
+                    } else {
+                        activate_workspace_semantic_sources_in_catalog(
+                            &workspace,
+                            &config,
+                            &b,
+                            sources,
+                            &[],
+                            &token,
+                        )
+                        .map(|_| ())
+                    };
+                    let cancelled = matches!(
+                        result,
+                        Err(WorkspaceActivationError::Catalog(
+                            super::super::CatalogError::Cancelled
+                        ))
+                    );
+                    let same_read = before.same_activation(&cache.capture_activation_read());
+                    let same_snapshot = match (&snapshot, cache.snapshot()) {
+                        (None, None) => true,
+                        (Some(before), Some(after)) => Arc::ptr_eq(before, &after),
+                        _ => false,
+                    };
+                    if !cancelled || !same_read || !same_snapshot {
+                        wrong.push(format!("installed={installed}, deadline={deadline}, model_free={model_free}: cancelled={cancelled} Read={same_read} snapshot={same_snapshot}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "cancelled empty selection changed publication: {wrong:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: transaction factories staged a recipe before the public immutable host setter was fenced"
+    )]
+    fn transaction_recipe_staging_already_owns_host_authority() {
+        use crate::analyzer::{
+            WorkspaceAnalyzer,
+            packs_document::{WorkspaceActivationError, WorkspaceActivationSources},
+            workspace::DependencyPackPublicationKind,
+        };
+        let mut wrong = vec![];
+        for kind in ["workspace", "legacy"] {
+            let root = tempfile::tempdir().unwrap();
+            let config = AnalyzerConfig::default();
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+                config.clone(),
+            )
+            .unwrap();
+            let cache = workspace
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models();
+            let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+            let approved = super::super::HostActivationContext::from_inventory(
+                super::super::VerifiedFirstPartyReleaseInventory::compiled_default().unwrap(),
+                workspace.retention_budget(),
+            )
+            .unwrap();
+            let transaction = workspace.begin_semantic_model_activation();
+            let sources = WorkspaceActivationSources {
+                catalog_root: root.path(),
+                workspace_model_root: None,
+                config: None,
+                intrinsic_shipped_models: false,
+            };
+            let mut request = empty_selection_request();
+            let setter_host = if kind == "workspace" {
+                transaction
+                    .ensure_workspace_source(
+                        &catalog,
+                        &config,
+                        sources,
+                        &[],
+                        &super::SemanticModelReleaseSelection::Unscoped,
+                        &[],
+                        DependencyPackPublicationKind::Full,
+                    )
+                    .unwrap();
+                approved
+            } else {
+                request.host_activation = approved;
+                transaction
+                    .record_explicit_workspace_selection(&catalog, sources, &[], &request)
+                    .unwrap();
+                super::super::HostActivationContext::library_none()
+            };
+            let setter = workspace.bind_host_activation_context(setter_host);
+            transaction.setup_failed(&WorkspaceActivationError::ShippedModels(
+                "bootstrap failed after source selection".into(),
+            ));
+            let selected = cache.selected_catalog_source().unwrap();
+            let selected_host = selected.global_request().host_activation.identity();
+            let actual_host = workspace
+                .analyzer()
+                .host_activation_context()
+                .unwrap()
+                .identity();
+            if setter.is_ok() || selected_host != actual_host {
+                wrong.push(format!(
+                    "{kind}: setter_won={}, committed_host_matches={}",
+                    setter.is_ok(),
+                    selected_host == actual_host
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "bootstrap failure committed a recipe naming another host: {wrong:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a late catalog refusal committed B's recipe and failed status over A's valid snapshot"
+    )]
+    fn late_catalog_refusal_preserves_the_committed_selection() {
+        use crate::analyzer::semantic_model::{SessionPackSource, SessionPackSourceKind};
+        use crate::analyzer::{DependencyPackWorkspaceContext, WorkspaceAnalyzer};
+        let mut wrong = vec![];
+        for route in ["raw", "full", "installed"] {
+            for phase in ["catalog read", "publication"] {
+                let root = tempfile::tempdir().unwrap();
+                let config = AnalyzerConfig::default();
+                let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                    Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+                    config.clone(),
+                )
+                .unwrap();
+                let a = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+                let b = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+                let request = empty_selection_request();
+                let live = CancellationToken::default();
+                let (initial, before) = acquire_active_semantic_models_with_read(
+                    workspace.analyzer(),
+                    &a,
+                    None,
+                    &request,
+                    &live,
+                );
+                assert!(matches!(initial, SemanticModelRuntimeOutcome::Ready { .. }));
+                let cache = workspace
+                    .analyzer()
+                    .snapshot_caches()
+                    .unwrap()
+                    .semantic_models();
+                let source_a = cache.selected_catalog_source().unwrap();
+                let snapshot_a = cache.snapshot().unwrap();
+                let pack = crate::test_support::compile_semantic_pack_fixture(
+                    serde_json::to_vec(&super::assumed_toolchain_tests::pack(
+                        "test.late-refusal",
+                        "1.0.0",
+                        serde_json::json!([{}]),
+                    ))
+                    .unwrap(),
+                );
+                let (at_tx, at_rx) = std::sync::mpsc::channel();
+                let (go_tx, go_rx) = std::sync::mpsc::channel();
+                let go_rx = std::sync::Mutex::new(go_rx);
+                *cache.acquisition_observer.lock().unwrap() = Some((
+                    phase,
+                    Arc::new(move || {
+                        at_tx.send(()).unwrap();
+                        go_rx.lock().unwrap().recv().unwrap();
+                    }),
+                ));
+                std::thread::scope(|threads| {
+                    let waiter = threads.spawn(|| {
+                        let context = DependencyPackWorkspaceContext {
+                            catalog: &b,
+                            persistence: None,
+                            activation: &request,
+                            limits: Default::default(),
+                            cancellation: &live,
+                        };
+                        match route {
+                            "raw" => {
+                                acquire_active_semantic_models_with_read(
+                                    workspace.analyzer(),
+                                    &b,
+                                    None,
+                                    &request,
+                                    &live,
+                                )
+                                .0
+                            }
+                            "full" => workspace
+                                .activate_dependency_packs(&config, &[], context)
+                                .runtime
+                                .unwrap(),
+                            _ => workspace
+                                .activate_installed_dependency_packs(&config, &[], context)
+                                .outcome
+                                .runtime
+                                .unwrap(),
+                        }
+                    });
+                    at_rx.recv().unwrap();
+                    if phase == "catalog read" {
+                        b.register_session_pack(
+                            &pack,
+                            &SessionPackSource {
+                                kind: SessionPackSourceKind::EphemeralWorkspace,
+                                source_id: "test:late-refusal".into(),
+                            },
+                        )
+                        .unwrap();
+                    } else {
+                        b.install(
+                            &pack,
+                            &super::super::DurablePackSource {
+                                kind: super::super::DurablePackSourceKind::PreShipped,
+                                source_id: "test:late-refusal".into(),
+                            },
+                        )
+                        .unwrap();
+                    }
+                    go_tx.send(()).unwrap();
+                    assert!(matches!(
+                        waiter.join().unwrap(),
+                        SemanticModelRuntimeOutcome::Unavailable(_)
+                    ));
+                });
+                let same_read = before.same_activation(&cache.capture_activation_read());
+                let same_source = Arc::ptr_eq(&source_a, &cache.selected_catalog_source().unwrap());
+                let same_snapshot = Arc::ptr_eq(&snapshot_a, &cache.snapshot().unwrap());
+                if !same_read || !same_source || !same_snapshot {
+                    wrong.push(format!("{route}/{phase}: Read={same_read} source={same_source} snapshot={same_snapshot}"));
+                } else {
+                    let replay = workspace
+                        .refresh_selected_catalog_source(None, None)
+                        .unwrap();
+                    assert_eq!(
+                        replay.catalog.root(),
+                        a.root(),
+                        "ordinary refresh must remain on A"
+                    );
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "late refusals committed a wrong selection: {wrong:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a public host setter won after admission validation and poisoned the raw recipe"
+    )]
+    fn raw_source_staging_already_owns_host_authority() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let mut wanted = empty_selection_request();
+        wanted.host_activation = super::super::HostActivationContext::from_inventory(
+            super::super::VerifiedFirstPartyReleaseInventory::compiled_default().unwrap(),
+            workspace.retention_budget(),
+        )
+        .unwrap();
+        let (at_tx, at_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        *cache.acquisition_observer.lock().unwrap() = Some((
+            "raw source",
+            Arc::new(move || {
+                at_tx.send(()).unwrap();
+                go_rx.lock().unwrap().recv().unwrap();
+            }),
+        ));
+        std::thread::scope(|threads| {
+            let waiter = threads.spawn(|| {
+                acquire_active_semantic_models_with_read(
+                    workspace.analyzer(),
+                    &catalog,
+                    None,
+                    &wanted,
+                    &CancellationToken::default(),
+                )
+            });
+            at_rx.recv().unwrap();
+            let setter = workspace
+                .bind_host_activation_context(super::super::HostActivationContext::library_none());
+            go_tx.send(()).unwrap();
+            let (outcome, read) = waiter.join().unwrap();
+            assert!(
+                setter.is_err(),
+                "raw source staging must already own immutable host authority"
+            );
+            assert!(matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }));
+            assert!(read.same_activation(&cache.capture_activation_read()));
+            assert_eq!(
+                workspace
+                    .analyzer()
+                    .host_activation_context()
+                    .unwrap()
+                    .identity(),
+                wanted.host_activation.identity()
+            );
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: host authority changed while a first raw selection waited for admission"
+    )]
+    fn raw_admission_rechecks_host_before_staging() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let a = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let b = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = empty_selection_request();
+        let mut other = request.clone();
+        other.host_activation = super::super::HostActivationContext::from_inventory(
+            super::super::VerifiedFirstPartyReleaseInventory::compiled_default().unwrap(),
+            workspace.retention_budget(),
+        )
+        .unwrap();
+        let (producer, _) = cache.begin_activation_with_previous(true);
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        *cache.admission_observer.lock().unwrap() =
+            Some(Arc::new(move || waiting_tx.send(()).unwrap()));
+        std::thread::scope(|threads| {
+            let waiter = threads.spawn(|| {
+                acquire_active_semantic_models_with_read(
+                    workspace.analyzer(),
+                    &b,
+                    None,
+                    &other,
+                    &CancellationToken::default(),
+                )
+            });
+            waiting_rx.recv().unwrap();
+            workspace
+                .analyzer()
+                .bind_host_activation_context(Arc::clone(&request.host_activation))
+                .unwrap();
+            let source = crate::analyzer::packs_document::SelectedCatalogSource::runtime(
+                &a,
+                &request,
+                None,
+                None,
+                workspace.retention_budget(),
+            );
+            cache.stage_catalog_source(Arc::clone(&source)).unwrap();
+            let committed = cache
+                .complete_activation(super::super::SemanticModelActivationRead::not_selected());
+            drop(producer);
+            let (outcome, local) = waiter.join().unwrap();
+            assert!(matches!(
+                outcome,
+                SemanticModelRuntimeOutcome::Unavailable(_)
+            ));
+            assert!(!local.same_activation(&committed));
+            assert!(committed.same_activation(&cache.capture_activation_read()));
+            assert!(Arc::ptr_eq(
+                &source,
+                &cache.selected_catalog_source().unwrap()
+            ));
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: workspace-source wrappers ignored cancellation while waiting for the outer producer gate"
+    )]
+    fn workspace_source_admission_honors_caller_cancellation() {
+        use crate::analyzer::{WorkspaceAnalyzer, packs_document::*};
+        for installed in [false, true] {
+            for deadline in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let workspace = WorkspaceAnalyzer::Multi(Box::default());
+                let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+                let cache = workspace
+                    .analyzer()
+                    .snapshot_caches()
+                    .unwrap()
+                    .semantic_models();
+                let producer = cache.begin_activation();
+                let token = if deadline {
+                    CancellationToken::default().with_timeout(std::time::Duration::from_secs(1))
+                } else {
+                    CancellationToken::default()
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                *cache.admission_observer.lock().unwrap() =
+                    Some(Arc::new(move || tx.send(()).unwrap()));
+                std::thread::scope(|threads| {
+                    let token_ref = &token;
+                    let workspace_ref = &workspace;
+                    let catalog_ref = &catalog;
+                    let root_ref = root.path();
+                    let waiter = threads.spawn(move || {
+                        let sources = WorkspaceActivationSources {
+                            catalog_root: root_ref,
+                            workspace_model_root: None,
+                            config: None,
+                            intrinsic_shipped_models: false,
+                        };
+                        if installed {
+                            activate_installed_workspace_semantic_sources_in_catalog(
+                                workspace_ref,
+                                &AnalyzerConfig::default(),
+                                catalog_ref,
+                                sources,
+                                &[],
+                                token_ref,
+                            )
+                            .map(|_| ())
+                        } else {
+                            activate_workspace_semantic_sources_in_catalog(
+                                workspace_ref,
+                                &AnalyzerConfig::default(),
+                                catalog_ref,
+                                sources,
+                                &[],
+                                token_ref,
+                            )
+                            .map(|_| ())
+                        }
+                    });
+                    rx.recv().unwrap();
+                    if !deadline {
+                        token.cancel();
+                    }
+                    assert!(matches!(
+                        waiter.join().unwrap(),
+                        Err(WorkspaceActivationError::Catalog(
+                            super::super::CatalogError::Cancelled
+                        ))
+                    ));
+                    assert!(
+                        cache.activation.held(),
+                        "caller must return while old producer is still held"
+                    );
+                    assert!(cache.operation_catalog_source().is_none());
+                });
+                drop(producer);
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a registration between recipe capture and catalog acquisition was served but omitted from replay"
+    )]
+    fn registration_gap_is_refused_before_publication() {
+        use crate::analyzer::{
+            WorkspaceAnalyzer,
+            semantic_model::{SessionPackSource, SessionPackSourceKind},
+        };
+        for derived in [false, true] {
+            let workspace = WorkspaceAnalyzer::Multi(Box::default());
+            let root = tempfile::tempdir().unwrap();
+            let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+            let request = empty_selection_request();
+            let cache = workspace
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models();
+            let _producer = cache.begin_activation();
+            let source = crate::analyzer::packs_document::SelectedCatalogSource::runtime(
+                &catalog,
+                &request,
+                None,
+                None,
+                workspace.retention_budget(),
+            );
+            cache.stage_catalog_source(source).unwrap();
+            let pack = crate::test_support::compile_semantic_pack_fixture(
+                serde_json::to_vec(&super::assumed_toolchain_tests::pack(
+                    "test.gap",
+                    "1.0.0",
+                    serde_json::json!([{}]),
+                ))
+                .unwrap(),
+            );
+            let source = SessionPackSource {
+                kind: SessionPackSourceKind::EphemeralWorkspace,
+                source_id: "test:gap".into(),
+            };
+            // Registration happens on a different thread, strictly after capture
+            // and before acquisition. A raw recipe recomputes no workspace inputs.
+            std::thread::scope(|threads| {
+                threads
+                    .spawn(|| {
+                        if derived {
+                            catalog.register_workspace_session_pack(&pack, &source, root.path())
+                        } else {
+                            catalog.register_session_pack(&pack, &source)
+                        }
+                    })
+                    .join()
+                    .unwrap()
+                    .unwrap()
+            });
+            let outcome = catalog
+                .with_activation_publication(|receipt| {
+                    acquire_active_semantic_models_with_runtime_artifacts(
+                        receipt,
+                        workspace.analyzer(),
+                        &catalog,
+                        None,
+                        &request,
+                        None,
+                        RuntimeArtifactPublication::default(),
+                        &CancellationToken::default(),
+                    )
+                })
+                .unwrap();
+            let error = outcome.unwrap_err();
+            assert!(matches!(
+                error,
+                super::super::CatalogError::ActivationBindingConflict { .. }
+            ));
+            assert!(error.to_string().contains("start a new transaction"));
+            assert!(cache.snapshot().is_none());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: catalog movement after resolution must refuse before inventory or active-set writes"
+    )]
+    fn changed_catalog_read_refuses_the_first_write() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = empty_selection_request();
+        let live = CancellationToken::default();
+        let outcome =
+            acquire_active_semantic_models(workspace.analyzer(), &catalog, None, &request, &live);
+        let SemanticModelRuntimeOutcome::Ready { active, .. } = outcome else {
+            panic!("control");
+        };
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let _producer = cache.begin_activation();
+        catalog
+            .with_activation_publication(|receipt| {
+                selected_catalog_read(receipt, workspace.analyzer(), &catalog).unwrap();
+                let pack = crate::test_support::compile_semantic_pack_fixture(
+                    serde_json::to_vec(&super::assumed_toolchain_tests::pack(
+                        "test.late-durable",
+                        "1.0.0",
+                        serde_json::json!([{}]),
+                    ))
+                    .unwrap(),
+                );
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            catalog
+                                .install(
+                                    &pack,
+                                    &super::super::DurablePackSource {
+                                        kind: super::super::DurablePackSourceKind::PreShipped,
+                                        source_id: "test:late-durable".into(),
+                                    },
+                                )
+                                .unwrap()
+                        })
+                        .join()
+                        .unwrap()
+                });
+                let error = publish_active_models_at_catalog_read(
+                    receipt,
+                    workspace.analyzer(),
+                    &catalog,
+                    None,
+                    &active,
+                    &active.activation_report().publication_diagnostics,
+                    &live,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    error,
+                    super::super::CatalogError::ActivationBindingConflict { .. }
+                ));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: Python subset binding refusals returned no ecosystem and panicked"
+    )]
+    fn python_binding_refusals_keep_the_requested_ecosystem() {
+        use crate::analyzer::{DependencyPackWorkspaceContext, WorkspaceAnalyzer};
+        let root = tempfile::tempdir().unwrap();
+        let config = AnalyzerConfig::default();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+            config.clone(),
+        )
+        .unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let other = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = empty_selection_request();
+        let live = CancellationToken::default();
+        let context = |catalog, activation| DependencyPackWorkspaceContext {
+            catalog,
+            persistence: None,
+            activation,
+            limits: Default::default(),
+            cancellation: &live,
+        };
+        assert!(
+            workspace
+                .activate_dependency_packs(&config, &[], context(&catalog, &request))
+                .complete()
+        );
+        let before = workspace.current_semantic_model_activation_read().unwrap();
+        let mut changed = request.clone();
+        changed.limits.max_explanations += 1;
+        for (selected, request) in [(&other, &request), (&catalog, &changed)] {
+            let refused =
+                workspace.activate_python_environment_packs(&config, context(selected, request));
+            assert!(matches!(
+                refused.runtime,
+                Some(SemanticModelRuntimeOutcome::Unavailable(_))
+            ));
+            assert!(!refused.discovery.complete);
+            assert!(refused.discovery.dependencies.is_empty());
+            assert!(refused.preparation.is_none());
+            assert!(
+                before
+                    .same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: outgoing selected slices hid fresh Python runtime configuration from the update key"
+    )]
+    fn prospective_runtime_configuration_ignores_outgoing_slices() {
+        use crate::analyzer::{DependencyPackWorkspaceContext, WorkspaceAnalyzer};
+        let root = tempfile::tempdir().unwrap();
+        let config = AnalyzerConfig::default();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+            config.clone(),
+        )
+        .unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = empty_selection_request();
+        let live = CancellationToken::default();
+        let context = DependencyPackWorkspaceContext {
+            catalog: &catalog,
+            persistence: None,
+            activation: &request,
+            limits: Default::default(),
+            cancellation: &live,
+        };
+        assert!(
+            workspace
+                .activate_dependency_packs(&config, &[], context)
+                .complete()
+        );
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let inputs = request.clone().into();
+        assert!(
+            DependencyActivationKey::prospective_update(
+                &config,
+                &[],
+                &[],
+                &context,
+                &inputs,
+                cache
+            )
+            .is_some()
+        );
+        let mut changed = config.clone();
+        changed.python.runtime_environments.push(
+            brokk_bifrost_core::analyzer::config::PythonRuntimeEnvironmentConfig {
+                source_root: "missing-runtime-source".into(),
+                artifacts: vec![],
+                declared_environment: None,
+            },
+        );
+        assert!(
+            DependencyActivationKey::prospective_update(
+                &changed,
+                &[],
+                &[],
+                &context,
+                &inputs,
+                cache
+            )
+            .is_none()
+        );
+        // This control proves why the prospective factory cannot consult the
+        // outgoing recipe: that recipe deliberately retains the old config.
+        assert!(
+            DependencyActivationKey::current_operation(&changed, &[], &context, &inputs, cache)
+                .is_some()
+        );
+        // Runtime verification itself belongs to the facade integration test,
+        // whose linked language table includes the Python runtime provider.
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: repeated same-file catalog handles could substitute session inputs or generated attachments"
+    )]
+    fn repeated_transaction_binds_catalog_session_inputs() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        use crate::analyzer::semantic_model::{
+            CatalogOpenMode, SessionPackSource, SessionPackSourceKind,
+        };
+        for differing_input in [
+            "registration",
+            "generated root",
+            "open mode",
+            "decode limits",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = WorkspaceAnalyzer::Multi(Box::default());
+            let a = SemanticPackCatalog::open(
+                root.path(),
+                CatalogOpenMode::ReadWrite,
+                Default::default(),
+            )
+            .unwrap();
+            let mut options = crate::analyzer::semantic_model::CatalogOptions::default();
+            if differing_input == "decode limits" {
+                options.decode_limits.max_manifest_bytes = 1;
+            }
+            let mut b = SemanticPackCatalog::open(
+                root.path(),
+                if differing_input == "open mode" {
+                    CatalogOpenMode::ReadOnly
+                } else {
+                    CatalogOpenMode::ReadWrite
+                },
+                options,
+            )
+            .unwrap();
+            if differing_input == "registration" {
+                let pack = crate::test_support::compile_semantic_pack_fixture(
+                    serde_json::to_vec(&super::assumed_toolchain_tests::pack(
+                        "test.pinned-session",
+                        "1.0.0",
+                        serde_json::json!([{}]),
+                    ))
+                    .unwrap(),
+                );
+                a.register_session_pack(
+                    &pack,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::EphemeralWorkspace,
+                        source_id: "test:caller-session".into(),
+                    },
+                )
+                .unwrap();
+            } else if differing_input == "generated root" {
+                b.restore_generated_root(Some(root.path().join("other-generated")));
+            }
+            let request = empty_selection_request();
+            let live = CancellationToken::default();
+            let transaction = workspace.begin_semantic_model_activation();
+            assert!(matches!(
+                transaction.acquire_active_semantic_models(&a, None, &request, &live),
+                SemanticModelRuntimeOutcome::Ready { .. }
+            ));
+            let before = transaction.read();
+            assert!(matches!(
+                transaction.acquire_active_semantic_models(&b, None, &request, &live),
+                SemanticModelRuntimeOutcome::Unavailable(_)
+            ));
+            assert!(
+                before
+                    .same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+            );
+            assert!(matches!(
+                transaction.acquire_active_semantic_models(&a, None, &request, &live),
+                SemanticModelRuntimeOutcome::Ready { .. }
+            ));
+            drop(transaction);
+            let refreshed = workspace
+                .refresh_selected_catalog_source(None, None)
+                .unwrap();
+            assert_eq!(refreshed.catalog.root(), a.root());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: repeated raw acquisitions changed request or persistence while replay retained the first inputs"
+    )]
+    fn repeated_raw_acquisition_binds_the_full_intent() {
+        use crate::analyzer::{
+            WorkspaceAnalyzer, semantic_model::SemanticModelActivationPersistence,
+        };
+        for changed in ["request", "store", "scope"] {
+            let workspace = WorkspaceAnalyzer::Multi(Box::default());
+            let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+            let first_store: Arc<crate::analyzer::store::AnalyzerStore> = Arc::new(
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+            );
+            let other_store: Arc<crate::analyzer::store::AnalyzerStore> = Arc::new(
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+            );
+            let request = empty_selection_request();
+            let mut other_request = request.clone();
+            other_request.limits.max_explanations += 1;
+            let live = CancellationToken::default();
+            let transaction = workspace.begin_semantic_model_activation();
+            let persistence = SemanticModelActivationPersistence {
+                store: &first_store,
+                scope_id: "first",
+            };
+            assert!(matches!(
+                transaction.acquire_active_semantic_models(
+                    &catalog,
+                    Some(persistence),
+                    &request,
+                    &live
+                ),
+                SemanticModelRuntimeOutcome::Ready { .. }
+            ));
+            let before = transaction.read();
+            let proposed = SemanticModelActivationPersistence {
+                store: if changed == "store" {
+                    &other_store
+                } else {
+                    &first_store
+                },
+                scope_id: if changed == "scope" { "other" } else { "first" },
+            };
+            let outcome = transaction.acquire_active_semantic_models(
+                &catalog,
+                Some(proposed),
+                if changed == "request" {
+                    &other_request
+                } else {
+                    &request
+                },
+                &live,
+            );
+            let SemanticModelRuntimeOutcome::Unavailable(report) = outcome else {
+                panic!("repeat must be refused");
+            };
+            let reason = format!("{report:?}");
+            assert!(
+                reason.contains("raw Runtime")
+                    && reason.contains("start a new transaction to select a raw catalog"),
+                "{reason}"
+            );
+            assert!(
+                before
+                    .same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+            );
+            assert!(matches!(
+                transaction.acquire_active_semantic_models(
+                    &catalog,
+                    Some(persistence),
+                    &request,
+                    &live
+                ),
+                SemanticModelRuntimeOutcome::Ready { .. }
+            ));
+        }
+    }
+
+    // Exercise the actual catalog/store replacement through the same guarded
+    // admission as publish_active_models. The two park points distinguish an
+    // already admitted old write from a retired producer that must write nothing.
+    fn persisted_successor_fence(ephemeral: bool, before_check: bool, transition: &str) {
+        use crate::analyzer::semantic_model::{
+            DurablePackSource, DurablePackSourceKind, SessionPackSource, SessionPackSourceKind,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        let root = tempfile::tempdir().unwrap();
+        let store = if ephemeral {
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap()
+        } else {
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
+                &root.path().join("store.db"),
+            )
+            .unwrap()
+        };
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let mut members = Vec::new();
+        for name in ["old", "fresh"] {
+            let pack = crate::test_support::compile_semantic_pack_fixture(
+                serde_json::to_vec(&super::assumed_toolchain_tests::pack(
+                    &format!("test.persistence-{name}"),
+                    "1.0.0",
+                    serde_json::json!([{}]),
+                ))
+                .unwrap(),
+            );
+            let source_id = format!("test:persistence-{name}");
+            if ephemeral {
+                catalog
+                    .register_session_pack(
+                        &pack,
+                        &SessionPackSource {
+                            kind: SessionPackSourceKind::Embedded,
+                            source_id: source_id.clone(),
+                        },
+                    )
+                    .unwrap();
+            } else {
+                catalog
+                    .install(
+                        &pack,
+                        &DurablePackSource {
+                            kind: DurablePackSourceKind::PreShipped,
+                            source_id: source_id.clone(),
+                        },
+                    )
+                    .unwrap();
+            }
+            members.push(SemanticPackActiveReference {
+                manifest_digest: pack.manifest.content_sha256.clone(),
+                source_kind: if ephemeral {
+                    SemanticPackActivationSourceKind::Embedded
+                } else {
+                    SemanticPackActivationSourceKind::PreShipped
+                },
+                source_id,
+                workspace_produced: false,
+            });
+        }
+        let old = Arc::new(SemanticModelRuntimeCache::default());
+        let early_successor = (transition == "late-producer").then(|| {
+            let next = old.new_for_updated_snapshot(&old.budget);
+            next.mark_successor_unarmed();
+            Arc::new(next)
+        });
+        let old_writes = AtomicUsize::new(0);
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (written_tx, written_rx) = mpsc::channel();
+        std::thread::scope(|threads| {
+            let outgoing = Arc::clone(&old);
+            let old_member = &members[0];
+            let catalog = &catalog;
+            let store = &store;
+            let writes = &old_writes;
+            let stale = threads.spawn(move || {
+                let _guard = outgoing.begin_activation();
+                if before_check {
+                    parked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    outgoing.with_current_persistence(&CancellationToken::default(), || {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        catalog.replace_workspace_active_set(
+                            "fence-scope",
+                            store,
+                            std::slice::from_ref(old_member),
+                        )
+                    })
+                } else {
+                    outgoing.with_current_persistence(&CancellationToken::default(), || {
+                        parked_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        catalog.replace_workspace_active_set(
+                            "fence-scope",
+                            store,
+                            std::slice::from_ref(old_member),
+                        )
+                    })
+                }
+            });
+            parked_rx.recv().unwrap();
+            let fresh = if let Some(early) = &early_successor {
+                assert!(old.retire_for_updated_successor(early));
+                Arc::clone(early)
+            } else {
+                Arc::new(match transition {
+                    "handoff" => {
+                        let fresh = SemanticModelRuntimeCache::default();
+                        old.retire_and_handoff_catalog_selection_to(&fresh);
+                        fresh
+                    }
+                    "idle-chain" => {
+                        let middle = SemanticModelRuntimeCache::default();
+                        old.retire_and_handoff_catalog_selection_to(&middle);
+                        let fresh = SemanticModelRuntimeCache::default();
+                        middle.retire_and_handoff_catalog_selection_to(&fresh);
+                        fresh
+                    }
+                    "construction" => {
+                        let fresh = old.new_for_updated_snapshot(&old.budget);
+                        old.retire_for_updated_successor(&fresh);
+                        fresh
+                    }
+                    "unarmed" => {
+                        let fresh = old.new_for_updated_snapshot(&old.budget);
+                        fresh.mark_successor_unarmed();
+                        fresh
+                    }
+                    "late-producer" => unreachable!("handled by the early successor"),
+                    _ => unreachable!(),
+                })
+            };
+            let fresh_member = &members[1];
+            let running_fresh = Arc::clone(&fresh);
+            let successor = threads.spawn(move || {
+                let _guard = running_fresh.begin_activation();
+                running_fresh.with_current_persistence_registered(
+                    &CancellationToken::default(),
+                    || waiting_tx.send(()).unwrap(),
+                    || {
+                        let result = catalog.replace_workspace_active_set(
+                            "fence-scope",
+                            store,
+                            std::slice::from_ref(fresh_member),
+                        );
+                        written_tx.send(()).unwrap();
+                        result
+                    },
+                )
+            });
+            waiting_rx.recv().unwrap();
+            assert!(
+                matches!(written_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "successor cannot write while an older producer is parked"
+            );
+            if transition == "unarmed" {
+                assert!(old.retire_for_updated_successor(&fresh));
+                assert!(matches!(
+                    written_rx.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+            }
+            release_tx.send(()).unwrap();
+            let old_result = stale.join().unwrap();
+            if before_check {
+                assert!(matches!(
+                    old_result,
+                    Err(crate::analyzer::semantic_model::CatalogError::Cancelled)
+                ));
+            } else {
+                old_result.unwrap();
+            }
+            successor.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            old_writes.load(Ordering::SeqCst),
+            usize::from(!before_check)
+        );
+        assert_eq!(
+            store
+                .semantic_pack_active_set()
+                .unwrap()
+                .unwrap()
+                .active_set
+                .members,
+            vec![members[1].clone()]
+        );
+        let connection = catalog.connection.lock().unwrap();
+        if !ephemeral {
+            let mut statement = connection.prepare("SELECT manifest_digest FROM catalog_activations WHERE scope_id = 'fence-scope'").unwrap();
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(rows, vec![members[1].manifest_digest.clone()]);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a retired producer could overwrite its successor's persisted active set"
+    )]
+    fn persistence_handoff_orders_admitted_writes_and_refuses_retired_writes() {
+        for ephemeral in [false, true] {
+            for before_check in [false, true] {
+                persisted_successor_fence(ephemeral, before_check, "handoff");
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: an idle intermediate owner must not drop an older in-flight persistence barrier"
+    )]
+    fn persistence_handoff_keeps_unconsumed_ancestor_guards() {
+        for ephemeral in [false, true] {
+            persisted_successor_fence(ephemeral, false, "idle-chain");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: construction-time selection carry shares the predecessor persistence ordering"
+    )]
+    fn persistence_construction_carry_keeps_the_predecessor_guard() {
+        for ephemeral in [false, true] {
+            persisted_successor_fence(ephemeral, false, "construction");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a producer on a speculative successor must wait for arming and its predecessor"
+    )]
+    fn persistence_unarmed_successor_waits_for_responsibility_delivery() {
+        for ephemeral in [false, true] {
+            persisted_successor_fence(ephemeral, false, "unarmed");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a producer starting after speculative carry must be captured at final retirement"
+    )]
+    fn persistence_success_boundary_captures_a_late_predecessor_producer() {
+        for ephemeral in [false, true] {
+            persisted_successor_fence(ephemeral, false, "late-producer");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a bumped retired owner must not begin another writer"
+    )]
+    fn persistence_retirement_is_terminal_even_at_the_bumped_revision() {
+        let cache = SemanticModelRuntimeCache::default();
+        let before = cache.capture_activation_read();
+        cache.retire_activation_producer();
+        let revision = cache.activation_revision();
+        for captured in [None, Some(revision)] {
+            let (_guard, _) = cache.begin_activation_at_revision(true, captured);
+            assert!(cache.activation_cancellation().is_cancelled());
+            let wrote = std::cell::Cell::new(false);
+            let result = cache.with_current_persistence(&CancellationToken::default(), || {
+                wrote.set(true);
+                Ok(())
+            });
+            assert!(matches!(
+                result,
+                Err(crate::analyzer::semantic_model::CatalogError::Cancelled)
+            ));
+            assert!(!wrote.get());
+            assert!(before.same_activation(&cache.capture_activation_read()));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: quiescent generations accumulated unconsumed predecessor handles"
+    )]
+    fn persistence_quiescent_successors_do_not_accumulate_history() {
+        let mut owner = SemanticModelRuntimeCache::default();
+        for _ in 0..128 {
+            let next = owner.new_for_updated_snapshot(&owner.budget);
+            next.mark_successor_unarmed();
+            assert!(owner.retire_for_updated_successor(&next));
+            assert!(
+                next.published
+                    .lock()
+                    .unwrap()
+                    .persistence_predecessors
+                    .is_empty()
+            );
+            owner = next;
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: the selection committed during a build must replace the speculative selection, while unchanged Ready remains carried"
+    )]
+    fn persistence_final_selection_decides_carried_ready_and_speculative_producers() {
+        use crate::analyzer::packs_document::SelectedCatalogSource;
+        let request = empty_selection_request();
+        for changed in [false, true] {
+            let old = SemanticModelRuntimeCache::default();
+            let a = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+            let b = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+            let source_a = SelectedCatalogSource::runtime(&a, &request, None, None, &old.budget);
+            let compiled = crate::test_support::compile_semantic_pack_fixture(
+                serde_json::to_vec(&super::assumed_toolchain_tests::pack(
+                    "test.carried-ready",
+                    "1.0.0",
+                    serde_json::json!([{}]),
+                ))
+                .unwrap(),
+            );
+            let snapshot = test_snapshot_from_compiled_pack(
+                compiled,
+                SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "rust".into(),
+                    ecosystem: "cargo".into(),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: vec![],
+                },
+                CatalogPackSourceKind::Embedded,
+            );
+            let read = SemanticModelActivationRead::for_test(
+                Some(snapshot),
+                SemanticModelOverlayStatus::Ready,
+            );
+            {
+                let _guard = old.begin_activation();
+                old.stage_catalog_source(Arc::clone(&source_a)).unwrap();
+                old.complete_activation_result(read.clone()).unwrap();
+            }
+            let next = Arc::new(old.new_for_updated_snapshot(&old.budget));
+            next.complete_activation(read.clone());
+            next.mark_successor_unarmed();
+            let source_b = if changed {
+                let source = SelectedCatalogSource::runtime(&b, &request, None, None, &old.budget);
+                let _guard = old.begin_activation();
+                old.stage_catalog_source(Arc::clone(&source)).unwrap();
+                old.complete_activation_result(read.clone()).unwrap();
+                source
+            } else {
+                Arc::clone(&source_a)
+            };
+            let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+            let (wrote_tx, wrote_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|threads| {
+                let running = Arc::clone(&next);
+                let worker = threads.spawn(move || {
+                    let (_guard, _) = running.begin_activation_with_previous(false);
+                    running.with_current_persistence_registered(
+                        &CancellationToken::default(),
+                        || waiting_tx.send(()).unwrap(),
+                        || {
+                            wrote_tx.send(()).unwrap();
+                            Ok(())
+                        },
+                    )
+                });
+                waiting_rx.recv().unwrap();
+                assert!(matches!(
+                    wrote_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                assert!(old.retire_for_updated_successor(&next));
+                let result = worker.join().unwrap();
+                assert_eq!(result.is_ok(), !changed);
+            });
+            assert!(Arc::ptr_eq(
+                &next.selected_catalog_source().unwrap(),
+                &source_b
+            ));
+            if changed {
+                assert!(next.current_activation_read().is_none());
+            } else {
+                assert!(read.same_activation(&next.capture_activation_read()));
+            }
+            assert!(read.same_activation(&old.capture_activation_read()));
+            let recovered = SemanticModelRuntimeCache::default();
+            // Recovery always clears a fresh target even when its source matches.
+            {
+                let mut published = recovered.published.lock().unwrap();
+                published.selected_catalog_source = Some(Arc::clone(&source_b));
+                published.activation_read = Some(read.clone());
+            }
+            next.retire_and_handoff_catalog_selection_to(&recovered);
+            assert!(recovered.current_activation_read().is_none());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: queued producers could not refuse close and predecessor waits ignored cancellation"
+    )]
+    fn activation_gate_lifecycle_waits_are_interruptible() {
+        for stop in ["drop", "close", "cancel", "parent", "deadline"] {
+            let gate = Arc::new(ActivationGate::default());
+            let held = gate.acquire(None, || {}).unwrap().unwrap();
+            let cancel = CancellationToken::default();
+            let token = match stop {
+                "parent" => cancel.child(),
+                "deadline" => CancellationToken::default()
+                    .with_deadline(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+                _ => cancel.clone(),
+            };
+            let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|threads| {
+                let blocked = Arc::clone(&gate);
+                let waiter = threads.spawn(move || {
+                    let acquire = stop == "close" || stop == "drop";
+                    let result = blocked.wait(
+                        Some(&token),
+                        |state| state.held && (!acquire || !state.closed),
+                        || {
+                            waiting_tx.send(()).unwrap();
+                        },
+                    );
+                    match result {
+                        Ok(state) => {
+                            assert_eq!(state.closed, stop == "close");
+                            assert!(!state.held || state.closed);
+                            true
+                        }
+                        Err(super::super::CatalogError::Cancelled) => {
+                            assert!(token.is_cancelled());
+                            if stop == "deadline" {
+                                assert!(token.is_timed_out());
+                            }
+                            false
+                        }
+                        Err(error) => panic!("{error:?}"),
+                    }
+                });
+                waiting_rx.recv().unwrap();
+                match stop {
+                    "drop" => drop(held),
+                    "close" => {
+                        let mut state = gate.state.lock().unwrap();
+                        state.closed = true;
+                        gate.changed.notify_all();
+                    }
+                    "cancel" | "parent" => cancel.cancel(),
+                    "deadline" => {}
+                    _ => unreachable!(),
+                }
+                assert_eq!(waiter.join().unwrap(), stop == "drop" || stop == "close");
+                // In every other case the original producer is still held when
+                // the wait returns; neither close nor cancellation requires it.
+            });
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: unrelated updates carried observable Pending instead of committed Ready"
+    )]
+    fn pending_update_carries_the_settled_activation_triple() {
+        use crate::analyzer::{DependencyPackWorkspaceContext, WorkspaceAnalyzer};
+        let root = tempfile::tempdir().unwrap();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(crate::FilesystemProject::new(root.path().to_owned()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = empty_selection_request();
+        let config = AnalyzerConfig::default();
+        let cancellation = CancellationToken::default();
+        let context = || DependencyPackWorkspaceContext {
+            catalog: &catalog,
+            persistence: None,
+            activation: &request,
+            limits: Default::default(),
+            cancellation: &cancellation,
+        };
+        assert!(
+            workspace
+                .activate_dependency_packs(&config, &[], context())
+                .complete()
+        );
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let settled = cache.capture_activation_read();
+        assert!(matches!(
+            settled.status(),
+            SemanticModelOverlayStatus::Ready | SemanticModelOverlayStatus::NoModels
+        ));
+        let inputs: ActivationInputs = request.clone().into();
+        let key =
+            DependencyActivationKey::current_operation(&config, &[], &context(), &inputs, cache);
+        assert!(key.is_some());
+        let held = cache.begin_activation();
+        assert!(matches!(
+            cache.capture_activation_read().status(),
+            SemanticModelOverlayStatus::Pending { .. }
+        ));
+        // Even staging a new overlay must retain the committed triple until
+        // its own result commits; progress and staged proof are not authority.
+        cache
+            .publish_overlay(
+                workspace.analyzer(),
+                OverlayActivation {
+                    request: &request,
+                    rust_cargo_graph: None,
+                },
+                settled.snapshot().unwrap().active_models(),
+                None,
+                RuntimeArtifactPublication::default(),
+                &cancellation,
+            )
+            .unwrap();
+        let next = cache.new_for_updated_snapshot(&cache.budget);
+        next.mark_successor_unarmed();
+        cache.republish_matching_activation(
+            &next,
+            settled.snapshot().unwrap(),
+            key.clone(),
+            key,
+            inputs,
+        );
+        assert!(settled.same_activation(&next.capture_activation_read()));
+        assert!(cache.retire_for_updated_successor(&next));
+        assert!(settled.same_activation(&next.capture_activation_read()));
+        drop(held);
+        next.invalidate_dependency_pack_state(&[]);
+        let withdrawn = next.published.lock().unwrap();
+        assert!(withdrawn.snapshot.is_none());
+        assert!(withdrawn.settled_read.is_none());
+        assert!(withdrawn.completed_dependency_activation.is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: repeated selection tokens accepted a second catalog while retaining the first recipe"
+    )]
+    fn repeated_transaction_selection_refuses_a_different_catalog() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        for token_route in [false, true] {
+            let workspace = WorkspaceAnalyzer::Multi(Box::default());
+            let a = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+            let b = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+            let request = empty_selection_request();
+            let cancellation = CancellationToken::default();
+            let transaction = workspace.begin_semantic_model_activation_at_revision(
+                workspace.semantic_model_activation_revision(),
+            );
+            let first = if token_route {
+                transaction
+                    .selection_token()
+                    .acquire_active_semantic_models(Arc::clone(&a), None, &request, &cancellation)
+            } else {
+                transaction.acquire_active_semantic_models(&a, None, &request, &cancellation)
+            };
+            assert!(matches!(first, SemanticModelRuntimeOutcome::Ready { .. }));
+            let cache = workspace
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models();
+            let selected = cache.selected_catalog_source().unwrap();
+            let settled = cache.capture_activation_read();
+            for _ in 0..2 {
+                let second = if token_route {
+                    transaction
+                        .selection_token()
+                        .acquire_active_semantic_models(
+                            Arc::clone(&b),
+                            None,
+                            &request,
+                            &cancellation,
+                        )
+                } else {
+                    transaction.acquire_active_semantic_models(&b, None, &request, &cancellation)
+                };
+                assert!(
+                    matches!(second, SemanticModelRuntimeOutcome::Unavailable(_)),
+                    "{second:?}"
+                );
+                assert!(Arc::ptr_eq(
+                    &selected,
+                    &cache.selected_catalog_source().unwrap()
+                ));
+                assert!(selected.verify_selected_catalog(&a).is_ok());
+                assert!(selected.verify_selected_catalog(&b).is_err());
+                assert!(settled.same_activation(&cache.capture_activation_read()));
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: startup claims and worker registration could outlive close"
+    )]
+    fn activation_worker_slot_drains_claims_and_handles_without_waiting_for_callers() {
+        for phase in ["before", "starting", "running"] {
+            let gate = Arc::new(ActivationGate::default());
+            let slot = SemanticModelWorkerSlot(Arc::clone(&gate));
+            let caller = gate.acquire(None, || {}).unwrap().unwrap();
+            if phase == "before" {
+                slot.close_and_join().unwrap();
+                assert!(slot.claim().is_none());
+                assert!(gate.acquire(None, || {}).unwrap().is_none());
+                drop(caller);
+                continue;
+            }
+            let claim = slot.claim().unwrap();
+            let store = Arc::new(
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+            );
+            let weak_store = Arc::downgrade(&store);
+            let (park_tx, park_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mark_exited = Arc::clone(&exited);
+            let worker = std::thread::spawn(move || {
+                assert!(store.semantic_pack_active_set().unwrap().is_none());
+                park_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                drop(store);
+                mark_exited.store(true, std::sync::atomic::Ordering::Release);
+            });
+            park_rx.recv().unwrap();
+            std::thread::scope(|threads| {
+                let (register_tx, register_rx) = std::sync::mpsc::channel();
+                let registering = if phase == "starting" {
+                    Some(threads.spawn(move || {
+                        register_rx.recv().unwrap();
+                        claim.register(worker, exited).unwrap()
+                    }))
+                } else {
+                    assert!(claim.register(worker, exited).unwrap());
+                    None
+                };
+                let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+                let closing_slot = slot.clone();
+                let closing = threads.spawn(move || {
+                    closing_slot.close_and_join().unwrap();
+                    closed_tx.send(()).unwrap();
+                });
+                drop(gate.wait(None, |state| !state.closed, || {}).unwrap());
+                assert!(matches!(
+                    closed_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                assert!(weak_store.upgrade().is_some());
+                if phase == "starting" {
+                    register_tx.send(()).unwrap();
+                }
+                release_tx.send(()).unwrap();
+                if let Some(registering) = registering {
+                    assert!(!registering.join().unwrap());
+                }
+                closing.join().unwrap();
+                closed_rx.recv().unwrap();
+            });
+            assert!(weak_store.upgrade().is_none());
+            assert!(slot.claim().is_none());
+            assert!(slot.reap_finished().unwrap());
+            // A caller's own producer lease survives close; it was never a slot worker.
+            assert!(gate.held());
+            drop(caller);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: normal and cached reconciliation read and wrote active-set rows before the predecessor fence"
+    )]
+    fn reconciliation_routes_wait_before_their_first_store_read() {
+        use crate::analyzer::semantic_model::{DurablePackSource, DurablePackSourceKind};
+        use crate::analyzer::{DependencyPackWorkspaceContext, WorkspaceAnalyzer};
+        for cached in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let store: Arc<crate::analyzer::store::AnalyzerStore> = Arc::new(
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
+                    &root.path().join("active.db"),
+                )
+                .unwrap(),
+            );
+            let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+            let pack = crate::test_support::compile_semantic_pack_fixture(
+                serde_json::to_vec(&super::assumed_toolchain_tests::pack(
+                    "test.admitted-predecessor",
+                    "1.0.0",
+                    serde_json::json!([{}]),
+                ))
+                .unwrap(),
+            );
+            catalog
+                .install(
+                    &pack,
+                    &DurablePackSource {
+                        kind: DurablePackSourceKind::PreShipped,
+                        source_id: "test:predecessor".into(),
+                    },
+                )
+                .unwrap();
+            let member = SemanticPackActiveReference {
+                manifest_digest: pack.manifest.content_sha256.clone(),
+                source_kind: SemanticPackActivationSourceKind::PreShipped,
+                source_id: "test:predecessor".into(),
+                workspace_produced: false,
+            };
+            let project_root = tempfile::tempdir().unwrap();
+            let project =
+                Arc::new(crate::FilesystemProject::new(project_root.path().to_owned()).unwrap());
+            let old_workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                project.clone(),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            let fresh_workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+                project,
+                AnalyzerConfig::default(),
+                old_workspace.retention_budget(),
+            )
+            .unwrap();
+            let config = AnalyzerConfig::default();
+            let request = empty_selection_request();
+            let live = CancellationToken::default();
+            let persistence = SemanticModelActivationPersistence {
+                scope_id: "reconcile-fence",
+                store: &store,
+            };
+            let context = || DependencyPackWorkspaceContext {
+                catalog: &catalog,
+                persistence: Some(persistence),
+                activation: &request,
+                limits: Default::default(),
+                cancellation: &live,
+            };
+            assert!(
+                old_workspace
+                    .activate_dependency_packs(&config, &[], context())
+                    .complete()
+            );
+            let old = old_workspace
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models();
+            let fresh = fresh_workspace
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models();
+            old.carry_catalog_selection_to(fresh);
+            // Prepare a real same-generation entry on the successor, pinned
+            // to the inherited descriptor. Cross-generation carry deliberately
+            // has no pre-discovery key, so it would not exercise cached replay.
+            {
+                let transaction = fresh_workspace.begin_semantic_model_activation_at_revision(
+                    fresh_workspace.semantic_model_activation_revision(),
+                );
+                transaction
+                    .remember_catalog_source(old.selected_catalog_source().unwrap())
+                    .unwrap();
+                assert!(
+                    transaction
+                        .activate_dependency_packs_with_inputs(
+                            &config,
+                            &[],
+                            context(),
+                            None,
+                            crate::analyzer::workspace::DependencyPackPublicationKind::Full,
+                            None,
+                            None,
+                        )
+                        .complete()
+                );
+            }
+            if cached {
+                let inputs: ActivationInputs = request.clone().into();
+                let key = DependencyActivationKey::current_operation(
+                    &config,
+                    &[],
+                    &context(),
+                    &inputs,
+                    fresh,
+                );
+                let published = fresh.published.lock().unwrap();
+                let entry = published.completed_dependency_activation.as_ref().unwrap();
+                assert!(key.is_some());
+                assert!(
+                    entry.1.as_ref().map(|entry| &entry.key) == key.as_ref(),
+                    "cached route must be eligible before the interleaving"
+                );
+            }
+            fresh.mark_successor_unarmed();
+            let producer = old.begin_activation();
+            old.with_current_persistence(&live, || {
+                assert!(old.retire_for_updated_successor(fresh));
+                let cancelled = CancellationToken::default();
+                let worker_cancel = cancelled.clone();
+                let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+                *fresh.persistence_wait_observer.lock().unwrap() = Some(Arc::new(move || {
+                    waiting_tx.send(()).unwrap();
+                }));
+                std::thread::scope(|threads| {
+                    let worker = threads.spawn(|| {
+                        let outcome = if cached {
+                            fresh_workspace
+                                .activate_dependency_packs(
+                                    &config,
+                                    &[],
+                                    DependencyPackWorkspaceContext {
+                                        cancellation: &worker_cancel,
+                                        ..context()
+                                    },
+                                )
+                                .runtime
+                                .unwrap()
+                        } else {
+                            acquire_active_semantic_models(
+                                fresh_workspace.analyzer(),
+                                &catalog,
+                                Some(persistence),
+                                &request,
+                                &worker_cancel,
+                            )
+                        };
+                        (
+                            outcome,
+                            SemanticPackCatalog::reconcile_read_attempts_for_test(),
+                        )
+                    });
+                    waiting_rx.recv().unwrap();
+                    cancelled.cancel();
+                    let (outcome, reads) = worker.join().unwrap();
+                    assert!(
+                        matches!(outcome, SemanticModelRuntimeOutcome::Cancelled(_)),
+                        "{outcome:?}"
+                    );
+                    assert_eq!(
+                        reads, 0,
+                        "the first reconciliation read must be behind the barrier: cached={cached}"
+                    );
+                });
+                assert_eq!(
+                    fresh
+                        .published
+                        .lock()
+                        .unwrap()
+                        .persistence_predecessors
+                        .len(),
+                    1
+                );
+                catalog
+                    .replace_workspace_active_set(
+                        "reconcile-fence",
+                        store.as_ref(),
+                        std::slice::from_ref(&member),
+                    )
+                    .map(|_| ())
+            })
+            .unwrap();
+            drop(producer);
+            assert_eq!(
+                store
+                    .semantic_pack_active_set()
+                    .unwrap()
+                    .unwrap()
+                    .active_set
+                    .members,
+                vec![member.clone()]
+            );
+            let rows: Vec<String> = catalog.connection.lock().unwrap().prepare("SELECT manifest_digest FROM catalog_activations WHERE scope_id = 'reconcile-fence'").unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+            assert_eq!(rows, vec![member.manifest_digest]);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: cancellation must release an unarmed successor without admitting a write"
+    )]
+    fn unarmed_successor_cancellation_refuses_writes() {
+        let fresh = SemanticModelRuntimeCache::default();
+        fresh.mark_successor_unarmed();
+        let cancel = CancellationToken::default();
+        let worker_cancel = cancel.clone();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let worker = threads.spawn(|| {
+                let _producer = fresh.begin_activation();
+                fresh.with_current_persistence_registered::<()>(
+                    &worker_cancel,
+                    || waiting_tx.send(()).unwrap(),
+                    || panic!("unarmed cancelled successor must never write"),
+                )
+            });
+            waiting_rx.recv().unwrap();
+            cancel.cancel();
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(super::super::CatalogError::Cancelled)
+            ));
+        });
+        assert!(!fresh.activation.held());
+    }
+
+    fn empty_selection_request() -> SemanticModelActivationRequest {
+        SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        }
+    }
+
+    use crate::analyzer::semantic_model::DependencyPackLimits;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: legacy validation observed an already admitted success before rejecting a workspace model"
+    )]
+    fn legacy_validation_runs_before_success_is_published() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        use crate::analyzer::packs_document::WorkspaceActivationError;
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let a = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let b = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = empty_selection_request();
+        acquire_active_semantic_models(
+            workspace.analyzer(),
+            &a,
+            None,
+            &request,
+            &CancellationToken::default(),
+        );
+        let admitted = workspace.analyzer().active_semantic_model_snapshot();
+        let transaction = workspace.begin_semantic_model_activation();
+        let result = transaction.acquire_active_semantic_models_validated(
+            &b,
+            &request,
+            &CancellationToken::default(),
+            |outcome| {
+                assert!(matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }));
+                assert!(matches!(
+                    workspace
+                        .current_semantic_model_activation_read()
+                        .unwrap()
+                        .status(),
+                    SemanticModelOverlayStatus::Pending { .. }
+                ));
+                assert_eq!(
+                    workspace
+                        .analyzer()
+                        .active_semantic_model_snapshot()
+                        .as_ref()
+                        .map(Arc::as_ptr),
+                    admitted.as_ref().map(Arc::as_ptr)
+                );
+                Err(WorkspaceActivationError::ShippedModels(
+                    "required workspace model refused".into(),
+                ))
+            },
+        );
+        transaction.setup_failed(result.as_ref().err().unwrap());
+        assert!(matches!(
+            transaction.read().status(),
+            SemanticModelOverlayStatus::Unavailable { .. }
+        ));
+        assert!(matches!(
+            workspace
+                .current_semantic_model_activation_read()
+                .unwrap()
+                .status(),
+            SemanticModelOverlayStatus::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a subset silently replaced shared runtime inputs instead of requiring a full activation"
+    )]
+    fn conflicting_subset_globals_refuse_without_replacing_the_owner() {
+        use crate::analyzer::DependencyPackWorkspaceContext;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Test.java"), "class Test {}\n").unwrap();
+        let config = AnalyzerConfig::default();
+        let workspace =
+            crate::analyzer::packs_document::tests::workspace_at(root.path(), config.clone());
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let live = CancellationToken::default();
+        let full = |request: &SemanticModelActivationRequest| {
+            workspace.activate_dependency_packs(
+                &config,
+                &[],
+                DependencyPackWorkspaceContext {
+                    catalog: &catalog,
+                    persistence: None,
+                    activation: request,
+                    limits: Default::default(),
+                    cancellation: &live,
+                },
+            )
+        };
+        let subset = |request: &SemanticModelActivationRequest| {
+            workspace.refresh_selected_dependency_packs(
+                &config,
+                &[],
+                DependencyPackWorkspaceContext {
+                    catalog: &catalog,
+                    persistence: None,
+                    activation: request,
+                    limits: Default::default(),
+                    cancellation: &live,
+                },
+            )
+        };
+        for field in ["runtime limits", "version", "controls"] {
+            let request = empty_selection_request();
+            let initial = full(&request);
+            assert!(!matches!(
+                initial.runtime,
+                Some(
+                    SemanticModelRuntimeOutcome::Unavailable(_)
+                        | SemanticModelRuntimeOutcome::Cancelled(_)
+                )
+            ));
+            let before = workspace.current_semantic_model_activation_read().unwrap();
+            let mut changed = request.clone();
+            match field {
+                "runtime limits" => changed.limits.max_explanations += 1,
+                "version" => changed.bifrost_version.patch += 1,
+                "controls" => changed.controls.push(SemanticModelActivationControl {
+                    scope: SemanticModelControlScope::Workspace,
+                    action: SemanticModelControlAction::Disable,
+                    selector: SemanticModelPackSelector {
+                        pack_id: "test.unselected".into(),
+                        version: None,
+                        manifest_digest: None,
+                    },
+                }),
+                _ => unreachable!(),
+            }
+            let refused = subset(&changed);
+            let Some(SemanticModelRuntimeOutcome::Unavailable(report)) = refused.runtime else {
+                panic!("conflicting {field} must be refused");
+            };
+            let reason = report
+                .explanations
+                .iter()
+                .map(|entry| entry.reason.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                reason.contains(field) && reason.contains("FULL"),
+                "{reason}"
+            );
+            assert!(
+                before
+                    .same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+            );
+            let replaced = full(&changed);
+            assert!(!matches!(
+                replaced.runtime,
+                Some(
+                    SemanticModelRuntimeOutcome::Unavailable(_)
+                        | SemanticModelRuntimeOutcome::Cancelled(_)
+                )
+            ));
+            assert!(!matches!(
+                workspace
+                    .current_semantic_model_activation_read()
+                    .unwrap()
+                    .status(),
+                SemanticModelOverlayStatus::Unavailable { .. }
+                    | SemanticModelOverlayStatus::Pending { .. }
+            ));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: subset persistence changed the committed store/scope or a full activation bypassed immutable host authority"
+    )]
+    fn binding_refusals_keep_persistence_and_host_authority_explicit() {
+        use crate::analyzer::DependencyPackWorkspaceContext;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Test.java"), "class Test {}\n").unwrap();
+        let config = AnalyzerConfig::default();
+        let workspace =
+            crate::analyzer::packs_document::tests::workspace_at(root.path(), config.clone());
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let store_a: Arc<crate::analyzer::store::AnalyzerStore> = Arc::new(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+        );
+        let store_b: Arc<crate::analyzer::store::AnalyzerStore> = Arc::new(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+        );
+        let request = empty_selection_request();
+        let live = CancellationToken::default();
+        let full = |store, scope| {
+            workspace.activate_dependency_packs(
+                &config,
+                &[],
+                DependencyPackWorkspaceContext {
+                    catalog: &catalog,
+                    persistence: Some(SemanticModelActivationPersistence {
+                        store,
+                        scope_id: scope,
+                    }),
+                    activation: &request,
+                    limits: Default::default(),
+                    cancellation: &live,
+                },
+            )
+        };
+        for (store, scope) in [(&store_a, "different-scope"), (&store_b, "committed-scope")] {
+            full(&store_a, "committed-scope");
+            let before = workspace.current_semantic_model_activation_read().unwrap();
+            let refused = workspace.refresh_selected_dependency_packs(
+                &config,
+                &[],
+                DependencyPackWorkspaceContext {
+                    catalog: &catalog,
+                    persistence: Some(SemanticModelActivationPersistence {
+                        store,
+                        scope_id: scope,
+                    }),
+                    activation: &request,
+                    limits: Default::default(),
+                    cancellation: &live,
+                },
+            );
+            let Some(SemanticModelRuntimeOutcome::Unavailable(report)) = refused.runtime else {
+                panic!("persistence mismatch must be refused");
+            };
+            let reason = report
+                .explanations
+                .iter()
+                .map(|entry| entry.reason.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                reason.contains("store/scope")
+                    && reason.contains("committed-scope")
+                    && reason.contains("FULL"),
+                "{reason}"
+            );
+            assert!(
+                before
+                    .same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+            );
+            let changed = full(store, scope);
+            assert!(!matches!(
+                changed.runtime,
+                Some(
+                    SemanticModelRuntimeOutcome::Unavailable(_)
+                        | SemanticModelRuntimeOutcome::Cancelled(_)
+                )
+            ));
+        }
+        let before = workspace.current_semantic_model_activation_read().unwrap();
+        let mut other = request.clone();
+        other.host_activation = crate::analyzer::semantic_model::HostActivationContext::from_inventory(
+            crate::analyzer::semantic_model::VerifiedFirstPartyReleaseInventory::compiled_default().unwrap(), workspace.retention_budget()).unwrap();
+        for subset in [true, false] {
+            let context = DependencyPackWorkspaceContext {
+                catalog: &catalog,
+                persistence: None,
+                activation: &other,
+                limits: Default::default(),
+                cancellation: &live,
+            };
+            let refused = if subset {
+                workspace.refresh_selected_dependency_packs(&config, &[], context)
+            } else {
+                workspace.activate_dependency_packs(&config, &[], context)
+            };
+            let Some(SemanticModelRuntimeOutcome::Unavailable(report)) = refused.runtime else {
+                panic!("bound host authority must not change");
+            };
+            let reason = report
+                .explanations
+                .iter()
+                .map(|entry| entry.reason.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                reason.contains("host")
+                    && reason.contains("new_manual_persisted_with_host_activation_context"),
+                "{reason}"
+            );
+            assert!(
+                before
+                    .same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: activation reuse polled cancellation while holding its subscriber's publication mutex"
+    )]
+    fn reuse_polls_cancellation_without_holding_the_publication_mutex() {
+        use crate::analyzer::DependencyPackWorkspaceContext;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Test.java"), "class Test {}\n").unwrap();
+        let workspace = crate::analyzer::packs_document::tests::workspace_at(
+            root.path(),
+            AnalyzerConfig::default(),
+        );
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = empty_selection_request();
+        let config = AnalyzerConfig::default();
+        let live = CancellationToken::default();
+        let context = DependencyPackWorkspaceContext {
+            catalog: &catalog,
+            persistence: None,
+            activation: &request,
+            limits: Default::default(),
+            cancellation: &live,
+        };
+        let first = workspace.activate_dependency_packs(&config, &[], context);
+        assert!(first.complete());
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let key = DependencyActivationKey::current_operation(
+            &config,
+            &[],
+            &context,
+            &request.clone().into(),
+            cache,
+        )
+        .unwrap();
+        for timeout in [false, true] {
+            let token = if timeout {
+                CancellationToken::timeout_after_checks_for_test(1)
+            } else {
+                CancellationToken::cancel_after_checks_for_test(1)
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let published = Arc::clone(&cache.published);
+            let _registration = token.register_cancel_wake(move || {
+                tx.send(published.try_lock().is_ok()).unwrap();
+            });
+            assert!(
+                catalog
+                    .with_activation_publication(|receipt| cache.reuse_dependency_activation(
+                        catalog.root(),
+                        receipt,
+                        Some(&key),
+                        &token,
+                        workspace.analyzer(),
+                        &catalog,
+                        &[],
+                        |_| panic!("cancelled reuse must not republish")
+                    ))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                rx.recv().unwrap(),
+                "cancel notification must run outside publication mutex"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a deadline on another clone stranded an unbounded owner waiter"
+    )]
+    fn owner_wait_wakes_for_a_shared_clones_deadline() {
+        let cache = SemanticModelRuntimeCache::default();
+        let _producer = cache.begin_activation();
+        let observed = cache.activation_observation();
+        let unbounded = CancellationToken::default();
+        let expired = unbounded.clone().with_timeout(std::time::Duration::ZERO);
+        let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+        let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let waiter = threads.spawn(|| {
+                let result = cache.wait_for_activation_change_registered(
+                    &observed,
+                    Some(&unbounded),
+                    || {
+                        registered_tx.send(()).unwrap();
+                    },
+                );
+                returned_tx.send(result).unwrap();
+            });
+            registered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            drop(cache.published.lock().unwrap());
+            assert!(expired.is_cancelled());
+            let returned = returned_rx.recv_timeout(std::time::Duration::from_secs(5));
+            if returned.is_err() {
+                cache.retire_activation_producer();
+            }
+            waiter.join().unwrap();
+            assert_eq!(returned.unwrap(), SemanticModelActivationWake::Cancelled);
+        });
+        assert!(unbounded.is_timed_out());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: pre-cancelled public dependency and Python entry points changed the owner or panicked"
+    )]
+    fn cancelled_public_activation_preserves_read_and_python_ecosystem() {
+        use crate::analyzer::{DependencyPackWorkspaceContext, WorkspaceAnalyzer};
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = empty_selection_request();
+        assert!(matches!(
+            acquire_active_semantic_models(
+                workspace.analyzer(),
+                &catalog,
+                None,
+                &request,
+                &CancellationToken::default()
+            ),
+            SemanticModelRuntimeOutcome::Ready { .. }
+        ));
+        let before = workspace.current_semantic_model_activation_read().unwrap();
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let context = || DependencyPackWorkspaceContext {
+            catalog: &catalog,
+            persistence: None,
+            activation: &request,
+            limits: DependencyPackLimits::default(),
+            cancellation: &cancelled,
+        };
+        let config = AnalyzerConfig::default();
+        let full = workspace.activate_dependency_packs(
+            &config,
+            &[DependencyPackEcosystem::Python],
+            context(),
+        );
+        assert!(matches!(
+            full.runtime,
+            Some(SemanticModelRuntimeOutcome::Cancelled(_))
+        ));
+        assert_eq!(full.ecosystems.len(), 1);
+        assert!(full.ecosystems[0].discovery.cancelled);
+        assert!(
+            before.same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+        );
+        let installed = workspace.activate_installed_dependency_packs(
+            &config,
+            &[DependencyPackEcosystem::Python],
+            context(),
+        );
+        assert!(matches!(
+            installed.outcome.runtime,
+            Some(SemanticModelRuntimeOutcome::Cancelled(_))
+        ));
+        assert!(
+            before.same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+        );
+        let python = workspace.activate_python_environment_packs(&config, context());
+        assert!(python.discovery.cancelled);
+        assert!(matches!(
+            python.runtime,
+            Some(SemanticModelRuntimeOutcome::Cancelled(_))
+        ));
+        let raw = acquire_active_semantic_models(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &cancelled,
+        );
+        assert!(matches!(raw, SemanticModelRuntimeOutcome::Cancelled(_)));
+        assert!(
+            before.same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: cancelling a staged catalog switch committed its recipe beside the previous catalog's models"
+    )]
+    fn cancelled_catalog_switch_restores_exact_committed_read_and_recipe() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        use crate::analyzer::packs_document::{
+            WorkspaceActivationSources, WorkspaceActivationUpdateSource,
+        };
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let a = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+        let b = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+        let request = empty_selection_request();
+        acquire_active_semantic_models(
+            workspace.analyzer(),
+            &a,
+            None,
+            &request,
+            &CancellationToken::default(),
+        );
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let original_read = workspace.current_semantic_model_activation_read().unwrap();
+        let original_source = cache.selected_catalog_source().unwrap();
+        let transaction = workspace.begin_semantic_model_activation();
+        transaction
+            .record_explicit_workspace_selection(
+                &b,
+                WorkspaceActivationSources {
+                    catalog_root: b.root(),
+                    workspace_model_root: None,
+                    config: None,
+                    intrinsic_shipped_models: false,
+                },
+                &[],
+                &request,
+            )
+            .unwrap();
+        transaction
+            .retain_catalog_capability(Arc::new(
+                WorkspaceActivationUpdateSource::new(
+                    Arc::clone(&b),
+                    vec![],
+                    None,
+                    workspace.retention_budget(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        transaction.begin_selection();
+        transaction.record_semantic_model_activation_progress(
+            SemanticModelWarmStage::ActivatingConfiguredPacks,
+            &[],
+            None,
+        );
+        assert!(matches!(
+            workspace
+                .current_semantic_model_activation_read()
+                .unwrap()
+                .status(),
+            SemanticModelOverlayStatus::Pending { .. }
+        ));
+        assert!(Arc::ptr_eq(
+            &cache.selected_catalog_source().unwrap(),
+            &original_source
+        ));
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        assert!(matches!(
+            transaction.acquire_active_semantic_models(&b, None, &request, &cancelled),
+            SemanticModelRuntimeOutcome::Cancelled(_)
+        ));
+        assert!(
+            original_read
+                .same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+        );
+        assert!(
+            matches!(
+                transaction.read().status(),
+                SemanticModelOverlayStatus::Unavailable { .. }
+            ),
+            "the caller receives its own cancellation refusal"
+        );
+        assert!(Arc::ptr_eq(
+            &cache.selected_catalog_source().unwrap(),
+            &original_source
+        ));
+        let published = cache.published.lock().unwrap();
+        assert!(published.staged.is_none());
+        assert!(published.staged_catalog_source.is_none());
+        assert!(published.staged_catalog_capability.is_none());
+        drop(published);
+        assert!(matches!(
+            transaction.acquire_active_semantic_models(
+                &b,
+                None,
+                &request,
+                &CancellationToken::default()
+            ),
+            SemanticModelRuntimeOutcome::Ready { .. }
+        ));
+        assert!(
+            !Arc::ptr_eq(&cache.selected_catalog_source().unwrap(), &original_source),
+            "a live retry must stage its own recipe after cancellation discarded the previous staging"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: failed installation and unwinding retained an uncommitted catalog capability"
+    )]
+    fn failed_install_and_unwind_clear_staged_capability() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("main.rs"), "pub struct Test;\n").unwrap();
+        let models = root
+            .path()
+            .join(crate::analyzer::semantic_model::WORKSPACE_SEMANTIC_MODEL_DIRECTORY);
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("broken.json"), "not valid json").unwrap();
+        let workspace = crate::analyzer::packs_document::tests::workspace_at(
+            root.path(),
+            AnalyzerConfig::default(),
+        );
+        let catalog = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+        let transaction = workspace.begin_semantic_model_activation();
+        let prepared = transaction
+            .prepare_initial_catalog_source(
+                Arc::clone(&catalog),
+                &AnalyzerConfig::default(),
+                crate::analyzer::packs_document::WorkspaceActivationSources {
+                    catalog_root: root.path(),
+                    workspace_model_root: Some(root.path()),
+                    config: None,
+                    intrinsic_shipped_models: false,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            prepared.install(),
+            Err(crate::analyzer::packs_document::WorkspaceActivationError::WorkspaceModels(_))
+        ));
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        {
+            let published = cache.published.lock().unwrap();
+            assert!(published.staged_catalog_source.is_none());
+            assert!(published.staged_catalog_capability.is_none());
+            assert!(
+                published.selected_catalog_capability.is_some(),
+                "a committed failure remains repairable"
+            );
+        }
+        drop(transaction);
+        let current = workspace.selected_catalog_capability().unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let transaction = workspace.begin_semantic_model_activation();
+                transaction
+                    .retain_catalog_capability(Arc::clone(&current))
+                    .unwrap();
+                panic!("injected uncommitted preparation unwind");
+            }))
+            .is_err()
+        );
+        let published = cache.published.lock().unwrap();
+        assert!(published.staged_catalog_capability.is_none());
+        assert!(Arc::ptr_eq(
+            published.selected_catalog_capability.as_ref().unwrap(),
+            &current
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a live explicit producer must not strand cancellation behind its mutex"
+    )]
+    fn owner_wait_wakes_for_explicit_and_parent_cancellation_without_deadline() {
+        for parent_cancel in [false, true] {
+            let cache = SemanticModelRuntimeCache::default();
+            let _producer = cache.begin_activation();
+            let observed = cache.activation_observation();
+            let parent = CancellationToken::default();
+            let request = if parent_cancel {
+                parent.child()
+            } else {
+                parent.clone()
+            };
+            let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|threads| {
+                let waiter = threads.spawn(|| {
+                    cache.wait_for_activation_change_registered(&observed, Some(&request), || {
+                        registered_tx.send(()).unwrap()
+                    })
+                });
+                registered_rx.recv().unwrap();
+                parent.cancel();
+                assert_eq!(
+                    waiter.join().unwrap(),
+                    SemanticModelActivationWake::Cancelled
+                );
+            });
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: polling a failpoint under the publication mutex reentered its cancellation waker"
+    )]
+    fn owner_wait_observes_polled_failpoints_without_reentrant_wake() {
+        for timeout in [false, true] {
+            for parent_chain in 0..3 {
+                let cache = SemanticModelRuntimeCache::default();
+                let _producer = cache.begin_activation();
+                let observed = cache.activation_observation();
+                let failpoint = if timeout {
+                    CancellationToken::timeout_after_checks_for_test(1)
+                } else {
+                    CancellationToken::cancel_after_checks_for_test(1)
+                };
+                let request = match parent_chain {
+                    0 => failpoint.clone(),
+                    1 => failpoint.child(),
+                    2 => CancellationToken::default().combined_with(&failpoint),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    cache.wait_for_activation_change(&observed, Some(&request)),
+                    SemanticModelActivationWake::Cancelled
+                );
+                assert_eq!(request.is_timed_out(), timeout);
+                assert!(cache.activation_observation().producer_live);
+                assert!(!cache.activation_cancellation().is_cancelled());
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a failpoint tripped by another thread left an owner waiter asleep"
+    )]
+    fn owner_wait_wakes_when_another_thread_trips_a_shared_failpoint() {
+        for timeout in [false, true] {
+            for parent_chain in 0..3 {
+                let cache = SemanticModelRuntimeCache::default();
+                let _producer = cache.begin_activation();
+                let observed = cache.activation_observation();
+                let failpoint = if timeout {
+                    CancellationToken::timeout_after_checks_for_test(2)
+                } else {
+                    CancellationToken::cancel_after_checks_for_test(2)
+                };
+                let request = match parent_chain {
+                    0 => failpoint.clone(),
+                    1 => failpoint.child(),
+                    2 => CancellationToken::default().combined_with(&failpoint),
+                    _ => unreachable!(),
+                };
+                let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+                let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+                std::thread::scope(|threads| {
+                    let waiter = threads.spawn(|| {
+                        let result = cache.wait_for_activation_change_registered(
+                            &observed,
+                            Some(&request),
+                            || {
+                                registered_tx.send(()).unwrap();
+                            },
+                        );
+                        returned_tx.send(result).unwrap();
+                    });
+                    registered_rx
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                    // Taking the predicate lock proves the waiter has released it
+                    // to wait; there is no timeout or producer publication to wake it.
+                    drop(cache.published.lock().unwrap());
+                    assert!(failpoint.is_cancelled());
+                    let returned = returned_rx.recv_timeout(std::time::Duration::from_secs(5));
+                    if returned.is_err() {
+                        cache.retire_activation_producer();
+                    }
+                    waiter.join().unwrap();
+                    assert_eq!(returned.unwrap(), SemanticModelActivationWake::Cancelled);
+                });
+                assert_eq!(request.is_timed_out(), timeout);
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: cancellation between registration and predicate checking must not lose its wake"
+    )]
+    fn owner_cancel_racing_registration_loses_no_wake() {
+        let cache = SemanticModelRuntimeCache::default();
+        let _producer = cache.begin_activation();
+        let observed = cache.activation_observation();
+        let token = CancellationToken::default();
+        let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        // This callback runs first, after cancel set its flag but before the
+        // owner waker can acquire the still-held publication mutex.
+        let _first = token.register_cancel_wake(move || cancelled_tx.send(()).unwrap());
+        let cancelling = token.clone();
+        std::thread::scope(|threads| {
+            let cache_ref = &cache;
+            let waiter = threads.spawn(move || {
+                cache_ref.wait_for_activation_change_registered(&observed, Some(&token), || {
+                    registered_tx.send(()).unwrap();
+                    cancelled_rx.recv().unwrap();
+                })
+            });
+            registered_rx.recv().unwrap();
+            let cancel = threads.spawn(move || cancelling.cancel());
+            // Cancellation's callback will block until predicate checking lets
+            // go of the publication mutex. It holds no registry lock meanwhile.
+            assert_eq!(
+                waiter.join().unwrap(),
+                SemanticModelActivationWake::Cancelled
+            );
+            cancel.join().unwrap();
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: retirement must release registered owner waiters while the producer mutex stays held"
+    )]
+    fn owner_retirement_wakes_without_waiting_for_producer() {
+        let cache = SemanticModelRuntimeCache::default();
+        let _producer = cache.begin_activation();
+        let observed = cache.activation_observation();
+        let token = cache.activation_cancellation();
+        let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let waiter = threads.spawn(|| {
+                cache.wait_for_activation_change_registered(&observed, Some(&token), || {
+                    registered_tx.send(()).unwrap()
+                })
+            });
+            registered_rx.recv().unwrap();
+            cache.retire_activation_producer();
+            assert!(matches!(
+                waiter.join().unwrap(),
+                SemanticModelActivationWake::Retired | SemanticModelActivationWake::Cancelled
+            ));
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a carried catalog recipe was hidden by a fresh model-free default Read"
+    )]
+    fn construction_carry_retires_only_unselected_default_read() {
+        use crate::analyzer::WorkspaceAnalyzer;
+        use crate::analyzer::semantic_model::{
+            HostActivationContext, SemanticModelActivationReadSource,
+        };
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let outcome = acquire_active_semantic_models(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &CancellationToken::default(),
+        );
+        assert!(matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }));
+        let caches = workspace.analyzer().snapshot_caches().unwrap();
+        let old = caches.semantic_models();
+        let budget = workspace.retention_budget();
+        let next = SemanticModelRuntimeCache::new(budget);
+        let original_default = next.current_activation_read().unwrap();
+        old.carry_catalog_selection_to(&next);
+        assert!(next.selected_catalog_source().is_some());
+        assert!(next.current_activation_read().is_none());
+        assert_eq!(
+            original_default.source(),
+            SemanticModelActivationReadSource::NotSelected
+        );
+        assert_eq!(
+            original_default.status(),
+            &SemanticModelOverlayStatus::NoModels
+        );
+        // Real decisions on the new owner are never overwritten by carry,
+        // including Activation-source NoModels with exactly the same status.
+        let no_models =
+            SemanticModelActivationRead::reduce(SemanticModelActivationInput::Runtime {
+                ecosystems: &[],
+                runtime: None,
+            });
+        assert_eq!(
+            no_models.source(),
+            SemanticModelActivationReadSource::Activation
+        );
+        let ready = old.current_activation_read().unwrap();
+        for read in [no_models, ready] {
+            next.complete_activation(read.clone());
+            old.carry_catalog_selection_to(&next);
+            assert!(
+                next.current_activation_read()
+                    .unwrap()
+                    .same_activation(&read)
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a query recaptured current activation status beside its older frozen snapshot"
+    )]
+    fn activation_and_snapshot_stay_together_when_the_owner_advances_mid_query() {
+        use crate::analyzer::semantic_model::{
+            CatalogOptions, HostActivationContext, SemanticModelActivationReadSource,
+        };
+        use crate::analyzer::{AnalyzerQueryScope, WorkspaceAnalyzer};
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let analyzer = workspace.analyzer();
+        let old_read = captured_activation(analyzer);
+        let old_scope = AnalyzerQueryScope::with_semantic_model_activation_read(analyzer, old_read);
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: Vec::new(),
+            evidence: Vec::new(),
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    acquire_active_semantic_models(
+                        analyzer,
+                        &catalog,
+                        None,
+                        &request,
+                        &CancellationToken::default(),
+                    );
+                    workspace.record_semantic_model_activation_failure(
+                        "the next activation failed".into(),
+                    );
+                })
+                .join()
+                .unwrap();
+        });
+        let inside = captured_activation(analyzer);
+        assert_eq!(
+            inside.source(),
+            SemanticModelActivationReadSource::NotSelected
+        );
+        assert_eq!(inside.status(), &SemanticModelOverlayStatus::NoModels);
+        assert!(inside.snapshot().is_none());
+        assert!(analyzer.active_semantic_model_snapshot().is_none());
+        let current = workspace.current_semantic_model_activation_read().unwrap();
+        assert!(matches!(
+            current.status(),
+            SemanticModelOverlayStatus::Unavailable { .. }
+        ));
+        assert!(current.snapshot().is_some());
+        drop(old_scope);
+        let new_scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+            analyzer,
+            captured_activation(analyzer),
+        );
+        let next = captured_activation(analyzer);
+        assert!(matches!(
+            next.status(),
+            SemanticModelOverlayStatus::Unavailable { .. }
+        ));
+        assert!(Arc::ptr_eq(
+            next.snapshot().unwrap(),
+            current.snapshot().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &analyzer.active_semantic_model_snapshot().unwrap(),
+            current.snapshot().unwrap()
+        ));
+        drop(new_scope);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: eager test acquisition published a snapshot without settling its paired owner Read"
+    )]
+    fn eager_acquisition_settles_the_read_outside_an_older_query_scope() {
+        use crate::analyzer::{AnalyzerQueryScope, WorkspaceAnalyzer};
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let analyzer = workspace.analyzer();
+        let scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+            analyzer,
+            captured_activation(analyzer),
+        );
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let outcome = acquire_eager_semantic_models_for_test(
+            analyzer,
+            &catalog,
+            &request,
+            &CancellationToken::default(),
+        );
+        assert!(matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }));
+        assert!(captured_activation(analyzer).snapshot().is_none());
+        let settled = workspace.current_semantic_model_activation_read().unwrap();
+        assert!(settled.snapshot().is_some());
+        assert_eq!(
+            settled.source(),
+            crate::analyzer::semantic_model::SemanticModelActivationReadSource::Activation
+        );
+        assert!(!matches!(
+            settled.status(),
+            SemanticModelOverlayStatus::Pending { .. }
+        ));
+        drop(scope);
+        assert!(captured_activation(analyzer).same_activation(&settled));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: repeated captures of one unpublished owner minted incompatible Pending identities"
+    )]
+    fn unpublished_captures_share_only_the_same_owner_and_revision() {
+        let budget = RetentionBudget::for_test_capacity(8 * 1024 * 1024);
+        let owner =
+            SemanticModelRuntimeCache::new_with_host_binding(&budget, Default::default(), None);
+        let other =
+            SemanticModelRuntimeCache::new_with_host_binding(&budget, Default::default(), None);
+        let first = owner.capture_activation_read();
+        assert!(first.same_activation(&owner.capture_activation_read()));
+        assert!(
+            !first.same_activation(&other.capture_activation_read()),
+            "independent regions in one budget are distinct owners"
+        );
+        assert!(
+            owner.current_activation_read().is_none(),
+            "capture does not publish a false Pending selection"
+        );
+        assert!(matches!(
+            first.status(),
+            SemanticModelOverlayStatus::Pending { .. }
+        ));
+        owner.invalidate_dependency_pack_state(&[Language::Java]);
+        let next = owner.capture_activation_read();
+        assert!(!first.same_activation(&next));
+        assert!(next.same_activation(&owner.capture_activation_read()));
+        owner.mark_activation_pending();
+        assert!(
+            !next.same_activation(&owner.capture_activation_read()),
+            "withdrawal advances the same publication revision"
+        );
+        assert!(owner.current_activation_read().is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: runtime selected-source replay discarded pinned caller dependency discovery evidence"
+    )]
+    fn runtime_selected_replay_preserves_caller_dependency_evidence() {
+        use crate::analyzer::semantic_model::{
+            DependencyDiscoveryEvidence, DependencyDiscoveryOutcome,
+        };
+        use crate::analyzer::{DependencyPackEcosystem, WorkspaceAnalyzer};
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let cancellation = CancellationToken::default();
+        let discovery = DependencyDiscoveryOutcome::generation_listing_unavailable(&cancellation);
+        let evidence = DependencyDiscoveryEvidence::from_outcome(&discovery);
+        assert!(evidence.truncated());
+        let publications = [(vec![Language::Go].into_boxed_slice(), evidence.clone())];
+        let outcome = acquire_active_semantic_models_with_evidence(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            Some(&publications),
+            &cancellation,
+        );
+        assert!(matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }));
+        assert_eq!(
+            workspace
+                .analyzer()
+                .peek_dependency_discovery_evidence(Language::Go)
+                .as_deref(),
+            Some(&evidence)
+        );
+        workspace.invalidate_dependency_pack_state(&[DependencyPackEcosystem::Go]);
+        assert!(
+            workspace
+                .analyzer()
+                .peek_dependency_discovery_evidence(Language::Go)
+                .is_none()
+        );
+        workspace
+            .refresh_selected_catalog_source(None, None)
+            .unwrap();
+        assert_eq!(
+            workspace
+                .analyzer()
+                .peek_dependency_discovery_evidence(Language::Go)
+                .as_deref(),
+            Some(&evidence)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: invalidation waited on a live producer and allowed its old publication to reappear"
+    )]
+    fn invalidation_refuses_a_running_producer_without_waiting_for_it() {
+        use crate::analyzer::{DependencyPackEcosystem, WorkspaceAnalyzer};
+        use std::sync::mpsc;
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let cache = workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models();
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        acquire_active_semantic_models(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &CancellationToken::default(),
+        );
+        let staged = cache.published.lock().unwrap().data.clone();
+        assert!(staged.snapshot.is_some());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (invalidated_tx, invalidated_rx) = mpsc::channel();
+        let workspace = &workspace;
+        std::thread::scope(|threads| {
+            let producer = threads.spawn(move || {
+                let _guard = cache.begin_activation();
+                let cancellation = cache.activation_cancellation();
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                assert!(cancellation.is_cancelled());
+                cache.published.lock().unwrap().staged = Some(staged);
+                cache.complete_activation_result(SemanticModelActivationRead::not_selected())
+            });
+            started_rx.recv().unwrap();
+            let invalidator = threads.spawn(move || {
+                workspace.invalidate_dependency_pack_state(&[DependencyPackEcosystem::Jvm]);
+                invalidated_tx.send(()).unwrap();
+            });
+            let returned = invalidated_rx.recv_timeout(std::time::Duration::from_secs(180));
+            // Release on failure too, so a regression never leaves a scoped
+            // producer parked while the test reports its ordering failure.
+            release_tx.send(()).unwrap();
+            invalidator.join().unwrap();
+            let stale = producer.join().unwrap();
+            assert!(
+                returned.is_ok(),
+                "invalidation waited for the held producer"
+            );
+            assert!(stale.is_err(), "the superseded producer must not commit");
+        });
+        assert!(workspace.current_semantic_model_activation_read().is_none());
+        assert!(
+            cache.snapshot().is_none(),
+            "the stale prospective snapshot must stay private"
+        );
+        let (outcome, read) = acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &CancellationToken::default(),
+        );
+        assert!(matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }));
+        assert!(read.snapshot().is_some());
+        assert!(read.same_activation(&workspace.current_semantic_model_activation_read().unwrap()));
+    }
+
+    #[test]
+    fn invalidating_known_absence_does_not_certify_unknown_as_empty() {
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let cache = SemanticModelRuntimeCache::new(&budget);
+        assert!(matches!(
+            cache.overlay_read(None),
+            SemanticModelOverlayRead::NotSelected
+        ));
+        cache.invalidate_dependency_pack_state(&[Language::Java]);
+        assert!(matches!(
+            cache.overlay_read(None),
+            SemanticModelOverlayRead::Pending(_)
+        ));
+        let _producer = cache.begin_activation();
+        cache.select_no_models_in_activation(None).unwrap();
+        assert!(matches!(
+            cache.overlay_read(None),
+            SemanticModelOverlayRead::NotSelected
+        ));
+    }
+
+    #[test]
+    fn an_empty_workspace_has_the_same_activation_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project: Arc<dyn crate::analyzer::Project> =
+            Arc::new(crate::analyzer::FilesystemProject::new(root).unwrap());
+        let workspace = crate::analyzer::WorkspaceAnalyzer::Empty(
+            crate::analyzer::workspace::EmptyAnalyzer::new(project),
+        );
+        assert_eq!(
+            captured_activation(workspace.analyzer()).status(),
+            &SemanticModelOverlayStatus::NoModels
+        );
+        workspace.request_semantic_model_activation();
+        assert!(matches!(
+            captured_activation(workspace.analyzer()).status(),
+            SemanticModelOverlayStatus::Pending { .. }
+        ));
+        workspace.select_no_semantic_models();
+        assert_eq!(
+            captured_activation(workspace.analyzer()).status(),
+            &SemanticModelOverlayStatus::NoModels
+        );
+    }
+
+    #[test]
+    fn captured_activation_metadata_stays_charged_until_the_last_reader_drops() {
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let cache = SemanticModelRuntimeCache::new(&budget);
+        let baseline = budget.accounted_bytes();
+        let reason = "old activation failure ".repeat(1024);
+        let reason_bytes = reason.len() as u64;
+        let old = cache.complete_activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::Unavailable {
+                reason,
+                budget: None,
+            },
+        ));
+        let reader = old.clone();
+        drop(old);
+        cache.complete_activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        ));
+        assert!(budget.accounted_bytes() >= baseline + reason_bytes);
+        drop(reader);
+        assert_eq!(budget.accounted_bytes(), baseline);
+    }
+
+    fn captured_activation(analyzer: &dyn IAnalyzer) -> SemanticModelActivationRead {
+        match super::super::SemanticModelInput::capture(analyzer) {
+            super::super::SemanticModelInput::Activation(read) => read,
+            super::super::SemanticModelInput::ModelFree => {
+                panic!("this fixture asks about activation")
+            }
+        }
+    }
 
     fn ecosystem_outcome(discovery: DependencyDiscoveryOutcome) -> DependencyPackEcosystemOutcome {
         DependencyPackEcosystemOutcome {
@@ -10885,19 +20543,16 @@ mod activation_read_tests {
         let workspace =
             crate::analyzer::packs_document::tests::workspace_at(&root, AnalyzerConfig::default());
         let analyzer = workspace.analyzer();
-        let control = SemanticModelActivationRead::capture(analyzer);
+        let control = captured_activation(analyzer);
         assert_eq!(control.status(), &SemanticModelOverlayStatus::NoModels);
         assert!(control.snapshot().is_none());
 
-        analyzer
-            .snapshot_caches()
-            .unwrap()
-            .semantic_models()
-            .published
-            .lock()
-            .unwrap()
-            .models_selected = true;
-        let pending = SemanticModelActivationRead::capture(analyzer);
+        assert_eq!(
+            control.source(),
+            super::super::SemanticModelActivationReadSource::NotSelected
+        );
+        workspace.request_semantic_model_activation();
+        let pending = captured_activation(analyzer);
         assert!(
             matches!(
                 pending.status(),
@@ -10911,6 +20566,142 @@ mod activation_read_tests {
         );
         assert!(!pending.is_model_complete());
         assert!(pending.snapshot().is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: terminal unavailable activation mapped to SemanticModelsPending instead of a typed failure gap"
+    )]
+    fn terminal_unavailable_maps_to_typed_failure_gap_while_only_in_progress_is_pending() {
+        use crate::analyzer::packs_document::{
+            WorkspaceActivationError, load_workspace_packs_config_at,
+        };
+        use crate::analyzer::semantic_model::{
+            PendingSemanticPackAcquisition, SemanticModelSetupFailure,
+        };
+        use crate::analyzer::{
+            AnalyzerQueryScope, MultiAnalyzer, QueryReadIncomplete,
+            SemanticEvidenceUnavailableCause,
+        };
+
+        let packs_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(packs_dir.path().join(".bifrost")).unwrap();
+        std::fs::write(packs_dir.path().join(".bifrost/packs.json"), "{ not json").unwrap();
+        let packs_err = load_workspace_packs_config_at(packs_dir.path()).unwrap_err();
+        let setup_failed =
+            SemanticModelActivationRead::reduce(SemanticModelActivationInput::SetupFailed(
+                SemanticModelSetupFailure::PacksDocument(&packs_err),
+            ));
+        let expected_cause = setup_failed.status().cause().expect("setup failure cause");
+        let expected_gap = QueryReadIncomplete::SemanticEvidenceUnavailable(
+            SemanticEvidenceUnavailableCause::PackActivationFailed(
+                expected_cause.clone().into_boxed_str(),
+            ),
+        );
+        match setup_failed.overlay_read() {
+            SemanticModelOverlayRead::Unavailable(ref gap) => assert_eq!(gap, &expected_gap),
+            other => panic!("setup failure must map to terminal Unavailable gap, got {other:?}"),
+        }
+
+        let catalog_err =
+            WorkspaceActivationError::Catalog(crate::analyzer::semantic_model::CatalogError::io(
+                "open catalog",
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+            ));
+        let catalog_failed =
+            SemanticModelActivationRead::reduce(SemanticModelActivationInput::SetupFailed(
+                SemanticModelSetupFailure::Activation(&catalog_err),
+            ));
+        assert!(matches!(
+            catalog_failed.overlay_read(),
+            SemanticModelOverlayRead::Unavailable(
+                QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    SemanticEvidenceUnavailableCause::PackActivationFailed(_)
+                )
+            )
+        ));
+
+        let analyzer = MultiAnalyzer::default();
+        {
+            let capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                setup_failed.clone(),
+            );
+            assert!(analyzer.semantic_model_overlay_read().published().is_none());
+            assert_eq!(capture.read_completion(), Err(expected_gap.clone()));
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let _language = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            crate::analyzer::Language::Java,
+        ]);
+        std::fs::write(root.join("Main.java"), "class Main {}\n").unwrap();
+        let workspace =
+            crate::analyzer::packs_document::tests::workspace_at(&root, AnalyzerConfig::default());
+        assert!(matches!(
+            workspace.analyzer().semantic_model_overlay_read(),
+            SemanticModelOverlayRead::NotSelected
+        ));
+        workspace.request_semantic_model_activation();
+        assert!(matches!(
+            workspace.analyzer().semantic_model_overlay_read(),
+            SemanticModelOverlayRead::Pending(QueryReadIncomplete::SemanticModelsPending)
+        ));
+        workspace.record_semantic_model_activation_failure("rejected model field".to_owned());
+        {
+            let capture = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+            let runtime_read = workspace.analyzer().semantic_model_overlay_read();
+            let expected_runtime_gap = QueryReadIncomplete::SemanticEvidenceUnavailable(
+                SemanticEvidenceUnavailableCause::PackActivationFailed(
+                    "rejected model field".into(),
+                ),
+            );
+            match &runtime_read {
+                SemanticModelOverlayRead::Unavailable(gap) => {
+                    assert_eq!(gap, &expected_runtime_gap);
+                }
+                other => {
+                    panic!("runtime overlay_read must return terminal Unavailable, got {other:?}")
+                }
+            }
+            assert!(runtime_read.published().is_none());
+            assert_eq!(capture.read_completion(), Err(expected_runtime_gap));
+        }
+
+        for stage in [
+            SemanticModelWarmStage::ActivatingInstalledPacks,
+            SemanticModelWarmStage::ActivatingConfiguredPacks,
+            SemanticModelWarmStage::AcquisitionPending,
+            SemanticModelWarmStage::SelectedNotPublished,
+        ] {
+            let in_progress = SemanticModelActivationRead::for_test(
+                None,
+                SemanticModelOverlayStatus::Pending {
+                    stage,
+                    pending_acquisitions: vec![PendingSemanticPackAcquisition {
+                        ecosystem: "jvm".to_owned(),
+                        dependency_id: "jdk:21".to_owned(),
+                    }],
+                    shipped_pack_acquisition: None,
+                },
+            );
+            assert!(
+                matches!(
+                    in_progress.overlay_read(),
+                    SemanticModelOverlayRead::Pending(QueryReadIncomplete::SemanticModelsPending)
+                ),
+                "in-progress stage {stage:?} must remain Pending"
+            );
+        }
+
+        let no_models =
+            SemanticModelActivationRead::for_test(None, SemanticModelOverlayStatus::NoModels);
+        assert!(matches!(
+            no_models.overlay_read(),
+            SemanticModelOverlayRead::NotSelected
+        ));
     }
 
     #[test]
@@ -10935,15 +20726,15 @@ mod activation_read_tests {
             limits: SemanticModelRuntimeLimits::default(),
         };
         let cancellation = CancellationToken::default();
+        let runtime =
+            acquire_active_semantic_models(&analyzer, &catalog, None, &request, &cancellation);
+        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = &runtime else {
+            panic!("empty activation must be ready");
+        };
+        let snapshot = Arc::clone(snapshot);
         let outcome = DependencyPackActivationOutcome {
             ecosystems: Vec::new(),
-            runtime: Some(acquire_active_semantic_models(
-                &analyzer,
-                &catalog,
-                None,
-                &request,
-                &cancellation,
-            )),
+            runtime: Some(runtime),
             diagnostic_refresh_required: true,
         };
         let context = DependencyPackWorkspaceContext {
@@ -10959,13 +20750,22 @@ mod activation_read_tests {
         let key = || {
             DependencyActivationKey::new(&AnalyzerConfig::default(), &[], &context, &inputs, &cache)
         };
-        cache.retain_dependency_activation(
-            key(),
-            key(),
-            &outcome,
-            &catalog,
-            catalog.cache_identity().ok().as_ref(),
-        );
+        catalog
+            .with_activation_publication(|receipt| {
+                cache.retain_dependency_activation(
+                    receipt,
+                    key(),
+                    key(),
+                    &outcome,
+                    &catalog,
+                    catalog.cache_identity().ok().as_ref(),
+                );
+            })
+            .unwrap();
+        let _ = cache.complete_activation(SemanticModelActivationRead::for_test(
+            Some(snapshot),
+            SemanticModelOverlayStatus::Ready,
+        ));
         assert!(
             cache
                 .published
@@ -11036,13 +20836,22 @@ mod activation_read_tests {
             DependencyActivationKey::new(&AnalyzerConfig::default(), &[], &context, &inputs, &old)
                 .unwrap();
         old.published.lock().unwrap().snapshot = Some(Arc::clone(&snapshot));
-        old.retain_dependency_activation(
-            Some(key.clone()),
-            Some(key.clone()),
-            &outcome,
-            &catalog,
-            catalog.cache_identity().ok().as_ref(),
-        );
+        catalog
+            .with_activation_publication(|receipt| {
+                old.retain_dependency_activation(
+                    receipt,
+                    Some(key.clone()),
+                    Some(key.clone()),
+                    &outcome,
+                    &catalog,
+                    catalog.cache_identity().ok().as_ref(),
+                );
+            })
+            .unwrap();
+        let _ = old.complete_activation(SemanticModelActivationRead::for_test(
+            Some(Arc::clone(&snapshot)),
+            SemanticModelOverlayStatus::Ready,
+        ));
 
         let next = SemanticModelRuntimeCache::new(&budget);
         next.published
@@ -11055,8 +20864,10 @@ mod activation_read_tests {
 
         let mut same_gen_key = Some(key.clone());
         let failed = catalog
-            .with_activation_publication(|| {
+            .with_activation_publication(|receipt| {
                 next.republish_equal_activation(
+                    catalog.root(),
+                    receipt,
                     Some(&key),
                     &mut same_gen_key,
                     false,
@@ -11067,17 +20878,19 @@ mod activation_read_tests {
                     &cancellation,
                     &catalog,
                     |retained| {
-                        Some(DependencyPackActivationOutcome {
+                        Some(Ok(DependencyPackActivationOutcome {
                             ecosystems: retained.ecosystems,
                             runtime: Some(SemanticModelRuntimeOutcome::Unavailable(
                                 Default::default(),
                             )),
                             diagnostic_refresh_required: false,
-                        })
+                        }))
                     },
                 )
             })
-            .expect("failed finish still returns the Unavailable outcome");
+            .unwrap()
+            .expect("failed finish still returns the Unavailable outcome")
+            .unwrap();
         assert!(matches!(
             failed.runtime,
             Some(SemanticModelRuntimeOutcome::Unavailable(_))
@@ -11111,8 +20924,10 @@ mod activation_read_tests {
         withdrawn_key.request = "withdrawn-host-evidence-request".into();
         let mut subset_same_gen_key = Some(withdrawn_key.clone());
         let promoted = catalog
-            .with_activation_publication(|| {
+            .with_activation_publication(|receipt| {
                 next.republish_equal_activation(
+                    catalog.root(),
+                    receipt,
                     Some(&key),
                     &mut subset_same_gen_key,
                     false,
@@ -11122,10 +20937,12 @@ mod activation_read_tests {
                     &[],
                     &cancellation,
                     &catalog,
-                    Some,
+                    |outcome| Some(Ok(outcome)),
                 )
             })
-            .expect("matching finalized key promotes stale carry");
+            .unwrap()
+            .expect("matching finalized key promotes stale carry")
+            .unwrap();
         assert!(matches!(
             promoted.runtime,
             Some(SemanticModelRuntimeOutcome::Ready { .. })
@@ -11146,8 +20963,10 @@ mod activation_read_tests {
         // activation must not overwrite its Full `same_generation_key` slot.
         let mut subset_overwrite_key = Some(withdrawn_key);
         let _ = catalog
-            .with_activation_publication(|| {
+            .with_activation_publication(|receipt| {
                 next.republish_equal_activation(
+                    catalog.root(),
+                    receipt,
                     Some(&key),
                     &mut subset_overwrite_key,
                     false,
@@ -11157,10 +20976,12 @@ mod activation_read_tests {
                     &[],
                     &cancellation,
                     &catalog,
-                    Some,
+                    |outcome| Some(Ok(outcome)),
                 )
             })
-            .expect("matching finalized key republishes completed activation");
+            .unwrap()
+            .expect("matching finalized key republishes completed activation")
+            .unwrap();
         {
             let published = next.published.lock().unwrap();
             let (_, adopted_slot, _) = published
@@ -11275,13 +21096,22 @@ mod activation_read_tests {
             )
             .unwrap();
             cache.published.lock().unwrap().snapshot = Some(Arc::clone(&snapshot));
-            cache.retain_dependency_activation(
-                Some(key.clone()),
-                Some(key.clone()),
-                &outcome,
-                &catalog,
-                catalog.cache_identity().ok().as_ref(),
-            );
+            catalog
+                .with_activation_publication(|receipt| {
+                    cache.retain_dependency_activation(
+                        receipt,
+                        Some(key.clone()),
+                        Some(key.clone()),
+                        &outcome,
+                        &catalog,
+                        catalog.cache_identity().ok().as_ref(),
+                    );
+                })
+                .unwrap();
+            let _ = cache.complete_activation(SemanticModelActivationRead::for_test(
+                Some(Arc::clone(&snapshot)),
+                SemanticModelOverlayStatus::Ready,
+            ));
             let cache_for_hook = Arc::clone(&cache);
             let evidence = make_evidence(Box::new(move || hook(&cache_for_hook)));
             cache
@@ -11318,48 +21148,56 @@ mod activation_read_tests {
                 let _guard = c.published.lock().unwrap();
                 flag.store(true, Ordering::SeqCst);
             }));
-            let before = ACTIVATION_REPLAYS.load(Ordering::Relaxed);
+            let before = activation_reuse_counts(catalog.root()).0;
             let finish_called = AtomicBool::new(false);
-            let reused = catalog.with_activation_publication(|| {
-                cache.reuse_dependency_activation(
-                    Some(&key),
-                    &cancellation,
-                    &analyzer,
-                    &catalog,
-                    &[DependencyPackEcosystem::Go],
-                    |o| {
-                        finish_called.store(true, Ordering::SeqCst);
-                        Some(o)
-                    },
-                )
-            });
+            let reused = catalog
+                .with_activation_publication(|receipt| {
+                    cache.reuse_dependency_activation(
+                        catalog.root(),
+                        receipt,
+                        Some(&key),
+                        &cancellation,
+                        &analyzer,
+                        &catalog,
+                        &[DependencyPackEcosystem::Go],
+                        |o| {
+                            finish_called.store(true, Ordering::SeqCst);
+                            Some(Ok(o))
+                        },
+                    )
+                })
+                .unwrap();
             assert!(reused.is_some());
             assert!(lock_acquired_in_hook.load(Ordering::SeqCst));
             assert!(finish_called.load(Ordering::SeqCst));
-            assert_eq!(ACTIVATION_REPLAYS.load(Ordering::Relaxed), before + 1);
+            assert_eq!(activation_reuse_counts(catalog.root()).0, before + 1);
         }
 
         // 2. reuse_dependency_activation: swapped while lock dropped -> void
         {
             let (cache, key) = setup_cache(Box::new(swap_completed));
-            let before = ACTIVATION_REPLAYS.load(Ordering::Relaxed);
+            let before = activation_reuse_counts(catalog.root()).0;
             let finish_called = AtomicBool::new(false);
-            let reused = catalog.with_activation_publication(|| {
-                cache.reuse_dependency_activation(
-                    Some(&key),
-                    &cancellation,
-                    &analyzer,
-                    &catalog,
-                    &[DependencyPackEcosystem::Go],
-                    |o| {
-                        finish_called.store(true, Ordering::SeqCst);
-                        Some(o)
-                    },
-                )
-            });
+            let reused = catalog
+                .with_activation_publication(|receipt| {
+                    cache.reuse_dependency_activation(
+                        catalog.root(),
+                        receipt,
+                        Some(&key),
+                        &cancellation,
+                        &analyzer,
+                        &catalog,
+                        &[DependencyPackEcosystem::Go],
+                        |o| {
+                            finish_called.store(true, Ordering::SeqCst);
+                            Some(Ok(o))
+                        },
+                    )
+                })
+                .unwrap();
             assert!(reused.is_none());
             assert!(!finish_called.load(Ordering::SeqCst));
-            assert_eq!(ACTIVATION_REPLAYS.load(Ordering::Relaxed), before);
+            assert_eq!(activation_reuse_counts(catalog.root()).0, before);
         }
 
         // 3. reuse_subset_dependency_activation: positive
@@ -11370,48 +21208,56 @@ mod activation_read_tests {
                 let _guard = c.published.lock().unwrap();
                 flag.store(true, Ordering::SeqCst);
             }));
-            let before = ACTIVATION_REPLAYS.load(Ordering::Relaxed);
+            let before = activation_reuse_counts(catalog.root()).0;
             let finish_called = AtomicBool::new(false);
-            let reused = catalog.with_activation_publication(|| {
-                cache.reuse_subset_dependency_activation(
-                    Some(&key),
-                    &cancellation,
-                    &analyzer,
-                    &catalog,
-                    &[DependencyPackEcosystem::Go],
-                    |o| {
-                        finish_called.store(true, Ordering::SeqCst);
-                        Some(o)
-                    },
-                )
-            });
+            let reused = catalog
+                .with_activation_publication(|receipt| {
+                    cache.reuse_subset_dependency_activation(
+                        catalog.root(),
+                        receipt,
+                        Some(&key),
+                        &cancellation,
+                        &analyzer,
+                        &catalog,
+                        &[DependencyPackEcosystem::Go],
+                        |o| {
+                            finish_called.store(true, Ordering::SeqCst);
+                            Some(Ok(o))
+                        },
+                    )
+                })
+                .unwrap();
             assert!(reused.is_some());
             assert!(lock_acquired_in_hook.load(Ordering::SeqCst));
             assert!(finish_called.load(Ordering::SeqCst));
-            assert_eq!(ACTIVATION_REPLAYS.load(Ordering::Relaxed), before + 1);
+            assert_eq!(activation_reuse_counts(catalog.root()).0, before + 1);
         }
 
         // 4. reuse_subset_dependency_activation: swapped while lock dropped -> void
         {
             let (cache, key) = setup_cache(Box::new(swap_completed));
-            let before = ACTIVATION_REPLAYS.load(Ordering::Relaxed);
+            let before = activation_reuse_counts(catalog.root()).0;
             let finish_called = AtomicBool::new(false);
-            let reused = catalog.with_activation_publication(|| {
-                cache.reuse_subset_dependency_activation(
-                    Some(&key),
-                    &cancellation,
-                    &analyzer,
-                    &catalog,
-                    &[DependencyPackEcosystem::Go],
-                    |o| {
-                        finish_called.store(true, Ordering::SeqCst);
-                        Some(o)
-                    },
-                )
-            });
+            let reused = catalog
+                .with_activation_publication(|receipt| {
+                    cache.reuse_subset_dependency_activation(
+                        catalog.root(),
+                        receipt,
+                        Some(&key),
+                        &cancellation,
+                        &analyzer,
+                        &catalog,
+                        &[DependencyPackEcosystem::Go],
+                        |o| {
+                            finish_called.store(true, Ordering::SeqCst);
+                            Some(Ok(o))
+                        },
+                    )
+                })
+                .unwrap();
             assert!(reused.is_none());
             assert!(!finish_called.load(Ordering::SeqCst));
-            assert_eq!(ACTIVATION_REPLAYS.load(Ordering::Relaxed), before);
+            assert_eq!(activation_reuse_counts(catalog.root()).0, before);
         }
 
         // 5. replay_ecosystem (published completed_dependency_activation): positive
@@ -11422,22 +21268,30 @@ mod activation_read_tests {
                 let _guard = c.published.lock().unwrap();
                 flag.store(true, Ordering::SeqCst);
             }));
-            let before = ECOSYSTEM_REPLAYS.load(Ordering::Relaxed);
-            let replayed =
-                cache.replay_ecosystem(Some(&key), DependencyPackEcosystem::Go, &analyzer);
+            let before = activation_reuse_counts(catalog.root()).2;
+            let replayed = cache.replay_ecosystem(
+                catalog.root(),
+                Some(&key),
+                DependencyPackEcosystem::Go,
+                &analyzer,
+            );
             assert!(replayed.is_some());
             assert!(lock_acquired_in_hook.load(Ordering::SeqCst));
-            assert_eq!(ECOSYSTEM_REPLAYS.load(Ordering::Relaxed), before + 1);
+            assert_eq!(activation_reuse_counts(catalog.root()).2, before + 1);
         }
 
         // 6. replay_ecosystem (published completed_dependency_activation): swapped -> void
         {
             let (cache, key) = setup_cache(Box::new(swap_completed));
-            let before = ECOSYSTEM_REPLAYS.load(Ordering::Relaxed);
-            let replayed =
-                cache.replay_ecosystem(Some(&key), DependencyPackEcosystem::Go, &analyzer);
+            let before = activation_reuse_counts(catalog.root()).2;
+            let replayed = cache.replay_ecosystem(
+                catalog.root(),
+                Some(&key),
+                DependencyPackEcosystem::Go,
+                &analyzer,
+            );
             assert!(replayed.is_none());
-            assert_eq!(ECOSYSTEM_REPLAYS.load(Ordering::Relaxed), before);
+            assert_eq!(activation_reuse_counts(catalog.root()).2, before);
         }
 
         // 7 & 8. replay_ecosystem (stale_carried_activation): positive and swapped -> void
@@ -11452,13 +21306,22 @@ mod activation_read_tests {
             )
             .unwrap();
             old.published.lock().unwrap().snapshot = Some(Arc::clone(&snapshot));
-            old.retain_dependency_activation(
-                Some(key.clone()),
-                Some(key.clone()),
-                &outcome,
-                &catalog,
-                catalog.cache_identity().ok().as_ref(),
-            );
+            catalog
+                .with_activation_publication(|receipt| {
+                    old.retain_dependency_activation(
+                        receipt,
+                        Some(key.clone()),
+                        Some(key.clone()),
+                        &outcome,
+                        &catalog,
+                        catalog.cache_identity().ok().as_ref(),
+                    );
+                })
+                .unwrap();
+            let _ = old.complete_activation(SemanticModelActivationRead::for_test(
+                Some(Arc::clone(&snapshot)),
+                SemanticModelOverlayStatus::Ready,
+            ));
             let next = Arc::new(SemanticModelRuntimeCache::new(&budget));
             old.carry_activation_for_subset_to(&next, &snapshot, Some(key.clone()));
             let next_for_hook = Arc::clone(&next);
@@ -11478,12 +21341,16 @@ mod activation_read_tests {
                 let _guard = c.published.lock().unwrap();
                 flag.store(true, Ordering::SeqCst);
             }));
-            let before = ECOSYSTEM_REPLAYS.load(Ordering::Relaxed);
-            let replayed =
-                next.replay_ecosystem(Some(&key), DependencyPackEcosystem::Go, &analyzer);
+            let before = activation_reuse_counts(catalog.root()).2;
+            let replayed = next.replay_ecosystem(
+                catalog.root(),
+                Some(&key),
+                DependencyPackEcosystem::Go,
+                &analyzer,
+            );
             assert!(replayed.is_some());
             assert!(lock_acquired_in_hook.load(Ordering::SeqCst));
-            assert_eq!(ECOSYSTEM_REPLAYS.load(Ordering::Relaxed), before + 1);
+            assert_eq!(activation_reuse_counts(catalog.root()).2, before + 1);
         }
 
         {
@@ -11506,11 +21373,15 @@ mod activation_read_tests {
                     ..carried
                 });
             }));
-            let before = ECOSYSTEM_REPLAYS.load(Ordering::Relaxed);
-            let replayed =
-                next.replay_ecosystem(Some(&key), DependencyPackEcosystem::Go, &analyzer);
+            let before = activation_reuse_counts(catalog.root()).2;
+            let replayed = next.replay_ecosystem(
+                catalog.root(),
+                Some(&key),
+                DependencyPackEcosystem::Go,
+                &analyzer,
+            );
             assert!(replayed.is_none());
-            assert_eq!(ECOSYSTEM_REPLAYS.load(Ordering::Relaxed), before);
+            assert_eq!(activation_reuse_counts(catalog.root()).2, before);
         }
     }
 }

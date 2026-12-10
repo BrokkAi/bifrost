@@ -16,6 +16,89 @@ pub fn infix_operator<'source>(source: &'source str, node: Node<'_>) -> Option<&
     node.child_by_field_name("operator")
         .map(|operator| node_text(operator, source))
 }
+
+/// The receiver and the argument of an infix application `left op right`,
+/// which is the method call `left.op(right)`. SLS 6.12.3: an operator whose
+/// last character is `:` is right-associative and is a member of its right
+/// operand, so `h :: tail` is `tail.::(h)`.
+pub fn infix_receiver_and_argument<'tree>(
+    source: &str,
+    node: Node<'tree>,
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    let left = node.child_by_field_name("left")?;
+    let right = node.child_by_field_name("right")?;
+    if infix_operator(source, node)?.trim().ends_with(':') {
+        Some((right, left))
+    } else {
+        Some((left, right))
+    }
+}
+/// Source-ordered actuals of an infix call and whether argument adaptation is possible.
+pub struct ScalaInfixArguments<'tree> {
+    pub receiver: Node<'tree>,
+    pub arguments: Vec<Node<'tree>>,
+    pub adaptable: bool,
+    pub named: bool,
+}
+
+pub fn is_infix_named_argument(node: Node<'_>) -> bool {
+    node.kind() == "assignment_expression"
+        && node
+            .child_by_field_name("left")
+            .is_some_and(|left| left.kind() == "identifier")
+}
+
+pub fn infix_arguments<'tree>(
+    source: &str,
+    node: Node<'tree>,
+) -> Option<ScalaInfixArguments<'tree>> {
+    let (receiver, operand) = infix_receiver_and_argument(source, node)?;
+    if infix_operator(source, node)?.trim().ends_with(':') {
+        return Some(ScalaInfixArguments {
+            receiver,
+            arguments: vec![operand],
+            adaptable: false,
+            named: false,
+        });
+    }
+    let mut named = false;
+    let (arguments, adaptable) = match operand.kind() {
+        "tuple_expression" => {
+            let mut cursor = operand.walk();
+            let arguments: Vec<_> = operand
+                .named_children(&mut cursor)
+                .filter(|child| is_semantic_call_argument(*child))
+                .collect();
+            named = arguments
+                .iter()
+                .any(|child| is_infix_named_argument(*child));
+            if named {
+                (vec![operand], true)
+            } else {
+                let adaptable = arguments.len() >= 2;
+                (arguments, adaptable)
+            }
+        }
+        "parenthesized_expression" => {
+            let mut cursor = operand.walk();
+            (
+                operand
+                    .named_children(&mut cursor)
+                    .filter(|child| is_semantic_call_argument(*child))
+                    .collect(),
+                false,
+            )
+        }
+        "unit" => (Vec::new(), true),
+        _ => (vec![operand], false),
+    };
+    Some(ScalaInfixArguments {
+        receiver,
+        arguments,
+        adaptable,
+        named,
+    })
+}
 #[cfg(test)]
 use tree_sitter::Parser;
 
@@ -88,8 +171,9 @@ use brokk_bifrost_core::analyzer::scala_facts::{
 use brokk_bifrost_core::analyzer::source_facts::{SourceDeclarationId, SourceFactRows};
 
 /// A range-indexed consumer projection of canonical declaration properties.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ScalaSourceFacts {
+    pub(crate) retention_charge: brokk_bifrost_core::retention_budget::LazyRetentionCharge,
     pub callable_alternatives_by_range: HashMap<(usize, usize), ScalaCallableSourceAlternative>,
     pub field_type_paths_by_range: HashMap<(usize, usize), Vec<String>>,
     pub type_alias_paths_by_range: HashMap<(usize, usize), Vec<String>>,
@@ -98,6 +182,18 @@ pub struct ScalaSourceFacts {
     pub case_class_ranges: HashSet<(usize, usize)>,
     pub abstract_callable_ranges: HashSet<(usize, usize)>,
     pub generic_owner_facts_by_range: HashMap<(usize, usize), ScalaGenericOwnerSourceFacts>,
+}
+
+impl brokk_bifrost_core::retention_budget::SelfCharged for ScalaSourceFacts {
+    fn allocation_charge(&self) -> &brokk_bifrost_core::retention_budget::AllocationCharge {
+        self.retention_charge.allocation_charge()
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalaSourceFacts {
+    fn retained_bytes(&self) -> usize {
+        self.estimated_retained_bytes()
+    }
 }
 
 impl ScalaSourceFacts {
@@ -151,41 +247,69 @@ impl ScalaSourceFacts {
     /// memo. The estimate includes container capacities and nested strings and
     /// paths that are not covered by `size_of::<Self>()`.
     pub fn estimated_retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::{allocation_size, hash_table_heap_bytes};
+        fn vec_heap<T>(values: &Vec<T>) -> usize {
+            allocation_size(values.capacity().saturating_mul(std::mem::size_of::<T>()))
+        }
+        fn strings(values: &Vec<String>) -> usize {
+            vec_heap(values)
+                + values
+                    .iter()
+                    .map(|s| allocation_size(s.capacity()))
+                    .sum::<usize>()
+        }
+        fn expression(value: &ScalaTypeExpressionPath) -> usize {
+            strings(&value.segments)
+                + vec_heap(&value.arguments)
+                + value.arguments.iter().map(expression).sum::<usize>()
+        }
+        fn lists<T>(values: &Vec<Vec<T>>, inner: impl Fn(&T) -> usize) -> usize {
+            vec_heap(values)
+                + values
+                    .iter()
+                    .map(|list| vec_heap(list) + list.iter().map(&inner).sum::<usize>())
+                    .sum::<usize>()
+        }
         let mut bytes = std::mem::size_of::<Self>();
-        bytes = bytes.saturating_add(
-            self.callable_alternatives_by_range
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(
-                    (usize, usize),
-                    ScalaCallableSourceAlternative,
-                )>()),
+        bytes += hash_table_heap_bytes(
+            self.callable_alternatives_by_range.capacity(),
+            std::mem::size_of::<((usize, usize), ScalaCallableSourceAlternative)>(),
         );
-        bytes = bytes.saturating_add(
-            self.callable_alternatives_by_range
-                .values()
-                .map(ScalaCallableSourceAlternative::estimated_retained_bytes)
-                .sum::<usize>(),
-        );
-        for (map, value_size) in [
-            (
-                &self.field_type_paths_by_range,
-                std::mem::size_of::<((usize, usize), Vec<String>)>(),
-            ),
-            (
-                &self.type_alias_paths_by_range,
-                std::mem::size_of::<((usize, usize), Vec<String>)>(),
-            ),
+        for value in self.callable_alternatives_by_range.values() {
+            bytes += vec_heap(&value.shape);
+            bytes += lists(&value.parameter_defaults, |_| 0);
+            bytes += lists(&value.parameter_function_arities, |_| 0);
+            bytes += lists(&value.parameter_type_paths, |path| {
+                path.as_ref().map_or(0, strings)
+            });
+            bytes += lists(&value.parameter_type_expressions, |path| {
+                path.as_ref().map_or(0, expression)
+            });
+            bytes += lists(&value.parameter_function_type_paths, |paths| {
+                paths.as_ref().map_or(0, |paths| {
+                    vec_heap(paths)
+                        + paths
+                            .iter()
+                            .map(|path| path.as_ref().map_or(0, strings))
+                            .sum::<usize>()
+                })
+            });
+            bytes += value
+                .extension_receiver_type_path
+                .as_ref()
+                .map_or(0, strings);
+            bytes += value.return_type_path.as_ref().map_or(0, strings);
+            bytes += value.return_type_expression.as_ref().map_or(0, expression);
+        }
+        for map in [
+            &self.field_type_paths_by_range,
+            &self.type_alias_paths_by_range,
         ] {
-            bytes = bytes.saturating_add(map.capacity().saturating_mul(value_size));
-            bytes = bytes.saturating_add(
-                map.values()
-                    .map(|path| {
-                        path.capacity()
-                            .saturating_mul(std::mem::size_of::<String>())
-                            .saturating_add(path.iter().map(String::capacity).sum::<usize>())
-                    })
-                    .sum::<usize>(),
+            bytes += hash_table_heap_bytes(
+                map.capacity(),
+                std::mem::size_of::<((usize, usize), Vec<String>)>(),
             );
+            bytes += map.values().map(strings).sum::<usize>();
         }
         for ranges in [
             &self.stable_owner_ranges,
@@ -193,21 +317,19 @@ impl ScalaSourceFacts {
             &self.case_class_ranges,
             &self.abstract_callable_ranges,
         ] {
-            bytes = bytes.saturating_add(
-                ranges
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
-            );
+            bytes +=
+                hash_table_heap_bytes(ranges.capacity(), std::mem::size_of::<(usize, usize)>());
         }
-        bytes = bytes.saturating_add(self.generic_owner_facts_by_range.capacity().saturating_mul(
+        bytes += hash_table_heap_bytes(
+            self.generic_owner_facts_by_range.capacity(),
             std::mem::size_of::<((usize, usize), ScalaGenericOwnerSourceFacts)>(),
-        ));
-        bytes.saturating_add(
-            self.generic_owner_facts_by_range
-                .values()
-                .map(ScalaGenericOwnerSourceFacts::estimated_retained_bytes)
-                .sum::<usize>(),
-        )
+        );
+        for value in self.generic_owner_facts_by_range.values() {
+            bytes += strings(&value.type_parameters)
+                + vec_heap(&value.supertypes)
+                + value.supertypes.iter().map(expression).sum::<usize>();
+        }
+        bytes
     }
 }
 
@@ -1307,6 +1429,20 @@ struct ScalaPackageContextSegment {
     start_byte: usize,
     prefixes: Vec<String>,
     package_segments: Vec<String>,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalaPackageContextIndex {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + brokk_bifrost_core::hash::vec_slot_bytes(&self.segments)
+            + self
+                .segments
+                .iter()
+                .map(|segment| {
+                    segment.prefixes.retained_bytes() + segment.package_segments.retained_bytes()
+                })
+                .sum::<usize>()
+    }
 }
 
 impl ScalaPackageContextIndex {
@@ -3013,32 +3149,19 @@ pub fn is_scala_named_argument_assignment(node: Node<'_>) -> bool {
             })
 }
 
-pub fn terminal_invocation_owner_name(node: Node<'_>) -> Option<Node<'_>> {
-    match node.kind() {
-        "identifier" | "type_identifier" => Some(node),
-        // A curried application such as `f(a)(label = b)` hangs the later
-        // argument lists off nested `call_expression` functions. Every list
-        // applies the same callee, so the terminal name of the inner call is
-        // this invocation's owner name.
-        "call_expression" => node
-            .child_by_field_name("function")
-            .and_then(terminal_invocation_owner_name),
-        "generic_function" => node
-            .child_by_field_name("function")
-            .and_then(terminal_invocation_owner_name),
-        "generic_type" => node
-            .child_by_field_name("type")
-            .and_then(terminal_invocation_owner_name),
-        "field_expression" => node
-            .child_by_field_name("field")
-            .and_then(terminal_invocation_owner_name),
-        "stable_type_identifier" => {
-            let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .last()
-                .and_then(terminal_invocation_owner_name)
-        }
-        _ => None,
+pub fn terminal_invocation_owner_name(mut node: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        node = match node.kind() {
+            "identifier" | "type_identifier" => return Some(node),
+            "call_expression" | "generic_function" => node.child_by_field_name("function")?,
+            "generic_type" => node.child_by_field_name("type")?,
+            "field_expression" => node.child_by_field_name("field")?,
+            "stable_type_identifier" => {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor).last()?
+            }
+            _ => return None,
+        };
     }
 }
 
@@ -3173,11 +3296,7 @@ fn pattern_contains_identifier(node: Node<'_>, name: &str, source: &str) -> bool
         if current.kind() == "stable_identifier" {
             continue;
         }
-        for index in (0..current.named_child_count()).rev() {
-            if let Some(child) = current.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
     false
 }
@@ -3276,9 +3395,13 @@ object Roleful { def apply(using String): Roleful = new Roleful(0) }
         let files = (0..8)
             .map(|index| ProjectFile::new(root.clone(), format!("src/cache/file-{index:02}.scala")))
             .collect::<Vec<_>>();
+        let cap = (crate::scala::graph::inverted::weight_scala_source_facts(&files[0], &prototype)
+            as u64)
+            .saturating_add(1024);
         let budget =
-            crate::scala::graph::inverted::weight_scala_source_facts(&files[0], &prototype) as u64;
-        let cache = crate::scala::graph::inverted::new_scala_source_facts_cache(budget);
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(cap * 16);
+        let cache =
+            crate::scala::graph::inverted::new_scala_source_facts_cache_budgeted(&budget, cap);
         let constructions = AtomicUsize::new(0);
         let load = |file: ProjectFile| {
             cache.get_with(file, || {
@@ -3296,19 +3419,16 @@ object Roleful { def apply(using String): Roleful = new Roleful(0) }
         for file in &files[1..] {
             load(file.clone());
         }
-        cache.run_pending_tasks();
-
-        assert!(cache.weighted_size() <= budget);
-        assert_eq!(cache.entry_count(), 1, "one entry fits in the test budget");
+        assert!(cache.accounted_bytes() <= cap);
         let evicted_file = files
             .iter()
-            .find(|file| cache.get(*file).is_none())
+            .skip(1)
+            .find(|file| !cache.contains(file))
             .expect("cache pressure evicted a resident Scala facts entry")
             .clone();
         let constructions_before_reload = constructions.load(Ordering::Relaxed);
 
         let restored_facts = load(evicted_file);
-        cache.run_pending_tasks();
         let independently_parsed =
             Arc::new(scala_source_facts(source).expect("Scala source facts"));
 
@@ -3347,7 +3467,7 @@ object Roleful { def apply(using String): Roleful = new Roleful(0) }
             restored_facts.generic_owner_facts_by_range,
             independently_parsed.generic_owner_facts_by_range
         );
-        assert!(cache.weighted_size() <= budget);
+        assert!(cache.accounted_bytes() <= cap);
     }
 
     #[test]
@@ -3563,11 +3683,7 @@ object Outer {
             if node.kind() == "identifier" && node_text(node, source) == "run" {
                 calls.push(node);
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(calls.len(), 2);
         let block = call_site_shape_for_reference(calls[0], source).expect("block call shape");

@@ -1,16 +1,20 @@
 //! Exact, sealed publication of a JVM provider's catalog row projection.
 
-use super::{AnalyzerStore, Result, StoreError};
-use rusqlite::{
-    OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter, types::Value,
+pub use brokk_bifrost_store_api::jvm_external_publication::{
+    JvmExternalCertificate, JvmExternalPublication,
 };
+
+use super::model_catalog::{catalog_sql_value, catalog_value};
+use super::{AnalyzerStore, Result, StoreError};
+use brokk_bifrost_store_api::model_catalog::CatalogValue as Value;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 use sha2::{Digest, Sha256};
 
 fn projection_identity_from_lever(lever: [u8; 32]) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"jvm-external-projection-identity/v1");
     digest.update(lever);
-    digest.update(brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::SEMANTIC_ROWS_INDEX_VERSION.to_le_bytes());
+    digest.update(brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::rows::SEMANTIC_ROWS_INDEX_VERSION.to_le_bytes());
     digest.finalize().into()
 }
 
@@ -162,49 +166,7 @@ impl<T> JvmInventoryMemoValue<T> {
     }
 }
 
-/// A request clock can advance only across a contiguous prefix of its own writes.
-/// An older source binding remains covered by that prefix; a source clock from
-/// before the prefix instead exposes an earlier, unaccounted-for change.
-#[derive(Clone, Copy, Debug)]
-pub(in crate::analyzer::store) struct JvmInventoryRequestClock {
-    captured: i64,
-    generation: i64,
-}
-
-impl JvmInventoryRequestClock {
-    pub(super) fn captured(generation: i64) -> Self {
-        Self {
-            captured: generation,
-            generation,
-        }
-    }
-
-    pub(super) fn generation(self) -> i64 {
-        self.generation
-    }
-    pub(super) fn captured_generation(self) -> i64 {
-        self.captured
-    }
-
-    #[cfg(test)]
-    pub(super) fn after_own_publications(mut self, generation: i64) -> Self {
-        assert!(
-            generation >= self.generation,
-            "the JVM inventory clock is monotonic"
-        );
-        self.generation = generation;
-        self
-    }
-
-    pub(super) fn with_source_generation(self, source: Option<i64>) -> Self {
-        match source {
-            Some(generation) if generation < self.captured => Self::captured(generation),
-            // Only the owned writer prefix can advance a captured clock. A newer
-            // independent binding must not hide a foreign inventory mutation.
-            _ => self,
-        }
-    }
-}
+pub use brokk_bifrost_resolution::model_catalog::JvmInventoryRequestClock;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PublicationStore {
@@ -246,7 +208,7 @@ pub(super) fn request_jvm_inventory_reader(
 /// certificate stays immutable; only a committed own-publication token can
 /// extend its upper bound. This object contains no per-file state.
 #[doc(hidden)]
-pub struct JvmInventoryPublicationClock {
+pub(super) struct JvmInventoryPublicationClock {
     store: PublicationStore,
     certified_generation: i64,
     upper: std::sync::atomic::AtomicI64,
@@ -254,10 +216,8 @@ pub struct JvmInventoryPublicationClock {
 
 impl JvmInventoryPublicationClock {
     pub(super) fn snapshot(&self) -> JvmInventoryRequestClock {
-        JvmInventoryRequestClock {
-            captured: self.certified_generation,
-            generation: self.generation(),
-        }
+        JvmInventoryRequestClock::captured(self.certified_generation)
+            .after_own_publications(self.generation())
     }
 
     fn generation(&self) -> i64 {
@@ -284,7 +244,18 @@ impl AnalyzerStore {
     /// Construct once when certifying a request reader, then retain it in that
     /// reader's OuterRequest resource. Never reuse this handle in a new request.
     #[doc(hidden)]
-    pub fn jvm_inventory_publication_clock(
+    pub fn jvm_inventory_read_clock(
+        &self,
+        generation: i64,
+    ) -> brokk_bifrost_resolution::model_catalog::JvmInventoryReadClock {
+        clock_minter().wrap(self.jvm_inventory_publication_clock(generation), |any| {
+            any.downcast_ref::<JvmInventoryPublicationClock>()
+                .expect("JvmInventoryPublicationClock")
+                .snapshot()
+        })
+    }
+
+    pub(super) fn jvm_inventory_publication_clock(
         &self,
         certified_generation: i64,
     ) -> std::sync::Arc<JvmInventoryPublicationClock> {
@@ -365,6 +336,7 @@ mod publication_transaction {
     pub(in crate::analyzer::store) struct JvmExternalPublicationTransaction<'connection> {
         transaction: Transaction<'connection>,
         own_clock: Option<(PublicationClock, i64)>,
+        observed: i64,
     }
 
     impl<'connection> JvmExternalPublicationTransaction<'connection> {
@@ -374,29 +346,37 @@ mod publication_transaction {
         ) -> Result<Self> {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let observed =
+                AnalyzerStore::jvm_external_inventory_generation_in_snapshot(&transaction)?;
             let own_clock = match own_clock {
-                Some(clock) => {
-                    let observed =
-                        AnalyzerStore::jvm_external_inventory_generation_in_snapshot(&transaction)?;
-                    (clock.generation() == observed).then_some((clock, observed))
-                }
+                Some(clock) => (clock.generation() == observed).then_some((clock, observed)),
                 None => None,
             };
             Ok(Self {
                 transaction,
                 own_clock,
+                observed,
             })
         }
 
         pub(in crate::analyzer::store) fn commit(self) -> Result<()> {
+            let committed =
+                AnalyzerStore::jvm_external_inventory_generation_in_snapshot(&self.transaction)?;
             let published = self
                 .own_clock
-                .map(|(clock, observed)| {
-                    AnalyzerStore::jvm_external_inventory_generation_in_snapshot(&self.transaction)
-                        .map(|committed| (clock, observed, committed))
-                })
-                .transpose()?;
+                .map(|(clock, observed)| (clock, observed, committed));
             self.transaction.commit()?;
+            if committed != self.observed {
+                // The writer lock remains held after COMMIT, so readers cannot
+                // observe the new epoch before the published rows are visible.
+                brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
+                brokk_bifrost_core::profiling::note_with(|| {
+                    format!(
+                        "jvm_external_inventory.epoch_advanced observed={} committed={committed}",
+                        self.observed
+                    )
+                });
+            }
             if let Some((clock, observed, committed)) = published {
                 // Both callers execute this whole method under StoreWriter's
                 // Local mutex or serialized persistent writer job. That writer
@@ -422,24 +402,7 @@ pub(super) use publication_transaction::JvmExternalPublicationTransaction;
 
 /// Values use the target inventory table's column order, including provider_id.
 /// The caller reads these through its pinned catalog handle. No decoded shard is used.
-#[derive(Debug)]
-pub struct JvmExternalProjection {
-    pub semantic_sha256: String,
-    pub provider_id: String,
-    pub source_identity: String,
-    pub owners: Vec<Vec<Value>>,
-    pub members: Vec<Vec<Value>>,
-    pub supertypes: Vec<Vec<Value>>,
-}
-
-/// Certificate observed by the request's own publication transaction.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct JvmExternalCertificate {
-    pub provider_id: String,
-    pub projection_identity: [u8; 32],
-    pub source_identity: String,
-    pub projection_digest: Vec<u8>,
-}
+pub use brokk_bifrost_resolution::store_jvm_python_api::JvmExternalProjection;
 
 fn read_certificate(
     conn: &rusqlite::Connection,
@@ -475,13 +438,6 @@ fn read_certificates_in_snapshot(
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JvmExternalPublication {
-    Available,
-    Unavailable,
-    Conflict,
 }
 
 const OWNER_COLUMNS: &str = "provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete,type_parameters_jsonb";
@@ -551,7 +507,10 @@ impl AnalyzerStore {
                 Ok((
                     row.get::<_, String>(0)?,
                     (1..4)
-                        .map(|column| row.get::<_, Value>(column))
+                        .map(|column| {
+                            row.get::<_, rusqlite::types::Value>(column)
+                                .map(catalog_value)
+                        })
                         .collect::<rusqlite::Result<Vec<_>>>()?,
                 ))
             })
@@ -578,7 +537,10 @@ impl AnalyzerStore {
                 let rows = statement
                     .query_map([provider], |row| {
                         (0..width)
-                            .map(|column| row.get::<_, Value>(column))
+                            .map(|column| {
+                                row.get::<_, rusqlite::types::Value>(column)
+                                    .map(catalog_value)
+                            })
                             .collect::<rusqlite::Result<Vec<_>>>()
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -642,7 +604,7 @@ fn read_rows(
     let rows = statement
         .query_map([provider], |row| {
             (0..width)
-                .map(|i| row.get(i))
+                .map(|i| row.get::<_, rusqlite::types::Value>(i).map(catalog_value))
                 .collect::<rusqlite::Result<Vec<Value>>>()
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -860,7 +822,7 @@ impl AnalyzerStore {
                 let mut statement = tx.prepare_cached(&sql)?;
                 for row in rows {
                     if cancelled() { return Err(StoreError::cancelled("JVM publication cancelled")); }
-                    statement.execute(params_from_iter(row))?;
+                    statement.execute(params_from_iter(row.iter().map(catalog_sql_value)))?;
                 }
             }
             if !readback_matches(&tx, &source, &digest)? {
@@ -878,6 +840,29 @@ impl AnalyzerStore {
     }
 }
 
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_store_jvm_external_projection_identity_v1() -> [u8; 32] {
+    jvm_external_projection_identity()
+}
+static CLOCK_MINTER: std::sync::OnceLock<
+    brokk_bifrost_resolution::model_catalog::JvmInventoryReadClockMinter,
+> = std::sync::OnceLock::new();
+
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_store_receive_jvm_inventory_clock_minter_v1(
+    minter: brokk_bifrost_resolution::model_catalog::JvmInventoryReadClockMinter,
+) {
+    CLOCK_MINTER.get_or_init(|| minter);
+}
+
+pub(super) fn clock_minter() -> brokk_bifrost_resolution::model_catalog::JvmInventoryReadClockMinter
+{
+    if CLOCK_MINTER.get().is_none() {
+        brokk_bifrost_resolution::model_catalog::deliver_jvm_inventory_clock_minter_to_store();
+    }
+    *CLOCK_MINTER.get().expect("store clock minter delivered")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,6 +873,71 @@ mod tests {
             "locator":{"kind":"artifact","path":"fixture.jar","symbol":"p.C"}
         }]))
         .unwrap()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18452: JVM projection publication did not advance analyzer_input_epoch"
+    )]
+    fn jvm_external_publication_advances_input_epoch_only_for_changed_generation() {
+        // The epoch is process-global; isolate exact no-change assertions from
+        // other tests that can publish concurrently.
+        const CHILD: &str = "BIFROST_18452_EPOCH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--test-threads=1"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        use brokk_bifrost_core::analyzer::project::analyzer_input_epoch;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let before = analyzer_input_epoch();
+        let generation = store.jvm_external_inventory_generation().unwrap();
+        store
+            .publish_jvm_external_projection(|| Ok(Some(source())), || false)
+            .unwrap();
+        let after = analyzer_input_epoch();
+        assert!(store.jvm_external_inventory_generation().unwrap() > generation);
+        assert_eq!(after, before + 1);
+        store
+            .publish_jvm_external_projection(|| Ok(Some(source())), || false)
+            .unwrap();
+        assert_eq!(analyzer_input_epoch(), after);
+
+        let types = legacy_types();
+        store
+            .publish_jvm_external_inventory_facts("legacy-epoch".into(), &types, &[], true)
+            .unwrap();
+        let generation = store.jvm_external_inventory_generation().unwrap();
+        let after = analyzer_input_epoch();
+        store
+            .publish_jvm_external_inventory_facts("legacy-epoch".into(), &types, &[], true)
+            .unwrap();
+        assert_eq!(
+            store.jvm_external_inventory_generation().unwrap(),
+            generation
+        );
+        assert_eq!(analyzer_input_epoch(), after);
+        // The ordinary legacy repeat returns at the membership probe. Exercise
+        // the raced INSERT OR IGNORE path that can still commit a no-op.
+        store.conn.execute(|conn| {
+            let tx = JvmExternalPublicationTransaction::begin(conn, None)?;
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,?2,'',?3,'uncertified')",
+                params![jvm_external_provider_id("legacy-epoch"), "legacy-epoch", jvm_external_projection_identity()],
+            )?;
+            assert_eq!(inserted, 0);
+            tx.commit()
+        }).unwrap();
+        assert_eq!(
+            store.jvm_external_inventory_generation().unwrap(),
+            generation
+        );
+        assert_eq!(analyzer_input_epoch(), after);
     }
 
     #[test]
@@ -1025,9 +1075,8 @@ mod tests {
                 &self,
                 operation: &'static str,
                 error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
-            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
-            {
-                crate::analyzer::store::model_catalog::catalog_row_error(operation, error)
+            ) -> brokk_bifrost_store_api::model_catalog::CatalogReadError {
+                crate::analyzer::store::model_catalog::catalog_row_error(operation, error).into()
             }
 
             fn owned_rows(
@@ -1040,7 +1089,7 @@ mod tests {
                 _: &brokk_bifrost_core::cancellation::CancellationToken,
             ) -> std::result::Result<
                 OwnedCatalogRows,
-                crate::analyzer::semantic_model::catalog::CatalogError,
+                brokk_bifrost_store_api::model_catalog::CatalogReadError,
             > {
                 unimplemented!("this regression reads the real store, not catalog rows")
             }
@@ -1079,9 +1128,7 @@ mod tests {
                                 .provider_id
                                 .clone()]),
                             inventory_generation: Some(generation),
-                            inventory_clock: Some(
-                                store.jvm_inventory_publication_clock(generation),
-                            ),
+                            inventory_clock: Some(store.jvm_inventory_read_clock(generation)),
                             reader: Arc::new(UnusedCatalogRows),
                             binding: ReaderBinding([0; 32]),
                         })))
@@ -1122,22 +1169,28 @@ mod tests {
                 .into_value()
                 .is_none()
         );
-        with_jvm_inventory_publication_clock(&store, clock, || {
-            store
-                .publish_jvm_external_inventory_facts(
-                    "request-own-direct".into(),
-                    &direct_types,
-                    &[],
-                    true,
-                )
-                .unwrap();
-        });
-        let adopted = clock.generation();
+        with_jvm_inventory_publication_clock(
+            &store,
+            &clock_minter()
+                .unwrap::<JvmInventoryPublicationClock>(clock)
+                .unwrap(),
+            || {
+                store
+                    .publish_jvm_external_inventory_facts(
+                        "request-own-direct".into(),
+                        &direct_types,
+                        &[],
+                        true,
+                    )
+                    .unwrap();
+            },
+        );
+        let adopted = clock.snapshot().generation();
         assert!(adopted > certified.unwrap());
         let second = reader(&request);
         assert_eq!(second.inventory_generation, certified);
         assert_eq!(second.certified_providers, certified_providers);
-        assert!(Arc::ptr_eq(clock, second.inventory_clock.as_ref().unwrap()));
+        assert!(clock.ptr_eq(second.inventory_clock.as_ref().unwrap()));
         let acquired = guarded_owner(&second, &providers).unwrap();
         assert!(matches!(acquired.proof(), JvmInventoryMemoProof::Legacy(_)));
         let owner = acquired.clone().into_value().unwrap().unwrap();
@@ -1154,7 +1207,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(clock.generation(), adopted);
+        assert_eq!(clock.snapshot().generation(), adopted);
         assert!(
             guarded_owner(&second, &providers)
                 .unwrap_err()
@@ -1172,9 +1225,14 @@ mod tests {
         let current = store.jvm_external_inventory_generation().unwrap();
         assert_eq!(fresh.inventory_generation, Some(current));
         assert_ne!(fresh.inventory_generation, certified);
-        assert!(!Arc::ptr_eq(clock, fresh.inventory_clock.as_ref().unwrap()));
+        assert!(!clock.ptr_eq(fresh.inventory_clock.as_ref().unwrap()));
         assert_eq!(
-            fresh.inventory_clock.as_ref().unwrap().generation(),
+            fresh
+                .inventory_clock
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .generation(),
             current
         );
         assert_eq!(
@@ -1600,21 +1658,6 @@ mod tests {
                     .query_map([], |row| row.get::<_, Option<bool>>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 assert_eq!(flags, [Some(false), Some(true)]);
-                assert!(conn.execute("UPDATE jvm_external_owner_members SET is_abstract=NULL WHERE provider_id=(SELECT provider_id FROM jvm_external_provider_publications WHERE semantic_sha256='sha')", []).is_err());
-                assert!(
-                    conn.execute(
-                        "UPDATE jvm_external_owners SET values_complete=0 WHERE provider_id=(SELECT provider_id FROM jvm_external_provider_publications WHERE semantic_sha256='sha')",
-                        []
-                    )
-                    .is_err()
-                );
-                assert!(
-                    conn.execute(
-                        "DELETE FROM jvm_external_owners WHERE provider_id=(SELECT provider_id FROM jvm_external_provider_publications WHERE semantic_sha256='sha')",
-                        []
-                    )
-                    .is_err()
-                );
             assert!(
                 conn.execute(
                     "UPDATE jvm_external_provider_publications SET owner_count=0 WHERE provider_id=(SELECT provider_id FROM jvm_external_provider_publications WHERE semantic_sha256='sha')",

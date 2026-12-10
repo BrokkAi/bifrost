@@ -69,6 +69,7 @@ use brokk_bifrost_cpp::graph::extractor::enclosing_lexical_scope_components as c
 use brokk_bifrost_cpp::graph::extractor::initialized_ordinary_type_imports as cpp_initialized_effective_using_imports;
 use brokk_bifrost_cpp::graph::extractor::resolve_bare_call_target as cpp_resolve_bare_call_target;
 use brokk_bifrost_cpp::graph::extractor::resolve_block_using_call_target as cpp_resolve_block_using_call_target;
+use brokk_bifrost_cpp::graph::extractor::resolve_callable_candidates_with_relatedness as cpp_resolve_callable_candidates_with_relatedness;
 use brokk_bifrost_cpp::graph::extractor::resolve_type_components_lexically_at_preserving_alias as cpp_resolve_type_components_lexically_at_preserving_alias;
 use brokk_bifrost_cpp::graph::extractor::{
     QualifiedReceiverBase,
@@ -78,6 +79,7 @@ use brokk_bifrost_cpp::graph::extractor::{
     macro_fracture_boundary as cpp_macro_fracture_boundary, qualified_receiver_base,
 };
 use brokk_bifrost_cpp::graph::extractor::{QualifierOwnerSelection, select_qualifier_owner};
+use brokk_bifrost_cpp::graph::resolver::CallArityEvidence;
 use brokk_bifrost_cpp::graph::resolver::CppTemplateResolutionError;
 use brokk_bifrost_cpp::graph::resolver::DesignatedInitializerOwner as CppDesignatedInitializerOwner;
 use brokk_bifrost_cpp::graph::resolver::LexicalTypeResolution as CppLexicalTypeResolution;
@@ -104,13 +106,14 @@ use brokk_bifrost_cpp::graph::resolver::normalize_type_text as normalize_cpp_typ
 use brokk_bifrost_cpp::graph::resolver::recovered_c_new_expression_argument_at as cpp_recovered_c_new_expression_argument_at;
 use brokk_bifrost_cpp::graph::resolver::{
     CppClassDeclarationStrength, MacroLocalBinding, OrdinaryMacroReferenceResolution,
-    anonymous_aggregate_owner, c_offsetof_member_parts, cpp_binding_parts,
-    cpp_class_declaration_strength, cpp_field_expression_receiver, cpp_new_expression_type_node,
-    cpp_qualified_name_has_scope_suffix, cpp_template_function_has_type_owner,
-    declaration_declarator, field_declared_binding, field_initializer_holds_subobject,
-    guard_requirements_hold_at_reference, is_c_offsetof_member_node,
-    is_c_sizeof_expression_type_candidate, is_c_source_file, is_type_shaped_template_argument_name,
-    preprocessor_guard_environment, recovered_c_block_call_envelope,
+    PreprocessorContextCache, anonymous_aggregate_owner, c_offsetof_member_parts,
+    cpp_binding_parts, cpp_class_declaration_strength, cpp_field_expression_receiver,
+    cpp_member_call_callee, cpp_new_expression_type_node, cpp_qualified_name_has_scope_suffix,
+    cpp_template_function_has_type_owner, declaration_declarator, field_declared_binding,
+    field_initializer_holds_subobject, guard_requirements_hold_at_reference,
+    is_c_offsetof_member_node, is_c_sizeof_expression_type_candidate, is_c_source_file,
+    is_type_shaped_template_argument_name, preprocessor_guard_environment,
+    preprocessor_guard_environment_with_cache, recovered_c_block_call_envelope,
     recovered_c_new_expression_argument_at, recovered_macro_decorated_declarator_type,
     same_logical_symbol, same_visible_symbol, select_alias_spelling_with_agreed_targets,
     type_owner_of,
@@ -143,14 +146,32 @@ fn definition_memo_value<K: Eq + std::hash::Hash, V: Clone>(
 ) -> V {
     let value = memo
         .read_mut(&memo_attribution(analyzer), |entries, capture| {
-            Ok::<_, std::convert::Infallible>(Arc::clone(
-                entries
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(capture.build(build))),
-            ))
+            if let Some(entry) = entries.get(&key) {
+                return Ok::<_, std::convert::Infallible>(Arc::clone(entry));
+            }
+            let entry = Arc::new(capture.build(build));
+            if entry
+                .retainable_in(brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run)
+            {
+                entries.insert(key, Arc::clone(&entry));
+            } else {
+                brokk_bifrost_core::profile_count!("memo.not_retained.run", 1);
+            }
+            Ok(entry)
         })
         .expect("infallible definition memo build");
     (*value).clone()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static DEFINITION_BUILDS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_definition_builds_for_test() -> (usize, usize) {
+    DEFINITION_BUILDS.with(|counts| counts.replace((0, 0)))
 }
 
 #[derive(Default)]
@@ -164,7 +185,101 @@ pub(crate) struct CppDefinitionState {
     pub(crate) cpp_class_range_builds: usize,
 }
 
+impl brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLanguageState
+    for CppDefinitionState
+{
+    fn retention_bytes(&self) -> Option<usize> {
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        let Self {
+            cpp_visibility,
+            cpp_live_sources_seeded,
+            cpp_structural_alias_paths,
+            cpp_class_ranges,
+            #[cfg(test)]
+                cpp_class_range_builds: _,
+        } = self;
+        Some(
+            std::mem::size_of::<Self>()
+                + definition_memo_bytes(cpp_visibility, RetainedBytes::retained_bytes, |data| {
+                    arc_value_bytes::<brokk_bifrost_cpp::graph::resolver::VisibilityIndexData>(
+                        data.as_ref().retained_bytes(),
+                    )
+                })
+                + definition_memo_bytes(cpp_live_sources_seeded, |_| 0, |_| 0)
+                + definition_memo_bytes(
+                    cpp_structural_alias_paths,
+                    RetainedBytes::retained_bytes,
+                    RetainedBytes::retained_bytes,
+                )
+                + definition_memo_bytes(
+                    cpp_class_ranges,
+                    RetainedBytes::retained_bytes,
+                    |ranges| arc_value_bytes::<ClassRangeIndex>(ranges.as_ref().retained_bytes()),
+                ),
+        )
+    }
+
+    fn fills_are_self_receipted(&self) -> bool {
+        true
+    }
+
+    fn can_carry(&self) -> bool {
+        self.exclusively_owned()
+    }
+}
+
+/// Bytes of one `Arc<T>` field: the pointer, the shared allocation holding
+/// the counts and `T`, and `T`'s own heap. `pointee_bytes` is `T`'s full size.
+fn arc_value_bytes<T>(pointee_bytes: usize) -> usize {
+    use std::mem::size_of;
+    size_of::<Arc<T>>()
+        + brokk_bifrost_core::allocation_size::allocation_size(
+            2 * size_of::<usize>() + size_of::<T>(),
+        )
+        + pointee_bytes.saturating_sub(size_of::<T>())
+}
+
+/// Heap bytes of a definition memo: its table, keys, entry allocations,
+/// read receipts and values. `key` and `value` return full retained sizes.
+fn definition_memo_bytes<K, V>(
+    memo: &DefinitionMemo<K, V>,
+    key: impl Fn(&K) -> usize,
+    value: impl Fn(&V) -> usize,
+) -> usize {
+    use std::mem::size_of;
+    memo.account(|entries| {
+        brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
+            K,
+            Arc<ReplayingMemoEntry<V, ReadKey>>,
+        )>(entries.capacity())
+            + entries
+                .iter()
+                .map(|(entry_key, entry)| {
+                    key(entry_key).saturating_sub(size_of::<K>())
+                        + brokk_bifrost_core::allocation_size::allocation_size(
+                            2 * size_of::<usize>() + size_of::<ReplayingMemoEntry<V, ReadKey>>(),
+                        )
+                        + entry.allocated_read_bytes(
+                            brokk_bifrost_analysis::analyzer::common::allocated_read_key_bytes,
+                        )
+                        + value(entry.value()).saturating_sub(size_of::<V>())
+                })
+                .sum::<usize>()
+    })
+}
+
 impl CppDefinitionState {
+    /// A visibility handle can fill lazy cells after the state is weighed.
+    /// Retain the state only after every call-local handle has been dropped.
+    pub(crate) fn exclusively_owned(&self) -> bool {
+        self.cpp_visibility.account(|entries| {
+            entries
+                .values()
+                .filter(|entry| Arc::strong_count(entry.value()) != 1)
+                .count()
+        }) == 0
+    }
+
     pub(crate) fn cpp_visibility<'a>(
         &mut self,
         cpp: &'a crate::analyzer::CppAnalyzer,
@@ -179,6 +294,11 @@ impl CppDefinitionState {
             let _ = cpp.analyzed_files();
         });
         let data = definition_memo_value(&mut self.cpp_visibility, analyzer, file.clone(), || {
+            #[cfg(any(test, feature = "test-support"))]
+            DEFINITION_BUILDS.with(|counts| {
+                let (visibility, classes) = counts.get();
+                counts.set((visibility + 1, classes));
+            });
             let roots = HashSet::from_iter([file.clone()]);
             CppVisibilityIndex::build(
                 cpp.read_capability(),
@@ -202,6 +322,11 @@ impl CppDefinitionState {
             {
                 self.cpp_class_range_builds += 1;
             }
+            #[cfg(any(test, feature = "test-support"))]
+            DEFINITION_BUILDS.with(|counts| {
+                let (visibility, classes) = counts.get();
+                counts.set((visibility, classes + 1));
+            });
             analyzer.class_range_index(file)
         })
     }
@@ -1887,9 +2012,6 @@ fn resolve_cpp_bounded_member(
         );
     };
 
-    let callable = field.parent().is_some_and(|parent| {
-        parent.kind() == "call_expression" && parent.child_by_field_name("function") == Some(field)
-    });
     let mut candidates = Vec::new();
     let mut ambiguous_base_subobject = false;
     for owner in resolution.candidates {
@@ -1931,11 +2053,9 @@ fn resolve_cpp_bounded_member(
                 if !seen.insert(subobject.key.clone()) {
                     continue;
                 }
-                for candidate in provider
-                    .members_named(&subobject.owner, member)
-                    .into_iter()
-                    .filter(|candidate| !callable || candidate.is_callable())
-                {
+                // Member lookup stops at the first declaring class. A field can
+                // itself be callable, and hides same-named base methods.
+                for candidate in provider.members_named(&subobject.owner, member) {
                     if candidate_subobjects
                         .insert(candidate.clone(), subobject.key.clone())
                         .is_some_and(|existing| existing != subobject.key)
@@ -2293,6 +2413,7 @@ fn resolve_cpp_bounded_call_target(
     root: Node<'_>,
     function: Node<'_>,
 ) -> DefinitionLookupOutcome {
+    let function = cpp_member_call_callee(function);
     if function.kind() == "field_expression" {
         resolve_cpp_bounded_member(provider, file, source, root, function)
     } else {
@@ -3282,6 +3403,31 @@ pub fn cpp_reference_node(node: Node<'_>) -> Option<CppReferenceNode<'_>> {
             current = parent;
             continue;
         }
+        if current.kind() == "field_expression" && parent.kind() == "parenthesized_expression" {
+            let mut group = parent;
+            while let Some(outer) = group.parent() {
+                if outer.kind() != "parenthesized_expression" {
+                    break;
+                }
+                let mut cursor = outer.walk();
+                let mut children = outer
+                    .named_children(&mut cursor)
+                    .filter(|node| node.kind() != "comment");
+                if children.next() != Some(group) || children.next().is_some() {
+                    break;
+                }
+                group = outer;
+            }
+            if cpp_member_call_callee(group) == current
+                && group.parent().is_some_and(|call| {
+                    call.kind() == "call_expression"
+                        && call.child_by_field_name("function") == Some(group)
+                })
+            {
+                current = group;
+                continue;
+            }
+        }
         // Keep the call whose callee contains the focused token.  In
         // `factory()(arg)`, the inner call is itself the outer call's callee,
         // but lookup at `factory` must not move to the outer invocation.
@@ -4034,8 +4180,8 @@ fn cpp_incomplete_type_outcome(
     use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete;
     match reason.base_cause() {
         QueryReadIncomplete::Attributed(_) => unreachable!("base cause has no provenance layer"),
-        QueryReadIncomplete::ProofStopped { reason, .. } => {
-            no_definition("analysis_incomplete", *reason)
+        QueryReadIncomplete::ProofStopped { stop, .. } => {
+            no_definition("analysis_incomplete", stop.reason())
         }
         QueryReadIncomplete::InternalInvariant(detail) => no_definition(
             "analysis_incomplete",
@@ -4044,6 +4190,10 @@ fn cpp_incomplete_type_outcome(
         QueryReadIncomplete::SemanticModelsPending => no_definition(
             "analysis_incomplete",
             "semantic models selected but not published",
+        ),
+        QueryReadIncomplete::BudgetRefusal => no_definition(
+            "analysis_incomplete",
+            "C++ type candidate resolution stopped at an execution budget",
         ),
         QueryReadIncomplete::Cancelled => no_definition(
             "cancelled",
@@ -4055,11 +4205,24 @@ fn cpp_incomplete_type_outcome(
                 "C++ type candidate resolution could not read indexed syntax for {file}; results are incomplete"
             ),
         ),
-        QueryReadIncomplete::SemanticEvidenceUnavailable(detail)
-        | QueryReadIncomplete::ArtifactUnavailable(detail)
-        | QueryReadIncomplete::SemanticEvidenceGap(detail) => no_definition(
+        QueryReadIncomplete::SemanticEvidenceUnavailable(detail) => no_definition(
             "analysis_incomplete",
             format!("C++ type candidate resolution lacked structured semantic evidence: {detail}"),
+        ),
+        QueryReadIncomplete::ArtifactUnavailable(detail) => no_definition(
+            "analysis_incomplete",
+            format!("C++ type candidate resolution lacked structured semantic evidence: {detail}"),
+        ),
+        QueryReadIncomplete::SemanticEvidenceGap(detail) => no_definition(
+            "analysis_incomplete",
+            format!("C++ type candidate resolution lacked structured semantic evidence: {detail}"),
+        ),
+        QueryReadIncomplete::RouteEvidenceGap(gap) => no_definition(
+            "analysis_incomplete",
+            format!(
+                "C++ type candidate resolution lacked structured semantic evidence: {}",
+                gap.render()
+            ),
         ),
         QueryReadIncomplete::StoreFailure(error) => no_definition(
             "analysis_incomplete",
@@ -6033,10 +6196,10 @@ fn resolve_cpp_call(
     else {
         return no_definition("no_function_name", "C++ call expression has no function");
     };
-    let call_arity = ctx
+    let arity_evidence = ctx
         .visibility
-        .call_arity_evidence(ctx.file, call, ctx.source)
-        .exact();
+        .call_arity_evidence(ctx.file, call, ctx.source);
+    let call_arity = arity_evidence.exact();
     if let Some(operator) = cpp_explicit_operator_name(call) {
         let member = cpp_node_text(operator, ctx.source);
         let owners = cpp_receiver_type_units(ctx, token, function, false, None);
@@ -6061,6 +6224,7 @@ fn resolve_cpp_call(
             cpp_callable_candidates_outcome(candidates)
         };
     }
+    let function = cpp_member_call_callee(function);
     match function.kind() {
         "field_expression" => {
             let call_arg_types = cpp_call_argument_types(
@@ -6132,30 +6296,58 @@ fn resolve_cpp_call(
                 )
             });
             if !candidates.is_empty() {
-                candidates = cpp_filter_candidates_by_call_lazy(
-                    candidates,
-                    call_arity,
-                    || {
-                        cpp_call_argument_types(
-                            ctx.analyzer,
-                            token,
-                            ctx.support,
-                            ctx.visibility,
-                            ctx.file,
-                            ctx.source,
-                            ctx.root,
-                            call,
+                if matches!(
+                    arity_evidence,
+                    CallArityEvidence::Exact(_) | CallArityEvidence::AtLeast(_)
+                ) {
+                    let resolution = cpp_resolve_callable_candidates_with_relatedness(
+                        std::mem::take(&mut candidates),
+                        arity_evidence,
+                        call.start_byte(),
+                        &ctx_dispatch.source(),
+                        ctx.visibility,
+                        ctx.file,
+                        |left, right| {
+                            cpp_header_body_files_are_related(ctx.analyzer, token, left, right)
+                        },
+                    );
+                    if !matches!(
+                        resolution,
+                        CppBareCallTargetResolution::CallableShadow
+                            | CppBareCallTargetResolution::Missing
+                    ) {
+                        return cpp_bare_call_target_outcome(
+                            ctx, token, call, call_arity, &text, resolution,
                         )
-                    },
-                    ctx.analyzer,
-                    token,
-                    ctx.visibility,
-                    ctx.file,
-                );
-                if qualified_call_has_applicable_arity(&candidates, call_arity, ctx.visibility) {
-                    return cpp_callable_candidates_outcome(candidates);
+                        .expect("qualified callable set has a lookup outcome");
+                    }
+                } else {
+                    candidates = cpp_filter_candidates_by_call_lazy(
+                        candidates,
+                        call_arity,
+                        || {
+                            cpp_call_argument_types(
+                                ctx.analyzer,
+                                token,
+                                ctx.support,
+                                ctx.visibility,
+                                ctx.file,
+                                ctx.source,
+                                ctx.root,
+                                call,
+                            )
+                        },
+                        ctx.analyzer,
+                        token,
+                        ctx.visibility,
+                        ctx.file,
+                    );
+                    if qualified_call_has_applicable_arity(&candidates, call_arity, ctx.visibility)
+                    {
+                        return cpp_callable_candidates_outcome(candidates);
+                    }
+                    candidates.clear();
                 }
-                candidates.clear();
             }
             // The owner is every component but the last: `CT::Mask<uint8_t>` in
             // `CT::Mask<uint8_t>::is_equal`. The `scope` field alone holds only
@@ -6945,16 +7137,14 @@ fn cpp_bare_call_target_outcome(
         }
         CppBareCallTargetResolution::UnprovenFreeFunctions(units) => {
             debug_assert!(
-                units.len() >= 2,
-                "unproven-arity C++ call `{name}` must carry competing candidates, got {units:?}"
+                !units.is_empty(),
+                "unproven-arity C++ call `{name}` must carry candidates, got {units:?}"
             );
             let candidates =
                 cpp_bare_free_function_definition_candidates(ctx, token, units, call.start_byte());
             Some(ambiguous_candidates_outcome(
                 candidates,
-                format!(
-                    "the argument count for C++ call `{name}` is unknown after macro expansion"
-                ),
+                format!("the argument count or a candidate arity for C++ call `{name}` is unknown"),
             ))
         }
         CppBareCallTargetResolution::Type(unit) => {
@@ -8496,12 +8686,7 @@ fn cpp_parameter_type_list(
 /// Whether a normalized parameter type is one unqualified identifier, which is
 /// the only shape an object-like macro can wear.
 fn cpp_type_text_is_bare_identifier(text: &str) -> bool {
-    text.chars()
-        .next()
-        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
-        && text
-            .chars()
-            .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    brokk_bifrost_core::text_utils::is_cpp_identifier(text)
 }
 
 /// The base classes a member `using <Base>::<member>;` declaration in `owner`'s
@@ -10275,6 +10460,7 @@ fn cpp_bindings_before_with_reference_guards(
     #[cfg(any(test, feature = "test-support"))]
     CPP_BINDINGS_BUILD_COUNT.with(|count| count.set(count.get() + 1));
     let mut bindings = LocalInferenceEngine::new(LocalInferenceConfig::default());
+    let mut guard_cache = PreprocessorContextCache::default();
     let fractured = cpp_macro_fractured_function_before(root, cutoff_start).or_else(|| {
         reference_node.and_then(|reference| {
             brokk_bifrost_analysis::analyzer::lexical_definitions::cpp_recovered_function_body(
@@ -10303,8 +10489,13 @@ fn cpp_bindings_before_with_reference_guards(
         let derived_guards = reference_guards
             .is_none()
             .then(|| {
-                reference_node
-                    .and_then(|reference| preprocessor_guard_environment(reference, ctx.source))
+                reference_node.and_then(|reference| {
+                    preprocessor_guard_environment_with_cache(
+                        reference,
+                        ctx.source,
+                        &mut guard_cache,
+                    )
+                })
             })
             .flatten();
         cpp_seed_active_path(
@@ -10315,6 +10506,7 @@ fn cpp_bindings_before_with_reference_guards(
             reference_guards.or(derived_guards.as_ref()),
             reference_node,
             &mut bindings,
+            &mut guard_cache,
         );
     }
     cpp_seed_active_path(
@@ -10325,6 +10517,7 @@ fn cpp_bindings_before_with_reference_guards(
         reference_guards,
         reference_node,
         &mut bindings,
+        &mut guard_cache,
     );
     bindings
 }
@@ -10447,6 +10640,7 @@ pub fn cpp_enclosing_local_scope(mut node: Node<'_>) -> Option<Node<'_>> {
     fallback
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cpp_seed_active_path(
     ctx: CppLookupCtx<'_, '_>,
     token: QueryToken<'_>,
@@ -10455,6 +10649,7 @@ fn cpp_seed_active_path(
     reference_guards: Option<&HashSet<brokk_bifrost_cpp::graph::resolver::PreprocessorGuard>>,
     reference_node: Option<Node<'_>>,
     bindings: &mut LocalInferenceEngine<CppType>,
+    guard_cache: &mut PreprocessorContextCache,
 ) {
     if node.start_byte() >= cutoff_start {
         return;
@@ -10490,9 +10685,10 @@ fn cpp_seed_active_path(
         }
         "declaration" | "field_declaration" if node.start_byte() < cutoff_start => {
             let active = reference_guards.is_none_or(|reference| {
-                preprocessor_guard_environment(node, ctx.source).is_some_and(|required| {
-                    guard_requirements_hold_at_reference(&required, Some(reference))
-                })
+                preprocessor_guard_environment_with_cache(node, ctx.source, guard_cache)
+                    .is_some_and(|required| {
+                        guard_requirements_hold_at_reference(&required, Some(reference))
+                    })
             }) || reference_node
                 .is_some_and(|reference| cpp_nodes_share_preprocessor_branch(node, reference));
             if active {
@@ -10533,6 +10729,7 @@ fn cpp_seed_active_path(
             reference_guards,
             reference_node,
             bindings,
+            guard_cache,
         );
     }
 }
@@ -11045,19 +11242,19 @@ fn cpp_last_identifier_span(text: &str) -> Option<(&str, usize, usize)> {
     let (end_start, end_ch) = text
         .char_indices()
         .rev()
-        .find(|(_, ch)| ch.is_ascii_alphanumeric() || *ch == '_')?;
+        .find(|(_, ch)| brokk_bifrost_core::text_utils::is_identifier_char(*ch, Language::Cpp))?;
     let end = end_start + end_ch.len_utf8();
     let start = text[..end]
         .char_indices()
         .rev()
-        .find(|(_, ch)| !(ch.is_ascii_alphanumeric() || *ch == '_'))
+        .find(|(_, ch)| !(brokk_bifrost_core::text_utils::is_identifier_char(*ch, Language::Cpp)))
         .map(|(index, ch)| index + ch.len_utf8())
         .unwrap_or(0);
     let ident = &text[start..end];
     ident
         .chars()
         .next()
-        .filter(|ch| ch.is_ascii_alphabetic() || *ch == '_')?;
+        .filter(|_| brokk_bifrost_core::text_utils::is_cpp_identifier(ident))?;
     Some((ident, start, end))
 }
 
@@ -11259,9 +11456,7 @@ fn is_cpp_local_symbol_expression(
     argument: &str,
     bindings: &LocalInferenceEngine<CppType>,
 ) -> bool {
-    argument
-        .chars()
-        .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    brokk_bifrost_core::text_utils::is_cpp_identifier(argument)
         && !bindings.resolve_symbol(argument).is_unknown()
 }
 
@@ -11990,8 +12185,9 @@ fn cpp_call_return_type(
     call: Node<'_>,
     seeded_bindings: Option<&LocalInferenceEngine<CppType>>,
 ) -> Option<CppType> {
-    let function = call.child_by_field_name("function")?;
-    let arity = visibility.call_arity_evidence(file, call, source).exact();
+    let function = cpp_member_call_callee(call.child_by_field_name("function")?);
+    let arity_evidence = visibility.call_arity_evidence(file, call, source);
+    let arity = arity_evidence.exact();
     let candidates = match function.kind() {
         "qualified_identifier" => {
             let scope = function.child_by_field_name("scope")?;
@@ -12015,22 +12211,41 @@ fn cpp_call_return_type(
         }
         "identifier" | "dependent_name" | "template_function" | "template_method" => {
             let name = cpp_callable_name_node(function)?;
-            cpp_filter_candidates_by_arity(
-                cpp_visible_name_candidates(
-                    analyzer,
-                    token,
-                    visibility,
-                    file,
-                    support,
-                    cpp_node_text(name, source),
-                    Some(CppTargetKind::FreeFunction),
-                    None,
-                ),
-                arity,
+            let candidates = cpp_visible_name_candidates(
                 analyzer,
                 token,
                 visibility,
-            )
+                file,
+                support,
+                cpp_node_text(name, source),
+                Some(CppTargetKind::FreeFunction),
+                None,
+            );
+            if matches!(arity_evidence, CallArityEvidence::AtLeast(_)) {
+                // Retain only an answer already justified by the old unanimous
+                // return-type rule, and only if some overload survives.
+                let baseline =
+                    cpp_unanimous_function_return_type(analyzer, visibility, file, &candidates)?;
+                let dispatch = CppDispatch::new(analyzer, visibility.token());
+                let survivors = match cpp_resolve_callable_candidates_with_relatedness(
+                    candidates,
+                    arity_evidence,
+                    call.start_byte(),
+                    &dispatch.source(),
+                    visibility,
+                    file,
+                    |left, right| {
+                        cpp_header_body_files_are_related(analyzer, visibility.token(), left, right)
+                    },
+                ) {
+                    CppBareCallTargetResolution::FreeFunctions(units)
+                    | CppBareCallTargetResolution::UnprovenFreeFunctions(units) => units,
+                    _ => return None,
+                };
+                cpp_unanimous_function_return_type(analyzer, visibility, file, &survivors)?;
+                return Some(baseline);
+            }
+            cpp_filter_candidates_by_arity(candidates, arity, analyzer, token, visibility)
         }
         "field_expression" => {
             let root = root?;
@@ -12215,9 +12430,9 @@ pub(crate) fn cpp_call_reference_candidate(node: Node<'_>) -> bool {
     let mut ancestor = node.parent();
     while let Some(current) = ancestor {
         if is_call_expression_node(current, Language::Cpp) {
-            return callee_node_for_call(current, Language::Cpp)
-                .and_then(|callee| terminal_callee_leaf(callee, Language::Cpp))
-                == Some(node);
+            return callee_node_for_call(current, Language::Cpp).and_then(|callee| {
+                terminal_callee_leaf(cpp_member_call_callee(callee), Language::Cpp)
+            }) == Some(node);
         }
         ancestor = current.parent();
     }
@@ -12521,7 +12736,10 @@ mod batch_context_tests {
         let analyzer =
             resolve_analyzer::<CppAnalyzer>(fixture.analyzer.analyzer()).expect("C++ analyzer");
         let file = ProjectFile::new(fixture.project_root(), "consumer.cpp");
-        let source = file.read_to_string().expect("consumer source");
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         analyzer.reset_reconcile_counts_for_test();
         let requests = ["CompleteClass", "CompleteAlias"]
             .into_iter()
@@ -12571,7 +12789,10 @@ mod batch_context_tests {
         let analyzer =
             resolve_analyzer::<CppAnalyzer>(fixture.analyzer.analyzer()).expect("C++ analyzer");
         let file = ProjectFile::new(fixture.project_root(), "consumer.cpp");
-        let source = file.read_to_string().expect("consumer source");
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let start_byte = source.rfind("Forward").expect("forward reference");
         analyzer.reset_reconcile_counts_for_test();
 
@@ -12711,7 +12932,10 @@ void fmt::buffered_file::helper() {}
         let analyzer =
             resolve_analyzer::<CppAnalyzer>(fixture.analyzer.analyzer()).expect("C++ analyzer");
         let file = ProjectFile::new(fixture.project_root(), "consumer.cpp");
-        let source = file.read_to_string().expect("consumer source");
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let start_byte = source.rfind("Duplicate").expect("ambiguous reference");
         analyzer.reset_reconcile_counts_for_test();
 
@@ -12984,3 +13208,7 @@ void fmt::buffered_file::helper() {}
         }
     }
 }
+
+#[cfg(test)]
+#[path = "cpp_receipt_tests.rs"]
+mod cpp_receipt_tests;

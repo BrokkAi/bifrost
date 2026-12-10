@@ -922,3 +922,110 @@ fn update_to_revision_wire_result_and_refusal_envelope_match_contract() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+#[hardwon(
+    "#5321: first search_symbols request and warmed request reported different history notes"
+)]
+#[test]
+fn search_symbols_history_warm_note_and_stable_payload() {
+    use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    for kind in ["git", "nongit", "promisor", "truncated"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(root, "src/lib.rs", "pub fn probe_history_symbol() {}\n");
+        if kind == "truncated" {
+            write(root, "src/other.rs", "pub fn probe_history_symbol() {}\n");
+        }
+        if kind != "nongit" {
+            let repo = git2::Repository::init(root).unwrap();
+            let paths: &[&str] = if kind == "truncated" {
+                &["src/lib.rs", "src/other.rs"]
+            } else {
+                &["src/lib.rs"]
+            };
+            commit_paths(&repo, root, paths, "fixture");
+            if kind == "promisor" {
+                repo.remote("origin", "https://example.invalid/repo.git")
+                    .unwrap();
+                repo.config()
+                    .unwrap()
+                    .set_bool("remote.origin.promisor", true)
+                    .unwrap();
+            }
+        }
+        let project = Arc::new(FilesystemProject::new(root.to_path_buf()).unwrap());
+        let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+            project,
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let call = || {
+            service
+                .call_tool_output_with_cancellation(
+                    "search_symbols",
+                    if kind == "truncated" { json!({"patterns": ["probe_history_symbol"], "include_tests": true, "limit": 1}) } else { json!({"patterns": ["probe_history_symbol"], "include_tests": true}) },
+                    Default::default(),
+                    Some(&CancellationToken::default()),
+                )
+                .unwrap()
+                .into_value()
+        };
+        let first = call();
+        assert!(first["total_files"].as_u64().unwrap() > 0, "{first}");
+        match kind {
+            "git" | "truncated" => assert!(
+                first["note"].as_str().unwrap().contains("still loading"),
+                "{first}"
+            ),
+            "promisor" => assert!(
+                first["note"].as_str().unwrap().contains("was unavailable"),
+                "{first}"
+            ),
+            _ => assert!(first.get("note").is_none(), "{first}"),
+        }
+        if kind == "truncated" {
+            assert_eq!(first["total_files"], 2, "{first}");
+            assert!(
+                first["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Showing 1 of 2 matching files"),
+                "{first}"
+            );
+        }
+        assert!(
+            brokk_bifrost_tools::relevance::wait_for_scheduled_commit_history_warm(
+                root,
+                Duration::from_secs(60)
+            )
+        );
+        let second = call();
+        let third = call();
+        assert_eq!(second, third);
+        if kind == "truncated" {
+            assert!(
+                second["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Showing 1 of 2 matching files"),
+                "{second}"
+            );
+            assert!(
+                !second["note"].as_str().unwrap().contains("Commit-history"),
+                "{second}"
+            );
+        } else if kind != "promisor" {
+            assert!(second.get("note").is_none(), "{second}");
+        } else {
+            assert!(
+                second["note"].as_str().unwrap().contains("was unavailable"),
+                "{second}"
+            );
+        }
+    }
+}

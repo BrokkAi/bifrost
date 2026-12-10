@@ -1,0 +1,6 @@
+# Append structural facts format changes for this language here.
+17677-inside-iteration
+
+# Record direct decorator callees for implicit application classification.
+7694-python-decorator-edge-kind
+18977-python-namespace-key-load-hazards

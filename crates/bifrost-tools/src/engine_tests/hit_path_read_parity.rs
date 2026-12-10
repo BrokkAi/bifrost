@@ -19,8 +19,7 @@ use super::declaration_candidates::{java_analyzer, python_analyzer};
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
 use brokk_bifrost_analysis::analyzer::{
-    AnalyzerConfig, FactSubject, IndexFamily, LanguageAdapter, LookupQuestion, ReadKey,
-    WorkspaceAnalyzer, WorkspaceFactFamily,
+    AnalyzerConfig, IndexFamily, LanguageAdapter, ReadKey, WorkspaceAnalyzer,
 };
 use brokk_bifrost_analysis::test_support::hit_parity::{Class, Coverage, Evidence, Head, Rows};
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
@@ -46,20 +45,6 @@ const PYTHON_FILES: [(&str, &str); 3] = [
     ("pkg/mod.py", "def f():\n    return 1\n"),
     ("top.py", "import pkg.mod\n"),
 ];
-
-fn overlay_membership_of_a_file(key: &ReadKey) -> bool {
-    matches!(
-        key,
-        ReadKey::Lookup {
-            question: LookupQuestion::WorkspaceFact {
-                family: WorkspaceFactFamily::WorkspaceOverlayMembership,
-                subject: FactSubject::File { .. },
-                ..
-            },
-            ..
-        }
-    )
-}
 
 /// The head the analyzer's own workspace is verified against.
 fn head_of<A: LanguageAdapter>(analyzer: &TreeSitterAnalyzer<A>) -> Head {
@@ -156,17 +141,11 @@ fn java_request_caches_record_the_reads_their_fills_recorded() {
         let shared = Cell::new(0_u64);
         let previous = Cell::new(None);
         // The hit records the file's blob before the memo (`class_range_index`),
-        // and the blob names the overlay's content, so the fill's overlay
-        // membership read is covered by the file key.
-        rows.row_covering(
+        // so the memo hit replays the fill's source read.
+        rows.row(
             "class range index",
             Class::ConsumerKeys,
             Evidence::Hits(&|| shared.get()),
-            &[Coverage {
-                claim: "the file's overlay membership is covered by the file's blob",
-                covered: &overlay_membership_of_a_file,
-                by: &|key| matches!(key, ReadKey::File { .. }),
-            }],
             || {
                 let index = CodeUnitIndex::class_range_index(&analyzer, &file);
                 if previous
@@ -262,12 +241,6 @@ fn analyzed_live_files_hit_records_every_seed_read_before_and_after_an_edit() {
             cold_reads.keys(),
             "run {run}: fresh receipt"
         );
-        let membership = fresh_reads
-            .keys()
-            .into_iter()
-            .filter(overlay_membership_of_a_file)
-            .collect::<Vec<_>>();
-        assert_eq!(membership.len(), PYTHON_FILES.len(), "{membership:?}");
         drop(_scope);
         if run == 0 {
             // An unrelated-language source is present in the project seed and

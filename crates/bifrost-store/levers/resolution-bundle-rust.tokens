@@ -44,7 +44,28 @@
 14196-extern-prelude-direct-resolve
 # Keep same-scope glob import demands alongside ordinary `use` leaves until selected namespace precedence resolves them, so per-file Rust resolution bundles change for unchanged source.
 14873-import-binding-namespace
+13019-3e-tuple-struct-patterns
 13019-3b-match-call-arg
 13019-3c-bool-logical-ops
 # Connect Rust `field_expression` runtime-value initializers (such as `&self.field`) to their member value slots instead of emitting `UnsupportedExpression` (#15458).
 15458-rust-closure-fn-once-field-borrow
+15591-verified-unwrap-receiver
+15581-rust-runtime-value-field-self
+16578-s4-iter-closure-elements
+16578-s2-trait-default-self
+16577-glob-macro-frontier-census
+# #16663: generated-item gaps are recorded in the item scope, so prepared resolution gap rows move.
+16663-rust-generated-item-scope-shadow
+16578-s1-tuple-struct-return
+# Per-file Rust resolution bundles change for unchanged source: cfg_attr(predicate, cfg(...)) item activation is read as any(not(predicate), all(cfg payloads)) instead of unconditional (#16619).
+16619-rust-cfg-attr-cfg
+16578-s3-generic-impl-self
+15814-startup-macro-boundary
+16940-rust-grammar-0-24-8-ref-wildcard
+16645-rust-builtin-attribute-effects
+8380-canonical-completion-reasons
+12390-external-prelude-boundary-completion
+17487-17198-rust-native-sysroot-provenance
+
+# #13453: projection impl subjects fail closed.
+13453-rust-projection-impl-self

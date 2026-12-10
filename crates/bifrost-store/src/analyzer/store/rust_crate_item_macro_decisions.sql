@@ -48,7 +48,7 @@
 -- not decided: the expansion is still the arguments' items, but what else it
 -- adds, or under which activation, has no row. The module walk evaluates the
 -- decoration on a gated `mod` route, and crate derivation evaluates it on
--- every item it declares (`rust_crate_macro_items.sql`).
+-- every item it declares (the generated-item stage).
 --
 -- `?1` is a JSON array of `[child_blob, mount_blob, mount_start]`, the file
 -- mount edges the module walk produced, and `?2` a JSON array of the member
@@ -58,7 +58,9 @@
 -- one file the latest definition in the innermost scope wins, as Rust's
 -- textual scoping has it; the invoking file's own definitions are distance 0.
 --
--- Scoping also runs up the tree. `#[macro_use] mod child;` keeps the
+-- Scoping also runs up the tree. `#[macro_use] mod child;`, or a plain
+-- `mod child;` whose file starts with `#![macro_use]` (the same thing to
+-- rustc), keeps the
 -- `macro_rules!` definitions written at the top level of the child's file in
 -- scope after the `mod` item ends, in the module that declares it (Rust
 -- Reference, "The `macro_use` attribute"), and a `#[macro_use]` mount of that
@@ -82,31 +84,51 @@ macros AS NOT MATERIALIZED (
 mounts(child_blob, mount_blob, mount_start) AS (
   SELECT edge.value ->> 0, edge.value ->> 1, edge.value ->> 2 FROM json_each(?1) AS edge
 ),
-macro_use_mounts(child_blob, mount_blob, visible_after, scope_start, scope_end) AS (
-  SELECT mount.child_blob, mount.mount_blob, placed.end_byte,
-         COALESCE((SELECT enclosing.body_start_byte
-                   FROM source_rust_module_declarations AS enclosing
-                   WHERE enclosing.blob_id = mount.mount_blob
-                     AND enclosing.body_start_byte <= mount.mount_start
-                     AND mount.mount_start < enclosing.body_end_byte
-                   ORDER BY enclosing.body_start_byte DESC LIMIT 1), 0),
-         COALESCE((SELECT enclosing.body_end_byte
-                   FROM source_rust_module_declarations AS enclosing
-                   WHERE enclosing.blob_id = mount.mount_blob
-                     AND enclosing.body_start_byte <= mount.mount_start
-                     AND mount.mount_start < enclosing.body_end_byte
-                   ORDER BY enclosing.body_start_byte DESC LIMIT 1), 9223372036854775807)
+-- A macro-use mount contributes one range in its immediate scope, then one
+-- range in each parent reached through a macro-use inline module. Each step
+-- moves to a strictly smaller, sealed preorder ordinal, so the walk is bounded
+-- by the number of scopes in the source file. A root row alone can leave the
+-- file. This also preserves the visibility start and shadow rank at each
+-- inline-module boundary.
+macro_use_scope_chain(child_blob, mount_blob, scope_ordinal, visible_after, possible) AS (
+  SELECT mount.child_blob, mount.mount_blob, route.scope_ordinal, placed.end_byte,
+         CASE WHEN module.macro_use = 1 OR @root_macro_use_form(mount.child_blob) = 2 THEN 0 ELSE 1 END
   FROM mounts AS mount
   CROSS JOIN source_declarations AS placed
     ON placed.blob_id = mount.mount_blob AND placed.start_byte = mount.mount_start
   CROSS JOIN source_rust_module_declarations AS module
     ON module.blob_id = placed.blob_id AND module.declaration_id = placed.declaration_id
-   AND module.body_occurrence_id IS NULL AND module.macro_use = 1
+   AND module.body_occurrence_id IS NULL
+   AND (module.macro_use = 1 OR @root_macro_use_form(mount.child_blob) <> 0)
+  CROSS JOIN source_rust_module_routes AS route
+    ON route.blob_id = module.blob_id AND route.declaration_id = module.declaration_id
+  UNION ALL
+  SELECT chain.child_blob, chain.mount_blob, scope.parent_ordinal, enclosing.body_end_byte, chain.possible
+  FROM macro_use_scope_chain AS chain
+  CROSS JOIN source_rust_module_scopes AS scope
+    ON scope.blob_id = chain.mount_blob AND scope.ordinal = chain.scope_ordinal
+  CROSS JOIN source_rust_module_declarations AS enclosing
+    ON enclosing.blob_id = scope.blob_id AND enclosing.declaration_id = scope.declaration_id
+  WHERE scope.parent_ordinal IS NOT NULL AND scope.parent_ordinal < scope.ordinal
+    AND enclosing.macro_use = 1
+),
+macro_use_mounts(child_blob, mount_blob, visible_after, scope_start, scope_end, possible, exits) AS (
+  SELECT chain.child_blob, chain.mount_blob, chain.visible_after,
+         COALESCE(enclosing.body_start_byte, 0),
+         COALESCE(enclosing.body_end_byte, 9223372036854775807),
+         chain.possible, scope.parent_ordinal IS NULL
+  FROM macro_use_scope_chain AS chain
+  CROSS JOIN source_rust_module_scopes AS scope
+    ON scope.blob_id = chain.mount_blob AND scope.ordinal = chain.scope_ordinal
+  LEFT JOIN source_rust_module_declarations AS enclosing
+    ON enclosing.blob_id = scope.blob_id AND enclosing.declaration_id = scope.declaration_id
 ),
 exported(blob_id, macro_name, passthrough, decoration_cfg, scope_start, scope_end,
-         visible_after, shadow_order, activation, depth) AS (
+         visible_after, shadow_order, activation, depth, exits) AS (
   SELECT use_mount.mount_blob, macro.macro_name, macro.passthrough, macro.decoration_cfg,
-         use_mount.scope_start, use_mount.scope_end, use_mount.visible_after, printf('%016x', macro.visible_after), macro.activation, 1
+         use_mount.scope_start, use_mount.scope_end, use_mount.visible_after, printf('%016x', macro.visible_after),
+         CASE WHEN use_mount.possible = 1 AND macro.activation <> 0 THEN -1 ELSE macro.activation END, 1,
+         use_mount.exits
   FROM macro_use_mounts AS use_mount
   CROSS JOIN macros AS macro ON macro.blob_id = use_mount.child_blob
   WHERE EXISTS (SELECT 1 FROM source_rust_item_contexts AS root
@@ -114,11 +136,15 @@ exported(blob_id, macro_name, passthrough, decoration_cfg, scope_start, scope_en
                   AND root.parent_occurrence_id IS NULL
                   AND root.start_byte = macro.scope_start AND root.end_byte = macro.scope_end)
   UNION ALL
+  -- Only definitions that left their file go one level further up: a macro
+  -- whose scope ends at an inline module's closing brace stays there.
   SELECT use_mount.mount_blob, child.macro_name, child.passthrough, child.decoration_cfg,
-         use_mount.scope_start, use_mount.scope_end, use_mount.visible_after, printf('%016x', child.visible_after) || child.shadow_order, child.activation, child.depth + 1
+         use_mount.scope_start, use_mount.scope_end, use_mount.visible_after, printf('%016x', child.visible_after) || child.shadow_order,
+         CASE WHEN use_mount.possible = 1 AND child.activation <> 0 THEN -1 ELSE child.activation END, child.depth + 1,
+         use_mount.exits
   FROM exported AS child
   CROSS JOIN macro_use_mounts AS use_mount ON use_mount.child_blob = child.blob_id
-  WHERE child.depth < 256
+  WHERE child.depth < 256 AND child.exits = 1
 ),
 inherited(blob_id, macro_name, passthrough, decoration_cfg, scope_start, visible_after,
           shadow_order, activation, distance) AS (
@@ -248,6 +274,10 @@ chosen AS (
     AND NOT EXISTS (SELECT 1 FROM source_rust_module_declarations AS module
                     WHERE module.blob_id IN (SELECT member.value FROM json_each(?2) AS member)
                       AND module.macro_use=1)
+    -- A member file whose own root is or may be `macro_use` (`#![macro_use]`,
+    -- `#![cfg_attr(.., macro_use)]`) also keeps the invocation open (#15837).
+    AND NOT EXISTS (SELECT 1 FROM json_each(?2) AS member
+                    WHERE @root_macro_use_form(member.value) <> 0)
     AND invocation.macro_name NOT IN (
       'assert', 'assert_eq', 'assert_matches', 'assert_ne', 'asm', 'cfg',
       'column', 'compile_error', 'concat', 'concat_bytes', 'concat_idents',
@@ -269,4 +299,10 @@ SELECT blob_id, invocation_occurrence_id, decoration_cfg, no_route FROM no_route
 WHERE NOT EXISTS (SELECT 1 FROM cfg_if
                   WHERE cfg_if.blob_id=no_route.blob_id
                     AND cfg_if.invocation_occurrence_id=no_route.invocation_occurrence_id)
+UNION ALL
+-- A possible later definition invalidates a same-file replay proof even when
+-- lowering recorded no native gap. Carry the uncertainty to the inventory,
+-- but do not admit it as a module-walk gate.
+SELECT blob_id, invocation_occurrence_id, '', 2 FROM chosen
+WHERE rank=1 AND activation=-1
 ORDER BY blob_id, invocation_occurrence_id;

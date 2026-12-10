@@ -11,13 +11,15 @@ use crate::analyzer::resolution::{
 // filesystem metadata supplies an inheritance decision.
 pub(in crate::analyzer::store) const DECLARATIONS: &str = r#"
 SELECT json_extract(request.value, '$[0]'), json_extract(request.value, '$[1]'), units.kind, meta.content_package,
-       metadata.class_like_is_interface, metadata.callable_override_modifier,
+       metadata.class_like_is_interface,
+       CASE WHEN octet_length(metadata.callable_override_modifier) > 256
+            THEN '<oversized enum>' ELSE metadata.callable_override_modifier END,
        metadata.callable_is_static, metadata.callable_declared_visibility,
        metadata.callable_modifiers_recorded, units.identifier,
        EXISTS (SELECT 1 FROM main.code_unit_fq_segments AS segment
                WHERE segment.blob_id=units.blob_id AND segment.unit_key=units.unit_key
                  AND segment.seg_ordinal=units.fq_segment_count-1
-                 AND segment.seg_kind='companion')
+                 AND segment.seg_kind='companion'), metadata.class_like_is_sealed
 FROM json_each(?1) AS request
 CROSS JOIN temp.selected_resolution_mounts AS mount
   ON mount.mount_ordinal=json_extract(request.value, '$[0]')
@@ -93,15 +95,15 @@ WHERE (mount.semantic_language='java' AND NOT EXISTS (
 
 /// Whether a persisted `unit_signature_metadata.callable_override_modifier`
 /// tag declares the callable abstract (`Some(true)`), explicitly not abstract
-/// (`Some(false)`) or says nothing about it (`None`). The column's CHECK admits
-/// exactly these tags; any other tag is a corrupt row.
+/// (`Some(false)`) or says nothing about it (`None`). Any other persisted tag is a corrupt row.
 fn decode_override_modifier(modifier: Option<&str>) -> StoreResult<Option<bool>> {
     match modifier {
         Some("abstract") => Ok(Some(true)),
         Some("not_declared") => Ok(Some(false)),
         Some("virtual" | "override" | "hiding") | None => Ok(None),
         Some(other) => Err(StoreError::corrupt(format!(
-            "invalid callable override modifier {other:?}"
+            "invalid callable override modifier {:?}",
+            other.chars().take(256).collect::<String>()
         ))),
     }
 }
@@ -166,6 +168,7 @@ pub(super) fn read(
                 let kind = match kind {
                     CodeUnitType::Class => JavaInheritanceDeclarationKind::Type {
                         is_interface: row.get(4)?,
+                        is_sealed: Some(row.get(11)?),
                         is_singleton: row.get(10)?,
                     },
                     CodeUnitType::Function if row.get::<_, bool>(8)? => {
@@ -247,6 +250,7 @@ pub(super) fn read(
                     ),
                     kind: JavaInheritanceDeclarationKind::Type {
                         is_interface: false,
+                        is_sealed: None,
                         is_singleton: row.get(4)?,
                     },
                 });
@@ -274,7 +278,10 @@ mod persisted_modifier_tests {
     #[brokk_bifrost_test_macros::hardwon(
         "#15587: an unrecognized persisted callable override modifier was read as no modifier"
     )]
-    fn corrupt_override_modifier_fails_closed_while_the_check_constraint_exists() {
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: unknown signature metadata tags surfaced as generic errors, not corruption"
+    )]
+    fn persisted_signature_metadata_tags_fail_closed() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
         conn.pragma_update(None, "foreign_keys", false).unwrap();
@@ -287,7 +294,7 @@ mod persisted_modifier_tests {
             "corrupt_modifier",
         ];
         for (ordinal, tag) in tags.into_iter().enumerate() {
-            // The valid tags insert with the CHECK enforced.
+            // Valid tags use ordinary writes; corruption injection bypasses schema checks.
             let corrupt = tag == "corrupt_modifier";
             if corrupt {
                 conn.execute_batch("PRAGMA ignore_check_constraints=ON")
@@ -301,14 +308,6 @@ mod persisted_modifier_tests {
                 .unwrap();
             inserted.unwrap();
         }
-        // Without the pragma the CHECK still refuses the corrupt tag.
-        assert!(
-            conn.execute(
-                "INSERT INTO unit_signature_metadata(blob_id, lang, unit_key, ordinal, label, callable_override_modifier) VALUES(1, 'java', 2, 0, 'm', 'corrupt_modifier')",
-                [],
-            )
-            .is_err()
-        );
         let decoded = conn
             .prepare(
                 "SELECT callable_override_modifier FROM unit_signature_metadata ORDER BY ordinal",
@@ -327,5 +326,45 @@ mod persisted_modifier_tests {
         let error = decoded[5].as_ref().unwrap_err();
         assert!(error.is_corrupt(), "{error:?}");
         assert!(error.to_string().contains("corrupt_modifier"), "{error}");
+
+        // Exercise the common canonical row decoder, not only the JVM reader.
+        let columns = [
+            "callable_override_modifier",
+            "callable_linkage",
+            "dispatch_extensibility",
+            "cpp_field_linkage",
+        ];
+        conn.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        for (ordinal, column) in columns.iter().enumerate() {
+            conn.execute(
+                &format!("INSERT INTO unit_signature_metadata(blob_id, lang, unit_key, ordinal, label, {column}) VALUES(1, 'java', 2, ?1, 'm', 'unknown_tag')"),
+                [ordinal as i64],
+            ).unwrap();
+        }
+        conn.pragma_update(None, "ignore_check_constraints", false)
+            .unwrap();
+        let sql = format!(
+            "SELECT {} FROM unit_signature_metadata AS metadata WHERE unit_key=2 ORDER BY ordinal",
+            crate::analyzer::store::signature_metadata_value_columns_sql("metadata")
+        );
+        let mut statement = conn.prepare(&sql).unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                crate::analyzer::store::signature_metadata_from_row(row, 0)
+            })
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), columns.len());
+        for (column, row) in columns.iter().zip(rows) {
+            let error =
+                StoreError::from(row.expect_err("unknown persisted label must fail decoding"));
+            assert!(error.is_corrupt(), "{column}: {error:?}");
+            assert!(error.to_string().contains(column), "{column}: {error}");
+            assert!(
+                error.to_string().contains("unknown_tag"),
+                "{column}: {error}"
+            );
+        }
     }
 }

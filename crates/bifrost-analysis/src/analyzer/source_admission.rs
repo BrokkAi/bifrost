@@ -334,23 +334,24 @@ fn validate_lines<A: LanguageAdapter + ?Sized>(
 mod tests {
     use super::*;
     use crate::analyzer::Language;
-    use crate::analyzer::store::StoreLanguageAdapter;
     use crate::analyzer::tree_sitter_analyzer::LanguageAdapter;
+    use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
 
     struct PythonAdapter;
     impl StoreLanguageAdapter for PythonAdapter {
         // Test adapter.
+        fn language(&self) -> Language {
+            Language::Python
+        }
+    }
+    impl LanguageAdapter for PythonAdapter {
         fn parse_time_semantic_lowerer(
             &self,
         ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer>
         {
             None
         }
-        fn language(&self) -> Language {
-            Language::Python
-        }
-    }
-    impl LanguageAdapter for PythonAdapter {
+
         fn query_directory(&self) -> &'static str {
             "python"
         }
@@ -363,9 +364,6 @@ mod tests {
         }
         fn file_extension(&self) -> &'static str {
             "py"
-        }
-        fn extract_call_receiver(&self, _reference: &str) -> Option<String> {
-            None
         }
         fn parse_file(
             &self,

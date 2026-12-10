@@ -9,15 +9,15 @@ use super::GoPinnedPackage;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCallableValuesPayload;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCallableValuesPayload;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::AnonymousCallableIdentity;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::CatalogCallableValueFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::SourceAnchor;
 
@@ -36,7 +36,7 @@ use brokk_bifrost_go::declarations::{
     is_predeclared_go_type,
 };
 use brokk_bifrost_go::parse::parse_go_with_cancellation;
-use brokk_bifrost_semantic::analyzer::semantic_model::validate::is_canonical_relative_path;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::validate::is_canonical_relative_path;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1670,9 +1670,9 @@ mod tests {
         SemanticBudget, SemanticOutcome, SemanticRequest,
     };
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_source_set;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_source_set;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;

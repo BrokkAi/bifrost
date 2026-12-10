@@ -29,6 +29,23 @@ pub enum SymbolResolution<T: Eq + Hash> {
     Precise(HashSet<T>),
 }
 
+impl<T> crate::retention_budget::RetainedBytes for SymbolResolution<T>
+where
+    T: Eq + Hash + crate::retention_budget::RetainedBytes,
+{
+    fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>();
+        if let Self::Precise(targets) = self {
+            bytes = bytes.saturating_add(
+                targets
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<HashSet<T>>()),
+            );
+        }
+        bytes
+    }
+}
+
 impl<T> SymbolResolution<T>
 where
     T: Eq + Hash,
@@ -53,6 +70,25 @@ where
 pub struct LocalBindingsSnapshot<T: Eq + Hash> {
     declared: HashSet<String>,
     bindings: HashMap<String, SymbolResolution<T>>,
+}
+
+impl<T> crate::retention_budget::RetainedBytes for LocalBindingsSnapshot<T>
+where
+    T: Eq + Hash + crate::retention_budget::RetainedBytes,
+{
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.declared
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<HashSet<String>>()),
+            )
+            .saturating_add(
+                self.bindings
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<HashMap<String, SymbolResolution<T>>>()),
+            )
+    }
 }
 
 impl<T> LocalBindingsSnapshot<T>

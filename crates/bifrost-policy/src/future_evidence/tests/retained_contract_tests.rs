@@ -100,10 +100,10 @@ fn taint_anchors_account_for_strong_and_weak_payloads() {
     let TaintFindingAnchor::Strong(payload) = &strong else {
         unreachable!()
     };
-    assert!(retained_extra(&payload.sink_identity) > 0);
+    assert!(retained_extra(payload.sink_identity()) > 0);
     assert_eq!(
         payload.retained_size(),
-        size_of::<TaintStrongAnchor>() + retained_extra(&payload.sink_identity)
+        size_of::<TaintStrongAnchor>() + retained_extra(payload.sink_identity())
     );
     assert_eq!(
         strong.retained_size(),
@@ -114,7 +114,7 @@ fn taint_anchors_account_for_strong_and_weak_payloads() {
     let TaintFindingAnchor::Weak(payload) = &weak else {
         unreachable!()
     };
-    assert!(retained_extra(&payload.typed_key) > 0);
+    assert!(retained_extra(payload.typed_key()) > 0);
     assert_eq!(
         weak.retained_size(),
         size_of::<TaintFindingAnchor>() + retained_extra(payload)
@@ -136,15 +136,15 @@ fn typestate_anchors_account_for_boxed_and_weak_payloads() {
         unreachable!()
     };
     assert_ne!(
-        retained_extra(&payload.subject_identity),
-        retained_extra(&payload.violation_site_identity),
+        retained_extra(payload.subject_identity()),
+        retained_extra(payload.violation_site_identity()),
         "the test anchors need distinct owned sizes"
     );
     assert_eq!(
         payload.retained_size(),
         size_of::<TypestateStrongAnchor>()
-            + retained_extra(&payload.subject_identity)
-            + retained_extra(&payload.violation_site_identity)
+            + retained_extra(payload.subject_identity())
+            + retained_extra(payload.violation_site_identity())
     );
     assert_eq!(
         strong.retained_size(),
@@ -156,7 +156,7 @@ fn typestate_anchors_account_for_boxed_and_weak_payloads() {
     let TypestateFindingAnchor::Weak(payload) = &weak else {
         unreachable!()
     };
-    assert!(retained_extra(&payload.typed_key) > 0);
+    assert!(retained_extra(payload.typed_key()) > 0);
     assert_eq!(
         weak.retained_size(),
         size_of::<TypestateFindingAnchor>() + retained_extra(payload)
@@ -298,7 +298,7 @@ fn vulnerability_digest_separates_weak_keys_in_its_domain() {
     update_finding_value(&mut expected, POLICY_VULNERABILITY_DOMAIN);
     update_finding_value(&mut expected, b"taint");
     update_finding_value(&mut expected, b"weak");
-    update_finding_value(&mut expected, payload.typed_key.as_str().as_bytes());
+    update_finding_value(&mut expected, payload.typed_key().as_str().as_bytes());
     let expected: [u8; 32] = expected.finalize().into();
     assert_eq!(taint_vulnerability_digest(&first), expected);
 }
@@ -334,11 +334,10 @@ fn typestate_finding_counts_scenarios_separately_from_witnesses() {
     )
     .unwrap();
     let before = evidence.retained_size();
-    let capacity = evidence.scenario_ids.capacity();
-    evidence.scenario_ids.reserve(4);
+    let added_capacity = evidence.reserve_scenario_ids_for_test(4);
     assert_eq!(
         evidence.retained_size() - before,
-        (evidence.scenario_ids.capacity() - capacity) * size_of::<TypestateScenarioId>()
+        added_capacity * size_of::<TypestateScenarioId>()
     );
     let bytes = before;
     let exact = PolicyBudget::builder()
@@ -407,20 +406,32 @@ fn taint_origin_refs_and_finding_origins_contribute_to_retained_bytes() {
         vec![fact.evidence_ref.clone()],
     )
     .unwrap();
-    let mut without_refs = origin.clone();
-    without_refs.evidence_refs = Vec::new();
+    let without_refs = TaintOriginEvidence::try_new(
+        fact.source_endpoint.clone(),
+        fact.source_label.clone(),
+        fact.source_evidence.clone(),
+        PolicySourceLocation::artifact(WorkspaceRelativePath::new("src/source.rs").unwrap()),
+        fact.source_scenario_ids[0].clone(),
+        Vec::new(),
+    )
+    .unwrap();
+    let refs_bytes = std::mem::size_of_val(origin.evidence_refs())
+        + origin
+            .evidence_refs()
+            .iter()
+            .map(retained_extra)
+            .sum::<usize>();
     assert_eq!(
         origin.retained_size() - without_refs.retained_size(),
-        retained_extra(&origin.evidence_refs)
+        refs_bytes
     );
 
     let mut finding = taint_finding(&projection, false, 0, &PolicyBudget::default()).unwrap();
     let before = finding.retained_size();
-    let capacity = finding.origins.capacity();
-    finding.origins.reserve(4);
+    let added_capacity = finding.reserve_origins_for_test(4);
     assert_eq!(
         finding.retained_size() - before,
-        (finding.origins.capacity() - capacity) * size_of::<TaintOriginEvidence>()
+        added_capacity * size_of::<TaintOriginEvidence>()
     );
 }
 

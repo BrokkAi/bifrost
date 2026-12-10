@@ -112,7 +112,8 @@ const EXTRACTED_LANGUAGE_PATHS = [
   {
     prefixes: [
       "crates/bifrost-analysis/src/analyzer/semantic_model/",
-      "crates/bifrost-semantic/src/analyzer/semantic_model/",
+      "crates/bifrost-semantic-model/src/analyzer/semantic_model/",
+      "crates/bifrost-semantic-api/src/analyzer/semantic_model/",
     ],
     components: SEMANTIC_PACK_SOURCE_COMPONENTS,
     reason: "shared semantic-pack producer source",
@@ -134,7 +135,9 @@ function isRqlPath(path) {
     startsWithAny(path, [
       "crates/bifrost-analysis/src/analyzer/structural/",
       "crates/bifrost-core/src/analyzer/structural/",
+      "crates/bifrost-policy-api/src/",
       "crates/bifrost-policy/src/",
+      "crates/bifrost-rql-api/src/",
       "crates/bifrost-rql/src/",
       "crates/bifrost-policy/policy-packs/",
     ]) ||
@@ -146,7 +149,11 @@ function isRqlPath(path) {
 }
 
 function isFlowPath(path) {
-  return startsWithAny(path, ["crates/bifrost-flow/src/"]);
+  return startsWithAny(path, [
+    "crates/bifrost-flow/src/",
+    "crates/bifrost-flow-api/src/",
+    "crates/bifrost-flow-lib/src/",
+  ]);
 }
 
 function isRqlTestPath(path) {
@@ -210,10 +217,16 @@ function isRustPath(path) {
   return startsWithAny(path, [
     "src/",
     "crates/bifrost-analysis/src/",
+    "crates/bifrost-language-registry/",
     "crates/bifrost-tools/src/",
     "crates/bifrost-core/src/",
+    "crates/bifrost-semantic-api/src/",
     "crates/bifrost-flow/src/",
+    "crates/bifrost-flow-api/src/",
+    "crates/bifrost-flow-lib/src/",
+    "crates/bifrost-policy-api/src/",
     "crates/bifrost-policy/src/",
+    "crates/bifrost-rql-api/src/",
     "crates/bifrost-rql/src/",
     "crates/bifrost-semantic-packs/src/",
     "crates/bifrost-semantic-packs/tests/",
@@ -252,7 +265,8 @@ function classifyPath(path) {
   }
   if (
     path.startsWith("crates/bifrost-analysis/src/analyzer/semantic_model/csmi/") ||
-    path.startsWith("crates/bifrost-semantic/src/analyzer/semantic_model/csmi/") ||
+    path.startsWith("crates/bifrost-semantic-model/src/analyzer/semantic_model/csmi/") ||
+    path.startsWith("crates/bifrost-semantic-api/src/analyzer/semantic_model/csmi/") ||
     path === "crates/bifrost-semantic-packs/src/bin/bifrost-semantic-pack.rs"
   ) {
     return {

@@ -1,4 +1,4 @@
-//! The analyzer-owned half of Python's import analysis: the two per-file moka
+//! The analyzer-owned half of Python's import analysis: the per-file memo
 //! caches and the reverse-import index behind [`ImportAnalysisProvider`].
 //!
 //! Every resolution rule these methods apply lives in
@@ -27,13 +27,85 @@ use brokk_bifrost_core::hash::HashMap;
 
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::hash::HashSet;
-use brokk_bifrost_python::declarations::{collect_python_identifiers, python_module_name};
+use brokk_bifrost_python::declarations::python_module_name;
 use brokk_bifrost_python::imports::{
-    PythonImportDetails, extract_package_from_python_wildcard, python_import_details,
-    resolve_import_bindings, resolve_import_files_batched, resolve_imports_batched,
-    resolve_python_module_specifier,
+    PythonImportDetails, python_import_details, resolve_import_bindings_with_roots,
+    resolve_import_files_batched, resolve_imports_batched, resolve_python_module_specifier,
 };
 use std::sync::Arc;
+
+impl PythonAnalyzer {
+    /// Replay a warm entry, but keep a prefetched cold answer operation-local.
+    pub(super) fn imported_code_units_without_fill(
+        &self,
+        file: &ProjectFile,
+        roots: &dyn brokk_bifrost_python::source_support::PythonImportRoots,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
+        bundle_fill("imported_code_units", || {
+            let memos = self.memos();
+            let memo = &memos.imported_code_units;
+            if let Some(value) = memo.get(file, || super::memo_attribution(self)) {
+                return Arc::clone(&value);
+            }
+            let scope = AnalyzerQueryScope::new(self);
+            let (units, receipt) =
+                brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                    self,
+                    || {
+                        resolve_import_bindings_with_roots(self, scope.token(), file, roots)
+                            .into_values()
+                            .collect::<HashSet<CodeUnit>>()
+                    },
+                );
+            receipt.replay(self);
+            let bytes =
+                brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(&units)
+                    as usize;
+            Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                    memo.budget(),
+                    units,
+                    bytes,
+                ),
+            )
+        })
+    }
+
+    pub(super) fn imported_code_units_with_roots(
+        &self,
+        file: &ProjectFile,
+        roots: &dyn brokk_bifrost_python::source_support::PythonImportRoots,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
+        bundle_fill("imported_code_units", || {
+            let scope = AnalyzerQueryScope::new(self);
+            let token = scope.token();
+            let memos = self.memos();
+            let memo = &memos.imported_code_units;
+            let value = memo.read(&super::memo_attribution(self), |region, capture| {
+                let entry = if let Some(entry) = brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::get_entry(region, file) {
+                    entry
+                } else {
+                    #[allow(clippy::result_large_err)]
+                    let (attempt, receipt) = brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(self, || {
+                        brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(self, || {
+                            capture.build(|| {
+                                let units: HashSet<CodeUnit> = resolve_import_bindings_with_roots(self, token, file, roots).into_values().collect();
+                                let bytes = brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(&units) as usize;
+                                Arc::new(brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(memo.budget(), units, bytes))
+                            })
+                        })
+                    });
+                    match attempt {
+                        Ok(entry) => memo.retain_entry(region, file.clone(), entry),
+                        Err(entry) => { receipt.replay(); Arc::new(entry) }
+                    }
+                };
+                Ok::<_, std::convert::Infallible>(entry)
+            }).expect("imported units memo is infallible");
+            Arc::clone(&value)
+        })
+    }
+}
 
 impl ImportAnalysisProvider for PythonAnalyzer {
     fn file_dependency_facts_for_files(
@@ -52,30 +124,15 @@ impl ImportAnalysisProvider for PythonAnalyzer {
         &self,
         file: &ProjectFile,
     ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
-        bundle_fill("imported_code_units", || {
-            let scope = AnalyzerQueryScope::new(self);
-            let token = scope.token();
-            super::read_memo(
-                self,
-                &self.memos().imported_code_units,
-                file.clone(),
-                || {
-                    Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
-                        resolve_import_bindings(self, token, file)
-                            .into_values()
-                            .collect(),
-                    ))
-                },
-                |_file, units| {
-                    brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(units)
-                },
-            )
-        })
+        self.imported_code_units_with_roots(
+            file,
+            &brokk_bifrost_python::source_support::UncachedImportRoots,
+        )
     }
 
     fn referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile> {
         bundle_fill("referencing_files", || {
-            let value = super::read_memo(
+            let value = super::cache::read_budgeted_memo(
                 self,
                 &self.memos().referencing_files,
                 file.clone(),
@@ -89,7 +146,7 @@ impl ImportAnalysisProvider for PythonAnalyzer {
                 },
                 super::weight_project_file_set,
             );
-            (*value).clone()
+            (**value).clone()
         })
     }
 
@@ -142,98 +199,6 @@ impl ImportAnalysisProvider for PythonAnalyzer {
         files: &[ProjectFile],
     ) -> Option<HashMap<ProjectFile, Vec<ImportInfo>>> {
         Some(self.inner.bulk_import_infos(files.iter().cloned()))
-    }
-
-    fn relevant_imports_for(&self, code_unit: &CodeUnit) -> HashSet<String> {
-        let scope = AnalyzerQueryScope::new(self);
-        let token = scope.token();
-        let Some(prepared) = self.inner.prepared_syntax(token, code_unit.source()) else {
-            return HashSet::default();
-        };
-        // Relevant imports depend on the executable identifiers in this unit.
-        // Visit its exact nodes in the admitted file tree; declaration snippets
-        // must not create an independent parser or source snapshot.
-        let mut extracted = HashSet::default();
-        let root = prepared.tree().root_node();
-        for range in self.inner.ranges(code_unit) {
-            let Some(node) = root.descendant_for_byte_range(range.start_byte, range.end_byte)
-            else {
-                continue;
-            };
-            if node.start_byte() == range.start_byte && node.end_byte() == range.end_byte {
-                collect_python_identifiers(node, prepared.source(), &mut extracted);
-            }
-        }
-        if extracted.is_empty() {
-            return HashSet::default();
-        }
-
-        let imports = self.inner.import_info_of(token, code_unit.source());
-        if imports.is_empty() {
-            return HashSet::default();
-        }
-
-        let mut matched = HashSet::default();
-        let mut resolved = HashSet::default();
-        let mut wildcard_imports = Vec::new();
-
-        for info in imports {
-            if info.is_wildcard {
-                wildcard_imports.push(info.clone());
-                continue;
-            }
-
-            if let Some(identifier) = info.identifier.as_deref()
-                && extracted.contains(identifier)
-            {
-                matched.insert(info.raw_snippet.clone());
-                resolved.insert(identifier.to_string());
-            }
-
-            if let Some(alias) = info.alias.as_deref()
-                && extracted.contains(alias)
-            {
-                matched.insert(info.raw_snippet.clone());
-                resolved.insert(alias.to_string());
-            }
-        }
-
-        let unresolved: HashSet<_> = extracted
-            .into_iter()
-            .filter(|identifier| !resolved.contains(identifier))
-            .collect();
-        if unresolved.is_empty() || wildcard_imports.is_empty() {
-            return matched;
-        }
-
-        let mut resolved_via_wildcard = HashSet::default();
-        let mut used_wildcards = HashSet::default();
-        for ident in &unresolved {
-            for wildcard in &wildcard_imports {
-                let Some(package_name) = extract_package_from_python_wildcard(wildcard) else {
-                    continue;
-                };
-
-                if self
-                    .inner
-                    .definitions(&format!("{package_name}.{ident}"))
-                    .next()
-                    .is_some()
-                {
-                    used_wildcards.insert(wildcard.raw_snippet.clone());
-                    resolved_via_wildcard.insert(ident.clone());
-                }
-            }
-        }
-
-        matched.extend(used_wildcards);
-
-        let remaining: HashSet<_> = unresolved.difference(&resolved_via_wildcard).collect();
-        if !remaining.is_empty() {
-            matched.extend(wildcard_imports.into_iter().map(|info| info.raw_snippet));
-        }
-
-        matched
     }
 
     fn could_import_file(

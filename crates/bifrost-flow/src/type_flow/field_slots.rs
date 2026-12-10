@@ -1,6 +1,8 @@
 //! Class-owned field values and receiver-scoped workspace store evidence.
 
 use crate::analyzer::semantic::read_ledger::{FactSubject, WorkspaceFactFamily};
+use brokk_bifrost_analysis::analyzer::semantic::SemanticIrVersionCurrent;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,12 +10,12 @@ use super::{class_seed_has_open_bound, mapping_span};
 use brokk_bifrost_core::complete_value_cache::{CompleteValueAcquisition, CompleteValueCache};
 
 use crate::analyzer::semantic::{
-    ClassAtom, ClassBodyMemberBinding, ClassIdentity, ClassSeed, DynamicFieldNameSet,
-    DynamicFieldWrite, IcfgProviderBehaviorIdentity, LengthDelimitedDigest, MemberAccessQuery,
-    MemoryLocationKind, ProcedureHandle, SemanticBudget, SemanticBudgetExceeded, SemanticEffect,
-    SemanticIrVersion, SemanticProcedureReference, SemanticRequest, SemanticValueKind,
-    SourcePosition, SourceSpan, StableDigest, TypeFlowAdapter, UnknownReason, ValueFlowKind,
-    WorkspaceMountId, WorkspaceRelativePath,
+    ClassAtom, ClassBodyMemberBinding, ClassHierarchy, ClassIdentity, ClassSeed,
+    DynamicFieldNameSet, DynamicFieldWrite, IcfgProviderBehaviorIdentity, LengthDelimitedDigest,
+    MemberAccessQuery, MemoryLocationKind, ProcedureHandle, SemanticBudget, SemanticBudgetExceeded,
+    SemanticEffect, SemanticIrVersion, SemanticProcedureReference, SemanticRequest,
+    SemanticValueKind, SourcePosition, SourceSpan, StableDigest, TypeFlowAdapter, UnknownReason,
+    ValueFlowKind, WorkspaceMountId, WorkspaceRelativePath,
 };
 #[cfg(test)]
 use crate::analyzer::semantic::{MemberAccessKind, MemberReceiverQuery};
@@ -37,6 +39,53 @@ use crate::analyzer::semantic::{SourceSite, SourceSiteKind};
 
 type FieldSlotKey = (ClassIdentity, Box<str>);
 type FieldSlotAtom = (ClassAtom, SourceSite, bool);
+// These answers depend on workspace inputs, not the fixed-point effects. The
+// cache lives within one build and its surrounding query-read capture.
+#[derive(Default)]
+struct FinishCache {
+    descriptors: HashMap<FieldSlotKey, bool>,
+    hierarchies: HashMap<ClassIdentity, ClassHierarchy>,
+}
+
+impl FinishCache {
+    fn descriptor(
+        &mut self,
+        workspace: &WorkspaceAnalyzer,
+        adapter: &dyn TypeFlowAdapter,
+        class: &ClassIdentity,
+        member: &str,
+        cancellation: &crate::analyzer::semantic::CancellationToken,
+    ) -> Result<bool, TypeFlowPlanError> {
+        let key = (class.clone(), member.into());
+        if let Some(value) = self.descriptors.get(&key) {
+            return Ok(*value);
+        }
+        let value = adapter.field_access_may_use_descriptor(workspace, class, member);
+        if cancellation.is_cancelled() {
+            return Err(TypeFlowPlanError::Cancelled);
+        }
+        self.descriptors.insert(key, value);
+        Ok(value)
+    }
+
+    fn hierarchy(
+        &mut self,
+        workspace: &WorkspaceAnalyzer,
+        adapter: &dyn TypeFlowAdapter,
+        class: &ClassIdentity,
+        cancellation: &crate::analyzer::semantic::CancellationToken,
+    ) -> Result<&ClassHierarchy, TypeFlowPlanError> {
+        if !self.hierarchies.contains_key(class) {
+            let value = adapter.class_hierarchy(workspace, class);
+            if cancellation.is_cancelled() {
+                return Err(TypeFlowPlanError::Cancelled);
+            }
+            self.hierarchies.insert(class.clone(), value);
+        }
+        Ok(&self.hierarchies[class])
+    }
+}
+
 const FIELD_SLOT_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -47,13 +96,47 @@ struct FieldSlotIndexCacheKey {
 
 #[derive(Clone)]
 pub struct FieldSlotIndexCache {
-    complete: CompleteValueCache<FieldSlotIndexCacheKey, FieldSlotIndex>,
+    complete: CompleteValueCache<FieldSlotIndexCacheKey, CachedFieldSlotIndex>,
+}
+
+/// One admitted index owns its concrete data and its stable public handle.
+#[derive(Debug)]
+pub struct CachedFieldSlotIndex {
+    index: Arc<FieldSlotIndex>,
+    pub(crate) handle: Arc<brokk_bifrost_flow_lib::engine::FieldSlotIndex>,
+}
+
+impl CachedFieldSlotIndex {
+    fn new(index: FieldSlotIndex) -> Self {
+        let index = Arc::new(index);
+        let handle = Arc::new(
+            brokk_bifrost_flow_lib::engine::FieldSlotIndex::from_backend(Arc::clone(&index)),
+        );
+        Self { index, handle }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.index
+            .retained_bytes()
+            .saturating_add(std::mem::size_of::<Self>())
+            .saturating_add(std::mem::size_of::<
+                brokk_bifrost_flow_lib::engine::FieldSlotIndex,
+            >())
+    }
+}
+
+impl std::ops::Deref for CachedFieldSlotIndex {
+    type Target = FieldSlotIndex;
+
+    fn deref(&self) -> &Self::Target {
+        &self.index
+    }
 }
 
 impl Default for FieldSlotIndexCache {
     fn default() -> Self {
         Self {
-            complete: CompleteValueCache::<FieldSlotIndexCacheKey, FieldSlotIndex>::new(
+            complete: CompleteValueCache::<FieldSlotIndexCacheKey, CachedFieldSlotIndex>::new(
                 FIELD_SLOT_CACHE_BYTES,
                 |_, index| {
                     u32::try_from(
@@ -77,7 +160,7 @@ impl std::fmt::Debug for FieldSlotIndexCache {
 }
 
 impl FieldSlotIndexCache {
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn retention_census_for_test(
         &self,
         census: &mut brokk_bifrost_core::retention_census::RetentionCensus<'_>,
@@ -90,14 +173,31 @@ impl FieldSlotIndexCache {
         const LIFETIME: FamilyLifetime = FamilyLifetime::Persistent;
         let (count, weight) = self.complete.visit_ready_passively_for_test(|key, index| {
             let estimated = index
+                .index
                 .retained_bytes()
                 .saturating_add(std::mem::size_of::<FieldSlotIndexCacheKey>());
             census.record_arc_allocation(
-                Arc::clone(index),
+                Arc::clone(&index.index),
                 family,
                 LIFETIME,
                 "field-slot-index-estimate",
                 estimated as u64,
+                AllocationAccounting::OutsideBudget,
+            );
+            census.record_arc_allocation(
+                Arc::clone(&index.handle),
+                family,
+                LIFETIME,
+                "field-slot-index-handle",
+                std::mem::size_of::<brokk_bifrost_flow_lib::engine::FieldSlotIndex>() as u64,
+                AllocationAccounting::OutsideBudget,
+            );
+            census.record_arc_allocation(
+                Arc::clone(index),
+                family,
+                LIFETIME,
+                "field-slot-cache-entry",
+                std::mem::size_of::<CachedFieldSlotIndex>() as u64,
                 AllocationAccounting::OutsideBudget,
             );
             // Persistent artifact references are represented as replay
@@ -133,12 +233,7 @@ impl FieldSlotIndexCache {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FieldSlot {
-    pub class: ClassIdentity,
-    pub member: Box<str>,
-    pub atoms: Vec<(ClassAtom, SourceSite)>,
-}
+pub use brokk_bifrost_flow_lib::engine::FieldSlot;
 
 #[derive(Debug, Clone)]
 pub struct FieldSlotIndex {
@@ -165,27 +260,13 @@ enum FieldSlotAdmission {
     Durable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FieldSlotIndexAcquisitionKind {
-    MemoryHit,
-    PersistentHit,
-    Built,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FieldSlotIndexMissReason {
-    NoSemanticKey,
-    NoPersistentStore,
-    KeyMiss,
-    PersistenceValidation,
-    StoreFailure,
-    PersistenceReplayBudget,
-    MemoryReplayBudget,
-}
+pub use brokk_bifrost_flow_api::type_flow::result::{
+    FieldSlotIndexAcquisitionKind, FieldSlotIndexMissReason,
+};
 
 #[derive(Debug)]
 pub struct FieldSlotIndexAcquisition {
-    pub index: Arc<FieldSlotIndex>,
+    pub index: Arc<CachedFieldSlotIndex>,
     pub kind: FieldSlotIndexAcquisitionKind,
     pub miss_reason: Option<FieldSlotIndexMissReason>,
     pub published: bool,
@@ -370,6 +451,12 @@ impl FieldStoreSurvey {
     }
 }
 
+/// Reader accepted at the concrete solver boundary.
+#[doc(hidden)]
+pub trait FieldSlotIndexInput {
+    fn field_slot_index(&self) -> &crate::type_flow::field_slots::FieldSlotIndex;
+}
+
 impl FieldSlotIndex {
     // Bump when the language-neutral field-slot algorithm changes.
     // #8385: semantic read digests omit source positions; old stored checksums miss.
@@ -397,7 +484,7 @@ impl FieldSlotIndex {
         workspace: &WorkspaceAnalyzer,
         adapter: &dyn TypeFlowAdapter,
         provider_behavior: IcfgProviderBehaviorIdentity,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
         cache: &FieldSlotIndexCache,
         value_flow_cache: ValueFlowCache,
         semantic_budget: &mut SemanticBudget,
@@ -406,9 +493,9 @@ impl FieldSlotIndex {
         let completion = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
         // Bind every adapter lookup in this acquisition to the exact immutable
         // model publication named by the persistence key.
-        let _snapshot_scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _snapshot_scope = AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            active_semantic_model_snapshot.clone(),
+            semantic_model_input.clone(),
         );
         let _cancellation_scope =
             AnalyzerQueryScope::with_cancellation(workspace.analyzer(), cancellation);
@@ -416,17 +503,17 @@ impl FieldSlotIndex {
             workspace,
             adapter,
             provider_behavior,
-            active_semantic_model_snapshot.as_deref(),
+            semantic_model_input.snapshot().map(Arc::as_ref),
         ) else {
             return Ok(FieldSlotIndexAcquisition {
-                index: Arc::new(Self::build_checked(
+                index: Arc::new(CachedFieldSlotIndex::new(Self::build_checked(
                     workspace,
                     &completion,
                     adapter,
                     value_flow_cache,
                     semantic_budget,
                     cancellation,
-                )?),
+                )?)),
                 kind: FieldSlotIndexAcquisitionKind::Built,
                 miss_reason: Some(FieldSlotIndexMissReason::NoSemanticKey),
                 published: false,
@@ -457,14 +544,14 @@ impl FieldSlotIndex {
                     return Err(TypeFlowPlanError::Cancelled);
                 }
                 Ok(FieldSlotIndexAcquisition {
-                    index: Arc::new(Self::build_checked(
+                    index: Arc::new(CachedFieldSlotIndex::new(Self::build_checked(
                         workspace,
                         &completion,
                         adapter,
                         value_flow_cache,
                         semantic_budget,
                         cancellation,
-                    )?),
+                    )?)),
                     kind: FieldSlotIndexAcquisitionKind::Built,
                     miss_reason: Some(FieldSlotIndexMissReason::MemoryReplayBudget),
                     published: false,
@@ -472,14 +559,14 @@ impl FieldSlotIndex {
             }
             CompleteValueAcquisition::Cancelled => Err(TypeFlowPlanError::Cancelled),
             CompleteValueAcquisition::Rejected => Ok(FieldSlotIndexAcquisition {
-                index: Arc::new(Self::build_checked(
+                index: Arc::new(CachedFieldSlotIndex::new(Self::build_checked(
                     workspace,
                     &completion,
                     adapter,
                     value_flow_cache,
                     semantic_budget,
                     cancellation,
-                )?),
+                )?)),
                 kind: FieldSlotIndexAcquisitionKind::Built,
                 miss_reason: Some(FieldSlotIndexMissReason::StoreFailure),
                 published: false,
@@ -507,7 +594,7 @@ impl FieldSlotIndex {
                                     if cancellation.is_cancelled() {
                                         return Err(TypeFlowPlanError::Cancelled);
                                     }
-                                    let index = Arc::new(index);
+                                    let index = Arc::new(CachedFieldSlotIndex::new(index));
                                     *semantic_budget = staged_budget;
                                     if index.is_shareable() {
                                         permit.publish_complete(Arc::clone(&index));
@@ -567,7 +654,7 @@ impl FieldSlotIndex {
                     && let Some((winner, winner_budget)) = Self::recover_persisted_winner(
                         workspace,
                         &completion,
-                        store,
+                        store.as_ref(),
                         &semantic_key,
                         semantic_budget.clone(),
                         cancellation,
@@ -577,7 +664,7 @@ impl FieldSlotIndex {
                         return Err(TypeFlowPlanError::Cancelled);
                     }
                     *semantic_budget = winner_budget;
-                    let winner = Arc::new(winner);
+                    let winner = Arc::new(CachedFieldSlotIndex::new(winner));
                     if winner.is_shareable() {
                         permit.publish_complete(Arc::clone(&winner));
                     }
@@ -630,7 +717,7 @@ impl FieldSlotIndex {
                     }
                 }
                 index.restrict_admission(workspace, &completion);
-                let index = Arc::new(index);
+                let index = Arc::new(CachedFieldSlotIndex::new(index));
                 if index.is_shareable() && !cancellation.is_cancelled() {
                     permit.publish_complete(Arc::clone(&index));
                 }
@@ -804,6 +891,16 @@ impl FieldSlotIndex {
                 procedures.push(SemanticProcedureReference::of(&procedure));
             }
         }
+        let mut finish_cache = FinishCache::default();
+        let mut descriptor_stores = Vec::new();
+        for (class, member) in collected.stores.keys() {
+            if finish_cache.descriptor(workspace, adapter, class, member, cancellation)? {
+                descriptor_stores.push((class.clone(), member.clone()));
+            }
+        }
+        for key in descriptor_stores {
+            collected.stores.remove(&key);
+        }
         if !collected.dynamic_writes.is_empty() {
             let mut solver_budget = crate::dataflow::SolverBudget::default();
             let mut provisional = Self::finish(
@@ -811,6 +908,7 @@ impl FieldSlotIndex {
                 completion,
                 adapter,
                 collected.clone(),
+                &mut finish_cache,
                 cancellation,
             )?;
             loop {
@@ -818,17 +916,20 @@ impl FieldSlotIndex {
                 // add effects until receiver scopes stop changing. Guards
                 // remain open throughout: absence cannot justify its own
                 // survey. Slot values only open for affected receiver classes.
-                provisional.store_survey.dynamic_effects = collected
-                    .dynamic_writes
-                    .iter()
-                    .map(|write| {
-                        ScopedDynamicWrite::open(
-                            write.site.clone(),
-                            write.names.clone(),
-                            UnknownReason::UnmodeledLoad,
-                        )
-                    })
-                    .collect();
+                let saved_effects = std::mem::replace(
+                    &mut provisional.store_survey.dynamic_effects,
+                    collected
+                        .dynamic_writes
+                        .iter()
+                        .map(|write| {
+                            ScopedDynamicWrite::open(
+                                write.site.clone(),
+                                write.names.clone(),
+                                UnknownReason::UnmodeledLoad,
+                            )
+                        })
+                        .collect(),
+                );
                 let mut effects = super::dynamic_stores::survey_references(
                     workspace,
                     adapter,
@@ -859,7 +960,16 @@ impl FieldSlotIndex {
                     }
                 }
                 if effects == collected.dynamic_effects {
-                    break;
+                    // `provisional` was finished from this exact `collected`,
+                    // so it is the final index. The survey above ran after its
+                    // cancellation and admission checks: repeat both, as a
+                    // fresh finish would.
+                    if cancellation.is_cancelled() {
+                        return Err(TypeFlowPlanError::Cancelled);
+                    }
+                    provisional.store_survey.dynamic_effects = saved_effects;
+                    provisional.restrict_admission(workspace, completion);
+                    return Ok(provisional);
                 }
                 let exhausted = effects.iter().any(|effect| {
                     matches!(
@@ -881,15 +991,23 @@ impl FieldSlotIndex {
                     completion,
                     adapter,
                     collected.clone(),
+                    &mut finish_cache,
                     cancellation,
                 )?;
                 if next.slots == provisional.slots {
-                    break;
+                    return Ok(next);
                 }
                 provisional = next;
             }
         }
-        Self::finish(workspace, completion, adapter, collected, cancellation)
+        Self::finish(
+            workspace,
+            completion,
+            adapter,
+            collected,
+            &mut finish_cache,
+            cancellation,
+        )
     }
 
     fn build_checked(
@@ -900,14 +1018,20 @@ impl FieldSlotIndex {
         semantic_budget: &mut SemanticBudget,
         cancellation: &crate::analyzer::semantic::CancellationToken,
     ) -> Result<Self, TypeFlowPlanError> {
-        let index = Self::build_with_value_flow_cache(
-            workspace,
-            completion,
-            adapter,
-            value_flow_cache,
-            semantic_budget,
-            cancellation,
-        )?;
+        let (index, reads) = crate::analyzer::capture_query_reads(workspace.analyzer(), || {
+            Self::build_with_value_flow_cache(
+                workspace,
+                completion,
+                adapter,
+                value_flow_cache,
+                semantic_budget,
+                cancellation,
+            )
+        });
+        let mut index = index?;
+        if reads.channels().has_execution_evidence() {
+            index.admission = FieldSlotAdmission::RequestOnly;
+        }
         if cancellation.is_cancelled() {
             return Err(TypeFlowPlanError::Cancelled);
         }
@@ -918,25 +1042,10 @@ impl FieldSlotIndex {
         workspace: &WorkspaceAnalyzer,
         completion: &AnalyzerQueryScope<'_>,
         adapter: &dyn TypeFlowAdapter,
-        mut collected: CollectedSlots,
+        collected: CollectedSlots,
+        finish_cache: &mut FinishCache,
         cancellation: &crate::analyzer::semantic::CancellationToken,
     ) -> Result<Self, TypeFlowPlanError> {
-        let mut descriptor_cache: HashMap<FieldSlotKey, bool> = HashMap::default();
-        let descriptor_stores = collected
-            .stores
-            .keys()
-            .filter_map(|(class, member)| {
-                let descriptor = *descriptor_cache
-                    .entry((class.clone(), member.clone()))
-                    .or_insert_with(|| {
-                        adapter.field_access_may_use_descriptor(workspace, class, member)
-                    });
-                descriptor.then(|| (class.clone(), member.clone()))
-            })
-            .collect::<Vec<_>>();
-        for key in descriptor_stores {
-            collected.stores.remove(&key);
-        }
         let store_survey = FieldStoreSurvey::from_collected(&collected);
         // Every way the caller's budget can change this value leaves one of
         // the flags below, so an index without them is a complete value of
@@ -980,18 +1089,14 @@ impl FieldSlotIndex {
         requested.sort_by(|(left_class, left_member), (right_class, right_member)| {
             class_order(left_class, right_class).then_with(|| left_member.cmp(right_member))
         });
-        let mut hierarchy_cache = HashMap::default();
         let mut slots = Vec::new();
         let mut open_bound_class_sources = HashSet::default();
         for (class, member) in requested {
             if cancellation.is_cancelled() {
                 return Err(TypeFlowPlanError::Cancelled);
             }
-            let descriptor = *descriptor_cache
-                .entry((class.clone(), member.clone()))
-                .or_insert_with(|| {
-                    adapter.field_access_may_use_descriptor(workspace, &class, &member)
-                });
+            let descriptor =
+                finish_cache.descriptor(workspace, adapter, &class, &member, cancellation)?;
             if descriptor {
                 let site = collected
                     .loads
@@ -1011,10 +1116,10 @@ impl FieldSlotIndex {
                 });
                 continue;
             }
-            let hierarchy = hierarchy_cache
-                .entry(class.clone())
-                .or_insert_with(|| adapter.class_hierarchy(workspace, &class))
-                .clone();
+            let hierarchy = finish_cache.hierarchy(workspace, adapter, &class, cancellation)?;
+            let hierarchy_incomplete = !hierarchy.descendants.is_complete()
+                || hierarchy.unresolved_base
+                || hierarchy.dynamic_attributes;
             let mut related = vec![class.clone()];
             related.extend(hierarchy.ancestors.iter().cloned());
             related.extend(hierarchy.descendants.edges.iter().cloned());
@@ -1024,21 +1129,22 @@ impl FieldSlotIndex {
                 related.contains(owner) && stored_member.as_ref() == member.as_ref()
             });
 
-            let has_related_dynamic_effect = related.iter().any(|related_class| {
-                let related_hierarchy = hierarchy_cache
-                    .entry(related_class.clone())
-                    .or_insert_with(|| adapter.class_hierarchy(workspace, related_class));
-                collected.dynamic_effects.iter().any(|write| {
+            let mut has_related_dynamic_effect = false;
+            for related_class in &related {
+                let related_hierarchy =
+                    finish_cache.hierarchy(workspace, adapter, related_class, cancellation)?;
+                if collected.dynamic_effects.iter().any(|write| {
                     (has_related_store || !matches!(&write.names, DynamicFieldNameSet::None))
                         && write.may_change_slot_contents(related_class, related_hierarchy, &member)
-                })
-            });
+                }) {
+                    has_related_dynamic_effect = true;
+                    break;
+                }
+            }
 
             let mut atoms = Vec::new();
             let mut incomplete = collected.globally_incomplete
-                || !hierarchy.descendants.is_complete()
-                || hierarchy.unresolved_base
-                || hierarchy.dynamic_attributes
+                || hierarchy_incomplete
                 || has_related_dynamic_effect
                 || collected.foreign_members.contains(member.as_ref())
                 || collected.dynamic_members.contains(member.as_ref());
@@ -1047,9 +1153,8 @@ impl FieldSlotIndex {
                 if cancellation.is_cancelled() {
                     return Err(TypeFlowPlanError::Cancelled);
                 }
-                let owner_hierarchy = hierarchy_cache
-                    .entry(owner.clone())
-                    .or_insert_with(|| adapter.class_hierarchy(workspace, owner));
+                let owner_hierarchy =
+                    finish_cache.hierarchy(workspace, adapter, owner, cancellation)?;
                 if matches!(owner, ClassIdentity::External { .. })
                     || !owner_hierarchy.descendants.is_complete()
                     || owner_hierarchy.unresolved_base
@@ -1120,7 +1225,8 @@ impl FieldSlotIndex {
         let persistable = memory_shareable
             && collected.dynamic_writes.is_empty()
             && !collected.has_open_bound
-            && hierarchy_cache
+            && finish_cache
+                .hierarchies
                 .values()
                 .all(|hierarchy| hierarchy.descendants.is_complete());
         let digest = digest_index(
@@ -2950,11 +3056,12 @@ mod tests {
         budget: &mut SemanticBudget,
         cancellation: &crate::analyzer::semantic::CancellationToken,
     ) -> Result<FieldSlotIndexAcquisition, TypeFlowPlanError> {
+        crate::test_support::ensure_test_semantic_ir(workspace);
         FieldSlotIndex::acquire(
             workspace,
             adapter,
             WorkspaceIcfgProvider::new(workspace).behavior_identity(),
-            None,
+            SemanticModelInput::ModelFree,
             cache,
             ValueFlowCache::default(),
             budget,
@@ -3006,10 +3113,14 @@ mod tests {
         semantics: crate::analyzer::semantic::AdapterSemanticsVersion,
         constructed_seed: Option<ClassSeed>,
         constructed_queries: AtomicUsize,
+        mark_execution_dependent: AtomicBool,
         block_hierarchy: bool,
         entered: Barrier,
         release: Barrier,
         blocked: AtomicBool,
+        descriptor_calls: std::sync::Mutex<HashMap<FieldSlotKey, usize>>,
+        hierarchy_calls: std::sync::Mutex<HashMap<ClassIdentity, usize>>,
+        body_calls: std::sync::Mutex<HashMap<FieldSlotKey, usize>>,
     }
 
     impl BlockingTypeFlowAdapter {
@@ -3021,10 +3132,14 @@ mod tests {
                 semantics: inner.semantics_version(),
                 constructed_seed: None,
                 constructed_queries: AtomicUsize::new(0),
+                mark_execution_dependent: AtomicBool::new(false),
                 block_hierarchy: true,
                 entered: Barrier::new(2),
                 release: Barrier::new(2),
                 blocked: AtomicBool::new(false),
+                descriptor_calls: Default::default(),
+                hierarchy_calls: Default::default(),
+                body_calls: Default::default(),
             }
         }
 
@@ -3071,6 +3186,11 @@ mod tests {
             call: &SemanticCallSite,
         ) -> ClassSeed {
             self.constructed_queries.fetch_add(1, Ordering::Relaxed);
+            if self.mark_execution_dependent.load(Ordering::Relaxed) {
+                brokk_bifrost_analysis::analyzer::i_analyzer::join_execution_dependence(
+                    workspace.analyzer(),
+                );
+            }
             self.constructed_seed
                 .clone()
                 .unwrap_or_else(|| self.inner.constructed_class(workspace, procedure, call))
@@ -3145,6 +3265,12 @@ mod tests {
             workspace: &WorkspaceAnalyzer,
             class: &ClassIdentity,
         ) -> ClassHierarchy {
+            *self
+                .hierarchy_calls
+                .lock()
+                .unwrap()
+                .entry(class.clone())
+                .or_default() += 1;
             if self.block_hierarchy && !self.blocked.swap(true, Ordering::AcqRel) {
                 self.entered.wait();
                 self.release.wait();
@@ -3158,8 +3284,30 @@ mod tests {
             class: &ClassIdentity,
             member: &str,
         ) -> ClassBodyMemberBinding {
+            *self
+                .body_calls
+                .lock()
+                .unwrap()
+                .entry((class.clone(), member.into()))
+                .or_default() += 1;
             self.inner
                 .class_body_member_binding(workspace, class, member)
+        }
+
+        fn field_access_may_use_descriptor(
+            &self,
+            workspace: &WorkspaceAnalyzer,
+            class: &ClassIdentity,
+            member: &str,
+        ) -> bool {
+            *self
+                .descriptor_calls
+                .lock()
+                .unwrap()
+                .entry((class.clone(), member.into()))
+                .or_default() += 1;
+            self.inner
+                .field_access_may_use_descriptor(workspace, class, member)
         }
 
         fn dynamic_field_writes(
@@ -3259,6 +3407,7 @@ mod tests {
                 .file("app.py", &source)
                 .build();
             let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::test_support::ensure_test_semantic_ir(&workspace);
             let adapter = BlockingTypeFlowAdapter::python().without_hierarchy_block();
             let cancellation = crate::analyzer::semantic::CancellationToken::default();
             let mut budget = SemanticBudget::default();
@@ -3293,6 +3442,7 @@ mod tests {
                 &AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer()),
                 &adapter,
                 collected.clone(),
+                &mut FinishCache::default(),
                 &cancellation,
             )
             .unwrap();
@@ -3571,6 +3721,37 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19487: repeated field-slot finishes reissued descriptor and hierarchy queries"
+    )]
+    fn dynamic_write_finish_reuses_queries() {
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "class Value: pass\nclass A:\n    def f(self, name):\n        self.x = Value()\n        setattr(self, name, Value())\n        return self.x\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let adapter = BlockingTypeFlowAdapter::python().without_hierarchy_block();
+        let acquired = acquire(
+            &workspace,
+            &adapter,
+            &FieldSlotIndexCache::default(),
+            &mut SemanticBudget::default(),
+            &crate::analyzer::semantic::CancellationToken::default(),
+        )
+        .unwrap();
+        assert!(!acquired.index.store_survey.dynamic_effects.is_empty());
+        let descriptors = adapter.descriptor_calls.lock().unwrap();
+        let hierarchies = adapter.hierarchy_calls.lock().unwrap();
+        let bodies = adapter.body_calls.lock().unwrap();
+        assert_eq!(descriptors.len(), 1);
+        assert!(descriptors.values().all(|count| *count == 1));
+        // The dynamic survey performs six hierarchy queries; both finishes
+        // together must add only one. Body bindings count the finish passes.
+        assert_eq!(hierarchies.len(), 1);
+        assert_eq!(hierarchies.values().copied().sum::<usize>(), 7);
+        assert_eq!(bodies.values().copied().sum::<usize>(), 2);
+    }
+
+    #[test]
     #[hardwon(
         "#2445: a dynamic attribute write made every policy query rebuild the field-slot index"
     )]
@@ -3729,6 +3910,71 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#18681: field-slot admission ignored execution-dependent builds")]
+    fn execution_dependent_field_slot_build_is_not_retained_or_published() {
+        let project = field_slot_project();
+        let workspace =
+            WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
+                .expect("persisted workspace builds");
+        let adapter = BlockingTypeFlowAdapter::python().without_hierarchy_block();
+        adapter
+            .mark_execution_dependent
+            .store(true, Ordering::Relaxed);
+        let cache = FieldSlotIndexCache::default();
+        let cancellation = crate::analyzer::semantic::CancellationToken::new();
+        assert!(workspace.analyzer().current_thread_read_ledger().is_none());
+        let standalone = acquire(
+            &workspace,
+            &adapter,
+            &cache,
+            &mut SemanticBudget::default(),
+            &cancellation,
+        )
+        .expect("standalone execution-dependent build returns");
+        assert_eq!(standalone.kind, FieldSlotIndexAcquisitionKind::Built);
+        assert!(!standalone.published);
+
+        let (first, caller_reads) =
+            crate::analyzer::capture_query_reads(workspace.analyzer(), || {
+                acquire(
+                    &workspace,
+                    &adapter,
+                    &cache,
+                    &mut SemanticBudget::default(),
+                    &cancellation,
+                )
+                .expect("execution-dependent build returns")
+            });
+        assert!(adapter.constructed_queries.load(Ordering::Relaxed) > 0);
+        assert_eq!(first.kind, FieldSlotIndexAcquisitionKind::Built);
+        assert!(!first.published);
+        assert!(caller_reads.channels().has_execution_evidence());
+
+        adapter
+            .mark_execution_dependent
+            .store(false, Ordering::Relaxed);
+        let second = acquire(
+            &workspace,
+            &adapter,
+            &cache,
+            &mut SemanticBudget::default(),
+            &cancellation,
+        )
+        .expect("content build returns");
+        assert_eq!(second.kind, FieldSlotIndexAcquisitionKind::Built);
+        assert!(second.published);
+        let third = acquire(
+            &workspace,
+            &adapter,
+            &cache,
+            &mut SemanticBudget::default(),
+            &cancellation,
+        )
+        .expect("content build is retained");
+        assert_eq!(third.kind, FieldSlotIndexAcquisitionKind::MemoryHit);
+    }
+
+    #[test]
     fn budget_incomplete_field_slot_build_is_never_cached_or_persisted() {
         let project = field_slot_project();
         let workspace =
@@ -3781,6 +4027,7 @@ mod tests {
         let workspace =
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
                 .expect("persisted workspace builds");
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let adapter = type_flow_adapter(Language::Python).expect("Python has a type-flow adapter");
         let provider = WorkspaceIcfgProvider::new(&workspace).behavior_identity();
         let key = field_slot_persistence_key(&workspace, adapter, provider, None)
@@ -3826,7 +4073,7 @@ mod tests {
                     &workspace,
                     &blocking,
                     provider,
-                    None,
+                    SemanticModelInput::ModelFree,
                     &cache,
                     ValueFlowCache::default(),
                     &mut local_budget,
@@ -3898,13 +4145,14 @@ mod tests {
         let cold_workspace =
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
                 .expect("cold persisted workspace builds");
+        crate::test_support::ensure_test_semantic_ir(&cold_workspace);
         let cold_behavior = WorkspaceIcfgProvider::new(&cold_workspace).behavior_identity();
         let mut cold_budget = SemanticBudget::default();
         let cold = FieldSlotIndex::acquire(
             &cold_workspace,
             adapter,
             cold_behavior,
-            None,
+            SemanticModelInput::ModelFree,
             &cache,
             ValueFlowCache::default(),
             &mut cold_budget,
@@ -3920,6 +4168,7 @@ mod tests {
         let warm_workspace =
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
                 .expect("warm persisted workspace builds");
+        crate::test_support::ensure_test_semantic_ir(&warm_workspace);
         let warm_behavior = WorkspaceIcfgProvider::new(&warm_workspace).behavior_identity();
         assert_eq!(cold_behavior, warm_behavior);
         let mut warm_budget = SemanticBudget::default();
@@ -3928,7 +4177,7 @@ mod tests {
             &warm_workspace,
             adapter,
             warm_behavior,
-            None,
+            SemanticModelInput::ModelFree,
             &warm_cache,
             ValueFlowCache::default(),
             &mut warm_budget,
@@ -3958,6 +4207,7 @@ mod tests {
     #[test]
     fn independent_prewarm_states_build_and_publish_one_identical_field_slot_dto() {
         fn prewarm(workspace: &WorkspaceAnalyzer, project: &BuiltInlineTestProject) {
+            crate::test_support::ensure_test_semantic_ir(workspace);
             let mut budget = SemanticBudget::default();
             let cancellation = crate::analyzer::semantic::CancellationToken::new();
             let outcome = workspace
@@ -3970,6 +4220,7 @@ mod tests {
         }
 
         fn build_row(workspace: &WorkspaceAnalyzer) -> ClassSetFieldSlotIndexRow {
+            crate::test_support::ensure_test_semantic_ir(workspace);
             let adapter =
                 type_flow_adapter(Language::Python).expect("Python has a type-flow adapter");
             let provider_behavior = WorkspaceIcfgProvider::new(workspace).behavior_identity();
@@ -4010,11 +4261,26 @@ mod tests {
 
         let path = brokk_bifrost_core::gitblob::cache_db_path(project.root());
         let stores = [
-            crate::analyzer::store::AnalyzerStore::open_persistent(&path)
+            crate::analyzer::store::store_backend()
+                .open_persistent_with_config(
+                    &path,
+                    &AnalyzerConfig::default(),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                )
                 .expect("first independent store opens"),
-            crate::analyzer::store::AnalyzerStore::open_persistent(&path)
+            crate::analyzer::store::store_backend()
+                .open_persistent_with_config(
+                    &path,
+                    &AnalyzerConfig::default(),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                )
                 .expect("second independent store opens"),
-            crate::analyzer::store::AnalyzerStore::open_persistent(&path)
+            crate::analyzer::store::store_backend()
+                .open_persistent_with_config(
+                    &path,
+                    &AnalyzerConfig::default(),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                )
                 .expect("third independent store opens"),
         ];
         let barrier = Arc::new(Barrier::new(stores.len()));
@@ -4042,7 +4308,12 @@ mod tests {
         publications.sort_unstable();
         assert_eq!(publications, [false, false, true]);
 
-        let store = crate::analyzer::store::AnalyzerStore::open_persistent(&path)
+        let store = crate::analyzer::store::store_backend()
+            .open_persistent_with_config(
+                &path,
+                &AnalyzerConfig::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
             .expect("verification store opens");
         assert_eq!(
             store
@@ -4165,6 +4436,7 @@ mod tests {
         let direct_workspace =
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
                 .expect("comparison workspace builds");
+        crate::test_support::ensure_test_semantic_ir(&direct_workspace);
         let mut direct_budget = SemanticBudget::new(limits).expect("positive semantic limits");
         let direct = FieldSlotIndex::build(
             &direct_workspace,
@@ -4522,6 +4794,7 @@ mod tests {
         let config = AnalyzerConfig::default();
         let control_workspace =
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), config.clone()).unwrap();
+        crate::test_support::ensure_test_semantic_ir(&control_workspace);
         let key = field_slot_persistence_key(
             &control_workspace,
             adapter,
@@ -4568,7 +4841,8 @@ mod tests {
             // Reuse the existing operational store seam with the registered
             // Python adapter. The SQL loader can also fail: this pins owned
             // index admission independently of that loader's publication guard.
-            store.set_class_set_field_slot_operational_failure_for_test(true);
+            crate::analyzer::store::concrete_store_for_test(store.as_ref())
+                .set_class_set_field_slot_operational_failure_for_test(true);
             let failed = acquire(
                 &failed_workspace,
                 adapter,
@@ -4603,7 +4877,8 @@ mod tests {
             assert!(!failed.published);
             failed
         };
-        store.set_class_set_field_slot_operational_failure_for_test(false);
+        crate::analyzer::store::concrete_store_for_test(store.as_ref())
+            .set_class_set_field_slot_operational_failure_for_test(false);
         assert!(
             store
                 .class_set_field_slot_index(&key, &cancellation)
@@ -4697,12 +4972,12 @@ mod tests {
     #[hardwon("#14120: a first content reason hid later operational field-slot admission failure")]
     fn ledger_free_content_then_operational_completion_restricts_only_owned_indexes() {
         use crate::analyzer::QueryReadIncomplete;
-        use crate::analyzer::read_ledger::DerivationExecutionCause;
 
         let project = field_slot_project();
         let workspace =
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
                 .unwrap();
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let adapter = type_flow_adapter(Language::Python).unwrap();
         let cancellation = crate::analyzer::semantic::CancellationToken::new();
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
@@ -4735,8 +5010,8 @@ mod tests {
         owned.restrict_admission(&workspace, &scope);
         assert_eq!(owned.admission, FieldSlotAdmission::Durable);
         let operational = QueryReadIncomplete::ProofStopped {
-            reason: "field_slot_owned_completion_test",
-            cause: Some(DerivationExecutionCause::Provider),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         };
         workspace
             .analyzer()
@@ -4904,7 +5179,8 @@ mod tests {
         let failed = {
             let ledger = Arc::new(ReadLedger::new());
             let scope = AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), ledger.clone());
-            store.set_class_set_field_slot_operational_failure_for_test(true);
+            crate::analyzer::store::concrete_store_for_test(store.as_ref())
+                .set_class_set_field_slot_operational_failure_for_test(true);
             let failed = acquire(
                 &workspace,
                 adapter,
@@ -4944,7 +5220,8 @@ mod tests {
                     }
                 }
             }
-            store.set_class_set_field_slot_operational_failure_for_test(false);
+            crate::analyzer::store::concrete_store_for_test(store.as_ref())
+                .set_class_set_field_slot_operational_failure_for_test(false);
             failed
         };
         // The capture has ended and the store seam is disabled. Admission of
@@ -5022,7 +5299,8 @@ mod tests {
         let store = warm_workspace
             .store()
             .expect("persisted workspace has a store");
-        store.set_class_set_field_slot_operational_failure_for_test(true);
+        crate::analyzer::store::concrete_store_for_test(store.as_ref())
+            .set_class_set_field_slot_operational_failure_for_test(true);
         let cache = FieldSlotIndexCache::default();
         let mut failed_budget = SemanticBudget::default();
         let failed = acquire(
@@ -5040,7 +5318,8 @@ mod tests {
         );
         assert!(!failed.published);
 
-        store.set_class_set_field_slot_operational_failure_for_test(false);
+        crate::analyzer::store::concrete_store_for_test(store.as_ref())
+            .set_class_set_field_slot_operational_failure_for_test(false);
         let mut recovered_budget = SemanticBudget::default();
         let recovered = acquire(
             &warm_workspace,
@@ -5081,6 +5360,7 @@ mod tests {
 ")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let adapter = BlockingTypeFlowAdapter::python().without_hierarchy_block();
         let cancellation = crate::analyzer::semantic::CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -5115,6 +5395,7 @@ mod tests {
             &AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer()),
             &adapter,
             collected.clone(),
+            &mut FinishCache::default(),
             &cancellation,
         )
         .unwrap();
@@ -5248,6 +5529,7 @@ mod tests {
             )
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let adapter = BlockingTypeFlowAdapter::python().without_hierarchy_block();
         let cancellation = crate::analyzer::semantic::CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -5282,6 +5564,7 @@ mod tests {
             &AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer()),
             &adapter,
             collected.clone(),
+            &mut FinishCache::default(),
             &cancellation,
         )
         .unwrap();
@@ -5498,6 +5781,7 @@ mod tests {
         let cold_workspace =
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
                 .expect("cold persisted workspace builds");
+        crate::test_support::ensure_test_semantic_ir(&cold_workspace);
         assert!(
             cold_workspace
                 .analyzer()
@@ -5523,7 +5807,7 @@ mod tests {
             &warm_workspace,
             adapter,
             provider.behavior_identity(),
-            None,
+            SemanticModelInput::ModelFree,
             &FieldSlotIndexCache::default(),
             ValueFlowCache::default(),
             &mut warm_budget,

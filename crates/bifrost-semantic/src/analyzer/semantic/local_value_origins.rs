@@ -8,6 +8,7 @@
 //! Java's implicit-field carriers even when their uses look like identifiers.
 
 use crate::analyzer::semantic::ProgramPointId;
+use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
 
 use crate::analyzer::semantic::ValueId;
 
@@ -39,6 +40,10 @@ pub struct LocalConstantOrigins {
     pub source_bytes: usize,
     pub budget_exhausted: bool,
     pub cancelled: bool,
+    /// The verdict of the budget refusals that shaped this answer. Only a
+    /// refused CFG algorithm charge records one; the other bounds here are
+    /// local counters that record no refusal.
+    pub reuse: ReuseVerdict,
 }
 
 #[derive(Clone, Copy)]

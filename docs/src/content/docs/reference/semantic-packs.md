@@ -171,7 +171,7 @@ Only pinned release specs require an upper bound; see
 
 ## Shards
 
-A shard is the unit of activation and loading.
+A shard is the unit of activation and loading. For TypeScript import binding, an authored npm type named `N` in a shard whose every activation selector names the same package `P` denotes the export `N` of `P`. Selectors for multiple packages or without a package do not establish this binding. Extracted and generated shards do not establish this authored export contract. Policies that depend on this form should require the `typescript-resolved-value-model-field` capability.
 
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -219,11 +219,19 @@ otherwise it is a language selector. See
 
 ## Declaration facts
 
+Type declaration IDs identify a type across packs as well as within a pack.
+A pack that adds members to a type declared by another pack must use the same
+type ID, name, kind, locator and visibility. Python currently reconciles
+compatible authored declarations with the same ID; other languages retain
+their own provider facets. Conflicting IDs for one selected type can make
+answers inconclusive and report `model_type_id_conflict` with the packs and IDs.
+An equal ID alone does not resolve incompatible or unproved claims.
+
 ### TypeFact
 
 | Field | Type | Default | Version | Meaning |
 | --- | --- | --- | --- | --- |
-| `id` | stable ID | required | 2 | The fact identity. Unique across the pack. |
+| `id` | stable ID | required | 2 | The fact identity, including across packs. Unique across the pack. |
 | `name` | qualified name | required | 2 | The language spelling, for example `com.acme.Widget`. No whitespace. |
 | `type_kind` | [`TypeKind`](#declaration-enumerations) | required | 2 | The kind of type. |
 | `visibility` | [`Visibility`](#declaration-enumerations) | required | 2 | Declared visibility. |
@@ -250,12 +258,17 @@ otherwise it is a language selector. See
 | `guard` | [`DeclarationGuard`](#declarationguard) | absent | 2 | The toolchain and target condition under which the type exists. |
 
 An implemented-trait fact has `trait_type: TypeRef` and `associated_types`, a list of
-`{name, type: TypeRef}` bindings. A generic impl bound has `subject: TypeRef`,
-`bound` (an implemented-trait fact), and `maybe` (for `?Sized`). Subjects may be
-associated projections such as `P::Target`. A self pattern is a `parameter`
+`{name, type: TypeRef}` bindings. A self pattern is a `parameter`
 with `name`, a `reference` with `mutable` and `inner`, or a `constructor` with
 `owner: TypeRef` and nested `arguments`. These facts retain declarations; they
 do not assert that a bound has been solved for an arbitrary receiver.
+
+### GenericTraitBound
+
+A generic impl bound has required `subject` ([`TypeRef`](#typeref)),
+required `bound` (an implemented-trait fact), and required `maybe` (boolean,
+for `?Sized`). None of the three has a default. Subjects may be
+associated projections such as `P::Target`.
 
 ### MemberFact
 

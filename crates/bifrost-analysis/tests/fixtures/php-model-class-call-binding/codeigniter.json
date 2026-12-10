@@ -1,0 +1,378 @@
+{
+ "schema_version": 21,
+ "pack_id": "test.php.issue-9329-codeigniter",
+ "version": "0.1.0",
+ "producer": {
+  "name": "bifrost-test-fixture",
+  "version": "1.0.0"
+ },
+ "language": "php",
+ "ecosystem": "composer",
+ "compatibility": {
+  "toolchains": []
+ },
+ "provenance": {
+  "source": "test-only model for issue 9329: a namespaced vendor class UploadedFile whose client name is caller-controlled, whose static baseName() returns its argument's last path segment, and whose move() names a destination file",
+  "revision": "#9329"
+ },
+ "license": "NOASSERTION",
+ "completeness": "complete",
+ "safety": {
+  "generated_code_only": false,
+  "review_required": false
+ },
+ "shards": [
+  {
+   "id": "decl.php.issue-9329",
+   "activation": [
+    {
+     "targets": [],
+     "configurations": []
+    }
+   ],
+   "payload": {
+    "kind": "declaration_facts",
+    "types": [
+     {
+      "id": "t.uploaded-file",
+      "name": "CodeIgniter.HTTP.Files.UploadedFile",
+      "type_kind": "class",
+      "visibility": "public",
+      "is_abstract": false,
+      "is_sealed": false,
+      "has_explicit_type_terms": false,
+      "type_parameters": [],
+      "type_parameter_constraints": [],
+      "embedded_types": [],
+      "hierarchy": [],
+      "aliases": [],
+      "extension_surfaces": [],
+      "locator": {
+       "kind": "artifact",
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile"
+      }
+     }
+    ],
+    "members": [
+     {
+      "id": "m.construct",
+      "owner": "t.uploaded-file",
+      "name": "__construct",
+      "member_kind": "constructor",
+      "visibility": "public",
+      "is_static": false,
+      "is_abstract": false,
+      "is_virtual": false,
+      "callable_family_complete": true,
+      "signature": {
+       "type_parameters": [],
+       "parameters": [
+        {
+         "name": "path",
+         "type": {
+          "kind": "named",
+          "name": "string",
+          "arguments": [],
+          "nullable": false
+         },
+         "optional": false,
+         "variadic": false
+        },
+        {
+         "name": "originalName",
+         "type": {
+          "kind": "named",
+          "name": "string",
+          "arguments": [],
+          "nullable": false
+         },
+         "optional": true,
+         "variadic": false
+        }
+       ],
+       "returns": null
+      },
+      "aliases": [],
+      "locator": {
+       "kind": "artifact",
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile.__construct"
+      }
+     },
+     {
+      "id": "m.move",
+      "owner": "t.uploaded-file",
+      "name": "move",
+      "member_kind": "method",
+      "visibility": "public",
+      "is_static": false,
+      "is_abstract": false,
+      "is_virtual": true,
+      "callable_family_complete": true,
+      "signature": {
+       "type_parameters": [],
+       "parameters": [
+        {
+         "name": "targetPath",
+         "type": {
+          "kind": "named",
+          "name": "string",
+          "arguments": [],
+          "nullable": false
+         },
+         "optional": false,
+         "variadic": false
+        },
+        {
+         "name": "name",
+         "type": {
+          "kind": "named",
+          "name": "string",
+          "arguments": [],
+          "nullable": false
+         },
+         "optional": true,
+         "variadic": false
+        },
+        {
+         "name": "overwrite",
+         "type": {
+          "kind": "named",
+          "name": "bool",
+          "arguments": [],
+          "nullable": false
+         },
+         "optional": true,
+         "variadic": false
+        }
+       ],
+       "returns": {
+        "kind": "named",
+        "name": "bool",
+        "arguments": [],
+        "nullable": false
+       }
+      },
+      "aliases": [],
+      "locator": {
+       "kind": "artifact",
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile.move"
+      }
+     },
+     {
+      "id": "m.client-name",
+      "owner": "t.uploaded-file",
+      "name": "getClientName",
+      "member_kind": "method",
+      "visibility": "public",
+      "is_static": false,
+      "is_abstract": false,
+      "is_virtual": true,
+      "callable_family_complete": true,
+      "signature": {
+       "type_parameters": [],
+       "parameters": [],
+       "returns": {
+        "kind": "named",
+        "name": "string",
+        "arguments": [],
+        "nullable": false
+       }
+      },
+      "aliases": [],
+      "locator": {
+       "kind": "artifact",
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile.getClientName"
+      }
+     },
+     {
+      "id": "m.name",
+      "owner": "t.uploaded-file",
+      "name": "getName",
+      "member_kind": "method",
+      "visibility": "public",
+      "is_static": false,
+      "is_abstract": false,
+      "is_virtual": true,
+      "callable_family_complete": true,
+      "signature": {
+       "type_parameters": [],
+       "parameters": [],
+       "returns": {
+        "kind": "named",
+        "name": "string",
+        "arguments": [],
+        "nullable": false
+       }
+      },
+      "aliases": [],
+      "locator": {
+       "kind": "artifact",
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile.getName"
+      }
+     },
+     {
+      "id": "m.base-name",
+      "owner": "t.uploaded-file",
+      "name": "baseName",
+      "member_kind": "method",
+      "visibility": "public",
+      "is_static": true,
+      "is_abstract": false,
+      "is_virtual": false,
+      "callable_family_complete": true,
+      "signature": {
+       "type_parameters": [],
+       "parameters": [
+        {
+         "name": "name",
+         "type": {
+          "kind": "named",
+          "name": "string",
+          "arguments": [],
+          "nullable": false
+         },
+         "optional": false,
+         "variadic": false
+        }
+       ],
+       "returns": {
+        "kind": "named",
+        "name": "string",
+        "arguments": [],
+        "nullable": false
+       }
+      },
+      "aliases": [],
+      "locator": {
+       "kind": "artifact",
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile.baseName"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "summaries.php.issue-9329",
+   "activation": [
+    {
+     "targets": [],
+     "configurations": []
+    }
+   ],
+   "payload": {
+    "kind": "procedure_summaries",
+    "summaries": [
+     {
+      "id": "summary.construct",
+      "target": {
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile.__construct",
+       "has_receiver": false,
+       "parameter_count": 2,
+       "formals": [
+        {
+         "name": "path"
+        },
+        {
+         "name": "originalName",
+         "optional": true
+        }
+       ]
+      },
+      "completeness": "complete",
+      "transfers": [],
+      "effects": []
+     },
+     {
+      "id": "summary.move",
+      "target": {
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile.move",
+       "has_receiver": true,
+       "parameter_count": 3,
+       "formals": [
+        {
+         "name": "targetPath"
+        },
+        {
+         "name": "name",
+         "optional": true
+        },
+        {
+         "name": "overwrite",
+         "optional": true
+        }
+       ]
+      },
+      "completeness": "complete",
+      "transfers": [],
+      "effects": [],
+      "covers_overrides": true
+     },
+     {
+      "id": "summary.get-client-name",
+      "target": {
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile.getClientName",
+       "has_receiver": true,
+       "parameter_count": 0,
+       "formals": []
+      },
+      "completeness": "complete",
+      "transfers": [],
+      "effects": [],
+      "covers_overrides": true
+     },
+     {
+      "id": "summary.get-name",
+      "target": {
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile.getName",
+       "has_receiver": true,
+       "parameter_count": 0,
+       "formals": []
+      },
+      "completeness": "complete",
+      "transfers": [],
+      "effects": [],
+      "covers_overrides": true
+     },
+     {
+      "id": "summary.base-name",
+      "target": {
+       "path": "vendor/codeigniter4/framework/system/HTTP/Files/UploadedFile.php",
+       "symbol": "CodeIgniter.HTTP.Files.UploadedFile.baseName",
+       "has_receiver": false,
+       "parameter_count": 1,
+       "formals": [
+        {
+         "name": "name"
+        }
+       ]
+      },
+      "completeness": "complete",
+      "transfers": [
+       {
+        "input": {
+         "kind": "parameter",
+         "ordinal": 0
+        },
+        "exit_kind": "normal",
+        "output": {
+         "kind": "normal_return"
+        }
+       }
+      ],
+      "effects": []
+     }
+    ]
+   }
+  }
+ ]
+}

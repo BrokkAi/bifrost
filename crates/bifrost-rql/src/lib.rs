@@ -4,11 +4,17 @@ extern crate self as brokk_bifrost_rql;
 
 // Standalone analyzer tests link the host language registry from tools.
 #[cfg(test)]
+use brokk_bifrost_language_registry as _;
+
+#[cfg(test)]
+use brokk_bifrost_flow as _;
+
+#[cfg(test)]
 use brokk_bifrost_tools as _;
 
+mod engine_impl;
 pub mod query;
-pub mod refs;
-pub mod sexp;
+pub use brokk_bifrost_rql_api::{refs, sexp};
 pub mod structural;
 
 pub use brokk_bifrost_analysis::{path_utils, profiling};
@@ -23,9 +29,11 @@ pub(crate) mod analyzer {
         java_plain_string_literal,
     };
 
+    pub use brokk_bifrost_analysis::analyzer::i_analyzer::RustNativeObligationProof;
     pub use brokk_bifrost_analysis::analyzer::semantic;
     pub use brokk_bifrost_analysis::analyzer::*;
-    pub use brokk_bifrost_rust_analysis::analyzer::{RustAnalyzer, RustNativeObligationProof};
+    #[cfg(test)]
+    pub use brokk_bifrost_rust_analysis::RustAnalyzer;
 
     // Query execution reads JS/TS and the JVM languages through knowledge
     // crates and shared hooks; only tests build these concrete analyzers.

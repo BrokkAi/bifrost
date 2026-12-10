@@ -7,17 +7,17 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::canonical_loaded;
-use super::definition::{
-    CategoryPredicate, DirectoryScope, EndpointRole, MatchSetManifestHash, PolicyDefinition,
-    Sha256ValueError, TaintCatalogHash, parse_lower_sha256,
-};
+#[cfg(test)]
+use super::definition::MatchSetManifestHash;
+use super::definition::{PolicyDefinition, Sha256ValueError, TaintCatalogHash, parse_lower_sha256};
+#[cfg(test)]
+use super::resolved::ResolvedEndpointDependencyExt;
 use super::resolved::{
     EndpointDefinitionSchemaResolution, LoadedModelError, PolicyPrecedenceManifest,
     ResolvedCatalogIdentity, ResolvedEndpointDependency, ResolvedEndpointIdentity,
-    ResolvedEndpointManifestEntry, ResolvedEndpointModel, ResolvedMatchDirectoryManifest,
-    ResolvedPolicySelector, ResolvedTaintPolicySpec, ResolvedTypestatePolicySpec,
+    ResolvedEndpointModel, ResolvedMatchDirectoryManifest, ResolvedPolicySelector,
+    ResolvedTaintPolicySpec, ResolvedTypestatePolicySpec,
 };
-pub(crate) use brokk_bifrost_analysis::analyzer::canonical_hash::write_lower_hex;
 
 const POLICY_SOURCE_DOMAIN: &[u8] = b"bifrost-policy-source/v1";
 const SELECTOR_SEMANTIC_DOMAIN: &[u8] = b"bifrost-policy-selector/v1";
@@ -25,7 +25,6 @@ const ENDPOINT_SEMANTIC_DOMAIN: &[u8] = b"bifrost-policy-endpoint/v1";
 const ENDPOINT_ANALYSIS_DOMAIN: &[u8] = b"bifrost-policy-endpoint-analysis/v1";
 const POLICY_SEMANTIC_DOMAIN: &[u8] = b"bifrost-policy-semantic/v1";
 const CATALOG_SEMANTIC_DOMAIN: &[u8] = b"bifrost-policy-catalog/v1";
-const MATCH_SET_DOMAIN: &[u8] = b"bifrost-policy-match-set/v1";
 const ENDPOINT_SET_DOMAIN: &[u8] = b"bifrost-policy-endpoint-set/v1";
 const TYPESTATE_AUTHORING_DOMAIN: &[u8] = b"bifrost-policy-typestate-authoring/v1";
 
@@ -82,122 +81,42 @@ macro_rules! define_sha256_identity {
 
 define_sha256_identity!(PolicySourceHash);
 define_sha256_identity!(ResolvedSelectorSemanticHash);
-define_sha256_identity!(EndpointSemanticHash);
-define_sha256_identity!(EndpointAnalysisProjectionHash);
-define_sha256_identity!(EndpointSetSemanticHash);
-define_sha256_identity!(TypestateAuthoringProjectionHash);
+pub use brokk_bifrost_policy_api::EndpointAnalysisProjectionHash;
+pub use brokk_bifrost_policy_api::EndpointSemanticHash;
+pub use brokk_bifrost_policy_api::EndpointSetSemanticHash;
+pub use brokk_bifrost_policy_api::TypestateAuthoringProjectionHash;
 
-/// Semantic identity minted only by validated [`super::resolved::LoadedPolicy`]
-/// construction. Unlike wire-level evidence hashes, this type intentionally
-/// has no public byte/hex constructor or parser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PolicySemanticHash([u8; 32]);
+pub use brokk_bifrost_policy_api::PolicySemanticHash;
 
-impl PolicySemanticHash {
-    /// Inventory identity for a catalog policy before its run closes dependencies.
-    /// Executable hashes are still minted only by LoadedPolicy construction.
-    pub(crate) fn from_authored_catalog_policy(document: &super::definition::RqlpDocument) -> Self {
-        Self(hash_canonical_value(
+pub(crate) trait PolicySemanticHashExt {
+    fn from_authored_catalog_policy(document: &super::definition::RqlpDocument) -> Self;
+    #[allow(clippy::too_many_arguments)]
+    fn from_resolved_policy(
+        definition: &PolicyDefinition,
+        analysis: ResolvedPolicyAnalysisRef<'_>,
+        selectors: &[ResolvedPolicySelector],
+        catalogs: &[ResolvedCatalogIdentity],
+        endpoints: &[ResolvedEndpointDependency],
+        match_manifests: &[ResolvedMatchDirectoryManifest],
+        endpoint_set_dependencies: &[super::resolved::ResolvedEndpointSetDependency],
+        precedence: &PolicyPrecedenceManifest,
+        without_flow: Option<&ResolvedTaintPolicySpec>,
+    ) -> Result<Self, LoadedModelError>
+    where
+        Self: Sized;
+}
+
+impl PolicySemanticHashExt for PolicySemanticHash {
+    fn from_authored_catalog_policy(document: &super::definition::RqlpDocument) -> Self {
+        Self::from_bytes(hash_canonical_value(
             b"bifrost.policy.catalog-authored.v1",
             &document.to_normalized_authored_json(),
         ))
     }
 
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    /// The semantic hash these wire bytes spell.
-    ///
-    /// Crate-internal on purpose: executable semantic hashes are minted only by
-    /// validated `LoadedPolicy` construction, and this mints nothing. It exists for the
-    /// one reader that takes a finding back out of the analyzer cache, where
-    /// the hash the finding was published under is part of the stored value.
-    pub(crate) fn from_lower_hex(value: &str) -> Result<Self, Sha256ValueError> {
-        parse_lower_sha256(value).map(Self)
-    }
-}
-
-impl fmt::Display for PolicySemanticHash {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        brokk_bifrost_analysis::analyzer::canonical_hash::write_lower_hex(&self.0, formatter)
-    }
-}
-
-impl PolicySourceHash {
-    /// Hash exact source bytes. Comments, whitespace, and version-pin spelling
-    /// are intentionally source identity.
-    pub fn from_source_bytes(source: &[u8]) -> Self {
-        Self(hash_fields(POLICY_SOURCE_DOMAIN, [source]))
-    }
-}
-
-impl ResolvedSelectorSemanticHash {
-    pub(crate) fn from_query(
-        schema_version: u32,
-        query: &brokk_bifrost_rql::structural::CodeQuery,
-    ) -> Self {
-        let value = json!({
-            "schema_version": schema_version,
-            "query": query.to_canonical_query_plan_json(),
-        });
-        Self(hash_canonical_value(SELECTOR_SEMANTIC_DOMAIN, &value))
-    }
-}
-
-impl EndpointSemanticHash {
-    pub(crate) fn from_loaded_endpoint(
-        definition: &super::definition::MatchEndpointDefinition,
-        selector: &ResolvedPolicySelector,
-    ) -> Result<Self, LoadedModelError> {
-        let value = canonical_loaded::loaded_endpoint_semantic_to_json(definition, selector)?;
-        Ok(Self(hash_canonical_value(ENDPOINT_SEMANTIC_DOMAIN, &value)))
-    }
-
-    pub(crate) fn from_composed_endpoint(
-        identity: &ResolvedEndpointIdentity,
-        definition_schema: &EndpointDefinitionSchemaResolution,
-        selector: &ResolvedPolicySelector,
-        model: &ResolvedEndpointModel,
-    ) -> Self {
-        let value = canonical_loaded::composed_endpoint_semantic_to_json(
-            identity,
-            definition_schema,
-            selector,
-            model,
-        );
-        Self(hash_canonical_value(ENDPOINT_SEMANTIC_DOMAIN, &value))
-    }
-}
-
-impl EndpointAnalysisProjectionHash {
-    pub(crate) fn from_loaded_endpoint(
-        definition: &super::definition::MatchEndpointDefinition,
-        selector: &ResolvedPolicySelector,
-    ) -> Result<Self, LoadedModelError> {
-        let value =
-            canonical_loaded::loaded_endpoint_analysis_projection_to_json(definition, selector)?;
-        Ok(Self(hash_canonical_value(ENDPOINT_ANALYSIS_DOMAIN, &value)))
-    }
-
-    pub(crate) fn from_composed_endpoint(
-        definition_schema: &EndpointDefinitionSchemaResolution,
-        selector: &ResolvedPolicySelector,
-        model: &ResolvedEndpointModel,
-    ) -> Self {
-        let value = canonical_loaded::composed_endpoint_analysis_projection_to_json(
-            definition_schema,
-            selector,
-            model,
-        );
-        Self(hash_canonical_value(ENDPOINT_ANALYSIS_DOMAIN, &value))
-    }
-}
-
-impl PolicySemanticHash {
     /// Constructed only as part of [`super::resolved::LoadedPolicy`] validation.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_resolved_policy(
+    fn from_resolved_policy(
         definition: &PolicyDefinition,
         analysis: ResolvedPolicyAnalysisRef<'_>,
         selectors: &[ResolvedPolicySelector],
@@ -219,46 +138,151 @@ impl PolicySemanticHash {
             precedence,
             without_flow,
         )?;
-        Ok(Self(hash_canonical_value(POLICY_SEMANTIC_DOMAIN, &value)))
+        Ok(Self::from_bytes(hash_canonical_value(
+            POLICY_SEMANTIC_DOMAIN,
+            &value,
+        )))
     }
 }
 
-impl TypestateAuthoringProjectionHash {
-    pub(crate) fn from_spec(spec: &ResolvedTypestatePolicySpec) -> Result<Self, LoadedModelError> {
+impl PolicySourceHash {
+    /// Hash exact source bytes. Comments, whitespace, and version-pin spelling
+    /// are intentionally source identity.
+    pub fn from_source_bytes(source: &[u8]) -> Self {
+        Self(hash_fields(POLICY_SOURCE_DOMAIN, [source]))
+    }
+}
+
+impl ResolvedSelectorSemanticHash {
+    pub(crate) fn from_query(
+        schema_version: u32,
+        query: &brokk_bifrost_rql_api::query::CodeQuery,
+    ) -> Self {
+        let value = json!({
+            "schema_version": schema_version,
+            "query": query.to_canonical_query_plan_json(),
+        });
+        Self(hash_canonical_value(SELECTOR_SEMANTIC_DOMAIN, &value))
+    }
+}
+
+pub(crate) trait EndpointSemanticHashExt {
+    fn from_loaded_endpoint(
+        definition: &super::definition::MatchEndpointDefinition,
+        selector: &ResolvedPolicySelector,
+    ) -> Result<Self, LoadedModelError>
+    where
+        Self: Sized;
+    fn from_composed_endpoint(
+        identity: &ResolvedEndpointIdentity,
+        definition_schema: &EndpointDefinitionSchemaResolution,
+        selector: &ResolvedPolicySelector,
+        model: &ResolvedEndpointModel,
+    ) -> Self;
+}
+
+impl EndpointSemanticHashExt for EndpointSemanticHash {
+    fn from_loaded_endpoint(
+        definition: &super::definition::MatchEndpointDefinition,
+        selector: &ResolvedPolicySelector,
+    ) -> Result<Self, LoadedModelError> {
+        let value = canonical_loaded::loaded_endpoint_semantic_to_json(definition, selector)?;
+        Ok(Self::from_bytes(hash_canonical_value(
+            ENDPOINT_SEMANTIC_DOMAIN,
+            &value,
+        )))
+    }
+
+    fn from_composed_endpoint(
+        identity: &ResolvedEndpointIdentity,
+        definition_schema: &EndpointDefinitionSchemaResolution,
+        selector: &ResolvedPolicySelector,
+        model: &ResolvedEndpointModel,
+    ) -> Self {
+        let value = canonical_loaded::composed_endpoint_semantic_to_json(
+            identity,
+            definition_schema,
+            selector,
+            model,
+        );
+        Self::from_bytes(hash_canonical_value(ENDPOINT_SEMANTIC_DOMAIN, &value))
+    }
+}
+
+pub(crate) trait EndpointAnalysisProjectionHashExt {
+    fn from_loaded_endpoint(
+        definition: &super::definition::MatchEndpointDefinition,
+        selector: &ResolvedPolicySelector,
+    ) -> Result<Self, LoadedModelError>
+    where
+        Self: Sized;
+    fn from_composed_endpoint(
+        definition_schema: &EndpointDefinitionSchemaResolution,
+        selector: &ResolvedPolicySelector,
+        model: &ResolvedEndpointModel,
+    ) -> Self;
+}
+
+impl EndpointAnalysisProjectionHashExt for EndpointAnalysisProjectionHash {
+    fn from_loaded_endpoint(
+        definition: &super::definition::MatchEndpointDefinition,
+        selector: &ResolvedPolicySelector,
+    ) -> Result<Self, LoadedModelError> {
+        let value =
+            canonical_loaded::loaded_endpoint_analysis_projection_to_json(definition, selector)?;
+        Ok(Self::from_bytes(hash_canonical_value(
+            ENDPOINT_ANALYSIS_DOMAIN,
+            &value,
+        )))
+    }
+
+    fn from_composed_endpoint(
+        definition_schema: &EndpointDefinitionSchemaResolution,
+        selector: &ResolvedPolicySelector,
+        model: &ResolvedEndpointModel,
+    ) -> Self {
+        let value = canonical_loaded::composed_endpoint_analysis_projection_to_json(
+            definition_schema,
+            selector,
+            model,
+        );
+        Self::from_bytes(hash_canonical_value(ENDPOINT_ANALYSIS_DOMAIN, &value))
+    }
+}
+
+pub(crate) trait TypestateAuthoringProjectionHashExt {
+    fn from_spec(spec: &ResolvedTypestatePolicySpec) -> Result<Self, LoadedModelError>
+    where
+        Self: Sized;
+}
+
+impl TypestateAuthoringProjectionHashExt for TypestateAuthoringProjectionHash {
+    fn from_spec(spec: &ResolvedTypestatePolicySpec) -> Result<Self, LoadedModelError> {
         let value = canonical_loaded::resolved_typestate_to_json(spec)?;
-        Ok(Self(hash_canonical_value(
+        Ok(Self::from_bytes(hash_canonical_value(
             TYPESTATE_AUTHORING_DOMAIN,
             &value,
         )))
     }
 }
 
-impl TaintCatalogHash {
+pub(crate) trait TaintCatalogHashExt {
     /// Hash canonical typed catalog JSON, never the registration byte layout.
-    pub(crate) fn from_canonical_catalog_value(value: &Value) -> Self {
+    fn from_canonical_catalog_value(value: &Value) -> Self;
+}
+
+impl TaintCatalogHashExt for TaintCatalogHash {
+    fn from_canonical_catalog_value(value: &Value) -> Self {
         Self::from_bytes(hash_canonical_value(CATALOG_SEMANTIC_DOMAIN, value))
     }
 }
 
-impl EndpointSetSemanticHash {
-    /// Hash the canonical typed endpoint-set document, never its source bytes
-    /// or workspace path. The loader is the only caller that may mint this
-    /// identity from a resolved document.
-    pub(crate) fn from_canonical_value(value: &Value) -> Self {
-        Self(hash_canonical_value(ENDPOINT_SET_DOMAIN, value))
-    }
+pub(crate) trait EndpointSetSemanticHashExt {
+    fn from_canonical_value(value: &Value) -> Self;
 }
-
-impl MatchSetManifestHash {
-    pub(crate) fn from_resolved_selection(
-        scope: DirectoryScope,
-        role: Option<EndpointRole>,
-        categories: &CategoryPredicate,
-        selected: &[ResolvedEndpointManifestEntry],
-    ) -> Self {
-        let value =
-            canonical_loaded::match_set_hash_projection_to_json(scope, role, categories, selected);
-        Self::from_bytes(hash_canonical_value(MATCH_SET_DOMAIN, &value))
+impl EndpointSetSemanticHashExt for EndpointSetSemanticHash {
+    fn from_canonical_value(value: &Value) -> Self {
+        Self::from_bytes(hash_canonical_value(ENDPOINT_SET_DOMAIN, value))
     }
 }
 
@@ -312,9 +336,11 @@ mod tests {
     fn hash_domains_are_distinct_for_equal_bytes() {
         let bytes = b"same bytes";
         let source = PolicySourceHash::from_source_bytes(bytes);
-        let endpoint =
-            EndpointSemanticHash(hash_fields(ENDPOINT_SEMANTIC_DOMAIN, [bytes.as_slice()]));
-        let projection = EndpointAnalysisProjectionHash(hash_fields(
+        let endpoint = EndpointSemanticHash::from_bytes(hash_fields(
+            ENDPOINT_SEMANTIC_DOMAIN,
+            [bytes.as_slice()],
+        ));
+        let projection = EndpointAnalysisProjectionHash::from_bytes(hash_fields(
             ENDPOINT_ANALYSIS_DOMAIN,
             [bytes.as_slice()],
         ));
@@ -392,6 +418,72 @@ mod tests {
         assert_ne!(implicit.source_hash(), explicit.source_hash());
         assert_eq!(implicit.semantic_hash(), commented.semantic_hash());
         assert_eq!(implicit.semantic_hash(), explicit.semantic_hash());
+    }
+
+    #[test]
+    fn barrier_option_preserves_existing_canonical_bytes_and_hashes() {
+        let source = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/policies/dynamic-eval.rqlp"
+        ));
+        let disabled = source.replacen(":type match", ":type match :barrier-out-at-sinks false", 1);
+        let enabled = source.replacen(":type match", ":type match :barrier-out-at-sinks true", 1);
+        let [absent, disabled, enabled] =
+            [source, disabled.as_str(), enabled.as_str()].map(|source| {
+                let parsed =
+                    parse_rqlp_source(source, PolicySourceIdentity::new("test:barrier-identity"))
+                        .expect("barrier policy parses");
+                let loaded = load_match_policy(source);
+                [
+                    (
+                        parsed.document().to_normalized_authored_json(),
+                        PolicySemanticHash::from_authored_catalog_policy(parsed.document()),
+                    ),
+                    (
+                        canonical_loaded::loaded_policy_to_json(&loaded)
+                            .expect("loaded barrier policy projects"),
+                        loaded.semantic_hash(),
+                    ),
+                ]
+            });
+        for (index, domain) in [
+            b"bifrost.policy.catalog-authored.v1".as_slice(),
+            POLICY_SEMANTIC_DOMAIN,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (absent_value, absent_hash) = &absent[index];
+            let (disabled_value, disabled_hash) = &disabled[index];
+            let (enabled_value, enabled_hash) = &enabled[index];
+            // Before the option existed, match analysis had exactly these
+            // two fields. Neither default spelling may add a serialized key.
+            let mut legacy = absent_value.clone();
+            legacy["analysis"] = json!({
+                "type": "match",
+                "selector": absent_value["analysis"]["selector"].clone(),
+            });
+            let legacy_bytes = serde_json_canonicalizer::to_vec(&legacy).unwrap();
+            assert_eq!(
+                serde_json_canonicalizer::to_vec(absent_value).unwrap(),
+                legacy_bytes
+            );
+            assert_eq!(
+                serde_json_canonicalizer::to_vec(disabled_value).unwrap(),
+                legacy_bytes
+            );
+            assert_eq!(
+                *absent_hash,
+                PolicySemanticHash::from_bytes(hash_canonical_value(domain, &legacy))
+            );
+            assert_eq!(absent_hash, disabled_hash);
+            assert_ne!(enabled_hash, absent_hash);
+            assert_eq!(enabled_value["analysis"]["barrier_out_at_sinks"], true);
+            assert_ne!(
+                serde_json_canonicalizer::to_vec(enabled_value).unwrap(),
+                legacy_bytes
+            );
+        }
     }
 
     #[test]
@@ -477,7 +569,7 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        assert_eq!(first.semantic_hash, second.semantic_hash);
+        assert_eq!(first.semantic_hash(), second.semantic_hash());
 
         let one = PolicySemanticHash::from_resolved_policy(
             policy.definition(),
@@ -508,6 +600,7 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#15556: the API migration must preserve canonical match-set identities")]
     fn match_set_hash_excludes_richer_manifest_provenance() {
         let identity = ResolvedEndpointIdentity::MatchEndpoint {
             endpoint_id: "example-source".parse().unwrap(),
@@ -548,19 +641,22 @@ mod tests {
             categories: vec!["input.user-controlled".parse().unwrap()],
         };
 
+        let first_hash = MatchSetManifestHash::from_resolved_selection(
+            crate::DirectoryScope::Recursive,
+            Some(EndpointRole::Source),
+            &categories,
+            &[first],
+        );
+        let second_hash = MatchSetManifestHash::from_resolved_selection(
+            crate::DirectoryScope::Recursive,
+            Some(EndpointRole::Source),
+            &categories,
+            &[second],
+        );
+        assert_eq!(first_hash, second_hash);
         assert_eq!(
-            MatchSetManifestHash::from_resolved_selection(
-                crate::DirectoryScope::Recursive,
-                Some(EndpointRole::Source),
-                &categories,
-                &[first],
-            ),
-            MatchSetManifestHash::from_resolved_selection(
-                crate::DirectoryScope::Recursive,
-                Some(EndpointRole::Source),
-                &categories,
-                &[second],
-            ),
+            first_hash.to_string(),
+            "beceaf4dcbd2679d365330766f465319c5c98db0035fbd8b9f72319f00503f26"
         );
     }
 
@@ -632,5 +728,32 @@ mod tests {
         let compact = PolicySourceHash::from_source_bytes(b"(policy :id \"x\")");
         let commented = PolicySourceHash::from_source_bytes(b"(policy\n  ; note\n  :id \"x\")");
         assert_ne!(compact, commented);
+    }
+}
+
+#[cfg(test)]
+mod callable_name_tests {
+    use super::ResolvedSelectorSemanticHash;
+    use brokk_bifrost_rql::structural::CodeQuery;
+
+    #[test]
+    fn resolved_callable_name_changes_selector_semantic_hash() {
+        let hash = |name: Option<&str>| {
+            let mut identity = serde_json::json!({"workspace_declaration": "same-target"});
+            if let Some(name) = name {
+                identity["callable_name"] = name.into();
+            }
+            let query = CodeQuery::from_sexp("(resolved-call :resolves-to \"Widget.create\" :proof exact (call-bindings (call-shape (call))))").unwrap();
+            let mut json = query.to_canonical_json();
+            json["steps"].as_array_mut().unwrap().last_mut().unwrap()["resolves_to"] = identity;
+            let query = CodeQuery::from_json(&json).unwrap();
+            ResolvedSelectorSemanticHash::from_query(1, &query)
+        };
+        let absent = hash(None);
+        let create = hash(Some("create"));
+        let other = hash(Some("other"));
+        assert_ne!(absent, create);
+        assert_ne!(absent, other);
+        assert_ne!(create, other);
     }
 }

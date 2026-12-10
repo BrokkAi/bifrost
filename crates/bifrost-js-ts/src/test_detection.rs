@@ -1,18 +1,20 @@
 use super::model::node_text;
 use brokk_bifrost_core::analyzer::ProjectFile;
-use brokk_bifrost_core::analyzer::common::collapse_whitespace;
 use brokk_bifrost_core::analyzer::model::{TestAssertionSmell, TestAssertionWeights};
-use brokk_bifrost_core::analyzer::test_assertions::{
-    CommonTestAssertionKind, TestAssertionSignal, append_test_assertion_findings,
-    classify_common_test_assertion, oversized_quoted_literal,
+use brokk_bifrost_core::analyzer::test_assertions::CommonTestAssertionKind;
+use brokk_bifrost_core::analyzer::test_detection::{
+    self, AssertionShape, TestCase, TestCaseMatch, TestSyntax,
 };
-use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, walk_named_tree_preorder};
+use brokk_bifrost_core::hash::HashSet;
 use tree_sitter::{Language as TsLanguage, Node, Parser};
 
-struct JsTsTestCase<'tree> {
-    name: String,
-    callback: Node<'tree>,
-    start_byte: usize,
+pub struct JsTsTestSyntax;
+
+pub fn js_ts_tree_contains_tests(root: Node<'_>, source: &str) -> bool {
+    // RuleTester runs need a whole-file binding correlation, so they are only
+    // consulted when no cheap test DSL call is found.
+    test_detection::tree_contains_tests(root, source, &JsTsTestSyntax)
+        || !rule_tester_calls(root, source).is_empty()
 }
 
 pub fn detect_js_ts_test_assertion_smells(
@@ -28,173 +30,193 @@ pub fn detect_js_ts_test_assertion_smells(
     let Some(tree) = parser.parse(source, None) else {
         return Vec::new();
     };
-
-    let mut test_cases = Vec::new();
-    collect_js_ts_test_cases(tree.root_node(), source, &mut test_cases);
-
-    let mut findings = Vec::new();
-    for test_case in test_cases {
-        analyze_js_ts_test_case(file, &test_case, source, weights, &mut findings);
-    }
-    findings
+    test_detection::detect_test_assertion_smells(
+        file,
+        tree.root_node(),
+        source,
+        weights,
+        &JsTsTestSyntax,
+        usize::MAX,
+    )
+    .findings
 }
 
-fn collect_js_ts_test_cases<'tree>(
-    root: Node<'tree>,
-    source: &str,
-    out: &mut Vec<JsTsTestCase<'tree>>,
-) {
-    walk_named_tree_preorder(root, true, |node| {
-        if node.kind() == "call_expression"
-            && is_js_ts_test_invocation(node, source)
-            && let Some(arguments) = node.child_by_field_name("arguments")
+impl TestSyntax for JsTsTestSyntax {
+    fn test_case<'tree>(&self, node: Node<'tree>, source: &'tree str) -> TestCaseMatch<'tree> {
+        if node.kind() != "call_expression"
+            || !has_callback_argument(node)
+            || !is_js_ts_test_invocation(node, source)
         {
-            let mut name: Option<String> = None;
-            let mut callback: Option<Node<'_>> = None;
-            let mut cursor = arguments.walk();
-            for child in arguments.named_children(&mut cursor) {
-                match child.kind() {
-                    "string" | "template_string" if name.is_none() => {
-                        name = Some(trim_js_ts_string_literal(node_text(child, source)));
-                    }
-                    "arrow_function" | "function" | "generator_function" => {
-                        callback = Some(child);
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(callback) = callback {
-                out.push(JsTsTestCase {
-                    name: name.unwrap_or_else(|| "anonymous".to_string()),
-                    callback,
-                    start_byte: node.start_byte(),
-                });
-            }
+            return TestCaseMatch::NotTest;
         }
-
-        WalkControl::Continue
-    });
+        let Some(callback) = test_callback(node) else {
+            return TestCaseMatch::NotTest;
+        };
+        let name = node.child_by_field_name("arguments").and_then(|arguments| {
+            let mut cursor = arguments.walk();
+            arguments
+                .named_children(&mut cursor)
+                .find(|child| matches!(child.kind(), "string" | "template_string"))
+                .map(|child| trim_js_ts_string_literal(node_text(child, source)))
+        });
+        TestCaseMatch::Test(TestCase {
+            name: name.unwrap_or_else(|| "anonymous".to_string()),
+            node,
+            body: callback.child_by_field_name("body").unwrap_or(callback),
+        })
+    }
+    fn is_test_evidence(&self, node: Node<'_>, source: &str) -> bool {
+        is_test_dsl_call(node, source)
+    }
+    // Helper functions and callbacks inside a test usually run during it
+    // (`values.forEach(v => expect(v)...)`, `const check = () => ...; check()`),
+    // so a JS/TS test body has no foreign scopes; nested tests are still
+    // separated by the shared walk.
+    fn is_foreign_scope(&self, _node: Node<'_>, _source: &str) -> bool {
+        false
+    }
+    // A member subtest such as `t.test(name, fn)` shares its shape with
+    // production APIs like Yup's `schema.test(...)`, so only a framework DSL
+    // callee is a definite test.
+    fn is_definite_test(&self, test_case: &TestCase<'_>, source: &str) -> bool {
+        test_case
+            .node
+            .child_by_field_name("function")
+            .is_some_and(|function| is_framework_callee(function, source, false))
+    }
+    fn assertion<'tree>(
+        &self,
+        node: Node<'tree>,
+        source: &str,
+        weights: &TestAssertionWeights,
+    ) -> Option<AssertionShape<'tree>> {
+        let shape = match node.kind() {
+            "call_expression" => js_ts_call_assertion(node, source),
+            "member_expression" if !is_call_callee(node) => js_ts_property_assertion(node, source),
+            _ => None,
+        }?;
+        js_ts_assertion_shape(shape, weights)
+    }
+    fn is_constant_literal(&self, node: Node<'_>, source: &str) -> bool {
+        is_js_ts_literal(node, source)
+    }
+    fn static_string_len(&self, node: Node<'_>, source: &str) -> Option<usize> {
+        (node.kind() == "string").then(|| node_text(node, source).len().saturating_sub(2))
+    }
 }
 
 fn is_js_ts_test_invocation(node: Node<'_>, source: &str) -> bool {
     let Some(function) = node.child_by_field_name("function") else {
         return false;
     };
-    match function.kind() {
-        "identifier" => is_js_ts_test_root(function, source),
-        "member_expression" => {
-            let Some(object) = function.child_by_field_name("object") else {
-                return false;
-            };
-            let Some(property) = function.child_by_field_name("property") else {
-                return false;
-            };
-            match node_text(property, source).trim() {
-                "only" | "skip" | "each" => is_js_ts_test_root(object, source),
-                // A subtest (`t.test(name, fn)` in node:test and tap) passes a
-                // callback; a RegExp `pattern.test(text)` never does.
-                "test" | "it" => call_passes_callback(node),
-                _ => false,
-            }
-        }
-        "call_expression" => {
-            let Some(factory) = function.child_by_field_name("function") else {
-                return false;
-            };
-            if factory.kind() != "member_expression" {
-                return false;
-            }
-            let Some(object) = factory.child_by_field_name("object") else {
-                return false;
-            };
-            let Some(property) = factory.child_by_field_name("property") else {
-                return false;
-            };
-            is_js_ts_test_root(object, source) && node_text(property, source).trim() == "each"
-        }
-        _ => false,
+    if is_framework_callee(function, source, false) {
+        return true;
     }
+    // A subtest (`t.test(name, fn)` in node:test and tap, including an imported
+    // `tap` alias) passes a callback, which the caller requires; a RegExp
+    // `pattern.test(text)` never does.
+    function.kind() == "member_expression"
+        && function
+            .child_by_field_name("property")
+            .is_some_and(|p| matches!(node_text(p, source), "test" | "it"))
 }
 
-fn call_passes_callback(call: Node<'_>) -> bool {
-    let Some(arguments) = call.child_by_field_name("arguments") else {
-        return false;
-    };
-    let mut cursor = arguments.walk();
-    arguments.named_children(&mut cursor).any(|child| {
-        matches!(
-            child.kind(),
-            "arrow_function" | "function" | "generator_function"
-        )
-    })
-}
-
-fn is_js_ts_test_root(node: Node<'_>, source: &str) -> bool {
-    let mut current = node;
+fn is_framework_callee(mut node: Node<'_>, source: &str, suites: bool) -> bool {
     loop {
-        match current.kind() {
+        match node.kind() {
             "identifier" => {
-                return matches!(node_text(current, source).trim(), "it" | "test");
+                return matches!(node_text(node, source), "it" | "test")
+                    || (suites
+                        && matches!(
+                            node_text(node, source),
+                            "context" | "describe" | "specify" | "suite"
+                        ));
             }
             "member_expression" => {
-                let Some(object) = current.child_by_field_name("object") else {
+                let Some(property) = node.child_by_field_name("property") else {
                     return false;
                 };
-                current = object;
+                if !matches!(
+                    node_text(property, source),
+                    "concurrent"
+                        | "each"
+                        | "fails"
+                        | "failing"
+                        | "only"
+                        | "serial"
+                        | "skip"
+                        | "todo"
+                ) {
+                    return false;
+                }
+                let Some(object) = node.child_by_field_name("object") else {
+                    return false;
+                };
+                node = object;
+            }
+            // Only a parameterization factory such as `test.each(cases)(name, fn)`
+            // returns a test function; any other returned-function call is not a
+            // test declaration.
+            "call_expression" => {
+                let Some(function) = node.child_by_field_name("function") else {
+                    return false;
+                };
+                if function.kind() != "member_expression"
+                    || !function
+                        .child_by_field_name("property")
+                        .is_some_and(|property| node_text(property, source) == "each")
+                {
+                    return false;
+                }
+                node = function;
             }
             _ => return false,
         }
     }
 }
 
-fn analyze_js_ts_test_case(
-    file: &ProjectFile,
-    test_case: &JsTsTestCase<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-    out: &mut Vec<TestAssertionSmell>,
-) {
-    let body = test_case
-        .callback
-        .child_by_field_name("body")
-        .unwrap_or(test_case.callback);
-    let assertions = collect_js_ts_assertions(body, source, weights);
-    append_test_assertion_findings(
-        file,
-        format!("{}::{}", file, test_case.name),
-        collapse_whitespace(node_text(body, source)),
-        test_case.start_byte,
-        &assertions,
-        weights,
-        out,
-    );
+fn has_callback_argument(node: Node<'_>) -> bool {
+    test_callback(node).is_some()
 }
 
-fn collect_js_ts_assertions(
-    body: Node<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> Vec<TestAssertionSignal> {
-    let mut assertions = Vec::new();
-    walk_named_tree_preorder(body, true, |node| {
-        let shape = match node.kind() {
-            "call_expression" => js_ts_call_assertion(node, source),
-            // A chai property assertion such as `expect(x).to.be.true` is a
-            // member expression with no call. A member that is the callee of
-            // a call belongs to that call, so no chain is read twice.
-            "member_expression" if !is_call_callee(node) => js_ts_property_assertion(node, source),
-            _ => None,
-        };
-        if let Some(shape) = shape
-            && let Some(assertion) = js_ts_assertion_signal(node, shape, source, weights)
-        {
-            assertions.push(assertion);
+/// The test body callback of a framework call: the second argument after a
+/// non-function name, whatever follows it (a timeout or options in Jest and
+/// Vitest, macro arguments in AVA), otherwise the last argument. A callback alone is
+/// accepted too (node:test `test(() => ...)`). A function in any other slot,
+/// as in a helper `test(predicate, record)`, is not a test callback.
+fn test_callback(node: Node<'_>) -> Option<Node<'_>> {
+    let arguments = node.child_by_field_name("arguments")?;
+    let is_callback = |child: Node<'_>| {
+        matches!(
+            child.kind(),
+            "arrow_function" | "function" | "function_expression" | "generator_function"
+        )
+    };
+    // Keep only the first two and the last argument, without allocating:
+    // this runs for every call in bulk file classification.
+    let mut cursor = arguments.walk();
+    let (mut count, mut first, mut second, mut last) = (0usize, None, None, None);
+    for child in arguments
+        .named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
+    {
+        match count {
+            0 => first = Some(child),
+            1 => second = Some(child),
+            _ => {}
         }
-        // Helper arrows inside a test retain their assertions. String and
-        // comment contents are never interpreted as calls.
-        WalkControl::Continue
-    });
-    assertions
+        last = Some(child);
+        count += 1;
+    }
+    // After a name, the callback may be followed by a timeout or options
+    // (Jest, Vitest) or by AVA macro arguments, which can be functions too.
+    if let (Some(first), Some(second)) = (first, second)
+        && !is_callback(first)
+        && is_callback(second)
+    {
+        return Some(second);
+    }
+    last.filter(|last| is_callback(*last))
 }
 
 /// An assertion chain read from the syntax tree, before it is classified.
@@ -502,21 +524,18 @@ const JS_TS_CHAI_METHOD_MATCHERS: &[&str] = &[
     "decreases",
 ];
 
-fn js_ts_assertion_signal(
-    node: Node<'_>,
-    shape: JsTsAssertionShape<'_, '_>,
-    source: &str,
+fn js_ts_assertion_shape<'tree>(
+    shape: JsTsAssertionShape<'tree, '_>,
     weights: &TestAssertionWeights,
-) -> Option<TestAssertionSignal> {
+) -> Option<AssertionShape<'tree>> {
     let JsTsAssertionShape {
         root,
         matcher,
         actual,
         expected,
     } = shape;
-
     let mut operands = None;
-    let mut kind = match (root, matcher) {
+    let kind = match (root, matcher) {
         (
             "expect",
             "toBe" | "toEqual" | "toStrictEqual" | "equal" | "equals" | "eq" | "eql" | "eqls",
@@ -561,107 +580,46 @@ fn js_ts_assertion_signal(
         }
         _ => return None,
     };
-    let mut oversized = None;
-    if let Some((left, right)) = operands {
-        if js_ts_operands_equal(left, right, source) {
-            kind = if is_js_ts_literal(left, source) {
-                CommonTestAssertionKind::ConstantEquality
-            } else {
-                CommonTestAssertionKind::SelfComparison
-            };
+    if let Some((actual, expected)) = operands {
+        // `expect(actual).toEqual(expected)` and chai's `actual.should`
+        // structurally separate the subject from the expected value; the
+        // positional `assert.equal(a, b)` names them only by convention.
+        return Some(if root == "expect" {
+            AssertionShape::ExpectedComparison {
+                actual,
+                expected,
+                otherwise: kind,
+            }
         } else {
-            // Only selected string literal nodes can supply a large literal.
-            let literal_text = |node: Node<'_>| {
-                if node.kind() == "string" {
-                    node_text(node, source)
-                } else {
-                    ""
-                }
-            };
-            oversized = oversized_quoted_literal(
-                literal_text(left),
-                literal_text(right),
-                weights,
-                &['"', '\''],
-            );
-        }
+            AssertionShape::Comparison {
+                left: actual,
+                right: expected,
+                otherwise: kind,
+            }
+        });
     }
-    let classification = classify_common_test_assertion(kind, weights);
-    let (kind, score, shallow, meaningful, reason) = if let Some(literal) = oversized {
-        (
-            "overspecified-literal",
-            weights.overspecified_literal_weight,
-            false,
-            false,
-            format!("overspecified-literal:{literal}"),
-        )
-    } else if root == "expect" && matches!(matcher, "toMatchSnapshot" | "toMatchInlineSnapshot") {
-        (
-            "snapshot-assertion",
-            weights.overspecified_literal_weight,
-            false,
-            false,
-            "snapshot-assertion".to_string(),
-        )
-    } else if root == "expect"
+    if root == "expect" && matches!(matcher, "toMatchSnapshot" | "toMatchInlineSnapshot") {
+        return Some(AssertionShape::Classified {
+            kind: "snapshot-assertion".into(),
+            score: weights.overspecified_literal_weight,
+            shallow: false,
+            meaningful: false,
+            reasons: vec!["snapshot-assertion".into()],
+        });
+    }
+    if root == "expect"
         && matches!(matcher, "toBeTruthy" | "toBeFalsy" | "ok")
         && matches!(kind, CommonTestAssertionKind::Meaningful)
     {
-        (
-            "shallow-assertion",
-            0,
-            true,
-            false,
-            "shallow-assertion".to_string(),
-        )
-    } else {
-        (
-            classification.kind,
-            classification.score,
-            classification.shallow,
-            matches!(kind, CommonTestAssertionKind::Meaningful)
-                || (root == "assert" && operands.is_none() && classification.score == 0),
-            classification.kind.to_string(),
-        )
-    };
-    Some(TestAssertionSignal {
-        kind: kind.to_string(),
-        score,
-        shallow,
-        meaningful,
-        reasons: vec![reason],
-        excerpt: collapse_whitespace(node_text(node, source)),
-        start_byte: node.start_byte(),
-    })
-}
-
-// Compare tree shape and leaf tokens, including punctuation and string data.
-// Formatting and comments between tokens do not change expression identity.
-fn js_ts_operands_equal(left: Node<'_>, right: Node<'_>, source: &str) -> bool {
-    let mut pending = vec![(left, right)];
-    while let Some((left, right)) = pending.pop() {
-        if left.kind() != right.kind() {
-            return false;
-        }
-        if left.child_count() == 0 && right.child_count() == 0 {
-            if node_text(left, source) != node_text(right, source) {
-                return false;
-            }
-            continue;
-        }
-        let mut left_cursor = left.walk();
-        let mut right_cursor = right.walk();
-        let mut left_children = left.children(&mut left_cursor).filter(|n| !n.is_extra());
-        let mut right_children = right.children(&mut right_cursor).filter(|n| !n.is_extra());
-        loop {
-            match (left_children.next(), right_children.next()) {
-                (Some(left), Some(right)) => pending.push((left, right)),
-                (None, None) => break,
-                _ => return false,
-            }
-        }
+        return Some(AssertionShape::Classified {
+            kind: "shallow-assertion".into(),
+            score: 0,
+            shallow: true,
+            meaningful: false,
+            reasons: vec!["shallow-assertion".into()],
+        });
     }
-    true
+    Some(AssertionShape::Common(kind))
 }
 
 fn is_js_ts_literal(node: Node<'_>, source: &str) -> bool {
@@ -685,4 +643,224 @@ fn trim_js_ts_string_literal(raw: &str) -> String {
         .trim_matches('"')
         .trim_matches('\'')
         .to_string()
+}
+
+fn is_test_dsl_call(node: Node<'_>, source: &str) -> bool {
+    // The callback check is O(arguments); the callee check walks the receiver
+    // chain, so callback-free builder chains stay on the cheap path.
+    node.kind() == "call_expression"
+        && has_callback_argument(node)
+        && node
+            .child_by_field_name("function")
+            .is_some_and(|f| is_framework_callee(f, source, true))
+}
+
+fn rule_tester_calls(root: Node<'_>, source: &str) -> HashSet<usize> {
+    fn identifier_text<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> Option<&'a str> {
+        (node.kind() == "identifier")
+            .then(|| node.utf8_text(source.as_bytes()).ok())
+            .flatten()
+    }
+
+    fn property_text<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> Option<&'a str> {
+        (node.kind() == "property_identifier")
+            .then(|| node.utf8_text(source.as_bytes()).ok())
+            .flatten()
+    }
+
+    fn is_require_call(node: tree_sitter::Node<'_>, source: &str) -> bool {
+        node.kind() == "call_expression"
+            && node
+                .child_by_field_name("function")
+                .and_then(|function| identifier_text(function, source))
+                == Some("require")
+    }
+
+    fn string_fragment<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> Option<&'a str> {
+        (node.kind() == "string")
+            .then(|| node.named_child(0))
+            .flatten()
+            .filter(|child| child.kind() == "string_fragment")
+            .and_then(|child| child.utf8_text(source.as_bytes()).ok())
+    }
+
+    fn require_module<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> Option<&'a str> {
+        if !is_require_call(node, source) {
+            return None;
+        }
+        let argument = node.child_by_field_name("arguments")?.named_child(0)?;
+        string_fragment(argument, source)
+    }
+
+    fn is_rule_tester_module(module: &str) -> bool {
+        module == "eslint"
+            || module.ends_with("/rule-tester")
+            || module.ends_with("/rule-tester/rule-tester")
+    }
+
+    fn add_destructured_rule_tester_bindings(
+        pattern: tree_sitter::Node<'_>,
+        source: &str,
+        bindings: &mut HashSet<String>,
+    ) {
+        if pattern.kind() != "object_pattern" {
+            return;
+        }
+        let mut cursor = pattern.walk();
+        for child in pattern.named_children(&mut cursor) {
+            if child.kind() == "shorthand_property_identifier_pattern"
+                && child.utf8_text(source.as_bytes()).ok() == Some("RuleTester")
+            {
+                bindings.insert("RuleTester".to_string());
+            } else if child.kind() == "pair_pattern"
+                && child
+                    .child_by_field_name("key")
+                    .and_then(|key| key.utf8_text(source.as_bytes()).ok())
+                    == Some("RuleTester")
+                && let Some(value) = child
+                    .child_by_field_name("value")
+                    .and_then(|value| identifier_text(value, source))
+            {
+                bindings.insert(value.to_string());
+            }
+        }
+    }
+
+    let mut nodes = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+        nodes.push(node);
+    }
+
+    let mut rule_tester_bindings = HashSet::default();
+    for node in &nodes {
+        if node.kind() == "variable_declarator" {
+            let Some(name) = node.child_by_field_name("name") else {
+                continue;
+            };
+            let Some(value) = node.child_by_field_name("value") else {
+                continue;
+            };
+            let is_rule_tester_value = require_module(value, source)
+                .is_some_and(is_rule_tester_module)
+                || (value.kind() == "member_expression"
+                    && value
+                        .child_by_field_name("property")
+                        .and_then(|property| property.utf8_text(source.as_bytes()).ok())
+                        == Some("RuleTester")
+                    && value
+                        .child_by_field_name("object")
+                        .and_then(|object| require_module(object, source))
+                        .is_some_and(is_rule_tester_module));
+            if is_rule_tester_value {
+                if identifier_text(name, source) == Some("RuleTester") {
+                    rule_tester_bindings.insert("RuleTester".to_string());
+                }
+                add_destructured_rule_tester_bindings(name, source, &mut rule_tester_bindings);
+            }
+        }
+
+        if node.kind() != "import_statement" {
+            continue;
+        }
+        let Some(module) = node
+            .child_by_field_name("source")
+            .and_then(|source_node| string_fragment(source_node, source))
+        else {
+            continue;
+        };
+        if !is_rule_tester_module(module) {
+            continue;
+        }
+        let import_clause = node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() == "import_clause");
+        if let Some(import_clause) = import_clause {
+            let mut clause_cursor = import_clause.walk();
+            for child in import_clause.named_children(&mut clause_cursor) {
+                if child.kind() == "identifier"
+                    && child.utf8_text(source.as_bytes()).ok() == Some("RuleTester")
+                {
+                    rule_tester_bindings.insert("RuleTester".to_string());
+                }
+            }
+        }
+        let mut import_stack = vec![*node];
+        while let Some(import_node) = import_stack.pop() {
+            let mut cursor = import_node.walk();
+            import_stack.extend(import_node.named_children(&mut cursor));
+            if import_node.kind() != "import_specifier" {
+                continue;
+            }
+            let Some(imported) = import_node
+                .child_by_field_name("name")
+                .and_then(|name| identifier_text(name, source))
+            else {
+                continue;
+            };
+            if imported != "RuleTester" {
+                continue;
+            }
+            let local = import_node
+                .child_by_field_name("alias")
+                .and_then(|alias| identifier_text(alias, source))
+                .unwrap_or(imported);
+            rule_tester_bindings.insert(local.to_string());
+        }
+    }
+
+    if rule_tester_bindings.is_empty() {
+        return HashSet::default();
+    }
+
+    let tester_bindings: HashSet<String> = nodes
+        .iter()
+        .filter_map(|node| {
+            if node.kind() != "variable_declarator" {
+                return None;
+            }
+            let name = node.child_by_field_name("name")?;
+            let value = node.child_by_field_name("value")?;
+            let constructor = value
+                .kind()
+                .eq("new_expression")
+                .then(|| value.child_by_field_name("constructor"))
+                .flatten()?;
+            let constructor_name = identifier_text(constructor, source)?;
+            let binding_name = identifier_text(name, source)?;
+            rule_tester_bindings
+                .contains(constructor_name)
+                .then(|| binding_name.to_string())
+        })
+        .collect();
+
+    if tester_bindings.is_empty() {
+        return HashSet::default();
+    }
+
+    nodes
+        .iter()
+        .filter(|node| {
+            if node.kind() != "call_expression" {
+                return false;
+            }
+            let Some(function) = node.child_by_field_name("function") else {
+                return false;
+            };
+            if function.kind() != "member_expression" {
+                return false;
+            }
+            let Some(object) = function.child_by_field_name("object") else {
+                return false;
+            };
+            let Some(property) = function.child_by_field_name("property") else {
+                return false;
+            };
+            property_text(property, source) == Some("run")
+                && tester_bindings.contains(identifier_text(object, source).unwrap_or_default())
+        })
+        .map(|node| node.id())
+        .collect()
 }

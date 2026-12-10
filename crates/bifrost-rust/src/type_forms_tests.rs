@@ -40,6 +40,61 @@ fn record_kind(
 
 #[test]
 #[brokk_bifrost_test_macros::hardwon(
+    "#16940: inferred references in function pointer parameters were rejected"
+)]
+fn inferred_reference_in_function_pointer_parameter() {
+    let source = "type F = fn(&_) -> u8;";
+    let tree = parse_tree(source);
+    assert!(!tree.root_node().has_error());
+    let function = first_named_kind(&tree, "function_type");
+    let parameters = function.child_by_field_name("parameters").unwrap();
+    let reference = parameters.named_child(0).unwrap();
+    assert_eq!(reference.kind(), "reference_type");
+    let inner = reference.child_by_field_name("type").unwrap();
+    assert_eq!(inner.kind(), "type_identifier");
+    assert_eq!(&source[inner.byte_range()], "_");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16940: inferred references in Fn-sugar parameters were rejected"
+)]
+fn inferred_reference_in_fn_sugar_parameter() {
+    let source = "type F = Box<dyn Fn(&_) -> u8>;";
+    let tree = parse_tree(source);
+    assert!(!tree.root_node().has_error());
+    let function = first_named_kind(&tree, "function_type");
+    let parameters = function.child_by_field_name("parameters").unwrap();
+    let reference = parameters.named_child(0).unwrap();
+    assert_eq!(reference.kind(), "reference_type");
+    let inner = reference.child_by_field_name("type").unwrap();
+    assert_eq!(inner.kind(), "type_identifier");
+    assert_eq!(&source[inner.byte_range()], "_");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon("#16953: trailing commas in closure parameters were rejected")]
+fn closure_parameter_trailing_comma() {
+    let tree = parse_tree("fn f() { let _ = |a, b,| a + b; }");
+    assert!(!tree.root_node().has_error());
+    let closure = first_named_kind(&tree, "closure_expression");
+    let parameters = closure.child_by_field_name("parameters").unwrap();
+    assert_eq!(parameters.kind(), "closure_parameters");
+    assert_eq!(parameters.named_child_count(), 2);
+    assert_eq!(parameters.named_child(0).unwrap().kind(), "identifier");
+    assert_eq!(parameters.named_child(1).unwrap().kind(), "identifier");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon("#16940: nested inferred reference forms remain unsupported")]
+fn inferred_reference_to_slice_remains_error() {
+    // #16950 tracks nested inferred reference types.
+    let tree = parse_tree("type F = fn(&[_]);");
+    assert!(tree.root_node().has_error());
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
     "#6409: BrokkAi/tree-sitter-rust#3: `..=x` parsed as an assignment to a bare range"
 )]
 fn inclusive_prefix_range_is_a_call_argument() {

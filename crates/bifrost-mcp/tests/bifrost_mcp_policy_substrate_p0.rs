@@ -19,8 +19,7 @@
 
 // `tests/common/mod.rs` is shared with the other suites and re-exports more
 // than this binary uses.
-#[allow(unused_imports)]
-mod common;
+use super::common;
 
 use std::path::Path;
 

@@ -55,51 +55,51 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::fact_source::TypedFactRequest;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::tests::rust_root_test_support::begin_projection as begin_projection;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::tests::rust_root_test_support::begin_projection as begin_projection;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::code;
+    use brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::code;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::codec;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::decode_call_obligation;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::decode_call_obligation;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::decode_deferred_owner;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::decode_deferred_owner;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::decode_frontier;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::decode_frontier;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::decode_intrinsic;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::decode_intrinsic;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::decode_projection;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::decode_projection;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::decode_signature;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::decode_signature;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::decode_transfer;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::decode_transfer;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::tests::frontier_fragment;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::tests::frontier_fragment;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::insert_typed_fragment;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::insert_typed_fragment;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::namespace_code;
+    use brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::namespace_code;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::tests::observation_fragment;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::tests::observation_fragment;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::tests::qualified_fragment;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::tests::qualified_fragment;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::tests::seed_fragment;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::tests::seed_fragment;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical::semantic_cells as semantic_pair;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical::semantic_cells as semantic_pair;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::semantic_request_json;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::semantic_request_json;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::validate_callable_parameter_owners;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::validate_callable_parameter_owners;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::visit_definition_property_gap_pages_for_reasons;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::visit_definition_property_gap_pages_for_reasons;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::visit_gap_reason_provenance_pages_for_reasons;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::visit_gap_reason_provenance_pages_for_reasons;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::visit_qualified_route_pages_for_lookups;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::visit_qualified_route_pages_for_lookups;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::visit_typed_frontier_pages;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::visit_typed_frontier_pages;
 
     #[cfg(test)]
     use brokk_bifrost_core::analyzer::model::Language;
@@ -316,7 +316,7 @@ mod jvm_extraction_tests {
     }
     #[test]
     fn stage_frontier_reader_preserves_selected_scope_and_host_multiplicity() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
 
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(2);
         let selection = fixture.open_ready(&[]);
@@ -390,9 +390,9 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn bundled_stage_frontier_plans_bound_key_work_under_both_statistics_states() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
 
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
         use rusqlite::StatementStatus;
@@ -482,7 +482,7 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn route_lookup_aliases_match_or_semantics_and_preserve_host_multiplicity() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(2);
         let selection = fixture.open_ready(&[]);
         let first = SemanticId::shared_name(SharedNameId::interned(77));
@@ -714,7 +714,7 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn stage_reason_owner_conflict_agrees_with_fragment_constructor() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(1);
         let selection = fixture.open_ready(&[]);
         let lookup = SemanticId::shared_name(SharedNameId::interned(91));
@@ -876,10 +876,10 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn bundled_stage_observation_reverse_preserves_nodes_and_bounded_key_seeks() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         use rusqlite::StatementStatus;
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::shared_blob(4096);
         for statistics in PlannerStatisticsState::BOTH {
@@ -991,7 +991,7 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn observation_and_call_result_share_a_reference_in_both_append_orders() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         for reference in [
             SemanticId::shared_name(SharedNameId::interned(99)),
             SemanticId::local(1, 23),
@@ -1066,7 +1066,7 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn ordinary_transfer_rule_conflicts_even_with_new_source_and_target() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::custom_source(
             1,
             "package demo; class Model { int identity(int value) { int copy = value; return copy; } }\n",
@@ -1130,7 +1130,7 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn ordinary_call_identity_conflicts_even_with_new_callee_reference() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::custom_source(
             1,
             "package demo; class Model { int identity(int value) { return value; } int invoke() { return identity(1); } }\n",
@@ -1201,7 +1201,7 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn ordinary_property_provenance_requires_same_owner_without_rejecting_new_frontier() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         // JLS 9.2 gives a parentless interface a lookup-only Object member root.
         // Its unresolved provider retains property provenance at that reference.
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::custom_source(
@@ -1286,7 +1286,7 @@ mod jvm_extraction_tests {
                 )
                 .unwrap();
                 assert!(outcome.is_cancelled());
-                brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage::new(&selection).clear_facts().unwrap();
+                brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage::new(&selection).clear_facts().unwrap();
             } else {
                 // Invalid-owner admission rolls back before any content can be published.
                 let error = admitted.unwrap_err();
@@ -1308,17 +1308,17 @@ mod jvm_extraction_tests {
     }
     #[test]
     fn raw_gap_provenance_deduplicates_covers_and_rejects_disagreeing_sources() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::COVERS_REFERENCE;
+        use brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::COVERS_REFERENCE;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::COVERS_TYPE_FRONTIER;
+        use brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::COVERS_TYPE_FRONTIER;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(1);
         let selection = fixture.open_ready(&[]);
         let reason = SemanticId::context_local(77);
         let origin = LoweringGapOrigin::Extracted(ResolutionGapKind::UnsupportedExpression);
         let origin_code =
-        brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(origin);
+        brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(origin);
         selection.with_owned_temp_transaction(|connection|{
         connection.execute("INSERT INTO temp.selected_resolution_stage_producers(producer_id,host_ordinal,bridge_identity,content_digest) VALUES(1,0,zeroblob(32),zeroblob(32))",[])?;
         for (key, covers, subject, endpoint) in [
@@ -1384,10 +1384,10 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn staged_property_gap_reason_seek_preserves_frontiers_and_host_scope() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
 
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::shared_blob(512);
         for statistics in PlannerStatisticsState::BOTH {

@@ -178,6 +178,7 @@ fn run_flow(
         None,
         None,
         EdgeTraversalCache::default(),
+        OwnerProofEligibility::QueryResult,
         PublishFlowPrefix {
             owner: workspace.retention_budget().clone(),
             headroom,

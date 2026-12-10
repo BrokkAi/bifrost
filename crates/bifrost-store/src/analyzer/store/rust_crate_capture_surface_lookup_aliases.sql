@@ -1,5 +1,5 @@
 WITH shadows AS MATERIALIZED (
- SELECT k.ordinal,EXISTS(SELECT 1 FROM cr_foreign_summary s JOIN rust_resolution_unit_summary_exports e
+ SELECT k.ordinal,EXISTS(SELECT 1 FROM cr_foreign_summary s JOIN rust_resolution_unit_summary_exports_surface e
  ON e.summary_id=s.summary_id WHERE s.crate_key=k.crate_key AND e.module_path=k.path
  AND e.namespace='type' AND e.name=k.name AND e.surface=?1) AS present
  FROM cr_capture_keys k WHERE k.kind='export_presence'

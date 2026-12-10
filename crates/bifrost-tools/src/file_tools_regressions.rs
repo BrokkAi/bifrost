@@ -398,3 +398,231 @@ fn file_tools_never_read_through_a_symlink_that_leaves_the_workspace() {
         ]
     );
 }
+
+/// A Git repository whose workspace is its `sub` directory. `sub/catalog` is a
+/// configured generated catalog with a committed model file, and a link
+/// elsewhere in the repository points into it.
+struct OwnedNamespace {
+    _temp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    #[cfg(unix)]
+    repo_root: std::path::PathBuf,
+    analyzer: brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+}
+
+impl OwnedNamespace {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path().canonicalize().unwrap();
+        let root = repo_root.join("sub");
+        for (relative, content) in [
+            ("sub/catalog/model.rs", "pub fn catalog_secret() {}\n"),
+            ("sub/src/ok.rs", "pub fn ok() {}\n"),
+            (
+                "sub/.bifrost/packs.json",
+                r#"{"schema_version":1,"catalog":"catalog","ecosystems":[]}"#,
+            ),
+        ] {
+            let path = repo_root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("sub/catalog/model.rs", repo_root.join("outside_link")).unwrap();
+        let repo = git2::Repository::init(&repo_root).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = git2::Signature::now("t", "t@example.invalid").unwrap();
+        let commit = repo
+            .commit(Some("HEAD"), &author, &author, "init", &tree, &[])
+            .unwrap();
+        // A Git ref that shares the generated catalog's directory prefix.
+        repo.branch("catalog/topic", &repo.find_commit(commit).unwrap(), false)
+            .unwrap();
+        let project: std::sync::Arc<dyn Project> = std::sync::Arc::new(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.clone()).unwrap(),
+        );
+        let analyzer = brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(
+            project,
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        Self {
+            _temp: temp,
+            root,
+            #[cfg(unix)]
+            repo_root,
+            analyzer,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14410: a revision path whose link canonicalizes into the generated catalog returned the committed blob"
+)]
+fn revision_paths_are_refused_by_the_canonical_target_git_reads() {
+    let fix = OwnedNamespace::new();
+    let link = fix.repo_root.join("outside_link");
+    let result = get_file_contents(
+        fix.analyzer.analyzer(),
+        GetFileContentsParams {
+            file_paths: vec![
+                format!("HEAD:{}", link.display()),
+                "HEAD:../outside_link".to_string(),
+                "HEAD:src/ok.rs".to_string(),
+            ],
+        },
+    );
+    // The pinned revision reader proves the coordinate lexically before it
+    // opens a tree: a link outside the workspace root is refused as an
+    // outside-workspace spelling, never read through and never reported as an
+    // analyzer-owned class (that class now describes the live namespace).
+    assert!(result.analyzer_owned_paths.is_empty(), "{result:?}");
+    assert_eq!(result.not_found.len(), 2, "{result:?}");
+    for message in &result.not_found {
+        assert!(
+            message.contains("is outside the workspace"),
+            "unexpected refusal: {message}"
+        );
+    }
+    let returned: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(returned, ["HEAD:src/ok.rs"], "{result:?}");
+    assert!(
+        result
+            .files
+            .iter()
+            .all(|file| !file.content.contains("catalog_secret")),
+        "{result:?}"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14410: absolute spellings of analyzer-owned paths reported not_found or unmatched_paths"
+)]
+fn absolute_owned_paths_are_typed_on_both_file_tools() {
+    use brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPathClass as Class;
+    let fix = OwnedNamespace::new();
+    let analyzer = fix.analyzer.analyzer();
+    let owned = [
+        (".bifrost/cache/x.db", Class::GeneratedState),
+        ("catalog/model.rs", Class::GeneratedState),
+        (".git/config", Class::GitMetadata),
+    ];
+    let absolute: Vec<String> = owned
+        .iter()
+        .map(|(relative, _)| fix.root.join(relative).to_string_lossy().into_owned())
+        .collect();
+    let result = get_file_contents(
+        analyzer,
+        GetFileContentsParams {
+            file_paths: absolute.clone(),
+        },
+    );
+    let refused: Vec<(&str, Class)> = result
+        .analyzer_owned_paths
+        .iter()
+        .map(|item| (item.input.as_str(), item.class))
+        .collect();
+    let expected: Vec<(&str, Class)> = absolute
+        .iter()
+        .map(String::as_str)
+        .zip(owned.iter().map(|(_, class)| *class))
+        .collect();
+    assert_eq!(refused, expected, "{result:?}");
+    assert!(
+        result.not_found.is_empty() && result.files.is_empty(),
+        "{result:?}"
+    );
+    for (path, class) in &expected {
+        let result = search_file_contents(
+            analyzer,
+            SearchFileContentsParams {
+                patterns: vec!["catalog_secret".to_string()],
+                file_path: Some((*path).to_string()),
+                context_lines: 0,
+                case_insensitive: false,
+            },
+        );
+        let refused: Vec<(&str, Class)> = result
+            .analyzer_owned_paths
+            .iter()
+            .map(|item| (item.input.as_str(), item.class))
+            .collect();
+        assert_eq!(refused, [(*path, *class)], "{result:?}");
+        assert!(result.unmatched_paths.is_empty(), "{result:?}");
+        assert!(result.matches.is_empty(), "{result:?}");
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14410: a Git ref sharing a generated directory prefix was refused, and an owned colon literal was probed as a revision"
+)]
+fn revision_refs_under_a_generated_prefix_still_read_history() {
+    use brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPathClass as Class;
+    let fix = OwnedNamespace::new();
+    let result = get_file_contents(
+        fix.analyzer.analyzer(),
+        GetFileContentsParams {
+            file_paths: vec![
+                "catalog/topic:src/ok.rs".to_string(),
+                ".bifrost/cache/a:b.db".to_string(),
+                "catalog/topic:catalog/model.rs".to_string(),
+                "catalog/plain.rs".to_string(),
+            ],
+        },
+    );
+    let returned: Vec<(&str, &str)> = result
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.content.as_str()))
+        .collect();
+    assert_eq!(
+        returned,
+        [("catalog/topic:src/ok.rs", "pub fn ok() {}\n")],
+        "{result:?}"
+    );
+    let refused: Vec<(&str, Class)> = result
+        .analyzer_owned_paths
+        .iter()
+        .map(|item| (item.input.as_str(), item.class))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            (".bifrost/cache/a:b.db", Class::GeneratedState),
+            ("catalog/topic:catalog/model.rs", Class::GeneratedState),
+            ("catalog/plain.rs", Class::GeneratedState),
+        ],
+        "{result:?}"
+    );
+    assert!(result.not_found.is_empty(), "{result:?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14410: get_summaries split an owned path containing # into a symbol anchor instead of refusing it"
+)]
+fn summaries_refuse_owned_paths_containing_a_hash() {
+    use brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPathClass as Class;
+    let fix = OwnedNamespace::new();
+    let result = crate::searchtools::get_summaries(
+        fix.analyzer.analyzer(),
+        crate::searchtools::SummariesParams {
+            targets: vec!["catalog/model#v2.rs".to_string()],
+        },
+    );
+    assert_eq!(result.not_found.len(), 1, "{result:?}");
+    assert_eq!(result.not_found[0].input, "catalog/model#v2.rs");
+    assert_eq!(
+        result.not_found[0].analyzer_owned,
+        Some(Class::GeneratedState)
+    );
+}

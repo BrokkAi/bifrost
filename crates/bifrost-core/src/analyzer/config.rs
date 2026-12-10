@@ -915,6 +915,77 @@ impl AnalyzerConfig {
     pub fn memo_cache_budget_bytes(&self) -> u64 {
         self.retention_budget_bytes() / 4
     }
+
+    /// The names of the fields that can make analysis under `other` answer
+    /// differently from analysis under `self`; empty when every answer agrees.
+    ///
+    /// `parallelism` and `retention_budget_bytes` only size worker pools,
+    /// caches and construction budgets, so they never appear: they cannot
+    /// change a complete answer, only whether a budget-bound query completes,
+    /// which it reports as incomplete. Every other field selects dependencies,
+    /// dispatch or per-language behavior and is compared whole, including its
+    /// discovery timeouts and limits, which can cut discovery short. The
+    /// destructure is exhaustive so a new field must be classified here.
+    pub fn answer_field_differences(&self, other: &Self) -> Vec<&'static str> {
+        let Self {
+            parallelism: _,
+            retention_budget_bytes: _,
+            dispatch_hierarchy_expansion,
+            rust,
+            jvm,
+            csharp,
+            js_ts,
+            go,
+            python,
+            ruby,
+            php,
+        } = self;
+        [
+            (
+                "dispatch_hierarchy_expansion",
+                *dispatch_hierarchy_expansion == other.dispatch_hierarchy_expansion,
+            ),
+            ("rust", *rust == other.rust),
+            ("jvm", *jvm == other.jvm),
+            ("csharp", *csharp == other.csharp),
+            ("js_ts", *js_ts == other.js_ts),
+            ("go", *go == other.go),
+            ("python", *python == other.python),
+            ("ruby", *ruby == other.ruby),
+            ("php", *php == other.php),
+        ]
+        .into_iter()
+        .filter_map(|(name, equal)| (!equal).then_some(name))
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod answer_field_difference_tests {
+    use super::AnalyzerConfig;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#16902: a different retention budget counted as an answer-affecting difference")]
+    fn operational_fields_never_differ_in_answers() {
+        let canonical = AnalyzerConfig::default();
+        let resident = AnalyzerConfig {
+            parallelism: Some(canonical.parallelism() + 1),
+            retention_budget_bytes: Some(4 * 1024 * 1024 * 1024),
+            ..AnalyzerConfig::default()
+        };
+        assert_eq!(
+            resident.answer_field_differences(&canonical),
+            Vec::<&str>::new()
+        );
+        let mut without_build = resident.clone();
+        without_build.jvm.without_project_build = true;
+        without_build.go.dependency_discovery.goos = Some("windows".to_owned());
+        assert_eq!(
+            without_build.answer_field_differences(&canonical),
+            ["jvm", "go"]
+        );
+    }
 }
 
 #[cfg(test)]

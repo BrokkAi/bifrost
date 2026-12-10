@@ -29,6 +29,7 @@ pub(super) fn receiver_evidence(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut EnvironmentTraversalCache,
     declaration: &DeclarationValue,
+    include_resolution: bool,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> PythonMethodReceiverEvidence {
@@ -81,6 +82,35 @@ pub(super) fn receiver_evidence(
     if !is_direct_class_method(function, class) {
         return PythonMethodReceiverEvidence::default();
     }
+    let has_any_arguments = function
+        .child_by_field_name("parameters")
+        .is_some_and(|parameters| {
+            named_children(parameters).into_iter().any(|parameter| {
+                brokk_bifrost_python::declarations::python_parameter_label_node(parameter).is_some()
+            })
+        });
+    let no_args_with_decorator = !has_any_arguments && has_any_decorator(function);
+    if !include_resolution {
+        return PythonMethodReceiverEvidence {
+            no_args_with_decorator: Some(no_args_with_decorator),
+            ..PythonMethodReceiverEvidence::default()
+        };
+    }
+    let resolution =
+        environment_cache.ensure_language_resolution(analyzer, Language::Python, cancellation);
+    if resolution != super::environment::ResolutionEnsureStatus::Ready {
+        environment_cache.report_resolution_unavailable(
+            diagnostics,
+            Language::Python,
+            resolution,
+            cancellation,
+        );
+        return PythonMethodReceiverEvidence {
+            kind: Some("unknown"),
+            no_args_with_decorator: Some(no_args_with_decorator),
+            ..PythonMethodReceiverEvidence::default()
+        };
+    }
 
     let name = function
         .child_by_field_name("name")
@@ -88,6 +118,7 @@ pub(super) fn receiver_evidence(
     let Some(name) = name else {
         return PythonMethodReceiverEvidence {
             kind: Some("unknown"),
+            no_args_with_decorator: Some(no_args_with_decorator),
             ..PythonMethodReceiverEvidence::default()
         };
     };
@@ -129,14 +160,6 @@ pub(super) fn receiver_evidence(
     );
     let used_in_class_body =
         class_body_uses_function(analyzer, &declaration.unit, body, source, cancellation);
-    let has_any_arguments = function
-        .child_by_field_name("parameters")
-        .is_some_and(|parameters| {
-            named_children(parameters).into_iter().any(|parameter| {
-                brokk_bifrost_python::declarations::python_parameter_label_node(parameter).is_some()
-            })
-        });
-    let no_args_with_decorator = !has_any_arguments && has_any_decorator(function);
 
     PythonMethodReceiverEvidence {
         hierarchy_premises: membership.premises,

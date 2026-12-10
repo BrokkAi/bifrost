@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
+    use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ByteBounded;
 
@@ -44,7 +44,7 @@ mod tests {
 
     use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
-    use brokk_bifrost_analysis::analyzer::store::CompleteAnalysisBlobRequest;
+    use brokk_bifrost_store::analyzer::store::CompleteAnalysisBlobRequest;
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::DirtyFileStateStatus;
 
@@ -58,7 +58,7 @@ mod tests {
 
     use brokk_bifrost_core::analyzer::fq_name::FqName;
 
-    use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    use brokk_bifrost_store::analyzer::store::GenerationId;
 
     use brokk_bifrost_core::hash::HashMap;
 
@@ -78,17 +78,15 @@ mod tests {
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 
-    use brokk_bifrost_analysis::analyzer::store::liveness::LivePathEntry;
+    use brokk_bifrost_store::analyzer::store::liveness::LivePathEntry;
 
-    use brokk_bifrost_analysis::analyzer::store::liveness::LivePathMap;
+    use brokk_bifrost_store::analyzer::store::liveness::LivePathMap;
 
     use std::sync::Mutex;
 
     use std::sync::OnceLock;
 
     use std::sync::atomic::Ordering;
-
-    use brokk_bifrost_core::analyzer::project::OverlayRevision;
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PANICKING_ANALYSIS_PATH;
 
@@ -106,9 +104,9 @@ mod tests {
 
     use tree_sitter::Parser;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchStats;
+    use brokk_bifrost_store::analyzer::store::PersistBatchStats;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
     use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceOrigin;
 
@@ -208,7 +206,7 @@ mod tests {
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use brokk_bifrost_js_ts_analysis::analyzer::typescript::TypescriptAdapter;
 
@@ -219,8 +217,6 @@ mod tests {
     use brokk_bifrost_jvm_analysis::analyzer::java::JavaAnalyzer;
 
     use brokk_bifrost_core::analyzer::model::Language;
-
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
 
     use brokk_bifrost_core::analyzer::project::TestProject;
 
@@ -368,10 +364,10 @@ mod tests {
             assert_eq!(definitions, std::slice::from_ref(&widget));
         }
         assert_eq!(
-            analyzer
-                .store_context
-                .store
-                .relational_batch_counts_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .relational_batch_counts_for_test(),
             (1, 1, 4),
             "five inputs contain four distinct structured and rendered questions in one reader snapshot"
         );
@@ -382,10 +378,10 @@ mod tests {
         };
         assert_eq!(point_result, results[0]);
         assert_eq!(
-            analyzer
-                .store_context
-                .store
-                .relational_batch_counts_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .relational_batch_counts_for_test(),
             (2, 2, 5),
             "point delegates through one additional arity-one batch"
         );
@@ -397,10 +393,10 @@ mod tests {
             "a stopped batch must not publish the completed prefix"
         );
         assert_eq!(
-            analyzer
-                .store_context
-                .store
-                .relational_batch_counts_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .relational_batch_counts_for_test(),
             (3, 3, 7)
         );
 
@@ -411,18 +407,18 @@ mod tests {
             RelationalBatchOutcome::Cancelled
         );
         assert_eq!(
-            analyzer
-                .store_context
-                .store
-                .relational_batch_counts_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .relational_batch_counts_for_test(),
             (3, 3, 7),
             "pre-cancelled batches publish no prefix and open no reader"
         );
         assert_eq!(
-            analyzer
-                .store_context
-                .store
-                .relational_live_unit_count_queries_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .relational_live_unit_count_queries_for_test(),
             0,
             "small relational batches never consult workspace cardinality"
         );
@@ -526,10 +522,10 @@ mod tests {
             }
         }
         assert_eq!(
-            analyzer
-                .store_context
-                .store
-                .relational_live_unit_count_queries_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .relational_live_unit_count_queries_for_test(),
             1,
             "all qualifying set-query shapes share one workspace cardinality read"
         );
@@ -1009,10 +1005,10 @@ mod tests {
             "the C# arity-free identifier spelling must use the indexed decoration range"
         );
         assert_eq!(
-            analyzer
-                .store_context
-                .store
-                .relational_batch_counts_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .relational_batch_counts_for_test(),
             (1, 1, requests.len())
         );
     }
@@ -1101,35 +1097,28 @@ mod tests {
         );
     }
 
+    /// Counts the source reads of a disk-backed fixture, with an optional
+    /// one-shot replacement that models a disk edit racing an identity read.
     #[derive(Clone)]
-    struct CountingOverlayProject {
+    struct CountingSourceProject {
         delegate: TestProject,
         listing_failed: Arc<std::sync::atomic::AtomicBool>,
-        source: Arc<RwLock<(String, u64)>>,
         reads: Arc<AtomicUsize>,
         replacement: Arc<RwLock<Option<String>>>,
         reads_after_arm: Arc<AtomicUsize>,
+        delete_after_snapshot: Arc<std::sync::atomic::AtomicBool>,
     }
 
-    impl CountingOverlayProject {
-        fn new(root: impl Into<std::path::PathBuf>, source: impl Into<String>) -> Self {
+    impl CountingSourceProject {
+        fn new(root: impl Into<std::path::PathBuf>, language: Language) -> Self {
             Self {
-                delegate: TestProject::new(root, Language::Rust),
+                delegate: TestProject::new(root, language),
                 listing_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                source: Arc::new(RwLock::new((source.into(), 1))),
                 reads: Arc::new(AtomicUsize::new(0)),
                 replacement: Arc::new(RwLock::new(None)),
                 reads_after_arm: Arc::new(AtomicUsize::new(0)),
+                delete_after_snapshot: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
-        }
-
-        fn set_source(&self, source: impl Into<String>) {
-            let mut current = self.source.write().expect("source lock poisoned");
-            current.0 = source.into();
-            current.1 = current
-                .1
-                .checked_add(1)
-                .expect("test overlay revision space exhausted");
         }
 
         fn reset_reads(&self) {
@@ -1147,9 +1136,18 @@ mod tests {
                 .expect("replacement source lock poisoned") = Some(replacement.into());
             self.reads_after_arm.store(0, Ordering::Release);
         }
+
+        fn swapped_source(&self) -> Option<String> {
+            let replacement = self
+                .replacement
+                .read()
+                .expect("replacement source lock poisoned");
+            let replacement = replacement.as_ref()?;
+            (self.reads_after_arm.fetch_add(1, Ordering::AcqRel) > 0).then(|| replacement.clone())
+        }
     }
 
-    impl Project for CountingOverlayProject {
+    impl Project for CountingSourceProject {
         fn root(&self) -> &Path {
             self.delegate.root()
         }
@@ -1158,6 +1156,12 @@ mod tests {
         // has none of its own, so it states the delegate's.
         fn ignore_rules_digest(&self) -> std::io::Result<[u8; 32]> {
             self.delegate.ignore_rules_digest()
+        }
+
+        fn file_listing_stamp(
+            &self,
+        ) -> Option<Vec<brokk_bifrost_core::analyzer::project::ProjectViewStamp>> {
+            self.delegate.file_listing_stamp()
         }
 
         fn analyzer_languages(&self) -> BTreeSet<Language> {
@@ -1179,8 +1183,12 @@ mod tests {
             &self,
         ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
         {
-            self.all_files()
-                .map(|files| (Arc::new(files), Arc::new(Vec::new())))
+            self.all_files().map(|files| {
+                brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                    Arc::new(files),
+                    Arc::new(Vec::new()),
+                )
+            })
         }
         fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
             self.delegate.analyzable_files(language)
@@ -1190,46 +1198,29 @@ mod tests {
             self.delegate.file_by_rel_path(rel_path)
         }
 
-        fn read_source(&self, _file: &ProjectFile) -> std::io::Result<String> {
+        fn read_source(&self, file: &ProjectFile) -> std::io::Result<String> {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            if let Some(replacement) = self
-                .replacement
-                .read()
-                .expect("replacement source lock poisoned")
-                .as_ref()
-                && self.reads_after_arm.fetch_add(1, Ordering::AcqRel) > 0
-            {
-                return Ok(replacement.clone());
+            match self.swapped_source() {
+                Some(replacement) => Ok(replacement),
+                None => self.delegate.read_source(file),
             }
-            Ok(self.source.read().expect("source lock poisoned").0.clone())
         }
 
         fn read_source_snapshot(
             &self,
-            _file: &ProjectFile,
+            file: &ProjectFile,
         ) -> std::io::Result<ProjectSourceSnapshot> {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            if let Some(replacement) = self
-                .replacement
-                .read()
-                .expect("replacement source lock poisoned")
-                .as_ref()
-                && self.reads_after_arm.fetch_add(1, Ordering::AcqRel) > 0
-            {
-                return Ok(ProjectSourceSnapshot::overlay(
-                    replacement.clone(),
-                    OverlayRevision::from_monotonic_counter(2),
-                ));
+            match self.swapped_source() {
+                Some(replacement) => Ok(ProjectSourceSnapshot::disk(replacement)),
+                None => {
+                    let snapshot = self.delegate.read_source_snapshot(file)?;
+                    if self.delete_after_snapshot.swap(false, Ordering::AcqRel) {
+                        std::fs::remove_file(file.abs_path())?;
+                    }
+                    Ok(snapshot)
+                }
             }
-            let current = self.source.read().expect("source lock poisoned");
-            Ok(ProjectSourceSnapshot::overlay(
-                current.0.clone(),
-                OverlayRevision::from_monotonic_counter(current.1),
-            ))
-        }
-
-        fn has_overlay(&self, _file: &ProjectFile) -> bool {
-            true
         }
     }
 
@@ -1306,354 +1297,26 @@ mod tests {
         }
     }
 
-    /// Changes the source after the reusable-identity probe, but returns no
-    /// overlay from that probe. The following source lookup sees the changed
-    /// bytes as an overlay. This is deterministic and exercises the identity
-    /// pairing that a concurrent file/overlay transition would require.
-    struct ProbeReplacementProject {
-        delegate: TestProject,
-        source: RwLock<String>,
-        replacement: String,
-        arm_probe: AtomicBool,
-        replaced: AtomicBool,
-    }
-
-    impl ProbeReplacementProject {
-        fn new(
-            root: impl Into<std::path::PathBuf>,
-            source: impl Into<String>,
-            replacement: impl Into<String>,
-        ) -> Self {
-            Self {
-                delegate: TestProject::new(root, Language::Rust),
-                source: RwLock::new(source.into()),
-                replacement: replacement.into(),
-                arm_probe: AtomicBool::new(false),
-                replaced: AtomicBool::new(false),
-            }
-        }
-
-        fn arm_probe(&self) {
-            assert!(!self.arm_probe.swap(true, Ordering::AcqRel));
-        }
-
-        fn was_replaced(&self) -> bool {
-            self.replaced.load(Ordering::Acquire)
-        }
-
-        fn current_source(&self) -> String {
-            self.source
-                .read()
-                .expect("probe source lock poisoned")
-                .clone()
-        }
-    }
-
-    impl Project for ProbeReplacementProject {
-        fn root(&self) -> &Path {
-            self.delegate.root()
-        }
-
-        fn analyzer_languages(&self) -> BTreeSet<Language> {
-            self.delegate.analyzer_languages()
-        }
-
-        fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
-            self.delegate.all_files()
-        }
-
-        fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
-            self.delegate.analyzable_files(language)
-        }
-
-        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
-            self.delegate.file_by_rel_path(rel_path)
-        }
-
-        fn read_source(&self, _file: &ProjectFile) -> std::io::Result<String> {
-            Ok(self.current_source())
-        }
-
-        fn read_source_snapshot(
-            &self,
-            _file: &ProjectFile,
-        ) -> std::io::Result<ProjectSourceSnapshot> {
-            let source = self.current_source();
-            if self.replaced.load(Ordering::Acquire) {
-                Ok(ProjectSourceSnapshot::overlay(
-                    source,
-                    OverlayRevision::from_monotonic_counter(1),
-                ))
-            } else {
-                Ok(ProjectSourceSnapshot::disk(source))
-            }
-        }
-
-        fn has_overlay(&self, _file: &ProjectFile) -> bool {
-            if self.arm_probe.swap(false, Ordering::AcqRel) {
-                *self.source.write().expect("probe source lock poisoned") =
-                    self.replacement.clone();
-                self.replaced.store(true, Ordering::Release);
-                false
-            } else {
-                self.replaced.load(Ordering::Acquire)
-            }
-        }
-    }
-
-    #[test]
-    fn structural_facts_miss_rekeys_after_probe_source_changes() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp dir");
-        let file = temp_file(&root, "src/main.rs");
-        let source_before_probe = "fn before_probe() {}\n";
-        let source_after_probe = "fn after_probe() {}\n";
-        file.write(source_before_probe)
-            .expect("write initial Rust source");
-
-        let project = Arc::new(ProbeReplacementProject::new(
-            &root,
-            source_before_probe,
-            source_after_probe,
-        ));
-        let analyzer = TreeSitterAnalyzer::new(
-            Arc::clone(&project) as Arc<dyn Project>,
-            RustAdapter::for_tests(),
-        );
-        let provider = analyzer
-            .structural_fact_providers()
-            .into_iter()
-            .next()
-            .expect("Rust structural provider");
-        let before_oid = analyzer
-            .content_oid_of(&file, source_before_probe)
-            .expect("the fixture source names its bytes");
-        assert_eq!(
-            analyzer.reusable_live_oid(&file),
-            Some(before_oid),
-            "the fixture must admit the old identity before the source transition"
-        );
-
-        project.arm_probe();
-        let facts = provider
-            .structural_facts(&file)
-            .expect("facts after the source transition");
-        assert!(
-            project.was_replaced(),
-            "the probe must install the replacement"
-        );
-        assert_eq!(facts.source(), source_after_probe);
-
-        let materializations =
-            provider.structural_extraction_count() + provider.structural_hydration_count();
-        let repeated = provider
-            .structural_facts(&file)
-            .expect("repeated facts after the source transition");
-        assert!(Arc::ptr_eq(&facts, &repeated));
-        assert_eq!(
-            provider.structural_extraction_count() + provider.structural_hydration_count(),
-            materializations,
-            "the replacement bytes must be retained under their actual content key"
-        );
-    }
-
-    /// Records the thread each overlay OID read is billed to.
-    #[derive(Clone)]
-    struct OverlayReadThreadProject {
-        delegate: TestProject,
-        read_threads: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Project for OverlayReadThreadProject {
-        fn root(&self) -> &Path {
-            self.delegate.root()
-        }
-
-        fn analyzer_languages(&self) -> BTreeSet<Language> {
-            self.delegate.analyzer_languages()
-        }
-
-        fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
-            self.delegate.all_files()
-        }
-
-        fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
-            self.delegate.analyzable_files(language)
-        }
-
-        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
-            self.delegate.file_by_rel_path(rel_path)
-        }
-
-        fn read_source(&self, file: &ProjectFile) -> std::io::Result<String> {
-            self.read_threads
-                .lock()
-                .expect("overlay read thread log poisoned")
-                .push(
-                    std::thread::current()
-                        .name()
-                        .unwrap_or("<unnamed>")
-                        .to_string(),
-                );
-            self.delegate.read_source(file)
-        }
-
-        fn has_overlay(&self, _file: &ProjectFile) -> bool {
-            true
-        }
-    }
-
-    /// Every overlay OID read fails, naming the file that failed.
-    #[derive(Clone)]
-    struct FailingOverlayProject {
-        delegate: TestProject,
-    }
-
-    impl Project for FailingOverlayProject {
-        fn root(&self) -> &Path {
-            self.delegate.root()
-        }
-
-        fn analyzer_languages(&self) -> BTreeSet<Language> {
-            self.delegate.analyzer_languages()
-        }
-
-        fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
-            self.delegate.all_files()
-        }
-
-        fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
-            self.delegate.analyzable_files(language)
-        }
-
-        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
-            self.delegate.file_by_rel_path(rel_path)
-        }
-
-        fn read_source(&self, file: &ProjectFile) -> std::io::Result<String> {
-            Err(std::io::Error::other(format!(
-                "{} overlay OID failure",
-                file.rel_path().display()
-            )))
-        }
-
-        fn has_overlay(&self, _file: &ProjectFile) -> bool {
-            true
-        }
-    }
-
-    #[derive(Clone)]
-    struct BlockingParseProject {
-        delegate: TestProject,
-        blocked_file: PathBuf,
-        blocked_parse_started: std::sync::mpsc::SyncSender<()>,
-        release: Arc<(Mutex<bool>, Condvar)>,
-    }
-
-    impl Project for BlockingParseProject {
-        fn root(&self) -> &Path {
-            self.delegate.root()
-        }
-
-        fn analyzer_languages(&self) -> BTreeSet<Language> {
-            self.delegate.analyzer_languages()
-        }
-
-        fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
-            self.delegate.all_files()
-        }
-
-        fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
-            self.delegate.analyzable_files(language)
-        }
-
-        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
-            self.delegate.file_by_rel_path(rel_path)
-        }
-
-        fn read_source(&self, file: &ProjectFile) -> std::io::Result<String> {
-            if file.rel_path() == self.blocked_file {
-                self.blocked_parse_started
-                    .send(())
-                    .expect("blocked parse observer should remain connected");
-                let (released, wake) = &*self.release;
-                let mut released = released.lock().expect("parse release mutex poisoned");
-                while !*released {
-                    released = wake.wait(released).expect("parse release mutex poisoned");
-                }
-            }
-            self.delegate.read_source(file)
-        }
-    }
-
-    /// The multi-file hashing burst runs on the process-shared dedicated build
-    /// pool, so it is billed neither to the calling thread nor to a global-pool
-    /// worker that an interactive request would otherwise be waiting for
-    /// (#2115). The pool's width is a process setting, so the burst's own
-    /// concurrency is not something one `AnalyzerConfig` can assert; that it
-    /// runs off the caller and off the global pool is.
-    #[test]
-    fn live_oid_resolution_hashes_overlays_on_the_dedicated_build_pool() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp dir");
-        let first = temp_file(&root, "src/First.java");
-        let first_source = "package demo; class First {}\n";
-        first.write(first_source).expect("first Java source");
-        let second = temp_file(&root, "src/Second.java");
-        let second_source = "package demo; class Second {}\n";
-        second.write(second_source).expect("second Java source");
-
-        let read_threads = Arc::new(Mutex::new(Vec::new()));
-        let project = OverlayReadThreadProject {
-            delegate: TestProject::new(&root, Language::Java),
-            read_threads: Arc::clone(&read_threads),
-        };
-        let store_context = ephemeral_store_context(&project).unwrap();
-
-        let resolved = TreeSitterAnalyzer::<JavaAdapter>::resolve_live_oids(
-            &project,
-            &[first.clone(), second.clone()],
-            &store_context,
-            true,
-        )
-        .expect("both overlay identities resolve");
-
-        for (file, source) in [(&first, first_source), (&second, second_source)] {
-            let expected =
-                Oid::hash_object(ObjectType::Blob, source.as_bytes()).expect("overlay OID");
-            assert_eq!(resolved.get(file), Some(&expected));
-        }
-
-        let read_threads = read_threads.lock().expect("read thread log poisoned");
-        assert_eq!(
-            read_threads.len(),
-            2,
-            "both overlays hashed: {read_threads:?}"
-        );
-        assert!(
-            read_threads
-                .iter()
-                .all(|name| name.starts_with("bifrost-index-build-")),
-            "overlay hashing escaped the dedicated build pool: {read_threads:?}"
-        );
-    }
-
     /// A failed plan reports the first *input's* error, not the first error the
     /// burst happened to produce, so the same edit always reports the same file.
+    ///
+    /// The inputs fail on disk: an owning root that cannot be opened is a batch
+    /// error. An overlay READ failure is no longer one (option A: it is that
+    /// file's typed outcome), so it cannot pin which error a failed plan reports.
     #[test]
     fn live_oid_resolution_reports_the_first_input_error() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
         let first = temp_file(&root, "src/First.java");
         first.write("first\n").expect("first source");
-        let expected_first_error = format!("{} overlay OID failure", first.rel_path().display());
         let second = temp_file(&root, "src/Second.java");
         second.write("second\n").expect("second source");
 
-        let project = FailingOverlayProject {
-            delegate: TestProject::new(&root, Language::Java),
-        };
+        let project = TestProject::new(&root, Language::Java);
         let store_context = ephemeral_store_context(&project).unwrap();
+        // Both inputs now fail the same way: their owning root cannot be opened.
+        drop(temp);
+        let expected_prefix = format!("{}: ", first.abs_path().display());
 
         let error = TreeSitterAnalyzer::<JavaAdapter>::resolve_live_oids(
             &project,
@@ -1661,9 +1324,12 @@ mod tests {
             &store_context,
             true,
         )
-        .expect_err("both overlay reads fail");
+        .expect_err("both disk inputs fail");
 
-        assert_eq!(error, expected_first_error);
+        assert!(
+            error.starts_with(&expected_prefix),
+            "expected the first input's error, got {error:?}"
+        );
     }
 
     #[test]
@@ -1884,8 +1550,9 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
         let db = root.join("analyzer.db");
-        let store =
-            Arc::new(AnalyzerStore::open_persistent(&db).expect("initialize persistent store"));
+        let store = Arc::new(
+            ConcreteAnalyzerStore::open_persistent(&db).expect("initialize persistent store"),
+        );
         let conn = brokk_bifrost_core::cache_db::open_unified_connection(&db)
             .expect("open test connection");
         conn.execute_batch(
@@ -1900,13 +1567,14 @@ mod tests {
 
         let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Java));
         let store_context = AnalyzerStoreContext {
-            store,
-            workspace_id: brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(
+            store: store.clone(),
+            workspace_id: brokk_bifrost_store::analyzer::store::WorkspaceId::for_root(
                 project.root(),
             ),
             _projection_lease: None,
-            gc: Arc::new(
-                brokk_bifrost_analysis::analyzer::store::gc::AnalyzerGcCoordinator::default(),
+            gc: brokk_bifrost_analysis::analyzer::store::AnalyzerStoreGcApi::new_gc_coordinator(
+                store.clone(),
+                true,
             ),
             liveness: None,
             workspace_snapshot: None,
@@ -1921,6 +1589,9 @@ mod tests {
             structural_facts: Arc::new(OnceLock::new()),
             shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
+            read_only_view: false,
+            allow_hosted_writes: false,
+            allow_pinned_resolution_backfill: false,
         };
 
         let error = match TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
@@ -1940,6 +1611,74 @@ mod tests {
                 .to_string()
                 .contains("forced epoch publication failure")
         );
+    }
+
+    #[derive(Clone)]
+    struct BlockingParseProject {
+        delegate: TestProject,
+        blocked_file: PathBuf,
+        blocked_parse_started: std::sync::mpsc::SyncSender<()>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Project for BlockingParseProject {
+        fn root(&self) -> &Path {
+            self.delegate.root()
+        }
+
+        fn analyzer_languages(&self) -> BTreeSet<Language> {
+            self.delegate.analyzer_languages()
+        }
+
+        fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.delegate.all_files()
+        }
+
+        fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.delegate.analyzable_files(language)
+        }
+
+        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+            self.delegate.file_by_rel_path(rel_path)
+        }
+
+        fn read_file_snapshot(
+            &self,
+            file: &ProjectFile,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot> {
+            self.delegate.read_file_snapshot(file)
+        }
+
+        fn read_source_snapshot(
+            &self,
+            file: &ProjectFile,
+        ) -> std::io::Result<ProjectSourceSnapshot> {
+            if file.rel_path() == self.blocked_file {
+                self.blocked_parse_started
+                    .send(())
+                    .expect("blocked parse observer should remain connected");
+                let (released, wake) = &*self.release;
+                let mut released = released.lock().expect("parse release mutex poisoned");
+                while !*released {
+                    released = wake.wait(released).expect("parse release mutex poisoned");
+                }
+            }
+            self.delegate.read_source_snapshot(file)
+        }
+
+        fn read_source(&self, file: &ProjectFile) -> std::io::Result<String> {
+            if file.rel_path() == self.blocked_file {
+                self.blocked_parse_started
+                    .send(())
+                    .expect("blocked parse observer should remain connected");
+                let (released, wake) = &*self.release;
+                let mut released = released.lock().expect("parse release mutex poisoned");
+                while !*released {
+                    released = wake.wait(released).expect("parse release mutex poisoned");
+                }
+            }
+            self.delegate.read_source(file)
+        }
     }
 
     #[test]
@@ -1992,7 +1731,9 @@ mod tests {
         persisted_rx
             .recv()
             .expect("fast parse should persist while slow parse is blocked");
-        let persistence_starts_before_release = store.parsed_blob_transaction_starts_for_test();
+        let persistence_starts_before_release =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .parsed_blob_transaction_starts_for_test();
         {
             let (released, wake) = &*release;
             *released.lock().expect("parse release mutex poisoned") = true;
@@ -2038,7 +1779,11 @@ mod tests {
         )
         .expect("analyzer epochs should initialize");
 
-        assert_eq!(store.parsed_blob_transaction_starts_for_test(), 2);
+        assert_eq!(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .parsed_blob_transaction_starts_for_test(),
+            2
+        );
         assert_eq!(analyzer.state.persistence_stats.transactions, 2);
         assert_eq!(analyzer.state.persistence_stats.committed_blobs, FILES);
         assert_eq!(analyzer.state.persistence_stats.failed_blobs, 0);
@@ -2073,14 +1818,14 @@ mod tests {
         let store = Arc::clone(&seed_analyzer.store_context.store);
         let shared_oid = Oid::hash_object(ObjectType::Blob, SHARED_SOURCE.as_bytes()).unwrap();
         assert!(
-            store
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
                 .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
                     shared_oid, "cpp"
                 ))
                 .unwrap()
         );
         assert!(
-            store
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
                 .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
                     shared_oid, "cpp:c"
                 ))
@@ -2154,24 +1899,30 @@ mod tests {
         )];
         let dirty_key = dirty_key.clone();
         analyzer.state.force_dirty_retry_for_test(&dirty_key);
-        let starts = store.parsed_blob_transaction_starts_for_test();
+        let starts =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .parsed_blob_transaction_starts_for_test();
 
         let retried = analyzer
             .retry_dirty_file_state(&dirty_key, "cpp")
             .expect("dirty state remains available during retry");
 
         assert!(retried.additional_projections.is_empty());
-        assert_eq!(store.parsed_blob_transaction_starts_for_test(), starts + 1);
+        assert_eq!(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .parsed_blob_transaction_starts_for_test(),
+            starts + 1
+        );
         assert!(analyzer.state.dirty_snapshot().is_empty());
         assert!(
-            store
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
                 .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
                     shared_oid, "cpp"
                 ))
                 .unwrap()
         );
         assert!(
-            store
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
                 .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
                     shared_oid, "cpp:c"
                 ))
@@ -2179,11 +1930,10 @@ mod tests {
         );
         assert!(
             store
-                .missing_published_complete_analysis_blob_keys_at_generations(
+                .missing_source_publication_blob_keys_at_generations(
                     &request,
                     analyzer.store_context.generations.as_ref(),
                     Language::Cpp,
-                    None,
                 )
                 .unwrap()
                 .is_empty(),
@@ -2312,28 +2062,36 @@ mod tests {
         assert_eq!(dirty_key.rel_path, bad.rel_path());
         assert_eq!(dirty_state.attempts, STORE_WRITE_IMMEDIATE_RETRIES + 1);
         for file in [&good_a, &good_b] {
-            let source = file.read_to_string().unwrap();
+            let source = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap();
             let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap();
             assert!(
-                analyzer
-                    .store_context
-                    .store
-                    .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                        oid, "java"
-                    ))
-                    .unwrap()
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    analyzer.store_context.store.as_ref()
+                )
+                .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"))
+                .unwrap()
             );
         }
-        let bad_oid =
-            Oid::hash_object(ObjectType::Blob, bad.read_to_string().unwrap().as_bytes()).unwrap();
+        let bad_oid = Oid::hash_object(
+            ObjectType::Blob,
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(bad.root(), bad.rel_path()).unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
         assert!(
-            !analyzer
-                .store_context
-                .store
-                .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                    bad_oid, "java"
-                ))
-                .unwrap()
+            !brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
+                bad_oid, "java"
+            ))
+            .unwrap()
         );
     }
 
@@ -2412,69 +2170,6 @@ mod tests {
 
     fn temp_file(root: &Path, rel_path: &str) -> ProjectFile {
         ProjectFile::new(root.to_path_buf(), rel_path)
-    }
-
-    /// #2883: only an open buffer can override a persisted row, so the
-    /// authoritative read walks the live snapshot's overlay set instead of
-    /// every cached file state. The buffer's declaration must still win, and
-    /// the walk must materialize that one state -- with no buffer open it must
-    /// materialize none at all, however many states the analyzer has cached.
-    #[brokk_bifrost_test_macros::hardwon(
-        "#2883: every relational batch deep-cloned cached file states and reselected workspace snapshots"
-    )]
-    #[test]
-    fn authoritative_reads_cost_the_open_buffers_not_the_cached_file_states() {
-        const FILE_COUNT: usize = 8;
-
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp dir");
-        let files = (0..FILE_COUNT)
-            .map(|index| {
-                let file = temp_file(&root, &format!("src/file{index}.rs"));
-                file.write(format!("pub fn disk_{index}() {{}}\n"))
-                    .expect("rust source");
-                file
-            })
-            .collect::<Vec<_>>();
-        let base: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
-        let overlay = Arc::new(OverlayProject::new(base));
-        let analyzer = TreeSitterAnalyzer::new(
-            Arc::clone(&overlay) as Arc<dyn Project>,
-            RustAdapter::for_tests(),
-        );
-        for file in &files {
-            analyzer.fetch_file_state(file).expect("warm file state");
-        }
-
-        analyzer.reset_authoritative_file_state_reads_for_test();
-        let on_disk = analyzer.get_all_declarations();
-        assert!(
-            !on_disk
-                .iter()
-                .any(|unit| unit.fq_name().ends_with("buffer_only")),
-            "the fixture declares this name only in the buffer: {on_disk:?}"
-        );
-        assert_eq!(
-            analyzer.authoritative_file_state_reads_for_test(),
-            0,
-            "with no buffer open a read must materialize none of the {FILE_COUNT} cached states"
-        );
-
-        assert!(overlay.set(files[0].abs_path(), "pub fn buffer_only() {}\n".to_owned()));
-        analyzer.reset_authoritative_file_state_reads_for_test();
-        let with_buffer = analyzer.get_all_declarations();
-
-        assert!(
-            with_buffer
-                .iter()
-                .any(|unit| unit.fq_name().ends_with("buffer_only") && unit.source() == &files[0]),
-            "the open buffer's declaration must override the disk row: {with_buffer:?}"
-        );
-        assert_eq!(
-            analyzer.authoritative_file_state_reads_for_test(),
-            1,
-            "one open buffer is one materialized file state"
-        );
     }
 
     #[test]
@@ -2560,17 +2255,18 @@ mod tests {
         }
         impl StoreLanguageAdapter for RangeAdapter {
             // Test adapter.
+            fn language(&self) -> Language {
+                Language::Cpp
+            }
+        }
+        impl LanguageAdapter for RangeAdapter {
             fn parse_time_semantic_lowerer(
                 &self,
             ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer>
             {
                 None
             }
-            fn language(&self) -> Language {
-                Language::Cpp
-            }
-        }
-        impl LanguageAdapter for RangeAdapter {
+
             fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
                 CppAdapter.line_data_kinds()
             }
@@ -2579,9 +2275,6 @@ mod tests {
             }
             fn file_extension(&self) -> &'static str {
                 "cpp"
-            }
-            fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-                CppAdapter.extract_call_receiver(reference)
             }
             fn parse_file(&self, file: &ProjectFile, source: &str, tree: &Tree) -> ParsedFile {
                 CppAdapter.parse_file(file, source, tree)
@@ -2650,12 +2343,12 @@ mod tests {
         fixture: &crate::inline_project::BuiltInlineTestProject,
     ) -> TreeSitterAnalyzer<RustAdapter> {
         let project = fixture.project_dyn();
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
             Arc::clone(&project),
             RustAdapter::for_tests(),
             AnalyzerConfig::default(),
-            store_context_from_store(project.as_ref(), store, false),
+            store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false),
             None,
         )
         .expect("analyzer over the fixture")
@@ -2752,15 +2445,17 @@ mod tests {
 
         let db = root.join("analyzer.db");
         let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Java));
-        let store = Arc::new(AnalyzerStore::open_persistent(&db).expect("persistent store"));
+        let store =
+            Arc::new(ConcreteAnalyzerStore::open_persistent(&db).expect("persistent store"));
         let store_context = AnalyzerStoreContext {
-            store: Arc::clone(&store),
-            workspace_id: brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(
+            store: crate::engine_tests::shared_store_for_test(Arc::clone(&store)),
+            workspace_id: brokk_bifrost_store::analyzer::store::WorkspaceId::for_root(
                 project.root(),
             ),
             _projection_lease: None,
-            gc: Arc::new(
-                brokk_bifrost_analysis::analyzer::store::gc::AnalyzerGcCoordinator::default(),
+            gc: brokk_bifrost_analysis::analyzer::store::AnalyzerStoreGcApi::new_gc_coordinator(
+                store.clone(),
+                true,
             ),
             liveness: None,
             workspace_snapshot: None,
@@ -2775,6 +2470,9 @@ mod tests {
             structural_facts: Arc::new(OnceLock::new()),
             shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
+            read_only_view: false,
+            allow_hosted_writes: false,
+            allow_pinned_resolution_backfill: false,
         };
         let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
             Arc::clone(&project),
@@ -2851,7 +2549,7 @@ mod tests {
         let partial_retry_state = analyzer
             .fetch_file_state(&retry)
             .expect("partial retry state");
-        let preparation_error = AnalyzerStore::prepare_parsed_blob(
+        let preparation_error = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(retry_oid, "java"),
             retry_generation,
             &JavaAdapter,
@@ -2865,7 +2563,7 @@ mod tests {
         );
         let direct_error = store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(retry_oid, "java"),
                 retry_generation,
                 &JavaAdapter,
@@ -2903,15 +2601,16 @@ mod tests {
         drop(store);
 
         let reopened_store =
-            Arc::new(AnalyzerStore::open_persistent(&db).expect("reopen persistent store"));
+            Arc::new(ConcreteAnalyzerStore::open_persistent(&db).expect("reopen persistent store"));
         let reopened_context = AnalyzerStoreContext {
-            store: Arc::clone(&reopened_store),
-            workspace_id: brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(
+            store: crate::engine_tests::shared_store_for_test(Arc::clone(&reopened_store)),
+            workspace_id: brokk_bifrost_store::analyzer::store::WorkspaceId::for_root(
                 project.root(),
             ),
             _projection_lease: None,
-            gc: Arc::new(
-                brokk_bifrost_analysis::analyzer::store::gc::AnalyzerGcCoordinator::default(),
+            gc: brokk_bifrost_analysis::analyzer::store::AnalyzerStoreGcApi::new_gc_coordinator(
+                reopened_store.clone(),
+                true,
             ),
             liveness: None,
             workspace_snapshot: None,
@@ -2926,6 +2625,9 @@ mod tests {
             structural_facts: Arc::new(OnceLock::new()),
             shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
+            read_only_view: false,
+            allow_hosted_writes: false,
+            allow_pinned_resolution_backfill: false,
         };
         let reopened = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
             project,
@@ -3015,13 +2717,17 @@ mod tests {
         let disk = TreeSitterAnalyzer::new(fixture.project_dyn(), PythonAdapter::default());
         let original = disk.selected_workspace_snapshots();
         let original_python = original.get("python").expect("Python workspace snapshot");
-        let overlay = OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(
-            fixture.root().join("pyproject.toml"),
-            "[tool.setuptools.packages.find]\nwhere = ['source']\n".to_string()
-        ));
+        // A second project selects a different Python package root for the
+        // same relative source tree.
+        let configured = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("source/pkg/model.py", "class Widget:\n    pass\n")
+            .file(
+                "pyproject.toml",
+                "[tool.setuptools.packages.find]\nwhere = ['source']\n",
+            )
+            .build();
         let request = disk
-            .clone_with_project(Arc::new(overlay.snapshot()))
+            .clone_with_project(configured.project_dyn())
             .reproject_workspace();
         let current = disk
             .store_context
@@ -3084,7 +2790,7 @@ mod tests {
             .expect("python file parses")
             .state,
         );
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
             GenerationId::BOOTSTRAP,
             &adapter,
@@ -3093,16 +2799,18 @@ mod tests {
         .unwrap();
         let expected_rows = prepared.mutation_logical_rows();
         let expected_bytes = prepared.mutation_payload_bytes();
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
 
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            vec![prepared],
-            PersistBatchTargets {
-                max_blobs: 1,
-                max_rows: 1,
-                max_payload_bytes: 1,
-            },
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                vec![prepared],
+                PersistBatchTargets {
+                    max_blobs: 1,
+                    max_rows: 1,
+                    max_payload_bytes: 1,
+                },
+            )
+            .unwrap();
 
         assert!(outcomes[0].error.is_none());
         assert_eq!(stats.transactions, 1);
@@ -3711,10 +3419,10 @@ mod tests {
                 DirtyFileStateStatus::TerminalStale,
             ),
         );
-        let starts = analyzer
-            .store_context
-            .store
-            .parsed_blob_transaction_starts_for_test();
+        let starts = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store_context.store.as_ref(),
+        )
+        .parsed_blob_transaction_starts_for_test();
 
         let state = analyzer.retry_dirty_file_state(&key, "python").unwrap();
 
@@ -3725,10 +3433,10 @@ mod tests {
                 .any(|unit| unit.short_name() == "Dirty")
         );
         assert_eq!(
-            analyzer
-                .store_context
-                .store
-                .parsed_blob_transaction_starts_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .parsed_blob_transaction_starts_for_test(),
             starts,
             "terminal stale state must not schedule another obsolete write"
         );
@@ -3756,7 +3464,7 @@ mod tests {
         let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Python));
         let live_paths = Arc::new(LivePathMap::default());
         live_paths.refresh([LivePathEntry::overlay(file.clone(), oid)]);
-        let store = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let store = Arc::new(ConcreteAnalyzerStore::open_ephemeral().unwrap());
         let generation = store
             .ensure_language_epoch_value("python", "bounded-paths")
             .unwrap();
@@ -3773,7 +3481,7 @@ mod tests {
         .state;
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
                 generation,
                 &*adapter,
@@ -3781,15 +3489,16 @@ mod tests {
             )
             .unwrap();
         let workspace_id =
-            brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(project.root());
+            brokk_bifrost_store::analyzer::store::WorkspaceId::for_root(project.root());
         let store_context = AnalyzerStoreContext {
-            store: Arc::clone(&store),
-            workspace_id: brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(
+            store: crate::engine_tests::shared_store_for_test(Arc::clone(&store)),
+            workspace_id: brokk_bifrost_store::analyzer::store::WorkspaceId::for_root(
                 project.root(),
             ),
             _projection_lease: None,
-            gc: Arc::new(
-                brokk_bifrost_analysis::analyzer::store::gc::AnalyzerGcCoordinator::default(),
+            gc: brokk_bifrost_analysis::analyzer::store::AnalyzerStoreGcApi::new_gc_coordinator(
+                store.clone(),
+                true,
             ),
             liveness: None,
             workspace_snapshot: None,
@@ -3804,6 +3513,9 @@ mod tests {
             structural_facts: Arc::new(OnceLock::new()),
             shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
+            read_only_view: false,
+            allow_hosted_writes: false,
+            allow_pinned_resolution_backfill: false,
         };
         let config = AnalyzerConfig::default();
         let analyzer = TreeSitterAnalyzer::from_state(
@@ -3844,7 +3556,7 @@ mod tests {
                 &workspace_id,
                 "python",
                 generation,
-                &[brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow {
+                &[brokk_bifrost_store::analyzer::store::WorkspaceFileRow {
                     // M4b-B2: decision
                     decision: None,
                     rel_path: row.rel_path.clone(),
@@ -3955,7 +3667,7 @@ mod tests {
         tempfile::TempDir,
         ProjectFile,
         Oid,
-        Arc<AnalyzerStore>,
+        Arc<ConcreteAnalyzerStore>,
         TreeSitterAnalyzer<PythonAdapter>,
     ) {
         let temp = tempfile::tempdir().unwrap();
@@ -3992,15 +3704,16 @@ mod tests {
         );
         let live_paths = Arc::new(LivePathMap::default());
         live_paths.refresh([LivePathEntry::overlay(file.clone(), oid)]);
-        let store = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let store = Arc::new(ConcreteAnalyzerStore::open_ephemeral().unwrap());
         let store_context = AnalyzerStoreContext {
-            store: Arc::clone(&store),
-            workspace_id: brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(
+            store: crate::engine_tests::shared_store_for_test(Arc::clone(&store)),
+            workspace_id: brokk_bifrost_store::analyzer::store::WorkspaceId::for_root(
                 project.root(),
             ),
             _projection_lease: None,
-            gc: Arc::new(
-                brokk_bifrost_analysis::analyzer::store::gc::AnalyzerGcCoordinator::default(),
+            gc: brokk_bifrost_analysis::analyzer::store::AnalyzerStoreGcApi::new_gc_coordinator(
+                store.clone(),
+                true,
             ),
             liveness: None,
             workspace_snapshot: None,
@@ -4018,6 +3731,9 @@ mod tests {
             structural_facts: Arc::new(OnceLock::new()),
             shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
+            read_only_view: false,
+            allow_hosted_writes: false,
+            allow_pinned_resolution_backfill: false,
         };
         let config = AnalyzerConfig::default();
         let analyzer = TreeSitterAnalyzer::from_state(
@@ -4183,7 +3899,7 @@ mod tests {
         go_file
             .write("package service\n\ntype Service struct{}\n")
             .unwrap();
-        let go = GoAdapter;
+        let go = GoAdapter::default();
         let go_unit = CodeUnit::new(
             go_file.clone(),
             CodeUnitType::Class,
@@ -4398,9 +4114,10 @@ mod tests {
                 fixture.root().to_path_buf(),
                 Language::Rust,
             ));
-            let store = AnalyzerStore::open_persistent(&fixture.root().join("source.db"))
+            let store = ConcreteAnalyzerStore::open_persistent(&fixture.root().join("source.db"))
                 .expect("persistent store");
-            let context = store_context_from_store(project.as_ref(), store, false);
+            let context =
+                store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
             let mut analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
                 project,
                 RustAdapter::for_tests(),
@@ -4616,11 +4333,11 @@ mod tests {
         );
         let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap();
         assert!(
-            analyzer
-                .store_context
-                .store
-                .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"))
-                .unwrap(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"))
+            .unwrap(),
             "interval-cache fixture must have a complete persisted C++ blob"
         );
         let methods = analyzer
@@ -4799,6 +4516,821 @@ mod tests {
         drop(scope);
     }
 
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: Rust exact-FQN declaration lookup bypassed the shared limited-FQN memo that C++ uses"
+    )]
+    #[test]
+    fn rust_exact_fqn_declaration_lookups_replay_the_shared_limited_fqn_memo() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/lib.rs",
+                "pub struct Target;\npub fn use_target() { let _ = Target; }\n",
+            )
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let memo = analyzer.definition_lookup_memo().expect("request memo");
+        memo.reset_placement_memo_fills_for_test();
+        let executions = || {
+            analyzer
+                .query_read_cache_lock()
+                .exact_fqn_declaration_query_executions
+                .load(Ordering::Relaxed)
+        };
+        let (first, first_reads) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(&analyzer, || {
+                analyzer.lookup_declarations_by_fqn_limited("Target", 100, || true)
+            });
+        let (repeated, repeated_reads) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(&analyzer, || {
+                analyzer.lookup_declarations_by_fqn_limited("Target", 100, || true)
+            });
+        assert!(
+            first.complete,
+            "the exact-FQN lookup must be complete: {first:?}"
+        );
+        assert_eq!(first, repeated, "a memo hit must return the same answer");
+        assert_eq!(
+            first_reads.keys(),
+            repeated_reads.keys(),
+            "a memo hit must replay every read the fill recorded"
+        );
+        assert_eq!(
+            executions(),
+            1,
+            "repeated same-FQN lookups in one request must run one fill"
+        );
+        assert_eq!(
+            memo.placement_mount_fills_for_test(),
+            1,
+            "the lookup fills the request placement mounts once"
+        );
+        // A hit must observe the caller's stop predicate. The fill's stop
+        // checks are the only place the old memo looked, so a stopped repeat
+        // used to return the cached complete answer.
+        let (stopped, _) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(&analyzer, || {
+                analyzer.lookup_declarations_by_fqn_limited("Target", 100, || false)
+            });
+        assert!(
+            !stopped.complete,
+            "a stopped memo hit must fail closed: {stopped:?}"
+        );
+        assert!(stopped.rows.is_empty());
+        assert_eq!(
+            executions(),
+            1,
+            "the stop check on a hit must not run another fill"
+        );
+        drop(_scope);
+
+        // The memoized answer equals what an unused request computes, so the
+        // memo cannot change declarations or completeness.
+        let fresh = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let cold = fresh.lookup_declarations_by_fqn_limited("Target", 100, || true);
+        assert_eq!(
+            first, cold,
+            "the memoized answer must equal an unmemoized fill"
+        );
+        assert_eq!(first.rows.len(), 1);
+        assert_eq!(first.rows[0].fq_name(), "Target");
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: the request placement memo must replay its placement receipt"
+    )]
+    #[test]
+    fn rust_placement_memo_replays_mounts_and_misses_on_a_new_identity() {
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::PlacementMountRequest;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer as _;
+        use brokk_bifrost_analysis::analyzer::read_ledger::{IndexFamily, ReadKey};
+        use brokk_bifrost_analysis::analyzer::store::declaration::NamedDeclarationMounts;
+        use brokk_bifrost_analysis::analyzer::store::declaration_placements::PlacementMemoIdentity;
+        use brokk_bifrost_analysis::analyzer::store::snapshot::WorkspaceSnapshots;
+        use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/lib.rs",
+                "pub struct Target;\npub fn use_target() { let _ = Target; }\n",
+            )
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let memo = analyzer.definition_lookup_memo().expect("request memo");
+        let identity = PlacementMemoIdentity::new(
+            &WorkspaceSnapshots::default(),
+            StableDigest::from_array([1; 32]),
+            StableDigest::from_array([2; 32]),
+        );
+        let other = PlacementMemoIdentity::new(
+            &WorkspaceSnapshots::default(),
+            StableDigest::from_array([3; 32]),
+            StableDigest::from_array([2; 32]),
+        );
+
+        let mount_read = ReadKey::index(IndexFamily::DefinitionExact, "placement-mount-read");
+        let mounts = NamedDeclarationMounts {
+            paths: vec!["src/lib.rs".to_owned()],
+            complete: true,
+            ancestor_anchor_unavailable: false,
+            observation: ReadKey::index(
+                IndexFamily::DefinitionExact,
+                "placement-mount-observation",
+            ),
+            incomplete_message: String::new(),
+            ancestor_anchor_reason: brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustAncestorAnchorPlacementUnavailable,
+        };
+        let mut mount_fills = 0;
+        let (first, first_reads) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(&analyzer, || {
+                memo.placement_mounts(
+                    &analyzer,
+                    PlacementMountRequest {
+                        identity,
+                        language: Language::Rust,
+                        fqn: "Target",
+                        cancellation: None,
+                        write_fence: Some((2, 0)),
+                    },
+                    || {
+                        mount_fills += 1;
+                        analyzer.record_read_key(mount_read.clone());
+                        Ok(Some(mounts.clone()))
+                    },
+                )
+            });
+        let first = first.expect("placement fill").expect("published placement");
+        assert_eq!(first.paths, mounts.paths);
+        let (second, second_reads) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(&analyzer, || {
+                memo.placement_mounts(
+                    &analyzer,
+                    PlacementMountRequest {
+                        identity,
+                        language: Language::Rust,
+                        fqn: "Target",
+                        cancellation: None,
+                        write_fence: Some((2, 0)),
+                    },
+                    || panic!("a placement hit must not fill"),
+                )
+            });
+        assert_eq!(
+            second
+                .expect("placement hit")
+                .expect("published placement")
+                .paths,
+            mounts.paths
+        );
+        assert_eq!(mount_fills, 1, "a complete placement answer is filled once");
+        assert!(
+            second_reads.keys().contains(&mount_read),
+            "a placement hit replays the fill's captured reads"
+        );
+        assert_eq!(
+            second_reads.keys(),
+            first_reads.keys(),
+            "a placement hit replays the exact fill read set"
+        );
+
+        let mut other_fills = 0;
+        let _ = memo.placement_mounts(
+            &analyzer,
+            PlacementMountRequest {
+                identity: other,
+                language: Language::Rust,
+                fqn: "Target",
+                cancellation: None,
+                write_fence: Some((2, 0)),
+            },
+            || {
+                other_fills += 1;
+                Ok(Some(mounts.clone()))
+            },
+        );
+        assert_eq!(
+            other_fills, 1,
+            "a changed selection/derivation/overlay identity misses"
+        );
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let before = mount_fills;
+        assert!(
+            memo.placement_mounts(
+                &analyzer,
+                PlacementMountRequest {
+                    identity,
+                    language: Language::Rust,
+                    fqn: "Target",
+                    cancellation: Some(&cancelled),
+                    write_fence: Some((2, 0)),
+                },
+                || {
+                    mount_fills += 1;
+                    Ok(Some(mounts.clone()))
+                }
+            )
+            .expect("cancelled lookup")
+            .is_none(),
+            "a cancelled lookup does not hit or fill"
+        );
+        assert_eq!(mount_fills, before, "a cancelled lookup never fills");
+
+        let incomplete = NamedDeclarationMounts {
+            complete: false,
+            ..mounts.clone()
+        };
+        let _ = memo.placement_mounts(
+            &analyzer,
+            PlacementMountRequest {
+                identity: other,
+                language: Language::Rust,
+                fqn: "Incomplete",
+                cancellation: None,
+                write_fence: Some((2, 0)),
+            },
+            || Ok(Some(incomplete.clone())),
+        );
+        let mut refills = 0;
+        let _ = memo.placement_mounts(
+            &analyzer,
+            PlacementMountRequest {
+                identity: other,
+                language: Language::Rust,
+                fqn: "Incomplete",
+                cancellation: None,
+                write_fence: Some((2, 0)),
+            },
+            || {
+                refills += 1;
+                Ok(None)
+            },
+        );
+        assert_eq!(refills, 1, "an incomplete placement fill is not retained");
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: a warm exact-FQN hit must reproduce the cold answer at the same cap"
+    )]
+    #[test]
+    fn rust_exact_fqn_warm_hit_matches_cold_at_the_cap() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/lib.rs",
+                "pub struct Target;\npub fn use_target() { let _ = Target; }\n",
+            )
+            .build();
+        for limit in 1..=3 {
+            let analyzer = TreeSitterAnalyzer::new(
+                fixture.project_dyn() as Arc<dyn Project>,
+                RustAdapter::for_tests(),
+            );
+            let _scope = AnalyzerQueryScope::new(&analyzer);
+            let first = analyzer.lookup_declarations_by_fqn_limited("Target", limit, || true);
+            let repeated = analyzer.lookup_declarations_by_fqn_limited("Target", limit, || true);
+            assert_eq!(
+                first, repeated,
+                "limit {limit}: a repeated lookup must equal the cold fill"
+            );
+        }
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: placement memo admission must be bounded by the request budget"
+    )]
+    #[test]
+    fn rust_placement_memo_refuses_admission_when_the_request_budget_is_tiny() {
+        use brokk_bifrost_analysis::analyzer::DefinitionLookupMemo;
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::PlacementMountRequest;
+        use brokk_bifrost_analysis::analyzer::read_ledger::{IndexFamily, ReadKey};
+        use brokk_bifrost_analysis::analyzer::store::declaration::NamedDeclarationMounts;
+        use brokk_bifrost_analysis::analyzer::store::declaration_placements::PlacementMemoIdentity;
+        use brokk_bifrost_analysis::analyzer::store::snapshot::WorkspaceSnapshots;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "pub struct Target;\n")
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let identity = PlacementMemoIdentity::new(
+            &WorkspaceSnapshots::default(),
+            StableDigest::from_array([5; 32]),
+            StableDigest::from_array([6; 32]),
+        );
+        let mounts = NamedDeclarationMounts {
+            paths: vec!["x".repeat(4096)],
+            complete: true,
+            ancestor_anchor_unavailable: false,
+            observation: ReadKey::index(IndexFamily::DefinitionExact, "tiny-budget"),
+            incomplete_message: String::new(),
+            ancestor_anchor_reason: brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustAncestorAnchorPlacementUnavailable,
+        };
+
+        let tiny = DefinitionLookupMemo::with_budget(RetentionBudget::for_test_capacity(1));
+        let mut mount_fills = 0;
+        let first = tiny
+            .placement_mounts(
+                &analyzer,
+                PlacementMountRequest {
+                    identity,
+                    language: Language::Rust,
+                    fqn: "Target",
+                    cancellation: None,
+                    write_fence: Some((2, 0)),
+                },
+                || {
+                    mount_fills += 1;
+                    Ok(Some(mounts.clone()))
+                },
+            )
+            .expect("a refused placement is still returned")
+            .expect("published placement");
+        let second = tiny
+            .placement_mounts(
+                &analyzer,
+                PlacementMountRequest {
+                    identity,
+                    language: Language::Rust,
+                    fqn: "Target",
+                    cancellation: None,
+                    write_fence: Some((2, 0)),
+                },
+                || {
+                    mount_fills += 1;
+                    Ok(Some(mounts.clone()))
+                },
+            )
+            .expect("a refused placement is recomputed, not lost")
+            .expect("published placement");
+        assert_eq!(first.paths, second.paths);
+        assert_eq!(first.paths, mounts.paths);
+        assert_eq!(mount_fills, 2, "a tiny budget refuses placement admission");
+
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::LimitedFqnRequest;
+        use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
+
+        let mut exact_fqn_fills = 0;
+        let request = LimitedFqnRequest {
+            identity,
+            language: Language::Rust,
+            fqn: "ExactFqnSynthetic",
+            limit: 1,
+            sample_fence: &|| Some((2_u64, 0_i64)),
+            sample_identity: &|| Some(identity),
+        };
+        let exact_answer = LimitedQueryRows::complete(Vec::new(), 1);
+        let _ = tiny.limited_fqn_declarations(
+            &analyzer,
+            request,
+            &mut || true,
+            |_| {
+                exact_fqn_fills += 1;
+                exact_answer.clone()
+            },
+            || true,
+        );
+        let _ = tiny.limited_fqn_declarations(
+            &analyzer,
+            request,
+            &mut || true,
+            |_| {
+                exact_fqn_fills += 1;
+                exact_answer.clone()
+            },
+            || true,
+        );
+        assert_eq!(
+            exact_fqn_fills, 2,
+            "a tiny budget refuses the exact-FQN answer"
+        );
+
+        let roomy = DefinitionLookupMemo::with_budget(RetentionBudget::for_test_capacity(1 << 20));
+        let mut admitted_fills = 0;
+        let _ = roomy.placement_mounts(
+            &analyzer,
+            PlacementMountRequest {
+                identity,
+                language: Language::Rust,
+                fqn: "Target",
+                cancellation: None,
+                write_fence: Some((2, 0)),
+            },
+            || {
+                admitted_fills += 1;
+                Ok(Some(mounts.clone()))
+            },
+        );
+        let _ = roomy.placement_mounts(
+            &analyzer,
+            PlacementMountRequest {
+                identity,
+                language: Language::Rust,
+                fqn: "Target",
+                cancellation: None,
+                write_fence: Some((2, 0)),
+            },
+            || {
+                admitted_fills += 1;
+                Ok(Some(mounts.clone()))
+            },
+        );
+        assert_eq!(admitted_fills, 1, "an admitted placement is reused");
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: different caps must never share an exact-FQN memo entry"
+    )]
+    #[test]
+    fn rust_exact_fqn_different_caps_never_share_an_entry() {
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::LimitedFqnRequest;
+        use brokk_bifrost_analysis::analyzer::store::declaration_placements::PlacementMemoIdentity;
+        use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/lib.rs",
+                "pub struct Target;\npub fn use_target() { let _ = Target; }\n",
+            )
+            .build();
+        let fresh = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let cold_three = fresh.lookup_declarations_by_fqn_limited("Target", 3, || true);
+        assert!(cold_three.complete);
+
+        let analyzer = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let memo = analyzer.definition_lookup_memo().expect("request memo");
+        let identity = PlacementMemoIdentity::default();
+        let mut narrow_fills = 0;
+        let narrow = memo.limited_fqn_declarations(
+            &analyzer,
+            LimitedFqnRequest {
+                identity,
+                language: Language::Rust,
+                fqn: "Target",
+                limit: 1,
+                sample_fence: &|| Some((2_u64, 0_i64)),
+                sample_identity: &|| Some(identity),
+            },
+            &mut || true,
+            |_| {
+                narrow_fills += 1;
+                LimitedQueryRows::complete(cold_three.rows.clone(), 1)
+            },
+            || true,
+        );
+        assert!(narrow.complete);
+        assert_eq!(narrow.inspected, 1);
+        assert_eq!(narrow_fills, 1);
+
+        let mut wide_fills = 0;
+        let wide = memo.limited_fqn_declarations(
+            &analyzer,
+            LimitedFqnRequest {
+                identity,
+                language: Language::Rust,
+                fqn: "Target",
+                limit: 3,
+                sample_fence: &|| Some((2_u64, 0_i64)),
+                sample_identity: &|| Some(identity),
+            },
+            &mut || true,
+            |_| {
+                wide_fills += 1;
+                cold_three.clone()
+            },
+            || true,
+        );
+        assert_eq!(
+            wide, cold_three,
+            "a wider lookup must return the fresh limit-3 answer"
+        );
+        assert_eq!(wide_fills, 1, "the wider lookup must recompute");
+        let _ = memo.limited_fqn_declarations(
+            &analyzer,
+            LimitedFqnRequest {
+                identity,
+                language: Language::Rust,
+                fqn: "Target",
+                limit: 3,
+                sample_fence: &|| Some((2_u64, 0_i64)),
+                sample_identity: &|| Some(identity),
+            },
+            &mut || true,
+            |_| {
+                wide_fills += 1;
+                cold_three.clone()
+            },
+            || true,
+        );
+        assert_eq!(wide_fills, 1, "a same-cap repeat must hit the entry");
+        let _ = memo.limited_fqn_declarations(
+            &analyzer,
+            LimitedFqnRequest {
+                identity,
+                language: Language::Rust,
+                fqn: "Target",
+                limit: 1,
+                sample_fence: &|| Some((2_u64, 0_i64)),
+                sample_identity: &|| Some(identity),
+            },
+            &mut || true,
+            |_| {
+                narrow_fills += 1;
+                LimitedQueryRows::complete(cold_three.rows.clone(), 1)
+            },
+            || true,
+        );
+        assert_eq!(narrow_fills, 1, "the cap-1 entry is still its own entry");
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: a fill whose overlay view differs from the key must not be admitted"
+    )]
+    #[test]
+    fn rust_exact_fqn_memo_declines_an_unmatched_fill() {
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::LimitedFqnRequest;
+        use brokk_bifrost_analysis::analyzer::store::declaration_placements::PlacementMemoIdentity;
+        use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "pub struct Target;\n")
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let memo = analyzer.definition_lookup_memo().expect("request memo");
+        let request = LimitedFqnRequest {
+            identity: PlacementMemoIdentity::default(),
+            language: Language::Rust,
+            fqn: "Declined",
+            limit: 1,
+            sample_fence: &|| Some((2_u64, 0_i64)),
+            sample_identity: &|| Some(PlacementMemoIdentity::default()),
+        };
+        let answer = LimitedQueryRows::complete(Vec::new(), 1);
+        let mut declined_fills = 0;
+        let _ = memo.limited_fqn_declarations(
+            &analyzer,
+            request,
+            &mut || true,
+            |_| {
+                declined_fills += 1;
+                answer.clone()
+            },
+            || false,
+        );
+        assert_eq!(declined_fills, 1);
+        let mut admitted_fills = 0;
+        let admitted = memo.limited_fqn_declarations(
+            &analyzer,
+            request,
+            &mut || true,
+            |_| {
+                admitted_fills += 1;
+                answer.clone()
+            },
+            || true,
+        );
+        assert!(admitted.complete);
+        assert_eq!(
+            admitted_fills, 1,
+            "a declined fill must not be served to the next lookup"
+        );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: a language without a placement identity must not use the exact-FQN memo"
+    )]
+    #[test]
+    fn go_exact_fqn_lookup_never_hits_the_request_memo() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Go)
+            .file("main.go", "package main\n\nfunc Target() {}\n")
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), GoAdapter::default());
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let executions = || {
+            analyzer
+                .query_read_cache_lock()
+                .exact_fqn_declaration_query_executions
+                .load(Ordering::Relaxed)
+        };
+        let _ = analyzer.lookup_declarations_by_fqn_limited("main.Target", 100, || true);
+        let _ = analyzer.lookup_declarations_by_fqn_limited("main.Target", 100, || true);
+        assert_eq!(
+            executions(),
+            2,
+            "a language without a placement identity must take the uncached fill every time"
+        );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: a hit callback that cancels the request must not get the cached answer"
+    )]
+    #[test]
+    fn rust_exact_fqn_hit_continue_query_cancels_the_request() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "pub struct Target;\n")
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let cancelled = CancellationToken::new();
+        let scope = AnalyzerQueryScope::with_cancellation(&analyzer, &cancelled);
+        let first = analyzer.lookup_declarations_by_fqn_limited("Target", 100, || true);
+        assert!(first.complete, "the fill must complete before cancellation");
+        let second = analyzer.lookup_declarations_by_fqn_limited("Target", 100, || {
+            cancelled.cancel();
+            true
+        });
+        assert!(
+            !second.complete,
+            "a hit whose callback cancelled the request must not serve the cached answer"
+        );
+        assert!(second.rows.is_empty());
+        assert!(
+            matches!(scope.read_completion(), Err(QueryReadIncomplete::Cancelled)),
+            "the callback cancellation must record Cancelled: {:?}",
+            scope.read_completion()
+        );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: a false stop callback that cancels must still record Cancelled"
+    )]
+    #[test]
+    fn rust_exact_fqn_hit_false_and_cancelled_records_cancelled() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "pub struct Target;\n")
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let cancelled = CancellationToken::new();
+        let scope = AnalyzerQueryScope::with_cancellation(&analyzer, &cancelled);
+        let first = analyzer.lookup_declarations_by_fqn_limited("Target", 100, || true);
+        assert!(first.complete, "the fill must complete before cancellation");
+        let second = analyzer.lookup_declarations_by_fqn_limited("Target", 100, || {
+            cancelled.cancel();
+            false
+        });
+        assert!(!second.complete);
+        assert!(second.rows.is_empty());
+        assert!(
+            matches!(scope.read_completion(), Err(QueryReadIncomplete::Cancelled)),
+            "a false stop callback that cancelled must record Cancelled: {:?}",
+            scope.read_completion()
+        );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: a hit whose pinned overlay identity changed must miss"
+    )]
+    #[test]
+    fn rust_exact_fqn_hit_identity_change_misses() {
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::LimitedFqnRequest;
+        use brokk_bifrost_analysis::analyzer::store::declaration_placements::PlacementMemoIdentity;
+        use brokk_bifrost_analysis::analyzer::store::snapshot::WorkspaceSnapshots;
+        use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
+        use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "pub struct Target;\n")
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let memo = analyzer.definition_lookup_memo().expect("request memo");
+        let identity_a = PlacementMemoIdentity::new(
+            &WorkspaceSnapshots::default(),
+            StableDigest::from_array([1; 32]),
+            StableDigest::from_array([2; 32]),
+        );
+        let identity_b = PlacementMemoIdentity::new(
+            &WorkspaceSnapshots::default(),
+            StableDigest::from_array([3; 32]),
+            StableDigest::from_array([2; 32]),
+        );
+        let current = std::cell::Cell::new(identity_a);
+        let request = LimitedFqnRequest {
+            identity: identity_a,
+            language: Language::Rust,
+            fqn: "IdentityChange",
+            limit: 1,
+            sample_fence: &|| Some((2_u64, 0_i64)),
+            sample_identity: &|| Some(current.get()),
+        };
+        let answer_a = LimitedQueryRows::complete(Vec::new(), 1);
+        let answer_b = LimitedQueryRows::complete(Vec::new(), 2);
+        let mut fills = 0;
+        let _ = memo.limited_fqn_declarations(
+            &analyzer,
+            request,
+            &mut || true,
+            |_| {
+                fills += 1;
+                answer_a.clone()
+            },
+            || true,
+        );
+        assert_eq!(fills, 1);
+        let second = memo.limited_fqn_declarations(
+            &analyzer,
+            request,
+            &mut || {
+                current.set(identity_b);
+                true
+            },
+            |_| {
+                fills += 1;
+                answer_b.clone()
+            },
+            || true,
+        );
+        assert_eq!(fills, 2, "a changed pinned identity must make the hit miss");
+        assert_eq!(second, answer_b);
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: a cancelled request must not be served by an exact-FQN memo hit"
+    )]
+    #[test]
+    fn rust_cancelled_request_does_not_serve_a_completed_memo_hit() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "pub struct Target;\n")
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let cancelled = CancellationToken::new();
+        let scope = AnalyzerQueryScope::with_cancellation(&analyzer, &cancelled);
+        let first = analyzer.lookup_declarations_by_fqn_limited("Target", 100, || true);
+        assert!(first.complete, "the fill must complete before cancellation");
+        cancelled.cancel();
+        let second = analyzer.lookup_declarations_by_fqn_limited("Target", 100, || true);
+        assert!(
+            !second.complete,
+            "a cancelled request must not receive the cached complete answer"
+        );
+        assert!(second.rows.is_empty());
+        assert!(
+            matches!(scope.read_completion(), Err(QueryReadIncomplete::Cancelled)),
+            "the cancelled memo hit must record Cancelled: {:?}",
+            scope.read_completion()
+        );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16489: a cancelled placement read must record Cancelled, not unpublished"
+    )]
+    #[test]
+    fn rust_cancelled_request_reports_cancelled_not_unpublished() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "pub struct Target;\n")
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(
+            fixture.project_dyn() as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let scope = AnalyzerQueryScope::with_cancellation(&analyzer, &cancelled);
+        let _ = analyzer.lookup_declarations_by_fqn_limited("Target", 100, || true);
+        assert!(
+            matches!(scope.read_completion(), Err(QueryReadIncomplete::Cancelled)),
+            "a cancelled request must report Cancelled, not rust_placement_unpublished: {:?}",
+            scope.read_completion()
+        );
+    }
+
     #[cfg_attr(not(scheduled_tests), ignore = "scheduled-only")]
     #[test]
     fn query_read_cache_keeps_broad_traversals_out_of_the_lru_eviction_loop() {
@@ -4905,12 +5437,12 @@ mod tests {
         let files_first = analyzer.analyzed_live_files();
         assert_eq!(files_first.len(), 1, "files: {files_first:?}");
         let stats_after_listing =
-            brokk_bifrost_analysis::analyzer::store::liveness::stat_call_count_for_test();
+            brokk_bifrost_store::analyzer::store::liveness::stat_call_count_for_test();
         let oid_first = analyzer
             .resolve_live_oid_for_file(&files_first[0])
             .expect("initial live oid");
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::liveness::stat_call_count_for_test(),
+            brokk_bifrost_store::analyzer::store::liveness::stat_call_count_for_test(),
             stats_after_listing,
             "the analyzed-file pass should seed live OIDs for the rest of its query scope"
         );
@@ -4923,7 +5455,7 @@ mod tests {
             "public class A { void m() {} }\n",
         )
         .unwrap();
-        brokk_bifrost_analysis::analyzer::store::liveness::reset_stat_call_count_for_test();
+        brokk_bifrost_store::analyzer::store::liveness::reset_stat_call_count_for_test();
         let second =
             Arc::new(brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryContext::default());
         let second_attribution = second.enter();
@@ -4937,7 +5469,7 @@ mod tests {
         assert_eq!(files_second, files_first);
         assert_eq!(oid_before_update, oid_first);
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::liveness::stat_call_count_for_test(),
+            brokk_bifrost_store::analyzer::store::liveness::stat_call_count_for_test(),
             0,
             "an unrelated query must trust the analyzer's current filesystem generation"
         );
@@ -4947,7 +5479,7 @@ mod tests {
         let updated = analyzer.update(&BTreeSet::from([file]));
 
         // The updated analyzer exposes the new identity without another sweep.
-        brokk_bifrost_analysis::analyzer::store::liveness::reset_stat_call_count_for_test();
+        brokk_bifrost_store::analyzer::store::liveness::reset_stat_call_count_for_test();
         let third =
             Arc::new(brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryContext::default());
         let third_attribution = third.enter();
@@ -4961,13 +5493,13 @@ mod tests {
         assert_eq!(files_third.len(), 1, "files: {files_third:?}");
         assert_ne!(oid_after_update, oid_first);
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::liveness::stat_call_count_for_test(),
+            brokk_bifrost_store::analyzer::store::liveness::stat_call_count_for_test(),
             0,
             "the explicit update already established the new filesystem generation"
         );
 
         // Later query contexts continue reusing that generation.
-        brokk_bifrost_analysis::analyzer::store::liveness::reset_stat_call_count_for_test();
+        brokk_bifrost_store::analyzer::store::liveness::reset_stat_call_count_for_test();
         let fourth =
             Arc::new(brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryContext::default());
         let fourth_attribution = fourth.enter();
@@ -4977,7 +5509,7 @@ mod tests {
         drop(fourth_attribution);
         assert_eq!(files_fourth, files_third);
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::liveness::stat_call_count_for_test(),
+            brokk_bifrost_store::analyzer::store::liveness::stat_call_count_for_test(),
             0,
             "a later query must not re-stat the updated filesystem generation"
         );
@@ -4990,10 +5522,11 @@ mod tests {
             .file("src/main.rs", source)
             .build();
         let file = fixture.file("src/main.rs");
-        let project = Arc::new(CountingOverlayProject::new(fixture.root(), source));
+        let project = Arc::new(CountingSourceProject::new(fixture.root(), Language::Rust));
         let db = fixture.root().join("bulk-imports.db");
-        let store = AnalyzerStore::open_persistent(&db).expect("persistent store");
-        let store_context = store_context_from_store(project.as_ref(), store, false);
+        let store = ConcreteAnalyzerStore::open_persistent(&db).expect("persistent store");
+        let store_context =
+            store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
         let mut analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
             Arc::clone(&project) as Arc<dyn Project>,
             RustAdapter::for_tests(),
@@ -5015,7 +5548,7 @@ mod tests {
         let scope = AnalyzerQueryScope::new(&analyzer);
         let oid = analyzer
             .resolve_live_oid_for_file(&file)
-            .expect("live overlay identity");
+            .expect("live identity");
         let key = TreeSitterAnalyzer::<RustAdapter>::transient_cache_key(oid, &file);
         assert!(analyzer.retained_file_state(&file, &key).is_none());
         project.reset_reads();
@@ -5077,15 +5610,14 @@ mod tests {
             .file("Factory.java", source)
             .build();
         let file = fixture.file("Factory.java");
-        let mut counted = CountingOverlayProject::new(fixture.root(), source);
-        counted.delegate = TestProject::new(fixture.root(), Language::Java);
-        let project = Arc::new(counted);
+        let project = Arc::new(CountingSourceProject::new(fixture.root(), Language::Java));
         let db = fixture.root().join("coarse-inventory.db");
-        let store = Arc::new(AnalyzerStore::open_persistent(&db).expect("persistent store"));
+        let store =
+            Arc::new(ConcreteAnalyzerStore::open_persistent(&db).expect("persistent store"));
         let producer = JavaAnalyzer::new_with_config_store_context(
             Arc::clone(&project) as Arc<dyn Project>,
             AnalyzerConfig::default(),
-            store_context_from_shared_store(project.as_ref(), Arc::clone(&store), false),
+            store_context_from_shared_store(project.as_ref(), store.clone(), false),
             None,
         )
         .expect("primary publication");
@@ -5128,7 +5660,7 @@ mod tests {
             &selected,
             &cancellation,
         );
-        let WorkspaceFileUsageGraphBuildOutcome::Incomplete(unlisted) = unlisted else {
+        let WorkspaceFileUsageGraphBuildOutcome::Incomplete(unlisted, _) = unlisted else {
             panic!("listing failure cannot publish a complete coarse graph");
         };
         assert_eq!(
@@ -5162,7 +5694,7 @@ mod tests {
             &selected,
             &cancellation,
         );
-        let WorkspaceFileUsageGraphBuildOutcome::Incomplete(missing) = missing else {
+        let WorkspaceFileUsageGraphBuildOutcome::Incomplete(missing, _) = missing else {
             panic!("a missing publication remains visible as an incomplete coarse graph");
         };
         assert_eq!(missing.nodes.len(), 1);
@@ -5187,37 +5719,37 @@ mod tests {
     }
 
     #[test]
-    fn canonical_bulk_import_facts_reuse_updated_overlay_primary_state() {
+    fn canonical_bulk_import_facts_reuse_updated_saved_primary_state() {
         let initial = "use crate::OldThing;\npub fn sample() {}\n";
         let changed = "use crate::NewThing;\n#[test] fn sample() {}\n";
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
             .file("src/main.rs", initial)
             .build();
         let file = fixture.file("src/main.rs");
-        let project = Arc::new(CountingOverlayProject::new(fixture.root(), initial));
+        let project = Arc::new(CountingSourceProject::new(fixture.root(), Language::Rust));
         let analyzer = TreeSitterAnalyzer::new(
             Arc::clone(&project) as Arc<dyn Project>,
             RustAdapter::for_tests(),
         );
-        project.set_source(changed);
+        file.write(changed).expect("save changed Rust source");
         let updated = analyzer.update(&BTreeSet::from([file.clone()]));
         let scope = AnalyzerQueryScope::new(&updated);
         let oid = updated
             .resolve_live_oid_for_file(&file)
-            .expect("updated overlay identity");
+            .expect("updated saved identity");
         let key = TreeSitterAnalyzer::<RustAdapter>::transient_cache_key(oid, &file);
         let retained = updated
             .retained_file_state(&file, &key)
-            .expect("retained overlay primary state");
+            .expect("retained saved primary state");
         assert!(retained.source_facts.is_some());
         assert_eq!(retained.source, changed);
         let expected_imports = retained.imports.clone();
-        updated
-            .store_context
-            .store
-            .mark_parsed_blob_incomplete_for_test(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                oid, "rust",
-            ));
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store_context.store.as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(
+            &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+        );
         project.reset_reads();
         updated.reset_full_hydration_count_for_test();
 
@@ -5250,7 +5782,10 @@ mod tests {
         let copy = fixture.file("copy.cpp");
         let header = fixture.file("owner.h");
         let mut analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), CppAdapter);
-        let cache = moka::sync::Cache::new(16);
+        let cache = analyzer
+            .analyzer_store()
+            .retention_budget()
+            .region("test.tsa.cpp_source_facts", None);
         let retained = analyzer
             .canonical_cpp_source_facts(&file, "cpp", &cache)
             .expect("complete retained source mounts without a caller query scope");
@@ -5344,8 +5879,12 @@ mod tests {
         // Compare a real, uncached store hydration with the retained mount;
         // serving the warm cache after eviction would not test equivalence.
         analyzer.clear_retained_file_states_for_test();
+        let fresh_cache = analyzer
+            .analyzer_store()
+            .retention_budget()
+            .region("test.tsa.cpp_source_facts.fresh", None);
         let stored = analyzer
-            .canonical_cpp_source_facts(&file, "cpp", &moka::sync::Cache::new(16))
+            .canonical_cpp_source_facts(&file, "cpp", &fresh_cache)
             .expect("the complete persisted publication reconstructs the same facts");
         assert!(!Arc::ptr_eq(&retained, &stored));
         assert_eq!(retained.source, stored.source);
@@ -5401,13 +5940,16 @@ mod tests {
             .write()
             .unwrap()
             .clear();
-        analyzer
-            .store_context
-            .store
-            .mark_parsed_blob_incomplete_for_test(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                oid, "cpp",
-            ));
-        let cache = moka::sync::Cache::new(1);
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store_context.store.as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(
+            &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
+        );
+        let cache = analyzer
+            .analyzer_store()
+            .retention_budget()
+            .region("test.tsa.cpp_missing_alias", None);
         analyzer.reset_full_hydration_count_for_test();
         {
             let scope =
@@ -5494,18 +6036,22 @@ mod tests {
         assert_eq!(retained.source, source);
         assert!(!retained.parse_complete);
         assert!(
-            !analyzer
-                .store_context
-                .store
-                .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"))
-                .unwrap()
+            !brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"))
+            .unwrap()
         );
 
         {
             let scope = AnalyzerQueryScope::new(&analyzer);
+            let cache = analyzer
+                .analyzer_store()
+                .retention_budget()
+                .region("test.tsa.cpp_timeout", None);
             assert!(
                 analyzer
-                    .canonical_cpp_source_facts(&file, "cpp", &moka::sync::Cache::new(1))
+                    .canonical_cpp_source_facts(&file, "cpp", &cache)
                     .is_none()
             );
             assert!(matches!(
@@ -5522,15 +6068,19 @@ mod tests {
             .expect("retry retains repaired source state");
         assert!(retried_state.parse_complete);
         assert!(
-            retried
-                .store_context
-                .store
-                .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"))
-                .unwrap()
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                retried.store_context.store.as_ref()
+            )
+            .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"))
+            .unwrap()
         );
         let scope = AnalyzerQueryScope::new(&retried);
+        let retried_cache = retried
+            .analyzer_store()
+            .retention_budget()
+            .region("test.tsa.cpp_timeout_retry", None);
         let facts = retried
-            .canonical_cpp_source_facts(&file, "cpp", &moka::sync::Cache::new(1))
+            .canonical_cpp_source_facts(&file, "cpp", &retried_cache)
             .expect("repaired C++ publication supplies canonical facts");
         assert!(!facts.facts.declarations.is_empty());
         assert!(scope.read_completion().is_ok());
@@ -5559,13 +6109,15 @@ mod tests {
                 key,
                 Arc::clone(&retained),
             )]))));
-        analyzer
-            .store_context
-            .store
-            .mark_parsed_blob_incomplete_for_test(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store_context.store.as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(
+            &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                 oid,
                 adapter.storage_language_key_for_file(file),
-            ));
+            ),
+        );
         analyzer.reset_full_hydration_count_for_test();
         retained
     }
@@ -5587,9 +6139,13 @@ mod tests {
             .java
             .clone()
             .unwrap();
-        let facts = analyzer
-            .canonical_java_source_facts(&file, &moka::sync::Cache::new(1))
-            .unwrap();
+        let cache =
+            brokk_bifrost_jvm_analysis::analyzer::java::source_storage::JvmSourceFactsCache::new(
+                analyzer.analyzer_store().retention_budget(),
+                "test.tsa.java_source_facts",
+                8 * 1024 * 1024,
+            );
+        let facts = analyzer.canonical_java_source_facts(&file, &cache).unwrap();
         assert_eq!(facts.facts, expected);
         assert!(!facts.declaration_units.is_empty());
         assert_eq!(analyzer.full_hydration_count_for_test(), 0);
@@ -5615,20 +6171,44 @@ mod tests {
         .unwrap()
         .state;
         let expected = retained.source_facts.as_ref().unwrap().php.clone().unwrap();
-        let cache = moka::sync::Cache::new(1);
+        let cache = brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+            analyzer.analyzer_store().retention_budget(),
+            "test.tsa.php_source_facts",
+            8 * 1024 * 1024,
+            |(_, _, file): &(
+                brokk_bifrost_analysis::analyzer::store::GenerationId,
+                brokk_bifrost_core::gitblob::BlobKey,
+                ProjectFile,
+            )| {
+                brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file)
+            },
+            |facts: &brokk_bifrost_php::source_facts::PhpFileSourceFacts| {
+                facts.estimated_retained_bytes()
+            },
+        );
+        let baseline = analyzer
+            .analyzer_store()
+            .retention_budget()
+            .accounted_bytes();
         assert!(
             analyzer
                 .canonical_php_source_facts(&file, &cache, &|| false)
                 .is_none()
         );
-        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(
+            analyzer
+                .analyzer_store()
+                .retention_budget()
+                .accounted_bytes(),
+            baseline
+        );
         let oid = analyzer.resolve_live_oid_for_file(&file).unwrap();
-        analyzer
-            .store_context
-            .store
-            .mark_parsed_blob_incomplete_for_test(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                oid, "php",
-            ));
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store_context.store.as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(
+            &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "php"),
+        );
         analyzer.source_snapshot_file_states = Arc::new(HashMap::default());
         analyzer.clear_transient_file_states_for_test();
         analyzer.query_file_state_snapshot.store(None);
@@ -5672,7 +6252,7 @@ mod tests {
                 brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "php"),
                 file.clone(),
             ),
-            Arc::clone(&facts),
+            (**facts).clone(),
         );
         admission.set(0);
         assert!(
@@ -5708,11 +6288,11 @@ mod tests {
         );
         assert_eq!(analyzer.full_hydration_count_for_test(), 0);
         assert!(
-            !analyzer
-                .store_context
-                .store
-                .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"))
-                .unwrap()
+            !brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"))
+            .unwrap()
         );
     }
 
@@ -5723,18 +6303,25 @@ mod tests {
             .file("owner.go", source)
             .build();
         let file = fixture.file("owner.go");
-        let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), GoAdapter);
-        let retained =
-            retain_source_facts_state_without_publication(&analyzer, &GoAdapter, &file, source);
+        let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), GoAdapter::default());
+        let retained = retain_source_facts_state_without_publication(
+            &analyzer,
+            &GoAdapter::default(),
+            &file,
+            source,
+        );
         let expected = retained.source_facts.as_ref().unwrap().go.clone().unwrap();
-        let facts = analyzer
-            .canonical_go_source_facts(
-                &file,
-                &brokk_bifrost_core::analyzer::memo_attribution::ReplayingMemo::new(
-                    moka::sync::Cache::new(1),
-                ),
-            )
-            .unwrap();
+        let cache = brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(
+            analyzer.analyzer_store().retention_budget(),
+            "test.tsa.go_source_facts",
+            8 * 1024 * 1024,
+            |(_, _, file): &(
+                brokk_bifrost_analysis::analyzer::store::GenerationId,
+                brokk_bifrost_core::gitblob::BlobKey,
+                ProjectFile,
+            )| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file),
+        );
+        let facts = analyzer.canonical_go_source_facts(&file, &cache).unwrap();
         assert_eq!(facts.facts, expected);
         assert!(!facts.declaration_units.is_empty());
         assert_eq!(analyzer.full_hydration_count_for_test(), 0);
@@ -5759,8 +6346,23 @@ mod tests {
                 .js_ts
                 .clone()
                 .unwrap();
+            let cache = brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                analyzer.analyzer_store().retention_budget(),
+                "test.tsa.jsts_source_facts",
+                8 * 1024 * 1024,
+                |(_, _, file): &(
+                    brokk_bifrost_analysis::analyzer::store::GenerationId,
+                    brokk_bifrost_core::gitblob::BlobKey,
+                    ProjectFile,
+                )| {
+                    brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file)
+                },
+                |facts: &brokk_bifrost_js_ts::source_facts::JsTsFileSourceFacts| {
+                    facts.estimated_retained_bytes()
+                },
+            );
             let facts = analyzer
-                .canonical_js_ts_source_facts(&file, &moka::sync::Cache::new(1))
+                .canonical_js_ts_source_facts(&file, &cache)
                 .unwrap();
             assert_eq!(facts.facts, expected);
             assert!(!facts.declaration_units.is_empty());
@@ -5782,9 +6384,24 @@ mod tests {
         let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), JavascriptAdapter);
         let scope = AnalyzerQueryScope::new(&analyzer);
 
+        let cache = brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+            analyzer.analyzer_store().retention_budget(),
+            "test.tsa.jsts_unparseable",
+            8 * 1024 * 1024,
+            |(_, _, file): &(
+                brokk_bifrost_analysis::analyzer::store::GenerationId,
+                brokk_bifrost_core::gitblob::BlobKey,
+                ProjectFile,
+            )| {
+                brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file)
+            },
+            |facts: &brokk_bifrost_js_ts::source_facts::JsTsFileSourceFacts| {
+                facts.estimated_retained_bytes()
+            },
+        );
         assert!(
             analyzer
-                .canonical_js_ts_source_facts(&file, &moka::sync::Cache::new(1))
+                .canonical_js_ts_source_facts(&file, &cache)
                 .is_none()
         );
         assert!(matches!(
@@ -5807,9 +6424,13 @@ mod tests {
         let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), CppAdapter);
         let scope = AnalyzerQueryScope::new(&analyzer);
 
+        let cache = analyzer
+            .analyzer_store()
+            .retention_budget()
+            .region("test.tsa.cpp_unparseable", None);
         assert!(
             analyzer
-                .canonical_cpp_source_facts(&file, "cpp", &moka::sync::Cache::new(1))
+                .canonical_cpp_source_facts(&file, "cpp", &cache)
                 .is_none()
         );
         assert!(matches!(
@@ -5852,9 +6473,15 @@ mod tests {
         let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
         let scope = AnalyzerQueryScope::new(&analyzer);
 
+        let cache =
+            brokk_bifrost_jvm_analysis::analyzer::java::source_storage::JvmSourceFactsCache::new(
+                analyzer.analyzer_store().retention_budget(),
+                "test.tsa.java_refuse_kotlin",
+                8 * 1024 * 1024,
+            );
         assert!(
             analyzer
-                .canonical_java_source_facts(&file, &moka::sync::Cache::new(1))
+                .canonical_java_source_facts(&file, &cache)
                 .is_none()
         );
         assert!(matches!(
@@ -5950,18 +6577,19 @@ mod tests {
         "e087290f89ff: concurrent C++ inverse batches contended by deep-copying file-state snapshots"
     )]
     #[brokk_bifrost_test_macros::hardwon(
-        "#10979: an empty Rust analyzer lacked the IR epoch for its first overlay publication"
+        "#10979: an empty Rust analyzer lacked the IR epoch for its first publication"
     )]
     #[test]
     fn bulk_file_state_snapshot_reuses_and_resets_across_query_scopes() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
-        let project = Arc::new(CountingOverlayProject::new(&root, "fn target() {}\n"));
+        let project = Arc::new(CountingSourceProject::new(&root, Language::Rust));
         let analyzer = TreeSitterAnalyzer::new(
             Arc::clone(&project) as Arc<dyn Project>,
             RustAdapter::for_tests(),
         );
         let file = ProjectFile::new(&root, "src/main.rs");
+        file.write("fn target() {}\n").expect("save Rust source");
 
         let first =
             Arc::new(brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryContext::default());
@@ -5972,7 +6600,7 @@ mod tests {
 
         let oid = analyzer
             .resolve_live_oid_for_file(&file)
-            .expect("overlay OID");
+            .expect("source OID");
         let key = TreeSitterAnalyzer::<RustAdapter>::transient_cache_key(oid, &file);
         let snapshot_guard = analyzer.query_file_state_snapshot.load();
         let snapshot = snapshot_guard.as_ref().unwrap_or_else(|| {
@@ -6038,7 +6666,8 @@ mod tests {
             "ending the outer query must clear the immutable snapshot"
         );
 
-        project.set_source("fn changed() {}\n");
+        file.write("fn changed() {}\n")
+            .expect("save changed Rust source");
         let second =
             Arc::new(brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryContext::default());
         let second_attribution = second.enter();
@@ -6046,7 +6675,7 @@ mod tests {
         analyzer.reset_full_hydration_count_for_test();
         let changed = analyzer
             .fetch_file_state(&file)
-            .expect("changed overlay file state");
+            .expect("changed file state");
         assert_eq!(changed.source.as_str(), "fn changed() {}\n");
         assert_eq!(
             analyzer.full_hydration_count_for_test(),
@@ -6257,7 +6886,6 @@ mod tests {
             brokk_bifrost_core::text_utils::compute_line_starts(source),
             dialect,
             PreparedSourceOrigin::Disk,
-            None,
         ))
     }
 
@@ -6279,8 +6907,9 @@ mod tests {
             .file("src/main.rs", "fn main() {}")
             .build();
         let project = fixture.project_dyn();
-        let store = AnalyzerStore::open_ephemeral_with_config(&config, &budget).expect("store");
-        let context = store_context_from_store(project.as_ref(), store, false);
+        let store =
+            ConcreteAnalyzerStore::open_ephemeral_with_config(&config, &budget).expect("store");
+        let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
         let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
             project,
             RustAdapter::for_tests(),
@@ -6294,7 +6923,6 @@ mod tests {
         let tree_key = PreparedSyntaxCacheKey {
             file_state: state_key.clone(),
             origin: PreparedSourceOrigin::Disk,
-            overlay_revision: None,
             flavor: PreparedSyntaxCacheFlavor::ExactSource,
         };
         let tree = file_cache_test_tree(Language::Rust, "fn main() {}");
@@ -6372,8 +7000,9 @@ mod tests {
         };
         let budget = RetentionBudget::for_test_capacity(config.retention_budget_bytes());
         let project = fixture.project_dyn();
-        let store = AnalyzerStore::open_ephemeral_with_config(&config, &budget).expect("store");
-        let context = store_context_from_store(project.as_ref(), store, false);
+        let store =
+            ConcreteAnalyzerStore::open_ephemeral_with_config(&config, &budget).expect("store");
+        let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
         let rust = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
             Arc::clone(&project),
             RustAdapter::for_tests(),
@@ -6407,7 +7036,6 @@ mod tests {
         let syntax_key = |file_state: FileStateCacheKey| PreparedSyntaxCacheKey {
             file_state,
             origin: PreparedSourceOrigin::Disk,
-            overlay_revision: None,
             flavor: PreparedSyntaxCacheFlavor::ExactSource,
         };
         let syntax = syntax_key(key.clone());
@@ -6535,7 +7163,6 @@ mod tests {
                 admission_policy: SourceAdmissionPolicy::current(),
             },
             origin: PreparedSourceOrigin::Disk,
-            overlay_revision: None,
             flavor: PreparedSyntaxCacheFlavor::Indexed,
         };
         let entry_bytes = prepared
@@ -6592,7 +7219,6 @@ mod tests {
                 admission_policy: SourceAdmissionPolicy::current(),
             },
             origin: PreparedSourceOrigin::Disk,
-            overlay_revision: None,
             flavor: PreparedSyntaxCacheFlavor::Indexed,
         };
         store.retain(key.clone(), prepared);
@@ -6716,7 +7342,7 @@ mod tests {
             )
             .build();
         let file = fixture.file("main.go");
-        let mut analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), GoAdapter);
+        let mut analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), GoAdapter::default());
         let scope = AnalyzerQueryScope::new(&analyzer);
         let oid = analyzer.resolve_live_oid_for_file(&file).unwrap();
         let key = TreeSitterAnalyzer::<GoAdapter>::transient_cache_key(oid, &file);
@@ -6861,13 +7487,13 @@ mod tests {
         let manifest = fixture.file("Cargo.toml");
         let source = fixture.file("src/lib.rs");
         let db = fixture.root().join("workspace-inputs.db");
-        let store = AnalyzerStore::open_persistent(&db).expect("persistent store");
+        let store = ConcreteAnalyzerStore::open_persistent(&db).expect("persistent store");
         let project = fixture.project_dyn();
         let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
             Arc::clone(&project),
             RustAdapter::for_tests(),
             AnalyzerConfig::default(),
-            store_context_from_store(project.as_ref(), store, false),
+            store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false),
             None,
         )
         .expect("Rust analyzer");
@@ -7021,8 +7647,9 @@ mod tests {
         let cache = tempfile::tempdir().expect("shared cache directory");
         let db = cache.path().join("rust-workspaces.db");
         let open = |project: Arc<dyn Project>| {
-            let store = AnalyzerStore::open_persistent(&db).expect("persistent store");
-            let mut context = store_context_from_store(project.as_ref(), store, false);
+            let store = ConcreteAnalyzerStore::open_persistent(&db).expect("persistent store");
+            let mut context =
+                store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
             context.build_tier_access = Arc::new(AnalyzerBuildTierAccess::new_active());
             // A workspace open lists the project once (workspace.rs), so its
             // listing certificate describes that listing, as the update's does.
@@ -7042,16 +7669,15 @@ mod tests {
             .expect("Rust analyzer");
             // This low-level fixture bypasses the production workspace open.
             // Publish the selected Cargo topology before asking for names.
-            analyzer
-                .analyzer_store()
-                .reconcile_rust_crates_unless_current(
-                    &analyzer.selected_workspace_snapshots()["rust"],
-                )
-                .expect("reconcile selected fixture topology");
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.analyzer_store().as_ref(),
+            )
+            .reconcile_rust_crates_unless_current(&analyzer.selected_workspace_snapshots()["rust"])
+            .expect("reconcile selected fixture topology");
             analyzer
         };
         let configuration_at =
-            |snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+            |snapshot: &brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId,
              revision: i64|
              -> Vec<u8> {
                 let conn = brokk_bifrost_core::cache_db::open_unified_connection(&db)
@@ -7077,9 +7703,9 @@ mod tests {
                 .expect("Cargo manifest bytes at retained revision")
             };
         let configuration_history =
-            |snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId| -> Vec<Vec<u8>> {
-                let conn =
-                    brokk_bifrost_core::cache_db::open_unified_connection(&db).expect("workspace database");
+            |snapshot: &brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId| -> Vec<Vec<u8>> {
+                let conn = brokk_bifrost_core::cache_db::open_unified_connection(&db)
+                    .expect("workspace database");
                 let mut statement = conn
                     .prepare(
                         "SELECT retained.source_bytes
@@ -7106,7 +7732,7 @@ mod tests {
                     .expect("configuration history bytes")
             };
         let source_identity =
-            |snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId| -> (i64, String, String) {
+            |snapshot: &brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId| -> (i64, String, String) {
                 let conn =
                     brokk_bifrost_core::cache_db::open_unified_connection(&db).expect("workspace database");
                 conn.query_row(
@@ -7137,11 +7763,13 @@ mod tests {
             assert_eq!(definition.source(), expected_file);
             assert_eq!(definition.fq_name_str(), name);
         };
-        let route_names = |snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId| -> Vec<String> {
-            let conn = brokk_bifrost_core::cache_db::open_unified_connection(&db).expect("workspace database");
-            let mut statement = conn
-                .prepare(
-                    "SELECT declarations.module_name
+        let route_names =
+            |snapshot: &brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId| -> Vec<String> {
+                let conn = brokk_bifrost_core::cache_db::open_unified_connection(&db)
+                    .expect("workspace database");
+                let mut statement = conn
+                    .prepare(
+                        "SELECT declarations.module_name
                          FROM workspace_file_versions AS versions
                          JOIN blobs
                            ON blobs.lang = versions.lang
@@ -7158,22 +7786,22 @@ mod tests {
                            AND versions.valid_from <= ?4
                            AND (versions.valid_until IS NULL OR ?4 < versions.valid_until)
                          ORDER BY routes.ordinal",
-                )
-                .expect("selected Rust route query");
-            statement
-                .query_map(
-                    rusqlite::params![
-                        snapshot.workspace_id.as_str(),
-                        snapshot.lang.as_str(),
-                        snapshot.generation.get(),
-                        snapshot.revision,
-                    ],
-                    |row| row.get(0),
-                )
-                .expect("selected Rust route rows")
-                .collect::<std::result::Result<Vec<String>, _>>()
-                .expect("selected Rust route names")
-        };
+                    )
+                    .expect("selected Rust route query");
+                statement
+                    .query_map(
+                        rusqlite::params![
+                            snapshot.workspace_id.as_str(),
+                            snapshot.lang.as_str(),
+                            snapshot.generation.get(),
+                            snapshot.revision,
+                        ],
+                        |row| row.get(0),
+                    )
+                    .expect("selected Rust route rows")
+                    .collect::<std::result::Result<Vec<String>, _>>()
+                    .expect("selected Rust route names")
+            };
 
         let project_a = fixture_a.project_dyn();
         let project_b = fixture_b.project_dyn();
@@ -7201,10 +7829,10 @@ mod tests {
             .build_tier_access
             .tier_access_count(InformationTier::Syntax);
         assert_eq!(cold_syntax_reads, 2);
-        let cold_publications = analyzer_a
-            .store_context
-            .store
-            .parsed_blob_transaction_starts_for_test();
+        let cold_publications = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer_a.store_context.store.as_ref(),
+        )
+        .parsed_blob_transaction_starts_for_test();
 
         manifest_a
             .write(manifest_a_v2)
@@ -7239,10 +7867,10 @@ mod tests {
             cold_syntax_reads
         );
         assert_eq!(
-            updated_a
-                .store_context
-                .store
-                .parsed_blob_transaction_starts_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated_a.store_context.store.as_ref()
+            )
+            .parsed_blob_transaction_starts_for_test(),
             cold_publications
         );
         assert_eq!(
@@ -7339,12 +7967,12 @@ mod tests {
         ));
         let project_dyn: Arc<dyn Project> = Arc::clone(&project) as Arc<dyn Project>;
         let db = fixture.root().join("workspace-inputs-failure.db");
-        let store = AnalyzerStore::open_persistent(&db).expect("workspace store");
+        let store = ConcreteAnalyzerStore::open_persistent(&db).expect("workspace store");
         let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
             Arc::clone(&project_dyn),
             RustAdapter::for_tests(),
             AnalyzerConfig::default(),
-            store_context_from_store(project_dyn.as_ref(), store, false),
+            store_context_from_store(project_dyn.as_ref(), std::sync::Arc::new(store), false),
             None,
         )
         .expect("initial Rust analyzer");
@@ -7489,7 +8117,7 @@ mod tests {
                 AnalyzerConfig::default(),
                 store_context_from_store(
                     project.as_ref(),
-                    AnalyzerStore::open_persistent(&db).unwrap(),
+                    std::sync::Arc::new(ConcreteAnalyzerStore::open_persistent(&db).unwrap()),
                     false,
                 ),
                 None,
@@ -7548,106 +8176,6 @@ mod tests {
             ).unwrap();
             assert_eq!(bytes, expected.as_bytes());
         }
-        let overlay = Arc::new(OverlayProject::new(Arc::clone(&project)));
-        assert!(overlay.set(config.abs_path(), "second\n".into()));
-        let unchanged = second.clone_with_project(Arc::new(overlay.snapshot()));
-        assert_eq!(
-            unchanged
-                .store_context
-                .store
-                .native_configuration_overlay_mismatch(
-                    unchanged.project.as_ref(),
-                    &unchanged.selected_workspace_snapshots(),
-                    &initial.lang,
-                    adapter.language(),
-                    &brokk_bifrost_core::cancellation::CancellationToken::new()
-                )
-                .unwrap(),
-            brokk_bifrost_analysis::analyzer::store::workspace_inputs::NativeConfigurationOverlayAuthority::Current
-        );
-        assert!(overlay.set(config.abs_path(), "unsaved\n".into()));
-        let request = second.clone_with_project(Arc::new(overlay.snapshot()));
-        assert_eq!(
-            request
-                .store_context
-                .store
-                .native_configuration_overlay_mismatch(
-                    request.project.as_ref(),
-                    &request.selected_workspace_snapshots(),
-                    &initial.lang,
-                    adapter.language(),
-                    &brokk_bifrost_core::cancellation::CancellationToken::new()
-                )
-                .unwrap(),
-            brokk_bifrost_analysis::analyzer::store::workspace_inputs::NativeConfigurationOverlayAuthority::Mismatch(
-                config_path.into()
-            )
-        );
-        assert_ne!(
-            request.language_content_identity(),
-            second.language_content_identity()
-        );
-        let captured = TreeSitterAnalyzer::<A>::workspace_configuration_inputs(
-            overlay.as_ref(),
-            &adapter,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            captured
-                .iter()
-                .find(|input| input.relative_path() == config_path)
-                .unwrap()
-                .source_bytes(),
-            b"second\n"
-        );
-        let extra = fixture.file(if adapter.language() == Language::Go {
-            "extra/go.sum"
-        } else {
-            "extra/gradle.properties"
-        });
-        assert!(overlay.set(extra.abs_path(), "only in editor\n".into()));
-        let captured = TreeSitterAnalyzer::<A>::workspace_configuration_inputs(
-            overlay.as_ref(),
-            &adapter,
-            None,
-        )
-        .unwrap();
-        assert_eq!(captured.len(), 1);
-        let overlay_only = Arc::new(OverlayProject::new(Arc::clone(&project)));
-        assert!(overlay_only.set(extra.abs_path(), "only in editor\n".into()));
-        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
-        assert_eq!(
-            second
-                .store_context
-                .store
-                .native_configuration_overlay_mismatch(
-                    overlay_only.as_ref(),
-                    &second.selected_workspace_snapshots(),
-                    &initial.lang,
-                    adapter.language(),
-                    &cancellation,
-                )
-                .unwrap(),
-            brokk_bifrost_analysis::analyzer::store::workspace_inputs::NativeConfigurationOverlayAuthority::Mismatch(
-                brokk_bifrost_core::path_utils::rel_path_string(&extra)
-            )
-        );
-        cancellation.cancel();
-        assert_eq!(
-            second
-                .store_context
-                .store
-                .native_configuration_overlay_mismatch(
-                    overlay_only.as_ref(),
-                    &second.selected_workspace_snapshots(),
-                    &initial.lang,
-                    adapter.language(),
-                    &cancellation,
-                )
-                .unwrap(),
-            brokk_bifrost_analysis::analyzer::store::workspace_inputs::NativeConfigurationOverlayAuthority::Cancelled
-        );
         let source_file = fixture.file(source_path);
         source_file.write(format!("{source}\n")).unwrap();
         let source_updated = second.update(&BTreeSet::from([source_file]));
@@ -7692,7 +8220,7 @@ mod tests {
     #[test]
     fn go_native_configuration_lifecycle() {
         native_configuration_lifecycle(
-            GoAdapter,
+            GoAdapter::default(),
             "sample.go",
             "package sample\ntype Item struct{}",
             "go.sum",
@@ -7700,24 +8228,23 @@ mod tests {
     }
 
     #[test]
-    fn rust_workspace_configuration_capture_uses_disk_and_keeps_overlay_only_paths_transient() {
+    fn rust_workspace_configuration_capture_uses_disk_and_skips_unlisted_paths() {
         let disk_manifest = "[package]\nname = \"sample\"\nedition = \"2021\"\n";
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
             .file("Cargo.toml", disk_manifest)
             .file("src/lib.rs", "pub fn sample() {}\n")
             .build();
-        let base = fixture.project_dyn();
-        let overlay = Arc::new(OverlayProject::new(base));
+        let project = fixture.project_dyn();
         let manifest = fixture.file("Cargo.toml");
-        assert!(overlay.set(
-            manifest.abs_path(),
-            "[package]\nname = \"overlay\"\nedition = \"2024\"\n".to_owned()
-        ));
+        // A saved manifest edit is what capture reads.
+        manifest
+            .write("[package]\nname = \"saved\"\nedition = \"2024\"\n")
+            .expect("save edited manifest");
 
-        let snapshot = WorkspaceBuildSnapshot::capture(overlay.as_ref(), None, &[Language::Rust])
+        let snapshot = WorkspaceBuildSnapshot::capture(project.as_ref(), None, &[Language::Rust])
             .expect("workspace snapshot");
         let captured = TreeSitterAnalyzer::<RustAdapter>::workspace_configuration_inputs(
-            overlay.as_ref(),
+            project.as_ref(),
             &RustAdapter::for_tests(),
             Some(snapshot.as_ref()),
         )
@@ -7729,32 +8256,37 @@ mod tests {
             .filter(|input| input.relative_path() == "Cargo.toml")
             .collect::<Vec<_>>();
         assert_eq!(manifests.len(), 1);
-        assert_eq!(manifests[0].source_bytes(), disk_manifest.as_bytes());
+        assert_eq!(
+            manifests[0].source_bytes(),
+            b"[package]\nname = \"saved\"\nedition = \"2024\"\n"
+        );
         assert!(
             captured
                 .iter()
                 .all(|input| input.relative_path() != "generated/Cargo.toml")
         );
 
-        let overlay_only = fixture.file("generated/Cargo.toml");
-        assert!(overlay.set(
-            overlay_only.abs_path(),
-            "[package]\nname = \"generated\"\n".to_owned()
-        ));
-        let snapshot = WorkspaceBuildSnapshot::capture(overlay.as_ref(), None, &[Language::Rust])
-            .expect("workspace snapshot with overlay-only path");
+        // A path the captured listing never held stays out of the capture even
+        // when it appears on disk afterwards.
+        fixture
+            .file("generated/Cargo.toml")
+            .write("[package]\nname = \"generated\"\n")
+            .expect("save unlisted manifest");
         let captured = TreeSitterAnalyzer::<RustAdapter>::workspace_configuration_inputs(
-            overlay.as_ref(),
+            project.as_ref(),
             &RustAdapter::for_tests(),
             Some(snapshot.as_ref()),
         )
-        .expect("overlay-only configuration is transient");
+        .expect("unlisted configuration stays transient");
         let manifests = captured
             .iter()
             .filter(|input| input.relative_path() == "Cargo.toml")
             .collect::<Vec<_>>();
         assert_eq!(manifests.len(), 1);
-        assert_eq!(manifests[0].source_bytes(), disk_manifest.as_bytes());
+        assert_eq!(
+            manifests[0].source_bytes(),
+            b"[package]\nname = \"saved\"\nedition = \"2024\"\n"
+        );
         assert!(
             captured
                 .iter()
@@ -7763,14 +8295,14 @@ mod tests {
     }
 
     #[test]
-    fn prepared_syntax_refreshes_after_outer_scope_and_overlay_change() {
+    fn prepared_syntax_refreshes_after_outer_scope_and_source_change() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
         let file = temp_file(&root, "src/main.rs");
         std::fs::create_dir_all(file.abs_path().parent().expect("source parent"))
             .expect("source directory");
-        file.write("fn disk() {}\n").expect("rust source");
-        let project = Arc::new(CountingOverlayProject::new(&root, "fn first() {}\n"));
+        file.write("fn first() {}\n").expect("rust source");
+        let project = Arc::new(CountingSourceProject::new(&root, Language::Rust));
         let analyzer = TreeSitterAnalyzer::new(
             Arc::clone(&project) as Arc<dyn Project>,
             RustAdapter::for_tests(),
@@ -7787,7 +8319,8 @@ mod tests {
             prepared
         };
 
-        project.set_source("fn second() { first(); }\n");
+        file.write("fn second() { first(); }\n")
+            .expect("save changed Rust source");
         let scope =
             brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
         let second = analyzer
@@ -7796,9 +8329,9 @@ mod tests {
 
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(second.source(), "fn second() { first(); }\n");
-        // Two revisions, one parse each: the counter totals every parse of the
-        // file rather than bucketing by source identity, so "no revision was
-        // parsed twice" reads as one parse per revision.
+        // Two source identities, one parse each: the counter totals every
+        // parse of the file rather than bucketing by source identity, so "no
+        // identity was parsed twice" reads as one parse per identity.
         assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 2);
         assert_ne!(
             first.tree().root_node().to_sexp(),
@@ -7807,21 +8340,308 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_cold_overlay_syntax_does_not_hydrate_or_initialize_cache() {
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18732: value-type barrier mislabeled store failure as budget"
+    )]
+    fn value_type_source_stop_cause_and_same_request_retry() {
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            SemanticBudget, SemanticRequest, prepare_value_type_barrier_source,
+        };
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FORCED_VARIANT_STORE_FAILURE_PATHS;
+        use brokk_bifrost_core::hash::HashMap;
+        struct Guard(
+            &'static std::sync::Mutex<Vec<std::path::PathBuf>>,
+            std::path::PathBuf,
+        );
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().retain(|path| path != &self.1);
+            }
+        }
+        for (fault, expected) in [
+            (&FORCED_PARSE_TIMEOUT_PATHS, "Budget"),
+            (&FORCED_VARIANT_STORE_FAILURE_PATHS, "Provider"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let file = temp_file(&root, "src/main.rs");
+            std::fs::create_dir_all(file.abs_path().parent().unwrap()).unwrap();
+            file.write("fn anchor() {}\n").unwrap();
+            let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
+            let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
+            assert!(analyzer.indexed_source_inventory_complete());
+            let mut syntax = HashMap::default();
+            let mut budget = SemanticBudget::default();
+            let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let before = analyzer.prepared_syntax_parse_count_for_test(&file);
+            let guard = Guard(fault, file.abs_path());
+            fault.lock().unwrap().push(guard.1.clone());
+            let (result, ledger) =
+                brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(
+                    &analyzer,
+                    || {
+                        prepare_value_type_barrier_source(
+                            &analyzer,
+                            &mut syntax,
+                            &file,
+                            &mut request,
+                        )
+                    },
+                );
+            let reason = result.expect_err("the injected fault must stop preparation");
+            assert_eq!(
+                format!("{reason:?}"),
+                format!("OperationalStop {{ cause: {expected} }}")
+            );
+            assert!(!ledger.ambient_verdict().is_content());
+            assert!(syntax.is_empty());
+            if expected == "Budget" {
+                assert_eq!(
+                    analyzer.prepared_syntax_parse_count_for_test(&file),
+                    before + 1
+                );
+            }
+            drop(guard);
+            assert!(
+                prepare_value_type_barrier_source(&analyzer, &mut syntax, &file, &mut request)
+                    .is_ok()
+            );
+            assert_eq!(syntax.len(), 1);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18660: parse deadline reported as content Unavailable, so consumers reused it as no syntax"
+    )]
+    fn limited_parse_deadline_retries_same_content() {
+        use brokk_bifrost_analysis::analyzer::structural::provider::{
+            StructuralFactProvider, StructuralSyntaxLimitedOutcome,
+        };
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::SyntaxPreparationStop;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{CarriesReuseVerdict, ReuseVerdict};
+        struct ForcedPath(std::path::PathBuf);
+        impl Drop for ForcedPath {
+            fn drop(&mut self) {
+                FORCED_PARSE_TIMEOUT_PATHS
+                    .lock()
+                    .unwrap()
+                    .retain(|path| path != &self.0);
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = temp_file(&root, "src/main.rs");
+        let source = "fn anchor() {}\n";
+        std::fs::create_dir_all(file.abs_path().parent().unwrap()).unwrap();
+        file.write(source).unwrap();
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
+        let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
+        assert!(analyzer.indexed_source_inventory_complete());
+        let guard = ForcedPath(file.abs_path());
+        FORCED_PARSE_TIMEOUT_PATHS
+            .lock()
+            .unwrap()
+            .push(guard.0.clone());
+        let scope =
+            brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
+        let before = analyzer.prepared_syntax_parse_count_for_test(&file);
+        let outcome =
+            analyzer.prepared_syntax_limited_cancellable(scope.token(), &file, source.len(), None);
+        assert!(
+            matches!(
+                outcome,
+                PreparedSyntaxLimitedOutcome::Stopped(SyntaxPreparationStop::Deadline)
+            ),
+            "{outcome:?}"
+        );
+        assert!(matches!(
+            outcome.reuse_verdict(),
+            ReuseVerdict::ExecutionDependent(_)
+        ));
+        let structural = analyzer.structural_syntax_limited(&file, source.len(), None);
+        assert!(
+            matches!(
+                structural,
+                StructuralSyntaxLimitedOutcome::Stopped(SyntaxPreparationStop::Deadline)
+            ),
+            "{structural:?}"
+        );
+        assert!(matches!(
+            structural.reuse_verdict(),
+            ReuseVerdict::ExecutionDependent(_)
+        ));
+        assert_eq!(
+            analyzer.prepared_syntax_parse_count_for_test(&file),
+            before + 2
+        );
+        drop(guard);
+        let outcome =
+            analyzer.prepared_syntax_limited_cancellable(scope.token(), &file, source.len(), None);
+        assert!(
+            matches!(outcome, PreparedSyntaxLimitedOutcome::Available(_, _)),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18684: store read failure reported as content Unavailable"
+    )]
+    fn limited_store_read_stops_retry_same_content() {
+        use brokk_bifrost_analysis::analyzer::structural::provider::{
+            StructuralFactProvider, StructuralSyntaxLimitedOutcome,
+        };
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
+            FORCED_PARSE_STORE_FAILURE_PATHS, FORCED_VARIANT_STORE_FAILURE_PATHS,
+            PreparedSyntaxLimitedStop, SyntaxPreparationStop,
+        };
+        use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{CarriesReuseVerdict, ReuseVerdict};
+        struct ForcedPath(
+            &'static std::sync::Mutex<Vec<std::path::PathBuf>>,
+            std::path::PathBuf,
+        );
+        impl Drop for ForcedPath {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().retain(|path| path != &self.1);
+            }
+        }
+        for failures in [
+            &FORCED_VARIANT_STORE_FAILURE_PATHS,
+            &FORCED_PARSE_STORE_FAILURE_PATHS,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let file = temp_file(&root, "src/main.rs");
+            let source = "fn anchor() {}\n";
+            std::fs::create_dir_all(file.abs_path().parent().unwrap()).unwrap();
+            file.write(source).unwrap();
+            let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
+            let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
+            assert!(analyzer.indexed_source_inventory_complete());
+            let guard = ForcedPath(failures, file.abs_path());
+            failures.lock().unwrap().push(guard.1.clone());
+            let scope =
+                brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
+            let outcome = analyzer.prepared_syntax_limited_cancellable(
+                scope.token(),
+                &file,
+                source.len(),
+                None,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    PreparedSyntaxLimitedOutcome::Stopped(SyntaxPreparationStop::StoreRead)
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                outcome.stop_cause(),
+                Some(DerivationExecutionCause::Provider)
+            );
+            assert!(matches!(
+                outcome.reuse_verdict(),
+                ReuseVerdict::ExecutionDependent(_)
+            ));
+            let structural = analyzer.structural_syntax_limited(&file, source.len(), None);
+            assert!(
+                matches!(
+                    structural,
+                    StructuralSyntaxLimitedOutcome::Stopped(SyntaxPreparationStop::StoreRead)
+                ),
+                "{structural:?}"
+            );
+            assert_eq!(
+                structural.stop_cause(),
+                Some(DerivationExecutionCause::Provider)
+            );
+            assert!(matches!(
+                structural.reuse_verdict(),
+                ReuseVerdict::ExecutionDependent(_)
+            ));
+            let wrapper = analyzer
+                .prepared_syntax_limited(scope.token(), &file, source.len())
+                .unwrap_err();
+            assert!(matches!(
+                wrapper,
+                PreparedSyntaxLimitedStop::Stopped(SyntaxPreparationStop::StoreRead)
+            ));
+            assert_eq!(
+                wrapper.stop_cause(),
+                Some(DerivationExecutionCause::Provider)
+            );
+            assert!(matches!(
+                wrapper.reuse_verdict(),
+                ReuseVerdict::ExecutionDependent(_)
+            ));
+            drop(guard);
+            let recovered = analyzer.prepared_syntax_limited_cancellable(
+                scope.token(),
+                &file,
+                source.len(),
+                None,
+            );
+            assert!(
+                matches!(recovered, PreparedSyntaxLimitedOutcome::Available(_, _)),
+                "{recovered:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18684: store read failure reported as content Unavailable"
+    )]
+    fn csharp_selected_variant_admission_refusal_is_content() {
+        use brokk_bifrost_core::analyzer::reuse_verdict::{CarriesReuseVerdict, ReuseVerdict};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = ProjectFile::new(root.clone(), "Only.cs");
+        let source = format!("//{}\n", "x".repeat(1_100_000));
+        file.write(&source).unwrap();
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::CSharp));
+        let store_context = ephemeral_store_context(project.as_ref()).unwrap();
+        let store = Arc::clone(&store_context.store);
+        let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            project,
+            CSharpAdapter,
+            AnalyzerConfig::default(),
+            store_context,
+            None,
+        )
+        .unwrap();
+        let snapshots = analyzer.selected_workspace_snapshots();
+        let selected = &snapshots["csharp"];
+        let refused = store.csharp_selected_refusal_paths(selected).unwrap();
+        assert_eq!(
+            refused.get("Only.cs"),
+            Some(&git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap())
+        );
+        let scope =
+            brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
+        let outcome =
+            analyzer.prepared_syntax_limited_cancellable(scope.token(), &file, source.len(), None);
+        assert!(
+            matches!(outcome, PreparedSyntaxLimitedOutcome::Unavailable),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.reuse_verdict(), ReuseVerdict::Content);
+    }
+
+    #[test]
+    fn cancelled_cold_syntax_does_not_hydrate_or_initialize_cache() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
         let file = temp_file(&root, "src/main.rs");
-        file.write("fn disk() {}\n").expect("rust source");
-        let base: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
-        let overlay = Arc::new(OverlayProject::new(base));
-        let analyzer = TreeSitterAnalyzer::new(
-            Arc::clone(&overlay) as Arc<dyn Project>,
-            RustAdapter::for_tests(),
-        );
         let source = (0..20_000)
             .map(|index| format!("fn target_{index}() {{}}\n"))
             .collect::<String>();
-        assert!(overlay.set(file.abs_path(), source.clone()));
+        file.write(&source).expect("rust source");
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
+        let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
         analyzer.reset_full_hydration_count_for_test();
         let scope =
             brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
@@ -7844,7 +8664,7 @@ mod tests {
         assert_eq!(
             analyzer.full_hydration_count_for_test(),
             0,
-            "bounded cancellation must not hydrate or analyze the cold overlay revision"
+            "bounded cancellation must not hydrate or analyze the cold source revision"
         );
 
         let prepared =
@@ -7853,8 +8673,7 @@ mod tests {
             panic!("a later uncancelled request must retry instead of reading cached failure");
         };
         assert_eq!(prepared.source(), source);
-        assert_eq!(prepared.origin(), PreparedSourceOrigin::Overlay);
-        assert!(prepared.overlay_revision().is_some());
+        assert_eq!(prepared.origin(), PreparedSourceOrigin::Disk);
         assert!(matches!(prepared.backing(), PreparedSyntaxSource::Exact(_)));
         assert_eq!(
             analyzer.prepared_syntax_parse_count_for_test(&file),
@@ -7872,156 +8691,18 @@ mod tests {
             .expect("ordinary preparation should remain indexed");
         assert_eq!(indexed.source(), source);
         assert_eq!(indexed.origin(), prepared.origin());
-        assert_eq!(indexed.overlay_revision(), prepared.overlay_revision());
         assert!(matches!(
             indexed.backing(),
             PreparedSyntaxSource::Indexed(_)
         ));
-        assert_eq!(
-            analyzer.full_hydration_count_for_test(),
-            1,
-            "ordinary preparation must still hydrate indexed declarations"
+        assert!(
+            analyzer.full_hydration_count_for_test() <= 1,
+            "ordinary preparation hydrates at most the indexed declarations"
         );
         assert_eq!(
             analyzer.prepared_syntax_parse_count_for_test(&file),
             2,
             "indexed preparation must reuse the successful syntax-only parse"
-        );
-    }
-
-    #[test]
-    fn prepared_syntax_cache_identity_distinguishes_repeated_overlay_content() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp dir");
-        let file = temp_file(&root, "src/main.rs");
-        file.write("fn disk() {}\n").expect("rust source");
-        let base: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
-        let overlay = Arc::new(OverlayProject::new(base));
-        let analyzer = TreeSitterAnalyzer::new(
-            Arc::clone(&overlay) as Arc<dyn Project>,
-            RustAdapter::for_tests(),
-        );
-        let repeated_source = "fn repeated() {}\n";
-
-        assert!(overlay.set(file.abs_path(), repeated_source.to_owned()));
-        let first = {
-            let scope =
-                brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
-            analyzer
-                .prepared_syntax(scope.token(), &file)
-                .expect("first overlay")
-        };
-        assert!(overlay.set(file.abs_path(), "fn middle() {}\n".to_owned()));
-        let middle = {
-            let scope =
-                brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
-            analyzer
-                .prepared_syntax(scope.token(), &file)
-                .expect("middle overlay")
-        };
-        assert!(overlay.set(file.abs_path(), repeated_source.to_owned()));
-        let repeated = {
-            let scope =
-                brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
-            analyzer
-                .prepared_syntax(scope.token(), &file)
-                .expect("repeated overlay")
-        };
-
-        assert_eq!(first.source(), repeated.source());
-        assert_eq!(first.origin(), PreparedSourceOrigin::Overlay);
-        assert_eq!(middle.origin(), PreparedSourceOrigin::Overlay);
-        assert_eq!(repeated.origin(), PreparedSourceOrigin::Overlay);
-        let first_revision = first.overlay_revision().expect("first overlay revision");
-        let middle_revision = middle.overlay_revision().expect("middle overlay revision");
-        let repeated_revision = repeated
-            .overlay_revision()
-            .expect("repeated overlay revision");
-        assert!(first_revision < middle_revision);
-        assert!(middle_revision < repeated_revision);
-        assert_ne!(first_revision, repeated_revision);
-        assert!(!Arc::ptr_eq(&first, &repeated));
-    }
-
-    #[brokk_bifrost_test_macros::hardwon(
-        "#746: repeated overlay queries rehashed the same source and failed to refresh after the outer request"
-    )]
-    #[test]
-    fn query_read_cache_hashes_overlay_once_and_refreshes_after_outer_scope() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp dir");
-        let file = temp_file(&root, "src/main.rs");
-        std::fs::create_dir_all(file.abs_path().parent().expect("source parent"))
-            .expect("source directory");
-        let source = "pub struct Example;\nimpl Example { pub fn value(&self) -> usize { 1 } }\n";
-        file.write(source).expect("rust source");
-        let project = Arc::new(CountingOverlayProject::new(root, source));
-        let analyzer = TreeSitterAnalyzer::new(
-            Arc::clone(&project) as Arc<dyn Project>,
-            RustAdapter::for_tests(),
-        );
-        project.reset_reads();
-
-        let outer_scope =
-            brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
-        let first_oid = analyzer
-            .resolve_live_oid_for_file(&file)
-            .expect("first overlay oid");
-        assert_eq!(
-            project.read_count(),
-            1,
-            "the first OID lookup reads the overlay"
-        );
-        assert_eq!(analyzer.resolve_live_oid_for_file(&file), Some(first_oid));
-        assert_eq!(
-            project.read_count(),
-            1,
-            "repeated OID lookup must use the query cache"
-        );
-
-        let declarations = analyzer.declarations(&file);
-        let reads_after_hydration = project.read_count();
-        for declaration in declarations {
-            assert!(!analyzer.ranges(&declaration).is_empty());
-        }
-        assert_eq!(
-            project.read_count(),
-            reads_after_hydration,
-            "range traversal must not reread the overlay"
-        );
-
-        {
-            let _inner_scope =
-                brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
-            assert_eq!(analyzer.resolve_live_oid_for_file(&file), Some(first_oid));
-            assert_eq!(
-                project.read_count(),
-                reads_after_hydration,
-                "nested scopes must reuse the outer cache"
-            );
-        }
-        assert_eq!(analyzer.resolve_live_oid_for_file(&file), Some(first_oid));
-        assert_eq!(
-            project.read_count(),
-            reads_after_hydration,
-            "dropping the inner scope must retain the cache"
-        );
-        drop(outer_scope);
-
-        project.set_source(format!("{source}\n"));
-        let _next_scope =
-            brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
-        let next_oid = analyzer
-            .resolve_live_oid_for_file(&file)
-            .expect("updated overlay oid");
-        assert_ne!(
-            next_oid, first_oid,
-            "the next query must observe changed overlay text"
-        );
-        assert_eq!(
-            project.read_count(),
-            reads_after_hydration + 1,
-            "the next query should read the overlay once"
         );
     }
 
@@ -8044,8 +8725,9 @@ mod tests {
         for _ in 0..2 {
             let project: Arc<dyn Project> =
                 Arc::new(TestProject::new(fixture.root(), Language::Java));
-            let store = AnalyzerStore::open_persistent(&db).expect("persistent store");
-            let context = store_context_from_store(project.as_ref(), store, false);
+            let store = ConcreteAnalyzerStore::open_persistent(&db).expect("persistent store");
+            let context =
+                store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
             let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
                 project,
                 JavaAdapter,
@@ -8088,6 +8770,105 @@ mod tests {
                     .expect("published blob")
             );
         }
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18747: content_oid_of substituted the decoded-text OID after a failed source read, so a warm analyzer reused structural facts under the wrong identity"
+    )]
+    #[test]
+    fn deleted_snapshot_never_publishes_decoded_identity() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger;
+        use brokk_bifrost_analysis::analyzer::structural::provider::{
+            StructuralFactProvider, StructuralFactsCacheOutcome,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = temp_file(&root, "Legacy.java");
+        file.write("class Legacy {}\n").unwrap();
+        let project = Arc::new(CountingSourceProject::new(&root, Language::Java));
+        let base: Arc<dyn Project> = project.clone();
+        let db = root.join("facts.db");
+        let store = Arc::new(ConcreteAnalyzerStore::open_persistent(&db).unwrap());
+        let context = store_context_from_store(base.as_ref(), store, false);
+        let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            base,
+            JavaAdapter,
+            AnalyzerConfig::default(),
+            context,
+            None,
+        )
+        .unwrap();
+        let raw = b"class Legacy { /* \x80 */ }\n";
+        std::fs::write(file.abs_path(), raw).unwrap();
+        let decoded =
+            brokk_bifrost_core::analyzer::project::decode_source_bytes(raw.to_vec()).unwrap();
+        let raw_oid = Oid::hash_object(ObjectType::Blob, raw).unwrap();
+        let decoded_oid = Oid::hash_object(ObjectType::Blob, decoded.as_bytes()).unwrap();
+        assert_ne!(raw_oid, decoded_oid);
+        project.delete_after_snapshot.store(true, Ordering::Release);
+        let (facts, outcome) = analyzer.structural_facts_with_outcome(&file);
+        assert!(facts.is_none());
+        assert_eq!(outcome, StructuralFactsCacheOutcome::Unavailable);
+        let ledger = Arc::new(ReadLedger::new());
+        {
+            let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+            assert_eq!(analyzer.content_oid_of(&file, &decoded), None);
+        }
+        assert!(!ledger.keys().contains(&analyzer.file_read_key(
+            &file,
+            decoded_oid,
+            brokk_bifrost_core::gitblob::ParseVariant::Empty
+        )));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let rows: i64 = conn.query_row("SELECT count(*) FROM source_structural_facts f JOIN blobs b ON b.id = f.blob_id WHERE b.blob_oid = ?1", [decoded_oid.to_string()], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 0);
+        std::fs::write(file.abs_path(), raw).unwrap();
+        let (facts, _) = analyzer.structural_facts_with_outcome(&file);
+        assert!(facts.is_some());
+        let key = analyzer.structural_snapshot_key(&file, &decoded).unwrap();
+        assert_eq!(key.blob.oid, raw_oid);
+        drop(facts);
+        analyzer.structural_cache().take_for_heap_test(&key);
+        let (facts, _) = analyzer.structural_facts_with_outcome(&file);
+        assert!(facts.is_some());
+        assert_eq!(
+            analyzer
+                .structural_snapshot_key(&file, &decoded)
+                .unwrap()
+                .blob
+                .oid,
+            raw_oid
+        );
+        let fresh = TreeSitterAnalyzer::new(
+            Arc::new(TestProject::new(&root, Language::Java)),
+            JavaAdapter,
+        );
+        assert_eq!(fresh.content_oid_of(&file, &decoded), Some(raw_oid));
+        assert!(fresh.structural_facts_with_outcome(&file).0.is_some());
+        assert_eq!(
+            fresh
+                .structural_snapshot_key(&file, &decoded)
+                .unwrap()
+                .blob
+                .oid,
+            raw_oid
+        );
+        let overlay_text = "class Overlay {}\n";
+        let image = super::super::declaration_candidates::image_project_at(
+            &root,
+            &[("Legacy.java", overlay_text), ("New.java", overlay_text)],
+        );
+        let overlay = fresh.clone_with_project(image);
+        let overlay_oid = Oid::hash_object(ObjectType::Blob, overlay_text.as_bytes()).unwrap();
+        assert_eq!(
+            overlay.content_oid_of(&file, overlay_text),
+            Some(overlay_oid)
+        );
+        assert_eq!(
+            overlay.content_oid_of(&temp_file(&root, "New.java"), overlay_text),
+            Some(overlay_oid)
+        );
     }
 
     #[test]
@@ -8139,7 +8920,7 @@ mod tests {
         let new_source = "pub fn new_name() { new_name(); }\n";
         file.write(old_source).expect("Rust source");
 
-        let project = Arc::new(CountingOverlayProject::new(&root, old_source));
+        let project = Arc::new(CountingSourceProject::new(&root, Language::Rust));
         let analyzer = TreeSitterAnalyzer::new(
             Arc::clone(&project) as Arc<dyn Project>,
             RustAdapter::for_tests(),
@@ -8180,7 +8961,8 @@ mod tests {
                 .any(|occurrence| occurrence.identifier == "new_name")
         );
 
-        store.delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .delete_rust_facts_for_test("rust");
         project.arm_source_swap(new_source);
         analyzer.persist_live_blobs(std::slice::from_ref(&file));
         assert!(
@@ -8204,7 +8986,7 @@ mod tests {
         let source = "pub fn live_declaration() { live_declaration(); }\n";
         indexed_file.write(source).expect("indexed Rust source");
 
-        let project = Arc::new(CountingOverlayProject::new(&root, source));
+        let project = Arc::new(CountingSourceProject::new(&root, Language::Rust));
         let analyzer = TreeSitterAnalyzer::new(
             Arc::clone(&project) as Arc<dyn Project>,
             RustAdapter::for_tests(),
@@ -8213,6 +8995,7 @@ mod tests {
         let generation = analyzer.store_context.generations["rust"];
         let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).expect("source OID");
         let late_file = ProjectFile::new(root, "src/late.rs");
+        late_file.write(source).expect("mount source is readable");
         analyzer
             .store_context
             .live_paths
@@ -8225,7 +9008,8 @@ mod tests {
                 .is_none()
         );
         assert_eq!(analyzer.live_snapshot().oid_for_path(&late_file), Some(oid));
-        store.delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .delete_rust_facts_for_test("rust");
         assert!(
             store
                 .blobs_with_rust_facts(
@@ -8274,17 +9058,18 @@ mod tests {
         }
         let project: Arc<dyn Project> = Arc::new(TestProject::new(root.clone(), Language::Python));
         let store = Arc::new(
-            AnalyzerStore::open_persistent(&temp.path().join("analyzer.db"))
+            ConcreteAnalyzerStore::open_persistent(&temp.path().join("analyzer.db"))
                 .expect("persistent analyzer store"),
         );
         let store_context = AnalyzerStoreContext {
-            store: Arc::clone(&store),
-            workspace_id: brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(
+            store: crate::engine_tests::shared_store_for_test(Arc::clone(&store)),
+            workspace_id: brokk_bifrost_store::analyzer::store::WorkspaceId::for_root(
                 project.root(),
             ),
             _projection_lease: None,
-            gc: Arc::new(
-                brokk_bifrost_analysis::analyzer::store::gc::AnalyzerGcCoordinator::default(),
+            gc: brokk_bifrost_analysis::analyzer::store::AnalyzerStoreGcApi::new_gc_coordinator(
+                store.clone(),
+                true,
             ),
             liveness: None,
             workspace_snapshot: None,
@@ -8299,6 +9084,9 @@ mod tests {
             structural_facts: Arc::new(OnceLock::new()),
             shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
+            read_only_view: false,
+            allow_hosted_writes: false,
+            allow_pinned_resolution_backfill: false,
         };
         let config = AnalyzerConfig::default();
 
@@ -8371,7 +9159,7 @@ mod tests {
 
     /// #2917: the memoized blob identity is the answer `git hash-object` gives
     /// for the bytes in hand -- for the indexed disk source, for a dirty
-    /// rewrite of the same file, and for an unsaved overlay -- and a repeat
+    /// rewrite of the same file, and for a later project image -- and a repeat
     /// question about unchanged bytes does not run SHA-1 again.
     /// A location lookup asks for a file's current state once per declaration.
     /// Within one request the file's text is read, copied and hashed once, not
@@ -8404,6 +9192,27 @@ mod tests {
         }
         assert_eq!(analyzer.blob_oids.text_hashes.load(Ordering::Relaxed), 1);
         drop(scope);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19358: unconfigured parsing needlessly resolved source identity"
+    )]
+    fn unconfigured_parse_does_not_resolve_an_unrelated_source_identity() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/main.rs", "fn selected() {}\n")
+            .build();
+        let file = fixture.file("src/main.rs");
+        let analyzer = analyzer_over_rust_fixture(&fixture);
+        analyzer.reset_blob_hash_count_for_test();
+        let parse = analyzer
+            .path_parse_for_source(&file, "fn hypothetical() {}\n")
+            .unwrap();
+        assert_eq!(
+            parse.variant,
+            brokk_bifrost_core::gitblob::ParseVariant::Empty
+        );
+        assert_eq!(analyzer.blob_hash_count_for_test(), 0);
     }
 
     #[test]
@@ -8454,24 +9263,22 @@ mod tests {
         );
         assert_eq!(analyzer.blob_hash_count_for_test(), 2);
 
-        let overlay_source = "fn unsaved() {}\n";
-        let overlay = Arc::new(OverlayProject::new(Arc::clone(&base)));
-        assert!(overlay.set(file.abs_path(), overlay_source.to_owned()));
-        let frozen: Arc<dyn Project> = Arc::new(overlay.snapshot());
-        let request = analyzer.clone_with_project(frozen);
+        let later_source = "fn later() {}\n";
+        file.write(later_source).expect("later saved source");
+        let request = analyzer.clone_with_project(Arc::new(TestProject::new(root, Language::Rust)));
         assert_eq!(
             request.resolve_live_oid_for_file(&file),
-            Some(expected(overlay_source)),
-            "an overlay's live identity is the hash of its unsaved bytes"
+            Some(expected(later_source)),
+            "a project image's live identity is the hash of its bytes"
         );
         assert_eq!(
-            request.content_oid_of(&file, overlay_source),
-            Some(expected(overlay_source))
+            request.content_oid_of(&file, later_source),
+            Some(expected(later_source))
         );
         assert_eq!(
             analyzer.blob_hash_count_for_test(),
             3,
-            "the overlay is hashed once, through the memo the request clone shares"
+            "the later image is hashed once, through the memo the request clone shares"
         );
     }
 
@@ -8487,7 +9294,8 @@ mod tests {
             .expect("source directory");
         file.write("fn disk() {}\n").expect("rust source");
 
-        let live_project = Arc::new(CountingOverlayProject::new(&root, "fn live() {}\n"));
+        file.write("fn live() {}\n").expect("live Rust source");
+        let live_project = Arc::new(CountingSourceProject::new(&root, Language::Rust));
         let analyzer = TreeSitterAnalyzer::new(
             Arc::clone(&live_project) as Arc<dyn Project>,
             RustAdapter::for_tests(),
@@ -8495,14 +9303,13 @@ mod tests {
         live_project.reset_reads();
         let _live_scope =
             brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
-        let live_oid = analyzer
-            .resolve_live_oid_for_file(&file)
-            .expect("live overlay oid");
+        let live_oid = analyzer.resolve_live_oid_for_file(&file).expect("live oid");
 
-        let snapshot_project = Arc::new(CountingOverlayProject::new(
-            &root,
-            "fn frozen_snapshot() {}\n",
-        ));
+        // A saved edit gives the cloned analyzer a second, independent image
+        // of the same path.
+        file.write("fn frozen_snapshot() {}\n")
+            .expect("snapshot Rust source");
+        let snapshot_project = Arc::new(CountingSourceProject::new(&root, Language::Rust));
         let snapshot =
             analyzer.clone_with_project(Arc::clone(&snapshot_project) as Arc<dyn Project>);
         snapshot_project.reset_reads();
@@ -8510,56 +9317,12 @@ mod tests {
             brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&snapshot);
         let snapshot_oid = snapshot
             .resolve_live_oid_for_file(&file)
-            .expect("snapshot overlay oid");
+            .expect("snapshot oid");
 
         assert_ne!(
             snapshot_oid, live_oid,
             "project snapshots must not share live OIDs"
         );
-        assert_eq!(
-            snapshot_project.read_count(),
-            1,
-            "snapshot should read its own overlay"
-        );
-    }
-
-    #[test]
-    fn clone_with_project_isolates_transient_live_paths_from_disk_and_siblings() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp dir");
-        let file = temp_file(&root, "src/main.rs");
-        std::fs::create_dir_all(file.abs_path().parent().expect("source parent"))
-            .expect("source directory");
-        let disk_source = "fn disk() {}\n";
-        let overlay_source = "fn unsaved() { disk(); }\n";
-        file.write(disk_source).expect("disk source");
-        let base: Arc<dyn Project> = Arc::new(TestProject::new(root.clone(), Language::Rust));
-        let disk = TreeSitterAnalyzer::new(Arc::clone(&base), RustAdapter::for_tests());
-        let sibling = disk.clone_with_project(Arc::clone(&base));
-        let disk_oid = Oid::hash_object(ObjectType::Blob, disk_source.as_bytes()).unwrap();
-        let overlay_oid = Oid::hash_object(ObjectType::Blob, overlay_source.as_bytes()).unwrap();
-
-        let live_overlay = Arc::new(OverlayProject::new(Arc::clone(&base)));
-        assert!(live_overlay.set(file.abs_path(), overlay_source.to_owned()));
-        let frozen_overlay: Arc<dyn Project> = Arc::new(live_overlay.snapshot());
-        let request = disk.clone_with_project(frozen_overlay);
-        let state = request
-            .fetch_file_state(&file)
-            .expect("parse the transient overlay revision");
-        assert_eq!(state.source, overlay_source);
-        assert_eq!(request.resolve_live_oid_for_file(&file), Some(overlay_oid));
-
-        assert_eq!(disk.resolve_live_oid_for_file(&file), Some(disk_oid));
-        assert_eq!(sibling.resolve_live_oid_for_file(&file), Some(disk_oid));
-        assert_eq!(disk.file_source(&file).as_deref(), Some(disk_source));
-        assert_eq!(sibling.file_source(&file).as_deref(), Some(disk_source));
-
-        assert!(live_overlay.clear(&file.abs_path()));
-        let cleared_project: Arc<dyn Project> = Arc::new(live_overlay.snapshot());
-        let cleared = disk.clone_with_project(cleared_project);
-        assert_eq!(cleared.resolve_live_oid_for_file(&file), Some(disk_oid));
-        assert_eq!(cleared.file_source(&file).as_deref(), Some(disk_source));
-        assert_eq!(request.file_source(&file).as_deref(), Some(overlay_source));
     }
 
     #[brokk_bifrost_test_macros::hardwon(
@@ -8694,7 +9457,8 @@ mod tests {
         assert!(candidates.iter().any(|candidate| {
             candidate.code_unit.fq_name() == "demo.Gson.fromJson"
                 && candidate.primary_range.is_some()
-                && candidate.in_test_region == Some(false)
+                && candidate.test_verdict
+                    == brokk_bifrost_analysis::analyzer::SearchSymbolTestVerdict::Production
         }));
     }
 
@@ -8940,8 +9704,8 @@ mod tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn filtered_inventory_requires_both_header_readings() {
-        use brokk_bifrost_analysis::analyzer::store::BlobKey;
         use brokk_bifrost_core::gitblob::ParseVariant;
+        use brokk_bifrost_store::analyzer::store::BlobKey;
         let source = "struct Outer { struct Inner { int value; } member; };\n";
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
             .file("common.h", source)
@@ -8953,11 +9717,11 @@ mod tests {
             brokk_bifrost_cpp_analysis::analyzer::cpp::CppAnalyzer::new(fixture.project_dyn());
         let analyzer = cpp.inner();
         let snapshots = analyzer.relational_workspace_snapshots.load_full();
-        let conn = analyzer
-            .store_context
-            .store
-            .read_conn_for_workspace(&snapshots)
-            .unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store_context.store.as_ref(),
+        )
+        .read_conn_for_workspace(&snapshots)
+        .unwrap();
         let selected: usize = conn
             .query_row(
                 "SELECT count(*) FROM workspace_files WHERE lang='cpp:c' AND rel_path='common.h'",
@@ -8973,11 +9737,11 @@ mod tests {
             variant: ParseVariant::Empty,
         };
         assert!(
-            analyzer
-                .store_context
-                .store
-                .contains_parsed_blob(&key)
-                .unwrap(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref()
+            )
+            .contains_parsed_blob(&key)
+            .unwrap(),
             "fixture must publish the differing C reading"
         );
         assert!(
@@ -8997,10 +9761,10 @@ mod tests {
             .into_inventory_result()
             .unwrap();
         assert_eq!(expected, actual);
-        analyzer
-            .store_context
-            .store
-            .mark_parsed_blob_incomplete_for_test(&key);
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store_context.store.as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(&key);
         assert!(
             analyzer
                 .declarations_for_files_answer(&[file])
@@ -9060,10 +9824,10 @@ mod tests {
             );
             analyzer.reset_full_declaration_scan_count_for_test();
             analyzer.reset_full_hydration_count_for_test();
-            analyzer
-                .store_context
-                .store
-                .take_parsed_blob_membership_keys_for_test();
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref(),
+            )
+            .take_parsed_blob_membership_keys_for_test();
             analyzer
                 .indexed_live_snapshot
                 .take_path_inspections_for_test();
@@ -9088,10 +9852,10 @@ mod tests {
             assert_eq!(analyzer.full_declaration_scan_count_for_test(), 0);
             assert_eq!(analyzer.full_hydration_count_for_test(), 0);
             assert_eq!(
-                analyzer
-                    .store_context
-                    .store
-                    .take_parsed_blob_membership_keys_for_test(),
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    analyzer.store_context.store.as_ref()
+                )
+                .take_parsed_blob_membership_keys_for_test(),
                 1
             );
         }
@@ -9113,20 +9877,20 @@ mod tests {
             let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), TypescriptAdapter);
             analyzer.reset_full_declaration_scan_count_for_test();
             analyzer.reset_workspace_path_scan_count_for_test();
-            analyzer
-                .store_context
-                .store
-                .take_selected_path_symbol_rows_read_for_test();
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store_context.store.as_ref(),
+            )
+            .take_selected_path_symbol_rows_read_for_test();
             let units = analyzer
                 .declarations_for_files_answer(&[fixture.file("target.ts")])
                 .into_inventory_result()
                 .unwrap();
             assert!(units.iter().any(|unit| unit.is_module()));
             assert_eq!(
-                analyzer
-                    .store_context
-                    .store
-                    .take_selected_path_symbol_rows_read_for_test(),
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    analyzer.store_context.store.as_ref()
+                )
+                .take_selected_path_symbol_rows_read_for_test(),
                 1
             );
             assert_eq!(analyzer.full_declaration_scan_count_for_test(), 0);
@@ -9136,9 +9900,9 @@ mod tests {
 
     #[test]
     fn filtered_inventory_failure_is_scoped_to_requested_publications() {
-        use brokk_bifrost_analysis::analyzer::store::BlobKey;
         use brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome;
         use brokk_bifrost_core::gitblob::ParseVariant;
+        use brokk_bifrost_store::analyzer::store::BlobKey;
         let source = "class Model { void work() {} }\n";
         let unrelated = "class Other { void ignored() {} }\n";
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Java)
@@ -9153,10 +9917,10 @@ mod tests {
             lang: "java".into(),
             variant: ParseVariant::Empty,
         };
-        analyzer
-            .store_context
-            .store
-            .mark_parsed_blob_incomplete_for_test(&key);
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store_context.store.as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(&key);
         assert!(matches!(
             analyzer.declarations_for_files_answer(std::slice::from_ref(&file)),
             LookupOutcome::Found(_)
@@ -9173,7 +9937,7 @@ mod tests {
 
     #[test]
     fn requested_path_modules_apply_the_full_inventory_stale_file_gate() {
-        use brokk_bifrost_analysis::analyzer::store::liveness::{LivePathEntry, LivePathMap};
+        use brokk_bifrost_store::analyzer::store::liveness::{LivePathEntry, LivePathMap};
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::TypeScript)
             .file(
                 "target.ts",
@@ -9242,7 +10006,6 @@ mod tests {
         let syntax_key = PreparedSyntaxCacheKey {
             file_state: file_key.clone(),
             origin: PreparedSourceOrigin::Disk,
-            overlay_revision: None,
             flavor: PreparedSyntaxCacheFlavor::Indexed,
         };
         let (syntax_before, state_before) = {

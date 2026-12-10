@@ -15,6 +15,7 @@ enum ScalarValue {
     Boolean(bool),
     Enum(String),
     Declaration(String),
+    SiteValue(results::SiteConstant),
 }
 
 fn scalar(value: CodeQueryRowScalarRef<'_>) -> ScalarValue {
@@ -29,6 +30,7 @@ fn scalar(value: CodeQueryRowScalarRef<'_>) -> ScalarValue {
         CodeQueryRowScalarRef::DeclarationIdentity(value) => {
             ScalarValue::Declaration(value.to_owned())
         }
+        CodeQueryRowScalarRef::SiteValue(value) => ScalarValue::SiteValue(value.to_owned()),
     }
 }
 

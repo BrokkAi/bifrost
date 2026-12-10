@@ -3,7 +3,7 @@
 use super::{SemanticModelOverlay, SemanticModelSymbol};
 type Owners = Result<
     Vec<Arc<SemanticModelSymbol>>,
-    brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen,
+    brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen,
 >;
 use crate::analyzer::IAnalyzer;
 use crate::analyzer::usages::common::{QueryReadMemo, query_memo_value};
@@ -184,7 +184,7 @@ mod tests {
                     analyzer.record_read(read.clone());
                     analyzer.record_query_incomplete(gap.clone());
                     Err(
-                        brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen::jvm(
+                        brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::jvm(
                             "missing trait evidence",
                         ),
                     )

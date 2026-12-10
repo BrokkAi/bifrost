@@ -44,8 +44,8 @@ use crate::imports::csharp_static_using_from_import;
 use crate::syntax::{
     CSharpMemberName, CSharpNamedArgumentLabel, csharp_attribute_type_names,
     csharp_conditional_member_access, csharp_constant_pattern_type_candidate,
-    csharp_member_access_type_receiver, csharp_member_name, csharp_named_argument_label,
-    csharp_nameof_type_candidates, csharp_relational_generic_call,
+    csharp_is_write_accessor, csharp_member_access_type_receiver, csharp_member_name,
+    csharp_named_argument_label, csharp_nameof_type_candidates, csharp_relational_generic_call,
     csharp_relational_generic_call_for_argument, csharp_type_leftmost_identifier,
     csharp_type_reference_root, csharp_type_terminal_identifier,
     csharp_unqualified_invocation_for_name, map_csharp_type_arguments,
@@ -113,7 +113,7 @@ struct CsScan<'a> {
     file: &'a ProjectFile,
     source: &'a str,
     class_ranges: ClassRangeIndex,
-    using_aliases: Arc<HashMap<String, String>>,
+    using_aliases: Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>>,
     method_group_cache: DoubtMemo<(String, String), UnqualifiedMethodGroupResolution>,
     member_cache: DoubtMemo<MemberCacheKey, Vec<String>>,
     extension_cache: DoubtMemo<ExtensionCacheKey, Vec<String>>,
@@ -433,6 +433,9 @@ fn walk(
             let enters_scope = SCOPE_NODES.contains(&node.kind());
             if enters_scope {
                 bindings.enter_scope();
+                if csharp_is_write_accessor(node) {
+                    bindings.declare_shadow("value");
+                }
             }
             seed_declaration(node, token, ctx, bindings);
             ctx.site_mark = ctx.membership.site();
@@ -534,6 +537,23 @@ fn record_reference(
                             );
                         }
                     }
+                }
+                return;
+            }
+            if let Some(crate::structural::CSharpInitializerLabel::With {
+                typed_receiver, ..
+            }) = crate::structural::csharp_initializer_label(node)
+            {
+                let name = node_text(node, ctx.source);
+                if !ctx.may_match_terminal(name) {
+                    return;
+                }
+                if let Some(owner) = typed_receiver
+                    .and_then(|receiver| receiver_type_fqn(receiver, token, ctx, bindings))
+                {
+                    ctx.record_nearest_member(token, &owner, name, node, None, None, false);
+                } else {
+                    ctx.record_unproven(name, node);
                 }
                 return;
             }

@@ -215,6 +215,7 @@ mod tests {
                 BTreeSet::from([
                     "windows".into(),
                     "unix".into(),
+                    "target_family = \"unix\"".into(),
                     "target_pointer_width = \"64\"".into(),
                     "target_endian = \"little\"".into(),
                 ]),
@@ -223,13 +224,17 @@ mod tests {
             (
                 BTreeSet::from([
                     "unix".into(),
+                    "target_family = \"unix\"".into(),
                     "target_pointer_width = \"64\"".into(),
                     "target_endian = \"little\"".into(),
                 ]),
                 [Inactive, Active, Inactive],
             ),
             (
-                BTreeSet::from(["target_endian = \"little\"".into()]),
+                BTreeSet::from([
+                    "target_endian = \"little\"".into(),
+                    "target_family = \"wasm\"".into(),
+                ]),
                 [Inactive, Inactive, Active],
             ),
         ] {

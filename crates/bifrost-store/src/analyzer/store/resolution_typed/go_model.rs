@@ -10,8 +10,8 @@ use crate::analyzer::resolution::{
 };
 use crate::analyzer::semantic_model::TypeRef;
 use crate::analyzer::semantic_model::overlay::{
-    ModelOwnerAnswer, ModelProviderSelection, ModelSymbolRef, ModelTypeOwnerAnswer,
-    SemanticModelSymbolKind as Kind,
+    ModelOwnerAnswer, ModelProviderSelection, ModelRefMapping, ModelSymbolRef,
+    ModelTypeOwnerAnswer, SemanticModelSymbolKind as Kind,
 };
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 use brokk_bifrost_core::analyzer::resolution_facts::{IntrinsicTypeKind, ResolutionNamespace};
@@ -128,9 +128,12 @@ impl TypeTermHooks for GoTypeTermHooks<'_, '_, '_> {
                 &self.source.selection.shared_names(),
             );
         self.nominal_name = Some(declaration.name);
+        // A model-declared owner is named by its qualified name, not built in.
+        // This matches the descriptor that `visit_external_type_descriptors`
+        // synthesizes for the same identity before any signature is lowered.
         Ok(Some((
             identity,
-            IntrinsicTypeKind::LanguageBuiltin,
+            IntrinsicTypeKind::ExternalOwner,
             declaration.qualified_name,
         )))
     }
@@ -413,6 +416,15 @@ impl SelectedResolutionTypedSource<'_, '_> {
                 &module.provenance,
             ),
         };
+        let mapping = authority.model_canonical_ref(&owner, &selection, cancellation);
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let mapping = mapping
+            .map_err(|error| StoreError::new(format!("Go model owner mapping: {error:?}")))?;
+        let ModelRefMapping::Mapped(owner) = mapping else {
+            return Ok(Some(None));
+        };
         let declarations = authority.model_member_declarations(&owner, &selection, cancellation);
         if cancellation.is_cancelled() {
             return Ok(None);
@@ -432,7 +444,7 @@ impl SelectedResolutionTypedSource<'_, '_> {
         };
         let symbol = &member.declaration;
         if symbol.kind != Kind::Function
-            || symbol.provenance.ambiguous
+            || symbol.composed_identity().ambiguous
             || symbol.visibility != crate::analyzer::semantic_model::Visibility::Public
             || symbol.has_receiver()
             || !symbol.is_static()
@@ -499,10 +511,24 @@ impl SelectedResolutionTypedSource<'_, '_> {
         let Some(owner_id) = declaration.owner_id.as_ref() else {
             return Ok(Some(None));
         };
+        let owner_ref = ModelSymbolRef {
+            symbol_id: owner_id.clone(),
+            provider: member.provider.clone(),
+        };
+        let mapping = authority.model_canonical_ref(&owner_ref, &selection, cancellation);
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let mapping = mapping.map_err(|error| {
+            StoreError::new(format!("{family} callable owner mapping: {error:?}"))
+        })?;
+        let ModelRefMapping::Mapped(owner_ref) = mapping else {
+            return Ok(Some(None));
+        };
         let owners = authority.model_selected_groups(
             family,
             &TypeRef::Declared {
-                id: owner_id.clone(),
+                id: owner_ref.symbol_id.clone(),
                 arguments: Vec::new(),
                 nullable: false,
             },
@@ -515,9 +541,9 @@ impl SelectedResolutionTypedSource<'_, '_> {
         let owners = owners
             .map_err(|error| StoreError::new(format!("{family} callable owner: {error:?}")))?;
         let Some(owner) = owners.into_iter().flatten().find(|owner| {
-            owner.id == *owner_id
+            owner.id == owner_ref.symbol_id
                 && crate::analyzer::semantic_model::overlay::ModelProvider::from(&owner.provenance)
-                    == member.provider
+                    == owner_ref.provider
         }) else {
             return Ok(Some(None));
         };
@@ -527,7 +553,7 @@ impl SelectedResolutionTypedSource<'_, '_> {
             declaration,
             owner.kind,
             ExternalOwnerIdentity {
-                provider_id: member.provider.pack_digest.clone().into(),
+                provider_id: owner_ref.provider.pack_digest.into(),
                 owner_fqn: owner.qualified_name.into(),
             },
             cancellation,
@@ -716,6 +742,15 @@ impl SelectedResolutionTypedSource<'_, '_> {
         {
             return Ok(Some(None));
         }
+        let mapping = authority.model_canonical_ref(&owner, &selection, cancellation);
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let mapping = mapping
+            .map_err(|error| StoreError::new(format!("Go model owner mapping: {error:?}")))?;
+        let ModelRefMapping::Mapped(owner) = mapping else {
+            return Ok(Some(None));
+        };
         let declarations = authority.model_member_declarations(&owner, &selection, cancellation);
         if cancellation.is_cancelled() {
             return Ok(None);
@@ -726,7 +761,13 @@ impl SelectedResolutionTypedSource<'_, '_> {
             return Ok(Some(None));
         };
         let names = source.selection.shared_names();
-        let mut completion = ResolutionCompletion::Complete;
+        let mut completion = if declarations.joined_member_inventory_complete() {
+            ResolutionCompletion::Complete
+        } else {
+            ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
+                definition,
+            )])
+        };
         let mut fields = Vec::new();
         let mut field_names = Vec::new();
         let mut methods = Vec::new();
@@ -739,6 +780,12 @@ impl SelectedResolutionTypedSource<'_, '_> {
         for member in &declarations.members {
             if cancellation.is_cancelled() {
                 return Ok(None);
+            }
+            if member.declaration.composed_identity().ambiguous {
+                completion = completion.combine(&ResolutionCompletion::incomplete([
+                    ResolutionIncompleteReason::UnsupportedSemantic(definition),
+                ]));
+                continue;
             }
             let callable_lookup = ResolutionLookupSemanticRecipe::new(
                 Language::Go,
@@ -871,10 +918,9 @@ impl SelectedResolutionTypedSource<'_, '_> {
                 // A private embedding can lack a retained Field record. Preserve
                 // its authored edge rather than silently closing an empty surface.
                 if matches.len() > 1 {
-                    let reason = source.context_identities.named_semantic(
+                    let reason = source.context_identities.named_unaudited_semantic(
                         member_digest(&owner, b"bifrost-go-model-embedding-unproven:v1").finish(),
-                        "GoModelEmbeddingUnproven",
-                        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                        brokk_bifrost_store_api::resolution::FrozenLabel::GoModelEmbeddingUnproven,
                         "go-model-embedding-field-join-unproven",
                     );
                     completion = completion.combine(&ResolutionCompletion::incomplete([

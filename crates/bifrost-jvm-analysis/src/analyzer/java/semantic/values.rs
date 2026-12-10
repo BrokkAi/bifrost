@@ -3,6 +3,9 @@ use brokk_bifrost_analysis::analyzer::java_integral_parameter::JavaScalarType;
 use crate::analyzer::java::semantic::syntax::*;
 
 use crate::analyzer::java::semantic::*;
+use crate::analyzer::jvm::field_identity::field_member_locator;
+
+const JAVA_BOOLEAN_OPERATOR_RESULT: &str = "java.boolean_operator_result";
 
 /// Whether a local or formal parameter declaration structurally declares an
 /// array value. Java permits dimensions either in the type (`int[] values`)
@@ -37,11 +40,15 @@ pub(in crate::analyzer::java::semantic) struct FieldDeclarationAnchor<'tree> {
 
 pub(in crate::analyzer::java::semantic) struct JavaDeclarationInventory<'tree> {
     pub(in crate::analyzer::java::semantic) field_anchors:
-        HashMap<(usize, Box<str>), Option<FieldDeclarationAnchor<'tree>>>,
+        UniqueDeclarations<(usize, Box<str>), FieldDeclarationAnchor<'tree>>,
     pub(in crate::analyzer::java::semantic) type_nodes:
         HashMap<(usize, Box<str>), Option<Node<'tree>>>,
     pub(in crate::analyzer::java::semantic) type_roots: HashSet<Box<str>>,
+    pub(in crate::analyzer::java::semantic) annotation_shadows: HashSet<Box<str>>,
     pub(in crate::analyzer::java::semantic) pattern_names: HashSet<Box<str>>,
+    pub(in crate::analyzer::java::semantic) method_nodes:
+        HashMap<(usize, Box<str>), Option<Node<'tree>>>,
+    pub(in crate::analyzer::java::semantic) has_static_import: bool,
 }
 
 // Test-only work counters: inventory builds and tree nodes visited by them, on
@@ -59,10 +66,13 @@ thread_local! {
 pub(in crate::analyzer::java::semantic) fn java_declaration_inventory<'tree>(
     prepared: &'tree PreparedSyntaxTree,
 ) -> JavaDeclarationInventory<'tree> {
-    let mut field_anchors = HashMap::default();
+    let mut field_anchors = UniqueDeclarations::default();
     let mut pattern_names = HashSet::default();
     let mut type_roots = HashSet::default();
+    let mut annotation_shadows = HashSet::default();
     let mut type_nodes = HashMap::<(usize, Box<str>), Option<Node<'tree>>>::default();
+    let mut method_nodes = HashMap::<(usize, Box<str>), Option<Node<'tree>>>::default();
+    let mut has_static_import = false;
     let mut stack = vec![prepared.tree().root_node()];
     #[cfg(test)]
     INVENTORY_BUILDS.with(|builds| builds.set(builds.get() + 1));
@@ -86,12 +96,31 @@ pub(in crate::analyzer::java::semantic) fn java_declaration_inventory<'tree>(
             .and_then(|name| node_text(prepared.source(), name))
         {
             type_roots.insert(name.into());
+            annotation_shadows.insert(name.into());
             let mut scope = node.parent().expect("named type has a declaration scope");
             if scope.kind() == "enum_body_declarations" {
                 scope = scope.parent().expect("enum members have an enum body");
             }
             type_nodes
                 .entry((scope.id(), name.into()))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(node));
+        }
+        if node.kind() == "import_declaration" {
+            has_static_import |= has_child_kind(node, "static");
+        }
+        if node.kind() == "method_declaration"
+            && let Some(owner) = node
+                .parent()
+                .filter(|body| body.kind() == "class_body")
+                .and_then(|body| body.parent())
+                .filter(|owner| owner.kind() == "class_declaration")
+            && let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| node_text(prepared.source(), name))
+        {
+            method_nodes
+                .entry((owner.id(), name.into()))
                 .and_modify(|entry| *entry = None)
                 .or_insert(Some(node));
         }
@@ -104,10 +133,13 @@ pub(in crate::analyzer::java::semantic) fn java_declaration_inventory<'tree>(
                 raw.to_string(),
             );
             if !import.is_wildcard
-                && brokk_bifrost_jvm::java::imports::non_static_import_path(&import).is_some()
-                && let Some(identifier) = import.identifier
+                && let Some(identifier) = import.identifier.as_deref()
             {
-                type_roots.insert(identifier.into_boxed_str());
+                // A static single-member import can import a nested annotation type too.
+                annotation_shadows.insert(identifier.into());
+                if brokk_bifrost_jvm::java::imports::non_static_import_path(&import).is_some() {
+                    type_roots.insert(identifier.into());
+                }
             }
         }
         if matches!(node.kind(), "field_declaration" | "constant_declaration") {
@@ -129,19 +161,15 @@ pub(in crate::analyzer::java::semantic) fn java_declaration_inventory<'tree>(
                 let Some(owner) = enclosing_type_node(node) else {
                     continue;
                 };
-                match field_anchors.entry((owner.id(), text.into())) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(Some(FieldDeclarationAnchor {
-                            anchor,
-                            declaration: declarator,
-                            is_static,
-                            is_array,
-                        }));
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry.insert(None);
-                    }
-                }
+                field_anchors.insert(
+                    (owner.id(), text.into()),
+                    FieldDeclarationAnchor {
+                        anchor,
+                        declaration: declarator,
+                        is_static,
+                        is_array,
+                    },
+                );
             }
         }
         let mut cursor = node.walk();
@@ -151,7 +179,10 @@ pub(in crate::analyzer::java::semantic) fn java_declaration_inventory<'tree>(
         field_anchors,
         type_nodes,
         type_roots,
+        annotation_shadows,
         pattern_names,
+        method_nodes,
+        has_static_import,
     }
 }
 
@@ -521,6 +552,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         };
         let mut ordinal = 0_u32;
         for (slot, node) in slots {
+            if self.session.cancellation().is_cancelled() {
+                return Err(JavaLoweringError::Cancelled(Box::new(
+                    builder.prospective_work(),
+                )));
+            }
             let anchor = source_anchor(node, 0).map_err(JavaLoweringError::Invalid)?;
             let metadata = self.session.add_mapping_with_ast_identity(
                 builder,
@@ -601,9 +637,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if let Some(value) = self.expression_values.get(&node.id()) {
             return Ok(*value);
         }
-        let kind = if kind == SemanticValueKind::Constant {
+        // A decoded string or integer literal publishes its value, so a
+        // consumer can tell two constants apart (a collection key or
+        // position, #10989).
+        let kind = if super::control::java_operator_result_is_data_free(node) {
+            SemanticValueKind::LanguageDefined(JAVA_BOOLEAN_OPERATOR_RESULT.into())
+        } else if kind == SemanticValueKind::Constant {
             brokk_bifrost_jvm::java::decoded_string_literal_value(node, self.prepared.source())
                 .map(|value| SemanticValueKind::ConstantString(value.into_boxed_str()))
+                .or_else(|| {
+                    crate::analyzer::java::semantic::numeric::java_numeric_literal(
+                        self.prepared.source(),
+                        node,
+                    )
+                    .and_then(|literal| literal.integer_kind())
+                })
                 .unwrap_or(kind)
         } else {
             kind
@@ -651,25 +699,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         let value = self.expression_value(builder, node, SemanticValueKind::Constant)?;
         self.constant_index_values.insert(text.into(), value);
-        Ok(value)
-    }
-
-    /// The canonical value of array position `ordinal`, the one every
-    /// `array[ordinal]` access that spells that decimal literal shares (see
-    /// [`Self::index_value`]). An array initializer stores its elements at
-    /// these values so a later constant-index read finds the same location.
-    pub(in crate::analyzer::java::semantic) fn ordinal_index_value(
-        &mut self,
-        builder: &mut ProcedureCfgBuilder,
-        point: ProgramPointId,
-        ordinal: usize,
-    ) -> Result<ValueId, JavaLoweringError> {
-        let spelling = ordinal.to_string();
-        if let Some(value) = self.constant_index_values.get(spelling.as_str()) {
-            return Ok(*value);
-        }
-        let value = self.value(builder, point, SemanticValueKind::Constant)?;
-        self.constant_index_values.insert(spelling.into(), value);
         Ok(value)
     }
 
@@ -859,13 +888,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .field_declaration_anchors
             .get(&(owner.id(), name.into()))
         {
-            Some(Some(field)) => {
+            Some(field) => {
                 return SourceFieldLookup::Found {
                     owner,
                     field: *field,
                 };
             }
-            Some(None) => return SourceFieldLookup::Open,
+            None if self
+                .field_declaration_anchors
+                .contains_key(&(owner.id(), name.into())) =>
+            {
+                return SourceFieldLookup::Open;
+            }
             None => {}
         }
         if owner.child_by_field_name("superclass").is_some()
@@ -1006,6 +1040,65 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
     }
 
+    /// The field belongs to the directly enclosing type and its use does not
+    /// require a generic field checkcast. No cross-file lookup is involved.
+    pub(super) fn claimable_this_field_type(&self, access: Node<'tree>) -> Option<Node<'tree>> {
+        self.receiver?;
+        if access.kind() == "identifier" {
+            self.implicit_instance_field_locator(access)?;
+        } else if access.kind() != "field_access"
+            || access.child_by_field_name("object")?.kind() != "this"
+        {
+            return None;
+        }
+        let (owner, field) = self.source_field_declaration(access)?;
+        if field.is_static || field.is_array || enclosing_type_node(access)? != owner {
+            return None;
+        }
+        let ty = java_binding_type(field.declaration)?;
+        // An unboxed primitive cannot be a method receiver, even in an
+        // error-recovered source tree.
+        if JavaScalarType::from_type(ty).is_some()
+            && access.parent().is_some_and(|parent| {
+                parent.kind() == "method_invocation"
+                    && parent
+                        .child_by_field_name("object")
+                        .is_some_and(|object| object.id() == access.id())
+            })
+        {
+            return None;
+        }
+        if !matches!(
+            ty.kind(),
+            "boolean_type"
+                | "integral_type"
+                | "floating_point_type"
+                | "type_identifier"
+                | "scoped_type_identifier"
+        ) {
+            return None;
+        }
+        if ty.kind() == "type_identifier" {
+            let name = node_text(self.prepared.source(), ty)?;
+            let mut ancestor = Some(field.declaration);
+            while let Some(current) = ancestor {
+                if brokk_bifrost_jvm::java::graph_support::java_declared_type_parameters(current)
+                    .into_iter()
+                    .any(|parameter| {
+                        brokk_bifrost_jvm::java::graph_support::java_type_parameter_name(
+                            parameter,
+                            self.prepared.source(),
+                        ) == Some(name)
+                    })
+                {
+                    return None;
+                }
+                ancestor = current.parent();
+            }
+        }
+        Some(ty)
+    }
+
     /// A static member is anchored in its declaring type, independent of the
     /// method performing the access. Existing Static IR needs no receiver.
     pub(super) fn static_field_locator(
@@ -1018,31 +1111,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         let primitive = java_binding_type(field.declaration).and_then(JavaScalarType::from_type);
         let procedure = self.session.locator();
-        let mut ancestors = Vec::new();
-        let mut parent = Some(owner);
-        while let Some(node) = parent {
-            if let Some(kind) = declaration_container_kind(node) {
-                let anchor = source_anchor(node, 0).expect("source-backed type anchor");
-                let segment = match declaration_container_name(self.prepared.source(), node) {
-                    Some(name) => DeclarationSegment::named(kind, name.as_ref(), anchor, 0)
-                        .expect("source-backed type name is nonempty"),
-                    None => DeclarationSegment::anonymous(kind, anchor, 0),
-                };
-                ancestors.push(segment);
-            }
-            parent = node.parent();
-        }
-        let mut segments = vec![procedure.declaration().segments()[0].clone()];
-        segments.extend(ancestors.into_iter().rev());
+        let owner = declaring_type_chain(procedure, owner, declaration_container_kind, |node| {
+            declaration_container_name(self.prepared.source(), node)
+        });
         Some((
-            SemanticLocator::new(
-                procedure.mount(),
-                procedure.path().clone(),
-                procedure.language(),
-                DeclarationLocator::new(segments).expect("file and declaring type path"),
-                SemanticRole::MemoryLocation,
-                field.anchor,
-            ),
+            procedure.owned_memory_location(procedure.memory_location_owner(owner), field.anchor),
             primitive,
         ))
     }
@@ -1484,6 +1557,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 result,
             },
         )?;
+        if self.claimable_this_field_type(node).is_some() {
+            self.session
+                .footprint_consume_subtree(node, BranchClass::Identifier);
+        }
         Ok(())
     }
 
@@ -1749,6 +1826,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     }
 
     pub(super) fn call_dispatch(&self, call: Node<'tree>) -> CallTargetDispatch {
+        if call.kind() == "explicit_constructor_invocation" {
+            return constructor_chaining_dispatch();
+        }
         if call.kind() != "method_invocation" {
             return CallTargetDispatch::Special;
         }
@@ -1910,9 +1990,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         let name = node_text(self.prepared.source(), node)?;
         let owner = enclosing_type_node(node)?;
-        *self
-            .field_declaration_anchors
-            .get(&(owner.id(), name.into()))?
+        self.field_declaration_anchors
+            .get(&(owner.id(), name.into()))
+            .copied()
     }
 
     fn root_identifier_is_value(&self, name: &str, access: Node<'tree>) -> bool {
@@ -1944,7 +2024,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.field_declaration_anchors
                     .get(&(owner.id(), name.into()))
                     .copied()
-                    .flatten()
             })
             .map(|field| field.anchor)
             .or_else(|| {
@@ -1954,18 +2033,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     .map(|field| field.anchor)
             })
             .or_else(|| self.array_element_field_anchor(object, node));
-        let resolved = declaration_anchor.is_some();
-        let anchor = declaration_anchor.unwrap_or(occurrence_anchor);
-        Ok((
-            SemanticLocator::new(
-                procedure.mount(),
-                procedure.path().clone(),
-                procedure.language(),
-                procedure.declaration().clone(),
-                SemanticRole::MemoryLocation,
-                anchor,
-            ),
-            resolved,
+        Ok(field_member_locator(
+            procedure,
+            occurrence_anchor,
+            declaration_anchor,
         ))
     }
 
@@ -1999,7 +2070,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let owner = self.source_type_named(owner, element_type)?;
         self.field_declaration_anchors
             .get(&(owner.id(), field_name.into()))
-            .and_then(|entry| *entry)
             .map(|field| field.anchor)
     }
 

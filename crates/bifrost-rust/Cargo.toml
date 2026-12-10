@@ -17,7 +17,7 @@ exclude = ["tests/**"]
 name = "brokk_bifrost_rust"
 
 [dependencies]
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
 # rustc's built-in target table and Cargo's `cfg(...)` syntax, for the cfg set a
 # `.cargo/config.toml` build target and `target.<cfg>` keys select (#3768).
 cfg-expr = "0.20.9"
@@ -28,7 +28,8 @@ regex = "1.12.2"
 semver = "1.0.28"
 toml = "0.8.23"
 tree-sitter = "0.25.10"
-tree-sitter-rust = { package = "brokk-tree-sitter-rust", version = "=0.24.7" }
+tree-sitter-rust = { package = "brokk-tree-sitter-rust", version = "=0.24.8" }
+url = { version = "2.5.8", default-features = false, features = ["std"] }
 workspace-hack.workspace = true
 
 [features]
@@ -42,7 +43,7 @@ test-support = ["brokk-bifrost-core/test-support"]
 
 [dev-dependencies]
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0", features = ["test-support"] }
 # crate_naming's mtime-invalidation test stamps manifest timestamps directly.
 filetime = "0.2"
 proptest = "1.11"

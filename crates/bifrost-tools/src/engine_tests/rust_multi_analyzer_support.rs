@@ -20,13 +20,14 @@ pub fn two_language_analyzer() -> (tempfile::TempDir, MultiAnalyzer) {
     .unwrap();
     std::fs::write(root.join("src/lib.rs"), "pub struct Widget;\n").unwrap();
     std::fs::write(root.join("README.md"), "docs\n").unwrap();
-    let project = FileSetProject::new(
+    let project = FileSetProject::from_listing(
         root,
         [
             std::path::PathBuf::from("src/App.java"),
             std::path::PathBuf::from("src/lib.rs"),
             std::path::PathBuf::from("README.md"),
         ],
+        vec![],
     );
     let delegates = BTreeMap::from([
         (

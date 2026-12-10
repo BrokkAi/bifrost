@@ -37,11 +37,7 @@ mod structural_spec_tests {
                 content = Some(node);
                 break;
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         let content = content.expect("deferred annotation content");
         let string = content.parent().expect("annotation string");
@@ -61,11 +57,7 @@ mod structural_spec_tests {
                     node.end_byte(),
                 ));
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
 
         assert_eq!(

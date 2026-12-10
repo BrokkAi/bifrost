@@ -1,13 +1,4 @@
-//! `KotlinAnalyzer`'s `TypeHierarchyProvider` impl and the four realm-keyed
-//! cells behind it.
-//!
-//! The supertype-name resolution and the ancestor-to-descendant inversion moved
-//! to [`brokk_bifrost_jvm::kotlin::hierarchy`]. What stays is the two moka
-//! ancestor caches, the two memoized descendant indexes, and the persisted
-//! hierarchy row type the walk reads through [`KotlinHierarchyFact`]. Each pair
-//! is realm-keyed because the realm-aware and realm-less answers are different
-//! questions, and a Kotlin-only entry must never be served to a caller that can
-//! see Java and Scala declarations too.
+//! Kotlin native hierarchy and external member-family support.
 
 use crate::analyzer::jvm::hierarchy::JvmHierarchyFact;
 
@@ -29,8 +20,6 @@ use brokk_bifrost_core::analyzer::model::CodeUnitType;
 
 use brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope;
 
-use brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex;
-
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_core::analyzer::model::Language;
@@ -39,13 +28,10 @@ use brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
-use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_jvm::kotlin::hierarchy::{
     KotlinExternalRootHierarchyAnswer, KotlinExternalRootHierarchyIncompleteReason,
-    KotlinExternalRootHierarchyStatus, build_kotlin_direct_descendant_index,
-    build_kotlin_external_root_hierarchy, kotlin_resolve_direct_ancestors,
+    KotlinExternalRootHierarchyStatus, build_kotlin_external_root_hierarchy,
 };
-use brokk_bifrost_jvm::realm::JvmSourceRealm;
 
 use crate::analyzer::kotlin::KotlinAnalyzer;
 use brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer;
@@ -55,33 +41,69 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
 impl TypeHierarchyProvider for KotlinAnalyzer {
-    fn get_direct_ancestors(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
-        let query_scope = AnalyzerQueryScope::new(self);
-        let token = query_scope.token();
-        HierarchyAnswer::complete(self.direct_ancestors_in_realm(token, code_unit, None))
+    fn with_hierarchy_query(
+        &self,
+        run: &mut dyn FnMut(&mut dyn brokk_bifrost_core::analyzer::capabilities::HierarchyQuery),
+    ) {
+        self.native_hierarchy_query(
+            None,
+            &[Language::Java, Language::Kotlin, Language::Scala],
+            run,
+        );
     }
 
-    fn get_direct_descendants(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
-        let query_scope = AnalyzerQueryScope::new(self);
-        let token = query_scope.token();
-        let uncancelled = CancellationToken::default();
-        self.direct_descendants_in_realm(
-            token,
-            code_unit,
-            None,
-            &DescendantIndexScope::whole_workspace(&uncancelled),
+    fn with_hierarchy_query_for(
+        &self,
+        root: &CodeUnit,
+        run: &mut dyn FnMut(&mut dyn brokk_bifrost_core::analyzer::capabilities::HierarchyQuery),
+    ) {
+        self.native_hierarchy_query(
+            Some(root),
+            &[Language::Java, Language::Kotlin, Language::Scala],
+            run,
+        );
+    }
+
+    fn get_direct_ancestors(&self, unit: &CodeUnit) -> HierarchyAnswer {
+        crate::analyzer::jvm::native_hierarchy::request_direct_ancestors(
+            self.tree_sitter_analyzer(),
+            self,
+            unit,
         )
-        .expect("an uncancelled descendant query cannot be cancelled")
+    }
+
+    fn member_family_ancestors(
+        &self,
+        unit: &CodeUnit,
+    ) -> brokk_bifrost_core::analyzer::capabilities::MemberFamilyAncestors {
+        crate::analyzer::jvm::native_hierarchy::project_member_family(
+            crate::analyzer::jvm::native_hierarchy::request_direct_ancestors(
+                self.tree_sitter_analyzer(),
+                self,
+                unit,
+            ),
+        )
+    }
+
+    fn get_direct_descendants(&self, unit: &CodeUnit) -> HierarchyAnswer {
+        let token = CancellationToken::default();
+        self.get_direct_descendants_within(unit, &DescendantIndexScope::whole_workspace(&token))
+            .expect("uncancelled hierarchy query")
     }
 
     fn get_direct_descendants_within(
         &self,
-        code_unit: &CodeUnit,
+        unit: &CodeUnit,
         scope: &DescendantIndexScope<'_>,
     ) -> Result<HierarchyAnswer, brokk_bifrost_core::analyzer::capabilities::Cancelled> {
-        let query_scope = AnalyzerQueryScope::new(self);
-        let token = query_scope.token();
-        self.direct_descendants_in_realm(token, code_unit, None, scope)
+        if scope.cancellation().is_cancelled() {
+            return Err(brokk_bifrost_core::analyzer::capabilities::Cancelled);
+        }
+        let mut answer = None;
+        self.with_hierarchy_query_for(unit, &mut |query| {
+            answer = Some(query.direct_descendants_within(unit, scope))
+        });
+        answer.expect("hierarchy query runs once")
     }
 }
 
@@ -147,23 +169,17 @@ impl KotlinAnalyzer {
                 KotlinExternalRootHierarchyIncompleteReason::UnresolvedSupertype
             )
         );
-        let mut family = MemberFacts::external_descendant_family(
+        MemberFacts::external_descendant_family(
             analyzer,
-            hierarchy.descendants,
+            MemberFacts::universal_or_static_exclusion,
+            &hierarchy.descendants,
             hierarchy.visited,
+            open,
             identity.member(),
             identity.arity(),
             max_visits,
             cancellation,
-        );
-        // A supertype nothing resolves may hide another overrider: keep the
-        // proven candidates as targets, but never claim the family complete.
-        if open && family.status == ExternalMemberFamilyStatus::Complete {
-            family.status = ExternalMemberFamilyStatus::Incomplete(
-                ExternalMemberFamilyIncompleteReason::ExternalRootUnresolved,
-            );
-        }
-        family
+        )
     }
 
     fn external_root_hierarchy(
@@ -235,71 +251,36 @@ impl KotlinAnalyzer {
         )
     }
 
-    /// Direct ancestors of a Kotlin declaration, widened to the whole JVM
-    /// source realm when a realm view is supplied.
-    pub(crate) fn direct_ancestors_in_realm(
+    pub(super) fn kotlin_direct_descendants_within(
         &self,
-        token: QueryToken<'_>,
-        code_unit: &CodeUnit,
-        realm: Option<&JvmSourceRealm<'_>>,
-    ) -> Vec<CodeUnit> {
-        let cache = match realm {
-            Some(_) => &self.realm_direct_ancestors,
-            None => &self.direct_ancestors,
-        };
-        crate::analyzer::jvm::hierarchy::memoized_ancestors(cache, self, code_unit, || {
-            kotlin_resolve_direct_ancestors(self, token, code_unit, realm)
-        })
-    }
-
-    pub(crate) fn direct_descendants_in_realm(
-        &self,
-        token: QueryToken<'_>,
-        code_unit: &CodeUnit,
-        realm: Option<&JvmSourceRealm<'_>>,
+        unit: &CodeUnit,
         scope: &DescendantIndexScope<'_>,
     ) -> Result<HierarchyAnswer, brokk_bifrost_core::analyzer::capabilities::Cancelled> {
-        crate::analyzer::jvm::authority::source_read(self, match realm {
-            Some(_) => brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinRealmDescendantIndex,
-            None => brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinDescendantIndex,
+        if scope.cancellation().is_cancelled() {
+            return Err(brokk_bifrost_core::analyzer::capabilities::Cancelled);
+        }
+        let mut answer = None;
+        self.native_hierarchy_query(Some(unit), &[Language::Kotlin], &mut |query| {
+            answer = Some(query.direct_descendants_within(unit, scope));
         });
-        let index = match realm {
-            Some(_) => &self.realm_direct_descendant_index,
-            None => &self.direct_descendant_index,
-        };
-        brokk_bifrost_analysis::analyzer::common::complete_descendant_query(
-            self,
-            scope,
-            code_unit,
-            index,
-            || self.build_direct_descendant_index(token, realm, scope),
-            |_| {},
-        )
+        answer.expect("hierarchy query runs once")
     }
 
-    fn build_direct_descendant_index(
+    fn native_hierarchy_query(
         &self,
-        token: QueryToken<'_>,
-        realm: Option<&JvmSourceRealm<'_>>,
-        scope: &DescendantIndexScope<'_>,
-    ) -> Option<DirectDescendantIndex> {
-        let _scope =
-            brokk_bifrost_core::profiling::scope("KotlinAnalyzer::build_direct_descendant_index");
-        let candidates = self
-            .inner
-            .hierarchy_declaration_facts_by_kind(CodeUnitType::Class)?;
-        build_kotlin_direct_descendant_index(
-            candidates.into_iter().map(JvmHierarchyFact).collect(),
-            |batch| {
-                self.inner
-                    .hydrate_hierarchy_declaration_facts(batch)
-                    .is_some()
-            },
-            self,
-            realm,
-            scope,
-            token,
-        )
+        root: Option<&CodeUnit>,
+        candidate_languages: &[Language],
+        run: &mut dyn FnMut(&mut dyn brokk_bifrost_core::analyzer::capabilities::HierarchyQuery),
+    ) {
+        let _scope = AnalyzerQueryScope::new(self);
+        crate::analyzer::jvm::native_hierarchy::with_native_query(
+            self.tree_sitter_analyzer(),
+            root,
+            candidate_languages,
+            &mut |_, _| {},
+            &mut |_, _| {},
+            run,
+        );
     }
 }
 

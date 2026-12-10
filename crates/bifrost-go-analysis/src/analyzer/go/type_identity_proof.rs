@@ -104,6 +104,7 @@ pub fn go_native_error_result_obligation(
         })
         .unwrap_or(true);
     if shadowed
+        || namespaces.imports_incomplete
         || !namespaces.unavailable_targets.is_empty()
         || namespaces.aliases.contains_key("error")
         || !go.workspace_declaration_identities_authoritative()
@@ -374,7 +375,7 @@ pub(crate) fn go_predeclared_type_name_is_exact_bounded(
     }
     let scope = AnalyzerQueryScope::new(analyzer);
     let namespaces = go.definition_import_namespaces(scope.token(), file);
-    if !namespaces.unavailable_targets.is_empty() {
+    if namespaces.imports_incomplete || !namespaces.unavailable_targets.is_empty() {
         return None;
     }
     if !namespaces.dot_imports.is_empty() || namespaces.aliases.contains_key(name) {
@@ -404,7 +405,7 @@ pub fn go_explicit_binding_type_identity(
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> (
     brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution<
-        Option<brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity>,
+        Option<brokk_bifrost_resolution::resolution::CanonicalTypeIdentity>,
     >,
     ReuseVerdict,
 ) {
@@ -424,8 +425,8 @@ pub fn go_explicit_binding_type_identity(
 /// Both sides must have a selected canonical identity before the conversion
 /// can carry the original value's identity.
 pub fn go_assignment_conversion_types_identical(
-    result: Option<brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity>,
-    binding: Option<brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity>,
+    result: Option<brokk_bifrost_resolution::resolution::CanonicalTypeIdentity>,
+    binding: Option<brokk_bifrost_resolution::resolution::CanonicalTypeIdentity>,
 ) -> bool {
     result.is_some() && result == binding
 }
@@ -441,7 +442,7 @@ pub fn go_call_result_type_identity(
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     reuse: &mut ReuseVerdict,
 ) -> brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution<
-    Option<brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity>,
+    Option<brokk_bifrost_resolution::resolution::CanonicalTypeIdentity>,
 > {
     use super::native_points::{GoNativePointRequest, GoNativePointRequestOpen};
     use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
@@ -513,7 +514,7 @@ pub fn go_call_result_type_identity(
 }
 
 pub(crate) struct GoExplicitBindingDeclaredType {
-    pub canonical: Option<brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity>,
+    pub canonical: Option<brokk_bifrost_resolution::resolution::CanonicalTypeIdentity>,
     pub nominal: Option<CodeUnit>,
     pub application_source: Option<GoSelectedApplicationSource>,
 }
@@ -670,7 +671,7 @@ pub fn go_selected_callable_result_type_identities(
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> (
     Option<(
-        Vec<Option<brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity>>,
+        Vec<Option<brokk_bifrost_resolution::resolution::CanonicalTypeIdentity>>,
         usize,
     )>,
     ReuseVerdict,
@@ -899,8 +900,8 @@ pub(super) enum ObservedCarrierType {
 /// Translate the selected public native answer without consulting native slots.
 pub(super) fn go_observed_value_type(answer: &SelectedNativeReferenceTypes) -> ObservedCarrierType {
     use ObservedCarrierType::Type;
-    use brokk_bifrost_analysis::analyzer::resolution::FactProjectedTypeNodeForm;
     use brokk_bifrost_analysis::analyzer::semantic::{ObservedValueType, ValueShape};
+    use brokk_bifrost_resolution::resolution::FactProjectedTypeNodeForm;
     let selected =
         match brokk_bifrost_analysis::analyzer::native_points::selected_value_type_for_barrier(
             &answer.answer,

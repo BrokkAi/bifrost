@@ -257,7 +257,14 @@ impl<'a> GoOverlayPackages<'a> {
             return GoPackageSurface::Unpublished;
         };
         match symbol.provenance.completeness {
-            SemanticModelCompleteness::Complete => GoPackageSurface::Complete,
+            SemanticModelCompleteness::Complete
+                if self
+                    .overlay
+                    .is_some_and(|overlay| overlay.joined_member_inventory_complete(&symbol)) =>
+            {
+                GoPackageSurface::Complete
+            }
+            SemanticModelCompleteness::Complete => GoPackageSurface::Partial,
             SemanticModelCompleteness::Partial => GoPackageSurface::Partial,
         }
     }

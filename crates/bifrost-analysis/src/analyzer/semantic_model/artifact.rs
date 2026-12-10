@@ -1,4 +1,4 @@
-pub use brokk_bifrost_semantic::analyzer::semantic_model::artifact::*;
+pub use brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::*;
 
 #[cfg(test)]
 pub(crate) mod tests {

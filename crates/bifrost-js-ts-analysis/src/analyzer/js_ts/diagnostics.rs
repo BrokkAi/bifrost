@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryEvidence;
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyBoundaryEvidence;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness;
 
@@ -108,7 +108,7 @@ pub(crate) fn collect_typescript_semantic_diagnostics(
 /// has been retained. Neither is a reason to go looking.
 struct RetainedNpmSurface {
     overlay: Option<Arc<SemanticModelOverlay>>,
-    discovery: Option<Arc<DependencyDiscoveryEvidence>>,
+    discovery: Option<DependencyBoundaryEvidence>,
 }
 
 /// The activated surface of one module specifier.
@@ -198,7 +198,7 @@ impl RetainedNpmSurface {
 
     /// Why a module with no activated surface cannot be decided.
     fn unindexed_reasons(&self, module_specifier: &str) -> Vec<SemanticDiagnosticIncompleteReason> {
-        let discovery = self.discovery.as_deref();
+        let discovery = self.discovery.as_ref();
         // Discovery records both the package identity and each module entry
         // point it routed, so a deep import is declared when its package is.
         // `declares_module_path` walks dotted Python paths, not npm subpaths,

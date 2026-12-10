@@ -63,11 +63,51 @@
 11269-actual-borrow-identity
 13259-census-macro-paths
 13639-rust-source-point-identities
+14266-forward-macro-classification
 # #13502: Rust pointer write accesses (#13483), guarded primitive layout (#14334), folded raw-address macros and reference conversions (#13439, #4318) and ownership base-only siblings (#11532).
 13502-pointer-write-access-lowering
 14063-extern-crate-native-scope
 15120-rust-ufcs-receiver-binding
+14620-published-macro-completeness
+14956-rust-std-macro-provenance
 15384-narrow-rust-importer-candidates
 # Per-declaration extern crate macro_use scope fact (#14875) enters Rust import-row fingerprints and adapter output.
 14875-extern-crate-macro-use-gaps
+# Resolve block-local Rust macro import prefixes in lexical scope and unconditionally require local binding completeness (#15491).
+15491-rust-local-macro-alias-completeness
 15563-rust-claimless-root-hazards
+14438-certified-standard-roots
+# Walk unqualified Rust macro lexical scopes strictly innermost-to-outermost so inner block-local globs are not bypassed by outer named imports (#15550).
+15550-rust-unqualified-macro-lexical-scope-order
+15808-selector-refusal-candidate-scoping
+15642-rust-shadowed-qualified-std-macro-lowering
+# Explicit extern crate and named import roots prove an external route; cfg-inactive imports no longer reject it (#15667, #15588).
+15667-rust-explicit-extern-root-proof
+15965-rust-macro-absence-all-routes
+16682-rust-scoped-pattern-path-not-binder
+# Rust adapter answers change for unchanged source: cfg_attr(predicate, cfg(...)) item activation is read as any(not(predicate), all(cfg payloads)) instead of unconditional (#16619).
+16619-rust-cfg-attr-cfg
+16466-rust-let-condition-normal-edge
+16450-rust-std-macro-external-glob
+16488-rust-file-facts-attribute-wrappers
+16487-rust-glob-explicit-std-path
+16940-rust-grammar-0-24-8-ref-wildcard
+17001-cargo-explicit-package-extern-name
+16645-rust-builtin-attribute-effects
+13740-slice1-temp-scope-drops
+# Rust ownership marks a struct payload malformed when a field type is unaccounted (e.g. a macro type), so Copy/Move and drop-field answers become incomplete for unchanged source.
+13611-rust-unaccounted-field-types
+7380-rust-go-compound-assignment
+17532-rust-data-free-boolean-operator-results
+11758-rust-const-ordered-guard
+17684-const-item-drop-proof
+# Fold checked Rust constant branch conditions.
+17463-pr2-rust-const-branch-folding
+17822-rust-fragment-native-allowance
+17795-opaque-pattern-payload
+13214-pattern-derived-from-floor
+18147-rust-cfg-formal-bindings
+17487-17198-rust-native-sysroot-provenance
+
+# #13791: track dropped pointees and initialization writes.
+13791-rust-drop-in-place

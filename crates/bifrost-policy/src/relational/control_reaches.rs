@@ -4,8 +4,8 @@ use super::{IrJoinKind, IrRelationId, IrRelationOp, RelationalPlanIr};
 use brokk_bifrost_core::analyzer::structural::control_relation::{
     ControlExitPartition, ControlRelationKind,
 };
-use brokk_bifrost_rql::query::{CodeQuery, CodeQueryPlanSource, DEFAULT_LIMIT, QueryStep};
-use brokk_bifrost_rql::structural::CodeQueryRowScalarType;
+use brokk_bifrost_rql_api::query::{CodeQuery, CodeQueryPlanSource, DEFAULT_LIMIT, QueryStep};
+use brokk_bifrost_rql_api::structural::rows::CodeQueryRowScalarType;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, PartialEq, Eq)]

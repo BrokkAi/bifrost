@@ -3,7 +3,7 @@
 //! same text without the provider.
 
 use super::*;
-use brokk_bifrost_flow::taint::compose::IncompleteCause;
+use brokk_bifrost_flow_lib::taint::compose::IncompleteCause;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +100,10 @@ pub(super) enum CompositionText {
         call: String,
         procedure: String,
     },
+    Binding {
+        call: String,
+        procedure: String,
+    },
     ModelOutputStorage {
         call: String,
         procedure: String,
@@ -173,6 +177,7 @@ impl CompositionText {
             | Self::Endpoints { procedure }
             | Self::StoreInventory { procedure } => heap.add(procedure.capacity()),
             Self::Dispatch { call, procedure }
+            | Self::Binding { call, procedure }
             | Self::ModelOutputStorage { call, procedure }
             | Self::Model { call, procedure } => {
                 heap.add(call.capacity());
@@ -248,6 +253,9 @@ impl CompositionText {
             }
             Self::Dispatch { call, procedure } => format!(
                 "taint composition could not resolve the dispatch of call {call} in {procedure}: {detail}"
+            ),
+            Self::Binding { call, procedure } => format!(
+                "taint composition call binding at {call} in {procedure} is incomplete: {detail}"
             ),
             Self::ModelOutputStorage { call, procedure } => format!(
                 "taint composition could not prove a model output's receiver or argument storage at call {call} in {procedure}"
@@ -481,13 +489,17 @@ impl OutputDiagnosticRecord {
                         port,
                         arguments: _,
                         lowering_gap: _,
-                    } => heap.add(port.capacity()),
+                    }
+                    | RefusalReason::UnprovenFieldOperand { port } => heap.add(port.capacity()),
+                    RefusalReason::UnknownArgumentWidth { port, .. } => heap.add(port.capacity()),
                     RefusalReason::SelectedPatternProofStopped { detail, causes: _ } => {
                         if let std::borrow::Cow::Owned(detail) = detail {
                             heap.add(detail.capacity());
                         }
                     }
-                    RefusalReason::NoSemanticCallSite | RefusalReason::NoValueObservation => {}
+                    RefusalReason::NoSemanticCallSite
+                    | RefusalReason::NoValueObservation
+                    | RefusalReason::UndecidedSelectorCall => {}
                 }
             }
         }
@@ -754,6 +766,9 @@ pub(super) fn render(record: &OutputDiagnosticRecord) -> PolicyDiagnostic {
                     "taint semantic binding refused one site: the selector row at {site_text} identifies {} distinct semantic call sites {ranges:?}, so it names no single call",
                     ranges.len()
                 ),
+                RefusalReason::UndecidedSelectorCall => {
+                    format!("taint selector could not decide the call at {site_text}")
+                }
                 RefusalReason::NoSemanticCallSite => format!(
                     "taint semantic binding refused one site: the selector row at {site_text} does not identify a semantic call site"
                 ),
@@ -768,8 +783,14 @@ pub(super) fn render(record: &OutputDiagnosticRecord) -> PolicyDiagnostic {
                 RefusalReason::NoValueObservation => format!(
                     "taint semantic binding refused one site: the matched source row at {site_text} produced no point-sensitive value observation"
                 ),
+                RefusalReason::UnprovenFieldOperand { port } => format!(
+                    "taint field operand {port} at {site_text} could not be proven as one unescaped initializer value"
+                ),
                 RefusalReason::UnidentifiedFormal { name, detail } => format!(
                     "taint semantic binding refused one site: the port `(argument :name \"{name}\")` at {site_text} does not identify one actual there: {detail}"
+                ),
+                RefusalReason::UnknownArgumentWidth { port, reason } => format!(
+                    "taint semantic binding refused one site: the runtime position of `{port}` at {site_text} is unknown: {reason:?}"
                 ),
                 RefusalReason::MissingOperand {
                     port,
@@ -915,16 +936,22 @@ mod tests {
         let mut causes = SelectorGapCauses::default();
         for reason in [
             QueryReadIncomplete::ProofStopped {
-                reason: SELECTED_PATTERN_ALIAS_LIMIT_REASON,
-                cause: None,
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    SELECTED_PATTERN_ALIAS_LIMIT_REASON,
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             },
             QueryReadIncomplete::ProofStopped {
-                reason: "unregistered_stop",
-                cause: None,
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    "unregistered_stop",
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             },
             QueryReadIncomplete::ProofStopped {
-                reason: "budget_stop",
-                cause: Some(Cause::Budget),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "budget_stop",
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             },
             QueryReadIncomplete::Cancelled,
         ] {

@@ -1,16 +1,14 @@
-use std::{cell::RefCell, collections::HashMap, error::Error, fmt, sync::Arc};
+use std::{cell::RefCell, collections::HashMap};
 
 use crate::analyzer::semantic::{
     EvidenceCompleteness, IcfgEdgeKind, IcfgProvider, IcfgSnapshot, IcfgSnapshotLimits,
-    LengthDelimitedDigest, OracleCallContext, OracleLimits, ProcedureHandle, ProofStatus,
-    SemanticBudget, SemanticWork,
+    OracleCallContext, OracleLimits, ProcedureHandle, ProofStatus, SemanticBudget, SemanticWork,
 };
 use crate::dataflow::{
-    BackwardDistributiveDataflowProblem, BackwardSnapshotDataflowError, BackwardSnapshotDemand,
-    BackwardSnapshotProblem, DataflowDirectionCapabilities, DataflowDirectionPlan,
-    DataflowDirectionPlanningError, DataflowDirectionRequirements, DataflowEdge, DataflowOutput,
-    DataflowRequest, IcfgSolveInput, IdeDataflowError, IdeDataflowProblem,
-    IdeSummaryDataflowResult, IdeSummarySolveInput, IdeTransition, ReusableIdeSummaryProvider,
+    BackwardDistributiveDataflowProblem, BackwardSnapshotDemand, BackwardSnapshotProblem,
+    DataflowDirectionCapabilities, DataflowDirectionPlan, DataflowDirectionPlanningError,
+    DataflowDirectionRequirements, DataflowEdge, DataflowOutput, DataflowRequest, IcfgSolveInput,
+    IdeDataflowProblem, IdeSummarySolveInput, IdeTransition, ReusableIdeSummaryProvider,
     SnapshotReplayProvider, SolverTermination, SolverWork, SummaryWitnessStep,
     SummaryWitnessStepKind, WitnessRetentionLimits, plan_snapshot_dataflow_direction,
     snapshot_node_ids_for_points, solve_backward_with_snapshot, solve_ide_with_reusable_summaries,
@@ -18,481 +16,17 @@ use crate::dataflow::{
     solve_ide_with_summaries_with_call_context,
 };
 use crate::value_flow::{
-    AuthoredArmClosure, ValueFlowCarrierId, ValueFlowObservationPhase, ValueFlowSinkId,
-    ValueFlowSourceId,
+    ValueFlowCarrierId, ValueFlowObservationPhase, ValueFlowSinkId, ValueFlowSourceId,
 };
 
 use super::attributed::{AttributedTaintFunction, AttributedTaintValue};
 use super::model::TaintClassId;
-use super::{SourceClassId, TaintAnalysisPlan, TaintClassSet, TaintUniverse};
+use super::{SourceClassId, TaintAnalysisPlan, TaintClassSet};
 
-/// Canonical sparse affine union function `G ∪ ⋃ R(class)`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TaintEdgeFunction {
-    generated: TaintClassSet,
-    default_identity: bool,
-    overrides: Box<[(TaintClassId, TaintClassSet)]>,
-}
+pub use brokk_bifrost_flow_api::taint::edge_function::TaintEdgeFunction;
 
-impl TaintEdgeFunction {
-    pub fn identity(universe: &TaintUniverse) -> Self {
-        Self {
-            generated: universe.empty_set(),
-            default_identity: true,
-            overrides: Box::new([]),
-        }
-    }
-
-    pub fn generate(classes: &TaintClassSet) -> Self {
-        Self {
-            generated: classes.clone(),
-            default_identity: true,
-            overrides: Box::new([]),
-        }
-    }
-
-    pub fn kill(classes: &TaintClassSet) -> Self {
-        let empty = classes.empty_like();
-        let overrides = classes
-            .iter_dense()
-            .map(|class| (class, empty.clone()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self {
-            generated: empty,
-            default_identity: true,
-            overrides,
-        }
-    }
-
-    /// Borrowed content check for the exact monotone removal of these classes.
-    /// This compares a function's meaning, not the admission of its producer.
-    pub fn is_kill_of(&self, classes: &TaintClassSet) -> bool {
-        self.default_identity
-            && self.generated.is_empty()
-            && self.generated.universe() == classes.universe()
-            && self.generated.class_count() == classes.class_count()
-            && self
-                .overrides
-                .iter()
-                .map(|(source, _)| *source)
-                .eq(classes.iter_dense())
-            && self.overrides.iter().all(|(_, targets)| {
-                targets.is_empty()
-                    && targets.universe() == classes.universe()
-                    && targets.class_count() == classes.class_count()
-            })
-    }
-
-    pub fn transform(
-        universe: &TaintUniverse,
-        mappings: impl IntoIterator<Item = (SourceClassId, TaintClassSet)>,
-        preserve_unmapped: bool,
-    ) -> Result<Self, TaintSolveError> {
-        let mut overrides = Vec::new();
-        for (source, targets) in mappings {
-            universe
-                .validate_set(&targets)
-                .map_err(|_| TaintSolveError::UniverseMismatch)?;
-            let source = universe
-                .class_id(&source)
-                .ok_or(TaintSolveError::UniverseMismatch)?;
-            overrides.push((source, targets));
-        }
-        overrides.sort_by_key(|(source, _)| *source);
-        if overrides.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            return Err(TaintSolveError::DuplicateTransformSource);
-        }
-        overrides.retain(|(source, targets)| {
-            *targets != default_output(&universe.empty_set(), preserve_unmapped, *source)
-        });
-        Ok(Self {
-            generated: universe.empty_set(),
-            default_identity: preserve_unmapped,
-            overrides: overrides.into_boxed_slice(),
-        })
-    }
-
-    pub const fn class_count(&self) -> usize {
-        self.generated.class_count()
-    }
-
-    /// Add this transfer function's stable semantic content to an identity.
-    pub fn push_stable_identity(&self, digest: &mut LengthDelimitedDigest) {
-        digest.push(b"bifrost-taint-edge-function-v1");
-        self.generated.push_stable_identity(digest);
-        digest.push(&[u8::from(self.default_identity)]);
-        digest.push(
-            &u64::try_from(self.overrides.len())
-                .expect("taint edge-function override count fits in u64")
-                .to_le_bytes(),
-        );
-        for (source, targets) in self.overrides.iter() {
-            digest.push(&source.get().to_le_bytes());
-            targets.push_stable_identity(digest);
-        }
-    }
-
-    pub const fn universe(&self) -> super::TaintUniverseHash {
-        self.generated.universe()
-    }
-
-    pub(crate) const fn generated(&self) -> &TaintClassSet {
-        &self.generated
-    }
-
-    pub(crate) const fn default_identity(&self) -> bool {
-        self.default_identity
-    }
-
-    pub(crate) fn overrides(&self) -> &[(TaintClassId, TaintClassSet)] {
-        &self.overrides
-    }
-
-    /// Owned leaf payload only; enclosing value or Arc storage is visited separately.
-    #[doc(hidden)]
-    pub fn retained_heap(&self, heap: &mut crate::analyzer::store::cache_budget::RetainedHeap) {
-        self.generated.retained_heap(heap);
-        heap.owned_slice(self.overrides.as_ref());
-        for (_, targets) in &self.overrides {
-            targets.retained_heap(heap);
-        }
-    }
-
-    pub(crate) fn retained_heap_bytes(&self) -> usize {
-        self.generated
-            .retained_heap_bytes()
-            .saturating_add(std::mem::size_of_val(&*self.overrides))
-            .saturating_add(
-                self.overrides
-                    .iter()
-                    .map(|(_, targets)| targets.retained_heap_bytes())
-                    .fold(0usize, usize::saturating_add),
-            )
-    }
-
-    pub(crate) fn from_canonical_parts(
-        universe: &TaintUniverse,
-        generated: TaintClassSet,
-        default_identity: bool,
-        overrides: Vec<(TaintClassId, TaintClassSet)>,
-    ) -> Result<Self, TaintSolveError> {
-        universe
-            .validate_set(&generated)
-            .map_err(|_| TaintSolveError::UniverseMismatch)?;
-        let mut previous = None;
-        for (source, targets) in &overrides {
-            universe
-                .validate_set(targets)
-                .map_err(|_| TaintSolveError::UniverseMismatch)?;
-            if previous.is_some_and(|previous| previous >= *source) {
-                return Err(TaintSolveError::DuplicateTransformSource);
-            }
-            previous = Some(*source);
-        }
-        Ok(Self {
-            generated,
-            default_identity,
-            overrides: overrides.into_boxed_slice(),
-        })
-    }
-
-    pub fn apply(&self, value: &TaintClassSet) -> TaintClassSet {
-        self.assert_value_compatible(value);
-        let mut output = self.generated.clone();
-        output.union_with(&self.apply_relation(value));
-        output
-    }
-
-    /// Return the finite preimage of one output class.
-    ///
-    /// The taint domain is small enough to enumerate exactly. This is
-    /// deliberately not implemented by swapping the sparse relation: a
-    /// generated class is reachable from every input class, and a kill has no
-    /// predecessor for the killed output. Keeping the enumeration here makes
-    /// those cases explicit for the backward client.
-    pub(crate) fn preimage_class(&self, output: TaintClassId) -> TaintClassSet {
-        let mut input = self.generated.empty_like();
-        let generated = self.generated.contains_dense(output);
-        for index in 0..self.class_count() {
-            let class =
-                TaintClassId::try_from_index(index).expect("taint universe size was validated");
-            if generated || self.output_for(class).contains_dense(output) {
-                input.insert_dense(class);
-            }
-        }
-        input
-    }
-
-    pub fn meet(&self, other: &Self) -> Self {
-        self.assert_compatible(other);
-        if self == other {
-            return self.clone();
-        }
-        if self.default_identity == other.default_identity && self.overrides == other.overrides {
-            return Self {
-                generated: self.generated.union(&other.generated),
-                default_identity: self.default_identity,
-                overrides: self.overrides.clone(),
-            };
-        }
-        let default_identity = self.default_identity || other.default_identity;
-        self.combine_outputs(
-            other,
-            default_identity,
-            |left, right| left.union(&right),
-            self.generated.union(&other.generated),
-        )
-    }
-
-    /// Compose in path order: apply `self`, then `second`.
-    pub fn compose(&self, second: &Self) -> Self {
-        self.assert_compatible(second);
-        if self.is_identity() {
-            return second.clone();
-        }
-        if second.is_identity() {
-            return self.clone();
-        }
-        if self.relation_is_identity() {
-            let mut result = second.clone();
-            result.generated = second.apply(&self.generated);
-            return result;
-        }
-        if second.relation_is_identity() {
-            let mut result = self.clone();
-            result.generated.union_with(&second.generated);
-            return result;
-        }
-        let default_identity = self.default_identity && second.default_identity;
-        let mut overrides = Vec::new();
-        for index in 0..self.class_count() {
-            let class =
-                TaintClassId::try_from_index(index).expect("taint universe size was validated");
-            let output = second.apply_relation(&self.output_for(class));
-            if output != default_output(&self.generated, default_identity, class) {
-                overrides.push((class, output));
-            }
-        }
-        Self {
-            generated: second.apply(&self.generated),
-            default_identity,
-            overrides: overrides.into_boxed_slice(),
-        }
-    }
-
-    fn apply_relation(&self, value: &TaintClassSet) -> TaintClassSet {
-        self.assert_value_compatible(value);
-        let mut output = if self.default_identity {
-            value.clone()
-        } else {
-            self.generated.empty_like()
-        };
-        if self.default_identity {
-            for (source, _) in &self.overrides {
-                if value.contains_dense(*source) {
-                    output.remove_dense(*source);
-                }
-            }
-        }
-        for (source, targets) in &self.overrides {
-            if !value.contains_dense(*source) {
-                continue;
-            }
-            output.union_with(targets);
-        }
-        output
-    }
-
-    pub(crate) fn output_for(&self, class: TaintClassId) -> TaintClassSet {
-        self.overrides
-            .binary_search_by_key(&class, |(source, _)| *source)
-            .ok()
-            .map_or_else(
-                || default_output(&self.generated, self.default_identity, class),
-                |index| {
-                    self.overrides
-                        .get(index)
-                        .expect("binary search returned a live override")
-                        .1
-                        .clone()
-                },
-            )
-    }
-
-    fn combine_outputs(
-        &self,
-        other: &Self,
-        default_identity: bool,
-        combine: impl Fn(TaintClassSet, TaintClassSet) -> TaintClassSet,
-        generated: TaintClassSet,
-    ) -> Self {
-        let mut overrides = Vec::new();
-        for index in 0..self.class_count() {
-            let class =
-                TaintClassId::try_from_index(index).expect("taint universe size was validated");
-            let output = combine(self.output_for(class), other.output_for(class));
-            if output != default_output(&self.generated, default_identity, class) {
-                overrides.push((class, output));
-            }
-        }
-        Self {
-            generated,
-            default_identity,
-            overrides: overrides.into_boxed_slice(),
-        }
-    }
-
-    pub(super) fn is_identity(&self) -> bool {
-        self.generated.is_empty() && self.relation_is_identity()
-    }
-
-    fn relation_is_identity(&self) -> bool {
-        self.default_identity && self.overrides.is_empty()
-    }
-
-    fn assert_value_compatible(&self, value: &TaintClassSet) {
-        super::model::assert_class_sets_compatible(
-            &self.generated,
-            value,
-            "taint edge function and value require one universe",
-        );
-    }
-
-    fn assert_compatible(&self, other: &Self) {
-        super::model::assert_class_sets_compatible(
-            &self.generated,
-            &other.generated,
-            "taint edge functions require one universe",
-        );
-    }
-}
-
-fn default_output(
-    prototype: &TaintClassSet,
-    default_identity: bool,
-    class: TaintClassId,
-) -> TaintClassSet {
-    let mut output = prototype.empty_like();
-    if default_identity {
-        output.insert_dense(class);
-    }
-    output
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum TaintFactKind {
-    Zero,
-    Carrier {
-        carrier: ValueFlowCarrierId,
-        uncertain: bool,
-    },
-    Meeting {
-        sink: ValueFlowSinkId,
-        uncertain: bool,
-        entry: Option<TaintMeetingEntryFact>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum TaintMeetingEntryFact {
-    Zero,
-    Carrier {
-        carrier: ValueFlowCarrierId,
-        uncertain: bool,
-    },
-}
-
-impl TaintMeetingEntryFact {
-    fn from_fact(fact: TaintFact) -> Option<Self> {
-        match fact.0 {
-            TaintFactKind::Zero => Some(Self::Zero),
-            TaintFactKind::Carrier { carrier, uncertain } => {
-                Some(Self::Carrier { carrier, uncertain })
-            }
-            TaintFactKind::Meeting { .. } => None,
-        }
-    }
-
-    const fn fact(self) -> TaintFact {
-        match self {
-            Self::Zero => TaintFact::zero(),
-            Self::Carrier { carrier, uncertain } => TaintFact::for_carrier(carrier, uncertain),
-        }
-    }
-}
-
-/// Source-set-neutral fact topology; concrete classes live only in IDE values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TaintFact(TaintFactKind);
-
-impl TaintFact {
-    const ZERO: Self = Self(TaintFactKind::Zero);
-
-    pub const fn carrier(self) -> Option<ValueFlowCarrierId> {
-        match self.0 {
-            TaintFactKind::Carrier { carrier, .. } => Some(carrier),
-            TaintFactKind::Zero | TaintFactKind::Meeting { .. } => None,
-        }
-    }
-
-    pub const fn sink(self) -> Option<ValueFlowSinkId> {
-        match self.0 {
-            TaintFactKind::Meeting { sink, .. } => Some(sink),
-            TaintFactKind::Zero | TaintFactKind::Carrier { .. } => None,
-        }
-    }
-
-    pub const fn is_uncertain(self) -> bool {
-        match self.0 {
-            TaintFactKind::Carrier { uncertain, .. } | TaintFactKind::Meeting { uncertain, .. } => {
-                uncertain
-            }
-            TaintFactKind::Zero => false,
-        }
-    }
-
-    pub(crate) const fn is_zero(self) -> bool {
-        matches!(self.0, TaintFactKind::Zero)
-    }
-
-    pub(crate) const fn zero() -> Self {
-        Self::ZERO
-    }
-
-    pub(crate) const fn for_carrier(carrier: ValueFlowCarrierId, uncertain: bool) -> Self {
-        Self(TaintFactKind::Carrier { carrier, uncertain })
-    }
-
-    pub(crate) const fn for_sink(sink: ValueFlowSinkId, uncertain: bool) -> Self {
-        Self(TaintFactKind::Meeting {
-            sink,
-            uncertain,
-            entry: None,
-        })
-    }
-
-    pub(crate) fn for_sink_with_entry(
-        sink: ValueFlowSinkId,
-        uncertain: bool,
-        entry: TaintFact,
-    ) -> Option<Self> {
-        Some(Self(TaintFactKind::Meeting {
-            sink,
-            uncertain,
-            entry: Some(TaintMeetingEntryFact::from_fact(entry)?),
-        }))
-    }
-
-    pub(crate) const fn meeting_entry_fact(self) -> Option<TaintFact> {
-        match self.0 {
-            TaintFactKind::Meeting {
-                entry: Some(entry), ..
-            } => Some(entry.fact()),
-            _ => None,
-        }
-    }
-}
+pub use brokk_bifrost_flow_lib::taint::summary_result::{TaintFact, TaintSummaryResult};
+use brokk_bifrost_flow_lib::taint::summary_result::{TaintFactKind, TaintWriteGapId};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ActiveTaint<Evidence = ()> {
@@ -621,6 +155,9 @@ pub struct TaintFlowProblem<'plan, Hook = NoTaintObservations> {
     plan: &'plan TaintAnalysisPlan,
     caller_conversions:
         Option<&'plan crate::hash::HashSet<crate::analyzer::semantic::CallSiteHandle>>,
+    closed_call_eligible: Option<
+        &'plan crate::hash::HashSet<(crate::analyzer::semantic::CallSiteHandle, OracleCallContext)>,
+    >,
     model_receipts: Option<&'plan crate::model_attribution::TaintModelReceiptInputs>,
     observations: Hook,
     cancellation: brokk_bifrost_core::cancellation::CancellationToken,
@@ -632,6 +169,7 @@ impl<'plan> TaintFlowProblem<'plan> {
         Self {
             plan,
             caller_conversions: None,
+            closed_call_eligible: None,
             model_receipts: None,
             observations: NoTaintObservations,
             cancellation: Default::default(),
@@ -646,6 +184,7 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
         Self {
             plan,
             caller_conversions: None,
+            closed_call_eligible: None,
             model_receipts: None,
             observations,
             cancellation: Default::default(),
@@ -658,6 +197,17 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
         calls: &'plan crate::hash::HashSet<crate::analyzer::semantic::CallSiteHandle>,
     ) -> Self {
         self.caller_conversions = Some(calls);
+        self
+    }
+
+    pub(crate) fn with_closed_call_eligible(
+        mut self,
+        calls: &'plan crate::hash::HashSet<(
+            crate::analyzer::semantic::CallSiteHandle,
+            OracleCallContext,
+        )>,
+    ) -> Self {
+        self.closed_call_eligible = Some(calls);
         self
     }
 
@@ -781,7 +331,8 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
                                     .sink_bindings_at(&handle, phase)
                                     .map(|(_, carrier)| carrier)
                             }),
-                        );
+                        )
+                        .chain(self.plan.write_gaps_at(&handle).map(|(_, gap)| gap.carrier));
                     for carrier in uses {
                         record_use(point.id, carrier, &mut request)?;
                     }
@@ -886,15 +437,7 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
         if removed_labels.is_empty() {
             return base.clone();
         }
-        let universe = self.plan.universe();
-        let mut removed = universe.empty_set();
-        for label in removed_labels {
-            if let Ok(class) = SourceClassId::new(label.as_ref())
-                && let Some(id) = universe.class_id(&class)
-            {
-                removed.insert_dense(id);
-            }
-        }
+        let removed = self.plan.removed_boundary_classes(removed_labels);
         base.compose(&AttributedTaintFunction::exact(TaintEdgeFunction::kill(
             &removed,
         )))
@@ -996,13 +539,30 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
         output: ValueFlowCarrierId,
         base: &AttributedTaintFunction,
     ) -> (AttributedTaintFunction, bool) {
-        self.apply_sanitizers(
-            base,
-            self.plan.sanitizers().iter().filter(|sanitizer| {
-                sanitizer.point() == point
-                    && sanitizer.carrier() == input
-                    && sanitizer.output() == output
-            }),
+        self.apply_sanitizers(base, self.plan.boundary_sanitizers(point, input, output))
+    }
+
+    /// The label function used by both a boundary transition and its
+    /// write-gap observer. Barrier-refinement hooks remain path-specific and
+    /// are deliberately not used to suppress discovery-phase gaps.
+    fn boundary_transfer_function(
+        &self,
+        point: &crate::analyzer::semantic::ProgramPointHandle,
+        input: ValueFlowCarrierId,
+        output: ValueFlowCarrierId,
+        base: &AttributedTaintFunction,
+        removed_labels: &[Box<str>],
+        receipt: Option<&crate::model_attribution::ModelReceipt>,
+    ) -> (AttributedTaintFunction, bool) {
+        let (function, complete) = self.sanitizer_boundary_transfer(point, input, output, base);
+        let function = if let Some(receipt) = receipt {
+            function.with_model_receipt(receipt)
+        } else {
+            function
+        };
+        (
+            self.sanitized_transfer_function(&function, removed_labels),
+            complete,
         )
     }
 
@@ -1021,7 +581,7 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
                 uncertain,
                 function: AttributedTaintFunction::exact(self.plan.identity().clone()),
             }],
-            TaintFactKind::Meeting { .. } => Vec::new(),
+            TaintFactKind::Meeting { .. } | TaintFactKind::WriteGap { .. } => Vec::new(),
         }
     }
 
@@ -1212,6 +772,20 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
                 output.push((meeting, flow.function.clone(), flow.evidence.clone()));
             }
         }
+        if phase == ValueFlowObservationPhase::AfterEffects {
+            for (gap, binding) in self.plan.write_gaps_at(point) {
+                for flow in active.iter().filter(|flow| flow.carrier == binding.carrier) {
+                    let function = flow
+                        .function
+                        .compose(&AttributedTaintFunction::exact(binding.function.clone()));
+                    output.push((
+                        TaintFact::for_write_gap(gap, flow.uncertain, entry),
+                        function,
+                        flow.evidence.clone(),
+                    ));
+                }
+            }
+        }
     }
 
     fn apply_point(
@@ -1317,7 +891,7 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
                 uncertain,
                 function: AttributedTaintFunction::exact(self.plan.identity().clone()),
             }],
-            TaintFactKind::Meeting { .. } => Vec::new(),
+            TaintFactKind::Meeting { .. } | TaintFactKind::WriteGap { .. } => Vec::new(),
         };
         if let Some(termination) = request.reserve(SolverWork {
             edge_function_operations: active.len(),
@@ -1482,7 +1056,9 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
                 uncertain,
                 function: AttributedTaintFunction::exact(self.plan.identity().clone()),
             }],
-            TaintFactKind::Zero | TaintFactKind::Meeting { .. } => Vec::new(),
+            TaintFactKind::Zero
+            | TaintFactKind::Meeting { .. }
+            | TaintFactKind::WriteGap { .. } => Vec::new(),
         };
         let functions = self.replay_witness_step(output_fact, step, context, active, Vec::new());
         demanded
@@ -1508,9 +1084,24 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
         step: &SummaryWitnessStep,
         context: &OracleCallContext,
         mut active: Vec<ActiveTaint<Hook::Evidence>>,
-        after: Vec<ActiveTaint<Hook::Evidence>>,
+        mut after: Vec<ActiveTaint<Hook::Evidence>>,
     ) -> Vec<TaintEdgeFunction> {
         let mut output = Vec::new();
+        if self.plan.value_flow().has_exact_calls()
+            && matches!(
+                step.kind(),
+                SummaryWitnessStepKind::Edge(IcfgEdgeKind::CallToExceptionalContinuation)
+            )
+            && let Some(call) = step.origin()
+            && self.plan.value_flow().is_certified_call(call)
+        {
+            after.retain(|flow| {
+                !self
+                    .plan
+                    .value_flow()
+                    .is_call_normal_result_carrier(call, flow.carrier)
+            });
+        }
         active = self.apply_point_from_active(
             step.source(),
             output_fact.meeting_entry_fact(),
@@ -1538,7 +1129,14 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
             SummaryWitnessStepKind::Edge(
                 kind @ (IcfgEdgeKind::CallToNormalContinuation
                 | IcfgEdgeKind::CallToExceptionalContinuation),
-            ) => self.map_boundary(step.source(), step.origin(), step.boundary(), kind, active),
+            ) => self.map_boundary(
+                step.source(),
+                step.origin(),
+                step.boundary(),
+                kind,
+                context,
+                active,
+            ),
             SummaryWitnessStepKind::Edge(IcfgEdgeKind::Intraprocedural(kind)) => {
                 if let Some(target) = step.target() {
                     let kills = self
@@ -1784,12 +1382,35 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
         out: &mut dyn DataflowOutput<IdeTransition<TaintFact, AttributedTaintFunction>>,
     ) {
         let mut output = Vec::new();
-        let active = self.apply_point(
-            edge.source(),
-            fact,
-            edge.summary_entry_fact().copied(),
-            &mut output,
-        );
+        let active = if self.plan.value_flow().has_exact_calls()
+            && edge.kind() == IcfgEdgeKind::CallToExceptionalContinuation
+            && let Some(call) = edge.origin()
+            && self.plan.value_flow().is_certified_call(call)
+        {
+            let active = self.initial_active(edge.source(), fact);
+            let mut after = Vec::new();
+            self.append_sources_after(edge.source(), fact, &mut after);
+            after.retain(|flow| {
+                !self
+                    .plan
+                    .value_flow()
+                    .is_call_normal_result_carrier(call, flow.carrier)
+            });
+            self.apply_point_from_active(
+                edge.source(),
+                edge.summary_entry_fact().copied(),
+                active,
+                after,
+                &mut output,
+            )
+        } else {
+            self.apply_point(
+                edge.source(),
+                fact,
+                edge.summary_entry_fact().copied(),
+                &mut output,
+            )
+        };
         if edge.origin().is_none() {
             self.emit(active, output, out);
             return;
@@ -1808,6 +1429,7 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
             edge.boundary(),
             edge.kind(),
             edge.caller_conversion_may_run_user_code(),
+            edge.closed_call_eligible(),
             active,
             |flow| {
                 self.observations
@@ -1823,6 +1445,7 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
         call: Option<&crate::analyzer::semantic::CallSiteHandle>,
         boundary: Option<&crate::analyzer::semantic::DispatchBoundaryKind>,
         kind: IcfgEdgeKind,
+        context: &OracleCallContext,
         active: Vec<ActiveTaint<Hook::Evidence>>,
     ) -> Vec<ActiveTaint<Hook::Evidence>> {
         let mut mapped = Vec::new();
@@ -1830,10 +1453,24 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
             self.caller_conversions
                 .is_some_and(|calls| calls.contains(call))
         });
-        self.visit_boundary(point, call, boundary, kind, conversion, active, |flow| {
-            mapped.push(flow);
-            true
+        let eligible = call.is_some_and(|call| {
+            self.closed_call_eligible.is_some_and(|calls| {
+                !calls.is_empty() && calls.contains(&(call.clone(), context.clone()))
+            })
         });
+        self.visit_boundary(
+            point,
+            call,
+            boundary,
+            kind,
+            conversion,
+            eligible,
+            active,
+            |flow| {
+                mapped.push(flow);
+                true
+            },
+        );
         mapped
     }
 
@@ -1845,6 +1482,7 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
         boundary: Option<&crate::analyzer::semantic::DispatchBoundaryKind>,
         kind: IcfgEdgeKind,
         caller_conversion_may_run_user_code: bool,
+        call_eligible: bool,
         mut active: Vec<ActiveTaint<Hook::Evidence>>,
         mut emit: impl FnMut(ActiveTaint<Hook::Evidence>) -> bool,
     ) {
@@ -1873,13 +1511,29 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
                 boundary,
                 kind,
                 caller_conversion_may_run_user_code,
+                call_eligible,
                 flow.carrier,
                 |transfer| {
+                    if let Some(port) = transfer.output_port.as_ref()
+                        && matches!(port.root(), crate::dataflow::SummaryPort::Receiver | crate::dataflow::SummaryPort::Parameter(_))
+                    {
+                        assert!(self.plan.modeled_write_is_covered(call, port, kind), "modeled output write lacks a proof or gap observer: call {call:?}, port {port:?}, continuation {kind:?}; dispatch receipts must accompany write-bearing external summaries");
+                    }
+                    let policy_input = transfer.policy_input.unwrap_or(flow.carrier);
+                    let policy_output = transfer.policy_output.unwrap_or(transfer.target);
                     if input_rejected
+                        || (policy_input != flow.carrier
+                            && !self.observations.call_input(
+                                point,
+                                call,
+                                policy_input,
+                                &flow.function.base,
+                                &mut flow.evidence,
+                            ))
                         || !self.observations.model_input(
                             point,
                             call,
-                            flow.carrier,
+                            policy_input,
                             &flow.function.base,
                             &mut flow.evidence,
                         )
@@ -1887,34 +1541,30 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
                         input_rejected = true;
                         return true;
                     }
-                    let (function, complete) = self.sanitizer_boundary_transfer(
-                        point,
-                        flow.carrier,
-                        transfer.target,
-                        &flow.function,
-                    );
                     let receipt = transfer.model_fingerprint.and_then(|fingerprint| {
                         self.model_receipts
                             .and_then(|inputs| inputs.summaries.get(&fingerprint))
                     });
-                    let function = if let Some(receipt) = receipt {
-                        function.with_model_receipt(receipt)
-                    } else {
-                        function
-                    };
+                    let (function, complete) = self.boundary_transfer_function(
+                        point,
+                        policy_input,
+                        policy_output,
+                        &flow.function,
+                        &transfer.removed_labels,
+                        receipt,
+                    );
                     let mut transferred = ActiveTaint {
                         evidence: flow.evidence.clone(),
                         carrier: transfer.target,
                         uncertain: flow.uncertain
                             || !(transfer.proven_complete || transfer.authored_complete)
                             || !complete,
-                        function: self
-                            .sanitized_transfer_function(&function, &transfer.removed_labels),
+                        function,
                     };
                     if self.observations.permits(
                         point,
                         ValueFlowObservationPhase::AfterEffects,
-                        transferred.carrier,
+                        policy_output,
                         &transferred.function.base,
                         &mut transferred.evidence,
                     ) {
@@ -1927,6 +1577,13 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
                 return;
             }
             if !input_rejected
+                && !self.plan.value_flow().closed_call_overwrites(
+                    call,
+                    kind,
+                    flow.carrier,
+                    caller_conversion_may_run_user_code,
+                    call_eligible,
+                )
                 && !emit(ActiveTaint {
                     uncertain: flow.uncertain || application.abstained,
                     ..flow
@@ -1945,11 +1602,29 @@ impl<Hook: TaintObservationHook> IdeDataflowProblem for TaintFlowProblem<'_, Hoo
     type EdgeFunction = AttributedTaintFunction;
 
     fn zero_fact(&self) -> Self::Fact {
-        TaintFact::ZERO
+        TaintFact::zero()
     }
 
     fn resolved_call_to_return(&self) -> bool {
         true
+    }
+
+    fn withholds_call_entry(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        callee: &crate::analyzer::semantic::ProcedureHandle,
+    ) -> bool {
+        self.plan
+            .value_flow()
+            .withholds_callback_entry(call, callee)
+    }
+
+    fn enters_unmodeled_callback(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        callee: &crate::analyzer::semantic::ProcedureHandle,
+    ) -> bool {
+        self.plan.value_flow().is_callback_entry(call, callee)
     }
 
     fn call_replaced_by_model(&self, call: &crate::analyzer::semantic::CallSiteHandle) -> bool {
@@ -1968,6 +1643,43 @@ impl<Hook: TaintObservationHook> IdeDataflowProblem for TaintFlowProblem<'_, Hoo
             .curated_model_is_proven_complete(call)
     }
 
+    fn call_replaced_by_closed_call(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        transfers: &crate::analyzer::semantic::icfg::CallTransferSet,
+    ) -> bool {
+        self.plan
+            .value_flow()
+            .closed_call_eligible_for_transfers(call, transfers)
+    }
+
+    fn snapshot_has_closed_calls(&self) -> bool {
+        self.plan.value_flow().has_exact_calls()
+    }
+    fn snapshot_closed_call_eligible(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        evidence: &crate::analyzer::semantic::IcfgClosedCallEvidence,
+    ) -> bool {
+        self.plan
+            .value_flow()
+            .closed_call_eligible_for_snapshot(call, evidence)
+    }
+    fn snapshot_closed_call_requires_evidence(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+    ) -> bool {
+        self.plan
+            .value_flow()
+            .curated_model_for_call(call)
+            .is_none()
+            && call
+                .procedure()
+                .semantics()
+                .certified_call(call.id())
+                .is_some()
+    }
+
     fn zero_value(&self) -> Self::Value {
         AttributedTaintValue::exact(self.plan.universe().empty_set())
     }
@@ -1980,7 +1692,11 @@ impl<Hook: TaintObservationHook> IdeDataflowProblem for TaintFlowProblem<'_, Hoo
         // A sink-meeting fact records that tainted data reached a bound sink
         // on the current path. It is a terminal observation of the calling
         // context, never a value entering a callee (#1917).
-        fact.sink().is_some()
+        fact.sink().is_some() || fact.write_gap().is_some()
+    }
+
+    fn is_terminal_observation_without_witness(&self, fact: &Self::Fact) -> bool {
+        fact.write_gap().is_some()
     }
 
     fn meet_values(&self, left: &Self::Value, right: &Self::Value) -> Self::Value {
@@ -2097,17 +1813,25 @@ enum TaintBackwardFactKind {
     Zero,
     Demand {
         carrier: ValueFlowCarrierId,
-        sink: ValueFlowSinkId,
+        sink: TaintBackwardObserver,
         class_index: u16,
+        sink_class_index: u16,
         phase: TaintBackwardPhase,
         uncertain: bool,
     },
     Hit {
         source: ValueFlowSourceId,
-        sink: ValueFlowSinkId,
+        sink: TaintBackwardObserver,
         class_index: u16,
+        sink_class_index: u16,
         uncertain: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TaintBackwardObserver {
+    Sink(ValueFlowSinkId),
+    WriteGap(TaintWriteGapId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2135,7 +1859,7 @@ impl TaintBackwardFact {
 
     const fn demand(
         carrier: ValueFlowCarrierId,
-        sink: ValueFlowSinkId,
+        sink: TaintBackwardObserver,
         class_index: u16,
         phase: TaintBackwardPhase,
         uncertain: bool,
@@ -2144,6 +1868,7 @@ impl TaintBackwardFact {
             carrier,
             sink,
             class_index,
+            sink_class_index: class_index,
             phase,
             uncertain,
         })
@@ -2151,14 +1876,16 @@ impl TaintBackwardFact {
 
     const fn hit(
         source: ValueFlowSourceId,
-        sink: ValueFlowSinkId,
+        sink: TaintBackwardObserver,
         class_index: u16,
+        sink_class_index: u16,
         uncertain: bool,
     ) -> Self {
         Self(TaintBackwardFactKind::Hit {
             source,
             sink,
             class_index,
+            sink_class_index,
             uncertain,
         })
     }
@@ -2179,9 +1906,15 @@ impl TaintBackwardFact {
 
     pub const fn sink(self) -> Option<ValueFlowSinkId> {
         match self.0 {
-            TaintBackwardFactKind::Demand { sink, .. }
-            | TaintBackwardFactKind::Hit { sink, .. } => Some(sink),
-            TaintBackwardFactKind::Zero => None,
+            TaintBackwardFactKind::Demand {
+                sink: TaintBackwardObserver::Sink(sink),
+                ..
+            }
+            | TaintBackwardFactKind::Hit {
+                sink: TaintBackwardObserver::Sink(sink),
+                ..
+            } => Some(sink),
+            _ => None,
         }
     }
 
@@ -2213,7 +1946,7 @@ impl TaintBackwardFact {
         self,
     ) -> Option<(
         ValueFlowCarrierId,
-        ValueFlowSinkId,
+        TaintBackwardObserver,
         u16,
         TaintBackwardPhase,
         bool,
@@ -2225,6 +1958,7 @@ impl TaintBackwardFact {
                 class_index,
                 phase,
                 uncertain,
+                ..
             } => Some((carrier, sink, class_index, phase, uncertain)),
             TaintBackwardFactKind::Zero | TaintBackwardFactKind::Hit { .. } => None,
         }
@@ -2237,6 +1971,7 @@ pub struct TaintBackwardHit {
     source: ValueFlowSourceId,
     sink: ValueFlowSinkId,
     class_index: u16,
+    sink_class_index: u16,
     uncertain: bool,
 }
 
@@ -2251,6 +1986,11 @@ impl TaintBackwardHit {
 
     pub const fn class_index(self) -> u16 {
         self.class_index
+    }
+
+    /// The original class demanded at the sink, before inverse transfers.
+    pub const fn sink_class_index(self) -> u16 {
+        self.sink_class_index
     }
 
     pub const fn is_uncertain(self) -> bool {
@@ -2286,7 +2026,7 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
                     spec.point().clone(),
                     TaintBackwardFact::demand(
                         carrier,
-                        sink,
+                        TaintBackwardObserver::Sink(sink),
                         class_index,
                         spec.phase().into(),
                         uncertain,
@@ -2315,8 +2055,8 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
     }
 
     fn edge_uncertain(edge: DataflowEdge<'_, TaintBackwardFact>) -> bool {
-        !matches!(edge.proof(), ProofStatus::Proven)
-            || !matches!(edge.completeness(), EvidenceCompleteness::Complete)
+        let quality = crate::dataflow::edge_transfer_quality(&edge);
+        !quality.is_proven() || !quality.is_complete()
     }
 
     fn demand_with(
@@ -2328,20 +2068,40 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
         let (_, sink, _, phase, original_uncertain) = demand
             .demand_parts()
             .expect("backward carrier mapping only handles demand facts");
-        TaintBackwardFact::demand(
+        let TaintBackwardFactKind::Demand {
+            sink_class_index, ..
+        } = demand.0
+        else {
+            unreachable!()
+        };
+        TaintBackwardFact(TaintBackwardFactKind::Demand {
             carrier,
             sink,
             class_index,
+            sink_class_index,
             phase,
-            original_uncertain || uncertain,
-        )
+            uncertain: original_uncertain || uncertain,
+        })
     }
 
     fn demand_at_phase(demand: TaintBackwardFact, phase: TaintBackwardPhase) -> TaintBackwardFact {
         let (carrier, sink, class_index, _, uncertain) = demand
             .demand_parts()
             .expect("only demand facts carry a point phase");
-        TaintBackwardFact::demand(carrier, sink, class_index, phase, uncertain)
+        let TaintBackwardFactKind::Demand {
+            sink_class_index, ..
+        } = demand.0
+        else {
+            unreachable!()
+        };
+        TaintBackwardFact(TaintBackwardFactKind::Demand {
+            carrier,
+            sink,
+            class_index,
+            sink_class_index,
+            phase,
+            uncertain,
+        })
     }
 
     fn inverse_phase(
@@ -2400,10 +2160,17 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
                 if source_carrier != carrier || !binding.classes().contains_dense(class) {
                     continue;
                 }
+                let TaintBackwardFactKind::Demand {
+                    sink_class_index, ..
+                } = fact.0
+                else {
+                    unreachable!()
+                };
                 output.push(TaintBackwardFact::hit(
                     source,
                     sink,
                     class_index,
+                    sink_class_index,
                     uncertain
                         || !matches!(spec.proof(), ProofStatus::Proven)
                         || !matches!(spec.completeness(), EvidenceCompleteness::Complete),
@@ -2481,6 +2248,7 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
         &self,
         point: &crate::analyzer::semantic::ProgramPointHandle,
         fact: TaintBackwardFact,
+        suppress_after_result_source: bool,
         out: &mut Vec<TaintBackwardFact>,
     ) {
         let Some((_, _, _, phase, _)) = fact.demand_parts() else {
@@ -2490,12 +2258,14 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
             TaintBackwardPhase::AfterEffects => {
                 let mut facts =
                     self.inverse_phase(point, ValueFlowObservationPhase::AfterEffects, vec![fact]);
-                self.append_source_hits(
-                    point,
-                    ValueFlowObservationPhase::AfterEffects,
-                    &facts,
-                    out,
-                );
+                if !suppress_after_result_source {
+                    self.append_source_hits(
+                        point,
+                        ValueFlowObservationPhase::AfterEffects,
+                        &facts,
+                        out,
+                    );
+                }
                 facts = self.inverse_local_rules(point, facts);
                 self.inverse_phase(point, ValueFlowObservationPhase::BeforeEffects, facts)
             }
@@ -2696,7 +2466,15 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
                 for index in 0..self.plan.value_flow().carriers().len() {
                     let source = ValueFlowCarrierId::try_from_index(index)
                         .expect("carrier count fits dense ID capacity");
-                    if source == output_carrier {
+                    if source == output_carrier
+                        && !self.plan.value_flow().closed_call_overwrites(
+                            call,
+                            edge.kind(),
+                            source,
+                            edge.caller_conversion_may_run_user_code(),
+                            edge.closed_call_eligible(),
+                        )
+                    {
                         output.push((source, class_index, uncertain || edge_uncertain));
                     }
                     let mut transfers = Vec::new();
@@ -2705,8 +2483,14 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
                         edge.boundary(),
                         edge.kind(),
                         edge.caller_conversion_may_run_user_code(),
+                        edge.closed_call_eligible(),
                         source,
                         |transfer| {
+                            if let Some(port) = transfer.output_port.as_ref()
+                                && matches!(port.root(), crate::dataflow::SummaryPort::Receiver | crate::dataflow::SummaryPort::Parameter(_))
+                            {
+                                assert!(self.plan.modeled_write_is_covered(call, port, edge.kind()), "modeled output write lacks a proof or gap observer: call {call:?}, port {port:?}, continuation {:?}; dispatch receipts must accompany write-bearing external summaries", edge.kind());
+                            }
                             transfers.push(transfer);
                             true
                         },
@@ -2718,8 +2502,8 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
                         for (policy_class, sanitizer_uncertain) in self
                             .inverse_policy_sanitizer_classes(
                                 edge.source(),
-                                source,
-                                transfer.target,
+                                transfer.policy_input.unwrap_or(source),
+                                transfer.policy_output.unwrap_or(transfer.target),
                                 class_index,
                             )
                         {
@@ -2757,7 +2541,7 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
             return;
         }
         let mut target_demands = Vec::new();
-        self.inverse_point(edge.target(), output_fact, &mut target_demands);
+        self.inverse_point(edge.target(), output_fact, false, &mut target_demands);
         let mut predecessors = Vec::new();
         for target_demand in target_demands {
             if !target_demand.is_demand() {
@@ -2770,7 +2554,24 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
                     Self::demand_with(target_demand, carrier, class_index, uncertain),
                     TaintBackwardPhase::AfterEffects,
                 );
-                self.inverse_point(edge.source(), demand, &mut predecessors);
+                // The exact call's normal result is never produced on its
+                // exceptional continuation. Suppress only that after-effects
+                // source observation; keep the demand and all earlier phases.
+                let suppress_after_result_source = self.plan.value_flow().has_exact_calls()
+                    && edge.kind() == IcfgEdgeKind::CallToExceptionalContinuation
+                    && edge.origin().is_some_and(|call| {
+                        self.plan.value_flow().is_certified_call(call)
+                            && self
+                                .plan
+                                .value_flow()
+                                .is_call_normal_result_carrier(call, carrier)
+                    });
+                self.inverse_point(
+                    edge.source(),
+                    demand,
+                    suppress_after_result_source,
+                    &mut predecessors,
+                );
             }
         }
         predecessors.sort_unstable();
@@ -2786,13 +2587,45 @@ impl<'plan> TaintBackwardFlowProblem<'plan> {
 impl BackwardSnapshotProblem for TaintBackwardFlowProblem<'_> {
     fn demands(&self, out: &mut dyn DataflowOutput<BackwardSnapshotDemand<Self::Fact>>) {
         for demand in &self.demands {
+            if !out.should_continue() {
+                return;
+            }
             let mut initial = Vec::new();
-            self.inverse_point(demand.point(), *demand.fact(), &mut initial);
+            self.inverse_point(demand.point(), *demand.fact(), false, &mut initial);
             initial.sort_unstable();
             initial.dedup();
             for fact in initial {
                 if !out.emit(BackwardSnapshotDemand::new(demand.point().clone(), fact)) {
                     return;
+                }
+            }
+        }
+        for (gap, binding) in self.plan.write_gaps() {
+            for (index, class) in self.plan.universe().classes().iter().enumerate() {
+                if !out.should_continue() {
+                    return;
+                }
+                let Some(id) = self.plan.universe().class_id(class) else {
+                    continue;
+                };
+                if binding.function.output_for(id).is_empty() {
+                    continue;
+                }
+                let demand = TaintBackwardFact::demand(
+                    binding.carrier,
+                    TaintBackwardObserver::WriteGap(gap),
+                    u16::try_from(index).expect("taint universe fits in u16"),
+                    TaintBackwardPhase::AfterEffects,
+                    false,
+                );
+                let mut initial = Vec::new();
+                self.inverse_point(&binding.point, demand, false, &mut initial);
+                initial.sort_unstable();
+                initial.dedup();
+                for fact in initial {
+                    if !out.emit(BackwardSnapshotDemand::new(binding.point.clone(), fact)) {
+                        return;
+                    }
                 }
             }
         }
@@ -2806,12 +2639,49 @@ impl BackwardDistributiveDataflowProblem for TaintBackwardFlowProblem<'_> {
         TaintBackwardFact::zero()
     }
 
+    fn withholds_call_entry(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        callee: &crate::analyzer::semantic::ProcedureHandle,
+    ) -> bool {
+        self.plan
+            .value_flow()
+            .withholds_callback_entry(call, callee)
+    }
+
     /// The forward taint client takes the caller-side continuation of a
     /// resolved call, so the preimage relation must take it too, or a class
     /// the callee neither receives nor returns has no backward path past the
     /// call (#2782).
     fn resolved_call_to_return(&self) -> bool {
         true
+    }
+
+    fn snapshot_has_closed_calls(&self) -> bool {
+        self.plan.value_flow().has_exact_calls()
+    }
+    fn snapshot_closed_call_eligible(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        evidence: &crate::analyzer::semantic::IcfgClosedCallEvidence,
+    ) -> bool {
+        self.plan
+            .value_flow()
+            .closed_call_eligible_for_snapshot(call, evidence)
+    }
+    fn snapshot_closed_call_requires_evidence(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+    ) -> bool {
+        self.plan
+            .value_flow()
+            .curated_model_for_call(call)
+            .is_none()
+            && call
+                .procedure()
+                .semantics()
+                .certified_call(call.id())
+                .is_some()
     }
 
     fn normal_predecessor_flow(
@@ -2865,6 +2735,7 @@ impl BackwardDistributiveDataflowProblem for TaintBackwardFlowProblem<'_> {
 pub struct TaintBackwardResult {
     result: crate::dataflow::BackwardSnapshotDataflowResult<TaintBackwardFact>,
     hits: Box<[TaintBackwardHit]>,
+    write_gaps: Box<[TaintWriteGapId]>,
 }
 
 impl TaintBackwardResult {
@@ -2872,6 +2743,7 @@ impl TaintBackwardResult {
         result: crate::dataflow::BackwardSnapshotDataflowResult<TaintBackwardFact>,
     ) -> Self {
         let mut hits = Vec::new();
+        let mut write_gaps = Vec::new();
         for reached in result.reached() {
             let Some(fact) = result.fact(reached.fact()) else {
                 continue;
@@ -2880,28 +2752,40 @@ impl TaintBackwardResult {
                 source,
                 sink,
                 class_index,
+                sink_class_index,
                 uncertain,
             } = fact.0
             else {
                 continue;
             };
-            hits.push(TaintBackwardHit {
-                source,
-                sink,
-                class_index,
-                uncertain,
-            });
+            match sink {
+                TaintBackwardObserver::Sink(sink) => hits.push(TaintBackwardHit {
+                    source,
+                    sink,
+                    class_index,
+                    sink_class_index,
+                    uncertain,
+                }),
+                TaintBackwardObserver::WriteGap(gap) => write_gaps.push(gap),
+            }
         }
         hits.sort_unstable();
         hits.dedup();
+        write_gaps.sort_unstable();
+        write_gaps.dedup();
         Self {
             result,
             hits: hits.into_boxed_slice(),
+            write_gaps: write_gaps.into_boxed_slice(),
         }
     }
 
     pub fn hits(&self) -> &[TaintBackwardHit] {
         &self.hits
+    }
+
+    pub fn write_gaps(&self) -> &[TaintWriteGapId] {
+        &self.write_gaps
     }
 
     pub const fn termination(&self) -> SolverTermination {
@@ -2921,7 +2805,7 @@ impl TaintBackwardResult {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.result.is_complete()
+        self.result.is_complete() && self.write_gaps.is_empty()
     }
 
     pub const fn snapshot(&self) -> &crate::analyzer::semantic::IcfgSnapshot {
@@ -2977,6 +2861,7 @@ pub fn plan_taint_batch_direction(
                 .expect("validated taint sink retains its value-flow sink")
                 .point()
         })
+        .chain(plan.write_gaps().map(|(_, binding)| &binding.point))
         .collect::<Vec<_>>();
     let forward_seed_nodes = snapshot_node_ids_for_points(snapshot, &forward_points);
     let backward_demand_nodes = snapshot_node_ids_for_points(snapshot, &backward_points);
@@ -2990,7 +2875,7 @@ pub fn plan_taint_batch_direction(
         forward_transfer_fanout,
         backward_transfer_fanout,
         plan.sources().len(),
-        plan.sinks().len(),
+        plan.sinks().len().saturating_add(plan.write_gaps().count()),
         taint_query_capabilities(plan),
         requirements,
     )
@@ -3062,246 +2947,6 @@ pub(crate) fn solve_taint_batch_backward_on_input(
     )
     .map_err(TaintSolveError::Backward)?;
     Ok(TaintBackwardResult::from_result(result))
-}
-
-type RawTaintSummaryResult =
-    IdeSummaryDataflowResult<TaintFact, AttributedTaintValue, AttributedTaintFunction>;
-
-/// One IDE result branded to the exact taint plan that defined its dense domains.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaintSummaryResult {
-    result: RawTaintSummaryResult,
-    owner: Arc<()>,
-    discovery_complete: bool,
-    proven_by_authored_summaries: bool,
-    authored_arm_closures: Box<[AuthoredArmClosure]>,
-}
-
-impl TaintSummaryResult {
-    pub(crate) fn from_result(plan: &TaintAnalysisPlan, result: RawTaintSummaryResult) -> Self {
-        let value_flow = plan.value_flow();
-        let facts = result.fact_result();
-        // The taint layer adds exactly one discovery input of its own: whether
-        // every sanitizer resolved. Value-flow discovery is asked once, by
-        // `execution_result_complete` over the solved result, in the #1952
-        // sense that a snapshot left open only by call-target refinement is
-        // closed when this result fully models its residual calls. Conjoining
-        // the plan-time value-flow flag here asked it a second time and more
-        // strictly, which withheld both tiers from every run a boundary model
-        // exists to close (#2342).
-        // Store bindings share the sanitizer contract: a persistence end whose
-        // carrier resolution stayed partial may still flow (the join is the
-        // sound direction) but must keep the run from a complete verdict.
-        let sanitizers_resolved = plan.sanitizers_resolved() && plan.stores_resolved();
-        let derived_complete = value_flow.execution_result_complete(facts);
-        let discovery_complete = derived_complete && sanitizers_resolved;
-        // The run is proven only by authored models when every open boundary is
-        // closed by an authored-complete external summary (#1916): the plan is
-        // structurally complete, derived proof alone does not close the run, and
-        // accepting authored-complete summaries does. Deriving the run in full
-        // stays the strictly stronger `Complete`, never this tier.
-        let proven_by_authored_summaries = sanitizers_resolved
-            && !derived_complete
-            && value_flow.execution_result_complete_accepting_authored_summaries(facts);
-        // Record what proved a residual-arm closure only when such a closure
-        // decided the run (#2342). A derived-complete run closed nothing this
-        // way, and a run that stayed inconclusive concluded nothing to explain.
-        let authored_arm_closures = if proven_by_authored_summaries {
-            value_flow.authored_arm_closures(facts).into_boxed_slice()
-        } else {
-            Box::default()
-        };
-        Self {
-            result,
-            owner: Arc::clone(plan.owner()),
-            discovery_complete,
-            proven_by_authored_summaries,
-            authored_arm_closures,
-        }
-    }
-
-    /// The result of a composition, which solves no IDE problem: it holds
-    /// only `facts` (the facts its witnesses name), no reached states and no
-    /// coverage rows. `complete` is the composition's own verdict, derived
-    /// without authored summaries. `authored` is `Some` with the closures
-    /// that decided the run when the composition is otherwise complete but
-    /// rests on authored external summaries (#1916); `complete` is then
-    /// false.
-    pub(crate) fn composed(
-        plan: &TaintAnalysisPlan,
-        facts: Vec<TaintFact>,
-        termination: crate::dataflow::SolverTermination,
-        complete: bool,
-        authored: Option<Vec<AuthoredArmClosure>>,
-    ) -> Self {
-        use crate::dataflow::{
-            SummaryCoverage, SummaryDataflowResult, SummaryMetrics, WitnessArena,
-            WitnessRetentionLimits,
-        };
-        let fact_result = SummaryDataflowResult::from_parts(
-            None,
-            facts,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            SummaryCoverage::from_parts(Vec::new(), Vec::new(), Vec::new()),
-            termination,
-            SolverWork::default(),
-            SemanticWork::default(),
-            SummaryMetrics::default(),
-            WitnessArena::new(WitnessRetentionLimits::disabled()).into_store(),
-            false,
-            crate::analyzer::reuse_verdict::ReuseVerdict::Content,
-        );
-        Self::from_composed_facts(plan, fact_result, complete, authored)
-    }
-
-    /// Retain the baseline fact namespace in a pair with no solved rows or values.
-    pub(crate) fn refined_pair_result(
-        &self,
-        plan: &TaintAnalysisPlan,
-        complete: bool,
-        authored: Option<Vec<AuthoredArmClosure>>,
-    ) -> Self {
-        assert!(
-            Arc::ptr_eq(&self.owner, plan.owner()),
-            "a refined pair must belong to its baseline plan"
-        );
-        Self::from_composed_facts(
-            plan,
-            self.fact_result().facts_only(self.termination()),
-            complete,
-            authored,
-        )
-    }
-
-    fn from_composed_facts(
-        plan: &TaintAnalysisPlan,
-        fact_result: crate::dataflow::SummaryDataflowResult<TaintFact>,
-        complete: bool,
-        authored: Option<Vec<AuthoredArmClosure>>,
-    ) -> Self {
-        use crate::dataflow::IdeMetrics;
-
-        assert!(
-            !(complete && authored.is_some()),
-            "a composition proven by authored summaries is not derived-complete"
-        );
-        let termination = fact_result.termination();
-        let result = IdeSummaryDataflowResult::from_parts(
-            fact_result,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            termination,
-            SolverWork::default(),
-            SemanticWork::default(),
-            IdeMetrics::default(),
-        );
-        Self {
-            result,
-            owner: Arc::clone(plan.owner()),
-            discovery_complete: complete && termination.is_fixed_point(),
-            proven_by_authored_summaries: authored.is_some() && termination.is_fixed_point(),
-            authored_arm_closures: authored
-                .filter(|_| termination.is_fixed_point())
-                .unwrap_or_default()
-                .into_boxed_slice(),
-        }
-    }
-
-    pub(crate) fn into_verdict(mut self) -> Self {
-        self.result = self.result.into_verdict();
-        self
-    }
-
-    pub(crate) fn without_observed_values(mut self) -> Self {
-        self.result = self.result.without_values();
-        self
-    }
-
-    pub const fn result(&self) -> &RawTaintSummaryResult {
-        &self.result
-    }
-
-    pub const fn fact_result(&self) -> &crate::dataflow::SummaryDataflowResult<TaintFact> {
-        self.result.fact_result()
-    }
-
-    pub fn point_values(&self) -> &[crate::dataflow::IdePointValue] {
-        self.result.point_values()
-    }
-
-    pub fn value(&self, id: crate::dataflow::IdeValueId) -> Option<&TaintClassSet> {
-        self.result.value(id).map(|value| &value.classes)
-    }
-
-    pub fn model_receipt(
-        &self,
-        id: crate::dataflow::IdeValueId,
-        classes: &TaintClassSet,
-    ) -> Option<crate::model_attribution::ModelReceipt> {
-        self.result
-            .value(id)
-            .map(|value| value.receipt_for_classes(classes))
-    }
-
-    pub const fn coverage(&self) -> &crate::dataflow::SummaryCoverage {
-        self.result.coverage()
-    }
-
-    pub const fn termination(&self) -> crate::dataflow::SolverTermination {
-        self.result.termination()
-    }
-
-    pub const fn work(&self) -> SolverWork {
-        self.result.work()
-    }
-
-    pub const fn semantic_work(&self) -> SemanticWork {
-        self.result.semantic_work()
-    }
-
-    pub fn is_complete(&self) -> bool {
-        self.discovery_complete
-    }
-
-    /// Whether the run terminates precisely, but its precision rests on
-    /// authored-complete external procedure summaries rather than on derived
-    /// proof (#1916). Mutually exclusive with `is_complete`.
-    pub fn is_proven_by_authored_summaries(&self) -> bool {
-        self.proven_by_authored_summaries
-    }
-
-    /// The authored external summaries that closed a residual dispatch arm in
-    /// this run (#2342), so a rendered finding can state what proved the
-    /// closure. Empty unless `is_proven_by_authored_summaries` holds.
-    pub fn authored_arm_closures(&self) -> &[AuthoredArmClosure] {
-        &self.authored_arm_closures
-    }
-
-    pub(crate) fn owner(&self) -> &Arc<()> {
-        &self.owner
-    }
-
-    pub(crate) fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            .saturating_add(self.result.retained_bytes_with(
-                AttributedTaintValue::retained_heap_bytes,
-                AttributedTaintFunction::retained_heap_bytes,
-            ))
-            .saturating_add(std::mem::size_of_val(self.authored_arm_closures.as_ref()))
-            .saturating_add(
-                self.authored_arm_closures
-                    .iter()
-                    .map(AuthoredArmClosure::retained_heap_bytes)
-                    .fold(0usize, usize::saturating_add),
-            )
-    }
 }
 
 pub fn solve_taint_batch_with_summaries<Provider>(
@@ -3484,62 +3129,7 @@ where
     Ok(TaintSummaryResult::from_result(plan, result))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TaintSolveError {
-    RootMismatch,
-    UniverseMismatch,
-    DuplicateTransformSource,
-    UnsupportedValueTypeBarriers { operation: &'static str },
-    Ide(IdeDataflowError),
-    Backward(BackwardSnapshotDataflowError),
-}
-
-impl fmt::Display for TaintSolveError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::RootMismatch => {
-                formatter.write_str("taint root does not match the analysis plan")
-            }
-            Self::UniverseMismatch => {
-                formatter.write_str("taint transfer uses a different universe")
-            }
-            Self::DuplicateTransformSource => {
-                formatter.write_str("taint transform repeats one source class")
-            }
-            Self::UnsupportedValueTypeBarriers { operation } => write!(
-                formatter,
-                "value-type barriers are unsupported for {operation}; use request-local forward ICFG refinement"
-            ),
-            Self::Ide(error) => error.fmt(formatter),
-            Self::Backward(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl Error for TaintSolveError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Ide(error) => Some(error),
-            Self::Backward(error) => Some(error),
-            Self::RootMismatch
-            | Self::UniverseMismatch
-            | Self::DuplicateTransformSource
-            | Self::UnsupportedValueTypeBarriers { .. } => None,
-        }
-    }
-}
-
-impl From<IdeDataflowError> for TaintSolveError {
-    fn from(error: IdeDataflowError) -> Self {
-        Self::Ide(error)
-    }
-}
-
-impl From<BackwardSnapshotDataflowError> for TaintSolveError {
-    fn from(error: BackwardSnapshotDataflowError) -> Self {
-        Self::Backward(error)
-    }
-}
+pub use brokk_bifrost_flow_api::taint::error::TaintSolveError;
 
 #[cfg(test)]
 mod liveness_tests {
@@ -3587,3 +3177,474 @@ mod liveness_tests {
 #[cfg(test)]
 #[path = "edge_relations.rs"]
 mod edge_relations;
+
+#[cfg(test)]
+mod closed_call_replay_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct CollectedFacts(Vec<TaintBackwardFact>);
+
+    impl DataflowOutput<TaintBackwardFact> for CollectedFacts {
+        fn emit(&mut self, fact: TaintBackwardFact) -> bool {
+            self.0.push(fact);
+            true
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16963: replay must use the certified call's original context-specific decision"
+    )]
+    fn closed_call_witness_replay_uses_context_and_keeps_exception_heap() {
+        use super::*;
+        use crate::analyzer::semantic::ir::ClosedCallTransferForm;
+        use crate::analyzer::semantic::oracle::value_flow::ClosedCallSlots;
+        use crate::analyzer::semantic::{
+            CancellationToken, DispatchBoundaryKind, OracleLimits, SemanticRequest,
+            ValueFlowEndpoint, ValueFlowOracle,
+        };
+        use crate::analyzer::{AnalyzerConfig, Language};
+        use crate::dataflow::{FactId, SemanticInputStatus};
+        use crate::inline_project::InlineTestProject;
+        use crate::taint::{SourceEventKey, TaintSourceBinding, TaintUniverse};
+        use crate::value_flow::{
+            ValueFlowCarrier, ValueFlowEventKey, ValueFlowEventKind, ValueFlowInput, ValueFlowPlan,
+            ValueFlowSourceSpec,
+        };
+
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "def run(param):\n    values = [param, 'clean']\n    removed = values.pop(0)\n    selected = values[0]\n    return removed\n\ndef ordinary(values):\n    return values.pop(0)\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("app.py"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("run"))
+            .unwrap();
+        let root = artifact.procedure_handle(procedure.id()).unwrap();
+        let pop_cert = root
+            .semantics()
+            .certified_calls()
+            .iter()
+            .find(|cert| {
+                matches!(
+                    cert.transfer().form(),
+                    ClosedCallTransferForm::RemoveSlot { slot: 0, .. }
+                )
+            })
+            .unwrap();
+        let pop = root.semantics().call_site(pop_cert.call()).unwrap();
+        let call = root.call_site_handle(pop.id).unwrap();
+        let point = root.point_handle(pop.point).unwrap();
+        let normal = root
+            .point_handle(pop.normal_continuation.target().unwrap())
+            .unwrap();
+        let exceptional = root
+            .point_handle(pop.exceptional_continuation.target().unwrap())
+            .unwrap();
+        let result = ValueFlowCarrier::for_value(root.value_handle(pop.result.unwrap()).unwrap());
+        let thrown = ValueFlowCarrier::for_value(root.value_handle(pop.thrown.unwrap()).unwrap());
+        let context = OracleCallContext::empty();
+        let outcome = workspace
+            .semantic_oracle_provider()
+            .procedure_relations(
+                &root,
+                &context,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap();
+        let status = SemanticInputStatus::from_outcome(&outcome);
+        let snapshot = outcome.available_value().unwrap().clone();
+        let Some(ClosedCallSlots::Available(slots)) = snapshot.closed_call_slots(pop.id) else {
+            panic!("pop slots must resolve")
+        };
+        let location = slots.iter().find(|(slot, _)| *slot == 0).unwrap().1.clone();
+        let slot = ValueFlowCarrier::from(&ValueFlowEndpoint::Location(Box::new(location)));
+        let source = ValueFlowSourceSpec::new(
+            ValueFlowEventKey::at_point(&point, 0, ValueFlowEventKind::Source).unwrap(),
+            point.clone(),
+            ValueFlowObservationPhase::AfterEffects,
+            result.clone(),
+            ProofStatus::Proven,
+            EvidenceCompleteness::Complete,
+        );
+        let slot_source = ValueFlowSourceSpec::new(
+            ValueFlowEventKey::at_point(&point, 1, ValueFlowEventKind::Source).unwrap(),
+            point.clone(),
+            ValueFlowObservationPhase::BeforeEffects,
+            slot.clone(),
+            ProofStatus::Proven,
+            EvidenceCompleteness::Complete,
+        );
+        let thrown_source = ValueFlowSourceSpec::new(
+            ValueFlowEventKey::at_point(&point, 2, ValueFlowEventKind::Source).unwrap(),
+            point.clone(),
+            ValueFlowObservationPhase::AfterEffects,
+            thrown.clone(),
+            ProofStatus::Proven,
+            EvidenceCompleteness::Complete,
+        );
+        let plan = ValueFlowPlan::try_new(
+            root.clone(),
+            vec![ValueFlowInput::new(snapshot, status)],
+            vec![],
+            vec![source, slot_source, thrown_source],
+            vec![],
+        )
+        .unwrap();
+        let (source_id, spec) = plan
+            .sources()
+            .find(|(_, s)| s.carrier() == &result)
+            .unwrap();
+        let key = spec.key().clone();
+        let (slot_source_id, slot_spec) = plan
+            .sources()
+            .find(|(_, spec)| spec.carrier() == &slot)
+            .unwrap();
+        let slot_key = slot_spec.key().clone();
+        let (thrown_source_id, thrown_spec) = plan
+            .sources()
+            .find(|(_, spec)| spec.carrier() == &thrown)
+            .unwrap();
+        let thrown_key = thrown_spec.key().clone();
+        let result_id = plan.carrier_id(&result).unwrap();
+        let slot_id = plan.carrier_id(&slot).unwrap();
+        let thrown_id = plan.carrier_id(&thrown).unwrap();
+        let class = SourceClassId::new("untrusted").unwrap();
+        let universe = TaintUniverse::new(vec![class.clone()]).unwrap();
+        let classes = universe.class_set([&class]).unwrap();
+        let taint_plan = TaintAnalysisPlan::new(
+            plan,
+            universe,
+            vec![
+                TaintSourceBinding::new(source_id, classes.clone(), SourceEventKey::new(key)),
+                TaintSourceBinding::new(
+                    slot_source_id,
+                    classes.clone(),
+                    SourceEventKey::new(slot_key),
+                ),
+                TaintSourceBinding::new(
+                    thrown_source_id,
+                    classes.clone(),
+                    SourceEventKey::new(thrown_key),
+                ),
+            ],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let mut eligible = crate::hash::HashSet::default();
+        eligible.insert((call.clone(), context.clone()));
+        let problem = TaintFlowProblem::new(&taint_plan).with_closed_call_eligible(&eligible);
+        let step = |kind, target| {
+            SummaryWitnessStep::new(
+                SummaryWitnessStepKind::Edge(kind),
+                point.clone(),
+                Some(target),
+                Some(call.clone()),
+                Some(DispatchBoundaryKind::Unresolved),
+                ProofStatus::Proven,
+                EvidenceCompleteness::Complete,
+                FactId::new(0),
+                FactId::new(1),
+            )
+        };
+        let normal_step = step(IcfgEdgeKind::CallToNormalContinuation, normal);
+        let exceptional_step = step(IcfgEdgeKind::CallToExceptionalContinuation, exceptional);
+        let result_fact = TaintFact::for_carrier(result_id, false);
+        assert_eq!(
+            problem.source_contribution(source_id, result_fact, &context, &normal_step),
+            classes
+        );
+        assert!(
+            problem
+                .source_contribution(source_id, result_fact, &context, &exceptional_step)
+                .is_empty()
+        );
+        let other_context = context.extended(call.clone(), OracleLimits::default());
+        assert_ne!(context, other_context);
+        let class_id = classes.iter_dense().next().unwrap();
+        // Backward demand facts independently carry uncertainty, so verify the
+        // certified boundary discharges only its own raw dispatch weakness.
+        let backward = TaintBackwardFlowProblem::new(&taint_plan);
+        let proof = ProofStatus::Unproven("dispatch".into());
+        let completeness = EvidenceCompleteness::Partial("dispatch".into());
+        let boundary = DispatchBoundaryKind::Unresolved;
+        let sink = ValueFlowSinkId::try_from_index(0).unwrap();
+        let class_index = u16::try_from(class_id.index()).unwrap();
+        let demand = |carrier, uncertain| {
+            TaintBackwardFact::demand(
+                carrier,
+                TaintBackwardObserver::Sink(sink),
+                class_index,
+                TaintBackwardPhase::BeforeEffects,
+                uncertain,
+            )
+        };
+        for (kind, target, carrier) in [
+            (
+                IcfgEdgeKind::CallToNormalContinuation,
+                &normal_step,
+                result_id,
+            ),
+            (
+                IcfgEdgeKind::CallToExceptionalContinuation,
+                &exceptional_step,
+                slot_id,
+            ),
+        ] {
+            let target = target.target().unwrap();
+            let edge = DataflowEdge::new(kind, Some(&call), &point, target, &proof, &completeness)
+                .with_boundary(&boundary)
+                .with_closed_call_eligible(true);
+            assert_eq!(edge.proof(), &proof);
+            assert_eq!(edge.completeness(), &completeness);
+            let predecessors = backward.inverse_edge_carriers(edge, demand(carrier, false));
+            assert!(
+                predecessors
+                    .iter()
+                    .any(|(candidate, _, uncertain)| { *candidate == slot_id && !uncertain }),
+                "{kind:?}: certified demand retains a certain slot predecessor"
+            );
+            let inherited = backward.inverse_edge_carriers(edge, demand(carrier, true));
+            assert!(
+                inherited
+                    .iter()
+                    .filter(|(candidate, _, _)| *candidate == slot_id)
+                    .all(|(_, _, uncertain)| *uncertain)
+            );
+        }
+        let exceptional_edge = DataflowEdge::new(
+            IcfgEdgeKind::CallToExceptionalContinuation,
+            Some(&call),
+            &point,
+            exceptional_step.target().unwrap(),
+            &proof,
+            &completeness,
+        )
+        .with_boundary(&boundary);
+        for refused in [
+            exceptional_edge,
+            exceptional_edge
+                .with_closed_call_eligible(true)
+                .with_caller_conversion(true),
+        ] {
+            assert!(
+                backward
+                    .inverse_edge_carriers(refused, demand(slot_id, false))
+                    .iter()
+                    .any(|(candidate, _, uncertain)| *candidate == slot_id && *uncertain)
+            );
+        }
+        let unrelated = DataflowEdge::new(
+            IcfgEdgeKind::Intraprocedural(crate::analyzer::semantic::ControlEdgeKind::Normal),
+            Some(&call),
+            &point,
+            exceptional_step.target().unwrap(),
+            &proof,
+            &completeness,
+        )
+        .with_closed_call_eligible(true);
+        assert!(
+            backward
+                .inverse_edge_carriers(unrelated, demand(slot_id, false))
+                .iter()
+                .any(|(candidate, _, uncertain)| *candidate == slot_id && *uncertain)
+        );
+        // Run the actual backward transfer, including source-point inverse
+        // phases. A result source is normal-continuation-only even when exact
+        // transfer eligibility is refused; a heap source survives exceptions.
+        let hit_sources = |edge, carrier| {
+            let mut output = CollectedFacts::default();
+            backward.emit_predecessors(edge, demand(carrier, false), &mut output);
+            output
+                .0
+                .into_iter()
+                .filter_map(TaintBackwardFact::source)
+                .collect::<Vec<_>>()
+        };
+        let normal_edge = DataflowEdge::new(
+            IcfgEdgeKind::CallToNormalContinuation,
+            Some(&call),
+            &point,
+            normal_step.target().unwrap(),
+            &proof,
+            &completeness,
+        )
+        .with_boundary(&boundary);
+        for eligible in [true, false] {
+            assert!(
+                hit_sources(normal_edge.with_closed_call_eligible(eligible), result_id)
+                    .contains(&source_id),
+                "normal result observation must remain available"
+            );
+            assert!(
+                !hit_sources(
+                    exceptional_edge.with_closed_call_eligible(eligible),
+                    result_id
+                )
+                .contains(&source_id),
+                "exception must not observe the normal result"
+            );
+            assert!(
+                hit_sources(
+                    exceptional_edge.with_closed_call_eligible(eligible),
+                    slot_id
+                )
+                .contains(&slot_source_id),
+                "exception retains the before-call heap"
+            );
+            assert!(
+                hit_sources(
+                    exceptional_edge.with_closed_call_eligible(eligible),
+                    thrown_id
+                )
+                .contains(&thrown_source_id),
+                "exceptional source observations remain available"
+            );
+        }
+        assert!(
+            !hit_sources(exceptional_edge.with_caller_conversion(true), result_id)
+                .contains(&source_id),
+            "conversion refusal cannot create the normal result"
+        );
+
+        // Ordinary calls retain the existing source-observation semantics.
+        let ordinary = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("ordinary"))
+            .unwrap();
+        let ordinary_root = artifact.procedure_handle(ordinary.id()).unwrap();
+        let ordinary_site = ordinary_root
+            .semantics()
+            .call_sites()
+            .iter()
+            .find(|row| ordinary_root.semantics().certified_call(row.id).is_none())
+            .unwrap();
+        let ordinary_call = ordinary_root.call_site_handle(ordinary_site.id).unwrap();
+        let ordinary_point = ordinary_root.point_handle(ordinary_site.point).unwrap();
+        let ordinary_exception = ordinary_root
+            .point_handle(ordinary_site.exceptional_continuation.target().unwrap())
+            .unwrap();
+        let ordinary_carrier = ValueFlowCarrier::for_value(
+            ordinary_root
+                .value_handle(ordinary_site.result.unwrap())
+                .unwrap(),
+        );
+        let relations = workspace
+            .semantic_oracle_provider()
+            .procedure_relations(
+                &ordinary_root,
+                &context,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap();
+        let ordinary_source = ValueFlowSourceSpec::new(
+            ValueFlowEventKey::at_point(&ordinary_point, 0, ValueFlowEventKind::Source).unwrap(),
+            ordinary_point.clone(),
+            ValueFlowObservationPhase::AfterEffects,
+            ordinary_carrier.clone(),
+            ProofStatus::Proven,
+            EvidenceCompleteness::Complete,
+        );
+        let ordinary_plan = ValueFlowPlan::try_new(
+            ordinary_root.clone(),
+            vec![ValueFlowInput::new(
+                relations.available_value().unwrap().clone(),
+                SemanticInputStatus::from_outcome(&relations),
+            )],
+            vec![],
+            vec![ordinary_source],
+            vec![],
+        )
+        .unwrap();
+        let (ordinary_source_id, ordinary_spec) = ordinary_plan.sources().next().unwrap();
+        let ordinary_key = ordinary_spec.key().clone();
+        let ordinary_carrier_id = ordinary_plan.carrier_id(&ordinary_carrier).unwrap();
+        let ordinary_universe = TaintUniverse::new(vec![class.clone()]).unwrap();
+        let ordinary_classes = ordinary_universe.class_set([&class]).unwrap();
+        let ordinary_taint = TaintAnalysisPlan::new(
+            ordinary_plan,
+            ordinary_universe,
+            vec![TaintSourceBinding::new(
+                ordinary_source_id,
+                ordinary_classes,
+                SourceEventKey::new(ordinary_key),
+            )],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let ordinary_backward = TaintBackwardFlowProblem::new(&ordinary_taint);
+        let ordinary_edge = DataflowEdge::new(
+            IcfgEdgeKind::CallToExceptionalContinuation,
+            Some(&ordinary_call),
+            &ordinary_point,
+            &ordinary_exception,
+            &proof,
+            &completeness,
+        )
+        .with_boundary(&boundary);
+        let mut ordinary_output = CollectedFacts::default();
+        ordinary_backward.emit_predecessors(
+            ordinary_edge,
+            demand(ordinary_carrier_id, false),
+            &mut ordinary_output,
+        );
+        assert!(
+            ordinary_output
+                .0
+                .iter()
+                .any(|fact| fact.source() == Some(ordinary_source_id)),
+            "ordinary exceptional handling is unchanged"
+        );
+
+        let demanded = [(class_id, classes.clone())];
+        let slot_fact = TaintFact::for_carrier(slot_id, false);
+        assert_eq!(
+            problem.witness_step_preimages(
+                slot_fact,
+                result_fact,
+                &context,
+                &normal_step,
+                &demanded
+            ),
+            vec![classes.clone()]
+        );
+        assert!(
+            problem.witness_step_preimages(
+                slot_fact,
+                result_fact,
+                &other_context,
+                &normal_step,
+                &demanded
+            )[0]
+            .is_empty()
+        );
+        assert_eq!(
+            problem.witness_step_preimages(
+                slot_fact,
+                slot_fact,
+                &context,
+                &exceptional_step,
+                &demanded
+            ),
+            vec![classes]
+        );
+    }
+}

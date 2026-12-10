@@ -9,7 +9,7 @@
 //!   `resolve_analyzer::<CppAnalyzer>` downcast that produces one, because the
 //!   searchtools identity block reaches this predicate through `&dyn IAnalyzer`
 //!   and no capability carries the include graph.
-//! * The moka cells that memoize [`cpp_reconcile_candidates`] per member
+//! * The budgeted cells that memoize [`cpp_reconcile_candidates`] per member
 //!   identifier and [`cpp_reconcile_group`] per [`CppReconcileGroupKey`] stay
 //!   on the analyzer, as does every other cache, so `IAnalyzer::update` keeps
 //!   rebuilding them wholesale.
@@ -757,6 +757,54 @@ pub struct CppReconciledGroup {
     pub canonical_of: HashMap<CodeUnit, CodeUnit>,
 }
 
+impl CppReconciledGroup {
+    pub fn allocated_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut bytes = allocation_size(self.by_name.capacity().saturating_mul(
+            2 * std::mem::size_of::<(String, Arc<CppReconciledDefinitionIndex>)>() + 1,
+        ))
+        .saturating_add(allocation_size(
+            self.canonical_of
+                .capacity()
+                .saturating_mul(2 * std::mem::size_of::<(CodeUnit, CodeUnit)>() + 1),
+        ));
+        for (name, index) in &self.by_name {
+            bytes = bytes
+                .saturating_add(allocation_size(name.capacity()))
+                .saturating_add(allocation_size(
+                    std::mem::size_of::<CppReconciledDefinitionIndex>()
+                        + 2 * std::mem::size_of::<usize>(),
+                ))
+                .saturating_add(allocation_size(
+                    index
+                        .rekeyed
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<CodeUnit>()),
+                ))
+                .saturating_add(allocation_size(
+                    index
+                        .provisional_of
+                        .capacity()
+                        .saturating_mul(2 * std::mem::size_of::<(CodeUnit, CodeUnit)>() + 1),
+                ));
+            for unit in &index.rekeyed {
+                bytes = bytes.saturating_add(unit.allocated_bytes());
+            }
+            for (a, b) in &index.provisional_of {
+                bytes = bytes
+                    .saturating_add(a.allocated_bytes())
+                    .saturating_add(b.allocated_bytes());
+            }
+        }
+        for (a, b) in &self.canonical_of {
+            bytes = bytes
+                .saturating_add(a.allocated_bytes())
+                .saturating_add(b.allocated_bytes());
+        }
+        bytes
+    }
+}
+
 /// Derive a cohort from recorded segment boundaries. Physical declarations
 /// must use this path instead of re-parsing their rendered protocol name.
 pub fn cpp_reconcile_group_key_for_fq(
@@ -856,6 +904,35 @@ pub struct CppReconcileCandidates {
 }
 
 impl CppReconcileCandidates {
+    pub fn allocated_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut bytes = allocation_size(
+            self.all
+                .capacity()
+                .saturating_mul(std::mem::size_of::<CodeUnit>()),
+        )
+        .saturating_add(allocation_size(
+            self.by_owner_terminal
+                .capacity()
+                .saturating_mul(2 * std::mem::size_of::<(String, Vec<CodeUnit>)>() + 1),
+        ));
+        for unit in &self.all {
+            bytes = bytes.saturating_add(unit.allocated_bytes());
+        }
+        for (name, units) in &self.by_owner_terminal {
+            bytes = bytes
+                .saturating_add(allocation_size(name.capacity()))
+                .saturating_add(allocation_size(
+                    units
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<CodeUnit>()),
+                ));
+            for unit in units {
+                bytes = bytes.saturating_add(unit.allocated_bytes());
+            }
+        }
+        bytes
+    }
     /// The candidates a group key admits: one owner-terminal bucket, or every
     /// candidate for a bare query.
     fn for_group(&self, key: &CppReconcileGroupKey) -> &[CodeUnit] {

@@ -35,6 +35,59 @@ pub enum RustSummaryCurrentness {
     Unavailable,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FORCE_POINT_CURRENTNESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DECLARED_RECEIPTS: std::cell::RefCell<Option<Vec<DeclaredReceiptForTest>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredReceiptForTest {
+    pub unit: [u8; 32],
+    pub reads: Option<Vec<UnitRead>>,
+    pub files: Vec<super::UnitInputFile>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_point_currentness_for_test<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_POINT_CURRENTNESS.with(|forced| forced.set(self.0));
+        }
+    }
+    let _reset = Reset(FORCE_POINT_CURRENTNESS.with(|forced| forced.replace(true)));
+    f()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn capture_declared_receipts_for_test<T>(
+    f: impl FnOnce() -> T,
+) -> (T, Vec<DeclaredReceiptForTest>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DECLARED_RECEIPTS.with(|receipts| {
+                receipts.borrow_mut().take();
+            });
+        }
+    }
+    DECLARED_RECEIPTS.with(|receipts| assert!(receipts.borrow_mut().replace(Vec::new()).is_none()));
+    let _reset = Reset;
+    let value = f();
+    let receipts = DECLARED_RECEIPTS.with(|receipts| {
+        receipts
+            .borrow_mut()
+            .take()
+            .expect("receipt capture active")
+    });
+    (value, receipts)
+}
+
 // The language attachment must belong to this exact shared version. A reused
 // summary can acquire another attachment, even at the same revision.
 macro_rules! selected_attachment {
@@ -43,7 +96,7 @@ macro_rules! selected_attachment {
           WHERE attachment.workspace_id=versions.workspace_id AND attachment.lang=versions.lang
             AND attachment.generation=versions.generation AND attachment.unit_key=versions.unit_key
             AND attachment.profile_digest=versions.profile_digest AND attachment.valid_from=versions.valid_from
-            AND attachment.summary_id=versions.summary_id AND attachment.topology_id=", $handle, ")")
+            AND attachment.summary_id=versions.summary_id AND ", $handle, " IS NOT NULL)")
     };
 }
 
@@ -80,12 +133,16 @@ macro_rules! input_files_current {
         AND cur.rel_path=recorded.rel_path AND ",
             $visible,
             "
-        AND cur.blob_oid=recorded.input_value)
+        AND cur.blob_oid=recorded.input_value
+        AND NOT EXISTS(SELECT 1 FROM main.blobs no_facts_blob
+          JOIN main.source_fact_manifests no_facts_manifest ON no_facts_manifest.blob_id=no_facts_blob.id
+          WHERE no_facts_blob.blob_oid=cur.blob_oid AND no_facts_blob.lang='rust'
+            AND no_facts_blob.parse_variant=x'' AND no_facts_blob.generation=cur.generation))
     WHEN 'fingerprint' THEN EXISTS(SELECT 1 FROM ",
             $selected_files,
             " cur
       JOIN main.blobs b ON b.blob_oid=cur.blob_oid AND b.lang='rust' AND b.parse_variant=x''
-      JOIN main.surface_sets s ON s.blob_id=b.id AND s.list_digest=",
+      JOIN :admitted_surface_sets s ON s.blob_id=b.id AND s.list_digest=",
             $surface_list,
             "
       WHERE ",
@@ -136,7 +193,7 @@ pub(in crate::analyzer::store) use declared_reads_current;
 pub(in crate::analyzer::store) use input_files_current;
 
 /// Local eligibility for aliases `versions`, `candidate` and `units`
-/// (crate_key, topology_id, selected_digest). The caller supplies the selected
+/// (crate_key, pass_unit_id, selected_digest). The caller supplies the selected
 /// inventory edge, input file and declared-read relations. Their coverage
 /// must already be proved before a match can attest to currentness.
 macro_rules! local_candidate_current {
@@ -150,7 +207,7 @@ macro_rules! local_candidate_current {
     ) => {
         concat!(
             $crate::analyzer::store::rust_unit_summaries::currentness::selected_attachment!(
-                "units.topology_id"
+                "units.selected_unit_id"
             ),
             "
         AND ",
@@ -189,11 +246,11 @@ pub(in crate::analyzer::store) use local_candidate_current;
 
 // Reads shared by every unit (no unit_key) are counted once. A candidate's
 // own reads seek rust_unit_summary_pass_reads_unit.
-pub(in crate::analyzer::store) const STAGE_CARRIED_CANDIDATES_SQL: &str = concat!(
+const STAGE_CARRIED_CANDIDATES_TEMPLATE: &str = concat!(
     "WITH shared_pass_reads AS MATERIALIZED (
         SELECT count(*) AS shared FROM temp.rust_unit_summary_pass_reads WHERE unit_key IS NULL)
       INSERT INTO temp.rust_unit_summary_carried
-      SELECT units.unit_id,candidate.summary_id,units.selected_digest,units.topology_id
+      SELECT units.unit_id,candidate.summary_id,units.selected_digest,units.selected_unit_id
       FROM temp.rust_unit_summary_units units
       JOIN temp.unit_summary_order ordered USING(unit_id)
       JOIN main.resolution_unit_summary_versions versions ON versions.unit_key=units.crate_key
@@ -215,6 +272,22 @@ pub(in crate::analyzer::store) const STAGE_CARRIED_CANDIDATES_SQL: &str = concat
     )
 );
 
+// Expand at each call because producer epoch overrides can change during a process.
+fn with_admitted_surface_sets(template: &str) -> String {
+    const MARKER: &str = ":admitted_surface_sets";
+    assert_eq!(template.matches(MARKER).count(), 1);
+    let admitted = super::super::surface_relations::admitted_summary_surface_sets_sql();
+    template.replace(MARKER, &format!("({admitted})"))
+}
+
+pub(in crate::analyzer::store) fn stage_carried_candidates_sql() -> String {
+    with_admitted_surface_sets(STAGE_CARRIED_CANDIDATES_TEMPLATE)
+}
+
+pub(in crate::analyzer::store) fn selected_publication_sql() -> String {
+    with_admitted_surface_sets(SELECTED_PUBLICATION_TEMPLATE)
+}
+
 // Rust non-workspace provider identity is fixed by topology and producer epoch.
 pub(super) const BULK_DEPENDENCIES_CURRENT_SQL: &str =
     unit_summaries::bulk_dependencies_current_sql!("1");
@@ -222,10 +295,10 @@ pub(super) const BULK_DEPENDENCIES_CURRENT_SQL: &str =
 macro_rules! carried_attachment_current {
     () => {
         concat!(
-            "units.topology_id=carried.topology_id AND EXISTS (",
+            "units.selected_unit_id=carried.selected_unit_id AND EXISTS (",
             unit_summaries::live_summary_select!("?8", "units.crate_key"),
             " AND versions.summary_id=carried.summary_id AND ",
-            selected_attachment!("carried.topology_id"),
+            selected_attachment!("carried.selected_unit_id"),
             ")"
         )
     };
@@ -296,7 +369,7 @@ pub(in crate::analyzer::store) const SQL_ORDERED_CARRIED_CANDIDATE: &str = conca
 
 /// The current summary can stay bound while every recorded dependency remains
 /// settled at the same interface and its extra consumed reads are still current.
-pub(super) fn ready_carried_dependencies(
+pub(in crate::analyzer::store) fn ready_carried_dependencies(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     language: &dyn UnitSummaryLanguage,
@@ -341,7 +414,8 @@ pub(super) fn ready_carried_dependencies(
             if !settled {
                 return Ok(None);
             }
-            let live = language.live_summary(conn, snapshot, epoch, &dependency.unit_key)?;
+            let live =
+                language.dependency_live_summary(conn, snapshot, epoch, &dependency.unit_key)?;
             if live
                 .is_none_or(|(_, digest)| digest.as_slice() != dependency.consumed_interface_digest)
             {
@@ -520,7 +594,7 @@ pub(super) fn fold_host_cfg(configuration: Option<(BTreeSet<String>, bool)>) -> 
 // when only one is intact. The pinned file view exposes sources only, so the
 // declared-file predicate seeks both input kinds at the pinned Rust revision.
 // Bindings are the unit key, then the surface list.
-pub(in crate::analyzer::store) const SELECTED_PUBLICATION_SQL: &str = concat!(
+const SELECTED_PUBLICATION_TEMPLATE: &str = concat!(
     "WITH versions AS MATERIALIZED (
        SELECT version.* FROM temp.selected_workspace_revisions selected
        JOIN main.resolution_unit_summary_versions version
@@ -533,7 +607,7 @@ pub(in crate::analyzer::store) const SELECTED_PUBLICATION_SQL: &str = concat!(
      SELECT versions.valid_from,candidate.summary_id,candidate.summary_digest,
        candidate.interface_digest,candidate.producer_epoch,epoch.producer_epoch,
        candidate.derivation_identity,walk.forced,walk.walk_unbounded,walk.depth_capped,
-       topology.topology_id,topology.topology_digest,
+       published.digest,
        NOT EXISTS(SELECT 1 FROM main.resolution_unit_summary_input_files recorded
          WHERE recorded.summary_id=candidate.summary_id AND recorded.input_value_kind IS NULL),
        ", input_files_current!(
@@ -552,8 +626,8 @@ pub(in crate::analyzer::store) const SELECTED_PUBLICATION_SQL: &str = concat!(
      JOIN main.rust_resolution_unit_summary_contexts contexts ON contexts.summary_id=candidate.summary_id
      JOIN main.resolution_producer_epochs epoch ON epoch.lang=selected.lang
      JOIN main.rust_resolution_unit_summary_walk_state walk ON walk.summary_id=candidate.summary_id
-     JOIN main.rust_crate_topologies topology ON topology.topology_id=rust_versions.topology_id
-       AND topology.crate_key=versions.unit_key AND topology.publication_state='complete'
+     JOIN main.resolution_unit_summary_reads published
+       ON published.summary_id=candidate.summary_id AND published.kind='context_publication'
      WHERE selected.lang='rust' AND ", selected_publication_rows_sql!(@integrity
           "rust_versions", "versions", "candidate", "versions.unit_key"
      ), " AND ", unit_summaries::summary_intact!(), "
@@ -611,7 +685,7 @@ const SELECTED_PROJECTION_SQL: &str =
      WHERE projection.workspace_id=?1 AND projection.generation=?2
        AND projection.input_digest=?3 AND projection.unit_key=?4";
 
-const SELECTED_SOURCE_PATHS_SQL: &str =
+pub(super) const SELECTED_SOURCE_PATHS_SQL: &str =
     "SELECT rel_path,blob_oid FROM temp.selected_workspace_file_versions
      WHERE lang='rust' ORDER BY rel_path";
 
@@ -641,14 +715,14 @@ struct SelectedPublication {
     epoch: String,
     derivation_identity: [u8; 32],
     walk: WalkState,
-    topology_id: i64,
     topology_digest: [u8; 32],
     inputs_intact: bool,
     inputs_current: bool,
 }
 
 fn selected_publication(conn: &Connection, key: &[u8; 32]) -> Result<Option<SelectedPublication>> {
-    let mut statement = conn.prepare_cached(SELECTED_PUBLICATION_SQL)?;
+    let sql = selected_publication_sql();
+    let mut statement = conn.prepare_cached(&sql)?;
     let mut rows = statement.query(params![
         key.as_slice(),
         surface_list_digest("rust").as_slice(),
@@ -669,10 +743,9 @@ fn selected_publication(conn: &Connection, key: &[u8; 32]) -> Result<Option<Sele
             unbounded: row.get(8)?,
             capped: row.get(9)?,
         },
-        topology_id: row.get(10)?,
-        topology_digest: digest_from_row(row.get(11)?)?,
-        inputs_intact: row.get(12)?,
-        inputs_current: row.get(13)?,
+        topology_digest: digest_from_row(row.get(10)?)?,
+        inputs_intact: row.get(11)?,
+        inputs_current: row.get(12)?,
     };
     Ok(rows.next()?.is_none().then_some(publication))
 }
@@ -777,6 +850,7 @@ struct SelectedCurrentness<'a> {
     overlays: BTreeSet<String>,
     cancel: &'a CancellationToken,
     operation_cancel: CancellationToken,
+    batch_allowed: bool,
     feature_input: Option<Option<[u8; 32]>>,
     folded_paths: Option<BTreeMap<String, Vec<(String, String)>>>,
     // Keep the interface from the same publication we validated. Re-reading it
@@ -1017,10 +1091,15 @@ impl SelectedCurrentness<'_> {
         {
             return Ok(None);
         }
+        let Some(placed) =
+            declared_inputs::summary_placed(conn, &self.snapshot, publication.summary_id)?
+        else {
+            return Ok(None);
+        };
         let declaration = Declaration {
             state: publication.walk,
             probes,
-            placed: declared_inputs::topology_placed(conn, publication.topology_id)?,
+            placed,
         };
         let Some(failures) = AnalyzerStore::rust_source_listing_failures_on(
             conn,
@@ -1034,19 +1113,23 @@ impl SelectedCurrentness<'_> {
         if self.folded_paths.is_none() && !declaration.probes.is_empty() {
             // The Unicode fold has no persisted path index. Read the Rust
             // source partition once for the whole dependency closure.
-            let mut statement = conn.prepare_cached(SELECTED_SOURCE_PATHS_SQL)?;
-            let mut rows = statement.query([])?;
-            let mut folded: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-            while let Some(row) = rows.next()? {
-                self.check_cancel()?;
-                let path: String = row.get(0)?;
-                folded
-                    .entry(rust_case_fold_key(&path))
-                    .or_default()
-                    .push((path, row.get(1)?));
-            }
-            self.folded_paths = Some(folded);
+            self.folded_paths = Some(declared_inputs::selected_folded_paths(conn, || {
+                self.check_cancel()
+            })?);
         }
+        let probe_inputs = if self.batch_allowed {
+            let cancel = self.cancel;
+            let operation_cancel = &self.operation_cancel;
+            Some(declared_inputs::SelectedProbeInputs::load(
+                conn,
+                &self.snapshot,
+                &declaration,
+                self.folded_paths.as_ref(),
+                || check_cancel(cancel, operation_cancel),
+            )?)
+        } else {
+            None
+        };
         let buckets = declaration
             .probes
             .keys()
@@ -1062,15 +1145,30 @@ impl SelectedCurrentness<'_> {
             })
             .collect();
         let selection = SelectedDeclarations::from_folded(inputs, buckets);
-        declared_inputs::collect_selected_reads(
+        let mut files = Vec::new();
+        let reads = declared_inputs::collect_selected_reads(
             conn,
             &self.snapshot,
             key,
             &declaration,
             &selection,
             directory,
-            &mut Vec::new(),
-        )
+            &mut files,
+            probe_inputs.as_ref(),
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        if let Ok(reads) = &reads {
+            DECLARED_RECEIPTS.with(|receipts| {
+                if let Some(receipts) = receipts.borrow_mut().as_mut() {
+                    receipts.push(DeclaredReceiptForTest {
+                        unit: *key,
+                        reads: reads.clone(),
+                        files,
+                    });
+                }
+            });
+        }
+        reads
     }
 }
 
@@ -1136,8 +1234,14 @@ impl SelectedResolutionMountInventory<'_> {
                     overlays.insert(path);
                 }
             }
+            let batch_allowed = !brokk_bifrost_core::attribution::captures_unattributed_statements();
+            #[cfg(any(test, feature = "test-support"))]
+            let batch_allowed = batch_allowed
+                && !super::super::rust_crates::missing_fact_publication_is_forced()
+                && !FORCE_POINT_CURRENTNESS.with(std::cell::Cell::get);
             SelectedCurrentness {
                 conn, snapshot, retained, overlays, cancel, operation_cancel,
+                batch_allowed,
                 feature_input: None, folded_paths: None,
                 memo: HashMap::new(), in_progress: HashSet::new(),
             }.check_selected_publication(key)
@@ -1165,8 +1269,155 @@ impl SelectedResolutionMountInventory<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn declared_surface_input_rejects_withdrawn_source() {
+        use rusqlite::{Connection, params};
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE blobs(id INTEGER PRIMARY KEY, blob_oid TEXT, lang TEXT, parse_variant BLOB, generation INTEGER);
+            CREATE TABLE analysis_epochs(lang TEXT PRIMARY KEY, generation INTEGER);
+            CREATE TABLE source_fact_manifests(blob_id INTEGER PRIMARY KEY, facts_version INTEGER, structural_format_identity BLOB, publication_state TEXT);
+            CREATE TABLE blob_meta(blob_id INTEGER PRIMARY KEY, is_complete INTEGER, source_facts_version INTEGER, publication_witness INTEGER);
+            CREATE TABLE source_fact_readiness(blob_id INTEGER PRIMARY KEY, available INTEGER);
+            CREATE TABLE resolution_fragment_interiors(blob_id INTEGER PRIMARY KEY, producer_epoch TEXT, publication_state TEXT);
+            CREATE TABLE resolution_producer_epochs(lang TEXT PRIMARY KEY, producer_epoch TEXT);
+            CREATE TABLE surface_sets(set_id INTEGER, blob_id INTEGER, list_digest BLOB, generation INTEGER, source_facts_version INTEGER, go_source_version INTEGER, producer_epoch TEXT, publication_witness INTEGER, fingerprint BLOB, admitted INTEGER NOT NULL DEFAULT 1, format_tag BLOB, PRIMARY KEY(blob_id,list_digest));
+            CREATE TABLE resolution_unit_summary_input_files(summary_id INTEGER, rel_path TEXT, input_value_kind TEXT, input_value BLOB);
+            CREATE TABLE workspace_file_versions(workspace_id TEXT, lang TEXT, generation INTEGER, rel_path TEXT, blob_oid TEXT);
+            INSERT INTO blobs VALUES(1,'oid','rust',x'',1);
+            INSERT INTO analysis_epochs VALUES('rust',1);
+            INSERT INTO source_fact_readiness VALUES(1,1);
+            INSERT INTO workspace_file_versions VALUES('workspace','rust',1,'probe.rs','oid');").unwrap();
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            crate::analyzer::Language::Rust,
+        );
+        let epoch = crate::analyzer::store::resolution::resolution_bundle_epoch(
+            crate::analyzer::Language::Rust,
+        );
+        let list = [1u8; 32];
+        let fingerprint = [2u8; 32];
+        conn.execute(
+            "INSERT INTO source_fact_manifests VALUES(1,?1,?2,'complete')",
+            params![
+                identity.facts_version,
+                identity.witness.as_ref().map(|w| w.as_slice())
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_meta VALUES(1,1,?1,7)",
+            [identity.facts_version],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_fragment_interiors VALUES(1,?1,'complete')",
+            [epoch],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_producer_epochs VALUES('rust',?1)",
+            [epoch],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO surface_sets(set_id,blob_id,list_digest,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,fingerprint,format_tag) VALUES(1,1,?1,1,?2,NULL,?3,7,?4,?5)",
+            params![
+                list.as_slice(),
+                identity.facts_version,
+                epoch,
+                fingerprint.as_slice(),
+                identity.witness.as_ref().map(|w| w.as_slice())
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_unit_summary_input_files VALUES(1,'probe.rs','fingerprint',?1)",
+            [fingerprint.as_slice()],
+        )
+        .unwrap();
+        let sql = with_admitted_surface_sets(concat!(
+            "SELECT ",
+            super::input_files_current!(
+                "workspace_file_versions",
+                "cur.workspace_id='workspace' AND cur.lang='rust' AND cur.generation=1",
+                "1",
+                "?1"
+            ),
+            " FROM (SELECT 1 AS summary_id) candidate"
+        ));
+        let current = || {
+            conn.query_row(&sql, [list.as_slice()], |row| row.get::<_, bool>(0))
+                .unwrap()
+        };
+        assert!(current());
+        // SourceReadPublication::withdraw commits this update without removing the surface.
+        conn.execute("UPDATE blob_meta SET is_complete=0 WHERE blob_id=1", [])
+            .unwrap();
+        conn.execute("UPDATE surface_sets SET admitted=0 WHERE blob_id=1", [])
+            .unwrap();
+        assert!(!current());
+        conn.execute("UPDATE resolution_unit_summary_input_files SET input_value_kind='no_facts_oid', input_value='oid'", []).unwrap();
+        assert!(!current());
+        conn.execute("DELETE FROM source_fact_manifests WHERE blob_id=1", [])
+            .unwrap();
+        assert!(current());
+        conn.execute("DELETE FROM blobs WHERE id=1", []).unwrap();
+        assert!(
+            current(),
+            "a selected path without a blob is a no-facts input"
+        );
+    }
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn batched_currentness_queries_seek_their_inputs() {
+        use crate::analyzer::store::planner_statistics::pinned_plans::{
+            pinned_queries, plan_rows_for_sql,
+        };
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        store
+            .select_writer_workspace_snapshots(&conn, &HashMap::default())
+            .unwrap();
+        let queries = pinned_queries();
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for (name, aliases) in [
+                (
+                    "rust_currentness_probe_inputs",
+                    &["blob", "manifest", "surface"][..],
+                ),
+                ("rust_currentness_placed_publications", &["manifest"][..]),
+            ] {
+                let query = queries.iter().find(|query| query.name == name).unwrap();
+                let plan = plan_rows_for_sql(&conn, &query.sql, &query.params).unwrap();
+                for alias in aliases {
+                    assert!(
+                        plan.iter()
+                            .any(|row| row.starts_with(&format!("SEARCH {alias} "))),
+                        "{state:?} {name}: missing seek for {alias}: {plan:?}"
+                    );
+                    assert!(
+                        !plan
+                            .iter()
+                            .any(|row| row.starts_with(&format!("SCAN {alias} "))),
+                        "{state:?} {name}: scans {alias}: {plan:?}"
+                    );
+                }
+                assert!(
+                    !plan.iter().any(|row| row.contains("AUTOMATIC")),
+                    "{state:?} {name}: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|row| row.starts_with("SCAN ")
+                        && !row.contains("VIRTUAL TABLE INDEX")
+                        && !row.contains("CONSTANT ROW")),
+                    "{state:?} {name}: unexpected table scan: {plan:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     #[hardwon("#11173: a summary proof must account for every persisted read key")]
@@ -1207,10 +1458,11 @@ mod tests {
         let conn = store.read_conn().unwrap();
         ensure_revisioned_workspace_views(&conn).unwrap();
         let key = Value::Blob(vec![0; 32]);
+        let publication_sql = selected_publication_sql();
         for (label, sql, bindings, seeks) in [
             (
                 "publication",
-                SELECTED_PUBLICATION_SQL,
+                publication_sql.as_ref(),
                 vec![key.clone(), key.clone()],
                 &[
                     "version USING",

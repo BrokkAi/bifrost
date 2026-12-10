@@ -23,7 +23,7 @@ use crate::analyzer::semantic::ids::StableDigest;
 use crate::analyzer::semantic::read_ledger::{LookupKind, LookupQuestion, ReadKey};
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 
-use super::{CrateKey, crate_key_from_row, derivation_identity, stable_path};
+use super::{crate_key_from_row, derivation_identity, stable_path};
 
 #[path = "rust_declaration_placements_overlay.rs"]
 mod overlay;
@@ -31,32 +31,7 @@ mod overlay;
 pub use overlay::RustOverlayPlacementDelta;
 pub(in crate::analyzer::store) use overlay::build_rust_overlay_delta_from_selection;
 
-/// A crate key distinguishes targets whose placements render alike.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RustDeclarationPlacement {
-    pub crate_key: CrateKey,
-    pub(in crate::analyzer::store) topology: i64,
-    container: Arc<str>,
-    mount_kind: u8,
-    pub module: FqName,
-    pub crate_root: FqName,
-}
-
-impl RustDeclarationPlacement {
-    #[doc(hidden)]
-    pub fn package_prefix(&self, anchor: PackageAnchor) -> FqName {
-        match anchor {
-            PackageAnchor::CrateRoot => self.crate_root.clone(),
-            PackageAnchor::OwnModule { pop } => self
-                .module
-                .prefix(self.module.len().saturating_sub(usize::from(pop))),
-        }
-    }
-
-    pub(in crate::analyzer::store) fn container(&self) -> &str {
-        &self.container
-    }
-}
+pub use brokk_bifrost_store_api::rust_crates::RustDeclarationPlacement;
 
 #[doc(hidden)]
 pub fn placement_read_key(
@@ -250,16 +225,19 @@ impl DeclarationPlacementProvider for RustDeclarationPlacementProvider {
         "rust"
     }
 
-    fn unpublished_reason(&self) -> &'static str {
-        "rust_placement_unpublished"
+    fn unpublished_reason(
+        &self,
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop {
+        brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementUnpublished
     }
 
     fn build_overlay(
         &self,
-        store: &AnalyzerStore,
+        store: &dyn brokk_bifrost_resolution::store_api::AnalyzerStoreApi,
         snapshots: &WorkspaceSnapshots,
         sources: &[OverlayPlacementSource],
     ) -> Result<Option<Arc<dyn DeclarationPlacementOverlay>>> {
+        let store = concrete_placement_store(store.as_store_any())?;
         Ok(store
             .rust_declaration_placement_overlay(snapshots, sources)?
             .map(|delta| delta as Arc<dyn DeclarationPlacementOverlay>))
@@ -267,11 +245,12 @@ impl DeclarationPlacementProvider for RustDeclarationPlacementProvider {
 
     fn placements_for_file_with_overlay(
         &self,
-        store: &AnalyzerStore,
+        store: &dyn brokk_bifrost_resolution::store_api::AnalyzerStoreApi,
         snapshots: &WorkspaceSnapshots,
         rel_path: &Path,
         overlay: Option<&dyn DeclarationPlacementOverlay>,
     ) -> Result<Option<FileDeclarationPlacementRead>> {
+        let store = concrete_placement_store(store.as_store_any())?;
         let overlay = downcast_rust_overlay(overlay);
         Ok(store
             .rust_declaration_placements_with_overlay(snapshots, rel_path, overlay)?
@@ -282,18 +261,19 @@ impl DeclarationPlacementProvider for RustDeclarationPlacementProvider {
                     )))
                 }
                 RustFilePlacementRead::Gap => FileDeclarationPlacementRead::Gap {
-                    reason: "rust_placement_gap",
+                    reason: brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementGap,
                 },
             }))
     }
 
     fn mounts_for_name_with_overlay(
         &self,
-        store: &AnalyzerStore,
+        store: &dyn brokk_bifrost_resolution::store_api::AnalyzerStoreApi,
         snapshots: &WorkspaceSnapshots,
         name: &FqName,
         overlay: Option<&dyn DeclarationPlacementOverlay>,
     ) -> Result<Option<NamedDeclarationMounts>> {
+        let store = concrete_placement_store(store.as_store_any())?;
         let interner = crate::analyzer::fq_name::segment_interner();
         let display = name.display_native(Language::Rust, interner);
         let overlay = downcast_rust_overlay(overlay);
@@ -305,18 +285,23 @@ impl DeclarationPlacementProvider for RustDeclarationPlacementProvider {
                 ancestor_anchor_unavailable: mounts.ancestor_anchor_unavailable,
                 observation: mounts.observation,
                 incomplete_message: format!("Rust module placement is incomplete for `{display}`"),
-                ancestor_anchor_reason: "rust_ancestor_anchor_placement_unavailable",
+                ancestor_anchor_reason: brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustAncestorAnchorPlacementUnavailable,
             }))
+    }
+
+    fn placement_derivation_identity(&self) -> Option<StableDigest> {
+        Some(StableDigest::from_array(super::derivation_identity()))
     }
 
     fn replay_member_ancestor_placement_with_overlay(
         &self,
-        store: &AnalyzerStore,
+        store: &dyn brokk_bifrost_resolution::store_api::AnalyzerStoreApi,
         snapshots: &WorkspaceSnapshots,
         owner: &RelationalName,
         identifier: Option<&str>,
         overlay: Option<&dyn DeclarationPlacementOverlay>,
     ) -> Result<StableDigest> {
+        let store = concrete_placement_store(store.as_store_any())?;
         let overlay = downcast_rust_overlay(overlay);
         store.replay_rust_member_ancestor_placement_with_overlay(
             snapshots, owner, identifier, overlay,
@@ -325,11 +310,12 @@ impl DeclarationPlacementProvider for RustDeclarationPlacementProvider {
 
     fn mounted_identifier_rows(
         &self,
-        store: &AnalyzerStore,
+        store: &dyn brokk_bifrost_resolution::store_api::AnalyzerStoreApi,
         snapshots: &WorkspaceSnapshots,
         paths: &[String],
         identifier: &str,
     ) -> Result<Vec<HydratedMountedCandidateRow>> {
+        let store = concrete_placement_store(store.as_store_any())?;
         store.rust_mounted_identifier_rows(snapshots, paths, identifier)
     }
 
@@ -340,72 +326,101 @@ impl DeclarationPlacementProvider for RustDeclarationPlacementProvider {
 
 // The latest marker does not certify a skipped or failed earlier revision
 // (#14741). Use #13926 P2a's exact per-revision receipt when it lands.
-const FILE_PLACEMENTS_SQL: &str = "
+macro_rules! selected_summary_verified_sql {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries unverified
+                    WHERE unverified.summary_id=selected.summary_id)"
+    };
+}
+pub(super) use selected_summary_verified_sql;
+
+const FILE_PLACEMENTS_SQL: &str = concat!("
 WITH publication AS MATERIALIZED (
     SELECT 1 FROM selected_workspace_revisions AS selected
     JOIN main.rust_crate_reconciliations AS reconciled
-      ON reconciled.workspace_id = selected.workspace_id
-     AND reconciled.generation = selected.generation
-    WHERE selected.lang = 'rust' AND reconciled.revision = selected.revision
-      AND reconciled.derivation_identity = ?2
+      ON reconciled.workspace_id=selected.workspace_id AND reconciled.generation=selected.generation
+    WHERE selected.lang='rust' AND reconciled.revision=selected.revision
+      AND reconciled.derivation_identity=?2
 ), sources AS (
-    SELECT source.topology_id, target.crate_key, source.container_path,
-           source.source_kind, container.placement
-    FROM main.rust_crate_container_sources AS source INDEXED BY rust_crate_containers_rel_path
-    CROSS JOIN selected_rust_crates AS target ON target.topology_id = source.topology_id
-    CROSS JOIN selected_workspace_file_versions AS file
-      ON file.workspace_id = target.workspace_id AND file.generation = target.generation
-     AND file.lang = 'rust' AND file.rel_path = source.rel_path
-    CROSS JOIN main.rust_crate_containers AS container
-      ON container.topology_id = source.topology_id AND container.container_path = source.container_path
-    WHERE source.rel_path = ?1
-      AND container.kind = 'module' AND source.scope_ordinal = 0
+    SELECT selected.summary_id,selected.unit_key AS crate_key,source.module_path AS container_path,
+           source.source_kind,attributes.placement,source.member_ordinal
+    FROM main.resolution_unit_summary_members AS member INDEXED BY resolution_unit_summary_members_path
+    CROSS JOIN temp.selected_rust_unit_summaries AS selected ON selected.summary_id=member.summary_id
+    CROSS JOIN temp.selected_rust_roster_bindings binding ON binding.unit_key=selected.unit_key AND binding.eligible=1
+    CROSS JOIN temp.selected_rust_summary_placements AS source
+      ON source.summary_id=member.summary_id AND source.member_ordinal=member.member_ordinal
+    CROSS JOIN main.rust_resolution_unit_summary_container_attributes AS container
+      ON container.summary_id=source.summary_id AND container.module_path=source.module_path
+    CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS attributes
+      ON attributes.summary_id=source.summary_id AND attributes.module_path=source.module_path
+     AND attributes.member_ordinal=source.member_ordinal
+    WHERE member.rel_path=?1 AND source.scope_ordinal=0 AND container.kind='module'
+      AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries unverified
+                     WHERE unverified.summary_id=selected.summary_id)
 ), placements AS (
-    SELECT source.crate_key, target.crate_name, source.container_path, source.topology_id,
-           CASE WHEN source.source_kind = 'include' THEN 1
-                WHEN source.placement = 'path_attribute' THEN 2
-                ELSE 0 END AS mount_kind,
-           root.rel_path AS root_rel_path,
+    SELECT source.crate_key,context.crate_name,source.container_path,source.summary_id,
+           CASE WHEN source.source_kind='include' THEN 1
+                WHEN source.placement='path_attribute' THEN 2 ELSE 0 END AS mount_kind,
+           root_member.rel_path AS root_rel_path,
            json(root_naming.package_components) AS root_package_json,
            json(root_naming.root_components) AS root_crate_root_json,
            json(source_naming.package_components) AS source_package_json,
            json(source_naming.root_components) AS source_crate_root_json
-    FROM sources AS source
-    CROSS JOIN main.rust_crate_topologies AS target USING (topology_id)
-    LEFT JOIN main.rust_crate_container_sources AS root
-      ON root.topology_id = source.topology_id
-     AND root.container_path = 'crate'
-     AND root.source_kind = 'declared'
-     AND root.scope_ordinal = 0
-    LEFT JOIN main.rust_crate_file_naming AS root_naming
-      ON root_naming.topology_id = root.topology_id
-     AND root_naming.rel_path = root.rel_path
-    LEFT JOIN main.rust_crate_file_naming AS source_naming
-      ON source_naming.topology_id = source.topology_id
-     AND source_naming.rel_path = ?1
-    WHERE target.target_kind <> 'detached' OR source.source_kind = 'include'
-       OR source.placement = 'path_attribute'
+    FROM sources source
+    JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=source.summary_id
+    LEFT JOIN main.rust_resolution_unit_summary_placement_attributes_surface root
+      ON root.summary_id=source.summary_id AND root.container_path='' AND root.source_kind='declared'
+     AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unplaced_placements unplaced
+       WHERE unplaced.summary_id=root.summary_id AND unplaced.container_path=root.container_path
+         AND unplaced.member_ordinal=root.member_ordinal)
+     AND EXISTS(SELECT 1 FROM main.resolution_unit_summary_placements placement
+       JOIN temp.selected_unit_member_blobs attachment
+         ON attachment.summary_id=placement.summary_id AND attachment.member_ordinal=placement.member_ordinal
+       JOIN temp.surface_dense ids ON ids.blob_id=attachment.blob_id AND ids.id_space=7
+         AND ids.surface_ordinal=placement.scope_surface_ordinal AND ids.dense_id=0
+       WHERE placement.summary_id=root.summary_id AND placement.container_path=root.container_path
+         AND placement.member_ordinal=root.member_ordinal)
+    LEFT JOIN main.resolution_unit_summary_members root_member
+      ON root_member.summary_id=root.summary_id AND root_member.member_ordinal=root.member_ordinal
+    LEFT JOIN main.rust_resolution_unit_summary_file_naming root_naming
+      ON root_naming.summary_id=root.summary_id AND root_naming.member_ordinal=root.member_ordinal
+    LEFT JOIN main.rust_resolution_unit_summary_file_naming source_naming
+      ON source_naming.summary_id=source.summary_id AND source_naming.member_ordinal=source.member_ordinal
+    WHERE context.target_kind<>'detached' OR source.source_kind='include'
+       OR source.placement='path_attribute'
 )
-SELECT crate_key, crate_name, container_path, mount_kind, topology_id,
+SELECT crate_key,crate_name,container_path,mount_kind,summary_id,
        EXISTS (
-           SELECT 1
-           FROM main.rust_crate_inactive_placements AS candidate
-                INDEXED BY rust_crate_inactive_placements_path
-           CROSS JOIN selected_rust_crates AS selected USING (topology_id)
-           WHERE candidate.rel_path = ?1 AND candidate.scope_ordinal = 0
-             AND candidate.activation = -1
-           UNION ALL
-           SELECT 1
-           FROM main.rust_crate_path_probes AS probe
-           CROSS JOIN selected_rust_crates AS selected USING (topology_id)
-           CROSS JOIN main.rust_crate_gaps AS gap USING (topology_id)
-           WHERE probe.probe_key = ?3 AND gap.gap_kind = 'unplaced_module'
-             AND gap.detail ->> 'path' = ?1
+         SELECT 1 FROM main.resolution_unit_summary_input_files input
+         JOIN main.rust_resolution_unit_summary_inactive_placements candidate
+           ON candidate.summary_id=input.summary_id AND candidate.input_file_ordinal=input.input_ordinal
+         JOIN temp.selected_rust_unit_summaries selected ON selected.summary_id=input.summary_id
+         JOIN temp.selected_rust_roster_bindings binding ON binding.unit_key=selected.unit_key AND binding.eligible=1
+         WHERE input.rel_path=?1 AND candidate.activation=-1
+           AND ", selected_summary_verified_sql!(), "
+           AND NOT EXISTS(SELECT 1 FROM temp.selected_workspace_file_versions file
+               CROSS JOIN main.blobs blob ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
+                 AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
+               CROSS JOIN main.rust_summary_coordinate_families seal
+                 ON seal.summary_id=selected.summary_id AND seal.family='placement_impl'
+               CROSS JOIN main.surface_sets sets ON sets.blob_id=blob.id
+                 AND sets.list_digest=seal.list_digest AND input.input_value_kind='fingerprint'
+                 AND sets.fingerprint=input.input_value
+               CROSS JOIN main.surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=7
+                 AND ids.surface_ordinal=candidate.module_scope_surface_ordinal AND ids.dense_id<>0
+               WHERE file.workspace_id=selected.workspace_id AND file.lang='rust'
+                 AND file.generation=selected.generation AND file.rel_path=input.rel_path)
+         UNION ALL
+         SELECT 1 FROM main.rust_resolution_unit_summary_path_probes probe
+         CROSS JOIN temp.selected_rust_unit_summaries selected ON selected.summary_id=probe.summary_id
+         CROSS JOIN temp.selected_rust_roster_bindings binding ON binding.unit_key=selected.unit_key AND binding.eligible=1
+         CROSS JOIN main.rust_resolution_unit_summary_gaps gap ON gap.summary_id=probe.summary_id
+         WHERE probe.probe_key=?3 AND gap.gap_kind='unplaced_module' AND gap.detail ->> 'path'=?1
+           AND ", selected_summary_verified_sql!(), "
        ) AS placement_gap,
-       root_rel_path, root_package_json, root_crate_root_json,
-       source_package_json, source_crate_root_json
+       root_rel_path,root_package_json,root_crate_root_json,source_package_json,source_crate_root_json
 FROM publication LEFT JOIN placements ON true
-ORDER BY crate_key, container_path, mount_kind";
+ORDER BY crate_key,container_path,mount_kind");
 
 // Combines the exact-publication check with the selected workspace's crate
 // root naming records so named seeks match every target kind (lib, bin,
@@ -415,60 +430,69 @@ const SELECTED_TOPOLOGY_ROOTS_SQL: &str = "
 WITH publication AS MATERIALIZED (
     SELECT 1 FROM selected_workspace_revisions AS selected
     JOIN main.rust_crate_reconciliations AS reconciled
-      ON reconciled.workspace_id = selected.workspace_id
-     AND reconciled.generation = selected.generation
-    WHERE selected.lang = 'rust' AND reconciled.revision = selected.revision
-      AND reconciled.derivation_identity = ?1
+      ON reconciled.workspace_id=selected.workspace_id AND reconciled.generation=selected.generation
+    WHERE selected.lang='rust' AND reconciled.revision=selected.revision
+      AND reconciled.derivation_identity=?1
 ), roots AS (
-    SELECT selected.topology_id, selected.crate_name,
-           root.rel_path AS root_rel_path,
-           json(root_naming.package_components) AS root_package_json,
-           json(root_naming.root_components) AS root_crate_root_json
-    FROM selected_rust_crates AS selected
-    LEFT JOIN main.rust_crate_container_sources AS root
-      ON root.topology_id = selected.topology_id
-     AND root.container_path = 'crate'
-     AND root.source_kind = 'declared'
-     AND root.scope_ordinal = 0
-    LEFT JOIN main.rust_crate_file_naming AS root_naming
-      ON root_naming.topology_id = root.topology_id
-     AND root_naming.rel_path = root.rel_path
+    SELECT selected.summary_id,context.crate_name,member.rel_path AS root_rel_path,
+           json(naming.package_components) AS root_package_json,
+           json(naming.root_components) AS root_crate_root_json
+    FROM temp.selected_rust_unit_summaries selected
+    JOIN temp.selected_rust_roster_bindings binding ON binding.unit_key=selected.unit_key AND binding.eligible=1
+    JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=selected.summary_id
+    LEFT JOIN main.rust_resolution_unit_summary_placement_attributes_surface root
+      ON root.summary_id=selected.summary_id AND root.container_path='' AND root.source_kind='declared'
+     AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unplaced_placements unplaced
+       WHERE unplaced.summary_id=root.summary_id AND unplaced.container_path=root.container_path
+         AND unplaced.member_ordinal=root.member_ordinal)
+     AND EXISTS(SELECT 1 FROM main.resolution_unit_summary_placements placement
+       JOIN temp.selected_unit_member_blobs attachment
+         ON attachment.summary_id=placement.summary_id AND attachment.member_ordinal=placement.member_ordinal
+       JOIN temp.surface_dense ids ON ids.blob_id=attachment.blob_id AND ids.id_space=7
+         AND ids.surface_ordinal=placement.scope_surface_ordinal AND ids.dense_id=0
+       WHERE placement.summary_id=root.summary_id AND placement.container_path=root.container_path
+         AND placement.member_ordinal=root.member_ordinal)
+    LEFT JOIN main.resolution_unit_summary_members member
+      ON member.summary_id=root.summary_id AND member.member_ordinal=root.member_ordinal
+    LEFT JOIN main.rust_resolution_unit_summary_file_naming naming
+      ON naming.summary_id=root.summary_id AND naming.member_ordinal=root.member_ordinal
+    WHERE NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries unverified
+                     WHERE unverified.summary_id=selected.summary_id)
 )
-SELECT roots.topology_id, roots.crate_name, roots.root_rel_path,
-       roots.root_package_json, roots.root_crate_root_json
+SELECT roots.summary_id,roots.crate_name,roots.root_rel_path,
+       roots.root_package_json,roots.root_crate_root_json
 FROM publication LEFT JOIN roots ON true
-ORDER BY roots.topology_id";
+ORDER BY roots.summary_id";
 
 const NAMED_MOUNTS_SQL: &str = "
-SELECT DISTINCT source.rel_path, selected.crate_key, container.container_path,
-       source.source_kind, container.placement
+SELECT DISTINCT source.rel_path,selected.unit_key,source.module_path,
+       source.source_kind,attributes.placement
 FROM json_each(?1) AS requested
-CROSS JOIN selected_rust_crates AS selected
-    ON selected.topology_id = CAST(requested.value ->> '$[0]' AS INTEGER)
-CROSS JOIN main.rust_crate_containers AS container
-    ON container.topology_id = selected.topology_id
-   AND container.container_path = requested.value ->> '$[1]'
-CROSS JOIN main.rust_crate_container_sources AS source
-    ON source.topology_id = container.topology_id
-   AND source.container_path = container.container_path
-CROSS JOIN selected_workspace_file_versions AS file
-    ON file.workspace_id = selected.workspace_id
-   AND file.generation = selected.generation
-   AND file.lang = 'rust'
-   AND file.rel_path = source.rel_path
-WHERE container.kind = 'module' AND source.scope_ordinal = 0
-  AND (selected.target_kind <> 'detached' OR source.source_kind = 'include'
-       OR container.placement = 'path_attribute')
-ORDER BY source.rel_path, selected.crate_key, container.container_path,
-         source.source_kind, container.placement";
+CROSS JOIN temp.selected_rust_unit_summaries AS selected
+    ON selected.summary_id=CAST(requested.value ->> '$[0]' AS INTEGER)
+CROSS JOIN temp.selected_rust_roster_bindings binding ON binding.unit_key=selected.unit_key AND binding.eligible=1
+CROSS JOIN temp.selected_rust_summary_placements AS source
+    ON source.summary_id=selected.summary_id AND source.module_path=requested.value ->> '$[1]'
+CROSS JOIN main.rust_resolution_unit_summary_container_attributes AS container
+    ON container.summary_id=source.summary_id AND container.module_path=source.module_path
+CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS attributes
+    ON attributes.summary_id=source.summary_id AND attributes.module_path=source.module_path
+   AND attributes.member_ordinal=source.member_ordinal
+CROSS JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=source.summary_id
+WHERE container.kind='module' AND source.scope_ordinal=0
+  AND (context.target_kind<>'detached' OR source.source_kind='include' OR attributes.placement='path_attribute')
+  AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries unverified
+                 WHERE unverified.summary_id=selected.summary_id)
+ORDER BY source.rel_path,selected.unit_key,source.module_path,source.source_kind,attributes.placement";
 
 const NAMED_GAPS_SQL: &str = "
-SELECT DISTINCT selected.crate_key, gap.subject, gap.gap_kind
+SELECT DISTINCT selected.unit_key, gap.subject, gap.gap_kind
 FROM json_each(?1) AS requested
-CROSS JOIN selected_rust_crates AS selected
-    ON selected.topology_id = CAST(requested.value ->> '$[0]' AS INTEGER)
-CROSS JOIN main.rust_crate_gaps AS gap
-    ON gap.topology_id = selected.topology_id
+CROSS JOIN temp.selected_rust_unit_summaries AS selected
+    ON selected.summary_id = CAST(requested.value ->> '$[0]' AS INTEGER)
+CROSS JOIN temp.selected_rust_roster_bindings binding ON binding.unit_key=selected.unit_key AND binding.eligible=1
+CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
+    ON gap.summary_id = selected.summary_id
    AND gap.gap_kind IN ('unplaced_module', 'unknown_activation', 'duplicate_placement', 'open_export_inventory')
    AND gap.subject = requested.value ->> '$[1]'
 WHERE (
@@ -488,7 +512,9 @@ WHERE (
         )
     )
 )
-ORDER BY selected.crate_key, gap.subject, gap.gap_kind";
+  AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries unverified
+                 WHERE unverified.summary_id=selected.summary_id)
+ORDER BY selected.unit_key, gap.subject, gap.gap_kind";
 
 #[cfg(any(test, feature = "test-support"))]
 pub(in crate::analyzer::store) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
@@ -509,9 +535,8 @@ pub(in crate::analyzer::store) fn sql_pins() -> Vec<(&'static str, &'static str,
 }
 
 fn parse_naming_components(raw: &str) -> Result<Vec<String>> {
-    serde_json::from_str(raw).map_err(|error| {
-        StoreError::corrupt(format!("invalid rust_crate_file_naming JSON: {error}"))
-    })
+    serde_json::from_str(raw)
+        .map_err(|error| StoreError::corrupt(format!("invalid Rust file naming JSON: {error}")))
 }
 
 /// A complete reconciliation can still leave a file's placement open.
@@ -550,7 +575,8 @@ pub(in crate::analyzer::store) fn placements_for_file_with_overlay(
     let Some(mut row) = rows.next()? else {
         return Ok(None);
     };
-    if row.get(5)? {
+    let explicit_gap: bool = row.get(5)?;
+    if explicit_gap {
         return Ok(Some(RustFilePlacementRead::Gap));
     }
     let mut placements = Vec::new();
@@ -614,29 +640,39 @@ pub(in crate::analyzer::store) fn placements_for_file_with_overlay(
                     )
                 }
             };
-        placements.push(RustDeclarationPlacement {
+        let placement = RustDeclarationPlacement {
             crate_key: crate_key_from_row(crate_key)?,
             container: container.into(),
             mount_kind,
             topology: row.get(4)?,
             module: FqName::from_package_components(&module_components),
             crate_root: FqName::from_package_components(&crate_root_components),
-        });
+        };
+        placements.push(placement);
         let Some(next) = rows.next()? else { break };
         row = next;
     }
     placements.dedup();
+    // Unpublished, explicit path gaps, missing eligible summaries and overlay
+    // invalidation yield Gap; otherwise return Complete, even empty. Complete([])
+    // does not prove an unmounted file: ownership/absence checks use
+    // rust_placement_inputs_known and broad_complete in rust_crates.rs
+    // (rust_resolution_unit_summary_contexts).
+    let known = super::super::rust_placement_summaries_known(conn)?;
     if let Some(delta) = overlay {
         let topologies: Vec<i64> = placements.iter().map(|p| p.topology).collect();
         if delta.invalidates_placement_for_topologies(&path, &topologies) {
             return Ok(Some(RustFilePlacementRead::Gap));
         }
     }
+    if !known {
+        return Ok(Some(RustFilePlacementRead::Gap));
+    }
     Ok(Some(RustFilePlacementRead::Complete(Arc::new(placements))))
 }
 
 pub(in crate::analyzer::store) struct SelectedTopologyRoot {
-    pub(in crate::analyzer::store) topology_id: i64,
+    pub(in crate::analyzer::store) summary_id: i64,
     pub(in crate::analyzer::store) root_package: Vec<String>,
     pub(in crate::analyzer::store) root_crate_root: Vec<String>,
     pub(in crate::analyzer::store) shared_submodule_root: Option<Vec<String>>,
@@ -732,6 +768,14 @@ impl SelectedTopologyRootIndex {
 pub(in crate::analyzer::store) fn selected_topology_roots(
     conn: &Connection,
 ) -> Result<Option<SelectedTopologyRootIndex>> {
+    let Some(snapshot) = super::super::selected_rust_snapshot(conn)? else {
+        return Ok(None);
+    };
+    if super::super::rust_roster_receipt_state(conn, &snapshot)?
+        == super::super::RustRosterState::Unpublished
+    {
+        return Ok(None);
+    }
     let mut statement = conn.prepare_cached(SELECTED_TOPOLOGY_ROOTS_SQL)?;
     let mut rows = statement.query([derivation_identity().as_slice()])?;
     let Some(mut row) = rows.next()? else {
@@ -739,7 +783,7 @@ pub(in crate::analyzer::store) fn selected_topology_roots(
     };
     let mut roots = Vec::new();
     loop {
-        let Some(topology_id) = row.get::<_, Option<i64>>(0)? else {
+        let Some(summary_id) = row.get::<_, Option<i64>>(0)? else {
             break;
         };
         let crate_name: String = row.get(1)?;
@@ -763,7 +807,7 @@ pub(in crate::analyzer::store) fn selected_topology_roots(
                 _ => (vec![crate_name.clone()], vec![crate_name], None),
             };
         roots.push(SelectedTopologyRoot {
-            topology_id,
+            summary_id,
             root_package,
             root_crate_root,
             shared_submodule_root,
@@ -832,9 +876,9 @@ pub(in crate::analyzer::store) fn mounts_for_name_with_roots_with_overlay(
                 .zip(&root.root_package)
                 .all(|(left, right)| *left == right.as_str());
         if matches_root_package {
-            matched_root_topologies.insert(root.topology_id);
-            mount_pairs.push((root.topology_id, "crate".to_owned()));
-            gap_pairs.push((root.topology_id, "crate".to_owned()));
+            matched_root_topologies.insert(root.summary_id);
+            mount_pairs.push((root.summary_id, "crate".to_owned()));
+            gap_pairs.push((root.summary_id, "crate".to_owned()));
         }
     }
     for root in roots.submodule_root_candidates(first) {
@@ -845,15 +889,15 @@ pub(in crate::analyzer::store) fn mounts_for_name_with_roots_with_overlay(
                     .zip(submodule_root)
                     .all(|(left, right)| *left == right.as_str());
             if matches_submodule_root {
-                if !matched_root_topologies.contains(&root.topology_id) {
-                    gap_pairs.push((root.topology_id, "crate".to_owned()));
+                if !matched_root_topologies.contains(&root.summary_id) {
+                    gap_pairs.push((root.summary_id, "crate".to_owned()));
                 }
                 let mut container = String::from("crate");
                 for segment in &segments[submodule_root.len()..] {
                     container.push_str("::");
                     container.push_str(segment);
-                    mount_pairs.push((root.topology_id, container.clone()));
-                    gap_pairs.push((root.topology_id, container.clone()));
+                    mount_pairs.push((root.summary_id, container.clone()));
+                    gap_pairs.push((root.summary_id, container.clone()));
                 }
             }
         }
@@ -878,6 +922,10 @@ pub(in crate::analyzer::store) fn mounts_for_name_with_roots_with_overlay(
         }
     }
     let mut complete = true;
+    if !super::super::rust_placement_summaries_known(conn)? {
+        complete = false;
+        digest.field("roster_gap", &[1u8]);
+    }
     if !gap_pairs.is_empty() {
         let requested = serde_json::to_string(&gap_pairs).expect("gap pairs serialize");
         let mut statement = conn.prepare_cached(NAMED_GAPS_SQL)?;
@@ -896,14 +944,14 @@ pub(in crate::analyzer::store) fn mounts_for_name_with_roots_with_overlay(
         }
         let mut overlay_containers: Vec<(i64, &str)> = gap_pairs
             .iter()
-            .filter(|(topology_id, container)| delta.invalidates_container(*topology_id, container))
-            .map(|(topology_id, container)| (*topology_id, container.as_str()))
+            .filter(|(summary_id, container)| delta.invalidates_container(*summary_id, container))
+            .map(|(summary_id, container)| (*summary_id, container.as_str()))
             .collect();
         overlay_containers.sort();
         overlay_containers.dedup();
-        for (topology_id, container) in overlay_containers {
+        for (summary_id, container) in overlay_containers {
             complete = false;
-            digest.field("overlay_gap_topology", &topology_id.to_be_bytes());
+            digest.field("overlay_gap_topology", &summary_id.to_be_bytes());
             digest.field("overlay_gap_container", container.as_bytes());
         }
         for path in &paths {
@@ -1018,6 +1066,18 @@ impl AnalyzerStore {
         name: &FqName,
         overlay: Option<&RustOverlayPlacementDelta>,
     ) -> Result<Option<RustNamedMounts>> {
+        self.consume_rust_placement_mount_read_failure()?;
+        let conn = self.read_conn_for_workspace(snapshots)?;
+        match mounts_for_name_with_overlay(&conn, name, overlay) {
+            Err(error) if error.is_stale_resolution() => Ok(None),
+            answer => answer.map(Some),
+        }
+    }
+
+    /// Consume the one-shot mount-read failure injection on every mount-read
+    /// entry, including the indexed path, so a test-injected failure is never
+    /// left armed for an unrelated read.
+    fn consume_rust_placement_mount_read_failure(&self) -> Result<()> {
         #[cfg(any(test, feature = "test-support"))]
         if self
             .rust_placement_mount_read_failure
@@ -1027,10 +1087,29 @@ impl AnalyzerStore {
                 "injected transient Rust placement mount read failure",
             ));
         }
-        let conn = self.read_conn_for_workspace(snapshots)?;
-        match mounts_for_name_with_overlay(&conn, name, overlay) {
-            Err(error) if error.is_stale_resolution() => Ok(None),
-            answer => answer.map(Some),
-        }
+        Ok(())
+    }
+}
+
+fn concrete_placement_store(store: Option<&dyn std::any::Any>) -> Result<&AnalyzerStore> {
+    store
+        .and_then(|store| store.downcast_ref::<AnalyzerStore>())
+        .ok_or_else(|| {
+            StoreError::corrupt(
+                "rust declaration placement provider requires concrete AnalyzerStore",
+            )
+        })
+}
+#[cfg(test)]
+mod foreign_store_tests {
+    use super::*;
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15556: foreign store implementations must fail cleanly at the declaration placement boundary"
+    )]
+    fn declaration_placement_foreign_store_returns_error() {
+        struct ForeignStore;
+        assert!(concrete_placement_store(None).is_err());
+        assert!(concrete_placement_store(Some(&ForeignStore)).is_err());
     }
 }

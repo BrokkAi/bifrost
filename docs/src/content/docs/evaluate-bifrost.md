@@ -1,6 +1,6 @@
 ---
 title: Evaluate Bifrost in Ten Minutes
-description: Run one reproducible query and match policy through the CLI, agent MCP, and VS Code.
+description: Run one reproducible query and match policy through the CLI and agent MCP.
 ---
 
 > Last verified end to end: 2026-07-20 (`query_code` schema version 1).
@@ -11,7 +11,7 @@ match-only policy. The query journeys and policy should all find the same call
 at `src/app.py:5`, so differences come from the interface rather than the
 analysis question.
 
-The exercise proves that Bifrost can index a small project, match a normalized call shape, execute equivalent RQL and JSON, and preserve the source location across CLI, MCP, and VS Code. It does not measure large-repository performance, prove that every possible Python call resolves, or exercise control flow or data flow.
+The exercise proves that Bifrost can index a small project, match a normalized call shape, execute equivalent RQL and JSON, and preserve the source location across the CLI and MCP. It does not measure large-repository performance, prove that every possible Python call resolves, or exercise control flow or data flow.
 
 ## Get The Fixture
 
@@ -186,26 +186,6 @@ Then call the same tool with exactly one saved-query field:
 Both calls should return the same `src/app.py:5` match as the CLI. The saved file path is relative to the configured workspace root. Do not combine `query_file` with inline filters or send the RQL expression as raw inline text.
 
 If the first call is impossible because `query_code` is missing, the agent has not loaded a query-capable MCP configuration. If only the second fails, verify the active workspace root and relative file path. A successful symbol-tool call alone does not prove query access.
-
-## Journey 4: VS Code
-
-The VS Code extension and its language server come from the separate
-`bifrost-lsp` project, not from the `bifrost` binary. The `bifrost` command no
-longer serves LSP. This journey therefore depends on the extension's own
-release and on the standalone server it downloads; see [LSP Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md) for
-the current status.
-
-Install the [Bifrost VS Code extension](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/vscode.md), then open the fixture directory as the workspace:
-
-```bash
-code docs/fixtures/ten-minute-evaluation
-```
-
-Open `queries/find-audit.rql`. Wait for the Bifrost language server to finish indexing, then use the Play button in the RQL editor title. The **Bifrost Query Results** Explorer view should show one result under `src/app.py`; selecting it should open and highlight `audit(value)` on line 5.
-
-To prove that this is the editor/LSP path rather than saved-file execution, change `"audit"` to `"strip"` without saving and press Play again. The result should move to `src/service.py:2`. Undo the edit to restore the checked-in fixture.
-
-This unsaved-buffer behavior is specific to the VS Code language-server request. It does not expose `query_code` to an agent and is not available through MCP `query_file`.
 
 ## Interpret The Result
 

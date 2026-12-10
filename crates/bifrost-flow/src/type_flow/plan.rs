@@ -9,18 +9,19 @@
 //! each source id to its class atom and each sink id to its typed site, so the
 //! solver's meetings answer which classes reach that value.
 
+pub use brokk_bifrost_flow_api::type_flow::site::{MemberAccessSite, TypeFlowSitePurpose};
+
 use crate::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
 use brokk_bifrost_core::analyzer::memo_attribution::ReadChannels;
-use std::error::Error;
-use std::fmt;
 use std::sync::Arc;
 
 use super::mapping_span;
 use brokk_bifrost_core::profiling;
 
+use crate::analyzer::WorkspaceAnalyzer;
 use crate::analyzer::read_ledger::ReadKey;
 use crate::analyzer::semantic::cfg_algorithms::{
-    CfgAlgorithmBudget, CfgAlgorithmError, CfgAlgorithmRequest, Postdominators, postdominators,
+    CfgAlgorithmBudget, CfgAlgorithmRequest, Postdominators, postdominators,
 };
 use crate::analyzer::semantic::{
     CallGuardOutcome, CallSiteId, CancellationToken, ClassAtom, ClassIdentity, ClassSeed,
@@ -29,11 +30,11 @@ use crate::analyzer::semantic::{
     MemoryLocationId, MemoryLocationKind, NarrowingVerdict, ProcedureHandle, ProcedurePortHandle,
     ProgramPointHandle, ProgramPointId, ProofStatus, SemanticBudget, SemanticBudgetExceeded,
     SemanticCallSite, SemanticCapability, SemanticEffect, SemanticGapDischarge, SemanticLocator,
-    SemanticProviderError, SemanticValueKind, SemanticWork, SourceSite, SourceSiteKind, SourceSpan,
-    StableDigest, TypeFlowAdapter, UnknownReason, ValueFlowRelationKind, ValueFlowSnapshot,
-    ValueId, source_site_kind_tag,
+    SemanticValueKind, SemanticWork, SourceSite, SourceSiteKind, SourceSpan, StableDigest,
+    TypeFlowAdapter, UnknownReason, ValueFlowRelationKind, ValueFlowSnapshot, ValueId,
+    source_site_kind_tag,
 };
-use crate::analyzer::{ProjectFile, WorkspaceAnalyzer};
+use crate::bind_snapshot_unmaterialized_procedure_summaries;
 use crate::dataflow::SemanticInputStatus;
 use crate::dataflow::{
     ExternalSemanticSummarySet, ExternalSummaryCompatibilityKey, SummaryBehaviorKey,
@@ -48,7 +49,6 @@ use crate::value_flow::{
     ValueFlowSinkSpec, ValueFlowSourceId, ValueFlowSourceListId, ValueFlowSourceLists,
     ValueFlowSourceSpec, ValueFlowSources, WorkspaceValueFlowProvider, discover_closure_with_cuts,
 };
-use crate::{ProcedureSummaryBindingError, bind_snapshot_unmaterialized_procedure_summaries};
 use brokk_bifrost_analysis::analyzer::semantic::type_flow::file_for_locator;
 
 use super::binding_refinement::{self, GuardBindings};
@@ -68,30 +68,6 @@ pub(super) fn class_set_snapshot(
 ) -> ValueFlowInput<ValueFlowSnapshot> {
     let (snapshot, status) = input.into_parts();
     ValueFlowInput::new(snapshot.into_class_identity_projection(), status)
-}
-
-/// The purpose of one class-set observation site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TypeFlowSitePurpose {
-    MemberAccess,
-    PythonIteratorReturn,
-}
-
-/// One member access or Python iterator-return value observed by the solve.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemberAccessSite {
-    pub procedure: ProcedureHandle,
-    pub point: ProgramPointHandle,
-    /// The semantic value whose class set this member access reads.
-    pub receiver: ValueId,
-    /// The explicit call site when one backs this member operation. Synthetic
-    /// implicit-protocol checks are call-shaped but have no source call site.
-    pub call: Option<CallSiteId>,
-    pub file: ProjectFile,
-    pub span: SourceSpan,
-    pub member: Box<str>,
-    pub kind: MemberAccessKind,
-    pub purpose: TypeFlowSitePurpose,
 }
 
 /// The exact dispatch inputs read while discovering one procedure.
@@ -574,78 +550,7 @@ fn canonical_dispatch_read_contracts(
     contracts
 }
 
-/// Why one root's class-set plan could not be built.
-#[derive(Debug)]
-pub enum TypeFlowPlanError {
-    /// The closure walk's provider failed on the root's own relations.
-    Discovery(SemanticProviderError),
-    /// The root's relations were unavailable, so no plan can seed its body.
-    RootRelationsUnavailable,
-    /// Acquiring the root's own body stopped on the semantic budget. A root
-    /// handle minted under another request pays its artifact's census here,
-    /// so this is an operational stop, not missing relations.
-    RootBudget(SemanticBudgetExceeded),
-    WorkspaceEnumeration(std::io::Error),
-    Cancelled,
-    RefinementBudget(SemanticBudgetExceeded),
-    Flow(ValueFlowPlanError),
-    GuardControl(CfgAlgorithmError<ProgramPointId>),
-    ExternalSummary(ProcedureSummaryBindingError),
-}
-
-impl fmt::Display for TypeFlowPlanError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Discovery(error) => write!(formatter, "type-flow discovery failed: {error}"),
-            Self::RootRelationsUnavailable => {
-                formatter.write_str("the root procedure's value-flow relations are unavailable")
-            }
-            Self::RootBudget(error) => {
-                write!(
-                    formatter,
-                    "type-flow root acquisition budget exhausted: {error}"
-                )
-            }
-            Self::WorkspaceEnumeration(error) => {
-                write!(formatter, "type-flow workspace enumeration failed: {error}")
-            }
-            Self::Cancelled => formatter.write_str("type-flow refinement was cancelled"),
-            Self::RefinementBudget(error) => {
-                write!(formatter, "type-flow refinement budget exhausted: {error}")
-            }
-            Self::Flow(error) => write!(formatter, "type-flow value-flow plan failed: {error}"),
-            Self::GuardControl(error) => {
-                write!(
-                    formatter,
-                    "type-flow guard control analysis failed: {error:?}"
-                )
-            }
-            Self::ExternalSummary(error) => {
-                write!(
-                    formatter,
-                    "type-flow external summary binding failed: {error}"
-                )
-            }
-        }
-    }
-}
-
-impl Error for TypeFlowPlanError {}
-
-impl From<CorrelationError> for TypeFlowPlanError {
-    fn from(error: CorrelationError) -> Self {
-        match error {
-            CorrelationError::Budget(error) => Self::RefinementBudget(error),
-            CorrelationError::Cancelled { .. } => Self::Cancelled,
-        }
-    }
-}
-
-impl From<ValueFlowPlanError> for TypeFlowPlanError {
-    fn from(error: ValueFlowPlanError) -> Self {
-        Self::Flow(error)
-    }
-}
+pub use brokk_bifrost_flow_api::type_flow::error::TypeFlowPlanError;
 
 /// Domain separator for [`SeedTables::content_keyed_event_key`].
 const CONTENT_KEYED_EVENT: &[u8] = b"bifrost-type-flow-content-keyed-event-v1";
@@ -1188,6 +1093,7 @@ fn guard_transfers(
                 }
                 if !dropped.is_empty() {
                     kills.push(ValueFlowEdgeKillSpec {
+                        call_to_return: false,
                         point: procedure
                             .point_handle(guard.point)
                             .expect("a validated guard point remains live"),
@@ -1209,6 +1115,7 @@ fn guard_transfers(
                 // there. Only this binding loses it: a copy taken before the
                 // guard keeps its own.
                 kills.push(ValueFlowEdgeKillSpec {
+                    call_to_return: false,
                     point: procedure
                         .point_handle(guard.point)
                         .expect("a validated guard point remains live"),
@@ -1339,6 +1246,7 @@ fn guard_transfers(
                     for (edge_id, edge) in semantics.successor_edges(guard.point) {
                         if Some(edge_id) != guard.true_edge {
                             kills.push(ValueFlowEdgeKillSpec {
+                                call_to_return: false,
                                 point: point.clone(),
                                 target: edge.target_point,
                                 kind: edge.kind,
@@ -1429,6 +1337,7 @@ fn guard_transfers(
                         continue;
                     }
                     kills.push(ValueFlowEdgeKillSpec {
+                        call_to_return: false,
                         point: procedure
                             .point_handle(normal)
                             .expect("the continuation is live"),
@@ -1543,6 +1452,7 @@ fn kill_at_predecessors(
 ) {
     for (_, edge) in procedure.semantics().predecessor_edges(target) {
         kills.push(ValueFlowEdgeKillSpec {
+            call_to_return: false,
             point: procedure
                 .point_handle(edge.source_point)
                 .expect("a retained predecessor point is live"),
@@ -1732,9 +1642,15 @@ fn reused_or_derived<T: Clone + RefinementCensus>(
         )
     });
     let before = budget.replay_snapshot();
-    let (value, reads) = crate::analyzer::capture_query_reads(workspace.analyzer(), || {
-        budget.with_temporary_admissions(derive)
-    });
+    // The derivation charges the semantic ledger directly; its refusals join
+    // the capture as their verdict, beside their ambient marks.
+    let (value, reads) =
+        crate::analyzer::i_analyzer::capture_query_reads_judged(workspace.analyzer(), || {
+            let (derived, _) = crate::analyzer::semantic::judge_semantic_refusals(|| {
+                budget.with_temporary_admissions(derive)
+            });
+            (derived.value, derived.reuse)
+        });
     let value = value?;
     let keys = reads.unordered_keys();
     // Empty receipts must retain no allocation or residency entry.
@@ -1751,7 +1667,7 @@ fn reused_or_derived<T: Clone + RefinementCensus>(
         "a refinement holder pays its returned census"
     );
     budget.record_charged_artifact(identity);
-    if !channels.reuse_refused {
+    if !channels.reuse_refused && !channels.bound_to_execution() {
         cache.insert(
             identity,
             DerivedRefinement {
@@ -1982,7 +1898,7 @@ impl TypeFlowPlan {
     pub fn build(
         workspace: &WorkspaceAnalyzer,
         adapter: &dyn TypeFlowAdapter,
-        field_slots: &FieldSlotIndex,
+        field_slots: &(impl super::field_slots::FieldSlotIndexInput + ?Sized),
         root: &ProcedureHandle,
         provider: &WorkspaceValueFlowProvider<'_>,
         limits: ClosureLimits,
@@ -1990,6 +1906,8 @@ impl TypeFlowPlan {
         cancellation: &CancellationToken,
         refinements: &mut ProcedureRefinements,
     ) -> Result<Self, TypeFlowPlanError> {
+        let field_slots = field_slots.field_slot_index();
+
         TypeFlowDiscovery::new(root, provider, limits, semantic_budget, cancellation)?.into_plan(
             workspace,
             adapter,
@@ -2102,7 +2020,14 @@ impl TypeFlowPlan {
         let mut unmaterialized_external_targets = closure
             .boundaries
             .iter()
-            .filter_map(|boundary| boundary.unmaterialized_external_target().cloned())
+            .flat_map(|boundary| {
+                [
+                    boundary.unmaterialized_external_target(),
+                    boundary.executed_external_target(),
+                ]
+            })
+            .flatten()
+            .cloned()
             .collect::<Vec<_>>();
         unmaterialized_external_targets.sort_unstable();
         unmaterialized_external_targets.dedup();
@@ -2432,6 +2357,7 @@ impl TypeFlowPlan {
             Vec::new(),
             external_summaries,
             &closure.boundaries,
+            Vec::new(),
         )?;
         value_flow = value_flow.without_call_value_inputs_to(&container_parameter_ports);
         let field_store_receivers = retained_field_store_receivers(&value_flow);
@@ -3256,6 +3182,7 @@ impl TypeFlowPlan {
             if !ids.is_empty() {
                 let list = sources.intern_list(ids);
                 kills.push(ValueFlowEdgeKillSpec {
+                    call_to_return: false,
                     point,
                     target,
                     kind,
@@ -4438,6 +4365,7 @@ pub(super) fn with_discovery_quality_plan(
         )
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::test_support::ensure_test_semantic_ir(&workspace);
     let cancellation = CancellationToken::default();
     let mut budget = SemanticBudget::default();
     let artifact = workspace
@@ -4830,6 +4758,7 @@ mod tests {
             )
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();
         let artifact = workspace
@@ -4940,6 +4869,7 @@ mod tests {
             )
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();
         let artifact = workspace
@@ -5142,6 +5072,7 @@ mod tests {
         ] {
             let hierarchy_unenumerated = kind == DispatchBoundaryKind::HierarchyUnenumerated;
             let boundary = DispatchBoundary {
+                executed_external_target: None,
                 from_import_boundary: false,
                 kind,
                 external_callee_identity: None,

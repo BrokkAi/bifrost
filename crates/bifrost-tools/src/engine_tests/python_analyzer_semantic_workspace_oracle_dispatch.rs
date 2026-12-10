@@ -23,7 +23,9 @@ mod python_extraction_tests {
 
     use brokk_bifrost_semantic::analyzer::semantic::type_flow::DispatchHints;
 
-    use brokk_bifrost_semantic::analyzer::semantic::type_flow::MemberDeclaration;
+    use brokk_bifrost_semantic::analyzer::semantic::type_flow::{
+        ExternalMemberDeclaration, MemberDeclaration,
+    };
 
     use crate::analyzer::semantic::SemanticBudget;
 
@@ -183,7 +185,18 @@ mod python_extraction_tests {
                 "completeness": "complete",
                 "transfers": [],
                 "effects": []
+              }, {
+                "id": "test.python.external-foo",
+                "target": {"path":"fixture.pyi", "symbol":"fixture.External.foo", "has_receiver":true, "parameter_count":0},
+                "completeness":"complete", "transfers":[], "effects":[]
               }]
+            }
+          }, {
+            "id":"declarations", "activation":[{}],
+            "payload": {"kind":"declaration_facts",
+              "types":[{"id":"type.fixture.external", "name":"fixture.External", "type_kind":"class", "visibility":"public", "locator":{"kind":"artifact", "path":"fixture.pyi", "symbol":"External"}}],
+              "members":[{"id":"member.fixture.external.foo", "owner":"type.fixture.external", "name":"foo", "member_kind":"method", "visibility":"public", "is_static":false, "signature":{"parameters":[], "returns":{"kind":"named", "name":"builtins.NoneType"}}, "locator":{"kind":"artifact", "path":"fixture.pyi", "symbol":"External.foo"}}],
+              "relations":[]
             }
           }]
         }"#;
@@ -205,6 +218,7 @@ mod python_extraction_tests {
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
                 .expect("package version"),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "python".to_owned(),
                 ecosystem: "python".to_owned(),
                 package: None,
@@ -231,6 +245,9 @@ mod python_extraction_tests {
         );
     }
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16371: an unproven exhaustive receiver hint must retain the dispatch remainder"
+    )]
     fn resolved_receiver_feedback_requires_complete_matching_declarations() {
         let (fixture, call) = semantic_call_fixture_for_language(
             Language::Python,
@@ -258,22 +275,51 @@ mod python_extraction_tests {
                 .any(|boundary| boundary.kind == DispatchBoundaryKind::Unresolved)
         );
 
-        for (member, exhaustive, expected) in [
-            ("text", true, CandidateCoverage::Exhaustive),
-            ("text", false, CandidateCoverage::Open),
-            ("other", true, CandidateCoverage::Open),
+        for (member, exhaustive, proof, expected) in [
+            (
+                "text",
+                true,
+                DispatchHintProof::Proven,
+                CandidateCoverage::Exhaustive,
+            ),
+            (
+                "text",
+                true,
+                DispatchHintProof::Unproven,
+                CandidateCoverage::Open,
+            ),
+            (
+                "text",
+                false,
+                DispatchHintProof::Unproven,
+                CandidateCoverage::Open,
+            ),
+            (
+                "other",
+                true,
+                DispatchHintProof::Proven,
+                CandidateCoverage::Open,
+            ),
         ] {
-            let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+            let hints = python_workspace_member_hints(
+                &fixture,
+                &call,
+                "resolved.py",
+                "Maker",
+                member,
+                exhaustive,
+            );
+            let entry = &hints.entries()[0];
+            let hints = DispatchHints::new(vec![DispatchHintSet::new(
+                entry.call_site().clone(),
+                entry.hints().to_vec(),
+                exhaustive,
+                proof,
+            )]);
+            let provider = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
                 &fixture.analyzer,
-                None,
-                python_workspace_member_hints(
-                    &fixture,
-                    &call,
-                    "resolved.py",
-                    "Maker",
-                    member,
-                    exhaustive,
-                ),
+                brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
+                hints,
             );
             let outcome = provider
                 .resolve_call(
@@ -294,7 +340,7 @@ mod python_extraction_tests {
             );
             assert_eq!(
                 result.boundaries().is_empty(),
-                exhaustive && member == "text"
+                expected == CandidateCoverage::Exhaustive
             );
 
             let cancelled = CancellationToken::default();
@@ -318,6 +364,7 @@ mod python_extraction_tests {
     fn one_request_parses_a_file_once_for_exact_dispatch() {
         let source = "def helper():\n    return 1\n\ndef first():\n    return helper()\n\ndef second():\n    return helper()\n";
         let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("calls.py", source)]);
+        crate::engine_tests::prepare_python_resolution(&fixture.analyzer);
         let file = ProjectFile::new(fixture.project_root(), "calls.py");
         let cancellation = CancellationToken::default();
         let artifact = fixture
@@ -364,9 +411,9 @@ mod python_extraction_tests {
             semantic_call_fixture_for_language(Language::Python, "heuristic.py", source);
         let cancellation = CancellationToken::default();
 
-        let unhinted = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let unhinted = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             &fixture.analyzer,
-            None,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
             DispatchHints::default(),
         );
         let mut unhinted_budget = SemanticBudget::default();
@@ -387,9 +434,9 @@ mod python_extraction_tests {
             "{unhinted_result:#?}"
         );
 
-        let complete = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let complete = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             &fixture.analyzer,
-            None,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
             python_workspace_member_hints(&fixture, &call, "heuristic.py", "A", "foo", true),
         );
         let mut complete_budget = SemanticBudget::default();
@@ -416,9 +463,9 @@ mod python_extraction_tests {
             "{complete_result:#?}"
         );
 
-        let incomplete = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let incomplete = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             &fixture.analyzer,
-            None,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
             python_workspace_member_hints(&fixture, &call, "heuristic.py", "A", "foo", false),
         );
         let mut incomplete_budget = SemanticBudget::default();
@@ -454,6 +501,139 @@ mod python_extraction_tests {
         );
     }
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16371: exhaustive inferred classes without proven origin keep external dispatch open"
+    )]
+    fn exhaustive_unproven_external_hint_keeps_the_remainder() {
+        let source = "class A:\n    def foo(self):\n        return 1\n\ndef caller(holder):\n    return holder.other.foo()\n";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("hinted.py", source)
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        crate::engine_tests::prepare_python_resolution(&workspace);
+        activate_python_external_summary(&workspace);
+        let selected_input =
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+                workspace.analyzer(),
+            );
+        assert!(selected_input.snapshot().is_some(), "models activated");
+        let file = project.file("hinted.py");
+        let cancellation = CancellationToken::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("semantic materialization")
+            .available_value()
+            .cloned()
+            .expect("artifact");
+        let call = first_call_in_artifact(&artifact);
+        let row = call
+            .procedure()
+            .semantics()
+            .call_site(call.id())
+            .expect("call");
+        let span = call
+            .procedure()
+            .semantics()
+            .source_mapping(row.source)
+            .expect("mapping")
+            .locator
+            .anchor()
+            .span();
+        let mut observations = Vec::new();
+        for proof in [DispatchHintProof::Proven, DispatchHintProof::Unproven] {
+            let hints = DispatchHints::new(vec![DispatchHintSet::new(
+                DispatchHintCallSiteKey::for_call(call.procedure(), call.id()),
+                vec![DispatchHint::new(
+                    MemberDeclaration::External(ExternalMemberDeclaration::new([
+                        "member.fixture.external.foo".into(),
+                    ])),
+                    ClassIdentity::External {
+                        qualified_name: "fixture.External".into(),
+                        symbol_id: "type.fixture.external".into(),
+                    },
+                    SourceSite {
+                        file: file.clone(),
+                        span,
+                        kind: SourceSiteKind::DeclaredParameter,
+                    },
+                )],
+                true,
+                proof,
+            )]);
+            let provider = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
+                &workspace,
+                selected_input.clone(),
+                hints,
+            );
+            let outcome = provider
+                .resolve_call(
+                    &call,
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .expect("dispatch");
+            let result = outcome.available_value().expect("dispatch answer");
+            let named = result
+                .boundaries()
+                .iter()
+                .find(|boundary| {
+                    boundary
+                        .unmaterialized_external_target()
+                        .is_some_and(|target| {
+                            target.owner_fqn() == "fixture.External" && target.member() == "foo"
+                        })
+                })
+                .expect("hinted external boundary");
+            assert_eq!(
+                named.proof == ProofStatus::Proven,
+                proof == DispatchHintProof::Proven
+            );
+            let original_remainder =
+                |boundary: &brokk_bifrost_analysis::analyzer::semantic::DispatchBoundary| {
+                    boundary.kind == DispatchBoundaryKind::Unresolved
+                        || (heuristic_external_boundary_without_resolver_authority(boundary)
+                            && boundary
+                                .unmaterialized_external_target()
+                                .is_none_or(|target| target.owner_fqn() != "fixture.External"))
+                };
+            if proof == DispatchHintProof::Proven {
+                assert_eq!(
+                    result.coverage(),
+                    CandidateCoverage::Exhaustive,
+                    "{result:#?}"
+                );
+                assert!(
+                    !result.boundaries().iter().any(original_remainder),
+                    "{result:#?}"
+                );
+            } else {
+                assert_eq!(result.coverage(), CandidateCoverage::Open, "{result:#?}");
+                assert!(
+                    result.boundaries().iter().any(original_remainder),
+                    "{result:#?}"
+                );
+            }
+            observations.push(
+                result
+                    .candidates()
+                    .iter()
+                    .map(|candidate| candidate.target().durable_key())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            observations[0], observations[1],
+            "an unproven hint does not widen heuristic workspace candidates"
+        );
+        assert!(
+            observations[1].is_empty(),
+            "the hinted external target excludes heuristic workspace candidates"
+        );
+    }
+
+    #[test]
     fn complete_receiver_hint_does_not_displace_a_resolver_owned_python_external_arm() {
         let source = "import subprocess\n\nclass A:\n    def run(self):\n        return 1\n\ndef caller():\n    return subprocess.run()\n";
         let mut fixture =
@@ -471,9 +651,11 @@ mod python_extraction_tests {
             .cloned()
             .unwrap();
         let call = first_call_in_artifact(&artifact);
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let provider = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             &fixture.analyzer,
-            fixture.analyzer.analyzer().active_semantic_model_snapshot(),
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+                fixture.analyzer.analyzer(),
+            ),
             python_workspace_member_hints(&fixture, &call, "src/imported.py", "A", "run", true),
         );
         let cancellation = CancellationToken::default();
@@ -512,11 +694,14 @@ mod python_extraction_tests {
             "fromstring",
             &["text", "parser"],
         );
-        let snapshot = fixture
-            .analyzer
-            .analyzer()
-            .active_semantic_model_snapshot()
-            .expect("external summary activation publishes a snapshot");
+        let selected_input =
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+                fixture.analyzer.analyzer(),
+            );
+        assert!(
+            selected_input.snapshot().is_some(),
+            "external summary activation publishes a snapshot"
+        );
         let file = ProjectFile::new(fixture.project_root(), "src/xml_call.py");
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();
@@ -531,9 +716,9 @@ mod python_extraction_tests {
             .cloned()
             .expect("semantic artifact");
         let call = first_call_in_artifact(&artifact);
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let provider = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             &fixture.analyzer,
-            Some(snapshot),
+            selected_input,
             DispatchHints::default(),
         );
         let mut budget = SemanticBudget::default();
@@ -578,11 +763,14 @@ mod python_extraction_tests {
             "sanitize",
             &["value"],
         );
-        let snapshot = fixture
-            .analyzer
-            .analyzer()
-            .active_semantic_model_snapshot()
-            .expect("external summary activation publishes a snapshot");
+        let selected_input =
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+                fixture.analyzer.analyzer(),
+            );
+        assert!(
+            selected_input.snapshot().is_some(),
+            "external summary activation publishes a snapshot"
+        );
         let file = ProjectFile::new(fixture.project_root(), "src/sanitize_call.py");
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();
@@ -597,9 +785,9 @@ mod python_extraction_tests {
             .cloned()
             .expect("semantic artifact");
         let call = first_call_in_artifact(&artifact);
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let provider = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             &fixture.analyzer,
-            Some(snapshot),
+            selected_input,
             DispatchHints::default(),
         );
         let outcome = provider
@@ -636,11 +824,14 @@ mod python_extraction_tests {
         let fixture =
             AnalyzerFixture::new_for_language(Language::Python, &[("modeled.py", source)]);
         activate_python_external_summary(&fixture.analyzer);
-        let snapshot = fixture
-            .analyzer
-            .analyzer()
-            .active_semantic_model_snapshot()
-            .expect("external summary activation publishes a snapshot");
+        let selected_input =
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+                fixture.analyzer.analyzer(),
+            );
+        assert!(
+            selected_input.snapshot().is_some(),
+            "external summary activation publishes a snapshot"
+        );
         let file = ProjectFile::new(fixture.project_root(), "modeled.py");
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();
@@ -655,9 +846,9 @@ mod python_extraction_tests {
             .cloned()
             .expect("semantic artifact");
         let call = first_call_in_artifact(&artifact);
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let provider = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
             &fixture.analyzer,
-            Some(snapshot),
+            selected_input,
             python_workspace_member_hints(&fixture, &call, "modeled.py", "A", "foo", true),
         );
         let mut budget = SemanticBudget::default();
@@ -1116,5 +1307,6 @@ pub(super) mod runtime_fixture {
             ),
             "{result:#?}"
         );
+        crate::engine_tests::prepare_python_resolution(&fixture.analyzer);
     }
 }

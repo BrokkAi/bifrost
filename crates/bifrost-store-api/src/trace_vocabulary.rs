@@ -30,7 +30,7 @@ pub enum TraceCandidateRef {
     Intrinsic { name: String },
     /// An exact declaration published by an activated semantic model.
     Modeled {
-        provider: brokk_bifrost_semantic::analyzer::semantic_model::ModelProvider,
+        provider: brokk_bifrost_semantic_api::analyzer::semantic_model::ModelProvider,
         symbol_id: String,
         name: String,
     },
@@ -117,7 +117,7 @@ impl PartialEq for TraceCandidateRef {
 #[cfg(test)]
 mod modeled_identity_tests {
     use super::TraceCandidateRef;
-    use brokk_bifrost_semantic::analyzer::semantic_model::ModelProvider;
+    use brokk_bifrost_semantic_api::analyzer::semantic_model::ModelProvider;
 
     #[test]
     fn identical_symbol_ids_from_distinct_providers_remain_distinct() {

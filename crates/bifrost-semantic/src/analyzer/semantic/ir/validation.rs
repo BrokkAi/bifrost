@@ -152,6 +152,7 @@ impl<'a> IndexedProcedure<'a> {
             }
         }
         for (row, evidence) in parts.evidence_rows.iter().enumerate() {
+            let evidence_id = checked_evidence_id(parts.id, row)?;
             for source in &evidence.sources {
                 if cancellation.is_cancelled() {
                     return Err(SemanticIrError::procedure(
@@ -164,9 +165,7 @@ impl<'a> IndexedProcedure<'a> {
                 {
                     index.construction_steps[3] += 1;
                 }
-                index
-                    .evidence_sources
-                    .insert((EvidenceId::new(row as u32), *source));
+                index.evidence_sources.insert((evidence_id, *source));
             }
         }
         Ok(index)
@@ -187,6 +186,34 @@ impl<'a> IndexedProcedure<'a> {
             _ => false,
         }
     }
+}
+
+fn checked_evidence_id(procedure: ProcedureId, row: usize) -> Result<EvidenceId, SemanticIrError> {
+    EvidenceId::try_from_index(row).map_err(|error| {
+        SemanticIrError::procedure(
+            procedure,
+            SemanticIrErrorKind::ResourceLimit,
+            error.to_string(),
+        )
+    })
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn evidence_index_overflow_is_a_typed_stop() {
+    use crate::analyzer::semantic::ir::artifact::SemanticArtifactBuildError;
+    let procedure = ProcedureId::new(0);
+    assert_eq!(
+        checked_evidence_id(procedure, u32::MAX as usize)
+            .unwrap()
+            .get(),
+        u32::MAX
+    );
+    let error = checked_evidence_id(procedure, u32::MAX as usize + 1).unwrap_err();
+    assert!(matches!(
+        SemanticArtifactBuildError::from(error),
+        SemanticArtifactBuildError::IndexOverflow(_)
+    ));
 }
 
 #[derive(Default)]
@@ -260,7 +287,6 @@ type AsyncSuspendIndex = HashMap<ProgramPointId, (ControlContinuation, ControlCo
 #[derive(Default)]
 struct GapIndex {
     facts: HashMap<(ProgramPointId, SemanticGapSubject, SemanticCapability), GapFact>,
-    subjects: HashSet<(SemanticGapSubject, SemanticCapability)>,
 }
 
 struct GapFact {
@@ -281,7 +307,7 @@ impl GapIndex {
             GapFact {
                 id: gap.id,
                 kind: gap.kind,
-                detail: gap.detail.clone(),
+                detail: gap.detail.as_ref().into(),
             },
         ) {
             return Err(SemanticIrError::procedure(
@@ -298,7 +324,6 @@ impl GapIndex {
                 ),
             ));
         }
-        self.subjects.insert((gap.subject, gap.capability));
         Ok(())
     }
 
@@ -311,10 +336,6 @@ impl GapIndex {
         self.facts
             .get(&(point, subject, capability))
             .map(|fact| fact.kind)
-    }
-
-    fn has_subject(&self, subject: SemanticGapSubject, capability: SemanticCapability) -> bool {
-        self.subjects.contains(&(subject, capability))
     }
 }
 
@@ -345,6 +366,219 @@ pub(super) fn measure_artifact_work(
     }
 
     (work, work.conservative_add(guarded))
+}
+
+/// Procedure-local validation and freeze scratch, derived from the same row
+/// census as artifact admission. Each table is bounded by the rows that can
+/// insert into it; old and new hash backings can overlap during growth.
+pub(super) fn validation_scratch_bytes(work: SemanticWork) -> u64 {
+    use crate::analyzer::semantic::construction_memory::{
+        capacity_bytes, hash_capacity_bytes, hash_growth_bytes,
+    };
+    use std::mem::size_of;
+
+    fn table<T>(count: usize) -> u64 {
+        if count == 0 {
+            return 0;
+        }
+        hash_growth_bytes(size_of::<T>(), 0, 0, count)
+            .saturating_add(hash_capacity_bytes(size_of::<T>(), count))
+    }
+    let mut bytes = 0_u64;
+    macro_rules! add_table {
+        ($entry:ty, $count:expr) => {
+            bytes = bytes.saturating_add(table::<$entry>($count));
+        };
+    }
+    // IndexedProcedure's loads, gaps, moves and evidence sources.
+    add_table!((ProgramPointId, MemoryLocationId), work.events);
+    add_table!(ProgramPointId, work.events);
+    add_table!(ValueId, work.events);
+    add_table!((ProgramPointId, ValueId), work.gaps);
+    add_table!((ProgramPointId, ValueId, ValueId), work.nested_entries);
+    add_table!((EvidenceId, SourceMappingId), work.nested_entries);
+    // ControlEdgeIndex, the gap index, and the candidate-gap set.
+    add_table!(
+        (
+            ProgramPointId,
+            ProgramPointId,
+            ControlEdgeKind,
+            SourceMappingId,
+            EvidenceId
+        ),
+        work.control_edges
+    );
+    add_table!(
+        (ProgramPointId, ProgramPointId, ControlEdgeKind),
+        work.control_edges
+    );
+    add_table!(
+        ((ProgramPointId, ControlEdgeKind), usize),
+        work.control_edges
+    );
+    add_table!((ProgramPointId, usize), work.control_edges);
+    add_table!(
+        (
+            (ProgramPointId, SemanticGapSubject, SemanticCapability),
+            GapFact
+        ),
+        work.gaps
+    );
+    add_table!((SemanticGapSubject, SemanticCapability), work.gaps);
+    add_table!(
+        (
+            ProgramPointId,
+            SemanticCapability,
+            EvidenceId,
+            SourceMappingId,
+            &str
+        ),
+        work.gaps
+    );
+    // Value parameters, duplicate-value ordinals and capture consistency.
+    add_table!((u32, FormalMultiplicity), work.values);
+    add_table!(u32, work.values);
+    add_table!(((&SemanticLocator, &str), usize), work.values);
+    add_table!(((&SemanticLocator, &str), usize), work.values);
+    add_table!(
+        (
+            ProgramPointId,
+            ValueId,
+            ValueId,
+            ProcedureId,
+            MemoryLocationId
+        ),
+        work.captures
+    );
+    add_table!(
+        ((ProcedureId, MemoryLocationId), CaptureMode),
+        work.captures
+    );
+    // Local validation sets, including the largest candidate list in one row.
+    add_table!(SemanticGapId, work.nested_entries);
+    add_table!(&CallableTarget, work.nested_entries);
+    add_table!(ValueId, work.nested_entries);
+    add_table!(
+        (ProgramPointId, ValueId, AllocationId, ProcedureId),
+        work.events
+    );
+    add_table!(
+        (ProgramPointId, (ControlContinuation, ControlContinuation)),
+        work.events
+    );
+    add_table!(
+        ((ProgramPointId, AsyncResumeKind), Vec<ProgramPointId>),
+        work.events
+    );
+    // Freeze builds call-phase maps from callees, returns and thrown values.
+    let phases = if work.call_sites == 0 {
+        0
+    } else {
+        work.call_sites
+            .saturating_mul(2)
+            .saturating_add(work.nested_entries)
+    };
+    add_table!((ValueId, Vec<ProgramPointId>), phases);
+    add_table!((ValueId, ProgramPointId), phases);
+    add_table!(((ValueId, ProgramPointId), Vec<CallSiteId>), phases);
+
+    // Dense membership and event counters, plus nested vector payloads.
+    let dense_rows = work
+        .program_points
+        .saturating_add(work.allocations)
+        .saturating_add(work.captures)
+        .saturating_add(work.call_sites.saturating_mul(3))
+        .saturating_add(work.gaps)
+        .saturating_add(work.control_edges)
+        .saturating_add(work.events)
+        .saturating_add(work.nested_entries)
+        .saturating_add(work.procedures);
+    bytes
+        .saturating_add(capacity_bytes(
+            size_of::<[usize; 2]>(),
+            dense_rows.saturating_mul(4),
+        ))
+        // Gap and capture validation clone owned detail strings.
+        .saturating_add((work.owned_text_bytes as u64).saturating_mul(4))
+        .saturating_add(
+            (work.gaps.saturating_add(work.captures) as u64)
+                .saturating_mul(crate::analyzer::semantic::retained_weight::heap(1)),
+        )
+        // Per-key vectors in the resume and call indexes have separate backing.
+        .saturating_add(
+            (work.events.saturating_add(phases) as u64)
+                .saturating_mul(crate::analyzer::semantic::retained_weight::heap(1)),
+        )
+}
+
+/// The locator and capture indexes live across every individual procedure's
+/// validation. Procedure-local scratch is sized separately at its maximum.
+pub(super) fn artifact_validation_scratch_bytes(work: SemanticWork) -> u64 {
+    use crate::analyzer::semantic::construction_memory::{capacity_bytes, hash_growth_bytes};
+    use std::mem::size_of;
+    hash_growth_bytes(
+        size_of::<(SemanticLocator, ProcedureId)>(),
+        0,
+        0,
+        work.procedures,
+    )
+    .saturating_mul(2)
+    .saturating_add(
+        hash_growth_bytes(
+            size_of::<(ProcedureId, MemoryLocationId)>(),
+            0,
+            0,
+            work.captures,
+        )
+        .saturating_mul(2),
+    )
+    .saturating_add(
+        hash_growth_bytes(
+            size_of::<(ProcedureId, Vec<ProcedureId>)>(),
+            0,
+            0,
+            work.procedures,
+        )
+        .saturating_mul(2),
+    )
+    .saturating_add(capacity_bytes(
+        size_of::<ProcedureValidation<'_>>() + size_of::<usize>() + size_of::<u8>(),
+        work.procedures.saturating_mul(4),
+    ))
+    .saturating_add(capacity_bytes(
+        size_of::<ProcedureId>(),
+        work.procedures.saturating_mul(4),
+    ))
+    .saturating_add(
+        (work.procedures as u64)
+            .saturating_mul(crate::analyzer::semantic::retained_weight::heap(1)),
+    )
+}
+
+// This reservation exists only on the failure-only contained path. Healthy
+// construction and stored hydration retain the original reservation formula.
+pub(super) fn containment_scratch_bytes(work: SemanticWork) -> u64 {
+    use crate::analyzer::semantic::construction_memory::{capacity_bytes, hash_growth_bytes};
+    use std::mem::size_of;
+    0_u64
+        .saturating_add(capacity_bytes(
+            size_of::<CaptureInterfaceFact>(),
+            work.captures
+                .saturating_add(work.memory_locations)
+                .saturating_mul(2),
+        ))
+        .saturating_add(capacity_bytes(
+            size_of::<super::artifact::ProcedureHeader>()
+                + size_of::<SemanticWork>() * 2
+                + size_of::<Vec<ProcedureId>>(),
+            work.procedures.saturating_mul(4),
+        ))
+        .saturating_add(hash_growth_bytes(
+            size_of::<SemanticGapSubject>(),
+            0,
+            0,
+            work.gaps,
+        ))
 }
 
 fn account_target_resolution(resolution: &CallableTargetResolution, work: &mut SemanticWork) {
@@ -411,12 +645,165 @@ fn account_text(text: &str, work: &mut SemanticWork) {
     work.owned_text_bytes = work.owned_text_bytes.saturating_add(text.len());
 }
 
+#[derive(Debug)]
+pub(super) enum CaptureInterfaceFact {
+    Slot {
+        owner: ProcedureId,
+        parent: ProcedureId,
+        location: MemoryLocationId,
+        has_binding: bool,
+        has_gap: bool,
+        source: Option<SemanticLocator>,
+    },
+    Destination {
+        owner: ProcedureId,
+        target: ProcedureId,
+        capture: CaptureId,
+        destination: MemoryLocationId,
+        destination_parent: Option<ProcedureId>,
+    },
+}
+
+pub(super) struct ArtifactValidation {
+    pub errors: Vec<Option<SemanticIrError>>,
+    pub interfaces: Vec<CaptureInterfaceFact>,
+}
+
+impl CaptureInterfaceFact {
+    pub(super) fn edge(&self) -> (ProcedureId, ProcedureId) {
+        match self {
+            Self::Slot { owner, parent, .. } => (*parent, *owner),
+            Self::Destination { owner, target, .. } => (*target, *owner),
+        }
+    }
+
+    pub(super) fn validate(
+        &self,
+        failed: impl Fn(ProcedureId) -> bool,
+    ) -> Result<(), SemanticIrError> {
+        let (neighbor, dependent) = self.edge();
+        if failed(neighbor) || failed(dependent) {
+            return Ok(());
+        }
+        match self {
+            Self::Slot {
+                owner,
+                location,
+                has_binding,
+                has_gap,
+                source,
+                ..
+            } if !has_binding && !has_gap => {
+                let error = SemanticIrError::procedure(
+                    *owner,
+                    SemanticIrErrorKind::CaptureContract,
+                    format!(
+                        "capture location {} has no lexical-parent binding or explicit capture gap",
+                        location
+                    ),
+                );
+                Err(match source {
+                    Some(locator) => error.at_source(locator),
+                    None => error,
+                })
+            }
+            Self::Destination {
+                owner,
+                target,
+                capture,
+                destination,
+                destination_parent,
+            } if *destination_parent != Some(*owner) => Err(SemanticIrError::procedure(
+                *owner,
+                SemanticIrErrorKind::CaptureContract,
+                format!(
+                    "capture {} destination {} in procedure {} is not a capture slot for lexical parent {}",
+                    capture, destination, target, owner
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn visit_capture_interfaces(
+    context: &[ProcedureValidation<'_>],
+    captures: &CaptureDestinationIndex,
+    procedure: &ProcedureSemanticsParts,
+    mut visit: impl FnMut(CaptureInterfaceFact) -> Result<(), SemanticIrError>,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Result<(), SemanticIrError> {
+    let check_cancel = |index: usize| {
+        if index.is_multiple_of(256) && cancellation.is_cancelled() {
+            Err(SemanticIrError::artifact(
+                SemanticIrErrorKind::Cancelled,
+                "semantic validation cancelled",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let mut gap_subjects = None;
+    for (index, location) in procedure.memory_locations.iter().enumerate() {
+        check_cancel(index)?;
+        if let MemoryLocationKind::Capture { lexical_parent, .. } = &location.kind {
+            let has_binding = captures.contains(&(procedure.id, location.id));
+            let has_gap = if has_binding {
+                false
+            } else {
+                if gap_subjects.is_none() {
+                    let mut subjects = HashSet::default();
+                    for (index, gap) in procedure.gaps.iter().enumerate() {
+                        check_cancel(index)?;
+                        if gap.capability == SemanticCapability::Captures {
+                            subjects.insert(gap.subject);
+                        }
+                    }
+                    gap_subjects = Some(subjects);
+                }
+                gap_subjects
+                    .as_ref()
+                    .expect("capture gap index was initialized")
+                    .contains(&SemanticGapSubject::MemoryLocation(location.id))
+            };
+            visit(CaptureInterfaceFact::Slot {
+                owner: procedure.id,
+                parent: *lexical_parent,
+                location: location.id,
+                has_binding,
+                has_gap,
+                source: procedure
+                    .source_mappings
+                    .get(location.source.index())
+                    .map(|mapping| mapping.locator.clone()),
+            })?;
+        }
+    }
+    for (index, capture) in procedure.captures.iter().enumerate() {
+        check_cancel(index)?;
+        let kind =
+            &context[capture.target.index()].memory_locations[capture.destination.index()].kind;
+        let destination_parent = match kind {
+            MemoryLocationKind::Capture { lexical_parent, .. } => Some(*lexical_parent),
+            _ => None,
+        };
+        visit(CaptureInterfaceFact::Destination {
+            owner: procedure.id,
+            target: capture.target,
+            capture: capture.id,
+            destination: capture.destination,
+            destination_parent,
+        })?;
+    }
+    Ok(())
+}
+
 pub(in crate::analyzer::semantic::ir) fn validate_artifact(
     key: &SemanticArtifactKey,
     capabilities: &SemanticCapabilities,
     procedures: &[ProcedureSemanticsParts],
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-) -> Result<(), SemanticIrError> {
+) -> Result<ArtifactValidation, SemanticIrError> {
     validate_artifact_rows(key, capabilities, procedures, cancellation)
         .map_err(|error| error.at_procedure_source(procedures))
 }
@@ -426,7 +813,449 @@ fn validate_artifact_rows(
     capabilities: &SemanticCapabilities,
     procedures: &[ProcedureSemanticsParts],
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Result<ArtifactValidation, SemanticIrError> {
+    let (locators, capture_destinations, context) =
+        prepare_artifact_validation(key, capabilities, procedures, cancellation)?;
+    let mut errors = Vec::with_capacity(procedures.len());
+    for procedure in procedures {
+        if cancellation.is_cancelled() {
+            return Err(SemanticIrError::artifact(
+                SemanticIrErrorKind::Cancelled,
+                "semantic validation cancelled",
+            ));
+        }
+        let result = validate_local_part(
+            key,
+            capabilities,
+            &context,
+            &locators,
+            procedure,
+            cancellation,
+        );
+        match result {
+            Ok(()) => errors.push(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    SemanticIrErrorKind::Cancelled | SemanticIrErrorKind::ResourceLimit
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(error) => errors.push(Some(error.at_procedure_source(procedures))),
+        }
+    }
+    let mut interfaces = Vec::new();
+    for procedure in procedures {
+        visit_capture_interfaces(
+            &context,
+            &capture_destinations,
+            procedure,
+            |fact| {
+                interfaces.push(fact);
+                Ok(())
+            },
+            cancellation,
+        )?;
+        if let Some((alternate, _)) = procedure.candidate_macro_alternate_parts() {
+            visit_capture_interfaces(
+                &context,
+                &capture_destinations,
+                alternate,
+                |fact| {
+                    interfaces.push(fact);
+                    Ok(())
+                },
+                cancellation,
+            )?;
+        }
+    }
+    Ok(ArtifactValidation { errors, interfaces })
+}
+
+// Shared artifact-wide preflight: all raw references are checked before local indexes.
+fn prepare_artifact_validation<'a>(
+    key: &SemanticArtifactKey,
+    capabilities: &SemanticCapabilities,
+    procedures: &'a [ProcedureSemanticsParts],
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Result<
+    (
+        ProcedureLocatorIndex,
+        CaptureDestinationIndex,
+        Vec<ProcedureValidation<'a>>,
+    ),
+    SemanticIrError,
+> {
+    let locators = validate_artifact_headers(key, capabilities, procedures, cancellation)?;
+    let capture_destinations = procedures
+        .iter()
+        .flat_map(|procedure| {
+            procedure
+                .captures
+                .iter()
+                .map(|capture| (capture.target, capture.destination))
+        })
+        .collect();
+    let context = procedures
+        .iter()
+        .map(|procedure| ProcedureValidation {
+            id: procedure.id,
+            locator: &procedure.locator,
+            lexical_parent: procedure.lexical_parent,
+            memory_locations: &procedure.memory_locations,
+        })
+        .collect::<Vec<_>>();
+    for procedure in procedures {
+        validate_foreign_preflight(key, &context, &locators, procedure, cancellation)?;
+        if let Some((alternate, _)) = procedure.candidate_macro_alternate_parts() {
+            if alternate.id != procedure.id {
+                return Err(SemanticIrError::procedure(
+                    procedure.id,
+                    SemanticIrErrorKind::DenseId,
+                    "candidate alternate procedure id differs from its owner",
+                ));
+            }
+            validate_foreign_preflight(key, &context, &locators, alternate, cancellation)?;
+        }
+    }
+    Ok((locators, capture_destinations, context))
+}
+
+fn validate_local_part(
+    key: &SemanticArtifactKey,
+    capabilities: &SemanticCapabilities,
+    context: &[ProcedureValidation<'_>],
+    locators: &ProcedureLocatorIndex,
+    procedure: &ProcedureSemanticsParts,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> Result<(), SemanticIrError> {
+    validate_procedure(
+        key,
+        capabilities,
+        context,
+        locators,
+        procedure,
+        cancellation,
+    )?;
+    if let Some((alternate, _)) = procedure.candidate_macro_alternate_parts() {
+        validate_procedure(
+            key,
+            capabilities,
+            context,
+            locators,
+            alternate,
+            cancellation,
+        )?;
+    }
+    Ok(())
+}
+
+/// Validate a fully available artifact without allocating failure snapshots.
+pub(super) fn validate_artifact_fully(
+    key: &SemanticArtifactKey,
+    capabilities: &SemanticCapabilities,
+    procedures: &[ProcedureSemanticsParts],
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Result<(), SemanticIrError> {
+    (|| {
+        let (locators, captures, context) =
+            prepare_artifact_validation(key, capabilities, procedures, cancellation)?;
+        for procedure in procedures {
+            if cancellation.is_cancelled() {
+                return Err(SemanticIrError::artifact(
+                    SemanticIrErrorKind::Cancelled,
+                    "semantic validation cancelled",
+                ));
+            }
+            validate_local_part(
+                key,
+                capabilities,
+                &context,
+                &locators,
+                procedure,
+                cancellation,
+            )?;
+        }
+        for procedure in procedures {
+            visit_capture_interfaces(
+                &context,
+                &captures,
+                procedure,
+                |fact| fact.validate(|_| false),
+                cancellation,
+            )?;
+            if let Some((alternate, _)) = procedure.candidate_macro_alternate_parts() {
+                visit_capture_interfaces(
+                    &context,
+                    &captures,
+                    alternate,
+                    |fact| fact.validate(|_| false),
+                    cancellation,
+                )?;
+            }
+        }
+        Ok(())
+    })()
+    .map_err(|error: SemanticIrError| error.at_procedure_source(procedures))
+}
+
+// The header pass establishes dense IDs and the parent forest before any body
+// or cross-procedure table is indexed. Additional foreign-reference preflight
+// belongs here when validation is split into contained procedure stages.
+// Inspect raw foreign references before any local indexes are built. Base target
+// tables also govern candidate alternates, as in ordinary validation.
+fn validate_foreign_preflight(
+    key: &SemanticArtifactKey,
+    procedures: &[ProcedureValidation<'_>],
+    locators: &ProcedureLocatorIndex,
+    parts: &ProcedureSemanticsParts,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Result<(), SemanticIrError> {
+    let id = parts.id;
+    macro_rules! check_cancel {
+        ($index:expr) => {
+            if $index.is_multiple_of(256) && cancellation.is_cancelled() {
+                return Err(SemanticIrError::artifact(
+                    SemanticIrErrorKind::Cancelled,
+                    "semantic validation cancelled",
+                ));
+            }
+        };
+    }
+    check_cancel!(0_usize);
+    let check_place = |place: &SemanticPlace, context: &str| {
+        if let SemanticPlace::LocalBinding(locator) = place {
+            validate_locator_scope(key, id, context, locator)?;
+        }
+        Ok(())
+    };
+    let check_targets = |targets: &CallableTargetResolution, context: &str| {
+        for (index, target) in targets.candidates().iter().enumerate() {
+            check_cancel!(index);
+            validate_foreign_target(id, procedures, locators, target, context)?;
+        }
+        Ok(())
+    };
+    ensure_source(id, parts.source, parts.source_mappings.len(), "procedure")?;
+    let mapping = &parts.source_mappings[parts.source.index()];
+    if mapping.id != parts.source {
+        return Err(SemanticIrError::procedure(
+            id,
+            SemanticIrErrorKind::DenseId,
+            format!(
+                "source_mappings row {} carries id {}; expected {}",
+                parts.source.index(),
+                mapping.id,
+                parts.source.index()
+            ),
+        ));
+    }
+    for (index, mapping) in parts.source_mappings.iter().enumerate() {
+        check_cancel!(index);
+        validate_locator_scope(key, id, "source mapping", &mapping.locator)?;
+        if let Some(identity) = mapping.ast_identity
+            && identity.content() != key.revision().content()
+        {
+            return Err(SemanticIrError::procedure(
+                id,
+                SemanticIrErrorKind::SourceScope,
+                format!(
+                    "source mapping {} structural identity belongs to content {}, expected artifact revision content {}",
+                    mapping.id,
+                    identity.content(),
+                    key.revision().content()
+                ),
+            ));
+        }
+    }
+    for (index, location) in parts.memory_locations.iter().enumerate() {
+        check_cancel!(index);
+        if let MemoryLocationKind::Capture { lexical_parent, .. } = &location.kind {
+            ensure_index(
+                id,
+                "capture-slot lexical parent",
+                lexical_parent.index(),
+                procedures.len(),
+            )?;
+            if parts.lexical_parent != Some(*lexical_parent) {
+                return Err(SemanticIrError::procedure(
+                    id,
+                    SemanticIrErrorKind::CaptureContract,
+                    format!(
+                        "capture location {} names procedure {} as lexical parent, but procedure {} has parent {:?}",
+                        location.id, lexical_parent, id, parts.lexical_parent
+                    ),
+                ));
+            }
+        }
+    }
+    for (index, capture) in parts.captures.iter().enumerate() {
+        check_cancel!(index);
+        ensure_index(
+            id,
+            "capture target procedure",
+            capture.target.index(),
+            procedures.len(),
+        )?;
+        let target = &procedures[capture.target.index()];
+        if target.lexical_parent != Some(id) {
+            return Err(SemanticIrError::procedure(
+                id,
+                SemanticIrErrorKind::CaptureContract,
+                format!(
+                    "capture {} targets procedure {}, which is not a lexical child",
+                    capture.id, capture.target
+                ),
+            ));
+        }
+        if capture.destination.index() >= target.memory_locations.len() {
+            return Err(SemanticIrError::procedure(
+                id,
+                SemanticIrErrorKind::CaptureContract,
+                format!(
+                    "capture {} destination {} is outside target procedure {} memory-location table of length {}; creator-local locations cannot be used here",
+                    capture.id,
+                    capture.destination,
+                    capture.target,
+                    target.memory_locations.len()
+                ),
+            ));
+        }
+    }
+    for (index, call) in parts.call_sites.iter().enumerate() {
+        check_cancel!(index);
+        check_targets(&call.declared_targets, "call site declared target")?;
+        if let Some(place) = call
+            .member_selection
+            .as_ref()
+            .and_then(|selection| selection.receiver_place.as_ref())
+        {
+            check_place(place, "member selection receiver place")?;
+        }
+    }
+    for (index, fact) in parts.drops.iter().enumerate() {
+        check_cancel!(index);
+        check_place(&fact.place, "drop place")?;
+        if let DropBehavior::Destructor(targets) = &fact.behavior {
+            check_targets(targets, "drop destructor target")?;
+        }
+    }
+    for (index, fact) in parts.move_outs.iter().enumerate() {
+        check_cancel!(index);
+        check_place(&fact.place, "move-out place")?;
+    }
+    for (index, fact) in parts.scope_ends.iter().enumerate() {
+        check_cancel!(index);
+        check_place(&fact.place, "scope-end place")?;
+    }
+    for (index, origin) in parts.pointer_origins.iter().enumerate() {
+        check_cancel!(index);
+        if let PointerOriginKind::StackPlace { place } = &origin.kind {
+            check_place(place, "stack pointer origin place")?;
+        }
+    }
+    for (index, fact) in parts.incomplete_facts.iter().enumerate() {
+        check_cancel!(index);
+        if let SemanticIncompleteSubject::Place(place) = &fact.subject {
+            check_place(place, "incomplete-fact place")?;
+        }
+    }
+    for (index, node) in parts.cleanup_chains.nodes().iter().enumerate() {
+        check_cancel!(index);
+        use crate::analyzer::semantic::cfg::ScopeCleanupAction;
+        for (index, entry) in node.actions.iter().enumerate() {
+            check_cancel!(index);
+            match &entry.action {
+                ScopeCleanupAction::Drop {
+                    place, behavior, ..
+                } => {
+                    check_place(place, "cleanup action place")?;
+                    if let DropBehavior::Destructor(targets) = behavior {
+                        check_targets(targets, "drop destructor target")?;
+                    }
+                }
+                ScopeCleanupAction::ScopeEnd { place, .. } => {
+                    check_place(place, "cleanup action place")?
+                }
+            }
+        }
+        for (index, owner) in node.owners.iter().enumerate() {
+            check_cancel!(index);
+            check_place(&owner.place, "cleanup owner place")?;
+        }
+    }
+    for point in &parts.points {
+        if cancellation.is_cancelled() {
+            return Err(SemanticIrError::artifact(
+                SemanticIrErrorKind::Cancelled,
+                "semantic validation cancelled",
+            ));
+        }
+        for (index, event) in point.events.iter().enumerate() {
+            check_cancel!(index);
+            match &event.effect {
+                SemanticEffect::AggregateInitializer { selector, .. } => {
+                    validate_locator_scope(key, id, "aggregate initializer selector", selector)?
+                }
+                SemanticEffect::CallableCreation { callable, .. }
+                | SemanticEffect::CallableReference { callable, .. } => {
+                    check_targets(&callable.targets, "callable target")?;
+                    if matches!(&event.effect, SemanticEffect::CallableCreation { .. }) {
+                        if callable.targets.candidates().len() > 1 {
+                            return Err(SemanticIrError::procedure(
+                                id,
+                                SemanticIrErrorKind::CallableContract,
+                                "callable creation cannot identify more than one nested executable body",
+                            ));
+                        }
+                        for target in callable.targets.candidates() {
+                            match target {
+                                CallableTarget::Local(target)
+                                    if procedures[target.index()].lexical_parent == Some(id) => {}
+                                CallableTarget::Local(target) => {
+                                    return Err(SemanticIrError::procedure(
+                                        id,
+                                        SemanticIrErrorKind::CallableContract,
+                                        format!(
+                                            "callable creation targets procedure {}, which is not a lexical child",
+                                            target
+                                        ),
+                                    ));
+                                }
+                                CallableTarget::Unmaterialized(locator)
+                                    if is_direct_lexical_child(&parts.locator, locator) => {}
+                                CallableTarget::Unmaterialized(_) => {
+                                    return Err(SemanticIrError::procedure(
+                                        id,
+                                        SemanticIrErrorKind::CallableContract,
+                                        "unmaterialized callable creation target is not a direct lexical child",
+                                    ));
+                                }
+                                CallableTarget::External(_) | CallableTarget::Artifact(_) => {
+                                    return Err(SemanticIrError::procedure(
+                                        id,
+                                        SemanticIrErrorKind::CallableContract,
+                                        "callable creation must target a separate lexical-child procedure; existing declarations are callable references",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_artifact_headers(
+    key: &SemanticArtifactKey,
+    capabilities: &SemanticCapabilities,
+    procedures: &[ProcedureSemanticsParts],
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Result<HashMap<SemanticLocator, ProcedureId>, SemanticIrError> {
     if cancellation.is_cancelled() {
         return Err(SemanticIrError::artifact(
             SemanticIrErrorKind::Cancelled,
@@ -500,53 +1329,7 @@ fn validate_artifact_rows(
     }
 
     validate_parent_forest(procedures)?;
-    let capture_destinations = procedures
-        .iter()
-        .flat_map(|procedure| {
-            procedure
-                .captures
-                .iter()
-                .map(|capture| (capture.target, capture.destination))
-        })
-        .collect();
-    let context = procedures
-        .iter()
-        .map(|procedure| ProcedureValidation {
-            id: procedure.id,
-            locator: &procedure.locator,
-            lexical_parent: procedure.lexical_parent,
-            memory_locations: &procedure.memory_locations,
-        })
-        .collect::<Vec<_>>();
-    for procedure in procedures {
-        if cancellation.is_cancelled() {
-            return Err(SemanticIrError::artifact(
-                SemanticIrErrorKind::Cancelled,
-                "semantic validation cancelled",
-            ));
-        }
-        validate_procedure(
-            key,
-            capabilities,
-            &context,
-            &locators,
-            procedure,
-            &capture_destinations,
-            cancellation,
-        )?;
-        if let Some(alternate) = &procedure.candidate_alternate {
-            validate_procedure(
-                key,
-                capabilities,
-                &context,
-                &locators,
-                &alternate.parts,
-                &capture_destinations,
-                cancellation,
-            )?;
-        }
-    }
-    Ok(())
+    Ok(locators)
 }
 
 fn validate_locator_scope(
@@ -620,6 +1403,9 @@ pub(super) fn validate_ownership_projection(
     target: &ProcedureSemanticsParts,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> Result<(), SemanticIrError> {
+    if let Some((_, cause)) = base.unavailable_slots().next() {
+        return Err(cause.failure.as_ref().clone());
+    }
     let Some(original) = base.procedure(target.id) else {
         return Err(SemanticIrError::procedure(
             target.id,
@@ -634,41 +1420,77 @@ pub(super) fn validate_ownership_projection(
             "ownership projection changed target topology",
         ));
     }
-    let procedures = base
-        .procedures()
-        .iter()
-        .map(|procedure| ProcedureValidation {
-            id: procedure.id(),
-            locator: procedure.locator(),
-            lexical_parent: procedure.lexical_parent(),
-            memory_locations: procedure.memory_locations(),
+    FrozenBaseContext::new(base).validate(target, cancellation)
+}
+
+/// The validation context of an already frozen base artifact, built once so
+/// that every alternate attached to it is checked against the same tables.
+pub(super) struct FrozenBaseContext<'a> {
+    base: &'a super::artifact::SemanticArtifact,
+    procedures: Vec<ProcedureValidation<'a>>,
+    locators: ProcedureLocatorIndex,
+    captures: CaptureDestinationIndex,
+}
+
+impl<'a> FrozenBaseContext<'a> {
+    pub(super) fn new(base: &'a super::artifact::SemanticArtifact) -> Self {
+        let procedures = base
+            .procedures()
+            .iter()
+            .map(|procedure| ProcedureValidation {
+                id: procedure.id(),
+                locator: procedure.locator(),
+                lexical_parent: procedure.lexical_parent(),
+                memory_locations: procedure.memory_locations(),
+            })
+            .collect::<Vec<_>>();
+        let locators = base
+            .procedures()
+            .iter()
+            .map(|procedure| (procedure.locator().clone(), procedure.id()))
+            .collect();
+        let captures = base
+            .procedures()
+            .iter()
+            .flat_map(|procedure| {
+                procedure
+                    .captures()
+                    .iter()
+                    .map(|capture| (capture.target, capture.destination))
+            })
+            .collect();
+        Self {
+            base,
+            procedures,
+            locators,
+            captures,
+        }
+    }
+
+    pub(super) fn validate(
+        &self,
+        target: &ProcedureSemanticsParts,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<(), SemanticIrError> {
+        validate_procedure(
+            self.base.key(),
+            self.base.capabilities(),
+            &self.procedures,
+            &self.locators,
+            target,
+            cancellation,
+        )
+        .and_then(|()| {
+            visit_capture_interfaces(
+                &self.procedures,
+                &self.captures,
+                target,
+                |fact| fact.validate(|_| false),
+                cancellation,
+            )
         })
-        .collect::<Vec<_>>();
-    let locators = base
-        .procedures()
-        .iter()
-        .map(|procedure| (procedure.locator().clone(), procedure.id()))
-        .collect();
-    let captures = base
-        .procedures()
-        .iter()
-        .flat_map(|procedure| {
-            procedure
-                .captures()
-                .iter()
-                .map(|capture| (capture.target, capture.destination))
-        })
-        .collect();
-    validate_procedure(
-        base.key(),
-        base.capabilities(),
-        &procedures,
-        &locators,
-        target,
-        &captures,
-        cancellation,
-    )
-    .map_err(|error| error.at_source(&target.locator))
+        .map_err(|error| error.at_source(&target.locator))
+    }
 }
 
 fn validate_procedure(
@@ -677,7 +1499,6 @@ fn validate_procedure(
     procedures: &[ProcedureValidation<'_>],
     procedure_locators: &ProcedureLocatorIndex,
     procedure: &ProcedureSemanticsParts,
-    capture_destinations: &CaptureDestinationIndex,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> Result<(), SemanticIrError> {
     let id = procedure.id;
@@ -820,7 +1641,12 @@ fn validate_procedure(
         }
         if gap.discharge == SemanticGapDischarge::DataDependency
             && (!matches!(gap.subject, SemanticGapSubject::Value(_))
-                || gap.capability != SemanticCapability::Calls)
+                || !matches!(
+                    gap.capability,
+                    SemanticCapability::Calls
+                        | SemanticCapability::Values
+                        | SemanticCapability::LocalFlow
+                ))
         {
             return Err(SemanticIrError::procedure(
                 id,
@@ -1212,13 +2038,7 @@ fn validate_procedure(
     }
 
     for location in &procedure.memory_locations {
-        validate_memory_location(
-            procedures,
-            procedure,
-            location,
-            capture_destinations,
-            &gap_index,
-        )?;
+        validate_memory_location(procedures, procedure, location)?;
         require_capability(
             id,
             capabilities,
@@ -1248,6 +2068,14 @@ fn validate_procedure(
     }
     validate_capture_consistency(procedure)?;
 
+    crate::analyzer::semantic::validate_certified_indexed_writes(procedure).map_err(|reason| {
+        SemanticIrError::procedure(id, SemanticIrErrorKind::MemoryContract, reason.to_string())
+    })?;
+
+    crate::analyzer::semantic::validate_call_dispositions(procedure).map_err(|reason| {
+        SemanticIrError::procedure(id, SemanticIrErrorKind::CallContract, reason.to_string())
+    })?;
+
     for call_site in &procedure.call_sites {
         validate_metadata(
             id,
@@ -1271,6 +2099,22 @@ fn validate_procedure(
             if let Some(place) = &selection.receiver_place {
                 validate_semantic_place(key, procedure, place, "member selection receiver place")?;
             }
+        }
+        if call_site
+            .arguments
+            .iter()
+            .filter(|argument| matches!(argument.expansion, CallArgumentExpansion::LastFormal))
+            .count()
+            > 1
+        {
+            return Err(SemanticIrError::procedure(
+                id,
+                SemanticIrErrorKind::CallContract,
+                format!(
+                    "call site {} has multiple last-formal arguments",
+                    call_site.id
+                ),
+            ));
         }
         for argument in &call_site.arguments {
             if argument.keyword.is_some()
@@ -2397,8 +3241,6 @@ fn validate_memory_location(
     procedures: &[ProcedureValidation<'_>],
     procedure: &ProcedureSemanticsParts,
     location: &MemoryLocation,
-    capture_destinations: &CaptureDestinationIndex,
-    gaps: &GapIndex,
 ) -> Result<(), SemanticIrError> {
     let id = procedure.id;
     match &location.kind {
@@ -2468,27 +3310,6 @@ fn validate_memory_location(
                         location.id, lexical_parent, id, procedure.lexical_parent
                     ),
                 ));
-            }
-            let has_binding = capture_destinations.contains(&(id, location.id));
-            let has_gap = gaps.has_subject(
-                SemanticGapSubject::MemoryLocation(location.id),
-                SemanticCapability::Captures,
-            );
-            if !has_binding && !has_gap {
-                let error = SemanticIrError::procedure(
-                    id,
-                    SemanticIrErrorKind::CaptureContract,
-                    format!(
-                        "capture location {} has no lexical-parent binding or explicit capture gap",
-                        location.id
-                    ),
-                );
-                return Err(
-                    match procedure.source_mappings.get(location.source.index()) {
-                        Some(mapping) => error.at_source(&mapping.locator),
-                        None => error,
-                    },
-                );
             }
         }
     }
@@ -2924,21 +3745,11 @@ fn validate_capture_row(
             ),
         ));
     }
-    match &target.memory_locations[capture.destination.index()].kind {
-        MemoryLocationKind::Capture { lexical_parent, .. } if *lexical_parent == id => {}
-        _ => {
-            return Err(SemanticIrError::procedure(
-                id,
-                SemanticIrErrorKind::CaptureContract,
-                format!(
-                    "capture {} destination {} in procedure {} is not a capture slot for lexical parent {}",
-                    capture.id, capture.destination, capture.target, id
-                ),
-            ));
-        }
-    }
+
     Ok(())
 }
+
+// Both ends must have passed local validation before inspecting capture rows.
 
 fn validate_call_site(
     procedures: &[ProcedureValidation<'_>],
@@ -3129,58 +3940,71 @@ fn validate_target_resolution(
                 format!("{context} contains a duplicate candidate"),
             ));
         }
-        match target {
-            CallableTarget::Artifact(_) => {}
-            CallableTarget::Local(target) => {
-                ensure_index(procedure, context, target.index(), procedures.len())?
+        validate_foreign_target(procedure, procedures, procedure_locators, target, context)?;
+        if matches!(target, CallableTarget::Unmaterialized(_)) && !allows_unmaterialized {
+            return Err(SemanticIrError::procedure(
+                procedure,
+                SemanticIrErrorKind::CallableContract,
+                format!(
+                    "{context} may use an unmaterialized locator only for an unproven or budget-exceeded outcome"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Checks only the foreign identity carried by a candidate; unlike resolution
+// shape and proof checks, these can be inspected before validating a body.
+fn validate_foreign_target(
+    procedure: ProcedureId,
+    procedures: &[ProcedureValidation<'_>],
+    procedure_locators: &ProcedureLocatorIndex,
+    target: &CallableTarget,
+    context: &str,
+) -> Result<(), SemanticIrError> {
+    match target {
+        CallableTarget::Artifact(_) => {}
+        CallableTarget::Local(target) => {
+            ensure_index(procedure, context, target.index(), procedures.len())?
+        }
+        CallableTarget::Unmaterialized(locator) => {
+            validate_procedure_target_locator(procedure, procedures, locator, context)?;
+            if let Some(materialized) = procedure_locators.get(locator) {
+                return Err(SemanticIrError::procedure(
+                    procedure,
+                    SemanticIrErrorKind::CallableContract,
+                    format!(
+                        "{context} marks the locator of materialized procedure {materialized} as unmaterialized; use its local ProcedureId"
+                    ),
+                ));
             }
-            CallableTarget::Unmaterialized(locator) => {
-                validate_procedure_target_locator(procedure, procedures, locator, context)?;
-                if let Some(materialized) = procedure_locators.get(locator) {
-                    return Err(SemanticIrError::procedure(
-                        procedure,
-                        SemanticIrErrorKind::CallableContract,
-                        format!(
-                            "{context} marks the locator of materialized procedure {materialized} as unmaterialized; use its local ProcedureId"
-                        ),
-                    ));
-                }
-                let owner = &procedures[procedure.index()].locator;
-                if locator.mount() != owner.mount()
-                    || locator.path() != owner.path()
-                    || locator.language() != owner.language()
-                {
-                    return Err(SemanticIrError::procedure(
-                        procedure,
-                        SemanticIrErrorKind::CallableContract,
-                        format!("{context} unmaterialized locator is outside the owning artifact"),
-                    ));
-                }
-                if !allows_unmaterialized {
-                    return Err(SemanticIrError::procedure(
-                        procedure,
-                        SemanticIrErrorKind::CallableContract,
-                        format!(
-                            "{context} may use an unmaterialized locator only for an unproven or budget-exceeded outcome"
-                        ),
-                    ));
-                }
+            let owner = &procedures[procedure.index()].locator;
+            if locator.mount() != owner.mount()
+                || locator.path() != owner.path()
+                || locator.language() != owner.language()
+            {
+                return Err(SemanticIrError::procedure(
+                    procedure,
+                    SemanticIrErrorKind::CallableContract,
+                    format!("{context} unmaterialized locator is outside the owning artifact"),
+                ));
             }
-            CallableTarget::External(locator) => {
-                validate_procedure_target_locator(procedure, procedures, locator, context)?;
-                let owner = &procedures[procedure.index()].locator;
-                if locator.mount() == owner.mount()
-                    && locator.path() == owner.path()
-                    && locator.language() == owner.language()
-                {
-                    return Err(SemanticIrError::procedure(
-                        procedure,
-                        SemanticIrErrorKind::CallableContract,
-                        format!(
-                            "{context} uses an external locator in the owning artifact; exhaustive file procedures require a local ProcedureId"
-                        ),
-                    ));
-                }
+        }
+        CallableTarget::External(locator) => {
+            validate_procedure_target_locator(procedure, procedures, locator, context)?;
+            let owner = &procedures[procedure.index()].locator;
+            if locator.mount() == owner.mount()
+                && locator.path() == owner.path()
+                && locator.language() == owner.language()
+            {
+                return Err(SemanticIrError::procedure(
+                    procedure,
+                    SemanticIrErrorKind::CallableContract,
+                    format!(
+                        "{context} uses an external locator in the owning artifact; exhaustive file procedures require a local ProcedureId"
+                    ),
+                ));
             }
         }
     }
@@ -4922,16 +5746,22 @@ pub fn measure_procedure_work(procedure: &ProcedureSemanticsParts) -> SemanticWo
 }
 
 fn measure_guarded_procedure_work(procedure: &ProcedureSemanticsParts) -> SemanticWork {
-    if let Some(alternate) = &procedure.candidate_alternate {
-        let mut census = measure_base_procedure_work(&alternate.parts);
-        census.procedures = 0;
-        census.nested_entries = census
-            .nested_entries
-            .saturating_add(alternate.candidates.len());
-        census
+    if let Some((alternate, candidates)) = procedure.candidate_macro_alternate_parts() {
+        measure_guarded_alternate_work(alternate, candidates.len())
     } else {
         SemanticWork::default()
     }
+}
+
+/// Census one guarded alternate adds to the base artifact it is attached to.
+pub(super) fn measure_guarded_alternate_work(
+    alternate: &ProcedureSemanticsParts,
+    candidates: usize,
+) -> SemanticWork {
+    let mut census = measure_base_procedure_work(alternate);
+    census.procedures = 0;
+    census.nested_entries = census.nested_entries.saturating_add(candidates);
+    census
 }
 
 pub(super) fn measure_base_procedure_work(procedure: &ProcedureSemanticsParts) -> SemanticWork {
@@ -4961,6 +5791,8 @@ pub(super) fn measure_base_procedure_work(procedure: &ProcedureSemanticsParts) -
     // rather than as a budget dimension of its own.
     work.nested_entries = work
         .nested_entries
+        .saturating_add(procedure.certified_indexed_writes().len())
+        .saturating_add(procedure.certified_calls().len())
         .saturating_add(procedure.source_range_holes.len())
         .saturating_add(procedure.statement_entries.len())
         .saturating_add(procedure.program_point_sources.len())

@@ -6,6 +6,7 @@ use crate::type_text::{jsts_type_space_candidates, jsts_value_space_candidates};
 use brokk_bifrost_core::analyzer::common::node_source_text as node_text;
 use brokk_bifrost_core::analyzer::definition_lookup::sort_units;
 use brokk_bifrost_core::analyzer::model::{ImportInfo, StructuredImportPath};
+use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::analyzer::usages::model::ImportBinding;
 use brokk_bifrost_core::analyzer::usages::model::ImportKind;
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::{
@@ -14,7 +15,6 @@ use brokk_bifrost_core::analyzer::usages::receiver_analysis::{
 use brokk_bifrost_core::analyzer::{
     BoundedDefinitionLookup, CodeUnit, Language, ProjectFile, Range,
 };
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 
@@ -59,23 +59,24 @@ pub fn parse_es_import_syntaxes_from_node<'tree>(
     };
     let path = structured_module_path(&module_specifier, node.start_byte());
 
-    let Some(import_clause) = named_child_of_kind(node, "import_clause") else {
-        return vec![JsTsImportSyntax {
-            import: ImportInfo {
-                raw_snippet: raw,
-                is_wildcard: false,
-                is_global: false,
-                identifier: None,
-                alias: None,
-                path: Some(path),
-                binder_span: None,
-            },
-            declaration: node,
-            name: None,
+    let dependency = || JsTsImportSyntax {
+        import: ImportInfo {
+            raw_snippet: raw.clone(),
+            is_wildcard: false,
+            is_global: false,
+            identifier: None,
             alias: None,
-            kind: None,
-            is_static: false,
-        }];
+            path: Some(path.clone()),
+            binder_span: None,
+        },
+        declaration: node,
+        name: None,
+        alias: None,
+        kind: None,
+        is_static: false,
+    };
+    let Some(import_clause) = named_child_of_kind(node, "import_clause") else {
+        return vec![dependency()];
     };
 
     let mut imports = Vec::new();
@@ -132,7 +133,16 @@ pub fn parse_es_import_syntaxes_from_node<'tree>(
                 }
             }
             "named_imports" => {
-                collect_named_es_import_syntaxes(child, source, &raw, node, &mut imports)
+                let mut named_cursor = child.walk();
+                if !child
+                    .named_children(&mut named_cursor)
+                    .any(|node| node.kind() == "import_specifier")
+                    && imports.is_empty()
+                {
+                    imports.push(dependency());
+                } else {
+                    collect_named_es_import_syntaxes(child, source, &raw, node, &mut imports);
+                }
             }
             _ => {}
         }
@@ -353,6 +363,54 @@ pub fn commonjs_require_module_specifier_from_declarator(
     require_call_module_specifier(value, source)
 }
 
+/// Read an extracted member's source path directly from its declarator.
+/// This is deliberately separate from persisted import facts: the intermediate
+/// property is part of the value expression, not a direct module export.
+pub fn commonjs_require_property_destructure(
+    declarator: Node<'_>,
+    source: &str,
+    binder_range: std::ops::Range<usize>,
+) -> Option<(String, String, String)> {
+    let pattern = declarator.child_by_field_name("name")?;
+    if pattern.kind() != "object_pattern" {
+        return None;
+    }
+    let value = declarator.child_by_field_name("value")?;
+    if value.kind() != "member_expression" {
+        return None;
+    }
+    let property = value.child_by_field_name("property")?;
+    if property.kind() != "property_identifier" {
+        return None;
+    }
+    let module = require_call_module_specifier(value.child_by_field_name("object")?, source)?;
+    let entry = crate::syntax::object_pattern_entries(pattern)
+        .into_iter()
+        .find(|entry| {
+            entry
+                .binder
+                .is_some_and(|binder| binder.byte_range() == binder_range)
+        })?;
+    // A default initializer can substitute an unrelated callable.
+    let binder = entry.binder?;
+    if binder.parent().is_some_and(|parent| {
+        matches!(
+            parent.kind(),
+            "object_assignment_pattern" | "assignment_pattern"
+        )
+    }) || !matches!(
+        entry.key.kind(),
+        "property_identifier" | "shorthand_property_identifier_pattern"
+    ) {
+        return None;
+    }
+    Some((
+        module,
+        node_text(property, source).to_owned(),
+        node_text(entry.key, source).to_owned(),
+    ))
+}
+
 pub fn require_call_module_specifier(node: Node<'_>, source: &str) -> Option<String> {
     if node.kind() != "call_expression" {
         return None;
@@ -369,6 +427,102 @@ pub fn require_call_module_specifier(node: Node<'_>, source: &str) -> Option<Str
         return None;
     }
     js_ts_string_literal_value(first_argument, source)
+}
+
+/// The literal specifier of a runtime dynamic `import("M")` call.
+pub fn dynamic_import_module_specifier(node: Node<'_>, source: &str) -> Option<String> {
+    if node.kind() != "call_expression"
+        || node.child_by_field_name("function")?.kind() != "import"
+        || import_call_in_type_context(node)
+    {
+        return None;
+    }
+    static_call_argument(node, source)
+}
+
+/// A static require specifier, including syntax the require binder cannot track.
+pub fn require_call_static_specifier(node: Node<'_>, source: &str) -> Option<String> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let function = node.child_by_field_name("function")?;
+    if function.kind() != "identifier" || node_text(function, source).trim() != "require" {
+        return None;
+    }
+    static_call_argument(node, source)
+}
+
+pub(crate) fn import_call_in_type_context(node: Node<'_>) -> bool {
+    // TypeScript aliases import types to call/member expressions in its AST.
+    // Follow only the member path containing this call; an enclosing runtime
+    // expression is a boundary, even when it occurs inside a type query.
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if matches!(parent.kind(), "member_expression" | "subscript_expression")
+            && parent.child_by_field_name("object") == Some(current)
+        {
+            current = parent;
+            continue;
+        }
+        let is_type = match parent.kind() {
+            "as_expression" | "satisfies_expression" => parent.named_child(0) != Some(current),
+            kind => match type_context_slots(kind) {
+                TypeSlots::None => false,
+                TypeSlots::All => true,
+                TypeSlots::Fields(fields) => fields
+                    .iter()
+                    .any(|field| parent.child_by_field_name(field) == Some(current)),
+            },
+        };
+        if is_type {
+            return true;
+        }
+        break;
+    }
+    false
+}
+
+/// Which children of a node kind are TypeScript type positions, where an
+/// `import(...)` call is erased.
+enum TypeSlots {
+    None,
+    All,
+    Fields(&'static [&'static str]),
+}
+
+fn type_context_slots(kind: &str) -> TypeSlots {
+    match kind {
+        "type_predicate" => TypeSlots::Fields(&["type"]),
+        "index_signature" => TypeSlots::Fields(&["index_type"]),
+        "mapped_type_clause" => TypeSlots::Fields(&["alias", "type"]),
+        "type_query"
+        | "type_arguments"
+        | "type_annotation"
+        | "type_alias_declaration"
+        | "as_expression"
+        | "satisfies_expression"
+        | "ambient_declaration"
+        | "constraint"
+        | "index_type_query"
+        | "implements_clause"
+        | "adding_type_annotation"
+        | "omitting_type_annotation"
+        | "opting_type_annotation" => TypeSlots::All,
+        kind if kind.ends_with("_type") => TypeSlots::All,
+        _ => TypeSlots::None,
+    }
+}
+
+fn static_call_argument(node: Node<'_>, source: &str) -> Option<String> {
+    let arguments = node.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let argument = arguments
+        .named_children(&mut cursor)
+        .find(|child| child.kind() != "comment")?;
+    if !matches!(argument.kind(), "string" | "template_string") {
+        return None;
+    }
+    js_ts_string_literal_value(argument, source)
 }
 
 fn direct_require_expression(node: Node<'_>, source: &str) -> bool {
@@ -463,7 +617,10 @@ fn first_identifier_child_node(node: Node<'_>) -> Option<Node<'_>> {
 /// structured import path captured by the parser. If the parser could not
 /// provide that path, resolution stops instead of trying to recover it from
 /// the display snippet.
+/// Resolve project file edges. Binder-to-declaration lookups must use
+/// `resolve_js_ts_binder_module` so a missing target remains incomplete.
 pub fn resolve_js_ts_import_info_paths(
+    project: &dyn Project,
     source_file: &ProjectFile,
     import: &ImportInfo,
     language: Language,
@@ -476,77 +633,436 @@ pub fn resolve_js_ts_import_info_paths(
     if module_specifier.is_empty() {
         return Vec::new();
     }
-    resolve_js_ts_module_specifier(source_file, &module_specifier, language, aliases)
+    resolve_js_ts_module_specifier(project, source_file, &module_specifier, language, aliases)
+}
+
+/// The module target state needed when resolving an import binder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsTsModuleResolution {
+    Resolved(Vec<ProjectFile>),
+    External,
+    Unresolved,
+    Unanalyzed(UnanalyzedImportTarget),
+    InventoryUnavailable,
+}
+
+/// A target outside the analyzed code, optionally in conflict with a later source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnanalyzedImportTarget {
+    pub target: ProjectFile,
+    pub competing_source: Option<ProjectFile>,
+}
+impl From<ProjectFile> for UnanalyzedImportTarget {
+    fn from(target: ProjectFile) -> Self {
+        Self {
+            target,
+            competing_source: None,
+        }
+    }
+}
+impl std::fmt::Display for UnanalyzedImportTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.target)?;
+        if let Some(source) = &self.competing_source {
+            write!(f, " (conflicts with later source {source})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Data formats do not contribute code definitions. Source formats absent from
+/// this table, including component languages, remain unanalyzed evidence.
+const NON_CODE_ASSET_EXTENSIONS: &[&str] = &[
+    "css", "scss", "sass", "less", "json", "svg", "png", "jpg", "jpeg", "gif", "webp", "ico",
+    "avif", "txt", "md", "woff", "woff2", "ttf", "otf", "eot",
+];
+
+/// The single recording boundary for binder path and admission probes.
+struct BinderProbe<'a> {
+    project: &'a dyn Project,
+    aliases: Option<&'a AliasResolver>,
+    language: Language,
+}
+impl BinderProbe<'_> {
+    fn observe(
+        &self,
+        file: &ProjectFile,
+        probe: impl FnOnce() -> brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+    ) -> Result<bool, ()> {
+        use brokk_bifrost_core::analyzer::project_reads::{
+            WorkspacePathKind, without_project_reads,
+        };
+        let kind = without_project_reads(probe);
+        if let Some(aliases) = self.aliases {
+            aliases.record_module_path_observation(self.language, file.clone(), kind);
+        }
+        match kind {
+            WorkspacePathKind::Indeterminate => Err(()),
+            WorkspacePathKind::File => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
+    fn source_candidates(&self, root: &Path, base: &Path) -> Result<Vec<ProjectFile>, ()> {
+        let mut found = Vec::new();
+        for group in candidate_path_groups(base, self.language, self.language.extensions()) {
+            for path in group {
+                let file = ProjectFile::new(root, path);
+                if self.observe(&file, || self.project.lookup_literal(file.rel_path()).1)? {
+                    found.push(file);
+                }
+            }
+            if !found.is_empty() {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    fn foreign_candidate(&self, root: &Path, base: &Path) -> Result<Option<ProjectFile>, ()> {
+        let Some(file) = foreign_language_candidate(root, base, self.language) else {
+            return Ok(None);
+        };
+        Ok(self
+            .observe(&file, || self.project.lookup_literal(file.rel_path()).1)?
+            .then_some(file))
+    }
+
+    fn exact_target(&self, root: &Path, base: &Path) -> Result<Option<ProjectFile>, ()> {
+        let Some(path) =
+            brokk_bifrost_core::path_utils::normalize_relative_path_from(Path::new(""), base)
+        else {
+            return Ok(None);
+        };
+        let file = ProjectFile::new(root, path);
+        use brokk_bifrost_core::analyzer::project_reads::{
+            WorkspacePathKind, admitted_workspace_path_kind,
+        };
+        let kind = admitted_workspace_path_kind(self.project, file.rel_path());
+        if let Some(aliases) = self.aliases {
+            aliases.record_exact_module_path_kind(self.language, file.clone(), kind);
+        }
+        match kind {
+            WorkspacePathKind::Indeterminate
+            | WorkspacePathKind::Refused
+            | WorkspacePathKind::Other => Err(()),
+            WorkspacePathKind::File => Ok(Some(file)),
+            WorkspacePathKind::Absent | WorkspacePathKind::Directory => Ok(None),
+        }
+    }
+
+    fn admission(&self, file: &ProjectFile) -> Option<bool> {
+        if let Some(admission) = self.aliases.and_then(|a| a.source_admission(file)) {
+            return admission;
+        }
+        let listing = self.project.all_files_shared().ok()?;
+        let singleton = std::collections::BTreeSet::from([file.clone()]);
+        let selected = self
+            .project
+            .analyzable_files_from(&singleton, file.language())
+            .ok()?;
+        Some(listing.contains(file) && selected.contains(file))
+    }
+}
+
+/// Resolve the module addressed by a binder. File-set readers can use
+/// `resolve_js_ts_module_specifier` directly: a missing file adds no edge.
+/// A non-relative specifier with no workspace file is reported as an external
+/// boundary without proving that no workspace route exists. Ambient modules,
+/// non-registry dependencies, unreadable configs, bundler aliases, and package
+/// exports/imports maps may supply such routes (#18757). They can also be absent
+/// from forward file sets and reverse importer sets.
+pub fn resolve_js_ts_binder_module(
+    project: &dyn Project,
+    source_file: &ProjectFile,
+    module_specifier: &str,
+    language: Language,
+    aliases: Option<&AliasResolver>,
+) -> JsTsModuleResolution {
+    let path = Path::new(module_specifier);
+    let (bases, ordered_count) = if module_specifier.starts_with('.') {
+        (vec![source_file.parent().join(path)], 1)
+    } else if path.is_absolute() {
+        let bases: Vec<_> = path
+            .strip_prefix(source_file.root())
+            .ok()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect();
+        let count = bases.len();
+        (bases, count)
+    } else if let Some(aliases) = aliases {
+        let mut bases = aliases.candidate_bases(source_file, module_specifier);
+        let count = bases.len();
+        bases.extend(aliases.workspace_package_bases(source_file, module_specifier));
+        (bases, count)
+    } else {
+        (Vec::new(), 0)
+    };
+    let probe = BinderProbe {
+        project,
+        aliases,
+        language,
+    };
+    let resolve = || -> Result<JsTsModuleResolution, ()> {
+        let mut earlier_non_source: Option<ProjectFile> = None;
+        for base in bases.iter().take(ordered_count) {
+            let mut candidates = probe.source_candidates(source_file.root(), base)?;
+            if candidates.is_empty()
+                && let Some(file) = probe.foreign_candidate(source_file.root(), base)?
+            {
+                candidates.push(file);
+            }
+            if !candidates.is_empty() {
+                if let Some(target) = earlier_non_source {
+                    return Ok(JsTsModuleResolution::Unanalyzed(UnanalyzedImportTarget {
+                        target,
+                        competing_source: candidates.into_iter().next(),
+                    }));
+                }
+                return Ok(classify_js_ts_source_candidates(&probe, candidates));
+            }
+            if earlier_non_source.is_none()
+                && let Some(file) = probe.exact_target(source_file.root(), base)?
+            {
+                earlier_non_source = Some(file);
+            }
+        }
+        // Package manifests have their own precedence: all same-language
+        // entries precede their foreign-language alternatives.
+        let package_bases = &bases[ordered_count..];
+        for (i, base) in package_bases.iter().enumerate() {
+            let candidates = probe.source_candidates(source_file.root(), base)?;
+            if !candidates.is_empty() {
+                if let Some(target) = earlier_non_source {
+                    return Ok(JsTsModuleResolution::Unanalyzed(UnanalyzedImportTarget {
+                        target,
+                        competing_source: candidates.into_iter().next(),
+                    }));
+                }
+                if aliases.is_some_and(|a| a.workspace_package_is_explicit_map(module_specifier)) {
+                    for earlier in &package_bases[..i] {
+                        if let Some(target) = probe.exact_target(source_file.root(), earlier)? {
+                            return Ok(JsTsModuleResolution::Unanalyzed(UnanalyzedImportTarget {
+                                target,
+                                competing_source: candidates.into_iter().next(),
+                            }));
+                        }
+                    }
+                }
+                return Ok(classify_js_ts_source_candidates(&probe, candidates));
+            }
+        }
+        for (i, base) in package_bases.iter().enumerate() {
+            if let Some(file) = probe.foreign_candidate(source_file.root(), base)? {
+                if let Some(target) = earlier_non_source {
+                    return Ok(JsTsModuleResolution::Unanalyzed(UnanalyzedImportTarget {
+                        target,
+                        competing_source: Some(file),
+                    }));
+                }
+                if aliases.is_some_and(|a| a.workspace_package_is_explicit_map(module_specifier)) {
+                    for earlier in &package_bases[..i] {
+                        if let Some(target) = probe.exact_target(source_file.root(), earlier)? {
+                            return Ok(JsTsModuleResolution::Unanalyzed(UnanalyzedImportTarget {
+                                target,
+                                competing_source: Some(file),
+                            }));
+                        }
+                    }
+                }
+                return Ok(classify_js_ts_source_candidates(&probe, vec![file]));
+            }
+        }
+        if earlier_non_source.is_none() {
+            for base in package_bases {
+                if let Some(file) = probe.exact_target(source_file.root(), base)? {
+                    earlier_non_source = Some(file);
+                    break;
+                }
+            }
+        }
+        if let Some(file) = earlier_non_source {
+            let asset = file
+                .rel_path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    NON_CODE_ASSET_EXTENSIONS
+                        .iter()
+                        .any(|known| ext.eq_ignore_ascii_case(known))
+                });
+            return Ok(if asset {
+                JsTsModuleResolution::Resolved(vec![file])
+            } else {
+                JsTsModuleResolution::Unanalyzed(file.into())
+            });
+        }
+        Ok(if module_specifier.starts_with('.') || path.is_absolute() {
+            JsTsModuleResolution::Unresolved
+        } else {
+            JsTsModuleResolution::External
+        })
+    };
+    resolve().unwrap_or(JsTsModuleResolution::InventoryUnavailable)
+}
+
+fn classify_js_ts_source_candidates(
+    probe: &BinderProbe<'_>,
+    mut candidates: Vec<ProjectFile>,
+) -> JsTsModuleResolution {
+    candidates.sort();
+    candidates.dedup();
+    for file in &candidates {
+        if !matches!(file.language(), Language::JavaScript | Language::TypeScript) {
+            return JsTsModuleResolution::Unanalyzed(file.clone().into());
+        }
+        let Some(admitted) = probe.admission(file) else {
+            return JsTsModuleResolution::InventoryUnavailable;
+        };
+        if !admitted {
+            return JsTsModuleResolution::Unanalyzed(file.clone().into());
+        }
+    }
+    JsTsModuleResolution::Resolved(candidates)
 }
 
 /// Resolve a module specifier to project files. Relative specifiers (`"./foo"`) resolve
 /// against the importing file's directory. A non-relative specifier is matched first
-/// against the importing file's governing `tsconfig.json`/`jsconfig.json` path aliases,
-/// then, when no alias resolves it, against the names the workspace's own npm packages
+/// against the importing file's governing `tsconfig.json`/`jsconfig.json` path aliases
+/// and baseUrl, then against the names the workspace's own npm packages
 /// declare in their `package.json` — so `@tanstack/react-query` inside the TanStack
 /// monorepo reaches `packages/react-query/src/index.ts`. A bare specifier that names no
 /// workspace package is an external dependency and still resolves to nothing. Shared
 /// with the JS/TS export-usage graph so both resolvers stay in lock-step.
+/// Resolve project file edges, not binder targets. Binder-to-declaration
+/// lookups must use `resolve_js_ts_binder_module` and handle its typed states.
 pub fn resolve_js_ts_module_specifier(
+    project: &dyn Project,
     source_file: &ProjectFile,
     module_specifier: &str,
     language: Language,
     aliases: Option<&AliasResolver>,
 ) -> Vec<ProjectFile> {
-    let files =
-        resolve_js_ts_module_specifier_files(source_file, module_specifier, language, aliases);
-    if files.is_empty()
-        && let Some(aliases) = aliases
-    {
-        let paths = js_ts_module_specifier_probed_paths(
-            source_file,
-            module_specifier,
-            language,
-            Some(aliases),
-        );
-        aliases.record_unresolved_module_paths(language, paths);
-    }
-    files
+    try_resolve_js_ts_module_specifier(project, source_file, module_specifier, language, aliases)
+        .unwrap_or_default()
 }
 
-fn resolve_js_ts_module_specifier_files(
+fn try_resolve_js_ts_module_specifier(
+    project: &dyn Project,
     source_file: &ProjectFile,
     module_specifier: &str,
     language: Language,
     aliases: Option<&AliasResolver>,
-) -> Vec<ProjectFile> {
-    let exts = language.extensions();
-    if !module_specifier.starts_with('.') {
-        // Non-relative: try tsconfig path aliases, then workspace package names.
-        // Aliases keep precedence — a repository that spells an alias for a
-        // package name means the alias — and each candidate base is tried in
-        // order, so the first that resolves to a real file wins. A matching
-        // alias that resolves to nothing falls through to the package map, the
-        // way an unresolved `paths` entry falls through to node resolution.
-        let Some(aliases) = aliases else {
-            return Vec::new();
-        };
-        let bases = aliases
-            .candidate_bases(source_file, module_specifier)
-            .into_iter()
-            .chain(aliases.workspace_package_bases(module_specifier));
-        for base in bases {
-            let mut candidates = Vec::new();
-            collect_candidate_paths(source_file.root(), &base, language, exts, &mut candidates);
-            if !candidates.is_empty() {
-                candidates.sort();
-                candidates.dedup();
-                return candidates;
+) -> Result<Vec<ProjectFile>, ()> {
+    let (files, failed_bases) = match resolve_js_ts_module_specifier_files(
+        project,
+        source_file,
+        module_specifier,
+        language,
+        aliases,
+    ) {
+        Ok(result) => result,
+        Err(()) => {
+            if let Some(aliases) = aliases {
+                aliases.record_indeterminate_module_path();
             }
+            return Err(());
         }
-        return Vec::new();
+    };
+    if let Some(aliases) = aliases
+        && (files.is_empty() || !failed_bases.is_empty())
+    {
+        aliases.record_module_path_observations(language, failed_bases);
     }
-    let base = source_file.parent().join(module_specifier);
-    let mut candidates = Vec::new();
-    collect_candidate_paths(source_file.root(), &base, language, exts, &mut candidates);
-    candidates.sort();
-    candidates.dedup();
-    candidates
+    Ok(files)
+}
+
+type FailedModuleProbe = (
+    ProjectFile,
+    brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+);
+
+fn resolve_js_ts_module_specifier_files(
+    project: &dyn Project,
+    source_file: &ProjectFile,
+    module_specifier: &str,
+    language: Language,
+    aliases: Option<&AliasResolver>,
+) -> Result<(Vec<ProjectFile>, Vec<FailedModuleProbe>), ()> {
+    let exts = language.extensions();
+    let (bases, ordered_count): (Vec<PathBuf>, usize) = if Path::new(module_specifier).is_absolute()
+    {
+        let Ok(base) = Path::new(module_specifier).strip_prefix(source_file.root()) else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        (vec![base.to_path_buf()], 1)
+    } else if !module_specifier.starts_with('.') {
+        let Some(aliases) = aliases else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let mut bases = aliases.candidate_bases(source_file, module_specifier);
+        let count = bases.len();
+        bases.extend(aliases.workspace_package_bases(source_file, module_specifier));
+        (bases, count)
+    } else {
+        (vec![source_file.parent().join(module_specifier)], 1)
+    };
+    let mut failed_bases = Vec::new();
+    for (ordinal, base) in bases.iter().enumerate() {
+        let mut candidates = Vec::new();
+        let failed = collect_candidate_paths(
+            project,
+            source_file.root(),
+            base,
+            language,
+            exts,
+            &mut candidates,
+        )?;
+        failed_bases.extend(failed);
+        if !candidates.is_empty() {
+            candidates.sort();
+            candidates.dedup();
+            return Ok((candidates, failed_bases));
+        }
+        if ordinal < ordered_count
+            && let Some(candidate) = foreign_language_candidate(source_file.root(), base, language)
+        {
+            let kind = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+                project.lookup_literal(candidate.rel_path()).1
+            });
+            if kind == brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Indeterminate
+            {
+                return Err(());
+            }
+            if kind == brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File {
+                if let Some(aliases) = aliases {
+                    aliases.record_module_path_observation(language, candidate.clone(), kind);
+                }
+                return Ok((vec![candidate], failed_bases));
+            }
+            failed_bases.push((candidate, kind));
+        }
+    }
+    for base in bases.iter().skip(ordered_count) {
+        let Some(candidate) = foreign_language_candidate(source_file.root(), base, language) else {
+            continue;
+        };
+        let kind = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+            project.lookup_literal(candidate.rel_path()).1
+        });
+        if kind == brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Indeterminate {
+            return Err(());
+        }
+        if kind == brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File {
+            if let Some(aliases) = aliases {
+                aliases.record_module_path_observation(language, candidate.clone(), kind);
+            }
+            return Ok((vec![candidate], failed_bases));
+        }
+        failed_bases.push((candidate, kind));
+    }
+    Ok((Vec::new(), failed_bases))
 }
 
 /// The scheme Node's module resolution puts in front of a builtin module name.
@@ -750,20 +1266,16 @@ pub fn npm_package_of_module_specifier(specifier: &str) -> Option<(&str, Option<
 /// second set of paths, and a read set that named paths the resolver never
 /// probed would invalidate on files the resolver would never have found.
 fn candidate_path_groups(
-    root: &Path,
     module_path: &Path,
     language: Language,
     extensions: &[&str],
-) -> Vec<Vec<ProjectFile>> {
+) -> Vec<Vec<PathBuf>> {
     if module_path
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| extensions.contains(&ext))
     {
-        return vec![vec![ProjectFile::new(
-            root.to_path_buf(),
-            module_path.to_path_buf(),
-        )]];
+        return vec![vec![module_path.to_path_buf()]];
     }
     let mut groups = Vec::new();
     if let Some(source_extensions) =
@@ -772,43 +1284,128 @@ fn candidate_path_groups(
         groups.push(
             source_extensions
                 .iter()
-                .map(|source_extension| {
-                    ProjectFile::new(
-                        root.to_path_buf(),
-                        module_path.with_extension(source_extension),
-                    )
-                })
+                .map(|ext| module_path.with_extension(ext))
                 .collect(),
         );
     }
-    let mut by_extension = Vec::with_capacity(extensions.len() * 2);
-    for extension in extensions {
-        by_extension.push(ProjectFile::new(
-            root.to_path_buf(),
-            PathBuf::from(format!("{}.{}", module_path.to_string_lossy(), extension)),
-        ));
-        by_extension.push(ProjectFile::new(
-            root.to_path_buf(),
-            module_path.join(format!("index.{extension}")),
-        ));
+    let probes = language.extensionless_probe_extensions();
+    let mut by_extension = Vec::with_capacity(probes.len() * 2);
+    for extension in probes {
+        by_extension.push(PathBuf::from(format!(
+            "{}.{}",
+            module_path.to_string_lossy(),
+            extension
+        )));
+        by_extension.push(module_path.join(format!("index.{extension}")));
     }
     groups.push(by_extension);
     groups
 }
 
+/// An explicit source file in the other JS/TS dialect, considered only after
+/// all normal source candidates and fallbacks have been exhausted.
+fn foreign_language_candidate(
+    root: &Path,
+    module_path: &Path,
+    language: Language,
+) -> Option<ProjectFile> {
+    let file = ProjectFile::new(root, module_path);
+    (file.language() != language
+        && matches!(file.language(), Language::JavaScript | Language::TypeScript))
+    .then_some(file)
+}
+
 fn collect_candidate_paths(
+    project: &dyn Project,
     root: &Path,
     module_path: &Path,
     language: Language,
     extensions: &[&str],
     out: &mut Vec<ProjectFile>,
-) {
-    for group in candidate_path_groups(root, module_path, language, extensions) {
-        out.extend(group.into_iter().filter(ProjectFile::exists));
-        if !out.is_empty() {
-            return;
+) -> Result<Vec<FailedModuleProbe>, ()> {
+    brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+        let mut failed = Vec::new();
+        for group in candidate_path_groups(module_path, language, extensions) {
+            for path in group {
+                let candidate = ProjectFile::new(root, path);
+                match project.lookup_literal(candidate.rel_path()).1 {
+                    brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File => out.push(candidate),
+                    brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Indeterminate => return Err(()),
+                    kind => failed.push((candidate, kind)),
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+        Ok(failed)
+    })
+}
+
+fn select_candidate_paths(
+    module_path: &Path,
+    language: Language,
+    extensions: &[&str],
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    for group in candidate_path_groups(module_path, language, extensions) {
+        let found: Vec<_> = group
+            .into_iter()
+            .filter(|candidate| is_file(candidate))
+            .collect();
+        if !found.is_empty() {
+            return found;
         }
     }
+    Vec::new()
+}
+
+/// Language modes whose answers make up the combined JS/TS usage index.
+pub const JS_TS_RESOLUTION_LANGUAGES: [Language; 2] = [Language::TypeScript, Language::JavaScript];
+
+fn relative_specifier_base(file: &ProjectFile, specifier: &str) -> Option<PathBuf> {
+    specifier
+        .starts_with('.')
+        .then(|| file.parent().join(specifier))
+}
+
+fn relative_specifier_candidates(
+    file: &ProjectFile,
+    specifier: &str,
+    language: Language,
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Option<Vec<PathBuf>> {
+    let base = relative_specifier_base(file, specifier)?;
+    Some(select_candidate_paths(
+        &base,
+        language,
+        language.extensions(),
+        is_file,
+    ))
+}
+
+/// Resolve relative import facts using the same groups as project resolution.
+pub fn relative_import_target_paths(
+    file: &ProjectFile,
+    import: &ImportInfo,
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Option<Vec<PathBuf>> {
+    let path = import.path.as_ref()?;
+    let [specifier] = path.segments.as_slice() else {
+        return None;
+    };
+    if path.kind.is_some() {
+        return None;
+    }
+    let mut paths = Vec::new();
+    for language in JS_TS_RESOLUTION_LANGUAGES {
+        paths.extend(relative_specifier_candidates(
+            file, specifier, language, is_file,
+        )?);
+    }
+    paths.sort();
+    paths.dedup();
+    Some(paths)
 }
 
 /// Every path [`resolve_js_ts_module_specifier`] stats for a specifier that
@@ -821,19 +1418,22 @@ fn collect_candidate_paths(
 /// stops at the group that answered it, and the reader names the file it
 /// found instead.
 pub fn js_ts_module_specifier_probed_paths(
+    _project: &dyn Project,
     source_file: &ProjectFile,
     module_specifier: &str,
     language: Language,
     aliases: Option<&AliasResolver>,
 ) -> Vec<ProjectFile> {
-    debug_assert!(
-        resolve_js_ts_module_specifier_files(source_file, module_specifier, language, aliases)
-            .is_empty(),
-        "the probed-path set is the stat list of a specifier that resolved to nothing"
-    );
     let exts = language.extensions();
     let bases: Vec<PathBuf> = if module_specifier.starts_with('.') {
         vec![source_file.parent().join(module_specifier)]
+    } else if Path::new(module_specifier).is_absolute() {
+        Path::new(module_specifier)
+            .strip_prefix(source_file.root())
+            .ok()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect()
     } else {
         let Some(aliases) = aliases else {
             return Vec::new();
@@ -841,14 +1441,20 @@ pub fn js_ts_module_specifier_probed_paths(
         aliases
             .candidate_bases(source_file, module_specifier)
             .into_iter()
-            .chain(aliases.workspace_package_bases(module_specifier))
+            .chain(aliases.workspace_package_bases(source_file, module_specifier))
             .collect()
     };
     let mut probed = bases
         .iter()
-        .flat_map(|base| candidate_path_groups(source_file.root(), base, language, exts))
+        .flat_map(|base| candidate_path_groups(base, language, exts))
         .flatten()
+        .map(|path| ProjectFile::new(source_file.root(), path))
         .collect::<Vec<_>>();
+    probed.extend(
+        bases
+            .iter()
+            .filter_map(|base| foreign_language_candidate(source_file.root(), base, language)),
+    );
     probed.sort();
     probed.dedup();
     probed
@@ -870,21 +1476,103 @@ fn ts_source_extensions_for_runtime_specifier(
     }
 }
 
-pub fn import_info_tokens(import: &ImportInfo) -> BTreeSet<String> {
-    import
-        .local_name()
-        .map(str::to_string)
-        .into_iter()
-        .collect()
+/// Outcome of following one import binder to its exported declaration.
+#[derive(Debug)]
+pub enum JsTsBindingResolution {
+    Resolved(Vec<CodeUnit>),
+    External,
+    Unresolved,
+    Unanalyzed(UnanalyzedImportTarget),
+    InventoryUnavailable,
+    CrossLanguage(ProjectFile),
 }
 
-pub fn extract_js_ts_call_receiver(reference: &str) -> Option<String> {
-    let (receiver, method) =
-        brokk_bifrost_core::analyzer::common::extract_call_reference_parts(reference, &["."])?;
-    if receiver.is_empty() || method.is_empty() {
-        return None;
+impl JsTsBindingResolution {
+    pub fn into_result(
+        self,
+        file: &ProjectFile,
+        module: &str,
+    ) -> Result<
+        Vec<CodeUnit>,
+        brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete,
+    > {
+        match self {
+            Self::Resolved(units) => Ok(units),
+            Self::External => Ok(Vec::new()),
+            Self::Unresolved => Err(unresolved_import_gap(file, module)),
+            Self::Unanalyzed(target) => Err(unanalyzed_import_target_gap(file, module, &target)),
+            Self::InventoryUnavailable => Err(import_inventory_unavailable()),
+            Self::CrossLanguage(target) => {
+                Err(cross_language_import_target_gap(file, module, &target))
+            }
+        }
     }
-    Some(receiver.to_string())
+}
+
+/// Deterministic incompleteness for a binder whose module has no target.
+pub fn unresolved_import_gap(
+    file: &ProjectFile,
+    module: &str,
+) -> brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete {
+    use brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceGap;
+    brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceGap(
+        SemanticEvidenceGap::unresolved_import(format!(
+            "unresolved import {module:?} in {}",
+            brokk_bifrost_core::path_utils::rel_path_string(file)
+        )),
+    )
+}
+
+pub fn import_inventory_unavailable()
+-> brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete {
+    use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
+    QueryReadIncomplete::SemanticEvidenceUnavailable(
+        "JS/TS import target inventory unavailable".into(),
+    )
+}
+
+pub fn cross_language_import_target_gap(
+    file: &ProjectFile,
+    module: &str,
+    target: &ProjectFile,
+) -> brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete {
+    use brokk_bifrost_core::analyzer::query_read_incomplete::{
+        QueryReadIncomplete, SemanticEvidenceGap,
+    };
+    QueryReadIncomplete::SemanticEvidenceGap(SemanticEvidenceGap::cross_language_import_target(
+        format!(
+            "cross-language import target {} for {module:?} in {} is absent from the export index",
+            brokk_bifrost_core::path_utils::rel_path_string(target),
+            brokk_bifrost_core::path_utils::rel_path_string(file)
+        ),
+    ))
+}
+
+pub fn unanalyzed_import_target_gap(
+    file: &ProjectFile,
+    module: &str,
+    target: &UnanalyzedImportTarget,
+) -> brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete {
+    use brokk_bifrost_core::analyzer::query_read_incomplete::{
+        QueryReadIncomplete, SemanticEvidenceGap,
+    };
+    let competing = target
+        .competing_source
+        .as_ref()
+        .map(|source| {
+            format!(
+                " conflicts with later source {}",
+                brokk_bifrost_core::path_utils::rel_path_string(source)
+            )
+        })
+        .unwrap_or_default();
+    QueryReadIncomplete::SemanticEvidenceGap(SemanticEvidenceGap::unanalyzed_import_target(
+        format!(
+            "unanalyzed import target {}{competing} for {module:?} in {}",
+            brokk_bifrost_core::path_utils::rel_path_string(&target.target),
+            brokk_bifrost_core::path_utils::rel_path_string(file)
+        ),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -897,21 +1585,71 @@ pub fn resolve_js_ts_module_binding_candidates(
     exported_name: &str,
     aliases: Option<&AliasResolver>,
     value_position: bool,
-) -> Vec<CodeUnit> {
-    let files = crate::imports::resolve_js_ts_module_specifier(file, module, language, aliases);
-    if files.is_empty() {
-        return Vec::new();
-    }
+) -> JsTsBindingResolution {
+    let files = match resolve_js_ts_binder_module(host.project(), file, module, language, aliases) {
+        JsTsModuleResolution::Resolved(files) => files,
+        JsTsModuleResolution::External => return JsTsBindingResolution::External,
+        JsTsModuleResolution::InventoryUnavailable => {
+            return JsTsBindingResolution::InventoryUnavailable;
+        }
+        JsTsModuleResolution::Unresolved => return JsTsBindingResolution::Unresolved,
+        JsTsModuleResolution::Unanalyzed(target) => {
+            return JsTsBindingResolution::Unanalyzed(target);
+        }
+    };
+    resolve_js_ts_module_binding_from_files(
+        host,
+        support,
+        language,
+        &files,
+        exported_name,
+        value_position,
+    )
+}
 
+/// Resolve a binder whose module was already classified, without probing it again.
+pub fn resolve_js_ts_module_binding_from_files(
+    host: &dyn JsTsSource,
+    support: &dyn BoundedDefinitionLookup,
+    language: Language,
+    files: &[ProjectFile],
+    exported_name: &str,
+    value_position: bool,
+) -> JsTsBindingResolution {
+    if files
+        .iter()
+        .all(|file| !matches!(file.language(), Language::JavaScript | Language::TypeScript))
+    {
+        return JsTsBindingResolution::Resolved(Vec::new());
+    }
+    // A JsTsSource owns an index for its own language only. A different
+    // language's export surface cannot be proved absent from that index.
+    if let Some(target) = files.iter().find(|target| {
+        target.language() != language
+            && matches!(
+                target.language(),
+                Language::JavaScript | Language::TypeScript
+            )
+    }) {
+        return JsTsBindingResolution::CrossLanguage(target.clone());
+    }
+    // Partial indexes can identify a positive foreign edge, but must not be
+    // used to prove that no such edge exists or to resolve the binding.
+    if let Some(target) = host
+        .usage_index(None)
+        .and_then(|index| index.foreign_reexport_target(files, exported_name, language))
+    {
+        return JsTsBindingResolution::CrossLanguage(target);
+    }
     let mut candidates =
-        jsts_module_export_candidates(host, support, &files, exported_name, value_position);
+        jsts_module_export_candidates(host, support, files, exported_name, value_position);
     if value_position {
         candidates = jsts_value_space_candidates(host, candidates);
     } else {
         candidates = jsts_type_space_candidates(host, candidates);
     }
     if candidates.is_empty() && exported_name == "default" {
-        for file in &files {
+        for file in files {
             candidates.extend(
                 host.declarations(file)
                     .into_iter()
@@ -926,7 +1664,7 @@ pub fn resolve_js_ts_module_binding_candidates(
             candidates = jsts_type_space_candidates(host, candidates);
         }
     }
-    candidates
+    JsTsBindingResolution::Resolved(candidates)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -939,13 +1677,16 @@ pub fn resolve_js_ts_direct_import_candidates(
     name: &str,
     aliases: Option<&AliasResolver>,
     value_position: bool,
-) -> Option<Vec<CodeUnit>> {
+) -> Result<
+    Option<Vec<CodeUnit>>,
+    brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete,
+> {
     let mut saw_direct_import = false;
     let mut candidates = Vec::new();
     for binding in imports.resolvable_direct_bindings_for(name) {
         saw_direct_import = true;
         let exported_name = js_ts_direct_import_export_name(binding, name);
-        candidates.extend(resolve_js_ts_module_binding_candidates(
+        match resolve_js_ts_module_binding_candidates(
             host,
             support,
             language,
@@ -954,14 +1695,37 @@ pub fn resolve_js_ts_direct_import_candidates(
             exported_name,
             aliases,
             value_position,
-        ));
+        ) {
+            JsTsBindingResolution::Resolved(units) => candidates.extend(units),
+            JsTsBindingResolution::External => {}
+            JsTsBindingResolution::InventoryUnavailable => {
+                return Err(import_inventory_unavailable());
+            }
+            JsTsBindingResolution::Unresolved => {
+                return Err(unresolved_import_gap(file, &binding.module_specifier));
+            }
+            JsTsBindingResolution::CrossLanguage(target) => {
+                return Err(cross_language_import_target_gap(
+                    file,
+                    &binding.module_specifier,
+                    &target,
+                ));
+            }
+            JsTsBindingResolution::Unanalyzed(target) => {
+                return Err(unanalyzed_import_target_gap(
+                    file,
+                    &binding.module_specifier,
+                    &target,
+                ));
+            }
+        }
     }
     if !saw_direct_import {
-        return None;
+        return Ok(None);
     }
     sort_units(&mut candidates);
     candidates.dedup();
-    Some(candidates)
+    Ok(Some(candidates))
 }
 
 /// One exact imported member endpoint. The declaration identity and the source
@@ -1013,25 +1777,59 @@ pub fn resolve_js_ts_imported_member_chain(
         }
     };
 
-    let resolved_files =
-        resolve_js_ts_module_specifier(file, &binding.module_specifier, language, aliases);
-    if resolved_files.is_empty() {
-        return ReceiverAnalysisOutcome::Unknown;
-    }
+    let resolved_files = match resolve_js_ts_binder_module(
+        host.project(),
+        file,
+        &binding.module_specifier,
+        language,
+        aliases,
+    ) {
+        JsTsModuleResolution::Resolved(files) => files,
+        JsTsModuleResolution::External => return ReceiverAnalysisOutcome::Unknown,
+        JsTsModuleResolution::InventoryUnavailable => {
+            host.record_read_gap(import_inventory_unavailable());
+            return ReceiverAnalysisOutcome::Incomplete {
+                candidates: Vec::new(),
+            };
+        }
+        JsTsModuleResolution::Unanalyzed(target) => {
+            host.record_read_gap(unanalyzed_import_target_gap(
+                file,
+                &binding.module_specifier,
+                &target,
+            ));
+            return ReceiverAnalysisOutcome::Incomplete {
+                candidates: Vec::new(),
+            };
+        }
+        JsTsModuleResolution::Unresolved => {
+            host.record_read_gap(unresolved_import_gap(file, &binding.module_specifier));
+            return ReceiverAnalysisOutcome::Incomplete {
+                candidates: Vec::new(),
+            };
+        }
+    };
     if resolved_files.len() != 1 {
         return ReceiverAnalysisOutcome::Ambiguous(Vec::new());
     }
-
-    let owners = resolve_js_ts_module_binding_candidates(
+    let owners = match resolve_js_ts_module_binding_from_files(
         host,
         support,
         language,
-        file,
-        &binding.module_specifier,
+        &resolved_files,
         exported_name,
-        aliases,
         value_position,
-    );
+    )
+    .into_result(file, &binding.module_specifier)
+    {
+        Ok(owners) => owners,
+        Err(gap) => {
+            host.record_read_gap(gap);
+            return ReceiverAnalysisOutcome::Incomplete {
+                candidates: Vec::new(),
+            };
+        }
+    };
     let mut outcome = ReceiverAnalysisOutcome::single_precise_or_ambiguous(owners, budget);
     for member in remaining {
         outcome = resolve_imported_member_step(support, outcome, member, value_position, budget);
@@ -1072,6 +1870,9 @@ pub fn resolve_js_ts_imported_member_chain(
         ReceiverAnalysisOutcome::Unsupported { reason } => {
             ReceiverAnalysisOutcome::Unsupported { reason }
         }
+        ReceiverAnalysisOutcome::Stopped { reason, cause } => {
+            ReceiverAnalysisOutcome::Stopped { reason, cause }
+        }
         ReceiverAnalysisOutcome::ExceededBudget { limit } => {
             ReceiverAnalysisOutcome::ExceededBudget { limit }
         }
@@ -1092,6 +1893,9 @@ fn resolve_imported_member_step(
         ReceiverAnalysisOutcome::Unknown => return ReceiverAnalysisOutcome::Unknown,
         ReceiverAnalysisOutcome::Unsupported { reason } => {
             return ReceiverAnalysisOutcome::Unsupported { reason };
+        }
+        ReceiverAnalysisOutcome::Stopped { reason, cause } => {
+            return ReceiverAnalysisOutcome::Stopped { reason, cause };
         }
         ReceiverAnalysisOutcome::ExceededBudget { limit } => {
             return ReceiverAnalysisOutcome::ExceededBudget { limit };
@@ -1184,6 +1988,385 @@ mod tests {
     use tree_sitter::Parser;
 
     #[test]
+    fn grammar_type_contexts_are_recognized() {
+        for json in [
+            tree_sitter_typescript::TYPESCRIPT_NODE_TYPES,
+            tree_sitter_typescript::TSX_NODE_TYPES,
+        ] {
+            let nodes: serde_json::Value = serde_json::from_str(json).unwrap();
+            let mut missing = Vec::new();
+            for node in nodes.as_array().unwrap() {
+                if node["named"] != true || node.get("subtypes").is_some() {
+                    continue;
+                }
+                let kind = node["type"].as_str().unwrap();
+                let fields = node
+                    .get("fields")
+                    .and_then(|v| v.as_object())
+                    .into_iter()
+                    .flat_map(|m| m.iter().map(|(name, slot)| (Some(name.as_str()), slot)));
+                let slots = fields.chain(node.get("children").map(|slot| (None, slot)));
+                for (field, slot) in slots {
+                    let holds_type = slot["types"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|ty| matches!(ty["type"].as_str(), Some("type" | "primary_type")));
+                    let recognized = match super::type_context_slots(kind) {
+                        super::TypeSlots::None => false,
+                        super::TypeSlots::All => true,
+                        super::TypeSlots::Fields(fields) => {
+                            field.is_some_and(|field| fields.contains(&field))
+                        }
+                    };
+                    if holds_type && !recognized {
+                        missing.push((kind, field));
+                    }
+                }
+            }
+            assert!(
+                missing.is_empty(),
+                "unrecognized type contexts: {missing:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn require_property_destructure_rejects_defaults_and_nested_patterns() {
+        for (source, binder, expected) in [
+            (
+                "const { f: local } = require('m').pki;",
+                "local",
+                Some(("m", "pki", "f")),
+            ),
+            ("const { f = other } = require('m').pki;", "f", None),
+            (
+                "const { f: local = other } = require('m').pki;",
+                "local",
+                None,
+            ),
+            ("const { pki: { f } } = require('m');", "f", None),
+            ("const { f } = require('m')[key];", "f", None),
+        ] {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_javascript::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            assert!(!tree.root_node().has_error());
+            let declarator = tree
+                .root_node()
+                .named_child(0)
+                .unwrap()
+                .named_child(0)
+                .unwrap();
+            let start = source.find(binder).unwrap();
+            let actual = super::commonjs_require_property_destructure(
+                declarator,
+                source,
+                start..start + binder.len(),
+            );
+            assert_eq!(
+                actual
+                    .as_ref()
+                    .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#19473: refused and foreign import probes were recorded as absent")]
+    fn file_set_probe_records_refused_and_foreign_kinds() {
+        use crate::tsconfig::{AliasResolver, JsTsReadAuthority};
+        use brokk_bifrost_core::analyzer::{
+            Language, ProjectFile, project::Project, project_reads::WorkspacePathKind,
+        };
+        use std::{
+            collections::BTreeSet,
+            path::{Path, PathBuf},
+            sync::{Arc, Mutex},
+        };
+        struct ProbeProject(PathBuf);
+        impl Project for ProbeProject {
+            fn root(&self) -> &Path {
+                &self.0
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                BTreeSet::new()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(BTreeSet::new())
+            }
+            fn analyzable_files(&self, _: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.all_files()
+            }
+            fn file_by_rel_path(&self, _: &Path) -> Option<ProjectFile> {
+                None
+            }
+            fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                let kind = match path.to_str().unwrap() {
+                    "pkg.ts" => WorkspacePathKind::Refused,
+                    "foreign.mjs" => WorkspacePathKind::Directory,
+                    _ => WorkspacePathKind::Absent,
+                };
+                (None, kind)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let project = Arc::new(ProbeProject(root.path().to_path_buf()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let aliases = AliasResolver::new(project.clone()).with_configuration_read_recorder(
+            Arc::new(move |authority, _| recorded.lock().unwrap().push(authority)),
+        );
+        let source = ProjectFile::new(root.path(), "app.ts");
+        for specifier in ["./pkg", "./foreign.mjs"] {
+            assert!(
+                super::resolve_js_ts_module_specifier(
+                    project.as_ref(),
+                    &source,
+                    specifier,
+                    Language::TypeScript,
+                    Some(&aliases)
+                )
+                .is_empty()
+            );
+        }
+        let calls = calls.lock().unwrap();
+        for (path, expected) in [
+            ("pkg.ts", WorkspacePathKind::Refused),
+            ("foreign.mjs", WorkspacePathKind::Directory),
+        ] {
+            assert!(calls.iter().any(|a| matches!(a, JsTsReadAuthority::ModulePathObservation { file, kind, .. } if file.rel_path() == Path::new(path) && *kind == expected)), "{calls:?}");
+            assert!(!calls.iter().any(|a| matches!(a, JsTsReadAuthority::UnresolvedModulePaths { paths, .. } if paths.iter().any(|file| file.rel_path() == Path::new(path)))), "{calls:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#18300: indeterminate import probes were mistaken for absence")]
+    fn indeterminate_candidate_stops_before_later_fallback() {
+        use brokk_bifrost_core::analyzer::{
+            Language, ProjectFile, project::Project, project_reads::WorkspacePathKind,
+        };
+        use std::{
+            collections::BTreeSet,
+            path::{Path, PathBuf},
+            sync::Mutex,
+        };
+        struct ProbeProject {
+            root: PathBuf,
+            visited: Mutex<Vec<PathBuf>>,
+        }
+        impl Project for ProbeProject {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                BTreeSet::new()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(BTreeSet::new())
+            }
+            fn analyzable_files(&self, _: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.all_files()
+            }
+            fn file_by_rel_path(&self, _: &Path) -> Option<ProjectFile> {
+                None
+            }
+            fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                self.visited.lock().unwrap().push(path.to_path_buf());
+                if path == Path::new("first.ts") {
+                    (None, WorkspacePathKind::Indeterminate)
+                } else {
+                    (
+                        Some(ProjectFile::new(&self.root, path)),
+                        WorkspacePathKind::File,
+                    )
+                }
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let project = ProbeProject {
+            root: root.path().to_path_buf(),
+            visited: Mutex::new(Vec::new()),
+        };
+        let mut out = Vec::new();
+        assert!(
+            super::collect_candidate_paths(
+                &project,
+                &project.root,
+                Path::new("first"),
+                Language::TypeScript,
+                Language::TypeScript.extensions(),
+                &mut out
+            )
+            .is_err()
+        );
+        assert!(out.is_empty());
+        assert_eq!(
+            *project.visited.lock().unwrap(),
+            vec![PathBuf::from("first.ts")]
+        );
+    }
+
+    #[test]
+    #[hardwon("#18300: an earlier component alias and later source have conflicting resolutions")]
+    fn alias_component_before_source_is_incomplete_with_both_targets() {
+        use crate::tsconfig::AliasResolver;
+        use brokk_bifrost_core::analyzer::{Language, ProjectFile, project::FilesystemProject};
+        use std::sync::Arc;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@widget":["./Widget.vue","./widget.ts"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("Widget.vue"), "<template />").unwrap();
+        std::fs::write(root.path().join("widget.ts"), "export const x = 1;").unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.path(), "app.ts");
+        let super::JsTsModuleResolution::Unanalyzed(target) = super::resolve_js_ts_binder_module(
+            project.as_ref(),
+            &source,
+            "@widget",
+            Language::TypeScript,
+            Some(&aliases),
+        ) else {
+            panic!("expected conflicting targets");
+        };
+        let diagnostic = format!(
+            "{:?}",
+            super::unanalyzed_import_target_gap(&source, "@widget", &target)
+        );
+        assert!(
+            diagnostic.contains("Widget.vue") && diagnostic.contains("widget.ts"),
+            "{diagnostic}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#18300: indeterminate exact asset probes fell through to a later alias")]
+    fn indeterminate_exact_asset_stops_relative_and_alias_without_absence_receipts() {
+        use super::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use crate::tsconfig::{AliasResolver, JsTsReadAuthority};
+        use brokk_bifrost_core::analyzer::{
+            Language, ProjectFile,
+            project::{FilesystemProject, Project},
+            project_reads::WorkspacePathKind,
+        };
+        use std::{
+            collections::BTreeSet,
+            path::Path,
+            sync::{Arc, Mutex},
+        };
+        struct ProbeProject {
+            inner: FilesystemProject,
+            exact: std::path::PathBuf,
+            seen: Mutex<Vec<std::path::PathBuf>>,
+        }
+        impl Project for ProbeProject {
+            fn root(&self) -> &Path {
+                self.inner.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.inner.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.inner.file_by_rel_path(path)
+            }
+            fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                self.seen.lock().unwrap().push(path.to_path_buf());
+                self.inner.lookup_literal(path)
+            }
+            fn observe_rel_path(
+                &self,
+                path: &Path,
+            ) -> brokk_bifrost_core::analyzer::project_reads::PathObservation {
+                self.seen.lock().unwrap().push(path.to_path_buf());
+                let mut observation = self.inner.observe_rel_path(path);
+                if path == self.exact {
+                    observation.kind = WorkspacePathKind::Indeterminate;
+                }
+                observation
+            }
+            fn read_source_snapshot_limited(
+                &self,
+                file: &ProjectFile,
+                max: usize,
+            ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot>>
+            {
+                self.inner.read_source_snapshot_limited(file, max)
+            }
+        }
+        for (specifier, exact) in [
+            ("./Widget.vue", "Widget.vue"),
+            ("@widget", "first/Widget.vue"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("tsconfig.json"), r#"{"compilerOptions":{"paths":{"@widget":["first/Widget.vue","fallback/widget.ts"]}}}"#).unwrap();
+            std::fs::create_dir_all(root.path().join("fallback")).unwrap();
+            std::fs::write(
+                root.path().join("fallback/widget.ts"),
+                "export const x = 1;",
+            )
+            .unwrap();
+            let project = Arc::new(ProbeProject {
+                inner: FilesystemProject::new(root.path()).unwrap(),
+                exact: exact.into(),
+                seen: Mutex::new(Vec::new()),
+            });
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorded = calls.clone();
+            let aliases = AliasResolver::new(project.clone()).with_configuration_read_recorder(
+                Arc::new(move |authority, _| recorded.lock().unwrap().push(authority)),
+            );
+            let source = ProjectFile::new(root.path(), "app.ts");
+            assert!(matches!(
+                resolve_js_ts_binder_module(
+                    project.as_ref(),
+                    &source,
+                    specifier,
+                    Language::TypeScript,
+                    Some(&aliases)
+                ),
+                JsTsModuleResolution::InventoryUnavailable
+            ));
+            let calls = calls.lock().unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .any(|x| matches!(x, JsTsReadAuthority::ModulePathObservation { file, kind: WorkspacePathKind::Indeterminate, .. } if file.rel_path() == Path::new(exact))),
+                "{calls:?}"
+            );
+            assert!(
+                calls.iter().any(|x| matches!(x, JsTsReadAuthority::UnresolvedModulePaths { paths, .. } if !paths.is_empty())),
+                "{calls:?}"
+            );
+            assert!(!calls.iter().any(|x| matches!(x, JsTsReadAuthority::UnresolvedModulePaths { paths, .. } if paths.iter().any(|file| file.rel_path() == Path::new(exact)))), "{calls:?}");
+            assert!(
+                !project
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|x| x == Path::new("fallback/widget.ts"))
+            );
+        }
+    }
+
+    #[test]
     fn module_identity_boundaries() {
         for (specifier, expected) in [
             ("q", Some(("q", None))),
@@ -1210,9 +2393,17 @@ mod tests {
             std::fs::write(root.path().join(name), "export const value=1;").unwrap();
         }
         let file = ProjectFile::new(root.path(), "caller.ts");
+        let project =
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path()).unwrap();
         for (specifier, expected) in [("./m.js", "m.ts"), ("./fallback.js", "fallback.js.ts")] {
             assert_eq!(
-                super::resolve_js_ts_module_specifier(&file, specifier, Language::TypeScript, None),
+                super::resolve_js_ts_module_specifier(
+                    &project,
+                    &file,
+                    specifier,
+                    Language::TypeScript,
+                    None
+                ),
                 vec![ProjectFile::new(root.path(), expected)]
             );
         }

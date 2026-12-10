@@ -305,6 +305,10 @@ pub(in crate::analyzer::store) struct OwnedRows {
     label: RefCell<String>,
     #[cfg(any(test, feature = "test-support"))]
     published: Cell<bool>,
+    #[cfg(any(test, feature = "test-support"))]
+    pending_identity_visits: Cell<u64>,
+    #[cfg(any(test, feature = "test-support"))]
+    summary_writer_visits: RefCell<BTreeMap<String, u64>>,
 }
 
 impl OwnedRows {
@@ -315,6 +319,27 @@ impl OwnedRows {
         budget: &StoreCacheBudget,
         cancellation: &CancellationToken,
     ) -> Result<Self> {
+        let directory = Self::directory(source, budget, cancellation)?;
+        Self::create_in(&directory, budget, cancellation)
+    }
+
+    /// Summary derivation is bounded by its scheduler and does not own a
+    /// topology-worker permit. Keeping a topology permit until the summary
+    /// barrier could deadlock a wave with more units than permits.
+    pub(in crate::analyzer::store) fn create_for_summary(
+        source: &Connection,
+        budget: &StoreCacheBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Self> {
+        let directory = Self::directory(source, budget, cancellation)?;
+        Self::create_in_with_permit(&directory, budget, cancellation, None)
+    }
+
+    fn directory(
+        source: &Connection,
+        budget: &StoreCacheBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<PathBuf> {
         let directory = {
             let _cancellation = storage::CancellationScope::enter(cancellation);
             let directory = storage::directory(source)?;
@@ -328,7 +353,7 @@ impl OwnedRows {
             }
             directory
         };
-        Self::create_in(&directory, budget, cancellation)
+        Ok(directory)
     }
 
     pub(in crate::analyzer::store) fn create_in(
@@ -338,8 +363,19 @@ impl OwnedRows {
     ) -> Result<Self> {
         let memory = budget.rust_staged_memory.clone();
         let slots = memory.spool_slots();
-        // The permit precedes every file, charge and connection.
+        // The topology permit precedes its file, charge and connection.
         let permit = slots.acquire(cancellation)?;
+        Self::create_in_with_permit(directory, budget, cancellation, Some(permit))
+    }
+
+    fn create_in_with_permit(
+        directory: &Path,
+        budget: &StoreCacheBudget,
+        cancellation: &CancellationToken,
+        permit: Option<Permit>,
+    ) -> Result<Self> {
+        let memory = budget.rust_staged_memory.clone();
+        let slots = memory.spool_slots();
         let pager = ResidentCharge::acquire(budget, PAGER_BYTES);
         let _cancellation = storage::CancellationScope::enter(cancellation);
         let directory = directory.canonicalize().map_err(StoreError::from)?;
@@ -406,7 +442,7 @@ impl OwnedRows {
             memory: memory.clone(),
             budget: budget.clone(),
             cancellation: cancellation.clone(),
-            permit: Some(permit),
+            permit,
             _listener: listener,
             _pager: pager,
             #[cfg(any(test, feature = "test-support"))]
@@ -417,6 +453,10 @@ impl OwnedRows {
             label: RefCell::new(String::new()),
             #[cfg(any(test, feature = "test-support"))]
             published: Cell::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            pending_identity_visits: Cell::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            summary_writer_visits: RefCell::new(BTreeMap::new()),
         };
         let setup = (|| -> Result<()> {
             let _classifier = classifier_statements();
@@ -763,9 +803,43 @@ impl OwnedRows {
         &self,
         family: &'static str,
         refs_per_row: usize,
-        mut visitor: impl FnMut(&[Vec<Value>], usize) -> Result<()>,
+        visitor: impl FnMut(&[Vec<Value>], usize) -> Result<()>,
     ) -> Result<()> {
         assert!(self.sealed.get(), "visit a sealed spool");
+        #[cfg(any(test, feature = "test-support"))]
+        if family.starts_with("summary_") && self.has_family(family) {
+            *self
+                .summary_writer_visits
+                .borrow_mut()
+                .entry(family.into())
+                .or_default() += 1;
+        }
+        self.visit_rows(family, refs_per_row, visitor)
+    }
+
+    /// Read a completed family of the summary's own spool before the other
+    /// derive families are appended. The topology spool stays sealed.
+    pub(in crate::analyzer::store) fn visit_pending(
+        &self,
+        family: &'static str,
+        refs_per_row: usize,
+        visitor: impl FnMut(&[Vec<Value>], usize) -> Result<()>,
+    ) -> Result<()> {
+        assert!(!self.sealed.get(), "pending summary spool is not sealed");
+        #[cfg(any(test, feature = "test-support"))]
+        if family == "summary_identities" && self.has_family(family) {
+            self.pending_identity_visits
+                .set(self.pending_identity_visits.get() + 1);
+        }
+        self.typed(self.visit_rows(family, refs_per_row, visitor))
+    }
+
+    fn visit_rows(
+        &self,
+        family: &'static str,
+        refs_per_row: usize,
+        mut visitor: impl FnMut(&[Vec<Value>], usize) -> Result<()>,
+    ) -> Result<()> {
         let columns = self.columns(family);
         if !self.has_family(family) {
             return Ok(());
@@ -838,12 +912,6 @@ impl OwnedRows {
     pub(in crate::analyzer::store) fn set_label(&self, label: String) {
         *self.label.borrow_mut() = label;
     }
-
-    /// Topology publication read this spool (the rows were not already published).
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::analyzer::store) fn mark_published(&self) {
-        self.published.set(true);
-    }
 }
 
 impl Drop for OwnedRows {
@@ -905,11 +973,13 @@ impl Drop for OwnedRows {
                     payload,
                     published: self.published.get(),
                     sealed: self.sealed.get(),
+                    pending_identity_visits: self.pending_identity_visits.get(),
+                    summary_writer_visits: self.summary_writer_visits.borrow().clone(),
                     shapes: self.shapes.lock().unwrap().clone(),
                 });
         }
         self.memory.spool_closed();
-        // The permit is released last: its holder bounds live files.
+        // A topology permit is released last, after its file is closed.
         drop(self.permit.take());
     }
 }
@@ -955,7 +1025,7 @@ mod tests {
     #[test]
     #[hardwon("#11173: whole-unit staged vectors exceeded the request memory budget")]
     fn m6_owned_spool_chunks_preserve_storage_classes_multiplicity_and_oversize() {
-        let owner = RetentionBudget::new(8 * 1024 * 1024);
+        let owner = RetentionBudget::for_test_capacity(8 * 1024 * 1024);
         let budget = request(&owner);
         let directory = tempfile::tempdir().unwrap();
         let before = owner.accounted_bytes();

@@ -1242,7 +1242,15 @@ fn project_property_relations<'a>(
             }
             ValueFlowRelationKind::MemoryLoad => {
                 let Some(location) = endpoint_location(&relation.source) else {
-                    if field_memory_event(procedure, relation) {
+                    // A member read carries its base value's taint through a
+                    // supplemental row whose source is that value. It is
+                    // container dependence, not a property access, so the
+                    // canonical row of the same load is the read to project.
+                    let base_value_taint = matches!(relation.source, ValueFlowEndpoint::Value(_))
+                        && relation.memory_origin().is_some_and(|origin| {
+                            origin.role() == MemoryRelationRole::Supplemental
+                        });
+                    if !base_value_taint && field_memory_event(procedure, relation) {
                         incomplete_reasons.push(
                             PropertyReachingIncompleteReason::FieldMemoryEndpointUnavailable {
                                 point: relation.point.id(),

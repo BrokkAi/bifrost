@@ -462,6 +462,8 @@ impl PrivateCellFacts {
                 return Ok(None);
             }
         }
+        let mut dispatch_session = oracle
+            .prepare_call_dispatch_session_retained_across_calls(procedure.artifact().clone());
         for call_id in self.calls.get(&location).into_iter().flatten() {
             if cancellation.is_cancelled() {
                 return Err(Interruption::Cancelled.into());
@@ -473,7 +475,7 @@ impl PrivateCellFacts {
             let handle = procedure
                 .call_site_handle(*call_id)
                 .expect("an indexed private-cell call exists");
-            let dispatch = oracle
+            let dispatch = dispatch_session
                 .resolve_call(&handle, &mut staged.request(cancellation))
                 .map_err(InterruptionOrProvider::Provider)?;
             staged.work = staged.work.conservative_add(dispatch.work());

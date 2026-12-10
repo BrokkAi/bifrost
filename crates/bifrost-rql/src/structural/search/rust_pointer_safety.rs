@@ -1,6 +1,7 @@
 //! Query-local Rust pointer findings projected from the shared provenance solver.
 
 use super::{DerivationExecutionCause, Incompleteness};
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use crate::analyzer::semantic::{
     AllocationId, CallBindings, CallSiteHandle, CandidateCoverage, DispatchCandidate,
     DispatchResult, FrozenClosureOwnershipTable, FrozenSelectionStatus, IcfgProvider, IcfgSnapshot,
     IcfgSnapshotLimits, OracleCallContext, OracleLimits, Phase1ClosureOwnershipBuilder,
-    PointerAccessWidth, PointerAlias, PointerByteOffset, PointerInvalidation,
+    PointerAccessKind, PointerAccessWidth, PointerAlias, PointerByteOffset, PointerInvalidation,
     PointerInvalidationCause, PointerInvalidationTarget, PointerOrigin, PointerOriginId,
     PointerOriginKind, PointerRelationStrength, ProcedureHandle, SemanticArtifactCollector,
     SemanticBudget, SemanticOutcome, SemanticProviderError, SemanticRequest, SemanticWork,
@@ -27,18 +28,28 @@ use crate::analyzer::semantic_model::{
 use crate::analyzer::{Language, ProjectFile, WorkspaceAnalyzer};
 use crate::cancellation::CancellationToken;
 use crate::text_utils::compute_line_starts;
-use brokk_bifrost_flow::dataflow::{
-    DataflowError, DataflowRequest, IcfgSolveInput, SemanticInputStatus, SolverBudget,
+use brokk_bifrost_flow_api::dataflow::budget::{DataflowRequest, SolverBudget};
+use brokk_bifrost_flow_api::dataflow::input::{DataflowError, IcfgSolveInput, SemanticInputStatus};
+use brokk_bifrost_flow_api::value_flow::discovery::{
+    BindingCoverage, ClosureLimits, DispatchStatus,
 };
-use brokk_bifrost_flow::value_flow::{
-    ClosureLimits, DiscoveredClosure, PointerBounds, PointerProvenanceAccess,
-    PointerProvenanceAdditionalFacts, PointerProvenanceOrigin, PointerProvenancePlan,
-    ValueFlowCache, ValueFlowInput, ValueFlowMayStatus, ValueFlowProvider, ValueFlowSolveError,
-    WorkspaceValueFlowProvider, discover_closure_with, solve_pointer_provenance_on_snapshot,
+use brokk_bifrost_flow_api::value_flow::plan::ValueFlowInput;
+use brokk_bifrost_flow_api::value_flow::pointer::{
+    PointerBounds, PointerProvenanceAccess, PointerProvenanceAdditionalFacts,
+    PointerProvenanceOrigin,
+};
+use brokk_bifrost_flow_api::value_flow::result::ValueFlowMayStatus;
+use brokk_bifrost_flow_api::value_flow::solve_error::ValueFlowSolveError;
+use brokk_bifrost_flow_lib::engine::PointerProvenancePlan;
+use brokk_bifrost_flow_lib::value_flow::discovery::{DiscoveredClosure, discover_closure_with};
+use brokk_bifrost_flow_lib::value_flow::provider::{
+    ValueFlowCache, ValueFlowProvider, WorkspaceValueFlowProvider,
 };
 
-fn from_status(status: brokk_bifrost_flow::dataflow::SemanticInputStatus) -> Incompleteness {
-    use brokk_bifrost_flow::dataflow::SemanticInputStatus;
+fn from_status(
+    status: brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus,
+) -> Incompleteness {
+    use brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus;
     match status {
         SemanticInputStatus::Cancelled => {
             Incompleteness::Operational(DerivationExecutionCause::Cancelled)
@@ -54,8 +65,10 @@ fn from_status(status: brokk_bifrost_flow::dataflow::SemanticInputStatus) -> Inc
     }
 }
 
-fn skip_incompleteness(reason: &brokk_bifrost_flow::value_flow::SkipReason) -> Incompleteness {
-    use brokk_bifrost_flow::value_flow::SkipReason;
+fn skip_incompleteness(
+    reason: &brokk_bifrost_flow_api::value_flow::discovery::SkipReason,
+) -> Incompleteness {
+    use brokk_bifrost_flow_api::value_flow::discovery::SkipReason;
     match reason {
         SkipReason::ProviderError { .. } => {
             Incompleteness::Operational(DerivationExecutionCause::Provider)
@@ -64,11 +77,7 @@ fn skip_incompleteness(reason: &brokk_bifrost_flow::value_flow::SkipReason) -> I
     }
 }
 
-fn fold_closure_incompleteness(
-    closure: &brokk_bifrost_flow::value_flow::DiscoveredClosure,
-) -> (Incompleteness, Vec<String>, bool) {
-    use brokk_bifrost_flow::value_flow::{BindingCoverage, DispatchStatus};
-
+fn fold_closure_incompleteness(closure: &DiscoveredClosure) -> (Incompleteness, Vec<String>, bool) {
     let mut incompleteness = Incompleteness::Content;
     let mut reasons = Vec::new();
     let mut has_incomplete_status = false;
@@ -188,7 +197,7 @@ fn fold_read_incompleteness(
 
 fn combine_discovery_incompleteness(
     prior: Incompleteness,
-    status: brokk_bifrost_flow::value_flow::ValueFlowDiscoveryStatus,
+    status: brokk_bifrost_flow_api::value_flow::result::ValueFlowDiscoveryStatus,
 ) -> Incompleteness {
     match status.execution_cause() {
         Some(cause) => prior.combine(Incompleteness::Operational(cause)),
@@ -218,7 +227,9 @@ pub(super) struct RustPointerFindings {
     pub(super) retained_source_bytes: usize,
 }
 
-pub(super) fn incomplete_diagnostic_message(reasons: &[String]) -> String {
+pub(super) fn incomplete_diagnostic_message(
+    reasons: &[String],
+) -> brokk_bifrost_core::bounded_output::BoundedProse {
     brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
         format_args!("Rust pointer provenance is incomplete: {reasons:#?}"),
         format_args!("Rust pointer provenance is incomplete"),
@@ -605,7 +616,7 @@ fn modeled_vec_pointer_facts(
 /// Wraps the unchanged executable-mode [`WorkspaceValueFlowProvider`] for
 /// snapshots, dispatch, and call bindings while selecting Rust ownership
 /// procedure interpretations once per `DurableProcedureKey` through the sealed
-/// [`Phase1ClosureOwnershipBuilder`] pinned to `(workspace, active_models)`.
+/// [`Phase1ClosureOwnershipBuilder`] pinned to `(workspace, semantic_model_input)`.
 struct PointerSafetyDiscoveryProvider<'a> {
     inner: WorkspaceValueFlowProvider<'a>,
     artifact_collector: Option<SemanticArtifactCollector>,
@@ -615,12 +626,12 @@ struct PointerSafetyDiscoveryProvider<'a> {
 impl<'a> PointerSafetyDiscoveryProvider<'a> {
     fn new(
         workspace: &'a WorkspaceAnalyzer,
-        active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
         artifact_collector: Option<SemanticArtifactCollector>,
     ) -> Self {
-        let icfg = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
+        let icfg = WorkspaceIcfgProvider::with_semantic_model_input(
             workspace,
-            active_models.clone(),
+            semantic_model_input.clone(),
         );
         let inner = WorkspaceValueFlowProvider::with_oracle(
             icfg.oracle().clone(),
@@ -630,7 +641,10 @@ impl<'a> PointerSafetyDiscoveryProvider<'a> {
         Self {
             inner,
             artifact_collector,
-            builder: RefCell::new(Phase1ClosureOwnershipBuilder::new(workspace, active_models)),
+            builder: RefCell::new(Phase1ClosureOwnershipBuilder::new(
+                workspace,
+                semantic_model_input,
+            )),
         }
     }
 
@@ -779,7 +793,7 @@ fn prepare_icfg_solve_input<'a>(
 pub(super) struct PointerClosureDiscovery<'a> {
     pub(super) workspace: &'a WorkspaceAnalyzer,
     pub(super) selected_root: ProcedureHandle,
-    pub(super) active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+    pub(super) semantic_model_input: SemanticModelInput,
     pub(super) artifact_collector: Option<SemanticArtifactCollector>,
     pub(super) closure: DiscoveredClosure,
     pub(super) frozen_table: Arc<FrozenClosureOwnershipTable<'a>>,
@@ -800,20 +814,20 @@ impl PointerClosureDiscovery<'_> {
 pub(super) fn discover_pointer_closure<'a>(
     workspace: &'a WorkspaceAnalyzer,
     root: &ProcedureHandle,
-    active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     artifact_collector: Option<SemanticArtifactCollector>,
     semantic_budget: &mut SemanticBudget,
     cancellation: &CancellationToken,
 ) -> Result<PointerClosureDiscovery<'a>, String> {
-    let _model_scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+    let _model_scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
         workspace.analyzer(),
-        active_models.clone(),
+        semantic_model_input.clone(),
     );
     let omissions =
         crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
     let discovery_provider = PointerSafetyDiscoveryProvider::new(
         workspace,
-        active_models.clone(),
+        semantic_model_input.clone(),
         artifact_collector.clone(),
     );
     let closure = discover_closure_with(
@@ -834,7 +848,7 @@ pub(super) fn discover_pointer_closure<'a>(
     Ok(PointerClosureDiscovery {
         workspace,
         selected_root,
-        active_models,
+        semantic_model_input,
         artifact_collector,
         closure,
         frozen_table,
@@ -848,17 +862,18 @@ pub(super) fn discover_pointer_closure<'a>(
 pub(super) fn analyze(
     workspace: &WorkspaceAnalyzer,
     root: &crate::analyzer::semantic::ProcedureHandle,
-    active_models: Option<std::sync::Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     guards: Option<&brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::CompiledGuardBindings>,
     semantic_budget: &mut SemanticBudget,
-    solver_work: brokk_bifrost_flow::dataflow::SolverWork,
+    solver_work: brokk_bifrost_flow_api::dataflow::budget::SolverWork,
     max_source_bytes: usize,
+    barrier_out_at_sinks: bool,
     cancellation: &CancellationToken,
 ) -> Result<RustPointerFindings, String> {
     let discovery = discover_pointer_closure(
         workspace,
         root,
-        active_models,
+        semantic_model_input,
         None,
         semantic_budget,
         cancellation,
@@ -869,6 +884,7 @@ pub(super) fn analyze(
         semantic_budget,
         solver_work,
         max_source_bytes,
+        barrier_out_at_sinks,
         cancellation,
     )
 }
@@ -878,8 +894,9 @@ pub(super) fn solve_pointer_closure<'a>(
     discovery: PointerClosureDiscovery<'a>,
     guards: Option<&brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::CompiledGuardBindings>,
     semantic_budget: &mut SemanticBudget,
-    solver_work: brokk_bifrost_flow::dataflow::SolverWork,
+    solver_work: brokk_bifrost_flow_api::dataflow::budget::SolverWork,
     max_source_bytes: usize,
+    barrier_out_at_sinks: bool,
     cancellation: &CancellationToken,
 ) -> Result<RustPointerFindings, String> {
     solve_pointer_closure_inner(
@@ -889,6 +906,7 @@ pub(super) fn solve_pointer_closure<'a>(
         semantic_budget,
         solver_work,
         max_source_bytes,
+        barrier_out_at_sinks,
         cancellation,
     )
 }
@@ -899,8 +917,9 @@ fn solve_pointer_closure_inner<'a>(
     _guards: Option<&brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::CompiledGuardBindings>,
     seeded_icfg_outcome: Option<SemanticOutcome<IcfgSnapshot>>,
     semantic_budget: &mut SemanticBudget,
-    solver_work: brokk_bifrost_flow::dataflow::SolverWork,
+    solver_work: brokk_bifrost_flow_api::dataflow::budget::SolverWork,
     max_source_bytes: usize,
+    barrier_out_at_sinks: bool,
     cancellation: &CancellationToken,
 ) -> Result<RustPointerFindings, String> {
     let PointerClosureDiscovery {
@@ -908,7 +927,7 @@ fn solve_pointer_closure_inner<'a>(
         omissions,
         workspace,
         selected_root,
-        active_models,
+        semantic_model_input,
         artifact_collector,
         closure,
         frozen_table,
@@ -940,8 +959,9 @@ fn solve_pointer_closure_inner<'a>(
         });
     }
     let root = &selected_root;
-    let additional_pointer_facts = active_models
-        .as_deref()
+    let additional_pointer_facts = semantic_model_input
+        .snapshot()
+        .map(std::sync::Arc::as_ref)
         .and_then(ActiveSemanticModelSnapshot::semantic_model_overlay)
         .map(|overlay| modeled_vec_pointer_facts(&closure.snapshots, overlay))
         .unwrap_or_default();
@@ -951,7 +971,8 @@ fn solve_pointer_closure_inner<'a>(
         closure.bindings,
         additional_pointer_facts,
     )
-    .map_err(|error| format!("pointer provenance plan failed: {error}"))?;
+    .map_err(|error| format!("pointer provenance plan failed: {error}"))?
+    .with_barrier_out_at_sinks(barrier_out_at_sinks);
     let icfg_provider = frozen_table
         .icfg_provider()
         .with_artifact_collector(artifact_collector.clone());
@@ -993,14 +1014,15 @@ fn solve_pointer_closure_inner<'a>(
         closure_has_incomplete_status = true;
     }
     let mut solver_budget = SolverBudget::new(solver_work);
-    let result = match solve_pointer_provenance_on_snapshot(
-        &icfg_provider,
-        &plan,
-        input,
-        OracleLimits::default(),
-        semantic_budget,
-        &mut DataflowRequest::new(&mut solver_budget, cancellation),
-    ) {
+    let result = match brokk_bifrost_flow_lib::engine::engine()
+        .solve_pointer_provenance_on_snapshot(
+            &icfg_provider,
+            &plan,
+            input,
+            OracleLimits::default(),
+            semantic_budget,
+            &mut DataflowRequest::new(&mut solver_budget, cancellation),
+        ) {
         Ok(result) => result,
         Err(ValueFlowSolveError::CaptureProjectionCancelled) => {
             incompleteness = incompleteness.combine(Incompleteness::Operational(
@@ -1069,6 +1091,20 @@ fn solve_pointer_closure_inner<'a>(
 
     incompleteness =
         combine_discovery_incompleteness(incompleteness, result.value_flow().discovery_status());
+    if let Some(termination) = result.sink_barrier_termination() {
+        use brokk_bifrost_flow_api::dataflow::budget::SolverTermination;
+        let cause = match termination {
+            SolverTermination::FixedPoint => None,
+            SolverTermination::Cancelled => Some(DerivationExecutionCause::Cancelled),
+            SolverTermination::ExceededBudget(_) => Some(DerivationExecutionCause::Budget),
+        };
+        if let Some(cause) = cause {
+            incompleteness = incompleteness.combine(Incompleteness::Operational(cause));
+            reasons.push(format!(
+                "outgoing sink-barrier propagation stopped: {termination:?}"
+            ));
+        }
+    }
     incompleteness = fold_read_incompleteness(
         incompleteness,
         &mut reasons,
@@ -1224,7 +1260,10 @@ fn solve_pointer_closure_inner<'a>(
                             PointerOriginKind::Allocation { .. } => "allocation",
                         },
                         invalidation_cause,
-                        access_kind: access.access.kind.label(),
+                        access_kind: match access.access.kind {
+                            PointerAccessKind::WriteWithoutDrop => "write",
+                            kind => kind.label(),
+                        },
                         strength: strength.label(),
                         path_proven,
                         bounds: bounds_label(origin.bounds),
@@ -1722,7 +1761,7 @@ fn stable_origin_id(
 ) -> String {
     let mut digest = Sha256::new();
     digest.update(b"bifrost.rust.pointer_origin.v1\0");
-    digest.update(brokk_bifrost_flow::flow_state::procedure_wire_id(procedure).as_bytes());
+    digest.update(brokk_bifrost_flow_api::flow_state::procedure_wire_id(procedure).as_bytes());
     digest.update((origin_index as u64).to_le_bytes());
     brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&digest.finalize().into())
 }
@@ -1738,7 +1777,7 @@ fn stable_finding_id(
     let mut digest = Sha256::new();
     digest.update(b"bifrost.rust.pointer_finding.v1\0");
     digest.update(relation.as_bytes());
-    digest.update(brokk_bifrost_flow::flow_state::procedure_wire_id(procedure).as_bytes());
+    digest.update(brokk_bifrost_flow_api::flow_state::procedure_wire_id(procedure).as_bytes());
     digest.update((point as u64).to_le_bytes());
     digest.update(origin_id.as_bytes());
     digest.update((witness_identity as u64).to_le_bytes());
@@ -2540,6 +2579,7 @@ pub fn f(x: i64) -> *const i64 {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
         let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -2607,15 +2647,19 @@ pub fn f(x: i64) -> *const i64 {
             ),
             (
                 QueryReadIncomplete::ProofStopped {
-                    reason: "non-deterministic proof stop",
-                    cause: None,
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        "non-deterministic proof stop",
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 },
                 DerivationExecutionCause::Provider,
             ),
             (
                 QueryReadIncomplete::ProofStopped {
-                    reason: "ownership lexical guard acquisition stopped",
-                    cause: Some(DerivationExecutionCause::Budget),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        "ownership lexical guard acquisition stopped",
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 },
                 DerivationExecutionCause::Budget,
             ),
@@ -2656,6 +2700,7 @@ pub fn f(x: i64) -> *const i64 {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::structural::search::tests::ensure_test_semantic_ir(&ws2);
         let lib_file = ProjectFile::new(project2.root().to_path_buf(), "src/lib.rs");
         let helper_file = ProjectFile::new(project2.root().to_path_buf(), "src/helper.rs");
         let mut b2 = SemanticBudget::default();
@@ -2689,11 +2734,12 @@ pub fn f(x: i64) -> *const i64 {
         let findings = analyze(
             &ws2,
             &caller,
-            None,
+            SemanticModelInput::ModelFree,
             None,
             &mut SemanticBudget::default(),
             SolverBudget::default().limits(),
             1024 * 1024,
+            false,
             &cancellation,
         )
         .expect("pointer analysis returns partial findings when callee syntax is stale");
@@ -2732,6 +2778,7 @@ pub fn f(x: i64) -> *const i64 {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
         let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -2869,7 +2916,7 @@ pub fn f(x: i64) -> *const i64 {
         let discovery = discover_pointer_closure(
             &workspace,
             &proc_a,
-            None,
+            SemanticModelInput::ModelFree,
             None,
             &mut SemanticBudget::default(),
             &cancellation,
@@ -2883,6 +2930,7 @@ pub fn f(x: i64) -> *const i64 {
             &mut SemanticBudget::default(),
             SolverBudget::default().limits(),
             1024 * 1024,
+            false,
             &cancelled,
         )
         .expect("cancelled phase 2 returns incomplete findings, not Provider error");
@@ -2895,7 +2943,7 @@ pub fn f(x: i64) -> *const i64 {
         let discovery2 = discover_pointer_closure(
             &workspace,
             &proc_a,
-            None,
+            SemanticModelInput::ModelFree,
             None,
             &mut SemanticBudget::default(),
             &cancellation,
@@ -2909,6 +2957,7 @@ pub fn f(x: i64) -> *const i64 {
             &mut tiny_budget,
             SolverBudget::default().limits(),
             1024 * 1024,
+            false,
             &cancellation,
         )
         .expect("budget-exhausted phase 2 returns incomplete findings, not Provider error");
@@ -2925,7 +2974,7 @@ pub fn f(x: i64) -> *const i64 {
         let discovery_seeded_cancel = discover_pointer_closure(
             &workspace,
             &proc_a,
-            None,
+            SemanticModelInput::ModelFree,
             None,
             &mut SemanticBudget::default(),
             &cancellation,
@@ -2941,6 +2990,7 @@ pub fn f(x: i64) -> *const i64 {
             &mut SemanticBudget::default(),
             SolverBudget::default().limits(),
             1024 * 1024,
+            false,
             &cancelled,
         )
         .expect("seeded Cancelled(Some(snapshot)) must not stringify to Provider error");
@@ -2961,7 +3011,7 @@ pub fn f(x: i64) -> *const i64 {
         let discovery_seeded_budget = discover_pointer_closure(
             &workspace,
             &proc_a,
-            None,
+            SemanticModelInput::ModelFree,
             None,
             &mut SemanticBudget::default(),
             &cancellation,
@@ -2981,6 +3031,7 @@ pub fn f(x: i64) -> *const i64 {
             &mut SemanticBudget::default(),
             zero_capture_work,
             1024 * 1024,
+            false,
             &cancellation,
         )
         .expect("seeded partial with refused capture grant must not stringify to Provider error");
@@ -3030,6 +3081,7 @@ pub fn f(x: i64) -> *const i64 {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
         let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -3080,7 +3132,8 @@ pub fn f(x: i64) -> *const i64 {
         ));
 
         let _scope = AnalyzerQueryScope::new(workspace.analyzer());
-        let provider = PointerSafetyDiscoveryProvider::new(&workspace, None, None);
+        let provider =
+            PointerSafetyDiscoveryProvider::new(&workspace, SemanticModelInput::ModelFree, None);
 
         // 1. Cold miss vs warm hit (via alias_caller) full-channel read-set
         // parity (#7262): compare digest, sorted keys, channels, and
@@ -3349,6 +3402,7 @@ pub fn f(x: i64) -> *const i64 {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
         let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -3377,8 +3431,10 @@ pub fn f(x: i64) -> *const i64 {
         let selected = ctx.select_ownership_procedure_with(&file, simple.clone(), |ws, base, _| {
             ws.analyzer()
                 .record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason: "injected operational observation on Complete",
-                    cause: Some(DerivationExecutionCause::Budget),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        "injected operational observation on Complete",
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 });
             Ok(SemanticOutcome::Complete {
                 value: base.clone(),

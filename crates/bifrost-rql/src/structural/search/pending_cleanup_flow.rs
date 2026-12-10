@@ -384,6 +384,7 @@ fn diagnostic(
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -393,7 +394,7 @@ fn diagnostic(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: language_for_file(procedure.file()).config_label(),
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "{} pending cleanup flow is incomplete: {reason}",
                 procedure.wire_id()
             ),

@@ -249,9 +249,7 @@ mod tests {
             if node.kind() == "method_declaration" {
                 methods.push(node);
             }
-            for i in (0..node.child_count()).rev() {
-                stack.push(node.child(i).unwrap());
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_children_reversed(node, &mut stack);
         }
         let Documentation::Parsed(first) = for_declaration(methods[0], source) else {
             panic!("line documentation lost");

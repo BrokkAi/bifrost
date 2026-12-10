@@ -31,7 +31,7 @@ fn report_incomplete(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) {
     let language = crate::analyzer::common::language_for_file(file).config_label();
-    let message = format!(
+    let message = brokk_bifrost_core::bounded_prose!(
         "{rule}: C/C++ range evidence is incomplete ({reason}) for {}",
         rel_path_string(file)
     );
@@ -47,6 +47,7 @@ fn report_incomplete(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness,

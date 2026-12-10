@@ -2,7 +2,7 @@
 mod js_ts_extraction_tests {
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    pub(super) use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     pub(super) use std::sync::Arc;
 
@@ -14,7 +14,7 @@ mod js_ts_extraction_tests {
 
     pub(super) use brokk_bifrost_analysis::analyzer::store::epoch;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    pub(super) use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     pub(super) use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
@@ -32,13 +32,13 @@ mod js_ts_extraction_tests {
         fn check<A: LanguageAdapter>(adapter: &A, prior_epoch: &str, file: &ProjectFile) {
             let state = parse_state(adapter, file);
             let oid = oid_for(state.source.as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let keys = adapter.storage_language_keys();
             for (key, _) in &keys {
                 let generation = store.ensure_language_epoch_value(key, prior_epoch).unwrap();
                 store
                     .write_parsed_blob_at_generation(
-                        &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                        &brokk_bifrost_store::analyzer::store::test_blob_file(),
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, key),
                         generation,
                         adapter,
@@ -303,14 +303,28 @@ mod js_ts_extraction_tests {
         let root = temp.path();
         let java_file = write_file(root, "src/demo/One.java", "package demo;\nclass One {}\n");
         let ts_file = write_file(root, "src/two.ts", "export class Two {}\n");
-        let java_oid = oid_for(java_file.read_to_string().unwrap().as_bytes());
-        let ts_oid = oid_for(ts_file.read_to_string().unwrap().as_bytes());
+        let java_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(java_file.root(), java_file.rel_path())
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
+        let ts_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(ts_file.root(), ts_file.rel_path())
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
         let java = JavaAdapter;
         let ts = TypescriptAdapter;
         let java_state = parse_state(&java, &java_file);
         let ts_state = parse_state(&ts, &ts_file);
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .ensure_language_epoch_value("java", "epoch-a")
             .unwrap();

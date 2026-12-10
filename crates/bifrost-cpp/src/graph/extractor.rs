@@ -30,6 +30,7 @@ use brokk_bifrost_core::analyzer::memo_attribution::CaptureScopedMemo;
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::semantic_diagnostics::contains_node as node_is_within;
+use brokk_bifrost_core::analyzer::structural::adapter_helpers::is_spread_argument_node;
 use brokk_bifrost_core::analyzer::tree_walk::{
     ParentIndex, WalkControl, children_iter, first_named_child_of_kind, parent_if_field,
     push_named_children_reversed, root_node, walk_named_tree_preorder,
@@ -45,6 +46,7 @@ use brokk_bifrost_core::hash::{HashMap, HashSet};
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Instant;
 use tree_sitter::Node;
@@ -65,7 +67,13 @@ pub fn type_reference_candidate_scan_count_for_test() -> usize {
     TYPE_REFERENCE_CANDIDATE_SCAN_COUNT.with(Cell::get)
 }
 
-pub struct ScanCtx<'a> {
+/// Everything an inverse scan learns from the file alone.
+///
+/// A Type-family scan walks one file once while classifying the node for every
+/// physical declaration of the logical type. The walk state, tree, bindings,
+/// using-enum state and caches are therefore shared, while [`ScanCtx`] adds the
+/// per-declaration view the existing classifier reads.
+pub struct ScanFileState<'a> {
     pub analyzer: CppGraphSource<'a>,
     pub visibility: &'a VisibilityIndex<'a>,
     pub file: &'a ProjectFile,
@@ -80,19 +88,12 @@ pub struct ScanCtx<'a> {
     recovered_sentinel_classes: &'a [CppSentinelRecoveredClass],
     class_ranges: Option<&'a ClassRangeIndex>,
     pub line_starts: &'a [usize],
-    pub spec: &'a TargetSpec,
-    pub target_group: &'a HashSet<CodeUnit>,
-    pub has_proven_visible_type_target: bool,
     uses_c_semantics: bool,
-    type_reference_component_names: HashSet<String>,
-    pub target_declaration_ranges: Vec<Range>,
-    target_macro_declaration_bytes: Vec<usize>,
     pub bindings: LocalInferenceEngine<CppScanBinding>,
     local_shadows: LocalInferenceEngine<()>,
     using_enum_owners: ScopedUsingEnumOwners,
     semantic_using_enum_owners: SemanticUsingEnumOwners,
     needs_using_enum_member_resolution: bool,
-    pub usages: &'a mut UsageAccumulator,
     pub enclosing_cache: CaptureScopedMemo<RefCell<HashMap<(usize, usize), EnclosingContext>>>,
     pub enclosing_owner_cache: CaptureScopedMemo<RefCell<HashMap<CodeUnit, Option<CodeUnit>>>>,
     lexical_scope_cache: LexicalScopeCache,
@@ -103,9 +104,84 @@ pub struct ScanCtx<'a> {
     receiver_canonical_type_cache: CaptureScopedMemo<RefCell<HashMap<CodeUnit, Option<CodeUnit>>>>,
 }
 
-impl ScanCtx<'_> {
+impl ScanFileState<'_> {
     fn recovered_sentinel_scope(&self, node: Node<'_>) -> Option<Vec<String>> {
         cpp_sentinel_recovered_scope_for_node(node, self.source, self.recovered_sentinel_classes)
+    }
+}
+
+impl<'a> ScanFileState<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        analyzer: &CppGraphSource<'a>,
+        visibility: &'a VisibilityIndex<'a>,
+        file: &'a ProjectFile,
+        prepared: &'a PreparedSyntaxTree,
+        recovered_sentinel_classes: &'a [CppSentinelRecoveredClass],
+        class_ranges: Option<&'a ClassRangeIndex>,
+        needs_using_enum_member_resolution: bool,
+    ) -> Self {
+        let root = prepared.tree().root_node();
+        let source = prepared.source();
+        let ordinary_type_imports =
+            initialized_ordinary_type_imports(root, analyzer, visibility, file, source);
+        Self {
+            analyzer: *analyzer,
+            visibility,
+            file,
+            source,
+            ancestry: ParentIndex::new(root),
+            ordinary_type_imports,
+            recovered_sentinel_classes,
+            class_ranges,
+            line_starts: prepared.line_starts(),
+            uses_c_semantics: analyzer.reference_uses_c_semantics(file),
+            bindings: LocalInferenceEngine::new(LocalInferenceConfig::default()),
+            local_shadows: LocalInferenceEngine::new(LocalInferenceConfig::default()),
+            using_enum_owners: ScopedUsingEnumOwners::new(),
+            semantic_using_enum_owners: SemanticUsingEnumOwners::new(),
+            needs_using_enum_member_resolution,
+            enclosing_cache: CaptureScopedMemo::new(RefCell::new(HashMap::default())),
+            enclosing_owner_cache: CaptureScopedMemo::new(RefCell::new(HashMap::default())),
+            lexical_scope_cache: LexicalScopeCache::new(visibility, file),
+            lexical_free_function_cache: CaptureScopedMemo::new(RefCell::new(HashMap::default())),
+            member_owner_cache: CaptureScopedMemo::new(RefCell::new(HashMap::default())),
+            global_field_internal_linkage_cache: CaptureScopedMemo::new(RefCell::new(
+                HashMap::default(),
+            )),
+            receiver_canonical_type_cache: CaptureScopedMemo::new(RefCell::new(HashMap::default())),
+        }
+    }
+}
+
+/// The per-declaration view of one inverse scan.
+///
+/// It borrows the shared [`ScanFileState`] and dereferences to it, so the
+/// existing classifier keeps reading file fields as `ctx.analyzer`,
+/// `ctx.visibility`, `ctx.bindings` and so on while owner-specific values live
+/// directly on this struct.
+pub struct ScanCtx<'ctx, 'a> {
+    pub file_state: &'ctx mut ScanFileState<'a>,
+    pub spec: &'ctx TargetSpec,
+    pub target_group: &'ctx HashSet<CodeUnit>,
+    pub has_proven_visible_type_target: bool,
+    type_reference_component_names: &'ctx HashSet<String>,
+    pub target_declaration_ranges: &'ctx [Range],
+    target_macro_declaration_bytes: &'ctx [usize],
+    pub usages: &'ctx mut UsageAccumulator,
+}
+
+impl<'ctx, 'a> Deref for ScanCtx<'ctx, 'a> {
+    type Target = ScanFileState<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.file_state
+    }
+}
+
+impl<'ctx, 'a> DerefMut for ScanCtx<'ctx, 'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.file_state
     }
 }
 
@@ -121,6 +197,57 @@ pub fn prepare_file(
     file: &ProjectFile,
 ) -> Option<Arc<PreparedSyntaxTree>> {
     cpp.prepared_syntax(token, file)
+}
+
+/// Whether a target's Type scan applies to `file`, and the visibility fact the
+/// scan records for it.
+///
+/// A Type-family scan shares one traversal while classifying every physical
+/// declaration with its own `spec` and `target_group`. The caller asks each
+/// owner this gate first so only declarations whose own scan would have run
+/// participate in the family.
+pub fn type_scan_gate(
+    analyzer: &CppGraphSource<'_>,
+    visibility: &VisibilityIndex<'_>,
+    file: &ProjectFile,
+    spec: &TargetSpec,
+    target_group: &HashSet<CodeUnit>,
+) -> (bool, bool) {
+    if spec.kind != TargetKind::Type {
+        return (true, false);
+    }
+    let has_proven_visible_type_target = target_group.iter().any(|target| {
+        same_logical_symbol(target, &spec.target) && visibility.is_physically_visible(file, target)
+    }) || {
+        let candidates = visibility
+            .visible_identifier_candidates(file, spec.target.identifier())
+            .collect::<Vec<_>>();
+        visibility.c_tag_declaration_family_matches_target(
+            analyzer,
+            file,
+            &candidates,
+            &spec.target,
+        )
+    };
+    let has_visible_conflicting_candidate = !has_proven_visible_type_target
+        && visibility
+            .visible_identifier_candidates(file, spec.target.identifier())
+            .any(|candidate| {
+                candidate != &spec.target
+                    && !target_group.contains(candidate)
+                    && same_logical_symbol(candidate, &spec.target)
+                    && visibility.is_physically_visible(file, candidate)
+                    && !visibility.c_tag_declaration_family_matches_target(
+                        analyzer,
+                        file,
+                        std::slice::from_ref(&candidate),
+                        &spec.target,
+                    )
+            });
+    (
+        !has_visible_conflicting_candidate,
+        has_proven_visible_type_target,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -139,38 +266,9 @@ pub fn scan_prepared_file(
         return;
     }
     let needs_using_enum_member_resolution = spec.enum_owner_kind == EnumOwnerKind::Scoped;
-    let has_proven_visible_type_target = spec.kind == TargetKind::Type
-        && (target_group.iter().any(|target| {
-            same_logical_symbol(target, &spec.target)
-                && visibility.is_physically_visible(file, target)
-        }) || {
-            let candidates = visibility
-                .visible_identifier_candidates(file, spec.target.identifier())
-                .collect::<Vec<_>>();
-            visibility.c_tag_declaration_family_matches_target(
-                analyzer,
-                file,
-                &candidates,
-                &spec.target,
-            )
-        });
-    if spec.kind == TargetKind::Type
-        && !has_proven_visible_type_target
-        && visibility
-            .visible_identifier_candidates(file, spec.target.identifier())
-            .any(|candidate| {
-                candidate != &spec.target
-                    && !target_group.contains(candidate)
-                    && same_logical_symbol(candidate, &spec.target)
-                    && visibility.is_physically_visible(file, candidate)
-                    && !visibility.c_tag_declaration_family_matches_target(
-                        analyzer,
-                        file,
-                        std::slice::from_ref(&candidate),
-                        &spec.target,
-                    )
-            })
-    {
+    let (applies, has_proven_visible_type_target) =
+        type_scan_gate(analyzer, visibility, file, spec, target_group);
+    if !applies {
         return;
     }
     let macro_target_declaration_ranges = if spec.kind == TargetKind::Macro {
@@ -216,45 +314,24 @@ pub fn scan_prepared_file(
     {
         return;
     }
-    let ordinary_type_imports = initialized_ordinary_type_imports(
-        prepared.tree().root_node(),
+    let mut file_state = ScanFileState::new(
         analyzer,
         visibility,
         file,
-        prepared.source(),
-    );
-    let mut ctx = ScanCtx {
-        analyzer: *analyzer,
-        visibility,
-        file,
-        source: prepared.source(),
-        ancestry: ParentIndex::new(prepared.tree().root_node()),
-        ordinary_type_imports,
+        prepared,
         recovered_sentinel_classes,
         class_ranges,
-        line_starts: prepared.line_starts(),
+        needs_using_enum_member_resolution,
+    );
+    let mut ctx = ScanCtx {
+        file_state: &mut file_state,
         spec,
         target_group,
         has_proven_visible_type_target,
-        uses_c_semantics: analyzer.reference_uses_c_semantics(file),
-        type_reference_component_names,
-        target_declaration_ranges,
-        target_macro_declaration_bytes,
-        bindings: LocalInferenceEngine::new(LocalInferenceConfig::default()),
-        local_shadows: LocalInferenceEngine::new(LocalInferenceConfig::default()),
-        using_enum_owners: ScopedUsingEnumOwners::new(),
-        semantic_using_enum_owners: SemanticUsingEnumOwners::new(),
-        needs_using_enum_member_resolution,
+        type_reference_component_names: &type_reference_component_names,
+        target_declaration_ranges: &target_declaration_ranges,
+        target_macro_declaration_bytes: &target_macro_declaration_bytes,
         usages,
-        enclosing_cache: CaptureScopedMemo::new(RefCell::new(HashMap::default())),
-        enclosing_owner_cache: CaptureScopedMemo::new(RefCell::new(HashMap::default())),
-        lexical_scope_cache: LexicalScopeCache::new(visibility, file),
-        lexical_free_function_cache: CaptureScopedMemo::new(RefCell::new(HashMap::default())),
-        member_owner_cache: CaptureScopedMemo::new(RefCell::new(HashMap::default())),
-        global_field_internal_linkage_cache: CaptureScopedMemo::new(RefCell::new(
-            HashMap::default(),
-        )),
-        receiver_canonical_type_cache: CaptureScopedMemo::new(RefCell::new(HashMap::default())),
     };
     if needs_using_enum_member_resolution {
         collect_semantic_using_enums(prepared.tree().root_node(), &mut ctx);
@@ -266,11 +343,128 @@ pub fn scan_prepared_file(
     scan_node(prepared.tree().root_node(), &mut ctx);
 }
 
+/// One physical declaration in a shared Type-family scan.
+///
+/// The values are the owner's own view of the file: its spec, target group,
+/// precomputed gate, declaration ranges, component names and accumulator. They
+/// are never merged with a sibling declaration's view; the shared traversal
+/// only shares the file state.
+pub struct TypeFamilyOwner<'o> {
+    pub spec: &'o TargetSpec,
+    pub target_group: &'o HashSet<CodeUnit>,
+    pub has_proven_visible_type_target: bool,
+    pub target_declaration_ranges: &'o [Range],
+    pub type_reference_component_names: &'o HashSet<String>,
+    pub usages: &'o mut UsageAccumulator,
+}
+
+/// Scan one prepared file once for every physical declaration in a Type family.
+///
+/// Every owner is already known to pass its own [`type_scan_gate`] and to have
+/// an uncapped accumulator. The file is admitted with one conservative
+/// component-name prefilter, then the same iterative walk seeds the file state
+/// once per node and asks each still-active owner's classifier in turn. One
+/// owner reaching its cap stops only that owner's recording; the walk keeps
+/// descending until every owner is capped or the tree ends.
+pub fn scan_prepared_file_for_type_family(
+    analyzer: &CppGraphSource<'_>,
+    visibility: &VisibilityIndex<'_>,
+    file: &ProjectFile,
+    prepared: &PreparedSyntaxTree,
+    recovered_sentinel_classes: &[CppSentinelRecoveredClass],
+    class_ranges: Option<&ClassRangeIndex>,
+    owners: &mut [TypeFamilyOwner<'_>],
+) {
+    debug_assert!(
+        owners
+            .iter()
+            .all(|owner| owner.spec.kind == TargetKind::Type),
+        "a Type-family scan only carries Type declarations"
+    );
+    if owners.is_empty() || owners.iter().all(|owner| owner.usages.limit_reached()) {
+        return;
+    }
+    // Admit the file when any owner's own structural prefilter would admit it.
+    // A bare union of terminal names is not enough: it also contains common
+    // member aliases such as `type`, so a name-only check would admit unrelated
+    // `Trait<T>::type` spellings that the qualified-alias shape test rejects.
+    if !file_may_reference_type_family(
+        prepared.tree().root_node(),
+        prepared.source(),
+        analyzer,
+        visibility,
+        file,
+        owners,
+    ) {
+        return;
+    }
+    let mut file_state = ScanFileState::new(
+        analyzer,
+        visibility,
+        file,
+        prepared,
+        recovered_sentinel_classes,
+        class_ranges,
+        false,
+    );
+    let mut walk = TypeFamilyWalk {
+        file: &mut file_state,
+        owners,
+    };
+    walk_scan_tree(prepared.tree().root_node(), &mut walk);
+}
+
+struct TypeFamilyWalk<'ctx, 'a, 'o> {
+    file: &'ctx mut ScanFileState<'a>,
+    owners: &'ctx mut [TypeFamilyOwner<'o>],
+}
+
+impl<'ctx, 'a, 'o> ScanWalk<'a> for TypeFamilyWalk<'ctx, 'a, 'o> {
+    fn file_state(&mut self) -> &mut ScanFileState<'a> {
+        &mut *self.file
+    }
+
+    fn limit_reached(&self) -> bool {
+        self.owners.iter().all(|owner| owner.usages.limit_reached())
+    }
+
+    fn seed_node(&mut self, node: Node<'_>) {
+        let mut seed = TypeSeedCtx(&mut *self.file);
+        seed_declarations(node, &mut seed);
+    }
+
+    fn seed_fractured_prefix(&mut self, node: Node<'_>) {
+        let mut seed = TypeSeedCtx(&mut *self.file);
+        seed_fractured_function_prefix(node, &mut seed);
+    }
+
+    fn record_node(&mut self, node: Node<'_>) {
+        let file = &mut *self.file;
+        let owners = &mut *self.owners;
+        for owner in owners.iter_mut() {
+            if owner.usages.limit_reached() {
+                continue;
+            }
+            let mut ctx = ScanCtx {
+                file_state: &mut *file,
+                spec: owner.spec,
+                target_group: owner.target_group,
+                has_proven_visible_type_target: owner.has_proven_visible_type_target,
+                type_reference_component_names: owner.type_reference_component_names,
+                target_declaration_ranges: owner.target_declaration_ranges,
+                target_macro_declaration_bytes: &[],
+                usages: &mut *owner.usages,
+            };
+            maybe_record_type_hit(node, &mut ctx);
+        }
+    }
+}
+
 /// Scan a macro target without maintaining the declaration and lexical state
 /// required by ordinary C and C++ symbols. Macro activation comes entirely
 /// from [`VisibilityIndex`], so rebuilding unrelated binding state at every
 /// node makes generated tables needlessly expensive.
-fn scan_macro_nodes(root: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn scan_macro_nodes(root: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     walk_named_tree_preorder(root, true, |node| {
         if ctx.usages.limit_reached() {
             return WalkControl::Break;
@@ -289,7 +483,7 @@ enum UsingEnumDeclarationScope {
 
 fn resolved_using_enum_declaration(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanFileState<'_>,
 ) -> Option<(CodeUnit, UsingEnumDeclarationScope)> {
     let LexicalTypeResolution::Resolved { unit, .. } = resolve_using_enum_declaration_owner(
         node,
@@ -304,7 +498,10 @@ fn resolved_using_enum_declaration(
     Some((unit, using_enum_declaration_scope(node, ctx)))
 }
 
-fn using_enum_declaration_scope(node: Node<'_>, ctx: &ScanCtx<'_>) -> UsingEnumDeclarationScope {
+fn using_enum_declaration_scope(
+    node: Node<'_>,
+    ctx: &ScanFileState<'_>,
+) -> UsingEnumDeclarationScope {
     let mut current = ctx.ancestry.parent(node);
     while let Some(parent) = current {
         if matches!(
@@ -348,7 +545,7 @@ fn using_enum_declaration_scope(node: Node<'_>, ctx: &ScanCtx<'_>) -> UsingEnumD
     UsingEnumDeclarationScope::Namespace(enclosing_namespace_components(node, ctx.source))
 }
 
-fn collect_semantic_using_enums(root: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn collect_semantic_using_enums(root: Node<'_>, ctx: &mut ScanFileState<'_>) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.kind() == "using_declaration"
@@ -373,7 +570,47 @@ fn collect_semantic_using_enums(root: Node<'_>, ctx: &mut ScanCtx<'_>) {
     }
 }
 
-fn scan_node(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+/// The per-node behavior of one inverse scan over a prepared file.
+///
+/// The iterative tree walk itself is shared: scope entry, fractured macro
+/// functions and using-enum bookkeeping are file state, not target state. A
+/// single-owner scan and a Type-family fan-out differ only in how a node seeds
+/// bindings, when the walk may stop, and how a node is recorded.
+trait ScanWalk<'a> {
+    fn file_state(&mut self) -> &mut ScanFileState<'a>;
+    fn limit_reached(&self) -> bool;
+    fn seed_node(&mut self, node: Node<'_>);
+    fn seed_fractured_prefix(&mut self, node: Node<'_>);
+    fn record_node(&mut self, node: Node<'_>);
+}
+
+impl<'ctx, 'a> ScanWalk<'a> for ScanCtx<'ctx, 'a> {
+    fn file_state(&mut self) -> &mut ScanFileState<'a> {
+        &mut *self.file_state
+    }
+
+    fn limit_reached(&self) -> bool {
+        self.usages.limit_reached()
+    }
+
+    fn seed_node(&mut self, node: Node<'_>) {
+        seed_declarations(node, self);
+    }
+
+    fn seed_fractured_prefix(&mut self, node: Node<'_>) {
+        seed_fractured_function_prefix(node, self);
+    }
+
+    fn record_node(&mut self, node: Node<'_>) {
+        maybe_record_hit(node, self);
+    }
+}
+
+fn scan_node(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
+    walk_scan_tree(node, ctx);
+}
+
+fn walk_scan_tree<'a, W: ScanWalk<'a>>(node: Node<'_>, walker: &mut W) {
     struct Frame<'tree> {
         node: Node<'tree>,
         next_child: Option<Node<'tree>>,
@@ -396,7 +633,7 @@ fn scan_node(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
             }
         }
     }
-    if ctx.usages.limit_reached() {
+    if walker.limit_reached() {
         return;
     }
     let mut stack = vec![Frame::new(node)];
@@ -415,48 +652,55 @@ fn scan_node(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
                     | "while_statement"
                     | "if_statement"
             );
-            current.enters_using_enum_scope = ctx.needs_using_enum_member_resolution
-                && (current.enters_scope
-                    || matches!(
-                        node.kind(),
-                        "namespace_definition"
-                            | "class_specifier"
-                            | "struct_specifier"
-                            | "union_specifier"
-                    ));
+            current.enters_using_enum_scope =
+                walker.file_state().needs_using_enum_member_resolution
+                    && (current.enters_scope
+                        || matches!(
+                            node.kind(),
+                            "namespace_definition"
+                                | "class_specifier"
+                                | "struct_specifier"
+                                | "union_specifier"
+                        ));
             if current.enters_scope {
-                ctx.bindings.enter_scope();
-                ctx.local_shadows.enter_scope();
+                let file = walker.file_state();
+                file.bindings.enter_scope();
+                file.local_shadows.enter_scope();
             }
             if current.enters_using_enum_scope {
-                ctx.using_enum_owners.enter_scope();
+                walker.file_state().using_enum_owners.enter_scope();
             }
-            seed_declarations(node, ctx);
-            maybe_record_hit(node, ctx);
+            walker.seed_node(node);
+            walker.record_node(node);
         }
         if let Some(child) = current.previous_child.take()
-            && !ctx.usages.limit_reached()
+            && !walker.limit_reached()
             && translation_unit
             && macro_fractured_function(child)
             && macro_fracture_boundary(child).is_some()
         {
             if current.fractured_function_scope {
-                ctx.bindings.exit_scope();
-                ctx.local_shadows.exit_scope();
+                let file = walker.file_state();
+                file.bindings.exit_scope();
+                file.local_shadows.exit_scope();
             }
-            ctx.bindings.enter_scope();
-            ctx.local_shadows.enter_scope();
-            seed_fractured_function_prefix(child, ctx);
+            {
+                let file = walker.file_state();
+                file.bindings.enter_scope();
+                file.local_shadows.enter_scope();
+            }
+            walker.seed_fractured_prefix(child);
             current.fractured_function_scope = true;
         }
         // Unwind every entered scope once the hit limit has been reached.
-        if !ctx.usages.limit_reached()
+        if !walker.limit_reached()
             && let Some(child) = current.next_child.take()
         {
             current.next_child = child.next_named_sibling();
             if translation_unit && current.fractured_function_scope && child.kind() == "ERROR" {
-                ctx.bindings.exit_scope();
-                ctx.local_shadows.exit_scope();
+                let file = walker.file_state();
+                file.bindings.exit_scope();
+                file.local_shadows.exit_scope();
                 current.fractured_function_scope = false;
             }
             current.previous_child = Some(child);
@@ -464,15 +708,17 @@ fn scan_node(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
             continue;
         }
         if current.fractured_function_scope {
-            ctx.bindings.exit_scope();
-            ctx.local_shadows.exit_scope();
+            let file = walker.file_state();
+            file.bindings.exit_scope();
+            file.local_shadows.exit_scope();
         }
         if current.enters_scope {
-            ctx.bindings.exit_scope();
-            ctx.local_shadows.exit_scope();
+            let file = walker.file_state();
+            file.bindings.exit_scope();
+            file.local_shadows.exit_scope();
         }
         if current.enters_using_enum_scope {
-            ctx.using_enum_owners.exit_scope();
+            walker.file_state().using_enum_owners.exit_scope();
         }
         stack.pop();
     }
@@ -529,12 +775,59 @@ pub fn macro_fracture_boundary(node: Node<'_>) -> Option<usize> {
     None
 }
 
-fn seed_fractured_function_prefix(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+/// The file-only inputs of declaration seeding plus the one owner-dependent
+/// action non-Type scans need.
+///
+/// A Type-family seed runs once for the file and only declares shadows, so it
+/// has no owner view. A single-owner scan keeps the owner's `spec` for the
+/// receiver-type bindings that non-Type targets resolve.
+trait SeedTarget<'a> {
+    fn seed_file(&mut self) -> &mut ScanFileState<'a>;
+    fn seed_kind(&self) -> TargetKind;
+    fn seed_binding(&mut self, name: &str, type_node: Option<Node<'_>>, value: Option<Node<'_>>);
+}
+
+impl<'ctx, 'a> SeedTarget<'a> for ScanCtx<'ctx, 'a> {
+    fn seed_file(&mut self) -> &mut ScanFileState<'a> {
+        &mut *self.file_state
+    }
+
+    fn seed_kind(&self) -> TargetKind {
+        self.spec.kind
+    }
+
+    fn seed_binding(&mut self, name: &str, type_node: Option<Node<'_>>, value: Option<Node<'_>>) {
+        seed_binding_from_type_or_value(name, type_node, value, self);
+    }
+}
+
+struct TypeSeedCtx<'ctx, 'a>(&'ctx mut ScanFileState<'a>);
+
+impl<'ctx, 'a> SeedTarget<'a> for TypeSeedCtx<'ctx, 'a> {
+    fn seed_file(&mut self) -> &mut ScanFileState<'a> {
+        &mut *self.0
+    }
+
+    fn seed_kind(&self) -> TargetKind {
+        TargetKind::Type
+    }
+
+    fn seed_binding(
+        &mut self,
+        _name: &str,
+        _type_node: Option<Node<'_>>,
+        _value: Option<Node<'_>>,
+    ) {
+        unreachable!("a Type-family seed only declares shadows")
+    }
+}
+
+fn seed_fractured_function_prefix<'a, C: SeedTarget<'a>>(node: Node<'_>, ctx: &mut C) {
     let cutoff = node.end_byte().saturating_sub(1);
     seed_fractured_active_path(node, cutoff, ctx);
 }
 
-fn seed_fractured_active_path(node: Node<'_>, cutoff: usize, ctx: &mut ScanCtx<'_>) {
+fn seed_fractured_active_path<'a, C: SeedTarget<'a>>(node: Node<'_>, cutoff: usize, ctx: &mut C) {
     let mut stack = vec![node];
     while let Some(node) = stack.pop() {
         if node.start_byte() >= cutoff {
@@ -561,12 +854,17 @@ fn seed_fractured_active_path(node: Node<'_>, cutoff: usize, ctx: &mut ScanCtx<'
     }
 }
 
-fn seed_declarations(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
-    if crate::declarations::is_direct_recovered_exported_class_field_declaration(node, ctx.source)
-        || (ctx.spec.kind != TargetKind::Type
-            && indexed_recovered_class_field_declaration(node, ctx))
+fn seed_declarations<'a, C: SeedTarget<'a>>(node: Node<'_>, ctx: &mut C) {
+    let kind = ctx.seed_kind();
     {
-        return;
+        let file = ctx.seed_file();
+        if crate::declarations::is_direct_recovered_exported_class_field_declaration(
+            node,
+            file.source,
+        ) || (kind != TargetKind::Type && indexed_recovered_class_field_declaration(node, file))
+        {
+            return;
+        }
     }
     match node.kind() {
         "parameter_declaration" | "optional_parameter_declaration" => seed_typed_binding(node, ctx),
@@ -581,32 +879,38 @@ fn seed_declarations(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     }
 }
 
-fn seed_function_macro_local_binding(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
-    let Some(binding) = ctx
-        .visibility
-        .function_macro_local_binding(ctx.file, node, ctx.source)
-    else {
+fn seed_function_macro_local_binding<'a, C: SeedTarget<'a>>(node: Node<'_>, ctx: &mut C) {
+    let kind = ctx.seed_kind();
+    let binding = {
+        let file = ctx.seed_file();
+        file.visibility
+            .function_macro_local_binding(file.file, node, file.source)
+    };
+    let Some(binding) = binding else {
         return;
     };
-    if ctx.spec.kind == TargetKind::Type {
-        ctx.bindings.declare_shadow(binding.name);
+    if kind == TargetKind::Type {
+        ctx.seed_file().bindings.declare_shadow(binding.name);
         return;
     }
     let normalized = normalize_cpp_type_name(&binding.type_name);
-    let unit = binding
-        .type_node
-        .and_then(|type_node| {
-            ctx.visibility
-                .resolve_type_node_result(ctx.file, type_node, ctx.source)
-                .ok()
-                .flatten()
-        })
-        .or_else(|| {
-            ctx.visibility
-                .canonical_type_for_reference(ctx.file, &normalized)
-        })
-        .or_else(|| ctx.visibility.resolve_type(ctx.file, &normalized));
-    ctx.bindings.seed_symbol(
+    let unit = {
+        let file = ctx.seed_file();
+        binding
+            .type_node
+            .and_then(|type_node| {
+                file.visibility
+                    .resolve_type_node_result(file.file, type_node, file.source)
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| {
+                file.visibility
+                    .canonical_type_for_reference(file.file, &normalized)
+            })
+            .or_else(|| file.visibility.resolve_type(file.file, &normalized))
+    };
+    ctx.seed_file().bindings.seed_symbol(
         binding.name,
         CppScanBinding::from_type_name(
             normalized,
@@ -616,34 +920,43 @@ fn seed_function_macro_local_binding(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     );
 }
 
-fn seed_function_macro_container_binding(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
-    let Some(binding) =
-        ctx.visibility
-            .function_macro_container_binding(&ctx.analyzer, ctx.file, node, ctx.source)
-    else {
+fn seed_function_macro_container_binding<'a, C: SeedTarget<'a>>(node: Node<'_>, ctx: &mut C) {
+    let binding = {
+        let file = ctx.seed_file();
+        file.visibility.function_macro_container_binding(
+            &file.analyzer,
+            file.file,
+            node,
+            file.source,
+        )
+    };
+    let Some(binding) = binding else {
         return;
     };
     let normalized = normalize_cpp_type_name(&binding.type_name);
-    let unit = binding.proven_unit.clone().or_else(|| {
-        binding
-            .type_node
-            .and_then(|type_node| {
-                ctx.visibility
-                    .resolve_type_node_result(ctx.file, type_node, ctx.source)
-                    .ok()
-                    .flatten()
-            })
-            .or_else(|| ctx.visibility.resolve_type(ctx.file, &normalized))
-    });
+    let unit = {
+        let file = ctx.seed_file();
+        binding.proven_unit.clone().or_else(|| {
+            binding
+                .type_node
+                .and_then(|type_node| {
+                    file.visibility
+                        .resolve_type_node_result(file.file, type_node, file.source)
+                        .ok()
+                        .flatten()
+                })
+                .or_else(|| file.visibility.resolve_type(file.file, &normalized))
+        })
+    };
     if let Some(unit) = unit {
-        ctx.bindings.seed_symbol(
+        ctx.seed_file().bindings.seed_symbol(
             binding.name,
             CppScanBinding::from_type_name(normalized, Some(unit), binding.pointer_depth),
         );
     }
 }
 
-fn indexed_recovered_class_field_declaration(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn indexed_recovered_class_field_declaration(node: Node<'_>, ctx: &ScanFileState<'_>) -> bool {
     if node.kind() != "declaration"
         || !has_function_scope_ancestor(node)
         || has_ancestor_kind(node, "lambda_expression")
@@ -657,18 +970,19 @@ fn indexed_recovered_class_field_declaration(node: Node<'_>, ctx: &ScanCtx<'_>) 
         && context.owner.as_ref().is_some_and(CodeUnit::is_class)
 }
 
-fn seed_using_enum(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
-    if !ctx.needs_using_enum_member_resolution {
+fn seed_using_enum<'a, C: SeedTarget<'a>>(node: Node<'_>, ctx: &mut C) {
+    let file = ctx.seed_file();
+    if !file.needs_using_enum_member_resolution {
         return;
     }
     if let Some((unit, UsingEnumDeclarationScope::Block)) =
-        resolved_using_enum_declaration(node, ctx)
+        resolved_using_enum_declaration(node, file)
     {
-        ctx.using_enum_owners.import(unit);
+        file.using_enum_owners.import(unit);
     }
 }
 
-fn seed_variable_declaration(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn seed_variable_declaration<'a, C: SeedTarget<'a>>(node: Node<'_>, ctx: &mut C) {
     // Class and local-struct fields are resolved from their enclosing owner
     // when they appear as an unqualified receiver. Seeding them into the
     // function-wide binding scope would make same-spelled fields from sibling
@@ -676,75 +990,88 @@ fn seed_variable_declaration(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     if node.kind() == "field_declaration" {
         return;
     }
-    let type_node = node
-        .child_by_field_name("type")
-        .or_else(|| first_type_child(node));
-    let type_text = type_node.map(|node| node_text(node, ctx.source).to_string());
+    let kind = ctx.seed_kind();
+    let (type_node, type_text) = {
+        let file = ctx.seed_file();
+        let type_node = node
+            .child_by_field_name("type")
+            .or_else(|| first_type_child(node));
+        let type_text = type_node.map(|node| node_text(node, file.source).to_string());
+        (type_node, type_text)
+    };
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         let declarator = declaration_declarator(node, child);
         let Some(declarator) = declarator else {
             continue;
         };
-        let Some(name) = extract_variable_name(declarator, ctx.source) else {
+        let name = {
+            let file = ctx.seed_file();
+            extract_variable_name(declarator, file.source)
+        };
+        let Some(name) = name else {
             continue;
         };
-        if declarator.kind() == "function_declarator"
-            && !constructor_style_local_declaration(
-                ctx.visibility,
-                ctx.file,
-                ctx.source,
+        let is_constructor_style = {
+            let file = ctx.seed_file();
+            constructor_style_local_declaration(
+                file.visibility,
+                file.file,
+                file.source,
                 declarator,
                 type_text.as_deref(),
-                &ctx.bindings,
+                &file.bindings,
             )
-        {
+        };
+        if declarator.kind() == "function_declarator" && !is_constructor_style {
             if node.kind() == "declaration" && has_function_scope_ancestor(node) {
-                ctx.local_shadows.declare_shadow(name);
+                ctx.seed_file().local_shadows.declare_shadow(name);
             }
             continue;
         }
         if node.kind() == "declaration" && has_function_scope_ancestor(node) {
-            ctx.local_shadows.declare_shadow(name.clone());
+            ctx.seed_file().local_shadows.declare_shadow(name.clone());
         }
-        if ctx.spec.kind == TargetKind::Type {
-            ctx.bindings.declare_shadow(name);
+        if kind == TargetKind::Type {
+            ctx.seed_file().bindings.declare_shadow(name);
             continue;
         }
         let value = child.child_by_field_name("value");
-        seed_binding_from_type_or_value(&name, type_node, value, ctx);
+        ctx.seed_binding(&name, type_node, value);
     }
 }
 
-fn seed_typed_binding(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn seed_typed_binding<'a, C: SeedTarget<'a>>(node: Node<'_>, ctx: &mut C) {
     if !parameter_belongs_to_callable_scope(node) {
         return;
     }
-    let Some((name, _, type_node)) = cpp_binding_parts(node, ctx.source) else {
+    let kind = ctx.seed_kind();
+    let Some((name, _, type_node)) = cpp_binding_parts(node, ctx.seed_file().source) else {
         return;
     };
     if has_function_scope_ancestor(node) {
-        ctx.local_shadows.declare_shadow(name.clone());
+        ctx.seed_file().local_shadows.declare_shadow(name.clone());
     }
-    if ctx.spec.kind == TargetKind::Type {
-        ctx.bindings.declare_shadow(name);
+    if kind == TargetKind::Type {
+        ctx.seed_file().bindings.declare_shadow(name);
         return;
     }
-    seed_binding_from_type_or_value(&name, type_node, None, ctx);
+    ctx.seed_binding(&name, type_node, None);
 }
 
-fn seed_range_binding(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
-    let Some((name, _, type_node)) = cpp_binding_parts(node, ctx.source) else {
+fn seed_range_binding<'a, C: SeedTarget<'a>>(node: Node<'_>, ctx: &mut C) {
+    let kind = ctx.seed_kind();
+    let Some((name, _, type_node)) = cpp_binding_parts(node, ctx.seed_file().source) else {
         return;
     };
     if has_function_scope_ancestor(node) {
-        ctx.local_shadows.declare_shadow(name.clone());
+        ctx.seed_file().local_shadows.declare_shadow(name.clone());
     }
-    if ctx.spec.kind == TargetKind::Type {
-        ctx.bindings.declare_shadow(name);
+    if kind == TargetKind::Type {
+        ctx.seed_file().bindings.declare_shadow(name);
         return;
     }
-    seed_binding_from_type_or_value(&name, type_node, None, ctx);
+    ctx.seed_binding(&name, type_node, None);
 }
 
 fn has_function_scope_ancestor(node: Node<'_>) -> bool {
@@ -781,7 +1108,7 @@ fn seed_binding_from_type_or_value(
     name: &str,
     type_node: Option<Node<'_>>,
     value: Option<Node<'_>>,
-    ctx: &mut ScanCtx<'_>,
+    ctx: &mut ScanCtx<'_, '_>,
 ) {
     if name.is_empty() {
         return;
@@ -849,8 +1176,9 @@ fn seed_binding_from_type_or_value(
     } else if let Some(value) = value
         && value.kind() == "identifier"
     {
+        let source = ctx.source;
         ctx.bindings
-            .alias_symbol(name.to_string(), node_text(value, ctx.source));
+            .alias_symbol(name.to_string(), node_text(value, source));
     } else {
         ctx.bindings.declare_shadow(name.to_string());
     }
@@ -858,7 +1186,7 @@ fn seed_binding_from_type_or_value(
 
 fn resolve_seed_type_node_lexically(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
     scope: &[String],
 ) -> Option<CodeUnit> {
     let (components, global) = type_reference_components(node, ctx.source)?;
@@ -897,7 +1225,7 @@ fn resolve_seed_type_node_lexically(
 /// not declare the queried member, which drops every reference in the branch
 /// that does. Naming the identity keeps the target-preserving rule the forward
 /// resolver already applies (`unique_type_candidate_preserving_target`).
-fn scan_owner_type<'a>(ctx: &'a ScanCtx<'_>) -> Option<&'a CodeUnit> {
+fn scan_owner_type<'a>(ctx: &'a ScanCtx<'_, '_>) -> Option<&'a CodeUnit> {
     // Target-preserving lookup can reconcile logical declarations across files.
     // A receiver must not borrow an owner from a header its caller cannot see.
     ctx.spec
@@ -908,13 +1236,13 @@ fn scan_owner_type<'a>(ctx: &'a ScanCtx<'_>) -> Option<&'a CodeUnit> {
 
 const MAX_RECEIVER_CALL_RESOLUTION_DEPTH: usize = 32;
 
-fn infer_type_from_value(node: Node<'_>, ctx: &ScanCtx<'_>) -> Option<CppScanBinding> {
+fn infer_type_from_value(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> Option<CppScanBinding> {
     infer_type_from_value_with_budget(node, ctx, MAX_RECEIVER_CALL_RESOLUTION_DEPTH)
 }
 
 fn infer_type_from_value_with_budget(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
     remaining_call_depth: usize,
 ) -> Option<CppScanBinding> {
     match node.kind() {
@@ -1029,7 +1357,7 @@ pub fn cpp_member_is_spelled_at_references(identifier: &str) -> bool {
         && !identifier.starts_with("operator")
 }
 
-fn maybe_record_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     match ctx.spec.kind {
         TargetKind::Type => maybe_record_type_hit(node, ctx),
         TargetKind::Constructor => maybe_record_constructor_hit(node, ctx),
@@ -1041,7 +1369,7 @@ fn maybe_record_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     }
 }
 
-fn maybe_record_macro_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_macro_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     if node_text(node, ctx.source) != ctx.spec.member_name {
         return;
     }
@@ -1051,7 +1379,7 @@ fn maybe_record_macro_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
             &ctx.spec.member_name,
             node.start_byte(),
             ctx.spec.target.source(),
-            &ctx.target_macro_declaration_bytes,
+            ctx.target_macro_declaration_bytes,
         ) {
             ctx.usages.note_raw_match();
             push_hit(node, ctx);
@@ -1103,7 +1431,7 @@ fn maybe_record_macro_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
         &ctx.spec.member_name,
         node.start_byte(),
         ctx.spec.target.source(),
-        &ctx.target_macro_declaration_bytes,
+        ctx.target_macro_declaration_bytes,
     ) {
         ctx.usages.note_raw_match();
         push_hit(node, ctx);
@@ -1120,7 +1448,7 @@ fn maybe_record_macro_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     }
 }
 
-fn maybe_record_type_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_type_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     let kind = node.kind();
     if ctx.uses_c_semantics
         && recovered_c_new_expression_argument_at(node, node.start_byte(), node.end_byte(), true)
@@ -1960,7 +2288,7 @@ fn maybe_record_type_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     }
 }
 
-fn maybe_record_object_macro_replacement_type_hits(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_object_macro_replacement_type_hits(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     for reference in object_macro_replacement_type_references(node, ctx.source) {
         for component_count in 1..=reference.components.len() {
             let resolution = resolve_type_components_lexically_at_for_target_with_scope_cache(
@@ -2006,7 +2334,7 @@ fn maybe_record_object_macro_replacement_type_hits(node: Node<'_>, ctx: &mut Sca
 
 fn target_guided_compatible_foreign_import_type_leaf<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     let (components, global) = type_reference_components(node, ctx.source)?;
     let lexical_scope = ctx.recovered_sentinel_scope(node).or_else(|| {
@@ -2051,7 +2379,7 @@ fn target_guided_compatible_foreign_import_type_leaf<'tree>(
 /// the complete written type.
 fn target_guided_nested_type_terminal_hit<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     // Returns a node of the caller's tree lifetime, which the context-scoped
     // ancestry index cannot name; this is one question per call.
@@ -2258,7 +2586,7 @@ fn is_compound_type_reference(node: Node<'_>) -> bool {
     false
 }
 
-fn namespace_import_can_name_nested_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn namespace_import_can_name_nested_target(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let Some(target_owner) = ctx.analyzer.parent_of(&ctx.spec.target) else {
         return false;
     };
@@ -2285,7 +2613,7 @@ fn namespace_import_can_name_nested_target(node: Node<'_>, ctx: &ScanCtx<'_>) ->
 /// `Alias` and discard the qualifier.
 fn out_of_line_dependent_return_template_owner<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if node.kind() != "template_type" {
         return None;
@@ -2349,7 +2677,7 @@ fn out_of_line_dependent_return_template_owner<'tree>(
 /// prevents lexical lookup of an out-of-line template owner.
 fn indexed_out_of_line_template_owner_hit<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if !matches!(node.kind(), "qualified_identifier" | "scoped_identifier")
         || !is_declaration_name(node)
@@ -2396,7 +2724,7 @@ fn push_guarded_owner_hit(
     owner_node: Node<'_>,
     owner: &CodeUnit,
     reference: Node<'_>,
-    ctx: &mut ScanCtx<'_>,
+    ctx: &mut ScanCtx<'_, '_>,
 ) {
     if ctx
         .visibility
@@ -2417,7 +2745,7 @@ fn push_guarded_owner_hit(
 /// makes tree-sitter drop the first source path component.
 fn target_guided_alias_template_reference<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<(Node<'tree>, bool)> {
     let alias_provider = ctx.analyzer.type_alias_provider()?;
     if !matches!(
@@ -2487,7 +2815,7 @@ fn target_guided_alias_template_reference<'tree>(
 /// discards that phantom field, but its declarator token remains a semantic
 /// type reference. Resolve it from the recovered or indexed class scope so an
 /// enclosing-class alias remains distinguishable from same-spelled siblings.
-fn maybe_record_recovered_macro_return_type_hit(return_type: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_recovered_macro_return_type_hit(return_type: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     let name = node_text(return_type, ctx.source);
     if name != ctx.spec.target.identifier() || ctx.local_shadows.is_shadowed(name) {
         return;
@@ -2604,7 +2932,7 @@ fn member_pointer_owner_components<'tree>(
 fn member_pointer_alias_owner_prefix_matches(
     node: Node<'_>,
     owner: &QualifiedOwnerComponents<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     let Some((_, owner_prefix)) = owner.names.split_last() else {
         return false;
@@ -2669,7 +2997,7 @@ fn same_member_pointer_owner_identity(left: &CodeUnit, right: &CodeUnit) -> bool
 /// retain the result only when it is the requested target.
 fn resolve_nested_template_type_for_target(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<LexicalTypeResolution> {
     let reference_node = node
         .parent()
@@ -2740,7 +3068,7 @@ fn resolve_nested_template_type_for_target(
     })
 }
 
-fn type_reference_components_may_name_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn type_reference_components_may_name_target(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let mut reference = node;
     while let Some(parent) = ctx.ancestry.parent(reference) {
         let owns_component = matches!(parent.kind(), "template_type" | "template_function")
@@ -2758,24 +3086,24 @@ fn type_reference_components_may_name_target(node: Node<'_>, ctx: &ScanCtx<'_>) 
     let Some((components, global)) = type_reference_components(reference, ctx.source) else {
         return false;
     };
-    if !global
-        && components.len() > 1
-        && let Some(alias_type) = local_receiver_alias_type_node(reference, &components[0], ctx)
-    {
-        let Ok(Some(owner)) = resolve_receiver_type_node(alias_type, ctx) else {
-            return false;
-        };
-        let mut redirected = canonical_cpp_scope_components(&owner);
-        redirected.extend_from_slice(&components[1..]);
-        return type_reference_component_list_may_name_target(
-            &redirected,
-            true,
-            &ctx.analyzer,
-            ctx.visibility,
-            ctx.file,
-            &ctx.spec.target,
-            &ctx.type_reference_component_names,
-        );
+    if !global && components.len() > 1 {
+        match local_alias_qualifier_head(reference, &components[0], ctx) {
+            LocalAliasHead::Resolved(owner) => {
+                let mut redirected = canonical_cpp_scope_components(&owner);
+                redirected.extend_from_slice(&components[1..]);
+                return type_reference_component_list_may_name_target(
+                    &redirected,
+                    true,
+                    &ctx.analyzer,
+                    ctx.visibility,
+                    ctx.file,
+                    &ctx.spec.target,
+                    ctx.type_reference_component_names,
+                );
+            }
+            LocalAliasHead::Unresolved => return false,
+            LocalAliasHead::Absent => {}
+        }
     }
     type_reference_component_list_may_name_target(
         &components,
@@ -2784,7 +3112,7 @@ fn type_reference_components_may_name_target(node: Node<'_>, ctx: &ScanCtx<'_>) 
         ctx.visibility,
         ctx.file,
         &ctx.spec.target,
-        &ctx.type_reference_component_names,
+        ctx.type_reference_component_names,
     )
 }
 
@@ -2841,6 +3169,37 @@ fn file_may_reference_type_target(
             target,
             reference_component_names,
         )
+    })
+}
+
+/// Whether any owner in a Type family would admit `file`.
+///
+/// This is one traversal of the file's maximal type-reference spellings, but
+/// the decision is the union of every owner's own structural admission rather
+/// than the representative's. A sibling declaration can name an alias through
+/// its own target metadata, so the representative alone may miss the only
+/// spelling that reaches the file. Evaluating all owners here keeps that
+/// spelling from silently dropping the whole family.
+fn file_may_reference_type_family(
+    root: Node<'_>,
+    source: &str,
+    analyzer: &CppGraphSource<'_>,
+    visibility: &VisibilityIndex<'_>,
+    file: &ProjectFile,
+    owners: &[TypeFamilyOwner<'_>],
+) -> bool {
+    visit_file_type_reference_spellings(root, source, |components, global| {
+        owners.iter().any(|owner| {
+            type_reference_component_list_may_name_target(
+                components,
+                global,
+                analyzer,
+                visibility,
+                file,
+                &owner.spec.target,
+                owner.type_reference_component_names,
+            )
+        })
     })
 }
 
@@ -2921,7 +3280,7 @@ fn visit_file_type_reference_spellings(
 /// the same question before it resolves; asking it again here keeps the
 /// inverse from admitting a site that forward resolution has already decided
 /// (#2916).
-fn type_reference_resolves_away_from_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn type_reference_resolves_away_from_target(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let Some((components, _global)) = type_reference_components(node, ctx.source) else {
         return false;
     };
@@ -2995,7 +3354,7 @@ fn qualified_type_scope_contains_template(node: Node<'_>) -> bool {
 /// target as one of its alternatives. Guards that select no arm leave every
 /// compatible arm, and the type it names, a candidate rather than proof
 /// (#6902).
-fn guarded_alias_alternatives_include_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn guarded_alias_alternatives_include_target(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let Some((components, global)) = type_reference_components(node, ctx.source) else {
         return false;
     };
@@ -3042,7 +3401,7 @@ fn guarded_alias_alternatives_include_target(node: Node<'_>, ctx: &ScanCtx<'_>) 
         .any(|unit| same_visible_symbol(unit, &ctx.spec.target))
 }
 
-fn physically_visible_type_target<'a>(ctx: &'a ScanCtx<'_>) -> Option<&'a CodeUnit> {
+fn physically_visible_type_target<'a>(ctx: &'a ScanCtx<'_, '_>) -> Option<&'a CodeUnit> {
     ctx.target_group.iter().find(|target| {
         same_logical_symbol(target, &ctx.spec.target)
             && ctx.visibility.is_physically_visible(ctx.file, target)
@@ -3052,7 +3411,7 @@ fn physically_visible_type_target<'a>(ctx: &'a ScanCtx<'_>) -> Option<&'a CodeUn
 /// Preserve the terminal token of a resolver-proven alias construction.
 /// Ordinary qualified types and template aliases retain their full type range.
 /// Alias identity and the construction context are proven by the resolver.
-fn push_resolved_type_hit(node: Node<'_>, candidates: &[CodeUnit], ctx: &mut ScanCtx<'_>) {
+fn push_resolved_type_hit(node: Node<'_>, candidates: &[CodeUnit], ctx: &mut ScanCtx<'_, '_>) {
     if let Some(terminal) = resolved_alias_terminal_node(node, candidates, ctx) {
         push_type_hit_range(terminal, terminal.start_byte(), terminal.end_byte(), ctx);
     } else {
@@ -3063,7 +3422,7 @@ fn push_resolved_type_hit(node: Node<'_>, candidates: &[CodeUnit], ctx: &mut Sca
 fn resolved_alias_terminal_node<'tree>(
     node: Node<'tree>,
     candidates: &[CodeUnit],
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     let [candidate] = candidates else {
         return None;
@@ -3099,7 +3458,7 @@ fn resolved_alias_terminal_node<'tree>(
 
 fn target_guided_missing_direct_temporary_type<'tree>(
     function: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     let target = physically_visible_type_target(ctx)?;
     let component_nodes = cpp_name_component_nodes(function)?;
@@ -3121,7 +3480,7 @@ fn target_guided_missing_direct_temporary_type<'tree>(
     .then_some(terminal)
 }
 
-fn maybe_record_direct_temporary_type_hit(call: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_direct_temporary_type_hit(call: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     let Some(function) = call.child_by_field_name("function") else {
         return;
     };
@@ -3359,7 +3718,7 @@ fn resolve_qualified_call_target(
     if !candidates.is_empty() {
         return resolve_callable_candidates(
             candidates,
-            visibility.call_arity_evidence(file, call, source).exact(),
+            visibility.call_arity_evidence(file, call, source),
             call.start_byte(),
             analyzer,
             visibility,
@@ -3451,32 +3810,70 @@ fn dedupe_callable_candidates(
     analyzer: &CppGraphSource<'_>,
     visibility: &VisibilityIndex<'_>,
 ) {
+    dedupe_callable_candidates_with_relatedness(candidates, analyzer, visibility, |_, _| true);
+}
+
+fn dedupe_callable_candidates_with_relatedness(
+    candidates: &mut Vec<CodeUnit>,
+    analyzer: &CppGraphSource<'_>,
+    visibility: &VisibilityIndex<'_>,
+    callables_are_related: impl Fn(&ProjectFile, &ProjectFile) -> bool,
+) {
     let mut deduped = Vec::with_capacity(candidates.len());
     for candidate in candidates.drain(..) {
-        if !deduped
-            .iter()
-            .any(|existing| visibility.same_logical_callable(analyzer, existing, &candidate))
-        {
+        if !deduped.iter().any(|existing| {
+            visibility.same_logical_callable(analyzer, existing, &candidate)
+                && (existing.source() == candidate.source()
+                    || callables_are_related(existing.source(), candidate.source()))
+        }) {
             deduped.push(candidate);
         }
     }
     *candidates = deduped;
 }
 
-fn resolve_callable_candidates(
+pub fn resolve_callable_candidates(
     candidates: Vec<CodeUnit>,
-    call_arity: Option<usize>,
+    call_arity: CallArityEvidence,
     reference_byte: usize,
     analyzer: &CppGraphSource<'_>,
     visibility: &VisibilityIndex<'_>,
     file: &ProjectFile,
 ) -> BareCallTargetResolution {
+    resolve_callable_candidates_with_relatedness(
+        candidates,
+        call_arity,
+        reference_byte,
+        analyzer,
+        visibility,
+        file,
+        |_, _| true,
+    )
+}
+
+/// [`resolve_callable_candidates`] whose declaration/definition dedupe only
+/// merges callables whose files the caller can relate. Unrelated same-signature
+/// candidates stay distinct so navigation can report the include uncertainty.
+pub fn resolve_callable_candidates_with_relatedness(
+    candidates: Vec<CodeUnit>,
+    call_arity: CallArityEvidence,
+    reference_byte: usize,
+    analyzer: &CppGraphSource<'_>,
+    visibility: &VisibilityIndex<'_>,
+    file: &ProjectFile,
+    callables_are_related: impl Fn(&ProjectFile, &ProjectFile) -> bool,
+) -> BareCallTargetResolution {
     let mut candidates = candidates;
-    dedupe_callable_candidates(&mut candidates, analyzer, visibility);
+    dedupe_callable_candidates_with_relatedness(
+        &mut candidates,
+        analyzer,
+        visibility,
+        &callables_are_related,
+    );
     if candidates.is_empty() {
         return BareCallTargetResolution::Missing;
     }
-    let Some(call_arity) = call_arity else {
+    if matches!(call_arity, CallArityEvidence::Unknown) {
         // An unproven argument count cannot create ambiguity where lookup found
         // exactly one name binding: there is nothing to be ambiguous between.
         // C has no overloading at all, and a lone C++ candidate is the only
@@ -3487,17 +3884,36 @@ fn resolve_callable_candidates(
             return BareCallTargetResolution::FreeFunctions(candidates);
         }
         return BareCallTargetResolution::UnprovenFreeFunctions(candidates);
-    };
+    }
+    // Preserve the #1811 sole-binding result only when it was the sole
+    // visible binding before this lower bound refuted any overloads.
+    let sole_binding = candidates.len() == 1;
+    let mut unavailable_arity = false;
     let applicable = candidates
         .into_iter()
         .filter(|candidate| {
-            visibility
-                .callable_arity_at_reference(analyzer, file, candidate, reference_byte)
-                .is_some_and(|arity| arity.accepts(call_arity))
+            match visibility.callable_arity_at_reference(analyzer, file, candidate, reference_byte)
+            {
+                Some(arity) => call_arity.accepts(arity) != Some(false),
+                None => {
+                    unavailable_arity = true;
+                    true
+                }
+            }
         })
         .collect::<Vec<_>>();
     if applicable.is_empty() {
-        BareCallTargetResolution::CallableShadow
+        if matches!(call_arity, CallArityEvidence::AtLeast(_)) {
+            // Ordinary lookup cannot exclude ADL candidates. Exact calls have
+            // the same pre-existing gap, tracked separately in #19496.
+            BareCallTargetResolution::Ambiguous
+        } else {
+            BareCallTargetResolution::CallableShadow
+        }
+    } else if unavailable_arity
+        || matches!(call_arity, CallArityEvidence::AtLeast(_)) && !sole_binding
+    {
+        BareCallTargetResolution::UnprovenFreeFunctions(applicable)
     } else {
         BareCallTargetResolution::FreeFunctions(applicable)
     }
@@ -3626,7 +4042,7 @@ pub fn resolve_block_using_call_target(
         return Some(BlockUsingCallTargetResolution::Target(
             resolve_callable_candidates(
                 callable_candidates,
-                visibility.call_arity_evidence(file, call, source).exact(),
+                visibility.call_arity_evidence(file, call, source),
                 call.start_byte(),
                 analyzer,
                 visibility,
@@ -3689,7 +4105,7 @@ pub fn resolve_bare_call_target(
     if name.is_empty() {
         return BareCallTargetResolution::Missing;
     }
-    let call_arity = visibility.call_arity_evidence(file, call, source).exact();
+    let call_arity = visibility.call_arity_evidence(file, call, source);
     let lexical_scope =
         match enclosing_lexical_scope_components(function, analyzer, visibility, file, source) {
             LexicalScopeResolution::Resolved(scope) => scope,
@@ -3997,7 +4413,7 @@ pub fn resolve_bare_call_target(
 
 fn static_qualifier_type_scopes<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Vec<Node<'tree>>> {
     if !matches!(
         node.kind(),
@@ -4015,18 +4431,30 @@ fn static_qualifier_type_scopes<'tree>(
 fn static_qualifier_type_scopes_for_components<'tree>(
     node: Node<'tree>,
     qualified: QualifiedOwnerComponents<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Vec<Node<'tree>>> {
-    if !qualified.global
+    let head = if !qualified.global
         && let Some(name) = qualified.names.first()
-        && let Some(alias_type) = local_receiver_alias_type_node(node, name, ctx)
     {
-        return match resolve_receiver_type_node(alias_type, ctx) {
-            Ok(Some(owner)) if same_visible_symbol(&owner, &ctx.spec.target) => {
-                Some(vec![qualified.nodes[0]])
-            }
-            _ => None,
-        };
+        local_alias_qualifier_head(node, name, ctx)
+    } else {
+        LocalAliasHead::Absent
+    };
+    static_qualifier_type_scopes_for_components_with_alias_head(node, qualified, head, ctx)
+}
+
+fn static_qualifier_type_scopes_for_components_with_alias_head<'tree>(
+    node: Node<'tree>,
+    qualified: QualifiedOwnerComponents<'tree>,
+    head: LocalAliasHead,
+    ctx: &ScanCtx<'_, '_>,
+) -> Option<Vec<Node<'tree>>> {
+    match head {
+        LocalAliasHead::Resolved(owner) => {
+            return same_visible_symbol(&owner, &ctx.spec.target).then(|| vec![qualified.nodes[0]]);
+        }
+        LocalAliasHead::Unresolved => return None,
+        LocalAliasHead::Absent => {}
     }
     let mut matches = Vec::new();
     let mut inherited_injected_name_is_shadowed = false;
@@ -4124,7 +4552,7 @@ enum TargetGuidedQualifiedValueOwnerHit<'tree> {
 
 fn target_guided_qualified_value_owner_hit<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<TargetGuidedQualifiedValueOwnerHit<'tree>> {
     let target = physically_visible_type_target(ctx)?;
     if !target.is_class() {
@@ -4212,7 +4640,7 @@ fn target_guided_nested_alias_type_scope<'tree>(
     node: Node<'tree>,
     qualified: &QualifiedOwnerComponents<'tree>,
     component_count: usize,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if component_count < 2 {
         return None;
@@ -4260,7 +4688,7 @@ fn target_guided_nested_alias_type_scope<'tree>(
         .map(|_| qualified_type_component_hit_node(qualified.nodes[component_count - 1], node))
 }
 
-fn canonical_alias_target(candidate: &CodeUnit, ctx: &ScanCtx<'_>) -> CodeUnit {
+fn canonical_alias_target(candidate: &CodeUnit, ctx: &ScanCtx<'_, '_>) -> CodeUnit {
     if ctx.visibility.structured_class_alias_resolves_to_target(
         &ctx.analyzer,
         ctx.file,
@@ -4278,7 +4706,11 @@ fn canonical_alias_target(candidate: &CodeUnit, ctx: &ScanCtx<'_>) -> CodeUnit {
 /// Preserve the alias component of a qualified reference when the alias target
 /// is a dependent nested type and forward lookup retains its primary template
 /// as the bounded identity.
-fn class_alias_guard_compatible(candidate: &CodeUnit, node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn class_alias_guard_compatible(
+    candidate: &CodeUnit,
+    node: Node<'_>,
+    ctx: &ScanCtx<'_, '_>,
+) -> bool {
     ctx.visibility
         .external_type_candidate_guard_compatible_in_context(
             &ctx.analyzer,
@@ -4288,7 +4720,11 @@ fn class_alias_guard_compatible(candidate: &CodeUnit, node: Node<'_>, ctx: &Scan
         )
 }
 
-fn visible_class_alias_candidate(candidate: &CodeUnit, node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn visible_class_alias_candidate(
+    candidate: &CodeUnit,
+    node: Node<'_>,
+    ctx: &ScanCtx<'_, '_>,
+) -> bool {
     ctx.visibility.is_physically_visible(ctx.file, candidate)
         && class_alias_guard_compatible(candidate, node, ctx)
 }
@@ -4296,7 +4732,7 @@ fn visible_class_alias_candidate(candidate: &CodeUnit, node: Node<'_>, ctx: &Sca
 fn class_alias_path_preserves_target(
     candidate: &CodeUnit,
     target: &CodeUnit,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     ctx.visibility.structured_class_alias_path_preserves_target(
         &ctx.analyzer,
@@ -4308,7 +4744,7 @@ fn class_alias_path_preserves_target(
 
 fn target_guided_dependent_alias_qualifier_scope<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if !matches!(
         node.kind(),
@@ -4382,7 +4818,7 @@ fn target_guided_dependent_alias_qualifier_scope<'tree>(
 /// retains the requested primary template as the bounded forward identity.
 fn target_guided_dependent_class_alias_leaf<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if node.kind() != "type_identifier"
         || is_declaration_name(node)
@@ -4412,7 +4848,7 @@ fn target_guided_dependent_class_alias_leaf<'tree>(
 fn target_guided_unproven_alias_type_reference<'tree>(
     node: Node<'tree>,
     candidates: &[CodeUnit],
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     let template_arguments = cpp_template_reference_arguments(node, ctx.source);
     let target = physically_visible_type_target(ctx)?;
@@ -4461,7 +4897,7 @@ fn target_guided_unproven_alias_type_reference<'tree>(
 fn target_alias_candidates_visible(
     candidates: &[CodeUnit],
     reference: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     let Some(alias_provider) = ctx.analyzer.type_alias_provider() else {
         return true;
@@ -4492,7 +4928,7 @@ fn target_alias_candidates_visible(
 fn type_candidate_visible_at_reference(
     candidate: &CodeUnit,
     reference: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     let class_owned_alias = ctx
         .analyzer
@@ -4537,7 +4973,7 @@ fn type_candidate_visible_at_reference(
 fn unqualified_reference_selects_inherited_alias(
     candidate: &CodeUnit,
     reference: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     let Some((components, global)) = type_reference_components(reference, ctx.source) else {
         return false;
@@ -4577,7 +5013,7 @@ fn unqualified_reference_selects_inherited_alias(
 fn qualified_reference_selects_type_candidate(
     candidate: &CodeUnit,
     reference: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     let Some((components, global)) = type_reference_components(reference, ctx.source) else {
         return false;
@@ -4648,7 +5084,7 @@ fn qualified_type_component_hit_node<'tree>(
 fn template_type_component_preserves_target(
     node: Node<'_>,
     candidates: &[CodeUnit],
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     template_reference_candidates_select_target(
         node,
@@ -4715,7 +5151,7 @@ fn type_resolution_matches_target(
     node: Node<'_>,
     unit: &CodeUnit,
     candidates: &[CodeUnit],
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     type_resolution_matches_unit_target(node, unit, candidates, &ctx.spec.target, ctx)
 }
@@ -4725,7 +5161,7 @@ fn type_resolution_matches_unit_target(
     unit: &CodeUnit,
     candidates: &[CodeUnit],
     target: &CodeUnit,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     target_alias_candidates_visible(candidates, node, ctx)
         && type_resolution_identifies_unit_target(node, unit, candidates, target, ctx)
@@ -4743,7 +5179,7 @@ fn type_resolution_identifies_unit_target(
     unit: &CodeUnit,
     candidates: &[CodeUnit],
     target: &CodeUnit,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     if !template_alias_owner_matches_reference(node, target, ctx) {
         return false;
@@ -4806,7 +5242,7 @@ fn type_resolution_identifies_unit_target(
 fn template_alias_owner_matches_reference(
     node: Node<'_>,
     target: &CodeUnit,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     if !ctx
         .analyzer
@@ -4834,7 +5270,7 @@ fn template_alias_owner_matches_reference(
 
 fn inherited_injected_class_qualifier_scope<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     let qualified = qualified_owner_components(node, ctx.source)?;
     if qualified.global || qualified.names.is_empty() {
@@ -4863,7 +5299,7 @@ fn inherited_injected_class_qualifier_scope<'tree>(
 /// preserving C++ lexical-tier precedence and structured alias identity.
 fn target_guided_qualifier_type_scopes<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Vec<Node<'tree>>> {
     if !matches!(
         node.kind(),
@@ -4873,13 +5309,17 @@ fn target_guided_qualifier_type_scopes<'tree>(
     }
     let target = physically_visible_type_target(ctx)?;
     let qualified = qualified_owner_components(node, ctx.source)?;
-    if !qualified.global
-        && qualified
-            .names
-            .first()
-            .is_some_and(|name| local_receiver_alias_type_node(node, name, ctx).is_some())
+    let head = if !qualified.global
+        && let Some(name) = qualified.names.first()
     {
-        return static_qualifier_type_scopes_for_components(node, qualified, ctx);
+        local_alias_qualifier_head(node, name, ctx)
+    } else {
+        LocalAliasHead::Absent
+    };
+    if !matches!(head, LocalAliasHead::Absent) {
+        return static_qualifier_type_scopes_for_components_with_alias_head(
+            node, qualified, head, ctx,
+        );
     }
     // Prefer the C++ lexical tier that exactly matches a candidate's indexed
     // scope before falling back to suffix recovery.  A short unqualified
@@ -5025,7 +5465,10 @@ fn target_guided_qualifier_type_scopes<'tree>(
     (!matches.is_empty()).then_some(matches)
 }
 
-fn class_owned_alias_has_distinct_visible_sibling(target: &CodeUnit, ctx: &ScanCtx<'_>) -> bool {
+fn class_owned_alias_has_distinct_visible_sibling(
+    target: &CodeUnit,
+    ctx: &ScanCtx<'_, '_>,
+) -> bool {
     let Some(alias_provider) = ctx.analyzer.type_alias_provider() else {
         return false;
     };
@@ -5046,7 +5489,7 @@ fn class_owned_alias_has_distinct_visible_sibling(target: &CodeUnit, ctx: &ScanC
 /// use different unknown preprocessor guards. Keep this result unproven.
 fn target_guided_unproven_out_of_line_owner<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if !matches!(node.kind(), "qualified_identifier" | "scoped_identifier")
         || !is_declaration_name(node)
@@ -5100,7 +5543,7 @@ fn target_guided_unproven_out_of_line_owner<'tree>(
 fn macro_namespace_scope_matches(
     candidate_owner: &[String],
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     let namespace = enclosing_namespace_components(node, ctx.source);
     if namespace.is_empty() || candidate_owner.is_empty() {
@@ -5130,7 +5573,7 @@ fn macro_namespace_scope_matches(
 
 fn target_guided_missing_type_leaf<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     physically_visible_type_target(ctx)?;
     target_guided_missing_dependent_nested_type_leaf(node, ctx)
@@ -5146,7 +5589,7 @@ fn target_guided_missing_type_leaf<'tree>(
 /// with that spelling in the owner chain must preserve the same target.
 fn target_guided_missing_class_alias_target_type_leaf<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if node.kind() != "type_identifier"
         || is_declaration_name(node)
@@ -5180,7 +5623,7 @@ fn target_guided_missing_class_alias_target_type_leaf<'tree>(
 /// narrow path covers malformed class bodies without accepting unrelated aliases.
 fn target_guided_ambiguous_owned_alias_type_leaf<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     let parameter = nearest_declaration_type_context(node).is_some_and(|declaration| {
         matches!(
@@ -5213,7 +5656,7 @@ fn target_guided_ambiguous_owned_alias_type_leaf<'tree>(
 /// a same-spelled nested type under another template remains unproven.
 fn target_guided_missing_dependent_nested_type_leaf<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if !matches!(
         node.kind(),
@@ -5311,7 +5754,7 @@ fn target_guided_missing_dependent_nested_type_leaf<'tree>(
 /// the class which declares the target alias.
 fn target_guided_missing_member_alias_type_leaf<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if !is_cpp_template_argument_type_leaf(node)
         || is_declaration_name(node)
@@ -5371,7 +5814,7 @@ fn target_guided_missing_member_alias_type_leaf<'tree>(
 /// class/enum argument can be identified by its canonical scope and symbol.
 fn target_guided_missing_template_argument_type_leaf<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     let target = &ctx.spec.target;
     let name = node_text(node, ctx.source);
@@ -5430,7 +5873,10 @@ fn target_guided_missing_template_argument_type_leaf<'tree>(
 
 /// Recover the class owner of an out-of-line member whose trailing attribute
 /// macro was parsed as a separate function definition around the real body.
-fn split_macro_attribute_out_of_line_owner(node: Node<'_>, ctx: &ScanCtx<'_>) -> Option<CodeUnit> {
+fn split_macro_attribute_out_of_line_owner(
+    node: Node<'_>,
+    ctx: &ScanCtx<'_, '_>,
+) -> Option<CodeUnit> {
     let mut function = node;
     while function.kind() != "function_definition" {
         function = ctx.ancestry.parent(function)?;
@@ -5495,14 +5941,14 @@ fn split_macro_attribute_out_of_line_owner(node: Node<'_>, ctx: &ScanCtx<'_>) ->
 /// when its declaration byte follows a recovered out-of-line member's
 /// trailing return type. Match the indexed owner path structurally before
 /// allowing the guard-only visibility check above to waive source ordering.
-fn member_alias_owner_matches_reference(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn member_alias_owner_matches_reference(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     member_alias_owner_matches_reference_for(&ctx.spec.target, node, ctx)
 }
 
 fn member_alias_owner_matches_reference_for(
     target: &CodeUnit,
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     let Some(owner) = ctx.analyzer.parent_of(target) else {
         return false;
@@ -5658,7 +6104,7 @@ pub fn error_contains_class_header(node: Node<'_>) -> bool {
     false
 }
 
-fn member_alias_complete_class_context(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn member_alias_complete_class_context(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     has_ancestor_kind(node, "compound_statement")
         && ctx
             .visibility
@@ -5670,7 +6116,7 @@ fn member_alias_complete_class_context(node: Node<'_>, ctx: &ScanCtx<'_>) -> boo
             )
 }
 
-fn type_alias_owner_matches_structured_reference(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn type_alias_owner_matches_structured_reference(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     ctx.analyzer
         .type_alias_provider()
         .is_some_and(|provider| provider.is_type_alias(&ctx.spec.target))
@@ -5680,7 +6126,7 @@ fn type_alias_owner_matches_structured_reference(node: Node<'_>, ctx: &ScanCtx<'
 /// A nested class can use aliases declared by any enclosing class. Preserve
 /// that structured owner chain for malformed macro-return nodes, whose phantom
 /// field spelling otherwise makes ordinary lexical lookup ambiguous.
-fn type_alias_owner_encloses_structured_reference(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn type_alias_owner_encloses_structured_reference(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     if !ctx
         .analyzer
         .type_alias_provider()
@@ -5705,7 +6151,7 @@ fn type_alias_owner_encloses_structured_reference(node: Node<'_>, ctx: &ScanCtx<
 /// same type name. The recovered macro-return path does not have a complete
 /// lexical declaration node, so ordinary lookup cannot apply this shadowing
 /// rule before the enclosing alias fast path runs.
-fn nearer_type_name_shadows_structured_reference(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn nearer_type_name_shadows_structured_reference(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let Some(target_owner) = ctx.analyzer.parent_of(&ctx.spec.target) else {
         return false;
     };
@@ -5760,7 +6206,7 @@ fn nearer_type_name_shadows_structured_reference(node: Node<'_>, ctx: &ScanCtx<'
 /// target or to a local class that encloses it. Anything else names some
 /// other type, and neither a proven nor an unproven hit may claim it. Every
 /// other target is unaffected.
-fn local_class_target_reachable(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn local_class_target_reachable(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     if !ctx.spec.target.is_class() || !is_function_local_unit(&ctx.spec.target) {
         return true;
     }
@@ -5780,7 +6226,7 @@ fn local_class_target_reachable(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
     })
 }
 
-fn local_type_name_shadows(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn local_type_name_shadows(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     if cpp_active_template_type_parameter(
         node,
         ctx.spec.target.identifier(),
@@ -5919,7 +6365,7 @@ fn local_alias_scope_contains_node(alias: Node<'_>, node: Node<'_>) -> bool {
 
 fn target_guided_missing_declaration_type_leaf<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if is_declaration_name(node) {
         return None;
@@ -6005,7 +6451,7 @@ fn target_guided_missing_declaration_type_leaf<'tree>(
 
 fn target_guided_missing_alias_rhs_type_leaf<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     let mut stack = vec![node];
     while let Some(candidate) = stack.pop() {
@@ -6117,7 +6563,7 @@ fn nearest_declaration_type_context(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-fn visible_type_identifier_candidates(ctx: &ScanCtx<'_>, name: &str) -> Vec<CodeUnit> {
+fn visible_type_identifier_candidates(ctx: &ScanCtx<'_, '_>, name: &str) -> Vec<CodeUnit> {
     let mut candidates = Vec::new();
     for candidate in ctx
         .visibility
@@ -6146,7 +6592,7 @@ fn visible_type_identifier_candidates(ctx: &ScanCtx<'_>, name: &str) -> Vec<Code
 /// namespace remains excluded.
 fn target_guided_static_cast_alias_type_descriptor<'tree>(
     node: Node<'tree>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     if node.kind() != "type_descriptor" {
         return None;
@@ -6258,7 +6704,10 @@ fn indexed_enclosing_lexical_scope(
     Some(components)
 }
 
-fn static_qualifier_name_scope<'tree>(node: Node<'tree>, ctx: &ScanCtx<'_>) -> Option<Node<'tree>> {
+fn static_qualifier_name_scope<'tree>(
+    node: Node<'tree>,
+    ctx: &ScanCtx<'_, '_>,
+) -> Option<Node<'tree>> {
     if node.kind() != "qualified_identifier" {
         return None;
     }
@@ -6304,7 +6753,7 @@ fn qualified_scope_text(scope: Node<'_>, source: &str) -> String {
     parts.join("::")
 }
 
-fn maybe_record_constructor_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_constructor_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     if node.kind() == "using_declaration" {
         maybe_record_using_callable_hit(node, ctx);
         return;
@@ -6335,13 +6784,13 @@ fn maybe_record_constructor_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
             return;
         }
         if let Some(expected) = ctx.spec.callable_arity_at(node.start_byte()) {
-            match ctx
+            let evidence = ctx
                 .visibility
-                .call_arity_evidence(ctx.file, node, ctx.source)
-                .accepts(expected)
-            {
+                .call_arity_evidence(ctx.file, node, ctx.source);
+            match evidence.accepts(expected) {
                 Some(true) => {}
                 Some(false) => return,
+                None if matches!(evidence, CallArityEvidence::AtLeast(_)) => {}
                 None => {
                     push_unproven_hit(node, ctx);
                     return;
@@ -6358,11 +6807,20 @@ fn maybe_record_constructor_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     if node.kind() == "declaration" {
         if declaration_is_object_construction_candidate(node, ctx)
             && declaration_mentions_type(node, ctx, owner)
-            && ctx
-                .spec
-                .callable_arity_at(node.start_byte())
-                .is_none_or(|expected| expected.accepts(declaration_constructor_arity(node, ctx)))
         {
+            // A pack has unknown width, so it cannot refute the expected arity;
+            // constructor_overload_selection reports it unproven after the
+            // guard-aware type resolution below.
+            if !declaration_initializer_contains_pack(node)
+                && ctx
+                    .spec
+                    .callable_arity_at(node.start_byte())
+                    .is_some_and(|expected| {
+                        !expected.accepts(declaration_constructor_arity(node, ctx))
+                    })
+            {
+                return;
+            }
             // The spelling names the owner in some configuration. The type
             // node's structured resolution applies this declaration's guards
             // to conditional alias arms, so an arm naming another class is not
@@ -6415,13 +6873,13 @@ fn maybe_record_constructor_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     }
     ctx.usages.note_raw_match();
     if let Some(expected) = ctx.spec.callable_arity_at(node.start_byte()) {
-        match ctx
+        let evidence = ctx
             .visibility
-            .call_arity_evidence(ctx.file, node, ctx.source)
-            .accepts(expected)
-        {
+            .call_arity_evidence(ctx.file, node, ctx.source);
+        match evidence.accepts(expected) {
             Some(true) => {}
             Some(false) => return,
+            None if matches!(evidence, CallArityEvidence::AtLeast(_)) => {}
             None => {
                 push_unproven_hit(hit_node, ctx);
                 return;
@@ -6482,6 +6940,16 @@ enum ConstructorOverloadSelection {
     OtherOverload,
 }
 
+fn declaration_initializer_contains_pack(node: Node<'_>) -> bool {
+    match declaration_constructor_initializer(node) {
+        DeclarationConstructorInitializer::Arguments(arguments) => {
+            argument_children(arguments).any(is_spread_argument_node)
+        }
+        DeclarationConstructorInitializer::Expression(value) => is_spread_argument_node(value),
+        DeclarationConstructorInitializer::Empty => false,
+    }
+}
+
 /// Which of the owner's constructors the arguments at a construction site
 /// select, for every shape `maybe_record_constructor_hit` accepts: `T(args)`,
 /// `T{args}`, `new T(args)`, the member initializer `: field(args)`, and the
@@ -6496,11 +6964,73 @@ enum ConstructorOverloadSelection {
 /// (#2908).
 fn constructor_overload_selection(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> ConstructorOverloadSelection {
     let Some(owner) = ctx.spec.owner.as_ref() else {
         return ConstructorOverloadSelection::Target;
     };
+    let evidence = if node.kind() == "declaration" {
+        match declaration_constructor_initializer(node) {
+            DeclarationConstructorInitializer::Arguments(arguments) => {
+                let args = argument_children(arguments).collect::<Vec<_>>();
+                if args.iter().copied().any(is_spread_argument_node) {
+                    let ordinary = args
+                        .iter()
+                        .copied()
+                        .filter(|arg| !is_spread_argument_node(*arg))
+                        .collect::<Vec<_>>();
+                    Some(
+                        if ordinary
+                            .iter()
+                            .copied()
+                            .any(argument_shape_may_change_arity)
+                        {
+                            CallArityEvidence::Unknown
+                        } else {
+                            CallArityEvidence::AtLeast(ordinary.len())
+                        },
+                    )
+                } else {
+                    None
+                }
+            }
+            DeclarationConstructorInitializer::Expression(value)
+                if is_spread_argument_node(value) =>
+            {
+                Some(CallArityEvidence::AtLeast(0))
+            }
+            _ => None,
+        }
+    } else {
+        Some(
+            ctx.visibility
+                .call_arity_evidence(ctx.file, node, ctx.source),
+        )
+    };
+    match evidence {
+        Some(CallArityEvidence::Unknown) => return ConstructorOverloadSelection::Ambiguous,
+        Some(CallArityEvidence::AtLeast(minimum)) => {
+            let candidates = ctx.visibility.visible_members_for_owner_name(
+                ctx.file,
+                owner,
+                &ctx.spec.member_name,
+            );
+            let target = candidates
+                .into_iter()
+                .filter(|unit| unit.is_function())
+                .filter(|unit| {
+                    cpp_callable_arity(&ctx.analyzer, unit)
+                        .is_none_or(|arity| arity.accepts_at_least(minimum))
+                })
+                .any(|unit| same_visible_symbol(unit, &ctx.spec.target));
+            return if target {
+                ConstructorOverloadSelection::Ambiguous
+            } else {
+                ConstructorOverloadSelection::OtherOverload
+            };
+        }
+        Some(CallArityEvidence::Exact(_)) | None => {}
+    }
     if ctx.spec.param_types.is_none() {
         return ConstructorOverloadSelection::Target;
     }
@@ -6577,7 +7107,7 @@ fn constructor_overload_selection(
 
 fn unqualified_base_initializer_constructs_target(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
     target_owner: &CodeUnit,
 ) -> bool {
     if first_named_child_of_kind(node, "qualified_identifier").is_some() {
@@ -6606,7 +7136,7 @@ fn unqualified_base_initializer_constructs_target(
     })
 }
 
-fn maybe_record_free_function_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_free_function_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     if node.kind() == "function_definition" {
         maybe_record_free_function_definition_hit(node, ctx);
         return;
@@ -6741,7 +7271,7 @@ fn maybe_record_free_function_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     }
 }
 
-fn free_function_target_matches(unit: &CodeUnit, ctx: &ScanCtx<'_>) -> bool {
+fn free_function_target_matches(unit: &CodeUnit, ctx: &ScanCtx<'_, '_>) -> bool {
     same_visible_symbol(unit, &ctx.spec.target)
         || ctx
             .visibility
@@ -6764,7 +7294,7 @@ fn free_function_target_matches(unit: &CodeUnit, ctx: &ScanCtx<'_>) -> bool {
 /// out of declaration syntax. The malformed parameter list cannot establish
 /// arity; publish a proven hit only when ordinary visibility leaves one
 /// callable identity for the bare name.
-fn maybe_record_recovered_error_free_function_call(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_recovered_error_free_function_call(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     // The macro-declaration grammar keeps the same call as a bogus
     // `function_definition` whose damaged declarator ends at the block
     // literal's `(`: its parameter list is the call's argument prefix, so
@@ -6859,7 +7389,7 @@ fn bare_name_binds_only_target(
     call: Node<'_>,
     function: Node<'_>,
     text: &str,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     if !matches!(function.kind(), "identifier" | "template_function") {
         return false;
@@ -6867,7 +7397,11 @@ fn bare_name_binds_only_target(
     bare_name_at_binds_only_target(call.start_byte(), text, ctx)
 }
 
-fn bare_name_at_binds_only_target(reference_byte: usize, text: &str, ctx: &ScanCtx<'_>) -> bool {
+fn bare_name_at_binds_only_target(
+    reference_byte: usize,
+    text: &str,
+    ctx: &ScanCtx<'_, '_>,
+) -> bool {
     let mut candidates = ctx
         .visibility
         .named_candidates(ctx.file, text, TargetKind::FreeFunction);
@@ -6879,7 +7413,7 @@ fn bare_name_at_binds_only_target(reference_byte: usize, text: &str, ctx: &ScanC
     matches!(candidates.as_slice(), [only] if same_visible_symbol(only, &ctx.spec.target))
 }
 
-fn free_function_call_may_target(call: Node<'_>, text: &str, ctx: &ScanCtx<'_>) -> bool {
+fn free_function_call_may_target(call: Node<'_>, text: &str, ctx: &ScanCtx<'_, '_>) -> bool {
     if ctx.spec.param_types.is_none() {
         return true;
     }
@@ -6896,7 +7430,7 @@ fn free_function_call_may_target(call: Node<'_>, text: &str, ctx: &ScanCtx<'_>) 
 fn callable_candidates_may_match_target(
     call: Node<'_>,
     mut candidates: Vec<CodeUnit>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     let Some(arity) = ctx
         .visibility
@@ -6937,19 +7471,19 @@ fn callable_candidates_may_match_target(
 ///
 /// A `None` entry is an argument the index cannot type; one of them makes
 /// `cpp_filter_candidates_by_args` keep every candidate rather than guess.
-fn argument_list_types(arguments: Node<'_>, ctx: &ScanCtx<'_>) -> Vec<Option<CppArgType>> {
+fn argument_list_types(arguments: Node<'_>, ctx: &ScanCtx<'_, '_>) -> Vec<Option<CppArgType>> {
     argument_children(arguments)
         .map(|arg| expression_arg_type(arg, ctx))
         .collect()
 }
 
-fn call_argument_types(call: Node<'_>, ctx: &ScanCtx<'_>) -> Vec<Option<CppArgType>> {
+fn call_argument_types(call: Node<'_>, ctx: &ScanCtx<'_, '_>) -> Vec<Option<CppArgType>> {
     call_arguments_node(call)
         .map(|arguments| argument_list_types(arguments, ctx))
         .unwrap_or_default()
 }
 
-fn expression_arg_type(node: Node<'_>, ctx: &ScanCtx<'_>) -> Option<CppArgType> {
+fn expression_arg_type(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> Option<CppArgType> {
     match node.kind() {
         "number_literal" | "true" | "false" | "char_literal" | "string_literal"
         | "unary_expression" => cpp_literal_arg_type(node, ctx.source).map(|mut literal| {
@@ -7014,7 +7548,7 @@ fn expression_arg_type(node: Node<'_>, ctx: &ScanCtx<'_>) -> Option<CppArgType> 
 /// mirrors `cpp_identifier_value_type` on the forward side, which is what keeps
 /// the two directions agreeing about which overload a member-field argument
 /// selects (#2894).
-fn identifier_arg_type(node: Node<'_>, name: &str, ctx: &ScanCtx<'_>) -> Option<CppArgType> {
+fn identifier_arg_type(node: Node<'_>, name: &str, ctx: &ScanCtx<'_, '_>) -> Option<CppArgType> {
     match ctx.bindings.resolve_symbol(name) {
         SymbolResolution::Precise(bindings) => {
             bindings.iter().find_map(CppScanBinding::as_arg_type)
@@ -7036,7 +7570,7 @@ fn identifier_arg_type(node: Node<'_>, name: &str, ctx: &ScanCtx<'_>) -> Option<
 fn enclosing_member_field_arg_type(
     node: Node<'_>,
     name: &str,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<CppArgType> {
     let owner = enclosing_context(node, ctx).owner?;
     let fields = ctx
@@ -7062,7 +7596,7 @@ fn enclosing_member_field_arg_type(
 /// `fp = foo`, `foo` passed as an argument, etc. The callee identifier of a call
 /// `foo()` is recorded by the call_expression arm, and the function's own
 /// declaration/definition name is not a reference.
-fn maybe_record_free_function_value_reference(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_free_function_value_reference(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     let text = node_text(node, ctx.source);
     if !name_matches_callable(text, &ctx.spec.member_name) {
         return;
@@ -7120,7 +7654,7 @@ enum RecoveredCallableDeclarationKind {
 /// an ERROR whose parent is a compound statement; only the former is admitted.
 fn recovered_callable_declaration_kind(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<RecoveredCallableDeclarationKind> {
     if !matches!(node.kind(), "identifier" | "field_identifier") {
         return None;
@@ -7189,7 +7723,7 @@ fn recovered_callable_declaration_kind(
     None
 }
 
-fn maybe_record_free_function_declaration_reference(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_free_function_declaration_reference(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     if !ctx.spec.callable_has_definition_body {
         return;
     }
@@ -7240,7 +7774,7 @@ fn maybe_record_free_function_declaration_reference(node: Node<'_>, ctx: &mut Sc
     push_declaration_reference_hit(node, ctx);
 }
 
-fn maybe_record_free_function_definition_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_free_function_definition_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     let Some(function) = function_definition_name_node(node) else {
         return;
     };
@@ -7261,7 +7795,7 @@ fn maybe_record_free_function_definition_hit(node: Node<'_>, ctx: &mut ScanCtx<'
     }
 }
 
-fn maybe_record_method_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_method_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     if node.kind() == "preproc_arg" {
         maybe_record_function_macro_replacement_method_hits(node, ctx);
         return;
@@ -7328,6 +7862,7 @@ fn maybe_record_method_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     else {
         return;
     };
+    let function = cpp_member_call_callee(function);
     if !callable_node_matches(function, &ctx.spec.member_name, ctx.source) {
         return;
     }
@@ -7368,7 +7903,7 @@ fn maybe_record_method_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
         }
         return;
     }
-    match call_function_target_resolution(function, ctx) {
+    match call_function_target_resolution(function, node, ctx) {
         MethodReceiverTargetResolution::Target
             if call_function_has_direct_self_receiver(
                 function,
@@ -7426,7 +7961,7 @@ fn maybe_record_method_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
 /// it contains (#2549). The resolver's shared sentinel parse recovers them as
 /// structure, and every hit is reported at the bytes the member spells inside
 /// that token.
-fn maybe_record_function_macro_replacement_method_hits(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_function_macro_replacement_method_hits(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     let Some(definition) = ctx.ancestry.parent(node).filter(|parent| {
         parent.kind() == "preproc_function_def"
             && parent
@@ -7455,6 +7990,7 @@ fn maybe_record_function_macro_replacement_method_hits(node: Node<'_>, ctx: &mut
         }
         let Some(function) = current
             .child_by_field_name("function")
+            .map(cpp_member_call_callee)
             .filter(|function| function.kind() == "field_expression")
         else {
             continue;
@@ -7553,7 +8089,7 @@ fn macro_replacement_receiver(
     body: &ParsedReplacementBody,
     locals: &HashMap<String, Option<CodeUnit>>,
     anchor: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> MacroReplacementReceiver {
     let mut current = receiver;
     while matches!(
@@ -7613,7 +8149,7 @@ fn macro_replacement_receiver(
 fn macro_replacement_local_receivers(
     statements: Node<'_>,
     body: &ParsedReplacementBody,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> HashMap<String, Option<CodeUnit>> {
     let mut locals = HashMap::default();
     let mut stack = vec![statements];
@@ -7650,7 +8186,7 @@ fn macro_replacement_local_receivers(
 fn macro_replacement_declared_unit(
     type_node: Node<'_>,
     body: &ParsedReplacementBody,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<CodeUnit> {
     let name = normalize_cpp_type_name(node_text(type_node, &body.source));
     let unit = match ctx
@@ -7672,7 +8208,7 @@ fn macro_replacement_declared_unit(
 /// A macro parameter receiver has no type at the definition, so a member call
 /// on it is at most unproven. Requiring the target to be visible here keeps a
 /// same-named member of an unrelated translation unit out of the result.
-fn target_member_is_visible_candidate(ctx: &ScanCtx<'_>) -> bool {
+fn target_member_is_visible_candidate(ctx: &ScanCtx<'_, '_>) -> bool {
     ctx.visibility
         .visible_identifier_candidates(ctx.file, &ctx.spec.member_name)
         .any(|candidate| same_visible_symbol(candidate, &ctx.spec.target))
@@ -7680,7 +8216,7 @@ fn target_member_is_visible_candidate(ctx: &ScanCtx<'_>) -> bool {
 
 fn maybe_record_recovered_relational_template_method_hit(
     call: RecoveredRelationalTemplateMemberCall<'_>,
-    ctx: &mut ScanCtx<'_>,
+    ctx: &mut ScanCtx<'_, '_>,
 ) {
     if !callable_node_matches(call.member, &ctx.spec.member_name, ctx.source) {
         return;
@@ -7703,7 +8239,7 @@ fn record_explicit_receiver_method_hit(
     receiver: Node<'_>,
     member: Node<'_>,
     arity: Option<usize>,
-    ctx: &mut ScanCtx<'_>,
+    ctx: &mut ScanCtx<'_, '_>,
 ) {
     match explicit_receiver_target_resolution(receiver, arity, ctx) {
         MethodReceiverTargetResolution::Target
@@ -7758,7 +8294,7 @@ fn recovered_direct_initializer_qualified_callable(node: Node<'_>) -> Option<Nod
     node.child_by_field_name("name")
 }
 
-fn maybe_record_using_callable_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_using_callable_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     let Some(imported) = ordinary_using_declaration_type_node(node) else {
         return;
     };
@@ -7811,7 +8347,7 @@ fn maybe_record_using_callable_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
         }
         return;
     }
-    match visible_target_callable_member_resolution(target_owner, ctx) {
+    match visible_using_target_callable_member_resolution(target_owner, ctx) {
         VisibleTargetCallableMemberResolution::Target => push_hit(imported, ctx),
         VisibleTargetCallableMemberResolution::NonCallable => {}
         VisibleTargetCallableMemberResolution::Unresolved => push_unproven_hit(imported, ctx),
@@ -7824,22 +8360,28 @@ enum VisibleTargetCallableMemberResolution {
     Unresolved,
 }
 
+fn candidate_matches_target_group(candidate: &CodeUnit, ctx: &ScanCtx<'_, '_>) -> bool {
+    ctx.target_group.contains(candidate)
+        || ctx
+            .target_group
+            .iter()
+            .any(|target| same_visible_symbol(candidate, target))
+}
+
+/// An overload-selecting site such as `&C::f` names one visible overload, so
+/// it is proven only when every visible candidate is in the target group.
 fn visible_target_callable_member_resolution(
     owner: &CodeUnit,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> VisibleTargetCallableMemberResolution {
     match ctx
         .visibility
         .visible_member_for_owner_name(ctx.file, owner, &ctx.spec.member_name)
     {
         VisibleMemberResolution::Callable(candidates)
-            if candidates.iter().all(|candidate| {
-                ctx.target_group.contains(candidate)
-                    || ctx
-                        .target_group
-                        .iter()
-                        .any(|target| same_visible_symbol(candidate, target))
-            }) =>
+            if candidates
+                .iter()
+                .all(|candidate| candidate_matches_target_group(candidate, ctx)) =>
         {
             VisibleTargetCallableMemberResolution::Target
         }
@@ -7850,7 +8392,33 @@ fn visible_target_callable_member_resolution(
     }
 }
 
-fn resolves_to_lexical_free_function(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+/// A using-declaration such as `using B::f;` or `using B::B;` imports the
+/// whole visible overload set, so it names every overload in it: it is a
+/// proven usage of the target when any visible candidate is in the target
+/// group. A visible set without the target stays unproven.
+fn visible_using_target_callable_member_resolution(
+    owner: &CodeUnit,
+    ctx: &ScanCtx<'_, '_>,
+) -> VisibleTargetCallableMemberResolution {
+    match ctx
+        .visibility
+        .visible_member_for_owner_name(ctx.file, owner, &ctx.spec.member_name)
+    {
+        VisibleMemberResolution::Callable(candidates)
+            if candidates
+                .iter()
+                .any(|candidate| candidate_matches_target_group(candidate, ctx)) =>
+        {
+            VisibleTargetCallableMemberResolution::Target
+        }
+        VisibleMemberResolution::NonCallable => VisibleTargetCallableMemberResolution::NonCallable,
+        VisibleMemberResolution::Callable(_)
+        | VisibleMemberResolution::AmbiguousKind
+        | VisibleMemberResolution::Missing => VisibleTargetCallableMemberResolution::Unresolved,
+    }
+}
+
+fn resolves_to_lexical_free_function(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let name = node_text(node, ctx.source);
     let namespace = enclosing_namespace_components(node, ctx.source).join(".");
     let key = (namespace.clone(), name.to_string());
@@ -7880,7 +8448,7 @@ fn resolves_to_lexical_free_function(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool 
 fn maybe_record_qualified_method_value_hit(
     qualified: Node<'_>,
     member: Node<'_>,
-    ctx: &mut ScanCtx<'_>,
+    ctx: &mut ScanCtx<'_, '_>,
 ) {
     if !name_matches_callable(node_text(member, ctx.source), &ctx.spec.member_name) {
         return;
@@ -7920,7 +8488,7 @@ fn maybe_record_qualified_method_value_hit(
 fn qualified_callable_value_resolution(
     qualified: Node<'_>,
     member_name: &str,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> LexicalCallableValueResolution {
     let Some((owner_components, global)) =
         qualified_callable_owner_components(qualified, ctx.source)
@@ -7972,7 +8540,7 @@ fn qualified_callable_value_resolution(
     )
 }
 
-fn method_call_may_target(call: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn method_call_may_target(call: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let Some(owner) = ctx.spec.owner.as_ref() else {
         return true;
     };
@@ -7989,7 +8557,7 @@ fn method_call_may_target(call: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
     callable_candidates_may_match_target(call, candidates, ctx)
 }
 
-fn maybe_record_method_definition_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_method_definition_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     let Some(function) = function_definition_name_node(node) else {
         return;
     };
@@ -8022,7 +8590,7 @@ fn maybe_record_method_definition_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     }
 }
 
-pub(super) fn node_inside_target_declaration(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+pub(super) fn node_inside_target_declaration(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let node_range = brokk_bifrost_core::analyzer::tree_walk::node_range(node);
     ctx.target_declaration_ranges
         .iter()
@@ -8059,7 +8627,7 @@ fn function_definition_owner_lookup_node(node: Node<'_>) -> Option<Node<'_>> {
     function_definition_name_node(node)
 }
 
-fn function_definition_signature_matches_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn function_definition_signature_matches_target(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let Some(expected) = ctx.spec.callable_arity_at(node.start_byte()) else {
         return true;
     };
@@ -8085,7 +8653,11 @@ fn function_definition_signature_matches_target(node: Node<'_>, ctx: &ScanCtx<'_
     })
 }
 
-fn callable_arity_matches_target(candidate: &CodeUnit, node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn callable_arity_matches_target(
+    candidate: &CodeUnit,
+    node: Node<'_>,
+    ctx: &ScanCtx<'_, '_>,
+) -> bool {
     let Some(expected) = ctx.spec.callable_arity_at(node.start_byte()) else {
         return true;
     };
@@ -8153,7 +8725,7 @@ enum DefinitionNameTargetResolution {
 fn definition_name_target_resolution(
     function: Node<'_>,
     target_kind: TargetKind,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> DefinitionNameTargetResolution {
     let candidates = definition_name_candidates(function, ctx);
     if candidates
@@ -8175,7 +8747,7 @@ fn definition_name_target_resolution(
     }
 }
 
-fn definition_name_candidates(function: Node<'_>, ctx: &ScanCtx<'_>) -> Vec<String> {
+fn definition_name_candidates(function: Node<'_>, ctx: &ScanCtx<'_, '_>) -> Vec<String> {
     let raw = normalize_cpp_reference_text(node_text(function, ctx.source));
     if raw.is_empty() {
         return Vec::new();
@@ -8216,7 +8788,7 @@ fn first_descendant_of_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node
 /// the order forward navigation applies before it reads the leaf in the value
 /// namespace (#2556). Every other `type_identifier` is a type reference and
 /// belongs to the type scan.
-fn scan_leaf_is_value_position(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn scan_leaf_is_value_position(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     node.kind() != "type_identifier"
         || (is_type_shaped_template_argument_name(node)
             && ctx
@@ -8225,7 +8797,7 @@ fn scan_leaf_is_value_position(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
                 .is_none())
 }
 
-fn maybe_record_global_field_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_global_field_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     if is_c_offsetof_member_node(node) {
         return;
     }
@@ -8307,7 +8879,7 @@ fn is_selected_field_expression_member_descendant(mut node: Node<'_>) -> bool {
     false
 }
 
-fn global_field_resolves_to_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn global_field_resolves_to_target(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let text = node_text(node, ctx.source);
     if !text.contains("::") && ctx.local_shadows.is_shadowed(text) {
         return false;
@@ -8348,7 +8920,7 @@ fn global_field_resolves_to_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
     bare_global_field_uniquely_resolves_to_target(text, ctx)
 }
 
-fn bare_global_field_uniquely_resolves_to_target(text: &str, ctx: &ScanCtx<'_>) -> bool {
+fn bare_global_field_uniquely_resolves_to_target(text: &str, ctx: &ScanCtx<'_, '_>) -> bool {
     let mut matched_target = false;
     for unit in ctx.visibility.visible_identifier_candidates(ctx.file, text) {
         if !has_persisted_global_field_identity(unit)
@@ -8386,7 +8958,7 @@ pub(crate) fn has_persisted_global_field_identity(unit: &CodeUnit) -> bool {
     unit.is_field() && !unit.short_name().contains('.')
 }
 
-fn global_field_is_known_non_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn global_field_is_known_non_target(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let text = node_text(node, ctx.source);
     if !text.contains("::") && ctx.local_shadows.is_shadowed(text) {
         return true;
@@ -8424,7 +8996,7 @@ fn global_field_is_known_non_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
             })
 }
 
-fn maybe_record_member_field_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_member_field_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     if is_c_offsetof_member_node(node) {
         maybe_record_c_offsetof_field_hit(node, ctx);
         return;
@@ -8627,7 +9199,7 @@ fn maybe_record_member_field_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     }
 }
 
-fn maybe_record_c_offsetof_field_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+fn maybe_record_c_offsetof_field_hit(node: Node<'_>, ctx: &mut ScanCtx<'_, '_>) {
     if node_text(node, ctx.source) != ctx.spec.member_name {
         return;
     }
@@ -8672,7 +9244,7 @@ enum ActiveUsingEnumMemberResolution {
     Missing,
 }
 
-fn direct_class_member_shadows(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn direct_class_member_shadows(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     structured_enclosing_owner(node, ctx).is_some_and(|owner| {
         ctx.visibility
             .visible_members_for_owner_name(ctx.file, &owner, &ctx.spec.member_name)
@@ -8684,7 +9256,7 @@ fn direct_class_member_shadows(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
 
 fn resolve_active_using_enum_member(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> ActiveUsingEnumMemberResolution {
     let block =
         ctx.using_enum_owners
@@ -8712,7 +9284,7 @@ fn resolve_active_using_enum_member(
     }
 }
 
-fn namespace_value_shadows(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn namespace_value_shadows(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let namespace = enclosing_namespace_components(node, ctx.source).join("::");
     !matches!(
         resolve_namespace_value(
@@ -8767,7 +9339,7 @@ fn is_nested_in_qualified_identifier(node: Node<'_>) -> bool {
     false
 }
 
-fn receiver_type_units(node: Node<'_>, source: &str, ctx: &ScanCtx<'_>) -> Vec<CodeUnit> {
+fn receiver_type_units(node: Node<'_>, source: &str, ctx: &ScanCtx<'_, '_>) -> Vec<CodeUnit> {
     receiver_type_units_with_budget(node, source, ctx, MAX_RECEIVER_CALL_RESOLUTION_DEPTH)
 }
 
@@ -8814,7 +9386,7 @@ pub fn qualified_receiver_base(
 fn receiver_type_units_with_budget(
     node: Node<'_>,
     source: &str,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
     remaining_call_depth: usize,
 ) -> Vec<CodeUnit> {
     let mut current = node;
@@ -9066,7 +9638,7 @@ fn receiver_type_units_with_budget(
 fn receiver_units_from_bindings(
     node: Node<'_>,
     bindings: &HashSet<CppScanBinding>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Vec<CodeUnit> {
     let mut units = Vec::new();
     for binding in bindings {
@@ -9112,7 +9684,7 @@ fn receiver_units_from_bindings(
 fn recovered_receiver_alias_target(
     reference: Node<'_>,
     alias: &CodeUnit,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<CodeUnit> {
     if !ctx
         .analyzer
@@ -9229,7 +9801,11 @@ pub fn dependent_nested_alias_concrete_target(
     }
 }
 
-fn receiver_type_name_unit(node: Node<'_>, type_name: &str, ctx: &ScanCtx<'_>) -> Option<CodeUnit> {
+fn receiver_type_name_unit(
+    node: Node<'_>,
+    type_name: &str,
+    ctx: &ScanCtx<'_, '_>,
+) -> Option<CodeUnit> {
     let normalized = normalize_cpp_type_name(type_name);
     if normalized.is_empty() {
         return None;
@@ -9270,7 +9846,7 @@ fn receiver_type_name_unit(node: Node<'_>, type_name: &str, ctx: &ScanCtx<'_>) -
 /// not be resolved; that is a structured failure, not an absent type.
 fn resolve_receiver_type_node(
     type_node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> std::result::Result<Option<CodeUnit>, CppTemplateResolutionError> {
     let type_node = receiver_type_node_base(type_node);
     if let Some(local) = function_local_type_for_node(type_node, ctx) {
@@ -9287,7 +9863,7 @@ fn resolve_receiver_type_node(
 
 fn resolve_receiver_type_node_lexically(
     type_node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<CodeUnit> {
     let type_node = receiver_type_node_base(type_node);
     let components = cpp_type_name_components(type_node, ctx.source)?;
@@ -9332,7 +9908,7 @@ fn receiver_type_node_base(mut node: Node<'_>) -> Node<'_> {
 fn resolve_receiver_type_name_lexically(
     node: Node<'_>,
     normalized: &str,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> LexicalTypeResolution {
     let components = brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path(
         brokk_bifrost_core::analyzer::Language::Cpp,
@@ -9361,10 +9937,30 @@ fn resolve_receiver_type_name_lexically(
     )
 }
 
+enum LocalAliasHead {
+    Absent,
+    Resolved(CodeUnit),
+    Unresolved,
+}
+
+fn local_alias_qualifier_head(
+    node: Node<'_>,
+    first_component: &str,
+    ctx: &ScanCtx<'_, '_>,
+) -> LocalAliasHead {
+    let Some(alias_type) = local_receiver_alias_type_node(node, first_component, ctx) else {
+        return LocalAliasHead::Absent;
+    };
+    match resolve_receiver_type_node(alias_type, ctx) {
+        Ok(Some(owner)) => LocalAliasHead::Resolved(owner),
+        Ok(None) | Err(_) => LocalAliasHead::Unresolved,
+    }
+}
+
 fn local_receiver_alias_type_node<'tree>(
     node: Node<'tree>,
     name: &str,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<Node<'tree>> {
     let callable = nearest_callable_scope(node)?;
     let mut root_callable = callable;
@@ -9404,7 +10000,7 @@ fn local_receiver_alias_type_node<'tree>(
     best
 }
 
-fn canonical_receiver_units(units: Vec<CodeUnit>, ctx: &ScanCtx<'_>) -> Vec<CodeUnit> {
+fn canonical_receiver_units(units: Vec<CodeUnit>, ctx: &ScanCtx<'_, '_>) -> Vec<CodeUnit> {
     let mut canonical = Vec::with_capacity(units.len());
     for unit in units {
         let Some(unit) = canonical_receiver_unit(&unit, ctx) else {
@@ -9415,7 +10011,7 @@ fn canonical_receiver_units(units: Vec<CodeUnit>, ctx: &ScanCtx<'_>) -> Vec<Code
     unanimous_receiver_units(canonical)
 }
 
-fn canonical_receiver_unit(unit: &CodeUnit, ctx: &ScanCtx<'_>) -> Option<CodeUnit> {
+fn canonical_receiver_unit(unit: &CodeUnit, ctx: &ScanCtx<'_, '_>) -> Option<CodeUnit> {
     if let Some(cached) = ctx
         .receiver_canonical_type_cache
         .read(&ctx.visibility.reads.memo_attribution(), |cells| {
@@ -9437,7 +10033,7 @@ fn canonical_receiver_unit(unit: &CodeUnit, ctx: &ScanCtx<'_>) -> Option<CodeUni
 fn receiver_units_from_declared_fields(
     fields: Vec<&CodeUnit>,
     reference: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Vec<CodeUnit> {
     let Some(first) = fields.first() else {
         return Vec::new();
@@ -9468,7 +10064,7 @@ fn receiver_units_from_declared_fields(
 fn recovered_receiver_field_type(
     reference: Node<'_>,
     field: &CodeUnit,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<CodeUnit> {
     let target = ctx.spec.owner.as_ref()?.clone();
     if !target.is_class() || field.source() != ctx.file {
@@ -9537,7 +10133,7 @@ fn unanimous_receiver_units(units: Vec<CodeUnit>) -> Vec<CodeUnit> {
     unique
 }
 
-fn receiver_matches_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn receiver_matches_target(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let Some(owner) = ctx.spec.owner.as_ref() else {
         return false;
     };
@@ -9576,7 +10172,7 @@ fn receiver_matches_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
 fn declaring_owner_for_explicit_receiver(
     receiver: Node<'_>,
     call_arity: Option<usize>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> EnclosingMemberOwnerResolution {
     if receiver_is_self_like(receiver, ctx.analyzer.reference_uses_c_semantics(ctx.file)) {
         return EnclosingMemberOwnerResolution::Missing;
@@ -9599,7 +10195,7 @@ fn declaring_owner_from_receiver_units(
     receiver_units: Vec<CodeUnit>,
     reference_byte: usize,
     call_arity: Option<usize>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> EnclosingMemberOwnerResolution {
     let mut declaring_owner = None;
     for receiver_owner in receiver_units {
@@ -9651,7 +10247,7 @@ fn declaring_owner_from_receiver_units(
 fn declaring_owner_from_call_function(
     function: Node<'_>,
     call_arity: Option<usize>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> Option<EnclosingMemberOwnerResolution> {
     match function.kind() {
         "field_expression" => function
@@ -9676,7 +10272,7 @@ enum MethodReceiverTargetResolution {
 fn method_receiver_target_resolution(
     node: Node<'_>,
     declaring_owner: EnclosingMemberOwnerResolution,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> MethodReceiverTargetResolution {
     match declaring_owner {
         EnclosingMemberOwnerResolution::Owner(_) | EnclosingMemberOwnerResolution::Ambiguous => {
@@ -9704,7 +10300,7 @@ fn method_receiver_target_resolution(
 fn declaring_owner_target_resolution(
     declaring_owner: EnclosingMemberOwnerResolution,
     reference_byte: usize,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> MethodReceiverTargetResolution {
     let Some(target_owner) = ctx.spec.owner.as_ref() else {
         return MethodReceiverTargetResolution::Missing;
@@ -9730,7 +10326,7 @@ fn declaring_owner_target_resolution(
 fn explicit_receiver_target_resolution(
     receiver: Node<'_>,
     call_arity: Option<usize>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> MethodReceiverTargetResolution {
     method_receiver_target_resolution(
         receiver,
@@ -9741,17 +10337,13 @@ fn explicit_receiver_target_resolution(
 
 fn call_function_target_resolution(
     function: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    call: Node<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> MethodReceiverTargetResolution {
-    let call_arity = ctx.ancestry.parent(function).and_then(|call| {
-        (call.kind() == "call_expression")
-            .then(|| {
-                ctx.visibility
-                    .call_arity_evidence(ctx.file, call, ctx.source)
-                    .exact()
-            })
-            .flatten()
-    });
+    let call_arity = ctx
+        .visibility
+        .call_arity_evidence(ctx.file, call, ctx.source)
+        .exact();
     let Some(declaring_owner) = declaring_owner_from_call_function(function, call_arity, ctx)
     else {
         // A bare function identifier has an implicit receiver. Do not reinterpret
@@ -9766,7 +10358,7 @@ fn receiver_owner_matches_target(
     receiver_owner: &CodeUnit,
     target_owner: &CodeUnit,
     reference_byte: usize,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     same_symbol(receiver_owner, target_owner)
         || same_logical_symbol(receiver_owner, target_owner)
@@ -9791,7 +10383,7 @@ fn receiver_owner_is_known_non_target(
     receiver_owner: &CodeUnit,
     target_owner: &CodeUnit,
     reference_byte: usize,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     if receiver_owner_matches_target(receiver_owner, target_owner, reference_byte, ctx) {
         return false;
@@ -9804,7 +10396,7 @@ fn receiver_owner_is_known_non_target(
     })
 }
 
-fn target_group_contains_owner_peer(owner: &CodeUnit, ctx: &ScanCtx<'_>) -> bool {
+fn target_group_contains_owner_peer(owner: &CodeUnit, ctx: &ScanCtx<'_, '_>) -> bool {
     ctx.visibility
         .external_type_declaration_visible_at(ctx.file, owner, usize::MAX)
         && ctx.target_group.iter().any(|target| {
@@ -9823,7 +10415,7 @@ fn owner_peer_matches(candidate_owner: &CodeUnit, owner: &CodeUnit) -> bool {
 fn visible_target_peer_matches_owner(
     owner: &CodeUnit,
     reference_byte: usize,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     ctx.visibility
         .external_type_declaration_visible_at(ctx.file, owner, reference_byte)
@@ -9856,7 +10448,7 @@ fn call_function_has_direct_self_receiver(function: Node<'_>, reference_is_c: bo
     }
 }
 
-fn receiver_has_known_non_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn receiver_has_known_non_target(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let Some(owner) = ctx.spec.owner.as_ref() else {
         return false;
     };
@@ -9915,7 +10507,7 @@ fn receiver_has_known_non_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
     }
 }
 
-fn receiver_is_known_function_declarator(receiver: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn receiver_is_known_function_declarator(receiver: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     if receiver.kind() != "identifier" {
         return false;
     }
@@ -9974,7 +10566,7 @@ fn receiver_is_known_function_declarator(receiver: Node<'_>, ctx: &ScanCtx<'_>) 
 
 fn function_declarator_parameters_have_known_types(
     declarator: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> bool {
     let Some(parameters) = declarator.child_by_field_name("parameters") else {
         return false;
@@ -10024,7 +10616,7 @@ type LexicalScopeResolutions = HashMap<(usize, usize, bool, bool), LexicalScopeR
 
 pub struct LexicalScopeCache {
     resolutions: CaptureScopedMemo<RefCell<LexicalScopeResolutions>>,
-    orphaned: Arc<OrphanedNamespaceScopeIndex>,
+    orphaned: Arc<brokk_bifrost_core::retention_budget::Accounted<OrphanedNamespaceScopeIndex>>,
 }
 
 impl LexicalScopeCache {
@@ -10041,17 +10633,17 @@ impl LexicalScopeCache {
 fn orphaned_namespace_scopes(
     visibility: &VisibilityIndex<'_>,
     file: &ProjectFile,
-) -> Arc<OrphanedNamespaceScopeIndex> {
+) -> Arc<brokk_bifrost_core::retention_budget::Accounted<OrphanedNamespaceScopeIndex>> {
     visibility
         .cpp()
         .orphaned_namespace_scopes(visibility.token(), file)
 }
 
-fn qualified_owner_matches(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn qualified_owner_matches(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     qualified_owner_resolution(node, ctx) == QualifiedOwnerResolution::Target
 }
 
-fn qualified_owner_is_known_non_target(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn qualified_owner_is_known_non_target(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     qualified_owner_resolution(node, ctx) == QualifiedOwnerResolution::NonTarget
 }
 
@@ -10060,7 +10652,7 @@ fn is_structurally_qualified(node: Node<'_>) -> bool {
         && qualified_name_has_concrete_scope_separators(node)
 }
 
-fn qualified_owner_resolution(node: Node<'_>, ctx: &ScanCtx<'_>) -> QualifiedOwnerResolution {
+fn qualified_owner_resolution(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> QualifiedOwnerResolution {
     let Some(target_owner) = ctx.spec.owner.as_ref() else {
         return QualifiedOwnerResolution::Unresolved;
     };
@@ -10174,7 +10766,7 @@ fn type_reference_components(node: Node<'_>, source: &str) -> Option<(Vec<String
 /// The block-scope answer for a type node, when a local class declaration
 /// decides it: `Some(None)` when a block declares the name but it denotes no
 /// minted class, so callers must not fall back to an outer type.
-fn function_local_type_for_node(node: Node<'_>, ctx: &ScanCtx<'_>) -> Option<Option<CodeUnit>> {
+fn function_local_type_for_node(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> Option<Option<CodeUnit>> {
     let (components, global) = type_reference_components(node, ctx.source)?;
     if global {
         return None;
@@ -10723,7 +11315,7 @@ fn indexed_namespace_qualified_scope(
     indexed.ends_with(owner).then_some(indexed)
 }
 
-fn cached_indexed_enclosing_class_owner(node: Node<'_>, ctx: &ScanCtx<'_>) -> Option<CodeUnit> {
+fn cached_indexed_enclosing_class_owner(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> Option<CodeUnit> {
     let start = enclosing_context(node, ctx).enclosing?;
     brokk_bifrost_core::analyzer::usages::common::enclosing_owner_chain(start, |unit| {
         ctx.analyzer.parent_of(unit)
@@ -11702,6 +12294,7 @@ fn collect_source_using_index(
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = cpp;
     let mut index = SourceUsingIndex::default();
+    let mut guard_cache = PreprocessorContextCache::default();
     let orphaned_namespaces = collect_orphaned_namespace_envelopes(root, source);
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -11757,7 +12350,9 @@ fn collect_source_using_index(
             // walk and the total cost is O(nodes + using declarations * ancestor depth).
             #[cfg(any(test, feature = "test-support"))]
             cpp.record_using_guard_context_inspection_for_test();
-            let Some(required_guards) = binding_site_guards(node, source) else {
+            let Some(required_guards) =
+                binding_site_guards_with_cache(node, source, &mut guard_cache)
+            else {
                 let mut cursor = node.walk();
                 stack.extend(node.children(&mut cursor));
                 continue;
@@ -13605,7 +14200,7 @@ fn recovered_same_file_type_alias_resolution(
     None
 }
 
-fn same_owner_context(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn same_owner_context(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     matches!(
         structured_owner_context_resolution(node, ctx),
         StructuredOwnerContextResolution::SelfTarget
@@ -13617,7 +14212,7 @@ fn same_owner_context(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
 /// hierarchy or through a lexically enclosing class, to the target member declared on
 /// another owner. This is a genuine external usage of that owner's member rather than a
 /// same-type self call.
-fn inherited_target_owner_context(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn inherited_target_owner_context(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let Some(call) = ctx.ancestry.parent(node).filter(|parent| {
         parent.kind() == "call_expression" && parent.child_by_field_name("function") == Some(node)
     }) else {
@@ -13667,14 +14262,14 @@ fn inherited_target_owner_context(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
     false
 }
 
-fn known_non_target_owner_context(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn known_non_target_owner_context(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     matches!(
         structured_owner_context_resolution(node, ctx),
         StructuredOwnerContextResolution::NonTarget
     )
 }
 
-fn out_of_line_target_owner_context(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
+fn out_of_line_target_owner_context(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> bool {
     let Some(target_owner) = ctx.spec.owner.as_ref() else {
         return false;
     };
@@ -13722,7 +14317,7 @@ enum StructuredOwnerContextResolution {
 
 fn structured_owner_context_resolution(
     node: Node<'_>,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> StructuredOwnerContextResolution {
     let Some(target_owner) = ctx.spec.owner.as_ref() else {
         return StructuredOwnerContextResolution::Missing;
@@ -13762,7 +14357,7 @@ fn structured_owner_context_resolution(
 
 fn cached_declaring_member_owner(
     receiver_owner: &CodeUnit,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> EnclosingMemberOwnerResolution {
     if let Some(cached) = ctx
         .member_owner_cache
@@ -13801,7 +14396,7 @@ fn cached_declaring_member_owner(
 /// paths still fail closed.
 fn indexed_declaring_owner_for_recovered_member(
     receiver_owner: &CodeUnit,
-    ctx: &ScanCtx<'_>,
+    ctx: &ScanCtx<'_, '_>,
 ) -> EnclosingMemberOwnerResolution {
     let Some(spec_owner) = ctx.spec.owner.as_ref() else {
         return EnclosingMemberOwnerResolution::Missing;
@@ -13879,7 +14474,7 @@ fn indexed_declaring_owner_for_recovered_member(
 
 /// The lexically enclosing classes at a reference, innermost first: C++ unqualified
 /// lookup searches each in turn before it reaches the enclosing namespaces.
-fn structured_enclosing_owner_chain(node: Node<'_>, ctx: &ScanCtx<'_>) -> Vec<CodeUnit> {
+fn structured_enclosing_owner_chain(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> Vec<CodeUnit> {
     let Some(innermost) = structured_enclosing_owner(node, ctx) else {
         return Vec::new();
     };
@@ -13891,7 +14486,7 @@ fn structured_enclosing_owner_chain(node: Node<'_>, ctx: &ScanCtx<'_>) -> Vec<Co
     .collect()
 }
 
-fn structured_enclosing_owner(node: Node<'_>, ctx: &ScanCtx<'_>) -> Option<CodeUnit> {
+fn structured_enclosing_owner(node: Node<'_>, ctx: &ScanCtx<'_, '_>) -> Option<CodeUnit> {
     // Declaration recovery can index the true class/member ranges even when
     // the original error tree wraps that region in a bogus function. Prefer
     // the analyzer's exact enclosing-owner graph at the reference byte before
@@ -13941,7 +14536,7 @@ fn structured_enclosing_owner(node: Node<'_>, ctx: &ScanCtx<'_>) -> Option<CodeU
         .filter(|owner| owner.is_class())
 }
 
-fn target_guided_out_of_line_owner(function: Node<'_>, ctx: &ScanCtx<'_>) -> Option<CodeUnit> {
+fn target_guided_out_of_line_owner(function: Node<'_>, ctx: &ScanCtx<'_, '_>) -> Option<CodeUnit> {
     let target_owner = ctx.spec.owner.as_ref()?;
     let (owner_components, _) = qualified_callable_owner_components(function, ctx.source)?;
     let owner_name = owner_components.last()?;

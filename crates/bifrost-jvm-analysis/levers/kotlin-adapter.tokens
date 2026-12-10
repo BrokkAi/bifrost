@@ -14,3 +14,11 @@
 12966-kotlin-property-fault-exits
 13004-kotlin-backing-field-writes
 12745-jvm-external-receipt-carry
+8738-kotlin-closure-capture-scope
+17468-pr2-kotlin-property-field-identity
+17468-pr1-kotlin-final-members-property-reads
+19036-constructor-preserves-allocation
+19291-constructor-chaining-special-dispatch
+18958-kotlin-undefined-temporary-definitions
+19123-kotlin-trailing-lambda-last-formal
+18958-kotlin-enclosing-formal-captures

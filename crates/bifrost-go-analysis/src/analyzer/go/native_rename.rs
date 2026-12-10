@@ -23,9 +23,9 @@ use brokk_bifrost_analysis::analyzer::rename::RenameFailure;
 
 use brokk_bifrost_analysis::analyzer::rename::RenameResult;
 
-use brokk_bifrost_analysis::analyzer::resolution::seam_profile::GoRenamePhase;
+use brokk_bifrost_resolution::resolution::seam_profile::GoRenamePhase;
 
-use brokk_bifrost_analysis::analyzer::resolution::seam_profile::go_rename_phase;
+use brokk_bifrost_resolution::resolution::seam_profile::go_rename_phase;
 
 use brokk_bifrost_analysis::analyzer::usages::finder::DEFAULT_MAX_FILES;
 

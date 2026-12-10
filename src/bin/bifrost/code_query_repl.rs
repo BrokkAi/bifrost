@@ -3,7 +3,7 @@ use brokk_bifrost::rql::kinds::{ALL_KINDS, ALL_ROLES, Role};
 use brokk_bifrost::rql::{
     CodeQuery, CodeQueryExecutionMode, CodeQueryMatch, CodeQueryPlan, CodeQueryPlanSource,
     CodeQueryResult, CodeQueryResultValue, Pattern, RuneIrLanguage, RuneIrLimits, RuneIrSelection,
-    StringPredicate, render_source_rune_ir,
+    StringPredicate, render_guarded_conditions, render_guarded_path_details, render_source_rune_ir,
 };
 use brokk_bifrost::{Language, SearchToolsService};
 use brokk_bifrost_rql::schema::ALL_RQL_FORMS;
@@ -987,6 +987,14 @@ fn plan_summary_text(plan: &CodeQueryPlan) -> String {
             plan_summary_text(&requirement.code),
             plan_summary_text(&requirement.configuration)
         )],
+        CodeQueryPlanSource::Join(join) => vec![format!(
+            "{} join on {} = {}: left {{{}}}, right {{{}}}",
+            join.kind.label(),
+            join.on[0],
+            join.on[1],
+            plan_summary_text(&join.left),
+            plan_summary_text(&join.right)
+        )],
     };
     if !plan.steps.is_empty() {
         parts.push(format!(
@@ -1050,7 +1058,17 @@ fn predicate_summary(field: &str, predicate: &StringPredicate) -> String {
 }
 
 fn run_query(service: &SearchToolsService, value: &Value, use_color: bool) -> String {
-    match service.query_code_result(value.clone()) {
+    let cancellation = brokk_bifrost::CancellationToken::new();
+    let signals = match super::cli_progress::QuerySignals::for_repl(cancellation.clone()) {
+        Ok(signals) => signals,
+        Err(error) => return format!("error: {error}"),
+    };
+    let response = service.query_code_result_with_cancellation(value.clone(), Some(&cancellation));
+    // The token is no longer read once the service returns: release the
+    // handlers before formatting, so a signal that arrives while the result is
+    // rendered takes the late-signal path instead of cancelling an unused token.
+    drop(signals);
+    match response {
         Ok(response) => match response.mode() {
             CodeQueryExecutionMode::Results => render_code_query_repl_output(
                 response
@@ -1094,8 +1112,30 @@ fn render_code_query_repl_output(output: &CodeQueryResult, use_color: bool) -> S
         for result in &output.results {
             out.push('\n');
             match &result.value {
+                CodeQueryResultValue::Pair { value } => {
+                    let left = serde_json::to_string(&value.left).expect("left row serializes");
+                    let right = serde_json::to_string(&value.right).expect("right row serializes");
+                    out.push_str(&format!(
+                        "[pair] left={} right={}\n",
+                        sanitize_terminal_text(&left),
+                        sanitize_terminal_text(&right)
+                    ));
+                }
                 CodeQueryResultValue::StructuralMatch { value } => {
                     render_code_query_match(&mut out, value, use_color);
+                }
+                CodeQueryResultValue::Directive { value } => {
+                    let path = sanitize_terminal_text(&value.path);
+                    let directive = sanitize_terminal_text(&value.directive);
+                    out.push_str(&format!(
+                        "{}:{}:{}\n  {} {} (scope={})\n",
+                        paint(Style::new().fg(Color::Cyan).bold(), &path, use_color),
+                        value.range.start_line,
+                        value.range.start_column,
+                        paint(Style::new().fg(Color::Blue), "directive:", use_color),
+                        paint(Style::new().bold(), &directive, use_color),
+                        value.scope,
+                    ));
                 }
                 CodeQueryResultValue::CppExpression { value } => {
                     let path = sanitize_terminal_text(&value.path);
@@ -2029,6 +2069,120 @@ fn render_code_query_repl_output(output: &CodeQueryResult, use_color: bool) -> S
                         value.reason.unwrap_or("complete"),
                     ));
                 }
+                CodeQueryResultValue::ContractCase { value } => {
+                    let path = sanitize_terminal_text(
+                        value.exit.file.as_deref().unwrap_or("<unknown location>"),
+                    );
+                    out.push_str(&paint(
+                        Style::new().fg(Color::Cyan).bold(),
+                        &path,
+                        use_color,
+                    ));
+                    if let Some(range) = value.exit.range {
+                        out.push_str(&format!(":{}:{}", range.start_line, range.start_column));
+                    }
+                    out.push_str(&format!(
+                        "\n  {} {} [{}; {}]\n",
+                        paint(Style::new().fg(Color::Blue), "contract case:", use_color),
+                        value.kind.label(),
+                        if value.complete {
+                            "complete"
+                        } else {
+                            "partial"
+                        },
+                        value.feasibility.label()
+                    ));
+                    if let Some(outcome) = &value.outcome {
+                        out.push_str(&format!(
+                            "    outcome: {} [{}; {}]\n",
+                            sanitize_terminal_text(&outcome.written),
+                            outcome.constructor.variant.label(),
+                            outcome.constructor.identity.label(),
+                        ));
+                    } else {
+                        out.push_str("    outcome: none\n");
+                    }
+                    for operand in &value.operands {
+                        let flow = match operand.open_reason {
+                            Some(reason) if operand.flow.label() == "open" => {
+                                format!("open:{}", reason.label())
+                            }
+                            _ => operand.flow.label().to_owned(),
+                        };
+                        out.push_str(&format!(
+                            "    operand {}: {} [{}; {}]\n",
+                            operand.index,
+                            sanitize_terminal_text(&operand.written),
+                            operand.leaf.label(),
+                            flow,
+                        ));
+                    }
+                    out.push_str(&format!("    origin: {}", value.origin.kind.label()));
+                    if let Some(path) = &value.origin.macro_path {
+                        out.push_str(&format!(" macro_path={}", sanitize_terminal_text(path)));
+                    }
+                    if let Some(index) = value.origin.try_operand {
+                        out.push_str(&format!(" try_operand={index}"));
+                    }
+                    if !value.origin.predicate.is_empty() {
+                        out.push_str(&format!(" predicate={:?}", value.origin.predicate));
+                    }
+                    out.push('\n');
+                    // Shared guards and the folded arms' route-specific guards, in
+                    // the guarded-path form, indented under this row's details.
+                    let mut conditions = String::new();
+                    render_guarded_conditions(
+                        &mut conditions,
+                        &value.guards,
+                        &value.alternatives,
+                        &|text| sanitize_terminal_text(text).into(),
+                    );
+                    for line in conditions.lines() {
+                        out.push_str(&format!("  {line}\n"));
+                    }
+                    let mut open = value
+                        .open
+                        .iter()
+                        .map(|frontier| {
+                            serde_json::to_value(frontier.kind)
+                                .expect("open kind serializes")
+                                .as_str()
+                                .expect("open kind is a string")
+                                .to_owned()
+                        })
+                        .collect::<Vec<_>>();
+                    open.sort_unstable();
+                    open.dedup();
+                    out.push_str(&format!("    open: [{}]\n", open.join(", ")));
+                }
+                CodeQueryResultValue::GuardedPath { value } => {
+                    let path = sanitize_terminal_text(
+                        value.event.file.as_deref().unwrap_or("<unknown location>"),
+                    );
+                    out.push_str(&paint(
+                        Style::new().fg(Color::Cyan).bold(),
+                        &path,
+                        use_color,
+                    ));
+                    if let Some(range) = value.event.range {
+                        out.push_str(&format!(":{}:{}", range.start_line, range.start_column));
+                    }
+                    out.push_str(&format!(
+                        "\n  {} {} {} [{}; {}]\n",
+                        paint(Style::new().fg(Color::Blue), "guarded path:", use_color),
+                        value.direction.label(),
+                        value.event.kind.label(),
+                        if value.complete {
+                            "complete"
+                        } else {
+                            "partial"
+                        },
+                        value.feasibility.label(),
+                    ));
+                    render_guarded_path_details(&mut out, value, &|text| {
+                        sanitize_terminal_text(text).into()
+                    });
+                }
                 CodeQueryResultValue::LoopRelation { value } => {
                     let path = sanitize_terminal_text(&value.path);
                     out.push_str(&format!(
@@ -2716,6 +2870,28 @@ fn render_code_query_repl_output(output: &CodeQueryResult, use_color: bool) -> S
                         value.target.range.start_line,
                         value.completeness
                     ));
+                }
+                CodeQueryResultValue::LockHeld { value } => {
+                    let path = sanitize_terminal_text(&value.path);
+                    out.push_str(&format!(
+                        "{}:{}:{}\n  lock: {} {} ({})\n",
+                        path,
+                        value.range.start_line,
+                        value.range.start_column,
+                        value.hold,
+                        value.mode,
+                        value.completeness
+                    ));
+                    out.push_str(&format!(
+                        "  identity: {}\n",
+                        sanitize_terminal_text(&value.lock.identity.display_identity())
+                    ));
+                    if let Some(cause) = &value.cause {
+                        out.push_str(&format!(
+                            "  cause {}\n",
+                            sanitize_terminal_text(cause.kind.as_str())
+                        ));
+                    }
                 }
                 CodeQueryResultValue::Guard { value } => {
                     let path = sanitize_terminal_text(&value.path);
@@ -3546,6 +3722,119 @@ mod tests {
         guard.reset();
         assert_eq!(guard.record_ctrl_c(), ReplFlow::Continue);
         assert_eq!(guard.record_ctrl_c(), ReplFlow::Quit);
+    }
+
+    #[test]
+    fn code_query_repl_renders_contract_case_details() {
+        use brokk_bifrost::rql::{
+            CodeQueryContractCase, ContractOperandFlow, ContractOperandOpenReason,
+            GuardedPathAlternatives, GuardedPathArm, GuardedPathGuard, GuardedPathGuardKind,
+            GuardedPathOpenFrontier, GuardedPathOpenKind,
+        };
+        // A snapshot of the first `rql-contract-cases/rust-exit-family` result
+        // row. The bin is a public file, so it cannot include the private test
+        // fixture; the assertions below still render this real row.
+        const ROW: &str = r#"{"alternatives":[],"collapsed_branches":[],"complete":true,"exit":{"async_mode":null,"cfg_gate":null,"containing_invocation":null,"exit_or_panic_origin":null,"file":"src/lib.rs","kind":"return","operands":["return Err(e)"],"raise_certainty":null,"range":{"end_column":52,"end_line":9,"start_column":39,"start_line":9},"target_or_place":null},"feasibility":"constant_proven","guards":[],"kind":"error","loops":[],"may_prior":[],"open":[],"operands":[{"base_binding":null,"callee":null,"field_name":null,"file":"src/lib.rs","flow":"proven","formal_index":0,"index":0,"leaf":"parameter","open_reason":null,"parent":null,"position":0,"projection":"none","range":{"end_column":51,"end_line":9,"start_column":50,"start_line":9},"reaching_defs":[],"written":"e"}],"origin":{"conversion":"none","kind":"explicit_err","macro_path":null,"predicate":[],"try_operand":null},"outcome":{"constructor":{"identity":"exact","variant":"err","written_callee":"Err"},"operands":[0],"written":"Err(e)"},"prior":[{"file":"src/lib.rs","kind":"call","ordering":"always_before_on_represented_graph","range":{"end_column":52,"end_line":9,"start_column":46,"start_line":9},"target_or_place":"Err"}],"procedure":{"file":"src/lib.rs","name":"case_err","range":{"end_column":55,"end_line":9,"start_column":1,"start_line":9}},"result_type":"contract_case","route_count":1}"#;
+        let mut row: serde_json::Value = serde_json::from_str(ROW).expect("contract case row");
+        row["case_id"] = "test-case".into();
+        let mut case: CodeQueryContractCase = serde_json::from_value(row).unwrap();
+        let mut operand = case.operands[0].clone();
+        operand.index = 1;
+        operand.written = "compute()".into();
+        operand.flow = ContractOperandFlow::Open;
+        operand.open_reason = Some(ContractOperandOpenReason::CallResultNotDescribed);
+        case.operands.push(operand);
+        let guard =
+            |kind, polarity, normalized: Option<&str>, pattern: Option<&str>| GuardedPathGuard {
+                file: None,
+                range: None,
+                kind,
+                polarity,
+                normalized: normalized.map(Into::into),
+                pattern_span: None,
+                pattern_text: pattern.map(Into::into),
+                prior_arms_unselected: vec![],
+                prior_arm_guards_possible: vec![],
+                reaching_defs: vec![],
+                avoids_early_exit: None,
+            };
+        case.guards = vec![guard(
+            GuardedPathGuardKind::Condition,
+            Some(false),
+            Some("ready"),
+            None,
+        )];
+        // Route-specific guards live in the folded arms; a match arm's
+        // condition is its pattern, with no normalized text.
+        let arm = |pattern| GuardedPathArm {
+            guards: vec![guard(
+                GuardedPathGuardKind::MatchArmSelected,
+                Some(true),
+                None,
+                Some(pattern),
+            )],
+            alternatives: vec![],
+            events: vec![],
+            collapsed_branches: vec![],
+            held: vec![],
+        };
+        case.alternatives = vec![GuardedPathAlternatives {
+            file: None,
+            branch: case.exit.range.unwrap(),
+            join: None,
+            after_guard: 1,
+            arms: vec![arm("Some(v)"), arm("None")],
+        }];
+        case.origin.macro_path = Some("assert".into());
+        case.origin.try_operand = Some(1);
+        case.origin.predicate = vec![0, 1];
+        let frontier = GuardedPathOpenFrontier {
+            kind: GuardedPathOpenKind::ExitOperandOpen,
+            file: None,
+            range: None,
+            detail: String::new(),
+        };
+        case.open = vec![frontier.clone(), frontier];
+        case.complete = false;
+        let result = CodeQueryResult {
+            results: vec![CodeQueryResultItem {
+                value: CodeQueryResultValue::ContractCase {
+                    value: Box::new(case),
+                },
+                provenance: vec![],
+                provenance_truncated: false,
+                row_projection: vec![],
+            }],
+            ..Default::default()
+        };
+        let output = render_code_query_repl_output(&result, false);
+        assert!(
+            output.contains("contract case: error [partial; constant_proven]"),
+            "{output}"
+        );
+        assert!(output.contains("outcome: Err(e) [err; exact]"), "{output}");
+        assert!(
+            output.contains("operand 0: e [parameter; proven]"),
+            "{output}"
+        );
+        assert!(
+            output.contains("operand 1: compute() [parameter; open:call_result_not_described]"),
+            "{output}"
+        );
+        assert!(
+            output
+                .contains("origin: explicit_err macro_path=assert try_operand=1 predicate=[0, 1]"),
+            "{output}"
+        );
+        assert!(
+            output.contains("    guards:\n      condition false at <unknown location> `ready`\n"),
+            "{output}"
+        );
+        assert!(output.contains("    alternatives:\n"), "{output}");
+        assert!(output.contains(" after_guard 1 (2 arms)\n"), "{output}");
+        assert!(output.contains("pattern `Some(v)`"), "{output}");
+        assert!(output.contains("pattern `None`"), "{output}");
+        assert!(output.contains("open: [exit_operand_open]"), "{output}");
     }
 
     #[test]

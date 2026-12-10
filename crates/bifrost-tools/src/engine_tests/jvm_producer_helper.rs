@@ -5,7 +5,7 @@ pub(crate) mod fixture {
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState;
 
-    use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    use brokk_bifrost_store::analyzer::store::GenerationId;
 
     use brokk_bifrost_core::hash::HashMap;
 
@@ -13,7 +13,7 @@ pub(crate) mod fixture {
 
     use git2::Oid;
 
-    use brokk_bifrost_analysis::analyzer::store::PreparedParsedBlob;
+    use brokk_bifrost_store::analyzer::store::PreparedParsedBlob;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::producer_test_support::prepare_with_adapter;
     #[doc(hidden)]

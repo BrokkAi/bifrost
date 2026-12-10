@@ -176,7 +176,7 @@ mod cpp_extraction_tests {
         use brokk_bifrost_analysis::CancellationToken;
         use brokk_bifrost_analysis::analyzer::source_admission::SourceAdmissionPolicy;
         use brokk_bifrost_analysis::analyzer::source_admission::SourceAdmissionRefusal;
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+        use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::parse_admitted_source_with_policy;
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::*;
         use brokk_bifrost_analysis::analyzer::{QueryReadIncomplete, QueryScope};
@@ -215,7 +215,10 @@ mod cpp_extraction_tests {
                 .build();
             let file = fixture.file("data.h");
             let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), CppAdapter);
-            let cache = moka::sync::Cache::new(4);
+            let cache = analyzer
+                .analyzer_store()
+                .retention_budget()
+                .region("test.cpp.extraction", None);
             assert!(
                 analyzer
                     .canonical_cpp_source_facts(&file, "cpp", &cache)
@@ -277,7 +280,7 @@ mod cpp_extraction_tests {
             };
             let context = store_context_from_store(
                 project.as_ref(),
-                AnalyzerStore::open_persistent(&db).unwrap(),
+                std::sync::Arc::new(ConcreteAnalyzerStore::open_persistent(&db).unwrap()),
                 false,
             );
             let cold = build(context.clone());
@@ -285,8 +288,12 @@ mod cpp_extraction_tests {
             let analyzers: [&TreeSitterAnalyzer<CppAdapter>; 2] = [&cold, &warm];
             for analyzer in analyzers {
                 let scope = AnalyzerQueryScope::new(analyzer);
+                let cache = analyzer
+                    .analyzer_store()
+                    .retention_budget()
+                    .region("test.cpp.extraction", None);
                 let facts = analyzer
-                    .canonical_cpp_source_facts(&file, "cpp", &moka::sync::Cache::new(1))
+                    .canonical_cpp_source_facts(&file, "cpp", &cache)
                     .expect("published canonical table facts");
                 assert!(
                     facts
@@ -303,13 +310,13 @@ mod cpp_extraction_tests {
                         .any(|unit| unit.short_name() == "target")
                 );
                 assert!(
-                    analyzer
-                        .store_context
-                        .store
-                        .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                            oid, "cpp"
-                        ))
-                        .unwrap()
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        analyzer.store_context.store.as_ref()
+                    )
+                    .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
+                        oid, "cpp"
+                    ))
+                    .unwrap()
                 );
                 assert_eq!(analyzer.fetch_file_state(&file).unwrap().source, source);
                 assert!(
@@ -322,13 +329,17 @@ mod cpp_extraction_tests {
             drop(cold);
             let reopened = build(store_context_from_store(
                 project.as_ref(),
-                AnalyzerStore::open_persistent(&db).unwrap(),
+                std::sync::Arc::new(ConcreteAnalyzerStore::open_persistent(&db).unwrap()),
                 false,
             ));
             let scope = AnalyzerQueryScope::new(&reopened);
+            let cache = reopened
+                .analyzer_store()
+                .retention_budget()
+                .region("test.cpp.extraction", None);
             assert!(
                 reopened
-                    .canonical_cpp_source_facts(&file, "cpp", &moka::sync::Cache::new(1))
+                    .canonical_cpp_source_facts(&file, "cpp", &cache)
                     .is_some()
             );
             assert!(scope.read_completion().is_ok());
@@ -392,9 +403,13 @@ mod cpp_extraction_tests {
             let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), CppAdapter);
             for _ in 0..2 {
                 let scope = AnalyzerQueryScope::new(&analyzer);
+                let cache = analyzer
+                    .analyzer_store()
+                    .retention_budget()
+                    .region("test.cpp.extraction", None);
                 assert!(
                     analyzer
-                        .canonical_cpp_source_facts(&file, "cpp", &moka::sync::Cache::new(1))
+                        .canonical_cpp_source_facts(&file, "cpp", &cache)
                         .is_none()
                 );
                 let reason = scope.read_completion().unwrap_err();
@@ -407,13 +422,11 @@ mod cpp_extraction_tests {
             }
             let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap();
             assert!(
-                !analyzer
-                    .store_context
-                    .store
-                    .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                        oid, "cpp"
-                    ))
-                    .unwrap()
+                !brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    analyzer.store_context.store.as_ref()
+                )
+                .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"))
+                .unwrap()
             );
         }
         #[test]
@@ -515,11 +528,11 @@ mod cpp_extraction_tests {
 
         use brokk_bifrost_analysis::analyzer::store::test_support::assert_direct_prepared_parity;
 
-        use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+        use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
         use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+        use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
         use brokk_bifrost_core::analyzer::model::CodeUnit;
 
@@ -531,7 +544,7 @@ mod cpp_extraction_tests {
 
         use brokk_bifrost_core::analyzer::model::ProjectFile;
 
-        use brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views;
+        use brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views;
 
         use brokk_bifrost_core::analyzer::CodeUnitIndex;
         use brokk_bifrost_core::analyzer::model::{CppTemplateMetadata, CppTemplateTerm};
@@ -576,28 +589,23 @@ mod cpp_extraction_tests {
                     .map(|(_, name)| name.as_str())
                     .collect::<Vec<_>>()
             };
-            for family in [
-                "unit_cpp_class_templates",
-                "unit_cpp_class_template_parameters",
-                "unit_cpp_class_template_alias_components",
-                "unit_cpp_class_template_expressions",
-                "unit_cpp_class_template_terms",
-            ] {
-                assert!(
-                    baseline_tables().contains(&family),
-                    "the baseline must still declare {family}: {:?}",
-                    baseline_tables()
-                );
-            }
+            assert!(
+                baseline_tables().contains(&"unit_cpp_class_template_arenas"),
+                "the baseline must still declare the C++ class-template arena: {:?}",
+                baseline_tables()
+            );
 
             let temp = tempfile::TempDir::new().unwrap();
             let db_path = temp.path().join("worked.db");
             let file = template_fixture(temp.path());
-            let source = file.read_to_string().unwrap();
+            let source = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap();
             let oid = oid_for(source.as_bytes());
             let parsed = parse_state(&CppAdapter, &file);
             {
-                let store = AnalyzerStore::open_persistent(&db_path).unwrap();
+                let store = ConcreteAnalyzerStore::open_persistent(&db_path).unwrap();
                 store
                     .write_parsed_blob(
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
@@ -610,7 +618,15 @@ mod cpp_extraction_tests {
                         .hydrate_file_state(
                             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
                             &CppAdapter,
-                            &file
+                            &file,
+                            String::from_utf8(
+                                brokk_bifrost_core::contained_read::read(
+                                    file.root(),
+                                    file.rel_path()
+                                )
+                                .unwrap()
+                            )
+                            .unwrap()
                         )
                         .unwrap()
                         .is_some()
@@ -685,8 +701,14 @@ mod cpp_extraction_tests {
             file: &ProjectFile,
             parsed: &brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState,
         ) -> brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState {
-            let oid = oid_for(file.read_to_string().unwrap().as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let oid = oid_for(
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap()
+                .as_bytes(),
+            );
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
@@ -699,6 +721,11 @@ mod cpp_extraction_tests {
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
                     &CppAdapter,
                     file,
+                    String::from_utf8(
+                        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
+                            .unwrap(),
+                    )
+                    .unwrap(),
                 )
                 .unwrap()
                 .unwrap()
@@ -750,8 +777,14 @@ mod cpp_extraction_tests {
             let parsed = parse_state(&CppAdapter, &file);
             assert_fixture_covers_every_shape(&parsed.cpp_template_metadata);
 
-            let store = AnalyzerStore::open_ephemeral().unwrap();
-            let oid = oid_for(file.read_to_string().unwrap().as_bytes());
+            let oid = oid_for(
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap()
+                .as_bytes(),
+            );
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
@@ -764,6 +797,11 @@ mod cpp_extraction_tests {
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
                     &CppAdapter,
                     &file,
+                    String::from_utf8(
+                        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
+                            .unwrap(),
+                    )
+                    .unwrap(),
                 )
                 .unwrap()
                 .unwrap()
@@ -792,11 +830,11 @@ mod cpp_extraction_tests {
     }
 
     mod store {
-        use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
         use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
+        use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
 
-        pub(super) use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+        pub(super) use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
         pub(super) use std::sync::Arc;
 
@@ -808,7 +846,7 @@ mod cpp_extraction_tests {
 
         pub(super) use brokk_bifrost_analysis::analyzer::store::epoch;
 
-        pub(super) use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+        pub(super) use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
         pub(super) use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
@@ -834,7 +872,7 @@ mod cpp_extraction_tests {
                 amalgamated_c_header("SQLITE3_H", "sqlite3_file")
             );
             let temp = tempfile::TempDir::new().unwrap();
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let generation = store
                 .ensure_language_epoch_value("cpp:c", "parse-completeness-v1")
                 .unwrap();
@@ -862,7 +900,7 @@ mod cpp_extraction_tests {
                 assert_eq!(state.completeness, expected, "{name}");
                 store
                     .write_parsed_blob_at_generation(
-                        &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                        &brokk_bifrost_store::analyzer::store::test_blob_file(),
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp:c"),
                         generation,
                         &CppAdapter,
@@ -945,7 +983,7 @@ mod cpp_extraction_tests {
 
             let state = Arc::new(parse_state(&CppAdapter, &c_file));
             let oid = oid_for(state.source.as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let epochs = CppAdapter
                 .storage_language_keys()
                 .into_iter()
@@ -959,7 +997,7 @@ mod cpp_extraction_tests {
             let generations = store.ensure_language_epoch_values(&epochs).unwrap();
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp:c"),
                     generations["cpp:c"],
                     &CppAdapter,
@@ -1224,7 +1262,10 @@ mod cpp_extraction_tests {
                 })
                 .collect();
             assert_eq!(gates.len(), 1, "records: {records:?}");
-            let source = file.read_to_string().unwrap();
+            let source = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap();
             let ifdef_start = source.find("#ifdef").unwrap();
             assert_eq!(gates[0].start_byte, ifdef_start);
             assert!(
@@ -1476,12 +1517,12 @@ mod cpp_extraction_tests {
             let file = fixture.file("main.cpp");
             let state = parse_state(&CppAdapter, &file);
             let oid = oid_for(state.source.as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let prior = epoch::cpp_epoch_before_raw_quoted_include_header_paths();
             let prior_generation = store.ensure_language_epoch_value("cpp", &prior).unwrap();
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
                     prior_generation,
                     &CppAdapter,
@@ -1622,7 +1663,11 @@ mod cpp_extraction_tests {
                 "records: {:?}",
                 state.materialization_records
             );
-            let source = sentinel.read_to_string().unwrap();
+            let source = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(sentinel.root(), sentinel.rel_path())
+                    .unwrap(),
+            )
+            .unwrap();
             let widget_start = source.find("struct Widget").unwrap();
             for (name, recovery) in &recovered {
                 assert!(
@@ -1662,7 +1707,11 @@ mod cpp_extraction_tests {
                 "records: {:?}",
                 state.materialization_records
             );
-            let source = fragmented.read_to_string().unwrap();
+            let source = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(fragmented.root(), fragmented.rel_path())
+                    .unwrap(),
+            )
+            .unwrap();
             let class_start = source.find("class VIEWS_EXPORT").unwrap();
             assert_eq!(recovery.start_byte, class_start, "recovery: {recovery:?}");
             assert!(
@@ -1842,9 +1891,12 @@ mod cpp_extraction_tests {
                 "include/missing.h",
                 "template <typename T, typename U = T*> class Missing {};\n",
             );
-            let source = file.read_to_string().unwrap();
+            let source = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap();
             let oid = oid_for(source.as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
@@ -1853,39 +1905,32 @@ mod cpp_extraction_tests {
                 )
                 .unwrap();
 
-            {
-                let conn = store.conn.lock().unwrap();
-                // Two schema-117 defences stand between this store and the
-                // damaged one the test needs: the seal keeps a published
-                // C++ class-template manifest row immutable, and the family's
-                // foreign key cascades the header rows away with it. Drop the
-                // seal and suspend foreign keys so the manifest row alone
-                // disappears, which is what a store damaged outside SQLite looks
-                // like.
+            store.conn.execute_fixture(move |conn| {
+                // The seal keeps a published C++ class-template manifest row
+                // immutable. Drop it so the manifest row alone disappears,
+                // which is what a store damaged outside SQLite looks like.
                 conn.execute_batch(
-                "DROP TRIGGER blob_optional_fact_manifest_cpp_class_templates_no_delete_after_seal;
-                 PRAGMA foreign_keys = OFF;",
-            )
-            .unwrap();
-                let deleted = conn
-                .execute(
-                    "DELETE FROM blob_optional_fact_manifest
-                     WHERE blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'cpp') AND fact_kind = 1",
-                    [oid.to_string()],
+                    "DROP TRIGGER blob_optional_fact_manifest_cpp_class_templates_no_delete_after_seal;",
                 )
                 .unwrap();
+                let deleted = conn
+                    .execute(
+                        "DELETE FROM blob_optional_fact_manifest
+                     WHERE blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'cpp') AND fact_kind = 1",
+                        [oid.to_string()],
+                    )
+                    .unwrap();
                 assert_eq!(deleted, 1);
-                conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
                 let surviving: i64 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM unit_cpp_class_templates
+                        "SELECT COUNT(*) FROM unit_cpp_class_template_arenas
                      WHERE blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'cpp')",
                         [oid.to_string()],
                         |row| row.get(0),
                     )
                     .unwrap();
-                assert!(surviving > 0, "the orphaned fact rows must survive");
-            }
+                assert!(surviving > 0, "the orphaned arena row must survive");
+            });
 
             assert!(
                 !store
@@ -1899,7 +1944,12 @@ mod cpp_extraction_tests {
                     .hydrate_file_state(
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
                         &CppAdapter,
-                        &file
+                        &file,
+                        String::from_utf8(
+                            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
+                                .unwrap()
+                        )
+                        .unwrap()
                     )
                     .unwrap()
                     .is_none()
@@ -1922,8 +1972,14 @@ mod cpp_extraction_tests {
                 "src/conditional.cpp",
                 "#if FIRST\nint selected() { return 1; }\n#else\nlong selected() { return 2; }\n#endif\n",
             );
-            let oid = oid_for(file.read_to_string().unwrap().as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let oid = oid_for(
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap()
+                .as_bytes(),
+            );
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
@@ -1967,9 +2023,9 @@ mod cpp_extraction_tests {
 
         use brokk_bifrost_cpp_analysis::analyzer::cpp::CppAnalyzer;
 
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+        use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-        use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+        use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
         use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
@@ -1979,15 +2035,10 @@ mod cpp_extraction_tests {
 
         use brokk_bifrost_core::analyzer::model::Language;
 
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-
-        use brokk_bifrost_core::analyzer::project::Project;
-
         use crate::inline_project::InlineTestProject;
         use brokk_bifrost_core::analyzer::query_token::QueryScope;
         use brokk_bifrost_cpp::graph_support::CppSource;
         use std::collections::BTreeSet;
-        use std::sync::Arc;
         const SOURCE: &str = r#"#include <vector>
 namespace ns {
 struct Base {};
@@ -2015,14 +2066,12 @@ namespace fast = ns::detail;
 }
 "#;
         #[test]
-        fn cpp_dirty_overlay_source_facts_replace_stale_generation() {
+        fn cpp_changed_source_facts_replace_stale_generation() {
             let fixture = InlineTestProject::with_language(Language::Cpp)
                 .file("types.cpp", "struct Original {};")
                 .build();
             let file = fixture.file("types.cpp");
-            let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-            let analyzer = CppAnalyzer::from_project(fixture.project().clone())
-                .clone_with_project(overlay.clone() as Arc<dyn Project>);
+            let analyzer = CppAnalyzer::from_project(fixture.project().clone());
 
             let original_unit = {
                 let scope = AnalyzerQueryScope::new(&analyzer);
@@ -2043,17 +2092,21 @@ namespace fast = ns::detail;
                 unit
             };
 
-            assert!(overlay.set(file.abs_path(), "struct Updated {};".to_owned(),));
-            let updated =
-                analyzer.clone_with_project(Arc::new(overlay.snapshot()) as Arc<dyn Project>);
-            assert!(overlay.clear(&file.abs_path()));
+            // A separate immutable content image keeps the updated source at
+            // the same coordinates while the checkout still holds the original.
+            let updated = analyzer.clone_with_project(
+                crate::engine_tests::declaration_candidates::image_project_at(
+                    fixture.root(),
+                    &[("types.cpp", "struct Updated {};")],
+                ),
+            );
 
             let updated_units = updated.declarations(&file);
             let updated_unit = updated_units
                 .iter()
                 .find(|unit| unit.identifier() == "Updated")
                 .cloned()
-                .expect("updated declaration unit from the dirty overlay");
+                .expect("updated declaration unit from the changed source");
             assert!(
                 updated_units
                     .iter()
@@ -2063,7 +2116,7 @@ namespace fast = ns::detail;
             {
                 let scope = AnalyzerQueryScope::new(&updated);
                 let source = CppSource::declaration_source_facts(&updated, scope.token(), &file)
-                    .expect("updated C++ source facts must stay in memory after clearing overlay");
+                    .expect("updated C++ source facts must stay in memory after the disk revert");
                 let names: BTreeSet<_> = source
                     .declaration_units
                     .values()
@@ -2099,7 +2152,7 @@ namespace fast = ns::detail;
             );
             assert!(
                 !names.contains("Updated"),
-                "stale overlay leaked into old generation: {names:?}"
+                "changed source leaked into old generation: {names:?}"
             );
             assert!(
                 CppSource::declaration_source_properties(&analyzer, scope.token(), &original_unit)
@@ -2126,7 +2179,7 @@ namespace fast = ns::detail;
             let oid = oid_for(SOURCE.as_bytes());
             let path = fixture.root().join("cpp-source.db");
             {
-                let store = AnalyzerStore::open_persistent(&path).unwrap();
+                let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
                 store
                     .write_parsed_blob(
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
@@ -2136,9 +2189,9 @@ namespace fast = ns::detail;
                     .unwrap();
             }
             std::fs::remove_file(file.abs_path()).unwrap();
-            let store = AnalyzerStore::open_persistent(&path).unwrap();
+            let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
             let generation = store.current_generation("cpp").unwrap();
-            let (first, mounted) = brokk_bifrost_analysis::analyzer::store::source_facts::assert_source_facts_match_across_mounts(
+            let (first, mounted) = brokk_bifrost_store::analyzer::store::source_facts::assert_source_facts_match_across_mounts(
                 &store,
                 generation,
                 &file,
@@ -2228,13 +2281,6 @@ namespace fast = ns::detail;
                 .conn
                 .execute_fixture(|conn| {
                     assert!(
-                        conn.execute(
-                            "UPDATE source_cpp_declarations SET trailing_qualifiers='broken'",
-                            []
-                        )
-                        .is_err()
-                    );
-                    assert!(
                         conn.execute("UPDATE blob_meta SET cpp_source_version=NULL", [])
                             .is_err()
                     );
@@ -2242,19 +2288,8 @@ namespace fast = ns::detail;
                     for table in [
                         "source_cpp_manifests",
                         "source_cpp_declarations",
-                        "source_cpp_comparable_parameters",
-                        "source_cpp_comparable_nodes",
-                        "source_cpp_comparable_node_names",
-                        "source_cpp_comparable_node_arguments",
-                        "source_cpp_template_expressions",
-                        "source_cpp_template_terms",
-                        "source_cpp_includes",
-                        "source_cpp_declaration_contexts",
-                        "source_cpp_flattened_namespaces",
-                        "source_cpp_guard_sets",
-                        "source_cpp_guard_nodes",
-                        "source_cpp_guard_edges",
-                        "source_cpp_guard_roots",
+                        "source_cpp_declaration_paths",
+                        "source_cpp_arenas",
                     ] {
                         let count: i64 =
                             conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -2262,7 +2297,7 @@ namespace fast = ns::detail;
                             })?;
                         assert_eq!(count, 0, "{table} must cascade with its owning blob");
                     }
-                    Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                    Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
                 })
                 .unwrap();
         }
@@ -2275,7 +2310,7 @@ namespace fast = ns::detail;
                 .build();
             let file = fixture.file("types.cpp");
             let state = parse_state(&CppAdapter, &file);
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let generation = store.current_generation("cpp").unwrap();
             let oid = oid_for(SOURCE.as_bytes());
             store
@@ -2295,7 +2330,7 @@ namespace fast = ns::detail;
                     )
                     .unwrap();
             }
-            brokk_bifrost_analysis::analyzer::store::source_facts::assert_source_lookup_plan(
+            brokk_bifrost_store::analyzer::store::source_facts::assert_source_lookup_plan(
                 &store,
                 |conn| {
                     conn.prepare(&format!(
@@ -2309,7 +2344,8 @@ namespace fast = ns::detail;
                             "cpp",
                             generation.get(),
                             brokk_bifrost_core::analyzer::cpp_facts::CPP_SOURCE_FACTS_VERSION,
-                            brokk_bifrost_analysis::analyzer::store::source_facts::SOURCE_FACTS_VERSION,
+                            brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Cpp).facts_version,
+                            brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Cpp).witness.as_ref().map(|w| w.as_slice()),
                         ],
                         |row| row.get::<_, String>(3),
                     )
@@ -2336,7 +2372,7 @@ namespace fast = ns::detail;
                         count, 0,
                         "blob deletion must cascade sealed source publications"
                     );
-                    Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                    Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
                 })
                 .unwrap();
         }
@@ -2348,7 +2384,7 @@ namespace fast = ns::detail;
             let file = fixture.file("empty.cpp");
             let mut state = parse_state(&CppAdapter, &file);
             let oid = oid_for(state.source.as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let generation = store.current_generation("cpp").unwrap();
             let facts = state.source_facts.as_mut().unwrap().cpp.take().unwrap();
             assert!(
@@ -2377,24 +2413,14 @@ namespace fast = ns::detail;
             store
                 .conn
                 .execute_fixture(|conn| {
-                    assert!(
-                        conn.execute(
-                            "UPDATE source_cpp_manifests SET payload_bytes = payload_bytes",
-                            []
-                        )
-                        .is_err()
-                    );
                     conn.execute("UPDATE blob_meta SET is_complete = 0", [])?;
                     assert!(
                         conn.execute("UPDATE blob_meta SET cpp_source_version = NULL", [])
                             .is_err()
                     );
                     conn.execute("UPDATE blob_meta SET is_complete = 1", [])?;
-                    conn.execute_batch(
-                        "DROP TRIGGER source_cpp_manifests_no_delete_after_seal;
-                 DELETE FROM source_cpp_manifests;",
-                    )?;
-                    Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                    conn.execute_batch("DELETE FROM source_language_manifests WHERE family=1;")?;
+                    Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
                 })
                 .unwrap();
             assert!(
@@ -2425,7 +2451,7 @@ namespace fast = ns::detail;
             let file = fixture.file("types.cpp");
             let state = parse_state(&CppAdapter, &file);
             let oid = oid_for(SOURCE.as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let generation = store.current_generation("cpp").unwrap();
             store
                 .write_parsed_blob(
@@ -2434,22 +2460,14 @@ namespace fast = ns::detail;
                     &state,
                 )
                 .unwrap();
-            brokk_bifrost_analysis::analyzer::store::source_facts::assert_reader_rejects_tampering(
+            brokk_bifrost_store::analyzer::store::source_facts::assert_reader_rejects_tampering(
                 || {
                     store.conn.execute_fixture(|conn| {
-                        assert!(
-                            conn.execute(
-                                "UPDATE source_cpp_manifests SET payload_bytes = payload_bytes",
-                                []
-                            )
-                            .is_err()
-                        );
                         conn.execute_batch(
-                            "DROP TRIGGER source_cpp_manifests_no_update_after_seal;
-                     UPDATE source_cpp_manifests
+                            "UPDATE source_language_manifests
                      SET payload_bytes = payload_bytes + 1;",
                         )?;
-                        Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                        Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
                     })
                 },
                 || store.cpp_source_facts(oid, generation, "cpp", &CppAdapter, &file, &|| true),
@@ -2463,7 +2481,7 @@ namespace fast = ns::detail;
             let file = fixture.file("types.cpp");
             let state = parse_state(&CppAdapter, &file);
             let oid = oid_for(SOURCE.as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let generation = store.current_generation("cpp").unwrap();
             store
                 .write_parsed_blob(
@@ -2472,7 +2490,7 @@ namespace fast = ns::detail;
                     &state,
                 )
                 .unwrap();
-            brokk_bifrost_analysis::analyzer::store::source_facts::assert_reader_rejects_tampering(
+            brokk_bifrost_store::analyzer::store::source_facts::assert_reader_rejects_tampering(
                 || {
                     store.conn.execute_fixture(|conn| {
                 assert!(
@@ -2487,11 +2505,133 @@ namespace fast = ns::detail;
                      UPDATE source_fact_manifests
                      SET declaration_unit_count = declaration_unit_count + 1;",
                 )?;
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
             })
                 },
                 || store.cpp_source_facts(oid, generation, "cpp", &CppAdapter, &file, &|| true),
             );
+        }
+        #[test]
+        fn cpp_source_reader_rejects_corrupt_arena() {
+            let fixture = InlineTestProject::with_language(Language::Cpp)
+                .file("types.cpp", SOURCE)
+                .build();
+            let file = fixture.file("types.cpp");
+            let state = parse_state(&CppAdapter, &file);
+            let oid = oid_for(SOURCE.as_bytes());
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+            let generation = store.current_generation("cpp").unwrap();
+            let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp");
+            store.write_parsed_blob(&key, &CppAdapter, &state).unwrap();
+            assert!(
+                store
+                    .cpp_source_facts(oid, generation, "cpp", &CppAdapter, &file, &|| true)
+                    .unwrap()
+                    .is_some()
+            );
+            // Each corruption of the arena payload, or of its row, must fail
+            // closed on the next read, whatever the manifest says.
+            for corruption in [
+                "UPDATE source_cpp_arenas SET payload_jsonb = jsonb('{}')",
+                "UPDATE source_cpp_arenas SET payload_jsonb = jsonb_set(payload_jsonb, '$[0]', jsonb('[[9]]'))",
+                "UPDATE source_cpp_arenas SET payload_jsonb = jsonb_set(payload_jsonb, '$[1]', jsonb('[[0,\"extra\"]]'))",
+                "UPDATE source_cpp_arenas SET payload_jsonb = jsonb_set(payload_jsonb, '$[3]', jsonb('[]'))",
+                "UPDATE source_cpp_arenas SET payload_jsonb = jsonb_set(payload_jsonb, '$[3][0][0]', 4000000)",
+                "UPDATE source_cpp_arenas SET payload_jsonb = jsonb_set(payload_jsonb, '$[3][0][5]', jsonb('[]'))",
+                // A second entry for one declaration id would join the wrong rows.
+                "UPDATE source_cpp_arenas SET payload_jsonb = jsonb_insert(payload_jsonb, '$[3][#]', jsonb_extract(payload_jsonb, '$[3][0]'))",
+                "DELETE FROM source_cpp_arenas",
+            ] {
+                store
+                    .conn
+                    .execute_fixture(|conn| {
+                        conn.execute_batch(corruption)?;
+                        Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+                    })
+                    .unwrap();
+                assert!(
+                    store
+                        .cpp_source_facts(oid, generation, "cpp", &CppAdapter, &file, &|| true)
+                        .is_err(),
+                    "corrupt arena was accepted: {corruption}"
+                );
+                store
+                    .conn
+                    .execute_fixture(|conn| {
+                        conn.execute("DELETE FROM blobs", [])?;
+                        Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+                    })
+                    .unwrap();
+                store.write_parsed_blob(&key, &CppAdapter, &state).unwrap();
+            }
+        }
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#15587: the C++ arena writer sealed payloads the reader rejects, or panicked on a repeated declaration"
+        )]
+        fn cpp_source_writer_rejects_invalid_arena_inputs() {
+            let fixture = InlineTestProject::with_language(Language::Cpp)
+                .file("types.cpp", SOURCE)
+                .build();
+            let file = fixture.file("types.cpp");
+            let state = parse_state(&CppAdapter, &file);
+            let oid = oid_for(SOURCE.as_bytes());
+            let mut cases = Vec::new();
+            // The dropped alias-path table and its manifest trigger required a
+            // present alias target to have at least one component.
+            let mut empty_target = state.clone();
+            let alias = empty_target
+                .source_facts
+                .as_mut()
+                .unwrap()
+                .cpp
+                .as_mut()
+                .unwrap()
+                .namespace_aliases
+                .iter_mut()
+                .find(|alias| alias.target.is_some())
+                .expect("the source has a namespace alias with a structured target");
+            alias.target = Some(Vec::new());
+            cases.push(("empty target", empty_target));
+            // The dropped declaration tables kept one row per declaration id.
+            let mut repeated_declaration = state.clone();
+            let declarations = &mut repeated_declaration
+                .source_facts
+                .as_mut()
+                .unwrap()
+                .cpp
+                .as_mut()
+                .unwrap()
+                .declarations;
+            assert!(declarations.len() > 1);
+            declarations[1].declaration = declarations[0].declaration;
+            cases.push(("invalid C++ source links", repeated_declaration));
+            for (expected, case) in cases {
+                let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+                let error = store
+                    .write_parsed_blob(
+                        &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "cpp"),
+                        &CppAdapter,
+                        &case,
+                    )
+                    .expect_err(expected);
+                assert!(error.is_corrupt(), "{expected}: {error}");
+                assert!(error.to_string().contains(expected), "{expected}: {error}");
+                store
+                    .conn
+                    .execute_fixture(move |conn| {
+                        for table in ["source_cpp_manifests", "source_cpp_arenas"] {
+                            let count: i64 = conn.query_row(
+                                &format!("SELECT COUNT(*) FROM {table}"),
+                                [],
+                                |row| row.get(0),
+                            )?;
+                            assert_eq!(count, 0, "{expected}: a rejected write left a {table} row");
+                        }
+                        Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+                    })
+                    .unwrap();
+            }
         }
     }
 
@@ -2548,7 +2688,7 @@ namespace fast = ns::detail;
 
             let graph = match outcome {
                 WorkspaceFileUsageGraphBuildOutcome::Complete(graph)
-                | WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph) => graph,
+                | WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph, _) => graph,
                 WorkspaceFileUsageGraphBuildOutcome::Cancelled => panic!("unexpected cancellation"),
             };
             assert!(graph.nodes.iter().any(|node| node.primary_file == main));

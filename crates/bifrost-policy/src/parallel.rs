@@ -27,6 +27,26 @@ pub const POLICY_PARALLELISM_ENV: &str = "BIFROST_POLICY_PARALLELISM";
 /// for the measurement behind it.
 pub const MAX_DEFAULT_POLICY_PARALLELISM: usize = 8;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PARALLELISM: AtomicUsize = const { AtomicUsize::new(0) };
+}
+#[cfg(test)]
+pub(crate) struct TestParallelismGuard;
+#[cfg(test)]
+impl Drop for TestParallelismGuard {
+    fn drop(&mut self) {
+        TEST_PARALLELISM.with(|width| width.store(0, Ordering::SeqCst));
+    }
+}
+#[cfg(test)]
+pub(crate) fn test_parallelism(width: usize) -> TestParallelismGuard {
+    assert_eq!(
+        TEST_PARALLELISM.with(|slot| slot.swap(width, Ordering::SeqCst)),
+        0
+    );
+    TestParallelismGuard
+}
 /// Worker-pool width for concurrent policy evaluation.
 ///
 /// [`POLICY_PARALLELISM_ENV`] wins when it holds a positive integer. Otherwise
@@ -35,6 +55,10 @@ pub const MAX_DEFAULT_POLICY_PARALLELISM: usize = 8;
 /// [`MAX_DEFAULT_POLICY_PARALLELISM`]. Either way it is at least one, so a
 /// caller can treat it as a divisor.
 pub fn policy_evaluation_parallelism() -> usize {
+    #[cfg(test)]
+    if let width @ 1.. = TEST_PARALLELISM.with(|width| width.load(Ordering::SeqCst)) {
+        return width;
+    }
     if let Ok(raw) = std::env::var(POLICY_PARALLELISM_ENV)
         && let Ok(value) = raw.trim().parse::<usize>()
         && value > 0
@@ -52,7 +76,10 @@ pub fn policy_evaluation_parallelism() -> usize {
 /// The worker count bounds how many policies are in flight at once. `work` must
 /// be callable from several threads at once, so every captured value is either
 /// owned by the closure or a shared reference to something `Sync`. A panic in
-/// any worker resumes in the caller rather than being swallowed.
+/// any worker resumes in the caller rather than being swallowed. Once a worker
+/// panics, the others claim no further items and end after the item they are
+/// running, so the caller sees the failure without waiting for the queue to
+/// drain (#15242).
 pub(crate) fn map_bounded<T, R>(
     parallelism: usize,
     items: &[T],
@@ -84,6 +111,10 @@ where
                         if index >= items.len() {
                             break;
                         }
+                        let _exhaust_queue_on_panic = ExhaustQueueOnPanic {
+                            next,
+                            len: items.len(),
+                        };
                         local.push((index, work(items[index])));
                     }
                     local
@@ -101,6 +132,22 @@ where
     });
     collected.sort_by_key(|(index, _)| *index);
     collected.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Dropped while `work` unwinds, this guard moves the claim counter to the end
+/// of the queue so no sibling claims another item. It does nothing on a
+/// normal return.
+struct ExhaustQueueOnPanic<'a> {
+    next: &'a AtomicUsize,
+    len: usize,
+}
+
+impl Drop for ExhaustQueueOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.next.store(self.len, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]

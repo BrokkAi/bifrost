@@ -13,8 +13,9 @@ use crate::source::{
 };
 use brokk_bifrost_analysis::schema_version::SchemaVersionResolution;
 use brokk_bifrost_analysis::workspace_document::read_workspace_document;
-use brokk_bifrost_rql::query::{CodeQueryPlan, CodeQueryPlanSource, QueryStep, SetOperator};
-use brokk_bifrost_rql::structural::CodeQuery;
+use brokk_bifrost_rql_api::query::{
+    CodeQuery, CodeQueryPlan, CodeQueryPlanSource, QueryStep, SetOperator,
+};
 
 /// One document's declarations as a single query: the union of its exact
 /// selectors.

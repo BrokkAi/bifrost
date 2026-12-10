@@ -197,23 +197,20 @@ fn shape_of(parts: &[CSharpPart]) -> CSharpPartShape {
 
 fn open_reason(
     ready: &ReadySelectedResolution<'_, '_>,
-    name: &'static str,
+    name: brokk_bifrost_store_api::resolution::FrozenLabel,
     parts: &[&str],
     evidence: String,
 ) -> ResolutionCompletion {
     let mut hash = CanonicalHasher::new(b"csharp-part-group-open:v1");
-    hash.field("name", name.as_bytes());
+    hash.field("name", name.label().as_bytes());
     hash.field("scope", &ready.inventory.scope_identity());
     for part in parts {
         hash.field("part", part.as_bytes());
     }
     hash.field("evidence", evidence.as_bytes());
-    let reason = ready.context_identities.named_semantic(
-        hash.finish(),
-        name,
-        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-        &evidence,
-    );
+    let reason = ready
+        .context_identities
+        .named_unaudited_semantic(hash.finish(), name, &evidence);
     ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(reason)])
 }
 
@@ -302,7 +299,7 @@ impl PartReader<'_, '_, '_, '_> {
             unproven.dedup();
             completion = completion.combine(&open_reason(
                 ready,
-                "csharp_part_membership_unproven",
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpPartMembershipUnproven,
                 &unproven.iter().map(String::as_str).collect::<Vec<_>>(),
                 format!("compilation membership of {unproven:?} is unproven"),
             ));
@@ -316,7 +313,7 @@ impl PartReader<'_, '_, '_, '_> {
         {
             completion = completion.combine(&open_reason(
                 ready,
-                "csharp_part_anchor_absent",
+                brokk_bifrost_store_api::resolution::FrozenLabel::CsharpPartAnchorAbsent,
                 &[],
                 format!(
                     "the enclosing declaration is not a part in compilation {:?}",
@@ -381,7 +378,7 @@ fn agree(
     let Some(first) = groups.first() else {
         return CSharpPartAgreement::Open(open_reason(
             ready,
-            "csharp_part_placement_unproven",
+            brokk_bifrost_store_api::resolution::FrozenLabel::CsharpPartPlacementUnproven,
             &[],
             "the declaration's compilation membership is unproven".to_owned(),
         ));
@@ -413,7 +410,7 @@ fn agree(
             .collect();
         return CSharpPartAgreement::Open(open_reason(
             ready,
-            "csharp_part_groups_disagree",
+            brokk_bifrost_store_api::resolution::FrozenLabel::CsharpPartGroupsDisagree,
             &[],
             format!("compilation placements disagree on the part group: {described:?}"),
         ));
@@ -491,7 +488,7 @@ fn open_groups(ready: &ReadySelectedResolution<'_, '_>, why: &str) -> CSharpPart
         per_placement: Vec::new(),
         agreement: CSharpPartAgreement::Open(open_reason(
             ready,
-            "csharp_part_anchor_unproven",
+            brokk_bifrost_store_api::resolution::FrozenLabel::CsharpPartAnchorUnproven,
             &[],
             why.to_owned(),
         )),

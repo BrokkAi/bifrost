@@ -27,6 +27,7 @@ from .models import (
     DefinitionLookupResult,
     FindFilesContainingResult,
     GetFileContentsResult,
+    ClassifyTestFilesResult,
     MostRelevantFilesResult,
     MissingTestsResult,
     RefreshResult,
@@ -88,6 +89,7 @@ _CODE_QUERY_SOURCE_FIELDS = (
     "configuration_facts",
     "correlate",
     "require_both",
+    "join",
     "paths",
     "union",
     "intersect",
@@ -242,6 +244,7 @@ class SearchToolsClient:
         configuration_facts: dict[str, Any] | None = None,
         correlate: dict[str, Any] | None = None,
         require_both: dict[str, Any] | None = None,
+        join: dict[str, Any] | None = None,
         paths: dict[str, Any] | None = None,
         union: list[dict[str, Any]] | None = None,
         intersect: list[dict[str, Any]] | None = None,
@@ -264,13 +267,15 @@ class SearchToolsClient:
         sent as the tool's ``match`` object. The other sources are the
         ``occurrences``, ``scopes``, ``bindings``, ``generation_sites``,
         ``exports``, ``dependency_evidence``, ``configuration_facts``,
-        ``correlate``, ``require_both``, and ``paths`` objects, each a
+        ``correlate``, ``require_both``, ``join``, and ``paths`` objects, each a
         source-specific filter. ``union``, ``intersect``, and ``except_`` take
         at least two branches, and each branch is a complete canonical
         query-plan dictionary that must produce the same typed domain.
         ``correlate`` pairs code and configuration rows through a registered
         relation; ``require_both`` requires both inputs to produce rows without
         pairing them.
+        ``join`` compares established CodeUnit identities from independent
+        left and right plans and returns pairs or complete anti survivors.
 
         ``query_file`` names a workspace-relative ``.rql`` or ``.json`` file that
         holds the complete query. It is exclusive: pass it alone, with no other
@@ -387,6 +392,7 @@ class SearchToolsClient:
             "configuration_facts": configuration_facts,
             "correlate": correlate,
             "require_both": require_both,
+            "join": join,
             "paths": paths,
             "union": union,
             "intersect": intersect,
@@ -415,7 +421,7 @@ class SearchToolsClient:
                 raise ValueError(
                     "query_code requires exactly one source (pattern, occurrences, scopes, "
                     "bindings, generation_sites, exports, dependency_evidence, "
-                    "configuration_facts, correlate, require_both, paths, union, intersect, "
+                    "configuration_facts, correlate, require_both, join, paths, union, intersect, "
                     f"or except_) or query_file, got {sources!r}"
                 )
         payload = self._call_tool_payload("query_code", arguments)
@@ -549,11 +555,11 @@ class SearchToolsClient:
             rendered_text=payload.rendered_text,
         )
 
-    def classify_test_files(self, file_paths: list[str]) -> dict[str, dict[str, Any]]:
+    def classify_test_files(self, file_paths: list[str]) -> ClassifyTestFilesResult:
         """Per file: classify as test, test_support, production, or ambiguous.
         Each entry also includes contains_test_code, the semantic test-code bit.
         Inputs that do not resolve to a single existing repo file are omitted
-        from the returned mapping."""
+        from the returned classifications mapping. Completion describes read coverage."""
         structured = self._call_tool(
             "classify_test_files", {"file_paths": list(file_paths)}
         )
@@ -569,7 +575,11 @@ class SearchToolsClient:
                     "Native classify_test_files returned a non-object classification"
                 )
             classifications[str(path)] = dict(classification)
-        return classifications
+        return ClassifyTestFilesResult(
+            classifications=classifications,
+            complete=bool(structured.get("complete", False)),
+            incomplete_reason=structured.get("incomplete_reason"),
+        )
 
     def scan_usages_by_reference(
         self,

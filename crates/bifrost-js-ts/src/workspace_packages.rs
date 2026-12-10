@@ -8,23 +8,24 @@
 //! skip" bucket, so component and symbol references across workspace packages
 //! fail closed even though the declaration is sitting in the same checkout.
 //!
-//! The index answers one question: which *entry* files can a bare specifier
-//! naming a workspace package address? A published package points at build
-//! output, which a source checkout does not contain, so the entry targets are
-//! collected from every field that can name one and ordered so the ones that
-//! name workspace source come first. `collect_candidate_paths` then decides
-//! which of them exists, exactly as it does for a relative specifier.
+//! The index resolves package root entries, exports subpaths, and imports maps
+//! for named and unnamed package scopes. Root entry targets prefer workspace
+//! source over published build output; candidate probing checks which paths
+//! exist, as it does for relative specifiers.
 
 use brokk_bifrost_core::analyzer::ProjectFile;
+use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use brokk_bifrost_core::path_normalization::NormalizePath;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Hard cap on a manifest's size before we read it. Real `package.json` files
 /// are a few KB; this only exists so a hostile repo cannot OOM the analyzer.
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = crate::tsconfig::MAX_CONFIG_BYTES;
 
 /// Depth cap for the `exports` condition walk. Real condition maps nest two or
 /// three levels (`{"import": {"types": ..., "default": ...}}`); this bounds a
@@ -96,11 +97,141 @@ fn condition_rank(name: &str) -> EntryRank {
     }
 }
 
+#[derive(Debug)]
+enum MapTarget {
+    Blocked,
+    Targets(Vec<String>),
+}
+
+#[derive(Debug)]
+struct PackageScope {
+    dir: PathBuf,
+    name: Option<String>,
+    exports: Option<HashMap<String, MapTarget>>,
+    imports: HashMap<String, MapTarget>,
+}
+
+fn parse_map(value: Option<&Value>, exports: bool) -> HashMap<String, MapTarget> {
+    let mut result = HashMap::default();
+    if let Some(map) = value.and_then(Value::as_object) {
+        // Node rejects an `exports` object that mixes subpath and condition
+        // keys (ERR_INVALID_PACKAGE_CONFIG), so such a map exports no subpath.
+        if exports
+            && map.keys().any(|key| key.starts_with('.'))
+            && map.keys().any(|key| !key.starts_with('.'))
+        {
+            return result;
+        }
+        for (key, value) in map {
+            if !(if exports {
+                key.starts_with("./")
+            } else {
+                key.starts_with('#') && key != "#" && !key.starts_with("#/")
+            }) || key.matches('*').count() > 1
+            {
+                continue;
+            }
+            // A folder key (`"./private/"`) is a prefix match. Folder targets
+            // are not supported, so the key blocks every subpath it covers
+            // rather than letting a broader `*` pattern expose them.
+            let folder = key.ends_with('/') && !key.contains('*');
+            let target = if folder || contains_null(value, 0) {
+                MapTarget::Blocked
+            } else {
+                let mut ranked = Vec::new();
+                collect_condition_targets(value, EntryRank::ExportsUnconditioned, 0, &mut ranked);
+                ranked.sort_by_key(|(rank, _)| *rank);
+                MapTarget::Targets(ranked.into_iter().map(|(_, target)| target).collect())
+            };
+            result.insert(key.clone(), target);
+        }
+    }
+    result
+}
+
+/// A condition or fallback that blocks any environment blocks the entry.
+fn contains_null(value: &Value, depth: u8) -> bool {
+    if depth > MAX_CONDITION_DEPTH {
+        return false;
+    }
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.iter().any(|item| contains_null(item, depth + 1)),
+        Value::Object(map) => map.values().any(|item| contains_null(item, depth + 1)),
+        _ => false,
+    }
+}
+
+fn map_match<'a>(
+    map: &'a HashMap<String, MapTarget>,
+    request: &str,
+) -> Option<(&'a MapTarget, Option<String>)> {
+    if !request.contains('*')
+        && let Some(target) = map.get(request)
+    {
+        return Some((target, None));
+    }
+    map.iter()
+        .filter_map(|(key, target)| {
+            let (prefix, suffix) = match key.split_once('*') {
+                Some(parts) => parts,
+                None if key.ends_with('/') => (key.as_str(), ""),
+                None => return None,
+            };
+            if request.len() < key.len()
+                || !request.starts_with(prefix)
+                || !request.ends_with(suffix)
+            {
+                return None;
+            }
+            Some((
+                prefix.len(),
+                key.len(),
+                target,
+                request[prefix.len()..request.len() - suffix.len()].to_owned(),
+            ))
+        })
+        .max_by_key(|(prefix, len, _, _)| (*prefix, *len))
+        .map(|(_, _, target, matched)| (target, Some(matched)))
+}
+
+fn substitute_target<'a>(target: &'a str, matched: Option<&str>) -> Cow<'a, str> {
+    match matched {
+        Some(matched) => Cow::Owned(target.replace('*', matched)),
+        None => Cow::Borrowed(target),
+    }
+}
+
+fn safe_segments(value: &str) -> bool {
+    safe_capture(value) && !value.split('/').any(str::is_empty)
+}
+
+/// A `*` capture may start or end at a separator (Node only deprecates empty
+/// segments there); the substituted target is checked whole by `safe_segments`.
+fn safe_capture(value: &str) -> bool {
+    !value.contains('\\')
+        && !value
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".." | "node_modules"))
+}
+
 /// Every workspace package name, mapped to the entry paths a bare specifier
 /// naming it may address, in the order they are tried.
 #[derive(Debug)]
 pub struct WorkspacePackageIndex {
     entries: HashMap<String, Vec<PathBuf>>,
+    scopes: Vec<PackageScope>,
+    named_scopes: HashMap<String, Option<usize>>,
+    scope_dirs: HashMap<PathBuf, usize>,
+    root: PathBuf,
+    declared_names: HashSet<String>,
+    non_registry_dependencies: HashSet<String>,
+    pub(crate) manifest_evidence: Vec<crate::tsconfig::JsTsFileEvidence>,
+    pub(crate) listing: brokk_bifrost_core::analyzer::project_reads::PublishedInventoryReads,
+    dependency_complete: bool,
+    pub(crate) recorded_capture:
+        Mutex<Option<brokk_bifrost_core::analyzer::memo_attribution::CaptureIdentity>>,
+    complete: bool,
     answer: [u8; 32],
 }
 
@@ -108,8 +239,19 @@ impl Default for WorkspacePackageIndex {
     fn default() -> Self {
         Self {
             entries: HashMap::default(),
+            scopes: Vec::new(),
+            named_scopes: HashMap::default(),
+            scope_dirs: HashMap::default(),
+            root: PathBuf::new(),
+            declared_names: HashSet::default(),
+            non_registry_dependencies: HashSet::default(),
+            manifest_evidence: Vec::new(),
+            listing: Default::default(),
+            dependency_complete: false,
+            recorded_capture: Mutex::new(None),
+            complete: false,
             answer: brokk_bifrost_core::analyzer::canonical_hash::hash_domain_bytes(
-                b"js-ts-workspace-packages-v1",
+                b"js-ts-workspace-packages-v2",
                 b"inventory-unavailable",
             ),
         }
@@ -117,7 +259,85 @@ impl Default for WorkspacePackageIndex {
 }
 
 impl WorkspacePackageIndex {
-    /// Read every workspace `package.json` in `files` and index the named ones.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.root.capacity()
+            + self.named_scopes.capacity() * (std::mem::size_of::<(String, Option<usize>)>() + 32)
+            + self
+                .named_scopes
+                .keys()
+                .map(String::capacity)
+                .sum::<usize>()
+            + self.scope_dirs.capacity() * (std::mem::size_of::<(PathBuf, usize)>() + 32)
+            + self.scope_dirs.keys().map(PathBuf::capacity).sum::<usize>()
+            + self.scopes.capacity() * std::mem::size_of::<PackageScope>()
+            + self
+                .scopes
+                .iter()
+                .map(|scope| {
+                    scope.dir.capacity()
+                        + scope.name.as_ref().map_or(0, String::capacity)
+                        + [scope.exports.as_ref(), Some(&scope.imports)]
+                            .into_iter()
+                            .flatten()
+                            .map(|map| {
+                                map.capacity() * (std::mem::size_of::<(String, MapTarget)>() + 32)
+                                    + map
+                                        .iter()
+                                        .map(|(key, value)| {
+                                            key.capacity()
+                                                + match value {
+                                                    MapTarget::Blocked => 0,
+                                                    MapTarget::Targets(targets) => {
+                                                        targets.capacity()
+                                                            * std::mem::size_of::<String>()
+                                                            + targets
+                                                                .iter()
+                                                                .map(String::capacity)
+                                                                .sum::<usize>()
+                                                    }
+                                                }
+                                        })
+                                        .sum::<usize>()
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+            + self.declared_names.capacity() * (std::mem::size_of::<String>() + 32)
+            + self
+                .declared_names
+                .iter()
+                .map(|name| name.capacity())
+                .sum::<usize>()
+            + self.non_registry_dependencies.capacity() * (std::mem::size_of::<String>() + 32)
+            + self
+                .non_registry_dependencies
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
+            + self.manifest_evidence.capacity()
+                * std::mem::size_of::<crate::tsconfig::JsTsFileEvidence>()
+            + self
+                .manifest_evidence
+                .iter()
+                .map(|item| {
+                    brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&item.file)
+                })
+                .sum::<usize>()
+            + self.entries.capacity() * (std::mem::size_of::<(String, Vec<PathBuf>)>() + 32)
+            + self
+                .entries
+                .iter()
+                .map(|(name, paths)| {
+                    name.capacity() * 2
+                        + 64
+                        + paths.capacity() * std::mem::size_of::<PathBuf>()
+                        + paths.iter().map(|p| p.capacity() * 2 + 64).sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
+    /// Read every workspace `package.json` in `files` and index its package scope.
     ///
     /// `files` is the analyzer's own workspace listing, so the index inherits
     /// its ignore rules and never walks the tree itself. A committed
@@ -126,13 +346,21 @@ impl WorkspacePackageIndex {
     /// workspace, and admitting it would resolve external imports into vendored
     /// copies.
     pub(crate) fn build_with_reads(
-        root: &Path,
+        project: &dyn Project,
         files: &BTreeSet<ProjectFile>,
         reads: &mut HashSet<PathBuf>,
     ) -> Self {
+        let root = project.root();
         let mut entries: HashMap<String, Vec<PathBuf>> = HashMap::default();
+        let mut scopes = Vec::new();
+        let mut named_scopes: HashMap<String, Option<usize>> = HashMap::default();
+        let mut scope_dirs: HashMap<PathBuf, usize> = HashMap::default();
+        let mut non_registry_dependencies = HashSet::default();
+        let mut dependency_complete = true;
+        let mut manifest_evidence = Vec::new();
+        let mut unreadable = Vec::new();
         let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
-            b"js-ts-workspace-packages-v1",
+            b"js-ts-workspace-packages-v2",
         );
         hash.value(b"complete");
 
@@ -150,16 +378,75 @@ impl WorkspacePackageIndex {
             let Some(package_dir) = rel.parent() else {
                 continue;
             };
-            reads.insert(root.join(rel).normalize());
-            let Some((name, targets)) = read_manifest(&root.join(rel)) else {
-                hash.field(
-                    "unusable-manifest",
-                    brokk_bifrost_core::path_utils::workspace_relative_slash_path(rel).as_bytes(),
-                );
+            let path = root.join(rel).normalize();
+            reads.insert(path);
+            let (manifest, state) = read_manifest_snapshot(project, file);
+            manifest_evidence.push(crate::tsconfig::JsTsFileEvidence {
+                file: file.clone(),
+                state,
+            });
+            let manifest = match manifest {
+                Ok(manifest) => manifest,
+                Err(()) => {
+                    unreadable
+                        .push(brokk_bifrost_core::path_utils::workspace_relative_slash_path(rel));
+                    hash.field(
+                        "unusable-manifest",
+                        brokk_bifrost_core::path_utils::workspace_relative_slash_path(rel)
+                            .as_bytes(),
+                    );
+                    continue;
+                }
+            };
+            for section in [
+                "dependencies",
+                "devDependencies",
+                "peerDependencies",
+                "optionalDependencies",
+            ] {
+                if let Some(dependencies) = manifest.get(section) {
+                    if let Some(dependencies) = dependencies.as_object() {
+                        for (name, specifier) in dependencies {
+                            if !specifier.as_str().is_some_and(is_plain_registry_specifier) {
+                                non_registry_dependencies.insert(name.clone());
+                            }
+                        }
+                    } else {
+                        dependency_complete = false;
+                    }
+                }
+            }
+            let name = manifest
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            if let Some(name) = &name {
+                named_scopes
+                    .entry(name.clone())
+                    .and_modify(|owner| *owner = None)
+                    .or_insert(Some(scopes.len()));
+            }
+            // One listed `package.json` per directory, so the key is unique.
+            assert!(
+                scope_dirs
+                    .insert(package_dir.to_path_buf(), scopes.len())
+                    .is_none(),
+                "duplicate package scope directory {package_dir:?}"
+            );
+            scopes.push(PackageScope {
+                dir: package_dir.to_path_buf(),
+                name: name.clone(),
+                exports: manifest
+                    .get("exports")
+                    .map(|value| parse_map(Some(value), true)),
+                imports: parse_map(manifest.get("imports"), false),
+            });
+            let Some(name) = name else {
                 continue;
             };
             let bases = entries.entry(name).or_default();
-            for target in targets {
+            for target in entry_targets(&manifest) {
                 // A target is written relative to the package directory. Anything
                 // that leaves the workspace is unindexable, and refusing it also
                 // keeps a hostile `"main": "../../../etc/passwd"` out of the
@@ -184,40 +471,273 @@ impl WorkspacePackageIndex {
                 )
             });
         }
-        let answer = hash.finish();
+        for scope in &scopes {
+            hash.field(
+                "scope",
+                brokk_bifrost_core::path_utils::workspace_relative_slash_path(&scope.dir)
+                    .as_bytes(),
+            );
+            hash.field("scope-name", scope.name.as_deref().unwrap_or("").as_bytes());
+            hash.field(
+                "exports-present",
+                if scope.exports.is_some() {
+                    b"yes"
+                } else {
+                    b"no"
+                },
+            );
+            for (label, map) in [
+                ("exports", scope.exports.as_ref()),
+                ("imports", Some(&scope.imports)),
+            ] {
+                if let Some(map) = map {
+                    let mut keys: Vec<_> = map.keys().collect();
+                    keys.sort();
+                    for key in keys {
+                        hash.field(label, key.as_bytes());
+                        match &map[key] {
+                            MapTarget::Blocked => hash.field("blocked", b""),
+                            MapTarget::Targets(targets) => {
+                                hash.sequence("targets", targets, |hash, target| {
+                                    hash.value(target.as_bytes())
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut answer = hash.finish();
+        if !unreadable.is_empty() {
+            let mut incomplete = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+                b"js-ts-workspace-packages-incomplete-v2",
+            );
+            incomplete.field("complete-answer", &answer);
+            incomplete.sequence("unreadable-manifests", &unreadable, |hash, path| {
+                hash.value(path.as_bytes())
+            });
+            answer = incomplete.finish();
+        }
+        let complete = unreadable.is_empty();
+        let declared_names = entries.keys().cloned().collect();
         entries.retain(|_, bases| !bases.is_empty());
-        Self { entries, answer }
+        Self {
+            entries,
+            scopes,
+            named_scopes,
+            scope_dirs,
+            root: root.to_path_buf(),
+            declared_names,
+            non_registry_dependencies,
+            manifest_evidence,
+            listing: Default::default(),
+            dependency_complete,
+            recorded_capture: Mutex::new(None),
+            complete,
+            answer,
+        }
+    }
+
+    pub(crate) fn mark_incomplete(&mut self) {
+        self.complete = false;
+        self.answer = brokk_bifrost_core::analyzer::canonical_hash::hash_domain_bytes(
+            b"js-ts-workspace-packages-incomplete-v2",
+            &self.answer,
+        );
+    }
+
+    /// None means an unreadable or malformed manifest prevents exclusion.
+    pub fn declares_package(&self, name: &str) -> Option<bool> {
+        self.complete.then(|| self.declared_names.contains(name))
+    }
+
+    pub(crate) fn has_non_registry_dependency(&self, name: &str) -> Option<bool> {
+        (self.complete && self.dependency_complete)
+            .then(|| self.non_registry_dependencies.contains(name))
     }
 
     pub fn answer(&self) -> [u8; 32] {
         self.answer
     }
 
-    /// Candidate entry paths (relative to the repo root, extension included as
-    /// written) for `package_name`, in preference order. Empty when no
-    /// workspace package carries that name, which is what makes an external
-    /// npm package stay external.
-    pub fn entry_bases(&self, package_name: &str) -> &[PathBuf] {
-        self.entries
-            .get(package_name)
-            .map_or(&[][..], Vec::as_slice)
+    /// Resolve workspace package bases from `source`. Subpaths with exports use
+    /// only the map: blocked or missing keys have no bases and never use main.
+    /// Without exports, a subpath probes `<pkgdir>/<sub>`. Duplicate package
+    /// names fail closed for subpaths. Imports use the nearest scope, fail
+    /// closed on an incomplete index, and allow one bare workspace lookup but
+    /// no `#` chains.
+    pub fn bases(&self, source: &ProjectFile, specifier: &str) -> Vec<PathBuf> {
+        if specifier.starts_with("node:") {
+            return Vec::new();
+        }
+        if specifier.starts_with('#') {
+            if !self.complete {
+                return Vec::new();
+            }
+            // The nearest enclosing scope: walk the importer's ancestor
+            // directories, deepest first.
+            let Some(scope) = source
+                .rel_path()
+                .ancestors()
+                .skip(1)
+                .find_map(|dir| self.scope_dirs.get(dir))
+                .map(|index| &self.scopes[*index])
+            else {
+                return Vec::new();
+            };
+            let Some((MapTarget::Targets(targets), matched)) = map_match(&scope.imports, specifier)
+            else {
+                return Vec::new();
+            };
+            if matched
+                .as_deref()
+                .is_some_and(|matched| !safe_capture(matched))
+            {
+                return Vec::new();
+            }
+            let mut bases = Vec::new();
+            for target in targets {
+                let target = substitute_target(target, matched.as_deref());
+                if target.starts_with("./") {
+                    bases.extend(self.relative_target(&scope.dir, &target));
+                } else if !target.starts_with('#')
+                    && !target.starts_with('.')
+                    && safe_segments(&target)
+                {
+                    // A builtin or a package outside the index may be the
+                    // module this target selects, so no later fallback may
+                    // stand in for it.
+                    if crate::imports::node_builtin_module(&target).is_some() {
+                        break;
+                    }
+                    let workspace = self.bare_bases(&target);
+                    if workspace.is_empty() {
+                        break;
+                    }
+                    bases.extend(workspace);
+                }
+            }
+            return bases;
+        }
+        self.bare_bases(specifier)
+    }
+
+    // All bases of an imports map or exported subpath originate in the map.
+    // Root entries and legacy subpaths retain their existing precedence.
+    pub(crate) fn is_explicit_map(&self, specifier: &str) -> bool {
+        if specifier.starts_with('#') {
+            return true;
+        }
+        let Some((name, _)) = crate::imports::npm_package_of_module_specifier(specifier) else {
+            return false;
+        };
+        if specifier.len() == name.len() {
+            return false;
+        }
+        self.named_scopes
+            .get(name)
+            .and_then(|index| *index)
+            .is_some_and(|index| self.scopes[index].exports.is_some())
+    }
+
+    fn relative_target(&self, dir: &Path, target: &str) -> Option<PathBuf> {
+        let rest = target.strip_prefix("./")?;
+        if Path::new(rest).is_absolute() || !safe_segments(rest) {
+            return None;
+        }
+        let path = self.root.join(dir).join(rest).normalize();
+        Some(path.strip_prefix(&self.root).ok()?.to_path_buf())
+    }
+
+    fn bare_bases(&self, specifier: &str) -> Vec<PathBuf> {
+        if specifier.starts_with("node:") {
+            return Vec::new();
+        }
+        let Some((name, _)) = crate::imports::npm_package_of_module_specifier(specifier) else {
+            return Vec::new();
+        };
+        debug_assert!(specifier.starts_with(name));
+        let rest = &specifier[name.len()..];
+        if rest.is_empty() {
+            return self.entries.get(name).cloned().unwrap_or_default();
+        }
+        if crate::imports::node_builtin_module(specifier).is_some() {
+            return Vec::new();
+        }
+        let Some(subpath) = rest.strip_prefix('/') else {
+            return Vec::new();
+        };
+        if !safe_segments(subpath) {
+            return Vec::new();
+        }
+        let request = format!(".{rest}");
+        if !self.complete {
+            return Vec::new();
+        }
+        let Some(Some(index)) = self.named_scopes.get(name) else {
+            return Vec::new();
+        };
+        let scope = &self.scopes[*index];
+        let Some(exports) = &scope.exports else {
+            return self
+                .relative_target(&scope.dir, &request)
+                .into_iter()
+                .collect();
+        };
+        let Some((MapTarget::Targets(targets), matched)) = map_match(exports, &request) else {
+            return Vec::new();
+        };
+        if matched
+            .as_deref()
+            .is_some_and(|matched| !safe_capture(matched))
+        {
+            return Vec::new();
+        }
+        targets
+            .iter()
+            .filter_map(|target| {
+                self.relative_target(&scope.dir, &substitute_target(target, matched.as_deref()))
+            })
+            .collect()
     }
 }
 
 /// A manifest's package name and its entry targets, best first. `None` when the
 /// file is unreadable, unparseable, oversized, or declares no usable name.
-fn read_manifest(path: &Path) -> Option<(String, Vec<String>)> {
-    if std::fs::metadata(path).ok()?.len() > MAX_MANIFEST_BYTES {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
-    let manifest = decode_package_manifest(text.as_bytes(), MAX_MANIFEST_BYTES).ok()?;
+fn read_manifest_snapshot(
+    project: &dyn Project,
+    file: &ProjectFile,
+) -> (Result<Value, ()>, crate::tsconfig::JsTsFileState) {
+    let (snapshot, evidence) = crate::tsconfig::capture_config_snapshot(project, file);
+    let manifest = snapshot.ok().flatten().ok_or(()).and_then(|snapshot| {
+        decode_package_manifest(snapshot.source().as_bytes(), MAX_MANIFEST_BYTES).map_err(|_| ())
+    });
+    (manifest, evidence.state)
+}
+
+#[cfg(test)]
+fn read_manifest(project: &dyn Project, file: &ProjectFile) -> Option<(String, Vec<String>)> {
+    let manifest = read_manifest_snapshot(project, file).0.ok()?;
     let name = manifest
         .get("name")
         .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())?
-        .to_string();
-    Some((name, entry_targets(&manifest)))
+        .filter(|name| !name.is_empty())?;
+    Some((name.to_owned(), entry_targets(&manifest)))
+}
+
+/// Registry ranges use the maintained npm semver parser. A tag is restricted
+/// to a plain ASCII name; source paths, aliases, URLs and tarballs fail closed.
+fn is_plain_registry_specifier(specifier: &str) -> bool {
+    if crate::npm_version::NpmVersionRange::parse(specifier).is_ok() {
+        return true;
+    }
+    !specifier.is_empty()
+        && specifier.as_bytes()[0].is_ascii_alphanumeric()
+        && specifier
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && !specifier.ends_with(".tgz")
+        && !specifier.contains(".tar")
 }
 
 /// Decode caller-supplied manifest bytes without accessing the installed tree.
@@ -318,9 +838,191 @@ fn collect_condition_targets(
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+    use std::path::Path;
+
+    fn read_test_manifest(path: &Path) -> Option<(String, Vec<String>)> {
+        let root = path.parent().unwrap();
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(root).unwrap();
+        read_manifest(
+            &project,
+            &ProjectFile::new(project.root(), path.file_name().unwrap()),
+        )
+    }
 
     fn targets(manifest: &str) -> Vec<String> {
         entry_targets(&serde_json::from_str(manifest).unwrap())
+    }
+
+    #[test]
+    #[hardwon("#17730: incomplete package inventory could reuse a complete absence receipt")]
+    fn inventory_digest_preserves_complete_base_and_distinguishes_unreadable_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("package.json");
+        std::fs::write(&manifest, r#"{"private":true}"#).unwrap();
+        let project =
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path()).unwrap();
+        let files = BTreeSet::from([ProjectFile::new(project.root(), "package.json")]);
+        let complete =
+            WorkspacePackageIndex::build_with_reads(&project, &files, &mut HashSet::default());
+        assert_eq!(
+            brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&complete.answer()),
+            "674e2d8dd65c34721d9ce91af373431868fb50f947d398c7b1b5aaaed2934441"
+        );
+        assert_eq!(complete.declares_package("express"), Some(false));
+        std::fs::write(
+            &manifest,
+            r#"{"private":true,"dependencies":{"express":"npm:other@1.0.0"}}"#,
+        )
+        .unwrap();
+        let alias =
+            WorkspacePackageIndex::build_with_reads(&project, &files, &mut HashSet::default());
+        assert_eq!(alias.answer(), complete.answer());
+        assert_eq!(alias.has_non_registry_dependency("express"), Some(true));
+        std::fs::write(&manifest, "{").unwrap();
+        let incomplete =
+            WorkspacePackageIndex::build_with_reads(&project, &files, &mut HashSet::default());
+        assert_eq!(incomplete.declares_package("express"), None);
+        assert_ne!(complete.answer(), incomplete.answer());
+    }
+
+    #[test]
+    fn package_map_rejects_empty_patterns_and_invalid_import_keys() {
+        let value = serde_json::json!({"#": "./a", "#/x": "./b", "#x/*": "./*.ts"});
+        let map = parse_map(Some(&value), false);
+        assert!(map_match(&map, "#").is_none());
+        assert!(map_match(&map, "#/x").is_none());
+        assert!(map_match(&map, "#x/").is_none());
+        assert_eq!(map_match(&map, "#x/a").unwrap().1.as_deref(), Some("a"));
+        let folder =
+            serde_json::json!({"./private/": null, "./*": "./src/*.ts", "./lib/": "./src/lib/"});
+        let folder = parse_map(Some(&folder), true);
+        assert!(matches!(
+            map_match(&folder, "./private/secret"),
+            Some((MapTarget::Blocked, _))
+        ));
+        assert!(matches!(
+            map_match(&folder, "./lib/x"),
+            Some((MapTarget::Blocked, _))
+        ));
+        assert!(matches!(
+            map_match(&folder, "./other"),
+            Some((MapTarget::Targets(_), _))
+        ));
+        let mixed = serde_json::json!({"default": "./index.ts", "./feature": "./feature.ts"});
+        assert!(parse_map(Some(&mixed), true).is_empty());
+
+        let conditional =
+            serde_json::json!({"./conditional": {"node": null, "default": "./ok.ts"}});
+        let exports = parse_map(Some(&conditional), true);
+        assert!(matches!(
+            exports.get("./conditional"),
+            Some(MapTarget::Blocked)
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), r##"{"name":"fs","main":"./root.ts","exports":{"./promises":"./p.ts","./private":"./private.ts","./literal":"./literal*.ts","./feature*":"./src/feature*"},"imports":{"#builtin":"node:fs/promises","#bare-builtin":"fs/promises","#root-builtin":"fs","#external-first":["external-dep","./fallback.ts"],"#builtin-first":["fs","./fallback.ts"],"#bad":".//escape.ts","#literal":"./import*.ts"}}"##).unwrap();
+        let project =
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path()).unwrap();
+        for (package_dir, manifest) in [
+            ("legacy", r#"{"name":"legacy","main":"./root.ts"}"#),
+            (
+                "dup1",
+                r#"{"name":"dup","main":"./root.ts","exports":{"./x":"./x.ts"}}"#,
+            ),
+            (
+                "dup2",
+                r#"{"name":"dup","main":"./root.ts","exports":{"./x":"./x.ts"}}"#,
+            ),
+        ] {
+            std::fs::create_dir(dir.path().join(package_dir)).unwrap();
+            std::fs::write(dir.path().join(package_dir).join("package.json"), manifest).unwrap();
+        }
+        let files = [
+            "package.json",
+            "legacy/package.json",
+            "dup1/package.json",
+            "dup2/package.json",
+        ]
+        .into_iter()
+        .map(|path| ProjectFile::new(project.root(), path))
+        .collect();
+        let mut index =
+            WorkspacePackageIndex::build_with_reads(&project, &files, &mut HashSet::default());
+        let source = ProjectFile::new(project.root(), "app.ts");
+        assert!(!index.bases(&source, "fs").is_empty());
+        assert!(index.bases(&source, "fs/promises").is_empty());
+        assert!(!index.bases(&source, "fs/private").is_empty());
+        assert!(index.bases(&source, "fs//private").is_empty());
+        assert!(index.bases(&source, "fs/").is_empty());
+        assert!(!index.bases(&source, "legacy/x").is_empty());
+        assert!(index.bases(&source, "legacy//x").is_empty());
+        assert!(index.bases(&source, "legacy/").is_empty());
+        assert_eq!(
+            index.bases(&source, "fs/literal"),
+            [PathBuf::from("literal*.ts")]
+        );
+        assert_eq!(
+            index.bases(&source, "#literal"),
+            [PathBuf::from("import*.ts")]
+        );
+        assert!(!index.bases(&source, "dup").is_empty());
+        assert!(index.bases(&source, "dup/x").is_empty());
+        assert!(index.bases(&source, "node:fs").is_empty());
+        assert!(index.bases(&source, "node:fs/promises").is_empty());
+        assert!(index.bases(&source, "#builtin").is_empty());
+        assert!(index.bases(&source, "#bare-builtin").is_empty());
+        assert!(index.bases(&source, "#root-builtin").is_empty());
+        assert!(index.bases(&source, "#external-first").is_empty());
+        assert!(index.bases(&source, "#builtin-first").is_empty());
+        assert_eq!(
+            index.bases(&source, "fs/feature/tools"),
+            [PathBuf::from("src/feature/tools")]
+        );
+        assert!(index.bases(&source, "#bad").is_empty());
+        assert!(
+            index
+                .relative_target(Path::new("pkg"), ".//escape.ts")
+                .is_none()
+        );
+        index.mark_incomplete();
+        assert!(index.bases(&source, "fs/private").is_empty());
+        assert!(!index.bases(&source, "fs").is_empty());
+    }
+
+    #[test]
+    fn package_map_and_scope_changes_invalidate_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("package.json");
+        std::fs::write(
+            &path,
+            r##"{"name":"pkg","exports":{"./x":"./x.ts"},"imports":{"#x":"./x.ts"}}"##,
+        )
+        .unwrap();
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(root).unwrap();
+        let mut files = BTreeSet::from([ProjectFile::new(project.root(), "package.json")]);
+        let build = |files: &BTreeSet<ProjectFile>| {
+            WorkspacePackageIndex::build_with_reads(&project, files, &mut HashSet::default())
+                .answer()
+        };
+        let first = build(&files);
+        std::fs::write(
+            &path,
+            r##"{"name":"pkg","exports":{"./x":"./y.ts"},"imports":{"#x":"./x.ts"}}"##,
+        )
+        .unwrap();
+        let second = build(&files);
+        assert_ne!(first, second);
+        std::fs::write(
+            &path,
+            r##"{"name":"pkg","exports":{"./x":"./y.ts"},"imports":{"#x":"./z.ts"}}"##,
+        )
+        .unwrap();
+        let third = build(&files);
+        assert_ne!(second, third);
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/package.json"), "{}").unwrap();
+        files.insert(ProjectFile::new(project.root(), "nested/package.json"));
+        assert_ne!(third, build(&files));
     }
 
     #[test]
@@ -408,7 +1110,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("package.json");
         std::fs::write(&manifest, r#"{"private": true, "main": "index.js"}"#).unwrap();
-        assert!(read_manifest(&manifest).is_none());
+        assert!(read_test_manifest(&manifest).is_none());
     }
     #[test]
     fn manifest_reader_and_decoder_obey_inclusive_size_limit() {
@@ -428,7 +1130,11 @@ mod tests {
                 expected,
                 "decoder {length}"
             );
-            assert_eq!(read_manifest(&path).is_some(), expected, "reader {length}");
+            assert_eq!(
+                read_test_manifest(&path).is_some(),
+                expected,
+                "reader {length}"
+            );
         }
     }
 
@@ -444,7 +1150,7 @@ mod tests {
             let manifest =
                 serde_json::json!({"name":"boundary","exports":export,"main":"./fallback.js"});
             std::fs::write(&path, manifest.to_string()).unwrap();
-            let (_, targets) = read_manifest(&path).unwrap();
+            let (_, targets) = read_test_manifest(&path).unwrap();
             assert_eq!(
                 targets,
                 if depth <= 8 {
@@ -460,7 +1166,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            read_manifest(&path).unwrap().1,
+            read_test_manifest(&path).unwrap().1,
             ["./index.js", "./index.d.ts"]
         );
     }

@@ -5,6 +5,10 @@
 //! bundle installation, and authoring tooling. The engine ships no pack content
 //! (#4438); hosts install a released packs bundle.
 
+// Anchor __brokk_bifrost_store_backend_v1 for the release-tooling binary.
+#[cfg(feature = "release-tooling")]
+extern crate brokk_bifrost_store as _;
+
 #[cfg(feature = "download")]
 pub mod approval;
 #[cfg(feature = "download")]
@@ -15,7 +19,7 @@ pub mod release_bundle;
 pub mod summary_foundry;
 
 #[cfg(test)]
-use brokk_bifrost_tools as _;
+use brokk_bifrost_language_registry as _;
 #[cfg(any(feature = "download", feature = "release-tooling"))]
 use std::fmt::{self, Formatter};
 

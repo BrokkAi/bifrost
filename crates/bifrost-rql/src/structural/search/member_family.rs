@@ -233,12 +233,14 @@ fn finish(
 /// The value domain the `member_family.coverage` and
 /// `member_family_edge.coverage` row fields publish, minted by
 /// [`family_coverage`] (issue #2515).
-pub(super) const MEMBER_FAMILY_COVERAGE_LABELS: &[&str] = &["exhaustive", "open"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::MEMBER_FAMILY_COVERAGE_LABELS;
 
 /// The value domain the `member_family_edge.proof` row field publishes: an
 /// edge is proven exactly when its target's arity is unique, decided inline
 /// where the row is built (issue #2515).
-pub(super) const MEMBER_FAMILY_EDGE_PROOF_LABELS: &[&str] = &["proven", "unproven"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::MEMBER_FAMILY_EDGE_PROOF_LABELS;
 
 pub(super) fn family_coverage(outcome: MemberFamilyOutcome) -> &'static str {
     match outcome {

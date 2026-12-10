@@ -141,6 +141,7 @@ def drive(car: Car):
         budget: ReceiverAnalysisBudget,
     ) -> TypeLookupOutcome {
         let fixture = AnalyzerFixture::new_for_language(Language::Python, files);
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let file = ProjectFile::new(fixture.project_root(), path);
         let mut outcomes = resolve_type_batch_with_budget(
             fixture.analyzer.analyzer(),

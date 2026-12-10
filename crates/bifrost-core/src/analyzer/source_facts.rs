@@ -24,12 +24,55 @@ pub const SOURCE_DECLARATION_VISIBILITY_VERSION: i64 = 1;
 pub trait SourceOccurrenceSink {
     fn intern_node(&mut self, node: Node<'_>) -> SourceOccurrenceId;
 
+    /// Fallible form for consumers that must stop when dense IDs are full.
+    fn try_intern_node(&mut self, node: Node<'_>) -> Option<SourceOccurrenceId> {
+        Some(self.intern_node(node))
+    }
+
+    fn try_intern_node_admitted(
+        &mut self,
+        _node: Node<'_>,
+        _admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Option<SourceOccurrenceId>, crate::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        Err(unsupported_admission())
+    }
+
     fn intern_subspan_bytes(
         &mut self,
         start_byte: usize,
         end_byte: usize,
         provenance: SourceOccurrenceProvenance,
     ) -> SourceOccurrenceId;
+
+    fn try_intern_subspan_bytes(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        provenance: SourceOccurrenceProvenance,
+    ) -> Option<SourceOccurrenceId> {
+        Some(self.intern_subspan_bytes(start_byte, end_byte, provenance))
+    }
+
+    fn try_intern_subspan_bytes_admitted(
+        &mut self,
+        _start_byte: usize,
+        _end_byte: usize,
+        _provenance: SourceOccurrenceProvenance,
+        _admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Option<SourceOccurrenceId>, crate::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        Err(unsupported_admission())
+    }
+}
+
+fn unsupported_admission() -> crate::execution_memory_budget::MemoryBudgetExceeded {
+    crate::execution_memory_budget::MemoryBudgetExceeded {
+        scope: crate::execution_memory_budget::MemoryBudgetScope::Request,
+        attempted_bytes: usize::MAX,
+        live_bytes: 0,
+        capacity_bytes: 0,
+    }
 }
 
 define_dense_id! {
@@ -239,25 +282,28 @@ impl SourceFactRows {
     }
 
     pub fn estimated_bytes(&self) -> usize {
-        self.occurrences
-            .capacity()
-            .saturating_mul(std::mem::size_of::<SourceOccurrence>())
-            .saturating_add(
-                self.declarations
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<SourceDeclaration>()),
-            )
-            .saturating_add(
-                self.lexical_declarations
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<SourceLexicalDeclarationFact>()),
-            )
-            .saturating_add(
-                self.lexical_declarations
-                    .iter()
-                    .map(|fact| fact.identifier.capacity())
-                    .sum::<usize>(),
-            )
+        use crate::allocation_size::allocation_size;
+        allocation_size(
+            self.occurrences
+                .capacity()
+                .saturating_mul(std::mem::size_of::<SourceOccurrence>()),
+        )
+        .saturating_add(allocation_size(
+            self.declarations
+                .capacity()
+                .saturating_mul(std::mem::size_of::<SourceDeclaration>()),
+        ))
+        .saturating_add(allocation_size(
+            self.lexical_declarations
+                .capacity()
+                .saturating_mul(std::mem::size_of::<SourceLexicalDeclarationFact>()),
+        ))
+        .saturating_add(
+            self.lexical_declarations
+                .iter()
+                .map(|fact| allocation_size(fact.identifier.capacity()))
+                .fold(0usize, usize::saturating_add),
+        )
     }
 }
 
@@ -266,36 +312,40 @@ pub fn source_projection_retained_bytes(
     language_facts_bytes: usize,
     declaration_units: &HashMap<SourceDeclarationId, Vec<CodeUnit>>,
 ) -> usize {
+    use crate::allocation_size::allocation_size;
+    let map_table = if declaration_units.capacity() == 0 {
+        0
+    } else {
+        allocation_size(
+            declaration_units
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(SourceDeclarationId, Vec<CodeUnit>)>() + 1),
+        )
+    };
     source
         .estimated_bytes()
         .saturating_add(language_facts_bytes)
-        .saturating_add(
-            declaration_units
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(SourceDeclarationId, Vec<CodeUnit>)>()),
-        )
+        .saturating_add(map_table)
         .saturating_add(
             declaration_units
                 .values()
                 .map(|units| {
-                    units
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<CodeUnit>())
-                        .saturating_add(
-                            units
-                                .iter()
-                                .map(|unit| {
-                                    unit.fq_name()
-                                        .len()
-                                        .saturating_add(unit.signature().map_or(0, str::len))
-                                        .saturating_add(
-                                            unit.source().rel_path().to_string_lossy().len(),
-                                        )
-                                })
-                                .sum::<usize>(),
-                        )
+                    allocation_size(
+                        units
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<CodeUnit>()),
+                    )
+                    .saturating_add(
+                        units
+                            .iter()
+                            .map(|unit| {
+                                unit.retained_bytes()
+                                    .saturating_sub(std::mem::size_of::<CodeUnit>())
+                            })
+                            .fold(0usize, usize::saturating_add),
+                    )
                 })
-                .sum::<usize>(),
+                .fold(0usize, usize::saturating_add),
         )
 }
 
@@ -339,6 +389,79 @@ impl<'source> PrimarySourceFactCollector<'source> {
         }
     }
 
+    /// Create the source arena with its line index admitted before growth.
+    pub fn try_new_with_admission(
+        source: &'source str,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Self, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        let mut line_starts = Vec::new();
+        for start in crate::text_utils::line_start_offsets(source) {
+            crate::analyzer::structural::admission::try_push(&mut line_starts, start, admission)?;
+        }
+        Ok(Self {
+            source,
+            line_starts,
+            occurrences: Vec::new(),
+            declarations: Vec::new(),
+            lexical_declarations: HashMap::default(),
+            primary_by_node: HashMap::default(),
+            declaration_by_pair: HashMap::default(),
+        })
+    }
+
+    /// Intern an AST node under the caller's construction admission.
+    pub fn try_intern_node_with_admission(
+        &mut self,
+        node: Node<'_>,
+        provenance: SourceOccurrenceProvenance,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Option<SourceOccurrenceId>, crate::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        if let Some(id) = self.primary_by_node.get(&node.id()).copied() {
+            return Ok(Some(id));
+        }
+        let Ok(id) = SourceOccurrenceId::try_from_index(self.occurrences.len()) else {
+            return Ok(None);
+        };
+        let range = node_range(node);
+        self.assert_range(range);
+        crate::analyzer::structural::admission::try_push(
+            &mut self.occurrences,
+            SourceOccurrence { range, provenance },
+            admission,
+        )?;
+        assert!(
+            crate::analyzer::structural::admission::try_insert(
+                &mut self.primary_by_node,
+                node.id(),
+                id,
+                admission,
+            )?
+            .is_none()
+        );
+        Ok(Some(id))
+    }
+
+    /// Add one distinct explicit occurrence under construction admission.
+    pub fn try_intern_range_with_admission(
+        &mut self,
+        range: Range,
+        provenance: SourceOccurrenceProvenance,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Option<SourceOccurrenceId>, crate::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        let Ok(id) = SourceOccurrenceId::try_from_index(self.occurrences.len()) else {
+            return Ok(None);
+        };
+        self.assert_range(range);
+        crate::analyzer::structural::admission::try_push(
+            &mut self.occurrences,
+            SourceOccurrence { range, provenance },
+            admission,
+        )?;
+        Ok(Some(id))
+    }
+
     /// Intern one exact primary AST node. Repeated requests for the same live
     /// node return the original source identity.
     pub fn intern_node(&mut self, node: Node<'_>) -> SourceOccurrenceId {
@@ -352,6 +475,14 @@ impl<'source> PrimarySourceFactCollector<'source> {
         id
     }
 
+    pub fn try_intern_node(&mut self, node: Node<'_>) -> Option<SourceOccurrenceId> {
+        if let Some(id) = self.primary_by_node.get(&node.id()).copied() {
+            return Some(id);
+        }
+        SourceOccurrenceId::try_from_index(self.occurrences.len()).ok()?;
+        Some(self.intern_node(node))
+    }
+
     /// Register a live fragment node before ordinary role extraction touches
     /// it. The same AST identity is reused, with Embedded provenance.
     pub fn intern_embedded_node(&mut self, node: Node<'_>) -> SourceOccurrenceId {
@@ -361,6 +492,14 @@ impl<'source> PrimarySourceFactCollector<'source> {
         let id = self.intern_embedded(node_range(node));
         assert!(self.primary_by_node.insert(node.id(), id).is_none());
         id
+    }
+
+    pub fn try_intern_embedded_node(&mut self, node: Node<'_>) -> Option<SourceOccurrenceId> {
+        if let Some(id) = self.primary_by_node.get(&node.id()).copied() {
+            return Some(id);
+        }
+        SourceOccurrenceId::try_from_index(self.occurrences.len()).ok()?;
+        Some(self.intern_embedded_node(node))
     }
 
     /// Declare one exact primary AST node and its optional name-token node.
@@ -412,6 +551,11 @@ impl<'source> PrimarySourceFactCollector<'source> {
 
     pub fn intern_embedded(&mut self, range: Range) -> SourceOccurrenceId {
         self.intern_subspan(range, SourceOccurrenceProvenance::Embedded)
+    }
+
+    pub fn try_intern_embedded(&mut self, range: Range) -> Option<SourceOccurrenceId> {
+        SourceOccurrenceId::try_from_index(self.occurrences.len()).ok()?;
+        Some(self.intern_embedded(range))
     }
 
     /// Link a declaration interpretation to its whole-source occurrence and
@@ -559,6 +703,23 @@ impl SourceOccurrenceSink for PrimarySourceFactCollector<'_> {
         PrimarySourceFactCollector::intern_node(self, node)
     }
 
+    fn try_intern_node(&mut self, node: Node<'_>) -> Option<SourceOccurrenceId> {
+        PrimarySourceFactCollector::try_intern_node(self, node)
+    }
+
+    fn try_intern_node_admitted(
+        &mut self,
+        node: Node<'_>,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Option<SourceOccurrenceId>, crate::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        self.try_intern_node_with_admission(
+            node,
+            SourceOccurrenceProvenance::PrimaryNode,
+            admission,
+        )
+    }
+
     fn intern_subspan_bytes(
         &mut self,
         start_byte: usize,
@@ -566,5 +727,29 @@ impl SourceOccurrenceSink for PrimarySourceFactCollector<'_> {
         provenance: SourceOccurrenceProvenance,
     ) -> SourceOccurrenceId {
         PrimarySourceFactCollector::intern_subspan_bytes(self, start_byte, end_byte, provenance)
+    }
+
+    fn try_intern_subspan_bytes(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        provenance: SourceOccurrenceProvenance,
+    ) -> Option<SourceOccurrenceId> {
+        SourceOccurrenceId::try_from_index(self.occurrences.len()).ok()?;
+        Some(PrimarySourceFactCollector::intern_subspan_bytes(
+            self, start_byte, end_byte, provenance,
+        ))
+    }
+
+    fn try_intern_subspan_bytes_admitted(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        provenance: SourceOccurrenceProvenance,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Option<SourceOccurrenceId>, crate::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        let range = self.range_for_bytes(start_byte, end_byte);
+        self.try_intern_range_with_admission(range, provenance, admission)
     }
 }

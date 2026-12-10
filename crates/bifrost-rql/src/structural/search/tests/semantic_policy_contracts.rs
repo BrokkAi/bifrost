@@ -143,6 +143,7 @@ fn procedure_source_owner_requires_unique_named_certified_owner() {
             .map(|(id, node)| {
                 let seed = SeedMatch {
                     language: Language::Rust,
+                    native_producer: None,
                     file: file.clone(),
                     facts: Arc::clone(&facts),
                     fact_match: FactMatch {
@@ -209,6 +210,7 @@ fn procedure_source_owner_certification_honors_work_and_live_cancellation() {
         .unwrap() as u32;
     let seed = SeedMatch {
         language: Language::Rust,
+        native_producer: None,
         file: file.clone(),
         facts: Arc::clone(&facts),
         fact_match: FactMatch {

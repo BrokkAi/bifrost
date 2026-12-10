@@ -82,6 +82,50 @@ pub struct RustCargoConfigDocument {
 
 // Configuration can contain tokens and proxy credentials. Even diagnostic
 // Debug formatting must not expose parsed values or content.
+fn retained_toml_table(table: &toml::Table) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    let slots = allocation_size(table.len().saturating_mul(
+        std::mem::size_of::<String>()
+            + std::mem::size_of::<toml::Value>()
+            + 4 * std::mem::size_of::<usize>(),
+    ));
+    table.iter().fold(slots, |total, (key, value)| {
+        total
+            .saturating_add(allocation_size(key.capacity()))
+            .saturating_add(retained_toml_value(value))
+    })
+}
+
+fn retained_toml_value(value: &toml::Value) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    use brokk_bifrost_core::hash::allocated_vec_slot_bytes;
+    match value {
+        toml::Value::String(value) => allocation_size(value.capacity()),
+        toml::Value::Array(values) => values
+            .iter()
+            .fold(allocated_vec_slot_bytes(values), |total, value| {
+                total.saturating_add(retained_toml_value(value))
+            }),
+        toml::Value::Table(table) => retained_toml_table(table),
+        toml::Value::Integer(_)
+        | toml::Value::Float(_)
+        | toml::Value::Boolean(_)
+        | toml::Value::Datetime(_) => 0,
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RustCargoConfigDocument {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(retained_toml_table(&self.value))
+            .saturating_add(
+                self.included
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of_val(&self.included)),
+            )
+    }
+}
+
 impl std::fmt::Debug for RustCargoConfigDocument {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -191,7 +235,7 @@ impl RustCargoConfigDocument {
     }
 
     /// Digest of the settings this module reads: `[patch]`, `build.target`,
-    /// `paths`, `build.rustflags`, each `target.<key>.rustflags`, and raw
+    /// `paths`, `replace`, `source`, `build.rustflags`, each `target.<key>.rustflags`, and raw
     /// `unstable` input when present. An absent unstable key keeps the existing
     /// encoding exactly; ordinary aliases/net/linker edits retain this digest.
     pub fn topology_digest(&self) -> [u8; 32] {
@@ -229,6 +273,11 @@ impl RustCargoConfigDocument {
         }
         if let Some(paths) = self.value.get("paths") {
             read.insert("paths".to_string(), paths.clone());
+        }
+        for key in ["replace", "source"] {
+            if let Some(value) = self.value.get(key) {
+                read.insert(key.to_owned(), value.clone());
+            }
         }
         let build = ["target", "rustflags"]
             .into_iter()
@@ -458,6 +507,13 @@ fn string_or_array(value: &toml::Value) -> bool {
 // flags, external-crate overrides (--extern/-L), or a replaced sysroot cannot
 // certify the selected toolchain artifact. rustc documents external crate
 // selection at https://doc.rust-lang.org/rustc/command-line-arguments.html.
+fn rustflag_changes_target_or_sysroot(argument: &str) -> bool {
+    argument == "--target"
+        || argument.starts_with("--target=")
+        || argument == "--sysroot"
+        || argument.starts_with("--sysroot=")
+}
+
 fn classified_rustflags(value: &toml::Value) -> bool {
     if !string_or_array(value) {
         return false;
@@ -465,8 +521,11 @@ fn classified_rustflags(value: &toml::Value) -> bool {
     let flags = rustflags(Some(value.clone()));
     let mut arguments = flags.iter();
     while let Some(argument) = arguments.next() {
-        if argument == "--sysroot"
-            || argument.starts_with("--sysroot=")
+        if argument.starts_with("-Z") {
+            // Nightly flags are open-ended and may affect name resolution.
+            return false;
+        }
+        if rustflag_changes_target_or_sysroot(argument)
             || argument == "--extern"
             || argument.starts_with("--extern=")
             || argument.starts_with("-L")
@@ -580,6 +639,431 @@ pub(crate) struct RustCargoConfigPatch {
     pub(crate) name: String,
     pub(crate) entry: toml::Table,
     pub(crate) base: PathBuf,
+    /// True only when the effective `path` field comes from a selected layer.
+    pub(crate) path_selected: bool,
+}
+
+impl RustCargoConfigPatch {
+    pub(crate) fn path_unproved(&self) -> bool {
+        !self.path_selected || self.entry.contains_key("git")
+    }
+}
+
+/// Normalized once per declared source; opaque names cannot be compared with
+/// different sources without acquiring the registry mapping.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PatchSourceKey {
+    Url(String),
+    Opaque(String),
+}
+
+pub(crate) fn patch_source_key(source: &str) -> PatchSourceKey {
+    let source = if source == "crates-io" {
+        "https://github.com/rust-lang/crates.io-index"
+    } else {
+        source
+    };
+    match url::Url::parse(source) {
+        Ok(url) => PatchSourceKey::Url(url.into()),
+        Err(_) => PatchSourceKey::Opaque(source.to_owned()),
+    }
+}
+
+#[derive(Default)]
+struct IndexedPatchSource {
+    patches: Vec<RustCargoConfigPatch>,
+    names: std::collections::BTreeMap<String, usize>,
+    unclassifiable: bool,
+}
+
+/// Configuration patches grouped once for a single invocation. Entries retain
+/// their first-seen order while field merges retain configuration layer order.
+#[derive(Default)]
+pub(crate) struct RustCargoPatchIndex {
+    sources: std::collections::BTreeMap<PatchSourceKey, IndexedPatchSource>,
+    opaque_sources: usize,
+    malformed_table: bool,
+    unresolved_external: bool,
+}
+
+/// Local patch candidates and the reasons their selection is incomplete.
+pub(crate) struct RustCargoLocalPatchCandidates {
+    /// The boolean marks a candidate whose selection is uncertain.
+    pub(crate) directories: Vec<(PathBuf, bool)>,
+    pub(crate) incomplete: Option<String>,
+    pub(crate) unknown_path_base: bool,
+}
+
+impl RustCargoPatchIndex {
+    pub(crate) fn uncertain(&self, key: &PatchSourceKey) -> bool {
+        let own = self.sources.get(key);
+        self.malformed_table
+            || self.unresolved_external
+            || own.is_some_and(|source| source.unclassifiable)
+            || self.opaque_sources
+                > usize::from(matches!(key, PatchSourceKey::Opaque(_)) && own.is_some())
+            || (matches!(key, PatchSourceKey::Opaque(_))
+                && self.sources.len() > usize::from(own.is_some()))
+    }
+
+    pub(crate) fn contains(&self, key: &PatchSourceKey, name: &str) -> bool {
+        self.sources
+            .get(key)
+            .is_some_and(|source| source.names.contains_key(name))
+    }
+
+    pub(crate) fn patches(
+        &self,
+        key: &PatchSourceKey,
+    ) -> impl Iterator<Item = &RustCargoConfigPatch> {
+        self.sources
+            .get(key)
+            .into_iter()
+            .flat_map(|source| &source.patches)
+    }
+
+    pub(crate) fn local_directories<E>(
+        &self,
+        project_root: &Path,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<RustCargoLocalPatchCandidates, E> {
+        let mut incomplete = self
+            .malformed_table
+            .then(|| "unclassifiable Cargo patch table".to_owned());
+        let mut result = Vec::new();
+        let mut unknown_path_base = false;
+        for (key, source) in &self.sources {
+            check()?;
+            let uncertain = self.uncertain(key);
+            if uncertain {
+                incomplete.get_or_insert_with(|| "unclassifiable Cargo patch entry".to_owned());
+            }
+            for patch in &source.patches {
+                check()?;
+                for _ in patch.entry.keys() {
+                    check()?;
+                }
+                if !cargo_dependency_table_fields_known(&patch.entry) {
+                    incomplete.get_or_insert_with(|| "unclassified Cargo patch entry".to_owned());
+                }
+                if crate::cargo_routes::cargo_path_table_base_unknown(&patch.entry) {
+                    unknown_path_base = true;
+                    continue;
+                }
+                if let Some(path) = patch.entry.get("path") {
+                    if patch.path_unproved() {
+                        unknown_path_base = true;
+                        continue;
+                    }
+                    let Some(path) = path.as_str() else {
+                        incomplete.get_or_insert_with(|| "invalid Cargo patch path".to_owned());
+                        continue;
+                    };
+                    if let Some(path) = crate::cargo_routes::cargo_selected_path(
+                        project_root,
+                        &patch.base,
+                        Path::new(path),
+                    ) {
+                        result.push((path, uncertain));
+                    } else {
+                        incomplete
+                            .get_or_insert_with(|| "Cargo patch path escapes selection".to_owned());
+                    }
+                }
+            }
+        }
+        Ok(RustCargoLocalPatchCandidates {
+            directories: result,
+            incomplete,
+            unknown_path_base,
+        })
+    }
+}
+
+/// Unknown dependency keys may change local resolution (for example the
+/// unstable `base` path-bases key), so closure proofs cannot ignore them.
+pub(crate) fn cargo_dependency_fields_known(value: &toml::Value) -> bool {
+    value.is_str()
+        || value
+            .as_table()
+            .is_some_and(cargo_dependency_table_fields_known)
+}
+
+fn cargo_dependency_table_fields_known(table: &toml::Table) -> bool {
+    table.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "version"
+                | "registry"
+                | "registry-index"
+                | "git"
+                | "branch"
+                | "tag"
+                | "rev"
+                | "path"
+                | "package"
+                | "optional"
+                | "default-features"
+                | "default_features"
+                | "features"
+                | "workspace"
+                | "artifact"
+                | "lib"
+                | "target"
+                | "public"
+        )
+    })
+}
+
+/// Cargo gives the crates.io shorthand and its index URL one source identity.
+/// Cargo compares parsed patch URLs, including paths, query and fragment.
+/// Named or unparseable sources stay uncertain rather than excluding a candidate.
+fn same_patch_source_key(left: &PatchSourceKey, right: &PatchSourceKey) -> Option<bool> {
+    match (left, right) {
+        (PatchSourceKey::Url(left), PatchSourceKey::Url(right)) => Some(left == right),
+        (PatchSourceKey::Opaque(left), PatchSourceKey::Opaque(right)) if left == right => {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn same_patch_source(left: &str, right: &str) -> Option<bool> {
+    same_patch_source_key(&patch_source_key(left), &patch_source_key(right))
+}
+
+/// Manifest patch tables differ from layered configuration: after Cargo parses
+/// them in raw-key order, a later source alias replaces the entire prior table.
+/// Keep the original raw key so the result does not depend on TOML map order.
+#[derive(Default)]
+pub(crate) struct RustCargoManifestPatchIndex<'a> {
+    sources: std::collections::BTreeMap<PatchSourceKey, (&'a str, &'a toml::Value)>,
+    opaque_sources: usize,
+    malformed: bool,
+    preparse_incomplete: bool,
+    pub(crate) unknown_path_base: bool,
+}
+
+impl<'a> RustCargoManifestPatchIndex<'a> {
+    pub(crate) fn new<E>(
+        patch: Option<&'a toml::Value>,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut index = Self::default();
+        let Some(patch) = patch else { return Ok(index) };
+        let Some(sources) = patch.as_table() else {
+            index.malformed = true;
+            return Ok(index);
+        };
+        for (raw, entries) in sources {
+            check()?;
+            // Cargo parses entries, including path bases, before it replaces
+            // aliases. Retain those gaps even for a discarded table.
+            if let Some(entries) = entries.as_table() {
+                for entry in entries.values() {
+                    check()?;
+                    if let Some(table) = entry.as_table() {
+                        for _ in table.keys() {
+                            check()?;
+                        }
+                        if table.get("package").is_some_and(|value| !value.is_str()) {
+                            index.preparse_incomplete = true;
+                        }
+                        if crate::cargo_routes::cargo_path_table_base_unknown(table) {
+                            index.unknown_path_base = true;
+                        }
+                    } else if !entry.is_str() {
+                        index.preparse_incomplete = true;
+                    }
+                }
+            } else {
+                index.preparse_incomplete = true;
+            }
+            let key = patch_source_key(raw);
+            if !index.sources.contains_key(&key) && matches!(&key, PatchSourceKey::Opaque(_)) {
+                index.opaque_sources += 1;
+            }
+            match index.sources.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((raw, entries));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if raw.as_str() > slot.get().0 {
+                        slot.insert((raw, entries));
+                    }
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    pub(crate) fn sources(&self) -> impl Iterator<Item = (&PatchSourceKey, &'a toml::Value)> + '_ {
+        self.sources.iter().map(|(key, (_, value))| (key, *value))
+    }
+
+    pub(crate) fn get(&self, key: &PatchSourceKey) -> Option<&'a toml::Value> {
+        self.sources.get(key).map(|(_, value)| *value)
+    }
+
+    pub(crate) fn uncertain(&self, key: &PatchSourceKey) -> bool {
+        let own = self.sources.contains_key(key);
+        self.malformed
+            || self.preparse_incomplete
+            || self.unknown_path_base
+            || self.opaque_sources > usize::from(matches!(key, PatchSourceKey::Opaque(_)) && own)
+            || (matches!(key, PatchSourceKey::Opaque(_)) && self.sources.len() > usize::from(own))
+    }
+
+    pub(crate) fn unclassifiable(&self, key: &PatchSourceKey) -> bool {
+        self.uncertain(key)
+            || self.get(key).is_some_and(|entries| {
+                entries.as_table().is_none_or(|entries| {
+                    entries.values().any(|entry| {
+                        entry.as_table().is_none_or(|table| {
+                            table.get("package").is_some_and(|value| !value.is_str())
+                        })
+                    })
+                })
+            })
+    }
+
+    pub(crate) fn malformed(&self) -> bool {
+        self.malformed || self.preparse_incomplete
+    }
+}
+
+/// Select one manifest source without building the all-sources index on every
+/// dependency lookup. Only matching aliases need entry-level inspection.
+pub(crate) struct RustCargoManifestPatchSelection<'a> {
+    pub(crate) entries: Option<&'a toml::Value>,
+    uncertain: bool,
+}
+
+impl<'a> RustCargoManifestPatchSelection<'a> {
+    pub(crate) fn new(patch: Option<&'a toml::Value>, source: &str) -> Self {
+        let mut selected = Self {
+            entries: None,
+            uncertain: false,
+        };
+        let Some(patch) = patch else { return selected };
+        let Some(sources) = patch.as_table() else {
+            selected.uncertain = true;
+            return selected;
+        };
+        let wanted = patch_source_key(source);
+        let mut winner: Option<&str> = None;
+        for (raw, entries) in sources {
+            match same_patch_source_key(&wanted, &patch_source_key(raw)) {
+                Some(false) => continue,
+                None => {
+                    selected.uncertain = true;
+                    continue;
+                }
+                Some(true) => {}
+            }
+            if let Some(entries) = entries.as_table() {
+                for entry in entries.values() {
+                    if let Some(table) = entry.as_table() {
+                        selected.uncertain |=
+                            table.get("package").is_some_and(|value| !value.is_str())
+                                || crate::cargo_routes::cargo_path_table_base_unknown(table);
+                    } else if !entry.is_str() {
+                        selected.uncertain = true;
+                    }
+                }
+            } else {
+                selected.uncertain = true;
+            }
+            if winner.is_none_or(|old| raw.as_str() > old) {
+                winner = Some(raw);
+                selected.entries = Some(entries);
+            }
+        }
+        selected
+    }
+
+    pub(crate) fn unclassifiable(&self) -> bool {
+        self.uncertain
+            || self.entries.is_some_and(|entries| {
+                entries.as_table().is_none_or(|entries| {
+                    entries.values().any(|entry| {
+                        entry.as_table().is_none_or(|table| {
+                            table.get("package").is_some_and(|value| !value.is_str())
+                        })
+                    })
+                })
+            })
+    }
+}
+
+pub(crate) fn unclassifiable_patch_entries(patch: Option<&toml::Value>, source: &str) -> bool {
+    let Some(patch) = patch else { return false };
+    let Some(sources) = patch.as_table() else {
+        return true;
+    };
+    sources.iter().any(
+        |(candidate, entries)| match same_patch_source(source, candidate) {
+            Some(false) => false,
+            None => true,
+            Some(true) => entries.as_table().is_none_or(|entries| {
+                entries.values().any(|entry| {
+                    entry.as_table().is_none_or(|table| {
+                        table
+                            .get("package")
+                            .is_some_and(|package| !package.is_str())
+                    })
+                })
+            }),
+        },
+    )
+}
+
+/// Recorded inputs that prevent the standard-root proof from closing.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RustStandardRootConfigGap {
+    ExternalConfigurationNotModeled {
+        label: String,
+        sha256: [u8; 32],
+        bytes: u64,
+    },
+    MalformedConfiguration(String),
+    ProfileRustflags,
+    /// rustc can expand an argument file the certificate has not acquired.
+    RustcArgumentFile,
+    /// A rustc flag can inject crate-level attributes.
+    RustcCrateAttribute,
+    /// A rebuilt standard library does not prove the shipped sysroot identity.
+    BuildStd,
+    /// The configured target is custom, invalid, or otherwise unknown.
+    UnknownTarget,
+    RustcWrapper,
+    RustcWorkspaceWrapper,
+    Rustc,
+    PathsOverride,
+    SourceReplacement,
+    Replace,
+    /// A selected Cargo package-table alias whose role discovery cannot model.
+    UnmodeledProjectManifest(String),
+    /// Cargo accepts legacy dependency syntax which discovery does not model.
+    LegacyDependencySyntax(String),
+    /// A selected invocation-directory configuration was not evaluated.
+    UnevaluatedInvocationConfiguration(String),
+    /// A target edition cannot be shown to agree with the package edition.
+    UnprovableTargetEdition(String),
+    UnclassifiedConfiguration,
+}
+
+pub(crate) fn profile_has_rustflags(value: &toml::Value) -> bool {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        if let Some(table) = value.as_table() {
+            if table.contains_key("rustflags") {
+                return true;
+            }
+            pending.extend(table.values());
+        }
+    }
+    false
 }
 
 /// The Cargo configuration files of one workspace, keyed by the directory
@@ -591,7 +1075,53 @@ pub struct RustCargoConfiguration {
     acquisition_complete: bool,
     unclassified_inputs: bool,
     recorded: Option<acquired::RustCargoAcquiredConfigView>,
+    shared_reads: Option<acquired::SharedRustCargoConfigReads>,
     recorded_layers: std::collections::BTreeMap<PathBuf, Vec<(PathBuf, RustCargoConfigDocument)>>,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RustCargoConfiguration {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::hash::{allocated_table_slot_bytes, btree_map_slot_bytes};
+        let files =
+            allocated_table_slot_bytes::<(PathBuf, RustCargoConfigDocument)>(self.files.capacity())
+                .saturating_add(
+                    self.files
+                        .iter()
+                        .map(|(path, doc)| {
+                            allocation_size(path.capacity()).saturating_add(
+                                doc.retained_bytes()
+                                    .saturating_sub(std::mem::size_of_val(doc)),
+                            )
+                        })
+                        .sum::<usize>(),
+                );
+        let layers = self
+            .base_layers
+            .retained_bytes()
+            .saturating_sub(std::mem::size_of_val(&self.base_layers));
+        let recorded = self.recorded.as_ref().map_or(0, |view| {
+            view.retained_bytes()
+                .saturating_sub(std::mem::size_of_val(view))
+        });
+        let recorded_layers = btree_map_slot_bytes(&self.recorded_layers).saturating_add(
+            self.recorded_layers
+                .iter()
+                .map(|(path, layers)| {
+                    allocation_size(path.capacity()).saturating_add(
+                        layers
+                            .retained_bytes()
+                            .saturating_sub(std::mem::size_of_val(layers)),
+                    )
+                })
+                .sum::<usize>(),
+        );
+        std::mem::size_of::<Self>()
+            .saturating_add(files)
+            .saturating_add(layers)
+            .saturating_add(recorded)
+            .saturating_add(recorded_layers)
+    }
 }
 
 impl std::fmt::Debug for RustCargoConfiguration {
@@ -604,6 +1134,23 @@ impl std::fmt::Debug for RustCargoConfiguration {
             .field("unclassified_inputs", &self.unclassified_inputs)
             .finish_non_exhaustive()
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static STANDARD_ROOT_PROJECTION_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn standard_root_projection_computations(reset: bool) -> usize {
+    STANDARD_ROOT_PROJECTION_COMPUTATIONS.with(|count| {
+        let value = count.get();
+        if reset {
+            count.set(0);
+        }
+        value
+    })
 }
 
 impl RustCargoConfiguration {
@@ -621,6 +1168,234 @@ impl RustCargoConfiguration {
         self
     }
 
+    /// Exact extern flags found in reconstructed local layers. An owner may
+    /// be incomplete precisely because these flags are present, so its
+    /// fail-closed boolean alone cannot attribute the reason.
+    pub fn standard_root_recorded_extern_rustflags(&self, directory: &Path) -> bool {
+        self.levels(directory).iter().any(|(_, document)| {
+            document
+                .build("rustflags")
+                .into_iter()
+                .chain(document.target_rustflags().map(|(_, flags)| flags))
+                .any(|flags| rustflags_have_extern(&rustflags(Some(flags.clone()))))
+        }) || self
+            .recorded
+            .as_ref()
+            .and_then(|view| view.owner(directory))
+            .is_some_and(|owner| owner.complete && owner.has_extern_flags)
+    }
+
+    /// A recorded, complete configuration for unit tests of consumers that
+    /// require an acquired owner (no files, no gaps).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_test_recorded(directory: &Path) -> Self {
+        use crate::cargo_config::acquired::{
+            RustCargoAcquiredConfigView, RustCargoConfigOwnerFacts,
+        };
+        let owner = RustCargoConfigOwnerFacts {
+            workspace: directory.to_path_buf(),
+            targets: Vec::new(),
+            target_configured: false,
+            target_defining: Vec::new(),
+            target_unsupported: false,
+            build_mode: RustStdlibBuildMode::Prebuilt,
+            cfg_atoms: BTreeSet::new(),
+            host_cfg_atoms: BTreeSet::new(),
+            has_extern_flags: false,
+            source_effect: RustCargoConfigSourceEffect::Preserves,
+            complete: true,
+            external_source_unresolved: false,
+            local_layers: Vec::new(),
+        };
+        let view = RustCargoAcquiredConfigView {
+            host_triple: String::new(),
+            owners: [(directory.to_path_buf(), owner)].into_iter().collect(),
+            local_inputs: std::collections::BTreeMap::new(),
+            reads: Vec::new(),
+            complete: true,
+        };
+        Self::from_acquired_view(&view, std::iter::empty())
+    }
+
+    /// Identity of the reconstructed recorded rows, including external absence.
+    pub fn standard_root_read_projection(&self) -> Option<[u8; 32]> {
+        self.recorded.as_ref().map(|view| {
+            #[cfg(any(test, feature = "test-support"))]
+            STANDARD_ROOT_PROJECTION_COMPUTATIONS.with(|count| count.set(count.get() + 1));
+            view.digest_with_reads(self.recorded_reads(view))
+        })
+    }
+
+    fn recorded_reads<'a>(
+        &'a self,
+        view: &'a acquired::RustCargoAcquiredConfigView,
+    ) -> &'a [acquired::RustCargoConfigRead] {
+        self.shared_reads
+            .as_deref()
+            .map_or(view.reads.as_slice(), |reads| reads.as_slice())
+    }
+
+    /// Configuration for the build as configured by recorded inputs. Process
+    /// RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, RUSTC_WRAPPER, and uncaptured
+    /// command-line `--config` or `-Z` overrides are outside this certificate.
+    /// The modeled build invokes Cargo at the workspace root or a member-package
+    /// directory. Other invocation directories and ignored member configuration
+    /// outside the selection are outside the claim.
+    /// `None` means acquisition failed.
+    pub fn standard_root_gaps(&self, directory: &Path) -> Option<Vec<RustStandardRootConfigGap>> {
+        use RustStandardRootConfigGap as Gap;
+        use acquired::{RustCargoConfigReadFailure as Failure, RustCargoConfigReadState as State};
+        let view = self.recorded.as_ref()?;
+        let owner = view.owner(directory)?;
+        let reads = self.recorded_reads(view);
+        let mut gaps = Vec::new();
+        let mut malformed = false;
+        for read in reads {
+            match &read.state {
+                State::Unavailable {
+                    reason: Failure::Malformed | Failure::Unclassifiable,
+                } => {
+                    // A malformed acquired document is content; a failed
+                    // snapshot/hash read has no corresponding File and is an
+                    // operational refusal even when it shares this reason.
+                    if !reads.iter().any(|candidate| {
+                        candidate.label == read.label
+                            && matches!(&candidate.state, State::File { .. })
+                    }) {
+                        return None;
+                    }
+                    malformed = true;
+                    gaps.push(Gap::MalformedConfiguration(read.label.clone()));
+                }
+                State::Unavailable { .. } => return None,
+                State::File { sha256, bytes }
+                    if read.label.starts_with("cargo-home/")
+                        || read.label.starts_with("ancestor[") =>
+                {
+                    gaps.push(Gap::ExternalConfigurationNotModeled {
+                        label: read.label.clone(),
+                        sha256: *sha256,
+                        bytes: *bytes,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !view.complete && !malformed {
+            return None;
+        }
+        if owner.build_mode == RustStdlibBuildMode::BuildStd {
+            gaps.push(Gap::BuildStd);
+        }
+        if owner.target_unsupported || (owner.target_configured && owner.targets.is_empty()) {
+            gaps.push(Gap::UnknownTarget);
+        }
+        for (_, document) in self.levels(directory) {
+            if document
+                .build("rustflags")
+                .into_iter()
+                .chain(document.target_rustflags().map(|(_, flags)| flags))
+                .any(|flags| {
+                    rustflags(Some(flags.clone()))
+                        .iter()
+                        .any(|argument| rustflag_changes_target_or_sysroot(argument))
+                })
+            {
+                gaps.push(Gap::UnknownTarget);
+            }
+            if document
+                .build("rustflags")
+                .into_iter()
+                .chain(document.target_rustflags().map(|(_, flags)| flags))
+                .any(|flags| {
+                    rustflags(Some(flags.clone()))
+                        .iter()
+                        .any(|flag| flag.starts_with('@'))
+                })
+            {
+                gaps.push(Gap::RustcArgumentFile);
+            }
+            if document
+                .build("rustflags")
+                .into_iter()
+                .chain(document.target_rustflags().map(|(_, flags)| flags))
+                .any(|flags| {
+                    let flags = rustflags(Some(flags.clone()));
+                    flags.iter().enumerate().any(|(i, flag)| {
+                        flag.starts_with("-Zcrate-attr")
+                            || (flag == "-Z"
+                                && flags
+                                    .get(i + 1)
+                                    .is_some_and(|value| value.starts_with("crate-attr")))
+                    })
+                })
+            {
+                gaps.push(Gap::RustcCrateAttribute);
+            }
+            if document
+                .build("rustflags")
+                .into_iter()
+                .chain(document.target_rustflags().map(|(_, flags)| flags))
+                .any(|flags| {
+                    let flags = rustflags(Some(flags.clone()));
+                    flags.iter().enumerate().any(|(i, flag)| {
+                        flag.starts_with("-Z")
+                            && !flag.starts_with("-Zcrate-attr")
+                            && !(flag == "-Z"
+                                && flags
+                                    .get(i + 1)
+                                    .is_some_and(|value| value.starts_with("crate-attr")))
+                    })
+                })
+            {
+                gaps.push(Gap::UnclassifiedConfiguration);
+            }
+            if document
+                .value
+                .get("profile")
+                .is_some_and(profile_has_rustflags)
+            {
+                gaps.push(Gap::ProfileRustflags);
+            }
+            for (key, gap) in [
+                ("rustc-wrapper", Gap::RustcWrapper),
+                ("rustc-workspace-wrapper", Gap::RustcWorkspaceWrapper),
+                ("rustc", Gap::Rustc),
+            ] {
+                if document.build(key).is_some() {
+                    gaps.push(gap);
+                }
+            }
+            if document.value.contains_key("paths") {
+                gaps.push(Gap::PathsOverride);
+            }
+            // Source definitions and replacements are not part of the
+            // selected manifest link chain.
+            if document.value.contains_key("source") {
+                gaps.push(Gap::SourceReplacement);
+            }
+            if document.value.contains_key("replace") {
+                gaps.push(Gap::Replace);
+            }
+        }
+        if !owner.complete && gaps.is_empty() {
+            gaps.push(Gap::UnclassifiedConfiguration);
+        }
+        Some(gaps)
+    }
+
+    /// Acquired selected paths whose local configuration was evaluated for this root.
+    pub fn standard_root_local_layers(
+        &self,
+        directory: &Path,
+    ) -> Option<&[acquired::RustCargoLocalLayerRef]> {
+        self.recorded
+            .as_ref()?
+            .owner(directory)
+            .map(|owner| owner.local_layers.as_slice())
+    }
+
     /// Complete means both the acquisition boundary and every applicable
     /// included document are established and interpretable.
     pub fn acquisition_is_complete(&self, directory: &Path) -> bool {
@@ -632,6 +1407,43 @@ impl RustCargoConfiguration {
             && self.levels(directory).iter().all(|(_, document)| {
                 document.source_effect() != RustCargoConfigSourceEffect::Unknown
             })
+    }
+
+    /// Cargo resolves the dependency graph before rustc consumes rustflags.
+    /// The closure includes all optional, dev, build and target-specific local
+    /// edges, including those enabled by `--cfg`. If it ever prunes by cfg,
+    /// flags must become a topology input again. This weaker fact never
+    /// establishes the standard-root certificate itself.
+    pub fn reaching_closure_flags_only_unclassified(&self, directory: &Path) -> bool {
+        let Some(view) = &self.recorded else {
+            return false;
+        };
+        if !view.complete || view.owner(directory).is_none() {
+            return false;
+        }
+        self.levels(directory).iter().all(|(_, document)| {
+            let mut document = (*document).clone();
+            if let Some(build) = document
+                .value
+                .get_mut("build")
+                .and_then(toml::Value::as_table_mut)
+            {
+                build.remove("rustflags");
+            }
+            if let Some(targets) = document
+                .value
+                .get_mut("target")
+                .and_then(toml::Value::as_table_mut)
+            {
+                for target in targets
+                    .iter_mut()
+                    .filter_map(|(_, value)| value.as_table_mut())
+                {
+                    target.remove("rustflags");
+                }
+            }
+            document.source_effect() != RustCargoConfigSourceEffect::Unknown
+        })
     }
 
     /// Supply the acquisition result, not an assumption about absent files.
@@ -763,6 +1575,7 @@ impl RustCargoConfiguration {
         }
         Self {
             recorded: None,
+            shared_reads: None,
             recorded_layers: Default::default(),
             acquisition_complete: false,
             unclassified_inputs: false,
@@ -818,6 +1631,18 @@ impl RustCargoConfiguration {
             .into_iter()
             .flat_map(|view| view.owners.keys().map(PathBuf::as_path))
             .collect()
+    }
+
+    /// Unavailable or overridden sources cannot certify feature isolation.
+    pub(crate) fn may_override_feature_sources(&self, directory: &Path) -> bool {
+        !self.acquisition_is_complete(directory)
+            || self.unresolved_external_patch_sources(directory)
+            || self.levels(directory).iter().any(|(_, document)| {
+                document.value.contains_key("paths")
+                    || document.value.contains_key("replace")
+                    || document.value.contains_key("source")
+                    || document.patch().is_some()
+            })
     }
 
     /// Whether every selected configuration layer preserves a registry package's
@@ -1023,22 +1848,35 @@ impl RustCargoConfiguration {
         .collect()
     }
 
+    /// Replayed external source settings have no retained source/key details.
+    /// They may shadow any manifest patch; local snapshots cannot prove their absence.
+    pub(crate) fn unresolved_external_patch_sources(&self, directory: &Path) -> bool {
+        self.recorded.as_ref().is_some_and(|view| {
+            view.owner(directory)
+                .is_none_or(|owner| owner.external_source_unresolved)
+        })
+    }
+
+    /// Refuse patch-name proofs if a recorded entry cannot be classified.
+    pub(crate) fn has_unclassifiable_patches(&self, directory: &Path, source: &str) -> bool {
+        self.levels(directory)
+            .iter()
+            .any(|(_, document)| unclassifiable_patch_entries(document.value.get("patch"), source))
+    }
+
     /// The `[patch.<source>]` entries of the configuration Cargo reads for a
     /// build started in `directory`, each merged across the files that define
     /// it.
     pub(crate) fn patches(&self, directory: &Path, source: &str) -> Vec<RustCargoConfigPatch> {
         let mut patches = Vec::<RustCargoConfigPatch>::new();
         for (base, file) in self.levels(directory) {
-            // External source reconstruction is deliberately unresolved; a
-            // logical provenance label must never become a workspace path.
-            if !file.workspace_paths {
-                continue;
-            }
             for (name, entry) in file
                 .patch()
-                .and_then(|patch| patch.get(source))
                 .and_then(toml::Value::as_table)
                 .into_iter()
+                .flatten()
+                .filter(|(candidate, _)| same_patch_source(source, candidate) == Some(true))
+                .filter_map(|(_, entries)| entries.as_table())
                 .flatten()
             {
                 let Some(entry) = entry.as_table() else {
@@ -1051,6 +1889,7 @@ impl RustCargoConfiguration {
                             name: name.clone(),
                             entry: toml::Table::new(),
                             base: base.to_path_buf(),
+                            path_selected: false,
                         });
                         patches.len() - 1
                     }
@@ -1059,6 +1898,7 @@ impl RustCargoConfiguration {
                 for (key, value) in entry {
                     if key == "path" {
                         patch.base = base.to_path_buf();
+                        patch.path_selected = file.workspace_paths;
                     }
                     let value = merged([patch.entry.get(key), Some(value)].into_iter().flatten())
                         .expect("one value at least");
@@ -1067,6 +1907,91 @@ impl RustCargoConfiguration {
             }
         }
         patches
+    }
+
+    /// Parse and merge each source and patch entry once, retaining each path's
+    /// defining configuration directory and all source-classification gaps.
+    pub(crate) fn patch_index<E>(
+        &self,
+        directory: &Path,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<RustCargoPatchIndex, E> {
+        let mut index = RustCargoPatchIndex {
+            unresolved_external: self.unresolved_external_patch_sources(directory),
+            ..RustCargoPatchIndex::default()
+        };
+        for (base, file) in self.levels(directory) {
+            check()?;
+            let Some(value) = file.patch() else { continue };
+            let Some(sources) = value.as_table() else {
+                index.malformed_table = true;
+                continue;
+            };
+            for (source_name, entries) in sources {
+                check()?;
+                let key = patch_source_key(source_name);
+                if !index.sources.contains_key(&key) && matches!(key, PatchSourceKey::Opaque(_)) {
+                    index.opaque_sources += 1;
+                }
+                let source = index.sources.entry(key).or_default();
+                let Some(entries) = entries.as_table() else {
+                    source.unclassifiable = true;
+                    continue;
+                };
+                for (name, entry) in entries {
+                    check()?;
+                    let Some(entry) = entry.as_table() else {
+                        source.unclassifiable = true;
+                        continue;
+                    };
+                    if entry
+                        .get("package")
+                        .is_some_and(|package| !package.is_str())
+                    {
+                        source.unclassifiable = true;
+                    }
+                    let position = match source.names.get(name) {
+                        Some(position) => *position,
+                        None => {
+                            let position = source.patches.len();
+                            source.names.insert(name.clone(), position);
+                            source.patches.push(RustCargoConfigPatch {
+                                name: name.clone(),
+                                entry: toml::Table::new(),
+                                base: base.to_path_buf(),
+                                path_selected: false,
+                            });
+                            position
+                        }
+                    };
+                    let patch = &mut source.patches[position];
+                    for (key, value) in entry {
+                        check()?;
+                        if key == "path" {
+                            patch.base = base.to_path_buf();
+                            patch.path_selected = file.workspace_paths;
+                        }
+                        if let toml::Value::Array(deeper) = value {
+                            if !matches!(patch.entry.get(key), Some(toml::Value::Array(_))) {
+                                patch
+                                    .entry
+                                    .insert(key.clone(), toml::Value::Array(Vec::new()));
+                            }
+                            let Some(toml::Value::Array(items)) = patch.entry.get_mut(key) else {
+                                unreachable!("array inserted above");
+                            };
+                            for item in deeper {
+                                check()?;
+                                items.push(item.clone());
+                            }
+                        } else {
+                            patch.entry.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(index)
     }
 }
 
@@ -1120,6 +2045,27 @@ fn merged<'a>(values: impl IntoIterator<Item = &'a toml::Value>) -> Option<toml:
     })
 }
 
+/// Target keys whose absent values are false for a fully described target.
+pub(crate) const TARGET_CFG_KEYS: &[&str] = &[
+    "target_os",
+    "target_arch",
+    "target_family",
+    "target_pointer_width",
+    "target_endian",
+    "target_has_atomic",
+    "target_env",
+];
+
+/// Internal marker: a merged context no longer has a complete set for this key.
+pub(crate) fn open_target_key_marker(key: &str) -> String {
+    format!("?open {key}")
+}
+
+/// Whether a described set retains the complete values for this closed key.
+pub(crate) fn closed_key_decided(atoms: &BTreeSet<String>, key: &str) -> bool {
+    TARGET_CFG_KEYS.contains(&key) && !atoms.contains(&open_target_key_marker(key))
+}
+
 /// The cfg values of a target rustc knows, as `key = "value"` atoms with the
 /// bare `unix` and `windows` its families imply. A target rustc does not know
 /// has none.
@@ -1130,6 +2076,7 @@ fn target_cfg_atoms(target: &str) -> BTreeSet<String> {
     let TargetInfo {
         os,
         arch,
+        env,
         families,
         pointer_width,
         endian,
@@ -1147,6 +2094,10 @@ fn target_cfg_atoms(target: &str) -> BTreeSet<String> {
             os.as_ref().map_or("none", |os| os.as_str())
         ),
         format!("target_arch = {:?}", arch.as_str()),
+        format!(
+            "target_env = {:?}",
+            env.as_ref().map_or("", |env| env.as_str())
+        ),
         format!("target_pointer_width = \"{pointer_width}\""),
         format!("target_endian = {endian:?}"),
     ]);
@@ -1294,6 +2245,7 @@ fn cfg_key_predicate(predicate: &Predicate<'_>, target_atoms: &BTreeSet<String>)
         Predicate::TargetFeature(_) | Predicate::Flag(_) | Predicate::KeyValue { .. } => {
             return None;
         }
+        Predicate::Target(TargetPredicate::Env(env)) => ("target_env", env.as_str().to_string()),
         Predicate::Target(TargetPredicate::Os(os)) => ("target_os", os.as_str().to_string()),
         Predicate::Target(TargetPredicate::Arch(arch)) => {
             ("target_arch", arch.as_str().to_string())
@@ -1318,9 +2270,12 @@ fn cfg_key_predicate(predicate: &Predicate<'_>, target_atoms: &BTreeSet<String>)
         }
         Predicate::Target(_) => return None,
     };
+    debug_assert!(TARGET_CFG_KEYS.contains(&key));
     if target_atoms.contains(&format!("{key} = {value:?}")) {
         Some(true)
-    } else if crate::cfg::describes_target(|atom| target_atoms.contains(atom)) {
+    } else if crate::cfg::describes_target(|atom| target_atoms.contains(atom))
+        && closed_key_decided(target_atoms, key)
+    {
         Some(false)
     } else {
         None
@@ -1352,6 +2307,35 @@ fn cfg_flag_atom(spec: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn patch_sources_compare_cargo_url_identity() {
+        let source = "https://github.com/orgA/project";
+        for alias in [
+            "https://GITHUB.COM/orgA/project",
+            "https://github.com:443/orgA/project",
+            "https://github.com/orgA/x/../project",
+        ] {
+            assert_eq!(same_patch_source(source, alias), Some(true));
+        }
+        for different in [
+            "https://github.com/orgB/other",
+            "https://github.com/orgA/other",
+            "https://github.com/orga/PROJECT",
+            "https://github.com/orgA/project.git",
+            "https://github.com/orgA/project/",
+            "http://github.com/orgA/project",
+            "https://github.com/orgA/project?x=1",
+            "https://github.com/orgA/project#x",
+        ] {
+            assert_eq!(same_patch_source(source, different), Some(false));
+        }
+        assert_eq!(
+            same_patch_source("crates-io", "https://github.com/rust-lang/crates.io-index"),
+            Some(true)
+        );
+        assert_eq!(same_patch_source("crates-io", "private-registry"), None);
+    }
+
     fn configuration(files: &[(&str, &str)]) -> RustCargoConfiguration {
         RustCargoConfiguration::from_files(files.iter().map(|(path, source)| {
             (
@@ -1359,6 +2343,358 @@ mod tests {
                 RustCargoConfigDocument::from_source_bytes(source.as_bytes()).unwrap(),
             )
         }))
+    }
+
+    #[test]
+    fn shared_acquired_reads_preserve_answers_and_charge_until_last_config_drops() {
+        use acquired::{
+            RustCargoAcquiredConfigView, RustCargoConfigRead, RustCargoConfigReadFailure,
+            RustCargoConfigReadState, charged_rust_cargo_config_reads,
+        };
+        use brokk_bifrost_core::retention_budget::{RetainedBytes, RetentionBudget};
+
+        let budget = RetentionBudget::for_tests();
+        let mut view = RustCargoAcquiredConfigView::default();
+        view.owners.insert(
+            PathBuf::new(),
+            RustCargoConfiguration::default()
+                .with_acquisition_complete(true)
+                .acquired_owner_facts(Path::new(""), PathBuf::new(), Vec::new()),
+        );
+        let label = format!("ancestor[0]/{}", "x".repeat(4096));
+        view.reads = vec![
+            RustCargoConfigRead {
+                label: label.clone(),
+                state: RustCargoConfigReadState::File {
+                    sha256: [3; 32],
+                    bytes: 3,
+                },
+            },
+            RustCargoConfigRead {
+                label: label.clone(),
+                state: RustCargoConfigReadState::Unavailable {
+                    reason: RustCargoConfigReadFailure::Malformed,
+                },
+            },
+            RustCargoConfigRead {
+                label,
+                state: RustCargoConfigReadState::File {
+                    sha256: [4; 32],
+                    bytes: 4,
+                },
+            },
+        ];
+        let regular = RustCargoConfiguration::from_acquired_view(&view, std::iter::empty());
+        let backing = charged_rust_cargo_config_reads(&budget, view.reads.clone());
+        let charged = budget.accounted_bytes();
+        assert!(charged >= 3 * 4096);
+        let mut point_view = view.clone();
+        point_view.reads.clear();
+        let shared = RustCargoConfiguration::from_acquired_view_with_shared_reads(
+            &point_view,
+            std::iter::empty(),
+            backing.clone(),
+        );
+        assert_eq!(
+            shared.standard_root_read_projection(),
+            regular.standard_root_read_projection()
+        );
+        assert_eq!(
+            shared.standard_root_gaps(Path::new("")),
+            regular.standard_root_gaps(Path::new(""))
+        );
+        assert!(shared.retained_bytes() + 3 * 4096 < regular.retained_bytes());
+        let second = shared.clone();
+        drop(backing);
+        drop(shared);
+        assert_eq!(budget.accounted_bytes(), charged);
+        drop(second);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14438: unmodeled Cargo settings could certify a standard root"
+    )]
+    fn standard_root_configuration_refuses_recorded_unmodeled_inputs() {
+        use acquired::{
+            RustCargoAcquiredConfigView, RustCargoConfigRead, RustCargoConfigReadState,
+            RustCargoLocalInputRef, RustCargoLocalLayerRef,
+        };
+        let path = PathBuf::from(".cargo/config.toml");
+        let source =
+            "[profile.dev]\nrustflags=['--extern=core=custom']\n[build]\nrustc-wrapper='wrapper'\n";
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+        let plain =
+            configuration(&[(".cargo/config.toml", source)]).with_acquisition_complete(true);
+        let mut view = RustCargoAcquiredConfigView {
+            complete: true,
+            ..Default::default()
+        };
+        view.owners.insert(
+            PathBuf::new(),
+            plain.acquired_owner_facts(
+                Path::new(""),
+                PathBuf::new(),
+                vec![RustCargoLocalLayerRef {
+                    path: path.clone(),
+                    base: PathBuf::new(),
+                }],
+            ),
+        );
+        view.local_inputs.insert(
+            path.clone(),
+            RustCargoLocalInputRef {
+                oid,
+                present: Some(true),
+            },
+        );
+        view.reads.push(RustCargoConfigRead {
+            label: "ancestor[0]/config.toml".into(),
+            state: RustCargoConfigReadState::Absent,
+        });
+        let recorded = RustCargoConfiguration::from_acquired_view(
+            &view,
+            [(path.as_path(), oid, Some(true), source.as_bytes())],
+        );
+        let gaps = recorded.standard_root_gaps(Path::new("")).unwrap();
+        assert!(gaps.contains(&RustStandardRootConfigGap::ProfileRustflags));
+        assert!(gaps.contains(&RustStandardRootConfigGap::RustcWrapper));
+        let absent_digest = recorded.standard_root_read_projection();
+        view.reads[0].state = RustCargoConfigReadState::File {
+            sha256: [1; 32],
+            bytes: 9,
+        };
+        let present = RustCargoConfiguration::from_acquired_view(
+            &view,
+            [(path.as_path(), oid, Some(true), source.as_bytes())],
+        );
+        assert_ne!(present.standard_root_read_projection(), absent_digest);
+        assert!(
+            present
+                .standard_root_gaps(Path::new(""))
+                .unwrap()
+                .iter()
+                .any(|gap| matches!(
+                    gap,
+                    RustStandardRootConfigGap::ExternalConfigurationNotModeled { .. }
+                ))
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14438: unknown unstable rustc flags cannot establish a standard root"
+    )]
+    fn unstable_rustflags_are_unclassified() {
+        assert!(!classified_rustflags(&toml::Value::String(
+            "-Zother".into()
+        )));
+        assert!(!classified_rustflags(&toml::Value::String(
+            "-Z other".into()
+        )));
+        assert!(classified_rustflags(&toml::Value::String(
+            "-C crate-attr".into()
+        )));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14438: Cargo source and compiler overrides escaped standard-root certification"
+    )]
+    fn standard_root_classifies_other_recorded_overrides() {
+        use acquired::{
+            RustCargoAcquiredConfigView, RustCargoLocalInputRef, RustCargoLocalLayerRef,
+        };
+        for (source, expected) in [
+            (
+                "[build]\nrustflags=['--target','custom.json']",
+                RustStandardRootConfigGap::UnknownTarget,
+            ),
+            (
+                "[build]\nrustflags=['--target=custom.json']",
+                RustStandardRootConfigGap::UnknownTarget,
+            ),
+            (
+                "[build]\nrustflags=['--sysroot','custom']",
+                RustStandardRootConfigGap::UnknownTarget,
+            ),
+            (
+                "[build]\nrustflags=['--sysroot=custom']",
+                RustStandardRootConfigGap::UnknownTarget,
+            ),
+            (
+                "[target.x86_64-unknown-linux-gnu]\nrustflags=['--target','custom.json']",
+                RustStandardRootConfigGap::UnknownTarget,
+            ),
+            (
+                "[target.x86_64-unknown-linux-gnu]\nrustflags=['--target=custom.json']",
+                RustStandardRootConfigGap::UnknownTarget,
+            ),
+            (
+                "[target.x86_64-unknown-linux-gnu]\nrustflags=['--sysroot','custom']",
+                RustStandardRootConfigGap::UnknownTarget,
+            ),
+            (
+                "[target.x86_64-unknown-linux-gnu]\nrustflags=['--sysroot=custom']",
+                RustStandardRootConfigGap::UnknownTarget,
+            ),
+            (
+                "[build]\nrustflags=['-L','crate=path']",
+                RustStandardRootConfigGap::UnclassifiedConfiguration,
+            ),
+            (
+                "[build]\nrustflags=['-Lpath']",
+                RustStandardRootConfigGap::UnclassifiedConfiguration,
+            ),
+            (
+                "[build]\nrustflags=['--extern','core=path']",
+                RustStandardRootConfigGap::UnclassifiedConfiguration,
+            ),
+            (
+                "[build]\nrustflags=['--extern=core=path']",
+                RustStandardRootConfigGap::UnclassifiedConfiguration,
+            ),
+            (
+                "[target.x86_64-unknown-linux-gnu]\nrustflags=['-L','crate=path']",
+                RustStandardRootConfigGap::UnclassifiedConfiguration,
+            ),
+            (
+                "[target.x86_64-unknown-linux-gnu]\nrustflags=['-Lpath']",
+                RustStandardRootConfigGap::UnclassifiedConfiguration,
+            ),
+            (
+                "[target.x86_64-unknown-linux-gnu]\nrustflags=['--extern','core=path']",
+                RustStandardRootConfigGap::UnclassifiedConfiguration,
+            ),
+            (
+                "[target.x86_64-unknown-linux-gnu]\nrustflags=['--extern=core=path']",
+                RustStandardRootConfigGap::UnclassifiedConfiguration,
+            ),
+            (
+                "[build]\nrustflags=['@rustc.args']",
+                RustStandardRootConfigGap::RustcArgumentFile,
+            ),
+            (
+                "[build]\nrustflags='--cfg a @rustc.args'",
+                RustStandardRootConfigGap::RustcArgumentFile,
+            ),
+            (
+                "[target.'cfg(unix)']\nrustflags=['@rustc.args']",
+                RustStandardRootConfigGap::RustcArgumentFile,
+            ),
+            (
+                "[build]\nrustc-wrapper='wrapper'\nrustflags=['-Zother']",
+                RustStandardRootConfigGap::UnclassifiedConfiguration,
+            ),
+            (
+                "[build]\nrustflags=['-Zcrate-attr=no_std']",
+                RustStandardRootConfigGap::RustcCrateAttribute,
+            ),
+            (
+                "[build]\nrustflags=['-Z','crate-attr=no_core']",
+                RustStandardRootConfigGap::RustcCrateAttribute,
+            ),
+            ("paths=['vendor']", RustStandardRootConfigGap::PathsOverride),
+            (
+                "[source.crates-io]\nreplace-with='mirror'",
+                RustStandardRootConfigGap::SourceReplacement,
+            ),
+            (
+                "[build]\nrustc-workspace-wrapper='wrapper'",
+                RustStandardRootConfigGap::RustcWorkspaceWrapper,
+            ),
+            (
+                "[build]\nrustc='compiler'",
+                RustStandardRootConfigGap::Rustc,
+            ),
+            (
+                "[replace]\n'foo:1.0.0'={path='foo'}",
+                RustStandardRootConfigGap::Replace,
+            ),
+        ] {
+            let path = PathBuf::from(".cargo/config.toml");
+            let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+            let plain =
+                configuration(&[(".cargo/config.toml", source)]).with_acquisition_complete(true);
+            let mut view = RustCargoAcquiredConfigView {
+                complete: true,
+                ..Default::default()
+            };
+            view.owners.insert(
+                PathBuf::new(),
+                plain.acquired_owner_facts(
+                    Path::new(""),
+                    PathBuf::new(),
+                    vec![RustCargoLocalLayerRef {
+                        path: path.clone(),
+                        base: PathBuf::new(),
+                    }],
+                ),
+            );
+            view.local_inputs.insert(
+                path.clone(),
+                RustCargoLocalInputRef {
+                    oid,
+                    present: Some(true),
+                },
+            );
+            let config = RustCargoConfiguration::from_acquired_view(
+                &view,
+                [(path.as_path(), oid, Some(true), source.as_bytes())],
+            );
+            assert!(
+                config
+                    .standard_root_gaps(Path::new(""))
+                    .unwrap()
+                    .contains(&expected),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14438: malformed acquired bytes and failed acquisition have different proof causes"
+    )]
+    fn standard_root_distinguishes_malformed_bytes_from_failed_acquisition() {
+        use acquired::{
+            RustCargoAcquiredConfigView, RustCargoConfigRead, RustCargoConfigReadFailure,
+            RustCargoConfigReadState,
+        };
+        let mut view = RustCargoAcquiredConfigView::default();
+        view.owners.insert(
+            PathBuf::new(),
+            RustCargoConfiguration::default()
+                .with_acquisition_complete(true)
+                .acquired_owner_facts(Path::new(""), PathBuf::new(), Vec::new()),
+        );
+        view.reads.push(RustCargoConfigRead {
+            label: "workspace/.cargo/config.toml".into(),
+            state: RustCargoConfigReadState::Unavailable {
+                reason: RustCargoConfigReadFailure::Malformed,
+            },
+        });
+        let failed = RustCargoConfiguration::from_acquired_view(&view, std::iter::empty());
+        assert!(failed.standard_root_gaps(Path::new("")).is_none());
+        view.reads.insert(
+            0,
+            RustCargoConfigRead {
+                label: "workspace/.cargo/config.toml".into(),
+                state: RustCargoConfigReadState::File {
+                    sha256: [3; 32],
+                    bytes: 3,
+                },
+            },
+        );
+        let malformed = RustCargoConfiguration::from_acquired_view(&view, std::iter::empty());
+        assert!(
+            malformed
+                .standard_root_gaps(Path::new(""))
+                .unwrap()
+                .iter()
+                .any(|gap| matches!(gap, RustStandardRootConfigGap::MalformedConfiguration(_)))
+        );
     }
 
     fn digest(source: &str) -> [u8; 32] {
@@ -1558,11 +2894,10 @@ mod tests {
         );
         let atoms = configuration.cfg_atoms(Path::new("nested"));
         assert!(atoms.contains("home") && atoms.contains("local"));
-        assert!(
-            configuration
-                .patches(Path::new("nested"), "crates-io")
-                .is_empty()
-        );
+        let patches = configuration.patches(Path::new("nested"), "crates-io");
+        assert_eq!(patches.len(), 1);
+        assert!(!patches[0].path_selected);
+        assert_eq!(patches[0].name, "widget");
     }
 
     #[test]
@@ -1698,6 +3033,7 @@ mod tests {
         let expected = [
             "windows",
             "target_os = \"windows\"",
+            "target_env = \"msvc\"",
             "target_arch = \"x86_64\"",
             "target_family = \"windows\"",
             "target_pointer_width = \"64\"",
@@ -1730,6 +3066,236 @@ mod tests {
             !bare_metal
                 .iter()
                 .any(|atom| atom.starts_with("target_family"))
+        );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17935: target_env was unknown in manifest and source cfg"
+    )]
+    #[test]
+    fn target_env_cfg_decisions_and_unknown_targets() {
+        use crate::cfg::crate_activation;
+        use crate::selected_context::RustSelectedActivation::{Active, Inactive, Unknown};
+        use brokk_bifrost_core::analyzer::rust_facts::{RustCfgCondition, RustCfgInstruction};
+        let condition = RustCfgCondition::Expression(
+            vec![RustCfgInstruction::KeyValue {
+                key: "target_env".into(),
+                value: "musl".into(),
+            }]
+            .into_boxed_slice(),
+        );
+        for (target, expected, manifest) in [
+            ("x86_64-unknown-linux-musl", Active, Some(true)),
+            ("x86_64-unknown-linux-gnu", Inactive, Some(false)),
+            ("unknown-custom-triple", Unknown, None),
+        ] {
+            assert_eq!(
+                target_dependency_predicate(target, "cfg(target_env = \"musl\")"),
+                manifest
+            );
+            assert_eq!(
+                crate_activation(&target_cfg_atoms(target), &condition),
+                expected
+            );
+        }
+        let apple = target_cfg_atoms("aarch64-apple-darwin");
+        assert!(apple.contains("target_env = \"\""));
+        assert_eq!(
+            target_dependency_predicate("aarch64-apple-darwin", "cfg(target_env = \"\")"),
+            Some(true)
+        );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon("#17935: known empty target cfg sets became unknown")]
+    #[test]
+    fn empty_target_family_and_atomics_are_decided() {
+        use crate::cfg::{crate_activation, crate_site_cfg_activation};
+        use crate::selected_context::RustSelectedActivation::Inactive;
+        use brokk_bifrost_core::analyzer::rust_facts::{RustCfgCondition, RustCfgInstruction};
+        let thumb = target_cfg_atoms("thumbv7em-none-eabihf");
+        assert!(thumb.contains("target_endian = \"little\""));
+        assert!(
+            !thumb
+                .iter()
+                .any(|atom| atom.starts_with("target_family = "))
+        );
+        let unix = RustCfgCondition::Atom("unix".into());
+        assert_eq!(crate_activation(&thumb, &unix), Inactive);
+        assert_eq!(crate_site_cfg_activation(&thumb, &unix).0, Inactive);
+        assert_eq!(
+            target_dependency_predicate("thumbv7em-none-eabihf", "cfg(unix)"),
+            Some(false)
+        );
+        let target = "armv4t-none-eabi";
+        let atoms = target_cfg_atoms(target);
+        assert!(atoms.contains("target_endian = \"little\""));
+        assert!(
+            !atoms
+                .iter()
+                .any(|atom| atom.starts_with("target_has_atomic = "))
+        );
+        let atomic = RustCfgCondition::Expression(
+            vec![RustCfgInstruction::KeyValue {
+                key: "target_has_atomic".into(),
+                value: "8".into(),
+            }]
+            .into_boxed_slice(),
+        );
+        assert_eq!(crate_activation(&atoms, &atomic), Inactive);
+        assert_eq!(crate_site_cfg_activation(&atoms, &atomic).0, Inactive);
+        assert_eq!(
+            target_dependency_predicate(target, "cfg(target_has_atomic = \"8\")"),
+            Some(false)
+        );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon("#17935: closed target keys need producer coverage")]
+    #[test]
+    fn target_cfg_closed_keys_are_produced() {
+        let atoms = target_cfg_atoms("x86_64-unknown-linux-gnu");
+        for key in TARGET_CFG_KEYS {
+            assert!(
+                atoms
+                    .iter()
+                    .any(|atom| atom.starts_with(&format!("{key} = "))),
+                "missing {key}: {atoms:?}"
+            );
+        }
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17935: intersecting targets retained a partial target description"
+    )]
+    #[test]
+    fn target_env_multi_target_does_not_claim_a_description() {
+        use crate::cfg::{crate_activation, crate_site_cfg_activation, intersect_cfg_atoms};
+        use crate::selected_context::RustSelectedActivation::{Active, Inactive, Unknown};
+        use brokk_bifrost_core::analyzer::rust_facts::{RustCfgCondition, RustCfgInstruction};
+        let condition = |key: &str, value: &str| {
+            RustCfgCondition::Expression(
+                vec![RustCfgInstruction::KeyValue {
+                    key: key.into(),
+                    value: value.into(),
+                }]
+                .into_boxed_slice(),
+            )
+        };
+        let check = |atoms: &BTreeSet<String>, key: &str, value: &str, expected| {
+            let condition = condition(key, value);
+            assert_eq!(
+                crate_activation(atoms, &condition),
+                expected,
+                "{key} = {value:?}"
+            );
+            assert_eq!(
+                crate_site_cfg_activation(atoms, &condition).0,
+                if expected == Unknown {
+                    Active
+                } else {
+                    expected
+                },
+                "site {key} = {value:?}"
+            );
+            let expr = Expression::parse(&format!("cfg({key} = {value:?})")).unwrap();
+            let manifest = expr.eval(|predicate| cfg_key_predicate(predicate, atoms));
+            assert_eq!(
+                manifest,
+                match expected {
+                    Active => Some(true),
+                    Inactive => Some(false),
+                    Unknown => None,
+                }
+            );
+        };
+        let gnu = target_cfg_atoms("x86_64-unknown-linux-gnu");
+        let musl = target_cfg_atoms("x86_64-unknown-linux-musl");
+        let merged = intersect_cfg_atoms(&gnu, &musl);
+        check(&merged, "target_endian", "little", Active);
+        check(&merged, "target_os", "linux", Active);
+        check(&merged, "target_os", "windows", Inactive);
+        for env in ["gnu", "musl"] {
+            check(&merged, "target_env", env, Unknown);
+        }
+        let arm = target_cfg_atoms("aarch64-unknown-linux-gnu");
+        let cross_arch = intersect_cfg_atoms(&gnu, &arm);
+        for arch in ["x86_64", "aarch64"] {
+            check(&cross_arch, "target_arch", arch, Unknown);
+        }
+        check(&cross_arch, "target_os", "linux", Active);
+        let folded = intersect_cfg_atoms(&merged, &gnu);
+        check(&folded, "target_env", "gnu", Unknown);
+        check(&folded, "target_os", "linux", Active);
+        let mut fewer_atomics = gnu.clone();
+        assert!(fewer_atomics.remove("target_has_atomic = \"64\""));
+        let atomic_merge = intersect_cfg_atoms(&gnu, &fewer_atomics);
+        for atomic in ["8", "16", "32", "ptr"] {
+            check(&atomic_merge, "target_has_atomic", atomic, Active);
+        }
+        check(&atomic_merge, "target_has_atomic", "64", Unknown);
+        let not_shared = RustCfgCondition::Expression(
+            vec![
+                RustCfgInstruction::KeyValue {
+                    key: "target_has_atomic".into(),
+                    value: "32".into(),
+                },
+                RustCfgInstruction::Not,
+            ]
+            .into_boxed_slice(),
+        );
+        assert_eq!(crate_activation(&atomic_merge, &not_shared), Inactive);
+        assert_eq!(
+            crate_site_cfg_activation(&atomic_merge, &not_shared).0,
+            Inactive
+        );
+        let big = target_cfg_atoms("powerpc64-unknown-linux-gnu");
+        assert!(big.contains("target_endian = \"big\""));
+        let cross_endian = intersect_cfg_atoms(&gnu, &big);
+        check(&cross_endian, "target_os", "windows", Inactive);
+        for endian in ["little", "big"] {
+            check(&cross_endian, "target_endian", endian, Unknown);
+        }
+        let unknown = target_cfg_atoms("unknown-custom-triple");
+        let unknown_merge = intersect_cfg_atoms(&gnu, &unknown);
+        for (key, value) in [
+            ("target_env", "gnu"),
+            ("target_os", "linux"),
+            ("target_endian", "little"),
+            ("target_family", "unix"),
+            ("target_has_atomic", "32"),
+            ("target_arch", "x86_64"),
+            ("target_pointer_width", "64"),
+        ] {
+            check(&unknown_merge, key, value, Unknown);
+        }
+        assert_eq!(
+            crate_activation(&unknown_merge, &RustCfgCondition::Atom("unix".into())),
+            Unknown
+        );
+        let windows = target_cfg_atoms("x86_64-pc-windows-msvc");
+        let mixed_family = intersect_cfg_atoms(&gnu, &windows);
+        for family in ["unix", "windows"] {
+            assert_eq!(
+                crate_activation(&mixed_family, &RustCfgCondition::Atom(family.into())),
+                Unknown
+            );
+            assert_eq!(
+                crate_site_cfg_activation(&mixed_family, &RustCfgCondition::Atom(family.into())).0,
+                Active
+            );
+            let expr = Expression::parse(&format!("cfg({family})")).unwrap();
+            assert_eq!(
+                expr.eval(|predicate| cfg_key_predicate(predicate, &mixed_family)),
+                None
+            );
+        }
+        let configured = configuration(&[(
+            ".cargo/config.toml",
+            "[build]\ntarget = [\"x86_64-unknown-linux-gnu\", \"x86_64-unknown-linux-musl\"]\n",
+        )])
+        .cfg_atoms(Path::new(""));
+        assert_eq!(
+            crate_activation(&configured, &condition("target_env", "musl")),
+            Unknown
         );
     }
 
@@ -1895,6 +3461,142 @@ mod tests {
     }
 
     #[test]
+    fn manifest_patch_index_selects_whole_alias_table_with_linear_work() {
+        let mut text = String::from(
+            "[patch.crates-io]\ndiscarded='1'\n[patch.'https://github.com/rust-lang/crates.io-index']\nchosen={path='chosen'}\n",
+        );
+        for number in 0..128 {
+            text.push_str(&format!(
+                "[patch.'https://example.com/{number}']\nitem={{path='vendor/{number}'}}\n"
+            ));
+        }
+        let document: toml::Value = toml::from_str(&text).unwrap();
+        let mut checks = 0;
+        let index = RustCargoManifestPatchIndex::new(document.get("patch"), &mut || {
+            checks += 1;
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(index.sources().count(), 129);
+        assert!(checks <= 128 * 4 + 12, "{checks}");
+        let key = patch_source_key("crates-io");
+        let selected = index.get(&key).unwrap();
+        assert!(selected.get("chosen").is_some());
+        assert!(selected.get("discarded").is_none());
+        assert!(!index.unclassifiable(&key));
+
+        let malformed: toml::Value = toml::from_str("[patch.crates-io]\ndiscarded=true\n[patch.'https://github.com/rust-lang/crates.io-index']\nchosen={path='chosen'}\n").unwrap();
+        let index =
+            RustCargoManifestPatchIndex::new(malformed.get("patch"), &mut || Ok::<(), ()>(()))
+                .unwrap();
+        assert!(index.unclassifiable(&key));
+        let base: toml::Value = toml::from_str("[patch.crates-io]\ndiscarded={path='x',base='unknown'}\n[patch.'https://github.com/rust-lang/crates.io-index']\nchosen={path='chosen'}\n").unwrap();
+        let index =
+            RustCargoManifestPatchIndex::new(base.get("patch"), &mut || Ok::<(), ()>(())).unwrap();
+        assert!(index.unknown_path_base);
+
+        // A one-source route inspects the winner and matching aliases, not
+        // every entry of unrelated sources.
+        let unrelated: toml::Value = toml::from_str("[patch.crates-io]\nselected={path='selected'}\n[patch.'https://example.com/other']\nbad=true\n").unwrap();
+        let selection = RustCargoManifestPatchSelection::new(unrelated.get("patch"), "crates-io");
+        assert!(!selection.unclassifiable());
+        assert!(selection.entries.unwrap().get("selected").is_some());
+    }
+
+    #[test]
+    fn patch_index_groups_once_and_preserves_layer_merges() {
+        const SOURCES: usize = 128;
+        let mut outer = String::from(
+            "[patch.crates-io]\nshared={path='outer',features=['outer']}\noverridden={path='old'}\n",
+        );
+        for number in 0..SOURCES {
+            outer.push_str(&format!("item{number}={{path='many/{number}'}}\n"));
+        }
+        for number in 0..SOURCES {
+            outer.push_str(&format!(
+                "[patch.'https://example.com/repo/{number}']\nitem={{path='vendor/{number}'}}\n"
+            ));
+        }
+        let inner = "[patch.'https://github.com/rust-lang/crates.io-index']\nshared={features=['inner']}\noverridden={path='new'}\n";
+        let config = configuration(&[
+            (".cargo/config.toml", &outer),
+            ("ws/.cargo/config.toml", inner),
+        ]);
+        let mut checks = 0;
+        let index = config
+            .patch_index(Path::new("ws"), &mut || {
+                checks += 1;
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(index.sources.len(), SOURCES + 1);
+        assert!(checks <= SOURCES * 7 + 32, "{checks}");
+        let key = patch_source_key("crates-io");
+        let indexed = &index.sources[&key].patches;
+        let historical = config.patches(Path::new("ws"), "crates-io");
+        assert_eq!(indexed.len(), historical.len());
+        for (actual, expected) in indexed.iter().zip(&historical) {
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.entry, expected.entry);
+            assert_eq!(actual.base, expected.base);
+        }
+        let shared = indexed.iter().find(|patch| patch.name == "shared").unwrap();
+        assert_eq!(shared.base, Path::new(""));
+        assert_eq!(shared.entry["features"].as_array().unwrap().len(), 2);
+        let overridden = indexed
+            .iter()
+            .find(|patch| patch.name == "overridden")
+            .unwrap();
+        assert_eq!(overridden.base, Path::new("ws"));
+        let RustCargoLocalPatchCandidates {
+            directories: paths,
+            incomplete,
+            unknown_path_base,
+        } = index
+            .local_directories(Path::new(""), &mut || Ok::<(), ()>(()))
+            .unwrap();
+        assert!(incomplete.is_none());
+        assert!(!unknown_path_base);
+        assert_eq!(paths.len(), SOURCES * 2 + 2);
+
+        let mut calls = 0;
+        let stopped = config.patch_index(Path::new("ws"), &mut || {
+            calls += 1;
+            if calls == 15 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(stopped, Err("cancelled")));
+        assert_eq!(calls, 15);
+    }
+
+    #[test]
+    fn patch_index_keeps_opaque_source_uncertainty_scoped() {
+        let config = configuration(&[(
+            ".cargo/config.toml",
+            "[patch.crates-io]\nfoo={path='foo'}\n[patch.private]\nbar={path='bar'}\n",
+        )]);
+        let index = config
+            .patch_index(Path::new(""), &mut || Ok::<(), ()>(()))
+            .unwrap();
+        assert!(index.uncertain(&patch_source_key("crates-io")));
+        assert!(index.uncertain(&patch_source_key("private")));
+        assert!(index.contains(&patch_source_key("crates-io"), "foo"));
+        assert!(index.contains(&patch_source_key("private"), "bar"));
+        let distinct = configuration(&[(
+            ".cargo/config.toml",
+            "[patch.'https://example.com/one']\nfoo={path='foo'}\n[patch.'https://example.com/two']\nbar={path='bar'}\n",
+        )]);
+        let index = distinct
+            .patch_index(Path::new(""), &mut || Ok::<(), ()>(()))
+            .unwrap();
+        assert!(!index.uncertain(&patch_source_key("https://example.com/one")));
+        assert!(!index.uncertain(&patch_source_key("https://example.com/two")));
+    }
+
+    #[test]
     fn patches_merge_by_name_with_the_defining_directory_as_base() {
         let configuration = configuration(&[
             (
@@ -1956,6 +3658,8 @@ mod tests {
             BASE.replace("\"y\"", "\"z\""),
             BASE.replace("path = \"foo\"", "path = \"other\""),
             format!("{BASE}[target.x86_64-unknown-linux-gnu]\nrustflags = []\n"),
+            format!("{BASE}[source.crates-io]\nreplace-with = 'vendor'\n"),
+            format!("{BASE}[replace]\n'foo:1.0.0' = {{path='foo'}}\n"),
         ] {
             assert_ne!(digest(&read), base, "{read}");
         }

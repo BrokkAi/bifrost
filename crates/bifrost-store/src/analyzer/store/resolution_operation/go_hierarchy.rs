@@ -249,20 +249,9 @@ impl Drop for GoForwardProofStopProbe {
     }
 }
 
-#[derive(Debug)]
-pub struct GoDirectSupertype {
-    pub origin: GoSupertypeOrigin,
-    pub targets: Vec<SemanticId>,
-    pub completion: ResolutionCompletion,
-    pub open_reason: Option<&'static str>,
-}
+pub use brokk_bifrost_resolution::operation::go::GoDirectSupertype;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GoSupertypeOrigin {
-    Embedding { reference: SemanticId },
-    UnresolvedEmbedding,
-    Structural,
-}
+pub use brokk_bifrost_resolution::operation::go::GoSupertypeOrigin;
 
 /// Names are nomination seeds only. The selected satisfaction proof decides
 /// membership, including receiver form and promoted-method shadowing.
@@ -388,7 +377,7 @@ static GO_ALIAS_INTERFACE_HEAD_SQL: std::sync::LazyLock<String> = std::sync::Laz
                 OR EXISTS (SELECT 1 FROM main.source_go_type_children sibling
                   WHERE sibling.blob_id=ty.blob_id AND sibling.type_id=ty.type_id
                     AND sibling.ordinal>0))))"#,
-        go_source_type_head_sql("SELECT ?1 AS blob_id,?2 AS type_id,0 AS depth", None)
+        go_source_type_head_sql("SELECT ?1 AS blob_id,?2 AS type_id,0 AS depth", &[])
     )
 });
 
@@ -417,46 +406,12 @@ static GO_FORWARD_CENSUS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock:
     )
 });
 
-#[derive(Debug)]
-pub struct GoDirectSupertypeAnswer {
-    pub parents: Vec<GoDirectSupertype>,
-    pub open_reasons: Vec<&'static str>,
-    pub forward_open_reasons: Vec<&'static str>,
-    /// Whether the interfaces this type satisfies structurally, without
-    /// embedding them, were enumerated under the selected context and role.
-    /// All candidate, inventory, publication and stop obligations must close.
-    pub forward_satisfaction_enumerated: bool,
-}
+pub use brokk_bifrost_resolution::operation::go::GoDirectSupertypeAnswer;
 
-/// One selected (context, role) empty-interface scan. The owning walk keeps
-/// this alongside its captured read receipt; no store-global cache retains it.
-#[derive(Debug)]
-pub struct GoForwardEmptyInterfaceScan {
-    context_id: i64,
-    source_role: String,
-    empty: Vec<SemanticId>,
-    open_reasons: Vec<&'static str>,
-    complete: bool,
-}
+pub use brokk_bifrost_resolution::operation::go::GoForwardEmptyInterfaceScan;
 
-impl GoForwardEmptyInterfaceScan {
-    pub fn is_complete(&self) -> bool {
-        self.complete
-    }
-
-    pub fn has_open_reasons(&self) -> bool {
-        !self.open_reasons.is_empty()
-    }
-}
-
-#[derive(Debug)]
-pub struct GoDirectSubtypeAnswer {
-    pub edges: Vec<SemanticId>,
-    pub ambiguous: Vec<SemanticId>,
-    pub open: Vec<SemanticId>,
-    pub open_reasons: Vec<&'static str>,
-    pub read_keys: GoHierarchyReadKeys,
-}
+pub type GoDirectSubtypeAnswer =
+    brokk_bifrost_resolution::operation::go::GoDirectSubtypeAnswer<GoHierarchyReadKeys>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GoHierarchyCoverageReadKey {
@@ -470,59 +425,18 @@ pub struct GoHierarchyReadKeys {
     pub names: Vec<crate::analyzer::store::resolution_typed::GoLookupReadKey>,
 }
 
-#[derive(Debug, Default)]
-pub struct GoMethodFamilyDirection {
-    pub methods: Vec<SemanticId>,
-    pub open_reasons: Vec<&'static str>,
-    pub read_keys: GoHierarchyReadKeys,
-}
+pub type GoMethodFamilyDirection =
+    brokk_bifrost_resolution::operation::go::GoMethodFamilyDirection<GoHierarchyReadKeys>;
 
-impl GoMethodFamilyDirection {
-    pub fn is_complete(&self) -> bool {
-        self.open_reasons.is_empty()
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct GoNativeMethodFamilyAnswer {
-    pub implements: GoMethodFamilyDirection,
-    pub implemented_by: GoMethodFamilyDirection,
-}
+pub type GoNativeMethodFamilyAnswer =
+    brokk_bifrost_resolution::operation::go::GoNativeMethodFamilyAnswer<GoHierarchyReadKeys>;
 
 struct GoMethodContract {
     lookup: SemanticId,
     interface: SemanticId,
 }
 
-impl GoDirectSubtypeAnswer {
-    pub fn is_complete(&self) -> bool {
-        self.open.is_empty() && self.open_reasons.is_empty()
-    }
-}
-
-impl GoDirectSupertypeAnswer {
-    pub fn is_complete(&self) -> bool {
-        self.forward_satisfaction_enumerated && self.embeddings_complete()
-    }
-
-    /// Completeness of the embedded parents alone.
-    pub fn embeddings_complete(&self) -> bool {
-        self.open_reasons.is_empty()
-            && self
-                .parents
-                .iter()
-                .all(|parent| parent.open_reason.is_none())
-    }
-}
-
-/// Authority for one selected Go type declaration. An alias needs a separate
-/// target proof before it can be used as a hierarchy endpoint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GoTypeSupport {
-    Supported,
-    Unsupported,
-    Open,
-}
+pub use brokk_bifrost_resolution::operation::go::GoTypeSupport;
 
 enum GoAliasTerminal {
     Selected(SemanticId),
@@ -2361,7 +2275,16 @@ impl SelectedResolutionOperation<'_, '_> {
                         oid,
                         generation,
                         brokk_bifrost_core::analyzer::go_facts::GO_SOURCE_FACTS_VERSION,
-                        crate::analyzer::store::source_facts::SOURCE_FACTS_VERSION
+                        brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                            crate::analyzer::Language::Go
+                        )
+                        .facts_version,
+                        brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                            crate::analyzer::Language::Go
+                        )
+                        .witness
+                        .as_ref()
+                        .map(|w| w.as_slice())
                     ],
                     |row| row.get(0),
                 )
@@ -3233,15 +3156,21 @@ pub(crate) static GO_ALIAS_TARGET_TYPE_SQL: std::sync::LazyLock<String> = std::s
 const GO_SOURCE_TYPE_HEAD_DEPTH: usize = 32;
 
 /// Walk source type wrappers structurally from a caller-supplied seed. Carry
-/// an optional owner identity for inverse nomination, while the same walk
-/// serves reference mapping and alias-literal classification.
-pub(crate) fn go_source_type_head_sql(seed: &str, carried_column: Option<&str>) -> String {
-    let (extra_column, extra_value) = carried_column
-        .map(|column| (format!(",{column}"), format!(",head.{column}")))
-        .unwrap_or_default();
-    let extra_seed = carried_column
+/// the caller's owner and request identities through the same walk used for
+/// reference mapping, inverse nomination and alias-literal classification.
+pub(crate) fn go_source_type_head_sql(seed: &str, carried_columns: &[&str]) -> String {
+    let extra_column = carried_columns
+        .iter()
+        .map(|column| format!(",{column}"))
+        .collect::<String>();
+    let extra_value = carried_columns
+        .iter()
+        .map(|column| format!(",head.{column}"))
+        .collect::<String>();
+    let extra_seed = carried_columns
+        .iter()
         .map(|column| format!(",input.{column}"))
-        .unwrap_or_default();
+        .collect::<String>();
     format!(
         r#"WITH RECURSIVE input(blob_id,type_id,depth{extra_column}) AS ({seed}),
 head(blob_id,type_id,depth,pointer_hops{extra_column}) AS (
@@ -3265,35 +3194,65 @@ head(blob_id,type_id,depth,pointer_hops{extra_column}) AS (
 }
 
 // The alias identity transfer connects its definition to the synthetic
-// literal definition. The literal retains ownership; readers project its
-// exact method key/name pair onto the selected alias.
-pub(crate) fn go_alias_literal_method_pairs_sql(seed: &str) -> String {
-    format!(
-        r#"{}, alias_method_pairs AS (SELECT DISTINCT head.blob_id, alias_member.definition_key AS alias_key,
-                 owner.definition_semantic_key AS method_key, owner.member_name
-          FROM head
-          JOIN main.source_go_types literal ON literal.blob_id=head.blob_id
-           AND literal.type_id=head.type_id AND literal.kind=13
-           AND head.pointer_hops=0
-          JOIN main.source_go_aliases alias ON alias.blob_id=head.blob_id
-           AND alias.declaration_id=head.alias_declaration_id
-          JOIN main.resolution_package_members alias_member
+// literal definition. Hierarchy requests have no selected definition key:
+// resolve the alias spelling first rather than walking all package members in
+// the blob for every alias head.
+const GO_ALIAS_MEMBERS_BY_SPELLING: &str = r#"
+          CROSS JOIN main.resolution_identities alias_identity INDEXED BY resolution_identities_spelling
+           ON alias_identity.spelling=alias.name
+          CROSS JOIN main.resolution_semantic_catalog alias_lookup INDEXED BY resolution_semantic_catalog_shared_identity
+           ON alias_lookup.shared_identity=alias_identity.id AND alias_lookup.blob_id=alias.blob_id
+          CROSS JOIN main.resolution_package_members alias_member INDEXED BY resolution_package_members_lookup
+           ON alias_member.blob_id=alias.blob_id AND alias_member.lookup_key=alias_lookup.local_key
+           AND alias_member.namespace='type'"#;
+
+const GO_ALIAS_MEMBERS_BY_DEFINITION: &str = r#"
+          CROSS JOIN main.resolution_package_members alias_member INDEXED BY resolution_package_members_definition
            ON alias_member.blob_id=alias.blob_id AND alias_member.namespace='type'
-          JOIN main.resolution_semantic_catalog alias_lookup
+           AND alias_member.definition_key=head.requested_definition_key
+          CROSS JOIN main.resolution_semantic_catalog alias_lookup
            ON alias_lookup.blob_id=alias_member.blob_id
            AND alias_lookup.local_key=alias_member.lookup_key
-          JOIN main.resolution_identities alias_identity
+          CROSS JOIN main.resolution_identities alias_identity
            ON alias_identity.id=alias_lookup.shared_identity
-           AND alias_identity.spelling=alias.name
+           AND alias_identity.spelling=alias.name"#;
+
+pub(crate) fn go_alias_literal_method_pairs_sql(seed: &str) -> String {
+    go_alias_literal_method_pairs_from_head_sql(
+        &go_source_type_head_sql(seed, &["alias_declaration_id"]),
+        GO_ALIAS_MEMBERS_BY_SPELLING,
+    )
+}
+
+// Typed requests carry the selected definition through the wrapper walk, so
+// each surviving head seeks its own package member rather than a whole blob.
+pub(crate) fn go_requested_alias_literal_method_pairs_sql(seed: &str) -> String {
+    go_alias_literal_method_pairs_from_head_sql(
+        &go_source_type_head_sql(seed, &["alias_declaration_id", "requested_definition_key"]),
+        GO_ALIAS_MEMBERS_BY_DEFINITION,
+    )
+}
+
+fn go_alias_literal_method_pairs_from_head_sql(head: &str, member_joins: &str) -> String {
+    format!(
+        r#"{head}, alias_method_pairs AS (SELECT DISTINCT head.blob_id, alias_member.definition_key AS alias_key,
+                 owner.definition_semantic_key AS method_key, owner.member_name
+          FROM head
+          CROSS JOIN main.source_go_types literal ON literal.blob_id=head.blob_id
+           AND literal.type_id=head.type_id AND literal.kind=13
+           AND head.pointer_hops=0
+          CROSS JOIN main.source_go_aliases alias ON alias.blob_id=head.blob_id
+           AND alias.declaration_id=head.alias_declaration_id
+{member_joins}
           -- A duplicate source alias name cannot identify which target the
           -- package-member definition denotes.
           AND NOT EXISTS (SELECT 1 FROM main.source_go_aliases other
            WHERE other.blob_id=alias.blob_id AND other.name=alias.name
              AND other.declaration_id<>alias.declaration_id)
-          JOIN main.resolution_declaration_types alias_type
+          CROSS JOIN main.resolution_declaration_types alias_type
            ON alias_type.blob_id=alias_member.blob_id
            AND alias_type.definition=alias_member.definition_key AND alias_type.role=3
-          JOIN main.resolution_type_transfers transfer
+          CROSS JOIN main.resolution_type_transfers transfer
            ON transfer.blob_id=alias_type.blob_id
            AND transfer.target_slot=alias_type.slot AND transfer.kind=0
            AND transfer.indirection_delta=0
@@ -3313,11 +3272,10 @@ pub(crate) fn go_alias_literal_method_pairs_sql(seed: &str) -> String {
            WHERE literal_site.blob_id=literal_type.blob_id
              AND literal_site.semantic_key=literal_type.definition
              AND literal_site.semantic_role='definition')
-          JOIN main.resolution_member_owner_properties owner
+          CROSS JOIN main.resolution_member_owner_properties owner
            ON owner.blob_id=literal_type.blob_id
            AND owner.owner_definition_semantic_key=literal_type.definition
            AND owner.member_kind='method')"#,
-        go_source_type_head_sql(seed, Some("alias_declaration_id")),
         crate::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
             crate::analyzer::resolution::LoweringGapOrigin::Extracted(
                 ResolutionGapKind::UnsupportedHierarchyTraversal,
@@ -3365,7 +3323,7 @@ pub(crate) static GO_EMBEDDED_REFERENCE_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         format!(
             "{}{}",
-            go_source_type_head_sql("SELECT ?1,?2,0", None),
+            go_source_type_head_sql("SELECT ?1,?2,0", &[]),
             r#", named AS (
   SELECT type.occurrence_id,COALESCE(terminal.name,first.name) AS name
   FROM head JOIN main.source_go_types type ON type.blob_id=?1 AND type.type_id=head.type_id
@@ -3399,7 +3357,7 @@ pub(crate) static GO_INVERSE_EMBEDDING_OWNERS_SQL: std::sync::LazyLock<String> =
             "{}{}",
             go_source_type_head_sql(
                 "SELECT embedding.blob_id,embedding.type_id,0,embedding.owner_type_id FROM main.source_go_embeddings embedding WHERE embedding.blob_id=?1",
-                Some("owner_type_id"),
+                &["owner_type_id"],
             ),
             r#"
 SELECT DISTINCT semantic.semantic_key
@@ -3426,7 +3384,7 @@ pub(crate) static GO_INVERSE_ALIAS_NOMINEES_SQL: std::sync::LazyLock<String> =
             "{}{}",
             go_source_type_head_sql(
                 "SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id FROM main.source_go_aliases alias WHERE alias.blob_id=?1 AND alias.target_type_id IS NOT NULL",
-                Some("declaration_id"),
+                &["declaration_id"],
             ),
             r#"
 SELECT DISTINCT alias.declaration_id,alias.name,alias.target_type_id

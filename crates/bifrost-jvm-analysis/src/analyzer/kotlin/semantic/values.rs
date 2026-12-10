@@ -2,6 +2,14 @@ use crate::analyzer::kotlin::semantic::syntax::*;
 
 use crate::analyzer::kotlin::semantic::*;
 
+// tree-sitter-kotlin 0.4.9 grammar.js:1189-1193,1614-1626 uses
+// anonymous `super@` or `@` children for labelled super expressions.
+fn labelled_super(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|child| matches!(child.kind(), "super@" | "@"))
+}
+
 impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// Emit this procedure's capture slots and the loads that read them.
     ///
@@ -133,7 +141,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(), KotlinLoweringError> {
         let mut pending = Vec::new();
         let mut local_callables = Vec::new();
-        try_walk_named_tree_preorder(body, true, |node| {
+        try_walk_named_tree_preorder_with_parent(body, true, |node, parent| {
             if self.session.cancellation().is_cancelled() {
                 return Err(KotlinLoweringError::Cancelled(Box::new(
                     builder.prospective_work(),
@@ -151,8 +159,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             match node.kind() {
                 "variable_declaration" => {
-                    let visible_from = node
-                        .parent()
+                    let visible_from = parent
+                        .get()
                         .filter(|parent| parent.kind() == "property_declaration")
                         .map_or(node.end_byte(), |parent| parent.end_byte());
                     for name in binding_names(node) {
@@ -198,7 +206,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // A written type decides the binding's JVM carrier whether or not
             // the declaration has an initializer, so it is recorded with the
             // binding rather than when an initializer is lowered. A catch
-            // binder names itself directly and writes no type.
+            // binder writes its type directly on the catch block.
             if let Some(binding) = name
                 .parent()
                 .filter(|parent| parent.kind() == "variable_declaration")
@@ -236,6 +244,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 {
                     self.mutable_locals.insert(value);
                 }
+            }
+            if let Some(catch) = name
+                .parent()
+                .filter(|parent| parent.kind() == "catch_block")
+                && let Some(written) = kotlin_binding_type_node(catch)
+            {
+                self.bind_carrier(value, Some(written), KotlinCarrier::Unrelated);
             }
             self.locals
                 .entry(text.into())
@@ -332,6 +347,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         };
         let mut ordinal = 0_u32;
         for (slot, node) in slots {
+            if self.session.cancellation().is_cancelled() {
+                return Err(KotlinLoweringError::Cancelled(Box::new(
+                    builder.prospective_work(),
+                )));
+            }
             let metadata = self.value_mapping(builder, node)?;
             let parameter_name = slot.unique_name().map(Box::<str>::from);
             let passing_mode = slot.passing_mode;
@@ -386,6 +406,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             {
                 self.scalar_types.insert(value, scalar);
             }
+            if !slot.receiver && slot.names.len() == 1 {
+                self.formal_values.insert(node.start_byte(), value);
+            }
             for name in slot.names {
                 self.parameters.insert(name.into_boxed_str(), value);
             }
@@ -398,7 +421,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // A top-level extension stays `is_static`, matching how it executes:
         // the receiver is passed in, not dispatched on.
         if self.receiver.is_none()
-            && let Some(node) = callable.child_by_field_name("receiver")
+            && let Some(node) = callable.child_by_field_name("receiver").or_else(|| {
+                (procedure_kind == ProcedureKind::Accessor && properties.is_static)
+                    .then(|| accessor_property(callable))
+                    .flatten()
+                    .and_then(|property| property.child_by_field_name("receiver"))
+            })
         {
             let metadata = self.value_mapping(builder, node)?;
             self.receiver = Some(self.session.add_value_with_metadata(
@@ -422,6 +450,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )
         {
             let metadata = self.value_mapping(builder, callable)?;
+            self.has_dispatch_receiver = true;
             self.receiver = Some(self.session.add_value_with_metadata(
                 builder,
                 metadata,
@@ -468,7 +497,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         point: ProgramPointId,
         target: ValueId,
     ) -> Result<(), KotlinLoweringError> {
-        let (source, kind) = if node.kind() == "this_expression" {
+        let (source, kind) = if node.kind() == "super_expression" {
+            (
+                if self.has_dispatch_receiver && !labelled_super(node) {
+                    self.receiver
+                } else {
+                    None
+                },
+                ValueFlowKind::Receiver,
+            )
+        } else if node.kind() == "this_expression" {
             if let Some(captured) = self.captured_receiver {
                 (Some(captured), ValueFlowKind::Local)
             } else {
@@ -478,12 +516,33 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let Some(name) = node_text(self.prepared.source(), node) else {
                 return Ok(());
             };
-            if let Some(captured) = self.captured_bindings.get(name).copied() {
-                (Some(captured), ValueFlowKind::Local)
-            } else if let Some(local) = self.local_at(name, node.start_byte()) {
+            // A body local in effect here hides a capture of the same name: the
+            // inventory captures a name read before, or outside the block of,
+            // a later local that reuses it.
+            if let Some(local) = self.local_at(name, node.start_byte()) {
                 (Some(local), ValueFlowKind::Local)
+            } else if let Some(captured) = self.captured_bindings.get(name).copied() {
+                (Some(captured), ValueFlowKind::Local)
+            } else if let Some(parameter) = self.parameters.get(name).copied() {
+                (Some(parameter), ValueFlowKind::Parameter)
             } else {
-                (self.parameters.get(name).copied(), ValueFlowKind::Parameter)
+                // A bare name with no lexical binding may read a property
+                // through an implicit receiver. That read is not lowered yet,
+                // and a qualified store to the same property can now be exact,
+                // so keep the read from looking like a complete non-read.
+                if self.properties.declares_name(name) {
+                    self.session.add_gap_with_impacts(
+                        builder,
+                        point,
+                        SemanticGapSubject::Point,
+                        SemanticCapability::FieldMemory,
+                        SemanticGapImpacts::single(SemanticGapImpact::HeapRead)
+                            .with(SemanticGapImpact::Aliasing),
+                        SemanticGapKind::Unknown,
+                        "implicit-receiver property read is not yet lowered",
+                    )?;
+                }
+                (None, ValueFlowKind::Parameter)
             }
         } else {
             (None, ValueFlowKind::Local)
@@ -546,32 +605,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let Some(name) = node_text(self.prepared.source(), callee) else {
             return false;
         };
+        // A captured binding (for example an enclosing loop variable holding
+        // a function) shadows the class name inside a lambda.
         if self.local_at(name, callee.start_byte()).is_some()
             || self.parameters.contains_key(name)
+            || self.captured_bindings.contains_key(name)
             || self.local_callables.contains_key(name)
         {
             return false;
         }
         self.constructible_types.contains(name)
-    }
-
-    pub(in crate::analyzer::kotlin::semantic) fn resolution_gaps(
-        &mut self,
-        builder: &mut ProcedureCfgBuilder,
-        point: ProgramPointId,
-        callee: ValueId,
-        call_site: CallSiteId,
-        resolution: &CallableTargetResolution,
-    ) -> Result<(), KotlinLoweringError> {
-        self.session.add_callable_resolution_gaps(
-            builder,
-            point,
-            callee,
-            call_site,
-            resolution,
-            "callable target requires whole-program dispatch refinement",
-            "call target requires whole-program dispatch refinement",
-        )
     }
 
     pub(in crate::analyzer::kotlin::semantic) fn point(
@@ -605,10 +648,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     pub(in crate::analyzer::kotlin::semantic) fn memory_member_locator(
         &self,
         node: Node<'tree>,
-    ) -> Result<SemanticLocator, KotlinLoweringError> {
+        declaration: Option<SourceAnchor>,
+    ) -> Result<(SemanticLocator, bool), KotlinLoweringError> {
         let procedure = self.session.locator();
         let anchor = source_anchor(node, 0).map_err(KotlinLoweringError::Invalid)?;
-        Ok(procedure.memory_location_at(anchor))
+        Ok(crate::analyzer::jvm::field_identity::field_member_locator(
+            procedure,
+            anchor,
+            declaration,
+        ))
     }
 
     pub(in crate::analyzer::kotlin::semantic) fn add_field_identity_gap(

@@ -104,6 +104,7 @@ pub struct CallResultUseFact {
 pub struct CallResultUseSite {
     pub start_byte: usize,
     pub end_byte: usize,
+    pub static_member_callee: Option<(usize, usize, String)>,
     default: CallResultUse,
     overrides: Vec<CallResultUseFact>,
 }
@@ -114,6 +115,7 @@ impl CallResultUseSite {
             start_byte,
             end_byte,
             default,
+            static_member_callee: None,
             overrides: Vec::new(),
         }
     }

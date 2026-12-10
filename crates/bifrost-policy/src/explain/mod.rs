@@ -57,6 +57,7 @@
 //! disposable analyzer snapshot; a caller-owned analyzer is read under one
 //! pinned active-model publication and is not re-activated.
 
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 mod host;
 mod model;
 mod near_miss;
@@ -68,19 +69,30 @@ mod why_not_flow;
 mod why_not_relational;
 mod why_typestate;
 
+// Status questions apply only to an activation, never to a model-free graph.
+fn activation_read_for_explanation(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+) -> Result<
+    brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead,
+    ExplainError,
+> {
+    match SemanticModelInput::capture(analyzer) {
+        SemanticModelInput::Activation(read) => Ok(read),
+        SemanticModelInput::ModelFree => Err(ExplainError::ModelFree),
+    }
+}
+
 // A prebound caller keeps its canonical authority. An unbound caller must
 // remain unbound: own a nested request for this question instead of installing
 // a default authority in the caller's immutable resource slot.
 fn value_flow_question_scope(
     analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
-    snapshot: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
-        >,
-    >,
+    activation: SemanticModelInput,
 ) -> Result<brokk_bifrost_analysis::analyzer::AnalyzerQueryScope<'_>, ExplainError> {
     use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, current_outer_request};
-    use brokk_bifrost_flow::value_flow::{ValueFlowRetentionScope, ValueFlowRetentionScopeError};
+    use brokk_bifrost_flow_api::value_flow::retention::{
+        ValueFlowRetentionScope, ValueFlowRetentionScopeError,
+    };
 
     let unavailable = |error: ValueFlowRetentionScopeError| ExplainError::PolicyUnavailable {
         message: format!("the explanation's value-flow retention scope is unavailable: {error}"),
@@ -96,34 +108,19 @@ fn value_flow_question_scope(
         None => None,
     };
     let question = if bound.is_some() {
-        AnalyzerQueryScope::with_active_semantic_model_snapshot(analyzer, snapshot)
+        AnalyzerQueryScope::with_semantic_model_input(analyzer, activation)
     } else {
         // Preserve enclosing read attribution and cancellation, as ordinary
         // policy evaluation does, while closing only this owned request.
-        AnalyzerQueryScope::with_new_outer_request_and_active_semantic_model_snapshot(
-            analyzer, snapshot,
-        )
+        AnalyzerQueryScope::with_new_outer_request_and_semantic_model_input(analyzer, activation)
     };
     if bound.is_none() {
         // These are the existing registration limits. Only the question-owned
         // slot is filled, through the capture-safe budget capability.
-        let defaults = brokk_bifrost_rql::ValueFlowPlanRegistrationSet::default();
-        ValueFlowRetentionScope::bind(&question.outer_request(), defaults.retention_budget())
-            .map_err(unavailable)?;
+        let defaults = brokk_bifrost_rql_api::structural::search::value_flow_retention::default_value_flow_retention_budget();
+        ValueFlowRetentionScope::bind(&question.outer_request(), &defaults).map_err(unavailable)?;
     }
     Ok(question)
-}
-
-fn add_omitted_amount(truncated: &mut bool, lower_bound: &mut u64, amount: u64) {
-    if amount == 0 {
-        return;
-    }
-    *truncated = true;
-    *lower_bound = (*lower_bound).saturating_add(amount);
-}
-
-fn serialize_json<T: serde::Serialize>(value: &T, message: &'static str) -> String {
-    serde_json::to_string(value).expect(message)
 }
 
 #[cfg(test)]
@@ -134,8 +131,10 @@ mod tests;
 pub use host::{
     ExplanationTarget, explain_loaded_policy, explain_policy_inputs,
     explain_policy_inputs_with_host_activation_context, explain_policy_inputs_with_semantic_models,
-    rank_policy_near_misses, rank_policy_near_misses_with_host_activation_context,
+    explain_policy_inputs_with_semantic_models_and_build_cancellation, rank_policy_near_misses,
+    rank_policy_near_misses_with_host_activation_context,
     rank_policy_near_misses_with_semantic_models,
+    rank_policy_near_misses_with_semantic_models_and_build_cancellation,
 };
 pub use model::{
     ExplainError, ExplanationBudgetLimit, ExplanationGeneration, ExplanationGenerationParseError,
@@ -152,3 +151,47 @@ pub use why::explain_finding;
 pub use why_not::{ExplanationCandidate, explain_candidate, explain_match_candidate};
 pub(crate) use why_not::{absence_reasons, row_covers_candidate};
 pub use why_not_flow::{FlowExplanationCandidate, explain_flow_candidate};
+
+#[cfg(test)]
+mod model_input_tests {
+    use super::model::ExplanationLimitsExt;
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        SemanticModelActivationRead, SemanticModelOverlayStatus,
+    };
+    use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, AnalyzerQueryScope, Language};
+
+    #[test]
+    fn explanation_status_refuses_model_free_and_preserves_activation() {
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("main.go", "package main\nfunc target() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let limits = ExplanationLimits::default();
+        {
+            let _scope = AnalyzerQueryScope::with_semantic_model_input(
+                workspace.analyzer(),
+                SemanticModelInput::ModelFree,
+            );
+            assert!(matches!(
+                limits.stating_semantic_models_of(workspace.analyzer()),
+                Err(ExplainError::ModelFree)
+            ));
+            assert_eq!(
+                ExplainError::ModelFree.to_string(),
+                "this operation is model-free; no semantic-model activation applies"
+            );
+        }
+        let read =
+            SemanticModelActivationRead::for_test(None, SemanticModelOverlayStatus::NoModels);
+        let _scope = AnalyzerQueryScope::with_semantic_model_input(
+            workspace.analyzer(),
+            SemanticModelInput::Activation(read.clone()),
+        );
+        let stated = limits
+            .stating_semantic_models_of(workspace.analyzer())
+            .expect("activation status applies");
+        assert_eq!(stated.limits().semantic_models(), read.status());
+    }
+}

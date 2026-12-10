@@ -1,5 +1,8 @@
 //! Go outgoing call relations from one selected forward operation.
 
+use brokk_bifrost_analysis::analyzer::operation::SelectedOperationExt;
+use brokk_bifrost_analysis::analyzer::operation::go::GoSelectedOperation;
+
 use brokk_bifrost_analysis::analyzer::usages::call_relations::{
     CallRelationCanonicalTarget, CallRelationCompletion, CallRelationReceiverDisposition,
 };
@@ -16,11 +19,11 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
 #[cfg(test)]
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason;
+use brokk_bifrost_resolution::resolution::model::ResolutionIncompleteReason;
 
 use brokk_bifrost_analysis::analyzer::store::Result;
 
@@ -28,7 +31,7 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResol
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
@@ -216,10 +219,10 @@ fn outgoing_after_open(
             Ok(scope) => scope,
             Err(_) => {
                 return failed(
-                    "native_model_authority_stale",
+                    "native_stale",
                     CallRelationDiagnosticPayload::Failure {
                         reason: CallRelationFailure::Upstream {
-                            kind: "native_model_authority_stale".into(),
+                            kind: "native_stale".into(),
                         },
                     },
                     caller,
@@ -413,21 +416,22 @@ fn resolve_outgoing(
         let mut operation = match go
             .inner
             .analyzer_store()
-            .open_selected_resolution_operation(input, cancellation)?
+            .open_selected_operation(input, cancellation)?
         {
-            SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
-            SelectedResolutionOperationOpenOutcome::Unavailable(reason) => {
+            SelectedOperationOpenOutcome::Ready(operation) => operation,
+            SelectedOperationOpenOutcome::Unavailable(reason) => {
                 return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
             }
-            SelectedResolutionOperationOpenOutcome::Stale(reason) => {
+            SelectedOperationOpenOutcome::Stale(reason) => {
                 return Ok(SelectedResolutionOperationOutcome::Stale(reason));
             }
-            SelectedResolutionOperationOpenOutcome::Cancelled => {
+            SelectedOperationOpenOutcome::Cancelled => {
                 return Ok(SelectedResolutionOperationOutcome::Cancelled(
                     ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
                 ));
             }
         };
+        let operation: &mut dyn GoSelectedOperation<'_> = &mut *operation;
         after_open();
         operation.initialize_go_base_profile(
             &go.native_context_base_profile()
@@ -561,7 +565,7 @@ fn resolve_outgoing(
             go,
             context.context_id,
             &files,
-            brokk_bifrost_analysis::analyzer::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
+            brokk_bifrost_resolution::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
             cancellation,
             &mut SelectedResolutionContextMetrics,
             &mut |_file, source_batch, edge_batch, projections| {
@@ -804,7 +808,7 @@ fn resolve_outgoing(
                 let proof = if unmodeled {
                     if let brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoPreparedImportContextOutcome::Ready(prepared) = &prepared {
                         let answer = super::native_points::declared_external_receiver_call(
-                            &mut operation, (**prepared).clone(), BoundedReceiverQuery {
+                            operation, (**prepared).clone(), BoundedReceiverQuery {
                                 analyzer, file: caller.source(), source: &source, tree: Some(&tree),
                                 site: &site, budget: session.remaining_budget().expect("bounded outgoing session"), cancellation: Some(cancellation),
                             },
@@ -1194,6 +1198,7 @@ mod tests {
             .find(|unit| unit.identifier() == "Caller")
             .unwrap();
         let limits = CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: 1,
             max_source_bytes: 32_768,
             max_candidates: 16,
@@ -1258,6 +1263,7 @@ mod tests {
             .filter(|key| matches!(key, brokk_bifrost_analysis::analyzer::ReadKey::Models(_)))
             .collect();
         assert_eq!(model_keys, [expected_key]);
+        drop(_ledger_scope);
         assert!(analyzer.semantic_model_overlay_read().published().is_none());
     }
     #[test]
@@ -1279,6 +1285,7 @@ mod tests {
             &go,
             &caller,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: 4,
                 max_source_bytes: 32_768,
                 max_candidates: 16,
@@ -1318,6 +1325,7 @@ mod tests {
             .find(|unit| unit.identifier() == "Caller")
             .expect("caller declaration");
         let limits = CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: 1,
             max_source_bytes: go.indexed_source(caller.source()).unwrap().len(),
             max_candidates: 16,
@@ -1369,6 +1377,7 @@ mod tests {
             &go,
             &caller,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: 1,
                 max_source_bytes: 32_768,
                 max_candidates: 16,
@@ -1544,6 +1553,7 @@ mod tests {
             &go,
             &caller,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: 4,
                 max_source_bytes: 32_768,
                 max_candidates: 16,
@@ -1585,6 +1595,7 @@ mod tests {
             &go,
             &caller,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: 2,
                 max_source_bytes: 32_768,
                 max_candidates: 16,

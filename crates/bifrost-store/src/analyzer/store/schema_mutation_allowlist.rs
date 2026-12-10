@@ -17,14 +17,48 @@ use Kind::*;
 /// (file, statement kind, number of literals, why it cannot leave a stale
 /// schema loan on an inventory's connection).
 pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
+    // The id renaming helper of the Rust derivation checks drops the TEMP
+    // triggers of the relation it rewrites and restores them from their stored
+    // text, on the derivation connection a test passes in. No inventory shares
+    // it.
+    (
+        "bifrost-store/src/analyzer/store/rust_derivation_verify/rename.rs [test-support]",
+        Ddl,
+        1,
+        TestSupport,
+    ),
     // #11173 M6c-1 staged Rust summary writers. The pass staging database is
     // attached to the persistent summary writer (never an inventory's
     // connection); each worker spool is its own scratch connection.
+    // Batch worker reader connections open their own short transactions;
+    // they never share the persistent summary writer connection.
+    (
+        "bifrost-store/src/analyzer/store/unit_summaries.rs",
+        Transaction,
+        3,
+        Derivation,
+    ),
     (
         "bifrost-store/src/analyzer/store/rust_unit_summaries/staged.rs",
         Ddl,
-        4,
+        5,
         Derivation,
+    ),
+    // Test-only writer-local TEMP triggers count actual summary row mutations;
+    // they are removed with the counter and never share an inventory connection.
+    (
+        "bifrost-store/src/analyzer/store/test_support.rs [test-support]",
+        Ddl,
+        4,
+        TestSupport,
+    ),
+    // The P5a batch fixture opens one transaction on its own in-memory
+    // fixture connection to stage test-only rows; no inventory shares it.
+    (
+        "bifrost-store/src/analyzer/store/batch_fixture_language.rs [test-support]",
+        Typed,
+        1,
+        TestSupport,
     ),
     (
         "bifrost-store/src/analyzer/store/rust_unit_summaries/staged.rs [test-support]",
@@ -82,33 +116,11 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         4,
         TestSupport,
     ),
-    // #11173 unit + M6-0: test-only prior-frontier migration reconstruction,
-    // test_rewind_schema_to_migration, and dedicated capture dump setup/cleanup
-    // never run on a shipped inventory.
     (
-        "bifrost-core/src/cache_db.rs [test-support]",
-        Ddl,
-        4,
-        TestSupport,
-    ),
-    (
-        "bifrost-store/src/analyzer/store/rust_crate_capture_dump.rs [test-support]",
-        Ddl,
-        3,
-        TestSupport,
-    ),
-    (
-        "bifrost-store/src/analyzer/store/rust_crate_capture_equality.rs [test-support]",
-        Savepoint,
-        2,
-        TestSupport,
-    ),
-    (
-        // Explicit publication and scheduler selections in exporter fixtures
-        // use separate TEMP tables on their test readers.
+        // The selected-scheduler exporter fixture stages its explicit schedule.
         "bifrost-store/src/analyzer/store/rust_crate_derivation.rs [test-support]",
         Ddl,
-        2,
+        1,
         TestSupport,
     ),
     (
@@ -153,7 +165,15 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         1,
         NotSql,
     ),
-    ("bifrost-core/src/cache_db.rs", Pragma, 6, OwnConnection),
+    (
+        // The Ruby grammar's `begin` node kind in the shared failure-handler
+        // rule table; it is a language keyword, not a transaction.
+        "bifrost-rql/src/structural/search/failure_handler_state.rs",
+        Transaction,
+        1,
+        NotSql,
+    ),
+    ("bifrost-core/src/cache_db.rs", Pragma, 2, OwnConnection),
     // Retiring a cache database probes each Rust staging file with a
     // zero-timeout BEGIN EXCLUSIVE and ROLLBACK on its own short-lived
     // connection, never an inventory's.
@@ -171,17 +191,21 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     ),
     ("bifrost-core/src/cache_gc.rs", Ddl, 1, OwnConnection),
     ("bifrost-core/src/cache_gc.rs", Pragma, 2, OwnConnection),
+    // GC's worklist and its TEMP deletion triggers live only on the
+    // collection-owned connection and are dropped before it is released.
     (
         "bifrost-core/src/cache_gc_reclaim.rs",
         Ddl,
-        1,
+        8,
         OwnConnection,
     ),
     ("bifrost-core/src/cache_gc_roots.rs", Ddl, 1, OwnConnection),
     (
+        // Lowering a compound branch result opens one more read transaction
+        // for the branch value (#18276).
         "bifrost-ruby-analysis/src/analyzer/ruby/semantic.rs",
         Transaction,
-        4,
+        5,
         NotSql,
     ),
     (
@@ -210,40 +234,51 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         1,
         NotSql,
     ),
-    // #14705 added catalog migration 0032 (catalog_id and content-epoch triggers)
-    // on the catalog's own connection.
+    // Catalog migrations 0032 through 0035 run on the catalog's own connection.
     (
-        "bifrost-semantic/src/analyzer/semantic_model/catalog/db.rs",
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/db.rs",
         Ddl,
-        33,
+        36,
         OwnConnection,
     ),
     (
-        "bifrost-semantic/src/analyzer/semantic_model/catalog/db.rs",
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/db.rs",
         Pragma,
         2,
         OwnConnection,
     ),
     (
-        "bifrost-semantic/src/analyzer/semantic_model/catalog/mod.rs",
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/mod.rs",
         Ddl,
         1,
         OwnConnection,
     ),
     (
-        "bifrost-semantic/src/analyzer/semantic_model/catalog/mod.rs",
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/mod.rs",
         Pragma,
         1,
         OwnConnection,
     ),
     (
-        "bifrost-semantic/src/analyzer/semantic_model/catalog/rows.rs",
+        // The active-shard TEMP table and four view-creation literals,
+        // including the private JVM hierarchy view, are installed together
+        // on a separately opened catalog reader, never an inventory connection.
+        // The hierarchy view reads active_shards, not selection scratch tables.
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/rows.rs",
         Ddl,
+        5,
+        OwnConnection,
+    ),
+    // The lock projection is isolated on the catalog's own connection so
+    // a failed optional index write cannot leak partial rows.
+    (
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/rows.rs",
+        Savepoint,
         4,
         OwnConnection,
     ),
     (
-        "bifrost-semantic/src/analyzer/semantic_model/catalog/rows.rs",
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/rows.rs",
         Attach,
         1,
         OwnConnection,
@@ -257,15 +292,39 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     (
         "bifrost-store/src/analyzer/store/derived_publication_test_support.rs [test-support]",
         Ddl,
-        2,
+        3,
         TestSupport,
     ),
-    // #14727: the Go context writer checks the projection incarnation in
-    // its own immediate transaction.
+    // Fixture transactions withdraw derived rows or temporarily invalidate a
+    // source format while restoring the original immutable-manifest trigger.
+    (
+        "bifrost-store/src/analyzer/store/derived_publication_test_support.rs [test-support]",
+        Typed,
+        3,
+        TestSupport,
+    ),
+    // Mutation facts are published on the dedicated writer transaction after
+    // source witnesses are validated; inventory readers do not share it.
+    (
+        "bifrost-store/src/analyzer/store/module_member_mutation.rs",
+        Typed,
+        1,
+        Derivation,
+    ),
+    // Resolution batches validate their source and producer epoch in the same
+    // immediate transaction that replaces the derived rows.
+    (
+        "bifrost-store/src/analyzer/store/derived_publication.rs",
+        Typed,
+        1,
+        Derivation,
+    ),
+    // The Go context publication and fenced reuse paths each validate
+    // the selected projection in their own transaction.
     (
         "bifrost-store/src/analyzer/store/go_package_context.rs",
         Typed,
-        1,
+        2,
         Derivation,
     ),
     (
@@ -287,7 +346,7 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         Acquisition,
     ),
     (
-        "bifrost-store/src/analyzer/store/model_catalog.rs",
+        "bifrost-analysis/src/analyzer/semantic_model/catalog/store_reader.rs",
         Ddl,
         1,
         Derivation,
@@ -376,27 +435,30 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         // worker's own spool database (main.rust_owned_*), never an inventory.
         "bifrost-store/src/analyzer/store/rust_crate_binding_authority.rs",
         Ddl,
-        2,
+        1,
         Derivation,
     ),
     (
-        "bifrost-store/src/analyzer/store/rust_crate_binding_relation.rs",
-        Ddl,
-        3,
-        Derivation,
-    ),
-    (
-        // Verification selection/identity and selected-summary TEMP setup run
-        // on dedicated derivation/verifier connections, never an inventory.
+        // The source-scope view supports the module walk and selected overlays.
         "bifrost-store/src/analyzer/store/rust_crate_derivation.rs",
         Ddl,
-        6,
+        1,
         Derivation,
     ),
     (
+        // The scheduler's private TEMP proof carrier checks each admitted
+        // summary slot against its content witness in test/debug builds.
         "bifrost-store/src/analyzer/store/rust_crates.rs",
         Ddl,
-        5,
+        7,
+        Derivation,
+    ),
+    (
+        // Each derivation walk uses a savepoint to stage its admitted decisions
+        // atomically on the connection that owns the TEMP rows.
+        "bifrost-store/src/analyzer/store/rust_crates.rs",
+        Savepoint,
+        3,
         Derivation,
     ),
     // The package witness spool owns a private SQLite database.
@@ -460,6 +522,19 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         Derivation,
     ),
     (
+        // Test-support differential rolls back both poisoned and ordinary writes.
+        "bifrost-store/src/analyzer/store/rust_unit_summaries.rs",
+        Savepoint,
+        3,
+        Derivation,
+    ),
+    (
+        "bifrost-store/src/analyzer/store/rust_unit_summaries/placement_impl.rs",
+        Ddl,
+        1,
+        Derivation,
+    ),
+    (
         // The pass-owned TEMP tables for recorded walk inputs, created on the
         // summary writer connection beside the other Rust stage tables.
         "bifrost-store/src/analyzer/store/rust_unit_summaries/declared_inputs.rs",
@@ -504,23 +579,32 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         OwnConnection,
     ),
     // #14415 added generated_production's read snapshot (Deferred) on the
-    // catalog's own connection; #14705 added renew_leases' Immediate transaction.
+    // catalog's own connection; #14705 added renew_leases' Immediate
+    // transaction; #14377 adds a no-write Immediate reservation through the
+    // Python Store publication on that same catalog connection. #17803 adds
+    // the selection retry's Immediate transaction and the read snapshot's
+    // Deferred transaction. #15021 adds two report snapshots, one prepared
+    // publication writer (replacing an older writer), its mirror writer, the
+    // refused-attempt release writer, and the fresh-generation read; all use
+    // the catalog's own connection. #18549 centralizes receipt credit at the
+    // content-write commit boundary; 17 transaction forms remain.
     (
         "bifrost-analysis/src/analyzer/semantic_model/catalog/mod.rs",
         Typed,
         17,
         OwnConnection,
     ),
-    // #14415 repair-quarantine: the full-publication verification read
-    // (Deferred) and the repair write (Immediate), both on the semantic-pack
-    // catalog's own connection, never an inventory's.
+    // #14415 repair-quarantine verification and repair transactions both use
+    // the catalog's own connection, never an inventory's. #18549 centralizes
+    // repair receipt credit at the content-write commit boundary; only the
+    // verification transaction remains here.
     (
         "bifrost-analysis/src/analyzer/semantic_model/catalog/quarantine_repair.rs",
         Typed,
-        2,
+        1,
         OwnConnection,
     ),
-    ("bifrost-core/src/cache_db.rs", Typed, 41, OwnConnection),
+    ("bifrost-core/src/cache_db.rs", Typed, 39, OwnConnection),
     (
         "bifrost-core/src/cache_db/staged_import.rs",
         Typed,
@@ -537,29 +621,29 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     (
         "bifrost-core/src/cache_gc_reclaim.rs",
         Typed,
-        1,
+        2,
         OwnConnection,
     ),
     (
-        "bifrost-jvm-analysis/src/analyzer/jvm/external.rs",
+        "bifrost-store/src/analyzer/store/jvm_inventory.rs",
         Typed,
         2,
         Derivation,
     ),
     (
-        "bifrost-ruby-analysis/src/analyzer/ruby/signature_storage.rs",
+        "bifrost-store/src/analyzer/store/ruby_signatures.rs",
         Typed,
         4,
         OwnConnection,
     ),
     (
-        "bifrost-semantic/src/analyzer/semantic_model/catalog/db.rs",
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/db.rs",
         Typed,
         49,
         OwnConnection,
     ),
     (
-        "bifrost-semantic/src/analyzer/semantic_model/catalog/mod.rs",
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/mod.rs",
         Typed,
         5,
         OwnConnection,
@@ -595,12 +679,6 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         Derivation,
     ),
     (
-        "bifrost-store/src/analyzer/store/dependency_file_evidence.rs",
-        Typed,
-        1,
-        Derivation,
-    ),
-    (
         "bifrost-store/src/analyzer/store/import_graph.rs",
         Typed,
         5,
@@ -626,14 +704,27 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     ),
     (
         // Includes path_symbol_rows_for_files_at_snapshots and
-        // mounted_declaration_rows_for_files, each on its own read_conn_for_workspace.
+        // mounted_declaration_rows_for_files, each on its own read_conn_for_workspace,
+        // listing_fence's one read transaction (#14587), and
+        // structural_recovered_blob_inventory's one read transaction (#15246),
+        // and #16766's conditional deferred source-read snapshot. Selected
+        // inventory callers hold their fenced source_fact_read_lease first.
+        // The two publication-readiness queries and semantic-pack active-set
+        // reader also use read snapshots. #18919 shares the existing reverse
+        // candidate read snapshot with the Java pathless-import inventory.
+        // Two bounded path/import collection readers use selected read
+        // transactions before file-local attribution.
+        // #18909 package-only reads share the existing import hydration transaction.
+        // #18909's bounded segment probes share the reverse candidate read transaction.
+        // The #19174 batch qualifier reader uses a generation-checked
+        // transaction on its own checked-out reader.
         "bifrost-store/src/analyzer/store/mod.rs",
         Typed,
-        76,
+        88,
         Derivation,
     ),
     (
-        "bifrost-store/src/analyzer/store/model_catalog.rs",
+        "bifrost-analysis/src/analyzer/semantic_model/catalog/store_reader.rs",
         Typed,
         1,
         Derivation,
@@ -702,10 +793,11 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     ),
     (
         // Claim the durable attempt and pin selected inputs, unavailable
-        // walks and final witness reads in their own snapshots.
+        // walks and final witness reads in their own snapshots. The scoped
+        // fallback rechecks and clears its active attempt in one transaction.
         "bifrost-store/src/analyzer/store/rust_crates.rs",
         Typed,
-        11,
+        12,
         Derivation,
     ),
     (
@@ -723,10 +815,11 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     ),
     (
         // The eighth site publishes repaired version metadata in an immediate
-        // transaction on the summary pass's writer connection.
+        // transaction on the summary pass's writer connection. The ninth uses
+        // one selected read transaction for completeness and prefix surfaces.
         "bifrost-store/src/analyzer/store/rust_unit_summaries.rs",
         Typed,
-        8,
+        9,
         Derivation,
     ),
     (
@@ -736,9 +829,12 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         TestSupport,
     ),
     (
+        // Includes the demand-publication completeness read and immediate
+        // write transaction for source-preserving semantic IR publication,
+        // plus snapshot reads that admit the persisted decode reservation.
         "bifrost-store/src/analyzer/store/semantic_ir/mod.rs",
         Typed,
-        17,
+        18,
         Derivation,
     ),
     (
@@ -752,6 +848,33 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         Typed,
         1,
         Derivation,
+    ),
+    // The Java and Scala manifest-validator tests build a one-table scratch
+    // database and call the crate-private writer in a transaction on it. No
+    // inventory shares that connection.
+    (
+        "bifrost-store/src/analyzer/store/source_facts/java_tests.rs [test-support]",
+        Ddl,
+        1,
+        TestSupport,
+    ),
+    (
+        "bifrost-store/src/analyzer/store/source_facts/java_tests.rs [test-support]",
+        Typed,
+        1,
+        TestSupport,
+    ),
+    (
+        "bifrost-store/src/analyzer/store/source_facts/scala_tests.rs [test-support]",
+        Ddl,
+        1,
+        TestSupport,
+    ),
+    (
+        "bifrost-store/src/analyzer/store/source_facts/scala_tests.rs [test-support]",
+        Typed,
+        1,
+        TestSupport,
     ),
     (
         "bifrost-store/src/analyzer/store/source_publication.rs",
@@ -781,10 +904,26 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     ),
     (
         // #14727: capture all input delta bases on a checked-out reader.
+        // Workspace head adoption also uses the store's writer transaction.
+        // Batched selected module anchors use a bounded read transaction.
         "bifrost-store/src/analyzer/store/workspace_inputs.rs",
         Typed,
-        1,
+        3,
         Derivation,
+    ),
+    (
+        // The seed mapping is temporary and belongs to the store writer, not
+        // to a reader holding a selection-inventory schema loan.
+        "bifrost-store/src/analyzer/store/workspace_seed/common.rs",
+        Ddl,
+        1,
+        OwnConnection,
+    ),
+    (
+        "bifrost-store/src/analyzer/store/workspace_seed/mod.rs",
+        Typed,
+        1,
+        OwnConnection,
     ),
     (
         "bifrost-analysis/src/analyzer/store_support/selection_test_support.rs [test-support]",
@@ -794,27 +933,18 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     ),
     (
         "bifrost-analysis/src/analyzer/store_support/test_support.rs [test-support]",
-        Ddl,
-        5,
-        TestSupport,
-    ),
-    (
-        "bifrost-analysis/src/analyzer/store_support/test_support.rs [test-support]",
         Typed,
         1,
         TestSupport,
     ),
-    // Includes migrations 0514 through 0534, 0542 (#14451), the seven M5 migrations
-    // (0543..0549), 0550 (#15006), 0551 (#14196), Rust walk migrations 0552 and 0553,
-    // manifest-set migration 0554, policy-unit peak migration 0556, route-input
-    // migration 0558, extern-crate macro_use scope migration 0560 (#14875), the
-    // #15125 Rust frontier footprint-digest migration 0562, closed-version
-    // reclaim migration 0563 (#13570), inventory decisions migration 0564
-    // (#14160), gap reference endpoint index drop 0567 (#15545), placement
-    // root routes 0568 (#11173) and frontier footprint PK 0569 (#15546); one
-    // DDL literal per migration. These run while cache_db owns bootstrap,
-    // before any inventory borrows the connection.
-    ("bifrost-core/src/cache_db.rs", Ddl, 218, OwnConnection),
+    // Schema bootstrap (0589-baseline.sql, 0592-0597 and 0599 migrations, and generated current-schema.sql;
+    // pre-floor migrations squashed by #15587 M2b). These run while cache_db
+    // owns bootstrap, before any inventory borrows the connection. The baseline
+    // includes the semantic construction and decode reservation scalars.
+    // #28 preserves planner statistics during migration; 0596 and 0597 add migrations.
+    // Snapshot planner statistics across table rebuilds on the migration-owned connection.
+    // Reloading preserved planner statistics runs ANALYZE sqlite_schema on that connection.
+    ("bifrost-core/src/cache_db.rs", Ddl, 16, OwnConnection),
     ("bifrost-mcp/src/revision_record.rs", Transaction, 1, NotSql),
     (
         "bifrost-store/src/analyzer/store/candidate_isolation.rs",
@@ -823,11 +953,10 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         Derivation,
     ),
     (
-        // Includes the M6-0 rewind helper's pragma_update calls (foreign
-        // keys, legacy_alter_table, user_version) on a test store.
+        // Current-baseline fixture mints lineage and stamps its requested version.
         "bifrost-core/src/cache_db.rs [test-support]",
         Typed,
-        9,
+        2,
         TestSupport,
     ),
     (
@@ -838,13 +967,13 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     ),
     // #14705 added epoch-trigger coverage tests (CREATE TRIGGER) in catalog/db.rs.
     (
-        "bifrost-semantic/src/analyzer/semantic_model/catalog/db.rs [test-support]",
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/db.rs [test-support]",
         Ddl,
-        7,
+        8,
         TestSupport,
     ),
     (
-        "bifrost-semantic/src/analyzer/semantic_model/catalog/db.rs [test-support]",
+        "bifrost-semantic-model/src/analyzer/semantic_model/catalog/db.rs [test-support]",
         Typed,
         3,
         TestSupport,
@@ -864,7 +993,7 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     (
         "bifrost-store/src/analyzer/store/mod.rs [test-support]",
         Ddl,
-        5,
+        4,
         TestSupport,
     ),
     (
@@ -922,41 +1051,15 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         TestSupport,
     ),
     (
-        // The oracle brackets its probe in a savepoint on the capture
-        // session's own connection, only where test-support sessions exist.
-        "bifrost-store/src/analyzer/store/rust_crate_capture_equality.rs [test-support]",
-        Savepoint,
-        2,
-        TestSupport,
-    ),
-    (
-        "bifrost-store/src/analyzer/store/rust_summary_equality_probes.rs [test-support]",
-        Ddl,
-        3,
-        TestSupport,
-    ),
-    (
-        "bifrost-store/src/analyzer/store/rust_summary_equality_probes.rs [test-support]",
-        Savepoint,
-        4,
-        TestSupport,
-    ),
-    (
-        "bifrost-store/src/analyzer/store/rust_summary_equality_probes.rs [test-support]",
-        Pragma,
-        1,
-        TestSupport,
-    ),
-    (
         "bifrost-store/src/analyzer/store/source_publication.rs",
         Pragma,
-        1,
+        2,
         Derivation,
     ),
     (
         "bifrost-store/src/analyzer/store/semantic_ir/mod.rs [test-support]",
         Typed,
-        1,
+        2,
         TestSupport,
     ),
     (
@@ -966,18 +1069,6 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         TestSupport,
     ),
     (
-        "bifrost-store/src/analyzer/store/source_facts/scala_tests.rs [test-support]",
-        Ddl,
-        1,
-        TestSupport,
-    ),
-    (
-        "bifrost-store/src/analyzer/store/source_facts/scala_tests.rs [test-support]",
-        Savepoint,
-        2,
-        TestSupport,
-    ),
-    (
         "bifrost-store/src/analyzer/store/surface_relations.rs [test-support]",
         Ddl,
         1,
@@ -986,12 +1077,6 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     (
         "bifrost-store/src/analyzer/store/surface_relations.rs [test-support]",
         Typed,
-        1,
-        TestSupport,
-    ),
-    (
-        "bifrost-store/src/analyzer/store/test_adapters.rs [test-support]",
-        Ddl,
         1,
         TestSupport,
     ),

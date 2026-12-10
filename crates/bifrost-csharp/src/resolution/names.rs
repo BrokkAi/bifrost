@@ -155,24 +155,16 @@ impl Producer<'_, '_> {
         prefix_reference: Option<ResolutionSiteId>,
         names: &[ResolutionNameId],
     ) {
-        self.facts
-            .root_references
-            .push(ResolutionRootReferenceFact {
+        self.facts.push_root_reference(
+            ResolutionRootReferenceFact {
                 reference,
                 root_scope,
                 anchor,
                 prefix_reference,
                 owner_continued: false,
-            });
-        for (position, &name) in names.iter().enumerate() {
-            self.facts
-                .root_reference_segments
-                .push(ResolutionRootReferenceSegmentFact {
-                    reference,
-                    position: dense_ordinal(position, "root reference segment"),
-                    name,
-                });
-        }
+            },
+            names.iter().copied(),
+        );
     }
 
     /// Only member-access spines rooted in the already supported this/base

@@ -5,13 +5,21 @@ use brokk_bifrost_core::analyzer::project::{PartialWorkspaceListing, Project};
 
 use brokk_bifrost_core::git_file::parse_rev_path;
 
-use brokk_bifrost_core::git_file::read_git_file;
+use brokk_bifrost_core::git_file::{PinnedRevisionTree, RevisionPathDecision};
 
 use brokk_bifrost_core::git_file::resolve_git_file_path;
+
+use brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPathClass;
 
 use crate::model_context;
 
 use brokk_bifrost_analysis::path_utils::AmbiguousPathInput;
+
+use brokk_bifrost_analysis::path_utils::AnalyzerOwnedPathInput;
+
+use brokk_bifrost_core::analyzer::project::SourcePathRefusal;
+
+use brokk_bifrost_core::analyzer_owned_paths::analyzer_owned_refusal;
 
 use brokk_bifrost_analysis::path_utils::ResolvedFileInput;
 
@@ -25,13 +33,13 @@ use brokk_bifrost_core::path_utils::normalize_pattern;
 
 use brokk_bifrost_core::path_utils::rel_path_string;
 
-use brokk_bifrost_core::analyzer::project_reads::{WorkspacePathKind, workspace_path_kind};
+use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
 use brokk_bifrost_core::contained_read;
-use brokk_bifrost_core::path_utils::workspace_rel_path;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::Path;
 
 const DEFAULT_FIND_FILES_CONTAINING_LIMIT: usize = 50;
 const DEFAULT_SEARCH_FILE_CONTENTS_CONTEXT: usize = 2;
@@ -72,6 +80,33 @@ pub struct GetFileContentsResult {
     pub not_found: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub ambiguous_paths: Vec<AmbiguousPathInput>,
+    /// Always serialized. `false` when a read behind the answer failed or was
+    /// refused; `incomplete_reasons` says why (#15918).
+    pub complete: bool,
+    #[serde(default)]
+    pub incomplete_reasons: Vec<String>,
+    /// Inputs in the analyzer-owned namespace (git metadata, generated state,
+    /// store files). They are refused whether or not they exist, and appear
+    /// here only, never in `not_found`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub analyzer_owned_paths: Vec<AnalyzerOwnedPathInput>,
+}
+
+impl crate::searchtools::summaries::ReadCompleted for GetFileContentsResult {
+    fn reports_complete(&self) -> bool {
+        self.complete && self.incomplete_reasons.is_empty()
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        self.complete = false;
+        self.incomplete_reasons
+            .push(crate::searchtools::summaries::read_incomplete_notice(Some(
+                reason,
+            )));
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +131,22 @@ pub struct FindFilesContainingResult {
     pub incomplete_reasons: Vec<String>,
 }
 
+impl crate::searchtools::summaries::ReadCompleted for FindFilesContainingResult {
+    fn reports_complete(&self) -> bool {
+        self.incomplete_reasons.is_empty()
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        self.incomplete_reasons
+            .push(crate::searchtools::summaries::read_incomplete_notice(Some(
+                reason,
+            )));
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchFileContentsResult {
     pub matches: Vec<FileMatchGroup>,
@@ -111,6 +162,27 @@ pub struct SearchFileContentsResult {
     /// exist" (#3092).
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub unmatched_paths: Vec<String>,
+    /// `file_path` as the caller wrote it, when it names a path in the
+    /// analyzer-owned namespace. It is refused whether or not it exists and
+    /// appears here only, never in `unmatched_paths`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub analyzer_owned_paths: Vec<AnalyzerOwnedPathInput>,
+}
+
+impl crate::searchtools::summaries::ReadCompleted for SearchFileContentsResult {
+    fn reports_complete(&self) -> bool {
+        self.incomplete_reasons.is_empty()
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        self.incomplete_reasons
+            .push(crate::searchtools::summaries::read_incomplete_notice(Some(
+                reason,
+            )));
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,6 +209,8 @@ pub fn get_file_contents(
     let mut files = Vec::new();
     let mut not_found = Vec::new();
     let mut ambiguous_paths = Vec::new();
+    let mut analyzer_owned_paths = Vec::new();
+    let mut incomplete_reasons = Vec::new();
 
     for input in params.file_paths {
         let trimmed = input.trim();
@@ -144,71 +218,147 @@ pub fn get_file_contents(
             continue;
         }
 
-        let resolved = resolver.resolve_literal(trimmed);
-        if let ResolvedFileInput::File(file) = resolved {
-            match project.read_source(&file) {
-                Ok(content) => {
-                    let sampled = model_context::sample(&content);
-                    files.push(FileContent {
-                        path: rel_path_string(&file),
-                        content: sampled.text,
-                        truncated: sampled.truncated,
-                        total_lines: Some(sampled.total_lines),
-                        head_lines: sampled.truncated.then_some(sampled.head_shown),
-                        tail_lines: sampled.truncated.then_some(sampled.tail_shown),
-                    })
+        // Windows filenames cannot contain `:`, so a non-drive `rev:path`
+        // selector cannot name a live workspace file on Windows. Its literal
+        // is judged by the analyzer-owned namespace alone, before live path
+        // validation rejects the colon; the revision branch below then applies
+        // the same ownership refusals as on every other host.
+        let resolved = match windows_only_rev_path(trimmed, cfg!(windows)) {
+            Some(_) => lexically_owned_literal(project, trimmed),
+            None => resolver.resolve_literal(trimmed),
+        };
+        // A refusal at the literal path, kept when the spelling could also be
+        // `rev:path` so a Git ref that shares a generated directory prefix
+        // (`catalog/topic:src/ok.rs`) still reads history.
+        let mut owned_literal = None;
+        match &resolved {
+            ResolvedFileInput::File(file) => {
+                match project.read_source(file) {
+                    Ok(content) => files.push(file_content(rel_path_string(file), &content)),
+                    Err(error) => {
+                        incomplete_reasons
+                            .push(format!("read_source {}: {error}", rel_path_string(file)));
+                        record_read_failure(
+                            trimmed,
+                            &error,
+                            &mut not_found,
+                            &mut analyzer_owned_paths,
+                        );
+                    }
                 }
-                Err(error) => not_found.push(unreadable_input(trimmed, &error)),
+                continue;
             }
+            ResolvedFileInput::AnalyzerOwned(item) => {
+                if parse_rev_path(trimmed).is_none() {
+                    analyzer_owned_paths.push(item.clone());
+                    continue;
+                }
+                owned_literal = Some(item.clone());
+            }
+            ResolvedFileInput::Blocked { .. }
+            | ResolvedFileInput::Ambiguous(_)
+            | ResolvedFileInput::NotFound(_) => {}
+        }
+
+        // A blocked literal claims the input before the colon, drive or
+        // revision branches can reinterpret it.
+        if let ResolvedFileInput::Blocked { input, kind } = &resolved {
+            let entry = blocked_input(input, *kind);
+            if blocked_read_is_incomplete(*kind) {
+                incomplete_reasons.push(format!("read_source {entry}"));
+            }
+            not_found.push(entry);
             continue;
         }
 
-        if let Some(literal_file) = literal_workspace_file_with_colon(project, trimmed) {
-            match project.read_source(&literal_file) {
-                Ok(content) => {
-                    let sampled = model_context::sample(&content);
-                    files.push(FileContent {
-                        path: rel_path_string(&literal_file),
-                        content: sampled.text,
-                        truncated: sampled.truncated,
-                        total_lines: Some(sampled.total_lines),
-                        head_lines: sampled.truncated.then_some(sampled.head_shown),
-                        tail_lines: sampled.truncated.then_some(sampled.tail_shown),
-                    });
+        // Ownership is already decided for a refused literal, so it is never
+        // probed as a colon-named file; a rev-shaped owned literal still
+        // reaches the revision branch below.
+        if owned_literal.is_none() {
+            match literal_workspace_file_with_colon(project, trimmed) {
+                Some(ColonLiteral::File(literal_file)) => {
+                    match project.read_source(&literal_file) {
+                        Ok(content) => {
+                            let sampled = model_context::sample(&content);
+                            files.push(FileContent {
+                                path: rel_path_string(&literal_file),
+                                content: sampled.text,
+                                truncated: sampled.truncated,
+                                total_lines: Some(sampled.total_lines),
+                                head_lines: sampled.truncated.then_some(sampled.head_shown),
+                                tail_lines: sampled.truncated.then_some(sampled.tail_shown),
+                            })
+                        }
+                        Err(error) => {
+                            incomplete_reasons.push(format!(
+                                "read_source {}: {error}",
+                                rel_path_string(&literal_file)
+                            ));
+                            not_found.push(unreadable_input(trimmed, &error));
+                        }
+                    }
+                    continue;
                 }
-                Err(error) => not_found.push(unreadable_input(trimmed, &error)),
+                Some(ColonLiteral::Owned(item)) => {
+                    analyzer_owned_paths.push(item);
+                    continue;
+                }
+                Some(ColonLiteral::Refused { diagnostic, kind }) => {
+                    if blocked_read_is_incomplete(kind) {
+                        incomplete_reasons.push(format!("read_source {diagnostic}"));
+                    }
+                    not_found.push(diagnostic);
+                    continue;
+                }
+                None => {}
             }
-            continue;
         }
 
         if has_drive_letter_prefix(&normalize_pattern(trimmed)) {
-            not_found.push(trimmed.to_string());
+            match owned_literal {
+                Some(item) => analyzer_owned_paths.push(item),
+                None => not_found.push(trimmed.to_string()),
+            }
             continue;
         }
 
         if let Some((rev, path)) = parse_rev_path(trimmed) {
             let abs_path = resolve_git_file_path(path, project.root());
-            match read_git_file(rev, &abs_path) {
-                Ok(content) => {
-                    let sampled = model_context::sample(&content);
-                    files.push(FileContent {
-                        path: trimmed.to_string(),
-                        content: sampled.text,
-                        truncated: sampled.truncated,
-                        total_lines: Some(sampled.total_lines),
-                        head_lines: sampled.truncated.then_some(sampled.head_shown),
-                        tail_lines: sampled.truncated.then_some(sampled.tail_shown),
-                    });
-                }
-                Err(err) => not_found.push(err),
+            let refused = |class| AnalyzerOwnedPathInput {
+                input: trimmed.to_string(),
+                class,
+            };
+            // A revision spelling of an analyzer-owned path is refused like
+            // the live one, even outside any repository. The lexical check
+            // runs before the pinned tree opens, so a revision selector never
+            // reads a blob the live spelling would refuse.
+            if let Some(class) = classify_rev_target(project, &abs_path) {
+                analyzer_owned_paths.push(refused(class));
+                continue;
+            }
+            match read_pinned_revision_file(project.root(), rev, path) {
+                Ok(content) => files.push(file_content(trimmed.to_string(), &content)),
+                Err(err) => match owned_literal {
+                    Some(item) => analyzer_owned_paths.push(item),
+                    None => {
+                        if err.is_incomplete() {
+                            incomplete_reasons.push(format!("read_source {trimmed}: {err}"));
+                        }
+                        not_found.push(err.to_string());
+                    }
+                },
             }
             continue;
         }
 
         match resolved {
-            ResolvedFileInput::File(_) => unreachable!("file case handled above"),
+            ResolvedFileInput::File(_)
+            | ResolvedFileInput::AnalyzerOwned(_)
+            | ResolvedFileInput::Blocked { .. } => {
+                unreachable!("file, owned and blocked cases handled above")
+            }
             ResolvedFileInput::Ambiguous(item) => ambiguous_paths.push(item),
-            ResolvedFileInput::NotFound(item) => not_found.push(unresolved_input(project, item)),
+            ResolvedFileInput::NotFound(item) => not_found.push(item),
         }
     }
 
@@ -216,10 +366,107 @@ pub fn get_file_contents(
         files,
         not_found,
         ambiguous_paths,
+        analyzer_owned_paths,
+        complete: incomplete_reasons.is_empty(),
+        incomplete_reasons,
     }
 }
 
-fn literal_workspace_file_with_colon(project: &dyn Project, input: &str) -> Option<ProjectFile> {
+fn file_content(path: String, content: &str) -> FileContent {
+    let sampled = model_context::sample(content);
+    FileContent {
+        path,
+        content: sampled.text,
+        truncated: sampled.truncated,
+        total_lines: Some(sampled.total_lines),
+        head_lines: sampled.truncated.then_some(sampled.head_shown),
+        tail_lines: sampled.truncated.then_some(sampled.tail_shown),
+    }
+}
+
+/// A read that failed after resolution. An analyzer-owned refusal (a raced
+/// path) lands in its own bucket; any other failure is `not_found`.
+fn record_read_failure(
+    input: &str,
+    error: &std::io::Error,
+    not_found: &mut Vec<String>,
+    analyzer_owned_paths: &mut Vec<AnalyzerOwnedPathInput>,
+) {
+    match analyzer_owned_refusal(error) {
+        Some(refusal) => analyzer_owned_paths.push(AnalyzerOwnedPathInput {
+            input: input.to_string(),
+            class: refusal.class,
+        }),
+        None => not_found.push(unreadable_input(input, error)),
+    }
+}
+
+/// The ownership class of an absolute `rev:path` target, by workspace
+/// admission when it lies under the root and by the namespace otherwise.
+fn classify_rev_target(
+    project: &dyn Project,
+    candidate: &std::path::Path,
+) -> Option<AnalyzerOwnedPathClass> {
+    if let Ok(relative) = candidate.strip_prefix(project.root())
+        && let Some(SourcePathRefusal::Owned(class)) = project.source_path_refusal(relative)
+    {
+        return Some(class);
+    }
+    project.analyzer_owned_paths().classify(candidate)
+}
+
+/// A `rev:path` literal that cannot name a live file, judged by the
+/// analyzer-owned namespace without any probe of disk: owned when its
+/// workspace-relative spelling lies in that namespace, otherwise not found.
+fn lexically_owned_literal(project: &dyn Project, input: &str) -> ResolvedFileInput {
+    let class = brokk_bifrost_core::analyzer_owned_paths::normalize_relative(Path::new(
+        &normalize_pattern(input),
+    ))
+    .and_then(|relative| {
+        project
+            .analyzer_owned_paths()
+            .classify(&project.root().join(relative))
+    });
+    match class {
+        Some(class) => ResolvedFileInput::AnalyzerOwned(AnalyzerOwnedPathInput {
+            input: input.to_string(),
+            class,
+        }),
+        None => ResolvedFileInput::NotFound(input.to_string()),
+    }
+}
+
+/// On Windows, a colon cannot appear in any workspace-relative filename
+/// component, so a non-drive `rev:path` selector can never be a live file and
+/// must bypass live literal path validation.
+fn windows_only_rev_path(trimmed: &str, windows: bool) -> Option<(&str, &str)> {
+    if !windows || has_drive_letter_prefix(&normalize_pattern(trimmed)) {
+        return None;
+    }
+    parse_rev_path(trimmed)
+}
+
+/// Resolve a colon-bearing literal through the project's own path decision.
+/// `Some(Ok(file))` claims the input as an admitted workspace file,
+/// `Some(Err(diagnostic))` claims it as blocked, and `None` lets the caller
+/// try the `rev:path` grammar: only a view-confirmed nonliteral may fall
+/// through. No file is minted for an unadmitted revision entry.
+/// A colon-bearing literal the view claims outright. An analyzer-owned
+/// spelling keeps its typed class so callers report it as a refusal, never as
+/// an ordinary missing file.
+enum ColonLiteral {
+    File(ProjectFile),
+    Owned(AnalyzerOwnedPathInput),
+    Refused {
+        diagnostic: String,
+        kind: WorkspacePathKind,
+    },
+}
+
+fn literal_workspace_file_with_colon(project: &dyn Project, input: &str) -> Option<ColonLiteral> {
+    if cfg!(windows) {
+        return None;
+    }
     parse_rev_path(input)?;
     let normalized = normalize_pattern(input);
     let path = std::path::Path::new(&normalized);
@@ -241,14 +488,166 @@ fn literal_workspace_file_with_colon(project: &dyn Project, input: &str) -> Opti
         return None;
     }
 
-    let file = ProjectFile::new(project.root().to_path_buf(), rel);
-    // A refused path is claimed too, so its read reports the refusal instead
-    // of the input falling through to a `rev:path` lookup.
+    // Ownership is a namespace property, decided before any probe of disk:
+    // a colon-named literal in the analyzer-owned namespace is refused, never
+    // read, even when the view would otherwise admit the spelling.
+    if let Some(SourcePathRefusal::Owned(class)) = project.source_path_refusal(&rel) {
+        return Some(ColonLiteral::Owned(AnalyzerOwnedPathInput {
+            input: input.to_string(),
+            class,
+        }));
+    }
+    // The view claims a legitimate literal outright: an admitted file, or any
+    // blocked outcome. Only a view-confirmed nonliteral or proven absence may
+    // try `parse_rev_path`.
+    match project.lookup_literal(&rel) {
+        (Some(file), _) => Some(ColonLiteral::File(file)),
+        (None, WorkspacePathKind::Absent | WorkspacePathKind::Directory) => None,
+        (None, kind) => Some(ColonLiteral::Refused {
+            diagnostic: blocked_input(&normalized, kind),
+            kind,
+        }),
+    }
+}
+
+/// Whether a refused literal left the answer missing: the workspace refused the
+/// path or could not certify it, or the view saw a file it will not admit. A
+/// non-regular file is a definitive answer, not a missing read.
+fn blocked_read_is_incomplete(kind: WorkspacePathKind) -> bool {
     matches!(
-        workspace_path_kind(project.root(), file.rel_path()),
-        WorkspacePathKind::File | WorkspacePathKind::Refused
+        kind,
+        WorkspacePathKind::File | WorkspacePathKind::Refused | WorkspacePathKind::Indeterminate
     )
-    .then_some(file)
+}
+
+fn blocked_input(input: &str, kind: WorkspacePathKind) -> String {
+    match kind {
+        WorkspacePathKind::Refused => {
+            format!("{input}: the path resolves outside the workspace; the read was refused")
+        }
+        WorkspacePathKind::Indeterminate => {
+            format!("{input}: the workspace cannot certify this path; the read is unavailable")
+        }
+        WorkspacePathKind::Other => format!("{input}: not a regular file"),
+        _ => input.to_string(),
+    }
+}
+
+/// Read an explicit `rev:path` through a pinned revision tree: lexical
+/// admission with pinned modes, then a pinned blob read. Symlink, gitlink,
+/// nonregular and outside-scope coordinates are refused without live
+/// canonicalization.
+#[derive(Debug)]
+enum PinnedRevisionReadError {
+    /// The input definitively names no file; the answer is complete.
+    Absent(String),
+    /// The read failed or was refused; the answer is incomplete.
+    Incomplete(String),
+}
+
+impl PinnedRevisionReadError {
+    fn is_incomplete(&self) -> bool {
+        matches!(self, Self::Incomplete(_))
+    }
+}
+
+impl std::fmt::Display for PinnedRevisionReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent(message) | Self::Incomplete(message) => f.write_str(message),
+        }
+    }
+}
+
+fn read_pinned_revision_file(
+    root: &Path,
+    rev: &str,
+    path: &str,
+) -> Result<String, PinnedRevisionReadError> {
+    let rel = historical_coordinate(path, root).map_err(PinnedRevisionReadError::Incomplete)?;
+    let pinned = PinnedRevisionTree::open(root, rev).map_err(|err| {
+        PinnedRevisionReadError::Incomplete(format!("bad git revision `{rev}`: {err}"))
+    })?;
+    let display = rel.to_string_lossy().replace('\\', "/");
+    let oid = match pinned.lookup(&rel) {
+        Ok(RevisionPathDecision::File { oid, .. }) => oid,
+        Ok(RevisionPathDecision::Absent) => {
+            return Err(PinnedRevisionReadError::Absent(format!(
+                "path `{display}` is absent at git revision `{rev}`"
+            )));
+        }
+        Ok(RevisionPathDecision::Refused) => {
+            return Err(PinnedRevisionReadError::Incomplete(format!(
+                "`{rev}:{display}` is a symbolic link; the read was refused"
+            )));
+        }
+        Ok(RevisionPathDecision::Other) => {
+            return Err(PinnedRevisionReadError::Absent(format!(
+                "`{rev}:{display}` is not a regular file"
+            )));
+        }
+        Ok(RevisionPathDecision::Directory) => {
+            return Err(PinnedRevisionReadError::Absent(format!(
+                "`{rev}:{display}` is a directory"
+            )));
+        }
+        Ok(RevisionPathDecision::Indeterminate) => {
+            return Err(PinnedRevisionReadError::Absent(format!(
+                "`{rev}:{display}` is unavailable (a gitlink or opaque entry)"
+            )));
+        }
+        Err(error) => {
+            return Err(PinnedRevisionReadError::Incomplete(format!(
+                "unable to inspect `{rev}:{display}`: {error}"
+            )));
+        }
+    };
+    let bytes = pinned.read_blob(&rel, oid).map_err(|err| {
+        PinnedRevisionReadError::Incomplete(format!("failed to read `{rev}:{display}`: {err}"))
+    })?;
+    if looks_binary(&bytes) {
+        return Err(PinnedRevisionReadError::Absent(format!(
+            "path `{display}` at git revision `{rev}` is binary and cannot be returned as text"
+        )));
+    }
+    // Non-UTF8 text (legacy encodings like Windows-1252/GBK) passes the
+    // binary check above; convert lossily so pinned-revision reads tolerate
+    // the same files a live session does.
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The lexical workspace-relative coordinate of a historical path, without
+/// touching the live filesystem. Preserves native filename components (such as
+/// a literal backslash in a Unix Git entry name).
+fn historical_coordinate(path: &str, root: &Path) -> Result<std::path::PathBuf, String> {
+    let trimmed = path.trim();
+    let absolute = resolve_git_file_path(trimmed, root);
+    let rel = absolute.strip_prefix(root).map_err(|_| {
+        format!(
+            "path is outside the workspace: {} (workspace: {})",
+            absolute.display(),
+            root.display()
+        )
+    })?;
+    let mut normalized = std::path::PathBuf::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => normalized.push(name),
+            _ => return Err(format!("invalid workspace path: {trimmed}")),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(format!("invalid workspace path: {trimmed}"));
+    }
+    Ok(normalized)
+}
+
+/// The same classification libgit2's `git_blob_is_binary` applies: a NUL byte
+/// in the first 8000 bytes.
+fn looks_binary(bytes: &[u8]) -> bool {
+    const BINARY_SNIFF_BYTES: usize = 8000;
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|byte| *byte == 0)
 }
 
 /// A `not_found` entry for an input whose read failed. A read the workspace
@@ -259,18 +658,6 @@ fn unreadable_input(input: &str, error: &std::io::Error) -> String {
         format!("{input}: {error}")
     } else {
         input.to_string()
-    }
-}
-
-/// A `not_found` entry for an input that names no workspace file, saying when
-/// the path exists but resolves outside the workspace.
-fn unresolved_input(project: &dyn Project, input: String) -> String {
-    let refused = workspace_rel_path(&input)
-        .is_some_and(|rel| workspace_path_kind(project.root(), &rel) == WorkspacePathKind::Refused);
-    if refused {
-        format!("{input}: the path resolves outside the workspace; the read was refused")
-    } else {
-        input
     }
 }
 
@@ -367,12 +754,15 @@ pub fn search_file_contents(
             invalid_patterns,
             ambiguous_paths: Vec::new(),
             unmatched_paths: Vec::new(),
+            analyzer_owned_paths: Vec::new(),
             incomplete_reasons: Vec::new(),
         };
     }
 
     let mut ambiguous_paths = Vec::new();
     let mut unmatched_paths = Vec::new();
+    let mut analyzer_owned_paths = Vec::new();
+    let mut selector_reasons = Vec::new();
     let filter_requested = params
         .file_path
         .as_deref()
@@ -393,6 +783,22 @@ pub fn search_file_contents(
                     raw.trim()
                 ));
                 Some(WorkspacePathSelector::Refused)
+            }
+            WorkspacePathSelector::AnalyzerOwned(class) => {
+                analyzer_owned_paths.push(AnalyzerOwnedPathInput {
+                    input: raw.trim().to_string(),
+                    class,
+                });
+                Some(WorkspacePathSelector::AnalyzerOwned(class))
+            }
+            WorkspacePathSelector::Indeterminate => {
+                // The view cannot certify the selector's path: the scan is
+                // incomplete, never a confident zero-match answer.
+                selector_reasons.push(format!(
+                    "path_selector {}: the workspace cannot certify this path",
+                    raw.trim()
+                ));
+                Some(WorkspacePathSelector::Indeterminate)
             }
             matcher => {
                 // An ambiguous basename is reported as such rather than
@@ -499,6 +905,7 @@ pub fn search_file_contents(
 
     let mut groups = Vec::new();
     let mut incomplete_reasons = listing_reasons;
+    incomplete_reasons.append(&mut selector_reasons);
     for (group, reason) in results {
         if let Some(group) = group {
             groups.push(group);
@@ -530,6 +937,7 @@ pub fn search_file_contents(
         invalid_patterns,
         ambiguous_paths,
         unmatched_paths,
+        analyzer_owned_paths,
         incomplete_reasons,
     }
 }
@@ -610,6 +1018,141 @@ mod tests {
     use crate::file_tools::*;
 
     use brokk_bifrost_analysis::test_support::AnalyzerFixture as Fixture;
+
+    // A colon-named workspace file (`rev:a.rs`) exists only on Unix; on
+    // Windows that spelling is always a revision selector.
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15918: selected file disappearance was reported as a complete not-found answer"
+    )]
+    fn selected_files_disappearing_at_read_are_incomplete() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::analyzer::project::TestProject;
+        use brokk_bifrost_rust_analysis::RustAnalyzer;
+        use std::collections::BTreeSet;
+        use std::path::Path;
+        struct DisappearingProject(TestProject);
+        impl Project for DisappearingProject {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn analyzable_files(
+                &self,
+                _language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.all_files()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(BTreeSet::from([ProjectFile::new(
+                    self.root().to_path_buf(),
+                    "a.rs",
+                )]))
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                (path == Path::new("a.rs"))
+                    .then(|| ProjectFile::new(self.root().to_path_buf(), path))
+            }
+            fn read_source(&self, _file: &ProjectFile) -> std::io::Result<String> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "file removed after selection",
+                ))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rev:a.rs"), "fn a() {}").unwrap();
+        let analyzer = RustAnalyzer::from_project(DisappearingProject(TestProject::new(
+            dir.path().to_path_buf(),
+            Language::Rust,
+        )));
+        let result = get_file_contents(
+            &analyzer,
+            GetFileContentsParams {
+                file_paths: vec!["a.rs".into(), "rev:a.rs".into()],
+            },
+        );
+        assert!(!result.complete);
+        assert!(result.files.is_empty());
+        assert_eq!(result.not_found, ["a.rs", "rev:a.rs"]);
+        assert_eq!(
+            result.incomplete_reasons,
+            [
+                "read_source a.rs: file removed after selection",
+                "read_source rev:a.rs",
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15918: refused (including plain escaping paths) and unreadable file contents were reported complete"
+    )]
+    fn file_contents_read_failures_are_incomplete() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let fix = Fixture::new(&[("a.rs", "fn a() {}")]);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.rs"), "secret").unwrap();
+        symlink(
+            outside.path().join("secret.rs"),
+            fix.project_root().join("rev:secret.rs"),
+        )
+        .unwrap();
+        let refused = get_file_contents(
+            fix.analyzer.analyzer(),
+            GetFileContentsParams {
+                file_paths: vec!["rev:secret.rs".into()],
+            },
+        );
+        assert!(!refused.complete);
+        assert_eq!(refused.not_found.len(), 1);
+        assert!(refused.incomplete_reasons[0].starts_with("read_source rev:secret.rs: "));
+
+        // A plain path through the same escaping symlink names no workspace
+        // file; its refusal leaves the answer incomplete too.
+        symlink(
+            outside.path().join("secret.rs"),
+            fix.project_root().join("plain.rs"),
+        )
+        .unwrap();
+        let refused = get_file_contents(
+            fix.analyzer.analyzer(),
+            GetFileContentsParams {
+                file_paths: vec!["plain.rs".into()],
+            },
+        );
+        assert!(!refused.complete, "{refused:?}");
+        assert_eq!(
+            refused.not_found,
+            ["plain.rs: the path resolves outside the workspace; the read was refused"]
+        );
+        assert_eq!(
+            refused.incomplete_reasons,
+            ["read_source plain.rs: the path resolves outside the workspace; the read was refused"]
+        );
+
+        let path = fix.project_root().join("a.rs");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_to_string(&path).is_ok();
+        let result = get_file_contents(
+            fix.analyzer.analyzer(),
+            GetFileContentsParams {
+                file_paths: vec!["a.rs".into()],
+            },
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if readable {
+            eprintln!("permission-denied check skipped: host can read mode 000 (root)");
+            return;
+        }
+        assert!(!result.complete);
+        assert_eq!(result.not_found, ["a.rs"]);
+        assert!(result.incomplete_reasons[0].starts_with("read_source a.rs: "));
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -730,6 +1273,39 @@ mod tests {
         // No panic from oversized context_lines, and only a single line in
         // the file means before/after stay empty regardless of the cap.
         assert!(result.matches[0].matches[0].before.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn historical_coordinate_preserves_unix_backslash_filename() {
+        let root = Path::new("/tmp/workspace");
+        let coord = historical_coordinate(r"dir/a\b.txt", root).unwrap();
+        let parts: Vec<&str> = coord
+            .components()
+            .map(|c| c.as_os_str().to_str().unwrap())
+            .collect();
+        assert_eq!(parts, vec!["dir", r"a\b.txt"]);
+    }
+
+    #[test]
+    fn windows_only_rev_path_routes_revision_selectors_without_stealing_drive_paths() {
+        assert_eq!(
+            windows_only_rev_path("HEAD:src/lib.rs", true),
+            Some(("HEAD", "src/lib.rs"))
+        );
+        assert_eq!(
+            windows_only_rev_path("origin/main:dir/a.rs", true),
+            Some(("origin/main", "dir/a.rs"))
+        );
+        // Drive-absolute and drive-relative Windows paths stay on the literal/drive path.
+        assert_eq!(
+            windows_only_rev_path(r"C:\workspace\src\lib.rs", true),
+            None
+        );
+        assert_eq!(windows_only_rev_path("C:/workspace/src/lib.rs", true), None);
+        assert_eq!(windows_only_rev_path("C:lib.rs", true), None);
+        // Unix keeps live colon-bearing filenames checked first.
+        assert_eq!(windows_only_rev_path("HEAD:src/lib.rs", false), None);
     }
 }
 

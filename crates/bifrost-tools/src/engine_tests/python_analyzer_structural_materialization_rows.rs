@@ -75,6 +75,9 @@ mod python_residency_tests {
         assert_eq!(orphan_link.implementation, None);
     }
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18914: dynamic writes invalidate previously listed materialization exports"
+    )]
     fn python_all_exports_keep_literal_ranges_and_dynamic_coverage() {
         let fixture = Fixture::new(
             Language::Python,
@@ -140,18 +143,13 @@ mod python_residency_tests {
                 .completeness
                 .covers(MaterializationAxis::Exports)
         );
-        assert!(matches!(
-            &dynamic_definition_rows.exports[0].local_definition,
-            Some(SourceExportLocalDefinition::Unknown)
-        ));
-        assert!(matches!(
-            &dynamic_definition_rows.exports[1].local_definition,
-            Some(SourceExportLocalDefinition::Defined { binding }) if binding.name == "present"
-        ));
+        // Reflective writes can replace the entire list, so no old member is definite.
+        assert!(dynamic_definition_rows.exports.is_empty());
         assert!(matches!(
             &dynamic_definition_rows.completeness,
             MaterializationCompleteness::Incomplete { reasons, .. }
-                if reasons.contains(&MaterializationIncompleteReason::DynamicExportDefinition)
+                if reasons.contains(&MaterializationIncompleteReason::DynamicExportSurface)
+                    && reasons.contains(&MaterializationIncompleteReason::DynamicExportDefinition)
         ));
 
         let star_import = Fixture::new(
@@ -205,7 +203,8 @@ mod python_residency_tests {
             "def build():\n    __all__ = [\"local_only\"]\n",
         );
         let local_rows = local.rows();
-        assert!(local_rows.completeness.covers(MaterializationAxis::Exports));
+        // Unfolded local uses are conservatively treated as possible module mutations.
+        assert!(!local_rows.completeness.covers(MaterializationAxis::Exports));
         assert!(local_rows.exports.is_empty());
     }
 }

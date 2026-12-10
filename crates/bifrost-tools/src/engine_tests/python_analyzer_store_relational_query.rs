@@ -2,21 +2,21 @@
 mod python_extraction_tests {
     use brokk_bifrost_test_macros::hardwon;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::EXACT_PATH_REQUEST;
+    use brokk_bifrost_store::analyzer::store::relational_query::EXACT_PATH_REQUEST;
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::NORMALIZED_PATH_REQUEST;
+    use brokk_bifrost_store::analyzer::store::relational_query::NORMALIZED_PATH_REQUEST;
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::STRUCTURAL_MEMBER_PATH_REQUEST;
+    use brokk_bifrost_store::analyzer::store::relational_query::STRUCTURAL_MEMBER_PATH_REQUEST;
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::batched_path_sql;
+    use brokk_bifrost_store::analyzer::store::relational_query::batched_path_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::path_view_predicate;
+    use brokk_bifrost_store::analyzer::store::relational_query::path_view_predicate;
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::path_view_sql;
+    use brokk_bifrost_store::analyzer::store::relational_query::path_view_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::render_name;
+    use brokk_bifrost_store::analyzer::store::relational_query::render_name;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
@@ -51,7 +51,7 @@ mod python_extraction_tests {
     #[test]
     #[hardwon("3932076e7002: path-derived policy queries scanned every live file per request")]
     fn path_unit_queries_seek_path_symbol_indexes() {
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let connection = store.conn.lock().expect("store mutex");
         let explain = |sql: String, bindings: &[&str]| {
             let mut statement = connection

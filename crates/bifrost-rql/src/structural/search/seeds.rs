@@ -3,7 +3,16 @@ use super::*;
 use crate::analyzer::content_identity::WorkspaceContentIdentity;
 use crate::query::{LanguageRule, QueryPathScope};
 #[cfg(debug_assertions)]
-use brokk_bifrost_analysis::analyzer::i_analyzer::read_key_recorded_on_active_ledgers;
+use brokk_bifrost_analysis::analyzer::i_analyzer::record_read_with_ledger_snapshot;
+use brokk_bifrost_analysis::analyzer::languages::{
+    omission_covers_workspace_language, omission_hides_workspace_source,
+};
+use brokk_bifrost_analysis::analyzer::selected_source_gaps::bounded_path_text;
+pub(super) use brokk_bifrost_analysis::analyzer::selected_source_gaps::{
+    RefusalCoverage, RefusedSource, record_refused_source_read, refused_source_coverage,
+};
+use brokk_bifrost_analysis::analyzer::structural::provider::StructuralRecoveredInventoryOutcome;
+use brokk_bifrost_analysis::analyzer::structural::provider::StructuralUnreadItemPoint;
 
 pub(super) enum SeedFileScanStatus {
     Scanned,
@@ -97,11 +106,15 @@ pub(super) fn record_seed_row(
     true
 }
 
+pub(super) type RecoveredInventories =
+    HashMap<(Language, WorkspaceContentIdentity), Arc<StructuralRecoveredInventoryOutcome>>;
+
 #[derive(Clone)]
 pub(super) enum SeedStructuralAccess {
     Scan,
     Indexed {
         index: Arc<SnapshotStructuralIndex>,
+        recovered: Option<Arc<StructuralRecoveredInventoryOutcome>>,
         candidates: Arc<StructuralCandidateSet>,
         workspace_content: WorkspaceContentIdentity,
     },
@@ -112,6 +125,15 @@ impl SeedStructuralAccess {
         match self {
             Self::Scan => None,
             Self::Indexed { index, .. } => index.file(file),
+        }
+    }
+
+    fn unread_item_regions(&self, file: &ProjectFile) -> Option<&[Range]> {
+        match self {
+            Self::Scan => None,
+            Self::Indexed { index, .. } => {
+                index.file(file).map(|_| index.unread_item_regions(file))
+            }
         }
     }
 
@@ -286,6 +308,10 @@ fn certified_name_term(
         })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "selection inputs and caller hydration limits are independent"
+)]
 pub(super) fn prepare_seed_access(
     provider: &dyn StructuralFactProvider,
     provider_file_count: usize,
@@ -294,6 +320,7 @@ pub(super) fn prepare_seed_access(
     include_inside_decl_anchors: bool,
     state: &mut QueryExecutionState<'_>,
     ready_index: Option<Arc<SnapshotStructuralIndex>>,
+    limits: CodeQueryExecutionLimits,
 ) -> SeedStructuralAccess {
     let scoped_file_count = files.map_or(provider_file_count, <[ProjectFile]>::len);
     if state.access_mode == StructuralAccessMode::ScanOnly {
@@ -503,6 +530,38 @@ pub(super) fn prepare_seed_access(
                             .workspace_scope_read_key(&[provider.structural_language()]);
                         state.analyzer.record_read_obligation(&key);
                     }
+                    let recovered = if state.scope.seed_files().is_none() {
+                        let recovered = {
+                            let mut inventories = state
+                                .structural_recovered_inventories
+                                .lock()
+                                .expect("recovered inventories mutex poisoned");
+                            inventories.get(&(provider.structural_language(), index.content_identity()))
+                        .cloned().unwrap_or_else(|| {
+                            let outcome = Arc::new(provider.structural_recovered_inventory(
+                                Some(&index),
+                                brokk_bifrost_analysis::analyzer::structural::provider::StructuralRecoveredInventoryLimits {
+                                    max_source_bytes: limits.max_scanned_source_bytes,
+                                    max_fact_nodes: limits.max_fact_nodes,
+                                }, cancellation));
+                            inventories.insert((provider.structural_language(), index.content_identity()), Arc::clone(&outcome));
+                            outcome
+                        })
+                        };
+                        brokk_bifrost_analysis::analyzer::structural::provider::record_structural_recovered_inventory(state.analyzer, provider, &recovered);
+                        if recovered.paths().is_none() {
+                            return scan_access(
+                                state,
+                                scoped_file_count,
+                                Some("recovered inventory unavailable for held index"),
+                            );
+                        }
+                        Some(recovered)
+                    } else {
+                        // A selected seed scan visits only its selected files;
+                        // recovery outside that set is not a dependency.
+                        None
+                    };
                     record_index_selection_reads(state, provider, &index, files, plan);
                     state
                         .structural_index_session
@@ -544,6 +603,7 @@ pub(super) fn prepare_seed_access(
                         );
                     }
                     SeedStructuralAccess::Indexed {
+                        recovered,
                         index,
                         candidates: Arc::new(candidates),
                         workspace_content,
@@ -701,10 +761,10 @@ fn record_index_selection_reads(
                 reads.push(key);
             }
         }
-        let (digest, paths) = index.recovered_inventory();
+        let (digest, paths) = index.unread_item_inventory();
         reads.push(ReadKey::lookup(
-            LookupKind::StructuralRecoveredInventory,
-            LookupQuestion::StructuralRecovered {
+            LookupKind::StructuralUnreadItemInventory,
+            LookupQuestion::StructuralUnreadItem {
                 language: provider.structural_language(),
                 authority,
             },
@@ -725,10 +785,36 @@ fn record_index_selection_reads(
         return;
     }
     for key in reads {
-        state.analyzer.record_read(key.clone());
         #[cfg(debug_assertions)]
-        debug_assert!(read_key_recorded_on_active_ledgers(state.analyzer, &key));
+        {
+            let snapshot = record_read_with_ledger_snapshot(state.analyzer, key.clone());
+            debug_assert!(snapshot.is_recorded());
+        }
+        #[cfg(not(debug_assertions))]
+        state.analyzer.record_read(key);
     }
+}
+
+/// The analyzed files of the languages one seed names.
+///
+/// An empty `languages` is the whole-workspace inventory. Otherwise the
+/// listing comes from the named languages' analyzed sets, so a seed never
+/// enumerates a language it did not ask for. The all-language fan-out costs one
+/// store scan per delegate (#1738) and records unrelated languages' membership
+/// scopes, which used to carry a conditional-gap obligation into the answer
+/// (#16598). The batch entry point answers the whole requested set from one
+/// fenced listing read, so a warm multi-language seed keeps one store
+/// transaction instead of one per language (#16598 review). Sorting and
+/// deduplicating the languages keeps the read set canonical; the batch answer
+/// is already in the multi-analyzer's whole-listing path order.
+pub(super) fn analyzed_files_for_seed_languages(
+    analyzer: &dyn IAnalyzer,
+    languages: &[Language],
+) -> Vec<ProjectFile> {
+    let mut languages = languages.to_vec();
+    languages.sort_unstable();
+    languages.dedup();
+    analyzer.analyzed_files_for_languages(&languages)
 }
 
 /// The files one seed family enumerates, in the family's own `ProjectFile`
@@ -755,9 +841,7 @@ pub(super) fn seed_scan_files(
             .filter(|file| seed_file_in_scope(file, languages, where_globs))
             .cloned()
             .collect(),
-        None => state
-            .analyzer
-            .analyzed_files()
+        None => analyzed_files_for_seed_languages(state.analyzer, languages)
             .into_iter()
             .filter(|file| seed_file_in_scope(file, languages, where_globs))
             .collect(),
@@ -836,6 +920,7 @@ pub(super) fn push_unanalyzed_embedding_diagnostics(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -845,7 +930,7 @@ pub(super) fn push_unanalyzed_embedding_diagnostics(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "could not list workspace files to find unanalyzed embedded templates: {error}"
                     ),
                     exhausted_roots: Vec::new(),
@@ -902,11 +987,22 @@ pub(super) fn unanalyzed_embedding_diagnostic(
     language: Language,
     withheld_rows_path: Option<String>,
 ) -> CodeQueryDiagnostic {
-    CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+    GapCapture::record_gap_site(
+        CodeQueryDiagnosticCode::MissingStructuralAdapter,
+        unanalyzed_embedding_site(path, extension, language),
+    );
+    // A supplied path comes from a leaf that proves the omitted embedded
+    // source can change rows only in that file.
+    let path_proof = withheld_rows_path
+        .as_deref()
+        .and_then(|path| WorkspaceRelativePath::new(path).ok());
+    let local = withheld_rows_path.is_some();
+    let diagnostic = CodeQueryDiagnostic {
         origin_paths: DiagnosticOriginPaths::for_language(language),
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -916,7 +1012,7 @@ pub(super) fn unanalyzed_embedding_diagnostic(
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language: language.config_label(),
-        message: format!(
+        message: brokk_bifrost_core::bounded_prose!(
             "no adapter reads {} code embedded in .{extension} files; {} was not searched",
             language.config_label(),
             bounded_path_text(path)
@@ -927,83 +1023,29 @@ pub(super) fn unanalyzed_embedding_diagnostic(
         step_op: None,
         no_rows_reason: None,
         cause_codes: Vec::new(),
-    })
-}
-
-/// `path` for a diagnostic message, keeping the message within the policy
-/// report's prose limit: a valid nested path can approach the filesystem's
-/// own limit. A longer path keeps its last part, which names the file, behind
-/// an ellipsis, followed by a digest of the whole path, so two long paths that
-/// share their last part still give distinct messages (policy reports
-/// de-duplicate diagnostics by message). `withheld_rows_path` still carries
-/// the whole path when attributed.
-fn bounded_path_text(path: &str) -> std::borrow::Cow<'_, str> {
-    const MAX_PATH_TEXT_BYTES: usize = 1_024;
-    const _: () = assert!(
-        MAX_PATH_TEXT_BYTES + 128
-            < brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES
-    );
-    if path.len() <= MAX_PATH_TEXT_BYTES {
-        return std::borrow::Cow::Borrowed(path);
-    }
-    let mut start = path.len() - MAX_PATH_TEXT_BYTES;
-    while !path.is_char_boundary(start) {
-        start += 1;
-    }
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(path.as_bytes());
-    let digest = digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    std::borrow::Cow::Owned(format!("...{} (path sha256 {digest}...)", &path[start..]))
-}
-
-/// One source file that admission refused for its content: an overlong
-/// structural line, a rejected proof, or a size budget. A binary file is not
-/// source, so its refusal is membership, never a gap.
-pub(super) struct RefusedSource {
-    /// Workspace-relative path.
-    pub(super) path: String,
-    pub(super) file: ProjectFile,
-    /// The refused blob, which a reported gap records as its read.
-    pub(super) blob: git2::Oid,
-    /// The language of the analyzer that refused it.
-    pub(super) owner: Language,
-    refusal: &'static str,
-}
-
-/// The workspace's refused source files, read once per plan.
-pub(super) fn refused_sources(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
-    use brokk_bifrost_core::analyzer::query_batch::{
-        KnownNonIndexedReason, SourceAdmissionRefusalCode,
     };
-    let root = analyzer.project().root();
-    analyzer
-        .known_refused_sources()
-        .into_iter()
-        .filter_map(|(owner, refused)| {
-            let KnownNonIndexedReason::SourceAdmissionRefused { code, blob_oid } =
-                *refused.reason()
-            else {
-                unreachable!("known_refused_sources returns only admission refusals")
-            };
-            let refusal = match code {
-                SourceAdmissionRefusalCode::Binary => return None,
-                SourceAdmissionRefusalCode::StructuralLine => "an overlong structural line",
-                SourceAdmissionRefusalCode::ProofRejected => "a rejected admission proof",
-                SourceAdmissionRefusalCode::Budget => "a size budget",
-            };
-            let file = ProjectFile::new(root, refused.path());
-            Some(RefusedSource {
-                path: rel_path_string(&file),
-                file,
-                blob: blob_oid,
-                owner,
-                refusal,
-            })
-        })
-        .collect()
+    if local {
+        CodeQueryDiagnostic::new_file_gap(diagnostic, path_proof)
+    } else {
+        CodeQueryDiagnostic::new(diagnostic)
+    }
+}
+
+pub(super) fn unanalyzed_embedding_site(
+    path: &str,
+    extension: &str,
+    language: Language,
+) -> Option<GapSite> {
+    WorkspaceRelativePath::new(path).ok().and_then(|path| {
+        GapSite::site(
+            path,
+            None,
+            &format!(
+                "no adapter reads {} code embedded in .{extension} files",
+                language.config_label()
+            ),
+        )
+    })
 }
 
 /// Whether a seed's language and path scope covers `source`, selecting the
@@ -1011,47 +1053,64 @@ pub(super) fn refused_sources(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
 /// by. The structural seed enumerates each provider's owned files, including
 /// adopted include fragments, so it selects by the owner's language; the
 /// other families select analyzed files by extension (`seed_scan_files`).
+///
+/// A known-path listing omission is scoped by the language rule that owns the
+/// omitted path (`omission_hides_source`), and a language-less seed asks the
+/// workspace-level rule. An omission that may hide source anywhere is never
+/// narrowed by a language or a `where` scope.
 pub(super) fn seed_covers_refused_source(
     source: &RefusedSource,
     selected_as: Language,
     languages: &[Language],
     where_globs: &QueryPathScope,
+    present_languages: &std::collections::BTreeSet<Language>,
 ) -> bool {
-    (languages.is_empty() || languages.contains(&selected_as)) && where_globs.matches(&source.path)
-}
-
-/// Record the read a reported gap depends on: the refused file's blob. A
-/// gap changes only when that file's content changes (it becomes admitted)
-/// or the file set changes, which seed enumeration's own inventory reads
-/// already cover; a whole-language scope read would invalidate every
-/// product on any edit.
-pub(super) fn record_refused_source_read(analyzer: &dyn IAnalyzer, source: &RefusedSource) {
-    // Only a capture needs the read; without one, nothing resolves the
-    // file's parse variant (which may read a refused C# file again).
-    if !crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
-        return;
-    }
-    let variant = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
-        analyzer.selected_parse_variant(&source.file)
-    });
-    match variant {
-        Some(variant) => analyzer.record_read(crate::analyzer::ReadKey::file(
-            source.owner,
-            source.path.clone(),
-            source.blob,
-            variant,
-        )),
-        None => analyzer.record_unattributed_read(),
+    match source.omission() {
+        None => {
+            (languages.is_empty() || languages.contains(&selected_as))
+                && (source.language_wide() || where_globs.matches(&source.path))
+        }
+        Some(_) if source.covers_any_language() => true,
+        Some(omission) => {
+            (source.language_wide() || where_globs.matches(&source.path))
+                && if languages.is_empty() {
+                    omission_hides_workspace_source(present_languages.iter().copied(), omission)
+                } else {
+                    languages.iter().any(|language| {
+                        omission_covers_workspace_language(*language, omission, present_languages)
+                    })
+                }
+        }
     }
 }
 
 /// The `source_admission_refused` gap naming `source`, attributed to its file.
-pub(super) fn refused_source_gap(source: &RefusedSource) -> CodeQueryDiagnostic {
-    CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+pub(super) fn refused_source_gap(source: &RefusedSource, attributed: bool) -> CodeQueryDiagnostic {
+    GapCapture::record_gap_site(
+        CodeQueryDiagnosticCode::SourceAdmissionRefused,
+        WorkspaceRelativePath::try_from_path(source.file.rel_path())
+            .ok()
+            .and_then(|path| {
+                GapSite::site(
+                    path,
+                    None,
+                    &format!("source admission refused: {}", source.refusal()),
+                )
+            }),
+    );
+    // A root omission changed rows for every file, so it is never attributed
+    // even when the seed is value-local. A path-bearing hiding omission only
+    // adds rows of files under its path, so it keeps file attribution.
+    let attributed = attributed && !source.is_unattributable();
+    let path = attributed
+        .then(|| WorkspaceRelativePath::try_from_path(source.file.rel_path()).ok())
+        .flatten();
+    let diagnostic = CodeQueryDiagnostic {
         origin_paths: DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -1060,20 +1119,24 @@ pub(super) fn refused_source_gap(source: &RefusedSource) -> CodeQueryDiagnostic 
         code: CodeQueryDiagnosticCode::SourceAdmissionRefused,
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
-        language: source.owner.config_label(),
-        message: format!(
-            "source admission refused {} for {}; it was not searched",
-            bounded_path_text(&source.path),
-            source.refusal
-        ),
+        language: source
+            .owner
+            .map(Language::config_label)
+            .unwrap_or("workspace"),
+        message: brokk_bifrost_core::bounded_prose!("{}", source.message()),
         exhausted_roots: Vec::new(),
         // The seed could only gain or change rows in this refused file.
-        withheld_rows_path: attributed_rows_path(&source.file),
+        withheld_rows_path: path.as_ref().map(|path| path.as_str().to_owned()),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
         cause_codes: Vec::new(),
-    })
+    };
+    if attributed {
+        CodeQueryDiagnostic::new_file_gap(diagnostic, path)
+    } else {
+        CodeQueryDiagnostic::new(diagnostic)
+    }
 }
 
 /// Whether one file is inside a seed's declared language and path scope.
@@ -1093,8 +1156,14 @@ fn seed_file_in_scope(
 /// A unit must see every file here even though it seeds from one: narrowing
 /// this walk would change which `MissingStructuralAdapter` diagnostics a unit
 /// reports, and diagnostics decide the result's completion.
+///
+/// When the seed names languages, the walk lists only those languages' files:
+/// only a requested language can produce a `MissingStructuralAdapter`
+/// diagnostic below, and an all-language listing records unrelated delegates'
+/// membership scopes (#16598).
 pub(super) fn workspace_files_for_scope<'scope, 'owned>(
     state: &QueryExecutionState<'scope>,
+    languages: &[Language],
     owned: &'owned mut Vec<ProjectFile>,
 ) -> &'owned [ProjectFile]
 where
@@ -1103,7 +1172,7 @@ where
     match state.scope.workspace_files() {
         Some(files) => files,
         None => {
-            *owned = state.analyzer.analyzed_files();
+            *owned = analyzed_files_for_seed_languages(state.analyzer, languages);
             owned
         }
     }
@@ -1134,10 +1203,11 @@ pub(super) fn provider_scope_files(
     // an explicitly scoped fragment nothing includes was never adopted, and
     // the whole scan skips it too.
     let belongs_to_provider = |file: &&ProjectFile| {
-        crate::analyzer::common::language_for_file(file) == language
-            || provider.structural_claims_file(file)
-            || (crate::analyzer::languages::analyzed_file_language(file) == language
-                && state.analyzer.owns_source_file(file))
+        brokk_bifrost_analysis::analyzer::structural::selected_host_languages::provider_accepts_selected_file(
+            state.analyzer,
+            provider,
+            file,
+        )
     };
     let files = seed_files
         .iter()
@@ -1226,6 +1296,7 @@ pub(super) fn execute_occurrence_seed(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
@@ -1235,7 +1306,7 @@ pub(super) fn execute_occurrence_seed(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "occurrence seed reached its {desired_rows}-row cap; narrow the filter, languages, or where globs"
                     ),
                 exhausted_roots: Vec::new(),
@@ -1368,6 +1439,7 @@ pub(super) fn execute_environment_seed(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
@@ -1377,7 +1449,7 @@ pub(super) fn execute_environment_seed(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "lexical environment seed reached its {desired_rows}-row cap; narrow the filter, languages, or where globs"
                     ),
                 exhausted_roots: Vec::new(),
@@ -1486,6 +1558,7 @@ pub(super) fn execute_materialization_seed(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
@@ -1495,7 +1568,7 @@ pub(super) fn execute_materialization_seed(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "materialization seed reached its {desired_rows}-row cap; narrow the filter, languages, or where globs"
                     ),
                 exhausted_roots: Vec::new(),
@@ -1594,6 +1667,7 @@ pub(super) fn execute_path_seed(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
@@ -1603,7 +1677,7 @@ pub(super) fn execute_path_seed(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "qualified path seed reached its {desired_rows}-row cap; narrow the filter, languages, or where globs"
                     ),
                 exhausted_roots: Vec::new(),
@@ -1633,10 +1707,30 @@ fn push_recovered_syntax_diagnostic(
 ) {
     let hiding = regions
         .iter()
-        .filter(|region| region.may_hide(&seed.root.kinds))
+        .filter(|region| region.may_hide(&seed.root.kinds, language))
         .collect::<Vec<_>>();
     if hiding.is_empty() {
         return;
+    }
+    // The stored recovery range has no end column. Its start line is an
+    // exact origin on both index-only and source-loaded paths, without an
+    // extra read or an unprovable claim about the exclusive end.
+    for region in &hiding {
+        let location = u32::try_from(region.range.start_line)
+            .ok()
+            .and_then(|line| GapSiteLocation::new(None, Some((line, line))));
+        GapCapture::record_gap_site(
+            CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete,
+            WorkspaceRelativePath::try_from_path(file.rel_path())
+                .ok()
+                .and_then(|path| {
+                    GapSite::site(
+                        path,
+                        location,
+                        "parser recovery may hide selected structural facts",
+                    )
+                }),
+        );
     }
     let selected = if seed.root.kinds.is_empty() {
         "node of any kind".to_string()
@@ -1660,7 +1754,7 @@ fn push_recovered_syntax_diagnostic(
     } else {
         "recovered regions"
     };
-    let mut message = format!("{reason}: {} {noun}", hiding.len());
+    let mut original = format!("{reason}: {} {noun}", hiding.len());
     for (index, region) in hiding.iter().enumerate() {
         let containment = match region.inside_callable {
             Some(true) => "inside a callable",
@@ -1675,36 +1769,45 @@ fn push_recovered_syntax_diagnostic(
             region.range.end_byte
         );
         let elision = format!("\n- [{} more]", hiding.len() - index);
-        if message.len() + line.len() + elision.len() > MAX_DIAGNOSTIC_LIST_MESSAGE_BYTES {
-            message.push_str(&elision);
+        if original.len() + line.len() + elision.len() > MAX_DIAGNOSTIC_LIST_MESSAGE_BYTES {
+            original.push_str(&elision);
             break;
         }
-        message.push_str(&line);
+        original.push_str(&line);
     }
-    diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-        origin_paths: DiagnosticOriginPaths::Global,
-        ambiguity_sites: Vec::new(),
-        has_non_utf8_refusal: false,
-        refusal_sites: Default::default(),
-        call_relation_facts: None,
-        uses_omissions: Vec::new(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-        related: Vec::new(),
-        source: None,
-        code: CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete,
-        impact: CodeQueryDiagnosticImpact::Incomplete,
-        branch: Vec::new(),
-        language: language.config_label(),
-        message,
-        exhausted_roots: Vec::new(),
-        // Recovery can only change the presence or value of seed rows
-        // in this file (#11673).
-        withheld_rows_path: attributed_rows_path(file),
-        step_index: None,
-        step_op: None,
-        no_rows_reason: None,
-        cause_codes: Vec::new(),
-    }));
+    let message = brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+        format_args!("{original}"),
+        format_args!("{reason}: {} {noun}", hiding.len()),
+        hiding.iter(),
+    );
+    diagnostics.push(CodeQueryDiagnostic::new_file_gap(
+        CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
+            has_non_utf8_refusal: false,
+            refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
+            call_relation_facts: None,
+            uses_omissions: Vec::new(),
+            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+            related: Vec::new(),
+            source: None,
+            code: CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete,
+            impact: CodeQueryDiagnosticImpact::Incomplete,
+            branch: Vec::new(),
+            language: language.config_label(),
+            message,
+            exhausted_roots: Vec::new(),
+            // Recovery can only change the presence or value of seed rows
+            // in this file (#11673).
+            withheld_rows_path: attributed_rows_path(file),
+            step_index: None,
+            step_op: None,
+            no_rows_reason: None,
+            cause_codes: Vec::new(),
+        },
+        WorkspaceRelativePath::try_from_path(file.rel_path()).ok(),
+    ));
 }
 
 /// These domains never outlive one query. No persisted structural field or
@@ -1885,12 +1988,12 @@ fn push_comparison_chain_roles_diagnostic(
         match cached {
             Some(cached) => Some(cached),
             None => {
-                let domains = match provider.structural_syntax_limited(
+                let (domains, cacheable) = match provider.structural_syntax_limited(
                     file,
                     facts.source().len(),
                     state.cancellation,
                 ) {
-                    super::super::provider::StructuralSyntaxLimitedOutcome::Available(syntax) => {
+                    super::super::provider::StructuralSyntaxLimitedOutcome::Available(syntax) => (
                         brokk_bifrost_analysis::analyzer::structural_spec_for(language).and_then(
                             |spec| {
                                 collect_comparison_chain_operators(
@@ -1900,10 +2003,16 @@ fn push_comparison_chain_roles_diagnostic(
                                     &mut step,
                                 )
                             },
-                        )
-                    }
+                        ),
+                        true,
+                    ),
                     super::super::provider::StructuralSyntaxLimitedOutcome::Exceeded { .. }
-                    | super::super::provider::StructuralSyntaxLimitedOutcome::Unavailable => None,
+                    | super::super::provider::StructuralSyntaxLimitedOutcome::Unavailable => {
+                        (None, true)
+                    }
+                    super::super::provider::StructuralSyntaxLimitedOutcome::Stopped(_) => {
+                        (None, false)
+                    }
                     super::super::provider::StructuralSyntaxLimitedOutcome::Cancelled => {
                         return SeedFileScanStatus::Cancelled;
                     }
@@ -1915,9 +2024,11 @@ fn push_comparison_chain_roles_diagnostic(
                     source: facts.source_identity(),
                     domains,
                 });
-                state
-                    .comparison_chain_operators
-                    .insert(file.clone(), Arc::clone(&cached));
+                if cacheable {
+                    state
+                        .comparison_chain_operators
+                        .insert(file.clone(), Arc::clone(&cached));
+                }
                 Some(cached)
             }
         }
@@ -1971,12 +2082,44 @@ fn push_comparison_chain_roles_diagnostic(
     if ranges.is_empty() {
         return SeedFileScanStatus::Scanned;
     }
+    for range in &ranges {
+        let start = facts.line_column_of_byte(range.0).0;
+        let end_byte = if range.1 > range.0 {
+            range.1 - 1
+        } else {
+            range.0
+        };
+        let end = facts.line_column_of_byte(end_byte).0;
+        let location = u32::try_from(start)
+            .ok()
+            .zip(u32::try_from(end).ok())
+            .and_then(|lines| GapSiteLocation::new(None, Some(lines)));
+        GapCapture::record_gap_site(
+            CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
+            WorkspaceRelativePath::try_from_path(file.rel_path())
+                .ok()
+                .and_then(|path| {
+                    GapSite::site(
+                        path,
+                        location,
+                        "Python comparison chains do not expose the requested structural roles",
+                    )
+                }),
+        );
+    }
     // No matcher or capture state was evaluated by this negative proof.
+    let _proof = seed_value_local.then(|| {
+        GapCapture::local_diagnostic_proof(
+            CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
+            WorkspaceRelativePath::try_from_path(file.rel_path()).ok(),
+        )
+    });
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                 origin_paths: DiagnosticOriginPaths::Global,
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -2039,13 +2182,13 @@ fn execute_seed_in_scope(
     limits: CodeQueryExecutionLimits,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> PlanExecution {
-    let cache_key = state.seed_memo_enabled.then(|| {
-        if state.scope.sink_sites.is_some() {
-            format!("reached-sink:{}", seed.canonical_cache_key())
-        } else {
-            seed.canonical_cache_key()
-        }
-    });
+    let seed_key = if state.scope.sink_sites.is_some() {
+        format!("reached-sink:{}", seed.canonical_cache_key())
+    } else {
+        seed.canonical_cache_key()
+    };
+    let seed_identity = seed_key.clone();
+    let cache_key = state.seed_memo_enabled.then_some(seed_key);
     let parallel_budget = state.parallel_seed_budget.clone();
     if parallel_budget.is_some() {
         debug_assert!(
@@ -2084,14 +2227,32 @@ fn execute_seed_in_scope(
                     cached.complete,
                     cached.truncated,
                     cached.diagnostics.clone(),
+                    cached.gap_receipt.clone(),
+                    cached.gap_evidence.clone(),
+                    cached.gap_sites.clone(),
+                    cached.seed_identity.clone(),
                     refusal,
                 ))
             })
     });
-    if let Some((rows, cached_len, complete, cached_truncated, cached_diagnostics, None)) = cached {
+    if let Some((
+        rows,
+        cached_len,
+        complete,
+        cached_truncated,
+        cached_diagnostics,
+        receipt,
+        evidence,
+        gap_sites,
+        cached_identity,
+        None,
+    )) = cached
+    {
         if let Some(profile) = &mut state.cache_profile {
             profile.seed_result.record_hit(complete, cached_len);
         }
+        GapCapture::absorb_current(evidence.clone());
+        GapCapture::absorb_gap_sites(Arc::unwrap_or_clone(gap_sites));
         diagnostics.extend(cached_diagnostics);
         let locally_capped = capped_by_budget && cached_len > desired_rows;
         let truncated = cached_truncated || locally_capped;
@@ -2099,7 +2260,11 @@ fn execute_seed_in_scope(
         if locally_capped {
             push_pipeline_budget_diagnostic(diagnostics, &state.budget);
         }
-        return PlanExecution::new(rows, truncated, replay_reservation);
+        let mut execution = PlanExecution::new(rows, truncated, replay_reservation);
+        execution.gap_receipt = execution.gap_receipt.union(receipt);
+        execution.gap_evidence = evidence;
+        execution.seed_identity = Some(cached_identity);
+        return execution;
     } else if cached.is_some() {
         // Replay itself needs a second copy. Release the partial replay and
         // rebuild from the seed with the memo's charge returned to the grant.
@@ -2147,7 +2312,7 @@ fn execute_seed_in_scope(
     let workspace_files = if unrestricted_explicit_scope {
         &[]
     } else {
-        workspace_files_for_scope(state, &mut owned_workspace_files)
+        workspace_files_for_scope(state, &seed.languages, &mut owned_workspace_files)
     };
     let mut scoped_languages = BTreeSet::new();
     for file in workspace_files {
@@ -2181,11 +2346,16 @@ fn execute_seed_in_scope(
                 .into_diagnostics(language)
                 .into_iter()
                 .map(|diagnostic| {
+                    GapCapture::record_gap_site(
+                        CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
+                        Some(GapSite::run(&diagnostic.message())),
+                    );
                     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                         origin_paths: DiagnosticOriginPaths::Global,
                         ambiguity_sites: Vec::new(),
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
+                        undecided_call_sites: Default::default(),
                         call_relation_facts: None,
                         uses_omissions: Vec::new(),
                         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -2195,7 +2365,7 @@ fn execute_seed_in_scope(
                         impact: CodeQueryDiagnosticImpact::Incomplete,
                         branch: Vec::new(),
                         language: diagnostic.language().config_label(),
-                        message: diagnostic.message(),
+                        message: brokk_bifrost_core::bounded_prose!("{}", diagnostic.message()),
                         exhausted_roots: Vec::new(),
                         withheld_rows_path: None,
                         step_index: None,
@@ -2223,17 +2393,30 @@ fn execute_seed_in_scope(
                 !super::relations::declaration_owner_may_be_non_lexical(language),
                 state,
                 Some(index),
+                limits,
             );
             let mut files: Vec<ProjectFile> = match &access {
                 // A node that syntax recovery removed has no posting, so the
                 // candidate files cannot name a file whose recovered regions
                 // may hide the selection. The loop below reports such a file
-                // before it skips it for having no candidates (#3777).
+                // before it skips it for having no candidates (#3777). The
+                // recovered set reuses the already-held index (#15246).
                 SeedStructuralAccess::Indexed {
-                    index, candidates, ..
+                    candidates,
+                    recovered,
+                    index,
+                    ..
                 } => candidates
                     .files()
-                    .chain(index.files_with_recovered_regions())
+                    .chain(
+                        recovered
+                            .as_ref()
+                            .expect("unrestricted indexed scan has an inventory")
+                            .paths()
+                            .expect("complete indexed inventory")
+                            .iter(),
+                    )
+                    .chain(index.files_with_unread_item_regions())
                     .cloned()
                     .collect(),
                 SeedStructuralAccess::Scan => {
@@ -2264,9 +2447,13 @@ fn execute_seed_in_scope(
                 !super::relations::declaration_owner_may_be_non_lexical(language),
                 state,
                 None,
+                limits,
             );
             if let SeedStructuralAccess::Indexed {
-                index, candidates, ..
+                candidates,
+                recovered,
+                index,
+                ..
             } = &access
             {
                 if explicitly_requested {
@@ -2274,7 +2461,15 @@ fn execute_seed_in_scope(
                 }
                 let mut files: Vec<ProjectFile> = candidates
                     .files()
-                    .chain(index.files_with_recovered_regions())
+                    .chain(
+                        recovered
+                            .as_ref()
+                            .expect("unrestricted indexed scan has an inventory")
+                            .paths()
+                            .expect("complete indexed inventory")
+                            .iter(),
+                    )
+                    .chain(index.files_with_unread_item_regions())
                     .cloned()
                     .collect();
                 files.sort();
@@ -2332,6 +2527,7 @@ fn execute_seed_in_scope(
                 !super::relations::declaration_owner_may_be_non_lexical(language),
                 state,
                 None,
+                limits,
             )
         };
         provider_scopes.push((language, provider, files, access));
@@ -2343,11 +2539,21 @@ fn execute_seed_in_scope(
             && !supported.contains(&language)
             && (explicitly_requested || scoped_languages.contains(&language))
         {
+            // Missing adapter capability is language-wide. A run observation is
+            // idempotent across units and does not require an inventory read.
+            GapCapture::record_gap_site(
+                CodeQueryDiagnosticCode::MissingStructuralAdapter,
+                Some(GapSite::run(&format!(
+                    "no structural adapter for {}",
+                    language.config_label()
+                ))),
+            );
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                 origin_paths: DiagnosticOriginPaths::Global,
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -2357,7 +2563,7 @@ fn execute_seed_in_scope(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: language.config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "no structural adapter for {} yet; its files were not searched",
                     language.config_label()
                 ),
@@ -2399,10 +2605,15 @@ fn execute_seed_in_scope(
     let mut cache_complete = (cache_key.is_some() && state.cache_profile.is_some()).then_some(true);
     let seed_value_local = super::execution::seed_is_value_local(seed);
     let signature_incomplete = super::super::matcher::CallableSignatureIncomplete::default();
+    let mut unresolved_local_value_languages = (false, false);
     'candidates: for (_path, language, provider, file, access) in candidates {
-        signature_incomplete
-            .certified_roles
-            .set(provider.structural_certified_roles());
+        if signature_incomplete.stop_state() == super::super::matcher::MatcherStop::ExaminedFacts {
+            truncated = true;
+            cache_complete = cache_complete.map(|_| false);
+            break;
+        }
+        let _candidate_gap_sites = signature_incomplete.candidate_gap_sites(&file);
+        signature_incomplete.set_provider(provider);
         if state
             .cancellation
             .is_some_and(CancellationToken::is_cancelled)
@@ -2475,7 +2686,12 @@ fn execute_seed_in_scope(
         projected.scanned_source_bytes =
             projected.scanned_source_bytes.saturating_add(source_bytes);
         if let Some(lease) = &parallel_budget {
-            match lease.admit_shared(SeedChargeLane::Scanned, &ledger_key, projected) {
+            match lease.admit_shared(
+                SeedChargeLane::Scanned,
+                &ledger_key,
+                projected,
+                source_bytes,
+            ) {
                 FairSeedBudgetSharedAdmission::AlreadyCharged => {}
                 FairSeedBudgetSharedAdmission::Admitted => {
                     state.budget.scanned_files = projected.scanned_files;
@@ -2497,7 +2713,12 @@ fn execute_seed_in_scope(
                     return PlanExecution::cancelled();
                 }
             }
-        } else if !state.seed_scan_ledger.scanned.contains(&ledger_key) {
+        } else if !state
+            .seed_scan_ledger
+            .scanned
+            .get(&ledger_key)
+            .is_some_and(|entry| entry.seed_visible)
+        {
             if brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
                 projected.scanned_files,
                 limits.max_scanned_files,
@@ -2524,15 +2745,130 @@ fn execute_seed_in_scope(
             }
             state.budget.scanned_files = projected.scanned_files;
             state.budget.scanned_source_bytes = projected.scanned_source_bytes;
-            state.seed_scan_ledger.scanned.insert(ledger_key.clone());
+            state.seed_scan_ledger.scanned.insert(
+                ledger_key.clone(),
+                ScannedFile {
+                    seed_visible: true,
+                    source_bound: source_bytes.saturating_mul(4),
+                },
+            );
         }
-        if source_definitely_absent {
-            continue;
+        let source_matches = !source_definitely_absent
+            && !source
+                .as_deref()
+                .is_some_and(|source| !source_index.may_match(source));
+        // Admit the scan and evaluate its source anchors before asking for
+        // coverage. An opaque emitter can generate the missing name, so an
+        // anchor-negative file still needs a point census, but must not
+        // hydrate its full structural facts merely to obtain one.
+        if file_matches_globs(&file, seed) {
+            let regions = if let Some(regions) = access.unread_item_regions(&file) {
+                StructuralUnreadItemPoint::Regions(regions.to_vec())
+            } else if source_matches {
+                provider.structural_unread_item_regions(&file).map_or(
+                    StructuralUnreadItemPoint::Unavailable,
+                    StructuralUnreadItemPoint::Regions,
+                )
+            } else {
+                source
+                    .as_deref()
+                    .map(|source| provider.structural_unread_item_regions_point(&file, source))
+                    .unwrap_or(StructuralUnreadItemPoint::Unavailable)
+            };
+            if let StructuralUnreadItemPoint::Regions(regions) = regions {
+                let source = (!regions.is_empty())
+                    .then(|| provider.structural_source(&file))
+                    .flatten();
+                let line_starts = source.as_deref().map(compute_line_starts);
+                let source_path = attributed_rows_path(&file);
+                for region in regions {
+                    let mut diagnostic = unsupported_structural_feature_diagnostic(
+                        language.config_label(),
+                        brokk_bifrost_core::bounded_prose!(
+                            "unread item macro region in {} at line {}, bytes {}..{}: item emission and structural coverage are unproven",
+                            rel_path_string(&file),
+                            region.start_line,
+                            region.start_byte,
+                            region.end_byte
+                        ),
+                        seed_value_local.then(|| source_path.clone()).flatten(),
+                    );
+                    if let (Some(source), Some(line_starts), Some(path)) =
+                        (&source, &line_starts, &source_path)
+                    {
+                        diagnostic.source = Some(CodeQuerySourceSpan {
+                            path: path.clone(),
+                            range: super::render::range_for_offsets(
+                                source,
+                                line_starts,
+                                region.start_byte,
+                                region.end_byte,
+                            ),
+                            start_byte: region.start_byte,
+                            end_byte: region.end_byte,
+                        });
+                    }
+                    let location = diagnostic.source.as_ref().and_then(|source| {
+                        let end = if source.end_byte > source.start_byte
+                            && source.range.end_column == 1
+                        {
+                            source
+                                .range
+                                .end_line
+                                .saturating_sub(1)
+                                .max(source.range.start_line)
+                        } else {
+                            source.range.end_line
+                        };
+                        u32::try_from(source.range.start_line)
+                            .ok()
+                            .zip(u32::try_from(end).ok())
+                            .and_then(|lines| GapSiteLocation::new(None, Some(lines)))
+                    });
+                    GapCapture::record_gap_site(
+                        CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
+                        WorkspaceRelativePath::try_from_path(file.rel_path())
+                            .ok()
+                            .and_then(|path| {
+                                GapSite::site(
+                                    path,
+                                    location,
+                                    "Unread item macro region may hide structural facts",
+                                )
+                            }),
+                    );
+                    diagnostics.push(diagnostic);
+                }
+            } else if matches!(regions, StructuralUnreadItemPoint::Unpublished) {
+                GapCapture::record_gap_site(
+                    CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
+                    WorkspaceRelativePath::try_from_path(file.rel_path())
+                        .ok()
+                        .and_then(|path| {
+                            GapSite::site(path, None, "Canonical item-region census is unpublished")
+                        }),
+                );
+                diagnostics.push(unsupported_structural_feature_diagnostic(
+                    language.config_label(),
+                    brokk_bifrost_core::bounded_prose!(
+                        "unpublished canonical item-region census in {}",
+                        rel_path_string(&file)
+                    ),
+                    seed_value_local
+                        .then(|| attributed_rows_path(&file))
+                        .flatten(),
+                ));
+            } else {
+                push_seed_provider_omission(
+                    state.analyzer,
+                    diagnostics,
+                    language,
+                    &file,
+                    "canonical item-region census",
+                );
+            }
         }
-        if source
-            .as_deref()
-            .is_some_and(|source| !source_index.may_match(source))
-        {
+        if !source_matches {
             continue;
         }
         let candidate_ids = access.candidate_facts(&file);
@@ -2653,7 +2989,7 @@ fn execute_seed_in_scope(
                     }
                 }
             } else {
-                match lease.admit_shared(SeedChargeLane::FullFacts, &ledger_key, projected) {
+                match lease.admit_shared(SeedChargeLane::FullFacts, &ledger_key, projected, 0) {
                     FairSeedBudgetSharedAdmission::AlreadyCharged => {
                         admitted_fact_nodes = 0;
                         projected.fact_nodes = state.budget.fact_nodes;
@@ -2882,20 +3218,64 @@ fn execute_seed_in_scope(
         let owner_oracle = owner_oracle
             .as_ref()
             .map(|oracle| oracle as &dyn super::super::matcher::DeclarationOwnerOracle);
-        let local_value_oracle = if seed.constrains_local_value() && language == Language::Python {
-            super::python_variables::file_local_value_oracle(
+        let mut oracle_refusal = None;
+        let mut oracle_cancelled = false;
+        let local_value_oracle = if seed.constrains_local_value() {
+            let budget = &mut state.budget;
+            // The seed scan already admitted this file's source bytes.
+            let mut admit_work = |work: usize, _source_bytes: usize| {
+                let projected = super::local_value::project_work(*budget, work, 0);
+                if let Some(lease) = &parallel_budget {
+                    match lease.admit(projected) {
+                        FairSeedBudgetAdmission::Admitted => {}
+                        FairSeedBudgetAdmission::Rejected(global) => {
+                            oracle_refusal = Some(global);
+                            return false;
+                        }
+                        FairSeedBudgetAdmission::Cancelled => {
+                            oracle_cancelled = true;
+                            return false;
+                        }
+                    }
+                } else if !super::local_value::work_fits(&projected, limits) {
+                    oracle_refusal = Some(projected);
+                    return false;
+                }
+                budget.fact_nodes = projected.fact_nodes;
+                true
+            };
+            super::local_value::file_local_value_oracle(
                 state.analyzer,
                 &mut state.environment_cache,
                 &file,
                 &facts,
+                language,
                 seed_value_local,
-                diagnostics,
+                super::local_value::OracleWork {
+                    diagnostics,
+                    admit: &mut admit_work,
+                },
             )
         } else {
             None
         };
+        if oracle_cancelled {
+            return PlanExecution::cancelled();
+        }
+        if let Some(refused) = oracle_refusal {
+            push_budget_diagnostic(
+                diagnostics,
+                &refused,
+                limits,
+                Some(&state.budget),
+                "php_local_value",
+            );
+            truncated = true;
+            cache_complete = cache_complete.map(|_| false);
+            break;
+        }
         let local_value_oracle = local_value_oracle
-            .as_ref()
+            .as_deref()
             .map(|oracle| oracle as &dyn super::super::matcher::LocalValueOracle);
         // A selection whose call-ness resolution decides (#9479) is a
         // `field_access` fact, so `call` postings never select it: add the
@@ -3065,7 +3445,7 @@ fn execute_seed_in_scope(
                 &mut admit,
             )
         };
-        if signature_incomplete.cancelled.get() {
+        if signature_incomplete.stop_state() == super::super::matcher::MatcherStop::Cancelled {
             return PlanExecution::cancelled();
         }
         let extra = usize::try_from(
@@ -3130,11 +3510,20 @@ fn execute_seed_in_scope(
             let owner = site
                 .reported_range
                 .unwrap_or_else(|| facts.node(site.node).range);
+            let _proof = (site.reported_range.is_none()
+                && seed.positive_capture_names().is_empty())
+            .then(|| {
+                GapCapture::local_diagnostic_proof(
+                    CodeQueryDiagnosticCode::QualifyingTypeUnresolved,
+                    WorkspaceRelativePath::try_from_path(file.rel_path()).ok(),
+                )
+            });
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                 origin_paths: DiagnosticOriginPaths::Global,
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -3147,7 +3536,7 @@ fn execute_seed_in_scope(
                 code: CodeQueryDiagnosticCode::QualifyingTypeUnresolved,
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(), language: language.config_label(),
-                message: "qualifying-type could not prove this site's associated qualifier and every deciding type component".to_owned(),
+                message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("qualifying-type could not prove this site's associated qualifier and every deciding type component"),
                 exhausted_roots: Vec::new(),
                 // Only local, unprojected sites can guarantee that all affected
                 // row presence and values are confined to this file. Keep the
@@ -3171,11 +3560,17 @@ fn execute_seed_in_scope(
                 ) => format!("{:?}", gaps.iter().collect::<Vec<_>>()),
                 _ => "unknown".to_string(),
             };
+            // The affected ordered-role matches are rows of this file.
+            let _proof = GapCapture::local_diagnostic_proof(
+                CodeQueryDiagnosticCode::StructuralRoleCoverageIncomplete,
+                WorkspaceRelativePath::try_from_path(file.rel_path()).ok(),
+            );
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                 origin_paths: DiagnosticOriginPaths::Global,
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -3185,7 +3580,7 @@ fn execute_seed_in_scope(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: "workspace",
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "{}:{} (bytes {}..{}): {} role coverage is {gap}; ordered role matching is incomplete",
                     crate::path_utils::workspace_relative_slash_path(file.rel_path()),
                     owner.start_line,
@@ -3215,11 +3610,17 @@ fn execute_seed_in_scope(
                 ) => format!("{:?}", gaps.iter().collect::<Vec<_>>()),
                 _ => "unknown".to_string(),
             };
+            // The count can only change seed rows in this file.
+            let _proof = GapCapture::local_diagnostic_proof(
+                CodeQueryDiagnosticCode::StructuralRoleCoverageIncomplete,
+                WorkspaceRelativePath::try_from_path(file.rel_path()).ok(),
+            );
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                 origin_paths: DiagnosticOriginPaths::Global,
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -3229,7 +3630,7 @@ fn execute_seed_in_scope(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: "workspace",
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "{}:{} (bytes {}..{}): {} count interval [{lower}, {}] versus [{min}, {}] is incomplete; coverage gaps: {gap}",
                     crate::path_utils::workspace_relative_slash_path(file.rel_path()),
                     owner.start_line,
@@ -3265,6 +3666,14 @@ fn execute_seed_in_scope(
                     attributed_rows_path(&file),
                 ));
             }
+            if signature_incomplete
+                .loop_frequency_unrecorded
+                .replace(false)
+            {
+                diagnostics.push(loop_frequency_unrecorded_diagnostic(attributed_rows_path(
+                    &file,
+                )));
+            }
             if signature_incomplete.role_target_unrecorded.replace(false) {
                 diagnostics.push(role_target_unrecorded_diagnostic(attributed_rows_path(
                     &file,
@@ -3288,9 +3697,17 @@ fn execute_seed_in_scope(
                 )));
             }
             if signature_incomplete.local_value_unresolved.replace(false) {
-                diagnostics.push(local_value_unresolved_diagnostic(attributed_rows_path(
-                    &file,
-                )));
+                diagnostics.push(local_value_unresolved_diagnostic(
+                    language,
+                    attributed_rows_path(&file),
+                ));
+            }
+        }
+        if !seed_value_local && signature_incomplete.local_value_unresolved.replace(false) {
+            if language == Language::Php {
+                unresolved_local_value_languages.1 = true;
+            } else {
+                unresolved_local_value_languages.0 = true;
             }
         }
         let file_match_bytes = file_reservation.bytes();
@@ -3357,6 +3774,11 @@ fn execute_seed_in_scope(
         if !custom {
             seed_reservation.release(file_match_bytes - retained_bytes);
         }
+        if signature_incomplete.stop_state() == super::super::matcher::MatcherStop::ExaminedFacts {
+            truncated = true;
+            cache_complete = cache_complete.map(|_| false);
+            break;
+        }
         if byte_refusal.is_some() {
             break;
         }
@@ -3374,6 +3796,7 @@ fn execute_seed_in_scope(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -3383,7 +3806,7 @@ fn execute_seed_in_scope(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: "workspace",
-            message: "callable visibility is unrecorded or recorded as unknown for at least one declaration; results that depend on it are incomplete rather than a clean miss".to_string(),
+            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("callable visibility is unrecorded or recorded as unknown for at least one declaration; results that depend on it are incomplete rather than a clean miss"),
         exhausted_roots: Vec::new(),
             withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
@@ -3395,6 +3818,7 @@ fn execute_seed_in_scope(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -3404,7 +3828,7 @@ fn execute_seed_in_scope(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: "workspace",
-            message: "callable parameter types are unrecorded for at least one declaration; results that depend on them are incomplete rather than a clean miss".to_string(),
+            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("callable parameter types are unrecorded for at least one declaration; results that depend on them are incomplete rather than a clean miss"),
         exhausted_roots: Vec::new(),
             withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
@@ -3425,6 +3849,7 @@ fn execute_seed_in_scope(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -3434,11 +3859,23 @@ fn execute_seed_in_scope(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: "workspace",
-            message: "call matching is incomplete because resolution did not decide whether at least one member selection applies a parameterless method or reads a field".to_string(),
+            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("call matching is incomplete because resolution did not decide whether at least one member selection applies a parameterless method or reads a field"),
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
         }));
+    }
+    if signature_incomplete.declaration_owner_ambiguous.get() {
+        // The owner lives in another file, so the gap has no file-local rows.
+        diagnostics.push(structural_gap_diagnostic(
+            CodeQueryDiagnosticCode::SemanticResultsOmitted,
+            "workspace",
+            brokk_bifrost_core::bounded_output::BoundedProse::fixed("declaration containment is incomplete because several declarations share a member's range and their owners are not proven to be one declaration"),
+            None,
+        ));
+    }
+    if signature_incomplete.loop_frequency_unrecorded.get() {
+        diagnostics.push(loop_frequency_unrecorded_diagnostic(None));
     }
     if signature_incomplete.role_target_unrecorded.get() {
         diagnostics.push(role_target_unrecorded_diagnostic(None));
@@ -3458,11 +3895,18 @@ fn execute_seed_in_scope(
     if signature_incomplete.argument_mode_unrecorded.get() {
         diagnostics.push(argument_mode_unrecorded_diagnostic(None));
     }
-    if signature_incomplete.fact_budget_exhausted.get() {
+    if signature_incomplete.fact_budget_exhausted.get()
+        || signature_incomplete.stop_state() == super::super::matcher::MatcherStop::ExaminedFacts
+    {
+        truncated = true;
+        cache_complete = cache_complete.map(|_| false);
         push_matcher_budget_diagnostic(diagnostics, &state.budget, &signature_incomplete);
     }
-    if signature_incomplete.local_value_unresolved.get() {
-        diagnostics.push(local_value_unresolved_diagnostic(None));
+    if unresolved_local_value_languages.0 {
+        diagnostics.push(local_value_unresolved_diagnostic(Language::Python, None));
+    }
+    if unresolved_local_value_languages.1 {
+        diagnostics.push(local_value_unresolved_diagnostic(Language::Php, None));
     }
     if selected_index_content
         .iter()
@@ -3479,6 +3923,7 @@ fn execute_seed_in_scope(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -3488,7 +3933,7 @@ fn execute_seed_in_scope(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: "workspace",
-            message: "workspace content changed during structural posting replay; retry the query for a coherent snapshot".to_string(),
+            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("workspace content changed during structural posting replay; retry the query for a coherent snapshot"),
         exhausted_roots: Vec::new(),
             withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
@@ -3506,6 +3951,7 @@ fn execute_seed_in_scope(
     for ((language, file, facts, fact_match), _) in pending {
         let mut seed = SeedMatch {
             language,
+            native_producer: Some(language),
             file,
             facts,
             fact_match,
@@ -3543,6 +3989,15 @@ fn execute_seed_in_scope(
         state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(rows.len());
     }
     let mut execution = PlanExecution::new(rows, truncated, seed_reservation);
+    let seed_diagnostics = &diagnostics[diagnostic_start..];
+    execution.gap_receipt = execution.gap_receipt.union(GapCapture::preview_current(
+        &code_query_completion(false, seed_diagnostics),
+        truncated,
+        seed_diagnostics,
+    ));
+    execution.gap_evidence = GapCapture::current_evidence();
+    let gap_sites = GapCapture::current_gap_sites();
+    execution.seed_identity = Some(seed_identity.clone());
     execution.release_discarded_rows();
     // Parallel branches share the parent grant and cannot evict each other's memos.
     if let Some(cache_key) = cache_key
@@ -3560,6 +4015,10 @@ fn execute_seed_in_scope(
                         rows: execution.rows.clone(),
                         _reservation: cache_reservation,
                         diagnostics: diagnostics[diagnostic_start..].to_vec(),
+                        gap_receipt: execution.gap_receipt.clone(),
+                        gap_evidence: execution.gap_evidence.clone(),
+                        gap_sites: Arc::new(gap_sites),
+                        seed_identity,
                         truncated,
                         complete: cache_complete,
                     },
@@ -3611,31 +4070,56 @@ fn range_contains(outer: Range, inner: Range) -> bool {
 
 fn unsupported_structural_feature_diagnostic(
     language: &'static str,
-    message: impl Into<String>,
+    message: brokk_bifrost_core::bounded_output::BoundedProse,
     withheld_rows_path: Option<String>,
 ) -> CodeQueryDiagnostic {
-    CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+    structural_gap_diagnostic(
+        CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
+        language,
+        message,
+        withheld_rows_path,
+    )
+}
+
+fn structural_gap_diagnostic(
+    code: CodeQueryDiagnosticCode,
+    language: &'static str,
+    message: brokk_bifrost_core::bounded_output::BoundedProse,
+    withheld_rows_path: Option<String>,
+) -> CodeQueryDiagnostic {
+    // Callers supply a path only after proving that the value-local seed's
+    // missed matches belong to that file. A nonlocal seed supplies None.
+    let path = withheld_rows_path
+        .as_deref()
+        .and_then(|path| WorkspaceRelativePath::new(path).ok());
+    let diagnostic = CodeQueryDiagnostic {
         origin_paths: DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
         related: Vec::new(),
         source: None,
-        code: CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
+        code,
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language,
-        message: message.into(),
+        message,
         exhausted_roots: Vec::new(),
         withheld_rows_path,
         step_index: None,
         step_op: None,
         no_rows_reason: None,
         cause_codes: Vec::new(),
-    })
+    };
+    if diagnostic.withheld_rows_path.is_some() {
+        CodeQueryDiagnostic::new_file_gap(diagnostic, path)
+    } else {
+        CodeQueryDiagnostic::new(diagnostic)
+    }
 }
 
 fn duplicate_dictionary_key_unrecorded_diagnostic(
@@ -3643,7 +4127,9 @@ fn duplicate_dictionary_key_unrecorded_diagnostic(
 ) -> CodeQueryDiagnostic {
     unsupported_structural_feature_diagnostic(
         "workspace",
-        "duplicate dictionary-key equality is incomplete because at least one Python key form is unsupported",
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "duplicate dictionary-key equality is incomplete because at least one Python key form is unsupported",
+        ),
         withheld_rows_path,
     )
 }
@@ -3653,7 +4139,19 @@ fn string_literal_value_unrecorded_diagnostic(
 ) -> CodeQueryDiagnostic {
     unsupported_structural_feature_diagnostic(
         "workspace",
-        "decoded string-value comparison is incomplete because at least one selected value is non-literal or uses an unsupported literal form",
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "decoded string-value comparison is incomplete because at least one selected value is non-literal or uses an unsupported literal form",
+        ),
+        withheld_rows_path,
+    )
+}
+
+fn loop_frequency_unrecorded_diagnostic(withheld_rows_path: Option<String>) -> CodeQueryDiagnostic {
+    unsupported_structural_feature_diagnostic(
+        "workspace",
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "iteration containment is incomplete because a loop child evaluation frequency is unrecorded",
+        ),
         withheld_rows_path,
     )
 }
@@ -3661,7 +4159,9 @@ fn string_literal_value_unrecorded_diagnostic(
 fn role_target_unrecorded_diagnostic(withheld_rows_path: Option<String>) -> CodeQueryDiagnostic {
     unsupported_structural_feature_diagnostic(
         "workspace",
-        "structural role-target matching is incomplete because a selected target has no normalized fact for the requested predicate",
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "structural role-target matching is incomplete because a selected target has no normalized fact for the requested predicate",
+        ),
         withheld_rows_path,
     )
 }
@@ -3673,8 +4173,14 @@ fn role_absence_uncertified_diagnostic(
     let roles = roles.map(Role::label).collect::<Vec<_>>();
     unsupported_structural_feature_diagnostic(
         "workspace",
-        format!(
-            "structural role absence is incomplete because the language adapter does not certify that it records every {roles:?} edge, so a fact without the edge may still have it"
+        brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+            format_args!(
+                "structural role absence is incomplete because the language adapter does not certify that it records every {roles:?} edge, so a fact without the edge may still have it"
+            ),
+            format_args!(
+                "structural role absence is incomplete because the language adapter does not certify every requested edge"
+            ),
+            roles.iter(),
         ),
         withheld_rows_path,
     )
@@ -3683,7 +4189,9 @@ fn role_absence_uncertified_diagnostic(
 fn each_incomplete_diagnostic(withheld_rows_path: Option<String>) -> CodeQueryDiagnostic {
     unsupported_structural_feature_diagnostic(
         "workspace",
-        "each pattern is incomplete because its subtree contains recovered syntax",
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "each pattern is incomplete because its subtree contains recovered syntax",
+        ),
         withheld_rows_path,
     )
 }
@@ -3691,15 +4199,31 @@ fn each_incomplete_diagnostic(withheld_rows_path: Option<String>) -> CodeQueryDi
 fn argument_mode_unrecorded_diagnostic(withheld_rows_path: Option<String>) -> CodeQueryDiagnostic {
     unsupported_structural_feature_diagnostic(
         "workspace",
-        "argument-mode is incomplete because the adapter does not record a requested mode",
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "argument-mode is incomplete because the adapter does not record a requested mode",
+        ),
         withheld_rows_path,
     )
 }
 
-fn local_value_unresolved_diagnostic(withheld_rows_path: Option<String>) -> CodeQueryDiagnostic {
+fn local_value_unresolved_diagnostic(
+    language: Language,
+    withheld_rows_path: Option<String>,
+) -> CodeQueryDiagnostic {
+    let (label, message) = if language == Language::Php {
+        (
+            "php",
+            "PHP local-value matching could not prove a unique direct assignment guaranteed before the read and exact normalized RHS for at least one selected variable read",
+        )
+    } else {
+        (
+            "python",
+            "Python local-value matching could not prove a unique direct assignment guaranteed before the read and exact normalized RHS for at least one selected variable read",
+        )
+    };
     unsupported_structural_feature_diagnostic(
-        "python",
-        "Python local-value matching could not prove a unique direct assignment guaranteed before the read and exact normalized RHS for at least one selected variable read",
+        label,
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(message),
         withheld_rows_path,
     )
 }

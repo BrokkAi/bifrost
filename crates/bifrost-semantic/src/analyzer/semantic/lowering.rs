@@ -88,7 +88,7 @@ use crate::analyzer::semantic::{
     CallControlBranch, CallControlDisposition, CallControlKind, CallTargetDispatch,
     CallTargetGapIndex, CallTargetObligation, FootprintClass, FootprintDisposition,
     FootprintExclusion, FootprintRefusal, ProcedureCallControlCoverage, ProcedureFootprintCoverage,
-    present_footprint_classes,
+    ResidualConversionKind, ResidualConversionSite, present_footprint_classes,
 };
 
 use crate::analyzer::semantic::ExecutionTiming;
@@ -150,6 +150,8 @@ use crate::analyzer::semantic::SemanticGapImpacts;
 use crate::analyzer::semantic::SemanticGapKind;
 
 use crate::analyzer::semantic::SemanticGapSubject;
+
+use crate::analyzer::semantic::{DeclarationLocator, DeclarationSegment, DeclarationSegmentKind};
 
 use crate::analyzer::semantic::SemanticLocator;
 
@@ -325,7 +327,7 @@ mod call_control_boundary_tests {
                 stack.extend(node.named_children(&mut cursor));
             }
         }
-        let (_, coverage) = account.assemble(function, |node| {
+        let (_, coverage, _) = account.assemble(function, |node| {
             if node.kind() == "call_expression" {
                 (
                     CallControlKind::ExplicitCall,
@@ -385,10 +387,10 @@ mod call_control_boundary_tests {
                 ),
             )
         }
-        let (_, covered) = account.assemble(function, classify);
+        let (_, covered, _) = account.assemble(function, classify);
         assert_eq!(covered.source_boundary, Ok(()));
         assert_eq!(covered.admission, Ok(()));
-        let (_, refused) = refused_effect.assemble(function, classify);
+        let (_, refused, _) = refused_effect.assemble(function, classify);
         assert_eq!(refused.source_boundary, Ok(()));
         assert_eq!(refused.admission, Ok(()));
 
@@ -401,7 +403,7 @@ mod call_control_boundary_tests {
             consumed: false,
             branch: None,
         });
-        let (_, uncovered) = missing.assemble(function, classify);
+        let (_, uncovered, _) = missing.assemble(function, classify);
         assert_eq!(
             uncovered.source_boundary,
             Err(FootprintRefusal::UnaccountedSourceNode)
@@ -599,18 +601,26 @@ pub enum CompoundAssignmentTarget {
     },
 }
 
-/// The adapter evaluates the old target and the right operand before
-/// `operation`, in the language's evaluation order (C#: left, right, then
-/// operation). For a Memory target, `old` is a load the adapter emits itself.
-/// The operation and write points are distinct so exceptions cannot commit
-/// the write. All state belongs to the procedure currently being lowered.
+/// The read/compute half of a compound update. The adapter evaluates the old
+/// target and the right operand before `operation`, in the language's
+/// evaluation order (C#: left, right, then operation). For a Memory target,
+/// `old` is a load the adapter emits itself. The operation and write points
+/// are distinct so exceptions cannot commit the write. All state belongs to
+/// the procedure currently being lowered.
 #[derive(Debug, Clone, Copy)]
-pub struct CompoundAssignment {
+pub struct CompoundOperation {
     pub operation: ProgramPointId,
     pub write: ProgramPointId,
     pub old: ValueId,
     pub right: ValueId,
     pub result: ValueId,
+}
+
+/// A compound update whose write is the shared tail
+/// ([`ProcedureLoweringSession::append_compound_update_write`]).
+#[derive(Debug, Clone, Copy)]
+pub struct CompoundAssignment {
+    pub update: CompoundOperation,
     pub target: CompoundAssignmentTarget,
 }
 
@@ -634,7 +644,34 @@ pub fn compute_language_defined_compound_assignment(
 pub enum ProcedureLoweringError {
     Cancelled(Box<SemanticWork>),
     Budget(SemanticBudgetExceeded, Box<SemanticWork>),
+    /// A refused execution-memory reservation (#9440): a typed memory stop,
+    /// never retried and never followed by a fallback. The work observed
+    /// before the stop rides along, as in `Budget`.
+    Memory(
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+        Box<SemanticWork>,
+    ),
+    /// A dense lowering index does not fit its stored representation.
+    IndexOverflow(&'static str),
     Invalid(String),
+    /// A source-derived callable shape that cannot be represented.
+    UnsupportedCallableShape(String),
+}
+
+impl From<crate::analyzer::semantic::cfg::BuilderAdmissionError> for ProcedureLoweringError {
+    fn from(error: crate::analyzer::semantic::cfg::BuilderAdmissionError) -> Self {
+        match error {
+            crate::analyzer::semantic::cfg::BuilderAdmissionError::Rows(exceeded) => {
+                Self::Budget(exceeded, Box::default())
+            }
+            crate::analyzer::semantic::cfg::BuilderAdmissionError::Memory(memory) => {
+                Self::Memory(memory, Box::default())
+            }
+            crate::analyzer::semantic::cfg::BuilderAdmissionError::IndexOverflow(kind) => {
+                Self::IndexOverflow(kind)
+            }
+        }
+    }
 }
 
 /// Marker returned when shared adapter preparation observes cooperative
@@ -647,10 +684,9 @@ pub struct LoweringCancelled;
 pub fn lexical_capture_destination(
     captures_receiver: bool,
     capture_index: usize,
-    language: &str,
+    _language: &str,
 ) -> Result<MemoryLocationId, ProcedureLoweringError> {
-    let too_many_captures =
-        || ProcedureLoweringError::Invalid(format!("too many {language} captures"));
+    let too_many_captures = || ProcedureLoweringError::IndexOverflow("lexical capture");
     let index = capture_index
         .checked_add(usize::from(captures_receiver))
         .ok_or_else(too_many_captures)?;
@@ -680,6 +716,106 @@ pub fn body_contains_matching_node<'tree>(
         Ok(WalkControl::Continue)
     })?;
     Ok(found)
+}
+
+/// The number of elements one array initializer stores. The elements past it
+/// become one partitioned gap on the array value, so a huge literal table does
+/// not grow the IR without bound.
+#[doc(hidden)]
+pub const ARRAY_INITIALIZER_ELEMENT_CAP: usize = 1024;
+
+/// The language rules [`lower_array_initializer`] needs.
+///
+/// The shared algorithm owns the allocation, the element locations, the
+/// stores and the cap. The language owns the value each element stores (its
+/// conversion to the element type) and the canonical value of a constant
+/// index, which must be the one its own constant-index accesses share so that
+/// a later `array[0]` read finds the stored location.
+#[doc(hidden)]
+pub trait ArrayInitializerHooks<'targets> {
+    type Element: Copy;
+    type Error: From<ProcedureLoweringError>;
+
+    fn session(&mut self) -> &mut ProcedureLoweringSession<'targets>;
+
+    /// The value the array holds at the element's position, after any
+    /// conversion to the element type the language applies.
+    fn element_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        element: Self::Element,
+    ) -> Result<ValueId, Self::Error>;
+
+    /// The canonical value of array position `ordinal`.
+    fn ordinal_index_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        ordinal: usize,
+    ) -> Result<ValueId, Self::Error>;
+}
+
+/// Lower a fresh array whose element `i` is initialized as if by
+/// `array[i] = elements[i]`.
+///
+/// Everything sits on `point`, which the caller places after the elements'
+/// evaluation: the `Array` allocation of `array`, then one element store per
+/// element up to [`ARRAY_INITIALIZER_ELEMENT_CAP`]. Past the cap the array is
+/// still complete as an allocation, but its later elements are not stored; a
+/// partitioned heap-write gap on the array says so, and is discharged when
+/// nothing ever reads or publishes the array.
+#[doc(hidden)]
+pub fn lower_array_initializer<'targets, H: ArrayInitializerHooks<'targets>>(
+    hooks: &mut H,
+    builder: &mut ProcedureCfgBuilder,
+    point: ProgramPointId,
+    array: ValueId,
+    elements: &[H::Element],
+) -> Result<(), H::Error> {
+    hooks
+        .session()
+        .add_allocation(builder, point, array, AllocationKind::Array)?;
+    for (ordinal, element) in elements
+        .iter()
+        .take(ARRAY_INITIALIZER_ELEMENT_CAP)
+        .enumerate()
+    {
+        let value = hooks.element_value(builder, point, *element)?;
+        let index = hooks.ordinal_index_value(builder, point, ordinal)?;
+        let session = hooks.session();
+        let location = session.add_memory_location(
+            builder,
+            point,
+            MemoryLocationKind::Index {
+                base: array,
+                index: Some(index),
+                constant_index: None,
+                identity: crate::analyzer::semantic::IndexedLocationIdentity::Element,
+            },
+        )?;
+        session.append_effect(
+            builder,
+            point,
+            SemanticEffect::MemoryStore {
+                kind: MemoryAccessKind::Index,
+                location,
+                value,
+            },
+        )?;
+    }
+    if elements.len() > ARRAY_INITIALIZER_ELEMENT_CAP {
+        hooks.session().add_partitioned_gap(
+            builder,
+            point,
+            SemanticGapSubject::Value(array),
+            SemanticCapability::IndexMemory,
+            SemanticGapImpacts::single(SemanticGapImpact::HeapWrite),
+            SemanticGapKind::Unsupported,
+            "array initializer elements past the per-initializer cap are not stored",
+        )?;
+    }
+    Ok(())
 }
 
 /// Minimal adapter-owned view needed to relay lexical receiver demand through
@@ -771,6 +907,34 @@ pub fn callable_name_with_binding(
         .and_then(|name| nonempty_node_text(source, name))
         .map(Box::<str>::from)
         .or_else(enclosing_binding)
+}
+
+/// Build a file and declaring-container path from a declaration's syntax ancestors.
+/// The adapter supplies the grammar's container kind and name rules.
+#[doc(hidden)]
+pub fn declaring_type_chain<'tree>(
+    procedure: &SemanticLocator,
+    declaration: Node<'tree>,
+    mut container_kind: impl FnMut(Node<'tree>) -> Option<DeclarationSegmentKind>,
+    mut container_name: impl FnMut(Node<'tree>) -> Option<Box<str>>,
+) -> DeclarationLocator {
+    let mut ancestors = Vec::new();
+    let mut parent = Some(declaration);
+    while let Some(node) = parent {
+        if let Some(kind) = container_kind(node) {
+            let anchor = source_anchor(node, 0).expect("source-backed container anchor");
+            let segment = match container_name(node) {
+                Some(name) => DeclarationSegment::named(kind, name.as_ref(), anchor, 0)
+                    .expect("source-backed container name is nonempty"),
+                None => DeclarationSegment::anonymous(kind, anchor, 0),
+            };
+            ancestors.push(segment);
+        }
+        parent = node.parent();
+    }
+    let mut segments = vec![procedure.declaration().segments()[0].clone()];
+    segments.extend(ancestors.into_iter().rev());
+    DeclarationLocator::new(segments).expect("file and declaring container path")
 }
 
 /// Convert one tree-sitter node into the stable source anchor used throughout
@@ -922,8 +1086,17 @@ where
                 | DriveError::Step(ProcedureLoweringError::Budget(exceeded, _)) => {
                     Err(ProcedureLoweringError::Budget(exceeded, work))
                 }
+                DriveError::Step(ProcedureLoweringError::Memory(memory, _)) => {
+                    Err(ProcedureLoweringError::Memory(memory, work))
+                }
+                DriveError::Step(ProcedureLoweringError::IndexOverflow(kind)) => {
+                    Err(ProcedureLoweringError::IndexOverflow(kind))
+                }
                 DriveError::Step(ProcedureLoweringError::Invalid(detail)) => {
                     Err(ProcedureLoweringError::Invalid(detail))
+                }
+                DriveError::Step(ProcedureLoweringError::UnsupportedCallableShape(detail)) => {
+                    Err(ProcedureLoweringError::UnsupportedCallableShape(detail))
                 }
             };
         }
@@ -1068,14 +1241,10 @@ pub fn finish_procedure(
     exceptional_exit: ProgramPointId,
     cancellation: &CancellationToken,
 ) -> Result<(ProcedureSemanticsParts, SemanticWork), ProcedureLoweringError> {
-    if builder
+    let reachable = builder
         .seal_unreachable_regions(entry, normal_exit, exceptional_exit, cancellation)
-        .is_err()
-    {
-        return Err(ProcedureLoweringError::Cancelled(Box::new(
-            builder.prospective_work(),
-        )));
-    }
+        .map_err(|_| ProcedureLoweringError::Cancelled(Box::new(builder.prospective_work())))?;
+    builder.set_census_sealed_reachability(reachable);
     let work_before_freeze = builder.prospective_work();
     builder
         .finish_with_work(cancellation)
@@ -1085,6 +1254,12 @@ pub fn finish_procedure(
             }
             crate::analyzer::semantic::cfg::FinishError::ExceededBudget(error) => {
                 ProcedureLoweringError::Budget(error, Box::new(work_before_freeze))
+            }
+            crate::analyzer::semantic::cfg::FinishError::Memory(error) => {
+                ProcedureLoweringError::Memory(error, Box::new(work_before_freeze))
+            }
+            crate::analyzer::semantic::cfg::FinishError::IndexOverflow(kind) => {
+                ProcedureLoweringError::IndexOverflow(kind)
             }
         })
 }
@@ -1447,7 +1622,7 @@ impl<'route> CleanupRoutePlanner<'route> {
                 while self.action_index > 0 {
                     builder.note_cleanup_construction_step();
                     self.action_index -= 1;
-                    let cursor = builder.cleanup_action_cursor(node, self.action_index);
+                    let cursor = builder.cleanup_action_cursor(node, self.action_index)?;
                     if let Some(position) = &mut self.projection_position {
                         let selected = builder
                             .cleanup_projection(self.route)
@@ -1541,17 +1716,56 @@ pub fn schedule_short_circuit_condition<T, W>(
 ) where
     T: Copy,
 {
-    stack.push(work(right.0, right.1, when_true, when_false, scope));
+    schedule_short_circuit_condition_with_completions(
+        stack,
+        kind,
+        left,
+        right,
+        ConditionTargets {
+            when_true,
+            when_false,
+        },
+        ConditionTargets {
+            when_true,
+            when_false,
+        },
+        scope,
+        work,
+    );
+}
+
+/// Schedule a short-circuit pair with operand-specific completion targets.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn schedule_short_circuit_condition_with_completions<T, W>(
+    stack: &mut (impl WorkSink<W> + ?Sized),
+    kind: ShortCircuitKind,
+    left: ScheduledControlNode<T>,
+    right: ScheduledControlNode<T>,
+    left_completion: ConditionTargets,
+    right_completion: ConditionTargets,
+    scope: ScopeFrameId,
+    work: impl Fn(T, ProgramPointId, ControlTarget, ControlTarget, ScopeFrameId) -> W,
+) where
+    T: Copy,
+{
+    stack.push(work(
+        right.0,
+        right.1,
+        right_completion.when_true,
+        right_completion.when_false,
+        scope,
+    ));
     let (left_true, left_false) = match kind {
         ShortCircuitKind::And => (
             ControlTarget {
                 point: right.1,
                 kind: ControlEdgeKind::ConditionalTrue,
             },
-            when_false,
+            left_completion.when_false,
         ),
         ShortCircuitKind::Or => (
-            when_true,
+            left_completion.when_true,
             ControlTarget {
                 point: right.1,
                 kind: ControlEdgeKind::ConditionalFalse,
@@ -1562,6 +1776,38 @@ pub fn schedule_short_circuit_condition<T, W>(
 }
 
 impl ControlTarget {
+    #[doc(hidden)]
+    pub const fn conditional_true(point: ProgramPointId) -> Self {
+        Self {
+            point,
+            kind: ControlEdgeKind::ConditionalTrue,
+        }
+    }
+
+    #[doc(hidden)]
+    pub const fn conditional_false(point: ProgramPointId) -> Self {
+        Self {
+            point,
+            kind: ControlEdgeKind::ConditionalFalse,
+        }
+    }
+
+    #[doc(hidden)]
+    pub const fn loop_back(point: ProgramPointId) -> Self {
+        Self {
+            point,
+            kind: ControlEdgeKind::LoopBack,
+        }
+    }
+
+    #[doc(hidden)]
+    pub const fn exceptional(point: ProgramPointId) -> Self {
+        Self {
+            point,
+            kind: ControlEdgeKind::Exceptional,
+        }
+    }
+
     #[doc(hidden)]
     pub const fn normal(point: ProgramPointId) -> Self {
         Self {
@@ -1846,7 +2092,7 @@ where
                 ControlEdgeKind::Normal
             },
         },
-    );
+    )?;
 
     for (index, update) in updates.iter().enumerate().rev() {
         let next = updates
@@ -1981,7 +2227,7 @@ pub fn scoped_call_control_accounting(
             covered_gap_ids.insert(gap.id);
         }
     }
-    let unaccounted_gap_ids = gaps
+    let unaccounted_gap_ids: brokk_bifrost_core::hash::HashSet<SemanticGapId> = gaps
         .iter()
         .filter(|gap| !covered_gap_ids.contains(&gap.id))
         .map(|gap| gap.id)
@@ -2154,7 +2400,7 @@ struct FootprintBoundaryClaim {
     branch: Option<BranchClass>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct FootprintBoundaryAccount {
     claims: Vec<FootprintBoundaryClaim>,
     claim_indices: HashMap<usize, usize>,
@@ -2263,14 +2509,19 @@ impl FootprintBoundaryAccount {
         self,
         boundary: Node<'_>,
         classify: F,
-    ) -> (ProcedureFootprintCoverage, ProcedureCallControlCoverage)
+    ) -> (
+        ProcedureFootprintCoverage,
+        ProcedureCallControlCoverage,
+        Vec<usize>,
+    )
     where
         F: for<'tree> Fn(Node<'tree>) -> (CallControlKind, CallControlDisposition),
     {
         let mut result = ProcedureFootprintCoverage::unclassified();
         let mut call_control = ProcedureCallControlCoverage::default();
+        let mut unaccounted = Vec::new();
         if self.claims.is_empty() {
-            return (result, call_control);
+            return (result, call_control, unaccounted);
         }
         result.boundary = if self.has_contradiction() {
             Err(FootprintRefusal::ContradictoryOwnership)
@@ -2299,6 +2550,9 @@ impl FootprintBoundaryAccount {
             }
             let claim = claims.get(&node.id());
             if claim.is_none() {
+                if !self.scoped_nodes.contains(&node.id()) {
+                    unaccounted.push(node.id());
+                }
                 if !self.scoped_nodes.contains(&node.id()) && source_boundary.is_ok() {
                     source_boundary = Err(FootprintRefusal::UnaccountedSourceNode);
                 }
@@ -2404,7 +2658,7 @@ impl FootprintBoundaryAccount {
         {
             call_control.admission = Err(reason);
         }
-        (result, call_control)
+        (result, call_control, unaccounted)
     }
 }
 
@@ -2491,6 +2745,8 @@ pub struct ProcedureLoweringSession<'a> {
     next_switch_fact: usize,
     source_occurrences: HashMap<(usize, usize), u32>,
     footprint: FootprintBoundaryAccount,
+    deferred_writes: Vec<(usize, ResidualConversionSite)>,
+    deferred_calls: Vec<ResidualConversionSite>,
     implicit_accesses: HashMap<usize, ImplicitAccessRecord>,
     #[doc(hidden)]
     pub cancellation: &'a CancellationToken,
@@ -2675,8 +2931,25 @@ impl<'a> ProcedureLoweringSession<'a> {
         F: for<'tree> Fn(Node<'tree>) -> (CallControlKind, CallControlDisposition),
     {
         let account = std::mem::take(&mut self.footprint);
+        let deferred_ids: brokk_bifrost_core::hash::HashSet<_> =
+            self.deferred_writes.iter().map(|(id, _)| *id).collect();
+        let shadow = if deferred_ids.is_empty() {
+            None
+        } else {
+            let mut shadow = account.clone();
+            shadow
+                .claims
+                .retain(|claim| !deferred_ids.contains(&claim.node_id));
+            shadow.claim_indices = shadow
+                .claims
+                .iter()
+                .enumerate()
+                .map(|(index, claim)| (claim.node_id, index))
+                .collect();
+            Some(shadow)
+        };
         let exceptional = exceptional_edge_endpoints(&parts.control_edges);
-        let (footprint, call_control) = account.assemble(boundary, |node| {
+        let classify_node = |node: Node<'_>| {
             let Some(record) = self.implicit_accesses.get(&node.id()) else {
                 return classify(node);
             };
@@ -2684,7 +2957,9 @@ impl<'a> ProcedureLoweringSession<'a> {
                 CallControlKind::ImplicitAccess,
                 record.disposition(&parts.points, &exceptional),
             )
-        });
+        };
+        let shadow = shadow.map(|shadow| shadow.assemble(boundary, classify_node));
+        let (footprint, call_control, _) = account.assemble(boundary, classify_node);
         parts.footprint_coverage = footprint;
         parts.call_control_coverage = call_control;
         let unrepresented_call = unrepresented_explicit_call(parts);
@@ -2718,16 +2993,79 @@ impl<'a> ProcedureLoweringSession<'a> {
         {
             parts.call_control_coverage.admission = Err(FootprintRefusal::RelevantGap);
         }
-        if parts.gaps.iter().any(|gap| {
-            !target_gap_ids.contains(&gap.id)
-                && !matches!(
+        let mut unaccounted_footprint_gap = false;
+        for gap in &parts.gaps {
+            if target_gap_ids.contains(&gap.id)
+                || matches!(
                     gap.control_flow_discharge(),
                     SemanticGapDischarge::InertDropGlue
                         | SemanticGapDischarge::NonRejoiningExceptionalExitAfterInertDrops
                 )
-        }) && parts.footprint_coverage.boundary.is_ok()
-        {
+            {
+                continue;
+            }
+            unaccounted_footprint_gap = true;
+        }
+        if unaccounted_footprint_gap && parts.footprint_coverage.boundary.is_ok() {
             parts.footprint_coverage.boundary = Err(FootprintRefusal::RelevantGap);
+        }
+        let mut writes: Vec<_> = self.deferred_writes.iter().map(|(_, site)| *site).collect();
+        writes.sort_unstable();
+        writes.dedup();
+        let can_defer = !writes.is_empty() && !self.deferred_calls.is_empty();
+        if let Some((mut shadow_footprint, shadow_call, missing)) = shadow {
+            let current = &parts.call_control_coverage;
+            let repairable = can_defer
+                && shadow_call.admission == Err(FootprintRefusal::UnaccountedSourceNode)
+                && !missing.is_empty()
+                && missing.iter().all(|id| deferred_ids.contains(id))
+                && current.admission.is_ok();
+            if repairable {
+                parts.call_control_coverage.admission =
+                    Err(FootprintRefusal::DeferredCallResultConversion);
+                parts.call_control_coverage.residual_conversions = writes.clone();
+                parts
+                    .call_control_coverage
+                    .residual_conversions
+                    .extend(self.deferred_calls.iter().copied());
+                parts
+                    .call_control_coverage
+                    .residual_conversions
+                    .sort_unstable();
+                parts.call_control_coverage.residual_conversions.dedup();
+            } else {
+                let obligations =
+                    std::mem::take(&mut parts.call_control_coverage.call_target_obligations);
+                parts.call_control_coverage = shadow_call;
+                parts.call_control_coverage.call_target_obligations = obligations;
+                if parts.call_control_coverage.admission.is_ok()
+                    && (unrepresented_call
+                        || scoped.missing_unknown_pair
+                        || !scoped.unaccounted_gap_ids.is_empty())
+                {
+                    parts.call_control_coverage.admission = Err(FootprintRefusal::RelevantGap);
+                }
+            }
+            let coverage = &mut parts.footprint_coverage;
+            if can_defer && coverage.boundary.is_ok()
+                && coverage.classes.iter().all(|class| !matches!(class, FootprintDisposition::Refused(reason) if *reason != FootprintRefusal::DeferredCallResultConversion))
+                && coverage.classes.iter().any(|class| matches!(class, FootprintDisposition::Refused(FootprintRefusal::DeferredCallResultConversion))) {
+                coverage.boundary = Err(FootprintRefusal::DeferredCallResultConversion);
+                coverage.residual_conversions = writes;
+                coverage.residual_conversions.extend(self.deferred_calls.iter().copied());
+                coverage.residual_conversions.sort_unstable();
+                coverage.residual_conversions.dedup();
+            } else {
+                let conversion = (FootprintClass::ConversionInitialization.code() - 1) as usize;
+                if matches!(shadow_footprint.classes[conversion], FootprintDisposition::Refused(FootprintRefusal::DeferredCallResultConversion)) {
+                    shadow_footprint.classes[conversion] = FootprintDisposition::Refused(FootprintRefusal::RelevantGap);
+                }
+                shadow_footprint.call_target_obligations = std::mem::take(&mut coverage.call_target_obligations);
+                if unaccounted_footprint_gap && shadow_footprint.boundary.is_ok() {
+                    shadow_footprint.boundary = Err(FootprintRefusal::RelevantGap);
+                }
+                *coverage = shadow_footprint;
+            }
         }
     }
 
@@ -2760,7 +3098,8 @@ impl<'a> ProcedureLoweringSession<'a> {
         parts: ProcedureSemanticsParts,
         budget: &SemanticBudget,
         cancellation: &'a CancellationToken,
-    ) -> Result<ProcedureLoweringStart<'a>, SemanticBudgetExceeded> {
+    ) -> Result<ProcedureLoweringStart<'a>, crate::analyzer::semantic::cfg::BuilderAdmissionError>
+    {
         Self::start_with_function_throw_boundary(parts, budget, cancellation, false)
             .map(|(start, _)| start)
     }
@@ -2776,7 +3115,8 @@ impl<'a> ProcedureLoweringSession<'a> {
         budget: &SemanticBudget,
         cancellation: &'a CancellationToken,
         source_locator: SemanticLocator,
-    ) -> Result<ProcedureLoweringStart<'a>, SemanticBudgetExceeded> {
+    ) -> Result<ProcedureLoweringStart<'a>, crate::analyzer::semantic::cfg::BuilderAdmissionError>
+    {
         Self::start_with_function_throw_boundary_and_source_locator(
             parts,
             budget,
@@ -2797,7 +3137,10 @@ impl<'a> ProcedureLoweringSession<'a> {
         budget: &SemanticBudget,
         cancellation: &'a CancellationToken,
         separate_throw_boundary: bool,
-    ) -> Result<(ProcedureLoweringStart<'a>, Option<ProgramPointId>), SemanticBudgetExceeded> {
+    ) -> Result<
+        (ProcedureLoweringStart<'a>, Option<ProgramPointId>),
+        crate::analyzer::semantic::cfg::BuilderAdmissionError,
+    > {
         Self::start_with_function_throw_boundary_and_source_locator(
             parts,
             budget,
@@ -2808,12 +3151,15 @@ impl<'a> ProcedureLoweringSession<'a> {
     }
 
     fn start_with_function_throw_boundary_and_source_locator(
-        mut parts: ProcedureSemanticsParts,
+        parts: ProcedureSemanticsParts,
         budget: &SemanticBudget,
         cancellation: &'a CancellationToken,
         separate_throw_boundary: bool,
         source_locator: Option<SemanticLocator>,
-    ) -> Result<(ProcedureLoweringStart<'a>, Option<ProgramPointId>), SemanticBudgetExceeded> {
+    ) -> Result<
+        (ProcedureLoweringStart<'a>, Option<ProgramPointId>),
+        crate::analyzer::semantic::cfg::BuilderAdmissionError,
+    > {
         assert!(
             parts.source_mappings.is_empty() && parts.evidence_rows.is_empty(),
             "procedure lowering session requires fresh provenance tables"
@@ -2824,46 +3170,9 @@ impl<'a> ProcedureLoweringSession<'a> {
         let locator = parts.locator.clone();
         let base_source = parts.source;
         let base_evidence = parts.evidence;
-        parts.source_mappings.push(SourceMapping {
-            id: base_source,
-            locator: locator.clone(),
-            kind: SourceMappingKind::Exact,
-            ast_identity: None,
-        });
-        parts.evidence_rows.push(Evidence {
-            id: base_evidence,
-            proof: ProofStatus::Proven,
-            completeness: EvidenceCompleteness::Complete,
-            sources: Box::new([base_source]),
-        });
-
-        // Keep the procedure's declaration locator as the base source used by
-        // ordinary semantic points. Some adapters deliberately use a stable
-        // declaration anchor there for identity and navigation, while source
-        // backed joins need a second mapping for the exact callable node.
-        if let Some(source_locator) = source_locator {
-            let source = SourceMappingId::try_from_index(parts.source_mappings.len())
-                .expect("the exact callable source mapping id is bounded");
-            let evidence = EvidenceId::try_from_index(parts.evidence_rows.len())
-                .expect("the exact callable evidence id is bounded");
-            parts.source_mappings.push(SourceMapping {
-                id: source,
-                locator: source_locator,
-                kind: SourceMappingKind::Exact,
-                ast_identity: None,
-            });
-            parts.evidence_rows.push(Evidence {
-                id: evidence,
-                proof: ProofStatus::Proven,
-                completeness: EvidenceCompleteness::Complete,
-                sources: Box::new([source]),
-            });
-        }
-
-        let next_source = parts.source_mappings.len();
-        let next_evidence = parts.evidence_rows.len();
-
         let mut builder = ProcedureCfgBuilder::new(parts, budget)?;
+        let (next_source, next_evidence) =
+            builder.initialize_provenance(&locator, source_locator, base_source, base_evidence)?;
         let entry = builder.add_point(
             vec![SemanticEvent::new(
                 SemanticEffect::Entry,
@@ -2900,7 +3209,7 @@ impl<'a> ProcedureLoweringSession<'a> {
                 return_target: normal_exit,
                 throw_target: separate_throw_target.unwrap_or(exceptional_exit),
             },
-        );
+        )?;
         let metadata = PointMetadata {
             source: base_source,
             evidence: base_evidence,
@@ -2920,6 +3229,8 @@ impl<'a> ProcedureLoweringSession<'a> {
             next_switch_fact: 0,
             source_occurrences: HashMap::default(),
             footprint: FootprintBoundaryAccount::default(),
+            deferred_writes: Vec::new(),
+            deferred_calls: Vec::new(),
             implicit_accesses: HashMap::default(),
             cancellation,
         };
@@ -2979,9 +3290,9 @@ impl<'a> ProcedureLoweringSession<'a> {
         ast_identity: Option<StructuralNodeIdentity>,
     ) -> Result<PointMetadata, ProcedureLoweringError> {
         let source = SourceMappingId::try_from_index(self.next_source)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many source mappings".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         let evidence = EvidenceId::try_from_index(self.next_evidence)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many evidence rows".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         let locator = SemanticLocator::new(
             self.locator.mount(),
             self.locator.path().clone(),
@@ -3152,6 +3463,35 @@ impl<'a> ProcedureLoweringSession<'a> {
         Ok(ControlTarget::normal(relay))
     }
 
+    /// Lower a condition that folded to the constant `value`: `entry` keeps
+    /// exactly the taken arm's edge, and a `ConstantBoolean` guard records the
+    /// fold, since nothing else in the frozen artifact says the branch was
+    /// constant (#2443). The guard names only the arm `value` selects.
+    ///
+    /// A caller that rewrote the taken edge before emitting it passes the
+    /// rewritten target as both arms.
+    #[doc(hidden)]
+    pub fn fold_constant_condition(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        value: bool,
+        when_true: ControlTarget,
+        when_false: ControlTarget,
+    ) -> Result<(), ProcedureLoweringError> {
+        let taken = if value { when_true } else { when_false };
+        self.add_target_edge(builder, entry, taken)?;
+        self.add_guard_for_targets(
+            builder,
+            entry,
+            GuardPredicate::ConstantBoolean { value },
+            None,
+            value.then_some(when_true),
+            (!value).then_some(when_false),
+        )?;
+        Ok(())
+    }
+
     /// Attest that lowering enters the source statement `node` at `entry`.
     ///
     /// The entry point normally carries the statement's own exact mapping. A
@@ -3223,7 +3563,7 @@ impl<'a> ProcedureLoweringSession<'a> {
         let source = self.add_node_mapping(builder, node)?;
         let body_source = self.add_node_mapping(builder, body_node)?;
         let evidence = EvidenceId::try_from_index(self.next_evidence)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many evidence rows".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         builder.add_evidence(Evidence {
             id: evidence,
             proof: ProofStatus::Proven,
@@ -3301,7 +3641,7 @@ impl<'a> ProcedureLoweringSession<'a> {
         kind: SemanticValueKind,
     ) -> Result<ValueId, ProcedureLoweringError> {
         let id = ValueId::try_from_index(self.next_value)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many semantic values".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         builder.add_value(SemanticValue {
             actual_borrow: Default::default(),
             static_type_origin: None,
@@ -3465,7 +3805,7 @@ impl<'a> ProcedureLoweringSession<'a> {
     ) -> Result<AllocationId, ProcedureLoweringError> {
         let metadata = self.metadata(point)?;
         let id = AllocationId::try_from_index(self.next_allocation)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many allocations".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         builder.add_allocation(AllocationSite {
             id,
             point,
@@ -3493,6 +3833,30 @@ impl<'a> ProcedureLoweringSession<'a> {
         self.add_memory_location_with_value_copy(builder, point, kind, MemoryValueCopy::Unknown)
     }
 
+    /// Create an occurrence-scoped static whose cross-procedure identity is not modeled.
+    /// Record the unsupported static-memory capability with the location.
+    #[doc(hidden)]
+    pub fn add_unmodeled_static_memory_location(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        anchor: SourceAnchor,
+        detail: &str,
+    ) -> Result<MemoryLocationId, ProcedureLoweringError> {
+        let member = self.locator().memory_location_at(anchor);
+        let location =
+            self.add_memory_location(builder, point, MemoryLocationKind::Static { member })?;
+        self.record_gap(
+            builder,
+            point,
+            SemanticGapSubject::MemoryLocation(location),
+            SemanticCapability::StaticMemory,
+            SemanticGapKind::Unsupported,
+            detail,
+        )?;
+        Ok(location)
+    }
+
     #[doc(hidden)]
     pub fn add_memory_location_with_value_copy(
         &mut self,
@@ -3503,7 +3867,7 @@ impl<'a> ProcedureLoweringSession<'a> {
     ) -> Result<MemoryLocationId, ProcedureLoweringError> {
         let metadata = self.metadata(point)?;
         let id = MemoryLocationId::try_from_index(self.next_memory_location)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many memory locations".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         builder.add_memory_location(MemoryLocation {
             id,
             kind,
@@ -3513,6 +3877,30 @@ impl<'a> ProcedureLoweringSession<'a> {
         })?;
         self.next_memory_location += 1;
         Ok(id)
+    }
+
+    /// Decide the copy mode of a lexical cell after lowering its stores.
+    #[doc(hidden)]
+    pub fn set_memory_location_value_copy(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        location: MemoryLocationId,
+        value_copy: MemoryValueCopy,
+    ) {
+        builder.set_memory_location_value_copy(location, value_copy);
+    }
+
+    /// Certify a producer-proven constant indexed store after emitting its
+    /// MemoryStore. The consumer still proves the receiver and singleton.
+    #[doc(hidden)]
+    pub fn certify_indexed_write(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        location: MemoryLocationId,
+        allocation: AllocationId,
+        index: u32,
+    ) -> Result<(), ProcedureLoweringError> {
+        builder.certify_indexed_write(location, allocation, index)
     }
 
     /// Reserve and load the target-local slot used to receive a lexical
@@ -3567,7 +3955,7 @@ impl<'a> ProcedureLoweringSession<'a> {
     ) -> Result<CaptureId, ProcedureLoweringError> {
         let metadata = self.metadata(point)?;
         let id = CaptureId::try_from_index(self.next_capture)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many captures".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         builder.add_capture(CaptureBinding {
             id,
             point,
@@ -3636,7 +4024,8 @@ impl<'a> ProcedureLoweringSession<'a> {
         let Some(route) = builder.resolve_completion(
             scope,
             &crate::analyzer::semantic::cfg::CompletionRequest::new(CompletionKind::Throw, None),
-        ) else {
+        )?
+        else {
             return Ok(None);
         };
         let abort = self.add_node_point(builder, node, Vec::new())?;
@@ -3757,9 +4146,10 @@ impl<'a> ProcedureLoweringSession<'a> {
     /// from `old` and `right` at `operation`; the public default emits opaque
     /// language-defined flows, and languages may supply a precise transfer.
     /// Adapters route any exception from `operation` when the table entry
-    /// returns true. Only its normal edge reaches `write`; callers connect
-    /// that point to their next continuation. The default computation is
-    /// deliberately opaque to scalar solvers while retaining both operand
+    /// returns true. Only its normal edge reaches `write`, where
+    /// [`Self::append_compound_update_write`] commits `result`; callers
+    /// connect that point to their next continuation. The default computation
+    /// is deliberately opaque to scalar solvers while retaining both operand
     /// dependencies for value-flow clients.
     #[doc(hidden)]
     pub fn append_compound_assignment<C: Copy>(
@@ -3768,7 +4158,37 @@ impl<'a> ProcedureLoweringSession<'a> {
         operators: &[CompoundAssignmentOperator<C>],
         compound: &str,
         context: C,
-        update: CompoundAssignment,
+        assignment: CompoundAssignment,
+        compute: impl FnOnce(
+            &Self,
+            &mut ProcedureCfgBuilder,
+            ProgramPointId,
+            ValueId,
+            ValueId,
+            ValueId,
+        ) -> Result<(), ProcedureLoweringError>,
+    ) -> Result<bool, ProcedureLoweringError> {
+        let update = assignment.update;
+        let can_throw =
+            self.append_compound_operation(builder, operators, compound, context, update, compute)?;
+        self.append_compound_update_write(builder, update.write, assignment.target, update.result)?;
+        Ok(can_throw)
+    }
+
+    /// The read/compute half of [`Self::append_compound_assignment`] for an
+    /// adapter whose write is a language rule the shared tail cannot state,
+    /// such as an ownership-classified binding write. It dispatches the
+    /// operator table, runs the computation hook at `operation`, and connects
+    /// the operation's normal edge to `write`; the adapter commits `result`
+    /// at `write` itself and returns whether `operation` can throw.
+    #[doc(hidden)]
+    pub fn append_compound_operation<C: Copy>(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        operators: &[CompoundAssignmentOperator<C>],
+        compound: &str,
+        context: C,
+        update: CompoundOperation,
         compute: impl FnOnce(
             &Self,
             &mut ProcedureCfgBuilder,
@@ -3790,42 +4210,57 @@ impl<'a> ProcedureLoweringSession<'a> {
             update.right,
             update.result,
         )?;
-        match update.target {
-            CompoundAssignmentTarget::Binding { value, flow } => {
-                self.append_effect(
-                    builder,
-                    update.write,
-                    SemanticEffect::Assignment {
-                        target: value,
-                        value: update.result,
-                    },
-                )?;
-                self.append_value_flow_if_distinct(
-                    builder,
-                    update.write,
-                    flow,
-                    update.result,
-                    value,
-                )?;
-            }
-            CompoundAssignmentTarget::Memory { location, kind } => {
-                self.append_effect(
-                    builder,
-                    update.write,
-                    SemanticEffect::MemoryStore {
-                        location,
-                        kind,
-                        value: update.result,
-                    },
-                )?;
-            }
-        }
         self.add_target_edge(
             builder,
             update.operation,
             ControlTarget::normal(update.write),
         )?;
         Ok((operator.can_throw)(context))
+    }
+
+    /// Commit the new value of a compound or increment/decrement update to its
+    /// target at `write`, the point the operation's normal completion reaches.
+    /// For a built-in operation that is the point after `operation`
+    /// ([`Self::append_compound_assignment`]); for an operator lowered as a
+    /// call it is the call's normal continuation, so an exception from the
+    /// operator never commits the write. No operator table is consulted:
+    /// `++`, `--` and unresolved or user-defined operators share this tail.
+    /// The expression's own value is adapter-owned, because adapters publish
+    /// target-specific effects (identity gaps, implicit carriers) between the
+    /// write and that value.
+    #[doc(hidden)]
+    pub fn append_compound_update_write(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        write: ProgramPointId,
+        target: CompoundAssignmentTarget,
+        value: ValueId,
+    ) -> Result<(), ProcedureLoweringError> {
+        match target {
+            CompoundAssignmentTarget::Binding {
+                value: binding,
+                flow,
+            } => {
+                self.append_effect(
+                    builder,
+                    write,
+                    SemanticEffect::Assignment {
+                        target: binding,
+                        value,
+                    },
+                )?;
+                self.append_value_flow_if_distinct(builder, write, flow, value, binding)
+            }
+            CompoundAssignmentTarget::Memory { location, kind } => self.append_effect(
+                builder,
+                write,
+                SemanticEffect::MemoryStore {
+                    location,
+                    kind,
+                    value,
+                },
+            ),
+        }
     }
 
     #[doc(hidden)]
@@ -4203,6 +4638,31 @@ impl<'a> ProcedureLoweringSession<'a> {
         )
     }
 
+    /// Claim a write only for a coverage proof; ordinary gap consumers see no new gap.
+    pub fn footprint_register_deferred_write(&mut self, node: Node<'_>) {
+        self.footprint_register(node, BoundaryDisposition::Lowered);
+        self.deferred_writes.push((
+            node.id(),
+            ResidualConversionSite {
+                start: node.start_byte(),
+                end: node.end_byte(),
+                kind: ResidualConversionKind::Write,
+            },
+        ));
+    }
+
+    pub fn has_deferred_residual_conversion(&self) -> bool {
+        !self.deferred_writes.is_empty()
+    }
+
+    pub fn footprint_defer_call(&mut self, node: Node<'_>) {
+        self.deferred_calls.push(ResidualConversionSite {
+            start: node.start_byte(),
+            end: node.end_byte(),
+            kind: ResidualConversionKind::Call,
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_gap_with_exact_impacts_and_discharge(
         &mut self,
@@ -4219,7 +4679,7 @@ impl<'a> ProcedureLoweringSession<'a> {
     ) -> Result<SemanticGapId, ProcedureLoweringError> {
         let metadata = self.metadata(point)?;
         let id = SemanticGapId::try_from_index(self.next_gap)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many semantic gaps".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         let gap = SemanticGap {
             id,
             point,
@@ -4230,7 +4690,7 @@ impl<'a> ProcedureLoweringSession<'a> {
             budget,
             discharge,
             dispatch,
-            detail: detail.into(),
+            detail: std::sync::Arc::from(detail.into()),
             source: metadata.source,
             evidence: metadata.evidence,
         };
@@ -4292,7 +4752,7 @@ impl<'a> ProcedureLoweringSession<'a> {
     ) -> Result<(), ProcedureLoweringError> {
         let source = self.metadata(source_point)?.source;
         let evidence = EvidenceId::try_from_index(self.next_evidence)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many evidence rows".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         builder.add_evidence(Evidence {
             id: evidence,
             proof: ProofStatus::Unproven(reason.into()),
@@ -4308,7 +4768,7 @@ impl<'a> ProcedureLoweringSession<'a> {
             evidence,
         })?;
         let id = SemanticGapId::try_from_index(self.next_gap)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many semantic gaps".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         builder.add_gap(SemanticGap {
             id,
             point: target_point,
@@ -4373,7 +4833,7 @@ impl<'a> ProcedureLoweringSession<'a> {
     ) -> Result<GuardId, ProcedureLoweringError> {
         let metadata = self.metadata(point)?;
         let id = GuardId::try_from_index(self.next_guard)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many guard facts".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         builder.add_guard_fact(GuardFactParts {
             id,
             point,
@@ -4422,7 +4882,7 @@ impl<'a> ProcedureLoweringSession<'a> {
     ) -> Result<SwitchFactId, ProcedureLoweringError> {
         let metadata = self.metadata(fact.point)?;
         let id = SwitchFactId::try_from_index(self.next_switch_fact)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many switch facts".into()))?;
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         builder.add_switch_fact(SwitchFactParts {
             id,
             kind: fact.kind,
@@ -4448,6 +4908,34 @@ impl<'a> ProcedureLoweringSession<'a> {
         self.add_call_site_with_timing(builder, call, ExecutionTiming::SameEvaluation)
     }
 
+    /// Attach an exact transfer after the call and its literal allocation have
+    /// been emitted. The language producer proves the receiver lifetime.
+    #[doc(hidden)]
+    pub fn certify_call_site(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        id: CallSiteId,
+        form: crate::analyzer::semantic::ClosedCallTransferForm,
+        allocation: AllocationId,
+        builtin: crate::analyzer::semantic::ClosedCallBuiltin,
+    ) -> Result<(), ProcedureLoweringError> {
+        builder.certify_call_site(id, form, allocation, builtin)
+    }
+
+    #[doc(hidden)]
+    pub fn add_certified_call_site(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        call: CallSiteScaffold,
+        form: crate::analyzer::semantic::ClosedCallTransferForm,
+        allocation: AllocationId,
+        builtin: crate::analyzer::semantic::ClosedCallBuiltin,
+    ) -> Result<CallSiteId, ProcedureLoweringError> {
+        let id = self.add_call_site(builder, call)?;
+        self.certify_call_site(builder, id, form, allocation, builtin)?;
+        Ok(id)
+    }
+
     /// Publish a supported call that executes later in the same procedure
     /// invocation, such as a Go defer reached on its cleanup route.
     #[doc(hidden)]
@@ -4461,7 +4949,7 @@ impl<'a> ProcedureLoweringSession<'a> {
 
     fn next_call_site_id(&self) -> Result<CallSiteId, ProcedureLoweringError> {
         CallSiteId::try_from_index(self.next_call_site)
-            .map_err(|_| ProcedureLoweringError::Invalid("too many call sites".into()))
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))
     }
 
     fn publish_call_site(
@@ -4637,8 +5125,38 @@ pub fn lower_procedure_batch_with_prepass_work<I, F>(
     prepass_work: SemanticWork,
     budget: &SemanticBudget,
     cancellation: &CancellationToken,
-    mut lower: F,
+    lower: F,
 ) -> Result<SemanticOutcome<Vec<ProcedureSemanticsParts>>, SemanticProviderError>
+where
+    I: IntoIterator,
+    F: FnMut(
+        I::Item,
+        &SemanticBudget,
+        &CancellationToken,
+    ) -> Result<(ProcedureSemanticsParts, SemanticWork), ProcedureLoweringError>,
+{
+    lower_procedure_batch_classified(
+        items,
+        initial_admission,
+        prepass_work,
+        budget,
+        cancellation,
+        lower,
+    )
+    .map_err(|failure| failure.error)
+}
+
+/// Preserve the source-derived failure classification until the cache decides
+/// whether it can retain the otherwise unchanged provider error.
+#[doc(hidden)]
+pub fn lower_procedure_batch_classified<I, F>(
+    items: I,
+    initial_admission: SemanticWork,
+    prepass_work: SemanticWork,
+    budget: &SemanticBudget,
+    cancellation: &CancellationToken,
+    mut lower: F,
+) -> Result<SemanticOutcome<Vec<ProcedureSemanticsParts>>, super::service::LoweringFailure>
 where
     I: IntoIterator,
     F: FnMut(
@@ -4700,8 +5218,25 @@ where
                     work,
                 });
             }
+            Err(ProcedureLoweringError::Memory(error, _)) => {
+                let failure = SemanticProviderError::Memory(error);
+                // dual-write: failure
+                brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+                return Err(failure.into());
+            }
+            Err(ProcedureLoweringError::IndexOverflow(kind)) => {
+                let failure = SemanticProviderError::IndexOverflow(kind.into());
+                // dual-write: failure
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                return Err(failure.into());
+            }
             Err(ProcedureLoweringError::Invalid(detail)) => {
-                return Err(SemanticProviderError::internal(detail));
+                return Err(SemanticProviderError::internal(detail).into());
+            }
+            Err(ProcedureLoweringError::UnsupportedCallableShape(detail)) => {
+                return Err(super::service::LoweringFailure::deterministic(
+                    SemanticProviderError::internal(detail),
+                ));
             }
         }
     }
@@ -4734,15 +5269,27 @@ fn unrepresented_explicit_call(parts: &ProcedureSemanticsParts) -> bool {
         .any(|branch| !exact_call_spans.contains(&(branch.start, branch.end)))
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn explicit_call_coverage_for_test(parts: &ProcedureSemanticsParts) -> bool {
-    unrepresented_explicit_call(parts)
-}
-
 #[cfg(test)]
 mod implicit_access_tests {
     use super::*;
+
+    #[test]
+    fn lowering_index_overflow_remains_a_typed_stop() {
+        let result = lower_procedure_batch(
+            [()],
+            SemanticWork::default(),
+            &SemanticBudget::default(),
+            &CancellationToken::default(),
+            |(), _, _| {
+                lexical_capture_destination(true, usize::MAX, "test")?;
+                unreachable!("the capture index must overflow")
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(SemanticProviderError::IndexOverflow(detail)) if detail.as_ref() == "lexical capture"
+        ));
+    }
 
     #[test]
     fn implicit_access_requires_memory_event_and_index_abort() {
@@ -4805,4 +5352,272 @@ mod implicit_access_tests {
             CallControlDisposition::Represented
         );
     }
+}
+
+#[cfg(test)]
+mod compound_update_write_tests {
+    use super::*;
+    use crate::analyzer::semantic::{
+        DeclarationLocator, DeclarationSegment, DeclarationSegmentKind, ProcedureKind,
+        WorkspaceMountId, WorkspaceRelativePath,
+    };
+    use brokk_bifrost_core::analyzer::model::LanguageDialect as SemanticLanguage;
+
+    fn start<'a>(
+        budget: &SemanticBudget,
+        cancellation: &'a CancellationToken,
+    ) -> ProcedureLoweringStart<'a> {
+        let start = SourcePosition::new(0, 0, 0);
+        let end = SourcePosition::new(1, 0, 1);
+        let anchor = SourceAnchor::new(SourceSpan::new(start, end).expect("span"), 0);
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "compound", anchor, 0)
+                .expect("segment"),
+        ])
+        .expect("declaration");
+        let locator = SemanticLocator::new(
+            WorkspaceMountId::hash_bytes(b"compound-update-write-test"),
+            WorkspaceRelativePath::new("fixture.ts").expect("path"),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::TypeScript),
+            declaration,
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(0),
+            locator,
+            ProcedureKind::Function,
+            SourceMappingId::new(0),
+            EvidenceId::new(0),
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        ProcedureLoweringSession::start(parts, budget, cancellation).expect("start")
+    }
+
+    fn point(start: &mut ProcedureLoweringStart<'_>) -> ProgramPointId {
+        let metadata = start.session.metadata(start.entry).expect("entry metadata");
+        start
+            .session
+            .add_point(&mut start.builder, metadata, Vec::new())
+            .expect("point")
+    }
+
+    fn value(start: &mut ProcedureLoweringStart<'_>, at: ProgramPointId) -> ValueId {
+        start
+            .session
+            .add_value(&mut start.builder, at, SemanticValueKind::Local)
+            .expect("value")
+    }
+
+    fn points(
+        start: ProcedureLoweringStart<'_>,
+        cancellation: &CancellationToken,
+    ) -> ProcedureSemanticsParts {
+        start
+            .builder
+            .finish_with_work(cancellation)
+            .expect("finish")
+            .0
+    }
+
+    #[test]
+    fn binding_write_emits_assignment_and_distinct_flow_at_write() {
+        let budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        let mut start = start(&budget, &cancellation);
+        let write = point(&mut start);
+        let binding = value(&mut start, write);
+        let value = value(&mut start, write);
+        let flow = ValueFlowKind::Local;
+        start
+            .session
+            .append_compound_update_write(
+                &mut start.builder,
+                write,
+                CompoundAssignmentTarget::Binding {
+                    value: binding,
+                    flow,
+                },
+                value,
+            )
+            .expect("append write");
+        let ir = points(start, &cancellation);
+        assert_eq!(
+            ir.points[write.index()]
+                .events
+                .iter()
+                .map(|event| event.effect.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                SemanticEffect::Assignment {
+                    target: binding,
+                    value
+                },
+                SemanticEffect::ValueFlow {
+                    kind: flow,
+                    source: value,
+                    target: binding
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn binding_write_omits_flow_when_value_is_binding() {
+        let budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        let mut start = start(&budget, &cancellation);
+        let write = point(&mut start);
+        let binding = value(&mut start, write);
+        start
+            .session
+            .append_compound_update_write(
+                &mut start.builder,
+                write,
+                CompoundAssignmentTarget::Binding {
+                    value: binding,
+                    flow: ValueFlowKind::Local,
+                },
+                binding,
+            )
+            .expect("append write");
+        let ir = points(start, &cancellation);
+        assert_eq!(
+            ir.points[write.index()]
+                .events
+                .iter()
+                .map(|event| event.effect.clone())
+                .collect::<Vec<_>>(),
+            vec![SemanticEffect::Assignment {
+                target: binding,
+                value: binding
+            }]
+        );
+    }
+
+    #[test]
+    fn memory_write_emits_one_store_at_write() {
+        let budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        let mut start = start(&budget, &cancellation);
+        let write = point(&mut start);
+        let value = value(&mut start, write);
+        let location = MemoryLocationId::try_from_index(0).expect("location");
+        let kind = MemoryAccessKind::Index;
+        start
+            .session
+            .append_compound_update_write(
+                &mut start.builder,
+                write,
+                CompoundAssignmentTarget::Memory { location, kind },
+                value,
+            )
+            .expect("append write");
+        let ir = points(start, &cancellation);
+        assert_eq!(
+            ir.points[write.index()]
+                .events
+                .iter()
+                .map(|event| event.effect.clone())
+                .collect::<Vec<_>>()
+                .as_slice(),
+            &[SemanticEffect::MemoryStore {
+                location,
+                kind,
+                value
+            }]
+        );
+    }
+
+    #[test]
+    fn compound_assignment_computes_at_operation_and_writes_at_normal_continuation() {
+        let budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        let mut start = start(&budget, &cancellation);
+        let operation = point(&mut start);
+        let write = point(&mut start);
+        let old = value(&mut start, operation);
+        let right = value(&mut start, operation);
+        let result = value(&mut start, operation);
+        let binding = value(&mut start, operation);
+        let update = CompoundAssignment {
+            update: CompoundOperation {
+                operation,
+                write,
+                old,
+                right,
+                result,
+            },
+            target: CompoundAssignmentTarget::Binding {
+                value: binding,
+                flow: ValueFlowKind::Local,
+            },
+        };
+        let operators = [CompoundAssignmentOperator {
+            compound: "+=",
+            can_throw: |context: bool| context,
+        }];
+        let can_throw = start
+            .session
+            .append_compound_assignment(
+                &mut start.builder,
+                &operators,
+                "+=",
+                true,
+                update,
+                compute_language_defined_compound_assignment,
+            )
+            .expect("append compound assignment");
+        assert!(can_throw);
+        let ir = points(start, &cancellation);
+        let operation_effects = ir.points[operation.index()]
+            .events
+            .iter()
+            .map(|event| event.effect.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            operation_effects,
+            vec![
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::LanguageDefined,
+                    source: old,
+                    target: result
+                },
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::LanguageDefined,
+                    source: right,
+                    target: result
+                },
+            ]
+        );
+        assert_eq!(
+            ir.points[write.index()]
+                .events
+                .iter()
+                .map(|event| event.effect.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                SemanticEffect::Assignment {
+                    target: binding,
+                    value: result
+                },
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source: result,
+                    target: binding
+                },
+            ]
+        );
+        assert!(ir.control_edges.iter().any(|edge| {
+            edge.source_point == operation
+                && edge.target_point == write
+                && edge.kind == ControlEdgeKind::Normal
+        }));
+    }
+}
+
+/// Dispatch for a structurally identified constructor-chaining call.
+#[doc(hidden)]
+pub fn constructor_chaining_dispatch() -> CallTargetDispatch {
+    CallTargetDispatch::Special
 }

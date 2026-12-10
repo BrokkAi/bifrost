@@ -1,1 +1,0 @@
-DROP INDEX IF EXISTS rust_resolution_unit_summary_gap_references_endpoint;

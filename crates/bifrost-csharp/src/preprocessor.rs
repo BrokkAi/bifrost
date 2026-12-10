@@ -60,6 +60,20 @@ impl brokk_bifrost_core::analyzer::prepared_syntax::SourcePreprocessor for Prepr
     ) -> brokk_bifrost_core::analyzer::structural::conditional_regions::ConditionalRegions {
         self.conditional_regions(source)
     }
+    fn try_conditional_regions(
+        &self,
+        source: &str,
+        admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<
+        brokk_bifrost_core::analyzer::structural::conditional_regions::ConditionalRegions,
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    > {
+        brokk_bifrost_core::analyzer::structural::conditional_regions::ConditionalRegions::try_new(
+            self.conditional_region_projection.iter().cloned(),
+            source,
+            admission,
+        )
+    }
     fn estimated_retained_bytes(&self) -> usize {
         let strings = |set: &std::collections::BTreeSet<String>| {
             set.iter().map(|s| 64 + s.capacity()).sum::<usize>()
@@ -1493,9 +1507,7 @@ mod tests {
             {
                 names.push(source[name.byte_range()].to_string());
             }
-            for index in (0..node.child_count()).rev() {
-                stack.push(node.child(index).unwrap());
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_children_reversed(node, &mut stack);
         }
         names.sort();
         names
@@ -1509,9 +1521,7 @@ mod tests {
             if node.is_error() || node.is_missing() {
                 count += 1;
             }
-            for index in (0..node.child_count()).rev() {
-                stack.push(node.child(index).unwrap());
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_children_reversed(node, &mut stack);
         }
         count
     }
@@ -1815,9 +1825,7 @@ int KeptOrdinary;
                 assert_eq!(name.start_byte(), expected);
                 return;
             }
-            for index in (0..node.child_count()).rev() {
-                stack.push(node.child(index).unwrap());
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_children_reversed(node, &mut stack);
         }
         panic!("TrimStart was not found in the repaired tree");
     }

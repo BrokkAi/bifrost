@@ -154,24 +154,26 @@ pub(crate) fn language_identity_base(
 }
 
 /// One language's content identity: its [`language_identity_base`] folded with
-/// the digest of the exact file set the analyzer indexed, and with the unsaved
-/// buffers the project layers over this language's files.
+/// the digest of the exact file set the analyzer indexed, and with the other
+/// workspace inputs that rekey this language's declarations: package identity
+/// inputs and signature files.
 ///
-/// `overlays` are the project's overlay entries for this language only, in
-/// workspace-relative path order, so an unsaved edit to a TypeScript buffer
-/// does not rotate the Java identity. They are folded in separately from the
-/// file set because the project knows them immediately and the analyzer's live
-/// path map learns them lazily.
+/// `identity_inputs` are this language's inputs only, in workspace-relative
+/// path order, so an edit to a TypeScript input does not rotate the Java
+/// identity. They are folded in separately from the file set because the
+/// analyzer knows them without a live path entry.
 pub(crate) fn language_content_identity<'a>(
     base: StableDigest,
     file_set: StableDigest,
-    overlays: impl IntoIterator<Item = (&'a str, &'a [u8; 32])>,
+    identity_inputs: impl IntoIterator<Item = (&'a str, &'a [u8; 32])>,
 ) -> StableDigest {
     let mut hasher = CanonicalHasher::new(LANGUAGE_DOMAIN);
     hasher.field("base", base.as_bytes());
     hasher.field("file_set", file_set.as_bytes());
+    // The label predates the input set's wider use; it stays so recorded
+    // identities keep their value.
     hasher.value(b"overlays");
-    for (path, digest) in overlays {
+    for (path, digest) in identity_inputs {
         hasher.field(path, digest);
     }
     StableDigest::from_array(hasher.finish())
@@ -222,10 +224,7 @@ pub(crate) fn fold_listing_omissions(
     StableDigest::from_array(hasher.finish())
 }
 
-pub use brokk_bifrost_store_api::file_set_identity::{
-    FILE_SET_DOMAIN, OVERLAID_BY_PROJECT, analyzed_file_set_digest,
-    analyzed_file_set_digest_with_overlays,
-};
+pub use brokk_bifrost_store_api::file_set_identity::{FILE_SET_DOMAIN, analyzed_file_set_digest};
 
 #[cfg(test)]
 mod tests {
@@ -244,6 +243,7 @@ mod tests {
         };
         use std::os::unix::ffi::OsStringExt;
         let omission = |name: &[u8]| WorkspaceFileOmission {
+            link_target: None,
             path: std::ffi::OsString::from_vec(name.to_vec()).into(),
             reason: WorkspaceFileOmissionReason::NonUtf8GitPath,
             bounded: None,

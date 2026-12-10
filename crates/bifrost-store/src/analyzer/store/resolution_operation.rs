@@ -6,6 +6,17 @@
 //! lease after return: `Current` is authorization at that final boundary, not
 //! a long transaction or workspace lock.
 
+pub use brokk_bifrost_resolution::operation::rust::{
+    LocatedRustReferenceAnswers, SelectedNamedReason, SelectedNamedReasons,
+    SelectedReferenceSearchAnswer, SelectedReferenceSourceSite, SelectedRustBindingDefinition,
+    SelectedRustBindingDefinitionOutcome, SelectedRustBindingDefinitionUnitsOutcome,
+    SelectedRustBindingOwner, SelectedRustBindingSite, SelectedRustBindingWorld,
+    SelectedRustCallerReferenceOutcome, SelectedRustDefinitionSemanticOutcome,
+    SelectedRustFileContextOutcome, SelectedRustGapFrontier, SelectedRustGapFrontierKind,
+    SelectedRustMacroAnchor, SelectedRustMacroExpansionGap, SelectedRustMemberAttribution,
+    SelectedRustMemberReach, SelectedRustReferenceAnswer, SelectedRustSourceDefinition,
+    SelectedRustSourceDefinitionProjection, SelectedRustTypeProjection,
+};
 use brokk_bifrost_rust::cfg::RustMacroDefinitionOutcome;
 use brokk_bifrost_store_api::selection::run_selected_resolution_legacy;
 
@@ -16,6 +27,7 @@ pub(in crate::analyzer::store) use services::{
     selected_jvm_declaration_owner, selected_jvm_declaration_owner_with_memo_proof,
 };
 pub(in crate::analyzer::store) mod python_models;
+pub(crate) use services::ReceiverProofBridge;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use services::UnrecordedSelectedServices;
@@ -53,8 +65,6 @@ pub mod go_reverse_rows;
 #[doc(hidden)]
 pub mod go_same_package;
 mod java_access;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use java_access::JvmAccessPolicy;
 #[doc(hidden)]
 pub mod jvm_context;
 // Integration slice S-I connects this walk to selected JVM operations.
@@ -100,13 +110,36 @@ pub(super) use python_members::operations::{
     PYTHON_STRUCTURAL_IMPORT_CONTAINERS_SQL, PYTHON_STRUCTURAL_IMPORTED_BUILTINS_SQL,
     PYTHON_STRUCTURAL_IMPORTED_CELLS_SQL,
 };
-#[cfg(test)]
-pub(crate) fn python_hierarchy_policy_for_test()
--> &'static dyn crate::analyzer::resolution::fact_resolution::HierarchyPolicy {
-    &python_members::PYTHON_HIERARCHY
+/// Exercise the real wrapper-head entry using a selected source token and its
+/// request association owner. The controlled answer is a single external head;
+/// production semantic-language dispatch, session adapter and Rust hook run.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn wrapper_head_coverage_for_test(
+    ready: &ReadySelectedResolution<'_, '_>,
+    boundary: SemanticId,
+    cancellation: &CancellationToken,
+) -> Result<
+    Option<(
+        Vec<crate::analyzer::resolution::selected_type_reads::WrapperPayloadProjection>,
+        bool,
+        crate::analyzer::resolution::ResolutionCompletion,
+    )>,
+> {
+    crate::analyzer::resolution::fact_resolution::wrapper_head_coverage_for_sources_for_test(
+        &ready.lexical_source(),
+        &ready.typed_source(),
+        ready.context_identities.clone(),
+        boundary,
+        cancellation,
+    )
 }
+#[cfg(any(test, feature = "test-support"))]
+pub use python_hierarchy::take_decorator_identity_count_for_test;
 #[doc(hidden)]
 pub use python_members::operations::PythonMutationQuery;
+#[cfg(any(test, feature = "test-support"))]
+pub use python_members::operations::take_python_mutation_query_count_for_test;
 #[doc(hidden)]
 pub mod python_reverse;
 #[doc(hidden)]
@@ -153,6 +186,17 @@ enum NativeLanguageDemand<'a> {
     },
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEXTUAL_HAZARD_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_textual_hazard_query_count() -> usize {
+    TEXTUAL_HAZARD_QUERY_COUNT.with(|count| count.replace(0))
+}
+
 pub(super) struct NativeReferenceQuery<'a> {
     context: SelectedResolutionContextSet,
     locator: &'a SelectedSemanticLocator,
@@ -175,6 +219,8 @@ use package_context::PackageReferenceReadKey;
 pub mod rust_crate_access;
 pub(crate) use rust_crate_access::RustBlobActivity;
 
+#[cfg(test)]
+mod jsonb_corrupt_misc_tests;
 mod root_bridges;
 pub mod rust_closure_literals;
 #[doc(hidden)]
@@ -182,6 +228,975 @@ pub mod rust_crate_context;
 pub(super) mod rust_derive_helpers;
 pub mod rust_function_shapes;
 pub mod rust_macro_types;
+pub(super) mod rust_textual_macro {
+    //! The selected forward textual-macro walk, shared by dispatch and identity.
+    use super::*;
+
+    // Forward-only: macro_use is an import, not an expansion. Module descent
+    // already visits its children. Exclude a start only when every recorded
+    // effective path is macro_use; mixed cfg_attr paths remain hazards.
+    // Published macro_use prelude bindings already answer closed extern-crate
+    // export absence; those imports are not expansion hazards.
+    pub(crate) const HAZARDS_SQL: &str = concat!(
+        "WITH hazard_contexts AS (
+          SELECT blob_id, occurrence_id, expanding_attribute_starts FROM source_rust_item_contexts
+          WHERE blob_id=?1
+        ),", include_str!("resolution_operation/rust_textual_macro_hazards.sql"),
+        ", boundary_events AS (
+          SELECT boundary.start_byte, NOT (boundary.kind=2 AND
+                EXISTS (SELECT 1 FROM source_rust_macro_attributes AS attribute
+                        WHERE attribute.blob_id=boundary.blob_id AND attribute.boundary_ordinal=boundary.ordinal)
+                AND NOT EXISTS (
+                  SELECT 1 FROM source_rust_macro_attributes AS attribute
+                  WHERE attribute.blob_id=boundary.blob_id AND attribute.boundary_ordinal=boundary.ordinal
+                  AND NOT ((SELECT count(*) FROM source_rust_macro_attribute_paths AS path
+                            WHERE path.attribute_id=attribute.id)=1
+                           AND EXISTS (SELECT 1 FROM source_rust_macro_attribute_paths AS path
+                                       WHERE path.attribute_id=attribute.id AND path.ordinal=0 AND path.segment='macro_use'))
+                )
+              ) AS non_macro_use
+          FROM source_rust_impl_census_boundaries AS boundary WHERE boundary.blob_id=?1
+        ), hazard_events(context, start_byte, is_attribute, is_hazard, has_boundary, non_macro_use) AS (
+          SELECT context, start_byte, is_attribute, 1, 0, 0 FROM hazards
+          UNION ALL
+          SELECT NULL, start_byte, 1, 0, 1, non_macro_use FROM boundary_events
+        ), classified_hazards AS (
+          SELECT context, start_byte, is_attribute, is_hazard,
+            MAX(has_boundary) OVER (PARTITION BY start_byte) AS has_boundary,
+            MAX(non_macro_use) OVER (PARTITION BY start_byte) AS non_macro_use
+          FROM hazard_events
+        ), forward_hazards(context, start_byte) AS (
+          SELECT context, start_byte FROM classified_hazards
+          WHERE is_hazard=1 AND (is_attribute=0 OR has_boundary=0 OR non_macro_use=1)
+        )
+        SELECT context.start_byte, context.end_byte, forward_hazards.start_byte
+        FROM forward_hazards CROSS JOIN source_rust_item_contexts AS context
+        ON context.blob_id=?1 AND context.occurrence_id=forward_hazards.context"
+    );
+
+    pub(super) struct Lookup<'a, 'conn, 'charge> {
+        inventory: &'a SelectedResolutionMountInventory<'conn>,
+        memo: &'a std::cell::RefCell<SelectedTextualMacroWalkMemo>,
+        charge: std::cell::RefCell<&'charge mut dyn FnMut(usize) -> bool>,
+    }
+    impl<'a, 'conn, 'charge> Lookup<'a, 'conn, 'charge> {
+        pub(super) fn new(
+            inventory: &'a SelectedResolutionMountInventory<'conn>,
+            memo: &'a std::cell::RefCell<SelectedTextualMacroWalkMemo>,
+            charge: &'charge mut dyn FnMut(usize) -> bool,
+        ) -> Self {
+            Self {
+                inventory,
+                memo,
+                charge: std::cell::RefCell::new(charge),
+            }
+        }
+        fn admit(&self, count: usize) -> Result<()> {
+            if (self.charge.borrow_mut())(count) {
+                Ok(())
+            } else {
+                Err(StoreError::cancelled(
+                    "selected textual macro read cancelled",
+                ))
+            }
+        }
+        /// Only route/include inputs, shared with this operation's module walks.
+        ///
+        /// The module walk reads the caller's facts once per macro invocation in
+        /// it and every module it climbs through once per invocation as well. On
+        /// tract that was 60,450 executions of the three usage-fact statements in
+        /// one 40-request arm. The result of the read belongs to the request, so
+        /// the request holds it.
+        fn selected_rust_module_walk_facts_shared(
+            &self,
+            file: &Path,
+            cancellation: &CancellationToken,
+        ) -> Result<Option<Arc<SelectedMacroUsageFacts>>> {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            // A previously loaded full bundle contains the same immutable walk
+            // projection, so there is no reason to hydrate it a second time.
+            if let Some(facts) = self.memo.borrow().overlay_sources.get(file).cloned() {
+                return Ok(facts);
+            }
+            let recorded = self.memo.borrow().sources.get(file).cloned();
+            if let Some(shared) = recorded {
+                return Ok(shared);
+            }
+            let shared = self.read_selected_rust_module_walk_facts(file, cancellation)?;
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            self.memo
+                .borrow_mut()
+                .insert_walk_source(file.to_path_buf(), shared.clone());
+            Ok(shared)
+        }
+
+        #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+        pub(super) fn read_selected_rust_module_walk_facts(
+            &self,
+            file: &Path,
+            cancellation: &CancellationToken,
+        ) -> Result<Option<Arc<SelectedMacroUsageFacts>>> {
+            let _snapshot = self.inventory.source_fact_read_lease()?;
+            super::super::with_source_read_snapshot(self.inventory.connection(), || {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                self.admit(1)?;
+                let Some(mount) = self
+                    .inventory
+                    .mount_record_for_path("rust", &selected_path_key(file))?
+                else {
+                    return Ok(None);
+                };
+                let facts = super::super::read_rust_module_walk_facts_with_progress(
+                    self.inventory.connection(),
+                    &super::super::BlobKey::unvaried(mount.blob_oid(), "rust"),
+                    &mut |count| self.admit(count),
+                )?;
+                facts
+                    .map(|facts| {
+                        SelectedMacroUsageFacts::read(
+                            facts,
+                            self.inventory,
+                            self.inventory.connection(),
+                            file,
+                            &mut |count| self.admit(count),
+                        )
+                    })
+                    .transpose()
+            })
+        }
+
+        fn module_macro_use_activation(
+            &self,
+            file: &Path,
+            facts: &SelectedMacroUsageFacts,
+            declaration: SourceDeclarationId,
+            cancellation: &CancellationToken,
+        ) -> Result<Option<brokk_bifrost_rust::selected_context::RustSelectedActivation>> {
+            use brokk_bifrost_rust::selected_context::RustSelectedActivation as Activation;
+            match facts.macro_use_condition(declaration) {
+                Some(None) => Ok(Some(Activation::Inactive)),
+                Some(Some(brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition::Always)) => {
+                    Ok(Some(Activation::Active))
+                }
+                Some(Some(condition)) => {
+                    self.rust_cfg_activation_for_caller(file, condition, cancellation)
+                }
+                None => Ok(Some(Activation::Unknown)),
+            }
+        }
+
+        /// The module walk itself: the `macro_rules!` named `name` that is textually
+        /// visible at `invocation_start` of `caller`, without the imported-macro
+        /// fallback.
+        ///
+        /// Every frame this walk finishes is recorded for the request, so the next
+        /// invocation in the same file climbs the same ancestry for free. A walk
+        /// that breaks an import cycle records nothing: where such a walk enters
+        /// the cycle decides which member is answered `None`, so its frames are
+        /// not a property of the question alone.
+        #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+        pub(super) fn select_visible_textual_macro(
+            &self,
+            caller: &Path,
+            invocation_start: usize,
+            name: &str,
+            cancellation: &CancellationToken,
+        ) -> Result<
+            RustSelectedBuildOutcome<RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>>,
+        > {
+            // A subtree probe does not inherit a parent file's macro: it asks
+            // what this module can actually export through macro_use.
+            type Query = (PathBuf, usize, PathBuf, bool);
+            type Definition = (PathBuf, SourceDeclarationId);
+            type Rank = (usize, std::cmp::Reverse<usize>);
+            enum Frame {
+                Visit(Query),
+                Finish {
+                    query: Query,
+                    local: Vec<(Rank, Definition)>,
+                    hazard_visible: bool,
+                    imported: Vec<(Rank, Query, bool, bool)>,
+                    parents: Vec<Option<Query>>,
+                },
+            }
+
+            let initial = (
+                caller.to_path_buf(),
+                invocation_start,
+                caller.to_path_buf(),
+                false,
+            );
+            let mut pending = vec![Frame::Visit(initial.clone())];
+            let mut active = BTreeSet::new();
+            let mut answers = BTreeMap::<Query, RustMacroDefinitionOutcome<Definition>>::new();
+            let mut broke_a_cycle = false;
+            while let Some(frame) = pending.pop() {
+                if cancellation.is_cancelled() {
+                    return Ok(RustSelectedBuildOutcome::Stopped);
+                }
+                match frame {
+                    Frame::Visit(query) => {
+                        if answers.contains_key(&query) {
+                            continue;
+                        }
+                        let recorded = self
+                            .memo
+                            .borrow()
+                            .visible
+                            .get(&(
+                                query.2.clone(),
+                                query.3,
+                                (name.to_owned(), query.0.clone(), query.1),
+                            ))
+                            .cloned();
+                        if let Some(answer) = recorded {
+                            answers.insert(query, answer);
+                            continue;
+                        }
+                        if !active.insert(query.clone()) {
+                            broke_a_cycle = true;
+                            answers.insert(
+                                query,
+                                RustMacroDefinitionOutcome::Missing {
+                                    hazard_visible: false,
+                                },
+                            );
+                            continue;
+                        }
+                        let (file, position, origin, subtree_only) = &query;
+                        let Some(facts) =
+                            self.selected_rust_module_walk_facts_shared(file, cancellation)?
+                        else {
+                            answers.insert(
+                                query.clone(),
+                                RustMacroDefinitionOutcome::Missing {
+                                    hazard_visible: false,
+                                },
+                            );
+                            active.remove(&query);
+                            continue;
+                        };
+                        let root = facts.module_routes.scopes.first();
+                        let scope_visible = |start, end| {
+                            start <= *position
+                                && (*position < end
+                                    || root.is_some_and(|root| {
+                                        *position == root.body_end
+                                            && start == root.body_start
+                                            && end == root.body_end
+                                    }))
+                        };
+                        let hazard_visible = facts
+                            .textual_hazards
+                            .visible(*position, root.map(|root| (root.body_start, root.body_end)));
+                        let mut local = Vec::new();
+                        for definition in &facts.module_routes.item_macros {
+                            if definition.name == name
+                                && definition.visible_after <= *position
+                                && scope_visible(definition.scope_start, definition.scope_end)
+                            {
+                                local.push((
+                                    (
+                                        definition.scope_end - definition.scope_start,
+                                        std::cmp::Reverse(definition.visible_after),
+                                    ),
+                                    (file.clone(), definition.declaration),
+                                ));
+                            }
+                        }
+
+                        let file_string =
+                            crate::path_utils::normalize_pattern(&file.to_string_lossy());
+                        let connection = self.inventory.connection();
+                        let parents = if *subtree_only {
+                            Vec::new()
+                        } else {
+                            self.selected_macro_walk_parents(
+                                &crate::path_utils::normalize_pattern(&origin.to_string_lossy()),
+                                &file_string,
+                            )?
+                            .into_iter()
+                            .map(|parent| {
+                                parent
+                                    .map(|(file, position)| (file, position, origin.clone(), false))
+                            })
+                            .collect::<Vec<_>>()
+                        };
+
+                        let mut imported = Vec::new();
+                        for scope in &facts.module_routes.scopes {
+                            let Some(parent) = scope.parent else {
+                                continue;
+                            };
+                            let owner = &facts.module_routes.scopes[parent];
+                            if scope.body_end <= *position
+                                && owner.body_start <= *position
+                                && (*position < owner.body_end
+                                    || root.is_some_and(|root| {
+                                        *position == root.body_end
+                                            && owner.body_start == root.body_start
+                                            && owner.body_end == root.body_end
+                                    }))
+                            {
+                                let declaration = scope
+                                    .declaration
+                                    .expect("inline module has a source declaration");
+                                match self.module_macro_use_activation(file, &facts, declaration, cancellation)? {
+                                    Some(brokk_bifrost_rust::selected_context::RustSelectedActivation::Inactive) => continue,
+                                    Some(brokk_bifrost_rust::selected_context::RustSelectedActivation::Active) => (),
+                                    Some(brokk_bifrost_rust::selected_context::RustSelectedActivation::Unknown) => return Ok(RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::UnprovenActivation)),
+                                    None => return Ok(RustSelectedBuildOutcome::Stopped),
+                                }
+                                imported.push((
+                                    (
+                                        owner.body_end - owner.body_start,
+                                        std::cmp::Reverse(scope.body_end),
+                                    ),
+                                    (
+                                        file.clone(),
+                                        scope.body_end.saturating_sub(1),
+                                        origin.clone(),
+                                        *subtree_only,
+                                    ),
+                                    false,
+                                    false,
+                                ));
+                            }
+                        }
+                        for route in &facts.module_routes.routes {
+                            let owner = &facts.module_routes.scopes[route.scope];
+                            if route.declaration_end > *position
+                                || owner.body_start > *position
+                                || (*position >= owner.body_end
+                                    && !root.is_some_and(|root| {
+                                        *position == root.body_end
+                                            && owner.body_start == root.body_start
+                                            && owner.body_end == root.body_end
+                                    }))
+                            {
+                                continue;
+                            }
+                            let possible = match self.module_macro_use_activation(file, &facts, route.declaration, cancellation)? {
+                                Some(brokk_bifrost_rust::selected_context::RustSelectedActivation::Inactive) => continue,
+                                Some(brokk_bifrost_rust::selected_context::RustSelectedActivation::Active) => false,
+                                Some(brokk_bifrost_rust::selected_context::RustSelectedActivation::Unknown) => true,
+                                None => return Ok(RustSelectedBuildOutcome::Stopped),
+                            };
+                            self.admit(1)?;
+                            let child_rows = connection
+                                .prepare_cached(rust_crate_context::MACRO_WALK_CHILD_MODULE_FILES)?
+                                .query_map(
+                                    rusqlite::params![
+                                        file_string,
+                                        route.module_name,
+                                        owner.declaration.map(|declaration| declaration.get()),
+                                        possible || *subtree_only
+                                    ],
+                                    |row| {
+                                        Ok((
+                                            row.get::<_, Option<String>>(0)?,
+                                            row.get::<_, bool>(1)?,
+                                        ))
+                                    },
+                                )?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            let mut children = BTreeMap::new();
+                            for (child, opaque) in child_rows {
+                                children
+                                    .entry(child)
+                                    .and_modify(|known| *known |= opaque)
+                                    .or_insert(opaque);
+                            }
+                            // A missing declaring placement, missing child, or
+                            // distinct target placements cannot prove one route.
+                            if children.len() != 1 || children.contains_key(&None) {
+                                return Ok(RustSelectedBuildOutcome::Ready(
+                                    RustMacroDefinitionOutcome::UnprovenActivation,
+                                ));
+                            }
+                            for (child, opaque) in children {
+                                let child = child.expect("missing child was rejected");
+                                let child = PathBuf::from(child);
+                                let child_facts = self
+                                    .selected_rust_module_walk_facts_shared(&child, cancellation)?;
+                                let Some(target) = child_facts
+                                    .as_ref()
+                                    .and_then(|facts| facts.module_routes.scopes.first())
+                                else {
+                                    return Ok(RustSelectedBuildOutcome::Ready(
+                                        RustMacroDefinitionOutcome::UnprovenActivation,
+                                    ));
+                                };
+                                imported.push((
+                                    (
+                                        owner.body_end - owner.body_start,
+                                        std::cmp::Reverse(route.declaration_end),
+                                    ),
+                                    (
+                                        child.clone(),
+                                        target.body_end,
+                                        child,
+                                        possible || *subtree_only,
+                                    ),
+                                    possible,
+                                    opaque,
+                                ));
+                            }
+                        }
+                        for edge in &facts.include_edges {
+                            if edge.include_start >= *position {
+                                continue;
+                            }
+                            let Some(owner) = facts
+                                .module_routes
+                                .scopes
+                                .iter()
+                                .filter(|scope| {
+                                    scope.body_start <= edge.include_start
+                                        && edge.include_start < scope.body_end
+                                })
+                                .min_by_key(|scope| scope.body_end - scope.body_start)
+                            else {
+                                continue;
+                            };
+                            if *position >= owner.body_end
+                                && !root.is_some_and(|root| {
+                                    *position == root.body_end
+                                        && owner.body_start == root.body_start
+                                        && owner.body_end == root.body_end
+                                })
+                            {
+                                continue;
+                            }
+                            self.admit(1)?;
+                            let included = connection
+                                .prepare_cached(rust_crate_context::MACRO_INCLUDED_FILE)?
+                                .query_map(
+                                    rusqlite::params![file_string, edge.relative_path],
+                                    |row| row.get::<_, String>(0),
+                                )?
+                                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                            for included in included {
+                                let included = PathBuf::from(included);
+                                let included_facts = self.selected_rust_module_walk_facts_shared(
+                                    &included,
+                                    cancellation,
+                                )?;
+                                let Some(target) = included_facts
+                                    .as_ref()
+                                    .and_then(|facts| facts.module_routes.scopes.first())
+                                else {
+                                    continue;
+                                };
+                                imported.push((
+                                    (
+                                        owner.body_end - owner.body_start,
+                                        std::cmp::Reverse(edge.include_start),
+                                    ),
+                                    (included.clone(), target.body_end, included, *subtree_only),
+                                    false,
+                                    false,
+                                ));
+                            }
+                        }
+
+                        // The files this module brings into scope are visited
+                        // next, and each climbs to its own parents; read all of
+                        // their ancestries in one statement. The parents' own are
+                        // already held: this file's ancestry read included them.
+                        let imported_files = imported
+                            .iter()
+                            .map(|(_, (_, _, origin, _), _, _)| {
+                                crate::path_utils::normalize_pattern(&origin.to_string_lossy())
+                            })
+                            .collect::<Vec<_>>();
+                        self.read_selected_macro_walk_ancestry(
+                            &imported_files
+                                .iter()
+                                .map(String::as_str)
+                                .collect::<Vec<_>>(),
+                        )?;
+                        let dependencies = imported
+                            .iter()
+                            .map(|(_, query, _, _)| query.clone())
+                            .chain(parents.iter().flatten().cloned())
+                            .collect::<Vec<_>>();
+                        pending.push(Frame::Finish {
+                            query,
+                            local,
+                            hazard_visible,
+                            imported,
+                            parents,
+                        });
+                        pending.extend(dependencies.into_iter().map(Frame::Visit));
+                    }
+                    Frame::Finish {
+                        query,
+                        mut local,
+                        mut hazard_visible,
+                        imported,
+                        parents,
+                    } => {
+                        let mut candidates = Vec::new();
+                        for (rank, dependency, possible, opaque) in imported {
+                            match answers.get(&dependency) {
+                                Some(RustMacroDefinitionOutcome::Resolved(definition)) => {
+                                    if possible {
+                                        candidates.push((rank, Some(definition.clone()), brokk_bifrost_rust::selected_context::RustSelectedActivation::Unknown));
+                                    } else {
+                                        local.push((rank, definition.clone()));
+                                    }
+                                }
+                                Some(
+                                    RustMacroDefinitionOutcome::UnprovenActivation
+                                    | RustMacroDefinitionOutcome::Ambiguous,
+                                ) => {
+                                    candidates.push((rank, None, brokk_bifrost_rust::selected_context::RustSelectedActivation::Unknown));
+                                }
+                                Some(RustMacroDefinitionOutcome::Missing {
+                                    hazard_visible: visible,
+                                }) => {
+                                    hazard_visible |= visible;
+                                    if opaque {
+                                        candidates.push((
+                                            rank,
+                                            None,
+                                            brokk_bifrost_rust::selected_context::RustSelectedActivation::Unknown,
+                                        ));
+                                    }
+                                }
+                                None if opaque => {
+                                    candidates.push((
+                                        rank,
+                                        None,
+                                        brokk_bifrost_rust::selected_context::RustSelectedActivation::Unknown,
+                                    ));
+                                }
+                                None => {}
+                            }
+                        }
+                        local.sort();
+                        for (rank, (file, declaration)) in local {
+                            self.admit(1)?;
+                            let capsule = self
+                                .inventory
+                                .mount_record_for_path("rust", &selected_path_key(&file))?
+                                .expect("visible macro has a selected capsule");
+                            self.admit(1)?;
+                            let encoded: String = self.inventory.connection().prepare_cached(
+                            "SELECT cfg_condition FROM source_rust_declaration_properties WHERE blob_id=?1 AND declaration_id=?2"
+                        )?.query_row(rusqlite::params![capsule.blob_id(), declaration.get()], |row| row.get(0))?;
+                            let condition =
+                            brokk_bifrost_core::analyzer::rust_facts::decode_rust_cfg_condition(
+                                &encoded,
+                            )
+                            .ok_or_else(|| {
+                                StoreError::corrupt(format!("invalid macro cfg: {encoded:?}"))
+                            })?;
+                            let Some(activation) = self.rust_cfg_activation_for_caller(
+                                &file,
+                                &condition,
+                                cancellation,
+                            )?
+                            else {
+                                return Ok(RustSelectedBuildOutcome::Stopped);
+                            };
+                            candidates.push((rank, Some((file, declaration)), activation));
+                        }
+                        candidates.sort_by_key(|candidate| candidate.0);
+                        for parent in parents.iter().flatten() {
+                            if let Some(RustMacroDefinitionOutcome::Missing {
+                                hazard_visible: visible,
+                            }) = answers.get(parent)
+                            {
+                                hazard_visible |= visible;
+                            }
+                        }
+                        let mut selected = match brokk_bifrost_rust::cfg::select_textual_macro(
+                            &candidates,
+                            |candidate| candidate.2,
+                        ) {
+                            RustMacroDefinitionOutcome::Resolved((rank, definition, _)) => {
+                                use brokk_bifrost_rust::selected_context::RustSelectedActivation;
+                                let peers =
+                                    candidates.iter().filter(|candidate| candidate.0 == *rank);
+                                if peers
+                                    .clone()
+                                    .any(|candidate| candidate.2 == RustSelectedActivation::Unknown)
+                                {
+                                    RustMacroDefinitionOutcome::UnprovenActivation
+                                } else if peers
+                                    .filter(|candidate| {
+                                        candidate.2 == RustSelectedActivation::Active
+                                    })
+                                    .any(|candidate| &candidate.1 != definition)
+                                {
+                                    RustMacroDefinitionOutcome::Ambiguous
+                                } else {
+                                    RustMacroDefinitionOutcome::Resolved(
+                                        definition
+                                            .clone()
+                                            .expect("active macro candidate has a declaration"),
+                                    )
+                                }
+                            }
+                            RustMacroDefinitionOutcome::UnprovenActivation => {
+                                RustMacroDefinitionOutcome::UnprovenActivation
+                            }
+                            RustMacroDefinitionOutcome::Ambiguous => {
+                                RustMacroDefinitionOutcome::Ambiguous
+                            }
+                            RustMacroDefinitionOutcome::Missing { .. } => {
+                                let missing = RustMacroDefinitionOutcome::Missing {
+                                    hazard_visible: false,
+                                };
+                                let candidates = parents
+                                    .iter()
+                                    .filter_map(|parent| match parent {
+                                        Some(parent) => answers.get(parent),
+                                        None => Some(&missing),
+                                    })
+                                    .collect::<Vec<_>>();
+                                if candidates.iter().any(|candidate| {
+                                    matches!(
+                                        candidate,
+                                        RustMacroDefinitionOutcome::UnprovenActivation
+                                            | RustMacroDefinitionOutcome::Ambiguous
+                                    )
+                                }) {
+                                    RustMacroDefinitionOutcome::UnprovenActivation
+                                } else if let Some(first) = candidates.first().filter(|first| {
+                                    candidates.iter().all(|candidate| {
+                                        candidate == *first
+                                            || matches!(
+                                                (candidate, *first),
+                                                (
+                                                    RustMacroDefinitionOutcome::Missing { .. },
+                                                    RustMacroDefinitionOutcome::Missing { .. }
+                                                )
+                                            )
+                                    })
+                                }) {
+                                    (*first).clone()
+                                } else if candidates.is_empty() {
+                                    RustMacroDefinitionOutcome::Missing {
+                                        hazard_visible: false,
+                                    }
+                                } else {
+                                    // Distinct parents are distinct selected
+                                    // Cargo placements. Missing in one cannot
+                                    // erase a visible definition in another.
+                                    RustMacroDefinitionOutcome::UnprovenActivation
+                                }
+                            }
+                        };
+                        if let RustMacroDefinitionOutcome::Missing {
+                            hazard_visible: visible,
+                        } = &mut selected
+                        {
+                            *visible |= hazard_visible;
+                        }
+                        active.remove(&query);
+                        answers.insert(query, selected);
+                    }
+                }
+            }
+            let selected =
+                answers
+                    .get(&initial)
+                    .cloned()
+                    .unwrap_or(RustMacroDefinitionOutcome::Missing {
+                        hazard_visible: false,
+                    });
+            if !broke_a_cycle {
+                let mut memo = self.memo.borrow_mut();
+                for (query, answer) in answers {
+                    memo.insert_visible(
+                        (query.2, query.3, (name.to_owned(), query.0, query.1)),
+                        answer,
+                    );
+                }
+            }
+            Ok(RustSelectedBuildOutcome::Ready(selected))
+        }
+        /// Parents reached from `origin` in its selected summary placements.
+        /// One read holds the whole ancestry for this seed; recursively reached
+        /// files are not complete snapshots for a later direct lookup.
+        fn selected_macro_walk_parents(
+            &self,
+            origin: &str,
+            file: &str,
+        ) -> Result<Vec<Option<(PathBuf, usize)>>> {
+            self.read_selected_macro_walk_ancestry(&[origin])?;
+            Ok(self.memo.borrow().parents[origin][file].clone())
+        }
+
+        /// Read each missing seed's complete ancestry in one batch. SQL retains
+        /// the seed identity: a climb is restricted to its originating summary,
+        /// so a reached ancestor can have additional placements when asked as a
+        /// seed itself. Such a direct question must issue its own read.
+        #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+        fn read_selected_macro_walk_ancestry(&self, files: &[&str]) -> Result<()> {
+            let missing = {
+                let memo = self.memo.borrow();
+                files
+                    .iter()
+                    .copied()
+                    .filter(|file| !memo.parents.contains_key(*file))
+                    .collect::<BTreeSet<_>>()
+            };
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let requested = serde_json::to_string(&missing).expect("file paths serialize");
+            self.admit(1)?;
+            let edges = self
+                .inventory
+                .connection()
+                .prepare_cached(rust_crate_context::MACRO_WALK_ANCESTRY)?
+                .query_map([&requested], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, usize>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut reached = missing
+                .into_iter()
+                .map(|file| {
+                    (
+                        file.to_owned(),
+                        [(file.to_owned(), Vec::new())].into_iter().collect(),
+                    )
+                })
+                .collect::<HashMap<String, SelectedMacroWalkAncestry>>();
+            for (child, parent, position, has_root_placement, origin) in edges {
+                let ancestry = reached.get_mut(&origin).expect("requested ancestry seed");
+                ancestry.entry(parent.clone()).or_default();
+                let parents = ancestry.entry(child).or_default();
+                if has_root_placement {
+                    parents.push(None);
+                }
+                parents.push(Some((PathBuf::from(parent), position)));
+            }
+            let mut memo = self.memo.borrow_mut();
+            for (origin, mut ancestry) in reached {
+                for parents in ancestry.values_mut() {
+                    parents.sort_unstable();
+                    parents.dedup();
+                }
+                memo.insert_parents(origin, ancestry);
+            }
+            Ok(())
+        }
+
+        #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+        pub(crate) fn rust_cfg_activation_for_caller(
+            &self,
+            caller: &Path,
+            condition: &brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition,
+            cancellation: &CancellationToken,
+        ) -> Result<Option<brokk_bifrost_rust::selected_context::RustSelectedActivation>> {
+            use brokk_bifrost_rust::selected_context::RustSelectedActivation;
+            let mut activation = None;
+            for key in rust_crate_context::file_crates_and_mount(
+                self.inventory,
+                caller,
+                cancellation,
+                &mut |n| self.admit(n),
+            )?
+            .0
+            {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                self.admit(1)?;
+                let atoms: String = self
+                    .inventory
+                    .connection()
+                    .prepare_cached(rust_crate_context::CFG)?
+                    .query_row([key.as_slice()], |row| row.get(0))?;
+                let atoms = serde_json::from_str(&atoms)
+                    .map_err(|error| StoreError::corrupt(error.to_string()))?;
+                let selected = brokk_bifrost_rust::cfg::crate_activation(&atoms, condition);
+                if activation.is_some_and(|previous| previous != selected) {
+                    return Ok(Some(RustSelectedActivation::Unknown));
+                }
+                activation = Some(selected);
+            }
+            Ok((!cancellation.is_cancelled())
+                .then_some(activation.unwrap_or(RustSelectedActivation::Unknown)))
+        }
+    }
+    #[cfg(test)]
+    mod ancestry_tests {
+        use super::*;
+        use brokk_bifrost_test_macros::hardwon;
+        use rusqlite::params;
+
+        #[test]
+        fn forward_hazards_exclude_only_all_macro_use_boundaries() {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE source_rust_item_contexts(blob_id,occurrence_id,start_byte,end_byte,expanding_attribute_starts);
+                CREATE TABLE source_rust_item_macro_expansions(blob_id,context_occurrence_id,invocation_start_byte);
+                CREATE INDEX source_rust_item_macro_expansions_fk_context_occurrence_id ON source_rust_item_macro_expansions(blob_id,context_occurrence_id);
+                CREATE TABLE source_rust_impl_census_boundaries(blob_id,ordinal,kind,start_byte);
+                CREATE TABLE source_rust_macro_attributes(id,blob_id,boundary_ordinal);
+                CREATE TABLE source_rust_macro_attribute_paths(attribute_id,ordinal,segment);
+                INSERT INTO source_rust_item_contexts VALUES(1,1,0,100,'[10,20,30,40,50,60,70]');
+                INSERT INTO source_rust_item_macro_expansions VALUES(1,1,10);
+                INSERT INTO source_rust_impl_census_boundaries VALUES(1,1,2,10),(1,2,2,20),(1,3,1,20),(1,4,2,40),(1,5,0,50),(1,6,2,60),(1,7,2,70),(2,1,1,10);
+                INSERT INTO source_rust_macro_attributes VALUES(1,1,1),(2,1,2),(3,1,4),(4,1,5),(5,1,7),(6,1,7);
+                INSERT INTO source_rust_macro_attribute_paths VALUES(1,0,'macro_use'),(2,0,'macro_use'),(3,0,'macro_use'),(3,1,'other'),(4,0,'macro_use'),(5,0,'macro_use'),(6,0,'macro_use');").unwrap();
+            let mut rows = conn
+                .prepare(HAZARDS_SQL)
+                .unwrap()
+                .query_map([1], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows.sort();
+            assert_eq!(rows, [10, 20, 30, 40, 50, 60].map(|start| (0, 100, start)));
+        }
+
+        #[test]
+        #[hardwon(
+            "#14266: a descendant's ancestry walk cached a shared file's partial parents as complete"
+        )]
+        #[hardwon("#16007: root witnesses must belong to the origin's target")]
+        #[expect(clippy::disallowed_methods, reason = "#12820: non-answer test fixture")]
+        fn descendant_ancestry_does_not_complete_a_shared_file() {
+            use crate::analyzer::store::resolution_selection::{
+                SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
+            };
+            let (store, workspace, snapshots) =
+                crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(
+                    crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(), Language::Rust,
+                );
+            store.conn.execute(|conn| {
+                let _fixture = crate::analyzer::store::sealed_families::Fixture::new(conn);
+                let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='rust'", [], |row| row.get(0)).unwrap();
+            conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,1,0,0,0,0,0,0,0,1,0,'building')", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_manifests(blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,macro_contexts_version,census_version,impl_count,boundary_count,arguments_version) VALUES(?1,1,0,0,0,0,2,4,0,1,1,1,1,0,0,1)", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_module_scopes VALUES(?1,0,NULL,NULL,'',1,NULL)", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_module_inventory VALUES(?1,0,0,NULL,'')", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_item_syntax VALUES(?1,0,0)", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_item_contexts VALUES(?1,0,0,NULL,NULL,0,0,0,0,NULL)", [blob]).unwrap();
+            conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob]).unwrap();
+                for summary in [1_i64, 2, 3] {
+                    let digest = [summary as u8; 32];
+                    conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(?1,'rust','rust_crate',?2,?2,'fixture',?2,1,?2,'complete')", params![summary, digest]).unwrap();
+                    for (ordinal, path, container, parent) in [
+                        (0, match summary { 1 => "p1.rs", 2 => "shared.rs", _ => "d.rs" }, "", None),
+                        (1, "shared.rs", "crate::shared", Some("")),
+                        (2, "d.rs", "crate::shared::d", Some("crate::shared")),
+                    ] {
+                        if summary != 1 && ordinal != 0 { continue; }
+                        conn.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(?1,?2,?3,?4,'source')", params![summary,ordinal,blob,path]).unwrap();
+                        conn.execute("INSERT INTO resolution_unit_summary_containers VALUES(?1,?2,?3)", params![summary,container,parent]).unwrap();
+                        conn.execute("INSERT INTO resolution_unit_summary_placements VALUES(?1,?2,?3,NULL)", params![summary,container,ordinal]).unwrap();
+                        conn.execute("INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id,container_path,member_ordinal,placement,source_kind) VALUES(?1,?2,?3,?4,'declared')", params![summary,container,ordinal,if ordinal==0 { "root" } else { "mod_declaration" }]).unwrap();
+                    }
+                }
+            });
+            let inventory = match store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &[SelectedResolutionLanguage::new("rust", Language::Rust)],
+                    &[],
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+            {
+                SelectedResolutionMountInventoryOutcome::Ready(inventory) => inventory,
+                SelectedResolutionMountInventoryOutcome::Unavailable(reason) => {
+                    panic!("unavailable: {reason:?}")
+                }
+                SelectedResolutionMountInventoryOutcome::Stale(reason) => {
+                    panic!("stale: {reason:?}")
+                }
+                SelectedResolutionMountInventoryOutcome::Cancelled => panic!("cancelled"),
+            };
+            let conn = inventory.connection();
+            // Stage the exact selected edges independently of Cargo discovery:
+            // D belongs to S1 and S3, where it is a root. Shared belongs to
+            // S1 and S2, where it is a root. S2 does not contain D.
+            crate::analyzer::store::resolution_selection::drop_selected_mount_guards_for_test(conn)
+                .unwrap();
+            conn.execute_batch("DROP TABLE temp.selected_resolution_mounts;
+                CREATE TEMP TABLE selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path);
+                INSERT INTO temp.selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path)
+                SELECT row_number() OVER(),blob_id,'rust',rel_path FROM main.resolution_unit_summary_members GROUP BY rel_path;
+                DROP VIEW selected_unit_member_blobs;
+                CREATE TEMP TABLE selected_unit_member_blobs AS SELECT summary_id,member_ordinal,blob_id FROM main.resolution_unit_summary_members;
+                DROP TABLE selected_rust_unit_summaries;
+                CREATE TEMP TABLE selected_rust_unit_summaries AS SELECT summary_id FROM main.resolution_unit_summaries;
+                DROP VIEW rust_unit_summary_placements;
+                CREATE TEMP TABLE rust_unit_summary_placements AS SELECT summary_id,member_ordinal,module_path,source_kind,CASE module_path WHEN 'crate' THEN NULL WHEN 'crate::shared' THEN 'crate' ELSE 'crate::shared' END AS parent_module_path FROM main.rust_resolution_unit_summary_placement_attributes_surface;
+                CREATE TEMP TABLE rust_module_routes(blob_id,module_name,declaration_start);
+                INSERT INTO rust_module_routes SELECT id,'shared',10 FROM main.blobs WHERE lang='rust';
+                INSERT INTO rust_module_routes SELECT id,'d',20 FROM main.blobs WHERE lang='rust';").unwrap();
+            let memo = RefCell::new(SelectedTextualMacroWalkMemo::default());
+            let reads = std::cell::Cell::new(0);
+            let mut charge = |n| {
+                reads.set(reads.get() + n);
+                true
+            };
+            let lookup = Lookup::new(&inventory, &memo, &mut charge);
+            assert_eq!(
+                lookup.selected_macro_walk_parents("d.rs", "d.rs").unwrap(),
+                vec![None, Some((PathBuf::from("shared.rs"), 20))],
+                "the origin root in S3 remains a witness when climbing through S1"
+            );
+            assert_eq!(
+                memo.borrow().parents["d.rs"]["shared.rs"],
+                vec![Some((PathBuf::from("p1.rs"), 10))],
+                "descendant read is restricted to S1"
+            );
+            assert_eq!(
+                lookup
+                    .selected_macro_walk_parents("shared.rs", "shared.rs")
+                    .unwrap(),
+                vec![None, Some((PathBuf::from("p1.rs"), 10))]
+            );
+            lookup
+                .selected_macro_walk_parents("shared.rs", "shared.rs")
+                .unwrap();
+            assert_eq!(reads.get(), 2, "one ancestry statement per direct seed");
+            let memo = memo.borrow();
+            assert_eq!(
+                memo.allocated_bytes,
+                brokk_bifrost_core::hash::map_slot_bytes(&memo.parents)
+                    + memo
+                        .parents
+                        .iter()
+                        .map(
+                            |(origin, ancestry)| SelectedTextualMacroWalkMemo::ancestry_bytes(
+                                origin, ancestry
+                            )
+                        )
+                        .sum::<usize>(),
+                "both complete snapshots charge every owned allocation"
+            );
+        }
+    }
+}
 pub use super::resolution_stage::SelectedResolutionStageOutcome;
 
 use crate::analyzer::resolution::SeamProfiled;
@@ -208,11 +1223,22 @@ pub use file_context::{ContextBlueprintMemo, FileContextPeerMemoGuard};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod csharp_units;
+mod go_api_impl;
 #[doc(hidden)]
 pub mod graph_stage;
 #[doc(hidden)]
 pub mod imports;
+mod jvm_api_impl;
 pub(crate) mod member_access;
+mod operation_api_impl;
+pub use brokk_bifrost_resolution::operation::go::{GoSelectedOperation, GoSelectedOperationExt};
+mod python_api_impl;
+mod rust_api_impl;
+pub use brokk_bifrost_resolution::operation::{
+    JvmSelectedOperation, JvmSelectedOperationExt, PythonSelectedOperation,
+    PythonSelectedOperationExt, RustSelectedOperation, RustSelectedOperationExt, SelectedOperation,
+    SelectedOperationExt,
+};
 mod placement_access;
 #[path = "reverse.rs"]
 #[doc(hidden)]
@@ -255,6 +1281,8 @@ pub mod rust_forward;
 mod rust_prefix;
 #[doc(hidden)]
 pub mod rust_privacy;
+mod rust_reads;
+pub(super) mod rust_reason_identity;
 #[doc(hidden)]
 pub mod rust_reverse;
 #[doc(hidden)]
@@ -297,10 +1325,9 @@ use std::sync::Arc;
 use brokk_bifrost_core::analyzer::Language;
 
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+use brokk_bifrost_core::sorted_json::{key_sorted_json, key_sorted_json_or_text};
 
 use brokk_bifrost_core::analyzer::parsed_file::ParsedSourceFacts;
-
-use brokk_bifrost_core::analyzer::project::WorkspaceOverlayContent;
 
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionRootImportAnchor;
@@ -312,6 +1339,7 @@ use brokk_bifrost_core::analyzer::rust_facts;
 
 use brokk_bifrost_core::analyzer::rust_facts::RustDeclarationPropertyFact;
 use brokk_bifrost_core::analyzer::rust_facts::RustImportTargetFact;
+use brokk_bifrost_core::analyzer::rust_facts::RustMacroUseForm;
 use brokk_bifrost_core::analyzer::rust_facts::RustSourceContextKind;
 use brokk_bifrost_core::analyzer::rust_facts::RustUsageFacts;
 
@@ -343,9 +1371,6 @@ use crate::CancellationToken;
 use crate::analyzer::resolution::lexical_definition::LexicalDefinition;
 
 use crate::analyzer::resolution::SUPPLEMENTAL_LOCAL_KEY_BASE;
-
-#[cfg(any(test, feature = "test-support"))]
-use crate::analyzer::resolution::SelectedNodeProvenance;
 
 use crate::analyzer::resolution::BatchResolutionFragmentSource;
 use crate::analyzer::resolution::BindingFragmentId;
@@ -382,7 +1407,6 @@ use crate::analyzer::resolution::RustDeclarationContextSource;
 use crate::analyzer::resolution::RustReferenceContextSource;
 use crate::analyzer::resolution::SelectedContextIdentities;
 use crate::analyzer::resolution::SelectedFactOperationBlueprint;
-use crate::analyzer::resolution::SelectedFactOperationBlueprintConstruction;
 use crate::analyzer::resolution::SelectedResolutionContextInputs;
 use crate::analyzer::resolution::SelectedResolutionContextSet;
 use crate::analyzer::resolution::SelectedResolutionContextValidationOutcome;
@@ -402,6 +1426,7 @@ use crate::analyzer::resolution::classify_selected_root_path_half;
 use crate::analyzer::resolution::language_identity_domain;
 use crate::analyzer::resolution::visit_selected_root_export_half_pages;
 use crate::analyzer::resolution::visit_selected_root_import_half_pages;
+use brokk_bifrost_resolution::resolution::snapshot_api::SelectedFactOperationBlueprintConstruction;
 
 use crate::analyzer::CodeUnit;
 use crate::analyzer::Project;
@@ -419,6 +1444,7 @@ use super::resolution_lexical::SelectedSemanticLookupOutcome;
 use super::resolution_lexical::UnconditionalCandidateCache;
 
 use super::resolution_selection::SelectedResolutionContentMountRequest;
+#[cfg(test)]
 use super::resolution_selection::SelectedResolutionLanguage;
 use super::resolution_selection::SelectedResolutionMountInventory;
 use super::resolution_selection::SelectedResolutionMountInventoryOutcome;
@@ -444,7 +1470,6 @@ use brokk_bifrost_core::retention_budget::{BudgetRegion, BudgetedValue, Retentio
 use super::AnalyzerStore;
 use super::Result;
 use super::StoreError;
-use super::WorkspaceId;
 use super::WorkspaceSnapshots;
 
 pub(super) const SELECTED_MACRO_OCCURRENCE_LINES_SQL: &str = "SELECT CAST(entry.key AS INTEGER), json_extract(entry.value, '$[2]') FROM source_occurrence_arenas AS arena, json_each(arena.spans) AS entry WHERE arena.blob_id = ?1";
@@ -453,6 +1478,10 @@ pub(super) const SELECTED_MACRO_OCCURRENCE_LINES_SQL: &str = "SELECT CAST(entry.
 thread_local! {
     static SELECTED_MACRO_OCCURRENCE_LINE_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+pub use brokk_bifrost_store_api::resolution::memo::{
+    OperationLocalMemoStamp, RequestMemoCallerStageKey,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -868,212 +1897,13 @@ pub(crate) fn rust_declaration_context_sources(
     Ok(projected)
 }
 
-/// Exact selection inputs plus the live overlay authority captured before any
-/// selected database read.
-#[doc(hidden)]
-pub struct SelectedResolutionOperationInput<'project, 'selection> {
-    binary_operation_type_provider:
-        Option<Arc<dyn super::language_support::BinaryOperationTypeProvider + 'project>>,
-    project: &'project dyn Project,
-    analyzer: Option<&'project dyn SelectedAnalyzerServices>,
-    read_reuse: Option<&'project dyn ReadReuseRefusal>,
-    rust_macro_invocation_services: Option<Arc<dyn SelectedAnalyzerServices + 'project>>,
-    analysis_generation: u64,
-    workspace_id: &'selection WorkspaceId,
-    snapshots: &'selection WorkspaceSnapshots,
-    languages: &'selection [SelectedResolutionLanguage],
-    overlay_masks: &'selection [SelectedResolutionOverlayMask],
-    content_mounts: Vec<SelectedResolutionContentMountRequest>,
-    explicit_model_authority: Option<Option<Arc<dyn SelectedModelAuthority + Send + Sync>>>,
-    classification_models: Option<SelectedClassificationModels>,
-    hierarchy_crosswalks: Option<Arc<dyn native_units::HierarchyCrosswalkShare + 'project>>,
-    point_reads: Option<Arc<dyn PointReadShare + 'project>>,
-}
-
-/// A worker recreates exactly the enclosing query's authority inputs.
-/// Owned selection descriptors die with that query; project/analyzer remain borrowed.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct CapturedSelectedResolutionInput<'project> {
-    binary_operation_type_provider:
-        Option<Arc<dyn super::language_support::BinaryOperationTypeProvider + 'project>>,
-    project: &'project dyn Project,
-    analyzer: Option<&'project dyn SelectedAnalyzerServices>,
-    read_reuse: Option<&'project dyn ReadReuseRefusal>,
-    rust_macro_invocation_services: Option<Arc<dyn SelectedAnalyzerServices + 'project>>,
-    analysis_generation: u64,
-    workspace_id: WorkspaceId,
-    snapshots: WorkspaceSnapshots,
-    languages: Vec<SelectedResolutionLanguage>,
-    overlay_masks: Vec<SelectedResolutionOverlayMask>,
-    content_mounts: Vec<SelectedResolutionContentMountRequest>,
-    explicit_model_authority: Option<Option<Arc<dyn SelectedModelAuthority + Send + Sync>>>,
-    classification_models: Option<SelectedClassificationModels>,
-    hierarchy_crosswalks: Option<Arc<dyn native_units::HierarchyCrosswalkShare + 'project>>,
-    point_reads: Option<Arc<dyn PointReadShare + 'project>>,
-}
-
-impl<'project> CapturedSelectedResolutionInput<'project> {
-    #[doc(hidden)]
-    pub fn capture(input: &SelectedResolutionOperationInput<'project, '_>) -> Self {
-        Self {
-            binary_operation_type_provider: input.binary_operation_type_provider.clone(),
-            project: input.project,
-            analyzer: input.analyzer,
-            read_reuse: input.read_reuse,
-            rust_macro_invocation_services: input.rust_macro_invocation_services.clone(),
-            analysis_generation: input.analysis_generation,
-            workspace_id: input.workspace_id.clone(),
-            snapshots: input.snapshots.clone(),
-            languages: input.languages.to_vec(),
-            overlay_masks: input.overlay_masks.to_vec(),
-            content_mounts: input.content_mounts.clone(),
-            explicit_model_authority: input.explicit_model_authority.clone(),
-            classification_models: input.classification_models.clone(),
-            hierarchy_crosswalks: input.hierarchy_crosswalks.clone(),
-            point_reads: input.point_reads.clone(),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn input(&self) -> SelectedResolutionOperationInput<'project, '_> {
-        SelectedResolutionOperationInput {
-            binary_operation_type_provider: self.binary_operation_type_provider.clone(),
-            project: self.project,
-            analyzer: self.analyzer,
-            read_reuse: self.read_reuse,
-            rust_macro_invocation_services: self.rust_macro_invocation_services.clone(),
-            analysis_generation: self.analysis_generation,
-            workspace_id: &self.workspace_id,
-            snapshots: &self.snapshots,
-            languages: &self.languages,
-            overlay_masks: &self.overlay_masks,
-            content_mounts: self.content_mounts.clone(),
-            explicit_model_authority: self.explicit_model_authority.clone(),
-            classification_models: self.classification_models.clone(),
-            hierarchy_crosswalks: self.hierarchy_crosswalks.clone(),
-            point_reads: self.point_reads.clone(),
-        }
-    }
-}
-
-impl<'project, 'selection> SelectedResolutionOperationInput<'project, 'selection> {
-    #[doc(hidden)]
-    pub fn new(
-        project: &'project dyn Project,
-        workspace_id: &'selection WorkspaceId,
-        snapshots: &'selection WorkspaceSnapshots,
-        languages: &'selection [SelectedResolutionLanguage],
-        overlay_masks: &'selection [SelectedResolutionOverlayMask],
-    ) -> Self {
-        Self {
-            binary_operation_type_provider: None,
-            project,
-            analyzer: None,
-            read_reuse: None,
-            rust_macro_invocation_services: None,
-            analysis_generation: project.analysis_generation(),
-            workspace_id,
-            snapshots,
-            languages,
-            overlay_masks,
-            content_mounts: Vec::new(),
-            explicit_model_authority: None,
-            classification_models: None,
-            hierarchy_crosswalks: None,
-            point_reads: None,
-        }
-    }
-
-    /// Share pure persisted point reads with the other operations of this
-    /// outer request. Without a share, each operation reads its own.
-    #[doc(hidden)]
-    pub fn with_point_reads(mut self, share: Arc<dyn PointReadShare + 'project>) -> Self {
-        self.point_reads = Some(share);
-        self
-    }
-
-    /// Share hierarchy crosswalks with the other operations of this outer
-    /// request. Without a share, each operation builds its own.
-    #[doc(hidden)]
-    pub fn with_hierarchy_crosswalks(
-        mut self,
-        share: Arc<dyn native_units::HierarchyCrosswalkShare + 'project>,
-    ) -> Self {
-        self.hierarchy_crosswalks = Some(share);
-        self
-    }
-
-    /// Supply read attribution without declaration or model authority. Rust
-    /// invocation and operator readers share this operation-owned adapter.
-    #[doc(hidden)]
-    pub fn with_rust_read_attribution(
-        mut self,
-        services: Arc<dyn SelectedAnalyzerServices + 'project>,
-    ) -> Self {
-        assert!(self.rust_macro_invocation_services.is_none());
-        self.rust_macro_invocation_services = Some(services);
-        self
-    }
-
-    pub fn with_binary_operation_type_provider(
-        mut self,
-        provider: Arc<dyn super::language_support::BinaryOperationTypeProvider + 'project>,
-    ) -> Self {
-        self.binary_operation_type_provider = Some(provider);
-        self
-    }
-
-    #[doc(hidden)]
-    pub fn with_content_mounts(
-        mut self,
-        content_mounts: Vec<SelectedResolutionContentMountRequest>,
-    ) -> Self {
-        self.content_mounts = content_mounts;
-        self
-    }
-
-    #[doc(hidden)]
-    pub fn with_analyzer(mut self, analyzer: &'project dyn SelectedAnalyzerServices) -> Self {
-        self.analyzer = Some(analyzer);
-        self.read_reuse = Some(analyzer);
-        self
-    }
-
-    /// Supply only negative reuse attribution, without declaration/model authority.
-    #[doc(hidden)]
-    pub fn with_read_reuse(mut self, read_reuse: &'project dyn ReadReuseRefusal) -> Self {
-        self.read_reuse = Some(read_reuse);
-        self
-    }
-
-    /// The pack models of the analyzer that owns this query, for root
-    /// classification only. A language analyzer nested in a workspace cannot
-    /// see them through its own services. Captures `Active` or `Absent`
-    /// explicitly so a request's pinned absence is preserved and records the
-    /// outer analyzer's host-bound no-model digest.
-    #[doc(hidden)]
-    pub fn with_classification_models(mut self, models: SelectedClassificationModels) -> Self {
-        self.classification_models = Some(models);
-        self
-    }
-
-    #[doc(hidden)]
-    pub fn with_model_authority(
-        mut self,
-        authority: Option<Arc<dyn SelectedModelAuthority + Send + Sync>>,
-    ) -> Self {
-        assert!(
-            self.explicit_model_authority.is_none(),
-            "model authority is set once"
-        );
-        self.explicit_model_authority = Some(authority);
-        self
-    }
-}
-
 #[doc(hidden)]
 pub use super::resolution_selection::SelectedResolutionFallbackReason;
+pub use brokk_bifrost_resolution::operation::open::{
+    CapturedSelectedResolutionInput, SelectedOperationOpenOutcome, SelectedOperationOpenResult,
+    SelectedResolutionOperationInput, SelectedResolutionOperationOpenApi,
+};
+pub use brokk_bifrost_resolution::store_api::FullSelectedOperation;
 
 pub use brokk_bifrost_store_api::selection::{
     ReferenceInventoryCompleteness, SelectedResolutionLocated, SelectedResolutionOperationOutcome,
@@ -1174,14 +2004,66 @@ mod macro_front_retention;
 pub(in crate::analyzer::store) use macro_front_retention::RetainedMacroFrontier;
 use macro_front_retention::{MacroFrontKey, MacroFrontOutput};
 
+/// Holds the crate-stage read transaction paused, so main-database probes are
+/// live autocommit reads, and resumes it on every exit. A paused stage that
+/// was lost (its COMMIT failed) has no transaction to resume.
+struct StageReadPause<'a, 'store> {
+    inventory: &'a SelectedResolutionMountInventory<'store>,
+    paused: bool,
+}
+
+impl<'a, 'store> StageReadPause<'a, 'store> {
+    fn new(inventory: &'a SelectedResolutionMountInventory<'store>) -> Self {
+        Self {
+            inventory,
+            paused: false,
+        }
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        assert!(!self.paused, "stage read is already paused by this guard");
+        self.inventory.pause_stage_read()?;
+        self.paused = true;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.paused) && !self.inventory.stage_transaction_lost() {
+            self.inventory.resume_stage_read()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StageReadPause<'_, '_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.resume() {
+            eprintln!("analyzer store could not resume a paused macro-front read: {error}");
+        }
+    }
+}
+
 fn macro_frontier_cache_note(
     reads: Option<&dyn SelectedMacroFrontierReads>,
     reader: Option<brokk_bifrost_core::attribution::ConnectionTag>,
+    store_identity: usize,
     hit: bool,
     reason: &'static str,
 ) {
     #[cfg(any(test, feature = "test-support"))]
     MACRO_FRONT_LAST_REASON.with(|last| last.set(Some(reason)));
+    #[cfg(any(test, feature = "test-support"))]
+    if MACRO_FRONT_ARMED_STORES.load(std::sync::atomic::Ordering::Acquire) > 0
+        && let Some((_, notes)) = MACRO_FRONT_REASONS
+            .lock()
+            .expect("macro front reasons poisoned")
+            .iter_mut()
+            .find(|(armed, _)| *armed == store_identity)
+    {
+        notes.push(reason);
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = store_identity;
     #[cfg(any(test, feature = "test-support"))]
     if hit && reason == "exact_set" {
         MACRO_FRONTIER_CACHE_HITS.with(|cell| cell.set(cell.get() + 1));
@@ -1222,6 +2104,64 @@ pub fn take_macro_frontier_cache_counts_for_test() -> (usize, usize) {
 #[doc(hidden)]
 pub fn take_macro_frontier_data_version_misses_for_test() -> usize {
     MACRO_FRONTIER_DATA_VERSION_MISSES.with(|cell| cell.replace(0))
+}
+
+// Notes of every thread that works for one armed store, including its
+// confirmation workers, keyed by the store's address. A store records nothing
+// until a test arms it, so unrelated tests and corpus runs never accumulate.
+#[cfg(any(test, feature = "test-support"))]
+static MACRO_FRONT_REASONS: std::sync::Mutex<Vec<(usize, Vec<&'static str>)>> =
+    std::sync::Mutex::new(Vec::new());
+// Armed stores, so an unarmed note never takes the lock.
+#[cfg(any(test, feature = "test-support"))]
+static MACRO_FRONT_ARMED_STORES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Recording of `store`'s frontier-cache notes, until dropped.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct MacroFrontReasonRecording(usize);
+
+/// Start recording the frontier-cache notes of `store` and its workers.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn record_macro_front_reasons_for_test(store: &AnalyzerStore) -> MacroFrontReasonRecording {
+    let identity = store as *const AnalyzerStore as usize;
+    let mut armed = MACRO_FRONT_REASONS
+        .lock()
+        .expect("macro front reasons poisoned");
+    assert!(
+        armed.iter().all(|(armed, _)| *armed != identity),
+        "a store records its frontier-cache notes once at a time"
+    );
+    armed.push((identity, Vec::new()));
+    MACRO_FRONT_ARMED_STORES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    MacroFrontReasonRecording(identity)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl MacroFrontReasonRecording {
+    /// Every note since the recording started or the last call, in order.
+    pub fn take(&self) -> Vec<&'static str> {
+        MACRO_FRONT_REASONS
+            .lock()
+            .expect("macro front reasons poisoned")
+            .iter_mut()
+            .find(|(armed, _)| *armed == self.0)
+            .map(|(_, notes)| std::mem::take(notes))
+            .expect("an armed store keeps its recording")
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for MacroFrontReasonRecording {
+    fn drop(&mut self) {
+        MACRO_FRONT_REASONS
+            .lock()
+            .expect("macro front reasons poisoned")
+            .retain(|(armed, _)| *armed != self.0);
+        MACRO_FRONT_ARMED_STORES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1292,8 +2232,13 @@ struct PreparedMacroIncludeGlob {
 }
 
 /// Language-owned demand construction, selected by store language support.
-#[derive(Clone, Copy)]
-pub struct NativeDemandInstaller(&'static dyn DemandInstall);
+pub use brokk_bifrost_resolution::language_support::{
+    NativeDemandInstaller, SelectedMacroSourceRowsHandle,
+};
+#[doc(hidden)]
+pub struct StoreDemandInstaller(pub(crate) &'static dyn DemandInstall);
+#[doc(hidden)]
+pub struct StoreMacroSourceRows(pub &'static dyn SelectedMacroSourceRows);
 
 type NativeDemandPreparation = Arc<dyn std::any::Any>;
 
@@ -1351,7 +2296,18 @@ pub(crate) trait DemandInstall: Send + Sync {
     ) -> Result<()>;
 }
 
-impl NativeDemandInstaller {
+trait NativeDemandInstallerExt {
+    fn run_point<T>(
+        self,
+        preparation: &dyn std::any::Any,
+        request: NativeDemandPointRequest<'_, '_, '_>,
+        run: impl FnOnce(
+            &mut crate::analyzer::resolution::FactResolutionOperation<'_>,
+            &mut dyn crate::analyzer::resolution::DemandRootProvider,
+        ) -> Result<T>,
+    ) -> Result<T>;
+}
+impl NativeDemandInstallerExt for NativeDemandInstaller {
     fn run_point<T>(
         self,
         preparation: &dyn std::any::Any,
@@ -1363,7 +2319,10 @@ impl NativeDemandInstaller {
     ) -> Result<T> {
         let mut run = Some(run);
         let mut result = None;
-        self.0
+        self.as_any()
+            .downcast_ref::<StoreDemandInstaller>()
+            .ok_or_else(|| StoreError::corrupt("foreign native demand installer"))?
+            .0
             .run_point(preparation, request, &mut |operation, provider| {
                 result = Some(run.take().expect("demand callback runs once")(
                     operation, provider,
@@ -1432,6 +2391,25 @@ pub(crate) fn finish_bounded_operation<T>(
         };
     }
     session.finish(outcome)
+}
+
+/// [`finish_bounded_operation`] with the session's own verdict: every ambient
+/// mark it made, including a caller's cancellation it observed without
+/// stopping, which the outcome alone does not show. Read it after `finish`,
+/// which can mark too. The store cannot reach the analyzer's captures, so the
+/// caller joins the verdict where the marks went.
+pub(crate) fn finish_judged_bounded_operation<T>(
+    session: &ResolutionSession,
+    outcome: SelectedResolutionOperationOutcome<T>,
+) -> brokk_bifrost_core::analyzer::reuse_verdict::Judged<
+    BoundedResolution<SelectedResolutionOperationOutcome<T>>,
+> {
+    use brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict;
+    let value = finish_bounded_operation(session, outcome);
+    brokk_bifrost_core::analyzer::reuse_verdict::Judged {
+        value,
+        reuse: session.reuse_verdict(),
+    }
 }
 
 impl SelectedResolutionOperation<'_, '_> {
@@ -1508,8 +2486,8 @@ impl SelectedResolutionOperation<'_, '_> {
                 .ready
                 .collect_blueprint_in_session(context, cancellation, session)?
             {
-                SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-                SelectedFactOperationBlueprintConstruction::Cancelled {
+                ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+                ConcreteFactOperationBlueprintConstruction::Cancelled {
                     cancellation_completion,
                     ..
                 } => {
@@ -1556,7 +2534,13 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Ok(NativeDemandPreparationOutcome::Cancelled);
         }
-        if !installer.0.pre_admit(&self.ready)? {
+        if !installer
+            .as_any()
+            .downcast_ref::<StoreDemandInstaller>()
+            .ok_or_else(|| StoreError::corrupt("foreign native demand installer"))?
+            .0
+            .pre_admit(&self.ready)?
+        {
             return Ok(NativeDemandPreparationOutcome::Unavailable);
         }
         if let Some(retained) = self
@@ -1569,6 +2553,9 @@ impl SelectedResolutionOperation<'_, '_> {
             return Ok(retained.prepared.clone());
         }
         let prepared = installer
+            .as_any()
+            .downcast_ref::<StoreDemandInstaller>()
+            .ok_or_else(|| StoreError::corrupt("foreign native demand installer"))?
             .0
             .prepare_caller(self, caller, cancellation, Some(session))?;
         if !matches!(prepared, NativeDemandPreparationOutcome::Cancelled) {
@@ -1862,9 +2849,12 @@ fn confirm_reverse_session_bounded_partial<A, L>(
             },
             work,
         },
-        BoundedResolution::Unavailable { .. } => {
-            unreachable!("a session's own verdict is never unavailable")
-        }
+        BoundedResolution::Unavailable { reason, work } => BoundedPartialReverseSession {
+            session: PartialReverseSession::Resolved(ReverseBatch::Unavailable(
+                SelectedResolutionUnavailable::CatalogInputUnavailable { reason },
+            )),
+            work,
+        },
         BoundedResolution::Cancelled { work } => BoundedPartialReverseSession {
             session: PartialReverseSession::Cancelled,
             work,
@@ -1961,10 +2951,7 @@ where
             .mount_table()
             .path_selected("rust", &selected_path_key(caller));
         if caller_mount.is_err() && selected.ready.inventory.selected_read_cancelled() {
-            return Ok(ReverseBatch::Cancelled {
-                stage: ReverseCancellationStage::Prepare,
-                completion: cancelled_completion(),
-            });
+            return Ok(ReverseBatch::cancelled(ReverseCancellationStage::Prepare));
         }
         if !caller_mount? {
             return Ok(ReverseBatch::UnsupportedContext);
@@ -2029,10 +3016,7 @@ where
             .selected
             .ensure_selected_rust_inputs_in_session(self.cancellation, self.session)?
         {
-            return Ok(ReverseBatch::Cancelled {
-                stage: ReverseCancellationStage::Prepare,
-                completion: cancelled_completion(),
-            });
+            return Ok(ReverseBatch::cancelled(ReverseCancellationStage::Prepare));
         }
         note_rust_point_work("search_entry_inputs", self.session);
         let _timing = crate::profiling::scope("rust_caller::prepare_context");
@@ -2044,10 +3028,7 @@ where
         )? {
             SelectedResolutionContextValidationOutcome::Ready(context) => context,
             SelectedResolutionContextValidationOutcome::Cancelled => {
-                return Ok(ReverseBatch::Cancelled {
-                    stage: ReverseCancellationStage::Prepare,
-                    completion: cancelled_completion(),
-                });
+                return Ok(ReverseBatch::cancelled(ReverseCancellationStage::Prepare));
             }
         };
         note_rust_point_work("search_validate_mounts", self.session);
@@ -2157,8 +3138,8 @@ where
         &mut self,
         blueprint: &SelectedFactOperationBlueprint,
     ) -> Result<reverse::ReverseBatch<(), Self::Limit>> {
-        use reverse::{ReverseBatch, ReverseCancellationStage};
-        if matches!(
+        use reverse::ReverseBatch;
+        let registration: ReverseBatch<(), Self::Limit> =
             register_selected_rust_caller_context_in_session(
                 self.ready,
                 self.caller,
@@ -2167,16 +3148,12 @@ where
                 blueprint,
                 self.cancellation,
                 self.session,
-            )?,
-            ContextRegistrationOutcome::Cancelled
-        ) {
-            return Ok(ReverseBatch::Cancelled {
-                stage: ReverseCancellationStage::Register,
-                completion: cancelled_completion(),
-            });
+            )?
+            .into();
+        if matches!(registration, ReverseBatch::Ready(())) {
+            note_rust_point_work("search_register_context", self.session);
         }
-        note_rust_point_work("search_register_context", self.session);
-        Ok(ReverseBatch::Ready(()))
+        Ok(registration)
     }
 
     fn locate(
@@ -2247,10 +3224,7 @@ where
                     marker: std::marker::PhantomData,
                     run: |locator: &SelectedSemanticLocator, reference: SemanticId| {
                         if !session.scope_step() || cancellation.is_cancelled() {
-                            return Ok(ReverseBatch::Cancelled {
-                                stage: ReverseCancellationStage::Locator,
-                                completion: cancelled_completion(),
-                            });
+                            return Ok(ReverseBatch::cancelled(ReverseCancellationStage::Locator));
                         }
                         setup(operation, reference)?;
                         let resolution = match operation
@@ -2265,10 +3239,9 @@ where
                             }
                         };
                         if !session.observe_cancellation() || cancellation.is_cancelled() {
-                            return Ok(ReverseBatch::Cancelled {
-                                stage: ReverseCancellationStage::Projection,
-                                completion: cancelled_completion(),
-                            });
+                            return Ok(ReverseBatch::cancelled(
+                                ReverseCancellationStage::Projection,
+                            ));
                         }
                         Ok(
                             match assemble_rust_reference_answer(
@@ -2415,16 +3388,7 @@ impl SelectedPointReadMemos {
 /// through [`read_through_point_share`], which also restores what the skipped
 /// statement would have told the attribution frame.
 #[doc(hidden)]
-pub trait PointReadShare: Send + Sync {
-    /// The rows another operation of this request read for `key`, or the rows
-    /// `read` returns, published when the read is complete. `None` is `read`'s
-    /// own `None` (cancelled) and publishes nothing.
-    fn rows(
-        &self,
-        key: PointReadKey,
-        read: &mut dyn FnMut() -> Result<Option<PointReadRows>>,
-    ) -> Result<Option<PointReadRows>>;
-}
+pub use brokk_bifrost_resolution::operation::point_read::PointReadShare;
 
 /// Read through the request's share. A hit skips SQLite's statement-start
 /// callback, whose refusal an unscoped derivation capture needs: without it, a
@@ -2448,179 +3412,25 @@ pub(crate) fn read_through_point_share(
     Ok(rows)
 }
 
-/// What one shared point read asked. Mount ordinals and blob row ids mean
-/// something only within one selection, so every key starts with the
-/// selection's routing digest; the content OID guards a reused blob row id.
-#[doc(hidden)]
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct PointReadKey {
-    routing: [u8; 32],
-    read: PointRead,
-}
+pub use brokk_bifrost_resolution::operation::point_read::{PointRead, PointReadKey};
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum PointRead {
-    ReferenceEvidence {
-        mount: SelectedResolutionMountOrdinal,
-        blob: i64,
-        oid: git2::Oid,
-        site: i64,
-    },
-    ReferenceSites {
-        blob: i64,
-        oid: git2::Oid,
-        keys: Vec<i64>,
-    },
-    /// Shared only while nothing staged can close or suppress a gap.
-    ReferenceGaps {
-        mount: SelectedResolutionMountOrdinal,
-        blob: i64,
-        oid: git2::Oid,
-        keys: Vec<i64>,
-    },
-    ImportReferences {
-        blob: i64,
-        oid: git2::Oid,
-        name: Vec<u8>,
-    },
-    /// Shared only between operations with nothing staged: a staged epoch
-    /// counts one operation's own commits and names no content.
-    ImportBindings {
-        scope: [u8; 32],
-        mount: SelectedResolutionMountOrdinal,
-        blob: i64,
-        oid: git2::Oid,
-        lookup: ResolutionLookupSemanticRecipe,
-    },
-}
-
-impl PointReadKey {
-    pub(crate) fn reference_evidence(
-        routing: [u8; 32],
-        mount: SelectedResolutionMountOrdinal,
-        blob: i64,
-        oid: git2::Oid,
-        site: i64,
-    ) -> Self {
-        Self {
-            routing,
-            read: PointRead::ReferenceEvidence {
-                mount,
-                blob,
-                oid,
-                site,
-            },
-        }
-    }
-
-    pub(crate) fn reference_sites(
-        routing: [u8; 32],
-        blob: i64,
-        oid: git2::Oid,
-        keys: Vec<i64>,
-    ) -> Self {
-        Self {
-            routing,
-            read: PointRead::ReferenceSites { blob, oid, keys },
-        }
-    }
-
-    pub(crate) fn reference_gaps(
-        routing: [u8; 32],
-        mount: SelectedResolutionMountOrdinal,
-        blob: i64,
-        oid: git2::Oid,
-        keys: Vec<i64>,
-    ) -> Self {
-        Self {
-            routing,
-            read: PointRead::ReferenceGaps {
-                mount,
-                blob,
-                oid,
-                keys,
-            },
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn retained_bytes(&self) -> usize {
-        std::mem::size_of_val(self)
-            + match &self.read {
-                PointRead::ReferenceEvidence { .. } => 0,
-                PointRead::ReferenceSites { keys, .. } | PointRead::ReferenceGaps { keys, .. } => {
-                    keys.capacity() * std::mem::size_of::<i64>()
-                }
-                PointRead::ImportReferences { name, .. } => name.capacity(),
-                PointRead::ImportBindings { lookup, .. } => lookup.owned_bytes(),
-            }
-    }
-}
-
-/// The rows of one shared point read. They name nothing an operation
-/// numbers for itself: only sites, nodes and semantic keys of mounted blobs,
-/// which mean the same in every operation of one selection.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct PointReadRows(PointReadValue);
-
+pub use brokk_bifrost_resolution::operation::point_read::PointReadRows;
 #[derive(Clone)]
 enum PointReadValue {
     ReferenceEvidence(Option<super::resolution_lexical::RawReferenceLocalPathEvidence>),
     ReferenceSites(HashMap<i64, super::resolution_lexical::RawSiteRow>),
     /// (covers, subject, reason key), in statement order.
-    ReferenceGaps(Vec<(i64, i64, i64)>),
+    ReferenceGaps(Vec<(i64, i64, i64, i64)>),
     ImportReferences(Vec<u32>),
     ImportBindings(Vec<jvm_demand::JvmImportBinding>),
 }
 
-impl PointReadRows {
-    pub(crate) fn reference_evidence(
-        rows: Option<super::resolution_lexical::RawReferenceLocalPathEvidence>,
-    ) -> Self {
-        Self(PointReadValue::ReferenceEvidence(rows))
-    }
-
-    pub(crate) fn into_reference_evidence(
-        self,
-    ) -> Option<super::resolution_lexical::RawReferenceLocalPathEvidence> {
-        match self.0 {
-            PointReadValue::ReferenceEvidence(rows) => rows,
-            _ => unreachable!("a point read key fixes its rows"),
-        }
-    }
-
-    pub(crate) fn reference_sites(
-        rows: HashMap<i64, super::resolution_lexical::RawSiteRow>,
-    ) -> Self {
-        Self(PointReadValue::ReferenceSites(rows))
-    }
-
-    pub(crate) fn into_reference_sites(
-        self,
-    ) -> HashMap<i64, super::resolution_lexical::RawSiteRow> {
-        match self.0 {
-            PointReadValue::ReferenceSites(rows) => rows,
-            _ => unreachable!("a point read key fixes its rows"),
-        }
-    }
-
-    pub(crate) fn reference_gaps(rows: Vec<(i64, i64, i64)>) -> Self {
-        Self(PointReadValue::ReferenceGaps(rows))
-    }
-
-    pub(crate) fn into_reference_gaps(self) -> Vec<(i64, i64, i64)> {
-        match self.0 {
-            PointReadValue::ReferenceGaps(rows) => rows,
-            _ => unreachable!("a point read key fixes its rows"),
-        }
-    }
-
+impl PointReadValue {
     #[doc(hidden)]
-    pub fn retained_bytes(&self) -> usize {
+    fn retained_bytes(&self) -> usize {
         let mut heap = super::cache_budget::RetainedHeap::default();
         heap.add(std::mem::size_of_val(self));
-        match &self.0 {
+        match self {
             PointReadValue::ReferenceEvidence(Some(rows)) => rows.charge_retained(&mut heap),
             PointReadValue::ReferenceEvidence(None) => {}
             PointReadValue::ReferenceSites(rows) => heap.map(rows),
@@ -2637,6 +3447,74 @@ impl PointReadRows {
         }
         heap.total()
     }
+}
+
+pub(crate) trait PointReadRowsExt: Sized {
+    fn reference_evidence(
+        rows: Option<super::resolution_lexical::RawReferenceLocalPathEvidence>,
+    ) -> Self;
+    fn into_reference_evidence(
+        self,
+    ) -> Result<Option<super::resolution_lexical::RawReferenceLocalPathEvidence>>;
+    fn reference_sites(rows: HashMap<i64, super::resolution_lexical::RawSiteRow>) -> Self;
+    fn into_reference_sites(self) -> Result<HashMap<i64, super::resolution_lexical::RawSiteRow>>;
+    fn reference_gaps(rows: Vec<(i64, i64, i64, i64)>) -> Self;
+    fn into_reference_gaps(self) -> Result<Vec<(i64, i64, i64, i64)>>;
+}
+impl PointReadRowsExt for PointReadRows {
+    fn reference_evidence(
+        rows: Option<super::resolution_lexical::RawReferenceLocalPathEvidence>,
+    ) -> Self {
+        point_read_rows(PointReadValue::ReferenceEvidence(rows))
+    }
+    fn into_reference_evidence(
+        self,
+    ) -> Result<Option<super::resolution_lexical::RawReferenceLocalPathEvidence>> {
+        match self.downcast_ref::<PointReadValue>() {
+            Some(PointReadValue::ReferenceEvidence(rows)) => Ok(rows.clone()),
+            _ => Err(StoreError::corrupt("foreign or mismatched point read rows")),
+        }
+    }
+    fn reference_sites(rows: HashMap<i64, super::resolution_lexical::RawSiteRow>) -> Self {
+        point_read_rows(PointReadValue::ReferenceSites(rows))
+    }
+    fn into_reference_sites(self) -> Result<HashMap<i64, super::resolution_lexical::RawSiteRow>> {
+        match self.downcast_ref::<PointReadValue>() {
+            Some(PointReadValue::ReferenceSites(rows)) => Ok(rows.clone()),
+            _ => Err(StoreError::corrupt("foreign or mismatched point read rows")),
+        }
+    }
+    fn reference_gaps(rows: Vec<(i64, i64, i64, i64)>) -> Self {
+        point_read_rows(PointReadValue::ReferenceGaps(rows))
+    }
+    fn into_reference_gaps(self) -> Result<Vec<(i64, i64, i64, i64)>> {
+        match self.downcast_ref::<PointReadValue>() {
+            Some(PointReadValue::ReferenceGaps(rows)) => Ok(rows.clone()),
+            _ => Err(StoreError::corrupt("foreign or mismatched point read rows")),
+        }
+    }
+}
+fn point_read_rows(value: PointReadValue) -> PointReadRows {
+    let bytes = value.retained_bytes()
+        + std::mem::size_of::<PointReadRows>()
+        + 2 * std::mem::size_of::<usize>();
+    PointReadRows::new(Arc::new(value), bytes)
+}
+
+/// Feed newly compiled paths through the writer in bounded chunks so the
+/// compiler never holds a whole publication's encoded paths at once.
+fn flush_context_paths(
+    writer: &mut super::resolution_stage::context::SelectedContextPathWriter<'_>,
+    pending: &mut Vec<(CandidatePathIdentity, PartialPath)>,
+) -> Result<bool> {
+    if pending.is_empty() {
+        return Ok(true);
+    }
+    if !writer.insert_batch(pending)? {
+        return Ok(false);
+    }
+    pending.clear();
+    Ok(true)
 }
 
 impl ReadySelectedResolution<'_, '_> {
@@ -2713,13 +3591,14 @@ impl ReadySelectedResolution<'_, '_> {
                 imports::IMPORT_REFERENCES_SQL,
                 self.point_read_connection(),
                 &mut || {
-                    Ok(read()?.map(|rows| PointReadRows(PointReadValue::ImportReferences(rows))))
+                    Ok(read()?.map(|rows| point_read_rows(PointReadValue::ImportReferences(rows))))
                 },
             )?
-            .map(|rows| match rows.0 {
-                PointReadValue::ImportReferences(rows) => rows,
-                _ => unreachable!("a point read key fixes its rows"),
-            }),
+            .map(|rows| match rows.downcast_ref::<PointReadValue>() {
+                Some(PointReadValue::ImportReferences(rows)) => Ok(rows.clone()),
+                _ => Err(StoreError::corrupt("foreign or mismatched point read rows")),
+            })
+            .transpose()?,
             None => read()?,
         };
         let Some(rows) = rows else {
@@ -2790,14 +3669,15 @@ impl ReadySelectedResolution<'_, '_> {
                     unshared = Some(rows);
                     return Ok(None);
                 }
-                Ok(Some(PointReadRows(PointReadValue::ImportBindings(rows))))
+                Ok(Some(point_read_rows(PointReadValue::ImportBindings(rows))))
             },
         )?;
         Ok(shared
-            .map(|rows| match rows.0 {
-                PointReadValue::ImportBindings(rows) => rows,
-                _ => unreachable!("a point read key fixes its rows"),
+            .map(|rows| match rows.downcast_ref::<PointReadValue>() {
+                Some(PointReadValue::ImportBindings(rows)) => Ok(rows.clone()),
+                _ => Err(StoreError::corrupt("foreign or mismatched point read rows")),
             })
+            .transpose()?
             .or(unshared))
     }
 }
@@ -2805,6 +3685,21 @@ impl ReadySelectedResolution<'_, '_> {
 #[cfg(test)]
 mod point_read_share_tests {
     use super::*;
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15556: Foreign request cache handles must return corruption rather than panic"
+    )]
+    fn point_read_foreign_rows_do_not_panic() {
+        let foreign = PointReadRows::new(Arc::new("foreign"), 0);
+        assert!(foreign.clone().into_reference_evidence().is_err());
+        assert!(foreign.clone().into_reference_sites().is_err());
+        assert!(foreign.into_reference_gaps().is_err());
+        assert!(
+            PointReadRows::reference_gaps(Vec::new())
+                .into_reference_sites()
+                .is_err()
+        );
+    }
     use brokk_bifrost_core::attribution::{AttributionFrame, ConnectionTag, enter_frame};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3035,6 +3930,10 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
         // Only descriptor references live until this one publication ends.
         // Compare full derivations, including completion, before SQL dedup.
         let mut derivations = HashMap::default();
+        let mut pending_paths: Vec<(
+            CandidatePathIdentity,
+            crate::analyzer::resolution::PartialPath,
+        )> = Vec::new();
         let names = self.shared_names();
         let token = super::resolution_stage::SelectedResolutionStage::new(self.inventory)
             .publish_context_paths(cancellation, |writer| {
@@ -3057,11 +3956,25 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
                         shared.insert(recipe.identity(&names));
                     }
                     (candidate, path).hash(&mut signature);
-                    let offered = match projection.published {
-                        Some(source) => writer.reuse(source, candidate)?,
-                        None => writer.insert(candidate, path)?,
-                    };
-                    if !offered { return Ok(false); }
+                    match projection.published {
+                        Some(source) => {
+                            if !writer.reuse(source, candidate)? {
+                                return Ok(false);
+                            }
+                        }
+                        None => {
+                            pending_paths.push((candidate, path.clone()));
+                            if pending_paths.len()
+                                >= super::resolution_stage::context::CONTEXT_PATH_CHUNK
+                                && !flush_context_paths(writer, &mut pending_paths)?
+                            {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if cancellation.is_cancelled() {
+                        return Ok(false);
+                    }
                 }
                 let mut package_derivations = HashMap::default();
                 for bridge in &package_bridges {
@@ -3076,11 +3989,25 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
                         }
                     shared.extend(bridge.shared_identities());
                     (candidate, &path).hash(&mut signature);
-                    let offered = match projection.published {
-                        Some(source) => writer.reuse(source, candidate)?,
-                        None => writer.insert(candidate, path)?,
-                    };
-                    if !offered { return Ok(false); }
+                    match projection.published {
+                        Some(source) => {
+                            if !writer.reuse(source, candidate)? {
+                                return Ok(false);
+                            }
+                        }
+                        None => {
+                            pending_paths.push((candidate, path.clone()));
+                            if pending_paths.len()
+                                >= super::resolution_stage::context::CONTEXT_PATH_CHUNK
+                                && !flush_context_paths(writer, &mut pending_paths)?
+                            {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if cancellation.is_cancelled() {
+                        return Ok(false);
+                    }
                 }
                 let mut go_import_derivations = HashMap::default();
                 for bridge in &go_import_bindings {
@@ -3095,9 +4022,19 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
                         }
                     shared.extend(bridge.shared_identities());
                     (candidate, &path).hash(&mut signature);
-                    if !writer.insert(candidate, &path)? {
+                    pending_paths.push((candidate, path));
+                    if pending_paths.len()
+                        >= super::resolution_stage::context::CONTEXT_PATH_CHUNK
+                        && !flush_context_paths(writer, &mut pending_paths)?
+                    {
                         return Ok(false);
                     }
+                    if cancellation.is_cancelled() {
+                        return Ok(false);
+                    }
+                }
+                if !flush_context_paths(writer, &mut pending_paths)? {
+                    return Ok(false);
                 }
                 Ok(true)
             })?;
@@ -3146,7 +4083,7 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
         context: SelectedResolutionContextInputs,
         cancellation: &CancellationToken,
         session: &ResolutionSession,
-    ) -> Result<SelectedFactOperationBlueprintConstruction> {
+    ) -> Result<ConcreteFactOperationBlueprintConstruction> {
         self.collect_blueprint_with_projection_memo(context, None, cancellation, session)
     }
 
@@ -3156,7 +4093,7 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
         memo: Option<&file_context::ContextBlueprintMemo>,
         cancellation: &CancellationToken,
         session: &ResolutionSession,
-    ) -> Result<SelectedFactOperationBlueprintConstruction> {
+    ) -> Result<ConcreteFactOperationBlueprintConstruction> {
         use crate::analyzer::resolution::SelectedContextPathPublicationOutcome;
         Ok(
             match self.publish_context_paths_with_projection_memo(
@@ -3166,14 +4103,14 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
                 session,
             )? {
                 SelectedContextPathPublicationOutcome::Ready(publication) => {
-                    SelectedFactOperationBlueprintConstruction::Ready(
+                    ConcreteFactOperationBlueprintConstruction::Ready(
                         SelectedFactOperationBlueprint::from_publication(publication)
                             .with_selected_demand_state(self.operation_demand_state),
                     )
                 }
                 SelectedContextPathPublicationOutcome::Cancelled {
                     contextual_reverse_inventory_completion,
-                } => SelectedFactOperationBlueprintConstruction::Cancelled {
+                } => ConcreteFactOperationBlueprintConstruction::Cancelled {
                     cancellation_completion: ResolutionCompletion::incomplete([
                         ResolutionIncompleteReason::Cancelled,
                     ]),
@@ -3336,24 +4273,72 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
         if cancellation.is_cancelled() || !session.observe_cancellation() {
             return Ok(ContextRegistrationOutcome::Cancelled);
         }
-        let mut rebaser = self.inventory.mount_rebaser().borrow_mut();
-        for &identity in cells.shared {
-            rebaser.register_shared_semantic(identity);
+        self.apply_context_registration(blueprint, cells)?;
+        Ok(ContextRegistrationOutcome::Ready)
+    }
+
+    /// Register a context without a resolution session. It validates and
+    /// registers exactly what the bounded entry does, but charges no work and
+    /// consults no session: a fresh session inherits the request's recorded
+    /// store failure (`ResolutionState::for_request`) and would refuse the
+    /// registration, while unbounded callers (for example the Python
+    /// hierarchy walk after a failed field-slot read) still register and run.
+    fn register_context(
+        &self,
+        blueprint: &SelectedFactOperationBlueprint,
+        cancellation: &CancellationToken,
+    ) -> Result<ContextRegistrationOutcome> {
+        if cancellation.is_cancelled()
+            || self
+                .validate_context_local_semantic_anchors(
+                    &self.lexical_source(),
+                    blueprint,
+                    cancellation,
+                )?
+                .is_none()
+            || cancellation.is_cancelled()
+        {
+            return Ok(ContextRegistrationOutcome::Cancelled);
         }
-        let names = self.inventory.shared_names();
+        self.apply_context_registration(
+            blueprint,
+            SelectedContextRegistrationCells {
+                shared: blueprint.shared_semantic_identities(),
+                boundaries: blueprint.boundary_nodes(),
+                gaps: blueprint.context_owned_gap_identities(),
+            },
+        )?;
+        Ok(ContextRegistrationOutcome::Ready)
+    }
+
+    /// Add the context overlay to the live rebaser. Gap digests are read
+    /// before the rebaser changes, so an error leaves it untouched.
+    fn apply_context_registration(
+        &self,
+        blueprint: &SelectedFactOperationBlueprint,
+        cells: SelectedContextRegistrationCells<'_>,
+    ) -> Result<()> {
+        // Context-local numbers follow encounter order. Register gaps in their
+        // canonical content order so a restored context cannot change the
+        // shared-name interner's order or the resulting publication.
         let mut gaps = cells
             .gaps
             .iter()
             .map(|&reason| Ok((blueprint.context_owned_semantic_digest(reason)?, reason)))
             .collect::<Result<Vec<_>>>()?;
         gaps.sort_unstable_by_key(|(digest, _)| *digest);
+        let names = self.inventory.shared_names();
+        let mut rebaser = self.inventory.mount_rebaser().borrow_mut();
+        for &identity in cells.shared {
+            rebaser.register_shared_semantic(identity);
+        }
         for (digest, reason) in gaps {
             rebaser.register_context_owned_semantic(reason, digest, &names);
         }
         for &node in cells.boundaries {
             rebaser.register_context_boundary(node);
         }
-        Ok(ContextRegistrationOutcome::Ready)
+        Ok(())
     }
 }
 
@@ -3433,7 +4418,7 @@ struct SelectedExternalProviderState {
     jvm_inventory_refusal: Option<crate::analyzer::semantic_model::FamilyOpen>,
 }
 
-pub struct ReadySelectedResolution<'store, 'input> {
+pub struct ReadySelectedResolution<'store: 'input, 'input> {
     jvm_inventory_generation: std::cell::RefCell<super::jvm_external_publication::PublicationClock>,
     includes_jvm_language: bool,
     store: &'store AnalyzerStore,
@@ -3448,6 +4433,8 @@ pub struct ReadySelectedResolution<'store, 'input> {
     selected_read_cache: Rc<super::selected_read::SelectedReadCache>,
     // One borrowed analyzer wrapper, owned only for this operation's lifetime.
     rust_macro_invocation_services: Option<Arc<dyn SelectedAnalyzerServices + 'input>>,
+    rust_deref_models: Option<services::RustDerefModelCapability<'input>>,
+    language_call_context: Option<services::SelectedLanguageCallContextCapability<'input>>,
     read_reuse: Option<&'input dyn ReadReuseRefusal>,
     /// Captured request authority, including an explicit captured absence.
     model_authority: Option<Arc<dyn SelectedModelAuthority + Send + Sync>>,
@@ -3460,12 +4447,22 @@ pub struct ReadySelectedResolution<'store, 'input> {
     /// visibility. Built empty when the request opens and dropped when it
     /// returns, so nothing here outlives the query; the retained preparation
     /// beside it never sees these answers.
-    macro_walk: RefCell<SelectedTextualMacroWalkMemo>,
+    macro_walk: SelectedTextualMacroWalkCache,
     // Private, owner-budgeted immutable rows; cleared between crate stages.
     macro_inputs: SelectedMacroInputRows,
     /// The current crate stage's `rust_crate_point_export.sql` answers.
     /// `None` outside a crate stage; see `rust_crate_rows::CrateExportMemo`.
     crate_rows: RefCell<Option<rust_crate_rows::CrateRowMemo>>,
+    /// Per-request memo of whether a selected Rust summary has any persisted
+    /// `unresolved_import` / `unresolved_reexport` gap rows (#14999). Dropped
+    /// with this operation so clean summaries skip `CONSULTED_UNRESOLVED_IMPORT_GAPS`
+    /// after one covering-index seek in both point queries and crate stages.
+    rust_summary_has_unresolved_import_gaps: RefCell<ExactReadMemo<i64, bool>>,
+    /// Request-local set of `InconsistentPrecedence` semantic identities decoded
+    /// from Rust crate-binding / import inventory gaps (#14999), distinguishing
+    /// consulted import-precedence conflicts from non-import ambiguities such as
+    /// trait-method E0034 without altering `Ambiguous` status or diagnostics.
+    rust_import_precedence_conflicts: RefCell<HashSet<SemanticId>>,
     /// The numbers this request's selected contexts mint for the identities
     /// they invent: a crate gap reason, an open-inventory reason, a bridge's
     /// path and its tail.
@@ -3501,6 +4498,7 @@ pub struct ReadySelectedResolution<'store, 'input> {
     /// Per-module Python reads every forward operation of this request shares.
     /// Dropped with the operation.
     python_module_reads: python_demand::PythonModuleReads,
+    python_mutation_memo: Rc<python_members::operations::PythonMutationMemo>,
     /// Exact lexical answers shared for this request in every language.
     /// These entries are dropped with the operation, never retained or pooled.
     operation_candidate_cache: std::rc::Rc<UnconditionalCandidateCache>,
@@ -3525,12 +4523,6 @@ pub struct ReadySelectedResolution<'store, 'input> {
     /// Authoritative source snapshots are reused only within this request.
     public_diagnostic_sites: RefCell<ExactReadMemo<(i64, u32), Option<i64>>>,
     obligation_site_ranges: RefCell<ObligationSiteRangeMemo>,
-    /// Captured lazily by the first optional diagnostic read. Ready is created
-    /// for one selected operation and dropped with its request; this view is
-    /// never part of a retained reader or query preparation. Named Rust point
-    /// locators share the same immutable overlays.
-    optional_diagnostic_overlays:
-        OnceCell<Option<Arc<brokk_bifrost_core::analyzer::project::PinnedSourceOverlayView>>>,
     // Bounded request input memo; never transferred to a retained reader.
     optional_diagnostic_sources: OptionalDiagnosticSources,
     // A separate private region preserves authoritative Project reads: an
@@ -3623,46 +4615,712 @@ impl<'store> ReadySelectedResolution<'store, '_> {
 /// `prepare_selected_macro_reference_overlay` makes (once through
 /// `match_selected_textual_macro`, once directly) asks the identical question.
 ///
-/// It is bounded by the files one request's walks reach, which for a point
-/// request is the caller and the module ancestry above it. A whole-workspace
-/// request reaches more, so a crate stage clears it
-/// (`clear_selected_macro_walk_answers`): the answers are keyed by file and
-/// carry each file's whole usage facts, and nothing outside the walk refers to
-/// them, so dropping them at a stage boundary can only cost a reread. The
-/// macro overlay beside it cannot be dropped the same way, because it
-/// registers identities that outlive it; the lane document has that
-/// measurement.
+/// Immutable answers are retained in the selected owner's shared byte budget.
+/// A borrow checks out the single memo, invalidates and settles its old charge,
+/// then re-admits its actual completed weight. Eviction drops every map and fact
+/// allocation; no strong memo handle remains outside the region between borrows.
+type SelectedTextualMacroAnswers =
+    HashMap<(String, PathBuf, usize), RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>>;
+
+type SelectedOriginTextualMacroAnswers = HashMap<
+    (PathBuf, bool, (String, PathBuf, usize)),
+    RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>,
+>;
+
+type SelectedMacroWalkAncestry = HashMap<String, Vec<Option<(PathBuf, usize)>>>;
+
 #[derive(Default)]
 struct SelectedTextualMacroWalkMemo {
-    /// What the module walk itself answered for `(name, file, position)`.
+    // Maintained at the mutation producers, including allocated table capacity.
+    allocated_bytes: usize,
+    /// What the module walk answered for `(origin, subtree_only, (name, file, position))`.
     ///
     /// Only answers from a walk that broke no import cycle are recorded: a
     /// cyclic walk's answer depends on where it entered the cycle, so it is
     /// not a property of the question alone.
-    visible: HashMap<
-        (String, PathBuf, usize),
-        RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>,
-    >,
-    /// What `select_textual_macro_definition` answered for the same key, the
-    /// imported-macro fallback included.
-    selected: HashMap<
-        (String, PathBuf, usize),
-        RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>,
-    >,
+    visible: SelectedOriginTextualMacroAnswers,
+    /// Direct `(name, file, position)` answers, imported-macro fallback
+    /// included. Here the ancestry origin is always the queried file itself.
+    selected: SelectedTextualMacroAnswers,
+    /// Prelude proofs depend on the selected file and prelude owner, not the
+    /// invocation offset or macro name.
+    prelude: HashMap<(PathBuf, &'static str), bool>,
     /// The usage facts of every file the walk has read. Shared rather than
     /// cloned because a file's facts carry every identifier occurrence in it
     /// and the walk reads the caller's once per invocation.
-    sources: HashMap<PathBuf, Option<std::rc::Rc<RustUsageFacts>>>,
+    sources: HashMap<PathBuf, Option<Arc<SelectedMacroUsageFacts>>>,
     // Overlay/import consumers need import targets as well as module inputs.
     // Clear these with the crate-stage module walk, just as before projection.
-    overlay_sources: HashMap<PathBuf, Option<std::rc::Rc<RustUsageFacts>>>,
-    /// The parents of every file an ancestry read has reached, keyed by the
-    /// file's workspace-relative path: the file that declares or includes it
-    /// and the byte at which it does. A file's parents do not depend on the
-    /// macro name or the position asked about, and one read
-    /// (`MACRO_WALK_ANCESTRY`) returns them for the file and every ancestor at
-    /// once, so each file's parents cost the request at most one statement.
-    parents: HashMap<String, Vec<(PathBuf, usize)>>,
+    overlay_sources: HashMap<PathBuf, Option<Arc<SelectedMacroUsageFacts>>>,
+    /// Complete ancestry snapshots keyed by their direct seed. Paths reached
+    /// recursively only describe that seed's summaries, not every placement of
+    /// the reached file. Visible answers retain the same origin distinction.
+    parents: HashMap<String, SelectedMacroWalkAncestry>,
+}
+
+// Context ranges are laminar. Equal starts put enclosing scopes first.
+#[derive(Clone, Default)]
+pub(super) struct TextualHazardIndex {
+    scopes: Vec<TextualHazardScope>,
+}
+#[derive(Clone)]
+struct TextualHazardScope {
+    start: usize,
+    end: usize,
+    parent: Option<usize>,
+    minimum: i64,
+}
+impl brokk_bifrost_core::retention_budget::RetainedBytes for TextualHazardIndex {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + brokk_bifrost_core::hash::allocated_vec_slot_bytes(&self.scopes)
+    }
+}
+impl TextualHazardIndex {
+    fn new(mut hazards: Vec<(usize, usize, i64)>) -> Self {
+        hazards
+            .sort_unstable_by_key(|&(start, end, hazard)| (start, std::cmp::Reverse(end), hazard));
+        let mut scopes: Vec<TextualHazardScope> = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
+        for (start, end, hazard) in hazards {
+            debug_assert!(start <= end);
+            if let Some(last) = scopes.last_mut()
+                && (last.start, last.end) == (start, end)
+            {
+                last.minimum = last.minimum.min(hazard);
+                continue;
+            }
+            while let Some(&parent) = stack.last() {
+                if scopes[parent].end >= end {
+                    break;
+                }
+                debug_assert!(scopes[parent].end <= start, "crossing context ranges");
+                stack.pop();
+            }
+            debug_assert!(stack.last().is_none_or(|&parent| {
+                scopes[parent].start <= start && end <= scopes[parent].end
+            }));
+            let index = scopes.len();
+            scopes.push(TextualHazardScope {
+                start,
+                end,
+                parent: stack.last().copied(),
+                minimum: hazard,
+            });
+            stack.push(index);
+        }
+        Self { scopes }
+    }
+
+    fn visible(&self, position: usize, root: Option<(usize, usize)>) -> bool {
+        // An adjacent scope starting here can hide the root from the ancestor
+        // walk even though the root's end is inclusive for this lookup.
+        if let Some((start, end)) = root
+            && position == end
+            && let Ok(index) = self
+                .scopes
+                .binary_search_by_key(&(start, std::cmp::Reverse(end)), |scope| {
+                    (scope.start, std::cmp::Reverse(scope.end))
+                })
+            && self.scopes[index].minimum < position as i64
+        {
+            return true;
+        }
+        let mut current = self
+            .scopes
+            .partition_point(|scope| scope.start <= position)
+            .checked_sub(1);
+        while let Some(index) = current {
+            let scope = &self.scopes[index];
+            if (position < scope.end
+                || (position == scope.end && root == Some((scope.start, scope.end))))
+                && scope.minimum < position as i64
+            {
+                return true;
+            }
+            current = scope.parent;
+        }
+        false
+    }
+}
+
+#[test]
+fn textual_hazard_index_matches_laminar_scan() {
+    let hazards = vec![
+        (0, 100, 90),
+        (0, 80, 60),
+        (0, 20, 4),
+        (0, 20, 8),
+        (5, 10, 6),
+        (20, 40, 22),
+        (40, 60, 45),
+        (70, 75, 71),
+        (100, 110, 101),
+    ];
+    let index = TextualHazardIndex::new(hazards.clone());
+    for root in [None, Some((0, 20)), Some((0, 100)), Some((100, 110))] {
+        for position in 0..=111 {
+            let expected = hazards.iter().any(|&(start, end, hazard)| {
+                start <= position
+                    && (position < end || (position == end && root == Some((start, end))))
+                    && hazard < position as i64
+            });
+            assert_eq!(
+                index.visible(position, root),
+                expected,
+                "{position} {root:?}"
+            );
+        }
+    }
+    assert!(!TextualHazardIndex::default().visible(10, None));
+}
+
+/// Immutable usage facts weigh their owned buffers once when loaded. Re-admitting
+/// a growing walk must not scan every identifier in every reached file again.
+struct SelectedMacroUsageFacts {
+    facts: RustUsageFacts,
+    // Direct canonical declaration attributes. Legacy imports_macros flags
+    // describe an export chain to the file root, not local textual imports.
+    module_macro_use: Vec<(
+        SourceDeclarationId,
+        Option<brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition>,
+    )>,
+    textual_hazards: Arc<brokk_bifrost_core::retention_budget::Accounted<TextualHazardIndex>>,
+    allocated_bytes: usize,
+}
+impl SelectedMacroUsageFacts {
+    fn new(
+        facts: RustUsageFacts,
+        module_macro_use: Vec<(
+            SourceDeclarationId,
+            Option<brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition>,
+        )>,
+    ) -> Arc<Self> {
+        let allocated_bytes = facts.allocated_retained_bytes()
+            + brokk_bifrost_core::hash::allocated_vec_slot_bytes(&module_macro_use)
+            + module_macro_use
+                .iter()
+                .filter_map(|(_, condition)| condition.as_ref())
+                .map(|condition| condition.allocated_retained_bytes())
+                .sum::<usize>();
+        Arc::new(Self {
+            facts,
+            module_macro_use,
+            textual_hazards: Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                TextualHazardIndex::default(),
+            )),
+            allocated_bytes,
+        })
+    }
+
+    fn read(
+        facts: RustUsageFacts,
+        inventory: &SelectedResolutionMountInventory<'_>,
+        conn: &rusqlite::Connection,
+        file: &Path,
+        charge: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<Arc<Self>> {
+        // These rows belong to the same selected source capsule and dependency
+        // closure as the other walk facts. invocation_identity records that
+        // closure's RustUnitInputs before the walk, including overlay inputs.
+        charge(1)?;
+        // A plain `mod x;` is also a `macro_use` module when the root of the
+        // file it mounts says so (`#![macro_use]`, #15837). That root is in the
+        // child's selected blob, so it is read here, in this file's one
+        // statement, through the same selected placement the child lookup
+        // uses. `RustMacroUseForm` is the one predicate; a `Possible` root
+        // (`cfg_attr`) has no known activation.
+        //
+        // The child placement is read from the surface relation the summary
+        // publisher writes (`rust_unit_summaries::placement_impl` and the
+        // staged walk); the historical `rust_resolution_unit_summary_placement_attributes`
+        // table stays in the schema but is no longer written, so a read of it
+        // sees every plain `mod x;` as a non-`macro_use` mount.
+        let sql = format!(
+            "SELECT declaration.declaration_id, declaration.macro_use, property.cfg_condition,
+                    CASE WHEN declaration.body_occurrence_id IS NULL THEN
+                      COALESCE((SELECT MAX({child_form})
+                                FROM source_rust_module_routes AS route
+                                JOIN source_rust_module_scopes AS owner
+                                  ON owner.blob_id=route.blob_id AND owner.ordinal=route.scope_ordinal
+                                CROSS JOIN selected_rust_container_placements AS parent
+                                  ON parent.mount_ordinal=mount.mount_ordinal
+                                 AND parent.module_declaration IS owner.declaration_id
+                                CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS child
+                                  ON child.summary_id=parent.summary_id
+                                 AND child.container_path=parent.container_path || '::' || declaration.module_name
+                                 AND child.source_kind='declared'
+                                 AND NOT EXISTS (SELECT 1 FROM temp.selected_rust_unplaced_placements AS unplaced
+                                                 WHERE unplaced.summary_id=child.summary_id
+                                                   AND unplaced.container_path=child.container_path
+                                                   AND unplaced.member_ordinal=child.member_ordinal)
+                                CROSS JOIN main.resolution_unit_summary_members AS child_member
+                                  ON child_member.summary_id=child.summary_id
+                                 AND child_member.member_ordinal=child.member_ordinal
+                                WHERE route.blob_id=declaration.blob_id
+                                  AND route.declaration_id=declaration.declaration_id), 0)
+                    ELSE 0 END
+             FROM temp.selected_resolution_mounts mount
+             JOIN source_rust_module_declarations declaration ON declaration.blob_id=mount.blob_id
+             LEFT JOIN source_rust_declaration_properties property
+               ON property.blob_id=declaration.blob_id AND property.declaration_id=declaration.declaration_id
+             WHERE mount.storage_language='rust' AND mount.persisted_relative_path=?1
+             ORDER BY declaration.declaration_id",
+            child_form = super::resolution_selection::root_macro_use_form_sql(
+                "(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=child_member.summary_id AND attachment.member_ordinal=child_member.member_ordinal)"
+            )
+        );
+        let mut statement = conn.prepare_cached(&sql)?;
+        let mut rows = statement.query([selected_path_key(file)])?;
+        let mut module_macro_use = Vec::new();
+        while let Some(row) = rows.next()? {
+            charge(0)?;
+            let code = row.get::<_, i64>(3)?;
+            let child_root = RustMacroUseForm::from_code(code).ok_or_else(|| {
+                StoreError::corrupt(format!("invalid Rust macro_use form code {code}"))
+            })?;
+            let condition = if row.get::<_, bool>(1)? || child_root == RustMacroUseForm::Yes {
+                Some(match row.get::<_, Option<String>>(2)? {
+                    Some(encoded) => {
+                        brokk_bifrost_core::analyzer::rust_facts::decode_rust_cfg_condition(
+                            &encoded,
+                        )
+                        .ok_or_else(|| {
+                            StoreError::corrupt(format!(
+                                "invalid module cfg condition: {encoded:?}"
+                            ))
+                        })?
+                    }
+                    None => brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition::Unknown,
+                })
+            } else if child_root == RustMacroUseForm::Possible {
+                Some(brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition::Unknown)
+            } else {
+                None
+            };
+            module_macro_use.push((SourceDeclarationId::new(row.get(0)?), condition));
+        }
+        charge(0)?;
+        let textual_hazards = Self::read_textual_hazards(inventory, conn, file, charge)?;
+        let mut shared = Self::new(facts, module_macro_use);
+        let owned = Arc::get_mut(&mut shared).expect("new walk facts are uniquely owned");
+        owned.textual_hazards = textual_hazards;
+        Ok(shared)
+    }
+
+    fn read_textual_hazards(
+        inventory: &SelectedResolutionMountInventory<'_>,
+        conn: &rusqlite::Connection,
+        file: &Path,
+        charge: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<Arc<brokk_bifrost_core::retention_budget::Accounted<TextualHazardIndex>>> {
+        charge(1)?;
+        let blob: i64 = conn.prepare_cached(
+            "SELECT blob_id FROM temp.selected_resolution_mounts WHERE storage_language='rust' AND persisted_relative_path=?1")?.query_row(
+            [selected_path_key(file)], |row| row.get(0),
+        )?;
+        charge(1)?;
+        // The caller records RustFileUnits and every RustUnitInputs question
+        // before this read on every invocation, including hits. The SQL itself
+        // records no additional read keys. Blob ids identify immutable facts.
+        let region = inventory.textual_hazards.get_or_init(|| {
+            inventory
+                .retention_budget()
+                .region("store.textual-hazards", Some(8))
+        });
+        if let Some(cached) = region.get(&blob) {
+            charge(0)?;
+            return Ok(Arc::clone(cached.arc()));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        TEXTUAL_HAZARD_QUERY_COUNT.with(|count| count.set(count.get() + 1));
+        let rows = conn
+            .prepare_cached(rust_textual_macro::HAZARDS_SQL)?
+            .query_map([blob], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        charge(0)?;
+        let index = Arc::new(
+            brokk_bifrost_core::retention_budget::Accounted::charged_required(
+                inventory.retention_budget(),
+                TextualHazardIndex::new(rows),
+            ),
+        );
+        drop(region.insert(
+            blob,
+            brokk_bifrost_core::retention_budget::SharedAllocation::new(Arc::clone(&index)),
+        ));
+        Ok(index)
+    }
+
+    fn macro_use_condition(
+        &self,
+        declaration: SourceDeclarationId,
+    ) -> Option<Option<&brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition>> {
+        self.module_macro_use
+            .binary_search_by_key(&declaration, |(declaration, _)| *declaration)
+            .ok()
+            .map(|index| self.module_macro_use[index].1.as_ref())
+    }
+}
+impl std::ops::Deref for SelectedMacroUsageFacts {
+    type Target = RustUsageFacts;
+    fn deref(&self) -> &Self::Target {
+        &self.facts
+    }
+}
+
+#[derive(Default)]
+struct SelectedTextualMacroWalkCache {
+    active: std::cell::Cell<bool>,
+    working: RefCell<SelectedTextualMacroWalkMemo>,
+    retained: std::cell::OnceCell<BudgetRegion<u8, SelectedTextualMacroWalkSlot>>,
+}
+
+struct SelectedTextualMacroWalkSlot(std::sync::Mutex<Option<SelectedTextualMacroWalkMemo>>);
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for SelectedTextualMacroWalkSlot {
+    fn retained_bytes(&self) -> usize {
+        let memo = self.0.lock().expect("selected macro memo poisoned");
+        std::mem::size_of_val(self) + memo.as_ref().map_or(0, |m| m.allocated_bytes)
+    }
+}
+
+impl SelectedTextualMacroWalkMemo {
+    fn path_bytes(path: &PathBuf) -> usize {
+        brokk_bifrost_core::allocation_size::allocation_size(path.capacity())
+    }
+    fn answer_bytes(
+        key: &(String, PathBuf, usize),
+        value: &RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>,
+    ) -> usize {
+        brokk_bifrost_core::allocation_size::allocation_size(key.0.capacity())
+            + Self::path_bytes(&key.1)
+            + match value {
+                RustMacroDefinitionOutcome::Resolved((path, _)) => Self::path_bytes(path),
+                _ => 0,
+            }
+    }
+    fn visible_answer_bytes(
+        key: &(PathBuf, bool, (String, PathBuf, usize)),
+        value: &RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>,
+    ) -> usize {
+        Self::path_bytes(&key.0) + Self::answer_bytes(&key.2, value)
+    }
+    fn ancestry_bytes(origin: &String, ancestry: &SelectedMacroWalkAncestry) -> usize {
+        brokk_bifrost_core::allocation_size::allocation_size(origin.capacity())
+            + brokk_bifrost_core::hash::map_slot_bytes(ancestry)
+            + ancestry
+                .iter()
+                .map(|(file, parents)| Self::parent_bytes(file, parents))
+                .sum::<usize>()
+    }
+    fn source_bytes(path: &PathBuf, facts: &Option<Arc<SelectedMacroUsageFacts>>) -> usize {
+        Self::path_bytes(path)
+            + facts.as_ref().map_or(0, |facts| {
+                brokk_bifrost_core::allocation_size::allocation_size(
+                    2 * std::mem::size_of::<usize>()
+                        + std::mem::size_of::<SelectedMacroUsageFacts>(),
+                ) + facts.allocated_bytes
+            })
+    }
+    fn parent_bytes(file: &String, parents: &Vec<Option<(PathBuf, usize)>>) -> usize {
+        brokk_bifrost_core::allocation_size::allocation_size(file.capacity())
+            + brokk_bifrost_core::hash::allocated_vec_slot_bytes(parents)
+            + parents
+                .iter()
+                .flatten()
+                .map(|(path, _)| Self::path_bytes(path))
+                .sum::<usize>()
+    }
+    // Replace the key as well as the value so the retained capacity counted is
+    // the capacity actually owned by the map. Each mutation touches one entry;
+    // re-admission never scans all earlier invocation answers.
+    fn insert<K: Eq + std::hash::Hash, V>(
+        bytes: &mut usize,
+        map: &mut HashMap<K, V>,
+        key: K,
+        value: V,
+        heap_bytes: fn(&K, &V) -> usize,
+    ) {
+        let before_slots = brokk_bifrost_core::hash::map_slot_bytes(map);
+        if let Some((old_key, old_value)) = map.remove_entry(&key) {
+            *bytes -= heap_bytes(&old_key, &old_value);
+        }
+        *bytes += heap_bytes(&key, &value);
+        map.insert(key, value);
+        *bytes = *bytes - before_slots + brokk_bifrost_core::hash::map_slot_bytes(map);
+    }
+    fn insert_visible(
+        &mut self,
+        key: (PathBuf, bool, (String, PathBuf, usize)),
+        value: RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>,
+    ) {
+        Self::insert(
+            &mut self.allocated_bytes,
+            &mut self.visible,
+            key,
+            value,
+            Self::visible_answer_bytes,
+        );
+    }
+    fn insert_selected(
+        &mut self,
+        key: (String, PathBuf, usize),
+        value: RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>,
+    ) {
+        Self::insert(
+            &mut self.allocated_bytes,
+            &mut self.selected,
+            key,
+            value,
+            Self::answer_bytes,
+        );
+    }
+    fn insert_prelude(&mut self, key: (PathBuf, &'static str), value: bool) {
+        Self::insert(
+            &mut self.allocated_bytes,
+            &mut self.prelude,
+            key,
+            value,
+            |(path, _), _| Self::path_bytes(path),
+        );
+    }
+    fn insert_walk_source(&mut self, path: PathBuf, facts: Option<Arc<SelectedMacroUsageFacts>>) {
+        Self::insert(
+            &mut self.allocated_bytes,
+            &mut self.sources,
+            path,
+            facts,
+            Self::source_bytes,
+        );
+    }
+    fn insert_full_source(&mut self, path: PathBuf, facts: Option<Arc<SelectedMacroUsageFacts>>) {
+        let before_slots = brokk_bifrost_core::hash::map_slot_bytes(&self.sources);
+        if let Some((old_path, old_facts)) = self.sources.remove_entry(&path) {
+            self.allocated_bytes -= Self::source_bytes(&old_path, &old_facts);
+        }
+        self.allocated_bytes = self.allocated_bytes - before_slots
+            + brokk_bifrost_core::hash::map_slot_bytes(&self.sources);
+        Self::insert(
+            &mut self.allocated_bytes,
+            &mut self.overlay_sources,
+            path,
+            facts,
+            Self::source_bytes,
+        );
+    }
+    fn insert_parents(&mut self, file: String, parents: SelectedMacroWalkAncestry) {
+        if !self.parents.contains_key(&file) {
+            Self::insert(
+                &mut self.allocated_bytes,
+                &mut self.parents,
+                file,
+                parents,
+                Self::ancestry_bytes,
+            );
+        }
+    }
+}
+
+impl std::ops::Deref for SelectedTextualMacroWalkCache {
+    type Target = RefCell<SelectedTextualMacroWalkMemo>;
+    fn deref(&self) -> &Self::Target {
+        debug_assert!(self.active.get(), "macro memo requires an active borrow");
+        &self.working
+    }
+}
+
+impl SelectedTextualMacroWalkCache {
+    fn with_memo<T>(
+        &self,
+        budget: &RetentionBudget,
+        build: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if self.active.get() {
+            return build();
+        }
+        if let Some(region) = self.retained.get() {
+            let retained = region.get(&0);
+            region.invalidate(&0);
+            if let Some(retained) = retained {
+                *self.working.borrow_mut() = retained
+                    .0
+                    .lock()
+                    .expect("selected macro memo poisoned")
+                    .take()
+                    .unwrap_or_default();
+            }
+            // Remove the old registration and charge before any mutation.
+            region.run_pending_tasks();
+        }
+        self.active.set(true);
+        struct Borrow<'a>(&'a SelectedTextualMacroWalkCache);
+        impl Drop for Borrow<'_> {
+            fn drop(&mut self) {
+                self.0.active.set(false);
+                *self.0.working.borrow_mut() = SelectedTextualMacroWalkMemo::default();
+            }
+        }
+        let borrow = Borrow(self);
+        let result = build();
+        if result.is_ok() {
+            let memo = std::mem::take(&mut *self.working.borrow_mut());
+            if !memo.visible.is_empty()
+                || !memo.selected.is_empty()
+                || !memo.sources.is_empty()
+                || !memo.overlay_sources.is_empty()
+                || !memo.parents.is_empty()
+            {
+                let region = self
+                    .retained
+                    .get_or_init(|| budget.region("store.selected-textual-macro-walk", None));
+                // Refused values are request-owned: dropping the admission result
+                // releases them here, rather than hiding them beside the region.
+                drop(region.insert(
+                    0,
+                    SelectedTextualMacroWalkSlot(std::sync::Mutex::new(Some(memo))),
+                ));
+                region.run_pending_tasks();
+            }
+        }
+        drop(borrow);
+        result
+    }
+    fn clear(&self) {
+        assert!(!self.active.get(), "cannot clear an active macro walk");
+        *self.working.borrow_mut() = SelectedTextualMacroWalkMemo::default();
+        if let Some(region) = self.retained.get() {
+            region.invalidate_all();
+            region.run_pending_tasks();
+        }
+    }
+}
+impl Drop for SelectedTextualMacroWalkCache {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[cfg(test)]
+mod textual_macro_retention_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#14266: solve-wide textual macro facts retained all reached files outside the byte budget"
+    )]
+    fn textual_macro_memo_releases_evicted_and_refused_facts() {
+        // Growing and replacing one answer must update owned bytes without
+        // making later admissions revisit all previous invocation questions.
+        let mut memo = SelectedTextualMacroWalkMemo::default();
+        for index in 0..512 {
+            memo.insert_visible(
+                (
+                    PathBuf::from("src/lib.rs"),
+                    false,
+                    (format!("macro_{index}"), PathBuf::from("src/lib.rs"), index),
+                ),
+                RustMacroDefinitionOutcome::Missing {
+                    hazard_visible: false,
+                },
+            );
+        }
+        memo.insert_visible(
+            (
+                PathBuf::from("src/lib.rs"),
+                false,
+                ("macro_0".to_owned(), PathBuf::from("src/lib.rs"), 0),
+            ),
+            RustMacroDefinitionOutcome::Resolved((
+                PathBuf::from("src/definitions.rs"),
+                SourceDeclarationId::new(1),
+            )),
+        );
+        let expected = brokk_bifrost_core::hash::map_slot_bytes(&memo.visible)
+            + memo
+                .visible
+                .iter()
+                .map(|(key, value)| SelectedTextualMacroWalkMemo::visible_answer_bytes(key, value))
+                .sum::<usize>();
+        assert_eq!(memo.allocated_bytes, expected);
+        memo.insert_walk_source(PathBuf::from("src/lib.rs"), None);
+        memo.insert_full_source(PathBuf::from("src/lib.rs"), None);
+        assert_eq!(
+            memo.allocated_bytes,
+            expected
+                + brokk_bifrost_core::hash::map_slot_bytes(&memo.sources)
+                + brokk_bifrost_core::hash::map_slot_bytes(&memo.overlay_sources)
+                + memo
+                    .overlay_sources
+                    .iter()
+                    .map(|(path, facts)| SelectedTextualMacroWalkMemo::source_bytes(path, facts))
+                    .sum::<usize>()
+        );
+
+        let budget = RetentionBudget::for_test_capacity(2 * 1024 * 1024);
+        let cache = SelectedTextualMacroWalkCache::default();
+        let mut facts = RustUsageFacts::default();
+        facts.identifier_occurrences.reserve(32_768);
+        let facts = SelectedMacroUsageFacts::new(facts, Vec::new());
+        let weak = Arc::downgrade(&facts);
+        cache
+            .with_memo(&budget, || {
+                cache
+                    .borrow_mut()
+                    .insert_walk_source(PathBuf::from("src/lib.rs"), Some(facts));
+                Ok(())
+            })
+            .unwrap();
+        assert!(weak.upgrade().is_some());
+        assert!(
+            budget.accounted_bytes()
+                >= 32_768
+                    * std::mem::size_of::<
+                        brokk_bifrost_core::analyzer::rust_facts::RustIdentifierOccurrence,
+                    >() as u64
+        );
+        cache
+            .with_memo(&budget, || {
+                assert!(cache.borrow().sources.contains_key(Path::new("src/lib.rs")));
+                // The previous region registration and charge are settled before mutation.
+                assert_eq!(budget.accounted_bytes(), 0);
+                Ok(())
+            })
+            .unwrap();
+        let competing = budget.region::<u8, Vec<u8>>("textual-macro-pressure", None);
+        drop(competing.insert(0, vec![0; 1536 * 1024]));
+        budget.run_pending_tasks();
+        assert!(weak.upgrade().is_none());
+        cache
+            .with_memo(&budget, || {
+                assert!(cache.borrow().sources.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        competing.invalidate_all();
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), 0);
+
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cache = SelectedTextualMacroWalkCache::default();
+        let facts = SelectedMacroUsageFacts::new(RustUsageFacts::default(), Vec::new());
+        let weak = Arc::downgrade(&facts);
+        cache
+            .with_memo(&budget, || {
+                cache
+                    .borrow_mut()
+                    .insert_full_source(PathBuf::from("src/lib.rs"), Some(facts));
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "refused admission must release the actual facts"
+        );
+        assert!(cache.working.borrow().overlay_sources.is_empty());
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
 }
 
 impl std::ops::Deref for ReadySelectedResolution<'_, '_> {
@@ -3721,7 +5379,10 @@ impl<'store> ReadySelectedResolution<'store, '_> {
             Language::CSharp,
             snapshot,
             &handle.input_digest,
-            self.inventory.connection(),
+            &super::pinned_reads::ConnectionPinnedSelectionReads(&super::CountedConnection {
+                conn: self.inventory.connection(),
+                failures: &self.store.selected_failure_counter,
+            }),
         ) == ConfigurationCertificate::Certified)
             .then_some(super::csharp_compilation::CertifiedCSharpHandle(
                 handle.clone(),
@@ -3775,7 +5436,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
 
     pub(super) fn model_authority(&self) -> Option<Arc<dyn SelectedModelAuthority + Send + Sync>> {
         if let (Some(analyzer), Some(authority)) = (self.analyzer, &self.model_authority) {
-            analyzer.record_model_authority_read(authority.active_model_set_hash());
+            analyzer.record_model_authority_read(authority.active_model_set_hash(), true);
         }
         self.model_authority.clone()
     }
@@ -3874,6 +5535,11 @@ impl<'store> ReadySelectedResolution<'store, '_> {
         match reader {
             Ok(Some(reader)) => {
                 if let Some(shared) = reader.inventory_clock {
+                    let shared = super::jvm_external_publication::clock_minter()
+                        .unwrap::<super::jvm_external_publication::JvmInventoryPublicationClock>(
+                            &shared,
+                        )
+                        .expect("JvmInventoryReadClock is only issued by brokk-bifrost-store");
                     let span = shared.snapshot();
                     assert_eq!(
                         reader.inventory_generation,
@@ -4269,7 +5935,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
             .and_then(|authority| authority.active_models());
         let selected_read_models = if let Some(authority) = authority.as_ref() {
             Some(match authority.active_models() {
-                Some(models) => SelectedClassificationModels::Active(models),
+                Some(models) => SelectedClassificationModels::Active(models, Some(true)),
                 None => SelectedClassificationModels::Absent(None),
             })
         } else {
@@ -4344,15 +6010,50 @@ pub fn take_rebaser_identities_at_handback_for_test() -> [usize; 4] {
     REBASER_IDENTITIES_AT_HANDBACK.with(std::cell::Cell::take)
 }
 
-// Suite workers can prepare frontiers on different threads from their harness.
+/// A count of frontier-requesting operations dropped without reporting macro
+/// retention, owned by the thread that opened the operations' store.
+///
+/// Libtest and nextest run each test on its own thread, and a test opens its
+/// stores there, so the count belongs to that test even when other tests share
+/// the process (#16949). Operations may run on worker threads; they count
+/// against their store, not their own thread. A harness that opens stores on
+/// threads it spawns hands each one its counter with [`Self::adopt_for_test`].
 #[cfg(any(test, feature = "test-support"))]
-static PENDING_MACRO_FRONTIER_DROPS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct PendingMacroFrontierDrops(Arc<std::sync::atomic::AtomicUsize>);
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static PENDING_MACRO_FRONTIER_DROPS: std::cell::RefCell<PendingMacroFrontierDrops> =
+        std::cell::RefCell::default();
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl PendingMacroFrontierDrops {
+    /// The calling thread's counter, which stores opened on it count into.
+    pub fn current_for_test() -> Self {
+        PENDING_MACRO_FRONTIER_DROPS.with(|counter| counter.borrow().clone())
+    }
+
+    /// Make stores opened on the calling thread from now on count into `self`.
+    pub fn adopt_for_test(self) {
+        PENDING_MACRO_FRONTIER_DROPS.with(|counter| *counter.borrow_mut() = self);
+    }
+
+    fn record(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Takes the count for stores opened on the calling thread (or on threads
+/// that adopted its counter); see [`PendingMacroFrontierDrops`].
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn take_pending_macro_frontier_drops_for_test() -> usize {
-    PENDING_MACRO_FRONTIER_DROPS.swap(0, std::sync::atomic::Ordering::Relaxed)
+    PendingMacroFrontierDrops::current_for_test()
+        .0
+        .swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Drop for ReadySelectedResolution<'_, '_> {
@@ -4365,7 +6066,7 @@ impl Drop for ReadySelectedResolution<'_, '_> {
         if self.first_macro_frontier_request_seen.get()
             && self.macro_retention.get() == MacroRetention::Pending
         {
-            PENDING_MACRO_FRONTIER_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.store.pending_macro_frontier_drops.record();
         }
         debug_assert_eq!(
             Rc::strong_count(&self.inventory),
@@ -4484,21 +6185,18 @@ impl SelectedMacroCapsule {
     /// macro rows at all, which is why a missing reader is an assertion here
     /// rather than an outcome each caller below would have to interpret.
     #[doc(hidden)]
-    pub fn macro_rows(&self) -> &'static dyn SelectedMacroSourceRows {
-        let language = self.mount.semantic_language();
-        crate::analyzer::store::store_language_support_for_hook(
-            language,
+    pub fn macro_rows(&self) -> Result<&'static dyn SelectedMacroSourceRows> {
+        let handle = crate::analyzer::store::store_language_support_for_hook(
+            self.mount.semantic_language(),
             "selected_macro_source_rows",
         )
-        .expect("every selected mount's language has registered support")
-        .selected_macro_source_rows()
-        .unwrap_or_else(|| {
-            panic!(
-                "a selected macro capsule is minted only for a language that publishes \
-                     macro rows: {language:?} for {}",
-                self.mount.persisted_relative_path()
-            )
-        })
+        .and_then(|support| support.selected_macro_source_rows())
+        .ok_or_else(|| StoreError::corrupt("missing selected macro source rows"))?;
+        Ok(handle
+            .as_any()
+            .downcast_ref::<StoreMacroSourceRows>()
+            .ok_or_else(|| StoreError::corrupt("foreign selected macro source rows"))?
+            .0)
     }
 }
 
@@ -4560,47 +6258,8 @@ pub trait SelectedMacroSourceRows: Send + Sync {
     ) -> Result<brokk_bifrost_rust::macro_matcher::RustMacroItemContainer>;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
-pub struct SelectedResolutionOperationMount {
-    #[doc(hidden)]
-    pub ordinal: SelectedResolutionMountOrdinal,
-    #[doc(hidden)]
-    pub storage_language: String,
-    #[doc(hidden)]
-    pub persisted_relative_path: String,
-    #[doc(hidden)]
-    pub semantic_language: Language,
-    #[doc(hidden)]
-    pub fragment: BindingFragmentId,
-}
-
-impl SelectedResolutionOperationMount {
-    #[doc(hidden)]
-    pub const fn ordinal(&self) -> SelectedResolutionMountOrdinal {
-        self.ordinal
-    }
-
-    #[doc(hidden)]
-    pub fn storage_language(&self) -> &str {
-        &self.storage_language
-    }
-
-    #[doc(hidden)]
-    pub fn persisted_relative_path(&self) -> &str {
-        &self.persisted_relative_path
-    }
-
-    #[doc(hidden)]
-    pub const fn semantic_language(&self) -> Language {
-        self.semantic_language
-    }
-
-    #[doc(hidden)]
-    pub const fn fragment(&self) -> BindingFragmentId {
-        self.fragment
-    }
-}
+pub use brokk_bifrost_resolution::operation::SelectedResolutionOperationMount;
 
 /// The selection's spelling of one workspace-relative path.
 ///
@@ -5054,13 +6713,19 @@ impl<'store, 'input> SelectedResolutionOperationOpenOutcome<'store, 'input> {
 /// Non-clone selected owner retained for one query lifetime. A Rust definition
 /// batch may use it for several bounded point requests.
 #[doc(hidden)]
-pub struct SelectedResolutionOperation<'store, 'input> {
+pub struct SelectedResolutionOperation<'store: 'input, 'input> {
     _rust_nesting_guard: RustSelectedNestingGuard,
     captured_input: CapturedSelectedResolutionInput<'input>,
-    macro_frontier_reads: Option<Box<dyn SelectedMacroFrontierReads + 'input>>,
+    macro_frontier_reads: Option<Arc<dyn SelectedMacroFrontierReads + 'input>>,
+    /// Key of the single certified macro-frontier transition currently staged
+    /// on this operation (retained restore or certified cold build). Cleared on
+    /// any uncertified macro-frontier write or overlay reset so cross-operation
+    /// request memos never reuse import answers built on an uncertified frontier.
+    certified_macro_frontier_key: RefCell<Option<MacroFrontKey>>,
     #[doc(hidden)]
     pub ready: ReadySelectedResolution<'store, 'input>,
     enumerated_mounts: OnceCell<Vec<SelectedResolutionOperationMount>>,
+    has_inactive_rust_placements: OnceCell<bool>,
     rust_overlay_root_routes: OnceCell<Option<rust_reverse_rows::OverlayRootCoverage>>,
     rust_rename_root_routes: OnceCell<rust_reverse_rows::RenameRootCoverage>,
     /// The selected Go publication per (context, source role), read once per
@@ -5125,6 +6790,7 @@ pub struct SelectedResolutionOperation<'store, 'input> {
         ExactReadMemo<jvm_context::JvmPackageTargetKey, Arc<[jvm_context::JvmImportTarget]>>,
     >,
     jvm_package_presence_memo: RefCell<jvm_context::JvmPackagePresenceMemo>,
+    jvm_model_selection: std::cell::OnceCell<Option<(String, [u8; 32], bool)>>,
     jvm_declared_type_memo: RefCell<jvm_context::JvmDeclaredTypeMemo>,
     jvm_declared_owner_memo: RefCell<jvm_context::JvmDeclaredOwnerMemo>,
     jvm_declaration_package_memo: RefCell<jvm_context::JvmDeclarationPackageMemo>,
@@ -5234,7 +6900,13 @@ pub fn take_nested_rust_selected_operation_opens_for_test() -> usize {
     NESTED_RUST_SELECTED_OPERATION_OPENS.with(|count| count.replace(0))
 }
 
-struct RustSelectedNestingGuard(bool);
+struct RustSelectedNestingGuard {
+    rust: bool,
+    active: bool,
+    owner: std::thread::ThreadId,
+    // The counter belongs to the owner's thread, including during unwinding.
+    _thread: std::marker::PhantomData<Rc<()>>,
+}
 
 impl RustSelectedNestingGuard {
     fn new(rust: bool) -> Self {
@@ -5250,7 +6922,25 @@ impl RustSelectedNestingGuard {
                 open.set(depth + 1);
             });
         }
-        Self(rust)
+        Self {
+            rust,
+            active: rust,
+            owner: std::thread::current().id(),
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    fn deactivate(&mut self) {
+        assert_eq!(self.owner, std::thread::current().id());
+        if std::mem::take(&mut self.active) {
+            OPEN_RUST_SELECTED_OPERATIONS.with(|open| {
+                assert!(
+                    open.get() > 0,
+                    "selected Rust operation activation balances"
+                );
+                open.set(open.get() - 1);
+            });
+        }
     }
 }
 
@@ -5291,7 +6981,7 @@ impl RetainedRustOperationFrame {
     {
         assert!(
             input
-                .languages
+                .languages()
                 .iter()
                 .any(|language| language.storage_language() == "rust")
         );
@@ -5315,29 +7005,111 @@ impl Drop for RetainedRustOperationFrame {
 
 impl Drop for RustSelectedNestingGuard {
     fn drop(&mut self) {
-        if self.0 {
-            OPEN_RUST_SELECTED_OPERATIONS.with(|open| open.set(open.get() - 1));
-        }
+        self.deactivate();
     }
 }
 
 impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
     /// A retained operation is active only while it lends its selection.
+    /// Repeated calls on an already-released operation are idempotent.
     #[doc(hidden)]
     pub fn release_rust_operation_activity(&mut self) {
-        assert!(self._rust_nesting_guard.0);
-        self._rust_nesting_guard = RustSelectedNestingGuard(false);
+        assert!(self._rust_nesting_guard.rust);
+        self._rust_nesting_guard.deactivate();
+    }
+
+    /// Prune accumulated per-call read/demand memos on a long-lived dormant
+    /// operation once they exceed bounded high-water marks, while preserving
+    /// the open SQLite inventory, prepared statements, and canonical identity
+    /// numbering. Prevents unbounded per-thread heap growth across large
+    /// interprocedural solves.
+    #[doc(hidden)]
+    pub fn prune_dormant_operation_memos(&mut self) {
+        const DORMANT_DEMAND_ROOTS_CAP: usize = 256;
+        const DORMANT_MEMO_ENTRIES_CAP: usize = 512;
+        const DORMANT_MEMO_BYTES_CAP: usize = 2 * 1024 * 1024;
+        self.ready
+            .operation_demand_state
+            .prune_if_over(DORMANT_DEMAND_ROOTS_CAP);
+        self.ready
+            .selected_read_cache
+            .prune_if_over(DORMANT_MEMO_BYTES_CAP);
+        if Rc::strong_count(&self.ready.operation_candidate_cache) == 1
+            && self
+                .ready
+                .operation_candidate_cache
+                .exceeds_bounds(DORMANT_MEMO_ENTRIES_CAP, DORMANT_MEMO_BYTES_CAP)
+        {
+            self.ready.operation_candidate_cache =
+                Rc::new(UnconditionalCandidateCache::for_operation());
+        }
+        if Rc::strong_count(&self.ready.boundary_candidate_read_memo) == 1 {
+            let over = {
+                let memo = self.ready.boundary_candidate_read_memo.borrow();
+                memo.len() > DORMANT_MEMO_ENTRIES_CAP
+                    || memo.weighed_bytes() > DORMANT_MEMO_BYTES_CAP
+            };
+            if over {
+                self.ready.boundary_candidate_read_memo = Rc::new(RefCell::default());
+            }
+        }
+        if Rc::strong_count(&self.ready.point_read_memos) == 1 {
+            let over = {
+                let refs = self.ready.point_read_memos.reference_evidence.borrow();
+                let candidates = self.ready.point_read_memos.candidate_paths.borrow();
+                let imports = self.ready.point_read_memos.import_references.borrow();
+                refs.len() + candidates.len() + imports.len() > DORMANT_MEMO_ENTRIES_CAP
+                    || refs.weighed_bytes() + candidates.weighed_bytes() + imports.weighed_bytes()
+                        > DORMANT_MEMO_BYTES_CAP
+            };
+            if over {
+                self.ready.point_read_memos = Rc::new(SelectedPointReadMemos::default());
+            }
+        }
+        if self.ready.root_import_inventories.get_mut().len() > DORMANT_MEMO_ENTRIES_CAP {
+            *self.ready.root_import_inventories.get_mut() = Default::default();
+        }
+        if self.ready.persisted_gap_frontiers.get_mut().len() > DORMANT_MEMO_ENTRIES_CAP {
+            *self.ready.persisted_gap_frontiers.get_mut() = Default::default();
+        }
+        if self.ready.unexpanded_item_macro_gaps.get_mut().len() > DORMANT_MEMO_ENTRIES_CAP {
+            *self.ready.unexpanded_item_macro_gaps.get_mut() = Default::default();
+        }
+        if self.ready.public_diagnostic_sites.get_mut().len() > DORMANT_MEMO_ENTRIES_CAP {
+            *self.ready.public_diagnostic_sites.get_mut() = Default::default();
+        }
+        if self.ready.obligation_site_ranges.get_mut().len() > DORMANT_MEMO_ENTRIES_CAP {
+            *self.ready.obligation_site_ranges.get_mut() = Default::default();
+        }
+        if self.ready.inventory.macro_surface_equality.borrow().len() > DORMANT_DEMAND_ROOTS_CAP {
+            let mut map = self.ready.inventory.macro_surface_equality.borrow_mut();
+            map.clear();
+            map.shrink_to_fit();
+        }
     }
 
     #[doc(hidden)]
     pub fn enter_retained_rust_operation_frame(&self) -> RetainedRustOperationFrame {
+        assert_eq!(self._rust_nesting_guard.owner, std::thread::current().id());
         assert!(
             self.captured_input
-                .languages
+                .languages()
                 .iter()
                 .any(|language| language.storage_language() == "rust")
         );
         RetainedRustOperationFrame::enter()
+    }
+
+    /// A short-lived operation already owns its activation. Only a retained
+    /// operation whose activity was released needs a frame guard around a
+    /// borrowed read or resolution call.
+    #[doc(hidden)]
+    pub fn enter_retained_rust_operation_frame_if_released(
+        &self,
+    ) -> Option<RetainedRustOperationFrame> {
+        assert_eq!(self._rust_nesting_guard.owner, std::thread::current().id());
+        (self._rust_nesting_guard.rust && !self._rust_nesting_guard.active)
+            .then(|| self.enter_retained_rust_operation_frame())
     }
 
     /// Roll back request-local Go products after shared memo admission rejects
@@ -5414,7 +7186,8 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
     ) -> Self {
         assert!(self.ready.rust_macro_invocation_services.is_none());
         let services: Arc<dyn SelectedAnalyzerServices> = services.into();
-        self.captured_input.rust_macro_invocation_services = Some(services.clone());
+        self.captured_input
+            .set_rust_macro_invocation_services(services.clone());
         self.ready.rust_macro_invocation_services = Some(services);
         // Opaque selected-read receipts belong to the previous recorder.
         // Recompute them under the newly installed attribution owner.
@@ -5427,8 +7200,20 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
         mut self,
         reads: Box<dyn SelectedMacroFrontierReads + 'input>,
     ) -> Self {
-        self.macro_frontier_reads = Some(reads);
+        self.macro_frontier_reads = Some(reads.into());
         self
+    }
+
+    /// Let this operation's parallel workers use its receipt channel. Only an
+    /// operation whose workers confirm independent whole-blob partitions opts
+    /// in; other worker pools keep opening operations without one.
+    #[doc(hidden)]
+    pub fn share_macro_frontier_reads_with_workers(&mut self) {
+        let reads = self
+            .macro_frontier_reads
+            .clone()
+            .expect("workers share a channel the operation already holds");
+        self.captured_input.set_macro_frontier_reads(reads);
     }
 
     /// Report the downstream consumer for legacy would-drop diagnostics.
@@ -5977,21 +7762,6 @@ pub enum SelectedRustContextOutcome {
     Cancelled,
 }
 
-/// A Rust context built for named files, with the crates that compile them.
-///
-/// A forward request binds only inside the dependency closure of its own
-/// crates, and it installs that scope before it collects its blueprint. The
-/// crates are read while the context is built, so the caller that installs the
-/// scope takes them from here instead of asking the crate rows again.
-#[doc(hidden)]
-pub enum SelectedRustFileContextOutcome {
-    Ready {
-        context: Box<SelectedResolutionContextSet>,
-        crate_keys: Vec<[u8; 32]>,
-    },
-    Cancelled,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct SelectedRustImportBridge {
     source_file: std::path::PathBuf,
@@ -6049,21 +7819,6 @@ pub(crate) enum SelectedRustCallerContextOutcome {
     Unavailable,
     Cancelled,
 }
-
-#[allow(clippy::large_enum_variant)]
-#[doc(hidden)]
-pub enum SelectedRustCallerReferenceOutcome<T = ()> {
-    Operation(
-        SelectedResolutionOperationOutcome<
-            SelectedResolutionLocated<Vec<SelectedRustReferenceAnswer<T>>>,
-        >,
-    ),
-    UnsupportedCallerProfile,
-}
-
-/// One located answer set per requested site, in request order.
-pub type LocatedRustReferenceAnswers<T> =
-    Vec<SelectedResolutionLocated<Vec<SelectedRustReferenceAnswer<T>>>>;
 
 /// The same answer for several sites of one caller, in request order.
 pub(crate) enum SelectedRustCallerReferencesOutcome<T = ()> {
@@ -6149,13 +7904,6 @@ pub enum SelectedRustDefinitionProjection {
     Cancelled,
 }
 
-#[doc(hidden)]
-pub enum SelectedRustSourceDefinitionProjection {
-    Complete(Vec<(SemanticId, SelectedRustSourceDefinition)>),
-    Unavailable(super::resolution_selection::MissingDefinitionReason),
-    Cancelled,
-}
-
 /// Certify only a selected target file whose exact content identity is known.
 pub fn unprojected_definition_reason(
     mounts: SelectedMountTable<'_, '_>,
@@ -6203,193 +7951,9 @@ pub fn unprojected_rows_reason(
 }
 
 #[doc(hidden)]
-pub enum SelectedRustSourceDefinition {
-    /// Nominal identity and the selected source declaration's own range.
-    /// Generated items without an authored declaration site carry `None`.
-    Unit(CodeUnit, Option<Range>),
-    Lexical(LexicalDefinition),
-    /// A resolved target that is an entry of the language's fixed universe
-    /// table: `i64` in a Rust type position, which the request interns as a
-    /// shared name. It belongs to no file, so no source declaration projects
-    /// it, and that is a fact about the target rather than a question this
-    /// projection could not answer. One such target must not withdraw the
-    /// answer of every sibling target in its batch. The usage graph's nodes
-    /// are `CodeUnit`s, so such a target is out of the graph exactly as a
-    /// lexical binder is, and the definition path publishes no name for it.
-    UniverseEntry,
-    /// A definition whose source declaration the parser recorded but published
-    /// no `CodeUnit` for, and which is no lexical binder either.
-    ///
-    /// The usage graph's nodes are `CodeUnit`s, so such a definition is out of
-    /// the graph exactly as a lexical binding is; every other Rust route
-    /// answers it with the `MissingDefinitionUnit` unavailability it already
-    /// publishes for a resolved target with no nominal unit. It is never an
-    /// error: the resolver resolved, and the projection target simply does not
-    /// exist in the `CodeUnit` model.
-    ///
-    /// On tract at `26edc98ea` 173 of 72,451 persisted definition semantics
-    /// are in this class, in 38 of 958 fragment interiors. The shapes are
-    /// associated items of an `impl` whose self type is not a declarable path
-    /// (`impl Output for usize`, `impl PartialEq for dyn Lut`,
-    /// `impl AttrScalarType for &'a str`), items inside a macro invocation's
-    /// token tree, and a second item declared under a different `cfg`.
-    ///
-    /// A macro overlay's own definition is a fourth shape and the reason the
-    /// range is optional. A staged producer publishes lexical declarations and
-    /// nothing else -- `resolution_capsule_declarations` takes exactly the
-    /// lexical binder kinds, and a capsule has no definition-to-unit crosswalk
-    /// at all, because the items an expansion introduces are not in the host
-    /// blob's `code_units` -- so a generated item is in neither vocabulary by
-    /// construction. The one exception is an item the crate declared for a
-    /// cross-file passthrough invocation: the stage records the name range of
-    /// each capsule definition at admission, and replay's declaration at that
-    /// range carries the item's `CodeUnit` (`selected_macro_item_unit`).
-    WithoutUnit {
-        source_file: ProjectFile,
-        declaration_range: Option<Range>,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedRustDefinitionSemanticOutcome {
-    Found(SemanticId),
-    Missing,
-    Cancelled,
-}
-
-#[doc(hidden)]
 pub enum SelectedRustDefinitionSemanticMapOutcome {
     Ready(HashMap<CodeUnit, SemanticId>),
     Cancelled,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedRustBindingDefinitionOutcome {
-    Found(SelectedRustBindingDefinition),
-    Missing,
-    Cancelled,
-}
-
-#[doc(hidden)]
-pub enum SelectedRustBindingDefinitionUnitsOutcome {
-    Ready(BTreeMap<SelectedRustBindingDefinition, CodeUnit>),
-    Cancelled,
-}
-
-/// Where one selected member target was found, in the presentation vocabulary.
-///
-/// Declared beside the answer that carries it: the point route is its only
-/// producer and the native definition adapter its only reader.
-#[doc(hidden)]
-pub struct SelectedRustMemberAttribution {
-    /// The receiver identity actually searched, after built-in dereferences.
-    #[doc(hidden)]
-    pub receiver: SemanticId,
-    #[doc(hidden)]
-    pub receiver_kind: Option<rust_facts::RustDeclarationKind>,
-    #[doc(hidden)]
-    pub receiver_is_intrinsic: bool,
-    #[doc(hidden)]
-    pub target: SemanticId,
-    #[doc(hidden)]
-    pub owner: CodeUnit,
-    #[doc(hidden)]
-    pub reach: SelectedRustMemberReach,
-    #[doc(hidden)]
-    pub receiver_form:
-        Option<brokk_bifrost_core::analyzer::resolution_facts::ResolutionCallableReceiverForm>,
-    #[doc(hidden)]
-    pub receiver_user_deref_steps: Option<u8>,
-    #[doc(hidden)]
-    pub written_reference_depth: Option<u8>,
-}
-
-/// The typed producer frontier for one gap retained by this Rust lookup.
-/// Explicit macro invocations are checked by their native gap site; an
-/// attribute frontier is the generated-item or scope/binder gap that does not
-/// join an invocation input.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedRustGapFrontierKind {
-    ExplicitMacroInvocation,
-    GeneratedItemSurface,
-    UnsupportedScopeOrBinder,
-    Other,
-}
-
-impl SelectedRustGapFrontierKind {
-    #[doc(hidden)]
-    pub const fn is_attribute_macro_frontier(self) -> bool {
-        matches!(
-            self,
-            Self::GeneratedItemSurface | Self::UnsupportedScopeOrBinder
-        )
-    }
-
-    #[doc(hidden)]
-    pub const fn evidence_name(self) -> &'static str {
-        match self {
-            Self::ExplicitMacroInvocation => "explicit_macro_invocation",
-            Self::GeneratedItemSurface => "GeneratedItemSurface",
-            Self::UnsupportedScopeOrBinder => "UnsupportedScopeOrBinder",
-            Self::Other => "other",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedRustGapFrontier {
-    #[doc(hidden)]
-    pub semantic: SemanticId,
-    #[doc(hidden)]
-    pub kind: SelectedRustGapFrontierKind,
-}
-
-/// How the Rust member lookup got from the qualifier's own type to the owner.
-#[doc(hidden)]
-pub enum SelectedRustMemberReach {
-    /// The qualifier's own type declares the member. `declared_by_trait_implementation`
-    /// says whether the declaration sits in an `impl Trait for Type` block,
-    /// which is what makes a direct find a trait dispatch rather than an
-    /// inherent one. Read from the member's contract references, the rows the
-    /// producer writes for exactly those declarations.
-    Direct {
-        declared_by_trait_implementation: bool,
-    },
-    /// The owner is a trait `implementor`, the qualifier's own type,
-    /// implements, and the member is the trait's own declaration.
-    Hierarchy {
-        owner_path: Vec<CodeUnit>,
-        implementation_hop: bool,
-    },
-}
-
-/// A selected macro gap tied to its producer-recorded invocation, so an
-/// activated model can account for that exact expansion without parsing a
-/// diagnostic string or discharging unrelated incomplete bindings.
-#[derive(Clone, Debug)]
-#[doc(hidden)]
-pub struct SelectedRustMacroExpansionGap {
-    #[doc(hidden)]
-    pub semantic: SemanticId,
-    #[doc(hidden)]
-    pub anchor: Option<SelectedRustMacroAnchor>,
-    #[doc(hidden)]
-    pub macro_name: String,
-    #[doc(hidden)]
-    pub private_module_route: bool,
-}
-
-/// Source coordinates available only when invocation facts are persisted.
-#[derive(Clone, Debug)]
-#[doc(hidden)]
-pub struct SelectedRustMacroAnchor {
-    pub relative_path: String,
-    pub start_byte: usize,
-    pub end_byte: usize,
 }
 
 /// Whether a Rust reference that reached a block-local item is decided.
@@ -6418,131 +7982,7 @@ pub struct SelectedRustMacroAnchor {
 /// answer that also reached a workspace definition, or that carries a
 /// boundary or any other reason kind, keeps its incompleteness.
 #[doc(hidden)]
-pub fn rust_block_local_binding_is_decided(
-    definitions: &[CodeUnit],
-    lexical: &[LexicalDefinition],
-    completion: &ResolutionCompletion,
-) -> bool {
-    definitions.is_empty()
-        && matches!(lexical, [definition]
-            if matches!(definition.kind,
-                brokk_bifrost_core::analyzer::model::DeclarationKind::BlockLocalItem
-                    | brokk_bifrost_core::analyzer::model::DeclarationKind::BlockLocalType))
-        && matches!(completion, ResolutionCompletion::Incomplete(reasons)
-        if reasons.iter().all(|reason| matches!(
-            reason,
-            crate::analyzer::resolution::ResolutionIncompleteReason::UnsupportedSemantic(_) | crate::analyzer::resolution::ResolutionIncompleteReason::ReceiverSubclassObligation(_)
-        )))
-}
-
-#[doc(hidden)]
-pub struct SelectedRustReferenceAnswer<T = ()> {
-    /// The `UnsupportedSemantic` reasons of the binding's completion whose
-    /// minting site declared them snapshot-determined
-    /// ([`ReasonDeterminism::Snapshot`]). An `UnsupportedSemantic` outside this
-    /// list is not known to be a snapshot fact (#11510).
-    #[doc(hidden)]
-    pub snapshot_stops: Vec<SemanticId>,
-    /// The typed origin of each stored gap the binding's completion names,
-    /// sorted by identity. The completion itself stays bare; the definition
-    /// lookup attaches these with `ResolutionCompletion::with_gap_origins`
-    /// where its evidence leaves for the consumer.
-    #[doc(hidden)]
-    pub gap_origins: Vec<(SemanticId, crate::analyzer::resolution::LoweringGapOrigin)>,
-    /// Per-raw-reason provenance from the original held fact operation.
-    /// Diagnostic evidence only; it cannot authorize a target or close a gap.
-    #[doc(hidden)]
-    pub call_target_reasons: Vec<native_units::SelectedCallReason>,
-    #[doc(hidden)]
-    pub macro_expansion_gaps: Vec<SelectedRustMacroExpansionGap>,
-    #[doc(hidden)]
-    pub generated_surface_gaps: Vec<SemanticId>,
-    #[doc(hidden)]
-    pub retained_gap_frontiers: Vec<SelectedRustGapFrontier>,
-    #[doc(hidden)]
-    pub enumeration: Option<(ProjectFile, ResolutionCompletion)>,
-    #[doc(hidden)]
-    pub inventory_details: Vec<String>,
-    /// Shared assembly retains raw named facts. Explicit standalone point
-    /// exits decorate them before publication; call scans use only
-    /// `call_target_reasons` with their admitted-source renderer.
-    /// The stable name and evidence of each named reason the binding's
-    /// completion carries (`SelectedContextIdentities::named_semantic`), so a
-    /// reply can say which dead end an incomplete answer stopped at.
-    #[doc(hidden)]
-    pub named_reasons: SelectedNamedReasons,
-    #[doc(hidden)]
-    pub resolution: FactResolutionAnswer,
-    #[doc(hidden)]
-    pub definitions: Vec<CodeUnit>,
-    #[doc(hidden)]
-    pub definition_sites: Vec<(CodeUnit, Option<Range>)>,
-    #[doc(hidden)]
-    pub lexical_definitions: Vec<LexicalDefinition>,
-    /// The name each of the binding's own targets projects to, in the order
-    /// `project_rust_source_definitions` returned them. A diagnostic that
-    /// names a semantic can spell it when it is one of these; the presentation
-    /// vocabularies below deliberately drop the semantic each row came from.
-    #[doc(hidden)]
-    pub definition_names: Vec<(SemanticId, String)>,
-    #[doc(hidden)]
-    pub diagnostic_identities: Vec<(SemanticId, String)>,
-    /// Original structured import paths for external-boundary reasons.
-    #[doc(hidden)]
-    pub boundary_import_names: Vec<String>,
-    /// Structured `(owner_segments, imported_name)` pairs for non-glob,
-    /// non-`extern crate` external-dependency import boundaries.
-    #[doc(hidden)]
-    pub boundary_import_witnesses: Vec<(Vec<String>, String)>,
-    /// Member attribution for the targets the member lookup itself selected.
-    /// A target reached lexically or through a module route has no row.
-    #[doc(hidden)]
-    pub member_attributions: Vec<SelectedRustMemberAttribution>,
-    #[doc(hidden)]
-    pub projection: T,
-}
-
-impl<T> SelectedRustReferenceAnswer<T> {
-    #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        boundary_import_names: Vec<String>,
-        macro_expansion_gaps: Vec<SelectedRustMacroExpansionGap>,
-        generated_surface_gaps: Vec<SemanticId>,
-        retained_gap_frontiers: Vec<SelectedRustGapFrontier>,
-        enumeration: Option<(ProjectFile, ResolutionCompletion)>,
-        inventory_details: Vec<String>,
-        named_reasons: SelectedNamedReasons,
-        resolution: FactResolutionAnswer,
-        definitions: Vec<CodeUnit>,
-        lexical_definitions: Vec<LexicalDefinition>,
-        definition_names: Vec<(SemanticId, String)>,
-        member_attributions: Vec<SelectedRustMemberAttribution>,
-        projection: T,
-    ) -> Self {
-        Self {
-            snapshot_stops: Vec::new(),
-            gap_origins: Vec::new(),
-            call_target_reasons: Vec::new(),
-            boundary_import_names,
-            boundary_import_witnesses: Vec::new(),
-            macro_expansion_gaps,
-            generated_surface_gaps,
-            retained_gap_frontiers,
-            enumeration,
-            inventory_details,
-            named_reasons,
-            resolution,
-            definitions,
-            definition_sites: Vec::new(),
-            lexical_definitions,
-            definition_names,
-            diagnostic_identities: Vec::new(),
-            member_attributions,
-            projection,
-        }
-    }
-}
+pub use brokk_bifrost_resolution::operation::rust::rust_block_local_binding_is_decided;
 
 /// The vocabularies a point route publishes one projected Rust definition
 /// batch as.
@@ -6606,171 +8046,6 @@ fn split_projected_rust_definitions(
         lexical,
         names,
     })
-}
-
-#[doc(hidden)]
-pub struct SelectedRustTypeProjection {
-    #[doc(hidden)]
-    pub diagnostic_identities: Vec<(SemanticId, String)>,
-    #[doc(hidden)]
-    pub named_reasons: Vec<(&'static str, String)>,
-    #[doc(hidden)]
-    pub nominal_types: Vec<(SemanticId, SelectedRustSourceDefinition)>,
-    #[doc(hidden)]
-    pub intrinsic_types: Box<[crate::analyzer::resolution::FactIntrinsicTypeDescriptor]>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedReferenceSourceSite {
-    reference: SemanticId,
-    file: ProjectFile,
-    metadata: Option<FactReferenceSiteMetadata>,
-    enclosing: Option<Option<CodeUnit>>,
-}
-
-impl SelectedReferenceSourceSite {
-    #[doc(hidden)]
-    pub const fn reference(&self) -> SemanticId {
-        self.reference
-    }
-
-    #[doc(hidden)]
-    pub fn file(&self) -> &ProjectFile {
-        &self.file
-    }
-
-    #[doc(hidden)]
-    pub const fn metadata(&self) -> Option<FactReferenceSiteMetadata> {
-        self.metadata
-    }
-
-    /// The producer-owned enclosing declaration after parser-unit projection.
-    ///
-    /// `None` means ownership is unknown or was not requested. `Some(None)`
-    /// means the reference has no enclosing unit -- the file root owns it, or
-    /// its enclosing declaration is one the parser publishes no `CodeUnit` for,
-    /// such as a block-local `fn`. `Some(Some(_))` is one exact declaration.
-    #[doc(hidden)]
-    pub fn enclosing(&self) -> Option<Option<&CodeUnit>> {
-        self.enclosing.as_ref().map(Option::as_ref)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedReferenceSearchAnswer {
-    #[doc(hidden)]
-    pub answer: ReferenceSearchAnswer,
-    #[doc(hidden)]
-    pub source_sites: Box<[SelectedReferenceSourceSite]>,
-}
-
-impl SelectedReferenceSearchAnswer {
-    #[doc(hidden)]
-    pub fn answer(&self) -> &ReferenceSearchAnswer {
-        &self.answer
-    }
-
-    #[doc(hidden)]
-    pub fn references(&self) -> &[SemanticId] {
-        self.answer.references()
-    }
-
-    #[doc(hidden)]
-    pub fn completion(&self) -> &ResolutionCompletion {
-        self.answer.completion()
-    }
-
-    #[doc(hidden)]
-    pub fn source_sites(&self) -> &[SelectedReferenceSourceSite] {
-        &self.source_sites
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedRustBindingSite {
-    #[doc(hidden)]
-    pub file: ProjectFile,
-    #[doc(hidden)]
-    pub metadata: Option<FactReferenceSiteMetadata>,
-    #[doc(hidden)]
-    pub owner: SelectedRustBindingOwner,
-    #[doc(hidden)]
-    pub definitions: Box<[SelectedRustBindingDefinition]>,
-    #[doc(hidden)]
-    pub completion: ResolutionCompletion,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedRustBindingOwner {
-    Unknown,
-    FileRoot,
-    Definition(CodeUnit),
-    Unavailable,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[doc(hidden)]
-pub enum SelectedRustBindingDefinition {
-    Stable(SemanticId),
-}
-
-impl SelectedRustBindingSite {
-    #[doc(hidden)]
-    pub fn file(&self) -> &ProjectFile {
-        &self.file
-    }
-
-    #[doc(hidden)]
-    pub const fn metadata(&self) -> Option<FactReferenceSiteMetadata> {
-        self.metadata
-    }
-
-    #[doc(hidden)]
-    pub const fn owner(&self) -> &SelectedRustBindingOwner {
-        &self.owner
-    }
-
-    #[doc(hidden)]
-    pub fn definitions(&self) -> &[SelectedRustBindingDefinition] {
-        &self.definitions
-    }
-
-    #[doc(hidden)]
-    pub const fn completion(&self) -> &ResolutionCompletion {
-        &self.completion
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedRustBindingWorld {
-    #[doc(hidden)]
-    pub target: SelectedRustBindingDefinition,
-    #[doc(hidden)]
-    pub sites: Box<[SelectedRustBindingSite]>,
-    #[doc(hidden)]
-    pub completion: ResolutionCompletion,
-}
-
-impl SelectedRustBindingWorld {
-    #[doc(hidden)]
-    pub const fn target(&self) -> &SelectedRustBindingDefinition {
-        &self.target
-    }
-
-    #[doc(hidden)]
-    pub fn sites(&self) -> &[SelectedRustBindingSite] {
-        &self.sites
-    }
-
-    #[doc(hidden)]
-    pub const fn completion(&self) -> &ResolutionCompletion {
-        &self.completion
-    }
 }
 
 impl<'store> SelectedResolutionOperation<'store, '_> {
@@ -7134,8 +8409,8 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         };
 
         assert_eq!(host.semantic_language(), Language::Rust);
-        assert_eq!(host.blob_oid(), key.host_content_oid);
-        assert_eq!(host.producer_epoch(), key.producer_epoch);
+        assert_eq!(host.blob_oid(), key.host_content_oid());
+        assert_eq!(host.producer_epoch(), key.producer_epoch());
         assert_eq!(host.fragment_id(), dense.identities().fragment());
         let Some(prepared) = prepare_resolution_capsule(
             key,
@@ -7247,101 +8522,63 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         Ok(facts)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn selected_rust_usage_facts_shared(
         &self,
         file: &Path,
         cancellation: &CancellationToken,
-    ) -> Result<Option<Rc<RustUsageFacts>>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        if let Some(facts) = self
-            .ready
+    ) -> Result<Option<Arc<SelectedMacroUsageFacts>>> {
+        let _snapshot = self.ready.inventory.source_fact_read_lease()?;
+        super::with_source_read_snapshot(self.ready.inventory.connection(), || {
+            self.ready
             .macro_walk
-            .borrow()
-            .overlay_sources
-            .get(file)
-            .cloned()
-        {
-            return Ok(facts);
-        }
-        let facts = self.selected_rust_usage_facts(file, cancellation)?;
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let facts = facts.map(Rc::new);
-        let mut memo = self.ready.macro_walk.borrow_mut();
-        memo.sources.remove(file);
-        memo.overlay_sources
-            .insert(file.to_path_buf(), facts.clone());
-        Ok(facts)
+            .with_memo(self.ready.store.retention_budget(), || {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                if let Some(facts) = self
+                    .ready
+                    .macro_walk
+                    .borrow()
+                    .overlay_sources
+                    .get(file)
+                    .cloned()
+                {
+                    return Ok(facts);
+                }
+                let facts = self.selected_rust_usage_facts(file, cancellation)?;
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let facts = facts.map(|facts| SelectedMacroUsageFacts::read(
+                    facts, &self.ready.inventory, self.ready.inventory.connection(), file, &mut |count| {
+                        if !cancellation.is_cancelled() && brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+                            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements, count,
+                        ) { Ok(()) } else { Err(StoreError::cancelled("selected module attributes read cancelled")) }
+                    },
+                )).transpose()?;
+                let mut memo = self.ready.macro_walk.borrow_mut();
+                memo.insert_full_source(file.to_path_buf(), facts.clone());
+                Ok(facts)
+            })
+        })
     }
 
-    /// Only route/include inputs, shared with this operation's module walks.
-    ///
-    /// The module walk reads the caller's facts once per macro invocation in
-    /// it and every module it climbs through once per invocation as well. On
-    /// tract that was 60,450 executions of the three usage-fact statements in
-    /// one 40-request arm. The result of the read belongs to the request, so
-    /// the request holds it.
-    fn selected_rust_module_walk_facts_shared(
-        &self,
-        file: &Path,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<std::rc::Rc<RustUsageFacts>>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        // A previously loaded full bundle contains the same immutable walk
-        // projection, so there is no reason to hydrate it a second time.
-        if let Some(facts) = self
-            .ready
-            .macro_walk
-            .borrow()
-            .overlay_sources
-            .get(file)
-            .cloned()
-        {
-            return Ok(facts);
-        }
-        let recorded = self.ready.macro_walk.borrow().sources.get(file).cloned();
-        if let Some(shared) = recorded {
-            return Ok(shared);
-        }
-        let facts = self.read_selected_rust_module_walk_facts(file, cancellation)?;
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let shared = facts.map(std::rc::Rc::new);
-        self.ready
-            .macro_walk
-            .borrow_mut()
-            .sources
-            .insert(file.to_path_buf(), shared.clone());
-        Ok(shared)
-    }
-
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn read_selected_rust_module_walk_facts(
         &self,
         file: &Path,
         cancellation: &CancellationToken,
-    ) -> Result<Option<RustUsageFacts>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let Some(mount) = self
-            .ready
-            .inventory
-            .mount_record_for_path("rust", &selected_path_key(file))?
-        else {
-            return Ok(None);
-        };
-        super::read_rust_module_walk_facts(
-            self.ready.inventory.connection(),
-            &super::BlobKey::unvaried(mount.blob_oid(), "rust"),
-        )
-        .map(Some)
+    ) -> Result<Option<Arc<SelectedMacroUsageFacts>>> {
+        self.ready
+            .macro_walk
+            .with_memo(self.ready.store.retention_budget(), || {
+                rust_textual_macro::Lookup::new(
+                    &self.ready.inventory,
+                    &self.ready.macro_walk,
+                    &mut |_| true,
+                )
+                .read_selected_rust_module_walk_facts(file, cancellation)
+            })
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -7352,6 +8589,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         cancellation: &CancellationToken,
     ) -> Result<Option<RustUsageFacts>> {
         self.read_selected_rust_module_walk_facts(file, cancellation)
+            .map(|facts| facts.map(|facts| facts.facts.clone()))
     }
 
     /// Replay a parent-module textual macro using selected source authority.
@@ -7370,62 +8608,223 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         cancellation: &CancellationToken,
     ) -> Result<RustSelectedBuildOutcome<RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>>>
     {
-        let question = (name.to_owned(), caller.to_path_buf(), invocation_start);
-        let recorded = self
-            .ready
+        self.ready
             .macro_walk
-            .borrow()
-            .selected
-            .get(&question)
-            .cloned();
-        if let Some(answer) = recorded {
-            return Ok(RustSelectedBuildOutcome::Ready(answer));
-        }
-        let RustSelectedBuildOutcome::Ready(visible) =
-            self.select_visible_textual_macro(caller, invocation_start, name, cancellation)?
-        else {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        };
-        let selected = match visible {
-            RustMacroDefinitionOutcome::Resolved(selected) => {
-                RustMacroDefinitionOutcome::Resolved(selected)
-            }
-            RustMacroDefinitionOutcome::UnprovenActivation
-            | RustMacroDefinitionOutcome::Ambiguous => {
-                return Ok(RustSelectedBuildOutcome::Ready(visible));
-            }
-            RustMacroDefinitionOutcome::Missing => {
-                let RustSelectedBuildOutcome::Ready(imported) = self
-                    .select_imported_macro_definition(
-                        caller,
-                        invocation_start,
-                        name,
-                        cancellation,
-                    )?
+            .with_memo(self.ready.store.retention_budget(), || {
+                let question = (name.to_owned(), caller.to_path_buf(), invocation_start);
+                let recorded = self
+                    .ready
+                    .macro_walk
+                    .borrow()
+                    .selected
+                    .get(&question)
+                    .cloned();
+                if let Some(answer) = recorded {
+                    return Ok(RustSelectedBuildOutcome::Ready(answer));
+                }
+                let RustSelectedBuildOutcome::Ready(visible) = self.select_visible_textual_macro(
+                    caller,
+                    invocation_start,
+                    name,
+                    cancellation,
+                )?
                 else {
                     return Ok(RustSelectedBuildOutcome::Stopped);
                 };
-                imported
+                let selected = match visible {
+                    RustMacroDefinitionOutcome::Resolved(selected) => {
+                        RustMacroDefinitionOutcome::Resolved(selected)
+                    }
+                    RustMacroDefinitionOutcome::UnprovenActivation
+                    | RustMacroDefinitionOutcome::Ambiguous => {
+                        return Ok(RustSelectedBuildOutcome::Ready(visible));
+                    }
+                    RustMacroDefinitionOutcome::Missing { hazard_visible } => {
+                        let RustSelectedBuildOutcome::Ready(imported) = self
+                            .select_imported_macro_definition(
+                                caller,
+                                invocation_start,
+                                name,
+                                cancellation,
+                            )?
+                        else {
+                            return Ok(RustSelectedBuildOutcome::Stopped);
+                        };
+                        // rustc reports E0659 when a macro-expanded macro_rules X
+                        // before P meets any other visible binding of X: written
+                        // macro_rules, named/glob imports, macro_use extern crates,
+                        // or the std prelude, for bang, derive and attribute emitters.
+                        // Resolved answers therefore stand; only no binding changes.
+                        if hazard_visible
+                            && matches!(imported, RustMacroDefinitionOutcome::Missing { .. })
+                        {
+                            // A visible prelude binding and an expanded macro_rules
+                            // of the same name would be E0659.
+                            match self.selected_prelude_macro_is_bound(
+                                caller,
+                                name,
+                                cancellation,
+                            )? {
+                                RustSelectedBuildOutcome::Ready(true) => imported,
+                                RustSelectedBuildOutcome::Ready(false) => {
+                                    // Preserve the hazard provenance after import and
+                                    // prelude checks for the macro-head seam.
+                                    RustMacroDefinitionOutcome::Missing {
+                                        hazard_visible: true,
+                                    }
+                                }
+                                RustSelectedBuildOutcome::Stopped => {
+                                    return Ok(RustSelectedBuildOutcome::Stopped);
+                                }
+                            }
+                        } else {
+                            imported
+                        }
+                    }
+                };
+                // A check cut short by cancellation (the prelude proof reports an
+                // unproven prelude when its admission sees the cancelled token)
+                // must not be memoized as an answer for later lookups.
+                if cancellation.is_cancelled() {
+                    return Ok(RustSelectedBuildOutcome::Stopped);
+                }
+                self.ready
+                    .macro_walk
+                    .borrow_mut()
+                    .insert_selected(question, selected.clone());
+                Ok(RustSelectedBuildOutcome::Ready(selected))
+            })
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: same selected prelude proof as standard identity"
+    )]
+    fn selected_prelude_macro_is_bound(
+        &self,
+        caller: &Path,
+        name: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<RustSelectedBuildOutcome<bool>> {
+        use brokk_bifrost_core::analyzer::carried_context::{
+            RustProducerDimension, charge_rust_producer_work,
+        };
+        if cancellation.is_cancelled() {
+            return Ok(RustSelectedBuildOutcome::Stopped);
+        }
+        let Some(owner) =
+            brokk_bifrost_rust::macro_matcher::rust_standard_macro_prelude_owner(name)
+        else {
+            return Ok(RustSelectedBuildOutcome::Ready(false));
+        };
+        let owner = if owner == "core" { "core" } else { "std" };
+        let key = (caller.to_path_buf(), owner);
+        if let Some(answer) = self.ready.macro_walk.borrow().prelude.get(&key).copied() {
+            return Ok(RustSelectedBuildOutcome::Ready(answer));
+        }
+        let mut admit = |n| {
+            !cancellation.is_cancelled()
+                && charge_rust_producer_work(RustProducerDimension::InventoryStatements, n)
+        };
+        let conn = self.ready.inventory.connection();
+        let path = selected_path_key(caller);
+        let proof = (|| -> Result<Option<bool>> {
+            if !admit(1) {
+                return Ok(None);
             }
+            let selected_blob: Option<i64> = conn.prepare_cached(
+                "SELECT blob_id FROM temp.selected_resolution_mounts WHERE storage_language='rust' AND persisted_relative_path=?1"
+            )?.query_row([&path], |row| row.get(0)).optional()?;
+            let Some(selected_blob) = selected_blob else {
+                return Ok(Some(false));
+            };
+            if !admit(1) {
+                return Ok(None);
+            }
+            if !rust_macro_types::selected_file_macro_prelude(conn, selected_blob, owner)? {
+                return Ok(Some(false));
+            }
+            if !admit(1) {
+                return Ok(None);
+            }
+            let blob: Option<i64> = conn
+                .prepare_cached(rust_crate_context::FILE_BLOB)?
+                .query_row([&path], |row| row.get(0))
+                .optional()?;
+            let Some(blob) = blob else {
+                return Ok(Some(false));
+            };
+            if !admit(1) {
+                return Ok(None);
+            }
+            let summaries = conn
+                .prepare_cached(rust_crate_rows::MODULES_FOR_BLOB)?
+                .query_map(rusqlite::params![blob, path, "[]"], |row| {
+                    row.get::<_, i64>(0)
+                })?
+                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+            if summaries.is_empty() {
+                return Ok(Some(false));
+            }
+            for summary in summaries {
+                if !admit(1) {
+                    return Ok(None);
+                }
+                let (_, prelude, _) = conn
+                    .prepare_cached(rust_crate_context::TOPOLOGY_PRELUDE)?
+                    .query_row([summary], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?;
+                if prelude != "std" && !(prelude == "core" && owner == "core") {
+                    return Ok(Some(false));
+                }
+                // An open extern prelude can replace `std` or `core` with a crate
+                // that lacks the macro (#14451), so the prelude is not proof.
+                let open: Option<bool> = conn
+                    .prepare_cached(rust_crate_context::SUMMARY_EXTERN_PRELUDE_OPEN)?
+                    .query_row([summary], |row| row.get(0))
+                    .optional()?;
+                if open != Some(false) {
+                    return Ok(Some(false));
+                }
+                let Ok(controls) = rust_macro_types::selected_root_macro_prelude(
+                    conn,
+                    summary,
+                    owner,
+                    &mut admit,
+                    &mut |_, _| {
+                        Err(brokk_bifrost_rust::macro_matcher::StandardMacroIdentityUnknown::Unresolved)
+                    },
+                )?
+                else {
+                    return Ok(Some(false));
+                };
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                if !controls.enabled || controls.roots == 0 {
+                    return Ok(Some(false));
+                }
+            }
+            Ok(Some(true))
+        })()?;
+        if cancellation.is_cancelled() {
+            return Ok(RustSelectedBuildOutcome::Stopped);
+        }
+        let Some(proof) = proof else {
+            return Ok(RustSelectedBuildOutcome::Stopped);
         };
         self.ready
             .macro_walk
             .borrow_mut()
-            .selected
-            .insert(question, selected.clone());
-        Ok(RustSelectedBuildOutcome::Ready(selected))
+            .insert_prelude(key, proof);
+        Ok(RustSelectedBuildOutcome::Ready(proof))
     }
 
-    /// The module walk itself: the `macro_rules!` named `name` that is textually
-    /// visible at `invocation_start` of `caller`, without the imported-macro
-    /// fallback.
-    ///
-    /// Every frame this walk finishes is recorded for the request, so the next
-    /// invocation in the same file climbs the same ancestry for free. A walk
-    /// that breaks an import cycle records nothing: where such a walk enters
-    /// the cycle decides which member is answered `None`, so its frames are
-    /// not a property of the question alone.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn select_visible_textual_macro(
         &self,
         caller: &Path,
@@ -7434,411 +8833,21 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         cancellation: &CancellationToken,
     ) -> Result<RustSelectedBuildOutcome<RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>>>
     {
-        type Query = (PathBuf, usize);
-        type Definition = (PathBuf, SourceDeclarationId);
-        type Rank = (usize, std::cmp::Reverse<usize>);
-        enum Frame {
-            Visit(Query),
-            Finish {
-                query: Query,
-                local: Vec<(Rank, Definition)>,
-                imported: Vec<(Rank, Query)>,
-                parents: Vec<Query>,
-            },
-        }
-
-        let initial = (caller.to_path_buf(), invocation_start);
-        let mut pending = vec![Frame::Visit(initial.clone())];
-        let mut active = BTreeSet::new();
-        let mut answers = BTreeMap::<Query, RustMacroDefinitionOutcome<Definition>>::new();
-        let mut broke_a_cycle = false;
-        while let Some(frame) = pending.pop() {
-            if cancellation.is_cancelled() {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            match frame {
-                Frame::Visit(query) => {
-                    if answers.contains_key(&query) {
-                        continue;
-                    }
-                    let recorded = self
-                        .ready
-                        .macro_walk
-                        .borrow()
-                        .visible
-                        .get(&(name.to_owned(), query.0.clone(), query.1))
-                        .cloned();
-                    if let Some(answer) = recorded {
-                        answers.insert(query, answer);
-                        continue;
-                    }
-                    if !active.insert(query.clone()) {
-                        broke_a_cycle = true;
-                        answers.insert(query, RustMacroDefinitionOutcome::Missing);
-                        continue;
-                    }
-                    let (file, position) = &query;
-                    let Some(facts) =
-                        self.selected_rust_module_walk_facts_shared(file, cancellation)?
-                    else {
-                        answers.insert(query.clone(), RustMacroDefinitionOutcome::Missing);
-                        active.remove(&query);
-                        continue;
-                    };
-                    let root = facts.module_routes.scopes.first();
-                    let mut local = Vec::new();
-                    for definition in &facts.module_routes.item_macros {
-                        if definition.name == name
-                            && definition.visible_after <= *position
-                            && definition.scope_start <= *position
-                            && (*position < definition.scope_end
-                                || root.is_some_and(|root| {
-                                    *position == root.body_end
-                                        && definition.scope_start == root.body_start
-                                        && definition.scope_end == root.body_end
-                                }))
-                        {
-                            local.push((
-                                (
-                                    definition.scope_end - definition.scope_start,
-                                    std::cmp::Reverse(definition.visible_after),
-                                ),
-                                (file.clone(), definition.declaration),
-                            ));
-                        }
-                    }
-
-                    let file_string = crate::path_utils::normalize_pattern(&file.to_string_lossy());
-                    let connection = self.ready.inventory.connection();
-                    let parents = self.selected_macro_walk_parents(&file_string)?;
-
-                    let mut imported = Vec::new();
-                    for scope in &facts.module_routes.scopes {
-                        if !scope.imports_macros {
-                            continue;
-                        }
-                        let Some(parent) = scope.parent else {
-                            continue;
-                        };
-                        let owner = &facts.module_routes.scopes[parent];
-                        if scope.body_end <= *position
-                            && owner.body_start <= *position
-                            && (*position < owner.body_end
-                                || root.is_some_and(|root| {
-                                    *position == root.body_end
-                                        && owner.body_start == root.body_start
-                                        && owner.body_end == root.body_end
-                                }))
-                        {
-                            imported.push((
-                                (
-                                    owner.body_end - owner.body_start,
-                                    std::cmp::Reverse(scope.body_end),
-                                ),
-                                (file.clone(), scope.body_end.saturating_sub(1)),
-                            ));
-                        }
-                    }
-                    for route in facts
-                        .module_routes
-                        .routes
-                        .iter()
-                        .filter(|route| route.imports_macros)
-                    {
-                        let owner = &facts.module_routes.scopes[route.scope];
-                        if route.declaration_end > *position
-                            || owner.body_start > *position
-                            || (*position >= owner.body_end
-                                && !root.is_some_and(|root| {
-                                    *position == root.body_end
-                                        && owner.body_start == root.body_start
-                                        && owner.body_end == root.body_end
-                                }))
-                        {
-                            continue;
-                        }
-                        let children = connection
-                            .prepare_cached(rust_crate_context::MACRO_WALK_CHILD_MODULE_FILES)?
-                            .query_map(rusqlite::params![file_string, route.module_name], |row| {
-                                row.get::<_, String>(0)
-                            })?
-                            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-                        for child in children {
-                            let child = PathBuf::from(child);
-                            let child_facts =
-                                self.selected_rust_module_walk_facts_shared(&child, cancellation)?;
-                            let Some(target) = child_facts
-                                .as_ref()
-                                .and_then(|facts| facts.module_routes.scopes.first())
-                            else {
-                                continue;
-                            };
-                            imported.push((
-                                (
-                                    owner.body_end - owner.body_start,
-                                    std::cmp::Reverse(route.declaration_end),
-                                ),
-                                (child, target.body_end),
-                            ));
-                        }
-                    }
-                    for edge in &facts.include_edges {
-                        if edge.include_start >= *position {
-                            continue;
-                        }
-                        let Some(owner) = facts
-                            .module_routes
-                            .scopes
-                            .iter()
-                            .filter(|scope| {
-                                scope.body_start <= edge.include_start
-                                    && edge.include_start < scope.body_end
-                            })
-                            .min_by_key(|scope| scope.body_end - scope.body_start)
-                        else {
-                            continue;
-                        };
-                        if *position >= owner.body_end
-                            && !root.is_some_and(|root| {
-                                *position == root.body_end
-                                    && owner.body_start == root.body_start
-                                    && owner.body_end == root.body_end
-                            })
-                        {
-                            continue;
-                        }
-                        let included = connection
-                            .prepare_cached(rust_crate_context::MACRO_INCLUDED_FILE)?
-                            .query_map(rusqlite::params![file_string, edge.file_name], |row| {
-                                row.get::<_, String>(0)
-                            })?
-                            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-                        for included in included {
-                            let included = PathBuf::from(included);
-                            let included_facts = self
-                                .selected_rust_module_walk_facts_shared(&included, cancellation)?;
-                            let Some(target) = included_facts
-                                .as_ref()
-                                .and_then(|facts| facts.module_routes.scopes.first())
-                            else {
-                                continue;
-                            };
-                            imported.push((
-                                (
-                                    owner.body_end - owner.body_start,
-                                    std::cmp::Reverse(edge.include_start),
-                                ),
-                                (included, target.body_end),
-                            ));
-                        }
-                    }
-
-                    // The files this module brings into scope are visited
-                    // next, and each climbs to its own parents; read all of
-                    // their ancestries in one statement. The parents' own are
-                    // already held: this file's ancestry read included them.
-                    let imported_files = imported
-                        .iter()
-                        .map(|(_, (file, _))| {
-                            crate::path_utils::normalize_pattern(&file.to_string_lossy())
-                        })
-                        .collect::<Vec<_>>();
-                    self.read_selected_macro_walk_ancestry(
-                        &imported_files
-                            .iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>(),
-                    )?;
-                    let dependencies = imported
-                        .iter()
-                        .map(|(_, query)| query.clone())
-                        .chain(parents.iter().cloned())
-                        .collect::<Vec<_>>();
-                    pending.push(Frame::Finish {
-                        query,
-                        local,
-                        imported,
-                        parents,
-                    });
-                    pending.extend(dependencies.into_iter().map(Frame::Visit));
-                }
-                Frame::Finish {
-                    query,
-                    mut local,
-                    imported,
-                    parents,
-                } => {
-                    let mut candidates = Vec::new();
-                    for (rank, dependency) in imported {
-                        match answers.get(&dependency) {
-                            Some(RustMacroDefinitionOutcome::Resolved(definition)) => {
-                                local.push((rank, definition.clone()))
-                            }
-                            Some(
-                                RustMacroDefinitionOutcome::UnprovenActivation
-                                | RustMacroDefinitionOutcome::Ambiguous,
-                            ) => {
-                                candidates.push((rank, None, brokk_bifrost_rust::selected_context::RustSelectedActivation::Unknown));
-                            }
-                            Some(RustMacroDefinitionOutcome::Missing) | None => {}
-                        }
-                    }
-                    local.sort();
-                    for (rank, (file, declaration)) in local {
-                        let capsule = self
-                            .rust_macro_capsule(&selected_path_key(&file))?
-                            .expect("visible macro has a selected capsule");
-                        let encoded: String = self.ready.inventory.connection().prepare_cached(
-                            "SELECT cfg_condition FROM source_rust_declaration_properties WHERE blob_id=?1 AND declaration_id=?2"
-                        )?.query_row(rusqlite::params![capsule.blob_id(), declaration.get()], |row| row.get(0))?;
-                        let condition =
-                            brokk_bifrost_core::analyzer::rust_facts::decode_rust_cfg_condition(
-                                &encoded,
-                            )
-                            .ok_or_else(|| {
-                                StoreError::corrupt(format!("invalid macro cfg: {encoded:?}"))
-                            })?;
-                        let Some(activation) =
-                            self.rust_cfg_activation_for_caller(&file, &condition, cancellation)?
-                        else {
-                            return Ok(RustSelectedBuildOutcome::Stopped);
-                        };
-                        candidates.push((rank, Some((file, declaration)), activation));
-                    }
-                    candidates.sort_by_key(|candidate| candidate.0);
-                    let selected = match brokk_bifrost_rust::cfg::select_textual_macro(
-                        &candidates,
-                        |candidate| candidate.2,
-                    ) {
-                        RustMacroDefinitionOutcome::Resolved((rank, definition, _)) => {
-                            use brokk_bifrost_rust::selected_context::RustSelectedActivation;
-                            let peers = candidates.iter().filter(|candidate| candidate.0 == *rank);
-                            if peers
-                                .clone()
-                                .any(|candidate| candidate.2 == RustSelectedActivation::Unknown)
-                            {
-                                RustMacroDefinitionOutcome::UnprovenActivation
-                            } else if peers
-                                .filter(|candidate| candidate.2 == RustSelectedActivation::Active)
-                                .any(|candidate| &candidate.1 != definition)
-                            {
-                                RustMacroDefinitionOutcome::Ambiguous
-                            } else {
-                                RustMacroDefinitionOutcome::Resolved(
-                                    definition
-                                        .clone()
-                                        .expect("active macro candidate has a declaration"),
-                                )
-                            }
-                        }
-                        RustMacroDefinitionOutcome::UnprovenActivation => {
-                            RustMacroDefinitionOutcome::UnprovenActivation
-                        }
-                        RustMacroDefinitionOutcome::Ambiguous => {
-                            RustMacroDefinitionOutcome::Ambiguous
-                        }
-                        RustMacroDefinitionOutcome::Missing => {
-                            let candidates = parents
-                                .iter()
-                                .filter_map(|parent| answers.get(parent))
-                                .collect::<Vec<_>>();
-                            if candidates.iter().any(|candidate| {
-                                matches!(
-                                    candidate,
-                                    RustMacroDefinitionOutcome::UnprovenActivation
-                                        | RustMacroDefinitionOutcome::Ambiguous
-                                )
-                            }) {
-                                RustMacroDefinitionOutcome::UnprovenActivation
-                            } else if let Some(first) = candidates.first().filter(|first| {
-                                candidates.iter().all(|candidate| candidate == *first)
-                            }) {
-                                (*first).clone()
-                            } else {
-                                RustMacroDefinitionOutcome::Missing
-                            }
-                        }
-                    };
-                    active.remove(&query);
-                    answers.insert(query, selected);
-                }
-            }
-        }
-        let selected = answers
-            .get(&initial)
-            .cloned()
-            .unwrap_or(RustMacroDefinitionOutcome::Missing);
-        if !broke_a_cycle {
-            let mut memo = self.ready.macro_walk.borrow_mut();
-            for (query, answer) in answers {
-                memo.visible
-                    .insert((name.to_owned(), query.0, query.1), answer);
-            }
-        }
-        Ok(RustSelectedBuildOutcome::Ready(selected))
-    }
-    /// The files that declare or include `file` in the textual-macro climb,
-    /// each with the byte at which it does, sorted.
-    ///
-    /// The first question about a file reads its whole ancestry in one
-    /// statement and records the parents of every file on it for the request,
-    /// so the climb above that file costs no further statement.
-    fn selected_macro_walk_parents(&self, file: &str) -> Result<Vec<(PathBuf, usize)>> {
-        self.read_selected_macro_walk_ancestry(&[file])?;
-        Ok(self.ready.macro_walk.borrow().parents[file].clone())
-    }
-
-    /// Record the parents of every file on the ancestry of `files` that the
-    /// request does not hold yet, reading them in one statement.
-    ///
-    /// Every file the read reaches has had all of its parents read, so a
-    /// reached file with no edge of its own has none. A file's parents depend
-    /// on the file alone, so a later read that reaches it again adds nothing.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    fn read_selected_macro_walk_ancestry(&self, files: &[&str]) -> Result<()> {
-        let missing = {
-            let memo = self.ready.macro_walk.borrow();
-            files
-                .iter()
-                .copied()
-                .filter(|file| !memo.parents.contains_key(*file))
-                .collect::<BTreeSet<_>>()
-        };
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let requested = serde_json::to_string(&missing).expect("file paths serialize");
-        let edges = self
-            .ready
-            .inventory
-            .connection()
-            .prepare_cached(rust_crate_context::MACRO_WALK_ANCESTRY)?
-            .query_map([&requested], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, usize>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut reached = missing
-            .into_iter()
-            .map(|file| (file.to_owned(), Vec::new()))
-            .collect::<HashMap<String, Vec<(PathBuf, usize)>>>();
-        for (child, parent, position) in edges {
-            reached.entry(parent.clone()).or_default();
-            reached
-                .entry(child)
-                .or_default()
-                .push((PathBuf::from(parent), position));
-        }
-        let mut memo = self.ready.macro_walk.borrow_mut();
-        for (file, mut parents) in reached {
-            parents.sort_unstable();
-            parents.dedup();
-            memo.parents.entry(file).or_insert(parents);
-        }
-        Ok(())
+        self.ready
+            .macro_walk
+            .with_memo(self.ready.store.retention_budget(), || {
+                rust_textual_macro::Lookup::new(
+                    &self.ready.inventory,
+                    &self.ready.macro_walk,
+                    &mut |_| true,
+                )
+                .select_visible_textual_macro(
+                    caller,
+                    invocation_start,
+                    name,
+                    cancellation,
+                )
+            })
     }
 
     #[doc(hidden)]
@@ -7868,7 +8877,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 selected
             }
             RustSelectedBuildOutcome::Ready(
-                RustMacroDefinitionOutcome::Missing
+                RustMacroDefinitionOutcome::Missing { .. }
                 | RustMacroDefinitionOutcome::UnprovenActivation
                 | RustMacroDefinitionOutcome::Ambiguous,
             ) => return Ok(None),
@@ -7905,7 +8914,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         if declaration_kind == Some(rust_facts::RustDeclarationKind::Function) {
             return Ok(None);
         }
-        let Some(definitions) = definition_mount.macro_rows().definition_rows(
+        let Some(definitions) = definition_mount.macro_rows()?.definition_rows(
             connection,
             definition_mount.blob_id(),
             &|| !cancellation.is_cancelled(),
@@ -7923,7 +8932,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     "selected textual macro has no canonical definition: {file:?}, {declaration:?}"
                 ))
             })?;
-        let Some(inputs) = invocation_mount.macro_rows().invocation_input_rows(
+        let Some(inputs) = invocation_mount.macro_rows()?.invocation_input_rows(
             connection,
             invocation_mount.blob_id(),
             arguments_start,
@@ -8010,6 +9019,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         drop(slot);
         self.ready.prepared_macro_files.borrow_mut().clear();
         self.ready.checked_macro_frontier_files.borrow_mut().clear();
+        self.certified_macro_frontier_key.replace(None);
         self.ready
             .registered_rust_caller_contexts
             .borrow_mut()
@@ -8217,7 +9227,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     selected
                 }
                 RustSelectedBuildOutcome::Ready(
-                    RustMacroDefinitionOutcome::Missing
+                    RustMacroDefinitionOutcome::Missing { .. }
                     | RustMacroDefinitionOutcome::UnprovenActivation
                     | RustMacroDefinitionOutcome::Ambiguous,
                 ) => continue,
@@ -8379,11 +9389,94 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 let seed = seeds.rows()[0]
                     .seed()
                     .expect("located macro head has a reference seed");
-                let RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::Resolved((
-                    definition_file,
-                    declaration,
-                ))) = self.select_textual_macro_definition(caller, start, &name, cancellation)?
-                else {
+                // A walk unknown (a visible macro_rules with unknown cfg activation,
+                // or competing textual declarations) and a generated textual macro
+                // hazard add uncertainty here: a definition may exist, so a complete
+                // empty answer would fail open. An unknown that only the imported
+                // lookup reports (an open named-import inventory) predates #15863
+                // and master treated it as no binding. The selector returns the walk's
+                // unknowns before consulting imports, so ask the memoized walk where
+                // an unknown came from. Preserve existing bindings and gaps; only a
+                // complete empty lookup needs the gap.
+                let selected = match self.select_textual_macro_definition(
+                    caller,
+                    start,
+                    &name,
+                    cancellation,
+                )? {
+                    RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::Resolved(
+                        selected,
+                    )) => Some(selected),
+                    RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::Missing {
+                        hazard_visible: true,
+                    }) => None,
+                    RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::Missing {
+                        hazard_visible: false,
+                    }) => continue,
+                    RustSelectedBuildOutcome::Ready(
+                        RustMacroDefinitionOutcome::UnprovenActivation
+                        | RustMacroDefinitionOutcome::Ambiguous,
+                    ) => match self.select_visible_textual_macro(
+                        caller,
+                        start,
+                        &name,
+                        cancellation,
+                    )? {
+                        RustSelectedBuildOutcome::Ready(
+                            RustMacroDefinitionOutcome::UnprovenActivation
+                            | RustMacroDefinitionOutcome::Ambiguous,
+                        ) => None,
+                        RustSelectedBuildOutcome::Ready(_) => continue,
+                        RustSelectedBuildOutcome::Stopped => {
+                            return Ok(SelectedResolutionStageOutcome::Cancelled);
+                        }
+                    },
+                    RustSelectedBuildOutcome::Stopped => {
+                        return Ok(SelectedResolutionStageOutcome::Cancelled);
+                    }
+                };
+                let Some((definition_file, declaration)) = selected else {
+                    let mut lookup = crate::analyzer::resolution::FactResolutionOperation::new(
+                        fragment_source,
+                        &observed_typed,
+                        cancellation,
+                    );
+                    let answer = lookup.resolve_reference(head)?;
+                    if cancellation.is_cancelled() {
+                        return Ok(SelectedResolutionStageOutcome::Cancelled);
+                    }
+                    if answer.binding().targets().is_empty()
+                        && *answer.binding().completion() == ResolutionCompletion::Complete
+                        && rust_macro_use_binding_targets(
+                            &self.ready,
+                            SelectedMountTable::new(&self.ready.inventory),
+                            mount.ordinal(),
+                            head,
+                            &answer,
+                            cancellation,
+                        )?
+                        .is_empty()
+                    {
+                        let host = self
+                            .ready
+                            .inventory
+                            .persisted_mount_record(mount.ordinal())?
+                            .expect("selected macro host has an inventory record");
+                        if stage
+                            .admit_macro_head_gap(
+                                &host,
+                                head,
+                                seed.node(),
+                                &answer,
+                                self.ready
+                                    .identity_content_digest(head.into(), cancellation)?,
+                                cancellation,
+                            )?
+                            .is_none()
+                        {
+                            return Ok(SelectedResolutionStageOutcome::Cancelled);
+                        }
+                    }
                     continue;
                 };
                 let Some(SelectedMacroBindingTarget {
@@ -8468,7 +9561,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     }
                     continue;
                 };
-                let container = capsule.macro_rows().item_container(
+                let container = capsule.macro_rows()?.item_container(
                     connection,
                     capsule.blob_id(),
                     input.invocation,
@@ -8729,14 +9822,14 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     .expect("macro occurrence lines were loaded")
                     .get(input.occurrences[0].get() as usize)
                     .expect("macro input references a source occurrence in its host arena");
-                let key = ResolutionCapsuleKey {
-                    host_content_oid: host.blob_oid(),
-                    invocation: input.invocation,
-                    definition_content_oid: definition_host.blob_oid(),
-                    selected_declaration: declaration,
-                    matched_arm_index: arm.arm_index,
-                    producer_epoch: host.producer_epoch().to_owned(),
-                };
+                let key = ResolutionCapsuleKey::new(
+                    host.blob_oid(),
+                    input.invocation,
+                    definition_host.blob_oid(),
+                    declaration,
+                    arm.arm_index,
+                    host.producer_epoch().to_owned(),
+                );
                 match self.prepare_publish_macro_capsule(
                     &host,
                     key,
@@ -8844,7 +9937,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             for edge in &host_facts.include_edges {
                 let included = connection
                     .prepare_cached(rust_crate_context::MACRO_INCLUDED_FILE)?
-                    .query_map(rusqlite::params![host_path, edge.file_name], |row| {
+                    .query_map(rusqlite::params![host_path, edge.relative_path], |row| {
                         row.get::<_, String>(0)
                     })?
                     .collect::<rusqlite::Result<BTreeSet<_>>>()?;
@@ -9205,7 +10298,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
     /// them can only cost a reread.
     #[doc(hidden)]
     pub fn clear_selected_macro_walk_answers(&self) {
-        *self.ready.macro_walk.borrow_mut() = SelectedTextualMacroWalkMemo::default();
+        self.ready.macro_walk.clear();
         self.ready.macro_inputs.clear();
     }
 
@@ -9238,7 +10331,9 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             .model_authority
             .as_ref()
             .map(|authority| authority.active_model_set_hash());
-        let note = |hit, reason| macro_frontier_cache_note(reads, reader, hit, reason);
+        let store_identity = inventory.store_identity();
+        let note =
+            |hit, reason| macro_frontier_cache_note(reads, reader, store_identity, hit, reason);
         crate::profiling::note_with(|| {
             format!("rust_caller::macro_front_request reader={reader:?}")
         });
@@ -9258,6 +10353,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 note(false, reason);
                 return Ok(SelectedResolutionStageOutcome::Ready);
             }
+            self.certified_macro_frontier_key.replace(None);
             let frontier_guard = self.begin_macro_frontier_transaction();
             let outcome = self.prepare_selected_macro_frontiers_uncached(
                 files,
@@ -9302,9 +10398,20 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         if !masks.is_empty() || !self.ready.content_mounts.is_empty() {
             return uncached("transient_overlay");
         }
+        // Inside a pinned read snapshot the data version is unreadable, and an
+        // in-snapshot value could not see another connection's commit anyway.
+        // Pause the stage read so every probe below is a live autocommit read:
+        // the lookup, a hit's restore and its verification, and a build's
+        // post-build checks and capture. Only the cold build itself runs
+        // resumed, to keep its batched WAL lock.
+        let mut stage_read_pause = StageReadPause::new(inventory);
+        stage_read_pause.pause()?;
         let data_version = match inventory.publication_data_version() {
             Ok(Some(version)) => version,
-            Ok(None) => return uncached("data_version_unavailable"),
+            Ok(None) => {
+                stage_read_pause.resume()?;
+                return uncached("data_version_unavailable");
+            }
             Err(error) => {
                 note(false, "data_version_error");
                 return Err(error);
@@ -9424,19 +10531,23 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             inventory.enable_derive_helper_decisions();
             restore_guard.commit();
             restore_cap.commit_clean();
+            self.certified_macro_frontier_key.replace(Some(key.clone()));
             reads.replay(retained.receipt.as_ref());
             cache.observe_key(&key);
+            stage_read_pause.resume()?;
             note(true, "exact_set");
             return Ok(SelectedResolutionStageOutcome::Ready);
         }
         crate::profiling::note_with(|| {
             format!("rust_caller::macro_front_lookup_miss reader={reader:?} reason={miss_reason}")
         });
+        stage_read_pause.resume()?;
         let frontier_guard = self.begin_macro_frontier_transaction();
-        let (outcome, retain_output, unretained_reason) = (|| -> Result<(
+        let built = (|| -> Result<(
             SelectedResolutionStageOutcome,
             Option<MacroFrontOutput>,
             Option<&'static str>,
+            bool,
         )> {
             let mut prepare = || {
                 self.prepare_selected_macro_frontiers_uncached(files, cancellation, &frontier_guard)
@@ -9446,7 +10557,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 Ok(SelectedResolutionStageOutcome::Ready) => {}
                 Ok(SelectedResolutionStageOutcome::Cancelled) => {
                     note(false, "builder_cancelled");
-                    return Ok((SelectedResolutionStageOutcome::Cancelled, None, None));
+                    return Ok((SelectedResolutionStageOutcome::Cancelled, None, None, false));
                 }
                 Ok(SelectedResolutionStageOutcome::Stale(reason)) => {
                     note(false, "builder_stale");
@@ -9454,6 +10565,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                         SelectedResolutionStageOutcome::Stale(reason.clone()),
                         None,
                         None,
+                        false,
                     ));
                 }
                 Ok(SelectedResolutionStageOutcome::Unavailable(reason)) => {
@@ -9462,27 +10574,31 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                         SelectedResolutionStageOutcome::Unavailable(reason.clone()),
                         None,
                         None,
+                        false,
                     ));
                 }
                 Err(_) => {
                     note(false, "builder_error");
-                    return outcome.map(|value| (value, None, None));
+                    return outcome.map(|value| (value, None, None, false));
                 }
             }
             // A terminal requester state is never merely an optional-admission refusal.
             if let Some((reason, terminal)) = self.macro_front_interruption(cancellation) {
                 note(false, reason);
-                return Ok((terminal, None, None));
+                return Ok((terminal, None, None, false));
             }
             if !reads.receipt_is_reusable(receipt.as_ref(), active_model_set_hash) {
                 return Ok((
                     SelectedResolutionStageOutcome::Ready,
                     None,
                     Some("receipt_uncertifiable"),
+                    false,
                 ));
             }
             // A certified builder can publish immutable capsules itself. Like the pre-PR
             // cold path, this is Ready, but its pre-build key must not retain the result.
+            // The checks and the capture read live autocommit state, resumed below.
+            stage_read_pause.pause()?;
             match inventory.publication_data_version() {
                 Ok(Some(version)) if version == key.main_data_version => {}
                 Ok(_) => {
@@ -9490,6 +10606,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                         SelectedResolutionStageOutcome::Ready,
                         None,
                         Some("unretained_data_version_advanced_during_build"),
+                        false,
                     ));
                 }
                 Err(error) => {
@@ -9500,15 +10617,19 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             let captured = MacroFrontOutput::capture(self, receipt, reads);
             if let Some((reason, terminal)) = self.macro_front_interruption(cancellation) {
                 note(false, reason);
-                return Ok((terminal, None, None));
+                return Ok((terminal, None, None, false));
             }
             let output = match captured {
                 Ok(Some(output)) => output,
                 Ok(None) => {
+                    // The frontier itself was certified (`receipt_is_reusable`
+                    // + unchanged `main_data_version`), even though budget
+                    // pressure refused retaining a copy of the snapshot.
                     return Ok((
                         SelectedResolutionStageOutcome::Ready,
                         None,
                         Some("construction_refused"),
+                        true,
                     ));
                 }
                 Err(error) => {
@@ -9517,6 +10638,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                         SelectedResolutionStageOutcome::Ready,
                         None,
                         Some("capture_error"),
+                        false,
                     ));
                 }
             };
@@ -9527,6 +10649,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                         SelectedResolutionStageOutcome::Ready,
                         None,
                         Some("unretained_data_version_advanced_during_copy"),
+                        false,
                     ));
                 }
                 Err(error) => {
@@ -9540,16 +10663,21 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     SelectedResolutionStageOutcome::Ready,
                     None,
                     Some("forced_admission_refusal"),
+                    true,
                 ));
             }
-            Ok((SelectedResolutionStageOutcome::Ready, Some(output), None))
-        })()?;
+            Ok((SelectedResolutionStageOutcome::Ready, Some(output), None, true))
+        })();
+        stage_read_pause.resume()?;
+        let (outcome, retain_output, unretained_reason, frontier_certified) = built?;
         if matches!(outcome, SelectedResolutionStageOutcome::Ready) {
             if let Some((reason, terminal)) = self.macro_front_interruption(cancellation) {
                 note(false, reason);
                 return Ok(terminal);
             }
             frontier_guard.commit();
+            self.certified_macro_frontier_key
+                .replace(frontier_certified.then(|| key.clone()));
             if let Some(output) = retain_output {
                 cache.observe_key(&key);
                 let reserved_bytes = output.reserved_bytes();
@@ -9589,6 +10717,231 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             && self.ready.checked_macro_frontier_files.borrow().is_empty()
             && self.ready.prepared_macro_files.borrow().is_empty()
             && self.ready.macro_overlay.borrow().prepared_files.is_empty()
+    }
+
+    /// Pure in-memory identity stamp (zero SQLite statements) for same-operation
+    /// fast-path memo lookups. Returns `None` once the operation latches a
+    /// terminal stale state, the project analysis generation advances, or the
+    /// inventory is inside an open schema/boundary fence or paused/lost stage.
+    #[doc(hidden)]
+    pub fn operation_local_memo_stamp(
+        &self,
+        project_analysis_generation: u64,
+    ) -> Option<OperationLocalMemoStamp> {
+        if self.ready.terminal_stale().is_some() {
+            return None;
+        }
+        if self.ready.project.analysis_generation() != self.ready.analysis_generation
+            || self.ready.analysis_generation != project_analysis_generation
+        {
+            return None;
+        }
+        let inventory = &self.ready.inventory;
+        let local_epoch = inventory.operation_local_memo_epoch()?;
+        Some(OperationLocalMemoStamp {
+            inventory_fingerprint: inventory.fingerprint(),
+            scope_identity: inventory.scope_identity(),
+            staged_read_epoch: inventory.staged_read_epoch(),
+            operation_analysis_generation: self.ready.analysis_generation,
+            stage_request_identity: local_epoch.stage_request_identity,
+            temp_ddl_epoch: local_epoch.temp_ddl_epoch,
+            temp_rollback_epoch: local_epoch.temp_rollback_epoch,
+            stage_retraction_epoch: local_epoch.stage_retraction_epoch,
+            stage_pause_epoch: local_epoch.stage_pause_epoch,
+        })
+    }
+
+    /// Pure in-memory read-snapshot epochs (`binding_transaction_epoch`,
+    /// `read_snapshot_epoch`) used to detect whether a promoted request-memo
+    /// entry crossed a read-transaction boundary on this operation.
+    #[doc(hidden)]
+    pub fn read_snapshot_epochs(&self) -> (u64, u64) {
+        self.ready.inventory.read_snapshot_epochs()
+    }
+
+    /// Verify (under attribution classifier isolation) that `main.data_version`
+    /// still matches both `expected_data_version` and the staged baseline.
+    #[doc(hidden)]
+    pub fn publication_data_version_matches(&self, expected_data_version: i64) -> bool {
+        let _classifier = brokk_bifrost_core::attribution::classifier_statements();
+        let inventory = &self.ready.inventory;
+        matches!(
+            inventory.publication_data_version(),
+            Ok(Some(version))
+                if version == expected_data_version
+                    && version == inventory.baseline_main_data_version()
+        )
+    }
+
+    /// Whether a promoted request-memo entry stamped with `expected_data_version`
+    /// and `expected_snapshot_epochs` is still current on this operation.
+    ///
+    /// Inside an active SQLite read transaction (`!conn.is_autocommit()`),
+    /// another connection cannot change what this reader sees until the
+    /// transaction ends and advances `read_snapshot_epochs`. In autocommit mode,
+    /// every statement opens a fresh implicit snapshot, so we always verify
+    /// `PRAGMA main.data_version` (under classifier statement isolation).
+    #[doc(hidden)]
+    pub fn promoted_publication_remains_current(
+        &self,
+        expected_data_version: i64,
+        expected_snapshot_epochs: (u64, u64),
+    ) -> bool {
+        let inventory = &self.ready.inventory;
+        if !inventory.is_autocommit()
+            && inventory.read_snapshot_epochs() == expected_snapshot_epochs
+        {
+            return true;
+        }
+        self.publication_data_version_matches(expected_data_version)
+    }
+
+    /// Identity stamp returned when this operation's TEMP state is clean for a
+    /// request-scoped Rust modeled-import memo (composed from orthogonal
+    /// inventory primitives + connection-level ground truth + live project
+    /// analysis generation).
+    #[doc(hidden)]
+    pub fn request_memo_caller_macro_stage_state(
+        &self,
+        caller: &Path,
+    ) -> Option<RequestMemoCallerStageKey> {
+        let _classifier = brokk_bifrost_core::attribution::classifier_statements();
+        let inventory = &self.ready.inventory;
+        if self.ready.terminal_stale().is_some() {
+            crate::profiling::profile_count_labeled(
+                "rust.modeled_stage_bypass",
+                "terminal_stale",
+                1,
+            );
+            return None;
+        }
+        if self.ready.project.analysis_generation() != self.ready.analysis_generation {
+            crate::profiling::profile_count_labeled(
+                "rust.modeled_stage_bypass",
+                "generation_stale",
+                1,
+            );
+            return None;
+        }
+        match inventory.clean_macro_request_scope_reject_reason() {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                crate::profiling::profile_count_labeled("rust.modeled_stage_bypass", reason, 1);
+                return None;
+            }
+            Err(_) => {
+                crate::profiling::profile_count_labeled(
+                    "rust.modeled_stage_bypass",
+                    "clean_scope_probe_error",
+                    1,
+                );
+                return None;
+            }
+        }
+        let Ok(Some(main_data_version)) = inventory.publication_data_version() else {
+            crate::profiling::profile_count_labeled(
+                "rust.modeled_stage_bypass",
+                "data_version_unavailable",
+                1,
+            );
+            return None;
+        };
+        if main_data_version != inventory.baseline_main_data_version() {
+            crate::profiling::profile_count_labeled(
+                "rust.modeled_stage_bypass",
+                "main_publication_changed",
+                1,
+            );
+            return None;
+        }
+        let store_identity = inventory.store_identity();
+        let reader_serial = inventory.pooled_reader_serial();
+        let routing_digest = inventory.routing_digest();
+        let overlay_oids_digest = inventory.overlay_oids_digest();
+        let operation_analysis_generation = self.ready.analysis_generation;
+        let non_derive_content_epoch = inventory.non_derive_helper_content_epoch();
+        let checked = self.ready.checked_macro_frontier_files.borrow();
+        let prepared = self.ready.prepared_macro_files.borrow();
+        let overlay = self.ready.macro_overlay.borrow();
+        let content_epoch = inventory.staged_read_epoch().0;
+        if content_epoch == 0
+            && checked.is_empty()
+            && prepared.is_empty()
+            && overlay.prepared_files.is_empty()
+        {
+            return Some(RequestMemoCallerStageKey {
+                caller_macro_staged: false,
+                store_identity,
+                reader_serial,
+                main_data_version,
+                routing_digest,
+                overlay_oids_digest,
+                operation_analysis_generation,
+                non_derive_content_epoch,
+            });
+        }
+        let canonical_str = canonical_macro_caller_key(caller);
+        let canonical = PathBuf::from(&canonical_str);
+        if checked.len() != 1 || !checked.contains(&canonical) {
+            crate::profiling::profile_count_labeled(
+                "rust.modeled_stage_bypass",
+                if checked.is_empty() {
+                    "checked_empty_with_content"
+                } else if checked.len() > 1 {
+                    "checked_multi_file"
+                } else {
+                    "checked_other_file"
+                },
+                1,
+            );
+            return None;
+        }
+        if !prepared.iter().all(|path| path == &canonical) {
+            crate::profiling::profile_count_labeled(
+                "rust.modeled_stage_bypass",
+                "prepared_other_file",
+                1,
+            );
+            return None;
+        }
+        if !overlay
+            .prepared_files
+            .iter()
+            .all(|path| path == &canonical_str)
+        {
+            crate::profiling::profile_count_labeled(
+                "rust.modeled_stage_bypass",
+                "overlay_other_file",
+                1,
+            );
+            return None;
+        }
+        let expected_frontier = MacroFrontKey {
+            requested_files: vec![canonical],
+            selection_fingerprint: inventory.fingerprint(),
+            routing_digest,
+            scope_identity: inventory.scope_identity(),
+            analysis_generation: operation_analysis_generation,
+            main_data_version,
+        };
+        if self.certified_macro_frontier_key.borrow().as_ref() != Some(&expected_frontier) {
+            crate::profiling::profile_count_labeled(
+                "rust.modeled_stage_bypass",
+                "uncertified_macro_frontier",
+                1,
+            );
+            return None;
+        }
+        Some(RequestMemoCallerStageKey {
+            caller_macro_staged: true,
+            store_identity,
+            reader_serial,
+            main_data_version,
+            routing_digest,
+            overlay_oids_digest,
+            operation_analysis_generation,
+            non_derive_content_epoch,
+        })
     }
 
     fn macro_front_interruption(
@@ -9781,7 +11134,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 return Ok(SelectedResolutionStageOutcome::Cancelled);
             }
             if mount
-                .macro_rows()
+                .macro_rows()?
                 .has_inputs(self.ready.inventory.connection(), mount.blob_id())?
             {
                 let normalized =
@@ -9848,7 +11201,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         if let Some(inputs) = self.ready.macro_inputs.0.get(&key) {
             return Ok(Some(BudgetedValue::Retained(inputs)));
         }
-        let Some(inputs) = capsule.macro_rows().input_rows(
+        let Some(inputs) = capsule.macro_rows()?.input_rows(
             self.ready.inventory.connection(),
             capsule.blob_id(),
             &|| !cancellation.is_cancelled(),
@@ -9971,7 +11324,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::Resolved(_)) => {}
                     RustSelectedBuildOutcome::Ready(
                         RustMacroDefinitionOutcome::UnprovenActivation
-                        | RustMacroDefinitionOutcome::Missing
+                        | RustMacroDefinitionOutcome::Missing { .. }
                         | RustMacroDefinitionOutcome::Ambiguous,
                     ) => continue,
                     RustSelectedBuildOutcome::Stopped => {
@@ -10028,7 +11381,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             let closes = match &matched {
                 Some(Err(brokk_bifrost_rust::macro_matcher::MacroMatchError::NoArmMatched)) => true,
                 Some(Ok(arm)) => {
-                    let container = mount.macro_rows().item_container(
+                    let container = mount.macro_rows()?.item_container(
                         connection,
                         mount.blob_id(),
                         input.invocation,
@@ -10053,7 +11406,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                         selected,
                     )) => selected,
                     RustSelectedBuildOutcome::Ready(
-                        RustMacroDefinitionOutcome::Missing
+                        RustMacroDefinitionOutcome::Missing { .. }
                         | RustMacroDefinitionOutcome::UnprovenActivation
                         | RustMacroDefinitionOutcome::Ambiguous,
                     ) => {
@@ -10164,7 +11517,9 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 selected.pop_first().expect("unique selected macro"),
             )
         } else {
-            RustMacroDefinitionOutcome::Missing
+            RustMacroDefinitionOutcome::Missing {
+                hazard_visible: false,
+            }
         };
         Ok(RustSelectedBuildOutcome::Ready(outcome))
     }
@@ -10491,6 +11846,46 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
     }
 }
 
+/// The lookup question that one foreign macro-invocation inventory item asks of its owner,
+/// with its macro name.
+pub(super) fn foreign_inventory_question(
+    item: &serde_json::Value,
+    detail: &str,
+) -> Result<(crate::analyzer::read_ledger::LookupQuestion, String)> {
+    use crate::analyzer::read_ledger::LookupQuestion;
+    if item["kind"] != "macro_invocation"
+        || item["namespace"] != "macro"
+        || item["origin"] != "invocation"
+    {
+        return Err(StoreError::missing_required_source_facts(format!(
+            "Rust macro inventory invocation cannot be resolved: {detail}"
+        )));
+    }
+    let unit = item["unit_key"]
+        .as_str()
+        .and_then(|key| {
+            brokk_bifrost_core::analyzer::canonical_hash::parse_lower_sha256(
+                &key.to_ascii_lowercase(),
+            )
+        })
+        .map(crate::analyzer::semantic::ids::StableDigest::from_array);
+    let (Some(unit_key), Some(module_path)) = (unit, item["module_path"].as_str()) else {
+        return Err(StoreError::missing_required_source_facts(format!(
+            "Rust macro inventory invocation cannot be resolved: {detail}"
+        )));
+    };
+    let macro_name = super::rust_macro_invocations::inventory_macro_name(item.get("name"))?;
+    let question = LookupQuestion::RustMacroInvocations {
+        unit_key,
+        module_path: module_path.into(),
+        macro_name: macro_name.as_str().into(),
+        decided: item["decided"]
+            .as_bool()
+            .ok_or_else(|| StoreError::corrupt("missing macro inventory decided key"))?,
+    };
+    Ok((question, macro_name))
+}
+
 /// One macro invocation's start byte and name, by its occurrence in a blob.
 /// Both macro-overlay preparations ask it once per macro input.
 /// The macro each unexpanded-item-macro reason in `completion` stands for,
@@ -10508,7 +11903,6 @@ fn inventory_macro_gaps(
     semantic: SemanticId,
     cancellation: &CancellationToken,
 ) -> Result<Vec<SelectedRustMacroExpansionGap>> {
-    use crate::analyzer::read_ledger::LookupQuestion;
     let detail_value: serde_json::Value =
         serde_json::from_str(detail).map_err(|error| StoreError::corrupt(error.to_string()))?;
     let evidence = detail_value
@@ -10541,37 +11935,7 @@ fn inventory_macro_gaps(
             };
             gaps.extend(own);
         } else {
-            if item["kind"] != "macro_invocation"
-                || item["namespace"] != "macro"
-                || item["origin"] != "invocation"
-            {
-                return Err(StoreError::missing_required_source_facts(format!(
-                    "Rust macro inventory invocation cannot be resolved: {detail}"
-                )));
-            }
-            let unit = item["unit_key"]
-                .as_str()
-                .and_then(|key| {
-                    brokk_bifrost_core::analyzer::canonical_hash::parse_lower_sha256(
-                        &key.to_ascii_lowercase(),
-                    )
-                })
-                .map(crate::analyzer::semantic::ids::StableDigest::from_array);
-            let (Some(unit_key), Some(module_path), Some(macro_name)) =
-                (unit, item["module_path"].as_str(), item["name"].as_str())
-            else {
-                return Err(StoreError::missing_required_source_facts(format!(
-                    "Rust macro inventory invocation cannot be resolved: {detail}"
-                )));
-            };
-            let question = LookupQuestion::RustMacroInvocations {
-                unit_key,
-                module_path: module_path.into(),
-                macro_name: macro_name.into(),
-                decided: item["decided"]
-                    .as_bool()
-                    .ok_or_else(|| StoreError::corrupt("missing macro inventory decided key"))?,
-            };
+            let (question, macro_name) = foreign_inventory_question(item, detail)?;
             let Some(answer) = typed.rust_macro_invocations(&question, cancellation)? else {
                 assert!(
                     cancellation.is_cancelled(),
@@ -10601,7 +11965,7 @@ fn inventory_macro_gaps(
                 gaps.push(SelectedRustMacroExpansionGap {
                     semantic,
                     anchor: None,
-                    macro_name: macro_name.to_owned(),
+                    macro_name,
                     private_module_route: false,
                 });
                 continue;
@@ -10657,6 +12021,7 @@ fn unexpanded_item_macro_gaps(
             | ResolutionIncompleteReason::OpenBoundary {
                 semantic,
                 status: crate::analyzer::structural::BoundaryStatus::WorkspaceLocal,
+                ..
             } => semantic,
             _ => continue,
         };
@@ -10874,10 +12239,11 @@ fn retained_gap_frontiers(
     };
     let mut frontiers = Vec::new();
     for reason in reasons.iter() {
-        let (ResolutionIncompleteReason::UnsupportedSemantic(semantic)
-        | ResolutionIncompleteReason::ReceiverSubclassObligation(semantic)) = reason
-        else {
-            continue;
+        let (semantic, boundary) = match reason {
+            ResolutionIncompleteReason::UnsupportedSemantic(semantic)
+            | ResolutionIncompleteReason::ReceiverSubclassObligation(semantic) => (semantic, false),
+            ResolutionIncompleteReason::OpenBoundary { semantic, .. } => (semantic, true),
+            _ => continue,
         };
         let persisted = semantic
             .ordinal()
@@ -10885,6 +12251,17 @@ fn retained_gap_frontiers(
             .map(|(ordinal, key)| persisted_gap_frontier(ready, ordinal, key))
             .transpose()?
             .flatten();
+        if boundary {
+            let Some((origin, _)) = persisted else {
+                continue;
+            };
+            if crate::analyzer::store::resolution_prepare::resolution_rows::gap_origin_from_code(
+                origin,
+            )? != crate::analyzer::resolution::LoweringGapOrigin::ExternalPreludeBoundary
+            {
+                continue;
+            }
+        }
         let kind = if persisted.is_some_and(|(_, macro_input)| macro_input) {
             SelectedRustGapFrontierKind::ExplicitMacroInvocation
         } else if let Some((origin, _)) = persisted {
@@ -11051,23 +12428,31 @@ impl RustMountUnits {
     }
 
     fn unit(&self, row: &super::HydratedCandidateRow) -> Result<CodeUnit> {
+        self.optional_unit(row)?
+            .ok_or_else(brokk_bifrost_store_api::declaration_candidates::anchor_unavailable_error)
+    }
+
+    fn optional_unit(&self, row: &super::HydratedCandidateRow) -> Result<Option<CodeUnit>> {
         let prefix = row.fq.as_ref().and_then(|fq| fq.anchor).and_then(|anchor| {
             self.naming
                 .as_ref()
                 .map(|naming| naming.package_prefix(anchor))
         });
-        let (fq, package_segment_count) = super::hydrate_unit_fq_with_anchor(
+        let Some((fq, package_segment_count)) = super::hydrate_unit_fq_with_anchor(
             row.fq.as_ref(),
             &row.content_qualifier,
             &self.file,
             |_, _, _| prefix,
-        )?;
-        Ok(super::code_unit_from_hydrated_row(
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(super::code_unit_from_hydrated_row(
             row,
             &self.file,
             fq,
             package_segment_count,
-        ))
+        )))
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -11084,7 +12469,10 @@ impl RustMountUnits {
             RustFilePlacementRead, ordinary_shared_module, place_anchored_declaration,
             placement_read_key, placements_for_file,
         };
-        let unit = self.unit(row)?;
+        let Some(unit) = self.optional_unit(row)? else {
+            ready.refuse_selected_read_reuse();
+            return Ok(Err(MissingDefinitionReason::UnplacedDefinition));
+        };
         let Some(identity) = row.fq.as_ref() else {
             return Ok(Ok(unit));
         };
@@ -11217,14 +12605,14 @@ impl RustMountUnits {
                 .expect("one certified physical definition")));
         }
         let has_physical_name = projected.iter().any(|view| view.fq() == unit.fq());
-        let topology_invalidated = |topology_id: i64| {
-            added_file_topologies.is_some_and(|set| set.contains(&topology_id))
-                || broadly_invalidated.is_some_and(|set| set.contains(&topology_id))
+        let topology_invalidated = |summary_id: i64| {
+            added_file_topologies.is_some_and(|set| set.contains(&summary_id))
+                || broadly_invalidated.is_some_and(|set| set.contains(&summary_id))
         };
-        let witness_topology_removed = |topology_id: i64| {
+        let witness_topology_removed = |summary_id: i64| {
             unplaced_placements.is_some_and(|set| {
                 set.iter()
-                    .any(|(removed_topology, _)| *removed_topology == topology_id)
+                    .any(|(removed_topology, _)| *removed_topology == summary_id)
             })
         };
         match context {
@@ -11240,28 +12628,28 @@ impl RustMountUnits {
                     .and_then(|witness| witness.rust_route_topology)
                     && witnesses.all(|witness| witness.rust_route_topology == Some(route_summary))
                     && route_summary.encoded() > 0
-                    && let Some((topology_id, unit_key)) = conn
+                    && let Some((summary_id, unit_key)) = conn
                         .prepare_cached(
-                            "SELECT topology_id, unit_key FROM temp.selected_rust_unit_summaries WHERE summary_id = ?1 LIMIT 1",
+                            "SELECT summary_id, unit_key FROM temp.selected_rust_unit_summaries WHERE summary_id = ?1 LIMIT 1",
                         )?
                         .query_row([route_summary.encoded()], |row| {
                             Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
                         })
                         .optional()?
-                    && !topology_invalidated(topology_id)
-                    && !witness_topology_removed(topology_id)
+                    && !topology_invalidated(summary_id)
+                    && !witness_topology_removed(summary_id)
                     && let Ok(crate_key) = <[u8; 32]>::try_from(unit_key)
                 {
                     if projected.len() == 1 {
                         if placements.iter().any(|candidate| {
-                            candidate.topology == topology_id && candidate.crate_key == crate_key
+                            candidate.topology == summary_id && candidate.crate_key == crate_key
                         }) {
                             return Ok(Ok(projected.pop().expect("one route-selected definition")));
                         }
                     } else {
                         projected.retain(|unit| {
                             placements.iter().any(|candidate| {
-                                candidate.topology == topology_id
+                                candidate.topology == summary_id
                                     && candidate.crate_key == crate_key
                                     && unit.rust_placement_crate() == Some(candidate.crate_key)
                             })
@@ -12070,6 +13458,13 @@ const STAGED_REASON_GAP_ORIGIN: &str = "SELECT origin FROM temp.selected_resolut
 const STAGED_CAPSULE_REASON: &str = "StagedCapsuleReason";
 
 type BoundaryImportWitness = (Vec<String>, String);
+type BoundaryImportCoordinates =
+    brokk_bifrost_resolution::operation::rust::SelectedRustBoundaryImport;
+type BoundaryImportProjection = (
+    Vec<BoundaryImportWitness>,
+    Vec<String>,
+    Vec<Vec<BoundaryImportCoordinates>>,
+);
 
 /// Structured `(owner_segments, imported_name)` pairs and dotted import paths
 /// proved by the selected external-boundary binding rows.
@@ -12077,19 +13472,23 @@ type BoundaryImportWitness = (Vec<String>, String);
 fn boundary_import_witnesses(
     ready: &ReadySelectedResolution<'_, '_>,
     completion: &ResolutionCompletion,
-) -> Result<(Vec<BoundaryImportWitness>, Vec<String>)> {
+) -> Result<BoundaryImportProjection> {
     let ResolutionCompletion::Incomplete(reasons) = completion else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
+    let mut coordinates = Vec::new();
     let mut witnesses = Vec::new();
     let mut names = Vec::new();
     let mut all_reasons_witnessed = !reasons.is_empty();
+    let mut all_coordinates_witnessed = !reasons.is_empty();
     for reason in reasons.iter() {
         let ResolutionIncompleteReason::OpenBoundary { semantic, .. } = reason else {
             all_reasons_witnessed = false;
+            all_coordinates_witnessed = false;
             continue;
         };
         let (Some(ordinal), Some(key)) = (semantic.ordinal(), semantic.local_key()) else {
+            all_coordinates_witnessed = false;
             continue;
         };
         let mut statement = ready
@@ -12097,14 +13496,50 @@ fn boundary_import_witnesses(
             .connection()
             .prepare_cached(rust_crate_context::BOUNDARY_IMPORT_NAMES)?;
         let mut reason_has_witness = false;
+        let mut reason_coordinates = Vec::new();
         for row in statement.query_map(rusqlite::params![ordinal, key], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, bool>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, u32>(4)?,
+                row.get::<_, Option<u32>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })? {
-            let (segments, name, is_block_local) = row?;
+            let (
+                segments,
+                name,
+                is_block_local,
+                relative_path,
+                import_ordinal,
+                native_scope,
+                module_path,
+                bound_name,
+            ) = row?;
+            use super::selected_read::queries::rust::{BoundaryBinderSpan, BoundaryBinderSpanKey};
+            let read = ready.recorded_read();
+            let spans = read.selection::<BoundaryBinderSpan>(&BoundaryBinderSpanKey {
+                content: read.mount_content_by_ordinal(ordinal)?,
+                ordinal: import_ordinal,
+            })?;
+            if let (Some(native_scope), [(Some(binder_start), Some(binder_end))]) =
+                (native_scope, spans.as_slice())
+            {
+                reason_coordinates.push(BoundaryImportCoordinates {
+                    relative_path,
+                    import_ordinal,
+                    native_scope,
+                    module_path,
+                    bound_name,
+                    binder_start: *binder_start,
+                    binder_end: *binder_end,
+                });
+            } else {
+                all_coordinates_witnessed = false;
+            }
             let owner_segments: Vec<String> = serde_json::from_str(&segments)
                 .map_err(|error| StoreError::corrupt(error.to_string()))?;
             let mut full = owner_segments.clone();
@@ -12117,7 +13552,16 @@ fn boundary_import_witnesses(
                 reason_has_witness = true;
             }
         }
+        reason_coordinates.sort_unstable();
+        reason_coordinates.dedup();
+        if reason_coordinates.is_empty() {
+            all_coordinates_witnessed = false;
+        }
+        coordinates.push(reason_coordinates);
         all_reasons_witnessed &= reason_has_witness;
+    }
+    if !all_reasons_witnessed || !all_coordinates_witnessed {
+        coordinates.clear();
     }
     if !all_reasons_witnessed {
         witnesses.clear();
@@ -12127,7 +13571,7 @@ fn boundary_import_witnesses(
     }
     names.sort_unstable();
     names.dedup();
-    Ok((witnesses, names))
+    Ok((witnesses, names, coordinates))
 }
 
 struct SelectedDiagnosticSiteRange {
@@ -12369,13 +13813,11 @@ fn diagnostic_source_details_batch(
 // regain decoration without FIFO risk. Repository reads keep their owner.
 enum OptionalDiagnosticSnapshot {
     Raw(brokk_bifrost_core::analyzer::project::ProjectFileSnapshot),
-    Overlay(brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot),
 }
 impl OptionalDiagnosticSnapshot {
     fn oid(&self) -> git2::Oid {
         match self {
             Self::Raw(snapshot) => snapshot.oid(),
-            Self::Overlay(snapshot) => snapshot.oid(),
         }
     }
     fn decode(
@@ -12383,7 +13825,6 @@ impl OptionalDiagnosticSnapshot {
     ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot> {
         match self {
             Self::Raw(snapshot) => snapshot.decode(),
-            Self::Overlay(snapshot) => Ok(snapshot),
         }
     }
 }
@@ -12398,7 +13839,6 @@ type OptionalDiagnosticTestRead =
 thread_local! {
     static OPTIONAL_DIAGNOSTIC_INDEX_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OPTIONAL_DIAGNOSTIC_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static OPTIONAL_DIAGNOSTIC_OVERLAY_CAPTURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OPTIONAL_DIAGNOSTIC_TEST_READ: std::cell::Cell<Option<OptionalDiagnosticTestRead>> = const { std::cell::Cell::new(None) };
 }
 #[cfg(test)]
@@ -12418,20 +13858,16 @@ impl Drop for OptionalDiagnosticTestReadGuard {
 
 fn read_optional_diagnostic_snapshot(
     _project: &dyn Project,
-    overlays: &brokk_bifrost_core::analyzer::project::PinnedSourceOverlayView,
     file: &ProjectFile,
     byte_bound: u64,
 ) -> std::io::Result<Option<OptionalDiagnosticSnapshot>> {
-    // Decoration is derived from the already-recorded selected blob. Neither
-    // disk placeholders nor overlay probes may become authoritative inputs.
+    // Decoration is derived from the already-recorded selected blob. Disk
+    // placeholders may not become authoritative inputs.
     brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
         #[cfg(test)]
         if let Some(read) = OPTIONAL_DIAGNOSTIC_TEST_READ.with(std::cell::Cell::get) {
             return read(_project, file)
                 .map(|snapshot| Some(OptionalDiagnosticSnapshot::Raw(snapshot)));
-        }
-        if let Some(overlay) = overlays.source_snapshot(file) {
-            return Ok(Some(OptionalDiagnosticSnapshot::Overlay(overlay)));
         }
         let input = brokk_bifrost_core::content_digest::open_regular_file(&file.abs_path())?;
         if input.metadata()?.len() > byte_bound {
@@ -12520,25 +13956,11 @@ fn standalone_diagnostic_source_details_batch(
             let entry = match cached {
                 Some(source) => source,
                 None => {
-                    // #14863 can remove the remaining O(B) overlay capture.
-                    // Pin once on the request owner, including capture failure.
-                    let Some(overlays) = ready.optional_diagnostic_overlays.get_or_init(|| {
-                        #[cfg(test)]
-                        OPTIONAL_DIAGNOSTIC_OVERLAY_CAPTURES
-                            .with(|count| count.set(count.get() + 1));
-                        ready.project.capture_source_overlays().ok()
-                    }) else {
-                        return Ok(());
-                    };
                     if cancellation.is_cancelled() {
                         return Ok(());
                     }
-                    let snapshot = read_optional_diagnostic_snapshot(
-                        ready.project,
-                        overlays,
-                        file,
-                        byte_bound,
-                    );
+                    let snapshot =
+                        read_optional_diagnostic_snapshot(ready.project, file, byte_bound);
                     if cancellation.is_cancelled() {
                         return Ok(());
                     }
@@ -12552,12 +13974,10 @@ fn standalone_diagnostic_source_details_batch(
                     let (source_bytes, line_slots) = snapshot.as_ref().map_or((0, 0), |s| {
                         let bytes = match s {
                             OptionalDiagnosticSnapshot::Raw(s) => s.bytes(),
-                            OptionalDiagnosticSnapshot::Overlay(s) => s.source().as_bytes(),
                         };
-                        let source_bytes = match s {
-                            OptionalDiagnosticSnapshot::Raw(_) => bytes.len().saturating_mul(3),
-                            OptionalDiagnosticSnapshot::Overlay(_) => bytes.len(),
-                        };
+                        // A lossy raw decode can expand each byte to three
+                        // UTF-8 bytes.
+                        let source_bytes = bytes.len().saturating_mul(3);
                         (
                             source_bytes,
                             bytes
@@ -12774,63 +14194,6 @@ fn obligation_site_details(
         .expect("one source site has one rendered slot"))
 }
 
-/// Request-local named cause records. The canonical semantic is the existing
-/// selected-context producer identity, not presentation text or a new public ID.
-/// It stays private: no Debug/serialization or ordering uses this identity.
-#[derive(Clone)]
-struct SelectedNamedReason {
-    identity: SemanticId,
-    details: (&'static str, String),
-}
-
-#[doc(hidden)]
-#[derive(Clone, Default)]
-pub struct SelectedNamedReasons(Vec<SelectedNamedReason>);
-impl std::fmt::Debug for SelectedNamedReasons {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
-impl SelectedNamedReasons {
-    pub fn iter(&self) -> impl Iterator<Item = &(&'static str, String)> {
-        self.0.iter().map(|record| &record.details)
-    }
-
-    /// Preserve distinct causes even when optional evidence renders equally;
-    /// repeated observations of the same structured reason remain one cause.
-    pub fn deduplicated_details<'a>(
-        groups: impl IntoIterator<Item = &'a Self>,
-    ) -> Vec<(&'static str, String)> {
-        let mut seen = std::collections::HashSet::new();
-        let mut details = groups
-            .into_iter()
-            .flat_map(|group| &group.0)
-            .filter(|record| seen.insert((record.details.0, record.identity)))
-            .map(|record| record.details.clone())
-            .collect::<Vec<_>>();
-        // Only public evidence orders presentation; process-local aliases
-        // participate solely in the private membership test above.
-        details.sort_unstable();
-        details
-    }
-
-    fn push(&mut self, identity: SemanticId, details: (&'static str, String)) {
-        self.0.push(SelectedNamedReason { identity, details });
-    }
-
-    fn into_details(self) -> Vec<(&'static str, String)> {
-        self.0.into_iter().map(|record| record.details).collect()
-    }
-}
-impl IntoIterator for SelectedNamedReasons {
-    type Item = (&'static str, String);
-    type IntoIter = std::vec::IntoIter<Self::Item>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.into_details().into_iter()
-    }
-}
-
 struct PendingObligationDiagnostic {
     kind: &'static str,
     semantic: &'static str,
@@ -12920,6 +14283,23 @@ fn persisted_obligation_facts(
 /// The `UnsupportedSemantic` reasons of `completion` that were minted with a
 /// snapshot determinism (#11510). An identity the context did not name has no
 /// declaration, so it is not listed.
+pub(super) fn has_rust_import_precedence_conflict(
+    ready: &ReadySelectedResolution<'_, '_>,
+    completion: &ResolutionCompletion,
+) -> bool {
+    let ResolutionCompletion::Incomplete(reasons) = completion else {
+        return false;
+    };
+    let conflicts = ready.rust_import_precedence_conflicts.borrow();
+    reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            ResolutionIncompleteReason::InconsistentPrecedence(semantic)
+                if conflicts.contains(semantic)
+        )
+    })
+}
+
 pub(super) fn snapshot_stop_semantics(
     ready: &ReadySelectedResolution<'_, '_>,
     completion: &ResolutionCompletion,
@@ -12941,6 +14321,62 @@ pub(super) fn snapshot_stop_semantics(
     stops.sort_unstable();
     stops.dedup();
     stops
+}
+
+/// Capture the label while the selected context and fact operation still own it.
+pub(super) fn frozen_reason_semantics(
+    ready: &ReadySelectedResolution<'_, '_>,
+    completion: &ResolutionCompletion,
+    service: impl Fn(SemanticId) -> Option<brokk_bifrost_store_api::resolution::SemanticLabel>,
+) -> Vec<brokk_bifrost_store_api::resolution::FrozenReason> {
+    use brokk_bifrost_store_api::resolution::{FrozenReason, SemanticLabel};
+    let ResolutionCompletion::Incomplete(reasons) = completion else {
+        return Vec::new();
+    };
+    let mut frozen = reasons
+        .iter()
+        .filter_map(|reason| {
+            let ResolutionIncompleteReason::UnsupportedSemantic(semantic) = reason else {
+                return None;
+            };
+            let label = if let Some(determinism) =
+                ready.context_identities.named_reason_determinism(*semantic)
+            {
+                match determinism {
+                    crate::analyzer::resolution::ReasonDeterminism::Unaudited(label) => {
+                        SemanticLabel::Frozen(label)
+                    }
+                    crate::analyzer::resolution::ReasonDeterminism::Snapshot { .. }
+                    | crate::analyzer::resolution::ReasonDeterminism::RequestPinned { .. }
+                    | crate::analyzer::resolution::ReasonDeterminism::Request { .. }
+                    | crate::analyzer::resolution::ReasonDeterminism::Unlisted => {
+                        SemanticLabel::Unlisted
+                    }
+                }
+            } else if let Some(label) = service(*semantic) {
+                label
+            } else if ready
+                .context_identities
+                .jvm_supertype_name(*semantic)
+                .is_some()
+            {
+                SemanticLabel::Frozen(
+                    brokk_bifrost_store_api::resolution::FrozenLabel::UnsupportedHierarchyTraversal,
+                )
+            } else if ready.context_identities.named_reason(*semantic).is_none() {
+                SemanticLabel::Unlabelled
+            } else {
+                SemanticLabel::Unlisted
+            };
+            Some(FrozenReason {
+                semantic: *semantic,
+                label,
+            })
+        })
+        .collect::<Vec<_>>();
+    frozen.sort_unstable_by_key(|entry| entry.semantic);
+    frozen.dedup();
+    frozen
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -13097,7 +14533,7 @@ fn decorate_named_reason_facts(
         }).to_string()));
     }
     for record in &mut named.0 {
-        record.details.1 = feature_invariant_reason_json(std::mem::take(&mut record.details.1));
+        record.details.1 = key_sorted_json_or_text(std::mem::take(&mut record.details.1));
     }
     named
         .0
@@ -13188,6 +14624,11 @@ fn public_rust_evidence(
                 identity_site.as_ref(),
             ))
         })?;
+        // A producer orders these arrays by serialized text that held the
+        // store-local blob ID, which differs between stores that indexed the
+        // same files in another order. Present them by their rendered content
+        // instead (#15816).
+        rust_reason_identity::sort_evidence_arrays_by_content(value);
     }
     assert!(
         details.next().is_none(),
@@ -13215,10 +14656,22 @@ fn rewrite_rust_member_paths(
             // Persisted crate gap evidence records only the member's blob,
             // which files with identical content share, so a blob with more
             // than one selected path reports that its path is unavailable.
-            if let Some(blob) = fields.remove("member_blob") {
-                let blob = blob
-                    .as_i64()
-                    .expect("persisted blob evidence is an integer");
+            // A captured ambiguity's `targets[*].binding` records its
+            // declaration's store-local ID as `blob`; it is rendered as a path
+            // the same way, so no store-local ID reaches public evidence or
+            // its content order (#15816).
+            for (private, public, unavailable) in [
+                ("member_blob", "member_path", "member_path_unavailable"),
+                ("blob", "path", "path_unavailable"),
+            ] {
+                let Some(blob) = fields.get(private).and_then(serde_json::Value::as_i64) else {
+                    assert!(
+                        private != "member_blob" || !fields.contains_key(private),
+                        "persisted blob evidence is an integer"
+                    );
+                    continue;
+                };
+                fields.remove(private);
                 let (path, count): (Option<String>, i64) = connection.query_row(
                     "SELECT min(persisted_relative_path), \
                             count(DISTINCT persisted_relative_path) \
@@ -13231,7 +14684,7 @@ fn rewrite_rust_member_paths(
                     .as_deref()
                     .filter(|path| count == 1 && !std::path::Path::new(path).is_absolute());
                 fields.insert(
-                    "member_path".to_owned(),
+                    public.to_owned(),
                     selected_path.map_or(serde_json::Value::Null, |path| {
                         serde_json::json!(
                             brokk_bifrost_core::path_utils::workspace_relative_slash_path(
@@ -13242,7 +14695,7 @@ fn rewrite_rust_member_paths(
                 );
                 if selected_path.is_none() {
                     fields.insert(
-                        "member_path_unavailable".to_owned(),
+                        unavailable.to_owned(),
                         serde_json::json!(if count == 0 {
                             "blob is not mounted in the selected resolution"
                         } else if count == 1 {
@@ -13260,24 +14713,6 @@ fn rewrite_rust_member_paths(
         _ => {}
     }
     Ok(())
-}
-
-/// Render reason evidence with sorted object keys when it is JSON.
-///
-/// `serde_json` orders object keys by insertion only under its
-/// `preserve_order` feature, and Cargo unifies that feature into this crate
-/// whenever a build also selects a crate that enables it (the policy crate's
-/// tests do). Messages built with `json!` would otherwise render differently
-/// in a workspace build and a single-crate build (#6112). Plain-text evidence
-/// is returned unchanged.
-pub(super) fn feature_invariant_reason_json(evidence: String) -> String {
-    match serde_json::from_str::<serde_json::Value>(&evidence) {
-        Ok(mut value) => {
-            value.sort_all_objects();
-            value.to_string()
-        }
-        Err(_) => evidence,
-    }
 }
 
 /// Source-site recipes in named Rust evidence are parser-local, just like the
@@ -13534,6 +14969,8 @@ fn public_rust_call_evidence(
                 Some(source),
             ))
         })?;
+        // Rendered content, not store-local blob order (#15816).
+        rust_reason_identity::sort_evidence_arrays_by_content(value);
     }
     assert!(
         details.next().is_none(),
@@ -13730,6 +15167,7 @@ fn assemble_rust_reference_answer<T>(
     {
         let generated_surface = rust_crate_context::generated_surface_prefix_boundary(
             ready.inventory.connection(),
+            ready.inventory.rust_reason_coordinates(),
             &ready.context_identities,
             &[],
             Some(provenance.ordinal().get()),
@@ -13781,7 +15219,7 @@ fn assemble_rust_reference_answer<T>(
                 )
                 .with_authority_models(if let Some(authority) = ready.model_authority() {
                     Some(match authority.active_models() {
-                        Some(models) => SelectedClassificationModels::Active(models),
+                        Some(models) => SelectedClassificationModels::Active(models, Some(true)),
                         None => SelectedClassificationModels::Absent(None),
                     })
                 } else {
@@ -13847,7 +15285,12 @@ fn assemble_rust_reference_answer<T>(
             .rust_point_gap_details(locator.relative_path(), cancellation)?
         {
             let reason = ResolutionIncompleteReason::UnsupportedSemantic(
-                rust_crate_context::inventory_reason(&ready.context_identities, &detail),
+                rust_crate_context::inventory_reason(
+                    ready.inventory.connection(),
+                    ready.inventory.rust_reason_coordinates(),
+                    &ready.context_identities,
+                    &detail,
+                )?,
             );
             if reasons.iter().any(|candidate| *candidate == reason) {
                 let (ResolutionIncompleteReason::UnsupportedSemantic(semantic)
@@ -13923,7 +15366,7 @@ fn assemble_rust_reference_answer<T>(
         operation,
         &resolution.call_target_completion(),
     );
-    for (key, digest) in crate::analyzer::resolution::worker_transport::forward_identity_digests(
+    for (key, digest) in crate::analyzer::store::worker_transport::forward_identity_digests(
         operation,
         &resolution,
         &enumeration,
@@ -13938,8 +15381,16 @@ fn assemble_rust_reference_answer<T>(
             "one selected operation never reassigns an identity alias: {key:?}"
         );
     }
-    let (boundary_import_witnesses, boundary_import_names) =
-        boundary_import_witnesses(ready, resolution.binding().completion())?;
+    let boundary_imports = boundary_import_witnesses(ready, resolution.binding().completion());
+    // Selected reads refuse after operation cancellation. Preserve the typed
+    // cancelled outcome as the other selected reads in this operation do.
+    if boundary_imports.is_err() && ready.inventory.selected_read_cancelled() {
+        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+            resolution.completion().combine(&cancelled_completion()),
+        ));
+    }
+    let (boundary_import_witnesses, boundary_import_names, boundary_import_coordinates) =
+        boundary_imports?;
     // The one place the definition lookup's gap origins leave the store. A
     // cancelled read ends the point the way the enumeration read above does.
     let Some(gap_origins) = super::resolution_stage::lexical_readers::stored_gap_origins(
@@ -13955,12 +15406,21 @@ fn assemble_rust_reference_answer<T>(
     Ok(SelectedResolutionOperationOutcome::Native(
         SelectedRustReferenceAnswer {
             snapshot_stops: snapshot_stop_semantics(ready, resolution.binding().completion()),
+            frozen_reasons: frozen_reason_semantics(
+                ready,
+                resolution.binding().completion(),
+                |semantic| operation.service_reason_label(semantic),
+            ),
             gap_origins,
             call_target_reasons,
             macro_expansion_gaps,
             generated_surface_gaps,
             retained_gap_frontiers,
             inventory_details,
+            has_rust_import_precedence_conflict: has_rust_import_precedence_conflict(
+                ready,
+                resolution.binding().completion(),
+            ),
             named_reasons,
             enumeration: Some((
                 ProjectFile::new(ready.project.root(), locator.relative_path()),
@@ -13968,6 +15428,7 @@ fn assemble_rust_reference_answer<T>(
             )),
             boundary_import_names,
             boundary_import_witnesses,
+            boundary_import_coordinates,
             resolution,
             definitions,
             definition_sites,
@@ -14502,6 +15963,7 @@ fn rust_path_root_boundary(
         ResolutionIncompleteReason::OpenBoundary {
             semantic: reference,
             status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+            provenance: None,
         },
     ])))
 }
@@ -14811,10 +16273,9 @@ fn rust_type_parameter_member_reason(
     let mut digest = CanonicalHasher::new(b"bifrost-rust-generic-parameter-member:v1");
     digest.field("evidence", evidence.as_bytes());
     Ok(Some(ResolutionCompletion::incomplete([
-        ResolutionIncompleteReason::UnsupportedSemantic(identities.named_semantic(
+        ResolutionIncompleteReason::UnsupportedSemantic(identities.named_unaudited_semantic(
             digest.finish(),
-            GENERIC_PARAMETER_MEMBER,
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::GenericParameterMember,
             &evidence,
         )),
     ])))
@@ -15133,11 +16594,7 @@ struct SelectedMacroBindingTarget {
 }
 
 #[doc(hidden)]
-pub enum LocatedSemantic {
-    Found(SemanticId),
-    Missing,
-    Cancelled,
-}
+pub use brokk_bifrost_resolution::operation::native::LocatedSemantic;
 
 #[doc(hidden)]
 pub enum LocatedSemantics {
@@ -15162,11 +16619,7 @@ struct SelectedContextRegistrationCells<'a> {
     gaps: &'a BTreeSet<SemanticId>,
 }
 
-#[doc(hidden)]
-pub enum ContextRegistrationOutcome {
-    Ready,
-    Cancelled,
-}
+pub use brokk_bifrost_resolution::operation::ContextRegistrationOutcome;
 
 fn register_selected_rust_caller_context_in_session(
     ready: &ReadySelectedResolution<'_, '_>,
@@ -15260,8 +16713,8 @@ fn build_rust_forward_stage<'a, 'store>(
     let scope = ready.narrow_forward_scope_to_crates(crate_keys, cancellation)?;
     let blueprint_timing = crate::profiling::scope("rust_caller::collect_blueprint");
     let blueprint = match ready.collect_blueprint_in_session(context, cancellation, session)? {
-        SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-        SelectedFactOperationBlueprintConstruction::Cancelled {
+        ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+        ConcreteFactOperationBlueprintConstruction::Cancelled {
             cancellation_completion,
             ..
         } => return Ok(Err(cancellation_completion)),
@@ -15291,69 +16744,8 @@ fn build_rust_forward_stage<'a, 'store>(
     }))
 }
 
-/// Operation-local work used to validate and compile selected context.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
-pub struct SelectedResolutionContextMetrics;
-
-impl SelectedResolutionContextMetrics {
-    fn assert_fresh(&self) {
-        assert_eq!(
-            self, &Self,
-            "selected resolution context metrics must be fresh and default-valued"
-        );
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedResolutionBoundarySnapshotForTest {
-    #[doc(hidden)]
-    pub universal_root: SelectedNodeProvenance,
-    #[doc(hidden)]
-    pub boundaries: Box<[(BindingNodeId, SelectedNodeProvenance)]>,
-    #[doc(hidden)]
-    pub callable_static_import_boundaries: Box<[BindingNodeId]>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl SelectedResolutionBoundarySnapshotForTest {
-    #[doc(hidden)]
-    pub const fn universal_root(&self) -> SelectedNodeProvenance {
-        self.universal_root
-    }
-
-    #[doc(hidden)]
-    pub fn boundaries(&self) -> &[(BindingNodeId, SelectedNodeProvenance)] {
-        &self.boundaries
-    }
-
-    #[doc(hidden)]
-    pub fn callable_static_import_boundaries(&self) -> &[BindingNodeId] {
-        &self.callable_static_import_boundaries
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    static SELECTED_RESOLUTION_BOUNDARY_SNAPSHOT: std::cell::RefCell<
-        Option<SelectedResolutionBoundarySnapshotForTest>
-    > = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn reset_selected_resolution_boundary_snapshot_for_test() {
-    SELECTED_RESOLUTION_BOUNDARY_SNAPSHOT.with(|snapshot| *snapshot.borrow_mut() = None);
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn selected_resolution_boundary_snapshot_for_test()
--> Option<SelectedResolutionBoundarySnapshotForTest> {
-    SELECTED_RESOLUTION_BOUNDARY_SNAPSHOT.with(|snapshot| snapshot.borrow().clone())
-}
+pub use brokk_bifrost_resolution::operation::SelectedResolutionContextMetrics;
 
 impl AnalyzerStore {
     #[doc(hidden)]
@@ -15450,7 +16842,7 @@ impl AnalyzerStore {
     ) -> Result<SelectedResolutionOperationOpenOutcome<'store, 'project>> {
         if retained_rust_operation_frame_active()
             && input
-                .languages
+                .languages()
                 .iter()
                 .any(|language| language.storage_language() == "rust")
         {
@@ -15471,6 +16863,7 @@ impl AnalyzerStore {
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOpenOutcome<'store, 'project>> {
         let captured_input = CapturedSelectedResolutionInput::capture(&input);
+        let macro_frontier_reads = captured_input.macro_frontier_reads();
         Ok(
             match self.prepare_selected_resolution(input, cancellation)? {
                 PreparedSelectedResolution::Ready(ready) => {
@@ -15481,14 +16874,16 @@ impl AnalyzerStore {
                         SelectedResolutionOperation {
                             _rust_nesting_guard: RustSelectedNestingGuard::new(
                                 captured_input
-                                    .languages
+                                    .languages()
                                     .iter()
                                     .any(|language| language.storage_language() == "rust"),
                             ),
                             captured_input,
-                            macro_frontier_reads: None,
+                            macro_frontier_reads,
+                            certified_macro_frontier_key: RefCell::new(None),
                             ready: *ready,
                             enumerated_mounts: OnceCell::new(),
+                            has_inactive_rust_placements: OnceCell::new(),
                             rust_overlay_root_routes: OnceCell::new(),
                             rust_rename_root_routes: OnceCell::new(),
                             go_context_selections: RefCell::default(),
@@ -15528,6 +16923,7 @@ impl AnalyzerStore {
                             jvm_package_target_memo: RefCell::default(),
                             jvm_package_uncertainty_memo: RefCell::default(),
                             jvm_package_presence_memo: RefCell::default(),
+                            jvm_model_selection: std::cell::OnceCell::new(),
                             jvm_declared_type_memo: RefCell::default(),
                             jvm_declared_owner_memo: RefCell::default(),
                             jvm_declaration_package_memo: RefCell::default(),
@@ -15561,6 +16957,7 @@ impl AnalyzerStore {
         input: SelectedResolutionOperationInput<'project, 'selection>,
         cancellation: &CancellationToken,
     ) -> Result<PreparedSelectedResolution<'store, 'project>> {
+        let input = input.into_parts();
         if cancellation.is_cancelled() {
             return Ok(PreparedSelectedResolution::Cancelled);
         }
@@ -15599,8 +16996,6 @@ impl AnalyzerStore {
             }
         }
         match validate_selected_overlay_authority(
-            input.project,
-            input.languages,
             input.overlay_masks,
             &input.content_mounts,
             cancellation,
@@ -15642,13 +17037,6 @@ impl AnalyzerStore {
                     return Ok(PreparedSelectedResolution::Stale(reason));
                 }
             };
-        if input
-            .languages
-            .iter()
-            .any(|language| language.storage_language() == "rust")
-        {
-            inventory.capture_project_overlay_oids(input.project)?;
-        }
         match validate_selected_content_mounts(&inventory, cancellation)? {
             SelectedContentValidationOutcome::Ready => {}
             SelectedContentValidationOutcome::Unavailable(reason) => {
@@ -15725,6 +17113,8 @@ impl AnalyzerStore {
                 analyzer: input.analyzer,
                 selected_read_cache: Rc::default(),
                 rust_macro_invocation_services: input.rust_macro_invocation_services.clone(),
+                rust_deref_models: input.rust_deref_models.clone(),
+                language_call_context: input.language_call_context.clone(),
                 read_reuse: input.read_reuse,
                 model_authority,
                 classification_models: input.classification_models.clone().or_else(|| {
@@ -15733,15 +17123,19 @@ impl AnalyzerStore {
                             .as_ref()
                             .and_then(|authority| authority.active_models())
                         {
-                            Some(models) => SelectedClassificationModels::Active(models),
+                            Some(models) => {
+                                SelectedClassificationModels::Active(models, Some(true))
+                            }
                             None => SelectedClassificationModels::Absent(None),
                         }
                     })
                 }),
                 analysis_generation: input.analysis_generation,
-                macro_walk: RefCell::default(),
+                macro_walk: SelectedTextualMacroWalkCache::default(),
                 macro_inputs: SelectedMacroInputRows::new(self.retention_budget()),
                 crate_rows: RefCell::default(),
+                rust_summary_has_unresolved_import_gaps: RefCell::default(),
+                rust_import_precedence_conflicts: RefCell::default(),
                 context_identities: SelectedContextIdentities::new(),
                 operation_demand_state: Arc::default(),
                 go_publications: RefCell::default(),
@@ -15754,6 +17148,7 @@ impl AnalyzerStore {
                 go_package_inventory_complete: RefCell::new(None),
                 go_package_inventory_fragments: RefCell::default(),
                 python_module_reads: Default::default(),
+                python_mutation_memo: Default::default(),
                 operation_candidate_cache: std::rc::Rc::new(
                     UnconditionalCandidateCache::for_operation(),
                 ),
@@ -15768,7 +17163,6 @@ impl AnalyzerStore {
                 unexpanded_item_macro_gaps: RefCell::default(),
                 public_diagnostic_sites: RefCell::default(),
                 obligation_site_ranges: RefCell::default(),
-                optional_diagnostic_overlays: OnceCell::new(),
                 optional_diagnostic_sources: OptionalDiagnosticSources::new(
                     self.retention_budget(),
                 ),
@@ -15795,32 +17189,6 @@ enum SelectedOverlayAuthorityValidation {
     Unavailable(SelectedResolutionUnavailable),
     Stale(SelectedResolutionStale),
     Cancelled,
-}
-
-struct SelectedOverlaySnapshot {
-    overlays: Option<Arc<WorkspaceOverlayContent>>,
-    digests: crate::hash::HashMap<String, [u8; 32]>,
-}
-
-fn selected_overlay_digests(
-    overlays: Option<Arc<WorkspaceOverlayContent>>,
-    cancellation: &CancellationToken,
-) -> Option<SelectedOverlaySnapshot> {
-    let overlay_entries = overlays
-        .as_deref()
-        .map(|content| content.entries())
-        .unwrap_or(&[]);
-    let mut overlay_digests = crate::hash::map_with_capacity(overlay_entries.len());
-    for (file, digest) in overlay_entries {
-        if cancellation.is_cancelled() {
-            return None;
-        }
-        overlay_digests.insert(crate::path_utils::rel_path_string(file), *digest);
-    }
-    Some(SelectedOverlaySnapshot {
-        overlays,
-        digests: overlay_digests,
-    })
 }
 
 fn validate_content_mount_authority(
@@ -15866,20 +17234,11 @@ fn validate_content_mount_authority(
 }
 
 fn validate_selected_overlay_authority(
-    project: &dyn Project,
-    languages: &[SelectedResolutionLanguage],
     overlay_masks: &[SelectedResolutionOverlayMask],
     content_mounts: &[SelectedResolutionContentMountRequest],
     cancellation: &CancellationToken,
 ) -> SelectedOverlayAuthorityValidation {
-    let Some(snapshot) = selected_overlay_digests(project.overlay_content(), cancellation) else {
-        return SelectedOverlayAuthorityValidation::Cancelled;
-    };
-    let overlay_entries = snapshot
-        .overlays
-        .as_deref()
-        .map(|content| content.entries())
-        .unwrap_or(&[]);
+    let overlay_digests = crate::hash::HashMap::default();
     let mut masks_by_key = crate::hash::map_with_capacity(overlay_masks.len());
     for mask in overlay_masks {
         if cancellation.is_cancelled() {
@@ -15890,21 +17249,7 @@ fn validate_selected_overlay_authority(
             mask,
         );
     }
-    let mut content_mounts_by_key = crate::hash::map_with_capacity(content_mounts.len());
-    for content_mount in content_mounts {
-        if cancellation.is_cancelled() {
-            return SelectedOverlayAuthorityValidation::Cancelled;
-        }
-        content_mounts_by_key.insert(
-            (
-                content_mount.storage_language(),
-                content_mount.persisted_relative_path(),
-            ),
-            content_mount,
-        );
-    }
-
-    match validate_content_mount_authority(content_mounts, &snapshot.digests, cancellation) {
+    match validate_content_mount_authority(content_mounts, &overlay_digests, cancellation) {
         SelectedOverlayAuthorityValidation::Ready => {}
         other => return other,
     }
@@ -15934,60 +17279,6 @@ fn validate_selected_overlay_authority(
         }
     }
 
-    for (file, _) in overlay_entries {
-        if cancellation.is_cancelled() {
-            return SelectedOverlayAuthorityValidation::Cancelled;
-        }
-        let semantic_language = crate::analyzer::common::language_for_file(file);
-        for language in languages
-            .iter()
-            .filter(|language| language.semantic_language() == semantic_language)
-        {
-            if cancellation.is_cancelled() {
-                return SelectedOverlayAuthorityValidation::Cancelled;
-            }
-            let persisted_relative_path = crate::path_utils::rel_path_string(file);
-            let key = (
-                language.storage_language(),
-                persisted_relative_path.as_str(),
-            );
-            let Some(mask) = masks_by_key.get(&key).copied() else {
-                return SelectedOverlayAuthorityValidation::Unavailable(
-                    SelectedResolutionUnavailable::MissingTransientOverlayInput {
-                        storage_language: language.storage_language().to_owned(),
-                        persisted_relative_path,
-                    },
-                );
-            };
-            if mask.intent() != SelectedResolutionOverlayIntent::Replacement {
-                return SelectedOverlayAuthorityValidation::Unavailable(
-                    SelectedResolutionUnavailable::MissingTransientOverlayInput {
-                        storage_language: language.storage_language().to_owned(),
-                        persisted_relative_path,
-                    },
-                );
-            }
-            let content_mount = content_mounts_by_key.get(&key).copied();
-            if content_mount.is_none() {
-                return SelectedOverlayAuthorityValidation::Unavailable(
-                    SelectedResolutionUnavailable::MissingTransientOverlayInput {
-                        storage_language: language.storage_language().to_owned(),
-                        persisted_relative_path,
-                    },
-                );
-            }
-            if content_mount
-                .is_some_and(|content_mount| content_mount.overlay_authority().is_none())
-            {
-                return SelectedOverlayAuthorityValidation::Unavailable(
-                    SelectedResolutionUnavailable::MissingTransientOverlayInput {
-                        storage_language: language.storage_language().to_owned(),
-                        persisted_relative_path,
-                    },
-                );
-            }
-        }
-    }
     SelectedOverlayAuthorityValidation::Ready
 }
 
@@ -16104,8 +17395,8 @@ impl SelectedResolutionOperation<'_, '_> {
                 &ResolutionSession::unbounded(),
             )?;
             let blueprint = match construction {
-                SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-                SelectedFactOperationBlueprintConstruction::Cancelled {
+                ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+                ConcreteFactOperationBlueprintConstruction::Cancelled {
                     cancellation_completion,
                     ..
                 } => {
@@ -16331,7 +17622,18 @@ impl SelectedResolutionOperation<'_, '_> {
                                 resolve_with_provider(
                                     operation,
                                     Some(provider),
-                                    Some((installer.0, prepared.as_ref())),
+                                    Some((
+                                        installer
+                                            .as_any()
+                                            .downcast_ref::<StoreDemandInstaller>()
+                                            .ok_or_else(|| {
+                                                StoreError::corrupt(
+                                                    "foreign native demand installer",
+                                                )
+                                            })?
+                                            .0,
+                                        prepared.as_ref(),
+                                    )),
                                 )
                             },
                         )? {
@@ -16394,7 +17696,10 @@ impl SelectedResolutionOperation<'_, '_> {
                                 ReferenceInventoryCompleteness::Unavailable
                             }
                             ResolutionCompletion::Incomplete(_) => {
-                                ReferenceInventoryCompleteness::Incomplete(completion.clone())
+                                ReferenceInventoryCompleteness::Incomplete(
+                                    completion.clone(),
+                                    frozen_reason_semantics(ready, &completion, |_| None),
+                                )
                             }
                         };
                         (certificate, completion)
@@ -16551,35 +17856,22 @@ impl SelectedResolutionOperation<'_, '_> {
         Ok(selected)
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub(crate) fn rust_cfg_activation_for_caller(
         &self,
         caller: &Path,
         condition: &brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition,
         cancellation: &CancellationToken,
     ) -> Result<Option<brokk_bifrost_rust::selected_context::RustSelectedActivation>> {
-        use brokk_bifrost_rust::selected_context::RustSelectedActivation;
-        let mut activation = None;
-        for key in self.rust_crate_keys_for_file(caller, cancellation)? {
-            if cancellation.is_cancelled() {
-                return Ok(None);
-            }
-            let atoms: String = self
-                .ready
-                .inventory
-                .connection()
-                .prepare_cached(rust_crate_context::CFG)?
-                .query_row([key.as_slice()], |row| row.get(0))?;
-            let atoms = serde_json::from_str(&atoms)
-                .map_err(|error| StoreError::corrupt(error.to_string()))?;
-            let selected = brokk_bifrost_rust::cfg::crate_activation(&atoms, condition);
-            if activation.is_some_and(|previous| previous != selected) {
-                return Ok(Some(RustSelectedActivation::Unknown));
-            }
-            activation = Some(selected);
-        }
-        Ok((!cancellation.is_cancelled())
-            .then_some(activation.unwrap_or(RustSelectedActivation::Unknown)))
+        self.ready
+            .macro_walk
+            .with_memo(self.ready.store.retention_budget(), || {
+                rust_textual_macro::Lookup::new(
+                    &self.ready.inventory,
+                    &self.ready.macro_walk,
+                    &mut |_| true,
+                )
+                .rust_cfg_activation_for_caller(caller, condition, cancellation)
+            })
     }
 
     /// Evaluate a reference site's cfg by searching assignments to its
@@ -16659,6 +17951,27 @@ impl SelectedResolutionOperation<'_, '_> {
         ) -> Result<P>,
         cancelled: P,
     ) -> Result<Option<BoundedResolution<SelectedResolutionOperationOutcome<P>>>> {
+        self.declaration_at_range_with_operation(
+            locator,
+            budget,
+            cancellation,
+            |operation, definitions, cancellation, session| {
+                project(&operation.ready, definitions, cancellation, session)
+            },
+            cancelled,
+        )
+    }
+
+    /// The declaration route with a projection that reads the whole operation,
+    /// which is what the object-safe facade hands its callback.
+    fn declaration_at_range_with_operation<P>(
+        &mut self,
+        locator: &SelectedSemanticLocator,
+        budget: ReceiverAnalysisBudget,
+        cancellation: &CancellationToken,
+        project: impl FnOnce(&Self, &[SemanticId], &CancellationToken, &ResolutionSession) -> Result<P>,
+        cancelled: P,
+    ) -> Result<Option<BoundedResolution<SelectedResolutionOperationOutcome<P>>>> {
         if let Some(reason) = self.ready.terminal_stale() {
             return Ok(Some(BoundedResolution::Complete {
                 value: SelectedResolutionOperationOutcome::Stale(reason),
@@ -16687,44 +18000,12 @@ impl SelectedResolutionOperation<'_, '_> {
         Ok(Some(session.finish(outcome)))
     }
 
-    /// Read a declaration projection without request final authority. The
-    /// caller must check final authority after releasing a lent Rust window.
-    #[doc(hidden)]
-    pub fn declaration_at_range_projection_bounded<P>(
-        &self,
-        locator: &SelectedSemanticLocator,
-        budget: ReceiverAnalysisBudget,
-        cancellation: &CancellationToken,
-        project: impl FnOnce(
-            &ReadySelectedResolution<'_, '_>,
-            &[SemanticId],
-            &CancellationToken,
-            &ResolutionSession,
-        ) -> Result<P>,
-        cancelled: P,
-    ) -> Result<Option<BoundedResolution<P>>> {
-        Ok(self
-            .declaration_at_range_projection_in_session(
-                locator,
-                budget,
-                cancellation,
-                project,
-                cancelled,
-            )?
-            .map(|(projection, session)| session.finish(projection)))
-    }
-
     fn declaration_at_range_projection_in_session<P>(
         &self,
         locator: &SelectedSemanticLocator,
         budget: ReceiverAnalysisBudget,
         cancellation: &CancellationToken,
-        project: impl FnOnce(
-            &ReadySelectedResolution<'_, '_>,
-            &[SemanticId],
-            &CancellationToken,
-            &ResolutionSession,
-        ) -> Result<P>,
+        project: impl FnOnce(&Self, &[SemanticId], &CancellationToken, &ResolutionSession) -> Result<P>,
         cancelled: P,
     ) -> Result<Option<(P, ResolutionSession)>> {
         let session = ResolutionSession::bounded(budget, Some(cancellation));
@@ -16754,7 +18035,7 @@ impl SelectedResolutionOperation<'_, '_> {
             LocatedSemantics::Cancelled => cancelled,
             LocatedSemantics::Found(definitions) => {
                 if !cancellation.is_cancelled() && session.scope_step() {
-                    project(&self.ready, &definitions, cancellation, &session)?
+                    project(self, &definitions, cancellation, &session)?
                 } else {
                     cancelled
                 }
@@ -16968,12 +18249,13 @@ impl SelectedResolutionOperation<'_, '_> {
         match self.with_prepared_rust_macro_frontiers(macro_callers, cancellation, || {
             // Rust point requests use this entry and call the installer directly, not the generic arm.
             // Routing them through the generic arm changes statement counts (see the Rust point pins).
-            match rust_demand::RUST_DEMAND_INSTALLER.0.prepare_caller(
-                self,
-                caller,
-                cancellation,
-                Some(session),
-            )? {
+            match rust_demand::RUST_DEMAND_INSTALLER
+                .as_any()
+                .downcast_ref::<StoreDemandInstaller>()
+                .ok_or_else(|| StoreError::corrupt("foreign native demand installer"))?
+                .0
+                .prepare_caller(self, caller, cancellation, Some(session))?
+            {
                 NativeDemandPreparationOutcome::Ready(prepared) => {
                     let demand = prepared
                         .downcast_ref::<RustCallerDemand>()
@@ -17406,8 +18688,8 @@ impl SelectedResolutionOperation<'_, '_> {
             let observed_typed = SeamProfiled::observing(&persisted_typed);
             let blueprint =
                 match ready.collect_blueprint_in_session(context, cancellation, session)? {
-                    SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-                    SelectedFactOperationBlueprintConstruction::Cancelled {
+                    ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+                    ConcreteFactOperationBlueprintConstruction::Cancelled {
                         cancellation_completion,
                         ..
                     } => {
@@ -18049,8 +19331,8 @@ impl SelectedResolutionOperation<'_, '_> {
             let observed_lexical = SeamProfiled::observing(&persisted_lexical);
             let observed_typed = SeamProfiled::observing(&persisted_typed);
             let blueprint = match ready.collect_blueprint(context, cancellation)? {
-                SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-                SelectedFactOperationBlueprintConstruction::Cancelled {
+                ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+                ConcreteFactOperationBlueprintConstruction::Cancelled {
                     cancellation_completion,
                     contextual_reverse_inventory_completion,
                 } => {
@@ -18211,8 +19493,8 @@ impl SelectedResolutionOperation<'_, '_> {
             let observed_lexical = SeamProfiled::observing(&persisted_lexical);
             let observed_typed = SeamProfiled::observing(&persisted_typed);
             let blueprint = match ready.collect_blueprint(context, cancellation)? {
-                SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-                SelectedFactOperationBlueprintConstruction::Cancelled {
+                ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+                ConcreteFactOperationBlueprintConstruction::Cancelled {
                     cancellation_completion,
                     ..
                 } => {
@@ -18318,8 +19600,8 @@ impl SelectedResolutionOperation<'_, '_> {
             SelectedResolutionContextValidationOutcome::Cancelled => return Ok(None),
         };
         let blueprint = match self.ready.collect_blueprint(context, cancellation)? {
-            SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-            SelectedFactOperationBlueprintConstruction::Cancelled { .. } => return Ok(None),
+            ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+            ConcreteFactOperationBlueprintConstruction::Cancelled { .. } => return Ok(None),
         };
         if matches!(
             self.ready.register_context(&blueprint, cancellation)?,
@@ -18430,7 +19712,7 @@ impl ReadySelectedResolution<'_, '_> {
         &self,
         context: SelectedResolutionContextInputs,
         cancellation: &CancellationToken,
-    ) -> Result<SelectedFactOperationBlueprintConstruction> {
+    ) -> Result<ConcreteFactOperationBlueprintConstruction> {
         self.collect_blueprint_in_session(context, cancellation, &ResolutionSession::unbounded())
     }
 
@@ -18442,10 +19724,10 @@ impl ReadySelectedResolution<'_, '_> {
     ) -> Result<reverse::ReverseBatch<SelectedFactOperationBlueprint, L>> {
         Ok(
             match self.collect_blueprint_in_session(context, cancellation, session)? {
-                SelectedFactOperationBlueprintConstruction::Ready(blueprint) => {
+                ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => {
                     reverse::ReverseBatch::Ready(blueprint)
                 }
-                SelectedFactOperationBlueprintConstruction::Cancelled {
+                ConcreteFactOperationBlueprintConstruction::Cancelled {
                     cancellation_completion,
                     ..
                 } => reverse::ReverseBatch::Cancelled {
@@ -18462,7 +19744,7 @@ impl ReadySelectedResolution<'_, '_> {
         context: SelectedResolutionContextInputs,
         cancellation: &CancellationToken,
         session: &ResolutionSession,
-    ) -> Result<SelectedFactOperationBlueprintConstruction> {
+    ) -> Result<ConcreteFactOperationBlueprintConstruction> {
         self.rust_forward_build_view()
             .collect_blueprint_in_session(context, cancellation, session)
     }
@@ -18474,30 +19756,9 @@ impl ReadySelectedResolution<'_, '_> {
         memo: Option<&file_context::ContextBlueprintMemo>,
         cancellation: &CancellationToken,
         session: &ResolutionSession,
-    ) -> Result<SelectedFactOperationBlueprintConstruction> {
+    ) -> Result<ConcreteFactOperationBlueprintConstruction> {
         self.rust_forward_build_view()
             .collect_blueprint_with_projection_memo(context, memo, cancellation, session)
-    }
-
-    /// Check every context anchor against the selection and against the blob
-    /// that owns it, before the context registers anything.
-    ///
-    /// An anchor used to be translated here as well: its blob's whole identity
-    /// catalog was walked into the rebaser so that the anchor's storage-local
-    /// key could be read back out of it and registered again. The anchor's
-    /// runtime ID now names its own mount, and its key is the position it
-    /// occupies in that mount's interior identity catalog, so there is nothing
-    /// to translate and nothing to register. The check is still worth its
-    /// read: an anchor its blob does not own would name no rows, and the
-    /// answer would be silently short rather than reported.
-    fn validate_context_local_semantic_anchors(
-        &self,
-        persisted: &SelectedResolutionLexicalSource<'_, '_>,
-        blueprint: &SelectedFactOperationBlueprint,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<()>> {
-        self.rust_forward_build_view()
-            .validate_context_local_semantic_anchors(persisted, blueprint, cancellation)
     }
 
     #[doc(hidden)]
@@ -18506,82 +19767,8 @@ impl ReadySelectedResolution<'_, '_> {
         blueprint: &SelectedFactOperationBlueprint,
         cancellation: &CancellationToken,
     ) -> Result<ContextRegistrationOutcome> {
-        if cancellation.is_cancelled() {
-            return Ok(ContextRegistrationOutcome::Cancelled);
-        }
-        // Anchor translation registers each named mount's identity catalog
-        // with the live rebaser, so it must finish before the staged clone is
-        // taken or the clone would not carry those keys.
-        let persisted = self.lexical_source();
-        if self
-            .validate_context_local_semantic_anchors(&persisted, blueprint, cancellation)?
-            .is_none()
-        {
-            return Ok(ContextRegistrationOutcome::Cancelled);
-        }
-        let mut staged = self.inventory.mount_rebaser().borrow().clone();
-        if cancellation.is_cancelled() {
-            return Ok(ContextRegistrationOutcome::Cancelled);
-        }
-        for &identity in blueprint.shared_semantic_identities() {
-            if cancellation.is_cancelled() {
-                return Ok(ContextRegistrationOutcome::Cancelled);
-            }
-            staged.register_shared_semantic(identity);
-        }
-        // Context-local numbers follow encounter order. Register gaps in their
-        // canonical content order so a restored context cannot change the
-        // shared-name interner's order or the resulting publication.
-        let mut gaps = blueprint
-            .context_owned_gap_identities()
-            .iter()
-            .map(|&reason| Ok((blueprint.context_owned_semantic_digest(reason)?, reason)))
-            .collect::<Result<Vec<_>>>()?;
-        gaps.sort_unstable_by_key(|(digest, _)| *digest);
-        for (digest, reason) in gaps {
-            if cancellation.is_cancelled() {
-                return Ok(ContextRegistrationOutcome::Cancelled);
-            }
-            staged.register_context_owned_semantic(reason, digest, &self.inventory.shared_names());
-        }
-        for &node in blueprint.boundary_nodes() {
-            if cancellation.is_cancelled() {
-                return Ok(ContextRegistrationOutcome::Cancelled);
-            }
-            staged.register_context_boundary(node);
-        }
-        if cancellation.is_cancelled() {
-            return Ok(ContextRegistrationOutcome::Cancelled);
-        }
-        *self.inventory.mount_rebaser().borrow_mut() = staged;
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            let rebaser = self.inventory.mount_rebaser().borrow();
-            let snapshot = SelectedResolutionBoundarySnapshotForTest {
-                universal_root: rebaser
-                    .node_provenance(BindingNodeId::universal_root())
-                    .expect("the selected rebaser retains the universal root"),
-                boundaries: blueprint
-                    .boundary_nodes()
-                    .iter()
-                    .copied()
-                    .map(|node| {
-                        (
-                            node,
-                            rebaser
-                                .node_provenance(node)
-                                .expect("every validated Java boundary is registered"),
-                        )
-                    })
-                    .collect(),
-                callable_static_import_boundaries: blueprint
-                    .callable_static_import_boundaries_for_test()
-                    .into(),
-            };
-            SELECTED_RESOLUTION_BOUNDARY_SNAPSHOT
-                .with(|observed| *observed.borrow_mut() = Some(snapshot));
-        }
-        Ok(ContextRegistrationOutcome::Ready)
+        self.rust_forward_build_view()
+            .register_context(blueprint, cancellation)
     }
 
     fn reverse_register_in_session<L>(
@@ -18590,15 +19777,9 @@ impl ReadySelectedResolution<'_, '_> {
         cancellation: &CancellationToken,
         session: &ResolutionSession,
     ) -> Result<reverse::ReverseBatch<(), L>> {
-        Ok(
-            match self.register_context_in_session(blueprint, cancellation, session)? {
-                ContextRegistrationOutcome::Cancelled => reverse::ReverseBatch::Cancelled {
-                    stage: reverse::ReverseCancellationStage::Register,
-                    completion: cancelled_completion(),
-                },
-                _ => reverse::ReverseBatch::Ready(()),
-            },
-        )
+        Ok(self
+            .register_context_in_session(blueprint, cancellation, session)?
+            .into())
     }
 
     fn register_context_in_session(
@@ -18701,10 +19882,9 @@ impl ReadySelectedResolution<'_, '_> {
                 cancellation,
                 session,
             )? {
-                LocatedSemantics::Cancelled => reverse::ReverseBatch::Cancelled {
-                    stage: reverse::ReverseCancellationStage::Locator,
-                    completion: cancelled_completion(),
-                },
+                LocatedSemantics::Cancelled => {
+                    reverse::ReverseBatch::cancelled(reverse::ReverseCancellationStage::Locator)
+                }
                 found => reverse::ReverseBatch::Ready(found),
             },
         )
@@ -18717,7 +19897,7 @@ impl ReadySelectedResolution<'_, '_> {
         cancellation: &CancellationToken,
         session: &ResolutionSession,
     ) -> Result<LocatedSemantics> {
-        if !session.scope_step() || cancellation.is_cancelled() {
+        if !super::resolution_lexical::lookup_scope_step(session, cancellation)? {
             return Ok(LocatedSemantics::Cancelled);
         }
         Ok(
@@ -18738,7 +19918,7 @@ impl ReadySelectedResolution<'_, '_> {
         cancellation: &CancellationToken,
         session: &ResolutionSession,
     ) -> Result<LocatedSemantic> {
-        if !session.scope_step() {
+        if !super::resolution_lexical::lookup_scope_step(session, cancellation)? {
             return Ok(LocatedSemantic::Cancelled);
         }
         self.lookup_locator(persisted, locator, cancellation)
@@ -18747,6 +19927,15 @@ impl ReadySelectedResolution<'_, '_> {
     #[doc(hidden)]
     pub fn finish<T>(
         &mut self,
+        value: T,
+        completion: &ResolutionCompletion,
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedResolutionOperationOutcome<T>> {
+        self.finish_read(value, completion, cancellation)
+    }
+
+    fn finish_read<T>(
+        &self,
         value: T,
         completion: &ResolutionCompletion,
         cancellation: &CancellationToken,
@@ -18764,7 +19953,7 @@ impl ReadySelectedResolution<'_, '_> {
     }
 
     fn finish_inner<T>(
-        &mut self,
+        &self,
         value: T,
         completion: &ResolutionCompletion,
         cancellation: &CancellationToken,
@@ -18876,17 +20065,14 @@ impl ReadySelectedResolution<'_, '_> {
                 },
             ));
         }
-        let Some(snapshot) = selected_overlay_digests(self.project.overlay_content(), cancellation)
-        else {
+        if cancellation.is_cancelled() {
             return Ok(SelectedResolutionOperationOutcome::Cancelled(
                 completion.combine(&cancelled_completion()),
             ));
-        };
-        match validate_content_mount_authority(
-            &self.content_mounts,
-            &snapshot.digests,
-            cancellation,
-        ) {
+        }
+        let overlay_digests = crate::hash::HashMap::default();
+        match validate_content_mount_authority(&self.content_mounts, &overlay_digests, cancellation)
+        {
             SelectedOverlayAuthorityValidation::Ready => {}
             SelectedOverlayAuthorityValidation::Unavailable(reason) => {
                 return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
@@ -19249,7 +20435,12 @@ pub(super) fn rust_crate_point_sql_pins() -> Vec<(&'static str, &'static str, us
 
 pub(super) const RUST_GRAPH_DEFINITIONS_SQL: &str =
     "SELECT DISTINCT mount.mount_ordinal, site.semantic_key
- FROM selected_rust_unit_members AS member
+ FROM selected_rust_unit_summaries AS units
+ CROSS JOIN main.resolution_unit_summary_members AS members ON members.summary_id=units.summary_id
+ CROSS JOIN temp.selected_unit_member_blobs AS member
+  ON member.summary_id=members.summary_id AND member.member_ordinal=members.member_ordinal
+ AND member.workspace_id=units.workspace_id AND member.lang=units.lang
+ AND member.generation=units.generation AND member.revision=units.revision
  CROSS JOIN temp.selected_resolution_mounts AS mount
   ON mount.blob_id=member.blob_id
  AND mount.persisted_relative_path=member.rel_path AND mount.storage_language='rust'
@@ -19265,30 +20456,26 @@ pub mod heap_pin;
 #[doc(hidden)]
 pub use heap_pin::heap_pin_bytes;
 
-/// Root-presence decisions consumed by one selected JVM operation.
 #[doc(hidden)]
-pub type ConsumedJvmRootPresence =
-    Vec<(String, crate::analyzer::resolution::JvmSelectedRootPresence)>;
+pub use brokk_bifrost_resolution::operation::{ConsumedJvmRootPresence, JvmRootPresenceReadHandle};
 
-/// A query-scoped view of the selected operation's finite JVM root decisions.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct JvmRootPresenceReadHandle {
-    memo: std::rc::Rc<RefCell<super::resolution_lexical::JvmRootPresenceReadMemo>>,
-}
+/// The store memo behind the engine's `RootPresenceReads` capability.
+struct RootPresenceMemoReads(
+    std::rc::Rc<RefCell<super::resolution_lexical::JvmRootPresenceReadMemo>>,
+);
 
-impl JvmRootPresenceReadHandle {
-    pub fn consumed(&self) -> ConsumedJvmRootPresence {
-        self.memo.borrow().consumed()
+impl brokk_bifrost_resolution::operation::RootPresenceReads for RootPresenceMemoReads {
+    fn consumed(&self) -> ConsumedJvmRootPresence {
+        self.0.borrow().consumed()
     }
 }
 
 impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
     #[doc(hidden)]
     pub fn root_presence_read_handle(&self) -> JvmRootPresenceReadHandle {
-        JvmRootPresenceReadHandle {
-            memo: std::rc::Rc::clone(&self.ready.jvm_root_presence_memo),
-        }
+        JvmRootPresenceReadHandle::new(std::rc::Rc::new(RootPresenceMemoReads(std::rc::Rc::clone(
+            &self.ready.jvm_root_presence_memo,
+        ))))
     }
     /// Root presence decisions actually consumed by this selected operation.
     #[doc(hidden)]
@@ -19666,10 +20853,7 @@ mod partial_reverse_session_tests {
             if !session.round_step() {
                 return Ok(ReverseBatch::Ready(ReverseSessionEnd::Stopped {
                     reports,
-                    stop: ReverseBatch::Cancelled {
-                        stage: ReverseCancellationStage::Context,
-                        completion: cancelled_completion(),
-                    },
+                    stop: ReverseBatch::cancelled(ReverseCancellationStage::Context),
                 }));
             }
             reports.push(ReverseSessionReport::Found {
@@ -19736,6 +20920,38 @@ mod partial_reverse_session_tests {
     }
 
     #[test]
+    #[hardwon(
+        "#18130: unavailable reverse sessions aborted instead of reporting an incomplete answer"
+    )]
+    fn unavailable_session_preserves_work_and_reason() {
+        for (reason, store_failure) in [
+            ("provider_rows_incomplete", false),
+            ("native_store_error", true),
+        ] {
+            let partial = confirm_reverse_session_bounded_partial::<(), ()>(
+                1,
+                budget(100),
+                &CancellationToken::new(),
+                |session, _| {
+                    assert!(session.round_step());
+                    if store_failure {
+                        session.mark_store_failure();
+                    } else {
+                        session.mark_unavailable(reason);
+                    }
+                    Ok(ReverseBatch::Ready(ReverseSessionEnd::Finished(Vec::new())))
+                },
+            )
+            .unwrap();
+            assert_eq!(partial.work.resolution_rounds, 1);
+            assert!(matches!(partial.session,
+                PartialReverseSession::Resolved(ReverseBatch::Unavailable(
+                    SelectedResolutionUnavailable::CatalogInputUnavailable { reason: actual }
+                )) if actual == reason));
+        }
+    }
+
+    #[test]
     #[hardwon("#13145: a real cancellation must still cancel the whole reverse session")]
     fn a_real_cancellation_is_not_a_budget_stop() {
         let cancellation = CancellationToken::new();
@@ -19750,10 +20966,7 @@ mod partial_reverse_session_tests {
                     Ok(ReverseSessionEnd::Finished(reports)) => {
                         ReverseBatch::Ready(ReverseSessionEnd::Stopped {
                             reports,
-                            stop: ReverseBatch::Cancelled {
-                                stage: ReverseCancellationStage::Context,
-                                completion: cancelled_completion(),
-                            },
+                            stop: ReverseBatch::cancelled(ReverseCancellationStage::Context),
                         })
                     }
                     _ => unreachable!("two sites fit a hundred-round budget"),
@@ -19805,4 +21018,116 @@ pub(super) fn allocation_test_selected_macro_inputs() -> AllocatedMacroInputRows
             })
             .collect(),
     )
+}
+
+impl<'store: 'input, 'input> From<SelectedResolutionOperationOpenOutcome<'store, 'input>>
+    for SelectedOperationOpenOutcome<'input>
+{
+    fn from(outcome: SelectedResolutionOperationOpenOutcome<'store, 'input>) -> Self {
+        match outcome {
+            SelectedResolutionOperationOpenOutcome::Ready(operation) => Self::Ready(operation),
+            SelectedResolutionOperationOpenOutcome::Unavailable(reason) => {
+                Self::Unavailable(reason)
+            }
+            SelectedResolutionOperationOpenOutcome::Stale(reason) => Self::Stale(reason),
+            SelectedResolutionOperationOpenOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl brokk_bifrost_resolution::language_support::PythonMutationQueryApi
+    for PythonMutationQuery<'_, '_>
+{
+    fn implicit_inputs(
+        &self,
+        identities: &crate::analyzer::resolution::selected_context::SelectedContextIdentities,
+        environment: i64,
+        owner: crate::analyzer::resolution::SemanticId,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<crate::analyzer::resolution::ImplicitBaseInputs>> {
+        crate::analyzer::store::python_member_rows::implicit_inputs(
+            identities,
+            environment,
+            owner,
+            cancellation,
+            self,
+        )
+    }
+}
+
+/// Solver-owned construction, erased only at the selected-operation API boundary.
+#[allow(clippy::large_enum_variant)]
+pub enum ConcreteFactOperationBlueprintConstruction {
+    Ready(SelectedFactOperationBlueprint),
+    Cancelled {
+        cancellation_completion: ResolutionCompletion,
+        contextual_reverse_inventory_completion: ResolutionCompletion,
+    },
+}
+
+impl ConcreteFactOperationBlueprintConstruction {
+    fn into_api(self) -> SelectedFactOperationBlueprintConstruction {
+        use brokk_bifrost_resolution::resolution::snapshot_api::SelectedFactOperationBlueprintConstruction as Api;
+        match self {
+            Self::Ready(blueprint) => Api::Ready(std::sync::Arc::new(blueprint)),
+            Self::Cancelled {
+                cancellation_completion,
+                contextual_reverse_inventory_completion,
+            } => Api::Cancelled {
+                cancellation_completion,
+                contextual_reverse_inventory_completion,
+            },
+        }
+    }
+}
+
+fn concrete_fact_blueprint(
+    blueprint: &dyn brokk_bifrost_resolution::resolution::snapshot_api::SelectedFactResolutionBlueprintApi,
+) -> Result<&SelectedFactOperationBlueprint> {
+    blueprint
+        .as_any()
+        .downcast_ref::<SelectedFactOperationBlueprint>()
+        .ok_or_else(|| StoreError::new("selected blueprint belongs to a different solver"))
+}
+
+#[cfg(test)]
+mod blueprint_api_boundary_tests {
+    use super::*;
+    use brokk_bifrost_resolution::resolution::local_identity::ResolutionSemanticIdentity;
+    use brokk_bifrost_resolution::resolution::snapshot_api::SelectedFactResolutionBlueprintApi;
+
+    struct ForeignBlueprint;
+    impl SelectedFactResolutionBlueprintApi for ForeignBlueprint {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn context_token(&self) -> crate::analyzer::resolution::SelectedContextPathToken {
+            unimplemented!()
+        }
+        fn boundary_nodes(&self) -> &[crate::analyzer::resolution::BindingNodeId] {
+            unimplemented!()
+        }
+        fn context_owned_gap_identities(&self) -> &std::collections::BTreeSet<SemanticId> {
+            unimplemented!()
+        }
+        fn context_owned_semantic_digest(&self, _: SemanticId) -> Result<[u8; 32]> {
+            unimplemented!()
+        }
+        fn shared_semantic_identities(&self) -> &[ResolutionSemanticIdentity] {
+            unimplemented!()
+        }
+        fn fragment_local_semantic_identities(
+            &self,
+        ) -> &[(BindingFragmentId, ResolutionSemanticIdentity)] {
+            unimplemented!()
+        }
+        fn contextual_reverse_inventory_completion(&self) -> &ResolutionCompletion {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn foreign_blueprint_returns_an_error_without_reading_metadata() {
+        assert!(concrete_fact_blueprint(&ForeignBlueprint).is_err());
+    }
 }

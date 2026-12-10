@@ -1,15 +1,19 @@
 # Unified cache migrations
 
-`0125-baseline.sql` is the complete cache schema and the permanent compatibility
-floor. Stores below schema 125 are rebuildable derived state: startup does not
+`0589-baseline.sql` is the complete cache schema and the compatibility
+floor. #15587 M2b established floor 0585; M2c folds four satellites and eight
+language manifests, adopts rowid storage for measured large payloads, and
+removes audited codec-only CHECKs after #15702 decoder hardening.
+Stores below schema 589 are rebuildable derived state: startup does not
 import them, and removes their database, SQLite sidecars, and analyzer-build
-lock after it proves the store idle. A valid schema-125 store is upgraded.
+lock after it proves the store idle. A valid schema-589 store is upgraded.
 
-To change the cache schema, add one numbered SQL file beginning with 0126 and
+To change the cache schema, add one numbered SQL file beginning with 0591 and
 one corresponding entry to `POST_BASELINE_MIGRATIONS` in `src/cache_db.rs`.
 Migration SQL must contain only schema and data changes, terminate statements
 with semicolons, and omit transaction control and connection PRAGMAs. All
-pending entries run in one transaction.
+pending entries run in one transaction. A migration that wants statistics gone for an unchanged
+index must write replacement statistics or change the index definition.
 
 After merging the latest `origin/master` into a branch that adds a migration,
 including the last merge before marking it ready, run `node
@@ -315,14 +319,6 @@ and surfaces that recorded the previous key are discarded and recomputed.
 Migration `0213-drop-redundant-reverse-gap-site-index.sql` removes the redundant Rust
 reverse-gap site index. The WITHOUT ROWID primary key already serves its
 `(blob_id, site)` lookups with the same covering columns.
-
-Migration `0215-sample-seal-validation.sql` samples per-blob publication
-consistency checks through the writer's deterministic `bifrost_seal_validates`
-SQL function. Tests and `test-support` builds validate every blob; production
-validates blob IDs divisible by 64, or every blob when
-`BIFROST_SEAL_VALIDATION=all` is set before the first decision. Immutability and
-publication state-order guards remain unconditional. Every writable store
-connection must register the function; a missing registration fails the seal.
 
 Migration `0222-field-slot-exact-result-sources.sql` rebuilds the field-slot atom
 table while preserving its rows, primary key, foreign key and checks. It admits
@@ -885,3 +881,64 @@ primary-key-ordered footprint table in O(1) startup DDL. The new v4 producer
 domain makes legacy v3 evidence miss fail closed. Background cache GC drains
 legacy footprint leaves in bounded batches and retains live-owner v3 metadata
 headers until replacement or expiry.
+
+Migration `0572-rust-summary-surface-placement-export-impl.sql` is compatible. It adds the
+placement, export and impl surface-coordinate tables and the per-family seal.
+Historical dense-coordinate rows remain readable at their original publications.
+
+Migration `0574-rust-frontier-reader-sets.sql` (#16342) is **BREAKING**. Its
+additive DDL is O(1); the v5 producer domain makes legacy v4 frontiers miss
+fail closed once. Legacy `rust_frontier_readers` and
+`rust_frontier_footprints_v2` coexist with the new tables and drain through
+replacement, workspace teardown, and cascades. A follow-up will drop the
+retired v4 tables once v5 settles. GC retires unreferenced v5 reader sets by
+clearing their digest, then drains their footprints in bounded batches before
+deleting the empty sets; publishers cannot find retired sets.
+
+Migration `0576-consolidate-semantic-ir-jsonb.sql` (#15587 M3b) is COMPATIBLE. It
+replaces the 56 ordinary and 57 candidate-macro relational semantic IR tables
+with three tables on each side. `semantic_ir_publications` keeps the head and
+adds the blob-wide texts, declaration segments and locators as positional
+JSONB. `semantic_ir_procedures` has one row per procedure: the procedure
+header as columns, and the procedure's fact rows, partial flows and
+footprint / call-control coverage as positional JSONB (`body`,
+`partial_flows`, `coverage`). `candidate_macro_semantic_ir_publications`,
+`candidate_macro_semantic_ir_procedures` and
+`candidate_macro_semantic_ir_candidates` hold the guarded candidate-macro
+alternates with their own texts, segments and locators; no row or arena is
+shared with the ordinary tables, and a candidate procedure keeps its body only.
+No SQL statement selects an IR child column, so none of them is relational. The
+Rust decoder validates every tag, field and JSONB shape and returns a typed
+corruption error, so the per-column enum CHECK constraints are not recreated.
+Every stored head is dropped, because the semantic-ir-rows lever moves with it
+and every head is stale; blobs re-derive their IR on demand.
+
+Migration `0578-consolidate-js-php-py-rb-source-arenas.sql` (#15587 M3d) is
+COMPATIBLE. It replaces the 27 whole-blob child tables of the JS/TS,
+PHP, Python and Ruby source families with one `source_<family>_arenas` row per
+blob holding the family as positional JSONB arrays, and it drops the four
+`*_manifests_validate` triggers and the four accounting views that read those
+tables (the views are recreated over the arena). The manifests keep their
+expected counts, `logical_rows` and `payload_bytes`; each reader decodes the
+arena totally, then re-derives the counts and accounting and compares them with
+the manifest. The JavaScript, TypeScript, PHP, Python and Ruby salts in
+`epoch.rs` carry `15587-source-arenas-js-php-py-rb`, so rows written under the
+old layout belong to a previous generation and are collected as stale.
+
+Migration `0579-consolidate-cpp-source-arenas.sql` (#15587 M3d wave 2b) is
+COMPATIBLE. It replaces the 22 whole-blob child tables
+of the C++ source family with one `source_cpp_arenas` row per blob holding the
+includes, using directives, namespace aliases and per-declaration members,
+bases, callable shapes, context and template arguments as positional JSONB
+arrays. `source_cpp_declarations` and `source_cpp_declaration_paths` stay
+relational because the candidate-name query selects inside them, and
+`source_cpp_manifests` is unchanged. The migration drops
+`source_cpp_manifests_validate` (with IF EXISTS) and the accounting view
+`source_cpp_fact_costs`, which it recreates over the declaration rows, their
+paths and the arena. The reader decodes the arena totally, joins it to the
+declaration rows by declaration id, then re-derives the manifest counts and
+accounting and compares them with the manifest. The C++ salt in `epoch.rs`
+carries `15587-source-arenas-cpp`, so rows written under the old layout belong
+to a previous generation and are collected as stale.
+
+Migration `0580-consolidate-scala-java-source-arenas.sql` (#15587 M3d Wave 2a) folds 25 whole-blob child tables into Scala and Java JSONB arenas. Writers validate dropped constraints before insertion, and decoders reject corrupt arenas. Guarded DDL permits downgrade replay.

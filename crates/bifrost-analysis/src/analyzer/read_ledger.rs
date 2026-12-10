@@ -49,6 +49,7 @@
 pub use brokk_bifrost_store_api::read_ledger::{ReadSetDigest, SelectionRead, read_set_digest};
 
 use crate::hash::{HashMap, HashSet};
+use brokk_bifrost_core::analyzer::memo_attribution::ExecutionDependenceProvenance;
 use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
 use std::borrow::Cow;
 use std::hash::BuildHasher;
@@ -124,7 +125,10 @@ pub use crate::analyzer::semantic::read_ledger::IndexFamily;
 #[allow(unused_imports)]
 pub(crate) use crate::analyzer::semantic::read_ledger::READ_KEY_DOMAIN;
 /// Domain for the digest of a whole read set.
-pub use crate::analyzer::semantic::read_ledger::{FactSubject, WorkspaceFactFamily};
+pub use crate::analyzer::semantic::read_ledger::{
+    FactSubject, MetadataPathState, WorkspaceFactFamily, workspace_metadata_read_key,
+    workspace_metadata_read_path,
+};
 
 pub use crate::analyzer::semantic::read_ledger::LookupKind;
 
@@ -346,6 +350,13 @@ pub fn absent_summary_digest() -> StableDigest {
     absent_answer_digest(ABSENT_SUMMARY_DOMAIN)
 }
 
+/// The canonical digest of one target's importer answer.
+pub fn importer_answer_digest(
+    files: &brokk_bifrost_core::hash::HashSet<ProjectFile>,
+) -> StableDigest {
+    file_set_digest(files)
+}
+
 /// The canonical digest of an answer that is a set of files.
 pub fn file_set_digest<'a>(files: impl IntoIterator<Item = &'a ProjectFile>) -> StableDigest {
     let mut paths = files.into_iter().map(rel_path_string).collect::<Vec<_>>();
@@ -425,15 +436,168 @@ const MAX_READ_SNAPSHOT_NODES: usize = 256;
 const MAX_REFERENCED_READ_KEYS: usize = 16_384;
 
 #[derive(Debug)]
-struct ReadSnapshot {
+pub struct ReadSnapshot {
     capture: u64,
     generation: u64,
     local: Arc<LocalReadKeys>,
     inputs: Vec<ReadInput>,
     nodes: usize,
     key_entries: usize,
-    // At most one canonical publication per immutable snapshot.
-    canonical: OnceLock<Arc<[ReadKey]>>,
+}
+
+/// Detached immutable read backing, ready for attribution capture.
+#[derive(Debug)]
+pub struct DetachedReadSnapshot(pub Arc<ReadSnapshot>);
+
+impl brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads<ReadKey>
+    for DetachedReadSnapshot
+{
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn materialize(&self) -> Arc<[ReadKey]> {
+        self.0.unordered_keys().into()
+    }
+    fn named_read_count(&self) -> usize {
+        self.0.unique_keys().len()
+    }
+    fn retained_bytes(&self) -> usize {
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
+        ReadSnapshot::retained_heap(&self.0, &mut heap);
+        heap.total()
+            .saturating_add(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
+    }
+    fn allocated_bytes(&self) -> usize {
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::allocated();
+        ReadSnapshot::retained_heap(&self.0, &mut heap);
+        heap.total()
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>(),
+            ))
+    }
+    fn retained_heap(
+        &self,
+        sink: &mut dyn brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoCensusSink<ReadKey>,
+    ) {
+        use crate::analyzer::semantic::service::{RetentionCensusSink, RetentionScratch};
+        use brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoCensusSink;
+        struct ScratchSink<'a>(&'a mut dyn DetachedMemoCensusSink<ReadKey>);
+        impl RetentionCensusSink for ScratchSink<'_> {
+            fn allocation(&mut self, _: usize, _: usize) -> bool {
+                unreachable!()
+            }
+            fn visit_credited_allocation(&mut self, _: usize) -> bool {
+                unreachable!()
+            }
+            fn exclusive(&mut self, _: usize) {
+                unreachable!()
+            }
+            fn reserve_scratch(&mut self, bytes: usize) -> bool {
+                self.0.reserve_scratch(bytes)
+            }
+            fn release_scratch(&mut self, bytes: usize) {
+                self.0.release_scratch(bytes);
+            }
+            fn is_refused(&self) -> bool {
+                self.0.is_refused()
+            }
+            fn refuse(&mut self) {
+                self.0.refuse();
+            }
+            fn weak_allocation(&mut self, _: usize, _: usize) {
+                unreachable!()
+            }
+        }
+        enum Owner<'a> {
+            Snapshot(&'a Arc<ReadSnapshot>),
+            Local(&'a Arc<LocalReadKeys>),
+            Receipt(&'a Arc<[ReadKey]>),
+        }
+        let identity = self as *const Self as usize;
+        if !sink.visit_arc_owner(
+            identity,
+            std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>(),
+            &mut |_| {},
+        ) {
+            return;
+        }
+        let mut pending = RetentionScratch::default();
+        pending.push(Owner::Snapshot(&self.0), &mut ScratchSink(sink));
+        while let Some(owner) = pending.pop() {
+            if sink.is_refused() {
+                break;
+            }
+            match owner {
+                Owner::Snapshot(snapshot) => {
+                    let first = sink.visit_arc_owner(
+                        Arc::as_ptr(snapshot) as usize,
+                        std::mem::size_of::<ReadSnapshot>() + 2 * std::mem::size_of::<usize>(),
+                        &mut |sink| {
+                            sink.add_entries(snapshot.inputs.len());
+                            sink.add_allocation(
+                                snapshot
+                                    .inputs
+                                    .capacity()
+                                    .saturating_mul(std::mem::size_of::<ReadInput>()),
+                            );
+                        },
+                    );
+                    if first && !sink.is_refused() {
+                        pending.push(Owner::Local(&snapshot.local), &mut ScratchSink(sink));
+                        for input in &snapshot.inputs {
+                            if sink.is_refused() {
+                                break;
+                            }
+                            pending.push(
+                                match input {
+                                    ReadInput::Capture(s) => Owner::Snapshot(s),
+                                    ReadInput::Receipt(r) => Owner::Receipt(r),
+                                },
+                                &mut ScratchSink(sink),
+                            );
+                        }
+                    }
+                }
+                Owner::Local(local) => {
+                    sink.visit_arc_owner(
+                        Arc::as_ptr(local) as usize,
+                        std::mem::size_of::<LocalReadKeys>() + 2 * std::mem::size_of::<usize>(),
+                        &mut |sink| {
+                            sink.add_entries(local.table.len());
+                            sink.add_allocation(
+                                crate::analyzer::semantic::service::retained_hash_table_bytes::<(
+                                    u64,
+                                    ReadKey,
+                                )>(local.table.capacity()),
+                            );
+                            for (_, key) in &local.table {
+                                if sink.is_refused() {
+                                    break;
+                                }
+                                sink.visit_key(key);
+                            }
+                        },
+                    );
+                }
+                Owner::Receipt(keys) => {
+                    sink.visit_arc_owner(
+                        Arc::as_ptr(keys).cast::<()>() as usize,
+                        std::mem::size_of_val(keys.as_ref()) + 2 * std::mem::size_of::<usize>(),
+                        &mut |sink| {
+                            sink.add_entries(keys.len());
+                            for key in keys.iter() {
+                                if sink.is_refused() {
+                                    break;
+                                }
+                                sink.visit_key(key);
+                            }
+                        },
+                    );
+                }
+            }
+        }
+        pending.release(&mut ScratchSink(sink));
+    }
 }
 
 /// Visit every key `inputs` reach, with its hash, walking each nested snapshot
@@ -484,6 +648,73 @@ fn visit_input_keys<'a>(
 }
 
 impl ReadSnapshot {
+    /// Census detached immutable backing, deduplicating owners in this heap.
+    pub fn retained_heap(
+        snapshot: &Arc<Self>,
+        heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap,
+    ) {
+        use brokk_bifrost_store_api::cache_budget::retained_read_key;
+        enum Owner<'a> {
+            Snapshot(&'a Arc<ReadSnapshot>),
+            Local(&'a Arc<LocalReadKeys>),
+            Receipt(&'a Arc<[ReadKey]>),
+        }
+        let mut pending = vec![Owner::Snapshot(snapshot)];
+        while let Some(owner) = pending.pop() {
+            match owner {
+                Owner::Snapshot(snapshot) => {
+                    let mut first = false;
+                    heap.arc(snapshot, |snapshot, heap| {
+                        first = true;
+                        heap.vec(&snapshot.inputs);
+                    });
+                    if first {
+                        pending.push(Owner::Local(&snapshot.local));
+                        for input in &snapshot.inputs {
+                            pending.push(match input {
+                                ReadInput::Capture(s) => Owner::Snapshot(s),
+                                ReadInput::Receipt(r) => Owner::Receipt(r),
+                            });
+                        }
+                    }
+                }
+                Owner::Local(local) => heap.arc(local, |local, heap| {
+                    let table = &local.table;
+                    heap.add_entries(table.len());
+                    if table.capacity() != 0 {
+                        let buckets = table
+                            .capacity()
+                            .saturating_mul(8)
+                            .div_ceil(7)
+                            .next_power_of_two();
+                        heap.add_allocation(
+                            buckets
+                                .saturating_mul(std::mem::size_of::<(u64, ReadKey)>() + 1)
+                                .saturating_add(16),
+                        );
+                    }
+                    for (_, key) in table {
+                        retained_read_key(heap, key);
+                    }
+                }),
+                Owner::Receipt(keys) => heap.arc(keys, |keys, heap| {
+                    heap.add_entries(keys.len());
+                    for key in keys {
+                        retained_read_key(heap, key);
+                    }
+                }),
+            }
+        }
+    }
+
+    pub(crate) fn record_selection_reads(&self) {
+        if brokk_bifrost_core::analyzer::carried_context::current_evaluation().is_some() {
+            for (_, key) in self.unique_keys() {
+                record_evaluation_selection_read(key);
+            }
+        }
+    }
+
     fn unique_keys(&self) -> hashbrown::HashTable<(u64, &ReadKey)> {
         self.unique_keys_with_work().0
     }
@@ -547,12 +778,15 @@ struct RecordedKeys {
     generation: u64,
     local: Arc<LocalReadKeys>,
     last: Option<usize>,
+    // The last capture folded into local keys remains safe to deduplicate.
+    last_compacted_capture: Option<(u64, u64)>,
     inputs: HashMap<ReadInputIdentity, ReadInput>,
     nodes: usize,
     referenced_keys: usize,
     // One immutable snapshot of this ledger's current named set. Clear it only
     // when that set changes; diagnostic counts have independent event semantics.
     snapshot: Option<Arc<ReadSnapshot>>,
+    canonical: Option<Arc<[ReadKey]>>,
 }
 
 /// The set of inputs one request read, plus the crossings it could not name.
@@ -563,6 +797,10 @@ struct RecordedKeys {
 /// to each helper task; explicit Broadcast records background inputs on all
 /// active ledgers. Ordinary nested scopes carry no ledger and leave
 /// their enclosing ledger visible.
+const REUSE_REFUSAL_NONE: u8 = 0;
+const REUSE_REFUSAL_NAMED_ONLY: u8 = 1;
+const REUSE_REFUSAL_UNEXPLAINED: u8 = 2;
+
 #[derive(Debug)]
 pub struct ReadLedger {
     runtime_cache_touched: std::sync::atomic::AtomicBool,
@@ -574,7 +812,14 @@ pub struct ReadLedger {
     budget_dependences: AtomicUsize,
     // The part of `execution_dependences` caused by a request-pinned input.
     request_pinned_dependences: AtomicUsize,
-    reuse_refused: std::sync::atomic::AtomicBool,
+    refused_dependences: AtomicUsize,
+    // The `ExecutionDependenceProvenance` of the execution dependences, encoded
+    // as its ordinal so a join is one `fetch_max`.
+    execution_provenance: AtomicU8,
+    /// Ordered 3-state refusal lattice (`REUSE_REFUSAL_NONE` < `NAMED_ONLY` <
+    /// `UNEXPLAINED`) updated with `fetch_max` so a concurrent reader never
+    /// observes a torn intermediate state (`Z4`).
+    reuse_refusal: std::sync::atomic::AtomicU8,
     // A store read failed while this capture was open. Unlike the execution
     // dependences above, no replay may stand in for the failed read: a product
     // built under this capture is never shared (#11534).
@@ -584,6 +829,7 @@ pub struct ReadLedger {
     // join is one `fetch_max`. Shadows the two counts above until every
     // producer returns a verdict; decisions still read the counts.
     explicit_verdict: AtomicU8,
+    verdict_causes: AtomicU8,
     first_refusal: OnceLock<brokk_bifrost_core::profiling::ReadRefusal>,
     // Nested resolver funnels subsume unattributed inputs, but still forward
     // execution dependence. Retain its origin independently for that channel.
@@ -600,7 +846,16 @@ const fn verdict_rank(verdict: ReuseVerdict) -> u8 {
         ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap) => 1,
         ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal) => 2,
         ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned) => 3,
-        ReuseVerdict::ExecutionDependent(ExecutionCause::Other) => 4,
+        ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused) => 4,
+        ReuseVerdict::ExecutionDependent(ExecutionCause::Other) => 5,
+    }
+}
+
+const fn provenance_rank(provenance: ExecutionDependenceProvenance) -> u8 {
+    match provenance {
+        ExecutionDependenceProvenance::None => 0,
+        ExecutionDependenceProvenance::Explained => 1,
+        ExecutionDependenceProvenance::Unexplained => 2,
     }
 }
 
@@ -617,10 +872,15 @@ impl Default for ReadLedger {
             execution_dependences: AtomicUsize::default(),
             budget_dependences: AtomicUsize::default(),
             request_pinned_dependences: AtomicUsize::default(),
-            reuse_refused: std::sync::atomic::AtomicBool::default(),
+            refused_dependences: AtomicUsize::default(),
+            execution_provenance: AtomicU8::new(provenance_rank(
+                ExecutionDependenceProvenance::None,
+            )),
+            reuse_refusal: std::sync::atomic::AtomicU8::new(REUSE_REFUSAL_NONE),
             store_failed: std::sync::atomic::AtomicBool::default(),
             persistence_refusals: AtomicUsize::default(),
             explicit_verdict: AtomicU8::new(verdict_rank(ReuseVerdict::Content)),
+            verdict_causes: AtomicU8::new(0),
             first_refusal: OnceLock::new(),
             first_execution_refusal: OnceLock::new(),
             opened_at_stops: brokk_bifrost_core::analyzer::execution_census::stop_observations(),
@@ -641,11 +901,23 @@ impl Drop for ReadLedger {
     }
 }
 
+/// The payload weight of one hash table: its bucket count times one entry and
+/// one control byte, with an empty table counted as one slot. This is the
+/// census formula and is kept as it was; the retention weight uses
+/// `hash_table_heap_bytes`, which follows the table's real allocation.
+pub(crate) fn payload_table_bytes(capacity: usize, entry_size: usize) -> usize {
+    capacity.next_power_of_two() * (entry_size + 1)
+}
+
 impl ReadLedger {
     /// Census existing read backing without publishing snapshots or cloning keys.
     /// The caller accounts for this ledger's inline value and Arc header.
     #[doc(hidden)]
     pub fn retained_heap(&self, heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap) {
+        if heap.is_bounded_allocated() {
+            self.retained_heap_bounded(heap);
+            return;
+        }
         use brokk_bifrost_store_api::cache_budget::retained_read_key;
 
         enum Owner<'a> {
@@ -666,6 +938,9 @@ impl ReadLedger {
         pending.extend(keys.inputs.values().map(input_owner));
         if let Some(snapshot) = &keys.snapshot {
             pending.push(Owner::Snapshot(snapshot));
+        }
+        if let Some(canonical) = &keys.canonical {
+            pending.push(Owner::Receipt(canonical));
         }
         while let Some(owner) = pending.pop() {
             match owner {
@@ -706,13 +981,94 @@ impl ReadLedger {
                     if first {
                         pending.push(Owner::Local(&snapshot.local));
                         pending.extend(snapshot.inputs.iter().map(input_owner));
-                        if let Some(keys) = snapshot.canonical.get() {
-                            pending.push(Owner::Receipt(keys));
-                        }
                     }
                 }
             }
         }
+        for refusal in [&self.first_refusal, &self.first_execution_refusal] {
+            if let Some(refusal) = refusal.get() {
+                heap.add_allocation(refusal.reason.capacity());
+            }
+        }
+    }
+
+    fn retained_heap_bounded(
+        &self,
+        heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap,
+    ) {
+        use crate::analyzer::semantic::service::RetentionScratch;
+        use brokk_bifrost_store_api::cache_budget::retained_read_key;
+
+        enum Owner<'a> {
+            Local(&'a Arc<LocalReadKeys>),
+            Snapshot(&'a Arc<ReadSnapshot>),
+            Receipt(&'a Arc<[ReadKey]>),
+        }
+        fn input_owner(input: &ReadInput) -> Owner<'_> {
+            match input {
+                ReadInput::Receipt(keys) => Owner::Receipt(keys),
+                ReadInput::Capture(snapshot) => Owner::Snapshot(snapshot),
+            }
+        }
+
+        let keys = self.keys.lock().expect("read ledger mutex poisoned");
+        heap.map(&keys.inputs);
+        let mut pending = RetentionScratch::default();
+        pending.push(Owner::Local(&keys.local), heap);
+        pending.extend(keys.inputs.values().map(input_owner), heap);
+        if let Some(snapshot) = &keys.snapshot {
+            pending.push(Owner::Snapshot(snapshot), heap);
+        }
+        if let Some(canonical) = &keys.canonical {
+            pending.push(Owner::Receipt(canonical), heap);
+        }
+        while let Some(owner) = pending.pop() {
+            if heap.is_refused() {
+                break;
+            }
+            match owner {
+                Owner::Local(local) => heap.arc(local, |local, heap| {
+                    let table = &local.table;
+                    heap.add_entries(table.len());
+                    // Match RetainedHeap's hash-map bucket/control accounting.
+                    if table.capacity() != 0 {
+                        let buckets = table
+                            .capacity()
+                            .saturating_mul(8)
+                            .div_ceil(7)
+                            .next_power_of_two();
+                        // One table allocation: control bytes and buckets together.
+                        heap.add_allocation(
+                            buckets
+                                .saturating_mul(std::mem::size_of::<(u64, ReadKey)>() + 1)
+                                .saturating_add(16),
+                        );
+                    }
+                    for (_, key) in table {
+                        retained_read_key(heap, key);
+                    }
+                }),
+                Owner::Receipt(keys) => heap.arc(keys, |keys, heap| {
+                    // arc already includes the entire slice's inline storage.
+                    heap.add_entries(keys.len());
+                    for key in keys {
+                        retained_read_key(heap, key);
+                    }
+                }),
+                Owner::Snapshot(snapshot) => {
+                    let mut first = false;
+                    heap.arc(snapshot, |snapshot, heap| {
+                        first = true;
+                        heap.vec(&snapshot.inputs);
+                    });
+                    if first {
+                        pending.push(Owner::Local(&snapshot.local), heap);
+                        pending.extend(snapshot.inputs.iter().map(input_owner), heap);
+                    }
+                }
+            }
+        }
+        pending.release(heap);
         for refusal in [&self.first_refusal, &self.first_execution_refusal] {
             if let Some(refusal) = refusal.get() {
                 heap.add_allocation(refusal.reason.capacity());
@@ -768,6 +1124,7 @@ impl ReadLedger {
             return;
         }
         keys.snapshot = None;
+        keys.canonical = None;
         keys.generation = keys
             .generation
             .checked_add(1)
@@ -779,7 +1136,7 @@ impl ReadLedger {
         keys.last = Some(index);
     }
 
-    fn snapshot(&self) -> Arc<ReadSnapshot> {
+    pub fn snapshot(&self) -> Arc<ReadSnapshot> {
         let mut keys = self.keys.lock().expect("read ledger mutex poisoned");
         if let Some(snapshot) = &keys.snapshot {
             return Arc::clone(snapshot);
@@ -791,7 +1148,6 @@ impl ReadLedger {
             inputs: keys.inputs.values().cloned().collect(),
             nodes: 1 + keys.nodes,
             key_entries: keys.local.table.len().saturating_add(keys.referenced_keys),
-            canonical: OnceLock::new(),
         });
         debug_assert!(snapshot.nodes <= MAX_READ_SNAPSHOT_NODES);
         keys.snapshot = Some(Arc::clone(&snapshot));
@@ -818,18 +1174,41 @@ impl ReadLedger {
                 true
             });
         }
-        if self.identity == capture.identity || capture.is_empty() {
+        self.absorb_snapshot_without_selection(&capture.snapshot());
+    }
+
+    pub fn absorb_snapshot(&self, snapshot: &Arc<ReadSnapshot>) {
+        if brokk_bifrost_core::analyzer::carried_context::current_evaluation().is_some() {
+            for (_, key) in snapshot.unique_keys() {
+                record_evaluation_selection_read(key);
+            }
+        }
+        self.absorb_snapshot_without_selection(snapshot);
+    }
+
+    pub(crate) fn absorb_snapshot_without_selection(&self, snapshot: &Arc<ReadSnapshot>) {
+        if self.identity.0 == snapshot.capture || snapshot.key_entries == 0 {
             return;
         }
-        let snapshot = capture.snapshot();
         self.absorb(
             ReadInputIdentity::Capture(snapshot.capture),
-            ReadInput::Capture(snapshot),
+            ReadInput::Capture(Arc::clone(snapshot)),
         );
     }
 
     fn absorb(&self, identity: ReadInputIdentity, input: ReadInput) {
         let mut keys = self.keys.lock().expect("read ledger mutex poisoned");
+        let capture = match &input {
+            ReadInput::Capture(snapshot) => Some((snapshot.capture, snapshot.generation)),
+            ReadInput::Receipt(_) => None,
+        };
+        if let (Some((capture_id, generation)), Some((last_id, last_generation))) =
+            (capture, keys.last_compacted_capture)
+            && capture_id == last_id
+            && generation <= last_generation
+        {
+            return;
+        }
         if let Some(previous) = keys.inputs.get(&identity) {
             let same = match (previous, &input) {
                 (ReadInput::Receipt(a), ReadInput::Receipt(b)) => Arc::ptr_eq(a, b),
@@ -843,6 +1222,7 @@ impl ReadLedger {
             }
         }
         keys.snapshot = None;
+        keys.canonical = None;
         keys.generation = keys
             .generation
             .checked_add(1)
@@ -875,6 +1255,7 @@ impl ReadLedger {
             keys.nodes = 0;
             keys.referenced_keys = 0;
             keys.last = None;
+            keys.last_compacted_capture = capture;
         }
     }
 
@@ -908,11 +1289,27 @@ impl ReadLedger {
                 .expect("timing is enabled");
             self.first_refusal.get_or_init(|| refusal);
         }
-        self.reuse_refused.store(true, Ordering::Relaxed);
+        self.reuse_refusal
+            .fetch_max(REUSE_REFUSAL_UNEXPLAINED, Ordering::Relaxed);
+    }
+
+    /// Record a reuse refusal originating solely from a verifiable not-retained
+    /// derivation kind (`DerivationKind::VERIFIABLE_NOT_RETAINED`). Advances
+    /// `None` -> `NamedOnly` without downgrading an `Unexplained` refusal.
+    #[track_caller]
+    pub fn refuse_read_reuse_named_not_retained(&self) {
+        if brokk_bifrost_core::profiling::enabled() && self.first_refusal.get().is_none() {
+            let refusal = brokk_bifrost_core::profiling::current_read_refusal("reuse_refused")
+                .expect("timing is enabled");
+            self.first_refusal.get_or_init(|| refusal);
+        }
+        self.reuse_refusal
+            .fetch_max(REUSE_REFUSAL_NAMED_ONLY, Ordering::Relaxed);
     }
 
     /// Execution depended on state that named content reads cannot reproduce.
-    /// Use the same admission rule as an unattributable read.
+    /// Use the same admission rule as an unattributable read. The mark carries
+    /// no typed reason, so the ledger becomes `Unexplained`.
     #[track_caller]
     pub fn mark_execution_dependent(&self) {
         self.mark_execution_dependent_reads(1);
@@ -920,10 +1317,52 @@ impl ReadLedger {
 
     #[track_caller]
     pub fn mark_execution_dependent_reads(&self, count: usize) {
+        self.add_execution_dependences(count, ExecutionDependenceProvenance::Unexplained);
+    }
+
+    pub(crate) fn forward_unexplained_execution_dependences(&self, count: usize) {
+        self.add_execution_dependences_raw(count, ExecutionDependenceProvenance::Unexplained);
+    }
+
+    /// The one execution dependence that accompanies a typed incomplete reason
+    /// recorded in the same capture. Only the reason-backed route of the
+    /// query context calls this; every other mark is `Unexplained`. The caller
+    /// must immediately join the reason's verdict.
+    #[track_caller]
+    pub(crate) fn mark_explained_execution_dependent(&self) {
+        self.add_execution_dependences_raw(1, ExecutionDependenceProvenance::Explained);
+    }
+
+    /// Replay `count` unpinned execution dependences of a receipt whose
+    /// `Explained` provenance travels with its reasons. Reachable only from
+    /// `QueryReadReceipt::replay`, which delivers those reasons in the same
+    /// operation; every other replay or forward marks bare. Shaped as
+    /// `AttributeDependences` so analyzer-level replay routes it like a budget
+    /// attribution.
+    #[track_caller]
+    pub(crate) fn forward_explained_execution_dependences_raw(&self, count: usize) {
+        self.add_execution_dependences_raw(count, ExecutionDependenceProvenance::Explained);
+    }
+
+    #[track_caller]
+    fn add_execution_dependences(&self, count: usize, provenance: ExecutionDependenceProvenance) {
         if count > 0 {
-            brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict(
+            brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict_only(
                 ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
             );
+        }
+        self.add_execution_dependences_raw(count, provenance);
+    }
+
+    #[track_caller]
+    fn add_execution_dependences_raw(
+        &self,
+        count: usize,
+        provenance: ExecutionDependenceProvenance,
+    ) {
+        if count > 0 {
+            self.execution_provenance
+                .fetch_max(provenance_rank(provenance), Ordering::Relaxed);
         }
         if count > 0 && brokk_bifrost_core::profiling::enabled() {
             brokk_bifrost_core::analyzer::execution_census::record_ledger_mark(
@@ -949,7 +1388,10 @@ impl ReadLedger {
     /// An execution dependence caused by a refused budget charge.
     #[track_caller]
     pub fn mark_budget_dependent(&self) {
-        self.mark_execution_dependent_reads(1);
+        brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict_only(
+            ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal),
+        );
+        self.add_execution_dependences_raw(1, ExecutionDependenceProvenance::Unexplained);
         self.record_budget_dependences(1);
     }
 
@@ -970,13 +1412,29 @@ impl ReadLedger {
         if count == 0 {
             return;
         }
-        brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict(
+        brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict_only(
             ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned),
         );
         self.execution_dependences
             .fetch_add(count, Ordering::Relaxed);
         self.request_pinned_dependences
             .fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub fn mark_refused_dependences(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict_only(
+            ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused),
+        );
+        self.execution_dependences
+            .fetch_add(count, Ordering::Relaxed);
+        self.refused_dependences.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub fn refused_dependences(&self) -> usize {
+        self.refused_dependences.load(Ordering::Relaxed)
     }
 
     pub(crate) fn first_execution_refusal(
@@ -1020,8 +1478,21 @@ impl ReadLedger {
         self.channels().unpinned_execution_dependences()
     }
 
+    pub fn execution_provenance(&self) -> ExecutionDependenceProvenance {
+        match self.execution_provenance.load(Ordering::Relaxed) {
+            0 => ExecutionDependenceProvenance::None,
+            1 => ExecutionDependenceProvenance::Explained,
+            2 => ExecutionDependenceProvenance::Unexplained,
+            rank => unreachable!("execution provenance rank {rank} was never encoded"),
+        }
+    }
+
     pub fn reuse_refused(&self) -> bool {
-        self.reuse_refused.load(Ordering::Relaxed)
+        self.reuse_refusal.load(Ordering::Relaxed) != REUSE_REFUSAL_NONE
+    }
+
+    pub fn has_unexplained_reuse_refusal(&self) -> bool {
+        self.reuse_refusal.load(Ordering::Relaxed) == REUSE_REFUSAL_UNEXPLAINED
     }
 
     /// A store read failed under this capture. The product it captured must
@@ -1057,9 +1528,34 @@ impl ReadLedger {
 
     /// Join a verdict a computation returned into this capture's.
     pub fn join_verdict(&self, verdict: ReuseVerdict) {
-        brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict(verdict);
+        brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict_only(verdict);
+        self.join_verdict_raw(verdict);
+    }
+
+    pub(crate) fn join_verdict_raw(&self, verdict: ReuseVerdict) {
+        self.verdict_causes
+            .fetch_or(verdict.cause_bit(), Ordering::Relaxed);
         self.explicit_verdict
             .fetch_max(verdict_rank(verdict), Ordering::Relaxed);
+    }
+
+    pub(crate) fn join_carried_verdict_raw(&self, verdict: ReuseVerdict) {
+        let mut mask = verdict.cause_bit();
+        if verdict == ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal) {
+            mask |= brokk_bifrost_core::analyzer::memo_attribution::CARRIED_ONLY_BUDGET_BIT;
+            assert_ne!(mask & verdict.cause_bit(), 0);
+        }
+        self.verdict_causes.fetch_or(mask, Ordering::Relaxed);
+        self.explicit_verdict
+            .fetch_max(verdict_rank(verdict), Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_carried_budget(&self, count: usize) {
+        if count > 0 {
+            self.join_carried_verdict_raw(ReuseVerdict::ExecutionDependent(
+                ExecutionCause::BudgetRefusal,
+            ));
+        }
     }
 
     pub fn explicit_verdict(&self) -> ReuseVerdict {
@@ -1068,7 +1564,8 @@ impl ReadLedger {
             1 => ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap),
             2 => ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal),
             3 => ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned),
-            4 => ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
+            4 => ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused),
+            5 => ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
             rank => unreachable!("reuse verdict rank {rank} was never encoded"),
         }
     }
@@ -1079,34 +1576,30 @@ impl ReadLedger {
             self.execution_dependences(),
             self.budget_dependences(),
             self.request_pinned_dependences(),
+            self.refused_dependences(),
         )
     }
 
-    #[track_caller]
-    fn debug_assert_explicit_not_stricter(&self) {
-        if cfg!(debug_assertions) {
-            self.explicit_verdict()
-                .debug_assert_not_stricter_than(self.ambient_verdict());
-        }
-    }
-
     pub fn channels(&self) -> brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
-        self.debug_assert_explicit_not_stricter();
+        let refusal = self.reuse_refusal.load(Ordering::Relaxed);
         brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
             unattributed_reads: self.unattributed_reads(),
             execution_dependences: self.execution_dependences(),
             budget_dependences: self.budget_dependences(),
             request_pinned_dependences: self.request_pinned_dependences(),
-            reuse_refused: self.reuse_refused(),
+            refused_dependences: self.refused_dependences(),
+            execution_provenance: self.execution_provenance(),
+            reuse_refused: refusal != REUSE_REFUSAL_NONE,
+            named_not_retained_reuse_only: refusal == REUSE_REFUSAL_NAMED_ONLY,
             store_failed: self.store_failed(),
             persistence_refusals: self.persistence_refusals(),
             explicit_verdict: self.explicit_verdict(),
+            verdict_causes: self.verdict_causes.load(Ordering::Relaxed),
         }
     }
 
     /// Whether every read this ledger observed was named.
     pub fn is_bounded(&self) -> bool {
-        self.debug_assert_explicit_not_stricter();
         self.channels().is_bounded()
     }
 
@@ -1159,22 +1652,34 @@ impl ReadLedger {
 
     /// Weigh a completed capture, including shared DAG containers and the
     /// canonical key publications its immutable snapshots can memoize later.
-    pub(crate) fn retained_snapshot_bytes(&self) -> usize {
-        use brokk_bifrost_core::retention_budget::RetainedBytes;
+    /// `round` maps each separate allocation's requested size to the bytes
+    /// charged for it and `table` does the same for a hash table of
+    /// `capacity` entries of `entry_size` bytes. The payload weight
+    /// ([`payload_table_bytes`] and the identity) feeds the resident census,
+    /// which decides request admission, and must not change; the retention
+    /// weight rounds every allocation.
+    pub(crate) fn retained_snapshot_bytes_with(
+        &self,
+        round: fn(usize) -> usize,
+        table: fn(usize, usize) -> usize,
+    ) -> usize {
         use std::mem::size_of;
         const ARC_HEADER: usize = 2 * size_of::<usize>();
+        // The keys' slots in one `Arc<[ReadKey]>`, then each key's own heap.
+        let key_heap = |key: &ReadKey| key.charge_retained(round) - size_of::<ReadKey>();
         let snapshot = self.snapshot();
         let keys = self.keys.lock().expect("read ledger mutex poisoned");
         debug_assert_eq!(keys.generation, snapshot.generation);
-        let mut bytes = size_of::<Self>()
-            + ARC_HEADER
-            + keys.inputs.capacity().next_power_of_two()
-                * (size_of::<(ReadInputIdentity, ReadInput)>() + 1);
+        let mut bytes = round(size_of::<Self>() + ARC_HEADER)
+            + table(
+                keys.inputs.capacity(),
+                size_of::<(ReadInputIdentity, ReadInput)>(),
+            );
         for refusal in [self.first_refusal.get(), self.first_execution_refusal.get()]
             .into_iter()
             .flatten()
         {
-            bytes += refusal.reason.capacity();
+            bytes += round(refusal.reason.capacity());
         }
         let mut stack = vec![snapshot.as_ref()];
         let mut snapshots = HashSet::default();
@@ -1182,47 +1687,36 @@ impl ReadLedger {
         let mut receipts = HashSet::default();
         let mut receipt_bytes = |keys: &Arc<[ReadKey]>| {
             if receipts.insert(keys.as_ptr() as usize) {
-                ARC_HEADER
-                    + keys
-                        .iter()
-                        .map(RetainedBytes::retained_bytes)
-                        .sum::<usize>()
+                round(ARC_HEADER + keys.len() * size_of::<ReadKey>())
+                    + keys.iter().map(key_heap).sum::<usize>()
             } else {
                 0
+            }
+        };
+        bytes += match &keys.canonical {
+            Some(canonical) => receipt_bytes(canonical),
+            None => {
+                let unique = snapshot.unique_keys();
+                round(ARC_HEADER + unique.len() * size_of::<ReadKey>())
+                    + unique.iter().map(|(_, key)| key_heap(key)).sum::<usize>()
             }
         };
         while let Some(snapshot) = stack.pop() {
             if !snapshots.insert(std::ptr::from_ref(snapshot)) {
                 continue;
             }
-            bytes += size_of::<ReadSnapshot>()
-                + ARC_HEADER
-                + snapshot.inputs.capacity() * size_of::<ReadInput>();
+            bytes += round(size_of::<ReadSnapshot>() + ARC_HEADER)
+                + round(snapshot.inputs.capacity() * size_of::<ReadInput>());
             if locals.insert(Arc::as_ptr(&snapshot.local)) {
-                bytes += size_of::<LocalReadKeys>()
-                    + ARC_HEADER
-                    + snapshot.local.table.capacity().next_power_of_two()
-                        * (size_of::<(u64, ReadKey)>() + 1)
+                bytes += round(size_of::<LocalReadKeys>() + ARC_HEADER)
+                    + table(snapshot.local.table.capacity(), size_of::<(u64, ReadKey)>())
                     + snapshot
                         .local
                         .table
                         .iter()
-                        .map(|(_, key)| key.retained_bytes() - size_of::<ReadKey>())
+                        .map(|(_, key)| key_heap(key))
                         .sum::<usize>();
             }
-            bytes += match snapshot.canonical.get() {
-                Some(keys) => receipt_bytes(keys),
-                // Reserve the lazy publication now: populating it later must
-                // not grow an already admitted arena beyond its charge.
-                None => {
-                    ARC_HEADER
-                        + snapshot
-                            .unique_keys()
-                            .iter()
-                            .map(|(_, key)| key.retained_bytes())
-                            .sum::<usize>()
-                }
-            };
             for input in &snapshot.inputs {
                 match input {
                     ReadInput::Capture(child) => stack.push(child),
@@ -1256,12 +1750,24 @@ impl ReadLedger {
     /// Share the one canonical publication of this immutable read snapshot.
     #[doc(hidden)]
     pub fn canonical_keys(&self) -> Arc<[ReadKey]> {
+        if let Some(canonical) = &self
+            .keys
+            .lock()
+            .expect("read ledger mutex poisoned")
+            .canonical
+        {
+            return Arc::clone(canonical);
+        }
         let snapshot = self.snapshot();
-        Arc::clone(snapshot.canonical.get_or_init(|| {
-            let mut keys = snapshot.unordered_keys();
-            keys.sort();
-            keys.into()
-        }))
+        let mut values = snapshot.unordered_keys();
+        values.sort();
+        let canonical: Arc<[ReadKey]> = values.into();
+        let mut keys = self.keys.lock().expect("read ledger mutex poisoned");
+        if keys.generation == snapshot.generation {
+            Arc::clone(keys.canonical.get_or_insert(canonical))
+        } else {
+            canonical
+        }
     }
 
     /// Every recorded key, in canonical order.
@@ -1283,6 +1789,210 @@ impl ReadLedger {
 mod tests {
     use super::*;
     use crate::test_support::synthetic_oid as oid;
+
+    fn detached_shared_dag(key_len: usize) -> DetachedReadSnapshot {
+        let ledger = ReadLedger::new();
+        ledger.record(ReadKey::index(
+            IndexFamily::DefinitionExact,
+            "x".repeat(key_len),
+        ));
+        let child = ledger.snapshot();
+        DetachedReadSnapshot(Arc::new(ReadSnapshot {
+            capture: 42,
+            generation: 0,
+            local: Arc::new(LocalReadKeys::default()),
+            inputs: vec![
+                ReadInput::Capture(Arc::clone(&child)),
+                ReadInput::Capture(child),
+            ],
+            nodes: 3,
+            key_entries: 2,
+        }))
+    }
+
+    #[test]
+    fn detached_allocated_charge_includes_allocator_rounding() {
+        use brokk_bifrost_core::analyzer::memo_attribution::{
+            CapturedMemoReads, DetachedMemoReads, ReadChannels,
+        };
+        let receipt = Arc::new(detached_shared_dag(101));
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::allocated();
+        receipt.retained_heap(&mut heap);
+        let expected = heap.total();
+        let reads =
+            CapturedMemoReads::detached(receipt, false, ReadChannels::default(), None, None);
+        assert_eq!(reads.allocated_key_bytes(|_| 0), expected);
+        assert!(expected > reads.retained_key_bytes(|_| 0));
+    }
+
+    #[test]
+    fn detached_census_shared_owners_sum_to_total() {
+        use brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads;
+        let receipt = Arc::new(detached_shared_dag(100));
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
+        receipt.retained_heap(&mut heap);
+        assert_eq!(
+            heap.bytes(),
+            heap.exclusive_bytes()
+                + heap
+                    .shared_allocations()
+                    .map(|(_, bytes)| bytes)
+                    .sum::<usize>()
+        );
+        assert!(heap.bytes() > 100);
+    }
+
+    #[test]
+    fn detached_census_local_owner_includes_table_and_key() {
+        use brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads;
+        let receipt = Arc::new(detached_shared_dag(100));
+        let ReadInput::Capture(child) = &receipt.0.inputs[0] else {
+            unreachable!()
+        };
+        let local = &child.local;
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
+        receipt.retained_heap(&mut heap);
+        let bytes = heap
+            .shared_allocations()
+            .find(|(id, _)| *id == Arc::as_ptr(local) as usize)
+            .unwrap()
+            .1;
+        let table = crate::analyzer::semantic::service::retained_hash_table_bytes::<(u64, ReadKey)>(
+            local.table.capacity(),
+        );
+        assert_eq!(
+            bytes,
+            std::mem::size_of::<LocalReadKeys>() + 2 * std::mem::size_of::<usize>() + table + 100
+        );
+    }
+
+    #[test]
+    fn detached_census_refusal_releases_scratch() {
+        use brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoReads;
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let receipt = Arc::new(detached_shared_dag(16_384));
+        let budget = ExecutionMemoryBudget::new(32_768, None);
+        let caller = budget.try_reserve(17).unwrap();
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::bounded_allocated(
+            4096,
+            Arc::clone(&budget),
+        );
+        receipt.retained_heap(&mut heap);
+        assert!(heap.is_refused());
+        assert!(heap.bytes() > 0);
+        assert_eq!(budget.local_live_bytes(), 17 + heap.scratch_bytes());
+        drop(heap);
+        assert_eq!(budget.local_live_bytes(), 17);
+        drop(caller);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn bounded_receipt_census_releases_walk_scratch_after_midway_refusal() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        use brokk_bifrost_store_api::cache_budget::RetainedHeap;
+
+        let ledger = ReadLedger::new();
+        ledger.record(ReadKey::index(
+            IndexFamily::DefinitionExact,
+            "x".repeat(16_384),
+        ));
+        let budget = ExecutionMemoryBudget::new(32_768, None);
+        let caller = budget.try_reserve(17).unwrap();
+        let mut heap = RetainedHeap::bounded_allocated(4_096, Arc::clone(&budget));
+        ledger.retained_heap(&mut heap);
+        assert!(heap.is_refused());
+        assert!(
+            heap.bytes() > 0,
+            "refusal must occur after owner traversal begins"
+        );
+        assert!(heap.scratch_bytes() > 0, "the live registry remains funded");
+        assert_eq!(
+            budget.local_live_bytes(),
+            17 + heap.scratch_bytes(),
+            "worklist scratch was released"
+        );
+        drop(heap);
+        assert_eq!(
+            budget.local_live_bytes(),
+            17,
+            "the caller's reservation survives"
+        );
+        drop(caller);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16289: the payload weight, which feeds the resident census and request admission, changed with a table formula"
+    )]
+    fn payload_snapshot_weight_keeps_its_table_formula() {
+        use std::mem::size_of;
+        const ARC_HEADER: usize = 2 * size_of::<usize>();
+
+        fn census_weight(ledger: &ReadLedger) -> usize {
+            ledger.retained_snapshot_bytes_with(|bytes| bytes, payload_table_bytes)
+        }
+
+        // The weight as it was at a5f0fd55b36, restated so it stays portable:
+        // the ledger, its published snapshot, the local key table and the
+        // reserved canonical publication each count their inline value and one
+        // Arc header. An empty table counts as one slot of entry plus control
+        // byte, and a populated one as its bucket count times the same, with
+        // no alignment or trailing control group. The ledger and snapshot
+        // embed std synchronization primitives whose layout differs by target
+        // (macOS aarch64 is 8 bytes larger than Linux x86_64), so their inline
+        // sizes come from `size_of` rather than from one target's literal.
+        let inputs_entry = size_of::<(ReadInputIdentity, ReadInput)>();
+        let key_entry = size_of::<(u64, ReadKey)>();
+        let empty_weight = size_of::<ReadLedger>()
+            + size_of::<ReadSnapshot>()
+            + size_of::<LocalReadKeys>()
+            + 4 * ARC_HEADER
+            + (inputs_entry + 1)
+            + (key_entry + 1);
+        let empty = ReadLedger::new();
+        assert_eq!(census_weight(&empty), empty_weight);
+
+        let key = ReadKey::index(IndexFamily::DefinitionExact, "definition");
+        let key_heap = key.charge_retained(|bytes| bytes) - size_of::<ReadKey>();
+        let one = ReadLedger::new();
+        one.record(key);
+        // One key turns the empty local-table slot into four buckets. The
+        // reserved canonical publication keeps the Arc header already counted
+        // above and gains the inline key slot and heap copy, so the key's heap
+        // is charged in both the local table and the publication.
+        let one_weight = empty_weight + 3 * (key_entry + 1) + size_of::<ReadKey>() + 2 * key_heap;
+        assert_eq!(census_weight(&one), one_weight);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16289: a receipt's many small allocations were weighed as one exact payload, missing allocator slack"
+    )]
+    fn conservative_snapshot_weight_rounds_each_key_allocation() {
+        use brokk_bifrost_core::allocation_size::conservative_heap_bytes as heap;
+        let ledger = ReadLedger::new();
+        let names: Vec<String> = (0..64)
+            .map(|index| format!("definition-name-{index:04}-pad"))
+            .collect();
+        for name in &names {
+            ledger.record(ReadKey::index(IndexFamily::DefinitionExact, name.as_str()));
+        }
+        let exact = ledger.retained_snapshot_bytes_with(|bytes| bytes, payload_table_bytes);
+        let conservative = ledger.retained_snapshot_bytes_with(
+            heap,
+            brokk_bifrost_core::allocation_size::hash_table_heap_bytes,
+        );
+        // Each name is its own allocation, held by the local table; one
+        // allocator rounds it up even when it lands on a class boundary.
+        let slack: usize = names.iter().map(|name| heap(name.len()) - name.len()).sum();
+        assert!(slack >= names.len() * 16, "{slack}");
+        assert!(
+            conservative >= exact + slack,
+            "exact {exact} conservative {conservative} per-key slack {slack}"
+        );
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -1318,12 +2028,12 @@ mod tests {
         left.absorb_capture(&middle);
         let right = Arc::new(ReadLedger::new());
         right.absorb_capture(&middle);
-        let source_snapshot = source.snapshot();
-        let middle_snapshot = middle.snapshot();
+        let _source_snapshot = source.snapshot();
+        let _middle_snapshot = middle.snapshot();
         let shared = bytes(&[&left, &right]);
         assert_eq!(shared, bytes(&[&left, &right, &left]));
-        assert!(source_snapshot.canonical.get().is_none());
-        assert!(middle_snapshot.canonical.get().is_none());
+        assert!(source.keys.lock().unwrap().canonical.is_none());
+        assert!(middle.keys.lock().unwrap().canonical.is_none());
         assert!(left.keys.lock().unwrap().snapshot.is_none());
         assert!(right.keys.lock().unwrap().snapshot.is_none());
 
@@ -1335,6 +2045,109 @@ mod tests {
         let independent_right = Arc::new(ReadLedger::new());
         independent_right.absorb_capture(&independent_middle);
         assert!(bytes(&[&left, &independent_right]) > shared + 8192);
+    }
+
+    #[test]
+    fn detached_memo_replay_and_weigh_do_not_publish_canonical_keys() {
+        use crate::analyzer::IAnalyzer;
+        use brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads;
+        let source = ReadLedger::new();
+        source.record(ReadKey::index(IndexFamily::DefinitionExact, "key"));
+        let receipt = CapturedMemoReads::detached(
+            Arc::new(DetachedReadSnapshot(source.snapshot())),
+            false,
+            source.channels(),
+            None,
+            None,
+        );
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let ledger = Arc::new(ReadLedger::new());
+        let _scope = crate::analyzer::i_analyzer::AnalyzerQueryScope::with_read_ledger(
+            &analyzer,
+            ledger.clone(),
+        );
+        receipt.replay(
+            |_| panic!("flattened"),
+            |snapshot| analyzer.record_read_snapshot(snapshot),
+        );
+        assert!(receipt.retained_key_bytes(|_| 0) > 0);
+        assert!(source.keys.lock().unwrap().canonical.is_none());
+        assert!(ledger.keys.lock().unwrap().canonical.is_none());
+    }
+
+    #[test]
+    fn detached_replay_records_selection_in_current_evaluation() {
+        use crate::analyzer::IAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        use brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads;
+        let family = WorkspaceFactFamily::LABELS
+            .iter()
+            .find(|(family, _)| family.is_selection_authority())
+            .unwrap()
+            .0;
+        let key = ReadKey::Lookup {
+            kind: LookupKind::WorkspaceFact,
+            question: LookupQuestion::WorkspaceFact {
+                family,
+                language: Language::None,
+                subject: FactSubject::Whole,
+            },
+            digest: StableDigest::from_array([3; 32]),
+        };
+        let source = ReadLedger::new();
+        source.record(key.clone());
+        let receipt = CapturedMemoReads::detached(
+            Arc::new(DetachedReadSnapshot(source.snapshot())),
+            false,
+            source.channels(),
+            None,
+            None,
+        );
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let ledger = Arc::new(ReadLedger::new());
+        let _scope =
+            crate::analyzer::i_analyzer::AnalyzerQueryScope::with_read_ledger(&analyzer, ledger);
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        receipt.replay(
+            |_| panic!("flattened"),
+            |snapshot| analyzer.record_read_snapshot(snapshot),
+        );
+        assert_eq!(
+            evaluation
+                .selection_reads::<EvaluationSelectionReads>()
+                .keys(),
+            vec![key]
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#9925: a retained read receipt must not grow when its ancestor publishes or changes"
+    )]
+    fn detached_snapshot_does_not_grow_with_ancestor() {
+        use brokk_bifrost_store_api::cache_budget::RetainedHeap;
+
+        fn bytes(snapshot: &Arc<ReadSnapshot>) -> usize {
+            let mut heap = RetainedHeap::default();
+            ReadSnapshot::retained_heap(snapshot, &mut heap);
+            heap.total()
+        }
+        let ancestor = ReadLedger::new();
+        let original = ReadKey::index(IndexFamily::DefinitionExact, "original");
+        ancestor.record(original.clone());
+        let snapshot = ancestor.snapshot();
+        let before = bytes(&snapshot);
+        let replay = ReadLedger::new();
+        replay.absorb_snapshot(&snapshot);
+        let keys = replay.canonical_keys();
+        ancestor.canonical_keys();
+        ancestor.record(ReadKey::index(IndexFamily::DefinitionExact, "later"));
+        assert_eq!(before, bytes(&snapshot));
+        let replay_again = ReadLedger::new();
+        replay_again.absorb_snapshot(&snapshot);
+        assert_eq!(keys, replay_again.canonical_keys());
+        assert_eq!(keys.as_ref(), &[original]);
     }
 
     // The collector never names a family: a family declared a selection
@@ -1442,6 +2255,53 @@ mod tests {
         target.absorb(identity, ReadInput::Capture(older));
         assert_eq!(target.keys(), source.keys());
         assert_eq!(target.len(), 2);
+    }
+
+    #[test]
+    fn maximum_node_snapshot_replay_retains_capture_identity() {
+        let source = ReadLedger::new();
+        for index in 0..MAX_READ_SNAPSHOT_NODES - 1 {
+            let child = ReadLedger::new();
+            child.record(ReadKey::index(
+                IndexFamily::DefinitionExact,
+                format!("item{index}"),
+            ));
+            source.absorb_capture(&child);
+        }
+        let snapshot = source.snapshot();
+        assert_eq!(snapshot.nodes, MAX_READ_SNAPSHOT_NODES);
+        let target = ReadLedger::new();
+        target.absorb_snapshot_without_selection(&snapshot);
+        let once = target.snapshot();
+        assert_eq!(once.nodes, 1);
+        for _ in 0..10 {
+            target.absorb_snapshot_without_selection(&snapshot);
+            assert!(Arc::ptr_eq(&once, &target.snapshot()));
+        }
+        assert_eq!(target.keys(), source.keys());
+        assert!(once.key_entries <= MAX_REFERENCED_READ_KEYS);
+        source.record(ReadKey::index(IndexFamily::DefinitionExact, "newer"));
+        target.absorb_snapshot_without_selection(&source.snapshot());
+        target.absorb_snapshot_without_selection(&snapshot);
+        assert_eq!(target.keys(), source.keys());
+    }
+
+    #[test]
+    fn wide_snapshot_replay_deduplicates_after_compaction() {
+        let source = ReadLedger::new();
+        for index in 0..=MAX_REFERENCED_READ_KEYS {
+            source.record(ReadKey::index(
+                IndexFamily::DefinitionExact,
+                format!("wide{index}"),
+            ));
+        }
+        let snapshot = source.snapshot();
+        let target = ReadLedger::new();
+        target.absorb_snapshot_without_selection(&snapshot);
+        let once = target.snapshot();
+        target.absorb_snapshot_without_selection(&snapshot);
+        assert!(Arc::ptr_eq(&once, &target.snapshot()));
+        assert_eq!(target.len(), MAX_REFERENCED_READ_KEYS + 1);
     }
 
     #[test]

@@ -69,6 +69,9 @@ pub fn cpp_initializer_candidates(
         Some(StructuralSyntaxLimitedOutcome::Exceeded { .. }) => {
             return unavailable(derivation_reason::SOURCE_BUDGET_EXHAUSTED);
         }
+        Some(outcome @ StructuralSyntaxLimitedOutcome::Stopped(_)) => {
+            return unavailable(outcome.stop_reason().expect("stopped syntax has a reason"));
+        }
         Some(StructuralSyntaxLimitedOutcome::Cancelled) => {
             return unavailable(derivation_reason::CANCELLED);
         }

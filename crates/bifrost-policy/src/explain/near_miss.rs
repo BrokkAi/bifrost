@@ -18,7 +18,7 @@
 //!   is what makes a search bounded, so it is never relaxed.
 //! - **predicates**: everything else the author declared -- the root's name,
 //!   text, arity, visibility, parameter type, role sub-patterns, and the
-//!   `inside`/`inside_decl`/`not_inside` containment.
+//!   `inside`/`inside_decl`/`inside_iteration`/`not_inside` containment.
 //!
 //! The ladder is the sequence of selectors obtained by starting from scope
 //! alone and restoring one declared predicate at a time, in the fixed order of
@@ -90,31 +90,31 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use serde::Serialize;
-
 use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
-use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
-use brokk_bifrost_rql::structural::search::{
-    CodeQueryExecutionScope, execute_code_query_detailed_eager_index_in_scope,
+use brokk_bifrost_rql_api::engine::wrappers::{
+    execute_code_query_detailed_eager_index_in_scope,
     execute_code_query_detailed_eager_index_workspace_in_scope,
 };
-use brokk_bifrost_rql::structural::{CodeQuery, CodeQueryCompletion, CodeQueryResultDetail};
-use brokk_bifrost_rql::{CodeQueryPlanSource, CodeQuerySeed, Pattern};
+use brokk_bifrost_rql_api::query::{
+    CodeQuery, CodeQueryPlanSource, CodeQueryResultDetail, CodeQuerySeed, Pattern,
+};
+use brokk_bifrost_rql_api::structural::results::CodeQueryCompletion;
+use brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope;
 
 use crate::budget::PolicyBudget;
 use crate::definition::{
-    PolicyAnalysis, PolicyAnalysisType, PolicyId, RelationalAssertionPlan, RowBinding,
+    PolicyAnalysis, PolicyAnalysisType, RelationalAssertionPlan, RowBinding,
     relational_binding_selector_path,
 };
 use crate::evaluator::PolicyEvaluationContext;
 use crate::finding::PolicyIncompleteReason;
-use crate::identity::PolicySemanticHash;
 use crate::resolved::LoadedPolicy;
 use crate::retained::retained_extra;
 
+use super::model::ExplanationLimitsExt;
 use super::model::{
-    ExplainError, ExplanationBudgetLimit, ExplanationGeneration, ExplanationLimits,
-    ExplanationOutcome, ExplanationQuestion, ExplanationSubject, truncate_text_to,
+    ExplainError, ExplanationBudgetLimit, ExplanationLimits, ExplanationOutcome,
+    ExplanationQuestion, ExplanationSubject, truncate_text_to,
 };
 use super::why_not::{
     ExplanationCandidate, MATCH_SELECTOR_PATH, PrefixExecution, absence_reasons,
@@ -122,278 +122,25 @@ use super::why_not::{
 };
 
 /// The versioned format tag every near-miss ranking carries.
-pub const POLICY_NEAR_MISS_FORMAT: &str = "bifrost_policy_near_miss/v1";
+pub use brokk_bifrost_policy_api::{
+    NearMissCandidates, NearMissEntry, NearMissEnumeration, NearMissTruncation,
+    POLICY_NEAR_MISS_FORMAT, PolicyNearMissRanking,
+};
 
-/// Where a ranking's candidate subjects come from.
-///
-/// There is deliberately no third option. Enumeration is either the caller's
-/// own list or the policy's own bounded seed scope; nothing here ever walks a
-/// workspace that the policy did not already prune.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NearMissCandidates {
-    /// The caller nominated every subject. Nothing is searched for, and a
-    /// nominated subject outside the policy's own scope reports `scope` as its
-    /// failing conjunct rather than being silently dropped.
-    Supplied(Vec<ExplanationCandidate>),
-    /// A separately budgeted search whose scope is the policy's own seed: its
-    /// kind union, language filter and path globs, with every other declared
-    /// predicate relaxed.
-    PolicySeedSearch,
+trait NearMissEntryExt {
+    fn own_bytes(&self) -> usize;
 }
-
-/// How one ranking obtained its candidates.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum NearMissEnumeration {
-    /// The caller supplied the list.
-    Supplied { supplied: u64 },
-    /// The policy's own seed scope was searched.
-    PolicySeed {
-        /// The scope that bounded the search, rendered for a reader.
-        scope: String,
-        /// Distinct subjects the scope rung returned.
-        rows: u64,
-        /// True when the scope query completed and declared itself exhaustive,
-        /// so the candidate set is the whole of what the scope contains.
-        exhaustive: bool,
-    },
-}
-
-/// One ranked subject.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct NearMissEntry {
-    /// Position in the ranking, 1-based and dense.
-    rank: u64,
-    subject: ExplanationSubject,
-    /// `satisfied` means every declared conjunct held, `failed` means an
-    /// exhaustive rung dropped the subject, and `unknown` means no rung could
-    /// decide it. `unknown` is never evidence of distance.
-    outcome: ExplanationOutcome,
-    declared_conjuncts: u64,
-    satisfied_conjuncts: u64,
-    /// The distance. Smaller is nearer.
-    unsatisfied_conjuncts: u64,
-    /// The first declared conjunct the subject did not satisfy, absent when it
-    /// satisfied them all or when no rung could decide.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    failing_conjunct: Option<String>,
-    /// Why an `unknown` outcome could not be decided.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    reasons: Vec<PolicyIncompleteReason>,
-    /// What the ladder observed, in prose.
-    actual: String,
-}
-
-impl NearMissEntry {
-    pub const fn rank(&self) -> u64 {
-        self.rank
-    }
-    pub const fn subject(&self) -> &ExplanationSubject {
-        &self.subject
-    }
-    pub const fn outcome(&self) -> ExplanationOutcome {
-        self.outcome
-    }
-    pub const fn declared_conjuncts(&self) -> u64 {
-        self.declared_conjuncts
-    }
-    pub const fn satisfied_conjuncts(&self) -> u64 {
-        self.satisfied_conjuncts
-    }
-    pub const fn unsatisfied_conjuncts(&self) -> u64 {
-        self.unsatisfied_conjuncts
-    }
-    pub fn failing_conjunct(&self) -> Option<&str> {
-        self.failing_conjunct.as_deref()
-    }
-    pub fn reasons(&self) -> &[PolicyIncompleteReason] {
-        &self.reasons
-    }
-    pub fn actual(&self) -> &str {
-        &self.actual
-    }
-
+impl NearMissEntryExt for NearMissEntry {
     fn own_bytes(&self) -> usize {
         size_of::<Self>()
-            .saturating_add(retained_extra(&self.subject))
-            .saturating_add(self.failing_conjunct.as_ref().map_or(0, String::capacity))
+            .saturating_add(retained_extra(self.subject()))
+            .saturating_add(self.failing_conjunct_capacity())
             .saturating_add(
-                self.reasons
+                self.reasons()
                     .len()
                     .saturating_mul(size_of::<PolicyIncompleteReason>()),
             )
-            .saturating_add(self.actual.capacity())
-    }
-}
-
-/// What the explicit bounds removed from one ranking.
-///
-/// The crate's `*_truncated` plus `omitted_*_lower_bound` convention: the flag
-/// is true exactly when the bound is non-zero, and the bound is a lower bound
-/// because an execution that never ran cannot report what it would have found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-pub struct NearMissTruncation {
-    candidates_truncated: bool,
-    omitted_candidates_lower_bound: u64,
-    executions_truncated: bool,
-    omitted_executions_lower_bound: u64,
-    bytes_truncated: bool,
-    omitted_bytes_lower_bound: u64,
-    text_truncated: bool,
-    omitted_text_bytes_lower_bound: u64,
-}
-
-impl NearMissTruncation {
-    pub const fn candidates_truncated(&self) -> bool {
-        self.candidates_truncated
-    }
-    pub const fn omitted_candidates_lower_bound(&self) -> u64 {
-        self.omitted_candidates_lower_bound
-    }
-    pub const fn executions_truncated(&self) -> bool {
-        self.executions_truncated
-    }
-    pub const fn omitted_executions_lower_bound(&self) -> u64 {
-        self.omitted_executions_lower_bound
-    }
-    pub const fn bytes_truncated(&self) -> bool {
-        self.bytes_truncated
-    }
-    pub const fn omitted_bytes_lower_bound(&self) -> u64 {
-        self.omitted_bytes_lower_bound
-    }
-    pub const fn text_truncated(&self) -> bool {
-        self.text_truncated
-    }
-    pub const fn omitted_text_bytes_lower_bound(&self) -> u64 {
-        self.omitted_text_bytes_lower_bound
-    }
-    /// True when any bound removed anything.
-    pub const fn is_truncated(&self) -> bool {
-        self.candidates_truncated
-            || self.executions_truncated
-            || self.bytes_truncated
-            || self.text_truncated
-    }
-
-    fn omit_candidates(&mut self, count: u64) {
-        super::add_omitted_amount(
-            &mut self.candidates_truncated,
-            &mut self.omitted_candidates_lower_bound,
-            count,
-        );
-    }
-
-    fn omit_executions(&mut self, count: u64) {
-        super::add_omitted_amount(
-            &mut self.executions_truncated,
-            &mut self.omitted_executions_lower_bound,
-            count,
-        );
-    }
-
-    fn omit_bytes(&mut self, bytes: u64) {
-        super::add_omitted_amount(
-            &mut self.bytes_truncated,
-            &mut self.omitted_bytes_lower_bound,
-            bytes,
-        );
-    }
-
-    fn omit_text_bytes(&mut self, bytes: u64) {
-        super::add_omitted_amount(
-            &mut self.text_truncated,
-            &mut self.omitted_text_bytes_lower_bound,
-            bytes,
-        );
-    }
-}
-
-/// A complete near-miss ranking.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyNearMissRanking {
-    format: &'static str,
-    question: ExplanationQuestion,
-    policy_id: PolicyId,
-    policy_hash: PolicySemanticHash,
-    analysis_type: PolicyAnalysisType,
-    enumeration: NearMissEnumeration,
-    /// The declared conjuncts in ladder order, `scope` first. An entry's
-    /// `failing_conjunct` is always one of these labels.
-    conjuncts: Vec<String>,
-    /// Distinct subjects the ladder measured, before the retention bound.
-    candidates_considered: u64,
-    /// Bounded queries this ranking actually ran, the scope rung included.
-    executions_used: u64,
-    entries: Vec<NearMissEntry>,
-    truncation: NearMissTruncation,
-    /// Whether the semantic models the workspace selected were active when
-    /// this ranking was computed; anything but `ready` or `no_models` makes
-    /// every entry `unknown` (#13182). Present even when `entries` is empty.
-    semantic_models: SemanticModelOverlayStatus,
-    /// The workspace generation this ranking was produced under, when the
-    /// surface that produced it knew one. Stated for the same reason an
-    /// explanation states it: a caller pins it on the next question.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    workspace_generation: Option<ExplanationGeneration>,
-}
-
-impl PolicyNearMissRanking {
-    pub const fn format(&self) -> &'static str {
-        self.format
-    }
-    pub const fn question(&self) -> ExplanationQuestion {
-        self.question
-    }
-    pub const fn policy_id(&self) -> &PolicyId {
-        &self.policy_id
-    }
-    pub const fn policy_hash(&self) -> PolicySemanticHash {
-        self.policy_hash
-    }
-    pub const fn analysis_type(&self) -> PolicyAnalysisType {
-        self.analysis_type
-    }
-    pub const fn semantic_models(&self) -> &SemanticModelOverlayStatus {
-        &self.semantic_models
-    }
-    pub const fn enumeration(&self) -> &NearMissEnumeration {
-        &self.enumeration
-    }
-    pub fn conjuncts(&self) -> &[String] {
-        &self.conjuncts
-    }
-    pub const fn candidates_considered(&self) -> u64 {
-        self.candidates_considered
-    }
-    pub const fn executions_used(&self) -> u64 {
-        self.executions_used
-    }
-    pub fn entries(&self) -> &[NearMissEntry] {
-        &self.entries
-    }
-    pub const fn truncation(&self) -> &NearMissTruncation {
-        &self.truncation
-    }
-    pub const fn workspace_generation(&self) -> Option<ExplanationGeneration> {
-        self.workspace_generation
-    }
-
-    /// State the workspace generation this ranking was produced under. Set at
-    /// the host boundary, exactly as [`PolicyExplanation::answered_under`] is.
-    #[must_use]
-    pub(super) const fn answered_under(
-        mut self,
-        generation: Option<ExplanationGeneration>,
-    ) -> Self {
-        self.workspace_generation = generation;
-        self
-    }
-
-    /// Serialize to canonical JSON. Field order is declaration order, so two
-    /// equal rankings render byte-identically.
-    pub fn to_json(&self) -> String {
-        super::serialize_json(self, "the near-miss model is serializable")
+            .saturating_add(self.actual_capacity())
     }
 }
 
@@ -418,6 +165,9 @@ pub fn rank_near_misses(
     budget: &PolicyBudget,
     limits: &ExplanationLimits,
 ) -> Result<PolicyNearMissRanking, ExplainError> {
+    if let Some(workspace) = context.workspace {
+        super::host::ensure_explanation_semantic_ir(workspace, None, context.cancellation)?;
+    }
     let semantic_models = limits.stating_semantic_models_of(context.analyzer)?;
     let limits = semantic_models.limits();
     if limits.max_near_miss_executions() == 0 {
@@ -500,6 +250,7 @@ enum SeedPredicate {
     RootField,
     Inside,
     InsideDecl,
+    InsideIteration,
     NotInside,
 }
 
@@ -525,6 +276,7 @@ impl SeedPredicate {
         Self::RootField,
         Self::Inside,
         Self::InsideDecl,
+        Self::InsideIteration,
         Self::NotInside,
     ];
 
@@ -550,6 +302,7 @@ impl SeedPredicate {
             Self::RootField => "root.field",
             Self::Inside => "inside",
             Self::InsideDecl => "inside_decl",
+            Self::InsideIteration => "inside_iteration",
             Self::NotInside => "not_inside",
         }
     }
@@ -577,6 +330,7 @@ impl SeedPredicate {
             Self::RootField => root.field.is_some(),
             Self::Inside => seed.inside.is_some(),
             Self::InsideDecl => seed.inside_decl.is_some(),
+            Self::InsideIteration => seed.inside_iteration.is_some(),
             Self::NotInside => seed.not_inside.is_some(),
         }
     }
@@ -605,6 +359,7 @@ impl SeedPredicate {
             Self::RootField => relaxed.root.field = root.field.clone(),
             Self::Inside => relaxed.inside = authored.inside.clone(),
             Self::InsideDecl => relaxed.inside_decl = authored.inside_decl.clone(),
+            Self::InsideIteration => relaxed.inside_iteration = authored.inside_iteration.clone(),
             Self::NotInside => relaxed.not_inside = authored.not_inside.clone(),
         }
     }
@@ -640,6 +395,7 @@ fn relaxable_scope(query: &CodeQuery) -> Result<CodeQuerySeed, &'static str> {
         },
         inside: None,
         inside_decl: None,
+        inside_iteration: None,
         not_inside: None,
     })
 }
@@ -677,7 +433,7 @@ fn render_scope(seed: &CodeQuerySeed) -> String {
             .map(|group| {
                 group
                     .iter()
-                    .map(|pattern| pattern.as_str())
+                    .map(|entry| entry.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
             })
@@ -714,6 +470,7 @@ struct LadderRung {
 
 /// The ladder before it runs.
 struct LadderPlan {
+    barrier_out_at_sinks: bool,
     rungs: Vec<LadderRung>,
     verdict: LadderVerdict,
     analysis_type: PolicyAnalysisType,
@@ -745,6 +502,7 @@ impl LadderPlan {
         // selector by the finding budget, so a faithful re-execution does too.
         let rungs = relaxation_rungs(query, scope, PrefixExecution::AnalyzerOnly, "");
         Ok(Self {
+            barrier_out_at_sinks: policy.definition().barrier_out_at_sinks(),
             rungs,
             verdict: LadderVerdict::Selected,
             analysis_type: PolicyAnalysisType::Match,
@@ -801,6 +559,7 @@ impl LadderPlan {
             });
         }
         Ok(Self {
+            barrier_out_at_sinks: policy.definition().barrier_out_at_sinks(),
             rungs,
             verdict: LadderVerdict::MembershipOnly,
             analysis_type: PolicyAnalysisType::Assertion,
@@ -817,7 +576,12 @@ impl LadderPlan {
         let executable = self.rungs.len().min(limits.max_near_miss_executions());
         let mut executed = Vec::with_capacity(executable);
         for rung in self.rungs.iter().take(executable) {
-            executed.push(execute_rung(rung, context, budget));
+            executed.push(execute_rung(
+                rung,
+                context,
+                budget,
+                self.barrier_out_at_sinks,
+            ));
         }
         let omitted =
             u64::try_from(self.rungs.len().saturating_sub(executable)).unwrap_or(u64::MAX);
@@ -929,6 +693,7 @@ fn execute_rung(
     rung: &LadderRung,
     context: &PolicyEvaluationContext<'_>,
     budget: &PolicyBudget,
+    barrier_out_at_sinks: bool,
 ) -> ExecutedRung {
     let mut query = rung.query.clone();
     // A relaxed rung returns strictly more rows than the authored selector, so
@@ -957,7 +722,9 @@ fn execute_rung(
                 &query,
                 budget.query_limits(),
                 context.cancellation,
-                CodeQueryExecutionScope::whole_workspace().with_depth_bound_status(false),
+                CodeQueryExecutionScope::whole_workspace()
+                    .with_depth_bound_status(false)
+                    .with_barrier_out_at_sinks(barrier_out_at_sinks),
             )
         }
         _ => execute_code_query_detailed_eager_index_in_scope(
@@ -966,7 +733,9 @@ fn execute_rung(
             &query,
             budget.query_limits(),
             context.cancellation,
-            CodeQueryExecutionScope::whole_workspace().with_depth_bound_status(false),
+            CodeQueryExecutionScope::whole_workspace()
+                .with_depth_bound_status(false)
+                .with_barrier_out_at_sinks(barrier_out_at_sinks),
         ),
     };
     let completion = executed.result.completion();
@@ -1209,21 +978,20 @@ fn build_ranking(
             truncation.omit_text_bytes(truncate_text_to(failing, limits.max_text_bytes()));
         }
         truncation.omit_text_bytes(truncate_text_to(&mut actual, limits.max_text_bytes()));
-        let entry = NearMissEntry {
-            rank: u64::try_from(entries.len().saturating_add(1)).unwrap_or(u64::MAX),
-            subject: ExplanationSubject::Candidate {
+        let entry = NearMissEntry::from_parts(
+            u64::try_from(entries.len().saturating_add(1)).unwrap_or(u64::MAX),
+            ExplanationSubject::Candidate {
                 path: candidate.path().as_str().to_string(),
                 byte_start: candidate.byte_start(),
                 byte_end: candidate.byte_end(),
             },
-            outcome: measurement.outcome,
-            declared_conjuncts: declared,
-            satisfied_conjuncts: measurement.satisfied,
-            unsatisfied_conjuncts: declared.saturating_sub(measurement.satisfied),
-            failing_conjunct: failing,
-            reasons: measurement.reasons,
+            measurement.outcome,
+            declared,
+            measurement.satisfied,
+            failing,
+            measurement.reasons,
             actual,
-        };
+        );
         let entry_bytes = entry.own_bytes();
         if bytes_used.saturating_add(entry_bytes) > limits.max_retained_bytes() {
             truncation.omit_candidates(1);
@@ -1234,19 +1002,16 @@ fn build_ranking(
         entries.push(entry);
     }
 
-    Ok(PolicyNearMissRanking {
-        format: POLICY_NEAR_MISS_FORMAT,
-        question: ExplanationQuestion::NearMiss,
-        policy_id: policy.definition().metadata.id.clone(),
-        policy_hash: policy.semantic_hash(),
-        analysis_type: plan.analysis_type,
+    Ok(PolicyNearMissRanking::from_parts(
+        policy.definition().metadata.id.clone(),
+        policy.semantic_hash(),
+        plan.analysis_type,
         enumeration,
-        conjuncts: plan.rungs.iter().map(|rung| rung.label.clone()).collect(),
-        candidates_considered: considered,
-        executions_used: u64::try_from(ladder.rungs.len()).unwrap_or(u64::MAX),
+        plan.rungs.iter().map(|rung| rung.label.clone()).collect(),
+        considered,
+        u64::try_from(ladder.rungs.len()).unwrap_or(u64::MAX),
         entries,
         truncation,
         semantic_models,
-        workspace_generation: None,
-    })
+    ))
 }

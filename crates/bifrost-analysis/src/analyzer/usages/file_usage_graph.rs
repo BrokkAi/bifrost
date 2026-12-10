@@ -4,7 +4,6 @@ use super::inverted_edges::UsageReferenceCounts;
 use super::workspace_graph::{
     UsageEcosystem, WorkspaceUsageEdge, WorkspaceUsageRankingGraph, WorkspaceUsageRankingNode,
 };
-use crate::analyzer::capabilities::resolve_imported_files_from_infos;
 use crate::analyzer::{IAnalyzer, ProjectFile};
 use crate::cancellation::CancellationToken;
 use crate::hash::HashMap;
@@ -16,7 +15,10 @@ use std::collections::BTreeSet;
 #[doc(hidden)]
 pub enum WorkspaceFileUsageGraphBuildOutcome {
     Complete(WorkspaceUsageRankingGraph),
-    Incomplete(WorkspaceUsageRankingGraph),
+    Incomplete(
+        WorkspaceUsageRankingGraph,
+        HashMap<brokk_bifrost_core::analyzer::capabilities::WorkspaceImportGapCause, usize>,
+    ),
     Cancelled,
 }
 
@@ -70,7 +72,7 @@ pub fn build_workspace_file_usage_graph_with_cancellation(
         return if inventory_complete.is_complete() {
             WorkspaceFileUsageGraphBuildOutcome::Complete(graph)
         } else {
-            WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph)
+            WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph, HashMap::default())
         };
     };
     let dependency_facts = {
@@ -103,77 +105,102 @@ pub fn build_workspace_file_usage_graph_with_cancellation(
 
     // Optional prefetch implementations may hydrate their whole input set.
     // A partial authoritative batch must not invite catch-up for missing files.
-    if inventory_complete.is_complete() && import_facts_complete {
-        let _scope = profiling::scope("file_usage_graph.prefetch_targets");
-        provider.prefetch_file_dependency_targets(&files, import_infos.as_ref(), cancellation);
-    }
-    if cancellation.is_cancelled() {
-        return WorkspaceFileUsageGraphBuildOutcome::Cancelled;
-    }
+    let graph_outcome =
+        brokk_bifrost_core::analyzer::carried_context::with_file_usage_graph_prefetch_scope(|| {
+            if inventory_complete.is_complete() && import_facts_complete {
+                let _scope = profiling::scope("file_usage_graph.prefetch_targets");
+                provider.prefetch_file_dependency_targets(
+                    &files,
+                    import_infos.as_ref(),
+                    cancellation,
+                );
+            }
+            if cancellation.is_cancelled() {
+                return None;
+            }
 
-    let additional_dependencies = {
-        let _scope = profiling::scope("file_usage_graph.additional_dependencies");
-        provider.additional_direct_file_dependencies(&files, cancellation)
-    };
-    let additional_dependencies = match additional_dependencies {
-        Some(dependencies) => dependencies,
-        None if cancellation.is_cancelled() => {
-            return WorkspaceFileUsageGraphBuildOutcome::Cancelled;
-        }
-        None => crate::analyzer::AdditionalFileDependencies::incomplete(HashMap::default()),
-    };
-    let additional_dependencies_complete = additional_dependencies.complete;
-    if cancellation.is_cancelled() {
-        return WorkspaceFileUsageGraphBuildOutcome::Cancelled;
-    }
+            let additional_dependencies = {
+                let _scope = profiling::scope("file_usage_graph.additional_dependencies");
+                provider.additional_direct_file_dependencies(&files, cancellation)
+            };
+            let additional_dependencies = match additional_dependencies {
+                Some(dependencies) => dependencies,
+                None if cancellation.is_cancelled() => {
+                    return None;
+                }
+                None => crate::analyzer::AdditionalFileDependencies::incomplete(HashMap::default()),
+            };
+            let additional_dependencies_complete = additional_dependencies.complete;
+            if cancellation.is_cancelled() {
+                return None;
+            }
 
-    let indices: HashMap<_, _> = files
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(index, file)| (file, index))
-        .collect();
-    let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
-    let adjacency = {
-        let _scope = profiling::scope("file_usage_graph.resolve_relations");
-        files
-            .par_iter()
-            .enumerate()
-            .map(|(from, file)| {
-                context.run(|| {
-                    if cancellation.is_cancelled() {
-                        return None;
-                    }
-                    let mut imported = import_infos.as_ref().map_or_else(
-                        || {
-                            let imports = provider.import_info_of(token, file);
-                            resolve_imported_files_from_infos(provider, file, &imports)
-                        },
-                        |infos_by_file| {
-                            infos_by_file
-                                .get(file)
-                                .map(|imports| {
-                                    resolve_imported_files_from_infos(provider, file, imports)
-                                })
-                                .unwrap_or_default()
-                        },
-                    );
-                    if let Some(additional) = additional_dependencies.dependencies.get(file) {
-                        imported.extend(additional.iter().cloned());
-                    }
-                    let mut targets = imported
-                        .into_iter()
-                        .filter_map(|target| indices.get(&target).copied())
-                        .filter(|target| *target != from)
-                        .collect::<Vec<_>>();
-                    targets.sort_unstable();
-                    targets.dedup();
-                    Some(targets)
-                })
+            let indices: HashMap<_, _> = files
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(index, file)| (file, index))
+                .collect();
+            // Capture after opening the probe so Rayon workers share its read
+            // completion and ledger through their carried context.
+            let probe = crate::analyzer::common::QueryCacheFill::new(analyzer);
+            let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
+            let adjacency = {
+                let _scope = profiling::scope("file_usage_graph.resolve_relations");
+                files
+                    .par_iter()
+                    .enumerate()
+                    .map(|(from, file)| {
+                        context.run(|| {
+                            if cancellation.is_cancelled() {
+                                return None;
+                            }
+                            let mut imported = import_infos.as_ref().map_or_else(
+                                || {
+                                    let imports = provider.import_info_of(token, file);
+                                    provider.workspace_imported_files_from_infos(file, &imports)
+                                },
+                                |infos_by_file| {
+                                    infos_by_file
+                                        .get(file)
+                                        .map(|imports| {
+                                            provider
+                                                .workspace_imported_files_from_infos(file, imports)
+                                        })
+                                        .unwrap_or_default()
+                                },
+                            );
+                            if let Some(additional) = additional_dependencies.dependencies.get(file)
+                            {
+                                imported.files.extend(additional.iter().cloned());
+                            }
+                            let mut targets = imported
+                                .files
+                                .into_iter()
+                                .filter_map(|target| indices.get(&target).copied())
+                                .filter(|target| *target != from)
+                                .collect::<Vec<_>>();
+                            targets.sort_unstable();
+                            targets.dedup();
+                            Some((targets, imported.gaps))
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+            };
+            adjacency.map(|rows| {
+                let (adjacency, gaps): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+                (
+                    indices,
+                    adjacency,
+                    additional_dependencies_complete,
+                    gaps.into_iter().flatten().collect::<Vec<_>>(),
+                    probe.is_read_complete(),
+                )
             })
-            .collect::<Option<Vec<_>>>()
-    };
-    let Some(adjacency) = adjacency else {
+        });
+    let Some((indices, adjacency, additional_dependencies_complete, gaps, resolution_complete)) =
+        graph_outcome
+    else {
         return WorkspaceFileUsageGraphBuildOutcome::Cancelled;
     };
 
@@ -181,11 +208,19 @@ pub fn build_workspace_file_usage_graph_with_cancellation(
         let _scope = profiling::scope("file_usage_graph.compact");
         file_graph(files, indices, adjacency, contains_tests)
     };
-    if inventory_complete.is_complete() && import_facts_complete && additional_dependencies_complete
+    if inventory_complete.is_complete()
+        && import_facts_complete
+        && additional_dependencies_complete
+        && resolution_complete
+        && gaps.is_empty()
     {
         WorkspaceFileUsageGraphBuildOutcome::Complete(graph)
     } else {
-        WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph)
+        let mut counts = HashMap::default();
+        for gap in gaps {
+            *counts.entry(gap.cause).or_insert(0) += 1;
+        }
+        WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph, counts)
     }
 }
 

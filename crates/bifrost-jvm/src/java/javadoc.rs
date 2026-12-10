@@ -87,9 +87,7 @@ pub fn preceding_javadoc_comment<'tree>(
                 }
             }
         }
-        for index in (0..node.named_child_count()).rev() {
-            stack.push(node.named_child(index).expect("named child exists"));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     nearest
 }
@@ -157,9 +155,7 @@ fn block_facts(tree: &Tree, source: &str) -> JavadocBlockFacts {
             )),
             _ => {}
         }
-        for index in (0..node.named_child_count()).rev() {
-            stack.push(node.named_child(index).expect("named child exists"));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     tags.sort_unstable_by_key(|tag| tag.start_byte);
     JavadocBlockFacts {
@@ -214,9 +210,7 @@ fn terminal_name(node: Node<'_>, source: &str) -> Option<String> {
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned);
         }
-        for index in (0..current.named_child_count()).rev() {
-            stack.push(current.named_child(index).expect("named child exists"));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
     terminal
 }

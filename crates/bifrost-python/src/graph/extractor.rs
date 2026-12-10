@@ -36,76 +36,130 @@ use crate::usage_index::{
 pub use brokk_bifrost_core::analyzer::common::node_source_text as slice;
 use brokk_bifrost_core::analyzer::common::nonempty_node_source_text as non_empty_node_text;
 use brokk_bifrost_core::analyzer::model::ImportInfo;
+use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path;
+use brokk_bifrost_core::analyzer::tree_identity::TreeOid;
 use brokk_bifrost_core::analyzer::tree_walk::parent_if_field;
 use brokk_bifrost_core::analyzer::usages::local_inference::{
     LocalBindingsSnapshot, LocalInferenceConfig, LocalInferenceEngine, SymbolResolution,
 };
 use brokk_bifrost_core::analyzer::usages::model::{ImportKind, UsageHit};
+use brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure;
+use brokk_bifrost_core::analyzer::usages::parsed_tree::{
+    ParseSpec, ParsedTreeHandle, UsageCandidateParse, parse_usage_candidate,
+};
 use brokk_bifrost_core::analyzer::usages::{ImportEdge, ImportEdgeKind};
 use brokk_bifrost_core::analyzer::{CodeUnit, CodeUnitIndex, Language, ProjectFile, Range};
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
-use brokk_bifrost_core::text_utils::compute_line_starts;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::Node;
+#[cfg(test)]
+use tree_sitter::Parser;
 
+/// One selected-view source with its raw blob identity and syntax tree.
 pub struct ParsedFile {
-    pub source: Arc<String>,
-    pub tree: Tree,
+    pub oid: TreeOid,
+    pub tree: Arc<dyn ParsedTreeHandle>,
 }
 
+/// The shared syntax of one request's admitted files, read once through the
+/// selected project view.
 pub struct PythonProjectGraph {
     parsed: HashMap<ProjectFile, ParsedFile>,
+    /// Admitted files whose selected source could not be acquired or parsed.
+    /// They are not rediscovered by the slow scan path: every scan of such a
+    /// file reports the original failure.
+    failures: BTreeMap<ProjectFile, SourceAcquisitionFailure>,
 }
 
+impl PythonProjectGraph {
+    /// Admitted files the shared build could not acquire, in file order.
+    pub fn source_failures(&self) -> impl Iterator<Item = &SourceAcquisitionFailure> {
+        self.failures.values()
+    }
+}
+
+fn parse_python_source(
+    index: &dyn CodeUnitIndex,
+    file: &ProjectFile,
+    source: &str,
+    cancellation: Option<&CancellationToken>,
+) -> UsageCandidateParse {
+    let language = tree_sitter_python::LANGUAGE.into();
+    let default_cancellation = CancellationToken::default();
+    parse_usage_candidate(
+        index,
+        file,
+        Ok(std::borrow::Cow::Borrowed(source)),
+        "python:whole",
+        ParseSpec::whole(&language),
+        cancellation.unwrap_or(&default_cancellation),
+    )
+}
+
+fn acquisition_failure(file: &ProjectFile, detail: impl Into<String>) -> SourceAcquisitionFailure {
+    SourceAcquisitionFailure::operational(file.clone(), detail)
+}
+
+/// Read and parse the sorted admitted union through the selected project view.
+///
+/// Only files that some admitted slot scans belong in `candidate_files`. A
+/// file the view refuses or cannot read is recorded as a failure rather than
+/// skipped, so no consumer mistakes it for a file that says nothing.
 pub fn build_python_graph(
+    project: &dyn Project,
+    index: &dyn CodeUnitIndex,
     candidate_files: &HashSet<ProjectFile>,
-    target_file: &ProjectFile,
     cancellation: Option<&CancellationToken>,
 ) -> PythonProjectGraph {
-    let parser_language = tree_sitter_python::LANGUAGE.into();
-    let files: HashSet<ProjectFile> = candidate_files
-        .iter()
-        .cloned()
-        .chain(std::iter::once(target_file.clone()))
-        .collect();
+    let mut files: Vec<&ProjectFile> = candidate_files.iter().collect();
+    files.sort();
     let mut parsed = HashMap::default();
+    let mut failures = BTreeMap::new();
 
     for file in files {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
-        let Ok(source) = file.read_to_string() else {
-            continue;
+        let snapshot = match project.read_source_snapshot(file) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                failures.insert(
+                    file.clone(),
+                    acquisition_failure(file, format!("selected source read failed: {error}")),
+                );
+                continue;
+            }
         };
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
-        if source.is_empty() {
+        if snapshot.source().is_empty() {
             continue;
         }
-        let mut parser = Parser::new();
-        if parser.set_language(&parser_language).is_err() {
-            continue;
-        }
-        let Some(tree) = parser.parse(source.as_str(), None) else {
-            continue;
+        let tree = match parse_python_source(index, file, snapshot.source(), cancellation) {
+            UsageCandidateParse::Parsed(tree) => tree,
+            UsageCandidateParse::Omitted(failure) => {
+                failures.insert(file.clone(), failure);
+                continue;
+            }
+            UsageCandidateParse::Cancelled => break,
         };
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
         parsed.insert(
-            file,
+            file.clone(),
             ParsedFile {
-                source: Arc::new(source),
+                oid: snapshot.oid().into(),
                 tree,
             },
         );
     }
 
-    PythonProjectGraph { parsed }
+    PythonProjectGraph { parsed, failures }
 }
 
 /// Immutable target facts shared by every file in one forward usage scan.
@@ -153,51 +207,89 @@ pub type PythonSeedScan<'a> = (
 );
 
 /// Share syntax, scope facts and one iterative walk; bindings and hits stay target-local.
+///
+/// A file whose selected source cannot be acquired, or whose bytes are not the
+/// ones the analyzer indexed, yields one `Err` per scanned target slot. The
+/// slow path reads through `project`, the same view the shared graph used.
 pub fn scan_file_for_seed_batch(
+    project: &dyn Project,
     graph: &PythonGraphSource<'_>,
     python: &dyn PythonUsageSource,
     project_graph: &PythonProjectGraph,
     file: &ProjectFile,
     targets: &[PythonSeedScan<'_>],
     cancellation: Option<&CancellationToken>,
-) -> Vec<Result<ScanResult, ProjectFile>> {
+) -> Vec<Result<ScanResult, SourceAcquisitionFailure>> {
     let empty = || {
         (0..targets.len())
             .map(|_| Ok(ScanResult::default()))
             .collect()
     };
-    let parser_language = tree_sitter_python::LANGUAGE.into();
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return empty();
     }
-    let owned_source: Option<Arc<String>>;
-    let owned_tree: Option<Tree>;
-    let (source_str, tree_ref) = {
-        let _scope = brokk_bifrost_core::profiling::scope("python_graph::read_or_parse_candidate");
-        if let Some(parsed) = project_graph.parsed.get(file) {
-            (parsed.source.as_str(), &parsed.tree)
-        } else {
-            let Ok(source) = file.read_to_string() else {
-                return empty();
-            };
-            if source.is_empty() {
-                return empty();
-            }
-            let mut parser = Parser::new();
-            if parser.set_language(&parser_language).is_err() {
-                return empty();
-            }
-            let Some(tree) = parser.parse(source.as_str(), None) else {
-                return empty();
-            };
-            owned_source = Some(Arc::new(source));
-            owned_tree = Some(tree);
-            (
-                owned_source.as_deref().unwrap().as_str(),
-                owned_tree.as_ref().unwrap(),
-            )
+    let fail_all = |failure: SourceAcquisitionFailure| {
+        brokk_bifrost_core::analyzer::usages::outcome::record_operational_source_omission();
+        (0..targets.len())
+            .map(|_| Err(failure.clone()))
+            .collect::<Vec<_>>()
+    };
+    if let Some(failure) = project_graph.failures.get(file) {
+        return fail_all(failure.clone());
+    }
+    let verify_indexed = |oid: TreeOid| -> Result<(), SourceAcquisitionFailure> {
+        match python.indexed_blob_oid(file) {
+            Some(indexed) if TreeOid::from(indexed) == oid => Ok(()),
+            Some(indexed) => Err(acquisition_failure(
+                file,
+                format!(
+                    "selected source blob {} differs from indexed blob {indexed}",
+                    oid
+                ),
+            )),
+            None => Err(acquisition_failure(
+                file,
+                "no indexed blob identity for the selected source",
+            )),
         }
     };
+    let mut owned: Option<Arc<dyn ParsedTreeHandle>> = None;
+    let parsed = {
+        let _scope = brokk_bifrost_core::profiling::scope("python_graph::read_or_parse_candidate");
+        if let Some(parsed) = project_graph.parsed.get(file) {
+            if let Err(failure) = verify_indexed(parsed.oid) {
+                return fail_all(failure);
+            }
+            parsed.tree.as_ref()
+        } else {
+            let snapshot = match project.read_source_snapshot(file) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    return fail_all(acquisition_failure(
+                        file,
+                        format!("selected source read failed: {error}"),
+                    ));
+                }
+            };
+            // Verify indexed blob identity before any empty-source shortcut or
+            // AST prefilter can report a clean empty scan for a drifted file.
+            if let Err(failure) = verify_indexed(snapshot.oid().into()) {
+                return fail_all(failure);
+            }
+            if snapshot.source().is_empty() {
+                return empty();
+            }
+            let tree = match parse_python_source(graph.index, file, snapshot.source(), cancellation)
+            {
+                UsageCandidateParse::Parsed(tree) => tree,
+                UsageCandidateParse::Omitted(failure) => return fail_all(failure),
+                UsageCandidateParse::Cancelled => return empty(),
+            };
+            &**owned.insert(tree)
+        }
+    };
+    let source_str = parsed.source();
+    let tree_ref = parsed.tree();
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return empty();
     }
@@ -271,11 +363,12 @@ pub fn scan_file_for_seed_batch(
         })
     };
     let Some(scope_facts) = scope_facts else {
+        let failure = acquisition_failure(file, "canonical Python source facts were unavailable");
         return active
             .iter()
             .map(|active| {
                 if *active {
-                    Err(file.clone())
+                    Err(failure.clone())
                 } else {
                     Ok(ScanResult::default())
                 }
@@ -287,7 +380,7 @@ pub fn scan_file_for_seed_batch(
         build_scope_range_index(graph, scope_facts.as_ref())
     };
 
-    let line_starts = compute_line_starts(source_str);
+    let line_starts = parsed.line_starts();
     let mut results: Vec<ScanResult> = (0..targets.len()).map(|_| ScanResult::default()).collect();
     let mut contexts: Vec<_> = targets
         .iter()
@@ -302,7 +395,7 @@ pub fn scan_file_for_seed_batch(
                     python,
                     file,
                     source: source_str,
-                    line_starts: &line_starts,
+                    line_starts,
                     graph: target_graph,
                     target,
                     target_short: &scan_target.target_short,

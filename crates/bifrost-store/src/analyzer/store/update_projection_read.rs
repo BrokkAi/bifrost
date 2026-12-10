@@ -147,7 +147,7 @@ impl UpdateProjectionRead<'_> {
     ) -> Result<Vec<Option<ParseVariant>>> {
         let result = (|| {
             let encoded = serde_json::to_string(paths).expect("path strings serialize");
-            let mut statement=self.connection.prepare_cached("SELECT requested.key,(SELECT COALESCE(decisions.decision_digest,x'') FROM workspace_file_versions AS files LEFT JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id=files.file_version_id WHERE files.workspace_id=?1 AND files.lang=?2 AND files.generation=?3 AND files.input_kind='source' AND files.rel_path=requested.value AND files.valid_from<=?4 AND (files.valid_until IS NULL OR ?4<files.valid_until)) FROM json_each(?5) AS requested")?;
+            let mut statement=self.connection.prepare_cached("SELECT requested.key,(SELECT COALESCE(files.decision_digest,x'') FROM workspace_file_versions AS files WHERE files.workspace_id=?1 AND files.lang=?2 AND files.generation=?3 AND files.input_kind='source' AND files.rel_path=requested.value AND files.valid_from<=?4 AND (files.valid_until IS NULL OR ?4<files.valid_until)) FROM json_each(?5) AS requested")?;
             let mut values = vec![None; paths.len()];
             for row in statement.query_map(
                 params![
@@ -182,7 +182,7 @@ impl UpdateProjectionRead<'_> {
         })();
         self.observe(result)
     }
-    pub fn hydrate<A: StoreLanguageAdapter>(
+    pub fn hydrate<A: StoreLanguageAdapter + ?Sized>(
         &self,
         key: &BlobKey,
         generation: GenerationId,
@@ -192,7 +192,16 @@ impl UpdateProjectionRead<'_> {
     ) -> Result<Option<FileState>> {
         let result = (|| {
             require_current_generation(&self.connection, &key.lang, generation)?;
-            hydrate_file_state_conn(&self.connection, key, adapter, file, source)
+            hydrate_file_state_conn(
+                &super::CountedConnection {
+                    conn: &self.connection,
+                    failures: &self.store.selected_failure_counter,
+                },
+                key,
+                adapter,
+                file,
+                source,
+            )
         })();
         self.observe(result)
     }
@@ -212,7 +221,7 @@ impl UpdateProjectionRead<'_> {
         );
         self.observe(result)
     }
-    pub fn index_digests<A: StoreLanguageAdapter>(
+    pub fn index_digests<A: StoreLanguageAdapter + ?Sized>(
         &self,
         adapter: &A,
         state: &FileState,

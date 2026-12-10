@@ -27,7 +27,7 @@ use brokk_bifrost_analysis::analyzer::semantic::structural_identity::StructuralN
 
 use brokk_bifrost_analysis::analyzer::semantic::*;
 
-use brokk_bifrost_analysis::analyzer::structural::facts::STRUCTURAL_FACTS_VERSION;
+use brokk_bifrost_analysis::analyzer::store::structural_vocabulary::structural_format_identity;
 
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
@@ -36,6 +36,7 @@ use brokk_bifrost_core::analyzer::tree_walk::WalkControl;
 use brokk_bifrost_core::analyzer::tree_walk::try_walk_named_tree_preorder;
 
 use crate::analyzer::JavaAnalyzer;
+use crate::analyzer::jvm::field_identity::UniqueDeclarations;
 
 use brokk_bifrost_core::analyzer::model::Language;
 
@@ -65,11 +66,8 @@ impl ProgramSemanticsLowerer for JavaSemanticLowerer {
             configuration: ConfigurationFingerprint::hash_bytes(
                 b"java-intrafile-execution-defaults-v1",
             ),
-            dependencies:
-                brokk_bifrost_analysis::analyzer::semantic::versioned_dependency_fingerprint(
-                    b"bifrost.java-semantic.structural-facts-dependency.v1",
-                    STRUCTURAL_FACTS_VERSION,
-                ),
+            dependencies: structural_format_identity(Language::Java)
+                .dependency_fingerprint(b"bifrost.java-semantic.structural-facts-dependency.v1"),
         }
     }
 
@@ -165,6 +163,7 @@ impl ProgramSemanticsLowerer for JavaSemanticLowerer {
             &JAVA_STRUCTURAL_SPEC,
             prepared,
             remaining,
+            budget,
             cancellation,
         )? {
             StructuralNodeIndexOutcome::Complete { index, work_items } => {
@@ -375,14 +374,22 @@ struct LoweringContext<'tree, 'targets> {
     session: ProcedureLoweringSession<'targets>,
     return_type: Option<Node<'tree>>,
     expression_values: HashMap<usize, ValueId>,
+    /// Invocation points retained until write conversions and body coverage
+    /// have both been classified; no gap is emitted for an ineligible body.
+    deferred_invocation_points: Vec<(Node<'tree>, ProgramPointId)>,
     constant_index_values: HashMap<Box<str>, ValueId>,
     /// The file's declaration inventory, built once per file by `lower`
     /// and shared read-only by every procedure. Building it walks the whole
     /// file, so a per-procedure build costs procedures x file nodes.
     field_declaration_anchors:
-        &'targets HashMap<(usize, Box<str>), Option<values::FieldDeclarationAnchor<'tree>>>,
+        &'targets UniqueDeclarations<(usize, Box<str>), values::FieldDeclarationAnchor<'tree>>,
     source_type_nodes: &'targets HashMap<(usize, Box<str>), Option<Node<'tree>>>,
     type_name_roots: &'targets HashSet<Box<str>>,
+    source_method_nodes: &'targets HashMap<(usize, Box<str>), Option<Node<'tree>>>,
+    has_static_import: bool,
+    boolean_claim_cache: std::cell::RefCell<HashMap<usize, bool>>,
+    non_throwing_concat_nodes: HashSet<usize>,
+    modifier_coverage: control::JavaModifierCoverage,
     local_types: HashMap<ValueId, Box<str>>,
     local_type_nodes: HashMap<ValueId, Node<'tree>>,
     /// Effectively final `int`, `long`, `char`, `String` and `var` locals
@@ -441,7 +448,6 @@ fn java_capture_destination(
 #[cfg(test)]
 mod persistence_tests {
     use super::*;
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
     use brokk_bifrost_analysis::analyzer::store::semantic_ir::{
         PreparedSemanticIr, SemanticIrLoweringOutcome, SemanticIrMountScope, insert_semantic_ir_tx,
         semantic_ir_producer_epoch,
@@ -451,6 +457,7 @@ mod persistence_tests {
         PreparedSourceOrigin, PreparedSyntaxSource,
     };
     use brokk_bifrost_core::text_utils::compute_line_starts;
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::Arc;
 
@@ -471,7 +478,6 @@ mod persistence_tests {
             compute_line_starts(&source),
             LanguageDialect::for_path(Language::Java, file.rel_path()),
             PreparedSourceOrigin::Disk,
-            None,
         );
         match JavaSemanticLowerer
             .lower(
@@ -486,6 +492,136 @@ mod persistence_tests {
             SemanticOutcome::Complete { value, .. } => value,
             other => panic!("fixture lowering must complete: {other:?}"),
         }
+    }
+
+    #[test]
+    #[hardwon("#17795: boolean operator results were consumed without a definition after #17532")]
+    fn boolean_results_have_strict_temporary_coverage() {
+        let source = r#"class Fixture {
+  void run(Object value, int first, int second, boolean a, boolean b) {
+    boolean comparison = first < second;
+    boolean equal = first == second;
+    boolean negated = !a;
+    boolean conjunction = a && b;
+    boolean disjunction = a || b;
+    boolean instance = value instanceof String;
+    if (first < second) { use(comparison); }
+    if (value instanceof String text) { use(text); }
+    use(equal, negated, conjunction, disjunction, instance);
+  }
+}"#;
+        let parts = lower_call_control_fixture(source);
+        let run = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+            .unwrap();
+        assert!(run.values.iter().any(|value| matches!(
+            &value.kind,
+            SemanticValueKind::LanguageDefined(name) if name.as_ref() == "java.boolean_operator_result"
+        )));
+        assert!(
+            run.strict_temporary_census().is_empty(),
+            "{:?}",
+            run.strict_temporary_census()
+        );
+    }
+
+    // bc50d09688cd: overload binding restarted the expression budget, so
+    // alternating nested calls evaded the depth limit.
+    #[test]
+    fn nested_overload_arguments_fail_closed() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionUnknown;
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+
+        let source = "class R {} class Api { R open(int n) { return null; } int id(int n) { return n; } int pick(int n) { return n; } int pick(long n) { return 0; } } class C { R f(Api api) { R r = api.open(api.id(api.pick(api.id(1)))); return r; } }";
+        let outer = "api.open(api.id(api.pick(api.id(1))))";
+        let start = source.find(outer).unwrap();
+        let parts = lower_call_control_fixture(source);
+        assert!(
+            parts.iter().any(|procedure| procedure
+                .footprint_coverage
+                .residual_conversions
+                .iter()
+                .any(|site| site.start == start
+                    && site.end == start + outer.len()
+                    && site.kind == ResidualConversionKind::Call)),
+            "outer call must be a deferred obligation"
+        );
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("C.java", source)
+            .build();
+        let file = fixture.file("C.java");
+        let workspace = fixture
+            .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        let mut budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        assert!(
+            workspace
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation)
+                )
+                .unwrap()
+                .available_value()
+                .is_some()
+        );
+        let analyzer = workspace.analyzer();
+        let java =
+            brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<JavaAnalyzer>(
+                analyzer,
+            )
+            .unwrap();
+        let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
+        let scope =
+            AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
+        let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
+        let outer_call = tree
+            .root_node()
+            .named_descendant_for_byte_range(start, start + outer.len())
+            .unwrap();
+        assert!(matches!(
+            super::super::call_conversion::a2_resolve_source_invocation_type(
+                java,
+                scope.token(),
+                packs.clone(),
+                &file,
+                outer_call,
+                source,
+            ),
+            Some(Err(ConversionUnknown::UnsupportedConversion))
+        ));
+        let overloaded = "api.pick(api.id(1))";
+        let start = source.find(overloaded).unwrap();
+        let call = tree
+            .root_node()
+            .named_descendant_for_byte_range(start, start + overloaded.len())
+            .unwrap();
+        assert!(matches!(
+            super::super::call_conversion::a2_resolve_source_invocation_type(
+                java,
+                scope.token(),
+                packs.clone(),
+                &file,
+                call,
+                source,
+            ),
+            Some(Err(_))
+        ));
+        cancellation.cancel();
+        let cancelled_scope = AnalyzerQueryScope::with_cancellation(java, &cancellation);
+        assert!(matches!(
+            super::super::call_conversion::a2_resolve_source_invocation_type(
+                java,
+                cancelled_scope.token(),
+                packs,
+                &file,
+                outer_call,
+                source,
+            ),
+            Some(Err(ConversionUnknown::Cancelled))
+        ));
     }
 
     #[test]
@@ -598,9 +734,9 @@ mod persistence_tests {
         let mut failures = Vec::new();
         for body in [
             // A conversion that can box, unbox or cast. A method call result
-            // can need a caller-side checkcast the lowerer cannot rule out,
-            // because it never resolves the callee's declared return type
-            // (#14259).
+            // is claimed as a deferrable residual conversion (#14261) but its
+            // coverage stays refused until the workspace proves the callee's
+            // declared return type needs no caller-side checkcast (#14259).
             "R x = open(); return x;",
             "R x = A.open(); return x;",
             "R x = Ext.open(); return x;",
@@ -638,6 +774,458 @@ mod persistence_tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn call_result_reference_targets_defer_their_conversion() {
+        use brokk_bifrost_semantic::analyzer::semantic::FootprintRefusal;
+
+        // A call result stored into a plain reference target is claimed and
+        // kept as a query-time residual conversion (#14261). The stored
+        // coverage stays refused, but with the deferrable typed reason so the
+        // workspace stage can discharge it.
+        for body in [
+            "R x = A.open(); return x;",
+            "return A.open();",
+            "R x = null; x = A.open(); return x;",
+            "Object o = A.open(); return null;",
+            "R x = open(); return x;",
+            "R x = Ext.open(); return x;",
+        ] {
+            let admission = admission_of_f(&direct_control_source(body));
+            assert_eq!(
+                admission,
+                vec![Err(FootprintRefusal::DeferredCallResultConversion)],
+                "{body}"
+            );
+        }
+        // Targets the deferral does not claim: primitives, `var`, arrays and
+        // generics keep the anonymous unaccounted-node refusal.
+        for body in [
+            "int x = A.n(); return null;",
+            "var v = A.open(); return null;",
+            "R q[] = A.open(); return null;",
+            "java.util.List<R> l = A.open(); return null;",
+            "R q = null; q[0] = A.open(); return null;",
+        ] {
+            let admission = admission_of_f(&direct_control_source(body));
+            assert_eq!(
+                admission,
+                vec![Err(FootprintRefusal::UnaccountedSourceNode)],
+                "{body}"
+            );
+        }
+    }
+
+    #[hardwon("#17208: processor annotations must not be swallowed as declaration syntax")]
+    #[test]
+    fn audited_method_annotations_are_admitted_and_other_annotations_refused() {
+        for annotation in [
+            "@Override",
+            "@Deprecated",
+            "@SuppressWarnings(\"unused\")",
+            "@SafeVarargs",
+            "@FunctionalInterface",
+            "@java.lang.Override",
+            "@java.lang.Deprecated(since = \"9\", forRemoval = true)",
+            "@SuppressWarnings({\"unused\", SOME_CONSTANT})",
+        ] {
+            let source = format!("class C {{ {annotation} int f(int x) {{ return x; }} }}");
+            assert_eq!(admission_of_f(&source), vec![Ok(())], "{source}");
+        }
+        for source in [
+            "class C { @SneakyThrows int f(int x) { return x; } }",
+            "class C { @lombok.NonNull int f(int x) { return x; } }",
+            "import lombok.Override; class C { @Override int f(int x) { return x; } }",
+            "import static p.Annotations.Override; class C { @Override int f(int x) { return x; } }",
+            "@interface Override {} class C { @Override int f(int x) { return x; } }",
+            "class C { @SuppressWarnings(\"a\" + \"b\") int f(int x) { return x; } }",
+            "class C { @SuppressWarnings(\"a\".CONSTANT) int f(int x) { return x; } }",
+            "class C { @SuppressWarnings(value = @Other) int f(int x) { return x; } }",
+            "class C { int f(@Deprecated int x) { return x; } }",
+            "class C { int f(int x) { @Deprecated int y = 1; return x; } }",
+            "class C { @Override synchronized int f(int x) { return x; } }",
+            "class C { @java.lang.Override int f(int x) { return x; } \
+             static class java { static class lang { @interface Override {} } } }",
+            "import p.java; class C { @java.lang.Override int f(int x) { return x; } }",
+        ] {
+            assert!(
+                matches!(admission_of_f(source).as_slice(), [Err(_)]),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            admission_of_f(
+                "@interface Override {} class C { @java.lang.Override int f(int x) { return x; } }"
+            ),
+            vec![Ok(())]
+        );
+    }
+
+    #[hardwon("#17208: annotation eligibility repeatedly traversed the same subtree")]
+    #[test]
+    fn annotation_coverage_proof_work_is_linear() {
+        let mut counts = Vec::new();
+        for size in [40, 80] {
+            let values = vec!["\"unused\""; size].join(", ");
+            let source = format!("class C {{ @SuppressWarnings({{{values}}}) void f() {{}} }}");
+            control::ANNOTATION_PROOF_WORK.with(|count| count.set(0));
+            assert_eq!(admission_of_f(&source), vec![Ok(())], "size={size}");
+            counts.push(control::ANNOTATION_PROOF_WORK.with(|count| count.get()));
+        }
+        assert!(
+            counts[0] >= 40 && counts[1] <= counts[0] * 2 + 20,
+            "{counts:?}"
+        );
+    }
+
+    #[hardwon("#17208: incompatible catch types were admitted without a compatibility proof")]
+    #[test]
+    fn catch_type_compatibility_stays_refused() {
+        for source in [
+            "class C { void f() { try {} catch (Exception e) {} } }",
+            "class C { void f() { try {} catch (Throwable e) {} } }",
+            "class C { void f() { try {} catch (A | B e) {} } }",
+            "class C { void f() { try {} catch (A a) {} catch (B b) {} } }",
+            "class C { void f() { try { throw new IllegalStateException(); } catch (IllegalArgumentException e) {} } }",
+        ] {
+            assert!(
+                matches!(admission_of_f(source).as_slice(), [Err(_)]),
+                "{source}"
+            );
+        }
+    }
+
+    #[hardwon("#17208: nullable throw operands were admitted without the throw-null exception")]
+    #[test]
+    fn throw_claim_requires_its_operand_to_be_accounted_for() {
+        assert_eq!(
+            admission_of_f("class C { void f() { throw new IllegalStateException(); } }"),
+            vec![Ok(())]
+        );
+        for source in [
+            "class C { void f() { throw null; } }",
+            "class C { void f(Exception e) { throw e; } }",
+            "class C { void f(C c) { throw c.exception; } }",
+            "class C { void f() { throw make(); } }",
+            "class C { void f(Exception e) { throw (Exception) e; } }",
+            "class C { void f(boolean b, Exception e) { throw b ? e : null; } }",
+            "class C { void f() { throw new IllegalStateException() {}; } }",
+        ] {
+            assert!(
+                matches!(admission_of_f(source).as_slice(), [Err(_)]),
+                "{source}"
+            );
+        }
+    }
+
+    #[hardwon("#17208: implicit-this field loads prevented call/control coverage")]
+    #[test]
+    fn implicit_field_claim_requires_own_non_generic_field() {
+        assert_eq!(
+            admission_of_f("class C { String field; String f() { return field; } }"),
+            vec![Ok(())]
+        );
+        for source in [
+            "class C<T> { T field; Object f() { return field; } }",
+            "class B { String field; } class C extends B { String f() { return field; } }",
+            "class C { String field; String f(C other) { return other.field; } }",
+        ] {
+            assert!(
+                matches!(admission_of_f(source).as_slice(), [Err(_)]),
+                "{source}"
+            );
+        }
+    }
+
+    #[hardwon("#17208: represented this-field stores prevented call/control coverage")]
+    #[test]
+    fn field_store_claim_requires_own_non_generic_field() {
+        for assignment in ["field = true;", "this.field = true;"] {
+            let source = format!("class C {{ boolean field; void f() {{ {assignment} }} }}");
+            assert_eq!(admission_of_f(&source), vec![Ok(())], "{assignment}");
+        }
+        for assignment in ["field += 1;", "this.field += 1;"] {
+            let source = format!("class C {{ int field; void f() {{ {assignment} }} }}");
+            assert_eq!(admission_of_f(&source), vec![Ok(())], "{assignment}");
+        }
+        for source in [
+            "class C<T> { T field; void f(T x) { field = x; } }",
+            "class C { boolean field; void f(C other) { other.field = true; } }",
+            "class C { String field; void f() { field += \"x\"; } }",
+        ] {
+            assert!(
+                matches!(admission_of_f(source).as_slice(), [Err(_)]),
+                "{source}"
+            );
+        }
+    }
+
+    #[hardwon("#17208: primitive boolean negation prevented call/control coverage")]
+    #[test]
+    fn boolean_negation_requires_a_primitive_operand() {
+        for source in [
+            "class C { boolean f(boolean b) { return !b; } }",
+            "class C { boolean f(boolean b) { if (!b) { return true; } return false; } }",
+            "class C { boolean f(boolean b) { return !!b; } }",
+            "class C { boolean flag; boolean f() { return !flag; } }",
+            "class C { boolean approved() { return true; } boolean f() { return !approved(); } }",
+            "class C { boolean f(int x) { return !(x < 3); } }",
+            "class C { boolean f(Object x) { return !(x == null); } }",
+            "class C { boolean f(Object x) { return !(x instanceof String); } }",
+            "interface I {} class C implements I { boolean approved(String s) { return true; } boolean f(String s) { return !approved(s); } }",
+        ] {
+            assert_eq!(admission_of_f(source), vec![Ok(())], "{source}");
+        }
+        for source in [
+            "class C { boolean f(Boolean b) { return !b; } }",
+            "class C { boolean f(String s) { return !s.startsWith(\"x\"); } }",
+            "class C { Boolean approved() { return null; } boolean f() { return !approved(); } }",
+            "import static X.approved; class C { boolean approved(int x) { return true; } boolean f() { return !approved(); } }",
+            "class C { boolean f(Integer x) { return !(x < 3); } }",
+            "class C { boolean approved(Integer x) { return true; } boolean f() { return !approved(1); } }",
+            "class C { boolean approved(int x) { return true; } boolean f(Integer x) { return !approved(x); } }",
+            "class C { boolean f(int x) { return x < 3; } }",
+            "class C { boolean f(Object x) { return x instanceof String; } }",
+        ] {
+            assert!(
+                matches!(admission_of_f(source).as_slice(), [Err(_)]),
+                "{source}"
+            );
+        }
+    }
+
+    #[hardwon("#17208: admitted Java operators invented exceptional exits")]
+    #[test]
+    fn admitted_boolean_operators_do_not_add_exceptional_edges() {
+        let lower = |source: &str| {
+            lower_call_control_fixture(source)
+                .into_iter()
+                .find(|parts| parts.locator.declaration().last_segment_name() == Some("f"))
+                .expect("f procedure")
+        };
+        let operator_points = |parts: &ProcedureSemanticsParts, source: &str, expression: &str| {
+            parts
+                .points
+                .iter()
+                .filter(|point| {
+                    brokk_bifrost_analysis::analyzer::test_support::source_mapping_text(
+                        &parts.source_mappings[point.source.index()],
+                        source,
+                    ) == expression
+                })
+                .map(|point| point.id)
+                .collect::<Vec<_>>()
+        };
+        for (source, expressions) in [
+            (
+                "class C { boolean f(boolean b) { return !b; } }",
+                &["!b"][..],
+            ),
+            (
+                "class C { void f(Object x) { if (x == null) {} } }",
+                &["x == null"][..],
+            ),
+            (
+                "class C { boolean f(int x) { return !(x < 3); } }",
+                &["!(x < 3)", "x < 3"][..],
+            ),
+            (
+                "class C { boolean f(Object x) { return !(x instanceof String); } }",
+                &["!(x instanceof String)", "x instanceof String"][..],
+            ),
+            (
+                "class C { String f(int n, boolean b) { return \"value=\" + n + b; } }",
+                &["\"value=\" + n + b", "\"value=\" + n"][..],
+            ),
+            (
+                "class C { String f(int n) { return 1 + n + \"x\"; } }",
+                &["1 + n + \"x\"", "1 + n"][..],
+            ),
+            (
+                "class C { int field; String f(int n) { return \"value=\" + n + field; } }",
+                &["\"value=\" + n + field", "\"value=\" + n"][..],
+            ),
+        ] {
+            let parts = lower(source);
+            assert_eq!(parts.call_control_coverage.admission, Ok(()), "{source}");
+            for expression in expressions {
+                let points = operator_points(&parts, source, expression);
+                assert!(!points.is_empty(), "missing {expression}: {source}");
+                assert!(
+                    !parts.control_edges.iter().any(|edge| {
+                        points.contains(&edge.source_point)
+                            && edge.kind == ControlEdgeKind::Exceptional
+                    }),
+                    "operator {expression} has an exceptional edge: {source}"
+                );
+            }
+        }
+
+        // R2 field reads and R5 stores on this never dereference a nullable
+        // receiver. Primitive compound operations need no unboxing call.
+        for source in [
+            "class C { int field; int f() { return field; } }",
+            "class C { Object field; Object f() { return field; } }",
+            "class C { Object field; void f(Object x) { field = x; } }",
+            "class C { int field; void f() { field = 1; } }",
+            "class C { int field; void f() { this.field = 1; } }",
+            "class C { int field; void f() { field += 1; } }",
+            "class C { int field; void f() { this.field += 1; } }",
+            "class C { int field; void f() { field -= 1; } }",
+            "class C { int field; void f() { field *= 2; } }",
+            "class C { int field; void f() { field <<= 1; } }",
+            "class C { int field; void f() { field >>= 1; } }",
+            "class C { int field; void f() { field >>>= 1; } }",
+            "class C { int field; void f() { field &= 1; } }",
+            "class C { int field; void f() { field |= 1; } }",
+            "class C { int field; void f() { field ^= 1; } }",
+            "class C { boolean field; void f(boolean x) { field &= x; } }",
+            "class C { boolean field; void f(boolean x) { field |= x; } }",
+            "class C { boolean field; void f(boolean x) { field ^= x; } }",
+            "class C { int field; void f() { field /= 2; } }",
+            "class C { int field; void f() { field %= 2; } }",
+            "class C { float field; void f(float x) { field /= x; } }",
+        ] {
+            let parts = lower(source);
+            assert_eq!(parts.call_control_coverage.admission, Ok(()), "{source}");
+            assert!(
+                !parts
+                    .control_edges
+                    .iter()
+                    .any(|edge| edge.kind == ControlEdgeKind::Exceptional),
+                "unexpected exceptional edge: {source}"
+            );
+        }
+
+        // Unknown integral divisors can throw even on an admitted field store.
+        for (source, expression) in [
+            (
+                "class C { int field; void f(int n) { field /= n; } }",
+                "field /= n",
+            ),
+            (
+                "class C { int field; void f(int n) { field %= n; } }",
+                "field %= n",
+            ),
+        ] {
+            let parts = lower(source);
+            assert_eq!(parts.call_control_coverage.admission, Ok(()), "{source}");
+            let points = operator_points(&parts, source, expression);
+            assert!(!points.is_empty(), "missing {expression}: {source}");
+            assert!(
+                parts
+                    .control_edges
+                    .iter()
+                    .any(|edge| points.contains(&edge.source_point)
+                        && edge.kind == ControlEdgeKind::Exceptional),
+                "exception lost: {source}"
+            );
+        }
+
+        let source = "class C { boolean m() { return true; } boolean f() { return !m(); } }";
+        let parts = lower(source);
+        assert_eq!(parts.call_control_coverage.admission, Ok(()));
+        let points = operator_points(&parts, source, "!m()");
+        assert!(!points.is_empty());
+        assert!(
+            !parts
+                .control_edges
+                .iter()
+                .any(|edge| points.contains(&edge.source_point)
+                    && edge.kind == ControlEdgeKind::Exceptional)
+        );
+        let call = parts
+            .call_sites
+            .iter()
+            .find(|call| {
+                brokk_bifrost_analysis::analyzer::test_support::source_mapping_text(
+                    &parts.source_mappings[call.source.index()],
+                    source,
+                ) == "m()"
+            })
+            .expect("m call");
+        assert!(
+            parts
+                .control_edges
+                .iter()
+                .any(|edge| edge.source_point == call.point
+                    && edge.kind == ControlEdgeKind::Exceptional),
+            "call exception was lost"
+        );
+
+        // A concat with a call operand is not proved by R8. Its operand
+        // remains separately lowered and keeps its own exceptional edge.
+        let source = "class C { int m() { return 1; } String f() { return \"value=\" + m(); } }";
+        let parts = lower(source);
+        assert!(parts.call_control_coverage.admission.is_err());
+        let call = parts
+            .call_sites
+            .iter()
+            .find(|call| {
+                brokk_bifrost_analysis::analyzer::test_support::source_mapping_text(
+                    &parts.source_mappings[call.source.index()],
+                    source,
+                ) == "m()"
+            })
+            .expect("concat operand call");
+        assert!(
+            parts
+                .control_edges
+                .iter()
+                .any(|edge| edge.source_point == call.point
+                    && edge.kind == ControlEdgeKind::Exceptional),
+            "concat operand exception was lost"
+        );
+
+        for (source, expression) in [
+            ("class C { int f(int a, int b) { return a + b; } }", "a + b"),
+            ("class C { int f(int a, int b) { return a / b; } }", "a / b"),
+            ("class C { boolean f(Boolean b) { return !b; } }", "!b"),
+        ] {
+            let parts = lower(source);
+            assert!(parts.call_control_coverage.admission.is_err(), "{source}");
+            let points = operator_points(&parts, source, expression);
+            assert!(!points.is_empty(), "missing {expression}: {source}");
+            assert!(
+                parts
+                    .control_edges
+                    .iter()
+                    .any(|edge| points.contains(&edge.source_point)
+                        && edge.kind == ControlEdgeKind::Exceptional),
+                "exception lost: {source}"
+            );
+        }
+    }
+
+    #[hardwon("#17208: call-free string concatenation prevented call/control coverage")]
+    #[test]
+    fn literal_string_concatenation_refuses_object_operands() {
+        let source = "class C { String f(int n, boolean b) { return \"value=\" + n + b; } }";
+        assert_eq!(admission_of_f(source), vec![Ok(())]);
+        let source = "class C { String f(Object o) { return \"value=\" + o; } }";
+        assert!(matches!(admission_of_f(source).as_slice(), [Err(_)]));
+        let source = "class String {} class A { static void take(java.lang.String s) {} } class C { void f(String s) { A.take(\"value=\" + s); } }";
+        assert!(matches!(admission_of_f(source).as_slice(), [Err(_)]));
+    }
+
+    #[hardwon("#17208: nested boolean coverage proofs repeated the same suffix")]
+    #[test]
+    fn boolean_coverage_proof_work_is_linear() {
+        let mut counts = Vec::new();
+        for depth in [80, 160] {
+            let source = format!(
+                "class C {{ boolean f(boolean b) {{ return {}b; }} }}",
+                "!".repeat(depth)
+            );
+            control::BOOLEAN_PROOF_NODES.with(|count| count.set(0));
+            assert_eq!(admission_of_f(&source), vec![Ok(())]);
+            counts.push(control::BOOLEAN_PROOF_NODES.with(|count| count.get()));
+        }
+        assert!(
+            counts[0] >= 80 && counts[1] <= counts[0] * 2 + 2,
+            "{counts:?}"
+        );
     }
 
     #[hardwon(
@@ -832,7 +1420,6 @@ mod persistence_tests {
             compute_line_starts(&source),
             LanguageDialect::for_path(Language::Java, file.rel_path()),
             PreparedSourceOrigin::Disk,
-            None,
         );
         let lowerer = JavaSemanticLowerer;
         let cancellation = CancellationToken::default();
@@ -877,13 +1464,17 @@ mod persistence_tests {
             "real compound static write must run"
         );
         let database = fixture.root().join("semantic-rows.sqlite");
-        let epoch = semantic_ir_producer_epoch(&identity);
+        let epoch = semantic_ir_producer_epoch(
+            brokk_bifrost_core::analyzer::model::Language::Java,
+            &identity,
+        );
         let rows = PreparedSemanticIr::prepare(
             SemanticIrLoweringOutcome::Complete { parts },
             None,
             &epoch,
             content,
             source.len(),
+            Some(0),
         );
         let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
         let store = AnalyzerStore::open_persistent(&database).unwrap();
@@ -921,7 +1512,13 @@ mod persistence_tests {
             connection
                 .execute(
                     "UPDATE semantic_ir_publications SET producer_epoch = ?1 WHERE blob_id = ?2",
-                    rusqlite::params![semantic_ir_producer_epoch(&old), blob_id]
+                    rusqlite::params![
+                        semantic_ir_producer_epoch(
+                            brokk_bifrost_core::analyzer::model::Language::Java,
+                            &old
+                        ),
+                        blob_id
+                    ]
                 )
                 .unwrap(),
             1
@@ -970,5 +1567,17 @@ mod persistence_tests {
             "all capture, value, write, guard and evidence rows must survive the codec and remount"
         );
         assert_eq!(cold.work(), replay.work());
+    }
+}
+
+#[cfg(test)]
+mod structural_dependency_tests {
+    use super::*;
+
+    #[test]
+    fn java_lowerer_uses_java_structural_format() {
+        let expected = structural_format_identity(Language::Java)
+            .dependency_fingerprint(b"bifrost.java-semantic.structural-facts-dependency.v1");
+        assert_eq!(JavaSemanticLowerer.identity().dependencies, expected);
     }
 }

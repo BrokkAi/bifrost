@@ -27,9 +27,9 @@ use crate::path_utils::rel_path_string;
 use crate::path_utils::workspace_relative_slash_path;
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::{BuildTargetScope, FileBuildConfiguration};
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidence;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_rust::ecosystem::RUST_TOOLCHAIN_ECOSYSTEM;
-use brokk_bifrost_rust_analysis::analyzer::semantic_model::DependencyEvidence;
 
 const CONFIGURATION_ID_DOMAIN: &[u8] = b"bifrost.code_query.build_configuration.v1";
 const ROW_ID_DOMAIN: &[u8] = b"bifrost.code_query.build_configuration_file.v1";
@@ -76,7 +76,7 @@ pub(super) fn build_configurations_of_file(
             language,
             language.config_label().to_owned(),
             brokk_bifrost_rql::Incompleteness::Content,
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "no build-configuration provider answers for {} files, so the absence of a \
                  build_configuration row is not evidence of any target",
                 language.config_label()
@@ -94,7 +94,9 @@ pub(super) fn build_configurations_of_file(
             brokk_bifrost_rql::Incompleteness::Operational(
                 brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
             ),
-            format!("the syntax of {path} is unavailable, so its build constraint is unknown"),
+            brokk_bifrost_core::bounded_prose!(
+                "the syntax of {path} is unavailable, so its build constraint is unknown"
+            ),
             diagnostics,
         );
         return Vec::new();
@@ -111,7 +113,7 @@ fn report(
     subject: String,
 
     incompleteness: brokk_bifrost_rql::Incompleteness,
-    message: String,
+    message: brokk_bifrost_core::bounded_output::BoundedProse,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) {
     if !cache.first_report(subject, "build_configuration") {
@@ -122,6 +124,7 @@ fn report(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness,
@@ -200,9 +203,7 @@ fn rust_rows(
     file: &ProjectFile,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<BuildConfigurationValue> {
-    use brokk_bifrost_rust_analysis::analyzer::rust::{
-        builtin_target_platform, host_target_triple,
-    };
+    use brokk_bifrost_rust::cargo_config::{builtin_target_platform, host_target_triple};
     let evidence = cache
         .rust_toolchain
         .get_or_insert_with(|| {
@@ -229,7 +230,9 @@ fn rust_rows(
                 brokk_bifrost_rql::Incompleteness::Operational(
                     brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
                 ),
-                format!("Rust toolchain evidence is unavailable: {error}"),
+                brokk_bifrost_core::bounded_prose!(
+                    "Rust toolchain evidence is unavailable: {error}"
+                ),
                 diagnostics,
             );
             return Vec::new();
@@ -250,7 +253,9 @@ fn rust_rows(
             Language::Rust,
             path.clone(),
             brokk_bifrost_rql::Incompleteness::Content,
-            format!("no Cargo package owns {path}, so its build target is unknown"),
+            brokk_bifrost_core::bounded_prose!(
+                "no Cargo package owns {path}, so its build target is unknown"
+            ),
             diagnostics,
         );
         return Vec::new();

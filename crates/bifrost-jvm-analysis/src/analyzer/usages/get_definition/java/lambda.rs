@@ -162,7 +162,11 @@ pub fn java_expression_lambda_result_use(
                     model_read.clone(),
                     file,
                     &parsed_name,
-                    Some(digest),
+                    Some(
+                        &crate::analyzer::jvm::external::SelectedJdkIdentity::Artifact(
+                            digest.to_owned(),
+                        ),
+                    ),
                     Some(&site),
                 )
             })?;
@@ -254,7 +258,11 @@ pub fn java_expression_lambda_result_use(
                 model_read.clone(),
                 file,
                 "java.lang.Object",
-                Some(digest),
+                Some(
+                    &crate::analyzer::jvm::external::SelectedJdkIdentity::Artifact(
+                        digest.to_owned(),
+                    ),
+                ),
             )
         })?;
         let JavaTypeResolution::External(object) = object else {
@@ -331,34 +339,36 @@ pub fn java_expression_lambda_result_use(
                 use crate::analyzer::jvm::selected_operation::{
                     SelectedJvmOperationOutcome, SelectedJvmRecipe,
                 };
-                use brokk_bifrost_analysis::analyzer::resolution::{
-                    SelectedFactOperationBlueprintConstruction,
-                    SelectedResolutionContextValidationOutcome,
-                };
                 use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
                 use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+                    JvmSelectedOperation, JvmSelectedOperationExt,
                     SelectedResolutionContextMetrics, jvm_context,
+                };
+                use brokk_bifrost_resolution::resolution::{
+                    SelectedFactOperationBlueprintConstruction,
+                    SelectedResolutionContextValidationOutcome,
                 };
                 let result = (|| -> brokk_bifrost_analysis::analyzer::store::Result<Option<JavaCallResultUse>> {
                     let recipe = SelectedJvmRecipe::new(java.inner())?;
                     let SelectedJvmOperationOutcome::Ready(operation) = recipe.open(cancellation)? else { return Ok(None); };
+                    let operation: &dyn JvmSelectedOperation<'_> = &*operation;
                     let caller_path = brokk_bifrost_core::path_utils::rel_path_string(file);
                     let jvm_context::JvmImportContext::Ready { context, scoped_gaps, .. } = operation.jvm_import_context(Language::Java, &caller_path, cancellation)? else { return Ok(None); };
                     let SelectedResolutionContextValidationOutcome::Ready(context) = operation.prepare_context(*context, cancellation, &SelectedResolutionContextMetrics)? else { return Ok(None); };
-                    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation.ready().collect_blueprint(context, cancellation)? else { return Ok(None); };
-                    let lexical = operation.ready().lexical_source();
-                    let typed = operation.ready().typed_source();
-                    let export_root_reads = || brokk_bifrost_analysis::analyzer::root_presence::record_consumed_root_presence(java.inner(), &operation);
+                    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation.collect_blueprint(context, cancellation)? else { return Ok(None); };
+                    let lexical = operation.lexical_source();
+                    let typed = operation.typed_source();
+                    let export_root_reads = || brokk_bifrost_analysis::analyzer::root_presence::record_consumed_root_presence(java.inner(), operation);
                     operation.with_jvm_hierarchy_query_receipts(
                         JvmForwardOperationContext {
-                            storage_language: "java", blueprint: &blueprint,
+                            storage_language: "java", blueprint: blueprint.as_ref(),
                             caller_path: &caller_path, import_gaps: &scoped_gaps,
-                            lexical: &lexical, typed: &typed, cancellation,
+                            lexical: &*lexical, typed: &*typed, cancellation,
                             session: &session.resolution,
                         },
                         &mut crate::analyzer::jvm::selected_operation::HierarchyReadCapture(java.inner(), &export_root_reads),
                         |query| {
-                            let mut selected_hierarchy = selected::SelectedSourceHierarchy::new(&operation, query, &typed, &models, digest, &session, cancellation);
+                            let mut selected_hierarchy = selected::SelectedSourceHierarchy::new(operation, query, &*typed, &models, digest, &session, cancellation);
                             let hierarchy = |owner: &FunctionalOwner, parameters: Option<&[SourceVariable]>, content: Option<git2::Oid>, remaining: &mut usize| {
                                 spend(remaining, cancellation, 1)?;
                                 match selected_hierarchy.edges(owner, parameters, content) {
@@ -710,7 +720,7 @@ use brokk_bifrost_jvm::java::functional::{
     CallableInventory, CallableType, ErasedElement, ErasedReference, FunctionalInventory,
     FunctionalMethod, FunctionalType, functional_method,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::overlay::java_functional::{
+use brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::java_functional::{
     ground_types, spend,
 };
 impl<F, H> SourceFunctionalInventory<'_, F, H> {
@@ -1269,7 +1279,7 @@ where
             FunctionalMember::External(id) => {
                 let member = self.external(id)?;
                 let signature = member.structured_signature()?;
-                brokk_bifrost_semantic::analyzer::semantic_model::overlay::java_functional::ground_types_with_variables(
+                brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::java_functional::ground_types_with_variables(
                     signature.parameters.iter().map(|parameter| &parameter.r#type).chain(signature.returns.iter()),
                     self.remaining_work, self.cancellation,
                     |name| signature.type_parameters.iter().any(|parameter| parameter == name),
@@ -1495,7 +1505,11 @@ fn source_signature_type(
                         model_read.clone(),
                         file,
                         &bound_name,
-                        Some(digest),
+                        Some(
+                            &crate::analyzer::jvm::external::SelectedJdkIdentity::Artifact(
+                                digest.to_owned(),
+                            ),
+                        ),
                     )
                 });
                 break match resolved {
@@ -1536,7 +1550,11 @@ fn source_signature_type(
                 model_read.clone(),
                 file,
                 &name,
-                Some(digest),
+                Some(
+                    &crate::analyzer::jvm::external::SelectedJdkIdentity::Artifact(
+                        digest.to_owned(),
+                    ),
+                ),
             )
         })? {
             JavaTypeResolution::Source(unit) => SourceReference::Source(unit, dimensions),
@@ -1857,7 +1875,11 @@ fn source_method_result_use(
                         model_read.clone(),
                         file,
                         parsed,
-                        Some(digest),
+                        Some(
+                            &crate::analyzer::jvm::external::SelectedJdkIdentity::Artifact(
+                                digest.to_owned(),
+                            ),
+                        ),
                         Some(&returned_site),
                     )
                 })

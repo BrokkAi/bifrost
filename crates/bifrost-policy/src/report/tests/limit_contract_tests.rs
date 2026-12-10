@@ -767,18 +767,28 @@ fn finished_report_retained_size_includes_run_storage() {
     let (descriptor, run) = report_skeleton();
     let mut builder = PolicyReportBuilder::new(PolicyBatchBudget::default(), 1).unwrap();
     builder.register_policy(descriptor, run).unwrap();
+    // Document construction tightens the outer vectors while retaining each
+    // element's owned allocations, so account for their final lengths here.
+    let expected = size_of::<PolicyReportDocument>()
+        + retained_extra(&builder.evaluation)
+        + retained_vec_size_from_parts(&builder.rules, builder.rules.len())
+        - size_of::<Vec<PolicyRuleDescriptor>>()
+        + retained_vec_size_from_parts(&builder.runs, builder.runs.len())
+        - size_of::<Vec<PolicyRun>>()
+        + retained_vec_size_from_parts(&builder.suppressions, builder.suppressions.len())
+        - size_of::<Vec<PolicySuppressionReview>>()
+        + retained_vec_size_from_parts(&builder.scope, builder.scope.len())
+        - size_of::<Vec<PolicyScopeReview>>()
+        + retained_vec_size_from_parts(&builder.diagnostics, builder.diagnostics.len())
+        - size_of::<Vec<PolicyReportDiagnostic>>()
+        + retained_extra(&builder.execution)
+        + retained_extra(&builder.reviews);
+    assert!(
+        retained_vec_size_from_parts(&builder.runs, builder.runs.len())
+            > size_of::<Vec<PolicyRun>>()
+    );
     let report = builder.finish().unwrap();
-    let expected = report_storage_size(
-        &report.evaluation,
-        &report.rules,
-        &report.runs,
-        &report.suppressions,
-        &report.scope,
-        &report.diagnostics,
-    ) + retained_extra(&report.execution)
-        + retained_extra(&report.reviews);
     assert_eq!(report.retained_size(), expected);
-    assert!(retained_extra(&report.runs) > 0);
 }
 
 #[test]
@@ -1003,7 +1013,7 @@ fn budget_telemetry_survives_omitted_run_diagnostic() {
         let diagnostic = PolicyDiagnostic::try_new(
             PolicyDiagnosticCode::CodeQuery {
                 code:
-                    brokk_bifrost_rql::structural::CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                    brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::ExecutionBudgetExhausted
                         .try_into()
                         .unwrap(),
             },
@@ -1030,7 +1040,7 @@ fn budget_telemetry_survives_omitted_run_diagnostic() {
         )
         .unwrap()
         .with_exhausted_roots(vec![
-            brokk_bifrost_rql::structural::CodeQueryExhaustedRoot {
+            brokk_bifrost_rql_api::structural::results::CodeQueryExhaustedRoot {
                 path: ".".to_string(),
                 procedure: None,
                 lane: "query/fact_nodes".to_string(),
@@ -1058,7 +1068,7 @@ fn budget_telemetry_survives_omitted_run_diagnostic() {
         );
         assert_eq!(
             serde_json::to_value(report.runs()[0].diagnostic_causes()).unwrap(),
-            serde_json::json!([{ "code": "execution_budget_exhausted", "impact": "run_incomplete", "execution_cause": "unknown" }])
+            serde_json::json!([{ "code": "execution_budget_exhausted", "impact": "run_incomplete", "execution_cause": "unknown", "origins": [{"diagnostic_code": "execution_budget_exhausted"}] }, { "code": "report_retention_budget", "impact": "run_incomplete", "execution_cause": "detail_retention", "origins": [{"diagnostic_code": "report_retention_budget"}] }])
         );
     }
 }
@@ -1247,6 +1257,215 @@ fn retention_policy(index: usize) -> LoadedPolicy {
     )
 }
 
+#[test]
+fn batch_samples_yield_before_another_runs_subject_verdicts() {
+    for fit_metadata in [false, true] {
+        let policies = [retention_policy(0), retention_policy(1)];
+        let sampled = report_run(
+            &policies[0],
+            PolicyAnalysisType::Match,
+            PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::PartialDiscovery])
+                .unwrap(),
+        );
+        let subject_run = resident_subject_fixture(report_run(
+            &policies[1],
+            PolicyAnalysisType::Match,
+            PolicyRunCompletion::Complete,
+        ));
+        let mut builder = PolicyReportBuilder::new(PolicyBatchBudget::default(), 2).unwrap();
+        builder
+            .register_policy(PolicyRuleDescriptor::from_loaded(&policies[0]), sampled)
+            .unwrap();
+        builder
+            .register_policy(PolicyRuleDescriptor::from_loaded(&policies[1]), subject_run)
+            .unwrap();
+        assert!(builder.runs[0].gap_sites_heap_bytes() > 0);
+        let subjects = serde_json::to_value(builder.runs[1].subjects()).unwrap();
+        let retained = report_storage_size(
+            &builder.evaluation,
+            &builder.rules,
+            &builder.runs,
+            &builder.suppressions,
+            &builder.scope,
+            &builder.diagnostics,
+        ) + builder.reviews_extra()
+            + builder.outstanding_skeleton_allowance
+            + builder.emergency_allowance;
+        builder.budget = batch_budget_capped_at(retained - 1);
+
+        if fit_metadata {
+            let candidates = builder
+                .runs
+                .iter()
+                .map(|run| (run.policy_id().clone(), run.clone()))
+                .collect();
+            builder.fit_resident_finding_metadata(&candidates).unwrap();
+        } else {
+            builder
+                .register_resident_input(|builder| {
+                    builder.ensure_batch_fit(
+                        &builder.rules,
+                        &builder.runs,
+                        &builder.diagnostics,
+                        builder.outstanding_skeleton_allowance,
+                        true,
+                    )
+                })
+                .unwrap();
+        }
+
+        assert_eq!(
+            serde_json::to_value(builder.runs[1].subjects()).unwrap(),
+            subjects
+        );
+        assert!(matches!(
+            builder.runs[0].completion(),
+            PolicyRunCompletion::Inconclusive { gap_sites: Some(sites), .. }
+                if sites.items.is_empty() && sites.omitted_count == 1
+        ));
+    }
+}
+
+#[test]
+fn refused_metadata_admission_restores_subjects_and_completion_together() {
+    let policy = retention_policy(0);
+    let run = resident_subject_fixture(report_run(
+        &policy,
+        PolicyAnalysisType::Match,
+        PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::CapabilityIncomplete])
+            .unwrap(),
+    ));
+    let mut builder = PolicyReportBuilder::new(PolicyBatchBudget::default(), 1).unwrap();
+    builder
+        .register_policy(PolicyRuleDescriptor::from_loaded(&policy), run.clone())
+        .unwrap();
+    let before = builder.runs[0].clone();
+    let candidates = [(run.policy_id().clone(), run)].into_iter().collect();
+    builder.budget = batch_budget_capped_at(0);
+    assert!(builder.fit_resident_finding_metadata(&candidates).is_err());
+    assert_eq!(builder.runs[0], before);
+    assert!(builder.runs[0].completion().validate().is_ok());
+    assert!(builder.runs[0].validate_subjects().is_ok());
+}
+
+#[test]
+fn refused_metadata_restores_empty_sample_before_new_reason_is_trimmed() {
+    let policy = retention_policy(0);
+    let mut run = report_run(
+        &policy,
+        PolicyAnalysisType::Match,
+        PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::CapabilityIncomplete])
+            .unwrap(),
+    );
+    assert!(run.omit_last_gap_site());
+    let run = resident_subject_fixture(run);
+    assert!(
+        matches!(run.completion(), PolicyRunCompletion::Inconclusive { reasons, gap_sites: Some(sites), .. }
+        if reasons == &[PolicyIncompleteReason::CapabilityIncomplete] && sites.items.is_empty())
+    );
+    let mut builder = PolicyReportBuilder::new(PolicyBatchBudget::default(), 1).unwrap();
+    builder
+        .register_policy(PolicyRuleDescriptor::from_loaded(&policy), run.clone())
+        .unwrap();
+    let before = builder.runs[0].clone();
+    let candidates = [(run.policy_id().clone(), run)].into_iter().collect();
+    builder.budget = batch_budget_capped_at(0);
+    assert!(builder.fit_resident_finding_metadata(&candidates).is_err());
+    assert_eq!(builder.runs[0], before);
+    assert!(builder.runs[0].completion().validate().is_ok());
+    assert!(builder.runs[0].validate_subjects().is_ok());
+}
+
+#[test]
+fn sample_rollback_preserves_existing_finding_allocation() {
+    let policy = retention_policy(0);
+    let mut run = report_run(
+        &policy,
+        PolicyAnalysisType::Match,
+        PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::PartialDiscovery]).unwrap(),
+    );
+    run.replace_findings(vec![retention_candidate(&policy, 0, 128, "detail")]);
+    let before = run.clone();
+    let message = run.findings()[0].message().as_ptr();
+    let mut runs = vec![run];
+    let mut transaction = brokk_bifrost_policy_api::GapSiteTransaction::default();
+    assert!(transaction.omit(&mut runs, 0));
+    transaction.rollback(&mut runs);
+    assert_eq!(runs[0], before);
+    assert_eq!(runs[0].findings()[0].message().as_ptr(), message);
+}
+
+#[test]
+fn later_policy_refusal_restores_previously_replaced_run_and_findings() {
+    let policies = [retention_policy(0), retention_policy(1)];
+    let mut builder = PolicyReportBuilder::new(PolicyBatchBudget::default(), 2).unwrap();
+    for policy in &policies {
+        let run = report_run(
+            policy,
+            PolicyAnalysisType::Match,
+            PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::PartialDiscovery])
+                .unwrap(),
+        );
+        builder
+            .register_policy(PolicyRuleDescriptor::from_loaded(policy), run)
+            .unwrap();
+    }
+    let before = builder.runs.clone();
+    let result: Result<(), PolicyReportBuilderError> =
+        builder.with_sample_transaction(|builder, transaction| {
+            assert!(transaction.omit(&mut builder.runs, 0));
+            let mut candidate = builder.runs[0].clone();
+            candidate.replace_findings(vec![retention_candidate(&policies[0], 0, 64, "detail")]);
+            transaction.replace_run(&mut builder.runs, 0, candidate);
+            assert!(!builder.runs[0].findings().is_empty());
+            assert!(transaction.omit(&mut builder.runs, 1));
+            Err(PolicyReportBuilderError::PolicySkeletonExceeded {
+                retained_bytes: 1,
+                max_bytes: 0,
+            })
+        });
+    assert!(result.is_err());
+    assert_eq!(builder.runs, before);
+}
+
+#[test]
+fn refused_resident_and_finding_admissions_preserve_gap_samples() {
+    let policy = retention_policy(0);
+    let run = report_run(
+        &policy,
+        PolicyAnalysisType::Match,
+        PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::PartialDiscovery]).unwrap(),
+    );
+    let mut builder = PolicyReportBuilder::new(PolicyBatchBudget::default(), 1).unwrap();
+    builder
+        .register_policy(PolicyRuleDescriptor::from_loaded(&policy), run.clone())
+        .unwrap();
+    let before = builder.runs[0].completion().clone();
+    let refused = builder.register_resident_input(|_| {
+        Err(PolicyReportBuilderError::BatchRetentionExceeded {
+            retained_bytes: 1,
+            max_bytes: 0,
+        })
+    });
+    assert!(refused.is_err());
+    assert_eq!(builder.runs[0].completion(), &before);
+
+    builder.budget = batch_budget_capped_at(0);
+    let mut candidate = run;
+    candidate.replace_findings(vec![retention_candidate(&policy, 0, 32, "detail")]);
+    let candidates = [(candidate.policy_id().clone(), candidate)]
+        .into_iter()
+        .collect();
+    assert!(builder.fit_resident_finding_metadata(&candidates).is_err());
+    assert_eq!(builder.runs[0].completion(), &before);
+    assert!(
+        builder
+            .retain_policy_findings(vec![vec![retention_candidate(&policy, 0, 32, "detail")]])
+            .is_err()
+    );
+    assert_eq!(builder.runs[0].completion(), &before);
+}
+
 fn retention_candidate(
     policy: &LoadedPolicy,
     index: usize,
@@ -1338,7 +1557,12 @@ fn retention_base_and_metadata(
                     "batch/retained_report_bytes",
                 ],
             );
-            envelope.retained_size() - run.retained_size()
+            envelope
+                .retained_size()
+                .saturating_sub(envelope.gap_sites_heap_bytes())
+                - run
+                    .retained_size()
+                    .saturating_sub(run.gap_sites_heap_bytes())
         })
         .sum::<usize>()
 }
@@ -1702,5 +1926,282 @@ fn simultaneous_byte_refusals_count_a_dropped_finding_once() {
             .values()
             .sum::<u64>(),
         run.work().retention_omitted_findings_lower_bound()
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#13204: P4 gate refused >256-diagnostic reports lacking the typed retention cause"
+)]
+fn byte_only_diagnostic_refusal_keeps_own_and_retention_causes() {
+    let loaded = loaded_match_policy();
+    let per_policy = crate::budget::PolicyBudget::builder()
+        .with_max_retained_report_bytes(4096)
+        .unwrap()
+        .build()
+        .unwrap();
+    let budget = PolicyBatchBudget::builder()
+        .with_per_policy(per_policy)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut builder = PolicyReportBuilder::new(budget, 1).unwrap();
+    builder
+        .register_policy(
+            PolicyRuleDescriptor::from_loaded(&loaded),
+            report_run(
+                &loaded,
+                PolicyAnalysisType::Match,
+                PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::PartialDiscovery])
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+    let diagnostic = PolicyDiagnostic::new_bounded(
+        PolicyDiagnosticCode::EvaluationFailure,
+        PolicyDiagnosticSeverity::Warning,
+        PolicyDiagnosticImpact::RunIncomplete,
+        "x".repeat(4096),
+    );
+    assert_eq!(
+        builder
+            .retain_run_diagnostic(
+                &loaded.definition().metadata.id,
+                loaded.semantic_hash(),
+                diagnostic
+            )
+            .unwrap(),
+        PolicyRetentionOutcome::DiagnosticOmitted
+    );
+    let report = builder.finish().unwrap();
+    let run = &report.runs()[0];
+    assert!(run.diagnostics().is_empty());
+    assert!(
+        matches!(run.completion(), PolicyRunCompletion::Inconclusive { reasons, .. } if reasons.contains(&PolicyIncompleteReason::ReportRetentionBudget))
+    );
+    assert!(
+        run.diagnostic_causes()
+            .iter()
+            .any(|cause| cause.code() == "evaluation_failure")
+    );
+    assert!(
+        run.diagnostic_causes()
+            .iter()
+            .any(|cause| cause.code() == "report_retention_budget"
+                && cause.execution_cause()
+                    == crate::finding::PolicyDiagnosticExecutionCause::DetailRetention)
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#13204: report-builder spare slots split a folded family and lost its minimum site"
+)]
+fn builder_continues_folding_and_deduplicating_with_spare_slots() {
+    let loaded = loaded_match_policy();
+    let per_policy = crate::budget::PolicyBudget::builder()
+        .with_max_diagnostics(2)
+        .unwrap()
+        .build()
+        .unwrap();
+    let budget = PolicyBatchBudget::builder()
+        .with_per_policy(per_policy)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut builder = PolicyReportBuilder::new(budget, 1).unwrap();
+    builder
+        .register_policy(
+            PolicyRuleDescriptor::from_loaded(&loaded),
+            report_run(
+                &loaded,
+                PolicyAnalysisType::Match,
+                PolicyRunCompletion::Complete,
+            ),
+        )
+        .unwrap();
+    let diagnostics: Vec<_> = [5, 9, 13, 0, 5]
+        .into_iter()
+        .map(|site| {
+            PolicyDiagnostic::try_new_in_family(
+                PolicyDiagnosticCode::EvaluationFailure,
+                PolicyDiagnosticSeverity::Note,
+                PolicyDiagnosticImpact::Advisory,
+                "one_family",
+                format!("site {site}"),
+                Some(crate::test_support::policy_test_location(
+                    "src/lib.rs",
+                    site,
+                    site + 1,
+                    1,
+                )),
+                Vec::new(),
+                crate::RelatedLocationOmissions::Known(0),
+            )
+            .unwrap()
+        })
+        .collect();
+    for (index, diagnostic) in diagnostics.iter().enumerate() {
+        builder
+            .retain_run_diagnostic(
+                &loaded.definition().metadata.id,
+                loaded.semantic_hash(),
+                diagnostic.clone(),
+            )
+            .unwrap();
+        if index >= 2 {
+            assert_eq!(builder.runs[0].diagnostics().len(), 1);
+        }
+    }
+    let mut batch: crate::finding::PolicyDiagnostics = diagnostics.into();
+    normalize_policy_diagnostics_bounded(&mut batch, 2);
+    let report = builder.finish().unwrap();
+    assert_eq!(report.runs()[0].diagnostics()[0].family_count(), 5);
+    assert_eq!(
+        serde_json::to_value(report.runs()[0].diagnostics()).unwrap(),
+        serde_json::to_value(batch.iter().collect::<Vec<_>>()).unwrap()
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#13204: a diagnostic equal to the folded representative lost its occurrence"
+)]
+fn builder_counts_incoming_equal_to_folded_representative() {
+    let loaded = loaded_match_policy();
+    let budget = PolicyBatchBudget::builder()
+        .with_per_policy(
+            crate::budget::PolicyBudget::builder()
+                .with_max_diagnostics(1)
+                .unwrap()
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut builder = PolicyReportBuilder::new(budget, 1).unwrap();
+    builder
+        .register_policy(
+            PolicyRuleDescriptor::from_loaded(&loaded),
+            report_run(
+                &loaded,
+                PolicyAnalysisType::Match,
+                PolicyRunCompletion::Complete,
+            ),
+        )
+        .unwrap();
+    let diagnostics: Vec<_> = [(2, "first"), (9, "second"), (2, "one_family")]
+        .into_iter()
+        .map(|(site, message)| {
+            PolicyDiagnostic::try_new_in_family(
+                PolicyDiagnosticCode::EvaluationFailure,
+                PolicyDiagnosticSeverity::Note,
+                PolicyDiagnosticImpact::Advisory,
+                "one_family",
+                message,
+                Some(crate::test_support::policy_test_location(
+                    "src/lib.rs",
+                    site,
+                    site + 1,
+                    1,
+                )),
+                Vec::new(),
+                crate::RelatedLocationOmissions::Known(0),
+            )
+            .unwrap()
+        })
+        .collect();
+    for diagnostic in &diagnostics {
+        builder
+            .retain_run_diagnostic(
+                &loaded.definition().metadata.id,
+                loaded.semantic_hash(),
+                diagnostic.clone(),
+            )
+            .unwrap();
+    }
+    let mut batch: crate::finding::PolicyDiagnostics = diagnostics.into();
+    normalize_policy_diagnostics_bounded(&mut batch, 1);
+    let report = builder.finish().unwrap();
+    assert_eq!(report.runs()[0].diagnostics()[0].family_count(), 3);
+    assert_eq!(
+        serde_json::to_value(report.runs()[0].diagnostics()).unwrap(),
+        serde_json::to_value(batch.iter().collect::<Vec<_>>()).unwrap()
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#13204: report-builder candidates forgot that the diagnostic list had folded"
+)]
+fn builder_sticky_fold_coalesces_later_singleton_families() {
+    let loaded = loaded_match_policy();
+    let budget = PolicyBatchBudget::builder()
+        .with_per_policy(
+            crate::budget::PolicyBudget::builder()
+                .with_max_diagnostics(4)
+                .unwrap()
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut builder = PolicyReportBuilder::new(budget, 1).unwrap();
+    builder
+        .register_policy(
+            PolicyRuleDescriptor::from_loaded(&loaded),
+            report_run(
+                &loaded,
+                PolicyAnalysisType::Match,
+                PolicyRunCompletion::Complete,
+            ),
+        )
+        .unwrap();
+    let diagnostics: Vec<_> = [
+        ("alpha", 1),
+        ("alpha", 2),
+        ("alpha", 3),
+        ("alpha", 4),
+        ("alpha", 5),
+        ("beta", 1),
+        ("alpha", 6),
+        ("beta", 2),
+        ("alpha", 7),
+    ]
+    .into_iter()
+    .map(|(family, site)| {
+        PolicyDiagnostic::try_new_in_family(
+            PolicyDiagnosticCode::EvaluationFailure,
+            PolicyDiagnosticSeverity::Note,
+            PolicyDiagnosticImpact::Advisory,
+            family,
+            format!("{family} site {site}"),
+            None,
+            Vec::new(),
+            crate::RelatedLocationOmissions::Known(0),
+        )
+        .unwrap()
+    })
+    .collect();
+    for diagnostic in &diagnostics {
+        builder
+            .retain_run_diagnostic(
+                &loaded.definition().metadata.id,
+                loaded.semantic_hash(),
+                diagnostic.clone(),
+            )
+            .unwrap();
+    }
+    let mut batch: crate::finding::PolicyDiagnostics = diagnostics.into();
+    normalize_policy_diagnostics_bounded(&mut batch, 4);
+    let report = builder.finish().unwrap();
+    assert_eq!(report.runs()[0].diagnostics().len(), 2);
+    assert_eq!(report.runs()[0].diagnostics()[0].family_count(), 7);
+    assert_eq!(report.runs()[0].diagnostics()[1].family_count(), 2);
+    assert_eq!(
+        serde_json::to_value(report.runs()[0].diagnostics()).unwrap(),
+        serde_json::to_value(batch.iter().collect::<Vec<_>>()).unwrap()
     );
 }

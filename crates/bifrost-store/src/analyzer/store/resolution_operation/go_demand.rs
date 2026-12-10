@@ -1,9 +1,9 @@
 //! Go qualified-import bridges admitted only when a root endpoint asks for
 //! its positioned lexical prefix.
 
-use super::demand::{ClosedForwardSource, ClosedRelations, LanguageContextPreparation};
 #[cfg(any(test, feature = "test-support"))]
-use super::demand::{DemandProvider, LanguageRootDiscovery};
+use super::demand::LanguageRootDiscovery;
+use super::demand::{ClosedForwardSource, ClosedRelations, LanguageContextPreparation};
 use super::go_named::{
     GoDemandContext, GoPreparedImportContext, GoPreparedImportContextOutcome,
     NAMED_IMPORT_TARGET_MOUNTS,
@@ -37,46 +37,9 @@ pub fn take_go_unprovided_member_probe_for_test() -> Vec<(String, bool)> {
         .expect("Go unprovided-member probe started")
 }
 
-/// The demand that authorized one Go terminal's provider rows. A root frame
-/// with a selected source context reads that prepared context; every other
-/// root reads the operation's own caller demand. `GoRules::terminal_demand`
-/// is the only selector, so provider rows and closure policy agree on it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum GoTerminalDemand {
-    Prepared(super::go_named::GoPreparedContextKey),
-    Caller {
-        context_id: i64,
-        caller: SelectedResolutionMountOrdinal,
-        preparation: Option<super::go_named::GoPreparedContextKey>,
-    },
-}
-
-/// The current authority of one Go terminal's import binder: the selected
-/// demand, the binder's modeled import in that demand, the active model set,
-/// and the read authority. A recorded owner selection is usable only under an
-/// equal authority that the consumer obtained itself; the witness never
-/// supplies it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct GoTerminalAuthority {
-    pub demand: GoTerminalDemand,
-    pub binder_import: super::go_named::GoSelectedExternalImport,
-    pub active_model_set_hash: String,
-    pub seed_authority: crate::analyzer::resolution::SeedReadAuthority,
-}
-
-/// One selected Go type owner, recorded only when a Complete single-binder
-/// import selected a unique pack declaration and its typed slot projection was
-/// read exhaustively. Its validity is `authority`, kept apart from the owner's
-/// semantic identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct GoExternalTypeWitness {
-    pub source_node: BindingNodeId,
-    pub owner_semantic: SemanticId,
-    pub owner_provider: crate::analyzer::semantic_model::overlay::ModelProvider,
-    pub qualified_name: String,
-    pub kind: crate::analyzer::semantic_model::overlay::SemanticModelSymbolKind,
-    pub authority: GoTerminalAuthority,
-}
+pub(crate) use crate::analyzer::resolution::go_external_authority::{
+    GoExternalTypeWitness, GoTerminalAuthority, GoTerminalDemand,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GoSelectionReceipt {
@@ -182,23 +145,7 @@ enum GoRemoteRootExpansion {
     CallerContextOnly,
 }
 
-#[doc(hidden)]
-pub struct GoForwardOperationContext<'a> {
-    #[doc(hidden)]
-    pub blueprint: &'a SelectedFactOperationBlueprint,
-    #[doc(hidden)]
-    pub demand: GoDemandContext,
-    #[doc(hidden)]
-    pub caller_path: &'a str,
-    #[doc(hidden)]
-    pub lexical: &'a dyn BatchResolutionFragmentSource,
-    #[doc(hidden)]
-    pub typed: &'a dyn SelectedTypedFactSource,
-    #[doc(hidden)]
-    pub cancellation: &'a CancellationToken,
-    #[doc(hidden)]
-    pub session: &'a ResolutionSession,
-}
+pub use brokk_bifrost_resolution::operation::stage::GoForwardOperationContext;
 
 struct GoSourceRoleEntry {
     role: String,
@@ -221,9 +168,6 @@ struct GoDemandState<'a, 'store, 'input> {
     source_roles: HashMap<SelectedResolutionMountOrdinal, GoSourceRoleEntry>,
     base_context_mounts: HashSet<SelectedResolutionMountOrdinal>,
     receipts: GoReceiptStore,
-    #[cfg(any(test, feature = "test-support"))]
-    prepared_root_source_halves:
-        HashMap<EndpointSignature, Option<super::source_demand::SelectedRootSource>>,
 }
 
 impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
@@ -275,7 +219,13 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
             Some(&completion),
             "one prepared Go file context has one matching completion"
         );
-        let Some(blueprint) = self.prepare_context_blueprint(context, key.0, &key.1)? else {
+        let Some(blueprint) = self.operation.publish_provider_context(
+            context,
+            self.cancellation,
+            self.session,
+            |blueprint| self.register_blueprint(blueprint, key.0, &key.1),
+        )?
+        else {
             return Ok(LanguageContextPreparation::Cancelled(cancelled_completion()));
         };
         self.operation
@@ -611,31 +561,6 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
                 .cloned()
                 .unwrap_or_default(),
         ))
-    }
-
-    fn prepare_context_blueprint(
-        &self,
-        context: SelectedResolutionContextSet,
-        mount: SelectedResolutionMountOrdinal,
-        source_role: &str,
-    ) -> Result<Option<SelectedFactOperationBlueprint>> {
-        let SelectedResolutionContextValidationOutcome::Ready(context) = context
-            .validate_exact_mounts_in_session(
-                self.operation.mount_table().mount_count(),
-                &selected_mount_lookup(self.operation.mount_table()),
-                self.cancellation,
-                self.session,
-            )?
-        else {
-            return Ok(None);
-        };
-        self.operation.ready.publish_prepared_context(
-            context,
-            self.cancellation,
-            self.session,
-            Some(&self.operation.jvm_context_blueprints),
-            |blueprint| self.register_blueprint(blueprint, mount, source_role),
-        )
     }
 
     fn register_blueprint(
@@ -1105,16 +1030,19 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
     type PreparationKey = super::go_named::GoPreparedContextKey;
     type Certificate = GoPublicationCertificate<'request, 'store, 'input>;
 
-    fn prepared_publication(&self, key: &Self::PreparationKey) -> SelectedFactOperationBlueprint {
-        self.language
+    fn prepared_publication(
+        &self,
+        key: &Self::PreparationKey,
+    ) -> Result<SelectedFactOperationBlueprint> {
+        let prepared = self
+            .language
             .operation
             .go_prepared_contexts
             .get(key)
             .expect("a promised ready Go preparation remains in its request memo")
             .blueprint
-            .expect("Go preparation already validated its publication blueprint")
-            .as_ref()
-            .clone()
+            .expect("Go preparation already validated its publication blueprint");
+        Ok(super::concrete_fact_blueprint(prepared.as_ref())?.clone())
     }
 
     fn closure_policy(
@@ -1123,6 +1051,7 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
         facts: &super::demand_closure::ClosureFacts<'_>,
     ) -> Result<super::demand_closure::Read<super::demand_closure::ClosurePolicy>> {
         use super::demand_closure::{BaseEligibility, ClosurePolicy, Read};
+
         let mut discharges = None;
         for half in facts.halves {
             let answer = self.prefix_answer(frame, half.half, &facts.prefixes);
@@ -1286,11 +1215,7 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
             .get(key)
             .expect("a promised ready Go preparation remains in its request memo");
         super::demand_closure::PublicationMaterial {
-            registration: prepared
-                .blueprint
-                .expect("Go preparation already validated its publication blueprint")
-                .as_ref()
-                .clone(),
+            registration,
             certificate: Some(GoPublicationCertificate {
                 operation: self.language.operation,
                 inventory: prepared.package_inventory,
@@ -1819,10 +1744,9 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
                 .operation
                 .ready
                 .context_identities
-                .named_semantic(
+                .named_unaudited_semantic(
                     CanonicalHasher::new(b"go-external-member-unprovided:v1").finish(),
-                    super::GO_EXTERNAL_MEMBER_UNPROVIDED,
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::GoExternalMemberUnprovided,
                     "no active declaration provider supplies a unique owner for this Go type",
                 )
         });
@@ -1907,8 +1831,10 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
         &mut self,
         endpoint: &EndpointSignature,
         retained_completion: Option<&ResolutionCompletion>,
+        _reads: &dyn super::demand_closure::PollDemandReads,
     ) -> Result<super::demand_closure::Read<super::demand_closure::EndpointAdmission>> {
         use super::demand_closure::{EndpointAdmission, Read};
+
         let language = &self.language;
         if let Some(completion) = retained_completion {
             return Ok(Read::ready(EndpointAdmission::Ready(completion.clone())));
@@ -2108,7 +2034,6 @@ impl SelectedResolutionOperation<'_, '_> {
             source_roles: HashMap::default(),
             base_context_mounts: HashSet::default(),
             receipts: GoReceiptStore::default(),
-            prepared_root_source_halves: HashMap::default(),
         };
         let question = GoSourceDemand {
             mount: caller,
@@ -2158,10 +2083,9 @@ impl SelectedResolutionOperation<'_, '_> {
             .mount_for_path("go", caller_path)?
             .unwrap()
             .ordinal();
-        let reason = self.ready.context_identities.named_semantic(
+        let reason = self.ready.context_identities.named_unaudited_semantic(
             CanonicalHasher::new(b"7868-go-settled-readmission").finish(),
-            "7868-go-settled-readmission",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::Issue7868GoSettledReadmission,
             "unavailable Go root",
         );
         let completion =
@@ -2188,7 +2112,6 @@ impl SelectedResolutionOperation<'_, '_> {
             source_roles: HashMap::default(),
             base_context_mounts: HashSet::default(),
             receipts: GoReceiptStore::default(),
-            prepared_root_source_halves: HashMap::default(),
         };
         let mut shared = SharedDemand {
             source_closures: HashMap::default(),
@@ -2218,7 +2141,11 @@ impl SelectedResolutionOperation<'_, '_> {
         );
         let LanguageRootDiscovery::AlreadyReady {
             completion: admitted,
-        } = discover_root(&mut shared, &endpoint)?
+        } = discover_root(
+            &mut shared,
+            &endpoint,
+            &super::demand_closure::UnusedDemandReads,
+        )?
         else {
             panic!("settled endpoint is readable")
         };
@@ -2271,10 +2198,11 @@ impl SelectedResolutionOperation<'_, '_> {
             .expect("located Go reference has a selected caller mount");
         assert_eq!(caller.semantic_language(), Language::Go);
         let paths = self.ready.lexical_source();
-        let base =
-            context
-                .blueprint
-                .path_fragment_source(context.lexical, &paths, Some(context.session));
+        let base = super::concrete_fact_blueprint(context.blueprint)?.path_fragment_source(
+            context.lexical,
+            &paths,
+            Some(context.session),
+        );
         let arena = RefCell::new(ClosedRelations::default());
         let source = ClosedForwardSource::new(
             &base,
@@ -2352,8 +2280,6 @@ impl SelectedResolutionOperation<'_, '_> {
             source_roles: HashMap::default(),
             base_context_mounts,
             receipts: GoReceiptStore::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            prepared_root_source_halves: HashMap::default(),
         };
         self.with_shared_forward_operation(
             GoRules {
@@ -2365,7 +2291,7 @@ impl SelectedResolutionOperation<'_, '_> {
             &arena,
             &paths,
             &source,
-            context.blueprint,
+            super::concrete_fact_blueprint(context.blueprint)?,
             context.lexical,
             context.typed,
             &crate::analyzer::resolution::fact_resolution::NOOP_LEXICAL_ANSWER_FINALIZER,
@@ -2485,6 +2411,8 @@ mod receipt_currency_tests {
             _member_completion: &ResolutionCompletion,
             provenance: HierarchyProvenanceView<'_>,
             _resume: CloseResume<'_>,
+
+            _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
         ) -> Result<CloseProgress<LanguageClosure>> {
             let yields = std::mem::take(&mut self.switches.borrow_mut().yield_first);
             if yields {
@@ -2496,7 +2424,7 @@ mod receipt_currency_tests {
                 });
             }
             Ok(CloseProgress::Ready(
-                self.close_root(endpoint, question, context, inputs)?,
+                self.close_root(endpoint, question, context, inputs, _reads)?,
             ))
         }
         type RootQuestion = ();
@@ -2505,6 +2433,7 @@ mod receipt_currency_tests {
         fn discover_root(
             &mut self,
             _endpoint: &EndpointSignature,
+            _reads: &dyn super::demand_closure::PollDemandReads,
         ) -> Result<LanguageRootDiscovery<Self::RootQuestion>> {
             Ok(LanguageRootDiscovery::Ready {
                 question: (),
@@ -2537,6 +2466,8 @@ mod receipt_currency_tests {
             _question: &Self::RootQuestion,
             _context: Option<&Self::ContextData>,
             _inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+            _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
         ) -> Result<LanguageClosure> {
             self.record_receipt();
             Ok(LanguageClosure {
@@ -2596,7 +2527,7 @@ mod receipt_currency_tests {
         let complete = ResolutionCompletion::Complete;
         for relation in [&a, &b] {
             assert!(matches!(
-                provider.discover(relation).unwrap(),
+                provider.discover(relation, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads).unwrap(),
                 DemandRootDiscovery::Ready(_)
             ));
         }
@@ -2605,7 +2536,7 @@ mod receipt_currency_tests {
 
         // A finalized attempt certifies its receipt.
         provider
-            .close_with_member_completion(&a, &[], &complete)
+            .close_with_member_completion(&a, &[], &complete, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads)
             .unwrap();
         assert_eq!(
             certified(&provider, &store, key).as_deref(),
@@ -2615,7 +2546,7 @@ mod receipt_currency_tests {
         // (b) A repeat close with the same answer stays certifiable: the
         // earlier occurrence is retired, not left to conflict.
         provider
-            .close_with_member_completion(&a, &[], &complete)
+            .close_with_member_completion(&a, &[], &complete, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads)
             .unwrap();
         assert_eq!(
             certified(&provider, &store, key).as_deref(),
@@ -2626,7 +2557,7 @@ mod receipt_currency_tests {
         // (c) A changed Complete answer certifies only the new binder.
         switches.borrow_mut().records = Some(second);
         provider
-            .close_with_member_completion(&a, &[], &complete)
+            .close_with_member_completion(&a, &[], &complete, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads)
             .unwrap();
         assert_eq!(
             certified(&provider, &store, key).as_deref(),
@@ -2637,7 +2568,7 @@ mod receipt_currency_tests {
         // and the earlier receipt no longer certifies.
         switches.borrow_mut().records = None;
         provider
-            .close_with_member_completion(&a, &[], &complete)
+            .close_with_member_completion(&a, &[], &complete, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads)
             .unwrap();
         assert_eq!(certified(&provider, &store, key), None);
 
@@ -2647,7 +2578,7 @@ mod receipt_currency_tests {
         switches.borrow_mut().yield_first = true;
         let yielded =
             crate::analyzer::resolution::fact_resolution::with_empty_hierarchy_view_for_test(
-                |view| provider.poll_close(&a, &[], None, &complete, view, CloseResume::Start),
+                |view| provider.poll_close(&a, &[], None, &complete, view, CloseResume::Start, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads),
             )
             .unwrap();
         assert!(matches!(yielded, CloseProgress::Reference { .. }));
@@ -2655,7 +2586,7 @@ mod receipt_currency_tests {
         switches.borrow_mut().records = None;
         let resumed =
             crate::analyzer::resolution::fact_resolution::with_empty_hierarchy_view_for_test(
-                |view| provider.poll_close(&a, &[], None, &complete, view, CloseResume::Start),
+                |view| provider.poll_close(&a, &[], None, &complete, view, CloseResume::Start, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads),
             )
             .unwrap();
         assert!(matches!(resumed, CloseProgress::Ready(_)));
@@ -2667,7 +2598,7 @@ mod receipt_currency_tests {
         switches.borrow_mut().fail_finalize = true;
         assert!(
             provider
-                .close_with_member_completion(&a, &[], &complete)
+                .close_with_member_completion(&a, &[], &complete, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads)
                 .is_err()
         );
         assert_eq!(certified(&provider, &store, key), None);
@@ -2676,7 +2607,7 @@ mod receipt_currency_tests {
         // (f) Cancelling a suspended attempt after its receipt does the same.
         switches.borrow_mut().yield_first = true;
         crate::analyzer::resolution::fact_resolution::with_empty_hierarchy_view_for_test(|view| {
-            provider.poll_close(&a, &[], None, &complete, view, CloseResume::Start)
+            provider.poll_close(&a, &[], None, &complete, view, CloseResume::Start, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads)
         })
         .unwrap();
         provider.cancel_close(&a);
@@ -2685,14 +2616,14 @@ mod receipt_currency_tests {
         // (g) Two current occurrences from different relations conflict, even
         // with the same binder.
         provider
-            .close_with_member_completion(&a, &[], &complete)
+            .close_with_member_completion(&a, &[], &complete, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads)
             .unwrap();
         assert_eq!(
             certified(&provider, &store, key).as_deref(),
             Some(&[first][..])
         );
         provider
-            .close_with_member_completion(&b, &[], &complete)
+            .close_with_member_completion(&b, &[], &complete, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads)
             .unwrap();
         assert_eq!(certified(&provider, &store, key), None);
     }

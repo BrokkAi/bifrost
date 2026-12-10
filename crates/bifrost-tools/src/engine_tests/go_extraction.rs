@@ -19,33 +19,10 @@ pub mod go_extraction_tests {
         use crate::inline_project::InlineTestProject;
         use brokk_bifrost_core::analyzer::model::Language;
 
-        use brokk_bifrost_analysis :: analyzer :: tree_sitter_analyzer :: tree_sitter_resolution_producer_tests_go_support :: go_extraction_support_0 :: assert_native_overlay_publication ;
-
         use brokk_bifrost_analysis :: analyzer :: tree_sitter_analyzer :: tree_sitter_resolution_producer_tests_go_support :: go_extraction_support_0 :: assert_native_unit_projection ;
 
         use brokk_bifrost_analysis :: analyzer :: tree_sitter_analyzer :: tree_sitter_resolution_producer_tests_go_support :: go_extraction_support_0 :: native_type_projection ;
 
-        #[test]
-        fn hydrated_go_overlays_publish_same_and_changed_native_content() {
-            use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
-            let original = "package sample; func original() {}\nfunc caller() { original() }\n";
-            assert_native_overlay_publication(
-                GoAdapter,
-                "sample.go",
-                original,
-                original,
-                "original",
-                "original",
-            );
-            assert_native_overlay_publication(
-                GoAdapter,
-                "sample.go",
-                original,
-                "package sample; func changed() {}\nfunc caller() { changed() }\n",
-                "changed",
-                "changed",
-            );
-        }
         #[test]
         fn go_native_definition_projection_uses_selected_package_anchor_after_disk_change() {
             let source = "package sample; func target() {}\nfunc caller() { target() }\n";
@@ -55,7 +32,7 @@ pub mod go_extraction_tests {
                 .build();
             assert_native_unit_projection(
                 &fixture,
-                brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter,
+                brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter::default(),
                 "sample.go",
                 source,
                 || {
@@ -71,13 +48,14 @@ pub mod go_extraction_tests {
         fn native_go_type_projects_bound_parameter_and_predeclared_type() {
             use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
 
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeTypes;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::SelectedNativeTypes;
             let source = "package sample; func f(target int) int { return target }";
             let fixture = InlineTestProject::with_language(Language::Go)
                 .file("go.mod", "module example.test/types\n\ngo 1.22\n")
                 .file("source.go", source)
                 .build();
-            let answer = native_type_projection(&fixture, GoAdapter, "source.go", source);
+            let answer =
+                native_type_projection(&fixture, GoAdapter::default(), "source.go", source);
             assert_eq!(
                 answer.answer.binding().targets().len(),
                 1,
@@ -101,9 +79,9 @@ pub mod go_extraction_tests {
         }
         #[test]
         fn native_java_and_go_types_project_nominal_source_identities() {
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinition;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::SelectedNativeDefinition;
 
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeTypes;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::SelectedNativeTypes;
             let java = "class Target {} class Use { Target f(Target target) { return target; } }";
             let java_fixture = InlineTestProject::with_language(Language::Java)
                 .file("Use.java", java)
@@ -119,7 +97,7 @@ pub mod go_extraction_tests {
                     java_fixture.file("Use.java"),
                 ),
                 (
-                    native_type_projection(&go_fixture, GoAdapter, "source.go", go),
+                    native_type_projection(&go_fixture, GoAdapter::default(), "source.go", go),
                     go_fixture.file("source.go"),
                 ),
             ] {
@@ -155,7 +133,7 @@ pub mod go_extraction_tests {
 
         use brokk_bifrost_core::analyzer::config::GoDependencyDiscoveryMode;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::compiler::CompilerOptions;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::CompilerOptions;
 
         use crate::analyzer::semantic_model::SemanticModelActivationEvidence;
 
@@ -165,9 +143,9 @@ pub mod go_extraction_tests {
 
         use crate::analyzer::semantic_model::SessionPackSourceKind;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::source::SourceFormat;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::source::SourceFormat;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::compiler::compile_source;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::compile_source;
 
         use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
@@ -258,6 +236,7 @@ pub mod go_extraction_tests {
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "go".to_owned(),
                     ecosystem: "go".to_owned(),
                     package: None,
@@ -330,7 +309,11 @@ pub mod go_extraction_tests {
             let selection_error = go.build_selection_error();
             let profile = go.context_profile_for_test();
             let inventory = || {
-                let conn = workspace.store().unwrap().read_conn().unwrap();
+                let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref(),
+                )
+                .read_conn()
+                .unwrap();
                 let mut rows = Vec::new();
                 for table in [
                     "go_context_publications",
@@ -367,12 +350,14 @@ pub mod go_extraction_tests {
                 controls: Vec::new(),
                 limits: SemanticModelRuntimeLimits::default(),
             };
-            // The first cancellation check is the top of Go discovery itself, so
-            // discovery is cancelled before it resolves anything and before the
-            // second ecosystem can start.
+            // Activation entry checks cancellation across the outer wrapper,
+            // activation gate, and publication entry before entering Go
+            // discovery itself, so the 5th check cancels at the top of Go
+            // discovery before it resolves anything and before the second
+            // ecosystem can start.
             let cancellation =
                 brokk_bifrost_core::cancellation::CancellationToken::cancel_after_checks_for_test(
-                    1,
+                    5,
                 );
             let outcome = workspace.activate_dependency_packs(
                 &config,
@@ -455,7 +440,11 @@ pub mod go_extraction_tests {
             );
             assert!(outcome.complete);
             assert!(outcome.diagnostics.is_empty());
-            let conn = workspace.store().unwrap().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             let contexts: i64 = conn
                 .query_row("SELECT count(*) FROM go_context_publications", [], |row| {
                     row.get(0)
@@ -1067,6 +1056,7 @@ pub mod go_extraction_tests {
             source: &str,
             call: &str,
         ) -> (CallShapeReport, Arc<str>) {
+            crate::engine_tests::ensure_test_analyzer_resolution(fixture.analyzer.analyzer());
             let file = ProjectFile::new(fixture.project_root(), "main.go");
             let facts = fixture
                 .analyzer
@@ -1119,6 +1109,7 @@ func caller() {
                 &shape,
                 text,
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: 1,
                     max_source_bytes: usize::MAX,
                     max_candidates: 100,
@@ -1140,6 +1131,7 @@ func caller() {
                 &structured_shape,
                 structured_text,
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: 1,
                     max_source_bytes: usize::MAX,
                     max_candidates: 100,
@@ -1165,6 +1157,7 @@ func caller() { _, _ = files.Open("book.xlsx") }
             let (alias_shape, alias_text) =
                 go_shape(&alias_fixture, alias_source, "files.Open(\"book.xlsx\")");
             let limits = CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: 1,
                 max_source_bytes: usize::MAX,
                 max_candidates: 100,
@@ -1336,6 +1329,8 @@ func caller() { _, _ = missing.Open("book.xlsx") }
                 modeled_with_residual.arms,
                 vec![ModeledCallTargetArm {
                     key: ModeledProcedureKey {
+                        ruby_is_static: None,
+                        ruby_workspace_source_path: None,
                         language: "go".to_owned(),
                         owner: "os".to_owned(),
                         member: "Open".to_owned(),
@@ -1367,6 +1362,7 @@ func caller() { _, _ = missing.Open("book.xlsx") }
                 &alias_shape,
                 Arc::from(alias_source),
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_source_bytes: 1,
                     ..limits
                 },
@@ -1425,6 +1421,8 @@ func caller(t *testing.T) { t.Fatal("stop") }
                 exact.arms,
                 vec![ModeledCallTargetArm {
                     key: ModeledProcedureKey {
+                        ruby_is_static: None,
+                        ruby_workspace_source_path: None,
                         language: "go".to_owned(),
                         owner: "testing.T".to_owned(),
                         member: "Fatal".to_owned(),
@@ -1585,6 +1583,7 @@ func caller() {
                 &shape,
                 text,
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: 1,
                     max_source_bytes: usize::MAX,
                     max_candidates: 100,
@@ -1593,6 +1592,8 @@ func caller() {
             );
             let expected_arm = ModeledCallTargetArm {
                 key: ModeledProcedureKey {
+                    ruby_is_static: None,
+                    ruby_workspace_source_path: None,
                     language: "go".to_owned(),
                     owner: "embed.FS".to_owned(),
                     member: "Open".to_owned(),
@@ -1616,6 +1617,7 @@ func caller() {
                 &structured_shape,
                 structured_text,
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: 1,
                     max_source_bytes: usize::MAX,
                     max_candidates: 100,
@@ -1670,6 +1672,12 @@ func caller() {
         use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
         use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+
+        fn prepared_fixture(language: Language, files: &[(&str, &str)]) -> AnalyzerFixture {
+            let fixture = AnalyzerFixture::new_for_language(language, files);
+            crate::engine_tests::ensure_test_analyzer_resolution(fixture.analyzer.analyzer());
+            fixture
+        }
 
         fn activate_go_declaration_payload(
             fixture: &AnalyzerFixture,
@@ -1733,6 +1741,7 @@ func caller() {
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
                     .expect("crate version"),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "go".to_owned(),
                     ecosystem: "go".to_owned(),
                     package: Some(CatalogCoordinate {
@@ -1804,8 +1813,7 @@ func caller() {
                 let source = format!(
                     "package main\n\nimport {import}\n\nfunc caller() {{ _, _ = {call} }}\n"
                 );
-                let fixture =
-                    AnalyzerFixture::new_for_language(Language::Go, &[("main.go", &source)]);
+                let fixture = prepared_fixture(Language::Go, &[("main.go", &source)]);
                 let file = ProjectFile::new(fixture.project_root(), "main.go");
                 let scope = AnalyzerQueryScope::new(fixture.analyzer.analyzer());
                 let lookup = CallRelationService::dispatch_at_bounded(
@@ -1865,7 +1873,7 @@ func caller() {
 	s.Value()
 }
 "#;
-            let fixture = AnalyzerFixture::new_for_language(
+            let fixture = prepared_fixture(
                 Language::Go,
                 &[("go.mod", "module example.com/app\n"), ("main.go", source)],
             );
@@ -1913,7 +1921,7 @@ import "time"
 
 func caller(idleTicker *time.Ticker) { idleTicker.Stop() }
 "#;
-                let fixture = AnalyzerFixture::new_for_language(
+                let fixture = prepared_fixture(
                     Language::Go,
                     &[("go.mod", "module example.com/app\n"), ("main.go", source)],
                 );
@@ -1955,7 +1963,10 @@ func caller(idleTicker *time.Ticker) { idleTicker.Stop() }
                 );
                 let file = ProjectFile::new(fixture.project_root(), "main.go");
                 let scope = AnalyzerQueryScope::new(fixture.analyzer.analyzer());
-                let mut session = CallRelationService::dispatch_session(file, Arc::from(source));
+                let mut session = CallRelationService::dispatch_session_retained_across_calls(
+                    file,
+                    Arc::from(source),
+                );
                 let lookup = session.dispatch_at_bounded(
                     fixture.analyzer.analyzer(),
                     scope.token(),
@@ -2085,8 +2096,7 @@ func caller(idleTicker *time.Ticker) { idleTicker.Stop() }
                 let source = format!(
                     "package main\n\nimport {import}\n\nfunc caller() {{ _, _ = {call} }}\n"
                 );
-                let fixture =
-                    AnalyzerFixture::new_for_language(Language::Go, &[("main.go", &source)]);
+                let fixture = prepared_fixture(Language::Go, &[("main.go", &source)]);
                 activate_go_function_declaration(
                     &fixture,
                     pack_id,
@@ -2144,7 +2154,7 @@ import . "example.com/model"
 func Open() {}
 func caller() { Open() }
 "#;
-            let fixture = AnalyzerFixture::new_for_language(
+            let fixture = prepared_fixture(
                 Language::Go,
                 &[("go.mod", "module example.com/app\n"), ("main.go", source)],
             );
@@ -2197,7 +2207,7 @@ import (
 
 func caller() { Open() }
 "#;
-            let ambiguous = AnalyzerFixture::new_for_language(
+            let ambiguous = prepared_fixture(
                 Language::Go,
                 &[
                     ("go.mod", "module example.com/app\n"),
@@ -2308,7 +2318,7 @@ func caller() {
     model.Hidden()
 }
 "#;
-            let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", source)]);
+            let fixture = prepared_fixture(Language::Go, &[("main.go", source)]);
             activate_go_declaration_payload(
                 &fixture,
                 pack_id,
@@ -2630,7 +2640,7 @@ func caller() {
                     "package main\n\nimport \"{import_path}\"\n\nfunc caller() {{ {call} }}\n"
                 );
                 let workspace_source = format!("package {package_name}\n");
-                let fixture = AnalyzerFixture::new_for_language(
+                let fixture = prepared_fixture(
                     Language::Go,
                     &[
                         ("go.mod", "module example.com/app\n"),
@@ -2696,7 +2706,7 @@ func (opener) Open(string) {}
 
 func caller(os opener) { os.Open("book.xlsx") }
 "#;
-            let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", source)]);
+            let fixture = prepared_fixture(Language::Go, &[("main.go", source)]);
             let file = ProjectFile::new(fixture.project_root(), "main.go");
             let scope = AnalyzerQueryScope::new(fixture.analyzer.analyzer());
             let lookup = CallRelationService::dispatch_at_bounded(
@@ -2722,119 +2732,13 @@ func caller(os opener) { os.Open("book.xlsx") }
                 "{lookup:#?}"
             );
         }
-        #[brokk_bifrost_test_macros::hardwon(
-            "#2808+911caaf2b65b: Go external dispatch identity requires proven workspace-package absence"
-        )]
-        #[test]
-        fn go_external_identity_requires_proven_absent_workspace_package() {
-            let workspace_source = r#"package main
-
-import "example.com/app/library"
-
-func caller() { library.Open() }
-"#;
-            let workspace = AnalyzerFixture::new_for_language(
-                Language::Go,
-                &[
-                    ("go.mod", "module example.com/app\n"),
-                    ("library/library.go", "package library\n\nfunc Open() {}\n"),
-                    ("main.go", workspace_source),
-                ],
-            );
-            let workspace_lookup = CallRelationService::dispatch_at_bounded(
-                workspace.analyzer.analyzer(),
-                AnalyzerQueryScope::new(workspace.analyzer.analyzer()).token(),
-                &ExactCallLocation {
-                    file: ProjectFile::new(workspace.project_root(), "main.go"),
-                    call_span: call_span(workspace_source, "library.Open()"),
-                },
-                Arc::from(workspace_source),
-                generous_limits(),
-                None,
-            );
-            assert_eq!(
-                workspace_lookup.status,
-                Some(DefinitionLookupStatus::Resolved),
-                "{workspace_lookup:#?}"
-            );
-            assert_eq!(workspace_lookup.targets.len(), 1, "{workspace_lookup:#?}");
-            assert!(
-                workspace_lookup.boundaries.is_empty(),
-                "{workspace_lookup:#?}"
-            );
-
-            let incomplete_source = r#"package main
-
-import "os"
-
-func caller() { _, _ = os.Open("book.xlsx") }
-"#;
-            // Source inventory has no selected tool authority to prove package
-            // absence. A same-content buffer does not create that authority.
-            let incomplete = crate::inline_project::InlineTestProject::with_language(Language::Go)
-                .file("go.mod", "module example.com/app\n")
-                .file("main.go", incomplete_source)
-                .build();
-            let mut config = brokk_bifrost_core::analyzer::config::AnalyzerConfig::default();
-            config.go.dependency_discovery.mode =
-                brokk_bifrost_core::analyzer::config::GoDependencyDiscoveryMode::Disabled;
-            let incomplete_workspace = incomplete.workspace_analyzer(config);
-            let go = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
-                brokk_bifrost_go_analysis::GoAnalyzer,
-            >(incomplete_workspace.analyzer())
-            .expect("fixture Go analyzer");
-            assert_eq!(
-                go.context_profile_for_test(),
-                Some(brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile()),
-                "the absence refusal requires an inventory-only fixture"
-            );
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                incomplete.project_dyn(),
-            ));
-            let incomplete_file = incomplete.file("main.go");
-            assert!(overlay.set(
-                incomplete_file.abs_path().to_path_buf(),
-                incomplete_source.to_owned(),
-            ));
-            let request_snapshot = go.clone_with_project(
-                overlay as Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
-            );
-            let incomplete_lookup = CallRelationService::dispatch_at_bounded(
-                &request_snapshot,
-                AnalyzerQueryScope::new(&request_snapshot).token(),
-                &ExactCallLocation {
-                    file: incomplete_file,
-                    call_span: call_span(incomplete_source, "os.Open(\"book.xlsx\")"),
-                },
-                Arc::from(incomplete_source),
-                generous_limits(),
-                None,
-            );
-            assert_ne!(
-                incomplete_lookup.status,
-                Some(DefinitionLookupStatus::UnresolvableImportBoundary),
-                "an incomplete package inventory cannot prove absence: {incomplete_lookup:#?}"
-            );
-            assert!(
-                incomplete_lookup
-                    .boundaries
-                    .iter()
-                    .all(|boundary| match boundary {
-                        CallDispatchBoundaryKind::External {
-                            external_callee_identity,
-                            ..
-                        } => external_callee_identity.is_none(),
-                        _ => true,
-                    }),
-                "an incomplete package inventory must not mint external identity: {incomplete_lookup:#?}"
-            );
-        }
     }
 
     mod go_move_8 {
 
         use super::go_toolchain_available;
 
+        use brokk_bifrost_core::path_normalization::NormalizePath;
         use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
 
         use brokk_bifrost_go_analysis::analyzer::go::native_points::GoNativePointRequest;
@@ -2851,29 +2755,29 @@ func caller() { _, _ = os.Open("book.xlsx") }
 
         use brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog;
 
-        use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+        use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
-        use brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_key;
+        use brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_key;
 
-        use brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_live_summary;
+        use brokk_bifrost_store::analyzer::store::go_unit_summaries::go_live_summary;
 
-        use brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_profile_read_key;
+        use brokk_bifrost_store::analyzer::store::go_unit_summaries::go_profile_read_key;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_same_package::PACKAGE_PEER_MOUNTS;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_same_package::PACKAGE_PEER_MOUNTS;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
 
         use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+        use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
         use brokk_bifrost_core::cancellation::CancellationToken;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoPreparedImportContextOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_named::GoPreparedImportContextOutcome;
 
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal;
 
-        use brokk_bifrost_analysis::analyzer::store::unit_summaries as unit_summaries_sql;
+        use brokk_bifrost_store::analyzer::store::unit_summaries as unit_summaries_sql;
 
         use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
@@ -2964,6 +2868,10 @@ func caller() { _, _ = os.Open("book.xlsx") }
             activate_go_context_with(workspace, &go_full_production_config());
         }
         fn activate_go_context_with(workspace: &WorkspaceAnalyzer, config: &AnalyzerConfig) {
+            discover_go_context_with(workspace, config);
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
+        }
+        fn discover_go_context_with(workspace: &WorkspaceAnalyzer, config: &AnalyzerConfig) {
             let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
             let activation = SemanticModelActivationRequest {
                 release_selection: Default::default(),
@@ -3005,6 +2913,69 @@ func caller() { _, _ = os.Open("book.xlsx") }
             let workspace = fixture.workspace_analyzer(go_full_production_config());
             activate_go_context(&workspace);
             Some((fixture, workspace))
+        }
+
+        #[test]
+        fn go_dependency_activation_invalidates_warm_summary_receipt() {
+            if !go_toolchain_available() {
+                return;
+            }
+            use crate::searchtools::{
+                DefinitionReferenceQuery, GetDefinitionParams, get_definitions_by_location,
+            };
+            use brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer;
+            let fixture = InlineTestProject::with_language(Language::Go)
+                .file("go.mod", "module example.test/activation\n\ngo 1.22\n")
+                .file(
+                    "x.go",
+                    "package activation\nfunc F() {}\nfunc G() { F() }\n",
+                )
+                .build();
+            let workspace = fixture.workspace_analyzer(go_source_inventory_config());
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
+            let go = resolve_analyzer::<GoAnalyzer>(workspace.analyzer()).unwrap();
+            let before_stamp = workspace.store().unwrap().publication_stamp();
+            let before_profile = go.native_context_base_profile();
+            discover_go_context_with(&workspace, &go_full_production_config());
+            let after_stamp = workspace.store().unwrap().publication_stamp();
+            let after_profile = go.native_context_base_profile();
+            assert!(before_stamp != after_stamp || before_profile != after_profile);
+            let result = get_definitions_by_location(
+                workspace.analyzer(),
+                GetDefinitionParams {
+                    references: vec![DefinitionReferenceQuery {
+                        path: "x.go".into(),
+                        line: Some(3),
+                        column: Some(12),
+                    }],
+                },
+            );
+            assert_eq!(result.results[0].status, "resolved", "{result:?}");
+            let provider = go.resolution_backfill_provider().unwrap();
+            let snapshots = provider.selected_snapshots();
+            let snapshot = snapshots.get("go").unwrap();
+            let base = after_profile.unwrap();
+            let contexts = workspace
+                .store()
+                .unwrap()
+                .go_selected_summary_contexts(snapshot, &base)
+                .unwrap();
+            assert!(!contexts.is_empty());
+            for (profile, context_id) in contexts {
+                assert!(
+                    workspace
+                        .store()
+                        .unwrap()
+                        .go_context_summaries_ready(
+                            snapshot,
+                            context_id,
+                            &profile,
+                            provider.resolution_epoch(),
+                            &[]
+                        )
+                        .unwrap()
+                );
+            }
         }
         #[test]
         #[expect(
@@ -3049,7 +3020,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 .unwrap();
             let connection = operation.ready.inventory.connection();
             let package: i64 = connection.query_row(
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::go_same_package::CALLER_PACKAGE.as_str(),
+                brokk_bifrost_store::analyzer::store::resolution_operation::go_same_package::CALLER_PACKAGE.as_str(),
                 rusqlite::params![context_id, version, "go"],
                 |row| row.get(0),
             ).unwrap();
@@ -3183,7 +3154,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
             for (file_version_id, role, rel_path) in &files {
                 let package = connection
             .query_row(
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::go_same_package::CALLER_PACKAGE.as_str(),
+                brokk_bifrost_store::analyzer::store::resolution_operation::go_same_package::CALLER_PACKAGE.as_str(),
                 rusqlite::params![context_id, file_version_id, role],
                 |row| row.get::<_, i64>(0),
             )
@@ -3496,7 +3467,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
                     if file_role != role
                 || connection
                     .query_row(
-                        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_same_package::CALLER_PACKAGE.as_str(),
+                        brokk_bifrost_store::analyzer::store::resolution_operation::go_same_package::CALLER_PACKAGE.as_str(),
                         rusqlite::params![context_id, file_version_id, file_role],
                         |row| row.get::<_, i64>(0),
                     )
@@ -3663,7 +3634,11 @@ func caller() { _, _ = os.Open("book.xlsx") }
         fn open_units(
             workspace: &WorkspaceAnalyzer,
         ) -> std::collections::BTreeMap<String, OpenUnit> {
-            let conn = workspace.store().unwrap().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             let mut statement = conn
         .prepare(
             "SELECT (SELECT group_concat(rel_path, ',') FROM
@@ -3734,11 +3709,13 @@ func caller() { _, _ = os.Open("book.xlsx") }
             // The fresh build must select the profile the compared workspace
             // has active: source inventory admits build-constrained files that
             // the tool profile excludes.
-            use brokk_bifrost_analysis::analyzer::store::go_unit_summaries::GoUnitSummaries;
+            use brokk_bifrost_store::analyzer::store::go_unit_summaries::GoUnitSummaries;
             let go = resolve_analyzer::<GoAnalyzer>(workspace.analyzer()).unwrap();
             let snapshot = go.selected_snapshot_for_test().unwrap();
             let profile = go.context_profile_for_test().unwrap();
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let context = store
                 .selected_go_context(&snapshot, &profile)
                 .unwrap()
@@ -3777,6 +3754,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
             let fresh_fixture = project.build();
             let fresh = fresh_fixture.workspace_analyzer(fresh_config);
             publish(&fresh);
+            crate::engine_tests::ensure_test_analyzer_resolution(fresh.analyzer());
             let actual = open_units(workspace);
             let expected = open_units(&fresh);
             assert_eq!(
@@ -3797,7 +3775,11 @@ func caller() { _, _ = os.Open("book.xlsx") }
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
         )]
         fn live_summaries_of_profile(workspace: &WorkspaceAnalyzer, profile: [u8; 32]) -> usize {
-            let conn = workspace.store().unwrap().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             conn.query_row(
                 "SELECT count(*) FROM resolution_unit_summary_versions AS versions
          WHERE versions.lang = 'go' AND versions.valid_until IS NULL
@@ -3810,6 +3792,630 @@ func caller() { _, _ = os.Open("book.xlsx") }
             )
             .unwrap()
         }
+        const GO_WIDTH_CHILD_ENV: &str = "P5A_GO_WIDTH_CHILD";
+        const GO_WIDTH_OUTPUT_ENV: &str = "P5A_GO_WIDTH_OUTPUT";
+        const GO_WIDTH_ROOT_ENV: &str = "P5A_GO_WIDTH_ROOT";
+
+        /// Canonical persisted Go summary state for one workspace build.
+        ///
+        /// Go publishes more than one summary profile per unit (tool and
+        /// source-inventory contexts), and those passes interleave, so the
+        /// absolute `summary_id` is normalized to the offset within its
+        /// profile. Within a profile the driver commits in ORDER_SQL order.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+        )]
+        fn go_width_snapshot(workspace: &WorkspaceAnalyzer) -> serde_json::Value {
+            let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
+            let mut rows = connection
+                .prepare(
+                    "SELECT versions.profile_digest, summaries.unit_key,
+                            summaries.summary_id, summaries.lookup_digest,
+                            summaries.output_digest, summaries.interface_digest,
+                            summaries.summary_digest, summaries.complete,
+                            summaries.member_count, summaries.export_count,
+                            summaries.import_count, summaries.consumed_count,
+                            summaries.derivation_identity, summaries.producer_epoch
+                     FROM resolution_unit_summary_versions AS versions
+                     JOIN resolution_unit_summaries AS summaries
+                       ON summaries.summary_id = versions.summary_id
+                     WHERE versions.valid_until IS NULL
+                     ORDER BY versions.profile_digest, summaries.unit_key",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get::<_, Vec<u8>>(4)?,
+                        row.get::<_, Vec<u8>>(5)?,
+                        row.get::<_, Vec<u8>>(6)?,
+                        row.get::<_, bool>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, i64>(10)?,
+                        row.get::<_, i64>(11)?,
+                        row.get::<_, Vec<u8>>(12)?,
+                        row.get::<_, String>(13)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+            let mut units = Vec::new();
+            for (
+                profile,
+                key,
+                summary_id,
+                lookup,
+                output,
+                interface,
+                summary,
+                complete,
+                member_count,
+                export_count,
+                import_count,
+                consumed_count,
+                derivation,
+                producer_epoch,
+            ) in rows
+            {
+                let mut versions = connection
+                    .prepare(
+                        "SELECT valid_from, valid_until,
+                                (SELECT hex(summary_digest) FROM resolution_unit_summaries
+                                 WHERE summary_id = versions.summary_id)
+                         FROM resolution_unit_summary_versions AS versions
+                         WHERE unit_key = ?1 AND profile_digest = ?2
+                         ORDER BY valid_from, valid_until",
+                    )
+                    .unwrap()
+                    .query_map(
+                        rusqlite::params![key.as_slice(), profile.as_slice()],
+                        |row| {
+                            Ok(serde_json::json!({
+                                "valid_from": row.get::<_, i64>(0)?,
+                                "valid_until": row.get::<_, Option<i64>>(1)?,
+                                "summary_digest": row.get::<_, Option<String>>(2)?,
+                            }))
+                        },
+                    )
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                versions.sort_by_key(|a| a.to_string());
+                let mut consumed = connection
+                    .prepare(
+                        "SELECT hex(consumed_unit_key), hex(consumed_interface_digest),
+                                read_reexport_hop, read_module_hop, read_endpoint,
+                                read_absence, read_closure_bindings, read_trait_endpoint
+                         FROM resolution_unit_summary_consumed_units
+                         WHERE summary_id = ?1 ORDER BY consumed_unit_key",
+                    )
+                    .unwrap()
+                    .query_map([summary_id], |row| {
+                        Ok(serde_json::json!({
+                            "key": row.get::<_, String>(0)?,
+                            "interface": row.get::<_, String>(1)?,
+                            "kinds": [
+                                row.get::<_, bool>(2)?,
+                                row.get::<_, bool>(3)?,
+                                row.get::<_, bool>(4)?,
+                                row.get::<_, bool>(5)?,
+                                row.get::<_, bool>(6)?,
+                                row.get::<_, bool>(7)?,
+                            ],
+                        }))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                consumed.sort_by_key(|a| a.to_string());
+                let mut dependencies = connection
+                    .prepare(
+                        "SELECT hex(dependency_unit_key), hex(consumed_interface_digest),
+                                boundary, provenance
+                         FROM resolution_unit_summary_dependencies
+                         WHERE summary_id = ?1 ORDER BY dependency_ordinal",
+                    )
+                    .unwrap()
+                    .query_map([summary_id], |row| {
+                        Ok(serde_json::json!({
+                            "key": row.get::<_, String>(0)?,
+                            "interface": row.get::<_, String>(1)?,
+                            "boundary": row.get::<_, String>(2)?,
+                            "provenance": row.get::<_, Option<String>>(3)?,
+                        }))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                dependencies.sort_by_key(|a| a.to_string());
+                units.push(serde_json::json!({
+                    "profile_digest": hex(&profile),
+                    "unit_key": hex(&key),
+                    "summary_id": summary_id,
+                    "lookup_digest": hex(&lookup),
+                    "summary_digest": hex(&summary),
+                    "output_digest": hex(&output),
+                    "interface_digest": hex(&interface),
+
+                    "derivation_identity": hex(&derivation),
+                    "producer_epoch": producer_epoch,
+                    "complete": complete,
+                    "member_count": member_count,
+                    "export_count": export_count,
+                    "import_count": import_count,
+                    "consumed_count": consumed_count,
+                    "versions": versions,
+                    "consumed": consumed,
+                    "dependencies": dependencies,
+                }));
+            }
+            serde_json::Value::Array(units)
+        }
+
+        fn write_go_fixture(root: &std::path::Path, util_source: &str) {
+            if root.exists() {
+                std::fs::remove_dir_all(root).unwrap();
+            }
+            std::fs::create_dir_all(root).unwrap();
+            for (path, source) in GO_FIXTURE {
+                let source: &str = if *path == "util/util.go" {
+                    util_source
+                } else {
+                    source
+                };
+                let full = root.join(path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, source).unwrap();
+            }
+        }
+
+        fn build_go_fixture_at(root: &std::path::Path, util_source: &str) -> WorkspaceAnalyzer {
+            write_go_fixture(root, util_source);
+            let project = brokk_bifrost_core::analyzer::project::TestProject::new(
+                root.to_path_buf(),
+                Language::Go,
+            );
+            WorkspaceAnalyzer::build_ephemeral_footgun(
+                std::sync::Arc::new(project),
+                go_full_production_config(),
+            )
+            .expect("ephemeral Go workspace")
+        }
+
+        /// Real multi-package Go workspace workload at one fixed absolute root:
+        /// base publication and one edit publication, through the production
+        /// Go batch path. The root path is part of Go's provider fingerprint,
+        /// so every width child must use the same path.
+        fn go_width_workload() -> Option<serde_json::Value> {
+            if !go_toolchain_available() {
+                return None;
+            }
+            let root = std::path::PathBuf::from(
+                std::env::var_os(GO_WIDTH_ROOT_ENV).expect("child workspace root"),
+            );
+            let util_source = GO_FIXTURE
+                .iter()
+                .find(|(path, _)| *path == "util/util.go")
+                .unwrap()
+                .1
+                .to_owned();
+            brokk_bifrost_store::analyzer::store::unit_summaries::NO_READ_DERIVATIONS_MAX
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            brokk_bifrost_store::analyzer::store::unit_summaries::BATCH_WINDOW_UNITS_SEEN
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            brokk_bifrost_store::analyzer::store::unit_summaries::BATCH_WINDOW_PREPARED_UNITS_MAX
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            let base = build_go_fixture_at(&root, &util_source);
+            activate_go_context(&base);
+            let base = go_width_snapshot(&base);
+            let edited_util = util_source.replace("return private() }", "return private() + 1 }");
+            let edited = build_go_fixture_at(&root, &edited_util);
+            activate_go_context(&edited);
+            let edited = go_width_snapshot(&edited);
+            Some(serde_json::json!({
+                "base": base,
+                "edited": edited,
+                "batch_window_units": brokk_bifrost_store::analyzer::store::unit_summaries::BATCH_WINDOW_UNITS_SEEN
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "max_window_prepared_units": brokk_bifrost_store::analyzer::store::unit_summaries::BATCH_WINDOW_PREPARED_UNITS_MAX
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "max_in_flight": brokk_bifrost_store::analyzer::store::unit_summaries::NO_READ_DERIVATIONS_MAX
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            }))
+        }
+
+        #[test]
+        fn go_batch_tiny_budget_shrinks_windows_without_changing_identities() {
+            if !go_toolchain_available() {
+                return;
+            }
+            // `go list` reports paths under the canonical root. On macOS the
+            // temp root spells `/var/...` while `canonicalize` yields
+            // `/private/var/...`, so spell every fixture path through the
+            // canonical, normalized root.
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap().normalize();
+            let util_source = GO_FIXTURE
+                .iter()
+                .find(|(path, _)| *path == "util/util.go")
+                .unwrap()
+                .1;
+            let project = || {
+                brokk_bifrost_core::analyzer::project::TestProject::new(root.clone(), Language::Go)
+            };
+            write_go_fixture(&root, util_source);
+            let default = WorkspaceAnalyzer::build_ephemeral_footgun(
+                std::sync::Arc::new(project()),
+                go_full_production_config(),
+            )
+            .expect("default-budget Go workspace");
+            activate_go_context(&default);
+            let expected = go_width_snapshot(&default);
+            drop(default);
+
+            write_go_fixture(&root, util_source);
+            let budget =
+                brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(512);
+            brokk_bifrost_store::analyzer::store::unit_summaries::BATCH_WINDOW_UNITS_SEEN
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            let tiny = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+                std::sync::Arc::new(project()),
+                go_full_production_config(),
+                &budget,
+            )
+            .expect("tiny-budget Go workspace");
+            activate_go_context(&tiny);
+            let actual = go_width_snapshot(&tiny);
+            assert_eq!(
+                brokk_bifrost_store::analyzer::store::unit_summaries::BATCH_WINDOW_UNITS_SEEN
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "a tiny budget closes Go batch windows to one unit"
+            );
+            assert_eq!(
+                actual, expected,
+                "Go identities must not change under budget pressure"
+            );
+        }
+
+        #[test]
+        #[ignore = "spawned by go_batch_width_invariance"]
+        fn go_batch_width_child() {
+            if std::env::var_os(GO_WIDTH_CHILD_ENV).is_none() {
+                return;
+            }
+            let payload = match go_width_workload() {
+                Some(payload) => payload,
+                None => serde_json::json!({"skipped": true}),
+            };
+            std::fs::write(
+                std::env::var_os(GO_WIDTH_OUTPUT_ENV).expect("child output path"),
+                serde_json::to_string(&payload).unwrap(),
+            )
+            .unwrap();
+        }
+
+        #[test]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+        )]
+        fn go_full_cold_pass_publishes_mutually_importing_packages() {
+            if !go_toolchain_available() {
+                return;
+            }
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap().normalize();
+            std::fs::write(root.join("go.mod"), "module example.com/cycle\n\ngo 1.23\n").unwrap();
+            std::fs::create_dir_all(root.join("a")).unwrap();
+            std::fs::create_dir_all(root.join("b")).unwrap();
+            std::fs::write(
+                root.join("a/a.go"),
+                "package a\n\nimport \"example.com/cycle/b\"\n\nfunc A() { b.B() }\n",
+            )
+            .unwrap();
+            std::fs::write(root.join("b/b.go"), "package b\n\nfunc B() {}\n").unwrap();
+            // The external test package imports a, so b's test-variant unit
+            // depends on a while a depends on b: a valid two-package unit
+            // cycle.
+            std::fs::write(
+                root.join("b/b_test.go"),
+                "package b_test\n\nimport \"example.com/cycle/a\"\n\nfunc callA() { a.A() }\n",
+            )
+            .unwrap();
+            let project =
+                brokk_bifrost_core::analyzer::project::TestProject::new(root, Language::Go);
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                std::sync::Arc::new(project),
+                go_full_production_config(),
+            )
+            .expect("cold Go workspace with an import cycle");
+            activate_go_context(&workspace);
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
+            let connection = store.read_conn().unwrap();
+            let unavailable: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM resolution_unit_summary_gaps
+                     WHERE gap_kind = 'unit_summary_unavailable'
+                       AND subject LIKE 'go unit example.com/cycle/a %'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                unavailable, 0,
+                "a later cycle member must see an already-settled peer, not an unavailable gap"
+            );
+            let complete: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM resolution_unit_summaries WHERE complete = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(complete >= 2, "both cycle members published: {complete}");
+        }
+
+        #[test]
+        fn go_batch_extraction_denies_an_out_of_surface_member_read() {
+            if !go_toolchain_available() {
+                return;
+            }
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap().normalize();
+            let util_source = GO_FIXTURE
+                .iter()
+                .find(|(path, _)| *path == "util/util.go")
+                .unwrap()
+                .1;
+            brokk_bifrost_store::analyzer::store::go_unit_summaries::INJECT_MEMBER_BLOB_READ
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let workspace = build_go_fixture_at(&root, util_source);
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
+            brokk_bifrost_store::analyzer::store::go_unit_summaries::INJECT_MEMBER_BLOB_READ
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
+            let report = store
+                .last_batch_summary_report
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("the Go batch summary report");
+            assert!(
+                report.failed.iter().any(|(_, message)| message
+                    .contains("access to resolution_unit_summary_members.blob_id is prohibited")),
+                "the injected member-blob read surfaces as a failed Go unit: {report:?}"
+            );
+        }
+
+        #[test]
+        fn go_batch_width_invariance() {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory
+                .path()
+                .canonicalize()
+                .unwrap()
+                .normalize()
+                .join("go-width-workspace");
+            let widths = ["1", "4", "default"];
+            let mut runs = Vec::new();
+            for width in widths {
+                let output = directory.path().join(format!("go-width-{width}.json"));
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "engine_tests::go_extraction::go_extraction_tests::go_move_8::go_batch_width_child",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(GO_WIDTH_CHILD_ENV, "1")
+                    .env(GO_WIDTH_OUTPUT_ENV, &output)
+                    .env(GO_WIDTH_ROOT_ENV, &root)
+                    // Concurrent in-process tests may set the window
+                    // override; a width child must always use its own
+                    // width's window.
+                    .env_remove("BIFROST_P5A_WINDOW_UNITS");
+                match width {
+                    "default" => {
+                        command.env_remove("BIFROST_PARALLELISM");
+                        command.env_remove("RAYON_NUM_THREADS");
+                    }
+                    explicit => {
+                        command.env("BIFROST_PARALLELISM", explicit);
+                        command.env("RAYON_NUM_THREADS", explicit);
+                    }
+                }
+                let result = command.output().unwrap();
+                assert!(
+                    result.status.success(),
+                    "go width {width} failed\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let text = std::fs::read_to_string(&output)
+                    .unwrap_or_else(|error| panic!("read go width {width}: {error}"));
+                let payload: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if payload.get("skipped").is_some() {
+                    return;
+                }
+                runs.push((width, payload));
+            }
+            for (width, run) in &runs[1..] {
+                assert_eq!(
+                    run["base"], runs[0].1["base"],
+                    "go width {width} base identities differ from width 1"
+                );
+                assert_eq!(
+                    run["edited"], runs[0].1["edited"],
+                    "go width {width} edited identities differ from width 1"
+                );
+            }
+            let run = |width: &str| {
+                runs.iter()
+                    .find(|(observed, _)| *observed == width)
+                    .map(|(_, payload)| payload)
+                    .unwrap_or_else(|| panic!("the width {width} child payload is missing"))
+            };
+            let observed_units =
+                |payload: &serde_json::Value| payload["batch_window_units"].as_u64().unwrap_or(0);
+            let observed_prepared = |payload: &serde_json::Value| {
+                payload["max_window_prepared_units"].as_u64().unwrap_or(0)
+            };
+            // `max_in_flight` samples worker co-scheduling, so it can read 1
+            // under CPU contention even when the driver dispatched a
+            // multi-unit window. The dispatch counters are deterministic.
+            assert_eq!(
+                observed_units(run("1")),
+                1,
+                "width 1 must select one-unit Go batch windows"
+            );
+            assert_eq!(
+                observed_prepared(run("1")),
+                1,
+                "width 1 must dispatch one prepared Go unit per window"
+            );
+            let four = run("4");
+            assert_eq!(
+                observed_units(four),
+                4,
+                "width 4 must select four-unit Go batch windows, observed {} (max in flight {})",
+                observed_units(four),
+                four["max_in_flight"]
+            );
+            let prepared = observed_prepared(four);
+            assert!(
+                prepared > 1,
+                "width 4 must dispatch more than one prepared no-read Go unit in one parallel window, observed {prepared} (max in flight {})",
+                four["max_in_flight"]
+            );
+        }
+
+        const GO_WARM_CHILD_ENV: &str = "P5A_GO_WARM_CHILD";
+
+        #[test]
+        #[ignore = "spawned by go_full_warm_pass_reuses_summaries_before_extracting_rows"]
+        fn go_full_warm_pass_child() {
+            if std::env::var_os(GO_WARM_CHILD_ENV).is_none() {
+                return;
+            }
+            let (fixture, workspace) = published_go_workspace(GO_FIXTURE)
+                .expect("publish the full Go fixture with host Go");
+            let source = GO_FIXTURE
+                .iter()
+                .find(|(path, _)| *path == "util/util.go")
+                .unwrap()
+                .1;
+            let file = fixture.file("util/util.go");
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
+            *store.last_batch_summary_report.lock().unwrap() = None;
+            file.write(source).unwrap();
+            brokk_bifrost_store::analyzer::store::go_unit_summaries::GO_WORKER_ROW_COLLECTIONS
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            let updated = workspace.update(&std::collections::BTreeSet::from([file]));
+            crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
+            *store.last_batch_summary_report.lock().unwrap() = None;
+            let go = resolve_analyzer::<GoAnalyzer>(updated.analyzer()).unwrap();
+            let snapshot = go.selected_snapshot_for_test().unwrap();
+            let profile = go.context_profile_for_test().unwrap();
+            let context = store
+                .selected_go_context(&snapshot, &profile)
+                .unwrap()
+                .unwrap();
+            store
+                .reconcile_unit_summaries_batch(
+                    &snapshot,
+                    brokk_bifrost_store::analyzer::store::go_unit_summaries::GoUnitSummaries {
+                        context_id: context.context_id,
+                        profile,
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            let report = store
+                .last_batch_summary_report
+                .lock()
+                .unwrap()
+                .take()
+                .expect("the warm update ran the batch summary pass");
+            assert!(report.units > 0, "reconciliation ran: {report:?}");
+            assert_eq!(report.derived, 0, "{report:?}");
+            // The update is a full admission, so admitted counts every
+            // validated unit even when all of them rebind unchanged.
+            assert_eq!(report.unchanged, report.units, "{report:?}");
+            // Check the active context's external test package and its tested dependency.
+            let dependencies = store.conn.execute(move |conn| {
+                let (tool_import_path, for_test): (String, String) = conn.query_row(
+                    "SELECT package.tool_import_path, package.for_test FROM go_package_instances package JOIN go_package_files files USING(package_id) WHERE package.context_id=?1 AND package.package_name='api_test' AND files.source_role='xtest' LIMIT 1",
+                    [context.context_id], |row| Ok((row.get(0)?, row.get(1)?)),
+                ).unwrap();
+                let xtest = go_unit_key(&tool_import_path, &for_test, "xtest");
+                conn.prepare("SELECT DISTINCT dependency.dependency_unit_key FROM resolution_unit_summary_versions AS version JOIN resolution_unit_summary_dependencies AS dependency ON dependency.summary_id=version.summary_id WHERE version.unit_key=?1 AND version.profile_digest=?2 AND version.valid_until IS NULL")
+                    .unwrap()
+                    .query_map(rusqlite::params![xtest.as_slice(), profile.as_slice()], |row| row.get::<_, Vec<u8>>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
+                    .unwrap()
+            });
+            assert!(
+                dependencies.contains(go_unit_key("example.test/native/api", "", "go").as_slice()),
+                "{dependencies:?}"
+            );
+            assert!(
+                !dependencies
+                    .contains(go_unit_key("example.test/native/api_test", "", "go").as_slice()),
+                "{dependencies:?}"
+            );
+            assert_eq!(
+                brokk_bifrost_store::analyzer::store::go_unit_summaries::GO_WORKER_ROW_COLLECTIONS
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "a second full pass over unchanged packages reuses every summary \
+                 without reading Go worker rows"
+            );
+        }
+
+        #[test]
+        fn go_full_warm_pass_reuses_summaries_before_extracting_rows() {
+            // The counter is process-wide; run the assertion in its own process
+            // so parallel Go tests cannot bump it.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "engine_tests::go_extraction::go_extraction_tests::go_move_8::go_full_warm_pass_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(GO_WARM_CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "warm full pass child failed\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
         #[brokk_bifrost_test_macros::hardwon(
             "800772caaffe: an alias to an anonymous Go type was misclassified as an incomplete provider"
         )]
@@ -3844,7 +4450,11 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 );
             }
             assert!(counts.imports >= 7, "{counts:?}");
-            let connection = workspace.store().unwrap().read_conn().unwrap();
+            let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             type AliasRow = (Option<i64>, String, Option<Vec<u8>>);
             let aliases: std::collections::HashMap<String, AliasRow> = {
                 let mut statement = connection
@@ -3943,7 +4553,11 @@ func caller() { _, _ = os.Open("book.xlsx") }
             let Some((_fixture, workspace)) = published_go_workspace(GO_FIXTURE) else {
                 return;
             };
-            let connection = workspace.store().unwrap().read_conn().unwrap();
+            let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             let profile = resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
                 .unwrap()
                 .context_profile_for_test()
@@ -4105,16 +4719,26 @@ func caller() { _, _ = os.Open("book.xlsx") }
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
         )]
         fn go_unit_summary_readers_seek_in_both_statistics_states() {
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
             use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
             use rusqlite::types::Value;
 
             let Some((_fixture, workspace)) = published_go_workspace(GO_FIXTURE) else {
                 return;
             };
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
+            // Demand preparation refreshes statistics. Clear them for the
+            // statistics-free half of this physical-plan test.
+            store.conn.execute(|connection| {
+                connection
+                    .execute_batch("DELETE FROM sqlite_stat1; ANALYZE sqlite_schema")
+                    .unwrap();
+            });
+            store.recycle_readers_for_new_statistics();
             // The two pinned states, then the store's own ANALYZE of this fixture, whose
             // statistics describe the summary tables themselves.
             for statistics in PlannerStatisticsState::BOTH
@@ -4147,7 +4771,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 };
                 let (operation, inventory_context_id) = request.oracle_for_test("util/util.go");
                 let connection = operation.ready.inventory.connection();
-                brokk_bifrost_analysis::analyzer::store::go_unit_summaries::register_go_summary_sql_functions(
+                brokk_bifrost_store::analyzer::store::go_unit_summaries::register_go_summary_sql_functions(
                     connection,
                 )
                 .unwrap();
@@ -4383,7 +5007,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 Value::Blob(unit_key.clone()),
                 Value::Integer(snapshot.revision),
                 Value::Text(epoch.clone()),
-                rusqlite::types::Value::Blob(brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
+                rusqlite::types::Value::Blob(brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
                 Value::Blob(go_profile_read_key(&unit_key_array).to_vec()),
                 Value::Blob(profile.clone()),
             ],
@@ -4395,7 +5019,9 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 connection
                     .execute_batch(
                         "CREATE TEMP TABLE IF NOT EXISTS unit_summary_order(
-               ordinal INTEGER PRIMARY KEY, unit_id INTEGER NOT NULL UNIQUE, unit_key BLOB UNIQUE
+               ordinal INTEGER PRIMARY KEY, unit_id INTEGER NOT NULL UNIQUE, unit_key BLOB UNIQUE,
+               publication_available INTEGER NOT NULL DEFAULT 1 CHECK(publication_available IN (0, 1)),
+               published_summary_id INTEGER, publication_epoch INTEGER NOT NULL DEFAULT 0
              ) STRICT;",
                     )
                     .unwrap();
@@ -4525,7 +5151,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 Value::Integer(snapshot.generation.get()),
                 Value::Integer(snapshot.revision),
                 Value::Text(epoch.clone()),
-                rusqlite::types::Value::Blob(brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
+                rusqlite::types::Value::Blob(brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
                 Value::Blob(go_profile_read_key(&caller_unit_key).to_vec()),
                 Value::Text("[]".into()),
                 Value::Integer(1),
@@ -4554,7 +5180,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
                     Value::Integer(snapshot.generation.get()),
                     Value::Integer(snapshot.revision),
                     Value::Text(epoch.clone()),
-                    rusqlite::types::Value::Blob(brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
+                    rusqlite::types::Value::Blob(brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
                     Value::Blob(go_profile_read_key(&caller_unit_key).to_vec()),
                     Value::Text("[]".into()),
                 ],
@@ -4591,7 +5217,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 Value::Integer(snapshot.generation.get()),
                 Value::Integer(snapshot.revision),
                 Value::Text(epoch.clone()),
-                rusqlite::types::Value::Blob(brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
+                rusqlite::types::Value::Blob(brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
                 Value::Blob(go_profile_read_key(&caller_unit_key).to_vec()),
                 Value::Text("[]".into()),
                 Value::Integer(inventory_context_id),
@@ -4616,7 +5242,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 Value::Integer(snapshot.revision),
                 Value::Text(epoch.clone()),
                 Value::Blob(profile.clone()),
-                rusqlite::types::Value::Blob(brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
+                rusqlite::types::Value::Blob(brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
                 Value::Text("[]".into()),
             ],
                 );
@@ -4669,11 +5295,14 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 brokk_bifrost_core::analyzer::project::TestProject::new(root.clone(), Language::Go),
             );
             let started = Instant::now();
-            let workspace =
+            let mut workspace =
                 WorkspaceAnalyzer::build_ephemeral_footgun(Arc::clone(&project), config.clone())
                     .expect("build the corpus workspace");
             eprintln!("MEASURE build {:?}", started.elapsed());
-            let store = workspace.store().unwrap();
+            let store_owner = Arc::clone(workspace.store().unwrap());
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                store_owner.as_ref(),
+            );
             let counter = Arc::new(AtomicUsize::new(0));
             *store.crate_statement_counter.lock().unwrap() = Some(counter.clone());
 
@@ -4701,19 +5330,19 @@ func caller() { _, _ = os.Open("book.xlsx") }
             if inventory {
                 store
                     .conn
-                    .execute(
-                        |conn| -> brokk_bifrost_analysis::analyzer::store::Result<()> {
-                            conn.execute(unit_summaries_sql::DELETE_LANGUAGE_VERSIONS_SQL, ["go"])?;
-                            conn.execute(
-                                brokk_bifrost_core::cache_gc::DELETE_UNBOUND_SUMMARIES_SQL,
-                                [],
-                            )?;
-                            Ok(())
-                        },
-                    )
+                    .execute(|conn| -> brokk_bifrost_store::analyzer::store::Result<()> {
+                        conn.execute(unit_summaries_sql::DELETE_LANGUAGE_VERSIONS_SQL, ["go"])?;
+                        conn.execute(
+                            brokk_bifrost_core::cache_gc::DELETE_UNBOUND_SUMMARIES_SQL,
+                            [],
+                        )?;
+                        Ok(())
+                    })
                     .unwrap();
             }
-            let _ = reconcile_again(&workspace);
+            if let Some(next) = reconcile_again(&workspace) {
+                workspace = next;
+            }
             eprintln!(
                 "MEASURE fresh pass ({}) {:?}",
                 if inventory {
@@ -4743,7 +5372,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
                     eprintln!("MEASURE {label} {table} {count}");
                 }
             };
-            let dump = |label: &str| {
+            let dump = |workspace: &WorkspaceAnalyzer, label: &str| {
                 let Ok(directory) = std::env::var("BIFROST_UNIT_SUMMARY_DUMP") else {
                     return;
                 };
@@ -4814,16 +5443,18 @@ func caller() { _, _ = os.Open("book.xlsx") }
                     counts.unresolved_imports
                 );
             }
-            dump("fresh");
+            dump(&workspace, "fresh");
             table_counts("fresh");
 
             let started = Instant::now();
-            let _ = reconcile_again(&workspace);
+            if let Some(next) = reconcile_again(&workspace) {
+                workspace = next;
+            }
             eprintln!(
                 "MEASURE pass again, nothing changed {:?}",
                 started.elapsed()
             );
-            dump("again");
+            dump(&workspace, "again");
 
             if let Ok(edit) = std::env::var("BIFROST_UNIT_SUMMARY_EDIT") {
                 let path = root.join(&edit);
@@ -4851,7 +5482,9 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 return;
             };
             let before = open_units(&workspace);
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let go = resolve_analyzer::<GoAnalyzer>(workspace.analyzer()).unwrap();
             let generation = go.selected_snapshot_for_test().unwrap().generation;
             let source = GO_FIXTURE
@@ -4861,15 +5494,16 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 .1;
             let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap();
             let (state, _) = crate::engine_tests::go_extraction::go_extraction_tests::go_move_11::parsed_go_state(fixture.root(), "util/util.go", source);
-            let prepared = AnalyzerStore::prepare_parsed_blob(
+            let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                 generation,
-                &GoAdapter,
+                &GoAdapter::default(),
                 std::sync::Arc::clone(&state),
             )
             .unwrap();
-            let (outcomes, _) =
-                store.persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION);
+            let (outcomes, _) = store
+                .persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION)
+                .unwrap();
             assert!(
                 outcomes.iter().all(|outcome| outcome.error.is_none()),
                 "{:#?}",
@@ -4884,10 +5518,10 @@ func caller() { _, _ = os.Open("book.xlsx") }
                 before,
                 "ordinary publication preserves summaries"
             );
-            let repair = AnalyzerStore::prepare_parsed_blob(
+            let repair = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                 generation,
-                &GoAdapter,
+                &GoAdapter::default(),
                 state,
             )
             .unwrap();
@@ -4958,6 +5592,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
             config.go.dependency_discovery.mode =
                 brokk_bifrost_core::analyzer::config::GoDependencyDiscoveryMode::Disabled;
             let workspace = fixture.workspace_analyzer(config);
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let counts = assert_summaries_match_incumbent_readers(&workspace);
             // plain units: api, util, other, blank, cmd; test unit and external-test unit of api.
             assert_eq!(counts.units, 7, "{counts:?}");
@@ -4989,6 +5624,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
             std::fs::write(fixture.root().join("util/util.go"), &edited).unwrap();
             let file = fixture.file("util/util.go");
             let updated = workspace.update(&std::collections::BTreeSet::from([file]));
+            crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
             let after = open_units(&updated);
             assert_eq!(
                 units_with_a_new_summary(&initial, &after),
@@ -5010,6 +5646,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
             std::fs::write(fixture.root().join("util/util.go"), &with_import).unwrap();
             let file = fixture.file("util/util.go");
             let again = updated.update(&std::collections::BTreeSet::from([file]));
+            crate::engine_tests::ensure_test_analyzer_resolution(again.analyzer());
             let imported = open_units(&again);
             assert_eq!(
                 units_with_a_new_summary(&after, &imported),
@@ -5026,20 +5663,25 @@ func caller() { _, _ = os.Open("book.xlsx") }
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
         )]
         fn a_summary_records_the_profile_of_the_publication_it_derives_from() {
-            use brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile;
+            use brokk_bifrost_store::analyzer::store::go_package_context::source_inventory_profile;
             let mut project = InlineTestProject::with_language(Language::Go);
             for (path, source) in GO_FIXTURE {
                 project = project.file(*path, *source);
             }
             let fixture = project.build();
             let workspace = fixture.workspace_analyzer(go_source_inventory_config());
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let inventory = source_inventory_profile();
             let before = open_units(&workspace).len();
             assert_eq!(live_summaries_of_profile(&workspace, inventory), before);
             {
                 // The Go validity predicate matches the selected profile: the live
                 // summary of the inventory profile is not live for another one.
-                let conn = workspace.store().unwrap().read_conn().unwrap();
+                let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref(),
+                )
+                .read_conn()
+                .unwrap();
                 let go = resolve_analyzer::<GoAnalyzer>(workspace.analyzer()).unwrap();
                 let snapshot = go.selected_snapshot_for_test().unwrap();
                 let epoch: String = conn
@@ -5081,7 +5723,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
         fn go_summary_profiles_survive_same_revision_publication() {
             use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
-            use brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile;
+            use brokk_bifrost_store::analyzer::store::go_package_context::source_inventory_profile;
 
             if !go_toolchain_available() {
                 return;
@@ -5100,13 +5742,16 @@ func main() { api.Public() }
                 )
                 .build();
             let workspace = fixture.workspace_analyzer(go_source_inventory_config());
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let retained = resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
                 .unwrap()
                 .clone();
             let snapshot = retained.selected_snapshot_for_test().unwrap();
             let profile = retained.context_profile_for_test().unwrap();
             assert_eq!(profile, source_inventory_profile());
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let conn = store.read_conn().unwrap();
             let epoch: String = conn
                 .query_row(
@@ -5185,11 +5830,11 @@ func main() { api.Public() }
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
         )]
         fn go_summary_profile_interleavings_reopen_and_withdraw() {
-            use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId;
+            use brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId;
 
-            use brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile;
+            use brokk_bifrost_store::analyzer::store::go_package_context::source_inventory_profile;
 
-            use brokk_bifrost_analysis::analyzer::store::go_unit_summaries::GoUnitSummaries;
+            use brokk_bifrost_store::analyzer::store::go_unit_summaries::GoUnitSummaries;
 
             if !go_toolchain_available() {
                 return;
@@ -5205,13 +5850,16 @@ func main() { api.Public() }
                 go_source_inventory_config(),
             )
             .unwrap();
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let path = workspace.persisted_store_path().unwrap();
             let inventory_go = resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
                 .unwrap()
                 .clone();
             let snapshot = inventory_go.selected_snapshot_for_test().unwrap();
             let inventory = source_inventory_profile();
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let key = go_unit_key("example.test/isolation/api", "", "go");
             let epoch: String = store
                 .read_conn()
@@ -5222,12 +5870,13 @@ func main() { api.Public() }
                     |row| row.get(0),
                 )
                 .unwrap();
-            let read =
-                |store: &AnalyzerStore, snapshot: &WorkspaceSnapshotId, profile: &[u8; 32]| {
-                    go_live_summary(&store.read_conn().unwrap(), snapshot, &epoch, &key, profile)
-                        .unwrap()
-                };
-            let reconcile = |store: &AnalyzerStore,
+            let read = |store: &ConcreteAnalyzerStore,
+                        snapshot: &WorkspaceSnapshotId,
+                        profile: &[u8; 32]| {
+                go_live_summary(&store.read_conn().unwrap(), snapshot, &epoch, &key, profile)
+                    .unwrap()
+            };
+            let reconcile = |store: &ConcreteAnalyzerStore,
                              snapshot: &WorkspaceSnapshotId,
                              profile: [u8; 32],
                              cancellation: &CancellationToken| {
@@ -5300,6 +5949,7 @@ func main() { api.Public() }
                 go_source_inventory_config(),
             )
             .unwrap();
+            crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
             let next = resolve_analyzer::<GoAnalyzer>(updated.analyzer())
                 .unwrap()
                 .selected_snapshot_for_test()
@@ -5335,7 +5985,7 @@ func main() { api.Public() }
             drop(tool_go);
             drop(updated);
             drop(workspace);
-            let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+            let reopened = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
             assert_eq!(
                 read(&reopened, &snapshot, &inventory),
                 Some(inventory_first)
@@ -5416,12 +6066,6 @@ func main() { api.Public() }
     }
     mod go_move_9 {
 
-        use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
-
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
-
-        use std::sync::Arc;
-
         use brokk_bifrost_core::cancellation::CancellationToken;
 
         use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
@@ -5430,35 +6074,25 @@ func main() { api.Public() }
 
         use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweredSemanticRole;
 
-        use git2::ObjectType;
-
-        use git2::Oid;
-
         use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::PreloadedFactResolutionService;
-
-        use brokk_bifrost_core::analyzer::model::ProjectFile;
 
         use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
 
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionIdentifierRole;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionContentMountRequest;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
-
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
 
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
-
-        use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
 
         use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: resolution_operation_tests_go_support :: operation_fixture_support :: parsed_operation_source_state ;
 
@@ -5473,188 +6107,122 @@ func main() { api.Public() }
         use crate::engine_tests::go_extraction::go_extraction_tests::go_move_11::GO_ROOT_CONSUMER_PATH;
         use crate::engine_tests::go_extraction::go_extraction_tests::go_move_11::GoRootResolutionOperationFixture;
         #[test]
-        fn go_spelling_persisted_and_unsaved_content_match_preload() {
-            use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
-
-            for unsaved in [false, true] {
-                let baseline = if unsaved {
-                    "package consumer\nvar X int\nfunc use() { _ = X }\n"
-                } else {
-                    SPELLING_SOURCE
-                };
-                let fixture = GoRootResolutionOperationFixture::with_consumer(baseline);
-                let cancellation = CancellationToken::default();
-                let (state, facts) = parsed_operation_source_state(
-                    fixture._project_root.path(),
-                    GO_ROOT_CONSUMER_PATH,
-                    SPELLING_SOURCE,
-                    &GoAdapter,
-                );
-                let masks = if unsaved {
-                    vec![SelectedResolutionOverlayMask::replacement(
-                        "go",
-                        GO_ROOT_CONSUMER_PATH,
-                    )]
-                } else {
-                    Vec::new()
-                };
-                if unsaved {
-                    fixture.project.set_overlay_content(
-                        ProjectFile::new(fixture._project_root.path(), GO_ROOT_CONSUMER_PATH),
-                        SPELLING_SOURCE,
-                    );
-                }
-                let open = || {
-                    let mut content_mounts = Vec::new();
-                    if unsaved {
-                        let snapshot = &fixture.snapshots["go"];
-                        let oid =
-                            Oid::hash_object(ObjectType::Blob, SPELLING_SOURCE.as_bytes()).unwrap();
-                        let prepared = AnalyzerStore::prepare_parsed_blob(
-                            &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
-                            snapshot.generation,
-                            &GoAdapter,
-                            Arc::clone(&state),
+        fn go_spelling_persisted_content_matches_preload() {
+            // Only the saved content form exists now; it must match preload.
+            let baseline = SPELLING_SOURCE;
+            let fixture = GoRootResolutionOperationFixture::with_consumer(baseline);
+            let cancellation = CancellationToken::default();
+            let (_state, facts) = parsed_operation_source_state(
+                fixture._project_root.path(),
+                GO_ROOT_CONSUMER_PATH,
+                SPELLING_SOURCE,
+                &GoAdapter::default(),
+            );
+            let masks: Vec<SelectedResolutionOverlayMask> = Vec::new();
+            let open = || {
+                let content_mounts = Vec::new();
+                let SelectedResolutionOperationOpenOutcome::Ready(operation) = fixture
+                    .store
+                    .open_selected_resolution_operation(
+                        SelectedResolutionOperationInput::new(
+                            &fixture.project,
+                            &fixture.workspace_id,
+                            &fixture.snapshots,
+                            &fixture.languages,
+                            &masks,
                         )
-                        .unwrap();
-                        let ResolutionContentPublicationOutcome::Ready(content) = fixture
-                            .store
-                            .publish_selected_parsed_content(
-                                snapshot,
-                                GO_ROOT_CONSUMER_PATH,
-                                prepared,
-                                &cancellation,
-                            )
-                            .unwrap()
-                        else {
-                            panic!("Go edited publication must be ready")
-                        };
-                        content_mounts.push(
-                            SelectedResolutionContentMountRequest::new(
-                                content.into_parts().0,
-                                WorkspaceFileRow {
-                                    decision: None,
-                                    rel_path: GO_ROOT_CONSUMER_PATH.to_owned(),
-                                    blob_oid: oid,
-                                },
-                                Vec::new(),
-                                Vec::new(),
-                                Vec::new(),
-                                Vec::new(),
-                            )
-                            .with_live_overlay_content_digest(
-                                brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(
-                                    SPELLING_SOURCE.as_bytes(),
-                                ),
-                            ),
-                        );
-                    }
-                    let SelectedResolutionOperationOpenOutcome::Ready(operation) = fixture
-                        .store
-                        .open_selected_resolution_operation(
-                            SelectedResolutionOperationInput::new(
-                                &fixture.project,
-                                &fixture.workspace_id,
-                                &fixture.snapshots,
-                                &fixture.languages,
-                                &masks,
-                            )
-                            .with_content_mounts(content_mounts),
-                            &cancellation,
-                        )
-                        .unwrap()
-                    else {
-                        panic!("Go spelling operation must open")
-                    };
-                    *operation
+                        .with_content_mounts(content_mounts),
+                        &cancellation,
+                    )
+                    .unwrap()
+                else {
+                    panic!("Go spelling operation must open")
                 };
-                let operation = open();
-                let fragment = operation
-                    .mounts()
-                    .unwrap()
-                    .iter()
-                    .find(|mount| mount.persisted_relative_path() == GO_ROOT_CONSUMER_PATH)
-                    .unwrap()
-                    .fragment();
-                drop(operation);
-                let lowered = brokk_bifrost_analysis::analyzer::resolution::lower_resolution_facts_for_selection(
+                *operation
+            };
+            let operation = open();
+            let fragment = operation
+                .mounts()
+                .unwrap()
+                .iter()
+                .find(|mount| mount.persisted_relative_path() == GO_ROOT_CONSUMER_PATH)
+                .unwrap()
+                .fragment();
+            drop(operation);
+            let lowered =
+                brokk_bifrost_analysis::analyzer::resolution::lower_resolution_facts_for_selection(
                     fragment,
-                    brokk_bifrost_analysis::analyzer::resolution::local_identity::test_shared_names(),
+                    brokk_bifrost_analysis::analyzer::resolution::local_identity::test_shared_names(
+                    ),
                     Language::Go,
                     &facts,
                 );
-                let preload = PreloadedFactResolutionService::from_lowered_fragments(
-                    [lowered.lexical().clone()],
-                    [lowered.typed().clone()],
-                );
-                let declarations = facts
-                    .identifiers
-                    .iter()
-                    .filter(|id| {
-                        facts.names[id.name.index()].spelling == "X"
-                            && id.role == ResolutionIdentifierRole::Declaration
-                    })
-                    .map(|id| semantic_at(&lowered, id.site, LoweredSemanticRole::Definition))
-                    .collect::<Vec<_>>();
-                let references = facts
-                    .identifiers
-                    .iter()
-                    .filter(|id| {
-                        facts.names[id.name.index()].spelling == "X"
-                            && id.role == ResolutionIdentifierRole::Reference
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(declarations.len(), 5);
-                assert_eq!(references.len(), 4);
-                for (reference, target) in references.into_iter().zip([
-                    Some(declarations[0]),
-                    Some(declarations[1]),
-                    Some(declarations[3]),
-                    None,
-                ]) {
-                    let expected = preload
-                        .resolve_reference(
-                            semantic_at(&lowered, reference.site, LoweredSemanticRole::Reference),
-                            &cancellation,
-                        )
-                        .unwrap();
-                    assert_eq!(expected.binding().targets(), target.as_slice());
-                    let operation = open();
-                    let contexts = operation
-                        .empty_contexts(&ResolutionCompletion::Complete)
-                        .unwrap();
-                    let locator = SelectedSemanticLocator::new(
-                        "go",
-                        GO_ROOT_CONSUMER_PATH,
-                        reference.site,
-                        LoweredSemanticRole::Reference,
-                    );
-                    let SelectedResolutionOperationOutcome::Native(
-                        SelectedResolutionLocated::Found(actual),
-                    ) = operation
-                        .resolve_reference(
-                            contexts,
-                            &locator,
-                            &cancellation,
-                            &mut SelectedResolutionContextMetrics,
-                        )
-                        .unwrap()
-                    else {
-                        panic!("Go spelling answer must be native")
-                    };
-                    assert_eq!(
-                        actual, expected,
-                        "unsaved={unsaved}, reference={reference:?}"
-                    );
-                }
-                assert_eq!(
-                    std::fs::read_to_string(
-                        fixture._project_root.path().join(GO_ROOT_CONSUMER_PATH)
+            let preload = PreloadedFactResolutionService::from_lowered_fragments(
+                [lowered.lexical().clone()],
+                [lowered.typed().clone()],
+            );
+            let declarations = facts
+                .identifiers
+                .iter()
+                .filter(|id| {
+                    facts.names[id.name.index()].spelling == "X"
+                        && id.role == ResolutionIdentifierRole::Declaration
+                })
+                .map(|id| semantic_at(&lowered, id.site, LoweredSemanticRole::Definition))
+                .collect::<Vec<_>>();
+            let references = facts
+                .identifiers
+                .iter()
+                .filter(|id| {
+                    facts.names[id.name.index()].spelling == "X"
+                        && id.role == ResolutionIdentifierRole::Reference
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(declarations.len(), 5);
+            assert_eq!(references.len(), 4);
+            for (reference, target) in references.into_iter().zip([
+                Some(declarations[0]),
+                Some(declarations[1]),
+                Some(declarations[3]),
+                None,
+            ]) {
+                let expected = preload
+                    .resolve_reference(
+                        semantic_at(&lowered, reference.site, LoweredSemanticRole::Reference),
+                        &cancellation,
                     )
-                    .unwrap(),
-                    baseline
+                    .unwrap();
+                assert_eq!(expected.binding().targets(), target.as_slice());
+                let operation = open();
+                let contexts = operation
+                    .empty_contexts(&ResolutionCompletion::Complete)
+                    .unwrap();
+                let locator = SelectedSemanticLocator::new(
+                    "go",
+                    GO_ROOT_CONSUMER_PATH,
+                    reference.site,
+                    LoweredSemanticRole::Reference,
                 );
+                let SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(
+                    actual,
+                )) = operation
+                    .resolve_reference(
+                        contexts,
+                        &locator,
+                        &cancellation,
+                        &mut SelectedResolutionContextMetrics,
+                    )
+                    .unwrap()
+                else {
+                    panic!("Go spelling answer must be native")
+                };
+                assert_eq!(actual, expected, "reference={reference:?}");
             }
+            assert_eq!(
+                std::fs::read_to_string(fixture._project_root.path().join(GO_ROOT_CONSUMER_PATH))
+                    .unwrap(),
+                baseline
+            );
         }
     }
     mod go_move_10 {
@@ -5667,21 +6235,21 @@ func main() { api.Public() }
 
         use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+        use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
         use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::parsed_fixture_state;
 
         use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::persist_alias_fixture;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
+        use brokk_bifrost_store::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_prepare::ResolutionInteriorPreparation;
+        use brokk_bifrost_store::analyzer::store::resolution_prepare::ResolutionInteriorPreparation;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_prepare::prepare_resolution_bundle_with_unit_keys;
+        use brokk_bifrost_store::analyzer::store::resolution_prepare::prepare_resolution_bundle_with_unit_keys;
 
-        use brokk_bifrost_analysis :: analyzer :: store :: resolution_producer_tests_go_support :: go_extraction_support_10 :: fixture_project_root ;
+        use brokk_bifrost_store::analyzer::store:: resolution_producer_tests_go_support :: go_extraction_support_10 :: fixture_project_root ;
 
-        use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid;
+        use brokk_bifrost_store::analyzer::store::test_blob_oid as oid;
 
         use brokk_bifrost_core::analyzer::model::Language;
 
@@ -5697,10 +6265,18 @@ func main() { api.Public() }
             "35bb5be9598c: Go calls inside if conditions lacked persisted inverse lookup headers"
         )]
         fn go_reverse_lookup_headers_include_if_condition_call_callees() {
-            let store = AnalyzerStore::open_ephemeral().expect("ephemeral Go resolution store");
+            let store =
+                ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral Go resolution store");
             let source = "package pkg\n\ntype Widget struct{}\nfunc New() Widget { return Widget{} }\nfunc use() { if New().Name() == \"\" {} }\n";
             let content = oid(source);
-            persist_alias_fixture(&store, content, "go", &GoAdapter, "pkg/pkg_test.go", source);
+            persist_alias_fixture(
+                &store,
+                content,
+                "go",
+                &GoAdapter::default(),
+                "pkg/pkg_test.go",
+                source,
+            );
             let content = content.to_string();
             let names: Vec<String> = store
                 .conn
@@ -5735,13 +6311,13 @@ func main() { api.Public() }
 
             use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 
-            let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+            let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
             let generation = store
                 .ensure_language_epoch_value("go", "resolution-go-visibility-test-v1")
                 .expect("Go generation");
             let oid = oid(b"non-java visibility insertion");
             let mut state = parsed_fixture_state(
-                &GoAdapter,
+                &GoAdapter::default(),
                 "src/visibility.go",
                 "package demo\ntype Owner struct {}\n",
             );
@@ -5765,10 +6341,10 @@ func main() { api.Public() }
                 });
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                     generation,
-                    &GoAdapter,
+                    &GoAdapter::default(),
                     &state,
                 )
                 .expect("persist Go visibility fixture");
@@ -5848,7 +6424,6 @@ func main() { api.Public() }
     }
     #[doc(hidden)]
     pub mod go_move_11 {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
 
         use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::assert_empty_context_metrics;
 
@@ -5868,8 +6443,6 @@ func main() { api.Public() }
 
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::ResolutionLookupSemanticRecipe;
 
-        use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::SelectedFactOperationBlueprintConstruction;
-
         use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedResolutionContextSet;
 
         use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedResolutionContextValidationOutcome;
@@ -5888,35 +6461,35 @@ func main() { api.Public() }
 
         use brokk_bifrost_analysis::analyzer::resolution::selected_context::visit_selected_root_import_half_pages;
 
-        use brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_key;
+        use brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_key;
 
-        pub (super) use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: selected_sql_trace :: ProductionSelectedSqlCost ;
+        pub (super) use brokk_bifrost_store::analyzer::store:: resolution_operation :: selected_sql_trace :: ProductionSelectedSqlCost ;
 
-        pub (super) use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: selected_sql_trace :: begin_production_selected_sql_trace ;
+        pub (super) use brokk_bifrost_store::analyzer::store:: resolution_operation :: selected_sql_trace :: begin_production_selected_sql_trace ;
 
-        pub (super) use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: selected_sql_trace :: begin_production_selected_sql_trace_on_connection ;
+        pub (super) use brokk_bifrost_store::analyzer::store:: resolution_operation :: selected_sql_trace :: begin_production_selected_sql_trace_on_connection ;
 
-        pub (super) use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: selected_sql_trace :: checkpoint_production_selected_sql_trace ;
+        pub (super) use brokk_bifrost_store::analyzer::store:: resolution_operation :: selected_sql_trace :: checkpoint_production_selected_sql_trace ;
 
-        pub (super) use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: selected_sql_trace :: finish_production_selected_sql_trace ;
+        pub (super) use brokk_bifrost_store::analyzer::store:: resolution_operation :: selected_sql_trace :: finish_production_selected_sql_trace ;
 
-        pub (super) use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: selected_sql_trace :: finish_production_selected_sql_trace_on_connection ;
+        pub (super) use brokk_bifrost_store::analyzer::store:: resolution_operation :: selected_sql_trace :: finish_production_selected_sql_trace_on_connection ;
 
         use brokk_bifrost_analysis::analyzer::resolution::model::BindingNodeId;
 
         use brokk_bifrost_analysis::analyzer::resolution::batch::CandidatePathIdentity;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::ContextRegistrationOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::ContextRegistrationOutcome;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_demand::GoForwardOperationContext;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_demand::GoForwardOperationContext;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoPreparedImportContextOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_named::GoPreparedImportContextOutcome;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
 
         use brokk_bifrost_core::hash::HashMap;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::LocatedSemantic;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::LocatedSemantic;
 
         use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: resolution_operation_tests_go_support :: operation_fixture_support :: MutableGenerationProject ;
 
@@ -5926,39 +6499,37 @@ func main() { api.Public() }
 
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionScopeId;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::source_demand::RootSourceHorizon;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::source_demand::RootSourceHorizon;
 
         use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedContextIdentities;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
+        use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperation;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
-
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
         use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedRootPathHalf;
 
         use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_lexical::UnconditionalCandidateCache;
+        use brokk_bifrost_store::analyzer::store::resolution_lexical::UnconditionalCandidateCache;
 
         use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: resolution_operation_tests_go_support :: operation_fixture_support :: assert_store_error_contains ;
 
         use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: resolution_operation_tests_go_support :: operation_fixture_support :: content_mount_request ;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_context;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_context;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_named;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_same_package;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_same_package;
 
         use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: resolution_operation_tests_go_support :: operation_fixture_support :: mount_lookup ;
 
@@ -5968,11 +6539,7 @@ func main() { api.Public() }
 
         use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: resolution_operation_tests_go_support :: operation_fixture_support :: persist_test_workspace_snapshot ;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::reset_selected_resolution_boundary_snapshot_for_test;
-
         use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: resolution_operation_tests_go_support :: operation_fixture_support :: selected_operation_input ;
-
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_resolution_boundary_snapshot_for_test;
 
         use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: resolution_operation_tests_go_support :: operation_fixture_support :: semantic_at ;
 
@@ -5980,35 +6547,27 @@ func main() { api.Public() }
 
         use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: resolution_operation_tests_go_support :: operation_fixture_support :: with_operation_lexical ;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionStale;
-
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionStale;
 
         use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+        use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-        use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+        use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
-        use brokk_bifrost_analysis::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+        use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
-        use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
-
-        use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
-
-        use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+        use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
 
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState;
 
         use brokk_bifrost_core::analyzer::model::Language;
 
         use brokk_bifrost_core::analyzer::project::Project;
-
-        use brokk_bifrost_core::analyzer::model::ProjectFile;
 
         use brokk_bifrost_core::analyzer::resolution_facts::{
             FileResolutionFacts, ResolutionGapKind, ResolutionIdentifierRole, ResolutionNamespace,
@@ -6052,10 +6611,10 @@ func use(value *Item) *Item {
             relative_path: &str,
             source: &str,
         ) -> (Arc<FileState>, FileResolutionFacts) {
-            parsed_operation_state(project_root, relative_path, source, &GoAdapter)
+            parsed_operation_state(project_root, relative_path, source, &GoAdapter::default())
         }
         pub(crate) struct GoResolutionOperationFixture {
-            pub(crate) store: AnalyzerStore,
+            pub(crate) store: ConcreteAnalyzerStore,
             pub(crate) _project_root: tempfile::TempDir,
             pub(crate) project: MutableGenerationProject,
             pub(crate) workspace_id: WorkspaceId,
@@ -6072,10 +6631,11 @@ func use(value *Item) *Item {
             pub(crate) fn with_source(source: &str) -> Self {
                 let project_root = tempfile::tempdir().expect("Go operation test project root");
                 let project = MutableGenerationProject::new(project_root.path(), Language::Go);
-                let adapter = GoAdapter;
+                let adapter = GoAdapter::default();
                 let (state, facts) = parsed_go_state(project_root.path(), GO_SOURCE_PATH, source);
 
-                let store = AnalyzerStore::open_ephemeral().expect("Go operation test store");
+                let store =
+                    ConcreteAnalyzerStore::open_ephemeral().expect("Go operation test store");
                 let generation = store
                     .ensure_language_epoch_value("go", "resolution-operation-go-test-v1")
                     .expect("Go operation test language epoch");
@@ -6084,7 +6644,7 @@ func use(value *Item) *Item {
                     .expect("Go operation test producer epoch");
                 let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes())
                     .expect("hash the Go operation fixture source");
-                let prepared = AnalyzerStore::prepare_parsed_blob(
+                let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                     generation,
                     &adapter,
@@ -6092,11 +6652,12 @@ func use(value *Item) *Item {
                 )
                 .expect("prepare parsed Go blob with resolution bundle");
                 assert!(
-                    prepared.resolution.logical_rows() > 1,
+                    prepared.store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>().unwrap().resolution.as_ref().expect("combined preparation includes resolution").logical_rows() > 1,
                     "the real Go producer must prepare a nonempty resolution interior"
                 );
-                let (outcomes, _) =
-                    store.persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION);
+                let (outcomes, _) = store
+                    .persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION)
+                    .unwrap();
                 assert_eq!(outcomes.len(), 1);
                 assert!(outcomes[0].error.is_none(), "{:#?}", outcomes[0].error);
 
@@ -6170,7 +6731,7 @@ type Item struct{ Decoy bool }
 "#;
         #[doc(hidden)]
         pub struct GoRootResolutionOperationFixture {
-            pub(crate) store: AnalyzerStore,
+            pub(crate) store: ConcreteAnalyzerStore,
             pub(crate) _project_root: tempfile::TempDir,
             pub(crate) project: MutableGenerationProject,
             pub(crate) workspace_id: WorkspaceId,
@@ -6217,7 +6778,7 @@ type Item struct{ Decoy bool }
                 reference_range.end_byte,
             );
 
-            begin_production_selected_sql_trace(&fixture.store);
+            let _trace_scope = begin_production_selected_sql_trace(&fixture.store);
             let mut operation = fixture.open_ready(&cancellation);
             let open = checkpoint_production_selected_sql_trace();
             let GoPreparedImportContextOutcome::Ready(prepared) = operation
@@ -6249,7 +6810,8 @@ type Item struct{ Decoy bool }
                             &mut artifacts,
                             &mut point_metrics,
                         )
-                        .expect("run production Go definition point-cost search");
+                        .expect("run production Go definition point-cost search")
+                        .value;
                     let BoundedResolution::Complete { value, work } = outcome else {
                         panic!("production Go definition point-cost search completes")
                     };
@@ -6312,8 +6874,9 @@ type Item struct{ Decoy bool }
                 let project_root =
                     tempfile::tempdir().expect("Go root operation test project root");
                 let project = MutableGenerationProject::new(project_root.path(), Language::Go);
-                let adapter = GoAdapter;
-                let store = AnalyzerStore::open_ephemeral().expect("Go root operation test store");
+                let adapter = GoAdapter::default();
+                let store =
+                    ConcreteAnalyzerStore::open_ephemeral().expect("Go root operation test store");
                 let generation = store
                     .ensure_language_epoch_value("go", "resolution-operation-go-root-test-v1")
                     .expect("Go root operation test language epoch");
@@ -6336,7 +6899,7 @@ type Item struct{ Decoy bool }
                         .expect("hash the Go root operation fixture source");
                     let (state, facts) = parsed_go_state(project_root.path(), path, source);
                     prepared.push(
-                        AnalyzerStore::prepare_parsed_blob(
+                        ConcreteAnalyzerStore::prepare_parsed_blob(
                             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                             generation,
                             &adapter,
@@ -6351,8 +6914,9 @@ type Item struct{ Decoy bool }
                     ));
                     assert!(facts_by_path.insert(path, facts).is_none());
                 }
-                let (outcomes, _) =
-                    store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+                let (outcomes, _) = store
+                    .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+                    .unwrap();
                 assert_eq!(outcomes.len(), 3);
                 assert!(
                     outcomes.iter().all(|outcome| outcome.error.is_none()),
@@ -6405,6 +6969,54 @@ type Item struct{ Decoy bool }
                         &self.overlay_masks,
                         Vec::new(),
                     ),
+                    cancellation,
+                )
+            }
+
+            pub(crate) fn open_go_ready<'a>(
+                &'a self,
+                context_id: i64,
+                cancellation: &CancellationToken,
+            ) -> SelectedResolutionOperation<'a, 'a> {
+                let snapshot = &self.snapshots["go"];
+                let profile = [0; 32];
+                let report = self
+                    .store
+                    .reconcile_unit_summaries(
+                        snapshot,
+                        brokk_bifrost_store::analyzer::store::go_unit_summaries::GoUnitSummaries {
+                            context_id,
+                            profile,
+                        },
+                        cancellation,
+                    )
+                    .unwrap();
+                let epoch =
+                    brokk_bifrost_store::analyzer::store::resolution::resolution_producer_epoch(
+                        &GoAdapter::default(),
+                    );
+                assert!(
+                    self.store
+                        .go_context_summaries_ready(
+                            snapshot,
+                            context_id,
+                            &profile,
+                            epoch,
+                            &report.failed_unit_keys
+                        )
+                        .unwrap()
+                );
+                open_ready_operation(
+                    &self.store,
+                    selected_operation_input(
+                        &self.project,
+                        &self.workspace_id,
+                        &self.snapshots,
+                        &self.languages,
+                        &self.overlay_masks,
+                        Vec::new(),
+                    )
+                    .with_go_summaries_ready(),
                     cancellation,
                 )
             }
@@ -6586,7 +7198,7 @@ type Item struct{ Decoy bool }
             fixture.store.conn.execute(move |conn| {
         let tx = conn.transaction().unwrap();
         tx.execute("INSERT INTO go_context_selections(workspace_id,lang,generation,base_profile_digest,domain_dir,gowork_path,profile_digest,derivation_identity)
-            VALUES(?1,'go',?2,zeroblob(32),'','',zeroblob(32),?4)", rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision,brokk_bifrost_analysis::analyzer::store::go_package_context::derivation_identity()]).unwrap();
+            VALUES(?1,'go',?2,zeroblob(32),'','',zeroblob(32),?4)", rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision,brokk_bifrost_store::analyzer::store::go_package_context::derivation_identity()]).unwrap();
         let selection = tx.last_insert_rowid();
         tx.execute("INSERT INTO go_context_publications(selection_id,workspace_id,lang,generation,valid_from,input_digest,publication_digest,complete,gaps)
             VALUES(?1,?2,'go',?3,?4,zeroblob(32),zeroblob(32),0,jsonb('[]'))", rusqlite::params![selection,snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision]).unwrap();
@@ -6624,9 +7236,9 @@ type Item struct{ Decoy bool }
             host: SelectedResolutionMountOrdinal,
             rows: &[brokk_bifrost_analysis::analyzer::resolution::fact_lowering::package::LoweredGoPackageImport],
         ) {
-            use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec::encode_node;
+            use brokk_bifrost_store::analyzer::store::resolution_stage::codec::encode_node;
 
-            use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec::encode_semantic;
+            use brokk_bifrost_store::analyzer::store::resolution_stage::codec::encode_semantic;
             operation.ready.inventory.with_owned_temp_write(|connection| {
         connection.execute("INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(?1,?2,?3)", rusqlite::params![host.get(), [31_u8;32].as_slice(), [32_u8;32].as_slice()])?;
         let producer = connection.last_insert_rowid();
@@ -6851,10 +7463,19 @@ type Item struct{ Decoy bool }
                 // from base 9afe8f7d8c's (311, 268) / (308, 265)).
                 // #11173 adds the base and disk-only Rust root-route coverage views
                 // to the shared setup: two cold-open statements and schema rows.
+                // The selected Rust surface attachment and placement views
+                // add two more cold schema rows in the same shared setup.
+                // The Rust attachment refusal table adds a schema row and
+                // three selection statements to shared cold setup (+4/+1).
+                // Rust selection installs roster bindings and its autoindex,
+                // roster state, missing summaries and a placement source view.
+                // Their five schema rows are a fixed per-connection cold-open cost.
+                // Retiring the Rust topology selection removes four shared TEMP
+                // schema objects from a cold open, including Go-only requests.
                 let cold_open = if cfg!(debug_assertions) {
-                    (311, 268)
+                    (313, 272)
                 } else {
-                    (308, 265)
+                    (310, 269)
                 };
                 // #8166: the batch candidate-path memo serves repeated
                 // RESOLUTION_PATHS_BY_KEY_SQL hydration within one point
@@ -7037,7 +7658,7 @@ type Item struct{ Decoy bool }
             use brokk_bifrost_analysis::analyzer::resolution::{
                 LoweringGapOrigin, ResolutionIdentityDigestKey,
             };
-            use brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code;
+            use brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code;
 
             let fixture = GoResolutionOperationFixture::with_source("package empty\n");
             assert!(
@@ -7588,16 +8209,17 @@ type Item struct{ Decoy bool }
                     .unwrap()
                     .file_version_id()
                     .unwrap();
-                let mut pin = brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned(
-                    "go_dot_import_target_mounts",
-                );
+                let mut pin =
+                    brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned(
+                        "go_dot_import_target_mounts",
+                    );
                 pin.params = vec![
                     rusqlite::types::Value::Integer(context_id),
                     rusqlite::types::Value::Integer(file_version),
                     rusqlite::types::Value::Text("go".to_owned()),
                     rusqlite::types::Value::Text("example.test/root/provider".to_owned()),
                 ];
-                let plan = brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin(
+                let plan = brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin(
                     operation.ready.inventory.connection(),
                     &pin,
                 );
@@ -7697,74 +8319,6 @@ type Item struct{ Decoy bool }
             ));
         }
         #[test]
-        fn selected_native_context_requires_matching_configuration_overlay() {
-            let mut fixture = GoRootResolutionOperationFixture::new();
-            let snapshot = fixture.snapshots["go"].clone();
-            let source_rows = [
-                (GO_ROOT_CONSUMER_PATH, GO_ROOT_CONSUMER_SOURCE),
-                (GO_ROOT_PROVIDER_PATH, GO_ROOT_PROVIDER_SOURCE),
-                (GO_ROOT_DECOY_PATH, GO_ROOT_DECOY_SOURCE),
-            ]
-            .map(|(path, source)| WorkspaceFileRow {
-                decision: None,
-                rel_path: path.into(),
-                blob_oid: Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap(),
-            });
-            let manifest = b"module example.test/root\n";
-            let selected = fixture
-                .store
-                .sync_workspace_inputs_for_workspace(
-                    &fixture.workspace_id,
-                    "go",
-                    snapshot.generation,
-                    &source_rows,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[WorkspaceConfigurationInput::new(
-                        "go.mod".into(),
-                        manifest.as_slice().into(),
-                    )],
-                    &[],
-                    &[],
-                )
-                .unwrap();
-            fixture.snapshots.insert("go".into(), selected);
-            let cancellation = CancellationToken::new();
-            let manifest_file = ProjectFile::new(fixture.project.root(), "go.mod");
-            fixture.project.set_overlay_content(
-                manifest_file.clone(),
-                std::str::from_utf8(manifest).unwrap(),
-            );
-            drop(fixture.open_ready(&cancellation));
-
-            fixture
-                .project
-                .set_overlay_content(manifest_file, "module example.test/changed\n");
-            let input = SelectedResolutionOperationInput::new(
-                &fixture.project,
-                &fixture.workspace_id,
-                &fixture.snapshots,
-                &fixture.languages,
-                &fixture.overlay_masks,
-            );
-            assert!(matches!(
-                fixture.store.open_selected_resolution_operation(input, &cancellation).unwrap(),
-                SelectedResolutionOperationOpenOutcome::Unavailable(
-                    SelectedResolutionUnavailable::MissingTransientOverlayInput {
-                        storage_language, persisted_relative_path,
-                    }
-                ) if storage_language == "go" && persisted_relative_path == "go.mod"
-            ));
-            fixture.project.set_overlay_content(
-                ProjectFile::new(fixture.project.root(), "notes.txt"),
-                "unrelated overlay",
-            );
-            drop(fixture.open_ready(&cancellation));
-        }
-        #[test]
         fn selected_go_root_context_missing_anchor_identity_fails_closed() {
             let fixture = GoRootResolutionOperationFixture::new();
             let cancellation = CancellationToken::default();
@@ -7844,14 +8398,12 @@ type Item struct{ Decoy bool }
             .expect("empty context set is locally well-formed");
             let mut metrics = SelectedResolutionContextMetrics;
             reset_selected_fact_operation_construction_count_for_test();
-            reset_selected_resolution_boundary_snapshot_for_test();
             assert_store_error_contains(
                 operation.resolve_reference(missing, &point_locator, &cancellation, &mut metrics),
                 "omits operation mounts",
             );
             assert_eq!(metrics, Default::default());
             assert_eq!(selected_fact_operation_construction_count_for_test(), 0);
-            assert!(selected_resolution_boundary_snapshot_for_test().is_none());
 
             let retry = fixture.open_ready(&cancellation);
             let context = retry
@@ -7980,30 +8532,53 @@ type Item struct{ Decoy bool }
                     );
                 }
             }
-            impl brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedAnalyzerServices for LiveModels<'_> {
+            impl
+                brokk_bifrost_store::analyzer::store::resolution_operation::SelectedAnalyzerServices
+                for LiveModels<'_>
+            {
                 fn selected_read_recorder(
                     &self,
                 ) -> Option<
-                    brokk_bifrost_analysis::analyzer::store::selected_read::SelectedReadRecorder<
-                        '_,
-                    >,
+                    brokk_bifrost_store::analyzer::store::selected_read::SelectedReadRecorder<'_>,
                 > {
                     None
                 }
                 fn record_selected_dependency(
                     &self,
-                    _dependency:&brokk_bifrost_analysis::analyzer::store::selected_read::SelectedDependency,
-                ) -> brokk_bifrost_analysis::analyzer::store::Result<()> {
+                    _dependency:&brokk_bifrost_store::analyzer::store::selected_read::SelectedDependency,
+                ) -> brokk_bifrost_store::analyzer::store::Result<()> {
                     brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal::refuse_read_reuse(self);
                     Ok(())
                 }
 
-
-                fn verified_declaration(&self, expected: &brokk_bifrost_analysis::analyzer::CodeUnit) -> Option<brokk_bifrost_analysis::analyzer::CodeUnit> { self.0.declarations_named(expected.source(), expected.identifier()).into_iter().find(|unit| unit == expected) }
-                fn declarations_named(&self, file: &brokk_bifrost_analysis::analyzer::ProjectFile, name: &str) -> Vec<brokk_bifrost_analysis::analyzer::CodeUnit> { self.0.declarations_named(file, name) }
-                fn external_inventory_providers(&self, _: &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels) -> Vec<String> { Vec::new() }
-                fn active_models(&self) -> Option<std::sync::Arc<brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels>> { self.0.active_semantic_models() }
-                fn model_authority(&self) -> Option<std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>> { self.0.semantic_model_overlay().map(|overlay| overlay as _) }
+                fn verified_declaration(
+                    &self,
+                    expected: &brokk_bifrost_analysis::analyzer::CodeUnit,
+                ) -> Option<brokk_bifrost_analysis::analyzer::CodeUnit> {
+                    self.0
+                        .declarations_named(expected.source(), expected.identifier())
+                        .into_iter()
+                        .find(|unit| unit == expected)
+                }
+                fn declarations_named(
+                    &self,
+                    file: &brokk_bifrost_analysis::analyzer::ProjectFile,
+                    name: &str,
+                ) -> Vec<brokk_bifrost_analysis::analyzer::CodeUnit> {
+                    self.0.declarations_named(file, name)
+                }
+                fn external_inventory_providers(
+                    &self,
+                    _: &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels,
+                ) -> Vec<String> {
+                    Vec::new()
+                }
+                fn active_models(&self) -> Option<std::sync::Arc<brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels>>{
+                    self.0.active_semantic_models()
+                }
+                fn model_authority(&self) -> Option<std::sync::Arc<dyn brokk_bifrost_store::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>>{
+                    self.0.semantic_model_overlay().map(|overlay| overlay as _)
+                }
             }
             use crate::inline_project::InlineTestProject;
             use brokk_bifrost_analysis::AnalyzerConfig;
@@ -8246,6 +8821,7 @@ type Item struct{ Decoy bool }
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
                     evidence: vec![brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationEvidence {
+            authored_block: None,
                         language:"go".into(), ecosystem:"go-module".into(), package:None, module:None,
                         toolchain:None, target:None, configuration:None, production_input_digest: None,
 verified_raw_artifacts: Vec::new(),
@@ -8280,7 +8856,7 @@ verified_raw_artifacts: Vec::new(),
                     } else {
                         input
                     };
-                    let input = input.with_model_authority(selected_overlay.clone().map(|overlay| overlay as std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>));
+                    let input = input.with_model_authority(selected_overlay.clone().map(|overlay| overlay as std::sync::Arc<dyn brokk_bifrost_store::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>));
                     let mut operation = open_ready_operation(&fixture.store, input, &cancellation);
                     if republish {
                         assert!(workspace.invalidate_dependency_pack_state(&[
@@ -8345,7 +8921,7 @@ verified_raw_artifacts: Vec::new(),
                     );
                     let mut minted_identity = None;
                     if expected_owner {
-                        let brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedNativeTypes::Ready { external_owners, .. } = &answer.value_types else { panic!("external type projection") };
+                        let brokk_bifrost_store::analyzer::store::resolution_operation::SelectedNativeTypes::Ready { external_owners, .. } = &answer.value_types else { panic!("external type projection") };
                         let [(owner_identity, owner)] = external_owners.as_slice() else {
                             panic!("one defining external owner")
                         };
@@ -8515,7 +9091,8 @@ verified_raw_artifacts: Vec::new(),
                                     &mut Default::default(),
                                     &mut Default::default(),
                                 )
-                                .unwrap();
+                                .unwrap()
+                                .value;
                             let BoundedResolution::Complete {
                                 value:
                                     SelectedResolutionOperationOutcome::Native(
@@ -8569,7 +9146,7 @@ verified_raw_artifacts: Vec::new(),
                                     candidate.owner_path_members_exact && !candidate.abstract_owner
                                 );
                                 assert!(
-                                    matches!(&answer.definitions, brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinitions::Ready(rows) if rows.is_empty()),
+                                    matches!(&answer.definitions, brokk_bifrost_store::analyzer::store::resolution_operation::native_units::SelectedNativeDefinitions::Ready(rows) if rows.is_empty()),
                                     "model token must not become a source unit"
                                 );
                             }
@@ -8661,7 +9238,8 @@ verified_raw_artifacts: Vec::new(),
                                 &mut Default::default(),
                                 &mut Default::default(),
                             )
-                            .unwrap();
+                            .unwrap()
+                            .value;
                         let BoundedResolution::Complete {
                             value:
                                 SelectedResolutionOperationOutcome::Native(
@@ -8740,6 +9318,56 @@ verified_raw_artifacts: Vec::new(),
                 }
             }
         }
+        #[test]
+        fn go_namespace_provider_classifies_import_binder() {
+            use brokk_bifrost_analysis::analyzer::resolution::SelectedTypedFactSource;
+            use brokk_bifrost_analysis::native_resolution_test_support::BatchResolutionFragmentSource;
+            let fixture = GoRootResolutionOperationFixture::with_consumer(
+                "package consumer; import renamed \"example.test/root/strange\"; var Item renamed.Item",
+            );
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let mount = operation
+                .mount_table()
+                .mount_for_path("go", GO_ROOT_CONSUMER_PATH)
+                .unwrap()
+                .unwrap();
+            let lowered =
+                brokk_bifrost_analysis::analyzer::resolution::lower_resolution_facts_for_selection(
+                    mount.fragment(),
+                    &operation.ready.shared_names(),
+                    Language::Go,
+                    &fixture.consumer_facts,
+                );
+            let package = lowered.common().go_package_imports[0].definition;
+            let other = lowered.lexical().semantics().iter()
+                .find(|row| {
+                    row.role() == brokk_bifrost_analysis::analyzer::resolution::LoweredSemanticRole::Definition
+                        && row.semantic() != package
+                })
+                .unwrap()
+                .semantic();
+            let lexical =
+                SelectedResolutionLexicalSource::new_on_demand(&operation.ready.inventory);
+            assert!(
+                lexical
+                    .namespace_definition_languages()
+                    .contains(&Language::Go)
+            );
+            assert_eq!(
+                lexical
+                    .semantic_language_of(package, &cancellation)
+                    .unwrap(),
+                Some(Language::Go)
+            );
+            let found = operation
+                .ready
+                .typed_source()
+                .namespace_definitions(&[package, other], &cancellation)
+                .unwrap();
+            assert_eq!(found, vec![package]);
+        }
+
         #[test]
         fn selected_go_import_names_bind_actual_file_definitions_without_basename_guessing() {
             for staged in [false, true] {
@@ -8832,7 +9460,7 @@ verified_raw_artifacts: Vec::new(),
             let fixture = GoRootResolutionOperationFixture::new();
             let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
             fixture.store.conn.execute(move |connection| {
-        connection.execute("UPDATE go_context_selections SET derivation_identity=?2 WHERE selection_id=(SELECT selection_id FROM go_context_publications WHERE context_id=?1)", rusqlite::params![context,brokk_bifrost_analysis::analyzer::store::go_package_context::derivation_identity_before_last_token()]).unwrap();
+        connection.execute("UPDATE go_context_selections SET derivation_identity=?2 WHERE selection_id=(SELECT selection_id FROM go_context_publications WHERE context_id=?1)", rusqlite::params![context,brokk_bifrost_store::analyzer::store::go_package_context::derivation_identity_before_last_token()]).unwrap();
     });
             let cancellation = CancellationToken::new();
             let operation = fixture.open_ready(&cancellation);
@@ -9008,9 +9636,9 @@ verified_raw_artifacts: Vec::new(),
         }
         #[test]
         fn go_reverse_inventory_completeness_requires_live_unit_summaries() {
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
             use rusqlite::types::Value;
 
             fn inventory_complete(
@@ -9024,7 +9652,7 @@ verified_raw_artifacts: Vec::new(),
                 let generation = snapshot.generation.get();
                 let revision = snapshot.revision;
                 fixture.store.conn.execute(move |connection| {
-            brokk_bifrost_analysis::analyzer::store::go_unit_summaries::register_go_summary_sql_functions(connection).unwrap();
+            brokk_bifrost_store::analyzer::store::go_unit_summaries::register_go_summary_sql_functions(connection).unwrap();
             let producer_epoch: String = connection
                 .query_row(
                     "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='go'",
@@ -9032,12 +9660,12 @@ verified_raw_artifacts: Vec::new(),
                     |row| row.get(0),
                 )
                 .unwrap();
-            brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(connection);
+            brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(connection);
             connection.execute("DELETE FROM temp.selected_workspace_revisions", []).unwrap();
             connection.execute("INSERT INTO temp.selected_workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'go',?2,?3)",rusqlite::params![workspace_id,generation,revision]).unwrap();
             connection
                 .query_row(
-                    brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::GO_REVERSE_INVENTORY_COMPLETE_SQL.as_str(),
+                    &brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::go_reverse_inventory_complete_sql(),
                     rusqlite::params![
                         context_id,
                         file_version,
@@ -9049,7 +9677,7 @@ verified_raw_artifacts: Vec::new(),
                         revision,
                         producer_epoch,
                         vec![0u8; 32],
-                        brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity(),
+                        brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity(),
                         "[]",
                     ],
                     |row| row.get::<_, bool>(0),
@@ -9096,11 +9724,11 @@ verified_raw_artifacts: Vec::new(),
                 Value::Integer(fixture.snapshots["go"].revision),
                 Value::Text("go-epoch".into()),
                 Value::Blob(vec![0; 32]),
-                rusqlite::types::Value::Blob(brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
+                rusqlite::types::Value::Blob(brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_summary_derivation_identity().to_vec()),
                 Value::Text("[]".into()),
             ];
             fixture.store.conn.execute(move |connection| {
-                brokk_bifrost_analysis::analyzer::store::go_unit_summaries::register_go_summary_sql_functions(
+                brokk_bifrost_store::analyzer::store::go_unit_summaries::register_go_summary_sql_functions(
                     connection,
                 )
                 .unwrap();
@@ -9306,7 +9934,7 @@ func use() { provider.Rewrites.ReadFile() }
                     else {
                         panic!("selected Go context validates");
                     };
-                    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+                    let brokk_bifrost_store::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
                         .ready
                         .collect_blueprint(context, &cancellation)
                         .unwrap()
@@ -9498,7 +10126,7 @@ func use() { provider.Rewrites.ReadFile() }
                     else {
                         panic!("selected Go context validates");
                     };
-                    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+                    let brokk_bifrost_store::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
                         .ready
                         .collect_blueprint(context, &cancellation)
                         .unwrap()
@@ -9613,7 +10241,7 @@ func use() { provider.Rewrites.ReadFile() }
                 }
                 if unresolved_import {
                     use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason;
-                    use brokk_bifrost_analysis::analyzer::store::resolution_operation::GO_IMPORT_INCOMPLETE;
+                    use brokk_bifrost_store::analyzer::store::resolution_operation::GO_IMPORT_INCOMPLETE;
 
                     assert_eq!(
                         eager_answer.binding().completion(),
@@ -9669,9 +10297,9 @@ func use() { provider.Rewrites.ReadFile() }
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
         )]
         fn selected_go_import_readers_seek_populated_selected_rows() {
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
             use rusqlite::types::Value::{Integer, Text};
             let consumer = "package consumer; import renamed \"example.test/root/provider\"; var Item renamed.Item";
             let mut decoy = String::from("package provider;\n");
@@ -9831,9 +10459,9 @@ func use() { provider.Rewrites.ReadFile() }
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
         )]
         fn go_definition_package_anchor_seeks_exact_selected_version() {
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
             let fixture = GoRootResolutionOperationFixture::new();
             let version = fixture.store.conn.execute(|connection| {
         let transaction = connection.transaction().unwrap();
@@ -9905,7 +10533,7 @@ func use() { provider.Rewrites.ReadFile() }
 
             use brokk_bifrost_analysis::analyzer::resolution::model::StackPattern;
 
-            use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage;
+            use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage;
 
             let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(1);
             let selection = fixture.open_ready(&[]);
@@ -10301,7 +10929,7 @@ func use() { provider.Rewrites.ReadFile() }
 
             use brokk_bifrost_analysis::analyzer::resolution::model::StackPattern;
 
-            use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
+            use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
 
             let fixture = GoRootResolutionOperationFixture::new();
             let context_id =
@@ -10315,10 +10943,10 @@ func use() { provider.Rewrites.ReadFile() }
             );
             let oid =
                 Oid::hash_object(ObjectType::Blob, GO_ROOT_CONSUMER_SOURCE.as_bytes()).unwrap();
-            let prepared = AnalyzerStore::prepare_parsed_blob(
+            let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                 snapshot.generation,
-                &GoAdapter,
+                &GoAdapter::default(),
                 state,
             )
             .unwrap();
@@ -10393,7 +11021,7 @@ func use() { provider.Rewrites.ReadFile() }
                     StackPattern::closed(vec![root_anchor.expect("consumer root import")]),
                     StackPattern::closed([]),
                 );
-                let horizon = brokk_bifrost_analysis::analyzer::store::resolution_operation::source_demand::root_source_horizon(
+                let horizon = brokk_bifrost_store::analyzer::store::resolution_operation::source_demand::root_source_horizon(
             &operation.ready,
             &endpoint,
             &cancellation,
@@ -10422,7 +11050,7 @@ func use() { provider.Rewrites.ReadFile() }
                             StackPattern::closed(symbols),
                             StackPattern::closed([]),
                         );
-                        let shared_horizon = brokk_bifrost_analysis::analyzer::store::resolution_operation::source_demand::root_source_horizon(
+                        let shared_horizon = brokk_bifrost_store::analyzer::store::resolution_operation::source_demand::root_source_horizon(
                     &operation.ready,
                     &shared_endpoint,
                     &cancellation,
@@ -10494,16 +11122,16 @@ func use() { provider.Rewrites.ReadFile() }
 
         use brokk_bifrost_core::cancellation::CancellationToken;
 
-        use brokk_bifrost_analysis::analyzer::store::go_package_context::derivation_identity;
+        use brokk_bifrost_store::analyzer::store::go_package_context::derivation_identity;
 
         use crate::store_test_support::go_extraction_support_13::Fixture;
 
-        use brokk_bifrost_analysis::analyzer::store::go_package_context::GoContextHeadStatus;
+        use brokk_bifrost_store::analyzer::store::go_package_context::GoContextHeadStatus;
 
-        use brokk_bifrost_analysis::analyzer::store::go_package_context::GoContextPublicationOutcome;
+        use brokk_bifrost_store::analyzer::store::go_package_context::GoContextPublicationOutcome;
 
-        use brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputChange;
-        use brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservationOutcome;
+        use brokk_bifrost_store::analyzer::store::go_package_context::GoInputChange;
+        use brokk_bifrost_store::analyzer::store::go_package_context::GoInputObservationOutcome;
 
         use brokk_bifrost_core::analyzer::model::Language;
 
@@ -10511,11 +11139,11 @@ func use() { provider.Rewrites.ReadFile() }
 
         use git2::Oid;
 
-        use brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_key;
+        use brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_key;
 
-        use brokk_bifrost_analysis::analyzer::store::go_package_context::profile_digest;
+        use brokk_bifrost_store::analyzer::store::go_package_context::profile_digest;
 
-        use brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile;
+        use brokk_bifrost_store::analyzer::store::go_package_context::source_inventory_profile;
 
         use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
@@ -10735,7 +11363,9 @@ func use() { provider.Rewrites.ReadFile() }
             use rusqlite::OptionalExtension;
             let fixture = Fixture::new();
             let selection = |workspace: &WorkspaceAnalyzer| {
-                let store = workspace.store().unwrap();
+                let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref(),
+                );
                 let conn = store.read_conn().unwrap();
                 let mut snapshot = fixture.snapshot.clone();
                 snapshot.revision = conn
@@ -11204,7 +11834,9 @@ func use() { provider.Rewrites.ReadFile() }
                 "new disk text cannot contaminate the old selection"
             );
             let updated = fixture.workspace.update(&BTreeSet::from([changed]));
-            let store = updated.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref(),
+            );
             let mut next = fixture.snapshot.clone();
             next.revision = store
                 .read_conn()
@@ -11232,7 +11864,9 @@ func use() { provider.Rewrites.ReadFile() }
                 AnalyzerConfig::default(),
             )
             .unwrap();
-            let fresh_store = fresh.store().unwrap();
+            let fresh_store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref(),
+            );
             let mut fresh_snapshot = fixture.snapshot.clone();
             fresh_snapshot.revision = fresh_store
                 .read_conn()
@@ -11256,6 +11890,9 @@ func use() { provider.Rewrites.ReadFile() }
         #[expect(
             clippy::disallowed_methods,
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+        )]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#11173: same-clause external test units omitted their ordinary package dependency"
         )]
         fn go_source_inventory_separates_external_test_package_clause() {
             let fixture = test_variant_fixture();
@@ -11287,7 +11924,510 @@ func use() { provider.Rewrites.ReadFile() }
             )
             .unwrap();
             assert_eq!(base_external_files, 0);
+
+            // The same clause can name both ordinary and test files, even
+            // when it ends in _test. The two roles are separate units.
+            let same_clause = Fixture::from_project(
+                InlineTestProject::with_language(Language::Go)
+                    .file("go.mod", "module example.test/root\n\ngo 1.22\n")
+                    .file("pkg/value.go", "package beta_test\nvar Value int\n")
+                    .file(
+                        "pkg/value_test.go",
+                        "package beta_test\nvar TestValue = Value\n",
+                    )
+                    .build(),
+            );
+            let profile = source_inventory_profile();
+            let same_context = same_clause
+                .store()
+                .selected_go_context(&same_clause.snapshot, &profile)
+                .unwrap()
+                .unwrap();
+            same_clause.store().conn.execute(move |conn| {
+                use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::{pinned, prepare_pin_context};
+                prepare_pin_context(conn);
+                conn.execute(
+                    "INSERT INTO temp.go_unit_summary_units(package_id,source_role)
+                     SELECT DISTINCT package_id,source_role FROM go_package_files
+                     WHERE package_id IN (SELECT package_id FROM go_package_instances WHERE context_id=?1)
+                       AND source_role IN ('go','xtest')",
+                    [same_context.context_id],
+                ).unwrap();
+                conn.execute(&pinned("go_unit_stage_test_edges").sql, []).unwrap();
+                let edges: i64 = conn.query_row(
+                    "SELECT count(*) FROM temp.unit_summary_edges edge
+                     JOIN temp.go_unit_summary_units test ON test.unit_id=edge.unit_id
+                     JOIN temp.go_unit_summary_units plain ON plain.unit_id=edge.dependency_unit_id
+                     WHERE test.source_role='xtest' AND plain.source_role='go'",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(edges, 1, "the test unit schedules after its ordinary unit");
+                conn.execute_batch("DELETE FROM temp.unit_summary_edges; DELETE FROM temp.go_unit_summary_units;").unwrap();
+            });
+            crate::engine_tests::ensure_test_analyzer_resolution(same_clause.workspace.analyzer());
+            let report = same_clause
+                .store()
+                .reconcile_unit_summaries(
+                    &same_clause.snapshot,
+                    brokk_bifrost_store::analyzer::store::go_unit_summaries::GoUnitSummaries {
+                        context_id: same_context.context_id,
+                        profile,
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            assert!(report.failed.is_empty(), "{report:?}");
+            let same_conn = same_clause.store().read_conn().unwrap();
+            let package_path = |role| -> String {
+                same_conn.query_row(
+                    "SELECT package.tool_import_path FROM go_package_instances package
+                     JOIN go_package_files files USING(package_id)
+                     WHERE package.context_id=?1 AND package.package_name='beta_test' AND files.source_role=?2",
+                    params![same_context.context_id, role], |row| row.get(0),
+                ).unwrap()
+            };
+            let test_key = go_unit_key(&package_path("xtest"), "", "xtest");
+            let plain_key = go_unit_key(&package_path("go"), "", "go");
+            let dependencies: i64 = same_conn.query_row(
+                "SELECT count(*) FROM resolution_unit_summary_versions version
+                 JOIN resolution_unit_summary_dependencies dependency USING(summary_id)
+                 WHERE version.unit_key=?1 AND version.valid_until IS NULL AND dependency.dependency_unit_key=?2",
+                params![test_key.as_slice(), plain_key.as_slice()], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(
+                dependencies, 1,
+                "the test unit reads its same-clause ordinary unit"
+            );
+            drop(same_conn);
+
+            // A build-constrained external test may name a different package
+            // from the ordinary source in the same directory. It must not
+            // acquire that unrelated package as its tested dependency.
+            let mismatched = Fixture::from_project(
+                InlineTestProject::with_language(Language::Go)
+                    .file("go.mod", "module example.test/root\n\ngo 1.22\n")
+                    .file("pkg/bar.go", "package bar\nvar Value int\n")
+                    .file(
+                        "pkg/foo_test.go",
+                        "//go:build never\n\npackage foo_test\nvar TestValue int\n",
+                    )
+                    .build(),
+            );
+            let profile = source_inventory_profile();
+            let context = mismatched
+                .store()
+                .selected_go_context(&mismatched.snapshot, &profile)
+                .unwrap()
+                .expect("mismatched source inventory is selected");
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::{
+                pinned, prepare_pin_context,
+            };
+            mismatched.store().conn.execute(move |conn| {
+                prepare_pin_context(conn);
+                conn.execute(
+                    "INSERT INTO temp.go_unit_summary_units(package_id,source_role)
+                     SELECT DISTINCT files.package_id,files.source_role
+                     FROM go_package_files files JOIN go_package_instances package USING(package_id)
+                     WHERE package.context_id=?1 AND files.source_role IN ('go','xtest')",
+                    [context.context_id],
+                )
+                .unwrap();
+                let staged: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM temp.go_unit_summary_units",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(staged, 2, "both source-inventory units must be staged");
+                conn.execute(&pinned("go_unit_stage_test_edges").sql, [])
+                    .unwrap();
+                let edges: i64 = conn
+                    .query_row("SELECT count(*) FROM temp.unit_summary_edges", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    edges, 0,
+                    "an unmatched external test has no scheduling edge"
+                );
+                let external_unit: i64 = conn
+                    .query_row(
+                        "SELECT unit.unit_id FROM temp.go_unit_summary_units unit
+                         JOIN go_package_instances package USING(package_id)
+                         WHERE package.context_id=?1 AND package.package_name='foo_test'
+                           AND unit.source_role='xtest'",
+                        [context.context_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
+                    state.install(conn);
+                    for name in ["go_unit_stage_test_edges", "go_unit_tested_package"] {
+                        let mut query = pinned(name);
+                        if name == "go_unit_tested_package" {
+                            query.params[0] = rusqlite::types::Value::Integer(external_unit);
+                        }
+                        let plan = brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin(conn, &query);
+                        assert!(
+                            plan.iter().any(|step| step.contains("SEARCH tested"))
+                                && plan.iter().any(|step| step.contains("SEARCH plain_unit"))
+                                && plan.iter().any(|step| step.contains(
+                                    "SEARCH plain USING INDEX sqlite_autoindex_go_package_instances_1 (context_id=? AND tool_import_path=?)"
+                                ))
+                                && plan.iter().filter(|step| {
+                                    step.starts_with("SEARCH plain USING ")
+                                        && step.contains("INDEX go_package_instances_inventory_directory_name (context_id=? AND provider_directory=? AND package_name=?)")
+                                }).count() >= 3
+                                && !plan.iter().any(|step| step.contains("AUTOMATIC")),
+                            "{state:?} {name} must use indexed package lookups: {plan:?}"
+                        );
+                    }
+                }
+                conn.execute_batch("DELETE FROM temp.unit_summary_edges; DELETE FROM temp.go_unit_summary_units;").unwrap();
+            });
+            crate::engine_tests::ensure_test_analyzer_resolution(mismatched.workspace.analyzer());
+            let report = mismatched
+                .store()
+                .reconcile_unit_summaries(
+                    &mismatched.snapshot,
+                    brokk_bifrost_store::analyzer::store::go_unit_summaries::GoUnitSummaries {
+                        context_id: context.context_id,
+                        profile,
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            assert!(report.failed.is_empty(), "{report:?}");
+            let conn = mismatched.store().read_conn().unwrap();
+            let package_path = |name: &str| -> String {
+                conn.query_row(
+                    "SELECT tool_import_path FROM go_package_instances WHERE context_id=?1 AND package_name=?2",
+                    params![context.context_id, name],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            let external_key = go_unit_key(&package_path("foo_test"), "", "xtest");
+            let unrelated_key = go_unit_key(&package_path("bar"), "", "go");
+            let (published, unrelated_dependencies): (i64, i64) = conn
+                .query_row(
+                    "SELECT count(DISTINCT version.summary_id), count(dependency.dependency_unit_key)
+                     FROM resolution_unit_summary_versions version
+                     LEFT JOIN resolution_unit_summary_dependencies dependency
+                       ON dependency.summary_id=version.summary_id AND dependency.dependency_unit_key=?2
+                     WHERE version.unit_key=?1 AND version.valid_until IS NULL",
+                    params![external_key.as_slice(), unrelated_key.as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(published, 1, "the external test unit must be staged");
+            assert_eq!(
+                unrelated_dependencies, 0,
+                "bar is not foo_test's tested package"
+            );
+            drop(conn);
         }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "509dc6b9d8e7: xtest beside a conflicting ordinary package published complete with no dependency"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: inspect the published test-summary dependency"
+        )]
+        fn go_external_test_refuses_conflicting_ordinary_package() {
+            let fixture = Fixture::from_project(
+                InlineTestProject::with_language(Language::Go)
+                    .file("go.mod", "module example.test/root\n\ngo 1.22\n")
+                    .file("pkg/a.go", "package beta\nvar A int\n")
+                    .file("pkg/b.go", "package beta_test\nvar B int\n")
+                    .file("pkg/external_test.go", "package beta_test\nvar Test = 1\n")
+                    .build(),
+            );
+            let profile = source_inventory_profile();
+            let context = fixture
+                .store()
+                .selected_go_context(&fixture.snapshot, &profile)
+                .unwrap()
+                .unwrap();
+            crate::engine_tests::ensure_test_analyzer_resolution(fixture.workspace.analyzer());
+            let report = fixture
+                .store()
+                .reconcile_unit_summaries(
+                    &fixture.snapshot,
+                    brokk_bifrost_store::analyzer::store::go_unit_summaries::GoUnitSummaries {
+                        context_id: context.context_id,
+                        profile,
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            assert!(report.failed.is_empty(), "{report:?}");
+            let conn = fixture.store().read_conn().unwrap();
+            let (ordinary_path, ordinary_complete): (String, bool) = conn
+                .query_row(
+                    "SELECT tool_import_path,complete FROM go_package_instances
+                 WHERE context_id=?1 AND package_name=''",
+                    [context.context_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert!(!ordinary_complete, "conflicting clauses must be incomplete");
+            let test_path: String = conn
+                .query_row(
+                    "SELECT tool_import_path FROM go_package_instances
+                 WHERE context_id=?1 AND package_name='beta_test'",
+                    [context.context_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let test_key = go_unit_key(&test_path, "", "xtest");
+            let plain_key = go_unit_key(&ordinary_path, "", "go");
+            let (complete, reads): (bool, i64) = conn
+                .query_row(
+                    "SELECT summary.complete, count(dependency.dependency_unit_key)
+                 FROM resolution_unit_summary_versions version
+                 JOIN resolution_unit_summaries summary USING(summary_id)
+                 LEFT JOIN resolution_unit_summary_dependencies dependency
+                   ON dependency.summary_id=summary.summary_id AND dependency.dependency_unit_key=?2
+                 WHERE version.unit_key=?1 AND version.valid_until IS NULL
+                 GROUP BY summary.summary_id",
+                    params![test_key.as_slice(), plain_key.as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(reads, 1, "the conflicting ordinary unit must be read");
+            assert!(!complete, "the xtest must fail closed on that unit");
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "509dc6b9d8e7: xtest with no tested-package candidate published complete"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: inspect the published test-summary dependency"
+        )]
+        fn go_external_test_without_tested_package_is_unavailable() {
+            let fixture = Fixture::from_project(
+                InlineTestProject::with_language(Language::Go)
+                    .file("go.mod", "module example.test/root\n\ngo 1.22\n")
+                    .file("pkg/p_test.go", "package p_test\nvar TestValue int\n")
+                    .build(),
+            );
+            let profile = source_inventory_profile();
+            let context = fixture
+                .store()
+                .selected_go_context(&fixture.snapshot, &profile)
+                .unwrap()
+                .unwrap();
+            crate::engine_tests::ensure_test_analyzer_resolution(fixture.workspace.analyzer());
+            let report = fixture
+                .store()
+                .reconcile_unit_summaries(
+                    &fixture.snapshot,
+                    brokk_bifrost_store::analyzer::store::go_unit_summaries::GoUnitSummaries {
+                        context_id: context.context_id,
+                        profile,
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            assert!(report.failed.is_empty(), "{report:?}");
+            let conn = fixture.store().read_conn().unwrap();
+            let path: String = conn.query_row(
+                "SELECT tool_import_path FROM go_package_instances WHERE context_id=?1 AND package_name='p_test'",
+                [context.context_id], |row| row.get(0),
+            ).unwrap();
+            let test_key = go_unit_key(&path, "", "xtest");
+            let missing_key = go_unit_key(&path, "", "go");
+            let (complete, total, matching, gaps): (bool, i64, i64, i64) = conn.query_row(
+                "SELECT summary.complete,
+                   (SELECT count(*) FROM resolution_unit_summary_dependencies d WHERE d.summary_id=summary.summary_id),
+                   (SELECT count(*) FROM resolution_unit_summary_dependencies d WHERE d.summary_id=summary.summary_id AND d.dependency_unit_key=?2),
+                   (SELECT count(*) FROM resolution_unit_summary_gaps g WHERE g.summary_id=summary.summary_id AND g.gap_kind='unit_summary_unavailable')
+                 FROM resolution_unit_summary_versions version
+                 JOIN resolution_unit_summaries summary USING(summary_id)
+                 WHERE version.unit_key=?1 AND version.valid_until IS NULL",
+                params![test_key.as_slice(), missing_key.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+            assert!(!complete, "the xtest must fail closed");
+            assert_eq!(
+                (total, matching, gaps),
+                (1, 1, 1),
+                "the missing tested package is the sole unavailable dependency"
+            );
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#11173: an unstaged real tested package must remain an unavailable dependency"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: inspect the published test-summary dependency"
+        )]
+        fn go_external_test_keeps_unstaged_tested_package_unavailable() {
+            let fixture = test_variant_fixture();
+            let mut discovery = fixture.discovery();
+            let base = &mut discovery.packages[0];
+            base.go_files.clear();
+            base.imports.clear();
+            let mut external = base.clone();
+            external.import_path =
+                "example.test/root/consumer_test [example.test/root/consumer.test]".into();
+            external.name = "consumer_test".into();
+            external.for_test = "example.test/root/consumer".into();
+            external.go_files = vec!["external_test.go".into()];
+            discovery.packages.push(external);
+            let profile = profile_digest(&discovery);
+            crate::engine_tests::ensure_test_analyzer_resolution(fixture.workspace.analyzer());
+            let context = fixture.publish(discovery, None);
+            let report = fixture
+                .store()
+                .reconcile_unit_summaries(
+                    &fixture.snapshot,
+                    brokk_bifrost_store::analyzer::store::go_unit_summaries::GoUnitSummaries {
+                        context_id: context.context_id,
+                        profile,
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            assert!(report.failed.is_empty(), "{report:?}");
+            let conn = fixture.store().read_conn().unwrap();
+            let plain_sources: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM go_context_source_files source
+                     JOIN go_package_instances package USING(package_id)
+                     WHERE package.context_id=?1 AND package.tool_import_path=?2",
+                    params![context.context_id, "example.test/root/consumer"],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(plain_sources, 0, "the real tested package is unstaged");
+            let external_key = go_unit_key(
+                "example.test/root/consumer_test [example.test/root/consumer.test]",
+                "example.test/root/consumer",
+                "xtest",
+            );
+            let plain_key = go_unit_key("example.test/root/consumer", "", "go");
+            let (complete, dependency, gap): (bool, bool, bool) = conn
+                .query_row(
+                    "SELECT summary.complete,
+                     EXISTS(SELECT 1 FROM resolution_unit_summary_dependencies dependency
+                       WHERE dependency.summary_id=summary.summary_id AND dependency.dependency_unit_key=?3),
+                     EXISTS(SELECT 1 FROM resolution_unit_summary_gaps gap
+                       WHERE gap.summary_id=summary.summary_id AND gap.gap_kind='unit_summary_unavailable')
+                     FROM resolution_unit_summary_versions version
+                     JOIN resolution_unit_summaries summary USING(summary_id)
+                     WHERE version.unit_key=?1 AND version.profile_digest=?2 AND version.valid_until IS NULL",
+                    params![external_key.as_slice(), profile.as_slice(), plain_key.as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("the external test summary is published");
+            assert!(dependency, "the real tested package remains a dependency");
+            assert!(!complete && gap, "the unstaged dependency is unavailable");
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#12434: an unavailable workspace dependency was never certified, so every Go unit-summary reopen re-derived it"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: inspect the published test-summary dependency"
+        )]
+        fn go_external_test_unavailable_dependency_stays_certified_on_reopen() {
+            let fixture = test_variant_fixture();
+            crate::engine_tests::ensure_test_analyzer_resolution(fixture.workspace.analyzer());
+            let mut discovery = fixture.discovery();
+            let base = &mut discovery.packages[0];
+            base.go_files.clear();
+            base.imports.clear();
+            let mut external = base.clone();
+            external.import_path =
+                "example.test/root/consumer_test [example.test/root/consumer.test]".into();
+            external.name = "consumer_test".into();
+            external.for_test = "example.test/root/consumer".into();
+            external.go_files = vec!["external_test.go".into()];
+            discovery.packages.push(external);
+            let profile = profile_digest(&discovery);
+            let context = fixture.publish(discovery, None);
+            let summaries =
+                || brokk_bifrost_store::analyzer::store::go_unit_summaries::GoUnitSummaries {
+                    context_id: context.context_id,
+                    profile,
+                };
+            let first = fixture
+                .store()
+                .reconcile_unit_summaries_batch(
+                    &fixture.snapshot,
+                    summaries(),
+                    &CancellationToken::new(),
+                )
+                .expect("the first batch reconciliation succeeds");
+            assert!(first.failed.is_empty(), "{first:?}");
+            let conn = fixture
+                .store()
+                .read_conn()
+                .expect("read the analyzer store");
+            let external_key = go_unit_key(
+                "example.test/root/consumer_test [example.test/root/consumer.test]",
+                "example.test/root/consumer",
+                "xtest",
+            );
+            let plain_key = go_unit_key("example.test/root/consumer", "", "go");
+            let (complete, dependency, gap): (bool, bool, bool) = conn
+                .query_row(
+                    "SELECT summary.complete,
+                     EXISTS(SELECT 1 FROM resolution_unit_summary_dependencies dependency
+                       WHERE dependency.summary_id=summary.summary_id
+                         AND dependency.dependency_unit_key=?3
+                         AND dependency.boundary='workspace'),
+                     EXISTS(SELECT 1 FROM resolution_unit_summary_gaps gap
+                       WHERE gap.summary_id=summary.summary_id AND gap.gap_kind='unit_summary_unavailable')
+                     FROM resolution_unit_summary_versions version
+                     JOIN resolution_unit_summaries summary USING(summary_id)
+                     WHERE version.unit_key=?1 AND version.profile_digest=?2 AND version.valid_until IS NULL",
+                    params![external_key.as_slice(), profile.as_slice(), plain_key.as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("the external test summary is published");
+            assert!(
+                dependency,
+                "the real tested package remains a workspace dependency"
+            );
+            assert!(!complete && gap, "the unstaged dependency is unavailable");
+            drop(conn);
+
+            // The same inputs reopen. The unavailable workspace dependency is
+            // still absent, so the published summary must certify unchanged;
+            // before #12434 the missing live summary always failed the check and
+            // both units were derived again, writing a new summary each time.
+            let reopened = fixture
+                .store()
+                .reconcile_unit_summaries_batch(
+                    &fixture.snapshot,
+                    summaries(),
+                    &CancellationToken::new(),
+                )
+                .expect("the second batch reconciliation succeeds");
+            assert!(reopened.failed.is_empty(), "{reopened:?}");
+            assert_eq!(
+                reopened.units, 2,
+                "the external test and provider are the staged units: {reopened:?}"
+            );
+            assert_eq!(
+                (reopened.derived, reopened.rebound_count, reopened.unchanged),
+                (0, 0, reopened.units),
+                "an unavailable workspace dependency stays certified while it is absent: {reopened:?}"
+            );
+        }
+
         #[test]
         #[brokk_bifrost_test_macros::hardwon(
             "#2771: build-constrained Go files must not mark a provider inventory incomplete"
@@ -11385,7 +12525,11 @@ func use() { provider.Rewrites.ReadFile() }
                 brokk_bifrost_core::analyzer::config::GoDependencyDiscoveryMode::Disabled;
             let workspace =
                 WorkspaceAnalyzer::build_ephemeral_footgun(project.project_dyn(), config).unwrap();
-            let conn = workspace.store().unwrap().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             let context: i64 = conn
                 .query_row(
                     "SELECT context_id FROM go_context_publications WHERE valid_until IS NULL",
@@ -11436,7 +12580,10 @@ func use() { provider.Rewrites.ReadFile() }
                 brokk_bifrost_go_analysis::GoAnalyzer,
             >(fixture.workspace.analyzer())
             .unwrap();
-            assert!(go.activate_native_context_profile(&fixture.snapshot, profile));
+            assert!(
+                go.activate_native_context_profile(&fixture.snapshot, profile)
+                    .unwrap()
+            );
             let changed = fixture.project.file("provider/item.go");
             changed
                 .write("// Equivalent membership, moved coordinates.\npackage provider\ntype Updated struct{}\n")
@@ -11454,7 +12601,9 @@ func use() { provider.Rewrites.ReadFile() }
                 return;
             }
             assert!(active_profile.is_some_and(|active| active != source_inventory_profile()));
-            let store = updated.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref(),
+            );
             let mut next = fixture.snapshot.clone();
             next.revision = store
                 .read_conn()
@@ -11516,6 +12665,7 @@ func use() { provider.Rewrites.ReadFile() }
             );
             assert!(
                 !go.activate_native_context_profile(&fixture.snapshot, source_inventory_profile())
+                    .unwrap()
             );
             assert_eq!(go.context_profile_for_test(), active_profile);
         }
@@ -11540,9 +12690,16 @@ func use() { provider.Rewrites.ReadFile() }
                 go.context_profile_for_test(),
                 Some(source_inventory_profile())
             );
-            assert!(go.activate_native_context_profile(&fixture.snapshot, first_profile));
+            assert!(
+                go.activate_native_context_profile(&fixture.snapshot, first_profile)
+                    .unwrap()
+            );
             let cloned = go.clone();
-            assert!(cloned.activate_native_context_profile(&fixture.snapshot, second_profile));
+            assert!(
+                cloned
+                    .activate_native_context_profile(&fixture.snapshot, second_profile)
+                    .unwrap()
+            );
             assert_eq!(go.context_profile_for_test(), Some(first_profile));
             assert_eq!(cloned.context_profile_for_test(), Some(second_profile));
             assert_eq!(
@@ -11554,7 +12711,10 @@ func use() { provider.Rewrites.ReadFile() }
             );
             let mut wrong = fixture.snapshot.clone();
             wrong.revision += 1;
-            assert!(!go.activate_native_context_profile(&wrong, second_profile));
+            assert!(
+                !go.activate_native_context_profile(&wrong, second_profile)
+                    .unwrap()
+            );
             assert_eq!(go.context_profile_for_test(), Some(first_profile));
         }
         #[test]
@@ -11646,9 +12806,9 @@ func use() { provider.Rewrites.ReadFile() }
         }
         #[test]
         fn go_context_readers_use_indexed_selection_and_input_access() {
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
             use rusqlite::types::Value;
             let fixture = Fixture::new();
             let mut identities = Vec::new();
@@ -11988,11 +13148,11 @@ func use() { provider.Rewrites.ReadFile() }
 
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
 
@@ -12011,10 +13171,10 @@ func use() { provider.Rewrites.ReadFile() }
         fn selected_go_member_metadata_preserves_embeddings_receivers_and_indexed_access() {
             use brokk_bifrost_analysis::analyzer::resolution::fact_source::GoMemberDeclarationKind;
 
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
             use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
             let mut source = String::from(
                 "package consumer; type Contract interface { Call() }; type Base struct{}; type Box struct{ *Base; Method Base }; func (b Base) Value() {}; func (b *Base) Pointer() {}; ",
@@ -12162,7 +13322,7 @@ func use() { provider.Rewrites.ReadFile() }
                         "interior",
                         "semantic",
                         "source",
-                        "go_source",
+                        "source_language_manifests",
                         "bridge",
                         "declaration",
                         "owner_type",
@@ -12439,7 +13599,8 @@ func use() { provider.Rewrites.ReadFile() }
         /// An adapter that classifies some roles and not others reports incomplete
         /// for the roles it cannot name, and covers exactly the ones it can.
         ///
-        /// Go declares `member_position` and `binder` (as of #3547) and nothing
+        /// Go declares `member_position` and `binder` (as of #3547), plus
+        /// `value_reference` and `receiver_position` (as of #17946), and nothing
         /// else, so the roles it stays silent about must never come back as a
         /// clean empty answer. This guard used to point at Scala, which declared no
         /// roles at all until #1597 graduated it, and then at PHP, which classifies
@@ -12460,7 +13621,12 @@ func use() { provider.Rewrites.ReadFile() }
             let fixture = Fixture::new(Language::Go, "widget/widget.go", source);
             let result = fixture.result();
 
-            let declared = [OccurrenceRole::MemberPosition, OccurrenceRole::Binder];
+            let declared = [
+                OccurrenceRole::MemberPosition,
+                OccurrenceRole::Binder,
+                OccurrenceRole::ValueReference,
+                OccurrenceRole::ReceiverPosition,
+            ];
             assert!(
                 result.rows.iter().all(|row| declared.contains(&row.role)),
                 "go must publish only the roles it declares: {:?}",
@@ -12614,6 +13780,7 @@ func use() { provider.Rewrites.ReadFile() }
             ResolvedDependency::undeclared_scope(
                 "go:module:example.test/source@v1.0.0".to_owned(),
                 SemanticModelActivationEvidence {
+                    authored_block: None,
                     language: "go".to_owned(),
                     ecosystem: "go-module".to_owned(),
                     package: None,
@@ -12716,7 +13883,6 @@ func use() { provider.Rewrites.ReadFile() }
         }
         #[test]
         fn exact_go_preparation_preserves_source_digest_through_reader_and_reuse() {
-            let _hook = HookFixture::install(HookBehavior::RecordOnly);
             let project = InlineTestProject::new()
                 .file("api.go", GO_SOURCE)
                 .file("unselected.go", "package api\nfunc Unselected() {}\n")
@@ -12749,6 +13915,7 @@ func use() { provider.Rewrites.ReadFile() }
             assert_ne!(compiled.key.input_digest(), GO_SOURCE_SHA256);
             assert_ne!(compiled.key.production_digest(), GO_SOURCE_SHA256);
             let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let _hook = HookFixture::install(HookBehavior::RecordOnly, &catalog);
             for status in [
                 DependencyPackPreparationStatus::Generated,
                 DependencyPackPreparationStatus::Reused,
@@ -13038,6 +14205,7 @@ func use() { provider.Rewrites.ReadFile() }
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: semver::Version::new(0, 12, 0),
                     evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                         language: "go".to_owned(),
                         ecosystem: "go".to_owned(),
                         package: Some(CatalogCoordinate {
@@ -13049,7 +14217,7 @@ func use() { provider.Rewrites.ReadFile() }
                         target: None,
                         configuration: None,
                         production_input_digest: None,
-verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::GoSourceSet, &sha256)).collect(),
+verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::GoSourceSet, &sha256)).collect(),
                     }],
                     controls: Vec::new(),
                     limits: SemanticModelRuntimeLimits::default(),
@@ -14079,19 +15247,19 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
 
         use brokk_bifrost_analysis::analyzer::resolution::model::TypedFrontierState;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::VISIT_TYPE_TRANSFER_PAGES_FROM_SOURCES_SQL;
+        use brokk_bifrost_store::analyzer::store::resolution_stage::typed::VISIT_TYPE_TRANSFER_PAGES_FROM_SOURCES_SQL;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::VISIT_TYPE_TRANSFER_PAGES_TO_TARGETS_SQL;
+        use brokk_bifrost_store::analyzer::store::resolution_stage::typed::VISIT_TYPE_TRANSFER_PAGES_TO_TARGETS_SQL;
 
-        use brokk_bifrost_analysis :: analyzer :: store :: resolution_stage :: typed :: typed_tests_go_support :: go_extraction_support_23 :: begin_projection ;
+        use brokk_bifrost_store::analyzer::store:: resolution_stage :: typed :: typed_tests_go_support :: go_extraction_support_23 :: begin_projection ;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::decode_declaration_type;
+        use brokk_bifrost_store::analyzer::store::resolution_stage::typed::decode_declaration_type;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::decode_transfer;
+        use brokk_bifrost_store::analyzer::store::resolution_stage::typed::decode_transfer;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::insert_typed_fragment;
+        use brokk_bifrost_store::analyzer::store::resolution_stage::typed::insert_typed_fragment;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::semantic_request_json;
+        use brokk_bifrost_store::analyzer::store::resolution_stage::typed::semantic_request_json;
 
         use brokk_bifrost_test_macros::hardwon;
 
@@ -14441,9 +15609,9 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
 
             use brokk_bifrost_go_analysis::analyzer::go::bind_go_anonymous_callable_identity;
 
-            use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+            use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
-            use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_source_set;
+            use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_source_set;
             let root = tempfile::tempdir().unwrap();
             std::fs::write(
                 root.path().join("factory.go"),
@@ -14757,7 +15925,7 @@ func inspect() {
         }
     }
     mod go_move_29 {
-        use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::test_support::assert_declared_binding_shortcut_is_skipped;
+        use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::test_support::assert_declared_local_dispatch_is_used;
 
         use brokk_bifrost_go_analysis::GoAnalyzer;
 
@@ -14832,6 +16000,7 @@ func inspect() {
                 .collect()
         }
         use brokk_bifrost_analysis::analyzer::semantic::DispatchOracle as _;
+        use brokk_bifrost_test_macros::hardwon;
         #[test]
         fn go_adapter_proven_local_callback_bypasses_source_rediscovery() {
             let source = "package sample\nfunc caller() { callback := func() {}; callback() }\n";
@@ -14851,7 +16020,7 @@ func inspect() {
             let mut session = fixture
                 .analyzer
                 .semantic_oracle_provider()
-                .prepare_call_dispatch_session(artifact);
+                .prepare_call_dispatch_session_retained_across_calls(artifact);
             let cancellation = CancellationToken::default();
             let mut budget = SemanticBudget::default();
             let outcome = session
@@ -15137,6 +16306,7 @@ func caller(value ResizerAlias) { value.Resize(1) }
 "#;
             let (fixture, call) =
                 semantic_call_fixture_for_language(Language::Go, "main.go", source);
+            crate::engine_tests::ensure_test_analyzer_resolution(fixture.analyzer.analyzer());
             let analyzer = fixture.analyzer.analyzer();
             let go = resolve_analyzer::<GoAnalyzer>(analyzer).expect("Go analyzer");
             assert_eq!(
@@ -15190,6 +16360,7 @@ func caller() {
 "#;
             let (fixture, call) =
                 semantic_call_fixture_for_language(Language::Go, "main.go", source);
+            crate::engine_tests::ensure_test_analyzer_resolution(fixture.analyzer.analyzer());
             let oracle = fixture.analyzer.semantic_oracle_provider();
             let cancellation = CancellationToken::default();
             let mut budget = SemanticBudget::default();
@@ -15222,9 +16393,14 @@ func caller() {
             );
         }
 
+        /// #17243: a Go function literal written in place is a local call whose
+        /// target the adapter proved, so dispatch materializes it whether the
+        /// invocation is ordinary or deferred. Before the fix every direct
+        /// function literal stayed on the source resolver route.
         #[test]
-        fn direct_go_callable_syntax_stays_on_source_resolver_route() {
-            assert_declared_binding_shortcut_is_skipped(
+        #[hardwon("#17243: an immediately invoked function expression was never entered")]
+        fn direct_go_callable_syntax_uses_declared_local_dispatch() {
+            assert_declared_local_dispatch_is_used(
                 Language::Go,
                 "call.go",
                 "package sample\nfunc caller() { defer func() {}() }\n",

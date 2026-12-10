@@ -21,15 +21,47 @@ pub(crate) struct SelectedInputs {
     files: Arc<BTreeSet<ProjectFile>>,
     file_set_digest: [u8; 32],
     omissions_digest: [u8; 32],
+    omissions: Arc<Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>>,
     manifests: BTreeMap<PathBuf, ManifestCapture>,
+    /// The first manifest the listing names that the disk could not give: gone,
+    /// replaced by a directory or a link that leaves the workspace, or
+    /// unreadable. Only a listing from an earlier `update_paths` can name a
+    /// file that is gone, so a retained listing treats this as membership drift.
+    unreadable_listed_manifest: Option<PathBuf>,
+    /// What a retained listing cannot say about the disk of the capture, taken
+    /// at capture and compared again at validation: see [`RetainedChecks`].
+    retained_checks: Option<RetainedChecks>,
+}
+
+/// The classifications a retained listing needs fresh from the disk. A walk
+/// makes them as it lists; a listing from an earlier `update_paths` does not,
+/// so the capture takes them and validation takes them again. A difference
+/// is membership drift that only `update_paths` can clear.
+#[derive(Debug)]
+struct RetainedChecks {
+    /// The manifests the symlink classification covers: those readable at
+    /// capture, before any is excluded from the selection.
+    covered: Vec<PathBuf>,
+    /// Each manifest, and each directory above one, that is now a symbolic
+    /// link, as the omission a walk would report for it.
+    symlinks: Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>,
+    /// Local parent poms on disk that the listing lacks.
+    unlisted_parents: Vec<PathBuf>,
+}
+
+impl RetainedChecks {
+    fn same_as(&self, other: &Self) -> bool {
+        omissions_digest(&self.symlinks) == omissions_digest(&other.symlinks)
+            && self.unlisted_parents == other.unlisted_parents
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brokk_bifrost_core::analyzer::project::{
-        FilesystemProject, OverlayProject, WorkspaceFileListingCache,
-    };
+    use brokk_bifrost_core::analyzer::project::{FilesystemProject, WorkspaceFileListingCache};
+    #[cfg(unix)]
+    use brokk_bifrost_test_macros::hardwon;
     use std::fs;
     use tempfile::TempDir;
 
@@ -52,6 +84,8 @@ mod tests {
         let past_bound = vec![b'a'; MAX_BUILD_METADATA_BYTES + 1];
         for (name, bytes) in [
             ("nested/pom.xml", b"small".as_slice()),
+            ("build.sbt", b"scalaVersion := \"2.13.16\"".as_slice()),
+            ("scala.sbt", b"scalaVersion := \"2.13.16\"".as_slice()),
             ("bound/pom.xml", at_bound.as_slice()),
             ("oversized/pom.xml", past_bound.as_slice()),
             ("invalid/pom.xml", b"\xffbad".as_slice()),
@@ -67,6 +101,8 @@ mod tests {
         let selected = capture(project.as_ref()).unwrap();
         for name in [
             "nested/pom.xml",
+            "build.sbt",
+            "scala.sbt",
             "bound/pom.xml",
             "oversized/pom.xml",
             "invalid/pom.xml",
@@ -88,13 +124,14 @@ mod tests {
                 .contains_key(std::path::Path::new("buildSrc/build/libs/plugin.jar"))
         );
         assert!(selected.validate(project.as_ref()).is_ok());
-        let overlay = OverlayProject::new(project.clone());
-        assert!(overlay.set(temp.path().join("pom.xml"), "overlay".to_owned()));
-        let selected = capture(&overlay).unwrap();
+        // Changed manifest bytes are captured from the project's live read,
+        // not from the initial listing snapshot.
+        fs::write(temp.path().join("pom.xml"), "changed").unwrap();
+        let selected = capture(project.as_ref()).unwrap();
         let file = ProjectFile::new(project.root().to_path_buf(), "pom.xml");
         assert_eq!(
             selected.bounded_source(&file, MAX_BUILD_METADATA_BYTES),
-            overlay
+            project
                 .read_source_limited(&file, MAX_BUILD_METADATA_BYTES)
                 .unwrap()
         );
@@ -135,6 +172,25 @@ mod tests {
             matches!(selected.validate(project.as_ref()), Err(CaptureDrift::Absence(path)) if path == std::path::Path::new("settings.xml"))
         );
     }
+
+    /// A symlink is an omission, not a listed file. Capture stores walk 1's
+    /// omission digest; validation must see the link that appears afterwards.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#16262: validate_scope compared walk 1's omissions with themselves")]
+    fn validation_reports_symlink_omission_drift() {
+        let (temp, project) = setup();
+        let selected = capture(project.as_ref()).unwrap();
+        assert!(selected.validate(project.as_ref()).is_ok());
+        std::os::unix::fs::symlink("pom.xml", temp.path().join("linked.xml")).unwrap();
+        assert!(
+            matches!(
+                selected.validate(project.as_ref()),
+                Err(CaptureDrift::FileSet(path)) if path == std::path::Path::new(".")
+            ),
+            "a symlink created after capture must change the omission digest"
+        );
+    }
 }
 
 /// One manifest as discovery's bounded read sees it.
@@ -144,6 +200,8 @@ pub(crate) enum ManifestCapture {
     /// Oversized, binary or unreadable: discovery's bounded read answers
     /// nothing for it, and the selection records it as a partial manifest.
     Unread,
+    /// A deterministic bounded/content rejection, rather than an I/O failure.
+    BoundedOut,
     Absent,
 }
 
@@ -151,9 +209,24 @@ pub(crate) enum ManifestCapture {
 /// oversized or unreadable one as unread, so a read error is that answer
 /// rather than a capture failure. Only the bounded bytes are retained.
 fn read_manifest(project: &dyn Project, file: &ProjectFile) -> ManifestCapture {
-    match project.read_source_snapshot_limited(file, MAX_BUILD_METADATA_BYTES) {
+    use brokk_bifrost_analysis::analyzer::store::workspace_inputs::metadata_project;
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    let provider = metadata_project(project, file.rel_path());
+    let (admitted, kind) = provider.lookup_literal(file.rel_path());
+    let Some(admitted) = admitted.filter(|_| kind == WorkspacePathKind::File) else {
+        return ManifestCapture::Unread;
+    };
+    match provider.read_source_snapshot_limited(&admitted, MAX_BUILD_METADATA_BYTES) {
         Ok(Some(snapshot)) => ManifestCapture::Present(snapshot),
-        Ok(None) | Err(_) => ManifestCapture::Unread,
+        Ok(None) => ManifestCapture::BoundedOut,
+        Err(error)
+            if error.get_ref().is_some_and(|cause| {
+                cause.is::<brokk_bifrost_core::analyzer::project::BinarySourceRejection>()
+            }) =>
+        {
+            ManifestCapture::BoundedOut
+        }
+        Err(_) => ManifestCapture::Unread,
     }
 }
 
@@ -162,6 +235,9 @@ pub(crate) enum CaptureDrift {
     FileSet(PathBuf),
     Manifest(PathBuf),
     Absence(PathBuf),
+    /// A retained listing's classifications no longer hold (see
+    /// [`RetainedChecks`]); only `update_paths` refreshes the listing.
+    Membership(PathBuf),
     Read(PathBuf, io::Error),
 }
 
@@ -209,10 +285,15 @@ pub(crate) fn capture_listing(
 ) -> SelectedInputs {
     scope.capture_boundary(|| {
         let project = scope.project;
-        let (files, omissions) = listing;
+        let (files, omissions, _) = listing.into_parts();
         let mut manifests = BTreeMap::new();
+        let mut unreadable_listed_manifest = None;
         for file in files.iter().filter(|file| is_discovery_manifest(file)) {
-            manifests.insert(file.rel_path().to_path_buf(), read_manifest(project, file));
+            let capture = read_manifest(project, file);
+            if matches!(capture, ManifestCapture::Unread) && unreadable_listed_manifest.is_none() {
+                unreadable_listed_manifest = Some(file.rel_path().to_path_buf());
+            }
+            manifests.insert(file.rel_path().to_path_buf(), capture);
         }
         for path in [
             "pom.xml",
@@ -235,21 +316,104 @@ pub(crate) fn capture_listing(
                 project.root().to_path_buf(),
                 path.clone(),
             )) {
-                manifests.insert(path, ManifestCapture::Absent);
+                use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+                let provider =
+                    brokk_bifrost_analysis::analyzer::store::workspace_inputs::metadata_project(
+                        project, &path,
+                    );
+                let (file, kind) = provider.lookup_literal(&path);
+                let capture = match (file, kind) {
+                    (Some(file), WorkspacePathKind::File) => read_manifest(project, &file),
+                    (None, WorkspacePathKind::Absent) => ManifestCapture::Absent,
+                    _ => ManifestCapture::Unread,
+                };
+                manifests.insert(path, capture);
             }
         }
         SelectedInputs {
             file_set_digest: digest(&files),
             omissions_digest: omissions_digest(&omissions),
+            omissions,
             files,
             manifests,
+            unreadable_listed_manifest,
+            retained_checks: None,
         }
     })
+}
+
+/// For each manifest path, the omission a walk reports for it when it, or a
+/// directory above it, is a symbolic link (the outermost link is reported) or
+/// cannot be classified, and the manifests so classified, which a walk does not
+/// list. Each component is an lstat beneath the workspace root, never followed.
+fn classify_manifest_paths(
+    project: &dyn Project,
+    paths: &[PathBuf],
+) -> (
+    Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>,
+    BTreeSet<PathBuf>,
+) {
+    use brokk_bifrost_core::analyzer::project::{
+        WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    let mut classified = BTreeMap::<PathBuf, Option<WorkspaceFileOmissionReason>>::new();
+    let mut excluded = BTreeSet::new();
+    for path in paths {
+        // Root first: a link above the manifest hides it from a walk.
+        let mut prefix = PathBuf::new();
+        let components = path.components().collect::<Vec<_>>();
+        for (index, component) in components.iter().enumerate() {
+            prefix.push(component);
+            let last = index + 1 == components.len();
+            let reason = classified.entry(prefix.clone()).or_insert_with(|| {
+                match project.entry_is_symlink(&prefix) {
+                    Ok(true) if last => Some(WorkspaceFileOmissionReason::Symlink),
+                    Ok(true) => Some(WorkspaceFileOmissionReason::SymlinkToDirectory),
+                    Ok(false) => None,
+                    Err(_) => Some(WorkspaceFileOmissionReason::Unknown),
+                }
+            });
+            if reason.is_some() {
+                excluded.insert(path.clone());
+                break;
+            }
+        }
+    }
+    let omissions = classified
+        .into_iter()
+        .filter_map(|(path, reason)| {
+            Some(WorkspaceFileOmission {
+                link_target: None,
+                path,
+                reason: reason?,
+                bounded: None,
+            })
+        })
+        .collect();
+    (omissions, excluded)
 }
 
 impl super::dependency_discovery::DiscoveryInputs for SelectedInputs {
     fn files(&self) -> io::Result<Arc<BTreeSet<ProjectFile>>> {
         self.files()
+    }
+
+    fn files_with_omissions(
+        &self,
+    ) -> io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing> {
+        let omissions = if let Some(checks) = &self.retained_checks {
+            let mut omissions = (*self.omissions).clone();
+            omissions.extend(checks.symlinks.iter().cloned());
+            Arc::new(omissions)
+        } else {
+            Arc::clone(&self.omissions)
+        };
+        Ok(
+            brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                Arc::clone(&self.files),
+                omissions,
+            ),
+        )
     }
 
     fn bounded_source(&self, file: &ProjectFile, max_bytes: usize) -> Option<String> {
@@ -275,8 +439,117 @@ impl SelectedInputs {
         );
         match captured? {
             ManifestCapture::Present(snapshot) => Some(snapshot.source().to_owned()),
-            ManifestCapture::Unread | ManifestCapture::Absent => None,
+            ManifestCapture::Unread | ManifestCapture::BoundedOut | ManifestCapture::Absent => None,
         }
+    }
+
+    /// The first manifest the captured listing names that was unreadable at
+    /// capture; see [`SelectedInputs::unreadable_listed_manifest`].
+    pub(crate) fn unreadable_listed_manifest(&self) -> Option<&std::path::Path> {
+        self.unreadable_listed_manifest.as_deref()
+    }
+
+    /// Take, for a retained listing, the classifications a walk would have
+    /// made (see [`RetainedChecks`]), so validation can compare them. A
+    /// manifest that is now a link, or lies under one, or that this view cannot
+    /// classify, is removed from the captured files and manifests exactly as a
+    /// walk would not list it, so the selection never resolves dependencies
+    /// from it (a link may name another pom). Its omission stays recorded, so
+    /// the selection is incomplete. An unclassifiable entry is excluded and
+    /// reported as an `Unknown` omission, as a walk reports an entry it cannot
+    /// read: it is not listed and could hide a manifest.
+    pub(crate) fn record_retained_checks(&mut self, project: &dyn Project) {
+        let covered = self
+            .manifests
+            .iter()
+            .filter(|(_, capture)| matches!(capture, ManifestCapture::Present(_)))
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        let (symlinks, excluded) = classify_manifest_paths(project, &covered);
+        if !excluded.is_empty() {
+            let mut files = (*self.files).clone();
+            for path in &excluded {
+                files.remove(&ProjectFile::new(
+                    project.root().to_path_buf(),
+                    path.clone(),
+                ));
+                self.manifests.remove(path);
+            }
+            self.files = Arc::new(files);
+        }
+        self.retained_checks = Some(RetainedChecks {
+            covered,
+            symlinks,
+            unlisted_parents: self.unlisted_local_parent_poms(project),
+        });
+    }
+
+    /// The omissions the capture's retained checks found, which could hide a
+    /// manifest, and the unlisted local parents: paths that make the selection
+    /// incomplete. Empty when the capture took no retained checks.
+    pub(crate) fn retained_check_paths(&self) -> Vec<PathBuf> {
+        let Some(checks) = &self.retained_checks else {
+            return Vec::new();
+        };
+        checks
+            .symlinks
+            .iter()
+            .filter(|omission| super::dependency_discovery::omission_could_hide_manifest(omission))
+            .map(|omission| omission.path.clone())
+            .chain(checks.unlisted_parents.iter().cloned())
+            .collect()
+    }
+
+    fn retained_checks_now(&self, project: &dyn Project, taken: &RetainedChecks) -> RetainedChecks {
+        RetainedChecks {
+            covered: taken.covered.clone(),
+            symlinks: classify_manifest_paths(project, &taken.covered).0,
+            unlisted_parents: self.unlisted_local_parent_poms(project),
+        }
+    }
+
+    /// The local parent poms that the captured poms name through their
+    /// `<relativePath>`, that are a file on disk but absent from the captured
+    /// listing. The listing came from an earlier `update_paths`, so such a
+    /// parent was created since: the selection read the child without the
+    /// parent's properties and managed versions.
+    fn unlisted_local_parent_poms(&self, project: &dyn Project) -> Vec<PathBuf> {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let sources = self
+            .files
+            .iter()
+            .filter(|file| super::dependency_discovery::is_maven_pom(file))
+            .filter_map(|file| {
+                self.bounded_source(file, MAX_BUILD_METADATA_BYTES)
+                    .map(|source| (file.rel_path().to_path_buf(), source))
+            })
+            .collect::<Vec<_>>();
+        let inputs = sources
+            .iter()
+            .map(|(path, source)| super::dependency_evidence::Input {
+                path,
+                source,
+                digest: None,
+            })
+            .collect::<Vec<_>>();
+        let listed = |path: &std::path::Path| {
+            self.files
+                .contains(&ProjectFile::new(project.root().to_path_buf(), path))
+        };
+        let mut candidates = super::dependency_evidence::local_parent_pom_paths(&inputs);
+        candidates.sort();
+        candidates.dedup();
+        candidates
+            .into_iter()
+            .filter(|path| !listed(path))
+            .filter(|path| {
+                let provider =
+                    brokk_bifrost_analysis::analyzer::store::workspace_inputs::metadata_project(
+                        project, path,
+                    );
+                provider.lookup_literal(path).1 == WorkspacePathKind::File
+            })
+            .collect()
     }
 
     pub(crate) fn validate_scope(
@@ -285,23 +558,45 @@ impl SelectedInputs {
     ) -> Result<(), CaptureDrift> {
         scope.capture_boundary(|| {
             let project = scope.project;
-            let (current, omissions) = scope
-                .authoritative_listing()
-                .map_err(|error| CaptureDrift::Read(PathBuf::from("."), error))?;
-            for (path, capture) in &self.manifests {
-                if matches!(capture, ManifestCapture::Absent)
-                    && current.iter().any(|file| file.rel_path() == path)
-                {
-                    return Err(CaptureDrift::Absence(path.clone()));
+            if let Some(taken) = &self.retained_checks {
+                let now = self.retained_checks_now(project, taken);
+                if !taken.same_as(&now) {
+                    return Err(CaptureDrift::Membership(PathBuf::from(".")));
                 }
             }
-            if digest(&current) != self.file_set_digest
-                || omissions_digest(&omissions) != self.omissions_digest
-            {
-                return Err(CaptureDrift::FileSet(PathBuf::from(".")));
+            // A retained listing is the capture's own pair, so a file set or
+            // omission comparison would compare it with itself. Manifest
+            // content and the absence of the probed names still come from the
+            // disk, below.
+            if !scope.reads_retained_listing() {
+                let (current, omissions, _) = scope
+                    .authoritative_listing()
+                    .map_err(|error| CaptureDrift::Read(PathBuf::from("."), error))?
+                    .into_parts();
+                for (path, capture) in &self.manifests {
+                    if matches!(capture, ManifestCapture::Absent)
+                        && current.iter().any(|file| file.rel_path() == path)
+                    {
+                        return Err(CaptureDrift::Absence(path.clone()));
+                    }
+                }
+                if digest(&current) != self.file_set_digest
+                    || omissions_digest(&omissions) != self.omissions_digest
+                {
+                    return Err(CaptureDrift::FileSet(PathBuf::from(".")));
+                }
             }
             for (path, capture) in &self.manifests {
                 if matches!(capture, ManifestCapture::Absent) {
+                    let provider =
+                        brokk_bifrost_analysis::analyzer::store::workspace_inputs::metadata_project(
+                            project, path,
+                        );
+                    if provider.lookup_literal(path).1
+                        != brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Absent
+                    {
+                        return Err(CaptureDrift::Absence(path.clone()));
+                    }
                     continue;
                 }
                 let file = ProjectFile::new(project.root().to_path_buf(), path.clone());
@@ -309,7 +604,14 @@ impl SelectedInputs {
                     (ManifestCapture::Present(captured), ManifestCapture::Present(current)) => {
                         captured.oid() == current.oid()
                     }
-                    (ManifestCapture::Unread, ManifestCapture::Unread) => true,
+                    (ManifestCapture::BoundedOut, ManifestCapture::BoundedOut) => true,
+                    // A retained listing's manifest that was gone at capture
+                    // and still is: the capture refused it before selection
+                    // when the selection reads manifests, so it reaches here
+                    // only when none is read, and nothing depends on it.
+                    (ManifestCapture::Unread, ManifestCapture::Unread) => {
+                        scope.reads_retained_listing() && self.files.contains(&file)
+                    }
                     _ => false,
                 };
                 if !unchanged {

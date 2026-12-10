@@ -47,7 +47,6 @@ pub fn exact_rust_source(
         lines,
         crate::analyzer::LanguageDialect::Standard(Language::Rust),
         PreparedSourceOrigin::Disk,
-        None,
     ));
     build_prepared_source(prepared, None, cancellation)
 }

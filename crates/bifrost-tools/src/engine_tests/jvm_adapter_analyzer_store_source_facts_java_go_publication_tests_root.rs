@@ -16,7 +16,7 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
 
@@ -103,7 +103,8 @@ class Container {
 
         let oid = oid_for(source.as_bytes());
         let store_path = fixture.root().join("java-shared-visibility.db");
-        let store = AnalyzerStore::open_persistent(&store_path).expect("open visibility store");
+        let store =
+            ConcreteAnalyzerStore::open_persistent(&store_path).expect("open visibility store");
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
@@ -113,7 +114,7 @@ class Container {
             .expect("publish shared producer output");
         drop(store);
         let reopened =
-            AnalyzerStore::open_persistent(&store_path).expect("reopen visibility store");
+            ConcreteAnalyzerStore::open_persistent(&store_path).expect("reopen visibility store");
         let hydrated = reopened
             .hydrate_file_states(
                 &[(file.clone(), oid)],
@@ -139,7 +140,7 @@ class Container {
             .build();
         let file = fixture.file("src/C.java");
         let state = Arc::new(parse_state(&JavaAdapter, &file));
-        let store = AnalyzerStore::open_ephemeral().expect("open publication store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("open publication store");
         let generation = store.current_generation("java").expect("Java generation");
         let assert_no_publication_rows = |oid| {
             assert_eq!(
@@ -180,7 +181,7 @@ class Container {
         };
 
         let cancelled_oid = oid_for(b"cancelled-java-publication");
-        let cancelled = AnalyzerStore::prepare_parsed_blob(
+        let cancelled = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(cancelled_oid, "java"),
             generation,
             &JavaAdapter,
@@ -189,11 +190,13 @@ class Container {
         .expect("prepare cancelled publication");
         let cancellation = CancellationToken::default();
         cancellation.cancel();
-        let (outcomes, _) = store.persist_prepared_blobs_with_cancellation(
-            vec![cancelled],
-            &cancellation,
-            PersistBatchTargets::PRODUCTION,
-        );
+        let (outcomes, _) = store
+            .persist_prepared_blobs_with_cancellation(
+                vec![cancelled],
+                &cancellation,
+                PersistBatchTargets::PRODUCTION,
+            )
+            .unwrap();
         assert!(outcomes[0].error.is_some());
         assert!(
             !store
@@ -221,7 +224,7 @@ class Container {
         );
 
         let failed_oid = oid_for(b"failed-java-publication");
-        let mut failed = AnalyzerStore::prepare_parsed_blob(
+        let mut failed = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(failed_oid, "java"),
             store
                 .current_generation("java")
@@ -230,9 +233,12 @@ class Container {
             Arc::clone(&state),
         )
         .expect("prepare failed publication");
-        failed.inject_invalid_range_for_test();
-        let (outcomes, _) =
-            store.persist_prepared_blobs(vec![failed], PersistBatchTargets::PRODUCTION);
+        failed =
+            brokk_bifrost_analysis::analyzer::store::inject_invalid_prepared_range_for_test(failed)
+                .unwrap();
+        let (outcomes, _) = store
+            .persist_prepared_blobs(vec![failed], PersistBatchTargets::PRODUCTION)
+            .unwrap();
         assert!(outcomes[0].error.is_some());
         assert!(
             !store
@@ -267,7 +273,7 @@ class Container {
         state.source_facts.as_mut().unwrap().go =
             Some(brokk_bifrost_core::analyzer::go_facts::GoSourceFacts::default());
         let oid = oid_for(state.source.as_bytes());
-        AnalyzerStore::prepare_parsed_blob(
+        ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
             brokk_bifrost_analysis::analyzer::store::GenerationId::BOOTSTRAP,
             &JavaAdapter,
@@ -284,16 +290,14 @@ class Container {
         prepare_empty_java_with_storage(None);
     }
     fn prepare_empty_java_with_storage(
-        storage: Option<
-            &'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage,
-        >,
+        storage: Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind>,
     ) {
         let fixture = InlineTestProject::with_language(Language::Java)
             .file("Empty.java", "// empty Java publication\n")
             .build();
         let state = parse_state(&JavaAdapter, &fixture.file("Empty.java"));
         let oid = oid_for(state.source.as_bytes());
-        AnalyzerStore::prepare_parsed_blob(
+        ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
             brokk_bifrost_analysis::analyzer::store::GenerationId::BOOTSTRAP,
             &SourceStorageFixtureAdapter(storage),

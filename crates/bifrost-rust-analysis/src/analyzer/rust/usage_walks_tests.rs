@@ -622,10 +622,11 @@ mod tests {
                 first_consumer = Some(evidence);
             }
             assert!(
-                receipt
-                    .stable_reasons()
-                    .iter()
-                    .any(|reason| matches!(reason, QueryReadIncomplete::SemanticEvidenceGap(_))),
+                receipt.stable_reasons().iter().any(|reason| matches!(
+                    reason,
+                    QueryReadIncomplete::SemanticEvidenceGap(_)
+                        | QueryReadIncomplete::RouteEvidenceGap(_)
+                )),
                 "{:?}",
                 receipt.stable_reasons()
             );
@@ -698,12 +699,15 @@ mod tests {
         assert!(scope.store_error().is_none(), "{:?}", scope.store_error());
         let selected = file(&analyzer, "assets/theme_preview.rs");
         let store = analyzer.analyzer_store();
-        store.reset_parsed_blob_point_contains_queries_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .reset_parsed_blob_point_contains_queries_for_test();
         for _ in 0..32 {
             assert!(walks.is_analyzed(&selected));
             assert!(!walks.is_analyzed(&fixture.file("assets/lib.rs")));
         }
-        let probes = store.parsed_blob_point_contains_queries_for_test();
+        let probes =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .parsed_blob_point_contains_queries_for_test();
         eprintln!("walker membership point queries: {probes}");
         assert_eq!(probes, 0, "membership must use the live selection");
     }
@@ -826,15 +830,16 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
         let consumer = file(&analyzer, "consumer.rs");
         let target = identity_named(&walks, &service, "Widget");
 
-        analyzer
-            .analyzer_store()
-            .with_unreadable_rust_identifier_occurrences_for_test(|| {
-                assert_eq!(
-                    walks.edges_binding_identity(&target).unwrap_err(),
-                    RustCargoRouteError::Unavailable,
-                    "an identifier inverse-read failure must be terminal"
-                );
-            });
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .with_unreadable_rust_identifier_occurrences_for_test(|| {
+            assert_eq!(
+                walks.edges_binding_identity(&target).unwrap_err(),
+                RustCargoRouteError::Unavailable,
+                "an identifier inverse-read failure must be terminal"
+            );
+        });
         assert!(
             analyzer_scope.store_error().is_some(),
             "the failed inverse read must remain visible at the query boundary"
@@ -929,8 +934,8 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
     fn unavailable_file_routes_replay_failure_without_publishing_closed_walks() {
         use brokk_bifrost_analysis::analyzer::ReadLedger;
         use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
         use brokk_bifrost_core::cancellation::CancellationToken;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
 
         let (_fixture, analyzer) = project(&[
             (
@@ -943,7 +948,7 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
         let root = file(&analyzer, "lib.rs");
         let other = file(&analyzer, "service.rs");
         let operation = match analyzer
-            .open_selected_rust_operation(&CancellationToken::default())
+            .open_selected_rust_operation_for_test(&CancellationToken::default())
             .outcome
             .unwrap()
         {
@@ -1736,6 +1741,49 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15837: a cfg_attr that may add macro_use in the mounted file selected the macro as an exact target"
+    )]
+    fn possible_macro_use_module_route_never_selects_an_exact_target() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "mod macros;\nfn use_it() { m_macro!(); }\n")
+            .file(
+                "src/macros.rs",
+                "#![cfg_attr(feature = \"x\", macro_use)]\nmacro_rules! m_macro { () => {} }\n",
+            )
+            .build();
+        let (_workspace, analyzer) =
+            crate::analyzer::rust::test_support::certified_analyzer(fixture.root());
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let walks = RustUsageWalks::new(&analyzer, scope.token()).expect("fixture walks");
+        let macro_file = file(&analyzer, "macros.rs");
+        let invocation_file = file(&analyzer, "lib.rs");
+        let target = analyzer
+            .declarations(&macro_file)
+            .into_iter()
+            .find(|declaration| declaration.identifier() == "m_macro")
+            .expect("macro declaration");
+        let seeds =
+            usage_binding_seeds(&analyzer, scope.token(), &BTreeSet::from([target.clone()]))
+                .expect("fixture seeds");
+        let source = std::fs::read_to_string(invocation_file.abs_path()).expect("fixture source");
+        let byte = source.find("m_macro!()").expect("macro invocation");
+        let candidates = walks
+            .selected_macro_invocation_candidates_named(&seeds, &invocation_file, "m_macro", byte)
+            .expect("fixture macro candidates");
+
+        // The possible import keeps the candidate in discovery, so the answer
+        // is ambiguous rather than absent, and it is never exact.
+        assert!(
+            matches!(
+                seeds.resolve_macro_invocation_targets(&candidates),
+                RustMacroInvocationResolution::Ambiguous(_)
+            ),
+            "{candidates:#?}"
+        );
+    }
+
+    #[test]
     #[hardwon("#15384: the import inventory must find raw identifiers through canonical spellings")]
     fn raw_identifier_import_inventory_finds_written_binding() {
         let (_fixture, analyzer) = project(&[
@@ -2107,10 +2155,8 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
             !receipt.stable_reasons().is_empty()
                 && receipt.stable_reasons().iter().all(|reason| matches!(
                     reason,
-                    QueryReadIncomplete::SemanticEvidenceGap(message)
-                        if message.starts_with(
-                            "Rust route reachability is incomplete for a file with no Cargo target roots:"
-                        ) && message.contains("loose/macros.rs")
+                    QueryReadIncomplete::RouteEvidenceGap(gap)
+                        if matches!(gap.as_ref(), brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap::UnrootedReachability(path) if path.as_ref() == "loose/macros.rs")
                 )),
             "{:?}",
             receipt.stable_reasons()
@@ -2184,20 +2230,21 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
         let scope = AnalyzerQueryScope::new(&analyzer);
         let includes = RustIncludeRoutes::new(&analyzer, scope.token()).unwrap();
         let generated = fixture.file("src/generated.rs");
-        analyzer
-            .analyzer_store()
-            .with_unreadable_rust_identifier_occurrences_for_test(|| {
-                // Include verification hydrates the host's complete fact families;
-                // a failed family read must not publish an empty include route.
-                assert_eq!(
-                    includes.include_routes_for(&generated).unwrap_err(),
-                    RustCargoRouteError::Unavailable
-                );
-                assert_eq!(
-                    includes.all_included_files().unwrap_err(),
-                    RustCargoRouteError::Unavailable
-                );
-            });
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .with_unreadable_rust_identifier_occurrences_for_test(|| {
+            // Include verification hydrates the host's complete fact families;
+            // a failed family read must not publish an empty include route.
+            assert_eq!(
+                includes.include_routes_for(&generated).unwrap_err(),
+                RustCargoRouteError::Unavailable
+            );
+            assert_eq!(
+                includes.all_included_files().unwrap_err(),
+                RustCargoRouteError::Unavailable
+            );
+        });
         assert!(scope.store_error().is_some());
         let routes = includes.include_routes_for(&generated).unwrap();
         assert!(
@@ -2697,13 +2744,11 @@ pub fn query() {}
 
     #[test]
     #[hardwon(
-        "#15442: projected glob reads cannot certify absence across a renamed or overlaid target"
+        "#15442: projected glob reads cannot certify absence across a renamed or changed target"
     )]
     fn projected_glob_reads_follow_selected_target_changes() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
         use brokk_bifrost_rust::usage::RustReferenceNamespace::Value;
-        use std::sync::Arc;
 
         const MANIFEST: &str = "[package]\nname='glob-currency'\nversion='0.1.0'\nedition='2021'\n";
         const SOURCE: &str = "mod child; use crate::child::*; pub fn query() {}";
@@ -2742,17 +2787,19 @@ pub fn query() {}
         assert_eq!(warm_reads.digest(), reads.digest());
 
         let child = file(&base, "src/child.rs");
-        let overlay = OverlayProject::new(base.inner.shared_project());
         let changed = "#[cfg(any())] pub fn before() {} pub fn renamed() {}";
-        assert!(overlay.set(child.abs_path(), changed.to_owned()));
-        let selected = base.clone_with_project(Arc::new(overlay.snapshot()));
-        let (overlaid, overlay_reads) = query(&selected, "before");
+        std::fs::write(child.abs_path(), changed).unwrap();
+        // A saved change is observed by a new session over the file; the
+        // request clone keeps the snapshot it indexed.
+        let root = base.project().root().to_path_buf();
+        let selected = crate::analyzer::rust::test_support::certified_analyzer(&root).1;
+        let (changed_answer, changed_reads) = query(&selected, "before");
         // An unavailable selected projection is also a valid refusal, but an
         // unchanged complete answer and receipt would reuse the disk evidence.
-        assert!(overlaid.is_err() || overlay_reads.digest() != reads.digest());
+        assert!(changed_answer.is_err() || changed_reads.digest() != reads.digest());
 
         std::fs::write(child.abs_path(), "pub fn renamed() {}").unwrap();
-        let updated = base.update_with_listing(&BTreeSet::from([child]), None);
+        let updated = crate::analyzer::rust::test_support::certified_analyzer(&root).1;
         assert!(query(&updated, "before").0.unwrap().is_empty());
         assert_eq!(query(&updated, "renamed").0.unwrap().len(), 1);
     }
@@ -4660,8 +4707,8 @@ pub mod inner {
             assert!(
                 cold_causes.iter().any(|c| matches!(
                     c,
-                    QueryReadIncomplete::SemanticEvidenceGap(msg)
-                        if msg.starts_with(unrooted_prefix) && msg.contains("src/lib.rs")
+                    QueryReadIncomplete::RouteEvidenceGap(msg)
+                        if msg.render().starts_with(unrooted_prefix) && msg.render().contains("src/lib.rs")
                 )),
                 "cold detached call must record UNROOTED_REACHABILITY_GAP: {cold_causes:?}"
             );
@@ -4691,8 +4738,8 @@ pub mod inner {
             assert!(
                 warm_causes.iter().any(|c| matches!(
                     c,
-                    QueryReadIncomplete::SemanticEvidenceGap(msg)
-                        if msg.starts_with(unrooted_prefix) && msg.contains("src/lib.rs")
+                    QueryReadIncomplete::RouteEvidenceGap(msg)
+                        if msg.render().starts_with(unrooted_prefix) && msg.render().contains("src/lib.rs")
                 )),
                 "warm detached memo hit must replay UNROOTED_REACHABILITY_GAP: {warm_causes:?}"
             );
@@ -4756,8 +4803,8 @@ pub mod inner {
             assert!(
                 orphan_causes.iter().any(|c| matches!(
                     c,
-                    QueryReadIncomplete::SemanticEvidenceGap(msg)
-                        if msg.starts_with(unrooted_prefix) && msg.contains("extra/orphan.rs")
+                    QueryReadIncomplete::RouteEvidenceGap(msg)
+                        if msg.render().starts_with(unrooted_prefix) && msg.render().contains("extra/orphan.rs")
                 )),
                 "unattached file must record UNROOTED_REACHABILITY_GAP: {orphan_causes:?}"
             );
@@ -4817,8 +4864,8 @@ pub mod inner {
             assert!(
                 causes.iter().any(|c| matches!(
                     c,
-                    QueryReadIncomplete::SemanticEvidenceGap(msg)
-                        if msg.starts_with(unrooted_prefix)
+                    QueryReadIncomplete::RouteEvidenceGap(msg)
+                        if msg.render().starts_with(unrooted_prefix)
                 )),
                 "detached module usage consumer must record UNROOTED_REACHABILITY_GAP: {causes:?}"
             );
@@ -4843,8 +4890,8 @@ pub mod inner {
                 assert!(
                     cold_receipt.incomplete_reasons().iter().any(|c| matches!(
                         c,
-                        QueryReadIncomplete::SemanticEvidenceGap(msg)
-                            if msg.starts_with(unrooted_prefix) && msg.contains("src/lib.rs")
+                        QueryReadIncomplete::RouteEvidenceGap(msg)
+                            if msg.render().starts_with(unrooted_prefix) && msg.render().contains("src/lib.rs")
                     )),
                     "cold walk call must capture UNROOTED_REACHABILITY_GAP: {:?}",
                     cold_receipt.incomplete_reasons()
@@ -4869,8 +4916,8 @@ pub mod inner {
                 assert!(
                     warm_receipt.incomplete_reasons().iter().any(|c| matches!(
                         c,
-                        QueryReadIncomplete::SemanticEvidenceGap(msg)
-                            if msg.starts_with(unrooted_prefix) && msg.contains("src/lib.rs")
+                        QueryReadIncomplete::RouteEvidenceGap(msg)
+                            if msg.render().starts_with(unrooted_prefix) && msg.render().contains("src/lib.rs")
                     )),
                     "warm walk call must replay UNROOTED_REACHABILITY_GAP: {:?}",
                     warm_receipt.incomplete_reasons()
@@ -4928,8 +4975,8 @@ pub mod inner {
                         .iter()
                         .any(|c| matches!(
                             c,
-                            QueryReadIncomplete::SemanticEvidenceGap(msg)
-                                if msg.starts_with(unrooted_prefix)
+                            QueryReadIncomplete::RouteEvidenceGap(msg)
+                                if msg.render().starts_with(unrooted_prefix)
                         )),
                     "cold edges_binding_identity must record UNROOTED_REACHABILITY_GAP: {:?}",
                     edges_cold_receipt.incomplete_reasons()
@@ -4946,8 +4993,8 @@ pub mod inner {
                         .iter()
                         .any(|c| matches!(
                             c,
-                            QueryReadIncomplete::SemanticEvidenceGap(msg)
-                                if msg.starts_with(unrooted_prefix)
+                            QueryReadIncomplete::RouteEvidenceGap(msg)
+                                if msg.render().starts_with(unrooted_prefix)
                         )),
                     "warm edges_binding_identity must replay UNROOTED_REACHABILITY_GAP: {:?}",
                     edges_warm_receipt.incomplete_reasons()
@@ -4961,8 +5008,8 @@ pub mod inner {
                 assert!(
                     mod_receipt.incomplete_reasons().iter().any(|c| matches!(
                         c,
-                        QueryReadIncomplete::SemanticEvidenceGap(msg)
-                            if msg.starts_with(unrooted_prefix)
+                        QueryReadIncomplete::RouteEvidenceGap(msg)
+                            if msg.render().starts_with(unrooted_prefix)
                     )),
                     "importers_of_module must record UNROOTED_REACHABILITY_GAP: {:?}",
                     mod_receipt.incomplete_reasons()

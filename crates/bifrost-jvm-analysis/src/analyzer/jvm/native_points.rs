@@ -24,17 +24,15 @@ use brokk_bifrost_analysis::analyzer::native_points::unavailable_definition;
 
 use brokk_bifrost_analysis::analyzer::native_points::unavailable_type;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_source::language_implicit_root_providers;
+use brokk_bifrost_resolution::resolution::fact_source::language_implicit_root_providers;
 
 use brokk_bifrost_analysis::analyzer::store::Result;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContext;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::JvmSelectedOperation;
 
-use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
-
-use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
+use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore;
 
 use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
 
@@ -46,7 +44,7 @@ use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResoluti
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallProof;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeReferenceUnits;
 
@@ -307,19 +305,29 @@ pub(crate) fn scala_native_call_evidence(
     };
     // The proof lookup is auxiliary: the incumbent answer owns the traced
     // candidates for this reference.
-    let selected =
+    let (selected, access_package) =
         brokk_bifrost_analysis::analyzer::usages::get_definition::trace::without_recording(|| {
-            resolve_jvm_definition_answer_bounded(
+            let access_package = scala
+                .tree_sitter_analyzer()
+                .package_name_of(query.file)
+                .unwrap_or_default();
+            let selected = resolve_jvm_definition_answer_bounded(
                 scala.tree_sitter_analyzer(),
                 Language::Scala,
                 query,
                 || {},
-                |units| selected_external_call(Language::Scala, units),
-            )
+                |units| {
+                    (
+                        selected_external_call(Language::Scala, units),
+                        selected_external_candidate(Language::Scala, units),
+                    )
+                },
+            );
+            (selected, access_package)
         });
     match selected {
         BoundedResolution::Complete {
-            value: (_, Some(Some(call))),
+            value: (_, Some((Some(call), _))),
             ..
         } => {
             outcome
@@ -328,12 +336,44 @@ pub(crate) fn scala_native_call_evidence(
                 .text = format!("{}.{}", call.owner, call.member);
             call.evidence()
         }
+        BoundedResolution::Complete {
+            value: (native, Some((None, Some(candidate)))),
+            ..
+        } if outcome.status == DefinitionLookupStatus::NoDefinition
+            && native.status == DefinitionLookupStatus::Incomplete
+            && native
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == "OwnerInventoryOpen")
+            && native.diagnostics.iter().any(|diagnostic| {
+                diagnostic.kind == "native_external_member_inventory" && diagnostic.claim.is_some()
+            }) =>
+        {
+            // The native resolver retained an owner-local external family,
+            // while an open ancestor prevents a complete member lookup. The
+            // incumbent may not infer the receiver of a parameterless call;
+            // keep the native positive candidate and its open completion.
+            outcome.status = DefinitionLookupStatus::Incomplete;
+            outcome.reference = native.reference;
+            outcome.diagnostics.extend(native.diagnostics);
+            candidate.evidence(query, outcome, &access_package)
+        }
+        BoundedResolution::Complete {
+            value: (_, Some((None, Some(candidate)))),
+            ..
+        } if matches!(
+            outcome.status,
+            DefinitionLookupStatus::Incomplete | DefinitionLookupStatus::UnresolvableImportBoundary
+        ) =>
+        {
+            candidate.evidence(query, outcome, &access_package)
+        }
         _ => CallEvidence::default(),
     }
 }
 
-fn resolve_jvm_call_evidence<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+fn resolve_jvm_call_evidence(
+    inner: &TreeSitterAnalyzerCore,
     language: Language,
     query: BoundedReceiverQuery<'_>,
     called: bool,
@@ -347,9 +387,12 @@ fn resolve_jvm_call_evidence<A: LanguageAdapter>(
         query,
         || {},
         |units| {
-            called
-                .then(|| selected_external_call(language, units))
-                .flatten()
+            called.then(|| {
+                (
+                    selected_external_call(language, units),
+                    selected_external_candidate(language, units),
+                )
+            })
         },
     );
     let (resolution, selected) = match resolution {
@@ -373,10 +416,19 @@ fn resolve_jvm_call_evidence<A: LanguageAdapter>(
     };
     match project_outcome(resolution) {
         BoundedResolution::Complete { value, work } => BoundedResolution::Complete {
-            value: (
-                value,
-                selected.map_or_else(CallEvidence::default, |call| call.evidence()),
-            ),
+            value: {
+                let evidence = match selected {
+                    Some((Some(call), _)) => call.evidence(),
+                    Some((None, Some(candidate)))
+                        if value.status == DefinitionLookupStatus::Incomplete =>
+                    {
+                        let access_package = inner.package_name_of(query.file).unwrap_or_default();
+                        candidate.evidence(query, &value, &access_package)
+                    }
+                    _ => CallEvidence::default(),
+                };
+                (value, evidence)
+            },
             work,
         },
         BoundedResolution::Exceeded { limit, work } => BoundedResolution::Exceeded { limit, work },
@@ -403,6 +455,148 @@ fn with_default_evidence(
     }
 }
 
+/// One owner-local candidate retained by native resolution while only the
+/// inherited inventory is open. This is not an exact overload selection.
+struct SelectedExternalCandidate {
+    provider: String,
+    owner: String,
+    member: String,
+    identity: brokk_bifrost_analysis::analyzer::resolution::ExternalMemberIdentity,
+    declaring_language: Language,
+    zero_argument_instance: bool,
+}
+
+fn selected_external_candidate(
+    caller: Language,
+    units: &SelectedNativeReferenceUnits,
+) -> Option<SelectedExternalCandidate> {
+    let ([target], [member]) = (
+        units.answer.binding().targets(),
+        units.external_members.as_slice(),
+    ) else {
+        return None;
+    };
+    if member.is_intrinsic
+        || member.member_name == "<init>"
+        || units.named_reasons.is_empty()
+        || !units
+            .named_reasons
+            .iter()
+            .all(|(kind, _)| *kind == "OwnerInventoryOpen")
+    {
+        return None;
+    }
+    let routes: Vec<_> = units
+        .answer
+        .member_owners()
+        .iter()
+        .filter(|route| route.target() == *target)
+        .collect();
+    if routes.is_empty()
+        || routes
+            .iter()
+            .any(|route| route.owner() != route.receiver() || route.hierarchy_depth() != 0)
+    {
+        return None;
+    }
+    let declaring_language = member.declaring_language?;
+    if !brokk_bifrost_analysis::analyzer::languages::calls_external_declarations_of(
+        caller,
+        declaring_language,
+    ) {
+        return None;
+    }
+    Some(SelectedExternalCandidate {
+        provider: member.identity.owner.provider_id.to_string(),
+        owner: member.identity.owner.owner_fqn.to_string(),
+        member: member.member_name.clone(),
+        identity: member.identity.clone(),
+        declaring_language,
+        zero_argument_instance: !member.is_static && member.callable_parameter_count == Some(0),
+    })
+}
+
+impl SelectedExternalCandidate {
+    fn evidence(
+        &self,
+        query: BoundedReceiverQuery<'_>,
+        outcome: &DefinitionLookupOutcome,
+        access_package: &str,
+    ) -> CallEvidence {
+        let canonical = format!("{}.{}", self.owner, self.member);
+        if outcome
+            .reference
+            .as_ref()
+            .is_none_or(|site| site.text != canonical)
+        {
+            return CallEvidence::default();
+        }
+        let mut evidence = CallEvidence {
+            external_callee_identity: Some(brokk_bifrost_analysis::analyzer::semantic::ResolverOwnedExternalCalleeIdentity::new(
+                self.declaring_language, self.owner.clone(), self.member.clone())),
+            ..CallEvidence::default()
+        };
+        if !self.zero_argument_instance {
+            return evidence;
+        }
+        let Some(tree) = query.tree else {
+            return evidence;
+        };
+        let Some(focus) = smallest_named_node_covering(
+            tree.root_node(),
+            query.site.focus_start_byte,
+            query.site.focus_end_byte,
+        ) else {
+            return evidence;
+        };
+        let language = query_language(&query);
+        let Some(selection) = focus.parent().and_then(|parent| {
+            std::iter::successors(Some(parent), |node| node.parent()).take(3).find(|node| {
+                brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::resolution_decided_application(*node, language)
+                    .is_some_and(|member| member.id() == focus.id())
+            })
+        }) else { return evidence; };
+        let Some(member) = brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::resolution_decided_application(selection, language) else { return evidence; };
+        let Some(name) = query.source.get(member.byte_range()) else {
+            return evidence;
+        };
+        let Some(active) = query
+            .analyzer
+            .active_semantic_model_snapshot()
+            .map(|snapshot| std::sync::Arc::clone(snapshot.active_models()))
+        else {
+            return evidence;
+        };
+        let recorder = crate::analyzer::jvm::external::QueryGapRecorder::new(query.analyzer);
+        let uncancelled = CancellationToken::new();
+        let (selection_callable, binding_family_complete) =
+            crate::analyzer::jvm::external::certified_hierarchy_has_no_value(
+                &active,
+                &recorder,
+                crate::analyzer::jvm::external::ValueProofRequest {
+                    provider: &self.provider,
+                    owner_name: &self.owner,
+                    name,
+                    family_name: &self.member,
+                    access_package,
+                },
+                query.cancellation.unwrap_or(&uncancelled),
+            );
+        evidence.selection_callable = selection_callable;
+        // Scala's parameterless getter selection reuses the same
+        // complete-family binding-only proof as Kotlin's property read: the
+        // getter is bound exactly while dispatch stays open, so this is not
+        // an exact external call proof.
+        if binding_family_complete && matches!(language, Language::Kotlin | Language::Scala) {
+            evidence.binding_external_call = Some(
+                ExactExternalCallProof::java_bound_external_member(&self.owner, &self.member, 0)
+                    .with_external_member_identity(Some(self.identity.clone())),
+            );
+        }
+        evidence
+    }
+}
+
 /// The one external JVM member a call's selected applicability answer kept.
 ///
 /// The store's call applicability (shared, with each language's adapter)
@@ -417,6 +611,7 @@ struct SelectedExternalCall {
     is_static: bool,
     declaration_is_abstract: Option<bool>,
     parameter_count: u32,
+    selected_identity: Option<brokk_bifrost_analysis::analyzer::resolution::ExternalMemberIdentity>,
 }
 
 impl SelectedExternalCall {
@@ -440,6 +635,7 @@ impl SelectedExternalCall {
                 self.parameter_count,
             )
         };
+        proof = proof.with_external_member_identity(self.selected_identity.clone());
         proof.implicit_receiver = self.implicit_receiver;
         proof.declaration_is_abstract = self.declaration_is_abstract;
         CallEvidence::selected_external_call(
@@ -475,6 +671,8 @@ fn selected_external_call(
         is_static: member.is_static,
         declaration_is_abstract: member.declaration_is_abstract,
         parameter_count: member.callable_parameter_count?,
+        selected_identity: (caller == Language::Kotlin && !member.is_intrinsic)
+            .then(|| member.identity.clone()),
     })
 }
 
@@ -603,8 +801,8 @@ fn jvm_point_lookup(query: BoundedReceiverQuery<'_>) -> &str {
         .unwrap_or(&query.site.text)
 }
 
-fn resolve_jvm_definition_answer_bounded<A: LanguageAdapter, T>(
-    inner: &TreeSitterAnalyzer<A>,
+fn resolve_jvm_definition_answer_bounded<T>(
+    inner: &TreeSitterAnalyzerCore,
     language: Language,
     query: BoundedReceiverQuery<'_>,
     after_open: impl FnOnce(),
@@ -937,57 +1135,93 @@ fn project_kotlin_external_boundary(
         None
     };
     let projected = if let Some(segments) = type_segments {
-        kotlin_external_type_route(kotlin, query, token, &segments)
-            .filter(|(_, target, _)| {
+        kotlin_external_type_route(kotlin, query, token, &segments).and_then(
+            |(route_name, external_target, boundary_status)| {
                 if focus.kind() == "type_identifier" {
-                    return true;
+                    return Some((
+                        route_name,
+                        external_target,
+                        ClaimSubjectRole::Type,
+                        Some(boundary_status),
+                    ));
                 }
-                let Some(target) = target else {
-                    return false;
-                };
+                // A bare Kotlin callee can construct an imported external type
+                // even when its semantic model describes no constructors.
+                // Require a type declaration below; an imported function is not
+                // a constructor route.
+                let external_target = external_target?;
                 let surface = kotlin.external_declarations(
                     crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
                 );
                 let recorder = crate::analyzer::jvm::external::QueryGapRecorder::new(kotlin);
-                let Some(owner) = surface.or_record_miss(
+                let owner = surface.or_record_miss(
                     &recorder,
-                    surface.resolve_qualified_name(&recorder, target, ""),
-                ) else {
-                    return false;
-                };
+                    surface.resolve_qualified_name(&recorder, &external_target, ""),
+                )?;
                 let crate::analyzer::jvm::external::JvmExternalDeclarationSource::SemanticPack {
                     declaration_id,
                     ..
                 } = owner.source()
                 else {
-                    return false;
+                    return None;
                 };
-                let Some(active) = query.analyzer.active_semantic_models() else {
-                    return false;
-                };
-                active.types_named(target).records.iter().any(|candidate| {
-                    brokk_bifrost_core::analyzer::model::semantic_pack_realm(
-                        &candidate.shard.manifest.language,
-                    ) == "jvm"
-                        && candidate.record.id == *declaration_id
-                        && (!candidate
-                            .shard
-                            .independently_enumerates_jvm_owner(&candidate.record)
-                            || !candidate
-                                .record
-                                .jvm_inventory
-                                .as_ref()
-                                .is_some_and(|inventory| inventory.callables_complete))
-                })
-            })
-            .map(|(route_name, external_target, boundary_status)| {
-                (
-                    route_name,
-                    external_target,
-                    ClaimSubjectRole::Type,
-                    Some(boundary_status),
-                )
-            })
+                let active = query.analyzer.active_semantic_models()?;
+                let named = active.types_named(&external_target);
+                let owners: Vec<_> = named
+                    .records
+                    .iter()
+                    .filter(|candidate| {
+                        brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                            &candidate.shard.manifest.language,
+                        ) == "jvm"
+                            && candidate.record.id == *declaration_id
+                    })
+                    .collect();
+                // A model-only type without an extraction identity has no
+                // JVM constructor inventory to contradict its type boundary
+                // (#3453). Extracted declarations with missing or incomplete
+                // inventories must still fail closed.
+                if !owners.is_empty()
+                    && owners.iter().all(|candidate| {
+                        candidate.record.jvm_inventory.is_none()
+                            && candidate.shard.manifest.extraction.is_none()
+                    })
+                {
+                    return Some((
+                        route_name,
+                        Some(external_target),
+                        ClaimSubjectRole::Type,
+                        Some(boundary_status),
+                    ));
+                }
+                let family_unproven = owners.iter().any(|candidate| {
+                    !candidate
+                        .shard
+                        .independently_enumerates_jvm_owner(&candidate.record)
+                        || !candidate
+                            .record
+                            .jvm_inventory
+                            .as_ref()
+                            .is_some_and(|inventory| inventory.callables_complete)
+                });
+                if family_unproven {
+                    // A constructor call has callable targets. Answering the
+                    // type would be a resolved, exhaustive boundary with zero
+                    // call targets, which is never true for an unproven
+                    // family. Fail closed: claim nothing and report the gap.
+                    value.status = DefinitionLookupStatus::Incomplete;
+                    value.diagnostics.push(DefinitionLookupDiagnostic {
+                        kind: "kotlin_external_constructor_family_unproven".to_owned(),
+                        message: format!(
+                            "`{external_target}` is declared outside the indexed workspace, \
+                             but no complete callable inventory proves its constructor family"
+                        ),
+                        claim: None,
+                    });
+                }
+                None
+            },
+        )
     } else {
         // Only the shared resolver can prove absence. A known receiver type
         // does not certify complete member or extension-provider inventories.
@@ -1131,7 +1365,7 @@ fn scala_universe_hit_without_unit(
             .source
             .get(focus.start_byte()..focus.end_byte())
             .is_some_and(|spelling| {
-                brokk_bifrost_analysis::analyzer::resolution::universe::lookup(
+                brokk_bifrost_resolution::resolution::universe::lookup(
                     Language::Scala,
                     ResolutionNamespace::TypeOrValue,
                     spelling.trim(),
@@ -1974,7 +2208,7 @@ fn kotlin_receiver_names_explicit_import(
     receiver: tree_sitter::Node<'_>,
     name: &str,
 ) -> bool {
-    use brokk_bifrost_analysis::analyzer::resolution::tier_evaluator::{
+    use brokk_bifrost_resolution::resolution::tier_evaluator::{
         ContributorClosure, TierContributor, TierDecision, TierInput, TierReceipt, evaluate_tiers,
     };
 
@@ -2198,8 +2432,8 @@ fn kotlin_node_text<'source>(
     node.utf8_text(source.as_bytes()).ok()
 }
 
-fn resolve_jvm_type_bounded<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+fn resolve_jvm_type_bounded(
+    inner: &TreeSitterAnalyzerCore,
     language: Language,
     query: BoundedReceiverQuery<'_>,
     after_open: impl FnOnce(),
@@ -2285,14 +2519,33 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for PublishedJvmImportC
 ///
 /// `None` means the request keeps no snapshot memo, so nothing was built and
 /// the caller prepares the context it needs itself.
-pub(crate) fn request_base_import_context<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+pub(crate) fn request_base_import_context(
+    inner: &TreeSitterAnalyzerCore,
     analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn JvmSelectedOperation<'_>,
     language: Language,
     path: &str,
     cancellation: &CancellationToken,
 ) -> Result<Option<JvmImportContext>> {
+    let selected_snapshots = inner.selected_workspace_snapshots();
+    let Some(selected_snapshot) = selected_snapshots.get(language.config_label()) else {
+        return Err(
+            brokk_bifrost_analysis::analyzer::store::StoreError::stale_resolution(
+                "JVM snapshot unavailable",
+            ),
+        );
+    };
+    if !inner.analyzer_store().workspace_inputs_match_project(
+        inner.project(),
+        selected_snapshot,
+        language,
+    )? {
+        return Err(
+            brokk_bifrost_analysis::analyzer::store::StoreError::stale_resolution(
+                "JVM configuration or membership changed",
+            ),
+        );
+    }
     let (Some(snapshots), Some(request)) = (
         inner.active_query_request_memo::<JvmImportContextSnapshots>(),
         brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request(),
@@ -2311,10 +2564,10 @@ pub(crate) fn request_base_import_context<A: LanguageAdapter>(
                     .restores
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 published.receipt.replay();
-                operation.profile_jvm_import_context_snapshot("restored");
+                operation.profile_jvm_import_context_snapshot(&"restored");
                 return Ok(Some(context));
             }
-            Err(refusal) => operation.profile_jvm_import_context_snapshot(("restore", refusal)),
+            Err(refusal) => operation.profile_jvm_import_context_snapshot(&("restore", refusal)),
         }
     }
     let (built, receipt) =
@@ -2327,7 +2580,7 @@ pub(crate) fn request_base_import_context<A: LanguageAdapter>(
         // is never retained (#8184). A request-pinned input holds for this
         // request's memo, and a hit replays the whole receipt (#14322).
         Ok(_) if !receipt.request_memo_admissible() => {
-            operation.profile_jvm_import_context_snapshot(("publish", "execution_dependent"));
+            operation.profile_jvm_import_context_snapshot(&("publish", "execution_dependent"));
         }
         Ok(snapshot) => {
             // A refused or closed region leaves the build request-only.
@@ -2336,17 +2589,17 @@ pub(crate) fn request_base_import_context<A: LanguageAdapter>(
                     .entries
                     .insert(key, PublishedJvmImportContext { snapshot, receipt }),
             );
-            operation.profile_jvm_import_context_snapshot("published");
+            operation.profile_jvm_import_context_snapshot(&"published");
         }
-        Err(refusal) => operation.profile_jvm_import_context_snapshot(("publish", refusal)),
+        Err(refusal) => operation.profile_jvm_import_context_snapshot(&("publish", refusal)),
     }
     Ok(Some(context))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_definition_context<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
-    operation: &SelectedResolutionOperation<'_, '_>,
+fn prepare_definition_context(
+    inner: &TreeSitterAnalyzerCore,
+    operation: &dyn JvmSelectedOperation<'_>,
     language: Language,
     path: &str,
     cancellation: &CancellationToken,
@@ -2392,10 +2645,10 @@ fn prepare_definition_context<A: LanguageAdapter>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_context<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+fn prepare_context(
+    inner: &TreeSitterAnalyzerCore,
     analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn JvmSelectedOperation<'_>,
     language: Language,
     path: &str,
     cancellation: &CancellationToken,

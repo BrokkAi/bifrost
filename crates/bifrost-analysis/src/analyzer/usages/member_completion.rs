@@ -49,8 +49,8 @@ fn member_completion_site_in_tree(
         .and_then(|member| source.get(member.start_byte()..cursor_byte))
         .unwrap_or("");
     if !prefix
-        .bytes()
-        .all(brokk_bifrost_core::text_utils::is_ident_byte)
+        .chars()
+        .all(|ch| brokk_bifrost_core::text_utils::is_identifier_char(ch, language))
     {
         return None;
     }

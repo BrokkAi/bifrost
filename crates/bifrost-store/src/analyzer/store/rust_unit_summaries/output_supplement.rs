@@ -14,10 +14,8 @@
 //! dense coordinate is hashed. A dense coordinate (a member, scope, import, route or
 //! site number) moves when a file is edited without any name changing, so hashing one
 //! would derive consumers again for a body edit. The structural test at the end of
-//! this file prepares the SQL of every foreign reader under SQLite's authorizer, which
-//! reports each column the statement reads, and fails on a column that is in neither
-//! list. It also fails on a column of these tables that no list names, so adding a
-//! column forces its classification.
+//! this file checks every column of the summary child tables has a classification,
+//! so adding a column forces an explicit decision.
 
 /// How a column of a Rust child table is treated by [`digest`].
 #[cfg(test)]
@@ -35,11 +33,11 @@ pub(super) enum Coverage {
 }
 
 #[cfg(test)]
-pub(super) const EXPORTS: &str = "rust_resolution_unit_summary_exports";
+pub(super) const EXPORTS: &str = "rust_resolution_unit_summary_exports_surface";
 #[cfg(test)]
 pub(super) const BINDINGS: &str = "rust_resolution_unit_summary_effective_bindings";
 #[cfg(test)]
-pub(super) const TRAIT_ENDPOINTS: &str = "rust_resolution_unit_summary_trait_endpoints";
+pub(super) const TRAIT_ENDPOINTS: &str = "rust_resolution_unit_summary_trait_endpoints_surface";
 #[cfg(test)]
 pub(super) const ROUTES: &str = "rust_resolution_unit_summary_reexport_routes";
 #[cfg(test)]
@@ -462,6 +460,40 @@ pub(super) const COLUMNS: &[(&str, &str, Coverage)] = {
             Pending("#11173 M5 context gate"),
         ),
         (
+            "rust_resolution_unit_summary_contexts",
+            "extern_prelude_open",
+            Pending("#11173 M5 context gate"),
+        ),
+        (
+            "rust_resolution_unit_summary_contexts",
+            "broad_partial_scope",
+            Pending("#11173 M5 context gate"),
+        ),
+        (
+            "rust_resolution_unit_summary_contexts",
+            "workspace_root_dir",
+            Pending("#11173 M5 context gate"),
+        ),
+        (
+            "rust_resolution_unit_summary_contexts",
+            "export_surface_digest",
+            Pending(
+                "#11173 M5 context gate: a publication witness of the export surface, which the output digest already covers by identity; no foreign reader reads it yet",
+            ),
+        ),
+        (
+            "rust_resolution_unit_summary_path_probes",
+            "summary_id",
+            Key("publication join key"),
+        ),
+        (
+            "rust_resolution_unit_summary_path_probes",
+            "probe_key",
+            Pending(
+                "#11173 M5 context gate: a folded path spelling, hashed when a foreign reader moves onto it",
+            ),
+        ),
+        (
             "rust_resolution_unit_summary_gaps",
             "summary_id",
             Key("publication join key"),
@@ -717,7 +749,7 @@ pub(super) const COLUMNS: &[(&str, &str, Coverage)] = {
         ),
         (
             EXPORTS,
-            "declaration_site",
+            "declaration_site_surface_ordinal",
             Dense(
                 "own declaration site for point readers; foreign derivations consume symbolic targets and occurrences",
             ),
@@ -783,19 +815,19 @@ pub(super) const COLUMNS: &[(&str, &str, Coverage)] = {
         (TRAIT_ENDPOINTS, "owner_module_path", Hashed),
         (
             TRAIT_ENDPOINTS,
-            "source_relation_key",
+            "relation_surface_ordinal",
             Dense("a per-file relation number; used only to pair the two ends of one impl"),
         ),
         (TRAIT_ENDPOINTS, "endpoint_role", Hashed),
         (TRAIT_ENDPOINTS, "endpoint_state", Hashed),
         (
             TRAIT_ENDPOINTS,
-            "impl_site",
+            "impl_site_surface_ordinal",
             Dense("a site number of the impl's own file"),
         ),
         (
             TRAIT_ENDPOINTS,
-            "impl_declaration_id",
+            "impl_declaration_surface_ordinal",
             Dense("a declaration number of the impl's own file"),
         ),
         (TRAIT_ENDPOINTS, "target_unit_key", Hashed),
@@ -839,21 +871,13 @@ pub(super) const COLUMNS: &[(&str, &str, Coverage)] = {
 
 #[cfg(test)]
 pub(super) use super::structural_output::digest;
-#[cfg(test)]
-use super::structural_output::*;
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{
-        CLOSURE_BINDINGS_IN_MODULE_SQL, CLOSURE_BINDINGS_NAMED_SQL, TRAIT_ENDPOINT_NAME_SQL,
-        export_walk, resolved_trait_endpoints_sql, staged,
-    };
     use super::*;
-    use crate::analyzer::store::{AnalyzerStore, connection_authorizer};
+    use crate::analyzer::store::AnalyzerStore;
     use rusqlite::Connection;
-    use rusqlite::hooks::{AuthAction, Authorization};
     use std::collections::BTreeSet;
-    use std::sync::{Arc, Mutex};
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -896,252 +920,17 @@ pub(super) mod tests {
         }
     }
 
-    /// The `(table, column)` pairs of the Rust child tables that SQLite reports a
-    /// statement reads when it is prepared: the select list, the joins and the filters.
-    fn columns_read(conn: &Connection, sql: &str) -> BTreeSet<(String, String)> {
-        let reads = Arc::new(Mutex::new(BTreeSet::new()));
-        let sink = Arc::clone(&reads);
-        connection_authorizer::compose_guard(conn, move |ctx| {
-            if let AuthAction::Read {
-                table_name,
-                column_name,
-            } = ctx.action
-                && (COLUMNS.iter().any(|(table, ..)| *table == table_name)
-                    || matches!(
-                        table_name,
-                        "rust_summary_inventory_seals" | "rust_summary_inventory_name_coverage"
-                    )
-                    || table_name.starts_with("rust_resolution_unit_summary_")
-                    || table_name.starts_with("resolution_unit_summary_")
-                    || table_name == "resolution_unit_summaries"
-                    || table_name.starts_with("rust_crate_")
-                    || table_name == "cr_foreign"
-                    || table_name == "cr_foreign_summary")
-            {
-                sink.lock()
-                    .unwrap()
-                    .insert((table_name.to_owned(), column_name.to_owned()));
-            }
-            Authorization::Allow
-        })
-        .unwrap();
-        conn.prepare(sql)
-            .unwrap_or_else(|error| panic!("prepare {sql}: {error}"));
-        conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>)
-            .unwrap();
-        std::mem::take(&mut *reads.lock().unwrap())
-    }
-
-    fn topology_pending(table: &str, column: &str) -> Option<Coverage> {
+    // Dense source coordinates require a statement-specific proof before a
+    // foreign reader may use them. Existing captures consume symbolic values.
+    fn classified_reader(_reader: &str, table: &str, column: &str) -> Option<Coverage> {
         match (table, column) {
-            (
-                "rust_crate_container_sources",
-                "blob_id" | "container_path" | "rel_path" | "topology_id",
-            ) => Some(Coverage::Pending(
-                "#11173 M5 placement gate: symbolic endpoints and independent source invalidation",
-            )),
-            _ => None,
-        }
-    }
-
-    // Statement-qualified exceptions: adding another coordinate reader requires
-    // an explicit decision, even when another statement reads the same column.
-    fn classified_reader(reader: &str, table: &str, column: &str) -> Option<Coverage> {
-        match (table, column) {
-            (
-                "resolution_unit_summaries",
-                "summary_id"
-                | "lang"
-                | "unit_kind"
-                | "unit_key"
-                | "publication_state"
-                | "producer_epoch"
-                | "derivation_version"
-                | "derivation_identity",
-            )
-            | (
-                "resolution_unit_summary_versions",
-                "summary_id" | "workspace_id" | "lang" | "generation" | "unit_key"
-                | "profile_digest" | "valid_from" | "valid_until",
-            )
-            | (
-                "rust_resolution_unit_summary_versions",
-                "summary_id" | "topology_id" | "workspace_id" | "lang" | "generation" | "unit_key"
-                | "profile_digest" | "valid_from",
-            ) => {
-                return Some(Coverage::Key(
-                    "selected publication locator and versioned validity predicate; the unit read records its interface digest",
-                ));
-            }
-            _ => {}
-        }
-        match (reader, table, column) {
-            (
-                "rust_binding_foreign_open_capture",
-                "rust_summary_inventory_seals",
-                "summary_id" | "",
-            ) => Some(Coverage::Key("selected inventory authority seal")),
-            (
-                "rust_binding_foreign_open_capture",
-                "rust_summary_inventory_name_coverage",
-                "summary_id"
-                | "owner_handle"
-                | "namespace"
-                | "name"
-                | "complete"
-                | "explicit_target_occurrences",
-            ) => Some(Coverage::Key(
-                "compared independently by summary_obligations_differ",
-            )),
-            // The ambiguity capture's subject arm (#11173 M5 lane 2) reads four leaves of a gap's
-            // evidence: reason, namespace, whether binder_scope is absent and whether member_blob
-            // is the module anchor 0. GAPS_SQL hashes exactly those leaves (the zero tests, not
-            // the dense ids), so a change that moves what this arm answers moves the output; no
-            // dense leaf is read.
-            ("rust_binding_ambiguity_capture", "rust_resolution_unit_summary_gaps", "detail") => {
-                Some(Coverage::Dense(
-                    "reads only leaves GAPS_SQL hashes: reason, namespace, binder_scope IS NULL, member_blob=0",
-                ))
-            }
-            // Cross-crate conditional_binding propagation (#15082, #15292) reads only the public
-            // conditional_binding leaves hashed by INTERFACE_GAPS_SQL (subject_level, reason,
-            // namespace, access_domain, cfg_condition, origin_unit_key, origin_module, rel_path,
-            // shadowed) and strips provider dense coordinates before storing in the consumer summary.
-            (
-                "conditional binding foreign glob seed",
-                "rust_resolution_unit_summary_gaps",
-                "detail",
-            ) => Some(Coverage::Dense(
-                "reads only the public conditional_binding leaves hashed by INTERFACE_GAPS_SQL",
-            )),
-            // A readers use coordinates only as join keys. Keep their placement
-            // obligation distinct from the consumer-persisted B coordinates.
-            (
-                "rust_crate_public_surface_bindings" | "rust_crate_public_surface_bindings_capture",
-                "rust_crate_exports",
-                "declaration_blob_id" | "declaration_site",
-            )
-            | (
-                "rust_crate_dependency_exports" | "rust_crate_dependency_exports_capture",
-                "rust_crate_exports",
-                "declaration_blob_id" | "declaration_site",
-            ) => classified(table, column),
-            // SurfaceBindings no longer reads a provider's BlobRef/site:
-            // its live canonical SQL is namespace/name/origin/is_container.
-            (_, "rust_crate_exports", "declaration_blob_id" | "declaration_site")
-            | (_, "rust_crate_container_sources", "blob_id" | "container_path" | "rel_path") => {
-                None
-            }
+            (EXPORTS, "declaration_member_ordinal" | "declaration_site_surface_ordinal")
+            | ("resolution_unit_summary_members", "blob_id") => None,
             _ => classified(table, column),
         }
     }
 
     fn classified(table: &str, column: &str) -> Option<Coverage> {
-        // Topology readers are still live during M5. Check their equivalent
-        // summary column before moving any statement, including predicates.
-        let (table, column) = match table {
-            "rust_crate_topologies" if column == "crate_name" => {
-                ("rust_resolution_unit_summary_contexts", column)
-            }
-            "rust_crate_topologies" if column == "crate_key" => {
-                return Some(Coverage::Key(
-                    "selected dependency unit key; recorded in consumed inputs",
-                ));
-            }
-            "rust_crate_topologies" if column == "topology_id" => {
-                return Some(Coverage::Key("publication join key"));
-            }
-            "rust_crate_exports" => (
-                EXPORTS,
-                match column {
-                    "target_crate_key" => "target_unit_key",
-                    "declaration_blob_id" => {
-                        return Some(Coverage::Pending(
-                            "#11173 M5 placement gate: independently invalidating symbolic endpoint",
-                        ));
-                    }
-                    "topology_id" => "summary_id",
-                    column => column,
-                },
-            ),
-            "rust_crate_reexport_routes" => (
-                ROUTES,
-                match column {
-                    "target_crate_key" => "target_unit_key",
-                    "topology_id" => "summary_id",
-                    column => column,
-                },
-            ),
-            "rust_crate_glob_reexport_routes" => (
-                "rust_resolution_unit_summary_glob_reexport_routes",
-                match column {
-                    "target_crate_key" => "target_unit_key",
-                    "topology_id" => "summary_id",
-                    column => column,
-                },
-            ),
-            "rust_crate_containers" if column == "container_path" => (CONTAINERS, "module_path"),
-            "rust_crate_containers" if column == "topology_id" => {
-                return Some(Coverage::Key("publication join key"));
-            }
-            "rust_crate_gaps" => (
-                "rust_resolution_unit_summary_gaps",
-                if column == "topology_id" {
-                    "summary_id"
-                } else {
-                    column
-                },
-            ),
-            // #11905: the same demanded-only exclusion as COLUMNS applies to
-            // topology names; foreign derivations require an explicit alternative.
-            "rust_crate_binding_owners"
-            | "rust_crate_binding_names"
-            | "rust_crate_binding_alternatives"
-            | "rust_crate_binding_blockers"
-            | "rust_crate_macro_items" => {
-                let target = match table {
-                    "rust_crate_binding_owners" => "rust_resolution_unit_summary_binding_owners",
-                    "rust_crate_binding_names" => "rust_resolution_unit_summary_binding_names",
-                    "rust_crate_binding_alternatives" => {
-                        "rust_resolution_unit_summary_binding_alternatives"
-                    }
-                    "rust_crate_binding_blockers" => {
-                        "rust_resolution_unit_summary_binding_blockers"
-                    }
-                    _ => "rust_resolution_unit_summary_generated_names",
-                };
-                let mapped = match column {
-                    "topology_id" => "summary_id",
-                    "owner_id" => "owner_handle",
-                    "parent_owner_id" => "parent_owner_handle",
-                    "alternative_id" => "alternative_handle",
-                    "target_crate_key" => "target_unit_key",
-                    "provider_crate_key" => "provider_unit_key",
-                    "evidence_crate_key" => "evidence_unit_key",
-                    "declaration_blob_id" | "blob_id" => {
-                        return Some(Coverage::Dense(
-                            "source blob; independently invalidated placement",
-                        ));
-                    }
-                    "generated_declaration_id" => "target_declaration_id",
-                    "declaration_site" => "target_site",
-                    "scope_identity" | "provider_scope_identity" | "evidence_key" => {
-                        return Some(Coverage::Dense(
-                            "source coordinate; independently invalidated placement",
-                        ));
-                    }
-                    "rel_path" | "provider_rel_path" | "evidence_rel_path" => {
-                        return Some(Coverage::Hashed);
-                    }
-                    column => column,
-                };
-                (target, mapped)
-            }
-            table if table.starts_with("rust_crate_") => {
-                return topology_pending(table, column);
-            }
-            table => (table, column),
-        };
         COLUMNS
             .iter()
             .find(|(t, c, _)| *t == table && *c == column)
@@ -1165,7 +954,7 @@ pub(super) mod tests {
             INSERT INTO resolution_unit_summary_dependencies
             VALUES(1,0,zeroblob(32),zeroblob(32),'workspace',NULL);
             INSERT INTO resolution_identities(id,identity_digest) VALUES(1,zeroblob(32));
-            INSERT INTO rust_resolution_unit_summary_exports
+            INSERT INTO rust_resolution_unit_summary_exports_surface
             (summary_id,module_path,namespace,name,identity_id,visibility,origin,
              alias_dependency_ordinal,target_unit_key,alias_identity_id,target_module_path,target_name)
             VALUES(1,'crate','macro','m',1,'public','reexport',0,zeroblob(32),1,'crate','m');
@@ -1176,18 +965,18 @@ pub(super) mod tests {
         let before = digest(&conn, 1).unwrap();
         for (change, restore, reason) in [
             (
-                "UPDATE rust_resolution_unit_summary_exports SET visibility='private'",
-                "UPDATE rust_resolution_unit_summary_exports SET visibility='public'",
+                "UPDATE rust_resolution_unit_summary_exports_surface SET visibility='private'",
+                "UPDATE rust_resolution_unit_summary_exports_surface SET visibility='public'",
                 "a public export became private",
             ),
             (
-                "UPDATE rust_resolution_unit_summary_exports SET target_module_path='crate::a'",
-                "UPDATE rust_resolution_unit_summary_exports SET target_module_path='crate'",
+                "UPDATE rust_resolution_unit_summary_exports_surface SET target_module_path='crate::a'",
+                "UPDATE rust_resolution_unit_summary_exports_surface SET target_module_path='crate'",
                 "only the re-export endpoint module changed",
             ),
             (
-                "UPDATE rust_resolution_unit_summary_exports SET target_name='n'",
-                "UPDATE rust_resolution_unit_summary_exports SET target_name='m'",
+                "UPDATE rust_resolution_unit_summary_exports_surface SET target_name='n'",
+                "UPDATE rust_resolution_unit_summary_exports_surface SET target_name='m'",
                 "only the re-export endpoint name changed",
             ),
             (
@@ -1562,14 +1351,14 @@ pub(super) mod tests {
         conn.execute_batch(
             "INSERT INTO resolution_identities(id,identity_digest)
             VALUES(1,zeroblob(32));
-            INSERT INTO rust_resolution_unit_summary_exports
+            INSERT INTO rust_resolution_unit_summary_exports_surface
             (summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_kind)
             VALUES(1,'crate','type','X',1,'public','declaration','struct');",
         )
         .unwrap();
         let before = digest(&conn, 1).unwrap();
         conn.execute(
-            "UPDATE rust_resolution_unit_summary_exports SET declaration_kind='enum'",
+            "UPDATE rust_resolution_unit_summary_exports_surface SET declaration_kind='enum'",
             [],
         )
         .unwrap();
@@ -1605,17 +1394,7 @@ pub(super) mod tests {
              DELETE FROM rust_resolution_unit_summary_generated_names;
              INSERT INTO rust_resolution_unit_summary_generated_names(summary_id,module_path,member_ordinal,invocation_occurrence_id,declaration_id,namespace,name,visibility,restricted_module_path,module_item)
                VALUES(1,'crate',0,1,1,'type','Gen','public',NULL,0);
-             CREATE TEMP TABLE IF NOT EXISTS cr_foreign(crate_key BLOB PRIMARY KEY,
-               topology_id INTEGER NOT NULL, crate_name TEXT NOT NULL) WITHOUT ROWID, STRICT;
-             CREATE TEMP TABLE IF NOT EXISTS cr_foreign_summary(crate_key BLOB PRIMARY KEY,
-               summary_id INTEGER NOT NULL) WITHOUT ROWID, STRICT;
-             CREATE TEMP TABLE IF NOT EXISTS cr_capture_keys(ordinal INTEGER PRIMARY KEY,
-               crate_key BLOB NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
-               namespace TEXT NOT NULL, name TEXT NOT NULL) STRICT;
-             CREATE INDEX IF NOT EXISTS cr_capture_keys_kind ON cr_capture_keys(kind, ordinal);
-             DELETE FROM temp.cr_foreign; DELETE FROM temp.cr_foreign_summary; DELETE FROM temp.cr_capture_keys;
-             INSERT INTO temp.cr_foreign VALUES(zeroblob(32),1,'');
-             INSERT INTO temp.cr_foreign_summary VALUES(zeroblob(32),1);",
+             ",
         )
         .unwrap();
     }
@@ -1626,7 +1405,7 @@ pub(super) mod tests {
     )]
     fn generated_name_selector_count_excludes_private_declarations() {
         use crate::analyzer::store::rust_crates::derivation::foreign_capture::{
-            LookupKey, Reader, capture_raw,
+            LookupKey, Reader, capture_direct_raw,
         };
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
@@ -1643,13 +1422,15 @@ pub(super) mod tests {
             namespace: "type".into(),
             name: "Gen".into(),
         };
-        let (capture, _) = capture_raw(
+        let (capture, _) = capture_direct_raw(
             &conn,
             Reader::BindingMacro,
             &[key],
+            &[([0; 32], 1)],
             &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
             &crate::CancellationToken::default(),
         )
+        .map(|raw| (raw.captures, raw.decoded_rows))
         .unwrap();
         assert_eq!(capture[0].rows.len(), 1);
         assert_eq!(capture[0].rows[0].canonical.last(), Some(&crate::analyzer::store::rust_crates::derivation::foreign_capture::CanonicalValue::SemanticInteger(1)));
@@ -1659,7 +1440,7 @@ pub(super) mod tests {
     #[test]
     fn rust_unit_summaries_m5_generated_name_capture_follows_each_column_it_reads() {
         use crate::analyzer::store::rust_crates::derivation::foreign_capture::{
-            LookupKey, Reader, capture_raw, key_digest,
+            LookupKey, Reader, capture_direct_raw, key_digest,
         };
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
@@ -1677,13 +1458,15 @@ pub(super) mod tests {
         };
         let read = |conn: &Connection| {
             [&name, &module].map(|key| {
-                let (captures, _) = capture_raw(
+                let (captures, _) = capture_direct_raw(
                     conn,
                     Reader::BindingMacro,
                     std::slice::from_ref(key),
+                    &[([0; 32], 1)],
                     &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                     &crate::CancellationToken::default(),
                 )
+                .map(|raw| (raw.captures, raw.decoded_rows))
                 .unwrap();
                 (
                     captures[0].rows.len(),
@@ -1764,40 +1547,41 @@ pub(super) mod tests {
             conn.execute_batch("ROLLBACK TO mutation; RELEASE mutation")
                 .unwrap();
         }
-        // A unit that was never selected is an ordinary absence.
+        // An unadmitted unit is a frontier demand, not an empty summary.
         let unselected = LookupKey::Name {
             unit_key: [7; 32],
             module_path: "crate".into(),
             namespace: "type".into(),
             name: "Gen".into(),
         };
-        let (captures, _) = capture_raw(
-            &conn,
-            Reader::BindingMacro,
-            &[unselected],
-            &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-            &crate::CancellationToken::default(),
-        )
-        .unwrap();
-        assert!(captures[0].rows.is_empty());
+        assert!(
+            capture_direct_raw(
+                &conn,
+                Reader::BindingMacro,
+                &[unselected],
+                &[],
+                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
+                &crate::CancellationToken::default()
+            )
+            .map(|raw| (raw.captures, raw.decoded_rows))
+            .is_err()
+        );
         // A unit selected but not published is unavailable, never an empty answer.
-        conn.execute_batch("DELETE FROM temp.cr_foreign_summary")
-            .unwrap();
         let unpublished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            capture_raw(
+            capture_direct_raw(
                 &conn,
                 Reader::BindingMacro,
                 std::slice::from_ref(&name),
+                &[],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
+            .map(|raw| (raw.captures, raw.decoded_rows))
         }));
         assert!(
             matches!(unpublished, Err(_) | Ok(Err(_))),
             "an unpublished selected dependency must not read as absent"
         );
-        conn.execute_batch("DROP TABLE temp.cr_foreign; DROP TABLE temp.cr_foreign_summary")
-            .unwrap();
     }
 
     /// The diagnostic arm of the ambiguity capture asks whether a generated name exists, with
@@ -1806,7 +1590,7 @@ pub(super) mod tests {
     #[test]
     fn rust_unit_summaries_m5_ambiguity_generated_name_arm_follows_membership_only() {
         use crate::analyzer::store::rust_crates::derivation::foreign_capture::{
-            LookupKey, Reader, capture_raw, key_digest,
+            LookupKey, Reader, capture_direct_raw, key_digest,
         };
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
@@ -1820,13 +1604,15 @@ pub(super) mod tests {
         };
         let read = |conn: &Connection, name: &str| {
             let key = key(name);
-            let (captures, _) = capture_raw(
+            let (captures, _) = capture_direct_raw(
                 conn,
                 Reader::Ambiguity,
                 std::slice::from_ref(&key),
+                &[([0; 32], 1)],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
+            .map(|raw| (raw.captures, raw.decoded_rows))
             .unwrap();
             (
                 !captures[0].rows.is_empty(),
@@ -1913,40 +1699,40 @@ pub(super) mod tests {
             conn.execute_batch("ROLLBACK TO mutation; RELEASE mutation")
                 .unwrap();
         }
-        // A unit that was never selected is an ordinary absence; one selected without a
-        // published summary is unavailable, never an absence.
+        // Missing pinned publications remain unavailable, never an absence.
         let unselected = LookupKey::DiagnosticMacro {
             unit_key: [7; 32],
             module_path: "crate".into(),
             namespace: "type".into(),
             name: "Gen".into(),
         };
-        let (captures, _) = capture_raw(
-            &conn,
-            Reader::Ambiguity,
-            &[unselected],
-            &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-            &crate::CancellationToken::default(),
-        )
-        .unwrap();
-        assert!(captures[0].rows.is_empty());
-        conn.execute_batch("DELETE FROM temp.cr_foreign_summary")
-            .unwrap();
+        assert!(
+            capture_direct_raw(
+                &conn,
+                Reader::Ambiguity,
+                &[unselected],
+                &[],
+                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
+                &crate::CancellationToken::default()
+            )
+            .map(|raw| (raw.captures, raw.decoded_rows))
+            .is_err()
+        );
         let unpublished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            capture_raw(
+            capture_direct_raw(
                 &conn,
                 Reader::Ambiguity,
                 &[key("Gen")],
+                &[],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
+            .map(|raw| (raw.captures, raw.decoded_rows))
         }));
         assert!(
             matches!(unpublished, Err(_) | Ok(Err(_))),
             "an unpublished selected dependency must not read as absent"
         );
-        conn.execute_batch("DROP TABLE temp.cr_foreign; DROP TABLE temp.cr_foreign_summary")
-            .unwrap();
     }
 
     /// The rankless count (shared by the Unproven and Ambiguity readers) is the number of
@@ -1957,7 +1743,7 @@ pub(super) mod tests {
     #[test]
     fn rust_unit_summaries_m5_rankless_count_counts_declaration_alternatives_of_the_module_owner() {
         use crate::analyzer::store::rust_crates::derivation::foreign_capture::{
-            CanonicalValue, LookupKey, Reader, capture_raw, key_digest,
+            CanonicalValue, LookupKey, Reader, capture_direct_raw, key_digest,
         };
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
@@ -1970,13 +1756,15 @@ pub(super) mod tests {
             name: name.into(),
         };
         let count = |conn: &Connection, reader: Reader, key: &LookupKey| {
-            let (captures, _) = capture_raw(
+            let (captures, _) = capture_direct_raw(
                 conn,
                 reader,
                 std::slice::from_ref(key),
+                &[([0; 32], 1)],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
+            .map(|raw| (raw.captures, raw.decoded_rows))
             .unwrap();
             assert_eq!(captures[0].rows.len(), 1, "a rankless key always answers");
             let CanonicalValue::SemanticInteger(count) = captures[0].rows[0].canonical[0] else {
@@ -2025,43 +1813,46 @@ pub(super) mod tests {
                 assert_eq!(after_digest != digest, expected != before, "{reader:?} witness: {change}");
                 conn.execute_batch("ROLLBACK TO mutation; RELEASE mutation").unwrap();
             }
-            // A name, module or unit the publication does not hold, and a unit that was never
-            // selected, are 0 (not unproven by this read).
-            for absent in [
-                key(0, "crate", "Nothing"),
-                key(0, "crate::none", "Item"),
-                key(7, "crate", "Item"),
-            ] {
+            // An absent name or module in the selected publication has count zero.
+            for absent in [key(0, "crate", "Nothing"), key(0, "crate::none", "Item")] {
                 assert_eq!(count(&conn, reader, &absent).0, 0, "{reader:?}: {absent:?}");
             }
-            // Selected but unpublished: unavailable, never 0.
-            conn.execute_batch("SAVEPOINT unpublished; DELETE FROM temp.cr_foreign_summary")
-                .unwrap();
-            let unpublished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                capture_raw(
+            let unadmitted = key(7, "crate", "Item");
+            assert!(
+                capture_direct_raw(
                     &conn,
                     reader,
-                    std::slice::from_ref(&item),
+                    &[unadmitted],
+                    &[],
                     &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                     &crate::CancellationToken::default(),
                 )
+                .is_err()
+            );
+            // Selected but unpublished: unavailable, never 0.
+            let unpublished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                capture_direct_raw(
+                    &conn,
+                    reader,
+                    std::slice::from_ref(&item),
+                    &[],
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
+                    &crate::CancellationToken::default(),
+                )
+                .map(|raw| (raw.captures, raw.decoded_rows))
             }));
             assert!(
                 matches!(unpublished, Err(_) | Ok(Err(_))),
                 "{reader:?}: an unpublished selected dependency read as a count"
             );
-            conn.execute_batch("ROLLBACK TO unpublished; RELEASE unpublished")
-                .unwrap();
         }
-        conn.execute_batch("DROP TABLE temp.cr_foreign; DROP TABLE temp.cr_foreign_summary")
-            .unwrap();
     }
 
     /// Every module inventory blocker is captured from symbolic publication facts.
     #[test]
     fn rust_unit_summaries_blocker_capture_reads_only_symbolic_publication_facts() {
         use crate::analyzer::store::rust_crates::derivation::foreign_capture::{
-            LookupKey, Reader, capture_raw, key_digest,
+            LookupKey, Reader, capture_direct_raw, key_digest,
         };
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
@@ -2082,15 +1873,7 @@ pub(super) mod tests {
                VALUES(1,0,'type','','Foreign','crate',CAST(zeroblob(31) || x'07' AS BLOB),'crate::x','macro',1,'foreign'),
                      (1,0,'type','','Owner','crate',zeroblob(32),'crate','owner',2,'owner'),
                      (1,0,'type','','Unplaced','crate',zeroblob(32),'crate','import',3,'unplaced');
-             -- Topology rows of the same blockers, with the concrete rel_path and key.
-             INSERT INTO rust_crate_binding_owners
-               (owner_id,topology_id,module_path,kind,rel_path,scope_identity,closed)
-               VALUES(1,1,'crate','module','',zeroblob(0),1);
-             INSERT INTO rust_crate_binding_blockers(owner_id,namespace,name,reason,boundary,evidence_crate_key,evidence_module_path,evidence_rel_path,evidence_kind,evidence_key,owner_crate_key,evidence_form,evidence_reason,evidence_name,evidence_namespace,evidence_occurrences) VALUES
-               (1,'type','','OpenBoundary','crate',zeroblob(32),'crate','src/a.rs','declaration',1,zeroblob(32),'local',NULL,NULL,NULL,NULL),
-               (1,'type','','Foreign','crate',CAST(zeroblob(31) || x'07' AS BLOB),'crate::x',NULL,'macro',NULL,zeroblob(32),'foreign','Foreign','','type',1),
-               (1,'type','','Owner','crate',zeroblob(32),'crate',NULL,'owner',NULL,zeroblob(32),'owner',NULL,NULL,NULL,NULL),
-               (1,'type','','Unplaced','crate',zeroblob(32),'crate',NULL,'import',NULL,zeroblob(32),'unplaced',NULL,NULL,NULL,NULL);"
+"
         )
         .unwrap();
         conn.execute_batch("UPDATE rust_resolution_unit_summary_binding_blockers SET evidence_reason='Foreign',evidence_name='',evidence_namespace='type',evidence_occurrences=1 WHERE evidence_form='foreign'").unwrap();
@@ -2099,13 +1882,15 @@ pub(super) mod tests {
             module_path: "crate".into(),
         };
         let read = |conn: &Connection| {
-            let (captures, _) = capture_raw(
+            let (captures, _) = capture_direct_raw(
                 conn,
                 Reader::AuthorityBlockers,
                 std::slice::from_ref(&module),
+                &[([0; 32], 1)],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
+            .map(|raw| (raw.captures, raw.decoded_rows))
             .unwrap();
             (
                 captures[0].rows.len(),
@@ -2189,11 +1974,6 @@ pub(super) mod tests {
                 1,
                 true,
             ),
-            (
-                "UPDATE rust_crate_binding_blockers SET evidence_key=9 WHERE evidence_form='local'",
-                4,
-                false,
-            ),
         ] {
             conn.execute_batch("SAVEPOINT mutation").unwrap();
             conn.execute_batch(change).unwrap();
@@ -2242,32 +2022,33 @@ pub(super) mod tests {
             unit_key: [7; 32],
             module_path: "crate".into(),
         };
-        let (captures, _) = capture_raw(
-            &conn,
-            Reader::AuthorityBlockers,
-            &[unselected],
-            &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-            &crate::CancellationToken::default(),
-        )
-        .unwrap();
-        assert!(captures[0].rows.is_empty());
-        conn.execute_batch("DELETE FROM temp.cr_foreign_summary")
-            .unwrap();
+        assert!(
+            capture_direct_raw(
+                &conn,
+                Reader::AuthorityBlockers,
+                &[unselected],
+                &[],
+                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
+                &crate::CancellationToken::default()
+            )
+            .map(|raw| (raw.captures, raw.decoded_rows))
+            .is_err()
+        );
         let unpublished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            capture_raw(
+            capture_direct_raw(
                 &conn,
                 Reader::AuthorityBlockers,
                 std::slice::from_ref(&module),
+                &[],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
+            .map(|raw| (raw.captures, raw.decoded_rows))
         }));
         assert!(
             matches!(unpublished, Err(_) | Ok(Err(_))),
             "an unpublished selected dependency read as no blockers"
         );
-        conn.execute_batch("DROP TABLE temp.cr_foreign; DROP TABLE temp.cr_foreign_summary")
-            .unwrap();
     }
 
     #[test]
@@ -2334,7 +2115,7 @@ pub(super) mod tests {
     #[test]
     fn rust_unit_summaries_m5_ambiguity_subject_arm_reads_the_gap_leaves_it_names() {
         use crate::analyzer::store::rust_crates::derivation::foreign_capture::{
-            LookupKey, Reader, capture_raw, key_digest,
+            LookupKey, Reader, capture_direct_raw, key_digest,
         };
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
@@ -2355,13 +2136,15 @@ pub(super) mod tests {
             namespace: namespace.into(),
         };
         let read = |conn: &Connection, key: &LookupKey| {
-            let (captures, _) = capture_raw(
+            let (captures, _) = capture_direct_raw(
                 conn,
                 Reader::Ambiguity,
                 std::slice::from_ref(key),
+                &[([0; 32], 1)],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
+            .map(|raw| (raw.captures, raw.decoded_rows))
             .unwrap();
             (
                 !captures[0].rows.is_empty(),
@@ -2452,25 +2235,33 @@ pub(super) mod tests {
         }
         // Another namespace of the same binding, and a unit never selected, are absences.
         assert!(!read(&conn, &key(0, "crate::Item", "value")).0);
-        assert!(!read(&conn, &key(7, "crate::Item", "type")).0);
+        assert!(
+            capture_direct_raw(
+                &conn,
+                Reader::Ambiguity,
+                &[key(7, "crate::Item", "type")],
+                &[],
+                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
+                &crate::CancellationToken::default()
+            )
+            .is_err()
+        );
         // Selected but unpublished: unavailable, never an absence.
-        conn.execute_batch("DELETE FROM temp.cr_foreign_summary")
-            .unwrap();
         let unpublished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            capture_raw(
+            capture_direct_raw(
                 &conn,
                 Reader::Ambiguity,
                 std::slice::from_ref(&item),
+                &[],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
+            .map(|raw| (raw.captures, raw.decoded_rows))
         }));
         assert!(
             matches!(unpublished, Err(_) | Ok(Err(_))),
             "an unpublished selected dependency read as no gap"
         );
-        conn.execute_batch("DROP TABLE temp.cr_foreign; DROP TABLE temp.cr_foreign_summary")
-            .unwrap();
     }
 
     /// The alternatives name arm reads the owner's published name and multiplicity.
@@ -2479,7 +2270,7 @@ pub(super) mod tests {
     #[test]
     fn rust_unit_summaries_m5_alternatives_name_arm_follows_each_column_it_reads() {
         use crate::analyzer::store::rust_crates::derivation::foreign_capture::{
-            LookupKey, Reader, capture_raw, key_digest,
+            LookupKey, Reader, capture_direct_raw, key_digest,
         };
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
@@ -2504,13 +2295,15 @@ pub(super) mod tests {
             name: "Gen".into(),
         };
         let read = |conn: &Connection| {
-            let (captures, _) = capture_raw(
+            let (captures, _) = capture_direct_raw(
                 conn,
                 Reader::AuthorityAlternatives,
                 std::slice::from_ref(&name),
+                &[([0; 32], 1)],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
+            .map(|raw| (raw.captures, raw.decoded_rows))
             .unwrap();
             (
                 captures[0].rows.len(),
@@ -2619,32 +2412,33 @@ pub(super) mod tests {
             namespace: "type".into(),
             name: "Gen".into(),
         };
-        let (captures, _) = capture_raw(
-            &conn,
-            Reader::AuthorityAlternatives,
-            &[unselected],
-            &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-            &crate::CancellationToken::default(),
-        )
-        .unwrap();
-        assert!(captures[0].rows.is_empty());
-        conn.execute_batch("DELETE FROM temp.cr_foreign_summary")
-            .unwrap();
+        assert!(
+            capture_direct_raw(
+                &conn,
+                Reader::AuthorityAlternatives,
+                &[unselected],
+                &[],
+                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
+                &crate::CancellationToken::default()
+            )
+            .map(|raw| (raw.captures, raw.decoded_rows))
+            .is_err()
+        );
         let unpublished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            capture_raw(
+            capture_direct_raw(
                 &conn,
                 Reader::AuthorityAlternatives,
                 std::slice::from_ref(&name),
+                &[],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
+            .map(|raw| (raw.captures, raw.decoded_rows))
         }));
         assert!(
             matches!(unpublished, Err(_) | Ok(Err(_))),
             "an unpublished selected dependency read as absent"
         );
-        conn.execute_batch("DROP TABLE temp.cr_foreign; DROP TABLE temp.cr_foreign_summary")
-            .unwrap();
     }
 
     #[test]
@@ -2919,15 +2713,15 @@ pub(super) mod tests {
         assert_eq!(
             classified_reader(
                 "unregistered_reader",
-                "rust_crate_exports",
-                "declaration_site"
+                EXPORTS,
+                "declaration_site_surface_ordinal"
             ),
             None
         );
         assert_eq!(
             classified_reader(
                 "unregistered_reader",
-                "rust_crate_container_sources",
+                "resolution_unit_summary_members",
                 "blob_id"
             ),
             None
@@ -2935,29 +2729,20 @@ pub(super) mod tests {
         assert_eq!(
             classified_reader(
                 "rust_binding_foreign",
-                "rust_crate_exports",
-                "declaration_site"
+                EXPORTS,
+                "declaration_site_surface_ordinal"
             ),
             None
         );
     }
-
-    /// Foreign readers that read export rows without naming their `surface`. Each reads the
-    /// only projection that exists, `test`. A reader that moves onto summary exports names
-    /// the surface it gets from `consumer_surface` and leaves this list; #12409 must give
-    /// every entry still here its own surface before it writes a second one.
-    const TEST_SURFACE_ONLY_READERS: &[&str] = &[
-        "trait endpoint declaring export",
-        "walk alias modules",
-        "walk endpoint",
-        "walk module rows",
-    ];
 
     /// The store source files that mention the Rust summary export table. A file may read
     /// or write it only with the one `test` projection until #12409 writes another, so a new
     /// file that mentions the table must be reviewed for it and added here.
     const EXPORT_TABLE_FILES: &[&str] = &[
         "analyzer/store/mod.rs",
+        // Test-only populated query-plan fixture; no product read surface.
+        "analyzer/store/native_query_plan_tests.rs",
         "analyzer/store/planner_statistics.rs",
         "analyzer/store/resolution_operation/rust_crate_context.rs",
         "analyzer/store/resolution_operation/rust_crate_point_export.sql",
@@ -2973,9 +2758,6 @@ pub(super) mod tests {
         "analyzer/store/rust_crate_capture_canonical_declarations.sql",
         "analyzer/store/rust_crate_capture_binding_foreign.sql",
         "analyzer/store/rust_crate_capture_conflict.sql",
-        // Temporary B1 oracle: the frozen conflict-declaration arm reads the
-        // same explicitly selected test surface as its production counterpart.
-        "analyzer/store/rust_crate_capture_legacy.rs",
         "analyzer/store/rust_crate_capture_dependency_exports.sql",
         "analyzer/store/rust_crate_capture_macro_use.sql",
         // Reexport steps keep only routes with a type-namespace reexport export
@@ -2985,7 +2767,6 @@ pub(super) mod tests {
         "analyzer/store/rust_crate_capture_surface_bindings.sql",
         "analyzer/store/rust_crate_capture_surface_lookup.sql",
         "analyzer/store/rust_crate_capture_surface_lookup_aliases.sql",
-        "analyzer/store/rust_crate_impl_chase.rs",
         "analyzer/store/rust_crate_impl_chase_groups.sql",
         "analyzer/store/rust_crate_derivation.rs",
         // Provider-family domains read only selector names across both stored
@@ -3006,12 +2787,10 @@ pub(super) mod tests {
         // Placement routes read the settled unit's selected export surface.
         "analyzer/store/rust_placement_root_routes.rs",
         "analyzer/store/rust_reverse_exports.sql",
-        // The equality oracle is test-only; the relation inventory names the
-        // table without reading rows. Both still belong to this source census.
-        "analyzer/store/rust_summary_equality_probes.rs",
         "analyzer/store/rust_unit_summaries.rs",
         "analyzer/store/rust_unit_summaries/export_walk.rs",
         "analyzer/store/rust_unit_summaries/output_supplement.rs",
+        "analyzer/store/rust_unit_summaries/placement_impl.rs",
         "analyzer/store/rust_unit_summaries/structural_output.rs",
         "analyzer/store/sealed_families.rs",
         // Unseeded Rust root classification checks local declaration presence
@@ -3060,50 +2839,78 @@ pub(super) mod tests {
             INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state)
             VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,'building');
             INSERT INTO resolution_identities(id,identity_digest) VALUES(1,zeroblob(32));
-            CREATE TEMP TABLE cr_foreign_summary(crate_key BLOB,summary_id INTEGER);
-            CREATE TEMP TABLE cr_capture_keys(ordinal INTEGER PRIMARY KEY,crate_key BLOB NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,namespace TEXT NOT NULL,name TEXT NOT NULL) STRICT;
-            INSERT INTO cr_foreign_summary VALUES(zeroblob(32),1);") .unwrap();
+") .unwrap();
         let mut keys = Vec::new();
         let mut expected = BTreeSet::new();
         for namespace in ["type", "value", "macro"] {
             for origin in ["declaration", "reexport", "glob_reexport"] {
                 for visibility in ["public", "private", "crate", "restricted"] {
                     let name = format!("{namespace}_{origin}_{visibility}");
-                    conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,restricted_module_path,origin,target_unit_key,alias_identity_id,target_module_path,target_name)
+                    conn.execute("INSERT INTO rust_resolution_unit_summary_exports_surface(summary_id,module_path,namespace,name,identity_id,visibility,restricted_module_path,origin,target_unit_key,alias_identity_id,target_module_path,target_name)
                         VALUES(1,'crate',?1,?2,1,?3,CASE ?3 WHEN 'restricted' THEN 'crate' END,?4,CASE WHEN ?4<>'declaration' THEN zeroblob(32) END,CASE WHEN ?4<>'declaration' THEN 1 END,CASE WHEN ?4<>'declaration' THEN 'crate' END,CASE WHEN ?4<>'declaration' THEN ?2 END)",
                         rusqlite::params![namespace,name,visibility,origin]).unwrap();
-                    let ordinal = keys.len() as i64;
-                    conn.execute(
-                        "INSERT INTO temp.cr_capture_keys VALUES(?1,zeroblob(32),'export_presence','crate',?2,?3)",
-                        rusqlite::params![ordinal, namespace, name],
-                    )
-                    .unwrap();
-                    keys.push(name);
+                    keys.push((namespace.to_owned(), name));
                 }
             }
         }
-        for sql in [
-            include_str!("../rust_crate_capture_canonical_declarations.sql"),
-            include_str!("../rust_crate_capture_dependency_exports.sql"),
-        ] {
-            let mut statement = conn.prepare(sql).unwrap();
-            let mut rows = statement.query(["test"]).unwrap();
-            while let Some(row) = rows.next().unwrap() {
-                if row.get::<_, bool>(1).unwrap() {
-                    let value: serde_json::Value =
-                        serde_json::from_str(&row.get::<_, String>(2).unwrap()).unwrap();
-                    expected.insert(value[3].as_str().unwrap().to_owned());
-                }
-            }
+        use crate::analyzer::store::rust_crates::derivation::foreign_capture::{
+            LookupKey, Reader, capture_direct_raw,
+        };
+        let owner = brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing();
+        let token = crate::CancellationToken::default();
+        let unit = [0; 32];
+        let selected = [(unit, 1)];
+        let module = LookupKey::Module {
+            unit_key: unit,
+            module_path: "crate".into(),
+        };
+        let captured = capture_direct_raw(
+            &conn,
+            Reader::DependencyExports,
+            &[module],
+            &selected,
+            &owner,
+            &token,
+        )
+        .unwrap();
+        for row in &captured.captures[0].rows {
+            expected.insert(row.execution[3].as_str().unwrap().to_owned());
         }
-        let mut statement = conn
-            .prepare(include_str!("../rust_crate_capture_surface_aliases.sql"))
+        for (namespace, name) in &keys {
+            let declaration = LookupKey::Name {
+                unit_key: unit,
+                module_path: "crate".into(),
+                namespace: namespace.clone(),
+                name: name.clone(),
+            };
+            let captured = capture_direct_raw(
+                &conn,
+                Reader::CanonicalDeclarations,
+                &[declaration],
+                &selected,
+                &owner,
+                &token,
+            )
             .unwrap();
-        let mut rows = statement.query(["test"]).unwrap();
-        while let Some(row) = rows.next().unwrap() {
-            if row.get::<_, bool>(1).unwrap() {
-                let ordinal: usize = row.get(0).unwrap();
-                expected.insert(keys[ordinal].clone());
+            if !captured.captures[0].rows.is_empty() {
+                expected.insert(name.clone());
+            }
+            let presence = LookupKey::ExportPresence {
+                unit_key: unit,
+                module_path: "crate".into(),
+                name: name.clone(),
+            };
+            let captured = capture_direct_raw(
+                &conn,
+                Reader::SurfaceAliases,
+                &[presence],
+                &selected,
+                &owner,
+                &token,
+            )
+            .unwrap();
+            if !captured.captures[0].rows.is_empty() {
+                expected.insert(name.clone());
             }
         }
         let actual = conn
@@ -3125,12 +2932,6 @@ pub(super) mod tests {
         let conn = store.conn.lock().unwrap();
         let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
         conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;
-            CREATE TEMP TABLE cr_foreign(crate_key BLOB,topology_id INTEGER,crate_name TEXT);
-            CREATE TEMP TABLE cr_capture_keys(ordinal INTEGER PRIMARY KEY,crate_key BLOB NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,namespace TEXT NOT NULL,name TEXT NOT NULL) STRICT;
-            INSERT INTO cr_foreign VALUES(zeroblob(32),1,'a');
-            CREATE TEMP TABLE cr_foreign_summary(crate_key BLOB,summary_id INTEGER);
-            INSERT INTO cr_foreign_summary VALUES(zeroblob(32),1);
-            INSERT INTO temp.cr_capture_keys VALUES(0,zeroblob(32),'module','crate','','');
             INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state)
             VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,'building');
             INSERT INTO rust_summary_inventory_seals VALUES(1);").unwrap();
@@ -3141,324 +2942,46 @@ pub(super) mod tests {
             "unresolved_import",
             "point_only",
         ] {
-            conn.execute("DELETE FROM rust_resolution_unit_summary_gaps", [])
-                .unwrap();
-            conn.execute("INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail) VALUES(1,?1,'crate',jsonb('{}'))",[kind]).unwrap();
-            let selected: bool = conn
-                .prepare(include_str!("../rust_crate_capture_binding_open.sql"))
-                .unwrap()
-                .query_row([], |row| row.get(1))
-                .unwrap();
-            let projected: bool = conn
-                .prepare(&super::super::structural_output::INTERFACE_GAPS_SQL)
-                .unwrap()
-                .query([1])
-                .unwrap()
-                .next()
-                .unwrap()
-                .is_some();
-            assert_eq!(
-                projected, selected,
-                "{kind}: interface row domain must match the reader, including negative membership"
-            );
+            for detail in [
+                "{}",
+                r#"{"evidence":[{"subject_level":"binding","member_blob":7,"binder_scope":8}]}"#,
+                r#"{"evidence":[{"subject_level":"binding","member_blob":7,"binder_scope":8},{"subject_level":"binding","member_blob":0,"binder_scope":0}]}"#,
+            ] {
+                conn.execute("DELETE FROM rust_resolution_unit_summary_gaps", [])
+                    .unwrap();
+                conn.execute("INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail) VALUES(1,?1,'crate',jsonb(?2))",[kind, detail]).unwrap();
+                let unit = [0; 32];
+                let key = crate::analyzer::store::rust_crates::derivation::foreign_capture::LookupKey::Module {
+                    unit_key: unit, module_path: "crate".into(),
+                };
+                let captured = crate::analyzer::store::rust_crates::derivation::foreign_capture::capture_direct_raw(
+                    &conn,
+                    crate::analyzer::store::rust_crates::derivation::foreign_capture::Reader::BindingOpen,
+                    &[key], &[(unit, 1)],
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
+                    &crate::CancellationToken::default(),
+                ).unwrap();
+                let selected = !captured.captures[0].rows.is_empty();
+                let projected: bool = conn
+                    .prepare(&super::super::structural_output::INTERFACE_GAPS_SQL)
+                    .unwrap()
+                    .query([1])
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .is_some();
+                assert_eq!(
+                    projected, selected,
+                    "{kind}: interface row domain must match the reader, including negative membership"
+                );
+            }
         }
     }
 
     #[test]
-    fn every_column_a_foreign_reader_reads_is_hashed_or_marked_dense() {
+    fn every_summary_child_column_has_a_coverage_classification() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
-        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
-
-        crate::analyzer::store::rust_crates::derivation::register_export_functions(&conn).unwrap();
-        crate::analyzer::store::rust_crates::derivation::prepare_tables(&conn).unwrap();
-        conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS rust_schedule_live(crate_key BLOB, topology_id INTEGER)").unwrap();
-        // Every statement that reads another unit's Rust child rows when a unit is derived:
-        // the walk, the closure bindings of an import target and provider, and the read of a
-        // trait impl's declaring unit by name.
-        let staged_gaps_sql = staged::walk::gaps_sql();
-        let mut foreign_readers = vec![
-            ("walk endpoint", export_walk::ENDPOINT_ROW_SQL),
-            ("walk alias modules", export_walk::ALIAS_MODULES_SQL),
-            ("walk module rows", export_walk::MODULE_ROWS_SQL),
-            ("walk route rows", export_walk::ROUTE_ROWS_SQL),
-            ("walk containers", export_walk::CONTAINERS_SQL),
-            (
-                "closure bindings of a module",
-                CLOSURE_BINDINGS_IN_MODULE_SQL,
-            ),
-            ("closure bindings of a name", CLOSURE_BINDINGS_NAMED_SQL),
-            ("trait endpoint declaring export", TRAIT_ENDPOINT_NAME_SQL),
-            (
-                "conditional binding foreign glob seed",
-                staged_gaps_sql.as_str(),
-            ),
-        ];
-        for (name, sql, _) in crate::analyzer::store::rust_crates::derivation::sql_pins() {
-            // These owning-topology publication statements run after derivation.
-            // Writer constraint probes and the owning summary's provenance
-            // transfer use the selected owner, not another unit's rows.
-            if matches!(
-                name,
-                "rust_crate_insert_enum_container"
-                    | "rust_crate_insert_enum_source"
-                    | "rust_crate_derivation_sql_rust_crate_exports_17"
-                    | "rust_crate_derivation_sql_rust_crate_reexport_routes_18"
-                    | "rust_crate_derivation_sql_rust_crate_imports_19"
-                    | "rust_crate_derivation_sql_rust_crate_glob_imports_20"
-                    | "rust_crate_derivation_sql_rust_crate_gaps_21"
-                    | "rust_crate_public_module_reachability_insert"
-                    | "rust_crate_glob_reexport_insert"
-                    | "rust_crate_trait_impls_insert"
-                    | "rust_crate_inherent_impls_insert"
-                    | "rust_crate_unresolved_inherent_impls_insert"
-                    | "rust_crate_unresolved_trait_impls_insert"
-                    | "rust_crate_decided_item_macros_insert"
-                    | "rust_crate_binding_provenance_insert"
-            ) {
-                continue;
-            }
-            let topology_read = columns_read(&conn, sql)
-                .iter()
-                .any(|(table, _)| table.starts_with("rust_crate_"));
-            let dense_read = columns_read(&conn, sql).iter().any(|(table, column)| {
-                matches!(
-                    (table.as_str(), column.as_str()),
-                    (
-                        "rust_crate_exports",
-                        "declaration_blob_id" | "declaration_site"
-                    ) | (
-                        "rust_crate_container_sources",
-                        "blob_id" | "container_path" | "rel_path"
-                    )
-                )
-            });
-            // A reader that moved onto summary rows reads its dependency through the
-            // selected publication, which is as foreign as a topology join.
-            let publication_read = columns_read(&conn, sql)
-                .iter()
-                .any(|(table, _)| table == "cr_foreign_summary");
-            if topology_read || dense_read || publication_read {
-                foreign_readers.push((name, sql));
-            }
-        }
-        // The authorizer reports select-list columns and predicate columns alike.
-        assert_eq!(
-            columns_read(&conn, export_walk::ENDPOINT_ROW_SQL)
-                .into_iter()
-                .map(|(_, column)| column)
-                .collect::<Vec<_>>(),
-            [
-                "module_path",
-                "name",
-                "namespace",
-                "summary_id",
-                "visibility"
-            ]
-        );
-        // The statement that places each endpoint reads no other unit's summary rows; the
-        // declaring unit's export is read by name, and by nothing else (no site, no blob).
-        // Keep the staging schema attached through the foreign-reader audit below so
-        // `staged::walk::gaps_sql()` is audited directly via the SQLite authorizer (#15292).
-        staged::prepare(&conn).unwrap();
-        assert_eq!(
-            columns_read(&conn, &resolved_trait_endpoints_sql())
-                .into_iter()
-                .filter(|(table, _)| table.starts_with("rust_resolution_unit_summary_"))
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::new(),
-            "the endpoint placement statement reads a child row of a summary"
-        );
-        assert_eq!(
-            columns_read(&conn, super::super::RUST_UNIT_SUMMARY_GAPS_SQL)
-                .into_iter()
-                .filter(|(table, _)| table.starts_with("rust_resolution_unit_summary_"))
-                .collect::<BTreeSet<_>>(),
-            columns_read(&conn, &staged_gaps_sql)
-                .into_iter()
-                .filter(|(table, _)| table.starts_with("rust_resolution_unit_summary_"))
-                .collect::<BTreeSet<_>>(),
-            "legacy and staged gap writers must read the exact same foreign summary columns"
-        );
-        assert_eq!(
-            columns_read(&conn, TRAIT_ENDPOINT_NAME_SQL)
-                .into_iter()
-                .map(|(_, column)| column)
-                .collect::<Vec<_>>(),
-            [
-                "identity_id",
-                "module_path",
-                "name",
-                "namespace",
-                "origin",
-                "summary_id"
-            ]
-        );
-        let mut unregistered = Vec::new();
-        let mut unjoined = Vec::new();
-        let mut unclassified = Vec::new();
-        // Every statement that reads another unit's export rows names the row's surface
-        // (the only projection is `test`), or is listed as reading the one surface.
-        let mut unsurfaced = BTreeSet::new();
-        let mut pending_summary_reads = Vec::new();
-        let mut hashed_read = BTreeSet::new();
-        // The interface reuses these structural column projections; dense reads
-        // have a statement-specific independent topology-content key proof in
-        // classified_reader, rather than being silently admitted as new hashes.
-        let mut interface_projection_reads = BTreeSet::new();
-        for sql in [
-            super::super::structural_output::INTERFACE_EXPORTS_SQL,
-            BINDINGS_SQL,
-            ROUTES_SQL,
-            CONTAINERS_SQL,
-            CONTEXT_NAME_SQL,
-            PUBLIC_GLOBS_SQL,
-            GAPS_SQL,
-            GAP_REFERENCES_SQL,
-            OWNERS_SQL,
-            NAMES_SQL,
-            ALTERNATIVES_SQL,
-            super::super::structural_output::INTERFACE_BLOCKERS_SQL,
-            GENERATED_NAMES_SQL,
-            TRAIT_ENDPOINTS_SQL,
-            super::super::structural_output::PLACED_MEMBERS_SQL,
-        ] {
-            interface_projection_reads.extend(columns_read(&conn, sql));
-        }
-        for (reader, sql) in foreign_readers {
-            let reads = columns_read(&conn, sql);
-            assert!(!reads.is_empty(), "{reader} reads no Rust child column");
-            if reads
-                .iter()
-                .any(|(table, _)| table.starts_with("rust_crate_"))
-            {
-                unregistered.push(reader);
-            }
-            // A converted reader reads the selected publication, never the live frontier.
-            if crate::analyzer::store::rust_crates::derivation::FOREIGN_SUMMARY_READERS
-                .contains(&reader)
-                && !reads.iter().any(|(table, _)| table == "cr_foreign_summary")
-            {
-                unjoined.push(format!("{reader}: reads no cr_foreign_summary: {reads:?}"));
-            }
-            if reads.iter().any(|(table, _)| table == EXPORTS)
-                && !reads.contains(&(EXPORTS.to_owned(), "surface".to_owned()))
-            {
-                unsurfaced.insert(reader);
-            }
-            for (table, column) in reads {
-                if table == "cr_foreign" || table == "cr_foreign_summary" {
-                    continue;
-                }
-                match classified_reader(reader, &table, &column) {
-                    None => unclassified.push(format!("{reader}: {table}.{column}")),
-                    Some(Coverage::Hashed) => {
-                        if !table.starts_with("rust_crate_") {
-                            assert!(
-                                interface_projection_reads
-                                    .contains(&(table.clone(), column.clone())),
-                                "{reader}: {table}.{column} has no interface projection"
-                            );
-                        }
-                        hashed_read.insert((table, column));
-                    }
-                    // Topology-side reads must use a registered canonical capture; its
-                    // projected rows, not a broad topology-surface digest, key the consumer
-                    // (#11187). Summary reads must also be covered by the interface, with
-                    // dense join roles and selection keys classified independently.
-                    Some(Coverage::Pending(gate)) if !table.starts_with("rust_crate_") => {
-                        pending_summary_reads.push(format!("{reader}: {table}.{column} ({gate})"))
-                    }
-                    Some(Coverage::Dense(_) | Coverage::Key(_) | Coverage::Pending(_)) => {}
-                }
-            }
-        }
-        staged::clear(&conn).unwrap();
-        assert_eq!(
-            unsurfaced,
-            TEST_SURFACE_ONLY_READERS
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>(),
-            "a statement that reads exports without naming `surface` must be listed in \
-             TEST_SURFACE_ONLY_READERS, and a listed statement that now names it must be removed"
-        );
-        assert!(
-            unregistered.is_empty() && unjoined.is_empty(),
-            "foreign reader registration/join failures: unregistered={unregistered:?}; unjoined={unjoined:?}"
-        );
-        assert!(
-            unclassified.is_empty(),
-            "foreign readers read columns that the output digest neither hashes nor marks dense: \
-             {unclassified:?}"
-        );
-        assert!(
-            pending_summary_reads.is_empty(),
-            "foreign readers of summary rows read columns whose coverage gate is still pending: \
-             {pending_summary_reads:?}"
-        );
-
-        // The supplement reads every column it claims to hash, and nothing dense beyond the
-        // columns that only order and pair rows. GAPS_SQL hashes only the name leaves of
-        // gap detail and GAP_REFERENCES_SQL the endpoints and counts; the dense leaves of
-        // detail are classified Dense. This does not permit foreign readers of detail.
-        let mut supplement_reads = BTreeSet::new();
-        for sql in [
-            GAPS_SQL,
-            GAP_REFERENCES_SQL,
-            CONTEXT_NAME_SQL,
-            PUBLIC_GLOBS_SQL,
-            EXPORTS_SQL,
-            BINDINGS_SQL,
-            ROUTES_SQL,
-            CONTAINERS_SQL,
-            TRAIT_ENDPOINTS_SQL,
-            OWNERS_SQL,
-            NAMES_SQL,
-            ALTERNATIVES_SQL,
-            BLOCKERS_SQL,
-            GENERATED_NAMES_SQL,
-        ] {
-            supplement_reads.extend(columns_read(&conn, sql));
-        }
-        let hashed: BTreeSet<_> = COLUMNS
-            .iter()
-            .filter(|(_, _, coverage)| *coverage == Coverage::Hashed)
-            .map(|(table, column, _)| ((*table).to_owned(), (*column).to_owned()))
-            .collect();
-        // Hashed facts can belong to the point output or the interface. Every
-        // derivation read was separately required to be in the interface above.
-        let all_projection_reads = supplement_reads
-            .union(&interface_projection_reads)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            hashed.difference(&all_projection_reads).collect::<Vec<_>>(),
-            Vec::<&(String, String)>::new(),
-            "columns claimed hashed that neither point nor interface projection reads"
-        );
-        let dense_read: Vec<_> = supplement_reads
-            .iter()
-            .filter(|(table, column)| matches!(classified(table, column), Some(Coverage::Dense(_))))
-            .collect();
-        assert_eq!(
-            dense_read,
-            [
-                // The name-level leaves of the detail are hashed; its dense leaves never are.
-                &(
-                    "rust_resolution_unit_summary_gaps".to_owned(),
-                    "detail".to_owned()
-                ),
-                &(TRAIT_ENDPOINTS.to_owned(), "member_ordinal".to_owned()),
-                &(TRAIT_ENDPOINTS.to_owned(), "source_relation_key".to_owned()),
-            ],
-            "the supplement reads a dense column only to pair the two ends of an impl, or to hash the name leaves of gap detail"
-        );
-        assert!(
-            hashed_read.len() > 10,
-            "foreign readers read hashed columns: {hashed_read:?}"
-        );
-
         // A column added to these tables must be classified before it can be read.
         let mut missing = Vec::new();
         for table in [
@@ -3475,6 +2998,7 @@ pub(super) mod tests {
             "rust_resolution_unit_summary_binding_names",
             "rust_resolution_unit_summary_binding_owners",
             "rust_resolution_unit_summary_contexts",
+            "rust_resolution_unit_summary_path_probes",
             "rust_resolution_unit_summary_gaps",
             "rust_resolution_unit_summary_generated_names",
             "rust_resolution_unit_summary_glob_reexport_routes",

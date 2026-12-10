@@ -49,9 +49,11 @@ pub(super) struct PresentationWindow {
 }
 
 #[derive(Clone, Copy)]
-enum NodeSelection {
+pub(super) enum NodeSelection {
     Span,
     Recorded(Option<u32>),
+    MissingRevision,
+    ConflictingRevisions,
 }
 
 struct Demand<'a> {
@@ -61,9 +63,128 @@ struct Demand<'a> {
     role: SiteRoleRef<'a>,
     node: NodeSelection,
     facts: Option<&'a FileFacts>,
+    caller_revision: CallerRevision,
     matched: Option<u32>,
     // Hash of decoded bytes, never compared with an indexed raw blob OID.
     observed_source: Option<git2::Oid>,
+}
+
+/// The same written site used by presentation, without rendering its text.
+pub(super) fn selected_site(
+    row: &PipelineRow,
+) -> Option<(&ProjectFile, Range, NodeSelection, Option<&FileFacts>)> {
+    if !matches!(
+        row.value,
+        PipelineValue::ExpressionSite(_)
+            | PipelineValue::CallArgument(_)
+            | PipelineValue::CallBinding(_)
+    ) {
+        return None;
+    }
+    let mut selected = None;
+    native_demands(row, |demand| {
+        assert!(
+            selected.is_none(),
+            "a scalar site row has at most one written site"
+        );
+        selected = Some((demand.file, demand.range, demand.node, demand.facts));
+    });
+    selected
+}
+
+/// Compare the raw indexed caller revision captured when the site was produced.
+pub(super) fn caller_revision(row: &PipelineRow) -> CallerRevision {
+    match &row.value {
+        PipelineValue::ExpressionSite(site) => site.call_site.8,
+        _ => CallerRevision::Missing,
+    }
+}
+
+pub(super) fn indexed_caller_revision(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+) -> CallerRevision {
+    let Some(oid) = analyzer.indexed_blob_oid(file) else {
+        return CallerRevision::Missing;
+    };
+    let Some(variant) = analyzer.selected_parse_variant(file) else {
+        return CallerRevision::Missing;
+    };
+    let mut digest = LengthDelimitedDigest::new(b"bifrost.code_query.caller_revision.v1");
+    digest.push(oid.as_bytes());
+    digest.push(variant.as_bytes());
+    CallerRevision::Known(ContentIdentity::from_digest(digest.finish()))
+}
+
+pub(super) fn caller_revision_matches(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    revision: CallerRevision,
+) -> bool {
+    matches!(revision, CallerRevision::Known(_))
+        && indexed_caller_revision(analyzer, file) == revision
+}
+
+/// Check the source used by rendering against its raw indexed blob. The
+/// ordinary UTF-8 case needs no additional source acquisition.
+fn caller_source_matches_index(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    owner: Option<&RetentionBudget>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<bool, PreparationError> {
+    let Some(indexed) = analyzer.indexed_blob_oid(file) else {
+        return Ok(false);
+    };
+    if git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).ok() == Some(indexed) {
+        return Ok(true);
+    }
+    // Lossy decoding does not preserve the original blob bytes. Retain a
+    // bounded snapshot only for that case, and compare its text and raw OID.
+    let maximum = source.len().saturating_mul(4);
+    let _lease = admit_vec::<u8>(owner, maximum)?;
+    let language = crate::analyzer::common::language_for_file(file);
+    match analyzer
+        .structural_fact_providers()
+        .into_iter()
+        .find(|provider| provider.structural_language() == language)
+        .map(|provider| provider.structural_source_limited(file, maximum, cancellation))
+    {
+        Some(StructuralSourceLimitedOutcome::Available(snapshot)) => {
+            Ok(snapshot.oid() == indexed && snapshot.source() == source)
+        }
+        // This is a verification of already selected source, not hydration:
+        // exceeding its bound proves the current snapshot is different.
+        Some(StructuralSourceLimitedOutcome::Exceeded { .. }) => Ok(false),
+        Some(StructuralSourceLimitedOutcome::Cancelled) => Err(PreparationError::Cancelled),
+        Some(StructuralSourceLimitedOutcome::Unavailable) | None => Ok(false),
+    }
+}
+
+/// Facts retained by the row itself or by same-file seed traces are the only
+/// evidence of the revision that produced its written site.
+pub(super) fn site_revisions<'a>(
+    row: &'a PipelineRow,
+    file: &'a ProjectFile,
+    held: Option<&'a FileFacts>,
+) -> impl Iterator<Item = &'a FileFacts> + 'a {
+    let seed = match &row.value {
+        PipelineValue::CallArgument(value) => value.shape.seed.as_deref(),
+        PipelineValue::CallBinding(value) => value.site.shape.seed.as_deref(),
+        _ => None,
+    };
+    held.into_iter()
+        .chain(
+            seed.filter(|seed| &seed.file == file)
+                .map(|seed| seed.facts.as_ref()),
+        )
+        .chain(
+            row.traces
+                .iter()
+                .filter(move |trace| &trace.seed.file == file)
+                .map(|trace| trace.seed.facts.as_ref()),
+        )
 }
 
 // References only: native rows retain the already-accounted facts backing.
@@ -82,7 +203,50 @@ fn argument_role(position: Option<usize>, name: Option<&str>) -> SiteRoleRef<'_>
 }
 
 fn demands<'a>(row: &'a PipelineRow, mut visit: impl FnMut(Demand<'a>)) {
-    let mut push = |file, range, role, node, facts| {
+    if !matches!(row.value, PipelineValue::Pair(_)) {
+        presentation_native_demands(row, &mut visit);
+        return;
+    }
+    // Rendering visits each nested side in left-to-right order, including
+    // repeated shared pairs. Each visit consumes its own presentation slot.
+    let mut pending = vec![row];
+    while let Some(row) = pending.pop() {
+        if let PipelineValue::Pair(pair) = &row.value {
+            pending.push(&pair.right);
+            pending.push(&pair.left);
+        } else {
+            presentation_native_demands(row, &mut visit);
+        }
+    }
+}
+
+fn presentation_native_demands<'a>(row: &'a PipelineRow, mut visit: impl FnMut(Demand<'a>)) {
+    native_demands(row, |mut demand| {
+        if matches!(
+            row.value,
+            PipelineValue::ExpressionSite(_)
+                | PipelineValue::CallArgument(_)
+                | PipelineValue::CallBinding(_)
+        ) {
+            demand.caller_revision = caller_revision(row);
+            let mut revisions = site_revisions(row, demand.file, demand.facts);
+            if matches!(demand.caller_revision, CallerRevision::Conflict) {
+                demand.node = NodeSelection::ConflictingRevisions;
+            } else if let Some(first) = revisions.next() {
+                if revisions.any(|other| first.source_identity() != other.source_identity()) {
+                    demand.node = NodeSelection::ConflictingRevisions;
+                }
+                demand.facts = Some(first);
+            } else if matches!(demand.caller_revision, CallerRevision::Missing) {
+                demand.node = NodeSelection::MissingRevision;
+            }
+        }
+        visit(demand);
+    });
+}
+
+fn native_demands<'a>(row: &'a PipelineRow, mut visit: impl FnMut(Demand<'a>)) {
+    let mut push = |file, range, role, node, facts: Option<&'a FileFacts>| {
         visit(Demand {
             ordinal: 0,
             file,
@@ -90,6 +254,7 @@ fn demands<'a>(row: &'a PipelineRow, mut visit: impl FnMut(Demand<'a>)) {
             role,
             node,
             facts,
+            caller_revision: CallerRevision::Missing,
             matched: None,
             observed_source: None,
         })
@@ -144,15 +309,10 @@ fn demands<'a>(row: &'a PipelineRow, mut visit: impl FnMut(Demand<'a>)) {
         }
         PipelineValue::CallBinding(value) => {
             let row = value.row();
-            if let Some(id) = &row.argument_id {
-                let argument = value
-                    .site
-                    .shape
-                    .report
-                    .arguments
-                    .iter()
-                    .find(|argument| &argument.id == id)
-                    .expect("a binding names an argument of its own shape");
+            debug_assert_eq!(row.argument_id.is_some(), value.argument_index.is_some());
+            if let Some(index) = value.argument_index {
+                let argument = &value.site.shape.report.arguments[index as usize];
+                debug_assert_eq!(row.argument_id.as_deref(), Some(argument.id.as_str()));
                 push(
                     &value.site.report.file,
                     argument.range,
@@ -351,6 +511,25 @@ impl<'a> PresentationWindowBuilder<'a> {
             return Ok(());
         }
         let window = &mut self.requested[start..end];
+        if source_admission_refused(analyzer, file) {
+            let admission = SiteAdmission::new(self.window.owner.as_ref());
+            let path = admission.path(file);
+            for demand in window.iter() {
+                self.window.slots[demand.ordinal] = Some((|| {
+                    Ok(SiteProjection {
+                        path: path.clone()?,
+                        role: site_context::role_view(demand.role, &admission)?,
+                        value: site_context::value_view(
+                            SiteValueRef::Unknown(UnknownValueCauseRef::NotAnalyzed(
+                                &site_context::NotAnalyzedCause::Unknown,
+                            )),
+                            &admission,
+                        )?,
+                    })
+                })());
+            }
+            return Ok(());
+        }
         let observed_source = source.map(|source| {
             git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
                 .expect("hash selected decoded source")
@@ -366,6 +545,18 @@ impl<'a> PresentationWindowBuilder<'a> {
         let trace_start = self.trace_facts.partition_point(|trace| trace.file < file);
         let trace_end = trace_start
             + self.trace_facts[trace_start..].partition_point(|trace| trace.file == file);
+        if window.iter().any(|demand| {
+            matches!(demand.caller_revision, CallerRevision::Known(_))
+                && !caller_revision_matches(analyzer, file, demand.caller_revision)
+        }) {
+            return Err(PreparationError::Snapshot(file.clone()));
+        }
+        if window
+            .iter()
+            .any(|demand| matches!(demand.node, NodeSelection::ConflictingRevisions))
+        {
+            return Err(PreparationError::Snapshot(file.clone()));
+        }
         let held = window.iter().filter_map(|demand| demand.facts).chain(
             self.trace_facts[trace_start..trace_end]
                 .iter()
@@ -373,6 +564,20 @@ impl<'a> PresentationWindowBuilder<'a> {
         );
         let provided = held.clone().next();
         let selected_source = source.or_else(|| provided.map(FileFacts::source));
+        if window
+            .iter()
+            .any(|demand| matches!(demand.caller_revision, CallerRevision::Known(_)))
+            && let Some(source) = selected_source
+            && !caller_source_matches_index(
+                analyzer,
+                file,
+                source,
+                self.window.owner.as_ref(),
+                cancellation,
+            )?
+        {
+            return Err(PreparationError::Snapshot(file.clone()));
+        }
         for facts in held {
             #[cfg(test)]
             super::admission_acceptance::observe_held_fact();
@@ -385,9 +590,12 @@ impl<'a> PresentationWindowBuilder<'a> {
                 .expect("hash selected decoded source")
         });
         let acquired = if provided.is_none()
-            && window
-                .iter()
-                .any(|demand| !matches!(demand.node, NodeSelection::Recorded(None)))
+            && window.iter().any(|demand| {
+                !matches!(
+                    demand.node,
+                    NodeSelection::Recorded(None) | NodeSelection::MissingRevision
+                )
+            })
             && let Some(source) = source
         {
             let language = crate::analyzer::common::language_for_file(file);
@@ -416,6 +624,12 @@ impl<'a> PresentationWindowBuilder<'a> {
         #[cfg(test)]
         super::admission_acceptance::observe_acquired(file, acquired.as_ref());
         let facts = provided.or(acquired.as_deref());
+        if window.iter().any(|demand| {
+            matches!(demand.caller_revision, CallerRevision::Known(_))
+                && !caller_revision_matches(analyzer, file, demand.caller_revision)
+        }) {
+            return Err(PreparationError::Snapshot(file.clone()));
+        }
         if let Some(facts) = facts {
             if source.is_some_and(|source| facts.source() != source) {
                 return Err(PreparationError::Snapshot(file.clone()));
@@ -446,19 +660,33 @@ impl<'a> PresentationWindowBuilder<'a> {
         let path = admission.path(file);
         for demand in window.iter() {
             let value = match demand.node {
+                NodeSelection::MissingRevision => SiteValueRef::Unknown(
+                    UnknownValueCauseRef::NotAnalyzed(&site_context::NotAnalyzedCause::Unknown),
+                ),
+                NodeSelection::ConflictingRevisions => unreachable!("conflicts rejected above"),
                 NodeSelection::Recorded(None) => {
                     SiteValueRef::Unknown(UnknownValueCauseRef::NotConstant)
                 }
                 _ => match facts {
                     Some(facts) => match demand.node {
-                        NodeSelection::Recorded(Some(node)) => {
-                            node_site_value_ref(facts.node(node))
-                        }
+                        NodeSelection::Recorded(Some(node)) => demand
+                            .facts
+                            .unwrap_or(facts)
+                            .nodes()
+                            .get(node as usize)
+                            .map_or(
+                                SiteValueRef::Unknown(UnknownValueCauseRef::NotAnalyzed(
+                                    &site_context::NotAnalyzedCause::Unknown,
+                                )),
+                                |node| node_site_value_ref(node, file),
+                            ),
                         NodeSelection::Span => demand.matched.map_or(
                             SiteValueRef::Unknown(UnknownValueCauseRef::NotConstant),
-                            |node| node_site_value_ref(facts.node(node)),
+                            |node| node_site_value_ref(facts.node(node), file),
                         ),
-                        NodeSelection::Recorded(None) => unreachable!(),
+                        NodeSelection::Recorded(None)
+                        | NodeSelection::MissingRevision
+                        | NodeSelection::ConflictingRevisions => unreachable!(),
                     },
                     None => SiteValueRef::Unknown(UnknownValueCauseRef::NotAnalyzed(
                         &site_context::NotAnalyzedCause::Unknown,
@@ -504,9 +732,12 @@ impl<'a> PresentationWindowBuilder<'a> {
                         .trace_facts
                         .binary_search_by(|trace| trace.file.cmp(file))
                         .is_ok();
-                let needs_facts = self.requested[start..end]
-                    .iter()
-                    .any(|demand| !matches!(demand.node, NodeSelection::Recorded(None)));
+                let needs_facts = self.requested[start..end].iter().any(|demand| {
+                    !matches!(
+                        demand.node,
+                        NodeSelection::Recorded(None) | NodeSelection::MissingRevision
+                    )
+                });
                 if !has_held && needs_facts {
                     return Err(PreparationError::SourceBudget(file.clone()));
                 }
@@ -587,8 +818,1296 @@ pub(super) fn presentation_diagnostic(refusal: PresentationRefusal) -> Presentat
 mod snapshot_tests {
     use super::*;
     use crate::analyzer::AnalyzerConfig;
+    use crate::plan::StepOutputCap;
     use crate::structural::search::tests::inline_project::InlineTestProject;
+    use crate::{QueryRowPredicate, QueryRowPredicateOp, QueryRowPredicateOperand};
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn revision_refusals_do_not_enlarge_a_site_demand() {
+        #[allow(dead_code)]
+        enum OriginalSelection {
+            Span,
+            Recorded(Option<u32>),
+        }
+        assert_eq!(
+            std::mem::size_of::<NodeSelection>(),
+            std::mem::size_of::<OriginalSelection>()
+        );
+    }
+
+    struct CaptureSiteRow;
+
+    impl QueryRowsFinalizer for CaptureSiteRow {
+        type Output = PipelineRow;
+
+        fn unexecuted(self, result: DetailedCodeQueryResult) -> Self::Output {
+            panic!("fixture did not execute: {result:?}")
+        }
+
+        fn finish(
+            self,
+            mut rows: ExecutedQueryRows<'_>,
+            _context: QueryFinalizationContext<'_, '_>,
+        ) -> Self::Output {
+            assert_eq!(rows.execution.rows.len(), 1);
+            rows.execution.rows.pop().unwrap()
+        }
+    }
+
+    struct CaptureSiteRows;
+
+    impl QueryRowsFinalizer for CaptureSiteRows {
+        type Output = Vec<PipelineRow>;
+        fn unexecuted(self, result: DetailedCodeQueryResult) -> Self::Output {
+            panic!("fixture did not execute: {result:?}")
+        }
+        fn finish(
+            self,
+            rows: ExecutedQueryRows<'_>,
+            _context: QueryFinalizationContext<'_, '_>,
+        ) -> Self::Output {
+            rows.execution.rows
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ScanLimitCase {
+        HeldFiles,
+        AlreadyScanned,
+        CallFiles,
+        CallBytes,
+    }
+
+    struct ScanLimitedSiteFilter(ScanLimitCase);
+
+    impl QueryRowsFinalizer for ScanLimitedSiteFilter {
+        type Output = (
+            PlanExecution,
+            Vec<CodeQueryDiagnostic>,
+            CodeQueryExecutionBudget,
+            ReuseVerdict,
+        );
+
+        fn unexecuted(self, result: DetailedCodeQueryResult) -> Self::Output {
+            panic!("fixture did not execute: {result:?}")
+        }
+
+        fn finish(
+            self,
+            mut rows: ExecutedQueryRows<'_>,
+            context: QueryFinalizationContext<'_, '_>,
+        ) -> Self::Output {
+            assert_eq!(rows.execution.rows.len(), 4);
+            let limits = match self.0 {
+                ScanLimitCase::HeldFiles => {
+                    rows.state.budget = CodeQueryExecutionBudget::default();
+                    // These retained rows came from a different budget scope.
+                    rows.state.seed_scan_ledger = SeedScanLedger::default();
+                    CodeQueryExecutionLimits {
+                        max_scanned_files: 1,
+                        ..Default::default()
+                    }
+                }
+                ScanLimitCase::AlreadyScanned => {
+                    assert_eq!(rows.state.seed_scan_ledger.scanned.len(), 2);
+                    CodeQueryExecutionLimits {
+                        max_scanned_files: rows.state.budget.scanned_files
+                            + rows.state.budget.call_scanned_files,
+                        max_scanned_source_bytes: rows.state.budget.scanned_source_bytes
+                            + rows.state.budget.call_scanned_source_bytes,
+                        ..Default::default()
+                    }
+                }
+                ScanLimitCase::CallFiles | ScanLimitCase::CallBytes => {
+                    assert!(
+                        rows.state.budget.call_scanned_files > 0,
+                        "the call relation must spend its scan grant"
+                    );
+                    assert!(rows.state.budget.call_scanned_source_bytes > 0);
+                    // Isolate the prior call work from the seed scan in this step test.
+                    rows.state.budget.scanned_files = 0;
+                    rows.state.budget.scanned_source_bytes = 0;
+                    rows.state.seed_scan_ledger = SeedScanLedger::default();
+                    match self.0 {
+                        ScanLimitCase::CallFiles => CodeQueryExecutionLimits {
+                            max_scanned_files: rows.state.budget.call_scanned_files,
+                            ..Default::default()
+                        },
+                        ScanLimitCase::CallBytes => CodeQueryExecutionLimits {
+                            max_scanned_source_bytes: rows.state.budget.call_scanned_source_bytes,
+                            ..Default::default()
+                        },
+                        ScanLimitCase::HeldFiles | ScanLimitCase::AlreadyScanned => unreachable!(),
+                    }
+                }
+            };
+            let before = rows.state.budget;
+            rows.diagnostics.clear();
+            let step = QueryStep::Filter(vec![QueryRowPredicate {
+                field: "site.value".into(),
+                op: QueryRowPredicateOp::IsNotNull,
+                operand: QueryRowPredicateOperand::None,
+            }]);
+            let output = pipeline::apply_plan_step(
+                &step,
+                true,
+                false,
+                PythonReceiverDemand::Full,
+                None,
+                context.read_scope.token(),
+                None,
+                &[],
+                true,
+                rows.execution.rows,
+                false,
+                rows.execution.reservation,
+                &mut rows.state,
+                limits,
+                StepOutputCap::PipelineRows,
+                &mut rows.diagnostics,
+                None,
+                None,
+            );
+            if matches!(self.0, ScanLimitCase::AlreadyScanned) {
+                assert_eq!(rows.state.budget.scanned_files, before.scanned_files);
+                assert_eq!(
+                    rows.state.budget.scanned_source_bytes,
+                    before.scanned_source_bytes
+                );
+            }
+            (
+                output,
+                rows.diagnostics,
+                rows.state.budget,
+                rows.state.reuse,
+            )
+        }
+    }
+
+    #[test]
+    fn held_site_verification_obeys_file_scan_limit() {
+        let project = InlineTestProject::with_language(Language::TypeScript)
+            .file(
+                "a.ts",
+                "function targetA(x: number) {}\ntargetA(1); targetA(2);\n",
+            )
+            .file(
+                "b.ts",
+                "function targetB(x: number) {}\ntargetB(3); targetB(4);\n",
+            )
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let query =
+            CodeQuery::from_sexp("(call-arguments (call-argument-groups (call-shape (call))))")
+                .unwrap();
+        let scope = AnalyzerQueryScope::new(workspace.analyzer());
+        scalar_projection::take_site_source_reads();
+        let run = |case| {
+            execute_query_rows_with_finalizer(
+                workspace.analyzer(),
+                scope.token(),
+                None,
+                Some(&workspace),
+                Some((&flow).into()),
+                None,
+                0,
+                &query,
+                CodeQueryExecutionLimits::default(),
+                None,
+                None,
+                false,
+                UnionExecutionStrategy::Auto,
+                CODE_QUERY_SCHEDULER_WORKERS,
+                eager_structural_access_mode(),
+                OccurrenceDerivationOptions::IDENTITY_ONLY,
+                None,
+                None,
+                None,
+                CodeQueryExecutionScope::whole_workspace(),
+                None,
+                None,
+                EdgeTraversalCache::default(),
+                OwnerProofEligibility::QueryResult,
+                ScanLimitedSiteFilter(case),
+            )
+        };
+        let (output, diagnostics, budget, reuse) = run(ScanLimitCase::HeldFiles);
+        assert_eq!(budget.scanned_files, 1);
+        assert_eq!(scalar_projection::take_site_source_reads(), 1);
+        assert!(output.is_truncated(), "{diagnostics:?}");
+        assert_ne!(
+            code_query_completion(output.is_truncated(), &diagnostics),
+            CodeQueryCompletion::Complete
+        );
+        assert_eq!(reuse, EXECUTION_DEPENDENT);
+        assert!(format!("{diagnostics:?}").contains("query/scanned_files"));
+        let (output, diagnostics, _, _) = run(ScanLimitCase::AlreadyScanned);
+        assert_eq!(output.rows.len(), 4, "{diagnostics:?}");
+        assert!(!output.is_truncated(), "{diagnostics:?}");
+        assert_eq!(
+            code_query_completion(false, &diagnostics),
+            CodeQueryCompletion::Complete
+        );
+    }
+
+    #[test]
+    fn site_verification_counts_prior_call_relation_scans() {
+        for (case, lane) in [
+            (ScanLimitCase::CallFiles, "query/scanned_files"),
+            (ScanLimitCase::CallBytes, "query/scanned_source_bytes"),
+        ] {
+            let project = InlineTestProject::with_language(Language::TypeScript)
+                .file(
+                    "a.ts",
+                    "function targetA(x: number) {}\nfunction runA() { targetA(1); targetA(2); }\n",
+                )
+                .file(
+                    "b.ts",
+                    "function targetB(x: number) {}\nfunction runB() { targetB(3); targetB(4); }\n",
+                )
+                .build();
+            let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+            let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+            let query = CodeQuery::from_sexp("(call-input :parameter-index 0 (call-sites-from (union (enclosing-decl (function :name \"runA\")) (enclosing-decl (function :name \"runB\")))))").unwrap();
+            let scope = AnalyzerQueryScope::new(workspace.analyzer());
+            scalar_projection::take_site_source_reads();
+            let (output, diagnostics, budget, reuse) = execute_query_rows_with_finalizer(
+                workspace.analyzer(),
+                scope.token(),
+                None,
+                Some(&workspace),
+                Some((&flow).into()),
+                None,
+                0,
+                &query,
+                CodeQueryExecutionLimits::default(),
+                None,
+                None,
+                false,
+                UnionExecutionStrategy::Auto,
+                CODE_QUERY_SCHEDULER_WORKERS,
+                eager_structural_access_mode(),
+                OccurrenceDerivationOptions::IDENTITY_ONLY,
+                None,
+                None,
+                None,
+                CodeQueryExecutionScope::whole_workspace(),
+                None,
+                None,
+                EdgeTraversalCache::default(),
+                OwnerProofEligibility::QueryResult,
+                ScanLimitedSiteFilter(case),
+            );
+            assert_eq!(budget.scanned_source_bytes, 0);
+            assert!(output.is_truncated(), "{diagnostics:?}");
+            assert_ne!(
+                code_query_completion(output.is_truncated(), &diagnostics),
+                CodeQueryCompletion::Complete
+            );
+            assert_eq!(reuse, EXECUTION_DEPENDENT);
+            assert!(format!("{diagnostics:?}").contains(lane), "{diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn incoming_call_input_keeps_caller_revision_across_files() {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='caller_revision'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub mod caller;\npub fn target(value: &str) { let _ = value; }\n",
+            )
+            .file(
+                "src/caller.rs",
+                "pub fn run() { crate::target(\"old\"); }\n",
+            )
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new();
+        let query = CodeQuery::from_sexp("(call-input :parameter-index 0 (call-sites-to (enclosing-decl (function :name \"target\"))))").unwrap();
+        let rendered = execute_workspace(&workspace, &flow, &query);
+        assert_eq!(rendered.results.len(), 1, "{rendered:#?}");
+        assert!(matches!(
+            rendered.results[0].value.row().field("site.value"),
+            Ok(Some(CodeQueryRowScalarRef::SiteValue(
+                results::SiteConstantRef::Str("old")
+            )))
+        ));
+        let unit = execute_code_query_unit_only_in_scope(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+        );
+        assert_eq!(unit.rows.len(), 1, "{unit:#?}");
+        assert!(matches!(
+            unit.rows[0].item.field("site.value"),
+            Ok(Some(CodeQueryRowScalarRef::SiteValue(
+                results::SiteConstantRef::Str("old")
+            )))
+        ));
+        let scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let stale = execute_query_rows_with_finalizer(
+            workspace.analyzer(),
+            scope.token(),
+            None,
+            Some(&workspace),
+            Some((&flow).into()),
+            None,
+            0,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            None,
+            false,
+            UnionExecutionStrategy::Auto,
+            CODE_QUERY_SCHEDULER_WORKERS,
+            eager_structural_access_mode(),
+            OccurrenceDerivationOptions::IDENTITY_ONLY,
+            None,
+            None,
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+            None,
+            None,
+            EdgeTraversalCache::default(),
+            OwnerProofEligibility::QueryResult,
+            CaptureSiteRow,
+        );
+        assert!(matches!(caller_revision(&stale), CallerRevision::Known(_)));
+        let pair = PipelineRow {
+            value: PipelineValue::Pair(BudgetedArc::new_untracked(PipelinePair {
+                left: stale.clone(),
+                right: stale.clone(),
+            })),
+            call_path_evidence: None,
+            traces: Vec::new(),
+            provenance_truncated: false,
+            row_projection: Vec::new(),
+            tracked_bytes: 0,
+        };
+        let mut pair_builder = PresentationWindowBuilder::new(
+            std::slice::from_ref(&pair),
+            Some(RetentionBudget::for_test_capacity(1_000_000)),
+        )
+        .unwrap();
+        let caller_file = project.file("src/caller.rs");
+        pair_builder
+            .observe_selected_source(
+                workspace.analyzer(),
+                &caller_file,
+                "pub fn run() { crate::target(\"old\"); }\n",
+                None,
+            )
+            .unwrap();
+        assert_eq!(pair_builder.window.slots.len(), 2);
+        assert!(pair_builder.window.slots.iter().all(|slot| matches!(
+            &slot.as_ref().unwrap().as_ref().unwrap().value,
+            SiteValueView::Known { .. }
+        )));
+        // Incoming call sites have no caller seed. Exercise both bounded
+        // acquisition refusal and request-memory refusal before retention.
+        let mut query_budget = CodeQueryExecutionBudget::default();
+        let mut diagnostics = Vec::new();
+        let mut profile = None;
+        let mut acquisition = scalar_projection::SiteAcquisition {
+            budget: &mut query_budget,
+            scan_ledger: None,
+            limits: CodeQueryExecutionLimits {
+                max_scanned_files: 0,
+                ..Default::default()
+            },
+            diagnostics: &mut diagnostics,
+            cache_profile: &mut profile,
+        };
+        let mut bounded =
+            scalar_projection::SiteValueCache::new(ExecutionMemoryBudget::new(1_000_000, None));
+        assert!(matches!(
+            bounded.field_with_acquisition(
+                workspace.analyzer(),
+                &stale,
+                &mut SeedMemo::default(),
+                None,
+                Some(&mut acquisition),
+                None,
+            ),
+            Err(scalar_projection::SiteReadError::Halted)
+        ));
+        assert!(!diagnostics.is_empty());
+        let memory = ExecutionMemoryBudget::new(1, None);
+        let mut tiny = scalar_projection::SiteValueCache::new(memory.clone());
+        let mut query_budget = CodeQueryExecutionBudget::default();
+        let mut diagnostics = Vec::new();
+        let mut profile = None;
+        let mut acquisition = scalar_projection::SiteAcquisition {
+            budget: &mut query_budget,
+            scan_ledger: None,
+            limits: CodeQueryExecutionLimits::default(),
+            diagnostics: &mut diagnostics,
+            cache_profile: &mut profile,
+        };
+        assert!(matches!(
+            tiny.field_with_acquisition(
+                workspace.analyzer(),
+                &stale,
+                &mut SeedMemo::default(),
+                None,
+                Some(&mut acquisition),
+                None,
+            ),
+            Err(scalar_projection::SiteReadError::Memory(_))
+        ));
+        assert_eq!(memory.local_live_bytes(), 0);
+        let file = project.file("src/caller.rs");
+        file.write("pub fn run() { crate::target(\"new\"); }\n")
+            .unwrap();
+        // The selected index still names the old blob, while the bounded
+        // receiver path can obtain the newly written bytes from the live file.
+        // This fixture's provider pins the old blob, so supply facts parsed
+        // from the edited disk bytes at the receiver acquisition boundary.
+        let live = std::fs::read_to_string(project.root().join("src/caller.rs")).unwrap();
+        let live_project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='live_caller'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/caller.rs", &live)
+            .build();
+        let live_workspace = live_project.workspace_analyzer(AnalyzerConfig::default());
+        let provider = live_workspace
+            .analyzer()
+            .structural_fact_providers()
+            .into_iter()
+            .find(|provider| provider.structural_language() == Language::Rust)
+            .unwrap();
+        let facts = provider
+            .structural_facts(&live_project.file("src/caller.rs"))
+            .expect("edited caller facts");
+        assert_eq!(facts.source(), live);
+        let live_oid = git2::Oid::hash_object(git2::ObjectType::Blob, live.as_bytes()).unwrap();
+        scalar_projection::override_acquired_site_facts(facts, live_oid);
+        scalar_projection::take_site_source_reads();
+        let mut query_budget = CodeQueryExecutionBudget::default();
+        let mut diagnostics = Vec::new();
+        let mut profile = None;
+        let mut acquisition = scalar_projection::SiteAcquisition {
+            budget: &mut query_budget,
+            scan_ledger: None,
+            limits: CodeQueryExecutionLimits::default(),
+            diagnostics: &mut diagnostics,
+            cache_profile: &mut profile,
+        };
+        let mut cache =
+            scalar_projection::SiteValueCache::new(ExecutionMemoryBudget::new(1_000_000, None));
+        let live_result = cache.field_with_acquisition(
+            workspace.analyzer(),
+            &stale,
+            &mut SeedMemo::default(),
+            None,
+            Some(&mut acquisition),
+            None,
+        );
+        assert!(
+            matches!(
+                live_result,
+                Ok(Err(CodeQueryRowFieldUnknownReason::SiteValue(_)))
+            ),
+            "{live_result:?}"
+        );
+        assert_eq!(scalar_projection::take_site_source_reads(), 0);
+        let scanned = query_budget.scanned_files;
+        let mut acquisition = scalar_projection::SiteAcquisition {
+            budget: &mut query_budget,
+            scan_ledger: None,
+            limits: CodeQueryExecutionLimits::default(),
+            diagnostics: &mut diagnostics,
+            cache_profile: &mut profile,
+        };
+        assert!(matches!(
+            cache.field_with_acquisition(
+                workspace.analyzer(),
+                &stale,
+                &mut SeedMemo::default(),
+                None,
+                Some(&mut acquisition),
+                None,
+            ),
+            Ok(Err(CodeQueryRowFieldUnknownReason::SiteValue(_)))
+        ));
+        assert_eq!(query_budget.scanned_files, scanned);
+        let mut builder = PresentationWindowBuilder::new(
+            std::slice::from_ref(&stale),
+            Some(RetentionBudget::for_test_capacity(1_000_000)),
+        )
+        .unwrap();
+        assert!(matches!(
+            builder.observe_selected_source(
+                workspace.analyzer(),
+                &file,
+                "pub fn run() { crate::target(\"new\"); }\n",
+                None
+            ),
+            Err(PreparationError::Snapshot(_))
+        ));
+        let updated = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        let mut cache =
+            scalar_projection::SiteValueCache::new(ExecutionMemoryBudget::new(1_000_000, None));
+        assert!(matches!(
+            cache.field(updated.analyzer(), &stale, &mut SeedMemo::default(), None),
+            Ok(Err(CodeQueryRowFieldUnknownReason::SiteValue(_)))
+        ));
+        let mut builder = PresentationWindowBuilder::new(
+            std::slice::from_ref(&stale),
+            Some(RetentionBudget::for_test_capacity(1_000_000)),
+        )
+        .unwrap();
+        assert!(matches!(
+            builder.observe_selected_source(
+                updated.analyzer(),
+                &file,
+                "pub fn run() { crate::target(\"new\"); }\n",
+                None
+            ),
+            Err(PreparationError::Snapshot(_))
+        ));
+    }
+
+    #[test]
+    fn non_utf8_caller_uses_original_blob_identity_for_site_values() {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='raw_caller'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub mod caller;\npub fn target(value: &str) {}\n",
+            )
+            .file("src/caller.rs", "placeholder")
+            .build();
+        let original = b"// legacy byte: \xff\npub fn run() { crate::target(\"old\"); }\n";
+        std::fs::write(project.root().join("src/caller.rs"), original).unwrap();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let query = CodeQuery::from_sexp("(call-input :parameter-index 0 (call-sites-to (enclosing-decl (function :name \"target\"))))").unwrap();
+        let rendered = execute_workspace(&workspace, &flow, &query);
+        assert_eq!(rendered.results.len(), 1, "{rendered:#?}");
+        assert!(
+            matches!(
+                rendered.results[0].value.row().field("site.value"),
+                Ok(Some(CodeQueryRowScalarRef::SiteValue(
+                    results::SiteConstantRef::Str("old")
+                )))
+            ),
+            "{rendered:#?}"
+        );
+        let unit = execute_code_query_unit_only_in_scope(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+        );
+        assert_eq!(unit.rows.len(), 1, "{unit:#?}");
+        assert!(
+            matches!(
+                unit.rows[0].item.field("site.value"),
+                Ok(Some(CodeQueryRowScalarRef::SiteValue(
+                    results::SiteConstantRef::Str("old")
+                )))
+            ),
+            "{unit:#?}"
+        );
+        let scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let stale = execute_query_rows_with_finalizer(
+            workspace.analyzer(),
+            scope.token(),
+            None,
+            Some(&workspace),
+            Some((&flow).into()),
+            None,
+            0,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            None,
+            false,
+            UnionExecutionStrategy::Auto,
+            CODE_QUERY_SCHEDULER_WORKERS,
+            eager_structural_access_mode(),
+            OccurrenceDerivationOptions::IDENTITY_ONLY,
+            None,
+            None,
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+            None,
+            None,
+            EdgeTraversalCache::default(),
+            OwnerProofEligibility::QueryResult,
+            CaptureSiteRow,
+        );
+        drop(scope);
+        let mut grown = original.to_vec();
+        grown.extend(std::iter::repeat_n(b' ', original.len() * 5));
+        std::fs::write(project.root().join("src/caller.rs"), grown).unwrap();
+        let mut builder = PresentationWindowBuilder::new(
+            std::slice::from_ref(&stale),
+            Some(RetentionBudget::for_test_capacity(1_000_000)),
+        )
+        .unwrap();
+        assert!(matches!(
+            builder.observe_selected_source(
+                workspace.analyzer(),
+                &project.file("src/caller.rs"),
+                &String::from_utf8_lossy(original),
+                None,
+            ),
+            Err(PreparationError::Snapshot(_))
+        ));
+        let changed = b"// legacy byte: \xff\npub fn run() { crate::target(\"new\"); }\n";
+        std::fs::write(project.root().join("src/caller.rs"), changed).unwrap();
+        let live_project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='raw_live'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/caller.rs", "placeholder")
+            .build();
+        std::fs::write(live_project.root().join("src/caller.rs"), changed).unwrap();
+        let live_workspace = live_project.workspace_analyzer(AnalyzerConfig::default());
+        let provider = live_workspace
+            .analyzer()
+            .structural_fact_providers()
+            .into_iter()
+            .find(|provider| provider.structural_language() == Language::Rust)
+            .unwrap();
+        let facts = provider
+            .structural_facts(&live_project.file("src/caller.rs"))
+            .unwrap();
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, changed).unwrap();
+        scalar_projection::override_acquired_site_facts(facts, oid);
+        let mut query_budget = CodeQueryExecutionBudget::default();
+        let mut diagnostics = Vec::new();
+        let mut profile = None;
+        let mut acquisition = scalar_projection::SiteAcquisition {
+            budget: &mut query_budget,
+            scan_ledger: None,
+            limits: CodeQueryExecutionLimits::default(),
+            diagnostics: &mut diagnostics,
+            cache_profile: &mut profile,
+        };
+        let mut cache =
+            scalar_projection::SiteValueCache::new(ExecutionMemoryBudget::new(1_000_000, None));
+        assert!(matches!(
+            cache.field_with_acquisition(
+                workspace.analyzer(),
+                &stale,
+                &mut SeedMemo::default(),
+                None,
+                Some(&mut acquisition),
+                None
+            ),
+            Ok(Err(CodeQueryRowFieldUnknownReason::SiteValue(_)))
+        ));
+    }
+
+    #[test]
+    fn refused_caller_site_does_not_spend_join_acquisition_budget() {
+        let source = "def target(value):\n    return value\ndef run():\n    target(\"same\")\n";
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("a.py", source)
+            .file("z.py", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let site = "(call-input :parameter-index 0 (call-sites-from (enclosing-decl (function :name \"run\"))))";
+        let rejected = format!("(where \"a.py\" {site})");
+        let admitted = format!("(where \"z.py\" {site})");
+        let query = CodeQuery::from_sexp(&rejected).unwrap();
+        let scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let mut stale = execute_query_rows_with_finalizer(
+            workspace.analyzer(),
+            scope.token(),
+            None,
+            Some(&workspace),
+            Some((&flow).into()),
+            None,
+            0,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            None,
+            false,
+            UnionExecutionStrategy::Auto,
+            CODE_QUERY_SCHEDULER_WORKERS,
+            eager_structural_access_mode(),
+            OccurrenceDerivationOptions::IDENTITY_ONLY,
+            None,
+            None,
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+            None,
+            None,
+            EdgeTraversalCache::default(),
+            OwnerProofEligibility::QueryResult,
+            CaptureSiteRow,
+        );
+        let file = project.file("a.py");
+        file.write(format!("def run():\n    {} = 1\n", "x".repeat(20_000)))
+            .unwrap();
+        let updated = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        assert!(source_admission_refused(updated.analyzer(), &file));
+        // Simulate a retained incoming site with no caller facts. Its selected
+        // revision is still represented, so acquisition would hit the limit.
+        stale.traces.clear();
+        let PipelineValue::ExpressionSite(site) = &mut stale.value else {
+            panic!("site")
+        };
+        site.call_site.8 = indexed_caller_revision(updated.analyzer(), &file);
+        assert!(matches!(site.call_site.8, CallerRevision::Known(_)));
+        let mut query_budget = CodeQueryExecutionBudget::default();
+        let mut diagnostics = Vec::new();
+        let mut profile = None;
+        let mut acquisition = scalar_projection::SiteAcquisition {
+            budget: &mut query_budget,
+            scan_ledger: None,
+            limits: CodeQueryExecutionLimits {
+                max_scanned_files: 0,
+                ..Default::default()
+            },
+            diagnostics: &mut diagnostics,
+            cache_profile: &mut profile,
+        };
+        scalar_projection::take_site_file_loads();
+        scalar_projection::take_site_source_reads();
+        let mut cache =
+            scalar_projection::SiteValueCache::new(ExecutionMemoryBudget::new(1_000_000, None));
+        assert!(matches!(
+            cache.field_with_acquisition(
+                updated.analyzer(),
+                &stale,
+                &mut SeedMemo::default(),
+                None,
+                Some(&mut acquisition),
+                None,
+            ),
+            Ok(Err(CodeQueryRowFieldUnknownReason::SiteValue(_)))
+        ));
+        assert_eq!(scalar_projection::take_site_file_loads(), 0);
+        assert_eq!(scalar_projection::take_site_source_reads(), 0);
+        assert_eq!(query_budget.scanned_files, 0);
+        assert!(diagnostics.is_empty());
+
+        let mut builder = PresentationWindowBuilder::new(
+            std::slice::from_ref(&stale),
+            Some(RetentionBudget::for_test_capacity(1_000_000)),
+        )
+        .unwrap();
+        builder
+            .observe_selected_source(updated.analyzer(), &file, source, None)
+            .unwrap();
+        assert!(matches!(
+            &builder.window.slots[0]
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .value,
+            SiteValueView::Unknown { .. }
+        ));
+        drop(builder);
+
+        super::super::join::append_right_row_for_test(stale.clone(), 1);
+        let joined = CodeQuery::from_sexp(&format!(
+            "(join :kind inner :on (site.value site.value) :left {admitted} :right (union {rejected} {admitted}))"
+        )).unwrap();
+        let result = execute_workspace(&updated, &flow, &joined);
+        assert_eq!(result.results.len(), 1, "{result:#?}");
+        assert!(
+            matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+            "{result:#?}"
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code()
+                    == CodeQueryDiagnosticCode::SourceAdmissionRefused),
+            "{result:#?}"
+        );
+        assert!(!result.truncated, "{result:#?}");
+        super::super::join::append_right_row_for_test(stale, 0);
+        let without_admitted_scan = execute_workspace(&updated, &flow, &joined);
+        assert!(
+            without_admitted_scan.truncated,
+            "{without_admitted_scan:#?}"
+        );
+    }
+
+    #[test]
+    fn held_argument_then_caller_sites_acquire_once_per_file_revision() {
+        const CALLER: &str = "use crate::target;\npub fn run() { target(\"old\"); target(\"old\"); target(\"old\"); }\n";
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='mixed_sites'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub mod caller;\npub fn target(value: &str) {}\n",
+            )
+            .file("src/caller.rs", CALLER)
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let capture = |source: &str| {
+            let query = CodeQuery::from_sexp(source).unwrap();
+            let scope = AnalyzerQueryScope::new(workspace.analyzer());
+            execute_query_rows_with_finalizer(
+                workspace.analyzer(),
+                scope.token(),
+                None,
+                Some(&workspace),
+                Some((&flow).into()),
+                None,
+                0,
+                &query,
+                CodeQueryExecutionLimits::default(),
+                None,
+                None,
+                false,
+                UnionExecutionStrategy::Auto,
+                CODE_QUERY_SCHEDULER_WORKERS,
+                eager_structural_access_mode(),
+                OccurrenceDerivationOptions::IDENTITY_ONLY,
+                None,
+                None,
+                None,
+                CodeQueryExecutionScope::whole_workspace(),
+                None,
+                None,
+                EdgeTraversalCache::default(),
+                OwnerProofEligibility::QueryResult,
+                CaptureSiteRows,
+            )
+        };
+        let arguments = capture(
+            "(call-arguments (call-argument-groups (call-shape (call :callee (name \"target\")))))",
+        );
+        let sites = capture(
+            "(call-input :parameter-index 0 (call-sites-to (enclosing-decl (function :name \"target\"))))",
+        );
+        assert_eq!(arguments.len(), 3);
+        assert_eq!(sites.len(), 3);
+        let file = project.file("src/caller.rs");
+        assert!(sites.iter().all(|row| {
+            matches!(caller_revision(row), CallerRevision::Known(_))
+                && site_revisions(row, &file, selected_site(row).unwrap().3)
+                    .next()
+                    .is_none()
+        }));
+        let memory = ExecutionMemoryBudget::new(8 * 1024 * 1024, None);
+        let mut cache = scalar_projection::SiteValueCache::new(memory.clone());
+        let mut query_budget = CodeQueryExecutionBudget::default();
+        let mut scan_ledger = SeedScanLedger::default();
+        let mut diagnostics = Vec::new();
+        let mut profile = None;
+        scalar_projection::take_site_file_loads();
+        scalar_projection::take_site_source_reads();
+        for row in &arguments {
+            let mut acquisition = scalar_projection::SiteAcquisition {
+                budget: &mut query_budget,
+                scan_ledger: Some(&mut scan_ledger),
+                limits: CodeQueryExecutionLimits::default(),
+                diagnostics: &mut diagnostics,
+                cache_profile: &mut profile,
+            };
+            assert!(matches!(
+                cache.field_with_acquisition(
+                    workspace.analyzer(),
+                    row,
+                    &mut SeedMemo::default(),
+                    None,
+                    Some(&mut acquisition),
+                    None
+                ),
+                Ok(Ok(Some(CodeQueryRowScalarRef::SiteValue(
+                    results::SiteConstantRef::Str("old")
+                ))))
+            ));
+        }
+        let held_bytes = memory.local_live_bytes();
+        // Exercise the independently allocated acquisition too: it must be
+        // charged once and released with this file window.
+        let other_project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='mixed_sites_other'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/caller.rs", CALLER)
+            .build();
+        let other = other_project.workspace_analyzer(AnalyzerConfig::default());
+        let facts = other
+            .analyzer()
+            .structural_fact_providers()
+            .into_iter()
+            .find(|provider| provider.structural_language() == Language::Rust)
+            .and_then(|provider| provider.structural_facts(&other_project.file("src/caller.rs")))
+            .unwrap();
+        let held = site_revisions(
+            &arguments[0],
+            &file,
+            selected_site(&arguments[0]).unwrap().3,
+        )
+        .next()
+        .unwrap();
+        assert!(!std::ptr::eq(held, facts.as_ref()));
+        scalar_projection::override_acquired_site_facts(
+            facts,
+            workspace.analyzer().indexed_blob_oid(&file).unwrap(),
+        );
+        let mut retained = None;
+        for row in &sites {
+            let mut acquisition = scalar_projection::SiteAcquisition {
+                budget: &mut query_budget,
+                scan_ledger: Some(&mut scan_ledger),
+                limits: CodeQueryExecutionLimits::default(),
+                diagnostics: &mut diagnostics,
+                cache_profile: &mut profile,
+            };
+            assert!(matches!(
+                cache.field_with_acquisition(
+                    workspace.analyzer(),
+                    row,
+                    &mut SeedMemo::default(),
+                    None,
+                    Some(&mut acquisition),
+                    None
+                ),
+                Ok(Ok(Some(CodeQueryRowScalarRef::SiteValue(
+                    results::SiteConstantRef::Str("old")
+                ))))
+            ));
+            let bytes = memory.local_live_bytes();
+            assert!(bytes > held_bytes);
+            if let Some(previous) = retained {
+                assert_eq!(bytes, previous);
+            }
+            retained = Some(bytes);
+        }
+        assert_eq!(
+            query_budget.scanned_files, 1,
+            "held verification and caller acquisition share the scan grant"
+        );
+        assert_eq!(scalar_projection::take_site_file_loads(), 1);
+        assert_eq!(scalar_projection::take_site_source_reads(), 1);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        drop(cache);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        // Starting from a no-held expression must not read the source again
+        // after the bounded receiver acquisition has already verified it.
+        let mut cache = scalar_projection::SiteValueCache::new(memory.clone());
+        let mut budget = CodeQueryExecutionBudget::default();
+        let mut diagnostics = Vec::new();
+        let mut profile = None;
+        scalar_projection::take_site_source_reads();
+        for row in &sites {
+            let mut acquisition = scalar_projection::SiteAcquisition {
+                budget: &mut budget,
+                scan_ledger: None,
+                limits: CodeQueryExecutionLimits {
+                    max_scanned_files: 1,
+                    ..Default::default()
+                },
+                diagnostics: &mut diagnostics,
+                cache_profile: &mut profile,
+            };
+            assert!(matches!(
+                cache.field_with_acquisition(
+                    workspace.analyzer(),
+                    row,
+                    &mut SeedMemo::default(),
+                    None,
+                    Some(&mut acquisition),
+                    None
+                ),
+                Ok(Ok(Some(CodeQueryRowScalarRef::SiteValue(
+                    results::SiteConstantRef::Str("old")
+                ))))
+            ));
+        }
+        let extra_reads = scalar_projection::take_site_source_reads();
+        assert_eq!(
+            budget.scanned_files + extra_reads,
+            1,
+            "one total source acquisition"
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        drop(cache);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn stale_site_checks_are_cached_per_file_and_revision() {
+        const OLD: &str = "def sink(value):\n    return value\ndef run():\n    sink(\"old\")\n    sink(\"old\")\n    sink(\"old\")\n";
+        const NEW: &str = "def sink(value):\n    return value\ndef run():\n    sink(\"new\")\n    sink(\"new\")\n    sink(\"new\")\n";
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("a.py", OLD)
+            .file("b.py", OLD)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let files = [project.file("a.py"), project.file("b.py")];
+        let query = CodeQuery::from_sexp(
+            "(call-arguments (call-argument-groups (call-shape (call :callee (name \"sink\")))))",
+        )
+        .unwrap();
+        let scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let rows = execute_query_rows_with_finalizer(
+            workspace.analyzer(),
+            scope.token(),
+            None,
+            Some(&workspace),
+            Some((&brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new()).into()),
+            None,
+            0,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            None,
+            false,
+            UnionExecutionStrategy::Auto,
+            CODE_QUERY_SCHEDULER_WORKERS,
+            eager_structural_access_mode(),
+            OccurrenceDerivationOptions::IDENTITY_ONLY,
+            None,
+            None,
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+            None,
+            None,
+            EdgeTraversalCache::default(),
+            OwnerProofEligibility::QueryResult,
+            CaptureSiteRows,
+        );
+        assert_eq!(rows.len(), 6);
+        for file in &files {
+            file.write(NEW).unwrap();
+        }
+        let updated = workspace.update(&files.iter().cloned().collect());
+        let budget = ExecutionMemoryBudget::new(1_000_000, None);
+        let order = scalar_projection::group_site_items(
+            &rows,
+            |row| selected_site(row).map(|(file, _, _, _)| file),
+            budget.clone(),
+            &mut SeedMemo::default(),
+            None,
+        )
+        .unwrap();
+        scalar_projection::take_site_source_reads();
+        scalar_projection::take_site_file_loads();
+        let mut cache = scalar_projection::SiteValueCache::new(budget);
+        for &index in &order.indices {
+            assert!(matches!(
+                cache.field(
+                    updated.analyzer(),
+                    &rows[index],
+                    &mut SeedMemo::default(),
+                    None
+                ),
+                Ok(Err(CodeQueryRowFieldUnknownReason::SiteValue(_)))
+            ));
+        }
+        assert_eq!(scalar_projection::take_site_file_loads(), 2);
+        assert_eq!(scalar_projection::take_site_source_reads(), 2);
+        let mut current = rows[*order.indices.last().unwrap()].clone();
+        let file = selected_site(&current).unwrap().0.clone();
+        let facts = updated
+            .analyzer()
+            .structural_fact_providers()
+            .into_iter()
+            .find(|provider| provider.structural_language() == Language::Python)
+            .and_then(|provider| provider.structural_facts(&file))
+            .unwrap();
+        let PipelineValue::CallArgument(argument) = &mut current.value else {
+            panic!("argument")
+        };
+        argument.shape.facts = Some(facts);
+        argument.shape.seed = None;
+        current.traces.clear();
+        assert!(matches!(
+            cache.field(updated.analyzer(), &current, &mut SeedMemo::default(), None),
+            Ok(Ok(Some(CodeQueryRowScalarRef::SiteValue(
+                results::SiteConstantRef::Str("new")
+            ))))
+        ));
+        assert_eq!(
+            scalar_projection::take_site_source_reads(),
+            1,
+            "a different revision is checked"
+        );
+        let stale = &rows[*order.indices.last().unwrap()];
+        assert!(matches!(
+            cache.field(updated.analyzer(), stale, &mut SeedMemo::default(), None),
+            Ok(Err(CodeQueryRowFieldUnknownReason::SiteValue(_)))
+        ));
+        assert_eq!(
+            scalar_projection::take_site_source_reads(),
+            0,
+            "the earlier failed revision stays cached"
+        );
+    }
+
+    #[test]
+    fn same_width_edit_withholds_stale_site_key_and_anti_absence() {
+        const OLD: &str = "def sink(value):\n    return value\ndef run():\n    sink(\"old\")\n";
+        const NEW: &str = "def sink(value):\n    return value\ndef run():\n    sink(\"new\")\n";
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", OLD)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("app.py");
+        let query_text =
+            "(call-arguments (call-argument-groups (call-shape (call :callee (name \"sink\")))))";
+        let query = CodeQuery::from_sexp(query_text).unwrap();
+        let scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let mut stale = execute_query_rows_with_finalizer(
+            workspace.analyzer(),
+            scope.token(),
+            None,
+            Some(&workspace),
+            Some((&brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new()).into()),
+            None,
+            0,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            None,
+            false,
+            UnionExecutionStrategy::Auto,
+            CODE_QUERY_SCHEDULER_WORKERS,
+            eager_structural_access_mode(),
+            OccurrenceDerivationOptions::IDENTITY_ONLY,
+            None,
+            None,
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+            None,
+            None,
+            EdgeTraversalCache::default(),
+            OwnerProofEligibility::QueryResult,
+            CaptureSiteRow,
+        );
+        // Refuse the source snapshot before calling the provider, even with
+        // the row's selected facts already held.
+        scalar_projection::take_site_source_reads();
+        let mut cache = scalar_projection::SiteValueCache::new(ExecutionMemoryBudget::new(
+            scalar_projection::site_window_overhead(&file) + OLD.len() - 1,
+            None,
+        ));
+        assert!(matches!(
+            cache.field(workspace.analyzer(), &stale, &mut SeedMemo::default(), None),
+            Err(scalar_projection::SiteReadError::Memory(_))
+        ));
+        assert_eq!(scalar_projection::take_site_source_reads(), 0);
+        let error = super::super::pipeline::predicate_with_site_budget_for_test(
+            workspace.analyzer(),
+            &stale,
+            ExecutionMemoryBudget::new(
+                scalar_projection::site_window_overhead(&file) + OLD.len() - 1,
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert!(matches!(error, scalar_projection::SiteReadError::Memory(_)));
+        assert_eq!(scalar_projection::take_site_source_reads(), 0);
+        let PipelineValue::CallArgument(argument) = &mut stale.value else {
+            panic!("argument")
+        };
+        argument.shape.facts = None;
+        let mut cache =
+            scalar_projection::SiteValueCache::new(ExecutionMemoryBudget::new(1_000_000, None));
+        assert!(matches!(
+            cache.field(workspace.analyzer(), &stale, &mut SeedMemo::default(), None),
+            Ok(Ok(Some(CodeQueryRowScalarRef::SiteValue(
+                results::SiteConstantRef::Str("old")
+            ))))
+        ));
+        let mut unanchored = stale.clone();
+        if let PipelineValue::CallArgument(argument) = &mut unanchored.value {
+            argument.shape.seed = None;
+        }
+        unanchored.traces.clear();
+        let mut cache =
+            scalar_projection::SiteValueCache::new(ExecutionMemoryBudget::new(1_000_000, None));
+        assert!(matches!(
+            cache.field(
+                workspace.analyzer(),
+                &unanchored,
+                &mut SeedMemo::default(),
+                None
+            ),
+            Ok(Err(CodeQueryRowFieldUnknownReason::SiteValue(_)))
+        ));
+        let mut missing = PresentationWindowBuilder::new(
+            std::slice::from_ref(&unanchored),
+            Some(RetentionBudget::for_test_capacity(1024 * 1024)),
+        )
+        .unwrap();
+        missing
+            .observe_selected_source(workspace.analyzer(), &file, OLD, None)
+            .unwrap();
+        assert!(matches!(
+            &missing.window.slots[0]
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .value,
+            SiteValueView::Unknown {
+                cause: site_context::UnknownValueCauseView::NotAnalyzed { .. }
+            }
+        ));
+        file.write(NEW).unwrap();
+        let updated = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        let mut cache =
+            scalar_projection::SiteValueCache::new(ExecutionMemoryBudget::new(1_000_000, None));
+        assert!(matches!(
+            cache.field(updated.analyzer(), &stale, &mut SeedMemo::default(), None),
+            Ok(Err(CodeQueryRowFieldUnknownReason::SiteValue(_)))
+        ));
+
+        let owner = RetentionBudget::for_test_capacity(1024 * 1024);
+        let mut builder =
+            PresentationWindowBuilder::new(std::slice::from_ref(&stale), Some(owner)).unwrap();
+        assert!(matches!(
+            builder.observe_selected_source(updated.analyzer(), &file, NEW, None),
+            Err(PreparationError::Snapshot(_))
+        ));
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        for kind in ["inner", "anti"] {
+            super::super::join::replace_right_row_for_test(stale.clone());
+            let joined = CodeQuery::from_sexp(&format!(
+                "(join :kind {kind} :on (site.value site.value) :left {query_text} :right {query_text})"
+            )).unwrap();
+            let result = execute_workspace(&updated, &flow, &joined);
+            assert!(result.results.is_empty(), "{kind}: {result:#?}");
+            assert!(
+                matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+                "{kind}: {result:#?}"
+            );
+        }
+    }
 
     struct MixedSelectedFacts(Arc<FileFacts>);
 
@@ -727,7 +2246,7 @@ mod snapshot_tests {
             scope.token(),
             None,
             Some(&workspace),
-            Some((&brokk_bifrost_flow::FlowWorkspaceState::new()).into()),
+            Some((&brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new()).into()),
             None,
             0,
             &query,
@@ -746,6 +2265,7 @@ mod snapshot_tests {
             Some(&mut keys),
             None,
             EdgeTraversalCache::default(),
+            OwnerProofEligibility::QueryResult,
             make_finalizer(facts),
         );
         assert!(

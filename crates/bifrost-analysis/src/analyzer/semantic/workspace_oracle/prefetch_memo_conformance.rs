@@ -41,6 +41,7 @@ pub fn concrete_prefetch_memo_completion() {
                 scope.token(),
                 &caller,
                 crate::analyzer::usages::call_relations::CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: usize::MAX,
                     max_source_bytes: usize::MAX,
                     max_candidates: usize::MAX,

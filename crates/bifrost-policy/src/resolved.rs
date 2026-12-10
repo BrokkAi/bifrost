@@ -7,11 +7,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::str::FromStr;
 
 use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
 use brokk_bifrost_analysis::schema_version::SchemaVersionResolution;
-use brokk_bifrost_rql::structural::CodeQuery;
+use brokk_bifrost_rql_api::query::CodeQuery;
 
 use super::canonical_loaded;
 use super::catalog::{RegisteredTaintCatalog, endpoint_binding_to_port};
@@ -19,39 +18,9 @@ use super::definition::*;
 use super::identity::*;
 use super::source::PolicySourceIdentity;
 
-/// Stable semantic path identifying a loaded dependency declaration.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PolicyDependencyPath(PolicySelectorPath);
-
-impl PolicyDependencyPath {
-    pub fn new(path: impl AsRef<str>) -> Result<Self, PolicySelectorPathError> {
-        PolicySelectorPath::new(path).map(Self)
-    }
-
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-impl AsRef<str> for PolicyDependencyPath {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for PolicyDependencyPath {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl FromStr for PolicyDependencyPath {
-    type Err = PolicySelectorPathError;
-
-    fn from_str(path: &str) -> Result<Self, Self::Err> {
-        Self::new(path)
-    }
-}
+pub use brokk_bifrost_policy_api::{
+    EndpointDefinitionSchemaResolution, EndpointOrigin, PolicyDependencyPath,
+};
 
 /// Provenance of one resolved selector. It never enters semantic hashes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -86,6 +55,7 @@ pub enum ResolvedPolicySelectorKind {
     Query {
         schema_resolution: SchemaVersionResolution,
         query: CodeQuery,
+        authored_query: CodeQuery,
     },
 }
 
@@ -100,28 +70,15 @@ pub struct ResolvedPolicySelector {
     pub resolved_locators: Vec<ResolvedPolicyLocator>,
 }
 
-/// The RQL schema identity of an endpoint selector.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResolvedEndpointSelectorSchemas {
-    Query(SchemaVersionResolution),
-}
+pub use brokk_bifrost_policy_api::ResolvedEndpointSelectorSchemas;
 
-impl ResolvedEndpointSelectorSchemas {
-    pub(crate) fn from_selector(selector: &ResolvedPolicySelector) -> Self {
+pub(crate) trait ResolvedEndpointSelectorSchemasExt {
+    fn from_selector(selector: &ResolvedPolicySelector) -> Self;
+}
+impl ResolvedEndpointSelectorSchemasExt for ResolvedEndpointSelectorSchemas {
+    fn from_selector(selector: &ResolvedPolicySelector) -> Self {
         let (schema, _) = selector.as_query().expect("selectors are RQL queries");
         Self::Query(*schema)
-    }
-
-    pub const fn as_query(&self) -> Option<SchemaVersionResolution> {
-        match self {
-            Self::Query(resolution) => Some(*resolution),
-        }
-    }
-
-    pub fn same_effective_versions(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Query(left), Self::Query(right)) => left.version == right.version,
-        }
     }
 }
 
@@ -142,6 +99,9 @@ impl ResolvedPolicySelector {
         origin: SelectorOrigin,
         resolved_locators: Vec<ResolvedPolicyLocator>,
     ) -> Result<Self, LoadedModelError> {
+        if query.plan.contains_join() {
+            return Err(LoadedModelError::JoinNotSupportedInPolicy { path });
+        }
         if u64::from(schema_resolution.version) != query.schema_version {
             return Err(LoadedModelError::SelectorSchemaMismatch {
                 path,
@@ -151,11 +111,13 @@ impl ResolvedPolicySelector {
         }
         let semantic_hash =
             ResolvedSelectorSemanticHash::from_query(schema_resolution.version, &query);
+        let effective_query = query.with_intrinsic_language_scopes().into_owned();
         Ok(Self {
             path,
             kind: ResolvedPolicySelectorKind::Query {
                 schema_resolution,
-                query,
+                query: effective_query,
+                authored_query: query,
             },
             semantic_hash,
             origin,
@@ -163,224 +125,85 @@ impl ResolvedPolicySelector {
         })
     }
 
+    pub(crate) fn as_authored_query(&self) -> (&SchemaVersionResolution, &CodeQuery) {
+        match &self.kind {
+            ResolvedPolicySelectorKind::Query {
+                schema_resolution,
+                authored_query,
+                ..
+            } => (schema_resolution, authored_query),
+        }
+    }
+
     pub fn as_query(&self) -> Option<(&SchemaVersionResolution, &CodeQuery)> {
         match &self.kind {
             ResolvedPolicySelectorKind::Query {
                 schema_resolution,
                 query,
+                ..
             } => Some((schema_resolution, query)),
         }
     }
 }
 
-/// Content-addressed identity of a registered catalog version.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ResolvedCatalogIdentity {
-    pub name: PolicyId,
-    pub version: u32,
-    pub semantic_hash: TaintCatalogHash,
+pub use brokk_bifrost_policy_api::{ResolvedCatalogIdentity, ResolvedEndpointIdentity};
+
+pub(crate) trait ResolvedCatalogIdentityExt {
+    fn from_catalog(catalog: &RegisteredTaintCatalog) -> Result<Self, LoadedModelError>
+    where
+        Self: Sized;
 }
 
-impl ResolvedCatalogIdentity {
-    pub(crate) fn from_catalog(catalog: &RegisteredTaintCatalog) -> Result<Self, LoadedModelError> {
+impl ResolvedCatalogIdentityExt for ResolvedCatalogIdentity {
+    fn from_catalog(catalog: &RegisteredTaintCatalog) -> Result<Self, LoadedModelError> {
         Self::try_new(
             catalog.identity().name.clone(),
             catalog.identity().version,
             catalog.semantic_hash(),
         )
-    }
-
-    pub fn try_new(
-        name: PolicyId,
-        version: u32,
-        semantic_hash: TaintCatalogHash,
-    ) -> Result<Self, LoadedModelError> {
-        if !catalog_version_is_valid(version) {
-            return Err(LoadedModelError::ZeroCatalogVersion);
-        }
-        Ok(Self {
-            name,
-            version,
-            semantic_hash,
-        })
+        .map_err(Into::into)
     }
 }
 
-/// Stable identity shared by every local, catalog, and standalone endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ResolvedEndpointIdentity {
-    Local {
-        policy_id: PolicyId,
-        entry_id: TaintEntryId,
-    },
-    Catalog {
-        catalog: ResolvedCatalogIdentity,
-        entry_id: TaintEntryId,
-    },
-    MatchEndpoint {
-        endpoint_id: EndpointId,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EndpointDefinitionSchemaResolution {
-    PolicyDocument { resolution: SchemaVersionResolution },
-    CatalogDocument { schema_version: u32 },
-}
-
-impl EndpointDefinitionSchemaResolution {
-    pub const fn version(&self) -> u32 {
-        match self {
-            Self::PolicyDocument { resolution } => resolution.version,
-            Self::CatalogDocument { schema_version } => *schema_version,
+impl From<brokk_bifrost_policy_api::ResolvedCatalogIdentityError> for LoadedModelError {
+    fn from(error: brokk_bifrost_policy_api::ResolvedCatalogIdentityError) -> Self {
+        match error {
+            brokk_bifrost_policy_api::ResolvedCatalogIdentityError::ZeroCatalogVersion => {
+                Self::ZeroCatalogVersion
+            }
         }
     }
 }
 
-/// Diagnostic/presentation and analyzer-bearing endpoint data after composition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedEndpointModel {
-    pub role: EndpointRole,
-    pub display_name: String,
-    pub categories: Vec<PolicyCategoryId>,
-    pub binding: PolicyEndpointBinding,
-    pub taint: Option<EndpointTaintSemantics>,
-    pub supersedes: Vec<ResolvedEndpointIdentity>,
-}
-
-impl ResolvedEndpointModel {
-    pub fn new(
-        role: EndpointRole,
-        display_name: String,
-        mut categories: Vec<PolicyCategoryId>,
-        binding: PolicyEndpointBinding,
-        taint: Option<EndpointTaintSemantics>,
-        mut supersedes: Vec<ResolvedEndpointIdentity>,
-    ) -> Self {
-        categories.sort();
-        categories.dedup();
-        supersedes.sort();
-        supersedes.dedup();
-        Self {
-            role,
-            display_name,
-            categories,
-            binding,
-            taint,
-            supersedes,
-        }
-    }
-}
-
-/// Bounded provenance for a resolved endpoint dependency.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EndpointOrigin {
-    PolicyLocal {
-        path: PolicyDependencyPath,
-    },
-    Catalog {
-        catalog: ResolvedCatalogIdentity,
-    },
-    ExactMatch {
-        path: PolicyDependencyPath,
-        source: PolicySourceIdentity,
-    },
-    MatchDirectory {
-        path: PolicyDependencyPath,
-        source: PolicySourceIdentity,
-    },
-    /// The endpoint was expanded from a workspace endpoint-set document.
-    /// `path` is the exact policy-local entry path in the imported document;
-    /// it is checked against the loaded endpoint-set manifest before a policy
-    /// can be constructed.
-    EndpointSetFile {
-        path: PolicyDependencyPath,
-        source: PolicySourceIdentity,
-    },
-}
+pub use brokk_bifrost_policy_api::ResolvedEndpointModel;
 
 fn sort_dedup<T: Ord>(values: &mut Vec<T>) {
     values.sort();
     values.dedup();
 }
 
-/// One endpoint leaf after all authoring-source forms have been normalized.
-#[derive(Debug, Clone)]
-pub struct ResolvedEndpointDependency {
-    pub(crate) identity: ResolvedEndpointIdentity,
-    pub(crate) definition_schema: EndpointDefinitionSchemaResolution,
-    pub(crate) selector_path: PolicySelectorPath,
-    pub(crate) selector_schemas: ResolvedEndpointSelectorSchemas,
-    pub(crate) model: ResolvedEndpointModel,
-    pub(crate) semantic_hash: EndpointSemanticHash,
-    pub(crate) analysis_projection_hash: EndpointAnalysisProjectionHash,
-    pub(crate) origins: Vec<EndpointOrigin>,
-}
+pub use brokk_bifrost_policy_api::ResolvedEndpointDependency;
 
-impl ResolvedEndpointDependency {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+pub(crate) trait ResolvedEndpointDependencyExt: Sized {
+    fn from_composed_model(
         identity: ResolvedEndpointIdentity,
         definition_schema: EndpointDefinitionSchemaResolution,
-        selector_path: PolicySelectorPath,
-        selector_schemas: ResolvedEndpointSelectorSchemas,
+        selector: &ResolvedPolicySelector,
         model: ResolvedEndpointModel,
-        semantic_hash: EndpointSemanticHash,
-        analysis_projection_hash: EndpointAnalysisProjectionHash,
-        mut origins: Vec<EndpointOrigin>,
-    ) -> Self {
-        sort_dedup(&mut origins);
-        Self {
-            identity,
-            definition_schema,
-            selector_path,
-            selector_schemas,
-            model,
-            semantic_hash,
-            analysis_projection_hash,
-            origins,
-        }
-    }
+        origins: Vec<EndpointOrigin>,
+    ) -> Result<Self, LoadedModelError>;
+    fn from_loaded_match_endpoint(
+        endpoint: &LoadedEndpoint,
+        selector: &ResolvedPolicySelector,
+        supersedes: Vec<ResolvedEndpointIdentity>,
+        origins: Vec<EndpointOrigin>,
+    ) -> Result<Self, LoadedModelError>;
+}
 
-    pub fn identity(&self) -> &ResolvedEndpointIdentity {
-        &self.identity
-    }
-
-    pub fn definition_schema(&self) -> &EndpointDefinitionSchemaResolution {
-        &self.definition_schema
-    }
-
-    pub fn selector_path(&self) -> &PolicySelectorPath {
-        &self.selector_path
-    }
-
-    pub const fn selector_schemas(&self) -> &ResolvedEndpointSelectorSchemas {
-        &self.selector_schemas
-    }
-
-    pub fn model(&self) -> &ResolvedEndpointModel {
-        &self.model
-    }
-
-    pub const fn semantic_hash(&self) -> EndpointSemanticHash {
-        self.semantic_hash
-    }
-
-    pub const fn analysis_projection_hash(&self) -> EndpointAnalysisProjectionHash {
-        self.analysis_projection_hash
-    }
-
-    pub fn origins(&self) -> &[EndpointOrigin] {
-        &self.origins
-    }
-
-    pub(crate) const fn origins_capacity(&self) -> usize {
-        self.origins.capacity()
-    }
-
+impl ResolvedEndpointDependencyExt for ResolvedEndpointDependency {
     /// Mint a local or catalog endpoint from its complete typed composed
     /// projection. No caller supplies either endpoint hash.
-    pub(crate) fn from_composed_model(
+    fn from_composed_model(
         identity: ResolvedEndpointIdentity,
         definition_schema: EndpointDefinitionSchemaResolution,
         selector: &ResolvedPolicySelector,
@@ -432,7 +255,7 @@ impl ResolvedEndpointDependency {
 
     /// Re-key a separately loaded endpoint into one policy while preserving
     /// the full hashes minted from the endpoint's complete source definition.
-    pub(crate) fn from_loaded_match_endpoint(
+    fn from_loaded_match_endpoint(
         endpoint: &LoadedEndpoint,
         selector: &ResolvedPolicySelector,
         mut supersedes: Vec<ResolvedEndpointIdentity>,
@@ -482,163 +305,23 @@ impl ResolvedEndpointDependency {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ResolvedEndpointManifestEntry {
-    pub identity: ResolvedEndpointIdentity,
-    pub definition_schema: EndpointDefinitionSchemaResolution,
-    pub selector_schemas: ResolvedEndpointSelectorSchemas,
-    pub semantic_hash: EndpointSemanticHash,
-    pub analysis_projection_hash: EndpointAnalysisProjectionHash,
-}
+pub use brokk_bifrost_policy_api::ResolvedEndpointManifestEntry;
 
-impl From<&ResolvedEndpointDependency> for ResolvedEndpointManifestEntry {
-    fn from(dependency: &ResolvedEndpointDependency) -> Self {
-        Self {
-            identity: dependency.identity.clone(),
-            definition_schema: dependency.definition_schema.clone(),
-            selector_schemas: dependency.selector_schemas.clone(),
-            semantic_hash: dependency.semantic_hash,
-            analysis_projection_hash: dependency.analysis_projection_hash,
+pub use brokk_bifrost_policy_api::ResolvedMatchDirectoryManifest;
+
+impl From<brokk_bifrost_policy_api::ResolvedMatchDirectoryManifestError> for LoadedModelError {
+    fn from(error: brokk_bifrost_policy_api::ResolvedMatchDirectoryManifestError) -> Self {
+        match error {
+            brokk_bifrost_policy_api::ResolvedMatchDirectoryManifestError::DuplicateEndpoint => {
+                Self::DuplicateManifestEndpoint
+            }
         }
     }
 }
 
-/// Transactional result of one explicit match-directory dependency.
-#[derive(Debug, Clone)]
-pub struct ResolvedMatchDirectoryManifest {
-    pub(crate) path: PolicyDependencyPath,
-    pub(crate) directory: WorkspaceRelativePath,
-    pub(crate) scope: DirectoryScope,
-    pub(crate) role: Option<EndpointRole>,
-    pub(crate) categories: CategoryPredicate,
-    pub(crate) selected: Vec<ResolvedEndpointManifestEntry>,
-    pub(crate) semantic_hash: MatchSetManifestHash,
-}
+pub use brokk_bifrost_policy_api::ResolvedEndpointSetDependency;
 
-impl ResolvedMatchDirectoryManifest {
-    pub fn try_new(
-        path: PolicyDependencyPath,
-        directory: WorkspaceRelativePath,
-        scope: DirectoryScope,
-        role: Option<EndpointRole>,
-        categories: CategoryPredicate,
-        mut selected: Vec<ResolvedEndpointManifestEntry>,
-    ) -> Result<Self, LoadedModelError> {
-        selected.sort_by(|left, right| left.identity.cmp(&right.identity));
-        if selected
-            .windows(2)
-            .any(|entries| entries[0].identity == entries[1].identity)
-        {
-            return Err(LoadedModelError::DuplicateManifestEndpoint);
-        }
-        let semantic_hash =
-            MatchSetManifestHash::from_resolved_selection(scope, role, &categories, &selected);
-        Ok(Self {
-            path,
-            directory,
-            scope,
-            role,
-            categories,
-            selected,
-            semantic_hash,
-        })
-    }
-
-    pub fn path(&self) -> &PolicyDependencyPath {
-        &self.path
-    }
-
-    pub fn directory(&self) -> &WorkspaceRelativePath {
-        &self.directory
-    }
-
-    pub const fn scope(&self) -> DirectoryScope {
-        self.scope
-    }
-
-    pub const fn role(&self) -> Option<EndpointRole> {
-        self.role
-    }
-
-    pub const fn categories(&self) -> &CategoryPredicate {
-        &self.categories
-    }
-
-    pub fn selected(&self) -> &[ResolvedEndpointManifestEntry] {
-        &self.selected
-    }
-
-    pub(crate) const fn selected_capacity(&self) -> usize {
-        self.selected.capacity()
-    }
-
-    pub const fn semantic_hash(&self) -> MatchSetManifestHash {
-        self.semantic_hash
-    }
-}
-
-/// Provenance and semantic identity for one loaded endpoint-set document.
-///
-/// The source and expanded entry paths are retained for diagnostics and
-/// integrity checks. They are intentionally excluded from policy semantic
-/// identity; the content hash is the stable meaning of this dependency.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ResolvedEndpointSetDependency {
-    pub source: PolicySourceIdentity,
-    pub semantic_hash: EndpointSetSemanticHash,
-    pub entries: Vec<PolicyDependencyPath>,
-}
-
-impl ResolvedEndpointSetDependency {
-    pub fn source(&self) -> &PolicySourceIdentity {
-        &self.source
-    }
-
-    pub const fn semantic_hash(&self) -> EndpointSetSemanticHash {
-        self.semantic_hash
-    }
-
-    pub fn entries(&self) -> &[PolicyDependencyPath] {
-        &self.entries
-    }
-
-    pub(crate) const fn entries_capacity(&self) -> usize {
-        self.entries.capacity()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ResolvedPrecedenceEdge {
-    Endpoint {
-        dominant: ResolvedEndpointIdentity,
-        dominated: ResolvedEndpointIdentity,
-    },
-    FindingCombination {
-        dominant: FindingCombinationId,
-        dominated: FindingCombinationId,
-    },
-    TypestateEvent {
-        dominant: TypestateEventId,
-        dominated: TypestateEventId,
-    },
-    TypestateExpectation {
-        dominant: TypestateExpectationId,
-        dominated: TypestateExpectationId,
-    },
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PolicyPrecedenceManifest {
-    pub edges: Vec<ResolvedPrecedenceEdge>,
-}
-
-impl PolicyPrecedenceManifest {
-    pub fn new(mut edges: Vec<ResolvedPrecedenceEdge>) -> Self {
-        edges.sort();
-        edges.dedup();
-        Self { edges }
-    }
-}
+pub use brokk_bifrost_policy_api::{PolicyPrecedenceManifest, ResolvedPrecedenceEdge};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedTaintEndpoint<T> {
@@ -860,6 +543,12 @@ pub struct ResolvedTaintGuardBarrier {
     pub selector_path: PolicySelectorPath,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedTaintExecutionRoot {
+    pub identity: ResolvedEndpointIdentity,
+    pub selector_path: PolicySelectorPath,
+}
+
 /// Finite, set-oriented taint input. It never contains a source/sink pair product.
 #[derive(Debug, Clone)]
 pub struct ResolvedTaintPolicySpec {
@@ -875,6 +564,8 @@ pub struct ResolvedTaintPolicySpec {
     /// whose `bind` names the tainted formal parameter of the *selected
     /// declaration* rather than a port of a selected call.
     pub entry_points: Vec<ResolvedTaintEndpoint<ResolvedTaintSourceDefinition>>,
+    /// Authored body entries with no value carrier or source semantics.
+    pub execution_roots: Vec<ResolvedTaintExecutionRoot>,
     pub transforms: Vec<ResolvedTaintAuxiliary<ResolvedTaintTransformDefinition>>,
     pub external_models: Vec<ResolvedTaintAuxiliary<ResolvedTaintExternalModelDefinition>>,
     /// Persistence-store writes. Stores compose only from local entries.
@@ -934,7 +625,7 @@ impl ResolvedTaintPolicySpec {
         catalogs.dedup();
         threat_models.sort();
         threat_models.dedup();
-        match_manifests.sort_by(|left, right| left.path.cmp(&right.path));
+        match_manifests.sort_by(|left, right| left.path().cmp(right.path()));
         finding_combinations.sort_by(|left, right| left.id.cmp(&right.id));
         Self {
             mode,
@@ -946,6 +637,7 @@ impl ResolvedTaintPolicySpec {
             barriers,
             guard_barriers: Vec::new(),
             entry_points,
+            execution_roots: Vec::new(),
             transforms,
             external_models,
             store_writes,
@@ -980,8 +672,8 @@ impl ResolvedTypestatePolicySpec {
         mut match_manifests: Vec<ResolvedMatchDirectoryManifest>,
     ) -> Result<Self, LoadedModelError> {
         subjects.sort_by(|left, right| left.identity.cmp(&right.identity));
-        endpoint_dependencies.sort_by(|left, right| left.identity.cmp(&right.identity));
-        match_manifests.sort_by(|left, right| left.path.cmp(&right.path));
+        endpoint_dependencies.sort_by(|left, right| left.identity().cmp(right.identity()));
+        match_manifests.sort_by(|left, right| left.path().cmp(right.path()));
         automaton.normalize();
         let mut result = Self {
             mode,
@@ -1198,6 +890,14 @@ impl LoadedEndpoint {
                 path: resolved_selector.path,
             });
         }
+        if resolved_selector
+            .as_query()
+            .is_some_and(|(_, query)| query.plan.contains_join())
+        {
+            return Err(LoadedModelError::JoinNotSupportedInPolicy {
+                path: resolved_selector.path.clone(),
+            });
+        }
         validate_role_taint(definition.role, definition.taint.as_ref())?;
         validate_authored_selector_resolution(&definition.selector, &resolved_selector)?;
         let semantic_hash =
@@ -1325,19 +1025,19 @@ impl LoadedPolicy {
         {
             return Err(LoadedModelError::DuplicateSelectorPath);
         }
-        endpoint_dependencies.sort_by(|left, right| left.identity.cmp(&right.identity));
+        endpoint_dependencies.sort_by(|left, right| left.identity().cmp(right.identity()));
         if endpoint_dependencies
             .windows(2)
-            .any(|dependencies| dependencies[0].identity == dependencies[1].identity)
+            .any(|dependencies| dependencies[0].identity() == dependencies[1].identity())
         {
             return Err(LoadedModelError::DuplicateEndpointIdentity);
         }
         catalogs.sort();
         catalogs.dedup();
-        match_directory_manifests.sort_by(|left, right| left.path.cmp(&right.path));
+        match_directory_manifests.sort_by(|left, right| left.path().cmp(right.path()));
         if match_directory_manifests
             .windows(2)
-            .any(|manifests| manifests[0].path == manifests[1].path)
+            .any(|manifests| manifests[0].path() == manifests[1].path())
         {
             return Err(LoadedModelError::DuplicateManifestPath);
         }
@@ -1502,6 +1202,9 @@ impl LoadedPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadedModelError {
     DefinitionSchemaMismatch,
+    JoinNotSupportedInPolicy {
+        path: PolicySelectorPath,
+    },
     SelectorSchemaMismatch {
         path: PolicySelectorPath,
         resolution: u32,
@@ -1542,6 +1245,10 @@ pub enum LoadedModelError {
 impl fmt::Display for LoadedModelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::JoinNotSupportedInPolicy { path } => write!(
+                formatter,
+                "selector {path}: join is not yet supported in policy rules (Ref #13942)"
+            ),
             Self::DefinitionSchemaMismatch => {
                 formatter.write_str("definition schema version differs from its loaded resolution")
             }
@@ -1631,7 +1338,20 @@ fn validate_loaded_policy_model(
             ResolvedPolicySelectorKind::Query {
                 schema_resolution,
                 query,
+                authored_query,
             } => {
+                if query.to_canonical_query_plan_json()
+                    != authored_query
+                        .with_intrinsic_language_scopes()
+                        .to_canonical_query_plan_json()
+                {
+                    return invalid("resolved effective selector differs from authored query");
+                }
+                if query.plan.contains_join() {
+                    return Err(LoadedModelError::JoinNotSupportedInPolicy {
+                        path: selector.path.clone(),
+                    });
+                }
                 if u64::from(schema_resolution.version) != query.schema_version {
                     return Err(LoadedModelError::SelectorSchemaMismatch {
                         path: selector.path.clone(),
@@ -1639,7 +1359,7 @@ fn validate_loaded_policy_model(
                         query: query.schema_version,
                     });
                 }
-                ResolvedSelectorSemanticHash::from_query(schema_resolution.version, query)
+                ResolvedSelectorSemanticHash::from_query(schema_resolution.version, authored_query)
             }
         };
         if selector.semantic_hash != expected {
@@ -1656,7 +1376,7 @@ fn validate_loaded_policy_model(
     validate_authored_policy_selectors(definition, &selector_by_path)?;
     let dependency_by_identity: HashMap<_, _> = dependencies
         .iter()
-        .map(|dependency| (&dependency.identity, dependency))
+        .map(|dependency| (dependency.identity(), dependency))
         .collect();
 
     for catalog in catalogs {
@@ -1665,46 +1385,50 @@ fn validate_loaded_policy_model(
         }
     }
     for dependency in dependencies {
-        validate_role_taint(dependency.model.role, dependency.model.taint.as_ref())?;
-        if dependency.definition_schema.version() == 0 {
+        validate_role_taint(dependency.model().role, dependency.model().taint.as_ref())?;
+        if dependency.definition_schema().version() == 0 {
             return invalid("resolved endpoint definition schema must be at least 1");
         }
-        if dependency.origins.is_empty() {
+        if dependency.origins().is_empty() {
             return invalid("resolved endpoint dependency requires provenance");
         }
-        if contains_duplicates(dependency.origins.iter().cloned()) {
+        if contains_duplicates(dependency.origins().iter().cloned()) {
             return invalid("resolved endpoint origins must be duplicate-free");
         }
         validate_endpoint_set_origins(
-            &dependency.origins,
-            &dependency.selector_path,
+            dependency.origins(),
+            dependency.selector_path(),
             endpoint_set_dependencies,
         )?;
-        if contains_duplicates(dependency.model.categories.iter().cloned()) {
+        if contains_duplicates(dependency.model().categories.iter().cloned()) {
             return invalid("resolved endpoint categories must be duplicate-free");
         }
-        if contains_duplicates(dependency.model.supersedes.iter().cloned()) {
+        if contains_duplicates(dependency.model().supersedes.iter().cloned()) {
             return invalid("resolved endpoint supersedes must be duplicate-free");
         }
-        if dependency.model.supersedes.contains(&dependency.identity) {
+        if dependency
+            .model()
+            .supersedes
+            .contains(dependency.identity())
+        {
             return invalid("resolved endpoint cannot supersede itself");
         }
         let selector = selector_by_path
-            .get(&dependency.selector_path)
+            .get(dependency.selector_path())
             .ok_or_else(|| LoadedModelError::MissingSelectorPath {
-                path: dependency.selector_path.clone(),
+                path: dependency.selector_path().clone(),
             })?;
         if !ResolvedEndpointSelectorSchemas::from_selector(selector)
-            .same_effective_versions(&dependency.selector_schemas)
+            .same_effective_versions(dependency.selector_schemas())
         {
             return invalid("endpoint dependency selector schema does not match its selector");
         }
-        for target in &dependency.model.supersedes {
+        for target in &dependency.model().supersedes {
             if !dependency_by_identity.contains_key(target) {
                 return invalid("endpoint supersedes target is not in the resolved dependency set");
             }
         }
-        if let ResolvedEndpointIdentity::Catalog { catalog, .. } = &dependency.identity
+        if let ResolvedEndpointIdentity::Catalog { catalog, .. } = dependency.identity()
             && !catalogs.contains(catalog)
         {
             return invalid("endpoint dependency references a catalog absent from the policy");
@@ -1723,35 +1447,35 @@ fn validate_loaded_policy_model(
 
     for manifest in manifests {
         if manifest
-            .selected
+            .selected()
             .windows(2)
             .any(|entries| entries[0].identity >= entries[1].identity)
         {
             return invalid("match-directory manifest entries must be identity-sorted and unique");
         }
         let expected = MatchSetManifestHash::from_resolved_selection(
-            manifest.scope,
-            manifest.role,
-            &manifest.categories,
-            &manifest.selected,
+            manifest.scope(),
+            manifest.role(),
+            manifest.categories(),
+            manifest.selected(),
         );
-        if manifest.semantic_hash != expected {
+        if manifest.semantic_hash() != expected {
             return Err(LoadedModelError::ManifestHashMismatch {
-                path: manifest.path.clone(),
+                path: manifest.path().clone(),
             });
         }
-        for entry in &manifest.selected {
+        for entry in manifest.selected() {
             let dependency = dependency_by_identity.get(&entry.identity).ok_or(
                 LoadedModelError::InvalidResolvedModel {
                     reason: "match-directory manifest endpoint is absent from dependencies",
                 },
             )?;
-            if dependency.definition_schema.version() != entry.definition_schema.version()
+            if dependency.definition_schema().version() != entry.definition_schema.version()
                 || !dependency
-                    .selector_schemas
+                    .selector_schemas()
                     .same_effective_versions(&entry.selector_schemas)
-                || dependency.semantic_hash != entry.semantic_hash
-                || dependency.analysis_projection_hash != entry.analysis_projection_hash
+                || dependency.semantic_hash() != entry.semantic_hash
+                || dependency.analysis_projection_hash() != entry.analysis_projection_hash
             {
                 return invalid(
                     "match-directory manifest endpoint differs from its resolved dependency",
@@ -1969,7 +1693,7 @@ fn validate_resolved_taint(
     }
     let dependency_identities = dependencies
         .iter()
-        .map(|dependency| dependency.identity.clone())
+        .map(|dependency| dependency.identity().clone())
         .collect::<HashSet<_>>();
     if endpoint_identities.iter().cloned().collect::<HashSet<_>>() != dependency_identities {
         return invalid("resolved taint endpoints and dependency identities must match exactly");
@@ -1977,7 +1701,7 @@ fn validate_resolved_taint(
 
     let dependencies_by_identity: HashMap<_, _> = dependencies
         .iter()
-        .map(|dependency| (&dependency.identity, dependency))
+        .map(|dependency| (dependency.identity(), dependency))
         .collect();
     for endpoint in &resolved.sources {
         validate_resolved_taint_source(endpoint, &dependencies_by_identity)?;
@@ -1995,6 +1719,7 @@ fn validate_resolved_taint(
             || secondary.threat_models != resolved.threat_models
             || !secondary.sinks.is_empty()
             || !secondary.entry_points.is_empty()
+            || !secondary.execution_roots.is_empty()
             || !secondary.store_writes.is_empty()
             || !secondary.store_reads.is_empty()
             || secondary.sources.len() != authored_secondary.sources.entries.len()
@@ -2115,6 +1840,34 @@ fn validate_resolved_taint(
             }
         }
     }
+    if resolved.execution_roots.len()
+        != authored
+            .entry_points
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.binding, TaintEntryPointBinding::ExecutionRoot))
+            .count()
+        || resolved.entry_points.len()
+            != authored
+                .entry_points
+                .entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.binding,
+                        TaintEntryPointBinding::ParameterSource { .. }
+                    )
+                })
+                .count()
+        || contains_duplicates(
+            resolved
+                .execution_roots
+                .iter()
+                .map(|root| root.identity.clone()),
+        )
+    {
+        return invalid("resolved entry variants differ from authored entry points");
+    }
     for endpoint in &resolved.entry_points {
         validate_resolved_taint_source(endpoint, &dependencies_by_identity)?;
     }
@@ -2123,6 +1876,22 @@ fn validate_resolved_taint(
         let identity = ResolvedEndpointIdentity::Local {
             policy_id: policy_id.clone(),
             entry_id: entry_point.id.clone(),
+        };
+        let TaintEntryPointBinding::ParameterSource { parameter, labels } = &entry_point.binding
+        else {
+            let expected_path = PolicySelectorPath::new(taint_entry_selector_path(
+                segments.entry_points,
+                entry_point.id.as_str(),
+            ))
+            .map_err(|error| LoadedModelError::CanonicalProjection(error.to_string()))?;
+            if !resolved
+                .execution_roots
+                .iter()
+                .any(|root| root.identity == identity && root.selector_path == expected_path)
+            {
+                return invalid("authored execution root is absent from the resolved plan");
+            }
+            continue;
         };
         let Some(endpoint) = resolved
             .entry_points
@@ -2141,8 +1910,8 @@ fn validate_resolved_taint(
         if endpoint.definition.display_name != entry_point.id.as_str()
             || !endpoint.definition.categories.is_empty()
             || endpoint.definition.selector_path != expected_path
-            || endpoint.definition.bind != entry_point.parameter
-            || !same_set(&endpoint.definition.labels, &entry_point.labels)
+            || endpoint.definition.bind != *parameter
+            || !same_set(&endpoint.definition.labels, labels)
             || endpoint.definition.evidence.is_some()
         {
             return invalid(
@@ -2446,7 +2215,7 @@ fn validate_resolved_taint_source(
         threat_model,
         evidence,
     } = dependency
-        .model
+        .model()
         .taint
         .as_ref()
         .ok_or(LoadedModelError::InvalidResolvedModel {
@@ -2491,7 +2260,7 @@ fn validate_resolved_taint_sink(
         tags,
         impacts,
     } = dependency
-        .model
+        .model()
         .taint
         .as_ref()
         .ok_or(LoadedModelError::InvalidResolvedModel {
@@ -2519,17 +2288,17 @@ fn taint_endpoint_matches_dependency<T: ResolvedTaintEndpointDefinition>(
     dependency: &ResolvedEndpointDependency,
     role: EndpointRole,
 ) -> bool {
-    dependency.model.role == role
-        && endpoint.semantic_hash == dependency.semantic_hash
-        && endpoint.analysis_projection_hash == dependency.analysis_projection_hash
-        && endpoint.definition.selector_path() == &dependency.selector_path
-        && endpoint.definition.display_name() == dependency.model.display_name
+    dependency.model().role == role
+        && endpoint.semantic_hash == dependency.semantic_hash()
+        && endpoint.analysis_projection_hash == dependency.analysis_projection_hash()
+        && endpoint.definition.selector_path() == dependency.selector_path()
+        && endpoint.definition.display_name() == dependency.model().display_name
         && same_set(
             endpoint.definition.categories(),
-            &dependency.model.categories,
+            &dependency.model().categories,
         )
-        && endpoint.definition.binding() == &endpoint_binding_to_port(&dependency.model.binding)
-        && same_set(&endpoint.origins, &dependency.origins)
+        && endpoint.definition.binding() == &endpoint_binding_to_port(&dependency.model().binding)
+        && same_set(&endpoint.origins, dependency.origins())
 }
 
 fn validate_resolved_typestate(
@@ -2568,7 +2337,7 @@ fn validate_resolved_typestate(
     }
     let dependency_by_identity: HashMap<_, _> = dependencies
         .iter()
-        .map(|dependency| (&dependency.identity, dependency))
+        .map(|dependency| (dependency.identity(), dependency))
         .collect();
     let subject_identities: HashSet<_> = resolved
         .subjects
@@ -2588,16 +2357,16 @@ fn validate_resolved_typestate(
         )?;
         if subject.origins.is_empty()
             || contains_duplicates(subject.origins.iter().cloned())
-            || dependency.model.role != EndpointRole::Source
+            || dependency.model().role != EndpointRole::Source
             || matches!(
-                dependency.model.taint,
+                dependency.model().taint,
                 Some(EndpointTaintSemantics::Sink { .. })
             )
-            || subject.selector_path != dependency.selector_path
-            || subject.semantic_hash != dependency.semantic_hash
-            || subject.analysis_projection_hash != dependency.analysis_projection_hash
-            || resolved_binding_to_endpoint(&subject.binding) != dependency.model.binding
-            || !same_set(&subject.origins, &dependency.origins)
+            || &subject.selector_path != dependency.selector_path()
+            || subject.semantic_hash != dependency.semantic_hash()
+            || subject.analysis_projection_hash != dependency.analysis_projection_hash()
+            || resolved_binding_to_endpoint(&subject.binding) != dependency.model().binding
+            || !same_set(&subject.origins, dependency.origins())
         {
             return invalid("resolved typestate subject differs from its endpoint dependency");
         }
@@ -2925,7 +2694,7 @@ fn endpoint_trigger_matches_authored(
         && endpoints.iter().all(|identity| {
             dependencies
                 .get(identity)
-                .is_some_and(|dependency| dependency.model.role == *role)
+                .is_some_and(|dependency| dependency.model().role == *role)
         })
 }
 
@@ -2937,9 +2706,9 @@ fn validate_precedence(
 ) -> Result<(), LoadedModelError> {
     let mut expected = Vec::new();
     for dependency in dependencies {
-        for dominated in &dependency.model.supersedes {
+        for dominated in &dependency.model().supersedes {
             expected.push(ResolvedPrecedenceEdge::Endpoint {
-                dominant: dependency.identity.clone(),
+                dominant: dependency.identity().clone(),
                 dominated: dominated.clone(),
             });
         }
@@ -2979,7 +2748,7 @@ fn validate_precedence(
 
     validate_edge_domain(
         "endpoint",
-        dependencies.iter().map(|item| item.identity.clone()),
+        dependencies.iter().map(|item| item.identity().clone()),
         manifest.edges.iter().filter_map(|edge| match edge {
             ResolvedPrecedenceEdge::Endpoint {
                 dominant,
@@ -3192,6 +2961,13 @@ fn validate_authored_policy_selectors(
                     validate_authored_selector_at(&path, selector, selectors)?;
                 }
             }
+            for entry in &spec.entry_points.entries {
+                validate_authored_selector_at(
+                    &taint_entry_selector_path(segments.entry_points, entry.id.as_str()),
+                    &entry.selector,
+                    selectors,
+                )?;
+            }
             for sanitizer in &spec.sanitizers.entries {
                 validate_authored_selector_at(
                     &taint_entry_selector_path(segments.sanitizers, sanitizer.id.as_str()),
@@ -3334,9 +3110,11 @@ fn validate_authored_selector_resolution(
 ) -> Result<(), LoadedModelError> {
     match authored {
         PolicySelector::Inline { schema, query, .. } => {
-            let Some((resolved_schema, resolved_query)) = resolved.as_query() else {
-                return invalid("resolved inline selector is not a query");
-            };
+            let ResolvedPolicySelectorKind::Query {
+                schema_resolution: resolved_schema,
+                authored_query: resolved_query,
+                ..
+            } = &resolved.kind;
             if resolved_schema.version != schema.version
                 || resolved_query.to_canonical_query_plan_json()
                     != query.to_canonical_query_plan_json()
@@ -3558,7 +3336,7 @@ fn normalized_catalogs(catalogs: &[ResolvedCatalogIdentity]) -> Vec<ResolvedCata
 fn manifest_hashes(manifests: &[ResolvedMatchDirectoryManifest]) -> Vec<MatchSetManifestHash> {
     let mut hashes = manifests
         .iter()
-        .map(|manifest| manifest.semantic_hash)
+        .map(|manifest| manifest.semantic_hash())
         .collect::<Vec<_>>();
     hashes.sort();
     hashes.dedup();
@@ -3573,9 +3351,9 @@ fn same_dependency_manifest(
         .iter()
         .map(|dependency| {
             (
-                &dependency.identity,
-                dependency.semantic_hash,
-                dependency.analysis_projection_hash,
+                dependency.identity(),
+                dependency.semantic_hash(),
+                dependency.analysis_projection_hash(),
             )
         })
         .collect::<Vec<_>>();
@@ -3583,9 +3361,9 @@ fn same_dependency_manifest(
         .iter()
         .map(|dependency| {
             (
-                &dependency.identity,
-                dependency.semantic_hash,
-                dependency.analysis_projection_hash,
+                dependency.identity(),
+                dependency.semantic_hash(),
+                dependency.analysis_projection_hash(),
             )
         })
         .collect::<Vec<_>>();
@@ -3657,7 +3435,7 @@ fn validate_selector_closure(
     expected.extend(
         dependencies
             .iter()
-            .map(|dependency| dependency.selector_path.clone()),
+            .map(|dependency| dependency.selector_path().clone()),
     );
     if let Some(spec) = resolved_taint {
         expected.extend(
@@ -3796,6 +3574,11 @@ fn expected_selector_paths(
             extend_taint_paths(&mut paths, segments.sources, &spec.sources.entries)?;
             extend_taint_paths(&mut paths, segments.sinks, &spec.sinks.entries)?;
             extend_taint_paths(&mut paths, segments.sanitizers, &spec.sanitizers.entries)?;
+            extend_taint_paths(
+                &mut paths,
+                segments.entry_points,
+                &spec.entry_points.entries,
+            )?;
             for entry in &spec.sanitizers.entries {
                 let base = taint_entry_selector_path(segments.sanitizers, entry.id.as_str());
                 for (index, _) in entry.kind.requirement_selectors() {
@@ -3876,6 +3659,7 @@ macro_rules! impl_selector_entry {
 }
 
 impl_selector_entry!(
+    TaintEntryPointSpec,
     TaintSourceSpec,
     TaintSinkSpec,
     TaintSanitizerSpec,
@@ -3908,6 +3692,109 @@ fn selector_path(path: &str) -> Result<PolicySelectorPath, LoadedModelError> {
 mod tests {
     use super::super::source::parse_rqlp_source;
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17663: execution narrowing must preserve selector identity"
+    )]
+    fn intrinsic_scopes_keep_authored_policy_identity() {
+        let source = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/policies/dynamic-eval.rqlp"
+        ));
+        let (_, _, template) = match_policy_parts(source);
+        let schema = *template.as_query().unwrap().0;
+        let authored = CodeQuery::from_sexp("(python-commented-out-code (comment))").unwrap();
+        let selector = ResolvedPolicySelector::try_new(
+            template.path,
+            schema,
+            authored.clone(),
+            template.origin,
+        )
+        .unwrap();
+        assert_eq!(
+            selector.semantic_hash,
+            ResolvedSelectorSemanticHash::from_query(schema.version, &authored)
+        );
+        let effective = selector.as_query().unwrap().1;
+        assert_ne!(
+            effective.to_canonical_query_plan_json(),
+            authored.to_canonical_query_plan_json()
+        );
+        assert_eq!(
+            super::super::canonical_loaded::resolved_selector_to_json(&selector)["query"],
+            authored.to_canonical_query_plan_json()
+        );
+        let (schema, rekey_input) = selector.as_authored_query();
+        let rekeyed = ResolvedPolicySelector::try_new(
+            selector.path.clone(),
+            *schema,
+            rekey_input.clone(),
+            selector.origin.clone(),
+        )
+        .unwrap();
+        assert_eq!(rekeyed.semantic_hash, selector.semantic_hash);
+        assert_eq!(
+            rekeyed.as_query().unwrap().1.to_canonical_json(),
+            effective.to_canonical_json()
+        );
+    }
+
+    #[test]
+    fn resolved_selector_rejects_nested_join_before_hashing() {
+        let source = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/policies/dynamic-eval.rqlp"
+        ));
+        let (_, resolution, mut selector) = match_policy_parts(source);
+        let query = CodeQuery::from_sexp(
+            r#"(union
+            (enclosing-decl (method))
+            (left-of (join :kind inner :on (id callee_id)
+                :left (enclosing-decl (method))
+                :right (call-sites-from (enclosing-decl (method))))))"#,
+        )
+        .unwrap();
+        let path = selector.path.clone();
+        let schema = selector.as_query().unwrap().0.to_owned();
+        let error = ResolvedPolicySelector::try_new(
+            path.clone(),
+            schema,
+            query.clone(),
+            selector.origin.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LoadedModelError::JoinNotSupportedInPolicy { .. }
+        ));
+        selector.kind = ResolvedPolicySelectorKind::Query {
+            schema_resolution: schema,
+            authored_query: query.clone(),
+            query,
+        };
+        let (definition, _, _) = match_policy_parts(source);
+        let error = LoadedPolicy::try_new(
+            definition,
+            PolicySourceIdentity::new("policy.rqlp"),
+            source.as_bytes(),
+            resolution,
+            vec![selector],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            PolicyPrecedenceManifest::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LoadedModelError::JoinNotSupportedInPolicy { .. }
+        ));
+    }
 
     #[test]
     fn loaded_policy_rejects_a_forged_selector_hash() {

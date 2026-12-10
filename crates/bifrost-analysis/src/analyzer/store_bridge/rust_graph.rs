@@ -5,17 +5,20 @@ use super::graph_unit::{GraphUnitFile, GraphUnitRules, stage_unit_reference_edge
 use crate::CancellationToken;
 use crate::analyzer::IAnalyzer;
 use crate::analyzer::ProjectFile;
-use crate::analyzer::resolution::fact_resolution::SelectedFactOperationBlueprint;
+use crate::analyzer::operation::stage::{
+    GraphStageOperation, GraphStageOperationExt, RustGraphDefinitionProjection,
+};
 use crate::analyzer::resolution::*;
 use crate::analyzer::resolution::{FactReferenceEdgeBatch, NativeReferenceEdgeBatchProjector};
 use crate::analyzer::store::resolution_operation::graph_stage::{
-    GraphStageAdapter, GraphStageAdmission, GraphStageBatches, GraphStageGuard, GraphStageMetrics,
-    GraphStageResult,
+    GraphStageAdapter, GraphStageAdmission, GraphStageBatches, GraphStageGuard,
+    GraphStageHelperTables, GraphStageMetrics, GraphStageResult,
 };
 use crate::analyzer::store::resolution_operation::*;
 use crate::analyzer::store::*;
 use crate::hash::HashSet;
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+use brokk_bifrost_resolution_api::resolution::snapshot_api::SelectedFactResolutionBlueprintApi;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -28,11 +31,11 @@ enum RustGraphStageUnit {
 /// after the unit narrows to its crate. Pooled workers do not inherit the
 /// owner thread's frame. The W=1 path runs units on the owner and enters a
 /// nested frame there. `OperationReadFrame` does not borrow the operation, so
-/// the higher-ranked lifetime is the unit operation's own store lifetime.
-type RustGraphFrameOpener<'a> = dyn for<'store, 'input> Fn(
-        &SelectedResolutionOperation<'store, 'input>,
+/// the higher-ranked lifetime is the unit operation's own input lifetime.
+type RustGraphFrameOpener<'a> = dyn for<'input> Fn(
+        &dyn GraphStageOperation<'input>,
     ) -> Result<
-        crate::analyzer::derivation_host::read_frame::OperationReadFrame<'store>,
+        crate::analyzer::derivation_host::read_frame::OperationReadFrame<'input>,
     > + Sync
     + 'a;
 
@@ -48,12 +51,11 @@ impl GraphStageAdapter for RustGraphStageAdapter<'_> {
 
     type Unit = RustGraphStageUnit;
     type Payload = GraphStageBatches<FactReferenceEdgeBatch>;
-    type HelperTables<'stage> =
-        crate::analyzer::store::resolution_operation::rust_crate_rows::RustGraphStageTables<'stage>;
+    type HelperTables<'stage> = Box<dyn GraphStageHelperTables + 'stage>;
 
     fn units(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn GraphStageOperation<'_>,
         files: &[ProjectFile],
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<GraphStageAdmission<Self::Unit>>> {
@@ -63,8 +65,11 @@ impl GraphStageAdapter for RustGraphStageAdapter<'_> {
             ));
         }
         let requested = files.iter().cloned().collect::<HashSet<_>>();
-        let keys = operation
-            .rust_crate_keys_for_files(requested.iter().map(ProjectFile::rel_path), cancellation)?;
+        let paths = requested
+            .iter()
+            .map(ProjectFile::rel_path)
+            .collect::<Vec<_>>();
+        let keys = operation.rust_crate_keys_for_files(&paths, cancellation)?;
         if cancellation.is_cancelled() {
             return Ok(SelectedResolutionOperationOutcome::Cancelled(
                 cancelled_completion(),
@@ -112,18 +117,18 @@ impl GraphStageAdapter for RustGraphStageAdapter<'_> {
 
     fn helper_tables<'stage>(
         &self,
-        operation: &'stage SelectedResolutionOperation<'_, '_>,
+        operation: &'stage dyn GraphStageOperation<'_>,
         _unit: &Self::Unit,
     ) -> Result<Self::HelperTables<'stage>> {
         Ok(operation.rust_graph_stage_tables())
     }
 
-    fn run_unit<'operation, 'store, 'input>(
+    fn run_unit<'operation, 'input>(
         &self,
-        operation: &'operation SelectedResolutionOperation<'store, 'input>,
+        operation: &'operation dyn GraphStageOperation<'input>,
         unit: &Self::Unit,
         files: &[ProjectFile],
-        _guard: &mut GraphStageGuard<'operation, 'store, Self::HelperTables<'operation>>,
+        _guard: &mut GraphStageGuard<'operation, Self::HelperTables<'operation>>,
         maximum_batch_size: usize,
         cancellation: &CancellationToken,
         context_metrics: &mut SelectedResolutionContextMetrics,
@@ -136,7 +141,8 @@ impl GraphStageAdapter for RustGraphStageAdapter<'_> {
         };
         let crate_files = files.iter().cloned().collect::<HashSet<_>>();
         let mut batches = Vec::new();
-        let outcome = operation.stage_rust_reference_edge_batches_in_files(
+        let outcome = stage_rust_reference_edge_batches_in_files(
+            operation,
             self.analyzer,
             &crate_keys,
             &crate_files,
@@ -168,22 +174,9 @@ pub trait RustGraphStageExt {
         frame: &RustGraphFrameOpener<'_>,
         stage: &mut dyn FnMut(&FactReferenceEdgeBatch) -> Result<()>,
     ) -> Result<SelectedResolutionOperationOutcome<GraphStageResult>>;
-
-    #[allow(clippy::too_many_arguments)]
-    fn stage_rust_reference_edge_batches_in_files(
-        &self,
-        analyzer: &dyn IAnalyzer,
-        crate_keys: &[[u8; 32]],
-        files: &HashSet<ProjectFile>,
-        maximum_batch_size: usize,
-        cancellation: &CancellationToken,
-        context_metrics: &mut SelectedResolutionContextMetrics,
-        frame: &RustGraphFrameOpener<'_>,
-        stage: &mut dyn FnMut(&FactReferenceEdgeBatch) -> Result<()>,
-    ) -> Result<SelectedResolutionOperationOutcome<FactResolutionBatchSummary>>;
 }
 
-impl RustGraphStageExt for SelectedResolutionOperation<'_, '_> {
+impl<'input, 'operation> RustGraphStageExt for dyn GraphStageOperation<'input> + 'operation {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     fn stage_rust_graph_units(
@@ -215,62 +208,63 @@ impl RustGraphStageExt for SelectedResolutionOperation<'_, '_> {
             |payload| payload.replay(cancellation, |batch| stage(&batch)),
         )
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn stage_rust_reference_edge_batches_in_files(
-        &self,
-        analyzer: &dyn IAnalyzer,
-        crate_keys: &[[u8; 32]],
-        files: &HashSet<ProjectFile>,
-        maximum_batch_size: usize,
-        cancellation: &CancellationToken,
-        context_metrics: &mut SelectedResolutionContextMetrics,
-        frame: &RustGraphFrameOpener<'_>,
-        stage: &mut dyn FnMut(&FactReferenceEdgeBatch) -> Result<()>,
-    ) -> Result<SelectedResolutionOperationOutcome<FactResolutionBatchSummary>> {
-        let unit_files = files.iter().cloned().collect::<Vec<_>>();
-        let mut rules = RustGraphUnitRules {
-            context: None,
-            crate_keys,
-            cancellation,
-            frame,
-        };
-        let mut projector = NativeReferenceEdgeBatchProjector::new(analyzer);
-        let trace = crate::profiling::enabled();
-        let mut staged_batches = 0_usize;
-        let outcome = stage_unit_reference_edges(
-            self,
-            &mut rules,
-            &unit_files,
-            maximum_batch_size,
-            cancellation,
-            context_metrics,
-            &mut projector,
-            |edge_projector, definitions, _session, unprojected_definitions| {
-                project_rust_graph_definitions(
-                    self,
-                    edge_projector,
-                    definitions,
-                    cancellation,
-                    unprojected_definitions,
-                )
-            },
-            |_file, _batch, projected, _projector| {
-                if trace && (staged_batches == 0 || staged_batches.is_power_of_two()) {
-                    crate::profiling::note(format!("rust graph stage batch={staged_batches}"));
-                }
-                staged_batches += 1;
-                stage(projected)?;
-                Ok(true)
-            },
-        )?;
-        if trace {
-            crate::profiling::note(format!(
-                "rust graph stage complete batches={staged_batches}"
-            ));
-        }
-        Ok(outcome)
+#[allow(clippy::too_many_arguments)]
+fn stage_rust_reference_edge_batches_in_files(
+    operation: &dyn GraphStageOperation<'_>,
+    analyzer: &dyn IAnalyzer,
+    crate_keys: &[[u8; 32]],
+    files: &HashSet<ProjectFile>,
+    maximum_batch_size: usize,
+    cancellation: &CancellationToken,
+    context_metrics: &mut SelectedResolutionContextMetrics,
+    frame: &RustGraphFrameOpener<'_>,
+    stage: &mut dyn FnMut(&FactReferenceEdgeBatch) -> Result<()>,
+) -> Result<SelectedResolutionOperationOutcome<FactResolutionBatchSummary>> {
+    let unit_files = files.iter().cloned().collect::<Vec<_>>();
+    let mut rules = RustGraphUnitRules {
+        context: None,
+        crate_keys,
+        cancellation,
+        frame,
+    };
+    // The projector and its owner memo are local to this selected operation.
+    let mut projector = NativeReferenceEdgeBatchProjector::new(analyzer);
+    let trace = crate::profiling::enabled();
+    let mut staged_batches = 0_usize;
+    let outcome = stage_unit_reference_edges(
+        operation,
+        &mut rules,
+        &unit_files,
+        maximum_batch_size,
+        cancellation,
+        context_metrics,
+        &mut projector,
+        |edge_projector, definitions, _session, unprojected_definitions| {
+            project_rust_graph_definitions(
+                operation,
+                edge_projector,
+                definitions,
+                cancellation,
+                unprojected_definitions,
+            )
+        },
+        |_file, _batch, projected, _projector| {
+            if trace && (staged_batches == 0 || staged_batches.is_power_of_two()) {
+                crate::profiling::note(format!("rust graph stage batch={staged_batches}"));
+            }
+            staged_batches += 1;
+            stage(projected)?;
+            Ok(true)
+        },
+    )?;
+    if trace {
+        crate::profiling::note(format!(
+            "rust graph stage complete batches={staged_batches}"
+        ));
     }
+    Ok(outcome)
 }
 
 struct RustGraphUnitRules<'a> {
@@ -287,7 +281,7 @@ impl GraphUnitRules for RustGraphUnitRules<'_> {
 
     fn before_unit(
         &mut self,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn GraphStageOperation<'_>,
         files: &[ProjectFile],
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<()>> {
@@ -314,7 +308,7 @@ impl GraphUnitRules for RustGraphUnitRules<'_> {
 
     fn prepare_file_context(
         &mut self,
-        _operation: &SelectedResolutionOperation<'_, '_>,
+        _operation: &dyn GraphStageOperation<'_>,
         _path: &str,
         _cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<Option<SelectedResolutionContextSet>>> {
@@ -325,7 +319,7 @@ impl GraphUnitRules for RustGraphUnitRules<'_> {
 
     fn with_unit_scope<T>(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn GraphStageOperation<'_>,
         run: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         operation.with_rust_forward_crate_scope(
@@ -339,8 +333,8 @@ impl GraphUnitRules for RustGraphUnitRules<'_> {
     #[allow(clippy::too_many_arguments)]
     fn stage_unit_batches(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
-        blueprint: &SelectedFactOperationBlueprint,
+        operation: &dyn GraphStageOperation<'_>,
+        blueprint: &dyn SelectedFactResolutionBlueprintApi,
         _files: &[GraphUnitFile<'_>],
         lexical: &dyn BatchResolutionFragmentSource,
         typed: &dyn SelectedTypedFactSource,
@@ -349,34 +343,33 @@ impl GraphUnitRules for RustGraphUnitRules<'_> {
         maximum_batch_size: usize,
         sink: &mut dyn FnMut(&FactReferenceBatchAnswer) -> Result<()>,
     ) -> Result<FactResolutionBatchSummary> {
-        operation.ready().with_rust_workspace_fact_operation(
+        operation.stage_rust_workspace_reference_batches(
             blueprint,
             lexical,
             typed,
             cancellation,
-            |facts| facts.stage_all_reference_batches(maximum_batch_size, sink),
+            maximum_batch_size,
+            sink,
         )
     }
 }
 
 fn project_rust_graph_definitions(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn GraphStageOperation<'_>,
     edge_projector: &mut NativeReferenceEdgeBatchProjector<'_>,
     definitions: &[SemanticId],
     cancellation: &CancellationToken,
     unprojected_definitions: &mut Vec<SemanticId>,
 ) -> Result<bool> {
-    match project_rust_source_definitions(
-        operation.ready(),
-        operation.mount_table(),
+    match operation.project_rust_graph_definitions(
         definitions,
         cancellation,
         &ResolutionSession::unbounded(),
     )? {
-        SelectedRustSourceDefinitionProjection::Complete(definitions) => {
-            for (semantic, definition) in definitions {
-                match definition {
-                    SelectedRustSourceDefinition::Unit(unit, _) => edge_projector
+        RustGraphDefinitionProjection::Complete(definitions) => {
+            for (semantic, unit) in definitions {
+                match unit {
+                    Some(unit) => edge_projector
                         .catalog_mut()
                         .insert_graph_declaration(semantic, unit)?,
                     // A lexical binding has no `CodeUnit`, and
@@ -387,9 +380,7 @@ fn project_rust_graph_definitions(
                     // A language universe entry (`i64`) is the
                     // same kind of endpoint: it declares no
                     // `CodeUnit` anywhere in the workspace.
-                    SelectedRustSourceDefinition::Lexical(_)
-                    | SelectedRustSourceDefinition::UniverseEntry
-                    | SelectedRustSourceDefinition::WithoutUnit { .. } => edge_projector
+                    None => edge_projector
                         .catalog_mut()
                         .insert_out_of_graph_declaration(semantic),
                 }
@@ -404,7 +395,7 @@ fn project_rust_graph_definitions(
         // 14,985 edges were available. Each definition becomes
         // an endpoint the graph does not draw, and the request
         // says so.
-        SelectedRustSourceDefinitionProjection::Unavailable(_) => {
+        RustGraphDefinitionProjection::Unavailable => {
             for &semantic in definitions {
                 edge_projector
                     .catalog_mut()
@@ -413,7 +404,7 @@ fn project_rust_graph_definitions(
                 unprojected_definitions.push(semantic);
             }
         }
-        SelectedRustSourceDefinitionProjection::Cancelled => {
+        RustGraphDefinitionProjection::Cancelled => {
             return Ok(false);
         }
     }

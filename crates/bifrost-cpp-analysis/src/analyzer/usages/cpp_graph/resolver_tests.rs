@@ -263,6 +263,110 @@ mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "#19577: macro replay re-evaluated arm conditions against macros changed inside the arm"
+    )]
+    fn macro_replay_selects_arms_before_their_macro_changes() {
+        let cases = [
+            (
+                "ifdef",
+                "#define FLAG 1\n#ifdef FLAG\n#undef FLAG\n#define RESULT 1\n#endif\n",
+                true,
+            ),
+            (
+                "if",
+                "#define FLAG 1\n#if FLAG\n#undef FLAG\n#define RESULT 1\n#endif\n",
+                true,
+            ),
+            (
+                "elifdef",
+                "#define FLAG 1\n#if 0\n#elifdef FLAG\n#undef FLAG\n#define RESULT 1\n#endif\n",
+                true,
+            ),
+            (
+                "elif",
+                "#define FLAG 1\n#if 0\n#elif FLAG\n#undef FLAG\n#define RESULT 1\n#endif\n",
+                true,
+            ),
+            (
+                "ifndef",
+                "#undef FLAG\n#ifndef FLAG\n#define FLAG 1\n#define RESULT 1\n#endif\n",
+                true,
+            ),
+            (
+                "elifndef",
+                "#undef FLAG\n#if 0\n#elifndef FLAG\n#define FLAG 1\n#define RESULT 1\n#endif\n",
+                true,
+            ),
+            (
+                "absent",
+                "#define FLAG 1\n#undef FLAG\n#ifdef FLAG\n#define RESULT 1\n#endif\n",
+                false,
+            ),
+            (
+                "nested",
+                "#define OUTER 1\n#define INNER 1\n#ifdef OUTER\n#undef OUTER\n#ifdef INNER\n#define RESULT 1\n#endif\n#endif\n",
+                true,
+            ),
+            (
+                "repeated_include",
+                "#define FLAG 1\n#include \"replay.h\"\n#undef RESULT\n#define FLAG 0\n#include \"replay.h\"\n",
+                false,
+            ),
+            (
+                "else",
+                "#define FLAG 1\n#ifdef FLAG\n#undef FLAG\n#else\n#define RESULT 1\n#endif\n",
+                false,
+            ),
+        ];
+        // With 35 events the adaptive stride is two. RESULT is replayed
+        // after a checkpoint taken immediately after FLAG was undefined.
+        let mut cases = cases
+            .into_iter()
+            .map(|(label, source, expected)| (label, source.to_string(), expected))
+            .collect::<Vec<_>>();
+        let mut checkpoint_source = String::from("#define FLAG 1\n");
+        for index in 0..32 {
+            checkpoint_source.push_str(&format!("#define FILLER_{index} 1\n"));
+        }
+        checkpoint_source.push_str("#ifdef FLAG\n#undef FLAG\n#define RESULT 1\n#endif\n");
+        cases.push(("checkpoint", checkpoint_source, true));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(
+            root.join("replay.h"),
+            "#if FLAG\n#undef FLAG\n#define RESULT 1\n#endif\n",
+        )
+        .unwrap();
+        let mut failures = Vec::new();
+        for (label, source, expected) in cases {
+            let file = ProjectFile::new(root.clone(), format!("{label}.cpp"));
+            file.write(&source).unwrap();
+            let cpp =
+                CppAnalyzer::from_project(brokk_bifrost_core::analyzer::project::TestProject::new(
+                    root.clone(),
+                    brokk_bifrost_core::analyzer::model::Language::Cpp,
+                ));
+            let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&cpp);
+            let token = scope.token();
+            let graph = CppGraphSource::from_source(&cpp, token);
+            let visibility = VisibilityIndex::build(
+                cpp.read_capability(),
+                &cpp,
+                token,
+                &graph,
+                &HashSet::from_iter([file.clone()]),
+            );
+            let bound = visibility.names_a_macro_at(&file, "RESULT", usize::MAX);
+            let replacement = visibility.object_macro_replacement_at(&file, "RESULT", usize::MAX);
+            if bound != expected || replacement.as_deref() != expected.then_some("1") {
+                failures.push((label, bound, replacement, expected));
+            }
+        }
+        assert!(failures.is_empty(), "arm replay failures: {failures:?}");
+    }
+
+    #[test]
     fn unresolved_conditional_computed_include_taints_an_earlier_macro() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
@@ -1072,11 +1176,9 @@ ABSL_NAMESPACE_END
                             {
                                 calls.push(node);
                             }
-                            for index in (0..node.named_child_count()).rev() {
-                                if let Some(child) = node.named_child(index) {
-                                    stack.push(child);
-                                }
-                            }
+                            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                                node, &mut stack,
+                            );
                         }
                         calls.sort_by_key(Node::start_byte);
                         start.wait();
@@ -2372,6 +2474,78 @@ ABSL_NAMESPACE_END
     }
 
     #[test]
+    fn shared_type_family_admits_each_owners_alias_spelling() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let forward_a = ProjectFile::new(root.clone(), "forward_a.h");
+        let forward_b = ProjectFile::new(root.clone(), "forward_b.h");
+        let consumer = ProjectFile::new(root.clone(), "consumer.cpp");
+        fs::write(root.join("forward_a.h"), "namespace gfx { class Size; }\n")
+            .expect("write first forward declaration");
+        fs::write(root.join("forward_b.h"), "namespace gfx { class Size; }\n")
+            .expect("write second forward declaration");
+        let consumer_source = "\
+#include \"forward_a.h\"
+#include \"forward_b.h\"
+namespace first { using FirstAlias = gfx::Size; }
+namespace second { using SecondAlias = gfx::Size; }
+first::FirstAlias first_use;
+second::SecondAlias second_use;
+";
+        fs::write(root.join("consumer.cpp"), consumer_source).expect("write consumer");
+
+        let cpp =
+            CppAnalyzer::from_project(brokk_bifrost_core::analyzer::project::TestProject::new(
+                root.clone(),
+                brokk_bifrost_core::analyzer::model::Language::Cpp,
+            ));
+        let target_for = |file: &ProjectFile| {
+            cpp.get_definitions("gfx.Size")
+                .into_iter()
+                .find(|unit| unit.source() == file)
+                .expect("gfx::Size forward declaration")
+        };
+        let first_target = target_for(&forward_a);
+        let second_target = target_for(&forward_b);
+        assert_eq!(
+            first_target.signature(),
+            second_target.signature(),
+            "both forward declarations must share one TypeScanKey family"
+        );
+
+        let query_scope =
+            brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&cpp);
+        let query_token = query_scope.token();
+        let roots = HashSet::from_iter([consumer.clone()]);
+        let batch =
+            CppAuthoritativeUsageBatch::new(&cpp, query_token, &roots).expect("shared cpp batch");
+        let candidate_files = HashSet::from_iter([consumer.clone()]);
+        cpp.reset_target_spec_scan_count_for_test();
+        let result = batch
+            .find_usages(&[first_target, second_target], &candidate_files, 1000)
+            .into_fuzzy_result();
+        let hits = result.all_hits_including_imports();
+        let hit_texts = hits
+            .iter()
+            .filter(|hit| hit.file == consumer)
+            .map(|hit| &consumer_source[hit.start_offset..hit.end_offset])
+            .collect::<Vec<_>>();
+        assert!(
+            hit_texts.iter().any(|text| text.contains("FirstAlias")),
+            "the first declaration's alias spelling must survive family admission: {hit_texts:?}"
+        );
+        assert!(
+            hit_texts.iter().any(|text| text.contains("SecondAlias")),
+            "a sibling declaration's alias spelling must not be dropped by the family prefilter: {hit_texts:?}"
+        );
+        assert_eq!(
+            cpp.target_spec_scan_count_for_test(),
+            1,
+            "two declarations in one TypeScanKey family must scan the consumer once: {result:?}"
+        );
+    }
+
+    #[test]
     fn qualified_type_lookup_inspects_only_exact_fqn_candidates() {
         const UNRELATED_DECLARATIONS: usize = 256;
         let temp = tempfile::tempdir().expect("temp dir");
@@ -2845,11 +3019,7 @@ ABSL_NAMESPACE_END
             {
                 calls.push(node);
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
 
         calls.sort_by_key(Node::start_byte);

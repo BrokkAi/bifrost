@@ -35,9 +35,16 @@
    AND (?6=targets.module_path OR substr(?6,1,length(targets.module_path)+2)=targets.module_path || '::')))
  AND NOT EXISTS(
   SELECT 1 FROM temp.selected_rust_root_route_coverage AS coverage
+  CROSS JOIN temp.selected_rust_unit_summaries AS owner ON owner.summary_id=source.summary_id
+  CROSS JOIN main.rust_placement_root_route_selections AS selection
+  ON selection.workspace_id=coverage.workspace_id AND selection.lang='rust'
+ AND selection.generation=coverage.generation AND selection.unit_key=owner.unit_key
+ AND selection.rel_path=attachment.rel_path AND selection.summary_id=source.summary_id AND selection.blob_id=attachment.blob_id
+ AND selection.valid_from<=coverage.revision
+ AND (selection.valid_until IS NULL OR coverage.revision<selection.valid_until)
   CROSS JOIN main.rust_placement_root_route_seals AS seal
    ON seal.summary_id=source.summary_id AND seal.rel_path=attachment.rel_path
-  AND seal.blob_id=attachment.blob_id AND seal.authority_digest=coverage.authority_digest
+  AND seal.blob_id=attachment.blob_id AND seal.authority_digest=selection.product_digest
   AND seal.derivation_identity=coverage.derivation_identity)
  LIMIT 1
 )

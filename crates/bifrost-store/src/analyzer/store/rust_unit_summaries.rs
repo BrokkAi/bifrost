@@ -1,21 +1,44 @@
 //! Rust crate definition for the shared per-unit resolution summary.
 //!
-//! The topology tables remain Rust-owned. Their crate key is also the shared
-//! summary unit key, which makes rust_crate_versions the crosswalk from a
-//! summary version to its topology row.
+//! Rust-specific contexts and source facts are attached to shared summary IDs.
+pub use brokk_bifrost_store_api::rust_unit_summaries::{
+    RustCargoFileOwnerRow, RustCargoFileOwners, RustSummaryBindingCompletenessRow,
+    RustSummaryBindingSurfaceRow, RustSummaryCargoRouteRow, RustSummaryModuleCandidateRow,
+    RustSummaryPackageRow,
+};
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
-mod availability;
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BINDING_PREFIX_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_binding_prefix_reads_for_test() -> (usize, usize) {
+    BINDING_PREFIX_READS.with(|count| count.replace((0, 0)))
+}
+use std::collections::HashSet;
+use std::collections::VecDeque;
+
+pub(super) mod availability;
 pub(super) mod currentness;
 pub use currentness::RustSummaryCurrentness;
+#[cfg(any(test, feature = "test-support"))]
+pub use currentness::{
+    DeclaredReceiptForTest, capture_declared_receipts_for_test, with_point_currentness_for_test,
+};
 pub(super) mod declared_inputs;
 pub(crate) mod export_walk;
 mod output_supplement;
+pub(super) mod placement_impl;
 pub(super) mod route_questions;
 pub(in crate::analyzer::store) mod staged;
+#[cfg(any(test, feature = "test-support"))]
+pub use staged::poison::ForeignGapPoisonGuard;
 pub(crate) mod structural_output;
 pub(super) mod walk_receipt;
 #[cfg(any(test, feature = "test-support"))]
@@ -113,10 +136,6 @@ const GENERATED_NAME_OCCURRENCES_SQL: &str =
 /// Legacy-topology form of the Rust unit summary gap publication statement
 /// (matched by [`staged::walk::gaps_sql`] via the staged walk oracle), exposed
 /// for test-support tampered-row multi-hop propagation tests (#15082).
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub const RUST_UNIT_SUMMARY_GAPS_SQL: &str = include_str!("rust_unit_summary_gaps.sql");
-
 /// The statement that publishes the endpoints a unit's gap evidence names (#11187).
 /// `?1` is the summary id; the summary's gap rows and members must already be written.
 #[cfg(any(test, feature = "test-support"))]
@@ -220,8 +239,8 @@ WITH target_declarations AS (
    AND target_attachment.blob_id = target_blob.id
   CROSS JOIN selected_rust_unit_summary_route_owners AS target_unit
     ON target_unit.summary_id = target_member.summary_id
-  CROSS JOIN main.rust_resolution_unit_summary_exports AS target_export
-    INDEXED BY rust_resolution_unit_summary_exports_declaration
+  CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS target_export
+    INDEXED BY rust_resolution_unit_summary_exports_surface_declaration
     ON target_export.summary_id = target_member.summary_id
    AND target_export.declaration_member_ordinal = target_member.member_ordinal
    AND target_export.origin = 'declaration'
@@ -246,7 +265,7 @@ SELECT DISTINCT importer_member.rel_path
 // their AST-owned segments against the selected path naming, just as the
 // forward imported-code-unit reader does. Summary route rows alone cannot
 // represent a `crate::` import between independently detached files.
-const DIRECT_IMPORTERS_FOR_MEMBER_SQL: &str = r#"
+pub(super) const DIRECT_IMPORTERS_FOR_MEMBER_SQL: &str = r#"
 WITH target_names AS (
   SELECT DISTINCT json_extract(name.value, '$[0]') AS short_name,
                   json_extract(name.value, '$[1]') AS exact_fqn
@@ -258,39 +277,31 @@ WITH target_names AS (
 )
 SELECT DISTINCT importer.rel_path, json(naming.package_components),
        json(naming.root_components), target.owner_module,
-       json((SELECT json_group_array(segment.segment) FROM (
-         SELECT segment FROM main.source_import_segments
-         WHERE blob_id = source.blob_id AND import_id = source.import_id
-         ORDER BY ordinal
-       ) AS segment)), names.exact_fqn
+       json((SELECT json_group_array(segment.segment ORDER BY segment.ordinal)
+         FROM main.source_import_segments AS segment
+         WHERE segment.blob_id = source.blob_id AND segment.import_id = source.import_id)), names.exact_fqn
 FROM target_names AS names
 CROSS JOIN main.source_imports AS source INDEXED BY idx_source_imports_identifier
   ON source.identifier = names.short_name AND source.is_wildcard = 0
 CROSS JOIN main.source_rust_import_targets AS target
   ON target.blob_id = source.blob_id AND target.source_import_id = source.import_id
+CROSS JOIN main.blobs AS blob
+  ON blob.id = source.blob_id AND blob.lang = 'rust' AND blob.parse_variant = x''
+CROSS JOIN main.workspace_file_versions AS files INDEXED BY idx_workspace_file_versions_blob_root
+  ON files.blob_oid = blob.blob_oid AND files.lang = blob.lang
+ AND files.generation = blob.generation AND files.input_kind = 'source'
+CROSS JOIN temp.selected_workspace_revisions AS revision
+  ON revision.workspace_id = files.workspace_id AND revision.lang = files.lang
+ AND revision.generation = files.generation AND files.valid_from <= revision.revision
+ AND (files.valid_until IS NULL OR revision.revision < files.valid_until)
 CROSS JOIN selected_rust_import_graph_members AS importer
-  ON importer.blob_id = source.blob_id
+  ON importer.blob_id = source.blob_id AND importer.rel_path = files.rel_path
+ AND importer.workspace_id = revision.workspace_id AND importer.lang = revision.lang
+ AND importer.generation = revision.generation AND importer.revision = revision.revision
 CROSS JOIN main.rust_resolution_unit_summary_file_naming AS naming
   ON naming.summary_id = importer.summary_id
  AND naming.member_ordinal = importer.member_ordinal
 WHERE target.is_extern_crate = 0
-"#;
-
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const DEVELOPMENT_CAPABILITY_SQL: &str = r#"
-SELECT topologies.target_kind, topologies.crate_name,
-       versions.manifest_file_version_id, inputs.source_bytes
-FROM rust_crate_topologies AS topologies
-JOIN rust_crate_versions AS versions INDEXED BY rust_crate_versions_topology
-  ON versions.topology_id = topologies.topology_id
- AND versions.workspace_id = ?1 AND versions.lang = 'rust'
- AND versions.generation = ?2 AND versions.valid_from <= ?3
- AND (versions.valid_until IS NULL OR ?3 < versions.valid_until)
-LEFT JOIN workspace_file_versions AS manifest
-  ON manifest.file_version_id = versions.manifest_file_version_id
-LEFT JOIN workspace_input_sources AS inputs
-  ON inputs.content_oid = manifest.blob_oid
-WHERE topologies.topology_id = ?4
 "#;
 
 pub(crate) const PACKAGE_ROWS_SQL: &str = r#"
@@ -513,35 +524,117 @@ WHERE context.target_kind <> 'detached' OR NOT EXISTS (
 );
 "#;
 
-// Walk this unit's staged routes once. Blob-first member lookup retains
-// separate identical-file placements; only the current module's member takes a route.
-// Placement attributes are unique by summary, module and member. The final
-// sort keys reproduce the old source index's order within a route tie.
+/// Immediate publication inputs of one already resolved binding, read strictly
+/// from unit-summary tables (never legacy `rust_crate_*` tables). Provider
+/// blob/scope coordinates are significant for block-local globs; zero means
+/// a module owner.
+pub(crate) const BINDING_PUBLICATION_INPUTS_SQL: &str =
+    "SELECT provider.summary_id, prov.target_binding_module_path,
+            0, 0, prov.target_binding_name,
+            CASE prov.namespace WHEN 'module' THEN 'type' ELSE prov.namespace END
+     FROM main.rust_resolution_unit_summary_effective_bindings AS eb
+       INDEXED BY rust_resolution_unit_summary_effective_bindings_module_name
+     CROSS JOIN main.rust_resolution_unit_summary_import_route_provenance AS prov
+       INDEXED BY rust_resolution_unit_summary_import_route_provenance_binding
+       ON prov.summary_id = eb.summary_id
+      AND prov.route_provenance_ordinal = eb.route_provenance_ordinal
+      AND prov.hop_ordinal = 0
+     LEFT JOIN selected_rust_unit_summaries AS provider
+       ON provider.unit_key = prov.target_unit_key
+     WHERE ?4 = 0 AND eb.summary_id = ?1 AND eb.module_path = ?2
+       AND eb.name = ?5 AND eb.namespace = ?6 AND eb.binder_scope = 0
+       AND (?3 = 0 OR EXISTS(
+             SELECT 1 FROM main.resolution_unit_summary_members AS member
+             WHERE member.summary_id = eb.summary_id
+               AND member.member_ordinal = eb.member_ordinal
+               AND member.blob_id = ?3))
+     UNION
+     SELECT provider.summary_id, prov.target_binding_module_path,
+            0, 0, prov.target_binding_name,
+            CASE prov.namespace WHEN 'module' THEN 'type' ELSE prov.namespace END
+     FROM main.rust_resolution_unit_summary_effective_bindings AS eb
+       INDEXED BY rust_resolution_unit_summary_effective_bindings_module_name
+     CROSS JOIN main.rust_resolution_unit_summary_import_route_provenance AS prov
+       INDEXED BY rust_resolution_unit_summary_import_route_provenance_binding
+       ON prov.summary_id = eb.summary_id
+      AND prov.route_provenance_ordinal = eb.route_provenance_ordinal
+      AND prov.hop_ordinal = 0
+     LEFT JOIN selected_rust_unit_summaries AS provider
+       ON provider.unit_key = prov.target_unit_key
+     WHERE ?4 = 0 AND ?6 = 'type' AND eb.summary_id = ?1 AND eb.module_path = ?2
+       AND eb.name = ?5 AND eb.namespace = 'module' AND eb.binder_scope = 0
+       AND (?3 = 0 OR EXISTS(
+             SELECT 1 FROM main.resolution_unit_summary_members AS member
+             WHERE member.summary_id = eb.summary_id
+               AND member.member_ordinal = eb.member_ordinal
+               AND member.blob_id = ?3))
+     UNION
+     SELECT provider.summary_id, alt.provider_module_path,
+            COALESCE(pm.blob_id, 0), COALESCE(alt.provider_native_scope, 0),
+            alt.name, alt.namespace
+     FROM main.rust_resolution_unit_summary_binding_owners AS owner
+     CROSS JOIN main.rust_resolution_unit_summary_binding_alternatives AS alt
+       INDEXED BY rust_summary_alternatives_owner
+       ON alt.summary_id = owner.summary_id
+      AND alt.owner_handle = owner.owner_handle
+      AND alt.namespace = ?6 AND alt.name = ?5
+      AND alt.origin = 'glob' AND alt.provider_form <> 'none'
+     LEFT JOIN main.resolution_unit_summary_members AS pm
+       ON pm.summary_id = alt.summary_id
+      AND pm.member_ordinal = alt.provider_member_ordinal
+     LEFT JOIN selected_rust_unit_summaries AS provider
+       ON provider.unit_key = alt.provider_unit_key
+     WHERE ?4 = 0 AND owner.summary_id = ?1 AND owner.kind = 'module'
+       AND owner.module_path = ?2
+     UNION
+     SELECT provider.summary_id, alt.provider_module_path,
+            COALESCE(pm.blob_id, 0), COALESCE(alt.provider_native_scope, 0),
+            alt.name, alt.namespace
+     FROM main.resolution_unit_summary_members AS member
+     CROSS JOIN main.rust_resolution_unit_summary_binding_owners AS owner
+       ON owner.summary_id = member.summary_id
+      AND owner.kind = 'local'
+      AND owner.module_path = ?2
+      AND owner.member_ordinal = member.member_ordinal
+      AND owner.native_scope = ?4
+     CROSS JOIN main.rust_resolution_unit_summary_binding_alternatives AS alt
+       INDEXED BY rust_summary_alternatives_owner
+       ON alt.summary_id = owner.summary_id
+      AND alt.owner_handle = owner.owner_handle
+      AND alt.namespace = ?6 AND alt.name = ?5
+      AND alt.origin = 'glob' AND alt.provider_form <> 'none'
+     LEFT JOIN main.resolution_unit_summary_members AS pm
+       ON pm.summary_id = alt.summary_id
+      AND pm.member_ordinal = alt.provider_member_ordinal
+     LEFT JOIN selected_rust_unit_summaries AS provider
+       ON provider.unit_key = alt.provider_unit_key
+     WHERE ?4 > 0 AND member.summary_id = ?1 AND (?3 = 0 OR member.blob_id = ?3)
+     UNION
+     SELECT target.summary_id, route.target_module_path,
+            0, 0, route.target_name, route.namespace
+     FROM main.resolution_unit_summary_members AS member
+     CROSS JOIN main.rust_resolution_unit_summary_import_routes AS route
+       INDEXED BY rust_resolution_unit_summary_import_routes_module_scope
+       ON route.summary_id = member.summary_id
+      AND route.module_path = ?2
+      AND route.member_ordinal = member.member_ordinal
+      AND route.binder_scope = ?4
+      AND route.namespace = ?6
+      AND route.bound_name = ?5
+     LEFT JOIN selected_rust_unit_summaries AS target
+       ON target.unit_key = route.target_unit_key
+     WHERE member.summary_id = ?1 AND (?3 = 0 OR member.blob_id = ?3)
+     ORDER BY 1,2,3,4,5,6";
+
+// Read each staged route once; the caller indexes members and placements in memory.
 const STAGED_BINDING_PROVENANCE_READ_SQL: &str =
-    "SELECT members.member_ordinal, targets.source_import_id, routes.import_ordinal,
-                    routes.binder_scope, routes.module_path, routes.namespace,
-                    routes.name, routes.provider_crate_key,
-                    routes.provider_module_path, routes.provider_name,
-                    targets.visibility, targets.local_start, targets.is_extern_crate,
-                    routes.target_crate_key,routes.target_module_path,routes.target_name
-             FROM $stage.binding_provenance AS routes
-             CROSS JOIN main.resolution_unit_summary_members AS members
-               INDEXED BY resolution_unit_summary_members_blob
-               ON members.summary_id=?1 AND members.blob_id=routes.blob_id
-             CROSS JOIN main.source_rust_import_targets AS targets
-               ON targets.blob_id=routes.blob_id AND targets.ordinal=routes.import_ordinal
-             WHERE routes.unit_key=?2 AND EXISTS (
-               SELECT 1 FROM temp.rust_unit_summary_placements AS placement
-               WHERE placement.summary_id=members.summary_id
-                 AND placement.member_ordinal=members.member_ordinal
-                 AND placement.module_path=routes.module_path
-             )
-             ORDER BY members.member_ordinal, routes.import_ordinal,
-                      routes.namespace, routes.name, routes.provider_crate_key,
-                      routes.provider_module_path, routes.provider_name,
-                      routes.target_crate_key, routes.target_module_path, routes.target_name,
-                      routes.module_path, routes.binder_scope, routes.provider_blob_id,
-                      routes.provider_binder_scope";
+    "SELECT routes.blob_id,targets.source_import_id,routes.import_ordinal,routes.binder_scope,
+          routes.module_path,routes.namespace,routes.name,routes.provider_crate_key,routes.provider_module_path,
+          routes.provider_name,targets.visibility,targets.local_start,targets.is_extern_crate,
+          routes.target_crate_key,routes.target_module_path,routes.target_name
+         FROM $stage.binding_provenance routes JOIN source_rust_import_targets targets
+          ON targets.blob_id=routes.blob_id AND targets.ordinal=routes.import_ordinal
+         WHERE routes.unit_key=?1";
 
 pub(crate) fn staged_binding_provenance_read_sql() -> String {
     staged::sql(STAGED_BINDING_PROVENANCE_READ_SQL)
@@ -600,7 +693,7 @@ origin_targets(root_summary_id, root_member_ordinal, root_route_ordinal,
   FROM origin_targets AS targets
   CROSS JOIN selected_rust_unit_summary_route_owners AS owner
     ON owner.unit_key = targets.unit_key
-  CROSS JOIN main.rust_resolution_unit_summary_exports AS exports
+  CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS exports
     ON exports.summary_id = owner.summary_id
    AND exports.module_path = targets.module_path AND exports.name = targets.name
    AND exports.namespace = targets.namespace
@@ -637,7 +730,7 @@ roots AS (
    AND route_source.hop_ordinal = 0
   CROSS JOIN selected_rust_unit_summary_route_owners AS owner
     ON owner.unit_key = targets.unit_key
-  CROSS JOIN main.rust_resolution_unit_summary_exports AS exports
+  CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS exports
     ON exports.summary_id = owner.summary_id
    AND exports.module_path = targets.module_path AND exports.name = targets.name
    AND exports.namespace = targets.namespace AND exports.origin = 'declaration'
@@ -674,7 +767,7 @@ route_graph(root_summary_id, root_member_ordinal, root_route_ordinal,
   FROM roots
   CROSS JOIN selected_rust_unit_summary_route_owners AS origin_owner
     ON origin_owner.unit_key = roots.target_unit_key
-  CROSS JOIN main.rust_resolution_unit_summary_exports AS origin_export
+  CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS origin_export
     ON origin_export.summary_id = origin_owner.summary_id
    AND origin_export.module_path = roots.target_module_path
    AND origin_export.namespace = roots.namespace
@@ -835,169 +928,17 @@ LEFT JOIN main.resolution_unit_summary_members AS members
  AND members.member_ordinal = placements.member_ordinal
 "#;
 
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct RustSummaryPackageRow {
-    #[doc(hidden)]
-    pub rel_path: String,
-    #[doc(hidden)]
-    pub package_components: Vec<String>,
-    #[doc(hidden)]
-    pub crate_name: String,
-    #[doc(hidden)]
-    pub target_kind: String,
-    /// The content the member has in the reader's selection: the revision's
-    /// blob for the disk readers, the selected mount's blob (overlay content
-    /// included) for the selected readers. `None` when the selection mounts
-    /// no content at the path, as for a masked or removed file.
-    #[doc(hidden)]
-    pub blob_oid: Option<String>,
-    #[doc(hidden)]
-    pub is_root_member: bool,
-    /// Every persisted placement of the member is unplaced by the selection
-    /// (a removed, retargeted or gated declaring edge), so the persisted
-    /// unit no longer proves the member belongs to it.
-    #[doc(hidden)]
-    pub unplaced_by_selection: bool,
-}
-
-/// One selected Rust source file in one unit, and the manifest of that unit's
-/// Cargo target; `None` for a detached unit.
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct RustCargoFileOwnerRow {
-    #[doc(hidden)]
-    pub rel_path: String,
-    #[doc(hidden)]
-    pub manifest_rel_path: Option<String>,
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct RustSummaryBindingSurfaceRow {
-    #[doc(hidden)]
-    pub member_ordinal: i64,
-    #[doc(hidden)]
-    pub route_ordinal: i64,
-    #[doc(hidden)]
-    pub rel_path: String,
-    #[doc(hidden)]
-    pub module_path: String,
-    #[doc(hidden)]
-    pub name: String,
-    #[doc(hidden)]
-    pub namespace: String,
-    #[doc(hidden)]
-    pub visibility_kind: String,
-    #[doc(hidden)]
-    pub visibility_crate_root: Option<String>,
-    #[doc(hidden)]
-    pub visibility_module_path: Option<String>,
-    #[doc(hidden)]
-    pub origin_file: String,
-    #[doc(hidden)]
-    pub origin_root_components: String,
-    #[doc(hidden)]
-    pub origin_module_path: String,
-    #[doc(hidden)]
-    pub origin_name: String,
-    #[doc(hidden)]
-    pub root_components: String,
-    #[doc(hidden)]
-    pub route_name: String,
-    #[doc(hidden)]
-    pub route_file: String,
-    #[doc(hidden)]
-    pub source_import_id: Option<i64>,
-    #[doc(hidden)]
-    pub source_import_ordinal: Option<i64>,
-    #[doc(hidden)]
-    pub route_source_import_id: Option<i64>,
-    #[doc(hidden)]
-    pub route_source_import_ordinal: Option<i64>,
-    #[doc(hidden)]
-    pub root_crate_name: Option<String>,
-    #[doc(hidden)]
-    pub root_target_kind: Option<String>,
-    #[doc(hidden)]
-    pub edge_crate_name: Option<String>,
-    #[doc(hidden)]
-    pub edge_target_kind: Option<String>,
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[doc(hidden)]
-pub struct RustSummaryBindingCompletenessRow {
-    #[doc(hidden)]
-    pub summary_id: i64,
-    #[doc(hidden)]
-    pub rel_path: String,
-    #[doc(hidden)]
-    pub package_components: String,
-    #[doc(hidden)]
-    pub root_components: String,
-    #[doc(hidden)]
-    pub complete: bool,
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct RustSummaryModuleCandidateRow {
-    #[doc(hidden)]
-    pub candidate_ordinal: usize,
-    #[doc(hidden)]
-    pub present: bool,
-    #[doc(hidden)]
-    pub rel_path: Option<String>,
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct RustSummaryCargoRouteRow {
-    #[doc(hidden)]
-    pub unit_key: [u8; 32],
-    #[doc(hidden)]
-    pub manifest_rel_path: Option<String>,
-    #[doc(hidden)]
-    pub target_kind: String,
-    #[doc(hidden)]
-    pub crate_name: String,
-    #[doc(hidden)]
-    pub edition: String,
-    #[doc(hidden)]
-    pub development_capable: bool,
-    #[doc(hidden)]
-    pub root_rel_path: Option<String>,
-    #[doc(hidden)]
-    pub root_package_components: Option<Vec<String>>,
-    #[doc(hidden)]
-    pub dependency_extern_name: Option<String>,
-    #[doc(hidden)]
-    pub dependency_kind: Option<String>,
-    #[doc(hidden)]
-    pub dependency_boundary: Option<String>,
-    #[doc(hidden)]
-    pub dependency_unit_key: Option<[u8; 32]>,
-    #[doc(hidden)]
-    pub dependency_target_kind: Option<String>,
-    #[doc(hidden)]
-    pub dependency_root_rel_path: Option<String>,
-    #[doc(hidden)]
-    pub dependency_root_package_components: Option<Vec<String>>,
-    #[doc(hidden)]
-    pub dependency_manifest_rel_path: Option<String>,
-}
-
 pub(in crate::analyzer::store) const STAGE_UNITS_SCHEMA_SQL: &str =
     "CREATE TEMP TABLE IF NOT EXISTS rust_unit_feature_selection(
     input_digest BLOB PRIMARY KEY
   ) WITHOUT ROWID;
   CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_units(
     unit_id INTEGER PRIMARY KEY,
-    topology_id INTEGER UNIQUE,
+    selected_unit_id INTEGER UNIQUE CHECK(selected_unit_id IS NULL OR selected_unit_id=unit_id),
     crate_key BLOB NOT NULL UNIQUE,
     label TEXT NOT NULL,
     selected_digest BLOB,
+    content_witness BLOB,
     inventory_complete INTEGER NOT NULL DEFAULT 1 CHECK(inventory_complete IN (0,1)),
     attempted INTEGER NOT NULL DEFAULT 0 CHECK(attempted IN (0,1)),
     pending INTEGER NOT NULL DEFAULT 0 CHECK(pending IN (0,1))
@@ -1012,10 +953,11 @@ pub(in crate::analyzer::store) const STAGE_SCHEMA_SQL: &str = "CREATE TEMP TABLE
   ) WITHOUT ROWID;
   CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_units(
     unit_id INTEGER PRIMARY KEY,
-    topology_id INTEGER UNIQUE,
+    selected_unit_id INTEGER UNIQUE CHECK(selected_unit_id IS NULL OR selected_unit_id=unit_id),
     crate_key BLOB NOT NULL UNIQUE,
     label TEXT NOT NULL,
     selected_digest BLOB,
+    content_witness BLOB,
     inventory_complete INTEGER NOT NULL DEFAULT 1 CHECK(inventory_complete IN (0,1)),
     attempted INTEGER NOT NULL DEFAULT 0 CHECK(attempted IN (0,1)),
     pending INTEGER NOT NULL DEFAULT 0 CHECK(pending IN (0,1))
@@ -1044,9 +986,12 @@ pub(in crate::analyzer::store) const STAGE_SCHEMA_SQL: &str = "CREATE TEMP TABLE
     UNIQUE(module_path, rel_path, scope_identity)
   ) STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_carried(
-        unit_id INTEGER PRIMARY KEY, summary_id INTEGER NOT NULL, topology_digest BLOB NOT NULL,
-        topology_id INTEGER NOT NULL
+        unit_id INTEGER PRIMARY KEY, summary_id INTEGER, topology_digest BLOB NOT NULL,
+        selected_unit_id INTEGER NOT NULL CHECK(selected_unit_id=unit_id)
       ) STRICT;
+CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_scheduler_slots(
+        crate_key BLOB PRIMARY KEY, unit_id INTEGER NOT NULL, summary_id INTEGER
+      ) WITHOUT ROWID, STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_dirty(unit_key BLOB PRIMARY KEY) WITHOUT ROWID;
 CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_pass_reads(
         kind TEXT NOT NULL,key_digest BLOB PRIMARY KEY,digest BLOB NOT NULL,unit_key BLOB) WITHOUT ROWID;
@@ -1057,15 +1002,15 @@ CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_proven_owners(
 CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_proof_owners(
         unit_key BLOB PRIMARY KEY) WITHOUT ROWID;
 CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_family_certificates(
-        provider_unit BLOB NOT NULL,old_digest BLOB NOT NULL,topology_id INTEGER NOT NULL,
-        PRIMARY KEY(provider_unit,old_digest,topology_id)) WITHOUT ROWID, STRICT;
+        provider_unit BLOB NOT NULL,old_digest BLOB NOT NULL,summary_id INTEGER NOT NULL,
+        PRIMARY KEY(provider_unit,old_digest,summary_id)) WITHOUT ROWID, STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_barrier_frontiers(
         frontier_id INTEGER PRIMARY KEY,consumer_unit BLOB NOT NULL) STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_family_change_buckets(
         family TEXT NOT NULL,module TEXT NOT NULL,name TEXT NOT NULL,
         PRIMARY KEY(family,module,name)) WITHOUT ROWID, STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_proven_reads(
-        owner BLOB NOT NULL,read_unit BLOB NOT NULL,topology_id INTEGER NOT NULL,
+        owner BLOB NOT NULL,read_unit BLOB NOT NULL,unit_id INTEGER NOT NULL,
         PRIMARY KEY(owner,read_unit)) WITHOUT ROWID;
 CREATE TEMP TABLE IF NOT EXISTS rust_unit_summary_proven_reuse(
         unit_id INTEGER PRIMARY KEY,unit_key BLOB NOT NULL) WITHOUT ROWID;
@@ -1088,11 +1033,12 @@ pub fn take_carried_reuse_batch_stats_for_test(store: &super::AnalyzerStore) -> 
     )
 }
 
-pub(super) const STAGE_UNITS_SQL: &str = "INSERT INTO temp.rust_unit_summary_units(topology_id, crate_key, label, selected_digest)
- SELECT topology.topology_id, feature.unit_key,
+pub(super) const STAGE_UNITS_SQL: &str = concat!("INSERT INTO temp.rust_unit_summary_units(unit_id, selected_unit_id, crate_key, label, selected_digest, content_witness)
+ SELECT feature.pass_unit_id, CASE WHEN publication.digest IS NOT NULL THEN feature.pass_unit_id END, feature.unit_key,
    COALESCE(context.crate_name || ' [' || context.target_kind || ']', feature.manifest_path || ' [unpublished]'),
-   topology.topology_digest
- FROM temp.rust_discovery_features feature
+   publication.digest, publication.digest
+ FROM (SELECT feature.*,row_number() OVER (ORDER BY feature.unit_key) AS pass_unit_id
+       FROM temp.rust_discovery_features feature) feature
  LEFT JOIN main.resolution_unit_summary_versions version
    ON version.workspace_id=?1 AND version.lang='rust' AND version.generation=?2
   AND version.unit_key=feature.unit_key AND version.valid_from<=?3
@@ -1102,15 +1048,107 @@ pub(super) const STAGE_UNITS_SQL: &str = "INSERT INTO temp.rust_unit_summary_uni
    AND summary.lang='rust' AND summary.unit_kind='rust_crate'
    AND summary.publication_state='complete' AND summary.derivation_identity=?4
    AND summary.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+   AND EXISTS(SELECT 1 FROM main.rust_unit_manifest_bindings binding
+     WHERE binding.workspace_id=?1 AND binding.lang='rust' AND binding.generation=?2
+       AND binding.unit_key=feature.unit_key AND binding.eligible=1 AND binding.valid_from<=?3
+       AND (binding.valid_until IS NULL OR ?3<binding.valid_until)
+       AND (binding.manifest_file_version_id IS NULL OR EXISTS(
+         SELECT 1 FROM main.workspace_file_versions manifest
+         WHERE manifest.file_version_id=binding.manifest_file_version_id
+           AND manifest.workspace_id=?1 AND manifest.lang='rust' AND manifest.generation=?2
+           AND manifest.input_kind='configuration' AND manifest.file_present=1
+           AND manifest.valid_from<=?3 AND (manifest.valid_until IS NULL OR ?3<manifest.valid_until))))
  LEFT JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=summary.summary_id
  LEFT JOIN main.rust_resolution_unit_summary_versions rust_version
    ON rust_version.workspace_id=version.workspace_id AND rust_version.lang=version.lang
   AND rust_version.generation=version.generation AND rust_version.unit_key=version.unit_key
   AND rust_version.profile_digest=version.profile_digest AND rust_version.valid_from=version.valid_from
   AND rust_version.summary_id=summary.summary_id
- LEFT JOIN main.rust_crate_topologies topology
-   ON topology.topology_id=rust_version.topology_id AND topology.crate_key=feature.unit_key
- ORDER BY feature.unit_key";
+  AND ", super::rust_crates::derivation::non_conflicted_active_attachment_sql!("rust_version.summary_id", "feature.unit_key", "?1", "?2", "?3"), "
+ LEFT JOIN main.resolution_unit_summary_reads publication
+   ON publication.summary_id=rust_version.summary_id AND publication.kind='context_publication'
+  AND (SELECT count(*) FROM main.resolution_unit_summary_reads read
+       WHERE read.summary_id=rust_version.summary_id AND read.kind='context_publication')=1
+ ORDER BY feature.unit_key");
+
+#[test]
+fn discovery_stage_assigns_pass_handles_to_unpublished_units() {
+    let store = super::AnalyzerStore::open_ephemeral().unwrap();
+    let conn = store.conn.lock().unwrap();
+    let _fixture = super::sealed_families::Fixture::new(&conn);
+    prepare_feature_stage(&conn, None).unwrap();
+    conn.execute_batch(
+        "INSERT INTO temp.rust_discovery_features VALUES(zeroblob(32),zeroblob(32),1,NULL,'a/Cargo.toml','');
+         INSERT INTO temp.rust_discovery_features VALUES(CAST(zeroblob(31)||X'01' AS BLOB),zeroblob(32),1,NULL,'b/Cargo.toml','');",
+    )
+    .unwrap();
+    conn.prepare_cached(STAGE_UNITS_SQL)
+        .unwrap()
+        .execute(params!["w", 0, 1, [0u8; 32]])
+        .unwrap();
+    let units = conn
+        .prepare_cached(
+            "SELECT unit_id,selected_unit_id FROM temp.rust_unit_summary_units ORDER BY unit_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(units, [(1, None), (2, None)]);
+
+    // A persisted summary's row ID belongs to a different identity space.
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DELETE FROM temp.rust_unit_summary_units;
+         INSERT INTO resolution_producer_epochs VALUES('rust','fixture') ON CONFLICT(lang) DO UPDATE SET producer_epoch='fixture';
+         INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
+           VALUES(900000,'rust','rust_crate',zeroblob(32),zeroblob(32),'fixture',zeroblob(32),1,zeroblob(32),'complete');
+         INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
+           VALUES(printf('%064d',0),'rust',0,zeroblob(32),1,900000);
+         INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+           VALUES(printf('%064d',0),'rust',0,zeroblob(32),zeroblob(32),1,900000);
+         INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable)
+           VALUES(900000,'lib','a','2021','std',jsonb('[]'),1,0);
+         INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible)
+           VALUES(printf('%064d',0),'rust',0,zeroblob(32),1,1);
+         INSERT INTO resolution_unit_summary_reads VALUES(900000,0,'context_publication',zeroblob(32),zeroblob(32));",
+    )
+    .unwrap();
+    conn.prepare_cached(STAGE_UNITS_SQL)
+        .unwrap()
+        .execute(params!["0".repeat(64), 0, 1, [0u8; 32]])
+        .unwrap();
+    let handles: (i64, i64) = conn
+        .query_row(
+            "SELECT unit_id,selected_unit_id FROM temp.rust_unit_summary_units WHERE crate_key=zeroblob(32)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(handles, (1, 1));
+
+    // Attachment identity is the persisted summary, never the pass handle.
+    let attachment_sql = concat!(
+        "SELECT ",
+        currentness::selected_attachment!("?1"),
+        " FROM resolution_unit_summary_versions versions WHERE versions.summary_id=900000"
+    );
+    let admitted = |handle: Option<i64>| {
+        conn.query_row(attachment_sql, [handle], |row| row.get::<_, bool>(0))
+            .unwrap()
+    };
+    assert!(admitted(Some(1)));
+    assert!(!admitted(None));
+    conn.execute(
+        "UPDATE rust_resolution_unit_summary_versions SET summary_id=900001",
+        [],
+    )
+    .unwrap();
+    assert!(!admitted(Some(1)));
+}
 
 // A library consumes dev-dependencies without ordering on them. Preserve each
 // named edge's role instead of inferring ordering from the consumed set.
@@ -1133,7 +1171,7 @@ pub(super) const STAGE_DEPENDENCY_EDGES_SQL: &str = "INSERT INTO temp.unit_summa
 pub(super) struct SummaryInventoryUnit {
     pub key: [u8; 32],
     pub label: String,
-    pub topology_id: Option<i64>,
+    pub pass_unit_id: Option<super::rust_crates::PassUnitId>,
     pub selected_digest: Option<[u8; 32]>,
     pub inventory_complete: bool,
     pub pending: bool,
@@ -1187,11 +1225,15 @@ pub(super) fn stage_inventory(
         .iter()
         .enumerate()
         .map(|(id, unit)| {
+            debug_assert!(
+                unit.pass_unit_id.is_none_or(|handle| handle.0 == id as i64),
+                "a pass handle must identify its staged unit"
+            );
             serde_json::json!([
                 id,
                 lower_hex_string(&unit.key),
                 unit.label,
-                unit.topology_id,
+                unit.pass_unit_id.map(|id| id.0),
                 unit.pending,
                 unit.selected_digest.as_ref().map(lower_hex_string),
                 unit.inventory_complete
@@ -1199,12 +1241,12 @@ pub(super) fn stage_inventory(
         })
         .collect::<Vec<_>>();
     conn.prepare_cached(
-        "INSERT INTO temp.rust_unit_summary_units(unit_id,crate_key,label,topology_id,pending,selected_digest,inventory_complete)
-        SELECT value->>0,unhex(value->>1),value->>2,value->>3,value->>4,unhex(value->>5),value->>6 FROM json_each(?1)",
+        "INSERT INTO temp.rust_unit_summary_units(unit_id,crate_key,label,selected_unit_id,pending,selected_digest,content_witness,inventory_complete)
+        SELECT value->>0,unhex(value->>1),value->>2,value->>3,value->>4,unhex(value->>5),unhex(value->>5),value->>6 FROM json_each(?1)",
     )?
     .execute([serde_json::to_string(&rows).expect("inventory rows serialize")])?;
     conn.prepare_cached(
-        "INSERT INTO temp.unit_summary_work SELECT unit_id FROM temp.rust_unit_summary_units WHERE topology_id IS NOT NULL OR pending = 1")?.execute([],
+        "INSERT INTO temp.unit_summary_work SELECT unit_id FROM temp.rust_unit_summary_units WHERE selected_unit_id IS NOT NULL OR pending = 1")?.execute([],
     )?;
     let edges = units
         .iter()
@@ -1266,6 +1308,11 @@ pub(super) fn retire_absorbed_units(conn: &Connection, keys: &str) -> Result<Vec
     )?
     .execute([keys])?;
     conn.prepare_cached(
+        "DELETE FROM temp.rust_unit_summary_scheduler_slots
+         WHERE crate_key IN (SELECT unhex(value) FROM json_each(?1))",
+    )?
+    .execute([keys])?;
+    conn.prepare_cached(
         "DELETE FROM temp.rust_unit_summary_inventory_edges
         WHERE unit_key IN (SELECT unhex(value) FROM json_each(?1))
            OR dependency_key IN (SELECT unhex(value) FROM json_each(?1))",
@@ -1284,11 +1331,52 @@ pub(super) fn retire_absorbed_units(conn: &Connection, keys: &str) -> Result<Vec
 /// Mark newly reached topology work before choosing carried first publications.
 pub(super) fn note_pending(conn: &Connection, keys: &[[u8; 32]]) -> Result<()> {
     let keys = keys.iter().map(lower_hex_string).collect::<Vec<_>>();
+    let encoded = serde_json::to_string(&keys).expect("pending keys serialize");
+    conn.prepare_cached(
+        "UPDATE temp.rust_unit_summary_carried SET summary_id=NULL
+        WHERE unit_id IN (SELECT unit_id FROM temp.rust_unit_summary_units
+                          WHERE crate_key IN (SELECT unhex(value) FROM json_each(?1)))",
+    )?
+    .execute([&encoded])?;
+    conn.prepare_cached(
+        "UPDATE temp.rust_unit_summary_scheduler_slots SET summary_id=NULL
+        WHERE crate_key IN (SELECT unhex(value) FROM json_each(?1))",
+    )?
+    .execute([&encoded])?;
     let units = conn.prepare_cached("UPDATE temp.rust_unit_summary_units SET pending = 1
         WHERE pending = 0 AND crate_key IN (SELECT unhex(value) FROM json_each(?1)) RETURNING unit_id")?
-        .query_map([serde_json::to_string(&keys).expect("pending keys serialize")], |row| row.get::<_, i64>(0))?
+        .query_map([encoded], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     register_units(conn, &units)
+}
+
+/// Copy the scheduler's exact live slots to the writer's pass-local staging.
+pub(super) fn stage_scheduler_slots(conn: &Connection, schedule: &Connection) -> Result<()> {
+    let slots = schedule
+        .prepare_cached("SELECT crate_key,unit_id,summary_id FROM temp.rust_schedule_live")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, [u8; 32]>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .map(|row| {
+            let (key, topology, summary) = row?;
+            Ok(serde_json::json!([
+                lower_hex_string(&key),
+                topology,
+                summary
+            ]))
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    conn.execute_batch("DELETE FROM temp.rust_unit_summary_scheduler_slots")?;
+    conn.prepare_cached(
+        "INSERT INTO temp.rust_unit_summary_scheduler_slots
+        SELECT unhex(value->>0),value->>1,value->>2 FROM json_each(?1)",
+    )?
+    .execute([serde_json::to_string(&slots).expect("scheduler slots serialize")])?;
+    Ok(())
 }
 
 /// An unscheduled missing topology is unavailable, not pending. Activate its
@@ -1325,9 +1413,12 @@ fn register_units(conn: &Connection, ids: &[i64]) -> Result<()> {
 /// The selected key and handle travel together from discovery or derivation.
 pub(super) struct SummarySelection {
     pub key: [u8; 32],
-    pub topology_id: i64,
+    pub pass_unit_id: super::rust_crates::PassUnitId,
     pub detached_label: Option<String>,
     pub selected_digest: Option<[u8; 32]>,
+    /// The worker's produced content witness, carried in memory so the
+    /// summary-native staged check never reads the legacy topology row.
+    pub content_witness: Option<[u8; 32]>,
 }
 
 pub(super) fn attach_selections(
@@ -1350,14 +1441,15 @@ pub(super) fn attach_selections(
         if remaining.len() < width {
             continue;
         }
-        let values = vec!["(?,?,?,?)"; width].join(",");
+        let values = vec!["(?,?,?,?,?)"; width].join(",");
         let sql = format!(
-            "WITH input(crate_key,topology_id,label,selected_digest) AS (VALUES {values})
-             INSERT INTO temp.rust_unit_summary_units(crate_key,topology_id,label,selected_digest)
-             SELECT input.crate_key,input.topology_id,COALESCE(input.label,units.label),input.selected_digest
+            "WITH input(crate_key,unit_id,label,selected_digest,content_witness) AS (VALUES {values})
+             INSERT INTO temp.rust_unit_summary_units(unit_id,crate_key,selected_unit_id,label,selected_digest,content_witness)
+             SELECT input.unit_id,input.crate_key,input.unit_id,COALESCE(input.label,units.label),input.selected_digest,input.content_witness
              FROM input LEFT JOIN temp.rust_unit_summary_units AS units USING(crate_key)
-             WHERE true ON CONFLICT(crate_key) DO UPDATE SET topology_id=excluded.topology_id,
-                 selected_digest=excluded.selected_digest,pending=0
+             WHERE true ON CONFLICT(crate_key) DO UPDATE SET selected_unit_id=excluded.selected_unit_id,
+                 selected_digest=excluded.selected_digest,content_witness=excluded.content_witness,pending=0
+             WHERE rust_unit_summary_units.unit_id=excluded.unit_id
              RETURNING unit_id,crate_key"
         );
         let mut statement = conn.prepare_cached(&sql)?;
@@ -1366,9 +1458,10 @@ pub(super) fn attach_selections(
             let params = batch.iter().flat_map(|selection| {
                 [
                     &selection.key as &dyn rusqlite::ToSql,
-                    &selection.topology_id,
+                    &selection.pass_unit_id.0,
                     &selection.detached_label,
                     &selection.selected_digest,
+                    &selection.content_witness,
                 ]
             });
             for row in statement.query_map(rusqlite::params_from_iter(params), |row| {
@@ -1379,10 +1472,53 @@ pub(super) fn attach_selections(
         }
         remaining = batches.remainder();
     }
+    assert_eq!(
+        units.len(),
+        selections.len(),
+        "each summary selection must match its pass-local unit handle"
+    );
     units.sort_unstable_by_key(|&(id, _)| id);
     let ids = units.iter().map(|&(id, _)| id).collect::<Vec<_>>();
     register_units(conn, &ids)?;
     Ok(units)
+}
+
+#[test]
+fn attached_units_keep_the_scheduler_pass_handle() {
+    let store = super::AnalyzerStore::open_ephemeral().unwrap();
+    let conn = store.conn.lock().unwrap();
+    super::unit_summaries::initialize_staging(&conn).unwrap();
+    prepare_feature_stage(&conn, None).unwrap();
+    let inventory = [1u8, 2].map(|id| SummaryInventoryUnit {
+        key: [id; 32],
+        label: format!("cargo{id}"),
+        pass_unit_id: None,
+        selected_digest: None,
+        inventory_complete: true,
+        pending: true,
+        dependencies: Vec::new(),
+    });
+    stage_inventory(&conn, &inventory, &[0, 1]).unwrap();
+    let selections = [
+        SummarySelection {
+            key: [1; 32],
+            pass_unit_id: super::rust_crates::PassUnitId(0),
+            detached_label: None,
+            selected_digest: None,
+            content_witness: None,
+        },
+        SummarySelection {
+            key: [3; 32],
+            pass_unit_id: super::rust_crates::PassUnitId(2),
+            detached_label: Some("detached".into()),
+            selected_digest: None,
+            content_witness: None,
+        },
+    ];
+    assert_eq!(
+        attach_selections(&conn, &selections).unwrap(),
+        [(0, [1; 32]), (2, [3; 32])]
+    );
 }
 
 pub(super) fn note_attempted(conn: &Connection, units: &[i64]) -> Result<()> {
@@ -1446,7 +1582,7 @@ fn stage_carried_candidates(
          SELECT 'configuration',expected.key_digest,expected.digest,expected.unit_key
          FROM temp.rust_summary_expected_reads expected
          JOIN temp.rust_unit_summary_units units ON units.crate_key=expected.unit_key
-         WHERE units.pending=0 AND units.topology_id IS NOT NULL",
+         WHERE units.pending=0 AND units.selected_unit_id IS NOT NULL",
     )?
     .execute([])?;
     // Keys identify this pass's selected providers while the shared bulk
@@ -1463,7 +1599,8 @@ fn stage_carried_candidates(
     // Rust's non-workspace provider digests depend only on the selected
     // topology's dependency name/kind and producer epoch, both checked here.
     let dependencies = currentness::BULK_DEPENDENCIES_CURRENT_SQL;
-    let mut carried = conn.prepare_cached(currentness::STAGE_CARRIED_CANDIDATES_SQL)?;
+    let carried_sql = currentness::stage_carried_candidates_sql();
+    let mut carried = conn.prepare_cached(&carried_sql)?;
     #[cfg(any(test, feature = "test-support"))]
     carried.reset_status(rusqlite::StatementStatus::VmStep);
     carried.execute(params![
@@ -1485,6 +1622,18 @@ fn stage_carried_candidates(
         carried.get_status(rusqlite::StatementStatus::VmStep) as u64,
     );
     drop(carried);
+    // A staged candidate is usable only for the exact scheduler slot. A NULL
+    // slot is an explicit refusal, even if an older generic version is open.
+    conn.execute_batch("UPDATE temp.rust_unit_summary_carried AS carried SET summary_id=NULL
+       WHERE EXISTS(SELECT 1 FROM temp.rust_unit_summary_units units
+         JOIN temp.rust_unit_summary_scheduler_slots slot ON slot.crate_key=units.crate_key
+         WHERE units.unit_id=carried.unit_id AND (slot.unit_id<>carried.selected_unit_id
+           OR slot.summary_id IS NULL OR slot.summary_id<>carried.summary_id));
+     INSERT OR IGNORE INTO temp.rust_unit_summary_carried(unit_id,summary_id,topology_digest,selected_unit_id)
+       SELECT units.unit_id,NULL,COALESCE(units.content_witness,zeroblob(32)),slot.unit_id
+       FROM temp.rust_unit_summary_scheduler_slots slot
+       JOIN temp.rust_unit_summary_units units ON units.crate_key=slot.crate_key
+       WHERE units.selected_unit_id=slot.unit_id;")?;
     // Keep locally intact headers as candidates for the later settled-output
     // check. Current-output refusal seeds only this initial dirty closure: a
     // temporarily unavailable provider can later settle unchanged.
@@ -1532,7 +1681,9 @@ fn settle_carried_candidates(
     _language: &dyn UnitSummaryLanguage,
 ) -> Result<usize> {
     conn.prepare_cached("UPDATE temp.unit_summary_order SET unit_key=(SELECT candidate.unit_key
-        FROM temp.unit_summary_candidates candidate WHERE candidate.unit_id=unit_summary_order.unit_id)
+        FROM temp.unit_summary_candidates candidate WHERE candidate.unit_id=unit_summary_order.unit_id), publication_available=1,
+        publication_epoch=publication_epoch+(published_summary_id IS NOT (SELECT summary_id FROM temp.unit_summary_candidates candidate WHERE candidate.unit_id=unit_summary_order.unit_id)),
+        published_summary_id=(SELECT summary_id FROM temp.unit_summary_candidates candidate WHERE candidate.unit_id=unit_summary_order.unit_id)
         WHERE unit_id IN (SELECT unit_id FROM temp.unit_summary_candidates)")?.execute([])?;
     let reused = conn
         .prepare_cached(
@@ -1624,13 +1775,123 @@ macro_rules! proof_publication_current {
             "EXISTS (",
             super::unit_summaries::live_summary_select!("?8", "actual.crate_key"),
             " AND ",
-            selected_attachment!("actual.topology_id"),
+            selected_attachment!("actual.selected_unit_id"),
+            " AND EXISTS (SELECT 1 FROM temp.rust_unit_summary_carried carried
+               WHERE carried.unit_id=actual.unit_id
+                 AND carried.selected_unit_id=actual.selected_unit_id
+                 AND carried.summary_id=versions.summary_id)",
             ")",
             " AND EXISTS (",
             "SELECT 1 FROM temp.unit_summary_order WHERE unit_key=actual.crate_key",
             ")"
         )
     };
+}
+
+#[test]
+fn carried_proof_requires_exact_summary_in_both_statistics_states() {
+    use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+    let store = super::AnalyzerStore::open_ephemeral().unwrap();
+    let conn = store.conn.lock().unwrap();
+    let _fixture = super::sealed_families::Fixture::new(&conn);
+    super::unit_summaries::initialize_staging(&conn).unwrap();
+    conn.execute_batch(STAGE_SCHEMA_SQL).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=OFF;
+        INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state,interface_digest)
+          VALUES(900000,'rust','rust_crate',zeroblob(32),zeroblob(32),'fixture',zeroblob(32),1,zeroblob(32),'complete',zeroblob(32));
+        INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
+          VALUES(printf('%064d',0),'rust',0,zeroblob(32),1,900000);
+        INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+          VALUES(printf('%064d',0),'rust',0,zeroblob(32),zeroblob(32),1,900000);
+        INSERT INTO rust_resolution_unit_summary_walk_state VALUES(900000,0,0,0);
+        INSERT INTO temp.rust_unit_summary_units(unit_id,selected_unit_id,crate_key,label) VALUES(1,1,zeroblob(32),'fixture');
+        INSERT INTO temp.unit_summary_order(unit_id,unit_key) VALUES(1,zeroblob(32));").unwrap();
+    assert!(
+        conn.execute(
+            "UPDATE temp.rust_unit_summary_units SET selected_unit_id=900000",
+            []
+        )
+        .is_err(),
+        "a persisted summary id cannot replace the pass handle"
+    );
+    let sql = concat!(
+        "SELECT ",
+        proof_publication_current!(),
+        " FROM temp.rust_unit_summary_units actual WHERE actual.crate_key=?4 AND actual.pending=0"
+    );
+    let workspace = "0".repeat(64);
+    let digest = [0u8; 32];
+    let check = || {
+        conn.query_row(
+            sql,
+            params![
+                workspace,
+                "rust",
+                0,
+                digest.as_slice(),
+                1,
+                "fixture",
+                digest.as_slice(),
+                digest.as_slice()
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .unwrap()
+        .unwrap_or(false)
+    };
+    for state in PlannerStatisticsState::BOTH {
+        state.install(&conn);
+        conn.execute("DELETE FROM temp.rust_unit_summary_carried", [])
+            .unwrap();
+        assert!(!check(), "{state:?}: absent slot");
+        conn.execute(
+            "INSERT INTO temp.rust_unit_summary_carried VALUES(1,NULL,zeroblob(32),1)",
+            [],
+        )
+        .unwrap();
+        assert!(!check(), "{state:?}: null slot");
+        conn.execute(
+            "UPDATE temp.rust_unit_summary_carried SET summary_id=900001",
+            [],
+        )
+        .unwrap();
+        assert!(!check(), "{state:?}: wrong summary");
+        conn.execute(
+            "UPDATE temp.rust_unit_summary_carried SET summary_id=900000",
+            [],
+        )
+        .unwrap();
+        assert!(check(), "{state:?}: exact summary");
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(
+                params![
+                    workspace,
+                    "rust",
+                    0,
+                    digest.as_slice(),
+                    1,
+                    "fixture",
+                    digest.as_slice(),
+                    digest.as_slice()
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH attachment ")),
+            "{state:?}: {plan:?}"
+        );
+        assert!(
+            plan.iter().all(|step| !step.contains("AUTOMATIC")),
+            "{state:?}: {plan:?}"
+        );
+    }
 }
 
 fn proven_carried_reuse_sql() -> String {
@@ -1656,7 +1917,7 @@ fn proven_carried_reuse_sql() -> String {
               WHERE read.owner=units.crate_key AND NOT EXISTS (
                 SELECT 1 FROM temp.rust_unit_summary_units actual
                 WHERE actual.crate_key=read.read_unit AND actual.pending=0
-                  AND actual.topology_id=read.topology_id AND ({proof_current})))
+                  AND actual.selected_unit_id=read.unit_id AND ({proof_current})))
           AND NOT EXISTS(SELECT 1 FROM temp.rust_unit_summary_proven_reads read
               WHERE read.owner=units.crate_key AND NOT EXISTS(
                 SELECT 1 FROM resolution_unit_summary_dependencies dependency
@@ -1861,7 +2122,9 @@ pub(super) fn reuse_current_carried_batch(
         // All reads were validated above. Existing consumed scheduling rows were
         // staged together with the carried headers in reuse_unaffected_carried.
         conn.execute_batch("UPDATE temp.unit_summary_order SET unit_key=(SELECT reuse.unit_key
-            FROM temp.rust_unit_summary_proven_reuse reuse WHERE reuse.unit_id=unit_summary_order.unit_id)
+            FROM temp.rust_unit_summary_proven_reuse reuse WHERE reuse.unit_id=unit_summary_order.unit_id), publication_available=1,
+            publication_epoch=publication_epoch+(published_summary_id IS NOT (SELECT summary_id FROM temp.rust_unit_summary_carried carried WHERE carried.unit_id=unit_summary_order.unit_id)),
+            published_summary_id=(SELECT summary_id FROM temp.rust_unit_summary_carried carried WHERE carried.unit_id=unit_summary_order.unit_id)
             WHERE unit_id IN (SELECT unit_id FROM temp.rust_unit_summary_proven_reuse);
             UPDATE temp.rust_unit_summary_units SET attempted=1
             WHERE unit_id IN (SELECT unit_id FROM temp.rust_unit_summary_proven_reuse);
@@ -1964,7 +2227,6 @@ fn reuse_ready_carried(
                 super::rust_crates::derivation::FrontierSelection {
                     identities: None,
                     changes: None,
-                    staging: None,
                     publications_verified: true,
                     read: &mut |unit| barrier_topology_read(conn, snapshot, language, &epoch, unit),
                 },
@@ -1985,7 +2247,7 @@ fn reuse_ready_carried(
     };
     let mut exact_provider = conn.prepare_cached(concat!(
         "SELECT EXISTS (SELECT 1 FROM temp.rust_unit_summary_units actual
-         WHERE actual.crate_key=?4 AND actual.pending=0 AND actual.topology_id=?9 AND ",
+         WHERE actual.crate_key=?4 AND actual.pending=0 AND actual.selected_unit_id=?9 AND ",
         proof_publication_current!(),
         ")"
     ))?;
@@ -2022,8 +2284,10 @@ fn reuse_ready_carried(
         return Ok(ReadyCarried::DeriveSummary);
     }
     reader.flush_scheduling()?;
-    conn.prepare_cached("UPDATE temp.unit_summary_order SET unit_key=?2 WHERE unit_id=?1")?
-        .execute(params![unit_id, key.as_slice()])?;
+    conn.prepare_cached(
+        "UPDATE temp.unit_summary_order SET unit_key=?2,publication_available=1, publication_epoch=publication_epoch+(published_summary_id IS NOT ?3), published_summary_id=?3 WHERE unit_id=?1",
+    )?
+    .execute(params![unit_id, key.as_slice(), summary_id])?;
     state.report.unchanged += 1;
     Ok(ReadyCarried::Reused)
 }
@@ -2045,16 +2309,179 @@ fn partial_inventory_changed(
              AND versions.generation=?2 AND versions.profile_digest=zeroblob(32)
              AND versions.valid_from<=?3 AND (versions.valid_until IS NULL OR ?3<versions.valid_until)
              AND candidate.publication_state='complete'
-             AND ", selected_attachment!("units.topology_id"),
+             AND ", selected_attachment!("units.selected_unit_id"),
         " AND NOT (", workspace_inventory_matches!("temp.rust_unit_summary_inventory_edges"), "))"
     ))?.query_row(params![
         snapshot.workspace_id.as_str(), snapshot.generation.0, snapshot.revision, unit_id
     ], |row| row.get(0))?)
 }
 
-/// First validation never republishes a unit already attempted in this pass.
-/// Pending topology work blocks its transitive consumers, including unordered
-/// edges. Once topology is available, genuine cycles retain the shared retries.
+/// Both seed and wave admission require exactly one context read matching the
+/// independently selected content witness.
+macro_rules! selected_content_publication_sql {
+    ($summary:literal, $witness:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM main.resolution_unit_summary_reads publication
+               WHERE publication.summary_id=",
+            $summary,
+            " AND publication.kind='context_publication'
+                 AND publication.digest=",
+            $witness,
+            ")
+             AND (SELECT count(*) FROM main.resolution_unit_summary_reads publication
+               WHERE publication.summary_id=",
+            $summary,
+            " AND publication.kind='context_publication')=1"
+        )
+    };
+}
+pub(super) use selected_content_publication_sql;
+
+/// A summary admitted against a unit's selected content witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AdmittedSummarySlot {
+    pub(super) pass_unit_id: super::rust_crates::PassUnitId,
+    pub(super) summary_id: i64,
+    pub(super) content_witness: [u8; 32],
+    pub(super) frontier_id: Option<i64>,
+}
+
+/// Current valid publication of the given units at their selected topology.
+/// Same invariant as the scheduler's live slot.
+pub(super) fn current_summaries_for(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn UnitSummaryLanguage,
+    keys: &[[u8; 32]],
+) -> Result<std::collections::BTreeMap<[u8; 32], Option<AdmittedSummarySlot>>> {
+    if keys.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let encoded = serde_json::to_string(
+        &keys
+            .iter()
+            .map(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string)
+            .collect::<Vec<_>>(),
+    )
+    .expect("summary keys serialize");
+    let mut statement = conn.prepare_cached(concat!(
+        "SELECT units.crate_key, units.selected_unit_id, units.content_witness, (
+           SELECT rust_versions.summary_id
+           FROM main.rust_resolution_unit_summary_versions AS rust_versions
+           JOIN main.resolution_unit_summary_versions AS versions
+             ON versions.workspace_id = rust_versions.workspace_id
+            AND versions.lang = rust_versions.lang
+            AND versions.generation = rust_versions.generation
+            AND versions.unit_key = rust_versions.unit_key
+            AND versions.profile_digest = rust_versions.profile_digest
+            AND versions.valid_from = rust_versions.valid_from
+            AND versions.summary_id = rust_versions.summary_id
+           JOIN main.resolution_unit_summaries AS candidate ON candidate.summary_id = rust_versions.summary_id
+           JOIN main.rust_resolution_unit_summary_contexts AS context ON context.summary_id = candidate.summary_id
+           WHERE rust_versions.workspace_id = ?1 AND rust_versions.lang = 'rust'
+             AND rust_versions.generation = ?2
+             AND rust_versions.unit_key = units.crate_key
+             AND rust_versions.profile_digest = ?6
+             AND versions.valid_from <= ?3
+             AND (versions.valid_until IS NULL OR ?3 < versions.valid_until)
+             AND candidate.publication_state = 'complete'
+             AND candidate.lang = 'rust' AND candidate.unit_kind = 'rust_crate'
+             AND candidate.unit_key = units.crate_key
+             AND candidate.derivation_identity = ?4
+             AND candidate.producer_epoch = (
+               SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang = 'rust')
+             AND ", selected_content_publication_sql!("candidate.summary_id", "units.content_witness"), "
+             AND ", super::rust_crates::derivation::non_conflicted_active_attachment_sql!("candidate.summary_id", "units.crate_key", "?1", "?2", "?3"), "
+             AND ", super::unit_summaries::summary_intact!(), "
+           ORDER BY versions.valid_from DESC LIMIT 1)
+         FROM temp.rust_unit_summary_units AS units
+         WHERE units.crate_key IN (SELECT unhex(value) FROM json_each(?5))"
+    ))?;
+    let rows = statement.query_map(
+        params![
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.0,
+            snapshot.revision,
+            language.derivation_identity().as_slice(),
+            encoded,
+            language.profile_digest().as_slice(),
+        ],
+        |row| {
+            Ok((
+                row.get::<_, [u8; 32]>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<[u8; 32]>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        },
+    )?;
+    let mut live = std::collections::BTreeMap::new();
+    for row in rows {
+        let (key, topology, witness, summary) = row?;
+        live.insert(
+            key,
+            topology
+                .zip(summary)
+                .zip(witness)
+                .map(
+                    |((unit_id, summary_id), content_witness)| AdmittedSummarySlot {
+                        pass_unit_id: super::rust_crates::PassUnitId(unit_id),
+                        summary_id,
+                        content_witness,
+                        frontier_id: None,
+                    },
+                ),
+        );
+    }
+    Ok(live)
+}
+
+/// Record only the publication attempts made since the last handoff. A refused
+/// attempt clears its slot even if an older summary remains live in the store.
+pub(super) fn record_carried_delta(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn UnitSummaryLanguage,
+    state: &mut super::unit_summaries::UnitSummaryPassState,
+) -> Result<()> {
+    let updates = std::mem::take(&mut state.scheduler_updates);
+    let keys = updates.keys().copied().collect::<Vec<_>>();
+    let current = current_summaries_for(conn, snapshot, language, &keys)?;
+    for (key, success) in updates {
+        let mut slot = if success && !state.needs_topology.contains(&key) {
+            current.get(&key).copied().flatten()
+        } else {
+            None
+        };
+        let unit: Option<(i64, bool, bool)> = conn.prepare_cached(
+            "SELECT unit_id,pending,attempted FROM temp.rust_unit_summary_units WHERE crate_key=?1 AND selected_unit_id IS NOT NULL",
+        )?.query_row([key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?;
+        if let Some((unit_id, pending, attempted)) = unit {
+            let staged = stage_exact_carried(
+                conn,
+                snapshot,
+                unit_id,
+                slot.map(|slot| slot.summary_id),
+                None,
+            )?;
+            if !staged {
+                slot = None;
+            }
+            if slot.is_none() {
+                // A temporary topology or dependency wait is not an absent
+                // publication; preserve its identity across the handoff.
+                let deferred = state.needs_topology.contains(&key) || pending || !attempted;
+                conn.prepare_cached(
+                    "UPDATE temp.unit_summary_order SET publication_available=0,published_summary_id=CASE WHEN ?2 THEN published_summary_id ELSE NULL END WHERE unit_id=?1",
+                )?
+                .execute(params![unit_id, deferred])?;
+            }
+        }
+        state.live_refreshes.insert(key, slot);
+    }
+    Ok(())
+}
+
 pub(super) fn publish_ready_carried(
     conn: &mut Connection,
     snapshot: &WorkspaceSnapshotId,
@@ -2064,8 +2491,10 @@ pub(super) fn publish_ready_carried(
     cancellation: &crate::CancellationToken,
 ) -> Result<()> {
     state.fence.require_current(conn, snapshot)?;
+    state.scheduler_updates.clear();
     reuse_current_carried_batch(conn, snapshot, state, language, cancellation)?;
     if state.report.cancelled {
+        record_carried_delta(conn, snapshot, language, state)?;
         return Ok(());
     }
     let units = conn
@@ -2077,7 +2506,7 @@ pub(super) fn publish_ready_carried(
       ) SELECT units.unit_id,units.crate_key,units.selected_digest,units.inventory_complete
       FROM temp.rust_unit_summary_units units INDEXED BY rust_unit_summary_unattempted
       JOIN temp.unit_summary_order ordered USING(unit_id)
-      WHERE units.attempted=0 AND units.pending=0 AND units.topology_id IS NOT NULL
+      WHERE units.attempted=0 AND units.pending=0 AND units.selected_unit_id IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM blocked WHERE blocked.unit_id=units.unit_id)
       ORDER BY ordered.ordinal",
         )?
@@ -2091,6 +2520,7 @@ pub(super) fn publish_ready_carried(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if units.is_empty() {
+        record_carried_delta(conn, snapshot, language, state)?;
         return Ok(());
     }
     let epoch: String = conn
@@ -2167,6 +2597,7 @@ pub(super) fn publish_ready_carried(
         match decision {
             Ok(ReadyCarried::Reused) => {}
             Ok(ReadyCarried::RefreshTopology(key)) => {
+                state.scheduler_updates.insert(key, false);
                 state.needs_topology.insert(key);
                 note_pending(conn, &[key])?;
                 // The ordered list predates the new pending owner. Rebuild
@@ -2210,10 +2641,11 @@ pub(super) fn publish_ready_carried(
             break;
         }
     }
+    record_carried_delta(conn, snapshot, language, state)?;
     Ok(())
 }
 
-const UNIT_SQL: &str = "SELECT units.topology_id,units.crate_key,units.label,attempt.content_witness
+const UNIT_SQL: &str = "SELECT units.crate_key,units.label,attempt.content_witness
  FROM temp.rust_unit_summary_units units JOIN $stage.attempts attempt ON attempt.unit_key=units.crate_key WHERE units.unit_id=?1";
 const MEMBERS_SQL: &str =
     "SELECT DISTINCT sources.blob_id,blobs.blob_oid,sources.rel_path,sources.source_kind
@@ -2225,7 +2657,8 @@ const DEPENDENCIES_SQL: &str = "SELECT dependencies.extern_name,
  COALESCE(target.crate_name,dependencies.extern_name)
  FROM $stage.dependencies dependencies LEFT JOIN temp.rust_unit_summary_units child
  ON child.crate_key=dependencies.dependency_crate_key
- LEFT JOIN main.rust_crate_topologies target ON target.topology_id=child.topology_id
+ LEFT JOIN temp.rust_unit_summary_carried target_carried ON target_carried.unit_id=child.unit_id
+ LEFT JOIN main.rust_resolution_unit_summary_contexts target ON target.summary_id=target_carried.summary_id
  WHERE dependencies.unit_key=?1 ORDER BY dependencies.extern_name";
 const IMPORTS_SQL: &str = "SELECT sources.blob_id,imports.import_id,imports.alias,imports.identifier,
  sources.rel_path,segment.ordinal,segment.segment
@@ -2245,34 +2678,38 @@ const IMPORT_TARGET_KEYS_SQL: &str =
 const EXPORTS_SQL: &str = "SELECT exports.module_path,exports.namespace,exports.name,exports.origin,
  CASE WHEN exports.target_crate_key=exports.unit_key THEN exports.declaration_blob_id END,
  CASE WHEN exports.target_crate_key=exports.unit_key THEN exports.declaration_site END,
- semantic.semantic_key,exports.target_crate_key,exports.target_module_path,exports.target_name,exports.target_kind,exports.target_occurrences
+ semantic.semantic_key,exports.target_crate_key,exports.target_module_path,exports.target_name,exports.target_kind,exports.target_occurrences,
+ exports.visibility,exports.restricted_module_path,exports.declaration_kind
  FROM $stage.exports exports LEFT JOIN main.resolution_semantic_sites semantic
  ON exports.target_crate_key=exports.unit_key AND semantic.blob_id=exports.declaration_blob_id AND semantic.source_site=exports.declaration_site AND semantic.semantic_role='definition'
- WHERE exports.unit_key=?1 AND exports.visibility='public' ORDER BY exports.module_path,exports.namespace,exports.name";
+ WHERE exports.unit_key=?1 ORDER BY exports.module_path,exports.namespace,exports.name,exports.row_ordinal";
 
-// Resolve the source binder inside the retained topology/blob frame. Only
-// target identity lookup below selects the current destination publication.
-// Lead with the selected topology and module before probing the source key.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub const NAMED_REEXPORT_TARGETS_SQL: &str =
-    "SELECT DISTINCT imports.target_crate_key, imports.target_module_path, imports.target_name
-    FROM main.rust_crate_imports AS imports
-    CROSS JOIN main.source_rust_import_targets AS source
-      ON source.blob_id = imports.blob_id AND source.ordinal = imports.import_ordinal
-    WHERE imports.topology_id = ?1 AND imports.module_path = ?2
-      AND imports.namespace = ?3 AND imports.bound_name = ?4
-      AND source.native_scope = imports.binder_scope
-      AND source.bound_name = imports.bound_name AND source.is_glob = 0
-      AND source.visibility <> 'private'
-      AND EXISTS (
-          SELECT 1 FROM main.rust_crate_container_sources AS member
-          JOIN main.source_rust_module_scopes AS scope
-            ON scope.blob_id = member.blob_id AND scope.ordinal = member.scope_ordinal
-          WHERE member.topology_id = imports.topology_id
-            AND member.container_path = imports.module_path AND member.blob_id = imports.blob_id
-            AND scope.resolution_scope = imports.binder_scope
-      )";
+type RustSummaryIdentities = HashMap<String, HashMap<String, i64>>;
+
+fn collect_summary_identities(
+    identities: &mut RustSummaryIdentities,
+    rows: &[Vec<rusqlite::types::Value>],
+) {
+    use rusqlite::types::Value;
+    for row in rows {
+        let [
+            Value::Text(namespace),
+            Value::Text(name),
+            Value::Integer(identity),
+        ] = row.as_slice()
+        else {
+            unreachable!("derived Rust identity row shape");
+        };
+        let previous = identities
+            .entry(namespace.clone())
+            .or_default()
+            .insert(name.clone(), *identity);
+        assert!(
+            previous.is_none_or(|previous| previous == *identity),
+            "one Rust name has one identity"
+        );
+    }
+}
 
 // A forwarded public-surface gap describes the topology's reachability graph,
 // not this unit's own export or import inventory. A declared `pub mod` whose
@@ -2280,8 +2717,8 @@ pub const NAMED_REEXPORT_TARGETS_SQL: &str =
 // `unplaced_module` gaps the binding-completeness writer already excludes
 // (#5661). Folding it into every member here marked the whole crate incomplete,
 // so the import graph could not publish and a single file addition rebuilt the
-// entire workspace. The surface facts stay in `rust_crate_gaps` and the
-// topology digest for reachability and change sensitivity.
+// entire workspace. The surface facts stay in the summary gap rows and content witness
+// for reachability and change sensitivity.
 const GAPS_SQL: &str = "SELECT DISTINCT gap_kind FROM gaps
  WHERE subject NOT LIKE 'public-module-surface:%'
  ORDER BY gap_kind";
@@ -2300,48 +2737,24 @@ pub(super) fn planner_sql(template: &str) -> String {
 #[doc(hidden)]
 pub struct RustUnitSummaries;
 
-/// Compare Rust-specific publication with the generic summary producer.
-// #11173: use the Copy-absence anti-join's key, independently of source role.
-#[cfg(any(test, feature = "test-support"))]
-fn assert_source_members(conn: &Connection, topology_id: i64, summary_id: i64) {
-    let missing = conn
-        .prepare_cached(
-            "SELECT source.blob_id, source.rel_path, source.source_kind
-             FROM main.rust_crate_container_sources AS source
-             WHERE source.topology_id = ?1 AND NOT EXISTS (
-                 SELECT 1 FROM main.resolution_unit_summary_members AS member
-                 WHERE member.summary_id = ?2 AND member.blob_id = source.blob_id
-                   AND member.rel_path = source.rel_path)
-             ORDER BY source.rel_path, source.source_kind, source.blob_id",
-        )
-        .expect("prepare source-to-member invariant")
-        .query_map(params![topology_id, summary_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .expect("read source-to-member invariant")
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .expect("collect missing source members");
-    assert!(
-        missing.is_empty(),
-        "topology {topology_id}, summary {summary_id}: sources missing members: {missing:?}"
-    );
+struct RustSummaryDerivedRows {
+    products: Option<staged::RustSummaryStagedProducts>,
+    #[cfg(any(test, feature = "test-support"))]
+    foreign_glob_provider_ids: Vec<i64>,
 }
+
+// Compare Rust-specific publication with the generic summary producer.
+// #11173: use the Copy-absence anti-join's key, independently of source role.
 
 #[cfg(test)]
 mod source_member_invariant_tests {
     use super::*;
 
     #[test]
-    fn summary_barrier_decisions_match_legacy_with_mirror_reads_denied() {
-        use super::super::connection_authorizer::{compose_guard, restore_guard_on_drop};
+    fn summary_barrier_selection_uses_attached_summaries() {
         use super::super::rust_crates::{
             RUST_SCHEDULE_SCHEMA_SQL, SQL_RUST_SUMMARY_DIRECT_DEPENDENTS, schedule_moved_dependents,
         };
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
         let store = super::super::AnalyzerStore::open_ephemeral().unwrap();
         let snapshot = WorkspaceSnapshotId {
@@ -2368,26 +2781,12 @@ mod source_member_invariant_tests {
             for (id, key, name, kind) in [
                 (1, provider, "provider", "lib"), (2, direct, "direct", "lib"),
                 (3, detached, "detached.rs", "detached"), (4, missing, "missing", "lib"),
-                (5, provider, "provider", "lib"),
             ] {
                 let digest = [id as u8 + 10; 32];
-                conn.execute("INSERT INTO rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,
-                    target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,publication_state,export_surface_digest)
-                    VALUES(?1,?2,?3,?4,?5,?6,'2021','std',jsonb('[]'),?7,'complete',zeroblob(32))",
-                    params![id,digest,key,epoch,kind,name,key == provider || key == missing])?;
-                if id == 5 {
-                    continue;
-                }
-                conn.execute("INSERT INTO rust_crate_versions(workspace_id,lang,generation,crate_key,valid_from,topology_id)
-                    VALUES(?1,'rust',0,?2,1,?3)", params![workspace,key,id])?;
                 let cargo_edge = key == direct || key == missing;
-                if cargo_edge {
-                    conn.execute("INSERT INTO rust_crate_dependencies VALUES(?1,'provider','workspace',?2,'build')",
-                        params![id,provider])?;
-                }
                 if key != detached {
                     inventory.push(SummaryInventoryUnit {
-                        key, label: format!("{name} [lib]"), topology_id: Some(id),
+                        key, label: format!("{name} [lib]"), pass_unit_id: Some(crate::analyzer::store::rust_crates::PassUnitId(inventory.len() as i64)),
                         selected_digest: Some(digest), inventory_complete: key != direct, pending: false,
                         dependencies: cargo_edge.then_some(provider).into_iter().collect(),
                     });
@@ -2402,7 +2801,7 @@ mod source_member_invariant_tests {
                 conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
                     VALUES(?1,'rust',0,?2,1,?3)", params![workspace,key,id])?;
                 conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,
-                    summary_id,topology_id) VALUES(?1,'rust',0,?2,1,?3,?3)", params![workspace,key,id])?;
+                    summary_id) VALUES(?1,'rust',0,?2,1,?3)", params![workspace,key,id])?;
                 conn.execute("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,
                     cfg_atoms,inventory_complete,development_capable) VALUES(?1,?2,?3,'2021','std',jsonb('[]'),?4,0)",
                     params![id,kind,name,key == provider])?;
@@ -2430,25 +2829,10 @@ mod source_member_invariant_tests {
                 schedule.execute("INSERT INTO temp.rust_schedule_dependencies VALUES(?1,0,'provider','build',?2)",
                     params![key,provider])?;
             }
-            let old_direct = conn.prepare(
-                "SELECT DISTINCT versions.crate_key
-                 FROM rust_crate_dependencies AS dependencies
-                 JOIN rust_crate_versions AS versions USING(topology_id)
-                 WHERE dependencies.dependency_crate_key = ?3 AND versions.workspace_id = ?1
-                   AND versions.lang = 'rust' AND versions.generation = ?2
-                   AND versions.valid_until IS NULL",
-            )?
-                .query_map(params![workspace,0,provider], |r| r.get::<_, [u8;32]>(0))?
-                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
-            let old_staged = conn.prepare("SELECT topology_id,crate_key,crate_name || ' [' || target_kind || ']'
-                FROM rust_crate_topologies WHERE topology_id IN (1,3) ORDER BY topology_id")?
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, [u8;32]>(1)?, r.get::<_, String>(2)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-
             stage_inventory(conn, &inventory, &[0, 1, 2])?;
             let selected = [
-                SummarySelection { key: provider, topology_id: 1, detached_label: None, selected_digest: Some([11; 32]) },
-                SummarySelection { key: detached, topology_id: 3, detached_label: Some("detached.rs [detached]".into()),
+                SummarySelection { key: provider, pass_unit_id: crate::analyzer::store::rust_crates::PassUnitId(0), detached_label: None, selected_digest: Some([11; 32]), content_witness: Some([11; 32]) },
+                SummarySelection { key: detached, pass_unit_id: crate::analyzer::store::rust_crates::PassUnitId(3), detached_label: Some("detached.rs [detached]".into()), content_witness: None,
                     selected_digest: Some([13; 32]) },
             ];
             let batch = |conn: &Connection| -> Result<Vec<[u8; 32]>> {
@@ -2465,21 +2849,12 @@ mod source_member_invariant_tests {
                     .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
             };
 
-            assert!(conn.is_autocommit());
-            conn.flush_prepared_statement_cache();
-            let restore = restore_guard_on_drop(conn);
-            compose_guard(conn, |context: AuthContext<'_>| match context.action {
-                AuthAction::Read { table_name: "rust_crate_topologies" | "rust_crate_versions" | "rust_crate_dependencies", .. } =>
-                    Authorization::Deny,
-                _ => Authorization::Allow,
-            })?;
-            assert!(conn.prepare("SELECT topology_id FROM rust_crate_topologies").is_err());
             let attached = attach_selections(conn, &selected)?;
             let staged = attached.iter().map(|(id, _)| {
-                conn.prepare_cached("SELECT topology_id,crate_key,label FROM temp.rust_unit_summary_units WHERE unit_id=?1")?
+                conn.prepare_cached("SELECT selected_unit_id,crate_key,label FROM temp.rust_unit_summary_units WHERE unit_id=?1")?
                     .query_row([id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
             }).collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(staged, old_staged);
+            assert_eq!(staged, [(0, provider, "provider [lib]".to_owned()), (3, detached, "detached.rs [detached]".to_owned())]);
             let sealed_direct = conn.prepare(SQL_RUST_SUMMARY_DIRECT_DEPENDENTS)?
                 .query_map(params![workspace,0,provider,snapshot.revision], |r| r.get::<_, [u8;32]>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2488,7 +2863,7 @@ mod source_member_invariant_tests {
             let actual_direct = schedule.prepare("SELECT crate_key FROM temp.rust_schedule_next")?
                 .query_map([], |r| r.get::<_, [u8;32]>(0))?
                 .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
-            assert_eq!(old_direct, actual_direct);
+            assert_eq!(actual_direct, std::collections::BTreeSet::from([direct, missing]));
             nominate_missing_consumed_readers(conn, &snapshot, &[provider])?;
             let nominations = conn.prepare("SELECT units.crate_key FROM temp.unit_summary_fixpoint
                 JOIN temp.rust_unit_summary_units units USING(unit_id)")?
@@ -2500,7 +2875,7 @@ mod source_member_invariant_tests {
             conn.execute("UPDATE temp.rust_unit_summary_units SET attempted=1 WHERE unit_id=0", [])?;
             conn.execute("INSERT INTO temp.rust_unit_summary_proven_owners VALUES(?1),(?2),(?3)",
                 params![direct,detached,missing])?;
-            conn.execute("INSERT INTO temp.rust_unit_summary_proven_reads VALUES(?1,?2,1)", params![direct,provider])?;
+            conn.execute("INSERT INTO temp.rust_unit_summary_proven_reads VALUES(?1,?2,0)", params![direct,provider])?;
             // Both readers record gaps but seal their actual inputs.
             assert_eq!(batch(conn)?, [direct, detached]);
             let ordered = |conn: &Connection, id: i64| -> Result<Option<i64>> {
@@ -2536,46 +2911,14 @@ mod source_member_invariant_tests {
 
             assert!(!partial_inventory_changed(conn, &snapshot, 1)?);
 
-            // The selected summary and its interface are unchanged, but its
-            // compatibility attachment has moved since the proof was taken.
-            drop(restore);
-            conn.execute("UPDATE rust_resolution_unit_summary_versions SET topology_id=5 WHERE unit_key=?1",
-                [provider])?;
+            // Withdrawing the selected provider attachment invalidates readers
+            // even when its generic summary header is otherwise unchanged.
+            conn.execute("DELETE FROM rust_resolution_unit_summary_versions WHERE unit_key=?1", [provider])?;
             assert_eq!(batch(conn)?, [detached]);
             assert_eq!(ordered(conn, 0)?, None);
             conn.execute("DELETE FROM resolution_unit_summary_consumed_units WHERE summary_id=3", [])?;
             stage_carried_candidates(conn, &snapshot, &RustUnitSummaries)?;
             assert!(batch(conn)?.is_empty());
-
-            // Warm recovery selects its compatibility inputs before the carry
-            // check. The intact direct reader still enters the bulk carry set.
-            conn.execute("UPDATE rust_resolution_unit_summary_versions SET topology_id=1 WHERE unit_key=?1",
-                [provider])?;
-            super::super::unit_summaries::clear_pass(conn, &RustUnitSummaries)?;
-            prepare_feature_stage(conn, None)?;
-            conn.execute_batch(
-                "INSERT INTO temp.rust_unit_summary_units(topology_id, crate_key, label, selected_digest)
-                 SELECT versions.topology_id, versions.crate_key,
-                        topologies.crate_name || ' [' || topologies.target_kind || ']',
-                        topologies.topology_digest
-                 FROM main.rust_crate_versions AS versions
-                 JOIN main.rust_crate_topologies AS topologies ON topologies.topology_id = versions.topology_id
-                 WHERE versions.valid_until IS NULL AND topologies.publication_state = 'complete'
-                 ORDER BY versions.crate_key;
-                 INSERT INTO temp.unit_summary_work(unit_id)
-                 SELECT unit_id FROM temp.rust_unit_summary_units;
-                 INSERT INTO temp.unit_summary_order(unit_id)
-                 SELECT unit_id FROM temp.rust_unit_summary_units ORDER BY unit_id;
-                 INSERT INTO temp.rust_unit_summary_inventory_edges(unit_key, dependency_key)
-                 SELECT DISTINCT owner.crate_key, dependencies.dependency_crate_key
-                 FROM temp.rust_unit_summary_units AS owner
-                 JOIN main.rust_crate_dependencies AS dependencies ON dependencies.topology_id = owner.topology_id
-                   AND dependencies.boundary = 'workspace';",
-            )?;
-            stage_carried_candidates(conn, &snapshot, &RustUnitSummaries)?;
-            let warm_ids = conn.prepare("SELECT summary_id FROM temp.rust_unit_summary_carried ORDER BY summary_id")?
-                .query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(warm_ids, [1, 2]);
             Ok(())
         }).unwrap();
     }
@@ -2780,81 +3123,34 @@ mod source_member_invariant_tests {
                 Ok::<_, StoreError>(())
             })
             .unwrap();
-        {
-            let mut conn = store.read_conn().unwrap();
-            conn.cleanup_before_checkin(
-                super::super::rust_crates::derivation::CLEAR_VERIFICATION_SQL,
-            );
-            conn.execute_batch(super::super::rust_crates::derivation::CLEAR_VERIFICATION_SQL)
-                .unwrap();
-            conn.execute_batch("INSERT INTO cr_identity VALUES(zeroblob(32)); INSERT INTO cr_foreign VALUES(zeroblob(32),1,'dep');").unwrap();
-            let budget = super::super::cache_budget::StoreCacheBudget::new(
-                &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024),
-            );
-            assert!(
-                super::super::rust_crates::derivation::verify_retained_frontier(
-                    &conn,
-                    &budget,
-                    &snapshot,
-                    super::super::rust_crates::derivation::SelectedFrontier {
-                        unit_key: [0; 32],
-                        content_key: super::super::rust_crates::derivation::TopologyDigest([0; 32])
-                    },
-                    None,
-                    &crate::CancellationToken::default(),
-                    |_| unreachable!()
-                )
-                .unwrap()
-                .is_none()
-            );
-        }
         let conn = store.read_conn().unwrap();
-        for table in ["cr_identity", "cr_foreign"] {
-            let count: i64 = conn
-                .query_row(&format!("SELECT count(*) FROM temp.{table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, 0, "retained verification {table}");
-        }
-    }
-
-    #[test]
-    fn source_members_detects_omitted_members_of_each_kind() {
-        // Minimal independent derivation tables keep this mutation local to the
-        // assertion. Engine fixtures below exercise the real publishers/schema.
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE rust_crate_container_sources (
-                topology_id INTEGER, blob_id INTEGER, rel_path TEXT, source_kind TEXT);
-             CREATE TABLE resolution_unit_summary_members (
-                summary_id INTEGER, blob_id INTEGER, rel_path TEXT);
-             INSERT INTO rust_crate_container_sources VALUES
-                (1, 10, 'lib.rs', 'declared'), (1, 20, 'splice.rs', 'include');
-             INSERT INTO resolution_unit_summary_members VALUES
-                (2, 10, 'lib.rs'), (2, 20, 'splice.rs');",
-        )
-        .unwrap();
-        assert_source_members(&conn, 1, 2);
-        for kind in ["declared", "include"] {
-            conn.execute_batch("SAVEPOINT mutation").unwrap();
-            assert_eq!(
-                conn.execute(
-                    "DELETE FROM resolution_unit_summary_members WHERE blob_id IN (
-                    SELECT blob_id FROM rust_crate_container_sources WHERE source_kind = ?1)",
-                    [kind],
-                )
-                .unwrap(),
-                1
-            );
-            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                assert_source_members(&conn, 1, 2);
-            }));
-            conn.execute_batch("ROLLBACK TO mutation; RELEASE mutation")
-                .unwrap();
-            assert!(failure.is_err(), "omitted {kind} member must be detected");
-            assert_source_members(&conn, 1, 2);
-        }
+        let budget = super::super::cache_budget::StoreCacheBudget::new(
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024),
+        );
+        assert!(
+            super::super::rust_crates::derivation::verify_retained_frontier(
+                &conn,
+                &budget,
+                &snapshot,
+                super::super::rust_crates::derivation::SelectedFrontier {
+                    unit_key: [0; 32],
+                    content_key: super::super::rust_crates::derivation::TopologyDigest([0; 32]),
+                },
+                None,
+                &crate::CancellationToken::default(),
+                |_| unreachable!(),
+            )
+            .unwrap()
+            .is_none()
+        );
+        let staged: Vec<(String, String)> = conn.prepare(
+            "SELECT type,name FROM temp.sqlite_schema WHERE name GLOB 'cr_*' ORDER BY type,name"
+        ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        assert!(
+            staged.is_empty(),
+            "verification created staging objects: {staged:?}"
+        );
     }
 
     #[test]
@@ -2896,14 +3192,17 @@ mod source_member_invariant_tests {
                      CREATE TEMP TABLE IF NOT EXISTS unit_summary_order(
                         ordinal INTEGER PRIMARY KEY,
                         unit_id INTEGER NOT NULL UNIQUE,
-                        unit_key BLOB
+                        unit_key BLOB,
+                        publication_available INTEGER NOT NULL DEFAULT 1 CHECK(publication_available IN (0, 1)),
+                        published_summary_id INTEGER,
+                        publication_epoch INTEGER NOT NULL DEFAULT 0
                      );
                      -- Unit 1 is pending; units 2..=101 are carried, each reading the one
                      -- before, so all 101 are blocked and 100 are reuse candidates.
                      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<101)
-                     INSERT INTO temp.rust_unit_summary_units(unit_id, crate_key, label, topology_id, pending, attempted)
+                     INSERT INTO temp.rust_unit_summary_units(unit_id, crate_key, label, selected_unit_id, pending, attempted)
                      SELECT i, unhex(printf('%064x', i)), 'u' || i, NULL, i = 1, 0 FROM n;
-                     INSERT INTO temp.rust_unit_summary_carried(unit_id, summary_id, topology_digest, topology_id)
+                     INSERT INTO temp.rust_unit_summary_carried(unit_id, summary_id, topology_digest, selected_unit_id)
                      SELECT unit_id, unit_id, zeroblob(32), unit_id FROM temp.rust_unit_summary_units WHERE unit_id > 1;
                      INSERT INTO temp.unit_summary_edges(unit_id, dependency_unit_id)
                      SELECT unit_id, unit_id - 1 FROM temp.rust_unit_summary_units WHERE unit_id > 1;",
@@ -2957,10 +3256,10 @@ mod source_member_invariant_tests {
         super::super::unit_summaries::initialize_staging(&conn).unwrap();
         conn.execute_batch(STAGE_SCHEMA_SQL).unwrap();
         conn.execute_batch(
-            "CREATE TABLE rust_crate_versions(workspace_id TEXT,lang TEXT,generation INTEGER,crate_key BLOB,topology_id INTEGER,valid_from INTEGER,valid_until INTEGER);
-             CREATE TABLE rust_resolution_unit_summary_versions(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,profile_digest BLOB,valid_from INTEGER,summary_id INTEGER,topology_id INTEGER);
+            "CREATE TABLE rust_resolution_unit_summary_versions(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,profile_digest BLOB,valid_from INTEGER,summary_id INTEGER);
              CREATE TABLE resolution_unit_summary_versions(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,profile_digest BLOB,valid_from INTEGER,valid_until INTEGER,summary_id INTEGER);
-             CREATE TABLE resolution_unit_summaries(summary_id INTEGER PRIMARY KEY,publication_state TEXT,derivation_identity BLOB,producer_epoch TEXT,interface_digest BLOB,lang TEXT NOT NULL DEFAULT 'rust');
+             CREATE INDEX resolution_unit_summary_versions_summary ON resolution_unit_summary_versions(summary_id);
+             CREATE TABLE resolution_unit_summaries(summary_id INTEGER PRIMARY KEY,publication_state TEXT,derivation_identity BLOB,producer_epoch TEXT,interface_digest BLOB,lang TEXT NOT NULL DEFAULT 'rust',unit_kind TEXT NOT NULL DEFAULT 'rust_crate',unit_key BLOB);
              CREATE TABLE resolution_producer_epochs(lang TEXT,producer_epoch TEXT);
              CREATE TABLE rust_resolution_unit_summary_contexts(summary_id INTEGER PRIMARY KEY,crate_name TEXT);
              CREATE TABLE rust_resolution_unit_summary_walk_state(summary_id INTEGER PRIMARY KEY,forced INTEGER,walk_unbounded INTEGER,depth_capped INTEGER);
@@ -2984,22 +3283,9 @@ mod source_member_invariant_tests {
         let unknown = [9u8; 32];
 
         conn.execute(
-            "INSERT INTO temp.rust_unit_summary_units(unit_id,crate_key,label,topology_id,pending)
-             VALUES (1,?1,'f [lib]',101,0), (2,?2,'t [lib]',102,0), (3,?3,'c [lib]',103,0)",
+            "INSERT INTO temp.rust_unit_summary_units(unit_id,crate_key,label,selected_unit_id,pending)
+             VALUES (1,?1,'f [lib]',1,0), (2,?2,'t [lib]',2,0), (3,?3,'c [lib]',3,0)",
             params![
-                facade.as_slice(),
-                transitive.as_slice(),
-                consumer.as_slice()
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_crate_versions VALUES
-             (?1,'rust',0,?2,101,1,NULL),
-             (?1,'rust',0,?3,102,1,NULL),
-             (?1,'rust',0,?4,103,1,NULL)",
-            params![
-                snapshot.workspace_id.as_str(),
                 facade.as_slice(),
                 transitive.as_slice(),
                 consumer.as_slice()
@@ -3007,7 +3293,7 @@ mod source_member_invariant_tests {
         )
         .unwrap();
         // Facade F has a matching live complete summary and is settled;
-        // transitive T has staged topology 102 with pending=0 but NO summary.
+        // transitive T has staged unit 2 with pending=0 but NO summary.
         conn.execute(
             "INSERT INTO temp.unit_summary_order(unit_id, unit_key) VALUES (1, ?1), (2, NULL), (3, NULL)",
             [facade.as_slice()],
@@ -3024,8 +3310,19 @@ mod source_member_invariant_tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_versions VALUES(?1,'rust',0,?2,zeroblob(32),1,201,101)",
+            "INSERT INTO rust_resolution_unit_summary_versions VALUES(?1,'rust',0,?2,zeroblob(32),1,201)",
             params![snapshot.workspace_id.as_str(), facade.as_slice()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "UPDATE resolution_unit_summaries SET unit_key=?1 WHERE summary_id=201",
+            [facade.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO temp.rust_unit_summary_carried VALUES(1,201,zeroblob(32),1)",
+            [],
         )
         .unwrap();
 
@@ -3053,8 +3350,22 @@ mod source_member_invariant_tests {
         };
 
         let facade_read = check(facade);
-        assert_eq!(facade_read.selected, Some(101));
+        assert_eq!(facade_read.selected, Some(1));
         assert_eq!(facade_read.availability, TopologyAvailability::Present);
+        conn.execute(
+            "UPDATE resolution_unit_summaries SET unit_key=?1 WHERE summary_id=201",
+            [unknown.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(
+            check(facade).availability,
+            TopologyAvailability::Unavailable
+        );
+        conn.execute(
+            "UPDATE resolution_unit_summaries SET unit_key=?1 WHERE summary_id=201",
+            [facade.as_slice()],
+        )
+        .unwrap();
 
         let transitive_read = check(transitive);
         assert_eq!(transitive_read.selected, None);
@@ -3067,15 +3378,15 @@ mod source_member_invariant_tests {
         assert_eq!(unknown_read.selected, None);
         assert_eq!(unknown_read.availability, TopologyAvailability::Absent);
 
-        // Non-complete, mismatched topology_id, mismatched epoch, mismatched
+        // Non-complete, mismatched carried summary, mismatched epoch, mismatched
         // derivation_identity, or a summary without its Rust context row (which
         // request-time selection requires) must also classify as Unavailable.
-        for (summary_id, state, deriv, epoch, topo_id, context) in [
-            (202, "building", identity, "epoch-1", 102, true),
-            (203, "complete", identity, "epoch-1", 999, true),
-            (204, "complete", [0xee; 32], "epoch-1", 102, true),
-            (205, "complete", identity, "epoch-old", 102, true),
-            (206, "complete", identity, "epoch-1", 102, false),
+        for (summary_id, state, deriv, epoch, matches, context) in [
+            (202, "building", identity, "epoch-1", true, true),
+            (203, "complete", identity, "epoch-1", false, true),
+            (204, "complete", [0xee; 32], "epoch-1", true, true),
+            (205, "complete", identity, "epoch-old", true, true),
+            (206, "complete", identity, "epoch-1", true, false),
         ] {
             conn.execute_batch("SAVEPOINT check_variant").unwrap();
             if context && summary_id != 202 {
@@ -3102,20 +3413,33 @@ mod source_member_invariant_tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_versions VALUES(?1,'rust',0,?2,zeroblob(32),1,?3,?4)",
+                "INSERT INTO rust_resolution_unit_summary_versions VALUES(?1,'rust',0,?2,zeroblob(32),1,?3)",
                 params![
                     snapshot.workspace_id.as_str(),
                     transitive.as_slice(),
-                    summary_id,
-                    topo_id
+                    summary_id
                 ],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE resolution_unit_summaries SET unit_key=?1 WHERE summary_id=?2",
+                params![transitive.as_slice(), summary_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO temp.rust_unit_summary_carried VALUES(2,?1,zeroblob(32),2)",
+                [if matches {
+                    summary_id
+                } else {
+                    summary_id + 100
+                }],
             )
             .unwrap();
             let read = check(transitive);
             assert_eq!(
                 (read.selected, read.availability),
                 (None, TopologyAvailability::Unavailable),
-                "variant ({state}, {epoch}, topo={topo_id}, context={context}) must stay Unavailable"
+                "variant ({state}, {epoch}, matches={matches}, context={context}) must stay Unavailable"
             );
             conn.execute_batch("ROLLBACK TO check_variant; RELEASE check_variant")
                 .unwrap();
@@ -3135,13 +3459,15 @@ mod source_member_invariant_tests {
         let handoff = [
             TopologyRead {
                 unit_key: facade,
-                selected: Some(101),
+                selected: Some(1),
+                summary: Some(201),
                 availability: TopologyAvailability::Present,
                 kind: ReadKind::ClosureBindings,
             },
             TopologyRead {
                 unit_key: transitive,
                 selected: None,
+                summary: None,
                 availability: TopologyAvailability::Unavailable,
                 kind: ReadKind::ClosureBindings,
             },
@@ -3161,7 +3487,7 @@ mod source_member_invariant_tests {
         );
 
         // Once T publishes its matching complete summary and settles,
-        // barrier_topology_read reports Present(Some(102)) and replaying a
+        // barrier_topology_read reports Present(Some(2)) and replaying a
         // fresh handoff with T Present succeeds and consumes T's summary.
         conn.execute(
             "INSERT INTO resolution_unit_summaries(summary_id,publication_state,derivation_identity,producer_epoch,interface_digest) VALUES(202,'complete',?1,'epoch-1',?2)",
@@ -3179,8 +3505,18 @@ mod source_member_invariant_tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_versions VALUES(?1,'rust',0,?2,zeroblob(32),1,202,102)",
+            "INSERT INTO rust_resolution_unit_summary_versions VALUES(?1,'rust',0,?2,zeroblob(32),1,202)",
             params![snapshot.workspace_id.as_str(), transitive.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE resolution_unit_summaries SET unit_key=?1 WHERE summary_id=202",
+            [transitive.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO temp.rust_unit_summary_carried VALUES(2,202,zeroblob(32),2)",
+            [],
         )
         .unwrap();
         conn.execute(
@@ -3190,21 +3526,24 @@ mod source_member_invariant_tests {
         .unwrap();
         let published_t = check(transitive);
         assert_eq!(
-            (published_t.selected, published_t.availability),
-            (Some(102), TopologyAvailability::Present)
+            (published_t.selected, published_t.summary),
+            (Some(2), Some(202))
         );
+        assert_eq!(published_t.availability, TopologyAvailability::Present);
         let mut retry_reader =
             ForeignReader::new(&conn, &snapshot, &language, "epoch-1", 3, &direct);
         let settled_handoff = [
             TopologyRead {
                 unit_key: facade,
-                selected: Some(101),
+                selected: Some(1),
+                summary: Some(201),
                 availability: TopologyAvailability::Present,
                 kind: ReadKind::ClosureBindings,
             },
             TopologyRead {
                 unit_key: transitive,
-                selected: Some(102),
+                selected: Some(2),
+                summary: Some(202),
                 availability: TopologyAvailability::Present,
                 kind: ReadKind::ClosureBindings,
             },
@@ -3239,7 +3578,7 @@ mod source_member_invariant_tests {
             revision: 1,
         };
 
-        let (dep_summary_id, app_summary_id, app_topology_id) = store
+        let (dep_summary_id, app_summary_id, app_pass_unit_id) = store
             .conn
             .execute(move |conn| -> Result<(i64, i64, i64)> {
                 let _fixture = super::super::sealed_families::Fixture::new(conn);
@@ -3248,15 +3587,7 @@ mod source_member_invariant_tests {
                      ON CONFLICT(lang) DO UPDATE SET producer_epoch = excluded.producer_epoch",
                     [],
                 )?;
-                conn.execute(
-                    "INSERT INTO rust_crate_topologies(
-                        topology_digest, crate_key, producer_epoch, target_kind, crate_name,
-                        edition, prelude, cfg_atoms, inventory_complete, publication_state,
-                        export_surface_digest, broad_complete)
-                     VALUES(?1, ?2, 'test-epoch', 'lib', 'app', '2021', 'std', jsonb('[]'), 1, 'complete', zeroblob(32), 1)",
-                    params![topology_digest.as_slice(), app_key.as_slice()],
-                )?;
-                let app_topology_id = conn.last_insert_rowid();
+                let app_pass_unit_id = 2;
                 let insert_summary = |key: &[u8; 32],
                                       summary_digest: &[u8; 32],
                                       interface: &[u8; 32]|
@@ -3295,11 +3626,11 @@ mod source_member_invariant_tests {
                     params!["b".repeat(64), app_key.as_slice(), app_summary_id],
                 )?;
                 conn.execute(
-                    "INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id)
-                     VALUES(?1,'rust',0,?2,1,?3,?4)",
-                    params!["b".repeat(64), app_key.as_slice(), app_summary_id, app_topology_id],
+                    "INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
+                     VALUES(?1,'rust',0,?2,1,?3)",
+                    params!["b".repeat(64), app_key.as_slice(), app_summary_id],
                 )?;
-                Ok((dep_summary_id, app_summary_id, app_topology_id))
+                Ok((dep_summary_id, app_summary_id, app_pass_unit_id))
             })
             .unwrap();
 
@@ -3409,19 +3740,19 @@ mod source_member_invariant_tests {
                     params![dep_key.as_slice()],
                 )?;
                 conn.execute(
-                    "INSERT INTO temp.rust_unit_summary_units(unit_id, crate_key, label, topology_id, selected_digest, pending, attempted)
+                    "INSERT INTO temp.rust_unit_summary_units(unit_id, crate_key, label, selected_unit_id, selected_digest, pending, attempted)
                      VALUES(1, ?1, 'dep', NULL, NULL, 0, 1), (2, ?2, 'app', ?3, ?4, 0, 0)",
                     params![
                         dep_key.as_slice(),
                         app_key.as_slice(),
-                        app_topology_id,
+                        app_pass_unit_id,
                         topology_digest.as_slice()
                     ],
                 )?;
                 conn.execute(
-                    "INSERT INTO temp.rust_unit_summary_carried(unit_id, summary_id, topology_digest, topology_id)
+                    "INSERT INTO temp.rust_unit_summary_carried(unit_id, summary_id, topology_digest, selected_unit_id)
                      VALUES(2, ?1, ?2, ?3)",
-                    params![app_summary_id, topology_digest.as_slice(), app_topology_id],
+                    params![app_summary_id, topology_digest.as_slice(), app_pass_unit_id],
                 )?;
 
                 let mut state = begin_prepared_pass(conn, &snapshot, &language, guard.clone())?;
@@ -3476,627 +3807,53 @@ mod source_member_invariant_tests {
     }
 }
 
-// Selective extern-crate macro_use produces crate-root legacy blockers even
-// when the root has no binding name. Keep them in the topology differential.
+/// Check each live Rust attachment against its shared summary and child census.
+/// Missing publications remain unavailable; this checks only rows that exist.
 #[cfg(any(test, feature = "test-support"))]
-const SUMMARY_ONLY_BLOCKER_TEST_PREDICATE: &str = "b.name<>'' AND b.reason='unknown_activation'
- AND b.evidence_kind IN ('declaration','import','owner')
- AND b.evidence_unit_key=(SELECT unit_key FROM resolution_unit_summaries WHERE summary_id=b.summary_id)
- AND EXISTS(SELECT 1 FROM rust_resolution_unit_summary_binding_owners owner
-   WHERE owner.summary_id=b.summary_id AND owner.owner_handle=b.owner_handle AND owner.kind='module'
-   AND ((NOT EXISTS(
-     SELECT 1 FROM rust_resolution_unit_summary_binding_names name
-     WHERE name.summary_id=b.summary_id AND name.owner_handle=b.owner_handle AND name.name=b.name)
-   AND NOT (owner.module_path='crate' AND b.namespace='macro' AND b.evidence_kind='import'
-     AND EXISTS(SELECT 1 FROM rust_summary_inventory_blocker_links link
-       JOIN rust_summary_inventory_decisions decision USING(summary_id,decision_id)
-       WHERE link.summary_id=b.summary_id AND link.owner_handle=b.owner_handle
-         AND link.namespace=b.namespace AND link.name=b.name AND link.blocker_ordinal=b.blocker_ordinal
-         AND decision.subject_level='binding' AND decision.mirror_subject='crate::' || b.name
-         AND decision.source_kind='import' AND decision.source_namespace='macro'
-         AND decision.source_module_path='crate')))
-   OR EXISTS(SELECT 1 FROM rust_summary_inventory_blocker_links link
-     JOIN rust_summary_inventory_decisions decision USING(summary_id,decision_id)
-     WHERE link.summary_id=b.summary_id AND link.owner_handle=b.owner_handle
-       AND link.namespace=b.namespace AND link.name=b.name AND link.blocker_ordinal=b.blocker_ordinal
-       AND decision.subject_level='binding'
-       AND decision.mirror_subject<>owner.module_path || '::' || b.name)))";
-
-#[cfg(any(test, feature = "test-support"))]
-pub(super) fn assert_differential(conn: &Connection, snapshot: &WorkspaceSnapshotId) {
-    let topology_count: usize = conn
-        .prepare_cached(
-            "SELECT count(*) FROM main.rust_crate_versions AS versions
-             JOIN main.rust_crate_topologies AS topology USING(topology_id)
-             WHERE versions.workspace_id = ?1 AND versions.lang = 'rust'
-               AND versions.generation = ?2 AND versions.valid_from <= ?3
-               AND (versions.valid_until IS NULL OR ?3 < versions.valid_until)
-               AND topology.publication_state = 'complete'",
-        )
-        .expect("prepare Rust topology count")
-        .query_row(
-            rusqlite::params![
-                snapshot.workspace_id.as_str(),
-                snapshot.generation.get(),
-                snapshot.revision
-            ],
-            |row| row.get(0),
-        )
-        .expect("count selected Rust topology versions");
-    let crosswalk = {
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT topology.topology_id, topology.crate_key, topology.crate_name,
-                        summary.summary_id
-                 FROM main.rust_crate_versions AS versions
-                 JOIN main.rust_crate_topologies AS topology
-                   ON topology.topology_id = versions.topology_id
-                 JOIN main.resolution_unit_summary_versions AS summary
-                   ON summary.workspace_id = versions.workspace_id
-                  AND summary.lang = versions.lang AND summary.generation = versions.generation
-                  AND summary.unit_key = versions.crate_key
-                 JOIN main.resolution_unit_summaries AS headers
-                   ON headers.summary_id = summary.summary_id
-                 WHERE versions.workspace_id = ?1 AND versions.lang = 'rust'
-                   AND versions.generation = ?2
-                   AND versions.valid_from <= ?3
-                   AND (versions.valid_until IS NULL OR ?3 < versions.valid_until)
-                   AND summary.valid_from <= ?3
-                   AND (summary.valid_until IS NULL OR ?3 < summary.valid_until)
-                   AND headers.lang = 'rust' AND headers.unit_kind = 'rust_crate'
-                   AND headers.publication_state = 'complete'
-                 ORDER BY topology.crate_key",
-            )
-            .expect("prepare Rust summary crosswalk");
-        statement
-            .query_map(
-                params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.generation.get(),
-                    snapshot.revision
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
-            )
-            .expect("read Rust summary crosswalk")
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .expect("collect Rust summary crosswalk")
-    };
-    assert_eq!(
-        topology_count,
-        crosswalk.len(),
-        "Rust topology-to-summary crosswalk missing rows at workspace {} generation {} revision {}",
-        snapshot.workspace_id.as_str(),
-        snapshot.generation.get(),
-        snapshot.revision
-    );
-
-    for (topology_id, crate_key, crate_name, summary_id) in crosswalk {
-        // Membership first: the column comparisons below read members, and a
-        // missing member must be reported as such, not as a column mismatch.
-        assert_source_members(conn, topology_id, summary_id);
-        let read_residual = |sql: &str, ids: &[i64]| {
-            conn.prepare_cached(sql)
-                .expect("prepare residual differential")
-                .query_map(rusqlite::params_from_iter(ids), |row| {
-                    row.get::<_, String>(0)
-                })
-                .expect("read residual differential")
-                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
-                .expect("collect residual differential")
-        };
-        // The topology retains the discovery row for an overlapping subject
-        // and one cfg declaration per content key. Compare those same
-        // elements here. The staged row oracle checks the expanded mirror.
-        assert_set_equal(
-            &format!("{crate_name} residual gaps"),
-            &read_residual(
-                "SELECT json_array(gap_kind,subject,json(detail)) FROM rust_crate_gaps
-                 WHERE topology_id=?1 AND gap_kind IN ('unknown_activation','inactive_placement')",
-                &[topology_id],
-            ),
-            &read_residual(
-                "SELECT json_array(gap.gap_kind,gap.subject,json(CASE
-                   WHEN discovery.detail IS NOT NULL THEN discovery.detail
-                   WHEN gap.gap_kind='unknown_activation' AND json_type(gap.detail,'$.evidence')='array' THEN (
-                     SELECT json_object('evidence',json_group_array(json(body) ORDER BY ordinal))
-                     FROM (
-                       SELECT item.key AS ordinal,item.value AS body,
-                              row_number() OVER (PARTITION BY json(item.value) ORDER BY item.key) AS occurrence
-                       FROM json_each(gap.detail,'$.evidence') AS item
-                     )
-                     WHERE occurrence=1 OR (json_type(body,'$.declaration_id') IS NULL
-                       AND json_type(body,'$.import_ordinal') IS NULL))
-                   ELSE gap.detail END))
-                 FROM rust_resolution_unit_summary_gaps AS gap
-                 LEFT JOIN rust_crate_gaps AS discovery ON discovery.topology_id=?2
-                  AND discovery.gap_kind=gap.gap_kind AND discovery.subject=gap.subject
-                  AND gap.gap_kind='unknown_activation' AND json_type(discovery.detail,'$.evidence') IS NULL
-                  AND EXISTS(SELECT 1 FROM json_each(gap.detail,'$.evidence') AS item
-                             WHERE json(item.value)=json(discovery.detail))
-                 WHERE gap.summary_id=?1 AND gap.gap_kind IN ('unknown_activation','inactive_placement')",
-                &[summary_id, topology_id],
-            ),
-        );
-        // Compare the residual reader columns, not the unrelated import-id domain.
-        for (family, expected_sql, actual_sql) in [
-            (
-                "broad active placement members",
-                "SELECT DISTINCT json_array(CASE container_path WHEN '' THEN 'crate' ELSE container_path END, rel_path, source_kind) FROM rust_crate_container_sources WHERE topology_id=?1",
-                "SELECT DISTINCT json_array(CASE placement.container_path WHEN '' THEN 'crate' ELSE placement.container_path END, member.rel_path, member.source_role) FROM resolution_unit_summary_placements AS placement JOIN resolution_unit_summary_members AS member USING(summary_id, member_ordinal) WHERE placement.summary_id=?1",
-            ),
-            (
-                "residual import routes",
-                "SELECT DISTINCT json_array(module_path, blob_id, import_ordinal, binder_scope, namespace, bound_name, hex(target_crate_key), target_module_path, target_name) FROM rust_crate_imports WHERE topology_id=?1",
-                "SELECT DISTINCT json_array(route.module_path, member.blob_id, route.route_ordinal, route.binder_scope, route.namespace, route.bound_name, hex(route.target_unit_key), route.target_module_path, route.target_name) FROM rust_resolution_unit_summary_import_routes AS route JOIN resolution_unit_summary_members AS member USING(summary_id, member_ordinal) WHERE route.summary_id=?1",
-            ),
-            (
-                "exports",
-                "SELECT DISTINCT json_array(module_path, namespace, name, origin, visibility, restricted_module_path, hex(target_crate_key), target_module_path, target_name) FROM rust_crate_exports WHERE topology_id=?1",
-                "SELECT DISTINCT json_array(module_path, namespace, name, origin, visibility, restricted_module_path, hex(CASE WHEN origin='declaration' THEN (SELECT unit_key FROM resolution_unit_summaries WHERE summary_id=?1) ELSE target_unit_key END), CASE WHEN origin='declaration' THEN module_path ELSE target_module_path END, CASE WHEN origin='declaration' THEN name ELSE target_name END) FROM rust_resolution_unit_summary_exports WHERE summary_id=?1 AND surface='test'",
-            ),
-            (
-                // A summary declaration row names the member that holds the topology's declaring
-                // blob and its declaring site. A topology re-export row names the re-exporting
-                // file (site 0) and the summary row has no member, so only declarations are compared.
-                "export declaration placements",
-                "SELECT json_array(e.module_path, e.namespace, e.name, e.visibility, e.restricted_module_path, e.declaration_blob_id, e.declaration_site, json_array(b.blob_oid, b.lang, hex(b.parse_variant))) FROM rust_crate_exports e JOIN blobs b ON b.id=e.declaration_blob_id WHERE e.topology_id=?1 AND e.origin='declaration'",
-                "SELECT json_array(e.module_path, e.namespace, e.name, e.visibility, e.restricted_module_path, m.blob_id, e.declaration_site, json_array(b.blob_oid, b.lang, hex(b.parse_variant))) FROM rust_resolution_unit_summary_exports e JOIN resolution_unit_summary_members m ON m.summary_id=e.summary_id AND m.member_ordinal=e.declaration_member_ordinal JOIN blobs b ON b.id=m.blob_id WHERE e.summary_id=?1 AND e.surface='test' AND e.origin='declaration'",
-            ),
-            (
-                // The impl chase reads a module's sources as (blob, path) of the members placed at it.
-                "impl chase sources",
-                "SELECT json_array(container_path, blob_id, rel_path) FROM rust_crate_container_sources WHERE topology_id=?1",
-                "SELECT json_array(CASE p.container_path WHEN '' THEN 'crate' ELSE p.container_path END, m.blob_id, m.rel_path) FROM resolution_unit_summary_placements p JOIN resolution_unit_summary_members m ON m.summary_id=p.summary_id AND m.member_ordinal=p.member_ordinal WHERE p.summary_id=?1",
-            ),
-            (
-                // Multiplicity: one row per placed member, not per distinct blob.
-                "impl chase source multiplicity",
-                "SELECT json_array(container_path, count(*)) FROM rust_crate_container_sources WHERE topology_id=?1 GROUP BY container_path",
-                "SELECT json_array(CASE p.container_path WHEN '' THEN 'crate' ELSE p.container_path END, count(*)) FROM resolution_unit_summary_placements p JOIN resolution_unit_summary_members m ON m.summary_id=p.summary_id AND m.member_ordinal=p.member_ordinal WHERE p.summary_id=?1 GROUP BY p.container_path",
-            ),
-            (
-                // The route readers (named steps, aliases) read every route of the selected unit.
-                "reexport routes",
-                "SELECT json_array(module_path, bound_name, hex(target_crate_key), target_module_path, target_name, visibility, restricted_module_path) FROM rust_crate_reexport_routes WHERE topology_id=?1",
-                "SELECT json_array(module_path, bound_name, hex(target_unit_key), target_module_path, target_name, visibility, restricted_module_path) FROM rust_resolution_unit_summary_reexport_routes WHERE summary_id=?1",
-            ),
-            (
-                "glob reexport routes",
-                "SELECT json_array(module_path, hex(target_crate_key), target_module_path, visibility, restricted_module_path) FROM rust_crate_glob_reexport_routes WHERE topology_id=?1",
-                "SELECT json_array(module_path, hex(target_unit_key), target_module_path, visibility, restricted_module_path) FROM rust_resolution_unit_summary_glob_reexport_routes WHERE summary_id=?1",
-            ),
-            (
-                "declarations without a member",
-                "SELECT json_array(?1) WHERE 0",
-                "SELECT json_array(e.module_path, e.namespace, e.name) FROM rust_resolution_unit_summary_exports e WHERE e.summary_id=?1 AND e.origin='declaration' AND e.declaration_member_ordinal IS NULL",
-            ),
-            (
-                "export container declarations",
-                "SELECT json_array(e.module_path, e.name, e.declaration_blob_id, e.declaration_site, p.declaration_kind) FROM rust_crate_exports e JOIN source_native_declaration_bridges bridge ON bridge.blob_id=e.declaration_blob_id AND bridge.source_site=e.declaration_site JOIN source_rust_declaration_properties p ON p.blob_id=bridge.blob_id AND p.declaration_id=bridge.declaration_id WHERE e.topology_id=?1 AND e.origin='declaration' AND e.namespace='type' AND p.declaration_kind IN (1,4,5)",
-                "SELECT json_array(e.module_path, e.name, m.blob_id, e.declaration_site, p.declaration_kind) FROM rust_resolution_unit_summary_exports e JOIN resolution_unit_summary_members m ON m.summary_id=e.summary_id AND m.member_ordinal=e.declaration_member_ordinal JOIN source_native_declaration_bridges bridge ON bridge.blob_id=m.blob_id AND bridge.source_site=e.declaration_site JOIN source_rust_declaration_properties p ON p.blob_id=bridge.blob_id AND p.declaration_id=bridge.declaration_id WHERE e.summary_id=?1 AND e.surface='test' AND e.origin='declaration' AND e.namespace='type' AND p.declaration_kind IN (1,4,5)",
-            ),
-            (
-                "open export inventory gaps",
-                "SELECT json_array(gap_kind, subject) FROM rust_crate_gaps WHERE topology_id=?1 AND gap_kind='open_export_inventory' AND subject NOT LIKE 'public-module-surface:%'",
-                "SELECT json_array(gap_kind, subject) FROM rust_resolution_unit_summary_gaps WHERE summary_id=?1 AND gap_kind='open_export_inventory'",
-            ),
-            (
-                "containers",
-                "SELECT DISTINCT json_array(container_path, kind) FROM rust_crate_containers WHERE topology_id=?1",
-                "SELECT json_array(module_path, kind) FROM rust_resolution_unit_summary_container_attributes WHERE summary_id=?1",
-            ),
-            (
-                "residual parent placements",
-                "SELECT DISTINCT json_array(container_path, blob_id, rel_path, scope_ordinal, source_kind, enum_scope_node_key) FROM rust_crate_container_sources WHERE topology_id=?1",
-                "SELECT DISTINCT json_array(placement.module_path, member.blob_id, member.rel_path, placement.scope_ordinal, placement.source_kind, placement.enum_scope_node_key) FROM temp.rust_unit_summary_placements AS placement JOIN resolution_unit_summary_members AS member USING(summary_id, member_ordinal) WHERE placement.summary_id=?1",
-            ),
-        ] {
-            assert_set_equal(
-                &format!("{crate_name} {family}"),
-                &read_residual(expected_sql, &[topology_id]),
-                &read_residual(actual_sql, &[summary_id]),
-            );
-        }
-
-        let digest = brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
-            &super::surface_relations::list_digest(super::surface_relations::RUST_RELATIONS),
-        );
-        for (family, expected, actual) in [
-            ("inactive inputs", "SELECT DISTINCT json_array('inactive_source',rel_path) FROM rust_crate_inactive_placements WHERE topology_id=?1".to_owned(),
-             "SELECT json_array(source_role,rel_path) FROM resolution_unit_summary_input_files WHERE summary_id=?1 AND source_role='inactive_source'"),
-            ("inactive placements", format!("SELECT DISTINCT json_array(p.module_path,i.input_ordinal,p.placement,ids.surface_ordinal,p.activation) FROM rust_crate_inactive_placements p JOIN resolution_unit_summary_input_files i ON i.summary_id={summary_id} AND i.source_role='inactive_source' AND i.rel_path=p.rel_path LEFT JOIN surface_sets sets ON sets.blob_id=p.blob_id AND sets.list_digest=x'{digest}' LEFT JOIN surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=7 AND ids.dense_id=p.scope_ordinal WHERE p.topology_id=?1"),
-             "SELECT json_array(module_path,input_file_ordinal,placement,module_scope_surface_ordinal,activation) FROM rust_resolution_unit_summary_inactive_placements WHERE summary_id=?1"),
-            ("broad completeness", "SELECT json_array(broad_complete) FROM rust_crate_topologies WHERE topology_id=?1".to_owned(),
-             "SELECT json_array(broad_complete) FROM rust_resolution_unit_summary_contexts WHERE summary_id=?1"),
-            ("public surface gaps", "SELECT json_array(gap_kind,subject) FROM rust_crate_gaps WHERE topology_id=?1 AND subject LIKE 'public-module-surface:%'".to_owned(),
-             "SELECT json_array(gap_kind,subject) FROM rust_resolution_unit_summary_public_surface_gaps WHERE summary_id=?1"),
-            // Conditional bindings are derived during summary publication.
-            ("mirrored gaps", "SELECT json_array(gap_kind,subject) FROM rust_crate_gaps WHERE topology_id=?1".to_owned(),
-             "SELECT json_array(gap_kind,subject) FROM rust_resolution_unit_summary_all_gaps WHERE summary_id=?1 AND gap_kind<>'conditional_binding'"),
-            // Binding authority: the same rows with own references compared as the
-            // member's blob and dense ids, and every multiplicity kept. A declaration
-            // target also names the member's rel_path: the topology side derives it
-            // from the placement sources, so a member picked by blob alone differs. Handles,
-            // ordinals and row ids are summary-local and not compared.
-            ("binding owners",
-             "SELECT json_array(o.module_path,o.kind,o.rel_path,o.blob_id,o.native_scope,o.closed,(SELECT json_array(p.module_path,p.kind,p.rel_path,p.blob_id,p.native_scope) FROM rust_crate_binding_owners p WHERE p.owner_id=o.parent_owner_id)) FROM rust_crate_binding_owners o WHERE o.topology_id=?1".to_owned(),
-             "SELECT json_array(o.module_path,o.kind,COALESCE(m.rel_path,''),m.blob_id,o.native_scope,o.closed,(SELECT json_array(p.module_path,p.kind,COALESCE(pm.rel_path,''),pm.blob_id,p.native_scope) FROM rust_resolution_unit_summary_binding_owners p LEFT JOIN resolution_unit_summary_members pm ON pm.summary_id=p.summary_id AND pm.member_ordinal=p.member_ordinal WHERE p.summary_id=o.summary_id AND p.owner_handle=o.parent_owner_handle)) FROM rust_resolution_unit_summary_binding_owners o LEFT JOIN resolution_unit_summary_members m ON m.summary_id=o.summary_id AND m.member_ordinal=o.member_ordinal WHERE o.summary_id=?1"),
-            ("binding names",
-             "SELECT json_array(o.module_path,o.kind,o.rel_path,o.blob_id,o.native_scope,n.namespace,n.name,n.complete) FROM rust_crate_binding_names n JOIN rust_crate_binding_owners o ON o.owner_id=n.owner_id WHERE o.topology_id=?1".to_owned(),
-             "SELECT json_array(o.module_path,o.kind,COALESCE(m.rel_path,''),m.blob_id,o.native_scope,n.namespace,n.name,n.complete) FROM rust_resolution_unit_summary_binding_names n JOIN rust_resolution_unit_summary_binding_owners o ON o.summary_id=n.summary_id AND o.owner_handle=n.owner_handle LEFT JOIN resolution_unit_summary_members m ON m.summary_id=o.summary_id AND m.member_ordinal=o.member_ordinal WHERE n.summary_id=?1"),
-            // The summary writes each alternative once per target occurrence, so
-            // the topology side repeats each row target_occurrences times.
-            ("binding alternatives",
-             "WITH RECURSIVE multiplicity(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM multiplicity WHERE n<(SELECT COALESCE(max(target_occurrences),1) FROM rust_crate_binding_alternatives)) SELECT json_array(o.module_path,o.kind,o.rel_path,o.blob_id,o.native_scope,a.namespace,a.name,hex(a.target_crate_key),a.target_module_path,a.target_name,a.target_container_path,a.origin,a.visibility,a.restricted_module_path,a.glob_visibility,a.glob_restricted_module_path,json(CASE WHEN a.target_crate_key=t.crate_key THEN CASE WHEN a.declaration_blob_id IS NULL THEN json_array('anchor') ELSE json_array('local',a.declaration_blob_id,a.declaration_site,a.generated_declaration_id,(SELECT min(rel_path) FROM (SELECT DISTINCT s.rel_path AS rel_path FROM rust_crate_container_sources s WHERE s.topology_id=o.topology_id AND s.blob_id=a.declaration_blob_id AND (s.container_path IN (SELECT a.target_module_path WHERE a.origin='declaration' OR a.declaration_site IS NULL UNION SELECT CASE e.origin WHEN 'declaration' THEN e.module_path ELSE e.target_module_path END FROM rust_crate_exports e WHERE a.origin<>'declaration' AND a.declaration_site IS NOT NULL AND e.topology_id=o.topology_id AND e.module_path=a.target_module_path AND e.namespace=a.namespace AND e.name=a.target_name AND e.declaration_blob_id=a.declaration_blob_id AND e.declaration_site=a.declaration_site) OR NOT EXISTS(SELECT 1 FROM rust_crate_container_sources s2 WHERE s2.topology_id=o.topology_id AND s2.blob_id=a.declaration_blob_id AND s2.container_path IN (SELECT a.target_module_path WHERE a.origin='declaration' OR a.declaration_site IS NULL UNION SELECT CASE e.origin WHEN 'declaration' THEN e.module_path ELSE e.target_module_path END FROM rust_crate_exports e WHERE a.origin<>'declaration' AND a.declaration_site IS NOT NULL AND e.topology_id=o.topology_id AND e.module_path=a.target_module_path AND e.namespace=a.namespace AND e.name=a.target_name AND e.declaration_blob_id=a.declaration_blob_id AND e.declaration_site=a.declaration_site))) ))) END ELSE json_array('foreign',hex(a.target_crate_key),a.target_module_path,a.target_kind,a.namespace,'declaration') END),json(CASE WHEN a.origin='glob' THEN json_array(hex(a.provider_crate_key),a.provider_module_path,CASE WHEN a.provider_rel_path<>'' THEN json_array(po.rel_path,po.blob_id,po.native_scope) END) END)) FROM rust_crate_binding_alternatives a JOIN multiplicity ON multiplicity.n<=a.target_occurrences JOIN rust_crate_binding_owners o ON o.owner_id=a.owner_id JOIN rust_crate_topologies t ON t.topology_id=o.topology_id LEFT JOIN rust_crate_binding_owners po ON a.provider_rel_path<>'' AND po.topology_id=o.topology_id AND po.module_path=a.provider_module_path AND po.rel_path=a.provider_rel_path AND po.scope_identity=a.provider_scope_identity WHERE o.topology_id=?1".to_owned(),
-             "SELECT json_array(o.module_path,o.kind,COALESCE(m.rel_path,''),m.blob_id,o.native_scope,a.namespace,a.name,hex(a.target_unit_key),a.target_module_path,a.target_name,a.target_container_path,a.origin,a.visibility,a.restricted_module_path,a.glob_visibility,a.glob_restricted_module_path,json(CASE a.target_form WHEN 'anchor' THEN json_array('anchor') WHEN 'foreign' THEN json_array('foreign',hex(a.target_unit_key),a.target_module_path,a.target_kind,a.target_namespace,a.target_origin) ELSE json_array('local',tm.blob_id,a.target_site,a.target_declaration_id,tm.rel_path) END),json(CASE a.provider_form WHEN 'none' THEN NULL ELSE json_array(hex(a.provider_unit_key),a.provider_module_path,CASE a.provider_form WHEN 'local' THEN json_array(pm.rel_path,pm.blob_id,a.provider_native_scope) END) END)) FROM rust_resolution_unit_summary_binding_alternatives a JOIN rust_resolution_unit_summary_binding_owners o ON o.summary_id=a.summary_id AND o.owner_handle=a.owner_handle LEFT JOIN resolution_unit_summary_members m ON m.summary_id=o.summary_id AND m.member_ordinal=o.member_ordinal LEFT JOIN resolution_unit_summary_members tm ON tm.summary_id=a.summary_id AND tm.member_ordinal=a.target_member_ordinal LEFT JOIN resolution_unit_summary_members pm ON pm.summary_id=a.summary_id AND pm.member_ordinal=a.provider_member_ordinal WHERE a.summary_id=?1"),
-            ("binding blockers",
-             "SELECT json_array(o.module_path,o.kind,o.rel_path,o.blob_id,o.native_scope,b.namespace,b.name,b.reason,b.boundary,hex(b.evidence_crate_key),b.evidence_module_path,b.evidence_kind,json(CASE WHEN b.evidence_crate_key<>t.crate_key THEN json_array('foreign',hex(b.evidence_crate_key),b.evidence_module_path) WHEN b.evidence_kind='owner' THEN json_array('owner',b.evidence_module_path) WHEN b.evidence_form='unplaced' THEN json_array('unplaced') ELSE json_array('local',es.rel_path,es.blob_id,b.evidence_key) END)) FROM rust_crate_binding_blockers b JOIN rust_crate_binding_owners o ON o.owner_id=b.owner_id JOIN rust_crate_topologies t ON t.topology_id=o.topology_id LEFT JOIN rust_crate_container_sources es ON b.evidence_crate_key=t.crate_key AND b.evidence_form='local' AND es.topology_id=o.topology_id AND es.container_path=b.evidence_module_path AND es.rel_path=b.evidence_rel_path WHERE o.topology_id=?1".to_owned(),
-             "SELECT json_array(o.module_path,o.kind,COALESCE(m.rel_path,''),m.blob_id,o.native_scope,b.namespace,b.name,b.reason,b.boundary,hex(b.evidence_unit_key),b.evidence_module_path,b.evidence_kind,json(CASE b.evidence_form WHEN 'foreign' THEN json_array('foreign',hex(b.evidence_unit_key),b.evidence_module_path) WHEN 'owner' THEN json_array('owner',(SELECT eo.module_path FROM rust_resolution_unit_summary_binding_owners eo WHERE eo.summary_id=b.summary_id AND eo.owner_handle=b.evidence_owner_handle)) WHEN 'unplaced' THEN json_array('unplaced') ELSE json_array('local',em.rel_path,em.blob_id,COALESCE(b.evidence_declaration_id,b.evidence_invocation_occurrence_id,b.evidence_import_ordinal)) END)) FROM rust_resolution_unit_summary_binding_blockers b JOIN rust_resolution_unit_summary_binding_owners o ON o.summary_id=b.summary_id AND o.owner_handle=b.owner_handle LEFT JOIN resolution_unit_summary_members m ON m.summary_id=o.summary_id AND m.member_ordinal=o.member_ordinal LEFT JOIN resolution_unit_summary_members em ON em.summary_id=b.summary_id AND em.member_ordinal=b.evidence_member_ordinal WHERE b.summary_id=?1"),
-            // Generated item names (#11173 M5 lane 2). The topology row is keyed by blob and
-            // declaration; the summary row by member, so a file that is a member in two
-            // roles repeats it. A reader sees the blob-keyed multiset, so the summary side is
-            // compared as that multiset: DISTINCT over the blob-level columns, with every
-            // other duplicate kept (a repeated name from two invocations stays two rows).
-            ("generated names",
-             "SELECT json_array(items.module_path,items.namespace,items.name,items.visibility,items.restricted_module_path,items.blob_id,items.invocation_occurrence_id,items.declaration_id,items.module_item) FROM rust_crate_macro_items items WHERE items.topology_id=?1".to_owned(),
-             "SELECT DISTINCT json_array(names.module_path,names.namespace,names.name,names.visibility,names.restricted_module_path,members.blob_id,names.invocation_occurrence_id,names.declaration_id,names.module_item) FROM rust_resolution_unit_summary_generated_names names JOIN resolution_unit_summary_members members ON members.summary_id=names.summary_id AND members.member_ordinal=names.member_ordinal WHERE names.summary_id=?1"),
-            // Inherent impls: one topology row per member role of the impl's file, because
-            // the topology coalesces the module placements of one physical impl. A subject
-            // in this unit is compared as the member's blob and path, the dense site and the
-            // member's role; one in another unit as its name form. The subject member is
-            // the one the declaring module path places.
-            ("inherent impls",
-             "SELECT json_array(i.impl_rel_path,i.impl_blob_id,src.source_kind,i.impl_site,i.impl_declaration_id,json(CASE WHEN i.subject_unit_key=t.crate_key THEN json_array('local',i.subject_rel_path,i.subject_declaration_blob_id,i.subject_declaration_site,(SELECT min(s.source_kind) FROM rust_crate_container_sources s WHERE s.topology_id=i.topology_id AND s.container_path=i.subject_module_path AND s.blob_id=i.subject_declaration_blob_id AND s.rel_path=i.subject_rel_path)) ELSE json_array('foreign',hex(i.subject_unit_key),i.subject_module_path,i.subject_kind,i.subject_namespace,i.subject_name,i.subject_origin) END)) FROM rust_crate_inherent_impls i JOIN rust_crate_topologies t ON t.topology_id=i.topology_id JOIN (SELECT DISTINCT blob_id,rel_path,source_kind FROM rust_crate_container_sources WHERE topology_id=?1) src ON src.blob_id=i.impl_blob_id AND src.rel_path=i.impl_rel_path WHERE i.topology_id=?1".to_owned(),
-             "SELECT json_array(im.rel_path,im.blob_id,im.source_role,h.impl_site,h.impl_declaration_id,json(CASE h.subject_form WHEN 'local_site' THEN json_array('local',sm.rel_path,sm.blob_id,h.subject_site,sm.source_role) ELSE json_array('foreign',hex(h.subject_unit_key),h.subject_module_path,h.subject_kind,h.subject_namespace,h.subject_name,h.subject_origin) END)) FROM rust_resolution_unit_summary_inherent_impls h JOIN resolution_unit_summary_members im ON im.summary_id=h.summary_id AND im.member_ordinal=h.impl_member_ordinal LEFT JOIN resolution_unit_summary_members sm ON sm.summary_id=h.summary_id AND sm.member_ordinal=h.subject_member_ordinal WHERE h.summary_id=?1"),
-            ("unresolved inherent impls",
-             "SELECT json_array(u.spelling,u.impl_rel_path,u.impl_blob_id,src.source_kind,u.impl_site,u.impl_declaration_id,u.reason,u.target_module_path) FROM rust_crate_unresolved_inherent_impls u JOIN (SELECT DISTINCT blob_id,rel_path,source_kind FROM rust_crate_container_sources WHERE topology_id=?1) src ON src.blob_id=u.impl_blob_id AND src.rel_path=u.impl_rel_path WHERE u.topology_id=?1".to_owned(),
-             "SELECT json_array(u.spelling,im.rel_path,im.blob_id,im.source_role,u.impl_site,u.impl_declaration_id,u.reason,u.target_module_path) FROM rust_resolution_unit_summary_unresolved_inherent_impls u JOIN resolution_unit_summary_members im ON im.summary_id=u.summary_id AND im.member_ordinal=u.impl_member_ordinal WHERE u.summary_id=?1"),
-            // Impl children and Copy absence read these in place of the topology rows
-            // (#11173 M3 family 3). Trait impls are compared as the impl member, its
-            // role, site and declaration: the pair of resolved endpoints must exist
-            // for exactly the impls the topology resolved on both ends. Match each
-            // impl's owning module scope (#14990) so an included file with an inline
-            // `mod` does not cross-join both roles; LEFT JOIN keeps any unmatched
-            // topology impl visible as a NULL source_kind mismatch instead of hiding it.
-            ("trait impl endpoints",
-             format!(
-                 "SELECT DISTINCT json_array(t.impl_rel_path,t.impl_blob_id,src.source_kind,t.impl_site,t.impl_declaration_id) \
-                  FROM rust_crate_trait_impls t \
-                  LEFT JOIN (\
-                    SELECT DISTINCT relation.blob_id, relation.impl_site, owners.rel_path, owners.source_kind \
-                    FROM resolution_trait_implementations AS relation \
-                    JOIN rust_crate_container_sources AS owners \
-                      ON owners.topology_id = ?1 AND owners.blob_id = relation.blob_id\
-                    {IMPL_OWNER_SCOPE_JOIN_SQL} \
-                    WHERE relation.side = 'subject' AND relation.terminal_spelling IS NOT NULL \
-                      AND {IMPL_OWNER_SCOPE_PREDICATE_SQL}\
-                  ) src ON src.blob_id=t.impl_blob_id AND src.rel_path=t.impl_rel_path AND src.impl_site=t.impl_site \
-                  WHERE t.topology_id=?1"
-             ),
-             "SELECT DISTINCT json_array(m.rel_path,m.blob_id,m.source_role,s.impl_site,s.impl_declaration_id) FROM rust_resolution_unit_summary_trait_endpoints s JOIN rust_resolution_unit_summary_trait_endpoints r ON r.summary_id=s.summary_id AND r.member_ordinal=s.member_ordinal AND r.owner_module_path=s.owner_module_path AND r.source_relation_key=s.source_relation_key AND r.endpoint_role='trait' AND r.endpoint_state='resolved' JOIN resolution_unit_summary_members m ON m.summary_id=s.summary_id AND m.member_ordinal=s.member_ordinal WHERE s.summary_id=?1 AND s.endpoint_role='subject' AND s.endpoint_state='resolved'"),
-            // Copy absence counts inherent impls per impl member, no longer per blob.
-            ("inherent impl counts per member",
-             "SELECT json_array(i.impl_rel_path,src.source_kind,i.impl_declaration_id,count(*)) FROM rust_crate_inherent_impls i JOIN (SELECT DISTINCT blob_id,rel_path,source_kind FROM rust_crate_container_sources WHERE topology_id=?1) src ON src.blob_id=i.impl_blob_id AND src.rel_path=i.impl_rel_path WHERE i.topology_id=?1 GROUP BY i.impl_rel_path,src.source_kind,i.impl_declaration_id".to_owned(),
-             "SELECT json_array(m.rel_path,m.source_role,h.impl_declaration_id,count(*)) FROM rust_resolution_unit_summary_inherent_impls h JOIN resolution_unit_summary_members m ON m.summary_id=h.summary_id AND m.member_ordinal=h.impl_member_ordinal WHERE h.summary_id=?1 GROUP BY m.member_ordinal,h.impl_declaration_id"),
-            // A foreign inherent subject is a name form; it must name exactly the
-            // declaration the topology row names, through exactly one export.
-            ("foreign inherent subjects",
-             "SELECT json_array(hex(i.subject_unit_key),i.subject_module_path,i.subject_kind,i.subject_namespace,i.subject_name,i.subject_origin,i.impl_rel_path,i.impl_declaration_id) FROM rust_crate_inherent_impls i JOIN rust_crate_topologies t ON t.topology_id=i.topology_id WHERE i.topology_id=?1 AND i.subject_unit_key<>t.crate_key".to_owned(),
-             "SELECT json_array(hex(h.subject_unit_key),h.subject_module_path,h.subject_kind,h.subject_namespace,h.subject_name,h.subject_origin,im.rel_path,h.impl_declaration_id) FROM rust_resolution_unit_summary_inherent_impls h JOIN resolution_unit_summary_members im ON im.summary_id=h.summary_id AND im.member_ordinal=h.impl_member_ordinal WHERE h.summary_id=?1 AND h.subject_form='foreign'"),
-            // Copy absence and inventory readiness read the topology header's flags through
-            // the summary's topology id; the summary copies must agree with them.
-            ("publication flags",
-             "SELECT json_array(inventory_complete,publication_state) FROM rust_crate_topologies WHERE topology_id=?1".to_owned(),
-             "SELECT json_array(c.inventory_complete,s.publication_state) FROM rust_resolution_unit_summary_contexts c JOIN resolution_unit_summaries s ON s.summary_id=c.summary_id WHERE c.summary_id=?1"),
-        ] {
-            let read = |sql: &str, id| {
-                let mut rows = conn.prepare_cached(sql).expect("prepare representation differential")
-                    .query_map([id], |row| row.get::<_,String>(0)).expect("read representation differential")
-                    .collect::<rusqlite::Result<Vec<_>>>().expect("collect representation differential");
-                rows.sort();
-                rows
-            };
-            let published = if family == "binding blockers" {
-                read(&format!("{actual} AND NOT ({SUMMARY_ONLY_BLOCKER_TEST_PREDICATE})"), summary_id)
-            } else {
-                read(actual, summary_id)
-            };
-            assert_eq!(read(&expected,topology_id),published,"{crate_name} {family}");
-        }
-
-        // #11173: crate-name readers consume these copied context fields.
-        let context_rows = |sql: &str, id: i64| {
-            conn.prepare_cached(sql)
-                .expect("prepare Rust crate-name context differential")
-                .query_map([id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .expect("read Rust crate-name context differential")
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .expect("collect Rust crate-name context differential")
-        };
-        let expected_context = context_rows(
-            "SELECT target_kind, crate_name FROM main.rust_crate_topologies WHERE topology_id = ?1",
-            topology_id,
-        );
-        let actual_context = context_rows(
-            "SELECT target_kind, crate_name FROM main.rust_resolution_unit_summary_contexts WHERE summary_id = ?1",
-            summary_id,
-        );
-        assert_eq!(
-            expected_context, actual_context,
-            "{crate_name} crate-name context for unit {crate_key:?}"
-        );
-
-        let expected_members = {
-            let mut statement = conn
-                .prepare_cached(
-                    "SELECT DISTINCT blob_id, rel_path, source_kind
-                     FROM main.rust_crate_container_sources
-                     WHERE topology_id = ?1",
-                )
-                .expect("prepare Rust topology members");
-            statement
-                .query_map([topology_id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .expect("read Rust topology members")
-                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
-                .expect("collect Rust topology members")
-        };
-        let actual_members = {
-            let mut statement = conn
-                .prepare_cached(
-                    "SELECT blob_id, rel_path, source_role
-                     FROM main.resolution_unit_summary_members
-                     WHERE summary_id = ?1",
-                )
-                .expect("prepare Rust summary members");
-            statement
-                .query_map([summary_id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .expect("read Rust summary members")
-                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
-                .expect("collect Rust summary members")
-        };
-        assert_set_equal(
-            &format!("{crate_name} members"),
-            &expected_members,
-            &actual_members,
-        );
-
-        let expected_exports = {
-            let mut statement = conn
-                .prepare_cached(
-                    "SELECT namespace, name FROM main.rust_crate_exports
-                     WHERE topology_id = ?1 AND visibility = 'public'",
-                )
-                .expect("prepare Rust topology exports");
-            let names = statement
-                .query_map([topology_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .expect("read Rust topology exports")
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .expect("collect Rust topology exports");
-            names
-                .into_iter()
-                .map(|(namespace, name)| {
-                    let (identity_id, _) = identity_for_name(conn, &namespace, &name)
-                        .expect("lookup Rust export identity")
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "{crate_name} export {namespace}:{name} lacks its shared identity"
-                            )
-                        });
-                    (identity_id, namespace)
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        let actual_exports = {
-            let mut statement = conn
-                .prepare_cached(
-                    "SELECT identity_id, namespace
-                     FROM main.resolution_unit_summary_exports
-                     WHERE summary_id = ?1 AND visibility = 'exported'",
-                )
-                .expect("prepare Rust summary exports");
-            statement
-                .query_map([summary_id], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .expect("read Rust summary exports")
-                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
-                .expect("collect Rust summary exports")
-        };
-        let missing_exports = expected_exports
-            .difference(&actual_exports)
-            .map(|(identity_id, namespace)| {
-                let spelling: String = conn
-                    .prepare_cached("SELECT spelling FROM main.resolution_identities WHERE id = ?1")
-                    .expect("prepare Rust export spelling lookup")
-                    .query_row([identity_id], |row| row.get(0))
-                    .expect("lookup missing Rust export spelling");
-                let topology_rows = {
-                    let mut statement = conn
-                        .prepare_cached(
-                            "SELECT module_path, origin, declaration_blob_id, declaration_site
-                             FROM main.rust_crate_exports
-                             WHERE topology_id = ?1 AND namespace = ?2 AND name = ?3
-                               AND visibility = 'public'
-                             ORDER BY module_path, origin",
-                        )
-                        .expect("prepare missing Rust export detail");
-                    statement
-                        .query_map(params![topology_id, namespace, spelling], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, i64>(2)?,
-                                row.get::<_, i64>(3)?,
-                            ))
-                        })
-                        .expect("read missing Rust export detail")
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                        .expect("collect missing Rust export detail")
-                };
-                ((*identity_id, namespace.clone(), spelling), topology_rows)
-            })
-            .collect::<Vec<_>>();
-        assert_set_equal(
-            &format!("{crate_name} exports missing-details={missing_exports:?}"),
-            &expected_exports,
-            &actual_exports,
-        );
-
-        let expected_dependencies = {
-            let mut statement = conn
-                .prepare_cached(
-                    "SELECT extern_name, boundary, dependency_crate_key, dependency_kind
-                     FROM main.rust_crate_dependencies WHERE topology_id = ?1",
-                )
-                .expect("prepare Rust topology dependencies");
-            statement
-                .query_map([topology_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<Vec<u8>>>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })
-                .expect("read Rust topology dependencies")
-                .map(|row| {
-                    let (extern_name, boundary, dependency_key, dependency_kind) =
-                        row.expect("decode Rust topology dependency");
-                    let key = match (boundary.as_str(), dependency_key) {
-                        ("workspace", Some(key)) => {
-                            digest_from_row(key).expect("Rust workspace dependency key is 32 bytes")
-                        }
-                        ("external", None) => external_unit_key(&extern_name),
-                        ("std", None) => standard_unit_key(&extern_name),
-                        other => {
-                            panic!("{crate_name} has invalid dependency boundary/key {other:?}")
-                        }
-                    };
-                    let boundary = if boundary == "std" {
-                        "standard".to_owned()
-                    } else {
-                        boundary
-                    };
-                    (extern_name, dependency_kind, boundary, key)
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        let actual_dependencies = {
-            let mut statement = conn
-                .prepare_cached(
-                    "SELECT names.extern_name, names.dependency_kind, dependency.boundary,
-                            dependency.dependency_unit_key
-                     FROM main.rust_unit_summary_dependency_names AS names
-                     JOIN main.resolution_unit_summary_dependencies AS dependency
-                       ON dependency.summary_id = names.summary_id
-                      AND dependency.dependency_ordinal = names.dependency_ordinal
-                     WHERE names.summary_id = ?1 AND dependency.boundary IN ('workspace', 'external', 'standard')",
-                )
-                .expect("prepare Rust summary dependencies");
-            statement
-                .query_map([summary_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                    ))
-                })
-                .expect("read Rust summary dependencies")
-                .map(|row| {
-                    let (extern_name, dependency_kind, boundary, key) =
-                        row.expect("decode Rust summary dependency");
-                    (
-                        extern_name,
-                        dependency_kind,
-                        boundary,
-                        digest_from_row(key).expect("Rust summary dependency key is 32 bytes"),
-                    )
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        assert_eq!(crate_key.len(), 32, "{crate_name} crate key width");
-        assert_set_equal(
-            &format!("{crate_name} dependencies"),
-            &expected_dependencies,
-            &actual_dependencies,
-        );
-
-        let expected_prelude: String = conn
-            .prepare_cached("SELECT prelude FROM main.rust_crate_topologies WHERE topology_id = ?1")
-            .expect("prepare Rust topology prelude")
-            .query_row([topology_id], |row| row.get(0))
-            .expect("read Rust topology prelude");
-        let actual_prelude: String = conn
-            .prepare_cached(
-                "SELECT prelude FROM main.rust_resolution_unit_summary_contexts WHERE summary_id = ?1",
-            )
-            .expect("prepare Rust summary prelude")
-            .query_row([summary_id], |row| row.get(0))
-            .expect("read Rust summary prelude");
-        assert_eq!(expected_prelude, actual_prelude, "{crate_name} prelude");
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn assert_set_equal<T: Ord + Debug>(
-    label: &str,
-    expected: &std::collections::BTreeSet<T>,
-    actual: &std::collections::BTreeSet<T>,
-) {
-    let expected_only = expected.difference(actual).collect::<Vec<_>>();
-    let actual_only = actual.difference(expected).collect::<Vec<_>>();
+pub(super) fn assert_summary_integrity(conn: &Connection, snapshot: &WorkspaceSnapshotId) {
+    let invalid = conn.prepare_cached(concat!(
+        "SELECT attachment.unit_key,attachment.summary_id
+         FROM rust_resolution_unit_summary_versions attachment
+         LEFT JOIN resolution_unit_summary_versions version
+           ON version.workspace_id=attachment.workspace_id AND version.lang=attachment.lang
+          AND version.generation=attachment.generation AND version.unit_key=attachment.unit_key
+          AND version.profile_digest=attachment.profile_digest AND version.valid_from=attachment.valid_from
+         LEFT JOIN resolution_unit_summaries candidate ON candidate.summary_id=attachment.summary_id
+         WHERE attachment.workspace_id=?1 AND attachment.lang='rust' AND attachment.generation=?2
+           AND (version.valid_from IS NULL OR (version.valid_from<=?3 AND (version.valid_until IS NULL OR ?3<version.valid_until)))
+           AND (version.summary_id IS NOT attachment.summary_id OR candidate.summary_id IS NULL
+             OR candidate.lang<>'rust' OR candidate.unit_kind<>'rust_crate'
+             OR candidate.unit_key<>attachment.unit_key OR NOT (", super::unit_summaries::summary_intact!(), "))"
+    )).expect("prepare Rust summary integrity check")
+      .query_map(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision],
+        |row| Ok((row.get::<_, Vec<u8>>(0)?,row.get::<_, i64>(1)?)))
+      .expect("read Rust summary integrity")
+      .collect::<rusqlite::Result<Vec<_>>>().expect("collect Rust summary integrity");
     assert!(
-        expected_only.is_empty() && actual_only.is_empty(),
-        "Rust summary differential failed for {label}: topology-only={expected_only:?}, summary-only={actual_only:?}"
+        invalid.is_empty(),
+        "invalid Rust summary attachments: {invalid:?}"
     );
 }
 
 pub(crate) const BARRIER_TOPOLOGY_READ_SQL: &str = concat!(
-    "SELECT CASE
-  WHEN units.pending = 0 AND units.topology_id IS NOT NULL AND EXISTS (
-    SELECT 1 ",
-    super::rust_crates::derivation::selected_rust_publication_joins!(
-        prefix: "FROM",
-        unit: "units.crate_key",
-        topology: "units.topology_id",
-        workspace: "?2",
-        generation: "?3",
-        revision: "?4",
-        derivation_identity: "?5",
-        profile_digest: "?6",
-        producer_epoch: "?7"
+    "SELECT CASE WHEN units.pending = 0 THEN (SELECT units.selected_unit_id ",
+    super::rust_crates::derivation::selected_summary_publication_joins!(
+        prefix: "FROM", unit: "units.crate_key", summary: "carried.summary_id",
+        workspace: "?2", generation: "?3", revision: "?4", derivation_identity: "?5",
+        profile_digest: "?6", producer_epoch: "?7"
     ),
-    "
-  )
-  THEN units.topology_id
-  ELSE NULL
-END
-FROM temp.rust_unit_summary_units AS units
-WHERE units.crate_key = ?1"
+    ") ELSE NULL END,
+     CASE WHEN units.pending = 0 THEN (SELECT rust_versions.summary_id ",
+    super::rust_crates::derivation::selected_summary_publication_joins!(
+        prefix: "FROM", unit: "units.crate_key", summary: "carried.summary_id",
+        workspace: "?2", generation: "?3", revision: "?4", derivation_identity: "?5",
+        profile_digest: "?6", producer_epoch: "?7"
+    ),
+    ") ELSE NULL END
+     FROM temp.rust_unit_summary_units AS units
+     LEFT JOIN temp.rust_unit_summary_carried carried
+       ON carried.unit_id=units.unit_id AND carried.selected_unit_id=units.selected_unit_id
+     WHERE units.crate_key = ?1"
 );
 
 pub(super) fn barrier_topology_read(
@@ -4106,7 +3863,7 @@ pub(super) fn barrier_topology_read(
     producer_epoch: &str,
     unit_key: [u8; 32],
 ) -> Result<super::rust_crates::derivation::TopologyRead> {
-    let row: Option<Option<i64>> = conn
+    let row: Option<(Option<i64>, Option<i64>)> = conn
         .prepare_cached(BARRIER_TOPOLOGY_READ_SQL)?
         .query_row(
             params![
@@ -4118,18 +3875,21 @@ pub(super) fn barrier_topology_read(
                 language.profile_digest().as_slice(),
                 producer_epoch
             ],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
     use super::rust_crates::derivation::{TopologyAvailability, TopologyRead};
-    let (selected, availability) = match row {
-        Some(Some(id)) => (Some(id), TopologyAvailability::Present),
-        Some(None) => (None, TopologyAvailability::Unavailable),
-        None => (None, TopologyAvailability::Absent),
+    let (selected, summary, availability) = match row {
+        Some((Some(topology), Some(summary))) => {
+            (Some(topology), Some(summary), TopologyAvailability::Present)
+        }
+        Some(_) => (None, None, TopologyAvailability::Unavailable),
+        None => (None, None, TopologyAvailability::Absent),
     };
     Ok(TopologyRead {
         unit_key,
         selected,
+        summary,
         availability,
         kind: super::unit_summaries::ReadKind::ClosureBindings,
     })
@@ -4150,13 +3910,17 @@ pub(super) fn replay_topology_reads(
             barrier_topology_read(conn, snapshot, language, producer_epoch, read.unit_key)?;
         let selected = actual.selected;
         let availability = actual.availability;
-        if selected != read.selected || availability != read.availability {
+        if selected != read.selected
+            || actual.summary != read.summary
+            || availability != read.availability
+        {
             return Err(StoreError::stale_resolution(format!(
-                "Rust topology read changed before summary publication: {read:?}, barrier topology {selected:?}"
+                "Rust topology read changed before summary publication: {read:?}, barrier topology {selected:?} summary {:?}",
+                actual.summary
             )));
         }
         let summary = reader.fetch(read.unit_key)?;
-        if summary.is_some() != read.selected.is_some() {
+        if summary != read.summary {
             return Err(StoreError::stale_resolution(format!(
                 "Rust topology read availability changed before summary publication: {read:?}, barrier summary {summary:?}"
             )));
@@ -4166,107 +3930,301 @@ pub(super) fn replay_topology_reads(
     Ok(())
 }
 
-const RETAINED_UNIT_SQL: &str =
-    "SELECT units.topology_id, topologies.crate_key, units.label, topologies.topology_digest
-    FROM temp.rust_unit_summary_units AS units
-    JOIN main.rust_crate_topologies AS topologies ON topologies.topology_id = units.topology_id
-    WHERE units.unit_id = ?1";
+pub(super) const RETAINED_UNIT_SQL_LOCAL: &str = concat!(
+    "SELECT carried.summary_id, units.crate_key, units.label, publication.digest
+     FROM temp.rust_unit_summary_units units
+     JOIN temp.rust_unit_summary_carried carried ON carried.unit_id=units.unit_id
+       AND carried.selected_unit_id=units.selected_unit_id
+JOIN main.rust_resolution_unit_summary_versions attachment
+       ON attachment.workspace_id=?2
+      AND attachment.lang='rust' AND attachment.generation=?3
+      AND attachment.unit_key=units.crate_key AND attachment.profile_digest=zeroblob(32)
+      AND attachment.summary_id=carried.summary_id
+     JOIN main.resolution_unit_summary_versions version
+       ON version.workspace_id=attachment.workspace_id AND version.lang=attachment.lang
+      AND version.generation=attachment.generation AND version.unit_key=attachment.unit_key
+      AND version.profile_digest=attachment.profile_digest AND version.valid_from=attachment.valid_from
+      AND version.summary_id=attachment.summary_id
+      AND version.valid_from<=?4
+      AND (version.valid_until IS NULL OR ?4<version.valid_until)
+     JOIN main.resolution_unit_summaries candidate ON candidate.summary_id=carried.summary_id
+     JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=candidate.summary_id
+     JOIN main.resolution_unit_summary_reads publication ON publication.summary_id=candidate.summary_id
+      AND publication.kind='context_publication' AND publication.digest=carried.topology_digest
+      AND publication.digest=units.content_witness
+     WHERE units.unit_id=?1 AND ?6 IS NULL AND ?7 IS NOT NULL
+       AND candidate.lang='rust' AND candidate.unit_kind='rust_crate'
+       AND candidate.unit_key=units.crate_key AND candidate.publication_state='complete'
+       AND EXISTS(SELECT 1 FROM main.rust_unit_manifest_bindings binding
+         WHERE binding.workspace_id=?2 AND binding.lang='rust' AND binding.generation=?3
+           AND binding.unit_key=units.crate_key AND binding.eligible=1 AND binding.valid_from<=?4
+           AND (binding.valid_until IS NULL OR ?4<binding.valid_until))
+       AND candidate.derivation_identity=?5
+       AND candidate.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+       AND (SELECT count(*) FROM main.resolution_unit_summary_reads read
+            WHERE read.summary_id=candidate.summary_id AND read.kind='context_publication')=1
+       AND NOT EXISTS(SELECT 1 FROM main.resolution_unit_summary_dependencies dependency
+            WHERE dependency.summary_id=candidate.summary_id AND NOT EXISTS(
+              SELECT 1 FROM main.resolution_unit_summary_dependency_names name
+              WHERE name.summary_id=dependency.summary_id AND name.dependency_ordinal=dependency.dependency_ordinal))
+       AND NOT EXISTS(SELECT 1 FROM main.resolution_unit_summary_dependency_names name
+            WHERE name.summary_id=candidate.summary_id AND name.dependency_ordinal IS NULL)
+       AND ", super::rust_crates::derivation::non_conflicted_active_attachment_sql!(
+        "attachment.summary_id", "units.crate_key", "attachment.workspace_id", "?3",
+        "(?4)"),
+    " AND ", super::unit_summaries::summary_intact!()
+);
+
+// Global summaries have no profile column; Rust uses only the default zero profile.
+pub(super) const RETAINED_UNIT_SQL_GLOBAL: &str = concat!(
+    "SELECT carried.summary_id, units.crate_key, units.label, publication.digest
+     FROM temp.rust_unit_summary_units units
+     JOIN temp.rust_unit_summary_carried carried ON carried.unit_id=units.unit_id
+       AND carried.selected_unit_id=units.selected_unit_id
+     JOIN main.rust_content_frontiers source ON source.frontier_id=?6
+       AND source.consumer_unit=units.crate_key
+       AND source.summary_id=carried.summary_id AND source.generation=?3 AND source.derivation_identity=?7
+     JOIN main.resolution_unit_summaries candidate ON candidate.summary_id=carried.summary_id
+     JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=candidate.summary_id
+     JOIN main.resolution_unit_summary_reads publication ON publication.summary_id=candidate.summary_id
+      AND publication.kind='context_publication' AND publication.digest=carried.topology_digest
+      AND publication.digest=units.content_witness
+     WHERE units.unit_id=?1 AND (source.attested=1 AND source.publication_context IS NOT NULL AND source.content_key=publication.digest)
+       AND candidate.lang='rust' AND candidate.unit_kind='rust_crate'
+       AND candidate.unit_key=units.crate_key AND candidate.publication_state='complete'
+       AND EXISTS(SELECT 1 FROM main.rust_unit_manifest_bindings binding
+         WHERE binding.workspace_id=?2 AND binding.lang='rust' AND binding.generation=?3
+           AND binding.unit_key=units.crate_key AND binding.eligible=1 AND binding.valid_from<=?4
+           AND (binding.valid_until IS NULL OR ?4<binding.valid_until))
+       AND candidate.derivation_identity=?5
+       AND candidate.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+       AND (SELECT count(*) FROM main.resolution_unit_summary_reads read
+            WHERE read.summary_id=candidate.summary_id AND read.kind='context_publication')=1
+       AND NOT EXISTS(SELECT 1 FROM main.resolution_unit_summary_dependencies dependency
+            WHERE dependency.summary_id=candidate.summary_id AND NOT EXISTS(
+              SELECT 1 FROM main.resolution_unit_summary_dependency_names name
+              WHERE name.summary_id=dependency.summary_id AND name.dependency_ordinal=dependency.dependency_ordinal))
+       AND NOT EXISTS(SELECT 1 FROM main.resolution_unit_summary_dependency_names name
+            WHERE name.summary_id=candidate.summary_id AND name.dependency_ordinal IS NULL)
+       AND ", super::rust_crates::derivation::non_conflicted_active_attachment_sql!(
+        "candidate.summary_id", "units.crate_key", "?2", "?3", "?4"),
+    " AND ", super::unit_summaries::summary_intact!()
+);
+
+// Stage only the exact attested or newly admitted summary. A failed recheck
+// leaves no carried row, so readers treat the publication as unavailable.
+pub(super) const STAGE_EXACT_CARRIED_SQL_LOCAL: &str = concat!(
+        "INSERT OR REPLACE INTO temp.rust_unit_summary_carried(unit_id,summary_id,topology_digest,selected_unit_id)
+         SELECT units.unit_id,candidate.summary_id,publication.digest,units.selected_unit_id
+         FROM temp.rust_unit_summary_units units
+JOIN main.rust_resolution_unit_summary_versions attachment
+           ON attachment.workspace_id=?2
+          AND attachment.lang='rust' AND attachment.generation=?3
+          AND attachment.unit_key=units.crate_key AND attachment.profile_digest=zeroblob(32)
+          AND attachment.summary_id=?5
+         JOIN main.resolution_unit_summary_versions version
+           ON version.workspace_id=attachment.workspace_id AND version.lang=attachment.lang
+          AND version.generation=attachment.generation AND version.unit_key=attachment.unit_key
+          AND version.profile_digest=attachment.profile_digest AND version.valid_from=attachment.valid_from
+          AND version.summary_id=attachment.summary_id
+         JOIN main.resolution_unit_summaries candidate ON candidate.summary_id=attachment.summary_id
+         JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=candidate.summary_id
+         JOIN main.resolution_unit_summary_reads publication ON publication.summary_id=candidate.summary_id
+          AND publication.kind='context_publication'
+         WHERE units.unit_id=?1
+           AND ?7 IS NULL AND ?8 IS NOT NULL
+           AND version.valid_from<=?4
+           AND (version.valid_until IS NULL OR ?4<version.valid_until)
+           AND candidate.unit_key=units.crate_key AND candidate.lang='rust'
+           AND candidate.unit_kind='rust_crate' AND candidate.publication_state='complete'
+           AND candidate.derivation_identity=?6
+           AND candidate.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+           AND ", selected_content_publication_sql!("candidate.summary_id", "units.content_witness"), "
+           AND EXISTS(SELECT 1 FROM main.rust_unit_manifest_bindings binding
+             WHERE binding.workspace_id=?2 AND binding.lang='rust' AND binding.generation=?3
+               AND binding.unit_key=units.crate_key AND binding.eligible=1 AND binding.valid_from<=?4
+               AND (binding.valid_until IS NULL OR ?4<binding.valid_until)
+               AND (binding.manifest_file_version_id IS NULL OR EXISTS(
+                 SELECT 1 FROM main.workspace_file_versions manifest
+                 WHERE manifest.file_version_id=binding.manifest_file_version_id
+                   AND manifest.workspace_id=?2 AND manifest.lang='rust' AND manifest.generation=?3
+                   AND manifest.input_kind='configuration' AND manifest.file_present=1
+                   AND manifest.valid_from<=?4 AND (manifest.valid_until IS NULL OR ?4<manifest.valid_until))))
+           AND (SELECT count(*) FROM main.resolution_unit_summary_reads read
+                WHERE read.summary_id=candidate.summary_id AND read.kind='context_publication')=1
+           AND ",
+        super::rust_crates::derivation::non_conflicted_active_attachment_sql!("attachment.summary_id", "units.crate_key", "attachment.workspace_id", "?3", "(?4)"),
+        " AND ", super::unit_summaries::summary_intact!()
+    );
+
+// Global summaries have no profile column; Rust uses only the default zero profile.
+pub(super) const STAGE_EXACT_CARRIED_SQL_GLOBAL: &str = concat!(
+        "INSERT OR REPLACE INTO temp.rust_unit_summary_carried(unit_id,summary_id,topology_digest,selected_unit_id)
+         SELECT units.unit_id,candidate.summary_id,publication.digest,units.selected_unit_id
+         FROM temp.rust_unit_summary_units units
+         JOIN main.rust_content_frontiers source ON source.frontier_id=?7
+           AND source.consumer_unit=units.crate_key
+           AND source.summary_id=?5 AND source.generation=?3 AND source.derivation_identity=?8
+         JOIN main.resolution_unit_summaries candidate ON candidate.summary_id=?5
+         JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=candidate.summary_id
+         JOIN main.resolution_unit_summary_reads publication ON publication.summary_id=candidate.summary_id
+          AND publication.kind='context_publication'
+         WHERE units.unit_id=?1
+           AND source.attested=1 AND source.publication_context IS NOT NULL AND source.content_key=publication.digest
+           AND candidate.unit_key=units.crate_key AND candidate.lang='rust'
+           AND candidate.unit_kind='rust_crate' AND candidate.publication_state='complete'
+           AND candidate.derivation_identity=?6
+           AND candidate.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+           AND ", selected_content_publication_sql!("candidate.summary_id", "units.content_witness"), "
+           AND EXISTS(SELECT 1 FROM main.rust_unit_manifest_bindings binding
+             WHERE binding.workspace_id=?2 AND binding.lang='rust' AND binding.generation=?3
+               AND binding.unit_key=units.crate_key AND binding.eligible=1 AND binding.valid_from<=?4
+               AND (binding.valid_until IS NULL OR ?4<binding.valid_until)
+               AND (binding.manifest_file_version_id IS NULL OR EXISTS(
+                 SELECT 1 FROM main.workspace_file_versions manifest
+                 WHERE manifest.file_version_id=binding.manifest_file_version_id
+                   AND manifest.workspace_id=?2 AND manifest.lang='rust' AND manifest.generation=?3
+                   AND manifest.input_kind='configuration' AND manifest.file_present=1
+                   AND manifest.valid_from<=?4 AND (manifest.valid_until IS NULL OR ?4<manifest.valid_until))))
+           AND (SELECT count(*) FROM main.resolution_unit_summary_reads read
+                WHERE read.summary_id=candidate.summary_id AND read.kind='context_publication')=1
+           AND ",
+        super::rust_crates::derivation::non_conflicted_active_attachment_sql!("candidate.summary_id", "units.crate_key", "?2", "?3", "?4"),
+        " AND ", super::unit_summaries::summary_intact!()
+    );
+
+pub(super) fn stage_exact_carried(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    unit_id: i64,
+    summary_id: Option<i64>,
+    source_frontier: Option<i64>,
+) -> Result<bool> {
+    conn.prepare_cached("INSERT OR REPLACE INTO temp.rust_unit_summary_carried(unit_id,summary_id,topology_digest,selected_unit_id)
+        SELECT unit_id,NULL,COALESCE(content_witness,zeroblob(32)),selected_unit_id
+        FROM temp.rust_unit_summary_units WHERE unit_id=?1 AND selected_unit_id IS NOT NULL")?
+        .execute([unit_id])?;
+    let Some(summary_id) = summary_id else {
+        return Ok(false);
+    };
+    let written = conn
+        .prepare_cached(if source_frontier.is_some() {
+            STAGE_EXACT_CARRIED_SQL_GLOBAL
+        } else {
+            STAGE_EXACT_CARRIED_SQL_LOCAL
+        })?
+        .execute(params![
+            unit_id,
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.get(),
+            snapshot.revision,
+            summary_id,
+            rust_unit_summary_derivation_identity().as_slice(),
+            source_frontier,
+            super::rust_frontier_evidence::producer_identity().as_slice()
+        ])?;
+    crate::profiling::note_with(|| {
+        format!(
+            "rust_summary.exact_carried unit={unit_id} summary={summary_id} source={source_frontier:?} staged={written}"
+        )
+    });
+
+    Ok(written == 1)
+}
 
 const RETAINED_MEMBERS_SQL: &str =
-    "SELECT sources.blob_id, blobs.blob_oid, sources.rel_path, sources.source_kind,
+    "SELECT members.blob_id, blobs.blob_oid, members.rel_path, members.source_role,
        EXISTS(SELECT 1 FROM main.workspace_file_versions AS selected
           WHERE selected.workspace_id = ?2 AND selected.lang = 'rust' AND selected.generation = ?3
-            AND selected.rel_path = sources.rel_path AND selected.blob_oid = blobs.blob_oid
+            AND selected.rel_path = members.rel_path AND selected.blob_oid = blobs.blob_oid
             AND COALESCE(selected.file_present, 1) = 1 AND selected.valid_from <= ?4
-            AND (selected.valid_until IS NULL OR ?4 < selected.valid_until))
-    FROM (SELECT DISTINCT blob_id, rel_path, source_kind
-          FROM main.rust_crate_container_sources WHERE topology_id = ?1) AS sources
-    JOIN main.blobs AS blobs ON blobs.id = sources.blob_id
-    ORDER BY sources.rel_path, sources.source_kind, sources.blob_id";
+            AND (selected.valid_until IS NULL OR ?4 < selected.valid_until)), members.member_ordinal
+    FROM main.resolution_unit_summary_members members
+    LEFT JOIN main.blobs blobs ON blobs.id=members.blob_id
+    WHERE members.summary_id=?1 ORDER BY members.member_ordinal";
 
 const RETAINED_INACTIVE_INPUT_FILES_SQL: &str =
-    "SELECT files.rel_path, files.blob_id, COALESCE(blobs.blob_oid, selected.blob_oid)
-    FROM (SELECT DISTINCT rel_path, blob_id FROM main.rust_crate_inactive_placements
-          WHERE topology_id = ?1) AS files
-    LEFT JOIN main.blobs AS blobs ON blobs.id = files.blob_id
-    LEFT JOIN main.workspace_file_versions AS selected
-      ON selected.workspace_id = ?2 AND selected.lang = 'rust' AND selected.generation = ?3
-     AND selected.rel_path = files.rel_path AND selected.valid_from <= ?4
-     AND (selected.valid_until IS NULL OR ?4 < selected.valid_until)
+    "SELECT files.rel_path, blobs.id, selected.blob_oid, files.input_value_kind, files.input_value
+    FROM main.resolution_unit_summary_input_files files
+    LEFT JOIN main.workspace_file_versions selected
+      ON selected.workspace_id=?2 AND selected.lang='rust' AND selected.generation=?3
+     AND selected.rel_path=files.rel_path AND COALESCE(selected.file_present,1)=1
+     AND selected.valid_from<=?4 AND (selected.valid_until IS NULL OR ?4<selected.valid_until)
+    LEFT JOIN main.blobs blobs ON blobs.blob_oid=selected.blob_oid AND blobs.lang='rust'
+      AND blobs.parse_variant=x''
+    WHERE files.summary_id=?1 AND files.source_role='inactive_source'
     ORDER BY files.rel_path";
 
-const RETAINED_DEPENDENCIES_SQL: &str = "SELECT dependencies.extern_name, dependencies.boundary,
-       dependencies.dependency_crate_key, dependencies.dependency_kind,
-       child.unit_id, COALESCE(target.crate_name, dependencies.extern_name)
-    FROM main.rust_crate_dependencies AS dependencies
-    LEFT JOIN temp.rust_unit_summary_units AS child
-      ON child.crate_key = dependencies.dependency_crate_key
-    LEFT JOIN main.rust_crate_topologies AS target ON target.topology_id = child.topology_id
-    WHERE dependencies.topology_id = ?1
-    ORDER BY dependencies.extern_name";
-
-/// Read the attached topology inputs for a verified reuse turn.
+/// Reconstruct retained inputs only from the exact carried publication.
 pub(super) fn retained_reuse_inputs(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     unit_id: i64,
+    source_frontier: Option<i64>,
 ) -> Result<UnitInputs> {
-    let (topology_id, unit_key, label, topology_digest): (i64, Vec<u8>, String, Vec<u8>) = conn
-        .prepare_cached(RETAINED_UNIT_SQL)?
-        .query_row([unit_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?;
-    legacy_inputs(
-        conn,
-        snapshot,
-        unit_id,
-        topology_id,
-        digest_from_row(unit_key)?,
-        label,
-        &topology_digest,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn legacy_inputs(
-    conn: &Connection,
-    snapshot: &WorkspaceSnapshotId,
-    unit_id: i64,
-    topology_id: i64,
-    unit_key: [u8; 32],
-    label: String,
-    topology_digest: &[u8],
-) -> Result<UnitInputs> {
+    type RetainedUnitRow = (i64, Vec<u8>, String, Vec<u8>);
+    let retained: Option<RetainedUnitRow> = conn
+        .prepare_cached(if source_frontier.is_some() {
+            RETAINED_UNIT_SQL_GLOBAL
+        } else {
+            RETAINED_UNIT_SQL_LOCAL
+        })?
+        .query_row(
+            params![
+                unit_id,
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.get(),
+                snapshot.revision,
+                rust_unit_summary_derivation_identity().as_slice(),
+                source_frontier,
+                super::rust_frontier_evidence::producer_identity().as_slice()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((summary_id, unit_key, label, topology_digest)) = retained else {
+        return Err(StoreError::stale_resolution(
+            "carried Rust summary unavailable for input reuse",
+        ));
+    };
+    let unit_key = digest_from_row(unit_key)?;
     let mut members = Vec::new();
     {
         let mut statement = conn.prepare_cached(RETAINED_MEMBERS_SQL)?;
         let mut rows = statement.query(params![
-            topology_id,
+            summary_id,
             snapshot.workspace_id.as_str(),
             snapshot.generation.get(),
-            snapshot.revision,
+            snapshot.revision
         ])?;
         while let Some(row) = rows.next()? {
-            let rel_path = row.get::<_, String>(2)?;
-            if !row.get::<_, bool>(4)? {
+            let rel_path: String = row.get(2)?;
+            if row.get::<_, i64>(5)? != members.len() as i64 {
+                return Err(StoreError::stale_resolution(format!(
+                    "{label}: retained member ordinals are incomplete"
+                )));
+            }
+            let blob_id: Option<i64> = row.get(0)?;
+            let blob_oid: Option<String> = row.get(1)?;
+            let (Some(blob_id), Some(blob_oid), true) = (blob_id, blob_oid, row.get::<_, bool>(4)?)
+            else {
                 return Err(StoreError::stale_resolution(format!(
                     "{label}: retained Rust member {rel_path} changed before summary reuse"
                 )));
-            }
+            };
             members.push(UnitMember {
-                blob_id: row.get(0)?,
-                blob_oid: row.get(1)?,
+                blob_id,
+                blob_oid,
                 rel_path,
                 source_role: row.get(3)?,
             });
         }
     }
-
     let mut input_files: Vec<UnitInputFile> = Vec::new();
     {
         let mut statement = conn.prepare_cached(RETAINED_INACTIVE_INPUT_FILES_SQL)?;
         let mut rows = statement.query(params![
-            topology_id,
+            summary_id,
             snapshot.workspace_id.as_str(),
             snapshot.generation.get(),
             snapshot.revision
@@ -4274,13 +4232,11 @@ fn legacy_inputs(
         while let Some(row) = rows.next()? {
             let rel_path: String = row.get(0)?;
             let blob_id: Option<i64> = row.get(1)?;
-            let oid: String = row.get(2)?;
-            assert!(
-                input_files
-                    .last()
-                    .is_none_or(|last| last.rel_path != rel_path),
-                "{label}: inactive file {rel_path} has more than one blob"
-            );
+            let Some(oid) = row.get::<_, Option<String>>(2)? else {
+                return Err(StoreError::stale_resolution(format!(
+                    "{label}: inactive input {rel_path} unavailable"
+                )));
+            };
             let value = match blob_id {
                 Some(blob_id) => match member_input_for_derivation(conn, "rust", blob_id, &oid)? {
                     MemberInput::Surface(fingerprint) => InputFileValue::Fingerprint(fingerprint),
@@ -4288,6 +4244,13 @@ fn legacy_inputs(
                 },
                 None => InputFileValue::NoFactsOid(oid),
             };
+            let recorded_kind: Option<String> = row.get(3)?;
+            let recorded_value: rusqlite::types::Value = row.get(4)?;
+            if recorded_kind.as_deref() != Some(value.kind()) || recorded_value != value.stored() {
+                return Err(StoreError::stale_resolution(format!(
+                    "{label}: inactive input {rel_path} changed before reuse"
+                )));
+            }
             input_files.push(UnitInputFile {
                 role: UnitSummaryInputRole::InactiveSource,
                 rel_path,
@@ -4323,7 +4286,6 @@ fn legacy_inputs(
         conn,
         snapshot,
         &unit_key,
-        topology_id,
         &mut input_files,
     )?);
     input_files.sort_by(|left, right| {
@@ -4343,80 +4305,91 @@ fn legacy_inputs(
     let mut dependencies = Vec::new();
     let mut dependency_names = Vec::new();
     {
-        let mut statement = conn.prepare_cached(RETAINED_DEPENDENCIES_SQL)?;
-        let mut rows = statement.query([topology_id])?;
+        let mut statement = conn.prepare_cached(
+            "SELECT dependency.dependency_unit_key,dependency.boundary,dependency.provenance,
+                    names.role,names.name,child.unit_id,context.crate_name
+             FROM main.resolution_unit_summary_dependencies dependency
+             JOIN main.resolution_unit_summary_dependency_names names
+               USING(summary_id,dependency_ordinal)
+             LEFT JOIN temp.rust_unit_summary_units child ON child.crate_key=dependency.dependency_unit_key
+             LEFT JOIN temp.rust_unit_summary_carried child_carried ON child_carried.unit_id=child.unit_id
+             LEFT JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=child_carried.summary_id
+             WHERE dependency.summary_id=?1 ORDER BY names.name,names.role")?;
+        let mut rows = statement.query([summary_id])?;
         while let Some(row) = rows.next()? {
-            let extern_name: String = row.get(0)?;
+            let key = digest_from_row(row.get(0)?)?;
             let boundary: String = row.get(1)?;
-            let crate_key: Option<Vec<u8>> = row.get(2)?;
-            let dependency_kind: String = row.get(3)?;
-            let dependency_unit_id: Option<i64> = row.get(4)?;
-            let dependency_label: String = row.get(5)?;
-            let (key, unit_id, boundary, provenance, external_digest) = match (
-                boundary.as_str(),
-                crate_key,
-            ) {
-                ("workspace", Some(key)) => (
-                    digest_from_row(key)?,
-                    dependency_unit_id,
-                    "workspace",
-                    None,
-                    None,
+            let provenance: Option<String> = row.get(2)?;
+            let role: String = row.get(3)?;
+            let name: String = row.get(4)?;
+            let child_id: Option<i64> = row.get(5)?;
+            let child_name: Option<String> = row.get(6)?;
+            let (boundary, external_digest) = match boundary.as_str() {
+                "workspace" => ("workspace", None),
+                "external" => (
+                    "external",
+                    Some(external_dependency_digest(&name, &role, &producer_epoch)),
                 ),
-                ("external", None) => {
-                    let key = external_unit_key(&extern_name);
-                    let provenance = format!("cargo-external:{extern_name}:{dependency_kind}");
-                    let digest =
-                        external_dependency_digest(&extern_name, &dependency_kind, &producer_epoch);
-                    (key, None, "external", Some(provenance), Some(digest))
-                }
-                ("std", None) => {
-                    let key = standard_unit_key(&extern_name);
-                    let provenance = format!("rust-standard:{extern_name}:{dependency_kind}");
-                    let digest = standard_dependency_digest(&extern_name, &producer_epoch);
-                    (key, None, "standard", Some(provenance), Some(digest))
-                }
-                other => {
-                    return Err(StoreError::corrupt(format!(
-                        "{label}: invalid Rust dependency row {other:?} for {extern_name:?}/{dependency_kind:?}"
+                "standard" => (
+                    "standard",
+                    Some(standard_dependency_digest(&name, &producer_epoch)),
+                ),
+                _ => {
+                    return Err(StoreError::stale_resolution(format!(
+                        "{label}: invalid retained dependency boundary"
                     )));
                 }
             };
             dependency_names.push(super::unit_summaries::UnitDependencyName {
-                role: dependency_kind,
-                name: extern_name,
+                role,
+                name: name.clone(),
                 unit_key: Some(key),
             });
             dependencies.push(UnitDependency {
                 unit_key: key,
-                unit_id,
-                label: format!("Rust dependency {dependency_label}"),
+                unit_id: child_id,
+                label: format!("Rust dependency {}", child_name.as_deref().unwrap_or(&name)),
                 boundary,
                 provenance,
                 external_digest,
             });
         }
     }
-    let member_ordinals = super::unit_summaries::member_ordinals(&members);
-    let mut placements = Vec::new();
     let mut containers = Vec::new();
-    let mut statement = conn.prepare_cached("SELECT container_path, parent_container_path, rel_path, source_kind, scope_ordinal, blob_id FROM rust_crate_container_sources WHERE topology_id=?1 ORDER BY container_path, rel_path, source_kind")?;
-    let mut rows = statement.query([topology_id])?;
+    let mut statement = conn.prepare_cached("SELECT container_path,parent_container_path FROM main.resolution_unit_summary_containers WHERE summary_id=?1 ORDER BY container_path")?;
+    let mut rows = statement.query([summary_id])?;
     while let Some(row) = rows.next()? {
-        let path: String = row.get(0)?;
-        let parent: Option<String> = row.get(1)?;
-        let rel_path: String = row.get(2)?;
-        let role: String = row.get(3)?;
-        let path = if path == "crate" { String::new() } else { path };
         containers.push(super::unit_summaries::UnitContainer {
-            path: path.clone(),
-            parent_path: parent.map(|path| if path == "crate" { String::new() } else { path }),
+            path: row.get(0)?,
+            parent_path: row.get(1)?,
         });
+    }
+    let mut placements = Vec::new();
+    let mut statement = conn.prepare_cached(
+        "SELECT placement.container_path,placement.member_ordinal,placement.scope_surface_ordinal, ids.dense_id
+         FROM main.resolution_unit_summary_placements placement
+         JOIN main.resolution_unit_summary_members member USING(summary_id,member_ordinal)
+         LEFT JOIN main.surface_sets sets ON sets.blob_id=member.blob_id AND sets.list_digest=?2
+         LEFT JOIN main.surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=7
+           AND ids.surface_ordinal=placement.scope_surface_ordinal
+         WHERE placement.summary_id=?1 ORDER BY placement.container_path,placement.member_ordinal")?;
+    let mut rows = statement.query(params![
+        summary_id,
+        super::surface_relations::surface_list_digest("rust")
+    ])?;
+    while let Some(row) = rows.next()? {
+        let surface: Option<i64> = row.get(2)?;
+        let dense: Option<i64> = row.get(3)?;
+        if surface.is_some() && dense.is_none() {
+            return Err(StoreError::stale_resolution(format!(
+                "{label}: retained placement coordinate unavailable"
+            )));
+        }
         placements.push(super::unit_summaries::UnitPlacement {
-            container_path: path,
-            member_ordinal: member_ordinals
-                [&(row.get::<_, i64>(5)?, rel_path.as_str(), role.as_str())],
-            scope_ordinal: row.get::<_, Option<i64>>(4)?.map(UnitCoordinate::Dense),
+            container_path: row.get(0)?,
+            member_ordinal: usize::try_from(row.get::<_, i64>(1)?)
+                .map_err(|_| StoreError::stale_resolution("invalid retained member ordinal"))?,
+            scope_ordinal: dense.map(UnitCoordinate::Dense),
         });
     }
     Ok(UnitInputs {
@@ -4433,6 +4406,30 @@ fn legacy_inputs(
     })
 }
 
+pub(super) const RUST_LIVE_SUMMARY_SQL: &str = concat!("SELECT versions.summary_id, summaries.interface_digest
+ FROM temp.rust_unit_summary_units AS selected
+ JOIN temp.rust_unit_summary_carried AS carried ON carried.unit_id=selected.unit_id
+   AND carried.selected_unit_id=selected.selected_unit_id AND carried.summary_id IS NOT NULL
+ JOIN main.rust_resolution_unit_summary_versions AS rv
+   ON rv.workspace_id=?1 AND rv.lang='rust' AND rv.generation=?2
+  AND rv.unit_key=selected.crate_key
+ JOIN main.resolution_unit_summary_versions AS versions
+   ON versions.workspace_id=rv.workspace_id AND versions.lang=rv.lang
+  AND versions.generation=rv.generation AND versions.unit_key=rv.unit_key
+  AND versions.profile_digest=rv.profile_digest AND versions.valid_from=rv.valid_from
+  AND versions.summary_id=rv.summary_id
+ JOIN main.resolution_unit_summaries AS summaries ON summaries.summary_id=versions.summary_id
+ WHERE selected.crate_key=?3 AND selected.pending=0
+   AND versions.summary_id=carried.summary_id
+   AND versions.profile_digest=zeroblob(32)
+   AND versions.valid_from<=?4 AND (versions.valid_until IS NULL OR ?4<versions.valid_until)
+   AND summaries.publication_state='complete'
+   AND (summaries.lang<>'rust' OR EXISTS(SELECT 1 FROM rust_resolution_unit_summary_walk_state WHERE summary_id=summaries.summary_id))
+   AND summaries.producer_epoch=?5 AND summaries.derivation_identity=?6
+   AND ", super::rust_crates::derivation::non_conflicted_active_attachment_sql!(
+        "rv.summary_id", "selected.crate_key", "?1", "?2", "?4"), "
+ ORDER BY versions.valid_from DESC LIMIT 1");
+
 impl UnitSummaryLanguage for RustUnitSummaries {
     fn lang(&self) -> &'static str {
         "rust"
@@ -4444,6 +4441,31 @@ impl UnitSummaryLanguage for RustUnitSummaries {
 
     fn derivation_identity(&self) -> [u8; 32] {
         rust_unit_summary_derivation_identity()
+    }
+
+    /// A Rust provider is available only through the exact summary carried by
+    /// this pass. A missing or NULL slot never falls back to an older version.
+    fn dependency_live_summary(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        producer_epoch: &str,
+        unit_key: &[u8; 32],
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        Ok(conn
+            .prepare_cached(RUST_LIVE_SUMMARY_SQL)?
+            .query_row(
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.get(),
+                    unit_key.as_slice(),
+                    snapshot.revision,
+                    producer_epoch,
+                    self.derivation_identity()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     fn retire_unsettled_on_cancel(&self) -> bool {
@@ -4562,6 +4584,7 @@ impl UnitSummaryLanguage for RustUnitSummaries {
             "rust_unit_summary_units",
             "rust_unit_summary_inventory_edges",
             "rust_unit_summary_carried",
+            "rust_unit_summary_scheduler_slots",
             "rust_unit_summary_dirty",
             "rust_unit_summary_pass_reads",
             "rust_unit_summary_proven_owners",
@@ -4592,11 +4615,9 @@ impl UnitSummaryLanguage for RustUnitSummaries {
         snapshot: &WorkspaceSnapshotId,
         unit_id: i64,
     ) -> Result<UnitInputs> {
-        let (topology_id, unit_key, label, topology_digest): (i64, Vec<u8>, String, Vec<u8>) = conn
+        let (unit_key, label, topology_digest): (Vec<u8>, String, Vec<u8>) = conn
             .prepare_cached(&staged::sql(UNIT_SQL))?
-            .query_row([unit_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?;
+            .query_row([unit_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         let unit_key = digest_from_row(unit_key)?;
         #[cfg(any(test, feature = "test-support"))]
         staged::note_input_assembly(&label);
@@ -4650,7 +4671,6 @@ impl UnitSummaryLanguage for RustUnitSummaries {
             conn,
             snapshot,
             &unit_key,
-            topology_id,
             &mut input_files,
         )?);
         input_files.sort_by(|left, right| {
@@ -4773,32 +4793,53 @@ impl UnitSummaryLanguage for RustUnitSummaries {
         _producer_epoch: &str,
         reader: &mut ForeignReader<'_>,
     ) -> Result<UnitOutputs> {
-        let (topology_id,inventory_complete,public_surface_digest):(i64,bool,Vec<u8>)=conn
-            .prepare_cached(&staged::sql("SELECT units.topology_id,context.inventory_complete,context.public_surface_digest FROM temp.rust_unit_summary_units units JOIN $stage.context context ON context.unit_key=units.crate_key WHERE units.unit_id=?1"))?
-            .query_row([unit.unit_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+        let (pass_unit_id,inventory_complete,public_surface_digest,broad_complete):(i64,bool,Vec<u8>,bool)=conn
+            .prepare_cached(&staged::sql("SELECT units.selected_unit_id,context.inventory_complete,context.public_surface_digest,context.broad_complete FROM temp.rust_unit_summary_units units JOIN $stage.context context ON context.unit_key=units.crate_key WHERE units.unit_id=?1"))?
+            .query_row([unit.unit_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
         let public_surface_digest = digest_from_row(public_surface_digest)?;
         let topology_reads = reader.take_topology_reads().ok_or_else(|| StoreError::corrupt(format!(
-            "Rust topology {topology_id} has no transient foreign-read witness; re-derive topology before publishing its summary"
+            "Rust topology {pass_unit_id} has no transient foreign-read witness; re-derive topology before publishing its summary"
         )))?;
         replay_topology_reads(conn, reader, &topology_reads)?;
 
-        let mut has_incomplete_gap = false;
+        let mut completeness = UnitCompleteness::default();
+        if !inventory_complete {
+            completeness
+                .0
+                .insert(UnitIncompletenessReason::InventoryIncomplete);
+        }
         {
             let mut statement = conn.prepare_cached(&staged::with_gaps(GAPS_SQL))?;
             let mut rows = statement.query(params![unit.unit_id, unit.unit_key.as_slice()])?;
             while let Some(row) = rows.next()? {
                 let kind: String = row.get(0)?;
                 let kind = rust_gap_kind(&kind)?;
-                has_incomplete_gap |= rust_gap_kind_is_incomplete(kind);
+                if let Some(reason) = incomplete_gap_reason(kind) {
+                    completeness.0.insert(UnitIncompletenessReason::Gap(reason));
+                }
             }
         }
-        has_incomplete_gap |= dependencies.iter().any(|dependency| !dependency.available);
+        let unavailable = dependencies.iter().any(|dependency| !dependency.available);
+        if unavailable {
+            completeness
+                .0
+                .insert(UnitIncompletenessReason::DependencyUnavailable(
+                    DependencyUnavailability::Unsettled,
+                ));
+        }
 
         let dependency_ordinals = super::unit_summaries::dependency_ordinals(dependencies);
         let mut walk = export_walk::ExportWalk::default();
         let dependency_keys_by_extern = super::unit_summaries::dependency_keys_by_name(unit);
+        let (budget, cancellation) = reader.product_context().cloned().ok_or_else(|| {
+            StoreError::corrupt("Rust summary derivation has no product spool owner")
+        })?;
+        let mut spool = staged::SummarySpool::new(conn, &budget, &cancellation, &unit.label);
 
         let mut exports = Vec::new();
+        let mut resolved_identities: HashMap<String, HashMap<String, (i64, [u8; 32])>> =
+            HashMap::new();
+        let mut declaration_names = HashSet::new();
         // Identity, namespace, declaration blob and declaration site.
         type ExportKey = (i64, String, UnitExportTarget);
         // Identity digest, origin, alias dependency ordinal, alias digest and
@@ -4806,168 +4847,366 @@ impl UnitSummaryLanguage for RustUnitSummaries {
         type ExportSignature = ([u8; 32], &'static str, Option<usize>, Option<[u8; 32]>);
         let mut export_keys: HashMap<ExportKey, (ExportSignature, usize)> = HashMap::new();
         {
+            use rusqlite::types::Value;
             let mut statement = conn.prepare_cached(&staged::sql(EXPORTS_SQL))?;
             let mut rows = statement.query([unit.unit_key.as_slice()])?;
-            while let Some(row) = rows.next()? {
-                let module_path: String = row.get(0)?;
-                let namespace: String = row.get(1)?;
-                let name: String = row.get(2)?;
-                let rust_origin: String = row.get(3)?;
-                let target_unit_key = digest_from_row(row.get(7)?)?;
-                let export_target = if target_unit_key == unit.unit_key {
-                    let blob: i64 = row.get(4)?;
-                    let site: i64 = row.get(5)?;
-                    let semantic_key: i64 = row.get::<_, Option<i64>>(6)?.ok_or_else(|| {
-                        StoreError::corrupt(format!("{}: own public export {module_path}::{name} lacks a definition semantic site at blob {blob} site {site}", unit.label))
-                    })?;
-                    UnitExportTarget::Own {
-                        blob,
-                        site: UnitCoordinate::Dense(site),
-                        semantic_key: UnitCoordinate::Dense(semantic_key),
-                    }
-                } else {
-                    UnitExportTarget::Foreign {
-                        unit_key: target_unit_key,
-                        module_path: row.get(8)?,
-                        kind: row.get(10)?,
-                        namespace: namespace.clone(),
-                        name: row.get(9)?,
-                        origin: "declaration".to_owned(),
-                        occurrences: row.get(11)?,
-                    }
+            // The iterator emits only resolved re-export child rows. It also
+            // builds the public shared exports while visiting the same staged
+            // rows, so each re-export's foreign walk runs exactly once.
+            spool.append("summary_reexports", std::iter::from_fn(|| loop {
+                let row = match rows.next() {
+                    Ok(Some(row)) => row,
+                    Ok(None) => return None,
+                    Err(error) => return Some(Err(error.into())),
                 };
-                let (identity_id, identity_digest) = identity_for_name(conn, &namespace, &name)?
-                    .ok_or_else(|| {
-                        StoreError::corrupt(format!(
-                            "{}: public export {module_path}::{name} has no Rust name identity",
-                            unit.label
-                        ))
-                    })?;
-                let (origin, alias_dependency_ordinal, alias_identity_id, alias_identity_digest) =
-                    if rust_origin == "declaration" {
-                        ("declaration", None, None, None)
+                let result = (|| -> Result<Option<Vec<Value>>> {
+                    let module_path: String = row.get(0)?;
+                    let namespace: String = row.get(1)?;
+                    let name: String = row.get(2)?;
+                    let rust_origin: String = row.get(3)?;
+                    let visibility: String = row.get(12)?;
+                    let target_unit_key = digest_from_row(row.get(7)?)?;
+                    // The existing child writer validates name identities for
+                    // every exported row, including non-public ones.
+                    let (identity_id, identity_digest) = if let Some(identity) = resolved_identities
+                        .get(&namespace).and_then(|names| names.get(&name)).copied() {
+                        identity
+                    } else {
+                        let identity = identity_for_name(conn, &namespace, &name)?
+                            .ok_or_else(|| StoreError::corrupt(format!(
+                                "{}: Rust summary export {module_path}::{namespace}:{name} has no identity", unit.label
+                            )))?;
+                        resolved_identities.entry(namespace.clone()).or_default().insert(name.clone(), identity);
+                        identity
+                    };
+                    let target = if rust_origin == "declaration" {
+                        declaration_names.insert((namespace.clone(), name.clone()));
+                        None
                     } else {
                         let target = walk.export_target(
-                            conn,
-                            reader,
-                            unit.unit_key,
-                            topology_id,
-                            &namespace,
-                            (digest_from_row(row.get(7)?)?, row.get(8)?, row.get(9)?),
-                            &dependency_ordinals,
+                            conn, reader, unit.unit_key, &namespace,
+                            (target_unit_key, row.get(8)?, row.get(9)?), &dependency_ordinals,
                         )?;
-                        let Some(target) = target else {
-                            has_incomplete_gap = true;
-                            continue;
-                        };
-                        (
-                            "reexport",
-                            target.dependency_ordinal,
-                            Some(target.identity.identity_id),
-                            Some(target.identity.identity_digest),
-                        )
+                        if target.is_none() {
+                            if visibility == "public" {
+                                completeness.0.insert(UnitIncompletenessReason::ExportWalkFailed);
+                            }
+                            return Ok(None);
+                        }
+                        target
                     };
-                let (origin, alias_dependency_ordinal, alias_identity_id, alias_identity_digest) =
-                    if origin == "reexport"
-                        && alias_dependency_ordinal.is_none()
-                        && alias_identity_id == Some(identity_id)
-                    {
-                        // `pub use` can expose a declaration under its existing
-                        // identity inside this crate. The shared key is declaration
-                        // based, so retain the direct declaration instead of a
-                        // self-alias that carries no additional lookup information.
-                        ("declaration", None, None, None)
+                    let spooled = if let Some(target) = target.as_ref() {
+                        Some(vec![
+                            Value::Text(module_path.clone()), Value::Text(namespace.clone()),
+                            Value::Text(name.clone()), Value::Integer(identity_id),
+                            Value::Text(visibility.clone()), Value::Text(rust_origin.clone()),
+                            row.get::<_, Option<String>>(13)?
+                                .map(Value::Text).unwrap_or(Value::Null),
+                            target.dependency_ordinal.map(|n| Value::Integer(n as i64)).unwrap_or(Value::Null),
+                            Value::Blob(target.target_unit_key.to_vec()),
+                            Value::Integer(target.identity.identity_id),
+                            Value::Text(target.target_module_path.clone()),
+                            Value::Text(target.target_name.clone()),
+                            Value::Text(row.get::<_, String>(14)?),
+                            Value::Integer(row.get::<_, i64>(11)?),
+                        ])
                     } else {
-                        (
-                            origin,
-                            alias_dependency_ordinal,
-                            alias_identity_id,
-                            alias_identity_digest,
-                        )
+                        None
                     };
-                let export_key = (identity_id, namespace.clone(), export_target.clone());
-                let export_signature = (
-                    identity_digest,
-                    origin,
-                    alias_dependency_ordinal,
-                    alias_identity_digest,
-                );
-                let export = UnitExport {
-                    target: export_target,
-                    identity_id,
-                    identity_digest,
-                    namespace: namespace.clone(),
-                    visibility: "exported",
-                    origin,
-                    alias_dependency_ordinal,
-                    alias_identity_id,
-                    alias_identity_digest,
-                };
-                if let Some((previous, index)) = export_keys.get(&export_key).copied() {
-                    if previous == export_signature {
-                        continue;
+                    if visibility != "public" {
+                        return Ok(spooled);
                     }
-                    if previous.1 == "reexport"
-                        && origin == "reexport"
-                        && previous.0 == export_signature.0
-                        && previous.3 == export_signature.3
-                    {
-                        // One declaration can be reached through two dependency
-                        // routes. Keep a deterministic representative, like the
-                        // equivalent enum exports normalized in f19adadba7.
-                        if alias_dependency_ordinal < previous.2 {
+                    let export_target = if target_unit_key == unit.unit_key {
+                        let blob: i64 = row.get(4)?;
+                        let site: i64 = row.get(5)?;
+                        let semantic_key: i64 = row.get::<_, Option<i64>>(6)?.ok_or_else(|| {
+                            StoreError::corrupt(format!("{}: own public export {module_path}::{name} lacks a definition semantic site at blob {blob} site {site}", unit.label))
+                        })?;
+                        UnitExportTarget::Own {
+                            blob,
+                            site: UnitCoordinate::Dense(site),
+                            semantic_key: UnitCoordinate::Dense(semantic_key),
+                        }
+                    } else {
+                        UnitExportTarget::Foreign {
+                            unit_key: target_unit_key,
+                            module_path: row.get(8)?,
+                            kind: row.get(10)?,
+                            namespace: namespace.clone(),
+                            name: row.get(9)?,
+                            origin: "declaration".to_owned(),
+                            occurrences: row.get(11)?,
+                        }
+                    };
+                    let (origin, alias_dependency_ordinal, alias_identity_id, alias_identity_digest) =
+                        if let Some(target) = target {
+                            ("reexport", target.dependency_ordinal, Some(target.identity.identity_id), Some(target.identity.identity_digest))
+                        } else {
+                            ("declaration", None, None, None)
+                        };
+                    let (origin, alias_dependency_ordinal, alias_identity_id, alias_identity_digest) =
+                        if origin == "reexport" && alias_dependency_ordinal.is_none()
+                            && alias_identity_id == Some(identity_id)
+                        {
+                            ("declaration", None, None, None)
+                        } else {
+                            (origin, alias_dependency_ordinal, alias_identity_id, alias_identity_digest)
+                        };
+                    let export_key = (identity_id, namespace.clone(), export_target.clone());
+                    let export_signature = (identity_digest, origin, alias_dependency_ordinal, alias_identity_digest);
+                    let export = UnitExport {
+                        target: export_target,
+                        identity_id,
+                        identity_digest,
+                        namespace: namespace.clone(),
+                        visibility: "exported",
+                        origin,
+                        alias_dependency_ordinal,
+                        alias_identity_id,
+                        alias_identity_digest,
+                    };
+                    if let Some((previous, index)) = export_keys.get(&export_key).copied() {
+                        if previous == export_signature {
+                            return Ok(spooled);
+                        }
+                        if previous.1 == "reexport" && origin == "reexport"
+                            && previous.0 == export_signature.0 && previous.3 == export_signature.3
+                        {
+                            if alias_dependency_ordinal < previous.2 {
+                                exports[index] = export;
+                                export_keys.insert(export_key, (export_signature, index));
+                            }
+                        } else if previous.1 == "declaration" && origin == "reexport" {
                             exports[index] = export;
                             export_keys.insert(export_key, (export_signature, index));
+                        } else if previous.1 == "reexport" && origin == "declaration" {
+                            return Ok(spooled);
+                        } else {
+                            return Err(StoreError::corrupt(format!(
+                                "{}: Rust export {module_path}::{namespace}:{name} collides at target {export_key:?} with different identity or re-export target: previous={previous:?}, current={export_signature:?}", unit.label
+                            )));
                         }
-                    } else if previous.1 == "declaration" && origin == "reexport" {
-                        exports[index] = export;
-                        export_keys.insert(export_key, (export_signature, index));
-                    } else if previous.1 == "reexport" && origin == "declaration" {
-                        continue;
                     } else {
-                        return Err(StoreError::corrupt(format!(
-                            "{}: Rust export {module_path}::{namespace}:{name} collides at target {export_key:?} with different identity or re-export target: previous={previous:?}, current={export_signature:?}",
-                            unit.label
-                        )));
+                        let index = exports.len();
+                        exports.push(export);
+                        export_keys.insert(export_key, (export_signature, index));
                     }
-                } else {
-                    let index = exports.len();
-                    exports.push(export);
-                    export_keys.insert(export_key, (export_signature, index));
+                    Ok(spooled)
+                })();
+                match result {
+                    Ok(Some(row)) => return Some(Ok(row)),
+                    Ok(None) => continue,
+                    Err(error) => return Some(Err(error)),
                 }
-            }
+            }))?;
         }
+
+        spool.append(
+            "summary_identities",
+            declaration_names.into_iter().map(|(namespace, name)| {
+                let identity = resolved_identities[&namespace][&name].0;
+                Ok(vec![
+                    rusqlite::types::Value::Text(namespace.clone()),
+                    rusqlite::types::Value::Text(name),
+                    rusqlite::types::Value::Integer(identity),
+                ])
+            }),
+        )?;
+        drop(resolved_identities);
+        let mut identities = RustSummaryIdentities::new();
+        spool.visit_pending("summary_identities", 0, |rows, _| {
+            collect_summary_identities(&mut identities, rows);
+            Ok(())
+        })?;
 
         let imports = self.imports(
             conn,
-            topology_id,
+            pass_unit_id,
             unit,
             &dependency_ordinals,
             &dependency_keys_by_extern,
         )?;
-        has_incomplete_gap |= imports.iter().any(|import| import.state == "unresolved");
-        let complete = inventory_complete && !has_incomplete_gap;
-        let outputs = UnitOutputs {
+        let unresolved_import = imports.iter().any(|import| import.state == "unresolved");
+        if unresolved_import {
+            completeness
+                .0
+                .insert(UnitIncompletenessReason::UnresolvedImport);
+        }
+        let complete = completeness.is_complete();
+        let mut evidence = UnitAttemptEvidence::default();
+        if !broad_complete {
+            evidence.operational = true;
+            evidence.causes.push("broad_incomplete");
+        }
+        if unavailable {
+            evidence.operational = true;
+            evidence.causes.push("dependency_unavailable");
+        }
+        let mut outputs = UnitOutputs {
             exports,
             imports,
             gaps: Vec::new(),
             complete,
+            rust_attestation: Some((completeness, evidence)),
             // Reuse the topology's producer digest so summary cutoff follows the same surface algorithm.
             public_surface_digest: Some(public_surface_digest),
+            derived_rows: None,
         };
+        let closure_inputs = rust_closure_staged_inputs(conn, unit, &identities)?;
+        let (unresolved_globs, foreign_globs) = derive_rust_globs(
+            conn,
+            unit,
+            dependencies,
+            reader,
+            &closure_inputs.module_kinds,
+            &cancellation,
+            &mut spool,
+        )?;
+        staged::walk::derive_gaps(conn, unit, &foreign_globs, &mut spool)?;
+        derive_rust_trait_endpoints(conn, unit, dependencies, reader, &identities, &mut spool)?;
+
+        derive_rust_effective_bindings(
+            conn,
+            unit,
+            reader,
+            closure_inputs,
+            unresolved_globs,
+            &mut spool,
+        )?;
+        let products = spool.finish()?;
+        outputs.derived_rows = Some(super::unit_summaries::UnitDerivedRows::new(
+            std::sync::Mutex::new(RustSummaryDerivedRows {
+                products,
+                #[cfg(any(test, feature = "test-support"))]
+                foreign_glob_provider_ids: foreign_globs.iter().filter_map(|(_, id)| *id).collect(),
+                // The writer replays the derived products.
+            }),
+        ));
         Ok(outputs)
     }
 
     fn write_language_rows(
         &self,
         conn: &Connection,
-        snapshot: &WorkspaceSnapshotId,
+        _snapshot: &WorkspaceSnapshotId,
         unit: &UnitInputs,
         dependencies: &[ConsumedDependency],
         summary_id: i64,
+        outputs: &UnitOutputs,
         reader: &mut ForeignReader<'_>,
     ) -> Result<usize> {
-        write_rust_summary_rows(conn, snapshot, unit, dependencies, summary_id, reader)
+        let cancellation = reader
+            .product_context()
+            .ok_or_else(|| {
+                StoreError::corrupt("Rust summary publication has no product spool owner")
+            })?
+            .1
+            .clone();
+        let products = outputs
+            .derived_rows
+            .as_ref()
+            .expect("Rust summary derivation owns its output rows")
+            .get::<std::sync::Mutex<RustSummaryDerivedRows>>()
+            .expect("Rust summary derivation owns a Rust product spool")
+            .lock()
+            .expect("Rust summary output spool lock");
+        #[cfg(any(test, feature = "test-support"))]
+        type PoisonGapCapture = (Vec<Vec<String>>, [u8; 32], [u8; 32]);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(counter) = staged::poison::poison_test_counter(conn) {
+            for &provider in &products.foreign_glob_provider_ids {
+                let applicable: bool = conn
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM rust_resolution_unit_summary_gaps WHERE summary_id=?1 AND gap_kind='conditional_binding') AND EXISTS(SELECT 1 FROM rust_resolution_unit_summary_container_attributes WHERE summary_id=?1)",
+                    )?
+                    .query_row([provider], |row| row.get(0))?;
+                if !applicable {
+                    continue;
+                }
+                let budget = reader
+                    .product_context()
+                    .expect("Rust spool budget")
+                    .0
+                    .owner
+                    .clone();
+                let capture = |conn: &Connection| -> Result<PoisonGapCapture> {
+                    let mut all = Vec::new();
+                    for table in [
+                        "rust_resolution_unit_summary_gaps",
+                        "rust_resolution_unit_summary_gap_references",
+                        "rust_summary_inventory_decisions",
+                    ] {
+                        let mut stmt =
+                            conn.prepare(&format!("SELECT * FROM {table} WHERE summary_id=?1"))?;
+                        let width = stmt.column_count();
+                        let mut rows = stmt.query([summary_id])?;
+                        let mut values = Vec::new();
+                        while let Some(row) = rows.next()? {
+                            let cells = (0..width)
+                                .map(|i| {
+                                    row.get::<_, rusqlite::types::Value>(i)
+                                        .map(|v| format!("{v:?}"))
+                                })
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            values.push(format!("{cells:?}"));
+                        }
+                        values.sort();
+                        all.push(values);
+                    }
+                    let digest = structural_output::digests(conn, summary_id, &budget)?;
+                    Ok((all, digest.output_supplement, digest.interface))
+                };
+                conn.execute_batch("SAVEPOINT rust_gap_poison_test")?;
+                write_rust_summary_rows(
+                    conn,
+                    unit,
+                    dependencies,
+                    summary_id,
+                    reader,
+                    &cancellation,
+                    products.products.as_ref().map(|p| p.spool()),
+                )?;
+                let expected = capture(conn)?;
+                conn.execute_batch("ROLLBACK TO rust_gap_poison_test; RELEASE rust_gap_poison_test; SAVEPOINT rust_gap_poison_test")?;
+                conn.prepare_cached(
+                    "DELETE FROM rust_resolution_unit_summary_gaps WHERE summary_id=?1",
+                )?
+                .execute([provider])?;
+                conn.prepare_cached(
+                    "DELETE FROM rust_resolution_unit_summary_container_attributes WHERE summary_id=?1",
+                )?
+                .execute([provider])?;
+                write_rust_summary_rows(
+                    conn,
+                    unit,
+                    dependencies,
+                    summary_id,
+                    reader,
+                    &cancellation,
+                    products.products.as_ref().map(|p| p.spool()),
+                )?;
+                let actual = capture(conn)?;
+                assert_eq!(
+                    actual, expected,
+                    "provider gap and container poisoning must not affect writer output"
+                );
+                conn.execute_batch(
+                    "ROLLBACK TO rust_gap_poison_test; RELEASE rust_gap_poison_test",
+                )?;
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+        }
+        let written = write_rust_summary_rows(
+            conn,
+            unit,
+            dependencies,
+            summary_id,
+            reader,
+            &cancellation,
+            products.products.as_ref().map(|products| products.spool()),
+        )?;
+        Ok(written)
     }
 
     fn publication_digests(
@@ -5000,71 +5239,7 @@ impl UnitSummaryLanguage for RustUnitSummaries {
         unit: &UnitInputs,
         summary_id: i64,
     ) -> Result<usize> {
-        let valid_from: i64 = conn.prepare_cached("SELECT valid_from FROM resolution_unit_summary_versions
-             WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2
-               AND profile_digest = zeroblob(32) AND unit_key = ?3 AND summary_id = ?4 AND valid_until IS NULL")?.query_row(
-                params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.generation.get(),
-                    unit.unit_key.as_slice(),
-                    summary_id
-                ],
-                |row| row.get(0),
-            )
-            .map_err(|error| {
-                StoreError::new(error.to_string()).context(format!(
-                    "{}: reading shared summary version for key {:?}, summary {summary_id}",
-                    unit.label, unit.unit_key
-                ))
-            })?;
-        let (topology_id, manifest_file_version_id): (i64, Option<i64>) = conn
-            .prepare_cached(
-                "SELECT topology_id, manifest_file_version_id FROM rust_crate_versions
-             WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2
-               AND crate_key = ?3 AND valid_from <= ?4
-               AND (valid_until IS NULL OR ?4 < valid_until)",
-            )?
-            .query_row(
-                params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.generation.get(),
-                    unit.unit_key.as_slice(),
-                    snapshot.revision
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|error| {
-                StoreError::new(error.to_string()).context(format!(
-                    "{}: reading manifest version for Rust topology {} at revision {}",
-                    unit.label, unit.unit_id, snapshot.revision
-                ))
-            })?;
-        // A real per-unit profile digest arrives when configured selections can coexist.
-        conn.prepare_cached(
-            "INSERT INTO rust_resolution_unit_summary_versions(
-                 workspace_id, lang, generation, unit_key, valid_from, summary_id,
-                 manifest_file_version_id, topology_id, profile_digest)
-             VALUES(?1, 'rust', ?2, ?3, ?4, ?5, ?6, ?7, zeroblob(32))
-             ON CONFLICT(workspace_id, lang, generation, unit_key, valid_from)
-             DO UPDATE SET summary_id = excluded.summary_id,
-                           manifest_file_version_id = excluded.manifest_file_version_id,
-                           topology_id = excluded.topology_id",
-        )?
-        .execute(params![
-            snapshot.workspace_id.as_str(),
-            snapshot.generation.get(),
-            unit.unit_key.as_slice(),
-            valid_from,
-            summary_id,
-            manifest_file_version_id,
-            topology_id
-        ])?;
-        let (written, staged_evidence) =
-            declared_inputs::write_state(conn, &unit.unit_key, summary_id)?;
-        if staged_evidence {
-            walk_receipt::write_receipt(conn, &unit.unit_key, summary_id)?;
-        }
-        Ok(1 + written)
+        write_selected_version(conn, snapshot, &unit.unit_key, &unit.label, summary_id)
     }
 }
 
@@ -5079,34 +5254,31 @@ pub(super) fn detached_language_version_needs_repair(
     Ok(conn.prepare_cached(
         "SELECT EXISTS (
            SELECT 1 FROM rust_resolution_unit_summary_contexts context
-           CROSS JOIN rust_crate_versions selected
-           WHERE context.summary_id=?6 AND context.target_kind='detached'
-             AND selected.workspace_id=?1 AND selected.lang='rust' AND selected.generation=?2
-             AND selected.crate_key=?3 AND selected.valid_from<=?4
-             AND (selected.valid_until IS NULL OR ?4<selected.valid_until)
+           WHERE context.summary_id=?5 AND context.target_kind='detached'
              AND NOT EXISTS (
-               SELECT 1 FROM rust_resolution_unit_summary_versions attachment
-               WHERE attachment.workspace_id=?1 AND attachment.lang='rust' AND attachment.generation=?2
-                 AND attachment.unit_key=?3 AND attachment.profile_digest=zeroblob(32)
-                 AND attachment.valid_from=?5 AND attachment.summary_id=?6
-                 AND attachment.topology_id=selected.topology_id
-                 AND attachment.manifest_file_version_id IS selected.manifest_file_version_id
+               SELECT 1 FROM temp.rust_unit_summary_units selected
+               JOIN rust_resolution_unit_summary_versions attachment
+                 ON attachment.workspace_id=?1 AND attachment.lang='rust' AND attachment.generation=?2
+                AND attachment.unit_key=?3 AND attachment.profile_digest=zeroblob(32)
+                AND attachment.valid_from=?4 AND attachment.summary_id=?5
+                AND attachment.manifest_file_version_id IS NULL
+               WHERE selected.crate_key=?3 AND selected.selected_unit_id IS NOT NULL
              )
          )"
     )?.query_row(params![snapshot.workspace_id.as_str(), snapshot.generation.0, key,
-        snapshot.revision, opened, summary], |row| row.get(0))?)
+        opened, summary], |row| row.get(0))?)
 }
 
 /// The canonical producer-owned metadata recipe, shared by normal publication
 /// and repair after validated unchanged-summary reuse.
-fn write_selected_version(
+pub(super) fn write_selected_version(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     unit_key: &[u8; 32],
     label: &str,
     summary_id: i64,
 ) -> Result<usize> {
-    let valid_from: i64 = conn.prepare_cached("SELECT valid_from FROM resolution_unit_summary_versions
+    let mut valid_from: i64 = conn.prepare_cached("SELECT valid_from FROM resolution_unit_summary_versions
          WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2
            AND profile_digest = zeroblob(32) AND unit_key = ?3 AND summary_id = ?4 AND valid_until IS NULL")?.query_row(
             params![
@@ -5123,38 +5295,95 @@ fn write_selected_version(
                 label, unit_key
             ))
         })?;
-    let (topology_id, manifest_file_version_id): (i64, Option<i64>) = conn
+    // The worker or attested carried summary supplied the content witness.
+    // Require that exact witness at the attachment boundary.
+    let selected: Option<String> = conn.prepare_cached(
+        "SELECT context.target_kind
+         FROM temp.rust_unit_summary_units units
+         JOIN main.resolution_unit_summaries summary ON summary.summary_id=?2
+           AND summary.unit_key=units.crate_key AND summary.publication_state='complete'
+         JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=summary.summary_id
+         JOIN main.resolution_unit_summary_reads publication ON publication.summary_id=summary.summary_id
+           AND publication.kind='context_publication' AND publication.digest=units.content_witness
+         WHERE units.crate_key=?1 AND units.selected_unit_id IS NOT NULL
+           AND (SELECT count(*) FROM main.resolution_unit_summary_reads read
+                WHERE read.summary_id=summary.summary_id AND read.kind='context_publication')=1"
+    )?.query_row(params![unit_key.as_slice(),summary_id], |row| row.get(0)).optional()?;
+    let Some(kind) = selected else {
+        return Err(StoreError::stale_resolution(format!(
+            "{label}: selected content witness does not match the summary context"
+        )));
+    };
+    use super::rust_crates::RustUnitManifestBinding;
+    use brokk_bifrost_rust::selected_context::RustCallerTargetKind;
+    let kind = if kind == "detached" {
+        RustCallerTargetKind::Detached
+    } else {
+        RustCallerTargetKind::Library
+    };
+    let manifest_file_version_id = match super::rust_crates::rust_unit_manifest_binding(
+        conn,
+        &snapshot.workspace_id,
+        snapshot.generation,
+        unit_key,
+        snapshot.revision,
+        kind,
+    )? {
+        RustUnitManifestBinding::Detached => None,
+        RustUnitManifestBinding::Bound {
+            manifest_file_version_id,
+            eligible: true,
+        } => Some(manifest_file_version_id),
+        _ => {
+            return Err(StoreError::stale_resolution(format!(
+                "{label}: no eligible Rust roster binding"
+            )));
+        }
+    };
+    // The generic version also anchors the Rust manifest attachment. If the
+    // summary is reused across a manifest revision, keep the old attachment
+    // available to readers pinned before this revision.
+    let prior_manifest: Option<Option<i64>> = conn
         .prepare_cached(
-            "SELECT topology_id, manifest_file_version_id FROM rust_crate_versions
-         WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2
-           AND crate_key = ?3 AND valid_from <= ?4
-           AND (valid_until IS NULL OR ?4 < valid_until)",
+            "SELECT manifest_file_version_id FROM rust_resolution_unit_summary_versions
+         WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND unit_key=?3
+           AND profile_digest=zeroblob(32) AND valid_from=?4 AND summary_id=?5",
         )?
         .query_row(
             params![
                 snapshot.workspace_id.as_str(),
-                snapshot.generation.get(),
+                snapshot.generation.0,
                 unit_key.as_slice(),
-                snapshot.revision
+                valid_from,
+                summary_id
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
-        .map_err(|error| {
-            StoreError::new(error.to_string()).context(format!(
-                "{}: reading manifest version for Rust unit {:?} at revision {}",
-                label, unit_key, snapshot.revision
-            ))
-        })?;
+        .optional()?;
+    let mut rotated = 0;
+    if prior_manifest.is_some_and(|old| old != manifest_file_version_id)
+        && valid_from < snapshot.revision
+    {
+        super::rust_crates::relink_summary_manifest(
+            conn,
+            snapshot,
+            unit_key,
+            valid_from,
+            summary_id,
+            manifest_file_version_id,
+        )?;
+        valid_from = snapshot.revision;
+        rotated = 3;
+    }
     // A real per-unit profile digest arrives when configured selections can coexist.
     conn.prepare_cached(
         "INSERT INTO rust_resolution_unit_summary_versions(
              workspace_id, lang, generation, unit_key, valid_from, summary_id,
-             manifest_file_version_id, topology_id, profile_digest)
-         VALUES(?1, 'rust', ?2, ?3, ?4, ?5, ?6, ?7, zeroblob(32))
+             manifest_file_version_id, profile_digest)
+         VALUES(?1, 'rust', ?2, ?3, ?4, ?5, ?6, zeroblob(32))
          ON CONFLICT(workspace_id, lang, generation, unit_key, valid_from)
          DO UPDATE SET summary_id = excluded.summary_id,
-                       manifest_file_version_id = excluded.manifest_file_version_id,
-                       topology_id = excluded.topology_id",
+                       manifest_file_version_id = excluded.manifest_file_version_id",
     )?
     .execute(params![
         snapshot.workspace_id.as_str(),
@@ -5162,24 +5391,22 @@ fn write_selected_version(
         unit_key.as_slice(),
         valid_from,
         summary_id,
-        manifest_file_version_id,
-        topology_id
+        manifest_file_version_id
     ])?;
     let (written, staged_evidence) = declared_inputs::write_state(conn, unit_key, summary_id)?;
     if staged_evidence {
         walk_receipt::write_receipt(conn, unit_key, summary_id)?;
     }
-    Ok(1 + written)
+    Ok(1 + written + rotated)
 }
 
 pub(super) const REPAIR_VERSION_CANDIDATES_SQL: &str = "SELECT units.crate_key,units.label,version.summary_id
  FROM json_each(?5) output
- CROSS JOIN temp.rust_unit_summary_units units ON units.topology_id=output.value
+ CROSS JOIN temp.rust_unit_summary_units units ON units.selected_unit_id=output.value
  CROSS JOIN temp.unit_summary_order settled ON settled.unit_id=units.unit_id AND settled.unit_key=units.crate_key
- CROSS JOIN main.rust_crate_topologies topology ON topology.topology_id=units.topology_id AND topology.crate_key=units.crate_key
  CROSS JOIN main.resolution_unit_summary_versions version
  CROSS JOIN main.resolution_unit_summaries summary ON summary.summary_id=version.summary_id
- CROSS JOIN main.rust_crate_versions source
+ CROSS JOIN main.rust_unit_manifest_bindings source
  LEFT JOIN main.rust_resolution_unit_summary_versions current
    ON current.workspace_id=version.workspace_id AND current.lang=version.lang
   AND current.generation=version.generation AND current.unit_key=version.unit_key
@@ -5192,11 +5419,11 @@ pub(super) const REPAIR_VERSION_CANDIDATES_SQL: &str = "SELECT units.crate_key,u
    AND summary.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
    AND EXISTS(SELECT 1 FROM main.resolution_unit_summary_reads publication
      WHERE publication.summary_id=summary.summary_id AND publication.kind='context_publication'
-       AND publication.digest=topology.topology_digest)
+       AND publication.digest=units.content_witness)
    AND source.workspace_id=?1 AND source.lang='rust' AND source.generation=?2
-   AND source.crate_key=units.crate_key AND source.topology_id=units.topology_id
+   AND source.unit_key=units.crate_key AND source.eligible=1
    AND source.valid_from<=?3 AND (source.valid_until IS NULL OR ?3<source.valid_until)
-   AND (current.summary_id IS NOT version.summary_id OR current.topology_id IS NOT units.topology_id
+   AND (current.summary_id IS NOT version.summary_id
      OR current.manifest_file_version_id IS NOT source.manifest_file_version_id
      OR NOT EXISTS(SELECT 1 FROM temp.rust_summary_walk_inputs expected
        JOIN main.rust_resolution_unit_summary_walk_state recorded ON recorded.summary_id=version.summary_id
@@ -5283,16 +5510,659 @@ pub(super) const STAGED_DECLARATION_IDENTITY_SQL: &str =
     AND exports.origin = 'declaration'
     AND exports.declaration_blob_id=?5 AND exports.declaration_site=?6";
 
+#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+struct MainReadRule {
+    table: &'static str,
+    columns: Option<&'static [&'static str]>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug)]
+enum MainReadScope {
+    DeleteSummary(&'static str),
+    Allow(&'static [MainReadRule]),
+    Insert(&'static str, &'static [MainReadRule]),
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static WRITER_MAIN_READS: std::cell::Cell<Option<MainReadScope>> = const { std::cell::Cell::new(None) };
+}
+
+fn with_writer_main_reads<T>(
+    rules: &'static [MainReadRule],
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    #[cfg(any(test, feature = "test-support"))]
+    let _scope = enter_writer_main_reads(MainReadScope::Allow(rules));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = rules;
+    f()
+}
+
+fn with_writer_insert<T>(
+    table: &'static str,
+    rules: &'static [MainReadRule],
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    #[cfg(any(test, feature = "test-support"))]
+    let _scope = enter_writer_main_reads(MainReadScope::Insert(table, rules));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = (table, rules);
+    f()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct MainReadGuard;
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for MainReadGuard {
+    fn drop(&mut self) {
+        WRITER_MAIN_READS.with(|slot| slot.set(None));
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+fn enter_writer_main_reads(scope: MainReadScope) -> MainReadGuard {
+    WRITER_MAIN_READS.with(|slot| assert!(slot.replace(Some(scope)).is_none()));
+    MainReadGuard
+}
+
+fn delete_summary_rows(conn: &Connection, table: &'static str, summary_id: i64) -> Result<usize> {
+    #[cfg(any(test, feature = "test-support"))]
+    let _scope = enter_writer_main_reads(MainReadScope::DeleteSummary(table));
+    Ok(conn.execute(
+        &format!("DELETE FROM {table} WHERE summary_id=?1"),
+        [summary_id],
+    )?)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn rust_summary_writer_authorizer(
+    context: rusqlite::hooks::AuthContext<'_>,
+) -> rusqlite::hooks::Authorization {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    if let AuthAction::Read {
+        table_name,
+        column_name,
+    } = context.action
+    {
+        if context.database_name.is_some_and(|db| {
+            db.eq_ignore_ascii_case("temp") || db.eq_ignore_ascii_case(staged::SCHEMA)
+        }) || matches!(
+            table_name,
+            "json_each" | "json_tree" | "jsonb_each" | "jsonb_tree"
+        ) {
+            return Authorization::Allow;
+        }
+        let allowed = WRITER_MAIN_READS.with(|slot| match slot.get() {
+            Some(MainReadScope::Allow(rules) | MainReadScope::Insert(_, rules)) => {
+                rules.iter().any(|rule| {
+                    rule.table == table_name
+                        && rule
+                            .columns
+                            .is_none_or(|columns| columns.contains(&column_name))
+                })
+            }
+            Some(MainReadScope::DeleteSummary(_)) | None => false,
+        });
+        return if allowed {
+            Authorization::Allow
+        } else {
+            Authorization::Deny
+        };
+    }
+    Authorization::Allow
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct WriterForeignKeys {
+    keys: std::collections::HashMap<String, std::collections::HashSet<(String, String)>>,
+    delete_cascades: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl WriterForeignKeys {
+    fn allows_insert_read(&self, target: &str, table: &str, column: &str) -> bool {
+        self.keys
+            .get(target)
+            .is_some_and(|keys| keys.contains(&(table.to_owned(), column.to_owned())))
+    }
+
+    fn visit_delete_closure(&self, root: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
+        let mut seen = std::collections::HashSet::from([root]);
+        let mut stack = vec![root];
+        while let Some(table) = stack.pop() {
+            if visit(table) {
+                return true;
+            }
+            if let Some(children) = self.delete_cascades.get(table) {
+                for child in children {
+                    if seen.insert(child.as_str()) {
+                        stack.push(child.as_str());
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn allows_delete_table(&self, target: &str, table: &str) -> bool {
+        self.visit_delete_closure(target, |current| current == table)
+    }
+
+    fn allows_delete_read(&self, target: &str, table: &str, column: &str) -> bool {
+        (table == target && column == "summary_id")
+            || self.visit_delete_closure(target, |current| {
+                self.allows_insert_read(current, table, column)
+            })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type WriterForeignKeyCache = std::collections::HashMap<
+    brokk_bifrost_core::attribution::ConnectionTag,
+    (i64, std::sync::Arc<WriterForeignKeys>),
+>;
+
+#[cfg(any(test, feature = "test-support"))]
+fn with_writer_foreign_key_cache<T>(f: impl FnOnce(&mut WriterForeignKeyCache) -> T) -> T {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<WriterForeignKeyCache>> =
+        std::sync::OnceLock::new();
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        brokk_bifrost_core::cache_db::sql_profile::on_connection_close(|tag| {
+            if let Some(cache) = CACHE.get() {
+                cache
+                    .lock()
+                    .expect("writer foreign-key cache poisoned")
+                    .remove(&tag);
+            }
+        });
+    });
+    let mut guard = CACHE
+        .get_or_init(|| std::sync::Mutex::new(WriterForeignKeyCache::new()))
+        .lock()
+        .expect("writer foreign-key cache poisoned");
+    f(&mut guard)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn rust_summary_writer_foreign_keys(
+    conn: &Connection,
+) -> Result<std::sync::Arc<WriterForeignKeys>> {
+    let _debug = brokk_bifrost_core::cache_db::sql_profile::DebugOnlySqlScope::enter();
+    let tag = brokk_bifrost_core::cache_db::sql_profile::connection_tag(conn);
+    let schema_version: Option<i64> = if let Some(tag) = tag {
+        let version: i64 = conn
+            .prepare_cached("/* debug-only */ PRAGMA main.schema_version")?
+            .query_row([], |row| row.get(0))?;
+        if let Some(cached) = with_writer_foreign_key_cache(|cache| {
+            cache
+                .get(&tag)
+                .filter(|(cached_version, _)| *cached_version == version)
+                .map(|(_, keys)| std::sync::Arc::clone(keys))
+        }) {
+            return Ok(cached);
+        }
+        Some(version)
+    } else {
+        None
+    };
+    let mut tables = conn.prepare_cached(
+        "/* debug-only */ SELECT name FROM main.sqlite_schema WHERE type='table'",
+    )?;
+    let tables = tables
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut keys = WriterForeignKeys::default();
+    for table in tables {
+        let mut fks = conn.prepare_cached(
+            r#"/* debug-only */ SELECT "table", "from", "to", seq, on_delete FROM pragma_foreign_key_list(?1, 'main')"#,
+        )?;
+        let rows = fks.query_map([&table], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (parent, from, to, seq, on_delete) = row?;
+            let to = match to {
+                Some(to) => to,
+                None => conn
+                    .prepare_cached(
+                        "/* debug-only */ SELECT name FROM pragma_table_info(?1, 'main') WHERE pk=?2",
+                    )?
+                    .query_row(params![parent, seq + 1], |row| row.get(0))?,
+            };
+            if on_delete.eq_ignore_ascii_case("CASCADE") {
+                keys.delete_cascades
+                    .entry(parent.clone())
+                    .or_default()
+                    .insert(table.clone());
+            }
+            keys.keys
+                .entry(table.clone())
+                .or_default()
+                .insert((parent.clone(), to));
+            keys.keys
+                .entry(parent)
+                .or_default()
+                .insert((table.clone(), from));
+        }
+    }
+    let keys = std::sync::Arc::new(keys);
+    if let (Some(tag), Some(version)) = (tag, schema_version) {
+        with_writer_foreign_key_cache(|cache| {
+            cache.insert(tag, (version, std::sync::Arc::clone(&keys)));
+        });
+    }
+    Ok(keys)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn rust_summary_writer_authorizer_with_triggers(
+    triggers: Vec<String>,
+    foreign_keys: std::sync::Arc<WriterForeignKeys>,
+) -> impl for<'a> Fn(rusqlite::hooks::AuthContext<'a>) -> rusqlite::hooks::Authorization
++ Send
++ Sync
++ 'static {
+    move |context| {
+        if context.accessor.is_some_and(|name| {
+            triggers
+                .iter()
+                .any(|trigger| trigger.eq_ignore_ascii_case(name))
+        }) {
+            rusqlite::hooks::Authorization::Allow
+        } else {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            match WRITER_MAIN_READS.with(|slot| slot.get()) {
+                Some(MainReadScope::Insert(target, _)) => match context.action {
+                    AuthAction::Insert { table_name }
+                        if context.database_name == Some("main") && table_name != target =>
+                    {
+                        return Authorization::Deny;
+                    }
+                    AuthAction::Read {
+                        table_name,
+                        column_name,
+                    } if context.database_name == Some("main")
+                        && foreign_keys.allows_insert_read(target, table_name, column_name) =>
+                    {
+                        return Authorization::Allow;
+                    }
+                    _ => {}
+                },
+                Some(MainReadScope::DeleteSummary(target)) => match context.action {
+                    AuthAction::Delete { table_name }
+                        if context.database_name == Some("main")
+                            && !foreign_keys.allows_delete_table(target, table_name) =>
+                    {
+                        return Authorization::Deny;
+                    }
+                    AuthAction::Read {
+                        table_name,
+                        column_name,
+                    } if context.database_name == Some("main")
+                        && foreign_keys.allows_delete_read(target, table_name, column_name) =>
+                    {
+                        return Authorization::Allow;
+                    }
+                    _ => {}
+                },
+                Some(MainReadScope::Allow(_)) | None => {}
+            }
+            rust_summary_writer_authorizer(context)
+        }
+    }
+}
+
+// SQLite reports a trigger or view name in the same accessor field, and even
+// permits a TEMP trigger and view with identical names. Exclude every colliding
+// trigger rather than accidentally exempting a view's reads.
+#[cfg(any(test, feature = "test-support"))]
+fn rust_summary_writer_test_triggers(conn: &Connection) -> Result<Vec<String>> {
+    let _debug = brokk_bifrost_core::cache_db::sql_profile::DebugOnlySqlScope::enter();
+    let mut statement = conn.prepare_cached(
+        "/* debug-only */ SELECT name FROM sqlite_temp_master WHERE type='trigger'",
+    )?;
+    let mut triggers = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut main = conn.prepare_cached("/* debug-only */ SELECT name FROM main.sqlite_schema WHERE type='trigger' AND name IN ('workspace_selection_epochs_rust_resolution_unit_summary_contexts_insert','workspace_selection_epochs_rust_resolution_unit_summary_contexts_update','workspace_selection_epochs_rust_resolution_unit_summary_contexts_delete','workspace_selection_epochs_rust_resolution_unit_summary_versions_insert','workspace_selection_epochs_rust_resolution_unit_summary_versions_update','workspace_selection_epochs_rust_resolution_unit_summary_versions_delete')")?;
+    triggers.extend(
+        main.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    );
+    if triggers.is_empty() {
+        return Ok(triggers);
+    }
+    let mut databases = conn.prepare_cached("/* debug-only */ PRAGMA database_list")?;
+    let databases = databases
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for database in databases {
+        let database = database.replace('"', "\"\"");
+        let mut views = conn.prepare(&format!(
+            "/* debug-only */ SELECT name FROM \"{database}\".sqlite_schema WHERE type='view'"
+        ))?;
+        for view in views.query_map([], |row| row.get::<_, String>(0))? {
+            let view = view?;
+            triggers.retain(|trigger| !trigger.eq_ignore_ascii_case(&view));
+        }
+    }
+    Ok(triggers)
+}
+
+#[cfg(test)]
+#[test]
+fn rust_summary_writer_trigger_scope_rejects_colliding_view() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE source(x); CREATE TABLE source2(x); CREATE TABLE rust_resolution_unit_summary_gaps(detail BLOB); CREATE TEMP TRIGGER same AFTER INSERT ON source BEGIN SELECT detail FROM rust_resolution_unit_summary_gaps; END; CREATE TEMP VIEW same AS SELECT detail FROM rust_resolution_unit_summary_gaps; CREATE TEMP TRIGGER allowed AFTER INSERT ON source2 BEGIN SELECT detail FROM rust_resolution_unit_summary_gaps; END;").unwrap();
+    let triggers = rust_summary_writer_test_triggers(&conn).unwrap();
+    assert_eq!(triggers, ["allowed"]);
+    let _restore = super::connection_authorizer::restore_guard_on_drop(&conn);
+    super::connection_authorizer::compose_guard(
+        &conn,
+        rust_summary_writer_authorizer_with_triggers(
+            triggers,
+            std::sync::Arc::new(WriterForeignKeys::default()),
+        ),
+    )
+    .unwrap();
+    assert!(conn.prepare("SELECT detail FROM temp.same").is_err());
+    conn.execute("INSERT INTO source2 VALUES(1)", []).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn rust_summary_writer_authorizer_rejects_cached_foreign_read() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE rust_resolution_unit_summary_container_attributes(summary_id INTEGER, module_path TEXT, kind TEXT); CREATE TABLE rust_resolution_unit_summary_gaps(summary_id INTEGER, detail BLOB)").unwrap();
+    let extra = [
+        "placement_attributes",
+        "placement_attributes_surface",
+        "binding_owners",
+        "generated_names",
+    ];
+    for table in extra {
+        conn.execute_batch(&format!(
+            "CREATE TABLE rust_resolution_unit_summary_{table}(summary_id INTEGER)"
+        ))
+        .unwrap();
+        drop(
+            conn.prepare_cached(&format!(
+                "SELECT summary_id FROM rust_resolution_unit_summary_{table}"
+            ))
+            .unwrap(),
+        );
+    }
+    let sql = "SELECT kind FROM rust_resolution_unit_summary_container_attributes";
+    let gaps_sql = "SELECT detail FROM rust_resolution_unit_summary_gaps";
+    let existence_sql = "SELECT 1 FROM rust_resolution_unit_summary_container_attributes WHERE summary_id=?1 AND module_path=?2";
+    drop(conn.prepare_cached(existence_sql).unwrap());
+    drop(conn.prepare_cached(sql).unwrap());
+    drop(conn.prepare_cached(gaps_sql).unwrap());
+    {
+        let _restore = super::connection_authorizer::restore_guard_on_drop(&conn);
+        super::connection_authorizer::compose_guard(&conn, rust_summary_writer_authorizer).unwrap();
+        assert!(
+            conn.prepare_cached(sql)
+                .unwrap()
+                .query([])
+                .and_then(|mut rows| rows.next().map(|_| ()))
+                .is_err(),
+            "cached foreign read must be rejected"
+        );
+        let error = conn
+            .prepare_cached(existence_sql)
+            .unwrap()
+            .query(rusqlite::params![1, "crate"])
+            .and_then(|mut rows| rows.next().map(|_| ()))
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied)
+        );
+        for table in extra {
+            let query = format!("SELECT summary_id FROM rust_resolution_unit_summary_{table}");
+            let error = conn
+                .prepare_cached(&query)
+                .unwrap()
+                .query([])
+                .and_then(|mut rows| rows.next().map(|_| ()))
+                .unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::AuthorizationForStatementDenied),
+                "{table}"
+            );
+        }
+        assert!(
+            conn.prepare_cached(gaps_sql)
+                .unwrap()
+                .query([])
+                .and_then(|mut rows| rows.next().map(|_| ()))
+                .is_err(),
+            "cached unscoped gap read must be rejected"
+        );
+    }
+    assert!(conn.prepare_cached(sql).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "9138484ea0d9: shared and future summary tables bypassed the Rust writer read guard"
+)]
+fn rust_summary_writer_authorizer_denies_unscoped_shared_and_future_tables() {
+    let conn = Connection::open_in_memory().unwrap();
+    let tables = [
+        "resolution_unit_summaries",
+        "resolution_unit_summary_exports",
+        "resolution_unit_summary_members",
+        "resolution_unit_summary_dependencies",
+        "rust_summary_future_segment_table",
+    ];
+    for table in tables {
+        conn.execute_batch(&format!("CREATE TABLE {table}(summary_id INTEGER)"))
+            .unwrap();
+        drop(
+            conn.prepare_cached(&format!("SELECT summary_id FROM {table}"))
+                .unwrap(),
+        );
+    }
+    conn.execute_batch("CREATE TEMP TABLE allowed_temp(value INTEGER); ATTACH DATABASE ':memory:' AS rust_summary_staging; CREATE TABLE rust_summary_staging.allowed_stage(value INTEGER); CREATE TEMP VIEW denied_view AS SELECT summary_id FROM main.resolution_unit_summaries").unwrap();
+    let _restore = super::connection_authorizer::restore_guard_on_drop(&conn);
+    super::connection_authorizer::compose_guard(&conn, rust_summary_writer_authorizer).unwrap();
+    for table in tables {
+        let sql = format!("SELECT summary_id FROM {table}");
+        let err = conn
+            .prepare_cached(&sql)
+            .unwrap()
+            .query([])
+            .and_then(|mut rows| rows.next().map(|_| ()))
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied),
+            "{table}"
+        );
+    }
+    assert!(
+        conn.prepare("SELECT summary_id FROM temp.denied_view")
+            .is_err()
+    );
+    conn.prepare("SELECT value FROM temp.allowed_temp").unwrap();
+    conn.prepare("SELECT value FROM rust_summary_staging.allowed_stage")
+        .unwrap();
+    conn.prepare("SELECT value FROM json_each('[1]')").unwrap();
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "9138484ea0d9: a writer insert scope could otherwise borrow another target's foreign keys"
+)]
+fn rust_summary_writer_insert_scope_requires_its_declared_target() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(parent_id INTEGER REFERENCES parent(id)); CREATE TABLE other(value INTEGER)").unwrap();
+    let keys = rust_summary_writer_foreign_keys(&conn).unwrap();
+    let _restore = super::connection_authorizer::restore_guard_on_drop(&conn);
+    super::connection_authorizer::compose_guard(
+        &conn,
+        rust_summary_writer_authorizer_with_triggers(Vec::new(), keys),
+    )
+    .unwrap();
+    with_writer_insert("child", &[], || {
+        Ok(conn.execute("INSERT INTO child VALUES(NULL)", [])?)
+    })
+    .unwrap();
+    let error = with_writer_insert("child", &[], || {
+        Ok(conn.execute("INSERT INTO other VALUES(1)", [])?)
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("not authorized"));
+}
+
+#[cfg(test)]
+#[test]
+fn rust_summary_writer_foreign_keys_cached_per_schema_version() {
+    let store = super::AnalyzerStore::open_ephemeral().unwrap();
+    let tag = {
+        let conn = store.conn.lock().unwrap();
+        let tag = brokk_bifrost_core::cache_db::sql_profile::connection_tag(&conn)
+            .expect("store writer connection carries a tag");
+        let first = rust_summary_writer_foreign_keys(&conn).unwrap();
+        let second = rust_summary_writer_foreign_keys(&conn).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        conn.execute_batch(
+            "CREATE TABLE fk_cache_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE fk_cache_child(parent_id INTEGER REFERENCES fk_cache_parent(id));",
+        )
+        .unwrap();
+        let third = rust_summary_writer_foreign_keys(&conn).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&second, &third));
+        assert!(third.allows_insert_read("fk_cache_child", "fk_cache_parent", "id"));
+        tag
+    };
+    drop(store);
+    assert!(with_writer_foreign_key_cache(
+        |cache| !cache.contains_key(&tag)
+    ));
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "7fba4bc3fdfb: a writer delete scope could otherwise allow arbitrary main reads during cleanup"
+)]
+fn rust_summary_writer_delete_scope_rejects_foreign_reads() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE root(summary_id INTEGER PRIMARY KEY);
+         CREATE TABLE parent(
+             summary_id INTEGER NOT NULL REFERENCES root(summary_id),
+             id INTEGER PRIMARY KEY,
+             payload TEXT
+         );
+         CREATE TABLE child(
+             id INTEGER PRIMARY KEY,
+             parent_id INTEGER NOT NULL REFERENCES parent(id) ON DELETE CASCADE
+         );
+         CREATE TABLE grandchild(
+             child_id INTEGER NOT NULL REFERENCES child(id) ON DELETE CASCADE
+         );
+         CREATE TABLE foreign_gaps(summary_id INTEGER, detail TEXT);
+         INSERT INTO root VALUES(1);
+         INSERT INTO parent VALUES(1, 10, 'p');
+         INSERT INTO child VALUES(20, 10);
+         INSERT INTO grandchild VALUES(20);",
+    )
+    .unwrap();
+    let keys = rust_summary_writer_foreign_keys(&conn).unwrap();
+    let _restore = super::connection_authorizer::restore_guard_on_drop(&conn);
+    super::connection_authorizer::compose_guard(
+        &conn,
+        rust_summary_writer_authorizer_with_triggers(Vec::new(), keys),
+    )
+    .unwrap();
+    delete_summary_rows(&conn, "parent", 1).unwrap();
+    let assert_denied = |sql: &str| {
+        let _scope = enter_writer_main_reads(MainReadScope::DeleteSummary("parent"));
+        let err = conn.execute(sql, [1]).unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied),
+            "{sql}"
+        );
+    };
+    assert_denied("DELETE FROM foreign_gaps WHERE summary_id=?1");
+    assert_denied(
+        "DELETE FROM parent WHERE summary_id=?1 AND EXISTS(SELECT 1 FROM foreign_gaps WHERE detail='x')",
+    );
+    assert_denied("DELETE FROM parent WHERE summary_id=?1 AND payload='p'");
+    drop(_restore);
+    conn.execute_batch(
+        "CREATE TRIGGER main_cascade_read AFTER DELETE ON child BEGIN
+             SELECT detail FROM foreign_gaps;
+         END;",
+    )
+    .unwrap();
+    let keys = rust_summary_writer_foreign_keys(&conn).unwrap();
+    let _restore = super::connection_authorizer::restore_guard_on_drop(&conn);
+    super::connection_authorizer::compose_guard(
+        &conn,
+        rust_summary_writer_authorizer_with_triggers(Vec::new(), keys),
+    )
+    .unwrap();
+    let err = delete_summary_rows(&conn, "parent", 1).unwrap_err();
+    assert!(err.to_string().contains("prohibited"), "{err}");
+}
+
 fn write_rust_summary_rows(
     conn: &Connection,
-    _snapshot: &WorkspaceSnapshotId,
     unit: &UnitInputs,
     dependencies: &[ConsumedDependency],
     summary_id: i64,
-    reader: &mut ForeignReader<'_>,
+    _reader: &mut ForeignReader<'_>,
+    cancellation: &crate::CancellationToken,
+    spool: Option<&staged::owned::OwnedRows>,
 ) -> Result<usize> {
-    let topology_id: i64 = conn
-        .prepare_cached("SELECT topology_id FROM temp.rust_unit_summary_units WHERE unit_id = ?1")?
+    // Test fixtures can install TEMP triggers to perturb this unit's writes.
+    // Only actual trigger accessors are exempt; views remain subject to the guard.
+    #[cfg(any(test, feature = "test-support"))]
+    let temp_triggers = rust_summary_writer_test_triggers(conn)?;
+    #[cfg(any(test, feature = "test-support"))]
+    let foreign_keys = rust_summary_writer_foreign_keys(conn)?;
+    #[cfg(any(test, feature = "test-support"))]
+    let _authorizer_restore = super::connection_authorizer::restore_guard_on_drop(conn);
+    #[cfg(any(test, feature = "test-support"))]
+    super::connection_authorizer::compose_guard(
+        conn,
+        rust_summary_writer_authorizer_with_triggers(temp_triggers, foreign_keys),
+    )?;
+    // Installing the authorizer expires prepared statements, including cached statements.
+    // Commit-time publish_pending_rust_frontier revalidation runs outside this writer.
+    #[cfg(any(test, feature = "test-support"))]
+    let foreign_calls = _reader.call_count();
+    let mut identities = RustSummaryIdentities::new();
+    if let Some(spool) = spool {
+        spool.visit("summary_identities", 0, |rows, _| {
+            collect_summary_identities(&mut identities, rows);
+            Ok(())
+        })?;
+    }
+    let pass_unit_id: i64 = conn
+        .prepare_cached(
+            "SELECT selected_unit_id FROM temp.rust_unit_summary_units WHERE unit_id = ?1",
+        )?
         .query_row([unit.unit_id], |row| row.get(0))?;
     for table in [
         "rust_resolution_unit_summary_inactive_placements",
@@ -5305,23 +6175,22 @@ fn write_rust_summary_rows(
         "rust_resolution_unit_summary_binding_alternatives",
         "rust_resolution_unit_summary_binding_names",
         "rust_resolution_unit_summary_binding_owners",
-        "rust_resolution_unit_summary_inherent_impls",
-        "rust_resolution_unit_summary_unresolved_inherent_impls",
+        "rust_resolution_unit_summary_inherent_impls_surface",
+        "rust_resolution_unit_summary_unresolved_inherent_impls_surface",
         "resolution_unit_summary_input_files",
         "rust_resolution_unit_summary_gaps",
+        "rust_resolution_unit_summary_path_probes",
         "rust_resolution_unit_summary_contexts",
         "rust_resolution_unit_summary_container_attributes",
-        "rust_resolution_unit_summary_trait_endpoints",
+        "rust_resolution_unit_summary_trait_endpoints_surface",
     ] {
-        conn.execute(
-            &format!("DELETE FROM {table} WHERE summary_id = ?1"),
-            [summary_id],
-        )?;
+        delete_summary_rows(conn, table, summary_id)?;
     }
     // The declared list is the one the key hashed; its position is the ordinal.
     let mut extra_rows = 0;
     for (ordinal, file) in unit.input_files.iter().enumerate() {
-        extra_rows += conn
+        extra_rows += with_writer_insert("resolution_unit_summary_input_files", &[], || {
+            Ok(conn
             .prepare_cached(
                 "INSERT INTO resolution_unit_summary_input_files(summary_id,input_ordinal,rel_path,source_role,input_value_kind,input_value) VALUES(?1,?2,?3,?4,?5,?6)",
             )?
@@ -5332,18 +6201,32 @@ fn write_rust_summary_rows(
                 file.role.as_str(),
                 file.value.kind(),
                 file.value.stored()
-            ])?;
+            ])?)
+        })?;
     }
     // The stored values are the ones lookup_digest hashed, since both read
     // `unit.input_files`; reading them back catches a codec that drifts.
     #[cfg(debug_assertions)]
     {
-        let stored = conn
+        let stored = with_writer_main_reads(
+            &[MainReadRule {
+                table: "resolution_unit_summary_input_files",
+                columns: Some(&[
+                    "summary_id",
+                    "input_ordinal",
+                    "input_value_kind",
+                    "input_value",
+                ]),
+            }],
+            || {
+                Ok(conn
             .prepare_cached("/* debug-only */ SELECT input_value_kind,input_value FROM resolution_unit_summary_input_files WHERE summary_id=?1 ORDER BY input_ordinal")?
             .query_map([summary_id], |row| {
                 Ok(InputFileValue::from_stored(row.get(0)?, row.get(1)?))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+            },
+        )?;
         debug_assert!(
             stored.len() == unit.input_files.len()
                 && stored
@@ -5353,11 +6236,12 @@ fn write_rust_summary_rows(
             "stored input values differ from the hashed input files"
         );
     }
-    let mut rows_written = extra_rows + staged::walk::write(conn, unit, summary_id, reader)?;
+    placement_impl::stage_owners(conn, summary_id)?;
+    let mut rows_written =
+        extra_rows + staged::walk::write(conn, unit, summary_id, cancellation, spool)?;
     let member_ordinals = super::unit_summaries::member_ordinals(&unit.members);
 
     let dependency_ordinals = super::unit_summaries::dependency_ordinals(dependencies);
-    let mut walk = export_walk::ExportWalk::default();
     // The shared dependency rows list the unit's direct consumed dependencies.
     // A route can reach a unit they do not list: a unit reached through a
     // facade's re-export, or a sibling detached root. The route keeps the
@@ -5372,8 +6256,13 @@ fn write_rust_summary_rows(
     };
     // Both import readers below need only the canonical source import id.
     // Joining the base targets avoids materializing the full source view.
-    let mut import_statement = conn.prepare_cached(&staged::with_sources(
-        "SELECT imports.module_path, imports.blob_id, imports.import_ordinal,
+    const IMPORT_READS: &[MainReadRule] = &[MainReadRule {
+        table: "rust_import_targets",
+        columns: Some(&["blob_id", "ordinal", "source_import_id"]),
+    }];
+    let mut import_statement = with_writer_main_reads(IMPORT_READS, || {
+        Ok(conn.prepare_cached(&staged::with_sources(
+            "SELECT imports.module_path, imports.blob_id, imports.import_ordinal,
                 imports.binder_scope, imports.namespace, imports.bound_name,
                 imports.target_crate_key, imports.target_module_path, imports.target_name,
                 targets.source_import_id, sources.rel_path, sources.source_kind
@@ -5386,16 +6275,22 @@ fn write_rust_summary_rows(
          WHERE imports.unit_key = ?2
          ORDER BY imports.module_path, imports.blob_id, imports.binder_scope,
                   imports.namespace, imports.bound_name, imports.import_ordinal, sources.rel_path",
-    ))?;
-    let mut import_rows = import_statement.query(params![summary_id, unit.unit_key.as_slice()])?;
-    let mut insert_import = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_import_routes(
+        ))?)
+    })?;
+    let mut import_rows = with_writer_main_reads(IMPORT_READS, || {
+        Ok(import_statement.query(params![summary_id, unit.unit_key.as_slice()])?)
+    })?;
+    let mut insert_import =
+        with_writer_insert("rust_resolution_unit_summary_import_routes", &[], || {
+            Ok(conn.prepare_cached(
+                "INSERT INTO rust_resolution_unit_summary_import_routes(
              summary_id, member_ordinal, import_id, route_ordinal, module_path,
              binder_scope, namespace, bound_name, target_unit_key, dependency_ordinal,
              target_module_path, target_name)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-    )?;
-    while let Some(row) = import_rows.next()? {
+            )?)
+        })?;
+    while let Some(row) = with_writer_main_reads(IMPORT_READS, || Ok(import_rows.next()?))? {
         let module_path: String = row.get(0)?;
         let blob_id: i64 = row.get(1)?;
         let route_ordinal: i64 = row.get(2)?;
@@ -5424,81 +6319,47 @@ fn write_rust_summary_rows(
                     unit.label
                 ))
             })?;
-        insert_import.execute(params![
-            summary_id,
-            member_ordinal,
-            import_id,
-            route_ordinal,
-            module_path,
-            binder_scope,
-            namespace,
-            bound_name,
-            target_unit_key.as_slice(),
-            dependency_ordinal,
-            target_module_path,
-            target_name
-        ])?;
+        with_writer_insert("rust_resolution_unit_summary_import_routes", &[], || {
+            Ok(insert_import.execute(params![
+                summary_id,
+                member_ordinal,
+                import_id,
+                route_ordinal,
+                module_path,
+                binder_scope,
+                namespace,
+                bound_name,
+                target_unit_key.as_slice(),
+                dependency_ordinal,
+                target_module_path,
+                target_name
+            ])?)
+        })?;
         rows_written += 1;
     }
 
-    let mut glob_statement = conn.prepare_cached(&staged::with_sources(
-        "SELECT globs.module_path, globs.blob_id, globs.import_ordinal,
-                globs.binder_scope, globs.target_crate_key, globs.target_module_path,
-                targets.source_import_id, sources.rel_path, sources.source_kind
-         FROM $stage.globs AS globs
-         JOIN sources_selected AS sources
-           ON sources.unit_key = globs.unit_key
-          AND sources.container_path = globs.module_path AND sources.blob_id = globs.blob_id
-         LEFT JOIN rust_import_targets AS targets
-           ON targets.blob_id = globs.blob_id AND targets.ordinal = globs.import_ordinal
-         WHERE globs.unit_key = ?2
-         ORDER BY globs.module_path, globs.blob_id, globs.import_ordinal, sources.rel_path",
-    ))?;
-    let mut glob_rows = glob_statement.query(params![summary_id, unit.unit_key.as_slice()])?;
-    let mut insert_glob = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_glob_imports(
+    let mut insert_glob =
+        with_writer_insert("rust_resolution_unit_summary_glob_imports", &[], || {
+            Ok(conn.prepare_cached(
+                "INSERT INTO rust_resolution_unit_summary_glob_imports(
              summary_id, member_ordinal, source_import_id, route_ordinal, module_path,
              binder_scope, target_unit_key, dependency_ordinal, target_module_path)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-    )?;
-    while let Some(row) = glob_rows.next()? {
-        let module_path: String = row.get(0)?;
-        let blob_id: i64 = row.get(1)?;
-        let route_ordinal: i64 = row.get(2)?;
-        let binder_scope: i64 = row.get(3)?;
-        let target_unit_key = digest_from_row(row.get(4)?)?;
-        let target_module_path: String = row.get(5)?;
-        let dependency_ordinal = dependency_ordinal_for(target_unit_key);
-        let source_import_id: Option<i64> = row.get(6)?;
-        let rel_path: String = row.get(7)?;
-        let source_kind: String = row.get(8)?;
-        let source_import_id = source_import_id.ok_or_else(|| {
-            StoreError::corrupt(format!(
-                "{}: resolved Rust glob route has no source_imports.import_id: module={module_path:?}, blob={blob_id}, ordinal={route_ordinal}",
-                unit.label
-            ))
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            )?)
         })?;
-        let member_ordinal = member_ordinals
-            .get(&(blob_id, rel_path.as_str(), source_kind.as_str()))
-            .copied()
-            .ok_or_else(|| {
-                StoreError::corrupt(format!(
-                    "{}: Rust glob route has no shared member row: module={module_path:?}, blob={blob_id}, path={rel_path:?}, role={source_kind:?}",
-                    unit.label
-                ))
-            })?;
-        insert_glob.execute(params![
-            summary_id,
-            member_ordinal,
-            source_import_id,
-            route_ordinal,
-            module_path,
-            binder_scope,
-            target_unit_key.as_slice(),
-            dependency_ordinal,
-            target_module_path
-        ])?;
-        rows_written += 1;
+    if let Some(spool) = spool {
+        spool.visit("summary_glob_imports", 8, |rows, _| {
+            for row in rows {
+                with_writer_insert("rust_resolution_unit_summary_glob_imports", &[], || {
+                    Ok(insert_glob.execute(params![
+                        summary_id, &row[0], &row[1], &row[2], &row[3], &row[4], &row[5], &row[6],
+                        &row[7]
+                    ])?)
+                })?;
+                rows_written += 1;
+            }
+            Ok(())
+        })?;
     }
 
     let mut reexport_statement = conn.prepare_cached(&staged::sql(
@@ -5508,12 +6369,15 @@ fn write_rust_summary_rows(
          ORDER BY module_path, bound_name, target_crate_key, target_module_path, target_name",
     ))?;
     let mut reexport_rows = reexport_statement.query([unit.unit_key.as_slice()])?;
-    let mut insert_reexport = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_reexport_routes(
+    let mut insert_reexport =
+        with_writer_insert("rust_resolution_unit_summary_reexport_routes", &[], || {
+            Ok(conn.prepare_cached(
+                "INSERT INTO rust_resolution_unit_summary_reexport_routes(
              summary_id, module_path, bound_name, target_unit_key, dependency_ordinal,
              target_module_path, target_name, visibility, restricted_module_path)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-    )?;
+            )?)
+        })?;
     while let Some(row) = reexport_rows.next()? {
         let module_path: String = row.get(0)?;
         let bound_name: String = row.get(1)?;
@@ -5523,17 +6387,19 @@ fn write_rust_summary_rows(
         let visibility: String = row.get(5)?;
         let restricted_module_path: Option<String> = row.get(6)?;
         let dependency_ordinal = dependency_ordinal_for(target_unit_key);
-        insert_reexport.execute(params![
-            summary_id,
-            module_path,
-            bound_name,
-            target_unit_key.as_slice(),
-            dependency_ordinal,
-            target_module_path,
-            target_name,
-            visibility,
-            restricted_module_path
-        ])?;
+        with_writer_insert("rust_resolution_unit_summary_reexport_routes", &[], || {
+            Ok(insert_reexport.execute(params![
+                summary_id,
+                module_path,
+                bound_name,
+                target_unit_key.as_slice(),
+                dependency_ordinal,
+                target_module_path,
+                target_name,
+                visibility,
+                restricted_module_path
+            ])?)
+        })?;
         rows_written += 1;
     }
 
@@ -5545,11 +6411,17 @@ fn write_rust_summary_rows(
          WHERE selected=1 ORDER BY module_path, target_crate_key, target_module_path",
     ))?;
     let mut glob_reexport_rows = glob_reexport_statement.query([unit.unit_key.as_slice()])?;
-    let mut insert_glob_reexport = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_glob_reexport_routes(
+    let mut insert_glob_reexport = with_writer_insert(
+        "rust_resolution_unit_summary_glob_reexport_routes",
+        &[],
+        || {
+            Ok(conn.prepare_cached(
+                "INSERT INTO rust_resolution_unit_summary_glob_reexport_routes(
              summary_id, module_path, target_unit_key, dependency_ordinal,
              target_module_path, visibility, restricted_module_path)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?)
+        },
     )?;
     while let Some(row) = glob_reexport_rows.next()? {
         let module_path: String = row.get(0)?;
@@ -5558,15 +6430,21 @@ fn write_rust_summary_rows(
         let visibility: String = row.get(3)?;
         let restricted_module_path: Option<String> = row.get(4)?;
         let dependency_ordinal = dependency_ordinal_for(target_unit_key);
-        insert_glob_reexport.execute(params![
-            summary_id,
-            module_path,
-            target_unit_key.as_slice(),
-            dependency_ordinal,
-            target_module_path,
-            visibility,
-            restricted_module_path
-        ])?;
+        with_writer_insert(
+            "rust_resolution_unit_summary_glob_reexport_routes",
+            &[],
+            || {
+                Ok(insert_glob_reexport.execute(params![
+                    summary_id,
+                    module_path,
+                    target_unit_key.as_slice(),
+                    dependency_ordinal,
+                    target_module_path,
+                    visibility,
+                    restricted_module_path
+                ])?)
+            },
+        )?;
         rows_written += 1;
     }
 
@@ -5575,17 +6453,27 @@ fn write_rust_summary_rows(
                 restricted_module_path, declaration_blob_id,declaration_site,
                 target_crate_key,target_module_path,target_name,
                 declaration_kind,target_occurrences
-         FROM $stage.exports WHERE unit_key = ?1
+         FROM $stage.exports WHERE unit_key = ?1 AND origin = 'declaration'
          ORDER BY module_path, namespace, name",
     ))?;
     let mut export_rows = export_statement.query([unit.unit_key.as_slice()])?;
-    let mut insert_export = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_exports(
+    let mut insert_export = with_writer_insert(
+        "rust_resolution_unit_summary_exports_surface",
+        &[MainReadRule {
+            table: "surface_ids",
+            columns: Some(&["set_id", "id_space", "dense_id", "surface_ordinal"]),
+        }],
+        || {
+            Ok(conn.prepare_cached(&format!(
+        "INSERT INTO rust_resolution_unit_summary_exports_surface(
              summary_id, module_path, namespace, name, identity_id, visibility,
-             restricted_module_path, origin, declaration_member_ordinal, declaration_site,
+             restricted_module_path, origin, declaration_member_ordinal, declaration_site_surface_ordinal,
              alias_dependency_ordinal, target_unit_key, alias_identity_id,
              target_module_path, target_name, declaration_kind, occurrences)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, {site}, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        site = placement_impl::ordinal("?9", 0, "?10"),
+        ))?)
+        },
     )?;
     while let Some(row) = export_rows.next()? {
         let module_path: String = row.get(0)?;
@@ -5595,160 +6483,188 @@ fn write_rust_summary_rows(
         let visibility: String = row.get(4)?;
         let restricted_module_path: Option<String> = row.get(5)?;
         let declaration_blob_id: Option<i64> = row.get(6)?;
-        let (identity_id, _) = identity_for_name(conn, &namespace, &name)?.ok_or_else(|| {
-            StoreError::corrupt(format!(
-                "{}: Rust summary export {module_path}::{namespace}:{name} has no identity",
-                unit.label
-            ))
-        })?;
-        let (
-            declaration_member_ordinal,
-            stored_site,
-            alias_dependency_ordinal,
-            target_unit_key,
-            alias_identity_id,
-            target_module_path,
-            target_name,
-        ) = if origin == "declaration" {
-            let identities = conn
-                .prepare_cached(&staged::sql(STAGED_DECLARATION_IDENTITY_SQL))?
-                .query_map(
-                    params![
-                        unit.unit_key.as_slice(),
-                        module_path,
-                        namespace,
-                        name,
-                        declaration_blob_id,
-                        row.get::<_, i64>(7)?
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, Option<i64>>(0)?,
-                            row.get::<_, Option<Vec<u8>>>(1)?,
-                        ))
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(
-                identities.len(),
-                1,
-                "{}: expected one topology identity for {module_path}::{namespace}:{name}; identities={identities:?}",
-                unit.label
-            );
-            let (shared_identity, local_identity_digest) =
-                identities.into_iter().next().expect("one identity checked");
-            assert_ne!(
-                shared_identity.is_some(),
-                local_identity_digest.is_some(),
-                "{}: Rust declaration identity must be exactly shared or fragment-local: module={module_path:?}, namespace={namespace:?}, name={name:?}, shared={shared_identity:?}, local={local_identity_digest:?}",
-                unit.label
-            );
-            // The export names the member that holds the topology's declaring blob, at the
-            // topology's declaring site (the identity query above proved it is a definition
-            // site of that blob). The file that places the module is not the declaring file when
-            // the declaration is in an `include!`d file, and a fragment-local identity digest is
-            // not unique across files, so the member is never found by matching an identity.
-            // Among members of that blob, one placed at this module path comes first (the same
-            // bytes at two paths declare it once per module), then the lowest ordinal. When no
-            // member holds the blob the row has no local member: a reader sees the declaration
-            // as unavailable, never as another file's.
-            let declaring_blob = declaration_blob_id.ok_or_else(|| {
+        let identity_id = identities
+            .get(&namespace)
+            .and_then(|names| names.get(&name))
+            .copied()
+            .ok_or_else(|| {
+                StoreError::corrupt(format!(
+                    "{}: Rust summary export {module_path}::{namespace}:{name} has no identity",
+                    unit.label
+                ))
+            })?;
+        let identities = with_writer_main_reads(
+            &[
+                MainReadRule {
+                    table: "resolution_semantic_sites",
+                    columns: Some(&["blob_id", "source_site", "semantic_role", "semantic_key"]),
+                },
+                MainReadRule {
+                    table: "resolution_semantic_catalog",
+                    columns: Some(&["blob_id", "local_key", "shared_identity", "identity_digest"]),
+                },
+            ],
+            || {
+                Ok(conn
+                    .prepare_cached(&staged::sql(STAGED_DECLARATION_IDENTITY_SQL))?
+                    .query_map(
+                        params![
+                            unit.unit_key.as_slice(),
+                            module_path,
+                            namespace,
+                            name,
+                            declaration_blob_id,
+                            row.get::<_, i64>(7)?
+                        ],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<i64>>(0)?,
+                                row.get::<_, Option<Vec<u8>>>(1)?,
+                            ))
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            },
+        )?;
+        assert_eq!(
+            identities.len(),
+            1,
+            "{}: expected one topology identity for {module_path}::{namespace}:{name}; identities={identities:?}",
+            unit.label
+        );
+        let (shared_identity, local_identity_digest) =
+            identities.into_iter().next().expect("one identity checked");
+        assert_ne!(
+            shared_identity.is_some(),
+            local_identity_digest.is_some(),
+            "{}: Rust declaration identity must be exactly shared or fragment-local: module={module_path:?}, namespace={namespace:?}, name={name:?}, shared={shared_identity:?}, local={local_identity_digest:?}",
+            unit.label
+        );
+        let declaring_blob = declaration_blob_id.ok_or_else(|| {
                 StoreError::corrupt(format!(
                     "{}: Rust declaration export {module_path}::{namespace}:{name} has no declaring blob",
                     unit.label
                 ))
             })?;
-            let member_ordinal: Option<i64> = conn
-                .prepare_cached(
-                    // The placement is a correlated EXISTS, not a join: a LEFT JOIN of the
-                    // placements view is materialized and gets an automatic index.
-                    "SELECT members.member_ordinal
-                     FROM resolution_unit_summary_members AS members
-                     WHERE members.summary_id = ?1 AND members.blob_id = ?2
-                     ORDER BY NOT EXISTS (
-                       SELECT 1 FROM rust_unit_summary_placements AS placement
-                       WHERE placement.summary_id = members.summary_id
-                         AND placement.member_ordinal = members.member_ordinal
-                         AND placement.module_path = ?3),
-                       members.member_ordinal
-                     LIMIT 1",
-                )?
-                .query_row(params![summary_id, declaring_blob, module_path], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            if member_ordinal.is_none() {
-                return Err(StoreError::corrupt(format!(
-                    "{}: own Rust export {module_path}::{namespace}:{name} has no placed declaring member for blob {declaring_blob}",
-                    unit.label
-                )));
-            }
-            let source_site = row.get::<_, i64>(7)?;
-            (
-                member_ordinal,
-                member_ordinal.map(|_| source_site),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-        } else {
-            let target_unit_key = digest_from_row(row.get::<_, Vec<u8>>(8)?)?;
-            let target_module_path: String = row.get(9)?;
-            let target_name: String = row.get(10)?;
-            let target = walk.export_target(
-                conn,
-                reader,
-                unit.unit_key,
-                topology_id,
-                &namespace,
-                (target_unit_key, target_module_path, target_name),
-                &dependency_ordinals,
-            )?;
-            // A target the walk cannot prove is a gap in the shared exports
-            // (`unresolved_reexport`), and it has no child row either.
-            let Some(target) = target else {
-                continue;
-            };
-            (
-                None,
-                None,
-                target.dependency_ordinal,
-                Some(target.target_unit_key),
-                Some(target.identity.identity_id),
-                Some(target.target_module_path),
-                Some(target.target_name),
-            )
-        };
+        let member_ordinal: Option<i64> = with_writer_main_reads(
+            &[
+                MainReadRule {
+                    table: "rust_resolution_unit_summary_placement_attributes_surface",
+                    columns: None,
+                },
+                MainReadRule {
+                    table: "resolution_unit_summary_members",
+                    columns: Some(&[
+                        "summary_id",
+                        "blob_id",
+                        "member_ordinal",
+                        "rel_path",
+                        "source_role",
+                    ]),
+                },
+            ],
+            || {
+                Ok(conn
+                    .prepare_cached(placement_impl::EXPORT_MEMBER_SQL)?
+                    .query_row(params![summary_id, declaring_blob, module_path], |row| {
+                        row.get(0)
+                    })
+                    .optional()?)
+            },
+        )?;
+        if member_ordinal.is_none() {
+            return Err(StoreError::corrupt(format!(
+                "no placed member for Rust export {module_path}::{name} in blob {declaring_blob}"
+            )));
+        }
+        let source_site = row.get::<_, i64>(7)?;
         // Carry metadata from the exact source row whose local member/site or
         // symbolic target was mapped above. Both export tables enforce target
         // uniqueness, so another same-name target cannot supply this metadata.
-        insert_export.execute(params![
-            summary_id,
-            module_path,
-            namespace,
-            name,
-            identity_id,
-            visibility,
-            restricted_module_path,
-            origin,
-            declaration_member_ordinal,
-            stored_site,
-            alias_dependency_ordinal,
-            target_unit_key.map(|key| key.to_vec()),
-            alias_identity_id,
-            target_module_path,
-            target_name,
-            row.get::<_, String>(11)?,
-            row.get::<_, i64>(12)?
-        ])?;
+        with_writer_insert(
+            "rust_resolution_unit_summary_exports_surface",
+            &[MainReadRule {
+                table: "surface_ids",
+                columns: Some(&["set_id", "id_space", "dense_id", "surface_ordinal"]),
+            }],
+            || {
+                Ok(insert_export.execute(params![
+                    summary_id,
+                    module_path,
+                    namespace,
+                    name,
+                    identity_id,
+                    visibility,
+                    restricted_module_path,
+                    origin,
+                    member_ordinal,
+                    source_site,
+                    Option::<i64>::None,
+                    Option::<Vec<u8>>::None,
+                    Option::<i64>::None,
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, i64>(12)?
+                ])?)
+            },
+        )?;
         rows_written += 1;
+    }
+
+    let mut insert_reexport =
+        with_writer_insert("rust_resolution_unit_summary_exports_surface", &[], || {
+            Ok(conn.prepare_cached(
+                "INSERT INTO rust_resolution_unit_summary_exports_surface(
+             summary_id, module_path, namespace, name, identity_id, visibility,
+             origin, restricted_module_path, declaration_member_ordinal,
+             declaration_site_surface_ordinal, alias_dependency_ordinal,
+             target_unit_key, alias_identity_id, target_module_path, target_name,
+             declaration_kind, occurrences)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,?9,?10,?11,?12,?13,?14,?15)",
+            )?)
+        })?;
+    if let Some(spool) = spool {
+        spool.visit("summary_reexports", 15, |rows, _| {
+            for row in rows {
+                with_writer_insert("rust_resolution_unit_summary_exports_surface", &[], || {
+                    Ok(insert_reexport.execute(params![
+                        summary_id, &row[0], &row[1], &row[2], &row[3], &row[4], &row[5], &row[6],
+                        &row[7], &row[8], &row[9], &row[10], &row[11], &row[12], &row[13]
+                    ])?)
+                })?;
+                rows_written += 1;
+            }
+            Ok(())
+        })?;
     }
 
     // Readers rely on the current derivation-version filter. NULL exact_fqn
     // with fqn_ambiguous=0 means unknown, never absent.
-    rows_written += conn.prepare_cached(&staged::with_sources(&format!(
+    rows_written += with_writer_insert(
+        "rust_resolution_unit_summary_generated_names",
+        &[
+            MainReadRule {
+                table: "resolution_unit_summary_members",
+                columns: Some(&[
+                    "summary_id",
+                    "blob_id",
+                    "member_ordinal",
+                    "rel_path",
+                    "source_role",
+                ]),
+            },
+            MainReadRule {
+                table: "source_declaration_units",
+                columns: Some(&["blob_id", "declaration_id", "unit_key"]),
+            },
+            MainReadRule {
+                table: "code_units",
+                columns: Some(&["blob_id", "unit_key", "exact_fqn"]),
+            },
+        ],
+        || {
+            Ok(conn.prepare_cached(&staged::with_sources(&format!(
         ", candidates AS (         SELECT DISTINCT ?1 AS summary_id, items.module_path, members.member_ordinal,
                 items.invocation_occurrence_id, items.declaration_id, items.namespace,
                 items.name, items.visibility, items.restricted_module_path,
@@ -5764,10 +6680,25 @@ fn write_rust_summary_rows(
          LEFT JOIN source_declaration_units mapping ON mapping.blob_id=items.blob_id AND mapping.declaration_id=items.declaration_id
          LEFT JOIN code_units generated_unit ON generated_unit.blob_id=mapping.blob_id AND generated_unit.unit_key=mapping.unit_key
          WHERE items.unit_key = ?2) {}", GENERATED_NAMES_CERTAINTY_INSERT_SQL,
-    )))?.execute(params![summary_id, unit.unit_key.as_slice()])?;
-    rows_written += conn
-        .prepare_cached(&staged::with_sources(
-            "INSERT INTO rust_resolution_unit_summary_macro_decisions(
+    )))?.execute(params![summary_id, unit.unit_key.as_slice()])?)
+        },
+    )?;
+    rows_written += with_writer_insert(
+        "rust_resolution_unit_summary_macro_decisions",
+        &[MainReadRule {
+            table: "resolution_unit_summary_members",
+            columns: Some(&[
+                "summary_id",
+                "blob_id",
+                "member_ordinal",
+                "rel_path",
+                "source_role",
+            ]),
+        }],
+        || {
+            Ok(conn
+                .prepare_cached(&staged::with_sources(
+                    "INSERT INTO rust_resolution_unit_summary_macro_decisions(
              summary_id, member_ordinal, invocation_occurrence_id, decoration_cfg)
          SELECT DISTINCT ?1, members.member_ordinal, decisions.invocation_occurrence_id,
                 decisions.decoration_cfg
@@ -5779,22 +6710,39 @@ fn write_rust_summary_rows(
           AND members.rel_path = sources.rel_path
           AND members.source_role = sources.source_kind
          WHERE decisions.unit_key = ?2",
-        ))?
-        .execute(params![summary_id, unit.unit_key.as_slice()])?;
-    rows_written += conn
-        .prepare_cached(GENERATED_NAME_OCCURRENCES_SQL)?
-        .execute([summary_id])?;
-    rows_written += write_rust_binding_authority(conn, unit, topology_id, summary_id)?;
-    rows_written += write_rust_inherent_impls(conn, unit, topology_id, summary_id)?;
-    rows_written += write_rust_trait_endpoints(
-        conn,
-        unit,
-        topology_id,
-        summary_id,
-        &dependency_ordinal_for,
-        reader,
+                ))?
+                .execute(params![summary_id, unit.unit_key.as_slice()])?)
+        },
     )?;
-    rows_written += write_rust_effective_bindings(conn, unit, topology_id, summary_id, reader)?;
+    rows_written += with_writer_main_reads(
+        &[
+            MainReadRule {
+                table: "rust_resolution_unit_summary_generated_names",
+                columns: None,
+            },
+            MainReadRule {
+                table: "resolution_unit_summary_members",
+                columns: Some(&["summary_id", "member_ordinal", "blob_id"]),
+            },
+        ],
+        || {
+            Ok(conn
+                .prepare_cached(GENERATED_NAME_OCCURRENCES_SQL)?
+                .execute([summary_id])?)
+        },
+    )?;
+    rows_written += write_rust_binding_authority(conn, unit, pass_unit_id, summary_id)?;
+    rows_written += write_rust_inherent_impls(conn, unit, pass_unit_id, summary_id)?;
+    rows_written += write_rust_trait_endpoints(conn, summary_id, spool)?;
+    rows_written += write_rust_effective_bindings(conn, summary_id, spool)?;
+    rows_written += placement_impl::seal(conn, summary_id)?;
+
+    #[cfg(any(test, feature = "test-support"))]
+    assert_eq!(
+        _reader.call_count() - foreign_calls,
+        0,
+        "Rust summary writer must not read foreign summaries"
+    );
 
     Ok(rows_written)
 }
@@ -5833,9 +6781,10 @@ struct RustClosureBinding {
     binder_scope: i64,
     route_ordinal: i64,
     first_import: Option<(i64, i64)>,
+    first_import_index: Option<usize>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 struct RustClosureBindingRef {
     unit_key: [u8; 32],
     module_path: String,
@@ -5844,7 +6793,7 @@ struct RustClosureBindingRef {
     identity_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 struct RustClosureProvenance {
     member_ordinal: i64,
     import_id: i64,
@@ -5869,7 +6818,536 @@ struct RustClosureImport {
     target_name: Option<String>,
     domain: RustClosureDomain,
     importer_module: RustModuleKey,
-    external_targets: Vec<RustClosureBinding>,
+    // Many imports can consume the same foreign name. Share its immutable
+    // candidates instead of copying them into every route.
+    external_targets: std::sync::Arc<[RustClosureBinding]>,
+}
+
+// The staged inputs of the closure use the same member and placement keys as
+// the rows the writer will publish. No database-assigned summary id is needed.
+struct RustClosureStagedDeclaration {
+    member: i64,
+    module: String,
+    namespace: String,
+    name: String,
+    identity: i64,
+    visibility: String,
+    restriction: Option<String>,
+}
+
+struct RustClosureStagedModule {
+    member: i64,
+    child: String,
+    parent: String,
+    name: String,
+    visibility: String,
+    declaration: i64,
+}
+
+struct RustClosureStagedRoute {
+    member: i64,
+    import_id: i64,
+    import_ordinal: i64,
+    binder_scope: i64,
+    module: String,
+    namespace: String,
+    name: String,
+    provider: ([u8; 32], String, String),
+    visibility: String,
+    local_start: Option<i64>,
+    is_extern_crate: bool,
+    target: ([u8; 32], String, String),
+}
+
+struct RustClosureStagedInputs {
+    member_identity: HashMap<i64, RustPathIdentity>,
+    root_member: Option<i64>,
+    module_kinds: HashSet<String>,
+    declarations: Vec<RustClosureStagedDeclaration>,
+    modules: Vec<RustClosureStagedModule>,
+    routes: Vec<RustClosureStagedRoute>,
+}
+
+pub(crate) fn staged_glob_inputs_sql() -> String {
+    staged::with_sources(
+        ", source_blobs AS (SELECT DISTINCT blob_id FROM sources_selected)
+         SELECT 0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+           EXISTS(SELECT 1 FROM $stage.attempts staged
+             JOIN temp.rust_unit_summary_units selected ON selected.crate_key=staged.unit_key
+             WHERE selected.selected_unit_id IS NOT NULL
+               AND selected.content_witness=staged.content_witness
+               AND staged.unit_key=?2 AND staged.producer=?3)
+           FROM $stage.context WHERE unit_key=?2
+         UNION ALL
+         SELECT 1,targets.blob_id,targets.ordinal,targets.source_import_id,targets.module_path,
+                targets.is_glob,NULL,NULL,NULL
+           FROM source_blobs CROSS JOIN source_rust_import_targets targets USING(blob_id)
+          WHERE targets.is_glob=1
+         UNION ALL
+         SELECT 2,globs.blob_id,globs.import_ordinal,route_target.source_import_id,globs.module_path,globs.binder_scope,
+                globs.target_crate_key,globs.target_module_path,NULL
+           FROM $stage.globs globs
+           LEFT JOIN main.rust_import_targets route_target
+             ON route_target.blob_id=globs.blob_id AND route_target.ordinal=globs.import_ordinal
+          WHERE globs.unit_key=?2
+         UNION ALL
+         SELECT 3,source.blob_id,NULL,NULL,source.container_path,scope.resolution_scope,NULL,NULL,NULL
+           FROM sources_selected source
+           CROSS JOIN source_rust_module_scopes scope
+             ON scope.blob_id=source.blob_id AND scope.ordinal=source.scope_ordinal"
+    )
+}
+
+// Read staged glob routes, source targets and the selected witness together.
+// The resulting rows are the only input to both closure completeness and the
+// summary writer; foreign targets are recorded before publication.
+type RustGlobDerivation = (HashSet<(i64, String, String)>, Vec<([u8; 32], Option<i64>)>);
+
+fn derive_rust_globs(
+    conn: &Connection,
+    unit: &UnitInputs,
+    dependencies: &[ConsumedDependency],
+    reader: &mut ForeignReader<'_>,
+    module_kinds: &HashSet<String>,
+    cancellation: &crate::CancellationToken,
+    spool: &mut staged::SummarySpool<'_>,
+) -> Result<RustGlobDerivation> {
+    use rusqlite::types::Value;
+    let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (ordinal, member) in unit.members.iter().enumerate() {
+        by_blob.entry(member.blob_id).or_default().push(ordinal);
+    }
+    let mut by_placement: HashMap<(i64, &str), Vec<usize>> = HashMap::new();
+    let mut seen_placements = HashSet::new();
+    for placement in &unit.placements {
+        let path = placement.container_path.as_str();
+        if seen_placements.insert((placement.member_ordinal, path)) {
+            let key = (unit.members[placement.member_ordinal].blob_id, path);
+            by_placement
+                .entry(key)
+                .or_default()
+                .push(placement.member_ordinal);
+        }
+    }
+    let sql = staged_glob_inputs_sql();
+    let mut statement = conn.prepare_cached(&sql)?;
+    let mut rows = statement.query(params![
+        unit.unit_id,
+        unit.unit_key.as_slice(),
+        rust_unit_summary_derivation_identity().as_slice()
+    ])?;
+    let mut selected = None;
+    let mut targets = Vec::new();
+    let mut scoped_modules: HashMap<(i64, i64), HashSet<String>> = HashMap::new();
+    let mut routes = Vec::new();
+    while let Some(row) = rows.next()? {
+        match row.get::<_, i64>(0)? {
+            0 => selected = Some(row.get::<_, bool>(8)?),
+            1 => {
+                targets.push((
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, String>(4)?,
+                ));
+            }
+            2 => routes.push((
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                digest_from_row(row.get(6)?)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<i64>>(3)?,
+            )),
+            3 => {
+                if let Some(scope) = row.get::<_, Option<i64>>(5)? {
+                    scoped_modules
+                        .entry((row.get(1)?, scope))
+                        .or_default()
+                        .insert(row.get(4)?);
+                }
+            }
+            _ => unreachable!("staged glob row kind"),
+        }
+    }
+    let selected = selected.ok_or_else(|| {
+        StoreError::corrupt(format!(
+            "{}: Rust summary has no staged context",
+            unit.label
+        ))
+    })?;
+    assert!(
+        selected,
+        "summary publication requires owned staged products: {}",
+        unit.label
+    );
+    let ordinals = super::unit_summaries::dependency_ordinals(dependencies);
+    let mut resolved = HashSet::new();
+    let foreign: BTreeSet<_> = routes
+        .iter()
+        .filter_map(|route| {
+            (route.4 != unit.unit_key
+                && module_kinds.contains(&route.2)
+                && scoped_modules
+                    .get(&(route.0, route.3))
+                    .is_some_and(|modules| modules.contains(&route.2)))
+            .then_some(route.4)
+        })
+        .collect();
+    let mut route_index = 0;
+    let mut member_index = 0;
+    spool.append("summary_glob_imports", std::iter::from_fn(|| loop {
+        let (blob, ordinal, module, scope, target_key, target_module, source_id) = routes.get(route_index)?;
+        let path = if module == "crate" { "" } else { module.as_str() };
+        let members = by_placement.get(&(*blob, path)).map(Vec::as_slice).unwrap_or_default();
+        let Some(&member) = members.get(member_index) else {
+            route_index += 1;
+            member_index = 0;
+            continue;
+        };
+        member_index += 1;
+        let Some(source_id) = *source_id else {
+            return Some(Err(StoreError::corrupt(format!(
+                "{}: resolved Rust glob route has no source_imports.import_id: module={module:?}, blob={blob}, ordinal={ordinal}", unit.label))));
+        };
+        let dependency = if *target_key == unit.unit_key { None } else { ordinals.get(target_key).map(|ordinal| *ordinal as i64) };
+        resolved.insert((member,source_id));
+        return Some(Ok(vec![Value::Integer(member as i64),Value::Integer(source_id),Value::Integer(*ordinal),
+            Value::Text(module.clone()),Value::Integer(*scope),Value::Blob(target_key.to_vec()),
+            dependency.map(Value::Integer).unwrap_or(Value::Null),Value::Text(target_module.clone())]));
+    }))?;
+    let foreign_globs = foreign
+        .into_iter()
+        .map(|key| {
+            if cancellation.is_cancelled() {
+                return Err(StoreError::cancelled(
+                    "Rust foreign glob selection cancelled",
+                ));
+            }
+            Ok((key, reader.consume(key, ReadKind::ClosureBindings)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut unresolved = HashSet::new();
+    for (blob, source_id, module) in targets {
+        for &member in by_blob.get(&blob).into_iter().flatten() {
+            if source_id.is_none_or(|source_id| !resolved.contains(&(member, source_id))) {
+                unresolved.insert((
+                    member as i64,
+                    "unresolved_import".to_owned(),
+                    module.clone(),
+                ));
+            }
+        }
+    }
+    Ok((unresolved, foreign_globs))
+}
+
+pub(crate) fn staged_closure_modules_sql() -> String {
+    staged::with_sources(
+        ", module_candidates AS (
+          SELECT module_path AS path,'module' AS kind,0 AS priority,row_ordinal
+            FROM $stage.sources WHERE unit_key=?2 AND placement<>'include'
+          UNION ALL SELECT container_path,kind,1,row_ordinal FROM $stage.containers WHERE unit_key=?2
+         ), module_kinds AS (
+          SELECT path,kind,row_number() OVER(PARTITION BY path ORDER BY priority,row_ordinal) choice
+          FROM module_candidates
+         ), source_blobs AS (SELECT DISTINCT blob_id FROM sources_selected)
+         SELECT 0,path,NULL,NULL,NULL FROM module_kinds WHERE choice=1 AND kind='module'
+         UNION ALL
+         SELECT 1,source.blob_id,declaration.module_name,property.visibility,declaration.declaration_id
+         FROM source_blobs source
+         CROSS JOIN source_rust_module_declarations declaration ON declaration.blob_id=source.blob_id
+         CROSS JOIN source_rust_declaration_properties property ON property.blob_id=declaration.blob_id
+          AND property.declaration_id=declaration.declaration_id"
+    )
+}
+
+fn rust_closure_staged_inputs(
+    conn: &Connection,
+    unit: &UnitInputs,
+    identities: &RustSummaryIdentities,
+) -> Result<RustClosureStagedInputs> {
+    let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut by_path: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (ordinal, member) in unit.members.iter().enumerate() {
+        by_blob.entry(member.blob_id).or_default().push(ordinal);
+        by_path.entry(&member.rel_path).or_default().push(ordinal);
+    }
+    let placements: HashSet<(usize, &str)> = unit
+        .placements
+        .iter()
+        .map(|p| (p.member_ordinal, p.container_path.as_str()))
+        .collect();
+    let member_key = |ordinal: usize| {
+        let member = &unit.members[ordinal];
+        (
+            member.rel_path.as_str(),
+            member.source_role.as_str(),
+            ordinal,
+        )
+    };
+    let mut first_member_by_blob = HashMap::new();
+    for (ordinal, member) in unit.members.iter().enumerate() {
+        first_member_by_blob
+            .entry(member.blob_id)
+            .and_modify(|first: &mut usize| {
+                if member_key(ordinal) < member_key(*first) {
+                    *first = ordinal;
+                }
+            })
+            .or_insert(ordinal);
+    }
+    let mut first_member_by_placement = HashMap::new();
+    let mut members_by_placement: HashMap<(i64, &str), Vec<usize>> = HashMap::new();
+    for &(ordinal, path) in &placements {
+        first_member_by_placement
+            .entry((unit.members[ordinal].blob_id, path))
+            .and_modify(|first: &mut usize| {
+                if member_key(ordinal) < member_key(*first) {
+                    *first = ordinal;
+                }
+            })
+            .or_insert(ordinal);
+        members_by_placement
+            .entry((unit.members[ordinal].blob_id, path))
+            .or_default()
+            .push(ordinal);
+    }
+    let root_member = unit
+        .placements
+        .iter()
+        .filter(|p| p.container_path.is_empty())
+        .map(|p| p.member_ordinal as i64)
+        .min();
+    let mut member_identity = HashMap::new();
+    let mut naming = conn.prepare_cached(&staged::sql(
+        "SELECT rel_path,json(package_components),json(root_components) FROM $stage.naming WHERE unit_key=?1"
+    ))?;
+    let mut rows = naming.query([unit.unit_key.as_slice()])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let package_json: String = row.get(1)?;
+        let root_json: String = row.get(2)?;
+        let package: Vec<String> = serde_json::from_str(&package_json).map_err(|error| {
+            StoreError::corrupt(format!(
+                "invalid Rust member package components {package_json:?}: {error}"
+            ))
+        })?;
+        let root: Vec<String> = serde_json::from_str(&root_json).map_err(|error| {
+            StoreError::corrupt(format!(
+                "invalid Rust member root components {root_json:?}: {error}"
+            ))
+        })?;
+        for &ordinal in by_path.get(path.as_str()).into_iter().flatten() {
+            member_identity.insert(
+                ordinal as i64,
+                RustPathIdentity {
+                    package: package.join("."),
+                    crate_root_package: root.join("."),
+                },
+            );
+        }
+    }
+    let mut declarations = Vec::new();
+    let mut statement = conn.prepare_cached(&staged::sql(
+        "SELECT exports.module_path,exports.namespace,exports.name,exports.visibility,exports.restricted_module_path,
+                exports.declaration_blob_id,exports.declaration_site,
+                EXISTS(SELECT 1 FROM source_native_declaration_bridges bridge
+                  JOIN source_rust_module_declarations module ON module.blob_id=bridge.blob_id
+                   AND module.declaration_id=bridge.declaration_id
+                  WHERE bridge.blob_id=exports.declaration_blob_id AND bridge.source_site=exports.declaration_site
+                    AND module.module_name=exports.name)
+         FROM $stage.exports exports WHERE exports.unit_key=?1 AND exports.origin='declaration'"
+    ))?;
+    let mut rows = statement.query([unit.unit_key.as_slice()])?;
+    while let Some(row) = rows.next()? {
+        let module: String = row.get(0)?;
+        let namespace: String = row.get(1)?;
+        let name: String = row.get(2)?;
+        let blob: i64 = row.get(5)?;
+        let path = if module == "crate" {
+            ""
+        } else {
+            module.as_str()
+        };
+        let member = first_member_by_placement
+            .get(&(blob, path))
+            .or_else(|| first_member_by_blob.get(&blob))
+            .copied()
+            .ok_or_else(|| {
+                StoreError::corrupt(format!(
+                    "no placed member for Rust export {module}::{name} in blob {blob}"
+                ))
+            })?;
+        if namespace == "type" && placements.contains(&(member, path)) && row.get::<_, bool>(7)? {
+            continue;
+        }
+        let identity = identities
+            .get(&namespace)
+            .and_then(|names| names.get(&name))
+            .copied()
+            .ok_or_else(|| {
+                StoreError::corrupt(format!(
+                    "{}: Rust summary export {module}::{namespace}:{name} has no identity",
+                    unit.label
+                ))
+            })?;
+        declarations.push(RustClosureStagedDeclaration {
+            member: member as i64,
+            module,
+            namespace,
+            name,
+            identity,
+            visibility: row.get(3)?,
+            restriction: row.get(4)?,
+        });
+    }
+    declarations.sort_unstable_by(|a, b| {
+        (&a.member, &a.module, &a.namespace, &a.name).cmp(&(
+            &b.member,
+            &b.module,
+            &b.namespace,
+            &b.name,
+        ))
+    });
+    // Load one unit's module kinds and blob-keyed declarations once, then
+    // join through the unit's in-memory placement index.
+    let mut module_kinds = HashSet::new();
+    type ModuleNames = HashMap<String, Vec<(String, i64)>>;
+    let mut declarations_by_blob: HashMap<i64, ModuleNames> = HashMap::new();
+    let mut statement = conn.prepare_cached(&staged_closure_modules_sql())?;
+    let mut rows = statement.query(params![unit.unit_id, unit.unit_key.as_slice()])?;
+    while let Some(row) = rows.next()? {
+        match row.get::<_, i64>(0)? {
+            0 => {
+                module_kinds.insert(row.get::<_, String>(1)?);
+            }
+            1 => declarations_by_blob
+                .entry(row.get(1)?)
+                .or_default()
+                .entry(row.get(2)?)
+                .or_default()
+                .push((row.get(3)?, row.get(4)?)),
+            _ => unreachable!("staged Rust module row kind"),
+        }
+    }
+    let mut placed: HashMap<&str, HashSet<usize>> = HashMap::new();
+    for &(member, path) in &placements {
+        placed.entry(path).or_default().insert(member);
+    }
+    let mut modules = Vec::new();
+    for container in &unit.containers {
+        let Some(parent) = &container.parent_path else {
+            continue;
+        };
+        let child = if container.path.is_empty() {
+            "crate"
+        } else {
+            &container.path
+        };
+        if child == "crate" || !module_kinds.contains(child) {
+            continue;
+        }
+        let parent_path = if parent.is_empty() {
+            "crate"
+        } else {
+            parent.as_str()
+        };
+        let Some(name) = child
+            .strip_prefix(parent_path)
+            .and_then(|suffix| suffix.strip_prefix("::"))
+        else {
+            continue;
+        };
+        for &member in placed.get(parent.as_str()).into_iter().flatten() {
+            let blob = unit.members[member].blob_id;
+            let names = declarations_by_blob
+                .get(&blob)
+                .and_then(|names| names.get(name));
+            for (visibility, declaration) in names.into_iter().flatten() {
+                modules.push(RustClosureStagedModule {
+                    member: member as i64,
+                    child: child.to_owned(),
+                    parent: parent_path.to_owned(),
+                    name: name.to_owned(),
+                    visibility: visibility.clone(),
+                    declaration: *declaration,
+                });
+            }
+        }
+    }
+    modules.sort_unstable_by(|a, b| {
+        (&a.member, &a.parent, &a.name, &a.declaration).cmp(&(
+            &b.member,
+            &b.parent,
+            &b.name,
+            &b.declaration,
+        ))
+    });
+
+    let mut routes = Vec::new();
+    let mut statement = conn.prepare_cached(&staged_binding_provenance_read_sql())?;
+    let mut rows = statement.query([unit.unit_key.as_slice()])?;
+    while let Some(row) = rows.next()? {
+        let blob: i64 = row.get(0)?;
+        let module: String = row.get(4)?;
+        let path = if module == "crate" {
+            ""
+        } else {
+            module.as_str()
+        };
+        for &member in members_by_placement
+            .get(&(blob, path))
+            .into_iter()
+            .flatten()
+        {
+            routes.push(RustClosureStagedRoute {
+                member: member as i64,
+                import_id: row.get(1)?,
+                import_ordinal: row.get(2)?,
+                binder_scope: row.get(3)?,
+                module: module.clone(),
+                namespace: row.get(5)?,
+                name: row.get(6)?,
+                provider: (digest_from_row(row.get(7)?)?, row.get(8)?, row.get(9)?),
+                visibility: row.get(10)?,
+                local_start: row.get(11)?,
+                is_extern_crate: row.get(12)?,
+                target: (digest_from_row(row.get(13)?)?, row.get(14)?, row.get(15)?),
+            });
+        }
+    }
+    routes.sort_unstable_by(|a, b| {
+        (
+            &a.member,
+            &a.import_ordinal,
+            &a.namespace,
+            &a.name,
+            &a.provider,
+            &a.target,
+            &a.module,
+            &a.binder_scope,
+        )
+            .cmp(&(
+                &b.member,
+                &b.import_ordinal,
+                &b.namespace,
+                &b.name,
+                &b.provider,
+                &b.target,
+                &b.module,
+                &b.binder_scope,
+            ))
+    });
+
+    Ok(RustClosureStagedInputs {
+        member_identity,
+        root_member,
+        module_kinds,
+        declarations,
+        modules,
+        routes,
+    })
 }
 
 fn rust_closure_domain_from_columns(
@@ -5954,42 +7432,26 @@ fn rust_closure_intersection(
     target.intersect(edge)
 }
 
-/// The closure's bindings indexed by key, with ordered binding IDs grouped by
-/// module path. An import route asks for the bindings of one target module, the
-/// fixpoint asks once per import per round, and attaching provider edges asks
-/// twice per import, so that question reads the module's group instead of
-/// scanning every binding of the unit: the scan made the Rust unit-summary
-/// reconcile of this repository's own crates quadratic in the writer thread
-/// (#5990, #6357). Each group keeps key order, so iterating a group
-/// visits the same bindings in the same order as the original ordered map.
-/// Point lookup hashes the full key. Module traversal reads dense IDs directly,
-/// without hashing or comparing the strings again. Everything here belongs to
-/// one derivation and is dropped after its rows are written.
+/// Bindings are indexed both by their full key and by module and name.
 #[derive(Default)]
 struct RustClosureBindings {
     by_key: HashMap<RustClosureBindingKey, u32>,
-    by_module: HashMap<String, Vec<u32>>,
+    by_name: HashMap<String, HashMap<String, Vec<u32>>>,
     bindings: Vec<RustClosureBinding>,
 }
 
 impl RustClosureBindings {
-    fn in_module<'a>(
+    fn named<'a>(
         &'a self,
         module_path: &str,
+        name: &str,
     ) -> impl Iterator<Item = &'a RustClosureBinding> + 'a {
-        self.by_module
+        self.by_name
             .get(module_path)
+            .and_then(|names| names.get(name))
             .into_iter()
             .flatten()
             .map(|&id| &self.bindings[id as usize])
-    }
-
-    fn values(&self) -> impl Iterator<Item = &RustClosureBinding> {
-        // Hash iteration never determines row order. Keys are unique and their
-        // total order is exactly the original BTreeMap's traversal order.
-        let mut bindings = self.bindings.iter().collect::<Vec<_>>();
-        bindings.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-        bindings.into_iter()
     }
 }
 
@@ -6000,6 +7462,7 @@ fn rust_closure_insert_binding(
     binder_scope: i64,
     owner_unit_key: [u8; 32],
     first_import: Option<(i64, i64)>,
+    first_import_index: Option<usize>,
 ) -> (i64, bool) {
     let entry = match bindings.by_key.entry(key) {
         std::collections::hash_map::Entry::Occupied(entry) => {
@@ -6019,19 +7482,16 @@ fn rust_closure_insert_binding(
         binder_scope,
         route_ordinal,
         first_import,
+        first_import_index,
     };
     let id = u32::try_from(bindings.bindings.len()).expect("too many Rust closure bindings");
-    let module = bindings
-        .by_module
+    bindings
+        .by_name
         .entry(key.module_path.clone())
-        .or_default();
-    // IDs have insertion order, not key order. Keep the module index sorted by
-    // the unchanged key Ord so candidate discovery assigns the same routes and
-    // first imports. Only successful insertion compares keys; visits use IDs.
-    let position = module
-        .binary_search_by(|&id| bindings.bindings[id as usize].key.cmp(key))
-        .expect_err("vacant binding key is already in its module index");
-    module.insert(position, id);
+        .or_default()
+        .entry(key.name.clone())
+        .or_default()
+        .push(id);
     bindings.bindings.push(binding);
     entry.insert(id);
     (route_ordinal, true)
@@ -6042,6 +7502,7 @@ fn rust_closure_insert_binding(
 /// (`output_supplement::HASHED_COLUMNS`): the dense columns of the row (member, binder scope,
 /// import and route ordinals) are not read, so an edit that only moves them cannot change what a
 /// consumer derives. The order is by name too: the consumer numbers its own bindings in this order.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const CLOSURE_BINDINGS_IN_MODULE_SQL: &str =
     "SELECT DISTINCT module_path, name, namespace,
         visibility_kind, visibility_crate_root, visibility_module_path,
@@ -6052,7 +7513,7 @@ pub(crate) const CLOSURE_BINDINGS_IN_MODULE_SQL: &str =
  ORDER BY name, namespace, target_unit_key, target_module_path, target_name,
           visibility_kind, visibility_crate_root, visibility_module_path";
 
-/// [`CLOSURE_BINDINGS_IN_MODULE_SQL`] for one name.
+/// Closure bindings for one name in a foreign module.
 pub(crate) const CLOSURE_BINDINGS_NAMED_SQL: &str = "SELECT DISTINCT module_path, name, namespace,
         visibility_kind, visibility_crate_root, visibility_module_path,
         target_unit_key, target_identity_id, target_module_path, target_name
@@ -6067,18 +7528,10 @@ fn read_live_rust_closure_bindings(
     summary_id: i64,
     unit_key: [u8; 32],
     module_path: &str,
-    name: Option<&str>,
+    name: &str,
 ) -> Result<Vec<RustClosureBinding>> {
-    let mut statement = conn.prepare_cached(if name.is_some() {
-        CLOSURE_BINDINGS_NAMED_SQL
-    } else {
-        CLOSURE_BINDINGS_IN_MODULE_SQL
-    })?;
-    let mut rows = if let Some(name) = name {
-        statement.query(params![summary_id, module_path, name])?
-    } else {
-        statement.query(params![summary_id, module_path])?
-    };
+    let mut statement = conn.prepare_cached(CLOSURE_BINDINGS_NAMED_SQL)?;
+    let mut rows = statement.query(params![summary_id, module_path, name])?;
     let mut bindings = Vec::new();
     while let Some(row) = rows.next()? {
         let namespace: String = row.get(2)?;
@@ -6118,257 +7571,294 @@ fn read_live_rust_closure_bindings(
             binder_scope: -1,
             route_ordinal: -1,
             first_import: None,
+            first_import_index: None,
         });
     }
     Ok(bindings)
 }
 
-fn write_rust_effective_bindings(
-    conn: &Connection,
-    unit: &UnitInputs,
-    _topology_id: i64,
-    summary_id: i64,
-    reader: &mut ForeignReader<'_>,
-) -> Result<usize> {
-    let written = write_rust_effective_bindings_from_provenance(
-        conn,
-        unit,
-        summary_id,
-        reader,
-        &staged_binding_provenance_read_sql(),
-        &unit.unit_key.as_slice(),
-    )?;
-    Ok(written)
+/// Reuse foreign named rows across both canonical-target and provider reads.
+/// The selected summary is immutable for this publication attempt. The
+/// `ForeignReader` still records every unit lookup, including absence, before
+/// callers consult this row cache.
+#[derive(Default)]
+struct RustClosureForeignRows {
+    names: HashMap<(i64, String, String), std::sync::Arc<[RustClosureBinding]>>,
 }
 
-// Both sources yield the same provenance shape. The fixpoint and publication
-// logic are shared with the test-only replay of the old source selector.
-fn write_rust_effective_bindings_from_provenance(
-    conn: &Connection,
-    unit: &UnitInputs,
-    summary_id: i64,
-    reader: &mut ForeignReader<'_>,
-    provenance_sql: &str,
-    provenance_key: &dyn rusqlite::ToSql,
-) -> Result<usize> {
-    let mut rows_written = 0;
-    for table in [
-        "rust_resolution_unit_summary_effective_bindings",
-        "rust_resolution_unit_summary_import_route_provenance",
-        "rust_resolution_unit_summary_binding_completeness",
-    ] {
-        rows_written += conn.execute(
-            &format!("DELETE FROM {table} WHERE summary_id = ?1"),
-            [summary_id],
-        )?;
+impl RustClosureForeignRows {
+    fn named(
+        &mut self,
+        conn: &Connection,
+        summary_id: i64,
+        unit_key: [u8; 32],
+        module_path: &str,
+        name: &str,
+    ) -> Result<std::sync::Arc<[RustClosureBinding]>> {
+        let name_key = (summary_id, module_path.to_owned(), name.to_owned());
+        if let Some(rows) = self.names.get(&name_key) {
+            return Ok(rows.clone());
+        }
+        let rows =
+            read_live_rust_closure_bindings(conn, summary_id, unit_key, module_path, name)?.into();
+        self.names.insert(name_key, std::sync::Arc::clone(&rows));
+        Ok(rows)
     }
+}
 
-    let members = {
-        let mut statement = conn.prepare_cached(
-            "SELECT members.member_ordinal, members.blob_id, members.rel_path,
-                    json(naming.package_components), json(naming.root_components)
-             FROM resolution_unit_summary_members AS members
-             JOIN rust_resolution_unit_summary_file_naming AS naming
-               ON naming.summary_id = members.summary_id
-              AND naming.member_ordinal = members.member_ordinal
-             WHERE members.summary_id = ?1 ORDER BY members.member_ordinal",
-        )?;
-        statement
-            .query_map([summary_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut member_identity: HashMap<i64, RustPathIdentity> = HashMap::default();
-    for (ordinal, _, _, package_json, root_json) in &members {
-        let package: Vec<String> = serde_json::from_str(package_json).map_err(|error| {
-            StoreError::corrupt(format!(
-                "invalid Rust member package components {package_json:?}: {error}"
-            ))
-        })?;
-        let root: Vec<String> = serde_json::from_str(root_json).map_err(|error| {
-            StoreError::corrupt(format!(
-                "invalid Rust member root components {root_json:?}: {error}"
-            ))
-        })?;
-        member_identity.insert(
-            *ordinal,
-            RustPathIdentity {
-                package: package.join("."),
-                crate_root_package: root.join("."),
-            },
+#[cfg(test)]
+mod foreign_closure_cache_tests {
+    use super::*;
+
+    #[test]
+    fn named_reads_cache_absence_without_loading_other_names() {
+        let store = super::super::AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = super::super::sealed_families::Fixture::new(&conn);
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        let insert = |name: &str, ordinal: i64| {
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_effective_bindings
+                 (summary_id,member_ordinal,module_path,binder_scope,name,namespace,visibility_kind,
+                  target_unit_key,target_identity_id,target_module_path,target_name,route_provenance_ordinal)
+                 VALUES(1,0,'crate',0,?1,'module','public',zeroblob(32),NULL,'crate',?1,?2)",
+                params![name, ordinal],
+            ).unwrap();
+        };
+        insert("First", 1);
+        let mut cache = RustClosureForeignRows::default();
+        let key = [0; 32];
+        assert_eq!(
+            cache.named(&conn, 1, key, "crate", "First").unwrap().len(),
+            1
+        );
+        assert!(
+            cache
+                .named(&conn, 1, key, "crate", "Missing")
+                .unwrap()
+                .is_empty()
+        );
+        insert("Missing", 2);
+        assert!(
+            cache
+                .named(&conn, 1, key, "crate", "Missing")
+                .unwrap()
+                .is_empty(),
+            "absent name must be memoized"
+        );
+        insert("GlobOnly", 3);
+        assert_eq!(
+            cache
+                .named(&conn, 1, key, "crate", "GlobOnly")
+                .unwrap()
+                .len(),
+            1,
+            "a named lookup must not preload other names"
         );
     }
-    let root_member: Option<i64> = conn
-        .prepare_cached(
-            "SELECT member_ordinal FROM rust_unit_summary_placements
-             WHERE summary_id = ?1 AND module_path = 'crate'
-             ORDER BY member_ordinal LIMIT 1",
-        )?
-        .query_row([summary_id], |row| row.get(0))
-        .optional()?;
+}
 
+fn rust_closure_apply_import(
+    bindings: &mut RustClosureBindings,
+    next_route_ordinal: &mut i64,
+    unit: &UnitInputs,
+    imports: &[RustClosureImport],
+    import_index: usize,
+    candidate: &RustClosureBinding,
+) -> Result<Option<u32>> {
+    let import = &imports[import_index];
+    if candidate.key.origin_unit_key != import.canonical_target.0
+        || candidate.key.origin_module_path != import.canonical_target.1
+        || candidate.key.origin_name != import.canonical_target.2
+    {
+        return Ok(None);
+    }
+    if import.namespace.as_deref().is_some_and(|namespace| {
+        !rust_closure_namespace_matches(Some(namespace), &candidate.key.namespace)
+    }) {
+        return Ok(None);
+    }
+    let target_domain = rust_closure_domain_from_columns(
+        match &candidate.key.domain {
+            RustClosureDomain::Public => "public",
+            RustClosureDomain::Crate(_) => "crate",
+            RustClosureDomain::Module { .. } => "module",
+        },
+        match &candidate.key.domain {
+            RustClosureDomain::Crate(root)
+            | RustClosureDomain::Module {
+                crate_root: root, ..
+            } => Some(root.clone()),
+            RustClosureDomain::Public => None,
+        },
+        match &candidate.key.domain {
+            RustClosureDomain::Module { module_path, .. } => Some(module_path.clone()),
+            _ => None,
+        },
+    )?;
+    let edge_domain = rust_closure_domain_from_columns(
+        match &import.domain {
+            RustClosureDomain::Public => "public",
+            RustClosureDomain::Crate(_) => "crate",
+            RustClosureDomain::Module { .. } => "module",
+        },
+        match &import.domain {
+            RustClosureDomain::Crate(root)
+            | RustClosureDomain::Module {
+                crate_root: root, ..
+            } => Some(root.clone()),
+            RustClosureDomain::Public => None,
+        },
+        match &import.domain {
+            RustClosureDomain::Module { module_path, .. } => Some(module_path.clone()),
+            _ => None,
+        },
+    )?;
+    let effective_domain = rust_closure_intersection(&target_domain, &edge_domain);
+    let Some(effective_domain) = effective_domain else {
+        return Ok(None);
+    };
+    if !effective_domain.contains_module(&import.importer_module) {
+        return Ok(None);
+    }
+    let alias_name = import
+        .bound_name
+        .as_deref()
+        .unwrap_or(candidate.key.name.as_str())
+        .to_owned();
+    let domain = match effective_domain {
+        RustBindingDomain::Public => RustClosureDomain::Public,
+        RustBindingDomain::Crate(crate_root) => RustClosureDomain::Crate(crate_root),
+        RustBindingDomain::Module(module) => RustClosureDomain::Module {
+            crate_root: module.crate_root,
+            module_path: std::iter::once("crate")
+                .chain(module.components.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("::"),
+        },
+    };
+    let key = RustClosureBindingKey {
+        member_ordinal: import.member_ordinal,
+        module_path: import.module_path.clone(),
+        name: alias_name,
+        namespace: candidate.key.namespace.clone(),
+        origin_unit_key: candidate.key.origin_unit_key,
+        origin_identity_id: candidate.key.origin_identity_id,
+        origin_module_path: candidate.key.origin_module_path.clone(),
+        origin_name: candidate.key.origin_name.clone(),
+        domain,
+    };
+    if let Some(&id) = bindings.by_key.get(&key) {
+        let binding = &mut bindings.bindings[id as usize];
+        if let Some(previous) = binding.first_import_index {
+            let previous = &imports[previous];
+            let member = &unit.members[import.member_ordinal as usize];
+            let previous_member = &unit.members[previous.member_ordinal as usize];
+            let current_key = (
+                &member.rel_path,
+                &member.source_role,
+                &import.module_path,
+                &import.namespace,
+                &import.bound_name,
+                &import.canonical_target,
+                &import.provider,
+                import.import_ordinal,
+                import.binder_scope,
+            );
+            let previous_key = (
+                &previous_member.rel_path,
+                &previous_member.source_role,
+                &previous.module_path,
+                &previous.namespace,
+                &previous.bound_name,
+                &previous.canonical_target,
+                &previous.provider,
+                previous.import_ordinal,
+                previous.binder_scope,
+            );
+            if current_key < previous_key {
+                binding.first_import = Some((import.import_id, import.import_ordinal));
+                binding.first_import_index = Some(import_index);
+                binding.binder_scope = import.binder_scope;
+            }
+        }
+        return Ok(None);
+    }
+    let (_, inserted) = rust_closure_insert_binding(
+        bindings,
+        next_route_ordinal,
+        key,
+        import.binder_scope,
+        unit.unit_key,
+        Some((import.import_id, import.import_ordinal)),
+        Some(import_index),
+    );
+    Ok(inserted.then(|| {
+        u32::try_from(bindings.bindings.len() - 1).expect("too many Rust closure bindings")
+    }))
+}
+
+fn derive_rust_effective_bindings(
+    conn: &Connection,
+    unit: &UnitInputs,
+    reader: &mut ForeignReader<'_>,
+    inputs: RustClosureStagedInputs,
+    unresolved_globs: HashSet<(i64, String, String)>,
+    spool: &mut staged::SummarySpool<'_>,
+) -> Result<()> {
+    let RustClosureStagedInputs {
+        member_identity,
+        root_member,
+        module_kinds: _,
+        declarations,
+        modules,
+        routes,
+    } = inputs;
     let mut bindings = RustClosureBindings::default();
     let mut next_route_ordinal = 0_i64;
-    let mut provenance = BTreeSet::new();
-    {
-        let mut statement = conn.prepare_cached(
-            "SELECT exports.module_path, exports.namespace, exports.name,
-                    exports.identity_id, exports.visibility,
-                    exports.restricted_module_path, exports.declaration_member_ordinal
-             FROM rust_resolution_unit_summary_exports AS exports
-             WHERE exports.summary_id = ?1 AND exports.origin = 'declaration'
-               AND NOT (exports.namespace = 'type' AND EXISTS (
-                 SELECT 1
-                 FROM resolution_unit_summary_members AS members
-                 JOIN source_native_declaration_bridges AS bridges
-                   ON bridges.blob_id = members.blob_id
-                 JOIN source_rust_module_declarations AS modules
-                   ON modules.blob_id = bridges.blob_id
-                  AND modules.declaration_id = bridges.declaration_id
-                 JOIN rust_unit_summary_placements AS placements
-                   ON placements.summary_id = members.summary_id
-                  AND placements.member_ordinal = members.member_ordinal
-                  AND placements.module_path = exports.module_path
-                 WHERE members.summary_id = exports.summary_id
-                   AND members.member_ordinal = exports.declaration_member_ordinal
-                   AND bridges.source_site = exports.declaration_site
-                   AND modules.module_name = exports.name
-               ))
-             ORDER BY exports.declaration_member_ordinal, exports.module_path,
-                      exports.namespace, exports.name",
-        )?;
-        let mut rows = statement.query([summary_id])?;
-        while let Some(row) = rows.next()? {
-            let module_path: String = row.get(0)?;
-            let namespace: String = row.get(1)?;
-            let name: String = row.get(2)?;
-            let identity_id: i64 = row.get(3)?;
-            let visibility: String = row.get(4)?;
-            let restricted_module_path: Option<String> = row.get(5)?;
-            let member_ordinal: i64 = row.get(6)?;
-            let identity = member_identity.get(&member_ordinal).ok_or_else(|| {
+    let mut provenance = HashSet::new();
+    for row in declarations {
+        let RustClosureStagedDeclaration {
+            member: member_ordinal,
+            module: module_path,
+            namespace,
+            name,
+            identity: identity_id,
+            visibility,
+            restriction: restricted_module_path,
+        } = row;
+        let identity = member_identity.get(&member_ordinal).ok_or_else(|| {
                 StoreError::corrupt(format!(
                     "Rust declaration export has no member identity: member={member_ordinal}, path={module_path:?}, name={name:?}"
                 ))
             })?;
-            let root = &identity.crate_root_package;
-            let domain = match visibility.as_str() {
-                "public" => RustBindingDomain::Public,
-                "crate" => RustBindingDomain::Crate(root.clone()),
-                "private" => {
-                    RustBindingDomain::Module(rust_closure_module_key(&module_path, root)?)
-                }
-                "restricted" => RustBindingDomain::Module(rust_closure_module_key(
-                    restricted_module_path
-                        .as_deref()
-                        .expect("restricted path checked"),
-                    root,
-                )?),
-                other => {
-                    return Err(StoreError::corrupt(format!(
-                        "invalid Rust export visibility {other:?}"
-                    )));
-                }
-            };
-            let key = RustClosureBindingKey {
-                member_ordinal,
-                module_path: module_path.clone(),
-                name: name.clone(),
-                namespace: namespace.clone(),
-                origin_unit_key: unit.unit_key,
-                origin_identity_id: Some(identity_id),
-                origin_module_path: module_path,
-                origin_name: name,
-                domain: match domain {
-                    RustBindingDomain::Public => RustClosureDomain::Public,
-                    RustBindingDomain::Crate(crate_root) => RustClosureDomain::Crate(crate_root),
-                    RustBindingDomain::Module(module) => RustClosureDomain::Module {
-                        crate_root: module.crate_root,
-                        module_path: std::iter::once("crate")
-                            .chain(module.components.iter().map(String::as_str))
-                            .collect::<Vec<_>>()
-                            .join("::"),
-                    },
-                },
-            };
-            let _ = rust_closure_insert_binding(
-                &mut bindings,
-                &mut next_route_ordinal,
-                key,
-                -1,
-                unit.unit_key,
-                None,
-            );
-        }
-    }
-
-    {
-        let mut statement = conn.prepare_cached(
-            "SELECT child.module_path, placement.parent_module_path,
-                    parent.member_ordinal, declaration.module_name, property.visibility
-             FROM rust_unit_summary_containers AS child
-             JOIN rust_unit_summary_placements AS placement
-               ON placement.summary_id = child.summary_id
-              AND placement.module_path = child.module_path
-             JOIN rust_unit_summary_placements AS parent_placement
-               ON parent_placement.summary_id = child.summary_id
-              AND parent_placement.module_path = placement.parent_module_path
-             JOIN resolution_unit_summary_members AS parent
-               ON parent.summary_id = parent_placement.summary_id
-              AND parent.member_ordinal = parent_placement.member_ordinal
-             JOIN source_rust_module_declarations AS declaration
-               ON declaration.blob_id = parent.blob_id
-              AND child.module_path = placement.parent_module_path || '::' || declaration.module_name
-             JOIN source_rust_declaration_properties AS property
-               ON property.blob_id = declaration.blob_id
-              AND property.declaration_id = declaration.declaration_id
-             WHERE child.summary_id = ?1 AND child.kind = 'module'
-               AND child.module_path <> 'crate'
-             ORDER BY parent.member_ordinal, placement.parent_module_path,
-                      declaration.module_name, declaration.declaration_id",
-        )?;
-        let mut rows = statement.query([summary_id])?;
-        while let Some(row) = rows.next()? {
-            let child_module_path: String = row.get(0)?;
-            let parent_module_path: String = row.get(1)?;
-            let member_ordinal: i64 = row.get(2)?;
-            let name: String = row.get(3)?;
-            let visibility: String = row.get(4)?;
-            let identity = member_identity.get(&member_ordinal).ok_or_else(|| {
-                StoreError::corrupt(format!(
-                    "Rust module declaration has no member path identity: member={member_ordinal}, module={child_module_path:?}"
-                ))
-            })?;
-            let owner_package = resolve_rust_module_path_with_crate(
-                &identity.crate_root_package,
-                &identity.crate_root_package,
-                &parent_module_path,
-            )
-            .ok_or_else(|| {
-                StoreError::corrupt(format!(
-                    "invalid Rust parent module path {parent_module_path:?}"
-                ))
-            })?;
-            let Some(domain) = direct_import_scope_for_module_with_identity(
-                &owner_package,
-                decode_rust_visibility(&visibility).ok_or_else(|| {
-                    StoreError::corrupt(format!(
-                        "invalid Rust module visibility {visibility:?} for {child_module_path:?}"
-                    ))
-                })?,
-                root_member == Some(member_ordinal),
-                identity,
-            ) else {
-                continue;
-            };
-            let domain = match domain {
+        let root = &identity.crate_root_package;
+        let domain = match visibility.as_str() {
+            "public" => RustBindingDomain::Public,
+            "crate" => RustBindingDomain::Crate(root.clone()),
+            "private" => RustBindingDomain::Module(rust_closure_module_key(&module_path, root)?),
+            "restricted" => RustBindingDomain::Module(rust_closure_module_key(
+                restricted_module_path
+                    .as_deref()
+                    .expect("restricted path checked"),
+                root,
+            )?),
+            other => {
+                return Err(StoreError::corrupt(format!(
+                    "invalid Rust export visibility {other:?}"
+                )));
+            }
+        };
+        let key = RustClosureBindingKey {
+            member_ordinal,
+            module_path: module_path.clone(),
+            name: name.clone(),
+            namespace: namespace.clone(),
+            origin_unit_key: unit.unit_key,
+            origin_identity_id: Some(identity_id),
+            origin_module_path: module_path,
+            origin_name: name,
+            domain: match domain {
                 RustBindingDomain::Public => RustClosureDomain::Public,
                 RustBindingDomain::Crate(crate_root) => RustClosureDomain::Crate(crate_root),
                 RustBindingDomain::Module(module) => RustClosureDomain::Module {
@@ -6378,27 +7868,86 @@ fn write_rust_effective_bindings_from_provenance(
                         .collect::<Vec<_>>()
                         .join("::"),
                 },
-            };
-            let key = RustClosureBindingKey {
-                member_ordinal,
-                module_path: parent_module_path.clone(),
-                name: name.clone(),
-                namespace: "module".to_owned(),
-                origin_unit_key: unit.unit_key,
-                origin_identity_id: None,
-                origin_module_path: parent_module_path,
-                origin_name: name,
-                domain,
-            };
-            let _ = rust_closure_insert_binding(
-                &mut bindings,
-                &mut next_route_ordinal,
-                key,
-                -1,
-                unit.unit_key,
-                None,
-            );
-        }
+            },
+        };
+        let _ = rust_closure_insert_binding(
+            &mut bindings,
+            &mut next_route_ordinal,
+            key,
+            -1,
+            unit.unit_key,
+            None,
+            None,
+        );
+    }
+
+    for row in modules {
+        let RustClosureStagedModule {
+            member: member_ordinal,
+            child: child_module_path,
+            parent: parent_module_path,
+            name,
+            visibility,
+            declaration: _,
+        } = row;
+        let identity = member_identity.get(&member_ordinal).ok_or_else(|| {
+                StoreError::corrupt(format!(
+                    "Rust module declaration has no member path identity: member={member_ordinal}, module={child_module_path:?}"
+                ))
+            })?;
+        let owner_package = resolve_rust_module_path_with_crate(
+            &identity.crate_root_package,
+            &identity.crate_root_package,
+            &parent_module_path,
+        )
+        .ok_or_else(|| {
+            StoreError::corrupt(format!(
+                "invalid Rust parent module path {parent_module_path:?}"
+            ))
+        })?;
+        let Some(domain) = direct_import_scope_for_module_with_identity(
+            &owner_package,
+            decode_rust_visibility(&visibility).ok_or_else(|| {
+                StoreError::corrupt(format!(
+                    "invalid Rust module visibility {visibility:?} for {child_module_path:?}"
+                ))
+            })?,
+            root_member == Some(member_ordinal),
+            identity,
+        ) else {
+            continue;
+        };
+        let domain = match domain {
+            RustBindingDomain::Public => RustClosureDomain::Public,
+            RustBindingDomain::Crate(crate_root) => RustClosureDomain::Crate(crate_root),
+            RustBindingDomain::Module(module) => RustClosureDomain::Module {
+                crate_root: module.crate_root,
+                module_path: std::iter::once("crate")
+                    .chain(module.components.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("::"),
+            },
+        };
+        let key = RustClosureBindingKey {
+            member_ordinal,
+            module_path: parent_module_path.clone(),
+            name: name.clone(),
+            namespace: "module".to_owned(),
+            origin_unit_key: unit.unit_key,
+            origin_identity_id: None,
+            origin_module_path: parent_module_path,
+            origin_name: name,
+            domain,
+        };
+        let _ = rust_closure_insert_binding(
+            &mut bindings,
+            &mut next_route_ordinal,
+            key,
+            -1,
+            unit.unit_key,
+            None,
+            None,
+        );
     }
 
     // The closure reads another unit's effective bindings only through the
@@ -6406,251 +7955,200 @@ fn write_rust_effective_bindings_from_provenance(
     // whether it finds bindings or none.
     let mut summary_for_target =
         |key| -> Result<Option<i64>> { reader.consume(key, ReadKind::ClosureBindings) };
+    let mut foreign_rows = RustClosureForeignRows::default();
 
     let mut imports = Vec::new();
-    {
-        let mut statement = conn.prepare_cached(provenance_sql)?;
-        let mut rows = statement.query(params![summary_id, provenance_key])?;
-        while let Some(row) = rows.next()? {
-            let member_ordinal: i64 = row.get(0)?;
-            let import_id: i64 = row.get(1)?;
-            let import_ordinal: i64 = row.get(2)?;
-            let binder_scope: i64 = row.get(3)?;
-            let module_path: String = row.get(4)?;
-            let namespace: String = row.get(5)?;
-            let bound_name: String = row.get(6)?;
-            let provider = (
-                digest_from_row(row.get(7)?)?,
-                row.get::<_, String>(8)?,
-                row.get::<_, String>(9)?,
-            );
-            let visibility: String = row.get(10)?;
-            let local_start: Option<i64> = row.get(11)?;
-            let is_extern_crate: bool = row.get(12)?;
-            let canonical_target = (
-                digest_from_row(row.get(13)?)?,
-                row.get::<_, String>(14)?,
-                row.get::<_, String>(15)?,
-            );
-            // Bindings consume admitted canonical endpoints directly. Provider
-            // edges are attached only after this set is complete, so positive
-            // provenance cycles cannot prevent publication of an exact binding.
-            let target_unit_key = canonical_target.0;
-            let target_module_path = canonical_target.1.clone();
-            let target_name = canonical_target.2.clone();
-            if local_start.is_some() || is_extern_crate || target_name == "self" {
-                continue;
-            }
-            let identity = member_identity.get(&member_ordinal).ok_or_else(|| {
+    for row in routes {
+        let RustClosureStagedRoute {
+            member: member_ordinal,
+            import_id,
+            import_ordinal,
+            binder_scope,
+            module: module_path,
+            namespace,
+            name: bound_name,
+            provider,
+            visibility,
+            local_start,
+            is_extern_crate,
+            target: canonical_target,
+        } = row;
+        // Bindings consume admitted canonical endpoints directly. Provider
+        // edges are attached only after this set is complete, so positive
+        // provenance cycles cannot prevent publication of an exact binding.
+        let target_unit_key = canonical_target.0;
+        let target_module_path = canonical_target.1.clone();
+        let target_name = canonical_target.2.clone();
+        if local_start.is_some() || is_extern_crate || target_name == "self" {
+            continue;
+        }
+        let identity = member_identity.get(&member_ordinal).ok_or_else(|| {
                 StoreError::corrupt(format!(
                     "Rust import route has no member path identity: member={member_ordinal}, import_id={import_id}"
                 ))
             })?;
-            let owner_package = resolve_rust_module_path_with_crate(
-                &identity.crate_root_package,
-                &identity.crate_root_package,
-                &module_path,
-            )
-            .ok_or_else(|| {
+        let owner_package = resolve_rust_module_path_with_crate(
+            &identity.crate_root_package,
+            &identity.crate_root_package,
+            &module_path,
+        )
+        .ok_or_else(|| {
+            StoreError::corrupt(format!(
+                "invalid Rust import owner module path {module_path:?}"
+            ))
+        })?;
+        let Some(domain) = direct_import_scope_for_module_with_identity(
+            &owner_package,
+            decode_rust_visibility(&visibility).ok_or_else(|| {
                 StoreError::corrupt(format!(
-                    "invalid Rust import owner module path {module_path:?}"
+                    "invalid Rust import visibility {visibility:?} for import {import_id}"
                 ))
-            })?;
-            let Some(domain) = direct_import_scope_for_module_with_identity(
-                &owner_package,
-                decode_rust_visibility(&visibility).ok_or_else(|| {
-                    StoreError::corrupt(format!(
-                        "invalid Rust import visibility {visibility:?} for import {import_id}"
-                    ))
-                })?,
-                root_member == Some(member_ordinal),
-                identity,
-            ) else {
-                continue;
-            };
-            let target_domain = match domain {
-                RustBindingDomain::Public => RustClosureDomain::Public,
-                RustBindingDomain::Crate(crate_root) => RustClosureDomain::Crate(crate_root),
-                RustBindingDomain::Module(module) => RustClosureDomain::Module {
-                    crate_root: module.crate_root,
-                    module_path: std::iter::once("crate")
-                        .chain(module.components.iter().map(String::as_str))
-                        .collect::<Vec<_>>()
-                        .join("::"),
-                },
-            };
-            let crate_root = &identity.crate_root_package;
-            let importer_module = rust_closure_module_key(&module_path, crate_root)?;
-            let mut route = RustClosureImport {
-                member_ordinal,
-                import_id,
-                import_ordinal,
-                binder_scope,
-                module_path,
-                bound_name: Some(bound_name),
-                namespace: Some(namespace),
-                canonical_target,
-                provider,
-                target_unit_key,
-                target_module_path,
-                target_name: Some(target_name),
-                domain: target_domain,
-                importer_module,
-                external_targets: Vec::new(),
-            };
-            if route.target_unit_key != unit.unit_key
-                && let Some(child_summary_id) = summary_for_target(route.target_unit_key)?
-            {
-                route.external_targets = read_live_rust_closure_bindings(
-                    conn,
-                    child_summary_id,
-                    route.target_unit_key,
-                    &route.target_module_path,
-                    route.target_name.as_deref(),
-                )?;
-                route.external_targets.retain(|binding| {
-                    rust_closure_namespace_matches(
-                        route.namespace.as_deref(),
-                        &binding.key.namespace,
-                    )
-                });
-            }
-            imports.push(route);
+            })?,
+            root_member == Some(member_ordinal),
+            identity,
+        ) else {
+            continue;
+        };
+        let target_domain = match domain {
+            RustBindingDomain::Public => RustClosureDomain::Public,
+            RustBindingDomain::Crate(crate_root) => RustClosureDomain::Crate(crate_root),
+            RustBindingDomain::Module(module) => RustClosureDomain::Module {
+                crate_root: module.crate_root,
+                module_path: std::iter::once("crate")
+                    .chain(module.components.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("::"),
+            },
+        };
+        let crate_root = &identity.crate_root_package;
+        let importer_module = rust_closure_module_key(&module_path, crate_root)?;
+        let mut route = RustClosureImport {
+            member_ordinal,
+            import_id,
+            import_ordinal,
+            binder_scope,
+            module_path,
+            bound_name: Some(bound_name),
+            namespace: Some(namespace),
+            canonical_target,
+            provider,
+            target_unit_key,
+            target_module_path,
+            target_name: Some(target_name),
+            domain: target_domain,
+            importer_module,
+            external_targets: Default::default(),
+        };
+        if route.target_unit_key != unit.unit_key
+            && let Some(child_summary_id) = summary_for_target(route.target_unit_key)?
+        {
+            route.external_targets = foreign_rows.named(
+                conn,
+                child_summary_id,
+                route.target_unit_key,
+                &route.target_module_path,
+                route
+                    .target_name
+                    .as_deref()
+                    .expect("provenance names its target"),
+            )?;
+        }
+        imports.push(route);
+    }
+    // Each binding enters the queue once. Its module/name index names only
+    // the imports that can consume it; candidate pairs are never retained.
+    let mut local_imports: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (index, import) in imports.iter().enumerate() {
+        if import.target_unit_key == unit.unit_key {
+            let name = import
+                .target_name
+                .as_ref()
+                .expect("provenance names its target");
+            local_imports
+                .entry((import.target_module_path.clone(), name.clone()))
+                .or_default()
+                .push(index);
         }
     }
-    let mut unresolved_complete = BTreeSet::new();
-    loop {
-        let mut inserted_any = false;
-        for import in &imports {
-            let candidates = if import.target_unit_key == unit.unit_key {
-                bindings
-                    .in_module(&import.target_module_path)
-                    .filter(|binding| {
-                        import
-                            .target_name
-                            .as_deref()
-                            .is_none_or(|name| binding.key.name == name)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>()
-            } else {
-                import.external_targets.clone()
-            };
-            for candidate in candidates {
-                if candidate.key.origin_unit_key != import.canonical_target.0
-                    || candidate.key.origin_module_path != import.canonical_target.1
-                    || candidate.key.origin_name != import.canonical_target.2
-                {
-                    continue;
-                }
-                if import.namespace.as_deref().is_some_and(|namespace| {
-                    !rust_closure_namespace_matches(Some(namespace), &candidate.key.namespace)
-                }) {
-                    continue;
-                }
-                let target_domain = rust_closure_domain_from_columns(
-                    match &candidate.key.domain {
-                        RustClosureDomain::Public => "public",
-                        RustClosureDomain::Crate(_) => "crate",
-                        RustClosureDomain::Module { .. } => "module",
-                    },
-                    match &candidate.key.domain {
-                        RustClosureDomain::Crate(root)
-                        | RustClosureDomain::Module {
-                            crate_root: root, ..
-                        } => Some(root.clone()),
-                        RustClosureDomain::Public => None,
-                    },
-                    match &candidate.key.domain {
-                        RustClosureDomain::Module { module_path, .. } => Some(module_path.clone()),
-                        _ => None,
-                    },
-                )?;
-                let edge_domain = rust_closure_domain_from_columns(
-                    match &import.domain {
-                        RustClosureDomain::Public => "public",
-                        RustClosureDomain::Crate(_) => "crate",
-                        RustClosureDomain::Module { .. } => "module",
-                    },
-                    match &import.domain {
-                        RustClosureDomain::Crate(root)
-                        | RustClosureDomain::Module {
-                            crate_root: root, ..
-                        } => Some(root.clone()),
-                        RustClosureDomain::Public => None,
-                    },
-                    match &import.domain {
-                        RustClosureDomain::Module { module_path, .. } => Some(module_path.clone()),
-                        _ => None,
-                    },
-                )?;
-                let effective_domain = rust_closure_intersection(&target_domain, &edge_domain);
-                let Some(effective_domain) = effective_domain else {
-                    continue;
-                };
-                if !effective_domain.contains_module(&import.importer_module) {
-                    continue;
-                }
-                let alias_name = import
-                    .bound_name
-                    .as_deref()
-                    .unwrap_or(candidate.key.name.as_str())
-                    .to_owned();
-                let domain = match effective_domain {
-                    RustBindingDomain::Public => RustClosureDomain::Public,
-                    RustBindingDomain::Crate(crate_root) => RustClosureDomain::Crate(crate_root),
-                    RustBindingDomain::Module(module) => RustClosureDomain::Module {
-                        crate_root: module.crate_root,
-                        module_path: std::iter::once("crate")
-                            .chain(module.components.iter().map(String::as_str))
-                            .collect::<Vec<_>>()
-                            .join("::"),
-                    },
-                };
-                let key = RustClosureBindingKey {
-                    member_ordinal: import.member_ordinal,
-                    module_path: import.module_path.clone(),
-                    name: alias_name,
-                    namespace: candidate.key.namespace.clone(),
-                    origin_unit_key: candidate.key.origin_unit_key,
-                    origin_identity_id: candidate.key.origin_identity_id,
-                    origin_module_path: candidate.key.origin_module_path.clone(),
-                    origin_name: candidate.key.origin_name.clone(),
-                    domain,
-                };
-                let (_, inserted) = rust_closure_insert_binding(
+    let mut work: VecDeque<u32> = (0..bindings.bindings.len())
+        .map(|index| u32::try_from(index).expect("too many Rust closure bindings"))
+        .collect();
+    for (index, import) in imports.iter().enumerate() {
+        if import.target_unit_key != unit.unit_key {
+            for candidate in import.external_targets.iter() {
+                if let Some(id) = rust_closure_apply_import(
                     &mut bindings,
                     &mut next_route_ordinal,
-                    key,
-                    import.binder_scope,
-                    unit.unit_key,
-                    Some((import.import_id, import.import_ordinal)),
-                );
-                inserted_any |= inserted;
+                    unit,
+                    &imports,
+                    index,
+                    candidate,
+                )? {
+                    work.push_back(id);
+                }
             }
         }
-        if !inserted_any {
-            break;
+    }
+    let mut unresolved_complete = unresolved_globs;
+    while let Some(id) = work.pop_front() {
+        let candidate = bindings.bindings[id as usize].clone();
+        if let Some(indices) = local_imports.get(&(
+            candidate.key.module_path.clone(),
+            candidate.key.name.clone(),
+        )) {
+            for &index in indices {
+                if let Some(id) = rust_closure_apply_import(
+                    &mut bindings,
+                    &mut next_route_ordinal,
+                    unit,
+                    &imports,
+                    index,
+                    &candidate,
+                )? {
+                    work.push_back(id);
+                }
+            }
         }
     }
 
     // Provider edges cannot gate publication of already admitted canonical
     // bindings. Attach them after the direct binding set has been materialized.
+    // Index the whole binding target so unrelated candidates with the same
+    // visible name never multiply one another during provenance attachment.
+    type ProvenanceKey<'a> = (i64, &'a str, &'a str, &'a str, [u8; 32], &'a str, &'a str);
+    let mut binding_targets: HashMap<ProvenanceKey<'_>, Vec<&RustClosureBinding>> = HashMap::new();
+    for binding in &bindings.bindings {
+        let key = &binding.key;
+        binding_targets
+            .entry((
+                key.member_ordinal,
+                &key.module_path,
+                &key.name,
+                &key.namespace,
+                key.origin_unit_key,
+                &key.origin_module_path,
+                &key.origin_name,
+            ))
+            .or_default()
+            .push(binding);
+    }
     for import in &imports {
         let candidates = if import.provider.0 == unit.unit_key {
             bindings
-                .in_module(&import.provider.1)
-                .filter(|binding| binding.key.name == import.provider.2)
+                .named(&import.provider.1, &import.provider.2)
                 .cloned()
                 .collect::<Vec<_>>()
         } else if let Some(provider_summary) = summary_for_target(import.provider.0)? {
-            read_live_rust_closure_bindings(
-                conn,
-                provider_summary,
-                import.provider.0,
-                &import.provider.1,
-                Some(&import.provider.2),
-            )?
+            foreign_rows
+                .named(
+                    conn,
+                    provider_summary,
+                    import.provider.0,
+                    &import.provider.1,
+                    &import.provider.2,
+                )?
+                .as_ref()
+                .to_vec()
         } else {
             Vec::new()
         };
@@ -6663,14 +8161,19 @@ fn write_rust_effective_bindings_from_provenance(
                     &candidate.key.namespace,
                 )
         }) {
-            for binding in bindings.in_module(&import.module_path).filter(|binding| {
-                binding.key.member_ordinal == import.member_ordinal
-                    && import.bound_name.as_deref() == Some(binding.key.name.as_str())
-                    && binding.key.namespace == candidate.key.namespace
-                    && binding.key.origin_unit_key == import.canonical_target.0
-                    && binding.key.origin_module_path == import.canonical_target.1
-                    && binding.key.origin_name == import.canonical_target.2
-            }) {
+            let key = (
+                import.member_ordinal,
+                import.module_path.as_str(),
+                import
+                    .bound_name
+                    .as_deref()
+                    .expect("provenance names its binding"),
+                candidate.key.namespace.as_str(),
+                import.canonical_target.0,
+                import.canonical_target.1.as_str(),
+                import.canonical_target.2.as_str(),
+            );
+            for binding in binding_targets.get(&key).into_iter().flatten() {
                 provenance.insert(RustClosureProvenance {
                     member_ordinal: import.member_ordinal,
                     import_id: import.import_id,
@@ -6682,43 +8185,26 @@ fn write_rust_effective_bindings_from_provenance(
         }
     }
 
-    {
-        let mut statement = conn.prepare_cached(
-            "SELECT members.member_ordinal, targets.module_path
-             FROM resolution_unit_summary_members AS members
-             JOIN source_rust_import_targets AS targets ON targets.blob_id = members.blob_id
-             WHERE members.summary_id = ?1 AND targets.is_glob = 1
-               AND NOT EXISTS (
-                 SELECT 1 FROM rust_resolution_unit_summary_glob_imports AS routes
-                 WHERE routes.summary_id = members.summary_id
-                   AND routes.member_ordinal = members.member_ordinal
-                   AND routes.source_import_id = targets.source_import_id
-               )",
-        )?;
-        for row in statement.query_map([summary_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })? {
-            let (member, subject) = row?;
-            unresolved_complete.insert((member, "unresolved_import".to_owned(), subject));
-        }
-    }
-
     for import in &imports {
         let found = if import.target_unit_key == unit.unit_key {
             bindings
-                .in_module(&import.target_module_path)
-                .any(|binding| {
+                .named(
+                    &import.target_module_path,
                     import
                         .target_name
                         .as_deref()
-                        .is_none_or(|name| binding.key.name == name)
-                        && import
-                            .namespace
-                            .as_deref()
-                            .is_none_or(|namespace| binding.key.namespace == namespace)
+                        .expect("provenance names its target"),
+                )
+                .any(|binding| {
+                    import
+                        .namespace
+                        .as_deref()
+                        .is_none_or(|namespace| binding.key.namespace == namespace)
                 })
         } else {
-            !import.external_targets.is_empty()
+            import.external_targets.iter().any(|binding| {
+                rust_closure_namespace_matches(import.namespace.as_deref(), &binding.key.namespace)
+            })
         };
         // A named import binds its name whether or not its target resolves, so
         // its surface is known; only a glob's unresolved target leaves the names
@@ -6732,105 +8218,153 @@ fn write_rust_effective_bindings_from_provenance(
         }
     }
 
-    let mut insert_binding = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_effective_bindings(
-             summary_id, member_ordinal, module_path, binder_scope, name, namespace,
-             visibility_kind, visibility_crate_root, visibility_module_path,
-             target_unit_key, target_identity_id,
-             target_module_path, target_name, route_provenance_ordinal,
-             source_import_id, source_import_ordinal)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+    use rusqlite::types::Value;
+    let optional_int = |value: Option<i64>| value.map(Value::Integer).unwrap_or(Value::Null);
+    let optional_text = |value: Option<String>| value.map(Value::Text).unwrap_or(Value::Null);
+    spool.append(
+        "summary_effective_bindings",
+        bindings.bindings.iter().map(|binding| {
+            let (visibility_kind, visibility_crate_root, visibility_module_path) =
+                rust_closure_domain_columns(&match &binding.key.domain {
+                    RustClosureDomain::Public => RustBindingDomain::Public,
+                    RustClosureDomain::Crate(root) => RustBindingDomain::Crate(root.clone()),
+                    RustClosureDomain::Module {
+                        crate_root,
+                        module_path,
+                    } => rust_closure_domain_from_columns(
+                        "module",
+                        Some(crate_root.clone()),
+                        Some(module_path.clone()),
+                    )?,
+                });
+            let source = binding.first_import;
+            Ok(vec![
+                Value::Integer(binding.key.member_ordinal),
+                Value::Text(binding.key.module_path.clone()),
+                Value::Integer(binding.binder_scope),
+                Value::Text(binding.key.name.clone()),
+                Value::Text(binding.key.namespace.clone()),
+                Value::Text(visibility_kind.to_owned()),
+                optional_text(visibility_crate_root),
+                optional_text(visibility_module_path),
+                Value::Blob(binding.key.origin_unit_key.to_vec()),
+                optional_int(binding.key.origin_identity_id),
+                Value::Text(binding.key.origin_module_path.clone()),
+                Value::Text(binding.key.origin_name.clone()),
+                Value::Integer(binding.route_ordinal),
+                optional_int(source.map(|(id, _)| id)),
+                optional_int(source.map(|(_, ordinal)| ordinal)),
+            ])
+        }),
     )?;
-    for binding in bindings.values() {
-        let (visibility_kind, visibility_crate_root, visibility_module_path) =
-            rust_closure_domain_columns(&match &binding.key.domain {
-                RustClosureDomain::Public => RustBindingDomain::Public,
-                RustClosureDomain::Crate(crate_root) => {
-                    RustBindingDomain::Crate(crate_root.clone())
-                }
-                RustClosureDomain::Module {
-                    crate_root,
-                    module_path,
-                } => rust_closure_domain_from_columns(
-                    "module",
-                    Some(crate_root.clone()),
-                    Some(module_path.clone()),
-                )?,
-            });
-        let source = binding.first_import;
-        insert_binding.execute(params![
-            summary_id,
-            binding.key.member_ordinal,
-            binding.key.module_path,
-            binding.binder_scope,
-            binding.key.name,
-            binding.key.namespace,
-            visibility_kind,
-            visibility_crate_root,
-            visibility_module_path,
-            binding.key.origin_unit_key.as_slice(),
-            binding.key.origin_identity_id,
-            binding.key.origin_module_path,
-            binding.key.origin_name,
-            binding.route_ordinal,
-            source.map(|(import_id, _)| import_id),
-            source.map(|(_, import_ordinal)| import_ordinal)
-        ])?;
-        rows_written += 1;
+    spool.append(
+        "summary_binding_provenance",
+        provenance.into_iter().map(|route| {
+            Ok(vec![
+                Value::Integer(route.member_ordinal),
+                Value::Integer(route.import_id),
+                Value::Integer(route.import_ordinal),
+                Value::Integer(route.route_ordinal),
+                Value::Blob(route.target.unit_key.to_vec()),
+                Value::Text(route.target.module_path),
+                Value::Text(route.target.name),
+                Value::Text(route.target.namespace),
+                optional_int(route.target.identity_id),
+            ])
+        }),
+    )?;
+    let mut gaps_by_member: HashMap<i64, Vec<(String, String)>> = HashMap::new();
+    for (member, kind, subject) in unresolved_complete {
+        gaps_by_member
+            .entry(member)
+            .or_default()
+            .push((kind, subject));
     }
-    let mut insert_provenance = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_import_route_provenance(
-             summary_id, member_ordinal, import_id, import_ordinal,
-             route_provenance_ordinal, hop_ordinal, target_unit_key,
-             target_binding_module_path, target_binding_name, namespace,
-             target_identity_id)
-         VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10)",
-    )?;
-    for route in provenance {
-        insert_provenance.execute(params![
-            summary_id,
-            route.member_ordinal,
-            route.import_id,
-            route.import_ordinal,
-            route.route_ordinal,
-            route.target.unit_key.as_slice(),
-            route.target.module_path,
-            route.target.name,
-            route.target.namespace,
-            route.target.identity_id
-        ])?;
-        rows_written += 1;
-    }
-
-    let mut insert_completeness = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_binding_completeness(
-             summary_id, member_ordinal, complete, gap_kind, gap_subject)
-         VALUES(?1, ?2, ?3, ?4, ?5)",
-    )?;
-    for (member_ordinal, ..) in &members {
-        // Unit-wide gaps are checked by the reader, without copying them per member.
-        let member_gaps: BTreeSet<(String, String)> = unresolved_complete
+    spool.append(
+        "summary_binding_completeness",
+        unit.members
             .iter()
-            .filter(|(member, _, _)| member == member_ordinal)
-            .map(|(_, kind, subject)| (kind.clone(), subject.clone()))
-            .collect();
-        if member_gaps.is_empty() {
-            insert_completeness.execute(params![summary_id, member_ordinal, 1, "complete", ""])?;
-            rows_written += 1;
-        } else {
-            for (kind, subject) in member_gaps {
-                insert_completeness.execute(params![
-                    summary_id,
-                    member_ordinal,
-                    0,
-                    kind,
-                    subject
-                ])?;
-                rows_written += 1;
-            }
+            .enumerate()
+            .filter(|(ordinal, _)| member_identity.contains_key(&(*ordinal as i64)))
+            .flat_map(|(ordinal, _)| {
+                let member = ordinal as i64;
+                match gaps_by_member.get(&member) {
+                    Some(gaps) => gaps
+                        .iter()
+                        .map(|(kind, subject)| {
+                            Ok(vec![
+                                Value::Integer(member),
+                                Value::Integer(0),
+                                Value::Text(kind.clone()),
+                                Value::Text(subject.clone()),
+                            ])
+                        })
+                        .collect::<Vec<_>>(),
+                    None => vec![Ok(vec![
+                        Value::Integer(member),
+                        Value::Integer(1),
+                        Value::Text("complete".to_owned()),
+                        Value::Text(String::new()),
+                    ])],
+                }
+            }),
+    )?;
+    Ok(())
+}
+
+fn write_rust_effective_bindings(
+    conn: &Connection,
+    summary_id: i64,
+    spool: Option<&staged::owned::OwnedRows>,
+) -> Result<usize> {
+    let mut written = 0;
+    for (family, table, columns, placeholders) in [
+        (
+            "summary_effective_bindings",
+            "rust_resolution_unit_summary_effective_bindings",
+            "member_ordinal,module_path,binder_scope,name,namespace,visibility_kind,visibility_crate_root,visibility_module_path,target_unit_key,target_identity_id,target_module_path,target_name,route_provenance_ordinal,source_import_id,source_import_ordinal",
+            "?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16",
+        ),
+        (
+            "summary_binding_provenance",
+            "rust_resolution_unit_summary_import_route_provenance",
+            "member_ordinal,import_id,import_ordinal,route_provenance_ordinal,hop_ordinal,target_unit_key,target_binding_module_path,target_binding_name,namespace,target_identity_id",
+            "?2,?3,?4,?5,0,?6,?7,?8,?9,?10",
+        ),
+        (
+            "summary_binding_completeness",
+            "rust_resolution_unit_summary_binding_completeness",
+            "member_ordinal,complete,gap_kind,gap_subject",
+            "?2,?3,?4,?5",
+        ),
+    ] {
+        written += delete_summary_rows(conn, table, summary_id)?;
+        let mut insert = with_writer_insert(table, &[], || {
+            Ok(conn.prepare_cached(&format!(
+                "INSERT INTO {table}(summary_id,{columns}) VALUES(?1,{placeholders})"
+            ))?)
+        })?;
+        if let Some(spool) = spool {
+            let width = match family {
+                "summary_effective_bindings" => 15,
+                "summary_binding_provenance" => 9,
+                "summary_binding_completeness" => 4,
+                _ => unreachable!(),
+            };
+            spool.visit(family, width, |rows, _| {
+                for row in rows {
+                    let values = std::iter::once(&summary_id as &dyn rusqlite::ToSql)
+                        .chain(row.iter().map(|value| value as &dyn rusqlite::ToSql));
+                    with_writer_insert(table, &[], || {
+                        Ok(insert.execute(rusqlite::params_from_iter(values))?)
+                    })?;
+                    written += 1;
+                }
+                Ok(())
+            })?;
         }
     }
-    Ok(rows_written)
+    Ok(written)
 }
 
 /// Publishes the selected unit's staged binding authority.
@@ -6846,7 +8380,7 @@ fn write_rust_effective_bindings_from_provenance(
 fn write_rust_binding_authority(
     conn: &Connection,
     unit: &UnitInputs,
-    _topology_id: i64,
+    _pass_unit_id: i64,
     summary_id: i64,
 ) -> Result<usize> {
     let written = publish_staged_binding_authority(conn, unit, summary_id)?;
@@ -6884,9 +8418,29 @@ fn publish_staged_binding_authority(
         .execute([])?;
     // The placement attributes already carry the staged container's exact
     // module/member/source-role mapping. Probe it by key for each local owner.
-    let mut written = conn
-        .prepare_cached(&staged_binding_authority_owner_handles_sql())?
-        .execute(params![summary_id, key])?;
+    let mut written = with_writer_main_reads(
+        &[
+            MainReadRule {
+                table: "rust_resolution_unit_summary_placement_attributes_surface",
+                columns: None,
+            },
+            MainReadRule {
+                table: "resolution_unit_summary_members",
+                columns: Some(&[
+                    "summary_id",
+                    "blob_id",
+                    "member_ordinal",
+                    "rel_path",
+                    "source_role",
+                ]),
+            },
+        ],
+        || {
+            Ok(conn
+                .prepare_cached(&staged_binding_authority_owner_handles_sql())?
+                .execute(params![summary_id, key])?)
+        },
+    )?;
     reject(
         "owner has no placed member",
         offenders(
@@ -6901,7 +8455,8 @@ fn publish_staged_binding_authority(
         )?,
     )?;
     // All handles exist before any parent key is resolved.
-    written += conn
+    written += with_writer_insert("rust_resolution_unit_summary_binding_owners", &[], || {
+        Ok(conn
         .prepare_cached(&staged::sql(
             "INSERT INTO main.rust_resolution_unit_summary_binding_owners(
                  summary_id, owner_handle, module_path, kind, member_ordinal, native_scope,
@@ -6915,10 +8470,13 @@ fn publish_staged_binding_authority(
                ON parents.module_path = owners.parent_module_path AND parents.rel_path = owners.parent_rel_path
               AND parents.scope_identity = owners.parent_scope_identity",
         ))?
-        .execute(params![summary_id, key])?;
-    written += conn
-        .prepare_cached(&staged_binding_authority_names_sql())?
-        .execute(params![summary_id, key])?;
+        .execute(params![summary_id, key])?)
+    })?;
+    written += with_writer_insert("rust_resolution_unit_summary_binding_names", &[], || {
+        Ok(conn
+            .prepare_cached(&staged_binding_authority_names_sql())?
+            .execute(params![summary_id, key])?)
+    })?;
 
     // The member that declares an alternative's target is found through its module
     // placement and its blob, never through the blob alone: byte-identical files
@@ -6937,6 +8495,36 @@ fn publish_staged_binding_authority(
     // modules: same bytes, same site, same declaration, so the lowest rel_path
     // names them and the choice changes only provenance. Rust rejects the
     // duplicate (E0428), but an invalid crate is still analyzed, not refused.
+    // Each distinct local target is resolved to its member once; the output rows
+    // (one per occurrence) then join the result by key.
+    // The unit's target rows are empty: staging the attempt cleared them.
+    with_writer_main_reads(
+        &[
+            MainReadRule {
+                table: "rust_resolution_unit_summary_placement_attributes_surface",
+                columns: None,
+            },
+            MainReadRule {
+                table: "resolution_unit_summary_placements",
+                columns: Some(&["summary_id", "member_ordinal", "container_path"]),
+            },
+            MainReadRule {
+                table: "resolution_unit_summary_members",
+                columns: Some(&[
+                    "summary_id",
+                    "blob_id",
+                    "member_ordinal",
+                    "rel_path",
+                    "source_role",
+                ]),
+            },
+        ],
+        || {
+            Ok(conn
+                .prepare_cached(&staged_binding_authority_alternative_targets_sql())?
+                .execute(params![summary_id, key])?)
+        },
+    )?;
     let alternatives_sql = staged_binding_authority_alternatives_sql();
     reject(
         "alternative has no placed own member or has a lexical provider in another unit",
@@ -6945,11 +8533,22 @@ fn publish_staged_binding_authority(
             &[&summary_id, &key],
         )?,
     )?;
-    written += conn
-        .prepare_cached(&staged_binding_authority_alternatives_insert_sql(
-            &alternatives_sql,
-        ))?
-        .execute(params![summary_id, key])?;
+    written += with_writer_insert(
+        "rust_resolution_unit_summary_binding_alternatives",
+        &[],
+        || {
+            Ok(conn
+                .prepare_cached(&staged_binding_authority_alternatives_insert_sql(
+                    &alternatives_sql,
+                ))?
+                .execute(params![summary_id, key])?)
+        },
+    )?;
+    // The alternatives insert was the last reader of the resolved targets.
+    conn.prepare_cached(&staged::sql(
+        "DELETE FROM $stage.alternative_targets WHERE unit_key=?1",
+    ))?
+    .execute([key])?;
 
     // Evidence is explanatory provenance. Only evidence in this unit carries
     // dense ids (or, for owner-wide evidence, the owner's handle); evidence from
@@ -6957,7 +8556,25 @@ fn publish_staged_binding_authority(
     // Path/key and capture order retain the old blocker index's tie order
     // when different evidence rows map to the same ordered coordinates.
     let blockers_sql = staged_binding_authority_blockers_sql();
-    reject(
+    with_writer_main_reads(
+        &[
+            MainReadRule {
+                table: "rust_resolution_unit_summary_placement_attributes_surface",
+                columns: None,
+            },
+            MainReadRule {
+                table: "resolution_unit_summary_members",
+                columns: Some(&[
+                    "summary_id",
+                    "blob_id",
+                    "member_ordinal",
+                    "rel_path",
+                    "source_role",
+                ]),
+            },
+        ],
+        || {
+            reject(
         "blocker evidence in this unit has no placed member or module owner",
         offenders(&format!(
             "SELECT json_array(owner_handle, namespace, name, reason, evidence_kind, evidence_module_path, evidence_rel_path, evidence_key)
@@ -6965,6 +8582,8 @@ fn publish_staged_binding_authority(
              WHERE (evidence_form = 'local' AND evidence_member_ordinal IS NULL)
                 OR (evidence_form = 'owner' AND evidence_owner_handle IS NULL)"
         ), &[&summary_id, &key])?,
+    )
+        },
     )?;
     written += staged::inventory::write(conn, summary_id, key, &blockers_sql)?;
     conn.prepare_cached("DELETE FROM temp.rust_unit_summary_owner_handles")?
@@ -6988,7 +8607,7 @@ fn publish_staged_binding_authority(
 fn write_rust_inherent_impls(
     conn: &Connection,
     unit: &UnitInputs,
-    _topology_id: i64,
+    _pass_unit_id: i64,
     summary_id: i64,
 ) -> Result<usize> {
     const PLACED_MEMBERS_SQL: &str = "
@@ -7004,10 +8623,24 @@ fn write_rust_inherent_impls(
           SELECT DISTINCT blob_id, rel_path, member_ordinal FROM placed)";
     let key = unit.unit_key.as_slice();
     let reject = |what: &str, sql: String| -> Result<()> {
-        let offenders = conn
-            .prepare_cached(&sql)?
-            .query_map(params![summary_id, key], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let offenders = with_writer_main_reads(
+            &[MainReadRule {
+                table: "resolution_unit_summary_members",
+                columns: Some(&[
+                    "summary_id",
+                    "blob_id",
+                    "member_ordinal",
+                    "rel_path",
+                    "source_role",
+                ]),
+            }],
+            || {
+                Ok(conn
+                    .prepare_cached(&sql)?
+                    .query_map(params![summary_id, key], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            },
+        )?;
         if offenders.is_empty() {
             Ok(())
         } else {
@@ -7066,25 +8699,49 @@ fn write_rust_inherent_impls(
         ),
     )?;
     let mut written = 0;
-    written += conn
+    written += with_writer_insert(
+        "rust_resolution_unit_summary_inherent_impls_surface",
+        &[
+            MainReadRule {
+                table: "resolution_unit_summary_members",
+                columns: Some(&[
+                    "summary_id",
+                    "blob_id",
+                    "member_ordinal",
+                    "rel_path",
+                    "source_role",
+                ]),
+            },
+            MainReadRule {
+                table: "surface_ids",
+                columns: Some(&["set_id", "id_space", "dense_id", "surface_ordinal"]),
+            },
+        ],
+        || {
+            Ok(conn
         .prepare_cached(&format!(
             "{subjects_sql}
-             INSERT INTO main.rust_resolution_unit_summary_inherent_impls(
-                 summary_id, impl_member_ordinal, impl_site, impl_declaration_id, subject_ordinal,
-                 subject_form, subject_member_ordinal, subject_site, subject_unit_key,
+             INSERT INTO main.rust_resolution_unit_summary_inherent_impls_surface(
+                 summary_id, impl_member_ordinal, impl_site_surface_ordinal, impl_declaration_surface_ordinal, subject_ordinal,
+                 subject_form, subject_member_ordinal, subject_site_surface_ordinal, subject_unit_key,
                  subject_module_path, subject_kind, subject_namespace, subject_name,
                  subject_origin)
-             SELECT ?1, impl_member_ordinal, impl_site, impl_declaration_id,
+             SELECT ?1, impl_member_ordinal, {impl_site}, {impl_declaration},
                     row_number() OVER (PARTITION BY impl_member_ordinal, impl_site
-                        ORDER BY subject_form, subject_member_ordinal, subject_site,
+                        ORDER BY subject_form, subject_member_ordinal, {subject_site},
                                  subject_unit_key, subject_module_path, subject_kind,
                                  subject_namespace, subject_name, subject_origin) - 1,
-                    subject_form, subject_member_ordinal, subject_site, subject_unit_key,
+                    subject_form, subject_member_ordinal, {subject_site}, subject_unit_key,
                     subject_module_path, subject_kind, subject_namespace, subject_name,
                     subject_origin
-               FROM subjects"
+               FROM subjects",
+                impl_site = placement_impl::ordinal("impl_member_ordinal", 0, "impl_site"),
+                impl_declaration = placement_impl::ordinal("impl_member_ordinal", 2, "impl_declaration_id"),
+                subject_site = placement_impl::ordinal("subject_member_ordinal", 0, "subject_site"),
         ))?
-        .execute(params![summary_id, key])?;
+        .execute(params![summary_id, key])?)
+        },
+    )?;
 
     let unresolved_sql = staged::with_sources(&format!(
         ", {PLACED_MEMBERS_SQL},
@@ -7106,17 +8763,40 @@ fn write_rust_inherent_impls(
               WHERE impl_member_ordinal IS NULL"
         ),
     )?;
-    written += conn
+    written += with_writer_insert(
+        "rust_resolution_unit_summary_unresolved_inherent_impls_surface",
+        &[
+            MainReadRule {
+                table: "resolution_unit_summary_members",
+                columns: Some(&[
+                    "summary_id",
+                    "blob_id",
+                    "member_ordinal",
+                    "rel_path",
+                    "source_role",
+                ]),
+            },
+            MainReadRule {
+                table: "surface_ids",
+                columns: Some(&["set_id", "id_space", "dense_id", "surface_ordinal"]),
+            },
+        ],
+        || {
+            Ok(conn
         .prepare_cached(&format!(
             "{unresolved_sql}
-             INSERT INTO main.rust_resolution_unit_summary_unresolved_inherent_impls(
-                 summary_id, spelling, impl_member_ordinal, impl_site, impl_declaration_id,
+             INSERT INTO main.rust_resolution_unit_summary_unresolved_inherent_impls_surface(
+                 summary_id, spelling, impl_member_ordinal, impl_site_surface_ordinal, impl_declaration_surface_ordinal,
                  reason, target_module_path)
-             SELECT ?1, spelling, impl_member_ordinal, impl_site, impl_declaration_id, reason,
+             SELECT ?1, spelling, impl_member_ordinal, {impl_site}, {impl_declaration}, reason,
                     target_module_path
-               FROM unresolved"
+               FROM unresolved",
+                impl_site = placement_impl::ordinal("impl_member_ordinal", 0, "impl_site"),
+                impl_declaration = placement_impl::ordinal("impl_member_ordinal", 2, "impl_declaration_id"),
         ))?
-        .execute(params![summary_id, key])?;
+        .execute(params![summary_id, key])?)
+        },
+    )?;
     Ok(written)
 }
 
@@ -7132,7 +8812,7 @@ const UNRESOLVED_TRAIT_ROWS_SQL: &str = "unresolved_trait_rows AS (
 
 /// Scope-containment joins and predicates matching a trait impl (`relation`) to
 /// its innermost owning `owners` row (`sources_selected` or
-/// `rust_crate_container_sources`), shared by resolved/unresolved endpoint
+/// staged source rows), shared by resolved/unresolved endpoint
 /// publication and the representation differential (#14990).
 const IMPL_OWNER_SCOPE_JOIN_SQL: &str = "
           JOIN source_rust_module_scopes AS scopes
@@ -7181,7 +8861,8 @@ fn resolved_trait_endpoints_sql() -> String {
          WHERE choice = 1 AND side = 'subject' AND reason = 'resolved'
       ), endpoints AS (
         SELECT impls.*, owners.container_path AS owner_module_path,
-               members.member_ordinal, relation.relation_key AS source_relation_key
+               owners.blob_id AS member_blob, owners.rel_path AS member_path,
+               owners.source_kind AS member_role, relation.relation_key AS source_relation_key
           FROM impl_endpoints AS impls
           JOIN resolution_trait_implementations AS relation
             ON relation.blob_id = impls.impl_blob_id AND relation.impl_site = impls.impl_site
@@ -7191,55 +8872,182 @@ fn resolved_trait_endpoints_sql() -> String {
            AND owners.blob_id = impls.impl_blob_id AND owners.rel_path = impls.impl_rel_path
            AND (impls.impl_owner_module_path IS NULL
                 OR owners.container_path = impls.impl_owner_module_path)
-          JOIN resolution_unit_summary_members AS members
-            ON members.summary_id = ?1 AND members.blob_id = owners.blob_id
-           AND members.rel_path = owners.rel_path AND members.source_role = owners.source_kind{IMPL_OWNER_SCOPE_JOIN_SQL}
+          {IMPL_OWNER_SCOPE_JOIN_SQL}
          WHERE {IMPL_OWNER_SCOPE_PREDICATE_SQL}
       )
-      SELECT owner_module_path, member_ordinal, source_relation_key, endpoint_role, impl_site,
+      SELECT owner_module_path, member_blob, member_path, member_role, source_relation_key, endpoint_role, impl_site,
              impl_declaration_id, target_crate_key, target_module_path, target_name
         FROM endpoints
-       ORDER BY owner_module_path, member_ordinal, source_relation_key, endpoint_role"
+       ORDER BY owner_module_path, member_blob, member_path, member_role, source_relation_key, endpoint_role"
     ))
 }
 
 /// What another unit's live summary names at the declaring item's module and name. It reads
 /// name-level columns only; `output_supplement::COLUMNS` checks that.
 pub(crate) const TRAIT_ENDPOINT_NAME_SQL: &str = "SELECT identity_id
-    FROM main.rust_resolution_unit_summary_exports
+    FROM main.rust_resolution_unit_summary_exports_surface
+    INDEXED BY rust_summary_decl_export_surface_endpoint
     WHERE summary_id = ?1 AND module_path = ?2 AND namespace = 'type' AND name = ?3
       AND origin = 'declaration'
     ORDER BY +identity_id
     LIMIT 1";
+
+const BOUND_IMPL_NAME_EVIDENCE_SQL: &str = "SELECT json_array(
+    json_extract(evidence.value, '$.bound_name'),count(*) OVER ())
+ FROM json_each(gap.detail, '$.evidence') AS evidence
+ WHERE json_extract(evidence.value, '$.side')=unresolved.side
+   AND json_extract(evidence.value, '$.impl_site')=unresolved.impl_site
+   AND json_extract(evidence.value, '$.impl_rel_path')=unresolved.impl_rel_path";
+
+// The bound-name query returns its match count with the name, so a broken
+// evidence key cannot silently select the first of several declarations.
+fn unresolved_endpoint_spelling(reason: &str, spelling: String) -> Result<String> {
+    match reason {
+        "ambiguous" | "unbound_external" | "unbound_incomplete" | "resolved" => {
+            return Ok(spelling);
+        }
+        "bound_without_declaration" => {}
+        _ => {
+            return Err(StoreError::corrupt(format!(
+                "unknown Rust trait endpoint reason: {reason:?}"
+            )));
+        }
+    }
+    let (name, matches): (String, usize) = serde_json::from_str(&spelling).map_err(|error| {
+        StoreError::corrupt(format!("invalid bound-name evidence {spelling:?}: {error}"))
+    })?;
+    assert_eq!(matches, 1, "impl evidence key is not unique: {spelling}");
+    Ok(name)
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#11904: invalid unresolved endpoint reasons were silently discarded"
+)]
+fn unresolved_endpoint_reason_rejects_unknown_values() {
+    for reason in [
+        "ambiguous",
+        "unbound_external",
+        "unbound_incomplete",
+        "resolved",
+    ] {
+        assert_eq!(
+            unresolved_endpoint_spelling(reason, "Name".into()).unwrap(),
+            "Name"
+        );
+    }
+    assert!(
+        unresolved_endpoint_spelling("invalid", "Name".into())
+            .unwrap_err()
+            .is_corrupt()
+    );
+}
+
+// Export writers use identity_for_name for every declaration of this name.
+// Multiple declaration sites are legitimate, but different name identities
+// would indicate a producer invariant violation, not an ambiguous trait.
+#[cfg(debug_assertions)]
+fn assert_trait_endpoint_name_identity(
+    conn: &Connection,
+    summary: i64,
+    module_path: &str,
+    name: &str,
+) -> Result<()> {
+    let identities = conn
+        .prepare_cached(
+            "/* debug-only */ SELECT DISTINCT identity_id FROM main.rust_resolution_unit_summary_exports_surface
+         WHERE summary_id=?1 AND module_path=?2 AND namespace='type' AND name=?3
+           AND origin='declaration'",
+        )?
+        .query_map(params![summary, module_path, name], |row| {
+            row.get::<_, i64>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    debug_assert!(
+        identities.len() <= 1,
+        "trait endpoint name has inconsistent identities: summary={summary}, module={module_path:?}, name={name:?}, identities={identities:?}"
+    );
+    Ok(())
+}
 
 /// The same lookup in the unit's own summary, which also places the endpoint at the
 /// declaring member. Only the own unit's member ordinal is ever read.
 /// The sort expressions let the planner seek the name rather than walk exports
 /// in identity order. Equal identities use the same smallest member in either
 /// planner statistics state.
+#[cfg(test)]
 pub(super) const OWN_TRAIT_ENDPOINT_NAME_SQL: &str =
     "SELECT identity_id, declaration_member_ordinal
-    FROM main.rust_resolution_unit_summary_exports
+    FROM main.rust_resolution_unit_summary_exports_surface
+    INDEXED BY rust_summary_decl_export_surface_endpoint
     WHERE summary_id = ?1 AND module_path = ?2 AND namespace = 'type' AND name = ?3
       AND origin = 'declaration'
     ORDER BY +identity_id, declaration_member_ordinal
     LIMIT 1";
 
-fn write_rust_trait_endpoints(
+pub(crate) fn staged_own_trait_endpoint_name_sql() -> String {
+    staged::sql(
+        "SELECT declaration_blob_id FROM $stage.exports INDEXED BY rust_summary_stage_exports_endpoint
+         WHERE unit_key=?1 AND module_path=?2 AND namespace='type' AND name=?3 AND origin='declaration'",
+    )
+}
+
+/// Resolve an own declaration from the same staged exports and placements the
+/// writer will publish. Select each declaration's preferred member first, then
+/// take the minimum, matching the writer's member and endpoint ordering.
+fn staged_own_trait_endpoint_name(
     conn: &Connection,
     unit: &UnitInputs,
-    _topology_id: i64,
-    summary_id: i64,
-    dependency_ordinal_for: &impl Fn([u8; 32]) -> Option<usize>,
-    reader: &mut ForeignReader<'_>,
-) -> Result<usize> {
+    members_by_blob: &HashMap<i64, Vec<usize>>,
+    placements: &HashSet<(usize, &str)>,
+    identities: &RustSummaryIdentities,
+    module_path: &str,
+    name: &str,
+) -> Result<Option<(i64, Option<usize>)>> {
+    let mut statement = conn.prepare_cached(&staged_own_trait_endpoint_name_sql())?;
+    let mut rows = statement.query(params![unit.unit_key.as_slice(), module_path, name])?;
+    let mut selected: Option<Option<usize>> = None;
+    let placement_path = if module_path == "crate" {
+        ""
+    } else {
+        module_path
+    };
+    while let Some(row) = rows.next()? {
+        let blob: Option<i64> = row.get(0)?;
+        let chosen = blob
+            .and_then(|blob| members_by_blob.get(&blob))
+            .and_then(|candidates| {
+                candidates.iter().copied().min_by_key(|&ordinal| {
+                    let member = &unit.members[ordinal];
+                    (
+                        !placements.contains(&(ordinal, placement_path)),
+                        member.rel_path.as_str(),
+                        member.source_role.as_str(),
+                        ordinal,
+                    )
+                })
+            });
+        selected = Some(selected.map_or(chosen, |previous| previous.min(chosen)));
+    }
+    let Some(member) = selected else {
+        return Ok(None);
+    };
+    Ok(identities
+        .get("type")
+        .and_then(|names| names.get(name))
+        .copied()
+        .map(|identity| (identity, member)))
+}
+
+fn unresolved_trait_endpoints_sql() -> String {
     // unresolved_spelling is the SEEK spelling: the bound target name when a route
     // bound the endpoint, otherwise the source terminal spelling. IMPL_GAPS_SQL in
     // rust_crate_derivation.rs persists binding.target_name as detail.bound_name.
     // Keep the staged row's source spelling for the relation join below.
-    let unresolved_endpoints_sql = staged::with_sources(&format!(
+    staged::with_sources(&format!(
         ", {UNRESOLVED_TRAIT_ROWS_SQL}, impl_placements AS (
-        SELECT owners.container_path AS owner_module_path, members.member_ordinal,
+        SELECT owners.container_path AS owner_module_path, owners.blob_id AS member_blob,
+               owners.rel_path AS member_path, owners.source_kind AS member_role,
                relation.relation_key, unresolved.side, unresolved.impl_site,
                unresolved.impl_declaration_id,
                CASE WHEN unresolved.reason='bound_without_declaration' THEN
@@ -7247,7 +9055,7 @@ fn write_rust_trait_endpoints(
                 -- instead of ranking the unit's whole gap inventory. The chosen
                 -- row is the first by (priority, row_ordinal): discovery before
                 -- derived, then capture order, which is exactly GAPS' choice = 1.
-                (SELECT json_extract(evidence.value, '$.bound_name')
+                (SELECT ({BOUND_IMPL_NAME_EVIDENCE_SQL})
                   FROM (SELECT detail FROM (
                           SELECT detail, 0 AS priority, row_ordinal FROM $stage.discovery_gaps
                            WHERE unit_key = ?2 AND gap_kind = 'unresolved_trait_impl'
@@ -7256,10 +9064,7 @@ fn write_rust_trait_endpoints(
                           SELECT detail, 1, row_ordinal FROM $stage.gaps
                            WHERE unit_key = ?2 AND gap_kind = 'unresolved_trait_impl'
                              AND subject = unresolved.owner_module_path || '::' || unresolved.spelling)
-                        ORDER BY priority, row_ordinal LIMIT 1) AS gap,
-                       json_each(gap.detail, '$.evidence') AS evidence
-                  WHERE json_extract(evidence.value, '$.side')=unresolved.side
-                    AND json_extract(evidence.value, '$.impl_site')=unresolved.impl_site)
+                        ORDER BY priority, row_ordinal LIMIT 1) AS gap)
                ELSE unresolved.spelling END AS spelling, unresolved.reason,
                unresolved.target_module_path
         FROM unresolved_trait_rows AS unresolved
@@ -7272,175 +9077,284 @@ fn write_rust_trait_endpoints(
          AND owners.blob_id = unresolved.impl_blob_id
          AND owners.rel_path = unresolved.impl_rel_path
          AND owners.container_path = unresolved.owner_module_path
-        JOIN resolution_unit_summary_members AS members
-          ON members.summary_id = ?1 AND members.blob_id = owners.blob_id
-         AND members.rel_path = owners.rel_path AND members.source_role = owners.source_kind{IMPL_OWNER_SCOPE_JOIN_SQL}
+        {IMPL_OWNER_SCOPE_JOIN_SQL}
        WHERE unresolved.choice = 1
          AND (unresolved.side = 'trait' OR unresolved.reason != 'resolved')
          AND {IMPL_OWNER_SCOPE_PREDICATE_SQL}
       )
-      SELECT owner_module_path, member_ordinal, relation_key, side, impl_site,
+      SELECT owner_module_path, member_blob, member_path, member_role, relation_key, side, impl_site,
              impl_declaration_id, spelling, reason, target_module_path
         FROM impl_placements
-       ORDER BY owner_module_path, member_ordinal, relation_key, side"
-    ));
-    let mut insert = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_trait_endpoints(
-             summary_id, member_ordinal, owner_module_path, source_relation_key,
-             endpoint_role, endpoint_state, impl_site, impl_declaration_id,
-             target_unit_key, target_module_path, target_identity_id,
-             local_target_member_ordinal, dependency_ordinal,
-             unresolved_spelling, unresolved_reason)
-         VALUES(?1, ?2, ?3, ?4, ?5, 'resolved', ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL)",
-    )?;
-    // Resolved rows sort before an unnamed row of the same endpoint, so an
-    // already resolved endpoint keeps its identity.
-    let mut insert_unnamed = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_trait_endpoints(
-             summary_id, member_ordinal, owner_module_path, source_relation_key,
-             endpoint_role, endpoint_state, impl_site, impl_declaration_id,
-             target_unit_key, target_module_path, target_identity_id,
-             local_target_member_ordinal, dependency_ordinal,
-             unresolved_spelling, unresolved_reason)
-         VALUES(?1, ?2, ?3, ?4, ?5, 'unresolved', ?6, ?7, NULL, ?8, NULL, NULL, NULL, ?9,
-                'bound_without_declaration')
-         ON CONFLICT(summary_id, member_ordinal, owner_module_path, source_relation_key, endpoint_role) DO NOTHING",
-    )?;
-    let mut written = 0;
-    let mut statement = conn.prepare_cached(&resolved_trait_endpoints_sql())?;
-    let mut rows = statement.query(params![summary_id, unit.unit_key.as_slice()])?;
-    while let Some(row) = rows.next()? {
-        let owner_module_path: String = row.get(0)?;
-        let member_ordinal: usize = row.get(1)?;
-        let source_relation_key: i64 = row.get(2)?;
-        let endpoint_role: String = row.get(3)?;
-        let impl_site: u32 = row.get(4)?;
-        let impl_declaration_id: Option<u32> = row.get(5)?;
-        let target_unit_key = row
-            .get::<_, Option<Vec<u8>>>(6)?
-            .map(digest_from_row)
-            .transpose()?;
-        let target_module_path: Option<String> = row.get(7)?;
-        let target_name: Option<String> = row.get(8)?;
-        // The declaring unit's export is read by the name the worker recorded. Another unit's
-        // read is recorded either way: it records the identity it found, or an absence when
-        // the unit has no such declaration or no settled summary.
-        let (target_identity_id, target_member_ordinal) =
-            match (target_unit_key, &target_module_path, &target_name) {
-                (Some(target_unit_key), Some(module_path), Some(name)) => {
-                    let found: Option<(i64, Option<usize>)> = if target_unit_key == unit.unit_key {
-                        conn.prepare_cached(OWN_TRAIT_ENDPOINT_NAME_SQL)?
-                            .query_row(params![summary_id, module_path, name], |row| {
-                                Ok((row.get(0)?, row.get(1)?))
-                            })
-                            .optional()?
-                    } else {
-                        match reader.fetch(target_unit_key)? {
-                            Some(summary) => conn
-                                .prepare_cached(TRAIT_ENDPOINT_NAME_SQL)?
-                                .query_row(params![summary, module_path, name], |row| {
-                                    Ok((row.get(0)?, None))
-                                })
-                                .optional()?,
-                            None => None,
-                        }
-                    };
-                    if target_unit_key != unit.unit_key {
-                        reader.note(
-                            target_unit_key,
-                            if found.is_some() {
-                                ReadKind::TraitEndpoint
-                            } else {
-                                ReadKind::Absence
-                            },
-                        );
-                    }
-                    found.map_or((None, None), |(identity, ordinal)| {
-                        (Some(identity), ordinal)
-                    })
-                }
-                // The worker named no single declaration: nothing to read.
-                _ => (None, None),
-            };
-        let Some(target_identity_id) = target_identity_id else {
-            // The declaration is indexed but the summary cannot name it: the
-            // owning unit has no live summary in this pass (a unit on or behind
-            // a dependency cycle is derived before a unit it consumes). The
-            // endpoint seeks the bound target name, including through an alias.
-            let spelling = target_name.clone();
-            let spelling = spelling.ok_or_else(|| {
-                StoreError::corrupt(format!(
-                    "{}: Rust {endpoint_role} endpoint has no spelling: relation={source_relation_key}, site={impl_site}, target={target_unit_key:?}::{target_module_path:?}::{target_name:?}",
-                    unit.label
-                ))
-            })?;
-            insert_unnamed.execute(params![
-                summary_id,
-                member_ordinal,
-                owner_module_path,
-                source_relation_key,
-                endpoint_role,
-                impl_site,
-                impl_declaration_id,
-                target_module_path,
-                spelling
-            ])?;
-            written += 1;
-            continue;
-        };
-        let target_unit_key = target_unit_key.expect("a named endpoint has a declaring unit");
-        let target_module_path =
-            target_module_path.expect("a named endpoint has a declaring module");
-        let dependency_ordinal = dependency_ordinal_for(target_unit_key);
-        let local_target_member_ordinal = if target_unit_key == unit.unit_key {
-            Some(target_member_ordinal.expect("declaration exports have a member ordinal"))
-        } else {
-            None
-        };
-        insert.execute(params![
-            summary_id,
-            member_ordinal,
-            owner_module_path,
-            source_relation_key,
-            endpoint_role,
-            impl_site,
-            impl_declaration_id,
-            target_unit_key.as_slice(),
-            target_module_path,
-            target_identity_id,
-            local_target_member_ordinal,
-            dependency_ordinal
-        ])?;
-        written += 1;
+       ORDER BY owner_module_path, member_blob, member_path, member_role, relation_key, side"
+    ))
+}
+
+fn derive_rust_trait_endpoints(
+    conn: &Connection,
+    unit: &UnitInputs,
+    dependencies: &[ConsumedDependency],
+    reader: &mut ForeignReader<'_>,
+    identities: &RustSummaryIdentities,
+    spool: &mut staged::SummarySpool<'_>,
+) -> Result<()> {
+    use rusqlite::types::Value;
+    let member_ordinals = super::unit_summaries::member_ordinals(&unit.members);
+    let mut members_by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (ordinal, member) in unit.members.iter().enumerate() {
+        members_by_blob
+            .entry(member.blob_id)
+            .or_default()
+            .push(ordinal);
     }
+    let placements: HashSet<(usize, &str)> = unit
+        .placements
+        .iter()
+        .map(|placement| (placement.member_ordinal, placement.container_path.as_str()))
+        .collect();
+    let dependency_ordinals = super::unit_summaries::dependency_ordinals(dependencies);
+    let mut local_names = HashMap::new();
+    let mut statement = conn.prepare_cached(&resolved_trait_endpoints_sql())?;
+    let mut rows = statement.query(params![unit.unit_id, unit.unit_key.as_slice()])?;
+    spool.append("summary_trait_endpoints", std::iter::from_fn(|| loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(error) => return Some(Err(error.into())),
+        };
+        let result = (|| -> Result<Option<Vec<Value>>> {
+            let owner: String = row.get(0)?;
+            let blob: i64 = row.get(1)?;
+            let path: String = row.get(2)?;
+            let source_role: String = row.get(3)?;
+            let Some(&member) = member_ordinals.get(&(blob, path.as_str(), source_role.as_str())) else { return Ok(None) };
+            let member = member as i64;
+            let relation: i64 = row.get(4)?;
+            let role: String = row.get(5)?;
+            let site: u32 = row.get(6)?;
+            let declaration: Option<u32> = row.get(7)?;
+            let target_key = row.get::<_, Option<Vec<u8>>>(8)?.map(digest_from_row).transpose()?;
+            let target_module: Option<String> = row.get(9)?;
+            let target_name: Option<String> = row.get(10)?;
+            let found = match (target_key, &target_module, &target_name) {
+                (Some(key), Some(module), Some(name)) if key == unit.unit_key => {
+                    let key = (module.clone(), name.clone());
+                    if let Some(found) = local_names.get(&key) {
+                        *found
+                    } else {
+                        let found = staged_own_trait_endpoint_name(conn, unit, &members_by_blob, &placements, identities, module, name)?;
+                        local_names.insert(key, found);
+                        found
+                    }
+                }
+                (Some(key), Some(module), Some(name)) => {
+                    let found = match reader.fetch(key)? {
+                        Some(summary) => {
+                            #[cfg(debug_assertions)]
+                            assert_trait_endpoint_name_identity(conn, summary, module, name)?;
+                            conn.prepare_cached(TRAIT_ENDPOINT_NAME_SQL)?
+                                .query_row(params![summary, module, name], |row| Ok((row.get(0)?, None)))
+                                .optional()?
+                        }
+                        None => None,
+                    };
+                    reader.note(key, if found.is_some() { ReadKind::TraitEndpoint } else { ReadKind::Absence });
+                    found
+                }
+                _ => None,
+            };
+            let optional_int = |value: Option<i64>| value.map(Value::Integer).unwrap_or(Value::Null);
+            let optional_text = |value: Option<String>| value.map(Value::Text).unwrap_or(Value::Null);
+            let mut values = vec![
+                Value::Integer(member), Value::Text(owner), Value::Integer(relation), Value::Text(role.clone()),
+                Value::Text(if found.is_some() { "resolved" } else { "unresolved" }.to_owned()),
+                Value::Integer(i64::from(site)), optional_int(declaration.map(i64::from)),
+            ];
+            if let Some((identity, target_member)) = found {
+                let key = target_key.expect("a named endpoint has a declaring unit");
+                let module = target_module.expect("a named endpoint has a declaring module");
+                let local_member = if key == unit.unit_key {
+                    target_member.map(|member| member as i64)
+                } else {
+                    None
+                };
+                let dependency = if key == unit.unit_key { None } else { dependency_ordinals.get(&key).map(|n| *n as i64) };
+                values.extend([
+                    Value::Blob(key.to_vec()), Value::Text(module), Value::Integer(identity),
+                    optional_int(local_member), optional_int(dependency), Value::Null, Value::Null, Value::Integer(0),
+                ]);
+            } else {
+                let spelling = target_name.ok_or_else(|| StoreError::corrupt(format!(
+                    "{}: Rust {role} endpoint has no spelling: relation={relation}, site={site}, target={target_key:?}::{target_module:?}", unit.label
+                )))?;
+                values.extend([
+                    Value::Null, optional_text(target_module), Value::Null, Value::Null, Value::Null,
+                    Value::Text(spelling), Value::Text("bound_without_declaration".to_owned()), Value::Integer(1),
+                ]);
+            }
+            Ok(Some(values))
+        })();
+        match result {
+            Ok(Some(row)) => return Some(Ok(row)),
+            Ok(None) => continue,
+            Err(error) => return Some(Err(error)),
+        }
+    }))?;
     drop(rows);
     drop(statement);
-
-    let mut insert = conn.prepare_cached(
-        "INSERT INTO rust_resolution_unit_summary_trait_endpoints(
-             summary_id, member_ordinal, owner_module_path, source_relation_key,
-             endpoint_role, endpoint_state, impl_site, impl_declaration_id,
-             target_unit_key, target_module_path, target_identity_id,
-             local_target_member_ordinal, dependency_ordinal,
-             unresolved_spelling, unresolved_reason)
-         VALUES(?1, ?2, ?3, ?4, ?5, 'unresolved', ?6, ?7, NULL, ?8, NULL, NULL, NULL, ?9, ?10)",
+    let mut statement = conn.prepare_cached(&unresolved_trait_endpoints_sql())?;
+    let mut rows = statement.query(params![unit.unit_id, unit.unit_key.as_slice()])?;
+    spool.append(
+        "summary_trait_endpoints",
+        std::iter::from_fn(|| {
+            loop {
+                let row = match rows.next() {
+                    Ok(Some(row)) => row,
+                    Ok(None) => return None,
+                    Err(error) => return Some(Err(error.into())),
+                };
+                let result = (|| -> Result<Option<Vec<Value>>> {
+                    let blob: i64 = row.get(1)?;
+                    let path: String = row.get(2)?;
+                    let source_role: String = row.get(3)?;
+                    let Some(&member) =
+                        member_ordinals.get(&(blob, path.as_str(), source_role.as_str()))
+                    else {
+                        return Ok(None);
+                    };
+                    let reason: String = row.get(9)?;
+                    let spelling = unresolved_endpoint_spelling(&reason, row.get(8)?)?;
+                    Ok(Some(vec![
+                        Value::Integer(member as i64),
+                        Value::Text(row.get(0)?),
+                        Value::Integer(row.get(4)?),
+                        Value::Text(row.get(5)?),
+                        Value::Text("unresolved".to_owned()),
+                        Value::Integer(row.get(6)?),
+                        row.get::<_, Option<i64>>(7)?
+                            .map(Value::Integer)
+                            .unwrap_or(Value::Null),
+                        Value::Null,
+                        row.get::<_, Option<String>>(10)?
+                            .map(Value::Text)
+                            .unwrap_or(Value::Null),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Text(spelling),
+                        Value::Text(reason),
+                        Value::Integer(0),
+                    ]))
+                })();
+                match result {
+                    Ok(Some(row)) => return Some(Ok(row)),
+                    Ok(None) => continue,
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        }),
     )?;
-    let mut statement = conn.prepare_cached(&unresolved_endpoints_sql)?;
-    let mut rows = statement.query(params![summary_id, unit.unit_key.as_slice()])?;
-    while let Some(row) = rows.next()? {
-        insert.execute(params![
-            summary_id,
-            row.get::<_, usize>(1)?,
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, u32>(4)?,
-            row.get::<_, Option<u32>>(5)?,
-            row.get::<_, Option<String>>(8)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, String>(7)?
-        ])?;
-        written += 1;
+    Ok(())
+}
+
+fn write_rust_trait_endpoints(
+    conn: &Connection,
+    summary_id: i64,
+    spool: Option<&staged::owned::OwnedRows>,
+) -> Result<usize> {
+    let insert_sql = format!(
+        "INSERT INTO rust_resolution_unit_summary_trait_endpoints_surface(
+             summary_id, member_ordinal, owner_module_path, relation_surface_ordinal,
+             endpoint_role, endpoint_state, impl_site_surface_ordinal, impl_declaration_surface_ordinal,
+             target_unit_key, target_module_path, target_identity_id,
+             local_target_member_ordinal, dependency_ordinal, unresolved_spelling, unresolved_reason)
+         VALUES(?1,?2,?3,{relation},?5,?6,{site},{declaration},?9,?10,?11,?12,?13,?14,?15)",
+        relation = placement_impl::ordinal("?2", 1, "?4"),
+        site = placement_impl::ordinal("?2", 0, "?7"),
+        declaration = placement_impl::ordinal("?2", 2, "?8"),
+    );
+    let mut insert = with_writer_insert(
+        "rust_resolution_unit_summary_trait_endpoints_surface",
+        &[
+            MainReadRule {
+                table: "rust_resolution_unit_summary_trait_endpoints_surface",
+                columns: Some(&[
+                    "summary_id",
+                    "member_ordinal",
+                    "owner_module_path",
+                    "relation_surface_ordinal",
+                    "endpoint_role",
+                ]),
+            },
+            MainReadRule {
+                table: "surface_ids",
+                columns: Some(&["set_id", "id_space", "dense_id", "surface_ordinal"]),
+            },
+        ],
+        || Ok(conn.prepare_cached(&insert_sql)?),
+    )?;
+    let mut insert_unnamed = with_writer_insert(
+        "rust_resolution_unit_summary_trait_endpoints_surface",
+        &[
+            MainReadRule {
+                table: "rust_resolution_unit_summary_trait_endpoints_surface",
+                columns: Some(&[
+                    "summary_id",
+                    "member_ordinal",
+                    "owner_module_path",
+                    "relation_surface_ordinal",
+                    "endpoint_role",
+                ]),
+            },
+            MainReadRule {
+                table: "surface_ids",
+                columns: Some(&["set_id", "id_space", "dense_id", "surface_ordinal"]),
+            },
+        ],
+        || {
+            Ok(conn.prepare_cached(&format!(
+        "{insert_sql} ON CONFLICT(summary_id,member_ordinal,owner_module_path,relation_surface_ordinal,endpoint_role) DO NOTHING"
+    ))?)
+        },
+    )?;
+    let mut written = 0;
+    if let Some(spool) = spool {
+        spool.visit("summary_trait_endpoints", 15, |rows, _| {
+            for row in rows {
+                let statement = match row[14] {
+                    rusqlite::types::Value::Integer(0) => &mut insert,
+                    rusqlite::types::Value::Integer(1) => &mut insert_unnamed,
+                    _ => unreachable!("derived trait endpoint conflict policy"),
+                };
+                with_writer_insert(
+                    "rust_resolution_unit_summary_trait_endpoints_surface",
+                    &[
+                        MainReadRule {
+                            table: "rust_resolution_unit_summary_trait_endpoints_surface",
+                            columns: Some(&[
+                                "summary_id",
+                                "member_ordinal",
+                                "owner_module_path",
+                                "relation_surface_ordinal",
+                                "endpoint_role",
+                            ]),
+                        },
+                        MainReadRule {
+                            table: "surface_ids",
+                            columns: Some(&["set_id", "id_space", "dense_id", "surface_ordinal"]),
+                        },
+                    ],
+                    || {
+                        Ok(statement.execute(params![
+                            summary_id, &row[0], &row[1], &row[2], &row[3], &row[4], &row[5],
+                            &row[6], &row[7], &row[8], &row[9], &row[10], &row[11], &row[12],
+                            &row[13]
+                        ])?)
+                    },
+                )?;
+                written += 1;
+            }
+            Ok(())
+        })?;
     }
     Ok(written)
 }
@@ -7465,7 +9379,7 @@ impl RustUnitSummaries {
     fn imports(
         &self,
         conn: &Connection,
-        _topology_id: i64,
+        _pass_unit_id: i64,
         unit: &UnitInputs,
         dependency_ordinals: &HashMap<[u8; 32], usize>,
         dependency_keys_by_extern: &HashMap<String, [u8; 32]>,
@@ -7700,10 +9614,10 @@ fn rust_gap_kinds_preserve_completeness_and_unknown_kind_errors() {
         "open_export_inventory",
         "unresolved_visibility",
     ] {
-        assert!(rust_gap_kind_is_incomplete(kind), "{kind}");
+        assert!(incomplete_gap_reason(kind).is_some(), "{kind}");
     }
     for kind in ["unknown_activation", "external_dependency"] {
-        assert!(!rust_gap_kind_is_incomplete(rust_gap_kind(kind).unwrap()));
+        assert!(incomplete_gap_reason(rust_gap_kind(kind).unwrap()).is_none());
     }
     let error = rust_gap_kind("unknown_kind").unwrap_err().to_string();
     assert!(
@@ -7712,15 +9626,90 @@ fn rust_gap_kinds_preserve_completeness_and_unknown_kind_errors() {
     );
 }
 
-fn rust_gap_kind_is_incomplete(kind: &str) -> bool {
-    matches!(
-        kind,
-        "unit_summary_unavailable"
-            | "unresolved_import"
-            | "unresolved_reexport"
-            | "open_export_inventory"
-            | "unresolved_visibility"
-    )
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum UnitGapReason {
+    UnitSummaryUnavailable,
+    UnresolvedImport,
+    UnresolvedReexport,
+    OpenExportInventory,
+    UnresolvedVisibility,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DependencyUnavailability {
+    #[allow(
+        dead_code,
+        reason = "unavailable dependencies are conservatively unsettled"
+    )]
+    Absent,
+    Unsettled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum UnitIncompletenessReason {
+    InventoryIncomplete,
+    Gap(UnitGapReason),
+    DependencyUnavailable(DependencyUnavailability),
+    ExportWalkFailed,
+    UnresolvedImport,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct UnitCompleteness(pub(super) BTreeSet<UnitIncompletenessReason>);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct UnitAttemptEvidence {
+    pub(super) operational: bool,
+    pub(super) causes: Vec<&'static str>,
+}
+
+impl UnitIncompletenessReason {
+    pub(super) fn blocking_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::InventoryIncomplete => Some("inventory_incomplete"),
+            Self::DependencyUnavailable(_) => Some("dependency_unavailable"),
+            Self::Gap(UnitGapReason::UnitSummaryUnavailable) => Some("unit_summary_unavailable"),
+            Self::Gap(
+                UnitGapReason::UnresolvedImport
+                | UnitGapReason::UnresolvedReexport
+                | UnitGapReason::OpenExportInventory
+                | UnitGapReason::UnresolvedVisibility,
+            )
+            | Self::ExportWalkFailed
+            | Self::UnresolvedImport => None,
+        }
+    }
+}
+
+impl UnitCompleteness {
+    pub(super) fn is_complete(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn attestation_blocker(
+        &self,
+        evidence: &UnitAttemptEvidence,
+    ) -> Option<&'static str> {
+        self.0
+            .iter()
+            .find_map(UnitIncompletenessReason::blocking_reason)
+            .or_else(|| {
+                evidence
+                    .operational
+                    .then(|| evidence.causes.first().copied().unwrap_or("operational"))
+            })
+    }
+}
+
+fn incomplete_gap_reason(kind: &str) -> Option<UnitGapReason> {
+    match kind {
+        "unit_summary_unavailable" => Some(UnitGapReason::UnitSummaryUnavailable),
+        "unresolved_import" => Some(UnitGapReason::UnresolvedImport),
+        "unresolved_reexport" => Some(UnitGapReason::UnresolvedReexport),
+        "open_export_inventory" => Some(UnitGapReason::OpenExportInventory),
+        "unresolved_visibility" => Some(UnitGapReason::UnresolvedVisibility),
+        _ => None,
+    }
 }
 
 fn rust_gap_kind(kind: &str) -> Result<&'static str> {
@@ -7780,6 +9769,12 @@ fn external_unit_key(extern_name: &str) -> [u8; 32] {
     let mut hash = CanonicalHasher::new(b"bifrost-rust-external-unit:v1");
     hash.field("extern-name", extern_name.as_bytes());
     hash.finish()
+}
+
+/// The synthetic unit key a Rust external dependency gets, exposed so a glob
+/// route can be told apart from a workspace unit without a stored lookup.
+pub(crate) fn rust_external_unit_key(extern_name: &str) -> [u8; 32] {
+    external_unit_key(extern_name)
 }
 
 fn standard_unit_key(name: &str) -> [u8; 32] {
@@ -7898,6 +9893,13 @@ impl AnalyzerStore {
         let mut conn = self.read_conn_for_workspace(snapshots)?;
         conn.execute_batch(RUST_IMPORT_GRAPH_MEMBER_SELECTION_SQL)?;
         let tx = conn.transaction()?;
+        let Some(snapshot) = super::selected_rust_snapshot(&tx)? else {
+            return Ok(Vec::new());
+        };
+        let roster = super::rust_roster_state(&tx, &snapshot)?;
+        if roster == super::RustRosterState::Unpublished {
+            return Ok(Vec::new());
+        }
         let mut statement = tx.prepare_cached(RUST_SUMMARY_BINDING_COMPLETENESS_SQL)?;
         let mut rows = statement
             .query_map([requested_paths], |row| {
@@ -7911,11 +9913,163 @@ impl AnalyzerStore {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
+        if roster == super::RustRosterState::PublishedIncomplete {
+            let failure_scopes = super::rust_roster_failure_scopes(&tx, &snapshot)?;
+            for row in &mut rows {
+                if super::rust_roster_failure_scopes_affect_path(
+                    &failure_scopes,
+                    Some(&row.rel_path),
+                ) {
+                    row.complete = false;
+                }
+            }
+        }
         // Inline/include placements can repeat the same file-level context.
         rows.sort_unstable();
         rows.dedup();
         tx.commit()?;
         Ok(rows)
+    }
+
+    /// Read the longest certified input prefix and its surfaces from one selection.
+    #[doc(hidden)]
+    pub fn rust_summary_binding_prefix_rows(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        rel_paths: &[String],
+    ) -> Result<(usize, Vec<RustSummaryBindingSurfaceRow>)> {
+        if rel_paths.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        self.with_rust_binding_selection(snapshots, |conn| {
+            let prefix = Self::binding_certified_prefix_on(conn, rel_paths)?;
+            let surfaces = Self::binding_prefix_surfaces_on(conn, &rel_paths[..prefix])?;
+            Ok((prefix, surfaces))
+        })
+    }
+
+    /// Read surfaces only if every requested path has a complete certificate.
+    #[doc(hidden)]
+    pub fn rust_summary_complete_binding_surfaces(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        rel_paths: &[String],
+    ) -> Result<Option<Vec<RustSummaryBindingSurfaceRow>>> {
+        if rel_paths.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        self.with_rust_binding_selection(snapshots, |conn| {
+            let prefix = Self::binding_certified_prefix_on(conn, rel_paths)?;
+            if prefix != rel_paths.len() {
+                return Ok(None);
+            }
+            Self::binding_prefix_surfaces_on(conn, rel_paths).map(Some)
+        })
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: reviewed existing selected binding reads in one transaction"
+    )]
+    fn with_rust_binding_selection<T>(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        read: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.read_conn_for_workspace(snapshots)?;
+        conn.execute_batch(RUST_IMPORT_GRAPH_MEMBER_SELECTION_SQL)?;
+        let tx = conn.transaction()?;
+        let answer = read(&tx)?;
+        tx.commit()?;
+        Ok(answer)
+    }
+
+    fn binding_certified_prefix_on(conn: &Connection, rel_paths: &[String]) -> Result<usize> {
+        let Some(snapshot) = super::selected_rust_snapshot(conn)? else {
+            return Ok(0);
+        };
+        let roster = super::rust_roster_state(conn, &snapshot)?;
+        if roster == super::RustRosterState::Unpublished {
+            return Ok(0);
+        }
+        let requested = serde_json::to_string(rel_paths).map_err(|error| {
+            StoreError::corrupt(format!(
+                "Rust binding-completeness paths serialize: {error}"
+            ))
+        })?;
+        let mut statement = conn.prepare_cached(RUST_SUMMARY_BINDING_COMPLETENESS_SQL)?;
+        #[cfg(any(test, feature = "test-support"))]
+        BINDING_PREFIX_READS.with(|count| {
+            let (complete, surfaces) = count.get();
+            count.set((complete + 1, surfaces));
+        });
+        let rows = statement
+            .query_map([requested], |row| {
+                Ok(RustSummaryBindingCompletenessRow {
+                    summary_id: row.get(0)?,
+                    rel_path: row.get(1)?,
+                    package_components: row.get(2)?,
+                    root_components: row.get(3)?,
+                    complete: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut certificates: HashMap<String, Option<RustSummaryBindingCompletenessRow>> =
+            HashMap::new();
+        for row in rows {
+            use std::collections::hash_map::Entry;
+            match certificates.entry(row.rel_path.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(Some(row));
+                }
+                Entry::Occupied(mut entry) => {
+                    if entry
+                        .get()
+                        .as_ref()
+                        .is_some_and(|previous| previous != &row)
+                    {
+                        entry.insert(None);
+                    }
+                }
+            }
+        }
+        let failure_scopes = if roster == super::RustRosterState::PublishedIncomplete {
+            Some(super::rust_roster_failure_scopes(conn, &snapshot)?)
+        } else {
+            None
+        };
+        let mut prefix = 0;
+        for path in rel_paths {
+            if failure_scopes.as_ref().is_some_and(|scopes| {
+                super::rust_roster_failure_scopes_affect_path(scopes, Some(path))
+            }) {
+                break;
+            }
+            if !certificates
+                .get(path)
+                .and_then(Option::as_ref)
+                .is_some_and(|row| row.complete)
+            {
+                break;
+            }
+            prefix += 1;
+        }
+        Ok(prefix)
+    }
+
+    fn binding_prefix_surfaces_on(
+        conn: &Connection,
+        rel_paths: &[String],
+    ) -> Result<Vec<RustSummaryBindingSurfaceRow>> {
+        if rel_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        BINDING_PREFIX_READS.with(|count| {
+            let (complete, surfaces) = count.get();
+            count.set((complete, surfaces + 1));
+        });
+        Self::binding_surface_rows_on(conn, rel_paths)
     }
 
     #[doc(hidden)]
@@ -7964,13 +10118,25 @@ impl AnalyzerStore {
         if rel_paths.is_empty() {
             return Ok(Vec::new());
         }
-        let requested_paths = serde_json::to_string(rel_paths).map_err(|error| {
-            StoreError::corrupt(format!("Rust binding-surface paths serialize: {error}"))
-        })?;
         let mut conn = self.read_conn_for_workspace(snapshots)?;
         conn.execute_batch(RUST_IMPORT_GRAPH_MEMBER_SELECTION_SQL)?;
         let tx = conn.transaction()?;
-        let mut statement = tx.prepare_cached(RUST_SUMMARY_BINDING_SURFACES_SQL)?;
+        let rows = Self::binding_surface_rows_on(&tx, rel_paths)?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    fn binding_surface_rows_on(
+        conn: &Connection,
+        rel_paths: &[String],
+    ) -> Result<Vec<RustSummaryBindingSurfaceRow>> {
+        if rel_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requested_paths = serde_json::to_string(rel_paths).map_err(|error| {
+            StoreError::corrupt(format!("Rust binding-surface paths serialize: {error}"))
+        })?;
+        let mut statement = conn.prepare_cached(RUST_SUMMARY_BINDING_SURFACES_SQL)?;
         let raw_rows = statement
             .query_map([requested_paths], |row| {
                 Ok((
@@ -8060,7 +10226,6 @@ impl AnalyzerStore {
             )
             .collect();
         drop(statement);
-        tx.commit()?;
         Ok(rows)
     }
 
@@ -8080,6 +10245,12 @@ impl AnalyzerStore {
         let mut conn = self.read_conn_for_workspace(snapshots)?;
         conn.execute_batch(RUST_IMPORT_GRAPH_MEMBER_SELECTION_SQL)?;
         let tx = conn.transaction()?;
+        let Some(snapshot) = super::selected_rust_snapshot(&tx)? else {
+            return Err(StoreError::stale_resolution("Rust roster is unpublished"));
+        };
+        if super::rust_roster_state(&tx, &snapshot)? == super::RustRosterState::Unpublished {
+            return Err(StoreError::stale_resolution("Rust roster is unpublished"));
+        }
         let mut statement = tx.prepare_cached(IMPORTING_FILES_FOR_MEMBER_SQL)?;
         let mut paths = statement
             .query_map(params![blob_oid, rel_path], |row| row.get(0))?
@@ -8195,7 +10366,15 @@ impl AnalyzerStore {
         package_rows_sql: &str,
         unit_key: Option<&[u8; 32]>,
     ) -> Result<Vec<RustSummaryPackageRow>> {
+        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+            1,
+        );
         super::require_current_generation(conn, "rust", snapshot.generation)?;
+        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+            1,
+        );
         check_rust_summary_selection(conn, snapshot)?;
         let sql = package_rows_sql.replace(
             "/* UNIT_KEY_FILTER */",
@@ -8207,6 +10386,10 @@ impl AnalyzerStore {
         );
         let mut statement = conn.prepare_cached(&sql)?;
         let unit_key = unit_key.map(|key| key.as_slice());
+        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+            1,
+        );
         let raw_rows = statement
             .query_map(
                 rusqlite::params_from_iter(
@@ -8277,14 +10460,18 @@ impl AnalyzerStore {
     pub fn rust_cargo_file_owner_rows(
         &self,
         snapshots: &WorkspaceSnapshots,
-    ) -> Result<Vec<RustCargoFileOwnerRow>> {
+    ) -> Result<RustCargoFileOwners> {
         let Some(snapshot) = snapshots.get("rust") else {
-            return Ok(Vec::new());
+            return Ok(RustCargoFileOwners::Complete(Vec::new()));
         };
         let mut conn = self.read_conn_for_workspace(snapshots)?;
         let tx = conn.transaction()?;
         super::require_current_generation(&tx, "rust", snapshot.generation)?;
-        let rows = tx
+        let roster = super::rust_roster_state(&tx, snapshot)?;
+        if roster == super::RustRosterState::Unpublished {
+            return Ok(RustCargoFileOwners::Unpublished);
+        }
+        let mut rows = tx
             .prepare_cached(CARGO_FILE_OWNER_ROWS_SQL)?
             .query_map([], |row| {
                 Ok(RustCargoFileOwnerRow {
@@ -8293,8 +10480,22 @@ impl AnalyzerStore {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let answer = if roster == super::RustRosterState::PublishedIncomplete {
+            let failure_scopes = super::rust_roster_failure_scopes(&tx, snapshot)?;
+            for row in &mut rows {
+                if super::rust_roster_failure_scopes_affect_path(
+                    &failure_scopes,
+                    Some(&row.rel_path),
+                ) {
+                    row.manifest_rel_path = None;
+                }
+            }
+            RustCargoFileOwners::Partial(rows)
+        } else {
+            RustCargoFileOwners::Complete(rows)
+        };
         tx.commit()?;
-        Ok(rows)
+        Ok(answer)
     }
 
     #[doc(hidden)]
@@ -8329,7 +10530,15 @@ impl AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
         unit_key: Option<&[u8; 32]>,
     ) -> Result<Vec<RustSummaryCargoRouteRow>> {
+        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+            1,
+        );
         super::require_current_generation(conn, "rust", snapshot.generation)?;
+        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+            1,
+        );
         check_rust_summary_selection(conn, snapshot)?;
         let sql = CARGO_ROUTE_ROWS_SQL.replace(
             "/* UNIT_KEY_FILTER */",
@@ -8341,6 +10550,10 @@ impl AnalyzerStore {
         );
         let mut statement = conn.prepare_cached(&sql)?;
         let unit_key = unit_key.map(|key| key.as_slice());
+        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+            1,
+        );
         let raw_rows = statement
             .query_map(
                 rusqlite::params_from_iter(
@@ -8477,7 +10690,7 @@ pub(super) fn staged_binding_authority_owner_handles_sql() -> String {
                ON owners.kind = 'local' AND members.summary_id = ?1
               AND members.rel_path = owners.rel_path AND members.blob_id = owners.blob_id
               AND EXISTS (
-                SELECT 1 FROM main.rust_resolution_unit_summary_placement_attributes AS placement
+                SELECT 1 FROM main.rust_resolution_unit_summary_placement_attributes_surface AS placement
                 WHERE placement.summary_id = ?1 AND placement.module_path = owners.module_path
                   AND placement.member_ordinal = members.member_ordinal
                   AND placement.source_kind = members.source_role
@@ -8546,24 +10759,43 @@ pub(super) fn staged_binding_authority_blockers_insert_sql(blockers_sql: &str) -
     staged::inventory::blockers_insert_sql(blockers_sql)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn staged_inventory_decision_statements() -> Vec<String> {
+    staged::inventory::decision_statements()
+}
+
 pub(super) fn staged_binding_authority_blockers_sql() -> String {
     staged::sql(STAGED_BINDING_AUTHORITY_BLOCKERS_SQL)
 }
 
-// Blob-first placement probes preserve duplicate placement and macro rehoming rules.
-pub(super) fn staged_binding_authority_alternatives_sql() -> String {
+// A local target is resolved by the declaring file's blob, its module and, for a
+// re-exported declaration, the export that names it. When the target names its own
+// declaration (`origin = 'declaration'`, or a generated declaration without a site)
+// the declaring module is `target_module_path` alone, so namespace, target name and
+// site cannot change the result: the key collapses them to ('', '', -1). The
+// is_direct flag keeps a collapsed key from meeting a real one. Every key column is
+// NOT NULL so a join is an equality seek.
+const TARGET_IS_DIRECT_SQL: &str =
+    "CASE WHEN alt.origin = 'declaration' OR alt.declaration_site IS NULL THEN 1 ELSE 0 END";
+
+/// Resolves each distinct local target of the unit once into
+/// `$stage.alternative_targets`. Binds ?1 summary and ?2 unit key.
+/// `member_ordinal` is the first member by (rel_path, member_ordinal), NULL when the
+/// target has no member; `member_matches` counts the distinct declaring modules,
+/// 0 when there is none.
+pub(super) fn staged_binding_authority_alternative_targets_sql() -> String {
     const DECLARING_MODULES_SQL: &str = "
-        SELECT alt.target_module_path
-         WHERE alt.origin = 'declaration' OR alt.declaration_site IS NULL
+        SELECT targets.target_module_path
+         WHERE targets.is_direct = 1
         UNION
         SELECT CASE exports.origin WHEN 'declaration' THEN exports.module_path
                                    ELSE exports.target_module_path END
           FROM $stage.exports AS exports INDEXED BY $stage_index.exports_endpoint
-         WHERE alt.origin <> 'declaration' AND alt.declaration_site IS NOT NULL
-           AND exports.unit_key = ?2 AND exports.target_crate_key = ?2 AND exports.module_path = alt.target_module_path
-           AND exports.namespace = alt.namespace AND exports.name = alt.target_name
-           AND exports.declaration_blob_id = alt.declaration_blob_id
-           AND exports.declaration_site = alt.declaration_site";
+         WHERE targets.is_direct = 0
+           AND exports.unit_key = ?2 AND exports.target_crate_key = ?2 AND exports.module_path = targets.target_module_path
+           AND exports.namespace = targets.namespace AND exports.name = targets.target_name
+           AND exports.declaration_blob_id = targets.declaration_blob_id
+           AND exports.declaration_site = targets.declaration_site";
     let target_members_sql = format!(
         "
         SELECT members.member_ordinal AS member_ordinal, members.rel_path AS rel_path,
@@ -8572,25 +10804,48 @@ pub(super) fn staged_binding_authority_alternatives_sql() -> String {
           CROSS JOIN main.resolution_unit_summary_placements AS placement
             ON placement.summary_id = members.summary_id
            AND placement.member_ordinal = members.member_ordinal
-          CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS naming
+          CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS naming
             USING(summary_id, container_path, member_ordinal)
-         WHERE members.summary_id = ?1 AND members.blob_id = alt.declaration_blob_id
+         WHERE members.summary_id = ?1 AND members.blob_id = targets.declaration_blob_id
            AND naming.module_path IN ({DECLARING_MODULES_SQL})
         UNION
         SELECT members.member_ordinal, members.rel_path, ''
           FROM main.resolution_unit_summary_members AS members INDEXED BY resolution_unit_summary_members_blob
-         WHERE members.summary_id = ?1 AND members.blob_id = alt.declaration_blob_id
+         WHERE members.summary_id = ?1 AND members.blob_id = targets.declaration_blob_id
            AND NOT EXISTS(
                SELECT 1 FROM main.resolution_unit_summary_members AS placed INDEXED BY resolution_unit_summary_members_blob
                  CROSS JOIN main.resolution_unit_summary_placements AS placement
                    ON placement.summary_id = placed.summary_id
                   AND placement.member_ordinal = placed.member_ordinal
-                 CROSS JOIN main.rust_resolution_unit_summary_placement_attributes AS naming
+                 CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface AS naming
                    USING(summary_id, container_path, member_ordinal)
-                WHERE placed.summary_id = ?1 AND placed.blob_id = alt.declaration_blob_id
+                WHERE placed.summary_id = ?1 AND placed.blob_id = targets.declaration_blob_id
                   AND naming.module_path IN ({DECLARING_MODULES_SQL}))"
     );
+    staged::sql(&format!(
+        "INSERT INTO $stage.alternative_targets(
+             unit_key, declaration_blob_id, target_module_path, is_direct, namespace, target_name,
+             declaration_site, member_ordinal, member_matches)
+         SELECT ?2, targets.declaration_blob_id, targets.target_module_path, targets.is_direct,
+                targets.namespace, targets.target_name, targets.declaration_site,
+                (SELECT member_ordinal FROM ({target_members_sql}) ORDER BY rel_path, member_ordinal LIMIT 1),
+                (SELECT count(DISTINCT module_path) FROM ({target_members_sql}))
+         FROM (SELECT DISTINCT alt.declaration_blob_id AS declaration_blob_id,
+                      alt.target_module_path AS target_module_path,
+                      {TARGET_IS_DIRECT_SQL} AS is_direct,
+                      CASE WHEN {TARGET_IS_DIRECT_SQL} = 1 THEN '' ELSE alt.namespace END AS namespace,
+                      CASE WHEN {TARGET_IS_DIRECT_SQL} = 1 THEN '' ELSE alt.target_name END AS target_name,
+                      CASE WHEN {TARGET_IS_DIRECT_SQL} = 1 THEN -1 ELSE alt.declaration_site END AS declaration_site
+                 FROM $stage.binding_alternatives AS alt
+                WHERE alt.unit_key = ?2 AND alt.target_crate_key = ?2
+                  AND alt.declaration_blob_id IS NOT NULL) AS targets"
+    ))
+}
 
+// Blob-first placement probes preserve duplicate placement and macro rehoming rules.
+// The target member of a local alternative comes from
+// `$stage.alternative_targets`, which the caller fills first.
+pub(super) fn staged_binding_authority_alternatives_sql() -> String {
     // An alternative's lexical provider belongs to an own owner and is found by
     // the same logical key the topology row carries. A lexical provider in
     // another unit has no name form, so it is refused rather than invented.
@@ -8604,12 +10859,8 @@ pub(super) fn staged_binding_authority_alternatives_sql() -> String {
                     WHEN alt.declaration_blob_id IS NULL THEN 'anchor'
                     WHEN alt.declaration_site IS NOT NULL THEN 'local_site'
                     ELSE 'local_generated' END AS target_form,
-               CASE WHEN alt.target_crate_key = ?2
-                         AND alt.declaration_blob_id IS NOT NULL
-                    THEN (SELECT member_ordinal FROM ({target_members_sql}) ORDER BY rel_path, member_ordinal LIMIT 1) END AS target_member_ordinal,
-               CASE WHEN alt.target_crate_key = ?2
-                         AND alt.declaration_blob_id IS NOT NULL
-                    THEN (SELECT count(DISTINCT module_path) FROM ({target_members_sql})) END AS target_member_matches,
+               target.member_ordinal AS target_member_ordinal,
+               target.member_matches AS target_member_matches,
                CASE WHEN alt.target_crate_key = ?2 THEN alt.declaration_site END AS target_site,
                CASE WHEN alt.target_crate_key = ?2
                     THEN alt.declaration_id END AS target_declaration_id,
@@ -8636,6 +10887,14 @@ pub(super) fn staged_binding_authority_alternatives_sql() -> String {
           SELECT 1 UNION ALL SELECT n+1 FROM counts
           WHERE n < (SELECT COALESCE(max(target_occurrences),1) FROM $stage.binding_alternatives WHERE unit_key=?2)
         ) SELECT n FROM counts) AS multiplicity ON multiplicity.n <= alt.target_occurrences
+        LEFT JOIN $stage.alternative_targets AS target
+          ON alt.target_crate_key = ?2 AND target.unit_key = ?2
+         AND target.declaration_blob_id = alt.declaration_blob_id
+         AND target.target_module_path = alt.target_module_path
+         AND target.is_direct = {TARGET_IS_DIRECT_SQL}
+         AND target.namespace = CASE WHEN {TARGET_IS_DIRECT_SQL} = 1 THEN '' ELSE alt.namespace END
+         AND target.target_name = CASE WHEN {TARGET_IS_DIRECT_SQL} = 1 THEN '' ELSE alt.target_name END
+         AND target.declaration_site = CASE WHEN {TARGET_IS_DIRECT_SQL} = 1 THEN -1 ELSE alt.declaration_site END
         LEFT JOIN temp.rust_unit_summary_owner_handles AS provider_handles
           ON alt.provider_rel_path <> '' AND alt.provider_crate_key = ?2
          AND provider_handles.module_path = alt.provider_module_path
@@ -8682,7 +10941,7 @@ const STAGED_BINDING_AUTHORITY_BLOCKERS_SQL: &str = "
          AND blocker.evidence_rel_path <> '' AND evidence_member.summary_id = ?1
          AND evidence_member.rel_path = blocker.evidence_rel_path
          AND EXISTS (
-           SELECT 1 FROM main.rust_resolution_unit_summary_placement_attributes AS placement
+           SELECT 1 FROM main.rust_resolution_unit_summary_placement_attributes_surface AS placement
            WHERE placement.summary_id = ?1 AND placement.module_path = blocker.evidence_module_path
              AND placement.member_ordinal = evidence_member.member_ordinal
              AND placement.source_kind = evidence_member.source_role
@@ -8692,3 +10951,238 @@ const STAGED_BINDING_AUTHORITY_BLOCKERS_SQL: &str = "
          AND evidence_handles.module_path = blocker.evidence_module_path
          AND evidence_handles.rel_path = '' AND evidence_handles.scope_identity = x''
         WHERE blocker.unit_key = ?2";
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15764: unresolved impl bound-name evidence matched another file's impl at the same site"
+)]
+fn impl_bound_name_evidence_is_file_local() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE gaps(detail TEXT);
+        INSERT INTO gaps VALUES('{"evidence":[
+          {"side":"trait","impl_site":7,"impl_rel_path":"src/a.rs","bound_name":"First"},
+          {"side":"trait","impl_site":7,"impl_rel_path":"src/b.rs","bound_name":"Second"}
+        ]}');
+        CREATE TABLE unresolved(side TEXT,impl_site INTEGER,impl_rel_path TEXT);
+        INSERT INTO unresolved VALUES('trait',7,'src/a.rs'),('trait',7,'src/b.rs');
+    "#,
+    )
+    .unwrap();
+    let sql = format!(
+        "SELECT unresolved.impl_rel_path,({BOUND_IMPL_NAME_EVIDENCE_SQL})
+        FROM unresolved CROSS JOIN gaps gap ORDER BY unresolved.impl_rel_path"
+    );
+    for reverse in [false, true] {
+        conn.pragma_update(None, "reverse_unordered_selects", reverse)
+            .unwrap();
+        let rows = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let names = rows
+            .into_iter()
+            .map(|(path, value)| {
+                (
+                    path,
+                    unresolved_endpoint_spelling("bound_without_declaration", value).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                ("src/a.rs".into(), "First".into()),
+                ("src/b.rs".into(), "Second".into())
+            ]
+        );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18682: incomplete summary attestation must classify every reason"
+)]
+fn incomplete_attestation_gate_classifies_all_reasons_and_operational_evidence() {
+    use DependencyUnavailability::{Absent, Unsettled};
+    use UnitGapReason::{
+        OpenExportInventory, UnitSummaryUnavailable, UnresolvedReexport, UnresolvedVisibility,
+    };
+    use UnitIncompletenessReason::*;
+    let quiet = UnitAttemptEvidence::default();
+    let cases = [
+        (InventoryIncomplete, Some("inventory_incomplete")),
+        (
+            Gap(UnitSummaryUnavailable),
+            Some("unit_summary_unavailable"),
+        ),
+        (
+            DependencyUnavailable(Absent),
+            Some("dependency_unavailable"),
+        ),
+        (
+            DependencyUnavailable(Unsettled),
+            Some("dependency_unavailable"),
+        ),
+        (Gap(UnitGapReason::UnresolvedImport), None),
+        (Gap(UnresolvedReexport), None),
+        (Gap(OpenExportInventory), None),
+        (Gap(UnresolvedVisibility), None),
+        (ExportWalkFailed, None),
+        (UnitIncompletenessReason::UnresolvedImport, None),
+    ];
+    for (reason, expected) in cases {
+        let completeness = UnitCompleteness(BTreeSet::from([reason]));
+        assert_eq!(completeness.attestation_blocker(&quiet), expected);
+        assert_eq!(
+            completeness.attestation_blocker(&UnitAttemptEvidence {
+                operational: true,
+                causes: vec!["broad_incomplete"]
+            }),
+            expected.or(Some("broad_incomplete"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod exact_carried_admission_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19394: a closed source must not bypass target-side carried summary proofs"
+    )]
+    fn global_candidate_refuses_changed_evidence_and_local_rejects_damaged_crosswalk() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TEMP TABLE rust_unit_summary_units(unit_id INTEGER PRIMARY KEY,selected_unit_id INTEGER,crate_key BLOB,label TEXT,content_witness BLOB);
+            CREATE TEMP TABLE rust_unit_summary_carried(unit_id INTEGER PRIMARY KEY,summary_id INTEGER,topology_digest BLOB,selected_unit_id INTEGER);
+            CREATE TABLE rust_content_frontiers(frontier_id INTEGER PRIMARY KEY,consumer_unit BLOB,summary_id INTEGER,generation INTEGER,derivation_identity BLOB,publication_context BLOB,content_key BLOB,attested INTEGER);
+            CREATE TABLE rust_resolution_unit_summary_versions(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,profile_digest BLOB,valid_from INTEGER,summary_id INTEGER);
+            CREATE TABLE resolution_unit_summary_versions(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,profile_digest BLOB,valid_from INTEGER,summary_id INTEGER,valid_until INTEGER);
+            CREATE INDEX resolution_unit_summary_versions_summary ON resolution_unit_summary_versions(summary_id,workspace_id,lang,generation);
+            CREATE TABLE resolution_unit_summaries(summary_id INTEGER PRIMARY KEY,unit_key BLOB,lang TEXT,unit_kind TEXT,publication_state TEXT,derivation_identity BLOB,producer_epoch TEXT,member_count INTEGER,export_count INTEGER,import_count INTEGER,consumed_count INTEGER);
+            CREATE TABLE resolution_producer_epochs(lang TEXT,producer_epoch TEXT);
+            CREATE TABLE rust_resolution_unit_summary_contexts(summary_id INTEGER);
+            CREATE TABLE rust_resolution_unit_summary_walk_state(summary_id INTEGER);
+            CREATE TABLE resolution_unit_summary_reads(summary_id INTEGER,kind TEXT,digest BLOB);
+            CREATE TABLE rust_unit_manifest_bindings(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,eligible INTEGER,valid_from INTEGER,valid_until INTEGER,manifest_file_version_id INTEGER);
+            CREATE TABLE workspace_file_versions(file_version_id INTEGER,workspace_id TEXT,lang TEXT,generation INTEGER,input_kind TEXT,file_present INTEGER,valid_from INTEGER,valid_until INTEGER);
+            CREATE TABLE resolution_unit_summary_members(summary_id INTEGER);
+            CREATE TABLE resolution_unit_summary_exports(summary_id INTEGER);
+            CREATE TABLE resolution_unit_summary_imports(summary_id INTEGER);
+            CREATE TABLE resolution_unit_summary_consumed_units(summary_id INTEGER);
+            CREATE TABLE resolution_unit_summary_dependencies(summary_id INTEGER,dependency_ordinal INTEGER);
+            CREATE TABLE resolution_unit_summary_dependency_names(summary_id INTEGER,dependency_ordinal INTEGER);").unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: super::super::WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        let key = [1_u8; 32];
+        let content = [2_u8; 32];
+        let derivation = rust_unit_summary_derivation_identity();
+        let producer = super::super::rust_frontier_evidence::producer_identity();
+        conn.execute(
+            "INSERT INTO temp.rust_unit_summary_units VALUES(1,1,?1,'fixture',?2)",
+            params![key, content],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rust_content_frontiers VALUES(1,?1,1,0,?2,?3,?3,1)",
+            params![key, producer, content],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO resolution_unit_summaries VALUES(1,?1,'rust','rust_crate','complete',?2,'epoch',0,0,0,0)", params![key,derivation]).unwrap();
+        conn.execute(
+            "INSERT INTO resolution_unit_summary_reads VALUES(1,'context_publication',?1)",
+            [content],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rust_unit_manifest_bindings VALUES(?1,'rust',0,?2,1,1,NULL,NULL)",
+            params![snapshot.workspace_id.as_str(), key],
+        )
+        .unwrap();
+        conn.execute_batch("INSERT INTO resolution_producer_epochs VALUES('rust','epoch'); INSERT INTO rust_resolution_unit_summary_contexts VALUES(1); INSERT INTO rust_resolution_unit_summary_walk_state VALUES(1);").unwrap();
+        assert!(stage_exact_carried(&conn, &snapshot, 1, Some(1), Some(1)).unwrap());
+        let retained = |conn: &Connection, frontier: Option<i64>| -> bool {
+            conn.query_row(
+                RETAINED_UNIT_SQL_GLOBAL,
+                params![
+                    1,
+                    snapshot.workspace_id.as_str(),
+                    0,
+                    1,
+                    derivation,
+                    frontier,
+                    producer
+                ],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap()
+            .is_some()
+        };
+        assert!(retained(&conn, Some(1)));
+        for mutation in [
+            "UPDATE resolution_unit_summaries SET publication_state='building'",
+            "UPDATE resolution_unit_summaries SET publication_state='reclaiming'",
+            "DELETE FROM rust_resolution_unit_summary_walk_state",
+            "UPDATE resolution_unit_summaries SET derivation_identity=zeroblob(32)",
+            "UPDATE rust_content_frontiers SET generation=1",
+            "UPDATE rust_content_frontiers SET attested=0",
+            "UPDATE rust_content_frontiers SET content_key=zeroblob(32)",
+            "INSERT INTO rust_resolution_unit_summary_versions VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','rust',0,zeroblob(32),zeroblob(32),1,1); INSERT INTO resolution_unit_summary_versions VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','rust',0,zeroblob(32),zeroblob(32),1,1,NULL)",
+        ] {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(mutation).unwrap();
+            assert!(
+                !stage_exact_carried(&tx, &snapshot, 1, Some(1), Some(1)).unwrap(),
+                "{mutation}"
+            );
+            tx.execute("UPDATE temp.rust_unit_summary_carried SET summary_id=1,topology_digest=?1,selected_unit_id=1 WHERE unit_id=1", [content]).unwrap();
+            assert!(!retained(&tx, Some(1)), "{mutation}");
+            tx.rollback().unwrap();
+        }
+        assert!(
+            !stage_exact_carried(&conn, &snapshot, 1, Some(1), None).unwrap(),
+            "no local crosswalk"
+        );
+        conn.execute(
+            "INSERT INTO rust_resolution_unit_summary_versions VALUES(?1,'rust',0,?2,?3,1,1)",
+            params![snapshot.workspace_id.as_str(), key, [4_u8; 32]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_unit_summary_versions VALUES(?1,'rust',0,?2,?3,1,1,NULL)",
+            params![snapshot.workspace_id.as_str(), key, [4_u8; 32]],
+        )
+        .unwrap();
+        assert!(
+            !stage_exact_carried(&conn, &snapshot, 1, Some(1), None).unwrap(),
+            "a nonzero-profile crosswalk must not be admitted"
+        );
+        conn.execute_batch("UPDATE rust_resolution_unit_summary_versions SET profile_digest=zeroblob(32); UPDATE resolution_unit_summary_versions SET profile_digest=zeroblob(32);").unwrap();
+        assert!(
+            stage_exact_carried(&conn, &snapshot, 1, Some(1), None).unwrap(),
+            "a valid local crosswalk must be admitted"
+        );
+        conn.execute(
+            "UPDATE rust_resolution_unit_summary_versions SET summary_id=2",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !stage_exact_carried(&conn, &snapshot, 1, Some(1), None).unwrap(),
+            "a damaged local crosswalk must not be admitted"
+        );
+    }
+}

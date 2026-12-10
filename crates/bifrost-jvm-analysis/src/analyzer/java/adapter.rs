@@ -12,8 +12,7 @@ use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 use brokk_bifrost_jvm::java::adapter::{JAVA_COGNITIVE_CONFIG, JAVA_FILE_EXTENSION};
 use brokk_bifrost_jvm::java::declarations::{
-    extract_java_call_receiver, is_java_anonymous_structure, normalize_java_full_name,
-    parse_java_file,
+    is_java_anonymous_structure, normalize_java_full_name, parse_java_file,
 };
 use brokk_bifrost_jvm::java::test_detection::java_source_contains_tests;
 use brokk_bifrost_jvm::queries::JAVA_QUERY_DIRECTORY;
@@ -23,6 +22,16 @@ use tree_sitter::Tree;
 pub struct JavaAdapter;
 
 impl LanguageAdapter for JavaAdapter {
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        Some(
+            brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer::new(
+                &JAVA_SEMANTIC_LOWERER,
+            ),
+        )
+    }
+
     fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
         brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
             literals: &[
@@ -57,10 +66,6 @@ impl LanguageAdapter for JavaAdapter {
         is_java_anonymous_structure(fq_name)
     }
 
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        extract_java_call_receiver(reference)
-    }
-
     fn contains_tests(
         &self,
         _file: &ProjectFile,
@@ -88,21 +93,10 @@ static JAVA_SEMANTIC_LOWERER: super::semantic::JavaSemanticLowerer =
     super::semantic::JavaSemanticLowerer;
 
 impl StoreLanguageAdapter for JavaAdapter {
-    fn parse_time_semantic_lowerer(
+    fn source_fact_writer(
         &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        Some(
-            brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer::new(
-                &JAVA_SEMANTIC_LOWERER,
-            ),
-        )
-    }
-
-    fn source_fact_storage(
-        &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        Some(&crate::analyzer::java::source_publication::SOURCE_STORAGE)
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        Some(brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind::Java)
     }
     fn language(&self) -> Language {
         Language::Java

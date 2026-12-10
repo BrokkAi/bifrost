@@ -16,14 +16,16 @@ use crate::relational::{
     RowScalar, lower_relational_assertion_plan, replay_candidate_ir,
 };
 use crate::resolved::LoadedPolicy;
-use brokk_bifrost_rql::structural::search::{
-    CodeQueryExecutionScope, UnitRowItem, execute_code_query_detailed_eager_index_in_scope,
+use brokk_bifrost_rql_api::engine::wrappers::{
+    execute_code_query_detailed_eager_index_in_scope,
     execute_code_query_detailed_eager_index_workspace_in_scope,
 };
-use brokk_bifrost_rql::structural::{CodeQuery, CodeQueryResultDetail};
-use brokk_bifrost_rql::{
-    QueryRowLiteral, QueryRowPredicate, QueryRowPredicateOp, QueryRowPredicateOperand, QueryStep,
+use brokk_bifrost_rql_api::query::{
+    CodeQuery, CodeQueryResultDetail, QueryRowLiteral, QueryRowPredicate, QueryRowPredicateOp,
+    QueryRowPredicateOperand, QueryStep,
 };
+use brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope;
+use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItem;
 
 use super::model::{
     ExplainError, ExplanationBudgetLimit, ExplanationLimits, ExplanationNodeKind,
@@ -57,6 +59,7 @@ pub(super) fn explain_relational_candidate(
         limits.max_prefix_executions(),
         PrefixExecution::PreferWorkspace,
         budget.query_limits().max_pipeline_rows,
+        policy.definition().barrier_out_at_sinks(),
     );
     let remaining_prefixes = limits
         .max_prefix_executions()
@@ -155,7 +158,7 @@ pub(super) fn explain_relational_candidate(
                 .clone();
             let predicates = constraints
                 .iter()
-                .map(|(column, value)| key_predicate(&column.name, value))
+                .filter_map(|(column, value)| key_predicate(&column.name, value))
                 .collect::<Vec<_>>();
             if !predicates.is_empty() {
                 if let Some(QueryStep::Filter(existing)) = query.plan.steps.last_mut() {
@@ -297,13 +300,13 @@ fn binding_query<'a>(
         })
 }
 
-fn key_predicate(field: &str, value: &Option<RowScalar>) -> QueryRowPredicate {
+fn key_predicate(field: &str, value: &Option<RowScalar>) -> Option<QueryRowPredicate> {
     let Some(value) = value else {
-        return QueryRowPredicate {
+        return Some(QueryRowPredicate {
             field: field.to_string(),
             op: QueryRowPredicateOp::IsNull,
             operand: QueryRowPredicateOperand::None,
-        };
+        });
     };
     let literal = match value {
         RowScalar::StableId(value)
@@ -314,10 +317,13 @@ fn key_predicate(field: &str, value: &Option<RowScalar>) -> QueryRowPredicate {
         RowScalar::ConstrainedEnum(value) => QueryRowLiteral::ConstrainedEnum(value.clone()),
         RowScalar::Integer(value) => QueryRowLiteral::Integer(*value),
         RowScalar::Boolean(value) => QueryRowLiteral::Boolean(*value),
+        // Replay applies the typed constraint after loading; there is no RQL
+        // literal syntax that can safely represent both site constant kinds.
+        RowScalar::SiteValue(_) => return None,
     };
-    QueryRowPredicate {
+    Some(QueryRowPredicate {
         field: field.to_string(),
         op: QueryRowPredicateOp::Eq,
         operand: QueryRowPredicateOperand::Literal(literal),
-    }
+    })
 }

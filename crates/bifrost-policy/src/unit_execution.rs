@@ -27,6 +27,7 @@
 //! one compiled plan is not served under another. Adding an admitted partition
 //! or product kind requires updating the `policy_units` check constraint.
 
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,7 +44,6 @@ use brokk_bifrost_analysis::analyzer::semantic::{
     IcfgProvider, SemanticWork, StableDigest, WorkspaceIcfgProvider, WorkspaceRelativePath,
     type_flow_adapter,
 };
-use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use brokk_bifrost_analysis::analyzer::usages::CallRelationLimits;
 use brokk_bifrost_analysis::analyzer::{
     AnalyzerQueryScope, HeadInputs, IAnalyzer, Language, LookupMemo, LookupReplayLimits,
@@ -53,21 +53,35 @@ use brokk_bifrost_analysis::analyzer::{
 use brokk_bifrost_analysis::hash::HashMap;
 use brokk_bifrost_analysis::path_utils::rel_path_string;
 use brokk_bifrost_core::execution_memory_budget::{ExecutionMemoryBudget, MemoryReservation};
-use brokk_bifrost_flow::type_flow::{FieldSlotIndex, FieldSlotIndexCache};
-use brokk_bifrost_flow::value_flow::ValueFlowCache;
-use brokk_bifrost_rql::structural::search::{
-    CodeQueryExecutionScope, CompleteEmptyFromOperandZero, IntersectPrefixProduct, MergedUnitRows,
-    UnitExecutionResult, UnitRow, continue_selector_empty_operand_zero,
-    continue_selector_intersect_prefix, difference_scope_requires_whole, execute_code_query_unit,
-    execute_code_query_unit_only_in_scope, execute_intersect_prefix, merge_unit_rows_in_scope,
-    plan_has_unanalyzed_embedding_leaves, plan_refused_source_gaps, plan_seed_files,
-    plan_unanalyzed_embedding_gaps, push_skipped_unit_diagnostic, push_unit_budget_diagnostic,
-    remaining_unit_limits,
+use brokk_bifrost_flow_lib::engine::FieldSlotIndex;
+use brokk_bifrost_flow_lib::engine::FieldSlotIndexCache;
+use brokk_bifrost_flow_lib::value_flow::ValueFlowCache;
+use brokk_bifrost_rql_api::engine::wrappers::{
+    continue_selector_empty_operand_zero, continue_selector_intersect_prefix,
+    estimated_unit_row_bytes, execute_code_query_unit, execute_code_query_unit_only_in_scope,
+    execute_intersect_prefix, merge_unit_rows_in_scope, plan_refused_source_gaps,
+    push_skipped_unit_diagnostic, push_unit_budget_diagnostic,
 };
-use brokk_bifrost_rql::structural::{
-    CodeQuery, CodeQueryExecutionLimits, QueryValueKind, estimated_unit_row_bytes,
+use brokk_bifrost_rql_api::query::partition::{PlanPartitioning, PlanWidenDetail};
+use brokk_bifrost_rql_api::query::{CodeQuery, QueryValueKind};
+use brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits;
+use brokk_bifrost_rql_api::structural::search::intersect_prefix::{
+    CompleteEmptyFromOperandZero, IntersectPrefixProduct,
 };
-use brokk_bifrost_rql::{PlanPartitioning, PlanWidenDetail};
+use brokk_bifrost_rql_api::structural::search::scope::{
+    CodeQueryExecutionScope, NativeProducerObserver,
+};
+use brokk_bifrost_rql_api::structural::search::unit_limits::{
+    plan_seed_files, remaining_unit_limits,
+};
+use brokk_bifrost_rql_api::structural::search::unit_results::{
+    MergedUnitRows, UnitExecutionResult,
+};
+use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRow;
+use brokk_bifrost_rql_api::structural::search::{
+    difference_scope_requires_whole, plan_has_unanalyzed_embedding_leaves,
+    plan_unanalyzed_embedding_gaps,
+};
 
 use super::budget::PolicyBudget;
 use super::definition::PolicyId;
@@ -258,29 +272,29 @@ impl UnitAttempt {
 struct HeadFieldSlotAnswers<'a> {
     workspace: &'a WorkspaceAnalyzer,
     summaries: NoSummaryAnswers,
-    models: Option<Arc<ActiveSemanticModelSnapshot>>,
+    models: SemanticModelInput,
     slots: RefCell<HashMap<Language, Option<Arc<FieldSlotIndex>>>>,
     cache: FieldSlotIndexCache,
     #[cfg(test)]
     builds: Cell<usize>,
     values: ValueFlowCache,
-    allotment: brokk_bifrost_rql::structural::search::CodeQueryRootAllotment,
+    allotment: brokk_bifrost_rql_api::structural::search::root_allotment::CodeQueryRootAllotment,
 }
 
 impl<'a> HeadFieldSlotAnswers<'a> {
     fn new(
         workspace: &'a WorkspaceAnalyzer,
-        flow: &brokk_bifrost_flow::FlowWorkspaceState,
+        flow: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
         limits: &CodeQueryExecutionLimits,
     ) -> Self {
         let allotment =
-            brokk_bifrost_rql::structural::search::CodeQueryRootAllotment::from_execution_limits(
+            brokk_bifrost_rql_api::structural::search::root_allotment::CodeQueryRootAllotment::from_execution_limits(
                 limits,
             );
         Self {
             workspace,
             summaries: NoSummaryAnswers,
-            models: workspace.analyzer().active_semantic_model_snapshot(),
+            models: SemanticModelInput::capture(workspace.analyzer()),
             slots: RefCell::default(),
             cache: allotment
                 .summary_state(workspace, &flow.type_flow_summaries())
@@ -294,10 +308,8 @@ impl<'a> HeadFieldSlotAnswers<'a> {
 
     fn acquire(&self, language: Language) -> Option<Arc<FieldSlotIndex>> {
         let adapter = type_flow_adapter(language)?;
-        let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
-            self.workspace,
-            self.models.clone(),
-        );
+        let provider =
+            WorkspaceIcfgProvider::with_semantic_model_input(self.workspace, self.models.clone());
         let cancellation = self
             .workspace
             .analyzer()
@@ -416,7 +428,7 @@ impl<'a> UnitReuse<'a> {
         policy: &'a LoadedPolicy,
         incremental: &'a PolicyIncrementalContext<'a>,
         budget: &'a PolicyBudget,
-        flow: &brokk_bifrost_flow::FlowWorkspaceState,
+        flow: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
     ) -> Self {
         Self::continuing(policy, incremental, budget, flow, StagedUnits::default())
     }
@@ -427,7 +439,7 @@ impl<'a> UnitReuse<'a> {
         policy: &'a LoadedPolicy,
         incremental: &'a PolicyIncrementalContext<'a>,
         budget: &'a PolicyBudget,
-        flow: &brokk_bifrost_flow::FlowWorkspaceState,
+        flow: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
         staged: StagedUnits,
     ) -> Self {
         let limits = budget.query_limits();
@@ -609,13 +621,15 @@ impl<'a> UnitReuse<'a> {
         if unit.budget_mode() != BudgetMode::Exhaustive {
             return Err(WidenReason::UnitNotExhaustive);
         }
-        // A whole evaluation of this policy may open `max_scanned_files` files,
-        // and every replayed lookup opens at least one, so a verification pass
-        // that executes that many replays has stopped being cheaper than the
-        // evaluation it is avoiding, even when memory pressure evicts or
-        // refuses cached replay entries.
+        // A whole evaluation of this policy may open `max_scanned_files` files.
+        // The memo charges each replayed lookup that may open a source file,
+        // so a verification pass that executes that many charged replays has
+        // stopped being cheaper than the evaluation it is avoiding, even when
+        // memory pressure evicts or refuses cached replay entries. Replays
+        // answered from retained evidence or store metadata open no source
+        // file and are not charged (`replay_charges_scan_budget`).
         if self.memo.replay_budget_exceeded()
-            || self.memo.lookups_replayed() >= self.limits.max_scanned_files
+            || self.memo.charged_replays() >= self.limits.max_scanned_files
         {
             return Err(WidenReason::VerificationBudgetExceeded);
         }
@@ -1033,9 +1047,14 @@ pub(crate) fn note_refused_unit(ledger: &ReadLedger, unit_label: impl FnOnce() -
 fn lookup_replay_limits(limits: &CodeQueryExecutionLimits) -> LookupReplayLimits {
     LookupReplayLimits {
         call_relations: CallRelationLimits {
+            receiver_budget: limits.receiver_budget,
             max_files: limits.max_scanned_files,
             max_source_bytes: limits.max_scanned_source_bytes,
             max_candidates: limits.max_pipeline_rows,
+        },
+        structural: brokk_bifrost_analysis::analyzer::structural::provider::StructuralRecoveredInventoryLimits {
+            max_source_bytes: limits.max_scanned_source_bytes,
+            max_fact_nodes: limits.max_fact_nodes,
         },
         max_usage_files: limits.max_scanned_files,
         max_usages: limits.max_pipeline_rows,
@@ -1053,7 +1072,8 @@ fn lookup_replay_limits(limits: &CodeQueryExecutionLimits) -> LookupReplayLimits
 pub(crate) struct UnitQueryExecution<'a> {
     pub(crate) memory_budget: Arc<ExecutionMemoryBudget>,
     pub(crate) analyzer: &'a dyn IAnalyzer,
-    pub(crate) flow_state: brokk_bifrost_rql::SemanticFlowResources,
+    pub(crate) flow_state:
+        brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
     /// The generation-bound workspace oracles, when this family's whole
     /// execution uses them. A unit that ran without them where the whole run
     /// had them would produce different rows, not fewer.
@@ -1061,6 +1081,7 @@ pub(crate) struct UnitQueryExecution<'a> {
     pub(crate) cancellation: Option<&'a CancellationToken>,
     pub(crate) limits: CodeQueryExecutionLimits,
     pub(crate) depth_opt_in: bool,
+    pub(crate) barrier_out_at_sinks: bool,
     pub(crate) workspace_files: &'a [ProjectFile],
     /// The policy batch whose other consumers of the same query a unit's
     /// execution is shared with. A unit it serves replays the reads of the
@@ -1152,7 +1173,7 @@ impl SeedPartition {
 }
 
 fn control_reaches_prefix(
-    demand: &brokk_bifrost_rql::structural::search::ControlReachesDemand,
+    demand: &brokk_bifrost_rql_api::structural::search::control_demand::ControlReachesDemand,
     path: &str,
 ) -> (StableDigest, StableDigest) {
     (
@@ -1222,6 +1243,20 @@ pub(crate) trait UnitSlice {
     }
 
     fn charge(&self, _state: &mut Self::BudgetState, _prefix: &Self::Prefix) {}
+    /// False means the observation stopped on cancellation; no further
+    /// products may be treated as complete for this slice.
+    fn admitted_replay(
+        &self,
+        _seed: &Self::Seed,
+        _prefix: &Self::Prefix,
+        _cancellation: Option<&CancellationToken>,
+    ) -> bool {
+        true
+    }
+    fn has_replay_observer(&self) -> bool {
+        false
+    }
+    fn observation_interrupted(&self) {}
     fn fits(&self, _state: &Self::BudgetState, _prefix: &Self::Prefix) -> bool {
         true
     }
@@ -1236,7 +1271,7 @@ pub(crate) trait UnitSlice {
         _cancellation: Option<&CancellationToken>,
     ) {
     }
-    fn validate(&self, _prefix: &Self::Prefix) -> Result<(), WidenReason> {
+    fn validate(&self, _seed: &Self::Seed, _prefix: &Self::Prefix) -> Result<(), WidenReason> {
         Ok(())
     }
     fn publishable(&self, _prefix: &Self::Prefix) -> bool {
@@ -1329,6 +1364,21 @@ pub(crate) fn evaluate_reusable_slice_with_state<'a, S: UnitSlice>(
     analyzer: &dyn IAnalyzer,
     cancellation: Option<&CancellationToken>,
 ) -> Result<S::Output, WidenReason> {
+    // Only the observer needs the analyzer's active token as well as the
+    // explicit one. Combine them once per slice, preserving the cancellation
+    // behavior of unrelated slice implementations.
+    let has_replay_observer = slice.has_replay_observer();
+    let active_cancellation = has_replay_observer
+        .then(|| analyzer.active_query_cancellation())
+        .flatten();
+    let combined = match (cancellation, active_cancellation.as_ref()) {
+        (Some(explicit), Some(active)) => Some(explicit.combined_with(active)),
+        _ => None,
+    };
+    let cancellation = combined
+        .as_ref()
+        .or(cancellation)
+        .or(active_cancellation.as_ref());
     let mut skipped = 0;
     let mut products = Vec::new();
     let mut seeds = seeds.into_iter();
@@ -1337,6 +1387,7 @@ pub(crate) fn evaluate_reusable_slice_with_state<'a, S: UnitSlice>(
         // step. Visiting each one only to observe the token made a stop cost
         // O(remaining units): 18k and 110k units on one large workspace (#14830).
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            slice.observation_interrupted();
             // The remaining length without draining the iterator: draining
             // would clone every remaining seed. Production callers zip slice
             // iterators, whose size is exact.
@@ -1365,16 +1416,28 @@ pub(crate) fn evaluate_reusable_slice_with_state<'a, S: UnitSlice>(
         let prefix = match decoded.filter(|prefix| {
             // A failed fit does not count admitted reuse or debit the
             // cumulative execution allowance. Recompute it under that grant.
-            slice.validate(prefix).is_ok()
+            slice.validate(&seed, prefix).is_ok()
                 && !cancellation.is_some_and(CancellationToken::is_cancelled)
                 && slice.fits(state, prefix)
         }) {
             Some(prefix) => {
                 attempt.reused();
+                if !slice.admitted_replay(&seed, &prefix, cancellation) {
+                    attempt.all_recomputed_published = false;
+                    let cancelled = 1 + seeds.size_hint().0;
+                    return Ok(slice.cancelled(slice.merge(products), skipped, cancelled));
+                }
                 slice.charge(state, &prefix);
                 prefix
             }
             None => {
+                if has_replay_observer && cancellation.is_some_and(CancellationToken::is_cancelled)
+                {
+                    slice.observation_interrupted();
+                    attempt.all_recomputed_published = false;
+                    let cancelled = 1 + seeds.size_hint().0;
+                    return Ok(slice.cancelled(slice.merge(products), skipped, cancelled));
+                }
                 let Some(allowance) = slice.remaining(state) else {
                     attempt.all_recomputed_published = false;
                     skipped += 1;
@@ -1427,7 +1490,7 @@ pub(crate) fn evaluate_reusable_slice_with_state<'a, S: UnitSlice>(
                 match reads {
                     Some(reads) => {
                         slice.set_reads(&mut prefix, &reads);
-                        slice.validate(&prefix)?;
+                        slice.validate(&seed, &prefix)?;
                         if slice.publishable(&prefix) {
                             // An unstable Output execution is not publishable, so
                             // the cold loop may keep every published product.
@@ -1488,7 +1551,7 @@ pub(crate) fn evaluate_reusable_slice_with_state<'a, S: UnitSlice>(
                 prefix
             }
         };
-        slice.validate(&prefix)?;
+        slice.validate(&seed, &prefix)?;
         products.push(prefix);
     }
     Ok(slice.suffix(slice.merge(products), skipped))
@@ -1499,11 +1562,11 @@ pub(crate) fn evaluate_reusable_slice_with_state<'a, S: UnitSlice>(
 /// probe and its fallback.
 fn charge_shared_slice_budget(
     state: &mut (
-        brokk_bifrost_rql::structural::search::CodeQueryExecutionWork,
-        brokk_bifrost_rql::structural::CodeQueryBudgetedWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryExecutionWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryBudgetedWork,
     ),
-    work: brokk_bifrost_rql::structural::search::CodeQueryExecutionWork,
-    budgeted: &brokk_bifrost_rql::structural::CodeQueryBudgetedWork,
+    work: brokk_bifrost_rql_api::structural::results::CodeQueryExecutionWork,
+    budgeted: &brokk_bifrost_rql_api::structural::results::CodeQueryBudgetedWork,
 ) {
     state.0 = state.0.saturating_add(work);
     let mut shared = budgeted.clone();
@@ -1517,6 +1580,8 @@ struct FileQuerySlice<'a, F> {
     execute: F,
     require_seed_path: bool,
     crossed_seed: std::cell::Cell<bool>,
+    sample_reservations: std::cell::RefCell<Vec<(Arc<MemoryReservation>, MemoryReservation)>>,
+    observer: Option<Arc<crate::anchor_verifier::AnchorVerifier>>,
 }
 
 fn unit_rows_belong_to_seed(seed: &ProjectFile, rows: &UnitExecutionResult) -> bool {
@@ -1537,12 +1602,47 @@ where
     type Prefix = UnitExecutionResult;
     type Error = std::convert::Infallible;
     type BudgetState = (
-        brokk_bifrost_rql::structural::search::CodeQueryExecutionWork,
-        brokk_bifrost_rql::structural::CodeQueryBudgetedWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryExecutionWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryBudgetedWork,
     );
     type Allowance = CodeQueryExecutionLimits;
     type Merged = MergedUnitRows;
     type Output = MergedUnitRows;
+
+    fn observation_interrupted(&self) {
+        if let Some(observer) = &self.observer {
+            observer.interrupted();
+        }
+    }
+
+    fn has_replay_observer(&self) -> bool {
+        self.observer.is_some()
+    }
+
+    fn admitted_replay(
+        &self,
+        seed: &Self::Seed,
+        rows: &Self::Prefix,
+        cancellation: Option<&CancellationToken>,
+    ) -> bool {
+        if let Some(observer) = &self.observer {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                observer.interrupted();
+                return false;
+            }
+            let seed_path = rel_path_string(seed);
+            for row in &rows.rows {
+                let file = (!row.evidence.nonportable_native_path
+                    && row.evidence.rel_path.as_ref() == seed_path
+                    && row.item.path.as_ref() == seed_path)
+                    .then_some(*seed);
+                if !observer.record_replay(self.execution.analyzer, file, cancellation) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 
     fn remaining(&self, state: &Self::BudgetState) -> Option<Self::Allowance> {
         remaining_unit_limits(self.execution.limits, &state.0, &state.1)
@@ -1558,9 +1658,10 @@ where
             self.crossed_seed.set(true);
             return Ok(rows);
         }
-        if rows.memory_reservation.is_none() {
-            rows.memory_reservation =
-                reserve_unit_rows(&rows.rows, self.execution.memory_budget.clone()).ok();
+        match reserve_live_unit_sample(&mut rows, self.execution.memory_budget.clone()) {
+            Ok(Some(reservation)) => self.sample_reservations.borrow_mut().push(reservation),
+            Ok(None) => {}
+            Err(_) => rows.memory_reservation = None,
         }
         Ok(rows)
     }
@@ -1582,7 +1683,7 @@ where
             return Err(UnitDecodeError::GrantRefused);
         }
         rows.memory_reservation = Some(
-            reserve_unit_rows(&rows.rows, self.execution.memory_budget.clone())
+            reserve_unit_rows_with_receipt(&rows, self.execution.memory_budget.clone())
                 .map_err(|_| UnitDecodeError::GrantRefused)?,
         );
         Ok(rows)
@@ -1596,9 +1697,13 @@ where
         &self,
         prefix: &Self::Prefix,
     ) -> Result<Option<Arc<MemoryReservation>>, WidenReason> {
-        let bytes = prefix.rows.iter().fold(0usize, |total, row| {
-            total.saturating_add(estimated_unit_row_bytes(row))
-        });
+        let bytes = prefix.rows.iter().fold(
+            prefix
+                .gap_receipt
+                .estimated_branch_owner_bytes()
+                .saturating_add(prefix.gap_sites.retained_heap_bytes()),
+            |total, row| total.saturating_add(estimated_unit_row_bytes(row)),
+        );
         self.execution
             .memory_budget
             .try_reserve_optional(bytes)
@@ -1606,7 +1711,7 @@ where
             .map_err(|_| WidenReason::MergedLimitReached)
     }
 
-    fn validate(&self, rows: &Self::Prefix) -> Result<(), WidenReason> {
+    fn validate(&self, _seed: &Self::Seed, rows: &Self::Prefix) -> Result<(), WidenReason> {
         if self.crossed_seed.get() {
             return Err(WidenReason::PlanCrossesSeeds);
         }
@@ -1683,18 +1788,29 @@ where
     }
 
     fn merge(&self, products: impl IntoIterator<Item = Self::Prefix>) -> Self::Merged {
+        let mut products: Vec<_> = products.into_iter().collect();
+        // The units' samples become one bounded merged sample here; release
+        // their charges before allocating merged rows. The final report sample
+        // is charged separately by its retained-size census.
+        for product in &mut products {
+            if let Some(reservation) = product.memory_reservation.as_mut().and_then(Arc::get_mut) {
+                reservation.release(product.gap_sites.retained_heap_bytes());
+            }
+        }
+        self.sample_reservations.borrow_mut().clear();
         merge_unit_rows_in_scope(
             self.query,
             products,
             CodeQueryExecutionScope::whole_workspace()
                 .with_execution_memory_budget(Arc::clone(&self.execution.memory_budget))
-                .with_depth_bound_status(self.execution.depth_opt_in),
+                .with_depth_bound_status(self.execution.depth_opt_in)
+                .with_barrier_out_at_sinks(self.execution.barrier_out_at_sinks),
         )
     }
 
     fn cancelled(&self, merged: Self::Merged, skipped: usize, _cancelled: usize) -> Self::Output {
         let mut rows = self.suffix(merged, skipped);
-        brokk_bifrost_rql::fold_query_read_incompleteness(
+        brokk_bifrost_rql_api::engine::wrappers::fold_query_read_incompleteness(
             &mut rows.diagnostics,
             [brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled],
         );
@@ -1721,8 +1837,9 @@ where
     }
 }
 
-pub(crate) fn reserve_unit_rows(
+fn reserve_unit_rows_and_extra(
     rows: &[UnitRow],
+    extra_bytes: usize,
     memory_budget: Arc<ExecutionMemoryBudget>,
 ) -> Result<Arc<MemoryReservation>, WidenReason> {
     let mut reservation = MemoryReservation::new(memory_budget);
@@ -1731,11 +1848,60 @@ pub(crate) fn reserve_unit_rows(
             .reserve(estimated_unit_row_bytes(row))
             .map_err(|_| WidenReason::MergedLimitReached)?;
     }
+    reservation
+        .reserve(extra_bytes)
+        .map_err(|_| WidenReason::MergedLimitReached)?;
     Ok(Arc::new(reservation))
+}
+
+// Replayed units own their decoded sample and receipt alongside their rows.
+// Refusing this optional reservation only prevents reuse/publication.
+pub(crate) fn reserve_unit_rows_with_receipt(
+    rows: &UnitExecutionResult,
+    memory_budget: Arc<ExecutionMemoryBudget>,
+) -> Result<Arc<MemoryReservation>, WidenReason> {
+    let extra = rows
+        .gap_receipt
+        .estimated_branch_owner_bytes()
+        .saturating_add(rows.gap_sites.retained_heap_bytes());
+    reserve_unit_rows_and_extra(&rows.rows, extra, memory_budget)
+}
+
+// A live RQL unit already charged its rows and receipt. Its own reservation
+// may be shared, so retain a separate sample-only guard in that case.
+fn reserve_live_unit_sample(
+    rows: &mut UnitExecutionResult,
+    memory_budget: Arc<ExecutionMemoryBudget>,
+) -> Result<Option<(Arc<MemoryReservation>, MemoryReservation)>, WidenReason> {
+    let required = rows.rows.iter().fold(
+        rows.gap_receipt
+            .estimated_branch_owner_bytes()
+            .saturating_add(rows.gap_sites.retained_heap_bytes()),
+        |total, row| total.saturating_add(estimated_unit_row_bytes(row)),
+    );
+    let Some(reservation) = rows.memory_reservation.as_mut() else {
+        rows.memory_reservation = Some(reserve_unit_rows_with_receipt(rows, memory_budget)?);
+        return Ok(None);
+    };
+    // A shared subject copy may already include the sample charge.
+    let bytes = required.saturating_sub(reservation.bytes());
+    if let Some(reservation) = Arc::get_mut(reservation) {
+        reservation
+            .reserve(bytes)
+            .map_err(|_| WidenReason::MergedLimitReached)?;
+        Ok(None)
+    } else {
+        let mut sample = MemoryReservation::new(memory_budget);
+        sample
+            .reserve(bytes)
+            .map_err(|_| WidenReason::MergedLimitReached)?;
+        Ok(Some((Arc::clone(reservation), sample)))
+    }
 }
 
 struct OperandProbe {
     rows: UnitExecutionResult,
+    _sample_reservation: Option<(Arc<MemoryReservation>, MemoryReservation)>,
     reads: Vec<ReadKey>,
     reads_closed: bool,
 }
@@ -1751,8 +1917,8 @@ impl UnitSlice for OperandProbeSlice<'_> {
     type Prefix = OperandProbe;
     type Error = std::convert::Infallible;
     type BudgetState = (
-        brokk_bifrost_rql::structural::search::CodeQueryExecutionWork,
-        brokk_bifrost_rql::structural::CodeQueryBudgetedWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryExecutionWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryBudgetedWork,
     );
     type Allowance = CodeQueryExecutionLimits;
     type Merged = Vec<OperandProbe>;
@@ -1805,10 +1971,23 @@ impl UnitSlice for OperandProbeSlice<'_> {
                 self.execution.workspace_files,
             )
             .with_execution_memory_budget(Arc::clone(&self.execution.memory_budget))
-            .with_depth_bound_status(self.execution.depth_opt_in),
+            .with_depth_bound_status(self.execution.depth_opt_in)
+            .with_barrier_out_at_sinks(self.execution.barrier_out_at_sinks),
         );
-        #[cfg(any(test, feature = "test-support"))]
         let mut rows = rows;
+        #[cfg(any(test, feature = "test-support"))]
+        if probe_action
+            == Some(brokk_bifrost_analysis::analyzer::OperandProbeTestAction::ReceiptOnlyEmpty)
+        {
+            rows.rows.clear();
+            assert_eq!(
+                rows.completion,
+                brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
+            );
+            rows.gap_receipt = brokk_bifrost_rql_api::GapReceipt::Gap(
+                brokk_bifrost_rql_api::GapAttribution::Unknown,
+            );
+        }
         #[cfg(any(test, feature = "test-support"))]
         if probe_action
             == Some(brokk_bifrost_analysis::analyzer::OperandProbeTestAction::IncompleteEmpty)
@@ -1818,23 +1997,24 @@ impl UnitSlice for OperandProbeSlice<'_> {
             rows.rows.clear();
             rows.truncated = true;
             rows.diagnostics
-                .push(brokk_bifrost_rql::CodeQueryDiagnostic::new(
-                    brokk_bifrost_rql::CodeQueryDiagnostic {
+                .push(brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic::new(
+                    brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic {
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
+                        undecided_call_sites: Default::default(),
                         call_relation_facts: None,
                         uses_omissions: Vec::new(),
-                        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+                        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
                         related: Vec::new(),
                         source: None,
-                        code: brokk_bifrost_rql::CodeQueryDiagnosticCode::SemanticResultsOmitted,
-                        impact: brokk_bifrost_rql::CodeQueryDiagnosticImpact::Incomplete,
+                        code: brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                        impact: brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticImpact::Incomplete,
                         branch: Vec::new(),
                         language: "workspace",
-                        message: "test-injected incomplete operand probe".to_string(),
+                        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("test-injected incomplete operand probe"),
                         exhausted_roots: Vec::new(),
                         withheld_rows_path: None,
-                        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+                        origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
                         ambiguity_sites: Vec::new(),
                         step_index: None,
                         step_op: None,
@@ -1842,11 +2022,25 @@ impl UnitSlice for OperandProbeSlice<'_> {
                         cause_codes: Vec::new(),
                     },
                 ));
-            rows.completion =
-                brokk_bifrost_rql::structural::code_query_completion(true, &rows.diagnostics);
+            rows.gap_receipt = brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+            );
+            rows.completion = brokk_bifrost_rql_api::structural::results::code_query_completion(
+                true,
+                &rows.diagnostics,
+            );
         }
+        let sample_reservation =
+            match reserve_live_unit_sample(&mut rows, self.execution.memory_budget.clone()) {
+                Ok(reservation) => reservation,
+                Err(_) => {
+                    rows.memory_reservation = None;
+                    None
+                }
+            };
         Ok(OperandProbe {
             rows,
+            _sample_reservation: sample_reservation,
             reads: Vec::new(),
             reads_closed: true,
         })
@@ -1865,6 +2059,9 @@ impl UnitSlice for OperandProbeSlice<'_> {
         }
         let mut rows = crate::units::deserialize_policy_unit_rows(&json)
             .map_err(|_| UnitDecodeError::Corrupt)?;
+        if !matches!(rows.gap_receipt, brokk_bifrost_rql_api::GapReceipt::NoGap) {
+            return Err(UnitDecodeError::Corrupt);
+        }
         if !rows.has_valid_step_outputs(self.query) {
             return Err(UnitDecodeError::Corrupt);
         }
@@ -1872,14 +2069,23 @@ impl UnitSlice for OperandProbeSlice<'_> {
             return Err(UnitDecodeError::Corrupt);
         }
         rows.memory_reservation = Some(
-            reserve_unit_rows(&rows.rows, self.execution.memory_budget.clone())
+            reserve_unit_rows_with_receipt(&rows, self.execution.memory_budget.clone())
                 .map_err(|_| UnitDecodeError::GrantRefused)?,
         );
         Ok(OperandProbe {
             rows,
+            _sample_reservation: None,
             reads: reads.to_vec(),
             reads_closed: true,
         })
+    }
+    fn validate(&self, _seed: &Self::Seed, probe: &Self::Prefix) -> Result<(), WidenReason> {
+        probe
+            .rows
+            .memory_reservation
+            .as_ref()
+            .map(|_| ())
+            .ok_or(WidenReason::MergedLimitReached)
     }
     fn encode(&self, probe: &Self::Prefix) -> PolicyUnitProduct {
         PolicyUnitProduct::Prefix(
@@ -1940,7 +2146,12 @@ impl UnitSlice for OperandProbeSlice<'_> {
         probe.reads = reads.to_vec();
     }
     fn publishable(&self, probe: &Self::Prefix) -> bool {
-        probe.reads_closed && check_exhaustive_rows(&probe.rows).is_ok()
+        probe.reads_closed
+            && matches!(
+                probe.rows.gap_receipt,
+                brokk_bifrost_rql_api::GapReceipt::NoGap
+            )
+            && check_exhaustive_rows(&probe.rows).is_ok()
     }
     fn failure(&self, error: Self::Error, _products: Vec<Self::Prefix>) -> Self::Output {
         match error {}
@@ -1963,6 +2174,33 @@ struct IntersectPrefixSlice<'a> {
     query: &'a CodeQuery,
     execution: &'a UnitQueryExecution<'a>,
     seeds: &'a [ProjectFile],
+    policy_id: &'a PolicyId,
+    observer: Option<Arc<crate::anchor_verifier::AnchorVerifier>>,
+}
+
+fn content_incomplete_prefix(prefix: &IntersectPrefixProduct) -> bool {
+    use brokk_bifrost_rql_api::structural::results::{
+        CodeQueryCompletion, CodeQueryDiagnosticImpact, Incompleteness,
+    };
+    if prefix.completion == CodeQueryCompletion::Complete
+        || prefix
+            .diagnostics
+            .iter()
+            .any(|d| d.code.is_execution_state())
+    {
+        return false;
+    }
+    let mut incomplete = prefix
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.impact,
+                CodeQueryDiagnosticImpact::Incomplete | CodeQueryDiagnosticImpact::Invalid
+            )
+        })
+        .peekable();
+    incomplete.peek().is_some() && incomplete.all(|d| d.incompleteness == Incompleteness::Content)
 }
 
 impl UnitSlice for IntersectPrefixSlice<'_> {
@@ -1971,12 +2209,39 @@ impl UnitSlice for IntersectPrefixSlice<'_> {
     type Prefix = IntersectPrefixProduct;
     type Error = std::convert::Infallible;
     type BudgetState = (
-        brokk_bifrost_rql::structural::search::CodeQueryExecutionWork,
-        brokk_bifrost_rql::structural::CodeQueryBudgetedWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryExecutionWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryBudgetedWork,
     );
     type Allowance = CodeQueryExecutionLimits;
     type Merged = Vec<IntersectPrefixProduct>;
     type Output = MergedUnitRows;
+
+    fn validate(&self, seed: &Self::Seed, prefix: &Self::Prefix) -> Result<(), WidenReason> {
+        // Incomplete prefixes are recomputed for this seed; decoded products are Complete.
+        if !self
+            .execution
+            .cancellation
+            .is_some_and(CancellationToken::is_cancelled)
+            && content_incomplete_prefix(prefix)
+        {
+            // Receipt-bearing captures may discard operands; they still need whole evaluation.
+            brokk_bifrost_analysis::profiling::note_with(|| {
+                format!(
+                    "policy.units intersect_prefix_widen policy={} seed={} reads_closed={} codes={:?}",
+                    self.policy_id,
+                    rel_path_string(seed),
+                    prefix.reads_closed,
+                    prefix
+                        .diagnostics
+                        .iter()
+                        .map(|d| d.code)
+                        .collect::<Vec<_>>()
+                )
+            });
+            return Err(WidenReason::UnitDiagnostics);
+        }
+        Ok(())
+    }
 
     fn remaining(&self, state: &Self::BudgetState) -> Option<Self::Allowance> {
         remaining_unit_limits(self.execution.limits, &state.0, &state.1)
@@ -1999,7 +2264,8 @@ impl UnitSlice for IntersectPrefixSlice<'_> {
                 self.execution.workspace_files,
             )
             .with_execution_memory_budget(Arc::clone(&self.execution.memory_budget))
-            .with_depth_bound_status(self.execution.depth_opt_in),
+            .with_depth_bound_status(self.execution.depth_opt_in)
+            .with_barrier_out_at_sinks(self.execution.barrier_out_at_sinks),
         ))
     }
 
@@ -2099,7 +2365,8 @@ impl UnitSlice for IntersectPrefixSlice<'_> {
 
     fn publishable(&self, prefix: &Self::Prefix) -> bool {
         prefix.reads_closed
-            && prefix.completion == brokk_bifrost_rql::CodeQueryCompletion::Complete
+            && prefix.completion
+                == brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
             && prefix
                 .diagnostics
                 .iter()
@@ -2138,7 +2405,7 @@ impl UnitSlice for IntersectPrefixSlice<'_> {
             rows.budgeted_work = rows.budgeted_work.saturating_add(&product.budgeted_work);
             rows.diagnostics.extend(product.diagnostics);
         }
-        brokk_bifrost_rql::fold_query_read_incompleteness(
+        brokk_bifrost_rql_api::engine::wrappers::fold_query_read_incompleteness(
             &mut rows.diagnostics,
             [brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled],
         );
@@ -2156,9 +2423,13 @@ impl UnitSlice for IntersectPrefixSlice<'_> {
             self.execution.cancellation,
             self.seeds,
             products,
-            CodeQueryExecutionScope::whole_workspace()
-                .with_execution_memory_budget(Arc::clone(&self.execution.memory_budget))
-                .with_depth_bound_status(self.execution.depth_opt_in),
+            crate::evaluator::observe_primary_scope(
+                CodeQueryExecutionScope::whole_workspace()
+                    .with_execution_memory_budget(Arc::clone(&self.execution.memory_budget))
+                    .with_depth_bound_status(self.execution.depth_opt_in)
+                    .with_barrier_out_at_sinks(self.execution.barrier_out_at_sinks),
+                self.observer.as_ref(),
+            ),
         )
         .into_merged_rows(self.query)
     }
@@ -2193,7 +2464,7 @@ fn policy_partitioning(query: &CodeQuery) -> PlanPartitioning {
         && reachability_units::has_operator(&query.plan)
     {
         return PlanPartitioning::Prefix {
-            cut: brokk_bifrost_rql::query::IntersectCut::CallReachability,
+            cut: brokk_bifrost_rql_api::query::partition::IntersectCut::CallReachability,
         };
     }
     if let PlanPartitioning::Prefix { cut } = partitioning {
@@ -2292,6 +2563,7 @@ pub(crate) fn frontier_slicing_widen_reason(query: &CodeQuery) -> Option<WidenRe
 /// refusal inventory would be invalidated by any refusal, so this coordinator
 /// adds the gaps on every run and never stores them in a unit, giving the
 /// gaps the whole execution reports.
+#[cfg(test)]
 pub(crate) fn sliced_query_units(
     policy: &LoadedPolicy,
     query: &CodeQuery,
@@ -2300,9 +2572,28 @@ pub(crate) fn sliced_query_units(
     partition: impl Fn(SeedPartition) -> UnitPartition,
     attempt: &mut UnitAttempt,
 ) -> Result<SlicedQuery, WidenReason> {
-    sliced_query_units_with_reaches(policy, query, reuse, execution, partition, attempt, None)
+    let hosts = crate::anchor_verifier::AnchorHostCache::new(None);
+    let observer = crate::evaluator::subject_anchor_verifier(policy, &hosts);
+    sliced_query_units_with_observer(
+        policy, query, reuse, execution, partition, attempt, observer,
+    )
 }
 
+pub(crate) fn sliced_query_units_with_observer(
+    policy: &LoadedPolicy,
+    query: &CodeQuery,
+    reuse: &mut UnitReuse<'_>,
+    execution: &UnitQueryExecution<'_>,
+    partition: impl Fn(SeedPartition) -> UnitPartition,
+    attempt: &mut UnitAttempt,
+    observer: Option<Arc<crate::anchor_verifier::AnchorVerifier>>,
+) -> Result<SlicedQuery, WidenReason> {
+    sliced_query_units_with_reaches(
+        policy, query, reuse, execution, partition, attempt, None, observer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sliced_query_units_with_reaches(
     policy: &LoadedPolicy,
     query: &CodeQuery,
@@ -2310,7 +2601,10 @@ pub(crate) fn sliced_query_units_with_reaches(
     execution: &UnitQueryExecution<'_>,
     partition: impl Fn(SeedPartition) -> UnitPartition,
     attempt: &mut UnitAttempt,
-    demand: Option<&Arc<brokk_bifrost_rql::structural::search::ControlReachesDemand>>,
+    demand: Option<
+        &Arc<brokk_bifrost_rql_api::structural::search::control_demand::ControlReachesDemand>,
+    >,
+    observer: Option<Arc<crate::anchor_verifier::AnchorVerifier>>,
 ) -> Result<SlicedQuery, WidenReason> {
     let incremental = reuse.incremental();
     if let Some(reason) = incremental.base_workspace_widen(&policy.definition().metadata.id) {
@@ -2334,12 +2628,17 @@ pub(crate) fn sliced_query_units_with_reaches(
         return Err(WidenReason::PlanCrossesSeeds);
     }
 
+    // Refusal coverage executes outside the RQL unit capture. Preserve its
+    // producer events separately so sliced replay sees the same sites as a
+    // whole execution, without inferring origins from row-attribution paths.
+    let refusal_capture = brokk_bifrost_rql_api::structural::results::GapSiteCapture::enter();
     let gaps = plan_refused_source_gaps(
         execution.analyzer,
         &query.plan,
         |_| true,
         execution.cancellation,
     );
+    let refusal_sites = refusal_capture.finish();
     if gaps.requires_node_scoped_withholding
         || (!gaps.withheld_difference_paths.is_empty()
             && execution
@@ -2370,8 +2669,9 @@ pub(crate) fn sliced_query_units_with_reaches(
     if template_gaps.requires_whole_execution {
         return Err(WidenReason::PlanCrossesSeeds);
     }
-    let mut sliced =
-        merged_query_units(policy, query, reuse, execution, partition, attempt, demand)?;
+    let mut sliced = merged_query_units(
+        policy, query, reuse, execution, partition, attempt, demand, observer,
+    )?;
     if difference_scope_requires_whole(&query.plan, &sliced.merged.completion()) {
         return Err(WidenReason::PlanCrossesSeeds);
     }
@@ -2385,9 +2685,11 @@ pub(crate) fn sliced_query_units_with_reaches(
     // whose root already reported the coverage; units alone never do.
     let covered = sliced.merged.diagnostics.iter().any(|diagnostic| {
         diagnostic.code
-            == brokk_bifrost_rql::structural::CodeQueryDiagnosticCode::SourceAdmissionRefused
+            == brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::SourceAdmissionRefused
     });
     if !covered {
+        sliced.merged.gap_sites.merge(refusal_sites);
+        sliced.merged.union_unowned_gap_receipt(gaps.gap_receipt);
         if gaps.withholds_all_difference_rows || gaps.cancelled {
             sliced.merged.items.clear();
             sliced.merged.evidence.clear();
@@ -2423,6 +2725,11 @@ pub(crate) fn sliced_query_units_with_reaches(
                 // value to its path only if all evidence identifies its file.
                 sliced.merged.items.clear();
                 sliced.merged.evidence.clear();
+                sliced.merged.union_unowned_gap_receipt(
+                    brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                        brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+                    ),
+                );
             }
         }
         // As the whole execution's finalizer does: an incomplete answer
@@ -2440,9 +2747,17 @@ pub(crate) fn sliced_query_units_with_reaches(
         sliced.merged.evidence.clear();
         sliced.merged.mark_truncated();
     } else {
+        sliced
+            .merged
+            .union_unowned_gap_receipt(template_gaps.gap_receipt);
         let mut added = false;
-        for diagnostic in template_gaps.diagnostics {
+        for (diagnostic, origin) in template_gaps
+            .diagnostics
+            .into_iter()
+            .zip(template_gaps.origins)
+        {
             if !sliced.merged.diagnostics.contains(&diagnostic) {
+                sliced.merged.gap_sites.record(diagnostic.code, origin);
                 sliced.merged.diagnostics.push(diagnostic);
                 added = true;
             }
@@ -2451,6 +2766,8 @@ pub(crate) fn sliced_query_units_with_reaches(
             sliced.merged.mark_depth_unknown();
         }
     }
+    // Coverage can add a file gap after the suffix applied the result cap.
+    sliced.merged.apply_result_limit(query.limit);
     // The whole execution checks cancellation after the same coverage pass;
     // a deadline that expired during it is reported here as well, so deadline
     // reporting does not depend on whether the policy ran as units.
@@ -2462,7 +2779,7 @@ pub(crate) fn sliced_query_units_with_reaches(
         sliced.merged.items.clear();
         sliced.merged.evidence.clear();
         sliced.merged.mark_truncated();
-        brokk_bifrost_rql::fold_query_read_incompleteness(
+        brokk_bifrost_rql_api::engine::wrappers::fold_query_read_incompleteness(
             &mut sliced.merged.diagnostics,
             vec![brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled],
         );
@@ -2472,6 +2789,7 @@ pub(crate) fn sliced_query_units_with_reaches(
 
 /// The merge of one execution per seed file, before the coordinator's own
 /// coverage report; see [`sliced_query_units`].
+#[allow(clippy::too_many_arguments)]
 fn merged_query_units(
     policy: &LoadedPolicy,
     query: &CodeQuery,
@@ -2479,7 +2797,10 @@ fn merged_query_units(
     execution: &UnitQueryExecution<'_>,
     partition: impl Fn(SeedPartition) -> UnitPartition,
     attempt: &mut UnitAttempt,
-    demand: Option<&Arc<brokk_bifrost_rql::structural::search::ControlReachesDemand>>,
+    demand: Option<
+        &Arc<brokk_bifrost_rql_api::structural::search::control_demand::ControlReachesDemand>,
+    >,
+    observer: Option<Arc<crate::anchor_verifier::AnchorVerifier>>,
 ) -> Result<SlicedQuery, WidenReason> {
     let incremental = reuse.incremental();
     let seed_files = plan_seed_files(&query.plan, execution.workspace_files);
@@ -2488,7 +2809,7 @@ fn merged_query_units(
     if matches!(
         policy_partitioning(query),
         PlanPartitioning::Prefix {
-            cut: brokk_bifrost_rql::query::IntersectCut::CallReachability,
+            cut: brokk_bifrost_rql_api::query::partition::IntersectCut::CallReachability,
         }
     ) {
         return reachability_units::sliced(
@@ -2554,23 +2875,23 @@ fn merged_query_units(
     }
     reuse.prefetch(
         &keys,
-        Some(brokk_bifrost_rql::structural::unit_plan_node_count(query)),
+        Some(brokk_bifrost_rql_api::structural::search::unit_results::unit_plan_node_count(query)),
     )?;
 
     if let PlanPartitioning::Prefix { cut } = policy_partitioning(query)
         && matches!(
             cut.operator(&query.plan),
-            brokk_bifrost_rql::query::SetOperator::Intersect
-                | brokk_bifrost_rql::query::SetOperator::Except
+            brokk_bifrost_rql_api::query::SetOperator::Intersect
+                | brokk_bifrost_rql_api::query::SetOperator::Except
         )
     {
         let operand = cut.operands(&query.plan)[0].clone();
-        let authored = CodeQuery {
+        let effective_operand = CodeQuery {
             plan: operand.clone(),
             ..query.clone()
         };
         let probe_digest = StableDigest::sha256(
-            serde_json::to_string(&authored.to_canonical_query_plan_json())
+            serde_json::to_string(&effective_operand.to_canonical_query_plan_json())
                 .expect("canonical probe input is JSON"),
         );
         let probe_cut = StableDigest::sha256("bifrost.rql.root_set.probe.v1");
@@ -2599,9 +2920,11 @@ fn merged_query_units(
         }
         reuse.prefetch(
             &probe_keys,
-            Some(brokk_bifrost_rql::structural::unit_plan_node_count(
-                &probe_query,
-            )),
+            Some(
+                brokk_bifrost_rql_api::structural::search::unit_results::unit_plan_node_count(
+                    &probe_query,
+                ),
+            ),
         )?;
         let probe_slice = OperandProbeSlice {
             query: &probe_query,
@@ -2617,17 +2940,20 @@ fn merged_query_units(
             execution.analyzer,
             execution.cancellation,
         )?;
-        let probe_complete = skipped == 0
-            && !execution
-                .cancellation
-                .is_some_and(CancellationToken::is_cancelled)
-            && probes.len() == seed_files.len()
-            && probes.iter().all(|probe| {
-                probe.reads_closed
+        let probe_complete =
+            skipped == 0
+                && !execution
+                    .cancellation
+                    .is_some_and(CancellationToken::is_cancelled)
+                && probes.len() == seed_files.len()
+                && probes.iter().all(|probe| {
+                    probe.reads_closed
                     && !probe.reads.is_empty()
+                    && matches!(probe.rows.gap_receipt, brokk_bifrost_rql_api::GapReceipt::NoGap)
                     && check_exhaustive_rows(&probe.rows).is_ok()
-                    && probe.rows.completion == brokk_bifrost_rql::CodeQueryCompletion::Complete
-            });
+                    && probe.rows.completion
+                        == brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
+                });
         let all_empty = probe_complete && probes.iter().all(|probe| probe.rows.rows.is_empty());
         let cancelled = execution
             .cancellation
@@ -2658,7 +2984,8 @@ fn merged_query_units(
                 },
                 CodeQueryExecutionScope::whole_workspace()
                     .with_execution_memory_budget(Arc::clone(&execution.memory_budget))
-                    .with_depth_bound_status(execution.depth_opt_in),
+                    .with_depth_bound_status(execution.depth_opt_in)
+                    .with_barrier_out_at_sinks(execution.barrier_out_at_sinks),
             )
             .into_merged_rows(query);
             return Ok(SlicedQuery {
@@ -2673,7 +3000,8 @@ fn merged_query_units(
                 probe_rows,
                 CodeQueryExecutionScope::whole_workspace()
                     .with_execution_memory_budget(Arc::clone(&execution.memory_budget))
-                    .with_depth_bound_status(execution.depth_opt_in),
+                    .with_depth_bound_status(execution.depth_opt_in)
+                    .with_barrier_out_at_sinks(execution.barrier_out_at_sinks),
             );
             // Probe rows are operand rows, never root set answers.
             merged.items.clear();
@@ -2699,7 +3027,7 @@ fn merged_query_units(
                 );
             }
             if cancelled {
-                brokk_bifrost_rql::fold_query_read_incompleteness(
+                brokk_bifrost_rql_api::engine::wrappers::fold_query_read_incompleteness(
                     &mut merged.diagnostics,
                     [brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled],
                 );
@@ -2716,6 +3044,8 @@ fn merged_query_units(
             query,
             execution,
             seeds: &seed_files,
+            policy_id: reuse.policy_id,
+            observer: observer.clone(),
         };
         let mut merged = evaluate_reusable_slice_with_state(
             &slice,
@@ -2762,6 +3092,8 @@ fn merged_query_units(
             query,
             execution,
             seeds: &seed_files,
+            policy_id: reuse.policy_id,
+            observer: observer.clone(),
         };
         let mut budget_state = Default::default();
         let merged = evaluate_reusable_slice_with_state(
@@ -2773,7 +3105,8 @@ fn merged_query_units(
             execution.analyzer,
             execution.cancellation,
         )?;
-        if merged.completion() == brokk_bifrost_rql::CodeQueryCompletion::Complete
+        if merged.completion()
+            == brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
             && merged
                 .reached_limit(&execution.limits, query.limit)
                 .is_some()
@@ -2786,6 +3119,8 @@ fn merged_query_units(
     let slice = FileQuerySlice {
         require_seed_path: demand.is_some(),
         crossed_seed: std::cell::Cell::new(false),
+        sample_reservations: std::cell::RefCell::new(Vec::new()),
+        observer: observer.clone(),
         query,
         execution,
         execute: |(file, remaining)| {
@@ -2796,6 +3131,7 @@ fn merged_query_units(
                     execution.workspace,
                     remaining,
                     execution.depth_opt_in,
+                    execution.barrier_out_at_sinks,
                     execution.guard_identity.clone(),
                 )
             });
@@ -2809,9 +3145,15 @@ fn merged_query_units(
                 )
                 .with_execution_memory_budget(Arc::clone(&execution.memory_budget))
                 .with_depth_bound_status(execution.depth_opt_in)
+                .with_barrier_out_at_sinks(execution.barrier_out_at_sinks)
                 .with_control_reaches_demand(demand.cloned().map(Ok));
+                let scope = match &shared {
+                    Some(shared) => shared.observe_scope(scope),
+                    None => crate::evaluator::observe_primary_scope(scope, observer.as_ref()),
+                };
                 if policy_partitioning(query) == PlanPartitioning::BySeed
-                    && query.result_detail == brokk_bifrost_rql::query::CodeQueryResultDetail::Full
+                    && query.result_detail
+                        == brokk_bifrost_rql_api::query::CodeQueryResultDetail::Full
                     && shared.is_none()
                 {
                     execute_code_query_unit_only_in_scope(
@@ -2855,7 +3197,8 @@ fn merged_query_units(
         execution.analyzer,
         execution.cancellation,
     )?;
-    if merged.completion() == brokk_bifrost_rql::CodeQueryCompletion::Complete
+    if merged.completion()
+        == brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
         && merged
             .reached_limit(&execution.limits, query.limit)
             .is_some()
@@ -2876,9 +3219,21 @@ fn fold_unit_execution_state(
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         reasons.push(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled);
     }
-    brokk_bifrost_rql::fold_query_read_incompleteness(&mut rows.diagnostics, reasons);
-    rows.completion =
-        brokk_bifrost_rql::structural::code_query_completion(rows.truncated, &rows.diagnostics);
+    if !reasons.is_empty() {
+        rows.union_unowned_gap_receipt(
+            brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+            ),
+        );
+    }
+    brokk_bifrost_rql_api::engine::wrappers::fold_query_read_incompleteness(
+        &mut rows.diagnostics,
+        reasons,
+    );
+    rows.completion = brokk_bifrost_rql_api::structural::results::code_query_completion(
+        rows.truncated,
+        &rows.diagnostics,
+    );
 }
 
 /// Truncation prevents a partition from representing its complete rows.
@@ -2905,8 +3260,57 @@ mod cache_fill_tests {
     use brokk_bifrost_analysis::analyzer::common::{QueryCacheCell, complete_query_cache_cell};
     use brokk_bifrost_analysis::analyzer::store::StoreError;
     use brokk_bifrost_cpp_analysis::CppAnalyzer;
-    use brokk_bifrost_rql::merge_unit_rows;
+    use brokk_bifrost_rql_api::engine::wrappers::merge_unit_rows;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#6522: a cached receipt-only probe cannot certify an empty operand")]
+    fn receipt_only_empty_probe_is_not_admitted_or_replayed() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "fn present() {}\n")
+            .build();
+        let workspace = fixture.certified_workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        let files = analyzer.analyzed_files();
+        let query = CodeQuery::from_sexp("(language rust (function :name \"absent\"))").unwrap();
+        let limits = CodeQueryExecutionLimits::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let execution = UnitQueryExecution {
+            memory_budget:
+                brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited(),
+            analyzer,
+            flow_state: (&flow).into(),
+            workspace: Some(&workspace),
+            cancellation: None,
+            limits,
+            depth_opt_in: false,
+            barrier_out_at_sinks: false,
+            workspace_files: &files,
+            subject_batch: None,
+            guard_identity: None,
+        };
+        let slice = OperandProbeSlice {
+            query: &query,
+            execution: &execution,
+        };
+        let mut probe = slice.prefix(&files[0], limits).unwrap();
+        assert!(probe.rows.rows.is_empty());
+        assert_eq!(
+            probe.rows.completion,
+            brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
+        );
+        for receipt in [
+            brokk_bifrost_rql_api::GapReceipt::Gap(brokk_bifrost_rql_api::GapAttribution::Unknown),
+            brokk_bifrost_rql_api::GapReceipt::for_file(
+                WorkspaceRelativePath::new("src/lib.rs").unwrap(),
+            ),
+        ] {
+            probe.rows.gap_receipt = receipt;
+            assert!(!slice.publishable(&probe));
+            let product = slice.encode(&probe);
+            assert!(slice.decode(&files[0], product, &[]).is_err());
+        }
+    }
 
     #[test]
     #[hardwon(
@@ -2942,6 +3346,7 @@ mod cache_fill_tests {
             cancellation: None,
             limits,
             depth_opt_in: false,
+            barrier_out_at_sinks: false,
             workspace_files: &files,
             subject_batch: None,
             guard_identity: None,
@@ -2963,6 +3368,8 @@ mod cache_fill_tests {
                         let slice = FileQuerySlice {
                             require_seed_path: false,
                             crossed_seed: std::cell::Cell::new(false),
+                            sample_reservations: std::cell::RefCell::new(Vec::new()),
+                            observer: None,
                             query: &query,
                             execution: &execution,
                             execute: |(seed, allowance): (
@@ -2999,7 +3406,41 @@ mod cache_fill_tests {
                             query: &query,
                             execution: &execution,
                             seeds: &files,
+                            policy_id: &PolicyId::new("test").unwrap(),
+                            observer: None,
                         };
+                        // A capped or operationally stopped prefix must stay on
+                        // the withheld continuation, not widen as Content.
+                        use brokk_bifrost_rql_api::structural::results::{
+                            CodeQueryCompletion, CodeQueryDiagnostic, CodeQueryDiagnosticCode,
+                            CodeQueryDiagnosticImpact, DiagnosticExecutionCause, Incompleteness,
+                        };
+                        for cause in [
+                            Incompleteness::ConfiguredCap,
+                            Incompleteness::Operational(DiagnosticExecutionCause::Budget),
+                        ] {
+                            let mut stopped = slice.prefix(file, limits).unwrap();
+                            stopped.reads = ledger.publishable_keys().expect("prefix read proof");
+                            assert!(!stopped.reads.is_empty());
+                            assert!(stopped.reads_closed);
+                            stopped.completion = CodeQueryCompletion::Incomplete {
+                                codes: vec![CodeQueryDiagnosticCode::SemanticResultsOmitted],
+                            };
+                            stopped.diagnostics = vec![CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                                has_non_utf8_refusal: false, refusal_sites: Default::default(), undecided_call_sites: Default::default(),
+                                incompleteness: cause, code: CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                                impact: CodeQueryDiagnosticImpact::Incomplete, language: "rust", message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("test stop"),
+                                exhausted_roots: Vec::new(), withheld_rows_path: None,
+                                origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
+                                ambiguity_sites: Vec::new(), step_index: None, step_op: None, no_rows_reason: None,
+                                cause_codes: Vec::new(), branch: Vec::new(), related: Vec::new(), source: None,
+                                call_relation_facts: None, uses_omissions: Vec::new(),
+                            })];
+                            assert!(slice.validate(file, &stopped).is_ok());
+                            let withheld = slice.suffix(vec![stopped], 0);
+                            assert!(withheld.items.is_empty());
+                            assert_ne!(withheld.completion(), CodeQueryCompletion::Complete);
+                        }
                         let prefix = slice.prefix(file, limits).unwrap();
                         let rows = slice.suffix(vec![prefix], 0);
                         let completion = rows.completion();
@@ -3046,7 +3487,7 @@ mod cache_fill_tests {
     #[test]
     #[hardwon("#11825: optional route preparation made structural overlay queries incomplete")]
     fn rust_route_prefill_keeps_structural_overlay_complete_and_route_use_typed() {
-        use brokk_bifrost_analysis::analyzer::{OverlayProject, resolve_analyzer};
+        use brokk_bifrost_analysis::analyzer::resolve_analyzer;
         use brokk_bifrost_rust_analysis::RustAnalyzer;
         let fixture = InlineTestProject::with_language(Language::Rust)
             .file(
@@ -3064,10 +3505,9 @@ mod cache_fill_tests {
                 false,
             ),
         ] {
-            let overlay = OverlayProject::new(fixture.project_dyn());
             let file = fixture.file("src/lib.rs");
-            assert!(overlay.set(file.abs_path(), source.to_owned()));
-            let rust = base.clone_with_project(Arc::new(overlay.snapshot()));
+            file.write(source).expect("write the changed source");
+            let rust = base.clone_with_project(fixture.project_dyn());
             let analyzer: &dyn IAnalyzer = &rust;
             let files = vec![file.clone()];
             let query = CodeQuery::from_json(&serde_json::json!({
@@ -3085,6 +3525,7 @@ mod cache_fill_tests {
                 cancellation: None,
                 limits,
                 depth_opt_in: false,
+                barrier_out_at_sinks: false,
                 workspace_files: &files,
                 subject_batch: None,
                 guard_identity: None,
@@ -3105,6 +3546,8 @@ mod cache_fill_tests {
                 let structural = FileQuerySlice {
                     require_seed_path: false,
                     crossed_seed: std::cell::Cell::new(false),
+                    sample_reservations: std::cell::RefCell::new(Vec::new()),
+                    observer: None,
                     query: &query,
                     execution: &execution,
                     execute: &execute,
@@ -3115,11 +3558,11 @@ mod cache_fill_tests {
                 assert_eq!(
                     rows.rows.len(),
                     1,
-                    "the changed buffer must supply the structural row"
+                    "the changed source must supply the structural row"
                 );
                 assert_eq!(
                     rows.completion,
-                    brokk_bifrost_rql::CodeQueryCompletion::Complete,
+                    brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete,
                     "{:?}",
                     rows.diagnostics
                 );
@@ -3128,6 +3571,8 @@ mod cache_fill_tests {
             let consuming = FileQuerySlice {
                 require_seed_path: false,
                 crossed_seed: std::cell::Cell::new(false),
+                sample_reservations: std::cell::RefCell::new(Vec::new()),
+                observer: None,
                 query: &query,
                 execution: &execution,
                 execute: |(seed, allowance): (&ProjectFile, CodeQueryExecutionLimits)| {
@@ -3141,28 +3586,19 @@ mod cache_fill_tests {
             let capture = consuming.capture(analyzer);
             let mut rows = consuming.prefix(&&file, limits).unwrap();
             consuming.after_recompute(&mut rows, &capture, None);
-            if topology_kept {
-                assert_eq!(
-                    rows.completion,
-                    brokk_bifrost_rql::CodeQueryCompletion::Complete,
-                    "{:?}",
-                    rows.diagnostics
-                );
-                assert!(rows.diagnostics.is_empty(), "{:?}", rows.diagnostics);
-                assert!(capture.captured_read_incompleteness().is_empty());
-            } else {
-                assert_ne!(
-                    rows.completion,
-                    brokk_bifrost_rql::CodeQueryCompletion::Complete
-                );
-                assert!(
-                    rows.diagnostics
-                        .iter()
-                        .any(|diagnostic| diagnostic.message.contains("RustMembershipOverlaid")),
-                    "{:?}",
-                    rows.diagnostics
-                );
-            }
+            // A saved source edit is published content, so the route consumer
+            // certifies both a kept and a changed topology without a membership
+            // overlay. The typed `file_is_test_only` refusal below is still the
+            // route-use coverage this test pins.
+            let _ = topology_kept;
+            assert_eq!(
+                rows.completion,
+                brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete,
+                "{:?}",
+                rows.diagnostics
+            );
+            assert!(rows.diagnostics.is_empty(), "{:?}", rows.diagnostics);
+            assert!(capture.captured_read_incompleteness().is_empty());
         }
     }
 
@@ -3170,7 +3606,7 @@ mod cache_fill_tests {
     #[hardwon("#12410: provider call-path coverage could authorize unit replay as Content")]
     fn merged_union_rows_reach_the_root_result_cap_across_seed_files() {
         use brokk_bifrost_analysis::CodeUnitIndex;
-        use brokk_bifrost_rql::structural::search::MergedLimit;
+        use brokk_bifrost_rql_api::structural::search::MergedLimit;
         use brokk_bifrost_rust_analysis::RustAnalyzer;
 
         let fixture = InlineTestProject::with_language(Language::Rust)
@@ -3207,22 +3643,23 @@ mod cache_fill_tests {
                 let mut provider_rows = rows.clone();
                 provider_rows
                     .diagnostics
-                    .push(brokk_bifrost_rql::CodeQueryDiagnostic::new(
-                        brokk_bifrost_rql::CodeQueryDiagnostic {
+                    .push(brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic::new(
+                        brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic {
                             has_non_utf8_refusal: false,
                             refusal_sites: Default::default(),
-                            incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
-                                brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+                            undecided_call_sites: Default::default(),
+                            incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Provider,
                             ),
                             code:
-                                brokk_bifrost_rql::CodeQueryDiagnosticCode::SemanticResultsOmitted,
-                            impact: brokk_bifrost_rql::CodeQueryDiagnosticImpact::Incomplete,
+                                brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                            impact: brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticImpact::Incomplete,
                             language: "rust",
-                            message: "call-reachability provider coverage".into(),
+                            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("call-reachability provider coverage"),
                             exhausted_roots: Vec::new(),
                             withheld_rows_path: None,
                             origin_paths:
-                                brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+                                brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
                             ambiguity_sites: Vec::new(),
                             step_index: None,
                             step_op: None,
@@ -3248,7 +3685,7 @@ mod cache_fill_tests {
                 rows
             })
             .collect::<Vec<_>>();
-        let merged = brokk_bifrost_rql::structural::search::merge_unit_rows(&query, products);
+        let merged = brokk_bifrost_rql_api::engine::wrappers::merge_unit_rows(&query, products);
         assert_eq!(merged.items.len(), 2);
         for (item, evidence) in merged.items.iter().zip(&merged.evidence) {
             let item_branches = item
@@ -3320,11 +3757,11 @@ mod cache_fill_tests {
             );
             assert!(reads.is_none());
             fold_unit_execution_state(&mut rows, &scope, Some(&cancellation));
-            let merged = brokk_bifrost_rql::structural::search::merge_unit_rows(&query, [rows]);
+            let merged = brokk_bifrost_rql_api::engine::wrappers::merge_unit_rows(&query, [rows]);
             assert_eq!(merged.items.len(), 1, "retain the answer already computed");
             assert_ne!(
                 merged.completion(),
-                brokk_bifrost_rql::CodeQueryCompletion::Complete
+                brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
             );
             assert!(
                 merged
@@ -3333,7 +3770,7 @@ mod cache_fill_tests {
                     .any(|diagnostic| if store_failure {
                         diagnostic.message == "injected late unit store failure"
                     } else {
-                        diagnostic.code == brokk_bifrost_rql::CodeQueryDiagnosticCode::Cancelled
+                        diagnostic.code == brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::Cancelled
                     })
             );
         }
@@ -3397,16 +3834,74 @@ mod cache_fill_tests {
         assert_eq!(merged.items.len(), 1, "the function is still reported");
         assert_ne!(
             merged.completion(),
-            brokk_bifrost_rql::CodeQueryCompletion::Complete,
+            brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete,
             "an unknown route answer is not a clean unit: {:?}",
             merged.diagnostics
         );
         assert!(
             merged.diagnostics.iter().any(|diagnostic| diagnostic
                 .message
-                .starts_with("Rust route evidence is incomplete for units")),
+                .starts_with("Rust route evidence is incomplete")),
             "the diagnostic names the route evidence: {:?}",
             merged.diagnostics
+        );
+    }
+
+    #[test]
+    #[hardwon("#18181: a retained execution-dependent memo hit must fence policy unit publication")]
+    fn execution_dependent_memo_hit_is_not_published() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
+        use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
+        use brokk_bifrost_core::analyzer::memo_attribution::ReplayingMemo;
+        use brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope;
+        let fixture = InlineTestProject::with_language(Language::Cpp)
+            .file("app.cpp", "int value = 1;")
+            .build();
+        let workspace = fixture.certified_workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        let memo = ReplayingMemo::new(std::cell::RefCell::new(None));
+        let builds = std::cell::Cell::new(0);
+        let read = || {
+            memo.read(&memo_attribution(analyzer), |slot, capture| {
+                if let Some(entry) = slot.borrow().as_ref().cloned() {
+                    return Ok::<_, ()>(entry);
+                }
+                builds.set(builds.get() + 1);
+                let entry = Arc::new(capture.build(|| {
+                    brokk_bifrost_analysis::analyzer::i_analyzer::join_execution_dependence(
+                        analyzer,
+                    );
+                    7
+                }));
+                assert!(
+                    entry.execution_dependent(),
+                    "the fill must record its dependence"
+                );
+                assert!(entry.retainable_in(MemoRetentionScope::Unit));
+                *slot.borrow_mut() = Some(Arc::clone(&entry));
+                Ok(entry)
+            })
+            .unwrap()
+        };
+        let (first, _) = capture_query_reads(analyzer, || *read());
+        assert_eq!(first, 7);
+        let ((answer, published, _), reader) = capture_query_reads(analyzer, || {
+            recompute_unit(
+                analyzer,
+                None,
+                || "policy=test.memo-hit".to_owned(),
+                || *read(),
+            )
+        });
+        assert_eq!(answer, 7);
+        assert_eq!(builds.get(), 1, "the second read must hit");
+        assert!(
+            reader.execution_dependences() > 0,
+            "the hit must replay its execution dependence"
+        );
+        assert!(
+            published.is_none(),
+            "an execution-dependent unit cannot be persisted"
         );
     }
 
@@ -3740,6 +4235,8 @@ mod field_slot_verification_tests {
                 key.clone(),
                 Some(brokk_bifrost_analysis::gitblob::ParseVariant::Empty),
                 PolicyUnitProduct::AssertFile(AssertFileProduct {
+                    gap_sites: Default::default(),
+                    gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                     memory_budget_refused: false,
                     retention: crate::units::AssertFileRetention::None,
                     findings: Vec::new(),
@@ -3964,6 +4461,108 @@ mod field_slot_verification_tests {
     }
 
     #[test]
+    #[hardwon("#18748: scoped PathAbsent replay rejected genuinely missing files on every rerun")]
+    fn scoped_missing_path_receipt_reuses_published_unit() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use std::path::PathBuf;
+
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .with_git()
+            .file("src/lib.rs", "pub fn target() {}\n")
+            .build();
+        let project = FileSetProject::from_listing(
+            fixture.root().to_path_buf(),
+            [PathBuf::from("src/lib.rs")],
+            vec![WorkspaceFileOmission {
+                path: PathBuf::new(),
+                reason: WorkspaceFileOmissionReason::NotSelected,
+                link_target: None,
+                bounded: None,
+            }],
+        )
+        .with_project_build(Arc::new(FilesystemProject::new(fixture.root()).unwrap()))
+        .with_live_sources_subset()
+        .with_listing_certified(true);
+        let workspace =
+            WorkspaceAnalyzer::build_scoped_persisted(Arc::new(project), AnalyzerConfig::default())
+                .unwrap();
+        let changed = ChangedFacts::between(&workspace, &workspace);
+        assert!(changed.is_complete());
+        let snapshot = workspace_snapshot(&workspace).unwrap();
+        let registry = crate::test_support::registry_with_policy(
+            "test:18748-scoped-absence",
+            r#"(policy :id "test.18748-scoped-absence" :name "Scoped" :message "Scoped"
+                :severity warning :analysis (analysis :type match
+                :selector (rql (language rust (function)))))"#,
+            "Scoped absence",
+        );
+        let policy = registry.policies().next().unwrap();
+        let inputs = WorkspaceUnitInputs::of(&workspace, None, None);
+        let partition = UnitPartition::AssertFile {
+            language: Language::Rust,
+            rel_path: "src/lib.rs".into(),
+            blob: changed.head_blob(Language::Rust, "src/lib.rs").unwrap(),
+            subjects: StableDigest::sha256(b"target"),
+        };
+        let key = inputs.unit_key(policy, partition);
+        let mut store = PersistedPolicyUnitStore::new(Arc::clone(workspace.store().unwrap()));
+        store.publish(PolicyUnit::new(
+            key.clone(),
+            Some(brokk_bifrost_analysis::gitblob::ParseVariant::Empty),
+            PolicyUnitProduct::AssertFile(AssertFileProduct {
+                gap_sites: Default::default(),
+                gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
+                retention: crate::units::AssertFileRetention::None,
+                memory_budget_refused: false,
+                findings: Vec::new(),
+                unconcluded: Vec::new(),
+                row_completions: Vec::new(),
+                diagnostics: Vec::new(),
+                work: Default::default(),
+            }),
+            vec![ReadKey::PathAbsent {
+                language: Language::Rust,
+                rel_path: "src/missing.rs".into(),
+            }],
+            BudgetMode::Exhaustive,
+            vec![snapshot],
+        ));
+        assert_eq!(store.flush().unwrap(), 1);
+        let store = Mutex::new(store);
+        let budget = PolicyBudget::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let reusable = || {
+            let context = PolicyIncrementalContext::new(
+                &store,
+                &workspace,
+                &changed,
+                WorkspaceUnitInputs::of(&workspace, None, None),
+                IncrementalBaseState::Evaluated,
+                UnitSnapshots::of(snapshot),
+            );
+            let mut reuse = UnitReuse::new(policy, &context, &budget, &flow);
+            reuse.prefetch(std::slice::from_ref(&key), None).unwrap();
+            reuse.published(&key)
+        };
+        assert!(
+            matches!(reusable(), Ok(Some(_))),
+            "unchanged missing path must reuse the persisted unit"
+        );
+        std::fs::write(
+            fixture.root().join("src/missing.rs"),
+            "pub fn appeared() {}\n",
+        )
+        .unwrap();
+        match reusable() {
+            Err(WidenReason::ReverseDependencyEvidenceMissing) => {}
+            Ok(Some(_)) => panic!("present unselected path incorrectly reused persisted unit"),
+            _ => panic!("expected absence proof refusal"),
+        }
+    }
+
+    #[test]
     #[hardwon(
         "#14928: a second Rust include outside an unchanged caller invalidates its persisted native definition read"
     )]
@@ -4057,6 +4656,8 @@ mod field_slot_verification_tests {
                 key.clone(),
                 Some(brokk_bifrost_analysis::gitblob::ParseVariant::Empty),
                 PolicyUnitProduct::AssertFile(AssertFileProduct {
+                    gap_sites: Default::default(),
+                    gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                     retention: crate::units::AssertFileRetention::None,
                     memory_budget_refused: false,
                     findings: Vec::new(),
@@ -4167,6 +4768,8 @@ mod field_slot_verification_tests {
             old_key.clone(),
             Some(brokk_bifrost_analysis::gitblob::ParseVariant::Empty),
             PolicyUnitProduct::AssertFile(AssertFileProduct {
+                gap_sites: Default::default(),
+                gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                 memory_budget_refused: false,
                 retention: crate::units::AssertFileRetention::None,
                 findings: Vec::new(),
@@ -4238,6 +4841,112 @@ mod field_slot_verification_tests {
     }
 
     #[test]
+    #[hardwon("#6522: coverage joined after the result cap can displace a retained match")]
+    fn late_coverage_gap_at_result_limit_matches_whole() {
+        for (gap_path, gap_source) in [
+            ("views/show.erb", "<%= hit() %>".to_owned()),
+            ("refused.rb", format!("{} = 1\n", "x".repeat(20_000))),
+        ] {
+            let fixture = InlineTestProject::with_language(Language::Ruby)
+                .with_git()
+                .file("good.rb", "hit()\n")
+                .file(gap_path, gap_source)
+                .build();
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                Arc::new(FilesystemProject::new(fixture.root()).unwrap()),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            let source = "(language ruby (call :name \"hit\"))";
+            let registry = crate::test_support::registry_with_policy(
+                "test:late-gap",
+                &format!(
+                    r#"(policy :id "test.late-gap" :name "Late gap" :message "Matched" :severity warning :analysis (analysis :type match :selector (rql {source})))"#
+                ),
+                "policy",
+            );
+            let policy = registry.policies().next().unwrap();
+            let changed = ChangedFacts::between(&workspace, &workspace);
+            let snapshot = workspace_snapshot(&workspace).unwrap();
+            let store = Mutex::new(crate::units::InMemoryPolicyUnitStore::new());
+            let context = PolicyIncrementalContext::new(
+                &store,
+                &workspace,
+                &changed,
+                WorkspaceUnitInputs::of(&workspace, None, None),
+                IncrementalBaseState::Evaluated,
+                UnitSnapshots {
+                    base: snapshot,
+                    head: snapshot,
+                },
+            );
+            let limits = CodeQueryExecutionLimits::default();
+            let budget = PolicyBudget::default();
+            let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+            let files = workspace.analyzer().analyzed_files();
+            let execution = UnitQueryExecution {
+                analyzer: workspace.analyzer(),
+                flow_state: (&flow).into(),
+                workspace: Some(&workspace),
+                cancellation: None,
+                limits,
+                memory_budget:
+                    brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited(),
+                depth_opt_in: false,
+                workspace_files: &files,
+                subject_batch: None,
+                barrier_out_at_sinks: false,
+                guard_identity: None,
+            };
+            for limit in [2, 1] {
+                let mut query = CodeQuery::from_sexp(source).unwrap();
+                query.limit = limit;
+                let whole = execute_code_query_unit(
+                    workspace.analyzer(),
+                    &flow,
+                    Some(&workspace),
+                    &query,
+                    limits,
+                    None,
+                    CodeQueryExecutionScope::whole_workspace(),
+                );
+                let mut reuse = UnitReuse::new(policy, &context, &budget, &flow);
+                let sliced = sliced_query_units(
+                    policy,
+                    &query,
+                    &mut reuse,
+                    &execution,
+                    SeedPartition::seed,
+                    &mut UnitAttempt::default(),
+                );
+                assert_eq!(whole.rows.len(), 1, "{gap_path} {limit}");
+                if limit == 1 {
+                    assert!(whole.gap_receipt.is_unknown());
+                    assert!(matches!(sliced, Err(WidenReason::MergedLimitReached)));
+                } else {
+                    let mut sliced = sliced.expect("below-limit direct seed is sliceable");
+                    assert_eq!(
+                        whole.gap_receipt, sliced.merged.gap_receipt,
+                        "{gap_path} {limit}"
+                    );
+                    assert!(matches!(&sliced.merged.gap_receipt,
+                        brokk_bifrost_rql_api::GapReceipt::Gap(brokk_bifrost_rql_api::GapAttribution::FilesWithCauses { causes, .. })
+                        if causes.contains(brokk_bifrost_rql_api::structural::results::GapCause::Unclassified)));
+                    assert!(
+                        whole.gap_receipt.file_paths().is_some_and(|paths| paths
+                            .paths()
+                            .iter()
+                            .any(|path| path.as_str() == gap_path)),
+                        "{whole:?}"
+                    );
+                    sliced.merged.apply_result_limit(1);
+                    assert!(sliced.merged.gap_receipt.is_unknown());
+                }
+            }
+        }
+    }
+
+    #[test]
     #[hardwon("#15246: a refused exclusion file discarded another file's certified policy unit")]
     fn sliced_except_keeps_clean_file_when_another_source_is_refused() {
         assert_sliced_except_keeps_clean_file(
@@ -4248,7 +4957,7 @@ mod field_slot_verification_tests {
             &format!("fn skip() {{ let {} = 0; }}\n", "x".repeat(20_000)),
             r#"(except (language rust (function :name "keep"))
                        (language rust (function :name "skip")))"#,
-            brokk_bifrost_rql::CodeQueryDiagnosticCode::SourceAdmissionRefused,
+            brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::SourceAdmissionRefused,
             1,
         );
     }
@@ -4265,7 +4974,7 @@ mod field_slot_verification_tests {
             r#"(except (except (language python (class :name "Keep"))
                                (language python (class :name "Skip1")))
                        (language python (class :name "Skip2")))"#,
-            brokk_bifrost_rql::CodeQueryDiagnosticCode::SourceAdmissionRefused,
+            brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::SourceAdmissionRefused,
             1,
         );
     }
@@ -4281,7 +4990,7 @@ mod field_slot_verification_tests {
             "fn skip( {\n",
             r#"(except (file-of (language rust (function :name "keep")))
                        (file-of (language rust (function :name "skip"))))"#,
-            brokk_bifrost_rql::CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete,
+            brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete,
             2,
         );
     }
@@ -4294,7 +5003,7 @@ mod field_slot_verification_tests {
         gap_path: &str,
         gap_source: &str,
         source: &str,
-        gap_code: brokk_bifrost_rql::CodeQueryDiagnosticCode,
+        gap_code: brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode,
         expected_units: u64,
     ) {
         let fixture = InlineTestProject::with_language(language)
@@ -4332,7 +5041,7 @@ mod field_slot_verification_tests {
             },
         );
         let limits = CodeQueryExecutionLimits::default();
-        let whole = brokk_bifrost_rql::structural::execute_code_query_detailed(
+        let whole = brokk_bifrost_rql::structural::search::execute_code_query_detailed(
             workspace.analyzer(),
             &query,
             limits,
@@ -4361,6 +5070,7 @@ mod field_slot_verification_tests {
             depth_opt_in: false,
             workspace_files: &files,
             subject_batch: None,
+            barrier_out_at_sinks: false,
             guard_identity: None,
         };
         let mut reuse = UnitReuse::new(policy, &context, &budget, &flow);
@@ -4442,6 +5152,7 @@ mod field_slot_verification_tests {
                 depth_opt_in: false,
                 workspace_files: &files,
                 subject_batch: None,
+                barrier_out_at_sinks: false,
                 guard_identity: None,
             };
             let mut reuse = UnitReuse::new(policy, context, &budget, &flow);
@@ -4502,7 +5213,7 @@ mod field_slot_verification_tests {
         assert!(matches!(widened, Err(WidenReason::PlanCrossesSeeds)));
         assert_eq!(refused.total, 0, "{refused:?}");
         assert_eq!(refused.reused, 0, "{refused:?}");
-        let whole = brokk_bifrost_rql::structural::execute_code_query_detailed(
+        let whole = brokk_bifrost_rql::structural::search::execute_code_query_detailed(
             head.analyzer(),
             &query,
             limits,
@@ -4510,7 +5221,7 @@ mod field_slot_verification_tests {
         );
         assert_eq!(whole.evidence.len(), 2, "{whole:#?}");
         assert!(whole.result.diagnostics.iter().any(|gap| {
-            gap.code() == brokk_bifrost_rql::CodeQueryDiagnosticCode::SourceAdmissionRefused
+            gap.code() == brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::SourceAdmissionRefused
         }));
     }
 
@@ -4527,7 +5238,10 @@ mod field_slot_verification_tests {
             SuffixFilter,
         }
         for (matching_file, sibling_file, expect_kept, shape, expect_widen) in [
-            ("src\\keep.rs", None, false, CaseShape::Direct, false),
+            // #14723 preserves the native Unix backslash during live-OID
+            // resolution. This source is now admitted to analyzed_files(), so
+            // #15246's nonportable-workspace guard intentionally widens it.
+            ("src\\keep.rs", None, false, CaseShape::Direct, true),
             (
                 "src/keep.rs",
                 Some("other\\unrelated.rs"),
@@ -4542,11 +5256,15 @@ mod field_slot_verification_tests {
                 CaseShape::Direct,
                 false,
             ),
-            ("src\\keep.rs", None, true, CaseShape::Nested, true),
+            // #14723 also admits this native row inside the nested difference.
+            // #15246 intentionally propagates its global withholding to the root.
+            ("src\\keep.rs", None, false, CaseShape::Nested, true),
+            // The admitted native row reaches the difference before the suffix
+            // filter, so the same #14723/#15246 global withholding applies.
             (
                 "src/keep.rs",
                 Some("other\\drop.rs"),
-                true,
+                false,
                 CaseShape::SuffixFilter,
                 true,
             ),
@@ -4604,7 +5322,7 @@ mod field_slot_verification_tests {
             let policy = registry.policies().next().unwrap();
             let query = CodeQuery::from_sexp(&source).unwrap();
             let limits = CodeQueryExecutionLimits::default();
-            let whole = brokk_bifrost_rql::structural::execute_code_query_detailed(
+            let whole = brokk_bifrost_rql::structural::search::execute_code_query_detailed(
                 workspace.analyzer(),
                 &query,
                 limits,
@@ -4619,10 +5337,15 @@ mod field_slot_verification_tests {
 
             if sibling_file == Some("src\\keep.rs") {
                 let portable =
-                    brokk_bifrost_rql::structural::UnitRowEvidence::project(&whole.evidence[0]);
+                    brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowEvidence::project(
+                        &whole.evidence[0],
+                    );
                 let mut native = whole.evidence[0].clone();
                 native.file = ProjectFile::new(fixture.root(), "src\\keep.rs");
-                let native = brokk_bifrost_rql::structural::UnitRowEvidence::project(&native);
+                let native =
+                    brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowEvidence::project(
+                        &native,
+                    );
                 assert_eq!(native.rel_path, portable.rel_path);
                 assert!(native.nonportable_native_path);
                 assert!(!portable.nonportable_native_path);
@@ -4677,6 +5400,7 @@ mod field_slot_verification_tests {
                 depth_opt_in: false,
                 workspace_files: &files,
                 subject_batch: None,
+                barrier_out_at_sinks: false,
                 guard_identity: None,
             };
             let mut reuse = UnitReuse::new(policy, &context, &budget, &flow);
@@ -4777,7 +5501,7 @@ mod field_slot_verification_tests {
         assert!(!first.truncated);
         assert_eq!(
             first.depth_bound_status,
-            Some(brokk_bifrost_rql::DepthBoundStatus::NotReached)
+            Some(brokk_bifrost_rql_api::structural::results::DepthBoundStatus::NotReached)
         );
         let execution = UnitQueryExecution {
             memory_budget:
@@ -4788,6 +5512,7 @@ mod field_slot_verification_tests {
             cancellation: None,
             limits,
             depth_opt_in: true,
+            barrier_out_at_sinks: false,
             workspace_files: &files,
             subject_batch: None,
             guard_identity: None,
@@ -4807,12 +5532,12 @@ mod field_slot_verification_tests {
         assert_eq!(attempt.total, 3);
         assert_eq!(
             sliced.merged.depth_bound_status,
-            Some(brokk_bifrost_rql::DepthBoundStatus::Unknown)
+            Some(brokk_bifrost_rql_api::structural::results::DepthBoundStatus::Unknown)
         );
         assert!(sliced.merged.truncated);
         assert_ne!(
             sliced.merged.completion(),
-            brokk_bifrost_rql::CodeQueryCompletion::Complete
+            brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
         );
         assert!(
             sliced
@@ -4820,7 +5545,7 @@ mod field_slot_verification_tests {
                 .diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.code
-                    == brokk_bifrost_rql::CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                    == brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::ExecutionBudgetExhausted
                     && diagnostic.message.contains("skipped 2 units"))
         );
         let staged = reuse.take_staged();
@@ -4896,6 +5621,7 @@ mod field_slot_verification_tests {
             cancellation: None,
             limits,
             depth_opt_in: false,
+            barrier_out_at_sinks: false,
             workspace_files: &files,
             subject_batch: None,
             guard_identity: None,
@@ -4917,7 +5643,7 @@ mod field_slot_verification_tests {
         assert!(sliced.merged.truncated);
         assert_ne!(
             sliced.merged.completion(),
-            brokk_bifrost_rql::CodeQueryCompletion::Complete
+            brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
         );
         assert!(
             sliced
@@ -4925,7 +5651,7 @@ mod field_slot_verification_tests {
                 .diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.code
-                    == brokk_bifrost_rql::CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                    == brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::ExecutionBudgetExhausted
                     && diagnostic.message.contains("skipped 2 units"))
         );
         let staged = reuse.take_staged();
@@ -5035,6 +5761,8 @@ mod field_slot_verification_tests {
                     );
                 }
                 PolicyUnitProduct::AssertFile(AssertFileProduct {
+                    gap_sites: Default::default(),
+                    gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                     memory_budget_refused: false,
                     retention: crate::units::AssertFileRetention::None,
                     findings: Vec::new(),
@@ -5150,17 +5878,18 @@ mod field_slot_verification_tests {
             "one head field-slot build across policies"
         );
         let evaluation_cache =
-            brokk_bifrost_rql::structural::search::CodeQueryRootAllotment::from_execution_limits(
+            brokk_bifrost_rql_api::structural::search::root_allotment::CodeQueryRootAllotment::from_execution_limits(
                 &budget.query_limits(),
             )
             .summary_state(&head, &flow.type_flow_summaries())
             .field_slot_indexes();
-        let provider = WorkspaceIcfgProvider::new(&head);
+        let provider =
+            WorkspaceIcfgProvider::with_semantic_model_input(&head, SemanticModelInput::ModelFree);
         let evaluation = FieldSlotIndex::acquire(
             &head,
             type_flow_adapter(Language::Python).unwrap(),
             provider.behavior_identity(),
-            None,
+            SemanticModelInput::ModelFree,
             &evaluation_cache,
             flow.value_flow_cache(),
             &mut reuse.answers.allotment.semantic_budget(),
@@ -5219,6 +5948,165 @@ mod field_slot_verification_tests {
                 "both Class and Whole answers must see the new store"
             );
         }
+    }
+
+    #[test]
+    fn discovery_replays_do_not_exhaust_scan_budget() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::{
+            FactSubject, LookupKind, LookupQuestion, WorkspaceFactFamily,
+        };
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use std::collections::BTreeSet;
+
+        let fixture = InlineTestProject::with_language(Language::TypeScript)
+            .with_git()
+            .file("shared.ts", "export function helper() {}\n")
+            .file(
+                "a.ts",
+                "import { helper } from './shared';\nexport function a() { helper(); }\n",
+            )
+            .file(
+                "b.ts",
+                "import { helper } from './shared';\nexport function b() { helper(); }\n",
+            )
+            .file(
+                "c.ts",
+                "import { helper } from './shared';\nexport function c() { helper(); }\n",
+            )
+            .file("other.ts", "export const other = 1;\n")
+            .build();
+        let languages = BTreeSet::from([Language::TypeScript]);
+        let base = WorkspaceAnalyzer::build_persisted_for_languages(
+            Arc::new(FilesystemProject::new(fixture.root()).unwrap()),
+            AnalyzerConfig::default(),
+            &languages,
+        )
+        .unwrap();
+        let base_snapshot = workspace_snapshot(&base).unwrap();
+        let base_changed = ChangedFacts::between(&base, &base);
+        let base_inputs = WorkspaceUnitInputs::of(&base, None, None);
+        let registry = crate::test_support::registry_with_policy(
+            "test:discovery-replay-budget",
+            r#"(policy :id "test.discovery-replay-budget" :name "Discovery replay budget" :message "Call"
+                :severity warning :analysis (analysis :type match
+                  :selector (rql (language typescript (function)))))"#,
+            "replay budget",
+        );
+        let policy = registry.policies().next().unwrap();
+        let mut persisted = PersistedPolicyUnitStore::new(Arc::clone(base.store().unwrap()));
+        let mut unit_keys = Vec::new();
+        for (rel_path, fn_name) in [("a.ts", "a"), ("b.ts", "b"), ("c.ts", "c")] {
+            let (language, family) = match rel_path {
+                "a.ts" => (
+                    Language::Python,
+                    WorkspaceFactFamily::UnitDependencyDiscoveryEvidence,
+                ),
+                "b.ts" => (
+                    Language::Java,
+                    WorkspaceFactFamily::UnitDependencyDiscoveryEvidence,
+                ),
+                _ => (
+                    Language::Rust,
+                    WorkspaceFactFamily::DependencyDiscoveryEvidence,
+                ),
+            };
+            let discovery_read = ReadKey::Lookup {
+                kind: LookupKind::WorkspaceFact,
+                question: LookupQuestion::WorkspaceFact {
+                    family,
+                    language,
+                    subject: FactSubject::Whole,
+                },
+                digest:
+                    brokk_bifrost_analysis::analyzer::semantic_model::dependency_boundary_digest(
+                        None,
+                    ),
+            };
+            let key = base_inputs.unit_key(
+                policy,
+                UnitPartition::AssertFile {
+                    language: Language::TypeScript,
+                    rel_path: rel_path.into(),
+                    blob: base_changed
+                        .head_blob(Language::TypeScript, rel_path)
+                        .unwrap(),
+                    subjects: StableDigest::sha256(fn_name.as_bytes()),
+                },
+            );
+            persisted.publish(PolicyUnit::new(
+                key.clone(),
+                Some(brokk_bifrost_analysis::gitblob::ParseVariant::Empty),
+                PolicyUnitProduct::AssertFile(AssertFileProduct {
+                    gap_sites: Default::default(),
+                    gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
+                    memory_budget_refused: false,
+                    retention: crate::units::AssertFileRetention::None,
+                    findings: Vec::new(),
+                    unconcluded: Vec::new(),
+                    row_completions: Vec::new(),
+                    diagnostics: Vec::new(),
+                    work: Default::default(),
+                }),
+                vec![discovery_read],
+                BudgetMode::Exhaustive,
+                vec![base_snapshot],
+            ));
+            unit_keys.push(key);
+        }
+        assert_eq!(persisted.flush().unwrap(), 3);
+        drop(persisted);
+
+        std::fs::write(fixture.root().join("other.ts"), "export const other = 2;\n").unwrap();
+        fixture.commit("edit other.ts");
+
+        let query_limits = CodeQueryExecutionLimits {
+            max_scanned_files: 2,
+            ..Default::default()
+        };
+        let policy_budget = PolicyBudget::builder()
+            .with_query_limits(query_limits)
+            .unwrap()
+            .build()
+            .unwrap();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+
+        let retention = RetentionBudget::for_test_capacity(64 << 20);
+        let head = WorkspaceAnalyzer::build_persisted_for_languages_with_budget(
+            Arc::new(FilesystemProject::new(fixture.root()).unwrap()),
+            AnalyzerConfig::default(),
+            &languages,
+            &retention,
+        )
+        .unwrap();
+        let changed = ChangedFacts::between(&base, &head);
+        let inputs = WorkspaceUnitInputs::of(&head, None, None);
+        let head_snapshot = workspace_snapshot(&head).unwrap();
+        let store = Mutex::new(PersistedPolicyUnitStore::new(Arc::clone(
+            head.store().unwrap(),
+        )));
+        let context = PolicyIncrementalContext::new(
+            &store,
+            &head,
+            &changed,
+            inputs,
+            IncrementalBaseState::Evaluated,
+            UnitSnapshots {
+                base: base_snapshot,
+                head: head_snapshot,
+            },
+        );
+        let mut reuse = UnitReuse::new(policy, &context, &policy_budget, &flow);
+        reuse.prefetch(&unit_keys, None).unwrap();
+        for key in &unit_keys {
+            assert!(
+                reuse
+                    .published(key)
+                    .expect("discovery replay must fit the scan budget")
+                    .is_some()
+            );
+        }
+        assert_eq!(reuse.memo.charged_replays(), 0);
+        assert_eq!(reuse.memo.lookups_replayed(), 3);
     }
 
     #[test]
@@ -5319,6 +6207,8 @@ mod field_slot_verification_tests {
                 key.clone(),
                 Some(brokk_bifrost_analysis::gitblob::ParseVariant::Empty),
                 PolicyUnitProduct::AssertFile(AssertFileProduct {
+                    gap_sites: Default::default(),
+                    gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                     memory_budget_refused: false,
                     retention: crate::units::AssertFileRetention::None,
                     findings: Vec::new(),
@@ -5535,6 +6425,8 @@ mod field_slot_verification_tests {
         );
         let empty_product = || {
             PolicyUnitProduct::AssertFile(AssertFileProduct {
+                gap_sites: Default::default(),
+                gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                 memory_budget_refused: false,
                 retention: crate::units::AssertFileRetention::None,
                 findings: Vec::new(),
@@ -5854,6 +6746,7 @@ mod materialization_cause_tests {
             .file("app.rs", "pub fn value() -> i32 { 1 }")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let analyzer = workspace.analyzer();
         let file = project.file("app.rs");
         for cancelled in [true, false] {
@@ -5964,7 +6857,7 @@ mod cancellation_tests;
     "#15414: full, empty and distinct endpoint demands cannot replay each other's binding units"
 )]
 fn control_reaches_partitions_isolate_demand_and_ignore_other_files() {
-    use brokk_bifrost_rql::structural::search::ControlReachesDemand;
+    use brokk_bifrost_rql_api::structural::search::control_demand::ControlReachesDemand;
 
     let memory = ExecutionMemoryBudget::unlimited();
     let partition = |demand: Option<&ControlReachesDemand>| {

@@ -130,8 +130,9 @@ pub(in crate::analyzer::store) fn macro_repetition_operator(
     }
 }
 
-/// Exact physical rows and UTF-8 string payload for this extension, including
-/// its marker. Read validation and publication use the same accounting.
+/// Logical item-family rows and UTF-8 string payload, including the item and
+/// census markers. Read validation and publication use the same accounting;
+/// the combined Rust extension cost accounts for their shared physical row.
 #[doc(hidden)]
 pub fn rust_item_source_cost(
     items: &RustItemSourceFacts,
@@ -281,24 +282,6 @@ pub fn insert_rust_item_source_facts_tx(
         return Ok(());
     }
     let item_facts = &facts.rust_items;
-    let (logical_rows, payload_bytes) = rust_item_source_cost(item_facts, &facts.rust_types);
-    check_cancelled(cancellation)?;
-    tx.execute(
-        "INSERT INTO source_rust_item_manifests(
-           blob_id, facts_version, macro_facts_version, logical_rows, payload_bytes,
-           type_forms_version, macro_contexts_version
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            blob_id,
-            RUST_ITEM_SOURCE_FACTS_VERSION,
-            RUST_MACRO_FACTS_VERSION,
-            usize_to_i64(logical_rows)?,
-            usize_to_i64(payload_bytes)?,
-            RUST_TYPE_FORMS_VERSION,
-            RUST_MACRO_CONTEXTS_VERSION,
-        ],
-    )?;
-
     let mut syntax = Vec::new();
     // Most occurrence ids below are either looked up in the arena for their
     // inline span or are foreign keys to rows whose ids were. The rest are
@@ -391,10 +374,10 @@ pub fn insert_rust_item_source_facts_tx(
     }
     super::insert_rows(
         tx,
-        "INSERT INTO source_rust_impl_items(
-           blob_id, declaration_id, context_occurrence_id, trait_type_occurrence_id, negation_occurrence_id, target_type_occurrence_id, body_occurrence_id, body_start_byte, body_end_byte, negation_start_byte, negation_end_byte
+        "INSERT INTO source_rust_items(
+           blob_id, item_kind, declaration_id, context_occurrence_id, trait_type_occurrence_id, negation_occurrence_id, target_type_occurrence_id, body_occurrence_id, body_start_byte, body_end_byte, negation_start_byte, negation_end_byte
          ) VALUES",
-        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "(?, 'impl', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &impls,
         cancellation,
     )?;
@@ -437,11 +420,6 @@ pub fn insert_rust_item_source_facts_tx(
             }),
         ));
     }
-    tx.execute(
-        "INSERT INTO source_rust_impl_census_files(blob_id, census_version, impl_count, boundary_count, arguments_version)
-         VALUES(?1, 1, ?2, ?3, 1)",
-        params![blob_id, written_impls, usize_to_i64(boundaries.len())?],
-    )?;
     super::insert_rows(
         tx,
         "INSERT INTO source_rust_impl_census_boundaries(
@@ -525,10 +503,10 @@ pub fn insert_rust_item_source_facts_tx(
     }
     super::insert_rows(
         tx,
-        "INSERT INTO source_rust_trait_items(
-           blob_id, declaration_id, context_occurrence_id, body_occurrence_id, body_start_byte, body_end_byte
+        "INSERT INTO source_rust_items(
+           blob_id, item_kind, declaration_id, context_occurrence_id, body_occurrence_id, body_start_byte, body_end_byte
          ) VALUES",
-        "(?, ?, ?, ?, ?, ?)",
+        "(?, 'trait', ?, ?, ?, ?, ?)",
         &traits,
         cancellation,
     )?;
@@ -545,10 +523,10 @@ pub fn insert_rust_item_source_facts_tx(
     }
     super::insert_rows(
         tx,
-        "INSERT INTO source_rust_alias_items(
-           blob_id, declaration_id, context_occurrence_id, target_type_occurrence_id
+        "INSERT INTO source_rust_items(
+           blob_id, item_kind, declaration_id, context_occurrence_id, target_type_occurrence_id
          ) VALUES",
-        "(?, ?, ?, ?)",
+        "(?, 'alias', ?, ?, ?)",
         &aliases,
         cancellation,
     )?;
@@ -574,10 +552,10 @@ pub fn insert_rust_item_source_facts_tx(
     }
     super::insert_rows(
         tx,
-        "INSERT INTO source_rust_callable_items(
-           blob_id, declaration_id, context_occurrence_id, parameters_occurrence_id, return_type_occurrence_id, parameters_start_byte, parameters_end_byte
+        "INSERT INTO source_rust_items(
+           blob_id, item_kind, declaration_id, context_occurrence_id, parameters_occurrence_id, return_type_occurrence_id, parameters_start_byte, parameters_end_byte
          ) VALUES",
-        "(?, ?, ?, ?, ?, ?, ?)",
+        "(?, 'callable', ?, ?, ?, ?, ?, ?)",
         &callables,
         cancellation,
     )?;
@@ -594,10 +572,10 @@ pub fn insert_rust_item_source_facts_tx(
     }
     super::insert_rows(
         tx,
-        "INSERT INTO source_rust_value_items(
-           blob_id, declaration_id, context_occurrence_id, declared_type_occurrence_id
+        "INSERT INTO source_rust_items(
+           blob_id, item_kind, declaration_id, context_occurrence_id, declared_type_occurrence_id
          ) VALUES",
-        "(?, ?, ?, ?)",
+        "(?, 'value', ?, ?, ?)",
         &values,
         cancellation,
     )?;
@@ -1216,11 +1194,18 @@ pub fn read_rust_macro_argument_attributes(
     keep_going: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<brokk_bifrost_core::analyzer::rust_facts::RustMacroAttributeSourceFact>>> {
     use super::super::StoreError;
+    use brokk_bifrost_core::analyzer::carried_context::{
+        RustProducerDimension, charge_rust_producer_work,
+    };
     use brokk_bifrost_core::analyzer::rust_facts::RustMacroAttributeSourceFact;
     let (first, last) = boundaries.into_inner();
     let mut attributes = Vec::new();
     let mut by_id = std::collections::BTreeMap::new();
     let mut statement = conn.prepare_cached("SELECT id, from_cfg_attr, boundary_ordinal FROM source_rust_macro_attributes WHERE blob_id=?1 AND boundary_ordinal BETWEEN ?2 AND ?3 ORDER BY ordinal")?;
+    assert!(
+        charge_rust_producer_work(RustProducerDimension::InventoryStatements, 1),
+        "Rust producer accounting is observational"
+    );
     let mut rows = statement.query(params![blob_id, first, last])?;
     while let Some(row) = rows.next()? {
         if !keep_going() {
@@ -1236,6 +1221,10 @@ pub fn read_rust_macro_argument_attributes(
         });
     }
     let mut statement = conn.prepare_cached("SELECT a.id, p.segment FROM source_rust_macro_attributes a JOIN source_rust_macro_attribute_paths p ON p.attribute_id=a.id WHERE a.blob_id=?1 AND a.boundary_ordinal BETWEEN ?2 AND ?3 ORDER BY a.ordinal, p.ordinal")?;
+    assert!(
+        charge_rust_producer_work(RustProducerDimension::InventoryStatements, 1),
+        "Rust producer accounting is observational"
+    );
     let mut rows = statement.query(params![blob_id, first, last])?;
     while let Some(row) = rows.next()? {
         if !keep_going() {
@@ -1246,6 +1235,10 @@ pub fn read_rust_macro_argument_attributes(
             .push(row.get(1)?);
     }
     let mut statement = conn.prepare_cached("SELECT a.id, k.kind, k.name FROM source_rust_macro_attributes a JOIN source_rust_macro_argument_keys k ON k.attribute_id=a.id WHERE a.blob_id=?1 AND a.boundary_ordinal BETWEEN ?2 AND ?3 ORDER BY a.ordinal, k.ordinal")?;
+    assert!(
+        charge_rust_producer_work(RustProducerDimension::InventoryStatements, 1),
+        "Rust producer accounting is observational"
+    );
     let mut rows = statement.query(params![blob_id, first, last])?;
     while let Some(row) = rows.next()? {
         if !keep_going() {

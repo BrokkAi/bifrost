@@ -126,14 +126,14 @@ fn a_head_only_widening_reason_does_not_describe_the_base() {
     let id = PolicyId::new("test.head-only-widening").expect("policy id");
     let head =
         PolicyIncrementalReview::evaluated_in_full([id.clone()], WidenReason::UnitNotExhaustive);
-    let base = PolicyIncrementalReview {
-        base: IncrementalBaseState::Evaluated,
-        policies: vec![PolicyIncrementalRun {
+    let base = PolicyIncrementalReview::new(
+        IncrementalBaseState::Evaluated,
+        vec![PolicyIncrementalRun {
             mode: IncrementalMode::Sliced,
             widen_reason: None,
             ..PolicyIncrementalRun::evaluated_in_full(id, WidenReason::WholePolicyFamily)
         }],
-    };
+    );
     let combined = head.with_base_runs(&base);
     let run = combined.policies().first().expect("policy run");
     assert_eq!(run.widen_reason, Some(WidenReason::UnitNotExhaustive));

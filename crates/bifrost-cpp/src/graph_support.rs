@@ -1,7 +1,7 @@
 //! The analyzer-resident products C++'s language logic resolves through.
 //!
-//! `CppAnalyzer` owns five moka caches, three `Arc<OnceLock<..>>` cells and one
-//! `PoolSafeMemo`; every one of them stays in `brokk-bifrost-analysis` because
+//! `CppAnalyzer` owns budgeted caches and cells; they stay in
+//! `brokk-bifrost-analysis` because
 //! `IAnalyzer::update`/`update_all` rebuild the analyzer wholesale through
 //! `Self::from_inner`. What crosses the crate line is the *decision* that fills
 //! each cell -- the builders in [`crate::hierarchy`], [`crate::identity`] and
@@ -16,7 +16,7 @@
 //!
 //! The visible-type table remains analyzer-owned:
 //!
-//! * [`CppSource::visible_type_units`] is the moka-cached include-closure
+//! * [`CppSource::visible_type_units`] is the cached include-closure
 //!   class table. Its *builder* is [`crate::hierarchy::build_cpp_visible_type_units`];
 //!   the cell and its `test-support` build counter stay analyzer-side, so this
 //!   accessor is the only way the reconciler reaches a warm table.
@@ -166,11 +166,16 @@ pub trait CppSource:
 
     /// The workspace-wide `#include` resolution table, built once per analyzer
     /// generation from [`IncludeTargetIndex::build`].
-    fn include_target_index(&self) -> std::sync::Arc<IncludeTargetIndex>;
+    fn include_target_index(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<IncludeTargetIndex>>;
 
     /// Every class-like or alias declaration reachable from `file` through its
     /// `#include` closure, memoized per file. See this module's note.
-    fn visible_type_units(&self, file: &ProjectFile) -> Arc<Vec<CodeUnit>>;
+    fn visible_type_units(
+        &self,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>;
 
     /// [`Self::visible_type_units`] under a caller's deadline.
     ///
@@ -188,7 +193,7 @@ pub trait CppSource:
         &self,
         file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
-    ) -> Option<Arc<Vec<CodeUnit>>>;
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>>;
 
     /// The per-file structured using index (ordinary using declarations and
     /// using-directives with their guard environments), memoized per file.
@@ -203,7 +208,7 @@ pub trait CppSource:
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<SourceUsingIndex>;
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<SourceUsingIndex>>;
 
     /// The indexed source of `file` (`TreeSitterAnalyzer::file_source`).
     fn file_source(&self, file: &ProjectFile) -> Option<String>;
@@ -261,7 +266,7 @@ pub trait CppSource:
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<CppRecoveredExportClassIndex>;
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<CppRecoveredExportClassIndex>>;
 
     /// The namespaces C++ parse recovery dropped from `file`'s tree, resolved
     /// once per file.
@@ -275,7 +280,7 @@ pub trait CppSource:
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<OrphanedNamespaceScopeIndex>;
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<OrphanedNamespaceScopeIndex>>;
 
     /// The memoized answer of
     /// [`crate::graph::resolver::cpp_class_declaration_strength`] for one

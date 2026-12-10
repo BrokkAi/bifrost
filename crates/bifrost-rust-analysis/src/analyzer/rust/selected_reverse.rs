@@ -1,6 +1,11 @@
 //! Selected Rust caller queries with demand-driven resolution and exact proofs.
 
 use crate::analyzer::rust::RustAnalyzer;
+use brokk_bifrost_analysis::analyzer::operation::{
+    RustSelectedOperation, RustSelectedOperationExt,
+};
+#[cfg(test)]
+use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
 
 use crate::analyzer::rust::selected_projection::RustSelectedReferenceFile;
 
@@ -8,7 +13,7 @@ use crate::analyzer::rust::selected_projection::rust_selected_usage_kind;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse_nomination::ReverseCandidateSet as RustReverseCandidateSet;
 
@@ -16,12 +21,10 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::RustReverseRequest;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
-
 #[cfg(test)]
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
+use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
@@ -30,8 +33,6 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse:
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::SelectedRustReverseQueries;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::SelectedRustTargetReferences;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::confirm_rust_reverse_references;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 
@@ -91,10 +92,16 @@ pub enum RustSelectedReverseOutcome<T> {
 pub struct RustSelectedReverseWork {
     pub(crate) targets: Vec<(
         CodeUnit,
-        brokk_bifrost_analysis::analyzer::resolution::fact_resolution::FactReverseResolutionMetrics,
+        brokk_bifrost_resolution::resolution::fact_resolution::FactReverseResolutionMetrics,
     )>,
     pub(crate) definition_mount_reads: usize,
     pub(crate) classification_sources: Vec<ProjectFile>,
+}
+
+#[derive(Debug)]
+pub enum RustReverseStop {
+    Cancelled,
+    Unavailable(String),
 }
 
 pub trait RustSelectedReverseQueries {
@@ -126,13 +133,12 @@ pub trait RustSelectedReverseQueries {
         )>,
     >;
     /// Query one frontier batch with the sets `candidate_sets` returned for
-    /// these targets. None is an operational stop, whose typed reason is
-    /// retained by the enclosing selected operation.
+    /// these targets, preserving cancellation and unavailable reasons.
     fn inverse_for_candidates(
         &mut self,
         targets: &[CodeUnit],
         candidates: &[RustReverseCandidateSet],
-    ) -> Result<Option<Vec<EdgeDerivationResult>>>;
+    ) -> Result<std::result::Result<Vec<EdgeDerivationResult>, RustReverseStop>>;
 
     /// Enumerate and query one frontier batch, for a caller that holds no
     /// prepared sets: each target's set is enumerated once, here.
@@ -140,7 +146,7 @@ pub trait RustSelectedReverseQueries {
         let Some(candidates) = self.candidate_sets(targets)? else {
             return Ok(None);
         };
-        self.inverse_for_candidates(targets, &candidates)
+        Ok(self.inverse_for_candidates(targets, &candidates)?.ok())
     }
 
     #[cfg(test)]
@@ -266,20 +272,24 @@ impl RustSelectedReverseQueries for RustReverseProjection<'_, '_> {
         &mut self,
         targets: &[CodeUnit],
         candidates: &[RustReverseCandidateSet],
-    ) -> Result<Option<Vec<EdgeDerivationResult>>> {
+    ) -> Result<std::result::Result<Vec<EdgeDerivationResult>, RustReverseStop>> {
         let answers =
             match self
                 .queries
                 .references_to(targets, candidates, RustReverseRequest::References)?
             {
                 SelectedRustReverseBatchOutcome::Ready(answers) => answers,
-                SelectedRustReverseBatchOutcome::Unavailable(_)
-                | SelectedRustReverseBatchOutcome::Cancelled => return Ok(None),
+                SelectedRustReverseBatchOutcome::Unavailable(reason) => {
+                    return Ok(Err(RustReverseStop::Unavailable(format!("{reason:?}"))));
+                }
+                SelectedRustReverseBatchOutcome::Cancelled => {
+                    return Ok(Err(RustReverseStop::Cancelled));
+                }
             };
         let mut results = Vec::with_capacity(answers.len());
         for answer in answers {
             if self.cancellation.is_cancelled() {
-                return Ok(None);
+                return Ok(Err(RustReverseStop::Cancelled));
             }
             results.push(self.project(answer)?);
         }
@@ -287,7 +297,7 @@ impl RustSelectedReverseQueries for RustReverseProjection<'_, '_> {
         // structural snapshots and interval indexes. Adaptive callers retain
         // projected edges, not the classifiers of previous frontiers.
         self.files = HashMap::default();
-        Ok(Some(results))
+        Ok(Ok(results))
     }
 }
 
@@ -299,9 +309,7 @@ impl RustReverseProjection<'_, '_> {
     fn project_references(
         &mut self,
         answer: SelectedRustTargetReferences,
-        mut retain_reference: impl FnMut(
-            brokk_bifrost_analysis::analyzer::resolution::model::SemanticId,
-        ),
+        mut retain_reference: impl FnMut(brokk_bifrost_resolution::resolution::model::SemanticId),
     ) -> Result<EdgeDerivationResult> {
         #[cfg(test)]
         self.work
@@ -337,10 +345,14 @@ impl RustReverseProjection<'_, '_> {
                     .cloned()
                     .map(EdgeIncompleteReason::InverseIndexOpenSite),
             );
+            if completion_reasons.iter().any(|reason| matches!(reason, crate::analyzer::resolution::ResolutionIncompleteReason::RustUnownedReverseCaller(_))) {
+                reasons.push(EdgeIncompleteReason::RustUnownedReverseCaller);
+            }
             let has_non_inactive_cfg_reason = completion_reasons.iter().any(|reason| {
                 !matches!(
                     reason,
                     crate::analyzer::resolution::ResolutionIncompleteReason::InactiveCfgTarget(_)
+                    | crate::analyzer::resolution::ResolutionIncompleteReason::RustUnownedReverseCaller(_)
                 )
             });
             if has_non_inactive_cfg_reason {
@@ -487,9 +499,10 @@ pub fn with_rust_selected_reverse_queries<T>(
     with_rust_selected_reverse_reference_admission(
         rust,
         None,
+        None,
         cancellation,
         |operation, root, locators| {
-            confirm_rust_reverse_references(operation, root, locators, cancellation)
+            operation.confirm_rust_reverse_references(root, locators, cancellation)
         },
         run,
     )
@@ -500,15 +513,17 @@ pub fn with_rust_selected_reverse_queries<T>(
 pub(crate) fn with_rust_selected_reverse_queries_in_files<T>(
     rust: &RustAnalyzer,
     admitted_files: &HashSet<ProjectFile>,
+    advisory_admitted: Option<&HashSet<ProjectFile>>,
     cancellation: &CancellationToken,
     run: impl FnOnce(&mut dyn RustSelectedReverseQueries) -> Result<T>,
 ) -> RustSelectedReverseOutcome<T> {
     with_rust_selected_reverse_reference_admission(
         rust,
         Some(admitted_files),
+        advisory_admitted,
         cancellation,
         |operation, root, locators| {
-            confirm_rust_reverse_references(operation, root, locators, cancellation)
+            operation.confirm_rust_reverse_references(root, locators, cancellation)
         },
         run,
     )
@@ -517,11 +532,12 @@ pub(crate) fn with_rust_selected_reverse_queries_in_files<T>(
 fn with_rust_selected_reverse_reference_admission<T>(
     rust: &RustAnalyzer,
     admitted_files: Option<&HashSet<ProjectFile>>,
+    advisory_admitted: Option<&HashSet<ProjectFile>>,
     cancellation: &CancellationToken,
-    confirm: impl for<'confirm_store, 'confirm_input> Fn(
-        &mut SelectedResolutionOperation<'confirm_store, 'confirm_input>,
+    confirm: impl for<'confirm_input> Fn(
+        &mut dyn RustSelectedOperation<'confirm_input>,
         &std::path::Path,
-        &[&brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator],
+        &[&brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator],
     ) -> Result<RustReverseConfirmation>
     + Sync,
     run: impl FnOnce(&mut dyn RustSelectedReverseQueries) -> Result<T>,
@@ -558,16 +574,23 @@ fn with_rust_selected_reverse_reference_admission<T>(
     let operation = match rust
         .inner
         .analyzer_store()
-        .open_selected_resolution_operation(input, cancellation)
+        .open_selected_operation(input, cancellation)
     {
-        Ok(SelectedResolutionOperationOpenOutcome::Ready(operation)) => *operation,
-        Ok(SelectedResolutionOperationOpenOutcome::Unavailable(reason)) => {
+        Ok(SelectedOperationOpenOutcome::Ready(mut operation)) => {
+            // The receipt-verified retained macro frontier, as native points use it.
+            operation.install_macro_frontier_reads(Box::new(
+                rust as &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+            ));
+            operation.share_macro_frontier_reads_with_workers();
+            operation
+        }
+        Ok(SelectedOperationOpenOutcome::Unavailable(reason)) => {
             return RustSelectedReverseOutcome::Unavailable(format!("{reason:?}"));
         }
-        Ok(SelectedResolutionOperationOpenOutcome::Stale(reason)) => {
+        Ok(SelectedOperationOpenOutcome::Stale(reason)) => {
             return RustSelectedReverseOutcome::Stale(format!("{reason:?}"));
         }
-        Ok(SelectedResolutionOperationOpenOutcome::Cancelled) => {
+        Ok(SelectedOperationOpenOutcome::Cancelled) => {
             return RustSelectedReverseOutcome::Cancelled;
         }
         Err(error) => return RustSelectedReverseOutcome::StoreError(error.to_string()),
@@ -589,6 +612,7 @@ fn with_rust_selected_reverse_reference_admission<T>(
     };
     let result = operation.with_rust_row_reverse_queries(
         admitted_files,
+        advisory_admitted,
         cancellation,
         confirm,
         |operation| rust.operation_read_frame(operation),
@@ -616,10 +640,12 @@ mod tests {
 
     use crate::analyzer::rust::selected_reverse::*;
 
-    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::reset_selected_fact_operation_construction_count_for_test;
+    use brokk_bifrost_resolution::resolution::fact_resolution::reset_selected_fact_operation_construction_count_for_test;
+
+    use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
     use crate::inline_project::InlineTestProject;
-    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::selected_fact_operation_construction_count_for_test;
+    use brokk_bifrost_resolution::resolution::fact_resolution::selected_fact_operation_construction_count_for_test;
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
@@ -646,15 +672,16 @@ mod tests {
             &[],
         );
         let cancellation = CancellationToken::new();
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = rust
-            .inner
-            .analyzer_store()
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                rust.inner.analyzer_store().as_ref(),
+            )
             .open_selected_resolution_operation(input, &cancellation)
             .unwrap()
         else {
             panic!("the fixture has one current selected workspace");
         };
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::assert_shared_reverse_domain_for_test(
+        brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::assert_shared_reverse_domain_for_test(
             &operation,
         );
     }
@@ -716,14 +743,10 @@ mod tests {
                     let outcome = with_rust_selected_reverse_reference_admission(
                         rust,
                         Some(&admitted),
+                        Some(&admitted),
                         &cancellation,
                         |operation, root, locators| {
-                            confirm_rust_reverse_references(
-                                operation,
-                                root,
-                                locators,
-                                &cancellation,
-                            )
+                            operation.confirm_rust_reverse_references(root, locators, &cancellation)
                         },
                         |queries| {
                             let answers = queries.inverse_for(std::slice::from_ref(&target))?;
@@ -764,17 +787,18 @@ mod tests {
                 let confirmed_files = std::sync::Mutex::new(HashSet::default());
                 let rechecks = std::sync::atomic::AtomicUsize::new(0);
                 let outcome = with_rust_selected_reverse_reference_admission(
-                    rust, Some(&admitted), &cancellation,
+                    rust, Some(&admitted),
+        Some(&admitted), &cancellation,
                     |operation, root, locators| {
                         let initial = confirmed_files.lock().unwrap().insert(locators[0].relative_path().to_owned());
-                        let mut confirmation = confirm_rust_reverse_references(operation, root, locators, &cancellation)?;
+                        let mut confirmation = operation.confirm_rust_reverse_references(root, locators, &cancellation)?;
                         if initial && let RustReverseConfirmation::Ready(answers) = &mut confirmation {
                             for answer in answers.iter_mut().flat_map(|report| report.answers_mut()) {
                                 if answer.definitions.contains(&target)
                                     && let Some(&definition) = answer.resolution.binding().targets().first()
                                 {
                                     answer.resolution.combine_binding_completion(&ResolutionCompletion::incomplete([
-                                        brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason::ReceiverBudgetExhausted(definition),
+                                        brokk_bifrost_resolution::resolution::model::ResolutionIncompleteReason::ReceiverBudgetExhausted(definition),
                                     ]));
                                 }
                             }
@@ -784,6 +808,7 @@ mod tests {
                         Ok(confirmation)
                     },
                     |queries| queries.incoming_calls_for(std::slice::from_ref(&target), brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits {
+            receiver_budget: Default::default(),
                         max_files: 32, max_source_bytes: 64 * 1024, max_candidates: 128,
                     }),
                 );
@@ -832,9 +857,9 @@ mod tests {
     }
 
     fn check_incoming_call_recheck(comparison_store: ReverseStoreContextFactory) {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::ReferenceOmission;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse::ReferenceOmission;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::RustReverseConfirmation;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::RustReverseConfirmation;
 
         use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationDiagnosticCode;
 
@@ -893,6 +918,7 @@ mod tests {
                 let outcome = with_rust_selected_reverse_reference_admission(
                     rust,
                     Some(&admitted),
+                    Some(&admitted),
                     &cancellation,
                     |operation, root, locators| {
                         let file = locators[0].relative_path();
@@ -902,6 +928,9 @@ mod tests {
                             .insert(file.to_owned());
                         if !initial && omitted_file == Some(file) {
                             return Ok(match omission.unwrap() {
+                                ReferenceOmission::UnsupportedContext => {
+                                    unreachable!("test does not inject unsupported context")
+                                }
                                 ReferenceOmission::ReceiverBudget(limit) => {
                                     RustReverseConfirmation::Bounded(limit)
                                 }
@@ -910,8 +939,7 @@ mod tests {
                                 }
                             });
                         }
-                        let mut confirmation = confirm_rust_reverse_references(
-                            operation,
+                        let mut confirmation = operation.confirm_rust_reverse_references(
                             root,
                             locators,
                             &cancellation,
@@ -927,7 +955,7 @@ mod tests {
                                     let definition = answer.resolution.binding().targets()[0];
                                     answer.resolution.combine_binding_completion(
                                     &ResolutionCompletion::incomplete([
-                                        brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason::ReceiverBudgetExhausted(definition),
+                                        brokk_bifrost_resolution::resolution::model::ResolutionIncompleteReason::ReceiverBudgetExhausted(definition),
                                     ]),
                                 );
                                 }
@@ -939,6 +967,7 @@ mod tests {
                         queries.incoming_calls_for(
                             std::slice::from_ref(&target),
                             CallRelationLimits {
+                                receiver_budget: Default::default(),
                                 max_files: 16,
                                 max_source_bytes: 64 * 1024,
                                 max_candidates: 64,
@@ -1043,6 +1072,59 @@ mod tests {
         Ok(queries
             .candidate_sets(std::slice::from_ref(target))?
             .map(|sets| sets[0].files(target.source().root(), target).collect()))
+    }
+
+    /// Reverse inventory refinement drops `GeneratedItemSurface` reasons by
+    /// language capability, whatever the reason's site or any closed reason.
+    /// So the unproven startup function, an unknown-attribute function and a
+    /// plain function have the same reverse completeness for a plain target
+    /// and for the attributed function itself (#15814). The reverse path makes
+    /// no derive-helper decision for this reason.
+    #[test]
+    fn unproven_startup_attribute_has_the_reverse_completeness_of_an_unknown_attribute() {
+        let completeness_of = |attribute: &str| {
+            let fixture = InlineTestProject::with_language(Language::Rust)
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname='startup_reverse'\nversion='0.1.0'\nedition='2021'\n",
+                )
+                .file(
+                    "src/lib.rs",
+                    format!(
+                        "pub fn target() {{}}\n{attribute}\nfn f() {{ target(); }}\npub fn caller() {{ f(); target(); }}\n"
+                    ),
+                )
+                .build();
+            let rust = RustAnalyzer::new(fixture.project_dyn());
+            let targets = ["target", "f"].map(|name| {
+                rust.declarations(&fixture.file("src/lib.rs"))
+                    .into_iter()
+                    .find(|unit| unit.identifier() == name)
+                    .unwrap()
+            });
+            let result =
+                with_rust_selected_reverse_queries(&rust, &CancellationToken::new(), |queries| {
+                    queries.inverse_for(&targets)
+                });
+            let RustSelectedReverseOutcome::Ready(Some(rows)) = result else {
+                panic!("{attribute}: {result:?}");
+            };
+            assert_eq!(rows.len(), 2, "{attribute}: {rows:?}");
+            rows.iter()
+                .map(|row| {
+                    (
+                        row.edges.len(),
+                        matches!(row.completeness, EdgeCompleteness::Complete),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain = completeness_of("");
+        let unknown = completeness_of("#[other::attr]");
+        assert_eq!(unknown, plain, "an unknown attribute macro");
+        for attribute in ["#[ctor]", "#[ctor::ctor]", "#[dtor]", "#[dtor::dtor]"] {
+            assert_eq!(completeness_of(attribute), unknown, "{attribute}");
+        }
     }
 
     #[test]
@@ -1165,7 +1247,7 @@ mod tests {
             );
             return;
         }
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::heap_pin_bytes;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::heap_pin_bytes;
         // Repeat with warm process state: fixed first-use allocations in the
         // first small fixture must not hide retention in the larger fixture.
         let measurements = [4, 32, 4, 32].map(|files| {
@@ -1189,11 +1271,11 @@ mod tests {
                 .find(|unit| unit.identifier() == "target")
                 .unwrap();
             // Account for the existing explicitly capped shared-name cache.
-            let shared_names = rust
-                .inner
-                .analyzer_store()
-                .resolution_shared_name_cache()
-                .clone();
+            let shared_names = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                rust.inner.analyzer_store().as_ref(),
+            )
+            .resolution_shared_name_cache()
+            .clone();
             let root_file = fixture.file("src/lib.rs");
             let structural_key = rust
                 .inner
@@ -1216,7 +1298,7 @@ mod tests {
                     Ok((
                         heap_pin_bytes() - before,
                         heap_pin_bytes(),
-                        brokk_bifrost_analysis::analyzer::store::reader_eviction_bytes_for_test(),
+                        brokk_bifrost_store::analyzer::store::reader_eviction_bytes_for_test(),
                         shared_names.allocated_bytes() - shared_names_before,
                     ))
                 });
@@ -1230,7 +1312,7 @@ mod tests {
                 panic!("{outcome:?}")
             };
             let cache_release =
-                brokk_bifrost_analysis::analyzer::store::reader_eviction_bytes_for_test()
+                brokk_bifrost_store::analyzer::store::reader_eviction_bytes_for_test()
                     - eviction_before_drop;
             let total_release = before_drop - heap_pin_bytes();
             let structural_facts = rust
@@ -1432,12 +1514,11 @@ mod tests {
     }
 
     #[test]
-    #[hardwon("#3769+24c13e0a6f11: field-only overlay facts left stale method-usage candidates")]
-    fn issue_3769_overlay_replaces_stale_field_with_call_and_back() {
+    #[hardwon("#3769+24c13e0a6f11: field-only edited facts left stale method-usage candidates")]
+    fn issue_3769_saved_edit_replaces_stale_field_with_call_and_back() {
         use brokk_bifrost_core::analyzer::structural::edges::EdgeAxis;
 
         use brokk_bifrost_core::analyzer::usages::model::ReferenceKind;
-        use std::sync::Arc;
 
         let fixture = InlineTestProject::with_language(Language::Rust)
             .file(
@@ -1459,18 +1540,13 @@ mod tests {
             .into_iter()
             .find(|unit| unit.identifier() == "name" && unit.is_function())
             .expect("the inherent method declaration");
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
         let caller = fixture.file("src/caller.rs");
         let files = HashSet::from_iter([caller.clone()]);
 
-        assert!(overlay.set(
-            caller.abs_path(),
-            "use crate::Widget;\npub fn caller(widget: Widget) { let _field = widget.name; widget.name(); }\n"
-                .to_owned(),
-        ));
-        let prepared = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        caller
+            .write("use crate::Widget;\npub fn caller(widget: Widget) { let _field = widget.name; widget.name(); }\n")
+            .unwrap();
+        let prepared = disk.update_all();
         assert!(
             prepared
                 .declarations(&caller)
@@ -1481,6 +1557,7 @@ mod tests {
         let method_reverse = with_rust_selected_reverse_queries_in_files(
             &prepared,
             &files,
+            Some(&files),
             &CancellationToken::new(),
             |queries| {
                 let candidates = candidate_files_of(queries, &target)?;
@@ -1513,14 +1590,12 @@ mod tests {
             .1;
         assert_eq!(metrics.full_fact_evaluation_count(), 1, "{metrics:?}");
 
-        assert!(
-            overlay.set(
-                caller.abs_path(),
-                "use crate::Widget;\npub fn caller(widget: Widget) { let _field = widget.name; }\n"
-                    .to_owned(),
+        caller
+            .write(
+                "use crate::Widget;\npub fn caller(widget: Widget) { let _field = widget.name; }\n",
             )
-        );
-        let prepared = disk.clone_with_project(Arc::new(overlay.snapshot()));
+            .unwrap();
+        let prepared = disk.update_all();
         assert!(
             prepared
                 .declarations(&caller)
@@ -1531,6 +1606,7 @@ mod tests {
         let field_reverse = with_rust_selected_reverse_queries_in_files(
             &prepared,
             &files,
+            Some(&files),
             &CancellationToken::new(),
             |queries| {
                 let candidates = candidate_files_of(queries, &target)?;
@@ -1588,6 +1664,7 @@ mod tests {
             let result = with_rust_selected_reverse_queries_in_files(
                 &rust,
                 &admitted,
+                Some(&admitted),
                 &CancellationToken::new(),
                 |queries| queries.inverse_for(std::slice::from_ref(&target)),
             );
@@ -1677,6 +1754,7 @@ mod tests {
                 let result = with_rust_selected_reverse_queries_in_files(
                     &rust,
                     &admitted,
+                    Some(&admitted),
                     &CancellationToken::new(),
                     |queries| queries.inverse_for(std::slice::from_ref(&target)),
                 );
@@ -2693,6 +2771,7 @@ mod tests {
             let result = with_rust_selected_reverse_queries_in_files(
                 &rust,
                 &files,
+                Some(&files),
                 &CancellationToken::new(),
                 |queries| queries.inverse_for(std::slice::from_ref(&target)),
             );
@@ -2715,12 +2794,17 @@ mod tests {
 
         let files = HashSet::from_iter([fixture.file("src/caller.rs")]);
         let cancellation = CancellationToken::new();
-        let cancelled =
-            with_rust_selected_reverse_queries_in_files(&rust, &files, &cancellation, |queries| {
+        let cancelled = with_rust_selected_reverse_queries_in_files(
+            &rust,
+            &files,
+            Some(&files),
+            &cancellation,
+            |queries| {
                 let rows = queries.inverse_for(std::slice::from_ref(&target))?;
                 cancellation.cancel();
                 Ok(rows)
-            });
+            },
+        );
         assert!(
             matches!(cancelled, RustSelectedReverseOutcome::Cancelled),
             "{cancelled:?}"
@@ -2729,9 +2813,8 @@ mod tests {
 
     #[test]
     #[hardwon("#3828: a scoped reverse query closed inventory across an unexpanded macro frontier")]
-    fn scoped_reverse_uses_prepared_overlay_reference_inventory() {
+    fn scoped_reverse_uses_prepared_reference_inventory() {
         use brokk_bifrost_core::analyzer::structural::edges::EdgeAxis;
-        use std::sync::Arc;
 
         let fixture = InlineTestProject::with_language(Language::Rust)
             .file(
@@ -2747,14 +2830,11 @@ mod tests {
             .into_iter()
             .find(|unit| unit.identifier() == "target")
             .unwrap();
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(
-            fixture.file("src/caller.rs").abs_path(),
-            "pub fn caller() {}".to_owned()
-        ));
-        let prepared = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        fixture
+            .file("src/caller.rs")
+            .write("pub fn caller() {}")
+            .unwrap();
+        let prepared = disk.update_all();
         assert!(
             prepared
                 .declarations(&fixture.file("src/caller.rs"))
@@ -2765,6 +2845,7 @@ mod tests {
         let result = with_rust_selected_reverse_queries_in_files(
             &prepared,
             &files,
+            Some(&files),
             &CancellationToken::new(),
             |queries| queries.inverse_for(std::slice::from_ref(&target)),
         );
@@ -2774,13 +2855,15 @@ mod tests {
         assert!(rows[0].edges.is_empty(), "{rows:?}");
         assert!(rows[0].covers(EdgeAxis::InverseProjection), "{rows:?}");
 
-        assert!(overlay.set(
-            fixture.file("src/caller.rs").abs_path(),
-            // A module mount keeps the token tree unenumerable; a bare `unknown_macro!()`
-            // no longer leaves the reference inventory incomplete.
-            "pub fn caller() { unknown_macro! { mod generated; } }".to_owned(),
-        ));
-        let prepared = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        fixture
+            .file("src/caller.rs")
+            .write(
+                // A module mount keeps the token tree unenumerable; a bare `unknown_macro!()`
+                // no longer leaves the reference inventory incomplete.
+                "pub fn caller() { unknown_macro! { mod generated; } }",
+            )
+            .unwrap();
+        let prepared = disk.update_all();
         assert!(
             prepared
                 .declarations(&fixture.file("src/caller.rs"))
@@ -2791,63 +2874,7 @@ mod tests {
             let result = with_rust_selected_reverse_queries_in_files(
                 &prepared,
                 &files,
-                &CancellationToken::new(),
-                |queries| queries.inverse_for(std::slice::from_ref(&target)),
-            );
-            let RustSelectedReverseOutcome::Ready(Some(rows)) = result else {
-                panic!("prepared overlay must be selected: {result:?}");
-            };
-            assert!(rows[0].edges.is_empty(), "{rows:?}");
-            assert_eq!(
-                rows[0].covers(EdgeAxis::InverseProjection),
-                complete,
-                "{rows:?}"
-            );
-        }
-    }
-
-    #[test]
-    #[hardwon(
-        "#11173: an open Rust overlay frontier can affect an admitted sibling, but not an empty scope"
-    )]
-    fn scoped_reverse_overlay_frontier_requires_an_admitted_file() {
-        use brokk_bifrost_core::analyzer::structural::edges::EdgeAxis;
-        use std::sync::Arc;
-
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='scoped_empty_overlay'\nversion='0.1.0'\nedition='2024'\n",
-            )
-            .file("src/lib.rs", "mod caller; mod other; pub fn target() {}")
-            .file("src/caller.rs", "pub fn caller() { crate::target(); }")
-            .file("src/other.rs", "pub fn other() {}")
-            .build();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let target = disk
-            .declarations(&fixture.file("src/lib.rs"))
-            .into_iter()
-            .find(|unit| unit.identifier() == "target")
-            .unwrap();
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(
-            fixture.file("src/caller.rs").abs_path(),
-            "pub fn caller() { unknown_macro! { mod generated; } }".into(),
-        ));
-        let prepared = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        assert!(
-            !prepared
-                .declarations(&fixture.file("src/caller.rs"))
-                .is_empty()
-        );
-        for (files, complete) in [
-            ([fixture.file("src/other.rs")].into_iter().collect(), false),
-            (HashSet::default(), true),
-        ] {
-            let result = with_rust_selected_reverse_queries_in_files(
-                &prepared,
-                &files,
+                Some(&files),
                 &CancellationToken::new(),
                 |queries| queries.inverse_for(std::slice::from_ref(&target)),
             );
@@ -2949,7 +2976,7 @@ trait Abstract { fn unknown() -> Self; }\n";
         let fixture = builder.build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
         assert!(!rust.declarations(&fixture.file(caller)).is_empty());
-        let locator = brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator::for_reference_range(
+        let locator = brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator::for_reference_range(
             "rust",
             caller,
             start,
@@ -2977,25 +3004,25 @@ trait Abstract { fn unknown() -> Self; }\n";
             &masks,
         )
         .with_content_mounts(content_mounts);
-        let mut operation = match rust
-            .inner
-            .analyzer_store()
-            .open_selected_resolution_operation(input, &cancellation)
-            .unwrap()
+        let mut operation = match brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            rust.inner.analyzer_store().as_ref(),
+        )
+        .open_selected_resolution_operation(input, &cancellation)
+        .unwrap()
         {
             SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
             other => panic!("selected Rust operation: {other:?}"),
         };
         // Production confirmation obtains FILE_CRATES through
         // rust_crate_container_sources and merges rust_crate_context for every key.
-        let confirmation = confirm_rust_reverse_references(
-            &mut operation,
-            std::path::Path::new(caller),
-            &[&locator],
-            &cancellation,
-        )
-        .unwrap();
-        let brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::RustReverseConfirmation::Ready(
+        let confirmation = operation
+            .confirm_rust_reverse_references(
+                std::path::Path::new(caller),
+                &[&locator],
+                &cancellation,
+            )
+            .unwrap();
+        let brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::RustReverseConfirmation::Ready(
             mut answers,
         ) = confirmation
         else {
@@ -3018,5 +3045,456 @@ trait Abstract { fn unknown() -> Self; }\n";
                 "crate-key point must completely confirm the reverse candidate"
             );
         }
+    }
+
+    // Retained macro-frontier reuse on the reverse path (#19708).
+
+    type ReverseEdges = (Vec<ReferenceEdgeRow>, EdgeCompleteness);
+
+    fn macro_reverse_fixture(
+        callers: usize,
+    ) -> (crate::inline_project::BuiltInlineTestProject, RustAnalyzer) {
+        let mut builder = InlineTestProject::with_language(Language::Rust).file(
+            "Cargo.toml",
+            "[package]\nname='macro_reuse'\nversion='0.1.0'\nedition='2024'\n",
+        );
+        let mut root = "pub fn target() {}\n".to_owned();
+        for index in 0..callers {
+            root.push_str(&format!("mod caller_{index};\n"));
+            builder = builder.file(
+                format!("src/caller_{index}.rs"),
+                format!(
+                    "macro_rules! caller {{ ($name:ident) => {{ pub fn $name() {{ crate::target(); }} }}; }}\ncaller!(generated_{index});\npub fn direct_{index}() {{ crate::target(); }}\n"
+                ),
+            );
+        }
+        let fixture = builder.file("src/lib.rs", root).build();
+        let rust = RustAnalyzer::new(fixture.project_dyn());
+        (fixture, rust)
+    }
+
+    fn reverse_target(
+        rust: &RustAnalyzer,
+        fixture: &crate::inline_project::BuiltInlineTestProject,
+    ) -> CodeUnit {
+        rust.declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "target")
+            .expect("fixture target")
+    }
+
+    /// One reverse request. `before_query` runs inside the request, after the
+    /// operation is open and its read snapshot is pinned, before the first
+    /// frontier lookup.
+    fn reverse_edges(
+        rust: &RustAnalyzer,
+        target: &CodeUnit,
+        cancellation: &CancellationToken,
+        before_query: impl FnOnce(),
+    ) -> RustSelectedReverseOutcome<Option<ReverseEdges>> {
+        let admitted = rust.analyzed_files().into_iter().collect::<HashSet<_>>();
+        with_rust_selected_reverse_reference_admission(
+            rust,
+            Some(&admitted),
+            Some(&admitted),
+            cancellation,
+            |operation, root, locators| {
+                operation.confirm_rust_reverse_references(root, locators, cancellation)
+            },
+            |queries| {
+                before_query();
+                let Some(mut answers) = queries.inverse_for(std::slice::from_ref(target))? else {
+                    return Ok(None);
+                };
+                assert_eq!(answers.len(), 1);
+                let answer = answers.pop().expect("one target");
+                Ok(Some((answer.edges, answer.completeness)))
+            },
+        )
+    }
+
+    fn ready_edges(outcome: RustSelectedReverseOutcome<Option<ReverseEdges>>) -> ReverseEdges {
+        match outcome {
+            RustSelectedReverseOutcome::Ready(Some(edges)) => edges,
+            other => panic!("reverse request did not complete: {other:?}"),
+        }
+    }
+
+    fn advance_main_data_version(rust: &RustAnalyzer) {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            rust.analyzer_store().as_ref(),
+        )
+        .advance_data_version_for_test();
+    }
+
+    /// One request's edges with its frontier-cache `(hits, preparations)` and
+    /// the ordered cache notes.
+    fn counted_reverse(
+        rust: &RustAnalyzer,
+        target: &CodeUnit,
+        cancellation: &CancellationToken,
+        before_query: impl FnOnce(),
+    ) -> (
+        RustSelectedReverseOutcome<Option<ReverseEdges>>,
+        (usize, usize),
+        Vec<&'static str>,
+    ) {
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
+            record_macro_front_reasons_for_test, take_macro_frontier_cache_counts_for_test,
+        };
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            rust.analyzer_store().as_ref(),
+        );
+        // Armed for the store, not the thread, so notes made by confirmation
+        // worker threads reach the request that spawned them.
+        let recording = record_macro_front_reasons_for_test(store);
+        take_macro_frontier_cache_counts_for_test();
+        let outcome = reverse_edges(rust, target, cancellation, before_query);
+        (
+            outcome,
+            take_macro_frontier_cache_counts_for_test(),
+            recording.take(),
+        )
+    }
+
+    /// Requests until the next one hits: the first publishes the immutable
+    /// capsules (advancing main's data version), the second builds and retains.
+    fn warm_macro_front(rust: &RustAnalyzer, target: &CodeUnit) -> ReverseEdges {
+        let (first, (hits, preparations), _) =
+            counted_reverse(rust, target, &CancellationToken::new(), || {});
+        assert_eq!((hits, preparations > 0), (0, true));
+        let first = ready_edges(first);
+        let (second, (hits, preparations), _) =
+            counted_reverse(rust, target, &CancellationToken::new(), || {});
+        assert_eq!((hits, preparations > 0), (0, true));
+        assert_eq!(first, ready_edges(second));
+        first
+    }
+
+    #[test]
+    #[hardwon("#19708: reverse path never reused the retained macro-frontier cache")]
+    fn reverse_repeat_reuses_retained_macro_frontier() {
+        let (fixture, rust) = macro_reverse_fixture(3);
+        let target = reverse_target(&rust, &fixture);
+        let cold = warm_macro_front(&rust, &target);
+        assert!(cold.0.len() >= 6, "generated and direct callers: {cold:?}");
+        let (third, counts, reasons) =
+            counted_reverse(&rust, &target, &CancellationToken::new(), || {});
+        assert_eq!(
+            cold,
+            ready_edges(third),
+            "a reused frontier gives identical edges"
+        );
+        assert_eq!(
+            counts,
+            (1, 0),
+            "the repeat is one exact-set hit and reruns no macro overlay: {reasons:?}"
+        );
+        assert_eq!(reasons.first(), Some(&"exact_set"), "{reasons:?}");
+    }
+
+    #[test]
+    #[hardwon("#19708: reverse path never reused the retained macro-frontier cache")]
+    fn reverse_after_edit_equals_fresh_service_after_a_frontier_hit() {
+        let (fixture, rust) = macro_reverse_fixture(3);
+        let target = reverse_target(&rust, &fixture);
+        let cold = warm_macro_front(&rust, &target);
+        let (warm, counts, _) = counted_reverse(&rust, &target, &CancellationToken::new(), || {});
+        assert_eq!(counts, (1, 0), "the front is retained");
+        assert_eq!(cold, ready_edges(warm));
+        // Edit the macro host: the generated caller now calls nothing.
+        let host = fixture.file("src/caller_1.rs");
+        host.write(
+            "macro_rules! caller { ($name:ident) => { pub fn $name() { } }; }\ncaller!(generated_1);\npub fn direct_1() { crate::target(); }\n",
+        )
+        .unwrap();
+        let updated = IAnalyzer::update(&rust, &std::collections::BTreeSet::from([host]));
+        let updated_target = reverse_target(&updated, &fixture);
+        let incremental = ready_edges(reverse_edges(
+            &updated,
+            &updated_target,
+            &CancellationToken::new(),
+            || {},
+        ));
+        let fresh = RustAnalyzer::new(fixture.project_dyn());
+        let fresh_target = reverse_target(&fresh, &fixture);
+        let expected = ready_edges(reverse_edges(
+            &fresh,
+            &fresh_target,
+            &CancellationToken::new(),
+            || {},
+        ));
+        assert_ne!(cold.0, expected.0, "the edit removes the generated caller");
+        assert_eq!(incremental, expected);
+    }
+
+    #[test]
+    #[hardwon("#19708: reverse path never reused the retained macro-frontier cache")]
+    fn reverse_cross_connection_commit_before_the_frontier_lookup_never_serves_the_stale_front() {
+        let (fixture, rust) = macro_reverse_fixture(3);
+        let target = reverse_target(&rust, &fixture);
+        let cold = warm_macro_front(&rust, &target);
+        // Another connection commits after this request pinned its read
+        // snapshot and before its first frontier lookup. The pinned snapshot
+        // cannot see the commit; the live version the lookup is keyed on does.
+        let (after_commit, counts, reasons) =
+            counted_reverse(&rust, &target, &CancellationToken::new(), || {
+                advance_main_data_version(&rust)
+            });
+        assert_eq!(cold, ready_edges(after_commit));
+        assert_eq!(counts.0, 0, "no stale hit: {reasons:?}");
+        assert!(counts.1 > 0, "the front is rebuilt: {reasons:?}");
+        assert_eq!(reasons.first(), Some(&"data_version"), "{reasons:?}");
+        // The rebuild is retained under the version it was built at.
+        let (repeat, counts, reasons) =
+            counted_reverse(&rust, &target, &CancellationToken::new(), || {});
+        assert_eq!(cold, ready_edges(repeat));
+        assert_eq!(counts, (1, 0), "{reasons:?}");
+    }
+
+    #[test]
+    #[hardwon("#19708: reverse path never reused the retained macro-frontier cache")]
+    fn reverse_cross_connection_commit_during_the_frontier_build_is_not_retained() {
+        use brokk_bifrost_store::analyzer::store::resolution_operation::set_after_macro_head_admit_hook_for_test;
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                set_after_macro_head_admit_hook_for_test(None);
+            }
+        }
+        let (fixture, rust) = macro_reverse_fixture(3);
+        let target = reverse_target(&rust, &fixture);
+        let cold = warm_macro_front(&rust, &target);
+        let _reset = ResetHook;
+        let store = std::sync::Arc::clone(rust.analyzer_store());
+        // A miss (the commit before the lookup), then a second commit while the
+        // front is being built: the build saw two versions and certifies none.
+        let (raced, counts, reasons) = {
+            set_after_macro_head_admit_hook_for_test(Some(Box::new(move || {
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .advance_data_version_for_test();
+            })));
+            counted_reverse(&rust, &target, &CancellationToken::new(), || {
+                advance_main_data_version(&rust)
+            })
+        };
+        drop(_reset);
+        assert_eq!(cold, ready_edges(raced), "the answer itself is unaffected");
+        assert_eq!(counts.0, 0, "{reasons:?}");
+        assert!(
+            reasons.contains(&"unretained_data_version_advanced_during_build"),
+            "{reasons:?}"
+        );
+        let (after, counts, reasons) =
+            counted_reverse(&rust, &target, &CancellationToken::new(), || {});
+        assert_eq!(cold, ready_edges(after));
+        assert_eq!(
+            counts.0, 0,
+            "nothing was retained for the raced build: {reasons:?}"
+        );
+        // The next unraced request retains and hits again.
+        let (_, counts, reasons) =
+            counted_reverse(&rust, &target, &CancellationToken::new(), || {});
+        assert_eq!(counts, (1, 0), "{reasons:?}");
+    }
+
+    #[test]
+    #[hardwon("#19708: reverse path never reused the retained macro-frontier cache")]
+    fn reverse_cancelled_frontier_build_is_not_retained() {
+        use brokk_bifrost_store::analyzer::store::resolution_operation::set_after_macro_head_admit_hook_for_test;
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                set_after_macro_head_admit_hook_for_test(None);
+            }
+        }
+        let (fixture, rust) = macro_reverse_fixture(3);
+        let target = reverse_target(&rust, &fixture);
+        let cold = warm_macro_front(&rust, &target);
+        let cancellation = CancellationToken::new();
+        let _reset = ResetHook;
+        let trigger = cancellation.clone();
+        set_after_macro_head_admit_hook_for_test(Some(Box::new(move || trigger.cancel())));
+        // The commit forces a miss, so the build runs and is cancelled partway.
+        let (cancelled, _, reasons) = counted_reverse(&rust, &target, &cancellation, || {
+            advance_main_data_version(&rust)
+        });
+        drop(_reset);
+        assert!(
+            matches!(cancelled, RustSelectedReverseOutcome::Cancelled),
+            "{cancelled:?}"
+        );
+        assert!(reasons.contains(&"builder_cancelled"), "{reasons:?}");
+        let (retry, counts, reasons) =
+            counted_reverse(&rust, &target, &CancellationToken::new(), || {});
+        assert_eq!(cold, ready_edges(retry));
+        assert_eq!(
+            counts.0, 0,
+            "the cancelled build retained nothing: {reasons:?}"
+        );
+        let (_, counts, reasons) =
+            counted_reverse(&rust, &target, &CancellationToken::new(), || {});
+        assert_eq!(counts, (1, 0), "{reasons:?}");
+    }
+
+    #[test]
+    #[hardwon("#19708: reverse path never reused the retained macro-frontier cache")]
+    fn reverse_parallel_workers_reuse_the_retained_macro_frontier() {
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse::set_reverse_worker_width_for_test;
+        // The repository's test environment pins one worker; ask for four.
+        struct RestoreWidth;
+        impl Drop for RestoreWidth {
+            fn drop(&mut self) {
+                set_reverse_worker_width_for_test(None);
+            }
+        }
+        let _restore = RestoreWidth;
+        set_reverse_worker_width_for_test(Some(4));
+        // Ten blobs make three fixed partitions of at most four blobs, so the
+        // confirmation runs on worker readers rather than the owning one.
+        let (fixture, _) = macro_reverse_fixture(10);
+        let context = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::scoped_store_context(
+            fixture.project_dyn().as_ref(),
+        )
+        .expect("disk store for independent confirmation readers");
+        let rust = RustAnalyzer::new_with_config_store_context(
+            fixture.project_dyn(),
+            brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
+            context,
+            None,
+        )
+        .expect("build selected Rust fixture");
+        let target = reverse_target(&rust, &fixture);
+        let mut expected = None;
+        let mut worker_hit = false;
+        let mut steady_reads = None;
+        for attempt in 0..10 {
+            // The request's read ledger must see a worker's replayed frontier
+            // exactly as it saw the worker's build.
+            let analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer = &rust;
+            let ((outcome, _, reasons), reads) =
+                brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(analyzer, || {
+                    counted_reverse(&rust, &target, &CancellationToken::new(), || {})
+                });
+            if attempt >= 2 {
+                assert!(!reads.keys().is_empty(), "the request records its reads");
+                let reads = (
+                    format!("{:?}", reads.keys()),
+                    reads.unattributed_reads(),
+                    reads.execution_dependences(),
+                );
+                assert_eq!(&reads, steady_reads.get_or_insert_with(|| reads.clone()));
+            }
+            let edges = ready_edges(outcome);
+            assert!(
+                edges.0.len() >= 20,
+                "generated and direct callers: {edges:?}"
+            );
+            assert_eq!(&edges, expected.get_or_insert_with(|| edges.clone()));
+            assert!(
+                !reasons.contains(&"no_receipt_channel"),
+                "attempt {attempt}: a worker partition had no receipt channel: {reasons:?}"
+            );
+            worker_hit |= reasons.contains(&"exact_set");
+        }
+        // A worker operation can serve only the first partition it claims from
+        // the cache: its later partitions find the stage used and build
+        // uncached (`non_pristine`). The first one is a hit once retained.
+        assert!(
+            worker_hit,
+            "a worker partition reuses its retained frontier"
+        );
+    }
+
+    #[test]
+    #[hardwon("#19708: the combined frontier prefetch ignored the request's soft deadline")]
+    fn reverse_frontier_prefetch_stops_at_the_soft_deadline_and_is_not_retained() {
+        use brokk_bifrost_store::analyzer::store::resolution_operation::set_after_macro_head_admit_hook_for_test;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                set_after_macro_head_admit_hook_for_test(None);
+            }
+        }
+        // Every admitted head runs this hook once (it re-arms itself). The
+        // first one sleeps past the soft deadline, so the deadline passes only
+        // once the frontier builder is running; the rest are counted. The
+        // deadline is far enough out that open, nomination and the preparation
+        // before the first head cannot reach it, and the test checks that.
+        fn arm(
+            deadline: Instant,
+            heads: Arc<AtomicUsize>,
+            before_deadline: Arc<AtomicBool>,
+            after_deadline: Arc<AtomicUsize>,
+        ) {
+            set_after_macro_head_admit_hook_for_test(Some(Box::new(move || {
+                if heads.fetch_add(1, Ordering::Relaxed) == 0 {
+                    before_deadline.store(Instant::now() < deadline, Ordering::Relaxed);
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    std::thread::sleep(Duration::from_millis(20));
+                } else if Instant::now() >= deadline {
+                    after_deadline.fetch_add(1, Ordering::Relaxed);
+                }
+                arm(deadline, heads, before_deadline, after_deadline);
+            })));
+        }
+        let (fixture, rust) = macro_reverse_fixture(12);
+        let target = reverse_target(&rust, &fixture);
+        let cold = warm_macro_front(&rust, &target);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let token = CancellationToken::default().with_soft_deadline(deadline);
+        let heads = Arc::new(AtomicUsize::new(0));
+        let before_deadline = Arc::new(AtomicBool::new(false));
+        let after_deadline = Arc::new(AtomicUsize::new(0));
+        let _reset = ResetHook;
+        arm(
+            deadline,
+            heads.clone(),
+            before_deadline.clone(),
+            after_deadline.clone(),
+        );
+        // The commit forces a miss, so the combined prefetch builds.
+        let (stopped, _, reasons) =
+            counted_reverse(&rust, &target, &token, || advance_main_data_version(&rust));
+        drop(_reset);
+        assert!(
+            heads.load(Ordering::Relaxed) >= 1,
+            "the frontier builder admitted a head: the production path ran"
+        );
+        assert!(
+            before_deadline.load(Ordering::Relaxed),
+            "the soft deadline outlasted open, nomination and the build's start"
+        );
+        let RustSelectedReverseOutcome::Ready(Some((_, completeness))) = stopped else {
+            panic!("a soft stop is an incomplete answer, not a cancellation: {stopped:?}");
+        };
+        assert!(
+            matches!(&completeness, EdgeCompleteness::Incomplete { reasons }
+                if reasons.contains(&EdgeIncompleteReason::TimeBudgetExceeded)),
+            "{completeness:?}"
+        );
+        assert!(reasons.contains(&"builder_cancelled"), "{reasons:?}");
+        assert!(!token.is_cancelled() && !token.is_timed_out());
+        assert!(
+            heads.load(Ordering::Relaxed) < 12,
+            "the prefetch stopped before every head: {} heads",
+            heads.load(Ordering::Relaxed)
+        );
+        assert!(
+            after_deadline.load(Ordering::Relaxed) <= 1,
+            "the prefetch stopped promptly: {} heads after the deadline",
+            after_deadline.load(Ordering::Relaxed)
+        );
+        // The stopped build was rolled back and not retained.
+        let (retry, counts, reasons) =
+            counted_reverse(&rust, &target, &CancellationToken::new(), || {});
+        assert_eq!(cold, ready_edges(retry));
+        assert_eq!(counts.0, 0, "nothing was retained: {reasons:?}");
+        let (_, counts, reasons) =
+            counted_reverse(&rust, &target, &CancellationToken::new(), || {});
+        assert_eq!(counts, (1, 0), "{reasons:?}");
     }
 }

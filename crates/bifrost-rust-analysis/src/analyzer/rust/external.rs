@@ -7,9 +7,9 @@ use brokk_bifrost_core::cancellation::CancellationToken;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::failed_dependency_pack_production as failed_production;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProductionRequest;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProductionRequest;
 
 use crate::analyzer::semantic_model::AuthoredPayload;
 
@@ -27,13 +27,13 @@ use crate::analyzer::semantic_model::DependencyPackProduction;
 
 use crate::analyzer::semantic_model::ExactDependencyArtifact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
 
 use crate::analyzer::semantic_model::Producer;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnostic;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnostic;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
 
 use crate::analyzer::semantic_model::Provenance;
 
@@ -67,8 +67,9 @@ pub struct RustDependencyPackAdapter;
 /// certify that a dependent claim selects only type arguments.
 /// #12734 records each item's rustdoc stability.
 /// #14450 records inherent impl self arguments, header trait bounds, and negative Sized impls.
+/// #17789 retains concrete (non-generic, unconditional) auto-trait impls.
 pub(crate) const RUST_PACK_PRODUCER_VERSION: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-16");
+    concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-18");
 
 /// Minimum `+rust-pack-<N>` producer revision whose `implemented_traits_complete`
 /// inventory retains synthetic `impl !Sized` on nongeneric structs (#14450).
@@ -176,6 +177,7 @@ impl DependencyPackAdapter for RustDependencyPackAdapter {
             }
         }
         DependencyPackProduction {
+            loss_report: Default::default(),
             pack: production.pack,
             diagnostics,
             suppressed_diagnostics: production.suppressed_diagnostics,
@@ -343,7 +345,7 @@ fn rust_dependency_production_request(
         .artifacts
         .first()
         .and_then(|artifact| artifact.rust_artifact_approximation.as_ref());
-    let mut selector = brokk_bifrost_semantic::analyzer::semantic_model::dependency::activation_selector_for_evidence(&dependency.evidence);
+    let mut selector = brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::activation_selector_for_evidence(&dependency.evidence);
     if let Some(record) = approximation {
         if let Some(package) = &mut selector.package {
             package.version = Some(record.activation_version_requirement.clone());
@@ -417,8 +419,8 @@ mod tests {
         symbols
     }
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::RustArtifactApproximation;
-    use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactPackProducer;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::RustArtifactApproximation;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactPackProducer;
 
     use crate::analyzer::rust::test_support::rustdoc_item as item;
 
@@ -603,6 +605,7 @@ mod tests {
         ResolvedDependency {
             id: format!("rust:widget@1.2.3:widget:x86_64-unknown-linux-gnu:{feature}"),
             evidence: crate::analyzer::semantic_model::SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "rust".to_owned(),
                 ecosystem: "cargo".to_owned(),
                 package: Some(CatalogCoordinate {
@@ -644,7 +647,7 @@ mod tests {
         .unwrap();
         let dependency = dependency(path.clone(), "default");
         let artifact =
-            brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_artifact(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact(
                 &path,
                 &ArtifactProducerLimits::default(),
             )
@@ -666,7 +669,7 @@ mod tests {
             .unwrap_or_else(|| panic!("an alias-target pack must be produced"));
         assert_eq!(
             produced.schema_version,
-            brokk_bifrost_semantic::analyzer::semantic_model::model::RUST_GENERIC_PARAMETER_KINDS_MIN_SCHEMA_VERSION
+            super::super::rustdoc_artifact::RUSTDOC_PACK_MAX_SCHEMA_VERSION
         );
         assert!(produced.schema_version <= RustDependencyPackAdapter.production_schema_version());
     }
@@ -724,9 +727,10 @@ mod tests {
             relabelled.schema_version = schema_version;
             // Legacy-schema comparison deliberately excludes the new certificate.
             for shard in &mut relabelled.shards {
-                if let brokk_bifrost_semantic::analyzer::semantic_model::AuthoredPayload::DeclarationFacts { types, members, .. } = &mut shard.payload {
+                if let brokk_bifrost_semantic_model::analyzer::semantic_model::AuthoredPayload::DeclarationFacts { types, members, .. } = &mut shard.payload {
                     for ty in types {
                         ty.rust_stability = None;
+                        ty.declaration_type_parameter_bounds = None;
                         for implementation in &mut ty.implemented_traits { implementation.rust_stability = None; }
                         for implementation in &mut ty.generic_trait_impls { implementation.implementation.rust_stability = None; }
                     }
@@ -740,7 +744,7 @@ mod tests {
             .unwrap();
             let limits = crate::analyzer::semantic_model::DecodeLimits::default();
             let manifest =
-                brokk_bifrost_semantic::analyzer::semantic_model::artifact::decode_manifest(
+                brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::decode_manifest(
                     &compiled.manifest_bytes,
                     &limits,
                 )
@@ -750,7 +754,7 @@ mod tests {
                 .shards
                 .iter()
                 .map(|shard| {
-                    let decoded = brokk_bifrost_semantic::analyzer::semantic_model::artifact::decode_shard_for_manifest(
+                    let decoded = brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::decode_shard_for_manifest(
                         &manifest,
                         &shard.descriptor,
                         &shard.bytes,

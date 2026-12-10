@@ -7,7 +7,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use brokk_bifrost_rql::sexp::{Expr, ExprKind, comments_in, flat_expr};
+use brokk_bifrost_rql_api::sexp::{Expr, ExprKind, comments_in, flat_expr};
 
 use super::schema::{PolicyRecord, RecordLayout, lookup_field, records_from_label};
 use super::source::PolicySourceError;
@@ -323,7 +323,7 @@ impl PolicyFormatter<'_> {
     }
 
     fn indent_width(&self, depth: usize) -> usize {
-        brokk_bifrost_rql::sexp::indent_width(depth, 2)
+        brokk_bifrost_rql_api::sexp::indent_width(depth, 2)
     }
 }
 

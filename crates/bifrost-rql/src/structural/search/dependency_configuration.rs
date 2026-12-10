@@ -46,6 +46,7 @@ fn mapping_identity(relation: &DependencyConfigurationRelation) -> String {
 /// Preserve every affected dependency witness. Only an exhaustive unique
 /// effective property and the same instance's supported version prove mitigation.
 #[allow(clippy::too_many_arguments)]
+// Effective resolution and its witness are not pairwise keyed equality.
 pub(super) fn execute_dependency_configuration(
     relation: &DependencyConfigurationRelation,
     configuration_seeds: &[crate::query::ConfigurationFactsSeed],
@@ -413,7 +414,7 @@ pub(super) fn execute_dependency_configuration(
     }
     if proof_budget_exhausted {
         diagnostics.push(cross_domain_diagnostic(CodeQueryDiagnosticCode::PipelineBudgetExhausted, CodeQueryDiagnosticImpact::Incomplete,
-            "dependency configuration retained evidence byte budget exhausted; affected witnesses remain with mitigated=false and omitted configuration proof".to_owned()));
+            brokk_bifrost_core::bounded_output::BoundedProse::fixed("dependency configuration retained evidence byte budget exhausted; affected witnesses remain with mitigated=false and omitted configuration proof")));
     }
     if !gaps.is_empty() {
         diagnostics.push(cross_domain_diagnostic(CodeQueryDiagnosticCode::CrossDomainDocumentIncomplete,

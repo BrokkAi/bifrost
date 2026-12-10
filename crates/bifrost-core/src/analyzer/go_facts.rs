@@ -25,6 +25,7 @@ pub const GO_SOURCE_HEADER_SQL: &str = "SELECT blob.id, marker.logical_rows, mar
      JOIN source_fact_readiness AS ready ON ready.blob_id = blob.id
      WHERE blob.blob_oid = ?1 AND blob.lang = 'go' AND blob.parse_variant = x'' AND blob.generation = ?2
        AND marker.facts_version = ?3 AND source.facts_version = ?4
+       AND source.structural_format_identity IS ?5
        AND source.publication_state = 'complete' AND meta.is_complete = 1 AND ready.available = 1";
 
 /// Version of the supplemental Go build-selection fact stored with the source

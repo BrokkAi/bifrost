@@ -33,12 +33,15 @@ test("classifies broad extended tools and excludes removed Git wrappers", () => 
   assert.equal(toolBelongsToSelection("analyze_diff", ["symbols"]), true);
   assert.equal(toolBelongsToSelection("compute_cyclomatic_complexity", ["symbols"]), false);
   assert.equal(capabilityForTool("query_code"), "query");
+  assert.equal(capabilityForTool("query_code_diagnostics"), "query");
   assert.equal(capabilityForTool("most_relevant_files"), "files");
   assert.equal(capabilityForTool("list_policies"), "policies");
   assert.equal(capabilityForTool("run_policy"), "policies");
   assert.equal(capabilityForTool("get_git_log"), undefined);
   assert.equal(capabilityForTool("jq"), undefined);
   assert.equal(toolBelongsToSelection("query_code", ["query"]), true);
+  assert.equal(toolBelongsToSelection("query_code_diagnostics", ["query"]), true);
+  assert.equal(toolBelongsToSelection("query_code_diagnostics", ["symbols"]), false);
   assert.equal(toolBelongsToSelection("run_policy", ["policies"]), true);
 });
 

@@ -80,6 +80,8 @@ pub struct EmbeddedSyntaxTree {
     pub anchor: usize,
     pub tree: tree_sitter::Tree,
     pub range: tree_sitter::Range,
+    /// Byte length of the exact wrapped input parsed for this tree.
+    pub wrapped_bytes: usize,
 }
 
 impl EmbeddedSyntaxTree {
@@ -110,6 +112,69 @@ pub struct EmbeddedSyntaxForest {
 pub enum EmbeddedSyntaxStop {
     Exceeded,
     Cancelled,
+    Memory(crate::execution_memory_budget::MemoryBudgetExceeded),
+}
+
+impl From<crate::execution_memory_budget::MemoryBudgetExceeded> for EmbeddedSyntaxStop {
+    fn from(error: crate::execution_memory_budget::MemoryBudgetExceeded) -> Self {
+        Self::Memory(error)
+    }
+}
+
+/// The shared structural construction admission interface.
+pub use super::admission::StructuralAdmission as EmbeddedSyntaxAdmission;
+
+struct UnboundedEmbeddedSyntaxAdmission;
+
+impl EmbeddedSyntaxAdmission for UnboundedEmbeddedSyntaxAdmission {
+    fn reserve(
+        &mut self,
+        _bytes: usize,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Ok(())
+    }
+
+    fn release(&mut self, _bytes: usize) {}
+}
+
+#[doc(hidden)]
+pub use super::admission::{
+    AdmissionFrame as ForestAdmission, reserve_vec as forest_vec_reserve,
+    vec_bytes as forest_vec_bytes,
+};
+
+fn forest_allocation_overflow() -> crate::execution_memory_budget::MemoryBudgetExceeded {
+    crate::execution_memory_budget::MemoryBudgetExceeded {
+        scope: crate::execution_memory_budget::MemoryBudgetScope::Request,
+        attempted_bytes: usize::MAX,
+        live_bytes: 0,
+        capacity_bytes: usize::MAX,
+    }
+}
+
+fn forest_table_bytes<T>(
+    capacity: usize,
+) -> Result<usize, crate::execution_memory_budget::MemoryBudgetExceeded> {
+    let entry_size = std::mem::size_of::<T>();
+    if capacity
+        .checked_mul(entry_size.saturating_add(4))
+        .is_none_or(|bytes| bytes > isize::MAX as usize / 2)
+    {
+        return Err(forest_allocation_overflow());
+    }
+    let bytes = crate::allocation_size::hash_table_heap_bytes(capacity, entry_size);
+    if bytes == usize::MAX {
+        Err(forest_allocation_overflow())
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn forest_vec_drop<T>(vec: Vec<T>, admission: &mut dyn EmbeddedSyntaxAdmission) {
+    let bytes = forest_vec_bytes::<T>(vec.capacity())
+        .expect("admitted vector capacity remains representable");
+    drop(vec);
+    admission.release(bytes);
 }
 
 impl EmbeddedSyntaxForest {
@@ -136,6 +201,28 @@ impl EmbeddedSyntaxForest {
         max_trees: usize,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Self, EmbeddedSyntaxStop> {
+        Self::parse_with_admission(
+            spec,
+            root,
+            source,
+            max_trees,
+            cancellation,
+            &mut UnboundedEmbeddedSyntaxAdmission,
+        )
+    }
+
+    /// Admit forest-owned buffers; each language hook separately admits its
+    /// parser and fragment allocations. The caller holds `admission` until
+    /// after the returned forest is dropped or transferred to a retained owner.
+    #[doc(hidden)]
+    pub fn parse_with_admission(
+        spec: &dyn StructuralSpec,
+        root: Node<'_>,
+        source: &str,
+        max_trees: usize,
+        cancellation: Option<&CancellationToken>,
+        admission: &mut dyn EmbeddedSyntaxAdmission,
+    ) -> Result<Self, EmbeddedSyntaxStop> {
         if spec.embedded_syntax_kinds().is_empty() {
             return Ok(Self {
                 trees: Vec::new(),
@@ -144,6 +231,7 @@ impl EmbeddedSyntaxForest {
                 by_anchor: crate::hash::HashMap::default(),
             });
         }
+        let mut admission = ForestAdmission::new(admission);
         let mut trees: Vec<EmbeddedSyntaxTree> = Vec::new();
         let mut parents = Vec::new();
         let mut index = 0;
@@ -155,47 +243,71 @@ impl EmbeddedSyntaxForest {
                 trees[index - 1].root()
             };
             let mut additions = Vec::new();
-            let mut pending = vec![root];
+            let mut pending = Vec::new();
+            forest_vec_reserve(&mut pending, 1, &mut admission)?;
+            pending.push(root);
             while let Some(node) = pending.pop() {
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
                     return Err(EmbeddedSyntaxStop::Cancelled);
                 }
-                let embedded = if spec.embedded_syntax_kinds().contains(&node.kind()) {
-                    spec.embedded_syntax(node, source)
+                let mut embedded = if spec.embedded_syntax_kinds().contains(&node.kind()) {
+                    spec.embedded_syntax(node, source, &mut admission)
+                        .map_err(EmbeddedSyntaxStop::Memory)?
                 } else {
                     Vec::new()
                 };
                 if !embedded.is_empty() {
-                    retained_nodes = embedded.iter().fold(retained_nodes, |total, tree| {
-                        total.saturating_add(tree.root().descendant_count())
-                    });
+                    retained_nodes = embedded.iter().try_fold(retained_nodes, |total, tree| {
+                        total
+                            .checked_add(tree.root().descendant_count())
+                            .ok_or_else(forest_allocation_overflow)
+                    })?;
                     if retained_nodes > max_trees {
                         return Err(EmbeddedSyntaxStop::Exceeded);
                     }
-                    let batch_base = trees.len() + additions.len();
+                    let batch_base = trees
+                        .len()
+                        .checked_add(additions.len())
+                        .ok_or_else(forest_allocation_overflow)?;
                     for fragment in &embedded {
                         let (anchor, host) = if fragment.anchor == node.id() {
                             (node, index.checked_sub(1))
                         } else {
                             let mut found = None;
                             for (offset, sibling) in embedded.iter().enumerate() {
-                                let mut pending = vec![sibling.root()];
+                                let mut pending = Vec::new();
+                                forest_vec_reserve(&mut pending, 1, &mut admission)?;
+                                pending.push(sibling.root());
                                 while let Some(candidate) = pending.pop() {
                                     if candidate.id() == fragment.anchor {
-                                        found = Some((candidate, Some(batch_base + offset)));
+                                        found = Some((
+                                            candidate,
+                                            Some(
+                                                batch_base
+                                                    .checked_add(offset)
+                                                    .ok_or_else(forest_allocation_overflow)?,
+                                            ),
+                                        ));
                                         break;
                                     }
+                                    forest_vec_reserve(
+                                        &mut pending,
+                                        candidate.child_count(),
+                                        &mut admission,
+                                    )?;
                                     crate::analyzer::tree_walk::push_children_reversed(
                                         candidate,
                                         &mut pending,
                                     );
                                 }
+                                forest_vec_drop(pending, &mut admission);
                                 if found.is_some() {
                                     break;
                                 }
                             }
                             found.expect("an embedded anchor belongs to its host or its batch")
                         };
+                        forest_vec_reserve(&mut parents, 1, &mut admission)?;
                         parents.push(EmbeddedSyntaxParent {
                             host,
                             range: Span {
@@ -205,17 +317,25 @@ impl EmbeddedSyntaxForest {
                             kind: anchor.kind_id(),
                         });
                     }
-                    additions.extend(embedded);
+                    forest_vec_reserve(&mut additions, embedded.len(), &mut admission)?;
+                    additions.append(&mut embedded);
                 } else {
+                    forest_vec_reserve(&mut pending, node.named_child_count(), &mut admission)?;
                     crate::analyzer::tree_walk::push_named_children_reversed_as(
                         node,
                         &mut pending,
                         |child| child,
                     );
                 }
+                forest_vec_drop(embedded, &mut admission);
             }
-            trees.extend(additions);
-            index += 1;
+            forest_vec_drop(pending, &mut admission);
+            forest_vec_reserve(&mut trees, additions.len(), &mut admission)?;
+            trees.append(&mut additions);
+            forest_vec_drop(additions, &mut admission);
+            index = index
+                .checked_add(1)
+                .ok_or_else(forest_allocation_overflow)?;
             if index > trees.len() {
                 break;
             }
@@ -223,13 +343,35 @@ impl EmbeddedSyntaxForest {
         let mut by_anchor: crate::hash::HashMap<usize, Vec<usize>> =
             crate::hash::HashMap::default();
         for (index, tree) in trees.iter().enumerate() {
-            by_anchor.entry(tree.anchor).or_default().push(index);
+            if !by_anchor.contains_key(&tree.anchor) && by_anchor.len() == by_anchor.capacity() {
+                let old = forest_table_bytes::<(usize, Vec<usize>)>(by_anchor.capacity())?;
+                let needed = by_anchor
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(forest_allocation_overflow)?;
+                let new = forest_table_bytes::<(usize, Vec<usize>)>(needed)?;
+                admission.reserve(new)?;
+                by_anchor
+                    .try_reserve(1)
+                    .map_err(|_| forest_allocation_overflow())?;
+                assert!(forest_table_bytes::<(usize, Vec<usize>)>(by_anchor.capacity())? <= new);
+                admission.release(old);
+            }
+            let indices = by_anchor.entry(tree.anchor).or_default();
+            forest_vec_reserve(indices, 1, &mut admission)?;
+            indices.push(index);
         }
-        let by_root = trees
-            .iter()
-            .enumerate()
-            .map(|(index, tree)| (tree.root().id(), index))
-            .collect();
+        let root_bytes = forest_table_bytes::<(usize, usize)>(trees.len())?;
+        admission.reserve(root_bytes)?;
+        let mut by_root = crate::hash::HashMap::default();
+        by_root
+            .try_reserve(trees.len())
+            .map_err(|_| forest_allocation_overflow())?;
+        assert!(forest_table_bytes::<(usize, usize)>(by_root.capacity())? <= root_bytes);
+        for (index, tree) in trees.iter().enumerate() {
+            by_root.insert(tree.root().id(), index);
+        }
+        admission.finish();
         Ok(Self {
             trees,
             parents,
@@ -270,6 +412,25 @@ impl EmbeddedSyntaxForest {
             );
         }
         self.logical_parent_in_context(primary, node, owner, |host| host)
+    }
+
+    /// Physical hosts of one embedded node, closest first, including the
+    /// primary source when a recorded host chain reaches it.
+    pub fn enclosing_tree_hosts<'a>(
+        &'a self,
+        primary: &'a tree_sitter::Tree,
+        mut owner: &'a tree_sitter::Tree,
+        mut node: Node<'a>,
+    ) -> Vec<&'a tree_sitter::Tree> {
+        let mut hosts = Vec::new();
+        while let Some((host, parent)) = self.logical_parent_with_owner(primary, owner, node) {
+            if !std::ptr::eq(host, owner) {
+                hosts.push(host);
+            }
+            owner = host;
+            node = parent;
+        }
+        hosts
     }
 
     fn logical_parent_in_context<'a, C>(
@@ -351,14 +512,48 @@ impl EmbeddedSyntaxForest {
         collector: &mut crate::analyzer::source_facts::PrimarySourceFactCollector<'_>,
         cancellation: Option<&CancellationToken>,
     ) -> bool {
+        self.try_register_occurrences(collector, cancellation)
+            .is_ok()
+    }
+
+    /// As above, preserving the reason the source arena could not be filled.
+    pub fn try_register_occurrences(
+        &self,
+        collector: &mut crate::analyzer::source_facts::PrimarySourceFactCollector<'_>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), super::collector::StructuralFactCollectorStop> {
         self.for_each_node(|_, node| {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return Err(());
+                return Err(super::collector::StructuralFactCollectorStop::Cancelled);
             }
-            collector.intern_embedded_node(node);
+            collector
+                .try_intern_embedded_node(node)
+                .ok_or(super::collector::StructuralFactCollectorStop::IndexOverflow)?;
             Ok(())
         })
-        .is_ok()
+    }
+
+    /// Register embedded occurrences with the source arena's admission owner.
+    pub fn try_register_occurrences_with_admission(
+        &self,
+        collector: &mut crate::analyzer::source_facts::PrimarySourceFactCollector<'_>,
+        cancellation: Option<&CancellationToken>,
+        admission: &mut dyn super::admission::StructuralAdmission,
+    ) -> Result<(), super::collector::StructuralFactCollectorStop> {
+        self.for_each_node(|_, node| {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(super::collector::StructuralFactCollectorStop::Cancelled);
+            }
+            collector
+                .try_intern_node_with_admission(
+                    node,
+                    SourceOccurrenceProvenance::Embedded,
+                    admission,
+                )
+                .map_err(super::collector::StructuralFactCollectorStop::Memory)?
+                .ok_or(super::collector::StructuralFactCollectorStop::IndexOverflow)?;
+            Ok(())
+        })
     }
 
     /// Visit admitted nodes in forest order. An anchor from a parent fragment
@@ -368,15 +563,9 @@ impl EmbeddedSyntaxForest {
         mut visit: impl FnMut(usize, Node<'tree>) -> Result<(), E>,
     ) -> Result<(), E> {
         for tree in &self.trees {
-            let mut pending = vec![tree.root()];
-            while let Some(node) = pending.pop() {
-                visit(tree.anchor, node)?;
-                crate::analyzer::tree_walk::push_named_children_reversed_as(
-                    node,
-                    &mut pending,
-                    |child| child,
-                );
-            }
+            crate::analyzer::tree_walk::try_walk_named_children_preorder(tree.root(), |node| {
+                visit(tree.anchor, node)
+            })?;
         }
         Ok(())
     }
@@ -423,14 +612,48 @@ pub trait StructuralFileHooks<'tree> {
         node: Node<'tree>,
         source: &str,
         charge: &mut dyn FnMut(usize) -> Result<(), super::collector::StructuralFactCollectorStop>,
+        admission: Option<&mut dyn super::admission::StructuralAdmission>,
     ) -> Result<
         Option<super::callable::CalleeProvenanceFact>,
         super::collector::StructuralFactCollectorStop,
     >;
 }
 
+/// Evaluation frequency of a loop syntax node child or descendant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopChildFrequency {
+    PerIteration,
+    OncePerEntry,
+    /// Classify this child's named children instead (at most two descents).
+    Descend,
+    Unknown,
+}
+
 pub trait StructuralSpec: Send + Sync + 'static {
     fn language(&self) -> Language;
+
+    /// Whether a decorator's callee is implicitly applied to its declaration.
+    fn decorator_callee_is_implicit_application(&self) -> bool {
+        false
+    }
+
+    /// Whether every normalized BooleanLiteral is a reserved, non-shadowable keyword.
+    fn boolean_literal_is_reserved(&self) -> bool {
+        false
+    }
+
+    /// Whether every normalized NullLiteral is a reserved, non-shadowable keyword.
+    fn null_literal_is_reserved(&self) -> bool {
+        false
+    }
+
+    /// Classify a child or descendant of a loop. Unsupported or recovered layouts
+    /// must return Unknown; callers must not treat it as a negative proof.
+    /// Descend requests classification of the child's named children with the
+    /// same loop node; after two descents, Descend is treated as Unknown.
+    fn loop_child_frequency(&self, _loop_node: Node<'_>, _child: Node<'_>) -> LoopChildFrequency {
+        LoopChildFrequency::Unknown
+    }
 
     /// Passing modes whose absence from argument role edges this adapter can
     /// prove. An adapter may declare a mode only when every argument container
@@ -501,6 +724,11 @@ pub trait StructuralSpec: Send + Sync + 'static {
         _source: &str,
     ) -> Option<std::sync::Arc<dyn crate::analyzer::prepared_syntax::SourcePreprocessor>> {
         None
+    }
+
+    /// Whether admitted extraction requires a resident source preprocessor.
+    fn requires_preprocessor(&self) -> bool {
+        false
     }
 
     /// A tree re-parsed around syntax the bundled grammar cannot represent, or
@@ -627,6 +855,18 @@ pub trait StructuralSpec: Send + Sync + 'static {
         Ok(self.call_site_context(root, source))
     }
 
+    /// Admission-aware per-file context construction.
+    fn call_site_context_limited_with_admission(
+        &self,
+        root: Node<'_>,
+        source: &str,
+        max_work_items: usize,
+        cancellation: Option<&crate::cancellation::CancellationToken>,
+        _admission: Option<&mut dyn super::admission::StructuralAdmission>,
+    ) -> Result<CallSiteContext, super::collector::StructuralFactCollectorStop> {
+        self.call_site_context_limited(root, source, max_work_items, cancellation)
+    }
+
     /// What this adapter's grammar says about the call site at `node`, whose
     /// normalized kind satisfies [`NormalizedKind::Call`].
     ///
@@ -651,6 +891,7 @@ pub trait StructuralSpec: Send + Sync + 'static {
         _node: Node<'_>,
         _source: &str,
         _charge: &mut dyn FnMut(usize) -> Result<(), super::collector::StructuralFactCollectorStop>,
+        _admission: Option<&mut dyn super::admission::StructuralAdmission>,
     ) -> Result<
         Option<super::callable::CalleeProvenanceFact>,
         super::collector::StructuralFactCollectorStop,
@@ -660,8 +901,13 @@ pub trait StructuralSpec: Send + Sync + 'static {
 
     /// Whether this adapter can model `role` precisely enough to evaluate a
     /// query that asks for it.
-    fn supports_role(&self, _role: Role) -> bool {
-        true
+    fn supports_role(&self, role: Role) -> bool {
+        !matches!(role, Role::Block)
+    }
+
+    /// Whether this adapter supports a newly introduced kind/role combination.
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        &[]
     }
 
     /// Exact normalized owner kinds for which this adapter certifies a list role.
@@ -707,11 +953,42 @@ pub trait StructuralSpec: Send + Sync + 'static {
         false
     }
 
+    /// Admission-aware form of the absent-value check.
+    fn try_string_literal_value_may_be_absent(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        _admission: Option<&mut dyn super::admission::StructuralAdmission>,
+    ) -> Result<bool, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Ok(self.string_literal_value_may_be_absent(node, source))
+    }
+
+    /// Whether the source spelling of a normalized string-literal fact names a
+    /// literal that has no string value by construction, such as a character,
+    /// byte-string or C-string literal. An exact-value query then decides it as
+    /// a non-match; a literal that lacks a value for any other reason (an
+    /// undecodable escape, an interpolation) stays incomplete. The spelling is
+    /// the text of a node the grammar already selected; implementations
+    /// classify its prefix and must not parse it.
+    fn string_literal_has_no_str_value(&self, _spelling: &str) -> bool {
+        false
+    }
+
     /// Exact decoded value of a node normalized as
     /// [`NormalizedKind::StringLiteral`]. The adapter must read the grammar's
     /// string-content and escape nodes rather than trimming source text.
     fn string_literal_value(&self, _node: Node<'_>, _source: &str) -> Option<String> {
         None
+    }
+
+    /// Decode a value with prospective admission for its returned backing.
+    fn try_string_literal_value(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        _admission: Option<&mut dyn super::admission::StructuralAdmission>,
+    ) -> Result<Option<String>, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Ok(self.string_literal_value(node, source))
     }
 
     /// Whether a normalized string-literal expression has parenthesized
@@ -758,11 +1035,54 @@ pub trait StructuralSpec: Send + Sync + 'static {
         None
     }
 
+    /// Admit the shared decimal decoder and optional separator-compaction
+    /// buffer before an adapter constructs a canonical integer value.
+    fn try_integer_literal_value(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<&mut dyn super::admission::StructuralAdmission>,
+    ) -> Result<Option<IntegerLiteralValue>, crate::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        use super::admission::{AdmissionFrame, reserve_array, vec_bytes};
+        let Some(admission) = admission.filter(|_| self.supports_integer_literal_value()) else {
+            return Ok(self.integer_literal_value(node, source));
+        };
+        let source_bytes = node.end_byte() - node.start_byte();
+        let decimal_capacity = super::facts::integer_literal_decimal_capacity(source_bytes).ok_or(
+            crate::execution_memory_budget::MemoryBudgetExceeded {
+                scope: crate::execution_memory_budget::MemoryBudgetScope::Request,
+                attempted_bytes: usize::MAX,
+                live_bytes: 0,
+                capacity_bytes: usize::MAX,
+            },
+        )?;
+        let mut frame = AdmissionFrame::new(admission);
+        reserve_array::<u8>(source_bytes, &mut frame)?;
+        reserve_array::<u8>(decimal_capacity, &mut frame)?;
+        reserve_array::<u8>(decimal_capacity, &mut frame)?;
+        let value = self.integer_literal_value(node, source);
+        if let Some(decimal) = value.as_ref().and_then(|value| value.decimal.as_ref()) {
+            frame.transfer(vec_bytes::<u8>(decimal.capacity())?);
+        }
+        Ok(value)
+    }
+
     /// Whether a Python dictionary entry repeats an earlier key by decoded
     /// literal value. `None` means the key syntax is outside the supported
     /// literal subset.
     fn duplicate_dictionary_key(&self, _node: Node<'_>, _source: &str) -> Option<bool> {
         None
+    }
+
+    /// Classify a duplicate key with scoped admission for temporary values.
+    fn try_duplicate_dictionary_key(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        _admission: Option<&mut dyn super::admission::StructuralAdmission>,
+    ) -> Result<Option<bool>, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Ok(self.duplicate_dictionary_key(node, source))
     }
 
     /// Whether this adapter can classify duplicate keys in dictionary
@@ -791,8 +1111,12 @@ pub trait StructuralSpec: Send + Sync + 'static {
         &self,
         _node: Node<'_>,
         _source: &str,
-    ) -> Option<super::facts::DeclarationAttributes> {
-        None
+        _admission: Option<&mut dyn super::admission::StructuralAdmission>,
+    ) -> Result<
+        Option<super::facts::DeclarationAttributes>,
+        crate::execution_memory_budget::MemoryBudgetExceeded,
+    > {
+        Ok(None)
     }
 
     /// Whether this adapter records AST-backed async modifiers for callable facts.
@@ -858,13 +1182,16 @@ pub trait StructuralSpec: Send + Sync + 'static {
     /// return [`super::materialization::NO_MATERIALIZATION_SUPPORT`].
     fn materialization_support(&self) -> &DeclarationMaterializationSupport;
 
-    /// Source export declarations derived directly from a prepared parse tree.
-    ///
-    /// These rows are query-time facts. Adapters that do not use this source
-    /// form return `None`; Python uses it for a module-level `__all__` list so
-    /// its exports do not need a serialized materialization payload.
-    fn source_export_facts(&self, _root: Node<'_>, _source: &str) -> Option<SourceExportFacts> {
-        None
+    /// Query-time source export facts and their curated surface, read together.
+    /// None means the step callback stopped the read; the inner None means
+    /// the adapter has no source-export facts.
+    fn source_exports(
+        &self,
+        _root: Node<'_>,
+        _source: &str,
+        _step: &mut dyn FnMut() -> bool,
+    ) -> Option<(Option<SourceExportFacts>, CuratedExportSurface)> {
+        Some((None, CuratedExportSurface::Absent))
     }
 
     /// Which parts of the reference-edge domain this adapter answers: whether
@@ -900,6 +1227,25 @@ pub trait StructuralSpec: Send + Sync + 'static {
     /// ordinary local rather than a member.
     fn scope_formation(&self, kind: NormalizedKind) -> ScopeFormation {
         default_scope_formation(kind)
+    }
+
+    /// Whether this scope kind needs syntax to decide if a particular node opens a scope.
+    fn scope_formation_needs_syntax(&self, _kind: NormalizedKind) -> bool {
+        false
+    }
+
+    /// Refine a scope-forming fact using its exact syntax node.
+    fn scope_node_opens_scope(&self, _node: Node<'_>, _kind: NormalizedKind) -> bool {
+        true
+    }
+
+    /// Whether unqualified binding lookup stops after consulting this scope.
+    fn scope_stops_binding_lookup(
+        &self,
+        _kind: NormalizedKind,
+        _namespace: Option<Namespace>,
+    ) -> bool {
+        false
     }
 
     /// Select the owner of a binder from its nearest scope and successive parents.
@@ -1075,6 +1421,11 @@ pub trait StructuralSpec: Send + Sync + 'static {
         ImportActivation::scope_wide(scope)
     }
 
+    /// Whether these roles encode an unresolved classification for one token.
+    fn withholds_ambiguous_occurrence_roles(&self, _roles: &[OccurrenceRole]) -> bool {
+        false
+    }
+
     /// The namespace an occurrence of `role` resolves in, where `declares` is
     /// the normalized kind of the fact this token names -- the enclosing fact
     /// whose own name span is exactly this token, and `None` when the token
@@ -1091,24 +1442,12 @@ pub trait StructuralSpec: Send + Sync + 'static {
         default_occurrence_namespace(role, declares)
     }
 
-    /// The public surface the file rooted at `root` curates by listing names
-    /// rather than by marking each declaration (Python's module-level
-    /// `__all__`), gathered once per file so
-    /// [`Self::indirection_relation`] can read it per token.
-    ///
-    /// The default is [`CuratedExportSurface::Absent`], which is the honest
-    /// answer for a language whose exports are decided declaration by
-    /// declaration.
-    fn curated_export_surface(&self, _root: Node<'_>, _source: &str) -> CuratedExportSurface {
-        CuratedExportSurface::Absent
-    }
-
     /// The indirection relation an import/export token participates in:
     /// `Import` for a plain import, `Export` for an export of a local
     /// declaration, `ReExport` for an export whose subject comes from
     /// elsewhere (`pub use`, `export ... from`, a name on Python's `__all__`).
     /// Read from the token's enclosing statement through AST fields, plus the
-    /// file's `surface` from [`Self::curated_export_surface`].
+    /// file's `surface` from [`Self::source_exports`].
     ///
     /// `None` means the adapter cannot classify this token; the derivation
     /// layer then treats an import-target token as a plain `Import` — which is
@@ -1195,8 +1534,13 @@ pub trait StructuralSpec: Send + Sync + 'static {
         &[]
     }
 
-    fn embedded_syntax(&self, _node: Node<'_>, _source: &str) -> Vec<EmbeddedSyntaxTree> {
-        Vec::new()
+    fn embedded_syntax(
+        &self,
+        _node: Node<'_>,
+        _source: &str,
+        _admission: &mut dyn EmbeddedSyntaxAdmission,
+    ) -> Result<Vec<EmbeddedSyntaxTree>, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Ok(Vec::new())
     }
 
     fn embedded_leaf_facts(
@@ -1205,8 +1549,9 @@ pub trait StructuralSpec: Send + Sync + 'static {
         _kind: NormalizedKind,
         _source: &str,
         _cancellation: Option<&CancellationToken>,
-    ) -> Vec<EmbeddedLeafFact> {
-        Vec::new()
+        _sink: &mut EmbeddedLeafSink<'_>,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Ok(())
     }
 
     /// Whether this adapter can produce facts satisfying `kind`.
@@ -1216,6 +1561,237 @@ pub trait StructuralSpec: Send + Sync + 'static {
 
     /// Attach the fact's name and role edges by reading AST fields of `node`.
     fn extract(&self, node: Node<'_>, kind: NormalizedKind, sink: &mut RoleSink<'_>);
+}
+
+/// Admission-aware buffer of source-backed embedded leaf facts.
+pub struct EmbeddedLeafSink<'a> {
+    facts: Vec<EmbeddedLeafFact>,
+    admission: Option<&'a mut dyn super::admission::StructuralAdmission>,
+    construct_bytes: usize,
+}
+
+impl<'a> EmbeddedLeafSink<'a> {
+    pub fn new(admission: Option<&'a mut dyn super::admission::StructuralAdmission>) -> Self {
+        Self {
+            facts: Vec::new(),
+            admission,
+            construct_bytes: 0,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        fact: EmbeddedLeafFact,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        if let Some(admission) = &mut self.admission {
+            super::admission::try_push(&mut self.facts, fact, *admission)
+        } else {
+            self.facts.push(fact);
+            Ok(())
+        }
+    }
+
+    pub fn extend(
+        &mut self,
+        facts: impl IntoIterator<Item = EmbeddedLeafFact>,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        for fact in facts {
+            self.push(fact)?;
+        }
+        Ok(())
+    }
+
+    /// Hold a temporary producer allocation while facts are streamed into this sink.
+    pub fn temporary(
+        &mut self,
+        bytes: usize,
+    ) -> Result<EmbeddedLeafTemporary<'_, 'a>, crate::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        if let Some(admission) = &mut self.admission {
+            admission.reserve(bytes)?;
+        }
+        Ok(EmbeddedLeafTemporary { sink: self, bytes })
+    }
+
+    pub fn finish(self) -> Vec<EmbeddedLeafFact> {
+        let (facts, bytes) = self.finish_with_charges();
+        assert_eq!(bytes, 0, "charged constructs require finish_with_charges");
+        facts
+    }
+
+    pub fn finish_with_charges(mut self) -> (Vec<EmbeddedLeafFact>, usize) {
+        (
+            std::mem::take(&mut self.facts),
+            std::mem::take(&mut self.construct_bytes),
+        )
+    }
+}
+
+impl Drop for EmbeddedLeafSink<'_> {
+    fn drop(&mut self) {
+        if let Some(admission) = &mut self.admission {
+            let bytes = super::admission::vec_bytes::<EmbeddedLeafFact>(self.facts.capacity())
+                .expect("allocated leaf vector has representable size");
+            admission.release(bytes);
+            admission.release(self.construct_bytes);
+        }
+    }
+}
+
+/// Releases a producer's temporary charge after its backing allocation dies.
+pub struct EmbeddedLeafTemporary<'a, 'sink> {
+    sink: &'a mut EmbeddedLeafSink<'sink>,
+    bytes: usize,
+}
+
+impl EmbeddedLeafTemporary<'_, '_> {
+    /// Transfer a construct already charged to this guard into the sink.
+    pub fn push_with_construct_charge(
+        &mut self,
+        fact: EmbeddedLeafFact,
+        bytes: usize,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        assert!(
+            bytes <= self.bytes,
+            "construct charge must belong to the guard"
+        );
+        let total = self
+            .sink
+            .construct_bytes
+            .checked_add(bytes)
+            .expect("admitted charge fits");
+        self.sink.push(fact)?;
+        self.bytes -= bytes;
+        self.sink.construct_bytes = total;
+        Ok(())
+    }
+}
+
+impl<'sink> std::ops::Deref for EmbeddedLeafTemporary<'_, 'sink> {
+    type Target = EmbeddedLeafSink<'sink>;
+
+    fn deref(&self) -> &Self::Target {
+        self.sink
+    }
+}
+
+impl std::ops::DerefMut for EmbeddedLeafTemporary<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.sink
+    }
+}
+
+impl super::admission::StructuralAdmission for EmbeddedLeafTemporary<'_, '_> {
+    fn reserve(
+        &mut self,
+        bytes: usize,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        let live = self.bytes.checked_add(bytes).ok_or(
+            crate::execution_memory_budget::MemoryBudgetExceeded {
+                scope: crate::execution_memory_budget::MemoryBudgetScope::Request,
+                attempted_bytes: bytes,
+                live_bytes: self.bytes,
+                capacity_bytes: usize::MAX,
+            },
+        )?;
+        if let Some(admission) = &mut self.sink.admission {
+            admission.reserve(bytes)?;
+        }
+        self.bytes = live;
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: usize) {
+        assert!(bytes <= self.bytes, "cannot release unreserved bytes");
+        if let Some(admission) = &mut self.sink.admission {
+            admission.release(bytes);
+        }
+        self.bytes -= bytes;
+    }
+}
+
+impl Drop for EmbeddedLeafTemporary<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(admission) = &mut self.sink.admission {
+            admission.release(self.bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod embedded_leaf_admission_tests {
+    use super::*;
+    use crate::analyzer::structural::admission::{AdmissionFrame, StructuralAdmission};
+    use crate::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+
+    #[derive(Default)]
+    struct Owner {
+        live: usize,
+        limit: usize,
+    }
+
+    impl StructuralAdmission for Owner {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit - self.live {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+
+    #[test]
+    fn temporary_scratch_releases_after_refusal() {
+        let mut owner = Owner { live: 0, limit: 64 };
+        {
+            let mut sink = EmbeddedLeafSink::new(Some(&mut owner));
+            let mut scratch = sink.temporary(8).unwrap();
+            {
+                let mut frame = AdmissionFrame::new(&mut scratch);
+                frame.reserve(56).unwrap();
+                assert!(frame.reserve(1).is_err());
+            }
+            scratch.reserve(56).unwrap();
+        }
+        assert_eq!(owner.live, 0);
+    }
+
+    #[test]
+    fn sink_refusal_releases_transferred_constructs_and_backing() {
+        let mut owner = Owner {
+            live: 0,
+            limit: 4096,
+        };
+        {
+            let mut sink = EmbeddedLeafSink::new(Some(&mut owner));
+            let mut scratch = sink.temporary(0).unwrap();
+            let bytes = crate::allocation_size::conservative_heap_bytes(1);
+            scratch.reserve(bytes).unwrap();
+            let fact = EmbeddedLeafFact {
+                kind: NormalizedKind::RegexPattern,
+                range: Range {
+                    start_byte: 0,
+                    end_byte: 1,
+                    start_line: 1,
+                    end_line: 1,
+                },
+                parent: None,
+                construct: Some("x".to_owned()),
+                occurrence_role: None,
+            };
+            scratch.push_with_construct_charge(fact, bytes).unwrap();
+            assert!(scratch.reserve(4096).is_err());
+        }
+        assert_eq!(owner.live, 0);
+    }
 }
 
 /// Kind-table lookup compiled against a concrete grammar: node kind id →
@@ -1287,12 +1863,17 @@ pub struct RoleSink<'a> {
     max_roles: usize,
     cancellation: Option<&'a CancellationToken>,
     stop: Option<RoleSinkStop>,
+    admission: Option<&'a mut dyn super::admission::StructuralAdmission>,
 }
 
 /// The adapter's explicit treatment of one direct child of a covered list.
 pub enum CoveredChildDisposition<'tree> {
     Include(Node<'tree>),
-    IncludeMany(Vec<Node<'tree>>),
+    /// Classify the direct named children of an intermediate syntax node.
+    Flatten(
+        Node<'tree>,
+        fn(Node<'tree>) -> CoveredChildDisposition<'tree>,
+    ),
     Exclude(&'static str),
     Gap(RoleCoverageGap),
 }
@@ -1310,9 +1891,107 @@ pub type RoleSinkParts = (
 pub enum RoleSinkStop {
     Exceeded,
     Cancelled,
+    IndexOverflow,
+    Memory(crate::execution_memory_budget::MemoryBudgetExceeded),
+}
+
+fn push_role_value<T>(
+    admission: &mut Option<&mut dyn super::admission::StructuralAdmission>,
+    stop: &mut Option<RoleSinkStop>,
+    values: &mut Vec<T>,
+    value: T,
+) -> bool {
+    if stop.is_some() {
+        return false;
+    }
+    if let Some(admission) = admission {
+        if let Err(error) = super::admission::try_push(values, value, *admission) {
+            *stop = Some(RoleSinkStop::Memory(error));
+            return false;
+        }
+    } else {
+        values.push(value);
+    }
+    true
 }
 
 impl<'a> RoleSink<'a> {
+    fn checked_node(&mut self, node: Node<'_>) -> Option<SourceOccurrenceId> {
+        if self.stop.is_some() {
+            return None;
+        }
+        let result = if let Some(admission) = &mut self.admission {
+            match self.source_facts.try_intern_node_admitted(node, *admission) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.stop.get_or_insert(RoleSinkStop::Memory(error));
+                    return None;
+                }
+            }
+        } else {
+            self.source_facts.try_intern_node(node)
+        };
+        if result.is_none() {
+            self.stop.get_or_insert(RoleSinkStop::IndexOverflow);
+        }
+        result
+    }
+
+    fn checked_span(&mut self, span: Span) -> Option<SourceOccurrenceId> {
+        if self.stop.is_some() {
+            return None;
+        }
+        let result = if let Some(admission) = &mut self.admission {
+            match self.source_facts.try_intern_subspan_bytes_admitted(
+                span.start_byte,
+                span.end_byte,
+                SourceOccurrenceProvenance::ExplicitSubspan,
+                *admission,
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.stop.get_or_insert(RoleSinkStop::Memory(error));
+                    return None;
+                }
+            }
+        } else {
+            self.source_facts.try_intern_subspan_bytes(
+                span.start_byte,
+                span.end_byte,
+                SourceOccurrenceProvenance::ExplicitSubspan,
+            )
+        };
+        if result.is_none() {
+            self.stop.get_or_insert(RoleSinkStop::IndexOverflow);
+        }
+        result
+    }
+
+    /// Record the outcome of a list whose edges are emitted by the adapter's
+    /// budget-checked walk. A stopped sink aborts collection instead of
+    /// publishing a partial coverage outcome.
+    pub fn record_role_coverage(
+        &mut self,
+        role: Role,
+        coverage: RoleCoverage,
+        container: Option<Node<'_>>,
+    ) {
+        debug_assert!(role.has_coverage());
+        push_role_value(
+            &mut self.admission,
+            &mut self.stop,
+            &mut self.coverage,
+            (
+                role,
+                coverage,
+                container.map(|node| Span {
+                    start_byte: node.start_byte(),
+                    end_byte: node.end_byte(),
+                }),
+            ),
+        );
+    }
+
     /// Visit each direct named, non-extra child of a certified written list.
     /// `container` is an error when the list has no syntactic container; the
     /// adapter supplies the precise refusal gap in that case.
@@ -1334,7 +2013,12 @@ impl<'a> RoleSink<'a> {
                 for gap in gaps.iter() {
                     coverage.add_gap(gap);
                 }
-                self.coverage.push((role, coverage, None));
+                push_role_value(
+                    &mut self.admission,
+                    &mut self.stop,
+                    &mut self.coverage,
+                    (role, coverage, None),
+                );
                 return coverage;
             }
         };
@@ -1343,30 +2027,85 @@ impl<'a> RoleSink<'a> {
             .named_children(&mut cursor)
             .filter(|child| !child.is_extra())
         {
+            if self.stop.is_some() {
+                break;
+            }
             if child.is_error() || child.is_missing() {
                 coverage.add_gap(RoleCoverageGap::Recovery);
                 continue;
             }
             match disposition(child) {
                 CoveredChildDisposition::Include(target) => self.role(role, target),
-                CoveredChildDisposition::IncludeMany(targets) => {
-                    debug_assert!(!targets.is_empty());
-                    for target in targets {
-                        self.role(role, target);
+                CoveredChildDisposition::Flatten(root, classify) => {
+                    let mut stack = Vec::new();
+                    for index in (0..root.named_child_count()).rev() {
+                        let child = root
+                            .named_child(index)
+                            .expect("named child index in bounds");
+                        if !push_role_value(
+                            &mut self.admission,
+                            &mut self.stop,
+                            &mut stack,
+                            (child, classify),
+                        ) {
+                            break;
+                        }
+                    }
+                    while let Some((node, classify)) = stack.pop() {
+                        if self.stop.is_some() {
+                            break;
+                        }
+                        match classify(node) {
+                            CoveredChildDisposition::Include(target) => self.role(role, target),
+                            CoveredChildDisposition::Flatten(root, classify) => {
+                                for index in (0..root.named_child_count()).rev() {
+                                    let child = root
+                                        .named_child(index)
+                                        .expect("named child index in bounds");
+                                    if !push_role_value(
+                                        &mut self.admission,
+                                        &mut self.stop,
+                                        &mut stack,
+                                        (child, classify),
+                                    ) {
+                                        break;
+                                    }
+                                }
+                            }
+                            CoveredChildDisposition::Exclude(rule) => {
+                                debug_assert!(!rule.is_empty())
+                            }
+                            CoveredChildDisposition::Gap(gap) => coverage.add_gap(gap),
+                        }
+                    }
+                    let bytes = crate::allocation_size::conservative_heap_bytes(
+                        stack.capacity().saturating_mul(std::mem::size_of::<(
+                            Node<'tree>,
+                            fn(Node<'tree>) -> CoveredChildDisposition<'tree>,
+                        )>()),
+                    );
+                    drop(stack);
+                    if let Some(admission) = &mut self.admission {
+                        admission.release(bytes);
                     }
                 }
                 CoveredChildDisposition::Exclude(rule) => debug_assert!(!rule.is_empty()),
                 CoveredChildDisposition::Gap(gap) => coverage.add_gap(gap),
             }
         }
-        self.coverage.push((
-            role,
-            coverage,
-            Some(Span {
-                start_byte: container.start_byte(),
-                end_byte: container.end_byte(),
-            }),
-        ));
+        push_role_value(
+            &mut self.admission,
+            &mut self.stop,
+            &mut self.coverage,
+            (
+                role,
+                coverage,
+                Some(Span {
+                    start_byte: container.start_byte(),
+                    end_byte: container.end_byte(),
+                }),
+            ),
+        );
         coverage
     }
     pub fn new(
@@ -1387,9 +2126,18 @@ impl<'a> RoleSink<'a> {
             max_roles,
             cancellation,
             stop: None,
+            admission: None,
             parents,
             call_site_context: None,
         }
+    }
+
+    pub fn with_admission(
+        mut self,
+        admission: &'a mut dyn super::admission::StructuralAdmission,
+    ) -> Self {
+        self.admission = Some(admission);
+        self
     }
 
     pub fn with_call_site_context(mut self, context: &'a CallSiteContext) -> Self {
@@ -1403,6 +2151,21 @@ impl<'a> RoleSink<'a> {
     ) -> Option<BindingCandidateVerdict> {
         self.call_site_context
             .and_then(|context| context.binding_candidate_verdict_at(syntax_id))
+    }
+
+    /// Push onto a short-lived adapter traversal stack, admitting its growth.
+    pub fn push_scratch<T>(&mut self, stack: &mut Vec<T>, value: T) -> bool {
+        push_role_value(&mut self.admission, &mut self.stop, stack, value)
+    }
+
+    /// Drop a stack created with `push_scratch` and release its backing charge.
+    pub fn drop_scratch<T>(&mut self, stack: Vec<T>) {
+        let bytes = super::admission::vec_bytes::<T>(stack.capacity())
+            .expect("admitted scratch vector capacity");
+        drop(stack);
+        if let Some(admission) = &mut self.admission {
+            admission.release(bytes);
+        }
     }
 
     /// Source snapshot for adapters whose selected AST node contains an
@@ -1433,11 +2196,18 @@ impl<'a> RoleSink<'a> {
     /// classification for a node the kind table does not admit has nowhere to
     /// live. Adapters extend their kind table rather than emitting here.
     pub fn occurrence_role(&mut self, target: Node<'_>, role: OccurrenceRole) {
-        self.source_facts.intern_node(target);
-        self.occurrence_roles.push(PendingOccurrenceRole {
-            target_node: target.id(),
-            role,
-        });
+        if self.checked_node(target).is_none() {
+            return;
+        }
+        push_role_value(
+            &mut self.admission,
+            &mut self.stop,
+            &mut self.occurrence_roles,
+            PendingOccurrenceRole {
+                target_node: target.id(),
+                role,
+            },
+        );
     }
 
     pub fn into_parts(self) -> RoleSinkParts {
@@ -1479,7 +2249,10 @@ impl<'a> RoleSink<'a> {
 
     /// Set the fact's own name from the given node's span.
     pub fn set_name(&mut self, name_node: Node<'_>) {
-        self.name = Some(self.source_facts.intern_node(name_node));
+        let Some(name) = self.checked_node(name_node) else {
+            return;
+        };
+        self.name = Some(name);
         self.extra_names.clear();
     }
 
@@ -1487,15 +2260,82 @@ impl<'a> RoleSink<'a> {
     /// sets the primary `name`; subsequent distinct occurrences append to
     /// `extra_names` (so single-name bindings keep `extra_names` empty).
     pub fn add_name(&mut self, name_node: Node<'_>) {
-        let occ = self.source_facts.intern_node(name_node);
+        let Some(occ) = self.checked_node(name_node) else {
+            return;
+        };
         match self.name {
             None => self.name = Some(occ),
             Some(existing) if existing == occ => {}
             Some(_) => {
                 if !self.extra_names.contains(&occ) {
-                    self.extra_names.push(occ);
+                    push_role_value(
+                        &mut self.admission,
+                        &mut self.stop,
+                        &mut self.extra_names,
+                        occ,
+                    );
                 }
             }
+        }
+    }
+
+    /// Collect loop frequency roles while admitting only the bounded-depth walk stack.
+    pub(super) fn loop_roles(&mut self, spec: &dyn StructuralSpec, root: Node<'_>) {
+        let mut pending = Vec::new();
+        let mut cursor = root.walk();
+        if cursor.goto_first_child() {
+            push_role_value(
+                &mut self.admission,
+                &mut self.stop,
+                &mut pending,
+                (cursor, true, 0usize),
+            );
+        }
+        while let Some((cursor, valid, depth)) = pending.last_mut() {
+            if self.stop.is_some() {
+                break;
+            }
+            if self
+                .cancellation
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                self.stop = Some(RoleSinkStop::Cancelled);
+                break;
+            }
+            if !*valid {
+                pending.pop();
+                continue;
+            }
+            let child = cursor.node();
+            *valid = cursor.goto_next_sibling();
+            let child_depth = *depth;
+            if !child.is_named() {
+                continue;
+            }
+            match spec.loop_child_frequency(root, child) {
+                LoopChildFrequency::PerIteration => self.role(Role::LoopPerIteration, child),
+                LoopChildFrequency::OncePerEntry => self.role(Role::LoopOncePerEntry, child),
+                LoopChildFrequency::Descend if child_depth < 2 => {
+                    let mut child_cursor = child.walk();
+                    if child_cursor.goto_first_child() {
+                        push_role_value(
+                            &mut self.admission,
+                            &mut self.stop,
+                            &mut pending,
+                            (child_cursor, true, child_depth + 1),
+                        );
+                    }
+                }
+                LoopChildFrequency::Unknown | LoopChildFrequency::Descend => {}
+            }
+        }
+        let bytes =
+            crate::allocation_size::conservative_heap_bytes(pending.capacity().saturating_mul(
+                std::mem::size_of::<(tree_sitter::TreeCursor<'_>, bool, usize)>(),
+            ));
+        drop(pending);
+        if let Some(admission) = &mut self.admission {
+            admission.release(bytes);
         }
     }
 
@@ -1580,20 +2420,25 @@ impl<'a> RoleSink<'a> {
         if !self.should_continue() {
             return;
         }
-        let keyword = self.source_facts.intern_subspan_bytes(
-            keyword.start_byte,
-            keyword.end_byte,
-            SourceOccurrenceProvenance::ExplicitSubspan,
+        let Some(keyword) = self.checked_span(keyword) else {
+            return;
+        };
+        let Some(occurrence) = self.checked_node(value) else {
+            return;
+        };
+        push_role_value(
+            &mut self.admission,
+            &mut self.stop,
+            &mut self.roles,
+            PendingRoleTarget {
+                role: Role::Kwarg,
+                mode: ArgumentMode::Plain,
+                keyword: Some(keyword),
+                target: PendingRoleTargetKind::Node(value.id()),
+                occurrence,
+                name: None,
+            },
         );
-        let occurrence = self.source_facts.intern_node(value);
-        self.roles.push(PendingRoleTarget {
-            role: Role::Kwarg,
-            mode: ArgumentMode::Plain,
-            keyword: Some(keyword),
-            target: PendingRoleTargetKind::Node(value.id()),
-            occurrence,
-            name: None,
-        });
     }
 
     /// Attach a positional argument represented by an exact source span.
@@ -1611,23 +2456,33 @@ impl<'a> RoleSink<'a> {
         if !self.should_continue() {
             return;
         }
-        let occurrence = self.source_facts.intern_subspan_bytes(
-            value.start_byte,
-            value.end_byte,
-            SourceOccurrenceProvenance::ExplicitSubspan,
-        );
-        self.roles.push(PendingRoleTarget {
-            role: if keyword.is_some() {
-                Role::Kwarg
-            } else {
-                Role::Arg
+        let Some(occurrence) = self.checked_span(value) else {
+            return;
+        };
+        let keyword = match keyword {
+            Some(node) => match self.checked_node(node) {
+                Some(id) => Some(id),
+                None => return,
             },
-            mode: ArgumentMode::Plain,
-            keyword: keyword.map(|node| self.source_facts.intern_node(node)),
-            target: PendingRoleTargetKind::Span(value),
-            occurrence,
-            name: None,
-        });
+            None => None,
+        };
+        push_role_value(
+            &mut self.admission,
+            &mut self.stop,
+            &mut self.roles,
+            PendingRoleTarget {
+                role: if keyword.is_some() {
+                    Role::Kwarg
+                } else {
+                    Role::Arg
+                },
+                mode: ArgumentMode::Plain,
+                keyword,
+                target: PendingRoleTargetKind::Span(value),
+                occurrence,
+                name: None,
+            },
+        );
     }
 
     fn push(
@@ -1641,18 +2496,36 @@ impl<'a> RoleSink<'a> {
         if !self.should_continue() {
             return false;
         }
-        let keyword = keyword.map(|node| self.source_facts.intern_node(node));
-        let occurrence = self.source_facts.intern_node(target);
-        let name = name.map(|node| self.source_facts.intern_node(node));
-        self.roles.push(PendingRoleTarget {
-            role,
-            mode,
-            keyword,
-            target: PendingRoleTargetKind::Node(target.id()),
-            occurrence,
-            name,
-        });
-        true
+        let keyword = match keyword {
+            Some(node) => match self.checked_node(node) {
+                Some(id) => Some(id),
+                None => return false,
+            },
+            None => None,
+        };
+        let Some(occurrence) = self.checked_node(target) else {
+            return false;
+        };
+        let name = match name {
+            Some(node) => match self.checked_node(node) {
+                Some(id) => Some(id),
+                None => return false,
+            },
+            None => None,
+        };
+        push_role_value(
+            &mut self.admission,
+            &mut self.stop,
+            &mut self.roles,
+            PendingRoleTarget {
+                role,
+                mode,
+                keyword,
+                target: PendingRoleTargetKind::Node(target.id()),
+                occurrence,
+                name,
+            },
+        )
     }
 
     fn push_span(
@@ -1666,21 +2539,31 @@ impl<'a> RoleSink<'a> {
         if !self.should_continue() {
             return false;
         }
-        let keyword = keyword.map(|node| self.source_facts.intern_node(node));
-        let occurrence = self.source_facts.intern_node(target);
-        let name = self.source_facts.intern_subspan_bytes(
-            name.start_byte,
-            name.end_byte,
-            SourceOccurrenceProvenance::ExplicitSubspan,
-        );
-        self.roles.push(PendingRoleTarget {
-            role,
-            mode,
-            keyword,
-            target: PendingRoleTargetKind::Node(target.id()),
-            occurrence,
-            name: Some(name),
-        });
-        true
+        let keyword = match keyword {
+            Some(node) => match self.checked_node(node) {
+                Some(id) => Some(id),
+                None => return false,
+            },
+            None => None,
+        };
+        let Some(occurrence) = self.checked_node(target) else {
+            return false;
+        };
+        let Some(name) = self.checked_span(name) else {
+            return false;
+        };
+        push_role_value(
+            &mut self.admission,
+            &mut self.stop,
+            &mut self.roles,
+            PendingRoleTarget {
+                role,
+                mode,
+                keyword,
+                target: PendingRoleTargetKind::Node(target.id()),
+                occurrence,
+                name: Some(name),
+            },
+        )
     }
 }

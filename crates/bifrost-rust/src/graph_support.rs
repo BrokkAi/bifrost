@@ -40,7 +40,7 @@ use crate::imports::{
     rust_item_has_attribute,
 };
 use crate::usage::{
-    RustReferenceNamespace, exported_targets_from_files, exported_targets_from_files_while,
+    RustReferenceNamespace, exported_targets_from_files, exported_targets_from_files_answer_while,
 };
 use crate::usage_queries::{RustDeclarationFacts, RustUsageQueries};
 use crate::usage_walks::RustWalkCaches;
@@ -143,8 +143,34 @@ pub fn rust_path_segments(node: Node<'_>) -> Option<Vec<Node<'_>>> {
 /// The same structured path walk, charged before visiting/retaining a segment.
 /// Failure drops the partial vector; it never publishes a truncated path.
 pub fn rust_path_segments_bounded<'tree, F, E>(
-    mut node: Node<'tree>,
+    node: Node<'tree>,
     mut charge: F,
+) -> Result<Option<Vec<Node<'tree>>>, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    rust_path_segments_with_push(node, &mut charge, &mut |values, value| {
+        values.push(value);
+        Ok(())
+    })
+}
+
+pub(crate) fn rust_path_segments_admitted<'tree>(
+    node: Node<'tree>,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<
+    Option<Vec<Node<'tree>>>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
+    rust_path_segments_with_push(node, &mut |_| Ok(()), &mut |values, value| {
+        brokk_bifrost_core::analyzer::structural::admission::try_push(values, value, admission)
+    })
+}
+
+fn rust_path_segments_with_push<'tree, F, E>(
+    mut node: Node<'tree>,
+    charge: &mut F,
+    push: &mut impl FnMut(&mut Vec<Node<'tree>>, Node<'tree>) -> Result<(), E>,
 ) -> Result<Option<Vec<Node<'tree>>>, E>
 where
     F: FnMut(usize) -> Result<(), E>,
@@ -158,7 +184,7 @@ where
                 let Some(name) = node.child_by_field_name("name") else {
                     return Ok(None);
                 };
-                reversed.push(name);
+                push(&mut reversed, name)?;
                 let Some(path) = node.child_by_field_name("path") else {
                     if node.child(0).is_some_and(|child| child.kind() == "::") {
                         break;
@@ -179,7 +205,7 @@ where
                 node = inner;
             }
             "identifier" | "type_identifier" | "self" | "super" | "crate" => {
-                reversed.push(node);
+                push(&mut reversed, node)?;
                 break;
             }
             _ => return Ok(None),
@@ -291,7 +317,7 @@ pub fn is_trait_owner(
 pub type RustDeclarationSourceProperties =
     HashMap<brokk_bifrost_core::analyzer::PhysicalDeclarationKey, Vec<RustDeclarationPropertyFact>>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum RustCargoRouteError {
     Unavailable,
     Cancelled,
@@ -317,6 +343,8 @@ pub trait RustSource:
     /// Read membership from the live selection and record a certified absence.
     fn selected_source_membership(&self, file: &ProjectFile) -> SelectedSourceMembership;
 
+    fn workspace_file_exists(&self, file: &ProjectFile) -> bool;
+
     fn crate_naming_caches(&self) -> &crate_naming::RustCrateNamingCaches;
 
     fn lexical_caches(&self) -> &crate::lexical_scope::RustLexicalCaches;
@@ -336,7 +364,7 @@ pub trait RustSource:
         &self,
         fq_name: &str,
         keep_going: &dyn Fn() -> bool,
-    ) -> ReferenceContextResult<Vec<CodeUnit>>;
+    ) -> ReferenceContextResult<RustRoutedAnswer<Vec<CodeUnit>>>;
 
     /// Route-free canonical source properties, with no syntax reconstruction.
     fn declaration_source_properties(
@@ -609,6 +637,17 @@ pub enum RustGlobNameAbsence {
     Present,
     Incomplete,
     ExternalGlobInventoryUnavailable,
+    SelectedGlobRouteMissing,
+}
+
+impl RustGlobNameAbsence {
+    /// Both origins represent the same externally observable inventory refusal.
+    pub const fn is_inventory_unavailable(self) -> bool {
+        matches!(
+            self,
+            Self::ExternalGlobInventoryUnavailable | Self::SelectedGlobRouteMissing
+        )
+    }
 }
 
 impl brokk_bifrost_core::retention_budget::RetainedBytes for RustGlobNameAbsence {
@@ -630,6 +669,19 @@ pub(crate) fn source_membership_with_completion(
 }
 
 pub trait RustFactSource: RustSource {
+    /// Forward macro identity from the caller's selected read frame. The meter
+    /// admits each inventory statement before it executes; refusal is Unknown.
+    fn selected_standard_macro_identity(
+        &self,
+        _file: &ProjectFile,
+        _invocation: &crate::macro_matcher::StandardMacroInvocation<'_, '_>,
+        _charge: &mut dyn FnMut(usize) -> bool,
+    ) -> crate::macro_matcher::StandardMacroIdentity {
+        crate::macro_matcher::StandardMacroIdentity::Unknown(
+            crate::macro_matcher::StandardMacroIdentityUnknown::Unresolved,
+        )
+    }
+
     /// File-wide parent lookup. Missing entries in a returned map are
     /// authoritative for the requested file's declarations.
     fn structural_parents_in_file(
@@ -685,6 +737,25 @@ pub trait RustFactSource: RustSource {
         RustGlobNameAbsence::ExternalGlobInventoryUnavailable
     }
 
+    /// Measurement-only Cargo evidence; this is not a tracked proof receipt.
+    #[cfg(any(test, feature = "test-support"))]
+    fn external_macro_dependency(
+        &self,
+        _file: &ProjectFile,
+        _exposed: &str,
+        _member: &str,
+    ) -> Result<
+        crate::external_macro_identity::GraphQuestion,
+        crate::external_macro_identity::GraphFailure,
+    > {
+        Err(crate::external_macro_identity::GraphFailure {
+            outcome: crate::external_macro_identity::GraphFailureKind::Stopped(
+                crate::external_macro_identity::Stop::Provider,
+            ),
+            reads: Vec::new(),
+        })
+    }
+
     /// Selected dependency package identity, with complete route evidence.
     /// An error must fail standard macro identity closed as Unknown(Route),
     /// never establish a standard identity or a negative identity claim.
@@ -694,6 +765,18 @@ pub trait RustFactSource: RustSource {
         _exposed: &str,
     ) -> Result<String, String> {
         Err("selected dependency package capability unavailable".to_owned())
+    }
+
+    /// Whether any selected Cargo unit owning `file` declares an explicit
+    /// non-standard dependency (workspace or registry) under extern name
+    /// `exposed`. Fails closed as `Unavailable` when unit/dependency evidence
+    /// is incomplete.
+    fn selected_declares_non_standard_dependency(
+        &self,
+        _file: &ProjectFile,
+        _exposed: &str,
+    ) -> Result<bool, RustCargoRouteError> {
+        Err(RustCargoRouteError::Unavailable)
     }
 
     /// This generation's read recorder. A walk cache entry keeps the reads its
@@ -874,19 +957,6 @@ pub trait RustFactSource: RustSource {
         file: &ProjectFile,
         progress: &'a dyn Fn() -> bool,
     ) -> Option<RustReferenceContext<'a>>;
-
-    fn forward_reference_context_of<'a>(
-        &'a self,
-        token: QueryToken<'a>,
-        file: &ProjectFile,
-    ) -> RustReferenceContext<'a>;
-
-    fn forward_reference_context_of_with_progress<'a>(
-        &'a self,
-        token: QueryToken<'a>,
-        file: &ProjectFile,
-        progress: &'a dyn Fn() -> bool,
-    ) -> Option<RustReferenceContext<'a>>;
 }
 
 /// Read the canonical import binder for the mounted file root.
@@ -1048,13 +1118,13 @@ impl<'a> RustReferenceContext<'a> {
     fn resolve_module_files(
         &self,
         module_specifier: &str,
-    ) -> ReferenceContextResult<Vec<ProjectFile>> {
-        resolve_module_files_while(
+    ) -> ReferenceContextResult<RustRoutedAnswer<Vec<ProjectFile>>> {
+        resolve_module_files_answer_with_progress(
             self.rust,
             self.token,
             &self.file,
             module_specifier,
-            &*self.keep_going,
+            Some(&*self.keep_going),
         )
     }
 
@@ -1212,10 +1282,15 @@ impl<'a> RustReferenceContext<'a> {
     }
 
     fn binds_target(&self, name: &str, target_fqn: &str) -> ReferenceContextResult<bool> {
-        Ok(self.named_binding(name)?.as_deref() == Some(target_fqn)
+        if self.named_binding(name)?.as_deref() == Some(target_fqn)
             || self.namespace_binding(name)?.as_deref() == Some(target_fqn)
-            || self.same_file().get(name).map(String::as_str) == Some(target_fqn)
-            || self.glob_binding(name)?.as_deref() == Some(target_fqn))
+        {
+            return Ok(true);
+        }
+        if self.same_file().get(name).map(String::as_str) == Some(target_fqn) {
+            return Ok(true);
+        }
+        Ok(self.glob_binding(name)?.as_deref() == Some(target_fqn))
     }
 
     fn named_binding(&self, name: &str) -> ReferenceContextResult<Option<String>> {
@@ -1224,7 +1299,10 @@ impl<'a> RustReferenceContext<'a> {
             && let Some(imported) = binding.imported_name.as_deref()
         {
             let module_files = self.resolve_module_files(&binding.module_specifier)?;
-            let mut resolved = self.canonical_export_fqn(&module_files, imported)?;
+            if !module_files.complete {
+                return Err(RustCargoRouteError::Unavailable.into());
+            }
+            let mut resolved = self.canonical_export_fqn(&module_files.value, imported)?;
             if resolved.is_none() {
                 resolved = resolve_exported_module_item_fqn(
                     self.rust,
@@ -1289,7 +1367,14 @@ impl<'a> RustReferenceContext<'a> {
         }) = export_index.exports_by_name.get(name)
         {
             let module_files = self.resolve_module_files(module_specifier)?;
-            let mut targets = self.exported_targets(&module_files, imported_name)?;
+            if !module_files.complete {
+                return Err(RustCargoRouteError::Unavailable.into());
+            }
+            let target_answer = self.exported_targets(&module_files.value, imported_name)?;
+            if !target_answer.complete {
+                return Err(RustCargoRouteError::Unavailable.into());
+            }
+            let mut targets = target_answer.value;
             if targets.is_empty() {
                 targets.extend(rust_member_reexport_targets_while(
                     self.rust,
@@ -1301,7 +1386,7 @@ impl<'a> RustReferenceContext<'a> {
                 )?);
             }
             if targets.is_empty() {
-                targets.extend(self.declaration_targets(&module_files, imported_name)?);
+                targets.extend(self.declaration_targets(&module_files.value, imported_name)?);
             }
             if let Some(fqn) = single_reexport_target_fqn(self.rust, targets) {
                 return Ok(Some(fqn));
@@ -1310,12 +1395,19 @@ impl<'a> RustReferenceContext<'a> {
         for star in &export_index.reexport_stars {
             reference_context_checkpoint(&*self.keep_going)?;
             let module_files = self.resolve_module_files(&star.module_specifier)?;
-            if !self.export_closure_may_export(&module_files, name)? {
+            if !module_files.complete {
+                return Err(RustCargoRouteError::Unavailable.into());
+            }
+            if !self.export_closure_may_export(&module_files.value, name)? {
                 continue;
             }
-            let mut targets = self.exported_targets(&module_files, name)?;
+            let target_answer = self.exported_targets(&module_files.value, name)?;
+            if !target_answer.complete {
+                return Err(RustCargoRouteError::Unavailable.into());
+            }
+            let mut targets = target_answer.value;
             if targets.is_empty() {
-                targets.extend(self.declaration_targets(&module_files, name)?);
+                targets.extend(self.declaration_targets(&module_files.value, name)?);
             }
             if let Some(fqn) = single_reexport_target_fqn(self.rust, targets) {
                 return Ok(Some(fqn));
@@ -1340,7 +1432,9 @@ impl<'a> RustReferenceContext<'a> {
         name: &str,
     ) -> ReferenceContextResult<bool> {
         let files = self.resolve_module_files(&binding.module_specifier)?;
-        Ok(files.is_empty() || self.export_closure_may_export(&files, name)?)
+        Ok(!files.complete
+            || files.value.is_empty()
+            || self.export_closure_may_export(&files.value, name)?)
     }
 
     fn glob_binding(&self, name: &str) -> ReferenceContextResult<Option<String>> {
@@ -1351,8 +1445,11 @@ impl<'a> RustReferenceContext<'a> {
             }
             reference_context_checkpoint(&*self.keep_going)?;
             let module_files = self.resolve_module_files(&binding.module_specifier)?;
-            if self.export_closure_may_export(&module_files, name)?
-                && let Some(fqn) = self.canonical_export_fqn(&module_files, name)?
+            if !module_files.complete {
+                return Err(RustCargoRouteError::Unavailable.into());
+            }
+            if self.export_closure_may_export(&module_files.value, name)?
+                && let Some(fqn) = self.canonical_export_fqn(&module_files.value, name)?
             {
                 candidates.insert(fqn);
             }
@@ -1376,10 +1473,13 @@ impl<'a> RustReferenceContext<'a> {
             return Ok(None);
         }
         let module_files = self.resolve_module_files(&binding.module_specifier)?;
-        if !self.export_closure_may_export(&module_files, name)? {
+        if !module_files.complete {
+            return Err(RustCargoRouteError::Unavailable.into());
+        }
+        if !self.export_closure_may_export(&module_files.value, name)? {
             return Ok(None);
         }
-        self.canonical_export_fqn(&module_files, name)
+        self.canonical_export_fqn(&module_files.value, name)
     }
 
     fn canonical_export_fqn(
@@ -1401,10 +1501,10 @@ impl<'a> RustReferenceContext<'a> {
         &self,
         module_files: &[ProjectFile],
         name: &str,
-    ) -> ReferenceContextResult<BTreeSet<(ProjectFile, String)>> {
+    ) -> ReferenceContextResult<RustRoutedAnswer<BTreeSet<(ProjectFile, String)>>> {
         reference_context_checkpoint(&*self.keep_going)?;
         if self.forward {
-            forward_exported_targets_from_files_with_progress(
+            forward_exported_targets_answer_with_progress(
                 self.rust,
                 self.token,
                 module_files,
@@ -1412,7 +1512,7 @@ impl<'a> RustReferenceContext<'a> {
                 &*self.keep_going,
             )
         } else {
-            exported_targets_from_files_while(
+            exported_targets_from_files_answer_while(
                 self.rust,
                 self.token,
                 module_files,
@@ -1945,7 +2045,7 @@ fn resolve_declared_local_module_package_with_progress(
     // can hold the file under another edition, so a partial answer names no
     // local module.
     if !routes.is_complete() {
-        return Ok(None);
+        return Err(RustCargoRouteError::Unavailable.into());
     }
     let local_anchor = if routes.uses_rust_2015_edition(importing_file) {
         "crate"
@@ -1960,7 +2060,12 @@ fn resolve_declared_local_module_package_with_progress(
         return Ok(None);
     };
     let mut has_module = false;
-    for unit in rust.definitions(&local_root) {
+    let declarations =
+        rust.declaration_candidates_by_fqn_while(&local_root, progress.unwrap_or(&|| true))?;
+    if !declarations.complete {
+        return Err(RustCargoRouteError::Unavailable.into());
+    }
+    for unit in declarations.value {
         route_progress_checkpoint(progress)?;
         if unit.is_module() {
             let unit_routes = rust.file_routes(unit.source(), progress)?;
@@ -1983,15 +2088,6 @@ fn resolve_declared_local_module_package_with_progress(
         &crate_package,
         local_segments.as_slice(),
     ))
-}
-
-fn rust_declaration_targets_in_files(
-    index: &dyn CodeUnitIndex,
-    files: &[ProjectFile],
-    name: &str,
-) -> Vec<(ProjectFile, String)> {
-    rust_declaration_targets_in_files_with_progress(index, files, name, &|| true)
-        .expect("uninterrupted Rust declaration traversal")
 }
 
 fn rust_declaration_targets_in_files_with_progress(
@@ -2182,7 +2278,12 @@ fn resolve_imported_export_from_binder_with_mode(
                 };
                 targets.extend(exported);
                 if targets.is_empty() {
-                    targets.extend(rust_declaration_targets_in_files(index, &files, imported));
+                    targets.extend(rust_declaration_targets_in_files_with_progress(
+                        index,
+                        &files,
+                        imported,
+                        &|| true,
+                    )?);
                 }
             }
             ImportKind::Namespace if local_name == reference => {
@@ -2200,7 +2301,12 @@ fn resolve_imported_export_from_binder_with_mode(
                 };
                 targets.extend(exported);
                 if targets.is_empty() {
-                    targets.extend(rust_declaration_targets_in_files(index, &files, imported));
+                    targets.extend(rust_declaration_targets_in_files_with_progress(
+                        index,
+                        &files,
+                        imported,
+                        &|| true,
+                    )?);
                 }
             }
             ImportKind::Named
@@ -2416,12 +2522,13 @@ fn resolve_module_package_traced_with_progress(
     )? {
         return Ok(Some(package));
     }
-    if let Some(package) =
-        with_unscoped_libraries(rust, importing_file, progress, |routes, unscoped| {
-            routes.resolve_module_package_or_unscoped(importing_file, module_specifier, unscoped)
-        })?
-        .value
-    {
+    let routed = with_unscoped_libraries(rust, importing_file, progress, |routes, unscoped| {
+        routes.resolve_module_package_or_unscoped(importing_file, module_specifier, unscoped)
+    })?;
+    if !routed.complete {
+        return Err(RustCargoRouteError::Unavailable.into());
+    }
+    if let Some(package) = routed.value {
         return Ok(Some(package));
     }
     // Only after cargo routing fails — the miss path, not the hot path — try
@@ -2512,12 +2619,14 @@ fn resolve_module_package_traced_with_progress(
                 &aliased,
             ));
         }
-        if let Some(package) =
+        let routed =
             with_unscoped_libraries(rust, importing_file, progress, |routes, unscoped| {
                 routes.resolve_module_package_or_unscoped(importing_file, &aliased, unscoped)
-            })?
-            .value
-        {
+            })?;
+        if !routed.complete {
+            return Err(RustCargoRouteError::Unavailable.into());
+        }
+        if let Some(package) = routed.value {
             finish_converged(trace, &aliased);
             return Ok(Some(package));
         }
@@ -2594,17 +2703,14 @@ pub fn canonical_export_fqn_from_files(
 ) -> ReferenceContextResult<Option<String>> {
     rust.note_export_name_canonicalization();
     let targets = if forward {
-        forward_exported_targets_from_files_with_progress(
-            rust,
-            token,
-            module_files,
-            name,
-            progress,
-        )?
+        forward_exported_targets_answer_with_progress(rust, token, module_files, name, progress)?
     } else {
-        exported_targets_from_files_while(rust, token, module_files, name, progress)?
+        exported_targets_from_files_answer_while(rust, token, module_files, name, progress)?
     };
-    single_rust_target_fqn(rust, targets, progress)
+    if !targets.complete {
+        return Err(RustCargoRouteError::Unavailable.into());
+    }
+    single_rust_target_fqn(rust, targets.value, progress)
 }
 
 pub fn forward_exported_targets_from_files(
@@ -2629,6 +2735,26 @@ fn forward_exported_targets_from_files_with_progress(
     export_name: &str,
     progress: &dyn Fn() -> bool,
 ) -> ReferenceContextResult<BTreeSet<(ProjectFile, String)>> {
+    let answer = forward_exported_targets_answer_with_progress(
+        rust,
+        token,
+        module_files,
+        export_name,
+        progress,
+    )?;
+    if !answer.complete {
+        return Err(RustCargoRouteError::Unavailable.into());
+    }
+    Ok(answer.value)
+}
+
+fn forward_exported_targets_answer_with_progress(
+    rust: &dyn RustSource,
+    token: QueryToken<'_>,
+    module_files: &[ProjectFile],
+    export_name: &str,
+    progress: &dyn Fn() -> bool,
+) -> ReferenceContextResult<RustRoutedAnswer<BTreeSet<(ProjectFile, String)>>> {
     let package_files = RustPackageFileIndex::new(rust, token, Some(progress));
     match run_module_resolution(
         rust,
@@ -2751,6 +2877,26 @@ fn resolve_module_files_with_progress(
     module_specifier: &str,
     progress: Option<&dyn Fn() -> bool>,
 ) -> ReferenceContextResult<Vec<ProjectFile>> {
+    let answer = resolve_module_files_answer_with_progress(
+        rust,
+        token,
+        importing_file,
+        module_specifier,
+        progress,
+    )?;
+    if !answer.complete {
+        return Err(RustCargoRouteError::Unavailable.into());
+    }
+    Ok(answer.value)
+}
+
+fn resolve_module_files_answer_with_progress(
+    rust: &dyn RustSource,
+    token: QueryToken<'_>,
+    importing_file: &ProjectFile,
+    module_specifier: &str,
+    progress: Option<&dyn Fn() -> bool>,
+) -> ReferenceContextResult<RustRoutedAnswer<Vec<ProjectFile>>> {
     let package_files = RustPackageFileIndex::new(rust, token, progress);
     match run_module_resolution(
         rust,
@@ -2774,19 +2920,20 @@ fn resolved_module_files_with_progress(
     importing_file: &ProjectFile,
     resolved_module: &str,
     progress: Option<&dyn Fn() -> bool>,
-) -> ReferenceContextResult<Vec<ProjectFile>> {
+) -> ReferenceContextResult<RustRoutedAnswer<Vec<ProjectFile>>> {
     route_progress_checkpoint(progress)?;
     // An incomplete listing may omit members. Its files are positives, and the
     // source recorded the route evidence gap when it built the answer.
-    let mut files = package_files.files_in_package(resolved_module)?.value;
+    let answer = package_files.files_in_package(resolved_module)?;
+    let mut files = answer.value;
     // Only units that *are* the module's definition back it. A bodiless
     // `mod svc;` item is a forwarder living in the declaring file, so
     // extending with its source handed every consumer lib.rs alongside the
     // real content file (#1342). An inline `mod svc { ... }` keeps its own
     // file: there the declaring file genuinely is the defining file.
-    for code_unit in
-        rust.declaration_candidates_by_fqn_while(resolved_module, progress.unwrap_or(&|| true))?
-    {
+    let declarations =
+        rust.declaration_candidates_by_fqn_while(resolved_module, progress.unwrap_or(&|| true))?;
+    for code_unit in declarations.value {
         route_progress_checkpoint(progress)?;
         if code_unit.is_module()
             && !is_external_module_declaration(rust, &code_unit)?
@@ -2798,7 +2945,10 @@ fn resolved_module_files_with_progress(
     }
     files.sort();
     files.dedup();
-    Ok(files)
+    Ok(RustRoutedAnswer {
+        value: files,
+        complete: answer.complete && declarations.complete,
+    })
 }
 
 enum ModuleResolutionTask {
@@ -2895,22 +3045,28 @@ impl ModuleResolutionTask {
 
     fn cycle_value(&self) -> ModuleResolutionValue {
         match self {
-            Self::Files { .. } => ModuleResolutionValue::Files(Vec::new()),
+            // The active frame will contribute its own results; revisiting it
+            // contributes nothing new and does not make the walk incomplete.
+            Self::Files { .. } => {
+                ModuleResolutionValue::Files(RustRoutedAnswer::complete(Vec::new()))
+            }
             Self::ExportedPackage { .. } | Self::AliasPackage { .. } => {
                 ModuleResolutionValue::Package(None)
             }
             Self::ForwardFqn { .. } => ModuleResolutionValue::Fqn(None),
-            Self::ForwardTargets { .. } => ModuleResolutionValue::Targets(BTreeSet::new()),
+            Self::ForwardTargets { .. } => {
+                ModuleResolutionValue::Targets(RustRoutedAnswer::complete(BTreeSet::new()))
+            }
         }
     }
 }
 
 #[derive(Clone)]
 enum ModuleResolutionValue {
-    Files(Vec<ProjectFile>),
+    Files(RustRoutedAnswer<Vec<ProjectFile>>),
     Package(Option<String>),
     Fqn(Option<String>),
-    Targets(BTreeSet<(ProjectFile, String)>),
+    Targets(RustRoutedAnswer<BTreeSet<(ProjectFile, String)>>),
 }
 
 enum ModuleResolutionAction {
@@ -3002,6 +3158,7 @@ impl ModuleResolutionFrame {
                 module_specifier,
                 stage: FilesStage::Start,
                 files: Vec::new(),
+                complete: true,
                 local_target: false,
             }),
             ModuleResolutionTask::ExportedPackage {
@@ -3038,6 +3195,7 @@ impl ModuleResolutionFrame {
                         .collect(),
                     visited: HashSet::default(),
                     targets: BTreeSet::new(),
+                    complete: true,
                     child_requests: Vec::new(),
                     child_results: Vec::new(),
                     awaiting: None,
@@ -3051,6 +3209,7 @@ impl ModuleResolutionFrame {
                         .collect(),
                     visited: HashSet::default(),
                     targets: BTreeSet::new(),
+                    complete: true,
                     child_requests: Vec::new(),
                     child_results: Vec::new(),
                     awaiting: None,
@@ -3106,6 +3265,7 @@ struct ResolveModuleFilesFrame {
     module_specifier: String,
     stage: FilesStage,
     files: Vec<ProjectFile>,
+    complete: bool,
     local_target: bool,
 }
 
@@ -3128,8 +3288,9 @@ impl ResolveModuleFilesFrame {
                     progress,
                 )?;
                 self.files = direct.files;
+                self.complete = direct.complete;
                 self.local_target = direct.local_target;
-                if direct.follow_exports {
+                if direct.follow_exports && direct.complete {
                     self.stage = FilesStage::AwaitExport;
                     Ok(ModuleResolutionAction::Push(
                         ModuleResolutionTask::ExportedPackage {
@@ -3145,15 +3306,21 @@ impl ResolveModuleFilesFrame {
             FilesStage::AwaitExport => {
                 unreachable!("an exported package child must complete before its parent steps")
             }
-            FilesStage::Finalize => Ok(ModuleResolutionAction::Complete(
-                ModuleResolutionValue::Files(disambiguate_local_module_files(
+            FilesStage::Finalize => {
+                let answer = disambiguate_local_module_files(
                     rust,
                     &self.importing_file,
                     std::mem::take(&mut self.files),
                     self.local_target,
                     progress,
-                )?),
-            )),
+                )?;
+                Ok(ModuleResolutionAction::Complete(
+                    ModuleResolutionValue::Files(RustRoutedAnswer {
+                        value: answer.value,
+                        complete: self.complete && answer.complete,
+                    }),
+                ))
+            }
         }
     }
 
@@ -3170,7 +3337,7 @@ impl ResolveModuleFilesFrame {
             unreachable!("module file fallback receives an exported package result")
         };
         if let Some(package) = package {
-            self.files = resolved_module_files_with_progress(
+            let answer = resolved_module_files_with_progress(
                 rust,
                 token,
                 package_files,
@@ -3178,6 +3345,8 @@ impl ResolveModuleFilesFrame {
                 &package,
                 progress,
             )?;
+            self.files = answer.value;
+            self.complete &= answer.complete;
         }
         self.stage = FilesStage::Finalize;
         Ok(())
@@ -3186,6 +3355,7 @@ impl ResolveModuleFilesFrame {
 
 struct DirectModuleFiles {
     files: Vec<ProjectFile>,
+    complete: bool,
     local_target: bool,
     follow_exports: bool,
 }
@@ -3232,16 +3402,18 @@ fn resolve_module_files_direct_with_progress(
     }) else {
         return Ok(DirectModuleFiles {
             files: rust_module_files_from_path(
+                rust,
                 rust.crate_naming_caches(),
                 importing_file,
                 module_specifier,
             ),
+            complete: true,
             local_target: false,
             follow_exports: false,
         });
     };
 
-    let mut files = resolved_module_files_with_progress(
+    let answer = resolved_module_files_with_progress(
         rust,
         token,
         package_files,
@@ -3249,26 +3421,24 @@ fn resolve_module_files_direct_with_progress(
         &resolved_module,
         progress,
     )?;
-    if !rooted
-        && files.is_empty()
-        && let Some(root_file) =
-            with_unscoped_libraries(rust, importing_file, progress, |routes, unscoped| {
-                routes.resolve_crate_root_file_or_unscoped(
-                    importing_file,
-                    module_specifier,
-                    unscoped,
-                )
-            })?
-            .value
-    {
-        // A root file that the route named is a member unless the listing
-        // proves otherwise; an incomplete listing proves nothing.
-        let member = package_files.contains(&root_file)?;
-        if member.value || !member.complete {
-            files.push(root_file);
+    let mut files = answer.value;
+    let mut complete = answer.complete;
+    if !rooted && files.is_empty() {
+        let root = with_unscoped_libraries(rust, importing_file, progress, |routes, unscoped| {
+            routes.resolve_crate_root_file_or_unscoped(importing_file, module_specifier, unscoped)
+        })?;
+        complete &= root.complete;
+        if let Some(root_file) = root.value {
+            // An incomplete listing does not disprove a named root.
+            let member = package_files.contains(&root_file)?;
+            complete &= member.complete;
+            if member.value || !member.complete {
+                files.push(root_file);
+            }
         }
     }
     files.extend(rust_module_files_from_path(
+        rust,
         rust.crate_naming_caches(),
         importing_file,
         module_specifier,
@@ -3278,6 +3448,7 @@ fn resolve_module_files_direct_with_progress(
     let follow_exports = files.is_empty();
     Ok(DirectModuleFiles {
         files,
+        complete,
         local_target,
         follow_exports,
     })
@@ -3289,9 +3460,9 @@ fn disambiguate_local_module_files(
     files: Vec<ProjectFile>,
     local_target: bool,
     progress: Option<&dyn Fn() -> bool>,
-) -> ReferenceContextResult<Vec<ProjectFile>> {
+) -> ReferenceContextResult<RustRoutedAnswer<Vec<ProjectFile>>> {
     if !local_target || files.len() <= 1 {
-        return Ok(files);
+        return Ok(RustRoutedAnswer::complete(files));
     }
     let routes = rust.file_routes(importing_file, progress)?;
     let mut shared = Vec::new();
@@ -3305,7 +3476,11 @@ fn disambiguate_local_module_files(
             RustCargoTargetRelation::Disjoint => {}
         }
     }
-    Ok(if shared.is_empty() { unknown } else { shared })
+    let complete = unknown.is_empty();
+    Ok(RustRoutedAnswer {
+        value: if shared.is_empty() { unknown } else { shared },
+        complete,
+    })
 }
 
 enum PackageStage {
@@ -3348,14 +3523,10 @@ impl ExportedModulePackageFrame {
                 }
                 self.files = if root == "crate" {
                     let routes = rust.file_routes(&self.importing_file, progress)?;
-                    let mut roots = routes.target_roots(&self.importing_file);
-                    // An empty root set is a negative: a partial answer does
-                    // not show that no target holds the file, so it neither
-                    // names the file itself as the root nor resolves.
-                    if roots.is_empty() && !routes.is_complete() {
-                        self.stage = PackageStage::Done(None);
-                        return Ok(ModuleResolutionAction::Continue);
+                    if !routes.is_complete() {
+                        return Err(RustCargoRouteError::Unavailable.into());
                     }
+                    let mut roots = routes.target_roots(&self.importing_file);
                     if roots.is_empty()
                         && rust.is_analyzed(&self.importing_file)
                         && crate::declarations::rust_package_name_with(
@@ -3370,7 +3541,7 @@ impl ExportedModulePackageFrame {
                     }
                     roots
                 } else {
-                    let Some(root_file) = with_unscoped_libraries(
+                    let root_answer = with_unscoped_libraries(
                         rust,
                         &self.importing_file,
                         progress,
@@ -3381,9 +3552,11 @@ impl ExportedModulePackageFrame {
                                 unscoped,
                             )
                         },
-                    )?
-                    .value
-                    else {
+                    )?;
+                    if !root_answer.complete {
+                        return Err(RustCargoRouteError::Unavailable.into());
+                    }
+                    let Some(root_file) = root_answer.value else {
                         self.stage = PackageStage::Done(None);
                         return Ok(ModuleResolutionAction::Continue);
                     };
@@ -3443,7 +3616,7 @@ impl ExportedModulePackageFrame {
             self.stage = PackageStage::Done(None);
             return Ok(());
         };
-        self.files = resolved_module_files_with_progress(
+        let answer = resolved_module_files_with_progress(
             rust,
             token,
             package_files,
@@ -3451,6 +3624,10 @@ impl ExportedModulePackageFrame {
             &resolved,
             progress,
         )?;
+        self.files = answer.value;
+        if !answer.complete {
+            return Err(RustCargoRouteError::Unavailable.into());
+        }
         if self.files.is_empty() {
             self.stage = PackageStage::Done(None);
         } else {
@@ -3561,10 +3738,13 @@ impl AliasModulePackageFrame {
                 let ModuleResolutionValue::Files(files) = value else {
                     unreachable!("alias root lookup returns files")
                 };
-                if files.is_empty() {
+                if !files.complete {
+                    return Err(RustCargoRouteError::Unavailable.into());
+                }
+                if files.value.is_empty() {
                     self.stage = AliasPackageStage::Done(None);
                 } else {
-                    self.files = files;
+                    self.files = files.value;
                     self.stage = AliasPackageStage::Walk;
                 }
             }
@@ -3583,10 +3763,13 @@ impl AliasModulePackageFrame {
                 let ModuleResolutionValue::Files(files) = value else {
                     unreachable!("alias target lookup returns files")
                 };
-                if files.is_empty() {
+                if !files.complete {
+                    return Err(RustCargoRouteError::Unavailable.into());
+                }
+                if files.value.is_empty() {
                     self.stage = AliasPackageStage::Done(None);
                 } else {
-                    self.files = files;
+                    self.files = files.value;
                     self.stage = AliasPackageStage::Walk;
                 }
             }
@@ -3600,6 +3783,7 @@ struct ForwardModuleFqnFrame {
     pending: Vec<(ProjectFile, String, bool)>,
     visited: HashSet<(ProjectFile, String, bool)>,
     targets: BTreeSet<String>,
+    complete: bool,
     child_requests: Vec<(ProjectFile, String, String)>,
     child_results: Vec<(Vec<ProjectFile>, String, bool)>,
     awaiting: Option<(String, bool)>,
@@ -3627,7 +3811,10 @@ impl ForwardModuleFqnFrame {
             );
         }
         let Some((file, name, reached_through_reexport)) = self.pending.pop() else {
-            let fqn = (self.targets.len() == 1).then(|| {
+            if !self.complete {
+                return Err(RustCargoRouteError::Unavailable.into());
+            }
+            let fqn = (self.complete && self.targets.len() == 1).then(|| {
                 self.targets
                     .iter()
                     .next()
@@ -3651,17 +3838,24 @@ impl ForwardModuleFqnFrame {
         };
         match export_index.exports_by_name.get(&name) {
             Some(ExportEntry::Local { local_name }) => {
-                self.targets.extend(
-                    rust.definitions(&format!(
+                let answer = rust.declaration_candidates_by_fqn_while(
+                    &format!(
                         "{}.{}",
                         crate::declarations::rust_package_name_with(
                             rust.crate_naming_caches(),
                             &file
                         ),
                         local_name
-                    ))
-                    .filter(|unit| unit.is_module())
-                    .map(|unit| unit.fq_name()),
+                    ),
+                    progress.unwrap_or(&|| true),
+                )?;
+                self.complete &= answer.complete;
+                self.targets.extend(
+                    answer
+                        .value
+                        .into_iter()
+                        .filter(|unit| unit.is_module())
+                        .map(|unit| unit.fq_name()),
                 );
             }
             Some(ExportEntry::ReexportedNamed {
@@ -3674,17 +3868,24 @@ impl ForwardModuleFqnFrame {
             )),
             Some(ExportEntry::Default { .. } | ExportEntry::ReexportedModule { .. }) => {}
             None if reached_through_reexport => {
-                self.targets.extend(
-                    rust.definitions(&format!(
+                let answer = rust.declaration_candidates_by_fqn_while(
+                    &format!(
                         "{}.{}",
                         crate::declarations::rust_package_name_with(
                             rust.crate_naming_caches(),
                             &file
                         ),
                         name
-                    ))
-                    .filter(|unit| unit.is_module())
-                    .map(|unit| unit.fq_name()),
+                    ),
+                    progress.unwrap_or(&|| true),
+                )?;
+                self.complete &= answer.complete;
+                self.targets.extend(
+                    answer
+                        .value
+                        .into_iter()
+                        .filter(|unit| unit.is_module())
+                        .map(|unit| unit.fq_name()),
                 );
             }
             None => {}
@@ -3705,7 +3906,9 @@ impl ForwardModuleFqnFrame {
         let ModuleResolutionValue::Files(files) = value else {
             unreachable!("forward module walk child lookup returns files")
         };
-        self.child_results.push((files, awaiting.0, awaiting.1));
+        self.complete &= files.complete;
+        self.child_results
+            .push((files.value, awaiting.0, awaiting.1));
         Ok(())
     }
 }
@@ -3726,6 +3929,7 @@ struct ForwardExportedTargetsFrame {
     pending: Vec<(ProjectFile, String, bool)>,
     visited: HashSet<(ProjectFile, String, bool)>,
     targets: BTreeSet<(ProjectFile, String)>,
+    complete: bool,
     child_requests: Vec<ForwardTargetChildRequest>,
     child_results: Vec<(Vec<ProjectFile>, String)>,
     awaiting: Option<ForwardTargetChildRequest>,
@@ -3760,7 +3964,10 @@ impl ForwardExportedTargetsFrame {
         let Some((file, name, reached_through_reexport)) = self.pending.pop() else {
             route_progress_checkpoint(progress)?;
             return Ok(ModuleResolutionAction::Complete(
-                ModuleResolutionValue::Targets(std::mem::take(&mut self.targets)),
+                ModuleResolutionValue::Targets(RustRoutedAnswer {
+                    value: std::mem::take(&mut self.targets),
+                    complete: self.complete,
+                }),
             ));
         };
         reference_context_checkpoint(progress.unwrap_or(&|| true))?;
@@ -3838,7 +4045,11 @@ impl ForwardExportedTargetsFrame {
         let ModuleResolutionValue::Files(files) = value else {
             unreachable!("forward export child lookup returns files")
         };
-        if files.is_empty() && matches!(request.kind, ForwardTargetChildKind::Named) {
+        self.complete &= files.complete;
+        if files.complete
+            && files.value.is_empty()
+            && matches!(request.kind, ForwardTargetChildKind::Named)
+        {
             let always = || true;
             self.targets.extend(rust_member_reexport_targets_while(
                 rust,
@@ -3849,7 +4060,7 @@ impl ForwardExportedTargetsFrame {
                 progress.unwrap_or(&always),
             )?);
         } else {
-            self.child_results.push((files, request.target_name));
+            self.child_results.push((files.value, request.target_name));
         }
         Ok(())
     }
@@ -3903,7 +4114,12 @@ fn resolve_exported_module_item_fqn(
     };
     let target_fqn = join_rust_fqn(&module_package, item_name);
     let mut targets = BTreeSet::new();
-    for unit in rust.definitions(&target_fqn) {
+    let declarations =
+        rust.declaration_candidates_by_fqn_while(&target_fqn, progress.unwrap_or(&|| true))?;
+    if !declarations.complete {
+        return Err(RustCargoRouteError::Unavailable.into());
+    }
+    for unit in declarations.value {
         route_progress_checkpoint(progress)?;
         if unit.identifier() == item_name && is_rust_export_visible_declaration(rust, &unit)? {
             targets.insert(unit.fq_name());
@@ -3969,11 +4185,16 @@ fn resolve_target_kind_root_module_with_progress(
     // The private spelling wins whenever it has a file. A partial listing does
     // not show that it has none, so the shared spelling is not admitted.
     if !private_files.complete {
-        return Ok(None);
+        return Err(RustCargoRouteError::Unavailable.into());
     }
     let mut has_inline_module = false;
     let mut declares_external_module = false;
-    for unit in rust.definitions(resolved) {
+    let declarations =
+        rust.declaration_candidates_by_fqn_while(resolved, progress.unwrap_or(&|| true))?;
+    if !declarations.complete {
+        return Err(RustCargoRouteError::Unavailable.into());
+    }
+    for unit in declarations.value {
         route_progress_checkpoint(progress)?;
         if !unit.is_module() || unit.source() != importing_file {
             continue;
@@ -3998,7 +4219,11 @@ fn resolve_target_kind_root_module_with_progress(
         return Ok(None);
     };
     let mut has_shared_file = false;
-    for candidate in files.files_in_package(&alternative)?.value {
+    let shared_files = files.files_in_package(&alternative)?;
+    if !shared_files.complete {
+        return Err(RustCargoRouteError::Unavailable.into());
+    }
+    for candidate in shared_files.value {
         route_progress_checkpoint(progress)?;
         let candidate_routes = rust.file_routes(&candidate, progress)?;
         if routes.target_relation(importing_file, &candidate_routes, &candidate)
@@ -4620,7 +4845,11 @@ fn rust_export_parent_while(
     let Some(owner_fq_name) = default_parent_fq_name(code_unit) else {
         return Ok(RustExportParent::Root);
     };
-    let mut candidates = rust.declaration_candidates_by_fqn_while(&owner_fq_name, progress)?;
+    let answer = rust.declaration_candidates_by_fqn_while(&owner_fq_name, progress)?;
+    if !answer.complete {
+        return Err(RustCargoRouteError::Unavailable.into());
+    }
+    let mut candidates = answer.value;
     if candidates.is_empty() {
         return Ok(RustExportParent::Root);
     }
@@ -4894,7 +5123,11 @@ fn rust_code_unit_kind_matches(code_unit: &CodeUnit, member_kind: RustTraitMembe
 /// The files that can back the module at `relative_module`, relative to
 /// `file`'s own directory: `name.rs`, `name/mod.rs`, and the two `src/`-rooted
 /// forms a crate root uses.
-pub fn rust_module_files_at(file: &ProjectFile, relative_module: &Path) -> Vec<ProjectFile> {
+pub fn rust_module_files_at(
+    file: &ProjectFile,
+    relative_module: &Path,
+    exists: impl Fn(&ProjectFile) -> bool,
+) -> Vec<ProjectFile> {
     let mut files = Vec::new();
     for rel_path in [
         relative_module.with_extension("rs"),
@@ -4903,7 +5136,7 @@ pub fn rust_module_files_at(file: &ProjectFile, relative_module: &Path) -> Vec<P
         Path::new("src").join(relative_module).join("mod.rs"),
     ] {
         let candidate = file.with_rel_path(rel_path);
-        if candidate.exists() {
+        if exists(&candidate) {
             files.push(candidate);
         }
     }
@@ -4911,6 +5144,7 @@ pub fn rust_module_files_at(file: &ProjectFile, relative_module: &Path) -> Vec<P
 }
 
 pub fn rust_module_files_from_path(
+    rust: &dyn RustSource,
     caches: &crate_naming::RustCrateNamingCaches,
     file: &ProjectFile,
     module_specifier: &str,
@@ -4918,7 +5152,9 @@ pub fn rust_module_files_from_path(
     let Some(relative_module) = rust_relative_module_path(caches, file, module_specifier) else {
         return Vec::new();
     };
-    rust_module_files_at(file, &relative_module)
+    rust_module_files_at(file, &relative_module, |candidate| {
+        rust.workspace_file_exists(candidate)
+    })
 }
 
 /// The relative module path that `segments` name from `file`. A leading crate
@@ -5107,6 +5343,10 @@ mod fact_source_coverage_guard {
     // recompute-verified lookup. Other methods name their content/capability cover.
     const COVERAGE: &[(&str, &str)] = &[
         (
+            "selected_standard_macro_identity",
+            "(b) Forward selected identity: records the invoking File plus RustFileUnits and every selected dependency-closure RustUnitInputs derivation through the borrowed usage read frame. Syntax-only shadow answers depend on the recorded File. Rootless reason refinement uses the recorded forward file_routes owner. No reverse importer enumeration.",
+        ),
+        (
             "capture_walk_completion",
             "(b) Completion capture only: it records no input read of its own and creates no read owner; the walk entry that wraps it retains the named reads.",
         ),
@@ -5127,8 +5367,16 @@ mod fact_source_coverage_guard {
             "(a) RustLocalGlobNameAbsence: the selected-closure bridge records the question receipt and replays it after the operation frame is restored. Callers certify primitive and standard-macro shadow absence.",
         ),
         (
+            "external_macro_dependency",
+            "(b) Test-support measurement only: returns a descriptive input set, not a verified receipt; no production proof or memo can consume it.",
+        ),
+        (
             "selected_dependency_package",
             "(b) Forwards RustAnalyzer::selected_dependency_package (rust-analysis mod.rs): reads go through the RustFileUnits derivation demand under the selected Rust route inventory, whose receipts record them. Callers: the shared standard_macro_identity qualified-root shadowing helper and the logging dependency proof; an error makes identity Unknown.",
+        ),
+        (
+            "selected_declares_non_standard_dependency",
+            "(b) Forwards RustAnalyzer::selected_declares_non_standard_dependency (rust-analysis mod.rs): reads go through RustFileUnits, RustUnitDependencyIdentities, and RustUnitRoutes derivation demands under the selected Rust route inventory, whose receipts record them. Callers: rust_standard_macro_root_is_shadowed_in_scopes and unenumerated_macro_use_extern_crates; an error fails closed as Unavailable.",
         ),
         (
             "read_capability",
@@ -5234,25 +5482,16 @@ mod fact_source_coverage_guard {
             "reference_context_of_with_progress",
             "(b) Same resolver with cancellation.",
         ),
-        (
-            "forward_reference_context_of",
-            "(b) Constructs per-file resolver, same qualification.",
-        ),
-        (
-            "forward_reference_context_of_with_progress",
-            "(b) Same resolver with cancellation.",
-        ),
     ];
 
-    #[test]
-    fn every_rust_fact_source_method_has_read_coverage_classification() {
-        let source = include_str!("graph_support.rs");
+    fn trait_methods(source: &str) -> Vec<&str> {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(source, None).unwrap();
         let root = tree.root_node();
+        assert!(!root.has_error(), "could not parse RustFactSource source");
         let mut cursor = root.walk();
         let contract = root
             .named_children(&mut cursor)
@@ -5265,8 +5504,14 @@ mod fact_source_coverage_guard {
             .unwrap();
         let body = contract.child_by_field_name("body").unwrap();
         let mut cursor = body.walk();
-        let mut actual: Vec<_> = body
-            .named_children(&mut cursor)
+        body.named_children(&mut cursor)
+            .map(|node| {
+                if node.kind() == "declaration_with_attribute" {
+                    node.child_by_field_name("declaration").unwrap()
+                } else {
+                    node
+                }
+            })
             .filter(|node| matches!(node.kind(), "function_signature_item" | "function_item"))
             .map(|node| {
                 node.child_by_field_name("name")
@@ -5274,7 +5519,29 @@ mod fact_source_coverage_guard {
                     .utf8_text(source.as_bytes())
                     .unwrap()
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn trait_methods_include_attributed_methods() {
+        let source = r#"
+            trait RustFactSource {
+                fn plain(&self);
+                #[cfg(any())]
+                fn conditional(&self) {}
+                #[allow(unused)]
+                fn attributed_signature(&self);
+            }
+        "#;
+        assert_eq!(
+            trait_methods(source),
+            ["plain", "conditional", "attributed_signature"]
+        );
+    }
+
+    #[test]
+    fn every_rust_fact_source_method_has_read_coverage_classification() {
+        let mut actual = trait_methods(include_str!("graph_support.rs"));
         let mut classified: Vec<_> = COVERAGE
             .iter()
             .map(|(name, coverage)| {
@@ -5287,6 +5554,29 @@ mod fact_source_coverage_guard {
         assert_eq!(
             actual, classified,
             "classify every RustFactSource method before adding a read channel"
+        );
+    }
+}
+
+#[cfg(test)]
+mod module_probe_tests {
+    use super::*;
+
+    #[test]
+    fn module_probe_uses_selected_membership() {
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("synthetic/tree"),
+            "src/lib.rs",
+        );
+        let files = rust_module_files_at(&file, Path::new("nested"), |candidate| {
+            candidate.rel_path() == Path::new("src/nested/mod.rs")
+        });
+        assert_eq!(
+            files,
+            vec![ProjectFile::new(
+                brokk_bifrost_core::test_support::absolute_test_root("synthetic/tree"),
+                "src/nested/mod.rs"
+            )]
         );
     }
 }

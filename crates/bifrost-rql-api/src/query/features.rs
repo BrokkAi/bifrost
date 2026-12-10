@@ -1,0 +1,160 @@
+use super::ir::{CodeQuerySeed, Pattern};
+use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
+
+impl CodeQuerySeed {
+    pub fn referenced_kinds(&self) -> Vec<NormalizedKind> {
+        let mut kinds = Vec::new();
+        self.walk_patterns(|pattern, _, _| {
+            kinds.extend(pattern.kinds.iter().copied());
+            kinds.extend(pattern.not_kinds.iter().copied());
+        });
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
+    }
+
+    pub fn used_roles(&self) -> Vec<Role> {
+        let mut roles = Vec::new();
+        self.walk_patterns(|_, role, _| {
+            if let Some(role) = role {
+                roles.push(role);
+            }
+        });
+        roles.sort_unstable();
+        roles.dedup();
+        roles
+    }
+
+    /// Visit every authored pattern and its role in executor feature order.
+    #[doc(hidden)]
+    pub fn walk_patterns(&self, mut visit: impl FnMut(&Pattern, Option<Role>, &[NormalizedKind])) {
+        self.walk_patterns_with_owners(|pattern, role, kinds, _, _| visit(pattern, role, kinds));
+    }
+
+    pub(crate) fn walk_patterns_with_owners(
+        &self,
+        mut visit: impl FnMut(
+            &Pattern,
+            Option<Role>,
+            &[NormalizedKind],
+            &[NormalizedKind],
+            &[NormalizedKind],
+        ),
+    ) {
+        for root in [
+            Some(&self.root),
+            self.inside.as_ref(),
+            self.inside_decl.as_ref(),
+            self.inside_iteration.as_ref(),
+            self.not_inside.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            walk_patterns(root, &mut visit);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct KindContext {
+    kinds: Vec<NormalizedKind>,
+    excluded: Vec<NormalizedKind>,
+}
+
+struct Pending<'a> {
+    pattern: &'a Pattern,
+    role: Option<Role>,
+    context: KindContext,
+    owner: KindContext,
+}
+
+impl<'a> Pending<'a> {
+    fn same_node(pattern: &'a Pattern, context: &KindContext) -> Self {
+        Self {
+            pattern,
+            role: None,
+            context: context.clone(),
+            owner: KindContext::default(),
+        }
+    }
+
+    fn reset_node(pattern: &'a Pattern, role: Option<Role>, owner: &KindContext) -> Self {
+        Self {
+            pattern,
+            role,
+            context: KindContext::default(),
+            owner: owner.clone(),
+        }
+    }
+}
+
+fn walk_patterns(
+    pattern: &Pattern,
+    visit: &mut impl FnMut(
+        &Pattern,
+        Option<Role>,
+        &[NormalizedKind],
+        &[NormalizedKind],
+        &[NormalizedKind],
+    ),
+) {
+    let empty = KindContext::default();
+    let mut pending = vec![Pending::same_node(pattern, &empty)];
+    while let Some(Pending {
+        pattern,
+        role,
+        mut context,
+        owner,
+    }) = pending.pop()
+    {
+        if !pattern.kinds.is_empty() {
+            context.kinds.clone_from(&pattern.kinds);
+        }
+        context.excluded.extend_from_slice(&pattern.not_kinds);
+        visit(pattern, role, &context.kinds, &owner.kinds, &owner.excluded);
+        for child in pattern
+            .not
+            .iter()
+            .map(Box::as_ref)
+            .chain(pattern.all.iter())
+            .chain(pattern.any.iter())
+        {
+            pending.push(Pending::same_node(child, &context));
+        }
+        for child in [
+            pattern.has.as_deref(),
+            pattern.each.as_deref(),
+            pattern.not_has.as_deref(),
+            pattern.local_value.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pending.push(Pending::reset_node(child, None, &empty));
+        }
+        if let Some(count) = &pattern.count {
+            visit(
+                pattern,
+                Some(count.role),
+                &context.kinds,
+                &context.kinds,
+                &context.excluded,
+            );
+            pending.push(Pending::reset_node(&count.pattern, None, &empty));
+        }
+        for &role in Role::single_target_roles() {
+            if let Some(child) = pattern.single_role_pattern(role) {
+                pending.push(Pending::reset_node(child, Some(role), &context));
+            }
+        }
+        for &role in Role::list_target_roles() {
+            for child in pattern.list_role_patterns(role) {
+                pending.push(Pending::reset_node(child, Some(role), &context));
+            }
+        }
+        for (_, child) in &pattern.kwargs {
+            pending.push(Pending::reset_node(child, Some(Role::Kwarg), &context));
+        }
+    }
+}

@@ -9,17 +9,66 @@
 //! `workspace_revision_high_water` stays at or above the discarded revisions
 //! so revision numbers are never reused.
 
+use brokk_bifrost_core::cache_db::HeldFileLock;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::sealed_families::{CascadeDelete, Owner, Scope};
 use super::{AnalyzerStore, GenerationId, Result, StoreError, WorkspaceId, WorkspaceSnapshots};
+
+static FROZEN_PROJECTIONS: LazyLock<Mutex<HashMap<WorkspaceId, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub struct FrozenProjectionGuard {
+    workspace_id: WorkspaceId,
+}
+
+impl brokk_bifrost_store_api::traits::FrozenProjectionGuard for FrozenProjectionGuard {}
+
+impl Drop for FrozenProjectionGuard {
+    fn drop(&mut self) {
+        let mut frozen = FROZEN_PROJECTIONS
+            .lock()
+            .expect("frozen projections poisoned");
+        let count = frozen
+            .get_mut(&self.workspace_id)
+            .expect("projection is frozen");
+        *count -= 1;
+        if *count == 0 {
+            frozen.remove(&self.workspace_id);
+        }
+    }
+}
+
+pub(super) fn require_unfrozen(workspace_id: &WorkspaceId) -> Result<()> {
+    if FROZEN_PROJECTIONS
+        .lock()
+        .expect("frozen projections poisoned")
+        .contains_key(workspace_id)
+    {
+        return Err(StoreError::read_only_workspace());
+    }
+    Ok(())
+}
+
+impl AnalyzerStore {
+    pub fn freeze_workspace_projection(&self, workspace_id: &WorkspaceId) -> FrozenProjectionGuard {
+        *FROZEN_PROJECTIONS
+            .lock()
+            .expect("frozen projections poisoned")
+            .entry(workspace_id.clone())
+            .or_default() += 1;
+        FrozenProjectionGuard {
+            workspace_id: workspace_id.clone(),
+        }
+    }
+}
 
 /// Every table in the cache schema carrying a `valid_until` interval column,
 /// paired with whether the table has a `lang` column (`true`) or is Rust-only
@@ -33,9 +82,9 @@ pub(crate) const VALID_UNTIL_TABLES: &[(&str, bool)] = &[
     ("csharp_global_using_extent", true),
     ("go_context_publications", true),
     ("resolution_unit_summary_versions", true),
-    ("rust_crate_versions", true),
     ("rust_package_route_input_versions", false),
     ("rust_package_route_versions", false),
+    ("rust_placement_root_route_selections", true),
     ("rust_unit_manifest_bindings", true),
     ("rust_workspace_claimed_paths", false),
     ("rust_workspace_manifest_versions", true),
@@ -81,7 +130,6 @@ pub(crate) const WORKSPACE_REVISIONS_FK_TABLES: &[(&str, bool)] = &[
 /// (and thus `workspace_file_versions`) are deleted.
 #[cfg(test)]
 pub(crate) const NON_CASCADE_FILE_VERSION_FK_TABLES: &[&str] = &[
-    "rust_crate_versions",
     "rust_package_route_input_versions",
     "rust_package_route_versions",
     "rust_resolution_unit_summary_versions",
@@ -91,7 +139,86 @@ pub(crate) const NON_CASCADE_FILE_VERSION_FK_TABLES: &[&str] = &[
 struct ActiveCandidateFence {
     fence_id: String,
     owner_lock_name: String,
+    published: Arc<WorkspaceSnapshots>,
+    // A removed delegate can leave a durable head. Capture it before any
+    // candidate opens a revision so returning languages use the same CAS.
+    uninstalled_heads: Arc<WorkspaceSnapshots>,
+    rollback_only: bool,
 }
+
+type FinalPublication = Box<dyn FnOnce(&Transaction<'_>) -> Result<()> + Send>;
+
+static FINAL_PUBLICATIONS: LazyLock<Mutex<HashMap<String, Vec<FinalPublication>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) fn rust_final_publication_owner(
+    tx: &Transaction<'_>,
+    snapshot: &super::WorkspaceSnapshotId,
+) -> Result<Option<String>> {
+    let active = ACTIVE_CANDIDATE_FENCES
+        .lock()
+        .expect("active candidate fences poisoned")
+        .get(&(conn_key(tx), snapshot.workspace_id.clone()))
+        .cloned();
+    let Some(active) = active else {
+        return Ok(None);
+    };
+    let owned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_candidate_revisions
+         WHERE workspace_id=?1 AND lang=?2 AND generation=?3
+           AND min_candidate_revision<=?4 AND fence_id=?5)",
+        params![
+            snapshot.workspace_id.as_str(),
+            snapshot.lang,
+            snapshot.generation.0,
+            snapshot.revision,
+            active.fence_id
+        ],
+        |row| row.get(0),
+    )?;
+    if !owned || active.rollback_only {
+        return Err(StoreError::stale_generation(
+            "Rust context update needs an owned candidate revision",
+        ));
+    }
+    Ok(Some(active.fence_id))
+}
+
+pub(super) fn candidate_fence_on_writer(
+    conn: &Connection,
+    workspace: &WorkspaceId,
+) -> Option<String> {
+    ACTIVE_CANDIDATE_FENCES
+        .lock()
+        .expect("active candidate fences poisoned")
+        .get(&(conn_key(conn), workspace.clone()))
+        .filter(|owner| !owner.rollback_only)
+        .map(|owner| owner.fence_id.clone())
+}
+
+pub(super) fn stage_final_publication(
+    owner: String,
+    publish: impl FnOnce(&Transaction<'_>) -> Result<()> + Send + 'static,
+) {
+    FINAL_PUBLICATIONS
+        .lock()
+        .expect("candidate publications poisoned")
+        .entry(owner)
+        .or_default()
+        .push(Box::new(publish));
+}
+
+type CandidatePreparation = Box<dyn FnOnce() -> Result<()> + Send>;
+type PostPublication = Box<dyn FnOnce() + Send + Sync>;
+
+#[derive(Default)]
+struct CandidateWork {
+    prepare: Vec<CandidatePreparation>,
+    finish: Vec<PostPublication>,
+}
+
+static CANDIDATE_WORK: LazyLock<Mutex<HashMap<String, CandidateWork>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static NEXT_FENCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -100,11 +227,103 @@ static ACTIVE_CANDIDATE_FENCES: LazyLock<
     Mutex<HashMap<(usize, WorkspaceId), ActiveCandidateFence>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Poll interval for waiting out an in-process candidate fence.
+const CANDIDATE_FENCE_POLL: Duration = Duration::from_millis(25);
+
+pub(super) fn current_candidate_read_owner() -> Option<Arc<CandidateReadOwner>> {
+    brokk_bifrost_core::analyzer::carried_context::candidate_publication()
+}
+
 fn conn_key(conn: &Connection) -> usize {
     // SAFETY: `Connection::handle` returns the underlying heap-allocated
     // `sqlite3*` pointer; we only use its address as an opaque identity key
     // while the connection is alive and never dereference it.
     unsafe { conn.handle() as usize }
+}
+
+pub(super) fn may_have_local_candidate(workspace: &WorkspaceId) -> bool {
+    ACTIVE_CANDIDATE_FENCES
+        .lock()
+        .expect("active candidate fences poisoned")
+        .keys()
+        .any(|(_, candidate_workspace)| candidate_workspace == workspace)
+}
+
+pub(super) fn candidate_registered(conn: &Connection, workspace: &WorkspaceId) -> bool {
+    ACTIVE_CANDIDATE_FENCES
+        .lock()
+        .expect("active candidate fences poisoned")
+        .contains_key(&(conn_key(conn), workspace.clone()))
+}
+
+pub(super) fn writer_owns_candidate_revision(
+    conn: &Connection,
+    snapshot: &super::WorkspaceSnapshotId,
+) -> Result<bool> {
+    let active = ACTIVE_CANDIDATE_FENCES
+        .lock()
+        .expect("active candidate fences poisoned")
+        .get(&(conn_key(conn), snapshot.workspace_id.clone()))
+        .cloned();
+    let Some(active) = active.filter(|active| !active.rollback_only) else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_candidate_revisions
+         WHERE workspace_id=?1 AND lang=?2 AND generation=?3
+           AND min_candidate_revision<=?4 AND fence_id=?5)",
+        params![
+            snapshot.workspace_id.as_str(),
+            snapshot.lang,
+            snapshot.generation.0,
+            snapshot.revision,
+            active.fence_id
+        ],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+pub(super) fn writer_has_active_candidate(conn: &Connection) -> bool {
+    let handle = conn_key(conn);
+    ACTIVE_CANDIDATE_FENCES
+        .lock()
+        .expect("active candidate fences poisoned")
+        .keys()
+        .any(|(key, _)| *key == handle)
+}
+
+/// Whether another (unowned or rollback-only) active candidate fence holds
+/// this writer connection. Semantic IR rows are content-addressed by blob
+/// and safe to publish before `commit()` by the caller that owns the sole
+/// live candidate fence on this connection.
+pub(super) fn writer_has_unowned_active_candidate(conn: &Connection) -> bool {
+    let handle = conn_key(conn);
+    let owner = current_candidate_read_owner();
+    ACTIVE_CANDIDATE_FENCES
+        .lock()
+        .expect("active candidate fences poisoned")
+        .iter()
+        .any(|((key, workspace), active)| {
+            *key == handle
+                && !owner.as_ref().is_some_and(|owner| {
+                    !active.rollback_only
+                        && owner.workspace == *workspace
+                        && owner.fence_id == active.fence_id
+                })
+        })
+}
+
+pub(super) fn preparation_blocks_shared_repair(conn: &Connection) -> Result<bool> {
+    if writer_has_active_candidate(conn) {
+        return Ok(true);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_candidate_revisions)",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 fn next_fence_id() -> String {
@@ -171,11 +390,111 @@ pub(super) fn allocate_revision_and_record_pending(
         .expect("active candidate fences poisoned")
         .get(&(conn_key(tx), workspace_id.clone()))
         .cloned();
+    let owner = active.as_ref().map(|active| &active.fence_id);
+    let foreign_pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_candidate_revisions
+         WHERE workspace_id=?1 AND (?2 IS NULL OR fence_id<>?2))",
+        params![workspace_id.as_str(), owner],
+        |row| row.get(0),
+    )?;
+    if foreign_pending {
+        return Err(StoreError::stale_generation(
+            "workspace has a pending candidate on another writer",
+        ));
+    }
     if let Some(active) = active {
+        if !current_candidate_read_owner().is_some_and(|owner| {
+            owner.workspace == *workspace_id && owner.fence_id == active.fence_id
+        }) {
+            return Err(StoreError::stale_generation(
+                "publication does not own the active workspace candidate",
+            ));
+        }
+        if active.rollback_only {
+            return Err(StoreError::stale_generation(
+                "workspace candidate must be discarded",
+            ));
+        }
         record_pending_revision_in_tx(tx, &active, workspace_id, lang, generation, head, revision)?;
     }
 
     Ok(revision)
+}
+
+fn validate_candidate_heads(
+    tx: &Transaction<'_>,
+    workspace: &WorkspaceId,
+    owner: &str,
+    published: &WorkspaceSnapshots,
+) -> Result<()> {
+    let invalid: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM pending_candidate_revisions p
+            WHERE p.workspace_id=?1 AND (p.fence_id<>?2 OR NOT EXISTS (
+                SELECT 1 FROM workspace_heads h
+                WHERE h.workspace_id=p.workspace_id AND h.lang=p.lang
+                  AND h.generation=p.generation
+                  AND h.revision=(
+                      SELECT MAX(r.revision) FROM workspace_revisions r
+                      WHERE r.workspace_id=p.workspace_id AND r.lang=p.lang
+                        AND r.generation=p.generation
+                        AND r.revision>=p.min_candidate_revision
+                  )
+                  AND COALESCE((SELECT generation FROM analysis_epochs WHERE lang=p.lang),0)=p.generation
+            ))
+        )",
+        params![workspace.as_str(), owner],
+        |row| row.get(0),
+    )?;
+    if invalid {
+        return Err(StoreError::stale_generation(
+            "pending workspace candidate lost its physical heads",
+        ));
+    }
+    for snapshot in published.values() {
+        super::require_current_generation(tx, &snapshot.lang, snapshot.generation)?;
+        let still_based_on_pin: bool = tx.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM workspace_heads h
+               LEFT JOIN pending_candidate_revisions p
+                 ON p.workspace_id=h.workspace_id AND p.lang=h.lang AND p.generation=h.generation
+               WHERE h.workspace_id=?1 AND h.lang=?2 AND h.generation=?3
+                 AND ((p.fence_id IS NULL AND h.revision=?4)
+                      OR (p.fence_id=?5 AND p.predecessor_revision=?4))
+             )",
+            params![
+                workspace.as_str(),
+                snapshot.lang,
+                snapshot.generation.0,
+                snapshot.revision,
+                owner
+            ],
+            |row| row.get(0),
+        )?;
+        if !still_based_on_pin {
+            let predecessor_readable: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_revisions
+                 WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4
+                   AND retiring=0)",
+                params![
+                    workspace.as_str(),
+                    snapshot.lang,
+                    snapshot.generation.0,
+                    snapshot.revision
+                ],
+                |row| row.get(0),
+            )?;
+            if !predecessor_readable {
+                return Err(StoreError::revision_retired(
+                    "workspace candidate predecessor retired",
+                ));
+            }
+            return Err(StoreError::stale_generation(
+                "workspace candidate predecessor moved",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn record_pending_revision_in_tx(
@@ -187,6 +506,7 @@ fn record_pending_revision_in_tx(
     head: Option<i64>,
     first_candidate_revision: i64,
 ) -> Result<()> {
+    validate_candidate_heads(tx, workspace_id, &active.fence_id, &active.published)?;
     let existing_fence: Option<String> = tx
         .query_row(
             "SELECT fence_id FROM pending_candidate_revisions
@@ -204,6 +524,29 @@ fn record_pending_revision_in_tx(
             workspace_id.as_str(),
             generation.0,
             active.fence_id
+        )));
+    }
+
+    super::require_current_generation(tx, lang, generation)?;
+    let physical_head: Option<i64> = tx
+        .query_row(
+            "SELECT revision FROM workspace_heads
+             WHERE workspace_id=?1 AND lang=?2 AND generation=?3",
+            params![workspace_id.as_str(), lang, generation.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let expected = active
+        .published
+        .get(lang)
+        .or_else(|| active.uninstalled_heads.get(lang));
+    if physical_head != head
+        || head != expected.map(|snapshot| snapshot.revision)
+        || expected.is_some_and(|snapshot| snapshot.generation != generation)
+    {
+        return Err(StoreError::stale_generation(format!(
+            "candidate predecessor moved for workspace {} language {lang}",
+            workspace_id.as_str()
         )));
     }
 
@@ -350,15 +693,21 @@ fn rollback_language_to_predecessor_in_tx(
           WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND valid_from > ?4",
         params![workspace_id, lang, generation, r],
     )?;
-    tx.execute(
-        "DELETE FROM rust_crate_versions
-          WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND valid_from > ?4",
-        params![workspace_id, lang, generation, r],
-    )?;
 
-    // 2. Rust-only tables without a `lang` column and per-generation Rust
+    // 2. Rust intervals without a revision FK and per-generation Rust
     //    reconciliation/feature projection state.
     if lang == "rust" {
+        // These intervals deliberately have no FK to their starting revision:
+        // that revision may retire while later revisions still select them.
+        // Remove candidate intervals before reopening predecessor intervals.
+        {
+            let _scope = Scope::new(tx, Owner::UnitSummary);
+            tx.execute(
+                "DELETE FROM rust_placement_root_route_selections
+                  WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND valid_from > ?4",
+                params![workspace_id, lang, generation, r],
+            )?;
+        }
         {
             let _topology_scope = Scope::new(tx, Owner::CrateTopology);
             tx.execute(
@@ -530,7 +879,15 @@ fn rollback_language_to_predecessor_in_tx(
     //    deleting the candidate's replacement rows so partial unique indexes
     //    (`WHERE valid_until IS NULL`) never collide.
     for &(table, has_lang) in VALID_UNTIL_TABLES {
-        if has_lang {
+        if table == "rust_placement_root_route_selections" {
+            let _scope = Scope::new(tx, Owner::UnitSummary);
+            tx.execute(
+                "UPDATE rust_placement_root_route_selections SET valid_until = NULL
+                  WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3
+                    AND valid_until > ?4 AND valid_from < valid_until",
+                params![workspace_id, lang, generation, r],
+            )?;
+        } else if has_lang {
             let sql = format!(
                 "UPDATE {table} SET valid_until = NULL
                   WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND valid_until > ?4"
@@ -718,6 +1075,7 @@ pub(super) fn recover_pending_candidates_on_open(
             })?;
         match lock_file.try_lock() {
             Ok(()) => {
+                let lock_file = HeldFileLock::new(lock_file, lock_path.clone());
                 // Owner process is gone; roll back the abandoned candidate
                 // atomically in one IMMEDIATE transaction.
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -754,21 +1112,62 @@ pub struct PendingCandidateFenceGuard {
     conn_key: usize,
     workspace_id: WorkspaceId,
     fence_id: String,
+    published: Arc<WorkspaceSnapshots>,
     published_generations: HashMap<String, GenerationId>,
-    lock_file: Option<File>,
+    lock_file: Option<HeldFileLock>,
     lock_path: Option<PathBuf>,
     disarmed: bool,
+    post_publication: Vec<PostPublication>,
+    rollback_only: bool,
+}
+
+pub(super) struct CandidateReadOwner {
+    pub(super) workspace: WorkspaceId,
+    pub(super) fence_id: String,
 }
 
 impl PendingCandidateFenceGuard {
+    /// Bind the pending selection to candidate-owned reads on this operation.
+    #[doc(hidden)]
+    pub fn enter_read_scope(
+        &self,
+    ) -> brokk_bifrost_core::analyzer::carried_context::CarriedContextGuard {
+        assert!(!self.disarmed && !self.rollback_only);
+        brokk_bifrost_core::analyzer::carried_context::push_candidate_publication(Arc::new(
+            CandidateReadOwner {
+                workspace: self.workspace_id.clone(),
+                fence_id: self.fence_id.clone(),
+            },
+        ))
+    }
+
     /// Disarm the guard and clear its durable pending record in one
     /// `IMMEDIATE` transaction as the candidate is published.
-    pub fn commit(mut self) -> Result<()> {
-        self.disarmed = true;
-        self.unregister_active();
+    pub fn commit(&mut self) -> Result<()> {
+        assert!(!self.disarmed && !self.rollback_only);
+        require_unfrozen(&self.workspace_id)?;
+        self.mark_rollback_only();
+        if CANDIDATE_WORK
+            .lock()
+            .expect("candidate work poisoned")
+            .get(&self.fence_id)
+            .is_some_and(|work| !work.prepare.is_empty())
+        {
+            return Err(StoreError::new("candidate context has not been prepared"));
+        }
         let fence_id = self.fence_id.clone();
+        let finish = FINAL_PUBLICATIONS
+            .lock()
+            .expect("candidate publications poisoned")
+            .remove(&fence_id);
+        let workspace = self.workspace_id.clone();
+        let published = Arc::clone(&self.published);
         let result = self.store.conn.execute(move |conn| -> Result<()> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            validate_candidate_heads(&tx, &workspace, &fence_id, &published)?;
+            for finish in finish.into_iter().flatten() {
+                finish(&tx)?;
+            }
             tx.execute(
                 "DELETE FROM pending_candidate_revisions WHERE fence_id = ?1",
                 [&fence_id],
@@ -776,22 +1175,84 @@ impl PendingCandidateFenceGuard {
             tx.commit()?;
             Ok(())
         });
-        self.release_lock();
-        result
+        result?;
+        let accepted = CANDIDATE_WORK
+            .lock()
+            .expect("candidate work poisoned")
+            .remove(&self.fence_id);
+        self.finish();
+        if let Some(work) = accepted {
+            self.post_publication = work.finish;
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn finish_installed_publication(&mut self) {
+        assert!(self.disarmed);
+        for finish in std::mem::take(&mut self.post_publication) {
+            finish();
+        }
     }
 
     /// Roll back every revision opened under this guard in one `IMMEDIATE`
     /// transaction and return any failure to the caller.
-    pub fn discard(mut self) -> Result<()> {
+    pub fn discard(&mut self) -> Result<()> {
+        assert!(!self.disarmed);
+        self.mark_rollback_only();
+        let rejected_work = CANDIDATE_WORK
+            .lock()
+            .expect("candidate work poisoned")
+            .remove(&self.fence_id);
+        let rejected_final = FINAL_PUBLICATIONS
+            .lock()
+            .expect("candidate publications poisoned")
+            .remove(&self.fence_id);
+        drop((rejected_work, rejected_final));
+        self.discard_inner()?;
+        self.finish();
+        self.store
+            .clear_rust_head_manifest_set_seed_checked_for_workspace(&self.workspace_id);
+        Ok(())
+    }
+
+    fn mark_rollback_only(&mut self) {
+        self.rollback_only = true;
+        let mut active = ACTIVE_CANDIDATE_FENCES
+            .lock()
+            .expect("active candidate fences poisoned");
+        let owner = active
+            .get_mut(&(self.conn_key, self.workspace_id.clone()))
+            .expect("armed guard has an active owner");
+        assert_eq!(owner.fence_id, self.fence_id);
+        owner.rollback_only = true;
+    }
+
+    fn finish(&mut self) {
         self.disarmed = true;
-        self.discard_inner()
+        self.unregister_active();
+        self.release_lock();
     }
 
     fn unregister_active(&self) {
-        ACTIVE_CANDIDATE_FENCES
+        CANDIDATE_WORK
             .lock()
-            .expect("active candidate fences poisoned")
-            .remove(&(self.conn_key, self.workspace_id.clone()));
+            .expect("candidate work poisoned")
+            .remove(&self.fence_id);
+        FINAL_PUBLICATIONS
+            .lock()
+            .expect("candidate publications poisoned")
+            .remove(&self.fence_id);
+        let mut active = ACTIVE_CANDIDATE_FENCES
+            .lock()
+            .expect("active candidate fences poisoned");
+        let key = (self.conn_key, self.workspace_id.clone());
+        if active
+            .get(&key)
+            .is_some_and(|owner| owner.fence_id == self.fence_id)
+        {
+            active.remove(&key);
+        }
     }
 
     fn release_lock(&mut self) {
@@ -802,19 +1263,14 @@ impl PendingCandidateFenceGuard {
     }
 
     fn discard_inner(&mut self) -> Result<()> {
-        self.unregister_active();
         let fence_id = self.fence_id.clone();
         let expected_generations = self.published_generations.clone();
-        let result = self.store.conn.execute(move |conn| -> Result<()> {
+        self.store.conn.execute(move |conn| -> Result<()> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             rollback_pending_fence_in_tx(&tx, &fence_id, Some(&expected_generations))?;
             tx.commit()?;
             Ok(())
-        });
-        self.release_lock();
-        self.store
-            .clear_rust_head_manifest_set_seed_checked_for_workspace(&self.workspace_id);
-        result
+        })
     }
 
     /// Test-only helper that simulates an abrupt process crash without
@@ -840,14 +1296,147 @@ impl PendingCandidateFenceGuard {
 
 impl Drop for PendingCandidateFenceGuard {
     fn drop(&mut self) {
-        if !self.disarmed {
-            self.disarmed = true;
-            let _ = self.discard_inner();
+        if !self.disarmed
+            && let Err(error) = self.discard()
+        {
+            eprintln!("candidate rollback remains pending: {error}");
+            self.unregister_active();
+            // Leave the owner file on disk so reopening can recover the marker.
         }
     }
 }
 
 impl AnalyzerStore {
+    /// Whether any in-process candidate fence currently owns this store's
+    /// writer connection. This is a non-blocking observation: it takes the
+    /// writer connection only for the check and never waits.
+    #[doc(hidden)]
+    pub fn writer_has_active_candidate_fence(&self) -> bool {
+        if ACTIVE_CANDIDATE_FENCES
+            .lock()
+            .expect("active candidate fences poisoned")
+            .is_empty()
+        {
+            return false;
+        }
+        self.conn.execute(|conn| writer_has_active_candidate(conn))
+    }
+
+    /// Wait until no in-process candidate fence owns this store's writer
+    /// connection, or until `cancellation` fires. The writer connection
+    /// identity is captured once; the loop then observes the in-memory fence
+    /// registry, holding no writer job, build lock or connection across a poll
+    /// sleep. Returns false when the cancellation fired first.
+    #[doc(hidden)]
+    pub fn wait_for_active_candidate_fence(
+        &self,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> bool {
+        let handle = self.conn.execute(|conn| conn_key(conn));
+        loop {
+            if cancellation.is_cancelled() {
+                return false;
+            }
+            let active = ACTIVE_CANDIDATE_FENCES
+                .lock()
+                .expect("active candidate fences poisoned")
+                .keys()
+                .any(|(key, _)| *key == handle);
+            if !active {
+                return true;
+            }
+            std::thread::sleep(CANDIDATE_FENCE_POLL);
+        }
+    }
+
+    pub fn building_candidate_fence_id(&self, workspace: &WorkspaceId) -> Option<String> {
+        if !may_have_local_candidate(workspace) {
+            return None;
+        }
+        let owner = current_candidate_read_owner()?;
+        if owner.workspace != *workspace {
+            return None;
+        }
+        let handle = self.conn.execute(|conn| conn_key(conn));
+        ACTIVE_CANDIDATE_FENCES
+            .lock()
+            .expect("active candidate fences poisoned")
+            .get(&(handle, workspace.clone()))
+            .filter(|active| !active.rollback_only && active.fence_id == owner.fence_id)
+            .map(|owner| owner.fence_id.clone())
+    }
+
+    pub(super) fn candidate_context_is_reversible(
+        &self,
+        snapshot: &super::WorkspaceSnapshotId,
+    ) -> Result<bool> {
+        if !may_have_local_candidate(&snapshot.workspace_id) {
+            return Ok(true);
+        }
+        let snapshot = snapshot.clone();
+        self.conn.execute(move |conn| {
+            if !candidate_registered(conn, &snapshot.workspace_id) {
+                return Ok(true);
+            }
+            writer_owns_candidate_revision(conn, &snapshot)
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_candidate_context(
+        &self,
+        workspace: &WorkspaceId,
+        work: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        if let Some(fence) = self.building_candidate_fence_id(workspace) {
+            CANDIDATE_WORK
+                .lock()
+                .expect("candidate work poisoned")
+                .entry(fence)
+                .or_default()
+                .prepare
+                .push(Box::new(work));
+            Ok(())
+        } else {
+            work()
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn run_candidate_context_preparations(&self, workspace: &WorkspaceId) -> Result<()> {
+        if let Some(fence) = self.building_candidate_fence_id(workspace) {
+            let tasks = CANDIDATE_WORK
+                .lock()
+                .expect("candidate work poisoned")
+                .get_mut(&fence)
+                .map(|work| std::mem::take(&mut work.prepare))
+                .unwrap_or_default();
+            for task in tasks {
+                task()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn after_candidate_commit(
+        &self,
+        workspace: &WorkspaceId,
+        work: impl FnOnce() + Send + Sync + 'static,
+    ) {
+        if let Some(fence) = self.building_candidate_fence_id(workspace) {
+            CANDIDATE_WORK
+                .lock()
+                .expect("candidate work poisoned")
+                .entry(fence)
+                .or_default()
+                .finish
+                .push(Box::new(work));
+        } else {
+            work();
+        }
+    }
+
     /// Arm a crash-safe candidate fence for `workspace_id`.
     #[doc(hidden)]
     pub fn begin_pending_candidate_fence(
@@ -873,13 +1462,16 @@ impl AnalyzerStore {
                         path.display()
                     ))
                 })?;
-            file.try_lock().map_err(|error| {
-                StoreError::new(format!(
-                    "failed to lock candidate fence {}: {error}",
-                    path.display()
-                ))
-            })?;
-            (Some(file), Some(path))
+            let lock = match file.try_lock() {
+                Ok(()) => HeldFileLock::new(file, path.clone()),
+                Err(error) => {
+                    return Err(StoreError::new(format!(
+                        "failed to lock candidate fence {}: {error}",
+                        path.display()
+                    )));
+                }
+            };
+            (Some(lock), Some(path))
         } else {
             (None, None)
         };
@@ -888,41 +1480,64 @@ impl AnalyzerStore {
             .iter()
             .map(|(lang, snap)| (lang.clone(), snap.generation))
             .collect();
-        let handle_key = self.conn.execute(|conn| conn_key(conn));
-        {
-            let mut active = ACTIVE_CANDIDATE_FENCES
-                .lock()
-                .expect("active candidate fences poisoned");
-            let key = (handle_key, workspace_id.clone());
-            if active.contains_key(&key) {
-                drop(active);
+        let published = Arc::new(published.clone());
+        // Register on the writer so no global epoch mutation can start
+        // before the fence check and finish after the fence is armed.
+        let registered = self.conn.execute({
+            let workspace_id = workspace_id.clone();
+            let fence_id = fence_id.clone();
+            let published = Arc::clone(&published);
+            move |conn| {
+                let handle_key = conn_key(conn);
+                let mut uninstalled_heads =
+                    super::current_public_workspace_heads(conn, &workspace_id)?;
+                uninstalled_heads.retain(|lang, _| !published.contains_key(lang));
+                let mut active = ACTIVE_CANDIDATE_FENCES
+                    .lock()
+                    .expect("active candidate fences poisoned");
+                let key = (handle_key, workspace_id.clone());
+                if active.contains_key(&key) {
+                    return Err(StoreError::new(format!(
+                        "a candidate fence is already active for workspace {}",
+                        workspace_id.as_str()
+                    )));
+                }
+                active.insert(
+                    key,
+                    ActiveCandidateFence {
+                        fence_id,
+                        owner_lock_name,
+                        published,
+                        uninstalled_heads: Arc::new(uninstalled_heads),
+                        rollback_only: false,
+                    },
+                );
+                Ok(handle_key)
+            }
+        });
+        let handle_key = match registered {
+            Ok(handle_key) => handle_key,
+            Err(error) => {
                 drop(lock_file);
                 if let Some(path) = lock_path {
                     let _ = std::fs::remove_file(path);
                 }
-                return Err(StoreError::new(format!(
-                    "a candidate fence is already active for workspace {}",
-                    workspace_id.as_str()
-                )));
+                return Err(error);
             }
-            active.insert(
-                key,
-                ActiveCandidateFence {
-                    fence_id: fence_id.clone(),
-                    owner_lock_name,
-                },
-            );
-        }
+        };
 
         Ok(PendingCandidateFenceGuard {
             store: Arc::clone(self),
             conn_key: handle_key,
             workspace_id: workspace_id.clone(),
             fence_id,
+            published,
             published_generations,
             lock_file,
             lock_path,
             disarmed: false,
+            post_publication: Vec::new(),
+            rollback_only: false,
         })
     }
 
@@ -1011,6 +1626,44 @@ impl AnalyzerStore {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#19654: inherited fence descriptors prevented recovery")]
+    fn inherited_fence_descriptor_does_not_block_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        let workspace = WorkspaceId("a".repeat(64));
+        let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let pred = seed_rust_predecessor(&store, &workspace);
+        let mut published = WorkspaceSnapshots::default();
+        published.insert("rust".to_owned(), pred.clone());
+        let guard = store
+            .begin_pending_candidate_fence(&workspace, &published)
+            .unwrap();
+        let inherited = guard
+            .lock_file
+            .as_ref()
+            .unwrap()
+            .file()
+            .try_clone()
+            .unwrap();
+        let _scope = guard.enter_read_scope();
+        write_rust_candidate_revision(&store, &workspace, pred.revision);
+        let path = guard.simulate_crash_without_unwind().unwrap();
+        drop(store);
+        let reopened = AnalyzerStore::open_persistent(&db).unwrap();
+        let count: i64 = reopened.conn.execute(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pending_candidate_revisions",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(count, 0);
+        assert!(!path.exists());
+        drop(inherited);
+    }
     use super::*;
     use crate::analyzer::store::WorkspaceSnapshotId;
     use crate::analyzer::store::workspace_inputs::open_workspace_revision;
@@ -1200,6 +1853,61 @@ mod tests {
             .unwrap()
     }
 
+    fn seed_root_route_intervals(store: &AnalyzerStore, snapshot: &WorkspaceSnapshotId) {
+        let snapshot = snapshot.clone();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("INSERT INTO blobs(blob_oid,lang) VALUES(printf('%040x',987654),'rust')", []).unwrap();
+            let blob = conn.last_insert_rowid();
+            conn.execute("INSERT INTO resolution_unit_summaries(lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES('rust','rust_crate',zeroblob(32),zeroblob(32),'interval-test',zeroblob(32),1,zeroblob(32),'complete')", []).unwrap();
+            let summary = conn.last_insert_rowid();
+            for path in ["src/lib.rs", "src/new.rs"] {
+                conn.execute("INSERT INTO rust_placement_root_route_seals VALUES(?1,?2,?3,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,0,0,0)", params![summary,path,blob]).unwrap();
+            }
+            conn.execute("INSERT INTO rust_placement_root_route_selections VALUES(?1,'rust',0,zeroblob(32),'src/lib.rs',?2,NULL,?3,?4,zeroblob(32))", params![snapshot.workspace_id.as_str(),snapshot.revision,summary,blob]).unwrap();
+            // A prior same-revision replacement left an empty version. Rollback
+            // must preserve it as empty rather than reopening it.
+            conn.execute("INSERT INTO rust_placement_root_route_selections SELECT workspace_id,lang,generation,unit_key,rel_path,valid_from,valid_from,summary_id,blob_id,product_digest FROM rust_placement_root_route_selections WHERE workspace_id=?1 AND rel_path='src/lib.rs' AND valid_until IS NULL", [snapshot.workspace_id.as_str()]).unwrap();
+            conn.execute("INSERT INTO rust_placement_root_route_publications SELECT ?1,'rust',0,?2,incarnation,zeroblob(32),zeroblob(32),1 FROM workspace_revision_incarnations WHERE workspace_id=?1 AND lang='rust' AND generation=0 AND revision=?2", params![snapshot.workspace_id.as_str(),snapshot.revision]).unwrap();
+        });
+    }
+
+    fn write_root_route_candidate(store: &AnalyzerStore, workspace: &WorkspaceId, revision: i64) {
+        let workspace = workspace.clone();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("UPDATE rust_placement_root_route_selections SET valid_until=?2 WHERE workspace_id=?1 AND rel_path='src/lib.rs' AND valid_until IS NULL", params![workspace.as_str(),revision]).unwrap();
+            conn.execute("INSERT INTO rust_placement_root_route_selections SELECT workspace_id,lang,generation,unit_key,rel_path,?2,NULL,summary_id,blob_id,product_digest FROM rust_placement_root_route_selections WHERE workspace_id=?1 AND rel_path='src/lib.rs' AND valid_until=?2", params![workspace.as_str(),revision]).unwrap();
+            conn.execute("INSERT INTO rust_placement_root_route_selections SELECT workspace_id,lang,generation,unit_key,'src/new.rs',?2,NULL,summary_id,blob_id,product_digest FROM rust_placement_root_route_selections WHERE workspace_id=?1 AND rel_path='src/lib.rs' AND valid_from=?2", params![workspace.as_str(),revision]).unwrap();
+            conn.execute("INSERT INTO rust_placement_root_route_selections SELECT workspace_id,lang,generation,unit_key,rel_path,valid_from,valid_from,summary_id,blob_id,product_digest FROM rust_placement_root_route_selections WHERE workspace_id=?1 AND rel_path='src/lib.rs' AND valid_from=?2 AND valid_until IS NULL", params![workspace.as_str(),revision]).unwrap();
+            conn.execute("INSERT INTO rust_placement_root_route_publications SELECT ?1,'rust',0,?2,incarnation,zeroblob(32),zeroblob(32),2 FROM workspace_revision_incarnations WHERE workspace_id=?1 AND lang='rust' AND generation=0 AND revision=?2", params![workspace.as_str(),revision]).unwrap();
+        });
+    }
+
+    #[test]
+    fn frozen_projection_refuses_revision_and_releases_after_last_guard() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId::for_session();
+        let first = store.freeze_workspace_projection(&workspace);
+        let second = store.freeze_workspace_projection(&workspace);
+        drop(first);
+        let attempted = workspace.clone();
+        let error = store.conn.execute_fixture(move |conn| {
+            let tx = conn.transaction().unwrap();
+            open_workspace_revision(&tx, &attempted, "rust", GenerationId::BOOTSTRAP, None)
+                .unwrap_err()
+        });
+        assert_eq!(
+            error.kind(),
+            brokk_bifrost_core::analyzer::store_error::StoreErrorKind::ReadOnlyWorkspace
+        );
+        drop(second);
+        let attempted = workspace.clone();
+        store.conn.execute_fixture(move |conn| {
+            let tx = conn.transaction().unwrap();
+            open_workspace_revision(&tx, &attempted, "rust", GenerationId::BOOTSTRAP, None)
+                .unwrap();
+        });
+    }
+
     #[test]
     fn schema_to_code_discard_inventory_is_exhaustive() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
@@ -1294,6 +2002,7 @@ mod tests {
 
         let store = Arc::new(AnalyzerStore::open_persistent(&db_path).unwrap());
         let pred = seed_rust_predecessor(&store, &workspace);
+        seed_root_route_intervals(&store, &pred);
         let pre_dump = store
             .conn
             .execute(|conn| logical_dump_workspace_tables(conn));
@@ -1304,7 +2013,9 @@ mod tests {
         let guard = store
             .begin_pending_candidate_fence(&workspace, &published)
             .unwrap();
+        let _candidate_writes = guard.enter_read_scope();
         let cand_rev = write_rust_candidate_revision(&store, &workspace, pred.revision);
+        write_root_route_candidate(&store, &workspace, cand_rev);
         assert_eq!(cand_rev, pred.revision + 1);
 
         // Simulate abrupt process crash without unwinding.
@@ -1419,6 +2130,444 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: public current selection must hide a pending candidate revision"
+    )]
+    fn public_current_selection_hides_pending_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AnalyzerStore::open_persistent(&dir.path().join("cache.db")).unwrap());
+        let workspace = WorkspaceId("f".repeat(64));
+        let predecessor = seed_rust_predecessor(&store, &workspace);
+        let mut published = WorkspaceSnapshots::default();
+        published.insert("rust".to_owned(), predecessor.clone());
+
+        let guard = store
+            .begin_pending_candidate_fence(&workspace, &published)
+            .unwrap();
+        let _candidate_writes = guard.enter_read_scope();
+        let revision = write_rust_candidate_revision(&store, &workspace, predecessor.revision);
+        drop(_candidate_writes);
+        assert_ne!(revision, predecessor.revision);
+        let selected = store
+            .workspace_snapshots_for_current_languages(&workspace, &["rust".to_owned()])
+            .unwrap();
+        assert_eq!(selected.get("rust"), Some(&predecessor));
+        let candidate = [(
+            "rust".to_owned(),
+            super::super::WorkspaceSnapshotId {
+                revision,
+                ..predecessor
+            },
+        )]
+        .into_iter()
+        .collect();
+        assert!(
+            store
+                .pin_revisions(&candidate)
+                .unwrap_err()
+                .is_revision_retired()
+        );
+        let _candidate_pin = {
+            let _candidate_scope = guard.enter_read_scope();
+            store.pin_revisions(&candidate).unwrap()
+        };
+        assert!(
+            store
+                .pin_revisions(&candidate)
+                .unwrap_err()
+                .is_revision_retired()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: a Busy commit and discard retain ownership until rollback succeeds"
+    )]
+    fn busy_candidate_resolution_retains_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let store = Arc::new(AnalyzerStore::open_persistent(&path).unwrap());
+        let workspace = WorkspaceId("e".repeat(64));
+        let predecessor = seed_rust_predecessor(&store, &workspace);
+        let published = [("rust".to_owned(), predecessor.clone())]
+            .into_iter()
+            .collect();
+        let mut guard = store
+            .begin_pending_candidate_fence(&workspace, &published)
+            .unwrap();
+        let _candidate_writes = guard.enter_read_scope();
+        let owner_path = guard.lock_path().unwrap().to_path_buf();
+        write_rust_candidate_revision(&store, &workspace, predecessor.revision);
+        store
+            .conn
+            .execute(|conn| conn.busy_timeout(std::time::Duration::ZERO))
+            .unwrap();
+
+        let final_hook = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observe = Arc::clone(&final_hook);
+        stage_final_publication(guard.fence_id.clone(), move |_| {
+            observe.store(true, Ordering::Release);
+            Ok(())
+        });
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(guard.commit().unwrap_err().is_busy());
+        assert!(guard.discard().unwrap_err().is_busy());
+        assert!(owner_path.exists());
+        assert_eq!(
+            store
+                .workspace_snapshots_for_current_languages(&workspace, &["rust".to_owned()])
+                .unwrap()
+                .get("rust"),
+            Some(&predecessor),
+        );
+        writer.execute_batch("ROLLBACK").unwrap();
+        guard.discard().unwrap();
+        assert!(!owner_path.exists());
+        assert!(!final_hook.load(Ordering::Acquire));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: a failed final transaction cannot expose a Rust reconciliation switch"
+    )]
+    fn late_context_refusal_rolls_back_final_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let store = Arc::new(AnalyzerStore::open_persistent(&path).unwrap());
+        let workspace = WorkspaceId("a".repeat(64));
+        let predecessor = seed_rust_predecessor(&store, &workspace);
+        let published = [("rust".to_owned(), predecessor.clone())]
+            .into_iter()
+            .collect();
+        let mut fence = store
+            .begin_pending_candidate_fence(&workspace, &published)
+            .unwrap();
+        let _candidate = fence.enter_read_scope();
+        let owned_workspace = workspace.clone();
+        let old = predecessor.revision;
+        let next = store
+            .conn
+            .execute_fixture(move |conn| -> Result<i64> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let revision = open_workspace_revision(
+                    &tx,
+                    &owned_workspace,
+                    "rust",
+                    GenerationId::BOOTSTRAP,
+                    Some(old),
+                )?;
+                tx.commit()?;
+                Ok(revision)
+            })
+            .unwrap();
+
+        let reader = Connection::open(&path).unwrap();
+        let selected_reconcile = || {
+            reader.query_row(
+            "SELECT revision FROM rust_crate_reconciliations WHERE workspace_id=?1 AND generation=0",
+            [workspace.as_str()], |row| row.get::<_, i64>(0)
+        ).unwrap()
+        };
+        assert_eq!(selected_reconcile(), old);
+        let owned_workspace = workspace.clone();
+        stage_final_publication(fence.fence_id.clone(), move |tx| {
+            tx.execute(
+                "UPDATE rust_crate_reconciliations SET revision=?2 WHERE workspace_id=?1 AND generation=0",
+                params![owned_workspace.as_str(), next],
+            )?;
+            Err(StoreError::new(
+                "injected failure after reconciliation switch",
+            ))
+        });
+        let error = fence.commit().unwrap_err();
+        assert!(error.to_string().contains("injected failure"));
+        assert_eq!(selected_reconcile(), old);
+        assert_eq!(
+            store
+                .workspace_snapshots_for_current_languages(&workspace, &["rust".to_owned()])
+                .unwrap()
+                .get("rust"),
+            Some(&predecessor)
+        );
+        fence.discard().unwrap();
+        assert_eq!(selected_reconcile(), old);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: fenced producer epoch checks cannot rotate global rows or withdraw derived products"
+    )]
+    fn candidate_producer_checks_preserve_global_authority() {
+        use super::super::test_adapters::fixtures::insert_complete_python_blob;
+        use brokk_bifrost_core::analyzer::Language;
+
+        let store = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let generation = store
+            .ensure_language_epoch_value("python", "source")
+            .unwrap();
+        let workspace = WorkspaceId("a".repeat(64));
+        let snapshot = store
+            .sync_workspace_snapshot_for_workspace(
+                &workspace,
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        insert_complete_python_blob(
+            &store,
+            "1111111111111111111111111111111111111111",
+            generation.get(),
+        );
+        let ensure_resolution =
+            || store.ensure_resolution_producer_epoch("python", Language::Python);
+        let ensure_ir = || store.ensure_semantic_ir_producer_epoch("python", "expected-ir");
+        assert!(ensure_resolution().unwrap());
+        assert!(ensure_ir().unwrap());
+        let selected = snapshot.clone();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute(
+                "INSERT INTO surface_sets(blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint)
+                 SELECT b.id,b.generation,1,e.producer_epoch,1,zeroblob(32),zeroblob(32)
+                 FROM blobs b JOIN resolution_producer_epochs e USING(lang)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO resolution_unit_summaries(lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state,output_digest)
+                 SELECT lang,'python_environment',zeroblob(32),zeroblob(32),producer_epoch,zeroblob(32),1,'complete',zeroblob(32)
+                 FROM resolution_producer_epochs WHERE lang='python'",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
+                 VALUES(?1,'python',?2,zeroblob(32),?3,?4)",
+                params![selected.workspace_id.as_str(), selected.generation.get(), selected.revision, conn.last_insert_rowid()],
+            ).unwrap();
+        });
+        let published = [("python".to_owned(), snapshot)].into_iter().collect();
+        let mut fence = store
+            .begin_pending_candidate_fence(&workspace, &published)
+            .unwrap();
+        let scope = fence.enter_read_scope();
+        assert!(!ensure_resolution().unwrap());
+        assert!(!ensure_ir().unwrap());
+
+        for rival in [Some("rival"), None] {
+            store.conn.execute_fixture(move |conn| {
+                if let Some(rival) = rival {
+                    conn.execute("UPDATE resolution_producer_epochs SET producer_epoch=?1 WHERE lang='python'", [rival]).unwrap();
+                    conn.execute("UPDATE semantic_ir_producer_epochs SET producer_epoch=?1 WHERE lang='python'", [rival]).unwrap();
+                } else {
+                    conn.execute("DELETE FROM resolution_producer_epochs WHERE lang='python'", []).unwrap();
+                    conn.execute("DELETE FROM semantic_ir_producer_epochs WHERE lang='python'", []).unwrap();
+                }
+            });
+            let resolution = ensure_resolution();
+            let ir = ensure_ir();
+            let state = store.conn.execute_fixture(|conn| conn.query_row(
+                "SELECT (SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='python'),
+                        (SELECT producer_epoch FROM semantic_ir_producer_epochs WHERE lang='python'),
+                        (SELECT count(*) FROM surface_sets),
+                        (SELECT count(*) FROM resolution_unit_summary_versions)",
+                [],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?)),
+            ).unwrap());
+            assert_eq!(
+                state,
+                (rival.map(str::to_owned), rival.map(str::to_owned), 1, 1)
+            );
+            assert!(resolution.unwrap_err().is_incompatible_epoch());
+            assert!(ir.unwrap_err().is_incompatible_epoch());
+        }
+        drop(scope);
+        fence.discard().unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: a fenced build initializes virgin epochs and never rotates an existing language"
+    )]
+    fn virgin_candidate_epochs_are_insert_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AnalyzerStore::open_persistent(&dir.path().join("cache.db")).unwrap();
+        let python = [("python".to_owned(), "source-1".to_owned())];
+        let initial = store
+            .initialize_candidate_build_epochs(&python, "resolution-1", Some("ir-1"))
+            .unwrap();
+        assert_eq!(
+            store
+                .require_matching_build_epochs(&python, "resolution-1", Some("ir-1"))
+                .unwrap(),
+            initial
+        );
+        let mixed = [("go".to_owned(), "source-1".to_owned()), python[0].clone()];
+        assert!(
+            store
+                .initialize_candidate_build_epochs(&mixed, "resolution-2", Some("ir-1"))
+                .unwrap_err()
+                .is_incompatible_epoch()
+        );
+        // Go's insert precedes the mismatching Python row, so all its tentative
+        // epoch rows must roll back together.
+        assert!(
+            store
+                .require_matching_build_epochs(&mixed[..1], "resolution-2", Some("ir-1"))
+                .unwrap_err()
+                .is_incompatible_epoch()
+        );
+        assert_eq!(
+            store
+                .require_matching_build_epochs(&python, "resolution-1", Some("ir-1"))
+                .unwrap(),
+            initial
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: opening a candidate refuses a moved physical predecessor"
+    )]
+    fn pending_candidate_does_not_adopt_moved_predecessor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AnalyzerStore::open_persistent(&dir.path().join("cache.db")).unwrap());
+        let workspace = WorkspaceId("b".repeat(64));
+        let predecessor = seed_rust_predecessor(&store, &workspace);
+        let moved = write_rust_candidate_revision(&store, &workspace, predecessor.revision);
+        let published = [("rust".to_owned(), predecessor)].into_iter().collect();
+        let mut guard = store
+            .begin_pending_candidate_fence(&workspace, &published)
+            .unwrap();
+        let _candidate_writes = guard.enter_read_scope();
+        let error = store
+            .conn
+            .execute_fixture(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                open_workspace_revision(
+                    &tx,
+                    &workspace,
+                    "rust",
+                    GenerationId::BOOTSTRAP,
+                    Some(moved),
+                )
+            })
+            .unwrap_err();
+        assert!(error.is_stale_generation(), "{error}");
+        guard.discard().unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: a returning language uses its captured durable predecessor and rolls back to it"
+    )]
+    fn returning_language_uses_captured_predecessor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let store = Arc::new(AnalyzerStore::open_persistent(&path).unwrap());
+        let workspace = WorkspaceId("b".repeat(64));
+        let predecessor = seed_rust_predecessor(&store, &workspace);
+        let advance = |store: &AnalyzerStore, generation, head| {
+            let workspace = workspace.clone();
+            store.conn.execute_fixture(move |conn| -> Result<i64> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let revision = open_workspace_revision(&tx, &workspace, "rust", generation, head)?;
+                tx.commit()?;
+                Ok(revision)
+            })
+        };
+        let mut fence = store
+            .begin_pending_candidate_fence(&workspace, &WorkspaceSnapshots::default())
+            .unwrap();
+        let _candidate = fence.enter_read_scope();
+        let next = advance(&store, GenerationId::BOOTSTRAP, Some(predecessor.revision)).unwrap();
+        drop(_candidate);
+        assert!(next > predecessor.revision);
+        let reader = Connection::open(&path).unwrap();
+        let pending: Option<i64> = reader.query_row(
+            "SELECT predecessor_revision FROM pending_candidate_revisions WHERE workspace_id=?1 AND lang='rust'",
+            [workspace.as_str()], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(pending, Some(predecessor.revision));
+        fence.discard().unwrap();
+        assert_eq!(
+            store
+                .workspace_snapshots_for_current_languages(&workspace, &["rust".to_owned()])
+                .unwrap()
+                .get("rust"),
+            Some(&predecessor)
+        );
+
+        // Use a separate SQLite connection. AnalyzerStore handles opened
+        // on the same path share the process-local writer.
+        let mut rival = Connection::open(&path).unwrap();
+        let mut advance_rival = |generation, head| {
+            let tx = rival
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let revision =
+                open_workspace_revision(&tx, &workspace, "rust", generation, head).unwrap();
+            tx.commit().unwrap();
+            revision
+        };
+        let mut fence = store
+            .begin_pending_candidate_fence(&workspace, &WorkspaceSnapshots::default())
+            .unwrap();
+        let moved = advance_rival(GenerationId::BOOTSTRAP, Some(predecessor.revision));
+        let _candidate = fence.enter_read_scope();
+        let error = advance(&store, GenerationId::BOOTSTRAP, Some(moved)).unwrap_err();
+        drop(_candidate);
+        assert!(error.is_stale_generation(), "{error}");
+        fence.discard().unwrap();
+        assert_eq!(
+            store
+                .workspace_snapshots_for_current_languages(&workspace, &["rust".to_owned()])
+                .unwrap()["rust"]
+                .revision,
+            moved
+        );
+        let epochs = store
+            .ensure_language_epoch_values(&[("rust".into(), "new-source-epoch".into())])
+            .unwrap();
+        let generation = epochs["rust"];
+        assert_ne!(generation, GenerationId::BOOTSTRAP);
+        let mut fence = store
+            .begin_pending_candidate_fence(&workspace, &WorkspaceSnapshots::default())
+            .unwrap();
+        // The old generation still has a physical head. It cannot become the
+        // predecessor of the new generation's first candidate.
+        let old_head: i64 = reader.query_row(
+            "SELECT revision FROM workspace_heads WHERE workspace_id=?1 AND lang='rust' AND generation=0",
+            [workspace.as_str()], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(old_head, moved);
+        let _candidate = fence.enter_read_scope();
+        advance(&store, generation, None).unwrap();
+        drop(_candidate);
+        fence.discard().unwrap();
+        assert!(
+            store
+                .workspace_snapshots_for_current_languages(&workspace, &["rust".to_owned()])
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut fence = store
+            .begin_pending_candidate_fence(&workspace, &WorkspaceSnapshots::default())
+            .unwrap();
+        let created = advance_rival(generation, None);
+        let _candidate = fence.enter_read_scope();
+        let error = advance(&store, generation, Some(created)).unwrap_err();
+        drop(_candidate);
+        assert!(error.is_stale_generation(), "{error}");
+        fence.discard().unwrap();
+    }
+
+    #[test]
     fn crash_recovery_c_refused_candidate_leaves_no_pending_record() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("cache.db");
@@ -1426,6 +2575,7 @@ mod tests {
 
         let store = Arc::new(AnalyzerStore::open_persistent(&db_path).unwrap());
         let pred = seed_rust_predecessor(&store, &workspace);
+        seed_root_route_intervals(&store, &pred);
         let pre_dump = store
             .conn
             .execute(|conn| logical_dump_workspace_tables(conn));
@@ -1433,11 +2583,13 @@ mod tests {
         let mut published = WorkspaceSnapshots::default();
         published.insert("rust".to_owned(), pred.clone());
 
-        let guard = store
+        let mut guard = store
             .begin_pending_candidate_fence(&workspace, &published)
             .unwrap();
+        let _candidate_writes = guard.enter_read_scope();
         let lock_path = guard.lock_path().unwrap().to_path_buf();
         let cand_rev = write_rust_candidate_revision(&store, &workspace, pred.revision);
+        write_root_route_candidate(&store, &workspace, cand_rev);
         assert_eq!(cand_rev, pred.revision + 1);
         guard.discard().unwrap();
 
@@ -1478,9 +2630,10 @@ mod tests {
         let mut published = WorkspaceSnapshots::default();
         published.insert("rust".to_owned(), pred.clone());
 
-        let guard = store
+        let mut guard = store
             .begin_pending_candidate_fence(&workspace, &published)
             .unwrap();
+        let _candidate_writes = guard.enter_read_scope();
         let cand_rev = write_rust_candidate_revision(&store, &workspace, pred.revision);
         guard.commit().unwrap();
         let committed_dump = store
@@ -1569,6 +2722,7 @@ mod tests {
         let guard = store
             .begin_pending_candidate_fence(&workspace, &published)
             .unwrap();
+        let _candidate_writes = guard.enter_read_scope();
         let cand_rev = write_rust_candidate_revision(&store, &workspace, pred.revision);
         let lock_path = guard.lock_path().unwrap().to_path_buf();
 
@@ -1676,6 +2830,7 @@ mod tests {
         let guard = store
             .begin_pending_candidate_fence(&workspace, &pred_snapshots)
             .unwrap();
+        let _candidate_writes = guard.enter_read_scope();
 
         let cand_root = WorkspaceConfigurationInput::new(
             "Cargo.toml".to_owned(),

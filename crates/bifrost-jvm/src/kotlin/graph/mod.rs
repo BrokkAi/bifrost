@@ -42,6 +42,20 @@ pub struct KotlinGraphSource<'a> {
 }
 
 impl KotlinGraphSource<'_> {
+    pub fn definitions_by_identifier(&self, identifier: &str) -> Vec<CodeUnit> {
+        let mut name = FqName::new();
+        name.push(segment_interner().intern(identifier, SegmentKind::Unknown));
+        let question = RelationalDefinitionQuestion {
+            language_scope: DefinitionLanguageScope::Workspace,
+            name: RelationalName::stable(name),
+            query: RelationalDefinitionQuery::Identifier { file: None },
+        };
+        match self.relational_definitions.ask(&question) {
+            RelationalDefinitionValue::Definitions(units) => units,
+            _ => panic!("a Kotlin identifier question returned the wrong shape"),
+        }
+    }
+
     pub fn definitions_by_components(&self, components: &[String]) -> Vec<CodeUnit> {
         let Some(identifier) = components.last() else {
             return Vec::new();

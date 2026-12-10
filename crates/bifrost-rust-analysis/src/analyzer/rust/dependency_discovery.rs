@@ -24,8 +24,6 @@ use brokk_bifrost_analysis::analyzer::dependency_support::{
 
 use brokk_bifrost_analysis::analyzer::dependency_support::require_non_empty_evidence_field;
 
-use brokk_bifrost_analysis::analyzer::dependency_support::resolve_dependency_path as resolve_path;
-
 use crate::analyzer::semantic_model::ApproximationReason;
 
 use crate::analyzer::semantic_model::ApproximationReasons;
@@ -46,7 +44,7 @@ use crate::analyzer::semantic_model::DependencyPackLimits;
 
 use crate::analyzer::semantic_model::DependencyProvenance;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
 
 use crate::analyzer::semantic_model::ResolvedDependency;
 
@@ -310,9 +308,9 @@ struct RustResolvedArtifactApproximation {
 impl RustResolvedArtifactApproximation {
     fn pack_record(
         &self,
-    ) -> brokk_bifrost_semantic::analyzer::semantic_model::RustArtifactApproximation {
-        use brokk_bifrost_semantic::analyzer::semantic_model::RustArtifactMismatchKind;
-        brokk_bifrost_semantic::analyzer::semantic_model::RustArtifactApproximation {
+    ) -> brokk_bifrost_semantic_model::analyzer::semantic_model::RustArtifactApproximation {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::RustArtifactMismatchKind;
+        brokk_bifrost_semantic_model::analyzer::semantic_model::RustArtifactApproximation {
             built_from_version: self.artifact_version.clone(),
             built_from_features: self.artifact_features.clone(),
             built_from_cfgs: self.artifact_cfgs.clone(),
@@ -674,7 +672,15 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
             break;
         }
         metadata_inputs_considered = metadata_inputs_considered.saturating_add(2);
-        let evidence = evidence_paths_from_root(project.root(), configured);
+        let Some(evidence) = evidence_paths_for_project(project, configured) else {
+            diagnostics.push(diagnostic(
+                "rust.evidence.unavailable",
+                None,
+                "configured Rust evidence requires an external host root",
+            ));
+            refuse_external_discovery_reads();
+            continue;
+        };
         if dependencies_considered.saturating_add(evidence.packages.len()) > limits.max_dependencies
         {
             // Recorded reads: the configured evidence's package count against the limits;
@@ -712,7 +718,7 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
     }
 
     let (lock_outcome, _, _, configuration) =
-        super::file_dependency_evidence::acquire_cargo_discovery_rows_with_configuration(
+        super::file_dependency_evidence::acquire_cargo_activation_rows_with_configuration(
             project,
             limits,
             cancellation,
@@ -736,9 +742,14 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
     declared_crate_roots.sort_unstable();
     declared_crate_roots.dedup();
     if !cancelled {
-        let (mut locked, lock_diagnostics, lock_cancelled) =
+        let (mut locked, lock_diagnostics, lock_cancelled, ambiguous) =
             super::file_dependency_evidence::cargo_lock_activation_rows_from_outcome(lock_outcome);
         dependencies.append(&mut locked);
+        brokk_bifrost_analysis::analyzer::dependency_support::block_ambiguous_packages(
+            &mut dependencies,
+            "cargo",
+            &ambiguous,
+        );
         for lock_diagnostic in lock_diagnostics {
             diagnostics.push(lock_diagnostic);
         }
@@ -893,71 +904,110 @@ fn resolve_rust_stdlib_dependency_with_configuration(
     configuration: &brokk_bifrost_rust::cargo_config::RustCargoConfiguration,
 ) -> Result<RustStdlibBinding, DependencyPackDiagnostic> {
     let path = project.root().join("rust-toolchain.toml");
-    match std::fs::metadata(&path) {
-        Ok(metadata) if !metadata.is_file() => {
-            refuse_external_discovery_reads();
-            return Err(diagnostic(
-                "rust.toolchain.not_file",
-                Some(&path),
-                "rust-toolchain.toml is not a regular file",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            report_external_discovery_read(ExternalDiscoveryRead::AbsentFile {
-                absolute_path: path.clone(),
-            });
-            let legacy_path = project.root().join("rust-toolchain");
-            match std::fs::symlink_metadata(&legacy_path) {
-                Ok(_) => {
+    let toolchain_bytes = if project.host_external_context().is_some() {
+        let remaining = limits
+            .max_total_artifact_bytes
+            .saturating_sub(*evidence_bytes_read)
+            .min(limits.producer.max_artifact_bytes);
+        let read = |name: &str| {
+            brokk_bifrost_analysis::analyzer::dependency_support::read_project_bounded_bytes(
+                project,
+                Path::new(name),
+                remaining,
+            )
+            .map_err(|error| diagnostic("rust.toolchain.metadata", Some(&path), error))
+        };
+        match read("rust-toolchain.toml")? {
+            Some(bytes) => {
+                *evidence_bytes_read = evidence_bytes_read.saturating_add(bytes.len() as u64);
+                bytes
+            }
+            None => {
+                if read("rust-toolchain")?.is_some() {
                     refuse_external_discovery_reads();
                     return Err(diagnostic(
                         "rust.toolchain.legacy_pin",
-                        Some(&legacy_path),
+                        Some(&project.root().join("rust-toolchain")),
                         "rust-toolchain declares a pin; exact stdlib discovery requires rust-toolchain.toml",
                     ));
                 }
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    report_external_discovery_read(ExternalDiscoveryRead::AbsentFile {
-                        absolute_path: legacy_path.clone(),
-                    });
-                }
-                Err(error) => {
-                    refuse_external_discovery_reads();
-                    return Err(diagnostic(
-                        "rust.toolchain.metadata",
-                        Some(&legacy_path),
-                        format!("could not inspect rust-toolchain: {error}"),
-                    ));
-                }
+                return Err(recorded_reads_diagnostic(
+                    "rust.toolchain.missing",
+                    Some(&path),
+                    format!(
+                        "Rust standard-library semantics require rust-toolchain.toml pinned to exact channel {RUST_STDLIB_TOOLCHAIN_CHANNEL}"
+                    ),
+                ));
             }
-            // Recorded reads: both toolchain files were recorded absent above; any other
-            // metadata failure refused the external reads.
-            return Err(recorded_reads_diagnostic(
-                "rust.toolchain.missing",
-                Some(&path),
-                format!(
-                    "Rust standard-library semantics require rust-toolchain.toml pinned to exact channel {RUST_STDLIB_TOOLCHAIN_CHANNEL}"
-                ),
-            ));
         }
-        Err(error) => {
-            refuse_external_discovery_reads();
-            return Err(diagnostic(
-                "rust.toolchain.metadata",
-                Some(&path),
-                format!("could not inspect rust-toolchain.toml: {error}"),
-            ));
+    } else {
+        match std::fs::metadata(&path) {
+            Ok(metadata) if !metadata.is_file() => {
+                refuse_external_discovery_reads();
+                return Err(diagnostic(
+                    "rust.toolchain.not_file",
+                    Some(&path),
+                    "rust-toolchain.toml is not a regular file",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                report_external_discovery_read(ExternalDiscoveryRead::AbsentFile {
+                    absolute_path: path.clone(),
+                });
+                let legacy_path = project.root().join("rust-toolchain");
+                match std::fs::symlink_metadata(&legacy_path) {
+                    Ok(_) => {
+                        refuse_external_discovery_reads();
+                        return Err(diagnostic(
+                            "rust.toolchain.legacy_pin",
+                            Some(&legacy_path),
+                            "rust-toolchain declares a pin; exact stdlib discovery requires rust-toolchain.toml",
+                        ));
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        report_external_discovery_read(ExternalDiscoveryRead::AbsentFile {
+                            absolute_path: legacy_path.clone(),
+                        });
+                    }
+                    Err(error) => {
+                        refuse_external_discovery_reads();
+                        return Err(diagnostic(
+                            "rust.toolchain.metadata",
+                            Some(&legacy_path),
+                            format!("could not inspect rust-toolchain: {error}"),
+                        ));
+                    }
+                }
+                // Recorded reads: both toolchain files were recorded absent above; any other
+                // metadata failure refused the external reads.
+                return Err(recorded_reads_diagnostic(
+                    "rust.toolchain.missing",
+                    Some(&path),
+                    format!(
+                        "Rust standard-library semantics require rust-toolchain.toml pinned to exact channel {RUST_STDLIB_TOOLCHAIN_CHANNEL}"
+                    ),
+                ));
+            }
+            Err(error) => {
+                refuse_external_discovery_reads();
+                return Err(diagnostic(
+                    "rust.toolchain.metadata",
+                    Some(&path),
+                    format!("could not inspect rust-toolchain.toml: {error}"),
+                ));
+            }
         }
-    }
-    let artifact = read_external_evidence_file_with_budget(
-        "Rust",
-        &path,
-        limits,
-        evidence_bytes_read,
-        cancellation,
-    )?;
-    let source = std::str::from_utf8(artifact.bytes()).map_err(|error| {
+        let artifact = read_external_evidence_file_with_budget(
+            "Rust",
+            &path,
+            limits,
+            evidence_bytes_read,
+            cancellation,
+        )?;
+        artifact.bytes().to_vec()
+    };
+    let source = std::str::from_utf8(&toolchain_bytes).map_err(|error| {
         // Recorded reads: decided from the bytes read_external_evidence_file_with_budget recorded.
         recorded_reads_diagnostic(
             "rust.toolchain.invalid_utf8",
@@ -1008,6 +1058,7 @@ fn resolve_rust_stdlib_dependency_with_configuration(
     let mut dependency = ResolvedDependency {
         id: format!("rust:stdlib:{RUST_STDLIB_TOOLCHAIN_CHANNEL}"),
         evidence: SemanticModelActivationEvidence {
+            authored_block: None,
             language: "rust".to_owned(),
             ecosystem: "cargo".to_owned(),
             package: None,
@@ -1834,6 +1885,7 @@ fn resolve_rust_dependency_evidence_rows(
                 feature_identity
             ),
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "rust".to_owned(),
                 ecosystem: "cargo".to_owned(),
                 package: Some(CatalogCoordinate {
@@ -2161,17 +2213,28 @@ fn validate_exact_cargo_metadata_field_presence(
     Ok(())
 }
 
-fn evidence_paths_from_root(
-    root: &Path,
+fn evidence_paths_for_project(
+    project: &dyn Project,
     evidence: &RustDependencyApiEvidence,
-) -> RustDependencyApiEvidence {
+) -> Option<RustDependencyApiEvidence> {
+    use brokk_bifrost_analysis::analyzer::dependency_support::{
+        host_external_root, resolve_host_external_path,
+    };
+    let resolve = |path: &Path| {
+        if project.host_external_context().is_some() && path.starts_with(project.root()) {
+            host_external_root(project)
+                .map(|root| root.join(path.strip_prefix(project.root()).expect("prefix checked")))
+        } else {
+            resolve_host_external_path(project, path)
+        }
+    };
     let mut resolved = evidence.clone();
-    resolved.metadata_path = resolve_path(root, &resolved.metadata_path);
-    resolved.lockfile_path = resolve_path(root, &resolved.lockfile_path);
+    resolved.metadata_path = resolve(&resolved.metadata_path)?;
+    resolved.lockfile_path = resolve(&resolved.lockfile_path)?;
     for artifact in &mut resolved.packages {
-        artifact.rustdoc_json_path = resolve_path(root, &artifact.rustdoc_json_path);
+        artifact.rustdoc_json_path = resolve(&artifact.rustdoc_json_path)?;
     }
-    resolved
+    Some(resolved)
 }
 
 fn validate_selected_targets<'a>(
@@ -2808,6 +2871,275 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18373: configured Cargo row bypassed ambiguous locked versions"
+    )]
+    fn configured_package_carries_ambiguous_cargo_lock_block() {
+        let mut fixture = EvidenceFixture::new();
+        let root = fixture._root.path();
+        for path in [&fixture.evidence.metadata_path, &fixture.rustdoc_path] {
+            let text = fs::read_to_string(path)
+                .unwrap()
+                .replace("widget", "zip")
+                .replace("1.2.3", "1.0.0");
+            fs::write(path, text).unwrap();
+        }
+        fixture.evidence.packages[0].package_id = fixture.evidence.packages[0]
+            .package_id
+            .replace("widget", "zip")
+            .replace("1.2.3", "1.0.0");
+        fixture.evidence.packages[0].crate_name = "zip".into();
+        let source = root.join("zip_source.rs");
+        fs::write(&source, "pub fn example(input: u8) -> u8 { input }\n").unwrap();
+        let output = std::process::Command::new("rustdoc")
+            .env("RUSTC_BOOTSTRAP", "1")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--crate-name",
+                "zip",
+                "--crate-version",
+                "1.0.0",
+                "--output-format",
+                "json",
+                "-Z",
+                "unstable-options",
+                "--target",
+                host_target(),
+                "-o",
+            ])
+            .arg(root)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(output.success());
+        fixture.evidence.packages[0].rustdoc_json_path = root.join("zip.json");
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=['a','b']\n").unwrap();
+        for (member, version) in [("a", "1.0.0"), ("b", "2.0.0")] {
+            fs::create_dir_all(root.join(member).join("src")).unwrap();
+            fs::write(root.join(member).join("Cargo.toml"), format!("[package]\nname='{member}'\nversion='0.1.0'\n[dependencies]\nzip='={version}'\n")).unwrap();
+            fs::write(
+                root.join(member).join("src/lib.rs"),
+                "pub fn example() {}\n",
+            )
+            .unwrap();
+        }
+        let a_manifest = root.join("a/Cargo.toml");
+        let a_source = fs::read_to_string(&a_manifest).unwrap() + "serde='=1.0.0'\n";
+        fs::write(a_manifest, a_source).unwrap();
+        fs::write(&fixture.evidence.lockfile_path, "version = 4\n[[package]]\nname='a'\nversion='0.1.0'\ndependencies=['zip 1.0.0', 'serde']\n[[package]]\nname='b'\nversion='0.1.0'\ndependencies=['zip 2.0.0']\n[[package]]\nname='zip'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='abc123'\n[[package]]\nname='zip'\nversion='2.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='abc123'\n[[package]]\nname='serde'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n").unwrap();
+        let project = TestProject::new(root, Language::Rust);
+        let outcome = resolve_rust_semantic_pack_dependencies(
+            &RustAnalyzerConfig {
+                dependency_api_evidence: vec![fixture.evidence.clone()],
+            },
+            &project,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "rust.lockfile.ambiguous_activation"),
+            "{outcome:#?}"
+        );
+        let row = outcome
+            .dependencies
+            .iter()
+            .find(|d| d.evidence.package.as_ref().is_some_and(|p| p.name == "zip"))
+            .expect("configured zip evidence");
+        assert!(row.evidence.authored_block.is_some(), "{outcome:#?}");
+
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            SessionPackSource, SessionPackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            AuthoredSemanticModelPack, CompilerOptions, SemanticModelActivationRequest,
+            SemanticModelActivationStatus, SemanticModelRuntimeOutcome,
+        };
+        let catalog = crate::analyzer::semantic_model::SemanticPackCatalog::open_ephemeral(
+            Default::default(),
+        )
+        .unwrap();
+        for (id, selector) in [
+            (
+                "zip-exact",
+                json!({"package":{"name":"zip", "version":"=1.0.0"}}),
+            ),
+            ("zip-name", json!({"package":{"name":"zip"}})),
+            ("language", json!({})),
+            (
+                "serde",
+                json!({"package":{"name":"serde", "version":"=1.0.0"}}),
+            ),
+        ] {
+            let pack: AuthoredSemanticModelPack = serde_json::from_value(json!({
+                "schema_version": crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION,
+                "pack_id":format!("test.{id}"), "version":"1.0.0", "producer":{"name":"test", "version":"1.0.0"},
+                "language":"rust", "ecosystem":"cargo", "compatibility":{}, "provenance":{"source":"fixture"},
+                "license":"MIT", "completeness":"complete", "safety":{"generated_code_only":false,"review_required":false},
+                "shards":[{"id":"declarations", "activation":[selector], "payload":{"kind":"declaration_facts", "types":[{"id":format!("type.{id}"),"name":id,"type_kind":"class","visibility":"public","locator":{"kind":"artifact","path":id,"symbol":id}}], "members":[]}}]
+            })).unwrap();
+            let compiled =
+                brokk_bifrost_analysis::analyzer::semantic_model::compiler::compile_pack(
+                    &pack,
+                    &CompilerOptions::default(),
+                )
+                .unwrap();
+            catalog
+                .register_compiled_pack(
+                    &compiled,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::EphemeralWorkspace,
+                        source_id: id.into(),
+                    },
+                )
+                .unwrap();
+        }
+        let prepared = crate::analyzer::semantic_model::prepare_dependency_semantic_packs(
+            &catalog,
+            &crate::analyzer::rust::RustDependencyPackAdapter,
+            &outcome.dependencies,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        assert_eq!(prepared.profile.generated_packs, 1, "{prepared:#?}");
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(), bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: outcome.dependencies.iter().map(|d| d.evidence.clone()).collect(), controls: Vec::new(), limits: Default::default(),
+        };
+        let request = prepared
+            .compose_activation_request(request)
+            .expect("completed preparation");
+        let analyzer = crate::analyzer::rust::RustAnalyzer::new_with_config(
+            std::sync::Arc::new(project),
+            crate::analyzer::AnalyzerConfig::default(),
+        );
+        let activation = crate::analyzer::semantic_model::acquire_active_semantic_models(
+            &analyzer,
+            &catalog,
+            None,
+            &request,
+            &brokk_bifrost_core::CancellationToken::default(),
+        );
+        let SemanticModelRuntimeOutcome::Ready { active, .. } = activation else {
+            panic!("activation was not ready: {activation:?}")
+        };
+        for id in ["test.zip-exact", "test.zip-name"] {
+            let explanation = active
+                .activation_report()
+                .explanations
+                .iter()
+                .find(|explanation| explanation.pack_id.as_deref() == Some(id))
+                .expect("zip explanation");
+            assert_eq!(
+                explanation.status,
+                SemanticModelActivationStatus::Incompatible
+            );
+            assert!(
+                explanation
+                    .reason
+                    .contains("rust.lockfile.ambiguous_activation"),
+                "{explanation:?}"
+            );
+        }
+        assert!(
+            active
+                .activation_report()
+                .explanations
+                .iter()
+                .any(
+                    |explanation| explanation.pack_id.as_deref() == Some("test.language")
+                        && explanation.status == SemanticModelActivationStatus::Active
+                )
+        );
+        assert!(
+            active
+                .activation_report()
+                .explanations
+                .iter()
+                .any(
+                    |explanation| explanation.pack_id.as_deref() == Some("test.serde")
+                        && explanation.status == SemanticModelActivationStatus::Active
+                ),
+            "{:?}",
+            active.activation_report()
+        );
+        assert!(active.activation_report().explanations.iter().any(|explanation| explanation.status == SemanticModelActivationStatus::Active && explanation.source_kind == brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogPackSourceKind::Generated), "{:?}", active.activation_report());
+
+        // Both declarations now have two candidates, so neither contributes
+        // an exact activation row. The configured row must still be blocked.
+        for member in ["a", "b"] {
+            let path = root.join(member).join("Cargo.toml");
+            let source = fs::read_to_string(&path)
+                .unwrap()
+                .replace("zip='=1.0.0'", "zip='*'")
+                .replace("zip='=2.0.0'", "zip='*'");
+            fs::write(path, source).unwrap();
+        }
+        let lock = fs::read_to_string(&fixture.evidence.lockfile_path)
+            .unwrap()
+            .replace(
+                "dependencies=['zip 1.0.0', 'serde']",
+                "dependencies=['zip 1.0.0', 'zip 2.0.0', 'serde']",
+            )
+            .replace(
+                "dependencies=['zip 2.0.0']",
+                "dependencies=['zip 1.0.0', 'zip 2.0.0']",
+            );
+        fs::write(&fixture.evidence.lockfile_path, lock).unwrap();
+        let resolve = || {
+            resolve_rust_semantic_pack_dependencies(
+                &RustAnalyzerConfig {
+                    dependency_api_evidence: vec![fixture.evidence.clone()],
+                },
+                &TestProject::new(root, Language::Rust),
+                &DependencyPackLimits::default(),
+                None,
+            )
+        };
+        let ambiguous_only = resolve();
+        assert!(
+            !ambiguous_only
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "rust.lockfile.ambiguous_activation"),
+            "{ambiguous_only:#?}"
+        );
+        let configured = ambiguous_only
+            .dependencies
+            .iter()
+            .find(|d| d.id.starts_with("rust:zip@1.0.0:"))
+            .expect("configured zip row");
+        assert!(
+            configured.evidence.authored_block.is_some(),
+            "{ambiguous_only:#?}"
+        );
+
+        let mut dash = configured.clone();
+        dash.evidence.authored_block = None;
+        dash.evidence.package.as_mut().unwrap().name = "foo-bar".into();
+        let mut underscore = dash.clone();
+        underscore.evidence.package.as_mut().unwrap().name = "foo_bar".into();
+        let mut rows = vec![dash, underscore];
+        brokk_bifrost_analysis::analyzer::dependency_support::block_ambiguous_packages(
+            &mut rows,
+            "cargo",
+            &[(
+                "foo-bar".into(),
+                vec!["1.0.0".to_owned(), "2.0.0".to_owned()],
+            )],
+        );
+        assert!(rows[0].evidence.authored_block.is_some());
+        assert!(rows[1].evidence.authored_block.is_none());
+    }
+
+    #[test]
     fn cargo_external_reads_track_configured_lock_without_unrelated_source() {
         use crate::analyzer::semantic_model::DependencyDiscoveryEvidence;
         use brokk_bifrost_analysis::analyzer::dependency_support::capture_external_discovery_reads;
@@ -2904,7 +3236,7 @@ mod tests {
     )]
     fn stdlib_target_identity_matches_on_one_evidence_row() {
         use crate::analyzer::semantic_model::*;
-        use brokk_bifrost_semantic::analyzer::semantic_model::runtime::strict_activation_match;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::strict_activation_match;
         let target = "x86_64-unknown-linux-gnu";
         let source = json!({
             "schema_version": 2, "pack_id": "test.target-bound-stdlib", "version": "1.0.0",
@@ -2925,7 +3257,7 @@ mod tests {
         )
         .unwrap();
         let decoded =
-            brokk_bifrost_semantic::analyzer::semantic_model::artifact::decode_shard_for_manifest(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::decode_shard_for_manifest(
                 &pack.manifest,
                 &pack.shards[0].descriptor,
                 &pack.shards[0].bytes,

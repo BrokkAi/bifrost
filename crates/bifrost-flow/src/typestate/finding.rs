@@ -2,25 +2,28 @@ use std::hash::Hash;
 
 use brokk_bifrost_core::cancellation::is_cancelled_at_checkpoint;
 
-use crate::analyzer::semantic::{
-    CallSiteHandle, CancellationToken, EvidenceCompleteness, ProgramPointHandle, ProofStatus,
-    SemanticLocator,
-};
+use crate::analyzer::semantic::{CancellationToken, ProgramPointHandle, SemanticLocator};
 use crate::dataflow::{
-    PathQuality, PathQualityFrontier, SummaryWitness,
-    SummaryWitnessStep as SummaryDataflowWitnessStep, SummaryWitnessStepKind,
-    WitnessReconstructionLimits, WitnessReconstructionWork,
+    PathQuality, PathQualityFrontier, SummaryWitness, WitnessReconstructionLimits,
 };
 use crate::hash::{HashMap, HashSet};
 
 use super::{
-    CompiledProtocol, ProtocolAnalysisMode, ProtocolEventId, ProtocolExpectationId,
-    ProtocolStateId, ProtocolTerminalObservationSpec, TypestateBindingPlan,
-    TypestateEventBindingId, TypestateFact, TypestateFlowProblemError, TypestateSubjectId,
-    TypestateSummaryResult, TypestateTerminalBindingId, TypestateUncertaintySet,
-    TypestateViolation,
+    CompiledProtocol, ProtocolAnalysisMode, ProtocolStateId, ProtocolTerminalObservationSpec,
+    TypestateBindingPlan, TypestateEventBindingId, TypestateFact, TypestateFlowProblemError,
+    TypestateSubjectId, TypestateSummaryResult, TypestateTerminalBindingId,
+    TypestateUncertaintySet, TypestateViolation,
 };
 use crate::taint::compose::HopQuality;
+
+pub use brokk_bifrost_flow_api::typestate::finding::{
+    MAX_TYPESTATE_FINDING_CANDIDATES, MAX_TYPESTATE_FINDING_REACHED_ROWS,
+    MAX_TYPESTATE_FINDING_WITNESS_BYTES, MAX_TYPESTATE_FINDING_WITNESS_EXPANSIONS,
+    MAX_TYPESTATE_FINDINGS, MAX_TYPESTATE_WITNESS_EXPANSIONS, MAX_TYPESTATE_WITNESS_STEPS,
+    MAX_TYPESTATE_WITNESSES_PER_FINDING, TypestateFinding, TypestateFindingCertainty,
+    TypestateFindingEvidence, TypestateFindingKind, TypestateFindingLimits, TypestateFindingReport,
+    TypestateFindingWitness, TypestateFindingWork, TypestateWitness, TypestateWitnessStep,
+};
 
 /// One retained composed path and its already projected witness.
 pub struct ComposedTerminalPath {
@@ -128,14 +131,14 @@ pub fn composed_terminal_finding(
             }
             failing_proven |= definitive;
             if witnesses.len() < MAX_TYPESTATE_WITNESSES_PER_FINDING {
-                witnesses.push(TypestateFindingWitness {
-                    observed_state: Some(state),
-                    witness: TypestateWitness::from_summary(
+                witnesses.push(TypestateFindingWitness::new(
+                    Some(state),
+                    TypestateWitness::from_summary(
                         path.witness.clone(),
                         fact.uncertainty(),
                         fact.abstained(),
                     ),
-                });
+                ));
             }
         }
     }
@@ -153,26 +156,27 @@ pub fn composed_terminal_finding(
         failing_proven,
         all_paths_definitive,
     )?;
-    let finding = TypestateFinding {
-        subject: binding.subject(),
-        site: binding.site().identity().clone(),
-        kind: TypestateFindingKind::TerminalExpectation {
+    let omitted_witnesses = failing_paths.saturating_sub(witnesses.len());
+    let finding = TypestateFinding::new(
+        binding.subject(),
+        binding.site().identity().clone(),
+        TypestateFindingKind::TerminalExpectation {
             binding: terminal_id,
             expectation: binding.expectation(),
             actual_states: actual_states.into_boxed_slice(),
         },
         certainty,
-        evidence: TypestateFindingEvidence {
-            path_proven: failing_proven,
-            path_proven_complete: failing_proven && all_paths_definitive,
+        TypestateFindingEvidence::new(
+            failing_proven,
+            failing_proven && all_paths_definitive,
             analysis_complete,
             uncertainty,
             abstained,
-        },
-        omitted_witnesses: failing_paths.saturating_sub(witnesses.len()),
-        witnesses: witnesses.into_boxed_slice(),
-        relation_sites: relation_sites.into_boxed_slice(),
-    };
+        ),
+        witnesses.into_boxed_slice(),
+        omitted_witnesses,
+        relation_sites.into_boxed_slice(),
+    );
     assert_constructed_finding_domain(bindings, &finding);
     Some(finding)
 }
@@ -222,14 +226,14 @@ pub fn composed_error_finding(
         proven |= definitive && path.quality.proven;
         proven_complete |= definitive && path.quality.is_certain();
         if witnesses.len() < MAX_TYPESTATE_WITNESSES_PER_FINDING {
-            witnesses.push(TypestateFindingWitness {
-                observed_state: None,
-                witness: TypestateWitness::from_summary(
+            witnesses.push(TypestateFindingWitness::new(
+                None,
+                TypestateWitness::from_summary(
                     path.witness.clone(),
                     path.fact.uncertainty(),
                     path.fact.abstained(),
                 ),
-            });
+            ));
         }
     }
     if admitted_paths == 0 {
@@ -241,32 +245,32 @@ pub fn composed_error_finding(
         has_definite_proven_path: proven,
         has_definite_proven_complete_path: proven_complete,
     };
-    let finding = TypestateFinding {
-        subject: binding.subject(),
-        site: binding.site().identity().clone(),
-        kind: TypestateFindingKind::ErrorTransition {
+    let finding = TypestateFinding::new(
+        binding.subject(),
+        binding.site().identity().clone(),
+        TypestateFindingKind::ErrorTransition {
             binding: binding.id(),
             event: binding.event(),
             from: violation.from(),
             to: violation.to(),
         },
-        certainty: error_transition_certainty(
+        error_transition_certainty(
             protocol.semantics().analysis_mode,
             analysis_complete,
             &aggregate,
             has_competing_outcome,
         ),
-        evidence: TypestateFindingEvidence {
-            path_proven: proven,
-            path_proven_complete: proven_complete,
+        TypestateFindingEvidence::new(
+            proven,
+            proven_complete,
             analysis_complete,
             uncertainty,
             abstained,
-        },
-        witnesses: witnesses.into_boxed_slice(),
-        omitted_witnesses: admitted_paths.saturating_sub(MAX_TYPESTATE_WITNESSES_PER_FINDING),
-        relation_sites: relation_sites.into_boxed_slice(),
-    };
+        ),
+        witnesses.into_boxed_slice(),
+        admitted_paths.saturating_sub(MAX_TYPESTATE_WITNESSES_PER_FINDING),
+        relation_sites.into_boxed_slice(),
+    );
     assert_constructed_finding_domain(bindings, &finding);
     Some(finding)
 }
@@ -283,393 +287,17 @@ fn assert_constructed_finding_domain(bindings: &TypestateBindingPlan, finding: &
         }
         let domain = bindings
             .finding_primary_sites()
-            .filter(|(subject, _)| *subject == finding.subject)
+            .filter(|(subject, _)| *subject == finding.subject())
             .map(|(_, site)| site)
             .collect::<HashSet<_>>();
         assert!(
-            domain.contains(&finding.site),
+            domain.contains(finding.site()),
             "constructed finding escaped its full compiled subject domain: {finding:?}"
         );
         eprintln!("typestate_domain constructed=1 sites={}", domain.len());
     }
     #[cfg(not(any(test, debug_assertions)))]
     let _ = (bindings, finding);
-}
-
-pub const MAX_TYPESTATE_FINDINGS: usize = 4_096;
-pub const MAX_TYPESTATE_FINDING_CANDIDATES: usize = 8_192;
-pub const MAX_TYPESTATE_FINDING_REACHED_ROWS: usize = 1_000_000;
-pub const MAX_TYPESTATE_FINDING_WITNESS_EXPANSIONS: usize = 1_000_000;
-pub const MAX_TYPESTATE_FINDING_WITNESS_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_TYPESTATE_WITNESSES_PER_FINDING: usize = 16;
-pub const MAX_TYPESTATE_WITNESS_STEPS: usize = 64;
-pub const MAX_TYPESTATE_WITNESS_EXPANSIONS: usize = 4_096;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TypestateFindingLimits {
-    max_reached_rows: usize,
-    max_candidates: usize,
-    witness_reconstruction: WitnessReconstructionLimits,
-    max_witness_expansions: usize,
-    max_witness_bytes: usize,
-}
-
-impl TypestateFindingLimits {
-    pub fn new(
-        max_reached_rows: usize,
-        max_candidates: usize,
-    ) -> Result<Self, TypestateFlowProblemError> {
-        Self::with_witness_limits(
-            max_reached_rows,
-            max_candidates,
-            WitnessReconstructionLimits::new(
-                MAX_TYPESTATE_WITNESS_STEPS,
-                MAX_TYPESTATE_WITNESS_EXPANSIONS,
-            )
-            .expect("typestate witness limits are positive"),
-            MAX_TYPESTATE_FINDING_WITNESS_EXPANSIONS,
-            MAX_TYPESTATE_FINDING_WITNESS_BYTES,
-        )
-    }
-
-    pub fn with_witness_limits(
-        max_reached_rows: usize,
-        max_candidates: usize,
-        witness_reconstruction: WitnessReconstructionLimits,
-        max_witness_expansions: usize,
-        max_witness_bytes: usize,
-    ) -> Result<Self, TypestateFlowProblemError> {
-        if max_reached_rows == 0
-            || max_reached_rows > MAX_TYPESTATE_FINDING_REACHED_ROWS
-            || max_candidates == 0
-            || max_candidates > MAX_TYPESTATE_FINDING_CANDIDATES
-            || witness_reconstruction.max_steps() > MAX_TYPESTATE_WITNESS_STEPS
-            || witness_reconstruction.max_expansions() > MAX_TYPESTATE_WITNESS_EXPANSIONS
-            || max_witness_expansions == 0
-            || max_witness_expansions > MAX_TYPESTATE_FINDING_WITNESS_EXPANSIONS
-            || max_witness_bytes == 0
-            || max_witness_bytes > MAX_TYPESTATE_FINDING_WITNESS_BYTES
-        {
-            return Err(TypestateFlowProblemError::InvalidFindingLimits);
-        }
-        Ok(Self {
-            max_reached_rows,
-            max_candidates,
-            witness_reconstruction,
-            max_witness_expansions,
-            max_witness_bytes,
-        })
-    }
-}
-
-impl Default for TypestateFindingLimits {
-    fn default() -> Self {
-        Self {
-            max_reached_rows: MAX_TYPESTATE_FINDING_REACHED_ROWS,
-            max_candidates: MAX_TYPESTATE_FINDING_CANDIDATES,
-            witness_reconstruction: WitnessReconstructionLimits::new(
-                MAX_TYPESTATE_WITNESS_STEPS,
-                MAX_TYPESTATE_WITNESS_EXPANSIONS,
-            )
-            .expect("typestate witness limits are positive"),
-            max_witness_expansions: MAX_TYPESTATE_FINDING_WITNESS_EXPANSIONS,
-            max_witness_bytes: MAX_TYPESTATE_FINDING_WITNESS_BYTES,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum TypestateFindingCertainty {
-    May,
-    Must,
-    Inconclusive,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum TypestateFindingKind {
-    ErrorTransition {
-        binding: TypestateEventBindingId,
-        event: ProtocolEventId,
-        from: ProtocolStateId,
-        to: ProtocolStateId,
-    },
-    TerminalExpectation {
-        binding: TypestateTerminalBindingId,
-        expectation: ProtocolExpectationId,
-        actual_states: Box<[ProtocolStateId]>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TypestateFindingEvidence {
-    path_proven: bool,
-    path_proven_complete: bool,
-    analysis_complete: bool,
-    uncertainty: TypestateUncertaintySet,
-    abstained: bool,
-}
-
-impl TypestateFindingEvidence {
-    pub const fn path_proven(self) -> bool {
-        self.path_proven
-    }
-
-    /// Whether one concrete proven path is also complete.
-    ///
-    /// Proof and completeness must belong to the same path. In particular, a
-    /// proven-partial path beside an unproven-complete path does not satisfy
-    /// this predicate.
-    pub const fn path_complete(self) -> bool {
-        self.path_proven_complete
-    }
-
-    pub const fn analysis_complete(self) -> bool {
-        self.analysis_complete
-    }
-
-    pub const fn proof_complete_for(self, certainty: TypestateFindingCertainty) -> bool {
-        match certainty {
-            TypestateFindingCertainty::May => {
-                self.path_proven_complete || (self.path_proven && self.analysis_complete)
-            }
-            TypestateFindingCertainty::Must | TypestateFindingCertainty::Inconclusive => {
-                self.path_proven_complete && self.analysis_complete
-            }
-        }
-    }
-
-    pub const fn uncertainty(self) -> TypestateUncertaintySet {
-        self.uncertainty
-    }
-
-    pub const fn abstained(self) -> bool {
-        self.abstained
-    }
-
-    fn merge(&mut self, other: Self) {
-        self.path_proven |= other.path_proven;
-        self.path_proven_complete |= other.path_proven_complete;
-        self.analysis_complete &= other.analysis_complete;
-        self.uncertainty = self.uncertainty.union(other.uncertainty);
-        self.abstained |= other.abstained;
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypestateFinding {
-    subject: TypestateSubjectId,
-    site: SemanticLocator,
-    kind: TypestateFindingKind,
-    certainty: TypestateFindingCertainty,
-    evidence: TypestateFindingEvidence,
-    witnesses: Box<[TypestateFindingWitness]>,
-    omitted_witnesses: usize,
-    relation_sites: Box<[(super::FirstUnprovenRelationKind, SemanticLocator)]>,
-}
-
-impl TypestateFinding {
-    pub fn relation_sites(&self) -> &[(super::FirstUnprovenRelationKind, SemanticLocator)] {
-        &self.relation_sites
-    }
-
-    pub const fn subject(&self) -> TypestateSubjectId {
-        self.subject
-    }
-
-    pub const fn site(&self) -> &SemanticLocator {
-        &self.site
-    }
-
-    pub const fn kind(&self) -> &TypestateFindingKind {
-        &self.kind
-    }
-
-    pub const fn certainty(&self) -> TypestateFindingCertainty {
-        self.certainty
-    }
-
-    pub const fn evidence(&self) -> TypestateFindingEvidence {
-        self.evidence
-    }
-
-    pub fn witnesses(&self) -> &[TypestateFindingWitness] {
-        &self.witnesses
-    }
-
-    pub const fn omitted_witnesses(&self) -> usize {
-        self.omitted_witnesses
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypestateFindingWitness {
-    observed_state: Option<ProtocolStateId>,
-    witness: TypestateWitness,
-}
-
-impl TypestateFindingWitness {
-    pub const fn observed_state(&self) -> Option<ProtocolStateId> {
-        self.observed_state
-    }
-
-    pub const fn witness(&self) -> &TypestateWitness {
-        &self.witness
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TypestateWitnessStep<'a> {
-    step: &'a SummaryDataflowWitnessStep,
-}
-
-impl TypestateWitnessStep<'_> {
-    pub const fn kind(&self) -> SummaryWitnessStepKind {
-        self.step.kind()
-    }
-
-    pub const fn source(&self) -> &ProgramPointHandle {
-        self.step.source()
-    }
-
-    pub const fn target(&self) -> Option<&ProgramPointHandle> {
-        self.step.target()
-    }
-
-    pub const fn origin(&self) -> Option<&CallSiteHandle> {
-        self.step.origin()
-    }
-
-    pub const fn proof(&self) -> &ProofStatus {
-        self.step.proof()
-    }
-
-    pub const fn completeness(&self) -> &EvidenceCompleteness {
-        self.step.completeness()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypestateWitness {
-    summary: SummaryWitness,
-    uncertainty: TypestateUncertaintySet,
-    abstained: bool,
-}
-
-impl TypestateWitness {
-    fn from_summary(
-        witness: SummaryWitness,
-        uncertainty: TypestateUncertaintySet,
-        abstained: bool,
-    ) -> Self {
-        Self {
-            summary: witness,
-            uncertainty,
-            abstained,
-        }
-    }
-
-    pub fn steps(&self) -> impl ExactSizeIterator<Item = TypestateWitnessStep<'_>> + '_ {
-        self.summary
-            .steps()
-            .iter()
-            .map(|step| TypestateWitnessStep { step })
-    }
-
-    pub const fn summary(&self) -> &SummaryWitness {
-        &self.summary
-    }
-
-    pub fn step_count(&self) -> usize {
-        self.summary.steps().len()
-    }
-
-    pub const fn quality(&self) -> PathQuality {
-        self.summary.quality()
-    }
-
-    pub const fn truncated(&self) -> bool {
-        self.summary.truncated()
-    }
-
-    pub const fn omitted_steps_lower_bound(&self) -> usize {
-        self.summary.omitted_steps_lower_bound()
-    }
-
-    pub const fn alternatives_truncated(&self) -> bool {
-        self.summary.alternatives_truncated()
-    }
-
-    pub const fn retention_truncated(&self) -> bool {
-        self.summary.retention_truncated()
-    }
-
-    pub const fn retained_bytes(&self) -> usize {
-        self.summary.retained_bytes()
-    }
-
-    pub const fn work(&self) -> WitnessReconstructionWork {
-        self.summary.work()
-    }
-
-    pub const fn uncertainty(&self) -> TypestateUncertaintySet {
-        self.uncertainty
-    }
-
-    pub const fn abstained(&self) -> bool {
-        self.abstained
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypestateFindingReport {
-    findings: Box<[TypestateFinding]>,
-    omitted: usize,
-    analysis_complete: bool,
-    work: TypestateFindingWork,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TypestateFindingWork {
-    reached_rows: usize,
-    candidates: usize,
-    witness_expansions: usize,
-    witness_bytes: usize,
-}
-
-impl TypestateFindingWork {
-    pub const fn reached_rows(self) -> usize {
-        self.reached_rows
-    }
-
-    pub const fn candidates(self) -> usize {
-        self.candidates
-    }
-
-    pub const fn witness_expansions(self) -> usize {
-        self.witness_expansions
-    }
-
-    pub const fn witness_bytes(self) -> usize {
-        self.witness_bytes
-    }
-}
-
-impl TypestateFindingReport {
-    pub fn findings(&self) -> &[TypestateFinding] {
-        &self.findings
-    }
-
-    pub const fn omitted(&self) -> usize {
-        self.omitted
-    }
-
-    pub const fn analysis_complete(&self) -> bool {
-        self.analysis_complete
-    }
-
-    pub const fn work(&self) -> TypestateFindingWork {
-        self.work
-    }
 }
 
 pub fn collect_summary_findings(
@@ -703,7 +331,7 @@ pub fn collect_summary_findings_with_limits(
     }
 
     let result = typestate_result.result();
-    if result.reached().len() > limits.max_reached_rows {
+    if result.reached().len() > limits.max_reached_rows() {
         return Err(TypestateFlowProblemError::FindingBudgetExceeded);
     }
     let mut violations = HashMap::<ViolationKey, ViolationAggregate>::default();
@@ -773,7 +401,7 @@ pub fn collect_summary_findings_with_limits(
                     fact.abstained(),
                 );
             } else {
-                charge_candidate(&mut retained_candidates, limits.max_candidates)?;
+                charge_candidate(&mut retained_candidates, limits.max_candidates())?;
                 let event_key = EventOutcomeKey {
                     point: key.point.clone(),
                     subject,
@@ -810,7 +438,7 @@ pub fn collect_summary_findings_with_limits(
                 binding,
             };
             if !non_violations.contains(&key) {
-                charge_candidate(&mut retained_candidates, limits.max_candidates)?;
+                charge_candidate(&mut retained_candidates, limits.max_candidates())?;
                 non_violations.insert(key);
             }
         }
@@ -835,7 +463,7 @@ pub fn collect_summary_findings_with_limits(
                 .as_ref()
                 .is_none_or(|aggregate| !aggregate.contains(state));
             if is_new {
-                charge_candidate(&mut retained_candidates, limits.max_candidates)?;
+                charge_candidate(&mut retained_candidates, limits.max_candidates())?;
             }
             let aggregate = aggregate.get_or_insert_with(ObservationAggregate::default);
             aggregate.insert(
@@ -886,7 +514,7 @@ pub fn collect_summary_findings_with_limits(
                 .get(&key)
                 .is_none_or(|aggregate| !aggregate.contains(state));
             if is_new {
-                charge_candidate(&mut retained_candidates, limits.max_candidates)?;
+                charge_candidate(&mut retained_candidates, limits.max_candidates())?;
             }
             reached_states.entry(key).or_default().insert(
                 state,
@@ -1149,17 +777,17 @@ pub fn collect_summary_findings_with_limits(
     findings.truncate(MAX_TYPESTATE_FINDINGS);
     let (findings, witness_expansions, witness_bytes) =
         materialize_findings(findings, bindings, result, limits, cancellation)?;
-    Ok(TypestateFindingReport {
-        findings: findings.into_boxed_slice(),
+    Ok(TypestateFindingReport::new(
+        findings.into_boxed_slice(),
         omitted,
         analysis_complete,
-        work: TypestateFindingWork {
-            reached_rows: result.reached().len(),
-            candidates: retained_candidates,
+        TypestateFindingWork::new(
+            result.reached().len(),
+            retained_candidates,
             witness_expansions,
             witness_bytes,
-        },
-    })
+        ),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1462,13 +1090,13 @@ fn finding_evidence(
     aggregate: &PathEvidenceAggregate,
     analysis_complete: bool,
 ) -> TypestateFindingEvidence {
-    TypestateFindingEvidence {
-        path_proven: aggregate.has_definite_proven_path,
-        path_proven_complete: aggregate.has_definite_proven_complete_path,
+    TypestateFindingEvidence::new(
+        aggregate.has_definite_proven_path,
+        aggregate.has_definite_proven_complete_path,
         analysis_complete,
-        uncertainty: aggregate.uncertainty,
-        abstained: aggregate.abstained,
-    }
+        aggregate.uncertainty,
+        aggregate.abstained,
+    )
 }
 
 fn terminal_finding_evidence(
@@ -1493,13 +1121,13 @@ fn terminal_finding_evidence(
         abstained |= observation.abstained;
     }
     debug_assert!(saw_failing_state);
-    TypestateFindingEvidence {
+    TypestateFindingEvidence::new(
         path_proven,
         path_proven_complete,
         analysis_complete,
         uncertainty,
         abstained,
-    }
+    )
 }
 
 fn compare_pending_findings(
@@ -1607,15 +1235,15 @@ fn materialize_findings(
         for (witness_index, pending) in finding.witness_targets.into_iter().enumerate() {
             check_cancellation(cancellation, witness_index)?;
             let remaining_expansions = limits
-                .max_witness_expansions
+                .max_witness_expansions()
                 .saturating_sub(retained_expansions);
             if remaining_expansions == 0 {
                 return Err(TypestateFlowProblemError::FindingBudgetExceeded);
             }
             let reconstruction_limits = WitnessReconstructionLimits::new(
-                limits.witness_reconstruction.max_steps(),
+                limits.witness_reconstruction().max_steps(),
                 limits
-                    .witness_reconstruction
+                    .witness_reconstruction()
                     .max_expansions()
                     .min(remaining_expansions),
             )
@@ -1630,34 +1258,34 @@ fn materialize_findings(
                 .map_err(TypestateFlowProblemError::WitnessReconstruction)?;
             let next_expansions = retained_expansions
                 .checked_add(summary.work().evidence_expansions())
-                .filter(|total| *total <= limits.max_witness_expansions)
+                .filter(|total| *total <= limits.max_witness_expansions())
                 .ok_or(TypestateFlowProblemError::FindingBudgetExceeded)?;
             let next_bytes = retained_bytes
                 .checked_add(summary.retained_bytes())
-                .filter(|total| *total <= limits.max_witness_bytes)
+                .filter(|total| *total <= limits.max_witness_bytes())
                 .ok_or(TypestateFlowProblemError::FindingBudgetExceeded)?;
             check_cancelled(cancellation)?;
             retained_expansions = next_expansions;
             retained_bytes = next_bytes;
-            witnesses.push(TypestateFindingWitness {
-                observed_state: pending.observed_state,
-                witness: TypestateWitness::from_summary(
+            witnesses.push(TypestateFindingWitness::new(
+                pending.observed_state,
+                TypestateWitness::from_summary(
                     summary,
                     pending.target.uncertainty,
                     pending.target.abstained,
                 ),
-            });
+            ));
         }
-        let finding = TypestateFinding {
-            subject: finding.subject,
-            site: finding.site,
-            kind: finding.kind,
-            certainty: finding.certainty,
-            evidence: finding.evidence,
-            witnesses: witnesses.into_boxed_slice(),
-            omitted_witnesses: finding.omitted_witnesses,
-            relation_sites: Box::new([]),
-        };
+        let finding = TypestateFinding::new(
+            finding.subject,
+            finding.site,
+            finding.kind,
+            finding.certainty,
+            finding.evidence,
+            witnesses.into_boxed_slice(),
+            finding.omitted_witnesses,
+            Box::new([]),
+        );
         assert_constructed_finding_domain(bindings, &finding);
         materialized.push(finding);
     }
@@ -1676,29 +1304,34 @@ mod tests {
         "43a2c41d9d02: May evidence can be complete from one exact local path despite unrelated global incompleteness, unlike Must and Inconclusive proof."
     )]
     fn may_finding_proof_can_be_complete_when_global_discovery_is_not() {
-        let locally_complete = TypestateFindingEvidence {
-            path_proven: true,
-            path_proven_complete: true,
-            analysis_complete: false,
-            uncertainty: TypestateUncertaintySet::default(),
-            abstained: false,
-        };
+        let locally_complete = TypestateFindingEvidence::new(
+            true,
+            true,
+            false,
+            TypestateUncertaintySet::default(),
+            false,
+        );
 
         assert!(locally_complete.proof_complete_for(TypestateFindingCertainty::May));
         assert!(!locally_complete.proof_complete_for(TypestateFindingCertainty::Must));
         assert!(!locally_complete.proof_complete_for(TypestateFindingCertainty::Inconclusive));
 
-        let globally_closed = TypestateFindingEvidence {
-            path_proven_complete: false,
-            analysis_complete: true,
-            ..locally_complete
-        };
+        let globally_closed = TypestateFindingEvidence::new(
+            true,
+            false,
+            true,
+            TypestateUncertaintySet::default(),
+            false,
+        );
         assert!(globally_closed.proof_complete_for(TypestateFindingCertainty::May));
 
-        let incomplete = TypestateFindingEvidence {
-            analysis_complete: false,
-            ..globally_closed
-        };
+        let incomplete = TypestateFindingEvidence::new(
+            true,
+            false,
+            false,
+            TypestateUncertaintySet::default(),
+            false,
+        );
         assert!(!incomplete.proof_complete_for(TypestateFindingCertainty::May));
     }
 

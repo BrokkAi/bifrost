@@ -1,1258 +1,18 @@
-use std::collections::BTreeSet;
-use std::fs::Metadata;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
-
+#[cfg(test)]
+use brokk_bifrost_core::analyzer::ProjectFile;
+#[cfg(test)]
+use brokk_bifrost_core::contained_read::ContainedRoot;
+#[cfg(test)]
+use brokk_bifrost_core::gitblob;
+pub use brokk_bifrost_store_api::liveness::*;
+#[cfg(test)]
 use git2::{Oid, Repository};
-use sha2::{Digest, Sha256};
-
-use crate::analyzer::ProjectFile;
-use crate::analyzer::semantic::ids::StableDigest;
-use crate::gitblob;
-use crate::hash::{HashMap, map_with_capacity};
-use crate::path_utils::rel_path_string;
-
-type Result<T> = std::result::Result<T, String>;
-
-pub struct Liveness {
-    repo: Mutex<Repository>,
-    workdir: PathBuf,
-    startup_identity: Mutex<Option<Arc<gitblob::WorkingTreeIdentity>>>,
-    #[cfg(any(test, feature = "test-support"))]
-    startup_oid_batches: Arc<AtomicUsize>,
-    snapshot: Mutex<Option<MemoizedSnapshot>>,
-    overlay: Mutex<OverlayState>,
-    /// Canonical form of each project root this handle has been asked about.
-    /// A workspace has one root, so this is one entry and one `canonicalize`.
-    canonical_roots: Mutex<HashMap<PathBuf, Arc<Path>>>,
-    /// Canonicalizations performed after construction, for the regression pin.
-    #[doc(hidden)]
-    pub canonicalizations: AtomicUsize,
-}
-
-impl Liveness {
-    pub fn new(repo: Repository) -> Result<Self> {
-        let workdir = repo
-            .workdir()
-            .ok_or_else(|| "repository has no working directory".to_string())?
-            .canonicalize()
-            .map_err(|err| format!("canonicalizing git workdir: {err}"))?;
-        Ok(Self {
-            repo: Mutex::new(repo),
-            workdir,
-            startup_identity: Mutex::new(None),
-            #[cfg(any(test, feature = "test-support"))]
-            startup_oid_batches: Arc::new(AtomicUsize::new(0)),
-            snapshot: Mutex::new(None),
-            overlay: Mutex::new(OverlayState::default()),
-            canonical_roots: Mutex::new(HashMap::default()),
-            canonicalizations: AtomicUsize::new(0),
-        })
-    }
-
-    /// Point resolution: hash the exact bytes visible in the working tree.
-    pub fn oid_for_path(&self, file: &ProjectFile) -> Result<Option<Oid>> {
-        let rel_path = self.rel_path_from_workdir(file)?;
-        let abs_path = self.workdir.join(rel_path);
-        if !abs_path.is_file() {
-            return Ok(None);
-        }
-        gitblob::working_tree_file_oid(&abs_path)
-    }
-
-    /// Resolve a set of analyzer files to the blob identity their bytes have
-    /// in the working tree right now.
-    ///
-    /// One batched Git index plus dirty-tree scan seeds every path, so a cold
-    /// start on a large repository does not hash the clean files it can read
-    /// from the index. That scan describes the instant it ran, so it is not an
-    /// answer for later calls: every path is stat-checked against the stat it
-    /// was last resolved under, and an explicitly reported path is invalidated
-    /// before an incremental re-resolution. The explicit invalidation covers
-    /// edits that preserve both size and mtime; either signal makes
-    /// `update_paths`, a watcher delta, or `refresh` report the edited blob
-    /// rather than the one the scan saw.
-    pub fn oids_for_files(&self, files: &[ProjectFile]) -> Result<HashMap<ProjectFile, Oid>> {
-        Ok(self
-            .oids_and_stats_for_files(files)?
-            .into_iter()
-            .map(|(file, (oid, _stat))| (file, oid))
-            .collect())
-    }
-
-    /// Resolve a batch once and retain the filesystem observation paired with
-    /// each returned OID. Workspace startup uses this to avoid a separate
-    /// pre-stat and post-stat walk over the same files.
-    #[doc(hidden)]
-    pub fn oids_and_stats_for_files(
-        &self,
-        files: &[ProjectFile],
-    ) -> Result<HashMap<ProjectFile, (Oid, FileStatStamp)>> {
-        #[cfg(any(test, feature = "test-support"))]
-        self.startup_oid_batches
-            .fetch_add(1, AtomicOrdering::Relaxed);
-        let identity = {
-            let mut guard = self
-                .startup_identity
-                .lock()
-                .expect("liveness startup identity mutex poisoned");
-            if guard.is_none() {
-                let repo = self.repo.lock().expect("liveness repo mutex poisoned");
-                *guard = Some(Arc::new(gitblob::working_tree_identity(&repo)?));
-            }
-            Arc::clone(
-                guard
-                    .as_ref()
-                    .expect("startup identity was initialized above"),
-            )
-        };
-
-        // Apache Camel has tens of thousands of Java files. Keep the lock
-        // around one batched identity resolution, including its canonical blob
-        // size lookup, then let language analyzers consume the result. The
-        // returned metadata is converted to the analysis-layer opaque token
-        // without another filesystem stat.
-        let mut rel_paths = Vec::with_capacity(files.len());
-        for file in files {
-            let rel_path = self.rel_path_from_workdir(file)?;
-            rel_paths.push(rel_path.to_string_lossy().replace('\\', "/"));
-        }
-        let repo = self.repo.lock().expect("liveness repo mutex poisoned");
-        let batched = identity.resolve_with_metadata(&repo, &rel_paths)?;
-        let mut resolved = map_with_capacity(batched.len());
-        for (file, rel) in files.iter().zip(rel_paths) {
-            let Some(resolution) = batched.get(&rel) else {
-                continue;
-            };
-            resolved.insert(
-                file.clone(),
-                (
-                    resolution.oid,
-                    FileStatStamp(FileStat::from_metadata(&resolution.metadata)),
-                ),
-            );
-        }
-        Ok(resolved)
-    }
-
-    /// The repository-wide Git identity scan this handle already took, if it
-    /// has one.
-    ///
-    /// It never takes one: a caller that needs OIDs asks for them and pays for
-    /// the scan there. This accessor exists so a second consumer of the same
-    /// worktree -- the semantic indexer, which must derive its own content
-    /// identities -- can reuse the index entries and dirty set this scan already
-    /// read instead of re-reading the index and re-diffing the working tree. On
-    /// the firefox workspace that duplicate cost 4.1 s over 401,804 index
-    /// entries at cold start. This is OID evidence, not generation membership;
-    /// discovery uses the generation's retained build/update listing.
-    ///
-    /// `None` means no scan has been taken yet, or one was invalidated by
-    /// [`Self::invalidate_startup_oids`]; the caller then does its own.
-    pub fn taken_startup_identity(&self) -> Option<Arc<gitblob::WorkingTreeIdentity>> {
-        self.startup_identity
-            .lock()
-            .expect("liveness startup identity mutex poisoned")
-            .clone()
-    }
-
-    pub fn invalidate_startup_oids(&self) {
-        *self
-            .startup_identity
-            .lock()
-            .expect("liveness startup identity mutex poisoned") = None;
-    }
-
-    /// Force explicitly changed files off the startup scan's clean-index fast
-    /// path while retaining that scan for every other workspace file.
-    pub fn invalidate_startup_oids_for_files<'a>(
-        &self,
-        files: impl IntoIterator<Item = &'a ProjectFile>,
-    ) -> Result<()> {
-        let rel_paths = files
-            .into_iter()
-            .map(|file| {
-                self.rel_path_from_workdir(file)
-                    .map(|path| path.to_string_lossy().replace('\\', "/"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(identity) = self
-            .startup_identity
-            .lock()
-            .expect("liveness startup identity mutex poisoned")
-            .as_ref()
-        {
-            identity.invalidate_paths(rel_paths);
-        }
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn startup_oid_batch_counter(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.startup_oid_batches)
-    }
-
-    /// Full live view; rebuilt when the Git index bytes or overlay generation change.
-    pub fn snapshot(&self) -> Result<Arc<LiveSnapshot>> {
-        let repo = self.repo.lock().expect("liveness repo mutex poisoned");
-        let fingerprint = current_index_fingerprint(&repo)?;
-        let (overlay_generation, overlay_paths) = {
-            let overlay = self
-                .overlay
-                .lock()
-                .expect("liveness overlay mutex poisoned");
-            (overlay.generation, overlay.paths.clone())
-        };
-        let mut guard = self
-            .snapshot
-            .lock()
-            .expect("liveness snapshot mutex poisoned");
-        if let Some(memoized) = guard.as_ref()
-            && memoized.fingerprint == fingerprint
-            && memoized.overlay_generation == overlay_generation
-        {
-            return Ok(Arc::clone(&memoized.snapshot));
-        }
-
-        let snapshot = Arc::new(build_snapshot(&repo, &self.workdir, &overlay_paths)?);
-        *guard = Some(MemoizedSnapshot {
-            fingerprint,
-            overlay_generation,
-            snapshot: Arc::clone(&snapshot),
-        });
-        Ok(snapshot)
-    }
-
-    pub fn refresh_overlay(&self, entries: impl IntoIterator<Item = LivePathEntry>) -> Result<()> {
-        let repo = self.repo.lock().expect("liveness repo mutex poisoned");
-        let index = repo.index().map_err(|e| e.to_string())?;
-        let mut overlay = self
-            .overlay
-            .lock()
-            .expect("liveness overlay mutex poisoned");
-        let mut changed = false;
-
-        for entry in entries {
-            let file = entry.file;
-            let rel_path = self.rel_path_from_workdir(&file)?;
-            if index.get_path(&rel_path, 0).is_some() && entry.validation.is_filesystem() {
-                changed |= reconcile_path_state(&mut overlay.paths, file, None);
-                continue;
-            }
-            let Some(state) = PathState::new(entry.oid, entry.validation, &file, true) else {
-                changed |= reconcile_path_state(&mut overlay.paths, file, None);
-                continue;
-            };
-            changed |= reconcile_path_state(&mut overlay.paths, file, Some(state));
-        }
-
-        if changed {
-            overlay.generation = overlay.generation.wrapping_add(1);
-        }
-        Ok(())
-    }
-
-    pub fn remove_overlay_paths(&self, files: impl IntoIterator<Item = ProjectFile>) {
-        let mut overlay = self
-            .overlay
-            .lock()
-            .expect("liveness overlay mutex poisoned");
-        let mut changed = false;
-        for file in files {
-            changed |= overlay.paths.remove(&file).is_some();
-        }
-        if changed {
-            overlay.generation = overlay.generation.wrapping_add(1);
-        }
-    }
-
-    /// The repository-relative path of an analyzer file.
-    ///
-    /// The canonicalization here exists to reconcile a project root reached
-    /// through a symlink with the canonical git workdir `new` recorded -- the
-    /// workspace of issue #1793 is a symlink to a package directory inside the
-    /// repository. That is a property of the ROOT, so it is resolved once per
-    /// root and the file's relative path is joined onto the result. Doing it
-    /// per file cost one `readlink` per path component per workspace file:
-    /// 352,494 always-`EINVAL` `readlink` calls in one profiled process, the
-    /// largest syscall count observed.
-    ///
-    /// The literal path is tried next, and a per-file canonicalization only
-    /// after both have failed -- a symlink BELOW the root that redirects a file
-    /// out of the workspace. That ordering also puts this function in agreement
-    /// with `oids_for_files`, the batched path, which has always resolved
-    /// repository-relative paths by plain `strip_prefix` with no
-    /// canonicalization at all.
-    fn rel_path_from_workdir(&self, file: &ProjectFile) -> Result<PathBuf> {
-        if let Ok(rel) = self
-            .canonical_root(file.root())
-            .join(file.rel_path())
-            .strip_prefix(&self.workdir)
-        {
-            return Ok(rel.to_path_buf());
-        }
-        let abs_path = file.abs_path();
-        if let Ok(rel) = abs_path.strip_prefix(&self.workdir) {
-            return Ok(rel.to_path_buf());
-        }
-        self.canonicalize_counted(&abs_path)
-            .as_deref()
-            .unwrap_or(abs_path.as_path())
-            .strip_prefix(&self.workdir)
-            .map(Path::to_path_buf)
-            .map_err(|_| {
-                format!(
-                    "project file {} is not under git workdir {}",
-                    abs_path.display(),
-                    self.workdir.display()
-                )
-            })
-    }
-
-    /// The canonical form of one workspace root, resolved once.
-    fn canonical_root(&self, root: &Path) -> Arc<Path> {
-        if let Some(cached) = self
-            .canonical_roots
-            .lock()
-            .expect("liveness canonical-root mutex poisoned")
-            .get(root)
-        {
-            return Arc::clone(cached);
-        }
-        let canonical: Arc<Path> = self
-            .canonicalize_counted(root)
-            .map_or_else(|| Arc::from(root), |resolved| Arc::from(resolved.as_path()));
-        self.canonical_roots
-            .lock()
-            .expect("liveness canonical-root mutex poisoned")
-            .insert(root.to_path_buf(), Arc::clone(&canonical));
-        canonical
-    }
-
-    /// Every `canonicalize` this type performs after construction goes through
-    /// here, so the regression pin can count them.
-    fn canonicalize_counted(&self, path: &Path) -> Option<PathBuf> {
-        self.canonicalizations.fetch_add(1, AtomicOrdering::Relaxed);
-        path.canonicalize().ok()
-    }
-
-    /// Canonicalizations performed since construction. The pin: this is one per
-    /// workspace root plus the rare below-root symlink fallback, not one per
-    /// workspace file.
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn canonicalizations(&self) -> usize {
-        self.canonicalizations.load(AtomicOrdering::Relaxed)
-    }
-}
-
-struct MemoizedSnapshot {
-    fingerprint: IndexFingerprint,
-    overlay_generation: u64,
-    snapshot: Arc<LiveSnapshot>,
-}
-
-#[derive(Default)]
-struct OverlayState {
-    generation: u64,
-    paths: HashMap<ProjectFile, PathState>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct IndexFingerprint {
-    digest: [u8; 32],
-}
-
-#[derive(Clone)]
-struct PathState {
-    oid: Oid,
-    /// Whether the bytes named by `oid` came from an unsaved project overlay.
-    /// This provenance survives in a frozen snapshot after the mutable
-    /// `Project` overlay has moved on, and therefore decides whether readers
-    /// must prefer an in-memory file state over persisted rows.
-    is_overlay: bool,
-    /// The stat this entry's *liveness* is checked against. `Some` means "a
-    /// disk change invalidates this generation": the entry is dropped from a
-    /// snapshot and refused by `validated_oid_for_path` once the file moves.
-    /// `None` means the identity is current for as long as the map holds it,
-    /// which is what an overlay and a hashed non-Git identity both need: the
-    /// analyzer indexed that content, and it must keep answering from the
-    /// generation it indexed until it is explicitly refreshed.
-    stat: Option<FileStat>,
-    /// The stat observed when this identity was captured, whether or not the
-    /// identity's liveness is checked against it. This answers a different
-    /// question from `stat`: not "is this generation still live" but "is the
-    /// file's content still exactly the content this oid names", which is what
-    /// a caller needs to reuse content-derived work without reading the file.
-    /// Only an identity taken from disk has one; an overlay's content is not a
-    /// function of anything on disk, so no disk stat can confirm it.
-    capture_stat: Option<FileStat>,
-    /// The analyzer owns this entry's generation and advances it only through
-    /// an explicit refresh. Such an entry is a sound content-reuse token for
-    /// the lifetime of the generation without a filesystem stat: an
-    /// out-of-band edit is intentionally invisible until the caller updates
-    /// the analyzer. Overlay entries do not use this bit because their source
-    /// identity also depends on the overlay revision held by the project.
-    generation_trusted: bool,
-    /// Whether this entry is intrinsically current for the lifetime of the
-    /// `LiveSnapshot`. Overlay entries have no filesystem stat and can be
-    /// trusted until their overlay generation changes. Filesystem entries keep
-    /// this `false` even after snapshot construction: direct analyzers have no
-    /// watcher, so an out-of-band disk edit can stale an otherwise memoized
-    /// snapshot without bumping `LivePathMap`'s generation.
-    validated: bool,
-}
-
-fn reconcile_path_state(
-    paths: &mut HashMap<ProjectFile, PathState>,
-    file: ProjectFile,
-    state: Option<PathState>,
-) -> bool {
-    match state {
-        Some(state) if paths.get(&file) != Some(&state) => {
-            paths.insert(file, state);
-            true
-        }
-        Some(_) => false,
-        None => paths.remove(&file).is_some(),
-    }
-}
-
-impl PartialEq for PathState {
-    /// Deliberately ignores `validated`: it is build provenance, not part of
-    /// a path's live content, so two states that agree on
-    /// `oid`/`stat`/`is_overlay` must
-    /// compare equal regardless of which one (if either) has been through a
-    /// `LiveSnapshot` validation pass. `refresh`/`replace_all` rely on this
-    /// to detect genuine content changes without being fooled into treating
-    /// a validation-flag difference as a change (in practice the two sides
-    /// they compare are always both `false`, since only `PathState::new`
-    /// feeds the source-of-truth maps — but the exclusion is correct either
-    /// way and documents the intent explicitly rather than relying on that
-    /// invariant silently holding).
-    ///
-    /// Overlay provenance is included even when the oid is unchanged. Equal
-    /// bytes do not make disk and an unsaved buffer interchangeable: readers
-    /// select different authoritative derived state for the two sources.
-    ///
-    /// It ignores `capture_stat` for a related reason: a file that was touched
-    /// without changing its bytes keeps the same `oid`, so it is not a content
-    /// change and must not bump the map's generation. The retained older
-    /// `capture_stat` still names the same content, and the re-stat in
-    /// `reusable_oid_for_path` simply declines until the identity is
-    /// captured again, which is the conservative direction.
-    fn eq(&self, other: &Self) -> bool {
-        self.oid == other.oid && self.stat == other.stat && self.is_overlay == other.is_overlay
-    }
-}
-
-impl Eq for PathState {}
-
-impl PathState {
-    fn new(
-        oid: Oid,
-        validation: LivePathValidation,
-        file: &ProjectFile,
-        revalidate_filesystem: bool,
-    ) -> Option<Self> {
-        let (stat, capture_stat) = match validation {
-            LivePathValidation::Filesystem if revalidate_filesystem => {
-                let stat = FileStat::from_path(&file.abs_path())?;
-                (Some(stat.clone()), Some(stat))
-            }
-            // A hashed identity is checked for content reuse but not for
-            // generation liveness, so a failed stat here is not a reason to
-            // drop the path: the analyzer indexed this content and keeps
-            // answering from it.
-            LivePathValidation::FilesystemHashed if revalidate_filesystem => {
-                (None, FileStat::from_path(&file.abs_path()))
-            }
-            LivePathValidation::Filesystem
-            | LivePathValidation::FilesystemHashed
-            | LivePathValidation::Overlay => (None, None),
-        };
-        Some(Self {
-            oid,
-            is_overlay: matches!(validation, LivePathValidation::Overlay),
-            stat,
-            capture_stat,
-            generation_trusted: !revalidate_filesystem && validation.is_filesystem(),
-            validated: false,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LivePathValidation {
-    /// An identity supplied by a Git identity source for a file on disk. The
-    /// source can see a working-tree edit the analyzer has not been told
-    /// about, so the entry's liveness is checked against the file's stat.
-    Filesystem,
-    /// An identity computed here by hashing the file's bytes, because no Git
-    /// identity source is available. The analyzer indexed exactly those bytes,
-    /// and nothing else will notice a later disk edit on its behalf, so this
-    /// entry stays live until the analyzer refreshes it. The capture stat is
-    /// still recorded, so content-derived work can be reused only while the
-    /// file provably still holds the hashed bytes.
-    FilesystemHashed,
-    /// An unsaved overlay. Its content is not a function of anything on disk,
-    /// so no disk stat can confirm or invalidate it.
-    Overlay,
-}
-
-impl LivePathValidation {
-    fn is_filesystem(self) -> bool {
-        matches!(self, Self::Filesystem | Self::FilesystemHashed)
-    }
-}
-
-#[derive(Clone)]
-pub struct LivePathEntry {
-    file: ProjectFile,
-    oid: Oid,
-    validation: LivePathValidation,
-}
-
-impl LivePathEntry {
-    pub fn filesystem(file: ProjectFile, oid: Oid) -> Self {
-        Self {
-            file,
-            oid,
-            validation: LivePathValidation::Filesystem,
-        }
-    }
-
-    /// An identity produced by hashing the file's bytes here, because the
-    /// workspace has no Git identity source. See
-    /// [`LivePathValidation::FilesystemHashed`].
-    pub fn filesystem_hashed(file: ProjectFile, oid: Oid) -> Self {
-        Self {
-            file,
-            oid,
-            validation: LivePathValidation::FilesystemHashed,
-        }
-    }
-
-    pub fn overlay(file: ProjectFile, oid: Oid) -> Self {
-        Self {
-            file,
-            oid,
-            validation: LivePathValidation::Overlay,
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn oid(&self) -> Oid {
-        self.oid
-    }
-
-    #[doc(hidden)]
-    pub fn is_overlay(&self) -> bool {
-        matches!(self.validation, LivePathValidation::Overlay)
-    }
-}
-
-pub struct LivePathMap {
-    revalidate_filesystem: bool,
-    state: Mutex<LivePathMapState>,
-}
-
-#[derive(Default)]
-struct LivePathMapState {
-    generation: u64,
-    paths: HashMap<ProjectFile, PathState>,
-    additional_mounts: HashMap<ProjectFile, BTreeSet<String>>,
-    snapshot: Option<MemoizedLivePathMapSnapshot>,
-}
-
-struct MemoizedLivePathMapSnapshot {
-    generation: u64,
-    snapshot: Arc<LiveSnapshot>,
-}
-
-impl Default for LivePathMap {
-    fn default() -> Self {
-        Self {
-            revalidate_filesystem: true,
-            state: Mutex::new(LivePathMapState::default()),
-        }
-    }
-}
-
-impl LivePathMap {
-    pub fn trust_filesystem_generation() -> Self {
-        Self {
-            revalidate_filesystem: false,
-            state: Mutex::new(LivePathMapState::default()),
-        }
-    }
-
-    pub fn fork(&self) -> Self {
-        let guard = self.state.lock().expect("live path map mutex poisoned");
-        Self {
-            revalidate_filesystem: self.revalidate_filesystem,
-            state: Mutex::new(LivePathMapState {
-                generation: guard.generation,
-                paths: guard.paths.clone(),
-                additional_mounts: guard.additional_mounts.clone(),
-                snapshot: None,
-            }),
-        }
-    }
-
-    /// Fork this mutable projection from one immutable analyzer generation.
-    ///
-    /// Query-time source reads may refresh the map owned by an older analyzer.
-    /// A later analyzer generation must not inherit those observations for
-    /// files it did not reconcile, because their indexed state still belongs
-    /// to `snapshot`.
-    pub fn fork_from_snapshot(&self, snapshot: Arc<LiveSnapshot>) -> Self {
-        Self {
-            revalidate_filesystem: self.revalidate_filesystem,
-            state: Mutex::new(LivePathMapState {
-                generation: 0,
-                paths: snapshot.path_to_state.clone(),
-                additional_mounts: snapshot.additional_mounts.clone(),
-                snapshot: Some(MemoizedLivePathMapSnapshot {
-                    generation: 0,
-                    snapshot,
-                }),
-            }),
-        }
-    }
-
-    /// Files owned by this analyzer generation, without revalidating current
-    /// filesystem stats or probing persisted parse products.
-    pub fn files(&self) -> Vec<ProjectFile> {
-        self.state
-            .lock()
-            .expect("live path map mutex poisoned")
-            .paths
-            .keys()
-            .cloned()
-            .collect()
-    }
-
-    pub fn refresh(&self, entries: impl IntoIterator<Item = LivePathEntry>) {
-        let mut guard = self.state.lock().expect("live path map mutex poisoned");
-        let mut changed = false;
-        for entry in entries {
-            let file = entry.file;
-            let path_state = PathState::new(
-                entry.oid,
-                entry.validation,
-                &file,
-                self.revalidate_filesystem,
-            );
-            if path_state.is_none() {
-                changed |= guard.additional_mounts.remove(&file).is_some();
-            }
-            changed |= reconcile_path_state(&mut guard.paths, file, path_state);
-        }
-        if changed {
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.snapshot = None;
-        }
-    }
-
-    pub fn replace_all(&self, entries: impl IntoIterator<Item = LivePathEntry>) {
-        let mut next_paths = HashMap::default();
-        for entry in entries {
-            if let Some(path_state) = PathState::new(
-                entry.oid,
-                entry.validation,
-                &entry.file,
-                self.revalidate_filesystem,
-            ) {
-                next_paths.insert(entry.file, path_state);
-            }
-        }
-
-        let mut guard = self.state.lock().expect("live path map mutex poisoned");
-        if guard.paths != next_paths {
-            guard.paths = next_paths;
-            let LivePathMapState {
-                paths,
-                additional_mounts,
-                ..
-            } = &mut *guard;
-            additional_mounts.retain(|file, _| paths.contains_key(file));
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.snapshot = None;
-        }
-    }
-
-    pub fn remove(&self, files: impl IntoIterator<Item = ProjectFile>) {
-        let mut guard = self.state.lock().expect("live path map mutex poisoned");
-        let mut changed = false;
-        for file in files {
-            changed |= guard.paths.remove(&file).is_some();
-            changed |= guard.additional_mounts.remove(&file).is_some();
-        }
-        if changed {
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.snapshot = None;
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn replace_additional_mounts(
-        &self,
-        storage_lang: &str,
-        files: impl IntoIterator<Item = ProjectFile>,
-    ) {
-        let mut guard = self.state.lock().expect("live path map mutex poisoned");
-        let mut changed = false;
-        for mounts in guard.additional_mounts.values_mut() {
-            changed |= mounts.remove(storage_lang);
-        }
-        guard
-            .additional_mounts
-            .retain(|_, mounts| !mounts.is_empty());
-        for file in files {
-            if guard.paths.contains_key(&file) {
-                changed |= guard
-                    .additional_mounts
-                    .entry(file)
-                    .or_default()
-                    .insert(storage_lang.to_string());
-            }
-        }
-        if changed {
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.snapshot = None;
-        }
-    }
-
-    pub fn snapshot(&self) -> Arc<LiveSnapshot> {
-        let mut guard = self.state.lock().expect("live path map mutex poisoned");
-        if let Some(memoized) = guard.snapshot.as_ref()
-            && memoized.generation == guard.generation
-        {
-            return Arc::clone(&memoized.snapshot);
-        }
-        let snapshot = Arc::new(snapshot_from_path_states(
-            &guard.paths,
-            &guard.additional_mounts,
-            self.revalidate_filesystem,
-        ));
-        guard.snapshot = Some(MemoizedLivePathMapSnapshot {
-            generation: guard.generation,
-            snapshot: Arc::clone(&snapshot),
-        });
-        snapshot
-    }
-}
-
-pub struct LiveSnapshot {
-    lossy_identities: OnceLock<HashMap<String, Option<ProjectFile>>>,
-    #[cfg(any(test, feature = "test-support"))]
-    identity_renders: AtomicUsize,
-    #[cfg(any(test, feature = "test-support"))]
-    path_inspections: std::sync::atomic::AtomicUsize,
-    oid_to_paths: HashMap<Oid, Vec<ProjectFile>>,
-    path_to_state: HashMap<ProjectFile, PathState>,
-    additional_mounts: HashMap<ProjectFile, BTreeSet<String>>,
-    /// The paths this snapshot takes from an unsaved overlay rather than the
-    /// filesystem, derived once when the snapshot is minted.
-    ///
-    /// A query that needs the files whose in-memory state overrides the store
-    /// needs exactly this set, and it is bounded by the open buffers a host
-    /// has handed the analyzer. Deriving it here is what lets those queries
-    /// stop walking every cached file state to find the handful that are
-    /// overlays (#2883).
-    overlay_files: Vec<ProjectFile>,
-    /// The #2449 content identity of this exact live file set, derived once.
-    ///
-    /// A snapshot is immutable and is itself memoized by its owning
-    /// [`LivePathMap`] until the map's paths change, so deriving the digest
-    /// here makes it a once-per-analyzer-update cost rather than a per-query
-    /// one. See [`Self::content_digest`].
-    content_digest: OnceLock<StableDigest>,
-    /// The same digest taken with one overlay set's paths neutralized, kept
-    /// for the last overlay set asked about. See [`Self::content_digest`].
-    overlaid_content_digest: Mutex<Option<([u8; 32], StableDigest)>>,
-}
-
-impl LiveSnapshot {
-    #[doc(hidden)]
-    pub fn oids(&self) -> impl Iterator<Item = Oid> + '_ {
-        self.oid_to_paths.keys().copied()
-    }
-
-    /// A digest over this snapshot's (workspace-relative path, blob identity)
-    /// pairs.
-    ///
-    /// This is the analyzed-content half of a
-    /// [`crate::analyzer::content_identity::WorkspaceContentIdentity`]: the
-    /// identity of the exact content the analyzer indexed, with no absolute
-    /// path and no generation counter in it. The recorded blob identity is
-    /// used as-is rather than re-stat-validated, because that is what the
-    /// analyzer's derived values were built from; a filesystem edit the
-    /// analyzer has not been told about is invisible to its derived values by
-    /// the same rule that makes it invisible to its declarations.
-    ///
-    /// Cost is one sort and one hash over the live path set, paid once per
-    /// snapshot. A snapshot is minted only when the path map changes, so an
-    /// unchanged language pays nothing for another language's edit.
-    ///
-    /// `overlaid` names the files whose content the caller takes from the
-    /// project instead. Their blob identity here is replaced by a fixed
-    /// marker, for a reason that is the whole overlay half of #2449: this map
-    /// learns an overlay's identity lazily, when something first parses that
-    /// buffer, so an entry for an overlaid path moves *during* a request. A
-    /// derived value keyed on that would be rejected as stale the moment it
-    /// was built. The path still contributes -- dropping it would make the
-    /// identity equal to a workspace where the file does not exist -- but what
-    /// it contributes says only "the project supplies this one".
-    #[doc(hidden)]
-    pub fn content_digest(
-        &self,
-        overlaid: Option<&brokk_bifrost_core::analyzer::project::WorkspaceOverlayContent>,
-    ) -> StableDigest {
-        let Some(overlaid) = overlaid.filter(|overlaid| !overlaid.entries().is_empty()) else {
-            return *self.content_digest.get_or_init(|| {
-                crate::analyzer::store::file_set_identity::analyzed_file_set_digest(
-                    self.path_to_state
-                        .iter()
-                        .map(|(file, state)| (rel_path_string(file), state.oid)),
-                )
-            });
-        };
-        let mut memo = self
-            .overlaid_content_digest
-            .lock()
-            .expect("overlaid content digest memo poisoned");
-        if let Some((overlay_digest, digest)) = memo.as_ref()
-            && *overlay_digest == overlaid.digest()
-        {
-            return *digest;
-        }
-        let digest =
-            crate::analyzer::store::file_set_identity::analyzed_file_set_digest_with_overlays(
-                self.path_to_state.iter().map(|(file, state)| {
-                    (rel_path_string(file), state.oid, overlaid.contains(file))
-                }),
-            );
-        *memo = Some((overlaid.digest(), digest));
-        digest
-    }
-
-    pub fn paths_for_oid(&self, oid: Oid) -> &[ProjectFile] {
-        self.oid_to_paths
-            .get(&oid)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    }
-
-    pub fn oid_for_path(&self, file: &ProjectFile) -> Option<Oid> {
-        self.path_to_state.get(file).map(|state| state.oid)
-    }
-
-    pub(crate) fn is_mounted_under(
-        &self,
-        file: &ProjectFile,
-        primary_storage_lang: &str,
-        storage_lang: &str,
-    ) -> bool {
-        primary_storage_lang == storage_lang
-            || self
-                .additional_mounts
-                .get(file)
-                .is_some_and(|mounts| mounts.contains(storage_lang))
-    }
-
-    /// Whether this exact frozen generation takes `file` from an unsaved
-    /// overlay rather than the filesystem.
-    #[doc(hidden)]
-    pub fn is_overlay_path(&self, file: &ProjectFile) -> bool {
-        self.path_to_state
-            .get(file)
-            .is_some_and(|state| state.is_overlay)
-    }
-
-    /// Every path [`Self::is_overlay_path`] answers `true` for, in path order.
-    #[doc(hidden)]
-    pub fn overlay_files(&self) -> &[ProjectFile] {
-        &self.overlay_files
-    }
-
-    /// Whether any path in this frozen generation comes from an unsaved
-    /// overlay. Relational reads consult this on every lookup to decide
-    /// whether overlay-authoritative file states can exist at all.
-    #[doc(hidden)]
-    pub fn has_overlay_paths(&self) -> bool {
-        !self.overlay_files.is_empty()
-    }
-
-    pub fn validated_oid_for_path(&self, file: &ProjectFile) -> Option<Oid> {
-        let state = self.path_to_state.get(file)?;
-        if state.validated {
-            return Some(state.oid);
-        }
-        match (&state.stat, FileStat::from_path(&file.abs_path())) {
-            (None, _) => Some(state.oid),
-            (Some(expected), Some(current)) if &current == expected => Some(state.oid),
-            _ => None,
-        }
-    }
-
-    /// The blob identity that can be reused for content-derived work without
-    /// reading `file`.
-    ///
-    /// A filesystem-revalidated entry must still have the stat captured with
-    /// its identity. An entry owned by an explicit analyzer generation can be
-    /// reused directly: filesystem edits are outside that snapshot until an
-    /// explicit update advances the generation. Overlay entries answer `None`
-    /// because their source identity also depends on the project's overlay
-    /// revision rather than on the path map alone.
-    ///
-    /// This is the token a caller uses to reuse content-derived work without
-    /// reading the file. It asks a different question from the token that
-    /// decides which persisted rows are live, which is why it reads its own
-    /// stat: a hashed non-Git identity stays live for the generation that
-    /// indexed it, while the content it names is reusable only while the file
-    /// provably still holds those bytes.
-    pub fn reusable_oid_for_path(&self, file: &ProjectFile) -> Option<Oid> {
-        let state = self.path_to_state.get(file)?;
-        if state.generation_trusted {
-            return Some(state.oid);
-        }
-        let expected = state.capture_stat.as_ref()?;
-        (FileStat::from_path(&file.abs_path()).as_ref() == Some(expected)).then_some(state.oid)
-    }
-
-    pub fn contains_oid(&self, oid: Oid) -> bool {
-        self.oid_to_paths.contains_key(&oid)
-    }
-
-    /// Combine exact membership with the lazily captured lossy identities.
-    pub fn rendered_identity_matches(&self, key: &str, file: &ProjectFile) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
-        self.path_inspections.fetch_add(1, AtomicOrdering::Relaxed);
-        // A valid relative filesystem name can render as an absolute key
-        // (for example a leading literal backslash on Unix). Such a key is
-        // corrupt for this lookup; never pass it to the asserting constructor.
-        if Path::new(key).is_absolute() {
-            return false;
-        }
-        let lossy = self.lossy_identities.get_or_init(|| {
-            let mut identities = HashMap::default();
-            for identity in self.path_to_state.keys() {
-                let bytes = identity.rel_path().as_os_str().as_encoded_bytes();
-                if !bytes.contains(&b'\\') && std::str::from_utf8(bytes).is_ok() {
-                    continue;
-                }
-                #[cfg(any(test, feature = "test-support"))]
-                self.identity_renders.fetch_add(1, AtomicOrdering::Relaxed);
-                identities
-                    .entry(rel_path_string(identity))
-                    .and_modify(|identity| *identity = None)
-                    .or_insert_with(|| Some(identity.clone()));
-            }
-            identities
-        });
-        // Only an unchanged spelling belongs to the exact side. A lossy
-        // identity is counted once, through the index, even on Windows.
-        let exact_file = file.with_rel_path(key);
-        let exact = self.path_to_state.contains_key(&exact_file)
-            && exact_file.rel_path().as_os_str().as_encoded_bytes() == key.as_bytes();
-        match (exact, lossy.get(key)) {
-            (true, None) => exact_file == *file,
-            (false, Some(Some(identity))) => identity == file,
-            (false, None) => true,
-            _ => false,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn identity_render_count_for_test(&self) -> usize {
-        self.identity_renders.load(AtomicOrdering::Relaxed)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn take_path_inspections_for_test(&self) -> usize {
-        self.path_inspections
-            .swap(0, std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn all_paths(&self) -> impl Iterator<Item = &ProjectFile> {
-        self.path_to_state.keys().inspect(|_| {
-            #[cfg(any(test, feature = "test-support"))]
-            self.path_inspections
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        })
-    }
-
-    /// Stat-validate a handful of result paths; return the stale ones.
-    pub fn validate<'a>(&self, files: impl Iterator<Item = &'a ProjectFile>) -> Vec<ProjectFile> {
-        let mut stale = Vec::new();
-        for file in files {
-            let state = self.path_to_state.get(file).or_else(|| {
-                let abs_path = file.abs_path();
-                self.path_to_state.iter().find_map(|(candidate, state)| {
-                    (candidate.abs_path() == abs_path).then_some(state)
-                })
-            });
-            let Some(state) = state else {
-                stale.push(file.clone());
-                continue;
-            };
-            if state.validated {
-                continue;
-            }
-            match (&state.stat, FileStat::from_path(&file.abs_path())) {
-                (None, _) => {}
-                (Some(expected), Some(current)) if &current == expected => {}
-                _ => stale.push(file.clone()),
-            }
-        }
-        stale
-    }
-}
-
-fn build_snapshot(
-    repo: &Repository,
-    workdir: &Path,
-    overlay: &HashMap<ProjectFile, PathState>,
-) -> Result<LiveSnapshot> {
-    let index = repo.index().map_err(|e| e.to_string())?;
-    let root = workdir
-        .canonicalize()
-        .map_err(|e| format!("canonicalizing workdir {}: {e}", workdir.display()))?;
-    let mut oid_to_paths: HashMap<Oid, Vec<ProjectFile>> = map_with_capacity(index.len());
-    let mut path_to_state = map_with_capacity(index.len());
-
-    for entry in index.iter() {
-        let rel = gitblob::index_path_to_string(&entry)?;
-        let abs = workdir.join(&rel);
-        let Some(stat) = FileStat::from_path(&abs) else {
-            continue;
-        };
-        let Some(oid) = gitblob::resolve_index_entry_oid(workdir, &entry)? else {
-            continue;
-        };
-        let file = ProjectFile::new(root.clone(), PathBuf::from(rel));
-        oid_to_paths.entry(oid).or_default().push(file.clone());
-        path_to_state.insert(
-            file,
-            PathState {
-                oid,
-                is_overlay: false,
-                stat: Some(stat.clone()),
-                capture_stat: Some(stat),
-                generation_trusted: false,
-                // `Liveness::snapshot()` intentionally never promotes to
-                // `true` -- see the `validated` field doc.
-                validated: false,
-            },
-        );
-    }
-
-    for (file, state) in overlay {
-        if state
-            .stat
-            .as_ref()
-            .is_some_and(|stat| FileStat::from_path(&file.abs_path()).as_ref() != Some(stat))
-        {
-            continue;
-        }
-        if let Some(previous) = path_to_state.insert(file.clone(), state.clone())
-            && let Some(paths) = oid_to_paths.get_mut(&previous.oid)
-        {
-            paths.retain(|existing| existing != file);
-        }
-        oid_to_paths
-            .entry(state.oid)
-            .or_default()
-            .push(file.clone());
-    }
-
-    oid_to_paths.retain(|_, paths| !paths.is_empty());
-    Ok(LiveSnapshot {
-        lossy_identities: OnceLock::new(),
-        #[cfg(any(test, feature = "test-support"))]
-        identity_renders: AtomicUsize::new(0),
-        #[cfg(any(test, feature = "test-support"))]
-        path_inspections: std::sync::atomic::AtomicUsize::new(0),
-        oid_to_paths,
-        overlay_files: overlay_files_of(&path_to_state),
-        path_to_state,
-        additional_mounts: HashMap::default(),
-        content_digest: OnceLock::new(),
-        overlaid_content_digest: Mutex::new(None),
-    })
-}
-
-/// The overlay-sourced paths in one path map, in path order.
-fn overlay_files_of(path_to_state: &HashMap<ProjectFile, PathState>) -> Vec<ProjectFile> {
-    let mut files = path_to_state
-        .iter()
-        .filter(|(_, state)| state.is_overlay)
-        .map(|(file, _)| file.clone())
-        .collect::<Vec<_>>();
-    files.sort();
-    files
-}
-
-fn snapshot_from_path_states(
-    path_to_state: &HashMap<ProjectFile, PathState>,
-    additional_mounts: &HashMap<ProjectFile, BTreeSet<String>>,
-    revalidate_filesystem: bool,
-) -> LiveSnapshot {
-    let mut oid_to_paths: HashMap<Oid, Vec<ProjectFile>> = HashMap::default();
-    let mut live_states = HashMap::default();
-    for (file, state) in path_to_state {
-        if state
-            .stat
-            .as_ref()
-            .is_some_and(|stat| FileStat::from_path(&file.abs_path()).as_ref() != Some(stat))
-        {
-            continue;
-        }
-        oid_to_paths
-            .entry(state.oid)
-            .or_default()
-            .push(file.clone());
-        let mut live_state = state.clone();
-        live_state.validated = state.stat.is_none() || !revalidate_filesystem;
-        live_states.insert(file.clone(), live_state);
-    }
-    LiveSnapshot {
-        lossy_identities: OnceLock::new(),
-        #[cfg(any(test, feature = "test-support"))]
-        identity_renders: AtomicUsize::new(0),
-        #[cfg(any(test, feature = "test-support"))]
-        path_inspections: std::sync::atomic::AtomicUsize::new(0),
-        oid_to_paths,
-        overlay_files: overlay_files_of(&live_states),
-        path_to_state: live_states,
-        additional_mounts: additional_mounts
-            .iter()
-            .filter(|(file, _)| path_to_state.contains_key(*file))
-            .map(|(file, mounts)| (file.clone(), mounts.clone()))
-            .collect(),
-        content_digest: OnceLock::new(),
-        overlaid_content_digest: Mutex::new(None),
-    }
-}
-
-fn current_index_fingerprint(repo: &Repository) -> Result<IndexFingerprint> {
-    let index = repo.index().map_err(|e| e.to_string())?;
-    let path = index
-        .path()
-        .ok_or_else(|| "repository index has no on-disk path".to_string())?;
-    let bytes = std::fs::read(path).map_err(|e| format!("read index {}: {e}", path.display()))?;
-    Ok(IndexFingerprint {
-        digest: Sha256::digest(bytes).into(),
-    })
-}
-
-// Per-thread `fs::metadata` call counter for the M3 stat-storm regression
-// tests below (and for other test modules driving a real analyzer/session on
-// a single thread, via the `pub(crate)` accessors). Thread-local rather than
-// a single process-wide counter: `cargo test` runs tests concurrently on
-// separate threads, and each test that cares about this count only wants to
-// see the `fs::metadata` calls its own synchronous call chain made, not ones
-// from unrelated tests' threads (or from the production watcher's background
-// thread, which never touches the counting thread).
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    static STAT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn stat_call_count_for_test() -> usize {
-    STAT_CALLS.with(std::cell::Cell::get)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn reset_stat_call_count_for_test() {
-    STAT_CALLS.with(|calls| calls.set(0));
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStat {
-    len: u64,
-    modified: Option<SystemTime>,
-    platform: PlatformStat,
-}
-
-/// Opaque filesystem state captured alongside a startup identity. Callers can
-/// ask this module whether the state still matches without depending on the
-/// platform-specific fields inside [`FileStat`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct FileStatStamp(FileStat);
-
-impl FileStat {
-    fn from_path(path: &Path) -> Option<Self> {
-        #[cfg(any(test, feature = "test-support"))]
-        STAT_CALLS.with(|calls| calls.set(calls.get() + 1));
-        let metadata = std::fs::metadata(path).ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
-        Some(Self::from_metadata(&metadata))
-    }
-
-    fn from_metadata(metadata: &Metadata) -> Self {
-        Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            platform: PlatformStat::from_metadata(metadata),
-        }
-    }
-}
-
-impl Liveness {
-    #[doc(hidden)]
-    pub fn file_stat_matches(file: &ProjectFile, expected: &FileStatStamp) -> bool {
-        FileStat::from_path(&file.abs_path()).as_ref() == Some(&expected.0)
-    }
-}
-
-#[cfg(unix)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PlatformStat {
-    dev: u64,
-    ino: u64,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-}
-
-#[cfg(unix)]
-impl PlatformStat {
-    fn from_metadata(metadata: &Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-
-        Self {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            mode: metadata.mode(),
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-        }
-    }
-}
-
-#[cfg(not(unix))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PlatformStat;
-
-#[cfg(not(unix))]
-impl PlatformStat {
-    fn from_metadata(_metadata: &Metadata) -> Self {
-        Self
-    }
-}
-
+#[cfg(test)]
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,6 +21,50 @@ mod tests {
     };
     use brokk_bifrost_test_macros::hardwon;
     use git2::{IndexAddOption, ObjectType};
+
+    /// A retained listing is keyed on the snapshot it was derived from, not on
+    /// a map's generation counter: `fork_from_snapshot` restarts every map at
+    /// generation 0, so two unrelated maps share a counter value, while the
+    /// frozen snapshot itself stays one identity across forks and changes with
+    /// any path change (#14587).
+    #[test]
+    fn fork_from_snapshot_keeps_snapshot_identity_and_a_change_moves_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = project_file(temp.path(), "first.rs");
+        let second = project_file(temp.path(), "second.rs");
+        let oid = Oid::hash_object(ObjectType::Blob, b"fn f() {}\n").unwrap();
+        let origin = LivePathMap::trust_filesystem_generation();
+        origin.refresh([LivePathEntry::filesystem(first.clone(), oid)]);
+        let frozen = origin.snapshot();
+        assert!(frozen.is_generation_trusted());
+
+        let fork = origin.fork_from_snapshot(Arc::clone(&frozen));
+        assert!(
+            Arc::ptr_eq(&fork.snapshot(), &frozen),
+            "same content, same identity"
+        );
+
+        let unrelated = LivePathMap::trust_filesystem_generation();
+        unrelated.refresh([LivePathEntry::filesystem(second, oid)]);
+        let unrelated_fork = unrelated.fork_from_snapshot(unrelated.snapshot());
+        assert!(
+            !Arc::ptr_eq(&unrelated_fork.snapshot(), &frozen),
+            "two forks both restart at generation 0 yet name different snapshots"
+        );
+
+        fork.refresh([LivePathEntry::filesystem(first.clone(), Oid::zero())]);
+        assert!(
+            !Arc::ptr_eq(&fork.snapshot(), &frozen),
+            "a path change mints a new snapshot"
+        );
+
+        let overlay = LivePathMap::trust_filesystem_generation();
+        overlay.refresh([LivePathEntry::overlay(first, oid)]);
+        assert!(
+            !overlay.snapshot().is_generation_trusted(),
+            "an overlay path is never a basis for reuse"
+        );
+    }
 
     #[test]
     fn git_snapshots_distinguish_disk_validation_from_unsaved_overlay_provenance() {
@@ -1335,7 +139,10 @@ mod tests {
         for index in 0..FILES {
             let file = project_file(temp.path(), &format!("f{index}.rs"));
             assert!(
-                liveness.oid_for_path(&file).unwrap().is_some(),
+                liveness
+                    .oids_for_files(std::slice::from_ref(&file))
+                    .unwrap()
+                    .contains_key(&file),
                 "f{index}.rs resolves"
             );
         }
@@ -1375,16 +182,18 @@ mod tests {
             PathBuf::from("packages/app/src/db.rs")
         );
 
-        let index_oid = liveness
-            .repo
-            .lock()
+        let index_oid = Repository::open(&repo_root)
             .unwrap()
             .index()
             .unwrap()
             .get_path(Path::new("packages/app/src/db.rs"), 0)
             .unwrap()
             .id;
-        assert_eq!(liveness.oid_for_path(&file).unwrap().unwrap(), index_oid);
+        let outcome = liveness.oid_for_path(&file).unwrap();
+        let gitblob::LiveOidOutcome::Resolved(resolution) = outcome else {
+            panic!("expected a resolved outcome, got {outcome:?}");
+        };
+        assert_eq!(resolution.oid, index_oid);
         assert_eq!(
             liveness.canonicalizations(),
             1,
@@ -1630,7 +439,7 @@ mod tests {
         assert_eq!(snapshot.paths_for_oid(oid), std::slice::from_ref(&file));
 
         {
-            let repo = liveness.repo.lock().unwrap();
+            let repo = Repository::open(temp.path()).unwrap();
             let mut index = repo.index().unwrap();
             index.add_path(Path::new("fresh.rs")).unwrap();
             index.write().unwrap();
@@ -1678,7 +487,8 @@ mod tests {
 
         std::fs::write(temp.path().join("a.rs"), "fn new() {}\n").unwrap();
         {
-            let mut index = liveness.repo.lock().unwrap().index().unwrap();
+            let repo = Repository::open(temp.path()).unwrap();
+            let mut index = repo.index().unwrap();
             index
                 .add_all(["a.rs"].iter(), IndexAddOption::DEFAULT, None)
                 .unwrap();
@@ -2003,9 +813,14 @@ mod tests {
         assert_eq!(overlaid.overlay_files(), &[a.clone(), unsaved.clone()]);
         assert!(overlaid.paths_for_oid(a_disk).is_empty());
 
-        // A removal that names no overlay path is not a change.
+        // A removal that names no overlay path is not a change: the fresh
+        // view is semantically identical, even though every test snapshot is
+        // now built fresh rather than memoized (D3).
         liveness.remove_overlay_paths([project_file(temp.path(), "never-overlaid.rs")]);
-        assert!(Arc::ptr_eq(&overlaid, &liveness.snapshot().unwrap()));
+        let unchanged = liveness.snapshot().unwrap();
+        assert_eq!(oid_set(&unchanged), oid_set(&overlaid));
+        assert_eq!(unchanged.overlay_files(), overlaid.overlay_files());
+        assert_eq!(unchanged.oid_for_path(&a), overlaid.oid_for_path(&a));
 
         liveness.remove_overlay_paths([a.clone(), unsaved.clone()]);
         let restored = liveness.snapshot().unwrap();
@@ -2039,10 +854,24 @@ mod tests {
         let first = liveness
             .taken_startup_identity()
             .expect("oids_for_files takes the startup scan");
+        let root = ContainedRoot::open(temp.path()).unwrap();
         let resolved = first
-            .resolve_with_metadata(&liveness.repo.lock().unwrap(), &["a.rs".to_string()])
+            .resolve_with_metadata(
+                &Repository::open(temp.path()).unwrap(),
+                &root,
+                &[gitblob::WorkingTreePath {
+                    index_key: Some("a.rs".to_string()),
+                    owning_relative: PathBuf::from("a.rs"),
+                }],
+            )
             .unwrap();
-        assert_eq!(resolved.get("a.rs").map(|entry| entry.oid), Some(committed));
+        assert_eq!(
+            resolved.first().map(|outcome| match outcome {
+                gitblob::LiveOidOutcome::Resolved(resolution) => resolution.oid,
+                other => panic!("expected a resolved outcome, got {other:?}"),
+            }),
+            Some(committed)
+        );
         liveness.oids_for_files(std::slice::from_ref(&a)).unwrap();
         assert!(Arc::ptr_eq(
             &first,
@@ -2056,6 +885,283 @@ mod tests {
             &first,
             &liveness.taken_startup_identity().unwrap()
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: the test index view could not observe a disk refusal or its repair")]
+    fn test_index_view_reflects_disk_refusal_and_repair_without_index_change() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::write(temp.path().join("target.txt"), "inside\n").unwrap();
+        std::fs::write(temp.path().join("sibling.rs"), "fn sibling() {}\n").unwrap();
+        std::os::unix::fs::symlink("target.txt", temp.path().join("link.txt")).unwrap();
+        commit_all(&repo, "init");
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret\n").unwrap();
+
+        let liveness = Liveness::new(repo).unwrap();
+        let target_oid = Oid::hash_object(ObjectType::Blob, b"inside\n").unwrap();
+        let sibling_oid = Oid::hash_object(ObjectType::Blob, b"fn sibling() {}\n").unwrap();
+        let overlay_oid = Oid::hash_object(ObjectType::Blob, b"fn unsaved() {}\n").unwrap();
+        let link = project_file(temp.path(), "link.txt");
+        let sibling = project_file(temp.path(), "sibling.rs");
+        let unsaved = project_file(temp.path(), "unsaved.rs");
+        liveness
+            .refresh_overlay([LivePathEntry::overlay(unsaved.clone(), overlay_oid)])
+            .unwrap();
+
+        // A valid tracked alias contributes its target's bytes even though the
+        // index records a symbolic link for it.
+        let (initial, refusals) = liveness.snapshot_with_refusals().unwrap();
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert_eq!(initial.oid_for_path(&link), Some(target_oid));
+        assert_eq!(initial.oid_for_path(&sibling), Some(sibling_oid));
+        assert_eq!(initial.oid_for_path(&unsaved), Some(overlay_oid));
+
+        // Swap the alias for an escape: no index or overlay change. The fresh
+        // view omits the path and reports the typed witness; siblings and the
+        // unsaved buffer are unaffected.
+        std::fs::remove_file(link.abs_path()).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), link.abs_path()).unwrap();
+        let (swapped, refusals) = liveness.snapshot_with_refusals().unwrap();
+        assert_eq!(swapped.oid_for_path(&link), None);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(
+            refusals
+                .get(&link)
+                .map(|refusal| refusal.rel_path.as_path()),
+            Some(Path::new("link.txt")),
+            "{refusals:?}"
+        );
+        assert_eq!(swapped.oid_for_path(&sibling), Some(sibling_oid));
+        assert_eq!(swapped.oid_for_path(&unsaved), Some(overlay_oid));
+
+        // Repair: the alias contributes its target's bytes again, with the
+        // index and the overlay still unchanged.
+        std::fs::remove_file(link.abs_path()).unwrap();
+        std::os::unix::fs::symlink("target.txt", link.abs_path()).unwrap();
+        let (repaired, refusals) = liveness.snapshot_with_refusals().unwrap();
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert_eq!(repaired.oid_for_path(&link), Some(target_oid));
+        assert_eq!(repaired.oid_for_path(&sibling), Some(sibling_oid));
+        assert_eq!(repaired.oid_for_path(&unsaved), Some(overlay_oid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: live identity resolved and validated through the caller's spelling")]
+    fn live_identity_uses_owning_root_and_paired_stat() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo_root = temp.path().join("repo");
+        std::fs::create_dir(&repo_root).unwrap();
+        let repo = init_repo(&repo_root);
+        std::fs::write(repo_root.join("f.rs"), "fn f() {}\n").unwrap();
+        commit_all(&repo, "init");
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&repo_root, &alias).unwrap();
+        let expected = Oid::hash_object(ObjectType::Blob, b"fn f() {}\n").unwrap();
+
+        let liveness = Liveness::new(repo).unwrap();
+        let file = ProjectFile::new(&alias, "f.rs");
+
+        // Point resolution goes through the owning (aliased) root.
+        let outcome = liveness.oid_for_path(&file).unwrap();
+        let gitblob::LiveOidOutcome::Resolved(point) = outcome else {
+            panic!("expected a resolved outcome, got {outcome:?}");
+        };
+        assert_eq!(point.oid, expected);
+
+        // Batch resolution pairs the startup stamp, with one canonicalization
+        // for the aliased root and zero per-file canonicalizations.
+        let before = liveness.canonicalizations();
+        let batch = liveness
+            .oids_and_stats_for_files(std::slice::from_ref(&file))
+            .unwrap();
+        let gitblob::LiveOidOutcome::Resolved(resolution) = &batch[&file] else {
+            panic!("expected a resolved outcome, got {:?}", batch[&file]);
+        };
+        assert_eq!(resolution.oid, expected);
+        assert_eq!(
+            liveness.canonicalizations(),
+            before + 1,
+            "one root spelling reconcile, zero per-file canonicalizations"
+        );
+
+        // The paired stamp admits disk state without another stat pass.
+        let map = LivePathMap::default();
+        map.refresh([LivePathEntry::filesystem_with_stat(
+            file.clone(),
+            expected,
+            resolution.stat.clone(),
+        )]);
+        let snapshot = map.snapshot();
+        assert_eq!(snapshot.validated_oid_for_path(&file), Some(expected));
+
+        // A swap between resolution and admission is caught by the captured
+        // stamp: the old OID is never validated against another file's stat.
+        std::fs::write(repo_root.join("f.rs"), "fn swapped() {}\n").unwrap();
+        assert_eq!(snapshot.validated_oid_for_path(&file), None);
+
+        // A checked path that points into a sibling outside its owning root
+        // is a typed refusal, never a resolution and never an outside read.
+        let sibling = temp.path().join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("secret.rs"), "fn secret() {}\n").unwrap();
+        let outer = temp.path().join("outer");
+        std::fs::create_dir(&outer).unwrap();
+        std::os::unix::fs::symlink("../sibling/secret.rs", outer.join("leak.rs")).unwrap();
+        let leaked = ProjectFile::new(&outer, "leak.rs");
+        assert!(
+            matches!(
+                liveness.oid_for_path(&leaked).unwrap(),
+                gitblob::LiveOidOutcome::Refused(_)
+            ),
+            "a path escaping its owning root is refused"
+        );
+    }
+
+    #[test]
+    #[hardwon("#14723: LiveSnapshot::validate stat'd the caller's spelling, not the stored root")]
+    fn live_snapshot_validates_through_the_stored_owning_root() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo_root = temp.path().join("repo");
+        std::fs::create_dir_all(repo_root.join("inner")).unwrap();
+        let repo_root = repo_root.canonicalize().unwrap();
+        std::fs::write(repo_root.join("inner/f.rs"), "fn f() {}\n").unwrap();
+        let expected = Oid::hash_object(ObjectType::Blob, b"fn f() {}\n").unwrap();
+
+        // Two overlapping roots spell the same absolute path.
+        let outer_file = ProjectFile::new(&repo_root, "inner/f.rs");
+        let inner_file = ProjectFile::new(repo_root.join("inner"), "f.rs");
+        assert_eq!(outer_file.abs_path(), inner_file.abs_path());
+
+        let map = LivePathMap::default();
+        map.refresh([LivePathEntry::filesystem(outer_file.clone(), expected)]);
+        let snapshot = map.snapshot();
+        // Found through the same absolute spelling; the stat check goes
+        // through the stored state's owning root, not the caller's spelling.
+        assert!(snapshot.validate([&inner_file].into_iter()).is_empty());
+        std::fs::write(repo_root.join("inner/f.rs"), "fn changed() {}\n").unwrap();
+        assert_eq!(
+            snapshot.validate([&inner_file].into_iter()),
+            vec![inner_file.clone()]
+        );
+
+        // Overlay and immutable-revision states never take a working-tree
+        // stat, and an immutable revision's bytes are always reusable.
+        let overlay_file = ProjectFile::new(&repo_root, "buffer.rs");
+        let revision_file = ProjectFile::new(&repo_root, "revision.rs");
+        let map = LivePathMap::default();
+        map.refresh([
+            LivePathEntry::overlay(overlay_file.clone(), expected),
+            LivePathEntry::immutable_revision(revision_file.clone(), expected),
+        ]);
+        let snapshot = map.snapshot();
+        assert!(
+            snapshot
+                .validate([&overlay_file, &revision_file].into_iter())
+                .is_empty()
+        );
+        assert_eq!(
+            snapshot.validated_oid_for_path(&revision_file),
+            Some(expected)
+        );
+        assert_eq!(
+            snapshot.reusable_oid_for_path(&revision_file),
+            Some(expected)
+        );
+        assert_eq!(snapshot.reusable_oid_for_path(&overlay_file), None);
+    }
+
+    #[test]
+    #[hardwon("#14723: PathState equality conflated immutable-revision and hashed provenance")]
+    fn path_state_equality_distinguishes_provenance_and_owning_root() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(temp.path().join("a.rs"), "fn a() {}\n").unwrap();
+        let file = project_file(temp.path(), "a.rs");
+        let oid = Oid::hash_object(ObjectType::Blob, b"fn a() {}\n").unwrap();
+
+        // Same OID, different provenance: a change, never a false no-op.
+        let map = LivePathMap::default();
+        map.refresh([LivePathEntry::immutable_revision(file.clone(), oid)]);
+        let revision_snapshot = map.snapshot();
+        map.refresh([LivePathEntry::filesystem_hashed(file.clone(), oid)]);
+        let hashed_snapshot = map.snapshot();
+        assert!(
+            !Arc::ptr_eq(&revision_snapshot, &hashed_snapshot),
+            "an ImmutableRevision <-> FilesystemHashed transition at the same OID must change the generation"
+        );
+        assert!(!hashed_snapshot.is_overlay_path(&file));
+        map.refresh([LivePathEntry::immutable_revision(file.clone(), oid)]);
+        let restored_snapshot = map.snapshot();
+        assert!(!Arc::ptr_eq(&hashed_snapshot, &restored_snapshot));
+
+        // Same OID and provenance and owning authority: no change.
+        map.refresh([LivePathEntry::immutable_revision(file.clone(), oid)]);
+        assert!(Arc::ptr_eq(&restored_snapshot, &map.snapshot()));
+
+        // Same OID and provenance, different owning authority: a change.
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+            let owning = ProjectFile::new(&alias, "a.rs");
+            map.refresh([LivePathEntry::filesystem_hashed(file.clone(), oid)]);
+            let before = map.snapshot();
+            map.refresh([
+                LivePathEntry::filesystem_hashed(file.clone(), oid).with_owning_file(&owning)
+            ]);
+            assert!(
+                !Arc::ptr_eq(&before, &map.snapshot()),
+                "a same-OID authority transition must change the generation"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#14723: a disk-only retirement withdrew overlay and revision identities")]
+    fn refresh_and_retire_disk_preserves_non_disk_provenance() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(temp.path().join("disk.rs"), "fn disk() {}\n").unwrap();
+        let disk = project_file(temp.path(), "disk.rs");
+        let buffer = project_file(temp.path(), "buffer.rs");
+        let revision = project_file(temp.path(), "revision.rs");
+        let oid = Oid::hash_object(ObjectType::Blob, b"fn disk() {}\n").unwrap();
+
+        let map = LivePathMap::default();
+        map.refresh([
+            LivePathEntry::filesystem(disk.clone(), oid),
+            LivePathEntry::overlay(buffer.clone(), oid),
+            LivePathEntry::immutable_revision(revision.clone(), oid),
+        ]);
+        // A disk refusal retires only the disk-backed binding; overlay and
+        // immutable-revision identities are independently authorized.
+        map.refresh_and_retire_disk([], [disk.clone(), buffer.clone(), revision.clone()]);
+        let snapshot = map.snapshot();
+        assert_eq!(snapshot.oid_for_path(&disk), None);
+        assert_eq!(snapshot.oid_for_path(&buffer), Some(oid));
+        assert_eq!(snapshot.oid_for_path(&revision), Some(oid));
+
+        // A positive disk entry that fails its contained stat retires itself.
+        let missing = project_file(temp.path(), "missing.rs");
+        map.refresh_and_retire_disk([LivePathEntry::filesystem(missing.clone(), oid)], []);
+        assert_eq!(map.snapshot().oid_for_path(&missing), None);
+
+        // The unconditional arm withdraws a closed overlay under the same
+        // lock, while the revision identity stays.
+        map.refresh_and_retire([], [], [buffer.clone()]);
+        let snapshot = map.snapshot();
+        assert_eq!(snapshot.oid_for_path(&buffer), None);
+        assert_eq!(snapshot.oid_for_path(&revision), Some(oid));
+
+        // A refreshed file is never retired by either arm.
+        map.refresh_and_retire(
+            [LivePathEntry::immutable_revision(revision.clone(), oid)],
+            [revision.clone()],
+            [revision.clone()],
+        );
+        assert_eq!(map.snapshot().oid_for_path(&revision), Some(oid));
     }
 }
 

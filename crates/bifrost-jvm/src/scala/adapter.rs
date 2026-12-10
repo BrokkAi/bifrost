@@ -28,12 +28,6 @@ pub static SCALA_COGNITIVE_CONFIG: LazyLock<cognitive_complexity::Config> =
         ..cognitive_complexity::Config::empty()
     });
 
-/// The receiver spelled before the final `.` of a Scala call reference.
-pub fn scala_extract_call_receiver(reference: &str) -> Option<String> {
-    brokk_bifrost_core::analyzer::common::extract_call_reference_parts(reference, &["."])
-        .map(|(receiver, _)| receiver.to_string())
-}
-
 /// Every `$`-encoded spelling of a normalized Scala short name.
 ///
 /// Scala compiles an `object` to a class whose own name carries a trailing

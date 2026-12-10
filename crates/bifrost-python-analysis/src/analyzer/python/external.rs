@@ -12,7 +12,11 @@ use brokk_bifrost_semantic::analyzer::semantic::common::bounded_message;
 
 use brokk_bifrost_analysis::analyzer::common::dependency_pack_warning as declaration_diagnostic;
 
+#[cfg(test)]
 use brokk_bifrost_analysis::analyzer::dependency_support::read_bounded_declaration_file;
+use brokk_bifrost_analysis::analyzer::dependency_support::{
+    read_project_bounded_declaration_file, resolve_host_external_path,
+};
 
 use semver::Version;
 
@@ -22,11 +26,11 @@ use brokk_bifrost_analysis::analyzer::dependency_support::BoundedReadError;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::read_bounded_bytes;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProduction;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProduction;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProductionRequest;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProductionRequest;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredPayload;
 
@@ -34,7 +38,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredSemanticModelPack;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredShard;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::CatalogCoordinate;
 
@@ -66,11 +70,11 @@ use brokk_bifrost_analysis::analyzer::semantic_model::DependencyProvenance;
 use brokk_bifrost_analysis::analyzer::semantic_model::dependency::ASSUMED_DEPENDENCY_PROVENANCE_KEY;
 use brokk_bifrost_analysis::analyzer::semantic_model::dependency::BoundedDependencyDiagnostics;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::ExactDependencyArtifact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::GuardVersion;
 
@@ -80,7 +84,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::Locator;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::MemberFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::MemberIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::MemberIdentity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::MemberKind;
 
@@ -90,9 +94,9 @@ use brokk_bifrost_analysis::analyzer::semantic_model::ParameterPassingMode;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Producer;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnostic;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnostic;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Provenance;
 
@@ -112,7 +116,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::SuppressedDiagnostics;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::TypeFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::TypeIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::TypeIdentity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::TypeKind;
 
@@ -120,18 +124,18 @@ use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Visibility;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::member_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::member_declaration_id;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_artifact_while;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact_while;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_source_closure_while;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_source_closure_while;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::source_set_diagnostic;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::source_set_diagnostic;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::source_set_path_exists;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::source_set_path_exists;
 
 use brokk_bifrost_analysis::analyzer::topology::DependencyScope;
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::type_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::type_declaration_id;
 
 use brokk_bifrost_core::analyzer::model::Language;
 
@@ -160,7 +164,10 @@ impl DependencyPackAdapter for PythonDependencyPackAdapter {
     }
 
     fn producer(&self) -> Producer {
-        (Producer::for_name("bifrost-python-stub")).with_dependency_revision()
+        (Producer::for_name(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::model::PYTHON_STUB_PRODUCER_NAME,
+        ))
+        .with_dependency_revision()
     }
 
     /// A workspace pin names a distribution and version and carries no
@@ -250,6 +257,7 @@ impl DependencyPackAdapter for PythonDependencyPackAdapter {
         }
         if types.is_empty() {
             return DependencyPackProduction {
+                loss_report: Default::default(),
                 pack: None,
                 diagnostics,
                 suppressed_diagnostics,
@@ -262,8 +270,9 @@ impl DependencyPackAdapter for PythonDependencyPackAdapter {
             selector.artifact_sha256 = None;
         }
         DependencyPackProduction {
+            loss_report: Default::default(),
             pack: Some(AuthoredSemanticModelPack {
-                extraction: Some(brokk_bifrost_analysis::analyzer::semantic_model::ArtifactExtraction::from_verified_slots(
+                extraction: Some(<brokk_bifrost_analysis::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_verified_slots(
                     ExternalArtifactKind::PythonSource, &brokk_bifrost_analysis::analyzer::semantic_model::dependency::verified_raw_slots(artifacts))),
                 schema_version:
                     brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION,
@@ -299,6 +308,7 @@ type_forwards: Vec::new(),
                     deferred_yields: None,
                     conditional_type_refinements: None,
                     callable_values: None,
+                    macro_effects: None,
                 }],
             }),
             diagnostics,
@@ -307,7 +317,7 @@ type_forwards: Vec::new(),
     }
 }
 
-brokk_bifrost_semantic::implement_external_artifact_pack_producer!(
+brokk_bifrost_semantic_model::implement_external_artifact_pack_producer!(
     PythonArtifactPackProducer,
     produce
 );
@@ -523,15 +533,16 @@ impl PythonArtifactPackProducer {
             selector.artifact_sha256 = Some(artifact.sha256().to_owned());
         }
         ArtifactProduction {
+            loss_report: Default::default(),
             artifact_sha256: Some(artifact.sha256().to_owned()),
             pack: Some(AuthoredSemanticModelPack {
-                extraction: Some(brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtraction::from_artifact(request.artifact_kind, artifact)),
+                extraction: Some(<brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_artifact(request.artifact_kind, artifact)),
 schema_version:
                     brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION,
                 pack_id: request.pack_id.clone(),
                 version: request.pack_version.clone(),
                 producer: Producer {
-                    name: "bifrost-python-stub".to_owned(),
+                    name: brokk_bifrost_semantic_model::analyzer::semantic_model::model::PYTHON_STUB_PRODUCER_NAME.to_owned(),
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                 },
                 language: "python".to_owned(),
@@ -563,6 +574,7 @@ type_forwards: Vec::new(),
                     deferred_yields: None,
                     conditional_type_refinements: None,
                     callable_values: None,
+                    macro_effects: None,
                 }],
             }),
             completeness,
@@ -661,6 +673,7 @@ type_forwards: Vec::new(),
             );
             let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
             return ArtifactProduction {
+                loss_report: Default::default(),
                 artifact_sha256: Some(artifact.sha256().to_owned()),
                 pack: None,
                 completeness: Completeness::Partial,
@@ -699,15 +712,16 @@ type_forwards: Vec::new(),
         // its exact artifact selector in `produce_loaded_artifact`.
         let activation = request.activation.clone();
         ArtifactProduction {
+            loss_report: Default::default(),
             artifact_sha256: Some(artifact.sha256().to_owned()),
             pack: Some(AuthoredSemanticModelPack {
-                extraction: Some(brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtraction::from_artifact(request.artifact_kind, artifact)),
+                extraction: Some(<brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_artifact(request.artifact_kind, artifact)),
 schema_version:
                     brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION,
                 pack_id: request.pack_id.clone(),
                 version: request.pack_version.clone(),
                 producer: Producer {
-                    name: "bifrost-python-stub".to_owned(),
+                    name: brokk_bifrost_semantic_model::analyzer::semantic_model::model::PYTHON_STUB_PRODUCER_NAME.to_owned(),
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                 },
                 language: "python".to_owned(),
@@ -739,6 +753,7 @@ type_forwards: Vec::new(),
                     deferred_yields: None,
                     conditional_type_refinements: None,
                     callable_values: None,
+                    macro_effects: None,
                 }],
             }),
             completeness,
@@ -894,7 +909,7 @@ fn python_dependency_production_request(
                 .collect(),
         },
         activation: vec![
-            brokk_bifrost_semantic::analyzer::semantic_model::dependency::activation_selector_for_evidence(&dependency.evidence),
+            brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::activation_selector_for_evidence(&dependency.evidence),
         ],
         provenance: Provenance { rust_artifact_approximation: None,
             source: "exact local Python environment artifact".to_owned(),
@@ -1884,6 +1899,7 @@ impl<'a, 'd> PythonApiCollector<'a, 'd> {
             implemented_traits_complete: false,
             generic_trait_impls_complete: false,
             jvm_inventory: None,
+            jvm_hierarchy_only: None,
             type_parameter_defaults: Vec::new(),
             implemented_traits: Vec::new(),
             generic_trait_impls: Vec::new(),
@@ -1903,6 +1919,8 @@ impl<'a, 'd> PythonApiCollector<'a, 'd> {
             has_explicit_type_terms: false,
             type_parameters,
             type_parameter_constraints: Vec::new(),
+            enclosing_type_parameters: Vec::new(),
+            declaration_type_parameter_bounds: None,
             underlying_type: None,
             value_semantics: None,
             embedded_types: Vec::new(),
@@ -1988,6 +2006,8 @@ fn member_fact(
         parameter_types: &parameter_types,
         parameter_variadics: &[],
         extension_receiver: None,
+        method_type_parameters: &[],
+        type_parameter_bounds: &[],
         return_type: signature
             .as_ref()
             .and_then(|signature| signature.returns.as_ref()),
@@ -3097,6 +3117,46 @@ const PYTHON_VERSION_FILE_NAME: &str = ".python-version";
 const PYPROJECT_FILE_NAME: &str = "pyproject.toml";
 const SETUP_CFG_FILE_NAME: &str = "setup.cfg";
 const SETUP_PY_FILE_NAME: &str = "setup.py";
+/// Every toolchain declaration discovery reads, in the order it reads them.
+/// The reader below and [`is_python_dependency_discovery_input`] share this
+/// list, so a new declaration file cannot be read without also invalidating
+/// carried evidence.
+pub(crate) const PYTHON_TOOLCHAIN_DECLARATION_NAMES: [&str; 4] = [
+    PYTHON_VERSION_FILE_NAME,
+    PYPROJECT_FILE_NAME,
+    SETUP_CFG_FILE_NAME,
+    SETUP_PY_FILE_NAME,
+];
+
+/// Whether Python dependency discovery can read `path`.
+///
+/// Discovery reads exactly two families of workspace files, and nothing else:
+/// the toolchain declarations named by
+/// [`PYTHON_TOOLCHAIN_DECLARATION_NAMES`], read by literal root-relative name,
+/// and the lock and manifest files
+/// [`is_python_lock_activation_input`](crate::analyzer::python::packaging::is_python_lock_activation_input)
+/// selects plus `pyproject.toml`, enumerated by file name over the whole
+/// workspace file set. Matching by file name at any depth covers both families
+/// with one structural rule.
+///
+/// Every other input is outside this set because no discovery mode reads it,
+/// or because its reads are explicit receipts that a changed inventory cannot
+/// excuse: a requirements include target is read by path with its own read key
+/// and, when one is read at all, discovery reports
+/// `python.lockfile.incomplete_evidence`, which refuses carry; a truncated
+/// selection reports a limit diagnostic, which refuses carry; a configured
+/// environment refuses its external reads outright. Language membership is not
+/// this predicate's concern: it cannot see whether a `.py` path is the first or
+/// the last of its language, so the resolver's
+/// `discovery_membership_languages` names Python and the carry gate compares
+/// both generations' listings.
+pub(crate) fn is_python_dependency_discovery_input(path: &Path) -> bool {
+    crate::analyzer::python::packaging::is_python_lock_activation_input(path)
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| PYTHON_TOOLCHAIN_DECLARATION_NAMES.contains(&name))
+}
 const CPYTHON_TOOLCHAIN_NAME: &str = "cpython";
 /// The released typeshed standard-library pack a declared `cpython` version
 /// selects (authored in `BrokkAi/bifrost-packs`).
@@ -3138,9 +3198,9 @@ const ASSUMED_CPYTHON_VERSION: Version = Version::new(3, 13, 5);
 /// `rust-toolchain.toml` selects the Rust standard-library pack. No
 /// interpreter is discovered or consulted; the declaration files are ordinary
 /// workspace files.
-fn resolve_declared_python_stdlib_dependency(
-    project_root: &Path,
+fn resolve_declared_python_stdlib_dependency_with_reader(
     inputs_considered: &mut usize,
+    read: impl Fn(&str) -> Result<Option<String>, String>,
 ) -> Result<Option<ResolvedDependency>, DependencyPackDiagnostic> {
     // Enumerate even lower-precedence candidates: their creation, deletion or
     // edit must invalidate carried evidence. Read every candidate before
@@ -3150,33 +3210,27 @@ fn resolve_declared_python_stdlib_dependency(
         pyproject_source,
         setup_cfg_source,
         setup_py_source,
-    ] = [
-        PYTHON_VERSION_FILE_NAME,
-        PYPROJECT_FILE_NAME,
-        SETUP_CFG_FILE_NAME,
-        SETUP_PY_FILE_NAME,
-    ]
-    .map(|name| {
-        let path = project_root.join(name);
-        read_bounded_declaration_file(&path, MAX_PYTHON_TOOLCHAIN_DECLARATION_BYTES).map_err(
-            |message| {
-                declaration_diagnostic(
-                    if name == PYTHON_VERSION_FILE_NAME {
-                        "python.toolchain.version_file"
-                    } else {
-                        "python.toolchain.requires_python"
-                    },
-                    &path,
-                    message,
-                )
-            },
-        )
+    ] = PYTHON_TOOLCHAIN_DECLARATION_NAMES.map(|name| {
+        read(name).map_err(|message| {
+            declaration_diagnostic(
+                if name == PYTHON_VERSION_FILE_NAME {
+                    "python.toolchain.version_file"
+                } else {
+                    "python.toolchain.requires_python"
+                },
+                Path::new(name),
+                message,
+            )
+        })
     });
-    let version_file = project_root.join(PYTHON_VERSION_FILE_NAME);
     if let Some(source) = version_source? {
         *inputs_considered += 1;
         let (version, declared) = parse_python_version_file(&source).map_err(|message| {
-            declaration_diagnostic("python.toolchain.version_file", &version_file, message)
+            declaration_diagnostic(
+                "python.toolchain.version_file",
+                Path::new(PYTHON_VERSION_FILE_NAME),
+                message,
+            )
         })?;
         return Ok(Some(declared_python_stdlib_dependency(
             version,
@@ -3184,10 +3238,8 @@ fn resolve_declared_python_stdlib_dependency(
             &declared,
         )));
     }
-    let pyproject = project_root.join(PYPROJECT_FILE_NAME);
     let Some(source) = pyproject_source? else {
         return resolve_setuptools_python_requires(
-            project_root,
             inputs_considered,
             setup_cfg_source,
             setup_py_source,
@@ -3195,18 +3247,25 @@ fn resolve_declared_python_stdlib_dependency(
     };
     *inputs_considered += 1;
     let Some(requirement) = parse_pyproject_requires_python(&source).map_err(|message| {
-        declaration_diagnostic("python.toolchain.requires_python", &pyproject, message)
+        declaration_diagnostic(
+            "python.toolchain.requires_python",
+            Path::new(PYPROJECT_FILE_NAME),
+            message,
+        )
     })?
     else {
         return resolve_setuptools_python_requires(
-            project_root,
             inputs_considered,
             setup_cfg_source,
             setup_py_source,
         );
     };
     let version = requires_python_lower_bound(&requirement).map_err(|message| {
-        declaration_diagnostic("python.toolchain.requires_python", &pyproject, message)
+        declaration_diagnostic(
+            "python.toolchain.requires_python",
+            Path::new(PYPROJECT_FILE_NAME),
+            message,
+        )
     })?;
     Ok(Some(declared_python_stdlib_dependency(
         version,
@@ -3219,17 +3278,19 @@ fn resolve_declared_python_stdlib_dependency(
 /// setuptools itself resolves them: the declarative `setup.cfg` first, then the
 /// `setup.py` keyword.
 fn resolve_setuptools_python_requires(
-    project_root: &Path,
     inputs_considered: &mut usize,
     setup_cfg_source: Result<Option<String>, DependencyPackDiagnostic>,
     setup_py_source: Result<Option<String>, DependencyPackDiagnostic>,
 ) -> Result<Option<ResolvedDependency>, DependencyPackDiagnostic> {
-    let setup_cfg = project_root.join(SETUP_CFG_FILE_NAME);
     if let Some(source) = setup_cfg_source? {
         *inputs_considered += 1;
         if let Some(requirement) = parse_setup_cfg_python_requires(&source) {
             let version = requires_python_lower_bound(&requirement).map_err(|message| {
-                declaration_diagnostic("python.toolchain.requires_python", &setup_cfg, message)
+                declaration_diagnostic(
+                    "python.toolchain.requires_python",
+                    Path::new(SETUP_CFG_FILE_NAME),
+                    message,
+                )
             })?;
             return Ok(Some(declared_python_stdlib_dependency(
                 version,
@@ -3238,7 +3299,6 @@ fn resolve_setuptools_python_requires(
             )));
         }
     }
-    let setup_py = project_root.join(SETUP_PY_FILE_NAME);
     let Some(source) = setup_py_source? else {
         return Ok(None);
     };
@@ -3251,7 +3311,11 @@ fn resolve_setuptools_python_requires(
         return Ok(None);
     };
     let version = requires_python_lower_bound(&requirement).map_err(|message| {
-        declaration_diagnostic("python.toolchain.requires_python", &setup_py, message)
+        declaration_diagnostic(
+            "python.toolchain.requires_python",
+            Path::new(SETUP_PY_FILE_NAME),
+            message,
+        )
     })?;
     Ok(Some(declared_python_stdlib_dependency(
         version,
@@ -3452,6 +3516,7 @@ fn python_stdlib_dependency(
     ResolvedDependency {
         id,
         evidence: SemanticModelActivationEvidence {
+            authored_block: None,
             language: "python".to_owned(),
             ecosystem: "python".to_owned(),
             package: None,
@@ -3477,6 +3542,19 @@ fn python_stdlib_dependency(
     }
 }
 
+#[cfg(test)]
+fn resolve_declared_python_stdlib_dependency(
+    project_root: &Path,
+    inputs_considered: &mut usize,
+) -> Result<Option<ResolvedDependency>, DependencyPackDiagnostic> {
+    resolve_declared_python_stdlib_dependency_with_reader(inputs_considered, |name| {
+        read_bounded_declaration_file(
+            &project_root.join(name),
+            MAX_PYTHON_TOOLCHAIN_DECLARATION_BYTES,
+        )
+    })
+}
+
 /// The discovery outcome for a workspace with no configured Python
 /// environment: the declared-toolchain route (#1869). A Python workspace that
 /// declares nothing resolves the [`ASSUMED_CPYTHON_VERSION`] standard library
@@ -3485,9 +3563,15 @@ fn python_stdlib_dependency(
 fn resolve_declared_python_stdlib_outcome(project: &dyn Project) -> DependencyDiscoveryOutcome {
     let mut outcome = DependencyDiscoveryOutcome::complete(Vec::new());
     let has_python = project.analyzer_languages().contains(&Language::Python);
-    let resolved = match resolve_declared_python_stdlib_dependency(
-        project.root(),
+    let resolved = match resolve_declared_python_stdlib_dependency_with_reader(
         &mut outcome.profile.metadata_inputs_considered,
+        |name| {
+            read_project_bounded_declaration_file(
+                project,
+                Path::new(name),
+                MAX_PYTHON_TOOLCHAIN_DECLARATION_BYTES,
+            )
+        },
     ) {
         Ok(None) if has_python => Ok(Some(assumed_python_stdlib_dependency())),
         resolved => resolved,
@@ -3538,8 +3622,7 @@ fn declaration_refusal_reason(diagnostic: &DependencyPackDiagnostic) -> String {
 /// Resolve configured Python standard-library, bundled-stub, and installed
 /// distribution files without using the interpreter, `sys.path`, `.pth`, or a
 /// package manager. A disabled Python environment intentionally resolves no
-/// environment dependencies; the workspace-declared toolchain route
-/// ([`resolve_declared_python_stdlib_dependency`]) still runs so an installed
+/// environment dependencies; the workspace declaration reader still runs so an installed
 /// standard-library pack can activate by default. An explicitly configured
 /// environment supersedes the declaration: it pins the interpreter exactly
 /// and produces the stdlib pack from the interpreter's own stubs.
@@ -3588,11 +3671,27 @@ pub fn resolve_python_semantic_pack_dependencies(
         return state.cancelled_outcome();
     }
 
-    let standard_library_root =
-        match state.resolve_root(project.root(), &environment.standard_library_root, "stdlib") {
-            Some(root) => root,
-            None => return state.outcome(Vec::new()),
+    let external_path = |path: &Path| {
+        let path = if project.host_external_context().is_some() {
+            path.strip_prefix(project.root()).unwrap_or(path)
+        } else {
+            path
         };
+        resolve_host_external_path(project, path)
+    };
+    let Some(stdlib_path) = external_path(&environment.standard_library_root) else {
+        state.error(
+            "python.external_inputs_unavailable",
+            None,
+            None,
+            "configured Python environment root is unavailable without a host root".to_owned(),
+        );
+        return state.outcome(Vec::new());
+    };
+    let standard_library_root = match state.resolve_root(&stdlib_path, "stdlib") {
+        Some(root) => root,
+        None => return state.outcome(Vec::new()),
+    };
     let standard_library = state.collect_dependency(
         "python:stdlib",
         None,
@@ -3606,7 +3705,16 @@ pub fn resolve_python_semantic_pack_dependencies(
         if state.cancelled(cancellation) {
             return state.cancelled_outcome();
         }
-        let Some(root) = state.resolve_root(project.root(), root, "bundled_stub") else {
+        let Some(path) = external_path(root) else {
+            state.error(
+                "python.external_inputs_unavailable",
+                None,
+                Some(root),
+                "configured bundled stub root is unavailable without a host root".to_owned(),
+            );
+            continue;
+        };
+        let Some(root) = state.resolve_root(&path, "bundled_stub") else {
             continue;
         };
         if let Some(dependency) = state.collect_dependency(
@@ -3623,7 +3731,16 @@ pub fn resolve_python_semantic_pack_dependencies(
         if state.cancelled(cancellation) {
             return state.cancelled_outcome();
         }
-        let Some(root) = state.resolve_root(project.root(), root, "distribution") else {
+        let Some(path) = external_path(root) else {
+            state.error(
+                "python.external_inputs_unavailable",
+                None,
+                Some(root),
+                "configured distribution root is unavailable without a host root".to_owned(),
+            );
+            continue;
+        };
+        let Some(root) = state.resolve_root(&path, "distribution") else {
             continue;
         };
         dependencies.extend(state.collect_distributions(&root, cancellation));
@@ -3709,24 +3826,14 @@ impl<'a> DiscoveryState<'a> {
         }
     }
 
-    fn resolve_root(
-        &mut self,
-        project_root: &Path,
-        configured: &Path,
-        role: &str,
-    ) -> Option<PathBuf> {
-        let path = if configured.is_absolute() {
-            configured.to_path_buf()
-        } else {
-            project_root.join(configured)
-        };
+    fn resolve_root(&mut self, path: &Path, role: &str) -> Option<PathBuf> {
         let root = match path.canonicalize() {
             Ok(root) if root.is_dir() => root,
             Ok(_) => {
                 self.error(
                     "python.environment_root",
                     None,
-                    Some(&path),
+                    Some(path),
                     format!("configured {role} root is not a directory"),
                 );
                 return None;
@@ -3735,7 +3842,7 @@ impl<'a> DiscoveryState<'a> {
                 self.error(
                     "python.environment_root",
                     None,
-                    Some(&path),
+                    Some(path),
                     format!("could not inspect configured {role} root: {error}"),
                 );
                 return None;
@@ -4253,6 +4360,7 @@ impl<'a> DiscoveryState<'a> {
         ResolvedDependency {
             id,
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "python".to_owned(),
                 ecosystem: "python".to_owned(),
                 package,
@@ -4391,7 +4499,7 @@ mod tests {
 
     use brokk_bifrost_analysis::analyzer::semantic_model::compile_pack;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_source_set;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_source_set;
     use tempfile::{TempDir, tempdir};
 
     #[test]
@@ -5278,6 +5386,7 @@ from ...escape import Bad
             diagnostic.severity,
             DependencyPackDiagnosticSeverity::Warning
         );
+        assert_eq!(diagnostic.location.as_deref(), Some(".python-version"));
         assert!(diagnostic.message.contains("pypy3.10"), "{diagnostic:#?}");
     }
 

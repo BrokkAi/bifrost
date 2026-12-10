@@ -24,7 +24,6 @@ use brokk_bifrost_core::analyzer::model::ParseCompleteness;
 
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_cpp::identity::cpp_callable_unit_role;
-use brokk_bifrost_cpp_analysis::analyzer::cpp::identity::cpp_header_body_files_are_related;
 
 pub(crate) type DefinitionCandidateKey = (
     String,
@@ -201,6 +200,7 @@ pub enum DefinitionLookupIncompleteReason {
     TimeBudget,
     ResolutionBudget,
     AnalysisFailure,
+    SemanticModelsPending,
     StructureUnavailable,
     NavigationTargets,
 }
@@ -264,6 +264,7 @@ pub(crate) fn definition_lookup_incomplete_reason_for_kind(
         | "partial_import_boundary" => {
             DefinitionLookupIncompleteReason::StructureUnavailable
         }
+        "semantic_models_pending" => DefinitionLookupIncompleteReason::SemanticModelsPending,
         "navigation_targets_truncated" => DefinitionLookupIncompleteReason::NavigationTargets,
         _ => return None,
     })
@@ -377,6 +378,10 @@ pub struct NotFoundInput {
     pub input: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Set when the input is a path in the analyzer-owned namespace (git
+    /// metadata, generated state, store files) rather than an absent one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analyzer_owned: Option<brokk_bifrost_analysis::path_utils::AnalyzerOwnedPathClass>,
 }
 
 pub(crate) const SYMBOL_NOT_FOUND_NOTE: &str =
@@ -400,6 +405,21 @@ pub(crate) fn not_found_input(input: impl Into<String>, note: Option<String>) ->
     NotFoundInput {
         input: input.into(),
         note,
+        analyzer_owned: None,
+    }
+}
+
+/// An input refused because it is analyzer-owned, whether or not it exists.
+pub(crate) fn analyzer_owned_not_found_input(
+    item: &brokk_bifrost_analysis::path_utils::AnalyzerOwnedPathInput,
+) -> NotFoundInput {
+    NotFoundInput {
+        input: item.input.clone(),
+        note: Some(format!(
+            "analyzer-owned {} path; excluded from workspace source",
+            item.class
+        )),
+        analyzer_owned: Some(item.class),
     }
 }
 
@@ -450,6 +470,44 @@ pub(crate) fn path_like_symbol_guidance(
 
 pub(crate) fn file_not_found_input(input: impl Into<String>) -> NotFoundInput {
     not_found_input(input, Some(FILE_NOT_FOUND_NOTE.to_string()))
+}
+
+/// The diagnostic kind of a "ResolvedFileInput::Blocked" outcome: distinct
+/// from `path_not_found`, because a blocked input is not a confident absence.
+pub(crate) fn blocked_input_kind(
+    kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+) -> &'static str {
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    match kind {
+        WorkspacePathKind::Refused => "path_refused",
+        _ => "path_unavailable",
+    }
+}
+
+/// The human-readable reason of a "ResolvedFileInput::Blocked" outcome.
+pub(crate) fn blocked_input_message(
+    input: &str,
+    kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+) -> String {
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    match kind {
+        WorkspacePathKind::Refused => {
+            format!("`{input}` resolves outside the workspace; it was refused")
+        }
+        WorkspacePathKind::Other => format!("`{input}` is not a regular file"),
+        _ => format!("`{input}` is unavailable in the workspace view"),
+    }
+}
+
+/// The `not_found` entry of a "ResolvedFileInput::Blocked" outcome, with
+/// the refusal or uncertainty named rather than flattened to a normal miss.
+pub(crate) fn blocked_not_found_input(
+    input: impl Into<String>,
+    kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+) -> NotFoundInput {
+    let input = input.into();
+    let message = blocked_input_message(&input, kind);
+    not_found_input(input, Some(message))
 }
 
 pub(crate) fn anchor_not_found_input(
@@ -1133,6 +1191,14 @@ pub(crate) enum PathQualifiedSelector<'a> {
         lookup: &'a str,
     },
     AmbiguousPath(AmbiguousPathInput),
+    /// The anchor names a path the workspace refused or cannot certify. It is
+    /// terminal: no shorter separator candidate, basename or directory
+    /// fallback may stand in for it, and the caller reports the reason instead
+    /// of a normal unmatched input.
+    Blocked {
+        input: String,
+        kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+    },
 }
 
 pub(crate) fn exact_codeunit_resolution(
@@ -1393,6 +1459,15 @@ fn resolve_selectable_definition_groups_bounded(
                         "path is ambiguous; retry with one of: {}",
                         item.matches.join(", ")
                     )),
+                )));
+            }
+            PathQualifiedSelector::Blocked {
+                input: anchor,
+                kind,
+            } => {
+                return Ok(SelectableDefinitionGroups::NotFound(not_found_input(
+                    input,
+                    Some(blocked_input_message(&anchor, kind)),
                 )));
             }
         }
@@ -1694,7 +1769,14 @@ pub(crate) fn split_path_qualified_definition_selector<'a>(
                 lookup: name,
             },
             ResolvedFileInput::Ambiguous(item) => PathQualifiedSelector::AmbiguousPath(item),
+            ResolvedFileInput::AnalyzerOwned(_) => continue,
             ResolvedFileInput::NotFound(_) => continue,
+            // A blocked anchor claims the input: do not try another separator
+            // or a shorter dotted guess for a refused or uncertain path; carry
+            // the reason instead of flattening to a normal unmatched input.
+            ResolvedFileInput::Blocked { input, kind } => {
+                return Some(PathQualifiedSelector::Blocked { input, kind });
+            }
         });
     }
 
@@ -1746,7 +1828,15 @@ pub(crate) fn unsupported_path_qualified_scan_symbol(
                 path_match_sample(&item.matches)
             )),
         )),
+        ResolvedFileInput::AnalyzerOwned(_) => None,
         ResolvedFileInput::NotFound(_) => None,
+        ResolvedFileInput::Blocked { kind, .. } => Some(not_found_input(
+            input,
+            Some(format!(
+                "unsupported path::symbol selector; {}",
+                blocked_input_message(path, kind)
+            )),
+        )),
     }
 }
 
@@ -1904,6 +1994,16 @@ impl CppSelectorFacts {
     }
 }
 
+fn cpp_language_support(
+    hook: &str,
+) -> &'static dyn brokk_bifrost_analysis::analyzer::languages::LanguageSupport {
+    brokk_bifrost_analysis::analyzer::languages::language_support_for_hook(
+        brokk_bifrost_core::analyzer::model::Language::Cpp,
+        hook,
+    )
+    .expect("the C++ language support is registered")
+}
+
 fn cpp_selector_definitions_share_identity_evidence(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
@@ -1916,7 +2016,12 @@ fn cpp_selector_definitions_share_identity_evidence(
             && left.signature() == right.signature()
             && matches!(facts.linkage(left), Some(CallableLinkage::External))
             && matches!(facts.linkage(right), Some(CallableLinkage::External))
-            && cpp_header_body_files_are_related(analyzer, token, left.source(), right.source()))
+            && cpp_language_support("header_body_files_are_related").header_body_files_are_related(
+                analyzer,
+                token,
+                left.source(),
+                right.source(),
+            ))
 }
 
 fn cpp_callable_family_selectors(
@@ -2317,7 +2422,12 @@ pub(crate) fn invalid_file_anchored_selector_guidance(
     }
     let file = match WorkspaceFileResolver::for_analyzer(analyzer).resolve_literal(path) {
         ResolvedFileInput::File(file) => file,
-        ResolvedFileInput::Ambiguous(_) | ResolvedFileInput::NotFound(_) => return None,
+        ResolvedFileInput::Ambiguous(_)
+        | ResolvedFileInput::AnalyzerOwned(_)
+        | ResolvedFileInput::NotFound(_) => return None,
+        ResolvedFileInput::Blocked { input, kind } => {
+            return Some(blocked_input_message(&input, kind));
+        }
     };
     let path = rel_path_string(&file);
     if let Some(shorter) = redundant_filename_selector(&file, selector) {
@@ -2374,7 +2484,7 @@ pub(crate) fn signature_string_selector_name(input: &str) -> Option<&str> {
 }
 
 pub(crate) fn is_symbol_identifier_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+    brokk_bifrost_core::text_utils::is_unicode_identifier_char(ch) || ch == '$'
 }
 
 pub(crate) fn malformed_at_joined_selector(input: &str) -> Option<(&str, &str)> {
@@ -2407,7 +2517,14 @@ pub(crate) fn dotted_file_symbol_selector<'a>(
             ResolvedFileInput::Ambiguous(item) => {
                 return Some(PathQualifiedSelector::AmbiguousPath(item));
             }
+            ResolvedFileInput::AnalyzerOwned(_) => {}
             ResolvedFileInput::NotFound(_) => {}
+            // A blocked candidate claims the input: do not keep shortening
+            // the dotted guess for a refused or uncertain path; carry the
+            // reason instead of flattening to a normal unmatched input.
+            ResolvedFileInput::Blocked { input, kind } => {
+                return Some(PathQualifiedSelector::Blocked { input, kind });
+            }
         }
     }
     None

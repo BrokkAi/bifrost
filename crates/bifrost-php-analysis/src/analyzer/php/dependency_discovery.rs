@@ -19,13 +19,15 @@ use brokk_bifrost_analysis::analyzer::dependency_support::dependency_diagnostic 
 
 use brokk_bifrost_analysis::analyzer::dependency_support::dependency_provenance_entry as provenance_entry;
 
-use brokk_bifrost_analysis::analyzer::dependency_support::read_bounded_declaration_file;
+use brokk_bifrost_analysis::analyzer::dependency_support::read_project_bounded_declaration_file;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::read_evidence_file_with_budget;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::require_non_empty_evidence_field;
 
-use brokk_bifrost_analysis::analyzer::dependency_support::resolve_dependency_path as resolve_path;
+use brokk_bifrost_analysis::analyzer::dependency_support::{
+    WorkspaceLockfileCodes, read_workspace_or_external_lockfile, rebase_evidence_paths,
+};
 
 use semver::Version;
 use serde::Deserialize;
@@ -103,40 +105,38 @@ pub fn resolve_php_semantic_pack_dependencies(
     // whether or not a host configured Composer evidence. A workspace that
     // declares no PHP version resolves nothing here and stays complete, but it
     // records that it selects no builtin declaration pack, and why (#3464).
-    let runtime_expectation = match resolve_declared_php_runtime_dependency(
-        project.root(),
-        &mut metadata_inputs_considered,
-    ) {
-        Ok(Some(runtime)) => {
-            let expectation = StandardLibraryPackExpectation::declared(
+    let runtime_expectation =
+        match resolve_declared_php_runtime_dependency(project, &mut metadata_inputs_considered) {
+            Ok(Some(runtime)) => {
+                let expectation = StandardLibraryPackExpectation::declared(
+                    Language::Php,
+                    PHP_BUILTIN_PACK_ID,
+                    vec![runtime.id.clone()],
+                );
+                dependencies.push(runtime);
+                expectation
+            }
+            Ok(None) => StandardLibraryPackExpectation::not_selected(
                 Language::Php,
                 PHP_BUILTIN_PACK_ID,
-                vec![runtime.id.clone()],
-            );
-            dependencies.push(runtime);
-            expectation
-        }
-        Ok(None) => StandardLibraryPackExpectation::not_selected(
-            Language::Php,
-            PHP_BUILTIN_PACK_ID,
-            format!(
-                "the workspace declares no PHP version in {PHP_VERSION_FILE_NAME} or \
+                format!(
+                    "the workspace declares no PHP version in {PHP_VERSION_FILE_NAME} or \
                  {COMPOSER_MANIFEST_FILE_NAME}"
+                ),
             ),
-        ),
-        Err(error) => {
-            let expectation = StandardLibraryPackExpectation::not_selected(
-                Language::Php,
-                PHP_BUILTIN_PACK_ID,
-                match &error.location {
-                    Some(location) => format!("{location}: {}", error.message),
-                    None => error.message.clone(),
-                },
-            );
-            diagnostics.push(error);
-            expectation
-        }
-    };
+            Err(error) => {
+                let expectation = StandardLibraryPackExpectation::not_selected(
+                    Language::Php,
+                    PHP_BUILTIN_PACK_ID,
+                    match &error.location {
+                        Some(location) => format!("{location}: {}", error.message),
+                        None => error.message.clone(),
+                    },
+                );
+                diagnostics.push(error);
+                expectation
+            }
+        };
 
     for configured in &config.dependency_api_evidence {
         if is_cancelled(cancellation) {
@@ -144,9 +144,21 @@ pub fn resolve_php_semantic_pack_dependencies(
             diagnostics.push(cancelled_diagnostic(None));
             break;
         }
-        let evidence = evidence_paths_from_root(project.root(), configured);
+        let evidence = match evidence_paths_from_project(project, configured) {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                diagnostics.push(error);
+                continue;
+            }
+        };
         metadata_inputs_considered = metadata_inputs_considered.saturating_add(1);
-        match resolve_evidence(&evidence, limits, &mut evidence_bytes_read, cancellation) {
+        match resolve_evidence(
+            project,
+            &evidence,
+            limits,
+            &mut evidence_bytes_read,
+            cancellation,
+        ) {
             Ok(mut resolved) => {
                 metadata_inputs_considered =
                     metadata_inputs_considered.saturating_add(resolved.len());
@@ -202,6 +214,7 @@ pub fn resolve_php_semantic_pack_dependencies(
 }
 
 fn resolve_evidence(
+    project: &dyn Project,
     evidence: &PhpDependencyApiEvidence,
     limits: &DependencyPackLimits,
     evidence_bytes_read: &mut u64,
@@ -223,25 +236,24 @@ fn resolve_evidence(
         ));
     }
 
-    let lockfile = read_evidence_file_with_budget(
-        "Composer",
+    let (lockfile_bytes, lockfile_sha256) = read_configured_lockfile(
+        project,
         &evidence.lockfile_path,
         limits,
         evidence_bytes_read,
         cancellation,
     )?;
-    if lockfile.sha256() != evidence.lockfile_sha256 {
+    if lockfile_sha256 != evidence.lockfile_sha256 {
         return Err(diagnostic(
             "composer.evidence.lockfile_digest_mismatch",
             Some(&evidence.lockfile_path),
             format!(
                 "composer.lock digest {} does not match configured digest {}",
-                lockfile.sha256(),
-                evidence.lockfile_sha256
+                lockfile_sha256, evidence.lockfile_sha256
             ),
         ));
     }
-    let locked: ComposerLockfile = serde_json::from_slice(lockfile.bytes()).map_err(|error| {
+    let locked: ComposerLockfile = serde_json::from_slice(&lockfile_bytes).map_err(|error| {
         diagnostic(
             "composer.evidence.lockfile_decode",
             Some(&evidence.lockfile_path),
@@ -311,6 +323,7 @@ fn resolve_evidence(
                 package.reference().unwrap_or("none")
             ),
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "php".to_owned(),
                 ecosystem: "composer".to_owned(),
                 package: Some(CatalogCoordinate {
@@ -719,19 +732,42 @@ fn canonical_approved_roots(
     Ok(roots)
 }
 
-fn evidence_paths_from_root(
-    root: &Path,
+fn read_configured_lockfile(
+    project: &dyn Project,
+    path: &Path,
+    limits: &DependencyPackLimits,
+    used: &mut u64,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(Vec<u8>, String), DependencyPackDiagnostic> {
+    read_workspace_or_external_lockfile(
+        project,
+        path,
+        limits,
+        used,
+        cancellation,
+        &WorkspaceLockfileCodes {
+            ecosystem: "Composer",
+            path_escapes: "php.evidence.lockfile_path",
+            read: "php.evidence.lockfile_read",
+            cancelled: "composer.evidence.cancelled",
+        },
+        |used| read_evidence_file_with_budget("Composer", path, limits, used, cancellation),
+    )
+}
+
+fn evidence_paths_from_project(
+    project: &dyn Project,
     evidence: &PhpDependencyApiEvidence,
-) -> PhpDependencyApiEvidence {
-    let mut resolved = evidence.clone();
-    resolved.lockfile_path = resolve_path(root, &resolved.lockfile_path);
-    resolved.installed_json_path = resolved
-        .installed_json_path
-        .map(|path| resolve_path(root, &path));
-    for vendor_root in &mut resolved.approved_vendor_roots {
-        *vendor_root = resolve_path(root, vendor_root);
+) -> Result<PhpDependencyApiEvidence, DependencyPackDiagnostic> {
+    fn paths(evidence: &mut PhpDependencyApiEvidence) -> (&mut PathBuf, Vec<&mut PathBuf>) {
+        let others = evidence
+            .installed_json_path
+            .iter_mut()
+            .chain(evidence.approved_vendor_roots.iter_mut())
+            .collect();
+        (&mut evidence.lockfile_path, others)
     }
-    resolved
+    rebase_evidence_paths(project, evidence, "php.external_inputs_unavailable", paths)
 }
 
 fn sort_and_dedup(files: &mut Vec<PathBuf>) {
@@ -864,15 +900,21 @@ const MAX_PHP_TOOLCHAIN_DECLARATION_BYTES: u64 = 256 * 1024;
 /// than a guessed pin: guessing would let a pack prove a name absent for an
 /// interpreter the workspace actually supports.
 fn resolve_declared_php_runtime_dependency(
-    project_root: &Path,
+    project: &dyn Project,
     inputs_considered: &mut usize,
 ) -> Result<Option<ResolvedDependency>, DependencyPackDiagnostic> {
-    let version_file = project_root.join(PHP_VERSION_FILE_NAME);
-    if let Some(source) =
-        read_bounded_declaration_file(&version_file, MAX_PHP_TOOLCHAIN_DECLARATION_BYTES).map_err(
-            |message| declaration_diagnostic("php.toolchain.version_file", &version_file, message),
-        )?
-    {
+    if let Some(source) = read_project_bounded_declaration_file(
+        project,
+        Path::new(PHP_VERSION_FILE_NAME),
+        MAX_PHP_TOOLCHAIN_DECLARATION_BYTES,
+    )
+    .map_err(|message| {
+        declaration_diagnostic(
+            "php.toolchain.version_file",
+            Path::new(PHP_VERSION_FILE_NAME),
+            message,
+        )
+    })? {
         *inputs_considered += 1;
         let declared = source
             .lines()
@@ -881,14 +923,14 @@ fn resolve_declared_php_runtime_dependency(
             .ok_or_else(|| {
                 declaration_diagnostic(
                     "php.toolchain.version_file",
-                    &version_file,
+                    Path::new(PHP_VERSION_FILE_NAME),
                     "`.php-version` declares no version line".to_owned(),
                 )
             })?;
         let version = parse_exact_php_version(declared).ok_or_else(|| {
             declaration_diagnostic(
                 "php.toolchain.version_file",
-                &version_file,
+                Path::new(PHP_VERSION_FILE_NAME),
                 format!(
                     "`.php-version` declaration {declared:?} is not an exact PHP version \
                      (expected MAJOR.MINOR or MAJOR.MINOR.PATCH)"
@@ -902,12 +944,18 @@ fn resolve_declared_php_runtime_dependency(
         )));
     }
 
-    let manifest_path = project_root.join(COMPOSER_MANIFEST_FILE_NAME);
-    let Some(source) =
-        read_bounded_declaration_file(&manifest_path, MAX_PHP_TOOLCHAIN_DECLARATION_BYTES)
-            .map_err(|message| {
-                declaration_diagnostic("php.toolchain.composer_manifest", &manifest_path, message)
-            })?
+    let Some(source) = read_project_bounded_declaration_file(
+        project,
+        Path::new(COMPOSER_MANIFEST_FILE_NAME),
+        MAX_PHP_TOOLCHAIN_DECLARATION_BYTES,
+    )
+    .map_err(|message| {
+        declaration_diagnostic(
+            "php.toolchain.composer_manifest",
+            Path::new(COMPOSER_MANIFEST_FILE_NAME),
+            message,
+        )
+    })?
     else {
         return Ok(None);
     };
@@ -915,7 +963,7 @@ fn resolve_declared_php_runtime_dependency(
     let manifest: ComposerManifest = serde_json::from_str(&source).map_err(|error| {
         declaration_diagnostic(
             "php.toolchain.composer_manifest",
-            &manifest_path,
+            Path::new(COMPOSER_MANIFEST_FILE_NAME),
             format!("could not decode composer.json: {error}"),
         )
     })?;
@@ -931,7 +979,7 @@ fn resolve_declared_php_runtime_dependency(
         let version = parse_exact_php_version(platform).ok_or_else(|| {
             declaration_diagnostic(
                 "php.toolchain.platform",
-                &manifest_path,
+                Path::new(COMPOSER_MANIFEST_FILE_NAME),
                 format!(
                     "composer.json config.platform.php {platform:?} is not an exact PHP version"
                 ),
@@ -951,7 +999,11 @@ fn resolve_declared_php_runtime_dependency(
         return Ok(None);
     };
     let version = php_constraint_lower_bound(requirement).map_err(|message| {
-        declaration_diagnostic("php.toolchain.require", &manifest_path, message)
+        declaration_diagnostic(
+            "php.toolchain.require",
+            Path::new(COMPOSER_MANIFEST_FILE_NAME),
+            message,
+        )
     })?;
     Ok(Some(declared_php_runtime_dependency(
         version,
@@ -1083,6 +1135,7 @@ pub(crate) fn declared_php_runtime_dependency(
     ResolvedDependency {
         id: format!("php:runtime:declared:php:{version}"),
         evidence: SemanticModelActivationEvidence {
+            authored_block: None,
             language: "php".to_owned(),
             ecosystem: PHP_RUNTIME_ECOSYSTEM.to_owned(),
             package: None,
@@ -1253,6 +1306,10 @@ mod declared_runtime_tests {
             "{:#?}",
             outcome.diagnostics
         );
+        assert_eq!(
+            outcome.diagnostics[0].location.as_deref(),
+            Some("composer.json")
+        );
 
         let version_file = discover(&[(".php-version", "nightly\n")]);
         assert_eq!(
@@ -1264,6 +1321,10 @@ mod declared_runtime_tests {
             vec!["php.toolchain.version_file"],
             "{:#?}",
             version_file.diagnostics
+        );
+        assert_eq!(
+            version_file.diagnostics[0].location.as_deref(),
+            Some(".php-version")
         );
     }
 

@@ -8,9 +8,9 @@
 
 use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelNamespace;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::conditional_special_form_semantics;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::conditional_special_form_semantics;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::narrowing_annotation;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::narrowing_annotation;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -62,13 +62,13 @@ use brokk_bifrost_analysis::analyzer::semantic::{
     ProcedureHandle, SemanticCallSite, SourceMappingKind, ValueId,
 };
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiConditionalTypeOutcome;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiConditionalTypeOutcome;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiConditionalTypeSemantics;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiConditionalTypeSemantics;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiConditionalTypeSubject;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiConditionalTypeSubject;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiTypeExpression;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiTypeExpression;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelArgumentBinding;
 
@@ -720,15 +720,38 @@ fn predicate_target_symbol<'target>(
         _ => return None,
     };
     let records = match id {
-        Some(id) => overlay
-            .symbols_with_id_in_family(id, "python")
-            .records
-            .into_iter()
-            .filter(|symbol| {
-                symbol.provenance.pack_id == callable.provenance.pack_id
-                    && symbol.provenance.pack_digest == callable.provenance.pack_digest
-            })
-            .collect::<Vec<_>>(),
+        Some(id) => {
+            let active = overlay.active_models()?;
+            let reference = brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelSymbolRef {
+                symbol_id: id.to_owned(),
+                provider: brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelProvider::from(&callable.provenance),
+            };
+            let cancellation =
+                brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation()
+                    .unwrap_or_default();
+            let brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelRefMapping::Mapped(
+                reference,
+            ) = overlay
+                .model_canonical_ref(
+                    &reference,
+                    &active.model_provider_selection(),
+                    &cancellation,
+                )
+                .ok()?
+            else {
+                return None;
+            };
+            overlay
+                .symbols_with_id_in_family(&reference.symbol_id, "python")
+                .records
+                .into_iter()
+                .filter(|symbol| {
+                    brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelProvider::from(
+                        &symbol.provenance,
+                    ) == reference.provider
+                })
+                .collect::<Vec<_>>()
+        }
         None => overlay
             .symbols_named_in_family(name?, "python", SemanticModelNamespace::Unknown)
             .records

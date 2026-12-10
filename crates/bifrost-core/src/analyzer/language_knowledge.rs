@@ -69,6 +69,33 @@ pub enum ScalarObjectFieldKind {
     String,
 }
 
+/// How an unexpanded item generator relates to an existing binding's scope.
+///
+/// Rust rejects a duplicate item name in one scope (E0255) only against an
+/// authored item or a named import; an item outranks a glob import of the same
+/// scope, so a generated item can displace a glob. A generator capability
+/// therefore does not mean "existing bindings cannot be shadowed": it leaves
+/// the generator's missing names and potentially generated members open, and
+/// only an authored or named-import binding the generator's own scope declares
+/// discharges that doubt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneratedItemBindingScope {
+    /// The language has no unexpanded item generators.
+    NoGenerator,
+    /// An unexpanded item generator can duplicate an authored or named-import
+    /// binding in its own scope only; a same-scope glob binding and a binding
+    /// in an enclosing scope remain shadowable.
+    OwnScopeOnly,
+}
+
+impl GeneratedItemBindingScope {
+    /// Whether this language lowers unexpanded item generators as open
+    /// surfaces that keep their missing names and members incomplete.
+    pub const fn has_generators(self) -> bool {
+        !matches!(self, Self::NoGenerator)
+    }
+}
+
 /// Language syntax and rules independent of query-time engine state.
 /// What an unmarked member store (one whose lowering states no value-copy
 /// mode) means for a read that continues through the stored cell.
@@ -90,6 +117,27 @@ pub enum UnmarkedMemberStores {
 }
 
 pub trait LanguageKnowledge: Send + Sync {
+    /// A final positional spread passes its value as the variadic parameter.
+    fn final_spread_is_variadic_value(&self) -> bool {
+        false
+    }
+
+    /// Whether a sole positional call-result argument may supply multiple
+    /// runtime arguments. The caller must establish the call-result shape.
+    fn sole_call_argument_expands_results(&self) -> bool {
+        false
+    }
+
+    /// Bounded runtime syntax extraction for one source tree.
+    fn runtime_reads(
+        &self,
+        _root: tree_sitter::Node<'_>,
+        _source: &str,
+        _max_facts: usize,
+    ) -> Option<RuntimeReadFacts> {
+        None
+    }
+
     /// Whether a field with this structured scalar value kind cannot carry a
     /// reference into a copied object of this language.
     fn scalar_object_field_is_copy(&self, _kind: ScalarObjectFieldKind) -> bool {
@@ -268,6 +316,26 @@ pub trait LanguageKnowledge: Send + Sync {
         false
     }
 
+    /// An exact element read of a container this procedure created as a local
+    /// builtin literal, and never let escape, names one element cell. The
+    /// shared flow proof then omits the container-wide base-value relation, the
+    /// keyed container endpoint and the indexed container endpoint for that
+    /// read. The proof itself is language-neutral; this hook only says the
+    /// language's builtin container literals have that exact cell model.
+    fn fresh_exact_container_reads_carry_no_container_flow(&self) -> bool {
+        false
+    }
+
+    /// A named member read is a keyed read of the base object's own data, so
+    /// the read carries whatever taint the base value carries. JavaScript's
+    /// `o.x` is the property lookup `o["x"]`: the object is the container and
+    /// the member is one of its keyed elements, whether or not a declaration
+    /// for the member resolves. Like the keyed-property rule above, this
+    /// supplies container taint to the read without proving runtime behavior.
+    fn named_member_reads_carry_base_taint(&self) -> bool {
+        false
+    }
+
     /// How a store into a field, element or property whose lowering states no
     /// value-copy mode is treated when a read continues through the stored
     /// cell; see [`UnmarkedMemberStores`]. The default is `Opaque`. Go is
@@ -287,10 +355,12 @@ pub trait LanguageKnowledge: Send + Sync {
         None
     }
 
-    /// Unexpanded item generators preserve existing authored/imported bindings.
-    /// Their missing names and potentially generated members remain open.
-    fn generated_items_cannot_shadow_bindings(&self) -> bool {
-        false
+    /// How an unexpanded item generator relates to an existing binding's
+    /// scope. Their missing names and potentially generated members remain
+    /// open; only an authored or named-import binding the generator's own scope
+    /// declares discharges them, because an item outranks a same-scope glob.
+    fn generated_item_binding_scope(&self) -> GeneratedItemBindingScope {
+        GeneratedItemBindingScope::NoGenerator
     }
 
     /// The module represented by the file itself, when this language has one.
@@ -373,6 +443,16 @@ pub trait LanguageKnowledge: Send + Sync {
     /// [`Self::display_symbol_name`] removes, applied to a single identifier.
     fn source_identifier<'s>(&self, identifier: &'s str) -> &'s str {
         identifier
+    }
+
+    /// Decode the source spelling of a tree-selected identifier token.
+    fn canonical_identifier<'s>(&self, spelling: &'s str) -> &'s str {
+        spelling
+    }
+
+    /// Additional reserved names not represented as anonymous grammar tokens.
+    fn reserved_rename_identifier(&self, _name: &str) -> bool {
+        false
     }
 
     /// An additional spelling of one symbol-path segment that a query may reasonably use.
@@ -528,4 +608,92 @@ pub trait LanguageKnowledge: Send + Sync {
     /// future one can be analyzable without shipping highlights instead of returning an
     /// empty query that silently produces no captures.
     fn highlight_query(&self) -> Option<&'static str>;
+}
+
+/// Synthetic Go model owner segment.
+pub const GO_MODULE_SCOPE_SEGMENT: &str = "_module_";
+/// Decode a Go model qualified type name into its import path and simple name.
+/// This is a value in an external data format, not source text: no AST or
+/// analyzer structure carries its package. Go type names cannot contain '.',
+/// so the last '.' separates the package from the simple name, including in
+/// names such as `gopkg.in/yaml.v3.Node`. This inverts the producer's
+/// `format!("{package}.{name}")` in `resolve_nominal`.
+pub fn go_model_type_name_parts(name: &str) -> Option<(&str, &str)> {
+    let (package, simple) = name.rsplit_once('.')?;
+    if package.is_empty() || simple.is_empty() {
+        return None;
+    }
+    debug_assert_eq!(format!("{package}.{simple}"), name);
+    Some((package, simple))
+}
+
+/// Package owning a model declaration; module records name the import path,
+/// while synthetic module-scope owners carry the producer's scope suffix.
+pub fn go_model_owner_package(name: &str, is_module: bool) -> Option<&str> {
+    let parts = go_model_type_name_parts(name);
+    if let Some((package, GO_MODULE_SCOPE_SEGMENT)) = parts {
+        return Some(package);
+    }
+    if is_module {
+        Some(name)
+    } else {
+        parts.map(|(package, _)| package)
+    }
+}
+
+/// Language-neutral runtime extraction evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeAccessKey {
+    Property(String),
+    Index(u128),
+    Dynamic,
+    Unsupported,
+}
+
+/// Language-neutral runtime extraction evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeRootResolution {
+    UnboundGlobal,
+    ImportedModule,
+    ProvenGlobalAlias,
+    LexicallyBound,
+    Unknown,
+}
+
+/// Language-neutral runtime extraction evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeMutationEvidence {
+    NoKnownWrite,
+    KnownWrite,
+    KnownWriteAndUnknownEffects,
+    UnknownEffects,
+}
+
+/// Language-neutral runtime extraction evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeAccessorCoverage {
+    NoKnownAccessorEffects,
+    UnknownAccessorEffects,
+}
+
+/// One keyed runtime read and its source evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeRead {
+    pub root_name: String,
+    pub container: String,
+    pub access: RuntimeAccessKey,
+    pub range: Range,
+    pub container_range: Range,
+    pub candidate_anchor: Range,
+    pub lexical_resolution: RuntimeRootResolution,
+    pub mutation: RuntimeMutationEvidence,
+    pub accessor: RuntimeAccessorCoverage,
+}
+/// Results of a bounded extraction, including canonical written roots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeReadFacts {
+    pub reads: Vec<RuntimeRead>,
+    pub writes: Vec<String>,
+    pub visited_nodes: usize,
+    pub complete: bool,
 }

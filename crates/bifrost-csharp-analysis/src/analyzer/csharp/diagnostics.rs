@@ -7,7 +7,7 @@
 //! what the workspace's compiled references prove about a name.
 //!
 //! Every read below is a *peek*. [`CSharpAnalyzer::retained_external_index`]
-//! is `OnceLock::get`, never `get_or_init`, because
+//! only peeks at a retained cell, because
 //! `CSharpExternalDeclarationIndex::build_for_project` walks the project for
 //! `project.assets.json` files and decodes assembly metadata, and #1615 forbids
 //! that work inside a diagnostic request. An index no earlier resolution or
@@ -21,7 +21,7 @@
 use std::sync::{Arc, OnceLock};
 
 use brokk_bifrost_analysis::analyzer::semantic_model::CatalogError;
-use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryEvidence;
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyBoundaryEvidence;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
 
@@ -109,7 +109,11 @@ pub(crate) fn collect_csharp_semantic_diagnostics(
         );
         return report;
     }
-    let parse = match csharp.inner.path_parse_for_source(file, source) {
+    let oid = snapshot.as_ref().expect("matching source snapshot").1.oid();
+    let parse = match csharp
+        .inner
+        .path_parse_for_source_with_oid(file, source, Some(oid))
+    {
         Ok(parse) => parse,
         Err(error) => {
             let mut report = SemanticDiagnosticReport::new();
@@ -157,10 +161,10 @@ pub(crate) fn collect_csharp_semantic_diagnostics(
 struct RetainedCSharpExternal<'a> {
     analyzer: &'a dyn IAnalyzer,
     csharp: &'a CSharpAnalyzer,
-    index: Option<&'a CSharpExternalDeclarationIndex>,
+    index: Option<Arc<CSharpExternalDeclarationIndex>>,
     overlay: Option<Arc<SemanticModelOverlay>>,
     forward_sources_complete: OnceLock<Result<(), SemanticDiagnosticIncompleteReason>>,
-    evidence: Option<Arc<DependencyDiscoveryEvidence>>,
+    evidence: Option<DependencyBoundaryEvidence>,
 }
 
 /// Constructed only after the complete retained index and readable forward
@@ -175,7 +179,7 @@ impl RetainedCSharpExternal<'_> {
     /// `Truncated`, and a complete discovery whose artifacts nothing has
     /// indexed yet is `ExternalDeclaredUnindexed`.
     fn unbuilt_reason(&self) -> SemanticDiagnosticIncompleteReason {
-        dependency_discovery_incomplete_reasons(self.evidence.as_deref())
+        dependency_discovery_incomplete_reasons(self.evidence.as_ref())
             .pop()
             .unwrap_or(
                 SemanticDiagnosticIncompleteReason::MissingDependencyDiscovery {
@@ -190,7 +194,7 @@ impl RetainedCSharpExternal<'_> {
         if let Some(reason) = self.unreadable() {
             return Err(reason);
         }
-        let index = self.index.expect("readable index was built");
+        let index = self.index.as_deref().expect("readable index was built");
         let detail = match forwards {
             Ok(Some(reasons)) if reasons.is_empty() => {
                 // The cell answers from the overlay this call obtained, whose
@@ -252,7 +256,7 @@ impl RetainedCSharpExternal<'_> {
 
 impl CSharpExternalEvidence for RetainedCSharpExternal<'_> {
     fn unreadable(&self) -> Option<SemanticDiagnosticIncompleteReason> {
-        let Some(index) = self.index else {
+        let Some(index) = self.index.as_deref() else {
             return Some(self.unbuilt_reason());
         };
         if index.is_complete() {
@@ -274,12 +278,15 @@ impl CSharpExternalEvidence for RetainedCSharpExternal<'_> {
     }
 
     fn surface_is_known(&self) -> bool {
-        self.index.is_some_and(|index| index.proves_absence())
+        self.index
+            .as_deref()
+            .is_some_and(|index| index.proves_absence())
     }
 
     fn declares_namespace(&self, namespace: &str) -> CSharpExternalNamespace {
         if self
             .index
+            .as_deref()
             .is_some_and(|index| index.declares_namespace(namespace))
         {
             return CSharpExternalNamespace::Declared;
@@ -311,7 +318,7 @@ impl CSharpExternalEvidence for RetainedCSharpExternal<'_> {
     fn resolve_type(&self, file: &ProjectFile, identity: &str) -> CSharpExternalTypes {
         let scope = AnalyzerQueryScope::new(self.csharp);
         let token = scope.token();
-        let Some(index) = self.index else {
+        let Some(index) = self.index.as_deref() else {
             return CSharpExternalTypes::Unknown(self.unbuilt_reason());
         };
         // The same four inputs `CSharpAnalyzer::external_type_candidates`
@@ -358,7 +365,7 @@ impl CSharpExternalEvidence for RetainedCSharpExternal<'_> {
     }
 
     fn resolve_member(&self, owner_fqn: &str, member: &str) -> CSharpMemberSurface {
-        let Some(index) = self.index else {
+        let Some(index) = self.index.as_deref() else {
             return CSharpMemberSurface::IncompleteOwner {
                 detail: "the C# assembly index is not built".to_string(),
             };
@@ -396,6 +403,7 @@ impl CSharpExternalEvidence for RetainedCSharpExternal<'_> {
 
     fn could_supply_extension_method(&self, namespaces: &[String], name: &str) -> bool {
         self.index
+            .as_deref()
             .is_some_and(|index| index.declares_static_method_in(namespaces, name))
     }
 }

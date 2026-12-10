@@ -102,7 +102,11 @@ fn report_decision_coverage(
     let (code, message) = if !unsupported.is_empty() {
         (
             CodeQueryDiagnosticCode::SemanticCapabilityUnsupported,
-            format!("{path}: semantic capabilities {unsupported:?} are unsupported"),
+            brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!("{path}: semantic capabilities {unsupported:?} are unsupported"),
+                format_args!("{path}: semantic capabilities are unsupported"),
+                unsupported.iter(),
+            ),
         )
     } else {
         let covered: HashSet<_> = facts
@@ -195,6 +199,11 @@ fn report_decision_coverage(
             ),
         )
     };
+    // Guard rows are indexed by this procedure's own control-flow facts.
+    let _proof = super::GapCapture::local_diagnostic_proof(
+        code,
+        super::WorkspaceRelativePath::try_from_path(procedure.file().rel_path()).ok(),
+    );
     let mut diagnostic = super::incomplete_diagnostic(
         code,
         Incompleteness::Content,
@@ -211,6 +220,7 @@ fn report_decision_coverage(
     });
     diagnostic.withheld_rows_path = Some(path);
     if !diagnostics.iter().any(|existing| existing == &diagnostic) {
+        diagnostic.record_source_gap_site();
         diagnostics.push(diagnostic);
     }
 }

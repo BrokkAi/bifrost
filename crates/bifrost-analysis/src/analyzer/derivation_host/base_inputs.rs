@@ -2,19 +2,21 @@ use brokk_bifrost_semantic::analyzer::semantic::derivation::BaseInputs;
 use brokk_bifrost_semantic::analyzer::semantic::read_ledger::{
     FactSubject, LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily,
 };
-use brokk_bifrost_store::analyzer::store::reader_binding::ReaderBinding;
+use brokk_bifrost_store_api::reader_binding::ReaderBinding;
 
 use super::authority::AnalyzerAuthority;
 use crate::analyzer::{IAnalyzer, Language};
 
-/// Verify raw head identities and exact selected-source membership. Raw file,
-/// model and overlay reads use the bound analyzer's project view. Source
-/// membership borrows its matching selected frame or a quiet published-main
-/// inventory; it never hydrates missing source to verify an old receipt.
+/// Verify raw head identities and exact selected-source membership. Raw file
+/// and model reads use the bound analyzer's project view. Source membership
+/// borrows its matching selected frame or a quiet published-main inventory;
+/// it never hydrates missing source to verify an old receipt.
 pub struct VerifyHeadIdentityBaseInputs;
 
 /// The read kinds this verifier decides exactly. Every other recorded read is
-/// refused, so an entry that made one recomputes.
+/// refused, so an entry that made one recomputes. In particular retained
+/// dependency-discovery evidence is refused here: its host publication is not
+/// part of the bound reader's base inputs.
 fn verifiable(read: &ReadKey) -> bool {
     matches!(
         read,
@@ -24,8 +26,8 @@ fn verifiable(read: &ReadKey) -> bool {
             | ReadKey::Lookup {
                 kind: LookupKind::WorkspaceFact,
                 question: LookupQuestion::WorkspaceFact {
-                    family: WorkspaceFactFamily::WorkspaceOverlayMembership
-                        | WorkspaceFactFamily::SelectedSourceMembership,
+                    family: WorkspaceFactFamily::SelectedSourceMembership
+                        | WorkspaceFactFamily::WorkspaceMetadata,
                     ..
                 },
                 ..
@@ -35,8 +37,8 @@ fn verifiable(read: &ReadKey) -> bool {
 
 /// Whether `rel_path` still resolves, in `language`, to the blob and parse
 /// variant the recording read. The blob is the live one, as the read recorded
-/// it: the project's file snapshot, so an unsaved overlay's text counts, not
-/// the blob the analyzer indexed. This differs on purpose from
+/// it: the project's file snapshot, so a live edit counts, not the blob the
+/// analyzer indexed. This differs on purpose from
 /// `read_verification`, which prefers the blob the head analyzes for a path
 /// in its diff set: a kept call-site entry is reused within a warm process
 /// against whatever text the request now sees, so the live snapshot decides.
@@ -48,7 +50,10 @@ fn file_unchanged(
     parse_variant: brokk_bifrost_core::gitblob::ParseVariant,
 ) -> bool {
     brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
-        let project = analyzer.project();
+        if analyzer.selected_path_evidence_denied(language, std::path::Path::new(rel_path)) {
+            return false;
+        }
+        let project = analyzer.project_for_language(language);
         let Some(file) = project.file_by_rel_path(std::path::Path::new(rel_path)) else {
             return false;
         };
@@ -60,6 +65,30 @@ fn file_unchanged(
     })
 }
 
+/// Whether an untagged `file`/`path_absent` receipt for a native manifest path
+/// cannot be proved against the head's authority.
+///
+/// A project whose build authority is a full provider different from its
+/// selected view recorded such a path through the provider and verified it
+/// through the selection before #16984. Nothing in the untagged key says which
+/// view answered, and the two can disagree (a manifest outside `--sources`),
+/// so the receipt is treated as changed and its entry recomputes. A project
+/// whose build authority is its own selected view is unambiguous and keeps the
+/// old verdict.
+pub fn untagged_metadata_receipt_is_ambiguous(
+    analyzer: &dyn IAnalyzer,
+    language: Language,
+    rel_path: &str,
+) -> bool {
+    matches!(
+        analyzer.project().build_authority(),
+        brokk_bifrost_core::analyzer::project::ProjectBuildAuthority::Full { .. }
+    ) && crate::analyzer::store::workspace_inputs::WorkspaceConfigurationInput::is_native_input(
+        language,
+        std::path::Path::new(rel_path),
+    )
+}
+
 impl BaseInputs<ReaderBinding, AnalyzerAuthority> for VerifyHeadIdentityBaseInputs {
     fn unchanged(
         &self,
@@ -69,10 +98,6 @@ impl BaseInputs<ReaderBinding, AnalyzerAuthority> for VerifyHeadIdentityBaseInpu
         _: &AnalyzerAuthority,
     ) -> bool {
         match read {
-            // A request can pin its model snapshot and its overlay apart, and
-            // either one may carry the model set a compute read. The read
-            // verifies only while both name the recorded set, so a snapshot
-            // pinned without an overlay (or the reverse) fails closed.
             ReadKey::Models(recorded) => super::with_current_analyzer(|analyzer| {
                 crate::analyzer::i_analyzer::current_model_set_read_digest(analyzer)
                     == Some(*recorded)
@@ -83,14 +108,23 @@ impl BaseInputs<ReaderBinding, AnalyzerAuthority> for VerifyHeadIdentityBaseInpu
                 blob,
                 parse_variant,
             } => super::with_current_analyzer(|analyzer| {
-                file_unchanged(analyzer, *language, rel_path, *blob, *parse_variant)
+                !untagged_metadata_receipt_is_ambiguous(analyzer, *language, rel_path)
+                    && file_unchanged(analyzer, *language, rel_path, *blob, *parse_variant)
             }),
-            ReadKey::PathAbsent { rel_path, .. } => super::with_current_analyzer(|analyzer| {
-                analyzer
-                    .project()
-                    .file_by_rel_path(std::path::Path::new(rel_path.as_ref()))
-                    .is_none()
-            }),
+            ReadKey::PathAbsent { language, rel_path } => {
+                super::with_current_analyzer(|analyzer| {
+                    // No memo: this verifier has no pass to scope one to, so
+                    // every receipt pays for its own probes.
+                    crate::analyzer::read_verification::prove_path_absent(
+                        analyzer,
+                        *language,
+                        rel_path,
+                        || None,
+                        None,
+                    )
+                    .is_ok()
+                })
+            }
             ReadKey::Lookup {
                 kind: LookupKind::WorkspaceFact,
                 question:
@@ -105,29 +139,67 @@ impl BaseInputs<ReaderBinding, AnalyzerAuthority> for VerifyHeadIdentityBaseInpu
                     .and_then(|support| support.replay(analyzer, rel_path))
                     == Some(*digest)
             }),
-            // The same answers read_verification replays for overlay membership.
             ReadKey::Lookup {
                 kind: LookupKind::WorkspaceFact,
                 question:
                     LookupQuestion::WorkspaceFact {
-                        family: WorkspaceFactFamily::WorkspaceOverlayMembership,
-                        language: Language::None,
-                        subject,
+                        family: WorkspaceFactFamily::WorkspaceMetadata,
+                        language,
+                        subject: FactSubject::File { rel_path },
                     },
                 digest,
-            } => super::with_current_analyzer(|analyzer| match subject {
-                FactSubject::Whole => {
-                    crate::analyzer::workspace_authority::workspace_overlay_set_answer(
-                        analyzer.project(),
-                    ) == *digest
-                }
-                FactSubject::File { rel_path } => {
-                    crate::analyzer::workspace_authority::workspace_overlay_membership_answer(
-                        analyzer.project(),
-                        rel_path,
-                    ) == *digest
-                }
-                _ => false,
+            } => super::with_current_analyzer(|analyzer| {
+                crate::analyzer::workspace_authority::metadata_path_digest(
+                    analyzer, *language, rel_path,
+                ) == Some(*digest)
+            }),
+            ReadKey::Lookup {
+                kind: LookupKind::WorkspaceFact,
+                question:
+                    LookupQuestion::WorkspaceFact {
+                        family: WorkspaceFactFamily::SelectedDependencyEvidence,
+                        language,
+                        subject: FactSubject::Whole,
+                    },
+                digest,
+            } => super::with_current_analyzer(|analyzer| {
+                let Some(snapshots) = analyzer.request_workspace_snapshots_for_reads() else {
+                    return false;
+                };
+                super::try_with_bound_inventory(|inventory| {
+                    if !inventory.languages().is_ok_and(|languages| {
+                        languages.iter().any(|selected| {
+                            selected.semantic_language() == *language
+                                && snapshots
+                                    .values()
+                                    .any(|snapshot| snapshot == &selected.snapshot_id())
+                        }) && languages.iter().all(|selected| {
+                            snapshots
+                                .values()
+                                .any(|snapshot| snapshot == &selected.snapshot_id())
+                        })
+                    }) || !super::binding_remains_current()
+                    {
+                        return false;
+                    }
+                    let Some(store) = analyzer.analyzer_store_for_reads() else {
+                        return false;
+                    };
+                    if inventory.store_identity()
+                        != std::sync::Arc::as_ptr(store) as *const () as usize
+                    {
+                        return false;
+                    }
+                    let answer = inventory
+                        .selected_dependency_evidence_digest(*language)
+                        .ok()
+                        .flatten();
+                    answer == Some(*digest)
+                        && analyzer.request_workspace_snapshots_for_reads().as_ref()
+                            == Some(&snapshots)
+                        && super::binding_remains_current()
+                })
+                .unwrap_or(false)
             }),
             ReadKey::Index { .. }
             | ReadKey::Lookup { .. }
@@ -140,8 +212,8 @@ impl BaseInputs<ReaderBinding, AnalyzerAuthority> for VerifyHeadIdentityBaseInpu
     }
 
     /// The reads `unchanged` decides from main state alone (the active model
-    /// set, a file's indexed blob, overlay membership) verify here too. Every
-    /// other read is refused, so this never accepts what `unchanged` refuses.
+    /// set, a file's indexed blob) verify here too. Every other read is
+    /// refused, so this never accepts what `unchanged` refuses.
     fn unchanged_without_stage(
         &self,
         read: &ReadKey,

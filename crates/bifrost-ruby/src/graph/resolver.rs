@@ -1,18 +1,27 @@
-use crate::declarations::{RubyFieldScope, extract_name_path};
+use crate::declarations::{RubyFieldScope, RubyNamePath, extract_name_path};
 use crate::graph::RubyGraphSource;
 use crate::graph::syntax::is_declaration_constant;
 use crate::graph_support::RubySource;
 use crate::imports::{is_ruby_autoload_symbol_argument, ruby_symbol_name};
-use crate::mixins::{ruby_forward_mixin_specs, ruby_forward_superclass_targets};
+use crate::mixins::{
+    RubyConstantPath, RubySuperclass, resolve_ruby_constant_path, ruby_forward_mixin_specs,
+    ruby_forward_superclass_targets,
+};
 use brokk_bifrost_core::analyzer::memo_attribution::{
-    MemoAttribution, ReplayingMemo, ReplayingMemoEntry,
+    MemoAttribution, MemoCapability, ReplayingMemo, ReplayingMemoEntry,
 };
 use brokk_bifrost_core::analyzer::model::RubyMethodDispatchMode;
 use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
 use brokk_bifrost_core::analyzer::type_relations::TypeRelationKind;
 use brokk_bifrost_core::analyzer::{BoundedDefinitionLookup, CodeUnit, ProjectFile};
-use brokk_bifrost_core::hash::{HashMap, HashSet};
-use std::cell::RefCell;
+#[cfg(test)]
+use brokk_bifrost_core::hash::HashMap;
+use brokk_bifrost_core::hash::HashSet;
+use brokk_bifrost_core::request_memo::RequestMemo;
+#[cfg(test)]
+use brokk_bifrost_core::retention_budget::RetentionBudget;
+use brokk_bifrost_core::retention_budget::{BudgetedValue, RetainedBytes};
+use std::hash::Hash;
 use std::sync::Arc;
 use tree_sitter::Node;
 
@@ -138,14 +147,102 @@ pub struct ReceiverType {
     pub mode: ReceiverMode,
 }
 
-type ResolutionMemo<K, V, R> = ReplayingMemo<RefCell<HashMap<K, Arc<ReplayingMemoEntry<V, R>>>>>;
+struct MemoEntry<V, R> {
+    entry: Arc<ReplayingMemoEntry<V, R>>,
+    bytes: usize,
+}
+impl<V, R> RetainedBytes for MemoEntry<V, R> {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.bytes)
+    }
+}
+type ResolutionMemo<K, V, R> = ReplayingMemo<RequestMemo<K, MemoEntry<V, R>>>;
+
+/// The region name for one memo and receipt key type. A `RetentionBudget`
+/// pins each region name to one key and value type for the owner's life,
+/// and the memo values carry `MemoAttribution::Key`, so indexes built with
+/// different receipt types against one owner need distinct names. Each
+/// (memo, key type) pair leaks one short string once; the registry index
+/// keeps names unique even when two types share a `type_name`.
+fn memo_region_name<K: 'static>(memo: &'static str) -> &'static str {
+    static NAMES: std::sync::OnceLock<
+        std::sync::Mutex<
+            brokk_bifrost_core::hash::HashMap<(&'static str, std::any::TypeId), &'static str>,
+        >,
+    > = std::sync::OnceLock::new();
+    let mut names = NAMES
+        .get_or_init(Default::default)
+        .lock()
+        .expect("Ruby memo region names poisoned");
+    let index = names.len();
+    names
+        .entry((memo, std::any::TypeId::of::<K>()))
+        .or_insert_with(|| {
+            Box::leak(format!("{memo}:{}#{index}", std::any::type_name::<K>()).into_boxed_str())
+        })
+}
+
+fn read_memo<K, V, A, E>(
+    memo: &ResolutionMemo<K, V, A::Key>,
+    attribution: &MemoCapability<A>,
+    key: &K,
+    build: impl FnOnce() -> Result<V, E>,
+) -> Result<V, E>
+where
+    K: Clone + Eq + Hash + Send + Sync + RetainedBytes + 'static,
+    V: Clone + Send + Sync + RetainedBytes + 'static,
+    A: MemoAttribution,
+{
+    // Keep the region guard pinned until the replayed value has been cloned.
+    let mut guard: Option<BudgetedValue<MemoEntry<V, A::Key>>> = None;
+    let value = memo.read(attribution, |cache, capture| {
+        if let Some(hit) = cache.get(key) {
+            let entry = Arc::clone(&hit.entry);
+            guard = Some(hit);
+            return Ok(entry);
+        }
+        let entry = capture.try_build(build)?;
+        if entry
+            .retainable_in(brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit)
+        {
+            let bytes = brokk_bifrost_core::allocation_size::allocation_size(
+                std::mem::size_of::<ReplayingMemoEntry<V, A::Key>>()
+                    + 2 * std::mem::size_of::<usize>(),
+            )
+            .saturating_add(
+                entry
+                    .value()
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<V>()),
+            )
+            .saturating_add(entry.allocated_read_bytes(A::key_retained_bytes));
+            let entry = Arc::new(entry);
+            guard = Some(cache.insert(
+                key.clone(),
+                MemoEntry {
+                    entry: Arc::clone(&entry),
+                    bytes,
+                },
+            ));
+            Ok(entry)
+        } else {
+            brokk_bifrost_core::profile_count!("memo.not_retained.unit", 1);
+            Ok(Arc::new(entry))
+        }
+    })?;
+    let result = (*value).clone();
+    drop(value);
+    drop(guard);
+    Ok(result)
+}
 
 pub struct RubySemanticIndex<'a, A: MemoAttribution> {
     pub graph: RubyGraphSource<'a, A>,
     pub ruby: &'a dyn RubySource,
     target: Option<CodeUnit>,
+    direct_requires: ResolutionMemo<ProjectFile, Vec<ProjectFile>, A::Key>,
     forward_owner_facts: ResolutionMemo<String, RubyForwardOwnerFacts, A::Key>,
-    pub factory_return_cache: ResolutionMemo<FactoryInferenceKey, Option<String>, A::Key>,
+    factory_return_cache: ResolutionMemo<FactoryInferenceKey, Option<String>, A::Key>,
 }
 
 /// The files one Ruby file can see through its require closure.
@@ -184,6 +281,23 @@ struct RubyForwardOwnerFacts {
     extended: Vec<String>,
 }
 
+impl RetainedBytes for RubyForwardOwnerFacts {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + [
+                &self.ancestors,
+                &self.included,
+                &self.prepended,
+                &self.extended,
+            ]
+            .into_iter()
+            .map(|v| {
+                v.retained_bytes()
+                    .saturating_sub(std::mem::size_of::<Vec<String>>())
+            })
+            .sum::<usize>()
+    }
+}
 impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
     pub fn build(
         graph: RubyGraphSource<'a, A>,
@@ -206,9 +320,33 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
             graph,
             ruby,
             target,
-            forward_owner_facts: ReplayingMemo::new(RefCell::new(HashMap::default())),
-            factory_return_cache: ReplayingMemo::new(RefCell::new(HashMap::default())),
+            direct_requires: ReplayingMemo::new(RequestMemo::new(
+                ruby.retention_budget(),
+                memo_region_name::<A::Key>("ruby.direct_requires"),
+            )),
+            forward_owner_facts: ReplayingMemo::new(RequestMemo::new(
+                ruby.retention_budget(),
+                memo_region_name::<A::Key>("ruby.forward_owner_facts"),
+            )),
+            factory_return_cache: ReplayingMemo::new(RequestMemo::new(
+                ruby.retention_budget(),
+                memo_region_name::<A::Key>("ruby.factory_return"),
+            )),
         }
+    }
+
+    pub(super) fn factory_return(
+        &self,
+        key: FactoryInferenceKey,
+        build: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        read_memo(
+            &self.factory_return_cache,
+            self.graph.attribution,
+            &key,
+            || Ok::<_, std::convert::Infallible>(build()),
+        )
+        .expect("factory return build is infallible")
     }
 
     /// The files `file` can see: itself, the indexed project files it requires,
@@ -296,14 +434,18 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
         file: &ProjectFile,
         partial: &mut bool,
     ) -> Option<Vec<ProjectFile>> {
-        let mut required =
-            crate::imports::ruby_required_files_checked(self.ruby, self.graph.token, file)?;
-        required.retain(|target| {
+        let mut files = read_memo(&self.direct_requires, self.graph.attribution, file, || {
+            crate::imports::ruby_required_files_checked(self.ruby, self.graph.token, file).ok_or(())
+        })
+        .ok()?;
+        // Every query context needs the typed unindexed-target cause; memo
+        // replay carries reads and channels, not that cause or its path.
+        files.retain(|target| {
             let unindexed = self.ruby.reports_unindexed_load_target(target);
             *partial |= unindexed;
             !unindexed
         });
-        Some(required)
+        Some(files)
     }
 
     pub fn resolve_constant(
@@ -315,13 +457,31 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
         source: &str,
     ) -> Option<CodeUnit> {
         let path = extract_name_path(node, source);
+        self.resolve_constant_path(file, visible_files, lexical_stack, &path, true, None)
+    }
+
+    /// [`Self::resolve_constant`] for a constant written in the superclass
+    /// clause of the class `class_fq_name` defines. Ruby evaluates the clause
+    /// before the class constant exists, so the class never binds as a name
+    /// in it (`module Admin; class Base < Base`), as in the persisted
+    /// superclass relation.
+    pub fn resolve_superclass_constant(
+        &self,
+        file: &ProjectFile,
+        visible_files: &HashSet<ProjectFile>,
+        lexical_stack: &[String],
+        node: Node<'_>,
+        source: &str,
+        class_fq_name: &str,
+    ) -> Option<CodeUnit> {
+        let path = extract_name_path(node, source);
         self.resolve_constant_path(
             file,
             visible_files,
             lexical_stack,
-            &path.segments,
-            path.absolute,
+            &path,
             true,
+            Some(class_fq_name),
         )
     }
 
@@ -337,14 +497,7 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
         source: &str,
     ) -> Option<CodeUnit> {
         let path = extract_name_path(node, source);
-        self.resolve_constant_path(
-            file,
-            visible_files,
-            lexical_stack,
-            &path.segments,
-            path.absolute,
-            false,
-        )
+        self.resolve_constant_path(file, visible_files, lexical_stack, &path, false, None)
     }
 
     /// Whether the workspace declares the constant path `node` spells anywhere
@@ -384,9 +537,12 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
             file,
             visible_files,
             lexical_stack,
-            &[name.to_string()],
-            false,
+            &RubyNamePath {
+                segments: vec![name.to_string()],
+                absolute: false,
+            },
             true,
+            None,
         )
     }
 
@@ -395,13 +551,16 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
         file: &ProjectFile,
         visible_files: &HashSet<ProjectFile>,
         lexical_stack: &[String],
-        segments: &[String],
-        absolute: bool,
+        path: &RubyNamePath,
         include_autoload: bool,
+        unbound: Option<&str>,
     ) -> Option<CodeUnit> {
-        let candidates = constant_lookup_candidates(lexical_stack, segments, absolute)?;
+        let candidates = constant_lookup_candidates(lexical_stack, &path.segments, path.absolute)?;
 
         candidates.into_iter().find_map(|candidate| {
+            if unbound == Some(candidate.as_str()) {
+                return None;
+            }
             let autoload_files = if include_autoload {
                 crate::imports::ruby_autoload_visible_files_for_constant(self.ruby, &candidate)?
             } else {
@@ -747,80 +906,82 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
         visible_files: &[ProjectFile],
         owner: &str,
     ) -> RubyForwardOwnerFacts {
-        let facts = self
-            .forward_owner_facts
-            .read(self.graph.attribution, |cache, capture| {
-                if let Some(entry) = cache.borrow().get(owner) {
-                    return Ok::<_, std::convert::Infallible>(Arc::clone(entry));
+        read_memo(
+            &self.forward_owner_facts,
+            self.graph.attribution,
+            &owner.to_string(),
+            || {
+                let owner_units = support
+                    .fqn(owner)
+                    .into_iter()
+                    .filter(|unit| {
+                        (unit.is_class() || unit.is_module())
+                            && unit.fq_name() == owner
+                            && visible_files.contains(unit.source())
+                    })
+                    .collect::<Vec<_>>();
+                let specs = owner_units
+                    .iter()
+                    .flat_map(|unit| ruby_forward_mixin_specs(self.ruby, unit))
+                    .collect::<Vec<_>>();
+                let mut facts = RubyForwardOwnerFacts::default();
+                for spec in specs {
+                    let Some(target) =
+                        self.resolve_forward_owner_path(support, visible_files, &spec.path, None)
+                    else {
+                        continue;
+                    };
+                    match spec.kind {
+                        TypeRelationKind::MixinInclude => facts.included.push(target),
+                        TypeRelationKind::MixinPrepend => facts.prepended.push(target),
+                        TypeRelationKind::MixinExtend => facts.extended.push(target),
+                        _ => {}
+                    }
                 }
-                let entry = Arc::new(capture.build(|| {
-                    let owner_units = support
-                        .fqn(owner)
-                        .into_iter()
-                        .filter(|unit| {
-                            (unit.is_class() || unit.is_module())
-                                && unit.fq_name() == owner
-                                && visible_files.contains(unit.source())
-                        })
-                        .collect::<Vec<_>>();
-                    let specs = owner_units
-                        .iter()
-                        .flat_map(|unit| ruby_forward_mixin_specs(self.ruby, unit))
-                        .collect::<Vec<_>>();
-                    let mixin_names: HashSet<String> =
-                        specs.iter().map(|spec| spec.raw_target.clone()).collect();
-                    let mut facts = RubyForwardOwnerFacts::default();
-                    for spec in specs {
-                        let Some(target) = self.resolve_forward_owner_name(
-                            support,
-                            visible_files,
-                            owner,
-                            &spec.raw_target,
-                        ) else {
-                            continue;
-                        };
-                        match spec.kind {
-                            TypeRelationKind::MixinInclude => facts.included.push(target),
-                            TypeRelationKind::MixinPrepend => facts.prepended.push(target),
-                            TypeRelationKind::MixinExtend => facts.extended.push(target),
-                            _ => {}
-                        }
-                    }
-                    for raw in owner_units
-                        .iter()
-                        .flat_map(|unit| ruby_forward_superclass_targets(self.ruby, unit))
+                // An expression superclass names no declaration.
+                for path in owner_units
+                    .iter()
+                    .flat_map(|unit| ruby_forward_superclass_targets(self.ruby, unit))
+                    .filter_map(|superclass| match superclass {
+                        RubySuperclass::Path(path) => Some(path),
+                        RubySuperclass::Expression(_) => None,
+                    })
+                {
+                    if let Some(target) =
+                        self.resolve_forward_owner_path(support, visible_files, &path, Some(owner))
                     {
-                        if mixin_names.contains(&raw) {
-                            continue;
-                        }
-                        if let Some(target) =
-                            self.resolve_forward_owner_name(support, visible_files, owner, &raw)
-                        {
-                            facts.ancestors.push(target);
-                        }
+                        facts.ancestors.push(target);
                     }
-                    facts.ancestors.dedup();
-                    facts.included.dedup();
-                    facts.prepended.dedup();
-                    facts.extended.dedup();
+                }
+                // Ruby ignores a repeated `include`, `prepend` or
+                // `extend` of a module, so its first position stands.
+                // A class reopened under another nesting can write one
+                // module twice through different paths, not adjacently.
+                for targets in [
+                    &mut facts.ancestors,
+                    &mut facts.included,
+                    &mut facts.prepended,
+                    &mut facts.extended,
+                ] {
+                    let mut seen = HashSet::default();
+                    targets.retain(|target| seen.insert(target.clone()));
+                }
 
-                    facts
-                }));
-                cache
-                    .borrow_mut()
-                    .insert(owner.to_string(), Arc::clone(&entry));
-                Ok(entry)
-            })
-            .expect("owner fact build is infallible");
-        (*facts).clone()
+                Ok::<_, std::convert::Infallible>(facts)
+            },
+        )
+        .expect("owner fact build is infallible")
     }
 
     /// The `include`/`prepend`/`extend` targets every visible declaration of
-    /// `owner` writes, each resolved from that owner's own forward facts the
-    /// way method lookup resolves them. `None` when any written mixin does not
-    /// resolve to exactly one visible class or module. Unlike the analyzer's
-    /// workspace mixin graph, this reads only `owner`'s declarations, so a
-    /// warm per-call query stays bounded by the ancestry it asks about.
+    /// `owner` writes, each bound by Ruby's lexical constant lookup alone.
+    /// `None` when any written mixin does not bind to exactly one visible
+    /// class or module. A closure proof cannot rest on method lookup's
+    /// best-effort same-identifier fallback (#20229): a same-named module in an
+    /// unrelated namespace is not the module Ruby binds, and an unbound name
+    /// leaves the ancestry open. Unlike the analyzer's workspace mixin graph,
+    /// this reads only `owner`'s declarations, so a warm per-call query stays
+    /// bounded by the ancestry it asks about.
     pub fn forward_mixin_targets(
         &self,
         support: &dyn BoundedDefinitionLookup,
@@ -842,52 +1003,52 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
             .iter()
             .flat_map(|unit| ruby_forward_mixin_specs(self.ruby, unit))
             .map(|spec| {
-                self.resolve_forward_owner_name(support, visible_files, owner, &spec.raw_target)
+                resolve_ruby_constant_path(
+                    &spec.path,
+                    |name| {
+                        let mut found = support.fqn(name);
+                        found.retain(|unit| visible_files.contains(unit.source()));
+                        found
+                    },
+                    |_| Vec::new(),
+                )
+                .resolved()
+                .map(|unit| unit.fq_name())
             })
             .collect()
     }
 
-    /// Resolve one superclass or mixin name `lexical_owner` writes, among the
-    /// visible files, the way method lookup resolves it.
-    pub fn resolve_forward_owner_name(
+    /// Resolve one superclass or mixin path an owner writes, among the visible
+    /// files, the way method lookup resolves it. `superclass_of` names the
+    /// class whose superclass `path` is: Ruby evaluates a superclass before
+    /// the class constant exists, so the class never binds as its own
+    /// superclass and the lookup continues outward past it.
+    pub fn resolve_forward_owner_path(
         &self,
         support: &dyn BoundedDefinitionLookup,
         visible_files: &[ProjectFile],
-        lexical_owner: &str,
-        raw: &str,
+        path: &RubyConstantPath,
+        superclass_of: Option<&str>,
     ) -> Option<String> {
-        let mut candidate_names = vec![raw.to_string()];
-        let mut prefix = lexical_owner;
-        // fqname-M4: walks the `$`-joined lexical-owner *string* (not a CodeUnit) to enumerate
-        // enclosing-scope candidate names; fq not threaded to this string-keyed support probe
-        while let Some((parent, _)) = prefix.rsplit_once('$') {
-            candidate_names.push(format!("{parent}${raw}"));
-            prefix = parent;
-        }
-        for candidate in candidate_names {
-            let mut matches = support.fqn(&candidate);
-            matches.retain(|unit| {
-                (unit.is_class() || unit.is_module()) && visible_files.contains(unit.source())
-            });
-            matches.sort();
-            matches.dedup_by(|left, right| left.fq_name() == right.fq_name());
-            if matches.len() == 1 {
-                return Some(matches.remove(0).fq_name());
-            }
-        }
-
-        // A missing qualified prefix cannot nominate an unrelated same-leaf type.
-        if raw.contains('$') {
-            return None;
-        }
-        let identifier = raw.rsplit('$').next().unwrap_or(raw); // fqname-M4: leaf of a `$`-joined reference string (no CodeUnit here)
-        let mut matches = support.file_identifier_in_files(visible_files, identifier);
-        matches.retain(|unit| {
-            (unit.is_class() || unit.is_module()) && unit.identifier() == identifier
-        });
-        matches.sort_by_key(CodeUnit::fq_name);
-        matches.dedup_by(|left, right| left.fq_name() == right.fq_name());
-        (matches.len() == 1).then(|| matches.remove(0).fq_name())
+        let admissible = |unit: &CodeUnit| {
+            visible_files.contains(unit.source())
+                && superclass_of.is_none_or(|owner| unit.fq_name() != owner)
+        };
+        resolve_ruby_constant_path(
+            path,
+            |name| {
+                let mut found = support.fqn(name);
+                found.retain(|unit| admissible(unit));
+                found
+            },
+            |identifier| {
+                let mut found = support.file_identifier_in_files(visible_files, identifier);
+                found.retain(|unit| admissible(unit));
+                found
+            },
+        )
+        .resolved()
+        .map(|unit| unit.fq_name())
     }
 }
 
@@ -964,6 +1125,19 @@ pub struct FactoryInferenceKey {
     pub invocation_owner_fq_name: String,
 }
 
+impl RetainedBytes for FactoryInferenceKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .method
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<CodeUnit>())
+            + self
+                .invocation_owner_fq_name
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<String>())
+    }
+}
 pub struct FactoryInferenceFrame {
     pub method: CodeUnit,
     pub invocation_owner_fq_name: String,
@@ -1032,25 +1206,56 @@ pub fn resolve_constant_reference<A: MemoAttribution>(
     if !matches!(node.kind(), "constant" | "scope_resolution") || is_declaration_constant(node) {
         return None;
     }
+    // The name of `A::B` or `::B` belongs to its parent path, which resolves
+    // it in the path's scope. Resolved alone it would bind lexically, so
+    // `::Base` inside `module Outer` would also reference `Outer::Base`.
+    if node.kind() == "constant"
+        && node.parent().is_some_and(|parent| {
+            parent.kind() == "scope_resolution" && parent.child_by_field_name("name") == Some(node)
+        })
+    {
+        return None;
+    }
     let mut current = node;
-    let mut in_superclass = false;
+    let mut superclass_of = None;
     let mut type_scopes = 0;
     while let Some(parent) = current.parent() {
-        in_superclass |= parent.kind() == "superclass";
+        if parent.kind() == "superclass" && superclass_of.is_none() {
+            superclass_of = parent.parent();
+        }
         if matches!(parent.kind(), "class" | "module") {
             type_scopes += 1;
         }
         current = parent;
     }
+    let Some(class) = superclass_of else {
+        return Some(RubyConstantReference {
+            unit: semantic.resolve_constant(file, visible_files, lexical_stack, node, source)?,
+            is_autoload_symbol: false,
+        });
+    };
     // Both graph walks visit the superclass before entering the class and
     // again during ordinary descent. The superclass belongs to the outer cref.
-    let lexical_stack = if in_superclass && lexical_stack.len() == type_scopes {
+    let lexical_stack = if lexical_stack.len() == type_scopes {
         &lexical_stack[..lexical_stack.len() - 1]
     } else {
         lexical_stack
     };
+    let name = extract_name_path(class.child_by_field_name("name")?, source);
+    let mut class_segments = match lexical_stack.last() {
+        Some(scope) if !name.absolute => vec![scope.clone()],
+        _ => Vec::new(),
+    };
+    class_segments.extend(name.segments);
     Some(RubyConstantReference {
-        unit: semantic.resolve_constant(file, visible_files, lexical_stack, node, source)?,
+        unit: semantic.resolve_superclass_constant(
+            file,
+            visible_files,
+            lexical_stack,
+            node,
+            source,
+            &class_segments.join("$"),
+        )?,
         is_autoload_symbol: false,
     })
 }
@@ -1058,8 +1263,23 @@ pub fn resolve_constant_reference<A: MemoAttribution>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_memos_with_different_receipt_types_share_an_owner() {
+        let budget = RetentionBudget::new(1 << 20);
+        let unit: RequestMemo<ProjectFile, MemoEntry<Vec<ProjectFile>, ()>> =
+            RequestMemo::new(&budget, memo_region_name::<()>("ruby.direct_requires"));
+        drop(unit);
+        let other: RequestMemo<ProjectFile, MemoEntry<Vec<ProjectFile>, u32>> =
+            RequestMemo::new(&budget, memo_region_name::<u32>("ruby.direct_requires"));
+        drop(other);
+        assert_eq!(
+            memo_region_name::<()>("ruby.direct_requires"),
+            memo_region_name::<()>("ruby.direct_requires")
+        );
+    }
     use brokk_bifrost_core::analyzer::capabilities::{
-        ImportAnalysisProvider, TypeHierarchyProvider,
+        HierarchyOpenReason, ImportAnalysisProvider, TypeHierarchyProvider,
     };
     use brokk_bifrost_core::analyzer::model::Range;
     use brokk_bifrost_core::analyzer::parsed_file::ParsedFile;
@@ -1074,30 +1294,29 @@ mod tests {
     // The parser and the persisted relation reader evolve independently. The
     // fixture reads the actual parser projection, including reopenings; unused
     // services panic so a new dependency cannot silently pass with fake data.
-    #[derive(Default)]
     struct Fixture {
+        budget: RetentionBudget,
         files: Vec<(ProjectFile, ParsedFile)>,
         autoload: HashMap<String, HashSet<ProjectFile>>,
         empty: HashSet<ProjectFile>,
-        types: HashMap<String, Vec<CodeUnit>>,
     }
 
+    impl Default for Fixture {
+        fn default() -> Self {
+            Self {
+                budget: RetentionBudget::new(u64::MAX),
+                files: Vec::new(),
+                autoload: HashMap::default(),
+                empty: HashSet::default(),
+            }
+        }
+    }
     impl Fixture {
         fn add(&mut self, name: &str, source: &str) -> ProjectFile {
             let file = ProjectFile::new(std::env::temp_dir().join("ruby-resolution"), name);
             let tree = crate::declarations::parse_ruby_tree(source).unwrap();
             assert!(!tree.root_node().has_error(), "{source}");
             let parsed = crate::adapter::parse_ruby_file(&file, source, &tree);
-            for unit in parsed
-                .declarations()
-                .iter()
-                .filter(|unit| unit.is_class() || unit.is_module())
-            {
-                self.types
-                    .entry(unit.identifier().into())
-                    .or_default()
-                    .push(unit.clone());
-            }
             self.files.push((file.clone(), parsed));
             file
         }
@@ -1163,8 +1382,7 @@ mod tests {
             &self,
             unit: &CodeUnit,
         ) -> brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer {
-            let edges = crate::hierarchy::ruby_direct_ancestors(self, unit);
-            brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer::complete(edges)
+            crate::hierarchy::ruby_direct_ancestors(self, unit).answer()
         }
         fn get_direct_descendants(
             &self,
@@ -1187,6 +1405,13 @@ mod tests {
         }
     }
     impl RubySource for Fixture {
+        fn retention_budget(&self) -> &RetentionBudget {
+            &self.budget
+        }
+        fn required_file_exists(&self, file: &ProjectFile) -> bool {
+            self.files.iter().any(|(candidate, _)| candidate == file)
+        }
+
         fn all_files(&self) -> Vec<ProjectFile> {
             self.files.iter().map(|(file, _)| file.clone()).collect()
         }
@@ -1203,35 +1428,93 @@ mod tests {
         }
         fn autoload_constant_files(
             &self,
-        ) -> Option<std::sync::Arc<HashMap<String, HashSet<ProjectFile>>>> {
-            Some(std::sync::Arc::new(self.autoload.clone()))
+        ) -> Option<
+            std::sync::Arc<
+                brokk_bifrost_core::retention_budget::Accounted<
+                    HashMap<String, HashSet<ProjectFile>>,
+                >,
+            >,
+        > {
+            Some(std::sync::Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::new(u64::MAX),
+                    self.autoload.clone(),
+                    0,
+                ),
+            ))
         }
         fn has_zeitwerk_autoload_conventions(&self) -> bool {
             false
         }
-        fn zeitwerk_autoload_files(&self) -> std::sync::Arc<HashSet<ProjectFile>> {
-            std::sync::Arc::new(self.empty.clone())
+        fn zeitwerk_autoload_files(
+            &self,
+        ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>>
+        {
+            std::sync::Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::new(u64::MAX),
+                    self.empty.clone(),
+                    0,
+                ),
+            )
         }
-        fn zeitwerk_consumer_files(&self) -> std::sync::Arc<HashSet<ProjectFile>> {
-            std::sync::Arc::new(self.empty.clone())
+        fn zeitwerk_consumer_files(
+            &self,
+        ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>>
+        {
+            std::sync::Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::new(u64::MAX),
+                    self.empty.clone(),
+                    0,
+                ),
+            )
         }
-        fn zeitwerk_autoload_code_units(&self) -> std::sync::Arc<HashSet<CodeUnit>> {
+        fn zeitwerk_autoload_code_units(
+            &self,
+        ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>
+        {
             unimplemented!()
         }
-        fn reverse_import_index(&self) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+        fn reverse_import_index(
+            &self,
+        ) -> Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+            >,
+        > {
             unimplemented!()
         }
         fn mixin_relations(
             &self,
-        ) -> std::sync::Arc<Vec<brokk_bifrost_core::analyzer::type_relations::TypeRelation>>
-        {
+        ) -> std::sync::Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                Vec<brokk_bifrost_core::analyzer::type_relations::TypeRelation>,
+            >,
+        > {
             unimplemented!()
         }
-        fn semantic_facts(&self) -> std::sync::Arc<crate::graph_support::RubySemanticFacts> {
+        fn semantic_facts(
+            &self,
+        ) -> std::sync::Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                crate::graph_support::RubySemanticFacts,
+            >,
+        > {
             unimplemented!()
         }
-        fn types_by_identifier(&self) -> std::sync::Arc<HashMap<String, Vec<CodeUnit>>> {
-            std::sync::Arc::new(self.types.clone())
+        fn constants_by_identifier(
+            &self,
+        ) -> std::sync::Arc<
+            brokk_bifrost_core::retention_budget::Accounted<HashMap<String, Vec<CodeUnit>>>,
+        > {
+            std::sync::Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::new(u64::MAX),
+                    crate::hierarchy::build_ruby_constants_by_identifier(self),
+                    0,
+                ),
+            )
         }
         fn method_dispatch_mode(&self, unit: &CodeUnit) -> RubyMethodDispatchMode {
             self.parsed(unit.source())
@@ -1302,6 +1585,9 @@ mod tests {
     struct TestAttribution;
     impl MemoAttribution for TestAttribution {
         type Key = ();
+        fn key_retained_bytes(_: &()) -> usize {
+            0
+        }
         fn is_capturing(&self) -> bool {
             false
         }
@@ -1324,14 +1610,13 @@ mod tests {
         ) {
             (
                 build(),
-                brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads {
-                    runtime_cache_touched: false,
-                    keys: Arc::from([]),
-                    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels::default(
-                    ),
-                    first_refusal: None,
-                    first_execution_refusal: None,
-                },
+                brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads::flat(
+                    Arc::from([]),
+                    false,
+                    brokk_bifrost_core::analyzer::memo_attribution::ReadChannels::default(),
+                    None,
+                    None,
+                ),
                 None,
             )
         }
@@ -1369,6 +1654,133 @@ mod tests {
     }
 
     #[test]
+    fn all_ruby_request_memos_preserve_results_when_retention_is_refused() {
+        fn run(retain: bool) -> (Vec<ProjectFile>, Vec<String>, Option<String>) {
+            let mut fixture = Fixture::default();
+            if !retain {
+                fixture.budget = RetentionBudget::retain_nothing();
+            }
+            let file = fixture.add("memo.rb", "class Owner; def make; end; end");
+            let method = fixture.all_declarations().next().unwrap();
+            let key = FactoryInferenceKey {
+                method,
+                invocation_owner_fq_name: "Owner".to_string(),
+            };
+            let mut result = None;
+            with_semantic(&fixture, |index| {
+                for _ in 0..2 {
+                    let mut partial = false;
+                    let requires = index.indexed_required_files(&file, &mut partial).unwrap();
+                    assert!(!partial);
+                    let owners = index
+                        .forward_owner_facts(&fixture, std::slice::from_ref(&file), "Owner")
+                        .ancestors;
+                    let factory = index.factory_return(key.clone(), || Some("Owner".to_string()));
+                    let current = (requires, owners, factory);
+                    if let Some(previous) = &result {
+                        assert_eq!(previous, &current);
+                    }
+                    result = Some(current);
+                }
+            });
+            result.unwrap()
+        }
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn request_memo_charges_replays_and_retires() {
+        use brokk_bifrost_core::analyzer::memo_attribution::{
+            CaptureIdentity, CapturedMemoReads, ReadChannels,
+        };
+        use std::cell::Cell;
+        struct Recording<'a>(&'a Cell<usize>);
+        impl MemoAttribution for Recording<'_> {
+            type Key = ();
+            fn key_retained_bytes(_: &()) -> usize {
+                0
+            }
+            fn is_capturing(&self) -> bool {
+                true
+            }
+            fn capture_identity(&self) -> Option<CaptureIdentity> {
+                Some(CaptureIdentity(1))
+            }
+            fn record_unattributed(&self) {
+                panic!("unexpected detached read")
+            }
+            fn capture<T>(
+                &self,
+                build: impl FnOnce() -> T,
+            ) -> (T, CapturedMemoReads<()>, Option<CaptureIdentity>) {
+                let value = build();
+                let reads = CapturedMemoReads::flat(
+                    Arc::from([()]),
+                    false,
+                    ReadChannels::default(),
+                    None,
+                    None,
+                );
+                self.replay(&reads);
+                (value, reads, Some(CaptureIdentity(1)))
+            }
+            fn replay(&self, reads: &CapturedMemoReads<()>) {
+                assert_eq!(reads.named_read_count(), 1);
+                self.0.set(self.0.get() + 1);
+            }
+            fn capture_authority<T>(
+                &self,
+                build: impl FnOnce() -> T,
+            ) -> (T, CapturedMemoReads<()>) {
+                let (v, r, _) = self.capture(build);
+                (v, r)
+            }
+        }
+        for capacity in [u64::MAX, 0] {
+            let budget = if capacity == 0 {
+                RetentionBudget::retain_nothing()
+            } else {
+                RetentionBudget::new(capacity)
+            };
+            let baseline = budget.accounted_bytes();
+            let replayed = Cell::new(0);
+            let builds = Cell::new(0);
+            let attr = MemoCapability::new(Recording(&replayed));
+            let run = || {
+                let memo = ReplayingMemo::new(RequestMemo::new(&budget, "ruby.test"));
+                for _ in 0..2 {
+                    let result = read_memo(&memo, &attr, &"key".to_string(), || {
+                        builds.set(builds.get() + 1);
+                        Ok::<_, ()>("value".to_string())
+                    })
+                    .unwrap();
+                    assert_eq!(result, "value");
+                }
+                assert_eq!(replayed.get(), 2);
+                assert_eq!(builds.get(), if capacity == 0 { 2 } else { 1 });
+                if capacity != 0 {
+                    assert!(budget.accounted_bytes() > baseline);
+                }
+            };
+            run();
+            assert_eq!(budget.accounted_bytes(), baseline);
+            if capacity != 0 {
+                let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let memo = ReplayingMemo::new(RequestMemo::new(&budget, "ruby.unwind"));
+                    read_memo(&memo, &attr, &"key".to_string(), || {
+                        Ok::<_, ()>("value".to_string())
+                    })
+                    .unwrap();
+                    assert!(budget.accounted_bytes() > baseline);
+                    panic!("exercise unwind");
+                }));
+                assert!(unwind.is_err());
+                assert_eq!(budget.accounted_bytes(), baseline);
+            }
+        }
+    }
+
+    #[test]
     #[hardwon(
         "826c41013fe0: quicksilver round 10 on brokk-bifrost-ruby: lexical scalar constants must precede root classes"
     )]
@@ -1402,12 +1814,29 @@ mod tests {
                 "Token"
             );
             assert_eq!(
-                semantic.resolve_forward_owner_name(&fixture, &[file], "Client", "Missing$Same"),
+                semantic.resolve_forward_owner_path(
+                    &fixture,
+                    &[file],
+                    &RubyConstantPath {
+                        segments: vec!["Missing".into(), "Same".into()],
+                        absolute: false,
+                        nesting: vec!["Client".into()],
+                    },
+                    None
+                ),
                 None
             );
             assert_eq!(
-                crate::hierarchy::ruby_resolve_supertype(&fixture, "Missing$Same"),
-                None
+                crate::hierarchy::ruby_resolve_supertype(
+                    &fixture,
+                    &fixture.fqn("Token").pop().unwrap(),
+                    &RubyConstantPath {
+                        segments: vec!["Missing".into(), "Same".into()],
+                        absolute: false,
+                        nesting: Vec::new(),
+                    }
+                ),
+                crate::mixins::RubyConstantResolution::Unresolved
             );
         });
     }
@@ -1447,33 +1876,150 @@ mod tests {
                         }
                     });
                 }
-                for index in (0..node.named_child_count()).rev() {
-                    stack.push(node.named_child(index).unwrap());
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    node, &mut stack,
+                );
             }
             assert_eq!(visited, 1);
         });
     }
 
     #[test]
-    #[ignore = "finds real bug: persisted superclass facts lose absolute and lexical context, so ::Base and a nested Base resolve alike"]
+    #[hardwon(
+        "#7287: in review, a module included again from a reopened block under another nesting kept a second, later position"
+    )]
+    fn reopened_mixins_keep_first_position() {
+        let mut fixture = Fixture::default();
+        fixture.add(
+            "mixins.rb",
+            "module A; end; module B; end\n\
+             module Outer\n\
+               class C\n\
+                 include ::A\n\
+                 include ::B\n\
+               end\n\
+             end\n\
+             class Outer::C\n\
+               include ::A\n\
+             end",
+        );
+        with_semantic(&fixture, |semantic| {
+            let files = fixture.all_files();
+            // Ruby ignores the second `include ::A`, so B stays above A.
+            assert_eq!(
+                semantic.mixin_owners(&fixture, &files, "Outer$C", TypeRelationKind::MixinInclude),
+                ["A", "B"]
+            );
+        });
+    }
+
+    #[test]
     #[hardwon(
         "826c41013fe0: quicksilver round 10 on brokk-bifrost-ruby: absolute and relative superclasses must retain distinct facts"
     )]
     fn superclass_facts_preserve_absolute_lookup() {
         let mut fixture = Fixture::default();
-        fixture.add("parents.rb", "class Base; end; module Outer; class Base; end; class Relative < Base; end; class Absolute < ::Base; end; end");
+        fixture.add(
+            "parents.rb",
+            "class Base; end; class Error; end; module Helper; end\n\
+             module Outer\n\
+               class Base; end; module Helper; end\n\
+               class Relative < Base; include Helper; end\n\
+               class Absolute < ::Base; include ::Helper; end\n\
+               class Error < Error; end\n\
+               class Open < Missing; end\n\
+             end",
+        );
         with_semantic(&fixture, |semantic| {
             let files = fixture.all_files();
+            for (owner, superclass, mixin) in [
+                ("Outer$Relative", "Outer$Base", "Outer$Helper"),
+                ("Outer$Absolute", "Base", "Helper"),
+            ] {
+                assert_eq!(
+                    semantic.forward_ancestor_lookup_order(&fixture, &files, owner),
+                    [superclass]
+                );
+                assert_eq!(
+                    semantic.forward_mixin_targets(&fixture, &files, owner),
+                    Some(vec![mixin.to_string()])
+                );
+                let unit = fixture.fqn(owner).pop().unwrap();
+                let answer = fixture.get_direct_ancestors(&unit);
+                assert!(answer.is_complete(), "{answer:?}");
+                assert_eq!(
+                    answer
+                        .edges
+                        .iter()
+                        .map(CodeUnit::fq_name)
+                        .collect::<Vec<_>>(),
+                    [superclass]
+                );
+            }
+            // A superclass is evaluated before its class constant exists, so
+            // the first `class Error < Error` names the enclosing scope's one.
             assert_eq!(
-                semantic.forward_ancestor_lookup_order(&fixture, &files, "Outer$Relative"),
-                ["Outer$Base"]
+                semantic.forward_ancestor_lookup_order(&fixture, &files, "Outer$Error"),
+                ["Error"]
             );
+            let open = fixture.get_direct_ancestors(&fixture.fqn("Outer$Open").pop().unwrap());
+            assert!(open.edges.is_empty(), "{open:?}");
             assert_eq!(
-                semantic.forward_ancestor_lookup_order(&fixture, &files, "Outer$Absolute"),
-                ["Base"]
+                open.open
+                    .iter()
+                    .map(HierarchyOpenReason::description)
+                    .collect::<Vec<_>>(),
+                ["ancestor_external_unindexed: Missing"]
             );
         });
+    }
+
+    #[test]
+    #[hardwon("#19883: ambiguous superclass clauses lost the core root alternative")]
+    fn ambiguous_superclass_preserves_core_root() {
+        use brokk_bifrost_core::analyzer::capabilities::build_direct_descendant_index_from_candidates;
+
+        let mut fixture = Fixture::default();
+        fixture.add(
+            "roots.rb",
+            "class Base; end; class Other; end\n\
+             if condition; class Mixed < Base; end; else; class Mixed < ::Object; end; end\n\
+             class Mixed < ::BasicObject; end; class Mixed < ::Object; end\n\
+             class RootOnly < ::Object; end\n\
+             class RootOnly < ::BasicObject; end\n\
+             if condition; class Two < Base; end; else; class Two < Other; end; end",
+        );
+        let unit = |name| fixture.fqn(name).pop().unwrap();
+        let mixed = unit("Mixed");
+        let answer = fixture.get_direct_ancestors(&mixed);
+        assert!(answer.edges.is_empty());
+        assert_eq!(answer.ambiguous, vec![vec![unit("Base")]]);
+        assert_eq!(
+            answer.open,
+            ["::Object", "::BasicObject"].map(|name| {
+                HierarchyOpenReason::ExternalUnindexedAncestor {
+                    name: name.into(),
+                    declared_by: mixed.clone(),
+                    may_name_indexed: false,
+                }
+            })
+        );
+        let root = fixture.get_direct_ancestors(&unit("RootOnly"));
+        assert!(root.is_complete() && root.edges.is_empty(), "{root:?}");
+        let two = fixture.get_direct_ancestors(&unit("Two"));
+        assert!(two.edges.is_empty() && two.open.is_empty(), "{two:?}");
+        let mut alternatives = two.ambiguous[0].clone();
+        alternatives.sort();
+        let mut expected = vec![unit("Base"), unit("Other")];
+        expected.sort();
+        assert_eq!(alternatives, expected);
+        let index = build_direct_descendant_index_from_candidates(
+            fixture.all_declarations().collect(),
+            |candidate| Some(fixture.get_direct_ancestors(candidate)),
+            &|| true,
+        )
+        .unwrap();
+        assert!(index.open_candidates().contains(&mixed));
     }
 
     #[test]
@@ -1518,7 +2064,16 @@ mod tests {
         with_semantic(&fixture, |semantic| {
             let files = fixture.all_files();
             assert_eq!(
-                semantic.resolve_forward_owner_name(&fixture, &files, "Client", "M"),
+                semantic.resolve_forward_owner_path(
+                    &fixture,
+                    &files,
+                    &RubyConstantPath {
+                        segments: vec!["M".into()],
+                        absolute: false,
+                        nesting: vec!["Client".into()],
+                    },
+                    None
+                ),
                 Some("M".into())
             );
             let visible = files.into_iter().collect();

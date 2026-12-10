@@ -7,19 +7,53 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish = true
+autotests = false
 exclude = ["src/bin/bifrost-mcp-test-server.rs", "tests/**"]
 
 [lib]
 name = "brokk_bifrost_mcp"
 
+[[bin]]
+name = "bifrost-mcp-test-server"
+path = "src/bin/bifrost-mcp-test-server.rs"
+test = false
+
+[[test]]
+name = "bifrost_mcp_server"
+
+[[test]]
+name = "mcp_wire_schema"
+
+# These suites set process-wide BIFROST_* variables (BIFROST_CACHE_ROOT
+# names a temporary directory the test deletes), so each needs a test
+# process of its own: `cargo test` runs a binary's tests as threads of one
+# process, and inside bifrost_mcp_server they broke the other tests.
+[[test]]
+name = "issue_13517_carry_discovery_diagnostics"
+
+[[test]]
+name = "issue_9840_warm_dependency_evidence"
+
+[[test]]
+name = "revision_fence_pin"
+
+[[test]]
+name = "workspace_model_refresh"
+
 [dependencies]
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5" }
-brokk-bifrost-tools = { path = "../bifrost-tools", version = "=0.15.5" }
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5" }
-brokk-bifrost-flow = { path = "../bifrost-flow", version = "=0.15.5" }
-brokk-bifrost-policy = { path = "../bifrost-policy", version = "=0.15.5" }
-brokk-bifrost-rql = { path = "../bifrost-rql", version = "=0.15.5" }
-brokk-bifrost-runtime = { path = "../bifrost-runtime", version = "=0.15.5" }
+brokk-bifrost-flow = { path = "../bifrost-flow", version = "=0.16.0", optional = true }
+brokk-bifrost-language-registry = { path = "../bifrost-language-registry", version = "=0.16.0" }
+
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
+brokk-bifrost-tools = { path = "../bifrost-tools", version = "=0.16.0" }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0" }
+brokk-bifrost-flow-api = { path = "../bifrost-flow-api", version = "=0.16.0" }
+brokk-bifrost-flow-lib = { path = "../bifrost-flow-lib", version = "=0.16.0" }
+brokk-bifrost-policy = { path = "../bifrost-policy", version = "=0.16.0", optional = true }
+brokk-bifrost-policy-api = { path = "../bifrost-policy-api", version = "=0.16.0" }
+brokk-bifrost-rql = { path = "../bifrost-rql", version = "=0.16.0", optional = true }
+brokk-bifrost-rql-api = { path = "../bifrost-rql-api", version = "=0.16.0" }
+brokk-bifrost-runtime = { path = "../bifrost-runtime", version = "=0.16.0", default-features = false }
 git2 = { version = "0.20.2", default-features = false }
 glob = "0.3.3"
 # Includes the Windows queued-completion shutdown fix (notify-rs/notify#958).
@@ -38,11 +72,14 @@ notify = "=9.0.0-rc.5"
 # break silently, with no compile error, if a future 3.x prefetched or
 # pipelined receives. Re-verify that property when raising this.
 rmcp = { version = "=3.3.0", default-features = false, features = ["server", "transport-io"] }
+# Directory identity for the watched project root (#15989).
+same-file = "1.0.6"
 schemars = "1.2.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 semver = "1.0.28"
 sha2 = "0.11"
+uuid = { version = "1.23.0", features = ["v4"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "io-std", "sync", "time", "macros"] }
 # `RequestContext::ct` is a tokio_util CancellationToken and rmcp does not
 # re-export the type, so awaiting MCP cancellation needs the crate directly.
@@ -57,7 +94,8 @@ url = { version = "2.5.8", default-features = false, features = ["std"] }
 workspace-hack.workspace = true
 
 [features]
-default = []
+default = ["standalone-backends"]
+standalone-backends = ["dep:brokk-bifrost-flow", "dep:brokk-bifrost-policy", "dep:brokk-bifrost-rql"]
 # Exposes this crate's test-only service constructors
 # (`SearchToolsService::new_manual_ephemeral` and the private chain behind it)
 # across the crate boundary. A `cfg(test)` item is invisible to another crate,
@@ -67,19 +105,24 @@ default = []
 test-support = [
     "brokk-bifrost-core/test-support",
     "brokk-bifrost-analysis/test-support",
-    "brokk-bifrost-flow/test-support",
+    "brokk-bifrost-flow-lib/test-support",
+    "brokk-bifrost-flow?/test-support",
+    "brokk-bifrost-policy?/test-support",
+    "brokk-bifrost-policy-api/test-support",
     "brokk-bifrost-tools/test-support",
 ]
 
 [dev-dependencies]
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5", features = ["test-support"] }
-brokk-bifrost-go-analysis = { path = "../bifrost-go-analysis", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-go-analysis = { path = "../bifrost-go-analysis", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-rql = { path = "../bifrost-rql", version = "=0.16.0" }
+brokk-bifrost-flow = { path = "../bifrost-flow", version = "=0.16.0", features = ["test-support"] }
 # Catalog/evaluator regressions use repository fixtures explicitly. Normal
 # MCP builds and published policy archives contain no product rules.
-brokk-bifrost-policy = { path = "../bifrost-policy", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-policy = { path = "../bifrost-policy", version = "=0.16.0", features = ["test-support"] }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5", features = ["test-support"] }
-brokk-bifrost-tools = { path = "../bifrost-tools", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-tools = { path = "../bifrost-tools", version = "=0.16.0", features = ["test-support"] }
 # Operation-sequence property tests for the watcher's change accumulator.
 proptest = "1.11"
 # Two test suites need a real JSON Schema validator: the contract suite

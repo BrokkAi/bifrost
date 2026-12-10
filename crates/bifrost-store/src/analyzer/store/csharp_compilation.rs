@@ -28,9 +28,12 @@ pub(super) fn framework_qualified_label(label: String, framework: Option<&str>) 
 }
 
 pub(super) mod extent;
+
+pub(super) const FILE_PROGRAM_EVIDENCE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM resolution_fragment_interiors interior JOIN resolution_producer_epochs epoch ON epoch.lang=interior.lang WHERE interior.blob_id=?1 AND interior.publication_state='complete' AND interior.producer_epoch=epoch.producer_epoch), EXISTS(SELECT 1 FROM resolution_gap_reasons WHERE blob_id=?1 AND origin=?2)";
 mod rule_index;
 use brokk_bifrost_core::retention_budget::RetentionBudget;
-pub use rule_index::{CSharpOpenRegions, CSharpRuleIndex, CSharpRuleIndexHandle};
+pub use brokk_bifrost_resolution::store_csharp_api::CSharpOpenRegions;
+pub use rule_index::{CSharpRuleIndex, CSharpRuleIndexHandle};
 #[cfg(any(test, feature = "test-support"))]
 pub(super) use rule_index::{RULE_COMPILATIONS_SQL, RULE_GAPS_SQL, RULE_ITEMS_SQL};
 use std::sync::Arc;
@@ -39,20 +42,20 @@ use super::{
     AnalyzerStore, GenerationId, ReaderGuard, Result, StoreError, WorkspaceId, WorkspaceSnapshotId,
 };
 use crate::analyzer::canonical_hash::CanonicalHasher;
+pub use brokk_bifrost_resolution::store_csharp_api::{
+    AnalyzerStoreCsharpApi, CSharpCapturedConfigurationInput, SelectedCSharpCompilationsApi,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 /// Increment when the rules derived from the same inputs change. Older sets
 /// stop satisfying the validity rule and the next publication replaces them.
 // v4 retains ancestor absence and rejects unmodeled SDK imports.
 // v3 includes symbol derivation and the SDK 10.0.403 implicit-symbol table v1.
-pub const PROJECT_FILE_CAP: &str = "project_file_cap";
-pub const CONFIGURATION_FILE_CAP: &str = "configuration_file_cap";
-pub const CONFIGURATION_TOTAL_BYTE_CAP: &str = "configuration_total_byte_cap";
-pub const MEMBERSHIP_CAP_CODES: [&str; 3] = [
-    PROJECT_FILE_CAP,
-    CONFIGURATION_FILE_CAP,
-    CONFIGURATION_TOTAL_BYTE_CAP,
-];
+pub use brokk_bifrost_resolution::csharp_compilation::{
+    CONFIGURATION_FILE_CAP, CONFIGURATION_TOTAL_BYTE_CAP, IMPLICIT_SYMBOL_TABLE_VERSION,
+    MEMBERSHIP_CAP_CODES, PROJECT_FILE_CAP, STORAGE_LANGUAGE, compilation_input_digest,
+    is_membership_cap,
+};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn derivation_identity_before_last_token() -> [u8; 32] {
@@ -60,10 +63,6 @@ pub fn derivation_identity_before_last_token() -> [u8; 32] {
         "csharp-compilation-derivation",
         brokk_bifrost_core::lever_file!("csharp-compilation-derivation.tokens"),
     )
-}
-
-pub fn is_membership_cap(code: &str) -> bool {
-    MEMBERSHIP_CAP_CODES.contains(&code)
 }
 
 // #8632: parent-relative open items resolve before workspace portability.
@@ -91,200 +90,11 @@ pub fn derivation_identity() -> [u8; 32] {
     *IDENTITY
 }
 /// Rotate this table identity and derivation_identity() together when SDK rules change.
-pub const IMPLICIT_SYMBOL_TABLE_VERSION: &[u8] = b"sdk-10.0.403-named-open-v2";
-/// The storage language whose revisions publish compilation membership.
-pub const STORAGE_LANGUAGE: &str = "csharp";
-/// Hash selected configuration identities in unique, strictly increasing
-/// SQLite BINARY rel_path order. blob_oid is lowercase hexadecimal OID text.
-pub fn compilation_input_digest<'a>(
-    items: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
-) -> [u8; 32] {
-    let mut hasher = CanonicalHasher::new(b"bifrost-csharp-compilation-inputs:v2");
-    hasher.field("implicit_symbol_table", IMPLICIT_SYMBOL_TABLE_VERSION);
-    let mut previous: Option<&str> = None;
-    for (rel_path, blob_oid, present) in items {
-        debug_assert!(previous.is_none_or(|previous| previous < rel_path));
-        previous = Some(rel_path);
-        hasher.field(rel_path, blob_oid.as_bytes());
-        hasher.field("presence", &[u8::from(present)]);
-    }
-    hasher.finish()
-}
 const MAX_CONFIGURATION_FILES: usize = 16 * 1024;
 const MAX_CONFIGURATION_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONFIGURATION_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
-/// One selected configuration input, in path order.
-#[derive(Debug)]
-pub struct CSharpConfigurationInput {
-    pub rel_path: String,
-    /// `None` when the input exceeded a byte cap and was not read.
-    pub source: CSharpConfigurationSource,
-}
-
-#[derive(Debug, Clone)]
-pub enum CSharpConfigurationSource {
-    Absent,
-    Bytes(Box<[u8]>),
-    Capped,
-}
-
-impl CSharpConfigurationSource {
-    pub fn as_deref(&self) -> Option<&[u8]> {
-        match self {
-            Self::Bytes(bytes) => Some(bytes),
-            _ => None,
-        }
-    }
-    pub fn is_some(&self) -> bool {
-        matches!(self, Self::Bytes(_))
-    }
-    pub fn is_none(&self) -> bool {
-        !self.is_some()
-    }
-    pub fn as_ref(&self) -> Option<&[u8]> {
-        self.as_deref()
-    }
-}
-
-/// The membership rules one configuration derives.
-#[derive(Debug, Default)]
-pub struct CSharpCompilationFacts {
-    /// Ordered by project path; an implicit compilation (no project) is alone.
-    pub compilations: Vec<CSharpCompilationFact>,
-    /// Diagnostic summary of this derivation result's open items. Not persisted;
-    /// readers decide membership from the indexed item rows.
-    pub membership_complete: bool,
-    pub gaps: Vec<CSharpCompilationGap>,
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct CSharpCompilationFact {
-    /// Workspace-relative project path, `None` for the implicit compilation,
-    /// which holds every selected source.
-    pub project_path: Option<String>,
-    /// Compile items in evaluation order, the SDK default glob among them.
-    pub items: Vec<CSharpCompileItem>,
-    /// Ordinals into the enclosing fact set's canonical gaps, never copied text.
-    pub inventory_gap_indices: Vec<usize>,
-    /// Project paths of proven ProjectReference targets, each the
-    /// `project_path` of another fact in the same set.
-    pub references: Vec<String>,
-    /// Whether `references` are all of the project's direct references.
-    pub references_complete: bool,
-    /// Whether the project receives its references' references by the SDK
-    /// default, so readers may walk its edges transitively.
-    pub transitive_flow: bool,
-    pub metadata: CSharpCompilationMetadata,
-    pub symbols: CSharpSymbolEnvironment,
-}
-
-/// One selected compilation environment. Open environments deliberately list no symbols.
-#[derive(Debug, Clone)]
-pub struct CSharpSymbolEnvironment {
-    pub configuration: String,
-    pub target_framework: Option<String>,
-    pub open_reason: Option<String>,
-    pub symbols: Vec<(String, String)>,
-    pub named_open: Vec<String>,
-}
-
-impl Default for CSharpSymbolEnvironment {
-    fn default() -> Self {
-        Self {
-            configuration: "Debug".into(),
-            target_framework: None,
-            open_reason: Some("loose_files".into()),
-            symbols: Vec::new(),
-            named_open: Vec::new(),
-        }
-    }
-}
-
-impl CSharpSymbolEnvironment {
-    pub fn digest(&self) -> [u8; 32] {
-        debug_assert!(self.open_reason.is_none() || self.symbols.is_empty());
-        let mut hash = CanonicalHasher::new(
-            b"csharp-symbol-environment:derivation-v2:sdk-10.0.403-named-open-v2",
-        );
-        hash.field("configuration", self.configuration.as_bytes());
-        hash.field(
-            "framework",
-            self.target_framework.as_deref().unwrap_or("").as_bytes(),
-        );
-        hash.field(
-            "open_reason",
-            self.open_reason.as_deref().unwrap_or("").as_bytes(),
-        );
-        for (symbol, source) in &self.symbols {
-            hash.field(source, symbol.as_bytes());
-        }
-        for symbol in &self.named_open {
-            hash.field("named_open", symbol.as_bytes());
-        }
-        hash.finish()
-    }
-}
-
-/// Configuration facts read whole for one compilation, never retained as a workspace index.
-#[derive(Debug, Default, PartialEq, Clone)]
-pub struct CSharpCompilationMetadata {
-    /// None when configuration cannot establish an assembly name (including a loose compilation).
-    pub assembly_name: Option<String>,
-    pub global_usings: Vec<CSharpGlobalUsing>,
-    pub global_usings_complete: bool,
-    pub internals_visible_to: Vec<String>,
-    pub internals_visible_to_complete: bool,
-}
-
-/// SQL-readable positional [kind, segments, alias, origin] entry.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct CSharpGlobalUsing(pub String, pub Vec<String>, pub Option<String>, pub String);
-
-#[derive(Debug, Clone)]
-pub struct CSharpCompileItem {
-    pub kind: CSharpCompileItemKind,
-    /// A file, or for a tree the directory.
-    pub rel_path: String,
-    /// For a tree, directories it leaves out.
-    pub excluded_trees: Vec<String>,
-    pub gap_indices: Vec<usize>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CSharpCompileItemKind {
-    Include,
-    /// Every C# source below `rel_path`, outside `excluded_trees`.
-    IncludeTree,
-    /// The SDK default Compile glob of a project directory: an
-    /// [`Self::IncludeTree`] that also leaves out directories whose names
-    /// start with `.` (`**/.*/**`), with the build output roots as
-    /// `excluded_trees`.
-    DefaultTree,
-    Remove,
-    Open,
-    OpenTree,
-}
-
-impl CSharpCompileItemKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Include => "include",
-            Self::IncludeTree => "include_tree",
-            Self::DefaultTree => "default_tree",
-            Self::Remove => "remove",
-            Self::Open => "open",
-            Self::OpenTree => "open_tree",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CSharpCompilationGap {
-    pub code: String,
-    pub path: String,
-    pub evidence: String,
-}
+pub use brokk_bifrost_resolution::csharp_compilation::*;
 
 pub(super) const COMPILATION_METADATA_SQL: &str =
     "SELECT assembly_name, global_usings_complete, internals_visible_to_complete,
@@ -292,34 +102,13 @@ pub(super) const COMPILATION_METADATA_SQL: &str =
              FROM csharp_compilations WHERE set_id = ?1 AND compilation_id = ?2";
 
 /// Inputs to the preprocessor evaluator for one owning compilation.
-#[derive(Debug, PartialEq, Eq)]
-pub struct CSharpOwnerEnvironment {
-    pub owner_key: String,
-    pub symbols: Vec<String>,
-    pub named_open: Vec<String>,
-    pub closed: bool,
-    pub open_reason: Option<String>,
-}
+pub use brokk_bifrost_resolution::store_csharp_api::CSharpOwnerEnvironment;
 
 /// Only C# file versions carry a decision today; every other language publishes none.
 /// Content identity and local address of one compilation set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CSharpCompilationSetRef {
-    pub id: i64,
-    pub output_digest: [u8; 32],
-}
+pub use brokk_bifrost_resolution::store_csharp_api::CSharpCompilationSetRef;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UndecidedChainRow {
-    pub chain: u32,
-    pub directive_start: u32,
-    pub directive_end: u32,
-    pub omitted_nonblank: bool,
-    pub invalid_condition: bool,
-    pub unknown_symbols: Vec<String>,
-    pub open_reasons: Vec<String>,
-    pub disagreeing_owners: Vec<String>,
-}
+pub use brokk_bifrost_store_api::csharp_compilation::UndecidedChainRow;
 
 pub(super) const INSERT_UNDECIDED_CHAIN_SQL: &str = "INSERT INTO csharp_undecided_chains(blob_id,chain,directive_start,directive_end,omitted_nonblank,invalid_condition,unknown_symbols,open_reasons,disagreeing_owners) VALUES(?1,?2,?3,?4,?5,?6,jsonb(?7),jsonb(?8),jsonb(?9))";
 pub(super) const DELETE_STALE_EPOCH_CHAINS_SQL: &str =
@@ -333,18 +122,9 @@ pub(super) const DELETE_RECLAIMED_CHAINS_SQL: &str = "DELETE FROM csharp_undecid
                        SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3
                          AND generation <> COALESCE((SELECT generation FROM analysis_epochs WHERE lang = ?2), 0))";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnseenBranchFile {
-    pub rel_path: String,
-    pub variant: [u8; 32],
-    pub chains: Vec<UndecidedChainRow>,
-}
+pub use brokk_bifrost_store_api::csharp_compilation::UnseenBranchFile;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileVersionDecision {
-    pub decision_digest: [u8; 32],
-    pub assignment_digest: [u8; 32],
-}
+pub use brokk_bifrost_store_api::blob_declaration::FileVersionDecision;
 
 pub(super) fn decode_file_decision(
     row: &rusqlite::Row<'_>,
@@ -386,17 +166,13 @@ pub(super) const SELECTED_CONFIGURATIONS_SQL: &str =
 
 pub(super) const MISSING_DECISIONS_SQL: &str = "SELECT COUNT(*)
      FROM workspace_file_versions AS files
-     LEFT JOIN csharp_file_version_decisions AS decisions
-       ON decisions.file_version_id = files.file_version_id
      WHERE files.workspace_id = ?1 AND files.lang = 'csharp' AND files.generation = ?2
        AND files.input_kind = 'source' AND files.valid_until IS NULL
-       AND decisions.file_version_id IS NULL";
+       AND files.decision_digest IS NULL";
 
 pub(super) const SELECTED_FILE_DECISION_SQL: &str =
-    "SELECT decisions.decision_digest, decisions.assignment_digest
+    "SELECT files.decision_digest, files.assignment_digest
      FROM workspace_file_versions AS files
-     LEFT JOIN csharp_file_version_decisions AS decisions
-       ON decisions.file_version_id = files.file_version_id
      WHERE files.workspace_id = ?1 AND files.lang = ?2 AND files.generation = ?3
        AND files.input_kind = 'source' AND files.rel_path = ?4
        AND files.valid_from <= ?5 AND (files.valid_until IS NULL OR ?5 < files.valid_until)";
@@ -407,10 +183,9 @@ pub(super) const SELECTED_REFUSAL_PATHS_SQL: &str =
        AND valid_from <= ?4 AND (valid_until IS NULL OR ?4 < valid_until)";
 
 pub(super) const FILE_DECISION_SQL: &str =
-    "SELECT decisions.decision_digest, decisions.assignment_digest
+    "SELECT files.decision_digest, files.assignment_digest
      FROM workspace_file_versions AS files
-     JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
-     WHERE files.workspace_id = ?1 AND files.lang = ?2 AND files.generation = ?3
+     WHERE files.decision_digest IS NOT NULL AND files.workspace_id = ?1 AND files.lang = ?2 AND files.generation = ?3
        AND files.input_kind = 'source' AND files.rel_path = ?4
        AND files.valid_from <= ?5 AND (files.valid_until IS NULL OR ?5 < files.valid_until)";
 
@@ -423,22 +198,20 @@ pub(super) const UNSEEN_BRANCH_FILES_SQL: &str = "SELECT files.rel_path, blobs.p
     ON files.workspace_id = ?1 AND files.lang = 'csharp' AND files.generation = ?2
    AND files.blob_oid = blobs.blob_oid AND files.input_kind = 'source'
    AND files.valid_from <= ?3 AND (files.valid_until IS NULL OR ?3 < files.valid_until)
-  CROSS JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
-   AND decisions.decision_digest = blobs.parse_variant
+   AND files.decision_digest = blobs.parse_variant
  WHERE chains.omitted_nonblank = 1";
 
 pub(super) const UNCERTIFIED_SELECTED_CSHARP_SQL: &str = "SELECT files.rel_path
   FROM workspace_file_versions AS files INDEXED BY idx_workspace_file_versions_snapshot_kind
   LEFT JOIN analysis_epochs AS epochs ON epochs.lang = 'csharp' AND epochs.generation = files.generation
-  LEFT JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
   LEFT JOIN blobs ON blobs.blob_oid = files.blob_oid AND blobs.lang = 'csharp'
-    AND blobs.parse_variant = decisions.decision_digest AND blobs.generation = ?2
+    AND blobs.parse_variant = files.decision_digest AND blobs.generation = ?2
   LEFT JOIN blob_meta ON blob_meta.blob_id = blobs.id AND blob_meta.is_complete = 1
  WHERE files.workspace_id = ?1 AND files.lang = 'csharp' AND files.generation = ?2
    AND files.input_kind = 'source'
    AND files.valid_from <= ?3 AND (files.valid_until IS NULL OR ?3 < files.valid_until)
    AND NOT EXISTS (SELECT 1 FROM json_each(?4) AS overlays WHERE overlays.value = files.rel_path)
-   AND (epochs.lang IS NULL OR decisions.file_version_id IS NULL OR blob_meta.blob_id IS NULL)";
+   AND (epochs.lang IS NULL OR files.decision_digest IS NULL OR blob_meta.blob_id IS NULL)";
 
 pub(super) const REFERENCED_SYMBOLS_SQL: &str = "SELECT symbols.symbol FROM blobs AS keys
      JOIN csharp_source_condition_symbols AS symbols ON symbols.blob_id = keys.id
@@ -1026,16 +799,7 @@ pub struct SelectedCSharpCompilations<'a> {
     index: Arc<CSharpRuleIndex>,
 }
 
-#[derive(Debug, Clone)]
-pub struct SelectedCSharpCompilationConfiguration {
-    pub project_path: Option<String>,
-    pub configuration: String,
-    pub target_framework: Option<String>,
-    pub symbols: Vec<String>,
-    pub named_open: Vec<String>,
-    pub closed: bool,
-    pub open_reason: Option<String>,
-}
+pub use brokk_bifrost_resolution::store_csharp_api::SelectedCSharpCompilationConfiguration;
 
 impl AnalyzerStore {
     /// The current-format compilation set selected by this retained snapshot.
@@ -1245,12 +1009,7 @@ impl AnalyzerStore {
     }
 }
 
-#[derive(Debug)]
-pub struct SelectedUnseenBranchCensus {
-    pub uncertified_count: u64,
-    pub sample: Vec<String>,
-    pub rows: Vec<UnseenBranchFile>,
-}
+pub use brokk_bifrost_resolution::store_csharp_api::SelectedUnseenBranchCensus;
 
 fn read_unseen_branch_files(
     conn: &rusqlite::Connection,
@@ -1350,26 +1109,57 @@ impl AnalyzerStore {
         generation: super::GenerationId,
         captured: &[super::workspace_inputs::WorkspaceConfigurationInput],
     ) -> Result<Option<CSharpCompilationSetRef>> {
+        let captured: Vec<_> = captured
+            .iter()
+            .map(|input| CSharpCapturedConfigurationInput {
+                relative_path: &input.relative_path,
+                content_oid: input.content_oid(),
+                source_bytes: input.source_bytes(),
+                file_present: input.file_present,
+            })
+            .collect();
+        self.derive_csharp_compilation_set_from_inputs(workspace_id, generation, &captured)
+    }
+
+    pub(crate) fn derive_csharp_compilation_set_from_inputs(
+        &self,
+        workspace_id: &super::WorkspaceId,
+        generation: super::GenerationId,
+        captured: &[CSharpCapturedConfigurationInput<'_>],
+    ) -> Result<Option<CSharpCompilationSetRef>> {
         let mut hasher = CanonicalHasher::new(b"bifrost-csharp-compilation-inputs:v2");
         hasher.field("implicit_symbol_table", IMPLICIT_SYMBOL_TABLE_VERSION);
         let mut previous: Option<&str> = None;
         for input in captured {
             assert!(
-                previous.is_none_or(|path| path < input.relative_path.as_str()),
+                previous.is_none_or(|path| path < input.relative_path),
                 "configuration inputs must be ordered by unique path"
             );
-            previous = Some(&input.relative_path);
-            hasher.field(
-                &input.relative_path,
-                input.content_oid().to_string().as_bytes(),
-            );
+            previous = Some(input.relative_path);
+            let derived_oid = git2::Oid::hash_object(git2::ObjectType::Blob, input.source_bytes)
+                .map_err(|error| {
+                    StoreError::new(format!("hashing C# configuration input: {error}"))
+                })?;
+            if input.content_oid != derived_oid {
+                return Err(StoreError::corrupt(format!(
+                    "C# configuration input OID mismatch for {}",
+                    input.relative_path
+                )));
+            }
+            if !input.file_present && !input.source_bytes.is_empty() {
+                return Err(StoreError::corrupt(format!(
+                    "absent C# configuration input has bytes for {}",
+                    input.relative_path
+                )));
+            }
+            hasher.field(input.relative_path, derived_oid.to_string().as_bytes());
             hasher.field("presence", &[u8::from(input.file_present)]);
         }
         let input_digest = hasher.finish();
         let (inputs, gaps) = bounded_configuration_inputs(captured.iter().map(|input| {
-            let bytes = input.source_bytes();
+            let bytes = input.source_bytes;
             Ok((
-                input.relative_path.clone(),
+                input.relative_path.to_owned(),
                 Some(bytes.len()),
                 (bytes.len() <= MAX_CONFIGURATION_FILE_BYTES).then(|| bytes.to_vec()),
                 Some(input.file_present),
@@ -1702,12 +1492,7 @@ impl SelectedCSharpCompilations<'_> {
     }
 }
 
-#[derive(Debug)]
-pub struct CSharpOpenInventory {
-    pub compilation_id: i64,
-    pub project_path: Option<String>,
-    pub gaps: Vec<CSharpCompilationGap>,
-}
+pub use brokk_bifrost_resolution::store_csharp_api::CSharpOpenInventory;
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -1721,23 +1506,9 @@ pub fn source_enumeration_recomputes_for_test() -> usize {
 }
 
 /// One file's placements. Open compilations never erase independent proven ones.
-#[derive(Debug, Default)]
-pub struct CSharpMembership {
-    pub proven: Vec<i64>,
-    pub open: Vec<CSharpOpenPlacement>,
-}
-#[derive(Debug)]
-pub struct CSharpOpenPlacement {
-    pub compilation_id: i64,
-    pub project_path: Option<String>,
-    pub regions: CSharpOpenRegions,
-}
-#[derive(Debug)]
-pub struct CSharpOpenRegion {
-    pub kind: String,
-    pub rel_path: String,
-    pub gaps: Vec<CSharpCompilationGap>,
-}
+pub use brokk_bifrost_resolution::store_csharp_api::CSharpMembership;
+pub use brokk_bifrost_resolution::store_csharp_api::CSharpOpenPlacement;
+pub use brokk_bifrost_resolution::store_csharp_api::CSharpOpenRegion;
 fn decode_gaps(encoded: &str) -> Result<Vec<CSharpCompilationGap>> {
     let rows: Vec<[String; 3]> = serde_json::from_str(encoded)
         .map_err(|e| super::StoreError::corrupt(format!("invalid C# gap pointers: {e}")))?;
@@ -2099,19 +1870,41 @@ impl<'a> CSharpCompilationView<'a> {
         ) {
             return Ok(membership);
         }
-        let blob = self.conn.query_row(
-            "SELECT blobs.id FROM workspace_file_versions files
-             JOIN csharp_file_version_decisions decisions USING(file_version_id)
-             JOIN blobs ON blobs.blob_oid=files.blob_oid AND blobs.lang=files.lang
-               AND blobs.generation=files.generation AND blobs.parse_variant=decisions.decision_digest
+        let blob = self
+            .conn
+            .query_row(
+                "SELECT blobs.id FROM workspace_file_versions files
+             LEFT JOIN blobs ON blobs.blob_oid=files.blob_oid AND blobs.lang=files.lang
+               AND blobs.generation=files.generation AND blobs.parse_variant=files.decision_digest
              WHERE files.workspace_id=?1 AND files.lang='csharp' AND files.generation=?2
                AND files.rel_path=?3 AND files.input_kind='source'
                AND files.valid_from<=?4 AND (files.valid_until IS NULL OR ?4<files.valid_until)",
-            params![self.snapshot.workspace_id.as_str(), self.snapshot.generation.0,
-                rel_path, self.snapshot.revision], |row| row.get::<_, i64>(0),
-        ).optional()?;
+                params![
+                    self.snapshot.workspace_id.as_str(),
+                    self.snapshot.generation.0,
+                    rel_path,
+                    self.snapshot.revision
+                ],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+
         match blob {
-            Some(blob) => self.with_file_program_evidence(validated, membership, blob, rel_path),
+            Some(Some(blob)) => {
+                self.with_file_program_evidence(validated, membership, blob, rel_path)
+            }
+            Some(None) => Ok(SelectedCSharpMembership::Unproven {
+                #[cfg(any(test, feature = "test-support"))]
+                code: "resolution_unavailable",
+                #[cfg(any(test, feature = "test-support"))]
+                evidence: format!("resolution_unavailable: {rel_path}"),
+                #[cfg(any(test, feature = "test-support"))]
+                gaps: vec![CSharpCompilationGap {
+                    code: "resolution_unavailable".into(),
+                    path: rel_path.into(),
+                    evidence: "current resolution facts are unavailable".into(),
+                }],
+            }),
             None => Ok(membership),
         }
     }
@@ -2128,24 +1921,36 @@ impl<'a> CSharpCompilationView<'a> {
             && members.proven.is_empty()
             && members.open.is_empty()
         {
-            let evidence: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM resolution_gap_reasons WHERE blob_id=?1 AND origin=?2)",
+            let (current, evidence): (bool, bool) = self.conn.query_row(
+                FILE_PROGRAM_EVIDENCE_SQL,
                 params![blob, super::resolution_prepare::resolution_rows::gap_origin_code(
                     crate::analyzer::resolution::LoweringGapOrigin::Extracted(
                         brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::FileProgramEvidence))],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if evidence {
+            if !current || evidence {
+                #[cfg(any(test, feature = "test-support"))]
+                let (code, detail) = if current {
+                    (
+                        "file_program_unevaluated",
+                        "file program membership has not been evaluated",
+                    )
+                } else {
+                    (
+                        "resolution_unavailable",
+                        "current resolution facts are unavailable",
+                    )
+                };
                 return Ok(SelectedCSharpMembership::Unproven {
                     #[cfg(any(test, feature = "test-support"))]
-                    code: "file_program_unevaluated",
+                    code,
                     #[cfg(any(test, feature = "test-support"))]
-                    evidence: format!("file_program_unevaluated: {_rel_path}"),
+                    evidence: format!("{code}: {_rel_path}"),
                     #[cfg(any(test, feature = "test-support"))]
                     gaps: vec![CSharpCompilationGap {
-                        code: "file_program_unevaluated".into(),
+                        code: code.into(),
                         path: _rel_path.into(),
-                        evidence: "file program membership has not been evaluated".into(),
+                        evidence: detail.into(),
                     }],
                 });
             }
@@ -2461,21 +2266,66 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#15980: independently supplied configuration OIDs could persist edited C# rules under stale input identities"
+    )]
+    fn csharp_compilation_rejects_configuration_oid_bytes_mismatch_without_publication() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let source_bytes = b"<Project><PropertyGroup><DefineConstants>EDITED</DefineConstants></PropertyGroup></Project>";
+        let stale_oid = git2::Oid::hash_object(git2::ObjectType::Blob, b"<Project />").unwrap();
+        let actual_oid = git2::Oid::hash_object(git2::ObjectType::Blob, source_bytes).unwrap();
+        for (content_oid, file_present) in [(stale_oid, true), (actual_oid, false)] {
+            let error = store
+                .derive_csharp_compilation_set_from_inputs(
+                    &super::super::WorkspaceId(WORKSPACE.to_owned()),
+                    super::super::GenerationId(0),
+                    &[CSharpCapturedConfigurationInput {
+                        relative_path: "App.csproj",
+                        content_oid,
+                        source_bytes,
+                        file_present,
+                    }],
+                )
+                .unwrap_err();
+            assert_eq!(error.kind, super::super::StoreErrorKind::Corrupt);
+            let sets: i64 = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM csharp_compilation_sets", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(sets, 0, "invalid captured input must never publish rules");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#10342: local covering gaps poisoned global using certificates"
     )]
     fn csharp_compilation_enumeration_predicates_follow_error_edits() {
         use super::super::resolution_prepare::resolution_rows::gap_origin_code;
+        use crate::analyzer::Language;
         use crate::analyzer::resolution::LoweringGapOrigin;
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
         let store = AnalyzerStore::open_ephemeral().unwrap();
+        let trial = super::super::resolution::csharp_trial_bundle_epoch();
+        store
+            .ensure_resolution_producer_epoch_value("csharp", Language::CSharp, trial)
+            .unwrap();
         let conn = store.conn.lock().unwrap();
         let _fixture = super::super::sealed_families::Fixture::new(&conn);
         conn.execute_batch("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,'1111111111111111111111111111111111111111','csharp',1);
-            INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,logical_rows,payload_bytes,publication_state,expected_semantic_site_count) VALUES(1,'csharp','csharp','test',zeroblob(32),1,0,'complete',0);
+            INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,logical_rows,payload_bytes,publication_state,expected_semantic_site_count) VALUES(1,'csharp','csharp',(SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='csharp'),zeroblob(32),1,0,'complete',0);
             INSERT INTO resolution_gap_reasons VALUES(1,0,0,0);
             INSERT INTO resolution_gaps VALUES(1,1,0,0,0,0);
             CREATE TEMP TABLE selected_csharp_compilation_members(compilation_id INTEGER,rel_path TEXT,blob_id INTEGER);
             INSERT INTO selected_csharp_compilation_members VALUES(1,'Peer.cs',1);").unwrap();
+        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'csharp',1,1)", [WORKSPACE]).unwrap();
+        conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,input_kind,projection_digest,valid_from) VALUES(?1,'csharp',1,'Peer.cs','1111111111111111111111111111111111111111','source',?2,1)", params![WORKSPACE, "a".repeat(64)]).unwrap();
+        conn.execute("INSERT INTO csharp_compilation_sets(set_id,workspace_id,lang,generation,derivation_identity,input_digest,output_digest,gaps) VALUES(1,?1,'csharp',1,zeroblob(32),zeroblob(32),zeroblob(32),jsonb('[]'))", [WORKSPACE]).unwrap();
+        conn.execute_batch("INSERT INTO csharp_compilations(compilation_id,set_id,references_complete,transitive_flow,global_usings_complete,internals_visible_to_complete,global_usings,internals_visible_to) VALUES(1,1,1,0,1,1,jsonb('[]'),jsonb('[]'));").unwrap();
+        conn.execute("INSERT INTO csharp_compilation_members(workspace_id,lang,generation,compilation_id,rel_path,file_version_id,valid_from) SELECT ?1,'csharp',1,1,'Peer.cs',file_version_id,1 FROM workspace_file_versions WHERE workspace_id=?1", [WORKSPACE]).unwrap();
         for (kind, incomplete) in [
             (ResolutionGapKind::UnsupportedRoute, false),
             (ResolutionGapKind::CompilationImportsUnenumerated, true),
@@ -2492,9 +2342,265 @@ mod tests {
             let overlay: String = conn
                 .query_row(extent::OVERLAY_COUNTS_SQL, [1], |row| row.get(2))
                 .unwrap();
+            let enumerated: Vec<String> = conn
+                .prepare(extent::SOURCE_ENUMERATION_SQL)
+                .unwrap()
+                .query_map(params![WORKSPACE, 1, 1, 1], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(
+                enumerated,
+                if incomplete { vec!["Peer.cs"] } else { vec![] }
+            );
             assert_eq!(delta, incomplete);
             assert_eq!(overlay, if incomplete { "[\"Peer.cs\"]" } else { "[]" });
         }
+        conn.execute("UPDATE resolution_gap_reasons SET origin=29", [])
+            .unwrap();
+        conn.execute("INSERT INTO csharp_compilation_using_coverage(workspace_id,lang,generation,compilation_id,valid_from,membership_complete,publications_expected,publications_installed,metadata_complete,reasons) VALUES(?1,'csharp',1,1,1,1,1,1,1,jsonb(?2))", params![WORKSPACE, r#"[{"kind":"source_enumeration","paths":["Peer.cs"]}]"#]).unwrap();
+        conn.execute_batch("INSERT INTO csharp_compilations(compilation_id,set_id,references_complete,transitive_flow,global_usings_complete,internals_visible_to_complete,global_usings,internals_visible_to) VALUES(2,1,1,0,1,1,jsonb('[]'),jsonb('[]'));").unwrap();
+        conn.execute("INSERT INTO csharp_compilation_members(workspace_id,lang,generation,compilation_id,rel_path,file_version_id,valid_from) SELECT ?1,'csharp',1,2,'Peer.cs',file_version_id,1 FROM workspace_file_versions WHERE workspace_id=?1", [WORKSPACE]).unwrap();
+        conn.execute("INSERT INTO csharp_compilation_using_coverage(workspace_id,lang,generation,compilation_id,valid_from,membership_complete,publications_expected,publications_installed,metadata_complete,reasons) VALUES(?1,'csharp',1,2,1,1,1,0,1,jsonb('[{\"kind\":\"publications\"}]'))", [WORKSPACE]).unwrap();
+        conn.execute_batch("INSERT INTO csharp_using_publications VALUES(1,'older-epoch'); INSERT INTO resolution_root_imports(blob_id,import_site,root_scope,anchor,position,kind,bound_name) VALUES(1,0,0,'root',NULL,'glob',NULL);").unwrap();
+        conn.execute("INSERT INTO csharp_global_using_extent(workspace_id,lang,generation,compilation_id,rel_path,blob_id,import_site,valid_from) VALUES(?1,'csharp',1,1,'Peer.cs',1,0,1)", [WORKSPACE]).unwrap();
+        drop(_fixture);
+        drop(conn);
+        store
+            .ensure_resolution_producer_epoch("csharp", Language::CSharp)
+            .unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        let (delta, enumerated) = super::super::test_support::with_resolution_read_audit(
+            &mut conn,
+            false,
+            |conn, audit| {
+                let delta: bool = audit
+                    .prepare_gated(conn, extent::BLOB_COVERING_GAP_SQL)
+                    .unwrap()
+                    .query_row([1], |row| row.get(0))
+                    .unwrap();
+                let enumerated: Vec<String> = audit
+                    .prepare_gated(conn, extent::SOURCE_ENUMERATION_SQL)
+                    .unwrap()
+                    .query_map(params![WORKSPACE, 1, 1, 1], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+                (delta, enumerated)
+            },
+        );
+        let overlay: String = conn
+            .query_row(extent::OVERLAY_COUNTS_SQL, [1], |row| row.get(2))
+            .unwrap();
+        assert!(enumerated.is_empty());
+        assert!(!delta);
+        assert_eq!(overlay, "[]");
+        let (installed, reasons): (i64, String) = conn.query_row("SELECT publications_installed,json(reasons) FROM csharp_compilation_using_coverage", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(installed, 0);
+        assert_eq!(conn.query_row("SELECT count(*) FROM csharp_compilation_using_coverage WHERE publications_installed=0", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert!(
+            reasons.contains("publications") && !reasons.contains("source_enumeration"),
+            "{reasons}"
+        );
+        for table in ["csharp_using_publications", "csharp_global_using_extent"] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0,
+                "{table}"
+            );
+        }
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0
+        );
+        // A retained mark at the active epoch must be counted, including its
+        // active covering gap, instead of being cleared with obsolete marks.
+        let _fixture = super::super::sealed_families::Fixture::new(&conn);
+        conn.execute("UPDATE resolution_fragment_interiors SET producer_epoch=(SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='csharp')", []).unwrap();
+        conn.execute("INSERT INTO csharp_using_publications SELECT 1,producer_epoch FROM resolution_producer_epochs WHERE lang='csharp'", []).unwrap();
+        let active: String = conn
+            .query_row(
+                "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='csharp'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        extent::retire_obsolete_epoch(&tx, &active).unwrap();
+        tx.commit().unwrap();
+        let correct: i64 = conn.query_row("SELECT count(*) FROM csharp_compilation_using_coverage WHERE publications_installed=1 AND json_extract(reasons,'$[0].kind')='source_enumeration'", [], |r| r.get(0)).unwrap();
+        assert_eq!(correct, 2);
+        // Simulate a baseline store already at the active epoch but retaining
+        // accounting written by an older producer.
+        conn.execute(
+            "UPDATE csharp_using_publications SET producer_epoch='older-epoch'",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO csharp_global_using_extent(workspace_id,lang,generation,compilation_id,rel_path,blob_id,import_site,valid_from) VALUES(?1,'csharp',1,1,'Peer.cs',1,0,1)", [WORKSPACE]).unwrap();
+        drop(_fixture);
+        drop(conn);
+        assert!(
+            !store
+                .ensure_resolution_producer_epoch("csharp", Language::CSharp)
+                .unwrap()
+        );
+        let conn = store.conn.lock().unwrap();
+        for table in ["csharp_using_publications", "csharp_global_using_extent"] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0,
+                "{table}"
+            );
+        }
+        assert_eq!(conn.query_row("SELECT count(*) FROM csharp_compilation_using_coverage WHERE publications_installed=0", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+        // An unmarked extent alone also needs cleanup at an unchanged epoch.
+        conn.execute("INSERT INTO csharp_global_using_extent(workspace_id,lang,generation,compilation_id,rel_path,blob_id,import_site,valid_from) VALUES(?1,'csharp',1,1,'Peer.cs',1,0,1)", [WORKSPACE]).unwrap();
+        drop(conn);
+        assert!(
+            !store
+                .ensure_resolution_producer_epoch("csharp", Language::CSharp)
+                .unwrap()
+        );
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM csharp_global_using_extent", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        // A current mark on a stale interior is invalid too: both the mark
+        // and its extent must be removed and the repair must be idempotent.
+        let fixture = super::super::sealed_families::Fixture::new(&conn);
+        conn.execute(
+            "UPDATE resolution_fragment_interiors SET producer_epoch='stale-again'",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO csharp_using_publications SELECT 1,producer_epoch FROM resolution_producer_epochs WHERE lang='csharp'", []).unwrap();
+        conn.execute("INSERT INTO csharp_global_using_extent(workspace_id,lang,generation,compilation_id,rel_path,blob_id,import_site,valid_from) VALUES(?1,'csharp',1,1,'Peer.cs',1,0,1)", [WORKSPACE]).unwrap();
+        drop(fixture);
+        drop(conn);
+        assert!(
+            !store
+                .ensure_resolution_producer_epoch("csharp", Language::CSharp)
+                .unwrap()
+        );
+        let conn = store.conn.lock().unwrap();
+        for table in ["csharp_using_publications", "csharp_global_using_extent"] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0,
+                "{table}"
+            );
+        }
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(!extent::has_obsolete_epoch_accounting(&tx, &active).unwrap());
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: returning to a prior C# epoch lost its global using publication"
+    )]
+    fn csharp_epoch_round_trip_restores_existing_global_usings() {
+        use crate::analyzer::Language;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store
+            .ensure_resolution_producer_epoch("csharp", Language::CSharp)
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let fixture = super::super::sealed_families::Fixture::new(&conn);
+        conn.execute_batch("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,'1111111111111111111111111111111111111111','csharp',1);
+            INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version) VALUES(1,'csharp',0,'',0,0,0,0,0,0,0,0,1,1);
+            INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(1,1,0,0,0,0,0,0,0,1,0,'building');
+            UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=1;
+            INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,logical_rows,payload_bytes,publication_state,expected_semantic_site_count) VALUES(1,'csharp','csharp',(SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='csharp'),zeroblob(32),1,0,'complete',0);
+            INSERT INTO resolution_root_imports(blob_id,import_site,root_scope,anchor,position,kind,bound_name) VALUES(1,0,0,'root',NULL,'glob',NULL);
+            INSERT INTO resolution_compilation_imports VALUES(1,0);").unwrap();
+        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'csharp',1,1)", [WORKSPACE]).unwrap();
+        conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,input_kind,projection_digest,valid_from) VALUES(?1,'csharp',1,'Peer.cs','1111111111111111111111111111111111111111','source',?2,1)", params![WORKSPACE,"a".repeat(64)]).unwrap();
+        conn.execute("INSERT INTO csharp_compilation_sets(set_id,workspace_id,lang,generation,derivation_identity,input_digest,output_digest,gaps) VALUES(1,?1,'csharp',1,zeroblob(32),zeroblob(32),zeroblob(32),jsonb('[]'))", [WORKSPACE]).unwrap();
+        conn.execute_batch("INSERT INTO csharp_compilations(compilation_id,set_id,references_complete,transitive_flow,global_usings_complete,internals_visible_to_complete,global_usings,internals_visible_to) VALUES(1,1,1,0,1,1,jsonb('[]'),jsonb('[]'));").unwrap();
+        conn.execute("INSERT INTO csharp_compilation_members(workspace_id,lang,generation,compilation_id,rel_path,file_version_id,valid_from) SELECT ?1,'csharp',1,1,'Peer.cs',file_version_id,1 FROM workspace_file_versions WHERE workspace_id=?1", [WORKSPACE]).unwrap();
+        conn.execute("INSERT INTO csharp_compilation_using_coverage(workspace_id,lang,generation,compilation_id,valid_from,membership_complete,publications_expected,publications_installed,metadata_complete,reasons) VALUES(?1,'csharp',1,1,1,1,1,1,1,jsonb('[]'))", [WORKSPACE]).unwrap();
+        conn.execute("INSERT INTO csharp_using_publications SELECT 1,producer_epoch FROM resolution_producer_epochs WHERE lang='csharp'", []).unwrap();
+        conn.execute("INSERT INTO csharp_global_using_extent(workspace_id,lang,generation,compilation_id,rel_path,blob_id,import_site,valid_from) VALUES(?1,'csharp',1,1,'Peer.cs',1,0,1)", [WORKSPACE]).unwrap();
+        assert!(
+            conn.query_row(
+                "SELECT available FROM source_fact_readiness WHERE blob_id=1",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        drop(fixture);
+        drop(conn);
+        assert!(
+            store
+                .ensure_resolution_producer_epoch_value(
+                    "csharp",
+                    Language::CSharp,
+                    super::super::resolution::csharp_trial_bundle_epoch()
+                )
+                .unwrap()
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            let (marks, extents, installed, reasons): (i64,i64,i64,String) = conn.query_row("SELECT (SELECT count(*) FROM csharp_using_publications),(SELECT count(*) FROM csharp_global_using_extent),publications_installed,json(reasons) FROM csharp_compilation_using_coverage", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+            assert_eq!((marks, extents, installed), (0, 0, 0));
+            assert!(reasons.contains("publications"), "{reasons}");
+        }
+        assert!(
+            store
+                .ensure_resolution_producer_epoch("csharp", Language::CSharp)
+                .unwrap()
+        );
+        let conn = store.conn.lock().unwrap();
+        let (marks, extents, installed): (i64,i64,i64) = conn.query_row("SELECT (SELECT count(*) FROM csharp_using_publications),(SELECT count(*) FROM csharp_global_using_extent),publications_installed FROM csharp_compilation_using_coverage", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!((marks, extents, installed), (1, 1, 1));
+        let epoch = super::super::resolution::resolution_bundle_epoch(Language::CSharp);
+        assert!(!extent::has_obsolete_epoch_accounting(&conn, epoch).unwrap());
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+        // A store already returned to A by older code also repairs an absent
+        // mark without claiming that the epoch itself changed.
+        conn.execute_batch("DELETE FROM csharp_global_using_extent; DELETE FROM csharp_using_publications; UPDATE csharp_compilation_using_coverage SET publications_installed=0,reasons=jsonb('[{\"kind\":\"publications\"}]');").unwrap();
+        assert!(extent::has_obsolete_epoch_accounting(&conn, epoch).unwrap());
+        drop(conn);
+        assert!(
+            !store
+                .ensure_resolution_producer_epoch("csharp", Language::CSharp)
+                .unwrap()
+        );
+        let conn = store.conn.lock().unwrap();
+        let restored: (i64,i64,i64) = conn.query_row("SELECT (SELECT count(*) FROM csharp_using_publications),(SELECT count(*) FROM csharp_global_using_extent),publications_installed FROM csharp_compilation_using_coverage", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(restored, (1, 1, 1));
+        assert!(!extent::has_obsolete_epoch_accounting(&conn, epoch).unwrap());
     }
 
     #[test]
@@ -2592,8 +2698,7 @@ mod tests {
             SELECT id,0,0,1,1,0,jsonb('[]'),jsonb('[]'),jsonb('[]') FROM blobs;
             INSERT INTO csharp_undecided_chains(blob_id,chain,directive_start,directive_end,omitted_nonblank,invalid_condition,unknown_symbols,open_reasons,disagreeing_owners)
             SELECT id,1,2,3,0,0,jsonb('[]'),jsonb('[]'),jsonb('[]') FROM blobs WHERE generation=1 LIMIT 1;
-            INSERT INTO csharp_file_version_decisions(file_version_id,decision_digest,assignment_digest)
-            SELECT file_version_id,zeroblob(32),zeroblob(32) FROM workspace_file_versions WHERE rel_path='App/Source000.cs';").unwrap();
+            UPDATE workspace_file_versions SET decision_digest=zeroblob(32),assignment_digest=zeroblob(32) WHERE rel_path='App/Source000.cs';").unwrap();
         conn.execute(
             "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'csharp',2,1)",
             [WORKSPACE],
@@ -2619,7 +2724,7 @@ mod tests {
             ),
         ] {
             conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,'csharp',?2,?3,?4,?5,1)",params![workspace,generation,path,oid,"0".repeat(64)]).unwrap();
-            conn.execute("INSERT INTO csharp_file_version_decisions(file_version_id,decision_digest,assignment_digest) VALUES(?1,zeroblob(32),zeroblob(32))",[conn.last_insert_rowid()]).unwrap();
+            conn.execute("UPDATE workspace_file_versions SET decision_digest=zeroblob(32),assignment_digest=zeroblob(32) WHERE file_version_id=?1",[conn.last_insert_rowid()]).unwrap();
         }
         conn.execute(
             "INSERT INTO csharp_compilation_sets(
@@ -2786,7 +2891,7 @@ mod tests {
             );
             tx.commit().unwrap();
         }
-        let cases: [(&str, Vec<Vec<&str>>); 31] = [
+        let cases: [(&str, Vec<Vec<&str>>); 32] = [
             (
                 "csharp_compilation_metadata",
                 vec![vec!["USING INTEGER PRIMARY KEY"]],
@@ -2804,13 +2909,10 @@ mod tests {
             ),
             (
                 "csharp_selected_file_decision",
-                vec![
-                    vec![
-                        "idx_workspace_file_versions_snapshot_path",
-                        "idx_workspace_file_versions_snapshot_kind",
-                    ],
-                    vec!["USING INTEGER PRIMARY KEY"],
-                ],
+                vec![vec![
+                    "idx_workspace_file_versions_snapshot_path",
+                    "idx_workspace_file_versions_snapshot_kind",
+                ]],
             ),
             (
                 "csharp_selected_refusal_paths",
@@ -2821,13 +2923,10 @@ mod tests {
             ),
             (
                 "csharp_file_version_decision",
-                vec![
-                    vec![
-                        "idx_workspace_file_versions_snapshot_path",
-                        "idx_workspace_file_versions_snapshot_kind",
-                    ],
-                    vec!["USING INTEGER PRIMARY KEY"],
-                ],
+                vec![vec![
+                    "idx_workspace_file_versions_snapshot_path",
+                    "idx_workspace_file_versions_snapshot_kind",
+                ]],
             ),
             (
                 "csharp_referenced_symbols",
@@ -2839,10 +2938,7 @@ mod tests {
             ),
             (
                 "csharp_missing_decisions",
-                vec![
-                    vec!["idx_workspace_file_versions"],
-                    vec!["USING INTEGER PRIMARY KEY"],
-                ],
+                vec![vec!["idx_workspace_file_versions"]],
             ),
             (
                 "workspace_path_parse_variants",
@@ -2852,7 +2948,6 @@ mod tests {
                         "idx_workspace_file_versions_snapshot_path",
                         "idx_workspace_file_versions_snapshot_kind",
                     ],
-                    vec!["USING INTEGER PRIMARY KEY"],
                 ],
             ),
             (
@@ -2892,12 +2987,18 @@ mod tests {
                 "csharp_uncertified_selected",
                 vec![
                     vec!["idx_workspace_file_versions_snapshot_kind"],
-                    vec!["SEARCH decisions USING INTEGER PRIMARY KEY"],
                     vec![
                         "SEARCH blobs USING COVERING INDEX",
                         "SEARCH blobs USING INDEX",
                     ],
                     vec!["SEARCH blob_meta USING PRIMARY KEY"],
+                ],
+            ),
+            (
+                "csharp_extent_retained_mark_members",
+                vec![
+                    vec!["idx_csharp_members_snapshot"],
+                    vec!["SEARCH p USING INTEGER PRIMARY KEY"],
                 ],
             ),
             (
@@ -2928,7 +3029,6 @@ mod tests {
                     vec!["SCAN chains USING INDEX idx_csharp_undecided_chains_nonblank"],
                     vec!["SEARCH blobs USING INTEGER PRIMARY KEY"],
                     vec!["SEARCH files USING INDEX idx_workspace_file_versions_snapshot_blob"],
-                    vec!["SEARCH decisions USING INTEGER PRIMARY KEY"],
                 ],
             ),
             (

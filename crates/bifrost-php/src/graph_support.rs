@@ -218,8 +218,15 @@ mod graph_publication_tests {
             &self,
             _: &ProjectFile,
             _: &dyn Fn() -> bool,
-        ) -> Option<Arc<PhpFileSourceFacts>> {
-            Some(self.0.clone())
+        ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PhpFileSourceFacts>>>
+        {
+            Some(Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::new(u64::MAX),
+                    (*self.0).clone(),
+                    self.0.estimated_retained_bytes(),
+                ),
+            ))
         }
     }
     impl TypeHierarchyProvider for Source {

@@ -52,8 +52,55 @@ pub fn contains_glob_syntax(pattern: &str) -> bool {
     pattern.contains(['*', '?', '['])
 }
 
+/// Whether a caller-supplied path selector is a glob. A Windows verbatim
+/// prefix (`\\?\C:\`) is not part of the pattern, so only what follows it is
+/// checked: the `?` in the prefix is not glob syntax, and an absolute
+/// verbatim spelling of a literal file stays a literal.
+pub fn selector_has_glob_syntax(raw: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let mut components = Path::new(raw).components();
+        if let Some(Component::Prefix(prefix)) = components.next()
+            && prefix.kind().is_verbatim()
+        {
+            return contains_glob_syntax(components.as_path().to_string_lossy().as_ref());
+        }
+    }
+    contains_glob_syntax(raw)
+}
+
+/// Whether a failed lookup proves that no entry exists at the path: the entry
+/// is missing, or (on Windows) the name is one the filesystem cannot
+/// represent, so nothing can exist under it. Windows rejects `*`, `?`, `<`,
+/// `>`, `|` and `"` in a name with `ERROR_INVALID_NAME`; such a spelling (a
+/// glob tried as a literal first, or a symbol that looks like a path) is
+/// absent, never a containment refusal. Elsewhere `InvalidFilename` is
+/// `ENAMETOOLONG`, which a whole pathname over `PATH_MAX` raises even when
+/// the entry exists, so it stays an uncertain answer.
+pub fn is_absent_entry_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || (cfg!(windows) && error.kind() == std::io::ErrorKind::InvalidFilename)
+}
+
 pub fn rel_path_string(file: &ProjectFile) -> String {
     file.rel_path().to_string_lossy().replace('\\', "/")
+}
+
+/// Order two files exactly as comparing their [`rel_path_string`] values.
+///
+/// Valid Unicode paths compare without allocating: `String` order is byte
+/// order, and replacing the single-byte `\` with `/` maps bytes one to one.
+/// Only a non-Unicode path falls back to the two lossy strings, which are
+/// transient and bounded by the two path lengths, not by any caller's count.
+pub fn compare_rel_path_strings(left: &ProjectFile, right: &ProjectFile) -> std::cmp::Ordering {
+    fn slash_bytes(path: &str) -> impl Iterator<Item = u8> + '_ {
+        path.bytes()
+            .map(|byte| if byte == b'\\' { b'/' } else { byte })
+    }
+    match (left.rel_path().to_str(), right.rel_path().to_str()) {
+        (Some(left), Some(right)) => slash_bytes(left).cmp(slash_bytes(right)),
+        _ => rel_path_string(left).cmp(&rel_path_string(right)),
+    }
 }
 
 /// Whether `path` starts with a Windows drive-absolute prefix.
@@ -784,6 +831,28 @@ mod path_properties {
             let rendered = rel_path_string(&file);
             prop_assert_eq!(&rendered, &components.join("/"));
             prop_assert!(!rendered.contains('\\'));
+        }
+
+        /// Sorts by `compare_rel_path_strings` must keep the exact order of
+        /// the rendered strings, including names where component order and
+        /// text order disagree (`a-b` sorts before `a/` as text).
+        #[test]
+        fn compare_rel_path_strings_matches_rendered_string_order(
+            left in prop::collection::vec(
+                prop_oneof![literal("a"), literal("a-b"), literal("a.b"), literal("na\u{ef}ve.rs"), safe_component()],
+                1..4,
+            ),
+            right in prop::collection::vec(
+                prop_oneof![literal("a"), literal("a-b"), literal("a.b"), literal("na\u{ef}ve.rs"), safe_component()],
+                1..4,
+            ),
+        ) {
+            let left = ProjectFile::new(std::env::temp_dir(), left.iter().collect::<PathBuf>());
+            let right = ProjectFile::new(std::env::temp_dir(), right.iter().collect::<PathBuf>());
+            prop_assert_eq!(
+                super::compare_rel_path_strings(&left, &right),
+                rel_path_string(&left).cmp(&rel_path_string(&right))
+            );
         }
 
         /// `normalize_relative_path_from` against a stack-machine reference:

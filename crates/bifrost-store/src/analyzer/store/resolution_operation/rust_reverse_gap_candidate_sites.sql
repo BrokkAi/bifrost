@@ -393,11 +393,13 @@ candidate_sites_unfiltered(host,blob_id,site) AS (
   -- macro frontier is bounded by its invocation input and definition below,
   -- and an unsupported scope or binder that parsed cleanly cannot hide an
   -- authored spelling. Nominating those here let an unrelated target-name
-  -- occurrence in the same blob open every gap in it.
+  -- occurrence in the same blob open every gap in it. Keep each selected
+  -- name and host ahead of the wildcard seek: the global wildcard bucket may
+  -- contain gaps for every unrelated blob in the store.
   SELECT names.host,candidate.blob_id,candidate.site
   FROM target_name_closure AS names
-  JOIN target_hosts AS host ON host.host=names.host
-  JOIN main.resolution_rust_reverse_gap_candidates AS candidate
+  CROSS JOIN target_hosts AS host ON host.host=names.host
+  CROSS JOIN main.resolution_rust_reverse_gap_candidates AS candidate
     INDEXED BY resolution_rust_reverse_gap_candidates_name
     ON candidate.blob_id=host.blob_id
    AND candidate.candidate_name='*' AND candidate.namespace='*'
@@ -439,10 +441,12 @@ candidate_sites_unfiltered(host,blob_id,site) AS (
   -- the target in its input. Expression-position macros are recorded as
   -- UnsupportedExpression. Keep these typed frontiers even when the name
   -- index has no target occurrence; ordinary nameless gaps stay name-scoped.
+  -- As above, seek the wildcard by selected host rather than scanning the
+  -- store-wide wildcard bucket for every request.
   SELECT names.host,candidate.blob_id,candidate.site
   FROM target_name_closure AS names
-  JOIN target_hosts AS host ON host.host=names.host
-  JOIN main.resolution_rust_reverse_gap_candidates AS candidate
+  CROSS JOIN target_hosts AS host ON host.host=names.host
+  CROSS JOIN main.resolution_rust_reverse_gap_candidates AS candidate
     INDEXED BY resolution_rust_reverse_gap_candidates_name
     ON candidate.blob_id=host.blob_id
    AND candidate.candidate_name='*' AND candidate.namespace='*'

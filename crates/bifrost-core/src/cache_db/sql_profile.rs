@@ -20,6 +20,12 @@
 //!
 //! One callback per connection dispatches attribution, profiling and listeners.
 //!
+//! While counters are enabled, active requests append `counter_snapshot` records
+//! every `BIFROST_COUNTERS_FLUSH_SECS` seconds (default 5; zero or invalid uses
+//! the default). Snapshots contain process-wide counter deltas since request start
+//! and the request's `overlapped` flag so far. Snapshots and the completed
+//! request record share the request's per-process `request` id.
+//!
 //! Both JSONL outputs start with `profile_header`, format_version 2. In a
 //! cumulative dump, the sum of statement, sqlite_internal_rows and overflow
 //! decoded_rows equals the header decoded_rows and totals_with_rows.
@@ -457,6 +463,7 @@ struct RequestStatement {
 }
 
 struct RequestAggregate {
+    serial: u64,
     tool: String,
     started: Instant,
     overlapped: bool,
@@ -466,6 +473,10 @@ struct RequestAggregate {
     /// next request's start snapshot cannot precede it; `None` while open or
     /// when counters are off.
     counters_after: Option<HashMap<&'static str, u64>>,
+    /// Wall time from start to close, fixed when the request leaves the
+    /// active slot together with `counters_after`, so joining the snapshot
+    /// thread does not stretch it.
+    elapsed: Option<Duration>,
     statements: HashMap<u64, RequestStatement>,
     seen_bindings: HashSet<(u64, u64)>,
     internal_rows: [u64; ConnectionRole::ALL.len()],
@@ -473,12 +484,17 @@ struct RequestAggregate {
 
 impl RequestAggregate {
     fn new(tool: &str) -> Self {
+        static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(serial, u64::MAX, "SQL request serial exhausted");
         Self {
+            serial,
             tool: tool.to_string(),
             started: Instant::now(),
             overlapped: false,
             counters_before: crate::profiling::counters_snapshot(),
             counters_after: None,
+            elapsed: None,
             statements: HashMap::new(),
             seen_bindings: HashSet::new(),
             internal_rows: [0; ConnectionRole::ALL.len()],
@@ -605,8 +621,13 @@ impl RequestAggregate {
         });
         let mut record = serde_json::json!({
             "kind": "request",
+            "request": self.serial,
             "tool": self.tool,
-            "wall_ms": self.started.elapsed().as_secs_f64() * 1000.0,
+            "wall_ms": self
+                .elapsed
+                .expect("a rendered request was closed")
+                .as_secs_f64()
+                * 1000.0,
             "overlapped": self.overlapped,
             "expanded_binding_cap": REQUEST_BINDING_CAP,
             "distinct_expanded_bindings": self.seen_bindings.len(),
@@ -626,6 +647,85 @@ impl RequestAggregate {
 pub struct RequestScope {
     profile: Option<&'static Profile>,
     counted: bool,
+    flusher: Option<CounterFlusher>,
+}
+
+struct CounterFlusher {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl CounterFlusher {
+    fn start(profile: &'static Profile, request: &RequestAggregate) -> Option<Self> {
+        let before = request.counters_before.clone()?;
+        let tool = request.tool.clone();
+        let started = request.started;
+        let serial = request.serial;
+        let interval = std::env::var("BIFROST_COUNTERS_FLUSH_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(5);
+        let (stop, receiver) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("bifrost-counter-flush".into())
+            .spawn(move || {
+                while receiver.recv_timeout(Duration::from_secs(interval))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    if let Some(after) = crate::profiling::counters_snapshot() {
+                        // The elapsed time is read with the counters, so the
+                        // snapshot labels them with the time they were taken.
+                        // Both precede the check below that the request still
+                        // owns the slot, so neither runs past its completed
+                        // record, which is fixed when the request leaves it.
+                        let elapsed = started.elapsed();
+                        // Counters are process-wide, so an overlapping request
+                        // mixes its work into this delta, as on the request record.
+                        // The file write happens after the lock is released, so
+                        // a slow write never stalls SQL callbacks or new requests;
+                        // the `request` id, not position, ties the snapshot to its
+                        // request, and the scope joins this thread before it
+                        // writes the completed record.
+                        let overlapped = profile
+                            .active_request
+                            .lock()
+                            .expect("SQL request profile poisoned")
+                            .as_ref()
+                            .filter(|request| request.serial == serial)
+                            .map(|request| request.overlapped);
+                        let Some(overlapped) = overlapped else {
+                            continue;
+                        };
+                        let line = serde_json::json!({
+                            "kind": "counter_snapshot",
+                            "request": serial,
+                            "tool": tool,
+                            "wall_ms": elapsed.as_secs_f64() * 1000.0,
+                            "overlapped": overlapped,
+                            "counters": crate::profiling::counters_delta(&before, &after),
+                        })
+                        .to_string();
+                        profile.write_request_line(&line);
+                    }
+                }
+            });
+        match thread {
+            Ok(thread) => Some(Self { stop, thread }),
+            Err(error) => {
+                eprintln!("Bifrost counter profile has no background writer: {error}");
+                None
+            }
+        }
+    }
+
+    fn stop(self) {
+        // A disconnected receiver means the thread already exited; join still reports a panic.
+        drop(self.stop);
+        self.thread
+            .join()
+            .expect("counter profile flusher panicked");
+    }
 }
 
 /// Restore the caller's logical-key cardinality after a reader method returns.
@@ -754,6 +854,11 @@ struct Profile {
     aggregate: Mutex<Aggregate>,
     request_output: Mutex<Option<std::fs::File>>,
     active_request: Mutex<Option<RequestAggregate>>,
+    /// Requests that started while another owned the profile and are still
+    /// running. Their work lands in the process-wide counters of whichever
+    /// request is active, so a request that starts while any is running is
+    /// overlapped from its start.
+    uncounted_running: std::sync::atomic::AtomicUsize,
 }
 
 impl Profile {
@@ -790,6 +895,7 @@ impl Profile {
             }),
             request_output: Mutex::new(request_output),
             active_request: Mutex::new(None),
+            uncounted_running: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -815,13 +921,19 @@ impl Profile {
         if let Some(hook) = TEST_FINISH_HOOK.get() {
             hook(&request.tool);
         }
-        let line = request.render();
+        self.write_request_line(&request.render());
+    }
+
+    fn write_request_line(&self, line: &str) {
         let mut output = self
             .request_output
             .lock()
             .expect("SQL request profile output poisoned");
+        let line = format!("{line}\n");
         if let Some(output) = output.as_mut()
-            && let Err(error) = writeln!(output, "{line}").and_then(|()| output.flush())
+            && let Err(error) = output
+                .write_all(line.as_bytes())
+                .and_then(|()| output.flush())
         {
             eprintln!("Bifrost SQL request profile could not write a line: {error}");
         }
@@ -865,6 +977,7 @@ pub fn request_scope(tool: &str) -> RequestScope {
         return RequestScope {
             profile: None,
             counted: false,
+            flusher: None,
         };
     };
     let mut active = profile
@@ -873,26 +986,48 @@ pub fn request_scope(tool: &str) -> RequestScope {
         .expect("SQL request profile poisoned");
     if let Some(active) = active.as_mut() {
         active.overlapped = true;
+        profile
+            .uncounted_running
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return RequestScope {
             profile: Some(profile),
             counted: false,
+            flusher: None,
         };
     }
-    *active = Some(RequestAggregate::new(tool));
+    // Read the running count before the request samples its starting
+    // counters: a running request seen as finished here has no work left to
+    // add to them.
+    let overlapped = profile
+        .uncounted_running
+        .load(std::sync::atomic::Ordering::SeqCst)
+        > 0;
+    let mut request = RequestAggregate::new(tool);
+    request.overlapped = overlapped;
+    let flusher = CounterFlusher::start(profile, &request);
+    *active = Some(request);
     RequestScope {
         profile: Some(profile),
         counted: true,
+        flusher,
     }
 }
 
 impl Drop for RequestScope {
     fn drop(&mut self) {
-        if !self.counted {
-            return;
-        }
         let Some(profile) = self.profile else {
             return;
         };
+        if !self.counted {
+            let previous = profile
+                .uncounted_running
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            assert_ne!(
+                previous, 0,
+                "an uncounted SQL request scope was counted as running"
+            );
+            return;
+        }
         let request = {
             let mut active = profile
                 .active_request
@@ -904,8 +1039,12 @@ impl Drop for RequestScope {
             // Still under the lock: a request opened after this guard drops
             // snapshots its start later, so no event is in two records.
             request.counters_after = crate::profiling::counters_snapshot();
+            request.elapsed = Some(request.started.elapsed());
             request
         };
+        if let Some(flusher) = self.flusher.take() {
+            flusher.stop();
+        }
         profile.finish_request(request);
     }
 }
@@ -1914,6 +2053,110 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#18505: capped requests lost all named counters before completion")]
+    fn in_progress_request_flushes_counters() {
+        const CHILD: &str = "BIFROST_COUNTER_FLUSH_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cache_db::sql_profile::tests::in_progress_request_flushes_counters",
+                ])
+                .env(CHILD, "1")
+                .env("BIFROST_COUNTERS_FLUSH_SECS", "1")
+                .env_remove(PROFILE_PATH_ENV)
+                .env_remove("BIFROST_COUNTERS")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "fixture failed: {output:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sql.jsonl");
+        assert!(TEST_PROFILE.set(Profile::new(path.clone())).is_ok());
+        let off = request_scope("off");
+        assert!(off.counted && off.flusher.is_none());
+        crate::profile_count!("test.flush", 1);
+        drop(off);
+        crate::profiling::FORCE_COUNTERS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let scope = request_scope("active");
+        assert!(scope.flusher.is_some());
+        crate::profile_count!("test.flush", 3);
+        let sidecar = path.with_extension("requests.jsonl");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let snapshot_request = loop {
+            let text = std::fs::read_to_string(&sidecar).unwrap();
+            // A line may be mid-write, and a snapshot taken before the
+            // increment is legitimately empty; wait for one that has it.
+            let records: Vec<serde_json::Value> = text
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            if let Some(snapshot) = records
+                .iter()
+                .find(|row| row["kind"] == "counter_snapshot" && row["counters"]["test.flush"] == 3)
+            {
+                assert_eq!(snapshot["tool"], "active");
+                assert_eq!(snapshot["overlapped"], false);
+                assert!(
+                    records
+                        .iter()
+                        .all(|row| row["tool"] != "active" || row["kind"] != "request")
+                );
+                break snapshot["request"].clone();
+            }
+            assert!(Instant::now() < deadline, "no snapshot: {text}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(scope);
+        // A request that starts while an earlier overlapping one still runs
+        // is overlapped from its start.
+        let first = request_scope("first");
+        let second = request_scope("second");
+        assert!(!second.counted);
+        drop(first);
+        let third = request_scope("third");
+        drop(second);
+        drop(third);
+        // Same-tool requests are told apart by their request id, not by order.
+        drop(request_scope("repeat"));
+        drop(request_scope("repeat"));
+        let text = std::fs::read_to_string(sidecar).unwrap();
+        let records: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let completed = records
+            .iter()
+            .find(|row| row["kind"] == "request" && row["tool"] == "active")
+            .unwrap();
+        assert_eq!(completed["counters"]["test.flush"], 3);
+        assert_eq!(completed["request"], snapshot_request);
+        let repeats = records
+            .iter()
+            .filter(|row| row["kind"] == "request" && row["tool"] == "repeat")
+            .map(|row| row["request"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(repeats.len(), 2, "{records:?}");
+        assert!(repeats[0] < repeats[1], "{repeats:?}");
+        assert!(completed["request"].as_u64().unwrap() < repeats[0]);
+        let overlapped = |tool: &str| {
+            records
+                .iter()
+                .find(|row| row["kind"] == "request" && row["tool"] == tool)
+                .unwrap_or_else(|| panic!("no record for {tool}: {records:?}"))["overlapped"]
+                .clone()
+        };
+        assert_eq!(overlapped("first"), true);
+        assert_eq!(overlapped("third"), true);
+        assert!(
+            records
+                .iter()
+                .all(|row| row["kind"] != "counter_snapshot" || row["tool"] != "off")
+        );
+    }
+
+    #[test]
     fn request_record_carries_counter_deltas_only_when_counters_are_on() {
         // The profile and the counter switch are process-global; run in a child.
         const CHILD: &str = "BIFROST_SQL_COUNTERS_TEST_CHILD";
@@ -1947,11 +2190,14 @@ mod tests {
             scope
         });
         drop(request_scope("quiet"));
+        // A slow fixture scope may also emit counter snapshots; count only the
+        // header and completed records.
         let requests: Vec<serde_json::Value> =
             std::fs::read_to_string(dump_path.with_extension("requests.jsonl"))
                 .unwrap()
                 .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] != "counter_snapshot")
                 .collect();
         assert_eq!(requests.len(), 4);
         assert!(requests[1].get("counters").is_none(), "{}", requests[1]);
@@ -2018,7 +2264,7 @@ mod tests {
         let find = |tool: &str| {
             requests
                 .iter()
-                .find(|row| row["tool"] == tool)
+                .find(|row| row["kind"] == "request" && row["tool"] == tool)
                 .unwrap_or_else(|| panic!("no record for {tool}: {requests:?}"))
         };
         assert_eq!(
@@ -2085,7 +2331,8 @@ mod tests {
             std::fs::read_to_string(dump_path.with_extension("requests.jsonl"))
                 .unwrap()
                 .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] != "counter_snapshot")
                 .collect();
         assert_eq!(requests[0], profile_header());
         assert_eq!(requests.len(), 4);

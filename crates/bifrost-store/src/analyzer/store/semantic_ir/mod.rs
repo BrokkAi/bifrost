@@ -12,30 +12,34 @@
 
 mod codes;
 mod decode;
+use brokk_bifrost_semantic::analyzer::semantic::SemanticIrVersionCurrent;
 #[doc(hidden)]
 pub use decode::GuardedProcedure;
 mod encode;
 #[cfg(test)]
+mod measure;
+mod references;
+mod stored;
+#[cfg(test)]
 pub(crate) mod tests;
 
-use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, ToSql, TransactionBehavior, params};
 
 use super::{AnalyzerStore, Result, StoreError};
 use crate::CancellationToken;
-use crate::analyzer::semantic::CallTargetObligation;
 use crate::analyzer::semantic::partial_flow::fixpoint::ProcedurePartialFlows;
 use crate::analyzer::semantic::service::SemanticAdapterIdentity;
 use crate::analyzer::semantic::{
-    ContentIdentity, LengthDelimitedDigest, ProcedureId, ProcedureSemanticsParts,
-    SemanticBudgetExceeded, SemanticCapability, SemanticIrVersion, SemanticLanguage, StableDigest,
-    WorkspaceMountId, WorkspaceRelativePath,
+    ContentIdentity, GoPredeclaredBuiltin, LengthDelimitedDigest, ProcedureId,
+    ProcedureSemanticsParts, SemanticArtifact, SemanticBudgetExceeded, SemanticIrVersion,
+    StableDigest,
 };
 use crate::analyzer::semantic::{
     FOOTPRINT_COVERAGE_CONTRACT_VERSION, FootprintClass, FootprintDisposition, FootprintExclusion,
     FootprintRefusal, SemanticGapSubject,
 };
 use codes::RowCode;
+use stored::{Place, StoredIr};
 
 /// The semantic IR rows lever (#11570): the row encoding's own version, folded
 /// into the producer epoch, one change name per line in
@@ -47,24 +51,7 @@ fn semantic_ir_rows_version() -> &'static str {
     brokk_bifrost_core::lever_label!("semantic-ir-rows", "semantic-ir-rows.tokens")
 }
 
-/// What a parse-time lowerer produced for one blob.
-#[derive(Debug)]
-#[doc(hidden)]
-pub enum SemanticIrLoweringOutcome {
-    /// The validated procedures. Go predeclared-builtin assumptions travel
-    /// inside the parts.
-    Complete {
-        parts: Vec<ProcedureSemanticsParts>,
-    },
-    ExceededBudget(SemanticBudgetExceeded),
-    Unsupported(SemanticCapability),
-    /// Ambiguous, unknown, or cancelled with a partial result.
-    Incomplete {
-        label: &'static str,
-    },
-    Error(String),
-    Panicked(String),
-}
+pub use brokk_bifrost_store_api::semantic_ir::SemanticIrLoweringOutcome;
 
 /// The head values and encoded child rows of one blob, ready to insert.
 #[derive(Debug, PartialEq)]
@@ -73,19 +60,168 @@ pub struct PreparedSemanticIr {
     producer_epoch: String,
     content: ContentIdentity,
     source_bytes: usize,
+    construction_peak: Option<u64>,
     outcome: i64,
     detail: Option<String>,
     budget: Option<SemanticBudgetExceeded>,
     procedure_count: usize,
     /// JSON array of builtin names, stored as JSONB.
     go_predeclared_builtins: String,
-    rows: encode::EncodedRows,
-    candidate_rows: encode::EncodedRows,
+    stored: StoredIr,
+    candidate_stored: StoredIr,
     /// One (procedure, record) pair per guarded candidate row.
     candidates: Vec<(u32, crate::analyzer::semantic::CandidateRecord)>,
+    /// Rows and estimated payload bytes per logical table.
+    #[cfg(any(test, feature = "test-support"))]
+    census: Vec<(&'static str, usize, usize)>,
+}
+
+/// Base rows and interning state retained until the validated artifact's flows exist.
+pub(super) struct StagedSemanticIr {
+    rows: encode::StagedRows,
+    content: ContentIdentity,
+    procedure_count: usize,
+    candidate_stored: StoredIr,
+    candidates: Vec<(u32, crate::analyzer::semantic::CandidateRecord)>,
+    #[cfg(any(test, feature = "test-support"))]
+    candidate_census: Vec<(&'static str, usize, usize)>,
+}
+
+impl StagedSemanticIr {
+    pub(super) fn finish(
+        self,
+        artifact: &SemanticArtifact,
+        flows: &[ProcedurePartialFlows],
+        producer_epoch: &str,
+        source_bytes: usize,
+    ) -> PreparedSemanticIr {
+        assert!(!producer_epoch.is_empty());
+        assert_eq!(
+            artifact.key().revision().content(),
+            self.content,
+            "artifact content changed"
+        );
+        assert_eq!(artifact.slot_count(), self.procedure_count);
+        let (rows, base) = self.rows.finish(artifact, flows);
+        #[cfg(any(test, feature = "test-support"))]
+        let census = {
+            let mut census = row_census(&rows);
+            census.extend(self.candidate_census);
+            census
+        };
+        PreparedSemanticIr {
+            producer_epoch: producer_epoch.to_owned(),
+            content: self.content,
+            source_bytes,
+            construction_peak: Some(artifact.construction_peak()),
+            outcome: codes::OutcomeTag::Complete.code(),
+            detail: None,
+            budget: None,
+            procedure_count: self.procedure_count,
+            go_predeclared_builtins: builtin_names(artifact.go_predeclared_builtin_assumptions()),
+            stored: stored::store_compacted(&rows, base),
+            candidate_stored: self.candidate_stored,
+            candidates: self.candidates,
+            #[cfg(any(test, feature = "test-support"))]
+            census,
+        }
+    }
+}
+
+fn builtin_names<'a>(builtins: impl IntoIterator<Item = &'a GoPredeclaredBuiltin>) -> String {
+    let mut names = builtins
+        .into_iter()
+        .map(|builtin| builtin.name())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    serde_json::to_string(&names).expect("builtin names serialize")
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn row_census(rows: &encode::EncodedRows) -> Vec<(&'static str, usize, usize)> {
+    Table::ALL
+        .iter()
+        .map(|table| {
+            (
+                table.spec().name,
+                rows.rows(*table),
+                rows.table_payload_bytes(*table),
+            )
+        })
+        .collect()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn candidate_census(
+    rows: &encode::EncodedRows,
+    candidates: &[(u32, crate::analyzer::semantic::CandidateRecord)],
+) -> Vec<(&'static str, usize, usize)> {
+    let mut census = Table::ALL
+        .iter()
+        .filter_map(|table| {
+            let count = rows.rows(*table);
+            (count > 0).then(|| {
+                (
+                    table.candidate_spec().name,
+                    count,
+                    rows.table_payload_bytes(*table),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    if !candidates.is_empty() {
+        census.push((
+            "candidate_macro_semantic_ir_candidates",
+            candidates.len(),
+            std::mem::size_of_val(candidates),
+        ));
+    }
+    census
 }
 
 impl PreparedSemanticIr {
+    /// Encode base rows while the mutable parts are still available.
+    /// Poll during row traversal, compaction and key ownership. An individual
+    /// sort or footprint-presence scan completes before cancellation is observed.
+    pub(super) fn stage(
+        parts: &[ProcedureSemanticsParts],
+        content: ContentIdentity,
+        cancellation: &CancellationToken,
+    ) -> Option<StagedSemanticIr> {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let (candidate_rows, candidates) = encode::stage_candidates(parts, content, cancellation)?;
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        let candidate_census = candidate_census(&candidate_rows, &candidates);
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let candidate_stored =
+            stored::store_cancellable(&candidate_rows, &[Place::Body], Some(cancellation))?;
+        drop(candidate_rows);
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let rows = encode::stage_rows(parts, content, cancellation)?;
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        Some(StagedSemanticIr {
+            rows,
+            content,
+            procedure_count: parts.len(),
+            candidate_stored,
+            candidates,
+            #[cfg(any(test, feature = "test-support"))]
+            candidate_census,
+        })
+    }
+
     /// `partial_flows` holds one entry per procedure of a complete outcome.
     /// Its rows are encoded in the same pass as the IR, because the flows name
     /// locators and texts that the IR's own interning assigns. Guarded
@@ -98,6 +234,7 @@ impl PreparedSemanticIr {
         producer_epoch: &str,
         content: ContentIdentity,
         source_bytes: usize,
+        construction_peak: Option<u64>,
     ) -> Self {
         assert!(!producer_epoch.is_empty());
         assert!(
@@ -110,38 +247,30 @@ impl PreparedSemanticIr {
         let mut budget = None;
         let mut procedure_count = 0;
         let mut go_predeclared_builtins = "[]".to_owned();
-        let mut rows = encode::EncodedRows::default();
-        let mut candidate_rows = encode::EncodedRows::default();
+        let mut stored = StoredIr::default();
+        let mut candidate_stored = StoredIr::default();
         let mut candidates = Vec::new();
+        #[cfg(any(test, feature = "test-support"))]
+        let mut census = Vec::new();
         match outcome {
             SemanticIrLoweringOutcome::Complete { mut parts } => {
                 for procedure in &mut parts {
                     refuse_contradictory_footprint_rows(procedure);
-                    let coverage = &procedure.footprint_coverage;
-                    assert_eq!(
-                        coverage.contract_version,
-                        FOOTPRINT_COVERAGE_CONTRACT_VERSION
-                    );
-                    for obligation in &coverage.call_target_obligations {
-                        let call = procedure.call_sites.get(obligation.call.index());
-                        let gap = procedure.gaps.get(obligation.gap.index());
-                        assert_eq!(call.map(|call| call.id), Some(obligation.call));
-                        assert_eq!(gap.map(|gap| gap.id), Some(obligation.gap));
-                        let gap = gap.expect("footprint obligation gap exists");
-                        assert_eq!(gap.subject, SemanticGapSubject::CallSite(obligation.call));
-                        assert_eq!(gap.impacts, obligation.impacts);
-                        // No assertion on the CallTarget disposition: a target
-                        // gap stays an obligation for its call until dispatch
-                        // closes it, whether the class is Represented or
-                        // Refused, and refuse_contradictory_footprint_rows
-                        // refuses the boundary of an Excluded class with calls.
-                    }
+                    validate_footprint_coverage(procedure, || false);
                 }
                 procedure_count = parts.len();
-                (candidate_rows, candidates) = encode::encode_candidates(&parts, content);
+                let (candidate_rows, candidate_records) =
+                    encode::encode_candidates(&parts, content);
+                candidates = candidate_records;
                 let encoded = encode::encode(&parts, partial_flows, content);
                 go_predeclared_builtins = encoded.go_predeclared_builtins;
-                rows = encoded.rows;
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    census = row_census(&encoded.rows);
+                    census.extend(candidate_census(&candidate_rows, &candidates));
+                }
+                stored = stored::store(&encoded.rows, &Place::PER_PROCEDURE);
+                candidate_stored = stored::store(&candidate_rows, &[Place::Body]);
             }
             SemanticIrLoweringOutcome::ExceededBudget(exceeded) => budget = Some(exceeded),
             SemanticIrLoweringOutcome::Unsupported(capability) => {
@@ -155,14 +284,17 @@ impl PreparedSemanticIr {
             producer_epoch: producer_epoch.to_owned(),
             content,
             source_bytes,
+            construction_peak,
             outcome: code,
             detail,
             budget,
             procedure_count,
             go_predeclared_builtins,
-            rows,
-            candidate_rows,
+            stored,
+            candidate_stored,
             candidates,
+            #[cfg(any(test, feature = "test-support"))]
+            census,
         }
     }
 
@@ -171,69 +303,48 @@ impl PreparedSemanticIr {
         &self.producer_epoch
     }
 
-    /// The head row plus every child row.
+    /// The head row, every procedure row, and the candidate publication,
+    /// procedure and candidate rows when the blob has guarded alternates.
     #[doc(hidden)]
     pub fn logical_rows(&self) -> usize {
-        1 + self.rows.row_count() + self.candidate_rows.row_count() + self.candidates.len()
+        1 + self.stored.row_count()
+            + if self.candidate_stored.is_empty() {
+                0
+            } else {
+                1 + self.candidate_stored.row_count() + self.candidates.len()
+            }
     }
 
     /// An estimate: 4 bytes per integer cell plus the bytes of every text
     /// and blob cell, over the head and the child rows.
     #[doc(hidden)]
     pub fn payload_bytes(&self) -> usize {
-        let head = 4 * 8
+        let head = 5 * 8
             + self.producer_epoch.len()
             + self.content.as_bytes().len()
             + self.detail.as_ref().map_or(0, String::len)
             + self.go_predeclared_builtins.len();
-        head + self.rows.payload_bytes()
-            + self.candidate_rows.payload_bytes()
+        head + self.stored.payload_bytes()
+            + self.candidate_stored.payload_bytes()
             + self.candidates.len()
                 * std::mem::size_of::<(u32, crate::analyzer::semantic::CandidateRecord)>()
     }
 
-    /// Rows and estimated payload bytes per child table.
+    /// Rows and estimated payload bytes per logical table, before they are
+    /// grouped into the stored procedure rows.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn table_census(&self) -> Vec<(&'static str, usize, usize)> {
-        let mut census: Vec<_> = Table::ALL
-            .iter()
-            .map(|table| {
-                (
-                    table.spec().name,
-                    self.rows.rows(*table),
-                    self.rows.table_payload_bytes(*table),
-                )
-            })
-            .collect();
-        for &table in Table::ALL {
-            let rows = self.candidate_rows.rows(table);
-            if rows > 0 {
-                census.push((
-                    table.candidate_spec().name,
-                    rows,
-                    self.candidate_rows.table_payload_bytes(table),
-                ));
-            }
-        }
-        if !self.candidates.is_empty() {
-            census.push((
-                "candidate_macro_semantic_ir_candidates",
-                self.candidates.len(),
-                self.candidates.len()
-                    * std::mem::size_of::<(u32, crate::analyzer::semantic::CandidateRecord)>(),
-            ));
-        }
-        census
+        self.census.clone()
     }
 }
 
 /// A class assertion cannot prove source exhaustiveness here, but it must
 /// agree with the corresponding IR row family before its witness is stored.
-fn refuse_contradictory_footprint_rows(procedure: &mut ProcedureSemanticsParts) {
+fn has_contradictory_footprint_rows(procedure: &ProcedureSemanticsParts) -> bool {
     let present = crate::analyzer::semantic::present_footprint_classes(procedure);
-    let coverage = &mut procedure.footprint_coverage;
-    let contradiction = FootprintClass::ALL.into_iter().any(|class| {
+    let coverage = &procedure.footprint_coverage;
+    FootprintClass::ALL.into_iter().any(|class| {
         let index = (class.code() - 1) as usize;
         if !matches!(
             class,
@@ -259,18 +370,46 @@ fn refuse_contradictory_footprint_rows(procedure: &mut ProcedureSemanticsParts) 
             }
             FootprintDisposition::Excluded(_) | FootprintDisposition::Refused(_) => false,
         }
-    });
-    if contradiction {
-        coverage.boundary = Err(FootprintRefusal::ContradictoryOwnership);
-        debug_assert!(matches!(
-            coverage.boundary,
-            Err(FootprintRefusal::ContradictoryOwnership)
-        ));
+    })
+}
+
+fn refuse_contradictory_footprint_rows(procedure: &mut ProcedureSemanticsParts) {
+    if has_contradictory_footprint_rows(procedure) {
+        procedure.footprint_coverage.boundary = Err(FootprintRefusal::ContradictoryOwnership);
     }
 }
 
-/// Insert one blob's head as `building`, its child rows, then seal the head
-/// `complete`. Returns false when cancelled; the caller rolls back.
+fn validate_footprint_coverage(
+    procedure: &ProcedureSemanticsParts,
+    mut should_stop: impl FnMut() -> bool,
+) -> bool {
+    if should_stop() {
+        return false;
+    }
+    let coverage = &procedure.footprint_coverage;
+    assert_eq!(
+        coverage.contract_version,
+        FOOTPRINT_COVERAGE_CONTRACT_VERSION
+    );
+    for obligation in &coverage.call_target_obligations {
+        if should_stop() {
+            return false;
+        }
+        let call = procedure.call_sites.get(obligation.call.index());
+        let gap = procedure.gaps.get(obligation.gap.index());
+        assert_eq!(call.map(|call| call.id), Some(obligation.call));
+        assert_eq!(gap.map(|gap| gap.id), Some(obligation.gap));
+        let gap = gap.expect("footprint obligation gap exists");
+        assert_eq!(gap.subject, SemanticGapSubject::CallSite(obligation.call));
+        assert_eq!(gap.impacts, obligation.impacts);
+        // A call-target gap remains an obligation whether its class is
+        // represented or refused; contradictions refuse the boundary.
+    }
+    true
+}
+
+/// Insert one blob's head as `building`, its procedure rows, then seal the
+/// head `complete`. Returns false when cancelled; the caller rolls back.
 #[doc(hidden)]
 pub fn insert_semantic_ir_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -283,12 +422,19 @@ pub fn insert_semantic_ir_tx(
         return Ok(false);
     }
     let budget = prepared.budget;
+    if prepared.outcome == 0 && prepared.construction_peak.is_none() {
+        return Err(StoreError::new(
+            "complete semantic IR publication has no construction peak",
+        ));
+    }
     tx.prepare_cached(
         "INSERT INTO semantic_ir_publications(
            blob_id, lang, producer_epoch, content_digest, source_bytes, outcome, detail,
            budget_dimension, budget_limit, budget_attempted, procedure_count, logical_rows,
-           payload_bytes, go_predeclared_builtins, publication_state
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, jsonb(?14), 'building')",
+           payload_bytes, publication_state, go_predeclared_builtins, texts,
+           declaration_segments, locators, construction_peak
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'building',
+                  jsonb(?14), jsonb(?15), jsonb(?16), jsonb(?17), ?18)",
     )?
     .execute(params![
         blob_id,
@@ -305,38 +451,69 @@ pub fn insert_semantic_ir_tx(
         usize_to_i64(prepared.logical_rows()),
         usize_to_i64(prepared.payload_bytes()),
         prepared.go_predeclared_builtins,
+        prepared.stored.texts,
+        prepared.stored.declaration_segments,
+        prepared.stored.locators,
+        prepared
+            .construction_peak
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| StoreError::new("semantic IR construction peak exceeds i64"))?,
     ])?;
-    for (specs, rows) in [
-        (Table::spec as fn(Table) -> TableSpec, &prepared.rows),
-        (
-            Table::candidate_spec as fn(Table) -> TableSpec,
-            &prepared.candidate_rows,
-        ),
-    ] {
-        for &table in Table::ALL {
-            let spec = specs(table);
-            let cells = rows.cells(table);
-            if cells.is_empty() {
-                continue;
-            }
-            let blob = Value::Integer(blob_id);
-            let arity = spec.columns.len() + 1;
-            let mut values =
-                Vec::<&dyn ToSql>::with_capacity(cells.len() / spec.columns.len() * arity);
-            for row in cells.chunks_exact(spec.columns.len()) {
-                values.push(&blob);
-                values.extend(row.iter().map(|value| value as &dyn ToSql));
-            }
-            if !super::row_batch::insert_rows(
-                tx,
-                &spec.insert_prefix(),
-                &spec.row_sql(),
-                arity,
-                &values,
-                cancellation,
-            )? {
+    {
+        let mut statement = tx.prepare_cached(
+            "INSERT INTO semantic_ir_procedures(
+               blob_id, procedure, locator, lexical_parent, kind, is_async, is_generator,
+               is_static, is_synthetic, invocation, dispatch_extensibility, call_boundary,
+               receiver_binding, construction_return, source, evidence, has_declared_results,
+               body, partial_flows, coverage
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                      ?17, jsonb(?18), jsonb(?19), jsonb(?20))",
+        )?;
+        for procedure in &prepared.stored.procedures {
+            if cancellation.is_cancelled() {
                 return Ok(false);
             }
+            let mut values = Vec::<&dyn ToSql>::with_capacity(20);
+            values.push(&blob_id);
+            values.extend(procedure.header.iter().map(|cell| cell as &dyn ToSql));
+            values.push(&procedure.body);
+            values.push(&procedure.partial_flows);
+            values.push(&procedure.coverage);
+            statement.execute(values.as_slice())?;
+        }
+    }
+    if !prepared.candidate_stored.is_empty() {
+        let candidate = &prepared.candidate_stored;
+        tx.prepare_cached(
+            "INSERT INTO candidate_macro_semantic_ir_publications(
+               blob_id, texts, declaration_segments, locators
+             ) VALUES(?1, jsonb(?2), jsonb(?3), jsonb(?4))",
+        )?
+        .execute(params![
+            blob_id,
+            candidate.texts,
+            candidate.declaration_segments,
+            candidate.locators
+        ])?;
+        let mut statement = tx.prepare_cached(
+            "INSERT INTO candidate_macro_semantic_ir_procedures(
+               blob_id, procedure, locator, lexical_parent, kind, is_async, is_generator,
+               is_static, is_synthetic, invocation, dispatch_extensibility, call_boundary,
+               receiver_binding, construction_return, source, evidence, has_declared_results,
+               body
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                      ?17, jsonb(?18))",
+        )?;
+        for procedure in &candidate.procedures {
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
+            let mut values = Vec::<&dyn ToSql>::with_capacity(18);
+            values.push(&blob_id);
+            values.extend(procedure.header.iter().map(|cell| cell as &dyn ToSql));
+            values.push(&procedure.body);
+            statement.execute(values.as_slice())?;
         }
     }
     for &(procedure, record) in &prepared.candidates {
@@ -359,6 +536,53 @@ pub fn insert_semantic_ir_tx(
     }
     if cancellation.is_cancelled() {
         return Ok(false);
+    }
+    if let Some(peak) = prepared.construction_peak {
+        // Count the writer's already-encoded JSON values without materializing
+        // them again. The byte lengths come from SQLite's final JSONB blobs;
+        // length(blob) does not need to load an overflow value into Rust.
+        let mut documents = [
+            prepared.go_predeclared_builtins.as_str(),
+            prepared.stored.texts.as_str(),
+            prepared.stored.declaration_segments.as_str(),
+            prepared.stored.locators.as_str(),
+        ]
+        .into_iter()
+        .chain(
+            prepared
+                .stored
+                .procedures
+                .iter()
+                .map(|row| row.body.as_str()),
+        );
+        let nodes = documents.try_fold(0usize, |total, document| {
+            let count = stored::json_node_count(document).map_err(|error| {
+                StoreError::new(format!("invalid encoded semantic JSON: {error}"))
+            })?;
+            total
+                .checked_add(count)
+                .ok_or_else(|| StoreError::new("semantic JSON node count overflow"))
+        })?;
+        let (text_bytes, procedures): (i64, i64) = tx.query_row(
+            "SELECT length(go_predeclared_builtins) + length(texts) + length(declaration_segments) + length(locators) +
+                    (SELECT coalesce(sum(length(body)), 0) FROM semantic_ir_procedures WHERE blob_id=?1),
+                    (SELECT count(*) FROM semantic_ir_procedures WHERE blob_id=?1)
+               FROM semantic_ir_publications WHERE blob_id=?1",
+            [blob_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let text_bytes = usize::try_from(text_bytes)
+            .map_err(|_| StoreError::new("invalid semantic JSONB length"))?;
+        let procedures = usize::try_from(procedures)
+            .map_err(|_| StoreError::new("invalid semantic procedure count"))?;
+        let bytes = decode::decoded_reservation_bytes(peak, nodes, text_bytes, procedures)
+            .ok_or_else(|| StoreError::new("semantic IR decoded reservation size overflow"))?;
+        let bytes = i64::try_from(bytes)
+            .map_err(|_| StoreError::new("semantic IR decoded reservation exceeds i64"))?;
+        tx.execute(
+            "UPDATE semantic_ir_publications SET decoded_reservation_bytes = ?2 WHERE blob_id = ?1",
+            params![blob_id, bytes],
+        )?;
     }
     // The digest is taken before the seal, so the head is sealed and digested
     // by one UPDATE and a complete head never has a NULL digest.
@@ -387,6 +611,11 @@ pub fn reseal_publication_for_test(conn: &mut rusqlite::Connection, blob_id: i64
     Ok(())
 }
 
+/// The relational columns of a procedure row, then its JSONB columns.
+const PROCEDURE_HEADER_COLUMNS: &str = "procedure, locator, lexical_parent, kind, is_async, \
+    is_generator, is_static, is_synthetic, invocation, dispatch_extensibility, call_boundary, \
+    receiver_binding, construction_return, source, evidence, has_declared_results";
+
 /// Hash SQLite's final values, including JSONB after `jsonb(?)` and the
 /// derived counts written to the sealed head. Each table is read in primary
 /// key order; the blob id is deliberately omitted because identical blobs
@@ -395,9 +624,10 @@ pub fn reseal_publication_for_test(conn: &mut rusqlite::Connection, blob_id: i64
 /// A table contributes its column names once and then one digest update per
 /// row. Per-cell updates made sealing a large share of parse-time
 /// publication: a corpus of a few hundred million cells became billions of
-/// tiny SHA-256 updates (#10379).
+/// tiny SHA-256 updates (#10379). The stored procedure rows hold the whole IR,
+/// so a row is one update however many facts it carries.
 fn sealed_publication_digest(tx: &rusqlite::Connection, blob_id: i64) -> Result<StableDigest> {
-    let mut digest = LengthDelimitedDigest::new(b"bifrost-semantic-ir-sealed-publication-rows-v2");
+    let mut digest = LengthDelimitedDigest::new(b"bifrost-semantic-ir-sealed-publication-rows-v3");
     let head_columns = [
         "lang",
         "producer_epoch",
@@ -412,6 +642,11 @@ fn sealed_publication_digest(tx: &rusqlite::Connection, blob_id: i64) -> Result<
         "logical_rows",
         "payload_bytes",
         "go_predeclared_builtins",
+        "texts",
+        "declaration_segments",
+        "locators",
+        "construction_peak",
+        "decoded_reservation_bytes",
         "publication_state",
     ];
     // The digest describes the sealed head, so it hashes the state the seal
@@ -426,29 +661,39 @@ fn sealed_publication_digest(tx: &rusqlite::Connection, blob_id: i64) -> Result<
     );
     digest.push(b"semantic_ir_publications");
     hash_stored_rows(tx, &head_sql, blob_id, &head_columns, &mut digest)?;
-    for &table in Table::ALL {
-        let spec = table.spec();
-        digest.push(spec.name.as_bytes());
-        let sql = format!(
-            "SELECT {} FROM {} WHERE blob_id = ?1 ORDER BY {}",
-            spec.columns.join(", "),
-            spec.name,
-            spec.order_by
-        );
-        hash_stored_rows(tx, &sql, blob_id, spec.columns, &mut digest)?;
-    }
-    for &table in Table::ALL {
-        let spec = table.candidate_spec();
-        let name = spec.name;
-        digest.push(name.as_bytes());
-        let sql = format!(
-            "SELECT {} FROM {} WHERE blob_id = ?1 ORDER BY {}",
-            spec.columns.join(", "),
-            name,
-            spec.order_by
-        );
-        hash_stored_rows(tx, &sql, blob_id, spec.columns, &mut digest)?;
-    }
+    digest.push(b"semantic_ir_procedures");
+    let procedure_columns = format!("{PROCEDURE_HEADER_COLUMNS}, body, partial_flows, coverage");
+    hash_stored_rows(
+        tx,
+        &format!(
+            "SELECT {procedure_columns} FROM semantic_ir_procedures \
+             WHERE blob_id = ?1 ORDER BY procedure"
+        ),
+        blob_id,
+        &procedure_columns.split(", ").collect::<Vec<_>>(),
+        &mut digest,
+    )?;
+    digest.push(b"candidate_macro_semantic_ir_publications");
+    hash_stored_rows(
+        tx,
+        "SELECT texts, declaration_segments, locators \
+         FROM candidate_macro_semantic_ir_publications WHERE blob_id = ?1",
+        blob_id,
+        &["texts", "declaration_segments", "locators"],
+        &mut digest,
+    )?;
+    digest.push(b"candidate_macro_semantic_ir_procedures");
+    let procedure_columns = format!("{PROCEDURE_HEADER_COLUMNS}, body");
+    hash_stored_rows(
+        tx,
+        &format!(
+            "SELECT {procedure_columns} FROM candidate_macro_semantic_ir_procedures \
+             WHERE blob_id = ?1 ORDER BY procedure"
+        ),
+        blob_id,
+        &procedure_columns.split(", ").collect::<Vec<_>>(),
+        &mut digest,
+    )?;
     digest.push(b"candidate_macro_semantic_ir_candidates");
     hash_stored_rows(
         tx,
@@ -519,63 +764,91 @@ fn append_fingerprint_cell(encoded: &mut Vec<u8>, cell: rusqlite::types::ValueRe
 
 pub(super) use encode::flow_input_digest;
 
+/// Every stored row of one logical IR table over every published blob: the
+/// blob id, then the row's cells in the table's column order (`procedure`
+/// first for a per-procedure table). `name` is a logical table name such as
+/// `semantic_ir_gaps`, or its `candidate_macro_` twin. For tests that
+/// inspect what a lowerer stored; no answer path reads rows this way.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn logical_rows(
+    conn: &rusqlite::Connection,
+    name: &str,
+) -> Result<Vec<(i64, Vec<serde_json::Value>)>> {
+    let (layout, table) = Table::ALL
+        .iter()
+        .find_map(|table| {
+            if table.spec().name == name {
+                Some((decode::Layout::Ordinary, *table))
+            } else if table.candidate_spec().name == name {
+                Some((decode::Layout::Candidate, *table))
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| StoreError::new(format!("{name} is not a logical semantic IR table")))?;
+    decode::logical_rows(conn, layout, table)
+}
+
+/// The columns of a logical IR table, in the order [`logical_rows`] returns
+/// them after the blob id.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn logical_columns(name: &str) -> &'static [&'static str] {
+    Table::ALL
+        .iter()
+        .find(|table| table.spec().name == name || table.candidate_spec().name == name)
+        .unwrap_or_else(|| panic!("{name} is not a logical semantic IR table"))
+        .spec()
+        .columns
+}
+
 /// The producer epoch of a lowerer's stored rows: the adapter, the IR
 /// schema, the configuration and the row encoding. The dependency
-/// fingerprint is deliberately absent, because a parse-time lowerer's output
-/// depends on nothing but the file.
+/// fingerprint is deliberately absent; structural source facts have a
+/// separate format identity because their mappings are consumed by the rows.
 #[doc(hidden)]
-pub fn semantic_ir_producer_epoch(identity: &SemanticAdapterIdentity) -> String {
+pub fn semantic_ir_producer_epoch(
+    language: brokk_bifrost_core::analyzer::model::Language,
+    identity: &SemanticAdapterIdentity,
+) -> String {
+    semantic_ir_producer_epoch_with_format(
+        identity,
+        brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(language),
+    )
+}
+
+fn semantic_ir_producer_epoch_with_format(
+    identity: &SemanticAdapterIdentity,
+    format: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+) -> String {
     let mut digest = LengthDelimitedDigest::new(b"bifrost-semantic-ir-rows-producer-epoch");
     digest.push(identity.adapter.name().as_bytes());
     digest.push(identity.adapter.fingerprint().as_bytes());
     digest.push(SemanticIrVersion::current().as_bytes());
     digest.push(identity.configuration.as_bytes());
     digest.push(semantic_ir_rows_version().as_bytes());
+    if format.facts_version
+        != brokk_bifrost_store_api::structural_vocabulary::STRUCTURAL_FORMAT_ROLLOUT_GLOBAL_VERSION
+        || format.witness.is_some()
+    {
+        digest.push(b"structural-facts-format-v1");
+        digest.push(format.epoch_frame().as_bytes());
+    }
     digest.finish().to_string()
 }
 
-/// A valid head: complete and written under the language's active epoch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SemanticIrPublication {
-    #[doc(hidden)]
-    pub blob_id: i64,
-    #[doc(hidden)]
-    pub content: ContentIdentity,
-    #[doc(hidden)]
-    pub source_bytes: usize,
-    #[doc(hidden)]
-    pub outcome: SemanticIrPublicationOutcome,
-}
+pub use brokk_bifrost_store_api::semantic_ir::{
+    SemanticIrHeadObservation, SemanticIrPublication, SemanticIrPublicationOutcome,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SemanticIrPublicationOutcome {
-    Complete,
-    ExceededBudget(SemanticBudgetExceeded),
-    Unsupported(SemanticCapability),
-    Incomplete(String),
-    Error(String),
-    Panicked(String),
-}
-
-/// Unfiltered state of an exact stored publication key. A non-Present result
-/// is not evidence of absence for a reusable semantic answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SemanticIrHeadObservation {
-    Missing,
-    StaleEpoch,
-    NotComplete,
-    LegacyNoDigest,
-    Present {
-        blob_id: i64,
-        active_epoch: String,
-        row_digest: StableDigest,
-        content: ContentIdentity,
-        source_bytes: usize,
-    },
-}
+use super::SourcePublicationWitness;
+use super::derived_publication::SourcePublicationWitnessSql;
+use brokk_bifrost_resolution::store_api::{
+    CompleteAnalysisBlobRequest, PreparedSemanticIrRows,
+    SemanticIrPublicationOutcome as SemanticIrWriteOutcome,
+};
+use brokk_bifrost_store_api::blob_declaration::PersistBatchTargets;
 
 fn observe_semantic_ir_head(
     tx: &rusqlite::Connection,
@@ -647,82 +920,46 @@ fn observe_semantic_ir_head(
         active_epoch,
         row_digest: StableDigest::from_array(row_digest),
         content: ContentIdentity::from_digest(StableDigest::from_array(content)),
-        source_bytes: i64_to_usize(source_bytes),
+        source_bytes: i64_to_usize(source_bytes)?,
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum StoredFootprintRefusal {
-    CoverageUnavailable,
-    OldContract,
-    UnknownCode,
-    DuplicateClass,
-    MissingClass,
-    RefusedCoverage,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum StoredFootprintCoverage {
-    Admitted {
-        call_target_obligations: Vec<CallTargetObligation>,
-    },
-    Refused(StoredFootprintRefusal),
-}
-
-/// The mount a reader serves the rows under. Stored locators carry no mount
-/// or language, and no path when it is the blob's own; the decoder takes
-/// them from here.
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct SemanticIrMountScope {
-    #[doc(hidden)]
-    pub mount: WorkspaceMountId,
-    #[doc(hidden)]
-    pub path: WorkspaceRelativePath,
-    #[doc(hidden)]
-    pub language: SemanticLanguage,
-    #[doc(hidden)]
-    pub content: ContentIdentity,
-}
-
-/// Locator fields known before the publication's source identity is observed.
-#[derive(Clone, Debug)]
-pub struct SemanticIrMountFields {
-    pub mount: WorkspaceMountId,
-    pub path: WorkspaceRelativePath,
-    pub language: SemanticLanguage,
-}
-
-impl SemanticIrMountFields {
-    fn with_content(&self, content: ContentIdentity) -> SemanticIrMountScope {
-        SemanticIrMountScope {
-            mount: self.mount,
-            path: self.path.clone(),
-            language: self.language,
-            content,
+fn read_semantic_ir_with_peak_admitted_in_snapshot(
+    tx: &rusqlite::Connection,
+    key: &super::BlobKey,
+    fields: &SemanticIrMountFields,
+    admit: &mut dyn FnMut(
+        usize,
+    ) -> std::result::Result<
+        (),
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    >,
+) -> Result<(
+    SemanticIrHeadObservation,
+    Option<brokk_bifrost_store_api::semantic_ir::AdmittedSemanticIrRows>,
+)> {
+    let observation = observe_semantic_ir_head(tx, key)?;
+    let parts = match &observation {
+        SemanticIrHeadObservation::Present {
+            blob_id, content, ..
+        } => {
+            let (peak, bytes) = decode::read_construction_metadata(tx, *blob_id)?;
+            match admit(bytes) {
+                Err(error) => return Ok((observation, Some(Err(error)))),
+                Ok(()) => {
+                    decode::read_and_decode_admitted(tx, *blob_id, &fields.with_content(*content))?
+                        .map(|parts| Ok((parts, peak)))
+                }
+            }
         }
-    }
+        _ => None,
+    };
+    Ok((observation, parts))
 }
 
-impl SemanticIrMountScope {
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn new(
-        mount: WorkspaceMountId,
-        path: WorkspaceRelativePath,
-        language: SemanticLanguage,
-        content: ContentIdentity,
-    ) -> Self {
-        Self {
-            mount,
-            path,
-            language,
-            content,
-        }
-    }
-}
+pub use brokk_bifrost_store_api::semantic_ir::{StoredFootprintCoverage, StoredFootprintRefusal};
+
+pub use brokk_bifrost_store_api::semantic_ir::{SemanticIrMountFields, SemanticIrMountScope};
 
 /// The head lookup. Its validity rule is the one the missing-analysis
 /// predicate uses: complete, and written under the active producer epoch.
@@ -740,7 +977,42 @@ pub(super) const SEMANTIC_IR_PUBLICATION_SQL: &str = "SELECT publications.blob_i
 /// Base and guarded procedure rows decoded from one publication snapshot.
 pub type GuardedSemanticIrParts = (Vec<ProcedureSemanticsParts>, Vec<GuardedProcedure>);
 
+pub use brokk_bifrost_store_api::semantic_ir::GuardedBaseRead;
+
 impl AnalyzerStore {
+    /// Publish a fixture's already-prepared semantic IR on an existing blob.
+    /// This is a test-only stand-in for parse-time publication by a language
+    /// that cannot yet publish there. It does not register a blob or replace
+    /// an existing publication, and uses the ordinary sealed writer.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn seed_semantic_ir_for_test(
+        &self,
+        key: &super::BlobKey,
+        prepared: PreparedSemanticIr,
+    ) -> Result<()> {
+        self.ensure_semantic_ir_producer_epoch(&key.lang, &prepared.producer_epoch)?;
+        let key = key.clone();
+        self.conn.execute(move |conn| {
+            let tx = conn.transaction()?;
+            let blob_id: i64 = tx.query_row(
+                "SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3",
+                params![key.oid.to_string(), key.lang, key.variant],
+                |row| row.get(0),
+            )?;
+            let inserted = insert_semantic_ir_tx(
+                &tx,
+                blob_id,
+                &key.lang,
+                &prepared,
+                &CancellationToken::default(),
+            )?;
+            assert!(inserted, "fixture publication cannot be cancelled");
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Test guarded membership without decoding executable rows.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn semantic_ir_candidate_macro_presence(
@@ -765,18 +1037,30 @@ impl AnalyzerStore {
 
     /// Decode guarded candidate-macro alternatives for one published blob.
     /// This is the sole public seam for the semantic owner that selects them.
+    ///
+    /// `resident_base` is the sealed row digest of the publication a resident
+    /// base was decoded from. The head, its seal and the digest comparison are
+    /// all read in this one snapshot: on equality the base rows are not decoded
+    /// again, otherwise (including a resident base of an older publication) they
+    /// are decoded here, so guarded rows are never paired with another
+    /// publication's base.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn semantic_ir_candidate_macro_alternate(
         &self,
         key: &super::BlobKey,
         scope: &SemanticIrMountScope,
-    ) -> Result<(SemanticIrHeadObservation, Option<GuardedSemanticIrParts>)> {
+        resident_base: Option<StableDigest>,
+    ) -> Result<(SemanticIrHeadObservation, Option<GuardedBaseRead>)> {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         let observation = observe_semantic_ir_head(&tx, key)?;
         let parts = match &observation {
-            SemanticIrHeadObservation::Present { blob_id, .. } => {
+            SemanticIrHeadObservation::Present {
+                blob_id,
+                row_digest,
+                ..
+            } => {
                 let stored: Vec<u8> = tx.query_row(
                     "SELECT row_digest FROM semantic_ir_publications WHERE blob_id = ?1",
                     [blob_id],
@@ -788,9 +1072,18 @@ impl AnalyzerStore {
                         "guarded semantic IR blob {blob_id}: sealing digest mismatch"
                     )));
                 }
-                match decode::read_and_decode(&tx, *blob_id, scope)? {
-                    Some(base) => Some((base, decode::read_guarded(&tx, *blob_id, scope)?)),
-                    None => None,
+                if resident_base == Some(*row_digest) {
+                    Some(GuardedBaseRead::Reused(decode::read_guarded(
+                        &tx, *blob_id, scope,
+                    )?))
+                } else {
+                    match decode::read_and_decode(&tx, *blob_id, scope)? {
+                        Some(base) => Some(GuardedBaseRead::Fresh((
+                            base,
+                            decode::read_guarded(&tx, *blob_id, scope)?,
+                        ))),
+                        None => None,
+                    }
                 }
             }
             _ => None,
@@ -799,9 +1092,23 @@ impl AnalyzerStore {
         Ok((observation, parts))
     }
 
+    /// The guarded rows with a freshly decoded base, for a caller with no resident base.
+    #[doc(hidden)]
+    pub fn semantic_ir_candidate_macro_alternate_decoded(
+        &self,
+        key: &super::BlobKey,
+        scope: &SemanticIrMountScope,
+    ) -> Result<(SemanticIrHeadObservation, Option<GuardedSemanticIrParts>)> {
+        let (observation, rows) = self.semantic_ir_candidate_macro_alternate(key, scope, None)?;
+        let rows = rows.map(|rows| match rows {
+            GuardedBaseRead::Fresh(parts) => parts,
+            GuardedBaseRead::Reused(_) => unreachable!("no resident base was offered"),
+        });
+        Ok((observation, rows))
+    }
+
     /// Decode a whole publication under the content observed in this snapshot.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn read_semantic_ir_with_observed_scope(
         &self,
         key: &super::BlobKey,
@@ -810,71 +1117,56 @@ impl AnalyzerStore {
         SemanticIrHeadObservation,
         Option<Vec<ProcedureSemanticsParts>>,
     )> {
-        let mut conn = self.read_conn()?;
-        let tx = conn.transaction()?;
-        let observation = observe_semantic_ir_head(&tx, key)?;
-        let parts = match &observation {
-            SemanticIrHeadObservation::Present {
-                blob_id, content, ..
-            } => decode::read_and_decode(&tx, *blob_id, &fields.with_content(*content))?,
-            _ => None,
-        };
-        tx.commit()?;
-        Ok((observation, parts))
+        let (observation, parts) = self.read_semantic_ir_with_peak(key, fields)?;
+        Ok((observation, parts.map(|(parts, _)| parts)))
     }
 
-    /// Decode one procedure's flows under the content observed in this snapshot.
+    /// Decode a whole publication and its construction peak in one snapshot.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn read_partial_flows_with_observed_scope(
+    #[allow(clippy::type_complexity)]
+    pub fn read_semantic_ir_with_peak(
         &self,
         key: &super::BlobKey,
         fields: &SemanticIrMountFields,
-        procedure: ProcedureId,
-    ) -> Result<(SemanticIrHeadObservation, Option<ProcedurePartialFlows>)> {
-        let mut conn = self.read_conn()?;
-        let tx = conn.transaction()?;
-        let observation = observe_semantic_ir_head(&tx, key)?;
-        let flows = match &observation {
-            SemanticIrHeadObservation::Present {
-                blob_id, content, ..
-            } => decode::read_partial_flows(
-                &tx,
-                *blob_id,
-                &fields.with_content(*content),
-                procedure.get(),
-            )?,
-            _ => None,
-        };
-        tx.commit()?;
-        Ok((observation, flows))
+    ) -> Result<(
+        SemanticIrHeadObservation,
+        Option<(Vec<ProcedureSemanticsParts>, u64)>,
+    )> {
+        let (observation, parts) =
+            self.read_semantic_ir_with_peak_admitted(key, fields, &mut |_| Ok(()))?;
+        Ok((
+            observation,
+            parts.map(|parts| parts.expect("unbounded admission cannot refuse")),
+        ))
     }
 
-    /// Decode one procedure under the content observed in this snapshot.
+    /// Admit the whole decode before materializing JSON or procedure rows.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn read_semantic_ir_procedure_with_observed_scope(
+    pub fn read_semantic_ir_with_peak_admitted(
         &self,
         key: &super::BlobKey,
         fields: &SemanticIrMountFields,
-        procedure: ProcedureId,
-    ) -> Result<(SemanticIrHeadObservation, Option<ProcedureSemanticsParts>)> {
+        admit: &mut dyn FnMut(
+            usize,
+        ) -> std::result::Result<
+            (),
+            brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+        >,
+    ) -> Result<(
+        SemanticIrHeadObservation,
+        Option<brokk_bifrost_store_api::semantic_ir::AdmittedSemanticIrRows>,
+    )> {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
-        let observation = observe_semantic_ir_head(&tx, key)?;
-        let parts = match &observation {
-            SemanticIrHeadObservation::Present {
-                blob_id, content, ..
-            } => decode::read_one_procedure(
-                &tx,
-                *blob_id,
-                &fields.with_content(*content),
-                procedure.get(),
-            )?,
-            _ => None,
-        };
+        let result = read_semantic_ir_with_peak_admitted_in_snapshot(&tx, key, fields, admit)?;
+        if matches!(&result.1, Some(Err(_))) {
+            // A read-only transaction needs no commit on refusal; a commit
+            // failure must not mask the definitive typed memory stop.
+            return Ok(result);
+        }
         tx.commit()?;
-        Ok((observation, parts))
+        Ok(result)
     }
 
     /// Observe an exact head and active epoch in one SQLite snapshot, without
@@ -1032,15 +1324,22 @@ impl AnalyzerStore {
         let storage_language = storage_language.to_owned();
         let producer_epoch = producer_epoch.to_owned();
         self.conn.execute(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let previous = tx
-                .query_row(
+            let read_epoch = |conn: &rusqlite::Connection| {
+                conn.prepare_cached(
                     "SELECT producer_epoch FROM semantic_ir_producer_epochs WHERE lang = ?1",
-                    [&storage_language],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            if previous.as_deref() == Some(producer_epoch.as_str()) {
+                )?
+                .query_row([&storage_language], |row| row.get::<_, String>(0))
+                .optional()
+            };
+            if super::candidate_isolation::writer_has_active_candidate(conn) {
+                return if read_epoch(conn)?.as_deref() == Some(producer_epoch.as_str()) {
+                    Ok(false)
+                } else {
+                    Err(StoreError::incompatible_epoch())
+                };
+            }
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if read_epoch(&tx)?.as_deref() == Some(producer_epoch.as_str()) {
                 tx.commit()?;
                 return Ok(false);
             }
@@ -1077,22 +1376,24 @@ impl AnalyzerStore {
                 Ok((blob_id, digest, source_bytes, outcome, detail, budget))
             })
             .optional()?;
-        Ok(
-            publication.map(|(blob_id, digest, source_bytes, outcome, detail, budget)| {
-                let digest: [u8; 32] = digest.try_into().unwrap_or_else(|digest: Vec<u8>| {
-                    panic!(
-                        "semantic_ir_publications blob {blob_id}: content digest has {} bytes",
-                        digest.len()
-                    )
-                });
-                SemanticIrPublication {
-                    blob_id,
-                    content: ContentIdentity::from_digest(StableDigest::from_array(digest)),
-                    source_bytes: i64_to_usize(source_bytes),
-                    outcome: decode::publication_outcome(blob_id, outcome, detail, budget),
-                }
-            }),
-        )
+        publication
+            .map(
+                |(blob_id, digest, source_bytes, outcome, detail, budget)| -> Result<_> {
+                    let digest: [u8; 32] = digest.try_into().map_err(|digest: Vec<u8>| {
+                        StoreError::corrupt(format!(
+                            "semantic_ir_publications blob {blob_id}: content digest has {} bytes",
+                            digest.len()
+                        ))
+                    })?;
+                    Ok(SemanticIrPublication {
+                        blob_id,
+                        content: ContentIdentity::from_digest(StableDigest::from_array(digest)),
+                        source_bytes: i64_to_usize(source_bytes)?,
+                        outcome: decode::publication_outcome(blob_id, outcome, detail, budget)?,
+                    })
+                },
+            )
+            .transpose()
     }
 
     /// One procedure's partial flows, read in one transaction, or `None` when
@@ -1176,6 +1477,486 @@ impl AnalyzerStore {
     }
 }
 
+/// Requested primary blobs that lack a healthy canonical source publication
+/// paired with a sealed semantic IR head at the active
+/// `semantic_ir_producer_epoch`. A missing `blobs` row, an incomplete
+/// `blob_meta` row, or unavailable source facts all leave the blob here: no
+/// negative proof may treat an unready input as prepared. Every terminal
+/// lowering outcome is sealed as `publication_state = 'complete'`, so a
+/// budget-exhausted, unsupported or deterministically failing blob is present
+/// and never retries. Projection storage languages are excluded: a C++
+/// projection carries no semantic IR rows of its own.
+const MISSING_SEMANTIC_IR_PUBLICATION_SQL: &str =
+    "SELECT requested.blob_oid, requested.lang, requested.parse_variant
+     FROM temp.requested_parsed_blobs AS requested
+     LEFT JOIN analysis_epochs AS epoch
+       ON epoch.lang = requested.lang
+     LEFT JOIN blobs AS blob
+       ON blob.blob_oid = requested.blob_oid
+      AND blob.lang = requested.lang
+      AND blob.parse_variant = requested.parse_variant
+      AND blob.generation = COALESCE(epoch.generation, 0)
+     LEFT JOIN blob_meta AS meta
+       ON meta.blob_id = blob.id
+      AND meta.lang = requested.lang
+      AND meta.is_complete = 1
+      AND EXISTS (SELECT 1 FROM source_fact_readiness AS readiness
+                  WHERE readiness.blob_id = meta.blob_id AND readiness.available = 1)
+     LEFT JOIN semantic_ir_producer_epochs AS active_epoch
+       ON active_epoch.lang = requested.lang
+      AND active_epoch.producer_epoch = ?1
+     LEFT JOIN semantic_ir_publications AS publication
+       ON publication.blob_id = meta.blob_id
+      AND publication.producer_epoch = active_epoch.producer_epoch
+      AND publication.publication_state = 'complete'
+     WHERE publication.blob_id IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM temp.requested_analysis_projections AS projection
+         WHERE projection.blob_oid = requested.blob_oid
+           AND projection.projection_lang = requested.lang
+           AND projection.parse_variant = requested.parse_variant)
+     ORDER BY requested.ordinal";
+
+/// Requested primary blobs that currently have an admitted canonical source
+/// publication (healthy `blob_meta` with non-null witness and available source
+/// facts) yet lack a sealed semantic IR head at the active
+/// `semantic_ir_producer_epoch`.
+///
+/// Checking source admission and IR completeness in one SQLite read
+/// transaction eliminates any snapshot gap between checking which blobs are
+/// admitted and checking which lack IR. Blobs whose canonical source was
+/// withdrawn as corrupt (`blob_meta.is_complete = 0`) are excluded so they
+/// never block healthy siblings; if a source is restored, the same query
+/// immediately includes it.
+const MISSING_ADMITTED_SEMANTIC_IR_PUBLICATION_SQL: &str =
+    "SELECT requested.blob_oid, requested.lang, requested.parse_variant
+     FROM temp.requested_parsed_blobs AS requested
+     LEFT JOIN analysis_epochs AS epoch
+       ON epoch.lang = requested.lang
+     JOIN blobs AS blob
+       ON blob.blob_oid = requested.blob_oid
+      AND blob.lang = requested.lang
+      AND blob.parse_variant = requested.parse_variant
+      AND blob.generation = COALESCE(epoch.generation, 0)
+     JOIN blob_meta AS meta
+       ON meta.blob_id = blob.id
+      AND meta.lang = requested.lang
+      AND meta.is_complete = 1
+      AND meta.publication_witness IS NOT NULL
+     JOIN source_fact_readiness AS readiness
+       ON readiness.blob_id = blob.id
+      AND readiness.available = 1
+     LEFT JOIN semantic_ir_producer_epochs AS active_epoch
+       ON active_epoch.lang = requested.lang
+      AND active_epoch.producer_epoch = ?1
+     LEFT JOIN semantic_ir_publications AS publication
+       ON publication.blob_id = blob.id
+      AND publication.producer_epoch = active_epoch.producer_epoch
+      AND publication.publication_state = 'complete'
+     WHERE publication.blob_id IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM temp.requested_analysis_projections AS projection
+         WHERE projection.blob_oid = requested.blob_oid
+           AND projection.projection_lang = requested.lang
+           AND projection.parse_variant = requested.parse_variant)
+     ORDER BY requested.ordinal";
+
+fn missing_semantic_ir_publication_blob_keys_conn(
+    conn: &rusqlite::Connection,
+    requests: &[CompleteAnalysisBlobRequest],
+    semantic_ir_producer_epoch: &str,
+    sql: &str,
+) -> Result<Vec<super::BlobKey>> {
+    let keys = requests
+        .iter()
+        .map(|request| request.key().clone())
+        .collect::<Vec<_>>();
+    super::sync_requested_parsed_blobs(conn, &keys)?;
+    super::sync_requested_analysis_projections(conn, requests)?;
+    let mut statement = conn.prepare_cached(sql)?;
+    let rows = statement.query_map([semantic_ir_producer_epoch], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, brokk_bifrost_core::gitblob::ParseVariant>(2)?,
+        ))
+    })?;
+    let mut missing = Vec::new();
+    for row in rows {
+        let (oid, lang, variant) = row?;
+        missing.push(super::BlobKey {
+            oid: brokk_bifrost_store_api::Oid::from_str(&oid)
+                .map_err(|error| StoreError::corrupt(error.to_string()))?,
+            lang,
+            variant,
+        });
+    }
+    Ok(missing)
+}
+
+// Runs immediately before the writer commits a prepared IR batch, after the
+// rows and their accounting are written. Store unit tests use it to cancel a
+// batch at the final boundary, where the rollback must still happen.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BEFORE_SEMANTIC_IR_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a one-shot hook for the next prepared IR batch commit on this
+/// thread.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn before_semantic_ir_commit_for_test(hook: impl FnOnce() + 'static) {
+    BEFORE_SEMANTIC_IR_COMMIT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn run_before_semantic_ir_commit_hook() {
+    BEFORE_SEMANTIC_IR_COMMIT.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+impl AnalyzerStore {
+    /// The requested primary blobs that lack a healthy canonical source
+    /// publication paired with a sealed semantic IR head at
+    /// `semantic_ir_producer_epoch`. A missing blob row, incomplete source
+    /// facts, or unavailable source facts count as unprepared.
+    #[doc(hidden)]
+    pub fn missing_semantic_ir_publication_blob_keys_at_generation(
+        &self,
+        requests: &[CompleteAnalysisBlobRequest],
+        generations: &crate::hash::HashMap<String, brokk_bifrost_store_api::snapshot::GenerationId>,
+        language: crate::analyzer::model::Language,
+        semantic_ir_producer_epoch: &str,
+    ) -> Result<Vec<super::BlobKey>> {
+        assert_ne!(language, crate::analyzer::model::Language::None);
+        assert!(!semantic_ir_producer_epoch.is_empty());
+        let mut conn = self.active_read_conn()?;
+        let tx = conn.transaction()?;
+        super::require_generation_map(
+            &tx,
+            generations,
+            requests.iter().map(|request| request.storage_language()),
+        )?;
+        let missing = missing_semantic_ir_publication_blob_keys_conn(
+            &tx,
+            requests,
+            semantic_ir_producer_epoch,
+            MISSING_SEMANTIC_IR_PUBLICATION_SQL,
+        )?;
+        tx.commit()?;
+        Ok(missing)
+    }
+
+    /// The subset of `requests` that currently have a healthy, complete
+    /// canonical source publication at `generations` yet lack a sealed
+    /// semantic IR head at `semantic_ir_producer_epoch`. Both source admission
+    /// and IR completeness are checked inside one SQLite read transaction.
+    #[doc(hidden)]
+    pub fn missing_admitted_semantic_ir_publication_blob_keys_at_generation(
+        &self,
+        requests: &[CompleteAnalysisBlobRequest],
+        generations: &crate::hash::HashMap<String, brokk_bifrost_store_api::snapshot::GenerationId>,
+        language: crate::analyzer::model::Language,
+        semantic_ir_producer_epoch: &str,
+    ) -> Result<Vec<super::BlobKey>> {
+        assert_ne!(language, crate::analyzer::model::Language::None);
+        assert!(!semantic_ir_producer_epoch.is_empty());
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.active_read_conn()?;
+        let tx = conn.transaction()?;
+        super::require_generation_map(
+            &tx,
+            generations,
+            requests.iter().map(|request| request.storage_language()),
+        )?;
+        let missing = missing_semantic_ir_publication_blob_keys_conn(
+            &tx,
+            requests,
+            semantic_ir_producer_epoch,
+            MISSING_ADMITTED_SEMANTIC_IR_PUBLICATION_SQL,
+        )?;
+        tx.commit()?;
+        Ok(missing)
+    }
+
+    /// Lower one prepared syntax tree to semantic IR rows. This runs no writer
+    /// transaction and takes no build lock: the caller lowers outside both and
+    /// publishes the returned rows later.
+    #[doc(hidden)]
+    pub fn prepare_semantic_ir_for_publication(
+        &self,
+        lowerer: &dyn crate::analyzer::semantic::service::ProgramSemanticsLowerer,
+        file: &crate::analyzer::model::ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        key: &super::BlobKey,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<PreparedSemanticIrRows>> {
+        let Some(prepared) = super::prepare_parse_time_semantic_ir(
+            lowerer,
+            file,
+            syntax,
+            key,
+            cancellation,
+            &self.cache_budget,
+        )?
+        else {
+            return Ok(None);
+        };
+        let rows = prepared.rows;
+        let logical_rows = rows.logical_rows();
+        let payload_bytes = rows.payload_bytes();
+        Ok(Some(PreparedSemanticIrRows::new(
+            key.clone(),
+            rows,
+            logical_rows,
+            payload_bytes,
+        )))
+    }
+
+    /// Publish one prepared head under its validated source publication
+    /// witness.
+    #[doc(hidden)]
+    pub fn publish_prepared_semantic_ir(
+        &self,
+        witness: &SourcePublicationWitness,
+        prepared: PreparedSemanticIrRows,
+        cancellation: &CancellationToken,
+    ) -> Result<SemanticIrWriteOutcome> {
+        let mut outcomes = self.publish_prepared_semantic_irs(
+            vec![(witness.clone(), prepared)],
+            cancellation,
+            PersistBatchTargets::PRODUCTION,
+        )?;
+        Ok(outcomes.pop().expect("one outcome per prepared IR head"))
+    }
+
+    /// Publish prepared heads in bounded writer batches. Each batch acquires
+    /// the cross-process build lock and releases it before the next batch
+    /// lowers or writes anything else.
+    #[doc(hidden)]
+    pub fn publish_prepared_semantic_irs(
+        &self,
+        prepared: Vec<(SourcePublicationWitness, PreparedSemanticIrRows)>,
+        cancellation: &CancellationToken,
+        limits: PersistBatchTargets,
+    ) -> Result<Vec<SemanticIrWriteOutcome>> {
+        let limits = limits.normalized();
+        let total = prepared.len();
+        let mut outcomes = Vec::with_capacity(total);
+        let mut remaining = prepared.into_iter().peekable();
+        while let Some(item) = remaining.next() {
+            if cancellation.is_cancelled() {
+                outcomes.push(SemanticIrWriteOutcome::Cancelled);
+                outcomes.extend(std::iter::repeat_n(
+                    SemanticIrWriteOutcome::Cancelled,
+                    remaining.count(),
+                ));
+                break;
+            }
+            let mut batch = vec![item];
+            let mut batch_rows = batch[0].1.logical_rows();
+            let mut batch_bytes = batch[0].1.payload_bytes();
+            while let Some((_, next)) = remaining.peek() {
+                let exceeds = batch.len() >= limits.max_blobs
+                    || batch_rows.saturating_add(next.logical_rows()) > limits.max_rows
+                    || batch_bytes.saturating_add(next.payload_bytes()) > limits.max_payload_bytes;
+                if exceeds {
+                    break;
+                }
+                let (witness, next) = remaining.next().expect("a peeked batch item is present");
+                batch_rows = batch_rows.saturating_add(next.logical_rows());
+                batch_bytes = batch_bytes.saturating_add(next.payload_bytes());
+                batch.push((witness, next));
+            }
+            let batch_outcomes = self.publish_prepared_semantic_ir_batch(batch, cancellation)?;
+            let cancelled = batch_outcomes.contains(&SemanticIrWriteOutcome::Cancelled);
+            outcomes.extend(batch_outcomes);
+            if cancelled {
+                outcomes.extend(std::iter::repeat_n(
+                    SemanticIrWriteOutcome::Cancelled,
+                    remaining.count(),
+                ));
+                break;
+            }
+        }
+        Ok(outcomes)
+    }
+
+    fn publish_prepared_semantic_ir_batch(
+        &self,
+        batch: Vec<(SourcePublicationWitness, PreparedSemanticIrRows)>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<SemanticIrWriteOutcome>> {
+        let _lock = match self.db_path() {
+            Some(path) => {
+                match brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire_cancellable(
+                    path,
+                    "publishing semantic IR",
+                    cancellation,
+                ) {
+                    Ok(lock) => Some(lock),
+                    Err(_) if cancellation.is_cancelled() => {
+                        // The caller's build was revoked while waiting for the
+                        // lock; no rows were written, so this batch is cancelled
+                        // rather than a store failure.
+                        return Ok(vec![SemanticIrWriteOutcome::Cancelled; batch.len()]);
+                    }
+                    Err(error) => {
+                        return Err(StoreError::new(format!(
+                            "acquiring the analyzer cache build lock to publish semantic IR: {error}"
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
+        let cancellation = cancellation.clone();
+        self.conn.execute(move |conn| {
+            publish_prepared_semantic_ir_batch_conn(conn, batch, &cancellation)
+        })
+    }
+}
+
+fn publish_prepared_semantic_ir_batch_conn(
+    conn: &mut rusqlite::Connection,
+    batch: Vec<(SourcePublicationWitness, PreparedSemanticIrRows)>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<SemanticIrWriteOutcome>> {
+    let total = batch.len();
+    // Content-addressed IR rows are safe before the candidate commits when
+    // this caller owns the sole live fence. Only unowned or rollback-only
+    // fences still block the publication.
+    if super::candidate_isolation::writer_has_unowned_active_candidate(conn) {
+        return Ok(vec![SemanticIrWriteOutcome::CandidateBuildActive; total]);
+    }
+    if cancellation.is_cancelled() {
+        return Ok(vec![SemanticIrWriteOutcome::Cancelled; total]);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut outcomes = Vec::with_capacity(total);
+    for (witness, prepared) in batch {
+        if cancellation.is_cancelled() {
+            return Ok(vec![SemanticIrWriteOutcome::Cancelled; total]);
+        }
+        if prepared.key() != witness.key() {
+            return Err(StoreError::corrupt(format!(
+                "prepared semantic IR rows for {:?} were paired with the source witness for {:?}",
+                prepared.key(),
+                witness.key()
+            )));
+        }
+        let prepared = prepared
+            .into_inner()
+            .downcast::<PreparedSemanticIr>()
+            .map_err(|_| {
+                StoreError::corrupt("prepared semantic IR rows came from another store")
+            })?;
+        match witness.validate(&tx) {
+            Ok(()) => {}
+            Err(error) if error.is_stale_resolution() => {
+                outcomes.push(SemanticIrWriteOutcome::StaleSource);
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        // Lowering runs outside the build lock, so a binary sharing the cache
+        // may have advanced the active producer epoch after these rows were
+        // prepared. Writing them would publish an inactive head and delete a
+        // newer active one.
+        let active_epoch: Option<String> = tx
+            .prepare_cached(
+                "SELECT producer_epoch FROM semantic_ir_producer_epochs WHERE lang = ?1",
+            )?
+            .query_row([witness.key().lang.as_str()], |row| row.get(0))
+            .optional()?;
+        if active_epoch.as_deref() != Some(prepared.producer_epoch()) {
+            outcomes.push(SemanticIrWriteOutcome::StaleEpoch);
+            continue;
+        }
+        let previous = tx
+            .query_row(
+                "SELECT producer_epoch, publication_state, outcome, payload_bytes
+                   FROM semantic_ir_publications WHERE blob_id = ?1",
+                [witness.blob_id()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((epoch, state, outcome, _)) = &previous
+            && epoch == prepared.producer_epoch()
+            && state == "complete"
+        {
+            outcomes.push(if *outcome == 0 {
+                SemanticIrWriteOutcome::UnchangedComplete
+            } else {
+                SemanticIrWriteOutcome::UnchangedTerminalFailure
+            });
+            continue;
+        }
+        let old_ir_bytes = previous.as_ref().map_or(0, |(_, _, _, bytes)| *bytes);
+        // The head owns the procedures, candidate-macro rows and footprint
+        // coverage by cascading foreign keys, so one delete replaces them.
+        tx.execute(
+            "DELETE FROM semantic_ir_publications WHERE blob_id = ?1",
+            [witness.blob_id()],
+        )?;
+        if !insert_semantic_ir_tx(
+            &tx,
+            witness.blob_id(),
+            &witness.key().lang,
+            &prepared,
+            cancellation,
+        )? {
+            return Ok(vec![SemanticIrWriteOutcome::Cancelled; total]);
+        }
+        let prepared_bytes = usize_to_i64(prepared.payload_bytes());
+        let current: i64 = tx.query_row(
+            "SELECT COALESCE((SELECT payload_bytes FROM blob_payload_costs WHERE blob_id = ?1), 0)",
+            [witness.blob_id()],
+            |row| row.get(0),
+        )?;
+        let next = current
+            .saturating_sub(old_ir_bytes)
+            .saturating_add(prepared_bytes)
+            .max(0);
+        // The canonical adoption path upserts the same row shape; an insert-only
+        // cost would lose the IR term when the canonical row already exists.
+        tx.execute(
+            "INSERT INTO blob_payload_costs(blob_id, payload_bytes) VALUES(?1, ?2)
+             ON CONFLICT(blob_id) DO UPDATE SET payload_bytes = excluded.payload_bytes",
+            params![witness.blob_id(), next],
+        )?;
+        // The cached cascade cost covers the replaced IR rows.
+        tx.execute(
+            "UPDATE blobs SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL WHERE id = ?1",
+            [witness.blob_id()],
+        )?;
+        outcomes.push(SemanticIrWriteOutcome::Published);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    run_before_semantic_ir_commit_hook();
+    if cancellation.is_cancelled() {
+        return Ok(vec![SemanticIrWriteOutcome::Cancelled; total]);
+    }
+    tx.commit()?;
+    Ok(outcomes)
+}
+
 /// One child table: its name, its columns after `blob_id` in row order, the
 /// columns stored as JSONB, and its primary-key order.
 #[derive(Debug, Clone, Copy)]
@@ -1186,74 +1967,13 @@ pub(super) struct TableSpec {
     pub(super) order_by: &'static str,
 }
 
-impl TableSpec {
-    fn insert_prefix(&self) -> String {
-        format!(
-            "INSERT INTO {}(blob_id, {}) VALUES",
-            self.name,
-            self.columns.join(", ")
-        )
-    }
-
-    /// One row's values: the blob id, then each column, JSONB-encoded where
-    /// the column is.
-    fn row_sql(&self) -> String {
-        let cells = self
-            .columns
-            .iter()
-            .map(|column| {
-                if self.jsonb.contains(column) {
-                    "jsonb(?)"
-                } else {
-                    "?"
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("(?, {cells})")
-    }
-
-    fn select_columns(&self) -> String {
-        self.columns
-            .iter()
-            .map(|column| {
-                if self.jsonb.contains(column) {
-                    format!("json({column})")
-                } else {
-                    (*column).to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
-    fn select_sql(&self) -> String {
-        format!(
-            "SELECT {} FROM {} WHERE blob_id = ?1 ORDER BY {}",
-            self.select_columns(),
-            self.name,
-            self.order_by
-        )
-    }
-
-    /// The rows of one procedure. Only tables with a `procedure` column use it.
-    fn select_procedure_sql(&self) -> String {
-        assert!(self.columns.first() == Some(&"procedure"));
-        format!(
-            "SELECT {} FROM {} WHERE blob_id = ?1 AND procedure = ?2 ORDER BY {}",
-            self.select_columns(),
-            self.name,
-            self.order_by
-        )
-    }
-}
-
 macro_rules! tables {
     ($($variant:ident => $name:literal [$($column:literal),+ $(,)?] jsonb [$($jsonb:literal),*] order $order:literal;)+) => {
         /// Exact guarded relation names; SQL access stays inside this module.
         pub(in crate::analyzer::store) const GUARDED_ROW_RELATIONS: &[&str] = &[
             "candidate_macro_semantic_ir_candidates",
-            $(concat!("candidate_macro_", $name)),+
+            "candidate_macro_semantic_ir_procedures",
+            "candidate_macro_semantic_ir_publications",
         ];
 
         /// Every child table of a blob's semantic IR.
@@ -1473,8 +2193,8 @@ tables! {
         "discharged_gaps",
     ] jsonb ["discharged_gaps"] order "procedure";
     FootprintCoverage => "semantic_ir_footprint_coverage" [
-        "procedure", "contract_version", "boundary_disposition", "boundary_reason",
-    ] jsonb [] order "procedure";
+        "procedure", "contract_version", "boundary_disposition", "boundary_reason", "residual_conversions",
+    ] jsonb ["residual_conversions"] order "procedure";
     FootprintCoverageClasses => "semantic_ir_footprint_coverage_classes" [
         "procedure", "class", "disposition", "reason",
     ] jsonb [] order "procedure, class";
@@ -1482,8 +2202,8 @@ tables! {
         "procedure", "call_site", "gap", "impacts",
     ] jsonb [] order "procedure, call_site, gap";
     CallControlCoverage => "semantic_ir_call_control_coverage" [
-        "procedure", "contract_version", "source_boundary", "source_reason", "admission", "admission_reason", "obligation_count",
-    ] jsonb [] order "procedure";
+        "procedure", "contract_version", "source_boundary", "source_reason", "admission", "admission_reason", "obligation_count", "residual_conversions",
+    ] jsonb ["residual_conversions"] order "procedure";
     CallControlClasses => "semantic_ir_call_control_classes" [
         "procedure", "class", "disposition", "reason",
     ] jsonb [] order "procedure, class";
@@ -1496,6 +2216,7 @@ fn usize_to_i64(value: usize) -> i64 {
     i64::try_from(value).expect("semantic IR count fits i64")
 }
 
-fn i64_to_usize(value: i64) -> usize {
-    usize::try_from(value).expect("stored semantic IR count is non-negative")
+fn i64_to_usize(value: i64) -> Result<usize> {
+    usize::try_from(value)
+        .map_err(|_| StoreError::corrupt(format!("stored semantic IR count {value} is negative")))
 }

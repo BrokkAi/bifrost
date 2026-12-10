@@ -1,7 +1,7 @@
 use super::*;
 
-// Packed source spans retain one logical occurrence per readable JSON element.
-// Other counted families use their actual stored rows.
+// Source arenas retain the logical rows represented by their JSON elements.
+// Count those independently of production cost code; other families use stored rows.
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -54,6 +54,35 @@ pub mod rust_root_test_support {
                 let sql = if table == "source_occurrence_arenas" {
                     "SELECT coalesce(sum(json_array_length(spans)),0) FROM source_occurrence_arenas"
                         .to_owned()
+                } else if table == "source_scala_arenas" {
+                    // Each of the fifteen sections is one retired child table.
+                    "SELECT coalesce(sum(json_array_length(section.value)), 0)
+                     FROM source_scala_arenas AS arena, json_each(arena.payload_jsonb) AS section"
+                        .to_owned()
+                } else if table == "source_java_arenas" {
+                    // Six sections hold the parent rows. Nested arrays represent
+                    // type names, generic arguments, bounds and return entries.
+                    "SELECT coalesce(sum(logical_rows), 0) FROM (
+                         SELECT json_array_length(section.value) AS logical_rows
+                         FROM source_java_arenas AS arena, json_each(arena.payload_jsonb) AS section
+                         UNION ALL
+                         SELECT CASE json_extract(ty.value, '$[1]')
+                             WHEN 0 THEN json_array_length(ty.value, '$[4]')
+                                       + json_array_length(ty.value, '$[5]')
+                             WHEN 1 THEN json_array_length(ty.value, '$[3]')
+                             ELSE 0 END
+                         FROM source_java_arenas AS arena,
+                              json_each(arena.payload_jsonb, '$[0]') AS ty
+                         UNION ALL
+                         SELECT json_array_length(parameter.value, '$[4]')
+                         FROM source_java_arenas AS arena,
+                              json_each(arena.payload_jsonb, '$[1]') AS parameter
+                         UNION ALL
+                         SELECT json_array_length(returns.value, '$[2]')
+                         FROM source_java_arenas AS arena,
+                              json_each(arena.payload_jsonb, '$[4]') AS returns
+                     )"
+                    .to_owned()
                 } else {
                     format!("SELECT count(*) FROM \"{table}\"")
                 };

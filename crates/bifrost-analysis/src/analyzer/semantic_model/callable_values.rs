@@ -6,7 +6,7 @@
 
 use crate::CancellationToken;
 use crate::analyzer::semantic_model::csmi::CsmiCoverageStatus;
-pub use brokk_bifrost_semantic::analyzer::semantic_model::callable_values::*;
+pub use brokk_bifrost_semantic_model::analyzer::semantic_model::callable_values::*;
 /// One demand-scoped SQL result joined to the exact active publishing shard.
 /// Catalog availability is not activation and authored coverage is not an
 /// observation of callback execution.
@@ -51,7 +51,7 @@ pub fn activated_returned_callable_targets(
 /// retained by native dispatch. The activation, publication, and exact
 /// artifact checks are identical to [`activated_returned_callable_targets`].
 pub fn activated_returned_callable_targets_from_reader(
-    reader: &crate::analyzer::semantic_model::CatalogRuntimeSourceReader,
+    reader: &dyn crate::analyzer::store::model_catalog::ActivationCatalogReader,
     active: &crate::analyzer::semantic_model::ResolvedActiveSemanticModels,
     factory: &crate::analyzer::semantic_model::SemanticModelSymbol,
     result: u32,
@@ -97,7 +97,7 @@ pub fn activated_callback_invocations(
 /// evidence until the native observation consumer independently proves an
 /// actual invocation.
 pub fn activated_callback_invocations_from_reader(
-    reader: &crate::analyzer::semantic_model::CatalogRuntimeSourceReader,
+    reader: &dyn crate::analyzer::store::model_catalog::ActivationCatalogReader,
     active: &crate::analyzer::semantic_model::ResolvedActiveSemanticModels,
     factory: &crate::analyzer::semantic_model::SemanticModelSymbol,
     evidence: CallableInvocationEvidence<'_>,
@@ -118,7 +118,7 @@ pub fn activated_callback_invocations_from_reader(
 }
 
 pub(crate) fn query_activated_callable_values(
-    reader: &crate::analyzer::semantic_model::CatalogRuntimeSourceReader,
+    reader: &dyn crate::analyzer::store::model_catalog::ActivationCatalogReader,
     active: &crate::analyzer::semantic_model::ResolvedActiveSemanticModels,
     factory: &crate::analyzer::semantic_model::SemanticModelSymbol,
     question: crate::analyzer::semantic_model::CatalogCallableValuesQuestion<'_>,

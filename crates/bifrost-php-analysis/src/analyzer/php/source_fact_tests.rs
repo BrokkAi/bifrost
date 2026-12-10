@@ -6,8 +6,6 @@ use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
 use brokk_bifrost_core::analyzer::model::Language;
 
-use brokk_bifrost_core::analyzer::project::OverlayProject;
-
 use crate::inline_project::InlineTestProject;
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 
@@ -25,7 +23,6 @@ use brokk_bifrost_php::graph::syntax::{
 use brokk_bifrost_php::graph_support::{php_direct_declared_class_parent, php_is_trait};
 use brokk_bifrost_php::source_facts::PhpSourceFactProvider;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 const CANONICAL_SOURCE: &str = r#"<?php
 namespace App;
@@ -192,7 +189,7 @@ fn assert_context_properties(workspace: &WorkspaceAnalyzer, file: &ProjectFile) 
 }
 
 #[test]
-fn canonical_php_properties_survive_persisted_reopen_and_dirty_overlay() {
+fn canonical_php_properties_survive_persisted_reopen_and_saved_edit() {
     let (fixture, file) = build_fixture(CANONICAL_SOURCE);
     let disk_workspace =
         WorkspaceAnalyzer::build_persisted(fixture.project_dyn(), AnalyzerConfig::default())
@@ -219,26 +216,30 @@ fn canonical_php_properties_survive_persisted_reopen_and_dirty_overlay() {
     assert_canonical_properties(&reopened, &file, "App.Value", "App.Service");
     drop(reopened);
 
-    let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-    assert!(overlay.set(file.abs_path(), TYPE_B_SOURCE.to_owned()));
-    let overlay_workspace = WorkspaceAnalyzer::build_persisted(overlay, AnalyzerConfig::default())
-        .expect("dirty PHP overlay workspace should build");
-    let overlay_php = php_analyzer(&overlay_workspace);
-    let overlay_documented = unit(overlay_php, "App.Service.documented");
+    file.write(TYPE_B_SOURCE).expect("write PHP B revision");
+    let edited_workspace = WorkspaceAnalyzer::build_persisted(
+        fixture.certified_project_dyn(),
+        AnalyzerConfig::default(),
+    )
+    .expect("persisted PHP workspace should reopen after a saved edit");
+    let edited_php = php_analyzer(&edited_workspace);
+    let edited_documented = unit(edited_php, "App.Service.documented");
     assert_eq!(
-        canonical_declared_type(overlay_php, &overlay_documented),
+        canonical_declared_type(edited_php, &edited_documented),
         PhpDeclaredType::Nominal(vec!["App.B".to_owned()])
     );
     assert_eq!(
-        canonical_doc_nominal_type(overlay_php, &overlay_documented).as_deref(),
+        canonical_doc_nominal_type(edited_php, &edited_documented).as_deref(),
         Some("App.B")
     );
 
-    drop(overlay_workspace);
-    let disk_after_overlay =
+    drop(edited_workspace);
+    file.write(CANONICAL_SOURCE)
+        .expect("restore PHP canonical revision");
+    let disk_after_edit =
         WorkspaceAnalyzer::build_persisted(fixture.project_dyn(), AnalyzerConfig::default())
-            .expect("disk workspace should reopen after a dirty overlay");
-    assert_canonical_properties(&disk_after_overlay, &file, "App.Value", "App.Service");
+            .expect("disk workspace should reopen after a saved edit");
+    assert_canonical_properties(&disk_after_edit, &file, "App.Value", "App.Service");
 }
 
 #[test]

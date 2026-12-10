@@ -1,21 +1,20 @@
 //! Selected supertype arguments for the source SAM adapter.
 
 use super::*;
-use brokk_bifrost_analysis::analyzer::resolution::{
-    LoweredBindingProjection, LoweredDeclaredTypeArgument, LoweredIntrinsicSeed,
-    LoweredSupertypeArguments, LoweredTypeComponent, LoweredTypedFrontier, ResolutionCompletion,
-    SelectedTypedFactSource, SemanticId, TypedFactPageVisitor, TypedFactRequest,
-};
 use brokk_bifrost_analysis::analyzer::store::Result as StoreResult;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_direct_supertypes::{
     JvmHierarchyQuery, JvmHierarchyReadReceipts,
 };
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-    LocatedSemantic, SelectedNativeDefinition, SelectedNativeDefinitions,
-    SelectedResolutionOperation,
+    JvmSelectedOperation, LocatedSemantic, SelectedNativeDefinition, SelectedNativeDefinitions,
 };
 use brokk_bifrost_core::analyzer::resolution_facts::{
     BindingProjectionKind, ResolutionTypeComponentKind, ResolutionTypeConstructorKind,
+};
+use brokk_bifrost_resolution::resolution::{
+    LoweredBindingProjection, LoweredDeclaredTypeArgument, LoweredIntrinsicSeed,
+    LoweredSupertypeArguments, LoweredTypeComponent, LoweredTypedFrontier, ResolutionCompletion,
+    SelectedTypedFactSource, SemanticId, TypedFactPageVisitor, TypedFactRequest,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -42,15 +41,9 @@ enum Form<'a> {
     Open,
 }
 
-pub(super) struct SelectedSourceHierarchy<
-    'a,
-    'store,
-    'input,
-    'query,
-    'source,
-    R: JvmHierarchyReadReceipts,
-> {
-    operation: &'a SelectedResolutionOperation<'store, 'input>,
+pub(super) struct SelectedSourceHierarchy<'a, 'input, 'query, 'source, R: JvmHierarchyReadReceipts>
+{
+    operation: &'a dyn JvmSelectedOperation<'input>,
     query: &'a mut JvmHierarchyQuery<'query, 'source, R>,
     typed: &'a dyn SelectedTypedFactSource,
     models: &'a SemanticModelOverlay,
@@ -63,11 +56,11 @@ pub(super) struct SelectedSourceHierarchy<
     parameter_cache: HashMap<(ProjectFile, std::ops::Range<usize>), Option<SemanticId>>,
 }
 
-impl<'a, 'store, 'input, 'query, 'source, R: JvmHierarchyReadReceipts>
-    SelectedSourceHierarchy<'a, 'store, 'input, 'query, 'source, R>
+impl<'a, 'input, 'query, 'source, R: JvmHierarchyReadReceipts>
+    SelectedSourceHierarchy<'a, 'input, 'query, 'source, R>
 {
     pub(super) fn new(
-        operation: &'a SelectedResolutionOperation<'store, 'input>,
+        operation: &'a dyn JvmSelectedOperation<'input>,
         query: &'a mut JvmHierarchyQuery<'query, 'source, R>,
         typed: &'a dyn SelectedTypedFactSource,
         models: &'a SemanticModelOverlay,
@@ -120,7 +113,7 @@ impl<'a, 'store, 'input, 'query, 'source, R: JvmHierarchyReadReceipts>
 
     fn model(
         &self,
-        owner: &brokk_bifrost_analysis::analyzer::resolution::ExternalOwnerIdentity,
+        owner: &brokk_bifrost_resolution::resolution::ExternalOwnerIdentity,
     ) -> Option<Arc<SemanticModelSymbol>> {
         let matched = self.models.symbols_named_for(&owner.owner_fqn, "java");
         if matches!(
@@ -423,8 +416,8 @@ impl<'a, 'store, 'input, 'query, 'source, R: JvmHierarchyReadReceipts>
         if node.arguments.is_empty()
             && let Some(parameters) = parameters
         {
-            use brokk_bifrost_analysis::analyzer::resolution::SelectedSemanticLocator;
             use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome;
+            use brokk_bifrost_resolution::resolution::SelectedSemanticLocator;
             for (position, parameter) in parameters.iter().enumerate() {
                 let SourceVariable::Source(file, range, _, _, _, _) = parameter else {
                     continue;
@@ -442,15 +435,11 @@ impl<'a, 'store, 'input, 'query, 'source, R: JvmHierarchyReadReceipts>
                 let definition = if let Some(cached) = self.parameter_cache.get(&key) {
                     *cached
                 } else {
-                    let answer = self
-                        .operation
-                        .ready()
-                        .lexical_source()
-                        .lookup_semantic_sites(
-                            &locator,
-                            self.cancellation,
-                            &self.session.resolution,
-                        )?;
+                    let answer = self.operation.lookup_semantic_sites(
+                        &locator,
+                        self.cancellation,
+                        &self.session.resolution,
+                    )?;
                     let definition = match answer {
                         SelectedSemanticLookupOutcome::Found(sites) if sites.len() == 1 => {
                             Some(sites[0].semantic())

@@ -147,8 +147,10 @@ pub(super) fn points_to_candidate_expansions(
                 && !contains_type_summary(object.identity()))
             .then(|| {
                 let canonical =
-                    brokk_bifrost_flow::typestate::TypestateObjectKey::for_object(object)
-                        .public_canonical_rendering();
+                    brokk_bifrost_flow_api::typestate::binding::TypestateObjectKey::for_object(
+                        object,
+                    )
+                    .public_canonical_rendering();
                 let mut identity =
                     LengthDelimitedDigest::new(b"bifrost.code_query.points_to_object_identity.v1");
                 identity.push(canonical.as_bytes());
@@ -216,14 +218,8 @@ pub(super) fn correlate_receiver_expansions(expansions: &mut [PipelineExpansion]
 
 /// The value domain the `receiver_evidence.evidence_kind` row field
 /// publishes, minted by [`receiver_evidence_kind`] (issue #2515).
-pub(super) const RECEIVER_EVIDENCE_KIND_LABELS: &[&str] = &[
-    "allocation_site",
-    "instance_type",
-    "class_or_static_object",
-    "module_or_export_object",
-    "current_receiver",
-    "factory_return",
-];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::RECEIVER_EVIDENCE_KIND_LABELS;
 
 pub(super) fn receiver_evidence_kind(value: &ReceiverValue) -> &'static str {
     match value {
@@ -339,44 +335,57 @@ pub(super) fn coherent_trace_facts_for_file<'a>(
 }
 
 pub(super) enum PipelineReceiverFacts {
-    Available(Arc<FileFacts>),
+    Available(
+        Arc<FileFacts>,
+        Option<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot>,
+    ),
     Unavailable,
     Halted,
 }
 
+pub(super) enum PipelineReceiverSource {
+    Available(brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot),
+    Unavailable,
+    Halted,
+}
+
+/// Apply the same scan grant to receiver acquisition and site verification.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn receiver_facts_for_pipeline_row(
-    analyzer: &dyn IAnalyzer,
-    traces: &[PipelineTrace],
+pub(super) fn receiver_source_for_pipeline_row(
+    provider: &dyn StructuralFactProvider,
     file: &ProjectFile,
-    receiver_facts: &mut HashMap<ProjectFile, Arc<FileFacts>>,
     budget: &mut CodeQueryExecutionBudget,
     limits: CodeQueryExecutionLimits,
+    source_cap: usize,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
-    cache_profile: &mut Option<QueryCacheProfile>,
-) -> PipelineReceiverFacts {
-    if let Some(facts) = coherent_trace_facts_for_file(traces, file) {
-        return PipelineReceiverFacts::Available(Arc::clone(facts));
-    }
-    if let Some(facts) = receiver_facts.get(file) {
-        return PipelineReceiverFacts::Available(Arc::clone(facts));
-    }
-    if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        return PipelineReceiverFacts::Halted;
-    }
-
-    let language = crate::analyzer::common::language_for_file(file);
-    let Some(provider) = analyzer
-        .structural_fact_providers()
-        .into_iter()
-        .find(|provider| provider.structural_language() == language)
-    else {
-        return PipelineReceiverFacts::Unavailable;
-    };
+    mut scan_ledger: Option<&mut SeedScanLedger>,
+    #[cfg(test)] site_verification: bool,
+) -> PipelineReceiverSource {
+    let key = scan_ledger.as_ref().map(|_| {
+        (
+            crate::analyzer::common::language_for_file(file),
+            file.clone(),
+        )
+    });
+    let prior = key
+        .as_ref()
+        .and_then(|key| {
+            scan_ledger
+                .as_ref()
+                .and_then(|ledger| ledger.scanned.get(key))
+        })
+        .copied();
+    let already_scanned = prior.is_some();
     let mut projected = *budget;
-    projected.scanned_files = projected.scanned_files.saturating_add(1);
-    if projected.scanned_files > limits.max_scanned_files {
+    if !already_scanned {
+        projected.scanned_files = projected.scanned_files.saturating_add(1);
+    }
+    if !already_scanned
+        && source_scan_file_counter(&projected, limits)
+            .try_allow(0)
+            .is_err()
+    {
         push_budget_diagnostic(
             diagnostics,
             &projected,
@@ -384,19 +393,34 @@ pub(super) fn receiver_facts_for_pipeline_row(
             Some(budget),
             "receiver_analysis",
         );
-        return PipelineReceiverFacts::Halted;
+        return PipelineReceiverSource::Halted;
     }
-    budget.scanned_files = projected.scanned_files;
-
+    if !already_scanned {
+        budget.scanned_files = projected.scanned_files;
+    }
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        return PipelineReceiverFacts::Halted;
+        return PipelineReceiverSource::Halted;
     }
-    let remaining_source_bytes = limits
-        .max_scanned_source_bytes
-        .saturating_sub(budget.scanned_source_bytes);
+    let remaining = if already_scanned {
+        prior.expect("recorded scan has a bound").source_bound
+    } else {
+        limits
+            .max_scanned_source_bytes
+            .saturating_sub(source_scan_byte_counter(budget, limits).used())
+    };
+    #[cfg(test)]
+    if site_verification {
+        scalar_projection::observe_site_source_read();
+    }
     let source =
-        match provider.structural_source_limited(file, remaining_source_bytes, cancellation) {
+        match provider.structural_source_limited(file, remaining.min(source_cap), cancellation) {
             StructuralSourceLimitedOutcome::Available(source) => source,
+            StructuralSourceLimitedOutcome::Exceeded { .. }
+                if already_scanned || source_cap < remaining =>
+            {
+                // A changed, larger source is a stale revision rather than a scan stop.
+                return PipelineReceiverSource::Unavailable;
+            }
             StructuralSourceLimitedOutcome::Exceeded {
                 minimum_source_bytes,
             } => {
@@ -411,18 +435,24 @@ pub(super) fn receiver_facts_for_pipeline_row(
                     Some(budget),
                     "receiver_analysis",
                 );
-                return PipelineReceiverFacts::Halted;
+                return PipelineReceiverSource::Halted;
             }
-            StructuralSourceLimitedOutcome::Cancelled => {
-                return PipelineReceiverFacts::Halted;
-            }
+            StructuralSourceLimitedOutcome::Cancelled => return PipelineReceiverSource::Halted,
             StructuralSourceLimitedOutcome::Unavailable => {
-                return PipelineReceiverFacts::Unavailable;
+                return PipelineReceiverSource::Unavailable;
             }
         };
     projected = *budget;
-    projected.scanned_source_bytes = projected.scanned_source_bytes.saturating_add(source.len());
-    if projected.scanned_source_bytes > limits.max_scanned_source_bytes {
+    if !already_scanned {
+        projected.scanned_source_bytes = projected
+            .scanned_source_bytes
+            .saturating_add(source.source().len());
+    }
+    if !already_scanned
+        && source_scan_byte_counter(&projected, limits)
+            .try_allow(0)
+            .is_err()
+    {
         push_budget_diagnostic(
             diagnostics,
             &projected,
@@ -430,16 +460,104 @@ pub(super) fn receiver_facts_for_pipeline_row(
             Some(budget),
             "receiver_analysis",
         );
+        return PipelineReceiverSource::Halted;
+    }
+    if !already_scanned {
+        budget.scanned_source_bytes = projected.scanned_source_bytes;
+        if let (Some(ledger), Some(key)) = (scan_ledger.as_mut(), key) {
+            ledger.scanned.insert(
+                key,
+                ScannedFile {
+                    seed_visible: true,
+                    source_bound: source.source().len(),
+                },
+            );
+        }
+    }
+    PipelineReceiverSource::Available(source)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn receiver_facts_for_pipeline_row(
+    analyzer: &dyn IAnalyzer,
+    traces: &[PipelineTrace],
+    file: &ProjectFile,
+    receiver_facts: &mut HashMap<ProjectFile, Arc<FileFacts>>,
+    budget: &mut CodeQueryExecutionBudget,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    cache_profile: &mut Option<QueryCacheProfile>,
+) -> PipelineReceiverFacts {
+    receiver_facts_for_pipeline_row_with_ledger(
+        analyzer,
+        traces,
+        file,
+        receiver_facts,
+        budget,
+        limits,
+        cancellation,
+        diagnostics,
+        cache_profile,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn receiver_facts_for_pipeline_row_with_ledger(
+    analyzer: &dyn IAnalyzer,
+    traces: &[PipelineTrace],
+    file: &ProjectFile,
+    receiver_facts: &mut HashMap<ProjectFile, Arc<FileFacts>>,
+    budget: &mut CodeQueryExecutionBudget,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    cache_profile: &mut Option<QueryCacheProfile>,
+    scan_ledger: Option<&mut SeedScanLedger>,
+) -> PipelineReceiverFacts {
+    if let Some(facts) = coherent_trace_facts_for_file(traces, file) {
+        return PipelineReceiverFacts::Available(Arc::clone(facts), None);
+    }
+    if let Some(facts) = receiver_facts.get(file) {
+        return PipelineReceiverFacts::Available(Arc::clone(facts), None);
+    }
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return PipelineReceiverFacts::Halted;
     }
-    budget.scanned_source_bytes = projected.scanned_source_bytes;
+
+    let language = crate::analyzer::common::language_for_file(file);
+    let Some(provider) = analyzer
+        .structural_fact_providers()
+        .into_iter()
+        .find(|provider| provider.structural_language() == language)
+    else {
+        return PipelineReceiverFacts::Unavailable;
+    };
+    let source = match receiver_source_for_pipeline_row(
+        provider,
+        file,
+        budget,
+        limits,
+        usize::MAX,
+        cancellation,
+        diagnostics,
+        scan_ledger,
+        #[cfg(test)]
+        false,
+    ) {
+        PipelineReceiverSource::Available(source) => source,
+        PipelineReceiverSource::Unavailable => return PipelineReceiverFacts::Unavailable,
+        PipelineReceiverSource::Halted => return PipelineReceiverFacts::Halted,
+    };
+    let mut projected;
 
     let remaining_fact_nodes = limits
         .max_fact_nodes
         .saturating_sub(budget.fact_nodes.saturating_add(budget.examined_references));
     let facts = match provider.structural_facts_limited(
         file,
-        source.as_ref(),
+        source.source(),
         remaining_fact_nodes,
         cancellation,
     ) {
@@ -478,7 +596,7 @@ pub(super) fn receiver_facts_for_pipeline_row(
             return PipelineReceiverFacts::Unavailable;
         }
     };
-    if facts.source() != source.as_ref() {
+    if facts.source() != source.source() {
         return PipelineReceiverFacts::Unavailable;
     }
 
@@ -500,7 +618,7 @@ pub(super) fn receiver_facts_for_pipeline_row(
     }
     budget.fact_nodes = projected.fact_nodes;
     receiver_facts.insert(file.clone(), Arc::clone(&facts));
-    PipelineReceiverFacts::Available(facts)
+    PipelineReceiverFacts::Available(facts, Some(source))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -555,7 +673,7 @@ pub(super) fn receiver_analysis_expansions_for_pipeline_row(
         diagnostics,
         cache_profile,
     ) {
-        PipelineReceiverFacts::Available(facts) => Some(facts),
+        PipelineReceiverFacts::Available(facts, _) => Some(facts),
         PipelineReceiverFacts::Unavailable => None,
         PipelineReceiverFacts::Halted => {
             *shared_budget_exhausted = true;
@@ -671,8 +789,10 @@ pub(super) fn receiver_analysis_expansions(
                         line!()
                     )
                 });
+                // dual-write: member_step.reuse
                 analyzer.mark_execution_dependent();
                 member_step.reuse.join_in(EXECUTION_DEPENDENT);
+                analyzer.join_reuse_verdict(EXECUTION_DEPENDENT);
                 receiver_diagnostics.push((
                     CodeQueryDiagnosticCode::ReceiverAnalysisFailed,
                     crate::analyzer::common::language_for_file(file),
@@ -730,6 +850,23 @@ pub(super) fn receiver_analysis_expansions(
                     operation.as_str(),
                     detail,
                     None,
+                ));
+            }
+            ReceiverQueryAnalysis::Values(ReceiverAnalysisOutcome::Stopped { reason, cause })
+            | ReceiverQueryAnalysis::MemberTargets(ReceiverAnalysisOutcome::Stopped {
+                reason,
+                cause,
+            }) => {
+                // dual-write: member_step
+                analyzer.mark_execution_dependent();
+                member_step.reuse.join_in(EXECUTION_DEPENDENT);
+                *receiver_truncated = true;
+                receiver_diagnostics.push((
+                    CodeQueryDiagnosticCode::ReceiverAnalysisPartial,
+                    language,
+                    operation.as_str(),
+                    format!("syntax preparation stopped: {reason}"),
+                    Some(*cause),
                 ));
             }
             ReceiverQueryAnalysis::Values(ReceiverAnalysisOutcome::ExceededBudget { limit })
@@ -876,16 +1013,15 @@ pub(super) fn receiver_analysis_expansions(
                 cancellation,
             );
             value.member_forms = member_forms;
-            if member_form_refused {
+            if let Some(reason) = member_form_refused {
                 analyzer.mark_execution_dependent();
                 member_step.reuse.join_in(EXECUTION_DEPENDENT);
                 receiver_diagnostics.push((
                     CodeQueryDiagnosticCode::ReceiverAnalysisPartial,
                     value.report.site.language,
                     operation.as_str(),
-                    "member form left unknown at max_scanned_files or max_scanned_source_bytes"
-                        .to_string(),
-                    Some(DerivationExecutionCause::Budget),
+                    reason.0.to_string(),
+                    Some(reason.1),
                 ));
             }
         }
@@ -927,16 +1063,18 @@ pub(super) struct MemberFormStep<'f> {
     /// The step's `:member-form` and `:trivial-property` options; `None` when
     /// the step does not decide rows by the target's declaration.
     filter: Option<&'f crate::query::ReceiverTraversalFilter>,
-    memo: HashMap<CodeUnit, MemberForm>,
+    memo: HashMap<CodeUnit, (MemberForm, Option<MemberFormRefusal>)>,
     /// Every member declaration of each declaring file the step reached, as
     /// `(start_byte, end_byte, form)` sorted by start, classified in one walk
     /// when the file was first needed. `None` when the file could not be read.
-    files: HashMap<ProjectFile, Option<MemberDeclarationForms>>,
+    files: HashMap<ProjectFile, (Option<MemberDeclarationForms>, Option<MemberFormRefusal>)>,
     /// Rows the filter could neither keep nor drop, with the reason.
     withheld: Vec<(Language, String)>,
     /// The execution dependences this step's receiver rows marked.
     pub(super) reuse: ReuseVerdict,
 }
+
+type MemberFormRefusal = (&'static str, DerivationExecutionCause);
 
 enum MemberFormVerdict {
     Match,
@@ -1011,6 +1149,7 @@ impl<'f> MemberFormStep<'f> {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -1133,11 +1272,11 @@ fn classify_member_targets(
     budget: &mut CodeQueryExecutionBudget,
     limits: CodeQueryExecutionLimits,
     cancellation: Option<&CancellationToken>,
-) -> (Vec<(CodeUnit, MemberForm)>, bool) {
+) -> (Vec<(CodeUnit, MemberForm)>, Option<MemberFormRefusal>) {
     let ReceiverQueryAnalysis::MemberTargets(outcome) = &report.analysis else {
-        return (Vec::new(), false);
+        return (Vec::new(), None);
     };
-    let mut refused = false;
+    let mut refused = None;
     let mut forms = Vec::new();
     for target in outcome
         .values()
@@ -1154,8 +1293,14 @@ fn classify_member_targets(
             continue;
         }
         let form = match step.memo.get(member) {
-            Some(form) => *form,
+            Some((form, reason)) => {
+                if reason.is_some() {
+                    refused = *reason;
+                }
+                *form
+            }
             None => {
+                let mut member_refused = None;
                 let form = source_member_form(
                     analyzer,
                     member,
@@ -1163,9 +1308,12 @@ fn classify_member_targets(
                     budget,
                     limits,
                     cancellation,
-                    &mut refused,
+                    &mut member_refused,
                 );
-                step.memo.insert(member.clone(), form);
+                if member_refused.is_some() {
+                    refused = member_refused;
+                }
+                step.memo.insert(member.clone(), (form, member_refused));
                 form
             }
         };
@@ -1184,7 +1332,7 @@ fn budgeted_member_syntax(
     budget: &mut CodeQueryExecutionBudget,
     limits: CodeQueryExecutionLimits,
     cancellation: Option<&CancellationToken>,
-    refused: &mut bool,
+    refused: &mut Option<MemberFormRefusal>,
 ) -> StructuralSyntaxLimitedOutcome {
     use brokk_bifrost_core::analyzer::work_budget::LimitedCounter;
     let scanned_files = budget.scanned_files.saturating_add(1);
@@ -1192,7 +1340,10 @@ fn budgeted_member_syntax(
         .try_allow(0)
         .is_err()
     {
-        *refused = true;
+        refused.get_or_insert((
+            brokk_bifrost_core::analyzer::derivation_cause::reason::WORK_LIMIT,
+            DerivationExecutionCause::Budget,
+        ));
         return StructuralSyntaxLimitedOutcome::Unavailable;
     }
     let remaining_bytes = limits
@@ -1217,16 +1368,92 @@ fn budgeted_member_syntax(
                 .scanned_source_bytes
                 .saturating_add(syntax.prepared().source().len());
         }
+        StructuralSyntaxLimitedOutcome::Stopped(_)
+        | StructuralSyntaxLimitedOutcome::Exceeded { .. }
+        | StructuralSyntaxLimitedOutcome::Cancelled
+        | StructuralSyntaxLimitedOutcome::Unavailable => {
+            note_member_syntax_refusal(&outcome, remaining_bytes, refused)
+        }
+    }
+    outcome
+}
+
+fn note_member_syntax_refusal(
+    outcome: &StructuralSyntaxLimitedOutcome,
+    remaining_bytes: usize,
+    refused: &mut Option<MemberFormRefusal>,
+) {
+    match outcome {
+        StructuralSyntaxLimitedOutcome::Stopped(cause) => {
+            *refused = Some((cause.reason(), cause.cause()))
+        }
         StructuralSyntaxLimitedOutcome::Exceeded { .. }
             if remaining_bytes < MAX_MEMBER_FORM_SOURCE_BYTES =>
         {
-            *refused = true;
+            refused.get_or_insert((
+                brokk_bifrost_core::analyzer::derivation_cause::reason::WORK_LIMIT,
+                DerivationExecutionCause::Budget,
+            ));
         }
-        StructuralSyntaxLimitedOutcome::Exceeded { .. }
+        StructuralSyntaxLimitedOutcome::Available(_)
+        | StructuralSyntaxLimitedOutcome::Exceeded { .. }
         | StructuralSyntaxLimitedOutcome::Cancelled
         | StructuralSyntaxLimitedOutcome::Unavailable => {}
     }
-    outcome
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18660: deadline stops rendered with size or snapshot reasons"
+)]
+fn syntax_stop_reason_table() {
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
+        PreparedSyntaxLimitedOutcome, PreparedSyntaxLimitedStop, SyntaxPreparationStop,
+    };
+    use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+    for (cause, expected, expected_cause) in [
+        (
+            SyntaxPreparationStop::Deadline,
+            "syntax_preparation_deadline",
+            DerivationExecutionCause::Budget,
+        ),
+        (
+            SyntaxPreparationStop::SourceRead,
+            "syntax_source_read_failed",
+            DerivationExecutionCause::Provider,
+        ),
+        (
+            SyntaxPreparationStop::StoreRead,
+            "syntax_store_read_failed",
+            DerivationExecutionCause::Provider,
+        ),
+    ] {
+        assert_eq!(cause.cause(), expected_cause);
+        assert_eq!(
+            DerivationExecutionCause::from_reason(expected),
+            Some(expected_cause)
+        );
+        let structural = StructuralSyntaxLimitedOutcome::Stopped(cause);
+        let prepared = PreparedSyntaxLimitedOutcome::Stopped(cause);
+        let wrapper = PreparedSyntaxLimitedStop::Stopped(cause);
+        let mut rendered = None;
+        note_member_syntax_refusal(&structural, 0, &mut rendered);
+        assert_eq!(rendered, Some((expected, expected_cause)));
+        note_member_syntax_refusal(
+            &StructuralSyntaxLimitedOutcome::Exceeded {
+                minimum_source_bytes: 1,
+            },
+            0,
+            &mut rendered,
+        );
+        assert_eq!(rendered, Some((expected, expected_cause)));
+        assert_eq!(structural.stop_cause(), Some(expected_cause));
+        assert_eq!(prepared.stop_cause(), Some(expected_cause));
+        assert_eq!(wrapper.stop_cause(), Some(expected_cause));
+        assert_eq!(structural.stop_reason(), Some(expected));
+        assert_eq!(prepared.stop_reason(), Some(expected));
+        assert_eq!(wrapper.stop_reason(), Some(expected));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1237,7 +1464,7 @@ fn source_member_form(
     budget: &mut CodeQueryExecutionBudget,
     limits: CodeQueryExecutionLimits,
     cancellation: Option<&CancellationToken>,
-    refused: &mut bool,
+    refused: &mut Option<MemberFormRefusal>,
 ) -> MemberForm {
     let Some(support) = crate::analyzer::languages::language_support_for_hook(
         Language::CSharp,
@@ -1253,13 +1480,31 @@ fn source_member_form(
     }
     let file = member.source();
     let forms = step.files.entry(file.clone()).or_insert_with(|| {
-        let outcome = budgeted_member_syntax(analyzer, file, budget, limits, cancellation, refused);
-        let StructuralSyntaxLimitedOutcome::Available(syntax) = outcome else {
-            return None;
+        let mut file_refused = None;
+        let outcome = budgeted_member_syntax(
+            analyzer,
+            file,
+            budget,
+            limits,
+            cancellation,
+            &mut file_refused,
+        );
+        let syntax = match outcome {
+            StructuralSyntaxLimitedOutcome::Available(syntax) => syntax,
+            StructuralSyntaxLimitedOutcome::Exceeded { .. }
+            | StructuralSyntaxLimitedOutcome::Stopped(_)
+            | StructuralSyntaxLimitedOutcome::Cancelled
+            | StructuralSyntaxLimitedOutcome::Unavailable => return (None, file_refused),
         };
-        Some(classify_member_declarations(support, syntax.prepared()))
+        (
+            Some(classify_member_declarations(support, syntax.prepared())),
+            file_refused,
+        )
     });
-    let Some(forms) = forms else {
+    if forms.1.is_some() {
+        *refused = forms.1;
+    }
+    let Some(forms) = &forms.0 else {
         return (None, None);
     };
     // Member declarations do not nest, so at most one contains the range.

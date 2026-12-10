@@ -4,7 +4,7 @@ use brokk_bifrost_analysis::analyzer::store::python_unit_summaries::{
     PythonSummaryAuthority, PythonSummaryObservation,
 };
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
-use brokk_bifrost_core::analyzer::project::{OverlayProject, TestProject};
+use brokk_bifrost_core::analyzer::project::TestProject;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -69,13 +69,12 @@ fn python_environment_profiles_reopen_withdraw_cancel_and_shuffle() {
         initial,
         "reopen needs no TEMP metadata"
     );
-    let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-    assert!(overlay.set(
-        fixture.root().join("src/pkg/model.py"),
-        "class Widget: pass\n# edit\n".into()
-    ));
+    fixture
+        .file("src/pkg/model.py")
+        .write("class Widget: pass\n# edit\n")
+        .unwrap();
     let revision = environment
-        .publish_project(Arc::new(overlay.snapshot()))
+        .publish_project(fixture.certified_project_dyn())
         .unwrap();
     assert!(revision > first);
     // Cancel while the first file is being placed, after the stream reached it.
@@ -145,6 +144,10 @@ fn python_environment_profiles_reopen_withdraw_cancel_and_shuffle() {
         typing_render,
         "withdrawal is profile-local"
     );
+    fixture
+        .file("src/pkg/model.py")
+        .write("class Widget: pass\n_private = 1\n")
+        .unwrap();
     let shuffled = PythonNativeEnvironment::open(
         &fixture.root().join("shuffled.db"),
         fixture.root(),
@@ -183,12 +186,11 @@ fn python_environment_snapshot_root_and_marker_edits_match_fresh() {
     .unwrap();
     let first = environment.publish_project(fixture.project_dyn()).unwrap();
     // Publish B before deriving A: A's roots must still read its own exact bytes.
-    let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-    assert!(overlay.set(
-        fixture.root().join("pyproject.toml"),
-        "[tool.setuptools.packages.find]\nwhere = ['.']\n".into()
-    ));
-    let selected: Arc<dyn Project> = Arc::new(overlay.snapshot());
+    fixture
+        .file("pyproject.toml")
+        .write("[tool.setuptools.packages.find]\nwhere = ['.']\n")
+        .unwrap();
+    let selected = fixture.certified_project_dyn();
     let second = environment.publish_project(selected.clone()).unwrap();
     assert!(second > first);
     // Make every source/configuration read fail on disk. Reconcile has no Project.
@@ -221,6 +223,174 @@ fn python_environment_snapshot_root_and_marker_edits_match_fresh() {
 }
 
 #[test]
+fn competing_routes_match_fresh_after_marker_and_importer_deletion() {
+    // Multiple import contexts, each with competing providers.
+    let imports = (0..67)
+        .map(|index| format!("from shared import value as value{index}\n"))
+        .collect::<String>();
+    let fixture = InlineTestProject::with_language(Language::Python)
+        .file(
+            "a/pyproject.toml",
+            "[tool.setuptools.packages.find]\nwhere = ['.']\n",
+        )
+        .file(
+            "a/deep/pyproject.toml",
+            "[tool.setuptools.packages.find]\nwhere = ['.']\n",
+        )
+        .file(
+            "other/pyproject.toml",
+            "[tool.setuptools.packages.find]\nwhere = ['.']\n",
+        )
+        .file("a/deep/main.py", &imports)
+        .file("a/deep/shared.py", "value = 1\n")
+        .file("a/shared.py", "value = 2\n")
+        .file("other/shared.py", "value = 3\n")
+        .file("off/main.py", "from shared import value\n")
+        .build();
+    let directory = tempfile::tempdir().unwrap();
+    let selected = workspace_profile();
+    let environment = PythonNativeEnvironment::open(
+        &directory.path().join("incremental.db"),
+        fixture.root(),
+        selected.clone(),
+    )
+    .unwrap();
+    fn routes(environment: &PythonNativeEnvironment, revision: i64) -> Vec<String> {
+        let summary = environment
+            .publication
+            .selected_summary(revision)
+            .unwrap()
+            .expect("selected summary");
+        environment.publication.store.conn.execute(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT json_array(m.rel_path,r.import_surface_ordinal,r.importer_container,r.target_container,
+                 r.module_name,r.relative_level,r.requested_name,r.bound_name,r.form,r.state)
+                 FROM python_unit_summary_imports r JOIN resolution_unit_summary_members m
+                 ON m.summary_id=r.summary_id AND m.member_ordinal=r.member_ordinal
+                 WHERE r.summary_id=?1 ORDER BY 1"
+            )?;
+            statement.query_map([summary], |row| row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()
+        }).unwrap()
+    }
+    for step in 0..4 {
+        match step {
+            1 => std::fs::write(fixture.root().join("a/deep/__init__.py"), "").unwrap(),
+            2 => std::fs::remove_file(fixture.root().join("off/main.py")).unwrap(),
+            3 => std::fs::remove_file(fixture.root().join("a/deep/__init__.py")).unwrap(),
+            _ => {}
+        }
+        let project = fixture.certified_project_dyn();
+        let revision = environment.publish_project(project.clone()).unwrap();
+        let receipt = environment
+            .reconcile(revision, &CancellationToken::default())
+            .unwrap();
+        assert!(receipt.failed.is_empty(), "{receipt:?}");
+        let actual = routes(&environment, revision);
+        assert!(
+            !actual.is_empty(),
+            "route production must run at step {step}"
+        );
+        let owned_contexts = actual
+            .iter()
+            .filter(|row| {
+                let row: Vec<serde_json::Value> = serde_json::from_str(row).unwrap();
+                row[0] == "a/deep/main.py" && row[4] == "shared"
+            })
+            .count();
+        assert_eq!(owned_contexts, 67, "each owning context retains one route");
+        let targets = |path: &str| {
+            let mut result = actual
+                .iter()
+                .filter_map(|row| {
+                    let row: Vec<serde_json::Value> = serde_json::from_str(row).unwrap();
+                    (row[0] == path && row[1] == 0 && row[4] == "shared")
+                        .then(|| row[3].as_str().unwrap().to_owned())
+                })
+                .collect::<Vec<_>>();
+            result.sort();
+            result
+        };
+        let owned = targets("a/deep/main.py");
+        let ambiguous = targets("off/main.py");
+        assert_eq!(
+            owned.len(),
+            1,
+            "nearest owner must narrow routes: {actual:?}"
+        );
+        if step < 2 {
+            assert_eq!(
+                ambiguous.len(),
+                3,
+                "non-owning importer must keep all providers: {actual:?}"
+            );
+            assert!(
+                ambiguous.contains(&owned[0]),
+                "owning provider must be among competing routes"
+            );
+        } else {
+            assert!(ambiguous.is_empty(), "deleted importer must have no routes");
+        }
+        let fresh = PythonNativeEnvironment::open(
+            &directory.path().join(format!("fresh-{step}.db")),
+            fixture.root(),
+            selected.clone(),
+        )
+        .unwrap();
+        let fresh_revision = fresh.publish_project(project).unwrap();
+        let receipt = fresh
+            .reconcile(fresh_revision, &CancellationToken::default())
+            .unwrap();
+        assert!(receipt.failed.is_empty(), "{receipt:?}");
+        assert_eq!(actual, routes(&fresh, fresh_revision), "step {step}");
+    }
+}
+
+#[test]
+fn nested_pyproject_change_matches_fresh_environment() {
+    let fixture = InlineTestProject::with_language(Language::Python)
+        .file(
+            "nested/pyproject.toml",
+            "[tool.setuptools.packages.find]\nwhere = ['src']\n",
+        )
+        .file("nested/src/mod.py", "value = 1\n")
+        .file("nested/src/user.py", "from mod import value\n")
+        .build();
+    let directory = tempfile::tempdir().unwrap();
+    let environment = PythonNativeEnvironment::open(
+        &directory.path().join("incremental.db"),
+        fixture.root(),
+        workspace_profile(),
+    )
+    .unwrap();
+    let (first, initial) = build(&environment, &fixture);
+    assert!(initial.contains("[imports]"), "{initial}");
+    fixture
+        .file("nested/pyproject.toml")
+        .write("[tool.setuptools.packages.find]\nwhere = ['.']\n")
+        .unwrap();
+    let project = fixture.certified_project_dyn();
+    let revision = environment.publish_project(project.clone()).unwrap();
+    assert!(revision > first);
+    let receipt = environment
+        .reconcile(revision, &CancellationToken::default())
+        .unwrap();
+    assert!(receipt.failed.is_empty(), "{receipt:?}");
+    let current = environment.render(revision).unwrap();
+    let fresh = PythonNativeEnvironment::open(
+        &directory.path().join("fresh.db"),
+        fixture.root(),
+        workspace_profile(),
+    )
+    .unwrap();
+    let fresh_revision = fresh.publish_project(project).unwrap();
+    let receipt = fresh
+        .reconcile(fresh_revision, &CancellationToken::default())
+        .unwrap();
+    assert!(receipt.failed.is_empty(), "{receipt:?}");
+    assert_eq!(current, fresh.render(fresh_revision).unwrap());
+}
+
+#[test]
 fn python_environment_setup_root_and_marker_lifecycle() {
     let fixture = InlineTestProject::with_language(Language::Python)
         .file("setup.py", "from setuptools import setup as configure\nconfigure(packages=['pkg'], package_dir={'': 'source'})\n")
@@ -238,12 +408,11 @@ fn python_environment_setup_root_and_marker_lifecycle() {
         "{initial}"
     );
     assert!(initial.contains("pkg | namespace | selected"), "{initial}");
-    let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-    assert!(overlay.set(
-        fixture.root().join("source/pkg/__init__.py"),
-        "x = 2\n".into()
-    ));
-    let project: Arc<dyn Project> = Arc::new(overlay.snapshot());
+    fixture
+        .file("source/pkg/__init__.py")
+        .write("x = 2\n")
+        .unwrap();
+    let project = fixture.certified_project_dyn();
     let second = environment.publish_project(project.clone()).unwrap();
     assert!(
         environment
@@ -271,6 +440,7 @@ fn python_environment_setup_root_and_marker_lifecycle() {
             .is_empty()
     );
     assert_eq!(fresh.render(fresh_revision).unwrap(), marked);
+    std::fs::remove_file(fixture.root().join("source/pkg/__init__.py")).unwrap();
     assert_eq!(
         build(&environment, &fixture).1,
         initial,
@@ -378,6 +548,92 @@ fn python_environment_concurrent_profiles_are_independent() {
     });
 }
 
+#[test]
+fn body_edit_update_statement_growth_is_bounded() {
+    use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn statements(files_count: usize) -> usize {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for index in 0..files_count {
+            let path = format!("src/file{index}.py");
+            std::fs::write(
+                root.join(&path),
+                format!("from . import file0\ndef value():\n    return {index}\n"),
+            )
+            .unwrap();
+        }
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root.clone(), Language::Python));
+        let store = Arc::new(
+            AnalyzerStore::open_persistent(&directory.path().join("workspace.db")).unwrap(),
+        );
+        let count = Arc::new(AtomicUsize::new(0));
+        *store.crate_statement_counter.lock().unwrap() = Some(count.clone());
+        let context = store_context_from_store(project.as_ref(), store, false);
+        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            project,
+            Default::default(),
+            context,
+        )
+        .unwrap();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Python], &token, &token)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        count.store(0, Ordering::Relaxed);
+        std::fs::write(
+            root.join("src/file0.py"),
+            "from . import file0\ndef value():\n    return 0 + 1\n",
+        )
+        .unwrap();
+        let updated = workspace.update(&BTreeSet::from([ProjectFile::new(&root, "src/file0.py")]));
+        assert!(
+            !updated.has_update_failure(),
+            "the {files_count}-file body edit must update successfully"
+        );
+        // Deferred Python resolution backfills the edited file's rows without
+        // re-running summary reconciliation when the admitted surface is unchanged.
+        assert!(matches!(
+            updated
+                .ensure_resolution_for_languages(&[Language::Python], &token, &token)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            0,
+            "body-only edit reuses the existing Python summary without reconciling"
+        );
+        // Explicitly exercise the production reconciliation path on the updated
+        // snapshot to keep statement growth bounded as workspace file count grows.
+        let python = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            crate::analyzer::PythonAnalyzer,
+        >(updated.analyzer())
+        .expect("Python delegate");
+        let profile =
+            crate::analyzer::python::native_request::workspace_profile(python, &token).unwrap();
+        python
+            .reconcile_prepared_runtime_environment(profile, &token)
+            .unwrap();
+        let statements = count.load(Ordering::Relaxed);
+        assert!(statements > 0, "the production reconciliation must run");
+        statements
+    }
+    let small = statements(50);
+    let large = statements(500);
+    assert!(
+        large <= small + 160,
+        "statement growth: 50 files={small}, 500 files={large}"
+    );
+}
+
 /// A receipt, deliberately not a timing gate. Never scans a checkout by default.
 #[test]
 #[ignore = "requires BIFROST_PYTHON_ENV_ROOT and BIFROST_PYTHON_ENV_FILES"]
@@ -400,17 +656,10 @@ fn measure_python_environment_reconcile() {
         .map(|relative| ProjectFile::new(&root, relative))
         .collect();
     let first = files.first().expect("nonempty corpus");
-    let overlay = Arc::new(OverlayProject::new(base.clone()));
-    assert!(overlay.set(
-        first.abs_path(),
-        format!(
-            "{}\n# native environment receipt edit\n",
-            base.read_source(first).unwrap()
-        )
-    ));
-    for project in [base, Arc::new(overlay.snapshot()) as Arc<dyn Project>] {
+    let original = base.read_source(first).unwrap();
+    let publish = || {
         let started = Instant::now();
-        let revision = environment.publish_sources(project, &files).unwrap();
+        let revision = environment.publish_sources(base.clone(), &files).unwrap();
         let publication = started.elapsed();
         let receipt = environment
             .reconcile(revision, &CancellationToken::default())
@@ -426,7 +675,14 @@ fn measure_python_environment_reconcile() {
             receipt.statements > 0,
             "actual SQL statements must be counted"
         );
-    }
+    };
+    publish();
+    std::fs::write(
+        first.abs_path(),
+        format!("{original}\n# native environment receipt edit\n"),
+    )
+    .unwrap();
+    publish();
 }
 
 use brokk_bifrost_test_macros::hardwon;
@@ -504,8 +760,8 @@ fn module_rebindings_retained_temporal_selection() {
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
 fn python_production_cold_index_publishes_scoped_blobs() {
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
     // The project is authored inline: this crate is open core, and the root
     // `tests/` tree is private and absent from the projected public workspace.
     let fixture = InlineTestProject::with_language(Language::Python)
@@ -529,7 +785,7 @@ fn python_production_cold_index_publishes_scoped_blobs() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("cold.db");
     let store = AnalyzerStore::open_persistent(&database).unwrap();
-    let context = store_context_from_store(project.as_ref(), store, false);
+    let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
     let store = context.store.clone();
     let _analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         project,
@@ -539,7 +795,9 @@ fn python_production_cold_index_publishes_scoped_blobs() {
         None,
     )
     .unwrap();
-    let sql = store.read_conn().unwrap();
+    let sql = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .read_conn()
+        .unwrap();
     let indexed: usize = sql
         .query_row(
             "SELECT count(*) FROM blobs WHERE lang='python'",
@@ -552,7 +810,7 @@ fn python_production_cold_index_publishes_scoped_blobs() {
         "SELECT count(*) FROM python_binding_source source JOIN blobs ON blobs.id=source.blob_id WHERE blobs.lang='python'",
         [], |row| row.get(0),
     ).unwrap();
-    assert_eq!(published, expected);
+    assert_eq!(published, 0, "cold indexing defers Python resolution");
 }
 
 #[test]
@@ -590,8 +848,8 @@ fn python_workspace_native_environment_lifecycle() {
     use super::super::native_request::{PythonNativeOpen, open_python_native_request};
     use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
     use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
 
     let fixture = InlineTestProject::with_language(Language::Python)
         .file(
@@ -603,7 +861,11 @@ fn python_workspace_native_environment_lifecycle() {
         .build();
     let directory = tempfile::tempdir().unwrap();
     let store = AnalyzerStore::open_persistent(&directory.path().join("workspace.db")).unwrap();
-    let context = store_context_from_store(fixture.project_dyn().as_ref(), store, false);
+    let context = store_context_from_store(
+        fixture.project_dyn().as_ref(),
+        std::sync::Arc::new(store),
+        false,
+    );
     let store = context.store.clone();
     let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
         fixture.project_dyn(),
@@ -613,6 +875,7 @@ fn python_workspace_native_environment_lifecycle() {
     .unwrap();
     let token = CancellationToken::new();
     fn selected(workspace: &WorkspaceAnalyzer, token: &CancellationToken) -> i64 {
+        crate::prepare_python_workspace_for_test(workspace);
         let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
         match open_python_native_request(python, token).unwrap() {
             PythonNativeOpen::Ready(request) => {
@@ -679,7 +942,9 @@ fn python_workspace_native_environment_lifecycle() {
         }
         _ => panic!("standalone update must require reconciliation"),
     }
-    let conn = store.read_conn().unwrap();
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .read_conn()
+        .unwrap();
     let roots = |summary| {
         conn.prepare("SELECT root_path FROM python_unit_summary_roots WHERE summary_id=?1 ORDER BY root_path").unwrap()
             .query_map([summary], |row| row.get::<_, String>(0)).unwrap()
@@ -705,11 +970,11 @@ fn python_native_request_summary_memo_replays_the_cold_reads() {
         PythonNativeOpen, PythonSelectedSummaryRequestMemo, open_python_native_request,
     };
     use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
     use brokk_bifrost_analysis::analyzer::{
         AnalyzerQueryScope, WorkspaceAnalyzer, capture_query_reads,
     };
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
 
     let fixture = InlineTestProject::with_language(Language::Python)
         .file("src/pkg/__init__.py", "")
@@ -717,13 +982,18 @@ fn python_native_request_summary_memo_replays_the_cold_reads() {
         .build();
     let directory = tempfile::tempdir().unwrap();
     let store = AnalyzerStore::open_persistent(&directory.path().join("workspace.db")).unwrap();
-    let context = store_context_from_store(fixture.project_dyn().as_ref(), store, false);
+    let context = store_context_from_store(
+        fixture.project_dyn().as_ref(),
+        std::sync::Arc::new(store),
+        false,
+    );
     let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
         fixture.project_dyn(),
         Default::default(),
         context,
     )
     .unwrap();
+    crate::prepare_python_workspace_for_test(&workspace);
     let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
     let token = CancellationToken::new();
     let open = || {
@@ -742,7 +1012,11 @@ fn python_native_request_summary_memo_replays_the_cold_reads() {
     let (cold, cold_reads) = open();
     assert_eq!(memo.hits.load(std::sync::atomic::Ordering::Relaxed), 0);
     let (warm, warm_reads) = open();
-    assert_eq!(memo.hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(
+        memo.hits.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "cross-request readiness receipt supplies the summary"
+    );
     assert_eq!(warm, cold);
     assert!(!cold_reads.keys().is_empty());
     assert_eq!(warm_reads.keys(), cold_reads.keys());
@@ -797,6 +1071,44 @@ fn external_callee_import_forms_retain_provider_obligations() {
             "{answer}\n{output}"
         );
     }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17023: a private segment in a dotted module operand keeps its native provider"
+)]
+fn dotted_private_module_operand_resolves_native_provider() {
+    let source = "class C:\n    def run(self):\n        import pkg.__child as child\n        return child.target()\n";
+    let fixture = InlineTestProject::with_language(Language::Python)
+        .file("src/pkg/__init__.py", "")
+        .file("src/pkg/__child.py", "def target(): pass\n")
+        .file("src/probe.py", source)
+        .build();
+    let directory = tempfile::tempdir().unwrap();
+    let environment = PythonNativeEnvironment::open(
+        &directory.path().join("native.db"),
+        fixture.root(),
+        profile(),
+    )
+    .unwrap();
+    let (revision, _) = build(&environment, &fixture);
+    let output = environment
+        .route_probe(fixture.project_dyn().as_ref(), revision)
+        .unwrap();
+    let start = source.rfind("target").unwrap();
+    let locator = format!("src/probe.py:{start}..{} ", start + "target".len());
+    let answer = output
+        .lines()
+        .find(|line| line.starts_with(&locator))
+        .unwrap();
+    assert!(
+        answer.contains("targets=1 complete=true "),
+        "{answer}\n{output}"
+    );
+    assert!(
+        answer.contains("selected=[\"src/pkg/__child.py:4..10\"]"),
+        "{answer}\n{output}"
+    );
 }
 
 #[test]
@@ -961,4 +1273,122 @@ fn stopped_python_native_half_remains_cancelled() {
         stopped_demand,
         "a cancellation cutoff must stop a demand half; baseline={work:?}"
     );
+}
+
+#[test]
+fn python_owner_hook_cache_hit_preserves_selected_read_ledger() {
+    use super::super::PythonAnalyzer;
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+    use brokk_bifrost_analysis::analyzer::resolution::FactDemandResolution;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+    use brokk_bifrost_analysis::analyzer::{
+        AnalyzerQueryScope, IAnalyzer, WorkspaceAnalyzer, capture_query_reads,
+    };
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+
+    let source =
+        "class C:\n    def field(self): pass\n\ndef f():\n    x = C()\n    x.field\n    x.field\n";
+    let fixture = InlineTestProject::with_language(Language::Python)
+        .file("src/probe.py", source)
+        .build();
+    let directory = tempfile::tempdir().unwrap();
+    let environment = PythonNativeEnvironment::open(
+        &directory.path().join("native.db"),
+        fixture.root(),
+        profile(),
+    )
+    .unwrap();
+    let (revision, _) = build(&environment, &fixture);
+    let project = fixture.project_dyn();
+    let store = AnalyzerStore::open_persistent(&directory.path().join("workspace.db")).unwrap();
+    let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
+    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+        project.clone(),
+        Default::default(),
+        context,
+    )
+    .unwrap();
+    let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+    assert!(python.supports_selected_read_recording());
+    let _scope = AnalyzerQueryScope::new(python);
+    brokk_bifrost_analysis::native_resolution_test_support::with_recorded_python_native_operation(
+        &environment.publication,
+        project.as_ref(),
+        revision,
+        python,
+        |operation, summary, cancellation| {
+            let run = |warm: bool| {
+                operation.python_native_member_reads_for_test(
+                    summary,
+                    environment.publication.profile.python_version,
+                    cancellation,
+                    |spans, resolve| {
+                        let occurrences = spans
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, (path, start, end))| {
+                                (path == "src/probe.py"
+                                    && source.get(*start..*end) == Some("field")
+                                    && *start > source.find("x = C()").unwrap())
+                                .then_some(i)
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(occurrences.len(), 2, "reference spans: {spans:?}");
+                        let warmup = if warm {
+                            Some(resolve(occurrences[0])?)
+                        } else {
+                            None
+                        };
+                        let (measured, ledger) =
+                            capture_query_reads(python, || resolve(occurrences[1]));
+                        Ok((warmup, measured?, ledger))
+                    },
+                )
+            };
+            let (cold_warmup, (cold, cold_reads), cold_ledger) = run(false)?;
+            assert!(cold_warmup.is_none());
+            let (warmup, (warm, warm_reads), warm_ledger) = run(true)?;
+            let (_, warmup_reads) = warmup.expect("warmup reference was resolved");
+            let (FactDemandResolution::Ready(cold), FactDemandResolution::Ready(warm)) =
+                (cold, warm)
+            else {
+                panic!("expected resolved answers")
+            };
+            assert_eq!(cold.binding().targets(), warm.binding().targets());
+            assert_eq!(cold.completion(), warm.completion());
+            // Real selected services leave one UnsupportedSemantic reason; this checks cold/warm ledger neutrality, not completeness.
+            let brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons) = cold.completion() else {
+                panic!("expected the fixture's unsupported-semantic completion");
+            };
+            assert_eq!(reasons.iter().count(), 1);
+            assert!(matches!(reasons.iter().next(), Some(brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::UnsupportedSemantic(_))));
+            assert!(!cold.binding().targets().is_empty());
+            assert!(
+                !cold_ledger.keys().is_empty(),
+                "the real selected recorder must be active"
+            );
+            assert_eq!(cold_ledger.keys(), warm_ledger.keys());
+            assert_eq!(
+                cold_ledger.unattributed_reads(),
+                warm_ledger.unattributed_reads()
+            );
+            assert_eq!(
+                cold_ledger.execution_dependences(),
+                warm_ledger.execution_dependences()
+            );
+            assert!(
+                cold_reads.iter().any(|(_, hit)| !hit),
+                "cold hook must miss: {cold_reads:?}"
+            );
+            assert!(
+                warm_reads.iter().any(|(owners, hit)| *hit
+                    && warmup_reads
+                        .iter()
+                        .any(|(earlier, _)| owners.iter().any(|owner| earlier.contains(owner)))),
+                "warm hook must reuse a warmup owner: warmup={warmup_reads:?}, warm={warm_reads:?}"
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
 }

@@ -265,6 +265,14 @@ where
             closed: AtomicBool::new(false),
         }
     }
+    fn new_with_byte_cap(owner: &RetentionBudget, byte_cap: u64) -> Self {
+        Self {
+            region: BudgetedValueCache::new(
+                owner.region_with_byte_cap(std::any::type_name::<(K, V)>(), byte_cap),
+            ),
+            closed: AtomicBool::new(false),
+        }
+    }
     fn get(&self, key: &K) -> Option<Retained<V>> {
         if self.closed.load(Ordering::Acquire) {
             return None;
@@ -413,6 +421,51 @@ where
     }
 }
 
+/// A replaying region with a per-region ceiling in the same owner budget.
+/// The ceiling is the smaller of `MAX_BYTES` and owner capacity / `DIVISOR`.
+pub struct CappedReplayingRegion<K, V, const MAX_BYTES: u64, const DIVISOR: u64>(
+    ReplayingRegion<K, V>,
+)
+where
+    K: Eq + Hash + Clone + Send + Sync + RetainedBytes + 'static,
+    V: ReplayEntry + Send + Sync + RetainedBytes + 'static;
+
+impl<K, V, const MAX_BYTES: u64, const DIVISOR: u64> std::ops::Deref
+    for CappedReplayingRegion<K, V, MAX_BYTES, DIVISOR>
+where
+    K: Eq + Hash + Clone + Send + Sync + RetainedBytes + 'static,
+    V: ReplayEntry + Send + Sync + RetainedBytes + 'static,
+{
+    type Target = ReplayingRegion<K, V>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<K, V, const MAX_BYTES: u64, const DIVISOR: u64> sealed::Registrable
+    for CappedReplayingRegion<K, V, MAX_BYTES, DIVISOR>
+where
+    K: Eq + Hash + Clone + Send + Sync + RetainedBytes + 'static,
+    V: ReplayEntry + Send + Sync + RetainedBytes + 'static,
+{
+}
+impl<K, V, const MAX_BYTES: u64, const DIVISOR: u64> DomainMemo
+    for CappedReplayingRegion<K, V, MAX_BYTES, DIVISOR>
+where
+    K: Eq + Hash + Clone + Send + Sync + RetainedBytes + 'static,
+    V: ReplayEntry + Send + Sync + RetainedBytes + 'static,
+{
+    fn new(owner: &RetentionBudget) -> Self {
+        assert!(DIVISOR > 0);
+        Self(ReplayingRegion(ClosableRegion::new_with_byte_cap(
+            owner,
+            MAX_BYTES.min(owner.capacity_bytes() / DIVISOR),
+        )))
+    }
+    fn retire(&self) {
+        self.0.0.retire();
+    }
+}
+
 /// What a certifying hit must be covered by.
 pub trait CertifiedAuthority: Clone + Send + Sync + 'static {
     /// Whether holding `self` justifies a value filled under `fill`.
@@ -504,6 +557,38 @@ impl<V: RetainedBytes, A: RetainedBytes> RetainedBytes for Certified<V, A> {
                 .fill_authority
                 .eviction_bytes()
                 .saturating_sub(std::mem::size_of::<A>())
+    }
+    fn reclaimable_bytes_as_resident(
+        &self,
+        entry_charge: u64,
+        backing: u64,
+        already_selected_shared: usize,
+        owner_accounted: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<(u64, bool)> {
+        debug_assert!(
+            self.value.residency_charge().is_none()
+                || self.fill_authority.residency_charge().is_none(),
+            "Certified cannot wrap two independent SharedAllocations"
+        );
+        if let Some(reclaimable) = self.value.reclaimable_bytes_as_resident(
+            entry_charge,
+            backing,
+            already_selected_shared,
+            owner_accounted,
+        ) {
+            return Some(reclaimable);
+        }
+        self.fill_authority.reclaimable_bytes_as_resident(
+            entry_charge,
+            backing,
+            already_selected_shared,
+            owner_accounted,
+        )
+    }
+    fn residency_charge(&self) -> Option<&crate::retention_budget::AllocationCharge> {
+        self.value
+            .residency_charge()
+            .or_else(|| self.fill_authority.residency_charge())
     }
 }
 
@@ -849,6 +934,19 @@ mod tests {
     }
 
     #[test]
+    fn capped_replaying_region_evicts_within_owner_budget() {
+        let owner = RetentionBudget::for_test_capacity(1 << 20);
+        let region = CappedReplayingRegion::<u64, Entry, 4096, 8>::new(&owner);
+        for key in 0..10 {
+            drop(region.insert(key, Entry("x".repeat(2048))));
+            assert!(region.stats().accounted_bytes <= 4096);
+        }
+        assert!(region.stats().entries < 10);
+        assert!(region.peek(&0).is_none());
+        assert!(region.peek(&9).is_some());
+    }
+
+    #[test]
     fn replaying_build_shares_one_flight_and_retirement_fences_publication() {
         let owner = owner();
         let region = ReplayingRegion::<u64, Entry>::new(&owner);
@@ -1081,5 +1179,23 @@ mod tests {
         drop(set_a);
         a.retire();
         assert_eq!(one.accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn certified_wrapper_forwards_reclaim_hooks() {
+        use crate::retention_budget::{
+            Accounted, SharedAllocation, assert_wrapper_reclaim_forwarding,
+        };
+        let budget = RetentionBudget::for_test_capacity(64 * 1024);
+        let shared = Arc::new(Accounted::charged_with_bytes(
+            &budget,
+            vec![0u8; 4_096],
+            4_096,
+        ));
+        let wrapped = Certified {
+            value: SharedAllocation::new(Arc::clone(&shared)),
+            fill_authority: 7u64,
+        };
+        assert_wrapper_reclaim_forwarding(&budget, wrapped, Some(shared), 4_096);
     }
 }

@@ -16,13 +16,15 @@ publish = true
 name = "brokk_bifrost_js_ts"
 
 [dependencies]
+icu_properties = "=2.2.0"
 js-semver = "1.0.0"
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
 # `scan_files_for_seeds` and the usage-index builder walk the workspace file set
 # in parallel; these are the seam's only two rayon sites and both moved here.
 rayon = "1.10.0"
 # `tsconfig.json`/`jsconfig.json` are JSONC, which `tsconfig::AliasResolver`
 # strips and then parses for its `paths` map.
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 tree-sitter = "0.25.10"
 tree-sitter-javascript = { package = "brokk-tree-sitter-javascript", version = "=0.25.3" }
@@ -51,8 +53,10 @@ test-support = ["brokk-bifrost-core/test-support"]
 
 [dev-dependencies]
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0", features = ["test-support"] }
 tempfile = "3.23.0"
+# Test fakes of `JsTsSource` answer `CodeUnitIndex::indexed_blob_oid`, whose type is git2's.
+git2 = { version = "0.20.2", default-features = false }
 
 [lints]
 workspace = true

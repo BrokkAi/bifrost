@@ -19,7 +19,7 @@ use brokk_bifrost_analysis::analyzer::structural::failure_handlers::HandlerBodyS
 use brokk_bifrost_analysis::analyzer::structural::failure_handlers::HandlerBodyState;
 
 use brokk_bifrost_analysis::analyzer::structural::failure_handlers::{
-    HandlerIdentityProof, NativeFailureBranch,
+    FailureSelection, HandlerIdentityProof, NativeFailureBranch,
 };
 
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
@@ -58,12 +58,12 @@ use brokk_bifrost_go::references::go_name_shadowed_at_with_scope;
 use tree_sitter::Node;
 
 use brokk_bifrost_analysis::analyzer::native_points::open_native_point_operation;
-use brokk_bifrost_analysis::analyzer::resolution::SemanticId;
-use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-    SelectedResolutionOperationOpenOutcome, SelectedResolutionOperationOutcome,
+    SelectedOperationOpenOutcome, SelectedResolutionOperationOutcome,
 };
 use brokk_bifrost_core::hash::HashMap;
+use brokk_bifrost_resolution::resolution::SemanticId;
+use brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator;
 
 const LOOKUP_LIMIT: usize = 256;
 
@@ -92,7 +92,7 @@ struct BindingCandidate {
 struct HandlerEvidence<'a> {
     request: Option<GoNativePointRequestOpen<'a>>,
     cancellation: &'a CancellationToken,
-    lexical: Option<SelectedResolutionOperationOpenOutcome<'a, 'a>>,
+    lexical: Option<SelectedOperationOpenOutcome<'a>>,
     types: HashMap<SemanticId, BindingProof>,
     /// Joined wherever this pass marks its capture execution dependent.
     reuse: ReuseVerdict,
@@ -303,11 +303,13 @@ fn classify_if<'go>(
             &mut evidence.reuse,
         ) {
             BuiltinProof::Exact => Some(NativeFailureBranch {
+                selection: FailureSelection::Other,
                 handler: node_range(if_node),
                 identity: HandlerIdentityProof::Exact,
                 shape: branch_shape(if_node, body),
             }),
             BuiltinProof::Open => Some(NativeFailureBranch {
+                selection: FailureSelection::Other,
                 handler: node_range(if_node),
                 identity: HandlerIdentityProof::Open,
                 shape: branch_shape(if_node, body),
@@ -326,6 +328,7 @@ fn classify_if<'go>(
         BindingProof::Other => return None,
     };
     Some(NativeFailureBranch {
+        selection: FailureSelection::Other,
         handler: node_range(if_node),
         identity,
         shape: branch_shape(if_node, body),
@@ -350,6 +353,7 @@ fn classify_defer(
     let body = function.child_by_field_name("body")?;
     if has_syntax_recovery(defer_node) || has_syntax_recovery(body) {
         return Some(NativeFailureBranch {
+            selection: FailureSelection::Other,
             handler: node_range(defer_node),
             identity: HandlerIdentityProof::Open,
             shape: open_shape(Some(body), HandlerBodyGap::SyntaxRecovery),
@@ -384,6 +388,7 @@ fn classify_defer(
         return None;
     }
     Some(NativeFailureBranch {
+        selection: FailureSelection::Other,
         handler: node_range(defer_node),
         identity: if unknown_recover {
             HandlerIdentityProof::Open
@@ -511,10 +516,10 @@ fn native_binding_static_type<'tree, 'go>(
             .as_mut()
             .expect("lexical operation was opened")
         {
-            SelectedResolutionOperationOpenOutcome::Ready(operation) => {
-                operation.resolve_local_declaration_bounded(&locator, query.budget, cancellation)
+            SelectedOperationOpenOutcome::Ready(operation) => {
+                (&mut **operation as &mut dyn brokk_bifrost_analysis::analyzer::operation::go::GoSelectedOperation<'_>).resolve_local_declaration_bounded(&locator, query.budget, cancellation)
             }
-            SelectedResolutionOperationOpenOutcome::Cancelled => {
+            SelectedOperationOpenOutcome::Cancelled => {
                 return BoundedResolution::Cancelled {
                     work: Default::default(),
                 };
@@ -1421,7 +1426,7 @@ fn predeclared_builtin_status(
     }
     let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
     let namespaces = go.definition_import_namespaces(scope.token(), file);
-    if !namespaces.unavailable_targets.is_empty() {
+    if namespaces.imports_incomplete || !namespaces.unavailable_targets.is_empty() {
         reuse.join_in(execution_dependent(analyzer));
         return BuiltinProof::Open;
     }
@@ -1551,6 +1556,18 @@ mod tests {
         let fixture = AnalyzerFixture::new_for_language(
             Language::Go,
             &[("go.mod", "module example.com/app\n"), ("main.go", source)],
+        );
+        let token = CancellationToken::new();
+        let outcome = fixture
+            .analyzer()
+            .ensure_resolution_for_languages(&[Language::Go], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
         );
         let file = ProjectFile::new(fixture.project_root(), "main.go");
         let syntax = prepared(source);
@@ -1752,9 +1769,7 @@ func work(err error) {
         "#7509: Go failure-handler classification ignored caller cancellation"
     )]
     fn cancelled_handler_pass_issues_no_native_reads() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
-            begin_production_selected_sql_trace, finish_production_selected_sql_trace,
-        };
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::begin_production_selected_sql_trace;
         let source = "package p\nfunc work(err error) { if err != nil {} }\n";
         let fixture = AnalyzerFixture::new_for_language(
             Language::Go,
@@ -1785,7 +1800,9 @@ func work(err error) {
         );
         cancellation.cancel();
         let store = fixture.analyzer().store().expect("native fixture store");
-        begin_production_selected_sql_trace(store);
+        let trace_scope = begin_production_selected_sql_trace(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()),
+        );
         let branches = go_failure_handler_body_shapes(
             fixture.analyzer(),
             &file,
@@ -1794,14 +1811,10 @@ func work(err error) {
             &cancellation,
         )
         .0;
-        let cost = finish_production_selected_sql_trace(store);
         assert!(
             branches.is_empty(),
             "cancelled pass must not publish partial evidence"
         );
-        assert!(
-            cost.statements.is_empty(),
-            "caller cancellation stops before native SQL: {cost:?}"
-        );
+        trace_scope.assert_no_resolution_checkout();
     }
 }

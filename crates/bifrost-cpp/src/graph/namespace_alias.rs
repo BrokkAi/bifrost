@@ -22,6 +22,8 @@
 //!
 //! [`CppNamespaceAliasFact`]: brokk_bifrost_core::analyzer::cpp_facts::CppNamespaceAliasFact
 
+mod retained_bytes;
+
 use super::resolver::{
     PreprocessorGuard, VisibilityIndex, merge_preprocessor_guards, preprocessor_guard_environment,
 };
@@ -344,4 +346,14 @@ impl VisibilityIndex<'_> {
             SiteState::Hidden
         }
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn receipt_test_namespace_cell(
+    visibility: &VisibilityIndex<'_>,
+    file: &ProjectFile,
+) -> usize {
+    let cell = visibility.namespace_alias_cell(file);
+    cell.get_or_init(|| Arc::new(visibility.collect_namespace_alias_sites(file)))
+        .len()
 }

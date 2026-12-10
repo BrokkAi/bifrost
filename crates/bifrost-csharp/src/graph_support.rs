@@ -309,7 +309,10 @@ pub trait CSharpSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyPr
     /// map up to twice per type-name reference and reads one entry each time,
     /// so an owned return made the whole map's worth of `String` allocations
     /// the per-reference cost of a single alias lookup.
-    fn using_aliases_of(&self, file: &ProjectFile) -> Arc<HashMap<String, String>>;
+    fn using_aliases_of(
+        &self,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>>;
 
     /// [`Self::using_aliases_of`] under one budget shared between both phases,
     /// as pairs rather than as a map. File-local bindings still win over global
@@ -325,7 +328,9 @@ pub trait CSharpSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyPr
     /// directives, sorted and deduplicated, memoized whole. Names rather than
     /// resolved units: a reachability proof cannot treat an unresolvable name
     /// as an absent one.
-    fn global_static_using_type_names(&self) -> std::sync::Arc<Vec<String>>;
+    fn global_static_using_type_names(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<String>>>;
 
     /// [`Self::global_static_using_type_names`] under a budget. It fills the
     /// same memo cell when the batch completes.
@@ -338,17 +343,23 @@ pub trait CSharpSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyPr
     /// Those `global using static` targets resolved against the persisted
     /// store, memoized whole. Completed values share an owned handle; a failed
     /// build returns its local handle without populating the memo.
-    fn global_static_using_types(&self) -> std::sync::Arc<Vec<CodeUnit>>;
+    fn global_static_using_types(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>;
 
     /// [`Self::global_static_using_types`] resolved against the
     /// usage-definition index instead of the persisted store. Two cells because
     /// the index differs, not the walk.
-    fn usage_global_static_using_types(&self) -> std::sync::Arc<Vec<CodeUnit>>;
+    fn usage_global_static_using_types(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>;
 
     /// The normalized namespaces of every `global using` directive in the
     /// workspace, memoized whole. Completed values share an owned handle; a
     /// failed build remains local to the caller.
-    fn global_using_namespaces(&self) -> std::sync::Arc<HashSet<String>>;
+    fn global_using_namespaces(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<String>>>;
 
     /// [`file_using_namespaces`] with whatever per-file memo the
     /// implementation keeps (#2679). The visible-type search asks this once
@@ -380,7 +391,9 @@ pub trait CSharpSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyPr
     /// Alias to target for every `global using X = Y;` in the workspace,
     /// memoized whole. Borrowed out of the memo cell, so it cannot be expressed
     /// as a default over the budgeted spelling below.
-    fn global_using_aliases(&self) -> std::sync::Arc<HashMap<String, String>>;
+    fn global_using_aliases(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>>;
 
     /// [`Self::global_using_aliases`] under a budget, as pairs, over the same
     /// selected file enumeration. It fills the same memo cell when the batch
@@ -907,6 +920,48 @@ pub struct CSharpReachabilityFacts {
 }
 
 impl CSharpReachabilityFacts {
+    /// Conservative allocated size of the facts owned by one file.
+    pub fn estimated_retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use std::mem::size_of;
+        fn strings(values: &HashSet<String>) -> usize {
+            allocation_size(
+                values
+                    .capacity()
+                    .saturating_mul(2 * size_of::<String>() + 2),
+            )
+            .saturating_add(
+                values
+                    .iter()
+                    .map(|s| allocation_size(s.capacity()))
+                    .sum::<usize>(),
+            )
+        }
+        fn unit(value: &CodeUnit) -> usize {
+            value.allocated_bytes()
+        }
+        allocation_size(self.namespace.capacity())
+            .saturating_add(allocation_size(
+                self.classes
+                    .capacity()
+                    .saturating_mul(size_of::<CodeUnit>()),
+            ))
+            .saturating_add(self.classes.iter().map(unit).sum::<usize>())
+            .saturating_add(strings(&self.target_names))
+            .saturating_add(strings(&self.target_segments))
+            .saturating_add(strings(&self.target_namespaces))
+            .saturating_add(self.identifiers.as_ref().map_or(0, strings))
+            .saturating_add(strings(&self.identifier_segments))
+            .saturating_add(allocation_size(
+                self.alias_candidates
+                    .capacity()
+                    .saturating_mul(2 * size_of::<CodeUnit>() + 2),
+            ))
+            .saturating_add(self.alias_candidates.iter().map(unit).sum::<usize>())
+            .saturating_add(strings(&self.using_namespaces))
+            .saturating_add(strings(&self.visible_namespaces))
+    }
+
     pub fn build(
         source: &dyn CSharpSource,
         token: QueryToken<'_>,
@@ -2177,8 +2232,28 @@ fn lookup_exact_type_candidates(
 /// a wrong `false` would silently lose a candidate while a wrong `true` costs
 /// nothing but the probe that would have run anyway.
 #[allow(clippy::too_many_arguments)]
+pub trait CSharpAliasMap {
+    fn aliases(&self) -> &HashMap<String, String>;
+}
+
+impl CSharpAliasMap for Arc<HashMap<String, String>> {
+    fn aliases(&self) -> &HashMap<String, String> {
+        self
+    }
+}
+
+impl CSharpAliasMap
+    for Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>>
+{
+    fn aliases(&self) -> &HashMap<String, String> {
+        self
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn visible_type_candidates_with_lookups<
     Aliases,
+    AliasMap,
     Namespace,
     FileUsings,
     GlobalUsings,
@@ -2195,7 +2270,8 @@ pub fn visible_type_candidates_with_lookups<
     type_candidates_by_fqn: &mut Candidates,
 ) -> Vec<CodeUnit>
 where
-    Aliases: FnMut() -> Option<Arc<HashMap<String, String>>>,
+    Aliases: FnMut() -> Option<AliasMap>,
+    AliasMap: CSharpAliasMap,
     Namespace: FnMut() -> Option<String>,
     FileUsings: FnMut() -> Option<Vec<String>>,
     GlobalUsings: FnMut() -> Option<Vec<String>>,
@@ -2211,7 +2287,8 @@ where
         normalized = if alias == "global" {
             global_qualified = true;
             suffix.to_string()
-        } else if let Some(target) = using_aliases().and_then(|aliases| aliases.get(alias).cloned())
+        } else if let Some(target) =
+            using_aliases().and_then(|aliases| aliases.aliases().get(alias).cloned())
         {
             if suffix.is_empty() {
                 target
@@ -2226,7 +2303,8 @@ where
         return type_candidates_by_fqn(&normalized).unwrap_or_default();
     }
     if resolve_aliases
-        && let Some(target) = using_aliases().and_then(|aliases| aliases.get(&normalized).cloned())
+        && let Some(target) =
+            using_aliases().and_then(|aliases| aliases.aliases().get(&normalized).cloned())
         && target != normalized
     {
         return visible_type_candidates_with_lookups(

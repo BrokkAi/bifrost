@@ -89,11 +89,7 @@ pub fn build_handler_smell(
     let body_statement_count = input.body_statement_count;
     let scored = score_handler(weights, input)?;
     let enclosing_fq_name = analyzer
-        .enclosing_code_unit_for_lines(
-            file,
-            handler.start_position().row,
-            handler.end_position().row,
-        )
+        .enclosing_code_unit(file, &crate::analyzer::tree_walk::node_range(handler))
         .map(|unit| unit.fq_name())
         .unwrap_or_else(|| rel_path_string(file));
     let excerpt = try_node_source_text(handler, source)

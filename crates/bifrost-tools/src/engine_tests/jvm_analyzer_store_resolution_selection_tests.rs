@@ -1,9 +1,9 @@
 #[cfg(test)]
 mod jvm_extraction_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::clear_selected_resolution_temp_for_test;
+    use brokk_bifrost_store::analyzer::store::clear_selected_resolution_temp_for_test;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -11,74 +11,74 @@ mod jvm_extraction_tests {
 
     use git2::Oid;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
+    use brokk_bifrost_store::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution::ResolutionManifestCounts;
+    use brokk_bifrost_store::analyzer::store::resolution::ResolutionManifestCounts;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SELECTED_LANGUAGE_AUTHORITY_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SELECTED_LANGUAGE_AUTHORITY_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SELECTED_MASK_BASE_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SELECTED_MASK_BASE_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SELECTED_MASK_PAGE_CONTINUATION_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SELECTED_MASK_PAGE_CONTINUATION_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SELECTED_MASK_PAGE_INITIAL_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SELECTED_MASK_PAGE_INITIAL_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionContentMountRequest;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionContentMountRequest;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionOverlayAuthority;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayAuthority;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionRevalidationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionRevalidationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionStale;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionStale;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::StagedReadySelection;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::StagedReadySelection;
 
     use rusqlite::types::Value;
 
     use brokk_bifrost_analysis::analyzer::store::resolution_selection::selection_test_support::WORKSPACE_ID;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
+    use brokk_bifrost_store::analyzer::store::WorkspaceFileRow;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::tests::assert_plan_has_no_hazards;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::tests::assert_plan_has_no_hazards;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::tests::assert_plan_order;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::tests::assert_plan_order;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::tests::assert_workspace_snapshot_path_seek;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::tests::assert_workspace_snapshot_path_seek;
 
-    use brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views;
+    use brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::tests::explain_plan;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::tests::explain_plan;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::insert_selection_input;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::insert_selection_input;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::persist_selected_inventory;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::persist_selected_inventory;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::tests::required_plan_step;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::tests::required_plan_step;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::selected_content_mount_status_sql;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::selected_content_mount_status_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::selected_mount_status_sql;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::selected_mount_status_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::selected_resolution_temp_schema_sql;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::selected_resolution_temp_schema_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::validate_selection_input;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::validate_selection_input;
 
     use rusqlite::OptionalExtension;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId;
 
     #[track_caller]
     #[expect(
@@ -86,15 +86,15 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn check_interior_count(
-        ready: &brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
+        ready: &brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
         expected: usize,
     ) {
-        use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace_on_connection as begin,
             finish_production_selected_sql_trace_on_connection as finish,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
+        use brokk_bifrost_store::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
         begin(ready.connection());
         let cancellation = CancellationToken::default();
         assert!(
@@ -124,12 +124,12 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn retained_interior_certificates_track_main_commits_and_temp_ddl() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace_on_connection as begin,
             finish_production_selected_sql_trace_on_connection as finish,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
+        use brokk_bifrost_store::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
         let mut fixture = crate::selection_fixture_support::JvmSelectionFixture::new(1);
         fixture.retain_one_reader();
         let schema;
@@ -155,8 +155,7 @@ mod jvm_extraction_tests {
             .query_row("PRAGMA main.data_version", [], |row| row.get(0))
             .unwrap();
         let writer = fixture.store.conn.lock().unwrap();
-        let _fixture =
-            brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&writer);
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&writer);
         writer
             .execute(
                 "UPDATE main.resolution_fragment_interiors SET payload_bytes=payload_bytes+1",
@@ -178,8 +177,7 @@ mod jvm_extraction_tests {
         check_interior_count(&ready, 2);
         check_interior_count(&ready, 0);
         let writer = fixture.store.conn.lock().unwrap();
-        let _fixture =
-            brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&writer);
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&writer);
         writer
             .execute(
                 "UPDATE main.resolution_fragment_interiors SET publication_state='building'",
@@ -379,7 +377,7 @@ mod jvm_extraction_tests {
         .unwrap()
         .unwrap();
         {
-            let mut conn = fixture.store.active_read_conn().unwrap();
+            let mut conn = fixture.store.retained_resolution_read_conn().unwrap();
             let mut retained = conn.take_retained_resolution_selection().unwrap();
             retained.routing_digest = key.routing_digest();
             conn.put_retained_resolution_selection(retained);
@@ -399,7 +397,7 @@ mod jvm_extraction_tests {
         fixture.store.active_readers.capacity = 1;
         drop(fixture.open_ready(&[]));
         {
-            let mut conn = fixture.store.active_read_conn().unwrap();
+            let mut conn = fixture.store.retained_resolution_read_conn().unwrap();
             let retained = conn.take_retained_resolution_selection().unwrap();
             conn.execute_batch("DROP TABLE temp.selected_resolution_content_mounts")
                 .unwrap();
@@ -482,8 +480,8 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn nested_same_key_operations_keep_both_readers_warm() {
-        let (_temp, fixture) = crate::selection_fixture_support::JvmSelectionFixture::persistent(1);
-        let cache_size = |ready: &brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>| {
+        let (_temp, fixture) = crate::selection_fixture_support::JvmSelectionFixture::persistent(2);
+        let cache_size = |ready: &brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>| {
             ready
                 .connection()
                 .pragma_query_value(None, "cache_size", |row| row.get::<_, i32>(0))
@@ -510,18 +508,35 @@ mod jvm_extraction_tests {
             readers.sort_unstable();
             assert_eq!(readers, [-8194, -8193]);
         }
-        // A distinct selection evicts the second copy, not the other selection.
+        // Two distinct selections retain both copies of A and one of B.
         let removal = SelectedResolutionOverlayMask::removal("java", "src/0000.java");
         drop(fixture.open_ready(std::slice::from_ref(&removal)));
-        let state = fixture.store.active_readers.state.lock().unwrap();
-        let retained = state
-            .idle
+        let retained = || {
+            let state = fixture.store.active_readers.state.lock().unwrap();
+            state
+                .idle
+                .iter()
+                .filter_map(|reader| reader.resolution_selection.as_ref())
+                .map(|selection| selection.routing_digest)
+                .collect::<Vec<_>>()
+        };
+        let two_keys = retained();
+        assert_eq!(two_keys.len(), 3);
+        let a = two_keys
             .iter()
-            .filter_map(|reader| reader.resolution_selection.as_ref())
-            .map(|selection| selection.routing_digest)
-            .collect::<Vec<_>>();
-        assert_eq!(retained.len(), 2);
-        assert_ne!(retained[0], retained[1]);
+            .find(|key| two_keys.iter().filter(|other| *other == *key).count() == 2)
+            .copied()
+            .unwrap();
+        let b = *two_keys.iter().find(|key| **key != a).unwrap();
+
+        // A third selection evicts both copies of the least recently used key A.
+        let third = SelectedResolutionOverlayMask::removal("java", "src/0001.java");
+        drop(fixture.open_ready(&[third]));
+        let two_keys = retained();
+        assert_eq!(two_keys.len(), 2);
+        assert!(!two_keys.contains(&a));
+        assert!(two_keys.contains(&b));
+        assert_ne!(two_keys[0], two_keys[1]);
     }
     #[test]
     #[expect(
@@ -533,7 +548,7 @@ mod jvm_extraction_tests {
         // not cover; a Main commit that only moves their inputs must restage.
         let temp = tempfile::tempdir().unwrap();
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::with_store(
-            AnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap(),
+            ConcreteAnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap(),
             1,
             "rust",
             Language::Rust,
@@ -551,7 +566,7 @@ mod jvm_extraction_tests {
             .conn
             .execute(move |writer| {
                 let _fixture =
-                    brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(writer);
+                    brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(writer);
                 writer.execute(
                     "INSERT INTO main.workspace_selection_epochs(workspace_id, lang, generation, revision, epoch)
                      VALUES(?1, 'rust', ?2, ?3, 1)
@@ -605,7 +620,7 @@ mod jvm_extraction_tests {
             .unwrap();
         }
         // Read on the operation's own reader: a general checkout may clear it.
-        let materializations = |ready: &brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>| {
+        let materializations = |ready: &brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>| {
             assert_eq!(ready.persisted_mount_count(), 1);
             ready
                 .connection()
@@ -616,7 +631,7 @@ mod jvm_extraction_tests {
                 )
                 .unwrap()
         };
-        let data_version = |ready: &brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>| {
+        let data_version = |ready: &brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>| {
             ready
                 .connection()
                 .query_row("PRAGMA main.data_version", [], |row| row.get::<_, i64>(0))
@@ -649,7 +664,7 @@ mod jvm_extraction_tests {
             .conn
             .execute(|writer| {
                 let _fixture =
-                    brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(writer);
+                    brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(writer);
                 writer.execute(
                     "UPDATE main.resolution_fragment_interiors SET payload_bytes=payload_bytes+1",
                     [],
@@ -688,7 +703,7 @@ mod jvm_extraction_tests {
         });
         drop(fixture.open_ready(&[]));
 
-        let conn = fixture.store.active_read_conn().unwrap();
+        let conn = fixture.store.retained_resolution_read_conn().unwrap();
         assert_eq!(
             conn.query_row(
                 "SELECT COUNT(*) FROM temp.selection_materialization_probe",
@@ -1047,7 +1062,7 @@ mod jvm_extraction_tests {
     fn read_change_stamp_observes_schema_external_and_same_connection_changes() {
         // Pooled readers write TEMP; the writer performs main schema changes.
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::with_store(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            ConcreteAnalyzerStore::open_ephemeral().unwrap(),
             1,
             "java",
             Language::Java,
@@ -1110,7 +1125,7 @@ mod jvm_extraction_tests {
             .conn
             .execute(|writer| {
                 let _fixture =
-                    brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(writer);
+                    brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(writer);
                 writer.execute_batch("VACUUM")
             })
             .unwrap();
@@ -1171,7 +1186,7 @@ mod jvm_extraction_tests {
         ));
 
         let writer_fixture = crate::selection_fixture_support::JvmSelectionFixture::with_store(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            ConcreteAnalyzerStore::open_ephemeral().unwrap(),
             257,
             "java",
             Language::Java,
@@ -1297,7 +1312,7 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn interrupted_stage_dml_rolls_back_and_releases_reader_cancellation() {
-        use brokk_bifrost_analysis::analyzer::store::resolution::with_resolution_read_progress_handler;
+        use brokk_bifrost_store::analyzer::store::resolution::with_resolution_read_progress_handler;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1477,7 +1492,7 @@ mod jvm_extraction_tests {
         );
         drop(ready);
 
-        let conn = fixture.store.active_read_conn().unwrap();
+        let conn = fixture.store.retained_resolution_read_conn().unwrap();
         assert_eq!(
             conn.query_row(
                 "SELECT COUNT(*) FROM temp.selected_resolution_mounts",
@@ -1611,8 +1626,8 @@ mod jvm_extraction_tests {
         drop(first);
         drop(second);
 
-        let first_conn = fixture.store.active_read_conn().unwrap();
-        let second_conn = fixture.store.active_read_conn().unwrap();
+        let first_conn = fixture.store.retained_resolution_read_conn().unwrap();
+        let second_conn = fixture.store.retained_resolution_read_conn().unwrap();
         assert!(!std::ptr::eq(&*first_conn, &*second_conn));
         for conn in [&*first_conn, &*second_conn] {
             for (table, expected) in [
@@ -1642,7 +1657,8 @@ mod jvm_extraction_tests {
     fn selected_query_plans_restore_the_pooled_readers_previous_setting() {
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
 
-        let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(1);
+        let mut fixture = crate::selection_fixture_support::JvmSelectionFixture::new(1);
+        fixture.store.active_readers.capacity = 1;
         for previous in [false, true] {
             {
                 let conn = fixture.store.active_read_conn().unwrap();
@@ -1664,10 +1680,30 @@ mod jvm_extraction_tests {
                 }));
                 assert_eq!(result.is_err(), unwind);
                 let conn = fixture.store.active_read_conn().unwrap();
+                if unwind {
+                    // #15242: a reader dropped while unwinding is closed, never
+                    // cleaned and recycled, so this checkout is a new connection
+                    // that neither the marker nor the selected setting reached.
+                    assert_eq!(
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM sqlite_temp_master WHERE name = 'planner_reuse_marker'",
+                            [],
+                            |row| row.get::<_, usize>(0)
+                        )
+                        .unwrap(),
+                        0,
+                        "an unwound reader must not return to the pool"
+                    );
+                    assert!(
+                        !conn.db_config(SQLITE_DBCONFIG_ENABLE_QPSG).unwrap(),
+                        "selected planner configuration leaked after an unwind"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     conn.db_config(SQLITE_DBCONFIG_ENABLE_QPSG).unwrap(),
                     previous,
-                    "selected planner configuration leaked after unwind={unwind}"
+                    "selected planner configuration leaked"
                 );
                 assert_eq!(
                     conn.query_row(
@@ -2132,7 +2168,7 @@ mod jvm_extraction_tests {
         // This test writes selection rows and needs a real SQLite transaction.
         let tx = ready.connection().unchecked_transaction().unwrap();
         // This test deliberately replaces the selected mount rows.
-        brokk_bifrost_analysis::analyzer::store::resolution_selection::drop_selected_mount_guards_for_test(&tx).unwrap();
+        brokk_bifrost_store::analyzer::store::resolution_selection::drop_selected_mount_guards_for_test(&tx).unwrap();
         tx.execute("DELETE FROM temp.selected_resolution_mounts", [])
             .unwrap();
         assert!(

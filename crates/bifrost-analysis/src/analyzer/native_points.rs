@@ -15,12 +15,12 @@ use crate::analyzer::resolution::{SelectedResolutionContextSet, SelectedSemantic
 use crate::analyzer::store::resolution_operation::{
     ProjectedNativeMemberContext, SelectedNativeDefinition, SelectedNativeDefinitions,
     SelectedNativeNamedArgument, SelectedNativeReferenceTypes, SelectedNativeReferenceUnits,
-    SelectedNativeTypes, SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    SelectedNativeTypes, SelectedOperationOpenOutcome, SelectedResolutionOperationInput,
 };
 use brokk_bifrost_store_api::snapshot::WorkspaceSnapshots;
 
 use crate::analyzer::store::resolution_operation::{
-    SelectedResolutionContextMetrics, SelectedResolutionOperation,
+    FullSelectedOperation, SelectedResolutionContextMetrics,
 };
 use brokk_bifrost_store_api::selection::SelectedResolutionLocated;
 use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
@@ -28,7 +28,7 @@ use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
 use crate::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 use crate::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 use crate::analyzer::structural::resolution::RejectionReason;
-use crate::analyzer::tree_sitter_analyzer::{LanguageAdapter, TreeSitterAnalyzer};
+use crate::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore;
 use crate::analyzer::usages::get_definition::BoundedResolution;
 use crate::analyzer::usages::get_definition::trace::{
     self, CallableApplicabilityRecord, TraceCandidate, TraceCandidateRef,
@@ -79,8 +79,9 @@ pub struct NativePointBatch {
         Option<NativePointPublication<crate::analyzer::semantic_model::SemanticModelOverlay>>,
     ),
     entries: std::cell::RefCell<std::collections::HashMap<NativePointKey, NativePointEntry>>,
-    persisted_reads:
-        std::rc::Rc<crate::analyzer::store::resolution_operation::SelectedPointReadMemos>,
+    persisted_reads: std::rc::Rc<
+        brokk_bifrost_store::analyzer::store::resolution_operation::SelectedPointReadMemos,
+    >,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -151,8 +152,8 @@ struct NativePointEntry {
 
 #[cfg(any(test, feature = "test-support"))]
 impl NativePointBatch {
-    pub fn new<A: LanguageAdapter>(
-        inner: &TreeSitterAnalyzer<A>,
+    pub fn new(
+        inner: &TreeSitterAnalyzerCore,
         analyzer: &dyn crate::analyzer::IAnalyzer,
         file: crate::analyzer::ProjectFile,
         source: std::sync::Arc<str>,
@@ -220,9 +221,9 @@ impl NativePointBatch {
                 == self.model.1
     }
 
-    fn key<A: LanguageAdapter>(
+    fn key(
         &self,
-        inner: &TreeSitterAnalyzer<A>,
+        inner: &TreeSitterAnalyzerCore,
         query: BoundedReceiverQuery<'_>,
         role: NativePointRole,
     ) -> Option<NativePointKey> {
@@ -261,7 +262,7 @@ impl NativePointBatch {
     #[cfg(any(test, feature = "test-support"))]
     pub fn persisted_reads_for_test(
         &self,
-    ) -> &crate::analyzer::store::resolution_operation::SelectedPointReadMemos {
+    ) -> &brokk_bifrost_store::analyzer::store::resolution_operation::SelectedPointReadMemos {
         &self.persisted_reads
     }
 
@@ -269,9 +270,9 @@ impl NativePointBatch {
         self.persisted_reads.read_counts_for_test()
     }
 
-    pub fn definition<A: LanguageAdapter>(
+    pub fn definition(
         &self,
-        inner: &TreeSitterAnalyzer<A>,
+        inner: &TreeSitterAnalyzerCore,
         query: BoundedReceiverQuery<'_>,
         resolve: impl FnOnce() -> BoundedResolution<
             crate::analyzer::usages::get_definition::DefinitionResolution,
@@ -290,9 +291,9 @@ impl NativePointBatch {
         )
     }
 
-    pub fn expression<A: LanguageAdapter>(
+    pub fn expression(
         &self,
-        inner: &TreeSitterAnalyzer<A>,
+        inner: &TreeSitterAnalyzerCore,
         query: BoundedReceiverQuery<'_>,
         role: NativePointRole,
         resolve: impl FnOnce() -> BoundedResolution<NativeExpressionValueTypeLookup>,
@@ -314,9 +315,9 @@ impl NativePointBatch {
         )
     }
 
-    fn resolve<A: LanguageAdapter, T: Clone>(
+    fn resolve<T: Clone>(
         &self,
-        inner: &TreeSitterAnalyzer<A>,
+        inner: &TreeSitterAnalyzerCore,
         query: BoundedReceiverQuery<'_>,
         role: NativePointRole,
         resolve: impl FnOnce() -> BoundedResolution<T>,
@@ -368,14 +369,19 @@ impl NativePointBatch {
                 let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(
                     query.analyzer,
                 );
+                // Keep large language results off the read-capture frames, which
+                // remain live while a nested receiver point resolves.
                 let fill =
-                    crate::analyzer::common::replayable_query_cache_fill(query.analyzer, resolve);
+                    crate::analyzer::common::replayable_query_cache_fill(query.analyzer, || {
+                        Box::new(resolve())
+                    });
                 (fill, scope.captured_read_incompleteness())
             });
         let (result, admitted) = match fill {
             Ok(value) => (value, true),
             Err(value) => (value, false),
         };
+        let result = *result;
         if admitted
             && !query
                 .cancellation
@@ -446,6 +452,144 @@ impl NativePointValue {
             }
         }
     }
+}
+
+/// The outcome of opening or continuing a native point request in any language.
+/// Unavailable carries a stable diagnostic kind.
+#[derive(Clone, Debug)]
+pub enum NativePointOpen<T> {
+    Ready(T),
+    Unavailable { kind: &'static str, message: String },
+    Cancelled,
+}
+
+impl<T> NativePointOpen<T> {
+    pub fn unavailable(
+        reason: &brokk_bifrost_store_api::selection::SelectedResolutionUnavailable,
+    ) -> Self {
+        Self::Unavailable {
+            kind: "native_unavailable",
+            message: format!("{reason:?}"),
+        }
+    }
+
+    pub fn stale(reason: &brokk_bifrost_store_api::selection::SelectedResolutionStale) -> Self {
+        Self::Unavailable {
+            kind: "native_stale",
+            message: format!("{reason:?}"),
+        }
+    }
+
+    pub fn store_error(error: &brokk_bifrost_store_api::error::StoreError) -> Self {
+        let (kind, message) = native_store_failure(error);
+        Self::Unavailable { kind, message }
+    }
+
+    pub fn from_result(result: brokk_bifrost_store_api::error::Result<Self>) -> Self {
+        result.unwrap_or_else(|error| Self::store_error(&error))
+    }
+
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> NativePointOpen<U> {
+        match self {
+            Self::Ready(value) => NativePointOpen::Ready(f(value)),
+            Self::Unavailable { kind, message } => NativePointOpen::Unavailable { kind, message },
+            Self::Cancelled => NativePointOpen::Cancelled,
+        }
+    }
+}
+
+/// Record a native point store failure on the active request before converting
+/// it to a diagnostic. This boundary applies to opening and to every point.
+pub fn record_native_point_failure(
+    analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+    error: brokk_bifrost_store_api::error::StoreError,
+) -> (&'static str, String) {
+    let diagnostic = native_store_failure(&error);
+    analyzer.record_query_failure(error);
+    diagnostic
+}
+
+/// Convert the result of opening or continuing a retained native request.
+pub fn retained_native_point_result<T>(
+    analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+    result: brokk_bifrost_store_api::error::Result<NativePointOpen<T>>,
+) -> NativePointOpen<T> {
+    result.unwrap_or_else(|error| {
+        let (kind, message) = record_native_point_failure(analyzer, error);
+        NativePointOpen::Unavailable { kind, message }
+    })
+}
+
+/// Run one point with fresh work and stop state, joining its reuse verdict
+/// while the caller's attribution frame is still active.
+pub fn with_retained_native_point_session<T>(
+    query: BoundedReceiverQuery<'_>,
+    resolve: impl FnOnce(
+        &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
+    ) -> T,
+) -> T {
+    let session =
+        brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession::bounded(
+            query.budget,
+            query.cancellation,
+        );
+    let result = resolve(&session);
+    crate::analyzer::i_analyzer::join_session_verdict(query.analyzer, &session);
+    result
+}
+
+impl<'a> From<SelectedOperationOpenOutcome<'a>>
+    for NativePointOpen<Box<dyn FullSelectedOperation<'a> + 'a>>
+{
+    fn from(outcome: SelectedOperationOpenOutcome<'a>) -> Self {
+        match outcome {
+            SelectedOperationOpenOutcome::Ready(operation) => Self::Ready(operation),
+            SelectedOperationOpenOutcome::Unavailable(reason) => Self::unavailable(&reason),
+            SelectedOperationOpenOutcome::Stale(reason) => Self::stale(&reason),
+            SelectedOperationOpenOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<SelectedResolutionOverlayInputsOutcome>
+    for NativePointOpen<(
+        Vec<brokk_bifrost_store_api::selection::SelectedResolutionOverlayMask>,
+        Vec<crate::analyzer::store::resolution_selection::SelectedResolutionContentMountRequest>,
+    )>
+{
+    fn from(outcome: SelectedResolutionOverlayInputsOutcome) -> Self {
+        match outcome {
+            SelectedResolutionOverlayInputsOutcome::Ready {
+                masks,
+                content_mounts,
+            } => Self::Ready((masks, content_mounts)),
+            SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
+                Self::unavailable(&reason)
+            }
+            SelectedResolutionOverlayInputsOutcome::Stale(reason) => Self::stale(&reason),
+            SelectedResolutionOverlayInputsOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+pub fn native_operation_outcome<T>(
+    outcome: SelectedResolutionOperationOutcome<T>,
+) -> NativePointOpen<T> {
+    match outcome {
+        SelectedResolutionOperationOutcome::Native(value) => NativePointOpen::Ready(value),
+        SelectedResolutionOperationOutcome::Unavailable(reason) => {
+            NativePointOpen::unavailable(&reason)
+        }
+        SelectedResolutionOperationOutcome::Stale(reason) => NativePointOpen::stale(&reason),
+        SelectedResolutionOperationOutcome::Cancelled(_) => NativePointOpen::Cancelled,
+    }
+}
+
+/// The diagnostic kind and message for a store error at a native point boundary.
+pub fn native_store_failure(
+    error: &brokk_bifrost_store_api::error::StoreError,
+) -> (&'static str, String) {
+    (native_store_error_kind(error), error.to_string())
 }
 
 /// Preserve typed resolution invalidation at every native error boundary.
@@ -621,7 +765,18 @@ native_point_canonical_fields!(
 native_point_canonical_fields!(
     crate::analyzer::resolution::ExternalMemberIdentity,
     owner,
-    ordinal
+    ordinal,
+    hidden_owner_record_id,
+    hidden_visible_lookup
+);
+#[cfg(any(test, feature = "test-support"))]
+native_point_canonical_fields!(
+    crate::analyzer::resolution::HiddenExternalMemberLookup,
+    receiver_owner,
+    receiver_record_id,
+    receiver_pack_digest,
+    member,
+    parameter_count
 );
 #[cfg(any(test, feature = "test-support"))]
 native_point_canonical_fields!(
@@ -663,7 +818,8 @@ impl NativePointRegistryIndependent for TypeLookupStatus {
 #[doc(hidden)]
 pub fn selected_analyzer_services_for_test(
     analyzer: &dyn crate::analyzer::IAnalyzer,
-) -> impl crate::analyzer::store::resolution_operation::SelectedAnalyzerServices + '_ {
+) -> impl brokk_bifrost_store::analyzer::store::resolution_operation::SelectedAnalyzerServices + '_
+{
     crate::analyzer::selected_services::AnalyzerSelectedServices(analyzer)
 }
 
@@ -843,8 +999,8 @@ struct NativePointReference<'a> {
 }
 
 #[doc(hidden)]
-pub fn native_point_operation_inputs<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn native_point_operation_inputs(
+    inner: &TreeSitterAnalyzerCore,
 ) -> Result<
     (
         std::sync::Arc<WorkspaceSnapshots>,
@@ -887,7 +1043,7 @@ pub fn native_point_operation_inputs<A: LanguageAdapter>(
         let languages = vec![SelectedResolutionLanguage::with_epoch(
             language.config_label(),
             language,
-            inner.adapter().resolution_producer_epoch(),
+            brokk_bifrost_resolution_api::backend::resolution_producer_epoch(inner.adapter()),
         )];
         Ok((snapshots, languages))
     }
@@ -911,32 +1067,32 @@ pub fn native_point_operation_open_count_for_test() -> usize {
 }
 
 #[doc(hidden)]
-pub fn open_native_point_operation<'a, A: LanguageAdapter>(
-    inner: &'a TreeSitterAnalyzer<A>,
+pub fn open_native_point_operation<'a>(
+    inner: &'a TreeSitterAnalyzerCore,
     cancellation: &CancellationToken,
-) -> brokk_bifrost_store_api::error::Result<SelectedResolutionOperationOpenOutcome<'a, 'a>> {
+) -> brokk_bifrost_store_api::error::Result<SelectedOperationOpenOutcome<'a>> {
     open_native_point_operation_with_input(inner, cancellation, |input| input)
 }
 
 #[doc(hidden)]
-pub fn open_native_point_operation_with_services<'a, A: LanguageAdapter>(
-    inner: &'a TreeSitterAnalyzer<A>,
+pub fn open_native_point_operation_with_services<'a>(
+    inner: &'a TreeSitterAnalyzerCore,
     services: &'a dyn crate::analyzer::store::resolution_operation::SelectedAnalyzerServices,
     cancellation: &CancellationToken,
-) -> brokk_bifrost_store_api::error::Result<SelectedResolutionOperationOpenOutcome<'a, 'a>> {
+) -> brokk_bifrost_store_api::error::Result<SelectedOperationOpenOutcome<'a>> {
     open_native_point_operation_with_input(inner, cancellation, |input| {
         input.with_analyzer(services)
     })
 }
 
 #[doc(hidden)]
-pub fn open_native_point_operation_with_input<'a, A: LanguageAdapter>(
-    inner: &'a TreeSitterAnalyzer<A>,
+pub fn open_native_point_operation_with_input<'a>(
+    inner: &'a TreeSitterAnalyzerCore,
     cancellation: &CancellationToken,
     prepare_input: impl for<'selection> FnOnce(
         SelectedResolutionOperationInput<'a, 'selection>,
     ) -> SelectedResolutionOperationInput<'a, 'selection>,
-) -> brokk_bifrost_store_api::error::Result<SelectedResolutionOperationOpenOutcome<'a, 'a>> {
+) -> brokk_bifrost_store_api::error::Result<SelectedOperationOpenOutcome<'a>> {
     #[cfg(any(test, feature = "test-support"))]
     NATIVE_POINT_OPERATION_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
     let language = inner.adapter().language();
@@ -945,7 +1101,7 @@ pub fn open_native_point_operation_with_input<'a, A: LanguageAdapter>(
         .iter()
         .any(|selected| selected.semantic_language() == language)
     {
-        return Ok(SelectedResolutionOperationOpenOutcome::Unavailable(
+        return Ok(SelectedOperationOpenOutcome::Unavailable(
             brokk_bifrost_store_api::selection::SelectedResolutionUnavailable::MissingWorkspaceSnapshot {
                 storage_language: language.config_label().to_owned(),
             },
@@ -958,13 +1114,13 @@ pub fn open_native_point_operation_with_input<'a, A: LanguageAdapter>(
                 content_mounts,
             } => (masks, content_mounts),
             SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
-                return Ok(SelectedResolutionOperationOpenOutcome::Unavailable(reason));
+                return Ok(SelectedOperationOpenOutcome::Unavailable(reason));
             }
             SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
-                return Ok(SelectedResolutionOperationOpenOutcome::Stale(reason));
+                return Ok(SelectedOperationOpenOutcome::Stale(reason));
             }
             SelectedResolutionOverlayInputsOutcome::Cancelled => {
-                return Ok(SelectedResolutionOperationOpenOutcome::Cancelled);
+                return Ok(SelectedOperationOpenOutcome::Cancelled);
             }
         };
     let input = with_request_hierarchy_crosswalks(
@@ -978,9 +1134,45 @@ pub fn open_native_point_operation_with_input<'a, A: LanguageAdapter>(
         )
         .with_content_mounts(content_mounts),
     );
+    let input = with_selected_binary_operation_provider(input, &languages);
     inner
         .analyzer_store()
-        .open_selected_resolution_operation(prepare_input(input), cancellation)
+        .open_selected_operation(prepare_input(input), cancellation)
+}
+
+#[doc(hidden)]
+pub fn with_selected_binary_operation_provider<'project, 'selection>(
+    input: SelectedResolutionOperationInput<'project, 'selection>,
+    languages: &[SelectedResolutionLanguage],
+) -> SelectedResolutionOperationInput<'project, 'selection> {
+    // Rust currently supplies its provider through its own operation path.
+    // A mixed Rust/Kotlin operation cannot safely use one provider for both.
+    if languages
+        .iter()
+        .any(|language| language.semantic_language() == Language::Rust)
+        && languages
+            .iter()
+            .any(|language| language.semantic_language() == Language::Kotlin)
+    {
+        return input;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut providers = languages.iter().filter_map(|language| {
+        let language = language.semantic_language();
+        if !seen.insert(language) {
+            return None;
+        }
+        crate::analyzer::languages::language_support(language)
+            .and_then(|support| support.binary_operation_type_provider())
+    });
+    let provider = providers.next();
+    if providers.next().is_some() {
+        return input;
+    }
+    match provider {
+        Some(provider) => input.with_binary_operation_type_provider(provider),
+        None => input,
+    }
 }
 
 brokk_bifrost_core::domain_memo_set! {
@@ -1129,7 +1321,9 @@ impl crate::analyzer::store::resolution_operation::native_units::HierarchyCrossw
             crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkKey,
         >,
         build: &mut dyn FnMut() -> brokk_bifrost_store_api::error::Result<
-            crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkBuild,
+            brokk_bifrost_core::analyzer::reuse_verdict::Judged<
+                crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkBuild,
+            >,
         >,
     ) -> brokk_bifrost_store_api::error::Result<
         crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkBuild,
@@ -1149,8 +1343,15 @@ impl crate::analyzer::store::resolution_operation::native_units::HierarchyCrossw
                 LeasedHierarchyCrosswalk::new(BudgetedValue::Retained(published), false),
             )));
         }
+        // The build charges the caller's session, whose stops mark this
+        // capture; join their verdict while the capture is open.
         let (built, receipt) =
-            crate::analyzer::common::capture_query_cache_build(self.analyzer, build);
+            crate::analyzer::common::capture_query_cache_build(self.analyzer, || {
+                build().map(|judged| {
+                    self.analyzer.join_reuse_verdict(judged.reuse);
+                    judged.value
+                })
+            });
         let crosswalk = match built? {
             HierarchyCrosswalkBuild::Ready(crosswalk) => crosswalk,
             stopped => return Ok(stopped),
@@ -1190,8 +1391,8 @@ impl crate::analyzer::store::resolution_operation::native_units::HierarchyCrossw
 /// request. Within no request the operation gets a memo of its own, charged
 /// to the analyzer's budget.
 #[doc(hidden)]
-pub fn with_request_hierarchy_crosswalks<'a, 'selection, A: LanguageAdapter>(
-    inner: &'a TreeSitterAnalyzer<A>,
+pub fn with_request_hierarchy_crosswalks<'a, 'selection>(
+    inner: &'a TreeSitterAnalyzerCore,
     input: SelectedResolutionOperationInput<'a, 'selection>,
 ) -> SelectedResolutionOperationInput<'a, 'selection> {
     let request = crate::analyzer::i_analyzer::current_outer_request();
@@ -1322,9 +1523,7 @@ thread_local! {
 /// taken from any request's since the process started.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn request_point_read_counts_for_test<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
-) -> (usize, usize) {
+pub fn request_point_read_counts_for_test(inner: &TreeSitterAnalyzerCore) -> (usize, usize) {
     (
         inner
             .active_query_request_memo::<RequestPointReads>()
@@ -1335,8 +1534,9 @@ pub fn request_point_read_counts_for_test<A: LanguageAdapter>(
 
 /// The point reads of the analyzer's active outer request, for one selected
 /// operation. Within no request an operation shares nothing.
-fn request_point_reads<'a, A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+#[doc(hidden)]
+pub fn request_point_reads<'a>(
+    inner: &TreeSitterAnalyzerCore,
     analyzer: &'a dyn crate::analyzer::IAnalyzer,
 ) -> Option<std::sync::Arc<dyn crate::analyzer::store::resolution_operation::PointReadShare + 'a>> {
     let memo = inner.active_query_request_memo::<RequestPointReads>()?;
@@ -1349,12 +1549,12 @@ fn request_point_reads<'a, A: LanguageAdapter>(
 }
 
 #[doc(hidden)]
-pub fn resolve_native_definition_bounded<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn resolve_native_definition_bounded(
+    inner: &TreeSitterAnalyzerCore,
     query: BoundedReceiverQuery<'_>,
     reference_namespace: Option<ResolutionNamespace>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -1387,12 +1587,12 @@ pub fn resolve_native_definition_bounded<A: LanguageAdapter>(
 /// before the selected operation ends. The projection observes the answer
 /// only; navigation renders the same outcome either way.
 #[doc(hidden)]
-pub fn resolve_native_definition_answer_bounded<A: LanguageAdapter, T>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn resolve_native_definition_answer_bounded<T>(
+    inner: &TreeSitterAnalyzerCore,
     query: BoundedReceiverQuery<'_>,
     reference_namespace: Option<ResolutionNamespace>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -1416,13 +1616,13 @@ pub fn resolve_native_definition_answer_bounded<A: LanguageAdapter, T>(
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn resolve_native_definition_bounded_in_batch<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn resolve_native_definition_bounded_in_batch(
+    inner: &TreeSitterAnalyzerCore,
     query: BoundedReceiverQuery<'_>,
     reference_namespace: Option<ResolutionNamespace>,
     batch: Option<&NativePointBatch>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -1459,13 +1659,13 @@ pub fn resolve_native_definition_bounded_in_batch<A: LanguageAdapter>(
 /// renders its diagnostic identities. The callback observes this answer only.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn resolve_native_definition_answer_bounded_in_batch<A: LanguageAdapter, T>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn resolve_native_definition_answer_bounded_in_batch<T>(
+    inner: &TreeSitterAnalyzerCore,
     query: BoundedReceiverQuery<'_>,
     reference_namespace: Option<ResolutionNamespace>,
     batch: Option<&NativePointBatch>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -1486,11 +1686,11 @@ pub fn resolve_native_definition_answer_bounded_in_batch<A: LanguageAdapter, T>(
     )
 }
 
-fn resolve_native_definition_reference<A: LanguageAdapter, T>(
-    inner: &TreeSitterAnalyzer<A>,
+fn resolve_native_definition_reference<T>(
+    inner: &TreeSitterAnalyzerCore,
     reference: NativePointReference<'_>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -1551,12 +1751,13 @@ fn resolve_native_definition_reference<A: LanguageAdapter, T>(
                         query.analyzer.record_read(key);
                     }
                 }
-                Some(ReferenceInventoryCompleteness::Incomplete(completion)) => {
+                Some(ReferenceInventoryCompleteness::Incomplete(completion, frozen_reasons)) => {
                     outcome.incomplete_evidence = Some(
                         crate::analyzer::usages::get_definition::DefinitionLookupEvidence {
                             completion,
                             reasons: Vec::new(),
                             snapshot_stops: Vec::new(),
+                            frozen_reasons,
                         },
                     );
                 }
@@ -1606,17 +1807,17 @@ fn state_absent_member(
     });
 }
 
-fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
-    inner: &TreeSitterAnalyzer<A>,
+fn resolve_native_point_bounded<T, O>(
+    inner: &TreeSitterAnalyzerCore,
     reference: NativePointReference<'_>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
     resolve: impl FnOnce(
-        SelectedResolutionOperation<'_, '_>,
+        Box<dyn FullSelectedOperation<'_> + '_>,
         SelectedResolutionContextSet,
         &SelectedSemanticLocator,
         &CancellationToken,
@@ -1695,18 +1896,14 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
                 batch.environment.overlays.clone(),
                 batch.environment.mounts.clone(),
             ),
-            _ => match inner.selected_resolution_overlay_inputs(&snapshots, &cancellation)? {
-                SelectedResolutionOverlayInputsOutcome::Ready {
-                    masks,
-                    content_mounts,
-                } => (masks, content_mounts),
-                SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
-                    return Ok(unavailable("native_unavailable", format!("{reason:?}")));
+            _ => match NativePointOpen::from(
+                inner.selected_resolution_overlay_inputs(&snapshots, &cancellation)?,
+            ) {
+                NativePointOpen::Ready(inputs) => inputs,
+                NativePointOpen::Unavailable { kind, message } => {
+                    return Ok(unavailable(kind, message));
                 }
-                SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
-                    return Ok(unavailable("native_stale", format!("{reason:?}")));
-                }
-                SelectedResolutionOverlayInputsOutcome::Cancelled => return Ok(cancelled()),
+                NativePointOpen::Cancelled => return Ok(cancelled()),
             },
         };
         let services = crate::analyzer::selected_services::AnalyzerSelectedServices(query.analyzer);
@@ -1719,22 +1916,21 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
         )
         .with_content_mounts(content_mounts)
         .with_analyzer(&services);
+        let input = with_selected_binary_operation_provider(input, &languages);
         let input = match request_point_reads(inner, query.analyzer) {
             Some(share) => input.with_point_reads(share),
             None => input,
         };
-        let operation = match inner
-            .analyzer_store()
-            .open_selected_resolution_operation(input, &cancellation)?
-        {
-            SelectedResolutionOperationOpenOutcome::Ready(operation) => operation,
-            SelectedResolutionOperationOpenOutcome::Unavailable(reason) => {
-                return Ok(unavailable("native_unavailable", format!("{reason:?}")));
+        let operation = match NativePointOpen::from(
+            inner
+                .analyzer_store()
+                .open_selected_operation(input, &cancellation)?,
+        ) {
+            NativePointOpen::Ready(operation) => operation,
+            NativePointOpen::Unavailable { kind, message } => {
+                return Ok(unavailable(kind, message));
             }
-            SelectedResolutionOperationOpenOutcome::Stale(reason) => {
-                return Ok(unavailable("native_stale", format!("{reason:?}")));
-            }
-            SelectedResolutionOperationOpenOutcome::Cancelled => return Ok(cancelled()),
+            NativePointOpen::Cancelled => return Ok(cancelled()),
         };
         // This handle retains only the finite implicit roots for this operation's
         // scope and epoch, and dies with the point query. Export inside its capture.
@@ -1746,7 +1942,9 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
         NATIVE_POINT_OPERATION_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
         #[cfg(any(test, feature = "test-support"))]
         let operation = if let Some(batch) = frozen {
-            Box::new(operation.with_point_read_memos(std::rc::Rc::clone(&batch.persisted_reads)))
+            let mut operation = operation;
+            operation.install_point_read_memos_for_test(batch.persisted_reads.clone());
+            operation
         } else {
             operation
         };
@@ -1762,7 +1960,7 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
         }
         let path = rel_path_string(query.file);
         let (context, selected_import_model) =
-            match prepare_context(&operation, &path, &cancellation)? {
+            match prepare_context(&*operation, &path, &cancellation)? {
                 NativePointContext::Ready {
                     context,
                     selected_import_model,
@@ -1799,7 +1997,7 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
             None => locator,
         };
         let result = resolve(
-            *operation,
+            operation,
             context,
             &locator,
             &cancellation,
@@ -1815,30 +2013,22 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
             }
             BoundedResolution::Cancelled { work } => BoundedResolution::Cancelled { work },
             BoundedResolution::Complete { value, work } => {
-                let outcome = match value {
-                    SelectedResolutionOperationOutcome::Native(
-                        SelectedResolutionLocated::Found(answer),
-                    ) => return Ok(adapt(answer, work, selected_import_symbol)),
-                    SelectedResolutionOperationOutcome::Native(
-                        SelectedResolutionLocated::Missing(certificate),
-                    ) => unavailable_value(
-                        query.site,
-                        "native_reference_unavailable",
-                        "the selected producer has no reference at this source range".into(),
-                        Some(certificate),
-                    ),
-                    SelectedResolutionOperationOutcome::Unavailable(reason) => unavailable_value(
-                        query.site,
-                        "native_unavailable",
-                        format!("{reason:?}"),
-                        None,
-                    ),
-                    SelectedResolutionOperationOutcome::Stale(reason) => {
-                        unavailable_value(query.site, "native_stale", format!("{reason:?}"), None)
+                let outcome = match native_operation_outcome(value) {
+                    NativePointOpen::Ready(SelectedResolutionLocated::Found(answer)) => {
+                        return Ok(adapt(answer, work, selected_import_symbol));
                     }
-                    SelectedResolutionOperationOutcome::Cancelled(_) => {
-                        return Ok(BoundedResolution::Cancelled { work });
+                    NativePointOpen::Ready(SelectedResolutionLocated::Missing(certificate)) => {
+                        unavailable_value(
+                            query.site,
+                            "native_reference_unavailable",
+                            "the selected producer has no reference at this source range".into(),
+                            Some(certificate),
+                        )
                     }
+                    NativePointOpen::Unavailable { kind, message } => {
+                        unavailable_value(query.site, kind, message, None)
+                    }
+                    NativePointOpen::Cancelled => return Ok(BoundedResolution::Cancelled { work }),
                 };
                 BoundedResolution::Complete {
                     value: outcome,
@@ -1849,7 +2039,10 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
     };
     match attempt() {
         Ok(result) => result,
-        Err(error) => unavailable(native_store_error_kind(&error), error.to_string()),
+        Err(error) => {
+            let (kind, message) = record_native_point_failure(query.analyzer, error);
+            unavailable(kind, message)
+        }
     }
 }
 
@@ -1901,7 +2094,7 @@ pub fn adapt_definition_answer(
 
 fn append_query_obligation_diagnostics(
     outcome: &mut DefinitionLookupOutcome,
-    obligations: &brokk_bifrost_store::analyzer::resolution::QueryObligations,
+    obligations: &brokk_bifrost_resolution_api::resolution::QueryObligations,
 ) {
     outcome.diagnostics.extend(
         obligations
@@ -1914,6 +2107,36 @@ fn append_query_obligation_diagnostics(
     );
 }
 
+/// Join only operational stops on a selected binding. A stopped speculative
+/// probe marks the whole computation because it could have changed selection;
+/// direct tool-surface completeness is tracked by #18759.
+#[doc(hidden)]
+pub fn join_selected_binding_stop(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
+    completion: &brokk_bifrost_store_api::resolution::ResolutionCompletion,
+    reasons: &[crate::analyzer::usages::get_definition::DefinitionLookupReason],
+) {
+    use crate::analyzer::usages::get_definition::DefinitionLookupReason;
+    use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+    let mut stopped = false;
+    if let ResolutionCompletion::Incomplete(binding_reasons) = completion {
+        stopped = binding_reasons
+            .iter()
+            .any(|reason| reason.is_execution_stop());
+    }
+    stopped |= reasons.iter().any(|reason| match reason {
+        DefinitionLookupReason::Execution(_) => true,
+        DefinitionLookupReason::QueryRead { cause, .. } => cause.execution_cause().is_some(),
+        _ => false,
+    });
+    if stopped {
+        if brokk_bifrost_core::profiling::counters_enabled() {
+            brokk_bifrost_core::profile_count!("selected_binding_stop.joined", 1);
+        }
+        crate::analyzer::i_analyzer::join_execution_dependence(analyzer);
+    }
+}
+
 fn adapt_definition_answer_impl(
     analyzer: &dyn crate::analyzer::IAnalyzer,
     site: &ResolvedReferenceSite,
@@ -1923,6 +2146,7 @@ fn adapt_definition_answer_impl(
         std::sync::Arc<crate::analyzer::semantic_model::SemanticModelSymbol>,
     >,
 ) -> DefinitionLookupOutcome {
+    join_selected_binding_stop(analyzer, answer.answer.binding().completion(), &[]);
     let trace_start = trace::native_projection_start();
     let member_contexts = answer.member_contexts;
     let declared_visibilities = answer.declared_visibilities;
@@ -2239,19 +2463,19 @@ fn adapt_definition_answer_impl(
     });
     if let Some(first) = external_family {
         diagnostics.push(DefinitionLookupDiagnostic {
-            claim: Some(
+            claim: first.identity.diagnostic_owner().map(|owner| {
                 crate::analyzer::usages::get_definition::UnindexedClaim::external_boundary(
-                    format!("{}.{}", first.identity.owner.owner_fqn, first.member_name),
+                    format!("{owner}.{}", first.member_name),
                     crate::analyzer::usages::get_definition::ClaimSubjectRole::Member,
-                ),
-            ),
+                )
+            }),
             kind: "native_external_member_inventory".into(),
             message: format!(
                 "indexed external member rows {:?}; static={}{}",
                 answer
                     .external_members
                     .iter()
-                    .map(|member| &member.identity)
+                    .map(|member| member.identity.diagnostic())
                     .collect::<Vec<_>>(),
                 first.is_static,
                 first
@@ -2337,8 +2561,7 @@ fn adapt_definition_answer_impl(
             language,
             "call_applicability_adapter",
         )
-        .and_then(|support| support.call_applicability_adapter())
-        .and_then(|adapter| adapter.no_applicable_call_diagnostic())
+        .and_then(|support| support.no_applicable_call_diagnostic())
     {
         let mut rejected = answer
             .answer
@@ -2425,9 +2648,10 @@ fn adapt_definition_answer_impl(
                 reference.text.clone_from(canonical_name);
             } else if let Some((path, _, member)) = unindexed_family {
                 reference.text = format!("{path}.{member}");
-            } else if let Some(member) = external_family {
-                reference.text =
-                    format!("{}.{}", member.identity.owner.owner_fqn, member.member_name);
+            } else if let Some(member) = external_family
+                && let Some(owner) = member.identity.diagnostic_owner()
+            {
+                reference.text = format!("{owner}.{}", member.member_name);
             }
             reference
         }),
@@ -2667,11 +2891,11 @@ fn record_native_callable_applicability(
 }
 
 #[doc(hidden)]
-pub fn resolve_native_type_bounded<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn resolve_native_type_bounded(
+    inner: &TreeSitterAnalyzerCore,
     query: BoundedReceiverQuery<'_>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -2703,7 +2927,12 @@ pub fn resolve_native_type_bounded<A: LanguageAdapter>(
         |answer, work, _| match answer.value_types {
             SelectedNativeTypes::Cancelled => BoundedResolution::Cancelled { work },
             _ => BoundedResolution::Complete {
-                value: adapt_type_answer(query.site, inner.adapter().language(), answer),
+                value: adapt_type_answer(
+                    query.analyzer,
+                    query.site,
+                    inner.adapter().language(),
+                    answer,
+                ),
                 work,
             },
         },
@@ -2715,11 +2944,11 @@ pub fn resolve_native_type_bounded<A: LanguageAdapter>(
 /// language's carrier translation. Agreement remains in BarrierValueTypeSelection.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn resolve_native_observed_value_type_bounded<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn resolve_native_observed_value_type_bounded(
+    inner: &TreeSitterAnalyzerCore,
     query: BoundedReceiverQuery<'_>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -2771,38 +3000,12 @@ pub struct NativeExpressionValueTypeLookup {
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn resolve_native_expression_value_type_bounded<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
-    query: BoundedReceiverQuery<'_>,
-    prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
-        &str,
-        &CancellationToken,
-    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
-    after_open: impl FnOnce(),
-) -> BoundedResolution<NativeExpressionValueTypeLookup> {
-    resolve_native_expression_type_projection_bounded(
-        inner,
-        NativePointReference {
-            #[cfg(any(test, feature = "test-support"))]
-            batch: None,
-            query,
-            namespace: None,
-            call_argument_ordinal: None,
-        },
-        prepare_context,
-        after_open,
-    )
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn resolve_native_call_argument_type_bounded<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn resolve_native_call_argument_type_bounded(
+    inner: &TreeSitterAnalyzerCore,
     query: BoundedReceiverQuery<'_>,
     argument_ordinal: u32,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -2824,12 +3027,12 @@ pub fn resolve_native_call_argument_type_bounded<A: LanguageAdapter>(
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn resolve_native_expression_value_type_bounded_in_batch<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn resolve_native_expression_value_type_bounded_in_batch(
+    inner: &TreeSitterAnalyzerCore,
     query: BoundedReceiverQuery<'_>,
     batch: Option<&NativePointBatch>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -2850,13 +3053,13 @@ pub fn resolve_native_expression_value_type_bounded_in_batch<A: LanguageAdapter>
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn resolve_native_call_argument_type_bounded_in_batch<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn resolve_native_call_argument_type_bounded_in_batch(
+    inner: &TreeSitterAnalyzerCore,
     query: BoundedReceiverQuery<'_>,
     argument_ordinal: u32,
     batch: Option<&NativePointBatch>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -2876,11 +3079,11 @@ pub fn resolve_native_call_argument_type_bounded_in_batch<A: LanguageAdapter>(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn resolve_native_expression_type_projection_bounded<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+fn resolve_native_expression_type_projection_bounded(
+    inner: &TreeSitterAnalyzerCore,
     reference: NativePointReference<'_>,
     prepare_context: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &dyn FullSelectedOperation<'_>,
         &str,
         &CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
@@ -2908,6 +3111,7 @@ fn resolve_native_expression_type_projection_bounded<A: LanguageAdapter>(
                 BoundedResolution::Complete {
                     value: NativeExpressionValueTypeLookup {
                         value_types: adapt_type_answer(
+                            query.analyzer,
                             query.site,
                             inner.adapter().language(),
                             answer,
@@ -3113,6 +3317,7 @@ pub fn unavailable_type(
 
 #[doc(hidden)]
 pub fn adapt_type_answer(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
     site: &ResolvedReferenceSite,
     language: Language,
     answer: SelectedNativeReferenceTypes,
@@ -3122,26 +3327,32 @@ pub fn adapt_type_answer(
         .iter()
         .cloned()
         .collect::<std::collections::HashMap<_, _>>();
-    adapt_type_answer_with_spelling(site, language, answer, |spelling, value, diagnostics| {
-        let depth = value.ty().indirection();
-        if depth == 0 {
-            Some(spelling.to_owned())
-        } else if language == Language::Go {
-            Some(format!("{}{spelling}", "*".repeat(depth as usize)))
-        } else {
-            // Python's own producers emit no indirection, but a pack or model
-            // type fact is external data that may carry one. Python has no
-            // spelling for it, so it is reported like any other language's.
-            diagnostics.push(TypeLookupDiagnostic {
+    adapt_type_answer_with_spelling(
+        analyzer,
+        site,
+        language,
+        answer,
+        |spelling, value, diagnostics| {
+            let depth = value.ty().indirection();
+            if depth == 0 {
+                Some(spelling.to_owned())
+            } else if language == Language::Go {
+                Some(format!("{}{spelling}", "*".repeat(depth as usize)))
+            } else {
+                // Python's own producers emit no indirection, but a pack or model
+                // type fact is external data that may carry one. Python has no
+                // spelling for it, so it is reported like any other language's.
+                diagnostics.push(TypeLookupDiagnostic {
                 kind: "unsupported_type_indirection".into(),
                 message: format!(
                     "selected {language:?} type {} has unsupported indirection {depth}",
                     identities.get(&value.ty().identity()).cloned().unwrap_or_else(|| crate::analyzer::store::resolution_operation::native_units::public_diagnostic_identity(spelling, None, None, None))
                 ),
             });
-            None
-        }
-    })
+                None
+            }
+        },
+    )
 }
 
 /// Whether a completion leaves a nominal type answer open. A Python value
@@ -3165,6 +3376,7 @@ fn nominal_type_complete(language: Language, completion: &ResolutionCompletion) 
 }
 
 fn adapt_type_answer_with_spelling(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
     site: &ResolvedReferenceSite,
     language: Language,
     answer: SelectedNativeReferenceTypes,
@@ -3174,6 +3386,7 @@ fn adapt_type_answer_with_spelling(
         &mut Vec<TypeLookupDiagnostic>,
     ) -> Option<String>,
 ) -> TypeLookupOutcome {
+    join_selected_binding_stop(analyzer, answer.answer.binding().completion(), &[]);
     let SelectedNativeTypes::Ready {
         nominal,
         intrinsic,
@@ -3577,7 +3790,9 @@ pub fn render_type_shape_with(
         &std::collections::HashMap<brokk_bifrost_store_api::resolution::SemanticId, String>,
     ) -> Option<String>,
 ) -> Option<String> {
-    crate::analyzer::resolution::fact_resolution::fold_projected_type_shape_with(shape, render)
+    brokk_bifrost_resolution_api::resolution::answer_dto::fold_projected_type_shape_with(
+        shape, render,
+    )
 }
 
 /// Caller-visible native type evidence for the private differential harness.
@@ -3608,9 +3823,10 @@ pub struct NativeAssignmentValueProbe {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn adapt_assignment_value_probe(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
     site: &ResolvedReferenceSite,
     language: Language,
-    answer: crate::analyzer::store::resolution_operation::SelectedNativeAssignmentValue,
+    answer: brokk_bifrost_store::analyzer::store::resolution_operation::SelectedNativeAssignmentValue,
 ) -> NativeAssignmentValueProbe {
     let observed_frontier_complete = answer.observed_frontier_complete;
     let support = crate::analyzer::languages::language_support_for_hook(
@@ -3618,8 +3834,10 @@ pub fn adapt_assignment_value_probe(
         "assignment_value_type_spelling",
     );
     let mut outcome = match support.and_then(|support| support.assignment_value_type_spelling()) {
-        Some(render) => adapt_type_answer_with_spelling(site, language, answer.types, render),
-        None => adapt_type_answer(site, language, answer.types),
+        Some(render) => {
+            adapt_type_answer_with_spelling(analyzer, site, language, answer.types, render)
+        }
+        None => adapt_type_answer(analyzer, site, language, answer.types),
     };
     // The owned type spelling cannot express the Rust renderer's mutable
     // reference qualifier. This limits display, not the observed frontier.
@@ -3680,8 +3898,8 @@ pub fn map_bounded<T, U>(
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn probe_jvm_assignment_value<A: LanguageAdapter>(
-    inner: &TreeSitterAnalyzer<A>,
+pub fn probe_jvm_assignment_value(
+    inner: &TreeSitterAnalyzerCore,
     query: BoundedReceiverQuery<'_>,
 ) -> BoundedResolution<NativeAssignmentValueProbe> {
     let language = inner.adapter().language();
@@ -3695,7 +3913,7 @@ pub fn probe_jvm_assignment_value<A: LanguageAdapter>(
             call_argument_ordinal: None,
         },
         |operation, path, cancellation| {
-            use crate::analyzer::store::resolution_operation::JvmImportContext;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::JvmImportContext;
             Ok(
                 match operation.jvm_import_context(language, path, cancellation)? {
                     JvmImportContext::Ready { context, .. } => NativePointContext::Ready {
@@ -3717,7 +3935,7 @@ pub fn probe_jvm_assignment_value<A: LanguageAdapter>(
             )
         },
         |answer, work, _| BoundedResolution::Complete {
-            value: adapt_assignment_value_probe(query.site, language, answer),
+            value: adapt_assignment_value_probe(query.analyzer, query.site, language, answer),
             work,
         },
         |site, kind, message, _| unavailable_assignment_value_probe(site, kind, message),
@@ -3740,6 +3958,9 @@ pub fn probe_native_assignment_value(
         return Ok(BoundedResolution::Cancelled {
             work: ReceiverAnalysisWork::default(),
         });
+    }
+    if let Some(outcome) = ensure_probe_resolution(analyzer, language, cancellation)? {
+        return Ok(outcome);
     }
     if !analyzer.indexed_source_matches(&request.file, source) {
         return Err(
@@ -3776,6 +3997,38 @@ pub fn probe_native_assignment_value(
     answer.ok_or_else(|| format!("assignment-value probe does not admit {language:?}"))
 }
 
+/// Prepare the deferred per-file resolution for `language`'s family before a
+/// native probe reads persisted interiors, mapping cancellation and
+/// unavailability to the probe's typed outcomes.
+#[cfg(any(test, feature = "test-support"))]
+fn ensure_probe_resolution<T>(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
+    language: crate::analyzer::Language,
+    cancellation: &CancellationToken,
+) -> Result<Option<BoundedResolution<T>>, String> {
+    let languages =
+        crate::analyzer::language_family::DiagnosticLanguageFamily::of_language(language)
+            .map_or(&[][..], |family| family.languages());
+    match analyzer
+        .ensure_resolution_for_languages_for_tool(languages, cancellation, cancellation)
+        .map_err(|error| error.to_string())?
+    {
+        crate::analyzer::ResolutionEnsureOutcome::Ready(_) => Ok(None),
+        crate::analyzer::ResolutionEnsureOutcome::Cancelled => {
+            Ok(Some(BoundedResolution::Cancelled {
+                work: Default::default(),
+            }))
+        }
+        crate::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        | crate::analyzer::ResolutionEnsureOutcome::StillPreparing { .. } => {
+            Ok(Some(BoundedResolution::Unavailable {
+                reason: "resolution_not_prepared",
+                work: Default::default(),
+            }))
+        }
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 fn with_native_probe<T>(
     analyzer: &dyn crate::analyzer::IAnalyzer,
@@ -3786,8 +4039,8 @@ fn with_native_probe<T>(
     resolve: impl FnOnce(
         &'static dyn crate::analyzer::languages::StructuralReceiverResolver,
         BoundedReceiverQuery<'_>,
-    ) -> T,
-) -> Result<T, String> {
+    ) -> BoundedResolution<T>,
+) -> Result<BoundedResolution<T>, String> {
     let language = crate::analyzer::common::language_for_file(&request.file);
     let support =
         crate::analyzer::languages::language_support_for_hook(language, "native_rollout_points");
@@ -3801,6 +4054,9 @@ fn with_native_probe<T>(
     else {
         return Err(format!("native rollout probe does not admit {language:?}"));
     };
+    if let Some(outcome) = ensure_probe_resolution(analyzer, language, cancellation)? {
+        return Ok(outcome);
+    }
     let tree = crate::analyzer::usages::get_definition::parse_tree_for_language(
         &request.file,
         language,
@@ -3920,9 +4176,417 @@ pub fn project_named_definition_reason(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn open_native_point_operation_for_test<'a>(
+    inner: &'a TreeSitterAnalyzerCore,
+    cancellation: &CancellationToken,
+) -> brokk_bifrost_store_api::error::Result<
+    brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome<'a, 'a>,
+>{
+    open_native_point_operation_with_input_for_test(inner, cancellation, |input| input)
+}
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn open_native_point_operation_with_services_for_test<'a>(
+    inner: &'a TreeSitterAnalyzerCore,
+    services: &'a dyn crate::analyzer::store::resolution_operation::SelectedAnalyzerServices,
+    cancellation: &CancellationToken,
+) -> brokk_bifrost_store_api::error::Result<
+    brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome<'a, 'a>,
+>{
+    open_native_point_operation_with_input_for_test(inner, cancellation, |input| {
+        input.with_analyzer(services)
+    })
+}
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn open_native_point_operation_with_input_for_test<'a>(
+    inner: &'a TreeSitterAnalyzerCore,
+    cancellation: &CancellationToken,
+    prepare_input: impl for<'selection> FnOnce(
+        SelectedResolutionOperationInput<'a, 'selection>,
+    ) -> SelectedResolutionOperationInput<'a, 'selection>,
+) -> brokk_bifrost_store_api::error::Result<
+    brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome<'a, 'a>,
+>{
+    #[cfg(any(test, feature = "test-support"))]
+    NATIVE_POINT_OPERATION_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+    let language = inner.adapter().language();
+    let (snapshots, languages) = native_point_operation_inputs(inner)?;
+    if !languages
+        .iter()
+        .any(|selected| selected.semantic_language() == language)
+    {
+        return Ok(brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Unavailable(
+            brokk_bifrost_store_api::selection::SelectedResolutionUnavailable::MissingWorkspaceSnapshot {
+                storage_language: language.config_label().to_owned(),
+            },
+        ));
+    }
+    let (masks, content_mounts) = match inner
+        .selected_resolution_overlay_inputs(snapshots.as_ref(), cancellation)?
+    {
+        SelectedResolutionOverlayInputsOutcome::Ready {
+            masks,
+            content_mounts,
+        } => (masks, content_mounts),
+        SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
+            return Ok(brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Unavailable(reason));
+        }
+        SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
+            return Ok(brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Stale(reason));
+        }
+        SelectedResolutionOverlayInputsOutcome::Cancelled => {
+            return Ok(brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Cancelled);
+        }
+    };
+    let input = with_request_hierarchy_crosswalks(
+        inner,
+        SelectedResolutionOperationInput::new(
+            inner.project(),
+            inner.workspace_id(),
+            snapshots.as_ref(),
+            &languages,
+            &masks,
+        )
+        .with_content_mounts(content_mounts),
+    );
+    let input = with_selected_binary_operation_provider(input, &languages);
+    crate::analyzer::store::concrete_store_for_test(inner.analyzer_store().as_ref())
+        .open_selected_resolution_operation(prepare_input(input), cancellation)
+}
+
 #[cfg(test)]
 mod assignment_value_tests {
     use super::*;
+
+    // Counter sites are process-global. Run exact delta assertions in a child
+    // process, as the SQL profiling counter tests do, so other tests cannot
+    // increment the same site concurrently.
+    fn isolated_counter_test(name: &str) -> bool {
+        const CHILD: &str = "BIFROST_18694_COUNTER_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{name}")])
+            .env(CHILD, "1")
+            .env("BIFROST_COUNTERS", "1")
+            .env("BIFROST_SQL_PROFILE", "18694-counter-test")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "counter child failed: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "counter child must execute its exact test: {output:?}"
+        );
+        false
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18694: native selected binding budget stops were dropped before dispatch"
+    )]
+    fn selected_native_binding_stops_refuse_reuse() {
+        use crate::analyzer::capture_query_reads;
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            ResolutionSiteId, ResolutionSiteKind,
+        };
+        use brokk_bifrost_resolution_api::resolution::{
+            FactReferenceSiteMetadata, QueryObligations,
+        };
+        let analyzer = crate::analyzer::multi_analyzer::MultiAnalyzer::default();
+        let site = crate::analyzer::usages::reference_site::ResolvedReferenceSite {
+            path: "x.py".into(),
+            text: "f".into(),
+            range: crate::analyzer::Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 0,
+                end_line: 0,
+            },
+            focus_start_byte: 0,
+            focus_end_byte: 1,
+        };
+        let semantic = SemanticId::for_test("binding stop");
+        for (reason, expected) in [
+            (
+                ResolutionIncompleteReason::ReceiverBudgetExhausted(semantic),
+                true,
+            ),
+            (
+                ResolutionIncompleteReason::TimeBudgetExceeded(semantic),
+                true,
+            ),
+            (
+                ResolutionIncompleteReason::CyclicPrefixDependency(semantic),
+                true,
+            ),
+            (
+                ResolutionIncompleteReason::UnsupportedSemantic(semantic),
+                false,
+            ),
+        ] {
+            for projectable in [true, false] {
+                let metadata = FactReferenceSiteMetadata::new(
+                    ResolutionSiteId::new(1),
+                    ResolutionNamespace::Value,
+                    ResolutionSiteKind::ValueReference,
+                    0,
+                    1,
+                    true,
+                    None,
+                    None,
+                );
+                let answer = FactResolutionAnswer::from_selected_summary_binding(
+                    metadata,
+                    Vec::new(),
+                    ResolutionCompletion::incomplete([reason]),
+                );
+                let selected = SelectedNativeReferenceUnits {
+                    java_qualified_super_proven: false,
+                    java_inherited_external_member: None,
+                    query_obligations: QueryObligations::empty(),
+                    answer,
+                    argument_binding: None,
+                    argument_reason_digests: Vec::new(),
+                    call_binding_reason_digests: Vec::new(),
+                    constructor_hierarchy_reason_digests: Vec::new(),
+                    static_type_qualifier_reason_digests: Vec::new(),
+                    obscuring_name_reason_digests: Vec::new(),
+                    definitions: if projectable {
+                        SelectedNativeDefinitions::Ready(Vec::new())
+                    } else {
+                        SelectedNativeDefinitions::Unavailable
+                    },
+                    external_members: Vec::new(),
+                    model_member_selection: None,
+                    direct_target: None,
+                    named_argument: None,
+                    predeclared_symbol: false,
+                    callable_applicability_candidates: Vec::new(),
+                    member_contexts: Vec::new(),
+                    trace_provenance: Default::default(),
+                    declared_visibilities: Vec::new(),
+                    absent_member_owners: Vec::new(),
+                    named_reasons: Vec::new(),
+                    diagnostic_identities: Vec::new(),
+                    explicit_import_boundary: None,
+                };
+                let execution =
+                    std::sync::Arc::new(crate::analyzer::EvaluationExecution::default());
+                let _execution = execution.install();
+                let (outcome, reads) = capture_query_reads(&analyzer, || {
+                    adapt_definition_answer(&analyzer, &site, Language::Python, selected)
+                });
+                assert_eq!(!execution.verdict().is_content(), expected, "{outcome:?}");
+                assert_eq!(
+                    outcome.status,
+                    if projectable {
+                        DefinitionLookupStatus::Incomplete
+                    } else {
+                        DefinitionLookupStatus::Unavailable
+                    }
+                );
+                assert_eq!(reads.publishable_keys().is_none(), expected, "{reads:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18694: selected native type projection discarded a binding stop"
+    )]
+    fn selected_native_type_binding_stops_refuse_reuse() {
+        use crate::analyzer::{EvaluationExecution, capture_query_reads};
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            ResolutionSiteId, ResolutionSiteKind,
+        };
+        use brokk_bifrost_resolution_api::resolution::FactReferenceSiteMetadata;
+        let analyzer = crate::analyzer::multi_analyzer::MultiAnalyzer::default();
+        let site = crate::analyzer::usages::reference_site::ResolvedReferenceSite {
+            path: "x.py".into(),
+            text: "f".into(),
+            range: crate::analyzer::Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 0,
+                end_line: 0,
+            },
+            focus_start_byte: 0,
+            focus_end_byte: 1,
+        };
+        let semantic = SemanticId::for_test("type binding stop");
+        for (reason, stopped) in [
+            (
+                ResolutionIncompleteReason::ReceiverBudgetExhausted(semantic),
+                true,
+            ),
+            (
+                ResolutionIncompleteReason::UnsupportedSemantic(semantic),
+                false,
+            ),
+        ] {
+            let metadata = FactReferenceSiteMetadata::new(
+                ResolutionSiteId::new(1),
+                ResolutionNamespace::Value,
+                ResolutionSiteKind::ValueReference,
+                0,
+                1,
+                true,
+                None,
+                None,
+            );
+            let selected = SelectedNativeReferenceTypes {
+                diagnostic_identities: Vec::new(),
+                named_reasons: Vec::new(),
+                answer: FactResolutionAnswer::from_selected_summary_binding(
+                    metadata,
+                    Vec::new(),
+                    ResolutionCompletion::incomplete([reason]),
+                ),
+                value_types: SelectedNativeTypes::Unavailable,
+                query_result_slot: None,
+                direct_target: None,
+            };
+            let execution = std::sync::Arc::new(EvaluationExecution::default());
+            let _execution = execution.install();
+            let (outcome, receipt) = capture_query_reads(&analyzer, || {
+                adapt_type_answer(&analyzer, &site, Language::Python, selected)
+            });
+            assert_eq!(
+                outcome.status,
+                TypeLookupStatus::Unavailable,
+                "projection gap must be exercised"
+            );
+            assert_eq!(!execution.verdict().is_content(), stopped);
+            assert_eq!(receipt.publishable_keys().is_none(), stopped);
+        }
+    }
+
+    #[test]
+    fn selected_binding_join_accepts_only_typed_execution_evidence() {
+        use crate::analyzer::capture_query_reads;
+        use crate::analyzer::read_ledger::DerivationExecutionCause;
+        use crate::analyzer::usages::get_definition::DefinitionLookupReason;
+        let analyzer = crate::analyzer::multi_analyzer::MultiAnalyzer::default();
+        let semantic = SemanticId::for_test("selected binding");
+        for (reasons, stopped) in [
+            (
+                vec![DefinitionLookupReason::Execution(
+                    DerivationExecutionCause::Budget,
+                )],
+                true,
+            ),
+            (
+                vec![DefinitionLookupReason::QueryRead {
+                    semantic,
+                    cause: crate::analyzer::i_analyzer::QueryReadIncomplete::Cancelled,
+                }],
+                true,
+            ),
+            (
+                vec![DefinitionLookupReason::MacroFragmentNoNamespace],
+                false,
+            ),
+        ] {
+            let (_, receipt) = capture_query_reads(&analyzer, || {
+                join_selected_binding_stop(&analyzer, &ResolutionCompletion::Complete, &reasons);
+            });
+            assert_eq!(receipt.publishable_keys().is_none(), stopped);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18694: cyclic binding stops were treated as reusable content"
+    )]
+    fn cyclic_prefix_binding_stops_refuse_reuse() {
+        use crate::analyzer::{EvaluationExecution, capture_query_reads};
+        let analyzer = crate::analyzer::multi_analyzer::MultiAnalyzer::default();
+        let semantic = SemanticId::for_test("cycle");
+        let execution = std::sync::Arc::new(EvaluationExecution::default());
+        let _execution = execution.install();
+        let (_, receipt) = capture_query_reads(&analyzer, || {
+            join_selected_binding_stop(
+                &analyzer,
+                &ResolutionCompletion::incomplete([
+                    ResolutionIncompleteReason::CyclicPrefixDependency(semantic),
+                ]),
+                &[],
+            );
+        });
+        assert!(!execution.verdict().is_content());
+        assert!(receipt.publishable_keys().is_none());
+    }
+
+    #[test]
+    fn selected_binding_join_counter_counts_only_joined_stops() {
+        if !isolated_counter_test("selected_binding_join_counter_counts_only_joined_stops") {
+            return;
+        }
+        let analyzer = crate::analyzer::multi_analyzer::MultiAnalyzer::default();
+        let name = "selected_binding_stop.joined";
+        let before = brokk_bifrost_core::profiling::counters_snapshot()
+            .expect("child enables counters")
+            .get(name)
+            .copied()
+            .unwrap_or(0);
+        let semantic = SemanticId::for_test("counter");
+        for reason in [
+            ResolutionIncompleteReason::UnsupportedSemantic(semantic),
+            ResolutionIncompleteReason::CyclicPrefixDependency(semantic),
+            ResolutionIncompleteReason::ReceiverBudgetExhausted(semantic),
+        ] {
+            join_selected_binding_stop(&analyzer, &ResolutionCompletion::incomplete([reason]), &[]);
+        }
+        let after = brokk_bifrost_core::profiling::counters_snapshot().unwrap();
+        assert_eq!(after.get(name).copied(), Some(before + 2));
+    }
+
+    #[test]
+    fn native_open_failure_vocabulary() {
+        use brokk_bifrost_store_api::error::StoreError;
+        use brokk_bifrost_store_api::selection::{
+            SelectedResolutionStale, SelectedResolutionUnavailable,
+        };
+
+        let cases: [(NativePointOpen<()>, Option<&str>); 5] = [
+            (
+                NativePointOpen::unavailable(&SelectedResolutionUnavailable::NestedRustOperation),
+                Some("native_unavailable"),
+            ),
+            (
+                NativePointOpen::stale(&SelectedResolutionStale::MountInventoryChanged),
+                Some("native_stale"),
+            ),
+            (
+                NativePointOpen::store_error(&StoreError::stale_resolution("stale")),
+                Some("native_stale"),
+            ),
+            (
+                NativePointOpen::store_error(&StoreError::new("error")),
+                Some("native_store_error"),
+            ),
+            (
+                native_operation_outcome(SelectedResolutionOperationOutcome::Cancelled(
+                    ResolutionCompletion::Complete,
+                )),
+                None,
+            ),
+        ];
+        for (outcome, expected) in cases {
+            match (outcome, expected) {
+                (NativePointOpen::Unavailable { kind, .. }, Some(expected)) => {
+                    assert_eq!(kind, expected)
+                }
+                (NativePointOpen::Cancelled, None) => {}
+                _ => panic!("unexpected native point outcome"),
+            }
+        }
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

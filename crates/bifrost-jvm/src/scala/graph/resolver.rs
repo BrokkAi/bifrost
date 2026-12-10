@@ -65,8 +65,12 @@ impl TargetSpec {
                 owner_fq_name: Some(scala_normalized_fq_name(&target.fq_name())),
                 owner_name: Some(owner_name),
                 arity: None,
-                callable_alternatives: Arc::new(Vec::new()),
-                family_callable_alternatives: Arc::new(Vec::new()),
+                callable_alternatives: Arc::new(
+                    brokk_bifrost_core::retention_budget::Accounted::uncharged(Vec::new()),
+                ),
+                family_callable_alternatives: Arc::new(
+                    brokk_bifrost_core::retention_budget::Accounted::uncharged(Vec::new()),
+                ),
                 is_extension_method: false,
                 accepts_field_implementation: false,
                 is_object_type,
@@ -81,10 +85,12 @@ impl TargetSpec {
         let callable_alternatives = if !target.is_field() && target.is_function() {
             types.effective_callable_alternatives_for(scala, token, target)
         } else {
-            Arc::new(Vec::new())
+            Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                Vec::new(),
+            ))
         };
         let family_callable_alternatives = if !target.is_field() && target.is_function() {
-            let mut alternatives = callable_alternatives.as_ref().clone();
+            let mut alternatives = (**callable_alternatives).clone();
             for sibling in types.definitions_by_fqn(&target.fq_name()) {
                 if sibling.is_function()
                     && sibling != *target
@@ -98,9 +104,13 @@ impl TargetSpec {
                     );
                 }
             }
-            Arc::new(alternatives)
+            Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                alternatives,
+            ))
         } else {
-            Arc::new(Vec::new())
+            Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                Vec::new(),
+            ))
         };
         let has_constructor_role = callable_alternatives.iter().any(|alternative| {
             matches!(
@@ -594,11 +604,8 @@ pub fn preferred_scala_type<'a>(
 }
 
 fn scala_simple_type_name(type_text: &str) -> Option<&str> {
-    let base = type_text
-        .trim()
-        .split(['[', '(', '{', ' ', '<'])
-        .next()?
-        .trim();
+    let base =
+        crate::scala::scala_type_text_head(type_text.trim(), &['[', '(', '{', ' ', '<']).trim();
     if base.is_empty() {
         return None;
     }
@@ -689,4 +696,30 @@ pub fn scala_display_name(unit: &CodeUnit) -> String {
     crate::scala::scala_short_name_terminal_segment(unit.short_name())
         .trim_end_matches('$')
         .to_string()
+}
+
+#[cfg(test)]
+mod backtick_type_name_tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#7026: a backtick type name was cut at its space")]
+    fn scala_backtick_type_last_segments() {
+        for (input, expected) in [
+            ("`A B`", "`A B`"),
+            ("pkg.`A B`", "`A B`"),
+            ("pkg.`A.B`", "`A.B`"),
+            ("`A B`[Int]", "`A B`"),
+            ("`A B` with `C D`", "`A B`"),
+            ("`A B", "`A B"),
+            ("Foo", "Foo"),
+            ("pkg.Foo[Bar]", "Foo"),
+            ("Foo[Bar] with Baz", "Foo"),
+            ("`α β`", "`α β`"),
+        ] {
+            assert_eq!(
+                super::scala_simple_type_name(input),
+                Some(expected),
+                "{input}"
+            );
+        }
+    }
 }

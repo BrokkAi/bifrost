@@ -47,20 +47,29 @@ failure, and interrupted writers leave an unusable candidate. Readers select
 only committed facts marked complete in the active analysis generation.
 
 For Rust, the lowered semantic IR and each procedure's partial flows are
-content facts as well. The first parse writes them in the blob's transaction
-under a publication head and a semantic producer epoch. They depend on nothing
-outside the file. A later resolution or semantic IR producer upgrade replaces
-only its derived products, preserving healthy canonical source facts and their
-publication identity. A blob without a current publication is reparsed by the
-startup reconcile. Until then, and for unsaved overlays, the artifact is
-lowered on demand in memory, and that lowering writes no rows. The
-byte-capped semantic artifact cache holds complete artifacts of both kinds:
-decoded from rows or lowered on demand. If an actual source decoder detects
-corruption, it withdraws only the exact publication it read. A concurrent newer
-repair survives that withdrawal, and ordinary synchronization repairs missing
-or withdrawn source. The [Dataflow
-Engine](../dataflow-engine/#composed-taint-over-stored-partial-flows) chapter
-describes what the rows contain and how taint queries compose them.
+content facts as well, but they are persisted on demand (#16114). A cold parse
+writes canonical source facts and the resolution bundle only; navigation,
+symbol, usage, and LSP reads never lower or publish semantic IR. The first
+semantic consumer of a language (policy evaluation, `explain_policy`, a flow
+query, or a semantic `query_code` step) ensures IR for every analyzed file it
+evaluates before opening its read snapshot. A build-phase publisher lowers the
+missing blobs outside the cross-process build lock and commits each bounded
+batch under a publication head and a semantic producer epoch. A blob without a
+current canonical publication is reparsed by the startup reconcile, and until a
+current semantic publication exists the artifact can still be lowered on demand
+from the selected source in memory without writing rows. A later resolution
+producer upgrade replaces only its derived products, preserving healthy
+canonical source facts and their publication identity; the shared blob payload
+cost keeps any already-persisted IR bytes through that replacement. An IR
+producer upgrade moves the active epoch, so older heads stop validating and
+cache collection reclaims their rows and payload charges. The byte-capped
+semantic artifact cache holds complete artifacts of both kinds: decoded from
+rows or lowered on demand. If an actual source decoder detects corruption, it
+withdraws only the exact publication it read. A concurrent newer repair survives
+that withdrawal, and ordinary synchronization repairs missing or withdrawn
+source. The
+[Dataflow Engine](../dataflow-engine/#composed-taint-over-stored-partial-flows)
+chapter describes what the rows contain and how taint queries compose them.
 
 ### Revisioned workspace projections
 
@@ -94,6 +103,13 @@ per-manifest facts, completeness, logical input identities and references to
 selected local configuration snapshots; it does not retain external TOML or
 home paths. Parsed configuration documents remain request-local.
 
+Rust standard-root certificates describe a build as configured by recorded
+inputs, with Cargo invoked at the workspace root or a member-package directory.
+Other invocation directories, member configurations excluded by the selection's
+ignore rules, and uncaptured command-line configuration or environment overrides
+are outside this certificate. Root configuration is also point-read when ignored;
+ancestor and Cargo-home settings cause a gap when they cannot be modeled.
+
 Cargo interpretation, including cfg, source replacement, build targets and
 stdlib build mode, consumes this acquired input set. Its digest binds derived
 dependency evidence and crate reconciliation. External input receipts are
@@ -123,9 +139,41 @@ the content facts remain reusable by later scoped or whole-workspace builds.
 Scoped builds use the same cache-location resolution and build lock as normal
 persisted builds, including both cache-directory overrides.
 
-Unsaved buffers participate as snapshot-specific content. Their bytes enter the
-request's content identity and remain separate from the committed disk version
-at the same path.
+Ordinary tree-backed branching also gets its own workspace projection. The
+branch operation calls `seed_workspace` to copy the selected source revisions
+and their selected inputs, including overlays, into a fresh session workspace.
+It requires a shared host external context, validates source completeness and
+producer epochs, and refuses to seed when the source is stale, retiring, or
+otherwise unsafe to copy. `publish_workspace_heads` first publishes the seeded
+heads. The incremental build reads those heads in the destination workspace
+and applies the branch's changes as deltas. The source revision stays pinned during the
+copy and the returned destination pin protects the seeded revisions through
+publication. The branch opener checks cancellation before queueing the seed.
+The writer checks the token again and installs a SQLite progress handler during
+the copy. Cancellation ends the operation. An ineligible seed falls back to
+a cold build.
+
+The published heads are owned by an `Arc<SessionHeadLease>` shared by the
+pinned view and its retained owners. When the last owner drops the lease calls
+`clear_workspace_heads`; revision rows remain for lease-aware collection. Each
+reader's temporary SQL views select the workspace and revision it serves. This
+branching path uses one destination workspace owner for its projection; it does
+not compose a parent owner and a child owner through two-owner masked SQL views.
+Resolver overlay masks remain valid for their narrower selected-mount use.
+
+On the full Bifrost tree at `129d9d5d476e`, two concurrent five-file
+Rust branches seeded 44,124 explicitly workspace-owned rows each in 4.00 s
+and 7.66 s. The delta builds spent 3,163.71 s and 6,114.90 s inside
+`build_filtered`, including lock acquisition. A monotonic timer around the
+acquired `AnalyzerCacheBuildLock` measured holds of 3,159.92 s and 2,951.32 s.
+The second build waited 3,159.94 s to enter the critical section. These holds
+justify separating workspace-local build work from database-wide exclusion.
+Any narrower lock must still coordinate the shared writer, publication and GC.
+The benchmark measured contention under the existing lock; it did not measure
+the speedup of a different locking strategy.
+
+Saved edits enter the tree through `SavedDiskCapture`. A synthetic edit
+becomes visible when the caller supplies its bytes or blob to the tree builder.
 
 ### Complete, bounded derived values
 
@@ -182,6 +230,19 @@ Caller-held allocations remain accounted until their last holder releases
 them. Request working memory and allocator overhead remain separate from the
 retained-allocation allowance.
 
+Rust, Go, JS/TS, C#, Python, PHP, Ruby, C++ and JVM delegates charge their
+retained state to one analyzer budget. Four content-pure caches can share
+backing across views with that budget owner: Rust lexical analysis
+(`RustLexicalCaches`), parsed Go trees (`GoTreeCache`), the JVM external
+index memo and the C# external declaration indexes (`SharedExternalIndexes`).
+Workspace-dependent answers still require the selecting view's authority.
+
+M6 uses **configured 4 GiB (current master default is 1 GiB pending #16293)**.
+This default applies to ordinary `AnalyzerConfig`. In hosted-resident mode,
+`SearchToolsService` already selects 4 GiB.
+Process RSS also includes the libgit2 cache (256 MiB), SQLite temporary and
+page caches, request working memory and allocator overhead (#16758).
+
 #### Retained site presentation
 
 Call-site presentation admits its new text, decoded values and demand bookkeeping
@@ -228,7 +289,7 @@ transaction.
 Some states cannot be recorded. These are a head with no row digest (written
 before the digest existed), a head that is not complete (building, failed or
 cancelled), a decode or store error, and a selection that is unavailable,
-drifted or comes from an unsaved overlay. Each of them refuses reuse. None of
+drifted or lacks a matching persisted blob selection. Each of them refuses reuse. None of
 them is ever recorded as "no head", because that answer would let a later
 publication go unnoticed.
 
@@ -259,8 +320,23 @@ Several version-like values protect different boundaries:
 | Store schema version | The relational layout or migration contract changes | Opens its own versioned store; collection chooses at most one other by most recent use and removes it after two weeks unused; a busy store waits for later collection |
 | Language epoch | Grammar, extraction queries, or language-specific persisted semantics change | Rotates that language's active generation so incompatible rows become invisible |
 | Workspace revision | The live path-to-content or workspace projection changes | Selects a new immutable live view without invalidating reusable content elsewhere |
-| Content identity | File bytes or an unsaved overlay change | Invalidates products that depend on that content |
+| Content identity | The selected source bytes change, including through a synthetic tree edit | Invalidates products that depend on that content |
 | Representation version | A derived artifact or graph encoding changes | Prevents an old in-memory representation from satisfying the new contract |
+
+Migration 0574 for Rust frontier reader sets is a breaking, additive O(1)
+schema change. It adds shared reader-set, reader-reference, and footprint
+tables without rebuilding tables or copying old rows. The v5 producer domain
+makes legacy v4 frontier evidence miss fail closed; old reader and footprint
+rows remain available for replacement, workspace teardown, and cascading
+cleanup. A populated-store upgrade check verifies those rows are preserved and
+the new tables begin empty. A fresh store creates the 0125 baseline, then
+applies the ordered post-baseline chain including 0574 before use; the checked
+in `current-schema.sql` represents the resulting schema.
+
+GC protects referenced reader sets. It first clears the digest of each
+unreferenced set so publishers can no longer find it, then drains its footprint
+rows in bounded batches and deletes the empty set. A reader cannot reference a
+retired set, and an in-use set is not eligible for retirement.
 
 A language epoch is a stable fingerprint of the parser grammar, extraction
 queries, and an explicit language-specific semantic salt. Rotation follows a
@@ -268,10 +344,28 @@ change to persisted meaning, even when the database columns are unchanged; a
 release number by itself is not a rotation trigger.
 
 Workspace content identity combines normalized relative paths and their content
-identities, the relevant language epochs, analyzer configuration, and overlays.
-Absolute checkout paths and process-local generation numbers are excluded.
+identities, the relevant language epochs and analyzer configuration. Absolute
+checkout paths and process-local generation numbers are excluded.
 Byte-equivalent checkouts can then match, and each language can rotate
 independently. When Bifrost cannot establish the required identity, it rebuilds.
+
+The Phase 2b cache cutover uses content identity for reuse across snapshot
+updates while keeping each workspace's selected projection separate. The
+identity includes the analyzer configuration fingerprint and the language
+epoch as well as the selected source contents. Host-provided configuration
+documents are captured or revalidated as inputs, and products that consume
+them bind to their contents. Host paths and other location-only details do not
+become cache identity. Source freshness is checked at admission and before a
+result can be treated as current. A freshness failure leaves the request
+incomplete instead of certifying a stale value.
+
+Manual updates bind one enumerated file listing to the request when it opens.
+Nested scopes and workers use that same listing even if a later update
+publishes another generation; if the update did not provide a valid listing,
+the consumer walks the project rather than treating absence as an empty
+workspace. Requests with different configuration or workspace selection keep
+separate projections even when they share content-addressed facts. Cancellation
+or incomplete discovery prevents publication of a reusable complete result.
 
 ## Read and build concurrency
 
@@ -323,7 +417,7 @@ Every reusable value has a dependency-complete key. Depending on its layer, that
 key can include:
 
 - workspace content identity and selected store generations;
-- disk or overlay content identity;
+- the content identity of the selected file, including a captured or synthetic tree blob;
 - language, dialect, and adapter semantics version;
 - analyzer and resolver configuration;
 - semantic-model or dependency fingerprints;
@@ -382,6 +476,13 @@ no committed revision represents. Retained revision roots are read inside the
 deletion transaction so revisions published during the repository walk remain
 protected. Collection is best effort and throttled. Failure to reclaim space
 must preserve every live fact set and leave incomplete candidates unpublished.
+A session head lease clears its workspace heads when the final owner releases
+the pinned view. Collection Stage 0 marks candidate revisions, commits that
+mark, rescans live revision leases, and clears the mark for any newly leased
+revision before retiring the remainder. Later, Stage 3 drains fully retired,
+headless workspace projections in bounded windows once their projection fences are gone. The revision lease protocol
+and the mark/rescan ordering prevent a reader that raced collection from losing
+the rows it selected.
 A collection a workspace build has scheduled belongs to that workspace: it
 runs to completion, and closing the workspace waits for it, so no maintenance
 write follows a close and a short-lived session still advances the cadence.
@@ -434,3 +535,7 @@ worktrees can share compatible content facts. Non-Git or ephemeral
 analysis can use a temporary store. Cache-root overrides, filesystem
 permissions, relocation, and deletion are operational contracts; see
 [Data Boundaries and Local Analysis](/data-boundaries/) for user-facing details.
+`FilesystemProject` remains an ingestion path for live directory-backed
+workspaces. Retire that ingestion only after `bifrost serve`, `bifrost-service`,
+and `mj-lsp` have all cut over to the pinned tree-view path; the existence of
+seeded branching does not itself complete those service migrations.

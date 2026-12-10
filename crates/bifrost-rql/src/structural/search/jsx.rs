@@ -298,7 +298,7 @@ fn push_incomplete(
 ) {
     if diagnostics.iter().any(|diagnostic| {
         diagnostic.code == CodeQueryDiagnosticCode::JsxProjectionIncomplete
-            && diagnostic.message == message
+            && diagnostic.message.as_str() == message
     }) {
         return;
     }
@@ -306,7 +306,7 @@ fn push_incomplete(
         CodeQueryDiagnosticCode::JsxProjectionIncomplete,
         brokk_bifrost_rql::Incompleteness::Content,
         language.config_label(),
-        message.to_string(),
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(message),
         Vec::new(),
     ));
 }

@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use brokk_bifrost_analysis::analyzer::languages::language_support;
 use brokk_bifrost_analysis::analyzer::semantic_model::{
-    FamilyOpen, SemanticModelCallableKey, SemanticModelCompleteness, SemanticModelNamespace,
-    SemanticModelOverlay, SemanticModelOverlayDisposition, SemanticModelOverlayMatch,
-    SemanticModelProvenance, SemanticModelSymbol, SemanticModelSymbolKind, symbol_retained_bytes,
+    ActiveSemanticModelSnapshot, FamilyOpen, SemanticModelCallableKey, SemanticModelCompleteness,
+    SemanticModelNamespace, SemanticModelOverlay, SemanticModelOverlayDisposition,
+    SemanticModelOverlayMatch, SemanticModelProvenance, SemanticModelSymbol,
+    SemanticModelSymbolKind, symbol_retained_bytes,
 };
 use brokk_bifrost_analysis::analyzer::usages::effects::modeled_procedure_key_for_unit;
 use brokk_bifrost_analysis::analyzer::{
@@ -23,10 +24,10 @@ use brokk_bifrost_analysis::analyzer::{
 use brokk_bifrost_analysis::retention_budget::{BudgetRegion, RetainedBytes, RetentionBudget};
 use brokk_bifrost_core::analyzer::model::{LanguageDialect, semantic_pack_realm};
 use brokk_bifrost_core::analyzer::project::analyzer_input_epoch;
-use brokk_bifrost_rql::query::{CodeQueryPlan, SetOperator, plan_code_languages};
-use brokk_bifrost_rql::{
-    CallIdentity, CodeQuery, CodeQueryPlanSource, InstantiatedType, QueryStep,
+use brokk_bifrost_rql_api::query::{
+    CallIdentity, CodeQuery, CodeQueryPlan, CodeQueryPlanSource, InstantiatedType, QueryStep,
     ResolvedCallIdentity, ResolvedCallIdentityKind, ResolvedCallProof, ResolvedCallReceiverType,
+    SetOperator, plan_code_languages,
 };
 
 use super::definition::*;
@@ -468,18 +469,33 @@ enum ResolvedLocatorIdentity {
         root: CodeUnit,
     },
     ActiveSemanticModel {
+        callable_name: Option<String>,
         identity: String,
         provenance: Box<SemanticModelProvenance>,
     },
     /// The known members of a callable overload family that no active model
     /// certifies complete (#10761).
     PossibleSemanticModel {
+        callable_name: Option<String>,
         identity: String,
         provenance: Box<SemanticModelProvenance>,
     },
 }
 
 impl ResolvedLocatorIdentity {
+    fn callable_name(&self) -> Option<String> {
+        match self {
+            Self::Workspace { root, .. }
+                if root.source().language() == Language::Rust && !root.identifier().is_empty() =>
+            {
+                Some(root.identifier().to_owned())
+            }
+            Self::ActiveSemanticModel { callable_name, .. }
+            | Self::PossibleSemanticModel { callable_name, .. } => callable_name.clone(),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> ResolvedPolicyLocatorKind {
         match self {
             Self::Workspace { .. } => ResolvedPolicyLocatorKind::WorkspaceDeclaration,
@@ -827,15 +843,16 @@ pub(super) fn resolve_query_locators(
     // so `resolved_locators` ordering and `policy_hash` stay identical to master,
     // while computing each plan's step-reachable languages bottom-up via
     // `plan_source_output_code_languages`.
-    let mut pending = vec![&mut query.plan];
-    while let Some(plan) = pending.pop() {
+    let effective_plan = query.plan.with_intrinsic_language_scopes().into_owned();
+    let mut pending = vec![(&mut query.plan, &effective_plan)];
+    while let Some((plan, effective)) = pending.pop() {
         // Inertness checks whether the plan's own seeds can select any file in
         // the workspace; lookup scope tracks the languages whose rows can
         // actually reach each step, widening conservatively across traversals
         // that can cross file or language boundaries (e.g. Python -> C#
         // `occurrence-target`).
-        let inert_languages = plan_code_languages(plan);
-        let mut step_languages = plan_source_output_code_languages(&plan.source);
+        let inert_languages = plan_code_languages(effective);
+        let mut step_languages = plan_source_output_code_languages(&effective.source);
         if let CodeQueryPlanSource::Seed(seed) = &mut plan.source {
             let scope = LocatorLanguageScope {
                 lookup: &step_languages,
@@ -844,6 +861,7 @@ pub(super) fn resolve_query_locators(
             for pattern in std::iter::once(&mut seed.root)
                 .chain(seed.inside.iter_mut())
                 .chain(seed.inside_decl.iter_mut())
+                .chain(seed.inside_iteration.iter_mut())
                 .chain(seed.not_inside.iter_mut())
             {
                 pattern.visit_qualifying_types_mut(&mut |ty| {
@@ -851,7 +869,10 @@ pub(super) fn resolve_query_locators(
                 })?;
             }
         }
-        pending.extend(plan.source.child_plans_mut());
+        let authored_children = plan.source.child_plans_mut();
+        let effective_children = effective.source.child_plans();
+        assert_eq!(authored_children.len(), effective_children.len());
+        pending.extend(authored_children.into_iter().zip(effective_children));
         for step in &mut plan.steps {
             if step_may_change_language(step) {
                 step_languages = Language::ANALYZABLE.to_vec();
@@ -877,6 +898,78 @@ pub(super) fn resolve_query_locators(
                             resolve_query_type(ty, locators, scope, resolved_locators)
                         })?;
                         enclosing.canonical = enclosing.pattern.to_canonical_json();
+                    }
+                }
+                QueryStep::ExactExternalCallee(Some(identity)) => {
+                    let rust_std = match identity {
+                        CallIdentity::Qualified { value, .. } => {
+                            scope.lookup.contains(&Language::Rust)
+                                && brokk_bifrost_analysis::analyzer::semantic_model::rust_qualified_path::RustQualifiedPath::parse(value)
+                                    .is_some_and(|path| matches!(path.root(), "std" | "core" | "alloc"))
+                        }
+                        _ => false,
+                    };
+                    {
+                        let result = resolve_query_identity(
+                            identity,
+                            ResolvedCallProof::Exact,
+                            LocatorRole::Callable,
+                            ReceiverTypeConstraintKind::Exact,
+                            locators,
+                            scope,
+                            resolved_locators,
+                        );
+                        if let Err(error) = result
+                            && !rust_std
+                        {
+                            // An active facade may carry the only available path
+                            // to the target. Its defining model need not itself be
+                            // active, so a missing direct locator is not absence.
+                            let facade_may_supply_target = scope.lookup.contains(&Language::Rust)
+                                && matches!(
+                                    error.diagnostic.code,
+                                    "qualified-call-locator-zero"
+                                        | "qualified-call-locator-inactive-model"
+                                        | "qualified-call-locator-partial"
+                                        | "qualified-call-locator-incomplete"
+                                )
+                                && locators.analyzer()
+                                    .and_then(|analyzer| analyzer.semantic_model_overlay_read().published())
+                                    .is_some_and(|overlay| {
+                                        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{RustReexportLookup, RustReexportNamespace};
+                                        let target = match identity {
+                                            CallIdentity::Qualified { value, .. } => Some(value.as_str()),
+                                            CallIdentity::Stable(_) => None,
+                                        };
+                                        let routed = target.is_some_and(|target| !matches!(
+                                            overlay.rust_reexport_lookup_recording(target, RustReexportNamespace::Value),
+                                            RustReexportLookup::Absent
+                                        ));
+                                        routed || overlay.active_models().is_some_and(|active| active.shards().iter().any(|shard| {
+                                            shard.manifest.language == "rust" && (
+                                                shard.manifest.rust_external_reexports_truncated
+                                                || shard.manifest.rust_external_reexports_glob_incomplete
+                                                || shard.manifest.rust_external_reexports.iter().any(|edge|
+                                                    target.is_none_or(|target| rust_reexport_may_target(edge, target))))
+                                        }))
+                                    });
+                            if !facade_may_supply_target {
+                                return Err(error);
+                            }
+                        }
+                        if identity.is_resolved_workspace_declaration() {
+                            let range = match identity {
+                                CallIdentity::Qualified { source_range, .. } => {
+                                    source_range.clone().unwrap_or(0..0)
+                                }
+                                _ => 0..0,
+                            };
+                            return Err(source_error(
+                                "invalid-external-callee-source-locator",
+                                range,
+                                "exact-external-callee requires an external callable, not a workspace declaration",
+                            ));
+                        }
                     }
                 }
                 QueryStep::ResolvedCall(filter) => {
@@ -964,8 +1057,7 @@ struct LocatorLanguageScope<'a> {
 }
 
 fn step_may_change_language(step: &QueryStep) -> bool {
-    let op = step.op();
-    op.rows_may_leave_seed_file() || op.is_registration_dependent()
+    step.op().may_change_row_language()
 }
 
 fn plan_output_code_languages(plan: &CodeQueryPlan) -> Vec<Language> {
@@ -1003,6 +1095,10 @@ fn plan_source_output_code_languages(source: &CodeQueryPlanSource) -> Vec<Langua
         CodeQueryPlanSource::RequireBoth(requirement) => {
             plan_output_code_languages(&requirement.code)
         }
+        CodeQueryPlanSource::Join(join) => merge_code_languages([
+            plan_output_code_languages(&join.left),
+            plan_output_code_languages(&join.right),
+        ]),
     }
 }
 
@@ -1054,8 +1150,10 @@ fn resolve_query_type(
             ty.resolved_identities.push(ResolvedCallIdentity {
                 kind: resolved_call_identity_kind(identity.kind()),
                 identity: identity.identity().to_owned(),
+                callable_name: None,
             });
             resolved_locators.push(ResolvedPolicyLocator {
+                callable_name: None,
                 role: LocatorRole::ReceiverType.public(),
                 kind: identity.kind(),
                 identity: identity.identity().to_owned(),
@@ -1088,12 +1186,15 @@ fn resolve_qualified_type_family(
         source_identities,
         answered_by_other_pack: _,
         model_records,
+        inherited_failure: _,
     } = qualified_locator_candidates(analyzer, memo, locator, role, languages);
     let (disposition, records) =
         model_records.unwrap_or((SemanticModelOverlayDisposition::Empty, Vec::new()));
     if source_identities.len() > 1
         || (!source_identities.is_empty() && !records.is_empty())
-        || records.iter().any(|record| record.provenance.ambiguous)
+        || records
+            .iter()
+            .any(|record| record.composed_identity().ambiguous)
     {
         return Err(locator_error(
             locator,
@@ -1127,6 +1228,7 @@ fn resolve_qualified_type_family(
         return Ok(records
             .into_iter()
             .map(|record| ResolvedLocatorIdentity::ActiveSemanticModel {
+                callable_name: None,
                 identity: record.id.clone(),
                 provenance: Box::new(record.provenance.clone()),
             })
@@ -1144,6 +1246,24 @@ fn resolve_qualified_type_family(
         LocatorFailure::Zero,
         "no canonical type declaration answered the locator",
     ))
+}
+
+/// A defining target remains eligible when only a facade's model is active.
+fn rust_reexport_may_target(
+    edge: &brokk_bifrost_analysis::analyzer::semantic_model::RustExternalReexport,
+    target: &str,
+) -> bool {
+    use brokk_bifrost_analysis::analyzer::semantic_model::rust_qualified_path::RustQualifiedPath;
+    let Some(target) = RustQualifiedPath::parse(target) else {
+        return true;
+    };
+    let requested = target.segments();
+    let canonical = &edge.target().path;
+    canonical.len() <= requested.len()
+        && canonical
+            .iter()
+            .zip(requested)
+            .all(|(left, right)| left.as_str() == *right)
 }
 
 fn resolve_query_identity(
@@ -1201,8 +1321,16 @@ fn resolve_query_identity(
     *resolved = Some(ResolvedCallIdentity {
         kind: resolved_call_identity_kind(identity.kind()),
         identity: identity.identity().to_owned(),
+        callable_name: if matches!(role, LocatorRole::Callable) {
+            identity.callable_name()
+        } else {
+            None
+        },
     });
     resolved_locators.push(ResolvedPolicyLocator {
+        callable_name: resolved
+            .as_ref()
+            .and_then(|value| value.callable_name.clone()),
         role: role.public(),
         kind: identity.kind(),
         identity: identity.identity().to_owned(),
@@ -1264,9 +1392,11 @@ fn resolve_query_receiver_family(
         *resolved = Some(ResolvedCallIdentity {
             kind: resolved_call_identity_kind(identity.kind()),
             identity: identity.identity().to_owned(),
+            callable_name: None,
         });
     }
     resolved_locators.push(ResolvedPolicyLocator {
+        callable_name: None,
         role: ResolvedPolicyLocatorRole::ReceiverType,
         kind: identity.kind(),
         identity: identity.identity().to_owned(),
@@ -1395,6 +1525,9 @@ struct QualifiedLocatorCandidates {
         SemanticModelOverlayDisposition,
         Vec<std::sync::Arc<SemanticModelSymbol>>,
     )>,
+    /// A Python model ancestry walk that could not state the owner's MRO.
+    /// Only produced when the exact qualified spelling had no candidate.
+    inherited_failure: Option<PolicySourceError>,
 }
 
 /// Expand a query plan's selected code languages to the language families that
@@ -1489,7 +1622,7 @@ fn query_overlay_symbols_for_family(
     let disposition = match open {
         Some(open) => SemanticModelOverlayDisposition::Open(open),
         None if records.is_empty() => SemanticModelOverlayDisposition::Empty,
-        None if records.len() == 1 && !records[0].provenance.ambiguous => {
+        None if records.len() == 1 && !records[0].composed_identity().ambiguous => {
             SemanticModelOverlayDisposition::Unique
         }
         None => SemanticModelOverlayDisposition::Conflict,
@@ -1498,6 +1631,284 @@ fn query_overlay_symbols_for_family(
         records,
         disposition,
     }
+}
+
+/// One qualified callable spelling's inherited-member resolution through the
+/// shared Python model ancestry walk (#16561).
+enum InheritedCallableCandidates {
+    /// No model-declared ancestor declares the member, or the nearest
+    /// declaration is not callable. The caller keeps the exact (empty) answer.
+    None,
+    /// The first class in the C3 order that declares the member.
+    Records(Vec<Arc<SemanticModelSymbol>>),
+    /// The owner or its ancestry cannot be stated. The locator stays open
+    /// instead of guessing an identity.
+    Failure(PolicySourceError),
+}
+
+/// The Python owner a Callable locator's inherited-member walk may use.
+///
+/// This is the step-1 per-language collection rule: only a locator whose
+/// language set includes Python, and only the Callable role, asks the Python
+/// model realm for the owner. No other language's result and no other role
+/// reaches this read.
+enum PythonInheritedOwner {
+    /// The locator's language set does not include Python, or its role does
+    /// not resolve inherited members.
+    NotApplicable,
+    /// The owner lookup is open; the owner is only a possible class.
+    Open,
+    /// The owner name names no single model class.
+    Unresolved,
+    /// Competing model classes name the owner.
+    Ambiguous,
+    /// One selected owner class.
+    Selected(Box<SemanticModelSymbol>),
+}
+
+/// The snapshot a locator may use for the Python ancestry walk.
+enum PythonAncestrySnapshot<'a> {
+    /// The request's active snapshot publishes the request's effective overlay.
+    Matched(&'a ActiveSemanticModelSnapshot),
+    /// The request has no active snapshot.
+    Absent,
+    /// The active snapshot publishes a different overlay than the one this
+    /// locator reads, so its ancestry facts describe another publication.
+    Mismatched,
+}
+
+fn python_inherited_owner(
+    overlay: &SemanticModelOverlay,
+    locator: &PolicyLocator,
+    role: LocatorRole,
+    python_family: bool,
+) -> PythonInheritedOwner {
+    if !python_family || !matches!(role, LocatorRole::Callable) {
+        return PythonInheritedOwner::NotApplicable;
+    }
+    let Some((owner_name, member)) = locator.value.rsplit_once('.') else {
+        return PythonInheritedOwner::NotApplicable;
+    };
+    if owner_name.is_empty() || member.is_empty() {
+        return PythonInheritedOwner::NotApplicable;
+    }
+    // Python binds the owner name as one object: the shared name rule already
+    // collapses a class plus its proven construction function to the class,
+    // and returns any other conflict unchanged. A conflicting owner is not one
+    // class, so the walk must not choose one of its records.
+    let owner_match = overlay.python_symbols_named(owner_name);
+    if matches!(
+        owner_match.disposition,
+        SemanticModelOverlayDisposition::Open(_)
+    ) {
+        return PythonInheritedOwner::Open;
+    }
+    if owner_match.disposition == SemanticModelOverlayDisposition::Conflict
+        && owner_match
+            .records
+            .iter()
+            .any(|record| record.kind == SemanticModelSymbolKind::Class)
+        && owner_match
+            .records
+            .iter()
+            .any(|record| record.kind != SemanticModelSymbolKind::Class)
+    {
+        // A class conflicts with a non-class binding for the name, and the
+        // shared rule did not prove the pair is one construction binding.
+        // Records of two class declarations are left to select_class, which
+        // collapses records that share one declaration id and reports
+        // distinct ids as ambiguous. Two non-class records (for example one
+        // module published by two packs) are not a class owner at all.
+
+        return PythonInheritedOwner::Ambiguous;
+    }
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::{
+        PythonModelBasesGap, select_class,
+    };
+    match select_class(owner_match.records.into_iter(), None, Some(owner_name)) {
+        Ok(owner) => PythonInheritedOwner::Selected(Box::new(owner)),
+        Err(PythonModelBasesGap::AmbiguousOwner) => PythonInheritedOwner::Ambiguous,
+        Err(_) => PythonInheritedOwner::Unresolved,
+    }
+}
+
+/// Resolve the inherited member of `Owner.member` through the owner's model MRO.
+///
+/// The walk is the shared `PythonModelAncestryProvider` C3 order; this module
+/// only decides which class's declaration is the effective one. Python
+/// attribute lookup stops at the first class in the MRO that declares the name,
+/// so a nearer class whose own surface is not proven complete keeps the locator
+/// open: an unproven override may exist.
+fn inherited_callable_candidates(
+    overlay: &SemanticModelOverlay,
+    locator: &PolicyLocator,
+    provider: Option<&dyn brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonModelAncestryProvider>,
+    cancellation: &brokk_bifrost_core::CancellationToken,
+    snapshot: PythonAncestrySnapshot<'_>,
+    owner: PythonInheritedOwner,
+) -> InheritedCallableCandidates {
+    let Some((owner_name, member)) = locator.value.rsplit_once('.') else {
+        return InheritedCallableCandidates::None;
+    };
+    if owner_name.is_empty() || member.is_empty() {
+        return InheritedCallableCandidates::None;
+    }
+    let partial = |detail: String| {
+        InheritedCallableCandidates::Failure(locator_error(
+            locator,
+            LocatorRole::Callable,
+            LocatorFailure::Partial,
+            detail,
+        ))
+    };
+    let owner = match owner {
+        PythonInheritedOwner::NotApplicable | PythonInheritedOwner::Unresolved => {
+            return InheritedCallableCandidates::None;
+        }
+        PythonInheritedOwner::Open => {
+            return partial(format!(
+                "the Python model catalog is open for owner `{owner_name}`"
+            ));
+        }
+        PythonInheritedOwner::Ambiguous => {
+            return InheritedCallableCandidates::Failure(locator_error(
+                locator,
+                LocatorRole::Callable,
+                LocatorFailure::Ambiguous,
+                format!("Python model owner `{owner_name}` is not one class"),
+            ));
+        }
+        PythonInheritedOwner::Selected(owner) => *owner,
+    };
+    let Some(provider) = provider else {
+        return partial(format!(
+            "the selected analyzer does not provide the Python model ancestry for `{owner_name}`"
+        ));
+    };
+    // The snapshot is required only once an owner class can answer the walk;
+    // an ownerless or non-Python spelling keeps the zero-candidate result. The
+    // walk must read the publication that backs the effective overlay: a
+    // snapshot from another publication would mix ancestry facts with this
+    // locator's overlay.
+    let snapshot = match snapshot {
+        PythonAncestrySnapshot::Matched(snapshot) => snapshot,
+        PythonAncestrySnapshot::Absent => {
+            return partial(format!(
+                "no active semantic-model snapshot for the Python model ancestry of `{owner_name}`"
+            ));
+        }
+        PythonAncestrySnapshot::Mismatched => {
+            return partial(format!(
+                "the active semantic-model snapshot publishes a different overlay than this request for the Python model ancestry of `{owner_name}`"
+            ));
+        }
+    };
+    let ancestry = provider.model_ancestry(&owner, Some(cancellation), snapshot);
+    if ancestry.outcome != brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonHierarchyOutcome::Complete {
+        return partial(format!(
+            "Python model ancestry for `{owner_name}` is {} ({})",
+            ancestry.outcome.label(),
+            ancestry
+                .reason
+                .map(|reason| reason.label())
+                .unwrap_or("unstated"),
+        ));
+    }
+    for ancestor in ancestry.order {
+        if !ancestor.member_surface_exact {
+            return partial(format!(
+                "Python model class `{}` has no proven member surface",
+                ancestor.symbol.qualified_name
+            ));
+        }
+        if cancellation.is_cancelled() {
+            return partial(format!(
+                "the Python model member walk for `{owner_name}` was cancelled"
+            ));
+        }
+        // The canonical-name lookup below cannot see an ancestor member that
+        // declares the requested name only as an alias. Stop the walk instead
+        // of continuing to a farther ancestor that declares the name literally
+        // and would otherwise supply a different identity.
+        let ancestor_members = overlay.members_of_for(&ancestor.symbol.id, "python");
+        if let SemanticModelOverlayDisposition::Open(_) = ancestor_members.disposition {
+            return partial(format!(
+                "the Python model member inventory for `{}` is open",
+                ancestor.symbol.qualified_name
+            ));
+        }
+        // The name index keys an alias exactly as the record stores it, so an
+        // ancestor member alias can be the bare member or the
+        // ancestor-qualified spelling.
+        let qualified = format!("{}.{}", ancestor.symbol.qualified_name, member);
+        if ancestor_members.records.iter().any(|member_record| {
+            member_record
+                .aliases
+                .iter()
+                .any(|alias| alias == member || alias == &qualified)
+        }) {
+            return partial(format!(
+                "the Python ancestor `{}` declares `{member}` as an alias only; ancestor member alias not supported",
+                ancestor.symbol.qualified_name
+            ));
+        }
+        // Tie the member selection to this C3 ancestor's exact owner id; the
+        // global name index also matches aliases owned by other classes or
+        // modules, which would select an unrelated declaration.
+        let matched = overlay.members_named_for(&ancestor.symbol.id, member, "python");
+        // The two member reads above are in-memory overlay reads with no
+        // cancellation hook of their own. Recheck the request token before a
+        // record or a zero-candidate result leaves the walk, the same contract
+        // as the pre-read check.
+        if cancellation.is_cancelled() {
+            return partial(format!(
+                "the Python model member walk for `{owner_name}` was cancelled"
+            ));
+        }
+        if let SemanticModelOverlayDisposition::Open(_) = matched.disposition {
+            return partial(format!(
+                "the Python model catalog is open for `{qualified}`"
+            ));
+        }
+        if matched.records.is_empty() {
+            continue;
+        }
+        let matched_records = matched.records;
+        let records = matched_records
+            .iter()
+            .filter(|symbol| model_symbol_matches_role(symbol, LocatorRole::Callable))
+            .cloned()
+            .collect::<Vec<_>>();
+        if records.is_empty() {
+            // The nearest declaration of the spelling is not callable, so it
+            // shadows every farther base: a callable locator does not resolve.
+            return InheritedCallableCandidates::None;
+        }
+        if matched.disposition == SemanticModelOverlayDisposition::Conflict
+            && matched_records
+                .iter()
+                .any(|symbol| model_symbol_matches_role(symbol, LocatorRole::Callable))
+            && matched_records
+                .iter()
+                .any(|symbol| !model_symbol_matches_role(symbol, LocatorRole::Callable))
+        {
+            // The spelling is both a callable and a non-callable attribute on
+            // the nearest declaring class. A call binds an attribute, so a
+            // callable record is not a definite target.
+            return InheritedCallableCandidates::Failure(locator_error(
+                locator,
+                LocatorRole::Callable,
+                LocatorFailure::Ambiguous,
+                format!(
+                    "the nearest Python model declaration of `{qualified}` mixes callable and non-callable records"
+                ),
+            ));
+        }
+        // Keep every provider record: two packs can publish one declaration
+        // id, and certification must still see the certifying pack's record.
+        return InheritedCallableCandidates::Records(records);
+    }
+    InheritedCallableCandidates::None
 }
 
 fn qualified_locator_candidates(
@@ -1518,6 +1929,11 @@ fn qualified_locator_candidates(
             None => analyzer.get_definitions(&locator.value),
         },
     };
+    // A Python workspace declaration on the owner shadows the inherited
+    // member; declarations in other languages do not.
+    let has_python_source = raw_source_matches.iter().any(|unit| {
+        unit.fq_name() == locator.value && unit.source().language() == Language::Python
+    });
     let source_matches = raw_source_matches
         .into_iter()
         .filter(|unit| match role {
@@ -1534,10 +1950,20 @@ fn qualified_locator_candidates(
     source_identities.sort();
     source_identities.dedup();
 
+    // The effective overlay is the request's own read, which honors a frozen
+    // overlay override (including a frozen absence). The active snapshot is
+    // read lazily for the Python ancestry walk only, below.
     let overlay = analyzer.semantic_model_overlay_read().published();
+    let python_family = family_languages
+        .as_deref()
+        .is_none_or(|languages| languages.contains(&Language::Python));
     let mut answered_by_other_pack = false;
+    let mut inherited_failure = None;
     let model_records = overlay.as_ref().map(|overlay| {
-        let matched = match memo {
+        // One fixed order: collect each language's candidates (the Python
+        // walk always runs for Python unless a Python declaration on the owner
+        // shadows it), role-filter each language, combine, then decide once.
+        let exact = match memo {
             Some(memo) => memo.overlay_symbols(
                 analyzer,
                 overlay,
@@ -1550,29 +1976,195 @@ fn qualified_locator_candidates(
                 family_languages.as_deref(),
             ),
         };
-        let mut records = matched
+        // Step 1, per language: Python contributes an inherited callable only
+        // for a Callable locator whose language set includes Python. The
+        // owner must be one class before a declaration on it can shadow the
+        // inherited member, and no other language's result gates this
+        // collection.
+        let python_collects = matches!(role, LocatorRole::Callable) && python_family;
+        let python_owner = python_inherited_owner(overlay, locator, role, python_family);
+        let python_owner_id = match &python_owner {
+            PythonInheritedOwner::Selected(owner) => Some(owner.id.as_str()),
+            _ => None,
+        };
+        // Only a Python declaration (model or workspace, whatever its member
+        // kind) on the requested owner shadows the inherited member. The name
+        // index also returns aliases owned by other classes, which cannot
+        // shadow the requested owner's inherited member.
+        let has_python_exact = python_owner_id.is_some_and(|owner_id| {
+            exact.records.iter().any(|symbol| {
+                symbol.language == "python" && symbol.owner_id.as_deref() == Some(owner_id)
+            })
+        });
+        let python_shadowed = has_python_exact || has_python_source;
+        // A model-owner failure exists only to guard the inherited walk; an
+        // exact Python declaration of the spelling means the walk is not
+        // needed, so no failure is collected for it.
+        let mut failure = None;
+        // Step 1, per language: workspace ownership of the owner spelling is
+        // read only when the Python walk would run, and only from the Python
+        // delegate, so a mixed-language workspace does not record a
+        // workspace-wide declaration read. A workspace Python declaration of
+        // any kind at the owner spelling owns the name; a pack may describe a
+        // different class with that spelling, so its ancestry cannot answer.
+        let python_workspace_owner = if python_collects
+            && !python_shadowed
+            && matches!(
+                python_owner,
+                PythonInheritedOwner::Selected(_)
+                    | PythonInheritedOwner::Open
+                    | PythonInheritedOwner::Ambiguous
+            )
+        {
+            locator
+                .value
+                .rsplit_once('.')
+                .and_then(|(owner_name, member)| {
+                    if owner_name.is_empty() || member.is_empty() {
+                        return None;
+                    }
+                    let owner_matches = match memo {
+                        Some(memo) => memo.source_definitions(
+                            analyzer,
+                            Some(&[Language::Python]),
+                            owner_name,
+                        ),
+                        None => analyzer
+                            .get_definitions_for_languages(&[Language::Python], owner_name),
+                    };
+                    owner_matches
+                        .iter()
+                        .find(|unit| {
+                            unit.fq_name() == owner_name
+                                && unit.source().language() == Language::Python
+                        })
+                        .map(|unit| (owner_name.to_owned(), unit.kind()))
+                })
+        } else {
+            None
+        };
+        // A Python callable and a Python non-callable on the same binding keep
+        // the binding open even after the role filter removes the non-callable.
+        let python_blocked = python_collects && python_binding_conflict(&exact.records);
+        // Language-independent exact candidates, role-filtered first.
+        let mut records = exact
             .records
-            .into_iter()
+            .iter()
             .filter(|symbol| model_symbol_matches_role(symbol, role))
+            .cloned()
             .collect::<Vec<_>>();
-        // Several packs can declare one callable; a call binds the one pack
-        // that certifies its family, so the locator names that pack's records.
-        let mut disposition = matched.disposition;
+        if python_collects && !python_shadowed && failure.is_none() {
+            if matches!(&python_owner, PythonInheritedOwner::Ambiguous) {
+                let owner_name = locator
+                    .value
+                    .rsplit_once('.')
+                    .map(|(owner, _)| owner)
+                    .unwrap_or_default();
+                failure = Some(locator_error(
+                    locator,
+                    role,
+                    LocatorFailure::Ambiguous,
+                    format!("Python model owner `{owner_name}` is not one class"),
+                ));
+            } else if matches!(
+                python_owner,
+                PythonInheritedOwner::NotApplicable | PythonInheritedOwner::Unresolved
+            ) {
+                // There is no model owner to walk, so the workspace class has
+                // no competing model ancestry to block. Other languages'
+                // candidates decide as usual.
+            } else if let Some((owner_name, kind)) = python_workspace_owner.as_ref() {
+                // Any workspace Python declaration owns the spelling. The
+                // locator cannot prove that the pack's same-spelling class is
+                // this one, so it must not claim the pack's inherited identity;
+                // the exact source lookup above is the only source-side answer.
+                failure = Some(locator_error(
+                    locator,
+                    role,
+                    LocatorFailure::Partial,
+                    format!(
+                        "the workspace Python {} `{owner_name}` owns this spelling; the model ancestry cannot answer for it",
+                        kind.display_lowercase()
+                    ),
+                ));
+            } else {
+                // The active snapshot is the publication carrier for the
+                // ancestry walk, and only when it publishes this same overlay:
+                // a snapshot from another publication would mix ancestry facts
+                // with the locator's overlay. Reading it here keeps non-Python
+                // and exact-match locators from recording a second model read.
+                let workspace_snapshot = analyzer.active_semantic_model_snapshot();
+                let ancestry_snapshot = match workspace_snapshot.as_deref() {
+                    Some(snapshot) => match snapshot.semantic_model_overlay() {
+                        Some(snapshot_overlay) if Arc::ptr_eq(snapshot_overlay, overlay) => {
+                            PythonAncestrySnapshot::Matched(snapshot)
+                        }
+                        _ => PythonAncestrySnapshot::Mismatched,
+                    },
+                    None => PythonAncestrySnapshot::Absent,
+                };
+                let cancellation = analyzer.active_query_cancellation().unwrap_or_default();
+                match inherited_callable_candidates(
+                    overlay,
+                    locator,
+                    analyzer.python_model_ancestry_provider(),
+                    &cancellation,
+                    ancestry_snapshot,
+                    python_owner,
+                ) {
+                    InheritedCallableCandidates::None => {}
+                    InheritedCallableCandidates::Records(inherited) => records.extend(inherited),
+                    InheritedCallableCandidates::Failure(error) => failure = Some(error),
+                }
+            }
+        }
+        if let Some(error) = failure {
+            inherited_failure = Some(error);
+            return (exact.disposition, Vec::new());
+        }
+        if python_blocked {
+            inherited_failure = Some(locator_error(
+                locator,
+                role,
+                LocatorFailure::Ambiguous,
+                format!(
+                    "the Python binding `{}` mixes callable and non-callable records",
+                    locator.value
+                ),
+            ));
+            return (exact.disposition, Vec::new());
+        }
+        // Keep every provider record through certification: two packs can
+        // publish one declaration id, and deduplicating first could drop the
+        // certifying pack's record, which would wrongly report the callable as
+        // answered by another pack.
         if matches!(role, LocatorRole::Callable)
             && let Some(certified) = overlay.certified_callable_locator_records(&records)
         {
             if certified.is_empty() {
-                // The name reaches the callable only through records calls do
-                // not bind to; no identity it names would match them.
                 answered_by_other_pack = true;
             } else {
                 records = certified;
-                if disposition == SemanticModelOverlayDisposition::Conflict {
-                    disposition = SemanticModelOverlayDisposition::Unique;
-                }
             }
         }
+        // Combine across languages, then decide unique or ambiguous once. An
+        // open inventory stays open beside known records: the records are only
+        // possible candidates while rows may be missing. The count counts
+        // distinct declaration ids, so one declaration from two packs is
+        // still unique, but every provider record reaches the resolvers: they
+        // check ambiguous and partial provenance on each one.
         records.sort_by(|left, right| left.id.cmp(&right.id));
+        let distinct_declaration_ids = {
+            let mut ids = records
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.len()
+        };
+        let disposition =
+            combined_model_disposition(exact.disposition, distinct_declaration_ids);
         (disposition, records)
     });
 
@@ -1582,6 +2174,7 @@ fn qualified_locator_candidates(
         source_identities,
         answered_by_other_pack,
         model_records,
+        inherited_failure,
     }
 }
 
@@ -1607,7 +2200,12 @@ fn resolve_qualified_locator(
         source_identities,
         answered_by_other_pack,
         model_records,
+        inherited_failure,
     } = qualified_locator_candidates(analyzer, memo, locator, role, languages);
+
+    if let Some(failure) = inherited_failure {
+        return Err(failure);
+    }
 
     if answered_by_other_pack {
         return Err(locator_error(
@@ -1666,6 +2264,7 @@ fn resolve_qualified_locator(
                 let mut provenance = records[0].provenance.clone();
                 provenance.record_id = identity.clone();
                 return Ok(ResolvedLocatorIdentity::ActiveSemanticModel {
+                    callable_name: model_callable_name(&records),
                     identity,
                     provenance: Box::new(provenance),
                 });
@@ -1680,12 +2279,15 @@ fn resolve_qualified_locator(
                 let mut provenance = records[0].provenance.clone();
                 provenance.record_id = identity.clone();
                 return Ok(ResolvedLocatorIdentity::PossibleSemanticModel {
+                    callable_name: model_callable_name(&records),
                     identity,
                     provenance: Box::new(provenance),
                 });
             }
         }
-        if records.iter().any(|record| record.provenance.ambiguous)
+        if records
+            .iter()
+            .any(|record| record.composed_identity().ambiguous)
             || (disposition == SemanticModelOverlayDisposition::Conflict && records.len() > 1)
         {
             let identities = records
@@ -1727,6 +2329,7 @@ fn resolve_qualified_locator(
                 if record.language == "python" && record.has_complete_callable_shape_evidence() {
                     // Python shape evidence identifies one declaration without closing its family.
                     return Ok(ResolvedLocatorIdentity::ActiveSemanticModel {
+                        callable_name: model_callable_name(std::slice::from_ref(record)),
                         identity: record.id.clone(),
                         provenance: Box::new(record.provenance.clone()),
                     });
@@ -1737,7 +2340,7 @@ fn resolve_qualified_locator(
                 else {
                     // A single known member of an uncertified family is a
                     // possible identity, like several (#10761).
-                    if !record.provenance.ambiguous
+                    if !record.composed_identity().ambiguous
                         && let Some(identity) = overlay.as_ref().and_then(|overlay| {
                             overlay.callable_possible_family_id_for_symbol(record)
                         })
@@ -1745,6 +2348,7 @@ fn resolve_qualified_locator(
                         let mut provenance = record.provenance.clone();
                         provenance.record_id = identity.clone();
                         return Ok(ResolvedLocatorIdentity::PossibleSemanticModel {
+                            callable_name: model_callable_name(std::slice::from_ref(record)),
                             identity,
                             provenance: Box::new(provenance),
                         });
@@ -1762,6 +2366,7 @@ fn resolve_qualified_locator(
                 let mut provenance = record.provenance.clone();
                 provenance.record_id = identity.clone();
                 return Ok(ResolvedLocatorIdentity::ActiveSemanticModel {
+                    callable_name: model_callable_name(std::slice::from_ref(record)),
                     identity,
                     provenance: Box::new(provenance),
                 });
@@ -1782,6 +2387,7 @@ fn resolve_qualified_locator(
                 ));
             }
             return Ok(ResolvedLocatorIdentity::ActiveSemanticModel {
+                callable_name: model_callable_name(std::slice::from_ref(record)),
                 identity: record.id.clone(),
                 provenance: Box::new(record.provenance.clone()),
             });
@@ -1844,11 +2450,13 @@ fn source_declaration_model_identity(
         &key.member,
         key.has_receiver,
         key.parameter_count,
-    );
+    )
+    .with_ruby_member_domain(key.ruby_is_static);
     let symbol = overlay.callable_for_target(key).unique()?;
     if !records.iter().any(|record| record.id == symbol.id)
         || !language_support(unit.source().language()).is_some_and(|support| {
             support.is_vendored_copy_of(
+                analyzer.project(),
                 unit.source(),
                 &symbol.provenance.activation.matched_evidence,
                 &mut |input| {
@@ -1857,9 +2465,10 @@ fn source_declaration_model_identity(
                         unit.source().language(),
                         unit.source().root(),
                         std::iter::once(input),
-                        // This probe uses fresh bytes. Its exact blob OID
-                        // is verified when replay selects the dependency.
-                        |_, _| true,
+                        // The locator's probe is attributed only when the
+                        // generation's own answer agrees with the live bytes;
+                        // a manifest that appeared afterwards must recompute.
+                        |file| analyzer.workspace_package_identity_input_answer(file),
                     );
                 },
             )
@@ -1871,9 +2480,46 @@ fn source_declaration_model_identity(
     let mut provenance = symbol.provenance.clone();
     provenance.record_id = identity.clone();
     Some(ResolvedLocatorIdentity::ActiveSemanticModel {
+        callable_name: model_callable_name(std::slice::from_ref(&symbol)),
         identity,
         provenance: Box::new(provenance),
     })
+}
+
+/// The combined disposition of one locator: an open inventory in any language
+/// dominates known records, then a conflict over a unique answer.
+fn combined_model_disposition(
+    exact: SemanticModelOverlayDisposition,
+    records_len: usize,
+) -> SemanticModelOverlayDisposition {
+    if matches!(exact, SemanticModelOverlayDisposition::Open(_)) {
+        exact
+    } else if records_len == 0 {
+        SemanticModelOverlayDisposition::Empty
+    } else if records_len > 1 {
+        SemanticModelOverlayDisposition::Conflict
+    } else {
+        SemanticModelOverlayDisposition::Unique
+    }
+}
+
+fn python_binding_conflict(records: &[std::sync::Arc<SemanticModelSymbol>]) -> bool {
+    let mut bindings: HashMap<(&str, &str), (bool, bool)> = HashMap::default();
+    for symbol in records.iter().filter(|symbol| symbol.language == "python") {
+        let binding = (
+            symbol.owner_id.as_deref().unwrap_or(""),
+            symbol.name.as_str(),
+        );
+        let entry = bindings.entry(binding).or_insert((false, false));
+        if model_symbol_matches_role(symbol, LocatorRole::Callable) {
+            entry.0 = true;
+        } else {
+            entry.1 = true;
+        }
+    }
+    bindings
+        .values()
+        .any(|(callable, non_callable)| *callable && *non_callable)
 }
 
 fn model_symbol_matches_role(symbol: &SemanticModelSymbol, role: LocatorRole) -> bool {
@@ -1950,6 +2596,609 @@ pub(crate) fn is_absent_identity_locator_code(code: &str) -> bool {
         .any(|candidate| candidate == code)
 }
 
+fn model_callable_name<T: std::borrow::Borrow<SemanticModelSymbol>>(
+    records: &[T],
+) -> Option<String> {
+    let first = records.first()?.borrow();
+    if first.name.is_empty()
+        || first.language != "rust"
+        || !model_symbol_matches_role(first, LocatorRole::Callable)
+    {
+        return None;
+    }
+    assert!(
+        records
+            .iter()
+            .all(|record| record.borrow().name == first.name),
+        "a callable family has one member name"
+    );
+    Some(first.name.clone())
+}
+
 #[cfg(test)]
 #[path = "locator_scoping_tests.rs"]
 mod scoping_tests;
+
+#[cfg(test)]
+mod inherited_callable_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonHierarchyOutcome, PythonHierarchyReason, PythonModelAncestor,
+        PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    use brokk_bifrost_core::CancellationToken;
+
+    struct FakeAncestry(Vec<PythonModelAncestor>);
+
+    impl PythonModelAncestryProvider for FakeAncestry {
+        fn model_ancestry(
+            &self,
+            _class: &SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+
+    struct StoppedAncestry(PythonHierarchyReason);
+
+    impl PythonModelAncestryProvider for StoppedAncestry {
+        fn model_ancestry(
+            &self,
+            _class: &SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::stopped(PythonHierarchyOutcome::Incomplete, self.0)
+        }
+    }
+
+    fn test_snapshot()
+    -> &'static brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot {
+        use std::sync::Arc;
+        use std::sync::OnceLock;
+        static SNAPSHOT: OnceLock<
+            Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
+        > = OnceLock::new();
+        SNAPSHOT
+            .get_or_init(|| {
+                brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot::for_test_with_overlay(
+                    Arc::new(test_overlay(Vec::new(), Vec::new())),
+                )
+            })
+            .as_ref()
+    }
+
+    fn locator(value: &str) -> PolicyLocator {
+        PolicyLocator {
+            value: value.to_owned(),
+            range: 0..0,
+        }
+    }
+
+    fn fixture() -> (
+        SemanticModelSymbol,
+        SemanticModelSymbol,
+        SemanticModelSymbol,
+        SemanticModelOverlay,
+    ) {
+        let base = class("pkg.Base", "python");
+        let child = class("pkg.Child", "python");
+        let bind = method(&base, "member.bind", "bind", None);
+        let overlay = test_overlay(
+            vec![base.clone(), child.clone(), bind.clone()],
+            vec![extends(&child, &base.id)],
+        );
+        (base, child, bind, overlay)
+    }
+
+    fn ancestors(
+        child: &SemanticModelSymbol,
+        base: &SemanticModelSymbol,
+    ) -> Vec<PythonModelAncestor> {
+        vec![
+            PythonModelAncestor {
+                symbol: child.clone(),
+                member_surface_exact: true,
+            },
+            PythonModelAncestor {
+                symbol: base.clone(),
+                member_surface_exact: true,
+            },
+        ]
+    }
+
+    fn failure_code(candidates: InheritedCallableCandidates) -> String {
+        match candidates {
+            InheritedCallableCandidates::Failure(error) => error.diagnostic.code.to_owned(),
+            _ => panic!("expected an inherited-locator failure"),
+        }
+    }
+
+    #[test]
+    fn inherited_member_resolves_to_the_first_declaring_class() {
+        let (base, child, bind, overlay) = fixture();
+        let provider = FakeAncestry(ancestors(&child, &base));
+        let candidates = inherited_callable_candidates(
+            &overlay,
+            &locator("pkg.Child.bind"),
+            Some(&provider),
+            &CancellationToken::new(),
+            PythonAncestrySnapshot::Matched(test_snapshot()),
+            python_inherited_owner(
+                &overlay,
+                &locator("pkg.Child.bind"),
+                LocatorRole::Callable,
+                true,
+            ),
+        );
+        match candidates {
+            InheritedCallableCandidates::Records(records) => {
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].id, bind.id);
+            }
+            _ => panic!("expected the inherited bind"),
+        }
+    }
+
+    #[test]
+    fn an_unproven_nearer_surface_keeps_the_locator_open() {
+        let (base, child, _, overlay) = fixture();
+        let mut order = ancestors(&child, &base);
+        order[0].member_surface_exact = false;
+        let provider = FakeAncestry(order);
+        assert_eq!(
+            failure_code(inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.bind"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("pkg.Child.bind"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            )),
+            "qualified-call-locator-partial"
+        );
+    }
+
+    #[test]
+    fn a_nearer_field_with_an_unknown_surface_keeps_the_locator_open() {
+        let base = class("pkg.Base", "python");
+        let child = class("pkg.Child", "python");
+        let mut field = method(&child, "member.field", "bind", None);
+        field.kind = SemanticModelSymbolKind::Field;
+        let overlay = test_overlay(
+            vec![base.clone(), child.clone(), field],
+            vec![extends(&child, &base.id)],
+        );
+        // The nearer class has the callable claim but its field inventory is
+        // unknown, so a field named `bind` may shadow the inherited method.
+        let provider = FakeAncestry(vec![
+            PythonModelAncestor {
+                symbol: child.clone(),
+                member_surface_exact: false,
+            },
+            PythonModelAncestor {
+                symbol: base.clone(),
+                member_surface_exact: true,
+            },
+        ]);
+        assert_eq!(
+            failure_code(inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.bind"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("pkg.Child.bind"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            )),
+            "qualified-call-locator-partial"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_owner_candidate_is_ambiguous() {
+        let base = class("pkg.Base", "python");
+        let child = class("pkg.Child", "python");
+        let bind = method(&base, "member.bind", "bind", None);
+        let mut ambiguous = class("pkg.Child", "python");
+        ambiguous.id = "type.ambiguous-child".to_owned();
+        ambiguous.provenance.ambiguous = true;
+        let overlay = test_overlay(
+            vec![base.clone(), child.clone(), ambiguous, bind],
+            vec![extends(&child, &base.id)],
+        );
+        let provider = FakeAncestry(ancestors(&child, &base));
+        assert_eq!(
+            failure_code(inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.bind"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("pkg.Child.bind"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            )),
+            "qualified-call-locator-ambiguous"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_only_owner_is_ambiguous() {
+        let base = class("pkg.Base", "python");
+        let mut ambiguous = class("pkg.Child", "python");
+        ambiguous.provenance.ambiguous = true;
+        let bind = method(&base, "member.bind", "bind", None);
+        let overlay = test_overlay(
+            vec![base.clone(), ambiguous.clone(), bind],
+            vec![extends(&ambiguous, &base.id)],
+        );
+        let provider = FakeAncestry(ancestors(&ambiguous, &base));
+        assert_eq!(
+            failure_code(inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.bind"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("pkg.Child.bind"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            )),
+            "qualified-call-locator-ambiguous"
+        );
+    }
+
+    #[test]
+    fn an_owner_matched_only_by_simple_name_stays_unresolved() {
+        let other = class("other.Client", "python");
+        let bind = method(&other, "member.bind", "bind", None);
+        let overlay = test_overlay(vec![other.clone(), bind], Vec::new());
+        let provider = FakeAncestry(vec![PythonModelAncestor {
+            symbol: other.clone(),
+            member_surface_exact: true,
+        }]);
+        assert!(matches!(
+            inherited_callable_candidates(
+                &overlay,
+                &locator("Client.bind"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("Client.bind"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            ),
+            InheritedCallableCandidates::None
+        ));
+    }
+
+    #[test]
+    fn a_mixed_kind_inherited_conflict_stays_open() {
+        let base = class("pkg.Base", "python");
+        let child = class("pkg.Child", "python");
+        let callable = method(&base, "member.bind.method", "bind", None);
+        let mut field = method(&base, "member.bind.field", "bind", None);
+        field.kind = SemanticModelSymbolKind::Field;
+        let overlay = test_overlay(
+            vec![base.clone(), child.clone(), callable, field],
+            vec![extends(&child, &base.id)],
+        );
+        let provider = FakeAncestry(ancestors(&child, &base));
+        assert_eq!(
+            failure_code(inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.bind"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("pkg.Child.bind"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            )),
+            "qualified-call-locator-ambiguous"
+        );
+    }
+
+    #[test]
+    fn an_unrelated_alias_does_not_steal_an_ancestor_member() {
+        let base = class("pkg.Base", "python");
+        let other = class("pkg.Other", "python");
+        let far = class("pkg.Far", "python");
+        let child = class("pkg.Child", "python");
+        let mut decoy = method(&other, "member.decoy.run", "run", None);
+        decoy.aliases = vec!["pkg.Base.run".to_owned()];
+        let far_run = method(&far, "member.far.run", "run", None);
+        let overlay = test_overlay(
+            vec![
+                base.clone(),
+                other.clone(),
+                far.clone(),
+                child.clone(),
+                decoy,
+                far_run.clone(),
+            ],
+            vec![extends(&child, &base.id)],
+        );
+        let provider = FakeAncestry(vec![
+            PythonModelAncestor {
+                symbol: child.clone(),
+                member_surface_exact: true,
+            },
+            PythonModelAncestor {
+                symbol: base.clone(),
+                member_surface_exact: true,
+            },
+            PythonModelAncestor {
+                symbol: far.clone(),
+                member_surface_exact: true,
+            },
+        ]);
+        match inherited_callable_candidates(
+            &overlay,
+            &locator("pkg.Child.run"),
+            Some(&provider),
+            &CancellationToken::new(),
+            PythonAncestrySnapshot::Matched(test_snapshot()),
+            python_inherited_owner(
+                &overlay,
+                &locator("pkg.Child.run"),
+                LocatorRole::Callable,
+                true,
+            ),
+        ) {
+            InheritedCallableCandidates::Records(records) => {
+                assert_eq!(records.len(), 1);
+                assert_eq!(
+                    records[0].id, far_run.id,
+                    "the alias on an unrelated class must not be selected"
+                );
+            }
+            _ => panic!("the farther declaring base must supply `run`"),
+        }
+    }
+
+    #[test]
+    fn an_all_non_callable_inherited_conflict_is_not_reported_as_mixed() {
+        let base = class("pkg.Base", "python");
+        let child = class("pkg.Child", "python");
+        let mut first = method(&base, "member.first", "run", None);
+        first.kind = SemanticModelSymbolKind::Field;
+        let mut second = method(&base, "member.second", "run", None);
+        second.kind = SemanticModelSymbolKind::Field;
+        let overlay = test_overlay(
+            vec![base.clone(), child.clone(), first, second],
+            vec![extends(&child, &base.id)],
+        );
+        let provider = FakeAncestry(ancestors(&child, &base));
+        assert!(matches!(
+            inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.run"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("pkg.Child.run"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            ),
+            InheritedCallableCandidates::None
+        ));
+    }
+
+    #[test]
+    fn a_missing_member_returns_no_candidates() {
+        let (base, child, _, overlay) = fixture();
+        let provider = FakeAncestry(ancestors(&child, &base));
+        assert!(matches!(
+            inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.missing"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("pkg.Child.missing"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            ),
+            InheritedCallableCandidates::None
+        ));
+    }
+
+    #[test]
+    fn an_incomplete_ancestry_is_partial() {
+        let (_, _, _, overlay) = fixture();
+        let provider = StoppedAncestry(PythonHierarchyReason::CyclicBases);
+        assert_eq!(
+            failure_code(inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.bind"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("pkg.Child.bind"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            )),
+            "qualified-call-locator-partial"
+        );
+    }
+
+    #[test]
+    fn a_non_python_plan_skips_the_walk() {
+        let (base, child, _, overlay) = fixture();
+        let provider = FakeAncestry(ancestors(&child, &base));
+        assert!(matches!(
+            inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.bind"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                PythonInheritedOwner::NotApplicable,
+            ),
+            InheritedCallableCandidates::None
+        ));
+    }
+
+    #[test]
+    fn an_ambiguous_owner_is_ambiguous() {
+        let (base, child, bind, _) = fixture();
+        let mut second = child.clone();
+        second.id = "type.other-child".to_owned();
+        let overlay = test_overlay(
+            vec![base.clone(), child.clone(), second, bind],
+            vec![extends(&child, &base.id)],
+        );
+        let provider = FakeAncestry(ancestors(&child, &base));
+        assert_eq!(
+            failure_code(inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.bind"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("pkg.Child.bind"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            )),
+            "qualified-call-locator-ambiguous"
+        );
+    }
+
+    #[test]
+    fn a_nearer_non_callable_declaration_shadows_the_base() {
+        let (base, child, _, _) = fixture();
+        let mut shadow = method(&child, "member.shadow", "bind", None);
+        shadow.kind = SemanticModelSymbolKind::Field;
+        let overlay = test_overlay(
+            vec![base.clone(), child.clone(), shadow],
+            vec![extends(&child, &base.id)],
+        );
+        let provider = FakeAncestry(ancestors(&child, &base));
+        assert!(matches!(
+            inherited_callable_candidates(
+                &overlay,
+                &locator("pkg.Child.bind"),
+                Some(&provider),
+                &CancellationToken::new(),
+                PythonAncestrySnapshot::Matched(test_snapshot()),
+                python_inherited_owner(
+                    &overlay,
+                    &locator("pkg.Child.bind"),
+                    LocatorRole::Callable,
+                    true
+                ),
+            ),
+            InheritedCallableCandidates::None
+        ));
+    }
+
+    #[test]
+    fn the_nearest_declaring_ancestor_wins() {
+        let base = class("pkg.Base", "python");
+        let mid = class("pkg.Mid", "python");
+        let child = class("pkg.Child", "python");
+        let far = method(&base, "member.far", "run", None);
+        let near = method(&mid, "member.near", "run", None);
+        let overlay = test_overlay(
+            vec![base.clone(), mid.clone(), child.clone(), far, near.clone()],
+            vec![extends(&mid, &base.id)],
+        );
+        let provider = FakeAncestry(vec![
+            PythonModelAncestor {
+                symbol: child.clone(),
+                member_surface_exact: true,
+            },
+            PythonModelAncestor {
+                symbol: mid.clone(),
+                member_surface_exact: true,
+            },
+            PythonModelAncestor {
+                symbol: base.clone(),
+                member_surface_exact: true,
+            },
+        ]);
+        match inherited_callable_candidates(
+            &overlay,
+            &locator("pkg.Child.run"),
+            Some(&provider),
+            &CancellationToken::new(),
+            PythonAncestrySnapshot::Matched(test_snapshot()),
+            python_inherited_owner(
+                &overlay,
+                &locator("pkg.Child.run"),
+                LocatorRole::Callable,
+                true,
+            ),
+        ) {
+            InheritedCallableCandidates::Records(records) => {
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].id, near.id);
+            }
+            _ => panic!("expected the nearest `run` declaration"),
+        }
+    }
+    #[test]
+    fn an_open_inventory_dominates_known_records() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::FamilyOpen;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+        let open = FamilyOpen::jvm("JVM selection incomplete");
+        for len in [0_usize, 1, 2, 5] {
+            assert!(matches!(
+                combined_model_disposition(SemanticModelOverlayDisposition::Open(open), len),
+                SemanticModelOverlayDisposition::Open(_)
+            ));
+        }
+        assert_eq!(
+            combined_model_disposition(SemanticModelOverlayDisposition::Unique, 0),
+            SemanticModelOverlayDisposition::Empty
+        );
+        assert_eq!(
+            combined_model_disposition(SemanticModelOverlayDisposition::Unique, 1),
+            SemanticModelOverlayDisposition::Unique
+        );
+        assert_eq!(
+            combined_model_disposition(SemanticModelOverlayDisposition::Conflict, 2),
+            SemanticModelOverlayDisposition::Conflict
+        );
+    }
+}

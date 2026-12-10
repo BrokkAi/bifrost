@@ -58,6 +58,10 @@ pub enum KnownValue {
     /// structural `IntegerLiteralValue`: `0x10` is `"16"`, a negated literal
     /// carries a leading `-`.
     Int(String),
+    /// A boolean literal.
+    Bool(bool),
+    /// A null literal.
+    Null,
 }
 
 /// What is known about the value at a site. Never empty.
@@ -168,8 +172,7 @@ pub struct SiteContext {
 }
 
 /// The wire form of a [`SiteContext`].
-#[cfg_attr(feature = "query-result-fixtures", derive(Default))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct SiteContextView {
     pub site: SiteLocationView,
     pub role: SiteRoleView,
@@ -208,7 +211,6 @@ pub enum SiteLocationView {
     },
 }
 
-#[cfg(feature = "query-result-fixtures")]
 impl Default for SiteLocationView {
     fn default() -> Self {
         Self::Source {
@@ -224,11 +226,10 @@ impl Default for SiteLocationView {
     }
 }
 
-#[cfg_attr(feature = "query-result-fixtures", derive(Default))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SiteRoleView {
-    #[cfg_attr(feature = "query-result-fixtures", default)]
+    #[default]
     Value,
     Call,
     Binding,
@@ -255,7 +256,6 @@ pub enum SiteValueView {
     Unknown { cause: UnknownValueCauseView },
 }
 
-#[cfg(feature = "query-result-fixtures")]
 impl Default for SiteValueView {
     fn default() -> Self {
         Self::Unknown {
@@ -274,9 +274,12 @@ pub enum KnownValueView {
     Int {
         value: AdmittedText,
     },
+    Bool {
+        value: bool,
+    },
+    Null,
 }
 
-#[cfg(feature = "query-result-fixtures")]
 impl Default for KnownValueView {
     fn default() -> Self {
         Self::Str {
@@ -285,11 +288,10 @@ impl Default for KnownValueView {
     }
 }
 
-#[cfg_attr(feature = "query-result-fixtures", derive(Default))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UnknownValueCauseView {
-    #[cfg_attr(feature = "query-result-fixtures", default)]
+    #[default]
     NotConstant,
     ConstantPayloadUnavailable,
     NoSourceNode,
@@ -298,15 +300,14 @@ pub enum UnknownValueCauseView {
     },
 }
 
-#[cfg_attr(feature = "query-result-fixtures", derive(Default))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NotAnalyzedCauseView {
     Unsupported {
         /// The `SemanticCapability` label.
         capability: AdmittedText,
     },
-    #[cfg_attr(feature = "query-result-fixtures", default)]
+    #[default]
     Unknown,
     ExceededBudget {
         /// The public budget lane label: source, rows, retained_bytes, files.
@@ -322,16 +323,18 @@ pub enum NotAnalyzedCauseView {
     },
 }
 
-#[cfg_attr(feature = "query-result-fixtures", derive(Default))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderErrorKind {
+    Budget,
+    Memory,
+    IndexOverflow,
     CandidateLocatorRefusal,
     SourceAccess,
     SourceAdmissionRefused,
     InvalidIdentity,
     InvalidArtifact,
-    #[cfg_attr(feature = "query-result-fixtures", default)]
+    #[default]
     Internal,
 }
 
@@ -434,6 +437,8 @@ pub fn role_view(
 pub enum SiteValueRef<'a> {
     Str(&'a str),
     Int { decimal: &'a str, negative: bool },
+    Bool(bool),
+    Null,
     Unknown(UnknownValueCauseRef<'a>),
 }
 
@@ -452,6 +457,8 @@ impl<'a> From<&'a SiteValue> for SiteValueRef<'a> {
                 decimal,
                 negative: false,
             },
+            SiteValue::Known(KnownValue::Bool(value)) => Self::Bool(*value),
+            SiteValue::Known(KnownValue::Null) => Self::Null,
             SiteValue::Unknown(cause) => Self::Unknown(match cause {
                 UnknownValueCause::NotConstant => UnknownValueCauseRef::NotConstant,
                 UnknownValueCause::ConstantPayloadUnavailable => {
@@ -482,6 +489,12 @@ pub fn value_view(
                     admission.copy(decimal)?
                 },
             },
+        },
+        SiteValueRef::Bool(value) => SiteValueView::Known {
+            value: KnownValueView::Bool { value },
+        },
+        SiteValueRef::Null => SiteValueView::Known {
+            value: KnownValueView::Null,
         },
         SiteValueRef::Unknown(cause) => SiteValueView::Unknown {
             cause: match cause {
@@ -585,19 +598,31 @@ pub fn not_analyzed_view(
         },
         NotAnalyzedCause::Cancelled => NotAnalyzedCauseView::Cancelled,
         NotAnalyzedCause::ProviderFailed(error) => NotAnalyzedCauseView::ProviderFailed {
-            error: match error {
-                SemanticProviderError::CandidateLocatorRefusal(_) => {
-                    ProviderErrorKind::CandidateLocatorRefusal
-                }
-                SemanticProviderError::SourceAccess(_) => ProviderErrorKind::SourceAccess,
-                SemanticProviderError::SourceAdmissionRefused { .. } => {
-                    ProviderErrorKind::SourceAdmissionRefused
-                }
-                SemanticProviderError::InvalidIdentity(_) => ProviderErrorKind::InvalidIdentity,
-                SemanticProviderError::InvalidArtifact(_) => ProviderErrorKind::InvalidArtifact,
-                SemanticProviderError::Internal(_) => ProviderErrorKind::Internal,
-            },
+            error: provider_error_kind(error),
             message: admission.formatted(format_args!("{error}"))?,
         },
     })
+}
+
+/// The provider category published in a site's typed unknown cause.
+pub fn provider_error_kind(error: &SemanticProviderError) -> ProviderErrorKind {
+    match error {
+        SemanticProviderError::Memory(_) => ProviderErrorKind::Memory,
+        SemanticProviderError::IndexOverflow(_) => ProviderErrorKind::IndexOverflow,
+        SemanticProviderError::CandidateLocatorRefusal(_) => {
+            ProviderErrorKind::CandidateLocatorRefusal
+        }
+        SemanticProviderError::SourceAccess(_) => ProviderErrorKind::SourceAccess,
+        SemanticProviderError::Operational {
+            cause: brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget,
+            ..
+        } => ProviderErrorKind::Budget,
+        SemanticProviderError::Operational { .. } => ProviderErrorKind::SourceAccess,
+        SemanticProviderError::SourceAdmissionRefused { .. } => {
+            ProviderErrorKind::SourceAdmissionRefused
+        }
+        SemanticProviderError::InvalidIdentity(_) => ProviderErrorKind::InvalidIdentity,
+        SemanticProviderError::InvalidArtifact(_) => ProviderErrorKind::InvalidArtifact,
+        SemanticProviderError::Internal(_) => ProviderErrorKind::Internal,
+    }
 }

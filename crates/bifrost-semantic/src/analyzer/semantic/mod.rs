@@ -6,13 +6,6 @@
 
 //! Language-neutral executable semantics and adapter contracts.
 
-macro_rules! count_idents {
-    ($($value:ident),* $(,)?) => {
-        <[()]>::len(&[$(count_idents!(@unit $value)),*])
-    };
-    (@unit $value:ident) => { () };
-}
-
 pub(crate) fn hash_arc_key<T: ?Sized, K: std::hash::Hash, H: std::hash::Hasher>(
     owner: &std::sync::Arc<T>,
     key: &K,
@@ -38,7 +31,10 @@ pub mod capabilities;
 #[doc(hidden)]
 pub mod cfg;
 pub mod cfg_algorithms;
+pub mod constant_eval;
+pub(crate) mod construction_memory;
 pub mod derivation_cause;
+mod fresh_container;
 pub mod icfg;
 pub mod ids;
 #[doc(hidden)]
@@ -52,6 +48,7 @@ pub mod partial_flow;
 pub mod property_reaching;
 pub mod provider;
 pub mod render;
+mod retained_weight;
 pub mod service;
 pub mod statement_entries;
 #[doc(hidden)]
@@ -94,6 +91,9 @@ pub use crate::analyzer::semantic::render::*;
 pub use crate::analyzer::semantic::service::SemanticCacheRevivalCensus;
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::analyzer::semantic::service::SemanticMaterializationCensus;
+pub use crate::analyzer::semantic::service::{
+    ReceiverAdjustmentRetention, SemanticModelActivationEvidenceRetention,
+};
 pub use crate::analyzer::semantic::service::{
     procedure_parts_retained_bytes, semantic_artifact_retained_bytes,
 };

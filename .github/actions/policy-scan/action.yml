@@ -34,14 +34,14 @@ inputs:
       install and uses a release or debug `bifrost` binary from the checkout,
       otherwise the `bifrost` already on PATH.
     required: false
-    default: v0.15.5
+    default: v0.16.0
   packs-source:
     description: >-
       Trusted JSON source selection with repository, exact rules_version and
       manifest_sha256 plus semantic_manifest_sha256. Optional inventory_url and inventory_sha256 select an
       HTTPS archive mirror. Invalid explicit selections never fall back.
       When empty and the scan needs host content, the action acquires the exact
-      public rules 0.5.1 and packs 0.6.0 descriptor pins. An empty value with
+      public rules 0.15.0 and packs 0.14.0 descriptor pins. An empty value with
       caller-prepared roots, or with only policy files, acquires nothing.
     required: false
     default: ''
@@ -108,7 +108,9 @@ inputs:
       that commit's content, every finding is classified new or persisting,
       and only new findings gate. Pass the pull request's base SHA for a
       changed-code-only gate. Requires a checkout deep enough to contain the
-      revision.
+      revision and its file contents: partial clones such as
+      `filter: blob:none` are not supported with diff-base, because base
+      files whose contents were never fetched are not compared.
     required: false
     default: ''
   full-evaluation:
@@ -272,7 +274,7 @@ runs:
         # scripts/release-dry-run.sh requires the engine this action installs
         # to admit and acquire this pin, and check-open-pack-selection.sh to
         # accept the result (pack-admission phase).
-        DEFAULT_PACK_SOURCE: '{"repository":"https://github.com/BrokkAi/bifrost-packs","rules_version":"0.5.1","manifest_sha256":"e607e5c360889805bf614ab05f96feda199f6ad3009d00f49158cd9f507ada6b","semantic_manifest_sha256":"dd8888f763f13732ede1f05a34c2bd205dad25705b3da967e9df949c14842570"}'
+        DEFAULT_PACK_SOURCE: '{"repository":"https://github.com/BrokkAi/bifrost-packs","rules_version":"0.15.0","manifest_sha256":"c286b91a04e0eb38f067a00d88a3508d8ce0259895fae75b8409a0e6e82009c5","semantic_manifest_sha256":"e88bda17ea9fac57137ee89b704d032dedd12ca3631633b0c682d94b18f99d75"}'
         POLICY_ROOT: ${{ env.BIFROST_OPEN_POLICY_PACK_ROOT }}
         SEMANTIC_ROOT: ${{ env.BIFROST_OPEN_SEMANTIC_PACK_BUNDLE }}
         POLICY_PACKS: ${{ steps.policy-selection.outputs.packs }}

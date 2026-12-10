@@ -20,7 +20,6 @@
 //! so it can run against the workspace at query time or against one file at
 //! parse time.
 
-use crate::analyzer::languages::PredeclaredBuiltinQueryStep;
 use crate::analyzer::languages::language_support_for_hook;
 
 use crate::analyzer::semantic::workspace_oracle::common::Interruption;
@@ -35,6 +34,7 @@ use crate::analyzer::semantic::workspace_oracle::RuntimeKeyedReadResult;
 use crate::analyzer::semantic::workspace_oracle::WorkspaceSemanticOracle;
 use brokk_bifrost_core::analyzer::reuse_verdict::Judged;
 
+use crate::analyzer::semantic::ANONYMOUS_OBJECT_SUPER_RECEIVER_UNMODELED;
 use crate::analyzer::semantic::AbstractObjectIdentity;
 use crate::analyzer::semantic::AccessPath;
 use crate::analyzer::semantic::AccessPathRoot;
@@ -66,6 +66,7 @@ use crate::analyzer::semantic::OracleCallContext;
 use crate::analyzer::semantic::OracleLimits;
 use crate::analyzer::semantic::ProcedureCallBoundary;
 use crate::analyzer::semantic::ProcedureHandle;
+use crate::analyzer::semantic::ProcedureKind;
 use crate::analyzer::semantic::ProcedurePortHandle;
 use crate::analyzer::semantic::ProcedurePortKind;
 use crate::analyzer::semantic::ProcedureReceiverBinding;
@@ -801,37 +802,8 @@ impl RelationProjectionHost for WorkspaceSemanticOracle<'_> {
         staged: &mut WorkStager,
         cancellation: &crate::CancellationToken,
     ) -> Result<bool, Interruption> {
-        let Some(support) = language_support_for_hook(
-            procedure.artifact().key().language().language(),
-            "predeclared_builtin_shadow_status_limited",
-        ) else {
-            return Ok(false);
-        };
-        let mut interrupted = None;
-        let mut query_step = |step| {
-            if matches!(step, PredeclaredBuiltinQueryStep::VisitCandidate)
-                && cancellation.is_cancelled()
-            {
-                interrupted = Some(Interruption::Cancelled);
-                return false;
-            }
-            staged.charge_work(SemanticWork {
-                nested_entries: 1,
-                ..SemanticWork::default()
-            });
-            true
-        };
-        let status = support.predeclared_builtin_shadow_status_limited(
-            self.workspace.analyzer(),
-            procedure.artifact().key().path().as_str(),
-            builtin.name(),
-            limit,
-            &mut query_step,
-        );
-        if let Some(stop) = interrupted {
-            return Err(stop);
-        }
-        Ok(status == Some(false))
+        self.workspace
+            .go_predeclared_scope_absent(procedure, builtin, limit, staged, cancellation)
     }
 
     /// The catch-binding events of `procedure` whose call cannot throw anything
@@ -1163,10 +1135,13 @@ impl RelationProjectionHost for WorkspaceSemanticOracle<'_> {
         call: &crate::analyzer::semantic::CallSiteHandle,
         request: &mut SemanticRequest<'_>,
     ) -> Result<Option<Box<str>>, SemanticProviderError> {
+        if !super::dispatch::ordinary_external_construction(self, call, request)? {
+            return Ok(None);
+        }
         let Some(target) = self
             .proven_external_targets(call, request)?
             .and_then(|targets| match targets.as_slice() {
-                [target] if target.member() == "<init>" && !target.has_receiver() => {
+                [(target, _)] if target.member() == "<init>" && !target.has_receiver() => {
                     Some(target.clone())
                 }
                 _ => None,
@@ -1196,27 +1171,31 @@ impl RelationProjectionHost for WorkspaceSemanticOracle<'_> {
         let Some(targets) = self.proven_external_targets(call, request)? else {
             return Ok(None);
         };
-        // The receiver's exact class is proven, so only the member that class
-        // owns can run; the residual override boundary names nothing else.
-        let [target] = targets.as_slice() else {
+        let [(declared, executed)] = targets.as_slice() else {
             return Ok(None);
         };
-        if target.owner_fqn() != receiver_class || !target.has_receiver() {
+        let target = executed.as_ref().unwrap_or(declared);
+        if !target.has_receiver() || target.owner_fqn() != receiver_class {
             return Ok(None);
         }
-        let language = call.procedure().artifact().key().language().language();
+        let analyzer = self.workspace.analyzer();
+        let procedure = call.procedure();
+        let artifact_key = procedure.artifact().key();
+        let language = artifact_key.language().language();
         let key = SemanticModelCallableKey::new(
             language.config_label(),
             target.owner_fqn(),
             target.member(),
-            target.has_receiver(),
+            true,
             target.arity(),
-        );
+        )
+        .with_ruby_member_domain(target.ruby_is_static);
+        let descriptor = target.selected_external_descriptor.as_ref();
         let Some(matched) = selected_model_callable(
-            self.workspace.analyzer(),
+            analyzer,
             &overlay,
             key,
-            target.selected_external_descriptor.as_ref(),
+            descriptor,
             &SemanticModelCallApplication::positional(target.arity()),
         ) else {
             return Ok(None);
@@ -1228,7 +1207,7 @@ impl RelationProjectionHost for WorkspaceSemanticOracle<'_> {
         let Some(callable) = matched.unique() else {
             return Ok(None);
         };
-        Ok(overlay.unique_complete_collection_flow(&callable.id))
+        Ok(overlay.unique_complete_collection_flow(&callable))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1535,24 +1514,33 @@ impl WorkspaceSemanticOracle<'_> {
                     procedure.artifact().key().language().language(),
                 ) else {
                     return Ok(SemanticOutcome::Complete {
-                        value: Arc::new(Default::default()),
+                        value: crate::analyzer::usages::common::MemoizedPayloadProjection::new(
+                            Default::default(),
+                        ),
                         work: Default::default(),
                     });
                 };
-                support
-                    .selected_payload_projection(
+                // Join while the memo's own capture is still open, so its
+                // ledger sees a refusal's verdict, not only the enclosing one.
+                self.join_judged(request.judged(|request| {
+                    support.selected_payload_projection(
                         self.workspace,
                         procedure,
                         snapshot.as_deref(),
                         request,
                     )
-                    .map(|outcome| outcome.map(Arc::new))
+                }))
+                .map(|outcome| {
+                    outcome.map(crate::analyzer::usages::common::MemoizedPayloadProjection::new)
+                })
             },
             |result| matches!(result, Ok(SemanticOutcome::Complete { .. })),
         );
         let result = (*guard).clone()?;
         drop(guard);
         if let SemanticOutcome::Complete { value, .. } = &result {
+            let memoized = value;
+            let value = memoized.projection();
             let retained = value.retained_census();
             if retained != SemanticWork::default() && !request.budget.has_replay_holder(value) {
                 if !built.get()
@@ -1567,8 +1555,19 @@ impl WorkspaceSemanticOracle<'_> {
                 // The cold producer already admitted these rows. Name their
                 // holder so repeated hits in this ledger do not pay twice.
                 request.budget.track_replay_holder(value, retained);
+                let (digest, artifacts, arenas, provenance) =
+                    memoized.evidence(procedure.artifact());
+                request.budget.record_payload_projection_reacquisition(
+                    value,
+                    procedure.durable_key(),
+                    *digest,
+                    artifacts.clone(),
+                    arenas.clone(),
+                    provenance.clone(),
+                );
             }
         }
+        let result = result.map(|memoized| memoized.projection().clone());
         Ok(if built.get() {
             result
         } else {
@@ -1771,7 +1770,7 @@ impl WorkspaceSemanticOracle<'_> {
         let mut caller_inert_drops = None;
         let mut caller_allocation_lifetimes = None;
         let caller_gaps = call.procedure().semantics().call_gap_candidates(&call_row);
-        for logical in caller_gaps {
+        for logical in &caller_gaps {
             let gap = logical.base;
             if interrupted.is_some() {
                 break;
@@ -1798,7 +1797,7 @@ impl WorkspaceSemanticOracle<'_> {
                                 let mut nested = staged.request(request.cancellation);
                                 let verdict = logical_gap_is_discharged(
                                     self,
-                                    logical,
+                                    *logical,
                                     call.procedure(),
                                     &mut nested,
                                     &mut caller_inert_drops,
@@ -1837,8 +1836,8 @@ impl WorkspaceSemanticOracle<'_> {
                                 .conservative_add(staged.budget.used().saturating_sub(before));
                             relevant
                         });
-            build.open |= relevant;
             if relevant {
+                build.mark_open(crate::analyzer::semantic::CallBindingPortIncomplete::OpenBinding);
                 build.gap_quality = merge_gap_quality(build.gap_quality, gap);
             }
         }
@@ -1926,8 +1925,8 @@ impl WorkspaceSemanticOracle<'_> {
                             .conservative_add(staged.budget.used().saturating_sub(before));
                         relevant
                     });
-            build.open |= relevant;
             if relevant {
+                build.mark_open(crate::analyzer::semantic::CallBindingPortIncomplete::OpenBinding);
                 build.gap_quality = merge_gap_quality(build.gap_quality, gap);
             }
         }
@@ -2048,6 +2047,18 @@ impl WorkspaceSemanticOracle<'_> {
                             .map(|evidence| evidence_handle(call.procedure(), evidence))
                             .transpose()?,
                     ),
+                    None if callee.semantics().kind() == ProcedureKind::Constructor
+                        && caller_gaps.iter().any(|logical| {
+                            let gap = logical.base;
+                            gap.point == call_row.point
+                                && gap.subject == SemanticGapSubject::CallSite(call_row.id)
+                                && gap.capability == SemanticCapability::ParameterFlow
+                                && gap.kind == SemanticGapKind::Unsupported
+                                && gap.detail.as_ref() == ANONYMOUS_OBJECT_SUPER_RECEIVER_UNMODELED
+                        }) =>
+                    {
+                        (None, None)
+                    }
                     None => {
                         match implicit_dispatch_receiver_actual(
                             call.procedure(),
@@ -2075,7 +2086,9 @@ impl WorkspaceSemanticOracle<'_> {
                     .chain(extra_evidence),
                 );
                 if !proven_complete(&evidence) {
-                    build.open = true;
+                    build.mark_open(
+                        crate::analyzer::semantic::CallBindingPortIncomplete::UnprovenEvidence,
+                    );
                 } else if build.can_retain(std::slice::from_ref(&evidence), 1, *self.limits()) {
                     if let Err(stop) = staged.admit(SemanticWork {
                         values: 2,
@@ -2099,7 +2112,7 @@ impl WorkspaceSemanticOracle<'_> {
                     build.truncated = true;
                 }
             } else {
-                build.open = true;
+                build.mark_open(crate::analyzer::semantic::CallBindingPortIncomplete::OpenBinding);
             }
         }
 
@@ -2142,8 +2155,83 @@ impl WorkspaceSemanticOracle<'_> {
             None
         };
 
+        // A static class the lowering read from a predeclared type name holds
+        // only while no same-package declaration redeclares that name (Go
+        // lets another file of the package declare `type int interface{}`).
+        // A class whose artifact cannot prove this is Unknown, so the
+        // conversion it would select fails closed (#10626).
+        // Only predeclared type readings feed static classes; an omitted
+        // builtin function call does not.
+        let cancellation = request.cancellation;
+        let predeclared_readings_hold = |procedure: &ProcedureHandle, staged: &mut WorkStager| {
+            for builtin in procedure
+                .artifact()
+                .go_predeclared_builtin_assumptions()
+                .iter()
+                .filter(|builtin| builtin.is_type())
+            {
+                if !self.go_builtin_scope_absent(
+                    procedure,
+                    *builtin,
+                    self.limits().dispatch_targets(),
+                    staged,
+                    cancellation,
+                )? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        let static_class_conversions = !call_row.arguments.is_empty()
+            && language_support_for_hook(
+                call.procedure().artifact().key().language().language(),
+                "static_class_argument_conversion",
+            )
+            .is_some();
+        let (caller_classes_hold, callee_classes_hold) = if static_class_conversions {
+            let classes_hold =
+                predeclared_readings_hold(call.procedure(), &mut staged).and_then(|caller| {
+                    predeclared_readings_hold(callee, &mut staged).map(|callee| (caller, callee))
+                });
+            match classes_hold {
+                Ok(classes_hold) => classes_hold,
+                Err(stop) => {
+                    return interrupted_call_bindings(
+                        call,
+                        candidate,
+                        context,
+                        build,
+                        stop,
+                        staged.work,
+                        *self.limits(),
+                    );
+                }
+            }
+        } else {
+            (true, true)
+        };
+
+        let open_before_arguments = std::mem::take(&mut build.open);
+        build.in_argument_group = true;
+        let has_last_formal = call_row
+            .arguments
+            .iter()
+            .any(|arg| matches!(arg.expansion, CallArgumentExpansion::LastFormal));
+        let last_formal = has_last_formal
+            .then(|| formals.last())
+            .flatten()
+            .filter(|(_, multiplicity, _, _, _)| matches!(multiplicity, FormalMultiplicity::One));
+        let mut last_formal_conflict = false;
         let mut formal_cursor = 0usize;
+        // This loop also binds named and rest formals, so it cannot use the
+        // runtime-position selector's cursor directly. Use the same language
+        // width rule to keep its positional cursor synchronized.
+        let support = crate::analyzer::languages::language_support(
+            call.procedure().artifact().key().language().language(),
+        );
+        let last_positional = call_row.last_positional_index();
         let mut positional_width_unknown = false;
+        let mut generic_argument_open = false;
         // A source that did not receive a retained mapping may still supply any
         // omitted formal (for example an unresolved spread, dynamic keyword,
         // duplicate, or invalid argument). Defaults are therefore withheld
@@ -2163,6 +2251,48 @@ impl WorkspaceSemanticOracle<'_> {
                 ..SemanticWork::default()
             });
             let actual = value_handle(call.procedure(), argument.value)?;
+            let width = support.map_or_else(
+                || {
+                    crate::analyzer::semantic::default_positional_width(
+                        argument,
+                        last_positional.is_some_and(|last| last > source_index),
+                    )
+                },
+                |support| {
+                    support.positional_width(
+                        argument,
+                        last_positional.is_some_and(|last| last > source_index),
+                    )
+                },
+            );
+            if matches!(argument.expansion, CallArgumentExpansion::Unclassified) {
+                match width {
+                    crate::analyzer::semantic::PositionalWidth::Unknown => {
+                        positional_width_unknown = true
+                    }
+                    crate::analyzer::semantic::PositionalWidth::One
+                        if !positional_width_unknown =>
+                    {
+                        if receiver_needs_actual {
+                            receiver_needs_actual = false;
+                        } else {
+                            while let Some((ordinal, multiplicity, _, passing_mode, _)) =
+                                formals.get(formal_cursor)
+                            {
+                                match multiplicity {
+                                    FormalMultiplicity::One => {
+                                        formal_cursor += 1;
+                                        if passing_mode.accepts_positional() && !bound_formals.contains(ordinal) { break; }
+                                    }
+                                    FormalMultiplicity::Rest(crate::analyzer::semantic::ArgumentDomain::Positional | crate::analyzer::semantic::ArgumentDomain::PositionalOrKeyword) if passing_mode.accepts_positional() => break,
+                                    FormalMultiplicity::Rest(_) => formal_cursor += 1,
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let explicit_receiver = receiver_needs_actual
                 && !positional_width_unknown
                 && matches!(
@@ -2192,6 +2322,10 @@ impl WorkspaceSemanticOracle<'_> {
                             formal_cursor += 1;
                             if passing_mode.accepts_positional() && !bound_formals.contains(ordinal)
                             {
+                                if last_formal.is_some_and(|(last, _, _, _, _)| last == ordinal) {
+                                    last_formal_conflict = true;
+                                    break None;
+                                }
                                 break Some((*ordinal, evidence, false, CallArgumentMember::Whole));
                             }
                         }
@@ -2215,7 +2349,13 @@ impl WorkspaceSemanticOracle<'_> {
                                 && bound_formals.contains(ordinal)
                         })
                     });
-                    if duplicate {
+                    let claims_last = last_formal.is_some_and(|(_, _, name, _, _)| {
+                        named.is_some() && name.as_deref() == named
+                    });
+                    if claims_last {
+                        last_formal_conflict = true;
+                    }
+                    if duplicate || claims_last {
                         None
                     } else {
                         let exact = named.and_then(|actual| {
@@ -2274,9 +2414,34 @@ impl WorkspaceSemanticOracle<'_> {
                     crate::analyzer::semantic::ArgumentDomain::Positional
                     | crate::analyzer::semantic::ArgumentDomain::PositionalOrKeyword,
                 ) => {
-                    positional_width_unknown = true;
-                    None
+                    let mapping = (!positional_width_unknown).then(|| crate::analyzer::semantic::oracle::call::exact_final_spread_formal(call, callee)).flatten()
+                        .and_then(|exact| formals.get(formal_cursor).filter(|(ordinal, _, _, _, _)| *ordinal == exact))
+                        .map(|(ordinal, _, _, _, evidence)| (*ordinal, evidence, true, CallArgumentMember::Whole));
+                    if mapping.is_none() && !positional_width_unknown {
+                        positional_width_unknown = true;
+                        for (ordinal, _, _, mode, _) in &formals[formal_cursor..] {
+                            if mode.accepts_positional() {
+                                let formal = ProcedurePortHandle::parameter(callee.clone(), *ordinal).map_err(|error| internal_contract("invalid callee argument port", error))?;
+                                build.mark_formal_open(formal, crate::analyzer::semantic::CallBindingPortIncomplete::OpenBinding);
+                            }
+                        }
+                    }
+                    mapping
                 }
+                // A trailing lambda binds the callee's last ordinary formal.
+                // Withhold the mapping when another source claimed that
+                // formal or an earlier source's coverage is unproven.
+                CallArgumentExpansion::LastFormal => last_formal
+                    .filter(|(ordinal, _, _, _, _)| {
+                        !last_formal_conflict
+                            && !argument_binding_uncertain
+                            && !positional_width_unknown
+                            && source_index + 1 == call_row.arguments.len()
+                            && !bound_formals.contains(ordinal)
+                    })
+                    .map(|(ordinal, _, _, _, evidence)| {
+                        (*ordinal, evidence, false, CallArgumentMember::Whole)
+                    }),
                 CallArgumentExpansion::Unclassified
                 | CallArgumentExpansion::Spread(_)
                 | CallArgumentExpansion::Direct(
@@ -2285,6 +2450,29 @@ impl WorkspaceSemanticOracle<'_> {
                 ) => None,
             }).map(|(ordinal, evidence, rest, member)| (Some(ordinal), evidence, rest, member))
             };
+            // The shared rule also covers language-defined and keyword spreads.
+            // Preserve this argument's named/rest binding, but never map a later
+            // positional actual after an unknown-width prefix.
+            if !matches!(argument.expansion, CallArgumentExpansion::LastFormal)
+                && matches!(width, crate::analyzer::semantic::PositionalWidth::Unknown)
+            {
+                positional_width_unknown = true;
+            }
+            if positional_width_unknown
+                && selected.is_none()
+                && matches!(
+                    argument.expansion,
+                    CallArgumentExpansion::Direct(
+                        crate::analyzer::semantic::ArgumentDomain::Positional
+                            | crate::analyzer::semantic::ArgumentDomain::PositionalOrKeyword
+                    ) | CallArgumentExpansion::Spread(
+                        crate::analyzer::semantic::ArgumentDomain::Positional
+                            | crate::analyzer::semantic::ArgumentDomain::PositionalOrKeyword
+                    )
+                )
+            {
+                build.incomplete_actuals.push(actual.id());
+            }
             let closure_evidence = vec![call_evidence.clone()];
             let mut relation_evidence = vec![closure_evidence.clone()];
             let mapping = if let Some((ordinal, formal_evidence_id, rest, member)) = selected {
@@ -2340,8 +2528,10 @@ impl WorkspaceSemanticOracle<'_> {
                             {
                                 completeness = EvidenceCompleteness::Partial(reason.clone().into());
                                 build.open = true;
+                                generic_argument_open = true;
                             } else if conversion.incomplete_reason.is_some() {
                                 build.open = true;
+                                generic_argument_open = true;
                             }
                             conversion.transfer
                         })
@@ -2365,6 +2555,7 @@ impl WorkspaceSemanticOracle<'_> {
                             );
                         }
                         build.open = true;
+                        generic_argument_open = true;
                     }
                     mapping = mapping.with_conversion(conversion);
                 }
@@ -2373,6 +2564,7 @@ impl WorkspaceSemanticOracle<'_> {
                 // boxed, so only parameter formals take the hook; languages that
                 // publish no classes return None from the default.
                 if let Some(ordinal) = ordinal
+                    && !matches!(argument.expansion, CallArgumentExpansion::Spread(_))
                     && let Some(support) = language_support_for_hook(
                         call.procedure().artifact().key().language().language(),
                         "static_class_argument_conversion",
@@ -2386,13 +2578,18 @@ impl WorkspaceSemanticOracle<'_> {
                             matches!(value.kind, SemanticValueKind::Parameter { ordinal: parameter, .. } if parameter == ordinal)
                                 .then_some(value.static_type_class)
                         })
+                        .filter(|_| callee_classes_hold)
                         .unwrap_or(crate::analyzer::semantic::StaticTypeClass::Unknown);
                     let value = call
                         .procedure()
                         .semantics()
                         .value(actual.id())
                         .expect("live actual");
-                    let mut actual_class = value.static_type_class;
+                    let mut actual_class = if caller_classes_hold {
+                        value.static_type_class
+                    } else {
+                        crate::analyzer::semantic::StaticTypeClass::Unknown
+                    };
                     // Resolving a call-result origin costs a dispatch; only pay it when
                     // the language's conversion for this formal depends on the actual.
                     if support.static_class_conversion_needs_actual(formal_class)
@@ -2447,6 +2644,21 @@ impl WorkspaceSemanticOracle<'_> {
                                         target.target().artifact().key(),
                                     ),
                                 );
+                                match predeclared_readings_hold(target.target(), &mut staged) {
+                                    Ok(true) => {}
+                                    Ok(false) => agrees = false,
+                                    Err(stop) => {
+                                        return interrupted_call_bindings(
+                                            call,
+                                            candidate,
+                                            context,
+                                            build,
+                                            stop,
+                                            staged.work,
+                                            *self.limits(),
+                                        );
+                                    }
+                                }
                                 let class = target
                                     .target()
                                     .semantics()
@@ -2474,6 +2686,7 @@ impl WorkspaceSemanticOracle<'_> {
                                 format!("argument conversion unknown: {reason:?}").into(),
                             );
                             build.open = true;
+                            generic_argument_open = true;
                         }
                         mapping = mapping.with_conversion(conversion);
                     }
@@ -2481,6 +2694,20 @@ impl WorkspaceSemanticOracle<'_> {
                 Some((mapping_evidence, mapping, proof, completeness))
             } else {
                 build.open = true;
+                if !(positional_width_unknown
+                    && matches!(
+                        argument.expansion,
+                        CallArgumentExpansion::Spread(
+                            crate::analyzer::semantic::ArgumentDomain::Positional
+                                | crate::analyzer::semantic::ArgumentDomain::PositionalOrKeyword
+                        ) | CallArgumentExpansion::Direct(
+                            crate::analyzer::semantic::ArgumentDomain::Positional
+                                | crate::analyzer::semantic::ArgumentDomain::PositionalOrKeyword
+                        )
+                    ))
+                {
+                    generic_argument_open = true;
+                }
                 argument_binding_uncertain = true;
                 None
             };
@@ -2520,8 +2747,15 @@ impl WorkspaceSemanticOracle<'_> {
             });
         }
 
+        build.in_argument_group = false;
+        let arguments_open = build.open;
+        build.open |= open_before_arguments;
+        if arguments_open && generic_argument_open {
+            build.mark_open(crate::analyzer::semantic::CallBindingPortIncomplete::OpenBinding);
+        }
+
         if receiver_needs_actual {
-            build.open = true;
+            build.mark_open(crate::analyzer::semantic::CallBindingPortIncomplete::OpenBinding);
             argument_binding_uncertain = true;
         }
 
@@ -2557,7 +2791,9 @@ impl WorkspaceSemanticOracle<'_> {
                     // An unreadable scan or a possibly mutated default leaves
                     // this particular omitted formal unproven. Positional and
                     // keyword-only metadata are checked independently.
-                    build.open = true;
+                    build.mark_open(
+                        crate::analyzer::semantic::CallBindingPortIncomplete::OpenBinding,
+                    );
                     continue;
                 }
                 if request.cancellation.is_cancelled() {
@@ -2570,7 +2806,9 @@ impl WorkspaceSemanticOracle<'_> {
                     evidence_handle(callee, default_evidence_id)?,
                 ]);
                 if !proven_complete(&evidence) {
-                    build.open = true;
+                    build.mark_open(
+                        crate::analyzer::semantic::CallBindingPortIncomplete::UnprovenEvidence,
+                    );
                     continue;
                 }
                 if !build.can_retain(std::slice::from_ref(&evidence), 1, *self.limits()) {
@@ -2619,12 +2857,16 @@ impl WorkspaceSemanticOracle<'_> {
                 let Ok(formal) =
                     ProcedurePortHandle::indexed_normal_return(callee.clone(), ordinal as u32)
                 else {
-                    build.open = true;
+                    build.mark_open(
+                        crate::analyzer::semantic::CallBindingPortIncomplete::OpenBinding,
+                    );
                     continue;
                 };
                 let evidence = dedup_evidence([call_evidence.clone(), callee_evidence.clone()]);
                 if !proven_complete(&evidence) {
-                    build.open = true;
+                    build.mark_open(
+                        crate::analyzer::semantic::CallBindingPortIncomplete::UnprovenEvidence,
+                    );
                     continue;
                 }
                 if !build.can_retain(std::slice::from_ref(&evidence), 1, *self.limits()) {
@@ -2659,7 +2901,9 @@ impl WorkspaceSemanticOracle<'_> {
                     // carrier for the callee's exception, so a binding set
                     // without it is not the complete answer.
                     if exceptional && call_row.exceptional_continuation.target().is_some() {
-                        build.open = true;
+                        build.mark_open(
+                            crate::analyzer::semantic::CallBindingPortIncomplete::OpenBinding,
+                        );
                     }
                     continue;
                 };
@@ -2679,9 +2923,21 @@ impl WorkspaceSemanticOracle<'_> {
                     // ordinary return binding.
                     continue;
                 }
+                if !exceptional && callee.semantics().has_indexed_normal_return() {
+                    if call
+                        .procedure()
+                        .semantics()
+                        .value_is_structurally_used(result_id)
+                    {
+                        build.open_result = Some((result_id, crate::analyzer::semantic::CallBindingPortIncomplete::LoneResultOfMultiResultCallee));
+                    }
+                    continue;
+                }
                 let evidence = dedup_evidence([call_evidence.clone(), callee_evidence.clone()]);
                 if !proven_complete(&evidence) {
-                    build.open = true;
+                    build.mark_open(
+                        crate::analyzer::semantic::CallBindingPortIncomplete::UnprovenEvidence,
+                    );
                     continue;
                 }
                 if !build.can_retain(std::slice::from_ref(&evidence), 1, *self.limits()) {
@@ -2716,10 +2972,15 @@ impl WorkspaceSemanticOracle<'_> {
             }
         }
 
-        if formals.iter().any(|(ordinal, multiplicity, _, _, _)| {
-            matches!(multiplicity, FormalMultiplicity::One) && !bound_formals.contains(ordinal)
-        }) {
-            build.open = true;
+        for (ordinal, multiplicity, _, _, _) in &formals {
+            if matches!(multiplicity, FormalMultiplicity::One) && !bound_formals.contains(ordinal) {
+                let formal = ProcedurePortHandle::parameter(callee.clone(), *ordinal)
+                    .map_err(|error| internal_contract("invalid callee argument port", error))?;
+                build.mark_formal_open(
+                    formal,
+                    crate::analyzer::semantic::CallBindingPortIncomplete::UnboundRequiredFormal,
+                );
+            }
         }
         if interrupted.is_none() && request.cancellation.is_cancelled() {
             interrupted = Some(Interruption::Cancelled);
@@ -2793,6 +3054,11 @@ impl WorkspaceSemanticOracle<'_> {
     }
 }
 
+type ProvenExternalTarget = (
+    crate::analyzer::semantic::UnmaterializedExternalTarget,
+    Option<crate::analyzer::semantic::UnmaterializedExternalTarget>,
+);
+
 impl WorkspaceSemanticOracle<'_> {
     /// The proven external targets of `call` when that is all dispatch leaves
     /// open: each external boundary is proven with only the callee body
@@ -2806,10 +3072,7 @@ impl WorkspaceSemanticOracle<'_> {
         &self,
         call: &crate::analyzer::semantic::CallSiteHandle,
         request: &mut SemanticRequest<'_>,
-    ) -> Result<
-        Option<Vec<crate::analyzer::semantic::UnmaterializedExternalTarget>>,
-        SemanticProviderError,
-    > {
+    ) -> Result<Option<Vec<ProvenExternalTarget>>, SemanticProviderError> {
         use crate::analyzer::semantic::{
             DispatchBoundaryKind, DispatchBoundaryPartialCause, EvidenceCompleteness, ProofStatus,
         };
@@ -2831,7 +3094,7 @@ impl WorkspaceSemanticOracle<'_> {
                             || boundary.partial_cause
                                 == Some(DispatchBoundaryPartialCause::ExternalBodyUnavailable)) =>
                 {
-                    targets.push(target.clone());
+                    targets.push((target.clone(), boundary.executed_external_target().cloned()));
                 }
                 (
                     DispatchBoundaryKind::Unresolved | DispatchBoundaryKind::HierarchyUnenumerated,

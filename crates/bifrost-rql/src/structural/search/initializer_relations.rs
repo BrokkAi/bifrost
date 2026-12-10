@@ -10,7 +10,10 @@ use super::*;
 use crate::analyzer::semantic::LengthDelimitedDigest;
 use crate::analyzer::usages::effects::EffectCoverage;
 
-use brokk_bifrost_flow::flow_state::{FlowStateAxis, FlowSubject, StateEventClass, StateEventRow};
+use brokk_bifrost_flow_api::flow_state::FlowSubject;
+use brokk_bifrost_flow_api::flow_state::StateEventRow;
+use brokk_bifrost_flow_lib::flow_state::FlowStateAxis;
+use brokk_bifrost_flow_lib::flow_state::StateEventClass;
 
 const INITIALIZER_RELATION_ID_DOMAIN: &[u8] = b"bifrost.code_query.self_initializer.v1";
 const INITIALIZER_RELATION_AXES: &[FlowStateAxis] = &[FlowStateAxis::BindingEvents];
@@ -61,6 +64,7 @@ pub(super) fn initializer_relation_expansions<'a>(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -76,7 +80,7 @@ pub(super) fn initializer_relation_expansions<'a>(
                     .language()
                     .language()
                     .config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "{} has incomplete C/C++ initializer syntax qualification ({})",
                     procedure.wire_id(),
                     candidates
@@ -142,7 +146,7 @@ pub(super) fn initializer_relation_expansions<'a>(
 }
 
 fn find_establishment<'a>(
-    derivation: &'a brokk_bifrost_flow::flow_state::FlowStateDerivation,
+    derivation: &'a brokk_bifrost_flow_lib::flow_state::FlowStateDerivation,
     candidate: &CppInitializerCandidate,
 ) -> Option<&'a StateEventRow> {
     let mut matches = derivation.events.iter().filter(|event| {
@@ -155,7 +159,7 @@ fn find_establishment<'a>(
 }
 
 fn find_read<'a>(
-    derivation: &'a brokk_bifrost_flow::flow_state::FlowStateDerivation,
+    derivation: &'a brokk_bifrost_flow_lib::flow_state::FlowStateDerivation,
     establishment: &StateEventRow,
     candidate: &CppInitializerCandidate,
 ) -> Option<&'a StateEventRow> {
@@ -193,6 +197,8 @@ fn exact_row(
     digest.push(&(candidate.access_range.start_byte as u64).to_le_bytes());
     digest.push(&(candidate.access_range.end_byte as u64).to_le_bytes());
     let mut value = AssignmentRelationValue {
+        name: None,
+        name_reason: None,
         related: Vec::new(),
         file: procedure.file().clone(),
         range: candidate.declaration_range,
@@ -280,6 +286,8 @@ fn relation_row(
     digest.push(verdict.as_bytes());
     pipeline_expansion(PipelineValue::AssignmentRelation(Box::new(
         AssignmentRelationValue {
+            name: None,
+            name_reason: None,
             related: Vec::new(),
             file: procedure.file().clone(),
             range: candidate.declaration_range,

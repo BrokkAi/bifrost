@@ -324,6 +324,19 @@ layer carries the paths and candidate identities; the language front end owns
 the interpretation. Parsing import text with delimiters would lose exactly the
 grammar distinctions the resolver needs.
 
+### JavaScript and TypeScript import paths
+
+JavaScript and TypeScript import resolution reads configured `tsconfig.json` and
+`jsconfig.json` paths, baseUrl, and workspace package names. A non-relative
+specifier that resolves to no workspace file is reported as an external
+boundary without proving that no workspace route exists. Ambient modules,
+non-registry dependencies, unreadable configurations, bundler aliases such as
+webpack and Vite aliases, and package.json `exports` subpaths or `imports` maps
+may supply such routes. Those routes can also be absent from both a file's
+forward import set and the reverse set of files that import a target. Packages
+reachable only through symlinked directories or other unlisted paths are not
+read. Follow-up issue #18757 tracks the non-relative boundary.
+
 ### Python import roots
 
 Each language front end reads its own project files to assign identities. For

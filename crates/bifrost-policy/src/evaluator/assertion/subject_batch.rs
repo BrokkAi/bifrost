@@ -1,15 +1,18 @@
 //! Complete subject selections shared inside one serial coordinator batch.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
 use brokk_bifrost_analysis::analyzer::ReadKey;
 use brokk_bifrost_analysis::analyzer::content_identity::WorkspaceContentIdentity;
 use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_judged;
-use brokk_bifrost_rql::structural::search::UnitExecutionResult;
+use brokk_bifrost_rql_api::structural::search::scope::{
+    NativeProducerObserver, NativeProducerProvenance,
+};
+use brokk_bifrost_rql_api::structural::search::unit_results::UnitExecutionResult;
 
-use crate::unit_execution::{reserve_unit_rows, unit_byte_grant_fits};
+use crate::unit_execution::{reserve_unit_rows_with_receipt, unit_byte_grant_fits};
 
 use super::*;
 
@@ -20,7 +23,7 @@ use super::*;
 /// that declares `inconclusive-on [depth_bound_reached]`, and without it for
 /// every other consumer. A product computed without the subproduct must never
 /// satisfy an opt-in consumer, so the opt-in bit is part of the key.
-type QueryKey = (String, bool, Option<String>);
+type QueryKey = (String, bool, bool, Option<String>);
 
 pub(crate) fn match_guard_batch_identity(policy: &LoadedPolicy) -> Option<String> {
     let PolicyAnalysis::Match { spec } = &policy.definition().analysis else {
@@ -59,10 +62,61 @@ pub(crate) fn match_guard_batch_identity(policy: &LoadedPolicy) -> Option<String
 /// that its own execution would have recorded.
 pub(crate) struct SubjectQueryBatch<'a> {
     analyzer: &'a dyn IAnalyzer,
+    pub(crate) anchor_hosts: Arc<crate::anchor_verifier::AnchorHostCache>,
     content: Option<WorkspaceContentIdentity>,
-    limits: brokk_bifrost_rql::structural::CodeQueryExecutionLimits,
+    limits: brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits,
     repeated: HashSet<QueryKey>,
+    observers: HashMap<QueryKey, Arc<BatchObservers>>,
     retained: Mutex<RetainedProducts>,
+}
+
+/// One verifier for each distinct bound among eligible consumers, including
+/// consumers that arrive only after the shared rows have been retained.
+#[derive(Debug)]
+struct BatchObservers(Vec<Arc<crate::anchor_verifier::AnchorVerifier>>);
+
+impl NativeProducerObserver for BatchObservers {
+    fn observe(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        producer: NativeProducerProvenance,
+        cancellation: Option<&CancellationToken>,
+    ) -> bool {
+        crate::anchor_verifier::AnchorVerifier::observe_many(
+            &self.0,
+            analyzer,
+            file,
+            producer,
+            cancellation,
+        )
+    }
+
+    fn interrupted(&self) {
+        if let Some(observer) = self.0.first() {
+            observer.interrupted();
+        }
+    }
+}
+
+type BoundObservers = BTreeMap<BTreeSet<Language>, Arc<crate::anchor_verifier::AnchorVerifier>>;
+
+fn register_observer(
+    observers: &mut HashMap<QueryKey, BoundObservers>,
+    key: QueryKey,
+    anchor: BTreeSet<Language>,
+    hosts: &Arc<crate::anchor_verifier::AnchorHostCache>,
+) {
+    observers
+        .entry(key)
+        .or_default()
+        .entry(anchor.clone())
+        .or_insert_with(|| {
+            Arc::new(crate::anchor_verifier::AnchorVerifier::with_host_cache(
+                Some(anchor),
+                hosts.clone(),
+            ))
+        });
 }
 
 /// Every product the batch holds, behind one lock so that reserving weight and
@@ -121,12 +175,20 @@ impl RetainableRows for Arc<ExecutedQueryRows> {
 
 impl RetainableRows for UnitExecutionResult {
     fn copy_with_budget(&self, budget: Option<&Arc<ExecutionMemoryBudget>>) -> Option<Self> {
-        let reservation = reserve_unit_rows(
-            &self.rows,
-            budget.expect("unit copy needs a budget").clone(),
-        )
-        .ok()?;
+        // The copied rows, receipt and bounded sample share one reservation;
+        // refusal skips this optional reuse and runs the query normally.
+        let mut reservation =
+            reserve_unit_rows_with_receipt(self, budget.expect("unit copy needs a budget").clone())
+                .ok()?;
         let mut copy = self.clone();
+        // Cloning may reduce spare capacity in the sample's vectors and strings.
+        if let Some(reservation) = Arc::get_mut(&mut reservation) {
+            reservation.release(
+                self.gap_sites
+                    .retained_heap_bytes()
+                    .saturating_sub(copy.gap_sites.retained_heap_bytes()),
+            );
+        }
         copy.memory_reservation = Some(reservation);
         Some(copy)
     }
@@ -165,6 +227,12 @@ pub(crate) struct SharedQueryUnits<'b> {
 }
 
 impl SharedQueryUnits<'_> {
+    pub(crate) fn observe_scope<'s>(
+        &self,
+        scope: CodeQueryExecutionScope<'s>,
+    ) -> CodeQueryExecutionScope<'s> {
+        self.batch.observe_scope(&self.query, scope)
+    }
     /// `execute`'s unit product for `seed` (`None` is the whole workspace),
     /// executed once for every consumer of this selector.
     pub(crate) fn execute(
@@ -218,12 +286,28 @@ impl From<ExecutedQueryRows> for ConsumedSubjectRows {
 }
 
 impl<'a> SubjectQueryBatch<'a> {
+    #[cfg(test)]
     pub(crate) fn new<'p>(
         analyzer: &'a dyn IAnalyzer,
         policies: impl Iterator<Item = &'p LoadedPolicy>,
         budget: &PolicyBudget,
     ) -> Self {
+        Self::new_with_host_cache(
+            analyzer,
+            policies,
+            budget,
+            crate::anchor_verifier::AnchorHostCache::new(None),
+        )
+    }
+
+    pub(crate) fn new_with_host_cache<'p>(
+        analyzer: &'a dyn IAnalyzer,
+        policies: impl Iterator<Item = &'p LoadedPolicy>,
+        budget: &PolicyBudget,
+        anchor_hosts: Arc<crate::anchor_verifier::AnchorHostCache>,
+    ) -> Self {
         let mut consumers = HashMap::<QueryKey, usize>::new();
+        let mut observers = HashMap::<QueryKey, BoundObservers>::new();
         for policy in policies {
             // Invalid selectors still fail in the ordinary evaluator. Planning
             // reuse must neither replace nor preempt that policy-local result.
@@ -243,24 +327,58 @@ impl<'a> SubjectQueryBatch<'a> {
                 _ => (None, false, None),
             };
             if let Some(query) = query {
-                *consumers
-                    .entry((
-                        query.to_canonical_json().to_string(),
-                        depth_opt_in,
-                        guard_identity,
-                    ))
-                    .or_default() += 1;
+                let key = (
+                    query.to_canonical_json().to_string(),
+                    depth_opt_in,
+                    policy.definition().barrier_out_at_sinks(),
+                    guard_identity,
+                );
+                *consumers.entry(key.clone()).or_default() += 1;
+                let output_bearing = match &policy.definition().analysis {
+                    PolicyAnalysis::Match { .. } => true,
+                    PolicyAnalysis::Assertion { spec } => spec
+                        .asserts
+                        .iter()
+                        .any(|assertion| !is_file_set_assertion(spec, assertion.id().as_str())),
+                    _ => false,
+                };
+                if output_bearing
+                    && let Some(anchor) = crate::anchor_domain::positive_anchor_languages(policy)
+                {
+                    register_observer(&mut observers, key, anchor, &anchor_hosts);
+                }
             }
         }
         Self {
             analyzer,
+            anchor_hosts,
             content: analyzer.workspace_content_identity(),
             limits: budget.query_limits(),
             repeated: consumers
                 .into_iter()
                 .filter_map(|(query, count)| (count > 1).then_some(query))
                 .collect(),
+            observers: observers
+                .into_iter()
+                .map(|(key, observers)| {
+                    (
+                        key,
+                        Arc::new(BatchObservers(observers.into_values().collect())),
+                    )
+                })
+                .collect(),
             retained: Mutex::new(RetainedProducts::default()),
+        }
+    }
+
+    fn observe_scope<'s>(
+        &self,
+        key: &QueryKey,
+        scope: CodeQueryExecutionScope<'s>,
+    ) -> CodeQueryExecutionScope<'s> {
+        match self.observers.get(key) {
+            Some(observer) => scope.with_native_producer_observer(observer.clone()),
+            None => scope,
         }
     }
 
@@ -270,6 +388,7 @@ impl<'a> SubjectQueryBatch<'a> {
         context: &PolicyEvaluationContext<'_>,
         budget: &PolicyBudget,
         depth_opt_in: bool,
+        barrier_out_at_sinks: bool,
     ) -> ConsumedSubjectRows {
         self.execute_with_guards(
             query,
@@ -277,20 +396,29 @@ impl<'a> SubjectQueryBatch<'a> {
             context.flow_resources(),
             budget,
             depth_opt_in,
+            barrier_out_at_sinks,
             None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::evaluator) fn execute_with_guards(
         &self,
         query: &CodeQuery,
         context: &PolicyEvaluationContext<'_>,
-        flow_resources: brokk_bifrost_rql::SemanticFlowResources,
+        flow_resources: brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
         budget: &PolicyBudget,
         depth_opt_in: bool,
+        barrier_out_at_sinks: bool,
         guard_identity: Option<String>,
     ) -> ConsumedSubjectRows {
         let memory = context.execution_memory_budget(budget);
+        let observer_key = (
+            query.to_canonical_json().to_string(),
+            depth_opt_in,
+            barrier_out_at_sinks,
+            guard_identity.clone(),
+        );
         let execute = || {
             let _timing = brokk_bifrost_analysis::profiling::scope("policy.subject_scan");
             let executed = match context.workspace {
@@ -301,9 +429,13 @@ impl<'a> SubjectQueryBatch<'a> {
                     query,
                     budget.query_limits(),
                     context.cancellation,
-                    CodeQueryExecutionScope::whole_workspace()
-                        .with_execution_memory_budget(memory.clone())
-                        .with_depth_bound_status(depth_opt_in),
+                    self.observe_scope(
+                        &observer_key,
+                        CodeQueryExecutionScope::whole_workspace()
+                            .with_execution_memory_budget(memory.clone())
+                            .with_depth_bound_status(depth_opt_in)
+                            .with_barrier_out_at_sinks(barrier_out_at_sinks),
+                    ),
                 ),
                 None => execute_code_query_unit_only_in_scope(
                     context.analyzer,
@@ -312,9 +444,13 @@ impl<'a> SubjectQueryBatch<'a> {
                     query,
                     budget.query_limits(),
                     context.cancellation,
-                    CodeQueryExecutionScope::whole_workspace()
-                        .with_execution_memory_budget(memory.clone())
-                        .with_depth_bound_status(depth_opt_in),
+                    self.observe_scope(
+                        &observer_key,
+                        CodeQueryExecutionScope::whole_workspace()
+                            .with_execution_memory_budget(memory.clone())
+                            .with_depth_bound_status(depth_opt_in)
+                            .with_barrier_out_at_sinks(barrier_out_at_sinks),
+                    ),
                 ),
             };
             Arc::new(ExecutedQueryRows::of_semantic(executed))
@@ -324,6 +460,7 @@ impl<'a> SubjectQueryBatch<'a> {
             context.analyzer,
             budget.query_limits(),
             depth_opt_in,
+            barrier_out_at_sinks,
             guard_identity,
         ) {
             Some(key) => self.reuse_or_execute(
@@ -342,21 +479,28 @@ impl<'a> SubjectQueryBatch<'a> {
             let bytes = rows
                 ._memory_reservation
                 .as_ref()
-                .map_or(0, |charge| charge.bytes());
+                .map_or(0, |charge| charge.bytes())
+                .saturating_add(
+                    rows._owner_reservation
+                        .as_ref()
+                        .map_or(0, |charge| charge.bytes()),
+                );
             match memory.try_reserve_local_only(bytes) {
                 Ok(charge) => Some(charge),
                 Err(error) => {
                     let mut diagnostics = Vec::new();
-                    brokk_bifrost_rql::structural::search::push_memory_budget_diagnostic(
+                    brokk_bifrost_rql_api::engine::wrappers::push_memory_budget_diagnostic(
                         &mut diagnostics,
                         error,
                         "shared_assertion_subject",
                     );
                     return ExecutedQueryRows {
+            gap_sites: Default::default(),
+                        gap_receipt: GapReceipt::Gap(brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown),
                         items: Vec::new(),
                         evidence: Vec::new(),
                         completion: CodeQueryCompletion::Incomplete {
-                            codes: vec![CodeQueryDiagnosticCode::PipelineBudgetExhausted],
+                            codes: vec![CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted],
                         },
                         depth_bound_status: rows.depth_bound_status,
                         truncated: false,
@@ -367,6 +511,7 @@ impl<'a> SubjectQueryBatch<'a> {
                         ),
                         candidate_sites: None,
                         _memory_reservation: None,
+                        _owner_reservation: None,
                     }.into();
                 }
             }
@@ -393,27 +538,45 @@ impl<'a> SubjectQueryBatch<'a> {
         query: &CodeQuery,
         analyzer: &dyn IAnalyzer,
         workspace: Option<&WorkspaceAnalyzer>,
-        limits: brokk_bifrost_rql::structural::CodeQueryExecutionLimits,
+        limits: brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits,
         depth_opt_in: bool,
+        barrier_out_at_sinks: bool,
     ) -> Option<SharedQueryUnits<'_>> {
-        self.query_units_with_guards(query, analyzer, workspace, limits, depth_opt_in, None)
+        self.query_units_with_guards(
+            query,
+            analyzer,
+            workspace,
+            limits,
+            depth_opt_in,
+            barrier_out_at_sinks,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_units_with_guards(
         &self,
         query: &CodeQuery,
         analyzer: &dyn IAnalyzer,
         workspace: Option<&WorkspaceAnalyzer>,
-        limits: brokk_bifrost_rql::structural::CodeQueryExecutionLimits,
+        limits: brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits,
         depth_opt_in: bool,
+        barrier_out_at_sinks: bool,
         guard_identity: Option<String>,
     ) -> Option<SharedQueryUnits<'_>> {
         assert!(
             workspace.is_some(),
             "shared query units are executed with the workspace oracles"
         );
-        self.repeated_key(query, analyzer, limits, depth_opt_in, guard_identity)
-            .map(|query| SharedQueryUnits { batch: self, query })
+        self.repeated_key(
+            query,
+            analyzer,
+            limits,
+            depth_opt_in,
+            barrier_out_at_sinks,
+            guard_identity,
+        )
+        .map(|query| SharedQueryUnits { batch: self, query })
     }
 
     /// `query`'s key when this batch may serve it: more than one policy
@@ -423,8 +586,9 @@ impl<'a> SubjectQueryBatch<'a> {
         &self,
         query: &CodeQuery,
         analyzer: &dyn IAnalyzer,
-        limits: brokk_bifrost_rql::structural::CodeQueryExecutionLimits,
+        limits: brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits,
         depth_opt_in: bool,
+        barrier_out_at_sinks: bool,
         guard_identity: Option<String>,
     ) -> Option<QueryKey> {
         assert!(
@@ -441,6 +605,7 @@ impl<'a> SubjectQueryBatch<'a> {
         let key = (
             query.to_canonical_json().to_string(),
             depth_opt_in,
+            barrier_out_at_sinks,
             guard_identity,
         );
         self.repeated.contains(&key).then_some(key)
@@ -600,7 +765,7 @@ mod tests {
                 workspace.analyzer(),
                 Arc::clone(&first_reads),
             );
-            batch.execute(&query, &context, &budget, false)
+            batch.execute(&query, &context, &budget, false, false)
         };
         let request_charge = shared.live_bytes();
         let retained = producer.local_live_bytes();
@@ -611,7 +776,7 @@ mod tests {
                 workspace.analyzer(),
                 Arc::clone(&second_reads),
             );
-            batch.execute(&query, &context, &budget, false)
+            batch.execute(&query, &context, &budget, false, false)
         };
         assert!(retained > 0);
         assert_eq!(consumer.local_live_bytes(), retained);
@@ -619,7 +784,7 @@ mod tests {
         let narrow = ExecutionMemoryBudget::new(retained - 1, Some(shared.clone()));
         let refused = {
             let _memory = PolicyMemoryScope::install(narrow.clone());
-            batch.execute(&query, &context, &budget, false)
+            batch.execute(&query, &context, &budget, false, false)
         };
         assert!(matches!(
             refused.completion,
@@ -677,7 +842,7 @@ mod tests {
                 workspace.analyzer(),
                 None,
                 |retained| &mut retained.subjects,
-                (query.to_canonical_json().to_string(), false, None),
+                (query.to_canonical_json().to_string(), false, false, None),
                 None,
                 || {
                     let detailed = brokk_bifrost_rql::structural::search::execute_code_query_detailed_eager_index_workspace(
@@ -701,7 +866,7 @@ mod tests {
                 workspace.analyzer(),
                 Arc::clone(&second_reads),
             );
-            batch.execute(&query, &context, &budget, false)
+            batch.execute(&query, &context, &budget, false, false)
         };
         assert!(Arc::ptr_eq(&first, &second.rows));
         assert_eq!(first_reads.persistence_refusals(), 1);
@@ -735,7 +900,7 @@ mod tests {
             incremental: None,
             identifier_typos: None,
         };
-        let complete = batch.execute(&query, &context, &budget, false);
+        let complete = batch.execute(&query, &context, &budget, false, false);
         assert_eq!(complete.completion, CodeQueryCompletion::Complete);
         let mut limits = budget.query_limits();
         limits.max_scanned_source_bytes = 1;
@@ -744,7 +909,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        let bounded = batch.execute(&query, &context, &narrow, false);
+        let bounded = batch.execute(&query, &context, &narrow, false, false);
         let independent = ExecutedQueryRows::of_detailed(
             brokk_bifrost_rql::structural::search::execute_code_query_detailed_eager_index(
                 workspace.analyzer(),
@@ -761,12 +926,12 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
         context.cancellation = Some(&token);
-        let cancelled = batch.execute(&query, &context, &budget, false);
+        let cancelled = batch.execute(&query, &context, &budget, false, false);
         assert_eq!(cancelled.completion, CodeQueryCompletion::Cancelled);
         assert!(!Arc::ptr_eq(&complete.rows, &cancelled.rows));
         context.cancellation = None;
         let _scope = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &token);
-        let cancelled = batch.execute(&query, &context, &budget, false);
+        let cancelled = batch.execute(&query, &context, &budget, false, false);
         assert!(!Arc::ptr_eq(&complete.rows, &cancelled.rows));
     }
 
@@ -800,7 +965,7 @@ mod tests {
             incremental: None,
             identifier_typos: None,
         };
-        let rows = batch.execute(&query, &context, &budget, false);
+        let rows = batch.execute(&query, &context, &budget, false, false);
         assert_ne!(rows.completion, CodeQueryCompletion::Complete);
         assert!(
             batch

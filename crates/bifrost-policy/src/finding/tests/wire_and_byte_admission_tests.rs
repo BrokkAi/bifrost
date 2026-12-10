@@ -118,8 +118,8 @@ fn stored_assertion_accepts_one_omitted_derivation() {
     wire["effect_derivations_truncated"] = json!(true);
     wire["omitted_effect_derivations_lower_bound"] = json!(1);
     let decoded: AssertionFindingEvidence = serde_json::from_value(wire).unwrap();
-    assert!(decoded.effect_derivations_truncated);
-    assert_eq!(decoded.omitted_effect_derivations_lower_bound, 1);
+    assert!(decoded.effect_derivations_truncated());
+    assert_eq!(decoded.omitted_effect_derivations_lower_bound(), 1);
 }
 
 #[test]
@@ -246,6 +246,7 @@ fn retained_report_cap_counts_anchor_owned_bytes() {
             PolicyRunCompletion::Complete
         };
         PolicyRun::try_new(
+            None,
             loaded.definition().metadata.id.clone(),
             loaded.semantic_hash(),
             finding.analysis_type(),
@@ -263,7 +264,19 @@ fn retained_report_cap_counts_anchor_owned_bytes() {
         let long = make_finding(kind, &suffix);
         // Only the owned anchor text changes. This delta is independent of
         // the retained-size implementation being checked.
-        let exact_bytes = short.retained_size() + suffix.len() - 1;
+        let with_sample = short.retained_size() + suffix.len() - 1;
+        let exact_bytes = with_sample - short.gap_sites_heap_bytes();
+        if short.gap_sites_heap_bytes() > 0 {
+            let budget = PolicyBudget::builder()
+                .with_max_retained_report_bytes(with_sample - 1)
+                .unwrap()
+                .build()
+                .unwrap();
+            let trimmed = make_run(long.clone(), &budget).unwrap();
+            assert!(
+                matches!(trimmed.completion(), PolicyRunCompletion::Inconclusive { gap_sites: Some(sites), .. } if sites.items.is_empty() && sites.omitted_count == 1)
+            );
+        }
         let exact = PolicyBudget::builder()
             .with_max_retained_report_bytes(exact_bytes)
             .unwrap()

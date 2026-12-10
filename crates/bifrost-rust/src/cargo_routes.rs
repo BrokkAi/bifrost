@@ -1,8 +1,9 @@
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
-use brokk_bifrost_core::path_normalization::NormalizePath;
+use brokk_bifrost_core::path_utils::normalize_relative_path_from;
 use semver::{Version, VersionReq};
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -234,7 +235,7 @@ impl RustRoutePathFacts for SelectedRustRoutePathFacts<'_> {
 }
 
 use brokk_bifrost_core::analyzer::rust_facts::{
-    RustCfgCondition, RustModuleRouteFact, RustModuleRouteFacts, RustVisibility,
+    RustCfgCondition, RustMacroUseForm, RustModuleRouteFact, RustModuleRouteFacts, RustVisibility,
 };
 
 use crate::cargo_config::RustCargoConfiguration;
@@ -947,11 +948,13 @@ pub struct RustCargoDeclaredModule {
     /// Byte offset of this `mod` declaration, including an item-macro argument
     /// when the route was recovered from a passthrough expansion.
     pub declaration_start_byte: usize,
-    /// Byte offset at which a `#[macro_use]` module becomes visible to its
+    /// Byte offset at which a `macro_use` module becomes visible to its
     /// parent scope. `usize::MAX` means the module does not import macros.
     pub visibility_start_byte: usize,
-    /// Whether this `mod` item imports its child's module-scope macros.
-    pub imports_macros: bool,
+    /// Whether this `mod` item imports its child's module-scope macros: an
+    /// outer `#[macro_use]`, or the child file's own root `#![macro_use]`
+    /// (`RustMacroUseForm::Possible` for a root `cfg_attr` that may add it).
+    pub macro_use: RustMacroUseForm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -967,11 +970,11 @@ pub struct RustCargoModuleDeclaration {
     /// Byte offset of the `mod` declaration, including an item-macro argument
     /// when the route was recovered from a passthrough expansion.
     pub declaration_start_byte: usize,
-    /// Byte offset at which a `#[macro_use]` module becomes visible to its
+    /// Byte offset at which a `macro_use` module becomes visible to its
     /// parent scope. `usize::MAX` means the module does not import macros.
     pub visibility_start_byte: usize,
     /// Whether this module route imports its child's module-scope macros.
-    pub imports_macros: bool,
+    pub macro_use: RustMacroUseForm,
     /// Whether the `mod x;` item carries a bare `#[cfg(test)]`, so the declared
     /// file is compiled into test builds only. The canonical route facts carry
     /// this structured verdict; only the bare predicate counts.
@@ -1396,9 +1399,12 @@ impl RustCargoRouteIndex {
                         .get(&edge.file)
                         .is_some_and(|roots| roots.contains(target))
                     {
+                        // Only a certain `macro_use` carries definitions up: a
+                        // `Possible` one is decided by the crate derivation,
+                        // which keeps such an invocation open.
                         parents_by_file.entry(edge.file.clone()).or_default().push((
                             file.clone(),
-                            edge.imports_macros,
+                            edge.macro_use == RustMacroUseForm::Yes,
                             edge.visibility_start_byte,
                         ));
                     }
@@ -1522,6 +1528,7 @@ impl RustCargoRouteIndex {
                         facts,
                         file == *target,
                         &bindings,
+                        module_route_facts,
                     ))
                 };
                 for edge in file_edges.iter() {
@@ -1605,6 +1612,7 @@ impl RustCargoRouteIndex {
                         facts,
                         is_crate_root,
                         passthrough_macros,
+                        module_route_facts,
                     ))
                 };
                 external_module_declarations.extend(file_edges.iter().map(|edge| {
@@ -1616,7 +1624,7 @@ impl RustCargoRouteIndex {
                         visibility: edge.visibility.clone(),
                         declaration_start_byte: edge.declaration_start_byte,
                         visibility_start_byte: edge.visibility_start_byte,
-                        imports_macros: edge.imports_macros,
+                        macro_use: edge.macro_use,
                         test_gated: edge.test_gated,
                     }
                 }));
@@ -1891,7 +1899,7 @@ impl RustCargoRouteIndex {
                 test_gated: declaration.test_gated,
                 declaration_start_byte: declaration.declaration_start_byte,
                 visibility_start_byte: declaration.visibility_start_byte,
-                imports_macros: declaration.imports_macros,
+                macro_use: declaration.macro_use,
             }];
             let items = if declaration.declared_modules.is_empty() {
                 &fallback[..]
@@ -2635,6 +2643,7 @@ impl<'a> ModuleEdgeCache<'a> {
                         facts,
                         is_crate_root,
                         &HashMap::default(),
+                        module_route_facts,
                     )
                 })
                 .unwrap_or_default(),
@@ -2747,6 +2756,7 @@ fn module_child_edges_with(
     facts: &RustModuleRouteFacts,
     is_crate_root: bool,
     passthrough_macros: &HashMap<String, Vec<RustVisibleItemMacroDefinition>>,
+    module_route_facts: &HashMap<ProjectFile, RustModuleRouteFacts>,
 ) -> Vec<RustExternalModuleChild> {
     if facts.routes.is_empty() {
         return Vec::new();
@@ -2836,6 +2846,17 @@ fn module_child_edges_with(
             continue;
         }
         let scope = &scopes[route.scope];
+        let child_root_macro_use = |child: &ProjectFile| {
+            module_route_facts
+                .get(child)
+                .map_or(RustMacroUseForm::No, |child| child.root_macro_use)
+        };
+        let mount = ModuleRouteMount {
+            scope,
+            test_gated,
+            owner_imports_macros: facts.scopes[route.scope].imports_macros,
+            child_root_macro_use: &child_root_macro_use,
+        };
         match &route.path_attribute {
             Some(attribute) => {
                 let Some(base) = scope.path_directory.as_ref() else {
@@ -2845,15 +2866,7 @@ fn module_child_edges_with(
                 else {
                     continue;
                 };
-                push_module_child(
-                    paths,
-                    root,
-                    relative,
-                    route,
-                    test_gated,
-                    scope,
-                    &mut children,
-                );
+                push_module_child(paths, root, relative, route, &mount, &mut children);
             }
             None => {
                 let Some(base) = scope.module_directory.as_ref() else {
@@ -2863,15 +2876,7 @@ fn module_child_edges_with(
                     base.join(&route.module_name).with_extension("rs"),
                     base.join(&route.module_name).join("mod.rs"),
                 ] {
-                    push_module_child(
-                        paths,
-                        root,
-                        relative,
-                        route,
-                        test_gated,
-                        scope,
-                        &mut children,
-                    );
+                    push_module_child(paths, root, relative, route, &mount, &mut children);
                 }
             }
         }
@@ -2884,25 +2889,48 @@ fn module_child_edges_with(
     children
 }
 
+/// What one `mod` route needs besides its own facts to become a module edge.
+#[derive(Clone, Copy)]
+struct ModuleRouteMount<'a> {
+    scope: &'a ResolvedModuleScope,
+    test_gated: bool,
+    /// The scope that holds the route is itself a `macro_use` chain to the file root.
+    owner_imports_macros: bool,
+    /// The `macro_use` form of the root of the file a candidate path names.
+    child_root_macro_use: &'a dyn Fn(&ProjectFile) -> RustMacroUseForm,
+}
+
 /// Keep `relative` as a module edge when it names a file that exists.
 fn push_module_child(
     paths: &dyn RustRoutePathFacts,
     root: &Path,
     relative: PathBuf,
     route: &RustModuleRouteFact,
-    test_gated: bool,
-    scope: &ResolvedModuleScope,
+    mount: &ModuleRouteMount<'_>,
     children: &mut Vec<RustExternalModuleChild>,
 ) {
+    let ModuleRouteMount {
+        scope,
+        test_gated,
+        owner_imports_macros,
+        child_root_macro_use,
+    } = *mount;
     let candidate = ProjectFile::new(root.to_path_buf(), relative);
     if !paths.file_exists(&candidate) {
         paths.deny_candidate(&candidate);
         return;
     }
-    let visibility_start_byte = if route.imports_macros {
-        route.declaration_end
-    } else {
+    // `route.imports_macros` already holds the owner chain and the outer
+    // attribute; the child file's own root decides the rest (#15837).
+    let macro_use = RustMacroUseForm::of_mount(
+        route.imports_macros,
+        owner_imports_macros,
+        child_root_macro_use(&candidate),
+    );
+    let visibility_start_byte = if macro_use == RustMacroUseForm::No {
         usize::MAX
+    } else {
+        route.declaration_end
     };
     children.push(RustExternalModuleChild {
         file: candidate,
@@ -2912,10 +2940,10 @@ fn push_module_child(
             test_gated,
             declaration_start_byte: route.declaration_start,
             visibility_start_byte,
-            imports_macros: route.imports_macros,
+            macro_use,
         }],
         visibility: route.visibility.clone(),
-        imports_macros: route.imports_macros,
+        macro_use,
         test_gated,
         declaration_start_byte: route.declaration_start,
         visibility_start_byte,
@@ -2927,7 +2955,7 @@ struct RustExternalModuleChild {
     file: ProjectFile,
     declaring_module: String,
     visibility: RustVisibility,
-    imports_macros: bool,
+    macro_use: RustMacroUseForm,
     test_gated: bool,
     /// Each declaration this edge merges, by the module it creates.
     declared_modules: Vec<RustCargoDeclaredModule>,
@@ -2955,12 +2983,20 @@ fn sort_and_merge_module_children(children: &mut Vec<RustExternalModuleChild>) {
             retained.declaration_start_byte = retained
                 .declaration_start_byte
                 .min(duplicate.declaration_start_byte);
-            if duplicate.imports_macros {
-                retained.visibility_start_byte = retained
-                    .visibility_start_byte
-                    .min(duplicate.visibility_start_byte);
+            // The edge's macro offset belongs to its strongest mount: an earlier
+            // `Possible` mount must not make a later certain one visible sooner.
+            match duplicate.macro_use.cmp(&retained.macro_use) {
+                std::cmp::Ordering::Greater => {
+                    retained.macro_use = duplicate.macro_use;
+                    retained.visibility_start_byte = duplicate.visibility_start_byte;
+                }
+                std::cmp::Ordering::Equal => {
+                    retained.visibility_start_byte = retained
+                        .visibility_start_byte
+                        .min(duplicate.visibility_start_byte);
+                }
+                std::cmp::Ordering::Less => {}
             }
-            retained.imports_macros |= duplicate.imports_macros;
             // Mutually exclusive declarations of the same module
             // (`#[cfg(test)] mod x;` beside `#[cfg(not(test))] mod x;`) merge
             // into one edge here. The file is compiled outside tests as soon as
@@ -3014,7 +3050,7 @@ fn rust_latest_visible_item_macro(
 /// than the literal's source spelling. This helper is public for structured
 /// consumers that read paths from macro arguments.
 pub fn rust_static_string_literal(literal: Node<'_>, source: &str) -> Option<String> {
-    rust_static_string_literal_with_ranges(literal, source).map(|literal| literal.value)
+    rust_static_string_literal_visit(literal, source, &mut |_, _| {})
 }
 
 /// Decoded literal text paired with source-backed unescaped content ranges.
@@ -3029,34 +3065,42 @@ pub fn rust_static_string_literal_with_ranges(
     literal: Node<'_>,
     source: &str,
 ) -> Option<RustLiteralText> {
+    let mut ranges = Vec::new();
+    let value = rust_static_string_literal_visit(literal, source, &mut |decoded, original| {
+        ranges.push((decoded, original));
+    })?;
+    Some(RustLiteralText { value, ranges })
+}
+
+fn rust_static_string_literal_visit(
+    literal: Node<'_>,
+    source: &str,
+    range: &mut dyn FnMut(std::ops::Range<usize>, std::ops::Range<usize>),
+) -> Option<String> {
     if literal.has_error() {
         return None;
     }
+    let spelling = source.get(literal.byte_range())?;
     match literal.kind() {
         "raw_string_literal" => {
-            let spelling = source.get(literal.start_byte()..literal.end_byte())?;
             if !spelling.starts_with('r') {
                 return None;
             }
             let content = literal.named_child(0)?;
-            (content.kind() == "string_content" && content.next_named_sibling().is_none()).then(
-                || {
-                    source
-                        .get(content.start_byte()..content.end_byte())
-                        .map(|text| RustLiteralText {
-                            value: text.to_string(),
-                            ranges: vec![(0..text.len(), content.byte_range())],
-                        })
-                },
-            )?
+            if content.kind() != "string_content" || content.next_named_sibling().is_some() {
+                return None;
+            }
+            let text = source.get(content.byte_range())?;
+            let mut value = String::with_capacity(spelling.len());
+            value.push_str(text);
+            range(0..text.len(), content.byte_range());
+            Some(value)
         }
         "string_literal" => {
-            let spelling = source.get(literal.start_byte()..literal.end_byte())?;
             if !spelling.starts_with('"') {
                 return None;
             }
-            let mut decoded = String::new();
-            let mut ranges = Vec::new();
+            let mut decoded = String::with_capacity(spelling.len());
             let mut trim_continuation_whitespace = false;
             let mut cursor = literal.walk();
             for child in literal.named_children(&mut cursor) {
@@ -3070,10 +3114,10 @@ pub fn rust_static_string_literal_with_ranges(
                             text
                         };
                         let start = decoded.len();
-                        ranges.push((
+                        range(
                             start..start + text.len(),
                             child.end_byte() - text.len()..child.end_byte(),
-                        ));
+                        );
                         decoded.push_str(text);
                     }
                     "escape_sequence" => match rust_cooked_string_escape(text)? {
@@ -3088,10 +3132,7 @@ pub fn rust_static_string_literal_with_ranges(
                     _ => return None,
                 }
             }
-            Some(RustLiteralText {
-                value: decoded,
-                ranges,
-            })
+            Some(decoded)
         }
         _ => None,
     }
@@ -3166,25 +3207,30 @@ pub(crate) fn inferred_cargo_target_paths(
         return Vec::new();
     }
     match kind {
+        // The `.rs` suffix is appended to the whole target name. A dotted
+        // name is a value, not a path suffix: `foo.bar` infers
+        // `examples/foo.bar.rs`, and that file's stem is `foo.bar` again.
         RustCargoTargetKind::Binary => {
             let mut paths = Vec::new();
-            if normalize_crate_name(name) == normalize_crate_name(package_name) {
+            // Cargo's inferred `src/main.rs` bin takes the package name EXACTLY
+            // (`package foo_bar` and `[[bin]] name="foo-bar"` do not match).
+            if name == package_name {
                 paths.push(PathBuf::from("src/main.rs"));
             }
-            paths.push(Path::new("src/bin").join(name).with_extension("rs"));
+            paths.push(Path::new("src/bin").join(format!("{name}.rs")));
             paths.push(Path::new("src/bin").join(name).join("main.rs"));
             paths
         }
         RustCargoTargetKind::Example => vec![
-            Path::new("examples").join(name).with_extension("rs"),
+            Path::new("examples").join(format!("{name}.rs")),
             Path::new("examples").join(name).join("main.rs"),
         ],
         RustCargoTargetKind::Test => vec![
-            Path::new("tests").join(name).with_extension("rs"),
+            Path::new("tests").join(format!("{name}.rs")),
             Path::new("tests").join(name).join("main.rs"),
         ],
         RustCargoTargetKind::Bench => vec![
-            Path::new("benches").join(name).with_extension("rs"),
+            Path::new("benches").join(format!("{name}.rs")),
             Path::new("benches").join(name).join("main.rs"),
         ],
         RustCargoTargetKind::Library | RustCargoTargetKind::Build => Vec::new(),
@@ -3232,25 +3278,39 @@ pub(crate) fn cargo_manifest_has_explicit_target(manifest: &RustCargoManifestDoc
         })
 }
 
-pub fn auto_cargo_target_kind(
-    relative: &Path,
-    bins: bool,
-    examples: bool,
-    tests: bool,
-    benches: bool,
-) -> Option<RustCargoTargetKind> {
+/// A shape Cargo's automatic target discovery recognizes. The package's
+/// `auto*` flags decide whether an instance is enabled; `src/main.rs` is the
+/// one shape whose Cargo target name comes from the package, not the file.
+enum AutomaticCargoTarget<'a> {
+    /// `src/main.rs`, whose Cargo target name is the package name exactly.
+    PackageBinary,
+    /// A file stem or directory Cargo uses unchanged as the target name.
+    Named {
+        kind: RustCargoTargetKind,
+        name: &'a str,
+    },
+}
+
+/// Cargo's inferred target name for one directory entry: the entry must be
+/// UTF-8 and must not be hidden (a leading `.`). Cargo skips both when it
+/// infers `src/bin`, `examples`, `tests` and `benches` targets.
+fn inferred_target_name(name: &OsStr) -> Option<&str> {
+    let name = name.to_str()?;
+    (!name.starts_with('.')).then_some(name)
+}
+
+fn automatic_cargo_target(relative: &Path) -> Option<AutomaticCargoTarget<'_>> {
     let components: Vec<_> = relative.components().collect();
     match components.as_slice() {
         [Component::Normal(directory), Component::Normal(file)] => {
-            if bins && *directory == "src" && *file == "main.rs" {
-                Some(RustCargoTargetKind::Binary)
+            if *directory == "src" && *file == "main.rs" {
+                Some(AutomaticCargoTarget::PackageBinary)
             } else if Path::new(file).extension().is_some_and(|ext| ext == "rs") {
-                match directory.to_str() {
-                    Some("examples") if examples => Some(RustCargoTargetKind::Example),
-                    Some("tests") if tests => Some(RustCargoTargetKind::Test),
-                    Some("benches") if benches => Some(RustCargoTargetKind::Bench),
-                    _ => None,
-                }
+                let kind = automatic_directory_target_kind(directory)?;
+                Some(AutomaticCargoTarget::Named {
+                    kind,
+                    name: inferred_target_name(Path::new(*file).file_stem()?)?,
+                })
             } else {
                 None
             }
@@ -3260,19 +3320,19 @@ pub fn auto_cargo_target_kind(
             Component::Normal(second),
             Component::Normal(third),
         ] => {
-            if bins
-                && *first == "src"
+            if *first == "src"
                 && *second == "bin"
                 && Path::new(third).extension().is_some_and(|ext| ext == "rs")
             {
-                Some(RustCargoTargetKind::Binary)
+                Some(AutomaticCargoTarget::Named {
+                    kind: RustCargoTargetKind::Binary,
+                    name: inferred_target_name(Path::new(*third).file_stem()?)?,
+                })
             } else if *third == "main.rs" {
-                match first.to_str() {
-                    Some("examples") if examples => Some(RustCargoTargetKind::Example),
-                    Some("tests") if tests => Some(RustCargoTargetKind::Test),
-                    Some("benches") if benches => Some(RustCargoTargetKind::Bench),
-                    _ => None,
-                }
+                Some(AutomaticCargoTarget::Named {
+                    kind: automatic_directory_target_kind(first)?,
+                    name: inferred_target_name(second)?,
+                })
             } else {
                 None
             }
@@ -3280,11 +3340,65 @@ pub fn auto_cargo_target_kind(
         [
             Component::Normal(src),
             Component::Normal(bin),
-            Component::Normal(_),
+            Component::Normal(directory),
             Component::Normal(main),
-        ] => (bins && *src == "src" && *bin == "bin" && *main == "main.rs")
-            .then_some(RustCargoTargetKind::Binary),
+        ] if *src == "src" && *bin == "bin" && *main == "main.rs" => {
+            Some(AutomaticCargoTarget::Named {
+                kind: RustCargoTargetKind::Binary,
+                name: inferred_target_name(directory)?,
+            })
+        }
         _ => None,
+    }
+}
+
+fn automatic_directory_target_kind(directory: &OsStr) -> Option<RustCargoTargetKind> {
+    match directory.to_str() {
+        Some("examples") => Some(RustCargoTargetKind::Example),
+        Some("tests") => Some(RustCargoTargetKind::Test),
+        Some("benches") => Some(RustCargoTargetKind::Bench),
+        _ => None,
+    }
+}
+
+pub fn auto_cargo_target_kind(
+    relative: &Path,
+    bins: bool,
+    examples: bool,
+    tests: bool,
+    benches: bool,
+) -> Option<RustCargoTargetKind> {
+    let (kind, enabled) = match automatic_cargo_target(relative)? {
+        AutomaticCargoTarget::PackageBinary => (RustCargoTargetKind::Binary, bins),
+        AutomaticCargoTarget::Named { kind, .. } => {
+            let enabled = match kind {
+                RustCargoTargetKind::Binary => bins,
+                RustCargoTargetKind::Example => examples,
+                RustCargoTargetKind::Test => tests,
+                RustCargoTargetKind::Bench => benches,
+                RustCargoTargetKind::Library | RustCargoTargetKind::Build => false,
+            };
+            (kind, enabled)
+        }
+    };
+    enabled.then_some(kind)
+}
+
+/// The exact Cargo target name an inferred target of `kind` at `relative_root`
+/// has, when that root is the kind's automatic shape. `main.rs` keeps the
+/// package name exactly; every other root keeps its file stem or directory.
+pub(crate) fn inferred_cargo_target_name(
+    kind: RustCargoTargetKind,
+    relative_root: &Path,
+    package_name: &str,
+) -> Option<String> {
+    match automatic_cargo_target(relative_root)? {
+        AutomaticCargoTarget::PackageBinary => {
+            (kind == RustCargoTargetKind::Binary).then(|| package_name.to_owned())
+        }
+        AutomaticCargoTarget::Named { kind: shape, name } => {
+            (shape == kind).then(|| name.to_owned())
+        }
     }
 }
 
@@ -3321,6 +3435,16 @@ pub fn effective_cargo_dependency<'a>(
     Some((dependency.as_table()?, directory))
 }
 
+/// An unstable path base requires configuration not represented by this
+/// selected path resolver; it cannot establish a local target.
+pub fn cargo_dependency_path_base_unknown(value: &toml::Value) -> bool {
+    value.as_table().is_some_and(cargo_path_table_base_unknown)
+}
+
+pub(crate) fn cargo_path_table_base_unknown(table: &toml::Table) -> bool {
+    table.contains_key("path") && table.contains_key("base")
+}
+
 /// Resolve workspace inheritance without losing string-form requirements.
 /// Member feature/optional settings remain on the raw member declaration.
 pub fn cargo_dependency_value<'a>(
@@ -3342,13 +3466,21 @@ pub fn cargo_dependency_value<'a>(
         return Some((dependency, manifest_directory.to_path_buf()));
     }
     let workspace_directory =
-        cargo_workspace_manifest_directory(root, manifest_directory, manifest, manifests)?;
-    let dependency = manifests
-        .get(&workspace_directory)?
+        cargo_selected_workspace_directory(root, manifest_directory, manifest, manifests)?;
+    let workspace_manifest = manifests.get(&workspace_directory)?;
+    let edition = cargo_package_edition(root, manifest_directory, manifest, manifests)?;
+    let inherited = workspace_manifest
         .get("workspace")?
         .get("dependencies")?
         .get(exposed_name)?;
-    Some((dependency, workspace_directory))
+    crate::cargo_manifest::validate_inherited_workspace_dependency(
+        exposed_name,
+        inherited,
+        dependency,
+        &edition,
+    )
+    .ok()?;
+    Some((inherited, workspace_directory))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3362,50 +3494,73 @@ pub fn cargo_dependency_directory_with(
     configuration: &RustCargoConfiguration,
     resolve_path: &mut impl FnMut(&Path, &Path) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    let effective = cargo_dependency_value(
+    cargo_dependency_directory_for_build_root(
         root,
         manifest_directory,
         manifest,
         exposed_name,
         raw_dependency,
         manifests,
-    );
-    let dependency = effective
-        .as_ref()
-        .and_then(|(value, directory)| value.as_table().map(|table| (table, directory)));
+        configuration,
+        None,
+        resolve_path,
+    )
+}
+
+/// Resolve workspace inheritance at the declaring package, but apply patches
+/// from the workspace whose build is being modeled.
+#[allow(clippy::too_many_arguments)]
+pub fn cargo_dependency_directory_for_build_root(
+    root: &Path,
+    manifest_directory: &Path,
+    manifest: &RustCargoManifestDocument,
+    exposed_name: &str,
+    raw_dependency: &toml::Value,
+    manifests: &HashMap<PathBuf, RustCargoManifestDocument>,
+    configuration: &RustCargoConfiguration,
+    build_workspace: Option<&Path>,
+    resolve_path: &mut impl FnMut(&Path, &Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let (effective, base) = cargo_dependency_value(
+        root,
+        manifest_directory,
+        manifest,
+        exposed_name,
+        raw_dependency,
+        manifests,
+    )?;
+    if cargo_dependency_path_base_unknown(effective) {
+        return None;
+    }
+    let dependency = effective.as_table();
     dependency
-        .as_ref()
-        .and_then(|(dependency, _)| dependency.get("path"))
+        .and_then(|dependency| dependency.get("path"))
         .and_then(toml::Value::as_str)
-        .and_then(|path| {
-            resolve_path(
-                effective
-                    .as_ref()
-                    .map(|(_, base)| base.as_path())
-                    .unwrap_or(manifest_directory),
-                Path::new(path),
-            )
-        })
+        .and_then(|path| resolve_path(&base, Path::new(path)))
         .or_else(|| {
             // `[patch]` lives on the workspace manifest and in the Cargo
             // configuration read from the workspace root, and names the
             // package, not the exposed alias. Resolve both here so the patch
             // lookup below reads already-resolved inputs.
-            let dependency = dependency.as_ref().map(|(dependency, _)| *dependency);
             let package_name = dependency
                 .and_then(|dependency| dependency.get("package"))
                 .and_then(toml::Value::as_str)
                 .unwrap_or(exposed_name);
-            let workspace_directory =
-                cargo_workspace_manifest_directory(root, manifest_directory, manifest, manifests)?;
+            let workspace_directory = match build_workspace {
+                Some(workspace) => workspace.to_path_buf(),
+                None => cargo_selected_workspace_directory(
+                    root,
+                    manifest_directory,
+                    manifest,
+                    manifests,
+                )?,
+            };
             cargo_patched_dependency_directory(
                 root,
                 &workspace_directory,
                 package_name,
                 dependency,
-                effective
-                    .as_ref()
-                    .map_or(raw_dependency, |(value, _)| *value),
+                effective,
                 manifests,
                 configuration,
                 resolve_path,
@@ -3413,21 +3568,46 @@ pub fn cargo_dependency_directory_with(
         })
 }
 
-fn cargo_dependency_patches(
+impl crate::cargo_config::RustCargoConfigPatch {
+    pub(crate) fn package_name(&self) -> &str {
+        self.entry
+            .get("package")
+            .and_then(toml::Value::as_str)
+            .unwrap_or(&self.name)
+    }
+}
+
+pub(crate) fn cargo_dependency_patches(
     workspace_directory: &Path,
     source_name: &str,
     manifests: &HashMap<PathBuf, RustCargoManifestDocument>,
     configuration: &RustCargoConfiguration,
 ) -> Vec<crate::cargo_config::RustCargoConfigPatch> {
+    cargo_dependency_patches_checked(workspace_directory, source_name, manifests, configuration).0
+}
+
+pub(crate) fn cargo_dependency_patches_checked(
+    workspace_directory: &Path,
+    source_name: &str,
+    manifests: &HashMap<PathBuf, RustCargoManifestDocument>,
+    configuration: &RustCargoConfiguration,
+) -> (Vec<crate::cargo_config::RustCargoConfigPatch>, bool) {
     let mut configured = configuration.patches(workspace_directory, source_name);
-    let manifest_patches = manifests
-        .get(workspace_directory)
-        .and_then(|manifest| manifest.get("patch"))
-        .and_then(|patch| patch.get(source_name))
-        .and_then(toml::Value::as_table);
+    let selection = crate::cargo_config::RustCargoManifestPatchSelection::new(
+        manifests
+            .get(workspace_directory)
+            .and_then(|manifest| manifest.get("patch")),
+        source_name,
+    );
+    let incomplete = configuration.has_unclassifiable_patches(workspace_directory, source_name)
+        || configuration.unresolved_external_patch_sources(workspace_directory)
+        || selection.unclassifiable();
+    let entries = selection.entries.and_then(toml::Value::as_table);
+    let configured_names: std::collections::BTreeSet<_> =
+        configured.iter().map(|patch| patch.name.clone()).collect();
     // Configuration replaces the manifest entry with the same patch name.
-    for (name, patch) in manifest_patches.into_iter().flatten() {
-        if configured.iter().any(|patch| patch.name == *name) {
+    for (name, patch) in entries.into_iter().flatten() {
+        if configured_names.contains(name) {
             continue;
         }
         if let Some(entry) = patch.as_table() {
@@ -3435,10 +3615,11 @@ fn cargo_dependency_patches(
                 name: name.clone(),
                 entry: entry.clone(),
                 base: workspace_directory.to_path_buf(),
+                path_selected: true,
             });
         }
     }
-    configured
+    (configured, incomplete)
 }
 
 /// Candidate patches before reading package/version metadata. A failed parse
@@ -3470,7 +3651,7 @@ pub(crate) fn cargo_expected_dependency_patch_manifests(
         return Vec::new();
     };
     let Some(workspace) =
-        cargo_workspace_manifest_directory(Path::new(""), manifest_directory, manifest, manifests)
+        cargo_selected_workspace_directory(Path::new(""), manifest_directory, manifest, manifests)
     else {
         return Vec::new();
     };
@@ -3480,11 +3661,11 @@ pub(crate) fn cargo_expected_dependency_patch_manifests(
         .unwrap_or(name);
     cargo_dependency_patches(&workspace, source, manifests, configuration)
         .into_iter()
-        .filter(|patch| {
-            patch.name == package_name
-                || patch.entry.get("package").and_then(toml::Value::as_str) == Some(package_name)
-        })
+        .filter(|patch| patch.package_name() == package_name)
         .filter_map(|patch| {
+            if patch.path_unproved() || cargo_path_table_base_unknown(&patch.entry) {
+                return None;
+            }
             super::selected_context::normalize_selected_path(
                 &patch.base,
                 Path::new(patch.entry.get("path")?.as_str()?),
@@ -3506,38 +3687,45 @@ fn cargo_patched_dependency_directory(
     resolve_path: &mut impl FnMut(&Path, &Path) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     let source_name = cargo_dependency_patch_source(dependency, raw_dependency)?;
-    let patches =
-        cargo_dependency_patches(workspace_directory, source_name, manifests, configuration);
-    let patches = patches
-        .iter()
-        .map(|patch| (patch.name.as_str(), &patch.entry, patch.base.as_path()));
+    let (patches, incomplete) = cargo_dependency_patches_checked(
+        workspace_directory,
+        source_name,
+        manifests,
+        configuration,
+    );
+    if incomplete {
+        return None;
+    }
     let version_requirement =
         match cargo_dependency_version_requirement(dependency, raw_dependency)? {
             Some(requirement) => Some(VersionReq::parse(requirement).ok()?),
             None => None,
         };
-    let mut compatible_directories = patches
-        .filter(|(patch_name, patch, _)| {
-            *patch_name == package_name
-                || patch.get("package").and_then(toml::Value::as_str) == Some(package_name)
-        })
-        .filter_map(|(_, patch, base)| {
-            let path = patch.get("path")?.as_str().map(Path::new)?;
-            let directory = resolve_path(base, path)?;
-            let patched_manifest = manifests.get(&directory)?;
-            let package = patched_manifest.get("package")?.as_table()?;
-            if package.get("name")?.as_str()? != package_name {
-                return None;
-            }
-            let patched_version =
-                cargo_package_string(root, &directory, patched_manifest, manifests, "version")
-                    .and_then(|version| Version::parse(&version).ok())?;
-            version_requirement
-                .as_ref()
-                .is_none_or(|requirement| requirement.matches(&patched_version))
-                .then_some(directory)
-        })
-        .collect::<Vec<_>>();
+    let mut compatible_directories = Vec::new();
+    for patch in &patches {
+        if patch.package_name() != package_name {
+            continue;
+        }
+        if patch.path_unproved() || cargo_path_table_base_unknown(&patch.entry) {
+            return None;
+        }
+        // Every plausible contender must be represented before a unique local
+        // patch can be selected; only known name/version mismatches can drop it.
+        let path = patch.entry.get("path")?.as_str()?;
+        let directory = resolve_path(&patch.base, Path::new(path))?;
+        let candidate = manifests.get(&directory)?;
+        if candidate.package_name()? != package_name {
+            continue;
+        }
+        let version = cargo_package_string(root, &directory, candidate, manifests, "version")
+            .and_then(|version| Version::parse(&version).ok())?;
+        if version_requirement
+            .as_ref()
+            .is_none_or(|requirement| requirement.matches(&version))
+        {
+            compatible_directories.push(directory);
+        }
+    }
     compatible_directories.sort();
     compatible_directories.dedup();
     match compatible_directories.as_slice() {
@@ -3583,6 +3771,21 @@ fn cargo_dependency_version_requirement<'a>(
     Some(version)
 }
 
+/// The consuming package's edition, including workspace inheritance. Unknown
+/// or malformed editions cannot certify inherited dependency semantics.
+pub fn cargo_package_edition(
+    root: &Path,
+    manifest_directory: &Path,
+    manifest: &RustCargoManifestDocument,
+    manifests: &HashMap<PathBuf, RustCargoManifestDocument>,
+) -> Option<String> {
+    let edition = match manifest.get("package")?.get("edition") {
+        None => "2015".to_owned(),
+        Some(_) => cargo_package_string(root, manifest_directory, manifest, manifests, "edition")?,
+    };
+    matches!(edition.as_str(), "2015" | "2018" | "2021" | "2024").then_some(edition)
+}
+
 pub fn cargo_package_string(
     root: &Path,
     manifest_directory: &Path,
@@ -3602,13 +3805,41 @@ pub fn cargo_package_string(
     {
         return None;
     }
-    cargo_workspace_manifest_directory(root, manifest_directory, manifest, manifests)
+    cargo_selected_workspace_directory(root, manifest_directory, manifest, manifests)
         .and_then(|workspace_directory| manifests.get(&workspace_directory))
         .and_then(|workspace| workspace.get("workspace"))
         .and_then(|workspace| workspace.get("package"))
         .and_then(|package| package.get(field))
         .and_then(toml::Value::as_str)
         .map(str::to_string)
+}
+
+/// Whether a Cargo version requirement accepts an exact version. `None` when
+/// the requirement or the version is not valid Cargo semver.
+pub fn cargo_requirement_matches_version(requirement: &str, version: &str) -> Option<bool> {
+    let requirement = VersionReq::parse(requirement).ok()?;
+    let version = Version::parse(version).ok()?;
+    Some(requirement.matches(&version))
+}
+
+/// Resolve a Cargo path within the selected project, without clamping an escape.
+/// Absolute declarations require an absolute project root and must start there;
+/// paths need not exist, since callers also use them as acquisition witnesses.
+pub fn cargo_selected_path(root: &Path, base: &Path, path: &Path) -> Option<PathBuf> {
+    let base = normalize_relative_path_from(Path::new(""), base)?;
+    if path.is_absolute() {
+        if !root.is_absolute() {
+            return None;
+        }
+        // A root containing traversal is not a proven physical anchor.
+        if root.components().any(|c| matches!(c, Component::ParentDir)) {
+            return None;
+        }
+        let relative = path.strip_prefix(root).ok()?;
+        normalize_relative_path_from(Path::new(""), relative)
+    } else {
+        normalize_relative_path_from(&base, path)
+    }
 }
 
 pub fn cargo_workspace_manifest_directory(
@@ -3619,24 +3850,17 @@ pub fn cargo_workspace_manifest_directory(
 ) -> Option<PathBuf> {
     let explicit_workspace = manifest
         .get("package")
-        .and_then(|package| package.get("workspace"))
-        .and_then(toml::Value::as_str)
-        .and_then(|path| {
-            root.join(manifest_directory)
-                .join(path)
-                .normalize()
-                .strip_prefix(root.to_path_buf().normalize())
-                .ok()
-                .map(Path::to_path_buf)
-        });
-    explicit_workspace
-        .or_else(|| {
-            manifest_directory.ancestors().find_map(|directory| {
-                manifests
-                    .get(directory)
-                    .filter(|manifest| manifest.get("workspace").is_some())
-                    .map(|_| directory.to_path_buf())
-            })
+        .and_then(|package| package.get("workspace"));
+    if let Some(pointer) = explicit_workspace {
+        return cargo_selected_path(root, manifest_directory, Path::new(pointer.as_str()?));
+    }
+    manifest_directory
+        .ancestors()
+        .find_map(|directory| {
+            manifests
+                .get(directory)
+                .filter(|manifest| manifest.get("workspace").is_some())
+                .map(|_| directory.to_path_buf())
         })
         .or_else(|| {
             manifest
@@ -3644,6 +3868,26 @@ pub fn cargo_workspace_manifest_directory(
                 .is_some()
                 .then(|| manifest_directory.to_path_buf())
         })
+}
+
+/// Resolve an acquired workspace owner. The lexical helper above also returns
+/// contained missing explicit paths so acquisition can request their manifests.
+pub fn cargo_selected_workspace_directory(
+    root: &Path,
+    manifest_directory: &Path,
+    manifest: &RustCargoManifestDocument,
+    manifests: &HashMap<PathBuf, RustCargoManifestDocument>,
+) -> Option<PathBuf> {
+    let directory =
+        cargo_workspace_manifest_directory(root, manifest_directory, manifest, manifests)?;
+    if manifest
+        .get("package")
+        .and_then(|package| package.get("workspace"))
+        .is_some()
+    {
+        manifests.get(&directory)?.get("workspace")?.as_table()?;
+    }
+    Some(directory)
 }
 
 /// Cargo workspace exclusions are literal directories, including descendants.
@@ -3687,6 +3931,116 @@ mod tests {
     use crate::test_helpers::write_fixture_file as write;
     use brokk_bifrost_test_macros::hardwon;
     use tree_sitter::Parser;
+
+    #[test]
+    #[hardwon("#17095: Cargo workspace paths must not clamp traversal or fall back to an ancestor")]
+    fn cargo_workspace_pointer_is_authoritative_and_contained() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let selected =
+            |base: &str, path: &str| cargo_selected_path(&root, Path::new(base), Path::new(path));
+        assert_eq!(selected("nested/app", "../.."), Some(PathBuf::new()));
+        assert_eq!(
+            selected("nested/app", "../other/../missing"),
+            Some(PathBuf::from("nested/missing"))
+        );
+        assert_eq!(selected("app", "../.."), None);
+        assert_eq!(
+            cargo_selected_path(Path::new(""), Path::new("app"), Path::new("../..")),
+            None
+        );
+        assert_eq!(
+            cargo_selected_path(&root, Path::new("app"), &root.join("missing")),
+            Some(PathBuf::from("missing"))
+        );
+        assert_eq!(
+            cargo_selected_path(Path::new(""), Path::new("app"), &root.join("missing")),
+            None
+        );
+        assert_eq!(
+            cargo_selected_path(&root, Path::new("app"), &root.join("../outside")),
+            None
+        );
+        assert_eq!(selected("../bad", "inside"), None);
+
+        let workspace = RustCargoManifestDocument::from_source(
+            "[workspace]\n[workspace.dependencies]\nalias={package='actual',version='1'}\n",
+        )
+        .unwrap();
+        let mut manifests = HashMap::default();
+        manifests.insert(PathBuf::new(), workspace.clone());
+        let lookup = |pointer: &str, root: &Path| {
+            let member = RustCargoManifestDocument::from_source(&format!("[package]\nname='app'\nworkspace={pointer}\n[dependencies]\nalias={{workspace=true}}\n")).unwrap();
+            let owner =
+                cargo_selected_workspace_directory(root, Path::new("app"), &member, &manifests);
+            let dependency = member.get("dependencies").unwrap().get("alias").unwrap();
+            let inherited = cargo_dependency_value(
+                root,
+                Path::new("app"),
+                &member,
+                "alias",
+                dependency,
+                &manifests,
+            )
+            .is_some();
+            (owner, inherited)
+        };
+        for pointer in ["'../..'", "'../missing'", "false"] {
+            assert_eq!(lookup(pointer, Path::new("")), (None, false), "{pointer}");
+            assert_eq!(lookup(pointer, &root), (None, false), "{pointer}");
+        }
+        let missing = RustCargoManifestDocument::from_source(
+            "[package]\nname='app'\nworkspace='../missing'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cargo_workspace_manifest_directory(
+                Path::new(""),
+                Path::new("app"),
+                &missing,
+                &manifests
+            ),
+            Some(PathBuf::from("missing"))
+        );
+        assert_eq!(
+            cargo_selected_workspace_directory(
+                Path::new(""),
+                Path::new("app"),
+                &missing,
+                &manifests
+            ),
+            None
+        );
+        assert_eq!(lookup("'..'", Path::new("")), (Some(PathBuf::new()), true));
+        let implicit = RustCargoManifestDocument::from_source("[package]\nname='app'\n").unwrap();
+        assert_eq!(
+            cargo_workspace_manifest_directory(
+                Path::new(""),
+                Path::new("app"),
+                &implicit,
+                &manifests
+            ),
+            Some(PathBuf::new())
+        );
+        assert_eq!(
+            cargo_workspace_manifest_directory(
+                Path::new(""),
+                Path::new("app"),
+                &implicit,
+                &HashMap::default()
+            ),
+            Some(PathBuf::from("app"))
+        );
+        assert_eq!(
+            cargo_workspace_manifest_directory(
+                Path::new(""),
+                Path::new(""),
+                &workspace,
+                &manifests
+            ),
+            Some(PathBuf::new())
+        );
+    }
 
     // rust_case_fold_key panics when its passes do not settle. The fold maps
     // each character on its own, so a path settles once every character does:
@@ -3755,6 +4109,35 @@ mod tests {
 
     #[test]
     #[hardwon(
+        "#15837: a Possible mount merged with a later Yes mount of the same child kept the earlier offset, so macros became visible before the certain mount"
+    )]
+    fn merged_module_mounts_keep_the_offset_of_the_strongest_macro_use() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let child =
+            |macro_use, declaration_start_byte, visibility_start_byte| RustExternalModuleChild {
+                file: ProjectFile::new(temp.path().to_path_buf(), "src/child.rs"),
+                declaring_module: "crate".to_owned(),
+                visibility: RustVisibility::Private,
+                macro_use,
+                test_gated: false,
+                declared_modules: Vec::new(),
+                declaration_start_byte,
+                visibility_start_byte,
+            };
+        let mut children = vec![
+            child(RustMacroUseForm::Possible, 10, 20),
+            child(RustMacroUseForm::Yes, 50, 60),
+            child(RustMacroUseForm::No, 70, usize::MAX),
+        ];
+        sort_and_merge_module_children(&mut children);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].macro_use, RustMacroUseForm::Yes);
+        assert_eq!(children[0].declaration_start_byte, 10);
+        assert_eq!(children[0].visibility_start_byte, 60);
+    }
+
+    #[test]
+    #[hardwon(
         "36d2ca4645e4: An absolute path inside the canonical workspace must normalize to a contained relative path, while a sibling/outside path fails; the symlink/escape integration fixtures do not cover an absolute in-root input."
     )]
     fn workspace_relative_paths_accept_contained_absolute_targets() {
@@ -3803,7 +4186,7 @@ mod tests {
                 visibility,
                 declaration_start_byte: 0,
                 visibility_start_byte: usize::MAX,
-                imports_macros: false,
+                macro_use: RustMacroUseForm::No,
                 test_gated: false,
             };
         let mut declarations = vec![
@@ -3846,7 +4229,10 @@ mod tests {
     fn route_facts_for(files: &[ProjectFile]) -> HashMap<ProjectFile, RustModuleRouteFacts> {
         let mut facts = HashMap::default();
         for file in files {
-            let source = file.read_to_string().expect("read fixture file");
+            let source = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .expect("fixture source is UTF-8");
             facts.insert(file.clone(), coordinated_route_facts(file, &source));
         }
         facts
@@ -4034,6 +4420,165 @@ mod tests {
     }
 
     #[test]
+    fn inherited_dependency_validation_uses_consumer_edition_and_blocks_alias_patch() {
+        let member = |edition: &str| {
+            RustCargoManifestDocument::from_source(&format!(
+            "[package]\nname='app'\n{edition}\n[dependencies]\nalias={{workspace=true,optional=true}}\n"
+        )).unwrap()
+        };
+        let workspace = |dependency: &str| {
+            RustCargoManifestDocument::from_source(&format!(
+            "[workspace]\nmembers=['app']\n[workspace.package]\nedition='2024'\n[workspace.dependencies]\nalias={dependency}\n[patch.crates-io]\nalias={{path='patched'}}\n"
+        )).unwrap()
+        };
+        let mut manifests = HashMap::default();
+        manifests.insert(
+            PathBuf::new(),
+            workspace("{version='1',default_features=false,workspace='ignored'}"),
+        );
+        for (edition, expected) in [
+            ("", true),
+            ("edition='2021'", true),
+            ("edition='2024'", false),
+            ("edition={workspace=true}", false),
+            ("edition={workspace=false}", false),
+        ] {
+            let doc = member(edition);
+            let dependency = doc.get("dependencies").unwrap().get("alias").unwrap();
+            assert_eq!(
+                cargo_dependency_value(
+                    Path::new(""),
+                    Path::new("app"),
+                    &doc,
+                    "alias",
+                    dependency,
+                    &manifests
+                )
+                .is_some(),
+                expected,
+                "{edition}"
+            );
+        }
+        manifests.insert(PathBuf::new(), workspace("{package='actual'}"));
+        let doc = member("");
+        let dependency = doc.get("dependencies").unwrap().get("alias").unwrap();
+        let config = RustCargoConfiguration::for_test_recorded(Path::new(""));
+        assert!(
+            cargo_dependency_directory_with(
+                Path::new(""),
+                Path::new("app"),
+                &doc,
+                "alias",
+                dependency,
+                &manifests,
+                &config,
+                &mut |base, path| Some(base.join(path))
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn inherited_member_feature_references_block_dependency_routes() {
+        for entry in ["'1'", "{version='1',features=['root']}"] {
+            let workspace = RustCargoManifestDocument::from_source(&format!(
+                "[workspace]\nmembers=['app']\n[workspace.dependencies]\nalias={entry}\n"
+            ))
+            .unwrap();
+            let mut manifests = HashMap::default();
+            manifests.insert(PathBuf::new(), workspace);
+            for (features, valid) in [
+                ("['member']", true),
+                ("['prefixdep:name']", true),
+                ("['other/feature']", false),
+                ("['dep:other']", false),
+            ] {
+                let member = RustCargoManifestDocument::from_source(&format!(
+                    "[package]\nname='app'\nedition='2024'\n[dependencies]\nalias={{workspace=true,features={features}}}\n"
+                )).unwrap();
+                let raw = &member.get("dependencies").unwrap()["alias"];
+                assert_eq!(
+                    cargo_dependency_value(
+                        Path::new(""),
+                        Path::new("app"),
+                        &member,
+                        "alias",
+                        raw,
+                        &manifests
+                    )
+                    .is_some(),
+                    valid,
+                    "{entry}; {features}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_member_default_feature_spellings_are_accepted_in_both_editions() {
+        // Cargo 1.99.1 accepts member `default_features` even in 2024. The
+        // workspace entry is different: its underscore spelling is rejected
+        // when inherited by a 2024 package.
+        let cases = [
+            ("", "", true, true),
+            ("", ",default_features=false", true, false),
+            (
+                ",default-features=true",
+                ",default-features=false",
+                true,
+                false,
+            ),
+            (
+                ",default-features=false",
+                ",default_features=true",
+                true,
+                true,
+            ),
+            (
+                ",default-features=false",
+                ",default_features=true,default-features=false",
+                false,
+                false,
+            ),
+            (
+                ",default-features=false",
+                ",default_features=false,default-features=true",
+                true,
+                true,
+            ),
+        ];
+        for (workspace_flags, member_flags, old_defaults, new_defaults) in cases {
+            for (edition, expected) in [("2021", old_defaults), ("2024", new_defaults)] {
+                let workspace = RustCargoManifestDocument::from_source(&format!(
+                    "[workspace]\nmembers=['app']\n[workspace.package]\nedition='{edition}'\n[workspace.dependencies]\nalias={{version='1'{workspace_flags}}}\n"
+                )).unwrap();
+                let member = RustCargoManifestDocument::from_source(&format!(
+                    "[package]\nname='app'\nedition={{workspace=true}}\n[dependencies]\nalias={{workspace=true{member_flags}}}\n"
+                )).unwrap();
+                let mut manifests = HashMap::default();
+                manifests.insert(PathBuf::new(), workspace);
+                let raw = &member.get("dependencies").unwrap()["alias"];
+                let (inherited, _) = cargo_dependency_value(
+                    Path::new(""),
+                    Path::new("app"),
+                    &member,
+                    "alias",
+                    raw,
+                    &manifests,
+                )
+                .expect("valid member override must remain inheritable");
+                assert_eq!(
+                    crate::cargo_manifest::inherited_dependency_default_features(
+                        inherited, raw, edition
+                    ),
+                    expected,
+                    "edition {edition}; root {workspace_flags}; member {member_flags}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn file_is_provably_2018_plus_edition_rejects_2015_mixed_detached_unknown_and_incomplete() {
         let root = std::env::temp_dir().join("edition-check");
         let file = ProjectFile::new(root.clone(), "src/shared.rs");
@@ -4127,6 +4672,7 @@ mod tests {
 
         for reason in [
             "omission: Unknown",
+            "omission: NotSelected",
             "omission: NonUtf8GitPath",
             "omission: BoundedTree",
             "listing unavailable",

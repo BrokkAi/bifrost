@@ -26,14 +26,13 @@ use super::ir::{
 };
 use super::validate::RelationalAssertionPlanError;
 
-use brokk_bifrost_rql::query::{PlanPartitioning, QueryValueKind};
-use brokk_bifrost_rql::structural::{
-    CodeQuery, CodeQueryIdentityScope, CodeQueryResultDetail, CodeQueryRowField,
+use brokk_bifrost_rql_api::query::partition::PlanPartitioning;
+use brokk_bifrost_rql_api::query::{
+    CodeQuery, CodeQueryPlan, CodeQueryPlanSource, CodeQueryResultDetail, DomainKind,
+    QueryRowLiteral, QueryRowPredicate, QueryRowPredicateOp, QueryRowPredicateOperand, QueryStep,
+    QueryValueKind, SetOperator,
 };
-use brokk_bifrost_rql::{
-    CodeQueryPlan, CodeQueryPlanSource, DomainKind, QueryRowLiteral, QueryRowPredicate,
-    QueryRowPredicateOp, QueryRowPredicateOperand, QueryStep, SetOperator,
-};
+use brokk_bifrost_rql_api::structural::rows::{CodeQueryIdentityScope, CodeQueryRowField};
 
 /// One name the plan can still address, and the relation it currently stands
 /// for.
@@ -227,6 +226,141 @@ fn undecided_selections(
 
 type RowFields = Vec<(String, CodeQueryRowField)>;
 
+/// The only joins for which an owner-attributed producer gap can be carried
+/// through to a group. This is an evaluation-only proof, not an authored IR
+/// property: it is made again from the prepared queries.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnerJoinProof {
+    pub join: IrRelationId,
+    pub group: IrRelationId,
+    pub left_owner: IrColumn,
+    pub right_owner: IrColumn,
+}
+
+/// Certify the two branch-owner shapes whose missing rows cannot cross owners.
+/// Field origins are checked against every contributing query branch, so a
+/// projection alias or a set operation cannot impersonate an owner or pair id.
+pub(crate) fn prove_owner_join<'a>(
+    plan: &RelationalPlanIr,
+    queries: impl IntoIterator<Item = (&'a str, &'a CodeQuery)>,
+) -> Option<OwnerJoinProof> {
+    let queries = queries.into_iter().collect::<HashMap<_, _>>();
+    if plan.relations.len() != 4 {
+        return None;
+    }
+    let left = &plan.relations[0];
+    let right = &plan.relations[1];
+    let (IrRelationOp::Source { binding: lb, .. }, IrRelationOp::Source { binding: rb, .. }) =
+        (&left.op, &right.op)
+    else {
+        return None;
+    };
+    let lq = *queries.get(lb.as_str())?;
+    let rq = *queries.get(rb.as_str())?;
+    let join = &plan.relations[2];
+    let IrRelationOp::Join {
+        left: l,
+        right: r,
+        kind: IrJoinKind::Left,
+        on,
+    } = &join.op
+    else {
+        return None;
+    };
+    if *l != left.id || *r != right.id {
+        return None;
+    }
+    let group = &plan.relations[3];
+    let IrRelationOp::Group {
+        input,
+        by,
+        aggregates,
+    } = &group.op
+    else {
+        return None;
+    };
+    if *input != join.id
+        || by.len() != 1
+        || aggregates
+            .iter()
+            .any(|a| !matches!(a.op, IrAggregateOp::Count | IrAggregateOp::CountDistinct))
+    {
+        return None;
+    }
+    if plan
+        .assertions
+        .iter()
+        .any(|assertion| assertion.relation != group.id)
+    {
+        return None;
+    }
+    let origin = |query: &CodeQuery, col: &IrColumn, kind, native: &str| {
+        if query.validate_row_kinds().ok().as_deref() != Some(&[kind]) {
+            return false;
+        }
+        let mut branches = Vec::new();
+        contributing_branch_fields(
+            query,
+            &query.plan,
+            &query.plan.steps,
+            &mut Vec::new(),
+            &mut branches,
+        );
+        !branches.is_empty()
+            && branches.iter().all(|branch| {
+                branch
+                    .fields
+                    .iter()
+                    .any(|(name, field)| name == &col.name && field.name == native)
+            })
+    };
+    let pair = |key: &IrEquiKey, lkind, lname, rname| {
+        key.left.qualifier == lb.as_str()
+            && key.right.qualifier == rb.as_str()
+            && origin(lq, &key.left, lkind, lname)
+            && origin(rq, &key.right, QueryValueKind::BranchRelation, rname)
+    };
+    let group_is =
+        |kind, native| by[0].qualifier == lb.as_str() && origin(lq, &by[0], kind, native);
+    if on.len() == 1
+        && pair(
+            &on[0],
+            QueryValueKind::StructuralMatch,
+            "ast_id",
+            "owner_id",
+        )
+        && group_is(QueryValueKind::StructuralMatch, "ast_id")
+    {
+        return Some(OwnerJoinProof {
+            join: join.id,
+            group: group.id,
+            left_owner: on[0].left.clone(),
+            right_owner: on[0].right.clone(),
+        });
+    }
+    if on.len() == 2 && group_is(QueryValueKind::BranchRelation, "id") {
+        let owner = on
+            .iter()
+            .find(|key| pair(key, QueryValueKind::BranchRelation, "owner_id", "owner_id"))?;
+        if on.iter().any(|key| {
+            pair(
+                key,
+                QueryValueKind::BranchRelation,
+                "earlier_ordinal",
+                "earlier_ordinal",
+            )
+        }) {
+            return Some(OwnerJoinProof {
+                join: join.id,
+                group: group.id,
+                left_owner: owner.left.clone(),
+                right_owner: owner.right.clone(),
+            });
+        }
+    }
+    None
+}
+
 /// Prove the prepared binding inventory, including sources that no assertion
 /// reaches. Preparation can append a projection that demands nonlocal values.
 pub(crate) fn relational_file_partitioning_is_proved<'a>(
@@ -393,7 +527,7 @@ fn validated_prefix_fields(
         ..*query
     };
     prefix
-        .validate_row_fields()
+        .validate_available_row_fields()
         .expect("a prefix of a validated query forms a validated query")
         .1
 }

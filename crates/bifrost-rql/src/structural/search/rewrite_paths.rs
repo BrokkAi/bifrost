@@ -101,6 +101,7 @@ impl RewritePathTraversalCache {
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: match cause {
@@ -113,7 +114,7 @@ impl RewritePathTraversalCache {
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: language.config_label(),
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "{subject} has an incomplete rewrite-path derivation in generation \
                      {generation} ({detail}); uncovered domains: [{}]",
                         uncovered.join(", ")
@@ -274,7 +275,8 @@ pub(super) fn public_rewrite_path(
 
 /// The value domain the `rewrite_path.completeness` row field publishes,
 /// minted by [`domain_completeness_label`] (issue #2515).
-pub(super) const REWRITE_PATH_COMPLETENESS_LABELS: &[&str] = &["complete", "partial"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::REWRITE_PATH_COMPLETENESS_LABELS;
 
 /// `complete` exactly when the derivation answers *this row's own domain*;
 /// otherwise `partial`.

@@ -23,10 +23,8 @@ use serde_json::ser::{CharEscape, Formatter};
 
 use super::PolicyReportDocument;
 
-pub use human::{
-    EscapedTerminalText, HumanRenderColor, HumanRenderDetail, HumanRenderOptions,
-    escape_terminal_text, write_policy_human,
-};
+pub use brokk_bifrost_policy_api::{EscapedTerminalText, escape_terminal_text, is_bidi_control};
+pub use human::{HumanRenderColor, HumanRenderDetail, HumanRenderOptions, write_policy_human};
 pub use sarif::{SarifToolIdentity, write_policy_sarif, write_policy_sarif_for_outcome};
 
 /// A policy report could not be rendered or written.
@@ -112,7 +110,7 @@ pub(crate) fn write_canonical_json<T: Serialize, W: Write>(
                 max_serialized_bytes,
             });
         }
-        return Err(map_json_error(error, max_serialized_bytes));
+        return Err(map_json_error(error));
     }
     output.flush().map_err(map_io_error)?;
     Ok(output.bytes_written())
@@ -244,36 +242,12 @@ pub(crate) fn map_io_error(error: io::Error) -> PolicyRenderError {
     }
 }
 
-pub(crate) fn map_json_error(
-    error: serde_json::Error,
-    max_serialized_bytes: usize,
-) -> PolicyRenderError {
-    if error_chain_has_serialized_limit(&error) {
-        return PolicyRenderError::SerializedReportLimit {
-            max_serialized_bytes,
-        };
-    }
+fn map_json_error(error: serde_json::Error) -> PolicyRenderError {
     if error.classify() == Category::Io {
         PolicyRenderError::Output(error.into())
     } else {
         PolicyRenderError::Serialization(error)
     }
-}
-
-fn error_chain_has_serialized_limit(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(error);
-    while let Some(candidate) = current {
-        if candidate.downcast_ref::<SerializedLimitMarker>().is_some()
-            || candidate
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::get_ref)
-                .is_some_and(|source| source.downcast_ref::<SerializedLimitMarker>().is_some())
-        {
-            return true;
-        }
-        current = candidate.source();
-    }
-    false
 }
 
 /// Compact JSON with explicit escapes for every terminal-control character.
@@ -314,16 +288,9 @@ impl Formatter for CanonicalJsonFormatter {
 }
 
 fn write_json_unicode_escape<W: Write + ?Sized>(writer: &mut W, character: char) -> io::Result<()> {
-    let value = u32::from(character);
-    if let Ok(value) = u16::try_from(value) {
-        return write_json_u16_escape(writer, value);
-    }
-
-    let scalar = value - 0x1_0000;
-    let high = 0xD800 | u16::try_from(scalar >> 10).expect("high surrogate fits u16");
-    let low = 0xDC00 | u16::try_from(scalar & 0x3FF).expect("low surrogate fits u16");
-    write_json_u16_escape(writer, high)?;
-    write_json_u16_escape(writer, low)
+    let value = u16::try_from(u32::from(character))
+        .expect("escaped control and bidi characters are in the BMP");
+    write_json_u16_escape(writer, value)
 }
 
 fn write_json_u16_escape<W: Write + ?Sized>(writer: &mut W, value: u16) -> io::Result<()> {
@@ -341,18 +308,6 @@ fn write_json_u16_escape<W: Write + ?Sized>(writer: &mut W, value: u16) -> io::R
 
 pub(crate) fn should_escape_text_character(character: char) -> bool {
     character.is_control() || is_bidi_control(character)
-}
-
-/// Whether a character is a Unicode bidirectional control character.
-pub const fn is_bidi_control(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
 }
 
 #[cfg(test)]
@@ -435,6 +390,65 @@ mod tests {
             MATCHING_POLICY,
             completion,
         )
+    }
+
+    #[test]
+    fn gap_sites_render_in_json_human_and_sarif() {
+        use brokk_bifrost_policy_api::{InconclusiveScope, PolicyGapLocation, PolicyGapSite};
+        let reason = brokk_bifrost_policy_api::PolicyIncompleteReason::PartialDiscovery;
+        let items = vec![
+            PolicyGapSite::Run {
+                reason,
+                cause: "unplaced".into(),
+                occurrences: 1,
+            },
+            PolicyGapSite::Site {
+                reason,
+                file: "src/é.rs".into(),
+                location: Some(PolicyGapLocation {
+                    callable: Some("C.f".into()),
+                    start_line: Some(2),
+                    end_line: Some(3),
+                }),
+                cause: "missing".into(),
+                occurrences: 2,
+            },
+        ];
+        let completion = PolicyRunCompletion::inconclusive_with_gap_sites(
+            vec![reason],
+            InconclusiveScope::Run,
+            items,
+            4,
+        )
+        .unwrap();
+        let report = report_with_run_completion(completion);
+        let mut json = Vec::new();
+        write_policy_json(&report, &mut json, usize::MAX).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let gap = &json["runs"][0]["completion"]["gap_sites"];
+        assert_eq!(gap["omitted_count"], 4);
+        assert_eq!(gap["items"][1]["occurrences"], 2);
+        let mut human = Vec::new();
+        write_policy_human(
+            &report,
+            &HumanRenderOptions::default(),
+            &mut human,
+            usize::MAX,
+        )
+        .unwrap();
+        let human = String::from_utf8(human).unwrap();
+        assert!(human.contains("src/é.rs:2-3 [C.f]: partial_discovery: missing x2"));
+        assert!(human.contains("... and 4 more gap observations omitted"));
+        let mut sarif = Vec::new();
+        write_policy_sarif(
+            &report,
+            &SarifToolIdentity::default(),
+            &mut sarif,
+            usize::MAX,
+        )
+        .unwrap();
+        let sarif = String::from_utf8(sarif).unwrap();
+        assert_eq!(sarif.matches("\"omitted_count\":4").count(), 2);
     }
 
     /// The `ProvenBySummary` tier (#1916) must stay distinct and visible in both
@@ -589,6 +603,7 @@ mod tests {
         let policy = registry.policies().next().expect("one policy");
         let descriptor = PolicyRuleDescriptor::from_loaded(policy);
         let mut run = PolicyRun::try_new(
+            None,
             policy.definition().metadata.id.clone(),
             policy.semantic_hash(),
             PolicyAnalysisType::Match,

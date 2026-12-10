@@ -1,4 +1,6 @@
 use super::*;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
+use brokk_bifrost_rql_api::structural::results::GapAttribution;
 
 fn subtree_has_bounded_call_step(plan: &PhysicalQueryPlan, root: PhysicalQueryNodeId) -> bool {
     let mut pending = vec![root];
@@ -50,7 +52,8 @@ fn branch_code_languages(
             LogicalQueryOperator::ConfigurationFactsSeed(_)
             | LogicalQueryOperator::DependencyEvidenceSeed(_)
             | LogicalQueryOperator::Correlate { .. }
-            | LogicalQueryOperator::RequireBoth { .. } => return None,
+            | LogicalQueryOperator::RequireBoth { .. }
+            | LogicalQueryOperator::Join { .. } => return None,
         };
         if languages.is_empty() {
             return None;
@@ -115,7 +118,7 @@ pub(super) fn execute_plan(
                 .as_ref()
                 .and_then(|operands| {
                     operands
-                        .sources
+                        .sources()
                         .get(&units::reachability_operands::operand_key(sources))
                 })
         {
@@ -125,12 +128,24 @@ pub(super) fn execute_plan(
             let result_incomplete = source.result.completion != CodeQueryCompletion::Complete;
             let mut input = PlanExecution::new(
                 Vec::new(),
-                source.execution.is_truncated(),
+                source.plan_execution().is_truncated(),
                 MemoryReservation::empty(),
             );
+            if state.collect_consumed_coverage {
+                // A previously prepared product may have discarded producer
+                // rows before this join's coverage capture began.
+                input.consumed_coverage.mark_unknown();
+            }
+            input.gap_receipt = input.gap_receipt.union(source.result.gap_receipt.clone());
+            input.gap_evidence =
+                GapEvidence::from_replayed(&source.result.gap_receipt, &source.result.diagnostics);
+            input
+                .gap_sites
+                .direct
+                .merge(source.result.gap_sites.clone());
             if Arc::ptr_eq(&source.budget, &state.memory_budget) {
                 if !input.clone_rows(
-                    &source.execution.rows,
+                    &source.plan_execution().rows,
                     &state.memory_budget,
                     &mut state.seed_cache,
                     diagnostics,
@@ -141,7 +156,7 @@ pub(super) fn execute_plan(
             } else {
                 match retry_after_seed_eviction(&mut state.seed_cache, || {
                     units::bind_pipeline_rows_to_budget(
-                        std::slice::from_ref(&source.execution.rows),
+                        std::slice::from_ref(&source.plan_execution().rows),
                         &state.memory_budget,
                     )
                 }) {
@@ -250,7 +265,27 @@ pub(super) fn execute_plan(
             None,
         )
     };
-    if !passes_input_rows_through(plan, current_node_id) {
+    let local_except = execution.except_file_local
+        && !execution.is_truncated()
+        && !execution.is_cancelled()
+        && matches!(
+            plan.logical_node(current_node_id).operator(),
+            LogicalQueryOperator::Set {
+                op: SetOperator::Except,
+                ..
+            }
+        );
+    if !passes_input_rows_through(plan, current_node_id) && !local_except {
+        let only_qualifying_sites = matches!(
+            plan.logical_node(current_node_id).operator(),
+            LogicalQueryOperator::Seed(_)
+        ) && execution
+            .gap_evidence
+            .is_only_code(CodeQueryDiagnosticCode::QualifyingTypeUnresolved);
+        if !only_qualifying_sites {
+            execution.gap_receipt = execution.gap_receipt.forget_file_attribution();
+            execution.gap_evidence = execution.gap_evidence.forget_file_attribution();
+        }
         if matches!(
             plan.logical_node(current_node_id).operator(),
             LogicalQueryOperator::Seed(_)
@@ -280,6 +315,8 @@ pub(super) fn execute_plan(
             obligations.prefix_child(0, &mut diagnostics[chain_diagnostic_start..]);
         }
         if !passes_input_rows_through(plan, continuation.node_id) {
+            execution.gap_receipt = execution.gap_receipt.forget_file_attribution();
+            execution.gap_evidence = execution.gap_evidence.forget_file_attribution();
             forget_withheld_rows_paths(&mut diagnostics[chain_diagnostic_start..]);
         }
         execution = execute_plan_node(
@@ -302,153 +339,109 @@ pub(super) fn execute_plan(
     execution
 }
 
-/// Whether a filter or projection demands lazy workspace-wide occurrence
-/// target resolution (`target_id` / `target_kind` / `target_count`), which
-/// makes row survival/values depend on declarations in other files.
-fn filter_reads_occurrence_target(predicates: &[crate::query::QueryRowPredicate]) -> bool {
-    predicates.iter().any(|predicate| {
-        super::pipeline::is_occurrence_target_field(&predicate.field)
-            || matches!(
-                &predicate.operand,
-                crate::query::QueryRowPredicateOperand::Field(field)
-                    if super::pipeline::is_occurrence_target_field(field)
-            )
-    })
-}
-
-fn project_reads_occurrence_target(columns: &[crate::query::QueryRowProjectionColumn]) -> bool {
-    columns
-        .iter()
-        .any(|column| super::pipeline::is_occurrence_target_field(&column.source))
-}
-
-/// The existing Except attribution rules also admit lexical binding-use
-/// traversal, subject to the operand's separate Rust macro check.
-pub(super) fn step_preserves_except_withheld_rows_path(step: &QueryStep) -> bool {
-    match step {
-        QueryStep::Filter(predicates) => !filter_reads_occurrence_target(predicates),
-        QueryStep::Project(columns) => !project_reads_occurrence_target(columns),
-        QueryStep::OccurrencesIn(_)
-        | QueryStep::BindingOf(_)
-        | QueryStep::BindingUses
-        | QueryStep::FileOf
-        | QueryStep::BindingOccurrence
-        | QueryStep::PythonVariableOf
-        | QueryStep::PythonVariablePeers
-        | QueryStep::PythonVariableDefinitions
-        | QueryStep::PythonMissingSelf
-        | QueryStep::IdenticalOperands => true,
-        _ => false,
-    }
-}
-
-/// Procedure lookup, including declaration lookup and executable selection,
-/// only needs the seed file for these languages.
-pub(crate) fn is_strictly_file_local_procedure_language(language: Language) -> bool {
-    matches!(
-        language,
-        Language::Java
-            | Language::JavaScript
-            | Language::TypeScript
-            | Language::Php
-            | Language::Ruby
-            | Language::Kotlin
-    )
-}
-
-/// The redundant Boolean return producer and its environment reads are
-/// confined to the seed file for these audited languages.
-pub(crate) fn is_strictly_file_local_redundant_boolean_branch_language(language: Language) -> bool {
-    matches!(
-        language,
-        Language::Java
-            | Language::JavaScript
-            | Language::TypeScript
-            | Language::Php
-            | Language::Ruby
-            | Language::Kotlin
-            | Language::Scala
-    )
-}
-
-/// Whether both row presence and values stay local through an audited step.
-pub(crate) fn step_is_value_local(
-    step: &QueryStep,
-    covered_languages: impl FnOnce() -> Vec<Language>,
-) -> bool {
-    use crate::query::BranchRelationKind;
-
-    match step {
-        QueryStep::ProcedureOf => {
-            let languages = covered_languages();
-            !languages.is_empty()
-                && languages
-                    .into_iter()
-                    .all(is_strictly_file_local_procedure_language)
-        }
-        QueryStep::BranchRelations(filter)
-            if filter.relations.as_slice() == [BranchRelationKind::RedundantBooleanReturn] =>
-        {
-            let languages = covered_languages();
-            !languages.is_empty()
-                && languages
-                    .into_iter()
-                    .all(is_strictly_file_local_redundant_boolean_branch_language)
-        }
-        QueryStep::FailureHandlerState => {
-            let languages = covered_languages();
-            !languages.is_empty()
-                && languages
-                    .into_iter()
-                    .all(super::failure_handler_state::is_syntax_local_catch_language)
-        }
-        QueryStep::BindingUses => false,
-        _ => step_preserves_except_withheld_rows_path(step),
-    }
-}
-
-/// Whether a structural seed can decide every row from its own file.
-pub(crate) fn seed_is_value_local(seed: &CodeQuerySeed) -> bool {
-    if seed.constrains_qualifying_type()
-        || seed.constrains_callable_signature()
-        || seed.constrains_language_rule()
-    {
-        return false;
-    }
-    let covers_language = |predicate: fn(Language) -> bool| {
-        if seed.languages.is_empty() {
-            Language::ANALYZABLE.into_iter().any(predicate)
-        } else {
-            seed.languages.iter().copied().any(predicate)
-        }
-    };
-    if seed.inside_decl.is_some()
-        && covers_language(super::relations::declaration_owner_may_be_non_lexical)
-    {
-        return false;
-    }
-    !(seed.mentions_kind(NormalizedKind::Call)
-        && covers_language(|language| {
-            crate::analyzer::languages::language_knowledge(language)
-                .is_some_and(|knowledge| knowledge.has_resolution_decided_applications())
-        }))
-}
+#[allow(unused_imports)] // Preserve internal paths used by the backend and its tests.
+pub(crate) use brokk_bifrost_rql_api::structural::search::{
+    is_strictly_file_local_procedure_language,
+    is_strictly_file_local_redundant_boolean_branch_language, seed_is_value_local,
+    step_is_value_local, step_preserves_except_withheld_rows_path,
+};
 
 /// Upstream file attribution survives only if all rows the gap could affect,
 /// including changes to their values, still lie in the named file.
 fn passes_input_rows_through(plan: &PhysicalQueryPlan, node: PhysicalQueryNodeId) -> bool {
     if let LogicalQueryOperator::Step { step, .. } = plan.logical_node(node).operator() {
+        let languages = std::cell::OnceCell::new();
         return step_preserves_except_withheld_rows_path(step)
-            || step_is_value_local(step, || {
-                branch_code_languages(plan, node).map_or_else(Vec::new, |languages| {
+            || (matches!(step, QueryStep::BranchRelations(_))
+                && step_preserves_input_row_owner_file(
+                    step,
                     languages
-                        .into_iter()
-                        .map(|(language, _)| language)
-                        .collect()
-                })
+                        .get_or_init(|| branch_code_languages(plan, node))
+                        .as_ref(),
+                ))
+            || step_is_value_local(step, || {
+                languages
+                    .get_or_init(|| branch_code_languages(plan, node))
+                    .as_ref()
+                    .map_or_else(Vec::new, |languages| {
+                        languages.iter().map(|(language, _)| *language).collect()
+                    })
             });
     }
     operator_preserves_except_withheld_rows_path(plan.logical_node(node).operator())
+}
+
+// This proves only the owner of rows expanded from an input seed, not that
+// their values are file-local. Never use it for incremental partitioning.
+fn step_preserves_input_row_owner_file(
+    step: &QueryStep,
+    languages: Option<&BTreeSet<(Language, bool)>>,
+) -> bool {
+    let QueryStep::BranchRelations(filter) = step else {
+        return false;
+    };
+    if filter.relations.is_empty() {
+        return false;
+    }
+    languages.is_some_and(|languages| {
+        !languages.is_empty()
+            && languages.iter().all(|(language, _)| {
+                filter
+                    .relations
+                    .iter()
+                    .all(|relation| branch_relations::supports_relation(*language, *relation))
+            })
+    })
+}
+
+pub(super) fn cross_domain_code_complete(
+    code: &PlanExecution,
+    diagnostics: &[CodeQueryDiagnostic],
+) -> bool {
+    matches!(code.gap_receipt, GapReceipt::NoGap)
+        && !code.is_truncated()
+        && code_query_completion(false, diagnostics) == CodeQueryCompletion::Complete
+}
+
+fn except_operand_gap_accounted(
+    operand: &PlanExecution,
+    diagnostics: &[CodeQueryDiagnostic],
+) -> bool {
+    match &operand.gap_receipt {
+        GapReceipt::NoGap => true,
+        GapReceipt::Gap(GapAttribution::Unknown) => false,
+        GapReceipt::Gap(GapAttribution::UnknownWithCauses(causes)) => {
+            causes.accounts_for_diagnostics(diagnostics)
+        }
+        GapReceipt::Gap(GapAttribution::Files(_) | GapAttribution::FilesWithCauses { .. }) => {
+            GapEvidence::from_replayed(&operand.gap_receipt, diagnostics)
+                .accounts_for_diagnostics(diagnostics)
+        }
+    }
+}
+
+pub(super) fn with_cross_domain_receipts(
+    mut code: PlanExecution,
+    mut configuration: PlanExecution,
+    execute: impl FnOnce(PlanExecution, PlanExecution) -> PlanExecution,
+) -> PlanExecution {
+    let receipt = std::mem::replace(&mut code.gap_receipt, GapReceipt::NoGap).union(
+        std::mem::replace(&mut configuration.gap_receipt, GapReceipt::NoGap),
+    );
+    let operands_complete = matches!(receipt, GapReceipt::NoGap);
+    let evidence = std::mem::take(&mut code.gap_evidence)
+        .union(std::mem::take(&mut configuration.gap_evidence));
+    let mut coverage = std::mem::take(&mut code.consumed_coverage);
+    coverage.merge(std::mem::take(&mut configuration.consumed_coverage));
+    let mut gap_sites = std::mem::take(&mut code.gap_sites);
+    gap_sites.merge(std::mem::take(&mut configuration.gap_sites));
+    let mut result = execute(code, configuration);
+    result.consumed_coverage.merge(coverage);
+    result.gap_sites.merge(gap_sites);
+    result.gap_receipt = result.gap_receipt.union(receipt);
+    result.gap_evidence = result.gap_evidence.union(evidence);
+    debug_assert!(!matches!(result.gap_receipt, GapReceipt::NoGap) || operands_complete);
+    result
 }
 
 fn operator_preserves_except_withheld_rows_path(operator: &LogicalQueryOperator) -> bool {
@@ -467,7 +460,8 @@ fn operator_preserves_except_withheld_rows_path(operator: &LogicalQueryOperator)
         LogicalQueryOperator::Set { op, .. } => *op == SetOperator::Union,
         LogicalQueryOperator::CallReachability { .. }
         | LogicalQueryOperator::Correlate { .. }
-        | LogicalQueryOperator::RequireBoth { .. } => false,
+        | LogicalQueryOperator::RequireBoth { .. }
+        | LogicalQueryOperator::Join { .. } => false,
     }
 }
 
@@ -787,6 +781,12 @@ fn file_local_exclusion_operands(plan: &PhysicalQueryPlan, except: PhysicalQuery
         .collect();
     while let Some((node, check_kind)) = pending.pop() {
         let logical = plan.logical_node(node);
+        // Only the plan root is a limit. Inside an exclusion operand an
+        // undecided row could take a limit slot from a row in another file.
+        assert!(
+            !matches!(logical.operator(), LogicalQueryOperator::Limit { .. }),
+            "an except operand cannot contain the root limit"
+        );
         if !operator_preserves_except_withheld_rows_path(logical.operator())
             || (check_kind && !except_key_names_its_file(logical.output_kind()))
         {
@@ -1016,6 +1016,7 @@ fn execute_plan_node(
     invocation_started: Option<Instant>,
     dependency_execution: Option<PlanDependencyExecution>,
 ) -> PlanExecution {
+    let gap_capture = GapCapture::enter(true);
     state.scope.sink_sites = state
         .sink_demand
         .as_ref()
@@ -1053,7 +1054,7 @@ fn execute_plan_node(
     // Completed sibling operands pin their handle-bearing rows only while this
     // operator runs; the entry count is restored when it finishes.
     let pinned_at_entry = state.pinned_row_artifacts;
-    let execution = match (physical_operator, logical_operator) {
+    let mut execution = match (physical_operator, logical_operator) {
         (PhysicalQueryOperator::OccurrenceScan, LogicalQueryOperator::OccurrenceSeed(seed)) => {
             if state
                 .cancellation
@@ -1360,6 +1361,7 @@ fn execute_plan_node(
             LogicalQueryOperator::Step {
                 step,
                 final_in_authored_suffix,
+                call_binding_filter,
                 ..
             },
         ) => {
@@ -1435,6 +1437,18 @@ fn execute_plan_node(
                 let mut instrumentation = profiling.then(QueryStepInstrumentation::default);
                 let depth_answer_start = state.depth_answers.len();
                 let child_truncated = child.is_truncated();
+                let child_gap_receipt = child.gap_receipt;
+                if matches!(step, QueryStep::BranchRelations(_))
+                    && !matches!(child_gap_receipt, GapReceipt::NoGap)
+                {
+                    // Missing seed rows could belong to any conditional; they
+                    // were never visited by the branch producer.
+                    GapCapture::forget_identical_body_owners();
+                }
+                let child_complete = matches!(child_gap_receipt, GapReceipt::NoGap);
+                let child_gap_evidence = child.gap_evidence;
+                let child_coverage = child.consumed_coverage;
+                let child_gap_sites = child.gap_sites;
                 let mut withholding = child.withholding;
                 if !matches!(step, QueryStep::Filter(_) | QueryStep::Project(_)) {
                     withholding.lose_key_mapping();
@@ -1454,9 +1468,18 @@ fn execute_plan_node(
                 let applied_demand = std::cell::Cell::new(false);
                 let mut stepped = apply_plan_step(
                     step,
+                    plan.logical_node(node_id).site_filter(),
+                    plan.logical_node(node_id).recursion_demand(),
+                    if matches!(step, QueryStep::CallableSignature) {
+                        plan.logical_node(node_id)
+                            .callable_signature_python_receiver_demand()
+                    } else {
+                        PythonReceiverDemand::None
+                    },
+                    call_binding_filter.as_deref(),
                     token,
                     physical_node.derived_layer_request(),
-                    physical_node.diagnostic_relation_predicates(),
+                    physical_node.diagnostic_relevance_predicates(),
                     *final_in_authored_suffix,
                     child.rows,
                     child_truncated,
@@ -1512,6 +1535,11 @@ fn execute_plan_node(
                     stepped.mark_truncated();
                 }
                 stepped.withholding = withholding;
+                stepped.gap_receipt = stepped.gap_receipt.union(child_gap_receipt);
+                stepped.gap_evidence = stepped.gap_evidence.union(child_gap_evidence);
+                stepped.consumed_coverage.merge(child_coverage);
+                stepped.gap_sites.merge(child_gap_sites);
+                debug_assert!(!matches!(stepped.gap_receipt, GapReceipt::NoGap) || child_complete);
                 stepped
             }
         }
@@ -1712,6 +1740,7 @@ fn execute_plan_node(
                     // every evaluated operand has complete coverage. Otherwise
                     // preserve the ordinary merge and starved-branch retry.
                     complete_prefix &= !child.is_truncated()
+                        && matches!(child.gap_receipt, GapReceipt::NoGap)
                         && child.withholding.is_empty()
                         && !child_has_refused_difference(state, index)
                         && !child_diagnostics.iter().any(|diagnostic| {
@@ -1952,10 +1981,11 @@ fn execute_plan_node(
                     source = plan.node(source).dependencies()[0];
                 }
                 if *op == SetOperator::Except && node_id == source {
-                    let complete_empty = branches
-                        .first()
-                        .is_some_and(|arm| arm.rows.is_empty() && arm.withholding.is_empty())
-                        && !child_has_refused_difference(state, 0)
+                    let complete_empty = branches.first().is_some_and(|arm| {
+                        arm.rows.is_empty()
+                            && arm.withholding.is_empty()
+                            && matches!(arm.gap_receipt, GapReceipt::NoGap)
+                    }) && !child_has_refused_difference(state, 0)
                         && branch_attempts
                             .first()
                             .is_some_and(|attempt| !attempt.truncated)
@@ -1973,9 +2003,18 @@ fn execute_plan_node(
                     );
                 }
                 let truncated = branch_attempts.iter().any(|attempt| attempt.truncated);
+                let unaccounted_right_gap = *op == SetOperator::Except
+                    && branches
+                        .iter()
+                        .skip(1)
+                        .zip(branch_diagnostics.iter().skip(1))
+                        .any(|(branch, diagnostics)| {
+                            !except_operand_gap_accounted(branch, diagnostics)
+                        });
                 let incomplete_exclusion = if *op != SetOperator::Except {
                     ExceptIncompleteExclusion::None
                 } else if byte_refusal
+                    || unaccounted_right_gap
                     || branch_attempts
                         .iter()
                         .skip(1)
@@ -1995,8 +2034,54 @@ fn execute_plan_node(
                         state.analyzer,
                     )
                 };
+                // Preserve only receipts which already prove every diagnostic path.
+                // Unknown or receipt-only right gaps cannot establish this proof.
+                let local_except = *op == SetOperator::Except
+                    && !byte_refusal
+                    && !truncated
+                    && branch_attempts.len() == dependencies.len()
+                    && branch_diagnostics
+                        .iter()
+                        .flatten()
+                        .all(|d| d.impact != CodeQueryDiagnosticImpact::Invalid)
+                    && !state.refused_differences.is_some_and(|differences| {
+                        let prefix =
+                            [&state.authored_plan_prefix[..], authored_path.as_ref()].concat();
+                        differences.keys().any(|path| path.starts_with(&prefix))
+                    })
+                    && match &incomplete_exclusion {
+                        ExceptIncompleteExclusion::None => branches
+                            .iter()
+                            .skip(1)
+                            .all(|b| matches!(b.gap_receipt, GapReceipt::NoGap)),
+                        ExceptIncompleteExclusion::WithholdPaths(_) => branches
+                            .iter()
+                            .skip(1)
+                            .zip(branch_diagnostics.iter().skip(1))
+                            .all(|(branch, diagnostics)| {
+                                diagnostics
+                                    .iter()
+                                    .filter(|d| d.impact == CodeQueryDiagnosticImpact::Incomplete)
+                                    .all(|d| {
+                                        d.withheld_rows_path.as_deref().is_some_and(|path| {
+                                            branch.gap_receipt.file_paths().is_some_and(|files| {
+                                                files
+                                                    .paths()
+                                                    .iter()
+                                                    .any(|file| file.as_str() == path)
+                                            })
+                                        })
+                                    })
+                                    && !branch.gap_receipt.is_unknown()
+                            }),
+                        _ => false,
+                    };
+                let local_receipts = local_except.then(|| union_branch_gaps(&branches));
                 let arm_complete = |index: usize| {
                     !child_has_refused_difference(state, index)
+                        && branches
+                            .get(index)
+                            .is_some_and(|branch| matches!(branch.gap_receipt, GapReceipt::NoGap))
                         && !branch_attempts[index].truncated
                         && code_query_completion(false, &branch_diagnostics[index])
                             == CodeQueryCompletion::Complete
@@ -2017,8 +2102,28 @@ fn execute_plan_node(
                 work_started = profiling.then(|| state_execution_work_snapshot(state));
                 cache_started = state.cache_profile;
                 own_diagnostic_start = diagnostics.len();
+                if unaccounted_right_gap
+                    && !diagnostics.iter().any(|diagnostic| {
+                        matches!(
+                            diagnostic.impact,
+                            CodeQueryDiagnosticImpact::Incomplete
+                                | CodeQueryDiagnosticImpact::Invalid
+                        )
+                    })
+                {
+                    diagnostics.push(incomplete_diagnostic(
+                        CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                        Incompleteness::Content,
+                        "workspace",
+                        brokk_bifrost_core::bounded_output::BoundedProse::fixed("except withheld negative claims because an operand gap has no exhaustive attribution"),
+                        Vec::new(),
+                    ));
+                }
                 if let Some(mut child) = cancelled_child {
                     disposition = QueryOperatorDisposition::Skipped;
+                    for branch in branches {
+                        child.gap_sites.merge(branch.gap_sites);
+                    }
                     if *op == SetOperator::Except {
                         child.truncate_rows(0);
                     }
@@ -2028,16 +2133,29 @@ fn execute_plan_node(
                 {
                     // Continuations consume only complete prefix products.
                     // Move each admitted branch with its live reservation.
-                    let has_withholding = branches.iter().any(|arm| !arm.withholding.is_empty());
-                    if !has_withholding {
-                        *capture.lock().expect("prefix capture lock is not poisoned") =
-                            Some(branches);
+                    let has_withholding = branches.iter().any(|arm| {
+                        !arm.withholding.is_empty() || !matches!(arm.gap_receipt, GapReceipt::NoGap)
+                    });
+                    let mut samples = GapSiteContributions::default();
+                    if has_withholding {
+                        // The membership is withheld, but its already-observed
+                        // gaps still explain why the continuation stopped.
+                        for branch in branches {
+                            samples.merge(branch.gap_sites);
+                        }
+                    } else {
+                        *capture
+                            .rows
+                            .lock()
+                            .expect("prefix capture lock is not poisoned") = Some(branches);
                     }
-                    PlanExecution::new(
+                    let mut result = PlanExecution::new(
                         Vec::new(),
                         truncated || has_withholding,
                         MemoryReservation::empty(),
-                    )
+                    );
+                    result.gap_sites = samples;
+                    result
                 } else {
                     let merge_started = profiling.then(Instant::now);
                     if let Some(sites) = state
@@ -2060,6 +2178,9 @@ fn execute_plan_node(
                         execution.withholding.has_unmapped_withheld_rows = *op
                             == SetOperator::Except
                             || branches.iter().any(|arm| !arm.withholding.is_empty());
+                        for branch in branches {
+                            execution.gap_sites.merge(branch.gap_sites);
+                        }
                         (execution, None)
                     } else {
                         merge_set_executions(
@@ -2072,6 +2193,18 @@ fn execute_plan_node(
                             diagnostics,
                         )
                     };
+                    let can_discharge_receipt = *op == SetOperator::Union
+                        && (matches!(
+                            merged.gap_receipt,
+                            GapReceipt::Gap(
+                                GapAttribution::Files(_) | GapAttribution::FilesWithCauses { .. }
+                            )
+                        ) || merged.gap_evidence.qualifying_file_overflow())
+                        && !merged.is_truncated()
+                        && !merged.is_cancelled()
+                        && merged
+                            .gap_evidence
+                            .accounts_for_diagnostics(&diagnostics[qualifying_diagnostic_start..]);
                     let rows = &mut merged.rows;
                     let withholding = &mut merged.withholding;
                     if *op == SetOperator::Union {
@@ -2080,6 +2213,12 @@ fn execute_plan_node(
                             diagnostics,
                             qualifying_diagnostic_start,
                         );
+                        if can_discharge_receipt {
+                            (merged.gap_receipt, merged.gap_evidence) =
+                                merged.gap_evidence.after_qualifying_discharge(
+                                    &diagnostics[qualifying_diagnostic_start..],
+                                );
+                        }
                     }
                     if !left_complete && incomplete_exclusion != ExceptIncompleteExclusion::None {
                         withholding.has_unmapped_withheld_rows = true;
@@ -2096,12 +2235,15 @@ fn execute_plan_node(
                             })
                         }
                         ExceptIncompleteExclusion::WithholdPaths(paths) => {
-                            withhold_except_paths_checked(
+                            let (discarded, cleared_globally) = withhold_except_paths_checked(
                                 rows,
                                 |_, path| paths.contains(path),
                                 withholding,
-                            )
-                            .0
+                            );
+                            // The exclusion proof already returned GlobalClear
+                            // for any left row without a portable path.
+                            assert!(!cleared_globally, "WithholdPaths left row lost its path");
+                            discarded
                         }
                         ExceptIncompleteExclusion::WithholdPathsOrRetainBindings {
                             paths,
@@ -2156,6 +2298,18 @@ fn execute_plan_node(
                     if truncated {
                         merged.mark_truncated();
                     }
+                    // Unmapped withholding lets an enclosing union drop rows
+                    // in any file, so only a fully mapped except keeps paths.
+                    if !merged.is_truncated()
+                        && !merged.is_cancelled()
+                        && !self_truncated
+                        && !merged.withholding.has_unmapped_withheld_rows
+                        && let Some((receipt, evidence)) = local_receipts
+                    {
+                        merged.gap_receipt = receipt;
+                        merged.gap_evidence = evidence;
+                        merged.except_file_local = true;
+                    }
                     merged.release_discarded_rows();
                     merged
                 }
@@ -2194,7 +2348,15 @@ fn execute_plan_node(
                 child.mark_cancelled();
                 push_cancelled_diagnostic(diagnostics);
             }
-            if child.rows.len() > *count {
+            if child.rows.len() > *count
+                || (child.rows.len() == *count
+                    && matches!(
+                        child.gap_receipt,
+                        GapReceipt::Gap(
+                            GapAttribution::Files(_) | GapAttribution::FilesWithCauses { .. }
+                        )
+                    ))
+            {
                 self_truncated = true;
                 rows_discarded = Some(child.rows.len() - *count);
                 push_operator_termination(&mut terminations, QueryOperatorTermination::ResultLimit);
@@ -2228,6 +2390,7 @@ fn execute_plan_node(
                 debug_assert_eq!(dependencies.len(), 2);
                 let mut inputs = Vec::with_capacity(2);
                 let mut cancelled_child = None;
+                let mut code_complete = true;
                 for (index, dependency) in dependencies.iter().copied().enumerate() {
                     let branch_limits = fair_branch_limits(
                         &state.budget,
@@ -2262,6 +2425,9 @@ fn execute_plan_node(
                     }
                     input_rows = input_rows.saturating_add(child.rows.len());
                     rows_visited = rows_visited.saturating_add(child.rows.len());
+                    if index == 0 {
+                        code_complete = cross_domain_code_complete(&child, &child_diagnostics);
+                    }
                     prefix_branch_rows(&mut child, index, state, &mut child_diagnostics);
                     prefix_branch_diagnostics(&mut child_diagnostics, index);
                     diagnostics.append(&mut child_diagnostics);
@@ -2287,57 +2453,64 @@ fn execute_plan_node(
                     let code = inputs.pop().expect("the code input ran");
                     let has_withholding =
                         !code.withholding.is_empty() || !configuration.withholding.is_empty();
-                    let mut execution = match logical_operator {
-                        LogicalQueryOperator::Correlate {
-                            relation: CrossDomainRelation::DependencyConfiguration(relation),
-                            configuration_seeds,
-                            ..
-                        } => execute_dependency_configuration(
-                            relation,
-                            configuration_seeds,
-                            code,
-                            configuration,
-                            terminal_cap,
-                            state,
-                            limits,
-                            diagnostics,
-                        ),
-                        LogicalQueryOperator::Correlate {
-                            relation: CrossDomainRelation::ConfigurationKey(relation),
-                            configuration_seeds,
-                            ..
-                        } => execute_correlate_configuration_key(
-                            relation,
-                            configuration_seeds,
-                            code,
-                            configuration,
-                            terminal_cap,
-                            state,
-                            limits,
-                            diagnostics,
-                        ),
-                        LogicalQueryOperator::Correlate {
-                            relation: CrossDomainRelation::ConfigurationCode(relation),
-                            ..
-                        } => super::configuration_join::execute(
-                            relation,
-                            code,
-                            configuration,
-                            terminal_cap,
-                            state,
-                            limits,
-                            diagnostics,
-                        ),
-                        LogicalQueryOperator::RequireBoth { .. } => execute_require_both(
-                            code,
-                            configuration,
-                            terminal_cap,
-                            state,
-                            limits,
-                            diagnostics,
-                        ),
-                        _ => unreachable!("cross-domain physical operators run cross-domain nodes"),
-                    };
+                    let mut execution = with_cross_domain_receipts(
+                        code,
+                        configuration,
+                        |code, configuration| match logical_operator {
+                            LogicalQueryOperator::Correlate {
+                                relation: CrossDomainRelation::DependencyConfiguration(relation),
+                                configuration_seeds,
+                                ..
+                            } => execute_dependency_configuration(
+                                relation,
+                                configuration_seeds,
+                                code,
+                                configuration,
+                                terminal_cap,
+                                state,
+                                limits,
+                                diagnostics,
+                            ),
+                            LogicalQueryOperator::Correlate {
+                                relation: CrossDomainRelation::ConfigurationKey(relation),
+                                configuration_seeds,
+                                ..
+                            } => execute_correlate_configuration_key(
+                                relation,
+                                configuration_seeds,
+                                code,
+                                configuration,
+                                terminal_cap,
+                                state,
+                                limits,
+                                diagnostics,
+                            ),
+                            LogicalQueryOperator::Correlate {
+                                relation: CrossDomainRelation::ConfigurationCode(relation),
+                                ..
+                            } => super::configuration_join::execute(
+                                relation,
+                                code_complete,
+                                code,
+                                configuration,
+                                terminal_cap,
+                                state,
+                                limits,
+                                diagnostics,
+                            ),
+                            LogicalQueryOperator::RequireBoth { .. } => execute_require_both(
+                                code,
+                                configuration,
+                                terminal_cap,
+                                state,
+                                limits,
+                                diagnostics,
+                            ),
+                            _ => unreachable!(
+                                "cross-domain physical operators run cross-domain nodes"
+                            ),
+                        },
+                    );
                     execution.withholding.has_unmapped_withheld_rows |= has_withholding;
                     if terminal_cap.is_some_and(|cap| execution.rows.len() >= cap) {
                         push_operator_termination(
@@ -2353,15 +2526,49 @@ fn execute_plan_node(
                 }
             }
         }
+        (
+            PhysicalQueryOperator::KeyedJoin,
+            LogicalQueryOperator::Join {
+                kind,
+                on,
+                left,
+                right,
+                ..
+            },
+        ) => {
+            let mut join_profile = join::JoinProfile::default();
+            let result = join::execute(
+                plan,
+                token,
+                physical_node.dependencies(),
+                *kind,
+                on,
+                [left, right],
+                terminal_cap,
+                state,
+                limits,
+                diagnostics,
+                profile_branch,
+                &mut join_profile,
+            );
+            input_rows = join_profile.input_rows;
+            rows_visited = join_profile.input_rows;
+            dependency_execution_ns = join_profile.dependency_execution_ns;
+            if join_profile.work_started.is_some() {
+                work_started = join_profile.work_started;
+                cache_started = join_profile.cache_started;
+            }
+            self_truncated = result.is_truncated();
+            if result.is_cancelled() {
+                disposition = QueryOperatorDisposition::Cancelled;
+            }
+            result
+        }
         _ => unreachable!("physical operator must implement its logical query node"),
     };
 
     state.set_pinned_row_artifacts(pinned_at_entry);
-    if !execution
-        .rows
-        .iter()
-        .any(pipeline_row_retains_semantic_artifact)
-    {
+    if !pipeline_rows_retain_semantic_artifact(execution.rows.iter()) {
         state.release_unreferenced_semantic_artifacts();
     }
 
@@ -2434,6 +2641,84 @@ fn execute_plan_node(
             result_truncated: execution.is_truncated(),
             result_cancelled: execution.is_cancelled(),
         });
+    }
+    let own_diagnostics = &diagnostics[own_diagnostic_start.min(diagnostics.len())..];
+    let mut own_evidence = gap_capture.evidence();
+    own_evidence.reconcile_terminal_diagnostics(own_diagnostics);
+    own_evidence.reconcile_dispatch_diagnostics(own_diagnostics, self_truncated);
+    let own_receipt = GapCapture::current(
+        &code_query_completion(false, own_diagnostics),
+        self_truncated,
+        own_diagnostics,
+    );
+    // The query-level owner proof admits only the branch producer and its
+    // audited verdict filter. A gap in any other operator is not explained by
+    // the owners seen by those producers, including replay-only gaps.
+    if self_truncated
+        || execution.is_cancelled()
+        || (matches!(physical_operator, PhysicalQueryOperator::SeedScan)
+            && !matches!(execution.gap_receipt, GapReceipt::NoGap))
+        || (!matches!(own_receipt, GapReceipt::NoGap)
+            && !matches!(
+                logical_operator,
+                LogicalQueryOperator::Step {
+                    step: QueryStep::BranchRelations(_) | QueryStep::Filter(_),
+                    ..
+                }
+            ))
+    {
+        GapCapture::forget_identical_body_owners();
+    }
+    if matches!(own_receipt, GapReceipt::Gap(GapAttribution::Unknown))
+        && !(own_evidence.qualifying_file_overflow()
+            && !self_truncated
+            && own_evidence.accounts_for_qualifying_diagnostics(own_diagnostics))
+    {
+        own_evidence = own_evidence.unknown_preserving_dispatch();
+    }
+    execution.gap_receipt = execution.gap_receipt.union(own_receipt);
+    if matches!(
+        (physical_operator, plan.logical_node(node_id).operator()),
+        (
+            PhysicalQueryOperator::SeedScan,
+            LogicalQueryOperator::Seed(_)
+        )
+    ) {
+        // execute_seed snapshots this same local ledger for its memo. It is
+        // not a second producer event when the node returns that snapshot.
+        execution.gap_evidence = own_evidence;
+        let identity = execution.seed_identity.take().unwrap_or_else(|| {
+            let LogicalQueryOperator::Seed(seed) = plan.logical_node(node_id).operator() else {
+                unreachable!()
+            };
+            if state.scope.sink_sites.is_some() {
+                format!("reached-sink:{}", seed.canonical_cache_key())
+            } else {
+                seed.canonical_cache_key()
+            }
+        });
+        execution.gap_sites = GapSiteContributions::default();
+        execution
+            .gap_sites
+            .add_seed(identity, gap_capture.gap_sites());
+    } else {
+        execution.gap_evidence = execution.gap_evidence.union(own_evidence);
+        execution.gap_sites.direct.merge(gap_capture.gap_sites());
+    }
+    for (key, sample) in gap_capture.memo_gap_sites() {
+        execution.gap_sites.add_memo(key, sample);
+    }
+    if matches!(
+        execution.gap_receipt,
+        GapReceipt::Gap(GapAttribution::Unknown)
+    ) && !execution.gap_evidence.qualifying_file_overflow()
+    {
+        execution.gap_evidence = execution.gap_evidence.unknown_preserving_dispatch();
+    }
+    if state.collect_consumed_coverage {
+        execution
+            .consumed_coverage
+            .observe(&execution.rows, state, diagnostics);
     }
     #[cfg(test)]
     super::seed_memo_lifetime_tests::observe_operator(physical_operator, &execution, state);
@@ -2530,6 +2815,7 @@ pub(super) fn execute_parallel_seed_union(
     let access_mode = state.access_mode;
     let retained_value_census = state.retained_value_census.clone();
     let structural_index_session = state.structural_index_session.clone();
+    let structural_recovered_inventories = Arc::clone(&state.structural_recovered_inventories);
     let occurrence_cache = state.occurrence_cache.fork_empty();
     let environment_cache = state.environment_cache.fork_empty();
     let scheduler_workers = state.scheduler_workers;
@@ -2549,6 +2835,8 @@ pub(super) fn execute_parallel_seed_union(
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let lease = coordinator.lease(branch);
                 let mut branch_state = QueryExecutionState {
+                    initially_seed_sliced: state.initially_seed_sliced,
+                    collect_consumed_coverage: state.collect_consumed_coverage,
                     sink_demand: None,
                     analyzer,
                     // Parallel union dependencies are seed scans only; receiver
@@ -2583,7 +2871,9 @@ pub(super) fn execute_parallel_seed_union(
                     materialization_cache: materialization::MaterializationTraversalCache::default(
                     ),
                     edge_cache: EdgeTraversalCache::default(),
-                    flow_state_cache: FlowStateTraversalCache::default(),
+                    flow_state_cache: FlowStateTraversalCache::new(SemanticModelInput::capture(
+                        state.analyzer,
+                    )),
                     control_relation_cache:
                         control_relations::ControlRelationTraversalCache::default(),
                     branch_relation_cache: BranchRelationTraversalCache::default(),
@@ -2616,6 +2906,7 @@ pub(super) fn execute_parallel_seed_union(
                         .then(|| QueryExecutionProfile::new(plan, 0, scheduler_workers)),
                     retained_value_census: retained_value_census.clone(),
                     structural_index_session: structural_index_session.clone(),
+                    structural_recovered_inventories: Arc::clone(&structural_recovered_inventories),
                     access_mode,
                     access_failure: None,
                     parallel_seed_budget: Some(lease.clone()),
@@ -2753,9 +3044,25 @@ pub(super) fn execute_parallel_seed_union(
         }
     }
     state.budget = coordinator.committed_budget();
+    // The coordinator's seed admissions belong to the same budget scope as
+    // subsequent steps and finalization after the parallel branches join.
+    let admitted = {
+        let mut shared = coordinator
+            .state
+            .lock()
+            .expect("fair seed budget lock poisoned");
+        std::mem::take(&mut shared.ledger)
+    };
+    for (file, mut record) in admitted.scanned {
+        record.seed_visible = false;
+        state.seed_scan_ledger.scanned.entry(file).or_insert(record);
+    }
     let mut merge_ns = prefix_started.map(elapsed_ns).unwrap_or(0);
 
-    if let Some(child) = cancelled_child {
+    if let Some(mut child) = cancelled_child {
+        for branch in branches {
+            child.gap_sites.merge(branch.gap_sites);
+        }
         return ParallelUnionExecution {
             execution: child,
             input_rows,
@@ -2779,12 +3086,26 @@ pub(super) fn execute_parallel_seed_union(
         state,
         diagnostics,
     );
+    let can_discharge_receipt = (matches!(
+        execution.gap_receipt,
+        GapReceipt::Gap(GapAttribution::Files(_) | GapAttribution::FilesWithCauses { .. })
+    ) || execution.gap_evidence.qualifying_file_overflow())
+        && !execution.is_truncated()
+        && !execution.is_cancelled()
+        && execution
+            .gap_evidence
+            .accounts_for_diagnostics(&diagnostics[qualifying_diagnostic_start..]);
     let rows = &mut execution.rows;
     discharge_decided_qualifying_sites(
         rows.iter().filter_map(qualifying_pipeline_site),
         diagnostics,
         qualifying_diagnostic_start,
     );
+    if can_discharge_receipt {
+        (execution.gap_receipt, execution.gap_evidence) = execution
+            .gap_evidence
+            .after_qualifying_discharge(&diagnostics[qualifying_diagnostic_start..]);
+    }
     if let Some(started) = merge_started {
         merge_ns = merge_ns.saturating_add(elapsed_ns(started));
     }
@@ -2839,7 +3160,10 @@ pub(super) fn append_diagnostic_terminations(
     diagnostics: &[CodeQueryDiagnostic],
 ) {
     for diagnostic in diagnostics {
-        if diagnostic.impact == CodeQueryDiagnosticImpact::DeclaredNonExhaustive {
+        if matches!(
+            diagnostic.impact,
+            CodeQueryDiagnosticImpact::DeclaredNonExhaustive | CodeQueryDiagnosticImpact::Advisory
+        ) {
             continue;
         }
         let termination = match diagnostic.code {
@@ -2852,7 +3176,8 @@ pub(super) fn append_diagnostic_terminations(
             CodeQueryDiagnosticCode::ExecutionBudgetExhausted => {
                 Some(QueryOperatorTermination::ExecutionBudget)
             }
-            CodeQueryDiagnosticCode::PipelineBudgetExhausted => {
+            CodeQueryDiagnosticCode::PipelineBudgetExhausted
+            | CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted => {
                 Some(QueryOperatorTermination::PipelineBudget)
             }
             CodeQueryDiagnosticCode::ImportGraphBudgetExhausted => {
@@ -2869,6 +3194,8 @@ pub(super) fn append_diagnostic_terminations(
             | CodeQueryDiagnosticCode::ReferenceCallsiteLimit
             | CodeQueryDiagnosticCode::UsesCandidateLimit
             | CodeQueryDiagnosticCode::SemanticBudgetExhausted
+            | CodeQueryDiagnosticCode::ResolutionBudgetExhausted
+            | CodeQueryDiagnosticCode::TypestateBindingPlanBudgetExhausted
             | CodeQueryDiagnosticCode::TypestateSolverBudgetExhausted
             | CodeQueryDiagnosticCode::TypestateFindingBudgetExhausted
             | CodeQueryDiagnosticCode::TypestateWitnessTruncated
@@ -2912,6 +3239,7 @@ pub(super) fn append_diagnostic_terminations(
             | CodeQueryDiagnosticCode::SemanticResultsOmitted
             | CodeQueryDiagnosticCode::SourceAdmissionRefused
             | CodeQueryDiagnosticCode::SemanticAnalysisPartial
+            | CodeQueryDiagnosticCode::ModelTypeIdConflict
             | CodeQueryDiagnosticCode::SemanticPackAcquisitionPending
             | CodeQueryDiagnosticCode::SemanticPackActivationFailed
             | CodeQueryDiagnosticCode::CallBindingDispatchPartial
@@ -2992,6 +3320,10 @@ pub(super) fn append_diagnostic_terminations(
             | CodeQueryDiagnosticCode::WorkspaceSemanticModelsNotLoaded
             | CodeQueryDiagnosticCode::PolicyDeclaredProvenSubset
             | CodeQueryDiagnosticCode::BroadQuery
+            | CodeQueryDiagnosticCode::KindExcludedName
+            | CodeQueryDiagnosticCode::WherePatternMatchedNoFiles
+            | CodeQueryDiagnosticCode::SemanticIrStillPreparing
+            | CodeQueryDiagnosticCode::SemanticIrNotPrepared
             | CodeQueryDiagnosticCode::StepProducedNoRows
             | CodeQueryDiagnosticCode::DerivedCacheRebuilt
             | CodeQueryDiagnosticCode::PresentationRowsRefused
@@ -3050,19 +3382,23 @@ fn attribute_step_diagnostics(
     let (no_rows_reason, message) = if !cause_codes.is_empty() || stepped.is_truncated() {
         (
             CodeQueryStepNoRowsReason::Incomplete,
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "step `{step_op}` produced 0 rows from {input_rows} input row(s) after incomplete step execution"
             ),
         )
     } else if step_selects_input_rows(step) {
         (
             CodeQueryStepNoRowsReason::AllInputsFiltered,
-            format!("step `{step_op}` rejected all {input_rows} input row(s)"),
+            brokk_bifrost_core::bounded_prose!(
+                "step `{step_op}` rejected all {input_rows} input row(s)"
+            ),
         )
     } else {
         (
             CodeQueryStepNoRowsReason::NoMatchingRows,
-            format!("step `{step_op}` found no rows for {input_rows} input row(s)"),
+            brokk_bifrost_core::bounded_prose!(
+                "step `{step_op}` found no rows for {input_rows} input row(s)"
+            ),
         )
     };
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
@@ -3070,6 +3406,7 @@ fn attribute_step_diagnostics(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness: Incompleteness::Content,
@@ -3104,6 +3441,7 @@ fn step_selects_input_rows(step: &QueryStep) -> bool {
             | QueryStep::ResolvedCall(_)
             | QueryStep::ResolvedValue(_)
             | QueryStep::CallArgument(_)
+            | QueryStep::SiblingArgument { .. }
     )
 }
 
@@ -3206,6 +3544,63 @@ mod diagnostic_origin_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19859: branch owner attribution must not certify value locality or unsupported relations"
+    )]
+    fn branch_owner_attribution_is_not_value_locality() {
+        use brokk_bifrost_rql_api::query::{BranchRelationFilter, BranchRelationKind};
+        let languages = Some(BTreeSet::from([(Language::TypeScript, true)]));
+        let step = |relations| QueryStep::BranchRelations(BranchRelationFilter { relations });
+        let supported = step(vec![BranchRelationKind::RepeatedCondition]);
+        assert!(step_preserves_input_row_owner_file(
+            &supported,
+            languages.as_ref()
+        ));
+        assert!(!step_is_value_local(&supported, || vec![
+            Language::TypeScript
+        ]));
+        for relations in [
+            vec![],
+            vec![BranchRelationKind::SubsumedCondition],
+            vec![BranchRelationKind::EmptyArm],
+        ] {
+            assert!(!step_preserves_input_row_owner_file(
+                &step(relations),
+                languages.as_ref()
+            ));
+        }
+        assert!(!step_preserves_input_row_owner_file(&supported, None));
+    }
+
+    #[test]
+    fn diagnostic_terminations_exclude_advisory_analysis_uncertainty() {
+        let mut diagnostic = incomplete_diagnostic(
+            CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            Incompleteness::Content,
+            "workspace",
+            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                "guard conjunction feasibility is not SMT-decided",
+            ),
+            Vec::new(),
+        );
+        let mut terminations = Some(Vec::new());
+        for impact in [
+            CodeQueryDiagnosticImpact::Advisory,
+            CodeQueryDiagnosticImpact::DeclaredNonExhaustive,
+        ] {
+            diagnostic.impact = impact;
+            append_diagnostic_terminations(&mut terminations, std::slice::from_ref(&diagnostic));
+            assert!(terminations.as_ref().unwrap().is_empty());
+        }
+        diagnostic.impact = CodeQueryDiagnosticImpact::Incomplete;
+        append_diagnostic_terminations(&mut terminations, &[diagnostic]);
+        assert_eq!(
+            terminations.unwrap(),
+            vec![QueryOperatorTermination::AnalysisIncomplete]
+        );
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

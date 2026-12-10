@@ -122,6 +122,110 @@ used to compute it. The
 [revisioned workspace projections](../storage-and-cache/#revisioned-workspace-projections)
 section describes the read-side isolation mechanics.
 
+## Tree-rooted source identity
+
+An immutable Git tree is the project source identity: an object database
+together with a `TreeOid`. Checkout paths do not name that identity.
+`LogicalRepoId` comes from a canonical remote URL, the Git common directory,
+or an explicit id. `TreeLogicalRoot` is one synthetic absolute root per
+repository, so two trees share that spelling. A cached `open_tree_view`
+publishes under `WorkspaceId::for_session()` so independently opened trees
+have separate heads. Dropping the last session head lease clears those heads
+and leaves revision rows for lease-aware collection. Cached diff endpoints
+built by `build_revision_image_with_cancellation` use a root-derived workspace
+ID and retain a separate projection lease.
+
+`TreeScope` is `Whole` or `Subset` of root-relative paths.
+`RevisionImageProject::from_tree` builds the project from that scope inside
+the object database. It does not export a checkout. `HostExternalContext` is
+the only route to host documents the tree does not hold. Live captures default
+to `HostWorkspaceFallback::Allow` for untracked `.bifrost/*` documents.
+Callers that select `TreeOnly` read workspace configuration from the tree
+and retain the host root for toolchain and dependency discovery. MCP scoped
+revision requests permit fallback to the checkout for missing configuration.
+
+`OverlayProject` and checkout export of a tree (`export_complete_tree`) are
+retired. Saved bytes enter
+through `SavedDiskCapture` and `SyntheticTreeBuilder`, which write the changed
+ancestor trees into an isolated object database. Capture reuses clean index
+object ids and hashes files Git still reports dirty. The mutable
+`FilesystemProject` remains the live checkout project until Phase 2b.
+
+A session can now retain a `SavedDiskCaptureCache` across saves (#17022).
+That path reuses certified dirty-file content. The M6 stateless measurements
+predate its landing.
+
+### Pinned and paired views
+
+`PinnedTreeView` freezes one `WorkspaceAnalyzer` generation. `TreeViewAuthority`
+names the project, membership, configuration, host-external context, selected
+`(workspace, language, generation, revision)` snapshots, and their projection
+incarnations. The view keeps `<db>.leases/` revision pins, and any session
+head lease and projection lease, for as long as that answer must stay readable.
+
+`pin_current_view` shares only content-keyed products with a live analyzer.
+On a live project it retains source bytes the object database cannot reproduce
+and then refuses live-disk source reads. `open_tree_view` is the concurrent
+entry. It uses the caller's operation token and allocates a session projection
+when a shared cache is supplied. Without a cache it builds in an ephemeral store.
+Tree-backed callers must pass `Some(project.blob_identities())` to the opener.
+When branching, pass the head project’s blob inventory.
+`open_tree_view_from_base` copies a reusable base projection with
+`seed_workspace` and then closes only changed inputs, including languages the
+base did not have. A different store, or a different `HostExternalContext`,
+builds the head cold. `PairedTreeViews` retains base and head together.
+`paired_reconcile_input` requires both views to share one store and returns
+changed placements, configuration inputs and publication stamps for future
+paired reconciliation. The seeded opener runs `build_filtered` directly.
+
+### Resident selected roots
+
+`sources` builds a separate scoped analyzer and holds the session publication
+lock across that construction and its membership fence, the same lock
+`update_paths` and the watcher take.
+
+`selected_roots` does not. Admission checks the prepared generation, verifies
+the roots against that generation, and pins it under a read of the session.
+The read is dropped before evaluation. Concurrent publication can proceed
+while the policies run. The pin is the authority, the revision leases, the
+detached relational snapshots, and any dirty source bytes evaluation must not
+re-read from disk. Omitting the field evaluates the whole resident workspace.
+An empty list selects no positive roots. Eligible policies stay on that
+resident analyzer and report `selected-roots`; a policy that needs the whole
+workspace reports workspace scope. In mixed policies, ordinary file-anchored
+findings are still filtered by their primary path. Whole-program and file-set
+findings retain workspace scope even with an empty selection. The field cannot
+be combined with `sources`,
+`diff_base`, or `diff_scoped`, and these runs do not publish whole-domain
+policy units.
+
+### Operation cancellation
+
+A shared analyzer cache stores no cancellation token. Each
+`open_tree_view` or revision-image build attaches its caller's
+`&CancellationToken` to the operation's store context for build-lock,
+fan-out and delegate waits. A pin checks its caller's token and passes it to
+dirty-source capture. Revision-lease acquisition and projection-incarnation
+capture during that pin have no token parameter. Cancelling one operation leaves another
+view of the same cache running. Branch opening checks cancellation before
+queueing the seed. The seed writer checks the same token on entry and uses
+a SQLite progress handler to interrupt an in-flight copy.
+A policy deadline is a child token: it stops that policy, and the batch
+deadline and explicit cancellation still reach it.
+
+### Phase 2b boundary
+
+Phase 2a is this library surface: `(object database, tree id)` projects,
+`TreeScope`, saved-disk and synthetic builders, session-scoped pinned and
+paired views, per-operation cancellation, and resident `selected_roots` that
+does not hold the publication lock. `FilesystemProject` stays the mutable
+checkout until Phase 2b. The MCP host can bind one workspace or serve multiple
+named workspace services on one connection with repeated `--workspace NAME=PATH`
+arguments. Phase 2b also covers the planned `bifrost serve` and Mjolnir LSP
+consumers. Callers that
+need concurrent trees open pinned views themselves and keep each view's leases
+beside the analyzer that answers from it.
+
 ## Representation lifetimes
 
 | Representation | Typical lifetime | Why |
@@ -160,8 +264,9 @@ no analyzer, store, grammar, or language module.
 ## Local-first service boundary
 
 The shipped service model is local: analysis runs against a client-approved
-workspace root and reads local source. Unsaved or mid-refactor code remains
-available to the analyzer, and source custody stays within the local trust
+workspace root and reads local source. Saved working-tree bytes and immutable
+Git trees are the source the analyzer reads. Unsaved editor buffers are not a
+project identity. Source custody stays within the local trust
 boundary. A remote multi-tenant service would require additional decisions
 about authentication, resource isolation, cancellation, cache tenancy, and
 version negotiation. That deployment model remains a research topic; the
@@ -171,7 +276,8 @@ current architecture assumes a local service boundary.
 
 Every subsystem is expected to preserve the same invariants:
 
-- exact identity is structured and source- or resolver-backed;
+- exact identity is structured and source- or resolver-backed, and a tree
+  project's durable source identity is its object database and tree id;
 - source coordinates support identity claims; durable identity requires the
   structured subject behind those coordinates;
 - partial positive evidence remains usable; absence claims require
@@ -228,6 +334,16 @@ file enters evaluation even when an earlier unit returned no rows.
 Only exhaustive, diagnostic-free units with complete dependency evidence may
 replace full execution. The coordinator checks cumulative budgets after
 merging. A failed proof widens the query to full execution.
+
+For a resident `selected_roots` request, widening preserves the authored
+evaluation domain. The coordinator projects file-anchored findings onto the
+requested paths for the report. Dependencies outside those paths can still
+affect a finding or cause incomplete evaluation. A run can skip evaluation
+only when generation-bound evidence proves that no selected file can host any
+possible primary language of its file-anchored findings. An unknown or
+incomplete proof falls back to evaluation. File-set findings retain workspace
+scope. The proof and skipped result are request-local; reusable policy units
+retain their full evaluation results.
 
 ### Set composition within seed files
 

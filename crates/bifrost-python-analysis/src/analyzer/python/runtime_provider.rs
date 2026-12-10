@@ -13,6 +13,8 @@ use brokk_bifrost_analysis::analyzer::store::python_runtime as stored;
 
 use brokk_bifrost_analysis::analyzer::store::python_runtime::PythonRuntimeProviderPublication;
 
+use brokk_bifrost_analysis::analyzer::store::python_runtime::PythonRuntimeArtifactInventory;
+
 use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
 
 use brokk_bifrost_analysis::analyzer::store::StoreError;
@@ -25,18 +27,6 @@ use brokk_bifrost_core::path_normalization::NormalizePath;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-#[derive(Debug, Clone)]
-struct PythonRuntimeArtifactInventory {
-    artifact_id: i64,
-    purl: Option<String>,
-    raw_version: Option<String>,
-    archive_sha256: Option<String>,
-    archive_path: String,
-    installed_root: String,
-    status: String,
-    members: Vec<stored::PythonRuntimeArtifactMemberRow>,
-}
 
 pub(crate) struct PythonRuntimeProviderProof {
     artifact: PythonRuntimeArtifactIdentity,
@@ -106,6 +96,7 @@ pub(crate) struct PythonRuntimeProviderContext<'a> {
     pub(crate) store: &'a AnalyzerStore,
     pub(crate) publication: &'a PythonRuntimeProviderPublication,
     pub(crate) workspace_root: &'a Path,
+    pub(crate) tree_backed: bool,
     pub(crate) limits: &'a DependencyPackLimits,
     pub(crate) cancellation: &'a CancellationToken,
     /// The outer request's disk checks; `None` outside a request, where each
@@ -230,32 +221,56 @@ impl PythonRuntimeProviderContext<'_> {
         Arc<crate::analyzer::python::runtime_environment::CheckedPythonDeclaredEnvironment>,
         StoreError,
     > {
+        if self.tree_backed {
+            brokk_bifrost_analysis::analyzer::dependency_support::refuse_external_discovery_reads();
+            return Err(StoreError::stale_resolution(
+                "Python runtime verification cannot acquire revision source roots",
+            ));
+        }
         let Self {
             store,
             publication,
             workspace_root,
+            tree_backed: _,
             limits,
             cancellation,
             verification,
         } = *self;
-        let (environment, expected) = store.with_python_runtime_acquisition(
-        publication.acquisition_id, &publication.snapshot, |tx| {
-            let (declared, digest) = stored::python_runtime_declared_environment(tx, publication.acquisition_id.get(), environment_id)?
-                .ok_or_else(|| StoreError::stale_resolution("Python selected environment has no checked declared launch evidence"))?;
-            let source = tx.query_row(
-                "SELECT source_scope FROM python_runtime_environments WHERE environment_id = ?1 AND acquisition_id = ?2",
-                rusqlite::params![environment_id, publication.acquisition_id.get()],
-                |row| row.get::<_, String>(0),
+        let (environment, expected) =
+            brokk_bifrost_analysis::analyzer::store_jvm_python_api::read_python_runtime_acquisition(
+                store,
+                publication.acquisition_id,
+                &publication.snapshot,
+                |tx| {
+                    let (declared, digest) = tx.python_runtime_declared_environment(
+                    environment_id,
+                )?
+                .ok_or_else(|| {
+                    StoreError::stale_resolution(
+                        "Python selected environment has no checked declared launch evidence",
+                    )
+                })?;
+                    let source = tx.python_runtime_environment_source_scope(
+                        environment_id,
+                    )?;
+                    let artifacts = tx.python_runtime_artifacts_for_environment(
+                        environment_id,
+                    )?;
+                    Ok((
+                        PythonRuntimeEnvironmentConfig {
+                            source_root: source.into(),
+                            artifacts: artifacts
+                                .iter()
+                                .map(|artifact| {
+                                    declared_runtime_artifact_config(workspace_root, artifact)
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                            declared_environment: Some(declared),
+                        },
+                        digest,
+                    ))
+                },
             )?;
-            let artifacts = python_runtime_artifacts_for_environment(tx, publication.acquisition_id, environment_id)?;
-            Ok((PythonRuntimeEnvironmentConfig {
-                source_root: source.into(),
-                artifacts: artifacts.iter().map(|artifact| declared_runtime_artifact_config(workspace_root, artifact))
-                    .collect::<Result<Vec<_>, _>>()?,
-                declared_environment: Some(declared),
-            }, digest))
-        },
-    )?;
         let key = PythonRuntimeVerificationKey {
             publication: publication.clone(),
             environment_id,
@@ -290,7 +305,8 @@ impl PythonRuntimeProviderContext<'_> {
                 checked.project_config()
             )));
         }
-        store.with_python_runtime_acquisition(
+        brokk_bifrost_analysis::analyzer::store_jvm_python_api::read_python_runtime_acquisition(
+            store,
             publication.acquisition_id,
             &publication.snapshot,
             |_| Ok(()),
@@ -307,23 +323,28 @@ impl PythonRuntimeProviderContext<'_> {
         binding: &crate::analyzer::python::runtime_binding::PythonDefiningBinding,
         selected: &SemanticModelActivationEvidence,
     ) -> Result<PythonRuntimeProviderProof, StoreError> {
+        if self.tree_backed {
+            brokk_bifrost_analysis::analyzer::dependency_support::refuse_external_discovery_reads();
+            return Err(StoreError::stale_resolution(
+                "Python runtime verification cannot acquire revision source roots",
+            ));
+        }
         let Self {
             store,
             publication,
             workspace_root,
+            tree_backed: _,
             limits,
             cancellation,
             verification,
         } = *self;
-        let (candidate, artifacts, selected_artifact_index, scopes, frontiers) = store
-            .with_python_runtime_acquisition(
+        let (candidate, artifacts, selected_artifact_index, scopes, frontiers) =
+            brokk_bifrost_analysis::analyzer::store_jvm_python_api::read_python_runtime_acquisition(
+                store,
                 publication.acquisition_id,
                 &publication.snapshot,
                 |tx| {
-                    let lookup = python_runtime_provider_lookup(
-                        tx,
-                        publication.acquisition_id,
-                        &publication.snapshot,
+                    let lookup = tx.python_runtime_provider_lookup(
                         source_path,
                         import_name,
                     )?;
@@ -336,15 +357,11 @@ impl PythonRuntimeProviderContext<'_> {
                         )));
                     }
                     let candidate = lookup.candidates.into_iter().next().expect("one provider");
-                    let mut artifacts = python_runtime_artifacts_for_environment(
-                        tx,
-                        publication.acquisition_id,
+                    let mut artifacts = tx.python_runtime_artifacts_for_environment(
                         candidate.environment_id,
                     )?;
                     for artifact in &mut artifacts {
-                        artifact.members = python_runtime_artifact_member_inventory(
-                            tx,
-                            publication.acquisition_id,
+                        artifact.members = tx.python_runtime_artifact_member_inventory(
                             artifact.artifact_id,
                         )?;
                     }
@@ -356,9 +373,7 @@ impl PythonRuntimeProviderContext<'_> {
                                 "Python provider artifact is absent from its environment inventory",
                             )
                         })?;
-                    let frontiers = python_runtime_scope_frontiers(
-                        tx,
-                        publication.acquisition_id,
+                    let frontiers = tx.python_runtime_scope_frontiers(
                         candidate.environment_id,
                         import_name,
                     )?;
@@ -483,14 +498,13 @@ impl PythonRuntimeProviderContext<'_> {
              {blocking_frontiers:?}"
             )));
         }
-        let declared_environment = store
-            .with_python_runtime_acquisition(
+        let declared_environment =
+            brokk_bifrost_analysis::analyzer::store_jvm_python_api::read_python_runtime_acquisition(
+                store,
                 publication.acquisition_id,
                 &publication.snapshot,
                 |tx| {
-                    stored::python_runtime_declared_environment(
-                        tx,
-                        publication.acquisition_id.get(),
+                    tx.python_runtime_declared_environment(
                         candidate.environment_id,
                     )
                 },
@@ -696,7 +710,8 @@ impl PythonRuntimeProviderContext<'_> {
             )));
         }
         // Recheck after I/O; reclamation cannot silently convert this to clean-empty.
-        store.with_python_runtime_acquisition(
+        brokk_bifrost_analysis::analyzer::store_jvm_python_api::read_python_runtime_acquisition(
+            store,
             publication.acquisition_id,
             &publication.snapshot,
             |_| Ok(()),
@@ -850,130 +865,6 @@ fn package_initializer_frontier_matches_binding(
     touched_modules
         .iter()
         .any(|module| module == &initializer_module)
-}
-
-#[derive(Debug)]
-pub(crate) struct PythonRuntimeLookupRows {
-    pub(crate) scopes: Vec<stored::PythonRuntimeScopeRow>,
-    pub(crate) has_scope_ambiguity: bool,
-    pub(crate) unresolved_scopes: Vec<stored::PythonRuntimeScopeRow>,
-    pub(crate) candidates: Vec<stored::PythonRuntimeProviderCandidateRow>,
-}
-
-pub(crate) fn python_runtime_provider_lookup(
-    tx: &rusqlite::Connection,
-    id: stored::PythonRuntimeAcquisitionId,
-    snapshot: &WorkspaceSnapshotId,
-    source: &Path,
-    import: &str,
-) -> Result<PythonRuntimeLookupRows, StoreError> {
-    use rusqlite::params;
-    let mut scopes = Vec::new();
-    for ancestor in stored::python_runtime_scope_ancestors(source)? {
-        scopes.extend(
-            tx.prepare_cached(stored::PYTHON_RUNTIME_SCOPE_AT_PATH_SQL)?
-                .query_map(
-                    params![id.get(), ancestor.path],
-                    stored::PythonRuntimeScopeRow::from_row,
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        );
-    }
-    let unresolved_scopes = tx
-        .prepare_cached(stored::PYTHON_RUNTIME_UNRESOLVED_SCOPES_SQL)?
-        .query_map([id.get()], stored::PythonRuntimeScopeRow::from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let deepest_scope_depth = scopes.iter().filter_map(|scope| scope.scope_depth).max();
-    let selected = scopes
-        .iter()
-        .filter(|scope| scope.scope_depth == deepest_scope_depth)
-        .collect::<Vec<_>>();
-    let mut candidates = Vec::new();
-    for scope in &selected {
-        candidates.extend(
-            tx.prepare_cached(stored::PYTHON_RUNTIME_IMPORT_CANDIDATES_SQL)?
-                .query_map(
-                    params![
-                        id.get(),
-                        scope.environment_id,
-                        import,
-                        snapshot.workspace_id.as_str(),
-                        snapshot.lang,
-                        snapshot.generation.get(),
-                        snapshot.revision
-                    ],
-                    stored::PythonRuntimeProviderCandidateRow::from_row,
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        );
-    }
-    let has_scope_ambiguity = selected.len() > 1;
-    Ok(PythonRuntimeLookupRows {
-        scopes,
-        has_scope_ambiguity,
-        unresolved_scopes,
-        candidates,
-    })
-}
-
-fn python_runtime_artifacts_for_environment(
-    tx: &rusqlite::Connection,
-    id: stored::PythonRuntimeAcquisitionId,
-    environment: i64,
-) -> Result<Vec<PythonRuntimeArtifactInventory>, StoreError> {
-    let mut statement = tx.prepare_cached(stored::PYTHON_RUNTIME_ARTIFACTS_FOR_ENVIRONMENT_SQL)?;
-    Ok(statement
-        .query_map(rusqlite::params![environment, id.get()], |row| {
-            Ok(PythonRuntimeArtifactInventory {
-                artifact_id: row.get(0)?,
-                purl: row.get(1)?,
-                raw_version: row.get(2)?,
-                archive_sha256: row.get(3)?,
-                archive_path: row.get(4)?,
-                installed_root: row.get(5)?,
-                status: row.get(6)?,
-                members: Vec::new(),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-fn python_runtime_artifact_member_inventory(
-    tx: &rusqlite::Connection,
-    id: stored::PythonRuntimeAcquisitionId,
-    artifact: i64,
-) -> Result<Vec<stored::PythonRuntimeArtifactMemberRow>, StoreError> {
-    Ok(tx
-        .prepare_cached(stored::PYTHON_RUNTIME_ARTIFACT_MEMBERS_SQL)?
-        .query_map(
-            rusqlite::params![id.get(), artifact],
-            stored::PythonRuntimeArtifactMemberRow::from_row,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-fn python_runtime_scope_frontiers(
-    tx: &rusqlite::Connection,
-    id: stored::PythonRuntimeAcquisitionId,
-    environment: i64,
-    import: &str,
-) -> Result<Vec<stored::PythonRuntimeFrontierRow>, StoreError> {
-    let mut rows = tx
-        .prepare_cached(stored::PYTHON_RUNTIME_SCOPE_FRONTIERS_SQL)?
-        .query_map(
-            rusqlite::params![id.get(), environment, import],
-            stored::PythonRuntimeFrontierRow::from_row,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.extend(
-        tx.prepare_cached(stored::PYTHON_RUNTIME_UNNAMED_SCOPE_FRONTIERS_SQL)?
-            .query_map(
-                rusqlite::params![id.get(), environment],
-                stored::PythonRuntimeFrontierRow::from_row,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-    );
-    Ok(rows)
 }
 
 #[cfg(test)]

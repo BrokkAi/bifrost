@@ -36,6 +36,17 @@ pub enum RustValueMacro {
     Vec,
 }
 
+impl RustValueMacro {
+    /// The constant embedded in assert_failed's assertion-kind slot.
+    pub const fn assertion_kind(self) -> Option<&'static str> {
+        match self {
+            Self::AssertEq | Self::DebugAssertEq => Some("Eq"),
+            Self::AssertNe | Self::DebugAssertNe => Some("Ne"),
+            _ => None,
+        }
+    }
+}
+
 pub fn rust_value_macro(name: &str) -> Option<RustValueMacro> {
     match name {
         "assert" => Some(RustValueMacro::Assert),
@@ -112,39 +123,91 @@ pub enum RustMacroRuntimeArgument {
     LogKeyValues,
 }
 
+/// Layouts whose runtime member is the function the macro's expansion
+/// unconditionally calls when every written operand is a placeholder-free
+/// literal (#13472). Only these may be certified as a proven external call
+/// site; every other layout (`assert!`, `panic!`, `vec!`, `dbg!`, `write!`,
+/// logging...) names a member the expansion does not always call, or expands
+/// through edition- or form-dependent entry points, and keeps its refusal.
+///
+/// Basis, rust 1.99.1 std sources (`macro_rules!` in `std/src/macros.rs` and
+/// `alloc/src/macros.rs`):
+/// - `print!($($arg:tt)*)` => `$crate::io::_print(format_args!($($arg)*))`
+/// - `println!()` => `print!("\n")`; `println!($($arg:tt)*)` =>
+///   `$crate::io::_print(format_args_nl!($($arg)*))`
+/// - `eprint!`/`eprintln!` identically with `$crate::io::_eprint`
+/// - `format!($($arg:tt)*)` => `__export::must_use($crate::fmt::format(
+///   format_args!($($arg)*)))`
+///
+/// `format_args!()` with no operand is a compile error, so `print!()`,
+/// `eprint!()` and `format!()` are not valid; only `println!()` and
+/// `eprintln!()` have a written empty form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustMacroLiteralLeaf {
+    /// The format string operand must be written (`print!`, `eprint!`, `format!`).
+    FormatStringRequired,
+    /// The macro also has a valid empty form (`println!()`, `eprintln!()`).
+    FormatStringOptional,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RustMacroRuntimeLayout {
     pub owner: &'static str,
     pub member: &'static str,
     pub arguments: &'static [RustMacroRuntimeArgument],
     pub result_owner: Option<&'static str>,
+    pub literal_leaf: Option<RustMacroLiteralLeaf>,
 }
 
 /// Call only with a proven owner for dispatch, or as a syntax candidate gate.
 pub fn rust_macro_runtime_layout(owner: &str, member: &str) -> Option<RustMacroRuntimeLayout> {
+    use RustMacroLiteralLeaf::{FormatStringOptional, FormatStringRequired};
     use RustMacroRuntimeArgument::*;
-    let (owner, member, arguments): (_, _, &'static [_]) = match (owner, member) {
+    let (owner, member, arguments, literal_leaf): (_, _, &'static [_], _) = match (owner, member) {
         ("std" | "alloc", "format") => {
             return Some(RustMacroRuntimeLayout {
                 owner: "alloc.fmt",
                 member: "format",
                 arguments: &[Message { first_operand: 0 }],
                 result_owner: Some("std.string.String"),
+                literal_leaf: Some(FormatStringRequired),
             });
         }
-        ("std", "print" | "println") => ("std.io.stdio", "_print", &[Message { first_operand: 0 }]),
-        ("std", "eprint" | "eprintln") => {
-            ("std.io.stdio", "_eprint", &[Message { first_operand: 0 }])
-        }
+        ("std", "print") => (
+            "std.io.stdio",
+            "_print",
+            &[Message { first_operand: 0 }],
+            Some(FormatStringRequired),
+        ),
+        ("std", "println") => (
+            "std.io.stdio",
+            "_print",
+            &[Message { first_operand: 0 }],
+            Some(FormatStringOptional),
+        ),
+        ("std", "eprint") => (
+            "std.io.stdio",
+            "_eprint",
+            &[Message { first_operand: 0 }],
+            Some(FormatStringRequired),
+        ),
+        ("std", "eprintln") => (
+            "std.io.stdio",
+            "_eprint",
+            &[Message { first_operand: 0 }],
+            Some(FormatStringOptional),
+        ),
         ("std" | "core", "panic" | "todo" | "unimplemented" | "unreachable") => (
             "core.panicking",
             "panic_fmt",
             &[Message { first_operand: 0 }],
+            None,
         ),
         ("std" | "core", "assert" | "debug_assert") => (
             "core.panicking",
             "panic_fmt",
             &[Message { first_operand: 1 }],
+            None,
         ),
         ("std" | "core", "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne") => (
             "core.panicking",
@@ -155,9 +218,10 @@ pub fn rust_macro_runtime_layout(owner: &str, member: &str) -> Option<RustMacroR
                 BorrowedOperand(1),
                 OptionalMessage { first_operand: 2 },
             ],
+            None,
         ),
-        ("std" | "alloc", "vec") => ("alloc", "vec", &[]),
-        ("std", "dbg") => ("std.io.stdio", "_eprint", &[DebugOperand]),
+        ("std" | "alloc", "vec") => ("alloc", "vec", &[], None),
+        ("std", "dbg") => ("std.io.stdio", "_eprint", &[DebugOperand], None),
         (owner, member) if rust_logging_macro(owner, member).is_some() => (
             "log.__private_api",
             "log",
@@ -168,6 +232,7 @@ pub fn rust_macro_runtime_layout(owner: &str, member: &str) -> Option<RustMacroR
                 LogOperand(crate::macro_matcher::RustLogOperandRole::Target),
                 LogKeyValues,
             ],
+            None,
         ),
         _ => return None,
     };
@@ -176,7 +241,31 @@ pub fn rust_macro_runtime_layout(owner: &str, member: &str) -> Option<RustMacroR
         member,
         arguments,
         result_owner: None,
+        literal_leaf,
     })
+}
+
+/// Standard models require the written and resolved macro names to agree.
+/// The selected owner keeps renamed endpoints as source declarations; callers
+/// retain the same-name boundary before consuming a standard-model result.
+pub fn rust_standard_macro_written_name_matches(
+    written_path: Node<'_>,
+    source: &str,
+    resolved_member: &str,
+) -> bool {
+    let Some(segments) = crate::graph_support::rust_path_segments(written_path) else {
+        return false;
+    };
+    let Some(terminal) = segments.last() else {
+        return false;
+    };
+    let written_member =
+        strip_raw_identifier_prefix(crate::declarations::rust_node_text(*terminal, source));
+    // Same-name qualified paths retain the shared baseline behavior.
+    if written_member == resolved_member {
+        return true;
+    }
+    false
 }
 
 /// Obtain a candidate layout from an AST path. Bare logging names use the log
@@ -235,6 +324,27 @@ pub enum RustMacroCallCandidate {
     Logging(RustLoggingMacro),
     Value(RustValueMacro),
     AddressOf,
+}
+
+/// The argument-layout decision consumed by executable macro lowering.
+#[derive(Debug, Clone, Copy)]
+pub struct RustMacroLoweringLayout {
+    pub runtime: Option<RustMacroRuntimeLayout>,
+    pub has_writer_receiver: bool,
+}
+
+/// Project exactly the runtime slots and separate receiver handling that the
+/// lowerer applies after choosing this invocation's syntax candidate.
+pub fn rust_macro_lowering_layout(
+    path: Node<'_>,
+    source: &str,
+    candidate: RustMacroCallCandidate,
+) -> RustMacroLoweringLayout {
+    RustMacroLoweringLayout {
+        runtime: rust_macro_runtime_layout_for_path(path, source),
+        has_writer_receiver: matches!(candidate,
+            RustMacroCallCandidate::Formatting(kind) if kind.has_writer_receiver()),
+    }
 }
 
 /// Keep executable base lowering opaque for non-std qualified candidates.
@@ -306,21 +416,19 @@ pub fn rust_macro_syntax_candidate(path: Node<'_>, source: &str) -> Option<RustM
 /// library. Local, shadowed, third-party (including the `log` crate) and
 /// unresolved identities answer false.
 ///
-/// This is the single owner of that answer, shared by the Drop census (#13259),
-/// the shared Rust relowering input (#13019 step 1b) and body macros from other
-/// crates (#13219). It answers true only for members audited at
-/// `ITEM_FREE_MACRO_STDLIB_REVISION` (#11532) and only when
-/// `selected_stdlib_revision` is that revision; anything else fails closed.
+/// This answers the same lexical-only question the reviewed standard-library
+/// records state, shared by the Drop census (#13259), the shared Rust
+/// relowering input (#13019 step 1b) and body macros from other crates
+/// (#13219). Only a member whose reviewed record proves item freedom at the
+/// selected revision answers true; anything else fails closed.
 pub fn rust_std_macro_expands_to_no_items(
     identity: &crate::macro_matcher::StandardMacroIdentity,
     selected_stdlib_revision: &str,
 ) -> bool {
-    let crate::macro_matcher::StandardMacroIdentity::Standard { owner, member } = identity else {
-        return false;
-    };
-    selected_stdlib_revision == crate::macro_matcher::ITEM_FREE_MACRO_STDLIB_REVISION
-        && crate::macro_matcher::rust_item_free_macro_candidate(member)
-        && crate::macro_matcher::rust_standard_macro_in_crate(owner.as_str(), member)
+    matches!(
+        crate::macro_matcher::standard_macro_lexical_effect(identity, selected_stdlib_revision),
+        crate::macro_matcher::StandardMacroLexicalEffect::NoItemsIntroduced
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +460,112 @@ pub fn rust_format_macro_arguments(
     let operands = crate::macro_matcher::parse_macro_operands(invocation, source)
         .ok_or(RustFormatMacroArgumentsError::InvalidExpressionList)?;
     Ok(macro_arguments_from_operands(invocation, source, &operands))
+}
+
+/// Whether a standard macro invocation is on the literal-leaf allowlist
+/// ([`RustMacroLiteralLeaf`]) and its written operands cannot reach user code.
+/// The layout comes from the macro path syntax only; callers must still hold a
+/// proven standard identity for the invocation (#13472, census #22).
+///
+/// Only layouts with a `literal_leaf` entry qualify (`print!`, `println!`,
+/// `eprint!`, `eprintln!`, `format!`). The operand list is read from the native
+/// operand fragments, never from text, and must be exactly one format string:
+/// plain (not byte or C), with a decoded text that has no placeholder (`{{` and
+/// `}}` only), so no positional argument, named argument or implicit `{ident}`
+/// capture can exist. The format string is required, except that `println!()`
+/// and `eprintln!()` are valid empty. Separators and syntax errors are checked
+/// against the token tree.
+pub fn rust_standard_macro_has_only_literal_operands(invocation: Node<'_>, source: &str) -> bool {
+    let Some(path) = invocation.child_by_field_name("macro") else {
+        return false;
+    };
+    let Some(layout) = rust_macro_runtime_layout_for_path(path, source) else {
+        return false;
+    };
+    // Only the allowlisted layouts, whose runtime member the expansion always
+    // calls, are eligible.
+    let Some(leaf) = layout.literal_leaf else {
+        return false;
+    };
+    let Some(operands) = crate::macro_matcher::parse_macro_operands(invocation, source) else {
+        return false;
+    };
+    let Some(token_tree) = crate::declarations::rust_macro_invocation_arguments(invocation) else {
+        return false;
+    };
+    if token_tree.has_error() || token_tree.is_missing() {
+        return false;
+    }
+    let (tokens, _) = crate::macro_matcher::interior_tokens(token_tree);
+    let mut tokens = tokens
+        .into_iter()
+        .filter(|token| !token.is_extra())
+        .peekable();
+    for (index, operand) in operands.iter().enumerate() {
+        if index > 0 && tokens.next().is_none_or(|token| token.kind() != ",") {
+            return false;
+        }
+        let start = operand.binding.start_byte;
+        let end = operand.binding.end_byte;
+        if tokens
+            .peek()
+            .is_none_or(|token| token.start_byte() != start)
+        {
+            return false;
+        }
+        let mut last_end = start;
+        while tokens.peek().is_some_and(|token| token.end_byte() <= end) {
+            last_end = tokens.next().expect("peeked token").end_byte();
+        }
+        if last_end != end {
+            return false;
+        }
+    }
+    if let Some(token) = tokens.next()
+        && (operands.is_empty() || token.kind() != "," || tokens.next().is_some())
+    {
+        return false;
+    }
+    let arguments = macro_arguments_from_operands(invocation, source, &operands);
+    if arguments.iter().any(|argument| argument.name.is_some()) {
+        return false;
+    }
+    // Every allowlisted layout writes its format string as the first operand and
+    // nothing may follow it. Only the macros with a valid empty form may omit it.
+    let accepted = match leaf {
+        RustMacroLiteralLeaf::FormatStringRequired => 1..=1,
+        RustMacroLiteralLeaf::FormatStringOptional => 0..=1,
+    };
+    if !accepted.contains(&operands.len()) {
+        return false;
+    }
+    operands.iter().all(|operand| {
+        let node = operand.node();
+        !operand.tree.root_node().has_error()
+            && !node.has_error()
+            && is_plain_placeholder_free_format_string(node, source)
+    })
+}
+
+fn is_plain_placeholder_free_format_string(node: Node<'_>, source: &str) -> bool {
+    if !matches!(node.kind(), "string_literal" | "raw_string_literal") {
+        return false;
+    }
+    // The decoder refuses byte and C strings, so only a plain literal remains.
+    let Some(text) = crate::cargo_routes::rust_static_string_literal_with_ranges(node, source)
+    else {
+        return false;
+    };
+    let mut characters = text.value.chars().peekable();
+    while let Some(character) = characters.next() {
+        if matches!(character, '{' | '}') {
+            if characters.peek() != Some(&character) {
+                return false;
+            }
+            characters.next();
+        }
+    }
+    true
 }
 
 /// The log grammar has an optional target prefix, an optional level (for
@@ -492,56 +706,131 @@ pub fn rust_format_capture_trees(
     literal: Node<'_>,
     source: &str,
     named: &[&str],
-) -> Vec<brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxTree> {
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+) -> Result<
+    Vec<brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxTree>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
+    use brokk_bifrost_core::analyzer::structural::spec::{ForestAdmission, forest_vec_bytes};
+    let mut frame = ForestAdmission::new(admission);
+    let text_slots = literal
+        .byte_range()
+        .len()
+        .checked_mul(4)
+        .ok_or_else(crate::macro_matcher::fragment_allocation_overflow)?
+        .max(8);
+    let range_slots = literal
+        .named_child_count()
+        .checked_mul(4)
+        .ok_or_else(crate::macro_matcher::fragment_allocation_overflow)?
+        .max(4);
+    let text_allowance = forest_vec_bytes::<u8>(text_slots)?;
+    let range_allowance =
+        forest_vec_bytes::<(std::ops::Range<usize>, std::ops::Range<usize>)>(range_slots)?;
+    frame.reserve(text_allowance)?;
+    frame.reserve(range_allowance)?;
     let Some(text) = crate::cargo_routes::rust_static_string_literal_with_ranges(literal, source)
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Ok(format) = parse_rust_format_string(&text.value) else {
-        return Vec::new();
+    let actual_text = forest_vec_bytes::<u8>(text.value.capacity())?;
+    let actual_ranges = forest_vec_bytes::<(std::ops::Range<usize>, std::ops::Range<usize>)>(
+        text.ranges.capacity(),
+    )?;
+    assert!(actual_text <= text_allowance && actual_ranges <= range_allowance);
+    frame.release(text_allowance - actual_text);
+    frame.release(range_allowance - actual_ranges);
+    let format = match parse_rust_format_string_with_admission(&text.value, &mut Some(&mut frame)) {
+        Ok(format) => format,
+        Err(FormatParseStop::Syntax(_)) => return Ok(Vec::new()),
+        Err(FormatParseStop::Memory(error)) => return Err(error),
     };
-    format
-        .references
-        .iter()
-        .zip(format.reference_ranges.iter())
-        .filter_map(|(reference, range)| {
-            let RustFormatArgumentReference::Name(name) = reference else {
-                return None;
-            };
-            if named.contains(&name.as_ref()) {
-                return None;
-            }
-            let (decoded, original) = text
-                .ranges
-                .iter()
-                .find(|(decoded, _)| decoded.start <= range.start && range.end <= decoded.end)?;
-            let start_byte = original.start + range.start - decoded.start;
-            let end_byte = original.start + range.end - decoded.start;
-            let binding = crate::macro_matcher::MacroBinding {
-                name: name.to_string(),
-                fragment: crate::macro_matcher::MacroFragmentKind::Expr,
-                start_byte,
-                end_byte,
-                repetition_path: Vec::new(),
-                ident_role: None,
-            };
-            let tree = crate::macro_matcher::parse_bound_fragment(&binding, source)?;
-            let capture = tree
-                .root_node()
-                .descendant_for_byte_range(start_byte, end_byte)?;
-            if tree.root_node().has_error() || !matches!(capture.kind(), "identifier" | "self") {
-                return None;
-            }
-            let range = capture.range();
-            Some(
-                brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxTree {
-                    anchor: literal.id(),
-                    tree,
-                    range,
-                },
-            )
-        })
-        .collect()
+    let mut captures = Vec::new();
+    for (reference, range) in format.references.iter().zip(format.reference_ranges.iter()) {
+        let RustFormatArgumentReference::Name(name) = reference else {
+            continue;
+        };
+        if named.contains(&name.as_ref()) {
+            continue;
+        }
+        let Some((decoded, original)) = text
+            .ranges
+            .iter()
+            .find(|(decoded, _)| decoded.start <= range.start && range.end <= decoded.end)
+        else {
+            continue;
+        };
+        let start_byte = original.start + range.start - decoded.start;
+        let end_byte = original.start + range.end - decoded.start;
+        let binding = crate::macro_matcher::MacroBinding {
+            name: String::new(),
+            fragment: crate::macro_matcher::MacroFragmentKind::Expr,
+            start_byte,
+            end_byte,
+            repetition_path: Vec::new(),
+            ident_role: None,
+        };
+        // Advance from the literal rather than counting lines over the whole
+        // source prefix, which made each capture cost the file size.
+        assert!(literal.start_byte() <= start_byte);
+        let start_position = crate::macro_matcher::advance_point(
+            literal.start_position(),
+            &source[literal.start_byte()..start_byte],
+        );
+        let Some((tree, native)) = crate::macro_matcher::parse_bound_fragment_at_admitted(
+            &binding,
+            source,
+            start_position,
+            &mut frame,
+        )?
+        else {
+            continue;
+        };
+        let Some(capture) = tree
+            .root_node()
+            .descendant_for_byte_range(start_byte, end_byte)
+        else {
+            drop(tree);
+            frame.release(native);
+            continue;
+        };
+        if tree.root_node().has_error() || !matches!(capture.kind(), "identifier" | "self") {
+            drop(tree);
+            frame.release(native);
+            continue;
+        }
+        let range = capture.range();
+        brokk_bifrost_core::analyzer::structural::spec::forest_vec_reserve(
+            &mut captures,
+            1,
+            &mut frame,
+        )?;
+        captures.push(
+            brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxTree {
+                anchor: literal.id(),
+                tree,
+                range,
+                wrapped_bytes: crate::macro_matcher::wrapped_fragment_len(
+                    binding.fragment,
+                    end_byte - start_byte,
+                ),
+            },
+        );
+    }
+    let mut retained = forest_vec_bytes::<
+        brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxTree,
+    >(captures.capacity())?;
+    for capture in &captures {
+        retained = retained
+            .checked_add(crate::macro_matcher::rust_fragment_retained_bytes(
+                capture.wrapped_bytes,
+            ))
+            .ok_or_else(crate::macro_matcher::fragment_allocation_overflow)?;
+    }
+    drop(format);
+    drop(text);
+    frame.transfer(retained);
+    Ok(captures)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -565,15 +854,104 @@ pub struct RustFormatStringError {
     pub byte_offset: usize,
 }
 
+enum FormatParseStop {
+    Syntax(RustFormatStringError),
+    Memory(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded),
+}
+
+impl From<RustFormatStringError> for FormatParseStop {
+    fn from(error: RustFormatStringError) -> Self {
+        Self::Syntax(error)
+    }
+}
+
+fn reserve_format_vec<T>(
+    vec: &mut Vec<T>,
+    additional: usize,
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) -> Result<(), FormatParseStop> {
+    if let Some(admission) = admission.as_deref_mut() {
+        brokk_bifrost_core::analyzer::structural::spec::forest_vec_reserve(
+            vec, additional, admission,
+        )
+        .map_err(FormatParseStop::Memory)
+    } else {
+        vec.reserve(additional);
+        Ok(())
+    }
+}
+
+fn format_exact_vec<T>(
+    count: usize,
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) -> Result<Vec<T>, FormatParseStop> {
+    let bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<T>(count)
+        .map_err(FormatParseStop::Memory)?;
+    if let Some(admission) = admission.as_deref_mut() {
+        admission.reserve(bytes).map_err(FormatParseStop::Memory)?;
+    }
+    let mut vec = Vec::new();
+    if vec.try_reserve_exact(count).is_err() {
+        if let Some(admission) = admission.as_deref_mut() {
+            admission.release(bytes);
+        }
+        return Err(FormatParseStop::Memory(
+            crate::macro_matcher::fragment_allocation_overflow(),
+        ));
+    }
+    assert_eq!(vec.capacity(), count, "format output allocation is exact");
+    Ok(vec)
+}
+
+fn release_format_vec<T>(
+    vec: Vec<T>,
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) {
+    if let Some(admission) = admission.as_deref_mut() {
+        let bytes =
+            brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<T>(vec.capacity())
+                .expect("admitted format vector fits");
+        drop(vec);
+        admission.release(bytes);
+    }
+}
+
 /// Parse decoded contents of a Rust format string using the documented
 /// `std::fmt` placeholder grammar. This validates placeholder and format-spec
 /// syntax while returning the value, dynamic width, and dynamic precision
 /// argument references needed by semantic lowering.
 pub fn parse_rust_format_string(format: &str) -> Result<RustFormatString, RustFormatStringError> {
-    let chars = format.chars().collect::<Vec<_>>();
+    match parse_rust_format_string_with_admission(format, &mut None) {
+        Ok(format) => Ok(format),
+        Err(FormatParseStop::Syntax(error)) => Err(error),
+        Err(FormatParseStop::Memory(_)) => {
+            unreachable!("unbounded format parsing has no memory admission")
+        }
+    }
+}
+
+fn parse_rust_format_string_with_admission(
+    format: &str,
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) -> Result<RustFormatString, FormatParseStop> {
+    let mut chars = Vec::new();
+    reserve_format_vec(&mut chars, format.chars().count(), admission)?;
+    chars.extend(format.chars());
     let mut cursor = 0;
     let mut references = Vec::new();
-    let mut byte_offset = Vec::with_capacity(chars.len() + 1);
+    let mut byte_offset = Vec::new();
+    let offsets = chars.len().checked_add(1).ok_or_else(|| {
+        FormatParseStop::Memory(crate::macro_matcher::fragment_allocation_overflow())
+    })?;
+    reserve_format_vec(&mut byte_offset, offsets, admission)?;
     let mut bytes = 0;
     for character in &chars {
         byte_offset.push(bytes);
@@ -586,50 +964,78 @@ pub fn parse_rust_format_string(format: &str) -> Result<RustFormatString, RustFo
             '}' if chars.get(cursor + 1) == Some(&'}') => cursor += 2,
             '{' => {
                 cursor += 1;
-                parse_placeholder(&chars, &byte_offset, &mut cursor, &mut references)?;
+                parse_placeholder(
+                    format,
+                    &chars,
+                    &byte_offset,
+                    &mut cursor,
+                    &mut references,
+                    admission,
+                )?;
             }
-            '}' => return Err(format_error(&byte_offset, cursor)),
+            '}' => return Err(format_error(&byte_offset, cursor).into()),
             _ => cursor += 1,
         }
     }
+    let mut output = format_exact_vec(references.len(), admission)?;
+    let mut ranges = format_exact_vec(references.len(), admission)?;
+    let reference_bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<(
+        RustFormatArgumentReference,
+        std::ops::Range<usize>,
+    )>(references.capacity())
+    .map_err(FormatParseStop::Memory)?;
+    for (reference, range) in references {
+        output.push(reference);
+        ranges.push(range);
+    }
+    if let Some(admission) = admission.as_deref_mut() {
+        admission.release(reference_bytes);
+    }
+    release_format_vec(chars, admission);
+    release_format_vec(byte_offset, admission);
     Ok(RustFormatString {
-        references: references
-            .iter()
-            .map(|(reference, _)| reference.clone())
-            .collect(),
-        reference_ranges: references.into_iter().map(|(_, range)| range).collect(),
+        references: output.into_boxed_slice(),
+        reference_ranges: ranges.into_boxed_slice(),
     })
 }
 
 fn parse_placeholder(
+    format: &str,
     chars: &[char],
     byte_offset: &[usize],
     cursor: &mut usize,
     references: &mut Vec<(RustFormatArgumentReference, std::ops::Range<usize>)>,
-) -> Result<(), RustFormatStringError> {
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) -> Result<(), FormatParseStop> {
     let start = *cursor;
     while *cursor < chars.len() && !matches!(chars[*cursor], ':' | '}') {
         *cursor += 1;
     }
     let argument = &chars[start..*cursor];
-    push_argument_reference(argument, byte_offset, start, references)?;
+    push_argument_reference(format, argument, byte_offset, start, references, admission)?;
     if chars.get(*cursor) == Some(&':') {
         *cursor += 1;
-        parse_format_spec(chars, byte_offset, cursor, references)?;
+        parse_format_spec(format, chars, byte_offset, cursor, references, admission)?;
     }
     if chars.get(*cursor) != Some(&'}') {
-        return Err(format_error(byte_offset, *cursor));
+        return Err(format_error(byte_offset, *cursor).into());
     }
     *cursor += 1;
     Ok(())
 }
 
 fn parse_format_spec(
+    format: &str,
     chars: &[char],
     byte_offset: &[usize],
     cursor: &mut usize,
     references: &mut Vec<(RustFormatArgumentReference, std::ops::Range<usize>)>,
-) -> Result<(), RustFormatStringError> {
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) -> Result<(), FormatParseStop> {
     let end = chars[*cursor..]
         .iter()
         .position(|character| *character == '}')
@@ -668,20 +1074,24 @@ fn parse_format_spec(
     }
     if spec.get(index) == Some(&'$') {
         push_argument_reference(
+            format,
             &spec[width_start..index],
             byte_offset,
             *cursor + width_start,
             references,
+            admission,
         )?;
         index += 1;
     } else if index == width_start
         && let Some(width_end) = named_dynamic_reference(spec, index)
     {
         push_argument_reference(
+            format,
             &spec[index..width_end],
             byte_offset,
             *cursor + index,
             references,
+            admission,
         )?;
         index = width_end + 1;
     }
@@ -689,6 +1099,7 @@ fn parse_format_spec(
     if spec.get(index) == Some(&'.') {
         index += 1;
         if spec.get(index) == Some(&'*') {
+            reserve_format_vec(references, 1, admission)?;
             references.push((
                 RustFormatArgumentReference::Implicit,
                 byte_offset[*cursor + index]..byte_offset[*cursor + index + 1],
@@ -704,22 +1115,26 @@ fn parse_format_spec(
             }
             if spec.get(index) == Some(&'$') {
                 push_argument_reference(
+                    format,
                     &spec[precision_start..index],
                     byte_offset,
                     *cursor + precision_start,
                     references,
+                    admission,
                 )?;
                 index += 1;
             } else if let Some(precision_end) = named_dynamic_reference(spec, index) {
                 push_argument_reference(
+                    format,
                     &spec[index..precision_end],
                     byte_offset,
                     *cursor + index,
                     references,
+                    admission,
                 )?;
                 index = precision_end + 1;
             } else if index == precision_start {
-                return Err(format_error(byte_offset, *cursor + index));
+                return Err(format_error(byte_offset, *cursor + index).into());
             }
         }
     }
@@ -733,7 +1148,7 @@ fn parse_format_spec(
             .iter()
             .any(|candidate| candidate.chars().eq(type_spec.iter().copied()))
         {
-            return Err(format_error(byte_offset, *cursor + index));
+            return Err(format_error(byte_offset, *cursor + index).into());
         }
     }
     *cursor = end;
@@ -757,18 +1172,23 @@ fn named_dynamic_reference(spec: &[char], start: usize) -> Option<usize> {
 }
 
 fn push_argument_reference(
+    format: &str,
     argument: &[char],
     byte_offset: &[usize],
     start: usize,
     references: &mut Vec<(RustFormatArgumentReference, std::ops::Range<usize>)>,
-) -> Result<(), RustFormatStringError> {
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    >,
+) -> Result<(), FormatParseStop> {
+    reserve_format_vec(references, 1, admission)?;
     if argument.is_empty() {
         references.push((
             RustFormatArgumentReference::Implicit,
             byte_offset[start]..byte_offset[start],
         ));
     } else if argument.iter().all(|character| character.is_ascii_digit()) {
-        let digits = argument.iter().collect::<String>();
+        let digits = &format[byte_offset[start]..byte_offset[start + argument.len()]];
         let index = digits
             .parse()
             .map_err(|_| format_error(byte_offset, start))?;
@@ -777,9 +1197,18 @@ fn push_argument_reference(
             byte_offset[start]..byte_offset[start + argument.len()],
         ));
     } else {
-        let name = argument.iter().copied().collect::<String>();
-        if !is_identifier(&name) {
-            return Err(format_error(byte_offset, start));
+        let name = &format[byte_offset[start]..byte_offset[start + argument.len()]];
+        if !is_identifier(name) {
+            return Err(format_error(byte_offset, start).into());
+        }
+        if let Some(admission) = admission.as_deref_mut() {
+            let bytes = brokk_bifrost_core::allocation_size::conservative_heap_bytes(name.len());
+            if bytes == usize::MAX {
+                return Err(FormatParseStop::Memory(
+                    crate::macro_matcher::fragment_allocation_overflow(),
+                ));
+            }
+            admission.reserve(bytes).map_err(FormatParseStop::Memory)?;
         }
         references.push((
             RustFormatArgumentReference::Name(name.into()),
@@ -1026,6 +1455,65 @@ mod tests {
             );
         }
     }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19605: each format capture counted newlines over the whole source prefix; advancing from the literal must give the same point"
+    )]
+    fn format_capture_points_match_source_prefix_points() {
+        use brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission;
+        struct Unbounded;
+        impl EmbeddedSyntaxAdmission for Unbounded {
+            fn reserve(
+                &mut self,
+                _bytes: usize,
+            ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+            {
+                Ok(())
+            }
+            fn release(&mut self, _bytes: usize) {}
+        }
+        let body = "fn f(a: i32, b: i32) {\n    let s = \"\u{e9}\u{4e2d}\";\n    println!(\"{a}\");\n    println!(\"x\\\"{{}}{b}\");\n    println!(r#\"one\n  \"q\" {a} \u{e9} {b}\"#);\n    println!(\"\u{e9}{a}\\\n        {b}\");\n}\n";
+        let large = format!("{}{body}", "// \u{4e2d}\u{e9} padding\n".repeat(2000));
+        for (source, expected) in [
+            (body.to_string(), 6),
+            // CRLF line ends everywhere except after the string continuation,
+            // which the literal decoder reads only before LF.
+            (
+                body.replace("\\\n", "\0")
+                    .replace('\n', "\r\n")
+                    .replace('\0', "\\\n"),
+                6,
+            ),
+            (large, 6),
+        ] {
+            let tree = parse_rust(&source);
+            let mut found = 0;
+            let mut pending = vec![tree.root_node()];
+            while let Some(node) = pending.pop() {
+                if matches!(node.kind(), "string_literal" | "raw_string_literal") {
+                    for capture in
+                        rust_format_capture_trees(node, &source, &[], &mut Unbounded).unwrap()
+                    {
+                        let before = &source[..capture.range.start_byte];
+                        let row = before.matches('\n').count();
+                        let column = before
+                            .rfind('\n')
+                            .map_or(before.len(), |last| before.len() - last - 1);
+                        assert_eq!(
+                            capture.range.start_point,
+                            tree_sitter::Point::new(row, column),
+                            "{:?}",
+                            &source[capture.range.start_byte..capture.range.end_byte]
+                        );
+                        found += 1;
+                    }
+                }
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
+            }
+            assert_eq!(found, expected);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1081,5 +1569,113 @@ mod qs3_format_contract {
                 RustFormatArgumentReference::Name("precision4".into())
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod literal_only_operand_tests {
+    use super::*;
+
+    fn classify(statement: &str) -> bool {
+        let source = format!("fn f() {{ {statement} }}");
+        let tree = crate::test_helpers::parse_rust(&source);
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "macro_invocation" {
+                return rust_standard_macro_has_only_literal_operands(node, &source);
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.named_children(&mut cursor));
+        }
+        panic!("no macro invocation in {statement}")
+    }
+
+    #[test]
+    fn literal_only_operands_qualify() {
+        for statement in [
+            r#"println!("Hello, world!");"#,
+            "println!();",
+            r#"println!("{{}} escaped");"#,
+            r#"println!(r"raw");"#,
+            r#"println!("x",);"#,
+            r#"println!(/* before */ "x" /* after */,);"#,
+            r#"eprintln!("x");"#,
+            r#"eprintln!("oops",);"#,
+            "eprintln!();",
+            r#"print!("x");"#,
+            r#"eprint!("x");"#,
+            r#"let _ = format!("x");"#,
+            r#"let _ = format!("plain");"#,
+            r#"let _ = alloc::format!("x");"#,
+        ] {
+            assert!(classify(statement), "{statement} qualifies");
+        }
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "b5f466b0ae02: malformed standard macro separators were certified as literal leaves"
+    )]
+    #[test]
+    fn any_other_operand_does_not_qualify() {
+        for statement in [
+            r#"println!("hello";);"#,
+            r#"println!("a"; "b");"#,
+            r#"println!("a",, );"#,
+            r#"println!("hello" + );"#,
+            r#"println!("hello" =>);"#,
+            "assert!(true;);",
+            "let _ = vec![1; 2,];",
+            "let _ = vec![1; 2;];",
+            r#"println!("{}", f());"#,
+            r#"println!("{}", 1);"#,
+            r#"let x = 1; println!("{x}");"#,
+            r#"println!("{}");"#,
+            r#"println!("lit", extra());"#,
+            r#"println!("x", k = 1);"#,
+            r#"println!("x", 1);"#,
+            r#"println!(b"bytes");"#,
+            r#"println!(c"c string");"#,
+            "println!(5);",
+            "println!(x);",
+            "println!(,);",
+            // Allowlisted macros need their format string, except println/eprintln.
+            "let _ = format!();",
+            "print!();",
+            "eprint!();",
+            r#"print!("x", 1);"#,
+            r#"let _ = format!("x", 1);"#,
+            // Layouts whose runtime member the expansion does not always call.
+            "core::assert!(true);",
+            r#"core::assert!(true, "message");"#,
+            "assert!(!false);",
+            "debug_assert!(true);",
+            "assert_eq!(1, -2);",
+            r#"assert_ne!('a', 'b', "msg");"#,
+            r#"panic!("x");"#,
+            r#"core::panic!("x");"#,
+            "todo!();",
+            "unimplemented!();",
+            "unreachable!();",
+            "let _ = vec![];",
+            "let _ = vec![1, 2];",
+            "let _ = vec![0u8; 4];",
+            "dbg!(1);",
+            "dbg!();",
+            r#"write!(w, "x");"#,
+            r#"writeln!(w, "x");"#,
+            "core::assert!(f());",
+            r#"core::assert!(f(), "msg");"#,
+            r#"core::assert!(true, "{}", g());"#,
+            "core::assert!();",
+            "assert!(x == y);",
+            "assert!(-x);",
+            "dbg!(1, f());",
+            "let _ = vec![f()];",
+            "let _ = vec![0u8; n];",
+            r#"log::info!("x");"#,
+            r#"libc_print::libc_println!("x");"#,
+        ] {
+            assert!(!classify(statement), "{statement} does not qualify");
+        }
     }
 }

@@ -302,6 +302,40 @@ pub(crate) fn collect_ruby_dependency_evidence(
     result
 }
 
+/// Project an already-read Bundler lock without requiring a snapshot or filename.
+pub(super) fn collect_configured_lock_evidence(
+    path: &Path,
+    source: &str,
+    digest: &str,
+    limits: &DependencyFileEvidenceLimits,
+) -> DependencyFileEvidence {
+    let input = Input {
+        path,
+        source,
+        digest: digest.to_owned(),
+    };
+    let mut result = DependencyFileEvidence::default();
+    let mut collector = Collector {
+        result: &mut result,
+        rows: Vec::new(),
+    };
+    lockfile_rows(&mut collector, &input, "configured");
+    let rows = std::mem::take(&mut collector.rows);
+    for row in rows {
+        if result.rows.len() >= limits.max_rows {
+            result.gaps.push(DependencyEvidenceGap {
+                kind: DependencyEvidenceGapKind::Limit,
+                build_file: path.to_path_buf(),
+                byte_range: row.byte_range,
+                message: "Ruby dependency evidence row limit".to_owned(),
+            });
+            break;
+        }
+        result.rows.push(row);
+    }
+    result
+}
+
 /// Where a Gemfile `gem` call's context came from: enclosing `group`,
 /// `platforms` and `source`/`git`/`path` blocks, and whether a conditional
 /// encloses it.

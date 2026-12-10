@@ -147,12 +147,7 @@ part of the policy meaning; the directory path and unselected leaves are not.
 For MCP, record the configured workspace root and the exact `query_code` or
 `run_policy` arguments. A saved `query_file` path is workspace-relative and
 exclusive with inline query fields; policy files, suppression override, fixed
-evaluation date, and threshold are independent `run_policy` fields. For the VS
-Code extension, which is part of the separate `bifrost-lsp` project (see
-[LSP Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md)), record the extension version, the version of the standalone
-server it started, whether the RQL or policy buffer was unsaved, and the UTC
-evaluation date reported by the policy run. Unsaved text is an input that must
-be preserved separately.
+evaluation date, and threshold are independent `run_policy` fields.
 
 ## Cold and Warm Runs
 

@@ -83,7 +83,6 @@ use brokk_bifrost_core::analyzer::model::CloneSmell;
 use brokk_bifrost_core::analyzer::model::CloneSmellWeights;
 use brokk_bifrost_core::analyzer::model::LanguageDialect;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
-use brokk_bifrost_js_ts::imports::extract_js_ts_call_receiver;
 use brokk_bifrost_js_ts::javascript::*;
 use brokk_bifrost_js_ts::model::{module_code_unit, module_scoped_field_uses_file_name};
 use brokk_bifrost_js_ts::providers::JsTsSource;
@@ -109,6 +108,13 @@ pub(crate) const JAVASCRIPT_JSX_STORAGE_LANGUAGE_KEY: &str = "javascript:jsx";
 pub struct JavascriptAdapter;
 
 impl LanguageAdapter for JavascriptAdapter {
+    // This legacy engine does not produce parse-time semantic IR.
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn nul_payload_kinds(&self) -> &'static [&'static str] {
         brokk_bifrost_js_ts::parse::JS_TS_NUL_PAYLOAD_KINDS
     }
@@ -154,10 +160,6 @@ impl LanguageAdapter for JavascriptAdapter {
         has_structured_imports
     }
 
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        extract_js_ts_call_receiver(reference)
-    }
-
     fn contains_tests(
         &self,
         file: &ProjectFile,
@@ -185,18 +187,10 @@ impl LanguageAdapter for JavascriptAdapter {
 }
 
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for JavascriptAdapter {
-    // This legacy engine does not produce parse-time semantic IR.
-    fn parse_time_semantic_lowerer(
+    fn source_fact_writer(
         &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
-
-    fn source_fact_storage(
-        &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        Some(&crate::analyzer::js_ts::source_publication::SOURCE_STORAGE)
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        Some(brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind::JsTs)
     }
     fn requires_source_declaration_metadata_bridges(&self) -> bool {
         true
@@ -265,6 +259,13 @@ pub struct JavascriptAnalyzer {
 }
 
 impl JsTsSource for JavascriptAnalyzer {
+    fn capture_receiver_memo(
+        &self,
+        build: &mut dyn FnMut(),
+    ) -> Option<Arc<dyn brokk_bifrost_js_ts::providers::JsTsReceiverMemoReceipt>> {
+        crate::analyzer::js_ts::providers::capture_receiver_memo(&self.inner, build)
+    }
+
     fn source_file_inventory(
         &self,
     ) -> brokk_bifrost_core::analyzer::query_batch::QueryBatch<ProjectFile> {
@@ -274,7 +275,13 @@ impl JsTsSource for JavascriptAnalyzer {
     fn source_facts(
         &self,
         file: &ProjectFile,
-    ) -> Option<Arc<brokk_bifrost_js_ts::source_facts::JsTsFileSourceFacts>> {
+    ) -> Option<
+        Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                brokk_bifrost_js_ts::source_facts::JsTsFileSourceFacts,
+            >,
+        >,
+    > {
         self.inner
             .canonical_js_ts_source_facts(file, &self.memo_caches.source_facts)
     }
@@ -296,7 +303,7 @@ impl JsTsSource for JavascriptAnalyzer {
     }
 
     delegate_inner_methods! {
-        fn raw_supertypes_of(&self, code_unit: &CodeUnit) -> Vec<String>;
+        fn declared_raw_supertypes(&self, code_unit: &CodeUnit) -> Option<Vec<String>>;
     }
 
     delegate_inner_methods! {
@@ -326,15 +333,29 @@ impl JsTsSource for JavascriptAnalyzer {
     fn usage_index(
         &self,
         cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> Option<Arc<JsTsUsageIndex>> {
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>> {
         cancellation.map_or_else(
             || providers::jsts_usage_index(self),
             |token| providers::jsts_usage_index_with_cancellation(self, token),
         )
     }
+
+    fn record_read_gap(&self, reason: brokk_bifrost_analysis::analyzer::QueryReadIncomplete) {
+        self.inner.record_query_incomplete(reason);
+    }
 }
 
 impl JsTsMemoSource for JavascriptAnalyzer {
+    fn usage_failure_memo(&self) -> Option<Arc<providers::UsageFailureMemo>> {
+        self.inner.active_query_request_memo()
+    }
+
+    fn usage_cancelled(&self) -> bool {
+        self.inner
+            .active_query_cancellation()
+            .is_some_and(|token| token.is_cancelled())
+    }
+
     fn memo_caches(&self) -> &JsTsMemoCaches {
         &self.memo_caches
     }
@@ -347,6 +368,14 @@ impl JsTsMemoSource for JavascriptAnalyzer {
 impl_forward_query_provider!(JavascriptAnalyzer);
 
 impl JavascriptAnalyzer {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn usage_index_build_count_for_test(&self) -> usize {
+        self.memo_caches
+            .usage_index_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn update_all_with_progress(
         &self,
         progress: Option<brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::BuildProgress>,
@@ -355,9 +384,12 @@ impl JavascriptAnalyzer {
             let inner = self.inner.update_all_with_progress(progress);
             let alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&inner);
             Self {
+                memo_caches: Arc::new(JsTsMemoCaches::new(
+                    self.memo_budget,
+                    inner.analyzer_store().retention_budget(),
+                )),
                 inner,
                 memo_budget: self.memo_budget,
-                memo_caches: Arc::new(JsTsMemoCaches::new(self.memo_budget)),
                 alias_resolver,
             }
         })
@@ -388,9 +420,12 @@ impl JavascriptAnalyzer {
         let inner = TreeSitterAnalyzer::new_with_config(project, JavascriptAdapter, config);
         let alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&inner);
         Self {
+            memo_caches: Arc::new(JsTsMemoCaches::new(
+                memo_budget,
+                inner.analyzer_store().retention_budget(),
+            )),
             inner,
             memo_budget,
-            memo_caches: Arc::new(JsTsMemoCaches::new(memo_budget)),
             alias_resolver,
         }
     }
@@ -415,9 +450,12 @@ impl JavascriptAnalyzer {
             |inner, memo_budget| {
                 let alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&inner);
                 Self {
+                    memo_caches: Arc::new(JsTsMemoCaches::new(
+                        memo_budget,
+                        inner.analyzer_store().retention_budget(),
+                    )),
                     inner,
                     memo_budget,
-                    memo_caches: Arc::new(JsTsMemoCaches::new(memo_budget)),
                     alias_resolver,
                 }
             },
@@ -488,8 +526,25 @@ impl ImportAnalysisProvider for JavascriptAnalyzer {
         providers::referencing_files_of(self, token, file)
     }
 
+    fn import_target_paths(
+        &self,
+        file: &ProjectFile,
+        import: &ImportInfo,
+        is_file: &dyn Fn(&std::path::Path) -> bool,
+    ) -> Option<Vec<std::path::PathBuf>> {
+        brokk_bifrost_js_ts::imports::relative_import_target_paths(file, import, is_file)
+    }
+
     fn import_info_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Vec<ImportInfo> {
         self.inner.import_info_of(token, file)
+    }
+
+    fn import_info_of_checked(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<Vec<ImportInfo>> {
+        self.inner.import_info_of_checked(token, file)
     }
 
     fn import_infos_for_files(
@@ -515,12 +570,6 @@ impl ImportAnalysisProvider for JavascriptAnalyzer {
         imports: &[ImportInfo],
     ) -> Option<HashSet<ProjectFile>> {
         providers::imported_files_from_infos(self, file, imports)
-    }
-
-    fn relevant_imports_for(&self, code_unit: &CodeUnit) -> HashSet<String> {
-        let scope = AnalyzerQueryScope::new(self);
-        let token = scope.token();
-        providers::relevant_imports_for(self, token, code_unit)
     }
 
     fn could_import_file(
@@ -567,6 +616,17 @@ impl TestDetectionProvider for JavascriptAnalyzer {}
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
 impl CodeUnitIndex for JavascriptAnalyzer {
+    delegate_inner_methods! {
+        fn shared_usage_parse(
+            &self,
+            file: &ProjectFile,
+            source: std::borrow::Cow<'_, str>,
+            spec_id: &'static str,
+            spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+            cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        ) -> Result<std::sync::Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>, brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure>;
+    }
+
     delegate_inner_methods! {
         /// Forwarded so the request-scoped memo on the inner analyzer answers
         /// (#2679); the trait default would rebuild uncached per call.
@@ -663,6 +723,7 @@ impl CodeUnitIndex for JavascriptAnalyzer {
 
     delegate_inner_methods! {
         fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
+        fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool;
     }
 
     fn materialization_records(
@@ -771,6 +832,17 @@ impl CodeUnitIndex for JavascriptAnalyzer {
 }
 
 impl IAnalyzer for JavascriptAnalyzer {
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &brokk_bifrost_analysis::CancellationToken,
+        wait: &brokk_bifrost_analysis::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        self.inner.ensure_resolution_for_tool(build, wait)
+    }
+
     brokk_bifrost_analysis::forward_query_read_ledger!();
     delegate_inner_procedure_fact_methods!();
 
@@ -871,9 +943,12 @@ impl IAnalyzer for JavascriptAnalyzer {
             let alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&inner);
             (
                 Self {
+                    memo_caches: Arc::new(JsTsMemoCaches::new(
+                        self.memo_budget,
+                        inner.analyzer_store().retention_budget(),
+                    )),
                     inner,
                     memo_budget: self.memo_budget,
-                    memo_caches: Arc::new(JsTsMemoCaches::new(self.memo_budget)),
                     alias_resolver,
                 },
                 effects.no_changes_or_unreported(changed_files),
@@ -898,10 +973,6 @@ impl IAnalyzer for JavascriptAnalyzer {
         source: &str,
     ) -> brokk_bifrost_core::analyzer::model::SemanticDiagnosticReport {
         collect_javascript_semantic_diagnostics(self, file, source)
-    }
-
-    delegate_inner_methods! {
-        fn extract_call_receiver(&self, reference: &str) -> Option<String>;
     }
 
     delegate_inner_methods! {
@@ -1090,6 +1161,26 @@ impl brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks for Javascr
 }
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for JavascriptAnalyzer {
+    fn dependency_inputs_changed(
+        &self,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer>> {
+        let mut next = self.clone();
+        next.memo_caches = Arc::new(self.memo_caches.fresh_dependencies(
+            self.memo_budget,
+            self.inner.analyzer_store().retention_budget(),
+        ));
+        next.alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&next.inner);
+        Some(Box::new(next))
+    }
+
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider,
+    > {
+        Some(&self.inner)
+    }
+
     fn analyzer(&self) -> &dyn IAnalyzer {
         self
     }

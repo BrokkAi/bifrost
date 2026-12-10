@@ -6,7 +6,7 @@ mod exact_evidence_tests {
         "#13320: exact presence guard retained a second full metadata tree"
     )]
     fn exact_presence_skips_large_ignored_values_without_document_allocation() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::heap_pin::heap_pin_peak_growth;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::heap_pin::heap_pin_peak_growth;
         let fixture = EvidenceFixture::new();
         let prefix = br#"{"ignored":{"escaped":""#;
         let suffix = br#""},"packages":[{"id":"observed","source":null}],"resolve":{"nodes":[{"id":"observed","features":[],"deps":[]}]}}"#;

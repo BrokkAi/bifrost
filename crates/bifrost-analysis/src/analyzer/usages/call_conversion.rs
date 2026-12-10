@@ -234,6 +234,180 @@ pub struct ConversionSyntax<'a> {
     pub source: &'a str,
 }
 
+/// Borrowed native authority for conversion checks. Its selected operation is
+/// owned by the provider's artifact session, never by a conversion memo entry.
+pub trait ConversionMacroResolver {
+    /// Explicit preparation for direct borrowers. Provider conversion proofs
+    /// let their dispatch-session owner prepare on the first identity borrow.
+    fn prepare_conversion_proofs(
+        &mut self,
+        file: &ProjectFile,
+        cancellation: &crate::CancellationToken,
+    ) -> crate::analyzer::store::Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn standard_macro_identity(
+        &mut self,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_rust::macro_matcher::StandardMacroInvocation<'_, '_>,
+        token: crate::analyzer::QueryToken<'_>,
+        cancellation: &crate::CancellationToken,
+        budget: &mut crate::analyzer::semantic::SemanticBudget,
+    ) -> Result<
+        Option<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity>,
+        crate::analyzer::semantic::SemanticBudgetExceeded,
+    >;
+}
+
+pub trait ConversionProofRequest {
+    fn proof_work(&self) -> crate::analyzer::semantic::SemanticWork;
+    fn replay_proof_work(&self, work: crate::analyzer::semantic::SemanticWork);
+    fn token(&self) -> crate::analyzer::QueryToken<'_>;
+    fn cancellation(&self) -> &crate::CancellationToken;
+    fn record_dispatch_work(&self, work: super::call_relations::CallRelationWork);
+    fn standard_macro_identity(
+        &self,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_rust::macro_matcher::StandardMacroInvocation<'_, '_>,
+    ) -> Option<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity>;
+}
+
+/// An existing solve's selected macro authority, borrowed at a provider seam.
+/// It retains neither a second operation nor any proof memo.
+pub struct NativeMacroProofSession<'a> {
+    pub token: crate::analyzer::QueryToken<'a>,
+    pub resolver: &'a mut dyn ConversionMacroResolver,
+}
+impl NativeMacroProofSession<'_> {
+    pub fn reborrow(&mut self) -> NativeMacroProofSession<'_> {
+        NativeMacroProofSession {
+            token: self.token,
+            resolver: &mut *self.resolver,
+        }
+    }
+}
+
+/// One caller's proof capability. The interior borrows allow the existing
+/// recursive syntax proofs to share the caller's work and native operation.
+/// Only completed values and receipts enter the conversion caches.
+pub struct CallConversionProofContext<'a> {
+    pub token: crate::analyzer::QueryToken<'a>,
+    pub cancellation: &'a crate::CancellationToken,
+    budget: std::cell::RefCell<&'a mut crate::analyzer::semantic::SemanticBudget>,
+    resolver: std::cell::RefCell<&'a mut dyn ConversionMacroResolver>,
+    exceeded: std::cell::Cell<Option<crate::analyzer::semantic::SemanticBudgetExceeded>>,
+}
+
+impl<'a> CallConversionProofContext<'a> {
+    pub fn new(
+        token: crate::analyzer::QueryToken<'a>,
+        cancellation: &'a crate::CancellationToken,
+        budget: &'a mut crate::analyzer::semantic::SemanticBudget,
+        resolver: &'a mut dyn ConversionMacroResolver,
+    ) -> Self {
+        Self {
+            token,
+            cancellation,
+            budget: std::cell::RefCell::new(budget),
+            resolver: std::cell::RefCell::new(resolver),
+            exceeded: std::cell::Cell::new(None),
+        }
+    }
+
+    pub fn exceeded(&self) -> Option<crate::analyzer::semantic::SemanticBudgetExceeded> {
+        self.exceeded.get()
+    }
+}
+
+impl ConversionProofRequest for CallConversionProofContext<'_> {
+    fn proof_work(&self) -> crate::analyzer::semantic::SemanticWork {
+        self.budget.borrow().used()
+    }
+
+    fn replay_proof_work(&self, work: crate::analyzer::semantic::SemanticWork) {
+        // These are performed proof units, just like record_dispatch_work.
+        // Source/shape retention is admitted separately on every consumer.
+        self.budget.borrow_mut().charge_work(work);
+    }
+
+    fn token(&self) -> crate::analyzer::QueryToken<'_> {
+        self.token
+    }
+
+    fn cancellation(&self) -> &crate::CancellationToken {
+        self.cancellation
+    }
+
+    fn record_dispatch_work(&self, work: super::call_relations::CallRelationWork) {
+        self.budget
+            .borrow_mut()
+            .charge_work(crate::analyzer::semantic::SemanticWork {
+                source_bytes: work.scanned_source_bytes,
+                call_sites: usize::from(work.examined_candidates > 0),
+                nested_entries: work.examined_candidates,
+                ..Default::default()
+            });
+    }
+
+    fn standard_macro_identity(
+        &self,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_rust::macro_matcher::StandardMacroInvocation<'_, '_>,
+    ) -> Option<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity> {
+        if self.cancellation.is_cancelled() || self.exceeded.get().is_some() {
+            crate::analyzer::i_analyzer::record_proof_incomplete_on_current_contexts(
+                crate::analyzer::QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ConversionMacroStopped, if self.cancellation.is_cancelled() {
+                        crate::analyzer::read_ledger::DerivationExecutionCause::Cancelled
+                    } else {
+                        crate::analyzer::read_ledger::DerivationExecutionCause::Budget
+                    }),
+                    scope: crate::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+                },
+            );
+            return None;
+        }
+        match self.resolver.borrow_mut().standard_macro_identity(
+            file,
+            syntax,
+            self.token,
+            self.cancellation,
+            &mut self.budget.borrow_mut(),
+        ) {
+            Ok(Some(identity)) => Some(identity),
+            Ok(None) => {
+                // Preparation can fail before a memo fill starts. Attribute
+                // the inability again where this proof actually consumes it.
+                let reason = if self.cancellation.is_cancelled() {
+                    crate::analyzer::QueryReadIncomplete::Cancelled
+                } else if let Some(error) = crate::analyzer::i_analyzer::current_own_store_error() {
+                    crate::analyzer::QueryReadIncomplete::StoreFailure(error)
+                } else {
+                    crate::analyzer::QueryReadIncomplete::ProofStopped {
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ConversionSelectionUnavailable),
+                        scope: crate::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+                    }
+                };
+                crate::analyzer::i_analyzer::record_current_query_incomplete(reason);
+                None
+            }
+            Err(exceeded) => {
+                self.exceeded.set(Some(exceeded));
+                crate::analyzer::i_analyzer::record_proof_incomplete_on_current_contexts(
+                    crate::analyzer::QueryReadIncomplete::ProofStopped {
+                        stop:
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                                "conversion_macro_stopped",
+                            ),
+                        scope: crate::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+                    },
+                );
+                None
+            }
+        }
+    }
+}
+
 /// Whether an unknown conversion may run user code when neither the actual
 /// nor the formal could be read, as `language`'s prover answers it.
 #[doc(hidden)]
@@ -246,6 +420,7 @@ pub fn unread_conversion_may_run_user_code(analyzer: &dyn IAnalyzer, language: L
                 &CallConversionCache::default(),
                 None,
                 None,
+                None,
             )
         })
 }
@@ -255,6 +430,8 @@ pub fn unread_conversion_may_run_user_code(analyzer: &dyn IAnalyzer, language: L
 /// tree without loading source; build work alone is charged to the request.
 #[doc(hidden)]
 pub struct CallConversionContext<'a> {
+    pub proof: Option<&'a dyn ConversionProofRequest>,
+    query_token: Option<crate::analyzer::QueryToken<'a>>,
     pub fixed_array_invocation:
         Option<crate::analyzer::semantic::call_binding::FixedArrayInvocation>,
     cache: &'a CallConversionCache,
@@ -265,6 +442,8 @@ pub struct CallConversionContext<'a> {
 impl<'a> CallConversionContext<'a> {
     pub fn reference(cache: &'a CallConversionCache) -> Self {
         Self {
+            proof: None,
+            query_token: None,
             cache,
             indexes: None,
             syntax: None,
@@ -279,9 +458,43 @@ impl<'a> CallConversionContext<'a> {
         source: &'b ConversionSource,
     ) -> CallConversionContext<'b> {
         CallConversionContext {
+            proof: self.proof,
+            query_token: self.query_token,
             cache: self.cache,
             indexes: self.indexes.clone(),
             syntax: Some((file, source)),
+            fixed_array_invocation: self.fixed_array_invocation,
+        }
+    }
+
+    pub fn with_proof<'b>(
+        &'b self,
+        proof: Option<&'b dyn ConversionProofRequest>,
+    ) -> CallConversionContext<'b> {
+        CallConversionContext {
+            proof,
+            query_token: self.query_token,
+            cache: self.cache,
+            indexes: self.indexes.clone(),
+            syntax: self.syntax,
+            fixed_array_invocation: self.fixed_array_invocation,
+        }
+    }
+
+    pub fn query_token(&self) -> Option<crate::analyzer::QueryToken<'_>> {
+        self.proof.map(|proof| proof.token()).or(self.query_token)
+    }
+
+    pub fn with_query_token<'b>(
+        &'b self,
+        token: crate::analyzer::QueryToken<'b>,
+    ) -> CallConversionContext<'b> {
+        CallConversionContext {
+            proof: self.proof,
+            query_token: Some(token),
+            cache: self.cache,
+            indexes: self.indexes.clone(),
+            syntax: self.syntax,
             fixed_array_invocation: self.fixed_array_invocation,
         }
     }
@@ -416,6 +629,7 @@ pub trait CallArgumentConversionProver: Send + Sync {
         _sources: &CallConversionCache,
         _actual: Option<ConversionSyntax<'_>>,
         _formal: Option<ConversionSyntax<'_>>,
+        _proof: Option<&dyn ConversionProofRequest>,
     ) -> bool {
         false
     }
@@ -427,8 +641,9 @@ pub trait CallArgumentConversionProver: Send + Sync {
         sources: &CallConversionCache,
         actual: ConversionSyntax<'_>,
         _selected: &crate::analyzer::semantic::ProcedureHandle,
+        proof: Option<&dyn ConversionProofRequest>,
     ) -> bool {
-        self.unknown_conversion_may_run_user_code(analyzer, sources, Some(actual), None)
+        self.unknown_conversion_may_run_user_code(analyzer, sources, Some(actual), None, proof)
     }
 
     /// Prove one actual against a structured model signature formal. The
@@ -1451,6 +1666,25 @@ impl ConversionSource {
         )
     }
 
+    /// Lend the admitted physical hosts of an operand, nearest host first.
+    /// Each hop follows the parser forest's recorded anchor and owning Tree.
+    pub fn enclosing_macro_trees<'a>(
+        &'a self,
+        tree: &'a tree_sitter::Tree,
+        node: tree_sitter::Node<'a>,
+    ) -> Vec<&'a tree_sitter::Tree> {
+        self.embedded.as_ref().map_or_else(
+            |_| Vec::new(),
+            |forest| forest.enclosing_tree_hosts(&self.tree, tree, node),
+        )
+    }
+
+    pub fn prepared_macro_source(
+        &self,
+    ) -> Option<&super::prepared_macro_source::PreparedMacroSource> {
+        self.source_owner.as_deref()
+    }
+
     pub fn tree_for_range(
         &self,
         start: usize,
@@ -1460,9 +1694,8 @@ impl ConversionSource {
         Ok(match &self.embedded {
             Ok(forest) => forest.tree_for_range(&self.tree, start, end),
             Err(EmbeddedSyntaxStop::Exceeded) => &self.tree,
-            Err(EmbeddedSyntaxStop::Cancelled) => {
-                return Err(ConversionUnknown::UnsupportedExpression);
-            }
+            Err(EmbeddedSyntaxStop::Cancelled) => return Err(ConversionUnknown::Cancelled),
+            Err(EmbeddedSyntaxStop::Memory(_)) => return Err(ConversionUnknown::BudgetExhausted),
         })
     }
 
@@ -2097,6 +2330,41 @@ fn rust_binary_result_bytes(value: &Result<RustConversionType, ConversionUnknown
     bytes
 }
 
+/// Canonical performed work accompanies a completed proof, independently of
+/// the physical producer counters (which are never replayed).
+#[derive(Clone)]
+pub(crate) struct ConversionProofValue<T> {
+    pub value: T,
+    work: crate::analyzer::semantic::SemanticWork,
+}
+
+pub(crate) fn conversion_proof_memo_value<K: Clone + Eq + std::hash::Hash, T: Clone>(
+    memo: &super::common::QueryReadMemo<K, ConversionProofValue<T>>,
+    analyzer: &dyn IAnalyzer,
+    key: &K,
+    proof: Option<&dyn ConversionProofRequest>,
+    build: impl FnOnce() -> T,
+) -> ConversionProofValue<T> {
+    let built = std::cell::Cell::new(false);
+    let value = super::common::query_memo_value(memo, analyzer, key, || {
+        built.set(true);
+        let before = proof.map(|proof| proof.proof_work()).unwrap_or_default();
+        let value = build();
+        let work = proof
+            .map(|proof| proof.proof_work().saturating_sub(before))
+            .unwrap_or_default();
+        ConversionProofValue { value, work }
+    });
+    if !built.get()
+        && let Some(proof) = proof
+    {
+        proof.replay_proof_work(value.work);
+    }
+    (*value).clone()
+}
+
+type ConversionScopeKey = (ProjectFile, usize, usize, String);
+
 /// One indexed source/tree per file, scoped to the caller's query snapshot.
 pub struct CallConversionCache {
     rust_operator_headers: RustProofMemo<RustOperatorHeadersKey, RustOperatorHeaders>,
@@ -2130,11 +2398,13 @@ pub struct CallConversionCache {
         Result<ConversionDeclaration, ConversionUnknown>,
     >,
     scope_support: super::common::QueryReadMemo<
-        (ProjectFile, usize, usize, String),
-        Result<(), ConversionUnknown>,
+        ConversionScopeKey,
+        ConversionProofValue<Result<Option<String>, ConversionUnknown>>,
     >,
-    prefilter_effects: super::common::QueryReadMemo<(ProjectFile, usize, usize), bool>,
-    actual_effects: super::common::QueryReadMemo<(ProjectFile, usize, usize), bool>,
+    prefilter_effects:
+        super::common::QueryReadMemo<(ProjectFile, usize, usize), ConversionProofValue<bool>>,
+    actual_effects:
+        super::common::QueryReadMemo<(ProjectFile, usize, usize), ConversionProofValue<bool>>,
     sources: super::common::QueryReadMemo<ProjectFile, Option<Arc<ConversionSource>>>,
     shapes:
         super::common::QueryReadMemo<ProjectFile, HashMap<(usize, usize), Option<CallShapeReport>>>,
@@ -2206,11 +2476,7 @@ fn conversion_request_cancelled(analyzer: &dyn IAnalyzer) -> bool {
 // source coordinates, even when an alias erases to a primitive or source type.
 fn rust_conversion_model_set(analyzer: &dyn IAnalyzer) -> StableDigest {
     let snapshot = analyzer.active_semantic_model_snapshot();
-    analyzer.model_set_digest(
-        snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.active_models().active_model_set_hash()),
-    )
+    analyzer.model_snapshot_digest(snapshot.as_deref())
 }
 
 impl CallConversionCache {
@@ -2433,9 +2699,40 @@ impl CallConversionCache {
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
         scope: tree_sitter::Node<'_>,
+        proof: Option<&dyn ConversionProofRequest>,
         prove: impl FnOnce() -> Result<(), ConversionUnknown>,
     ) -> Result<(), ConversionUnknown> {
-        *super::common::query_memo_value(
+        self.source_scope_proof(analyzer, file, scope, proof, || prove().map(|()| None))
+            .map(|_| ())
+    }
+
+    /// Retain the successful standard Rust macro member with its scope proof.
+    pub fn rust_statement_macro_member(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        invocation: tree_sitter::Node<'_>,
+        proof: Option<&dyn ConversionProofRequest>,
+        resolve: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        self.source_scope_proof(analyzer, file, invocation, proof, || {
+            resolve()
+                .map(Some)
+                .ok_or(ConversionUnknown::UnsupportedExpression)
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn source_scope_proof(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        scope: tree_sitter::Node<'_>,
+        proof: Option<&dyn ConversionProofRequest>,
+        prove: impl FnOnce() -> Result<Option<String>, ConversionUnknown>,
+    ) -> Result<Option<String>, ConversionUnknown> {
+        conversion_proof_memo_value(
             &self.scope_support,
             analyzer,
             &(
@@ -2444,8 +2741,10 @@ impl CallConversionCache {
                 scope.end_byte(),
                 scope.kind().to_owned(),
             ),
+            proof,
             prove,
         )
+        .value
     }
 
     /// Exact call shapes, with fill reads replayed into every consumer.
@@ -2516,7 +2815,7 @@ impl CallConversionCache {
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
         range: &crate::analyzer::Range,
-        budget: &mut crate::analyzer::semantic::SemanticBudget,
+        proof: &CallConversionProofContext<'_>,
         selected: Option<&crate::analyzer::semantic::ProcedureHandle>,
     ) -> Result<bool, crate::analyzer::semantic::SemanticBudgetExceeded> {
         let Some(shape) = self.shape(analyzer, file, range, selected) else {
@@ -2530,46 +2829,61 @@ impl CallConversionCache {
         let Some(source) = self.source(analyzer, file) else {
             return Ok(true);
         };
-        source.charge_parse(budget)?;
+        let mut budget = proof.budget.borrow_mut();
+        source.charge_parse(&mut budget)?;
         if let Some(facts) = analyzer
             .structural_fact_providers()
             .into_iter()
             .find_map(|provider| provider.structural_facts(file))
         {
-            source.charge_shape(facts.nodes().len(), budget)?;
+            source.charge_shape(facts.nodes().len(), &mut budget)?;
         }
         budget.charge_work(crate::analyzer::semantic::SemanticWork {
             nested_entries: shape.arguments.len(),
             ..Default::default()
         });
+        drop(budget);
         // Base interpretation keeps its original proof and memo identity.
         if let Some(selected) = selected.filter(|selected| selected.is_candidate_alternate()) {
             return Ok(shape.arguments.iter().any(|argument| {
-                self.selected_actual_may_run_user_code(analyzer, file, &argument.range, selected)
+                self.selected_actual_may_run_user_code_with_proof(
+                    analyzer,
+                    file,
+                    &argument.range,
+                    selected,
+                    Some(proof),
+                )
             }));
         }
-        Ok(*super::common::query_memo_value(
+        Ok(conversion_proof_memo_value(
             &self.prefilter_effects,
             analyzer,
             &(file.clone(), range.start_byte, range.end_byte),
+            Some(proof),
             || {
-                shape
-                    .arguments
-                    .iter()
-                    .any(|argument| self.actual_may_run_user_code(analyzer, file, &argument.range))
+                shape.arguments.iter().any(|argument| {
+                    self.actual_may_run_user_code_with_proof(
+                        analyzer,
+                        file,
+                        &argument.range,
+                        Some(proof),
+                    )
+                })
             },
-        ))
+        )
+        .value)
     }
 
-    pub(crate) fn selected_actual_may_run_user_code(
+    pub(crate) fn selected_actual_may_run_user_code_with_proof(
         &self,
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
         range: &crate::analyzer::Range,
         selected: &crate::analyzer::semantic::ProcedureHandle,
+        proof: Option<&dyn ConversionProofRequest>,
     ) -> bool {
         if !selected.is_candidate_alternate() {
-            return self.actual_may_run_user_code(analyzer, file, range);
+            return self.actual_may_run_user_code_with_proof(analyzer, file, range, proof);
         }
         let Some(source) = self.source(analyzer, file) else {
             return true;
@@ -2589,20 +2903,23 @@ impl CallConversionCache {
                         source: &source.source,
                     },
                     selected,
+                    proof,
                 )
             })
     }
 
-    pub(crate) fn actual_may_run_user_code(
+    fn actual_may_run_user_code_with_proof(
         &self,
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
         range: &crate::analyzer::Range,
+        proof: Option<&dyn ConversionProofRequest>,
     ) -> bool {
-        *super::common::query_memo_value(
+        conversion_proof_memo_value(
             &self.actual_effects,
             analyzer,
             &(file.clone(), range.start_byte, range.end_byte),
+            proof,
             || {
                 let Some(source) = self.source(analyzer, file) else {
                     return true;
@@ -2623,10 +2940,12 @@ impl CallConversionCache {
                             source: &source.source,
                         }),
                         None,
+                        proof,
                     )
                 })
             },
         )
+        .value
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2733,6 +3052,8 @@ impl CallConversionCache {
     ) -> CallConversionContext<'_> {
         CallConversionContext {
             cache: self,
+            proof: None,
+            query_token: None,
             indexes: Some(indexes),
             syntax: None,
             fixed_array_invocation: None,
@@ -2785,6 +3106,7 @@ impl CallConversionCache {
         analyzer: &dyn IAnalyzer,
         report: &CallBindingReport,
         row: &CallBindingRow,
+        proof: Option<&dyn ConversionProofRequest>,
     ) -> bool {
         let language = language_for_file(&report.file);
         let Some(prover) = language_support_for_hook(language, "call_argument_conversion_prover")
@@ -2831,7 +3153,7 @@ impl CallConversionCache {
                 source: &formal_source.source,
             })
         });
-        prover.unknown_conversion_may_run_user_code(analyzer, self, actual, formal)
+        prover.unknown_conversion_may_run_user_code(analyzer, self, actual, formal, proof)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3479,6 +3801,89 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#14266: warm conversion proofs omitted canonical dispatch work")]
+    fn conversion_proof_cache_replays_canonical_work_once() {
+        use crate::analyzer::semantic::{SemanticBudget, SemanticBudgetExceeded};
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer, QueryScope};
+        struct Resolver;
+        impl ConversionMacroResolver for Resolver {
+            fn prepare_conversion_proofs(
+                &mut self,
+                _: &ProjectFile,
+                _: &crate::CancellationToken,
+            ) -> crate::analyzer::store::Result<()> {
+                Ok(())
+            }
+            fn standard_macro_identity(
+                &mut self,
+                _: &ProjectFile,
+                _: &brokk_bifrost_rust::macro_matcher::StandardMacroInvocation<'_, '_>,
+                _: crate::analyzer::QueryToken<'_>,
+                _: &crate::CancellationToken,
+                _: &mut SemanticBudget,
+            ) -> Result<
+                Option<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity>,
+                SemanticBudgetExceeded,
+            > {
+                unreachable!("this regression exercises memo work, not identity")
+            }
+        }
+        let analyzer = MultiAnalyzer::default();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let cancellation = crate::CancellationToken::default();
+        let cache = CallConversionCache::default();
+        let file = ProjectFile::new(std::env::temp_dir(), "scope-work.rs");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse("fn run() {}", None).expect("Rust scope");
+        let outer = super::super::common::query_read_memo();
+        let mut expected = None;
+        for key in [0, 1, 1] {
+            let mut budget = SemanticBudget::default();
+            let mut resolver = Resolver;
+            let proof = CallConversionProofContext::new(
+                scope.token(),
+                &cancellation,
+                &mut budget,
+                &mut resolver,
+            );
+            assert!(
+                conversion_proof_memo_value(&outer, &analyzer, &key, Some(&proof), || {
+                    cache
+                        .source_scope_support(
+                            &analyzer,
+                            &file,
+                            tree.root_node(),
+                            Some(&proof),
+                            || {
+                                proof.record_dispatch_work(
+                                    super::super::call_relations::CallRelationWork {
+                                        scanned_source_bytes: 17,
+                                        examined_candidates: 3,
+                                        ..Default::default()
+                                    },
+                                );
+                                Ok(())
+                            },
+                        )
+                        .is_ok()
+                })
+                .value
+            );
+            let actual = proof.proof_work();
+            assert_eq!(actual.source_bytes, 17);
+            assert_eq!(actual.nested_entries, 3);
+            assert_eq!(actual.call_sites, 1);
+            if let Some(expected) = expected {
+                assert_eq!(actual, expected);
+            }
+            expected = Some(actual);
+        }
+    }
+
+    #[test]
     #[hardwon("#10770: stopped Rust conversion proofs were retained by query-local memos")]
     fn rust_proof_memos_do_not_retain_budget_or_cancellation_stops() {
         use crate::analyzer::MultiAnalyzer;
@@ -3623,6 +4028,7 @@ mod tests {
             })
             .collect();
         CallBindingReport {
+            enclosing_callable: None,
             fixed_array_invocation: None,
             file,
             site_id: "call".to_owned(),

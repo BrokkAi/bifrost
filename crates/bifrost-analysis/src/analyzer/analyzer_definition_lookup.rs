@@ -1,26 +1,32 @@
 use crate::analyzer::common::language_for_file;
-use crate::analyzer::common::{IdentifierSeek, decorated_identifier_seeks};
+use crate::analyzer::common::{IdentifierSeek, QueryCacheBuildReceipt, decorated_identifier_seeks};
 use crate::analyzer::languages::{language_support_for_hook, package_fq_name};
 use crate::analyzer::read_ledger::ReadKey;
 use crate::analyzer::workspace_authority::{ReplayingMemo, ReplayingMemoEntry, memo_attribution};
 use crate::analyzer::{
     BoundedDefinitionLookup, CodeUnit, DefinitionLanguageScope, IAnalyzer, Language, ProjectFile,
-    RelationalBatchOutcome, RelationalDefinitionFrontier, RelationalDefinitionQuery,
-    RelationalDefinitionQuestion, RelationalDefinitionRequest, RelationalDefinitionValue,
-    sort_units,
+    QueryReadIncomplete, RelationalBatchOutcome, RelationalDefinitionFrontier,
+    RelationalDefinitionQuery, RelationalDefinitionQuestion, RelationalDefinitionRequest,
+    RelationalDefinitionValue, sort_units,
 };
 use crate::hash::{HashMap, HashSet};
+use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
 use brokk_bifrost_core::analyzer::{
     PackageRelationKind, PackageRelationValue, RelationalName,
     fq_name::{FqName, SegmentKind, segment_interner},
     symbol_path::parse_symbol_path_fq,
 };
+use brokk_bifrost_core::cancellation::CancellationToken;
+use brokk_bifrost_core::retention_budget::{AllocationCharge, RetainedBytes, RetentionBudget};
+use brokk_bifrost_resolution_api::declaration_placements::PlacementMemoIdentity;
+use brokk_bifrost_store_api::declaration::NamedDeclarationMounts;
 use brokk_bifrost_store_api::error::StoreError;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type MemberLookupKey = (Language, String, String, String);
+type ExactFqnKey = (PlacementMemoIdentity, Language, String, usize);
 type StructuredMemberLookupKey = (Language, FqName, String);
 
 // Bounded C++ receiver resolution may ask the same indexed name from many
@@ -29,6 +35,77 @@ type StructuredMemberLookupKey = (Language, FqName, String);
 // retaining a workspace-sized result set.
 const LIMITED_LOOKUP_CACHE_MAX_ENTRIES: usize = 512;
 const LIMITED_LOOKUP_CACHE_MAX_ROWS: usize = 32;
+
+/// One retained exact-FQN declaration answer with the receipt of the reads
+/// that produced it.
+///
+/// A hit replays that receipt, so every consumer sees the same reads and
+/// stable incompleteness the fill recorded (#16489). This cache is separate
+/// from `limited_fqn_cache`: the C++ bounded path fills that map with rows its
+/// own session recorded on the ordinary ledger, so those entries have no
+/// receipt and their consumer reconstructs the bounded shape itself. Keeping
+/// the two computations in separate maps means a C++ entry can never be
+/// served to this receipt-replaying path, or the reverse.
+#[derive(Debug)]
+struct ExactFqnDeclarationAnswer {
+    answer: LimitedQueryRows<CodeUnit>,
+    receipt: Arc<QueryCacheBuildReceipt>,
+    write_fence: Option<(u64, i64)>,
+    /// The owner-budget charge for the rows and receipt; dropping the entry
+    /// releases it.
+    _charge: AllocationCharge,
+}
+
+// Request placement memos are capped like the exact-FQN answers: a request
+// that asks more distinct names than the cap falls back to uncached reads.
+const PLACEMENT_MOUNT_CACHE_MAX_ENTRIES: usize = 512;
+
+type PlacementMountsKey = (PlacementMemoIdentity, Language, String);
+
+/// The request inputs of one placement-answer memo lookup.
+#[derive(Clone, Copy)]
+pub struct PlacementMountRequest<'a> {
+    pub identity: PlacementMemoIdentity,
+    pub language: Language,
+    pub fqn: &'a str,
+    pub cancellation: Option<&'a CancellationToken>,
+    pub write_fence: Option<(u64, i64)>,
+}
+
+/// The request inputs of one exact-FQN answer memo lookup.
+#[derive(Clone, Copy)]
+pub struct LimitedFqnRequest<'a> {
+    pub identity: PlacementMemoIdentity,
+    pub language: Language,
+    pub fqn: &'a str,
+    pub limit: usize,
+    /// Sample the store publication fence. Called after the caller's stop
+    /// predicate on a hit, and once before a fill.
+    pub sample_fence: &'a dyn Fn() -> Option<(u64, i64)>,
+    /// Recompute the placement identity from the pinned overlay view after the
+    /// caller's stop predicate. A change is a hit miss.
+    pub sample_identity: &'a dyn Fn() -> Option<PlacementMemoIdentity>,
+}
+
+/// One complete placement answer with the receipt of the reads that produced
+/// it. Incomplete, refused or cancelled fills are never stored.
+struct PlacementMountsAnswer {
+    mounts: NamedDeclarationMounts,
+    write_fence: Option<(u64, i64)>,
+    receipt: Arc<QueryCacheBuildReceipt>,
+    /// The owner-budget charge for the path list and its receipt; dropping the
+    /// entry releases it.
+    _charge: AllocationCharge,
+}
+
+impl std::fmt::Debug for PlacementMountsAnswer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PlacementMountsAnswer")
+            .field("paths", &self.mounts.paths.len())
+            .finish_non_exhaustive()
+    }
+}
 
 #[track_caller]
 fn remember_limited<K: Eq + std::hash::Hash>(
@@ -151,14 +228,23 @@ pub use crate::impl_forward_query_provider;
 /// share a memo. It is deliberately language-agnostic: #2783 added a Java-only
 /// usage-evidence cache, and this path has to be fast for every language rather
 /// than grow a second special case.
-#[derive(Debug)]
 pub struct DefinitionLookupMemo {
+    /// The analyzer owner budget the placement entries are charged to. `None`
+    /// in standalone test/default memos, which are bounded by entry caps only.
+    memo_budget: Option<RetentionBudget>,
     #[doc(hidden)]
     pub fqn_cache: Mutex<HashMap<(Language, String), Vec<CodeUnit>>>,
     normalized_fqn_cache: DefinitionAnswers<(Language, String), Vec<CodeUnit>>,
     identifier_cache: DefinitionAnswers<(Language, String), Vec<CodeUnit>>,
     limited_fqn_cache: Mutex<HashMap<(Language, bool, String), Vec<CodeUnit>>>,
     limited_identifier_cache: Mutex<HashMap<(Language, String), Vec<CodeUnit>>>,
+    /// Exact-FQN declaration answers built by the shared store lookup, with
+    /// the receipts their fills recorded. Kept separate from
+    /// `limited_fqn_cache`, whose C++ entries are receipt-less.
+    exact_fqn_declarations_cache: Mutex<HashMap<ExactFqnKey, ExactFqnDeclarationAnswer>>,
+    placement_mounts_cache: Mutex<HashMap<PlacementMountsKey, PlacementMountsAnswer>>,
+    #[cfg(any(test, feature = "test-support"))]
+    placement_mount_fills: std::sync::atomic::AtomicUsize,
     file_identifier_cache: DefinitionAnswers<(ProjectFile, String), Vec<CodeUnit>>,
     children_cache: DefinitionAnswers<(Language, String), Vec<CodeUnit>>,
     members_cache: DefinitionAnswers<MemberLookupKey, Vec<CodeUnit>>,
@@ -170,12 +256,44 @@ pub struct DefinitionLookupMemo {
 type DefinitionAnswers<K, V> =
     ReplayingMemo<Mutex<HashMap<K, Arc<ReplayingMemoEntry<V, ReadKey>>>>>;
 
+impl std::fmt::Debug for DefinitionLookupMemo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DefinitionLookupMemo")
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 impl Default for DefinitionLookupMemo {
     fn default() -> Self {
+        Self::unbudgeted()
+    }
+}
+
+impl DefinitionLookupMemo {
+    /// A request memo whose placement and exact-FQN entries are charged to
+    /// `budget`.
+    #[doc(hidden)]
+    pub fn with_budget(budget: RetentionBudget) -> Self {
+        Self::with_optional_budget(Some(budget))
+    }
+
+    /// A private memo for a lookup that has no outer request memo. It has no
+    /// owner budget to charge, so only its entry caps bound it; it must not be
+    /// used for the request memo itself.
+    pub(crate) fn unbudgeted() -> Self {
+        Self::with_optional_budget(None)
+    }
+
+    fn with_optional_budget(memo_budget: Option<RetentionBudget>) -> Self {
         Self {
+            memo_budget,
             fqn_cache: Mutex::default(),
             limited_fqn_cache: Mutex::default(),
             limited_identifier_cache: Mutex::default(),
+            exact_fqn_declarations_cache: Mutex::default(),
+            placement_mounts_cache: Mutex::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            placement_mount_fills: std::sync::atomic::AtomicUsize::new(0),
             normalized_fqn_cache: ReplayingMemo::new(Mutex::default()),
             identifier_cache: ReplayingMemo::new(Mutex::default()),
             file_identifier_cache: ReplayingMemo::new(Mutex::default()),
@@ -186,6 +304,40 @@ impl Default for DefinitionLookupMemo {
             prefix_cache: ReplayingMemo::new(Mutex::default()),
         }
     }
+}
+
+fn exact_fqn_answer_bytes(
+    key: &ExactFqnKey,
+    answer: &LimitedQueryRows<CodeUnit>,
+    receipt: &QueryCacheBuildReceipt,
+) -> usize {
+    std::mem::size_of::<ExactFqnDeclarationAnswer>()
+        + key.2.capacity()
+        + answer.rows.capacity() * std::mem::size_of::<CodeUnit>()
+        + answer
+            .rows
+            .iter()
+            .map(RetainedBytes::retained_bytes)
+            .sum::<usize>()
+        + receipt.allocated_bytes()
+}
+
+fn placement_mounts_bytes(
+    key: &PlacementMountsKey,
+    mounts: &NamedDeclarationMounts,
+    receipt: &QueryCacheBuildReceipt,
+) -> usize {
+    let paths = mounts.paths.capacity() * std::mem::size_of::<String>()
+        + mounts
+            .paths
+            .iter()
+            .map(|path| path.capacity())
+            .sum::<usize>();
+    std::mem::size_of::<PlacementMountsAnswer>()
+        + paths
+        + key.2.capacity()
+        + mounts.incomplete_message.capacity()
+        + receipt.allocated_bytes()
 }
 
 fn record_definition_scope(analyzer: &dyn IAnalyzer, language: Language) {
@@ -266,6 +418,222 @@ impl DefinitionLookupMemo {
             "limited definition identifier cache poisoned",
         );
     }
+
+    /// Read-through memo for the shared exact-FQN declaration lookup.
+    ///
+    /// `TreeSitterAnalyzer::lookup_declarations_by_fqn_limited` asks the same
+    /// persisted question once per reference site in a dispatch question. A
+    /// fill that stands on its own is retained here with the receipt of its
+    /// reads; a hit replays that receipt and returns the identical bounded
+    /// answer, so a consumer's ledger sees exactly what the fill recorded and
+    /// never a complete flag the fill did not produce (#16489).
+    ///
+    /// A cancelled, failed, budget-stopped or unattributed fill is used once
+    /// and never retained. A hit checks the caller's stop predicate before it
+    /// returns anything, exactly as the authoritative uncached path does.
+    #[doc(hidden)]
+    pub fn limited_fqn_declarations(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        request: LimitedFqnRequest<'_>,
+        continue_query: &mut dyn FnMut() -> bool,
+        fill: impl FnOnce(&mut dyn FnMut() -> bool) -> LimitedQueryRows<CodeUnit>,
+        admit: impl FnOnce() -> bool,
+    ) -> LimitedQueryRows<CodeUnit> {
+        let LimitedFqnRequest {
+            identity,
+            language,
+            fqn,
+            limit,
+            sample_fence,
+            sample_identity,
+        } = request;
+        record_definition_scope(analyzer, language);
+        if analyzer
+            .active_query_cancellation()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            analyzer.record_query_incomplete(QueryReadIncomplete::Cancelled);
+            return LimitedQueryRows::incomplete(Vec::new(), 0);
+        }
+        let key = (identity, language, fqn.to_owned(), limit);
+        let cached = {
+            let cache = self
+                .exact_fqn_declarations_cache
+                .lock()
+                .expect("exact definition fqn cache poisoned");
+            cache.get(&key).map(|entry| {
+                (
+                    entry.answer.clone(),
+                    Arc::clone(&entry.receipt),
+                    entry.write_fence,
+                )
+            })
+        };
+        if let Some((answer, receipt, fill_fence)) = cached {
+            // The caller's stop predicate can cancel the request, change an
+            // overlay, or advance a publication. Run it first, then observe
+            // the cancellation it may have caused before interpreting either
+            // return value.
+            let stopped = !continue_query();
+            if analyzer
+                .active_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                analyzer.record_query_incomplete(QueryReadIncomplete::Cancelled);
+                return LimitedQueryRows::incomplete(Vec::new(), 0);
+            }
+            if stopped {
+                return LimitedQueryRows::incomplete(Vec::new(), 0);
+            }
+            // The key included the placement identity from the pinned overlay
+            // view. Recompute it now; a changed overlay is a miss.
+            if sample_identity() == Some(identity) {
+                // Sample the store fence now, after the predicate. A committed
+                // store write (for example a newer Rust reconciliation) that
+                // the predicate caused invalidates the answer even when the
+                // snapshots and derivation identity did not change.
+                let current_fence = sample_fence();
+                if current_fence.is_some() && fill_fence == current_fence {
+                    receipt.replay();
+                    return answer;
+                }
+            }
+        }
+        let write_fence = sample_fence();
+        let (answer, receipt) =
+            crate::analyzer::common::capture_query_cache_build(analyzer, || fill(continue_query));
+        if answer.complete
+            && answer.rows.len() <= LIMITED_LOOKUP_CACHE_MAX_ROWS
+            && receipt.request_memo_admissible()
+            && receipt.unattributed_reads() == 0
+        {
+            let bytes = exact_fqn_answer_bytes(&key, &answer, &receipt);
+            if admit()
+                && let Some(charge) = self.charge_request_memo(bytes)
+            {
+                let mut cache = self
+                    .exact_fqn_declarations_cache
+                    .lock()
+                    .expect("exact definition fqn cache poisoned");
+                if cache.len() < LIMITED_LOOKUP_CACHE_MAX_ENTRIES || cache.contains_key(&key) {
+                    cache.insert(
+                        key,
+                        ExactFqnDeclarationAnswer {
+                            answer: answer.clone(),
+                            receipt: Arc::new(receipt),
+                            write_fence,
+                            _charge: charge,
+                        },
+                    );
+                }
+            }
+        }
+        answer
+    }
+
+    /// Charge `bytes` to the owner budget, or refuse admission. A refusal is a
+    /// recompute on the next lookup, never a wrong answer.
+    fn charge_request_memo(&self, bytes: usize) -> Option<AllocationCharge> {
+        match &self.memo_budget {
+            Some(budget) => {
+                let charge = AllocationCharge::acquire(budget, bytes);
+                charge.is_charged().then_some(charge)
+            }
+            None => Some(AllocationCharge::default()),
+        }
+    }
+
+    /// One complete placement answer for `(identity, language, fqn)`.
+    ///
+    /// A hit replays the fill's receipt, so the consumer's ledger and stable
+    /// incompleteness are exactly what the fill recorded. Only a complete
+    /// answer whose receipt is admissible and fully attributed is retained.
+    pub fn placement_mounts(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        request: PlacementMountRequest<'_>,
+        fill: impl FnOnce() -> Result<Option<NamedDeclarationMounts>, StoreError>,
+    ) -> Result<Option<NamedDeclarationMounts>, StoreError> {
+        let PlacementMountRequest {
+            identity,
+            language,
+            fqn,
+            cancellation,
+            write_fence,
+        } = request;
+        let cancelled = || {
+            cancellation.is_some_and(CancellationToken::is_cancelled)
+                || analyzer
+                    .active_query_cancellation()
+                    .is_some_and(|token| token.is_cancelled())
+        };
+        if cancelled() {
+            return Ok(None);
+        }
+        let key = (identity, language, fqn.to_owned());
+        if let Some(answer) = self
+            .placement_mounts_cache
+            .lock()
+            .expect("placement mounts cache poisoned")
+            .get(&key)
+        {
+            if cancelled() {
+                return Ok(None);
+            }
+            if write_fence.is_some() && answer.write_fence == write_fence {
+                answer.receipt.replay();
+                return Ok(Some(answer.mounts.clone()));
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        self.placement_mount_fills
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (result, receipt) = crate::analyzer::common::capture_query_cache_build(analyzer, fill);
+        let Some(mounts) = result.as_ref().ok().and_then(Option::as_ref) else {
+            return result;
+        };
+        if mounts.complete
+            && !mounts.ancestor_anchor_unavailable
+            && receipt.is_complete()
+            && receipt.request_memo_admissible()
+            && receipt.unattributed_reads() == 0
+        {
+            let bytes = placement_mounts_bytes(&key, mounts, &receipt);
+            if let Some(charge) = self.charge_request_memo(bytes) {
+                let mut cache = self
+                    .placement_mounts_cache
+                    .lock()
+                    .expect("placement mounts cache poisoned");
+                if cache.len() < PLACEMENT_MOUNT_CACHE_MAX_ENTRIES || cache.contains_key(&key) {
+                    cache.insert(
+                        key,
+                        PlacementMountsAnswer {
+                            mounts: mounts.clone(),
+                            write_fence,
+                            receipt: Arc::new(receipt),
+                            _charge: charge,
+                        },
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn reset_placement_memo_fills_for_test(&self) {
+        self.placement_mount_fills
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn placement_mount_fills_for_test(&self) -> usize {
+        self.placement_mount_fills
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// A forward-query view over an analyzer.  Keeping this separate from the
@@ -297,7 +665,9 @@ impl<'a> AnalyzerDefinitionLookup<'a> {
             incomplete: AtomicBool::new(false),
             workspace_languages: OnceLock::new(),
             nonempty_workspace_languages: OnceLock::new(),
-            memo: analyzer.definition_lookup_memo().unwrap_or_default(),
+            memo: analyzer
+                .definition_lookup_memo()
+                .unwrap_or_else(|| Arc::new(DefinitionLookupMemo::unbudgeted())),
             frontier: None,
         }
     }
@@ -326,7 +696,7 @@ impl<'a> AnalyzerDefinitionLookup<'a> {
             incomplete: AtomicBool::new(true),
             workspace_languages: OnceLock::new(),
             nonempty_workspace_languages: OnceLock::new(),
-            memo: Arc::default(),
+            memo: Arc::new(DefinitionLookupMemo::unbudgeted()),
             frontier: Some(frontier),
         }
     }
@@ -464,8 +834,17 @@ impl<'a> AnalyzerDefinitionLookup<'a> {
             }
             RelationalBatchOutcome::Failed(error) => {
                 self.incomplete.store(true, Ordering::Release);
-                self.analyzer
-                    .record_query_failure(StoreError::new(error.message()));
+                if let Some(stop) = error.proof_stop() {
+                    if scope.read_completion().is_ok() {
+                        self.analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(stop),
+                            scope: QueryReadIncomplete::GLOBAL_STOP,
+                        });
+                    }
+                } else {
+                    self.analyzer
+                        .record_query_failure(StoreError::new(error.message()));
+                }
                 Vec::new()
             }
         };
@@ -775,7 +1154,13 @@ impl<'a> AnalyzerDefinitionLookup<'a> {
                     return Ok::<_, Infallible>(entry);
                 }
                 let entry = Arc::new(capture.build(compute));
-                if self.can_publish() {
+                let retainable = entry.retainable_in(
+                    brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+                );
+                if !retainable {
+                    brokk_bifrost_core::profile_count!("memo.not_retained.run", 1);
+                }
+                if self.can_publish() && retainable {
                     cache
                         .lock()
                         .expect(poison_message)

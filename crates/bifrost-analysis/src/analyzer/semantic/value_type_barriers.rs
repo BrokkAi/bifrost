@@ -42,7 +42,11 @@ pub fn evaluate_value_type_barrier(
 }
 
 use crate::analyzer::semantic::SemanticRequest;
-use ValueTypeBarrierReason::{BudgetExceeded, Cancelled, UnavailableObservation};
+use ValueTypeBarrierReason::{Cancelled, UnavailableObservation};
+use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+const BUDGET_STOP: ValueTypeBarrierReason = ValueTypeBarrierReason::OperationalStop {
+    cause: DerivationExecutionCause::Budget,
+};
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
@@ -50,10 +54,8 @@ use brokk_bifrost_core::hash::HashMap;
 use std::sync::Arc;
 
 /// Retain only the source files this request demanded, under its byte budget.
-pub fn prepare_value_type_barrier_source<
-    A: crate::analyzer::tree_sitter_analyzer::LanguageAdapter,
->(
-    inner: &crate::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer<A>,
+pub fn prepare_value_type_barrier_source(
+    inner: &crate::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore,
     syntax: &mut HashMap<ProjectFile, Arc<PreparedSyntaxTree>>,
     file: &ProjectFile,
     request: &mut SemanticRequest<'_>,
@@ -76,7 +78,12 @@ pub fn prepare_value_type_barrier_source<
             return Err(Cancelled);
         }
         crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Exceeded(_) => {
-            return Err(BudgetExceeded);
+            return Err(BUDGET_STOP);
+        }
+        crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Stopped(stop) => {
+            return Err(ValueTypeBarrierReason::OperationalStop {
+                cause: stop.cause(),
+            });
         }
         crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Unavailable
         | crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Refused(_) => {
@@ -88,7 +95,7 @@ pub fn prepare_value_type_barrier_source<
         .admit_source(&prepared, prepared.source().len())
         .is_err()
     {
-        return Err(BudgetExceeded);
+        return Err(BUDGET_STOP);
     }
     syntax.insert(file.clone(), Arc::clone(&prepared));
     Ok(prepared)

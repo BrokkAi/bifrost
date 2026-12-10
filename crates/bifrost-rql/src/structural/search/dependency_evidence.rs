@@ -271,6 +271,7 @@ fn dependency_gap_diagnostic(gap: &DependencyEvidenceGap) -> CodeQueryDiagnostic
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness: Incompleteness::Content,
@@ -346,6 +347,7 @@ pub(super) fn execute_dependency_evidence_seed(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
@@ -357,7 +359,9 @@ pub(super) fn execute_dependency_evidence_seed(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!("static dependency publication is unavailable: {error}"),
+                    message: brokk_bifrost_core::bounded_prose!(
+                        "static dependency publication is unavailable: {error}"
+                    ),
                     exhausted_roots: Vec::new(),
                     withheld_rows_path: None,
                     step_index: None,
@@ -385,6 +389,7 @@ pub(super) fn execute_dependency_evidence_seed(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
@@ -396,7 +401,9 @@ pub(super) fn execute_dependency_evidence_seed(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!("dependency source presentation proof unavailable: {error}"),
+                    message: brokk_bifrost_core::bounded_prose!(
+                        "dependency source presentation proof unavailable: {error}"
+                    ),
                     exhausted_roots: Vec::new(),
                     withheld_rows_path: None,
                     step_index: None,
@@ -436,6 +443,7 @@ pub(super) fn execute_dependency_evidence_seed(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: Incompleteness::Content,
@@ -445,7 +453,7 @@ pub(super) fn execute_dependency_evidence_seed(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "dependency {predicate} predicate unresolved for {} at {}: {reason}",
                         row.id(),
                         crate::path_utils::workspace_relative_slash_path(&row.build_file),
@@ -468,6 +476,7 @@ pub(super) fn execute_dependency_evidence_seed(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: Incompleteness::Content,
@@ -477,7 +486,9 @@ pub(super) fn execute_dependency_evidence_seed(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: "workspace",
-                message: "selected dependency rows lack retained source presentation proof".into(),
+                message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "selected dependency rows lack retained source presentation proof",
+                ),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
                 step_index: None,

@@ -35,6 +35,7 @@
 
 pub mod access_chain;
 pub mod clones;
+pub mod compatible_source;
 pub mod diagnostics;
 pub mod graph;
 pub mod hierarchy;

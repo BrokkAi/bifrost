@@ -2318,8 +2318,40 @@ fn php_plain_write<'tree>(node: Node<'tree>, source: &str) -> Option<PlainWrite<
         }
         "member_access_expression"
         | "nullsafe_member_access_expression"
-        | "scoped_property_access_expression"
-        | "subscript_expression" => Some(PlainWrite::OpenWithNext(node, "effectful_target", next)),
+        | "scoped_property_access_expression" => {
+            Some(PlainWrite::Excluded(node, "indirect", "nonlocal_target"))
+        }
+        "subscript_expression" => {
+            let mut root = left;
+            while matches!(
+                root.kind(),
+                "subscript_expression" | "parenthesized_expression"
+            ) {
+                let mut cursor = root.walk();
+                let Some(base) = root
+                    .named_children(&mut cursor)
+                    .find(|child| !child.is_extra())
+                else {
+                    return Some(PlainWrite::OpenWithNext(node, "syntax_unresolved", next));
+                };
+                root = base;
+            }
+            if root.kind() == "dynamic_variable_name" {
+                return Some(PlainWrite::OpenWithNext(node, "variable_variable", next));
+            }
+            let mut cursor = root.walk();
+            let globals_root = root.kind() == "variable_name"
+                && root
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() == "name")
+                    .and_then(|name| source.get(name.byte_range()))
+                    == Some("GLOBALS");
+            if globals_root {
+                Some(PlainWrite::OpenWithNext(node, "dynamic_local_scope", next))
+            } else {
+                Some(PlainWrite::Excluded(node, "indirect", "nonlocal_target"))
+            }
+        }
         "dynamic_variable_name" => Some(PlainWrite::OpenWithNext(node, "variable_variable", next)),
         "list_literal" => Some(PlainWrite::OpenWithNext(node, "destructuring_target", next)),
         _ => Some(PlainWrite::OpenWithNext(

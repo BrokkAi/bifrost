@@ -14,9 +14,8 @@ use crate::analyzer::languages::language_support_for_hook;
 use crate::analyzer::semantic::oracle::CandidateCoverage;
 use crate::analyzer::semantic::{
     AdapterSemanticsVersion, AllocationSite, ContentIdentity, GuardFact, MemoryLocation,
-    OverlaySnapshotId, ProcedureHandle, ProgramPointId, SemanticCallSite, SemanticLocator,
-    SemanticValue, SourceRevision, SourceSpan, StableDigest, ValueId, WorkspaceMountId,
-    WorkspaceRelativePath,
+    ProcedureHandle, ProgramPointId, SemanticCallSite, SemanticLocator, SemanticValue,
+    SourceRevision, SourceSpan, StableDigest, ValueId, WorkspaceMountId, WorkspaceRelativePath,
 };
 use crate::analyzer::semantic_model::{
     SemanticModelCompleteness, SemanticModelMemberTargetDisposition, SemanticModelOverlay,
@@ -312,10 +311,16 @@ pub fn file_for_locator(
     workspace: &WorkspaceAnalyzer,
     locator: &SemanticLocator,
 ) -> Option<ProjectFile> {
-    workspace
-        .analyzer()
-        .project()
-        .file_by_rel_path(Path::new(locator.path().as_str()))
+    let rel_path = Path::new(locator.path().as_str());
+    // Skip disk lookup only for synthetic locators that no language claims by
+    // path; real indexed source files under `__bifrost__/` (e.g. `.py`/`.ts`)
+    // keep their normal lookup.
+    if brokk_bifrost_core::analyzer::is_synthetic_locator_path(rel_path)
+        && Language::from_path(rel_path) == Language::None
+    {
+        return None;
+    }
+    workspace.analyzer().project().file_by_rel_path(rel_path)
 }
 
 /// Accept prepared syntax only when it is the exact indexed snapshot from
@@ -365,18 +370,6 @@ pub fn validate_prepared_syntax_source_for_procedure(
         (SourceRevision::Disk { content: expected }, PreparedSourceOrigin::Disk) => {
             content == expected
         }
-        (
-            SourceRevision::Overlay {
-                content: expected,
-                snapshot,
-            },
-            PreparedSourceOrigin::Overlay,
-        ) => {
-            content == expected
-                && prepared.overlay_revision().is_some_and(|revision| {
-                    OverlaySnapshotId::hash_bytes(revision.get().to_le_bytes()) == snapshot
-                })
-        }
         _ => false,
     };
     let exact = path_matches
@@ -409,6 +402,23 @@ pub fn validate_prepared_syntax_source_for_procedure(
 /// subclasses cannot exist.
 pub trait TypeFlowAdapter: Send + Sync {
     fn language(&self) -> Language;
+
+    /// Whether the selected model supplies an exact builtin String class.
+    fn exact_builtin_string_class(&self, _workspace: &WorkspaceAnalyzer) -> bool {
+        false
+    }
+
+    /// Prove that the syntactic receiver of this call denotes a module.
+    fn call_receiver_is_module_qualifier(
+        &self,
+        _workspace: &WorkspaceAnalyzer,
+        _procedure: &ProcedureHandle,
+        _file: &crate::analyzer::ProjectFile,
+        _range: crate::analyzer::Range,
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> bool {
+        false
+    }
 
     /// Stable identity of every answer this adapter can provide. Implementors
     /// must rotate it whenever any type-flow method changes behavior for

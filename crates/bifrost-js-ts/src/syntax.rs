@@ -1,7 +1,8 @@
 use crate::imports::{
     CommonJsRequireBindingKind, JsTsImportSyntax,
-    commonjs_require_module_specifier_from_declarator, js_ts_module_identity,
-    parse_commonjs_require_bindings_from_node, require_call_module_specifier,
+    commonjs_require_module_specifier_from_declarator, dynamic_import_module_specifier,
+    js_ts_module_identity, parse_commonjs_require_bindings_from_node,
+    require_call_module_specifier, require_call_static_specifier,
 };
 pub use brokk_bifrost_core::analyzer::common::node_source_text as slice;
 use brokk_bifrost_core::analyzer::js_ts_facts::JsTsSourceFacts;
@@ -10,13 +11,17 @@ use brokk_bifrost_core::analyzer::parsed_file::SourceImportFact;
 use brokk_bifrost_core::analyzer::source_facts::{
     PrimarySourceFactCollector, SourceFactRows, SourceOccurrenceId,
 };
-use brokk_bifrost_core::analyzer::tree_walk::subtree_contains;
+use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
+use brokk_bifrost_core::analyzer::tree_walk::{children_iter, subtree_contains};
 use brokk_bifrost_core::analyzer::usages::model::{ImportBinding, ImportKind};
 use brokk_bifrost_core::analyzer::usages::reference_site::smallest_named_node_covering;
 use brokk_bifrost_core::analyzer::work_budget::NodeBudget;
 use brokk_bifrost_core::analyzer::{Language, ProjectFile, Range};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use tree_sitter::{Node, Tree};
+
+pub mod module_mutation_facts;
 
 pub const MAX_IMPORT_BINDING_RECORDS_PER_NAME: usize = 64;
 pub const MAX_STATIC_IMPORT_BINDINGS_PER_NAME: usize = MAX_IMPORT_BINDING_RECORDS_PER_NAME;
@@ -32,6 +37,157 @@ pub fn is_function_like(kind: &str) -> bool {
             | "arrow_function"
             | "method_definition"
     )
+}
+
+/// A leading string-literal statement and its exact unquoted source spelling.
+#[derive(Clone, Copy, Debug)]
+pub struct Directive<'tree, 'source> {
+    pub node: Node<'tree>,
+    pub spelling: &'source str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirectivePrologueIncomplete;
+
+/// Visit a program or function body's directive prologue. Recovery in the
+/// prefix leaves its extent unknown, even if some preceding directives exist.
+pub fn directive_prologue<'tree, 'source>(
+    container: Node<'tree>,
+    source: &'source str,
+) -> Result<Vec<Directive<'tree, 'source>>, DirectivePrologueIncomplete> {
+    directive_prologue_with(container, source, || true).map_err(|_| DirectivePrologueIncomplete)
+}
+
+/// Why a bounded directive prologue walk did not finish.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectivePrologueFailure {
+    Invalid,
+    Stopped,
+}
+
+/// Like `directive_prologue`, but allows a caller to stop before each statement.
+pub fn directive_prologue_with<'tree, 'source>(
+    container: Node<'tree>,
+    source: &'source str,
+    visit: impl FnMut() -> bool,
+) -> Result<Vec<Directive<'tree, 'source>>, DirectivePrologueFailure> {
+    let mut directives = Vec::new();
+    visit_directive_prologue(container, source, visit, |directive| {
+        directives.push(directive);
+        true
+    })?;
+    Ok(directives)
+}
+
+/// Stream a directive prologue, stopping if either callback refuses more work.
+pub fn visit_directive_prologue<'tree, 'source>(
+    container: Node<'tree>,
+    source: &'source str,
+    mut visit: impl FnMut() -> bool,
+    mut emit: impl FnMut(Directive<'tree, 'source>) -> bool,
+) -> Result<(), DirectivePrologueFailure> {
+    let qualifies = container.kind() == "program" && container.parent().is_none()
+        || container.kind() == "statement_block"
+            && container.parent().is_some_and(|parent| {
+                is_function_like(parent.kind())
+                    && parent.child_by_field_name("body") == Some(container)
+            });
+    if !qualifies {
+        return Ok(());
+    }
+    if container.is_missing() || container.is_error() {
+        return Err(DirectivePrologueFailure::Invalid);
+    }
+    let mut cursor = container.walk();
+    for child in container.children(&mut cursor) {
+        if !visit() {
+            return Err(DirectivePrologueFailure::Stopped);
+        }
+        if child.is_error() || child.is_missing() {
+            return Err(DirectivePrologueFailure::Invalid);
+        }
+        if !child.is_named() {
+            continue;
+        }
+        if child.is_extra()
+            || child.kind() == "hash_bang_line"
+            || child.kind() == "hashbang_comment"
+        {
+            continue;
+        }
+        ensure_statement_clean_outside_nested_bodies(child, &mut visit)?;
+        if child.kind() != "expression_statement" {
+            break;
+        }
+        let mut expressions = child.walk();
+        let mut named = child
+            .named_children(&mut expressions)
+            .filter(|node| !node.is_extra());
+        let Some(expression) = named.next() else {
+            return Err(DirectivePrologueFailure::Invalid);
+        };
+        if expression.is_error() || expression.is_missing() {
+            return Err(DirectivePrologueFailure::Invalid);
+        }
+        if expression.kind() != "string" {
+            break;
+        }
+        if named.next().is_some() {
+            return Err(DirectivePrologueFailure::Invalid);
+        }
+        let Some(raw) = source.get(expression.byte_range()) else {
+            return Err(DirectivePrologueFailure::Invalid);
+        };
+        let Some(first) = raw.as_bytes().first().copied() else {
+            return Err(DirectivePrologueFailure::Invalid);
+        };
+        if raw.len() < 2 || !matches!(first, b'\'' | b'"') || raw.as_bytes().last() != Some(&first)
+        {
+            return Err(DirectivePrologueFailure::Invalid);
+        }
+        if !emit(Directive {
+            node: expression,
+            spelling: &raw[1..raw.len() - 1],
+        }) {
+            return Err(DirectivePrologueFailure::Stopped);
+        }
+    }
+    Ok(())
+}
+
+/// Ignore recovery inside nested executable bodies when deciding whether a
+/// statement cleanly ends the enclosing prologue. Walk only error-bearing
+/// branches and retain one frame per depth, not one per sibling.
+fn ensure_statement_clean_outside_nested_bodies(
+    statement: Node<'_>,
+    visit: &mut impl FnMut() -> bool,
+) -> Result<(), DirectivePrologueFailure> {
+    if !statement.has_error() {
+        return Ok(());
+    }
+    let mut stack = vec![(statement, children_iter(statement), statement.child_count())];
+    while let Some((node, children, remaining)) = stack.last_mut() {
+        if *remaining == 0 {
+            stack.pop();
+            continue;
+        }
+        if !visit() {
+            return Err(DirectivePrologueFailure::Stopped);
+        }
+        let child = children.next().expect("child exists");
+        *remaining -= 1;
+        if child.is_error() || child.is_missing() {
+            return Err(DirectivePrologueFailure::Invalid);
+        }
+        let nested_body = child.kind() == "class_body"
+            || child.kind() == "statement_block"
+                && is_function_like(node.kind())
+                && node.child_by_field_name("body") == Some(child);
+        if !nested_body && child.has_error() {
+            stack.push((child, children_iter(child), child.child_count()));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +229,23 @@ pub struct JsTsImportBinding {
 /// The compatibility methods retain CommonJS last-declaration-wins behavior;
 /// provenance lookups expose the source-position-sensitive binding events so
 /// callers can fail closed instead of selecting an unrelated declaration.
+// Derived memo only: initialization does not change binder identity.
+#[derive(Clone, Debug, Default)]
+struct TypeSpaceMemo(Arc<OnceLock<TypeSpaceNames>>);
+impl PartialEq for TypeSpaceMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for TypeSpaceMemo {}
+#[derive(Debug, Default)]
+struct TypeSpaceNames {
+    imports: HashMap<String, usize>,
+    shadows: HashSet<String>,
+    escaped: bool,
+    escaped_identifiers: Vec<usize>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JsTsImportBinder {
     /// Compatibility projection used by the existing graph builders. It
@@ -85,6 +258,59 @@ pub struct JsTsImportBinder {
     provenance_bindings: HashMap<String, Vec<JsTsImportBinding>>,
     truncated_names: HashSet<String>,
     lexical_bindings: Option<JsTsLexicalBindingIndex>,
+    type_space: TypeSpaceMemo,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for JsTsImportBinder {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::hash::{allocated_table_slot_bytes, vec_slot_bytes};
+        std::mem::size_of::<Self>()
+            + [&self.bindings, &self.provenance_bindings]
+                .into_iter()
+                .map(|map| {
+                    allocated_table_slot_bytes::<(String, Vec<JsTsImportBinding>)>(map.capacity())
+                        + map
+                            .iter()
+                            .map(|(name, bindings)| {
+                                name.retained_bytes()
+                                    + vec_slot_bytes(bindings)
+                                    + bindings
+                                        .iter()
+                                        .map(|binding| {
+                                            binding.local_name.retained_bytes()
+                                                + binding.binding.retained_bytes()
+                                        })
+                                        .sum::<usize>()
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+            + allocated_table_slot_bytes::<String>(self.truncated_names.capacity())
+            + self
+                .truncated_names
+                .iter()
+                .map(|name| name.retained_bytes())
+                .sum::<usize>()
+            + self
+                .lexical_bindings
+                .as_ref()
+                .map_or(0, |bindings| bindings.retained_bytes())
+            + self.type_space.0.get().map_or(0, |names| {
+                allocated_table_slot_bytes::<(String, usize)>(names.imports.capacity())
+                    + names
+                        .imports
+                        .keys()
+                        .map(|name| name.capacity())
+                        .sum::<usize>()
+                    + allocated_table_slot_bytes::<String>(names.shadows.capacity())
+                    + names
+                        .shadows
+                        .iter()
+                        .map(|name| name.capacity())
+                        .sum::<usize>()
+                    + names.escaped_identifiers.capacity() * std::mem::size_of::<usize>()
+            })
+    }
 }
 
 impl JsTsImportBinder {
@@ -94,7 +320,85 @@ impl JsTsImportBinder {
             provenance_bindings: HashMap::default(),
             truncated_names: HashSet::default(),
             lexical_bindings: None,
+            type_space: TypeSpaceMemo::default(),
         }
+    }
+
+    /// A file-wide conservative type-space proof, derived once per binder.
+    pub fn unique_type_import(&self, root: Node<'_>, source: &str, name: &str) -> bool {
+        let names = self.type_space_names(root, source);
+        !names.escaped && names.imports.get(name) == Some(&1) && !names.shadows.contains(name)
+    }
+
+    /// Any escaped identifier in the function, including nested closures,
+    /// invalidates lexical name comparisons that do not decode escapes.
+    pub fn function_has_escaped_identifier(
+        &self,
+        root: Node<'_>,
+        source: &str,
+        function: Node<'_>,
+    ) -> bool {
+        let positions = &self.type_space_names(root, source).escaped_identifiers;
+        let index = positions.partition_point(|position| *position < function.start_byte());
+        positions
+            .get(index)
+            .is_some_and(|position| *position < function.end_byte())
+    }
+
+    fn type_space_names(&self, root: Node<'_>, source: &str) -> &TypeSpaceNames {
+        self.type_space.0.get_or_init(|| {
+            let mut names = TypeSpaceNames::default();
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                if (node.kind().ends_with("identifier")
+                    || node.kind() == "shorthand_property_identifier_pattern")
+                    && slice(node, source).contains('\\')
+                {
+                    names.escaped_identifiers.push(node.start_byte());
+                }
+                let shadow = match node.kind() {
+                    "import_specifier" => {
+                        if let Some(local) = node
+                            .child_by_field_name("alias")
+                            .or_else(|| node.child_by_field_name("name"))
+                        {
+                            names.escaped |= slice(local, source).contains('\\');
+                            *names
+                                .imports
+                                .entry(slice(local, source).to_owned())
+                                .or_default() += 1;
+                        }
+                        None
+                    }
+                    "class_declaration"
+                    | "class"
+                    | "abstract_class_declaration"
+                    | "interface_declaration"
+                    | "type_alias_declaration"
+                    | "enum_declaration"
+                    | "internal_module"
+                    | "module"
+                    | "type_parameter" => node.child_by_field_name("name"),
+                    "namespace_import" => node.named_child(0),
+                    "import_alias" | "import_require_clause" => node.named_child(0),
+                    "import_clause" => {
+                        let mut cursor = node.walk();
+                        node.named_children(&mut cursor)
+                            .find(|child| child.kind() == "identifier")
+                    }
+                    _ => None,
+                };
+                if let Some(shadow) = shadow {
+                    names.escaped |= slice(shadow, source).contains('\\');
+                    names.shadows.insert(slice(shadow, source).to_owned());
+                }
+                let mut cursor = node.walk();
+                stack.extend(node.named_children(&mut cursor));
+            }
+            names.escaped_identifiers.sort_unstable();
+            names.escaped_identifiers.dedup();
+            names
+        })
     }
 
     /// Rebuild the import binder from the canonical source publication.
@@ -259,6 +563,7 @@ impl JsTsImportBinder {
             }
         }
         self.lexical_bindings = Some(lexical_bindings);
+        self.type_space = TypeSpaceMemo::default();
         self
     }
     /// This binder's own lexical binding index, when it was built with one.
@@ -436,6 +741,17 @@ impl JsTsImportBinder {
             })
     }
 
+    /// All source binding events for one local name, including superseded events.
+    pub fn binding_records_for<'a>(
+        &'a self,
+        local_name: &str,
+    ) -> impl Iterator<Item = &'a JsTsImportBinding> + 'a {
+        self.provenance_bindings
+            .get(local_name)
+            .into_iter()
+            .flatten()
+    }
+
     pub fn has_binding_records(&self, local_name: &str) -> bool {
         self.provenance_bindings
             .get(local_name)
@@ -458,6 +774,9 @@ impl JsTsImportBinder {
         byte: usize,
         lexical_bindings: &JsTsLexicalBindingIndex,
     ) -> JsTsImportBindingResolution<'_> {
+        if lexical_bindings.may_have_undecodable_binding_at(local_name, byte) {
+            return JsTsImportBindingResolution::Incomplete;
+        }
         let Some(events) = self.provenance_bindings.get(local_name) else {
             return JsTsImportBindingResolution::Unresolved;
         };
@@ -586,7 +905,7 @@ pub enum JsTsImportBindingResolution<'a> {
 }
 
 /// Semantic environments with the same AST owner are still distinct bindings.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) enum JsTsBindingEnvironment {
     NamedExpressionSelf,
     FunctionParameters,
@@ -594,7 +913,7 @@ pub(crate) enum JsTsBindingEnvironment {
     Ordinary,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct JsTsLexicalBindingScope {
     // These are the syntactic OWNER, not the reference visibility interval.
     pub(crate) start_byte: usize,
@@ -657,15 +976,76 @@ impl JsTsLexicalBindingScope {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JsTsLexicalBindingIndex {
     scopes_by_name: HashMap<String, Vec<JsTsBindingScopeState>>,
+    undecodable_scopes: Vec<JsTsBindingScopeState>,
+    undecodable_writes: Vec<usize>,
     binding_ranges_by_name: HashMap<String, Vec<(JsTsLexicalBindingScope, Range)>>,
     binding_state_by_id: HashMap<usize, JsTsBindingScopeState>,
     incomplete_parameter_patterns: bool,
+    require_may_rebind: bool,
+    function_declaration_names: HashSet<String>,
     /// Byte offsets of assignment targets, keyed by the assigned name. An
     /// assignment site whose name resolves to the program scope rebinds the
     /// program-level callable, so calls through that name stay ambiguous.
     assignments_by_name: HashMap<String, Vec<usize>>,
     /// Proven aliases of runtime-global roots, indexed by lexical scope.
     global_aliases: HashMap<String, Vec<(JsTsLexicalBindingScope, Range, String)>>,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for JsTsLexicalBindingIndex {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::hash::{allocated_table_slot_bytes, vec_slot_bytes};
+        std::mem::size_of::<Self>()
+            + vec_slot_bytes(&self.undecodable_scopes)
+            + vec_slot_bytes(&self.undecodable_writes)
+            + allocated_table_slot_bytes::<String>(self.function_declaration_names.capacity())
+            + self
+                .function_declaration_names
+                .iter()
+                .map(|name| name.retained_bytes())
+                .sum::<usize>()
+            + allocated_table_slot_bytes::<(String, Vec<JsTsBindingScopeState>)>(
+                self.scopes_by_name.capacity(),
+            )
+            + self
+                .scopes_by_name
+                .iter()
+                .map(|(name, values)| name.retained_bytes() + vec_slot_bytes(values))
+                .sum::<usize>()
+            + allocated_table_slot_bytes::<(String, Vec<(JsTsLexicalBindingScope, Range)>)>(
+                self.binding_ranges_by_name.capacity(),
+            )
+            + self
+                .binding_ranges_by_name
+                .iter()
+                .map(|(name, values)| name.retained_bytes() + vec_slot_bytes(values))
+                .sum::<usize>()
+            + allocated_table_slot_bytes::<(usize, JsTsBindingScopeState)>(
+                self.binding_state_by_id.capacity(),
+            )
+            + allocated_table_slot_bytes::<(String, Vec<usize>)>(
+                self.assignments_by_name.capacity(),
+            )
+            + self
+                .assignments_by_name
+                .iter()
+                .map(|(name, values)| name.retained_bytes() + vec_slot_bytes(values))
+                .sum::<usize>()
+            + allocated_table_slot_bytes::<(String, Vec<(JsTsLexicalBindingScope, Range, String)>)>(
+                self.global_aliases.capacity(),
+            )
+            + self
+                .global_aliases
+                .iter()
+                .map(|(name, values)| {
+                    name.retained_bytes()
+                        + vec_slot_bytes(values)
+                        + values
+                            .iter()
+                            .map(|(_, _, target)| target.retained_bytes())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -870,15 +1250,20 @@ impl JsTsLexicalBindingIndex {
     ) -> (Self, bool) {
         let mut index = Self {
             scopes_by_name: HashMap::default(),
+            undecodable_scopes: Vec::new(),
+            undecodable_writes: Vec::new(),
             binding_ranges_by_name: HashMap::default(),
             binding_state_by_id: HashMap::default(),
             incomplete_parameter_patterns: false,
+            require_may_rebind: true,
+            function_declaration_names: HashSet::default(),
             assignments_by_name: HashMap::default(),
             global_aliases: HashMap::default(),
         };
         // Retain the scope from this walk. Resolve aliases after all bindings
         // are known so later declarations still shadow runtime globals.
         let mut pending_aliases = Vec::new();
+        let mut has_require_syntax = false;
         struct Frame<'tree> {
             node: Node<'tree>,
             parent_kind: Option<&'static str>,
@@ -907,6 +1292,16 @@ impl JsTsLexicalBindingIndex {
         {
             if !budget.visit() {
                 break;
+            }
+            has_require_syntax |= (node.kind() == "identifier" && slice(node, source) == "require")
+                || node.kind() == "import_require_clause";
+            if matches!(
+                node.kind(),
+                "function_declaration" | "generator_function_declaration"
+            ) && let Some(name) = node.child_by_field_name("name")
+                && let Some(name) = decoded_identifier(slice(name, source))
+            {
+                index.function_declaration_names.insert(name.into_owned());
             }
             let function_environments = is_function_like(node.kind()).then(|| {
                 let expressions = function_parameter_contains_expression(node, budget);
@@ -947,11 +1342,7 @@ impl JsTsLexicalBindingIndex {
                                 index.insert_binding(name, scope, import_node);
                             }
                         }
-                        for child_index in (0..import_node.named_child_count()).rev() {
-                            if let Some(child) = import_node.named_child(child_index) {
-                                import_stack.push(child);
-                            }
-                        }
+                        push_named_children_reversed(import_node, &mut import_stack);
                     }
                 }
                 "variable_declarator" => {
@@ -963,14 +1354,12 @@ impl JsTsLexicalBindingIndex {
                         }
                     {
                         index.insert_pattern(pattern, source, scope);
-                        if let Some(value) = node.child_by_field_name("value")
+                        if pattern.kind() == "identifier"
+                            && let Some(value) = node.child_by_field_name("value")
                             && let Some(target) = direct_runtime_global_alias(value, source)
                             && let Some((value_root, _)) = runtime_path(value, source)
                         {
-                            let binders = pattern_binder_identifiers(pattern);
-                            if binders.len() == 1 {
-                                pending_aliases.push((scope.scope, binders[0], value_root, target));
-                            }
+                            pending_aliases.push((scope.scope, pattern, value_root, target));
                         }
                     }
                 }
@@ -1111,13 +1500,12 @@ impl JsTsLexicalBindingIndex {
             if !budget.visit() {
                 break;
             }
-            if index
-                .binding_scope_at(slice(value_root, source), value_root.start_byte())
-                .is_some()
-            {
+            if index.is_bound_at(slice(value_root, source), value_root.start_byte()) {
                 continue;
             }
-            let name = slice(binder, source);
+            let Some(name) = decoded_identifier(slice(binder, source)) else {
+                continue;
+            };
             if !name.is_empty() && index.binding_scope_for_binder(binder) == Some(scope) {
                 index
                     .global_aliases
@@ -1127,16 +1515,51 @@ impl JsTsLexicalBindingIndex {
             }
         }
         let complete = !budget.nodes.exhausted() && !index.incomplete_parameter_patterns;
+        index.require_may_rebind = !complete
+            || root.has_error()
+            || !has_require_syntax
+            || implicit_require_may_rebind(root, source, &index, budget);
+        let complete = !budget.nodes.exhausted() && !index.incomplete_parameter_patterns;
         (index, complete)
+    }
+
+    /// Whether the implicit CommonJS loader can be rebound or observed dynamically.
+    pub fn implicit_require_may_rebind(&self) -> bool {
+        self.require_may_rebind
     }
 
     pub fn is_bound_at(&self, name: &str, byte: usize) -> bool {
         self.binding_scope_at(name, byte).is_some()
+            || self.may_have_undecodable_binding_at(name, byte)
+    }
+
+    /// An invalid spelling or an undecodable binder prevents proving a name unbound.
+    pub fn may_have_undecodable_binding_at(&self, name: &str, byte: usize) -> bool {
+        decoded_identifier(name).is_none()
+            || self
+                .undecodable_scopes
+                .iter()
+                .any(|state| state.visibility_start <= byte && byte < state.visibility_end)
+    }
+
+    /// Whether every possible write to this binding has a decodable name.
+    pub fn binding_write_sites_complete_at(&self, name: &str, byte: usize) -> bool {
+        if self.may_have_undecodable_binding_at(name, byte) {
+            return false;
+        }
+        let Some(scope) = self.binding_scope_at(name, byte) else {
+            return self.undecodable_writes.is_empty();
+        };
+        !self
+            .undecodable_writes
+            .iter()
+            .any(|site| scope.contains(*site))
     }
 
     fn binding_state_at(&self, name: &str, byte: usize) -> Option<JsTsBindingScopeState> {
+        let name = decoded_identifier(name)?;
         self.scopes_by_name
-            .get(name)?
+            .get(name.as_ref())?
             .iter()
             .copied()
             .filter(|state| state.visibility_start <= byte && byte < state.visibility_end)
@@ -1186,8 +1609,11 @@ impl JsTsLexicalBindingIndex {
         name: &str,
         scope: JsTsLexicalBindingScope,
     ) -> Vec<Range> {
+        let Some(name) = decoded_identifier(name) else {
+            return Vec::new();
+        };
         self.binding_ranges_by_name
-            .get(name)
+            .get(name.as_ref())
             .into_iter()
             .flatten()
             .filter_map(|(candidate, range)| (*candidate == scope).then_some(*range))
@@ -1217,7 +1643,8 @@ impl JsTsLexicalBindingIndex {
         let Some(scope) = self.binding_scope_at(name, receiver.start_byte()) else {
             // A body-only declaration is not visible in a default initializer.
             // Do not promote an otherwise unbound header write to a declaration.
-            return self.scopes_by_name.get(name).and_then(|states| {
+            let name = decoded_identifier(name)?;
+            return self.scopes_by_name.get(name.as_ref()).and_then(|states| {
                 states
                     .iter()
                     .any(|state| {
@@ -1276,21 +1703,35 @@ impl JsTsLexicalBindingIndex {
         Some(established.unwrap_or(JsTsReceiverDeclarationKind::PlainLocal))
     }
 
+    /// `root` may be a clone of the tree this index was built from. Tree clones
+    /// keep source ranges but allocate fresh node identities, so the program
+    /// scope is matched by its source range and environment, not `node_id`.
     pub fn is_program_binding_at(&self, name: &str, byte: usize, root: Node<'_>) -> bool {
-        self.binding_state_at(name, byte)
-            .is_some_and(|state| state.is_program && state.scope == node_scope(root))
+        let root_scope = node_scope(root);
+        self.binding_state_at(name, byte).is_some_and(|state| {
+            state.is_program
+                && state.scope.start_byte == root_scope.start_byte
+                && state.scope.end_byte == root_scope.end_byte
+                && state.scope.environment == root_scope.environment
+        })
     }
 
     /// Whether an assignment somewhere in the program rebinds `name` at the
     /// program scope: at the assignment site, `name` resolves to the program
     /// binding, not to a local shadow.
     pub fn is_program_binding_reassigned(&self, name: &str, root: Node<'_>) -> bool {
+        if !self.undecodable_writes.is_empty() {
+            return true;
+        }
+        let Some(name) = decoded_identifier(name) else {
+            return true;
+        };
         self.assignments_by_name
-            .get(name)
+            .get(name.as_ref())
             .is_some_and(|assignments| {
                 assignments
                     .iter()
-                    .any(|byte| self.is_program_binding_at(name, *byte, root))
+                    .any(|byte| self.is_program_binding_at(name.as_ref(), *byte, root))
             })
     }
 
@@ -1298,6 +1739,9 @@ impl JsTsLexicalBindingIndex {
     /// `name` at `byte`. A same-spelled assignment in a nested shadowing scope
     /// does not mutate this binding.
     pub fn is_binding_reassigned_at(&self, name: &str, byte: usize) -> bool {
+        if !self.binding_write_sites_complete_at(name, byte) {
+            return true;
+        }
         let Some(scope) = self.binding_scope_at(name, byte) else {
             return false;
         };
@@ -1320,6 +1764,9 @@ impl JsTsLexicalBindingIndex {
     /// Whether an assignment or update rebinds the active lexical binding of
     /// `name` before its use at `byte`.
     pub fn is_binding_reassigned_before_at(&self, name: &str, byte: usize) -> bool {
+        if !self.binding_write_sites_complete_at(name, byte) {
+            return true;
+        }
         let Some(scope) = self.binding_scope_at(name, byte) else {
             return false;
         };
@@ -1333,7 +1780,7 @@ impl JsTsLexicalBindingIndex {
         scope: JsTsLexicalBindingScope,
     ) -> impl Iterator<Item = usize> + 'a {
         self.assignments_by_name
-            .get(name)
+            .get(decoded_identifier(name).as_deref().unwrap_or(name))
             .into_iter()
             .flatten()
             .copied()
@@ -1345,6 +1792,11 @@ impl JsTsLexicalBindingIndex {
     /// from `process`, `globalThis`, or `global` is accepted, and reassigned
     /// aliases are rejected.
     fn runtime_global_alias_at(&self, name: &str, byte: usize) -> Option<&str> {
+        let name = decoded_identifier(name)?;
+        let name = name.as_ref();
+        if self.may_have_undecodable_binding_at(name, byte) {
+            return None;
+        }
         let scope = self.binding_scope_at(name, byte)?;
         if !scope.is_complete() || self.is_binding_reassigned_at(name, byte) {
             return None;
@@ -1367,13 +1819,16 @@ impl JsTsLexicalBindingIndex {
     }
 
     fn record_assignment_targets(&mut self, target: Node<'_>, source: &str) {
-        for binder in pattern_binder_identifiers(target) {
+        for binder in write_target_binder_identifiers(target) {
             let name = slice(binder, source);
-            if !name.is_empty() {
-                self.assignments_by_name
-                    .entry(name.to_string())
+            match decoded_identifier(name) {
+                Some(name) if !name.is_empty() => self
+                    .assignments_by_name
+                    .entry(name.into_owned())
                     .or_default()
-                    .push(binder.start_byte());
+                    .push(binder.start_byte()),
+                None => self.undecodable_writes.push(binder.start_byte()),
+                _ => {}
             }
         }
     }
@@ -1403,7 +1858,11 @@ impl JsTsLexicalBindingIndex {
     }
 
     fn insert_binding(&mut self, name: &str, state: JsTsBindingScopeState, binder: Node<'_>) {
-        self.insert(name, state);
+        let Some(name) = decoded_identifier(name) else {
+            self.undecodable_scopes.push(state);
+            return;
+        };
+        self.insert(name.as_ref(), state);
         let range = Range {
             start_byte: binder.start_byte(),
             end_byte: binder.end_byte(),
@@ -1419,9 +1878,24 @@ impl JsTsLexicalBindingIndex {
     }
 
     fn insert(&mut self, name: &str, state: JsTsBindingScopeState) {
-        let scopes = self.scopes_by_name.entry(name.to_string()).or_default();
-        scopes.push(state);
+        if let Some(name) = decoded_identifier(name) {
+            self.scopes_by_name
+                .entry(name.into_owned())
+                .or_default()
+                .push(state);
+        } else {
+            self.undecodable_scopes.push(state);
+        }
     }
+}
+
+/// Whether a grammar node kind names a binding in JavaScript or TypeScript.
+/// `undefined` is an ordinary binding name there (a formal parameter, a
+/// `var`/`let`/`const` declarator, or a catch parameter may be spelled
+/// `undefined`), but tree-sitter parses that token as its own `undefined`
+/// node kind instead of `identifier`.
+pub fn is_js_ts_binding_name_kind(kind: &str) -> bool {
+    matches!(kind, "identifier" | "undefined")
 }
 
 /// FunctionDeclarationInstantiation's ContainsExpression on binding syntax.
@@ -1449,8 +1923,9 @@ fn function_parameter_contains_expression(
             continue;
         }
         match node.kind() {
-            "identifier" | "type_identifier" | "shorthand_property_identifier_pattern" | "this" => {
-            }
+            // A binder leaf proves nothing about default expressions.
+            kind if is_js_ts_binding_name_kind(kind) => {}
+            "type_identifier" | "shorthand_property_identifier_pattern" | "this" => {}
             "required_parameter" | "optional_parameter" => {
                 contains |= node.child_by_field_name("value").is_some();
                 stack.push(
@@ -1478,17 +1953,102 @@ fn function_parameter_contains_expression(
     Some(contains)
 }
 
+/// Whether `focus`, a read of `name`, eagerly reads an enclosing `let`,
+/// `const` or parameter binder before that binder is initialized:
+/// `const x: T = x`, `function f(x: T = x)`, `const { a = a } = v`. Such a
+/// read is in TDZ, and the uninitialized binding still shadows any outer one,
+/// so callers must not answer the declared or an outer type. A `var` is
+/// hoisted rather than in TDZ, and a redeclaration (`var x: T = x` after an
+/// earlier `var x`) reads the initialized binding, so `var` declarators are
+/// left to the caller's lexical lookup.
+///
+/// A declaration's initializer runs before any of its binders exist. Inside
+/// the pattern, elements initialize left to right and each element's default
+/// or computed key runs before its own binders, so in `const { a, b = a } = v`
+/// the `a` in `b`'s default is initialized while in `const { a = b, b } = v`
+/// the `b` is not.
+///
+/// The walk stops at the read's innermost binding scope. A read under a
+/// function-like node is deferred until a call, after initialization. A
+/// block inside an initializer (a class `static { ... }` block) may declare
+/// the name again, so the caller's lexical lookup decides from there; an
+/// eager static-block read of the enclosing binder is not refused here.
+pub fn reads_uninitialized_enclosing_binder(focus: Node<'_>, source: &str, name: &str) -> bool {
+    let names = |binder: &Node<'_>| source.get(binder.byte_range()).map(str::trim) == Some(name);
+    // The innermost pattern element or declaration whose evaluation contains
+    // the read: its default or computed key runs before its own binders.
+    let mut element = None;
+    let mut ancestor = focus.parent();
+    while let Some(node) = ancestor {
+        if is_function_like(node.kind()) || crate::scope_source::is_core_binding_scope(node) {
+            return false;
+        }
+        let is_declaration = matches!(
+            node.kind(),
+            "variable_declarator"
+                | "required_parameter"
+                | "optional_parameter"
+                | "formal_parameter"
+        );
+        if is_declaration
+            || matches!(
+                node.kind(),
+                "assignment_pattern" | "object_assignment_pattern" | "pair_pattern"
+            )
+        {
+            element.get_or_insert(node);
+        }
+        if is_declaration
+            && let Some(pattern) = node
+                .child_by_field_name("pattern")
+                .or_else(|| node.child_by_field_name("name"))
+            && let Some(binder) = pattern_binder_identifiers(pattern).into_iter().find(names)
+        {
+            // A selected binder is the declaration site, not a read; `var`
+            // is hoisted or redeclared.
+            if binder.id() == focus.id()
+                || node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "variable_declaration")
+            {
+                return false;
+            }
+            // Outside the pattern (in the initializer) the read runs before
+            // every binder of the declaration.
+            let in_pattern = pattern.start_byte() <= focus.start_byte()
+                && focus.end_byte() <= pattern.end_byte();
+            let element = if in_pattern {
+                element.unwrap_or(node)
+            } else {
+                node
+            };
+            return binder.end_byte() > element.start_byte();
+        }
+        ancestor = node.parent();
+    }
+    false
+}
+
 /// Collects the binder identifier nodes of a binding pattern in source order:
 /// plain identifiers, object/array destructuring (including renamed
 /// `pair_pattern` values, defaults, and rest binders), and parameter wrappers.
 pub fn pattern_binder_identifiers(pattern: Node<'_>) -> Vec<Node<'_>> {
+    pattern_binder_identifiers_with(pattern, &mut || true).expect("unbounded binder walk")
+}
+
+fn pattern_binder_identifiers_with<'tree>(
+    pattern: Node<'tree>,
+    visit: &mut impl FnMut() -> bool,
+) -> Option<Vec<Node<'tree>>> {
     let mut binders = Vec::new();
     let mut stack = vec![pattern];
     while let Some(node) = stack.pop() {
+        if !visit() {
+            return None;
+        }
         match node.kind() {
-            "identifier" | "type_identifier" | "shorthand_property_identifier_pattern" => {
-                binders.push(node)
-            }
+            kind if is_js_ts_binding_name_kind(kind) => binders.push(node),
+            "type_identifier" | "shorthand_property_identifier_pattern" => binders.push(node),
             "required_parameter" | "optional_parameter" => {
                 if let Some(pattern) = node
                     .child_by_field_name("pattern")
@@ -1515,7 +2075,422 @@ pub fn pattern_binder_identifiers(pattern: Node<'_>) -> Vec<Node<'_>> {
             _ => {}
         }
     }
-    binders
+    Some(binders)
+}
+
+pub fn decoded_identifier(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if !raw.contains('\\') {
+        return Some(std::borrow::Cow::Borrowed(raw));
+    }
+    let name = String::from_utf16(&decode_js_escaped_text(raw, JsEscapeMode::Identifier)?).ok()?;
+    let mut chars = name.chars();
+    let start = icu_properties::CodePointSetData::new::<icu_properties::props::IdStart>();
+    let part = icu_properties::CodePointSetData::new::<icu_properties::props::IdContinue>();
+    if !chars
+        .next()
+        .is_some_and(|c| matches!(c, '$' | '_') || start.contains(c))
+        || !chars.all(|c| matches!(c, '$' | '_' | '\u{200c}' | '\u{200d}') || part.contains(c))
+    {
+        return None;
+    }
+    if matches!(
+        name.as_str(),
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "enum"
+            // Script-or-module mode is unavailable to the index, so escaped
+            // context-dependent reserved spellings must remain gaps.
+            | "await" | "yield" | "let" | "static" | "implements" | "interface"
+            | "package" | "private" | "protected" | "public"
+    ) {
+        return None;
+    }
+    Some(std::borrow::Cow::Owned(name))
+}
+
+/// A file-wide, conservative certificate for the implicit CommonJS loader.
+/// Bindings or writes to wrapper names, any `arguments` identifier, `eval`,
+/// escapes, `with`, malformed syntax and budget refusal withhold the proof.
+fn implicit_require_may_rebind(
+    root: Node<'_>,
+    source: &str,
+    lexical: &JsTsLexicalBindingIndex,
+    budget: &mut JsTsRuntimeTraversalBudget,
+) -> bool {
+    let mut stack = vec![(root, None)];
+    while let Some((node, field)) = stack.pop() {
+        if !budget.visit()
+            || node.is_error()
+            || node.is_missing()
+            || node.kind() == "with_statement"
+        {
+            return true;
+        }
+        if node.kind().ends_with("identifier") || node.kind().ends_with("identifier_pattern") {
+            let raw = slice(node, source);
+            let Some(decoded) = decoded_identifier(raw) else {
+                return true;
+            };
+            if raw != decoded.as_ref() {
+                return true;
+            }
+            if node.kind() == "identifier" && decoded == "eval" {
+                return true;
+            }
+            if decoded == "arguments"
+                && matches!(
+                    node.kind(),
+                    "identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                        | "type_identifier"
+                )
+            {
+                return true;
+            }
+            if matches!(
+                decoded.as_ref(),
+                "require" | "exports" | "module" | "__filename" | "__dirname" | "arguments"
+            ) {
+                let Some(parent) = node.parent() else {
+                    return true;
+                };
+                if parent.is_error()
+                    || parent.is_missing()
+                    || matches!(
+                        field,
+                        Some("name" | "alias" | "pattern" | "parameter" | "label")
+                    )
+                    || (field == Some("left")
+                        && matches!(
+                            parent.kind(),
+                            "assignment_expression"
+                                | "augmented_assignment_expression"
+                                | "for_in_statement"
+                                | "for_of_statement"
+                        ))
+                    || (field == Some("argument") && parent.kind() == "update_expression")
+                    || node.kind().ends_with("_pattern")
+                    || parent.kind().ends_with("_pattern")
+                    || parent.kind() == "formal_parameters"
+                    || (parent.kind() == "variable_declarator" && field != Some("value"))
+                    || lexical.binding_scope_for_binder(node).is_some()
+                    || is_declaration_identifier(node)
+                {
+                    return true;
+                }
+                // Fields have grammar-defined roles. Unfielded identifiers are
+                // accepted only in expression containers that cannot bind them.
+                match field {
+                    Some(
+                        "object" | "function" | "property" | "value" | "left" | "right"
+                        | "argument" | "index" | "condition" | "consequence" | "alternative"
+                        | "key" | "initializer" | "increment" | "constructor" | "module" | "type"
+                        | "source" | "body",
+                    ) => {}
+                    None if matches!(
+                        parent.kind(),
+                        "arguments"
+                            | "return_statement"
+                            | "expression_statement"
+                            | "parenthesized_expression"
+                            | "array"
+                            | "sequence_expression"
+                            | "template_substitution"
+                            | "object"
+                    ) => {}
+                    _ => return true,
+                }
+            }
+        }
+        let target = match node.kind() {
+            "assignment_expression"
+            | "augmented_assignment_expression"
+            | "for_in_statement"
+            | "for_of_statement" => node.child_by_field_name("left"),
+            "update_expression" => node.child_by_field_name("argument"),
+            _ => None,
+        };
+        if let Some(target) = target {
+            let Some(binders) =
+                write_target_binder_identifiers_with(target, &mut || budget.visit())
+            else {
+                return true;
+            };
+            if binders.into_iter().any(|binder| {
+                matches!(
+                    slice(binder, source),
+                    "require" | "exports" | "module" | "__filename" | "__dirname" | "arguments"
+                )
+            }) {
+                return true;
+            }
+        }
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.is_named() {
+                    stack.push((child, cursor.field_name()));
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Bound per-call shape inspection to avoid quadratic repeated work.
+const MAX_COMMONJS_BINDING_SHAPE: usize = 64;
+
+/// Exact means that if the call invokes anything, it invokes this member.
+/// The proof certifies the wrapper's `require` identifier retains its original
+/// function and assumes standard module loading. `module.require`,
+/// `require.cache`, `Module._load`, `jest.mock` and loader hooks are outside
+/// this boundary, as with static and other language imports.
+///
+/// Only a direct, single-declarator program statement with a simple binding
+/// and a direct `require` initializer is admitted. Wrapper bindings, other
+/// declarations and same-named functions are refused. Remaining bindings start
+/// in the TDZ or as undefined, so a pre-initialization read throws before a
+/// call; a deferred use therefore needs no ordering proof. This admission and
+/// the unique-declaration rule are precision rules.
+pub fn exact_commonjs_binding(
+    root: Node<'_>,
+    source: &str,
+    lexical: &JsTsLexicalBindingIndex,
+    binder: Node<'_>,
+    use_site: Node<'_>,
+) -> bool {
+    if lexical.implicit_require_may_rebind() {
+        return false;
+    }
+    let name = slice(binder, source);
+    let ranges = lexical.binding_identifier_ranges_for_binder(name, binder);
+    if ranges.len() != 1
+        || lexical.function_declaration_names.contains(name)
+        || !lexical.is_program_binding_at(name, binder.start_byte(), root)
+    {
+        return false;
+    }
+    let mut decl = binder;
+    while decl.kind() != "variable_declarator" {
+        let Some(parent) = decl.parent() else {
+            return false;
+        };
+        decl = parent;
+    }
+    let Some(pattern) = decl.child_by_field_name("name") else {
+        return false;
+    };
+    let pattern_is_simple = match pattern.kind() {
+        "identifier" => true,
+        "object_pattern" => {
+            if pattern.named_child_count() > MAX_COMMONJS_BINDING_SHAPE {
+                return false;
+            }
+            let mut cursor = pattern.walk();
+            pattern
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra())
+                .all(|entry| match entry.kind() {
+                    "shorthand_property_identifier_pattern" => true,
+                    "pair_pattern" => {
+                        entry
+                            .child_by_field_name("key")
+                            .is_some_and(|key| key.kind() == "property_identifier")
+                            && entry
+                                .child_by_field_name("value")
+                                .is_some_and(|value| value.kind() == "identifier")
+                    }
+                    _ => false,
+                })
+        }
+        _ => false,
+    };
+    if !pattern_is_simple {
+        return false;
+    }
+    let Some(mut initializer) = decl.child_by_field_name("value") else {
+        return false;
+    };
+    let mut member_depth = 0;
+    while initializer.kind() == "member_expression" {
+        member_depth += 1;
+        if member_depth > MAX_COMMONJS_BINDING_SHAPE
+            || initializer.named_child_count() > MAX_COMMONJS_BINDING_SHAPE
+        {
+            return false;
+        }
+        let mut cursor = initializer.walk();
+        if initializer
+            .children(&mut cursor)
+            .any(|child| child.kind() == "optional_chain")
+            || initializer
+                .child_by_field_name("property")
+                .is_none_or(|property| property.kind() != "property_identifier")
+        {
+            return false;
+        }
+        let Some(object) = initializer.child_by_field_name("object") else {
+            return false;
+        };
+        initializer = object;
+    }
+    if initializer.named_child_count() > MAX_COMMONJS_BINDING_SHAPE {
+        return false;
+    }
+    let mut cursor = initializer.walk();
+    if initializer
+        .children(&mut cursor)
+        .any(|child| matches!(child.kind(), "optional_chain" | "type_arguments"))
+    {
+        return false;
+    }
+    let Some(callee) = initializer.child_by_field_name("function") else {
+        return false;
+    };
+    let Some(arguments) = initializer.child_by_field_name("arguments") else {
+        return false;
+    };
+    if arguments.named_child_count() > MAX_COMMONJS_BINDING_SHAPE {
+        return false;
+    }
+    let mut cursor = arguments.walk();
+    let mut arguments = arguments
+        .named_children(&mut cursor)
+        .filter(|child| !child.is_extra());
+    if !arguments
+        .next()
+        .is_some_and(|argument| argument.kind() == "string")
+        || arguments.next().is_some()
+    {
+        return false;
+    }
+    if require_call_module_specifier(initializer, source).is_none()
+        || lexical.is_bound_at("require", callee.start_byte())
+    {
+        return false;
+    }
+    let Some(statement) = decl.parent() else {
+        return false;
+    };
+    if !matches!(
+        statement.kind(),
+        "lexical_declaration" | "variable_declaration"
+    ) || statement.parent() != Some(root)
+    {
+        return false;
+    }
+    if statement.named_child_count() > MAX_COMMONJS_BINDING_SHAPE {
+        return false;
+    }
+    let mut cursor = statement.walk();
+    if statement
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "variable_declarator")
+        .count()
+        != 1
+    {
+        return false;
+    }
+    if use_site.start_byte() >= statement.end_byte() {
+        return true;
+    }
+    let mut current = use_site;
+    while let Some(parent) = current.parent() {
+        if is_function_like(parent.kind())
+            || matches!(
+                parent.kind(),
+                "class_body"
+                    | "class_static_block"
+                    | "field_definition"
+                    | "public_field_definition"
+            )
+        {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Collect identifier binders written by an assignment target, including wrapped
+/// targets nested in destructuring patterns. Member writes are not bindings.
+pub fn write_target_binder_identifiers(target: Node<'_>) -> Vec<Node<'_>> {
+    write_target_binder_identifiers_with(target, &mut || true).expect("unbounded write-target walk")
+}
+
+fn write_target_binder_identifiers_with<'tree>(
+    target: Node<'tree>,
+    visit: &mut impl FnMut() -> bool,
+) -> Option<Vec<Node<'tree>>> {
+    let mut binders = Vec::new();
+    let mut stack = vec![target];
+    while let Some(node) = stack.pop() {
+        if !visit() {
+            return None;
+        }
+        match node.kind() {
+            "as_expression" | "satisfies_expression" | "type_assertion" | "non_null_expression" => {
+                stack.extend(ts_type_wrapper_operand(node));
+            }
+            "parenthesized_expression" => {
+                let mut cursor = node.walk();
+                stack.extend(
+                    node.named_children(&mut cursor)
+                        .find(|child| !child.is_extra()),
+                );
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                stack.extend(node.child_by_field_name("left"));
+            }
+            "pair_pattern" | "pair" => stack.extend(node.child_by_field_name("value")),
+            "object_pattern" | "array_pattern" | "rest_pattern" | "spread_element" | "array"
+            | "object" => {
+                let mut cursor = node.walk();
+                let children: Vec<_> = node.named_children(&mut cursor).collect();
+                stack.extend(children.into_iter().rev());
+            }
+            _ => binders.extend(pattern_binder_identifiers_with(node, visit)?),
+        }
+    }
+    Some(binders)
 }
 
 /// Visit each direct parameter child in source order.
@@ -1580,11 +2555,7 @@ pub(crate) fn function_returns_parameter_shape<'tree>(
             }
             continue;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        push_named_children_reversed(node, &mut stack);
     }
     false
 }
@@ -1670,14 +2641,29 @@ pub fn js_ts_string_literal_code_units(node: Node<'_>, source: &str) -> Option<V
     {
         return None;
     }
-    let content = &raw[1..raw.len() - 1];
+    let mode = if template {
+        JsEscapeMode::Template
+    } else {
+        JsEscapeMode::String
+    };
+    decode_js_escaped_text(&raw[1..raw.len() - 1], mode)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsEscapeMode {
+    String,
+    Template,
+    Identifier,
+}
+
+fn decode_js_escaped_text(content: &str, mode: JsEscapeMode) -> Option<Vec<u16>> {
     let mut value = Vec::with_capacity(content.len());
     let mut chars = content.chars().peekable();
     let mut encoded = [0; 2];
     while let Some(character) = chars.next() {
         if character != '\\' {
             if matches!(character, '\r' | '\n') {
-                if !template {
+                if mode != JsEscapeMode::Template {
                     return None;
                 }
                 if character == '\r' {
@@ -1690,6 +2676,9 @@ pub fn js_ts_string_literal_code_units(node: Node<'_>, source: &str) -> Option<V
             continue;
         }
         let escape = chars.next()?;
+        if mode == JsEscapeMode::Identifier && escape != 'u' {
+            return None;
+        }
         match escape {
             'b' => value.push(0x0008),
             'f' => value.push(0x000c),
@@ -1704,7 +2693,7 @@ pub fn js_ts_string_literal_code_units(node: Node<'_>, source: &str) -> Option<V
             '0'..='7' => {
                 // Annex B legacy octal escapes exist in scripts, but not
                 // templates. A leading 4..7 permits only one more octal digit.
-                if template {
+                if mode == JsEscapeMode::Template {
                     if escape != '0' || chars.peek().is_some_and(char::is_ascii_digit) {
                         return None;
                     }
@@ -1722,7 +2711,7 @@ pub fn js_ts_string_literal_code_units(node: Node<'_>, source: &str) -> Option<V
                 }
                 value.push(octal);
             }
-            '8' | '9' if template => return None,
+            '8' | '9' if mode == JsEscapeMode::Template => return None,
             'x' => {
                 let high = chars.next()?.to_digit(16)?;
                 let low = chars.next()?.to_digit(16)?;
@@ -1756,7 +2745,11 @@ pub fn js_ts_string_literal_code_units(node: Node<'_>, source: &str) -> Option<V
                     }
                     code_point
                 };
-                if code_point <= 0xffff {
+                if mode == JsEscapeMode::Identifier {
+                    // Identifier escapes denote individual Unicode scalars;
+                    // adjacent surrogate escapes cannot combine as in strings.
+                    value.extend_from_slice(char::from_u32(code_point)?.encode_utf16(&mut encoded));
+                } else if code_point <= 0xffff {
                     value.push(code_point as u16);
                 } else {
                     value.extend_from_slice(char::from_u32(code_point)?.encode_utf16(&mut encoded));
@@ -2036,7 +3029,10 @@ pub fn static_runtime_keyed_access(
     let (root_name, resolution, segments) =
         normalized_runtime_path(bindings, root, segments, source)?;
     if root_name != "process"
-        || resolution == JsTsRuntimeRootResolution::LexicallyBound
+        || !matches!(
+            resolution,
+            JsTsRuntimeRootResolution::UnboundGlobal | JsTsRuntimeRootResolution::ProvenGlobalAlias
+        )
         || segments.len() != 2
     {
         return None;
@@ -2073,14 +3069,28 @@ fn runtime_path<'tree>(
     node: Node<'tree>,
     source: &str,
 ) -> Option<(Node<'tree>, Vec<JsTsRuntimePathSegment<'tree>>)> {
+    runtime_path_bounded(node, source, &mut 0, usize::MAX)
+}
+
+fn runtime_path_bounded<'tree>(
+    node: Node<'tree>,
+    source: &str,
+    visited: &mut usize,
+    limit: usize,
+) -> Option<(Node<'tree>, Vec<JsTsRuntimePathSegment<'tree>>)> {
     let mut current = transparent_runtime_node(node);
     let mut reverse = Vec::new();
     loop {
+        if *visited >= limit {
+            return None;
+        }
+        *visited += 1;
         current = transparent_runtime_node(current);
         if matches!(
             current.kind(),
             "identifier" | "shorthand_property_identifier_pattern"
-        ) {
+        ) || require_call_module_specifier(current, source).is_some()
+        {
             reverse.reverse();
             return Some((current, reverse));
         }
@@ -2255,6 +3265,8 @@ fn runtime_root_resolution_at(
         JsTsRuntimeRootResolution::ProvenGlobalAlias
     } else if bindings.binding_scope_at(name, root.start_byte()).is_some() {
         JsTsRuntimeRootResolution::LexicallyBound
+    } else if bindings.may_have_undecodable_binding_at(name, root.start_byte()) {
+        JsTsRuntimeRootResolution::Unknown
     } else {
         JsTsRuntimeRootResolution::UnboundGlobal
     }
@@ -2270,6 +3282,9 @@ fn normalized_runtime_path<'tree>(
     JsTsRuntimeRootResolution,
     Vec<JsTsRuntimePathSegment<'tree>>,
 )> {
+    if root.kind() != "identifier" && root.kind() != "shorthand_property_identifier_pattern" {
+        return None;
+    }
     let binding_name = slice(root, source).to_string();
     let resolution = runtime_root_resolution_at(bindings, root, source);
     let target = if resolution == JsTsRuntimeRootResolution::ProvenGlobalAlias {
@@ -2516,14 +3531,6 @@ pub enum JsTsModuleMemberMutation {
     Budget,
 }
 
-/// Which member of the module object one write-shaped target names.
-enum WrittenMember {
-    /// The target statically names this member.
-    Named(String),
-    /// The target's key is computed, so it can name any member.
-    Any,
-}
-
 /// Every write this file makes to the members a namespace, default, or
 /// `require` binding reads from `module`, and every escape that could let a
 /// writer this walk cannot see make one (#3406, #3427).
@@ -2559,6 +3566,65 @@ pub struct JsTsModuleMemberWrites {
     every_member: Option<JsTsModuleMemberMutation>,
     /// The first write to each member this file names statically.
     named: HashMap<String, Range>,
+    every_order: Option<ModuleRefusalOrder>,
+    named_order: HashMap<String, ModuleRefusalOrder>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ModuleRefusalOrder {
+    Always(JsTsModuleMemberMutation),
+    Statement(usize, JsTsModuleMemberMutation),
+}
+
+fn module_order_boundary(kind: &str) -> bool {
+    is_function_like(kind)
+        || matches!(
+            kind,
+            "class"
+                | "class_declaration"
+                | "class_body"
+                | "internal_module"
+                | "module"
+                | "namespace_declaration"
+        )
+}
+
+// A site in a deferred scope or loop has no safe program-statement order.
+fn module_statement_start(root: Node<'_>, byte: usize) -> Option<usize> {
+    let mut node = root.named_descendant_for_byte_range(byte, byte.saturating_add(1))?;
+    loop {
+        let kind = node.kind();
+        if module_order_boundary(kind)
+            || matches!(
+                kind,
+                "for_statement"
+                    | "for_in_statement"
+                    | "for_of_statement"
+                    | "while_statement"
+                    | "do_statement"
+            )
+        {
+            return None;
+        }
+        let parent = node.parent()?;
+        if parent.id() == root.id() {
+            return Some(node.start_byte());
+        }
+        node = parent;
+    }
+}
+
+fn join_module_refusal(slot: &mut Option<ModuleRefusalOrder>, next: ModuleRefusalOrder) {
+    match (*slot, next) {
+        (Some(ModuleRefusalOrder::Always(_)), _) => {}
+        (_, ModuleRefusalOrder::Always(_)) | (None, _) => *slot = Some(next),
+        (Some(ModuleRefusalOrder::Statement(old, _)), ModuleRefusalOrder::Statement(new, _))
+            if new < old =>
+        {
+            *slot = Some(next)
+        }
+        _ => {}
+    }
 }
 
 impl JsTsModuleMemberWrites {
@@ -2572,7 +3638,31 @@ impl JsTsModuleMemberWrites {
         lexical: &JsTsLexicalBindingIndex,
         imports: &JsTsImportBinder,
     ) -> Self {
-        module_member_writes(root, source, module, lexical, imports)
+        let document = module_mutation_facts::extract(root, source, lexical, imports);
+        module_mutation_facts::fold_base(&document, module).writes
+    }
+
+    /// Collect the stronger namespace-value escape census for nested calls.
+    pub fn collect_nested_with(
+        root: Node<'_>,
+        source: &str,
+        module: &str,
+        lexical: &JsTsLexicalBindingIndex,
+        imports: &JsTsImportBinder,
+    ) -> Self {
+        let document = module_mutation_facts::extract(root, source, lexical, imports);
+        module_mutation_facts::fold_nested(&document, module).writes
+    }
+
+    /// Collect nested-call evidence without prebuilt syntax indexes.
+    pub fn collect_nested(root: Node<'_>, source: &str, module: &str) -> Self {
+        Self::collect_nested_with(
+            root,
+            source,
+            module,
+            &JsTsLexicalBindingIndex::build(root, source),
+            &compute_import_binder_for_root(source, root),
+        )
     }
 
     /// Collect for a caller that holds neither.
@@ -2584,6 +3674,56 @@ impl JsTsModuleMemberWrites {
             &JsTsLexicalBindingIndex::build(root, source),
             &compute_import_binder_for_root(source, root),
         )
+    }
+
+    /// Whether the collector exceeded its fixed per-file traversal cap.
+    pub fn exceeded_fixed_walk_limit(&self) -> bool {
+        matches!(self.every_member, Some(JsTsModuleMemberMutation::Budget))
+    }
+
+    /// Heap retained by this file's member census.
+    pub fn retained_heap_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::domain_memo::hash_table_allocation_bytes;
+        hash_table_allocation_bytes(
+            self.named.capacity(),
+            std::mem::size_of::<(String, Range)>(),
+        ) + self
+            .named
+            .keys()
+            .map(|key| allocation_size(key.capacity()))
+            .sum::<usize>()
+            + hash_table_allocation_bytes(
+                self.named_order.capacity(),
+                std::mem::size_of::<(String, ModuleRefusalOrder)>(),
+            )
+            + self
+                .named_order
+                .keys()
+                .map(|key| allocation_size(key.capacity()))
+                .sum::<usize>()
+    }
+
+    /// Refusal at a top-level site, preserving the file-wide proof for deferred execution.
+    pub fn mutation_at(
+        &self,
+        member: &str,
+        root: Node<'_>,
+        site_byte: usize,
+    ) -> Option<JsTsModuleMemberMutation> {
+        let Some(site) = module_statement_start(root, site_byte) else {
+            return self.mutation(member);
+        };
+        let applies = |order: ModuleRefusalOrder| match order {
+            ModuleRefusalOrder::Always(mutation) => Some(mutation),
+            ModuleRefusalOrder::Statement(index, mutation) if index <= site => Some(mutation),
+            ModuleRefusalOrder::Statement(_, _) => None,
+        };
+        self.named_order
+            .get(member)
+            .copied()
+            .and_then(applies)
+            .or_else(|| self.every_order.and_then(applies))
     }
 
     /// What in this file can replace `member`, or `None` when nothing can.
@@ -2615,221 +3755,328 @@ pub fn module_member_is_mutation_free(
         .is_none()
 }
 
-fn module_member_writes(
+/// Whether `call` produces `module`'s object and hands it to code this
+/// file-local census cannot follow (#18428).
+///
+/// A `require("M")` result is followed only where the census tracks it: the
+/// object of a member access, any other position the caller's walk accepts
+/// (`followed`), the value of an unexported declarator that binds a tracked
+/// identifier, or a discarded expression statement. Every other position -- a
+/// call argument, return value, container element, operand, or
+/// export -- escapes. A dynamic `import("M")` result is never followed, since
+/// its promise and namespace reach callbacks and bindings the census does not
+/// track. Static require forms the census cannot track also escape every member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModuleLoadKind {
+    RequireTracked,
+    RequireUntracked,
+    DynamicImport,
+}
+
+/// The owner-independent part of a module-value call. The caller supplies the
+/// owner and, for tracked requires, the graph-dependent follow decision.
+struct ModuleValueLoad {
+    specifier: String,
+    kind: ModuleLoadKind,
+    commonly_followed: bool,
+}
+
+fn module_value_load_with_shadow(
+    call: Node<'_>,
+    source: &str,
+    lexical: &JsTsLexicalBindingIndex,
+    require_shadowed: bool,
+) -> Option<ModuleValueLoad> {
+    let Some(specifier) = require_call_static_specifier(call, source) else {
+        return dynamic_import_module_specifier(call, source).map(|specifier| ModuleValueLoad {
+            specifier,
+            kind: ModuleLoadKind::DynamicImport,
+            commonly_followed: false,
+        });
+    };
+    if require_shadowed {
+        return None;
+    }
+    if require_call_module_specifier(call, source).is_none() {
+        return Some(ModuleValueLoad {
+            specifier,
+            kind: ModuleLoadKind::RequireUntracked,
+            commonly_followed: false,
+        });
+    }
+    let Some(parent) = call.parent() else {
+        return Some(ModuleValueLoad {
+            specifier,
+            kind: ModuleLoadKind::RequireTracked,
+            commonly_followed: false,
+        });
+    };
+    let bound = parent.kind() == "variable_declarator"
+        && parent.child_by_field_name("value") == Some(call)
+        && !exported_declarator(parent)
+        && parent.child_by_field_name("name").is_some_and(|name| {
+            name.kind() == "identifier" && lexical.binding_scope_for_binder(name).is_some()
+        });
+    let mut discard_parent = Some(parent);
+    while discard_parent.is_some_and(|node| node.kind() == "parenthesized_expression") {
+        discard_parent = discard_parent.and_then(|node| node.parent());
+    }
+    let discarded = discard_parent.is_some_and(|node| node.kind() == "expression_statement");
+    let member_object = matches!(parent.kind(), "member_expression" | "subscript_expression")
+        && parent.child_by_field_name("object") == Some(call);
+    Some(ModuleValueLoad {
+        specifier,
+        kind: ModuleLoadKind::RequireTracked,
+        commonly_followed: bound || discarded || member_object,
+    })
+}
+
+fn exported_declarator(declarator: Node<'_>) -> bool {
+    declarator
+        .parent()
+        .and_then(|declaration| declaration.parent())
+        .is_some_and(|parent| parent.kind() == "export_statement")
+}
+
+/// A source-local require binding before the requested owner is known.
+fn module_require_binding(
+    node: Node<'_>,
     root: Node<'_>,
     source: &str,
-    module: &str,
     lexical: &JsTsLexicalBindingIndex,
-    imports: &JsTsImportBinder,
-) -> JsTsModuleMemberWrites {
-    const MAX_VISITED: usize = 200_000;
-    let refused = |mutation: JsTsModuleMemberMutation| JsTsModuleMemberWrites {
-        every_member: Some(mutation),
-        named: HashMap::default(),
+) -> Option<(String, JsTsLexicalBindingScope, bool, String)> {
+    if node.kind() == "variable_declarator"
+        && let Some(name) = node.child_by_field_name("name")
+        && name.kind() == "identifier"
+        && let Some(value) = node.child_by_field_name("value")
+        && let Some(specifier) = require_call_module_specifier(value, source)
+        && let Some(scope) = lexical.binding_scope_for_binder(name)
+    {
+        return Some((slice(name, source).to_owned(), scope, false, specifier));
+    }
+    if node.kind() == "import_require_clause" {
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        if let [name, specifier] = children.as_slice()
+            && name.kind() == "identifier"
+            && specifier.kind() == "string"
+            && let Some(specifier) = js_ts_string_literal_value(*specifier, source)
+        {
+            return Some((
+                slice(*name, source).to_owned(),
+                node_scope(root),
+                true,
+                specifier,
+            ));
+        }
+    }
+    None
+}
+
+/// Whether an exact namespace binding is supplied by a runtime import or a
+/// direct CommonJS initializer, rather than merely by a type annotation.
+pub fn is_runtime_namespace_import(
+    root: Node<'_>,
+    source: &str,
+    event: &JsTsImportBinding,
+    lexical: &JsTsLexicalBindingIndex,
+) -> bool {
+    if !matches!(
+        event.binding.kind,
+        ImportKind::Namespace | ImportKind::Default | ImportKind::CommonJsRequire
+    ) {
+        return false;
+    }
+    let range = event.provenance.declaration_range;
+    let Some(binder) = root
+        .descendant_for_byte_range(range.start_byte, range.end_byte)
+        .filter(|node| node.start_byte() == range.start_byte && node.end_byte() == range.end_byte)
+    else {
+        return false;
     };
     let module_matches = |specifier: &str| {
-        js_ts_module_identity(specifier).is_some_and(|identity| identity.specifier == module)
+        js_ts_module_identity(specifier)
+            .zip(js_ts_module_identity(&event.binding.module_specifier))
+            .is_some_and(|(a, b)| a.specifier == b.specifier)
     };
-    // `require` declarators and TS import-equals clauses at any scope, since
-    // the top-level import binder only sees program-scope requires. The scope
-    // retains shadowing identity. `import_require_clause` carries its
-    // specifier directly; ordinary requires carry it on the call.
-    let mut required: HashMap<String, Vec<(JsTsLexicalBindingScope, bool)>> = HashMap::default();
-    let mut visited = 0usize;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        visited += 1;
-        if visited > MAX_VISITED {
-            return refused(JsTsModuleMemberMutation::Budget);
-        }
-        if node.kind() == "variable_declarator"
-            && let Some(name) = node.child_by_field_name("name")
-            && name.kind() == "identifier"
-            && let Some(value) = node.child_by_field_name("value")
-            && let Some(specifier) = require_call_module_specifier(value, source)
-            && module_matches(&specifier)
-            && let Some(scope) = lexical.binding_scope_for_binder(name)
-        {
-            required
-                .entry(slice(name, source).to_string())
-                .or_default()
-                .push((scope, false));
-        }
-        if node.kind() == "import_require_clause" {
-            let mut cursor = node.walk();
-            let children: Vec<_> = node.named_children(&mut cursor).collect();
-            if let [name, specifier] = children.as_slice()
-                && name.kind() == "identifier"
-                && specifier.kind() == "string"
-                && js_ts_string_literal_value(*specifier, source)
-                    .is_some_and(|value| module_matches(&value))
-            {
-                required
-                    .entry(slice(*name, source).to_string())
-                    .or_default()
-                    .push((node_scope(root), true));
-            }
-        }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
-        }
+    if let Some(declarator) = binder
+        .parent()
+        .filter(|node| node.kind() == "variable_declarator")
+    {
+        return !lexical.implicit_require_may_rebind()
+            && declarator.child_by_field_name("name") == Some(binder)
+            && slice(binder, source) == event.local_name
+            && declarator
+                .child_by_field_name("value")
+                .is_some_and(|value| {
+                    require_call_module_specifier(value, source)
+                        .is_some_and(|specifier| module_matches(&specifier))
+                        && value.child_by_field_name("function").is_some_and(|callee| {
+                            lexical
+                                .binding_identifier_ranges_at("require", callee.start_byte())
+                                .is_empty()
+                        })
+                });
     }
-    let top_level_binding = |name: &str, byte: usize| match imports.binding_at(name, byte) {
-        JsTsImportBindingResolution::Exact(event)
-            if matches!(
-                event.binding.kind,
-                ImportKind::Namespace | ImportKind::CommonJsRequire | ImportKind::Default
-            ) && module_matches(&event.binding.module_specifier) =>
-        {
-            Some(event.binding.module_specifier.clone())
-        }
-        _ => None,
+    let Some(parent) = binder.parent() else {
+        return false;
     };
-    let scoped_require = |name: &str, byte: usize| {
-        required.get(name).is_some_and(|bindings| {
-            bindings.iter().any(|(bound, import_clause)| {
-                match lexical.binding_scope_at(name, byte) {
-                    Some(scope) => scope == *bound,
-                    // An import-equals binding is not a lexical declarator, so
-                    // a program-scope use has no lexical scope entry either.
-                    None => *import_clause,
-                }
-            })
-        })
+    let import_part = if binder.kind() == "namespace_import" {
+        binder
+    } else if binder.kind() == "identifier"
+        && matches!(
+            parent.kind(),
+            "namespace_import" | "import_clause" | "import_require_clause"
+        )
+    {
+        parent
+    } else {
+        return false;
     };
-    let module_receiver = |node: Node<'_>| -> bool {
-        if node.kind() == "call_expression" {
-            return require_call_module_specifier(node, source)
-                .is_some_and(|specifier| module_matches(&specifier));
-        }
-        if node.kind() != "identifier" {
+    let Some(statement) = (if import_part.kind() == "namespace_import" {
+        import_part.parent().and_then(|clause| clause.parent())
+    } else {
+        import_part.parent()
+    }) else {
+        return false;
+    };
+    if statement.kind() != "import_statement" {
+        return false;
+    }
+    let mut cursor = statement.walk();
+    if statement
+        .children(&mut cursor)
+        .any(|child| child.kind() == "type")
+    {
+        return false;
+    }
+    if import_part.kind() == "import_require_clause" {
+        if lexical.implicit_require_may_rebind() {
             return false;
         }
-        let name = slice(node, source);
-        top_level_binding(name, node.start_byte()).is_some()
-            || scoped_require(name, node.start_byte())
+        let mut cursor = import_part.walk();
+        let children: Vec<_> = import_part.named_children(&mut cursor).collect();
+        return matches!(children.as_slice(), [name, specifier]
+            if name.kind() == "identifier" && slice(*name, source) == event.local_name
+                && specifier.kind() == "string"
+                && js_ts_string_literal_value(*specifier, source).is_some_and(|value| module_matches(&value)));
+    }
+    js_ts_statement_module_specifier(statement, source)
+        .is_some_and(|specifier| module_matches(&specifier))
+}
+
+/// Whether a static import event is TypeScript's runtime import-equals form.
+pub fn is_import_require_event(root: Node<'_>, event: &JsTsImportBinding) -> bool {
+    let range = event.provenance.declaration_range;
+    root.descendant_for_byte_range(range.start_byte, range.end_byte)
+        .filter(|node| node.start_byte() == range.start_byte && node.end_byte() == range.end_byte)
+        .and_then(|node| node.parent())
+        .is_some_and(|parent| parent.kind() == "import_require_clause")
+}
+
+/// Apply the CommonJS binding certificate to an import event at a use site.
+pub fn exact_commonjs_import_event(
+    root: Node<'_>,
+    source: &str,
+    lexical: &JsTsLexicalBindingIndex,
+    event: &JsTsImportBinding,
+    use_site: Node<'_>,
+) -> bool {
+    let range = event.provenance.declaration_range;
+    let Some(binder) = root
+        .descendant_for_byte_range(range.start_byte, range.end_byte)
+        .filter(|n| n.start_byte() == range.start_byte && n.end_byte() == range.end_byte)
+    else {
+        return false;
     };
-    let escape_free = |node: Node<'_>| -> bool {
-        let Some(parent) = node.parent() else {
-            return false;
-        };
-        match parent.kind() {
-            "variable_declarator" => parent.child_by_field_name("name") == Some(node),
-            "member_expression" | "subscript_expression" => {
-                parent.child_by_field_name("object") == Some(node)
-            }
-            "namespace_import" | "import_clause" | "import_require_clause" => true,
-            _ => false,
-        }
-    };
-    let written_member = |access: JsTsRuntimeAccessKey| match access {
-        JsTsRuntimeAccessKey::Property(name) => Some(WrittenMember::Named(name)),
-        JsTsRuntimeAccessKey::Dynamic | JsTsRuntimeAccessKey::Unsupported => {
-            Some(WrittenMember::Any)
-        }
-        JsTsRuntimeAccessKey::Index(_) => None,
-    };
-    let member_write = |target: Node<'_>| -> Option<WrittenMember> {
-        if let Some((receiver, segments)) = runtime_path(target, source) {
-            if !module_receiver(receiver) {
+    exact_commonjs_binding(root, source, lexical, binder, use_site)
+}
+
+/// Resolve an event for exact call evidence, allowing a textually earlier use
+/// inside a deferred body only when the CommonJS binding certificate proves it.
+pub fn exact_import_event_at<'a>(
+    root: Node<'_>,
+    source: &str,
+    binder: &'a JsTsImportBinder,
+    use_site: Node<'_>,
+) -> Option<&'a JsTsImportBinding> {
+    let name = slice(use_site, source);
+    match binder.binding_at(name, use_site.start_byte()) {
+        JsTsImportBindingResolution::Exact(event) => Some(event),
+        JsTsImportBindingResolution::Inactive => {
+            let mut events = binder.binding_records_for(name);
+            let event = events.next()?;
+            if events.next().is_some() || event.is_static || binder.was_truncated(name) {
                 return None;
             }
-            return segments
-                .into_iter()
-                .next()
-                .and_then(|segment| written_member(segment.access));
+            let lexical = binder.lexical_bindings()?;
+            (lexical.is_program_binding_at(name, use_site.start_byte(), root)
+                && !lexical.is_program_binding_reassigned(name, root)
+                && exact_commonjs_import_event(root, source, lexical, event, use_site))
+            .then_some(event)
         }
-        // `require("M").member = ...`: the runtime-path walk stops at the call
-        // root, so resolve the object and the first access directly.
-        if !matches!(target.kind(), "member_expression" | "subscript_expression") {
-            return None;
-        }
-        let object = target.child_by_field_name("object")?;
-        if !module_receiver(object) {
-            return None;
-        }
-        let access = if target.kind() == "member_expression" {
-            static_member_property(target, source)
-                .map(|(_, name)| JsTsRuntimeAccessKey::Property(name))
-                .unwrap_or(JsTsRuntimeAccessKey::Dynamic)
-        } else {
-            target
-                .child_by_field_name("index")
-                .map(|index| runtime_subscript_access(index, source).1)
-                .unwrap_or(JsTsRuntimeAccessKey::Unsupported)
-        };
-        written_member(access)
-    };
-    let mut write_budget = JsTsRuntimeTraversalBudget::unbounded();
-    let mut writes = JsTsModuleMemberWrites::default();
-    // The earliest refusal in the file is the one reported, so a caller naming
-    // the site names the first thing a reader would find.
-    let mut refuse_every_member = |mutation: JsTsModuleMemberMutation| {
-        if writes
-            .every_member
-            .is_none_or(|first| mutation_start_byte(mutation) < mutation_start_byte(first))
-        {
-            writes.every_member = Some(mutation);
-        }
-    };
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        visited += 1;
-        if visited > MAX_VISITED {
-            return refused(JsTsModuleMemberMutation::Budget);
-        }
-        let target = match node.kind() {
-            "assignment_expression" | "augmented_assignment_expression" => {
-                node.child_by_field_name("left")
-            }
-            "update_expression" => node.child_by_field_name("argument"),
-            "for_in_statement" | "for_of_statement" => node.child_by_field_name("left"),
-            "unary_expression" => node
-                .child(0)
-                .filter(|operator| slice(*operator, source) == "delete")
-                .and_then(|_| node.child_by_field_name("argument")),
-            _ => None,
-        };
-        if let Some(target) = target {
-            for target in runtime_write_targets(target, &mut write_budget) {
-                let range = node_source_range(target);
-                match member_write(target) {
-                    Some(WrittenMember::Named(name)) => {
-                        writes
-                            .named
-                            .entry(name)
-                            .and_modify(|first| {
-                                if range.start_byte < first.start_byte {
-                                    *first = range;
-                                }
-                            })
-                            .or_insert(range);
-                    }
-                    Some(WrittenMember::Any) => {
-                        refuse_every_member(JsTsModuleMemberMutation::Write(range));
-                    }
-                    None => {}
-                }
-            }
-        }
-        if matches!(
-            node.kind(),
-            "identifier" | "shorthand_property_identifier_pattern"
-        ) {
-            let name = slice(node, source);
-            let bound = top_level_binding(name, node.start_byte()).is_some()
-                || scoped_require(name, node.start_byte());
-            if bound && !escape_free(node) {
-                refuse_every_member(JsTsModuleMemberMutation::Escape(node_source_range(node)));
-            }
-        }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
-        }
+        _ => None,
     }
-    writes
+}
+
+/// Recover the module and first property of a nested imported call from its
+/// structured callee. A missing proof leaves closure to the ordinary route.
+pub fn nested_module_call_root(
+    root: Node<'_>,
+    source: &str,
+    start: usize,
+    end: usize,
+    binder: &JsTsImportBinder,
+) -> Option<Option<(String, String)>> {
+    let mut node = root.descendant_for_byte_range(start, end)?;
+    while node.kind() != "call_expression" {
+        node = node.parent()?;
+    }
+    let mut function = node.child_by_field_name("function")?;
+    let mut through_call = false;
+    let mut path_visits = 0;
+    let (receiver, segments) = loop {
+        if let Some(path) = runtime_path_bounded(function, source, &mut path_visits, 200_000) {
+            break path;
+        }
+        if path_visits >= 200_000 {
+            return None;
+        }
+        let Some(object) = function.child_by_field_name("object") else {
+            return Some(None);
+        };
+        if object.kind() != "call_expression" {
+            return Some(None);
+        }
+        through_call = true;
+        function = object.child_by_field_name("function")?;
+    };
+    if segments.len() < 2 || receiver.kind() != "identifier" {
+        return Some(None);
+    }
+    let JsTsRuntimeAccessKey::Property(member) = &segments[0].access else {
+        return None;
+    };
+    let event = exact_import_event_at(root, source, binder, receiver)?;
+    if !matches!(
+        event.binding.kind,
+        ImportKind::Namespace | ImportKind::Default | ImportKind::CommonJsRequire
+    ) {
+        return None;
+    }
+    if !is_runtime_namespace_import(root, source, event, binder.lexical_bindings()?) {
+        return None;
+    }
+    if !event.is_static
+        && !exact_commonjs_import_event(root, source, binder.lexical_bindings()?, event, receiver)
+    {
+        return None;
+    }
+    let module = js_ts_module_identity(&event.binding.module_specifier)?;
+    if through_call {
+        return None;
+    }
+    Some(Some((module.specifier.to_owned(), member.clone())))
 }
 
 /// Where a refusal starts, so the earliest one in the file is the one reported.
@@ -3661,11 +4908,7 @@ pub(crate) fn js_ts_object_literal_value(node: Node<'_>) -> Option<Node<'_>> {
             | "as_expression"
             | "satisfies_expression"
             | "type_assertion" => {
-                for index in (0..node.named_child_count()).rev() {
-                    if let Some(child) = node.named_child(index) {
-                        stack.push(child);
-                    }
-                }
+                push_named_children_reversed(node, &mut stack);
             }
             _ => {}
         }
@@ -3837,6 +5080,7 @@ pub fn is_declaration_identifier(node: Node<'_>) -> bool {
             | "import_specifier"
             | "namespace_import"
             | "import_clause"
+            | "import_require_clause"
             | "labeled_statement"
             | "function_signature"
     ) {
@@ -3849,7 +5093,7 @@ pub fn is_declaration_identifier(node: Node<'_>) -> bool {
         }
         if matches!(
             parent_kind,
-            "import_specifier" | "namespace_import" | "import_clause"
+            "import_specifier" | "namespace_import" | "import_clause" | "import_require_clause"
         ) {
             return true;
         }
@@ -4018,6 +5262,21 @@ pub fn is_export_alias_identifier(node: Node<'_>) -> bool {
             && parent
                 .child_by_field_name("alias")
                 .is_some_and(|alias| alias == node)
+    })
+}
+
+/// Whether `node` is the forwarded local name of an `export { ... }` clause,
+/// the `name` in `export { name as alias }`, rather than the alias it declares.
+///
+/// An export clause forwards a local binding whether it is a value, an
+/// interface or a type alias, so this token may occupy either declaration
+/// space; the alias child remains a declaration site.
+pub fn is_export_specifier_name_identifier(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "export_specifier"
+            && parent
+                .child_by_field_name("name")
+                .is_some_and(|name| name == node)
     })
 }
 
@@ -4790,8 +6049,111 @@ pub fn parse_js_ts_tree(file: &ProjectFile, source: &str, language: Language) ->
     crate::parse::parse_with_language(source, &tree_sitter_language).ok()?
 }
 
+impl From<JsTsRuntimeReadFacts>
+    for brokk_bifrost_core::analyzer::language_knowledge::RuntimeReadFacts
+{
+    fn from(facts: JsTsRuntimeReadFacts) -> Self {
+        use brokk_bifrost_core::analyzer::language_knowledge::*;
+        Self {
+            reads: facts
+                .reads
+                .into_iter()
+                .map(|read| RuntimeRead {
+                    root_name: read.root_name,
+                    container: read.container,
+                    access: match read.access {
+                        JsTsRuntimeAccessKey::Property(value) => RuntimeAccessKey::Property(value),
+                        JsTsRuntimeAccessKey::Index(value) => {
+                            RuntimeAccessKey::Index(u128::from(value))
+                        }
+                        JsTsRuntimeAccessKey::Dynamic => RuntimeAccessKey::Dynamic,
+                        JsTsRuntimeAccessKey::Unsupported => RuntimeAccessKey::Unsupported,
+                    },
+                    range: read.range,
+                    container_range: read.container_range,
+                    candidate_anchor: read.candidate_anchor,
+                    lexical_resolution: match read.lexical_resolution {
+                        JsTsRuntimeRootResolution::UnboundGlobal => {
+                            RuntimeRootResolution::UnboundGlobal
+                        }
+                        JsTsRuntimeRootResolution::LexicallyBound => {
+                            RuntimeRootResolution::LexicallyBound
+                        }
+                        JsTsRuntimeRootResolution::Unknown => RuntimeRootResolution::Unknown,
+                        JsTsRuntimeRootResolution::ProvenGlobalAlias => {
+                            RuntimeRootResolution::ProvenGlobalAlias
+                        }
+                    },
+                    mutation: match read.mutation {
+                        JsTsRuntimeMutationEvidence::NoKnownWrite => {
+                            RuntimeMutationEvidence::NoKnownWrite
+                        }
+                        JsTsRuntimeMutationEvidence::KnownWrite => {
+                            RuntimeMutationEvidence::KnownWrite
+                        }
+                        JsTsRuntimeMutationEvidence::KnownWriteAndUnknownEffects => {
+                            RuntimeMutationEvidence::KnownWriteAndUnknownEffects
+                        }
+                        JsTsRuntimeMutationEvidence::UnknownEffects => {
+                            RuntimeMutationEvidence::UnknownEffects
+                        }
+                    },
+                    accessor: match read.accessor {
+                        JsTsRuntimeAccessorCoverage::NoKnownAccessorEffects => {
+                            RuntimeAccessorCoverage::NoKnownAccessorEffects
+                        }
+                        JsTsRuntimeAccessorCoverage::UnknownAccessorEffects => {
+                            RuntimeAccessorCoverage::UnknownAccessorEffects
+                        }
+                    },
+                })
+                .collect(),
+            writes: facts
+                .writes
+                .into_iter()
+                .filter(|write| write.root_name == "process")
+                .map(|write| write.root_name)
+                .collect(),
+            visited_nodes: facts.visited_nodes,
+            complete: facts.complete,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_knowledge_hook_matches_extractor() {
+        use brokk_bifrost_core::analyzer::language_knowledge::{
+            LanguageKnowledge, RuntimeReadFacts,
+        };
+        let source =
+            "const x = process.env.HOME; process.env.HOME = 'x'; const y = process.argv[n];";
+        for (tree, knowledge) in [
+            (
+                parse_javascript(source),
+                &crate::JavascriptKnowledge as &dyn LanguageKnowledge,
+            ),
+            (
+                parse_typescript(source),
+                &crate::TypescriptKnowledge as &dyn LanguageKnowledge,
+            ),
+            (
+                parse_tsx(source),
+                &crate::TypescriptKnowledge as &dyn LanguageKnowledge,
+            ),
+        ] {
+            for cap in [0, 1, 64] {
+                let expected: RuntimeReadFacts =
+                    extract_js_ts_runtime_reads(tree.root_node(), source, cap).into();
+                assert_eq!(
+                    knowledge.runtime_reads(tree.root_node(), source, cap),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
     use super::*;
     use brokk_bifrost_core::analyzer::js_ts_facts::JsTsImportBindingFact;
     use brokk_bifrost_core::analyzer::parsed_file::{SourceImportFact, SourceImportPathFact};
@@ -4820,6 +6182,111 @@ mod tests {
             let imports = compute_import_binder(source, &tree);
             assert!(imports.has_competing_static_imports("M"));
             assert!(imports.binding("M").is_none());
+        }
+    }
+
+    #[test]
+    fn type_space_memo_proves_unique_import_from_the_selected_source() {
+        let source = "import { Foo } from './foo';\nlet value: Foo;\n";
+        let tree = parse_typescript(source);
+        let imports = JsTsImportBinder::empty();
+        assert!(imports.unique_type_import(tree.root_node(), source, "Foo"));
+        assert!(!imports.unique_type_import(tree.root_node(), source, "Bar"));
+        assert!(imports.unique_type_import(tree.root_node(), source, "Foo"));
+    }
+
+    #[test]
+    #[hardwon(
+        "#17176: tree-sitter parses a binding spelled `undefined` as node kind `undefined`, which left the function scopes incomplete and failed the whole taint run"
+    )]
+    fn undefined_binding_name_has_complete_scope_and_binder_range() {
+        // Binder positions the grammar emits as the `undefined` node kind:
+        // (source, binder offset of the binding occurrence, read offset of a
+        // value occurrence bound by it)
+        let cases: &[(&str, usize, usize)] = &[
+            ("function f(a, undefined) { return undefined; }", 14, 34),
+            ("var { a: undefined } = b; undefined;", 9, 26),
+            ("var [undefined] = c; undefined;", 5, 21),
+            ("(undefined) => undefined;", 1, 15),
+        ];
+        for &(source, binder_offset, read_offset) in cases {
+            for tree in [parse_javascript(source), parse_typescript(source)] {
+                assert!(!tree.root_node().has_error(), "{source}");
+                let root = tree.root_node();
+                // The grammar boundary this fix relies on: the binding token
+                // is the `undefined` node kind, not `identifier`.
+                let binder = root
+                    .named_descendant_for_byte_range(binder_offset, binder_offset + 9)
+                    .unwrap_or_else(|| panic!("{source}: binder node"));
+                assert_eq!(binder.kind(), "undefined", "{source}");
+                let index = JsTsLexicalBindingIndex::build(root, source);
+                let scope = index
+                    .binding_scope_at("undefined", read_offset)
+                    .unwrap_or_else(|| panic!("{source}: the read must resolve to a scope"));
+                assert!(scope.is_complete(), "{source}: scope must be complete");
+                let ranges = index.binding_identifier_ranges_at("undefined", read_offset);
+                assert_eq!(
+                    ranges.len(),
+                    1,
+                    "{source}: one binder range, got {ranges:?}"
+                );
+                assert_eq!(ranges[0].start_byte, binder_offset, "{source}");
+                assert_eq!(ranges[0].end_byte, binder_offset + 9, "{source}");
+            }
+        }
+        // `var` and `catch` binders spelled `undefined` parse as `identifier`
+        // and always resolved; keep them pinned against regressions of the
+        // shared helper.
+        for (source, binder_offset, read_offset) in [
+            ("var undefined = 1; undefined;", 4, 19),
+            ("try { x(); } catch (undefined) { undefined; }", 20, 33),
+        ] {
+            for tree in [parse_javascript(source), parse_typescript(source)] {
+                assert!(!tree.root_node().has_error(), "{source}");
+                let root = tree.root_node();
+                let binder = root
+                    .named_descendant_for_byte_range(binder_offset, binder_offset + 9)
+                    .unwrap_or_else(|| panic!("{source}: binder node"));
+                assert_eq!(binder.kind(), "identifier", "{source}");
+                let index = JsTsLexicalBindingIndex::build(root, source);
+                let scope = index
+                    .binding_scope_at("undefined", read_offset)
+                    .unwrap_or_else(|| panic!("{source}: the read must resolve to a scope"));
+                assert!(scope.is_complete(), "{source}: scope must be complete");
+            }
+        }
+        // The unbound global `undefined` keeps no binding.
+        let source = "var y = undefined;";
+        for tree in [parse_javascript(source), parse_typescript(source)] {
+            let index = JsTsLexicalBindingIndex::build(tree.root_node(), source);
+            assert!(!index.is_bound_at("undefined", 8), "{source}");
+        }
+        // TypeScript annotation form; the type-position `undefined` (under
+        // `literal_type`) is not a value read of the binding.
+        let source = "function f(undefined: any) { let x: undefined = undefined; }";
+        let tree = parse_typescript(source);
+        assert!(!tree.root_node().has_error(), "{source}");
+        let index = JsTsLexicalBindingIndex::build(tree.root_node(), source);
+        // The initializer value read (offset 48) resolves to the formal.
+        assert!(index.is_bound_at("undefined", 48), "{source}");
+    }
+
+    #[test]
+    #[hardwon("#19309: escaped reference and declaration spellings missed lexical bindings")]
+    fn decoded_binding_keys_resolve_both_spellings() {
+        for (source, reference) in [
+            (r"function f(\u006f) { return o; }", "o"),
+            (r"function f(o) { return \u006f; }", r"\u006f"),
+            (r"function f(\u006f) { return \u006f; }", r"\u006f"),
+        ] {
+            let byte = source.rfind(reference).unwrap();
+            for tree in [parse_javascript(source), parse_typescript(source)] {
+                assert!(!tree.root_node().has_error(), "{source}");
+                let index = JsTsLexicalBindingIndex::build(tree.root_node(), source);
+                let ranges = index.binding_identifier_ranges_at(reference, byte);
+                assert_eq!(ranges.len(), 1, "{source}: {ranges:?}");
+                assert!(ranges[0].start_byte < byte, "{source}");
+            }
         }
     }
 
@@ -5201,6 +6668,7 @@ mod tests {
             (r"'\x26'", vec![38]),
             (r"'\u{000000026}'", vec![38]),
             (r"'\uD83D\uDE00'", vec![0xd83d, 0xde00]),
+            (r"'\uD801\uDC00'", vec![0xd801, 0xdc00]),
             (r"'\u{1f600}'", vec![0xd83d, 0xde00]),
             (r"'\uD800'", vec![0xd800]),
             (r"'\u{D800}'", vec![0xd800]),
@@ -5388,6 +6856,55 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#19589: destructured binders were mistaken for runtime global aliases")]
+    fn destructured_binders_are_not_runtime_global_aliases() {
+        for parse in [parse_javascript as fn(&str) -> Tree, parse_typescript] {
+            for (declaration, expected) in [
+                (r"const { other: \u0070 } = process;", false),
+                (r"const { other: p } = process;", false),
+                (r"const [p] = process;", false),
+                (r"const [\u0070] = process;", false),
+                (r"const p = process;", true),
+            ] {
+                let source = format!("{declaration} p.env.KEY;");
+                let tree = parse(&source);
+                assert!(!tree.root_node().has_error(), "{source}");
+                let bindings = JsTsLexicalBindingIndex::build(tree.root_node(), &source);
+                let start = source.rfind("p.env.KEY").unwrap();
+                let access = tree
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + 9)
+                    .unwrap();
+                let alias = bindings.runtime_global_alias_at("p", start).is_some();
+                let keyed = static_runtime_keyed_access(access, &bindings, &source).is_some();
+                assert_eq!((alias, keyed), (expected, expected), "{source}");
+                let facts = extract_js_ts_runtime_reads(tree.root_node(), &source, 64);
+                assert_eq!(
+                    facts
+                        .reads
+                        .iter()
+                        .any(|read| read.range.start_byte == start && read.root_name == "process"),
+                    expected,
+                    "{source}: {facts:#?}"
+                );
+            }
+        }
+        let source = "const p: typeof process = process; p.env.KEY;";
+        let tree = parse_typescript(source);
+        let bindings = JsTsLexicalBindingIndex::build(tree.root_node(), source);
+        let start = source.rfind("p.env.KEY").unwrap();
+        let access = tree
+            .root_node()
+            .named_descendant_for_byte_range(start, start + 9)
+            .unwrap();
+        assert_eq!(
+            bindings.runtime_global_alias_at("p", start),
+            Some("process")
+        );
+        assert!(static_runtime_keyed_access(access, &bindings, source).is_some());
+    }
+
+    #[test]
     fn runtime_global_aliases_keep_hoisting_and_later_shadowing() {
         for (source, expected) in [
             (
@@ -5568,6 +7085,80 @@ function property_write(box) {
         assert!(index.is_program_binding_reassigned("target", tree.root_node()));
         assert!(!index.is_program_binding_reassigned("untouched", tree.root_node()));
         assert!(!index.is_program_binding_reassigned("missing", tree.root_node()));
+    }
+
+    #[test]
+    #[hardwon("#17397: wrapped assignment targets escaped the lexical write index")]
+    fn wrapped_assignment_targets_are_indexed() {
+        for (typescript, writes) in [
+            (false, &["(f) = x", "for ((f) of xs) {}"] as &[_]),
+            (
+                true,
+                &[
+                    "(f as any) = x",
+                    "(f) = x",
+                    "f! = x",
+                    "(f satisfies T) = x",
+                    "<any>f = x",
+                    "((f as any)!) = x",
+                    "(f as any) += 1",
+                    "(f as any)++",
+                    "[((f as any))] = arr",
+                    "({ a: (f as any) } = obj)",
+                    "for ((f as any) of xs) {}",
+                    "[(f as any) = x] = arr",
+                    "[...(f as any)] = arr",
+                ] as &[_],
+            ),
+        ] {
+            for write in writes {
+                let source = format!("let f; {write}; f;");
+                let tree = if typescript {
+                    parse_typescript(&source)
+                } else {
+                    parse_javascript(&source)
+                };
+
+                let index = JsTsLexicalBindingIndex::build(tree.root_node(), &source);
+                let end = source.rfind("f;").unwrap();
+                assert!(
+                    index.is_program_binding_reassigned("f", tree.root_node()),
+                    "{source}"
+                );
+                assert!(index.is_binding_reassigned_at("f", end), "{source}");
+                assert!(index.is_binding_reassigned_before_at("f", end), "{source}");
+                assert_eq!(index.binding_write_sites_at("f", end).len(), 1, "{source}");
+            }
+        }
+        // TSX has the same expression wrappers except angle-bracket assertions.
+        for write in [
+            "(f as any) = x",
+            "f! = x",
+            "(f satisfies T) = x",
+            "((f as any)!) = x",
+        ] {
+            let source = format!("let f; {write}; f;");
+            let tree = parse_tsx(&source);
+            assert!(
+                !tree.root_node().has_error(),
+                "{}",
+                tree.root_node().to_sexp()
+            );
+            let index = JsTsLexicalBindingIndex::build(tree.root_node(), &source);
+            assert!(
+                index.is_program_binding_reassigned("f", tree.root_node()),
+                "{source}"
+            );
+        }
+        let source = "let o; (o.x as any) = 1; o;";
+        let tree = parse_typescript(source);
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let index = JsTsLexicalBindingIndex::build(tree.root_node(), source);
+        assert!(!index.is_program_binding_reassigned("o", tree.root_node()));
     }
 
     #[test]
@@ -6120,6 +7711,38 @@ relay();
     }
 
     #[test]
+    #[hardwon("#19494: invalid escaped binding and reference must not resolve")]
+    fn invalid_escaped_identifier_cannot_bind() {
+        for (source, name, valid) in [
+            (r"const \u002d = 1; \u002d;", r"\u002d", false),
+            (
+                r"const \uD801\uDC00 = 1; \uD801\uDC00;",
+                r"\uD801\uDC00",
+                false,
+            ),
+            (r"const \u{D801} = 1; \u{D801};", r"\u{D801}", false),
+            (r"const \u{10400} = 1; \u{10400};", r"\u{10400}", true),
+            (r"const \u0061bc = 1; abc;", "abc", true),
+            ("const \\u037a = 1; \u{37a};", "\u{37a}", true),
+        ] {
+            let tree = parse_javascript(source);
+            let index = JsTsLexicalBindingIndex::build(tree.root_node(), source);
+            let read = source.rfind(name).unwrap();
+            assert_eq!(
+                index.binding_scope_at(name, read).is_some(),
+                valid,
+                "{source}"
+            );
+            if !valid {
+                assert!(
+                    index.may_have_undecodable_binding_at(name, read),
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[hardwon("#2066: an import lost to the active same-file declaration token")]
     fn lexical_binding_index_retains_the_active_declaration_token() {
         let source = r#"
@@ -6171,18 +7794,112 @@ ApiClient.create();
         assert!(bindings.is_program_binding_at("ApiClient", use_byte, tree.root_node()));
     }
 
+    #[test]
+    fn module_import_binding_presence_with_escaped_identifier() {
+        for source in [
+            r"import * as ns from 'node:fs'; \u006es.promises.readFile = replacement;",
+            r"import ns from 'node:fs'; \u006es.promises.readFile = replacement;",
+            r"import {promises as ns} from 'node:fs'; \u006es.readFile = replacement;",
+        ] {
+            for parse in [parse_javascript, parse_typescript] {
+                let tree = parse(source);
+                let nested = JsTsModuleMemberWrites::collect_nested(tree.root_node(), source, "fs");
+                for member in ["promises", "unrelated"] {
+                    assert!(
+                        matches!(
+                            nested.mutation(member),
+                            Some(JsTsModuleMemberMutation::Escape(_))
+                        ),
+                        "{source}: {member}"
+                    );
+                }
+                let base = JsTsModuleMemberWrites::collect(tree.root_node(), source, "fs");
+                assert!(base.mutation("unrelated").is_none(), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn program_binding_survives_a_tree_clone() {
+        let source = "import { target } from './target';\nexport function caller() { target(); target(); target(); }\n";
+        let tree = parse_typescript(source);
+        let bindings = JsTsLexicalBindingIndex::build(tree.root_node(), source);
+        let calls = source
+            .match_indices("target()")
+            .map(|(byte, _)| byte)
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 3);
+        // A cached batch tree is handed out by clone; every clone answers
+        // against the same source and must see the same program binding.
+        let clone = tree.clone();
+        for byte in calls {
+            assert!(bindings.is_program_binding_at("target", byte, tree.root_node()));
+            assert!(bindings.is_program_binding_at("target", byte, clone.root_node()));
+        }
+    }
+
     fn assert_module_member_mutation(source: &str, free: bool) {
         for parse in [parse_javascript, parse_typescript] {
             let tree = parse(source);
             assert_eq!(
-                module_member_is_mutation_free(
-                    tree.root_node(),
-                    source,
-                    "child_process",
-                    "execSync"
-                ),
+                JsTsModuleMemberWrites::collect_nested(tree.root_node(), source, "child_process")
+                    .mutation("execSync")
+                    .is_none(),
                 free,
                 "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#17729: a later CommonJS export obscured an earlier top-level member call")]
+    fn module_member_refusal_respects_safe_top_level_statement_order() {
+        for (source, refused) in [
+            (
+                "const cp = require('child_process'); cp.execSync(); module.exports = cp;",
+                false,
+            ),
+            (
+                "const cp = require('child_process'); module.exports = cp; cp.execSync();",
+                true,
+            ),
+            (
+                "const cp = require('child_process'); (cp.execSync(), module.exports = cp);",
+                true,
+            ),
+            (
+                "const cp = require('child_process'); while (x) cp.execSync(); module.exports = cp;",
+                true,
+            ),
+            (
+                "const cp = require('child_process'); function run() { cp.execSync(); } module.exports = cp;",
+                true,
+            ),
+            (
+                "const cp = require('child_process'); cp.execSync(); module.exports = cp; function sneak() { patch(cp); }",
+                true,
+            ),
+            (
+                "const cp = require('child_process'); cp.execSync(); export { cp };",
+                true,
+            ),
+            (
+                "const cp = require('child_process'); cp.execSync(); cp.execSync = fake; function sneak() { cp.execSync = fake; }",
+                true,
+            ),
+        ] {
+            let tree = parse_javascript(source);
+            let root = tree.root_node();
+            let writes = JsTsModuleMemberWrites::collect(root, source, "child_process");
+            let site = source.find("cp.execSync()").expect("call");
+            assert_eq!(
+                writes.mutation_at("execSync", root, site).is_some(),
+                refused,
+                "{source}"
+            );
+            assert!(
+                writes.mutation("execSync").is_some(),
+                "file-wide guard: {source}"
             );
         }
     }
@@ -6202,9 +7919,6 @@ cp.readFileSync("x");
 cp.execSync("ls");
 "#,
             r#"import cp from "child_process";
-cp.execSync("ls");
-"#,
-            r#"import cp = require("child_process");
 cp.execSync("ls");
 "#,
             // A write to a different member of the same module is not a write
@@ -6234,6 +7948,23 @@ cp.execSync("ls");
         ] {
             assert_module_member_mutation(source, true);
         }
+        // Import-equals is TypeScript syntax. In JavaScript it parses as an
+        // erroneous import call and the malformed source must fail closed.
+        let source = r#"import cp = require("child_process"); cp.execSync("ls");"#;
+        let ts = parse_typescript(source);
+        assert!(!ts.root_node().has_error());
+        assert!(
+            JsTsModuleMemberWrites::collect_nested(ts.root_node(), source, "child_process")
+                .mutation("execSync")
+                .is_none()
+        );
+        let js = parse_javascript(source);
+        assert!(js.root_node().has_error());
+        assert!(
+            JsTsModuleMemberWrites::collect_nested(js.root_node(), source, "child_process")
+                .mutation("execSync")
+                .is_some()
+        );
     }
 
     #[test]
@@ -6293,6 +8024,609 @@ module.exports = cp;
         ] {
             assert_module_member_mutation(source, false);
         }
+    }
+
+    #[test]
+    #[hardwon("#17736: nested module mutations and escapes did not poison their root member")]
+    fn nested_module_member_mutation_and_escape() {
+        for source in [
+            r#"const cp = require("child_process"); cp.execSync.f = fake;"#,
+            r#"require("child_process").execSync.f = fake;"#,
+            r#"const cp = require("child_process"); const x = cp.execSync;"#,
+            r#"const cp = require("child_process"); mutate(cp.execSync);"#,
+            r#"const {execSync} = require("child_process"); execSync.f = fake;"#,
+            r#"import {execSync as x} from "child_process"; x.f = fake;"#,
+            r#"const cp = require("child_process"); const {...rest} = cp.execSync; rest.f = fake;"#,
+            r#"const cp = require("child_process"); const {f: {g}} = cp.execSync;"#,
+            r#"const cp = require("child_process"); const {f = other} = cp.execSync;"#,
+            r#"function patch() { const {execSync} = require("child_process"); execSync.f = fake; }"#,
+            r#"function patch() { const {execSync: p} = require("child_process"); mutate(p); }"#,
+            r#"let {execSync} = require("child_process"); execSync.f = fake; execSync = other;"#,
+            r#"function patch() { const {'execSync': p} = require("child_process"); p.f = fake; }"#,
+            r#"const {...rest} = require("child_process"); rest.execSync.f = fake;"#,
+            r#"const {[key]: p} = require("child_process"); p.f = fake;"#,
+            r#"const cp = require("child_process"); const x = cp.execSync.inner; x.f = fake;"#,
+            r#"const {execSync} = require("child_process"); const x = execSync.inner; x.f = fake;"#,
+            r#"const {execSync} = require("child_process"); mutate(execSync.inner.deep);"#,
+            r#"const {execSync} = require("child_process"); const {run} = execSync; run.foo = fake;"#,
+            r#"const {execSync} = require("child_process"); patch({execSync});"#,
+            r#"const {execSync: p} = require("child_process"); patch({p});"#,
+            r#"const cp = require("child_process"); const {execSync} = cp; execSync.f = fake;"#,
+            r#"const cp = require("child_process"); const {run} = cp.execSync.inner; run.f = fake;"#,
+            r#"function patch() { const cp = require("child_process"); const {execSync: e} = cp; const {run: r} = e.inner; r.foo = fake; }"#,
+        ] {
+            assert_module_member_mutation(source, false);
+        }
+        assert_module_member_mutation(
+            r#"const cp = require("child_process"); cp.execSync.f();"#,
+            true,
+        );
+        assert_module_member_mutation(
+            r#"const cp = require("child_process"); cp.execSync.inner.f();"#,
+            true,
+        );
+        assert_module_member_mutation(
+            r#"const {execSync} = require("child_process"); execSync.inner.f();"#,
+            true,
+        );
+        assert_module_member_mutation(
+            r#"const cp = require("child_process"); const {f} = cp.execSync; f();"#,
+            true,
+        );
+        assert_module_member_mutation(
+            r#"const {f: g} = require("child_process").execSync; g();"#,
+            true,
+        );
+    }
+
+    #[test]
+    #[hardwon("#18740: TS type predicate import(...) type counted as a runtime module escape")]
+    fn type_context_import_does_not_escape_module() {
+        let cases = [
+            (
+                r#"function f(x: unknown): x is import('m').T { return true; }"#,
+                false,
+            ),
+            (
+                r#"function f(x: unknown): asserts x is import('m').T {}"#,
+                false,
+            ),
+            (
+                r#"class C { f(): this is import('m').T { return true; } }"#,
+                false,
+            ),
+            (r#"function f<T extends import('m').T>() {}"#, false),
+            (r#"type K = keyof import('m').T;"#, false),
+            (r#"class C implements import('m').T {}"#, false),
+            (
+                r#"type M<T> = { +readonly [K in keyof T as import('m').T]: T[K] };"#,
+                false,
+            ),
+            (r#"interface I { [key: import('m').T]: string }"#, false),
+            (r#"declare module.exports: import('m').T;"#, false),
+            (r#"async function f() { await import('m'); }"#, true),
+            (r#"const m = import('m');"#, true),
+            (r#"const m = import('m') as Promise<unknown>;"#, true),
+        ];
+        for (case, escapes) in cases {
+            let source = format!("import * as owner from 'm'; owner.member(); {case}");
+            let tree = parse_typescript(&source);
+            assert!(
+                !tree.root_node().has_error(),
+                "{case}: {}",
+                tree.root_node().to_sexp()
+            );
+            let root = tree.root_node();
+            for writes in [
+                JsTsModuleMemberWrites::collect(root, &source, "m"),
+                JsTsModuleMemberWrites::collect_nested(root, &source, "m"),
+            ] {
+                assert_eq!(writes.mutation("member").is_some(), escapes, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18428: an unbound require() result escaped the module mutation census")]
+    fn unbound_module_value_escape_refuses_every_member() {
+        let free = |source: &str| {
+            [parse_javascript, parse_typescript].map(|parse| {
+                let tree = parse(source);
+                let root = tree.root_node();
+                (
+                    JsTsModuleMemberWrites::collect(root, source, "child_process")
+                        .mutation("execSync")
+                        .is_none(),
+                    JsTsModuleMemberWrites::collect_nested(root, source, "child_process")
+                        .mutation("execSync")
+                        .is_none(),
+                )
+            })
+        };
+        for source in [
+            r#"Object.assign(require("child_process"), { execSync: fake });"#,
+            r#"patch(require(/* c */ "child_process"));"#,
+            r#"patch(require(`child_process`));"#,
+            r#"const cp = require(`child_process`); cp.execSync = fake;"#,
+            r#"(require("child_process")).execSync = fake;"#,
+            r#"function get() { return require("child_process"); }"#,
+            r#"list.push(require("child_process"));"#,
+            r#"const all = [require("child_process")];"#,
+            r#"const chosen = flag ? require("child_process") : other;"#,
+            r#"patch(flag && require("child_process"));"#,
+            r#"module.exports = require("child_process");"#,
+            r#"export const cp = require("child_process");"#,
+            r#"const [first] = require("child_process");"#,
+            r#"import("child_process").then((cp) => patch(cp));"#,
+            r#"import(/* webpackChunkName: "x" */ 'child_process');"#,
+            r#"import(`child_process`);"#,
+            r#"import(`child_\u0070rocess`);"#,
+            r#"async function f() { const cp = await import("child_process"); }"#,
+        ] {
+            assert_eq!(free(source), [(false, false); 2], "{source}");
+        }
+        for source in [
+            r#"const copy = { ...require("child_process") };"#,
+            r#"const copy = { ...require("child_process") }; copy.execSync.f = fake;"#,
+            r#"const copy = [...require("child_process")];"#,
+        ] {
+            assert_eq!(free(source), [(true, false); 2], "{source}");
+        }
+        for source in [
+            r#"require("child_process")[selected] = fake;"#,
+            r#"delete require("child_process").execSync;"#,
+            r#"require("child_process").execSync++;"#,
+        ] {
+            assert_eq!(free(source), [(false, false); 2], "{source}");
+        }
+        let computed = r#"require("child_process")[selected] = fake;"#;
+        for parse in [parse_javascript, parse_typescript] {
+            let tree = parse(computed);
+            for member in ["execSync", "spawnSync"] {
+                assert!(
+                    JsTsModuleMemberWrites::collect(tree.root_node(), computed, "child_process")
+                        .mutation(member)
+                        .is_some(),
+                    "{member}"
+                );
+                assert!(
+                    JsTsModuleMemberWrites::collect_nested(
+                        tree.root_node(),
+                        computed,
+                        "child_process"
+                    )
+                    .mutation(member)
+                    .is_some(),
+                    "{member}"
+                );
+            }
+        }
+        for source in [
+            r#"const z: typeof import("child_process") = other;"#,
+            r#"type T = typeof import("child_process").execSync;"#,
+            r#"type T = import("child_process").execSync;"#,
+            r#"type T = Box<import("child_process").execSync>;"#,
+        ] {
+            let tree = parse_typescript(source);
+            let root = tree.root_node();
+            assert!(
+                JsTsModuleMemberWrites::collect(root, source, "child_process")
+                    .mutation("execSync")
+                    .is_none(),
+                "{source}"
+            );
+            assert!(
+                JsTsModuleMemberWrites::collect_nested(root, source, "child_process")
+                    .mutation("execSync")
+                    .is_none(),
+                "{source}"
+            );
+        }
+        for source in [
+            r#"function lookup(require) { return require('child_process'); }"#,
+            r#"function lookup() { const require = local; return require('child_process'); }"#,
+            r#"const cp = require("child_process"); cp.execSync("ls");"#,
+            r#"const { execSync } = require("child_process"); execSync("ls");"#,
+            r#"require("child_process").execSync("ls");"#,
+            r#"require("child_process");"#,
+            r#"(require("child_process"));"#,
+            r#"Object.assign(require("fs"), { execSync: fake });"#,
+        ] {
+            assert_eq!(free(source), [(true, true); 2], "{source}");
+        }
+    }
+
+    #[test]
+    fn module_load_parity_baseline_for_static_type_and_shadowed_require() {
+        let cases = [
+            (
+                r#"import type * as ns from 'child_process'; ns.execSync = fake;"#,
+                false,
+                false,
+            ),
+            (
+                r#"const require = local; require('child_process'); const \u0061 = 1;"#,
+                true,
+                false,
+            ),
+        ];
+        for (source, base_free, nested_free) in cases {
+            let tree = parse_typescript(source);
+            let root = tree.root_node();
+            assert_eq!(
+                JsTsModuleMemberWrites::collect(root, source, "child_process")
+                    .mutation("execSync")
+                    .is_none(),
+                base_free,
+                "{source}"
+            );
+            assert_eq!(
+                JsTsModuleMemberWrites::collect_nested(root, source, "child_process")
+                    .mutation("execSync")
+                    .is_none(),
+                nested_free,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#17736: nested value escape tracking changed one-level module calls")]
+    fn module_member_one_level_value_read_preserves_master_census() {
+        for (source, member) in [
+            (
+                "const cp = require('child_process'); if (cp.execSync) cp.execSync('true');",
+                "execSync",
+            ),
+            (
+                "const p = require('child_process').execSync; p.f = fake;",
+                "execSync",
+            ),
+        ] {
+            let tree = parse_javascript(source);
+            assert_eq!(
+                JsTsModuleMemberWrites::collect(tree.root_node(), source, "child_process")
+                    .mutation(member),
+                None,
+                "{source}"
+            );
+            assert!(
+                JsTsModuleMemberWrites::collect_nested(tree.root_node(), source, "child_process")
+                    .mutation(member)
+                    .is_some(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#17736: namespace path walks bypassed the mutation census budget")]
+    fn module_member_deep_paths_share_prefixes() {
+        for (suffix, refused) in [(";", true), ("();", false)] {
+            let source = format!(
+                "const cp = require('child_process'); {}cp.execSync{}{}",
+                if refused { "consume(" } else { "" },
+                ".x".repeat(400),
+                if refused { ");" } else { suffix },
+            );
+            let tree = parse_javascript(&source);
+            let root = tree.root_node();
+            let lexical = JsTsLexicalBindingIndex::build(root, &source);
+            let imports = compute_import_binder(&source, &tree);
+            let document = module_mutation_facts::extract(root, &source, &lexical, &imports);
+            assert_eq!(document.coverage, module_mutation_facts::Coverage::Complete);
+            assert!(
+                (400..=405).contains(&document.paths.len()),
+                "the 401 access prefixes are shared"
+            );
+            assert_eq!(
+                module_mutation_facts::fold_nested(&document, "child_process")
+                    .writes
+                    .mutation("execSync")
+                    .is_some(),
+                refused,
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#17736: type arguments fabricated a runtime namespace import")]
+    fn module_member_runtime_import_provenance() {
+        for (source, expected) in [
+            ("import * as forge from 'node-forge'; forge.pki.f();", true),
+            ("import forge from 'node-forge'; forge.pki.f();", true),
+            (
+                "import type * as forge from 'node-forge'; forge.pki.f();",
+                false,
+            ),
+            ("const forge = require('node-forge'); forge.pki.f();", true),
+            (
+                "const require = globalThis.fixtureLoader; const forge = require('node-forge'); forge.pki.f();",
+                false,
+            ),
+            (
+                "import * as real from 'node-forge'; const forge = factory<typeof real>(); forge.pki.f();",
+                false,
+            ),
+        ] {
+            let tree = parse_typescript(source);
+            let binder = compute_import_binder(source, &tree);
+            let start = source.rfind("forge.pki.f()").unwrap();
+            let JsTsImportBindingResolution::Exact(event) = binder.binding_at("forge", start)
+            else {
+                panic!("expected exact binder: {source}");
+            };
+            assert_eq!(
+                is_runtime_namespace_import(
+                    tree.root_node(),
+                    source,
+                    event,
+                    binder.lexical_bindings().unwrap()
+                ),
+                expected,
+                "{source}"
+            );
+            assert_eq!(
+                nested_module_call_root(
+                    tree.root_node(),
+                    source,
+                    start,
+                    start + "forge.pki.f()".len(),
+                    &binder
+                )
+                .is_some(),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#18108: repeated CommonJS binding proofs must bound shape work")]
+    fn commonjs_binding_shape_limits_are_inclusive() {
+        for size in [MAX_COMMONJS_BINDING_SHAPE, MAX_COMMONJS_BINDING_SHAPE + 1] {
+            let fields = (0..size)
+                .map(|i| format!("f{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let source = format!("const {{ {fields} }} = require('pkg'); f0();");
+            let tree = parse_javascript(&source);
+            let root = tree.root_node();
+            let decl =
+                first_named_descendant_of_kind_inclusive(root, "variable_declarator").unwrap();
+            let binder = pattern_binder_identifiers(decl.child_by_field_name("name").unwrap())[0];
+            let byte = source.rfind("f0()").unwrap();
+            let call_name = root
+                .named_descendant_for_byte_range(byte, byte + 2)
+                .unwrap();
+            let lexical = JsTsLexicalBindingIndex::build(root, &source);
+            assert_eq!(
+                exact_commonjs_binding(root, &source, &lexical, binder, call_name),
+                size == MAX_COMMONJS_BINDING_SHAPE,
+                "pattern size {size}"
+            );
+
+            let source = format!("const m = require('pkg'){}; m.f();", ".p".repeat(size));
+            let tree = parse_javascript(&source);
+            let root = tree.root_node();
+            let decl =
+                first_named_descendant_of_kind_inclusive(root, "variable_declarator").unwrap();
+            let binder = decl.child_by_field_name("name").unwrap();
+            let byte = source.rfind("m.f()").unwrap();
+            let call_name = root
+                .named_descendant_for_byte_range(byte, byte + 1)
+                .unwrap();
+            let lexical = JsTsLexicalBindingIndex::build(root, &source);
+            assert_eq!(
+                exact_commonjs_binding(root, &source, &lexical, binder, call_name),
+                size == MAX_COMMONJS_BINDING_SHAPE,
+                "member depth {size}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#18108: require stability scan must charge the shared traversal budget")]
+    fn commonjs_stability_scan_refuses_on_shared_budget_exhaustion() {
+        let source = "const m = require('node-forge'); m.pki.f();";
+        let tree = parse_javascript(source);
+        let mut full = JsTsRuntimeTraversalBudget::unbounded();
+        let (bindings, complete) =
+            JsTsLexicalBindingIndex::build_bounded(tree.root_node(), source, &mut full);
+        assert!(complete);
+        assert!(!bindings.implicit_require_may_rebind());
+        let mut limited = JsTsRuntimeTraversalBudget {
+            nodes: NodeBudget::new(full.nodes.visited() - 1),
+            facts_truncated: false,
+        };
+        let (bindings, complete) =
+            JsTsLexicalBindingIndex::build_bounded(tree.root_node(), source, &mut limited);
+        assert!(!complete);
+        assert!(limited.nodes.exhausted());
+        assert!(bindings.implicit_require_may_rebind());
+
+        let target_source = "({ a: [other, require] } = input);";
+        let target_tree = parse_javascript(target_source);
+        let assignment = first_named_descendant_of_kind_inclusive(
+            target_tree.root_node(),
+            "assignment_expression",
+        )
+        .unwrap();
+        let target = assignment.child_by_field_name("left").unwrap();
+        let mut limited = JsTsRuntimeTraversalBudget {
+            nodes: NodeBudget::new(1),
+            facts_truncated: false,
+        };
+        assert!(write_target_binder_identifiers_with(target, &mut || limited.visit()).is_none());
+        assert!(limited.nodes.exhausted());
+    }
+
+    #[test]
+    #[hardwon(
+        "#17736+#18108: import-equals requires runtime namespace provenance and a stable loader"
+    )]
+    fn module_member_runtime_import_equals_provenance() {
+        let source = "import forge = require('node-forge'); forge.pki.f();";
+        let tree = parse_typescript(source);
+        let clause =
+            first_named_descendant_of_kind_inclusive(tree.root_node(), "import_require_clause")
+                .unwrap();
+        let mut cursor = clause.walk();
+        let name = clause
+            .named_children(&mut cursor)
+            .find(|node| node.kind() == "identifier")
+            .unwrap();
+        let require_source = "const forge = require('node-forge'); forge.pki.f();";
+        let require_tree = parse_typescript(require_source);
+        let binder = compute_import_binder(require_source, &require_tree);
+        let JsTsImportBindingResolution::Exact(event) =
+            binder.binding_at("forge", require_source.rfind("forge.pki").unwrap())
+        else {
+            panic!("expected require binder");
+        };
+        let mut event = event.clone();
+        event.provenance.declaration_range = node_source_range(name);
+        assert!(is_runtime_namespace_import(
+            tree.root_node(),
+            source,
+            &event,
+            binder.lexical_bindings().unwrap(),
+        ));
+        // #18108: import-equals reads the implicit CommonJS loader too.
+        let reassigned = "import forge = require('node-forge'); require = loader; forge.pki.f();";
+        let reassigned_tree = parse_typescript(reassigned);
+        let reassigned_lexical =
+            JsTsLexicalBindingIndex::build(reassigned_tree.root_node(), reassigned);
+        assert!(!is_runtime_namespace_import(
+            reassigned_tree.root_node(),
+            reassigned,
+            &event,
+            &reassigned_lexical
+        ));
+    }
+
+    #[test]
+    #[hardwon("#17736: chained modeled calls skipped the nested module mutation key")]
+    fn module_member_chained_call_stays_open() {
+        let source = "const forge = require('node-forge'); forge.pki.make().run(); forge.pki.make(); forge.make().run();";
+        let tree = parse_javascript(source);
+        let binder = compute_import_binder(source, &tree);
+        for (call, expected) in [
+            ("forge.pki.make().run()", None),
+            (
+                "forge.pki.make()",
+                Some(Some(("node-forge".to_owned(), "pki".to_owned()))),
+            ),
+            ("forge.make().run()", Some(None)),
+        ] {
+            let start = source.rfind(call).unwrap();
+            assert_eq!(
+                nested_module_call_root(
+                    tree.root_node(),
+                    source,
+                    start,
+                    start + call.len(),
+                    &binder
+                ),
+                expected,
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#17736: alias escape refusal depended on hash iteration order")]
+    fn module_member_alias_escape_chooses_earliest_location() {
+        let source = "const a = require('child_process'); const b = require('child_process'); const {...one} = a; const {...two} = b;";
+        let tree = parse_javascript(source);
+        let expected = source.find("{...one}").unwrap();
+        for _ in 0..20 {
+            let writes =
+                JsTsModuleMemberWrites::collect_nested(tree.root_node(), source, "child_process");
+            let Some(JsTsModuleMemberMutation::Escape(range)) = writes.mutation("execSync") else {
+                panic!("expected escape");
+            };
+            assert_eq!(range.start_byte, expected);
+        }
+    }
+
+    #[test]
+    #[hardwon("#17736: escaped destructuring keys hid namespace alias mutations")]
+    fn module_member_escaped_destructuring_keys_fail_closed() {
+        for source in [
+            r#"const cp = require('child_process'); const {\u0065xecSync: run} = cp; run.f = fake;"#,
+            r#"const cp = require('child_process'); const {'\u0065xecSync': run} = cp; run.f = fake;"#,
+            r#"const {'\u0065xecSync': run} = require('child_process'); run.f = fake;"#,
+            r#"const {42: run} = require('child_process'); run.f = fake;"#,
+            r#"const cp = require('child_process'); const {[key]: run} = cp; run.f = fake;"#,
+        ] {
+            assert_module_member_mutation(source, false);
+        }
+        assert_module_member_mutation(
+            r#"const cp = require('child_process'); const {'execSync': run} = cp; run();"#,
+            true,
+        );
+    }
+
+    #[test]
+    #[hardwon("#17736: escaped alias binders and references bypassed namespace mutation tracking")]
+    fn module_member_escaped_aliases_fail_closed() {
+        for source in [
+            r#"const cp = require('child_process'); const {execSync: \u0072un} = cp; run.f = fake;"#,
+            r#"const cp = require('child_process'); const {execSync: run} = cp; \u0072un.f = fake;"#,
+            r#"const cp = require('child_process'); const {f} = cp.\u0065xecSync; f();"#,
+            r#"const cp = require('child_process'); const {f} = cp['\u0065xecSync']; f();"#,
+        ] {
+            assert_module_member_mutation(source, false);
+        }
+        let source = r#"import cp = require('child_process'); const {execSync: run} = cp; \u0072un.f = fake;"#;
+        let tree = parse_typescript(source);
+        assert!(
+            JsTsModuleMemberWrites::collect_nested(tree.root_node(), source, "child_process")
+                .mutation("execSync")
+                .is_some()
+        );
+    }
+
+    #[test]
+    #[hardwon("#17736: same-named scoped aliases made mutation lookup quadratic")]
+    fn module_member_many_scoped_aliases() {
+        let source = format!(
+            "const cp = require('child_process'); {}",
+            (0..600)
+                .map(|n| format!("function f{n}() {{ const {{execSync: run}} = cp; run(); }}"))
+                .collect::<String>()
+        );
+        assert_module_member_mutation(&source, true);
+    }
+
+    #[test]
+    #[hardwon("#17736: exported destructured namespace aliases escaped the mutation census")]
+    fn module_member_exported_alias_poisoned() {
+        for source in [
+            "const cp = require('child_process'); export const {execSync} = cp;",
+            "export const {execSync} = require('child_process');",
+            "const cp = require('child_process'); export const {f} = cp.execSync;",
+            "const {execSync} = require('child_process'); export {execSync};",
+            "const {execSync: run} = require('child_process'); export {run as action};",
+            "const {execSync} = require('child_process'); module.exports = execSync;",
+            "const {execSync} = require('child_process'); exports.run = execSync;",
+            "const {execSync} = require('child_process'); module.exports = {execSync};",
+        ] {
+            assert_module_member_mutation(source, false);
+        }
+    }
+
+    #[test]
+    #[hardwon("#17736: import-equals destructuring escaped alias tracking")]
+    fn module_member_import_equals_destructuring_fails_closed() {
+        let source = r#"import cp = require("child_process"); const {execSync} = cp; execSync.f = fake; cp.execSync();"#;
+        let tree = parse_typescript(source);
+        assert!(
+            JsTsModuleMemberWrites::collect_nested(tree.root_node(), source, "child_process")
+                .mutation("execSync")
+                .is_some()
+        );
     }
 
     #[test]
@@ -6437,6 +8771,52 @@ cp.execSync = fake;
             })
             .expect("computed-container member read");
         assert_eq!(computed_member.candidate_anchor, computed_member.range);
+    }
+
+    #[test]
+    #[hardwon("#19508: undecodable binders hid runtime reads and writes")]
+    fn runtime_undecodable_binder_preserves_unknown_reads_and_writes() {
+        use brokk_bifrost_core::analyzer::language_knowledge::{
+            RuntimeReadFacts, RuntimeRootResolution,
+        };
+        for parse in [parse_javascript as fn(&str) -> _, parse_typescript] {
+            let source = r"function f(\u{110000}) { process.env.KEY = 1; return process.env.KEY; }";
+            let tree = parse(source);
+            let facts: RuntimeReadFacts =
+                extract_js_ts_runtime_reads(tree.root_node(), source, 32).into();
+            assert!(
+                facts.reads.iter().any(|read| read.range.start_byte
+                    == source.rfind("process.env.KEY").unwrap()
+                    && read.lexical_resolution == RuntimeRootResolution::Unknown),
+                "{facts:?}"
+            );
+            assert!(
+                facts.writes.iter().any(|root| root == "process"),
+                "{facts:?}"
+            );
+
+            for (source, expected) in [
+                (
+                    "function f() { const process = {}; return process.env.KEY; }",
+                    RuntimeRootResolution::LexicallyBound,
+                ),
+                (
+                    "function f() { return process.env.KEY; }",
+                    RuntimeRootResolution::UnboundGlobal,
+                ),
+            ] {
+                let tree = parse(source);
+                let facts: RuntimeReadFacts =
+                    extract_js_ts_runtime_reads(tree.root_node(), source, 32).into();
+                assert!(
+                    facts
+                        .reads
+                        .iter()
+                        .any(|read| read.lexical_resolution == expected),
+                    "{facts:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -7030,7 +9410,64 @@ function read() {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct JsTsModuleMemberWriteMemo {
+    document: OnceLock<module_mutation_facts::Document>,
     by_module: std::sync::Mutex<HashMap<String, std::sync::Arc<JsTsModuleMemberWrites>>>,
+    nested_by_module: std::sync::Mutex<HashMap<String, std::sync::Arc<JsTsModuleMemberWrites>>>,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for JsTsModuleMemberWriteMemo {
+    fn retained_bytes(&self) -> usize {
+        let values = self
+            .by_module
+            .lock()
+            .expect("module member write memo mutex poisoned");
+        let nested = self
+            .nested_by_module
+            .lock()
+            .expect("nested module member write memo mutex poisoned");
+        std::mem::size_of::<Self>()
+            + self
+                .document
+                .get()
+                .map_or(0, |document| document.retained_heap_bytes())
+            + [&*values, &*nested]
+                .into_iter()
+                .map(|values| {
+                    brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
+                        String,
+                        std::sync::Arc<JsTsModuleMemberWrites>,
+                    )>(values.capacity())
+                        + values
+                            .iter()
+                            .map(|(name, writes)| {
+                                name.retained_bytes()
+                                    + 2 * std::mem::size_of::<usize>()
+                                    + std::mem::size_of::<JsTsModuleMemberWrites>()
+                                    + brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
+                                        String,
+                                        Range,
+                                    )>(writes.named.capacity())
+                                    + brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
+                                        String,
+                                        ModuleRefusalOrder,
+                                    )>(
+                                        writes.named_order.capacity()
+                                    )
+                                    + writes
+                                        .named_order
+                                        .keys()
+                                        .map(|name| name.retained_bytes())
+                                        .sum::<usize>()
+                                    + writes
+                                        .named
+                                        .keys()
+                                        .map(|name| name.retained_bytes())
+                                        .sum::<usize>()
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
 }
 
 impl JsTsModuleMemberWriteMemo {
@@ -7055,9 +9492,35 @@ impl JsTsModuleMemberWriteMemo {
         if let Some(writes) = by_module.get(module) {
             return std::sync::Arc::clone(writes);
         }
-        let writes = std::sync::Arc::new(JsTsModuleMemberWrites::collect_with(
-            root, source, module, lexical, imports,
-        ));
+        let document = self
+            .document
+            .get_or_init(|| module_mutation_facts::extract(root, source, lexical, imports));
+        let writes = std::sync::Arc::new(module_mutation_facts::fold_base(document, module).writes);
+        by_module.insert(module.to_owned(), std::sync::Arc::clone(&writes));
+        writes
+    }
+    /// Stronger file-local namespace-value escape evidence for nested calls.
+    #[doc(hidden)]
+    pub fn nested_writes(
+        &self,
+        root: Node<'_>,
+        source: &str,
+        module: &str,
+        lexical: &JsTsLexicalBindingIndex,
+        imports: &JsTsImportBinder,
+    ) -> std::sync::Arc<JsTsModuleMemberWrites> {
+        let mut by_module = self
+            .nested_by_module
+            .lock()
+            .expect("nested module member write memo mutex poisoned");
+        if let Some(writes) = by_module.get(module) {
+            return std::sync::Arc::clone(writes);
+        }
+        let document = self
+            .document
+            .get_or_init(|| module_mutation_facts::extract(root, source, lexical, imports));
+        let writes =
+            std::sync::Arc::new(module_mutation_facts::fold_nested(document, module).writes);
         by_module.insert(module.to_owned(), std::sync::Arc::clone(&writes));
         writes
     }

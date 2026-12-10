@@ -46,9 +46,9 @@ impl ToolchainOutcome {
     /// Binding requires the verified compiler release, channel and commit.
     pub fn matches_verified_release(
         &self,
-        receipt: &brokk_bifrost_semantic::analyzer::semantic_model::VerifiedSysrootReceipt,
+        receipt: &brokk_bifrost_semantic_model::analyzer::semantic_model::VerifiedSysrootReceipt,
     ) -> bool {
-        use brokk_bifrost_semantic::analyzer::semantic_model::RustToolchainChannel;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::RustToolchainChannel;
         let expected = &receipt.provenance.toolchain;
         let channel = match expected.channel {
             RustToolchainChannel::Stable => "stable",
@@ -105,7 +105,10 @@ impl Clone for ToolchainAuthority {
 }
 impl ToolchainAuthority {
     pub fn new(project: Arc<dyn brokk_bifrost_core::analyzer::project::Project>) -> Self {
-        let root = project.root().to_owned();
+        let root = project
+            .host_external_context()
+            .and_then(|host| host.host_root.clone())
+            .unwrap_or_else(|| project.root().to_owned());
         let update_selector_digest =
             selected_selectors(project.as_ref(), &CancellationToken::default())
                 .ok()
@@ -128,7 +131,10 @@ impl ToolchainAuthority {
         &self,
         project: Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
     ) -> Self {
-        let root = project.root().to_owned();
+        let root = project
+            .host_external_context()
+            .and_then(|host| host.host_root.clone())
+            .unwrap_or_else(|| project.root().to_owned());
         let update_selector_digest =
             selected_selectors(project.as_ref(), &CancellationToken::default())
                 .ok()
@@ -403,11 +409,15 @@ fn selected_selectors(
     project: &dyn brokk_bifrost_core::analyzer::project::Project,
     cancellation: &CancellationToken,
 ) -> Result<SelectorInputs, SelectionRefused> {
+    let root = project
+        .host_external_context()
+        .and_then(|host| host.host_root.as_deref())
+        .unwrap_or_else(|| project.root());
     selected_selectors_in_context(
         project,
         cancellation,
         std::env::var_os("PATH"),
-        rustup_home(project.root()),
+        rustup_home(root),
     )
 }
 fn selected_selectors_in_context(
@@ -416,29 +426,190 @@ fn selected_selectors_in_context(
     paths: Option<std::ffi::OsString>,
     home: Option<PathBuf>,
 ) -> Result<SelectorInputs, SelectionRefused> {
-    let mut consistent = true;
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    if let Some(host) = project.host_external_context() {
+        let root = host.host_root.as_deref().ok_or(SelectionRefused::Stale)?;
+        let consistent = std::cell::Cell::new(true);
+        let read = |path: &Path| -> std::io::Result<Vec<u8>> {
+            if let Ok(relative) = path.strip_prefix(root) {
+                let (file, kind) = project.lookup_literal(relative);
+                let selected = match kind {
+                    WorkspacePathKind::Absent => Err(std::io::ErrorKind::NotFound.into()),
+                    WorkspacePathKind::File => project
+                        .read_file_snapshot(&file.expect("file observation names the file"))
+                        .map(|snapshot| snapshot.bytes().to_vec()),
+                    _ => Err(std::io::Error::other("selector authority unavailable")),
+                };
+                // The selected tree supplies the answer, but the external
+                // process runs in this host checkout. It can prove the same
+                // toolchain only when the process will see the same selector.
+                let host_value = std::fs::read(path);
+                let agrees = match (&selected, &host_value) {
+                    (Ok(selected), Ok(host)) => selected == host,
+                    (Err(selected), Err(host)) => {
+                        selected.kind() == std::io::ErrorKind::NotFound
+                            && host.kind() == std::io::ErrorKind::NotFound
+                    }
+                    _ => false,
+                };
+                if !agrees {
+                    consistent.set(false);
+                }
+                selected
+            } else {
+                std::fs::read(path)
+            }
+        };
+        let (digest, refusal) = selectors_from(
+            root,
+            std::env::var_os("RUSTUP_TOOLCHAIN"),
+            home.clone(),
+            read,
+            read,
+        );
+        if cancellation.is_cancelled() {
+            return Err(SelectionRefused::Cancelled);
+        }
+        if !consistent.get() {
+            return Err(SelectionRefused::Stale);
+        }
+        let mut hash = CanonicalHasher::new(RUST_TOOLCHAIN_CODE_DOMAIN);
+        hash.value(&digest);
+        let compiler =
+            rustc_in_paths(root, paths).and_then(|path| vetted_compiler_path(root, &path));
+        match &compiler {
+            Ok(path) => {
+                hash.value(path.as_os_str().as_encoded_bytes());
+                hash_compiler_identity(path, &mut hash).map_err(|_| SelectionRefused::Stale)?;
+            }
+            Err(cause) => hash.value(format!("path-compiler-refused:{cause:?}").as_bytes()),
+        }
+        return Ok(SelectorInputs {
+            digest: hash.finish(),
+            refusal,
+            compiler,
+            home,
+        });
+    }
+    let consistent = std::cell::Cell::new(true);
+    // Both selector domains consult the view before using host authority. An
+    // alias into the workspace is an in-view input even for RUSTUP_HOME.
+    let selected_read = |path: &Path| -> std::io::Result<Vec<u8>> {
+        let observation = match project.observe_absolute_path(path) {
+            Ok(observation) => observation,
+            Err(error) => {
+                consistent.set(false);
+                return Err(error);
+            }
+        };
+        match observation.kind {
+            WorkspacePathKind::Absent => {
+                let file = brokk_bifrost_core::analyzer::ProjectFile::new(
+                    project.root(),
+                    observation.workspace_rel,
+                );
+                let selected = project.read_file_snapshot(&file);
+                let disk = project.read_disk_bytes(&file);
+                if !matches!((&selected, &disk), (Err(a), Err(b)) if a.kind() == std::io::ErrorKind::NotFound && b.kind() == std::io::ErrorKind::NotFound)
+                {
+                    consistent.set(false);
+                }
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+            WorkspacePathKind::File => {
+                let Some(file) = project.file_by_rel_path(&observation.workspace_rel) else {
+                    consistent.set(false);
+                    return Err(std::io::Error::other("selector admission unavailable"));
+                };
+                let selected = project
+                    .read_file_snapshot(&file)
+                    .map(|snapshot| snapshot.bytes().to_vec());
+                let disk = project.read_disk_bytes(&file);
+                let agrees = match (&selected, &disk) {
+                    (Ok(selected), Ok(disk)) => selected == disk,
+                    (Err(selected), Err(disk)) => {
+                        selected.kind() == std::io::ErrorKind::NotFound
+                            && disk.kind() == std::io::ErrorKind::NotFound
+                    }
+                    _ => false,
+                };
+                if !agrees {
+                    consistent.set(false);
+                }
+                selected
+            }
+            _ => {
+                consistent.set(false);
+                Err(std::io::Error::other("selector authority unavailable"))
+            }
+        }
+    };
     let inputs = selectors_from(
         project.root(),
         std::env::var_os("RUSTUP_TOOLCHAIN"),
         home.clone(),
         |path| {
-            let disk = std::fs::read(path);
-            let Some(file) = project.file_by_abs_path_allow_missing(path) else {
-                return disk;
+            // Only strict ancestors outside the workspace use host authority.
+            if path.parent().is_some_and(|parent| {
+                parent != project.root() && project.root().starts_with(parent)
+            }) {
+                std::fs::read(path)
+            } else {
+                selected_read(path)
+            }
+        },
+        |path| {
+            // Environment-selected settings outside the view are explicitly
+            // host-owned. Resolve only that host coordinate to detect aliases
+            // into the workspace before granting the host read.
+            let resolved = match path.canonicalize() {
+                Ok(resolved) => Ok(resolved),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // A missing rustup home is an absent selector, not
+                    // staleness: resolve through the nearest existing
+                    // ancestor so alias detection still sees through links
+                    // above the missing tail.
+                    resolve_existing_ancestor(path)
+                }
+                Err(error) => Err(error),
             };
-            let selected = project
-                .read_file_snapshot(&file)
-                .map(|snapshot| snapshot.bytes().to_vec());
-            let agrees = match (&selected, &disk) {
-                (Ok(selected), Ok(disk)) => selected == disk,
-                (Err(selected), Err(disk)) => selected.kind() == disk.kind(),
-                _ => false,
-            };
-            consistent &= agrees;
-            selected
+            if path.starts_with(project.root()) {
+                selected_read(path)
+            } else {
+                match resolved {
+                    Ok(resolved) if resolved.starts_with(project.root()) => {
+                        selected_read(&resolved)
+                    }
+                    Ok(resolved) => match project.observe_absolute_path(&resolved) {
+                        Ok(observation) if observation.observed_root.is_some() => {
+                            selected_read(&resolved)
+                        }
+                        Ok(observation) if observation.kind == WorkspacePathKind::Indeterminate => {
+                            consistent.set(false);
+                            Err(std::io::Error::other(
+                                "rustup settings boundary indeterminate",
+                            ))
+                        }
+                        Err(error)
+                            if brokk_bifrost_core::contained_read::refusal(&error).is_some() =>
+                        {
+                            std::fs::read(path)
+                        }
+                        Ok(_) => std::fs::read(path),
+                        Err(error) => {
+                            consistent.set(false);
+                            Err(error)
+                        }
+                    },
+                    Err(error) => {
+                        consistent.set(false);
+                        Err(error)
+                    }
+                }
+            }
         },
     );
-    if !consistent {
+    if !consistent.get() {
         return Err(SelectionRefused::Stale);
     }
     if cancellation.is_cancelled() {
@@ -469,10 +640,43 @@ fn selectors_with_override(
     root: &Path,
     toolchain_override: Option<std::ffi::OsString>,
 ) -> ([u8; 32], Option<Unavailable>) {
-    selectors_from(root, toolchain_override, rustup_home(root), |path| {
-        std::fs::read(path)
-    })
+    selectors_from(
+        root,
+        toolchain_override,
+        rustup_home(root),
+        |path| std::fs::read(path),
+        |path| std::fs::read(path),
+    )
 }
+/// The path `path` would canonicalize to if its missing tail existed: the
+/// canonicalization of the nearest existing ancestor with the uncanonicalized
+/// suffix rejoined. A rustup home that was never created still resolves, so
+/// its absence reads as an absent selector instead of a canonicalization
+/// failure.
+fn resolve_existing_ancestor(path: &Path) -> std::io::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut ancestor = path;
+    loop {
+        match ancestor.canonicalize() {
+            Ok(canonical) => {
+                let mut resolved = canonical;
+                for name in missing.iter().rev() {
+                    resolved.push(name);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = ancestor.file_name() else {
+                    return Err(error);
+                };
+                missing.push(name.to_owned());
+                ancestor = ancestor.parent().expect("a file name implies a parent");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn rustup_home(root: &Path) -> Option<PathBuf> {
     let home = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
@@ -555,7 +759,8 @@ fn selectors_from(
     root: &Path,
     toolchain_override: Option<std::ffi::OsString>,
     home: Option<PathBuf>,
-    mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    mut read_ancestor: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    mut read_host_settings: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
 ) -> ([u8; 32], Option<Unavailable>) {
     let mut hash = CanonicalHasher::new(RUST_TOOLCHAIN_CODE_DOMAIN);
     let mut refusal = None;
@@ -565,7 +770,7 @@ fn selectors_from(
         for name in ["rust-toolchain", "rust-toolchain.toml"] {
             let path = ancestor.join(name);
             hash.value(path.as_os_str().as_encoded_bytes());
-            match read(&path) {
+            match read_ancestor(&path) {
                 Ok(bytes) => {
                     hash.value(b"present");
                     hash.value(&bytes);
@@ -606,7 +811,7 @@ fn selectors_from(
         } else {
             root.join(home)
         };
-        match read(&home.join("settings.toml")) {
+        match read_host_settings(&home.join("settings.toml")) {
             Ok(bytes) => {
                 hash.value(&bytes);
                 settings = match std::str::from_utf8(&bytes)
@@ -633,9 +838,7 @@ fn selectors_from(
             .and_then(toml::Value::as_table);
         for (ancestor, file) in files {
             // rustup walks toward the root; a directory override wins a tie.
-            let canonical = ancestor
-                .canonicalize()
-                .unwrap_or_else(|_| ancestor.to_owned());
+            let canonical = ancestor.to_owned();
             if overrides.is_some_and(|o| o.contains_key(&canonical.to_string_lossy().to_string())) {
                 break;
             }
@@ -970,6 +1173,87 @@ mod tests {
         ToolchainAuthority::new(Arc::new(
             brokk_bifrost_core::analyzer::project::FilesystemProject::new(root).unwrap(),
         ))
+    }
+
+    #[test]
+    fn a_missing_rustup_home_is_an_absent_selector_not_staleness() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        // The rustup home directory itself was never created.
+        let home = outside.path().join("rustup");
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(
+            workspace.path().to_owned(),
+        )
+        .unwrap();
+        let inputs = selected_selectors_in_context(
+            &project,
+            &CancellationToken::default(),
+            None,
+            Some(home),
+        );
+        assert!(inputs.is_ok(), "{:?}", inputs.err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rustup_home_aliased_into_the_workspace_is_read_as_a_workspace_input() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let inner = workspace.path().join("rustup-inner");
+        std::fs::create_dir(&inner).unwrap();
+        let alias = outside.path().join("rustup-alias");
+        std::os::unix::fs::symlink(&inner, &alias).unwrap();
+        let fs_project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(
+            workspace.path().to_owned(),
+        )
+        .unwrap();
+
+        // Baseline digest when the aliased settings.toml does not exist.
+        let absent = selected_selectors_in_context(
+            &fs_project,
+            &CancellationToken::default(),
+            None,
+            Some(alias.clone()),
+        )
+        .expect("a missing aliased settings.toml selects without staleness");
+
+        // Writing settings.toml inside the workspace changes the FilesystemProject
+        // digest (proving it was consulted), whereas an empty FileSetProject over
+        // the same workspace still sees it as absent (proving the alias routed
+        // through selected project authority, never ambient host std::fs::read).
+        std::fs::write(
+            inner.join("settings.toml"),
+            "default_toolchain = \"stable\"\n",
+        )
+        .unwrap();
+        let admitted = selected_selectors_in_context(
+            &fs_project,
+            &CancellationToken::default(),
+            None,
+            Some(alias.clone()),
+        )
+        .expect("an admitted aliased settings.toml selects without staleness");
+        assert_ne!(admitted.digest, absent.digest);
+
+        // An empty FileSetProject over the same workspace routes the aliased
+        // settings.toml through `selected_read` (not host `std::fs::read`),
+        // which detects that the selected view omits the disk file and refuses
+        // selection as Stale.
+        let excluded_project = brokk_bifrost_core::analyzer::project::FileSetProject::new(
+            workspace.path().to_owned(),
+            Vec::new(),
+        );
+        let excluded = selected_selectors_in_context(
+            &excluded_project,
+            &CancellationToken::default(),
+            None,
+            Some(alias),
+        );
+        assert!(
+            matches!(excluded, Err(SelectionRefused::Stale)),
+            "expected Stale when aliased workspace settings.toml is excluded from selected view, got {:?}",
+            excluded.err()
+        );
     }
     #[cfg(unix)]
     #[test]
@@ -1443,15 +1727,14 @@ mod tests {
     }
 
     #[test]
-    fn changed_overlay_selector_refuses_disk_observation() {
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
+    fn changed_selector_refuses_stale_observation() {
         let temp = tempfile::tempdir().unwrap();
         let content = "[toolchain]\nchannel = 'stable'\n";
         std::fs::write(temp.path().join("rust-toolchain.toml"), content).unwrap();
         let authority = test_authority(temp.path().to_owned());
-        // The analyzer canonicalizes its root, so key the overlay and the
-        // observed sysroot by that root. A raw temp path differs where `/var`
-        // is a symlink to `/private/var` (macOS), and the overlay would miss.
+        // The analyzer canonicalizes its root, so key the observed sysroot by
+        // that root. A raw temp path differs where `/var` is a symlink to
+        // `/private/var` (macOS).
         let root = authority.project.root().to_path_buf();
         let path = root.join("rust-toolchain.toml");
         authority.refresh_with(|| {
@@ -1464,9 +1747,7 @@ mod tests {
                 sysroot: root.clone(),
             })
         });
-        let overlay = Arc::new(OverlayProject::new(authority.project.clone()));
-        assert!(overlay.set(path.clone(), content.into()));
-        let updated = authority.clone_for_project(overlay.clone());
+        let updated = authority.clone_for_project(authority.project.clone());
         let question = updated.questions().remove(0);
         let answer = || {
             updated.answer(
@@ -1477,7 +1758,7 @@ mod tests {
             )
         };
         assert!(answer().unwrap().certified);
-        assert!(overlay.set(path, "[toolchain]\nchannel = 'beta'\n".into()));
+        std::fs::write(&path, "[toolchain]\nchannel = 'beta'\n").unwrap();
         assert!(matches!(answer(), Err(SelectionRefused::Stale)));
     }
 
@@ -1574,7 +1855,7 @@ mod tests {
         assert_eq!(first.selector_digest, second.selector_digest);
         assert_eq!(second.outcome, identity("second"));
         assert_ne!(first.answer_digest, second.answer_digest);
-        use brokk_bifrost_semantic::analyzer::semantic_model::*;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::*;
         let mut receipt = VerifiedSysrootReceipt {
             path: "core.json".into(),
             provenance: RustSysrootProvenance {

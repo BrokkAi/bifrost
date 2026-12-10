@@ -3,7 +3,7 @@
 use super::*;
 // Preserve the overlay path even when names arrive through the parent glob.
 #[allow(unused_imports)]
-pub use brokk_bifrost_semantic::analyzer::semantic_model::overlay::java_hierarchy::*;
+pub use brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::java_hierarchy::*;
 impl SemanticModelOverlay {
     /// Direct nominal parents and whether their inventory is exhaustive.
     /// Missing inventories retain authored edges without closing a family.

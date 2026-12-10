@@ -10,6 +10,7 @@ use notify::{
 };
 use std::mem;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -72,10 +73,68 @@ pub struct ProjectChangeWatcher {
     /// monitoring once that authority returns as a real directory.
     retry_exclude_authority: bool,
     retry_index_authority: bool,
+    /// The project root as it was when the watcher started (#15989).
+    anchor: RootAnchor,
+    /// Set whenever `anchor` failed to verify, cleared when the next
+    /// `rearm_exclude_watch` finds it verifying again and queues the refresh.
+    root_replacement_observed: AtomicBool,
     pending: Arc<Mutex<PendingChanges>>,
     #[cfg(test)]
     rearm_failure: Option<String>,
+    #[cfg(test)]
+    test_event_handler: Option<Mutex<TestEventHandler>>,
 }
+
+/// The watched project root and the identity of the directory it named when the
+/// watcher started.
+///
+/// Containment governs components inside the checkout. Ancestors above the
+/// root belong to the host environment (a mounted-folder volume, a junction, a
+/// symlinked home) and are never refused one by one; see `ensure_real_directory`.
+/// Protection against the root being replaced after startup comes from this
+/// identity instead: `verify` fails when the path now names another directory.
+/// Holding the handle keeps the directory's file id from being reused.
+struct RootAnchor {
+    root: PathBuf,
+    identity: same_file::Handle,
+}
+
+impl RootAnchor {
+    fn new(root: &Path) -> Result<Self, String> {
+        ensure_real_directory(root, root)?;
+        let identity = same_file::Handle::from_path(root).map_err(|err| {
+            format!(
+                "Failed to identify watched directory {}: {err}",
+                root.display()
+            )
+        })?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            identity,
+        })
+    }
+
+    /// Fail when the root is no longer a real directory or no longer the
+    /// directory the watcher anchored to.
+    fn verify(&self) -> Result<(), String> {
+        ensure_real_directory(&self.root, &self.root)?;
+        let current = same_file::Handle::from_path(&self.root).map_err(|err| {
+            format!(
+                "Failed to identify watched directory {}: {err}",
+                self.root.display()
+            )
+        })?;
+        if current != self.identity {
+            return Err(format!(
+                "Watched directory {} was replaced after the watcher started",
+                self.root.display()
+            ));
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+type TestEventHandler = Box<dyn FnMut(notify::Result<Event>) + Send>;
 
 enum WatcherBackend {
     Recommended { _watcher: RecommendedWatcher },
@@ -104,6 +163,19 @@ impl ProjectChangeWatcher {
         Self::start_polling_with_claimed_files_for_tests(project, &[])
     }
 
+    /// A polling watcher that never scans on its own, so a test that renames
+    /// watched paths controls exactly which deltas exist when it asserts.
+    #[cfg(all(test, unix))]
+    pub(crate) fn start_unpolled_for_tests(project: Arc<dyn Project>) -> Result<Self, String> {
+        let handler_project = Arc::clone(&project);
+        Self::start_with_backend(project, &[], move |pending| {
+            let config = watcher_config().with_poll_interval(Duration::from_secs(24 * 60 * 60));
+            PollWatcher::new(event_handler(&handler_project, pending), config)
+                .map(|watcher| WatcherBackend::Poll { _watcher: watcher })
+                .map_err(|err| format!("Failed to create polling project watcher: {err}"))
+        })
+    }
+
     #[doc(hidden)]
     pub fn start_polling_with_claimed_files_for_tests(
         project: Arc<dyn Project>,
@@ -125,8 +197,10 @@ impl ProjectChangeWatcher {
         claimed_files: &[ProjectFile],
         create_backend: impl FnOnce(&Arc<Mutex<PendingChanges>>) -> Result<WatcherBackend, String>,
     ) -> Result<Self, String> {
-        ensure_real_directory(project.root())?;
+        let anchor = RootAnchor::new(project.root())?;
         let pending = Arc::new(Mutex::new(PendingChanges::default()));
+        #[cfg(test)]
+        let test_event_handler: TestEventHandler = Box::new(event_handler(&project, &pending));
         let mut watcher = create_backend(&pending)?;
         let recursive_roots = match &mut watcher {
             WatcherBackend::Recommended { _watcher } => {
@@ -157,15 +231,64 @@ impl ProjectChangeWatcher {
             recursive_exclude_ancestor,
             retry_exclude_authority: false,
             retry_index_authority: false,
+            anchor,
+            root_replacement_observed: AtomicBool::new(false),
             pending,
             #[cfg(test)]
             rearm_failure: None,
+            #[cfg(test)]
+            test_event_handler: Some(Mutex::new(test_event_handler)),
         })
+    }
+
+    /// Whether the watched root now names another directory than the one this
+    /// watcher anchored to, or is no longer a real directory (#15989). A
+    /// replaced root raises no event, so the owner asks. Every mismatch seen is
+    /// remembered, so the full refresh owed for changes made while the root was
+    /// swapped away is queued once the anchor verifies again, even if no owner
+    /// call observed the mismatch itself.
+    pub(crate) fn root_replaced(&self) -> bool {
+        let replaced = self.anchor.verify().is_err();
+        if replaced {
+            self.root_replacement_observed
+                .store(true, Ordering::Relaxed);
+        }
+        replaced
+    }
+
+    /// The root this watcher anchored to.
+    pub(crate) fn root(&self) -> &Path {
+        &self.anchor.root
     }
 
     /// Owner-side maintenance only: notify registration may wait on its
     /// callback thread. Never call this while holding pending's mutex.
     pub(crate) fn rearm_exclude_watch(&mut self) -> Result<(), String> {
+        // Verify on every call, before the early return below. A replaced root
+        // is terminal for this watcher: nothing is re-armed under it and no
+        // pending state is consumed, so the owner reports the error and the
+        // next call verifies again.
+        if self.root_replaced() {
+            return Err(format!(
+                "workspace root {} was replaced after it was opened; restore the original directory or restart the Bifrost server to open the new one",
+                self.anchor.root.display()
+            ));
+        }
+        if self
+            .root_replacement_observed
+            .swap(false, Ordering::Relaxed)
+        {
+            // The root verifies again, so it is the directory this watcher has
+            // watched all along; whatever changed while it was swapped away
+            // went unobserved.
+            let mut state = self
+                .pending
+                .lock()
+                .expect("project watcher pending state poisoned");
+            state.requires_full_refresh = true;
+            state.revalidate_listing = true;
+            state.ignore_input_changed = true;
+        }
         // Consume only the current request. Events during registration must
         // remain pending; a registration failure restores the consumed request.
         let triggered_by_event = mem::take(
@@ -213,7 +336,7 @@ impl ProjectChangeWatcher {
                 // error loop or re-register an unsafe watch. Record per-authority
                 // retry so a later owner-side call restores monitoring once that
                 // authority comes back as a real directory.
-                if ensure_real_directory(authority).is_err() {
+                if ensure_real_directory(&self.anchor.root, authority).is_err() {
                     if is_exclude {
                         next_retry_exclude = true;
                     } else {
@@ -229,7 +352,8 @@ impl ProjectChangeWatcher {
                     }
                     continue;
                 }
-                let path = existing_bounded_watch_directory(authority, directory)?;
+                let path =
+                    existing_bounded_watch_directory(&self.anchor.root, authority, directory)?;
                 let is_recursive = self.recursive_exclude_ancestor.as_ref() == Some(&path);
                 let config = if is_recursive {
                     WatchPathConfig::new(RecursiveMode::Recursive)
@@ -326,14 +450,20 @@ impl ProjectChangeWatcher {
             recursive_exclude_ancestor: None,
             retry_exclude_authority: false,
             retry_index_authority: false,
+            anchor: RootAnchor::new(
+                &std::env::current_dir().expect("the test working directory must exist"),
+            )
+            .expect("the test working directory must be a real directory"),
+            root_replacement_observed: AtomicBool::new(false),
             pending: Arc::new(Mutex::new(PendingChanges::default())),
             rearm_failure: None,
+            test_event_handler: None,
         }
     }
 
     /// Drive one full scan of a polling backend and block until it finishes,
     /// so polling tests never sleep on the poll interval.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub(crate) fn poll_once_for_tests(&self) {
         if let WatcherBackend::Poll { _watcher } = &self._watcher {
             _watcher.poll_blocking().expect("poll watcher cycle");
@@ -342,7 +472,15 @@ impl ProjectChangeWatcher {
 
     #[cfg(test)]
     pub(crate) fn deliver_event_for_tests(&self, project: &Arc<dyn Project>, event: Event) {
-        event_handler(project, &self.pending)(Ok(event));
+        // Real watchers capture Git authority paths at startup. Rediscovering
+        // them after a removal or symlink swap would make injected events depend
+        // on whether the asynchronous backend callback had already arrived.
+        if let Some(handler) = &self.test_event_handler {
+            handler.lock().unwrap()(Ok(event));
+        } else {
+            // Accumulator-only watchers have no project until event delivery.
+            event_handler(project, &self.pending)(Ok(event));
+        }
     }
 
     #[cfg(test)]
@@ -386,6 +524,11 @@ impl ProjectChangeWatcher {
     /// pending-state mutex, never the caller's session lock, so callers can
     /// decide whether an exclusive lock is worth taking before acquiring one.
     pub fn has_pending(&self) -> bool {
+        // A replaced root, and the recovery after one, must reach the delivery
+        // path, where `rearm_exclude_watch` reports it or queues the refresh.
+        if self.root_replaced() || self.root_replacement_observed.load(Ordering::Relaxed) {
+            return true;
+        }
         let pending = self
             .pending
             .lock()
@@ -395,16 +538,20 @@ impl ProjectChangeWatcher {
             || pending.revalidate_listing
             || !pending.files.is_empty()
             || (self.retry_exclude_authority
-                && self
-                    .exclude_authority
-                    .as_deref()
-                    .is_some_and(|authority| ensure_real_directory(authority).is_ok()))
+                && self.exclude_authority.as_deref().is_some_and(|authority| {
+                    ensure_real_directory(&self.anchor.root, authority).is_ok()
+                }))
             || (self.retry_index_authority
-                && self
-                    .index_authority
-                    .as_deref()
-                    .is_some_and(|authority| ensure_real_directory(authority).is_ok()))
+                && self.index_authority.as_deref().is_some_and(|authority| {
+                    ensure_real_directory(&self.anchor.root, authority).is_ok()
+                }))
     }
+}
+
+fn is_packs_config_path(project: &dyn Project, path: &std::path::Path) -> bool {
+    project
+        .analyzer_owned_paths()
+        .matches_workspace_path(path, std::path::Path::new(".bifrost/packs.json"))
 }
 
 fn event_handler(
@@ -413,25 +560,61 @@ fn event_handler(
 ) -> impl FnMut(notify::Result<Event>) + Send + 'static {
     let pending_for_callback = Arc::clone(pending);
     let project_for_callback = Arc::clone(project);
-    let owned_paths = watcher_owned_paths(project.as_ref());
+    watcher_owned_paths(project.as_ref());
     let exclude_directory = git_exclude_target(project.as_ref()).map(|t| t.event_path);
     let index_path = git_index_target(project.as_ref()).map(|t| t.event_path);
     move |result: notify::Result<Event>| {
         brokk_bifrost_analysis::analyzer::without_project_reads(|| match result {
-            Ok(event) => handle_event_with_exclude_directory(
-                &project_for_callback,
-                &owned_paths,
-                &pending_for_callback,
-                event,
-                exclude_directory.as_deref(),
-                index_path.as_deref(),
-            ),
+            Ok(event) => {
+                if event
+                    .paths
+                    .iter()
+                    .any(|path| is_packs_config_path(project_for_callback.as_ref(), path))
+                {
+                    brokk_bifrost_analysis::analyzer::generated_paths::refresh_project(
+                        project_for_callback.as_ref(),
+                    );
+                }
+                let owned_paths = project_for_callback.analyzer_owned_paths();
+                handle_event_with_exclude_directory(
+                    &project_for_callback,
+                    &owned_paths,
+                    &pending_for_callback,
+                    event,
+                    exclude_directory.as_deref(),
+                    index_path.as_deref(),
+                )
+            }
             Err(_) => {
-                project_for_callback.invalidate_cached_file_listing();
-                mark_full_refresh(&pending_for_callback);
+                handle_lost_watch_event(
+                    &pending_for_callback,
+                    exclude_directory.as_deref(),
+                    index_path.as_deref(),
+                );
             }
         })
     }
+}
+
+/// A watcher error or rescan cannot reliably name every changed path: the cached
+/// listing cannot be point-updated from it. Do not drop the live listing here.
+/// A notification that carries no workspace edit must not move the project
+/// view under an in-flight request, whose reader admitted its selections for
+/// that view. The full refresh re-lists the workspace at the next request
+/// boundary, under the publication lock, so no change goes unobserved.
+fn handle_lost_watch_event(
+    pending: &Arc<Mutex<PendingChanges>>,
+    exclude_directory: Option<&Path>,
+    index_path: Option<&Path>,
+) {
+    let mut state = pending
+        .lock()
+        .expect("project watcher pending state poisoned");
+    state.requires_full_refresh = true;
+    let has_git_input_watch = exclude_directory.is_some() || index_path.is_some();
+    state.rearm_exclude_watch |= has_git_input_watch;
+    state.revalidate_listing |= has_git_input_watch;
+    state.ignore_input_changed |= exclude_directory.is_some();
 }
 
 /// The generated paths a workspace watcher must ignore.
@@ -443,20 +626,8 @@ fn event_handler(
 /// invalidate the dependency evidence and start a pack refresh, so these
 /// generated writes must not look like workspace edits.
 fn watcher_owned_paths(project: &dyn Project) -> AnalyzerOwnedPaths {
-    let root = project.root();
-    let mut owned = AnalyzerOwnedPaths::new(root);
-    // Activation reports an invalid or unreadable packs document as an
-    // unavailable session state; the watcher then has no configured catalog to
-    // exclude and falls back to the default location activation would use.
-    let catalog = crate::analyzer::packs_document::load_workspace_packs_config_at(root)
-        .ok()
-        .flatten()
-        .and_then(|config| config.catalog().map(Path::to_path_buf))
-        .unwrap_or_else(|| {
-            crate::analyzer::semantic_model::catalog::default_semantic_pack_catalog_root(root)
-        });
-    owned = owned.with_extra_directory(root, root.join(catalog));
-    owned
+    brokk_bifrost_analysis::analyzer::generated_paths::refresh_project(project);
+    project.analyzer_owned_paths().as_ref().clone()
 }
 
 #[cfg(test)]
@@ -488,16 +659,23 @@ fn handle_event_with_exclude_directory(
     exclude_directory: Option<&Path>,
     index_path: Option<&Path>,
 ) {
+    if event.need_rescan() {
+        handle_lost_watch_event(pending, exclude_directory, index_path);
+        return;
+    }
+
     if matches!(event.kind, EventKind::Access(_)) {
         return;
     }
 
     if event.paths.is_empty() {
-        project.invalidate_cached_file_listing();
-        mark_full_refresh(pending);
+        handle_lost_watch_event(pending, exclude_directory, index_path);
         return;
     }
 
+    // Priority is a security contract: exclude_directory -> index_path ->
+    // git_internal_disposition MUST run strictly BEFORE owned_paths.contains.
+    // Otherwise general .git exclusion swallows HEAD/ref/index/exclude refreshes.
     // `.git` internals are never project files: the workspace walk refuses to
     // descend a `.git` directory and the git-backed listing cannot report one,
     // so they are split off before anything below reads or drops the listing.
@@ -511,6 +689,17 @@ fn handle_event_with_exclude_directory(
     let mut git_ref_state_changed = false;
     let mut paths = Vec::with_capacity(event.paths.len());
     for path in &event.paths {
+        // Configuration remains an authority even when its catalog encloses it.
+        if is_packs_config_path(project.as_ref(), path) {
+            project.invalidate_cached_file_listing();
+            mark_full_refresh(pending);
+            pending
+                .lock()
+                .expect("project watcher pending state poisoned")
+                .files
+                .insert(ProjectFile::new(project.root(), ".bifrost/packs.json"));
+            continue;
+        }
         let lifecycle = matches!(
             event.kind,
             EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
@@ -734,17 +923,33 @@ enum ContainedPathState {
     Error,
 }
 
-/// Verify that `root` is an absolute path to a real directory with zero
-/// symlink or `..` components anywhere from the filesystem root down to `root`.
-fn ensure_real_directory(root: &Path) -> Result<(), String> {
-    if !root.is_absolute() {
+/// Whether `path` is a strict ancestor of `anchor_root`: a host-environment
+/// prefix of the watched root (#15989).
+///
+/// The root is canonical when the project is built, and a component above it can
+/// still be a symlink, a junction, or a mounted-folder volume (a CI runner's
+/// work directory). None of those is inside the checkout, so containment does
+/// not govern them; `RootAnchor::verify` guards against the root being
+/// replaced.
+fn is_host_ancestor(anchor_root: &Path, path: &Path) -> bool {
+    anchor_root != path && anchor_root.starts_with(path)
+}
+
+/// Verify that `path` is an absolute path to a real directory with no `..`
+/// component, and that no component of it is a symlink or reparse point,
+/// except strict ancestors of `anchor_root`, which are host environment and are
+/// not inspected. The root itself, everything below it, and any path off the
+/// root's ancestor chain (an external linked-worktree common directory) are
+/// inspected.
+fn ensure_real_directory(anchor_root: &Path, path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
         return Err(format!(
             "Refusing to watch non-absolute directory {}",
-            root.display()
+            path.display()
         ));
     }
     let mut current = PathBuf::new();
-    for component in root.components() {
+    for component in path.components() {
         match component {
             Component::Prefix(prefix) => current.push(prefix.as_os_str()),
             Component::RootDir => current.push(component.as_os_str()),
@@ -752,11 +957,14 @@ fn ensure_real_directory(root: &Path) -> Result<(), String> {
             Component::ParentDir => {
                 return Err(format!(
                     "Refusing to watch directory with parent traversal {}",
-                    root.display()
+                    path.display()
                 ));
             }
             Component::Normal(segment) => {
                 current.push(segment);
+                if is_host_ancestor(anchor_root, &current) {
+                    continue;
+                }
                 let metadata = std::fs::symlink_metadata(&current).map_err(|err| {
                     format!(
                         "Failed to inspect watched directory component {}: {err}",
@@ -777,24 +985,6 @@ fn ensure_real_directory(root: &Path) -> Result<(), String> {
                 }
             }
         }
-    }
-    let metadata = std::fs::symlink_metadata(root).map_err(|err| {
-        format!(
-            "Failed to inspect watched directory {}: {err}",
-            root.display()
-        )
-    })?;
-    if metadata.file_type().is_symlink() {
-        return Err(format!(
-            "Refusing to watch symlinked directory {}",
-            root.display()
-        ));
-    }
-    if !metadata.file_type().is_dir() {
-        return Err(format!(
-            "Refusing to watch non-directory path {}",
-            root.display()
-        ));
     }
     Ok(())
 }
@@ -857,7 +1047,7 @@ fn classify_relative_contained_path(authority_root: &Path, candidate: &Path) -> 
 /// Inspect `candidate` relative to `authority_root` component-by-component
 /// using `symlink_metadata`, verifying `authority_root` first.
 fn classify_contained_path(authority_root: &Path, candidate: &Path) -> ContainedPathState {
-    if ensure_real_directory(authority_root).is_err() {
+    if ensure_real_directory(authority_root, authority_root).is_err() {
         return ContainedPathState::Error;
     }
     classify_relative_contained_path(authority_root, candidate)
@@ -880,11 +1070,19 @@ struct GitWatchTarget {
 /// verifying every traversed component via `symlink_metadata` is a real
 /// directory (never a symlink). Because each pushed component is verified
 /// before any subsequent `..` pops it, `..` can never pivot across a symlink.
-fn resolve_real_directory_no_symlinks(base: &Path, target: &Path) -> Result<PathBuf, String> {
+///
+/// Components that are strict ancestors of `anchor_root` are host environment
+/// and are not inspected, so a pointer sharing the root's host prefix is not
+/// refused for that prefix alone (#15989); see `ensure_real_directory`.
+fn resolve_real_directory_no_symlinks(
+    anchor_root: &Path,
+    base: &Path,
+    target: &Path,
+) -> Result<PathBuf, String> {
     let mut current = if target.is_absolute() {
         PathBuf::new()
     } else {
-        ensure_real_directory(base)?;
+        ensure_real_directory(anchor_root, base)?;
         base.to_path_buf()
     };
     for component in target.components() {
@@ -902,6 +1100,9 @@ fn resolve_real_directory_no_symlinks(base: &Path, target: &Path) -> Result<Path
             }
             Component::Normal(segment) => {
                 current.push(segment);
+                if is_host_ancestor(anchor_root, &current) {
+                    continue;
+                }
                 let metadata = std::fs::symlink_metadata(&current).map_err(|err| {
                     format!(
                         "Failed to inspect directory component {}: {err}",
@@ -917,7 +1118,7 @@ fn resolve_real_directory_no_symlinks(base: &Path, target: &Path) -> Result<Path
             }
         }
     }
-    ensure_real_directory(&current)?;
+    ensure_real_directory(anchor_root, &current)?;
     Ok(current)
 }
 
@@ -994,7 +1195,11 @@ fn read_first_line_without_symlinks(path: &Path) -> Option<Vec<u8>> {
 /// Resolve a file path (absolute, or relative to `base`) component-by-component
 /// with zero symlinks in any ancestor directory and verifying the final leaf is
 /// a non-symlink regular file.
-fn resolve_real_file_no_symlinks(base: &Path, target: &Path) -> Result<PathBuf, String> {
+fn resolve_real_file_no_symlinks(
+    anchor_root: &Path,
+    base: &Path,
+    target: &Path,
+) -> Result<PathBuf, String> {
     let parent = target.parent().ok_or_else(|| {
         format!(
             "Refusing Git backlink path without parent: {}",
@@ -1008,10 +1213,10 @@ fn resolve_real_file_no_symlinks(base: &Path, target: &Path) -> Result<PathBuf, 
         )
     })?;
     let resolved_parent = if parent.as_os_str().is_empty() {
-        ensure_real_directory(base)?;
+        ensure_real_directory(anchor_root, base)?;
         base.to_path_buf()
     } else {
-        resolve_real_directory_no_symlinks(base, parent)?
+        resolve_real_directory_no_symlinks(anchor_root, base, parent)?
     };
     let candidate = resolved_parent.join(file_name);
     if !is_non_symlink_regular_file(&candidate) {
@@ -1033,7 +1238,11 @@ fn resolve_real_file_no_symlinks(base: &Path, target: &Path) -> Result<PathBuf, 
 /// - `gitdir/commondir` is a non-symlink regular file resolving with zero
 ///   symlinks to a primary Git directory `commondir` whose `worktrees/<name>`
 ///   directly equals `gitdir`.
-fn resolve_linked_worktree_authorities(ancestor: &Path, dot_git: &Path) -> Option<GitAuthorities> {
+fn resolve_linked_worktree_authorities(
+    anchor_root: &Path,
+    ancestor: &Path,
+    dot_git: &Path,
+) -> Option<GitAuthorities> {
     let first_line = read_first_line_without_symlinks(dot_git)?;
     let rest = first_line.strip_prefix(b"gitdir:")?;
     let trimmed = trim_ascii_whitespace(rest);
@@ -1041,7 +1250,7 @@ fn resolve_linked_worktree_authorities(ancestor: &Path, dot_git: &Path) -> Optio
         return None;
     }
     let target_path = bytes_to_path_buf(trimmed)?;
-    let gitdir = resolve_real_directory_no_symlinks(ancestor, &target_path).ok()?;
+    let gitdir = resolve_real_directory_no_symlinks(anchor_root, ancestor, &target_path).ok()?;
     if !is_non_symlink_regular_file(&gitdir.join("HEAD")) {
         return None;
     }
@@ -1052,7 +1261,8 @@ fn resolve_linked_worktree_authorities(ancestor: &Path, dot_git: &Path) -> Optio
         return None;
     }
     let backlink_path = bytes_to_path_buf(backlink_trimmed)?;
-    let resolved_backlink = resolve_real_file_no_symlinks(&gitdir, &backlink_path).ok()?;
+    let resolved_backlink =
+        resolve_real_file_no_symlinks(anchor_root, &gitdir, &backlink_path).ok()?;
     if resolved_backlink != dot_git {
         return None;
     }
@@ -1063,7 +1273,7 @@ fn resolve_linked_worktree_authorities(ancestor: &Path, dot_git: &Path) -> Optio
         return None;
     }
     let common_path = bytes_to_path_buf(commondir_trimmed)?;
-    let commondir = resolve_real_directory_no_symlinks(&gitdir, &common_path).ok()?;
+    let commondir = resolve_real_directory_no_symlinks(anchor_root, &gitdir, &common_path).ok()?;
     if gitdir.parent() != Some(commondir.join("worktrees").as_path()) {
         return None;
     }
@@ -1084,13 +1294,14 @@ fn resolve_linked_worktree_authorities(ancestor: &Path, dot_git: &Path) -> Optio
 /// opened, empty `.git/` placeholders cannot cause an unvalidated parent climb,
 /// and crafted external `gitdir:`/`commondir` pointers are refused.
 fn discover_safe_git_authorities(project: &dyn Project) -> Option<GitAuthorities> {
-    ensure_real_directory(project.root()).ok()?;
-    for ancestor in project.root().ancestors() {
+    let anchor_root = project.root();
+    ensure_real_directory(anchor_root, anchor_root).ok()?;
+    for ancestor in anchor_root.ancestors() {
         let dot_git = ancestor.join(GIT_DIR_NAME);
         match std::fs::symlink_metadata(&dot_git) {
             Ok(meta) if meta.file_type().is_symlink() => return None,
             Ok(meta) if meta.file_type().is_file() => {
-                return resolve_linked_worktree_authorities(ancestor, &dot_git);
+                return resolve_linked_worktree_authorities(anchor_root, ancestor, &dot_git);
             }
             Ok(meta) if meta.file_type().is_dir() => {
                 // Reject plain `.git/` directories that carry a `commondir`
@@ -1153,10 +1364,11 @@ fn git_index_path(project: &dyn Project) -> Option<PathBuf> {
 /// Resolve the deepest existing real directory along `authority_root..=target`
 /// without following any symlink or climbing above `authority_root`.
 fn existing_bounded_watch_directory(
+    anchor_root: &Path,
     authority_root: &Path,
     target: &Path,
 ) -> Result<PathBuf, String> {
-    ensure_real_directory(authority_root)?;
+    ensure_real_directory(anchor_root, authority_root)?;
     let rel = target.strip_prefix(authority_root).map_err(|_| {
         format!(
             "Git watch target {} escapes authority {}",
@@ -1306,7 +1518,7 @@ fn watch_project_paths(
     project: &dyn Project,
     claimed_files: &[ProjectFile],
 ) -> Result<Vec<PathBuf>, String> {
-    ensure_real_directory(project.root())?;
+    ensure_real_directory(project.root(), project.root())?;
     let recursive_roots = watch_roots(project, claimed_files)?;
     let mut operations = Vec::new();
 
@@ -1348,12 +1560,14 @@ fn watch_project_paths(
         // Setup never creates watched directories; owner-side re-arming uses
         // this same bounded no-follow resolution after directory creation or replacement.
         configuration_directories.insert(existing_bounded_watch_directory(
+            project.root(),
             &exclude.authority_root,
             &exclude.watch_target,
         )?);
     }
     if let Some(index) = git_index_target(project) {
         configuration_directories.insert(existing_bounded_watch_directory(
+            project.root(),
             &index.authority_root,
             &index.watch_target,
         )?);
@@ -1385,7 +1599,7 @@ fn watch_roots(
     project: &dyn Project,
     claimed_files: &[ProjectFile],
 ) -> Result<Vec<PathBuf>, String> {
-    ensure_real_directory(project.root())?;
+    ensure_real_directory(project.root(), project.root())?;
     let mut candidates = crate::hash::HashSet::default();
     for language in project.analyzer_languages() {
         let files = project
@@ -1457,7 +1671,8 @@ fn watch_roots(
 mod tests {
     use super::{
         AnalyzerOwnedPaths, BIFROST_IGNORE_FILE_NAME, PendingChanges, ProjectChangeWatcher,
-        handle_event, watch_project_paths, watch_roots, watcher_owned_paths,
+        handle_event, handle_lost_watch_event, watch_project_paths, watch_roots,
+        watcher_owned_paths,
     };
     use crate::ProjectFile;
     use crate::path_normalization::NormalizePath;
@@ -1470,6 +1685,180 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15649: enclosing catalogs and recovery must not strand config events"
+    )]
+    fn enclosing_catalog_and_recovery_use_current_ownership() {
+        let (_guard, project) = project_with_files(&["old/model.rs", "new/model.rs"]);
+        let pending = Arc::new(Mutex::new(PendingChanges::default()));
+        let mut handler = super::event_handler(&project, &pending);
+        let config = project.root().join(".bifrost/packs.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        for _ in 0..2 {
+            fs::write(
+                &config,
+                r#"{"schema_version":1,"catalog":".bifrost","ecosystems":[]}"#,
+            )
+            .unwrap();
+            handler(Ok(
+                Event::new(EventKind::Modify(ModifyKind::Any)).add_path(config.clone())
+            ));
+            assert!(pending.lock().unwrap().requires_full_refresh);
+            assert!(
+                pending
+                    .lock()
+                    .unwrap()
+                    .files
+                    .contains(&ProjectFile::new(project.root(), ".bifrost/packs.json"))
+            );
+            *pending.lock().unwrap() = PendingChanges::default();
+            handler(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(project.root().join(".bifrost/generated.rs"))));
+            assert!(pending.lock().unwrap().files.is_empty());
+            assert!(!pending.lock().unwrap().requires_full_refresh);
+        }
+        project.configure_generated_directories(&[project.root().join("new")]);
+        let snapshot = project.analyzer_owned_paths();
+        handler(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+            .add_path(project.root().join("new/model.rs"))));
+        assert!(pending.lock().unwrap().files.is_empty());
+        handler(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+            .add_path(project.root().join("old/model.rs"))));
+        assert!(
+            pending
+                .lock()
+                .unwrap()
+                .files
+                .contains(&ProjectFile::new(project.root(), "old/model.rs"))
+        );
+        assert!(Arc::ptr_eq(&snapshot, &project.analyzer_owned_paths()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15649: watcher namespace exclusion swallowed Git authority refresh events"
+    )]
+    fn git_refresh_priority_precedes_general_ownership() {
+        let (_guard, project) = project_with_files(&["src/main.rs"]);
+        let owned = watcher_owned_paths(project.as_ref());
+        let info = project.root().join(".git/info");
+        let exclude = info.join("exclude");
+        let head = project.root().join(".git/HEAD");
+        // Deliberately overlap authorities: the earlier authority must win.
+        for (path, index, expect_ignore, expect_revalidate, expect_full) in [
+            (exclude.clone(), Some(exclude.clone()), true, true, false),
+            (head.clone(), Some(head.clone()), false, true, false),
+            (head.clone(), None, false, false, true),
+            (
+                project.root().join(".git/objects/ab/cdef"),
+                None,
+                false,
+                false,
+                false,
+            ),
+        ] {
+            assert!(owned.contains(&path));
+            let pending = Arc::new(Mutex::new(PendingChanges::default()));
+            super::handle_event_with_exclude_directory(
+                &project,
+                &owned,
+                &pending,
+                Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path),
+                Some(&info),
+                index.as_deref(),
+            );
+            let state = pending.lock().unwrap();
+            assert_eq!(state.ignore_input_changed, expect_ignore);
+            assert_eq!(state.revalidate_listing, expect_revalidate);
+            assert_eq!(state.requires_full_refresh, expect_full);
+            assert!(state.files.is_empty());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15649: project inventory and watcher kept different catalog roots after packs reload"
+    )]
+    fn packs_reload_updates_listing_getters_and_watcher_snapshot() {
+        let (_guard, project) = project_with_files(&[
+            "src/main.rs",
+            "old-catalog/model.rs",
+            "new-catalog/model.rs",
+            ".bifrost/policies/rule.rqlp",
+            ".bifrost/cachex/main.rs",
+        ]);
+        let config = project.root().join(".bifrost/packs.json");
+        fs::write(
+            &config,
+            r#"{"schema_version":1,"catalog":"old-catalog","ecosystems":[]}"#,
+        )
+        .unwrap();
+        let pending = Arc::new(Mutex::new(PendingChanges::default()));
+        let mut handler = super::event_handler(&project, &pending);
+        let old = ProjectFile::new(project.root(), "old-catalog/model.rs");
+        let new = ProjectFile::new(project.root(), "new-catalog/model.rs");
+        assert!(!project.all_files().unwrap().contains(&old));
+        assert!(project.file_by_rel_path(old.rel_path()).is_none());
+        assert!(project.file_by_rel_path(new.rel_path()).is_some());
+        let service = crate::searchtools_service::SearchToolsService::new_manual_ephemeral_footgun_for_project(
+            Arc::clone(&project), brokk_bifrost_analysis::AnalyzerConfig::default()).unwrap();
+        let response = service.call_tool_value("get_file_contents", serde_json::json!({
+            "file_paths": ["old-catalog/model.rs", "src/main.rs", ".bifrost/policies/rule.rqlp"]
+        })).unwrap();
+        assert_eq!(response["files"].as_array().unwrap().len(), 2, "{response}");
+        assert_eq!(
+            response["analyzer_owned_paths"],
+            serde_json::json!([{"input": "old-catalog/model.rs", "class": "generated_state"}]),
+            "{response}"
+        );
+        assert_eq!(
+            response["not_found"].as_array().unwrap().len(),
+            0,
+            "{response}"
+        );
+        drop(service);
+        let snapshot = project.analyzer_owned_paths();
+        for _ in 0..32 {
+            handler(Ok(
+                Event::new(EventKind::Modify(ModifyKind::Any)).add_path(old.abs_path())
+            ));
+        }
+        assert!(
+            Arc::ptr_eq(&snapshot, &project.analyzer_owned_paths()),
+            "ordinary batches rebuilt the configured owner"
+        );
+        assert!(pending.lock().unwrap().files.is_empty());
+        fs::write(
+            &config,
+            r#"{"schema_version":1,"catalog":"new-catalog","ecosystems":[]}"#,
+        )
+        .unwrap();
+        handler(Ok(
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(config)
+        ));
+        let next = project.analyzer_owned_paths();
+        assert!(!Arc::ptr_eq(&snapshot, &next));
+        assert!(!next.contains(&old.abs_path()));
+        assert!(next.contains(&new.abs_path()));
+        assert!(project.all_files().unwrap().contains(&old));
+        assert!(!project.all_files().unwrap().contains(&new));
+        assert!(project.file_by_rel_path(old.rel_path()).is_some());
+        assert!(project.file_by_rel_path(new.rel_path()).is_none());
+        *pending.lock().unwrap() = PendingChanges::default();
+        handler(Ok(
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(new.abs_path())
+        ));
+        assert!(pending.lock().unwrap().files.is_empty());
+        for path in [".bifrost/policies/rule.rqlp", ".bifrost/cachex/main.rs"] {
+            assert!(
+                project
+                    .file_by_rel_path(std::path::Path::new(path))
+                    .is_some()
+            );
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1800,6 +2189,156 @@ mod tests {
             vec![PathBuf::from(".bifrost/semantic-models/model.rqlp")]
         );
         assert!(!state.requires_full_refresh);
+    }
+
+    /// #17057: a watcher error or a path-less rescan names no changed path, so
+    /// it cannot point-update the cached listing. Dropping the live listing
+    /// from the watcher thread moved the project view under an in-flight policy
+    /// request, whose JVM reader had admitted its selections for that view, and
+    /// the run answered `inconclusive` with "JVM catalog stale". Defer the
+    /// re-list to the next request boundary, which applies a full refresh under
+    /// the publication lock.
+    #[test]
+    fn lost_watcher_events_defer_the_full_refresh_to_the_next_boundary() {
+        let (_temp, project) = project_with_files(&["src/Main.java"]);
+        let before = project.view_stamp();
+        let pending = Arc::new(Mutex::new(PendingChanges::default()));
+        handle_event(
+            &project,
+            &project.analyzer_owned_paths(),
+            &pending,
+            Event::new(EventKind::Any),
+        );
+        {
+            let state = pending.lock().unwrap();
+            assert!(
+                state.requires_full_refresh,
+                "a path-less rescan must queue the boundary refresh"
+            );
+            assert!(state.files.is_empty());
+        }
+        assert_eq!(
+            project.view_stamp(),
+            before,
+            "a path-less rescan must not move the live project view"
+        );
+
+        let pending = Arc::new(Mutex::new(PendingChanges::default()));
+        handle_lost_watch_event(&pending, None, None);
+        let state = pending.lock().unwrap();
+        assert!(
+            state.requires_full_refresh,
+            "a watcher error must queue the boundary refresh"
+        );
+        assert!(state.files.is_empty());
+        drop(state);
+        assert_eq!(
+            project.view_stamp(),
+            before,
+            "a watcher error must not move the live project view"
+        );
+    }
+
+    #[test]
+    #[hardwon("#19463: path-bearing rescan event was filtered instead of treated as lost")]
+    fn watcher_path_bearing_rescan_requires_full_refresh() {
+        use notify::event::Flag;
+
+        let (_temp, project) = project_with_files(&["src/main.rs", "src/lib.rs"]);
+        let root = project.root();
+        let cases = [
+            (EventKind::Other, vec![root.join("src/main.rs")]),
+            (EventKind::Other, vec![root.join(".git/objects/pack")]),
+            (
+                EventKind::Modify(ModifyKind::Any),
+                vec![root.join("src/main.rs")],
+            ),
+            (
+                EventKind::Modify(ModifyKind::Any),
+                vec![
+                    root.join("src/main.rs"),
+                    root.join("src/lib.rs"),
+                    root.join(".git/index.lock"),
+                ],
+            ),
+        ];
+        for (kind, paths) in cases {
+            let pending = Arc::new(Mutex::new(PendingChanges::default()));
+            let previous = ProjectFile::new(root, "src/lib.rs");
+            pending.lock().unwrap().files.insert(previous.clone());
+            let mut event = Event::new(kind).set_flag(Flag::Rescan);
+            for path in paths {
+                event = event.add_path(path);
+            }
+            handle_event(&project, &project.analyzer_owned_paths(), &pending, event);
+            let state = pending.lock().unwrap();
+            assert!(
+                state.requires_full_refresh,
+                "{kind:?} must queue a full refresh"
+            );
+            assert_eq!(state.files.len(), 1, "rescan must not add path updates");
+            assert!(
+                state.files.contains(&previous),
+                "prior pending paths must survive"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#19463: path-bearing rescan event was filtered instead of treated as lost")]
+    fn watcher_rescan_rearms_git_input_watches() {
+        use notify::event::{Flag, RenameMode};
+
+        let (_temp, repo) = exclude_watch_fixture();
+        let project: Arc<dyn Project> =
+            Arc::new(FilesystemProject::new(repo.workdir().unwrap()).unwrap());
+        let index_dir = super::git_index_target(project.as_ref())
+            .unwrap()
+            .watch_target;
+        let exclude_dir = super::git_exclude_target(project.as_ref())
+            .unwrap()
+            .watch_target;
+        for path in [&index_dir, &exclude_dir] {
+            for kind in [
+                EventKind::Create(CreateKind::Any),
+                EventKind::Remove(RemoveKind::Any),
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            ] {
+                let pending = Arc::new(Mutex::new(PendingChanges::default()));
+                handle_event(
+                    &project,
+                    &project.analyzer_owned_paths(),
+                    &pending,
+                    Event::new(kind)
+                        .add_path(path.clone())
+                        .set_flag(Flag::Rescan),
+                );
+                let state = pending.lock().unwrap();
+                assert!(
+                    state.requires_full_refresh
+                        && state.rearm_exclude_watch
+                        && state.revalidate_listing
+                        && state.ignore_input_changed,
+                    "{kind:?} {path:?}"
+                );
+                assert!(state.files.is_empty());
+            }
+        }
+        let pending = Arc::new(Mutex::new(PendingChanges::default()));
+        handle_event(
+            &project,
+            &project.analyzer_owned_paths(),
+            &pending,
+            Event::new(EventKind::Other).set_flag(Flag::Rescan),
+        );
+        let state = pending.lock().unwrap();
+        assert!(
+            state.requires_full_refresh
+                && state.rearm_exclude_watch
+                && state.revalidate_listing
+                && state.ignore_input_changed
+        );
+        assert!(state.files.is_empty());
     }
 
     #[test]
@@ -2785,7 +3324,7 @@ mod symlink_containment_tests {
     /// path that is opened. Silence is meaningful only after calibration.
     struct AccessObserver {
         _watcher: RecommendedWatcher,
-        opened: mpsc::Receiver<Vec<PathBuf>>,
+        opened: mpsc::Receiver<(EventKind, Vec<PathBuf>)>,
     }
 
     fn access_observer(outside: &Path) -> AccessObserver {
@@ -2795,7 +3334,7 @@ mod symlink_containment_tests {
                 if let Ok(event) = result
                     && matches!(event.kind, EventKind::Access(_))
                 {
-                    let _ = sender.send(event.paths);
+                    let _ = sender.send((event.kind, event.paths));
                 }
             },
             Config::default()
@@ -2812,7 +3351,19 @@ mod symlink_containment_tests {
     }
 
     fn drain_opened(observer: &AccessObserver) -> Vec<PathBuf> {
-        observer.opened.try_iter().flatten().collect()
+        observer
+            .opened
+            .try_iter()
+            .flat_map(|(_, paths)| paths)
+            .collect()
+    }
+
+    /// Assert that the observer saw no access event, and on failure print every
+    /// event with its kind so a late calibration event, an external reader and
+    /// an open by the code under test can be told apart.
+    fn assert_nothing_opened(observer: &AccessObserver, message: &str) {
+        let events: Vec<(EventKind, Vec<PathBuf>)> = observer.opened.try_iter().collect();
+        assert!(events.is_empty(), "{message}: observed {events:?}");
     }
 
     /// Prove the observer catches opens of the calibration file, then leave it
@@ -2837,6 +3388,71 @@ mod symlink_containment_tests {
         // Discard late close events from the calibration reads.
         std::thread::sleep(Duration::from_millis(300));
         drain_opened(observer);
+    }
+
+    /// Two files inside the observed tree that only `assert_no_opens_during`
+    /// reads. Create them before the observer so their creation is not seen.
+    struct Fences {
+        begin: PathBuf,
+        end: PathBuf,
+    }
+
+    fn fences_in(observed: &Path) -> Fences {
+        let begin = observed.join("fence-begin");
+        let end = observed.join("fence-end");
+        fs::write(&begin, "begin\n").unwrap();
+        fs::write(&end, "end\n").unwrap();
+        Fences { begin, end }
+    }
+
+    /// Run `f` and assert that no access event for the outside tree falls
+    /// between two fence reads. inotify delivers events in kernel order, so a
+    /// read of `begin` before `f` and a read of `end` after it bracket exactly
+    /// the opens that `f` could have made, however late the observer thread
+    /// delivers them. Events before the begin fence (late calibration events,
+    /// or a foreign process listing the tree) and after the end fence cannot
+    /// be caused by `f`. The fences are files that only this helper reads.
+    fn assert_no_opens_during(
+        observer: &AccessObserver,
+        fences: &Fences,
+        message: &str,
+        f: impl FnOnce(),
+    ) {
+        read_fence(observer, &fences.begin);
+        f();
+        let window = read_fence(observer, &fences.end);
+        assert!(
+            window.is_empty(),
+            "{message}: observed between the fence reads {window:?}"
+        );
+    }
+
+    /// Read `fence` and consume events up to and including its close. Returns
+    /// the events before the fence's own, in order, for the caller to judge.
+    fn read_fence(observer: &AccessObserver, fence: &Path) -> Vec<(EventKind, Vec<PathBuf>)> {
+        fs::read(fence).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut before = Vec::new();
+        let mut fence_events = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match observer.opened.recv_timeout(remaining) {
+                Ok((kind, paths)) if paths.iter().any(|path| path == fence) => {
+                    let closed =
+                        matches!(kind, EventKind::Access(notify::event::AccessKind::Close(_)));
+                    fence_events.push((kind, paths));
+                    if closed {
+                        return before;
+                    }
+                }
+                Ok(event) => before.push(event),
+                Err(error) => panic!(
+                    "the observer never delivered the close of fence {}: {error}; \
+                     fence events {fence_events:?}, other events {before:?}",
+                    fence.display()
+                ),
+            }
+        }
     }
 
     fn inode_of(path: &Path) -> u64 {
@@ -3198,9 +3814,9 @@ mod symlink_containment_tests {
             observer_fds,
             "the watcher registered a watch on the symlinked .bifrost target"
         );
-        assert!(
-            drain_opened(&observer).is_empty(),
-            "the watcher opened files inside the symlinked .bifrost target"
+        assert_nothing_opened(
+            &observer,
+            "the watcher opened files inside the symlinked .bifrost target",
         );
     }
 
@@ -3510,27 +4126,6 @@ mod symlink_containment_tests {
         assert!(
             opened2.is_empty(),
             "handling the file symlink read its target: {opened2:?}"
-        );
-    }
-
-    #[test]
-    #[hardwon("#14789: a project root reached through a symlinked ancestor must be refused")]
-    fn symlinked_project_root_ancestor_is_refused() {
-        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
-        let real_parent = temp.path().join("real-parent");
-        let real_repo = real_parent.join("repo");
-        fs::create_dir_all(real_repo.join("src")).unwrap();
-        fs::write(real_repo.join("src/main.rs"), "fn main() {}\n").unwrap();
-        let real_parent = real_parent.canonicalize().unwrap();
-        let link_parent = temp.path().join("link-parent");
-        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
-        let through_link_repo = link_parent.join("repo");
-        let project =
-            Arc::new(TestProject::new(&through_link_repo, Language::Rust)) as Arc<dyn Project>;
-        assert!(
-            ProjectChangeWatcher::start(project).is_err(),
-            "a project root reached through a symlinked ancestor must be refused"
         );
     }
 
@@ -3868,6 +4463,7 @@ mod symlink_containment_tests {
         std::os::unix::fs::symlink(&outside_git, &link_to_git).unwrap();
 
         let gitdir_inodes = [inode_of(&outside_git), inode_of(&outside_git.join("info"))];
+        let fences = fences_in(&outside_git);
         let observer = access_observer(&outside_git);
         calibrate_observer(&observer, &outside_git.join("info/exclude"));
         let observer_fds = fds_watching(&gitdir_inodes);
@@ -3885,12 +4481,14 @@ mod symlink_containment_tests {
             files: vec![ProjectFile::new(repo1.clone(), "src/main.rs")],
             root: repo1,
         }) as Arc<dyn Project>;
-        assert!(super::git_exclude_target(project1.as_ref()).is_none());
-        assert!(super::git_index_path(project1.as_ref()).is_none());
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            drain_opened(&observer).is_empty(),
-            "gitdir pointer through symlink opened outside gitdir"
+        assert_no_opens_during(
+            &observer,
+            &fences,
+            "gitdir pointer through symlink opened outside gitdir",
+            || {
+                assert!(super::git_exclude_target(project1.as_ref()).is_none());
+                assert!(super::git_index_path(project1.as_ref()).is_none());
+            },
         );
         let _w1 = ProjectChangeWatcher::start(project1).unwrap();
         assert_eq!(
@@ -3921,12 +4519,14 @@ mod symlink_containment_tests {
             files: vec![ProjectFile::new(repo2.clone(), "src/main.rs")],
             root: repo2,
         }) as Arc<dyn Project>;
-        assert!(super::git_exclude_target(project2.as_ref()).is_none());
-        assert!(super::git_index_path(project2.as_ref()).is_none());
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            drain_opened(&observer).is_empty(),
-            "commondir pointer through symlink opened outside gitdir"
+        assert_no_opens_during(
+            &observer,
+            &fences,
+            "commondir pointer through symlink opened outside gitdir",
+            || {
+                assert!(super::git_exclude_target(project2.as_ref()).is_none());
+                assert!(super::git_index_path(project2.as_ref()).is_none());
+            },
         );
         let _w2 = ProjectChangeWatcher::start(project2).unwrap();
         assert_eq!(
@@ -4016,6 +4616,7 @@ mod symlink_containment_tests {
         std::os::unix::fs::symlink(&outside_git, &link_to_git).unwrap();
 
         let gitdir_inodes = [inode_of(&outside_git), inode_of(&outside_git.join("info"))];
+        let fences = fences_in(&outside_git);
         let observer = access_observer(&outside_git);
         calibrate_observer(&observer, &outside_git.join("info/exclude"));
         let observer_fds = fds_watching(&gitdir_inodes);
@@ -4031,12 +4632,14 @@ mod symlink_containment_tests {
             files: vec![ProjectFile::new(sub_a.clone(), "src/main.rs")],
             root: sub_a,
         }) as Arc<dyn Project>;
-        assert!(super::git_exclude_target(project_a.as_ref()).is_none());
-        assert!(super::git_index_path(project_a.as_ref()).is_none());
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            drain_opened(&observer).is_empty(),
-            "empty sub/.git let discovery open parent symlinked .git"
+        assert_no_opens_during(
+            &observer,
+            &fences,
+            "empty sub/.git let discovery open parent symlinked .git",
+            || {
+                assert!(super::git_exclude_target(project_a.as_ref()).is_none());
+                assert!(super::git_index_path(project_a.as_ref()).is_none());
+            },
         );
         let _wa = ProjectChangeWatcher::start(project_a).unwrap();
         assert_eq!(
@@ -4062,12 +4665,14 @@ mod symlink_containment_tests {
             files: vec![ProjectFile::new(sub_b.clone(), "src/main.rs")],
             root: sub_b,
         }) as Arc<dyn Project>;
-        assert!(super::git_exclude_target(project_b.as_ref()).is_none());
-        assert!(super::git_index_path(project_b.as_ref()).is_none());
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            drain_opened(&observer).is_empty(),
-            "empty sub/.git let discovery open parent gitdir pointer through symlink"
+        assert_no_opens_during(
+            &observer,
+            &fences,
+            "empty sub/.git let discovery open parent gitdir pointer through symlink",
+            || {
+                assert!(super::git_exclude_target(project_b.as_ref()).is_none());
+                assert!(super::git_index_path(project_b.as_ref()).is_none());
+            },
         );
         let _wb = ProjectChangeWatcher::start(project_b).unwrap();
         assert_eq!(
@@ -4131,6 +4736,7 @@ mod symlink_containment_tests {
             .unwrap();
         let victim_git = victim.join(".git");
         let victim_inodes = [inode_of(&victim_git), inode_of(&victim_git.join("info"))];
+        let fences = fences_in(&victim_git);
         let observer = access_observer(&victim_git);
         calibrate_observer(&observer, &victim_git.join("info/exclude"));
         let observer_fds = fds_watching(&victim_inodes);
@@ -4148,12 +4754,14 @@ mod symlink_containment_tests {
             files: vec![ProjectFile::new(hostile_a.clone(), "src/main.rs")],
             root: hostile_a,
         }) as Arc<dyn Project>;
-        assert!(super::git_exclude_target(project_a.as_ref()).is_none());
-        assert!(super::git_index_path(project_a.as_ref()).is_none());
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            drain_opened(&observer).is_empty(),
-            "hostile external gitdir opened victim .git"
+        assert_no_opens_during(
+            &observer,
+            &fences,
+            "hostile external gitdir opened victim .git",
+            || {
+                assert!(super::git_exclude_target(project_a.as_ref()).is_none());
+                assert!(super::git_index_path(project_a.as_ref()).is_none());
+            },
         );
         let _wa = ProjectChangeWatcher::start(project_a).unwrap();
         assert_eq!(
@@ -4177,12 +4785,14 @@ mod symlink_containment_tests {
             files: vec![ProjectFile::new(hostile_b.clone(), "src/main.rs")],
             root: hostile_b,
         }) as Arc<dyn Project>;
-        assert!(super::git_exclude_target(project_b.as_ref()).is_none());
-        assert!(super::git_index_path(project_b.as_ref()).is_none());
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            drain_opened(&observer).is_empty(),
-            "hostile .git/commondir opened victim .git"
+        assert_no_opens_during(
+            &observer,
+            &fences,
+            "hostile .git/commondir opened victim .git",
+            || {
+                assert!(super::git_exclude_target(project_b.as_ref()).is_none());
+                assert!(super::git_index_path(project_b.as_ref()).is_none());
+            },
         );
         let _wb = ProjectChangeWatcher::start(project_b).unwrap();
         assert_eq!(
@@ -4278,8 +4888,12 @@ mod symlink_containment_tests {
             .expect("real .git dir still resolves exclude target bounded to .git");
         assert_eq!(exclude.authority_root, repo.join(".git"));
         assert_eq!(
-            super::existing_bounded_watch_directory(&exclude.authority_root, &exclude.watch_target)
-                .unwrap(),
+            super::existing_bounded_watch_directory(
+                &repo,
+                &exclude.authority_root,
+                &exclude.watch_target
+            )
+            .unwrap(),
             repo.join(".git")
         );
         let index = super::git_index_path(project.as_ref())
@@ -4291,6 +4905,309 @@ mod symlink_containment_tests {
             opened.is_empty(),
             "watcher Git discovery opened internal .git/config or .git/info symlink targets: {opened:?}"
         );
+    }
+
+    /// A project whose root is reached through a symlinked ancestor, the Unix
+    /// shape of a mounted-folder volume above a canonical checkout. `repo_a`
+    /// and `repo_b` live under two real parents, `link-parent` points at the
+    /// first, and the project root is `link-parent/repo`.
+    struct HostAncestorFixture {
+        _ignore_home: crate::test_ignore_home::IsolatedIgnoreHome,
+        temp: TempDir,
+        link_parent: PathBuf,
+        root: PathBuf,
+        project: Arc<dyn Project>,
+    }
+
+    fn host_ancestor_fixture() -> HostAncestorFixture {
+        let ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        for parent in ["real-parent-a", "real-parent-b"] {
+            let repo = temp.path().join(parent).join("repo");
+            fs::create_dir_all(repo.join("src")).unwrap();
+            fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+            git2::Repository::init(&repo).unwrap();
+        }
+        let link_parent = temp.path().join("link-parent");
+        std::os::unix::fs::symlink(
+            temp.path().join("real-parent-a").canonicalize().unwrap(),
+            &link_parent,
+        )
+        .unwrap();
+        let root = link_parent.join("repo");
+        let project = Arc::new(TestProject::new(&root, Language::Rust)) as Arc<dyn Project>;
+        HostAncestorFixture {
+            _ignore_home: ignore_home,
+            temp,
+            link_parent,
+            root,
+            project,
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15989: a project root under a symlinked or mounted host ancestor was refused at watcher start"
+    )]
+    fn symlinked_project_root_ancestor_is_accepted() {
+        let fixture = host_ancestor_fixture();
+        let watcher =
+            ProjectChangeWatcher::start_polling_for_tests(Arc::clone(&fixture.project)).unwrap();
+        drop(ProjectChangeWatcher::start(Arc::clone(&fixture.project)).unwrap());
+
+        // The primary Git authority under the root is still discovered.
+        let exclude = super::git_exclude_target(fixture.project.as_ref())
+            .expect("the primary .git under a host ancestor must resolve");
+        assert_eq!(exclude.authority_root, fixture.root.join(".git"));
+        assert_eq!(
+            super::git_index_path(fixture.project.as_ref()).unwrap(),
+            fixture.root.join(".git/index")
+        );
+
+        let edited = ProjectFile::new(fixture.root.clone(), "src/main.rs");
+        fs::write(edited.abs_path(), "fn main() { let edited = 1; }\n").unwrap();
+        let mut delivered = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !delivered.contains(&edited) {
+            watcher.poll_once_for_tests();
+            delivered.extend(watcher.take_changed_files().files);
+            assert!(
+                Instant::now() < deadline,
+                "an edit under a symlinked host ancestor was not delivered"
+            );
+        }
+    }
+
+    #[test]
+    fn repointed_host_ancestor_reports_root_replaced() {
+        let fixture = host_ancestor_fixture();
+        let mut watcher =
+            ProjectChangeWatcher::start_unpolled_for_tests(Arc::clone(&fixture.project)).unwrap();
+        watcher.take_changed_files();
+        assert!(!watcher.has_pending());
+
+        // The same-named root now lives in another directory.
+        fs::remove_file(&fixture.link_parent).unwrap();
+        std::os::unix::fs::symlink(
+            fixture
+                .temp
+                .path()
+                .join("real-parent-b")
+                .canonicalize()
+                .unwrap(),
+            &fixture.link_parent,
+        )
+        .unwrap();
+
+        assert!(watcher.root_replaced());
+        assert!(watcher.has_pending(), "a replaced root must reach delivery");
+        let error = watcher.rearm_exclude_watch().unwrap_err();
+        assert!(
+            error.contains("was replaced after it was opened"),
+            "{error}"
+        );
+        assert!(watcher.take_changed_files().is_empty());
+
+        // Restoring the original directory verifies again: the anchor is the
+        // directory, not the path.
+        fs::remove_file(&fixture.link_parent).unwrap();
+        std::os::unix::fs::symlink(
+            fixture
+                .temp
+                .path()
+                .join("real-parent-a")
+                .canonicalize()
+                .unwrap(),
+            &fixture.link_parent,
+        )
+        .unwrap();
+        assert!(!watcher.root_replaced());
+        assert_recovery_queues_one_full_refresh(&mut watcher);
+    }
+
+    /// After a replaced root verifies again, changes made while it was swapped
+    /// away went unobserved: one full refresh is owed, exactly once.
+    fn assert_recovery_queues_one_full_refresh(watcher: &mut ProjectChangeWatcher) {
+        assert!(
+            watcher.has_pending(),
+            "the recovery must reach delivery even though the root verifies again"
+        );
+        watcher.rearm_exclude_watch().unwrap();
+        let delta = watcher.take_changed_files();
+        assert!(
+            delta.requires_full_refresh && delta.revalidate_listing && delta.ignore_input_changed,
+            "{delta:?}"
+        );
+        assert!(!watcher.has_pending());
+        watcher.rearm_exclude_watch().unwrap();
+        assert!(watcher.take_changed_files().is_empty());
+    }
+
+    #[test]
+    fn recreated_project_root_reports_root_replaced() {
+        let fixture = host_ancestor_fixture();
+        let mut watcher =
+            ProjectChangeWatcher::start_unpolled_for_tests(Arc::clone(&fixture.project)).unwrap();
+        watcher.take_changed_files();
+        assert!(!watcher.has_pending());
+
+        // Keep the original directory alive so its inode cannot be reused.
+        let moved = fixture.temp.path().join("moved-repo");
+        fs::rename(&fixture.root, &moved).unwrap();
+        fs::create_dir_all(fixture.root.join("src")).unwrap();
+
+        assert!(watcher.root_replaced());
+        assert!(
+            watcher.has_pending(),
+            "a recreated root must reach delivery"
+        );
+        assert!(watcher.rearm_exclude_watch().is_err());
+
+        fs::remove_dir_all(&fixture.root).unwrap();
+        fs::rename(&moved, &fixture.root).unwrap();
+        assert!(!watcher.root_replaced());
+        assert_recovery_queues_one_full_refresh(&mut watcher);
+    }
+}
+
+/// The Windows shape of #15989: a junction (reparse tag MOUNT_POINT) above or
+/// inside the checkout. Kept apart from `symlink_containment_tests`, which
+/// observes inotify and builds on Linux only.
+#[cfg(all(test, windows))]
+mod windows_junction_tests {
+    use super::{ContainedPathState, ProjectChangeWatcher};
+    use crate::analyzer::{Language, TestProject};
+    use crate::{Project, ProjectFile};
+    use brokk_bifrost_test_macros::hardwon;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    fn junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J {link:?} {target:?} failed");
+    }
+
+    fn repo_under(parent: &Path) {
+        let repo = parent.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+        git2::Repository::init(&repo).unwrap();
+    }
+
+    #[test]
+    #[hardwon(
+        "#15989: a project root under a symlinked or mounted host ancestor was refused at watcher start"
+    )]
+    fn project_root_under_a_junction_ancestor_is_accepted() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let real_parent = temp.path().join("real-parent");
+        repo_under(&real_parent);
+        let link_parent = temp.path().join("link-parent");
+        junction(&link_parent, &real_parent);
+        let root = link_parent.join("repo");
+        let project = Arc::new(TestProject::new(&root, Language::Rust)) as Arc<dyn Project>;
+        let watcher = ProjectChangeWatcher::start_polling_for_tests(Arc::clone(&project)).unwrap();
+        assert_eq!(
+            super::git_exclude_target(project.as_ref())
+                .unwrap()
+                .authority_root,
+            root.join(".git")
+        );
+
+        let edited = ProjectFile::new(root.clone(), "src/main.rs");
+        fs::write(edited.abs_path(), "fn main() { let edited = 1; }\n").unwrap();
+        let mut delivered = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !delivered.contains(&edited) {
+            watcher.poll_once_for_tests();
+            delivered.extend(watcher.take_changed_files().files);
+            assert!(
+                Instant::now() < deadline,
+                "an edit under a junction host ancestor was not delivered"
+            );
+        }
+    }
+
+    #[test]
+    fn junction_inside_the_checkout_is_still_refused() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("lib.rs"), "fn outside() {}\n").unwrap();
+        // Join per component: `cmd` reads the `/` in `src/link` as a switch.
+        junction(&root.join("src").join("link"), &outside);
+
+        assert_eq!(
+            super::classify_contained_path(&root, &root.join("src/link/lib.rs")),
+            ContainedPathState::SymlinkAncestor
+        );
+        assert!(!super::is_relative_contained_real_directory(
+            &root,
+            &root.join("src/link")
+        ));
+    }
+
+    #[test]
+    fn repointed_junction_ancestor_reports_root_replaced() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        for parent in ["real-parent-a", "real-parent-b"] {
+            repo_under(&temp.path().join(parent));
+        }
+        let link_parent = temp.path().join("link-parent");
+        junction(&link_parent, &temp.path().join("real-parent-a"));
+        let root = link_parent.join("repo");
+        let project = Arc::new(TestProject::new(&root, Language::Rust)) as Arc<dyn Project>;
+        let mut watcher =
+            ProjectChangeWatcher::start_polling_for_tests(Arc::clone(&project)).unwrap();
+        watcher.take_changed_files();
+        assert!(!watcher.has_pending());
+
+        fs::remove_dir(&link_parent).unwrap();
+        junction(&link_parent, &temp.path().join("real-parent-b"));
+
+        assert!(watcher.root_replaced());
+        assert!(watcher.has_pending());
+        assert!(watcher.rearm_exclude_watch().is_err());
+
+        fs::remove_dir(&link_parent).unwrap();
+        junction(&link_parent, &temp.path().join("real-parent-a"));
+        assert!(!watcher.root_replaced());
+        assert!(watcher.has_pending());
+        watcher.rearm_exclude_watch().unwrap();
+        assert!(watcher.take_changed_files().requires_full_refresh);
+    }
+
+    #[test]
+    fn root_replaced_by_a_junction_is_refused_by_the_starter() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        repo_under(temp.path());
+        let root = temp.path().join("repo");
+        let project = Arc::new(TestProject::new(&root, Language::Rust)) as Arc<dyn Project>;
+        let watcher = ProjectChangeWatcher::start_polling_for_tests(Arc::clone(&project)).unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::rename(&root, temp.path().join("moved-repo")).unwrap();
+        junction(&root, &outside);
+
+        assert!(watcher.root_replaced());
+        assert!(ProjectChangeWatcher::start_polling_for_tests(project).is_err());
     }
 }
 

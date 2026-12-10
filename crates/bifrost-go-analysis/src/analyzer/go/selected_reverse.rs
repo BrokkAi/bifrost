@@ -4,8 +4,13 @@
 //! forward demand batches handle unknown receivers and the remaining fallback
 //! causes with one selected context per caller file.
 
+use brokk_bifrost_analysis::analyzer::operation::SelectedOperationExt;
+use brokk_bifrost_analysis::analyzer::operation::go::{
+    GoSelectedOperation, GoSelectedOperationExt,
+};
+
 use crate::analyzer::go::GoAnalyzer;
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::GoReverseConfirmationMemo;
+use brokk_bifrost_analysis::analyzer::operation::go::GoReverseConfirmationMemoHandle as GoReverseConfirmationMemo;
 use brokk_bifrost_analysis::analyzer::structural::reference_edges::{
     SelectedInverseIndexOutcome, SelectedInverseReferenceIndex, SelectedInverseReferenceProvider,
 };
@@ -19,13 +24,13 @@ use crate::analyzer::go::native_points::GoPointBindingInitializer;
 
 use crate::analyzer::go::source_storage::CanonicalGoSourceFacts;
 
-use brokk_bifrost_analysis::analyzer::resolution::seam_profile::GoRenamePhase;
+use brokk_bifrost_resolution::resolution::seam_profile::GoRenamePhase;
 
-use brokk_bifrost_analysis::analyzer::resolution::seam_profile::go_rename_phase;
+use brokk_bifrost_resolution::resolution::seam_profile::go_rename_phase;
 
-use brokk_bifrost_analysis::analyzer::resolution::batch::FactReferenceSiteMetadata;
+use brokk_bifrost_resolution::resolution::batch::FactReferenceSiteMetadata;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_receiver_anchor::GoReceiverAnchorMember;
 
@@ -43,11 +48,9 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_ro
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
-
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
@@ -322,6 +325,12 @@ fn go_selected_inverse_in_context(
             "the workspace has no selected Go snapshot".into(),
         ));
     };
+    let epoch = brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(go);
+    if !go.summary_context_ready(go.inner.analyzer_store(), epoch)? {
+        return Ok(GoSelectedReverseOutcome::Unavailable(
+            "Go resolution is not prepared".into(),
+        ));
+    }
     let (masks, content_mounts) = match go
         .inner
         .selected_resolution_overlay_inputs(snapshots.as_ref(), cancellation)?
@@ -348,23 +357,26 @@ fn go_selected_inverse_in_context(
         &languages,
         &masks,
     )
-    .with_content_mounts(content_mounts);
-    let mut operation = match go
+    .with_content_mounts(content_mounts)
+    .with_go_summaries_ready()
+    .with_model_authority(super::selected_go_model_overlay(go).map(|overlay| overlay as std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>));
+    let mut owned_operation = match go
         .inner
         .analyzer_store()
-        .open_selected_resolution_operation(input, cancellation)?
+        .open_selected_operation(input, cancellation)?
     {
-        SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
-        SelectedResolutionOperationOpenOutcome::Unavailable(reason) => {
+        SelectedOperationOpenOutcome::Ready(operation) => operation,
+        SelectedOperationOpenOutcome::Unavailable(reason) => {
             return Ok(GoSelectedReverseOutcome::Unavailable(format!("{reason:?}")));
         }
-        SelectedResolutionOperationOpenOutcome::Stale(reason) => {
+        SelectedOperationOpenOutcome::Stale(reason) => {
             return Ok(GoSelectedReverseOutcome::Stale(format!("{reason:?}")));
         }
-        SelectedResolutionOperationOpenOutcome::Cancelled => {
+        SelectedOperationOpenOutcome::Cancelled => {
             return Ok(GoSelectedReverseOutcome::Cancelled);
         }
     };
+    let operation: &mut dyn GoSelectedOperation<'_> = &mut *owned_operation;
     operation.initialize_go_base_profile(
         &go.native_context_base_profile()
             .expect("reverse query captured an active base profile"),
@@ -441,7 +453,7 @@ fn go_selected_inverse_in_context(
         **conflict =
             Some(brokk_bifrost_analysis::analyzer::rename::RenameFailure { kind, message });
         return finish_go_reverse(
-            &mut operation,
+            operation,
             EdgeDerivationResult {
                 edges: Vec::new(),
                 completeness: EdgeCompleteness::Complete,
@@ -532,7 +544,8 @@ fn go_selected_inverse_in_context(
     }
     // Publication authority of every bound context is rechecked after projection.
     let bound_contexts = operation.bound_go_context_publications();
-    drop(operation);
+    drop(owned_operation);
+
     let answer = project_confirmed_references(go, target, generation, confirmed, cancellation)?;
     for bound_context in &bound_contexts {
         match go.inner.analyzer_store().go_context_head_status(bound_context, cancellation)? {
@@ -554,7 +567,7 @@ fn go_selected_inverse_in_context(
 }
 
 fn finish_go_reverse(
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn GoSelectedOperation<'_>,
     answer: EdgeDerivationResult,
     cancellation: &CancellationToken,
 ) -> Result<GoSelectedReverseOutcome<EdgeDerivationResult>> {
@@ -576,7 +589,7 @@ fn finish_go_reverse(
 
 fn confirm_go_reverse_member_access(
     go: &GoAnalyzer,
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn brokk_bifrost_analysis::analyzer::operation::go::GoSelectedOperation<'_>,
     context_id: i64,
     candidate: &GoReverseCandidate,
     metadata: FactReferenceSiteMetadata,
@@ -630,7 +643,7 @@ fn confirm_go_reverse_member_access(
         focus_start_byte: start_byte,
         focus_end_byte: end_byte,
     };
-    let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(&source);
+    let tree = go.memo_caches.tree_cache.parse(&source);
     let receiver_member = match tree.as_ref() {
         Some(tree) => resolve_go_reverse_receiver_anchor_member(
             operation,
@@ -656,7 +669,7 @@ fn confirm_go_reverse_member_access(
             });
         }
         GoReceiverAnchorMember::Unknown => {
-            brokk_bifrost_analysis::analyzer::resolution::seam_profile::record_go_reverse_member_access_unknown();
+            brokk_bifrost_resolution::resolution::seam_profile::record_go_reverse_member_access_unknown();
         }
     }
     Ok(BoundedResolution::Complete {
@@ -666,7 +679,7 @@ fn confirm_go_reverse_member_access(
 }
 
 fn resolve_go_reverse_receiver_anchor_member(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn brokk_bifrost_analysis::analyzer::operation::go::GoSelectedOperation<'_>,
     context_id: i64,
     candidate: &GoReverseCandidate,
     site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
@@ -809,7 +822,7 @@ fn resolve_go_reverse_receiver_anchor_member(
 }
 
 fn resolve_go_reverse_binding_initializer_member(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn brokk_bifrost_analysis::analyzer::operation::go::GoSelectedOperation<'_>,
     context_id: i64,
     candidate: &GoReverseCandidate,
     path: &str,
@@ -923,7 +936,7 @@ fn project_confirmed_references(
         .collect::<Vec<_>>();
     let mut reasons = Vec::new();
     for interface in &confirmed.family.interfaces {
-        if let brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction::Inconclusive(reason) =
+        if let brokk_bifrost_resolution::resolution::fact_resolution::go_methods::GoMethodSatisfaction::Inconclusive(reason) =
             interface.outcome
         {
             // The family's embedding clause admits every interface with any
@@ -1019,7 +1032,7 @@ fn project_confirmed_references(
             && !interface_dispatch
             && !transparent_type_alias
             && !incomplete_literal_key
-            && !brokk_bifrost_analysis::analyzer::resolution::undecided_callable_receiver(&answer)
+            && !brokk_bifrost_resolution::resolution::undecided_callable_receiver(&answer)
         {
             continue;
         }
@@ -1214,7 +1227,7 @@ impl<'analyzer> GoSelectedReferenceFile<'analyzer> {
         Self {
             source_len: source.len(),
             line_starts: compute_line_starts(source).into_boxed_slice(),
-            receiver_type_references: go_receiver_type_reference_ranges(source),
+            receiver_type_references: go_receiver_type_reference_ranges(go, source),
             classifier: ReferenceSiteClassifier::new(go, file),
         }
     }
@@ -1239,8 +1252,14 @@ impl<'analyzer> GoSelectedReferenceFile<'analyzer> {
     }
 }
 
-pub(crate) fn go_receiver_type_reference_ranges(source: &str) -> Box<[(usize, usize)]> {
-    let Some(tree) = crate::analyzer::usages::get_definition::go::parse_go_tree(source) else {
+pub(crate) fn go_receiver_type_reference_ranges(
+    go: &GoAnalyzer,
+    source: &str,
+) -> Box<[(usize, usize)]> {
+    // The same contributing files are projected on every reverse request, so
+    // reuse the analyzer's budgeted Go tree cache instead of re-parsing each
+    // file each time.
+    let Some(tree) = go.memo_caches.tree_cache.parse(source) else {
         return Box::new([]);
     };
     let mut pending = vec![tree.root_node()];
@@ -1276,7 +1295,7 @@ pub(crate) fn go_receiver_type_reference_ranges(source: &str) -> Box<[(usize, us
 }
 
 fn go_selected_usage_kind(
-    metadata: brokk_bifrost_analysis::analyzer::resolution::batch::FactReferenceSiteMetadata,
+    metadata: brokk_bifrost_resolution::resolution::batch::FactReferenceSiteMetadata,
     owner_relation: brokk_bifrost_core::analyzer::structural::edges::OwnerRelation,
     target: &CodeUnit,
     receiver_type_reference: bool,
@@ -1627,6 +1646,7 @@ func externalTest() {
             .expect("read selected Go package context")
             .expect("selected Go package context");
         reconcile_go_summaries(analyzer, context_id);
+        super::super::prepare_go_for_test(analyzer);
     }
 
     fn target(analyzer: &GoAnalyzer, fixture: &BuiltInlineTestProject, name: &str) -> CodeUnit {
@@ -1703,12 +1723,12 @@ func externalTest() {
         expected_path: &str,
         scenario: &str,
     ) {
-        let candidates = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_candidate_paths_for_test();
+        let candidates = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_candidate_paths_for_test();
         assert!(
             candidates.iter().any(|path| path == expected_path),
             "{scenario} must reach the recursive candidate set for {expected_path}: {candidates:?}"
         );
-        let qualified_imports = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
+        let qualified_imports = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
         assert!(
             qualified_imports.is_empty(),
             "{scenario} is a receiver member path, not a package import route: {qualified_imports:?}"
@@ -1730,7 +1750,7 @@ func externalTest() {
         "#5074: follow-up: family check read EndpointSignature before closure"
     )]
     fn selected_go_method_family_closes_foreign_method_endpoints() {
-        use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+        use brokk_bifrost_resolution::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
         let (fixture, analyzer) = transitive_fixture(&[
             (
                 "api/api.go",
@@ -1957,7 +1977,7 @@ func (*Context) BindWith(string) {}
         "#5074: anonymous occurrence identities must not disprove native signature coupling"
     )]
     fn selected_go_method_family_reports_unsupported_structural_signatures() {
-        use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+        use brokk_bifrost_resolution::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
         for parameter in [
             "struct { X int `json:\"x\"` }",
             "struct{X   int `json:\"x\"`}",
@@ -2138,7 +2158,7 @@ func TestNew(t *testing.T) { _ = New() }
             transitive_fixture(&[("pkg/pkg.go", PROVIDER), ("pkg/pkg_test.go", INTERNAL_TEST)]);
         let target = target_at(&analyzer, &fixture, "pkg/pkg.go", "New");
         let answer = inverse(&analyzer, &target);
-        let candidates = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_candidate_paths_for_test();
+        let candidates = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_candidate_paths_for_test();
         assert!(
             candidates.iter().any(|path| path == "pkg/pkg_test.go"),
             "internal Go test package must be seeded as a same-package candidate: {candidates:?}"
@@ -2178,10 +2198,10 @@ func TestNew(t *testing.T) { _ = New() }
             ("caller/caller.go", CALLER),
         ]);
         let target = target_at(&analyzer, &fixture, "api/f1.go", "F");
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::take_go_reverse_conflicting_names_fallbacks_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::take_go_reverse_conflicting_names_fallbacks_for_test();
         let answer = inverse(&analyzer, &target);
         assert!(
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::take_go_reverse_conflicting_names_fallbacks_for_test()
+            brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::take_go_reverse_conflicting_names_fallbacks_for_test()
                 > 0,
             "the reverse reader must see the summary's conflicting_names gap for F: {answer:#?}"
         );
@@ -2192,9 +2212,9 @@ func TestNew(t *testing.T) { _ = New() }
         "#5212: a standard-library import sent every qualified site to forward resolution"
     )]
     fn selected_go_reverse_excludes_source_less_standard_imports() {
-        use brokk_bifrost_analysis::analyzer::resolution::seam_profile::PROFILE_PATH_ENV;
+        use brokk_bifrost_resolution::resolution::seam_profile::PROFILE_PATH_ENV;
 
-        use brokk_bifrost_analysis::analyzer::resolution::seam_profile::request_scope;
+        use brokk_bifrost_resolution::resolution::seam_profile::request_scope;
         use std::process::Command;
 
         // The standard-library providers come from host Go discovery; macOS runners
@@ -2317,18 +2337,19 @@ func Use(value api.Client, httpClient *Client) {}
         ]);
         let context_id = activate_go_tool_context(&fixture, &analyzer);
         let store = analyzer.inner.analyzer_store();
-        let variants: i64 = store
-            .read_conn()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM go_context_source_files members
+        let variants: i64 =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .read_conn()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM go_context_source_files members
              JOIN go_package_instances package USING(package_id)
              JOIN workspace_file_versions file USING(file_version_id)
              WHERE package.context_id=?1 AND file.rel_path='pkg/use.go'",
-                [context_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+                    [context_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
         assert_eq!(
             variants, 2,
             "the non-test file belongs to both package variants"
@@ -2396,20 +2417,20 @@ func Use(value api.Client, httpClient *Client) {}
             ("pkg/use_test.go", "package pkg\nfunc testUse() {}\n"),
         ]);
         let context_id = activate_go_tool_context(&fixture, &analyzer);
-        let variants: i64 = analyzer
-            .inner
-            .analyzer_store()
-            .read_conn()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM go_context_source_files members
+        let variants: i64 = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .read_conn()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM go_context_source_files members
              JOIN go_package_instances package USING(package_id)
              JOIN workspace_file_versions file USING(file_version_id)
              WHERE package.context_id=?1 AND file.rel_path='pkg/use.go'",
-                [context_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+            [context_id],
+            |row| row.get(0),
+        )
+        .unwrap();
         assert_eq!(
             variants, 2,
             "exercise the ordinary and test package variants"
@@ -2430,7 +2451,7 @@ func Use(value api.Client, httpClient *Client) {}
             "native Go usages must evaluate the candidate batch: {result:?}"
         );
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_confirmation_work_for_test(),
+            brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_confirmation_work_for_test(),
             (3, 1, 2),
             "three physical receiver helpers, one known anchor, and one two-root batch despite package variants"
         );
@@ -2476,10 +2497,10 @@ func use() {
 
         let (fixture, analyzer) = transitive_fixture(&[("app/app.go", APP)]);
         let target = target_at(&analyzer, &fixture, "app/app.go", "Widget");
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
 
         let answer = inverse(&analyzer, &target);
-        let imports = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
+        let imports = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
 
         assert!(
             imports
@@ -2527,7 +2548,7 @@ func use() {
 
         let answer = inverse(&analyzer, &target);
         let candidate_paths =
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_candidate_paths_for_test();
+            brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_candidate_paths_for_test();
         assert!(
             candidate_paths.iter().any(|path| path == "app/app.go"),
             "the structured imported call must enter forward confirmation: {candidate_paths:?}"
@@ -2593,7 +2614,7 @@ func use() {
         let (fixture, analyzer) =
             transitive_fixture(&[("a/a.go", A), ("b/b.go", B), ("c/c.go", C)]);
         let target = target_at(&analyzer, &fixture, "a/a.go", "Method");
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
         let answer = inverse(&analyzer, &target);
         assert_transitive_member_is_point_confirmed(
             &answer,
@@ -2632,7 +2653,7 @@ func use(s b.S) {
         let (fixture, analyzer) =
             transitive_fixture(&[("a/a.go", A), ("b/b.go", B), ("c/c.go", C)]);
         let target = target_at(&analyzer, &fixture, "a/a.go", "Method");
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
         let answer = inverse(&analyzer, &target);
         assert_transitive_member_is_point_confirmed(
             &answer,
@@ -2667,15 +2688,15 @@ var value b.T
         let (fixture, analyzer) =
             transitive_fixture(&[("a/a.go", A), ("b/b.go", B), ("c/c.go", C)]);
         let target = target_at(&analyzer, &fixture, "a/a.go", "T");
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_alias_fallbacks_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_alias_fallbacks_for_test();
         let answer = inverse(&analyzer, &target);
-        let definition_plan = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_definition_plan_for_test();
+        let definition_plan = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_definition_plan_for_test();
         eprintln!("selected Go alias-definition EXPLAIN QUERY PLAN: {definition_plan:#?}");
         assert!(
             definition_plan.is_empty(),
             "the alias Field unit should use its selected bridge without a lexical fallback: {definition_plan:#?}"
         );
-        let candidates = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_candidate_paths_for_test();
+        let candidates = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_candidate_paths_for_test();
         assert!(
             candidates.iter().any(|path| path == "c/c.go"),
             "the transitive importer C must supply the type-alias candidate: {candidates:?}"
@@ -2691,7 +2712,7 @@ var value b.T
                 .any(|edge| edge.site.file == fixture.file("c/c.go") && edge.target == target)
         );
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_alias_fallbacks_for_test(),
+            brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_alias_fallbacks_for_test(),
             0,
             "the live alias summaries must resolve this chain without forward fallback"
         );
@@ -2714,7 +2735,7 @@ var value b.T
             .unwrap()
             .expect("selected Go package context");
         let store = analyzer.inner.analyzer_store();
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::mark_go_context_incomplete_for_test(store, context.context_id)
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::mark_go_context_incomplete_for_test(brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()), context.context_id)
             .unwrap();
 
         let unused = target(&analyzer, &fixture, "NeverUsed");
@@ -2763,8 +2784,8 @@ func use() {
         let context_id = selected_go_context_id(&analyzer)
             .unwrap()
             .expect("selected Go package context");
-        let updated = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::mark_go_import_incomplete_for_test(
-            analyzer.inner.analyzer_store(),
+        let updated = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::mark_go_import_incomplete_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.inner.analyzer_store().as_ref()),
             context_id,
             "fmt",
         )
@@ -2774,6 +2795,7 @@ func use() {
             "the external dot import is present in inventory"
         );
         reconcile_go_summaries(&analyzer, context_id);
+        super::super::prepare_go_for_test(&analyzer);
         let answer = inverse(&analyzer, &unused);
         assert_eq!(
             answer.completeness,
@@ -2781,18 +2803,19 @@ func use() {
             "an unavailable external dot provider cannot hide references to the selected workspace package: {answer:#?}"
         );
 
-        let updated = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::mark_go_import_incomplete_for_test(
-            analyzer.inner.analyzer_store(),
+        let updated = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::mark_go_import_incomplete_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.inner.analyzer_store().as_ref()),
             context_id,
             "example.test/transitive/model",
         )
         .unwrap();
         assert_eq!(updated, 1, "the target dot import is present in inventory");
         reconcile_go_summaries(&analyzer, context_id);
-        let removed = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::mark_go_unit_summary_unavailable_for_test(
-            analyzer.inner.analyzer_store(),
+        super::super::prepare_go_for_test(&analyzer);
+        let removed = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::mark_go_unit_summary_unavailable_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.inner.analyzer_store().as_ref()),
             context_id,
-            brokk_bifrost_analysis::analyzer::store::go_unit_summaries::go_unit_key(
+            brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_key(
                 "example.test/transitive/model",
                 "",
                 "go",
@@ -2800,10 +2823,58 @@ func use() {
         )
         .unwrap();
         assert_eq!(removed, 1, "the selected target summary was withdrawn");
-        let answer = inverse(&analyzer, &unused);
+        let answer = go_selected_inverse_for(&analyzer, &unused, &CancellationToken::new());
         assert!(
-            matches!(answer.completeness, EdgeCompleteness::Incomplete { .. }),
-            "a missing selected provider summary keeps reverse absence open: {answer:#?}"
+            matches!(answer, GoSelectedReverseOutcome::Unavailable(_)),
+            "a withdrawn, unattempted summary must fail closed: {answer:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20283: the Go selected reverse operation was opened without the published model authority"
+    )]
+    fn selected_go_inverse_uses_published_models_for_model_owned_receivers() {
+        let (fixture, analyzer) = go_fixture(
+            "example.com/lifecycle",
+            &[
+                (
+                    "local.go",
+                    "package lifecycle\ntype Local struct{}\nfunc (Local) Close() {}\n",
+                ),
+                (
+                    "app.go",
+                    "package lifecycle\nimport \"example.com/resfs\"\nfunc Param(f *resfs.File) { f.Close() }\n",
+                ),
+            ],
+        );
+        let close = target_at(&analyzer, &fixture, "local.go", "Close");
+        let inverse = |analyzer: &GoAnalyzer| match go_selected_inverse_for(
+            analyzer,
+            &close,
+            &CancellationToken::new(),
+        ) {
+            GoSelectedReverseOutcome::Ready(result) => result,
+            other => panic!("the selected inverse must resolve: {other:?}"),
+        };
+        let without_models = inverse(&analyzer);
+        assert!(
+            matches!(
+                without_models.completeness,
+                EdgeCompleteness::Incomplete { .. }
+            ) && !without_models.edges.is_empty(),
+            "without models the unknown receiver may reach Local.Close: {without_models:#?}"
+        );
+        crate::analyzer::go::resfs_model_fixture::activate_resfs_model_packs(&analyzer);
+        let with_models = inverse(&analyzer);
+        assert_eq!(
+            with_models.completeness,
+            EdgeCompleteness::Complete,
+            "{with_models:#?}"
+        );
+        assert!(
+            with_models.edges.is_empty(),
+            "the model-owned receiver cannot reach Local.Close: {with_models:#?}"
         );
     }
 
@@ -2894,19 +2965,24 @@ func use() {
             .unwrap()
             .expect("selected Go package context");
         let store = analyzer.inner.analyzer_store();
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::seed_go_reverse_plan_decoys_for_test(
-                store,
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::seed_go_reverse_plan_decoys_for_test(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()),
                 context.context_id,
                 CLIENT,
                 512,
             )
             .unwrap();
-        store.refresh_planner_statistics().unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .refresh_planner_statistics()
+            .unwrap();
+
+        // The synthetic imports change the selected unit's dependencies.
+        super::super::prepare_go_for_test(&analyzer);
 
         let target = target(&analyzer, &fixture, "NewWidget");
         let answer = inverse(&analyzer, &target);
         assert!(!answer.edges.is_empty(), "{answer:#?}");
-        let plan = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_candidate_plan_for_test();
+        let plan = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_candidate_plan_for_test();
         eprintln!("selected Go reverse candidate EXPLAIN QUERY PLAN: {plan:#?}");
         assert!(
             plan.iter()
@@ -2975,6 +3051,7 @@ func use() {
                 &analyzer,
                 &target,
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: 64,
                     max_source_bytes: 1024 * 1024,
                     max_candidates: 256,
@@ -3036,6 +3113,7 @@ func use() {
                 &analyzer,
                 &target,
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: 64,
                     max_source_bytes: 1024 * 1024,
                     max_candidates: 256,
@@ -3061,6 +3139,7 @@ func use() {
         let unused = target_at(&analyzer, &fixture, "main.go", "Unused");
         let target = target_at(&analyzer, &fixture, "main.go", "Target");
         let limits = CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: 64,
             max_source_bytes: 1024 * 1024,
             max_candidates: 256,
@@ -3087,6 +3166,7 @@ func use() {
             query(
                 &target,
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_candidates: 0,
                     ..limits
                 },
@@ -3135,6 +3215,7 @@ func use() {
         }
 
         let limits = CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: 64,
             max_source_bytes: 4 * 1024 * 1024,
             max_candidates: 256,
@@ -3264,10 +3345,10 @@ func use() {
             "package app\nimport library \"example.test/transitive/lib\"\nvar _ library.Widget\n";
         let (fixture, analyzer) = transitive_fixture(&[("lib/lib.go", LIB), ("app/app.go", APP)]);
         let target = target_at(&analyzer, &fixture, "lib/lib.go", "Widget");
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
 
         let answer = inverse(&analyzer, &target);
-        let imports = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
+        let imports = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
 
         assert_eq!(
             answer.completeness,
@@ -3306,10 +3387,10 @@ func use() {
             ("app/app.go", APP),
         ]);
         let target = target_at(&analyzer, &fixture, "lib/lib.go", "Widget");
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
 
         let answer = inverse(&analyzer, &target);
-        let imports = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
+        let imports = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
 
         assert_eq!(
             answer.completeness,
@@ -3372,7 +3453,7 @@ func use() {
             .build();
         let analyzer = GoAnalyzer::new(fixture.project_dyn());
         persist_selected_go_sources(&analyzer);
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
         let target = target_at(&analyzer, &fixture, "provider/api.go", "Helper");
         let renamed = crate::analyzer::go::native_rename::go_native_rename(
             &analyzer,
@@ -3382,7 +3463,7 @@ func use() {
             &CancellationToken::new(),
         )
         .expect("complete qualified summary rows confirm every candidate site");
-        let qualified_imports = brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
+        let qualified_imports = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
         assert_eq!(
             qualified_imports.len(),
             3,

@@ -39,8 +39,7 @@ use super::python_lexical::{self, PythonBindingProfile, PythonBindingProofs, Pyt
 use super::*;
 use crate::analyzer::resolution::temporal_binding::{SessionBudget, Stop};
 use crate::analyzer::resolution::{
-    DemandReferenceKey, EndpointSignature, LoweredMemberOwnerProperty,
-    MAX_TYPED_FACT_ROWS_PER_PAGE, ResolutionAnswer, SharedNameInterner, TypedFactReadOutcome,
+    DemandReferenceKey, EndpointSignature, ResolutionAnswer, SharedNameInterner,
 };
 use crate::analyzer::store::python_binding_rows::{BindingEvent, PythonBindingRows};
 use crate::analyzer::store::selected_read_memo::RequestReadCache;
@@ -130,10 +129,6 @@ type SummaryImportRows = Vec<(String, String, String, String, String)>;
 type PrefixProviderRows = Vec<(String, std::path::PathBuf, String)>;
 type ImportRouteCache = RequestReadCache<(i64, String, u32, i64), std::sync::Arc<ImportRouteRows>>;
 type DeferredContainerCache = RequestReadCache<(i64, i64), std::sync::Arc<Vec<String>>>;
-type MemberOwnerRows = (
-    Vec<SelectedTypedRow<LoweredMemberOwnerProperty>>,
-    ResolutionCompletion,
-);
 
 /// What one selected operation has read from single Python modules, by blob,
 /// shared by every forward operation it runs.
@@ -295,7 +290,6 @@ pub(super) struct PythonRules<'a, 'store, 'input> {
         RefCell<RequestReadCache<(i64, String, u32), std::sync::Arc<SummaryImportRows>>>,
     prefix_providers: RefCell<RequestReadCache<(i64, String, String, String), PrefixProviderRows>>,
     deferred_provider_containers: RefCell<DeferredContainerCache>,
-    member_owner_rows: RefCell<RequestReadCache<Vec<SemanticId>, std::sync::Arc<MemberOwnerRows>>>,
     qualified_members: HashMap<
         crate::analyzer::resolution::QualifiedMemberId,
         super::member_access::QualifiedMemberSlot<
@@ -518,7 +512,7 @@ fn cached_module_site(
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-pub(super) fn is_module_definition(
+pub(in crate::analyzer::store) fn is_module_definition(
     selection: &crate::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
     definition: SemanticId,
     memo: &RefCell<RequestReadCache<i64, Option<ResolutionSiteId>>>,
@@ -537,34 +531,7 @@ pub(super) fn is_module_definition(
     }))
 }
 
-pub(in crate::analyzer::store) fn namespace_definition_provider()
--> Box<dyn super::super::language_support::NamespaceDefinitionClassifier> {
-    struct PythonNamespaces {
-        module_sites: RefCell<RequestReadCache<i64, Option<ResolutionSiteId>>>,
-    }
-    impl super::super::language_support::NamespaceDefinitionClassifier for PythonNamespaces {
-        fn definitions(
-            &self,
-            selection: &crate::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
-            definitions: &[SemanticId],
-            cancellation: &CancellationToken,
-        ) -> Result<Vec<SemanticId>> {
-            let mut namespaces = Vec::new();
-            for &definition in definitions {
-                if cancellation.is_cancelled() {
-                    break;
-                }
-                if is_module_definition(selection, definition, &self.module_sites)? {
-                    namespaces.push(definition);
-                }
-            }
-            Ok(namespaces)
-        }
-    }
-    Box::new(PythonNamespaces {
-        module_sites: RefCell::new(RequestReadCache::default()),
-    })
-}
+pub(in crate::analyzer::store) use brokk_bifrost_resolution::operation::python::namespace_definition_provider;
 
 // Each row is one prerequisite for a selected imported module attribute.
 // The shared prefix scheduler follows the reference, including further aliases
@@ -646,6 +613,7 @@ impl PythonQualifiedInputs {
         );
         super::python_members::PythonMemberContext {
             rules,
+            reads: None,
             reference: reference.reference,
             query_obligations: &self.query_obligations,
             environment: reference.environment,
@@ -662,19 +630,18 @@ impl PythonQualifiedInputs {
 pub(super) fn model_open(
     rules: &PythonRules<'_, '_, '_>,
     token: SemanticId,
-    code: &'static str,
+    code: brokk_bifrost_store_api::resolution::FrozenLabel,
 ) -> ResolutionCompletion {
-    let mut hash = CanonicalHasher::new(code.as_bytes());
+    let mut hash = CanonicalHasher::new(code.label().as_bytes());
     let model = rules
         .ready
         .context_identities
         .model_member_identity(token)
         .expect("model reason has a selected coordinate");
     super::python_models::hash_model_symbol(&mut hash, &model);
-    let reason = rules.ready.context_identities.named_semantic(
+    let reason = rules.ready.context_identities.named_unaudited_semantic(
         hash.finish(),
         code,
-        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
         &format!("{token:?}"),
     );
     ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(reason)])
@@ -701,6 +668,8 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
         input: &crate::analyzer::resolution::TypedConstructionInput,
         provenance: crate::analyzer::resolution::HierarchyProvenanceView<'_>,
         resume: crate::analyzer::resolution::CloseResume<'_>,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<
         crate::analyzer::resolution::CloseProgress<
             crate::analyzer::resolution::TypedConstructionResult,
@@ -923,6 +892,8 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
         input: &crate::analyzer::resolution::QualifiedMemberInput,
         provenance: crate::analyzer::resolution::HierarchyProvenanceView<'_>,
         resume: crate::analyzer::resolution::CloseResume<'_>,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<
         crate::analyzer::resolution::CloseProgress<
             crate::analyzer::resolution::DemandMemberSelectionOutcome,
@@ -1259,10 +1230,9 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
                         "reference",
                         &input.reference.reference.to_string().into_bytes(),
                     );
-                    let reason = self.ready.context_identities.named_semantic(
+                    let reason = self.ready.context_identities.named_unaudited_semantic(
                         hash.finish(),
-                        "python_source_implicit_protocol_open",
-                        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                        brokk_bifrost_store_api::resolution::FrozenLabel::PythonSourceImplicitProtocolOpen,
                         "source implicit protocol lookup is not published",
                     );
                     self.qualified_members.insert(id, slot);
@@ -1315,6 +1285,8 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
         selection: &crate::analyzer::resolution::DemandMemberSelection,
         provenance: crate::analyzer::resolution::HierarchyProvenanceView<'_>,
         resume: crate::analyzer::resolution::CloseResume<'_>,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<
         crate::analyzer::resolution::CloseProgress<Read<super::member_access::MemberAccessResult>>,
     > {
@@ -1324,7 +1296,9 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
             .expect("prepared typed Python slot");
         let input = slot.access.input.clone();
         let reference = input.reference.reference;
-        let context = slot.context.view(self, input.reference);
+        let reads = super::demand_closure::PollDemandReadsCell(RefCell::new(_reads));
+        let mut context = slot.context.view(self, input.reference);
+        context.reads = Some(&reads);
         let route = super::python_members::PythonMemberRoute {
             lookup: &slot.context.lookup,
             namespace: input.namespace,
@@ -1433,10 +1407,9 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
                 );
                 let mut hash = CanonicalHasher::new(b"python-receiver-subclass-member-missing:v1");
                 hash.field("site", label.as_bytes());
-                let reason = self.ready.context_identities.named_semantic(
+                let reason = self.ready.context_identities.named_unaudited_semantic(
                     hash.finish(),
-                    "python_receiver_subclass_member_missing",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonReceiverSubclassMemberMissing,
                     &label,
                 );
                 *completion = completion.combine(&open(reason));
@@ -1500,6 +1473,7 @@ pub(super) struct PythonHalf<'a, 'store, 'input> {
     open: Option<OpenHalf>,
     query_obligations: std::rc::Rc<RefCell<NodeQueryObligations>>,
     pub(super) rules: &'a PythonRules<'a, 'store, 'input>,
+    reads: &'a dyn super::demand_closure::PollDemandReads,
     pub(super) source: &'a SourceHalf,
     placements: Vec<PythonPlacement>,
     import_site: Option<u32>,
@@ -1528,9 +1502,11 @@ pub(super) struct PythonHalf<'a, 'store, 'input> {
 }
 
 impl<'a, 'store, 'input> PythonHalf<'a, 'store, 'input> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rules: &'a PythonRules<'a, 'store, 'input>,
         source: &'a SourceHalf,
+        reads: &'a dyn super::demand_closure::PollDemandReads,
         completion: ResolutionCompletion,
         query_obligations: std::rc::Rc<RefCell<NodeQueryObligations>>,
         rows: brokk_bifrost_core::retention_budget::BudgetedValue<PythonBindingRows>,
@@ -1541,6 +1517,7 @@ impl<'a, 'store, 'input> PythonHalf<'a, 'store, 'input> {
             open: None,
             query_obligations,
             rules,
+            reads,
             source,
             placements: Vec::new(),
             import_site: None,
@@ -1568,19 +1545,19 @@ impl<'a, 'store, 'input> PythonHalf<'a, 'store, 'input> {
     fn open(
         rules: &'a PythonRules<'a, 'store, 'input>,
         source: &'a SourceHalf,
+        reads: &'a dyn super::demand_closure::PollDemandReads,
         completion: ResolutionCompletion,
-        label: &'static str,
+        label: brokk_bifrost_store_api::resolution::FrozenLabel,
         evidence: &str,
     ) -> Self {
         let mut hash = CanonicalHasher::new(b"python-open-source-half:v1");
         hash.field("source", &source.token.get().to_le_bytes());
-        hash.field("label", label.as_bytes());
-        let reason = rules.ready.context_identities.named_semantic(
-            hash.finish(),
-            label,
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-            evidence,
-        );
+        hash.field("label", label.label().as_bytes());
+        let reason =
+            rules
+                .ready
+                .context_identities
+                .named_unaudited_semantic(hash.finish(), label, evidence);
         Self {
             open: Some(OpenHalf::new(ResolutionCompletion::incomplete([
                 ResolutionIncompleteReason::UnsupportedSemantic(reason),
@@ -1588,6 +1565,7 @@ impl<'a, 'store, 'input> PythonHalf<'a, 'store, 'input> {
             ..Self::new(
                 rules,
                 source,
+                reads,
                 completion,
                 std::rc::Rc::new(RefCell::new(NodeQueryObligations::empty())),
                 brokk_bifrost_core::retention_budget::BudgetedValue::request_only(
@@ -1628,6 +1606,7 @@ impl PythonHalfInputs {
         &self,
         rules: &'a PythonRules<'a, 'store, 'input>,
         source: &'a SourceHalf,
+        reads: &'a dyn super::demand_closure::PollDemandReads,
         completion: ResolutionCompletion,
     ) -> PythonHalf<'a, 'store, 'input> {
         // This is the consuming accessor, reached for both memo hits and misses.
@@ -1662,6 +1641,7 @@ impl PythonHalfInputs {
             ..PythonHalf::new(
                 rules,
                 source,
+                reads,
                 completion.combine(&self.endpoint_completion),
                 std::rc::Rc::clone(&self.query_obligations),
                 self.rows.clone(),
@@ -1751,22 +1731,21 @@ pub(super) fn import_route_obligation(
     state: &str,
 ) -> Result<(ResolutionCompletion, String)> {
     let kind = match state {
-        "relative_context_open" => "python_relative_context_open",
-        "provider_open" => "python_provider_open",
+        "relative_context_open" => {
+            brokk_bifrost_store_api::resolution::FrozenLabel::PythonRelativeContextOpen
+        }
+        "provider_open" => brokk_bifrost_store_api::resolution::FrozenLabel::PythonProviderOpen,
         _ => unreachable!("only unresolved selected routes have endpoint obligations"),
     };
     let (unit, profile) = unit_metadata(ready, summary)?;
-    let label = format!("{kind}:{caller}:site={site}:{state}");
+    let label = format!("{}:{caller}:site={site}:{state}", kind.label());
     let mut hash = CanonicalHasher::new(b"python-import-route-obligation:v1");
     hash.field("unit", &unit);
     hash.field("profile", profile.as_bytes());
     hash.field("import", label.as_bytes());
-    let reason = ready.context_identities.named_semantic(
-        hash.finish(),
-        kind,
-        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-        &label,
-    );
+    let reason = ready
+        .context_identities
+        .named_unaudited_semantic(hash.finish(), kind, &label);
     Ok((open(reason), label))
 }
 
@@ -1777,52 +1756,6 @@ type PythonModuleBindings = (
 );
 
 impl PythonRules<'_, '_, '_> {
-    pub(super) fn visit_member_owners(
-        &self,
-        owners: &[SemanticId],
-        visitor: &mut FactPageVisitor<'_, SelectedTypedRow<LoweredMemberOwnerProperty>>,
-    ) -> Result<TypedFactReadOutcome> {
-        let key = owners.to_vec();
-        let cached = self.member_owner_rows.borrow().get(&key).cloned();
-        let missed = cached.is_none();
-        let answer = if let Some(cached) = cached {
-            cached
-        } else {
-            let mut rows = Vec::new();
-            let read = self
-                .ready
-                .typed_source()
-                .visit_member_owner_pages_for_owners(
-                    TypedFactRequest::new(owners),
-                    self.cancellation,
-                    &mut FactPageVisitor::new(&mut |page| {
-                        rows.extend_from_slice(page);
-                        Ok(true)
-                    }),
-                )?;
-            if read.is_cancelled() {
-                return Ok(TypedFactReadOutcome::cancelled(read.evidence().clone()));
-            }
-            if !read.is_exhausted() {
-                return Ok(TypedFactReadOutcome::stopped(read.evidence().clone()));
-            }
-            std::sync::Arc::new((rows, read.evidence().clone()))
-        };
-        for page in answer.0.chunks(MAX_TYPED_FACT_ROWS_PER_PAGE) {
-            if !visitor.visit_page(page)? {
-                return Ok(TypedFactReadOutcome::stopped(answer.1.clone()));
-            }
-        }
-        if self.cancellation.is_cancelled() {
-            return Ok(TypedFactReadOutcome::cancelled(answer.1.clone()));
-        }
-        if missed {
-            self.member_owner_rows
-                .borrow_mut()
-                .insert(key, std::sync::Arc::clone(&answer));
-        }
-        Ok(TypedFactReadOutcome::exhausted(answer.1.clone()))
-    }
     pub(super) fn record_query_scope(
         &self,
         reference: SemanticId,
@@ -2067,10 +2000,9 @@ impl PythonRules<'_, '_, '_> {
         );
         let mut hash = CanonicalHasher::new(b"python-lexical-selection-open:v1");
         hash.field("selection", detail.as_bytes());
-        self.ready.context_identities.named_semantic(
+        self.ready.context_identities.named_unaudited_semantic(
             hash.finish(),
-            "python_lexical_selection_open",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::PythonLexicalSelectionOpen,
             &detail,
         )
     }
@@ -2294,11 +2226,14 @@ impl PythonRules<'_, '_, '_> {
                 return Ok(None);
             };
             if event.kind == ResolutionBindingEventKind::Import {
-                let import = rows
+                let Some(import) = rows
                     .imports
                     .iter()
                     .find(|import| import.binding_event == Some(event.event))
-                    .expect("import event metadata");
+                else {
+                    // An unsupported import retains its binding event and open coverage.
+                    return Ok(None);
+                };
                 // Provider identity is conditional on import success; execution
                 // uncertainty is irrelevant only to this successful member read.
                 let unique: bool = self.ready.inventory.connection().prepare_cached("SELECT COUNT(DISTINCT imports.target_container)=1 AND MIN(imports.state='activation_open')
@@ -3417,6 +3352,7 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
         &mut self,
         endpoint: &EndpointSignature,
         retained_completion: Option<&ResolutionCompletion>,
+        _reads: &dyn super::demand_closure::PollDemandReads,
     ) -> Result<Read<EndpointAdmission>> {
         if let Some(completion) = retained_completion {
             return Ok(Read::ready(EndpointAdmission::Ready(completion.clone())));
@@ -3909,6 +3845,8 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
         _: &'b crate::analyzer::store::resolution_lexical::NodeSourceScopes,
         _: &'b dyn HalfSource,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &'b dyn super::demand_closure::PollDemandReads,
     ) -> Result<HalfRowsOutcome<Self::Half<'b>>> {
         if self.cancellation.is_cancelled() {
             return Ok(HalfRowsOutcome::Stopped);
@@ -3917,6 +3855,7 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
             return Ok(HalfRowsOutcome::Rows(inputs.view(
                 self,
                 source,
+                _reads,
                 frame.completion.clone(),
             )));
         }
@@ -4085,18 +4024,19 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
                         != crate::analyzer::store::python_binding_rows::NATIVE_SOURCE_FORMAT =>
                 {
                     (
-                        "python_binding_format_stale",
+                        brokk_bifrost_store_api::resolution::FrozenLabel::PythonBindingFormatStale,
                         format!("native binding source format {format} is stale"),
                     )
                 }
                 _ => (
-                    "python_binding_rows_missing",
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonBindingRowsMissing,
                     format!("native binding rows are unavailable for blob {blob}"),
                 ),
             };
             return Ok(HalfRowsOutcome::Rows(PythonHalf::open(
                 self,
                 source,
+                _reads,
                 frame.completion.clone(),
                 label,
                 &evidence,
@@ -4301,7 +4241,7 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
             module_mutations: module_mutations.into(),
             rendered_order: std::rc::Rc::new(std::cell::Cell::new(false)),
         };
-        let view = prepared.view(self, source, frame.completion.clone());
+        let view = prepared.view(self, source, _reads, frame.completion.clone());
         assert!(
             self.source_inputs
                 .borrow_mut()
@@ -5249,12 +5189,15 @@ impl PythonHalf<'_, '_, '_> {
         );
         let mut hash = CanonicalHasher::new(b"python-root-unknown-binder:v1");
         hash.field("gap", detail.as_bytes());
-        let reason = self.rules.ready.context_identities.named_semantic(
-            hash.finish(),
-            "python_root_unknown_binder",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-            &detail,
-        );
+        let reason = self
+            .rules
+            .ready
+            .context_identities
+            .named_unaudited_semantic(
+                hash.finish(),
+                brokk_bifrost_store_api::resolution::FrozenLabel::PythonRootUnknownBinder,
+                &detail,
+            );
         Some(open(reason))
     }
 
@@ -5297,6 +5240,7 @@ impl PythonHalf<'_, '_, '_> {
     pub(super) fn member_context(&self) -> super::python_members::PythonMemberContext<'_, '_, '_> {
         super::python_members::PythonMemberContext {
             rules: self.rules,
+            reads: Some(self.reads),
             reference: self.source.token,
             query_obligations: &self.query_obligations,
             environment: crate::analyzer::resolution::CALLER_ENVIRONMENT,
@@ -5715,10 +5659,13 @@ impl HalfRules for PythonHalf<'_, '_, '_> {
                 b"python-builtin-fallback-before-writer:v1",
             );
             hash.field("name", lookup.spelling().as_bytes());
-            let reason = self.rules.ready.context_identities.named_semantic(
+            let reason = self
+                .rules
+                .ready
+                .context_identities
+                .named_unaudited_semantic(
                 hash.finish(),
-                "python_builtin_fallback_before_writer",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::PythonBuiltinFallbackBeforeWriter,
                 &detail,
             );
             let completion = ResolutionCompletion::incomplete([
@@ -6339,7 +6286,9 @@ impl HalfRules for PythonHalf<'_, '_, '_> {
     }
     fn empty_placement(
         &mut self,
+        _: &PythonPlacement,
         _: &PlacementFacts<PythonTarget>,
+        _: bool,
         observation: &mut HalfObservation,
     ) -> Result<()> {
         observation.completion = observation
@@ -6385,12 +6334,18 @@ impl PythonHalf<'_, '_, '_> {
             .model_member_identity(definition)
             .is_some()
         {
-            return Ok(Read::ready(vec![ProvenTarget {
-                target: self
-                    .rules
-                    .model_target(definition, &self.source.demand, self.fragment),
-                material: BridgeMaterial::same_language(Language::Python),
-            }]));
+            return Ok(Read::Ready {
+                value: vec![ProvenTarget {
+                    target: self.rules.model_target(
+                        definition,
+                        &self.source.demand,
+                        self.fragment,
+                        completion,
+                    ),
+                    material: BridgeMaterial::same_language(Language::Python),
+                }],
+                completion: completion.clone(),
+            });
         }
         let paths = self.rules.ready.lexical_source();
         let Some(SelectedSemanticProvenance::FragmentLocal(provenance)) =
@@ -6921,97 +6876,9 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for PythonRoute<'_, '_, '_> 
 /// retained as structured segments; summary module text is never an identity.
 /// Relative routes can support a boundary claim only, never runtime/model admission.
 #[doc(hidden)]
-#[derive(Clone, Debug)]
-pub struct PythonSelectedImportBoundary {
-    pub fragment: BindingFragmentId,
-    pub blob: i64,
-    pub import_site: ResolutionSiteId,
-    pub form: brokk_bifrost_core::analyzer::resolution_facts::PythonNativeImportForm,
-    pub relative_level: u32,
-    pub module_segment_count: u32,
-    pub binding_event: Option<u32>,
-    pub route: Vec<String>,
-    pub bound_name: Option<String>,
-    /// Prefix retained by the root binder. Unaliased dotted module imports
-    /// bind their head; explicit aliases bind the complete module route.
-    pub binding_segment_count: u32,
-    pub completion: ResolutionCompletion,
-}
-
-/// The temporal proof accompanying one selected import along its native route.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PythonExternalSelectionState {
-    pub fragment: BindingFragmentId,
-    pub blob: i64,
-    pub binding_event: u32,
-    pub selected_region: Vec<(u64, bool)>,
-    pub residual_regions: Vec<Vec<(u64, bool)>>,
-    pub unbound_regions: Vec<Vec<(u64, bool)>>,
-    pub open: bool,
-    pub completion: ResolutionCompletion,
-}
-
-impl PythonExternalSelectionState {
-    fn new(
-        fragment: BindingFragmentId,
-        blob: i64,
-        state: &crate::analyzer::resolution::temporal_binding::TemporalSelection,
-        selected: &crate::analyzer::resolution::temporal_binding::SelectedOccurrence,
-    ) -> Self {
-        Self {
-            fragment,
-            blob,
-            binding_event: selected.occurrence,
-            selected_region: selected.region.0.clone(),
-            residual_regions: state
-                .residual
-                .iter()
-                .map(|region| region.0.clone())
-                .collect(),
-            unbound_regions: state
-                .unbound
-                .iter()
-                .map(|region| region.0.clone())
-                .collect(),
-            open: state.open,
-            completion: state.completion.clone(),
-        }
-    }
-}
-
-/// Request-local evidence from native reaching-import selection.
-#[derive(Clone, Debug)]
-pub struct PythonSelectedExternalImport {
-    pub boundary: PythonSelectedImportBoundary,
-    pub consumed_prefix: Vec<String>,
-    pub remaining_member_path: Vec<String>,
-    pub completion: ResolutionCompletion,
-    pub identity_is_unique: bool,
-    /// The import is unique at this read. This supports only a boundary claim;
-    /// runtime/model identity still requires identity_is_unique.
-    pub boundary_is_unique: bool,
-    pub selection: Vec<PythonExternalSelectionState>,
-}
-
-impl PythonSelectedExternalImport {
-    // Multiple paths can reach one retained route. No earlier observation can
-    // hide a later open boundary or a conflicting temporal selection.
-    fn merge_observation(&mut self, other: Self) {
-        let same_selection = self.consumed_prefix == other.consumed_prefix
-            && self.completion == other.completion
-            && self.boundary.completion == other.boundary.completion
-            && self.selection == other.selection;
-        self.identity_is_unique &= other.identity_is_unique && same_selection;
-        self.boundary_is_unique &= other.boundary_is_unique && same_selection;
-        self.boundary.completion = self.boundary.completion.combine(&other.boundary.completion);
-        self.completion = self.completion.combine(&other.completion);
-        for state in other.selection {
-            if !self.selection.contains(&state) {
-                self.selection.push(state);
-            }
-        }
-    }
-}
+pub use brokk_bifrost_resolution::operation::python::{
+    PythonExternalSelectionState, PythonSelectedExternalImport, PythonSelectedImportBoundary,
+};
 
 fn retain_external_import_observations(
     selected: &mut Vec<PythonSelectedExternalImport>,
@@ -7128,17 +6995,7 @@ fn source_root_gap(
 }
 
 /// Python admission inputs accompany the ordinary shared definition projection.
-pub struct PythonDefinitionAnswer {
-    pub modeled_definitions: Vec<(
-        SemanticId,
-        crate::analyzer::semantic_model::ModelSymbolRef,
-        crate::analyzer::semantic_model::SemanticModelSymbol,
-    )>,
-    pub dispatch_extensibility: Option<DispatchExtensibility>,
-    pub reference: super::native_units::SelectedNativeReferenceUnits,
-    pub selected_external_imports: Vec<PythonSelectedExternalImport>,
-    pub source_root_gap: Option<(String, Vec<String>)>,
-}
+pub use brokk_bifrost_resolution::operation::python::PythonDefinitionAnswer;
 
 impl PythonRules<'_, '_, '_> {
     fn reference_for_source(&self, source: &SourceHalf) -> SemanticId {
@@ -7939,8 +7796,8 @@ pub(super) fn project_python_named_argument<
                    JOIN resolution_reference_lookup_identities lookup ON lookup.identity_id=name.id
                    JOIN resolution_semantic_sites target ON target.blob_id=lookup.blob_id
                      AND target.semantic_key=lookup.semantic_key AND target.semantic_role='reference'
-                   JOIN python_member_receiver_writes writes ON writes.blob_id=target.blob_id
-                     AND writes.site=target.source_site
+                   CROSS JOIN python_member_sites writes ON writes.blob_id=target.blob_id
+                     AND writes.site=target.source_site AND writes.write_receiver IS NOT NULL
                    JOIN temp.selected_resolution_mounts mounted ON mounted.blob_id=writes.blob_id
                    WHERE name.spelling='__signature__' AND mounted.storage_language='python')",
                 )?
@@ -8072,6 +7929,7 @@ impl SelectedResolutionOperation<'_, '_> {
         caller_path: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<Vec<PythonSelectedImportBoundary>>> {
+        self.require_python_summary_readiness()?;
         const CANCELLED: &str = "Python external import boundary read cancelled";
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled(CANCELLED));
@@ -8300,6 +8158,37 @@ impl SelectedResolutionOperation<'_, '_> {
         Ok(output)
     }
 
+    pub(super) fn python_parent_write_opens(
+        &self,
+        environment: &super::super::python_unit_summaries::PythonSelectedEnvironment,
+        session: &ResolutionSession,
+    ) -> Result<Option<(bool, bool)>> {
+        if !environment.coverage.retained().is_empty()
+            || !environment.coverage.uncovered().is_empty()
+        {
+            self.ready
+                .read_reuse
+                .ok_or_else(|| super::missing_read_reuse_authority("Python mutation"))?
+                .refuse_read_reuse();
+            return Ok(None);
+        }
+        let cancellation = session.cancellation().cloned().unwrap_or_default();
+        let (_, observation) = unit_metadata(&self.ready, environment.summary)?;
+        let profile = match observation.as_str() {
+            "runtime" => PythonBindingProfile::Runtime,
+            "typing" => PythonBindingProfile::Typing,
+            _ => return Err(StoreError::corrupt("invalid Python observation profile")),
+        };
+        super::PythonMutationQuery::new(
+            &self.ready,
+            environment.summary,
+            profile,
+            session,
+            &cancellation,
+        )?
+        .parent_write_opens_completed()
+    }
+
     /// One operation and demand cache for a selected Python environment.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn with_python_forward_operation<T>(
@@ -8475,8 +8364,8 @@ impl SelectedResolutionOperation<'_, '_> {
                                     let mut hash = CanonicalHasher::new(b"python-graph-named-argument-open:v1");
                                     hash.field("reference", format!("{reference:?}").as_bytes());
                                     hash.field("reason", message.as_bytes());
-                                    let reason = self.ready.context_identities.named_semantic(
-                                        hash.finish(), "python_named_argument_open", crate::analyzer::resolution::ReasonDeterminism::Unaudited, &message,
+                                    let reason = self.ready.context_identities.named_unaudited_semantic(
+                                        hash.finish(), brokk_bifrost_store_api::resolution::FrozenLabel::PythonNamedArgumentOpen, &message,
                                     );
                                     (Vec::new(), ResolutionCompletion::incomplete([
                                         ResolutionIncompleteReason::UnsupportedSemantic(reason),
@@ -8587,7 +8476,6 @@ impl SelectedResolutionOperation<'_, '_> {
                 summary_imports: RefCell::new(RequestReadCache::default()),
                 prefix_providers: RefCell::new(RequestReadCache::default()),
                 deferred_provider_containers: RefCell::new(RequestReadCache::default()),
-                member_owner_rows: RefCell::new(RequestReadCache::default()),
                 qualified_members: HashMap::default(),
                 attribute_hooks: RefCell::new(HashMap::default()),
                 ordinary_keyword_namespaces: RefCell::new(HashSet::default()),
@@ -8696,6 +8584,7 @@ impl SelectedResolutionOperation<'_, '_> {
             SelectedResolutionOperationOutcome<SelectedResolutionLocated<PythonDefinitionAnswer>>,
         >,
     > {
+        self.require_python_summary_readiness()?;
         use super::native_units::{SelectedNativeReferenceUnits, project_native_definition_units};
         let cancellation = session.cancellation().cloned().unwrap_or_default();
         // The request's coverage proof, not a second one: a reference in or through
@@ -8828,18 +8717,23 @@ impl SelectedResolutionOperation<'_, '_> {
                         named_reason_details(&self.ready, answer.binding().completion(), &cancellation)?;
                     if let ResolutionCompletion::Incomplete(reasons) = answer.binding().completion()
                     {
+                        let start = named_reasons.len();
                         for reason in reasons.iter() {
                             if let ResolutionIncompleteReason::UnsupportedSemantic(semantic) | ResolutionIncompleteReason::ReceiverSubclassObligation(semantic) =
                                 reason
                                 && let Some((name, detail)) =
                                     operation.service_reason_details(*semantic)
                             {
+                                let identities = detail.iter().map(|&operand| {
+                                    super::native_units::selected_public_diagnostic_identity(&self.ready, operand, &cancellation, session)
+                                }).collect::<Result<Vec<_>>>()?;
                                 named_reasons.push((
                                     "python_service_obligation",
-                                    format!("{name}: {detail:?}"),
+                                    format!("{name}: [{}]", identities.join(", ")),
                                 ));
                             }
                         }
+                        named_reasons[start..].sort_unstable();
                     }
                     let mut modeled_definitions = Vec::new();
                     let mut source_targets = Vec::new();
@@ -8850,7 +8744,19 @@ impl SelectedResolutionOperation<'_, '_> {
                                 super::python_models::declaration(&*authority, &active, &model_key, &cancellation)?
                             } else { None };
                             let model = model.ok_or_else(|| StoreError::new(format!("selected Python model declaration unavailable: {model_key}")))?;
-                            if model.owner != model_key || super::python_models::symbol_ref(&model.declaration) != model_key {
+                            // A joined same-ID owner keeps every contributing
+                            // provider in its composed provenance. A request
+                            // for one contributor is the same declaration.
+                            let contributed = model.declaration.semantic_contributors.iter().any(|p| {
+                                p.pack_id == model_key.provider.pack_id
+                                    && p.pack_version == model_key.provider.pack_version
+                                    && p.pack_digest == model_key.provider.pack_digest
+                                    && p.record_id == model_key.symbol_id
+                            });
+                            if !(model.owner == model_key || contributed)
+                                || !(super::python_models::symbol_ref(&model.declaration) == model_key
+                                    || contributed)
+                            {
                                 return Err(StoreError::corrupt("selected Python model declaration identity mismatch"));
                             }
                             modeled_definitions.push((target, model_key, model.declaration));
@@ -8968,6 +8874,71 @@ impl SelectedResolutionOperation<'_, '_> {
             }
             BoundedResolution::Cancelled { work } => BoundedResolution::Cancelled { work },
         })
+    }
+
+    /// Resolve selected references in one operation for recorded-read tests.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: test-only recorded-read probe uses the selected inventory directly"
+    )]
+    pub fn python_native_member_reads_for_test<T>(
+        &self,
+        summary: i64,
+        python_version: Option<brokk_bifrost_python::intrinsics::PythonVersion>,
+        cancellation: &CancellationToken,
+        run: impl FnOnce(
+            &[(String, usize, usize)],
+            &mut dyn FnMut(
+                usize,
+            ) -> Result<(
+                crate::analyzer::resolution::fact_resolution::FactDemandResolution,
+                Vec<(Vec<SemanticId>, bool)>,
+            )>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        let context = empty_contexts_for(
+            self.mount_table(),
+            &ResolutionCompletion::Complete,
+            &selected_mount_lookup(self.mount_table()),
+            self.ready.context_identities.clone(),
+        )?;
+        let Some(blueprint) = self.prepare_prefix_blueprint(context, cancellation)? else {
+            return Err(StoreError::new("cancelled preparing Python member test"));
+        };
+        let session = ResolutionSession::unbounded();
+        self.with_python_forward_operation(
+            summary,
+            python_version,
+            &blueprint,
+            &session,
+            cancellation,
+            |operation, provider, _paths, _arena, _observations, _, _, _mutations| {
+                operation.enable_owner_hook_trace_for_test();
+                let references = self.ready.inventory.connection().prepare_cached(
+                    "SELECT mounted.mount_ordinal, mounted.persisted_relative_path, sites.source_site, reference.start_byte, reference.end_byte
+                     FROM temp.selected_resolution_mounts mounted
+                     JOIN resolution_semantic_sites sites ON sites.blob_id=mounted.blob_id AND sites.semantic_role='reference'
+                     JOIN resolution_sites reference ON reference.blob_id=sites.blob_id AND reference.site=sites.source_site
+                     WHERE mounted.semantic_language='python'
+                     ORDER BY mounted.persisted_relative_path, reference.start_byte, sites.source_site",
+                )?.query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?, row.get::<_, u32>(2)?, row.get::<_, usize>(3)?, row.get::<_, usize>(4)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut identities = Vec::with_capacity(references.len());
+                let mut spans = Vec::with_capacity(references.len());
+                for (ordinal, path, site, start, end) in references {
+                    let mount = self.mount_table().mount_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+                    identities.push(crate::analyzer::resolution::mounted_site_semantic(mount.fragment(), ResolutionSiteId::new(site)));
+                    spans.push((path, start, end));
+                }
+                run(&spans, &mut |index| {
+                    let before = operation.owner_hook_reads_for_test().len();
+                    let answer = operation.resolve_reference_by_demand(identities[index], &mut *provider)?;
+                    Ok((answer, operation.owner_hook_reads_for_test()[before..].to_vec()))
+                })
+            },
+        )
     }
 
     /// Explicit dormant validation assembly. No production query calls this.
@@ -9203,6 +9174,14 @@ mod curated_star_prefix_plan_tests {
             let list_digest = crate::analyzer::store::surface_relations::list_digest(
                 crate::analyzer::store::surface_relations::PYTHON_RELATIONS,
             );
+            let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                brokk_bifrost_core::analyzer::model::Language::Python,
+            );
+            let producer_epoch = crate::analyzer::store::resolution::resolution_bundle_epoch(
+                brokk_bifrost_core::analyzer::model::Language::Python,
+            );
+            conn.execute("INSERT INTO analysis_epochs(lang,epoch,generation) VALUES('python','plan',1)", []).unwrap();
+            conn.execute("INSERT INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python',?1)", [producer_epoch]).unwrap();
             for index in 1..=80_i64 {
                 let importer = index * 3;
                 let parent = importer + 1;
@@ -9219,7 +9198,15 @@ mod curated_star_prefix_plan_tests {
                     let oid = format!("{ordinal:040x}");
                     conn.execute("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(?1,?2,'python',1)", params![ordinal,oid]).unwrap();
                     conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) VALUES('plan','python',1,?1,?2,printf('%064d',0),1)", params![path,oid]).unwrap();
-                    conn.execute("INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(?1,?1,1,1,'plan',?1,?2,zeroblob(32))", params![ordinal,list_digest.as_slice()]).unwrap();
+                    // Surface translation admits only current, complete source
+                    // and resolution publications with the same witness.
+                    conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version,python_source_version) VALUES(?1,'python',0,'',0,0,0,0,0,0,0,0,1,?2,1)", params![ordinal,identity.facts_version]).unwrap();
+                    conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,?2,?3,0,0,0,0,0,0,0,1,0,'building')", params![ordinal,identity.facts_version,identity.witness.as_ref().map(|w| w.as_slice())]).unwrap();
+                    conn.execute("INSERT INTO source_structural_facts(blob_id,nodes,roles,occurrence_roles,role_coverage) VALUES(?1,jsonb('[]'),jsonb('[]'),jsonb('[]'),jsonb('[]'))", [ordinal]).unwrap();
+                    conn.execute("INSERT INTO source_language_manifests(family,blob_id,facts_version,logical_rows,payload_bytes) VALUES(6,?1,1,1,0)", [ordinal]).unwrap();
+                    conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [ordinal]).unwrap();
+                    conn.execute("INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) VALUES(?1,'python','python',?2,zeroblob(32),0,1,0,'complete')", params![ordinal,producer_epoch]).unwrap();
+                    conn.execute("INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint) SELECT ?1,?1,1,?2,?3,publication_witness,?4,zeroblob(32) FROM blob_meta WHERE blob_id=?1", params![ordinal,identity.facts_version,producer_epoch,list_digest.as_slice()]).unwrap();
                     conn.execute(
                         "INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role,member_surface_fingerprint) VALUES(1,?1,?1,?2,'source',zeroblob(32))",
                         params![ordinal, path],
@@ -9325,6 +9312,8 @@ mod capped_constructor_tests {
         fn discover(
             &mut self,
             _: &crate::analyzer::resolution::DemandRelationKey,
+
+            _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
         ) -> Result<crate::analyzer::resolution::DemandRootDiscovery> {
             Ok(
                 crate::analyzer::resolution::DemandRootDiscovery::AlreadyReady {
@@ -9337,6 +9326,8 @@ mod capped_constructor_tests {
             &mut self,
             _: &crate::analyzer::resolution::DemandRelationKey,
             _: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+            _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
         ) -> Result<RootClosure> {
             Ok(RootClosure::Published(ResolutionCompletion::Complete))
         }
@@ -9426,7 +9417,6 @@ mod capped_constructor_tests {
             summary_imports: RefCell::new(RequestReadCache::default()),
             prefix_providers: RefCell::new(RequestReadCache::default()),
             deferred_provider_containers: RefCell::new(RequestReadCache::default()),
-            member_owner_rows: RefCell::new(RequestReadCache::default()),
             qualified_members: HashMap::default(),
             attribute_hooks: RefCell::new(HashMap::default()),
             ordinary_keyword_namespaces: RefCell::new(HashSet::default()),

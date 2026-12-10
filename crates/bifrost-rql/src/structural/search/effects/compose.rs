@@ -3,15 +3,38 @@
 use std::cell::RefCell;
 use std::convert::Infallible;
 
-use brokk_bifrost_flow::taint::compose::{
-    self, BoundSource, CallModel, Callers, Completeness as InventoryCompleteness, ComposeLabels,
-    CompositionBudget, CompositionProvider, Dispatch, ExecutionArm, ExecutionArmContext,
-    ExecutionDispatch, ExecutionDispatchOutcome, ExecutionEndpointStatus, ExecutionEndpoints,
-    ExecutionSource, ExecutionTarget, ExternalTargetIdentity, FallbackPorts, Hop, HopQuality,
-    InteriorFlows, InteriorObservation, InteriorSeed, InvocationSite, Invocations, Openness,
-    OperationalCause, ProcedureEndpoints,
-};
-use brokk_bifrost_flow::value_flow::{AuthoredArmClosure, DurableCallSiteKey, DurableProcedureKey};
+use brokk_bifrost_analysis::analyzer::semantic::DurableProcedureKey;
+use brokk_bifrost_flow_api::value_flow::model::DurableCallSiteKey;
+use brokk_bifrost_flow_api::value_flow::plan::AuthoredArmClosure;
+use brokk_bifrost_flow_lib::taint::compose;
+use brokk_bifrost_flow_lib::taint::compose::BoundSource;
+use brokk_bifrost_flow_lib::taint::compose::CallModel;
+use brokk_bifrost_flow_lib::taint::compose::Callers;
+use brokk_bifrost_flow_lib::taint::compose::Completeness as InventoryCompleteness;
+use brokk_bifrost_flow_lib::taint::compose::ComposeLabels;
+use brokk_bifrost_flow_lib::taint::compose::CompositionBudget;
+use brokk_bifrost_flow_lib::taint::compose::CompositionProvider;
+use brokk_bifrost_flow_lib::taint::compose::Dispatch;
+use brokk_bifrost_flow_lib::taint::compose::ExecutionArm;
+use brokk_bifrost_flow_lib::taint::compose::ExecutionArmContext;
+use brokk_bifrost_flow_lib::taint::compose::ExecutionDispatch;
+use brokk_bifrost_flow_lib::taint::compose::ExecutionDispatchOutcome;
+use brokk_bifrost_flow_lib::taint::compose::ExecutionEndpointStatus;
+use brokk_bifrost_flow_lib::taint::compose::ExecutionEndpoints;
+use brokk_bifrost_flow_lib::taint::compose::ExecutionSource;
+use brokk_bifrost_flow_lib::taint::compose::ExecutionTarget;
+use brokk_bifrost_flow_lib::taint::compose::ExternalTargetIdentity;
+use brokk_bifrost_flow_lib::taint::compose::FallbackPorts;
+use brokk_bifrost_flow_lib::taint::compose::Hop;
+use brokk_bifrost_flow_lib::taint::compose::HopQuality;
+use brokk_bifrost_flow_lib::taint::compose::InteriorFlows;
+use brokk_bifrost_flow_lib::taint::compose::InteriorObservation;
+use brokk_bifrost_flow_lib::taint::compose::InteriorSeed;
+use brokk_bifrost_flow_lib::taint::compose::InvocationSite;
+use brokk_bifrost_flow_lib::taint::compose::Invocations;
+use brokk_bifrost_flow_lib::taint::compose::Openness;
+use brokk_bifrost_flow_lib::taint::compose::OperationalCause;
+use brokk_bifrost_flow_lib::taint::compose::ProcedureEndpoints;
 
 use super::*;
 use crate::analyzer::ReadKey;
@@ -372,7 +395,8 @@ impl ExecutionInputs<'_, '_> {
                         format_args!("{reasons:?}"),
                         format_args!("invocation inventory is incomplete"),
                         reasons.iter(),
-                    ),
+                    )
+                    .into_string(),
                 )
             } else {
                 InventoryCompleteness::content(
@@ -380,7 +404,8 @@ impl ExecutionInputs<'_, '_> {
                         format_args!("{reasons:?}"),
                         format_args!("invocation inventory is incomplete"),
                         reasons.iter(),
-                    ),
+                    )
+                    .into_string(),
                 )
             },
         }
@@ -620,7 +645,7 @@ impl ExecutionInputs<'_, '_> {
     fn endpoints(
         &mut self,
         target: &ExecutionTarget,
-        incoming: Option<&ExecutionArmContext>,
+        incoming: Option<(&DurableCallSiteKey, usize)>,
     ) -> ExecutionEndpoints<BoundDeclaredEffect> {
         let (effects, status) = match target {
             ExecutionTarget::Procedure(key) => {
@@ -696,13 +721,13 @@ impl ExecutionInputs<'_, '_> {
                 }
             }
             ExecutionTarget::External(_) => {
-                let incoming =
+                let (call, ordinal) =
                     incoming.expect("external targets are entered through an invocation");
                 // Select this arm before cloning its declarations. Cloning
                 // the whole call answer here repeats every sibling arm and
                 // summary once per target.
-                let external = self.answers[&incoming.call].external[incoming.ordinal].clone();
-                let lookup = &self.answers[&incoming.call].effects[incoming.ordinal].lookup;
+                let external = self.answers[call].external[ordinal].clone();
+                let lookup = &self.answers[call].effects[ordinal].lookup;
                 let conflict = matches!(lookup, ArmLookup::Conflict);
                 let input_unavailable = matches!(lookup, ArmLookup::InputUnavailable);
                 match external {
@@ -773,6 +798,17 @@ impl CompositionProvider for EffectProvider<'_, '_> {
     type Fact = BoundDeclaredEffect;
     type Function = ExecutionTiming;
 
+    fn static_loads(
+        &self,
+        _: &DurableProcedureKey,
+        _: &mut SemanticRequest<'_>,
+    ) -> Result<compose::StaticLoadInventory, Infallible> {
+        // EffectLabels propagates declared effects through invocation timing,
+        // not values or object identity. This execution-only client refuses
+        // value transfer below, so global value transport is not its domain.
+        Ok(compose::StaticLoadInventory::default())
+    }
+
     fn invocations(
         &self,
         procedure: &DurableProcedureKey,
@@ -801,7 +837,7 @@ impl CompositionProvider for EffectProvider<'_, '_> {
     fn execution_endpoints(
         &self,
         target: &ExecutionTarget,
-        incoming: Option<&ExecutionArmContext>,
+        incoming: Option<(&DurableCallSiteKey, usize)>,
         _: &mut SemanticRequest<'_>,
     ) -> Result<ExecutionEndpoints<BoundDeclaredEffect>, Infallible> {
         Ok(self.with_inputs(|inputs| inputs.endpoints(target, incoming)))
@@ -869,7 +905,9 @@ impl CompositionProvider for EffectProvider<'_, '_> {
         unimplemented!("lexical containment is not an execution edge")
     }
 
-    fn unmodeled_call_behavior(&self) -> brokk_bifrost_flow::dataflow::UnmodeledCallBehavior {
+    fn unmodeled_call_behavior(
+        &self,
+    ) -> brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior {
         unimplemented!("unmodeled effects remain open")
     }
 
@@ -883,6 +921,14 @@ impl CompositionProvider for EffectProvider<'_, '_> {
 
     fn authored_models(&self) -> Vec<Box<[AuthoredArmClosure]>> {
         unimplemented!("execution declarations carry their own authored provenance")
+    }
+
+    fn missing_return_openness(
+        &self,
+        _: &DurableProcedureKey,
+        _: &mut SemanticRequest<'_>,
+    ) -> Result<Openness, Infallible> {
+        unimplemented!("execution-only graph: value-return search never runs")
     }
 
     fn openness(
@@ -1098,16 +1144,16 @@ pub(super) fn report(
             let effect = EffectLabels.apply(
                 outcome.functions.function(reach.function),
                 &outcome.sources[match reach.target {
-                    brokk_bifrost_flow::taint::compose::ExecutionReachTarget::Source(source) => {
-                        source
-                    }
-                    brokk_bifrost_flow::taint::compose::ExecutionReachTarget::Procedure(_) => {
+                    brokk_bifrost_flow_lib::taint::compose::ExecutionReachTarget::Source(
+                        source,
+                    ) => source,
+                    brokk_bifrost_flow_lib::taint::compose::ExecutionReachTarget::Procedure(_) => {
                         unreachable!("declared effect reaches carry sources")
                     }
                 }]
                 .fact,
             );
-            let depth = reach.hops.len();
+            let depth = reach.hop_count();
             if depth > bounds.max_depth {
                 inputs.incomplete(
                     EffectReason::ProcedureBudgetExhausted,
@@ -1117,7 +1163,7 @@ pub(super) fn report(
             }
             let mut certainty = effect.certainty;
             let mut witness = Vec::new();
-            for hop in reach.hops.iter().rev() {
+            for hop in reach.hops().iter().rev() {
                 let Hop::Invocation {
                     call,
                     ordinal,
@@ -1184,9 +1230,10 @@ pub(super) fn report(
                 inputs.diagnostics,
                 declaration.unit.source(),
                 Some(declaration.range),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "{name}: execution coverage={:?}, reason={:?}",
-                    inputs.coverage, inputs.reason
+                    inputs.coverage,
+                    inputs.reason
                 ),
                 incompleteness,
             );

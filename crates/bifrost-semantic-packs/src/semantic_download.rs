@@ -1537,6 +1537,7 @@ mod tests {
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: query.bifrost_version.clone(),
                     evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                         language: query.language.clone(),
                         ecosystem: query.ecosystem.clone(),
                         package: query.package.clone(),
@@ -2168,6 +2169,7 @@ verified_raw_artifacts: (query.artifact_sha256.clone()).into_iter().map(|sha256:
                 shards: Vec::new(),
                 rejects: Vec::new(),
                 suppressed_rejects: 0,
+                loss_report: None,
             }],
         };
         // The archive holds nothing but the index: verification cannot have

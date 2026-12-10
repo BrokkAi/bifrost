@@ -1,10 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use super::{RustSelectedManifestMount, normalize_selected_path};
+use super::{
+    ExplicitTargetIdentities, RustCallerTargetKind, RustSelectedBuildOutcome,
+    RustSelectedContextWork, RustSelectedManifestMount, TargetCandidateRoot,
+    effective_cargo_edition, normalize_selected_path, resolve_target_candidate_root,
+};
 use crate::cargo_routes::{cargo_dependency_tables_with_kind, cargo_workspace_exclude_covers};
 
-pub(super) fn cargo_manifest_documents(
+pub fn cargo_manifest_documents(
     manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
 ) -> super::CargoHashMap<PathBuf, crate::cargo_manifest::RustCargoManifestDocument> {
     manifests
@@ -252,4 +256,120 @@ pub(super) fn target_discovery_reasons(
         }
     }
     reasons
+}
+
+/// Record Cargo-rejected target declarations for every package: duplicate
+/// exact names of one kind (explicit or inferred) and a pathless explicit
+/// target whose several inferred candidates are all present, which Cargo
+/// refuses because it cannot choose the root.
+///
+/// `target_candidates` is the depth-bounded per-directory source grouping
+/// profile discovery already built, so the inferred-name scan costs
+/// automatic-target candidates rather than every module file below each
+/// package. Its entries are selected source paths, stripped here to
+/// package-relative roots; they are not explicit declarations, so candidate
+/// resolution does not apply to them. Suppression still goes through
+/// `enabled_inferred_cargo_target`, which applies Cargo's lexical rule.
+/// Explicit candidates are resolved with `resolve_target_candidate_root`, the
+/// same computation discovery uses. `progress` is called per visited candidate
+/// and per manifest; `None` means the caller stopped.
+pub(super) fn invalid_cargo_target_gaps(
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+    sources: &BTreeSet<&Path>,
+    target_candidates: &HashMap<&Path, Vec<&Path>>,
+    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
+) -> Option<BTreeMap<PathBuf, BTreeSet<String>>> {
+    let mut reasons = BTreeMap::<PathBuf, BTreeSet<String>>::new();
+    for manifest in manifests.values() {
+        if !progress(RustSelectedContextWork::ScopeNode) {
+            return None;
+        }
+        let Some(package) = &manifest.facts.package else {
+            continue;
+        };
+        let edition = match effective_cargo_edition(&manifest.relative_path, manifests, progress) {
+            Ok(RustSelectedBuildOutcome::Ready(edition)) => edition,
+            Ok(RustSelectedBuildOutcome::Stopped) => return None,
+            // An unsupported edition is already a target-discovery reason.
+            Err(_) => continue,
+        };
+        let directory = manifest.relative_path.parent().unwrap_or(Path::new(""));
+        let explicit_targets = ExplicitTargetIdentities::new(package);
+        let mut counts = BTreeMap::<(RustCallerTargetKind, String), usize>::new();
+        for target in &package.explicit_targets {
+            *counts
+                .entry((target.kind, target.name.clone()))
+                .or_default() += 1;
+            // A pathless declaration carries every inferred candidate path.
+            // Cargo refuses it when more than one candidate exists, so report
+            // the ambiguous root while both roots still analyze.
+            let present = target
+                .candidate_paths
+                .iter()
+                .filter(|candidate| {
+                    matches!(
+                        resolve_target_candidate_root(directory, candidate),
+                        TargetCandidateRoot::Available { workspace_root, .. }
+                            if sources.contains(workspace_root.as_path())
+                    )
+                })
+                .count();
+            if present > 1 {
+                reasons
+                    .entry(manifest.relative_path.clone())
+                    .or_default()
+                    .insert(format!(
+                        "{}: ambiguous root for {} target `{}`; Cargo rejects this manifest",
+                        manifest.relative_path.display(),
+                        target_kind_label(target.kind),
+                        target.name,
+                    ));
+            }
+        }
+        let candidates = target_candidates
+            .get(directory)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for &source in candidates {
+            if !progress(RustSelectedContextWork::ScopeNode) {
+                return None;
+            }
+            let relative = source
+                .strip_prefix(directory)
+                .expect("grouped candidates sit below their package directory");
+            let Some((cargo_kind, name)) =
+                super::enabled_inferred_cargo_target(package, &explicit_targets, edition, relative)
+            else {
+                continue;
+            };
+            *counts
+                .entry((super::automatic_caller_target_kind(cargo_kind), name))
+                .or_default() += 1;
+        }
+        for ((kind, name), count) in counts {
+            if count > 1 {
+                reasons
+                    .entry(manifest.relative_path.clone())
+                    .or_default()
+                    .insert(format!(
+                        "{}: duplicate {} target name `{name}`; Cargo rejects this manifest",
+                        manifest.relative_path.display(),
+                        target_kind_label(kind),
+                    ));
+            }
+        }
+    }
+    Some(reasons)
+}
+
+fn target_kind_label(kind: RustCallerTargetKind) -> &'static str {
+    match kind {
+        RustCallerTargetKind::Library => "lib",
+        RustCallerTargetKind::Binary => "bin",
+        RustCallerTargetKind::Example => "example",
+        RustCallerTargetKind::Test => "test",
+        RustCallerTargetKind::Bench => "bench",
+        RustCallerTargetKind::Build => "build",
+        RustCallerTargetKind::Detached => "detached",
+    }
 }

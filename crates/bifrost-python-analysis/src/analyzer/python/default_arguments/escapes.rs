@@ -55,14 +55,18 @@ pub(in crate::analyzer::python::default_arguments) fn escaped_functions(
     let mut graph = EscapeGraph::default();
     for file in &files {
         consume(remaining_nodes)?;
-        let (_, prepared) = analyzer
+        let (_, prepared) = match analyzer
             .inner
             .prepared_syntax_limited(
                 token,
                 file,
                 (*remaining_source_bytes).min(MAX_METADATA_SCAN_FILE_BYTES),
             )
-            .ok()??;
+            {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return None,
+                Err(brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Exceeded(_) | brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Stopped(_)) => return None,
+            };
         *remaining_source_bytes = remaining_source_bytes.checked_sub(prepared.source().len())?;
         if prepared.tree().root_node().has_error() {
             return None;
@@ -595,25 +599,27 @@ impl<'tree> EscapeGraph<'tree> {
             // The existing export reader owns literal __all__ interpretation.
             // It performs binding, import, dynamic-definition, and literal
             // walks internally. Reserve six complete admitted preparation
-            // passes before entering it, including all binder/header work.
+            // passes for binder/header work; hazard work is charged directly.
             let preparation = before - *remaining;
             for _ in 0..6 {
                 *remaining = remaining.checked_sub(preparation)?;
             }
-            self.scopes[file].exports =
-                match PYTHON_STRUCTURAL_SPEC.curated_export_surface(root, source) {
-                    CuratedExportSurface::Listed(names) => {
-                        let mut exported = HashSet::default();
-                        for name in names {
-                            consume(remaining)?;
-                            exported.insert(name.into_boxed_str());
-                        }
-                        StarExports::Explicit(exported)
+            self.scopes[file].exports = match PYTHON_STRUCTURAL_SPEC
+                .source_exports(root, source, &mut || consume(remaining).is_some())?
+                .1
+            {
+                CuratedExportSurface::Listed(names) => {
+                    let mut exported = HashSet::default();
+                    for name in names {
+                        consume(remaining)?;
+                        exported.insert(name.into_boxed_str());
                     }
-                    CuratedExportSurface::Absent
-                    | CuratedExportSurface::Unreadable
-                    | CuratedExportSurface::PartiallyListed(_) => StarExports::Incomplete,
-                };
+                    StarExports::Explicit(exported)
+                }
+                CuratedExportSurface::Absent
+                | CuratedExportSurface::Unreadable
+                | CuratedExportSurface::PartiallyListed(_) => StarExports::Incomplete,
+            };
         }
         Some(())
     }
@@ -1568,7 +1574,6 @@ def outer():
             compute_line_starts(source),
             LanguageDialect::Standard(Language::Python),
             PreparedSourceOrigin::Disk,
-            None,
         ))];
         let mut remaining = 100_000;
         let mut graph = EscapeGraph::default();

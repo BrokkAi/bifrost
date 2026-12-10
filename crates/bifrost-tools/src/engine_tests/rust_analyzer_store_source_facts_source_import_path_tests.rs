@@ -2,24 +2,24 @@
 mod source_import_path_tests {
     //! Canonical source-import path-presence round trips through the store.
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::import_read::read_source_imports;
+    use brokk_bifrost_store::analyzer::store::source_facts::import_read::read_source_imports;
 
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use crate::inline_project::InlineTestProject;
-    use brokk_bifrost_analysis::analyzer::store::read_import_infos;
     use brokk_bifrost_core::analyzer::model::{ImportInfo, StructuredImportPathKind};
     use brokk_bifrost_core::analyzer::parsed_file::{SourceImportFact, SourceImportPathFact};
     use brokk_bifrost_core::analyzer::source_facts::SourceImportId;
     use brokk_bifrost_core::analyzer::structural::facts::Span;
+    use brokk_bifrost_store::analyzer::store::read_import_infos;
 
     #[test]
     #[expect(
@@ -107,7 +107,7 @@ mod source_import_path_tests {
 
         let oid = oid_for(source.as_bytes());
         let store_path = fixture.root().join("canonical-import-path-presence.db");
-        let store = AnalyzerStore::open_persistent(&store_path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&store_path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -117,12 +117,16 @@ mod source_import_path_tests {
             .unwrap();
         drop(store);
 
-        let reopened = AnalyzerStore::open_persistent(&store_path).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&store_path).unwrap();
         let typed = reopened
             .hydrate_file_state(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 &RustAdapter::for_tests(),
                 &file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .expect("canonical publication should hydrate");

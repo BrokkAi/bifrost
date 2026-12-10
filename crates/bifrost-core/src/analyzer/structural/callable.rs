@@ -259,6 +259,7 @@ labelled_enum! {
         ShapeUnknown => "shape_unknown",
         PrimitiveTypeMismatch => "primitive_type_mismatch",
         LessSpecificPrimitiveOverload => "less_specific_primitive_overload",
+        LessSpecificOverload => "less_specific_overload",
         RequiresBoxing => "requires_boxing",
         ArgumentTypeMismatch => "argument_type_mismatch",
     }
@@ -439,6 +440,11 @@ pub struct CalleeProvenanceFact {
 /// call site per call node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallSiteFacts {
+    /// Producer proof that method lookup uses the written callee name.
+    /// Rust certifies only valid method-call syntax in the primary parse tree;
+    /// reparsed macro operands and other languages leave this false. This is
+    /// independent of call kind and argument coverage.
+    pub callee_name_fixed_by_method_syntax: bool,
     pub callee_provenance: Option<CalleeProvenanceFact>,
     /// The refined call kind. `None` keeps the receiver-derived baseline.
     pub call_kind: Option<CallKind>,
@@ -469,6 +475,7 @@ impl CallSiteFacts {
             continues_callee_groups: false,
             callee_provenance: None,
             callee_spelling: CalleeSpelling::Written,
+            callee_name_fixed_by_method_syntax: false,
         }
     }
 
@@ -481,6 +488,7 @@ impl CallSiteFacts {
             continues_callee_groups: false,
             callee_provenance: None,
             callee_spelling: CalleeSpelling::Written,
+            callee_name_fixed_by_method_syntax: false,
         }
     }
 
@@ -512,6 +520,7 @@ impl CallSiteFacts {
 /// scan of the tree rather than one scan per node.
 #[derive(Debug, Default, Clone)]
 pub struct CallSiteContext {
+    primary_method_calls: HashSet<usize>,
     macro_derived_callees: HashSet<String>,
     identifier_call_starts: HashSet<usize>,
     binding_candidate_verdicts: HashMap<usize, BindingCandidateVerdict>,
@@ -521,6 +530,15 @@ pub struct CallSiteContext {
 }
 
 impl CallSiteContext {
+    pub fn with_primary_method_calls(mut self, calls: HashSet<usize>) -> Self {
+        self.primary_method_calls = calls;
+        self
+    }
+
+    pub fn is_primary_method_call(&self, node_id: usize) -> bool {
+        self.primary_method_calls.contains(&node_id)
+    }
+
     pub fn with_macro_derived_callees(names: HashSet<String>) -> Self {
         Self {
             macro_derived_callees: names,

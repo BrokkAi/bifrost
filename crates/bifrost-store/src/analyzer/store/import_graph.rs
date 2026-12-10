@@ -469,123 +469,11 @@ pub(crate) fn insert_edge_pairs_sql(pair_count: usize) -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum WorkspaceImportDirection {
-    Forward,
-    Reverse,
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct WorkspaceImportGraphRead {
-    pub edges: Vec<(String, String)>,
-    pub exhausted: bool,
-    /// The verdict of the edge-limit refusal that set `exhausted`, carried to
-    /// the caller that captures the adjacency.
-    pub reuse: ReuseVerdict,
-}
-
-impl CarriesReuseVerdict for WorkspaceImportGraphRead {
-    fn reuse_verdict(&self) -> ReuseVerdict {
-        self.reuse
-    }
-}
-
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct WorkspaceImportGraphSource {
-    pub source_path: String,
-    pub source_identity: [u8; 32],
-    pub module_path_keys: Vec<String>,
-    pub complete_resolution_dependencies: bool,
-    pub input_digests: Option<crate::analyzer::ImportGraphInputDigests>,
-    /// Present only for changed files whose provider supplied current
-    /// structured binding rows for the name-level cutoff.
-    pub binding_surface: Option<Vec<WorkspaceImportGraphBinding>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub struct WorkspaceImportGraphBinding {
-    pub module_path: String,
-    pub name: String,
-    pub namespace: String,
-    pub visibility_kind: String,
-    pub visibility_scope: String,
-    pub origin_path: String,
-    pub origin_module_path: String,
-    pub origin_name: String,
-    pub route_path: String,
-}
-
-impl WorkspaceImportGraphBinding {
-    #[doc(hidden)]
-    pub fn from_provider_surface(binding: crate::analyzer::ImportGraphBindingSurface) -> Vec<Self> {
-        let route_paths = binding
-            .route_files
-            .iter()
-            .map(crate::path_utils::rel_path_string)
-            .collect::<Vec<_>>();
-        assert!(
-            !route_paths.is_empty(),
-            "effective Rust bindings retain at least their origin route"
-        );
-        route_paths
-            .into_iter()
-            .map(|route_path| Self {
-                module_path: binding.module_path.clone(),
-                name: binding.name.clone(),
-                namespace: binding.namespace.clone(),
-                visibility_kind: binding.visibility_kind.clone(),
-                visibility_scope: binding.visibility_scope.clone(),
-                origin_path: crate::path_utils::rel_path_string(&binding.origin_file),
-                origin_module_path: binding.origin_module_path.clone(),
-                origin_name: binding.origin_name.clone(),
-                route_path,
-            })
-            .collect()
-    }
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct WorkspaceImportGraphEdge {
-    pub importer_path: String,
-    pub import_ordinal: u32,
-    pub target_path: String,
-    pub provenance_json: String,
-    pub route_dependencies: Vec<String>,
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct WorkspaceImportGraphDependencies {
-    pub importer_path: String,
-    pub lookups: Vec<(u32, String, String)>,
-    pub missing_module_path_keys: Vec<(u32, String)>,
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct WorkspaceImportGraphRefreshPlan {
-    pub current: bool,
-    pub full_rebuild: bool,
-    pub previous_identity: Option<[u8; 32]>,
-    pub previous_resolver_identity: Option<[u8; 32]>,
-    pub changed_module_path_keys: Vec<String>,
-    /// Importers whose source content changed, or every current source for a
-    /// full rebuild. Every import in these files must be replaced.
-    pub dirty_importer_paths: Vec<String>,
-    /// Exact Rust imports invalidated by a consulted file or missing module
-    /// key. Their sibling imports remain reusable.
-    pub dirty_import_ordinals: Vec<(String, u32)>,
-    /// Exact imports whose consulted-file or missing-module lookup rows
-    /// changed. Route-only invalidation keeps these lookup rows in place.
-    pub dirty_lookup_ordinals: Vec<(String, u32)>,
-    pub changed_source_paths: Vec<String>,
-    pub removed_source_paths: Vec<String>,
-}
+pub use brokk_bifrost_store_api::import_graph::{
+    WorkspaceImportDirection, WorkspaceImportGraphBinding, WorkspaceImportGraphDependencies,
+    WorkspaceImportGraphEdge, WorkspaceImportGraphRead, WorkspaceImportGraphRefreshPlan,
+    WorkspaceImportGraphSource,
+};
 
 impl AnalyzerStore {
     #[doc(hidden)]
@@ -655,7 +543,7 @@ impl AnalyzerStore {
         let mut languages = languages.to_vec();
         languages.sort_unstable();
         languages.dedup();
-        let mut hasher = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v1");
+        let mut hasher = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v2");
         hasher.field("config", config_debug.as_bytes());
         let mut statement = connection
             .prepare_cached("SELECT epoch, generation FROM analysis_epochs WHERE lang = ?1")?;
@@ -668,6 +556,15 @@ impl AnalyzerStore {
             let (epoch, generation) = epoch.unwrap_or_default();
             hasher.field(&language, epoch.as_bytes());
             hasher.field("generation", &generation.to_be_bytes());
+            if language == Language::Scala.config_label() {
+                hasher.field(
+                    "scala-import-resolver",
+                    &brokk_bifrost_core::lever_tokens::lever_identity(
+                        "import-resolver-scala",
+                        brokk_bifrost_core::lever_file!("import-resolver-scala.tokens"),
+                    ),
+                );
+            }
             if language == Language::Rust.config_label() {
                 hasher.field(
                     "rust-crate-derivation",
@@ -789,25 +686,11 @@ impl AnalyzerStore {
                     removed_source_paths: Vec::new(),
                 });
             };
-            if stored_identity == content_identity && stored_resolver_identity == resolver_identity
-            {
-                transaction.commit()?;
-                return Ok(WorkspaceImportGraphRefreshPlan {
-                    current: true,
-                    full_rebuild: false,
-                    previous_identity: Some(stored_identity),
-                    previous_resolver_identity: Some(stored_resolver_identity),
-                    changed_module_path_keys: Vec::new(),
-                    dirty_importer_paths: Vec::new(),
-                    dirty_import_ordinals: Vec::new(),
-                    dirty_lookup_ordinals: Vec::new(),
-                    changed_source_paths: Vec::new(),
-                    removed_source_paths: Vec::new(),
-                });
-            }
-            let resolver_changed = stored_resolver_identity != resolver_identity;
 
             let mut previous_sources = std::collections::HashMap::new();
+            if stored_identity != content_identity
+                || stored_resolver_identity != resolver_identity
+                || sources.iter().any(|source| source.input_digests.is_some())
             {
                 let mut statement = transaction.prepare_cached(
                     "SELECT source_path, source_identity, complete_resolution_dependencies,
@@ -837,6 +720,42 @@ impl AnalyzerStore {
                     );
                 }
             }
+            // The caller verifies selected configuration before constructing
+            // resolver_identity. The first planning pass deliberately omits
+            // source digests; identical manifests may reuse that resolver proof.
+            // Supplied digests, however, must agree even when source OIDs match.
+            let input_digests_changed = |source: &WorkspaceImportGraphSource| {
+                source.input_digests.is_some_and(|digests| {
+                    previous_sources.get(&source.source_path).is_none_or(
+                        |(_, _, binding, imports)| {
+                            binding.as_deref() != Some(digests.binding_surface.as_slice())
+                                || imports.as_deref() != Some(digests.import_rows.as_slice())
+                        },
+                    )
+                })
+            };
+            if stored_identity == content_identity
+                && stored_resolver_identity == resolver_identity
+                && !sources.iter().any(input_digests_changed)
+            {
+                transaction.commit()?;
+                return Ok(WorkspaceImportGraphRefreshPlan {
+                    current: true,
+                    full_rebuild: false,
+                    previous_identity: Some(stored_identity),
+                    previous_resolver_identity: Some(stored_resolver_identity),
+                    changed_module_path_keys: Vec::new(),
+                    dirty_importer_paths: Vec::new(),
+                    dirty_import_ordinals: Vec::new(),
+                    dirty_lookup_ordinals: Vec::new(),
+                    changed_source_paths: Vec::new(),
+                    removed_source_paths: Vec::new(),
+                });
+            }
+            // A changed resolver cannot carry any old edges, including when
+            // the caller has not yet computed per-source digests.
+            let resolver_changed = stored_resolver_identity != resolver_identity;
+
             let mut previous_module_keys: std::collections::HashMap<
                 String,
                 std::collections::HashSet<String>,
@@ -868,7 +787,8 @@ impl AnalyzerStore {
                         identity.as_slice() != source.source_identity.as_slice()
                             || *complete_dependencies != source.complete_resolution_dependencies
                     },
-                ) {
+                ) || input_digests_changed(source)
+                {
                     changed_paths.insert(source.source_path.clone());
                 }
             }
@@ -2168,16 +2088,53 @@ mod tests {
             })
             .expect("seed Python analysis epoch");
 
-        let mut previous = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v1");
-        previous.field("config", b"config");
-        previous.field("python", b"epoch");
-        previous.field("generation", &1_i64.to_be_bytes());
-        assert_eq!(
-            store
-                .workspace_import_resolver_identity("config".to_owned(), &["python".to_owned()])
-                .expect("compute non-Rust resolver identity"),
-            previous.finish()
+        // Domain rotated from :v1 to :v2 for #14869 (owning-checkout reads and
+        // verified selected configuration inputs); non-Rust field layout stays
+        // unchanged while the :v1 domain is deliberately invalidated.
+        let mut legacy_v1 = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v1");
+        legacy_v1.field("config", b"config");
+        legacy_v1.field("python", b"epoch");
+        legacy_v1.field("generation", &1_i64.to_be_bytes());
+
+        let mut current = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v2");
+        current.field("config", b"config");
+        current.field("python", b"epoch");
+        current.field("generation", &1_i64.to_be_bytes());
+        let actual = store
+            .workspace_import_resolver_identity("config".to_owned(), &["python".to_owned()])
+            .expect("compute non-Rust resolver identity");
+        assert_eq!(actual, current.finish());
+        assert_ne!(actual, legacy_v1.finish());
+    }
+
+    #[test]
+    fn scala_import_resolver_retires_pre_lever_identity() {
+        let store = AnalyzerStore::open_ephemeral().expect("open import graph store");
+        let mut old = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v2");
+        old.field("config", b"config");
+        old.field("scala", b"");
+        old.field("generation", &0_i64.to_be_bytes());
+        let current = store
+            .workspace_import_resolver_identity("config".to_owned(), &["scala".to_owned()])
+            .expect("Scala resolver identity");
+        let previous = old.finish();
+        assert_ne!(current, previous);
+        let workspace = WorkspaceId::for_session();
+        let content = [7; 32];
+        let input = source("src/Client.scala", 1);
+        publish_initial(
+            &store,
+            &workspace,
+            &content,
+            &previous,
+            std::slice::from_ref(&input),
+            &[],
         );
+        let plan = store
+            .plan_workspace_import_graph_refresh(&workspace, &content, &current, &[input])
+            .unwrap();
+        assert!(!plan.current);
+        assert!(plan.full_rebuild);
     }
 
     fn source_with_module(
@@ -2219,6 +2176,50 @@ mod tests {
             input_digests: None,
             binding_surface: None,
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14869: the first import refresh plan omits source digests even for exact hits"
+    )]
+    fn verified_resolver_exact_hit_accepts_deferred_source_digests() {
+        let store = AnalyzerStore::open_ephemeral().expect("exact import graph store");
+        let workspace = WorkspaceId::for_session();
+        let content = [7; 32];
+        let resolver = [8; 32];
+        let mut input = source("src/lib.rs", 1);
+        input.input_digests = Some(crate::analyzer::ImportGraphInputDigests {
+            binding_surface: [3; 32],
+            import_rows: [4; 32],
+        });
+        publish_initial(
+            &store,
+            &workspace,
+            &content,
+            &resolver,
+            &[input.clone()],
+            &[],
+        );
+        input.input_digests = None;
+        let plan = store
+            .plan_workspace_import_graph_refresh(&workspace, &content, &resolver, &[input.clone()])
+            .unwrap();
+        assert!(plan.current);
+        let changed_resolver = store
+            .plan_workspace_import_graph_refresh(&workspace, &content, &[9; 32], &[input.clone()])
+            .unwrap();
+        assert!(!changed_resolver.current);
+        assert!(changed_resolver.full_rebuild);
+        input.input_digests = Some(crate::analyzer::ImportGraphInputDigests {
+            binding_surface: [5; 32],
+            import_rows: [4; 32],
+        });
+        let changed_inputs = store
+            .plan_workspace_import_graph_refresh(&workspace, &content, &resolver, &[input])
+            .unwrap();
+        assert!(!changed_inputs.current);
+        assert_eq!(changed_inputs.changed_source_paths, vec!["src/lib.rs"]);
+        assert_eq!(changed_inputs.dirty_importer_paths, vec!["src/lib.rs"]);
     }
 
     #[test]

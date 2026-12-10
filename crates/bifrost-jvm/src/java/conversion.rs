@@ -26,6 +26,14 @@ pub enum JavaDifferentOwner {
     Open,
 }
 
+/// Evidence for the type arguments of a reference, distinct from its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JavaTypeArguments<T> {
+    Parameterized(Vec<T>),
+    Raw,
+    ErasedOrUnknownArgs,
+}
+
 pub trait JavaConversionTypes {
     type Type: Copy;
     type Error;
@@ -35,10 +43,16 @@ pub trait JavaConversionTypes {
     fn element(&self, ty: Self::Type) -> Option<Self::Type>;
     fn name(&self, ty: Self::Type) -> Option<&str>;
     fn named(&self, ty: Self::Type) -> bool;
-    /// None means argument provenance is unavailable; an empty list is a raw
-    /// type and cannot establish containment either.
+    /// Argument terms if carried by this representation. An empty list does
+    /// not itself prove whether a use is raw or a non-generic declaration.
     fn arguments(&self, _ty: Self::Type) -> Option<Vec<Self::Type>> {
         None
+    }
+    fn argument_kind(&self, ty: Self::Type) -> JavaTypeArguments<Self::Type> {
+        match self.arguments(ty) {
+            Some(args) if !args.is_empty() => JavaTypeArguments::Parameterized(args),
+            _ => JavaTypeArguments::ErasedOrUnknownArgs,
+        }
     }
     fn wildcard(&self, _ty: Self::Type) -> Option<JavaWildcard<Self::Type>> {
         None
@@ -127,6 +141,18 @@ impl<T: JavaConversionTypes> JavaConversionTypes for JavaTypeViews<'_, T> {
                 .arguments(t)
                 .map(|args| args.into_iter().map(JavaTypeView::Real).collect()),
             JavaTypeView::ImplicitArray(_) => None,
+        }
+    }
+    fn argument_kind(&self, ty: Self::Type) -> JavaTypeArguments<Self::Type> {
+        match ty {
+            JavaTypeView::Real(t) => match self.0.argument_kind(t) {
+                JavaTypeArguments::Parameterized(args) => JavaTypeArguments::Parameterized(
+                    args.into_iter().map(JavaTypeView::Real).collect(),
+                ),
+                JavaTypeArguments::Raw => JavaTypeArguments::Raw,
+                JavaTypeArguments::ErasedOrUnknownArgs => JavaTypeArguments::ErasedOrUnknownArgs,
+            },
+            JavaTypeView::ImplicitArray(_) => JavaTypeArguments::ErasedOrUnknownArgs,
         }
     }
     fn wildcard(&self, ty: Self::Type) -> Option<JavaWildcard<Self::Type>> {
@@ -336,14 +362,37 @@ pub fn classify<T: JavaConversionTypes>(
                 && types.name(actual).is_some_and(|name| name != "<null>")
                 && types.name(formal).is_some_and(|name| name != "<null>") =>
         {
-            // Containment needs arguments on both sides. A raw formal falls
-            // through to erased widening (a parameterized type is a subtype of
-            // its raw type, JLS 4.10.2), and so does an actual without
-            // arguments: a raw actual reaches a parameterized formal by
-            // unchecked conversion (JLS 5.3), and an actual whose arguments
-            // are unknown keeps the erased decision it had before arguments
-            // were transported.
-            if let (Some(a), Some(b)) = (types.arguments(actual), types.arguments(formal))
+            // A parameterized formal requires argument provenance. A proven raw
+            // actual permits unchecked invocation conversion; an erased or
+            // unknown actual cannot establish it from nominal widening alone.
+            let actual_kind = types.argument_kind(actual);
+            let formal_kind = types.argument_kind(formal);
+            if matches!(&formal_kind, JavaTypeArguments::Parameterized(args) if !args.is_empty()) {
+                match actual_kind {
+                    JavaTypeArguments::Raw => {
+                        return Ok(match types.nominal_widening(actual, formal)? {
+                            Some(true) => Strict,
+                            Some(false) => Inapplicable,
+                            None => Unknown,
+                        });
+                    }
+                    JavaTypeArguments::ErasedOrUnknownArgs => {
+                        return Ok(match types.nominal_widening(actual, formal)? {
+                            Some(false) => Inapplicable,
+                            Some(true) | None => Unknown,
+                        });
+                    }
+                    JavaTypeArguments::Parameterized(ref args) if args.is_empty() => {
+                        return Ok(match types.nominal_widening(actual, formal)? {
+                            Some(false) => Inapplicable,
+                            Some(true) | None => Unknown,
+                        });
+                    }
+                    JavaTypeArguments::Parameterized(_) => {}
+                }
+            }
+            if let (JavaTypeArguments::Parameterized(a), JavaTypeArguments::Parameterized(b)) =
+                (types.argument_kind(actual), types.argument_kind(formal))
                 && !a.is_empty()
                 && !b.is_empty()
             {
@@ -478,6 +527,8 @@ mod tests {
 
     enum Ty {
         Named(&'static str, Vec<usize>),
+        Raw(&'static str),
+        Erased(&'static str),
         Wild(JavaWildcard<usize>),
         Variable,
     }
@@ -486,7 +537,8 @@ mod tests {
         type Type = usize;
         type Error = std::convert::Infallible;
         fn ground(&self, ty: usize) -> bool {
-            matches!(&self.0[ty], Ty::Named(_, args) if args.iter().all(|arg| matches!(self.0[*arg], Ty::Named(_, _))))
+            matches!(&self.0[ty], Ty::Raw(_) | Ty::Erased(_))
+                || matches!(&self.0[ty], Ty::Named(_, args) if args.iter().all(|arg| matches!(self.0[*arg], Ty::Named(_, _))))
         }
         fn same(&self, a: usize, b: usize) -> bool {
             match (&self.0[a], &self.0[b]) {
@@ -502,17 +554,24 @@ mod tests {
         }
         fn name(&self, ty: usize) -> Option<&str> {
             match &self.0[ty] {
-                Ty::Named(name, _) => Some(name),
+                Ty::Named(name, _) | Ty::Raw(name) | Ty::Erased(name) => Some(name),
                 _ => None,
             }
         }
         fn named(&self, ty: usize) -> bool {
-            matches!(self.0[ty], Ty::Named(_, _))
+            matches!(self.0[ty], Ty::Named(_, _) | Ty::Raw(_) | Ty::Erased(_))
         }
         fn arguments(&self, ty: usize) -> Option<Vec<usize>> {
             match &self.0[ty] {
                 Ty::Named(_, args) => Some(args.clone()),
                 _ => None,
+            }
+        }
+        fn argument_kind(&self, ty: usize) -> JavaTypeArguments<usize> {
+            match &self.0[ty] {
+                Ty::Raw(_) => JavaTypeArguments::Raw,
+                Ty::Named(_, args) => JavaTypeArguments::Parameterized(args.clone()),
+                _ => JavaTypeArguments::ErasedOrUnknownArgs,
             }
         }
         fn wildcard(&self, ty: usize) -> Option<JavaWildcard<usize>> {
@@ -577,7 +636,7 @@ mod tests {
             Ty::Named("Box", vec![6]),           // 13
             Ty::Named("Box", vec![7]),           // 14
             Ty::Named("Box", vec![8]),           // 15
-            Ty::Named("Box", vec![]),            // 16 raw
+            Ty::Raw("Box"),                      // 16 raw
             Ty::Named("Other", vec![3]),         // 17
             Ty::Named("Box", vec![1]),           // 18
             Ty::Named("Box", vec![9]),           // 19 Box<Box<String>>
@@ -590,6 +649,7 @@ mod tests {
             Ty::Named("Pair", vec![4, 7]),       // 26 Pair<? extends String, ?>
             Ty::Named("String", vec![1]),        // 27 String<CharSeq> (an owner with arguments)
             Ty::Named("CharSeq", vec![1]),       // 28 CharSeq<CharSeq>
+            Ty::Erased("Box"),                   // 29 unknown arguments
         ]);
         for (actual, formal, expected) in [
             (9, 9, JavaConversion::Strict),
@@ -600,7 +660,7 @@ mod tests {
             (9, 14, JavaConversion::Strict),
             (10, 9, JavaConversion::Unknown),
             (15, 10, JavaConversion::Unknown),
-            (16, 10, JavaConversion::Unknown),
+            (16, 10, JavaConversion::Strict),
             // Incompatible erased owners reject whatever the arguments are.
             (9, 17, JavaConversion::Inapplicable),
             // Compatible erased owners with arguments need supertype projection.
@@ -617,6 +677,8 @@ mod tests {
             (9, 16, JavaConversion::Strict),
             // A raw actual reaches a parameterized formal by unchecked conversion.
             (16, 9, JavaConversion::Strict),
+            (29, 9, JavaConversion::Unknown),
+            (29, 17, JavaConversion::Inapplicable),
         ] {
             assert_eq!(
                 classify(&mut types, actual, formal),

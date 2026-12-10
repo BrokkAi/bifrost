@@ -20,13 +20,13 @@ mod context_path_tests {
 
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 
-    use brokk_bifrost_analysis::analyzer::store::Result;
+    use brokk_bifrost_store::analyzer::store::Result;
 
     use brokk_bifrost_analysis::analyzer::resolution::seam_profile::SeamProfiled;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
+    use brokk_bifrost_store::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
@@ -54,7 +54,7 @@ mod context_path_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::StackVariableId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage;
 
     /// SQL stores a path's variable-sharing relation, not its caller's numeric
     /// variable names or derived allocation ceiling. The model alpha key is an
@@ -66,7 +66,7 @@ mod context_path_tests {
         assert_eq!(actual.len(), expected.len());
         for ((actual_id, actual), (expected_id, expected)) in actual.iter().zip(expected) {
             assert_eq!(actual_id, expected_id);
-            brokk_bifrost_analysis::analyzer::store::resolution_stage::assert_partial_path_bodies_equal(
+            brokk_bifrost_store::analyzer::store::resolution_stage::assert_partial_path_bodies_equal(
             actual, expected,
         );
         }
@@ -809,6 +809,87 @@ mod context_path_tests {
             }
         }
     }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17104: a hidden ancestor closed constructor coverage even though constructors are declared, never inherited"
+    )]
+    fn hidden_parent_keeps_constructor_coverage_but_opens_inherited_lookup() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::{MemberFact, TypeFact};
+        use brokk_bifrost_analysis::native_resolution_test_support::{
+            ExternalOwnerIdentity, TypedFactRequest,
+        };
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
+
+        let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(1);
+        let types: Vec<TypeFact> = serde_json::from_value(serde_json::json!([{
+            "id":"visible", "name":"example.Visible", "type_kind":"class", "visibility":"public",
+            "locator":{"kind":"artifact","path":"fixture.jar","symbol":"example.Visible"},
+            "jvm_inventory":{"callables_complete":true,"values_complete":true,"types_complete":true,
+                "supertypes_complete":true,"supertypes":[{"hierarchy_kind":"extends","target":{"kind":"declared","id":"hidden"}}],"additional_members":[],"nested_types":[]}
+        }, {
+            "id":"hidden", "name":"example.Hidden", "type_kind":"class", "visibility":"package",
+            "locator":{"kind":"artifact","path":"fixture.jar","symbol":"example.Hidden"},
+            "jvm_hierarchy_only":{"module":null,"package":"example","enclosing":[],"declaration":"hidden"}
+        }])).unwrap();
+        let members: Vec<MemberFact> = serde_json::from_value(serde_json::json!([{
+            "id":"ctor", "owner":"visible", "name":"<init>", "member_kind":"constructor", "visibility":"public",
+            "signature":{"parameters":[]}, "callable_family_complete":true,
+            "locator":{"kind":"artifact","path":"fixture.jar","symbol":"<init>()V"}
+        }])).unwrap();
+        fixture
+            .store
+            .publish_jvm_external_inventory_facts("hidden-coverage".into(), &types, &members, true)
+            .unwrap();
+        let provider =
+            brokk_bifrost_analysis::analyzer::store::model_catalog::jvm_external_provider_id(
+                "hidden-coverage",
+            );
+        let selection = fixture.open_ready(&[]);
+        let owner = ExternalOwnerIdentity {
+            provider_id: provider.clone().into(),
+            owner_fqn: "example.Visible".into(),
+        };
+        let (source, definitions) = SelectedResolutionTypedSource::new_on_demand(&selection)
+            .with_external_owner_test_inventory(vec![provider], &[owner]);
+        let live = CancellationToken::new();
+        let mut scopes = Vec::new();
+        source
+            .visit_member_scope_pages_for_definitions(
+                TypedFactRequest::new(&definitions),
+                &live,
+                &mut FactPageVisitor::new(&mut |page| {
+                    scopes.extend_from_slice(page);
+                    Ok(true)
+                }),
+            )
+            .unwrap();
+        assert_eq!(scopes.len(), 1);
+        let coverage = scopes[0].row().external_coverage().unwrap();
+        // The owner declares its own constructors and inherits none, so the
+        // hidden ancestor only opens the inherited lookup.
+        assert!(
+            coverage.covers(ResolutionNamespace::Constructor),
+            "{coverage:?}"
+        );
+        assert!(
+            !coverage.covers(ResolutionNamespace::Callable),
+            "{coverage:?}"
+        );
+        assert!(!coverage.supertypes_complete);
+        let mut parents = Vec::new();
+        source
+            .visit_supertype_pages_for_definitions(
+                TypedFactRequest::new(&definitions),
+                &live,
+                &mut FactPageVisitor::new(&mut |page| {
+                    parents.extend_from_slice(page);
+                    Ok(true)
+                }),
+            )
+            .unwrap();
+        assert!(parents.is_empty());
+    }
+
     #[test]
     fn java_compiler_parent_names_are_not_declarations_or_closed_hierarchy() {
         use brokk_bifrost_analysis::native_resolution_test_support::{

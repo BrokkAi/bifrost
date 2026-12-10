@@ -46,7 +46,7 @@ The explanation omits internal cache fingerprints, storage generations, represen
 
 ## Profile response
 
-A profile has format `bifrost_code_query_profile/v2`. Its `result` field is the exact ordinary `CodeQueryResult`; result ordering, diagnostics, provenance, truncation, and completion semantics do not change. The remaining fields are observations from that same execution:
+CLI, Rust, and native Python profiles use format `bifrost_code_query_profile/v2` and contain the ordinary unpaged `CodeQueryResult`. MCP profiles use `bifrost_code_query_profile/v3`: their nested result uses the same diagnostic summary and paging as `query_code` results. Provenance, truncation, and completion semantics do not change. The remaining fields are observations from that same execution:
 
 - `explain` contains the selected public plan described above.
 - `timings_ns` separates planning, execution, result rendering, and the execution-core total elapsed wall time.
@@ -193,8 +193,8 @@ The profile object has these top-level fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `format` | string | Always `bifrost_code_query_profile/v2`. |
-| `result` | object | The ordinary query result, unchanged. |
+| `format` | string | `bifrost_code_query_profile/v2` for CLI, Rust, and native Python; `bifrost_code_query_profile/v3` for MCP. |
+| `result` | object | The query result, with diagnostic paging on MCP. |
 | `explain` | object | The [explain object](#explain-object) for the executed plan. |
 | `timings_ns` | object | Execution-core times. See [Timings](#timings). |
 | `request_timings_ns` | object | Whole-request times. See [Request timings](#request-timings). |

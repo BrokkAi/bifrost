@@ -92,7 +92,10 @@ pub fn binder_contexts(
         }
         let mount =
             selection.mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
-        if mount.semantic_language() == Language::Rust && mount.may_have_closure_members() {
+        if super::super::store_language_support(mount.semantic_language())
+            .is_some_and(|support| support.publishes_closure_literals())
+            && mount.may_have_closure_members()
+        {
             requested.push((ordinal, key, mount.blob_id()));
         }
     }

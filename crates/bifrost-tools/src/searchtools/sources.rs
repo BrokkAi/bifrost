@@ -109,6 +109,30 @@ pub struct SymbolSourcesIncomplete {
     pub detail: Option<String>,
 }
 
+impl crate::searchtools::summaries::ReadCompleted for SymbolSourcesResult {
+    fn reports_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        use crate::searchtools::summaries::SummaryIncompleteReason as S;
+        self.complete = false;
+        self.incomplete.push(SymbolSourcesIncomplete {
+            target: "query".to_owned(),
+            reason: match reason {
+                S::Cancelled | S::TimeBudget => SymbolSourcesIncompleteReason::Cancelled,
+                _ => SymbolSourcesIncompleteReason::ReadIncomplete,
+            },
+            detail: Some(crate::searchtools::summaries::read_incomplete_notice(Some(
+                reason,
+            ))),
+        });
+    }
+}
+
 /// Provenance used to decide whether a source can be refreshed from the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceOrigin {
@@ -661,6 +685,9 @@ fn get_symbol_sources_with_budget(
             }
             Some(PathQualifiedSelector::AmbiguousPath(item)) => {
                 return SourceLookupOutcome::AmbiguousPath(item);
+            }
+            Some(PathQualifiedSelector::Blocked { input, kind }) => {
+                return SourceLookupOutcome::NotFound(blocked_not_found_input(input, kind));
             }
             None => {}
         }

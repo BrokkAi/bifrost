@@ -45,9 +45,45 @@
 # The walk receipt seal covers the walk, not the compile provenance the summary topology already normalizes (#15357).
 15357-walk-receipt-compile-provenance
 11173-m3-s1a-placement-root-routes
+11173-m3-s1b1-placement-export-impl
 # BindingOpen and provider-diff certification read sealed summary inventory coverage and fail closed on unsealed summaries (#11173).
 11173-m3-s1a-binding-open-summary
 13926-activate-target-claim-witnesses
 # Block-local Rust imports stratify indexed extern-prelude lookups and block parent fallback while an own named import holds the namespace, resolving shadowed local bindings without parent Ambiguous leaks (#15551).
 15551-block-local-extern-shadowing
 15455-own-trait-endpoint-tie-break
+# A module file's root #![macro_use] now feeds the item-macro decision SQL, the route index and the usage macro scopes (#15837).
+15837-rust-inner-macro-use
+15657-rust-same-path-container-duplicate
+15786-blocklocal-cfg-unknown-imports
+15679-rust-block-local-glob-head
+13299-glob-absence-soundness
+# Live indexed std/core/alloc dependencies in cr_dependencies no longer open as unindexed sysroot sources, closing their binding certificates and removing false external_dependency gaps for unchanged inputs (#15419).
+15419-indexed-sysroot-dep-binding
+15761-deterministic-import-paths
+15764-rust-inline-sql-scan-order
+# A Rust file that another detached root's module walk places is no longer its own detached crate root, so detached topologies, their members and gaps change for unchanged inputs (#11073).
+11073-detached-roots-absorb-placed-modules
+14438-certified-standard-roots
+16349-rust-cfg-unknown-include
+# A seeded single-pass Rust crate no longer loses external_declared_unindexed open-boundary rows (named import settled before an open glob), so those rows change for unchanged inputs (#16264)
+16264-import-complete-under-speculative-seeds
+16761-rust-unit-key-identity
+# A named import whose head a cfg-unknown binding may shadow is unproven, so crate and summary binding blockers, names and the topology digest change for unchanged inputs (#16710).
+16710-named-import-cfg-shadow
+16450-rust-std-macro-external-glob
+17001-cargo-explicit-package-extern-name
+17095-rust-cargo-workspace-escape
+17094-rust-workspace-dependencies-validation
+11173-summary-context-path-probes
+11173-p2c-inmem-solver-cutover
+11173-p1-2-interwave-summary-handoff
+11173-p4a-part-b-summary-derive-readers
+17487-17198-rust-native-sysroot-provenance
+17935-registry-missing-manifest-complete
+
+17935-target-env-cfg-atom
+11173-p3-legacy-topology-retirement
+18682-rust-attested-incomplete-reuse
+17955-cargo-resolver-v1-features
+19912-roster-membership-excludes-configuration

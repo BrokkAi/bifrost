@@ -130,8 +130,19 @@ impl<'a> RubyOverlayConstants<'a> {
         owner: &SemanticModelSymbol,
         name: &str,
         application: &SemanticModelCallApplication,
+        mode: brokk_bifrost_ruby::graph::resolver::ReceiverMode,
     ) -> Option<Arc<SemanticModelSymbol>> {
-        let matched = self.overlay?.member_target_on_owner(&owner.id, name);
+        use brokk_bifrost_ruby::graph::resolver::ReceiverMode;
+        let is_static = match mode {
+            ReceiverMode::Class => true,
+            ReceiverMode::Instance => false,
+            ReceiverMode::TopLevel => return None,
+        };
+        let matched = self
+            .overlay?
+            .member_target_on_owner_matching(&owner.id, name, |member| {
+                member.is_static() == is_static
+            });
         if matched.disposition != SemanticModelMemberTargetDisposition::Unique {
             return None;
         }

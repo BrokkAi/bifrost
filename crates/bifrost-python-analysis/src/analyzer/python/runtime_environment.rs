@@ -10,9 +10,9 @@ use brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string;
 
 use brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiArtifactDigest;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiArtifactDigest;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiDigestAlgorithm;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiDigestAlgorithm;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::{
     DependencyPackLimits, PythonConditionSnapshot,
@@ -25,7 +25,7 @@ use brokk_bifrost_core::analyzer::config::{
     PythonDeclaredNativeExtensionMode, PythonDeclaredRootRole, PythonDeclaredSiteStartupMode,
     PythonRuntimeEnvironmentConfig,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::canonical_json;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::canonical_json;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};

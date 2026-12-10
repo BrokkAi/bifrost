@@ -6,7 +6,7 @@
 //! bindings before composing protocol transitions.
 
 use crate::analyzer::WorkspaceAnalyzer;
-use crate::analyzer::semantic::partial_flow::PartialFlowPort;
+use crate::analyzer::semantic::partial_flow::{CallSlotPhase, PartialFlowPort};
 use crate::analyzer::semantic::{
     CallBinding, CallBindings, CallSiteHandle, CandidateCoverage, ControlContinuation, ControlEdge,
     ControlEdgeHandle, DispatchResult, EvidenceCompleteness, ExactProcedureIdentity, HeapOracle,
@@ -17,7 +17,7 @@ use crate::analyzer::semantic::{
 use crate::analyzer::workspace_authority::{
     OwnedMemoCapability, ReplayingMemo, ReplayingMemoEntry, workspace_memo_attribution,
 };
-use crate::composition::{CompositionMemoBudget, LocalTransferDiscovery, admit_composition_entry};
+use crate::composition::{CompositionMemoBudget, admit_composition_entry};
 use crate::hash::HashMap;
 use crate::taint::compose::{
     CallHandoff, CallHandoffExit, CallObjectContinuity, DispatchCandidate, HopQuality,
@@ -25,6 +25,7 @@ use crate::taint::compose::{
 use crate::taint::compose::{Endpoint, ObjectAnchorSite};
 use crate::value_flow::DurableProcedureKey;
 use crate::value_flow::ValueFlowProvider;
+use brokk_bifrost_analysis::analyzer::semantic::ProcedureSemanticsPartsExt;
 
 use super::{
     BoundTypestateSubject, CallSubjectMapSelection, CallSubjectMapping, CompiledProtocol,
@@ -542,23 +543,18 @@ impl<'a> TypestateOrderedRelations<'a> {
             function = TypestateComposeFunction::unproven_hop_loss().then(function);
         }
         let mut quality = activation_quality.conjoin(quality);
-        if let Endpoint::Port(PartialFlowPort::CallResult { call, .. }) = from {
-            let (stage, stage_quality) =
-                solve.call_stage(*call, ProtocolObservationPhase::AfterNormalReturn);
-            function = stage.then(function);
-            quality = quality.conjoin(stage_quality);
-        } else if let Endpoint::Port(PartialFlowPort::CallThrown { call }) = from {
-            let (stage, stage_quality) =
-                solve.call_stage(*call, ProtocolObservationPhase::AfterExceptionalReturn);
+        if let Endpoint::Port(port) = from
+            && let Some((call, phase)) = stage_after_port(port)
+        {
+            let (stage, stage_quality) = solve.call_stage(call, phase);
             function = stage.then(function);
             quality = quality.conjoin(stage_quality);
         }
-        if let Endpoint::Port(
-            PartialFlowPort::CallReceiver { call } | PartialFlowPort::CallArgument { call, .. },
-        ) = to
+        if let Endpoint::Port(port) = to
+            && let Some(call) = stage_before_port(port)
         {
             let (stage, stage_quality) =
-                solve.call_stage(*call, ProtocolObservationPhase::BeforeCall);
+                solve.call_stage(call, ProtocolObservationPhase::BeforeCall);
             function = function.then(stage);
             quality = quality.conjoin(stage_quality);
         }
@@ -845,6 +841,42 @@ impl<'a> TypestateOrderedRelations<'a> {
     }
 }
 
+// A local segment applies the stage at its boundary, not in the closed-call
+// transfer between the before and after ports. This also keeps object paths
+// dependent on their separate continuity proof, rather than scalar flow.
+fn stage_after_port(
+    port: &PartialFlowPort,
+) -> Option<(
+    crate::analyzer::semantic::CallSiteId,
+    ProtocolObservationPhase,
+)> {
+    match port {
+        PartialFlowPort::CallResult { call, .. }
+        | PartialFlowPort::CallReceiverSlot {
+            call,
+            phase: CallSlotPhase::After,
+            ..
+        } => Some((*call, ProtocolObservationPhase::AfterNormalReturn)),
+        PartialFlowPort::CallThrown { call } => {
+            Some((*call, ProtocolObservationPhase::AfterExceptionalReturn))
+        }
+        _ => None,
+    }
+}
+
+fn stage_before_port(port: &PartialFlowPort) -> Option<crate::analyzer::semantic::CallSiteId> {
+    match port {
+        PartialFlowPort::CallReceiver { call }
+        | PartialFlowPort::CallArgument { call, .. }
+        | PartialFlowPort::CallReceiverSlot {
+            call,
+            phase: CallSlotPhase::Before,
+            ..
+        } => Some(*call),
+        _ => None,
+    }
+}
+
 /// Demand-driven, query-lifetime local path relations for one procedure.
 /// Repeated points and exhausted bounds yield an incomplete alternative, so
 /// this solve never certifies a closed path after losing a possible arm.
@@ -945,6 +977,13 @@ impl<'a> OrderedRelationCache<'a> {
                 .get(usize::try_from(call.get()).expect("call ID fits usize"))?
                 .exceptional_continuation
                 .target(),
+            PartialFlowPort::CallReceiverSlot { call, phase, .. } => {
+                let site = self.parts.call_sites.get(call.index())?;
+                match phase {
+                    CallSlotPhase::Before => Some(site.point),
+                    CallSlotPhase::After => site.normal_continuation.target(),
+                }
+            }
             PartialFlowPort::Heap { root, .. } => self.port_point(root),
             PartialFlowPort::CaptureOut { .. } => None,
         }
@@ -977,22 +1016,14 @@ impl<'a> OrderedRelationCache<'a> {
         match (self.port_point(from), self.port_point(to)) {
             (Some(from_point), Some(to_point)) => {
                 let (mut function, mut quality) = self.between(from_point, to_point);
-                if let PartialFlowPort::CallResult { call, .. } = from {
-                    let (stage, stage_quality) =
-                        self.call_stage(*call, ProtocolObservationPhase::AfterNormalReturn);
-                    function = stage.then(function);
-                    quality = quality.conjoin(stage_quality);
-                } else if let PartialFlowPort::CallThrown { call } = from {
-                    let (stage, stage_quality) =
-                        self.call_stage(*call, ProtocolObservationPhase::AfterExceptionalReturn);
+                if let Some((call, phase)) = stage_after_port(from) {
+                    let (stage, stage_quality) = self.call_stage(call, phase);
                     function = stage.then(function);
                     quality = quality.conjoin(stage_quality);
                 }
-                if let PartialFlowPort::CallReceiver { call }
-                | PartialFlowPort::CallArgument { call, .. } = to
-                {
+                if let Some(call) = stage_before_port(to) {
                     let (stage, stage_quality) =
-                        self.call_stage(*call, ProtocolObservationPhase::BeforeCall);
+                        self.call_stage(call, ProtocolObservationPhase::BeforeCall);
                     function = function.then(stage);
                     quality = quality.conjoin(stage_quality);
                 }
@@ -1947,6 +1978,10 @@ fn selected_call_result_origin(
             if selected.context() != context
                 || !exact_selected_call_binding(&dispatch, &bindings, selected, &producer_call)
                 || selected.callee() != &callee
+                || selected
+                    .port_step(crate::analyzer::semantic::CallBindingPort::Result(&result))
+                    .incomplete
+                    .is_some()
                 || !selected.bindings().iter().any(|binding| {
                     matches!(binding,
                     CallBinding::NormalReturn { relation, result: bound, .. }
@@ -2433,6 +2468,16 @@ fn unique_proven_receiver_formal(
     selected: &CallBindings,
     actual: crate::analyzer::semantic::ValueId,
 ) -> Option<&crate::analyzer::semantic::ProcedurePortHandle> {
+    let actual_handle = selected.call().procedure().value_handle(actual)?;
+    if selected
+        .port_step(crate::analyzer::semantic::CallBindingPort::Actual(
+            &actual_handle,
+        ))
+        .incomplete
+        .is_some()
+    {
+        return None;
+    }
     let mut receivers = selected.bindings().iter().filter_map(|binding| {
         let CallBinding::Receiver {
             relation,
@@ -2569,16 +2614,7 @@ fn selected_receiver_binding(
     }
 }
 
-/// Identify a Rust receiver for an authored normal-return event.
-/// The same selected handoff and subject map used by composition must prove
-/// the exact pre-call object in this query's call context.
-/// The source classification shared by typestate transfer consumers.
-#[derive(Debug, Clone)]
-pub enum TypestateTransferSource {
-    Certified(Box<crate::analyzer::semantic::AbstractObject>),
-    Uncertified,
-    NoSource,
-}
+pub use brokk_bifrost_flow_api::typestate::production::TypestateTransferSource;
 
 /// Resolve the written source before effects; certification establishes object
 /// continuity, while the authored transfer supplies the state-copy contract.
@@ -2598,7 +2634,17 @@ pub fn selected_transfer_source(
     let actual = match from {
         super::TypestateEventPort::Receiver => site.receiver,
         super::TypestateEventPort::Argument { ordinal } => {
-            let Some(argument) = site.arguments.get(ordinal as usize) else {
+            let support = crate::analyzer::languages::language_support(
+                procedure.artifact().key().language().language(),
+            );
+            let crate::analyzer::semantic::RuntimeArgument::Bound { argument, .. } = site
+                .runtime_argument(ordinal as usize, |argument, later| {
+                    support.map_or_else(
+                        || crate::analyzer::semantic::default_positional_width(argument, later),
+                        |support| support.positional_width(argument, later),
+                    )
+                })
+            else {
                 return Ok(Uncertified);
             };
             Some(argument.value)
@@ -2911,6 +2957,18 @@ fn exact_selected_value_binding(
     if !exact_selected_call_binding(dispatch, binding_outcome, bindings, call) {
         return false;
     }
+    let Some(actual_handle) = call.procedure().value_handle(actual) else {
+        return false;
+    };
+    if bindings
+        .port_step(crate::analyzer::semantic::CallBindingPort::Actual(
+            &actual_handle,
+        ))
+        .incomplete
+        .is_some()
+    {
+        return false;
+    }
     let mut matches = 0;
     for binding in bindings.bindings() {
         let CallBinding::ArgumentGroup(group) = binding else {
@@ -3047,6 +3105,7 @@ fn guarded_local_bypass(
         &site,
         target.target().durable_key(),
         selected,
+        crate::taint::compose::IncompleteCause::Content,
         None,
         None,
         None,
@@ -3446,7 +3505,7 @@ fn call_bypasses(
             }
         }
         if !exact_handoff {
-            if let Some(guarded) = guarded_local_bypass(
+            let bypass = if let Some(guarded) = guarded_local_bypass(
                 &BypassQuery {
                     workspace,
                     discovery,
@@ -3462,20 +3521,96 @@ fn call_bypasses(
                 call,
                 request,
             )? {
-                bypasses.insert(call.point, guarded);
-                continue;
-            }
-            let quality = HopQuality::UNCERTAIN;
-            let function = TypestateComposeFunction::unproven_hop_loss();
-            let exits = [call.normal_continuation, call.exceptional_continuation]
-                .into_iter()
-                .filter_map(|continuation| continuation.target())
-                .map(|target| (target, (function.clone(), quality)))
-                .collect();
-            bypasses.insert(call.point, CallBypass { exits });
+                guarded
+            } else {
+                let quality = HopQuality::UNCERTAIN;
+                let function = TypestateComposeFunction::unproven_hop_loss();
+                let exits = [call.normal_continuation, call.exceptional_continuation]
+                    .into_iter()
+                    .filter_map(|continuation| continuation.target())
+                    .map(|target| (target, (function.clone(), quality)))
+                    .collect();
+                CallBypass { exits }
+            };
+            let bypass = if let Some(cert) = parts.certified_call(call.id) {
+                let call_handle = procedure
+                    .call_site_handle(call.id)
+                    .expect("call belongs to procedure");
+                bypass_with_call_observations(
+                    bypass,
+                    call,
+                    &call_handle,
+                    protocol,
+                    bindings,
+                    subject_id,
+                    context,
+                    Some(cert),
+                )
+            } else {
+                bypass
+            };
+            bypasses.insert(call.point, bypass);
         }
     }
     Ok(bypasses)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Call observations require their bound procedure, subject, and context"
+)]
+fn bypass_with_call_observations(
+    mut bypass: CallBypass,
+    call: &SemanticCallSite,
+    handle: &CallSiteHandle,
+    protocol: &CompiledProtocol,
+    bindings: &TypestateBindingPlan,
+    subject: TypestateSubjectId,
+    context: &TypestateBindingContext,
+    certificate: Option<&crate::analyzer::semantic::ClosedCallTransfer>,
+) -> CallBypass {
+    if certificate.is_none() {
+        return bypass;
+    }
+    let (before, before_quality) = bound_call_observations(
+        protocol,
+        bindings,
+        subject,
+        context,
+        handle,
+        ProtocolObservationPhase::BeforeCall,
+    );
+    for (target, (effect, quality)) in &mut bypass.exits {
+        let mut alternatives = Vec::new();
+        let mut after_quality = HopQuality::CERTAIN;
+        for (continuation, phase) in [
+            (
+                call.normal_continuation,
+                ProtocolObservationPhase::AfterNormalReturn,
+            ),
+            (
+                call.exceptional_continuation,
+                ProtocolObservationPhase::AfterExceptionalReturn,
+            ),
+        ] {
+            if continuation.target() == Some(*target) {
+                let (after, stage_quality) =
+                    bound_call_observations(protocol, bindings, subject, context, handle, phase);
+                alternatives.push(after);
+                after_quality = after_quality.conjoin(stage_quality);
+            }
+        }
+        assert!(
+            !alternatives.is_empty(),
+            "bypass exits are call continuations"
+        );
+        *effect = before
+            .clone()
+            .then(effect.clone())
+            .then(TypestateComposeFunction::choice_functions(alternatives));
+        *quality = quality.conjoin(before_quality).conjoin(after_quality);
+    }
+    bypass
 }
 
 #[cfg(test)]
@@ -3569,6 +3704,7 @@ mod tests {
             approximate_standard_libraries: Vec::new(),
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -3957,6 +4093,7 @@ mod tests {
             )
             .unwrap()
         );
+        drop(_query_scope);
         let mut duplicate_activation = activation.clone();
         duplicate_activation.evidence[0].configuration = Some("variant".into());
         let duplicate_runtime = acquire_active_semantic_models(
@@ -3970,6 +4107,7 @@ mod tests {
             matches!(duplicate_runtime, SemanticModelRuntimeOutcome::Ready { .. }),
             "{duplicate_runtime:?}"
         );
+        let _duplicate_scope = crate::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
         let duplicate_overlay = workspace
             .analyzer()
             .semantic_model_overlay_read()
@@ -4084,6 +4222,7 @@ mod tests {
                 crate::analyzer::AnalyzerConfig::default(),
             )
             .unwrap();
+            crate::test_support::ensure_test_semantic_ir(&workspace);
             let _scope = crate::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
             let artifact = workspace
                 .materialize_program_semantics(
@@ -4202,13 +4341,15 @@ mod tests {
                 spec["events"].as_array_mut().unwrap().extend([
                 serde_json::json!({"id":"source_after","observation":{"occurrence":{"type":"endpoint","phase":"after_normal_return"}}}),
                 serde_json::json!({"id":"source_before","observation":{"occurrence":{"type":"endpoint","phase":"before_call"}}}),
+                serde_json::json!({"id":"source_exception","observation":{"occurrence":{"type":"endpoint","phase":"after_exceptional_return"}}}),
                 serde_json::json!({"id":"source_point","observation":{"occurrence":{"type":"endpoint","phase":"at_match"}}})
             ]);
-                for from in ["a", "b", "c"] {
+                for (from, before, after) in [("a", "b", "a"), ("b", "a", "c"), ("c", "a", "b")] {
                     spec["transitions"].as_array_mut().unwrap().extend([
-                        serde_json::json!({"from":from,"on":"source_after","to":"a"}),
-                        serde_json::json!({"from":from,"on":"source_before","to":"b"}),
-                        serde_json::json!({"from":from,"on":"source_point","to":"b"}),
+                        serde_json::json!({"from":from,"on":"source_after","to":after}),
+                        serde_json::json!({"from":from,"on":"source_before","to":before}),
+                        serde_json::json!({"from":from,"on":"source_exception","to":before}),
+                        serde_json::json!({"from":from,"on":"source_point","to":from}),
                     ]);
                 }
                 let text = spec.to_string();
@@ -4249,6 +4390,14 @@ mod tests {
                     src_key.clone(),
                     TypestateObservationSite::call_site(call.clone(), context.clone()),
                     2,
+                    TypestateObjectRole::Argument,
+                    TypestateBindingQuality::proven_unique(),
+                ));
+                events.push(TypestateEventBindingSpec::new(
+                    ProtocolEventKey::new("source_exception").unwrap(),
+                    src_key.clone(),
+                    TypestateObservationSite::call_site(call.clone(), context.clone()),
+                    3,
                     TypestateObjectRole::Argument,
                     TypestateBindingQuality::proven_unique(),
                 ));
@@ -4376,15 +4525,174 @@ mod tests {
                         .filter_map(|f| f.protocol_state())
                         .collect::<std::collections::BTreeSet<_>>()
                 };
+                if !exact_exit && before_call {
+                    // Slot flow is scalar evidence only. These local segments
+                    // apply the authored boundary events once; object-root
+                    // traversal still requires its own continuity evidence.
+                    let parts = workspace
+                        .stored_semantic_ir_procedure(&root)
+                        .unwrap()
+                        .unwrap();
+                    let mut local = OrderedRelationCache::new(
+                        &parts,
+                        root.clone(),
+                        context.clone(),
+                        &bindings,
+                        &protocol,
+                        src.id(),
+                        Default::default(),
+                    );
+                    let before = PartialFlowPort::CallReceiverSlot {
+                        call: call.id(),
+                        slot: 0,
+                        phase: CallSlotPhase::Before,
+                    };
+                    let after = PartialFlowPort::CallReceiverSlot {
+                        call: call.id(),
+                        slot: 0,
+                        phase: CallSlotPhase::After,
+                    };
+                    let receiver = PartialFlowPort::CallReceiver { call: call.id() };
+                    let result = PartialFlowPort::CallResult {
+                        call: call.id(),
+                        ordinal: None,
+                    };
+                    let (incoming, incoming_quality) = local.between_ports(&receiver, &before);
+                    let (outgoing, outgoing_quality) = local.between_ports(&after, &result);
+                    assert!(incoming_quality.is_certain() && outgoing_quality.is_certain());
+                    assert_eq!(
+                        states(labels.apply(&incoming, &initial)),
+                        [b].into_iter().collect()
+                    );
+                    assert_eq!(
+                        states(labels.apply(&incoming.then(outgoing), &initial)),
+                        [c].into_iter().collect(),
+                        "both ordered call stages run once across a slot transfer"
+                    );
+                    let bypass = CallBypass {
+                        exits: [(
+                            point,
+                            (
+                                TypestateComposeFunction::unproven_hop_loss(),
+                                HopQuality::UNCERTAIN,
+                            ),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    };
+                    // The enclosing Rust fixture is an ordinary call. Give a
+                    // cloned row the structurally required closed-call shape
+                    // to exercise only the typestate disposition branch.
+                    assert!(parts.certified_call(row.id).is_none());
+                    let ordinary = bypass_with_call_observations(
+                        bypass.clone(),
+                        row,
+                        &call,
+                        &protocol,
+                        &bindings,
+                        src.id(),
+                        &context,
+                        None,
+                    );
+                    assert_eq!(
+                        states(labels.apply(&ordinary.exits[&point].0, &initial)),
+                        [protocol.initial_state()].into_iter().collect(),
+                        "ordinary calls retain their existing bypass"
+                    );
+                    let mut certified_row = row.clone();
+                    certified_row.receiver = Some(row.arguments[0].value);
+                    certified_row.thrown = Some(ValueId::new(u32::MAX));
+                    certified_row.exceptional_continuation =
+                        ControlContinuation::Target(ProgramPointId::new(u32::MAX));
+                    let cert = ClosedCallTransfer::try_new(
+                        ClosedCallTransferForm::StoreArgument { slot: 0 },
+                        AllocationId::new(0),
+                        ClosedCallBuiltin::PythonListAppend,
+                        &certified_row,
+                    )
+                    .unwrap();
+                    let bypass = bypass_with_call_observations(
+                        bypass,
+                        &certified_row,
+                        &call,
+                        &protocol,
+                        &bindings,
+                        src.id(),
+                        &context,
+                        Some(&cert),
+                    );
+                    let (effect, quality) = &bypass.exits[&point];
+                    assert!(!quality.is_certain());
+                    let result = labels.apply(
+                        &effect.clone().then(TypestateComposeFunction::incomplete(
+                            TypestateUncertainty::IncompleteAnalysis,
+                        )),
+                        &initial,
+                    );
+                    assert_eq!(states(result.clone()), [c].into_iter().collect());
+                    assert!(
+                        result
+                            .alternatives()
+                            .iter()
+                            .filter(|fact| fact.protocol_state().is_some())
+                            .all(|fact| fact
+                                .uncertainty()
+                                .contains(TypestateUncertainty::IncompleteAnalysis))
+                    );
+                    if let Some(exceptional) = certified_row.exceptional_continuation.target()
+                        && exceptional != point
+                    {
+                        let bypass = CallBypass {
+                            exits: [(
+                                exceptional,
+                                (
+                                    TypestateComposeFunction::unproven_hop_loss(),
+                                    HopQuality::UNCERTAIN,
+                                ),
+                            )]
+                            .into_iter()
+                            .collect(),
+                        };
+                        let bypass = bypass_with_call_observations(
+                            bypass,
+                            &certified_row,
+                            &call,
+                            &protocol,
+                            &bindings,
+                            src.id(),
+                            &context,
+                            Some(&cert),
+                        );
+                        let (effect, quality) = &bypass.exits[&exceptional];
+                        assert!(!quality.is_certain());
+                        assert_eq!(
+                            states(labels.apply(effect, &initial)),
+                            [protocol.initial_state()].into_iter().collect(),
+                            "exceptional exit applies before and exceptional events, not normal return"
+                        );
+                    }
+                    for (port, expected) in [(&before, b), (&after, protocol.initial_state())] {
+                        let (same_side, quality) = local.between_ports(port, port);
+                        // A segment ending before the call or starting after
+                        // it owns the stage. A same-side segment must not
+                        // apply both or cross the call itself.
+                        assert!(quality.is_certain());
+                        assert_eq!(
+                            states(labels.apply(&same_side, &initial)),
+                            [expected].into_iter().collect()
+                        );
+                    }
+                }
                 assert_eq!(
                     states(labels.apply(&copy_function, &initial)),
                     [expected].into_iter().collect(),
                     "exact continuation"
                 );
                 let bad_initial = TypestateComposeFact::formal_entry(&bindings, src.id(), b);
+                let bad_expected = if before_call { c } else { b };
                 assert_eq!(
                     states(labels.apply(&copy_function, &bad_initial)),
-                    [b].into_iter().collect(),
+                    [bad_expected].into_iter().collect(),
                     "unconditional bad-return sibling"
                 );
                 let terminal = &provider.terminal_roots()[0].1;
@@ -4521,7 +4829,7 @@ mod tests {
                     .collect::<std::collections::BTreeSet<_>>();
                 assert_eq!(
                     bad_states,
-                    [b].into_iter().collect(),
+                    [bad_expected].into_iter().collect(),
                     "ICFG unconditional bad-return sibling"
                 );
                 if exact_exit {

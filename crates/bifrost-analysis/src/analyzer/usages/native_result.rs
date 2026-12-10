@@ -3,6 +3,7 @@
 //! file context is dropped before the next file is admitted.
 
 use crate::analyzer::structural::reference_edges::ReferenceEdgeRow;
+use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
 use brokk_bifrost_core::analyzer::model::{CodeUnit, ProjectFile};
 use brokk_bifrost_core::analyzer::usages::model::{
     FuzzyResult, UsageAnalysisDiagnostic, UsageHit, UsageHitSurface, UsageProof,
@@ -257,23 +258,46 @@ pub struct NativeUsageDiagnostics {
 }
 
 impl NativeUsageDiagnostics {
+    /// An operational stop: a rerun may answer differently.
     pub fn diagnostic(
         &self,
         target: &CodeUnit,
         kind: &str,
         reason: String,
     ) -> UsageAnalysisDiagnostic {
+        self.classified(
+            target,
+            kind,
+            reason,
+            Some(DerivationExecutionCause::Provider),
+        )
+    }
+    /// A diagnostic whose producer classified its cause; `None` is content.
+    pub fn classified(
+        &self,
+        target: &CodeUnit,
+        kind: &str,
+        reason: String,
+        execution_cause: Option<DerivationExecutionCause>,
+    ) -> UsageAnalysisDiagnostic {
         UsageAnalysisDiagnostic {
+            callsite_cap: None,
             fq_name: target.fq_name().to_string(),
             strategy: self.strategy.into(),
             reason_kind: kind.into(),
             reason,
+            execution_cause,
         }
     }
     pub fn failure(&self, target: &CodeUnit, kind: &str, reason: String) -> GraphUsageOutcome {
         GraphUsageOutcome::TerminalFailure(self.diagnostic(target, kind, reason))
     }
     pub fn cancelled(&self, target: &CodeUnit) -> GraphUsageOutcome {
-        self.failure(target, "cancelled", self.cancelled_reason.into())
+        GraphUsageOutcome::TerminalFailure(self.classified(
+            target,
+            "cancelled",
+            self.cancelled_reason.into(),
+            Some(DerivationExecutionCause::Cancelled),
+        ))
     }
 }

@@ -319,7 +319,7 @@ impl CallRelationProvider for RustNativeCallRelations {
             rust,
             caller,
             limits,
-            Default::default(),
+            limits.receiver_budget,
             cancellation,
         )
     }
@@ -352,7 +352,7 @@ pub(crate) fn project_rust_rich_call_relation(
     rust: &RustAnalyzer,
     target: &CodeUnit,
     selected: &EdgeDerivationResult,
-    references: &[brokk_bifrost_analysis::analyzer::resolution::model::SemanticId],
+    references: &[brokk_bifrost_resolution::resolution::model::SemanticId],
     queries: &mut dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::SelectedRustReverseQueries,
     limits: brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits,
     cancellation: &CancellationToken,
@@ -398,11 +398,122 @@ pub(crate) fn project_rust_rich_call_relation(
     )
 }
 
+/// Scan-local producer reasons of one call scan, interned by `SemanticId` as
+/// answers arrive (#14457). Unseen reasons wait in one bounded page; a full
+/// page is projected through the selected operation into the scan's call-read
+/// pool, so retained producer metadata and the projection's SQL bind follow
+/// the page size rather than the number of calls or distinct reasons.
+pub(super) struct CallReasonPages<'a> {
+    reads: brokk_bifrost_analysis::analyzer::usages::get_definition::CallReadPool<'a>,
+    page: Vec<brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallReason>,
+    paged: brokk_bifrost_core::hash::HashSet<brokk_bifrost_resolution::resolution::model::SemanticId>,
+    page_limit: usize,
+}
+
+/// Projects one page of distinct producer reasons through the selected
+/// operation's `diagnostic_read_causes`; `None` stops the scan.
+pub(super) type CallReasonProjection<'q> = dyn FnMut(
+        &[brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallReason],
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        Option<
+            Vec<(
+                brokk_bifrost_resolution::resolution::model::SemanticId,
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete,
+            )>,
+        >,
+    > + 'q;
+
+impl<'a> CallReasonPages<'a> {
+    pub(super) fn new(budget: &'a brokk_bifrost_core::retention_budget::RetentionBudget) -> Self {
+        Self::with_page_limit(
+            budget,
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::MAX_CALL_REASONS_PER_PROJECTION,
+        )
+    }
+
+    fn with_page_limit(
+        budget: &'a brokk_bifrost_core::retention_budget::RetentionBudget,
+        page_limit: usize,
+    ) -> Self {
+        assert!(
+            (1..=brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::MAX_CALL_REASONS_PER_PROJECTION)
+                .contains(&page_limit)
+        );
+        Self {
+            reads: brokk_bifrost_analysis::analyzer::usages::get_definition::CallReadPool::new(
+                budget,
+            ),
+            page: Vec::new(),
+            paged: Default::default(),
+            page_limit,
+        }
+    }
+
+    /// Interns `reasons`, cloning only producers this scan has not seen and
+    /// projecting each page as it fills. `Ok(false)` means projection stopped.
+    pub(super) fn intern<'r>(
+        &mut self,
+        reasons: impl IntoIterator<
+            Item = &'r brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallReason,
+        >,
+        project: &mut CallReasonProjection<'_>,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<bool> {
+        for reason in reasons {
+            let semantic = reason.semantic();
+            if self.reads.contains_producer(semantic) || !self.paged.insert(semantic) {
+                continue;
+            }
+            self.page.push(reason.clone());
+            if self.page.len() == self.page_limit && !self.project_page(project)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Projects the remaining, possibly empty, page. Afterwards every interned
+    /// producer has its read slot. `Ok(false)` means projection stopped.
+    pub(super) fn finish_page(
+        &mut self,
+        project: &mut CallReasonProjection<'_>,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<bool> {
+        self.project_page(project)
+    }
+
+    fn project_page(
+        &mut self,
+        project: &mut CallReasonProjection<'_>,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<bool> {
+        let Some(read_causes) = project(&self.page)? else {
+            return Ok(false);
+        };
+        let mut read_causes = read_causes.into_iter().collect::<HashMap<_, _>>();
+        for reason in self.page.drain(..) {
+            self.reads
+                .record_producer(reason.semantic(), read_causes.remove(&reason.semantic()));
+        }
+        self.paged.clear();
+        Ok(true)
+    }
+
+    /// Reads for a completion whose producers were interned and projected.
+    pub(super) fn completion_reads(
+        &mut self,
+        completion: &brokk_bifrost_resolution::resolution::model::ResolutionCompletion,
+    ) -> Vec<brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationRead> {
+        assert!(
+            self.page.is_empty(),
+            "completion reads follow the page projection"
+        );
+        self.reads.completion_reads(completion)
+    }
+}
+
 /// Both incoming directions finish with the same binding rechecks of the
 /// deduplicated sites that stayed unproven, given by their references.
 fn finish_rust_incoming(
     incomplete_binding_references: Vec<(
-        brokk_bifrost_analysis::analyzer::resolution::model::SemanticId,
+        brokk_bifrost_resolution::resolution::model::SemanticId,
         ProjectFile,
         brokk_bifrost_core::analyzer::model::Range,
     )>,
@@ -413,12 +524,10 @@ fn finish_rust_incoming(
     limits: CallRelationLimits,
     cancellation: &CancellationToken,
 ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<CallRelationResult>> {
-    use brokk_bifrost_analysis::analyzer::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH;
-    use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+    use brokk_bifrost_resolution::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH;
+    use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
-    let mut reads = brokk_bifrost_analysis::analyzer::usages::get_definition::CallReadPool::new(
-        admitted_sources.budget,
-    );
+    let mut reasons = CallReasonPages::new(admitted_sources.budget);
     let mut time_budget_exhausted = false;
     let mut omitted_by_lane = HashMap::<&str, usize>::default();
     let projection_limits_exceeded = result.truncated;
@@ -439,30 +548,25 @@ fn finish_rust_incoming(
             return Ok(None);
         };
         assert_eq!(answers.len(), references.len());
-        // All rechecks in this batch share one diagnostic metadata projection.
-        // Producer reasons recur across call sites (for example unwrap transfers).
-        let reasons = answers
+        // Producer reasons recur across call sites (for example unwrap
+        // transfers); each distinct producer is projected once per scan.
+        let answered = answers
             .iter()
             .filter_map(|slot| match slot {
                 brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::ReferenceResolution::Answered(answers) => Some(answers),
                 _ => None,
             })
             .flatten()
-            .flat_map(|answer| answer.reasons.iter())
-            .filter(|reason| !reads.contains_producer(reason.semantic()))
-            .cloned().collect::<Vec<_>>();
-        let Some(read_causes) = queries.diagnostic_read_causes(&reasons, admitted_sources)? else {
+            .flat_map(|answer| answer.reasons.iter());
+        let mut project = |page: &[_]| queries.diagnostic_read_causes(page, &*admitted_sources);
+        if !reasons.intern(answered, &mut project)? || !reasons.finish_page(&mut project)? {
             return Ok(None);
-        };
+        }
         // Later chunks can name a new producer in an earlier caller file, so
         // its own last reference is not a safe per-file release boundary.
         // After the final metadata projection, no answer assembly borrows views.
         if chunk_index + 1 == chunk_count {
             admitted_sources.clear();
-        }
-        let mut read_causes = read_causes.into_iter().collect::<HashMap<_, _>>();
-        for reason in reasons {
-            reads.record_producer(reason.semantic(), read_causes.remove(&reason.semantic()));
         }
         for ((_, file, range), slot) in references.iter().zip(answers) {
             use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::ReferenceOmission;
@@ -471,7 +575,21 @@ fn finish_rust_incoming(
             let answers = match slot {
                 ReferenceResolution::Answered(answers) => answers,
                 ReferenceResolution::Omitted(reason) => {
+                    if matches!(reason, ReferenceOmission::UnsupportedContext) {
+                        let reason = EdgeIncompleteReason::RustUnownedReverseCaller;
+                        result.diagnostics.push(diagnostic(
+                            incomplete_reason_kind(&reason),
+                            CallRelationDiagnosticPayload::RustInventoryIncomplete {
+                                target: target.fq_name().to_string(),
+                                reason: (&reason).into(),
+                            },
+                            target.fq_name().to_string(),
+                        ));
+                        result.caller_inventory = CallerInventoryCoverage::Incomplete;
+                        continue;
+                    }
                     let (lane, is_time_budget) = match reason {
+                        ReferenceOmission::UnsupportedContext => unreachable!(),
                         ReferenceOmission::ReceiverBudget(limit) => (limit.as_str(), false),
                         ReferenceOmission::TimeBudgetExceeded => ("time_budget", true),
                     };
@@ -483,7 +601,7 @@ fn finish_rust_incoming(
             };
             for selected in answers {
                 let answer = selected.resolution;
-                let incomplete_reads = reads.completion_reads(&answer.call_target_completion());
+                let incomplete_reads = reasons.completion_reads(&answer.call_target_completion());
                 if answer.call_target_completion() == ResolutionCompletion::Complete
                     && answer.binding().targets().len() <= 1
                 {
@@ -966,6 +1084,7 @@ pub(crate) fn project_rust_call_relation(
         target,
         selected.edges.iter().map(|edge| (edge, ())),
         CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: usize::MAX,
             max_source_bytes: usize::MAX,
             max_candidates: usize::MAX,
@@ -1030,39 +1149,7 @@ fn incomplete_diagnostics(
 }
 
 fn incomplete_reason_kind(reason: &EdgeIncompleteReason) -> &'static str {
-    match reason {
-        EdgeIncompleteReason::AxisUnsupported(_) => "axis_unsupported",
-        EdgeIncompleteReason::NoStructuralAdapter => "no_structural_adapter",
-        EdgeIncompleteReason::UsageListingTruncated => "usage_listing_truncated",
-        EdgeIncompleteReason::UsageAnalysisFailed { .. } => "usage_analysis_failed",
-        EdgeIncompleteReason::Cancelled => "cancelled",
-        EdgeIncompleteReason::TimeBudgetExceeded => "time_budget",
-        EdgeIncompleteReason::ReceiverBudgetExhausted => "receiver_budget",
-        EdgeIncompleteReason::OccurrenceRowsIncomplete { .. } => "occurrence_rows_incomplete",
-        EdgeIncompleteReason::ReferenceEnumerationIncomplete => "reference_enumeration_incomplete",
-        EdgeIncompleteReason::ForwardResolutionIncomplete => "forward_resolution_incomplete",
-        EdgeIncompleteReason::ForwardAdmissionIncomplete => "forward_admission_incomplete",
-        EdgeIncompleteReason::ForwardMetadataIncomplete => "forward_metadata_incomplete",
-        EdgeIncompleteReason::InverseIndexReferenceEnumerationIncomplete => {
-            "inverse_index_reference_enumeration_incomplete"
-        }
-        EdgeIncompleteReason::InverseIndexResolutionIncomplete => {
-            "inverse_index_resolution_incomplete"
-        }
-        EdgeIncompleteReason::InverseIndexOpenSite(_) => "inverse_index_open_site",
-        EdgeIncompleteReason::InverseIndexQueryObligationsOutstanding => {
-            "inverse_index_query_obligations_outstanding"
-        }
-        EdgeIncompleteReason::InverseIndexAdmissionIncomplete => {
-            "inverse_index_admission_incomplete"
-        }
-        EdgeIncompleteReason::InverseIndexMetadataIncomplete => "inverse_index_metadata_incomplete",
-        EdgeIncompleteReason::InverseIndexTargetUncovered => "inverse_index_target_uncovered",
-        EdgeIncompleteReason::SelectedInverseIndexUnavailable { .. } => {
-            "selected_inverse_index_unavailable"
-        }
-        EdgeIncompleteReason::InactiveCfgTarget(_) => "inactive_cfg_target",
-    }
+    reason.label()
 }
 
 fn diagnostic(
@@ -1098,6 +1185,7 @@ mod tests {
     fn rich_limits() -> brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits
     {
         brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: 16,
             max_source_bytes: 64 * 1024,
             max_candidates: 64,
@@ -1180,6 +1268,7 @@ mod tests {
                     &target,
                     unproven.iter().map(|edge| (edge, ())),
                     CallRelationLimits {
+                        receiver_budget: Default::default(),
                         max_files: if files_grant { usize::MAX } else { 0 },
                         max_source_bytes: usize::MAX,
                         max_candidates: if files_grant { 0 } else { usize::MAX },
@@ -1209,6 +1298,7 @@ mod tests {
                     &target,
                     unproven.iter().map(|edge| (edge, ())),
                     CallRelationLimits {
+                        receiver_budget: Default::default(),
                         max_files: usize::MAX,
                         max_source_bytes: usize::MAX,
                         max_candidates: usize::MAX
@@ -1228,6 +1318,7 @@ mod tests {
                 &target,
                 std::iter::repeat_n((&selected.edges[0], ()), 64),
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: usize::MAX,
                     max_source_bytes: usize::MAX,
                     max_candidates: usize::MAX,
@@ -1259,6 +1350,7 @@ mod tests {
                     .iter()
                     .map(|edge| (edge, edge.site.file.clone())),
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: usize::MAX,
                     max_source_bytes: usize::MAX,
                     max_candidates: usize::MAX,
@@ -1322,6 +1414,20 @@ mod tests {
             reads: AtomicUsize,
         }
         impl Project for RejectLaterReads {
+            fn all_files_with_ignore_observation_for(
+                &self,
+                additional_files: &std::collections::BTreeSet<ProjectFile>,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing>
+            {
+                self.inner
+                    .all_files_with_ignore_observation_for(additional_files)
+            }
+            fn listing_ignore_inputs_verified(
+                &self,
+                listing: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+            ) -> bool {
+                self.inner.listing_ignore_inputs_verified(listing)
+            }
             fn root(&self) -> &std::path::Path {
                 self.inner.root()
             }
@@ -1366,7 +1472,7 @@ mod tests {
         std::fs::write(file.abs_path(), &raw).unwrap();
         let oid = git2::Oid::hash_object(git2::ObjectType::Blob, &raw).unwrap();
         let project = Arc::new(RejectLaterReads {
-            inner: fixture.project_dyn(),
+            inner: fixture.certified_project_dyn(),
             forbid: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
         });
@@ -1387,13 +1493,16 @@ mod tests {
             panic!("selected caller: {selected:?}")
         };
         assert_eq!(selected.edges.len(), 1);
+        assert_eq!(selected.edges[0].target, target);
+        assert_eq!(selected.edges[0].site.file, file);
+        assert_eq!(selected.edges[0].proof, UsageProof::Proven);
         selected.edges[0].proof = UsageProof::Unproven;
         struct ReplaceAfterLoad<'a, 'owner> {
             inner: RustIncomingProjection<'a, 'owner>,
             project: &'a RejectLaterReads,
         }
         impl IncomingCallProjection for ReplaceAfterLoad<'_, '_> {
-            type Error = brokk_bifrost_analysis::analyzer::store::StoreError;
+            type Error = brokk_bifrost_store::analyzer::store::StoreError;
             fn load_file(
                 &mut self,
                 file: &ProjectFile,
@@ -1484,11 +1593,11 @@ mod tests {
         "#14199: retained diagnostic source views pinned whole structural facts"
     )]
     fn native_call_diagnostic_sources_release_facts_and_optional_views() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallDiagnosticSources;
         use brokk_bifrost_analysis::analyzer::structural::FileFacts;
         use brokk_bifrost_core::analyzer::structural::facts::StructuralFactRows;
         use brokk_bifrost_core::compact_graph::CompactRows;
         use brokk_bifrost_core::retention_budget::{RetentionBudget, SelfCharged};
+        use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::SelectedCallDiagnosticSources;
         use std::sync::Arc;
 
         let root = tempfile::tempdir().unwrap();
@@ -1644,6 +1753,7 @@ mod tests {
                 &rust,
                 &target,
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_source_bytes: 0,
                     ..rich_limits()
                 },
@@ -1664,27 +1774,22 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#14199: call diagnostics used a build OID for admitted overlay text and rescanned its line index per outgoing call"
+        "#14199: call diagnostics rescanned the admitted source's line index per outgoing call"
     )]
-    fn native_call_overlay_gap_sites_share_admitted_source_identity_and_index() {
+    fn native_call_gap_sites_share_admitted_source_identity_and_index() {
         use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        use std::sync::Arc;
         let body = "pub struct Gate<T>(pub T);\nimpl<T> Gate<T> { pub fn try_start(&self) {} }\npub fn make() -> Gate<(u8,)> { Gate((1,)) }\npub fn caller() { let first = make(); first.try_start(); let second = make(); second.try_start(); let third = make(); third.try_start(); }\n".replace("-> Gate", &format!("-> {}Gate", " ".repeat(8000)));
+        let source = format!("// saved\n\n\n{body}");
         let fixture = InlineTestProject::with_language(Language::Rust)
             .file(
                 "Cargo.toml",
-                "[package]\nname='overlay_call_causes'\nversion='0.1.0'\nedition='2024'\n",
+                "[package]\nname='call_causes'\nversion='0.1.0'\nedition='2024'\n",
             )
-            .file("src/lib.rs", format!("// disk\n{body}"))
+            .file("src/lib.rs", &source)
             .build();
         let file = fixture.file("src/lib.rs");
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        assert!(!disk.declarations(&file).is_empty());
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        let source = format!("// overlay\n\n\n{body}");
-        assert!(overlay.set(file.abs_path(), source.clone()));
-        let prepared = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let prepared = RustAnalyzer::new(fixture.project_dyn());
+        assert!(!prepared.declarations(&file).is_empty());
         let declarations = prepared.declarations(&file);
         let target = declarations
             .iter()
@@ -1698,10 +1803,10 @@ mod tests {
             .inner
             .selected_native_content_oid(&file, &source)
             .unwrap();
-        assert_ne!(
+        assert_eq!(
             prepared.indexed_blob_oid(&file),
             Some(selected_oid),
-            "fixture must preserve the build-generation OID"
+            "the saved source is the build-generation source"
         );
         let facts = prepared
             .structural_fact_providers()
@@ -1711,7 +1816,7 @@ mod tests {
         let mut sources =
             AdmittedRustCallSources::new(prepared.analyzer_store().retention_budget());
         sources.retain(&file, selected_oid, &source, facts.line_starts());
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallDiagnosticSources;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::SelectedCallDiagnosticSources;
         // Every call borrows the admitted view's one retained line index.
         let index = sources.source(&file).unwrap().line_starts.as_ptr();
         for _ in 0..3 {
@@ -1721,12 +1826,20 @@ mod tests {
         }
         let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&prepared);
         let incoming = RustNativeCallRelations.incoming(&prepared, target, rich_limits(), None);
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace, finish_production_selected_sql_trace,
         };
-        begin_production_selected_sql_trace(prepared.analyzer_store());
+        let _trace_scope = begin_production_selected_sql_trace(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                prepared.analyzer_store().as_ref(),
+            ),
+        );
         let outgoing = RustNativeCallRelations.outgoing(&prepared, caller, rich_limits(), None);
-        let cost = finish_production_selected_sql_trace(prepared.analyzer_store());
+        let cost = finish_production_selected_sql_trace(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                prepared.analyzer_store().as_ref(),
+            ),
+        );
         let counts = [
             "SELECT CAST(input.key AS INTEGER), gap.site, gap.origin",
             "SELECT CAST(input.key AS INTEGER), transfer.kind, transfer.indirection_delta",
@@ -1803,6 +1916,7 @@ mod tests {
             &rust,
             &target,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_source_bytes: caller_source.len() + dependency_source.len(),
                 ..rich_limits()
             },
@@ -1812,6 +1926,7 @@ mod tests {
             &rust,
             &target,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_source_bytes: caller_source.len(),
                 ..rich_limits()
             },
@@ -1858,7 +1973,7 @@ mod tests {
         "#14199: incoming recheck chunks rerendered the same producer source evidence"
     )]
     fn native_call_shared_reads_are_reused_across_recheck_chunks() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace, finish_production_selected_sql_trace,
         };
         let count = 300;
@@ -1875,17 +1990,26 @@ mod tests {
             .into_iter()
             .find(|unit| unit.identifier() == "try_start")
             .unwrap();
-        begin_production_selected_sql_trace(rust.analyzer_store());
+        let _trace_scope = begin_production_selected_sql_trace(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                rust.analyzer_store().as_ref(),
+            ),
+        );
         let result = RustNativeCallRelations.incoming(
             &rust,
             &target,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_candidates: 512,
                 ..rich_limits()
             },
             None,
         );
-        let cost = finish_production_selected_sql_trace(rust.analyzer_store());
+        let cost = finish_production_selected_sql_trace(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                rust.analyzer_store().as_ref(),
+            ),
+        );
         assert_eq!(result.sites.len(), count, "{result:?}");
         let reads = result
             .diagnostics
@@ -1918,6 +2042,7 @@ mod tests {
             &rust,
             &target,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_candidates: 512,
                 ..rich_limits()
             },
@@ -1945,11 +2070,86 @@ mod tests {
     }
 
     #[test]
+    fn call_reason_pages_intern_and_render() {
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use brokk_bifrost_resolution::resolution::model::{
+            ResolutionCompletion, ResolutionIncompleteReason, SemanticId,
+        };
+        use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::SelectedCallReason;
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let reasons = (0..4)
+            .map(|key| SelectedCallReason {
+                semantic: SemanticId::local(1, key),
+                named: None,
+                determinism: None,
+                service: None,
+            })
+            .collect::<Vec<_>>();
+        let completion = ResolutionCompletion::Incomplete(
+            reasons
+                .iter()
+                .map(|r| ResolutionIncompleteReason::UnsupportedSemantic(r.semantic()))
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let run = |limit| {
+            let mut pages = CallReasonPages::with_page_limit(&budget, limit);
+            let mut seen = Vec::new();
+            let mut project = |page: &[SelectedCallReason]| {
+                seen.push(page.iter().map(|r| r.semantic()).collect::<Vec<_>>());
+                Ok(Some(
+                    page.iter()
+                        .map(|r| {
+                            (
+                                r.semantic(),
+                                QueryReadIncomplete::SemanticEvidenceUnavailable(
+                                    format!("{:?}", r.semantic()).into(),
+                                ),
+                            )
+                        })
+                        .collect(),
+                ))
+            };
+            assert!(
+                pages
+                    .intern(
+                        [0, 0, 1, 2, 0, 3, 1].iter().map(|i| &reasons[*i]),
+                        &mut project
+                    )
+                    .unwrap()
+            );
+            assert!(pages.finish_page(&mut project).unwrap());
+            drop(project);
+            let reads = pages
+                .completion_reads(&completion)
+                .iter()
+                .map(|r| format!("{:?}", r.as_ref()))
+                .collect::<Vec<_>>();
+            (seen, reads)
+        };
+        let (pages, reads) = run(2);
+        assert_eq!(
+            pages,
+            vec![
+                vec![reasons[0].semantic(), reasons[1].semantic()],
+                vec![reasons[2].semantic(), reasons[3].semantic()],
+                vec![]
+            ]
+        );
+        assert_eq!(reads, run(brokk_bifrost_store::analyzer::store::resolution_operation::native_units::MAX_CALL_REASONS_PER_PROJECTION).1);
+        let mut stopped = CallReasonPages::with_page_limit(&budget, 2);
+        assert!(!stopped.intern(reasons.iter(), &mut |_| Ok(None)).unwrap());
+        let mut stopped = CallReasonPages::with_page_limit(&budget, 2);
+        assert!(!stopped.finish_page(&mut |_| Ok(None)).unwrap());
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#14199: incoming call diagnostics repeated producer metadata SQL per incomplete call site"
     )]
     fn native_call_reason_metadata_is_batched_across_sites() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace, finish_production_selected_sql_trace,
         };
         for sites in [1, 8] {
@@ -1973,9 +2173,17 @@ mod tests {
                 .into_iter()
                 .find(|unit| unit.identifier() == "try_start")
                 .unwrap();
-            begin_production_selected_sql_trace(rust.analyzer_store());
+            let _trace_scope = begin_production_selected_sql_trace(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    rust.analyzer_store().as_ref(),
+                ),
+            );
             let result = RustNativeCallRelations.incoming(&rust, &target, rich_limits(), None);
-            let cost = finish_production_selected_sql_trace(rust.analyzer_store());
+            let cost = finish_production_selected_sql_trace(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    rust.analyzer_store().as_ref(),
+                ),
+            );
             assert_eq!(result.sites.len(), sites, "{result:?}");
             let incomplete = result
                 .diagnostics
@@ -1995,7 +2203,7 @@ mod tests {
                 &rust,
                 &CancellationToken::new(),
                 |queries| {
-                    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::{RustReverseRequest, SelectedRustReverseBatchOutcome};
+                    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse::{RustReverseRequest, SelectedRustReverseBatchOutcome};
                     let targets = std::slice::from_ref(&target);
                     let candidates = queries
                         .candidate_sets(targets)?
@@ -2019,11 +2227,11 @@ mod tests {
                         .expect("point answers");
                     let mut distinct = brokk_bifrost_core::hash::HashSet::default();
                     for slot in answers {
-                        let brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::ReferenceResolution::Answered(answers) = slot else { panic!("point recheck must be admitted") };
+                        let brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse::ReferenceResolution::Answered(answers) = slot else { panic!("point recheck must be admitted") };
                         for answer in answers {
-                            if let brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons) = answer.resolution.call_target_completion() {
+                            if let brokk_bifrost_resolution::resolution::ResolutionCompletion::Incomplete(reasons) = answer.resolution.call_target_completion() {
                             for reason in reasons.iter() {
-                                if let brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::UnsupportedSemantic(semantic) = reason {
+                                if let brokk_bifrost_resolution::resolution::ResolutionIncompleteReason::UnsupportedSemantic(semantic) = reason {
                                     distinct.insert(*semantic);
                                 }
                             }
@@ -2062,9 +2270,9 @@ mod tests {
 
     #[test]
     fn rich_incoming_completes_proven_bindings_without_argument_or_receiver_semantics() {
-        use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::reset_selected_fact_operation_construction_count_for_test;
+        use brokk_bifrost_resolution::resolution::fact_resolution::reset_selected_fact_operation_construction_count_for_test;
 
-        use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::selected_fact_operation_construction_count_for_test;
+        use brokk_bifrost_resolution::resolution::fact_resolution::selected_fact_operation_construction_count_for_test;
         let fixture = InlineTestProject::with_language(Language::Rust)
             .file(
                 "Cargo.toml",
@@ -2211,6 +2419,7 @@ mod tests {
                     .incoming_calls_for(
                         std::slice::from_ref(method),
                         brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits {
+            receiver_budget: Default::default(),
                             max_candidates: 1,
                             ..rich_limits()
                         },
@@ -2220,6 +2429,7 @@ mod tests {
                     .incoming_calls_for(
                         std::slice::from_ref(method),
                         brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits {
+            receiver_budget: Default::default(),
                             max_files: 0,
                             ..rich_limits()
                         },
@@ -2229,6 +2439,7 @@ mod tests {
                     .incoming_calls_for(
                         std::slice::from_ref(method),
                         brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits {
+            receiver_budget: Default::default(),
                             max_candidates: 0,
                             ..rich_limits()
                         },
@@ -2253,13 +2464,14 @@ mod tests {
         assert!(bounded[0].truncated);
         assert_eq!(bounded[0].work.examined_candidates, 1);
         let limits = CallRelationLimits {
+            receiver_budget: Default::default(),
             max_candidates: 1,
             ..rich_limits()
         };
         assert!(
             bounded[0].diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == CallRelationDiagnosticCode::BudgetExhausted
-                    && diagnostic.message()
+                    && diagnostic.message().as_str()
                         == format!(
                             "selected Rust incoming call projection exceeded limits {limits:?}"
                         )
@@ -2385,6 +2597,7 @@ mod tests {
             .find(|unit| unit.identifier() == "target" && unit.owner_identifier() == Some("left"))
             .expect("left target declaration");
         let limits = brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: 4,
             max_source_bytes: 64 * 1024,
             max_candidates: 64,
@@ -3251,6 +3464,7 @@ pub mod trait_ext {
 
         let scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&rust);
         let limits = CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: usize::MAX,
             max_source_bytes: usize::MAX,
             max_candidates: usize::MAX,
@@ -3390,6 +3604,218 @@ pub mod trait_ext {
         assert_eq!(
             warm_result.caller_inventory,
             CallerInventoryCoverage::Incomplete
+        );
+    }
+
+    /// A trait default body calls `self.retained_bytes()`, which selects the
+    /// trait's declaration, never the concrete impl's. The concrete impl's
+    /// reverse inventory must therefore stay open for unenumerable trait
+    /// dispatch without reporting the default body's call as an incomplete
+    /// resolution of the impl member.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16578: a trait default self call reported the concrete impl's reverse inventory as an incomplete call site"
+    )]
+    fn trait_default_self_call_keeps_the_impl_dispatch_open_without_an_incomplete_site() {
+        let (fixture, rust) = inline_source_project(
+            "trait_default_self_reverse",
+            concat!(
+                "pub trait RetainedBytes {\n",
+                "    fn retained_bytes(&self) -> usize;\n",
+                "    fn eviction_bytes(&self) -> usize { self.retained_bytes() }\n",
+                "}\n",
+                "pub struct BlobKey;\n",
+                "impl RetainedBytes for BlobKey { fn retained_bytes(&self) -> usize { 4 } }\n",
+                "pub fn direct(key: &BlobKey) -> usize { key.retained_bytes() }\n",
+            ),
+        );
+        let declarations = rust.declarations(&fixture.file("src/lib.rs"));
+        let target = declarations
+            .iter()
+            .find(|unit| {
+                unit.identifier() == "retained_bytes" && unit.owner_identifier() == Some("BlobKey")
+            })
+            .unwrap_or_else(|| panic!("BlobKey::retained_bytes declaration: {declarations:?}"));
+        let result = RustNativeCallRelations.incoming(&rust, target, rich_limits(), None);
+        assert_eq!(
+            result.caller_inventory,
+            CallerInventoryCoverage::Incomplete,
+            "trait dispatch stays open: {result:?}"
+        );
+        let incomplete = result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.reason_kind.as_deref() == Some("native_call_resolution_incomplete")
+            })
+            .collect::<Vec<_>>();
+        assert!(incomplete.is_empty(), "{incomplete:#?}");
+        let callers = result
+            .sites
+            .iter()
+            .map(|site| site.caller.identifier().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(callers, ["direct"], "{result:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20077: Rust reverse callers and usages kept unrelated `recv.name()` method calls as unproven references to a function without a `self` receiver"
+    )]
+    fn method_call_syntax_cannot_name_a_function_without_a_receiver() {
+        use brokk_bifrost_analysis::analyzer::QueryScope;
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"hel\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                r#"macro_rules! keep { ($e:expr) => { $e }; }
+pub mod api {
+    pub fn prompt(x: u32) -> u32 { x }
+    pub fn spoken(x: u32) -> u32 { x }
+    pub fn direct_caller() { let _ = prompt(1); let _ = spoken(1); }
+}
+pub struct Client;
+impl Client {
+    pub fn prompt(&self, _x: u32) {}
+    pub fn helper() -> u32 { 0 }
+    pub fn unknown(#[cfg(any())] _x: u32) {}
+}
+pub fn generic_caller<T>(t: &T) { t.prompt(2); }
+pub fn unsupported_caller() { (|| 0u32)().prompt(4); }
+pub fn macro_caller<T>(t: &T) { keep!(t.spoken(6)); }
+pub fn assoc_caller() { let _ = Client::helper(); let _ = Client::unknown(); }
+pub fn assoc_method_syntax<T>(t: &T) { t.helper(); }
+pub fn unknown_method_syntax<T>(t: &T) { t.unknown(); }
+"#,
+            )
+            .build();
+        let (_workspace, rust) =
+            crate::analyzer::rust::test_support::certified_analyzer(project.root());
+        let declarations = rust.declarations(&project.file("src/lib.rs"));
+        let unit = |name: &str, owner: &str| {
+            declarations
+                .iter()
+                .find(|unit| unit.identifier() == name && unit.owner_identifier() == Some(owner))
+                .cloned()
+                .unwrap_or_else(|| panic!("{owner}.{name} in {declarations:?}"))
+        };
+        let free = unit("prompt", "api");
+        let macro_target = unit("spoken", "api");
+        let method = unit("prompt", "Client");
+        let associated = unit("helper", "Client");
+        let unknown_arity = unit("unknown", "Client");
+        let scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&rust);
+        let callers = |target: &CodeUnit| {
+            let result = CallRelationService::incoming_bounded(
+                &rust,
+                scope.token(),
+                target,
+                rich_limits(),
+                None,
+            );
+            let callers = result
+                .sites
+                .iter()
+                .map(|site| {
+                    (
+                        site.caller.identifier().to_owned(),
+                        site.proof == UsageProof::Proven,
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            (callers, result)
+        };
+        let source = std::fs::read_to_string(project.root().join("src/lib.rs")).unwrap();
+        let start_of = |text: &str| source.find(text).unwrap_or_else(|| panic!("{text}"));
+
+        let (free_callers, free_result) = callers(&free);
+        assert_eq!(
+            free_callers,
+            [("direct_caller".to_owned(), true)].into(),
+            "{free_result:?}"
+        );
+        // The excluded method calls leave no per-site analysis failure.
+        assert!(
+            !free_result.diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic.facts.payload,
+                CallRelationDiagnosticPayload::RustSelectedIncomplete { .. }
+            )),
+            "{free_result:?}"
+        );
+        let (associated_callers, associated_result) = callers(&associated);
+        assert_eq!(
+            associated_callers,
+            [("assoc_caller".to_owned(), true)].into(),
+            "{associated_result:?}"
+        );
+        // A receiver is possible, so an undecided method call stays a caller.
+        let (method_callers, method_result) = callers(&method);
+        assert!(
+            method_callers.contains(&("generic_caller".to_owned(), false))
+                && method_callers.contains(&("unsupported_caller".to_owned(), false)),
+            "{method_result:?}"
+        );
+        // An unknown formal list proves no absent receiver.
+        let (unknown_callers, unknown_result) = callers(&unknown_arity);
+        assert!(
+            unknown_callers.contains(&("unknown_method_syntax".to_owned(), false)),
+            "{unknown_result:?}"
+        );
+        // A method call in a macro argument is not authored syntax: the
+        // unknown expansion keeps the inventory open.
+        let (_, macro_result) = callers(&macro_target);
+        assert!(
+            macro_result
+                .sites
+                .iter()
+                .any(|site| site.caller.identifier() == "macro_caller")
+                || macro_result.caller_inventory == CallerInventoryCoverage::Incomplete,
+            "{macro_result:?}"
+        );
+
+        // Usages take the same exclusion.
+        let selected =
+            with_rust_selected_reverse_queries(&rust, &CancellationToken::default(), |queries| {
+                Ok(queries
+                    .inverse_for(&[free.clone(), associated.clone(), method.clone()])?
+                    .expect("selected target rows"))
+            });
+        let RustSelectedReverseOutcome::Ready(rows) = selected else {
+            panic!("selected reverse rows must be ready: {selected:?}");
+        };
+        let starts = |row: &EdgeDerivationResult| {
+            row.edges
+                .iter()
+                .map(|edge| edge.site.range.start_byte)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let method_sites = [
+            start_of("prompt(2)"),
+            start_of("prompt(4)"),
+            start_of("t.helper()") + "t.".len(),
+        ];
+        for row in &rows[..2] {
+            assert!(
+                method_sites
+                    .iter()
+                    .all(|start| !starts(row).contains(start)),
+                "{row:?}"
+            );
+        }
+        assert!(
+            starts(&rows[0]).contains(&start_of("prompt(1)")),
+            "{:?}",
+            rows[0]
+        );
+        assert!(
+            starts(&rows[2]).contains(&start_of("prompt(2)"))
+                && starts(&rows[2]).contains(&start_of("prompt(4)")),
+            "{:?}",
+            rows[2]
         );
     }
 }

@@ -91,7 +91,10 @@ pub fn python_project_module_components(file: &ProjectFile) -> Vec<String> {
 
 /// `file`'s module-name components relative to `import_root_rel`, which must be
 /// a prefix of the file's own relative path.
-fn python_module_components_from_root(file: &ProjectFile, import_root_rel: &Path) -> Vec<String> {
+pub fn python_module_components_from_root(
+    file: &ProjectFile,
+    import_root_rel: &Path,
+) -> Vec<String> {
     let mut components = python_package_components_for_file(file, import_root_rel);
     let module_name = file
         .rel_path()
@@ -110,7 +113,7 @@ pub trait PythonImportRootInputs {
     fn configuration_source(&self, relative_path: &Path) -> std::io::Result<Option<Cow<'_, str>>>;
 }
 
-struct ProjectImportRootInputs<'a>(&'a dyn Project);
+pub struct ProjectImportRootInputs<'a>(pub &'a dyn Project);
 impl PythonImportRootInputs for ProjectImportRootInputs<'_> {
     fn contains(&self, relative_path: &Path) -> bool {
         self.0.file_by_rel_path(relative_path).is_some()
@@ -201,7 +204,7 @@ pub const PYTHON_CONFIGURATION_INPUT_NAMES: [&str; 3] =
 /// `pyproject.toml` roots take precedence over legacy `setup.py` evidence at
 /// each ancestor. An unrelated or malformed packaging file does not change the
 /// existing `__init__.py` package-root convention.
-fn python_configured_import_root(
+pub fn python_configured_import_root(
     workspace_root: &Path,
     parent_rel: &Path,
     inputs: &impl PythonImportRootInputs,
@@ -325,19 +328,7 @@ fn parse_setuptools_setup_py_import_root(source: &str) -> Option<PathBuf> {
     import_root
 }
 
-/// Read the `python_requires` specifier a legacy `setup.py` declares.
-///
-/// This is setuptools' spelling of `pyproject.toml`'s `requires-python`, and it
-/// is what selects the standard-library semantic pack for a project that has no
-/// PEP 621 manifest. The script is read, never executed: only a literal string
-/// passed to a top-level call to an imported `setup` binding counts, and two
-/// calls that disagree declare nothing.
-pub fn setuptools_setup_py_python_requires(setup_py: &Path) -> Option<String> {
-    let source = std::fs::read_to_string(setup_py).ok()?;
-    setuptools_setup_py_python_requires_from_source(&source)
-}
-
-/// Snapshot-fed counterpart of the legacy declaration reader.
+/// Read a setuptools declaration from a selected source snapshot.
 pub fn setuptools_setup_py_python_requires_from_source(source: &str) -> Option<String> {
     let tree = parse_python_tree(source)?;
     let root = tree.root_node();
@@ -839,6 +830,7 @@ where
     pub parsed: &'parsed mut ParsedFile,
     pub module: Option<CodeUnit>,
     overload_decorators: PythonOverloadDecoratorBindings,
+    final_dispatch: crate::syntax::PythonFinalDispatch<'structural, 'source>,
     source_facts: PrimarySourceFactCollector<'source>,
     structural: StructuralFactCollector<'structural, 'structural>,
     structural_kinds: &'structural CompiledKinds,
@@ -1011,8 +1003,9 @@ where
             .expect("Python structural fact collection must remain unbounded");
         let mut sink = self.structural.role_sink(&mut self.source_facts);
         PYTHON_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
+        let parts = sink.into_parts();
         self.structural
-            .accept_roles(fact_id, sink.into_parts())
+            .accept_roles(fact_id, parts)
             .expect("Python structural role collection must remain unbounded");
         Some(fact_id)
     }
@@ -1450,6 +1443,7 @@ where
                     self.source,
                     return_type_text.as_deref(),
                     return_type_identity,
+                    self.final_dispatch.dispatch(node),
                 ),
             );
             if replaces_links {
@@ -1885,6 +1879,7 @@ fn parse_python_file_with_step<'source>(
         parsed: &mut parsed,
         module: module_code_unit,
         overload_decorators,
+        final_dispatch: crate::syntax::PythonFinalDispatch::new(root, source),
         source_facts: PrimarySourceFactCollector::new(source),
         structural: StructuralFactCollector::new(
             &PYTHON_STRUCTURAL_SPEC,
@@ -2053,12 +2048,13 @@ fn python_signature_metadata(
     source: &str,
     return_type_text: Option<&str>,
     return_type_identity: Option<StructuredTypeIdentity>,
+    dispatch: DispatchExtensibility,
 ) -> SignatureMetadata {
     let Some(parameters_node) = node.child_by_field_name("parameters") else {
         return SignatureMetadata::new(signature, Vec::new())
             .with_return_type_text(return_type_text)
             .with_return_type_identity(return_type_identity)
-            .with_dispatch_extensibility(DispatchExtensibility::Open)
+            .with_dispatch_extensibility(dispatch)
             .with_callable_modifiers(
                 python_callable_is_static(node, source),
                 false,
@@ -2094,7 +2090,7 @@ fn python_signature_metadata(
     let metadata = SignatureMetadata::new(signature, parameters)
         .with_return_type_text(return_type_text)
         .with_return_type_identity(return_type_identity)
-        .with_dispatch_extensibility(DispatchExtensibility::Open)
+        .with_dispatch_extensibility(dispatch)
         .with_callable_modifiers(
             python_callable_is_static(node, source),
             false,
@@ -2560,6 +2556,282 @@ mod primary_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon("#17023: private spelling aliases share one lexical slot")]
+    fn private_binding_slots_and_directives_use_compiler_names() {
+        let source = "_C__g = 0\nclass C:\n    def f(self, __p):\n        _C__p = 1\n        __x = 1\n        _C__x = 2\n        def inner():\n            nonlocal _C__x\n            __x = 3\n            return _C__x\n        global __g\n        _C__g = __x\n        return _C__p\n";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        let name = |site| {
+            let identifier = facts
+                .identifiers
+                .iter()
+                .find(|identifier| identifier.site == site)
+                .unwrap();
+            facts.names[identifier.name.index()].spelling.as_str()
+        };
+        for expected in ["_C__p", "_C__x", "_C__g"] {
+            let slots = facts
+                .binding_slots
+                .iter()
+                .filter(|slot| name(slot.declaration) == expected)
+                .collect::<Vec<_>>();
+            assert_eq!(slots.len(), 1, "{expected}");
+            let writes = facts
+                .binding_events
+                .iter()
+                .filter(|event| event.slot == slots[0].declaration)
+                .collect::<Vec<_>>();
+            assert!(writes.len() >= 2, "{expected}");
+            for event in writes {
+                assert_eq!(name(event.target), expected);
+                let site = &facts.sites[event.target.index()];
+                assert!(site.start_byte < site.end_byte, "{expected}");
+                if let Some(authored) = event.authored_declaration {
+                    assert_eq!(name(authored), expected);
+                }
+            }
+        }
+        assert_eq!(facts.binding_directives.len(), 2);
+        for directive in &facts.binding_directives {
+            assert_eq!(
+                name(directive.reference),
+                name(directive.target.expect("canonical directive target"))
+            );
+        }
+    }
+
+    #[test]
+    fn private_nonlocal_write_has_its_own_source_declaration() {
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionBindingEventKind;
+
+        let source = "class C:\n    def outer():\n        _C__x = 1\n        def inner():\n            nonlocal __x\n            __x = 2\n";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        let source_facts = parsed.source_facts.as_ref().unwrap();
+        let start = source.rfind("__x = 2").unwrap();
+        let event = facts
+            .binding_events
+            .iter()
+            .find(|event| {
+                event.kind == ResolutionBindingEventKind::Assign
+                    && facts.sites[event.target.index()].start_byte == start
+            })
+            .expect("canonical nonlocal assignment");
+        let authored = event
+            .authored_declaration
+            .expect("authored assignment site");
+        let declaration = source_facts
+            .native_declaration_sources
+            .iter()
+            .find_map(|&(site, declaration)| (site == authored).then_some(declaration))
+            .expect("assignment has source identity");
+        let row = source_facts.occurrences.declaration(declaration);
+        let name = source_facts.occurrences.occurrence(row.name.unwrap()).range;
+        assert_eq!(&source[name.start_byte..name.end_byte], "__x");
+        assert_eq!(name.start_byte, start);
+    }
+
+    #[test]
+    fn private_binding_constructs_keep_canonical_events_and_positions() {
+        let source = "class C:\n    def f(self):\n        from pkg import value as __v\n        _C__v = 1\n        for __i in ():\n            _C__i = 2\n        with manager() as __w:\n            _C__w = 3\n        try:\n            pass\n        except Exception as __e:\n            _C__e = 4\n        return [__t for __t in () for _C__t in ()]\n";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        for name in ["_C__v", "_C__i", "_C__w", "_C__e", "_C__t"] {
+            let slots = facts
+                .binding_slots
+                .iter()
+                .filter(|slot| {
+                    facts.identifiers.iter().any(|id| {
+                        id.site == slot.declaration && facts.names[id.name.index()].spelling == name
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(slots.len(), 1, "{name}");
+            let events = facts
+                .binding_events
+                .iter()
+                .filter(|event| event.slot == slots[0].declaration)
+                .collect::<Vec<_>>();
+            assert!(events.len() >= 2, "{name}");
+            for event in events {
+                let site = &facts.sites[event.target.index()];
+                assert!(site.start_byte < site.end_byte, "{name}");
+                let id = facts
+                    .identifiers
+                    .iter()
+                    .find(|id| id.site == event.target)
+                    .unwrap();
+                assert_eq!(facts.names[id.name.index()].spelling, name);
+            }
+        }
+    }
+
+    #[test]
+    fn private_from_import_retains_write_but_has_no_provider_route() {
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            ResolutionBindingEventKind, ResolutionGapKind, ResolutionRouteGap,
+        };
+        let source = "class C:\n    from pkg import __member as item\n    item()\n";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        let event = facts
+            .binding_events
+            .iter()
+            .find(|event| event.kind == ResolutionBindingEventKind::Import)
+            .expect("the unsupported route must retain its binding event");
+        let target = &facts.sites[event.target.index()];
+        assert_eq!(&source[target.start_byte..target.end_byte], "item");
+        assert!(facts.gaps.iter().any(|gap| gap.site == event.target
+            && gap.kind == ResolutionGapKind::UnsupportedScopeOrBinder));
+        assert!(facts.gaps.iter().any(|gap| matches!(
+            gap.route(),
+            Some(ResolutionRouteGap::OmittedReference { .. })
+        )));
+        assert!(
+            facts
+                .python_imports
+                .iter()
+                .all(|import| { import.binding_event != Some(event.ordinal) })
+        );
+        assert!(
+            facts.import_routes.is_empty(),
+            "no competing provider may be selected"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17023: dotted import operands are not mangled segment by segment"
+    )]
+    fn private_dotted_import_operand_retains_native_provider_route() {
+        for (statement, expected, binder) in [
+            (
+                "import pkg.__child as child",
+                vec!["pkg", "__child"],
+                "child",
+            ),
+            (
+                "import __pkg.child as __alias",
+                vec!["__pkg", "child"],
+                "_C__alias",
+            ),
+            (
+                "from .__pkg.child import value",
+                vec!["__pkg", "child", "value"],
+                "value",
+            ),
+        ] {
+            let source = format!("class C:\n    {statement}\n");
+            let parsed = parse(&source);
+            let facts = &parsed.resolution_facts;
+            assert_eq!(facts.import_routes.len(), 1, "{statement}");
+            let route = &facts.import_routes[0];
+            let segments = facts
+                .import_route_segments
+                .iter()
+                .filter(|segment| segment.import_site == route.site)
+                .map(|segment| facts.names[segment.name.index()].spelling.as_ref())
+                .collect::<Vec<&str>>();
+            assert_eq!(segments, expected, "{statement}");
+            let name = route.bound_name.expect("named import binder");
+            assert_eq!(facts.names[name.index()].spelling, binder, "{statement}");
+            assert_eq!(facts.python_imports.len(), 1, "{statement}");
+            for operand in &facts.python_import_module_operands {
+                let site = &facts.sites[operand.reference_site.index()];
+                let spelling = &source[site.start_byte..site.end_byte];
+                let identifier = facts
+                    .identifiers
+                    .iter()
+                    .find(|id| id.site == operand.reference_site)
+                    .unwrap();
+                assert_eq!(
+                    facts.names[identifier.name.index()].spelling,
+                    spelling,
+                    "{statement}"
+                );
+            }
+        }
+        for statement in [
+            "import __pkg as item",
+            "from .__pkg import item",
+            "from pkg import __item as item",
+        ] {
+            let source = format!("class C:\n    {statement}\n");
+            let parsed = parse(&source);
+            assert!(
+                parsed.resolution_facts.import_routes.is_empty(),
+                "{statement}"
+            );
+            assert!(parsed.resolution_facts.gaps.iter().any(|gap| gap.kind == brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedScopeOrBinder), "{statement}");
+        }
+    }
+
+    #[test]
+    fn private_global_keeps_authored_source_and_fails_closed() {
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            ResolutionBindingEventKind, ResolutionGapKind, ResolutionRouteGap,
+        };
+        let source = "__g = 0\n_C__g = 10\nclass C:\n    def f(self):\n        global __g\n        __g = 1\n        _C__g = 2\n        return _C__g\n";
+        let parsed = parse(source);
+        let source_facts = parsed.source_facts.as_ref().unwrap();
+        let mut ordinary = parsed
+            .source_declaration_units
+            .iter()
+            .filter_map(|(id, unit)| {
+                if !matches!(unit.short_name(), "__g" | "_C__g") {
+                    return None;
+                }
+                let declaration = source_facts.occurrences.declaration(*id);
+                let range = source_facts.occurrences.occurrence(declaration.name?).range;
+                Some((
+                    unit.short_name().to_owned(),
+                    range.start_byte,
+                    source[range.start_byte..range.end_byte].to_owned(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        ordinary.sort_by_key(|row| row.1);
+        assert_eq!(
+            ordinary
+                .iter()
+                .map(|(unit, _, spelling)| (unit.as_str(), spelling.as_str()))
+                .collect::<Vec<_>>(),
+            [("__g", "__g"), ("_C__g", "_C__g"), ("__g", "__g")]
+        );
+        let facts = &parsed.resolution_facts;
+        let name = |site| {
+            let id = facts.identifiers.iter().find(|id| id.site == site).unwrap();
+            facts.names[id.name.index()].spelling.as_str()
+        };
+        let slots = facts
+            .binding_slots
+            .iter()
+            .filter(|slot| {
+                facts.sites[slot.declaration.index()].scope.index() == 0
+                    && name(slot.declaration) == "_C__g"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(slots.len(), 1);
+        let writes = facts
+            .binding_events
+            .iter()
+            .filter(|event| {
+                event.slot == slots[0].declaration
+                    && event.kind == ResolutionBindingEventKind::Assign
+                    && facts.sites[event.target.index()].start_byte
+                        > source.find("global __g").unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(writes.len(), 2);
+        for event in writes {
+            assert!(event.authored_declaration.is_none());
+            assert!(facts.gaps.iter().any(|gap| gap.site == event.target
+                && gap.kind == ResolutionGapKind::UnsupportedScopeOrBinder));
+            assert!(facts.gaps.iter().any(|gap| gap.site == event.target && matches!(gap.route(), Some(ResolutionRouteGap::UnknownBinder { name: Some(name), .. }) if facts.names[name.index()].spelling == "_C__g")));
+        }
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "6b123df7cc68: quicksilver round 6 on brokk-bifrost-python: nested assignment targets recursively exhausted the stack"
     )]
@@ -2634,20 +2906,19 @@ mod primary_tests {
         "#3673: declarations ignored an overlay-only setuptools manifest"
     )]
     fn snapshot_root_declaration_witness() {
-        use brokk_bifrost_core::analyzer::Language;
-        use brokk_bifrost_core::analyzer::project::{OverlayProject, Project, TestProject};
-        use std::sync::Arc;
-        let root = tempfile::tempdir().unwrap();
-        let disk = Arc::new(TestProject::new(root.path(), Language::Python));
-        let overlay = OverlayProject::new(disk);
-        let manifest = ProjectFile::new(root.path(), "pyproject.toml");
-        assert!(overlay.set(
-            manifest.abs_path(),
-            "[tool.setuptools.packages.find]\nwhere = ['source']\n".to_string()
-        ));
-        let file = ProjectFile::new(root.path(), "source/pkg/model.py");
-        assert!(overlay.set(file.abs_path(), "class Widget:\n    pass\n".to_string()));
-        let snapshot = overlay.snapshot();
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, Project};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("source").join("pkg")).unwrap();
+        std::fs::write(
+            root.join("pyproject.toml"),
+            "[tool.setuptools.packages.find]\nwhere = ['source']\n",
+        )
+        .unwrap();
+        let manifest = ProjectFile::new(&root, "pyproject.toml");
+        let file = ProjectFile::new(&root, "source/pkg/model.py");
+        std::fs::write(file.abs_path(), "class Widget:\n    pass\n").unwrap();
+        let snapshot = FilesystemProject::new(&root).unwrap();
         assert!(snapshot.read_source(&manifest).unwrap().contains("source"));
         let source = snapshot.read_source(&file).unwrap();
         let tree = parse_python_tree(&source).unwrap();
@@ -3211,6 +3482,56 @@ mod primary_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#18891: reflective writes left a complete Python export surface"
+    )]
+    fn reflective_writes_make_export_surface_unknown() {
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            PythonNativeCuratedSurface as Surface, PythonNativeWildcardPolicy as Policy,
+        };
+        for source in [
+            "__all__ = []\nglobals()[\"__all__\"] = [\"Public\"]\n",
+            "__all__ = []\nvars()[\"__all__\"] = [\"Public\"]\n",
+            "import sys\n__all__ = []\nsetattr(sys.modules[__name__], \"__all__\", [\"Public\"])\n",
+            "import sys\n__all__ = []\ndelattr(sys.modules[__name__], \"__all__\")\n",
+            "__all__ = []\nglobals().update(__all__=[\"Public\"])\n",
+            "g = globals()\n__all__ = [\"A\"]\ng[\"__all__\"] = [\"B\"]\n",
+            "__all__ = []\ndef f():\n    globals()[\"__all__\"] = [\"Public\"]\n",
+            "import sys\n__all__ = []\ndef f():\n    setattr(sys.modules[__name__], \"__all__\", [\"Public\"])\n",
+            "__all__ = []\nfor k in names:\n    globals()[k] = 1\n",
+            "globals()[k] = v\n",
+            "__all__ = []\nglobals()[\"unrelated\"] = 1\n",
+            "__all__ = [\"A\"]\nmarker: globals().update(extra)\n",
+        ] {
+            let facts = parse(source).resolution_facts;
+            let surface = &facts.python_export_surfaces[0];
+            assert_eq!(
+                (surface.curated, surface.wildcard_policy),
+                (Surface::Unreadable, Policy::Unknown),
+                "{source}"
+            );
+        }
+        for source in [
+            "__all__ = [\"A\"]\nglobals().get(\"x\")\n",
+            "__all__ = [\"A\"]\ndef f():\n    locals()[\"__all__\"] = []\n",
+        ] {
+            let facts = parse(source).resolution_facts;
+            let surface = &facts.python_export_surfaces[0];
+            assert_eq!(
+                (surface.curated, surface.wildcard_policy),
+                (Surface::Listed, Policy::Curated),
+                "{source}"
+            );
+            assert!(
+                facts
+                    .python_export_members
+                    .iter()
+                    .any(|member| facts.names[member.name.index()].spelling == "A")
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#13682: empty string in Python __all__ panicked intern_name"
     )]
     fn empty_string_in_all_degrades_the_export_surface_to_unreadable() {
@@ -3224,6 +3545,131 @@ mod primary_tests {
             PythonNativeCuratedSurface::Unreadable
         );
         assert!(facts.names.iter().all(|name| !name.spelling.is_empty()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12614: augmented attribute assignments lost their receiver writes"
+    )]
+    fn augmented_attribute_writes_keep_receiver_without_claiming_rhs_value() {
+        let facts = parse("def f(obj):\n    obj.__bases__ += value\n    obj.other |= value\n")
+            .resolution_facts;
+        let writes = facts
+            .python_receiver_writes
+            .iter()
+            .map(|write| {
+                let id = facts
+                    .identifiers
+                    .iter()
+                    .find(|id| id.site == write.site)
+                    .unwrap();
+                (facts.names[id.name.index()].spelling.as_str(), write.value)
+            })
+            .collect::<Vec<_>>();
+        assert!(writes.contains(&("__bases__", None)), "{writes:?}");
+        assert!(writes.contains(&("other", None)), "{writes:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12614: unpacked and annotation-only attribute targets were misclassified"
+    )]
+    fn unpacked_attribute_targets_write_but_annotations_alone_do_not() {
+        let facts = parse("def f(obj):\n    obj.a, [obj.b, *obj.c] = values\n    obj.not_written: int\n    obj.typed: int = value\n").resolution_facts;
+        let writes = facts
+            .python_receiver_writes
+            .iter()
+            .map(|write| {
+                let id = facts
+                    .identifiers
+                    .iter()
+                    .find(|id| id.site == write.site)
+                    .unwrap();
+                (facts.names[id.name.index()].spelling.as_str(), write.value)
+            })
+            .collect::<Vec<_>>();
+        for name in ["a", "b", "c"] {
+            assert!(writes.contains(&(name, None)), "{writes:?}");
+        }
+        assert!(
+            !writes.iter().any(|(name, _)| *name == "not_written"),
+            "{writes:?}"
+        );
+        assert!(
+            writes
+                .iter()
+                .any(|(name, value)| *name == "typed" && value.is_some()),
+            "{writes:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12614: loop, with and comprehension attribute targets lost their writes"
+    )]
+    fn binding_targets_record_attribute_writes() {
+        let source = "async def f(obj):\n    for obj.a in xs: pass\n    async for obj.b in xs: pass\n    with ctx() as obj.c, ctx() as (obj.d, obj.e): pass\n    async with ctx() as obj.f: pass\n    [x for obj.g in xs]\n    (x async for obj.h in xs)\n";
+        let facts = parse(source).resolution_facts;
+        let writes = facts
+            .python_receiver_writes
+            .iter()
+            .map(|write| {
+                let id = facts
+                    .identifiers
+                    .iter()
+                    .find(|id| id.site == write.site)
+                    .unwrap();
+                (facts.names[id.name.index()].spelling.as_str(), write.value)
+            })
+            .collect::<Vec<_>>();
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            assert_eq!(
+                writes
+                    .iter()
+                    .filter(|(actual, value)| *actual == name && value.is_none())
+                    .count(),
+                1,
+                "{writes:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12614: qualified builtins.type mutation calls were missed"
+    )]
+    fn qualified_builtin_type_attribute_operations_are_recorded() {
+        use brokk_bifrost_core::analyzer::resolution_facts::PythonMemberForm;
+        let facts = parse("import builtins\nbuiltins.type.__setattr__(C, '__bases__', x)\nbuiltins.type.__delattr__(C, '__mro_entries__')\n").resolution_facts;
+        let forms = facts
+            .python_member_operations
+            .iter()
+            .map(|operation| operation.form)
+            .collect::<Vec<_>>();
+        assert!(forms.contains(&PythonMemberForm::Setattr), "{forms:?}");
+        assert!(forms.contains(&PythonMemberForm::Delattr), "{forms:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12717: type(x).member writes are parsed as type aliases"
+    )]
+    fn misparsed_type_call_attribute_writes_keep_their_names() {
+        let facts = parse("class C:\n    def f(self):\n        type(self).__bases__ = (Right,)\n        type(self).attr = 1\n").resolution_facts;
+        let names = facts
+            .python_receiver_writes
+            .iter()
+            .map(|write| {
+                let identifier = facts
+                    .identifiers
+                    .iter()
+                    .find(|id| id.site == write.site)
+                    .unwrap();
+                facts.names[identifier.name.index()].spelling.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"__bases__"), "{names:?}");
+        assert!(names.contains(&"attr"), "{names:?}");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Every decision -- the include-closure class-table walk, the namespace search
 //! order, base-specifier normalization and the alias canonicalization loop --
 //! moved to [`brokk_bifrost_cpp::hierarchy`]. What stays is the
-//! `TypeHierarchyProvider` impl, the two moka caches it answers through, the
+//! `TypeHierarchyProvider` impl, its budgeted per-file caches, the
 //! memoized descendant index and the `test-support` build counter.
 
 use crate::analyzer::cpp::*;
@@ -19,6 +19,97 @@ use brokk_bifrost_cpp::hierarchy::{build_cpp_visible_type_units, cpp_resolve_dir
 /// still be incomplete even though this predicate never stops the walk.
 const ALWAYS: &dyn Fn() -> bool = &|| true;
 
+fn budgeted_unit_read(
+    analyzer: &CppAnalyzer,
+    units: Vec<CodeUnit>,
+    reads: Vec<ReadKey>,
+    channels: ReadChannels,
+    incompleteness: Box<[brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete]>,
+) -> BudgetedFileRead<Vec<CodeUnit>> {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    let bytes = allocation_size(
+        std::mem::size_of::<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>()
+            + 2 * std::mem::size_of::<usize>(),
+    )
+    .saturating_add(allocation_size(
+        units
+            .capacity()
+            .saturating_mul(std::mem::size_of::<CodeUnit>()),
+    ))
+    .saturating_add(units.iter().fold(0usize, |bytes, unit| {
+        bytes.saturating_add(unit.allocated_bytes())
+    }));
+    BudgetedFileRead {
+        value: Arc::new(
+            brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                analyzer.retention_budget(),
+                units,
+                bytes,
+            ),
+        ),
+        reads: reads.into(),
+        channels,
+        incompleteness,
+    }
+}
+
+fn cached_unit_read<K>(
+    analyzer: &CppAnalyzer,
+    cache: &brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        K,
+        BudgetedFileRead<Vec<CodeUnit>>,
+    >,
+    key: &K,
+    read: impl FnOnce() -> Vec<CodeUnit>,
+) -> Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>
+where
+    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+{
+    use brokk_bifrost_core::retention_budget::SelfCharged;
+    if let Some(hit) = cache.get(key) {
+        return hit.replay(analyzer);
+    }
+    let filled =
+        brokk_bifrost_analysis::analyzer::common::replayable_query_cache_fill(analyzer, || {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+            let (value, reads) = capture_query_reads(analyzer, read);
+            budgeted_unit_read(
+                analyzer,
+                value,
+                reads.keys(),
+                reads.channels(),
+                scope.captured_read_incompleteness().into_boxed_slice(),
+            )
+        });
+    match filled {
+        Ok(entry) => {
+            if entry.value.allocation_charge().is_charged() {
+                cache.insert(key.clone(), entry).replay(analyzer)
+            } else {
+                entry.replay(analyzer)
+            }
+        }
+        Err(entry) => {
+            if let Some(reason) = entry
+                .incompleteness
+                .iter()
+                .find(|reason| reason.is_execution_dependent())
+            {
+                analyzer.record_query_incomplete(reason.clone());
+                Arc::new(
+                    brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                        analyzer.retention_budget(),
+                        Vec::new(),
+                        128,
+                    ),
+                )
+            } else {
+                entry.replay(analyzer)
+            }
+        }
+    }
+}
+
 impl CppAnalyzer {
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
@@ -33,8 +124,11 @@ impl CppAnalyzer {
         )
     }
 
-    pub(crate) fn visible_type_units(&self, file: &ProjectFile) -> Arc<Vec<CodeUnit>> {
-        self.cached_complete_read(&self.visible_type_units_by_file, file, || {
+    pub(crate) fn visible_type_units(
+        &self,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>> {
+        cached_unit_read(self, &self.visible_type_units_by_file, file, || {
             #[cfg(any(test, feature = "test-support"))]
             self.record_visible_type_units_build_for_test();
             let scope = AnalyzerQueryScope::new(self);
@@ -65,7 +159,7 @@ impl CppAnalyzer {
         &self,
         file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
-    ) -> Option<Arc<Vec<CodeUnit>>> {
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>> {
         if let Some(cached) = self.visible_type_units_by_file.get(file) {
             cached.replay(self);
             return cached
@@ -84,21 +178,26 @@ impl CppAnalyzer {
                 let built = built
                     .or_else(|| (!scope.captured_read_incompleteness().is_empty()).then(Vec::new));
                 built.map(|built| {
-                    Arc::new(CachedFileRead {
-                        value: Arc::new(built),
-                        reads: reads.keys().into(),
-                        channels: reads.channels(),
-                        incompleteness: scope.captured_read_incompleteness().into_boxed_slice(),
-                    })
+                    budgeted_unit_read(
+                        self,
+                        built,
+                        reads.keys(),
+                        reads.channels(),
+                        scope.captured_read_incompleteness().into_boxed_slice(),
+                    )
                 })
             });
         let entry = match fill {
             Ok(Some(entry)) => entry,
             _ => return None,
         };
-        self.visible_type_units_by_file
-            .insert(file.clone(), Arc::clone(&entry));
-        entry.incompleteness.is_empty().then(|| entry.replay(self))
+        let complete = entry.incompleteness.is_empty();
+        let value = entry.replay(self);
+        use brokk_bifrost_core::retention_budget::SelfCharged;
+        if entry.value.allocation_charge().is_charged() {
+            self.visible_type_units_by_file.insert(file.clone(), entry);
+        }
+        complete.then_some(value)
     }
 
     /// [`TypeHierarchyProvider::get_direct_ancestors`] under a deadline, sharing
@@ -114,7 +213,7 @@ impl CppAnalyzer {
             return cached
                 .incompleteness
                 .is_empty()
-                .then(|| (*cached.value).clone());
+                .then(|| (**cached.value).clone());
         }
         let fill =
             brokk_bifrost_analysis::analyzer::common::replayable_query_cache_fill(self, || {
@@ -125,31 +224,33 @@ impl CppAnalyzer {
                 let resolved = resolved
                     .or_else(|| (!scope.captured_read_incompleteness().is_empty()).then(Vec::new));
                 resolved.map(|resolved| {
-                    Arc::new(CachedFileRead {
-                        value: Arc::new(resolved),
-                        reads: reads.keys().into(),
-                        channels: reads.channels(),
-                        incompleteness: scope.captured_read_incompleteness().into_boxed_slice(),
-                    })
+                    budgeted_unit_read(
+                        self,
+                        resolved,
+                        reads.keys(),
+                        reads.channels(),
+                        scope.captured_read_incompleteness().into_boxed_slice(),
+                    )
                 })
             });
         let entry = match fill {
             Ok(Some(entry)) => entry,
             _ => return None,
         };
-        self.direct_ancestors
-            .insert(code_unit.clone(), Arc::clone(&entry));
-        entry
-            .incompleteness
-            .is_empty()
-            .then(|| (*entry.replay(self)).clone())
+        let complete = entry.incompleteness.is_empty();
+        let value = (**entry.replay(self)).clone();
+        use brokk_bifrost_core::retention_budget::SelfCharged;
+        if entry.value.allocation_charge().is_charged() {
+            self.direct_ancestors.insert(code_unit.clone(), entry);
+        }
+        complete.then_some(value)
     }
 }
 
 impl TypeHierarchyProvider for CppAnalyzer {
     fn get_direct_ancestors(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
         HierarchyAnswer::complete(
-            self.cached_complete_read(&self.direct_ancestors, code_unit, || {
+            cached_unit_read(self, &self.direct_ancestors, code_unit, || {
                 let scope = AnalyzerQueryScope::new(self);
                 cpp_resolve_direct_ancestors(self, scope.token(), code_unit, ALWAYS).unwrap_or_else(
                     || {
@@ -157,14 +258,14 @@ impl TypeHierarchyProvider for CppAnalyzer {
                             scope.read_completion().is_err(),
                             "an unstopped ancestor walk must report an incomplete dependency"
                         );
-                        // cached_complete_read propagates the recorded reason and
+                        // The cache fill propagates the recorded reason and
                         // retains its incompleteness with this compatibility value.
                         Vec::new()
                     },
                 )
             })
             .as_ref()
-            .clone(),
+            .to_vec(),
         )
     }
 

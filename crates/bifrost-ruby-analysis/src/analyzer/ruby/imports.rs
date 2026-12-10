@@ -1,9 +1,8 @@
 //! Ruby's import surface: the analyzer-bound half.
 //!
 //! Every decision here is [`brokk_bifrost_ruby::imports`]. What stays is the
-//! memoized state -- the autoload constant index, the five Zeitwerk `OnceLock`
-//! cells, the reverse-import `PoolSafeMemo`, the two moka caches -- and the
-//! `get_or_init` call sites that fill it.
+//! budgeted memoized state for the autoload and reverse-import indexes,
+//! Zeitwerk projections, and per-file imports.
 //!
 
 use crate::analyzer::ruby::source_facts::RubySourceFacts;
@@ -105,7 +104,7 @@ impl RubyAnalyzer {
                 memo.get_or_init(|| ());
                 true
             },
-            |_| self.authority_inputs(),
+            |_| AuthorityInputs::SourceOf(&[Language::Ruby]),
         )
     }
 
@@ -118,11 +117,14 @@ impl RubyAnalyzer {
         ruby_required_files(self, token, file)
     }
 
-    pub(crate) fn zeitwerk_autoload_files(&self) -> std::sync::Arc<HashSet<ProjectFile>> {
+    pub(crate) fn zeitwerk_autoload_files(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>> {
+        self.observe_authority_inputs();
         self.zeitwerk_autoload_files.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
                     || {
@@ -140,42 +142,64 @@ impl RubyAnalyzer {
     pub(crate) fn build_reverse_import_index(
         &self,
         token: QueryToken<'_>,
-    ) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ReverseImports>> {
         if !self.canonical_sources_ready() {
-            return Arc::new(HashMap::default());
+            return Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                    self.inner.analyzer_store().retention_budget(),
+                    HashMap::default(),
+                    0,
+                ),
+            );
         }
-        let entry = self.reverse_import_index.read(
-            &memo_attribution(self),
-            |(memo, inputs)| {
-                if let Some(files) = inputs.get(&()) {
-                    let missing =
-                        || unreachable!("a load certificate is published after its index");
-                    return (memo.get_or_build(missing, missing), files);
-                }
-                // If the bounded certificate was evicted, repeat the existing build
-                // for its inputs; the generation's original index stays shared.
-                let (attempt, reads) =
-                    brokk_bifrost_analysis::analyzer::capture_query_reads(self, || {
-                        brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(self, || {
-                            brokk_bifrost_core::analyzer::capabilities::memoized_reverse_file_index(
-                                &PoolSafeMemo::new(),
-                                || self.inner.all_files(),
-                                |file| self.required_files(token, file),
-                            )
-                        })
-                    });
-                let files = self.load_authority_files(&reads);
-                let index = match attempt {
-                    Ok(index) => index,
-                    Err(index) => return (Arc::new(index), files),
-                };
-                let index = memo.get_or_build(|| Arc::clone(&index), || Arc::clone(&index));
-                inputs.insert((), Arc::clone(&files));
-                (index, files)
-            },
-            |entry| self.authority_inputs_with(&entry.1),
-        );
-        Arc::clone(entry.0.as_ref())
+        self.observe_authority_inputs();
+        self.reverse_import_index
+            .read(
+                &memo_attribution(self),
+                |memo| {
+                    let build = |parallel: bool| {
+                        let (index, reads) =
+                            brokk_bifrost_analysis::analyzer::capture_query_reads(self, || {
+                                brokk_bifrost_core::analyzer::capabilities::build_reverse_file_index(
+                                    &self.inner.all_files(),
+                                    |file| self.required_files(token, file),
+                                    parallel,
+                                )
+                            });
+                        let bytes = index
+                            .iter()
+                            .map(|(file, files)| {
+                                brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(
+                                    file,
+                                ) + brokk_bifrost_core::analyzer::weighted_cache::weight_project_file_set(
+                                    file, files,
+                                ) as usize
+                            })
+                            .sum::<usize>()
+                            .saturating_add(std::mem::size_of::<ReverseImports>());
+                        let value = Arc::new(
+                            brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                                self.inner.analyzer_store().retention_budget(),
+                                index,
+                                bytes,
+                            ),
+                        );
+                        RubyWithAuthorityFiles::new(
+                            value,
+                            self.load_authority_files(&reads).to_vec(),
+                        )
+                    };
+                    brokk_bifrost_analysis::analyzer::common::complete_budgeted_self_charged_cell_pool(
+                        self,
+                        memo,
+                        || build(true),
+                        || build(false),
+                    )
+                },
+                |entry| self.authority_inputs_with(entry.files.as_slice()),
+            )
+            .value
+            .clone()
     }
 }
 
@@ -210,30 +234,39 @@ impl ImportAnalysisProvider for RubyAnalyzer {
     ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
         {
             if !self.canonical_sources_ready() {
-                return Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
-                    HashSet::default(),
-                ));
+                return Arc::new(
+                    brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                        self.imported_code_units.budget(),
+                        HashSet::default(),
+                        std::mem::size_of::<HashSet<CodeUnit>>(),
+                    ),
+                );
             }
             let value = self
                     .imported_code_units
                     .read(&memo_attribution(self), |cache, capture| {
-                        Ok::<_, std::convert::Infallible>(cache.get(file).unwrap_or_else(|| {
+                        Ok::<_, std::convert::Infallible>(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::get_entry(cache, file).unwrap_or_else(|| {
                             let cache_fill =
                                 brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
-                            let entry = Arc::new(capture.build_weighted(|| {
+                            let entry = capture.build_weighted(|| {
                                 let value = {
                                     let scope = AnalyzerQueryScope::new(self);
                                     let token = scope.token();
 
-                                    Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(ruby_effective_imported_code_units(self, token, file)))
+                                    {
+                                        let units = ruby_effective_imported_code_units(self, token, file);
+                                        let bytes = brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(&units) as usize;
+                                        Arc::new(brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(self.imported_code_units.budget(), units, bytes))
+                                    }
                                 };
                                 let bytes = brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(&value) as usize;
                                 (value, bytes)
-                            }));
+                            });
                             if cache_fill.is_complete() {
-                                cache.insert(file.clone(), Arc::clone(&entry));
+                                self.imported_code_units.retain_entry(cache, file.clone(), entry)
+                            } else {
+                                Arc::new(entry)
                             }
-                            entry
                         }))
                     })
                     .expect("import memo build is infallible");
@@ -242,29 +275,46 @@ impl ImportAnalysisProvider for RubyAnalyzer {
     }
 
     fn referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile> {
+        // Ruby loads admit any project file, so without the sources the
+        // importers of every target, Ruby or not, are unknown.
         if !self.canonical_sources_ready() {
+            self.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    format!(
+                        "Ruby source inventory or facts unavailable for importer lookup: {file:?}"
+                    )
+                    .into(),
+                ),
+            );
             return HashSet::default();
         }
         let value = self
             .referencing_files
             .read(&memo_attribution(self), |cache, capture| {
-                Ok::<_, std::convert::Infallible>(cache.get(file).unwrap_or_else(|| {
-                    let cache_fill =
-                        brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
-                    let entry = Arc::new(capture.build_weighted(|| {
-                        let value = {
-                            let referencing = ruby_transitive_referencing_files_of(self, file);
+                Ok::<_, std::convert::Infallible>(
+                    brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache::get_entry(
+                        cache, file,
+                    )
+                    .unwrap_or_else(|| {
+                        let cache_fill =
+                            brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
+                        let entry = capture.build_weighted(|| {
+                            let value = {
+                                let referencing = ruby_transitive_referencing_files_of(self, file);
 
-                            Arc::new(referencing)
-                        };
-                        let bytes = weight_project_file_set(file, &value) as usize;
-                        (value, bytes)
-                    }));
-                    if cache_fill.is_complete() {
-                        cache.insert(file.clone(), Arc::clone(&entry));
-                    }
-                    entry
-                }))
+                                Arc::new(referencing)
+                            };
+                            let bytes = weight_project_file_set(file, &value) as usize;
+                            (value, bytes)
+                        });
+                        if cache_fill.is_complete() {
+                            self.referencing_files
+                                .retain_entry(cache, file.clone(), entry)
+                        } else {
+                            Arc::new(entry)
+                        }
+                    }),
+                )
             })
             .expect("import memo build is infallible");
         (**value).clone()
@@ -304,37 +354,60 @@ impl ImportAnalysisProvider for RubyAnalyzer {
 /// rebuild it wholesale through `Self::from_inner`; this impl is the only place
 /// the crate can reach them.
 impl brokk_bifrost_ruby::graph_support::RubySource for RubyAnalyzer {
+    fn retention_budget(&self) -> &brokk_bifrost_core::retention_budget::RetentionBudget {
+        self.inner.analyzer_store().retention_budget()
+    }
     fn required_file_exists(&self, file: &ProjectFile) -> bool {
-        let exists = file.exists();
-        if !brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
+        use brokk_bifrost_analysis::analyzer::store::workspace_inputs;
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let meta = workspace_inputs::metadata_project(self.inner.project(), file.rel_path());
+        let (admitted, kind) = meta.lookup_literal(file.rel_path());
+        let record_reads = brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
             self.read_ledger_attached()
-        }) {
-            return exists;
-        }
-        if exists {
-            match self.inner.project().read_source_snapshot(file) {
-                Ok(snapshot) => self.record_read(ReadKey::file(
-                    Language::Ruby,
-                    brokk_bifrost_core::path_utils::rel_path_string(file),
-                    snapshot.oid(),
-                    brokk_bifrost_core::gitblob::ParseVariant::Empty,
-                )),
-                Err(error) => {
-                    self.record_query_failure(
-                        brokk_bifrost_analysis::analyzer::store::StoreError::new(format!(
-                            "reading Ruby load candidate {file:?}: {error}"
+        });
+        match (admitted, kind) {
+            (Some(admitted), WorkspacePathKind::File) => {
+                if record_reads {
+                    match meta.read_file_snapshot(&admitted) {
+                        Ok(snapshot) => self.record_read(ReadKey::file(
+                            Language::Ruby,
+                            brokk_bifrost_core::path_utils::rel_path_string(&admitted),
+                            snapshot.oid(),
+                            brokk_bifrost_core::gitblob::ParseVariant::Empty,
                         )),
-                    );
+                        Err(error) => {
+                            self.record_query_failure(
+                                brokk_bifrost_analysis::analyzer::store::StoreError::new(format!(
+                                    "reading Ruby load candidate {file:?}: {error}"
+                                )),
+                            );
+                            self.record_unattributed_read();
+                        }
+                    }
+                }
+                true
+            }
+            (_, WorkspacePathKind::Absent | WorkspacePathKind::Directory) => {
+                if record_reads {
+                    self.record_read(ReadKey::path_absent(
+                        Language::Ruby,
+                        brokk_bifrost_core::path_utils::rel_path_string(file),
+                    ));
+                }
+                false
+            }
+            _ => {
+                self.record_query_failure(
+                    brokk_bifrost_analysis::analyzer::store::StoreError::new(format!(
+                        "probing Ruby load candidate {file:?}: {kind:?}"
+                    )),
+                );
+                if record_reads {
                     self.record_unattributed_read();
                 }
+                false
             }
-        } else {
-            self.record_read(ReadKey::path_absent(
-                Language::Ruby,
-                brokk_bifrost_core::path_utils::rel_path_string(file),
-            ));
         }
-        exists
     }
 
     fn reports_unindexed_load_target(&self, file: &ProjectFile) -> bool {
@@ -367,42 +440,55 @@ impl brokk_bifrost_ruby::graph_support::RubySource for RubyAnalyzer {
         self.inner.canonical_ruby_source_facts(file)
     }
 
-    fn autoload_constant_files(&self) -> Option<Arc<AutoloadConstantFiles>> {
+    fn autoload_constant_files(
+        &self,
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<AutoloadConstantFiles>>> {
+        self.observe_authority_inputs();
         self.autoload_constant_files
             .read(
                 &memo_attribution(self),
-                |(memo, inputs)| {
-                    if let (Some(index), Some(files)) = (memo.get(), inputs.get(&())) {
-                        return Some((Arc::clone(index), files));
-                    }
-                    let (attempt, reads) =
-                        brokk_bifrost_analysis::analyzer::capture_query_reads(self, || {
-                            brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
-                                self,
-                                || build_autoload_constant_files(self),
-                            )
-                        });
-                    let files = self.load_authority_files(&reads);
-                    match attempt {
-                        Ok(Some(index)) => {
-                            let index = Arc::clone(memo.get_or_init(|| Arc::new(index)));
-                            inputs.insert((), Arc::clone(&files));
-                            Some((index, files))
-                        }
-                        Err(Some(index)) => Some((Arc::new(index), files)),
-                        Ok(None) | Err(None) => None,
-                    }
+                |memo| {
+                    let build = || {
+                        let (index, reads) =
+                            brokk_bifrost_analysis::analyzer::capture_query_reads(self, || {
+                                build_autoload_constant_files(self)
+                            });
+                        let index = index?;
+                        let bytes =
+                            brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(
+                                &index,
+                            );
+                        let value = Arc::new(
+                            brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                                self.inner.analyzer_store().retention_budget(),
+                                index,
+                                bytes,
+                            ),
+                        );
+                        Some(RubyWithAuthorityFiles::new(
+                            value,
+                            self.load_authority_files(&reads).to_vec(),
+                        ))
+                    };
+                    brokk_bifrost_analysis::analyzer::common::complete_budgeted_self_charged_cell_pool_while(
+                        self,
+                        memo,
+                        &|| true,
+                        build,
+                        build,
+                    )
                 },
                 |answer| {
                     self.authority_inputs_with(
-                        answer.as_ref().map_or(&[], |entry| entry.1.as_ref()),
+                        answer.as_ref().map_or(&[], |entry| entry.files.as_slice()),
                     )
                 },
             )
-            .map(|entry| entry.0)
+            .map(|entry| Arc::clone(&entry.value))
     }
 
     fn has_zeitwerk_autoload_conventions(&self) -> bool {
+        self.observe_authority_inputs();
         self.zeitwerk_project.read(
             &memo_attribution(self),
             |memo| {
@@ -420,11 +506,16 @@ impl brokk_bifrost_ruby::graph_support::RubySource for RubyAnalyzer {
                                 gemfile_lock_declares_zeitwerk_autoloading as fn(&str) -> bool,
                             ),
                         ] {
-                            let file = ProjectFile::new(self.project().root().to_path_buf(), path);
-                            match self.project().read_source(&file) {
-                                Ok(source) if matches(&source) => return true,
+                            use brokk_bifrost_analysis::analyzer::store::workspace_inputs;
+                            let rel = std::path::Path::new(path);
+                            let meta = workspace_inputs::metadata_project(self.project(), rel);
+                            let source = workspace_inputs::lookup_optional_metadata_rel(meta, rel)
+                                .and_then(|file| {
+                                    file.map(|file| meta.read_source(&file)).transpose()
+                                });
+                            match source {
+                                Ok(Some(source)) if matches(&source) => return true,
                                 Ok(_) => {}
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                                 Err(error) => self.record_query_failure(
                                     brokk_bifrost_analysis::analyzer::store::StoreError::new(
                                         format!("Ruby Zeitwerk {path} IO: {error}"),
@@ -440,15 +531,20 @@ impl brokk_bifrost_ruby::graph_support::RubySource for RubyAnalyzer {
         )
     }
 
-    fn zeitwerk_autoload_files(&self) -> std::sync::Arc<HashSet<ProjectFile>> {
+    fn zeitwerk_autoload_files(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>> {
         RubyAnalyzer::zeitwerk_autoload_files(self)
     }
 
-    fn zeitwerk_consumer_files(&self) -> std::sync::Arc<HashSet<ProjectFile>> {
+    fn zeitwerk_consumer_files(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>> {
+        self.observe_authority_inputs();
         self.zeitwerk_consumer_files.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
                     || self.zeitwerk_files(),
@@ -458,11 +554,14 @@ impl brokk_bifrost_ruby::graph_support::RubySource for RubyAnalyzer {
         )
     }
 
-    fn zeitwerk_autoload_code_units(&self) -> std::sync::Arc<HashSet<CodeUnit>> {
+    fn zeitwerk_autoload_code_units(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
+        self.observe_authority_inputs();
         self.zeitwerk_autoload_code_units.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
                     || build_zeitwerk_autoload_code_units(self),
@@ -472,22 +571,36 @@ impl brokk_bifrost_ruby::graph_support::RubySource for RubyAnalyzer {
         )
     }
 
-    fn reverse_import_index(&self) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    fn reverse_import_index(
+        &self,
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    > {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
         self.build_reverse_import_index(token)
     }
 
-    fn mixin_relations(&self) -> std::sync::Arc<Vec<TypeRelation>> {
+    fn mixin_relations(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<TypeRelation>>> {
         RubyAnalyzer::mixin_relations(self)
     }
 
-    fn semantic_facts(&self) -> std::sync::Arc<RubySemanticFacts> {
+    fn semantic_facts(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<RubySemanticFacts>> {
         RubyAnalyzer::semantic_facts(self)
     }
 
-    fn types_by_identifier(&self) -> std::sync::Arc<HashMap<String, Vec<CodeUnit>>> {
-        RubyAnalyzer::types_by_identifier(self)
+    fn constants_by_identifier(
+        &self,
+    ) -> std::sync::Arc<
+        brokk_bifrost_core::retention_budget::Accounted<HashMap<String, Vec<CodeUnit>>>,
+    > {
+        RubyAnalyzer::constants_by_identifier(self)
     }
 
     fn method_dispatch_mode(&self, unit: &CodeUnit) -> RubyMethodDispatchMode {

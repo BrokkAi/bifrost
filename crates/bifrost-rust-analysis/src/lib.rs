@@ -80,17 +80,51 @@ pub mod test_support;
 #[cfg(test)]
 #[global_allocator]
 static HEAP_PIN_ALLOCATOR:
-    brokk_bifrost_analysis::analyzer::store::resolution_operation::heap_pin::HeapPinAllocator =
-    brokk_bifrost_analysis::analyzer::store::resolution_operation::heap_pin::HeapPinAllocator;
+    brokk_bifrost_store::analyzer::store::resolution_operation::heap_pin::HeapPinAllocator =
+    brokk_bifrost_store::analyzer::store::resolution_operation::heap_pin::HeapPinAllocator;
 
 #[cfg(test)]
 #[unsafe(no_mangle)]
 fn __brokk_bifrost_store_language_supports_v1()
--> &'static brokk_bifrost_analysis::analyzer::store::StoreLanguageTable {
-    static TABLE: std::sync::OnceLock<brokk_bifrost_analysis::analyzer::store::StoreLanguageTable> =
+-> &'static brokk_bifrost_store::analyzer::store::StoreLanguageTable {
+    static TABLE: std::sync::OnceLock<brokk_bifrost_store::analyzer::store::StoreLanguageTable> =
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| __brokk_bifrost_language_supports_v1().store_supports())
 }
 
 #[cfg(test)]
+/// Serializes unit tests in this crate that assert exact request-memo hit counts
+/// (keyed by process-global `analyzer_input_epoch()`) against tests that advance
+/// `analyzer_input_epoch()` directly or by replacing/invalidating an analyzer's
+/// active semantic model snapshot, preventing in-process flakes under `cargo test --lib`.
+pub(crate) static ANALYZER_INPUT_EPOCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod registration_tests;
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_solver_language_hooks_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<
+    &'static dyn brokk_bifrost_resolution::resolution::solver_language_hooks::SolverLanguageHooks,
+> {
+    let _ = language;
+    None
+}
+
+// Only the standalone unit-test executable supplies this partial registry.
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_language_knowledge_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<&'static dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge> {
+    use brokk_bifrost_core::analyzer::Language;
+    match language {
+        Language::Rust => Some(&brokk_bifrost_rust::RustKnowledge),
+        Language::None => None,
+        other => panic!(
+            "standalone test registry for brokk-bifrost-rust-analysis does not register language knowledge for {other:?}"
+        ),
+    }
+}

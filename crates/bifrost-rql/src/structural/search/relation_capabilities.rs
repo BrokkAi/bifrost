@@ -117,6 +117,7 @@ pub(super) fn needs_file_inventory(plan: &CodeQueryPlan) -> bool {
                 QueryStep::StatementFacts(_)
                     | QueryStep::AssignmentRelations(_)
                     | QueryStep::BranchRelations(_)
+                    | QueryStep::DirectivesOf
                     | QueryStep::FailureHandlerState
                     | QueryStep::NilnessOperations
                     | QueryStep::SwitchCoverage
@@ -185,6 +186,21 @@ fn preflight_plan(
                                 format!("branch relation `{}`", relation.label()),
                             );
                         }
+                    }
+                }
+            }
+            QueryStep::DirectivesOf => {
+                for dialect in &dialects {
+                    if !matches!(
+                        dialect.language(),
+                        Language::JavaScript | Language::TypeScript
+                    ) {
+                        report_unsupported(
+                            &mut reported,
+                            &mut diagnostics,
+                            dialect.language(),
+                            "directive prologue".to_owned(),
+                        );
                     }
                 }
             }
@@ -277,6 +293,7 @@ fn report_unsupported(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -286,7 +303,7 @@ fn report_unsupported(
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language: language.config_label(),
-        message: format!(
+        message: brokk_bifrost_core::bounded_prose!(
             "{} adapter does not produce {relation} for the selected source scope (unsupported_relation)",
             language.config_label()
         ),
@@ -340,6 +357,11 @@ fn source_dialects(
         }
         CodeQueryPlanSource::RequireBoth(requirement) => {
             source_dialects(&requirement.code.source, files)
+        }
+        CodeQueryPlanSource::Join(join) => {
+            let mut dialects = source_dialects(&join.left.source, files);
+            dialects.extend(source_dialects(&join.right.source, files));
+            dialects
         }
         CodeQueryPlanSource::DependencyEvidence(_) | CodeQueryPlanSource::ConfigurationFacts(_) => {
             BTreeSet::new()

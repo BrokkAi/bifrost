@@ -7,6 +7,7 @@
 //! Gradle's Groovy DSL has no grammar in Bifrost, so `build.gradle` and
 //! `settings.gradle` are not read here.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use brokk_bifrost_analysis::analyzer::topology::DependencyScope;
@@ -504,11 +505,24 @@ fn catalog_accessor(
 #[derive(Debug, Default)]
 pub(crate) struct SbtBuild {
     pub(crate) scala_version: Option<(String, Range<usize>)>,
+    /// Every resolved Scala version, including project settings.
+    pub(crate) scala_versions: Vec<(String, SbtScalaScope)>,
+    pub(crate) scala_version_unknown: bool,
+    pub(crate) cross_scala_versions: bool,
+    pub(crate) unrecognized_project: bool,
+    pub(crate) unresolved_settings: bool,
     /// Explicit `lazy val x = project...` definitions, in source order.
     pub(crate) projects: Vec<SbtProject>,
     /// Settings written at the top level, which apply to the root project.
     pub(crate) root: SbtProject,
     pub(crate) unread: Vec<Unread>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SbtScalaScope {
+    ThisBuild,
+    Root,
+    Project,
 }
 
 #[derive(Debug, Default)]
@@ -517,6 +531,8 @@ pub(crate) struct SbtProject {
     pub(crate) id: String,
     /// The base directory relative to the build, as `file(...)` names it.
     pub(crate) directory: String,
+    /// This project's settings contain a resolved, project-scoped Scala version.
+    pub(crate) has_scala_version: bool,
     /// Ids of `dependsOn` projects with the scope their configuration maps
     /// to.
     pub(crate) depends_on: Vec<(String, DependencyScope)>,
@@ -547,11 +563,26 @@ fn scala_plain_string<'source>(node: Node<'_>, source: &'source str) -> Option<&
     raw.strip_prefix('"')?.strip_suffix('"')
 }
 
+fn scala_dependency_matches(group: &str, artifact: &str) -> bool {
+    matches!(group, "org.scala-lang" | "*")
+        && matches!(
+            artifact,
+            "scala-library" | "scala-reflect" | "scala-compiler" | "*"
+        )
+}
+
 struct SbtReader<'source> {
     source: &'source str,
     /// Top-level `val x = "literal"` definitions, for `% akkaVersion`.
     strings: Vec<(&'source str, &'source str)>,
     unread: Vec<Unread>,
+    scala_versions: Vec<(String, SbtScalaScope)>,
+    consumed_scala_keys: BTreeSet<(usize, usize)>,
+    consumed_dependency_keys: BTreeSet<(usize, usize)>,
+    consumed_projects: BTreeSet<(usize, usize)>,
+    scala_version_unknown: bool,
+    cross_scala_versions: bool,
+    unresolved_settings: bool,
 }
 
 impl SbtReader<'_> {
@@ -663,12 +694,87 @@ impl SbtReader<'_> {
         })
     }
 
+    /// Audit dependency changes that could replace or exclude the Scala library.
+    fn scala_dependency_setting_unknown(&self, node: Node<'_>) -> bool {
+        if node.kind() != "infix_expression" {
+            return false;
+        }
+        let (Some(left), Some(operator), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("operator"),
+            node.child_by_field_name("right"),
+        ) else {
+            return false;
+        };
+        let key = if left.kind() == "identifier" {
+            Some(left)
+        } else if left.kind() == "infix_expression" {
+            left.child_by_field_name("right")
+                .filter(|key| key.kind() == "identifier")
+        } else {
+            None
+        };
+        let Some(key) = key else {
+            return false;
+        };
+        let key = text(key, self.source);
+        if !matches!(
+            key,
+            "dependencyOverrides" | "libraryDependencies" | "excludeDependencies"
+        ) {
+            return false;
+        }
+        let entries = match text(operator, self.source) {
+            "+=" => Some(vec![right]),
+            "++=" | ":="
+                if right.kind() == "call_expression"
+                    && right.child_by_field_name("function").is_some_and(|f| {
+                        f.kind() == "identifier" && text(f, self.source) == "Seq"
+                    }) =>
+            {
+                right.child_by_field_name("arguments").map(named_children)
+            }
+            _ => None,
+        };
+        let Some(entries) = entries else {
+            return matches!(key, "dependencyOverrides" | "excludeDependencies");
+        };
+        entries.into_iter().any(|entry| {
+            if let Ok(dependency) = self.dependency(entry) {
+                return scala_dependency_matches(&dependency.group, &dependency.artifact);
+            }
+            // The coordinate can name Scala even when its revision is unknown.
+            let (operands, operators) = self.infix_chain(entry);
+            if operators.first().is_some_and(|op| op == "%" || op == "%%")
+                && let [group, artifact, ..] = operands.as_slice()
+                && let (Some(group), Some(artifact)) = (self.string(*group), self.string(*artifact))
+                && scala_dependency_matches(&group, &artifact)
+            {
+                return true;
+            }
+            // ExclusionRule names an organization and artifact without a version.
+            if key == "excludeDependencies"
+                && entry.kind() == "call_expression"
+                && entry.child_by_field_name("function").is_some_and(|f| {
+                    f.kind() == "identifier" && text(f, self.source) == "ExclusionRule"
+                })
+                && let Some(args) = entry.child_by_field_name("arguments")
+                && let [group, artifact] = named_children(args).as_slice()
+                && let (Some(group), Some(artifact)) = (self.string(*group), self.string(*artifact))
+            {
+                return scala_dependency_matches(&group, &artifact);
+            }
+            matches!(key, "dependencyOverrides" | "excludeDependencies")
+        })
+    }
+
     /// One setting expression applied to `project`.
     fn setting(
         &mut self,
         node: Node<'_>,
         project: &mut SbtProject,
         scala_version: &mut Option<(String, Range<usize>)>,
+        context: SbtScalaScope,
     ) {
         let (Some(left), Some(operator), Some(right)) = (
             node.child_by_field_name("left"),
@@ -681,22 +787,49 @@ impl SbtReader<'_> {
             return;
         }
         // `ThisBuild / key` scopes a key to the whole build.
-        let key = match left.kind() {
-            "identifier" => text(left, self.source),
+        let key_node = match left.kind() {
+            "identifier" => left,
             "infix_expression" => match left.child_by_field_name("right") {
-                Some(key) if key.kind() == "identifier" => text(key, self.source),
+                Some(key) if key.kind() == "identifier" => key,
                 _ => return,
             },
             _ => return,
         };
-        match (key, text(operator, self.source)) {
+        let scope = if left.kind() == "identifier" {
+            Some(context)
+        } else if left.child_by_field_name("left").is_some_and(|node| {
+            node.kind() == "identifier" && text(node, self.source) == "ThisBuild"
+        }) && left
+            .child_by_field_name("operator")
+            .is_some_and(|node| text(node, self.source) == "/")
+        {
+            Some(SbtScalaScope::ThisBuild)
+        } else {
+            None
+        };
+        if text(key_node, self.source) == "libraryDependencies" {
+            self.consumed_dependency_keys
+                .insert((key_node.start_byte(), key_node.end_byte()));
+        }
+        match (text(key_node, self.source), text(operator, self.source)) {
             ("scalaVersion", ":=") => match self.string(right) {
-                Some(version) => *scala_version = Some((version, right.byte_range())),
-                None => self.unread.push((
-                    node.byte_range(),
-                    "scalaVersion is not a literal".to_owned(),
-                )),
+                Some(version) => {
+                    if let Some(scope) = scope {
+                        self.consumed_scala_keys
+                            .insert((key_node.start_byte(), key_node.end_byte()));
+                        self.scala_versions.push((version.clone(), scope));
+                    }
+                    *scala_version = Some((version, right.byte_range()));
+                }
+                None => {
+                    self.scala_version_unknown = true;
+                    self.unread.push((
+                        node.byte_range(),
+                        "scalaVersion is not a literal".to_owned(),
+                    ));
+                }
             },
+            ("crossScalaVersions", _) => self.cross_scala_versions = true,
             ("libraryDependencies", "+=") => match self.dependency(right) {
                 Ok(dependency) => project.dependencies.push(dependency),
                 Err(reason) => self.unread.push((right.byte_range(), reason)),
@@ -744,6 +877,7 @@ impl SbtReader<'_> {
     ) -> Option<SbtProject> {
         let mut calls = Vec::new();
         let mut node = value;
+        let project_node;
         let mut base = loop {
             match node.kind() {
                 "call_expression" => {
@@ -765,9 +899,13 @@ impl SbtReader<'_> {
                     if text(left, self.source) != "project" || text(operator, self.source) != "in" {
                         return None;
                     }
+                    project_node = left;
                     break node.child_by_field_name("right");
                 }
-                "identifier" if text(node, self.source) == "project" => break None,
+                "identifier" if text(node, self.source) == "project" => {
+                    project_node = node;
+                    break None;
+                }
                 _ => return None,
             }
         };
@@ -776,13 +914,14 @@ impl SbtReader<'_> {
             directory: id.to_owned(),
             ..SbtProject::default()
         };
+        let first_version = self.scala_versions.len();
         for (method, arguments) in calls.into_iter().rev() {
             let arguments = named_children(arguments);
             match method {
                 "in" => base = arguments.first().copied(),
                 "settings" => {
                     for setting in arguments {
-                        self.setting(setting, &mut project, scala_version);
+                        self.setting(setting, &mut project, scala_version, SbtScalaScope::Project);
                     }
                 }
                 "dependsOn" => {
@@ -815,9 +954,13 @@ impl SbtReader<'_> {
                             .push((text(target, self.source).to_owned(), scope));
                     }
                 }
-                _ => {}
+                "aggregate" | "enablePlugins" | "disablePlugins" => {}
+                _ => self.unresolved_settings = true,
             }
         }
+        project.has_scala_version = self.scala_versions[first_version..]
+            .iter()
+            .any(|(_, scope)| *scope == SbtScalaScope::Project);
         if let Some(base) = base {
             let directory = (base.kind() == "call_expression"
                 && base
@@ -840,6 +983,8 @@ impl SbtReader<'_> {
                 }
             }
         }
+        self.consumed_projects
+            .insert((project_node.start_byte(), project_node.end_byte()));
         Some(project)
     }
 }
@@ -851,6 +996,13 @@ pub(crate) fn read_sbt_build(source: &str) -> Option<SbtBuild> {
         source,
         strings: Vec::new(),
         unread: Vec::new(),
+        scala_versions: Vec::new(),
+        consumed_scala_keys: BTreeSet::new(),
+        consumed_dependency_keys: BTreeSet::new(),
+        consumed_projects: BTreeSet::new(),
+        scala_version_unknown: false,
+        cross_scala_versions: false,
+        unresolved_settings: false,
     };
     for statement in &statements {
         if statement.kind() == "val_definition"
@@ -871,6 +1023,17 @@ pub(crate) fn read_sbt_build(source: &str) -> Option<SbtBuild> {
         },
         ..SbtBuild::default()
     };
+    let bindings = statements
+        .iter()
+        .filter_map(|statement| {
+            if statement.kind() != "val_definition" {
+                return None;
+            }
+            let pattern = statement.child_by_field_name("pattern")?;
+            let value = statement.child_by_field_name("value")?;
+            (pattern.kind() == "identifier").then(|| (text(pattern, source), value))
+        })
+        .collect::<Vec<_>>();
     for statement in statements {
         match statement.kind() {
             "val_definition" => {
@@ -890,11 +1053,163 @@ pub(crate) fn read_sbt_build(source: &str) -> Option<SbtBuild> {
                 }
             }
             "infix_expression" => {
-                reader.setting(statement, &mut build.root, &mut build.scala_version);
+                let key = statement.child_by_field_name("left");
+                let is_key = key.is_some_and(|key| {
+                    key.kind() == "identifier"
+                        || (key.kind() == "infix_expression"
+                            && key
+                                .child_by_field_name("right")
+                                .is_some_and(|right| right.kind() == "identifier"))
+                });
+                if !is_key {
+                    build.unresolved_settings = true;
+                }
+                reader.setting(
+                    statement,
+                    &mut build.root,
+                    &mut build.scala_version,
+                    SbtScalaScope::Root,
+                );
             }
-            _ => {}
+            "import_declaration" | "comment" | "line_comment" | "block_comment" => {}
+            _ => build.unresolved_settings = true,
         }
     }
+    // A setting can be hidden inside a shared Seq, an unevaluated expression,
+    // or a method call. Only settings consumed above as literals or resolved
+    // top-level literal vals establish a version; every other occurrence keeps
+    // the claim unknown.
+    let mut stack = vec![tree.root_node()];
+    let mut settings_args = Vec::new();
+    while let Some(node) = stack.pop() {
+        if reader.scala_dependency_setting_unknown(node) {
+            reader.scala_version_unknown = true;
+        }
+        if node.kind() == "infix_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| matches!(text(op, source), ":=" | "+=" | "++=" | "-=" | "~="))
+            && let Some(left) = node.child_by_field_name("left")
+        {
+            let key = if left.kind() == "identifier" {
+                Some(left)
+            } else if left.kind() == "infix_expression" {
+                left.child_by_field_name("right")
+                    .filter(|key| key.kind() == "identifier")
+            } else {
+                None
+            };
+            if key.is_some_and(|key| {
+                text(key, source) == "libraryDependencies"
+                    && !reader
+                        .consumed_dependency_keys
+                        .contains(&(key.start_byte(), key.end_byte()))
+            }) {
+                build.unresolved_settings = true;
+            }
+        }
+        if node.kind() == "call_expression"
+            && let (Some(function), Some(arguments)) = (
+                node.child_by_field_name("function"),
+                node.child_by_field_name("arguments"),
+            )
+        {
+            let is_settings = match function.kind() {
+                "identifier" => matches!(text(function, source), "settings" | "inThisBuild"),
+                "field_expression" => function
+                    .child_by_field_name("field")
+                    .is_some_and(|field| text(field, source) == "settings"),
+                "call_expression" => {
+                    function
+                        .child_by_field_name("function")
+                        .is_some_and(|inner| {
+                            inner.kind() == "identifier" && text(inner, source) == "inConfig"
+                        })
+                }
+                _ => false,
+            };
+            if is_settings {
+                settings_args.extend(named_children(arguments));
+            }
+        }
+        if node.kind() == "identifier" {
+            match text(node, source) {
+                "scalaVersion"
+                    if !reader
+                        .consumed_scala_keys
+                        .contains(&(node.start_byte(), node.end_byte())) =>
+                {
+                    reader.scala_version_unknown = true
+                }
+                "crossScalaVersions" | "projectMatrix" | "crossProject" | "jvmPlatform"
+                | "jsPlatform" | "nativePlatform" | "scalaVersions" => {
+                    reader.cross_scala_versions = true;
+                    reader.scala_version_unknown = true;
+                }
+                "project"
+                    if !reader
+                        .consumed_projects
+                        .contains(&(node.start_byte(), node.end_byte())) =>
+                {
+                    build.unrecognized_project = true;
+                }
+                "Project" => build.unrecognized_project = true,
+                "autoScalaLibrary"
+                | "managedScalaInstance"
+                | "scalaInstance"
+                | "scalaHome"
+                | "scalaOrganization" => reader.scala_version_unknown = true,
+                _ => {}
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    // Resolve only same-file settings values and literal Seq elements. The AST
+    // selects each expression; no source text is scanned for settings.
+    let mut visited = BTreeSet::new();
+    while let Some(arg) = settings_args.pop() {
+        match arg.kind() {
+            "identifier" => {
+                if let Some((_, value)) = bindings
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| *name == text(arg, source))
+                {
+                    if !visited.insert((value.start_byte(), value.end_byte())) {
+                        continue;
+                    }
+                    if value.kind() == "call_expression"
+                        && value
+                            .child_by_field_name("function")
+                            .is_some_and(|f| f.kind() == "identifier" && text(f, source) == "Seq")
+                        && let Some(args) = value.child_by_field_name("arguments")
+                    {
+                        settings_args.extend(named_children(args));
+                    } else {
+                        settings_args.push(*value);
+                    }
+                } else {
+                    build.unresolved_settings = true;
+                }
+            }
+            "infix_expression"
+                if arg.child_by_field_name("operator").is_some_and(|op| {
+                    matches!(text(op, source), ":=" | "+=" | "++=" | "-=" | "~=")
+                }) && arg.child_by_field_name("left").is_some_and(|left| {
+                    left.kind() == "identifier"
+                        || (left.kind() == "infix_expression"
+                            && left
+                                .child_by_field_name("right")
+                                .is_some_and(|right| right.kind() == "identifier"))
+                }) => {}
+            _ => build.unresolved_settings = true,
+        }
+    }
+    build.unresolved_settings |= reader.unresolved_settings;
+    build.scala_versions = reader.scala_versions;
+    build.scala_version_unknown = reader.scala_version_unknown;
+    build.cross_scala_versions = reader.cross_scala_versions;
     build.unread = reader.unread;
     Some(build)
 }

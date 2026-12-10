@@ -6,15 +6,13 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_jvm_analysis::analyzer::kotlin::adapter::KotlinAdapter;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
     use brokk_bifrost_analysis::analyzer::structural::facts::FileFacts;
-
-    use brokk_bifrost_analysis::analyzer::structural::facts::STRUCTURAL_FACTS_VERSION;
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_core::analyzer::structural::code::VocabularyCode;
@@ -38,7 +36,7 @@ mod jvm_extraction_tests {
                 .is_none()
         );
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("open store");
         let mut missing_links = state.clone();
         missing_links.source_declaration_metadata.clear();
         assert!(
@@ -77,25 +75,20 @@ mod jvm_extraction_tests {
         )?;
         assert_eq!(expected, expected_metadata_links);
         assert_eq!(actual, expected);
-        for mutation in [
-            "DELETE FROM source_declaration_metadata_bridges",
-            "UPDATE source_declaration_metadata_bridges SET metadata_ordinal = metadata_ordinal + 1",
-            "INSERT INTO source_declaration_metadata_bridges SELECT * FROM source_declaration_metadata_bridges",
-            "UPDATE source_fact_manifests SET metadata_bridge_count = 0",
-        ] {
-            assert!(conn.execute(mutation, []).is_err(), "sealed mutation: {mutation}");
-        }
+        assert!(conn.execute("UPDATE source_fact_manifests SET metadata_bridge_count = 0", []).is_err());
         // Simulate damaged storage independently of the declared count. Readers
         // must reject the publication even though visibility is not requested.
-        conn.execute_batch("DROP TRIGGER source_declaration_metadata_bridges_no_delete_after_seal;
-            DELETE FROM source_declaration_metadata_bridges;")?;
+        conn.execute_batch("DELETE FROM source_declaration_metadata_bridges;")?;
         assert_eq!(conn.query_row("SELECT MAX(metadata_available) FROM unit_signature_metadata_values", [], |row| row.get::<_, i64>(0))?, 0);
         conn.execute_batch("DROP TRIGGER source_fact_manifests_no_reopen;
             UPDATE source_fact_manifests SET publication_state = 'building';")?;
-        assert!(conn.execute("UPDATE source_fact_manifests SET publication_state = 'complete'", []).is_err());
+        let blob_id: i64 = conn.query_row("SELECT blob_id FROM source_fact_manifests", [], |row| row.get(0))?;
+        let error = brokk_bifrost_core::cache_db::seal_validation::validate_source_fact_seal(conn, blob_id).unwrap_err();
+        assert_eq!(error.kind(), brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt);
+        assert!(error.to_string().contains("source metadata bridge coverage is incomplete"), "{error}");
         conn.execute("DELETE FROM blobs", [])?;
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM source_declaration_metadata_bridges", [], |row| row.get::<_, i64>(0))?, 0);
-        Ok::<(), brokk_bifrost_analysis::analyzer::store::StoreError>(())
+        Ok::<(), brokk_bifrost_store::analyzer::store::StoreError>(())
     }).unwrap();
         store
             .write_parsed_blob(
@@ -109,7 +102,12 @@ mod jvm_extraction_tests {
                 .hydrate_file_state(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "kotlin"),
                     &KotlinAdapter,
-                    &file
+                    &file,
+                    String::from_utf8(
+                        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
+                            .unwrap()
+                    )
+                    .unwrap()
                 )
                 .unwrap()
                 .unwrap()
@@ -128,7 +126,7 @@ mod jvm_extraction_tests {
                         .get::<_, i64>(0))?,
                     0
                 );
-                Ok::<(), brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                Ok::<(), brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .unwrap();
     }
@@ -190,7 +188,7 @@ mod jvm_extraction_tests {
         );
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("canonical-kotlin.db");
-        let store = AnalyzerStore::open_persistent(&path).expect("open store");
+        let store = ConcreteAnalyzerStore::open_persistent(&path).expect("open store");
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "kotlin"),
@@ -199,14 +197,13 @@ mod jvm_extraction_tests {
             )
             .expect("publish Kotlin");
         drop(store);
-        let store = AnalyzerStore::open_persistent(&path).expect("reopen store");
+        let store = ConcreteAnalyzerStore::open_persistent(&path).expect("reopen store");
         let generation = store.current_generation("kotlin").expect("generation");
         assert_eq!(
             store
                 .load_structural_facts_rows(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "kotlin"),
                     generation,
-                    STRUCTURAL_FACTS_VERSION
                 )
                 .expect("canonical structural read"),
             Some(expected)
@@ -216,6 +213,10 @@ mod jvm_extraction_tests {
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "kotlin"),
                 &KotlinAdapter,
                 &file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap(),
             )
             .expect("hydrate Kotlin")
             .expect("published Kotlin state");
@@ -308,7 +309,7 @@ mod jvm_extraction_tests {
         );
 
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("open store");
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "kotlin"),
@@ -321,7 +322,6 @@ mod jvm_extraction_tests {
             .load_structural_facts_rows(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "kotlin"),
                 generation,
-                STRUCTURAL_FACTS_VERSION,
             )
             .expect("canonical structural read")
             .expect("published structural rows");

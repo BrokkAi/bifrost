@@ -564,12 +564,21 @@ fn naming_weight(bytes: usize) -> u32 {
 /// Immutable manifest authority for one naming generation. Missing paths are
 /// absent even when a later disk edit creates them.
 pub trait RustManifestSource: Send + Sync {
+    fn observed_unavailable(&self) -> bool {
+        false
+    }
+    fn selected_failure_counter(
+        &self,
+    ) -> Option<&brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter> {
+        None
+    }
+    fn fill(&self) -> Option<Box<dyn RustManifestSource + '_>> {
+        None
+    }
     fn retained_bytes(&self) -> usize {
         0
     }
-    fn lists_path(&self, file: &ProjectFile) -> bool {
-        file.root().join(file.rel_path()).is_file()
-    }
+    fn lists_path(&self, file: &ProjectFile) -> bool;
     fn bytes(&self, file: &ProjectFile) -> std::io::Result<Option<Vec<u8>>>;
 }
 
@@ -577,8 +586,26 @@ impl<F> RustManifestSource for F
 where
     F: Fn(&ProjectFile) -> std::io::Result<Option<Vec<u8>>> + Send + Sync,
 {
+    fn lists_path(&self, file: &ProjectFile) -> bool {
+        self(file).is_ok_and(|bytes| bytes.is_some())
+    }
     fn bytes(&self, file: &ProjectFile) -> std::io::Result<Option<Vec<u8>>> {
         self(file)
+    }
+}
+
+// Standalone APIs have no Project authority and deliberately use live disk.
+struct LiveDiskManifestSource;
+impl RustManifestSource for LiveDiskManifestSource {
+    fn lists_path(&self, file: &ProjectFile) -> bool {
+        file.root().join(file.rel_path()).is_file()
+    }
+    fn bytes(&self, file: &ProjectFile) -> std::io::Result<Option<Vec<u8>>> {
+        match std::fs::read(file.root().join(file.rel_path())) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -596,16 +623,7 @@ impl RustCrateNamingCaches {
     /// project that is not store-backed would. An analyzer generation binds
     /// its own source through `for_source` and never uses this reader.
     pub fn new(budget: &RetentionBudget) -> Self {
-        Self::with_source(
-            budget,
-            Arc::new(
-                |file: &ProjectFile| match std::fs::read(file.root().join(file.rel_path())) {
-                    Ok(bytes) => Ok(Some(bytes)),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(error) => Err(error),
-                },
-            ),
-        )
+        Self::with_source(budget, Arc::new(LiveDiskManifestSource))
     }
 
     pub fn for_source(&self, source: Arc<dyn RustManifestSource>) -> Self {
@@ -686,22 +704,34 @@ pub(super) fn rust_crate_paths_with(
     if let Some(cached) = caches.crate_paths.get_optional(file) {
         return cached;
     }
-    let paths = derive_crate_paths_with(caches, file);
+    let guard = caches
+        .source
+        .selected_failure_counter()
+        .map(|counter| counter.begin());
+    let view = caches.source.fill();
+    let source = view.as_deref().unwrap_or(caches.source.as_ref());
+    let paths = derive_crate_paths_with(caches, file, source);
+    if source.observed_unavailable() || guard.as_ref().is_some_and(|guard| !guard.clean()) {
+        return paths.map(|value| Arc::new(Accounted::uncharged(value)));
+    }
     caches.crate_paths.keep_optional(file.clone(), paths)
 }
 
 fn derive_crate_paths_with(
     caches: &RustCrateNamingCaches,
     file: &ProjectFile,
+    source: &dyn RustManifestSource,
 ) -> Option<CratePaths> {
-    let nearest = nearest_crate_with(caches, file)?;
+    let nearest = nearest_crate_entry_using(caches, file, source)
+        .nearest
+        .clone()?;
     let relative = file.rel_path().strip_prefix(&nearest.directory).ok()?;
     Some(classify_with_target_probe(
         relative,
         nearest.crate_name.clone(),
         &nearest.library_path,
         |kind, target| {
-            caches.source.lists_path(&ProjectFile::new(
+            source.lists_path(&ProjectFile::new(
                 file.root(),
                 nearest.directory.join(kind).join(target).join("main.rs"),
             ))
@@ -754,12 +784,26 @@ fn nearest_crate_entry_with(
     caches: &RustCrateNamingCaches,
     file: &ProjectFile,
 ) -> Arc<Accounted<NearestCrateEntry>> {
+    let view = caches.source.fill();
+    let source = view.as_deref().unwrap_or(caches.source.as_ref());
+    nearest_crate_entry_using(caches, file, source)
+}
+
+fn nearest_crate_entry_using(
+    caches: &RustCrateNamingCaches,
+    file: &ProjectFile,
+    source: &dyn RustManifestSource,
+) -> Arc<Accounted<NearestCrateEntry>> {
     let root = file.root();
     let start = file.rel_path().parent().unwrap_or_else(|| Path::new(""));
     let key = |directory: &Path| (root.to_path_buf(), directory.to_path_buf());
     if let Some(entry) = caches.nearest_crate.get(&key(start)) {
         return entry;
     }
+    let guard = caches
+        .source
+        .selected_failure_counter()
+        .map(|counter| counter.begin());
     let mut walked = Vec::new();
     let mut inputs = Vec::new();
     let mut directory = Some(start);
@@ -778,7 +822,7 @@ fn nearest_crate_entry_with(
         record_manifest_probe(root);
         let path = relative.join("Cargo.toml");
         let rel_path = brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path);
-        match caches.source.bytes(&ProjectFile::new(root, &path)) {
+        match source.bytes(&ProjectFile::new(root, &path)) {
             Ok(Some(source)) => {
                 let blob = git2::Oid::hash_object(git2::ObjectType::Blob, &source)
                     .expect("hashing captured manifest");
@@ -813,6 +857,13 @@ fn nearest_crate_entry_with(
         directory = relative.parent();
     };
     let inputs: Arc<[IdentityWalkInput]> = inputs.into();
+    if source.observed_unavailable() || guard.as_ref().is_some_and(|guard| !guard.clean()) {
+        return Arc::new(Accounted::uncharged(NearestCrateEntry {
+            nearest,
+            inputs,
+            offset: 0,
+        }));
+    }
     let mut result = None;
     for (directory, offset) in walked.into_iter().rev() {
         result = Some(caches.nearest_crate.keep(

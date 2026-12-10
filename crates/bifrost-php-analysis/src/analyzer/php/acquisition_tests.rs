@@ -11,7 +11,7 @@ mod php_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogOptions;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::CatalogOptions;
     use semver::Version;
     /// The PHP twin declared under #2374. It reaches the same route: an
     /// artifact-less toolchain coordinate that only an installed pack can
@@ -26,8 +26,8 @@ mod php_extraction_tests {
 
     #[test]
     fn declared_php_runtime_dependency_reaches_the_hook() {
-        let fixture = HookFixture::install(HookBehavior::RecordOnly);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let fixture = HookFixture::install(HookBehavior::RecordOnly, &catalog);
 
         let outcome = prepare(&catalog, declared_php_dependency());
 

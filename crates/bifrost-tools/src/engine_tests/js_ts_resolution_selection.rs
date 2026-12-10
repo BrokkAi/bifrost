@@ -16,7 +16,8 @@ mod js_ts_selection_tests {
             shared_blob: bool,
         ) -> support::SelectionFixture {
             support::SelectionFixture::with_blob_writer(
-                brokk_bifrost_analysis::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+                brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::open_ephemeral()
+                    .unwrap(),
                 mount_count,
                 storage_language,
                 semantic_language,
@@ -31,7 +32,7 @@ mod js_ts_selection_tests {
                         );
                         store
                             .write_parsed_blob_at_generation(
-                                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                                     git2::Oid::from_str(oid).unwrap(),
                                     storage_language,
@@ -51,7 +52,7 @@ mod js_ts_selection_tests {
                         );
                         store
                             .write_parsed_blob_at_generation(
-                                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                                     git2::Oid::from_str(oid).unwrap(),
                                     storage_language,

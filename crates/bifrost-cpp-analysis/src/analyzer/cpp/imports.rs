@@ -3,7 +3,7 @@
 //! `#include` parsing, the workspace-wide [`IncludeTargetIndex`] and every
 //! target-resolution rule moved to [`brokk_bifrost_cpp::imports`]; what stays
 //! here is the two provider impls the analyzer satisfies and the memo cells
-//! (`OnceLock`, `PoolSafeMemo`) whose contents those functions produce.
+//! whose contents those functions produce.
 //!
 //! Every resolution point here reads the AST-owned `CppIncludeFact` paths. The
 //! quoted bit is retained for rendered relevance results, while target lookup
@@ -27,12 +27,34 @@ use crate::analyzer::cpp::*;
 use brokk_bifrost_cpp::compile_context::CompiledLanguage;
 use brokk_bifrost_cpp::graph_support::CppSource;
 pub(crate) use brokk_bifrost_cpp::imports::is_cpp_translation_unit;
-use brokk_bifrost_cpp::imports::{
-    canonical_include_statement, extract_type_identifiers, resolve_include_targets_with_index,
-};
+use brokk_bifrost_cpp::imports::resolve_include_targets_with_index;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
+
+pub(super) fn reverse_include_index_bytes(index: &ReverseIncludeIndex) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    let mut bytes =
+        allocation_size(index.capacity().saturating_mul(
+            2 * std::mem::size_of::<(ProjectFile, Arc<HashSet<ProjectFile>>)>() + 1,
+        ));
+    for (file, includers) in index {
+        bytes = bytes
+            .saturating_add(file.allocated_heap_bytes())
+            .saturating_add(allocation_size(
+                std::mem::size_of::<HashSet<ProjectFile>>() + 2 * std::mem::size_of::<usize>(),
+            ))
+            .saturating_add(allocation_size(
+                includers
+                    .capacity()
+                    .saturating_mul(2 * std::mem::size_of::<ProjectFile>() + 1),
+            ));
+        for includer in includers.iter() {
+            bytes = bytes.saturating_add(includer.allocated_heap_bytes());
+        }
+    }
+    bytes
+}
 
 /// What a compile configuration or a workspace extension says about the
 /// language(s) that reach one header, reduced to the four attribution states.
@@ -75,7 +97,38 @@ pub enum HeaderLanguageAttribution {
 
 impl TestDetectionProvider for CppAnalyzer {}
 
+#[cfg(test)]
+thread_local! {
+    static INCLUDE_TARGET_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct CppImportWalkContext {
+    cancellation: brokk_bifrost_core::cancellation::CancellationToken,
+    index: std::sync::Mutex<
+        brokk_bifrost_analysis::analyzer::common::ImportWalkSlot<IncludeTargetSnapshot>,
+    >,
+}
+
+impl CppImportWalkContext {
+    fn new(cancellation: brokk_bifrost_core::cancellation::CancellationToken) -> Self {
+        Self {
+            cancellation,
+            index: std::sync::Mutex::new(
+                brokk_bifrost_analysis::analyzer::common::ImportWalkSlot::Empty,
+            ),
+        }
+    }
+}
+
 impl ImportAnalysisProvider for CppAnalyzer {
+    fn import_walk_contexts(
+        &self,
+        _files: &[ProjectFile],
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Vec<brokk_bifrost_core::analyzer::capabilities::ImportWalkContext> {
+        vec![Arc::new(CppImportWalkContext::new(cancellation.clone()))]
+    }
+
     fn import_infos_for_files(
         &self,
         files: &[ProjectFile],
@@ -107,39 +160,43 @@ impl ImportAnalysisProvider for CppAnalyzer {
         {
             let scope = AnalyzerQueryScope::new(self);
             let token = scope.token();
-            if let Some(cached) = self.imported_code_units.read(
-                &memo_attribution(self),
-                |memo| memo.get(file),
-                |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
-            ) {
-                return cached;
-            }
-            let cache_fill = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
-
-            let mut resolved = HashSet::default();
-            let include_targets = self.include_target_index();
-            let Some(paths) = CppSource::canonical_include_paths(self, token, file) else {
-                return Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
-                    resolved,
-                ));
-            };
-            for path in paths {
-                for target in resolve_include_targets_with_index(file, &path, &include_targets) {
-                    resolved.extend(self.inner.top_level_declarations(&target));
+            let cache = &self.imported_code_units;
+            let value = cache.read(&memo_attribution(self), |region, capture| {
+                if let Some(hit) = brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::get_entry(region, file) {
+                    return Ok::<_, std::convert::Infallible>(hit);
                 }
-            }
-
-            let resolved = Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
-                resolved,
-            ));
-            if cache_fill.is_complete() {
-                self.imported_code_units.read(
-                    &memo_attribution(self),
-                    |memo| memo.insert(file.clone(), Arc::clone(&resolved)),
-                    |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
-                );
-            }
-            resolved
+                let fill = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
+                let mut has_paths = false;
+                let entry = capture.build(|| {
+                    let mut resolved = HashSet::default();
+                    let include_targets = self.include_target_index();
+                    if let Some(paths) = CppSource::canonical_include_paths(self, token, file) {
+                        has_paths = true;
+                        for path in paths {
+                            for target in resolve_include_targets_with_index(file, &path, &include_targets) {
+                                resolved.extend(self.inner.top_level_declarations(&target));
+                            }
+                        }
+                    }
+                    let bytes = brokk_bifrost_core::allocation_size::allocation_size(
+                        std::mem::size_of::<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>() + 2 * std::mem::size_of::<usize>()
+                    ).saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                        resolved.capacity().saturating_mul(2 * std::mem::size_of::<CodeUnit>() + 1)
+                    ))
+                        .saturating_add(resolved.iter().fold(0usize, |bytes, unit: &CodeUnit| {
+                            bytes.saturating_add(unit.allocated_bytes())
+                        }));
+                    Arc::new(brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                        cache.budget(), resolved, bytes,
+                    ))
+                });
+                if has_paths && fill.is_complete() && !entry.execution_dependent() {
+                    Ok(cache.retain_entry(region, file.clone(), entry))
+                } else {
+                    Ok(Arc::new(entry))
+                }
+            }).expect("infallible imported-code-units cache");
+            Arc::clone(&value)
         }
     }
 
@@ -151,7 +208,7 @@ impl ImportAnalysisProvider for CppAnalyzer {
             |memo| memo.get(file),
             |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
         ) {
-            return (*cached).clone();
+            return (**cached).clone();
         }
         let cache_fill = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
 
@@ -164,7 +221,9 @@ impl ImportAnalysisProvider for CppAnalyzer {
         if cache_fill.is_complete() {
             self.referencing_files.read(
                 &memo_attribution(self),
-                |memo| memo.insert(file.clone(), Arc::new(references.clone())),
+                |memo| {
+                    memo.insert(file.clone(), references.clone());
+                },
                 |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
             );
         }
@@ -173,6 +232,14 @@ impl ImportAnalysisProvider for CppAnalyzer {
 
     fn import_info_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Vec<ImportInfo> {
         self.inner.import_info_of(token, file)
+    }
+
+    fn import_info_of_checked(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<Vec<ImportInfo>> {
+        self.inner.import_info_of_checked(token, file)
     }
 
     fn imported_files_from_infos(
@@ -190,33 +257,6 @@ impl ImportAnalysisProvider for CppAnalyzer {
                 .flat_map(|path| resolve_include_targets_with_index(file, &path, &include_targets))
                 .collect(),
         )
-    }
-
-    fn relevant_imports_for(&self, code_unit: &CodeUnit) -> HashSet<String> {
-        let scope = AnalyzerQueryScope::new(self);
-        let token = scope.token();
-        let source = code_unit.source();
-        let Some(prepared) = self.prepared_syntax(token, source) else {
-            return HashSet::default();
-        };
-        let Some(declaration) = prepared.declaration_node(code_unit) else {
-            return HashSet::default();
-        };
-        let identifiers = extract_type_identifiers(declaration, prepared.source());
-        let Some(includes) = CppSource::canonical_include_facts(self, token, source) else {
-            return HashSet::default();
-        };
-        includes
-            .iter()
-            .filter(|include| {
-                let stem = Path::new(&include.path)
-                    .file_stem()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or("");
-                identifiers.contains(stem)
-            })
-            .map(|include| canonical_include_statement(&include.path, include.quoted))
-            .collect()
     }
 
     fn could_import_file(
@@ -263,46 +303,94 @@ impl CppAnalyzer {
     /// `#include <vector>` on basename alone, which
     /// `cpp_extensionless_angle_include_with_unrelated_basename_reports_boundary`
     /// pins as a boundary.
-    pub(crate) fn include_target_index(&self) -> Arc<IncludeTargetIndex> {
-        self.include_target_index
-            .read(
-                &memo_attribution(self),
-                |memo| {
-                    brokk_bifrost_analysis::analyzer::common::complete_query_cache_cell(
-                        self,
-                        memo,
-                        || {
-                            let _scope = brokk_bifrost_core::profiling::scope(
-                                "cpp.include_target_index.build",
-                            );
-                            let scope = AnalyzerQueryScope::new(self);
-                            let mut files = self.inner.workspace_language_files();
-                            let listed: HashSet<ProjectFile> = files.iter().cloned().collect();
-                            files.extend(
-                                self.inner
-                                    .all_files()
-                                    .into_iter()
-                                    .filter(|file| !listed.contains(file)),
-                            );
-                            let index = IncludeTargetIndex::build(files.iter());
-                            let answer = scope
-                                .read_completion()
-                                .ok()
-                                .map(|()| Self::digest_include_targets(&index));
-                            (Arc::new(index), answer)
-                        },
-                    )
-                },
-                |(_, answer)| match answer {
-                    Some(answer) => AuthorityInputs::Fact {
-                        language: Language::Cpp,
-                        subject: FactSubject::Whole,
-                        answer: *answer,
+    pub(crate) fn include_target_index(
+        &self,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<IncludeTargetIndex>> {
+        self.include_target_snapshot().0
+    }
+
+    fn include_target_snapshot(&self) -> IncludeTargetSnapshot {
+        let context = brokk_bifrost_core::analyzer::capabilities::current_import_walk_context::<
+            CppImportWalkContext,
+        >();
+        self.include_target_snapshot_in_walk(context.as_deref())
+    }
+
+    fn include_target_snapshot_in_walk(
+        &self,
+        context: Option<&CppImportWalkContext>,
+    ) -> IncludeTargetSnapshot {
+        if let Some(context) = context {
+            if let Some(value) = brokk_bifrost_analysis::analyzer::common::import_walk_value(
+                self,
+                &context.index,
+                &context.cancellation,
+                || self.inner.project().analysis_generation(),
+                || self.build_include_target_snapshot(),
+                Clone::clone,
+            ) {
+                return value;
+            }
+            // The walk helper returns None only after cancellation and has
+            // recorded it. Answer without rebuilding the workspace inventory.
+            return (
+                Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                    IncludeTargetIndex::build(std::iter::empty()),
+                )),
+                None,
+            );
+        }
+        self.build_include_target_snapshot().0
+    }
+
+    fn build_include_target_snapshot(&self) -> (IncludeTargetSnapshot, bool) {
+        #[cfg(test)]
+        INCLUDE_TARGET_BUILDS.with(|count| count.set(count.get() + 1));
+        let (entry, admissible) = self.include_target_index.read(
+            &memo_attribution(self),
+            |memo| {
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_with_walk_admission(
+                    self,
+                    memo,
+                    || {
+                        let _scope =
+                            brokk_bifrost_core::profiling::scope("cpp.include_target_index.build");
+                        let scope = AnalyzerQueryScope::new(self);
+                        let mut files = self.inner.workspace_language_files();
+                        let listed: HashSet<ProjectFile> = files.iter().cloned().collect();
+                        files.extend(
+                            self.inner
+                                .all_files()
+                                .into_iter()
+                                .filter(|file| !listed.contains(file)),
+                        );
+                        let index = IncludeTargetIndex::build(files.iter());
+                        let answer = scope
+                            .read_completion()
+                            .ok()
+                            .map(|()| Self::digest_include_targets(&index));
+                        (
+                            Arc::new(
+                                brokk_bifrost_core::retention_budget::Accounted::charged_required(
+                                    self.retention_budget(),
+                                    index,
+                                ),
+                            ),
+                            answer,
+                        )
                     },
-                    None => AuthorityInputs::Unnamed,
+                )
+            },
+            |(entry, _)| match &entry.value().1 {
+                Some(answer) => AuthorityInputs::Fact {
+                    language: Language::Cpp,
+                    subject: FactSubject::Whole,
+                    answer: *answer,
                 },
-            )
-            .0
+                None => AuthorityInputs::Unnamed,
+            },
+        );
+        (entry.value().clone(), admissible)
     }
 
     fn digest_include_targets(index: &IncludeTargetIndex) -> StableDigest {
@@ -312,42 +400,73 @@ impl CppAnalyzer {
     }
 
     pub(super) fn include_target_answer(&self) -> Option<StableDigest> {
-        self.include_target_index();
-        self.include_target_index.read(
-            &memo_attribution(self),
-            |memo| memo.get().expect("complete include index").1,
-            |answer| match answer {
-                Some(answer) => AuthorityInputs::Fact {
-                    language: Language::Cpp,
-                    subject: FactSubject::Whole,
-                    answer: *answer,
-                },
-                None => AuthorityInputs::Unnamed,
-            },
-        )
+        self.include_target_snapshot().1
+    }
+
+    pub(super) fn with_cpp_import_walk<T>(
+        &self,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        use brokk_bifrost_core::analyzer::capabilities::{
+            ImportWalkContext, current_import_walk_context, with_import_walk_contexts,
+        };
+        if current_import_walk_context::<CppImportWalkContext>().is_some() {
+            return f();
+        }
+        let token = cancellation
+            .cloned()
+            .or_else(|| self.active_query_cancellation())
+            .unwrap_or_default();
+        let contexts: Vec<ImportWalkContext> = vec![Arc::new(CppImportWalkContext::new(token))];
+        with_import_walk_contexts(&contexts, f)
     }
 
     fn reverse_include_index(
         &self,
         token: QueryToken<'_>,
-    ) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ReverseIncludeIndex>> {
+        let context = brokk_bifrost_core::analyzer::capabilities::current_import_walk_context::<
+            CppImportWalkContext,
+        >()
+        .unwrap_or_else(|| {
+            Arc::new(CppImportWalkContext::new(
+                self.active_query_cancellation().unwrap_or_default(),
+            ))
+        });
+        let contexts: Vec<brokk_bifrost_core::analyzer::capabilities::ImportWalkContext> =
+            vec![context.clone()];
         self.reverse_include_index.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
                     self,
                     memo,
                     || {
+                        let include_targets =
+                            self.include_target_snapshot_in_walk(Some(&context)).0;
                         brokk_bifrost_core::analyzer::capabilities::build_reverse_file_index(
                             &(self.inner.all_files()),
-                            |candidate| self.include_targets_for_file(token, candidate),
+                            |candidate| {
+                                brokk_bifrost_core::analyzer::capabilities::with_import_walk_contexts(
+                                    &contexts,
+                                    || self.include_targets_for_file(token, candidate, &include_targets),
+                                )
+                            },
                             true,
                         )
                     },
                     || {
+                        let include_targets =
+                            self.include_target_snapshot_in_walk(Some(&context)).0;
                         brokk_bifrost_core::analyzer::capabilities::build_reverse_file_index(
                             &(self.inner.all_files()),
-                            |candidate| self.include_targets_for_file(token, candidate),
+                            |candidate| {
+                                brokk_bifrost_core::analyzer::capabilities::with_import_walk_contexts(
+                                    &contexts,
+                                    || self.include_targets_for_file(token, candidate, &include_targets),
+                                )
+                            },
                             false,
                         )
                     },
@@ -361,8 +480,8 @@ impl CppAnalyzer {
         &self,
         token: QueryToken<'_>,
         candidate: &ProjectFile,
+        include_targets: &IncludeTargetIndex,
     ) -> Vec<ProjectFile> {
-        let include_targets = self.include_target_index();
         let mut matched_targets = HashSet::default();
         let mut resolved_targets = Vec::new();
         let Some(paths) = CppSource::canonical_include_paths(self, token, candidate) else {
@@ -384,11 +503,14 @@ impl CppAnalyzer {
     /// `reverse_include_index`, and reset at the same points (`from_inner`,
     /// `with_updated_inner`) since it is invalidated only when the whole
     /// analyzer generation turns over.
-    fn transitive_reverse_tu_index(&self, token: QueryToken<'_>) -> Arc<TransitiveReverseTuIndex> {
+    fn transitive_reverse_tu_index(
+        &self,
+        token: QueryToken<'_>,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<TransitiveReverseTuIndex>> {
         self.transitive_reverse_tu_index.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
                     self,
                     memo,
                     || self.build_transitive_reverse_tu_index_data(token),
@@ -613,16 +735,23 @@ impl CppAnalyzer {
         token: QueryToken<'_>,
         file: &ProjectFile,
     ) -> HeaderLanguageAttribution {
+        self.observe_compile_context_inputs();
         self.header_language_attribution_by_file.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::query_cache_moka(self, memo, file, || {
-                    brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
-                        self,
-                        || self.build_header_language_attribution(token, file),
-                    )
-                })
-                .unwrap_or_else(|value| *value)
+                if let Some(value) = memo.get(file) {
+                    return **value;
+                }
+                match brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
+                    self,
+                    || self.build_header_language_attribution(token, file),
+                ) {
+                    Ok(value) => {
+                        memo.insert(file.clone(), value);
+                        value
+                    }
+                    Err(value) => value,
+                }
             },
             |_| self.compile_context_authority_inputs(),
         )
@@ -814,6 +943,39 @@ pub(crate) struct TransitiveReverseTuIndex {
 }
 
 impl TransitiveReverseTuIndex {
+    pub(super) fn allocated_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut bytes = allocation_size(
+            self.translation_units
+                .capacity()
+                .saturating_mul(std::mem::size_of::<ProjectFile>()),
+        )
+        .saturating_add(allocation_size(
+            self.component_of_file
+                .capacity()
+                .saturating_mul(2 * std::mem::size_of::<(ProjectFile, u32)>() + 1),
+        ))
+        .saturating_add(allocation_size(
+            self.component_units
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TranslationUnitSet>()),
+        ));
+        for file in &self.translation_units {
+            bytes = bytes.saturating_add(file.allocated_heap_bytes());
+        }
+        for file in self.component_of_file.keys() {
+            bytes = bytes.saturating_add(file.allocated_heap_bytes());
+        }
+        for component in &self.component_units {
+            bytes = bytes.saturating_add(allocation_size(
+                component
+                    .words
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            ));
+        }
+        bytes
+    }
     /// Every translation unit whose `#include` closure reaches `file`,
     /// ascending by path and empty when none does.
     ///
@@ -1037,6 +1199,205 @@ pub(crate) fn build_transitive_reverse_tu_index(
 mod include_targets_authority {
     use super::*;
     use brokk_bifrost_analysis::inline_project::InlineTestProject;
+    use brokk_bifrost_core::retention_budget::SelfCharged;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#8560: incomplete C++ include inventories must stay within their walk"
+    )]
+    fn incomplete_include_inventory_is_walk_scoped() {
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FORCED_PARSE_TIMEOUT_PATHS;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceUnavailableCause;
+        struct Forced(std::path::PathBuf);
+        impl Drop for Forced {
+            fn drop(&mut self) {
+                FORCED_PARSE_TIMEOUT_PATHS
+                    .lock()
+                    .unwrap()
+                    .retain(|p| p != &self.0);
+            }
+        }
+        let project = InlineTestProject::with_language(Language::Cpp)
+            .file("broken.cpp", "struct Broken {};\n")
+            .build();
+        let forced = Forced(project.root().join("broken.cpp"));
+        FORCED_PARSE_TIMEOUT_PATHS
+            .lock()
+            .unwrap()
+            .push(forced.0.clone());
+        let cpp = CppAnalyzer::from_project(project.project().clone());
+        let context = CppImportWalkContext::new(Default::default());
+        let (first, receipt) = QueryReadReceipt::capture_deferred(&cpp, || {
+            cpp.include_target_snapshot_in_walk(Some(&context))
+        });
+        assert!(receipt.incomplete_reasons().iter().any(|r| matches!(
+            r.base_cause(),
+            QueryReadIncomplete::SemanticEvidenceUnavailable(
+                SemanticEvidenceUnavailableCause::CppParseIncomplete(_)
+            )
+        )));
+        let (second, receipt) = QueryReadReceipt::capture_deferred(&cpp, || {
+            cpp.include_target_snapshot_in_walk(Some(&context))
+        });
+        assert!(Arc::ptr_eq(&first.0, &second.0));
+        assert!(receipt.incomplete_reasons().iter().any(|r| matches!(
+            r.base_cause(),
+            QueryReadIncomplete::SemanticEvidenceUnavailable(
+                SemanticEvidenceUnavailableCause::CppParseIncomplete(_)
+            )
+        )));
+        let fresh = CppImportWalkContext::new(Default::default());
+        let third = cpp.include_target_snapshot_in_walk(Some(&fresh));
+        assert!(!Arc::ptr_eq(&first.0, &third.0));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#8560: cancellation during a cold include inventory must not start another fill"
+    )]
+    fn cancelled_cold_include_inventory_does_not_rebuild() {
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+        use brokk_bifrost_core::cancellation::CancellationToken;
+        let project = InlineTestProject::with_language(Language::Cpp)
+            .file("main.cpp", "struct Main {};\n")
+            .build();
+        let cpp = CppAnalyzer::from_project(project.project().clone());
+        let token = CancellationToken::cancel_after_checks_for_test(2);
+        let context = CppImportWalkContext::new(token.clone());
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&cpp);
+        INCLUDE_TARGET_BUILDS.with(|count| count.set(0));
+        let snapshot = cpp.include_target_snapshot_in_walk(Some(&context));
+        assert!(token.cancel_after_checks_tripped_for_test());
+        INCLUDE_TARGET_BUILDS.with(|count| assert_eq!(count.get(), 1));
+        assert!(snapshot.0.workspace_relative_paths().is_empty());
+        assert!(snapshot.1.is_none());
+        assert!(
+            scope
+                .captured_read_incompleteness()
+                .contains(&QueryReadIncomplete::Cancelled)
+        );
+    }
+
+    /// An immutable revision view over `root` with exactly `files` visible.
+    /// The view answers from its own tree, so the disk bytes under `root`
+    /// stay unchanged while an analyzer reads the selected content.
+    fn revision_project(
+        root: &std::path::Path,
+        files: &[(&str, &str)],
+    ) -> Arc<dyn brokk_bifrost_core::analyzer::project::Project> {
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionImageProject, RevisionObjectDatabase,
+        };
+        use brokk_bifrost_analysis::revision_input::tree_builder::{
+            SyntheticTreeBuilder, TreeChange,
+        };
+        use brokk_bifrost_core::analyzer::tree_identity::{HostExternalContext, TreeScope};
+        let objects =
+            Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).expect("revision object database"));
+        let changes = files
+            .iter()
+            .map(|(rel_path, source)| TreeChange::UpsertBytes {
+                rel_path: std::path::PathBuf::from(rel_path),
+                bytes: source.as_bytes().to_vec(),
+                mode: 0o100644,
+            })
+            .collect::<Vec<_>>();
+        let tree = SyntheticTreeBuilder::build(&objects, None, &changes).expect("revision tree");
+        Arc::new(
+            RevisionImageProject::from_tree(
+                objects,
+                tree,
+                root.to_path_buf(),
+                TreeScope::Whole,
+                HostExternalContext {
+                    host_root: Some(root.to_path_buf()),
+                    host_config_dir: None,
+                    ..Default::default()
+                },
+                Vec::new(),
+                None,
+            )
+            .expect("revision project"),
+        )
+    }
+
+    #[test]
+    fn imported_units_isolate_overlay_snapshots_and_identical_source_placements() {
+        let project = InlineTestProject::with_language(Language::Cpp)
+            .file("a/main.cpp", "#include \"local.hpp\"\n")
+            .file("b/main.cpp", "#include \"local.hpp\"\n")
+            .file("a/local.hpp", "struct Alpha {};\n")
+            .file("b/local.hpp", "struct Beta {};\n")
+            .build();
+        let first = CppAnalyzer::new(revision_project(
+            project.root(),
+            &[
+                ("a/main.cpp", "#include \"local.hpp\"\n"),
+                ("b/main.cpp", "#include \"local.hpp\"\n"),
+                ("a/local.hpp", "struct Alpha {};\n"),
+                ("b/local.hpp", "struct Beta {};\n"),
+            ],
+        ));
+        let a = first
+            .inner
+            .all_files()
+            .into_iter()
+            .find(|file| file.rel_path() == Path::new("a/main.cpp"))
+            .expect("a/main.cpp");
+        let b = first
+            .inner
+            .all_files()
+            .into_iter()
+            .find(|file| file.rel_path() == Path::new("b/main.cpp"))
+            .expect("b/main.cpp");
+        let names = |analyzer: &CppAnalyzer, file: &ProjectFile| {
+            analyzer
+                .imported_code_units_of(file)
+                .iter()
+                .map(|unit| unit.fq_name())
+                .collect::<Vec<_>>()
+        };
+        assert!(names(&first, &a).iter().any(|name| name.contains("Alpha")));
+        assert!(names(&first, &b).iter().any(|name| name.contains("Beta")));
+        let second = CppAnalyzer::new(revision_project(
+            project.root(),
+            &[
+                ("a/main.cpp", "#include \"local.hpp\"\n"),
+                ("b/main.cpp", "#include \"local.hpp\"\n"),
+                ("a/local.hpp", "struct Gamma {};\n"),
+                ("b/local.hpp", "struct Beta {};\n"),
+            ],
+        ));
+        assert!(names(&second, &a).iter().any(|name| name.contains("Gamma")));
+        assert!(names(&first, &a).iter().any(|name| name.contains("Alpha")));
+        assert!(names(&second, &b).iter().any(|name| name.contains("Beta")));
+    }
+
+    #[test]
+    fn imported_units_charge_survives_cache_invalidation_until_view_drops() {
+        let project = InlineTestProject::with_language(Language::Cpp)
+            .file("main.cpp", "#include \"header.hpp\"\n")
+            .file("header.hpp", "struct Imported {};\n")
+            .build();
+        let cpp = CppAnalyzer::from_project(project.project().clone());
+        let file = cpp
+            .inner
+            .all_files()
+            .into_iter()
+            .find(|file| file.rel_path() == std::path::Path::new("main.cpp"))
+            .expect("main file");
+        let units = cpp.imported_code_units_of(&file);
+        assert!(!units.is_empty());
+        let charge = units.allocation_charge().bytes();
+        assert!(charge > 0);
+        cpp.imported_code_units.invalidate_all();
+        let held = cpp.retention_budget().accounted_bytes();
+        assert!(held >= charge);
+        drop(units);
+        assert_eq!(cpp.retention_budget().accounted_bytes(), held - charge);
+    }
 
     #[test]
     fn include_target_digest_is_stable_for_the_same_snapshot() {

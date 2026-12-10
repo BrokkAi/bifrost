@@ -611,13 +611,22 @@ fn caller() {
                     .iter()
                     .find(|frontier| frontier.slot() == projection.output_slot())
                     .unwrap();
-                // Tuple-call result inference is already incomplete for the
-                // explicit Record spelling. Self must preserve that honest
-                // result uncertainty while resolving the same declaration.
-                assert!(matches!(
+                // Tuple-struct constructor calls project the constructed struct
+                // type cleanly for both the `Self(1)` and explicit `Record(1)`
+                // spellings.
+                assert_eq!(
                     result.completion(),
-                    ResolutionCompletion::Incomplete(_)
-                ));
+                    &ResolutionCompletion::Complete,
+                    "{answer:?}"
+                );
+                assert_eq!(
+                    result.possible_values(),
+                    &[ResolutionSlotValue::runtime(
+                        ResolutionTypeRef::new(definition, 0),
+                        false
+                    )],
+                    "{answer:?}"
+                );
                 result_values.push(result.possible_values().to_vec());
                 assert_experimental_call_matches_eager(&fixture.service, reference);
             }
@@ -638,6 +647,236 @@ fn caller() {
                 answer
                     .completion()
                     .contains_reason(ResolutionIncompleteReason::Cancelled)
+            );
+
+            // A tuple struct whose field list has a parse error records
+            // `MalformedSyntax` on its type-body scope; calling it with the
+            // surviving-field arity must stay incomplete.
+            let broken_source = "pub struct Broken(pub u32, @@@); fn make() { let _ = Broken(1); }";
+            let broken_fixture = parsed_rust_fixture(broken_source, b"broken-tuple-constructor");
+            let broken_call = callable_reference_named_at(&broken_fixture, "Broken(1)", "Broken");
+            let broken_answer = broken_fixture
+                .service
+                .resolve_reference(broken_call, &CancellationToken::new())
+                .unwrap();
+            let broken_projection = broken_answer
+                .projections()
+                .iter()
+                .find(|projection| projection.kind().is_callable_result())
+                .unwrap();
+            let broken_result = broken_answer
+                .projected_frontiers()
+                .iter()
+                .find(|frontier| frontier.slot() == broken_projection.output_slot())
+                .unwrap();
+            assert!(
+                matches!(
+                    broken_result.completion(),
+                    ResolutionCompletion::Incomplete(_)
+                ),
+                "malformed tuple struct field list must stay incomplete: {broken_answer:?}"
+            );
+            assert!(
+                broken_result.possible_values().is_empty(),
+                "malformed tuple struct field list must not project a type: {broken_answer:?}"
+            );
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#16578: workspace map(&self, f: impl Fn(Item)) closure must stay Complete when S4 iteration gate rejects the workspace callee"
+        )]
+        fn workspace_map_contextual_closure_stays_complete() {
+            let source = concat!(
+                "pub struct Item;\n",
+                "impl Item { pub fn run(&self) {} }\n",
+                "pub struct Custom;\n",
+                "impl Custom {\n",
+                "    pub fn map(&self, _f: impl Fn(Item)) {}\n",
+                "    pub fn iter(&self) -> CustomIter { CustomIter }\n",
+                "    pub fn drive(self) {\n",
+                "        self.map(|item| item.run());\n",
+                "    }\n",
+                "    pub fn drive_iter(&self) {\n",
+                "        self.iter().map(|iter_item| iter_item.run());\n",
+                "    }\n",
+                "}\n",
+                "pub struct CustomIter;\n",
+                "impl CustomIter {\n",
+                "    pub fn map(&self, _f: impl Fn(Item)) {}\n",
+                "}\n",
+            );
+            let (_project, analyzer) = crate::analyzer::rust::test_support::project(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"workspace_map_closure\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", source),
+            ]);
+            use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
+            use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+            let run = analyzer.get_definitions("workspace_map_closure.Item.run");
+            assert_eq!(run.len(), 1, "the fixture has one Item::run");
+            for marker in ["item.run", "iter_item.run"] {
+                let answer = crate_receiver_outcome(&analyzer, source, marker);
+                assert_eq!(answer.definitions, run, "{marker}: {answer:?}");
+                assert_eq!(
+                    answer.status,
+                    DefinitionLookupStatus::Resolved,
+                    "{marker}: {answer:?}"
+                );
+            }
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#16578: iterating over &xs when xs: impl IntoIterator<Item = &Item> must fail closed while owned xs binds Item"
+        )]
+        fn borrowed_impl_into_iterator_bound_fails_closed() {
+            let source = concat!(
+                "pub struct Item;\n",
+                "impl Item { pub fn run(&self) {} }\n",
+                "pub fn owned<'a>(xs: impl IntoIterator<Item = &'a Item>) {\n",
+                "    for ok_item in xs {\n",
+                "        ok_item.run();\n",
+                "    }\n",
+                "}\n",
+                "pub fn borrowed<'a>(xs: impl IntoIterator<Item = &'a Item>) {\n",
+                "    for bad_item in &xs {\n",
+                "        bad_item.run();\n",
+                "    }\n",
+                "}\n",
+            );
+            let (_project, analyzer) = crate::analyzer::rust::test_support::project(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"borrowed_into_iter\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", source),
+            ]);
+            use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
+            use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+            let run = analyzer.get_definitions("borrowed_into_iter.Item.run");
+            assert_eq!(run.len(), 1, "the fixture has one Item::run");
+            let ok = crate_receiver_outcome(&analyzer, source, "ok_item.run");
+            assert_eq!(
+                ok.definitions, run,
+                "owned impl IntoIterator binds Item: {ok:?}"
+            );
+            let bad = crate_receiver_outcome(&analyzer, source, "bad_item.run");
+            assert!(
+                bad.definitions.is_empty(),
+                "borrowed &xs must not project Item from impl IntoIterator: {bad:?}"
+            );
+            assert_ne!(
+                bad.status,
+                DefinitionLookupStatus::Resolved,
+                "borrowed &xs must stay incomplete: {bad:?}"
+            );
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#16578: array literal with an unresolved/external element must fail closed instead of publishing the surviving element's concrete type"
+        )]
+        fn array_literal_with_unresolved_element_fails_closed() {
+            let source = concat!(
+                "pub struct Item;\n",
+                "impl Item { pub fn run(&self) {} }\n",
+                "pub fn homogeneous(a: &Item, b: &Item) {\n",
+                "    for ok_item in [a, b] {\n",
+                "        ok_item.run();\n",
+                "    }\n",
+                "}\n",
+                "pub fn with_unresolved(a: &Item) {\n",
+                "    for bad_item in [a, unknown_external()] {\n",
+                "        bad_item.run();\n",
+                "    }\n",
+                "}\n",
+            );
+            let (_project, analyzer) = crate::analyzer::rust::test_support::project(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"array_unresolved_elem\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", source),
+            ]);
+            use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
+            use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+            let run = analyzer.get_definitions("array_unresolved_elem.Item.run");
+            assert_eq!(run.len(), 1, "the fixture has one Item::run");
+            let ok = crate_receiver_outcome(&analyzer, source, "ok_item.run");
+            assert_eq!(ok.definitions, run, "homogeneous array binds Item: {ok:?}");
+            let bad = crate_receiver_outcome(&analyzer, source, "bad_item.run");
+            assert!(
+                bad.definitions.is_empty(),
+                "array with unresolved element must fail closed: {bad:?}"
+            );
+            assert_ne!(
+                bad.status,
+                DefinitionLookupStatus::Resolved,
+                "array with unresolved element must stay incomplete: {bad:?}"
+            );
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#16578: anonymous trait import through a module re-export (use crate::facade::nested::Ext as _) must fail closed when Ext declares iter"
+        )]
+        fn anonymous_trait_import_through_module_reexport_fails_closed() {
+            let source = concat!(
+                "pub struct Item;\n",
+                "impl Item { pub fn run(&self) {} }\n",
+                "pub mod actual {\n",
+                "    pub trait MyExt { fn iter(&self) -> usize; }\n",
+                "    impl<T> MyExt for Vec<T> { fn iter(&self) -> usize { 0 } }\n",
+                "}\n",
+                "pub mod facade {\n",
+                "    pub use crate::actual as nested;\n",
+                "}\n",
+                "pub mod consumer {\n",
+                "    use crate::facade::nested::MyExt as _;\n",
+                "    use crate::Item;\n",
+                "    pub fn shadowed(items: &Vec<Item>) {\n",
+                "        for bad_item in items.iter() {\n",
+                "            bad_item.run();\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+                "pub mod clean {\n",
+                "    use crate::Item;\n",
+                "    pub fn ok(items: &Vec<Item>) {\n",
+                "        for ok_item in items.iter() {\n",
+                "            ok_item.run();\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            );
+            let (_project, analyzer) = crate::analyzer::rust::test_support::project(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"anon_reexport_ext\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", source),
+            ]);
+            use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
+            use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+            let run = analyzer.get_definitions("anon_reexport_ext.Item.run");
+            assert_eq!(run.len(), 1, "the fixture has one Item::run");
+            let ok = crate_receiver_outcome(&analyzer, source, "ok_item.run");
+            assert_eq!(
+                ok.definitions, run,
+                "clean sibling module binds Item: {ok:?}"
+            );
+            let bad = crate_receiver_outcome(&analyzer, source, "bad_item.run");
+            assert!(
+                bad.definitions.is_empty(),
+                "anonymous trait import via module re-export must fail closed: {bad:?}"
+            );
+            assert_ne!(
+                bad.status,
+                DefinitionLookupStatus::Resolved,
+                "anonymous trait import via module re-export must stay incomplete: {bad:?}"
             );
         }
 
@@ -1236,6 +1475,9 @@ fn invoke(value: Selected) { value.run(); }
     "#12364: adding build.rs carried exact cross-target stdlib evidence past its host-unit census"
 )]
 fn rust_source_membership_invalidates_the_stdlib_host_unit_census() {
+    let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use brokk_bifrost_analysis::analyzer::semantic_model::{
         CatalogOptions, SemanticModelActivationRequest, SemanticPackCatalog,
     };

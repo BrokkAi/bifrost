@@ -21,7 +21,8 @@ fn epoch_for_policy(
     ts_language: &TsLanguage,
     policy: SourceAdmissionPolicy,
 ) -> String {
-    let base = crate::analyzer::store::epoch::base_epoch_for(language, ts_language);
+    let base = brokk_bifrost_resolution_api::backend::store_backend()
+        .base_epoch_for(language, ts_language);
     // #5408 bound C++ generations to the admission policy; #4479 added
     // JavaScript and TypeScript, and #10694 every language.
     let mut hasher = CanonicalHasher::new(b"bifrost-admission-analysis-epoch:v1");

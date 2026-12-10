@@ -190,6 +190,31 @@ mod jvm_registry_tests {
             }
         }
 
+        for (status, candidates) in [
+            (DefinitionLookupStatus::Incomplete, vec![target.clone()]),
+            (
+                DefinitionLookupStatus::Ambiguous,
+                vec![target.clone(), alternatives.clone()],
+            ),
+        ] {
+            let mut row = template.clone();
+            row.target = OccurrenceTarget::Unresolved(status);
+            row.resolution_status = Some(status);
+            row.forward_candidates = candidates.clone();
+            let result = derive_rows(vec![row]);
+            assert_eq!(result.edges.len(), candidates.len(), "status {status:?}");
+            assert!(
+                result
+                    .edges
+                    .iter()
+                    .all(|edge| edge.proof == UsageProof::Unproven)
+            );
+            assert!(
+                matches!(result.completeness, EdgeCompleteness::Incomplete { ref reasons }
+                if reasons.contains(&EdgeIncompleteReason::ForwardResolutionIncomplete))
+            );
+        }
+
         let mut incomplete = template.clone();
         incomplete.resolution_status = Some(DefinitionLookupStatus::Incomplete);
         let mixed = derive_rows(vec![template.clone(), incomplete]);
@@ -349,8 +374,9 @@ mod jvm_registry_tests {
             .find(|edge| {
                 edge.target == target
                     && edge.site.range.start_byte
-                        == fixture.files[1]
-                            .read_to_string()
+                        == analyzer
+                            .project()
+                            .read_source(&fixture.files[1])
                             .expect("fixture source")
                             .find("Registry;")
                             .expect("import target")
@@ -380,8 +406,9 @@ mod jvm_registry_tests {
         );
         let analyzer = fixture.analyzer();
         let target = fixture.declaration("Registry.register");
-        let call_start = fixture.files[0]
-            .read_to_string()
+        let call_start = analyzer
+            .project()
+            .read_source(&fixture.files[0])
             .expect("fixture source")
             .rfind("register();")
             .expect("recursive call");
@@ -417,8 +444,9 @@ mod jvm_registry_tests {
         );
         let analyzer = fixture.analyzer();
         let target = fixture.declaration("Registry.helper");
-        let call_start = fixture.files[0]
-            .read_to_string()
+        let call_start = analyzer
+            .project()
+            .read_source(&fixture.files[0])
             .expect("fixture source")
             .rfind("helper();")
             .expect("member call");

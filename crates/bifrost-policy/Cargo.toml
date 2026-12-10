@@ -17,13 +17,15 @@ name = "brokk_bifrost_policy"
 
 [features]
 default = []
-test-support = ["brokk-bifrost-analysis/test-support", "brokk-bifrost-rql/test-support"]
+test-support = ["brokk-bifrost-policy-api/test-support", "brokk-bifrost-analysis/test-support", "brokk-bifrost-rql-api/test-support", "brokk-bifrost-flow-lib/test-support"]
 
 [dependencies]
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5" }
-brokk-bifrost-flow = { path = "../bifrost-flow", version = "=0.15.5" }
-brokk-bifrost-rql = { path = "../bifrost-rql", version = "=0.15.5" }
+brokk-bifrost-policy-api = { path = "../bifrost-policy-api", version = "=0.16.0" }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
+brokk-bifrost-flow-api = { path = "../bifrost-flow-api", version = "=0.16.0" }
+brokk-bifrost-flow-lib = { path = "../bifrost-flow-lib", version = "=0.16.0" }
+brokk-bifrost-rql-api = { path = "../bifrost-rql-api", version = "=0.16.0" }
 cap-std = { version = "4.0.2", default-features = false }
 chrono = { version = "0.4.44", default-features = false, features = ["clock", "std"] }
 cvss = { version = "2.2.0", default-features = false, features = ["std", "v3", "v4"] }
@@ -40,15 +42,20 @@ url = { version = "2.5.8", default-features = false, features = ["std"] }
 workspace-hack.workspace = true
 
 [dev-dependencies]
-brokk-bifrost-tools = { path = "../bifrost-tools", version = "=0.15.5" }
-brokk-bifrost-rust-analysis = { path = "../bifrost-rust-analysis", version = "=0.15.5", features = ["test-support"] }
-brokk-bifrost-jvm-analysis = { path = "../bifrost-jvm-analysis", version = "=0.15.5", features = ["test-support"] }
-brokk-bifrost-cpp-analysis = { path = "../bifrost-cpp-analysis", version = "=0.15.5", features = ["test-support"] }
-brokk-bifrost-python-analysis = { path = "../bifrost-python-analysis", version = "=0.15.5", features = ["test-support"] }
-brokk-bifrost-js-ts-analysis = { path = "../bifrost-js-ts-analysis", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-policy-api = { path = "../bifrost-policy-api", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-rql = { path = "../bifrost-rql", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-flow = { path = "../bifrost-flow", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-language-registry = { path = "../bifrost-language-registry", version = "=0.16.0", features = ["test-support"] }
+
+brokk-bifrost-tools = { path = "../bifrost-tools", version = "=0.16.0" }
+brokk-bifrost-rust-analysis = { path = "../bifrost-rust-analysis", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-jvm-analysis = { path = "../bifrost-jvm-analysis", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-cpp-analysis = { path = "../bifrost-cpp-analysis", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-python-analysis = { path = "../bifrost-python-analysis", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-js-ts-analysis = { path = "../bifrost-js-ts-analysis", version = "=0.16.0", features = ["test-support"] }
 
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0", features = ["test-support"] }
 tempfile = "3.23.0"
 
 # Unix: the RQLP directory loader's symlink/permission tests inspect raw modes.

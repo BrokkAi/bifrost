@@ -12,7 +12,7 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
-use brokk_bifrost_analysis::analyzer::store::StoreError;
+use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
 
 use brokk_bifrost_analysis::analyzer::usages::common::classify_recursive_hits;
 
@@ -52,6 +52,7 @@ use brokk_bifrost_python::graph::extractor::{
     PythonScanTarget, build_python_graph, scan_file_for_seed_batch,
 };
 use brokk_bifrost_python::graph::resolver::{infer_export_names, infer_usage_seeds};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Run `visit` with the [`PythonGraphSource`] built from the *dispatching*
@@ -71,14 +72,6 @@ pub(crate) fn with_python_graph_source<R>(
             definitions: frontier,
         })
     })
-}
-
-#[cfg(any(test, feature = "test-support"))]
-static DEAD_CODE_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn python_legacy_dead_code_requests_for_test() -> usize {
-    DEAD_CODE_REQUESTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The strategy name every Python usage diagnostic reports.
@@ -138,6 +131,7 @@ impl brokk_bifrost_core::analyzer::definition_lookup::RelationalDefinitionFronti
 }
 
 impl PythonQueryResolver<'_> {
+    #[allow(clippy::result_large_err)]
     fn find_usage_batch(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -194,10 +188,13 @@ impl PythonQueryResolver<'_> {
                 owners.push(query_index);
             }
         }
-        if let Some(first) = targets.first() {
+        // Build only for slots a seed admitted. `files` already holds exactly
+        // their candidate files and target sources: a declined or cancelled
+        // slot contributes none, so it cannot cause a read.
+        if seeds.iter().any(Option::is_some) {
             let graph = {
                 let _scope = brokk_bifrost_core::profiling::scope("python_graph::build_syntax");
-                build_python_graph(&files, first.source(), Some(cancellation))
+                build_python_graph(analyzer.project(), analyzer, &files, Some(cancellation))
             };
             let scan_targets: Vec<_> = targets
                 .iter()
@@ -255,14 +252,26 @@ impl PythonQueryResolver<'_> {
                         )
                     })
                     .collect();
-                let scanned =
-                    scan_file_for_seed_batch(&source, py, &graph, file, &batch, Some(cancellation));
+                let scanned = scan_file_for_seed_batch(
+                    analyzer.project(),
+                    &source,
+                    py,
+                    &graph,
+                    file,
+                    &batch,
+                    Some(cancellation),
+                );
                 items.iter().map(|(item, _)| item.0).zip(scanned).collect()
             });
             match outcome {
                 brokk_bifrost_analysis::analyzer::relational_frontier::RelationalItemFrontierOutcome::Complete(
                     files,
                 ) => {
+                    // A file whose source or canonical facts were unavailable
+                    // leaves its slot's other hits intact but never complete.
+                    // The failure is post-admission, so it travels with the
+                    // slot's hits, never as a pre-acquisition decline.
+                    let mut unavailable_files = BTreeSet::new();
                     for (index, scanned) in files {
                         match scanned {
                             Ok(scanned) => {
@@ -271,16 +280,21 @@ impl PythonQueryResolver<'_> {
                                     result.unproven_hits.extend(scanned.unproven_hits);
                                 }
                             }
-                            Err(file) => {
-                                analyzer.record_query_failure(StoreError::new(format!(
-                                    "Python usage scan omitted file: {file:?}"
-                                )));
-                                results[index] = Err(GraphFailureReason::UnsupportedTargetShape(
-                                    "canonical Python source facts were unavailable",
-                                )
-                                .diagnostic(targets[index].fq_name(), PYTHON_STRATEGY));
+                            Err(failure) => {
+                                if let Ok(result) = &mut results[index] {
+                                    result.record_source_failure(
+                                        failure.file.clone(),
+                                        failure.detail,
+                                    );
+                                }
+                                unavailable_files.insert(failure.file);
                             }
                         }
+                    }
+                    for file in unavailable_files {
+                        analyzer.record_query_incomplete(
+                            QueryReadIncomplete::StructureUnavailable(file),
+                        );
                     }
                 }
                 brokk_bifrost_analysis::analyzer::relational_frontier::RelationalItemFrontierOutcome::Cancelled(
@@ -322,6 +336,7 @@ impl PythonQueryResolver<'_> {
                                     .into_iter()
                                     .filter(|hit| &hit.enclosing != target)
                                     .collect(),
+                                source_failures: result.source_failures,
                             })
                     })
                     .collect();
@@ -486,20 +501,16 @@ mod tests {
     }
 
     #[test]
-    fn export_index_uses_unsaved_import_scope_instead_of_disk() {
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-
-        use brokk_bifrost_core::analyzer::project::Project;
+    fn export_index_uses_edited_import_scope() {
         use brokk_bifrost_core::analyzer::usages::model::ExportEntry;
-        use std::sync::Arc;
         let fixture = InlineTestProject::with_language(Language::Python)
             .file("source.py", "class Target:\n    pass\n")
             .file("exports.py", "from source import Target as disk\n")
             .build();
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
         let file = fixture.file("exports.py");
-        assert!(overlay.set(file.abs_path(), "from source import Target as unsaved\ndef hidden():\n    from source import Target as local\n".to_owned()));
-        let analyzer = PythonAnalyzer::new(overlay as Arc<dyn Project>);
+        file.write("from source import Target as unsaved\ndef hidden():\n    from source import Target as local\n")
+            .unwrap();
+        let analyzer = PythonAnalyzer::new(fixture.certified_project_dyn());
         let scope = AnalyzerQueryScope::new(&analyzer);
         let exports = analyzer.export_index_of(scope.token(), &file);
         assert!(matches!(
@@ -510,23 +521,18 @@ mod tests {
         assert!(!exports.exports_by_name.contains_key("local"));
     }
     #[test]
-    fn python_primary_facts_survive_reopen_and_unsaved_replacement() {
+    fn python_primary_facts_survive_reopen_and_replacement() {
         use brokk_bifrost_analysis::analyzer::structural::provider::StructuralFactsCacheOutcome;
 
         use brokk_bifrost_analysis::analyzer::structural::provider::StructuralFactsLimitedOutcome;
 
         use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-
-        use brokk_bifrost_core::analyzer::project::Project;
-
         use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
 
         use brokk_bifrost_core::gitblob::test_repo::commit_all;
 
         use brokk_bifrost_core::gitblob::test_repo::init_repo;
-        use std::sync::Arc;
         let source_a = "from typing import Optional\nclass User:\n    pass\ndef create() -> Optional[User]:\n    return User()\n";
         let source_b = "from typing import Optional\nclass Other:\n    pass\ndef create() -> Optional[Other]:\n    return Other()\n";
         let fixture = InlineTestProject::with_language(Language::Python)
@@ -578,9 +584,8 @@ mod tests {
             Some(["User".to_owned()].as_slice())
         );
 
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(file.abs_path(), source_b.to_owned()));
-        let dirty = reopened.clone_with_project(overlay as Arc<dyn Project>);
+        file.write(source_b).unwrap();
+        let dirty = reopened.update_all();
         let provider = dirty
             .analyzer()
             .structural_fact_providers()
@@ -658,5 +663,258 @@ mod tests {
             counts.body, 0,
             "annotated returns must use captured metadata without body inference: {counts:?}"
         );
+    }
+
+    /// Selected-view acquisition (#14869): the shared graph build and the slow
+    /// seed scan read through the request's project, and a read the view
+    /// refuses is incomplete coverage, never a file that says nothing.
+    mod source_acquisition {
+        use crate::analyzer::PythonAnalyzer;
+        use crate::analyzer::usages::python_graph::{
+            PythonExportUsageGraphStrategy, with_python_graph_source,
+        };
+        use crate::inline_project::InlineTestProject;
+        use crate::refusing_project::refusing_workspace;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::usages::traits::{
+            GraphUsageAnalyzer, GraphUsageBatchQuery,
+        };
+        use brokk_bifrost_core::analyzer::project::Project;
+        use brokk_bifrost_core::analyzer::usages::model::FuzzyResult;
+        use brokk_bifrost_core::analyzer::usages::outcome::GraphUsageOutcome;
+        use brokk_bifrost_core::analyzer::usages::scan_scope::UsageScanScope;
+        use brokk_bifrost_core::analyzer::{CodeUnit, CodeUnitIndex, Language, ProjectFile};
+        use brokk_bifrost_core::hash::HashSet;
+        use brokk_bifrost_python::graph::extractor::{
+            PythonScanTarget, build_python_graph, scan_file_for_seed_batch,
+        };
+        use brokk_bifrost_python::graph::resolver::{infer_export_names, infer_usage_seeds};
+        use std::collections::BTreeSet;
+
+        const SOURCE: &str = "class Target:\n    pass\n";
+        const CONSUMER: &str = "from source import Target\n\n\ndef run():\n    return Target()\n";
+
+        fn target_of(python: &PythonAnalyzer) -> CodeUnit {
+            python
+                .get_all_declarations()
+                .into_iter()
+                .find(|unit| unit.short_name() == "Target")
+                .expect("Target declaration")
+        }
+
+        fn hit_files(result: &FuzzyResult) -> BTreeSet<ProjectFile> {
+            match result {
+                FuzzyResult::Success {
+                    hits_by_overload, ..
+                }
+                | FuzzyResult::Incomplete {
+                    hits_by_overload, ..
+                } => hits_by_overload
+                    .values()
+                    .flatten()
+                    .map(|hit| hit.file.clone())
+                    .collect(),
+                other => panic!("expected hits, got {other:?}"),
+            }
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#14923: a Python shared-graph read failure was skipped, so the remaining files looked complete"
+        )]
+        fn shared_graph_input_failure_marks_admitted_slots_incomplete_and_keeps_other_hits() {
+            let (fixture, project, workspace) = refusing_workspace(
+                &[
+                    ("source.py", SOURCE),
+                    ("a.py", CONSUMER),
+                    ("b.py", CONSUMER),
+                ],
+                &["b.py"],
+            );
+            let analyzer = workspace.analyzer();
+            let python = resolve_analyzer::<PythonAnalyzer>(analyzer).expect("Python analyzer");
+            let overloads = [target_of(python)];
+            let (a, b) = (fixture.file("a.py"), fixture.file("b.py"));
+            let candidates: HashSet<ProjectFile> = [a.clone(), b.clone()].into_iter().collect();
+            let run = || {
+                let queries = [GraphUsageBatchQuery {
+                    overloads: &overloads,
+                    scope: UsageScanScope::new(&candidates),
+                    prepared: None,
+                }];
+                PythonExportUsageGraphStrategy::new()
+                    .find_graph_usages_batch(analyzer, &queries, 100)
+                    .pop()
+                    .expect("one outcome per query")
+            };
+
+            // Control: every admitted file reads, so the answer is complete.
+            let control = run();
+            assert!(
+                !matches!(control, GraphUsageOutcome::SourceIncomplete { .. }),
+                "{control:?}"
+            );
+            assert_eq!(
+                hit_files(&control.into_fuzzy_result()),
+                BTreeSet::from([a.clone(), b.clone()])
+            );
+
+            project.arm(true);
+            match run() {
+                GraphUsageOutcome::SourceIncomplete {
+                    result,
+                    unavailable_sources,
+                } => {
+                    assert_eq!(unavailable_sources, vec![b]);
+                    assert!(
+                        matches!(result, FuzzyResult::Incomplete { .. }),
+                        "{result:?}"
+                    );
+                    assert_eq!(hit_files(&result), BTreeSet::from([a]));
+                }
+                other => panic!("an unreadable admitted file looked complete: {other:?}"),
+            }
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#14923: the slow Python seed scan returned an empty, complete result for an unreadable file"
+        )]
+        fn slow_seed_scan_reports_one_failure_per_affected_slot_apart_from_the_shared_graph() {
+            let (fixture, project, workspace) = refusing_workspace(
+                &[
+                    ("source.py", SOURCE),
+                    ("a.py", CONSUMER),
+                    ("b.py", CONSUMER),
+                ],
+                &["b.py"],
+            );
+            let analyzer = workspace.analyzer();
+            let python = resolve_analyzer::<PythonAnalyzer>(analyzer).expect("Python analyzer");
+            let target = target_of(python);
+            let (a, b) = (fixture.file("a.py"), fixture.file("b.py"));
+            with_python_graph_source(analyzer, |graph_source| {
+                let scan_target = PythonScanTarget::new(analyzer, &target);
+                let seeds = infer_usage_seeds(python, &target, infer_export_names(python, &target));
+                let batch = [
+                    (&graph_source, &scan_target, &seeds),
+                    (&graph_source, &scan_target, &seeds),
+                ];
+                // The shared graph holds only a.py, so b.py takes the slow path.
+                let admitted: HashSet<ProjectFile> = [a.clone()].into_iter().collect();
+                let graph = build_python_graph(analyzer.project(), analyzer, &admitted, None);
+                assert_eq!(graph.source_failures().count(), 0);
+
+                let scan = || {
+                    scan_file_for_seed_batch(
+                        analyzer.project(),
+                        &graph_source,
+                        python,
+                        &graph,
+                        &b,
+                        &batch,
+                        None,
+                    )
+                };
+                let control = scan();
+                assert_eq!(control.len(), 2);
+                assert!(control.iter().all(Result::is_ok));
+
+                project.arm(true);
+                let failed = scan();
+                assert_eq!(failed.len(), 2, "one result per affected slot");
+                for result in &failed {
+                    let failure = result.as_ref().err().expect("unreadable file is not empty");
+                    assert_eq!(failure.file, b);
+                    assert!(
+                        failure.detail.contains("selected source read failed"),
+                        "{failure:?}"
+                    );
+                }
+            });
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#14923: Python usage text from a different view than the index was paired with indexed facts"
+        )]
+        fn selected_source_that_differs_from_the_index_is_unavailable() {
+            let fixture = InlineTestProject::with_language(Language::Python)
+                .file("source.py", SOURCE)
+                .file("a.py", CONSUMER)
+                .build();
+            let analyzer = PythonAnalyzer::new(fixture.project_dyn());
+            let target = target_of(&analyzer);
+            let a = fixture.file("a.py");
+            let view_project = fixture.project_dyn();
+            let view: &dyn Project = &*view_project;
+            with_python_graph_source(&analyzer, |graph_source| {
+                let scan_target = PythonScanTarget::new(&analyzer, &target);
+                let seeds =
+                    infer_usage_seeds(&analyzer, &target, infer_export_names(&analyzer, &target));
+                let batch = [(&graph_source, &scan_target, &seeds)];
+                let admitted: HashSet<ProjectFile> = [a.clone()].into_iter().collect();
+
+                let matching = build_python_graph(analyzer.project(), &analyzer, &admitted, None);
+                let results = scan_file_for_seed_batch(
+                    analyzer.project(),
+                    &graph_source,
+                    &analyzer,
+                    &matching,
+                    &a,
+                    &batch,
+                    None,
+                );
+                assert!(
+                    results.iter().all(Result::is_ok),
+                    "{:?}",
+                    results.iter().map(|r| r.as_ref().err()).collect::<Vec<_>>()
+                );
+
+                a.write(format!("{CONSUMER}\n# saved edit\n")).unwrap();
+                let unsaved = build_python_graph(view, &analyzer, &admitted, None);
+                let results = scan_file_for_seed_batch(
+                    view,
+                    &graph_source,
+                    &analyzer,
+                    &unsaved,
+                    &a,
+                    &batch,
+                    None,
+                );
+                let failure = results[0]
+                    .as_ref()
+                    .err()
+                    .expect("differing bytes are unavailable");
+                assert_eq!(failure.file, a);
+                assert!(
+                    failure.detail.contains("differs from indexed blob"),
+                    "{failure:?}"
+                );
+
+                // Emptying an indexed file after indexing must also fail closed
+                // instead of taking the empty-source shortcut.
+                a.write("").unwrap();
+                let empty_graph = build_python_graph(view, &analyzer, &HashSet::default(), None);
+                let emptied = scan_file_for_seed_batch(
+                    view,
+                    &graph_source,
+                    &analyzer,
+                    &empty_graph,
+                    &a,
+                    &batch,
+                    None,
+                );
+                let emptied_failure = emptied[0]
+                    .as_ref()
+                    .err()
+                    .expect("emptied indexed file must fail closed");
+                assert_eq!(emptied_failure.file, a);
+                assert!(
+                    emptied_failure.detail.contains("differs from indexed blob"),
+                    "{emptied_failure:?}"
+                );
+            });
+        }
     }
 }

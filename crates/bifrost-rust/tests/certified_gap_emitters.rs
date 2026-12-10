@@ -103,19 +103,19 @@ fn certified_numeric_gap_emitters_are_audited() {
             "Some(ResolutionGapKind::UnsuffixedFloatLiteral)",
         ),
         (
-            "crates/bifrost-store/src/analyzer/resolution/typed_fact_lowering.rs",
+            "crates/bifrost-resolution-api/src/resolution/typed_facts.rs",
             "ResolutionGapKind::UnsuffixedIntegerLiteral => 26,",
         ),
         (
-            "crates/bifrost-store/src/analyzer/resolution/typed_fact_lowering.rs",
+            "crates/bifrost-resolution-api/src/resolution/typed_facts.rs",
             "ResolutionGapKind::UnsuffixedFloatLiteral => 27,",
         ),
         (
-            "crates/bifrost-store/src/analyzer/resolution/fact_lowering.rs",
+            "crates/bifrost-resolution-api/src/resolution/lexical_identity.rs",
             "ResolutionGapKind::UnsuffixedIntegerLiteral => b\"extracted:unsuffixed-integer-literal\",",
         ),
         (
-            "crates/bifrost-store/src/analyzer/resolution/fact_lowering.rs",
+            "crates/bifrost-resolution-api/src/resolution/lexical_identity.rs",
             "ResolutionGapKind::UnsuffixedFloatLiteral => b\"extracted:unsuffixed-float-literal\",",
         ),
         (
@@ -128,15 +128,25 @@ fn certified_numeric_gap_emitters_are_audited() {
         ),
         (
             "crates/bifrost-rust/src/resolution.rs",
-            "(\"0\", ResolutionGapKind::UnsuffixedIntegerLiteral),",
+            "[(\"0\", ResolutionGapKind::UnsuffixedIntegerLiteral)],",
+        ),
+        (
+            "crates/bifrost-rust/src/resolution.rs",
+            "[(\"0\", ResolutionGapKind::UnsuffixedIntegerLiteral)],",
         ),
         (
             "crates/bifrost-rust/src/resolution.rs",
             "(\"0\", ResolutionGapKind::UnsuffixedIntegerLiteral),",
         ),
+        // Request-stable stopped-proof classification enumerates every gap
+        // kind; it decides reuse of a recorded reason and emits no gap.
         (
-            "crates/bifrost-rust/src/resolution.rs",
-            "(\"0\", ResolutionGapKind::UnsuffixedIntegerLiteral),",
+            "crates/bifrost-analysis/src/analyzer/request_stability.rs",
+            "| ResolutionGapKind::UnsuffixedIntegerLiteral",
+        ),
+        (
+            "crates/bifrost-analysis/src/analyzer/request_stability.rs",
+            "| ResolutionGapKind::UnsuffixedFloatLiteral => true,",
         ),
     ];
     let mut observed = Vec::new();

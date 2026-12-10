@@ -26,8 +26,8 @@ use brokk_bifrost_analysis::analyzer::configuration::{
 use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, memo_attribution};
 use brokk_bifrost_core::analyzer::configuration::{
     ConfigurationCompleteness, ConfigurationDocumentFacts, ConfigurationFact, ConfigurationFactId,
-    ConfigurationFormat, ConfigurationNodeKind, ConfigurationRouteSelector,
-    ConfigurationValueProvenance,
+    ConfigurationFeatureState, ConfigurationFormat, ConfigurationNodeKind,
+    ConfigurationRouteSelector, ConfigurationValueProvenance,
 };
 
 /// One document snapshot travels with every row derived from it, so member
@@ -115,7 +115,41 @@ impl ConfigurationFactValue {
                 decoded_hocon_scalar_value(&self.document, &self.source, scalar_id)
             }
         };
-        decoded.map_or(ScalarValue::Undecodable, ScalarValue::Decoded)
+        let interpolation = match self.document.format() {
+            ConfigurationFormat::Properties => {
+                decoded.as_deref().is_some_and(|text| text.contains("${"))
+            }
+            ConfigurationFormat::Hocon => {
+                let range = self
+                    .document
+                    .fact(scalar_id)
+                    .expect("scalar fact exists")
+                    .evidence();
+                match self.document.features().interpolation() {
+                    ConfigurationFeatureState::Unresolved { evidence } => {
+                        // HOCON ingestion sorts interpolation ranges by source position.
+                        // Limit the search to this scalar rather than rescanning the document.
+                        let first =
+                            evidence.partition_point(|part| part.start_byte() < range.start_byte());
+                        let end =
+                            evidence.partition_point(|part| part.start_byte() < range.end_byte());
+                        evidence[first..end]
+                            .iter()
+                            .any(|part| part.end_byte() <= range.end_byte())
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if interpolation {
+            ScalarValue::Undecodable(ConfigurationValueUnknownCause::UnresolvedInterpolation)
+        } else {
+            decoded.map_or(
+                ScalarValue::Undecodable(ConfigurationValueUnknownCause::Undecodable),
+                ScalarValue::Decoded,
+            )
+        }
     }
 
     /// The scalar fact this row decodes: a scalar row is its own scalar, a
@@ -207,17 +241,19 @@ impl ConfigurationFactValue {
     }
 }
 
+pub(super) use brokk_bifrost_rql_api::structural::results::ConfigurationValueUnknownCause;
+
 pub(super) enum ScalarValue {
     Absent,
     Decoded(String),
-    Undecodable,
+    Undecodable(ConfigurationValueUnknownCause),
 }
 
 impl ScalarValue {
     pub(super) fn decoded(self) -> Option<String> {
         match self {
             Self::Decoded(value) => Some(value),
-            Self::Absent | Self::Undecodable => None,
+            Self::Absent | Self::Undecodable(_) => None,
         }
     }
 }
@@ -284,7 +320,7 @@ fn push_once(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     diagnostic: CodeQueryDiagnostic,
 ) {
-    if reported.insert((diagnostic.code, diagnostic.message.clone())) {
+    if reported.insert((diagnostic.code, diagnostic.message.as_str().to_owned())) {
         diagnostics.push(diagnostic);
     }
 }
@@ -352,7 +388,7 @@ impl ConfigurationFactsTraversalCache {
                         CodeQueryDiagnosticCode::PipelineBudgetExhausted,
                         Incompleteness::Operational(DerivationExecutionCause::Budget),
                     ),
-                    format!(
+                    brokk_bifrost_core::bounded_prose!(
                         "configuration document {} exceeds the {}-byte ingestion cap; its facts are not available",
                         rel_path_string(file),
                         MAX_CONFIGURATION_DOCUMENT_BYTES
@@ -384,7 +420,7 @@ impl ConfigurationFactsTraversalCache {
                         CodeQueryDiagnosticCode::PathDerivationIncomplete,
                         Incompleteness::Operational(DerivationExecutionCause::Provider),
                     ),
-                    format!(
+                    brokk_bifrost_core::bounded_prose!(
                         "configuration ingestion could not read {}: {error}",
                         rel_path_string(file)
                     ),
@@ -404,10 +440,7 @@ impl ConfigurationFactsTraversalCache {
             return None;
         }
         let source: Arc<str> = snapshot.into_source();
-        let outcome = ingest_configuration_document(
-            std::path::Path::new(&rel_path_string(file)),
-            source.as_bytes(),
-        );
+        let outcome = ingest_configuration_document(file.rel_path(), source.as_bytes());
         let document = match outcome {
             ConfigurationIngestionOutcome::Facts(facts) => {
                 if facts.completeness().is_complete() {
@@ -434,7 +467,7 @@ impl ConfigurationFactsTraversalCache {
                         CodeQueryDiagnosticCode::MissingStructuralAdapter,
                         Incompleteness::Content,
                     ),
-                    format!(
+                    brokk_bifrost_core::bounded_prose!(
                         "no configuration ingestion adapter for {format}: {} was not read, so the configuration facts are not the whole set",
                         rel_path_string(file)
                     ),
@@ -456,7 +489,7 @@ impl ConfigurationFactsTraversalCache {
                             }
                         },
                     ),
-                    format!(
+                    brokk_bifrost_core::bounded_prose!(
                         "configuration ingestion of {} is incomplete ({}); its rows are not the whole set",
                         rel_path_string(file),
                         ingestion_reason_label(&reason)
@@ -504,7 +537,7 @@ impl ConfigurationFactsTraversalCache {
     fn file_incomplete(
         analyzer: &dyn IAnalyzer,
         (code, incompleteness): (CodeQueryDiagnosticCode, Incompleteness),
-        message: String,
+        message: brokk_bifrost_core::bounded_output::BoundedProse,
     ) -> CodeQueryDiagnostic {
         super::QueryExecutionState::diagnostic(
             analyzer,
@@ -513,6 +546,7 @@ impl ConfigurationFactsTraversalCache {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness,
@@ -538,7 +572,7 @@ impl ConfigurationFactsTraversalCache {
 fn recovered_configuration_diagnostic(
     file: &ProjectFile,
     facts: &ConfigurationDocumentFacts,
-) -> String {
+) -> brokk_bifrost_core::bounded_output::BoundedProse {
     use brokk_bifrost_core::analyzer::configuration::ConfigurationCompleteness;
     let recoveries = match facts.completeness() {
         ConfigurationCompleteness::Complete => &[][..],
@@ -693,7 +727,7 @@ pub(super) fn fact_matches_filter(
         match value.scalar_value() {
             ScalarValue::Decoded(value) => Some(value),
             ScalarValue::Absent => None,
-            ScalarValue::Undecodable => return Err(()),
+            ScalarValue::Undecodable(_) => return Err(()),
         }
     } else {
         None
@@ -823,32 +857,116 @@ fn route_matches(value: &ConfigurationFactValue, route: &ConfigurationRouteFilte
         })
 }
 
+/// Whether the producer accounts for every entry that could hide a requested
+/// configuration document. This proof is independent of the rows returned.
+fn configuration_listing_exhaustive(
+    project: &dyn crate::analyzer::Project,
+    omissions: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission],
+    formats: &[crate::query::domain::ConfigurationFormat],
+    where_globs: &crate::query::QueryPathScope,
+    cancellation: &CancellationToken,
+    has_files: bool,
+) -> Result<bool, brokk_bifrost_core::analyzer::project::ConfigurationListingError> {
+    use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+    use std::ffi::OsStr;
+    use std::path::{Component, Path};
+    if !project.configuration_listing_omissions_complete() {
+        return Ok(false);
+    }
+    let matches = |path: &Path| {
+        !path.components().any(|component| {
+            component
+                == Component::Normal(OsStr::new(brokk_bifrost_core::gitblob::PROJECT_DIR_NAME))
+        }) && where_globs.matches(&path.to_string_lossy().replace('\\', "/"))
+            && format_for_path(path)
+                .is_some_and(|format| formats.is_empty() || formats.contains(&format))
+    };
+    for omission in omissions {
+        if cancellation.is_cancelled() {
+            return Err(
+                brokk_bifrost_core::analyzer::project::ConfigurationListingError::Cancelled,
+            );
+        }
+        let hiding = match omission.reason {
+            Reason::DanglingSymlink | Reason::NonRegular | Reason::NotSelected => false,
+            Reason::NotSupplied | Reason::Symlink => {
+                omission.path.to_str().is_none() || matches(&omission.path)
+            }
+            Reason::BoundedTree => match omission
+                .bounded
+                .as_ref()
+                .and_then(|bounded| bounded.resolver())
+            {
+                Some(resolver) => match resolver.any_omitted_configuration_file(
+                    // Pending #18352: David's scope ruling will settle bounded
+                    // unmaterialized files alike for empty and non-empty seeds.
+                    &|path, kind| {
+                        use brokk_bifrost_core::analyzer::project::BoundedConfigurationEntry;
+                        let relevant = match kind {
+                            BoundedConfigurationEntry::UnmaterializedFile => !has_files,
+                            BoundedConfigurationEntry::Symlink
+                            | BoundedConfigurationEntry::OverlayFile => true,
+                            BoundedConfigurationEntry::DanglingSymlink => false,
+                        };
+                        relevant && matches(Path::new(path))
+                    },
+                    &|_| true,
+                    cancellation,
+                ) {
+                    Ok(found) => found,
+                    Err(
+                        brokk_bifrost_core::analyzer::project::ConfigurationListingError::Unknown(
+                            _,
+                        ),
+                    ) => true,
+                    Err(error) => return Err(error),
+                },
+                None => true,
+            },
+            Reason::Unknown
+            | Reason::WalkError
+            | Reason::NonUtf8GitPath
+            | Reason::SymlinkToDirectory
+            | Reason::UnreadableSymlink
+            | Reason::NonUtf8Name
+            | Reason::NonUtf8Directory => true,
+        };
+        if hiding {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Enumerate the workspace's configuration files in deterministic order.
-///
-/// Configuration files are not language-analyzed files, so the analyzer's
-/// analyzed-file set cannot answer this: the seed enumerates the project's
-/// whole file listing. A narrowed unit scope narrows analyzed-language files
-/// only, so it cannot contain configuration files and is deliberately ignored
-/// here rather than silently answered with zero rows.
+/// Configuration inputs use the project listing, not analyzed-language scope.
 pub(super) fn configuration_seed_files(
     state: &QueryExecutionState<'_>,
     formats: &[crate::query::domain::ConfigurationFormat],
     where_globs: &crate::query::QueryPathScope,
-) -> Result<Vec<ProjectFile>, std::io::Error> {
+) -> Result<
+    (
+        Vec<ProjectFile>,
+        Arc<Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>>,
+    ),
+    std::io::Error,
+> {
     use std::ffi::OsStr;
     use std::path::Component;
-
-    let project = state.analyzer.project();
+    let (listing, omissions, _) = state
+        .analyzer
+        .project()
+        .all_files_with_omissions()?
+        .into_parts();
     let mut files = Vec::new();
-    for file in project.all_files()? {
+    for file in listing.iter() {
         if file.rel_path().components().any(|component| {
             component
                 == Component::Normal(OsStr::new(brokk_bifrost_core::gitblob::PROJECT_DIR_NAME))
         }) {
             continue;
         }
-        let rel = rel_path_string(&file);
-        if !where_globs.matches(&rel) {
+        if !where_globs.matches(&rel_path_string(file)) {
             continue;
         }
         let Some(format) = format_for_path(file.rel_path()) else {
@@ -857,10 +975,10 @@ pub(super) fn configuration_seed_files(
         if !formats.is_empty() && !formats.contains(&format) {
             continue;
         }
-        files.push(file);
+        files.push(file.clone());
     }
     files.sort();
-    Ok(files)
+    Ok((files, omissions))
 }
 
 /// The configuration format the canonical registry assigns to one
@@ -891,7 +1009,11 @@ pub(super) fn execute_configuration_facts_seed(
         return PlanExecution::truncated();
     };
 
-    let files = match configuration_seed_files(state, &seed.filter.formats, &seed.where_globs) {
+    let (files, omissions) = match configuration_seed_files(
+        state,
+        &seed.filter.formats,
+        &seed.where_globs,
+    ) {
         Ok(files) => files,
         Err(error) => {
             brokk_bifrost_core::profiling::note_with(|| {
@@ -909,6 +1031,7 @@ pub(super) fn execute_configuration_facts_seed(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -918,7 +1041,9 @@ pub(super) fn execute_configuration_facts_seed(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!("configuration seed could not list workspace files: {error}"),
+                    message: brokk_bifrost_core::bounded_prose!(
+                        "configuration seed could not list workspace files: {error}"
+                    ),
                     exhausted_roots: Vec::new(),
                     withheld_rows_path: None,
                     step_index: None,
@@ -931,14 +1056,34 @@ pub(super) fn execute_configuration_facts_seed(
             return PlanExecution::truncated();
         }
     };
-    if files.is_empty() && !seed.where_globs.is_empty() {
+    let exhaustive = {
+        let fallback = CancellationToken::default();
+        match configuration_listing_exhaustive(
+            state.analyzer.project(),
+            &omissions,
+            &seed.filter.formats,
+            &seed.where_globs,
+            state.cancellation.unwrap_or(&fallback),
+            !files.is_empty(),
+        ) {
+            Ok(value) => value,
+            Err(brokk_bifrost_core::analyzer::project::ConfigurationListingError::Cancelled) => {
+                return PlanExecution::cancelled();
+            }
+            Err(brokk_bifrost_core::analyzer::project::ConfigurationListingError::Unknown(_)) => {
+                false
+            }
+        }
+    };
+    if !exhaustive {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                origin_paths: DiagnosticOriginPaths::Global,
-                ambiguity_sites: Vec::new(),
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
+            has_non_utf8_refusal: false,
+            refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
+            call_relation_facts: None,
+            uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
             related: Vec::new(),
             source: None,
@@ -946,10 +1091,15 @@ pub(super) fn execute_configuration_facts_seed(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: "workspace",
-            message: "configuration seed did not route to any workspace document for the requested path scope; absence is not provable".to_owned(),
+            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                "configuration seed listing has omissions that may hide a requested document",
+            ),
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
+            step_index: None,
+            step_op: None,
+            no_rows_reason: None,
+            cause_codes: Vec::new(),
         }));
     }
 
@@ -1033,7 +1183,7 @@ pub(super) fn execute_configuration_facts_seed(
                             CodeQueryDiagnosticCode::SemanticAnalysisPartial,
                             Incompleteness::Content,
                         ),
-                        format!(
+                        brokk_bifrost_core::bounded_prose!(
                             "XML configuration relation for {} is incomplete: {reason}",
                             rel_path_string(&file)
                         ),
@@ -1062,8 +1212,8 @@ pub(super) fn execute_configuration_facts_seed(
                                 CodeQueryDiagnosticCode::SemanticAnalysisPartial,
                                 Incompleteness::Content,
                             ),
-                            format!(
-                                "configuration scalar in {} could not be decoded",
+                            brokk_bifrost_core::bounded_prose!(
+                                "configuration scalar in {} could not be decoded or contains unresolved interpolation",
                                 rel_path_string(&file)
                             ),
                         ),
@@ -1087,6 +1237,7 @@ pub(super) fn execute_configuration_facts_seed(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
@@ -1096,7 +1247,7 @@ pub(super) fn execute_configuration_facts_seed(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "configuration fact seed reached its {desired_rows}-row cap; narrow the filter, formats, or where globs"
                     ),
                     exhausted_roots: Vec::new(),

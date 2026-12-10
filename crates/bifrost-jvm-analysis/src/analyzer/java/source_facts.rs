@@ -1,9 +1,5 @@
 use crate::analyzer::java::JavaAdapter;
 
-use crate::analyzer::java::source_storage::JavaSourceStorage;
-
-use brokk_bifrost_analysis::analyzer::store::GenerationId;
-
 use brokk_bifrost_core::analyzer::model::Language;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
@@ -20,13 +16,8 @@ pub trait JavaSourceFacts {
     fn canonical_java_source_facts(
         &self,
         file: &ProjectFile,
-        cache: &moka::sync::Cache<
-            (
-                GenerationId,
-                brokk_bifrost_core::gitblob::BlobKey,
-                ProjectFile,
-            ),
-            Arc<brokk_bifrost_jvm::java::source_facts::JavaFileSourceFacts>,
+        cache: &crate::analyzer::jvm::hierarchy::JvmSourceFactsCache<
+            brokk_bifrost_jvm::java::source_facts::JavaFileSourceFacts,
         >,
     ) -> Option<Arc<brokk_bifrost_jvm::java::source_facts::JavaFileSourceFacts>>;
 }
@@ -35,13 +26,8 @@ impl JavaSourceFacts for TreeSitterAnalyzer<JavaAdapter> {
     fn canonical_java_source_facts(
         &self,
         file: &ProjectFile,
-        cache: &moka::sync::Cache<
-            (
-                GenerationId,
-                brokk_bifrost_core::gitblob::BlobKey,
-                ProjectFile,
-            ),
-            Arc<brokk_bifrost_jvm::java::source_facts::JavaFileSourceFacts>,
+        cache: &crate::analyzer::jvm::hierarchy::JvmSourceFactsCache<
+            brokk_bifrost_jvm::java::source_facts::JavaFileSourceFacts,
         >,
     ) -> Option<Arc<brokk_bifrost_jvm::java::source_facts::JavaFileSourceFacts>> {
         if file.language() != Language::Java {
@@ -67,6 +53,7 @@ impl JavaSourceFacts for TreeSitterAnalyzer<JavaAdapter> {
                     source: source.occurrences.clone(),
                     facts: facts.clone(),
                     declaration_units,
+                    retention_charge: Default::default(),
                 },
             ));
         }
@@ -82,9 +69,17 @@ impl JavaSourceFacts for TreeSitterAnalyzer<JavaAdapter> {
         let facts = reader.read(
             "reading canonical Java declaration facts",
             |store, oid, generation, adapter| {
-                store.java_source_facts(oid, generation, adapter, file, &|| true)
+                super::source_storage::JavaSourceStorage::java_source_facts(
+                    store,
+                    oid,
+                    generation,
+                    adapter,
+                    file,
+                    &|| true,
+                )
             },
         )??;
+        facts.charge_to_budget(cache.budget());
         let facts = Arc::new(facts);
         cache.insert(cache_key, Arc::clone(&facts));
         Some(facts)

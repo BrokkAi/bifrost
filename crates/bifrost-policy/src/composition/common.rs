@@ -389,60 +389,59 @@ impl EndpointUniverse {
     ) -> Result<Self, CompositionError> {
         let mut dependencies = dependencies.to_vec();
         dependencies.sort_by(|left, right| {
-            left.identity
-                .cmp(&right.identity)
+            left.identity()
+                .cmp(right.identity())
                 .then_with(|| {
-                    definition_resolution_key(&left.definition_schema)
-                        .cmp(&definition_resolution_key(&right.definition_schema))
+                    definition_resolution_key(left.definition_schema())
+                        .cmp(&definition_resolution_key(right.definition_schema()))
                 })
                 .then_with(|| {
-                    selector_schema_key(&left.selector_schemas)
-                        .cmp(&selector_schema_key(&right.selector_schemas))
+                    selector_schema_key(left.selector_schemas())
+                        .cmp(&selector_schema_key(right.selector_schemas()))
                 })
-                .then_with(|| left.selector_path.cmp(&right.selector_path))
+                .then_with(|| left.selector_path().cmp(right.selector_path()))
         });
         let mut merged: Vec<ResolvedEndpointDependency> = Vec::with_capacity(dependencies.len());
         for dependency in dependencies {
             if let Some(existing) = merged.last_mut()
-                && existing.identity == dependency.identity
+                && existing.identity() == dependency.identity()
             {
-                if existing.semantic_hash != dependency.semantic_hash
-                    || existing.analysis_projection_hash != dependency.analysis_projection_hash
+                if existing.semantic_hash() != dependency.semantic_hash()
+                    || existing.analysis_projection_hash() != dependency.analysis_projection_hash()
                 {
                     return Err(CompositionError::EndpointIdentityCollision {
-                        identity: dependency.identity,
+                        identity: dependency.identity().clone(),
                     });
                 }
                 // Version origin is provenance. Explicit and compatible
                 // omitted pins resolving to the same effective version must
                 // compose idempotently when the semantic hashes agree.
-                if existing.definition_schema.version() != dependency.definition_schema.version()
-                    || existing.selector_path != dependency.selector_path
+                if existing.definition_schema().version()
+                    != dependency.definition_schema().version()
+                    || existing.selector_path() != dependency.selector_path()
                     || !existing
-                        .selector_schemas
-                        .same_effective_versions(&dependency.selector_schemas)
-                    || existing.model != dependency.model
+                        .selector_schemas()
+                        .same_effective_versions(dependency.selector_schemas())
+                    || existing.model() != dependency.model()
                 {
                     return Err(CompositionError::EndpointHashCollision {
-                        identity: dependency.identity,
+                        identity: dependency.identity().clone(),
                     });
                 }
-                existing.origins.extend(dependency.origins);
-                existing.origins.sort();
-                existing.origins.dedup();
-                if existing.origins.len() > limits.max_origins_per_endpoint {
+                existing.merge_origins(dependency.origins().to_vec());
+                if existing.origins().len() > limits.max_origins_per_endpoint {
                     return Err(CompositionError::OriginLimit {
-                        identity: existing.identity.clone(),
-                        found: existing.origins.len(),
+                        identity: existing.identity().clone(),
+                        found: existing.origins().len(),
                         maximum: limits.max_origins_per_endpoint,
                     });
                 }
                 continue;
             }
-            if dependency.origins.len() > limits.max_origins_per_endpoint {
+            if dependency.origins().len() > limits.max_origins_per_endpoint {
                 return Err(CompositionError::OriginLimit {
-                    identity: dependency.identity,
-                    found: dependency.origins.len(),
+                    identity: dependency.identity().clone(),
+                    found: dependency.origins().len(),
                     maximum: limits.max_origins_per_endpoint,
                 });
             }
@@ -452,11 +451,11 @@ impl EndpointUniverse {
         let positions = merged
             .iter()
             .enumerate()
-            .map(|(index, dependency)| (dependency.identity.clone(), index))
+            .map(|(index, dependency)| (dependency.identity().clone(), index))
             .collect();
         let mut exact_match_positions = HashMap::new();
         for (index, dependency) in merged.iter().enumerate() {
-            if let ResolvedEndpointIdentity::MatchEndpoint { endpoint_id } = &dependency.identity
+            if let ResolvedEndpointIdentity::MatchEndpoint { endpoint_id } = dependency.identity()
                 && exact_match_positions
                     .insert(endpoint_id.clone(), index)
                     .is_some()
@@ -524,7 +523,7 @@ impl EndpointUniverse {
                             endpoint_id: endpoint_id.clone(),
                         });
                     };
-                    identities.push(self.dependencies[*index].identity.clone());
+                    identities.push(self.dependencies[*index].identity().clone());
                 }
                 (identities, Vec::new())
             }
@@ -533,17 +532,17 @@ impl EndpointUniverse {
                 let mut matching: Vec<_> = manifests
                     .iter()
                     .filter(|manifest| {
-                        manifest.directory == reference.path
-                            && manifest.scope == reference.scope
-                            && manifest.role == Some(expected_role)
+                        manifest.directory() == &reference.path
+                            && manifest.scope() == reference.scope
+                            && manifest.role() == Some(expected_role)
                             && equivalent_category_predicates(
-                                &manifest.categories,
+                                manifest.categories(),
                                 &reference.categories,
                             )
                     })
                     .cloned()
                     .collect();
-                matching.sort_by(|left, right| left.path.cmp(&right.path));
+                matching.sort_by(|left, right| left.path().cmp(right.path()));
                 if matching.is_empty() {
                     return Err(CompositionError::MissingMatchManifest {
                         directory: reference.path.as_str().to_string(),
@@ -553,47 +552,48 @@ impl EndpointUniverse {
                 let mut identities = Vec::new();
                 for manifest in &matching {
                     if let Some(expected) = reference.manifest_sha256
-                        && expected != manifest.semantic_hash
+                        && expected != manifest.semantic_hash()
                     {
                         return Err(CompositionError::ManifestPinMismatch {
                             directory: reference.path.as_str().to_string(),
                             expected,
-                            actual: manifest.semantic_hash,
+                            actual: manifest.semantic_hash(),
                         });
                     }
-                    let mut seen = HashSet::with_capacity(manifest.selected.len());
-                    for entry in &manifest.selected {
+                    let mut seen = HashSet::with_capacity(manifest.selected().len());
+                    for entry in manifest.selected() {
                         if !seen.insert(&entry.identity) {
                             return Err(CompositionError::DuplicateManifestEndpoint {
-                                path: manifest.path.clone(),
+                                path: manifest.path().clone(),
                                 identity: entry.identity.clone(),
                             });
                         }
                         let dependency = self.get(&entry.identity).ok_or_else(|| {
                             CompositionError::ManifestEndpointMissing {
-                                path: manifest.path.clone(),
+                                path: manifest.path().clone(),
                                 identity: entry.identity.clone(),
                             }
                         })?;
-                        if dependency.definition_schema.version()
+                        if dependency.definition_schema().version()
                             != entry.definition_schema.version()
                             || !dependency
-                                .selector_schemas
+                                .selector_schemas()
                                 .same_effective_versions(&entry.selector_schemas)
-                            || dependency.semantic_hash != entry.semantic_hash
-                            || dependency.analysis_projection_hash != entry.analysis_projection_hash
+                            || dependency.semantic_hash() != entry.semantic_hash
+                            || dependency.analysis_projection_hash()
+                                != entry.analysis_projection_hash
                         {
                             return Err(CompositionError::ManifestEndpointMismatch {
-                                path: manifest.path.clone(),
+                                path: manifest.path().clone(),
                                 identity: entry.identity.clone(),
                             });
                         }
                         if !reference
                             .categories
-                            .matches_categories(&dependency.model.categories)
+                            .matches_categories(&dependency.model().categories)
                         {
                             return Err(CompositionError::ManifestEndpointMismatch {
-                                path: manifest.path.clone(),
+                                path: manifest.path().clone(),
                                 identity: entry.identity.clone(),
                             });
                         }
@@ -616,8 +616,8 @@ impl EndpointUniverse {
         for identity in &identities {
             self.validate_role_and_taint(identity, expected_role, require_taint)?;
         }
-        selected_manifests.sort_by(|left, right| left.path.cmp(&right.path));
-        selected_manifests.dedup_by(|left, right| left.path == right.path);
+        selected_manifests.sort_by(|left, right| left.path().cmp(right.path()));
+        selected_manifests.dedup_by(|left, right| left.path() == right.path());
         Ok(MatchSelection {
             identities,
             manifests: selected_manifests,
@@ -635,20 +635,20 @@ impl EndpointUniverse {
                 .ok_or_else(|| CompositionError::DanglingEndpointReference {
                     identity: identity.clone(),
                 })?;
-        if dependency.model.role != expected_role {
+        if dependency.model().role != expected_role {
             return Err(CompositionError::EndpointRoleMismatch {
                 identity: identity.clone(),
                 expected: expected_role,
-                actual: dependency.model.role,
+                actual: dependency.model().role,
             });
         }
         if require_taint {
             let matches = matches!(
-                (&dependency.model.taint, expected_role),
+                (&dependency.model().taint, expected_role),
                 (Some(EndpointTaintSemantics::Source { labels, .. }), EndpointRole::Source)
                     if !labels.is_empty()
             ) || matches!(
-                (&dependency.model.taint, expected_role),
+                (&dependency.model().taint, expected_role),
                 (Some(EndpointTaintSemantics::Sink { accepts, .. }), EndpointRole::Sink)
                     if !accepts.is_empty()
             );
@@ -674,7 +674,7 @@ impl EndpointUniverse {
                 .ok_or_else(|| CompositionError::DanglingEndpointReference {
                     identity: identity.clone(),
                 })?;
-        let port = endpoint_binding_to_port(&dependency.model.binding);
+        let port = endpoint_binding_to_port(&dependency.model().binding);
         validate_phase(phase, &port)
     }
 }
@@ -741,7 +741,7 @@ pub(crate) fn resolve_endpoint_predicate(
                 .iter()
                 .filter(|identity| {
                     universe.get(identity).is_some_and(|dependency| {
-                        predicate.matches_categories(&dependency.model.categories)
+                        predicate.matches_categories(&dependency.model().categories)
                     })
                 })
                 .cloned()
@@ -817,17 +817,17 @@ pub(crate) fn validate_endpoint_precedence(
                 .ok_or_else(|| CompositionError::DanglingEndpointReference {
                     identity: identity.clone(),
                 })?;
-        for dominated in &dependency.model.supersedes {
+        for dominated in &dependency.model().supersedes {
             let dominated_dependency = universe.get(dominated).ok_or_else(|| {
                 CompositionError::EndpointPrecedence(format!(
                     "endpoint {identity:?} supersedes unavailable endpoint {dominated:?}"
                 ))
             })?;
-            if dominated_dependency.model.role != dependency.model.role {
+            if dominated_dependency.model().role != dependency.model().role {
                 return Err(CompositionError::EndpointRoleMismatch {
                     identity: dominated.clone(),
-                    expected: dependency.model.role,
-                    actual: dominated_dependency.model.role,
+                    expected: dependency.model().role,
+                    actual: dominated_dependency.model().role,
                 });
             }
             edges.push((identity.clone(), dominated.clone()));
@@ -860,9 +860,9 @@ pub(crate) fn validate_scanned_endpoint_collection(
     let mut endpoint_ids = HashSet::with_capacity(dependencies.len());
     let mut identities = Vec::with_capacity(dependencies.len());
     for dependency in dependencies {
-        let ResolvedEndpointIdentity::MatchEndpoint { endpoint_id } = &dependency.identity else {
+        let ResolvedEndpointIdentity::MatchEndpoint { endpoint_id } = dependency.identity() else {
             return Err(CompositionError::ExpectedMatchEndpointIdentity {
-                identity: dependency.identity.clone(),
+                identity: dependency.identity().clone(),
             });
         };
         if !endpoint_ids.insert(endpoint_id.clone()) {
@@ -870,7 +870,7 @@ pub(crate) fn validate_scanned_endpoint_collection(
                 endpoint_id: endpoint_id.clone(),
             });
         }
-        identities.push(dependency.identity.clone());
+        identities.push(dependency.identity().clone());
     }
     let universe = EndpointUniverse::try_new(dependencies, limits)?;
     identities.sort();
@@ -957,6 +957,7 @@ pub(crate) fn endpoint_binding_to_typestate(
     if matches!(
         binding,
         PolicyEndpointBinding::ReturnValue { path: Some(_) }
+            | PolicyEndpointBinding::FieldOf { .. }
     ) {
         return Err(CompositionError::UnsupportedEndpointProjection);
     }
@@ -972,6 +973,9 @@ pub(crate) fn endpoint_binding_to_typestate(
         }
         PolicyEndpointBinding::ArgumentName { name } => {
             ResolvedTypestateBinding::ArgumentName { name: name.clone() }
+        }
+        PolicyEndpointBinding::FieldOf { .. } => {
+            unreachable!("field endpoints are rejected by typestate")
         }
     })
 }
@@ -990,11 +994,10 @@ pub(crate) fn policy_port_to_endpoint_binding(port: &PolicyPort) -> PolicyEndpoi
         PolicyPort::ArgumentName { name } => {
             PolicyEndpointBinding::ArgumentName { name: name.clone() }
         }
-        // Field ports exist only as external-model transfer destinations and
-        // never reach an endpoint binding.
-        PolicyPort::FieldOf { .. } => {
-            unreachable!("field ports are only valid as external-model transfer destinations")
-        }
+        PolicyPort::FieldOf { base, name } => PolicyEndpointBinding::FieldOf {
+            base: Box::new(policy_port_to_endpoint_binding(base)),
+            name: name.clone(),
+        },
     }
 }
 
@@ -1066,16 +1069,16 @@ mod tests {
             endpoint_id: EndpointId::new("request").unwrap(),
         };
         let dependency = universe.get(&identity).unwrap();
-        assert_eq!(dependency.origins.len(), 2);
+        assert_eq!(dependency.origins().len(), 2);
         let EndpointDefinitionSchemaResolution::PolicyDocument { resolution } =
-            &dependency.definition_schema
+            dependency.definition_schema()
         else {
             panic!("expected policy definition resolution")
         };
         assert_eq!(resolution.origin, SchemaVersionOrigin::Explicit);
         assert_eq!(
             dependency
-                .selector_schemas
+                .selector_schemas()
                 .as_query()
                 .expect("test dependency uses a query selector")
                 .origin,
@@ -1092,10 +1095,13 @@ mod tests {
             SchemaVersionOrigin::Explicit,
             "/origins/one",
         );
-        let mut repeated = endpoint.clone();
-        repeated.origins = vec![EndpointOrigin::PolicyLocal {
-            path: PolicyDependencyPath::new("/origins/two").unwrap(),
-        }];
+        let repeated = dependency(
+            "duplicate",
+            &["input.user"],
+            SchemaVersionOrigin::Explicit,
+            SchemaVersionOrigin::Explicit,
+            "/origins/two",
+        );
         assert!(matches!(
             validate_scanned_endpoint_collection(
                 &[endpoint, repeated],
@@ -1121,9 +1127,31 @@ mod tests {
             SchemaVersionOrigin::Explicit,
             "/origins/sink",
         );
-        sink.model.role = EndpointRole::Sink;
-        source.model.supersedes = vec![sink.identity.clone()];
-        let selected = vec![source.identity.clone(), sink.identity.clone()];
+        let mut sink_model = sink.model().clone();
+        sink_model.role = EndpointRole::Sink;
+        sink = ResolvedEndpointDependency::new(
+            sink.identity().clone(),
+            sink.definition_schema().clone(),
+            sink.selector_path().clone(),
+            sink.selector_schemas().clone(),
+            sink_model,
+            sink.semantic_hash(),
+            sink.analysis_projection_hash(),
+            sink.origins().to_vec(),
+        );
+        let mut source_model = source.model().clone();
+        source_model.supersedes = vec![sink.identity().clone()];
+        source = ResolvedEndpointDependency::new(
+            source.identity().clone(),
+            source.definition_schema().clone(),
+            source.selector_path().clone(),
+            source.selector_schemas().clone(),
+            source_model,
+            source.semantic_hash(),
+            source.analysis_projection_hash(),
+            source.origins().to_vec(),
+        );
+        let selected = vec![source.identity().clone(), sink.identity().clone()];
         let universe =
             EndpointUniverse::try_new(&[source, sink], CompositionLimits::default()).unwrap();
         assert!(matches!(

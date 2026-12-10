@@ -8,13 +8,20 @@
 //! in `<db>.leases/`, the same pair the build lock holder record uses (see
 //! `BuildLockHolder` in `cache_gc.rs`):
 //!
-//! - `<owner>.lock` is held under an exclusive OS file lock for as long as the
-//!   process lives. The OS drops the lock when the process exits or crashes, so
+//! - `<owner>.lock` is published only after locking a newly created
+//!   `<owner>.new` file. It is held under an exclusive OS file lock for as
+//!   long as the process lives. The OS drops the lock when the process exits or crashes, so
 //!   a lock the collector can take belongs to a dead owner.
 //! - `<owner>.json` lists the revisions the owner holds. It is never locked,
 //!   because on Windows a lock covers the whole file and the collector could
 //!   not read it. It is replaced by writing `<owner>.tmp` and renaming, so a
 //!   reader of the file never sees half a record.
+//!
+//! The collector ignores pending files until they are old enough for orphan
+//! cleanup, and then removes one only if it can lock it, so a paused owner
+//! that still holds its pending lock keeps it. Cleanup never touches the
+//! stem's record or staging file, which an owner writes only after
+//! publishing. Pending files do not represent a lease before publication.
 //!
 //! The ordering that makes the protocol safe (issue #13570):
 //!
@@ -56,17 +63,16 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cache_db::HeldFileLock;
 use crate::cache_gc::analyzer_sidecar_path;
 
 /// Appended to the store's file name to name the lease directory.
 const LEASE_DIR_SUFFIX: &str = ".leases";
 const LOCK_EXTENSION: &str = "lock";
+const PENDING_EXTENSION: &str = "new";
 const RECORD_EXTENSION: &str = "json";
 const STAGING_EXTENSION: &str = "tmp";
-/// A collector's probe holds an owner's fresh lock file for an instant, so an
-/// owner that is starting retries a refused try a few times, briefly.
-const OWNER_LOCK_ATTEMPTS: u32 = 20;
-const OWNER_LOCK_RETRY: Duration = Duration::from_millis(5);
+const PENDING_GRACE: Duration = Duration::from_secs(60);
 
 /// The directory holding the lease files of the store at `db_path`.
 pub fn lease_dir(db_path: &Path) -> PathBuf {
@@ -118,6 +124,107 @@ fn open_regular_lease_file(options: &OpenOptions, path: &Path) -> io::Result<Fil
     Ok(file)
 }
 
+/// A locked marker for a fresh session workspace whose heads should disappear
+/// with its last view. An unlocked marker survives abrupt process termination.
+pub struct SessionHeadMarker {
+    workspace_id: String,
+    path: PathBuf,
+    _lock: HeldFileLock,
+}
+
+impl SessionHeadMarker {
+    pub fn acquire(db_path: &Path, workspace_id: &str) -> Result<Self, String> {
+        if !valid_session_marker_id(workspace_id) {
+            return Err("invalid session workspace ID".to_owned());
+        }
+        let dir = lease_dir(db_path);
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| check_lease_dir(&dir))
+            .map_err(|error| {
+                format!(
+                    "creating session lease directory {}: {error}",
+                    dir.display()
+                )
+            })?;
+        let path = dir.join(workspace_id).with_extension("session");
+        let lock = Owner::lock_file(&path)?;
+        Ok(Self {
+            workspace_id: workspace_id.to_owned(),
+            path,
+            _lock: lock,
+        })
+    }
+
+    pub(crate) fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    /// Call after the head deletion commits. On error, releasing the lock
+    /// leaves a discoverable marker for the collector to retry.
+    pub fn remove(self) -> Result<(), String> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "removing session lease {}: {error}",
+                self.path.display()
+            )),
+        }
+    }
+}
+
+fn valid_session_marker_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Lock a bounded batch of abandoned view markers until their SQLite heads
+/// have been removed. Ordinary session workspaces never publish these markers.
+pub(crate) fn abandoned_session_heads(db_path: &Path) -> Result<Vec<SessionHeadMarker>, String> {
+    let dir = lease_dir(db_path);
+    let entries = match check_lease_dir(&dir).and_then(|()| std::fs::read_dir(&dir)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("listing session leases {}: {error}", dir.display())),
+    };
+    let mut abandoned = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("session") {
+            continue;
+        }
+        let Some(id) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|id| valid_session_marker_id(id))
+        else {
+            continue;
+        };
+        let lock = match open_regular_lease_file(lease_open_options().read(true), &path) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("opening session lease {}: {error}", path.display())),
+        };
+        match lock.try_lock() {
+            Ok(()) => abandoned.push(SessionHeadMarker {
+                workspace_id: id.to_owned(),
+                path: path.clone(),
+                _lock: HeldFileLock::new(lock, path),
+            }),
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(format!("probing session lease {}: {error}", path.display()));
+            }
+        }
+        if abandoned.len() == 64 {
+            break;
+        }
+    }
+    Ok(abandoned)
+}
+
 /// One workspace revision, named as the cache database names it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RevisionKey {
@@ -154,7 +261,7 @@ struct Owner {
     /// its revision already held changes no file.
     counts: Mutex<BTreeMap<RevisionKey, Held>>,
     /// Closed last by `Drop`, after the files are removed.
-    lock: Option<File>,
+    lock: Option<HeldFileLock>,
 }
 
 /// The in-process holders of one revision.
@@ -271,49 +378,56 @@ impl Owner {
         })
     }
 
-    /// Create and exclusively lock the owner's lock file, and prove it is still
-    /// the file at that path.
-    ///
-    /// A collector that probes a fresh lock file before it is locked takes the
-    /// lock, believes the owner dead and removes the file. The owner would then
-    /// hold a lock nobody can find, so after locking it checks that the path
-    /// still names the file it holds, and starts over if it does not.
-    fn lock_file(lock_path: &Path) -> Result<File, String> {
+    /// Lock a private pending file before publishing it as the owner's lock.
+    /// Collectors only probe published locks, so they cannot win this lock.
+    fn lock_file(lock_path: &Path) -> Result<HeldFileLock, String> {
         let describe = |error: std::io::Error| {
             format!("failed to lock lease file {}: {error}", lock_path.display())
         };
+        let pending_path = lock_path.with_extension(PENDING_EXTENSION);
+        let mut options = lease_open_options();
+        options.read(true).write(true).create_new(true);
+        let file = open_regular_lease_file(&options, &pending_path).map_err(describe)?;
+        let mut file = match file.try_lock() {
+            Ok(()) => HeldFileLock::new(file, pending_path.clone()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(describe(error)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(describe(io::ErrorKind::WouldBlock.into()));
+            }
+        };
+        #[cfg(test)]
+        BEFORE_OWNER_LOCK_PUBLISH.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook(&pending_path);
+            }
+        });
+        check_lease_file_if_present(lock_path).map_err(describe)?;
+        match std::fs::symlink_metadata(lock_path) {
+            Ok(_) => return Err(describe(io::ErrorKind::AlreadyExists.into())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(describe(error)),
+        }
+        // flock follows the inode; on Windows the handle retains its lock and
+        // the default share mode permits renaming the open file.
+        std::fs::rename(&pending_path, lock_path).map_err(describe)?;
+        file.set_path(lock_path.to_path_buf());
+        // The published lock is the collector's only evidence that this owner
+        // lives, so the published path must name the file this owner holds.
+        // Something that replaced the pending path between the lock and the
+        // rename would leave this owner holding a lock nobody can see.
+        let held = same_file::Handle::from_file(file.file().try_clone().map_err(describe)?)
+            .map_err(describe)?;
         let mut read_options = lease_open_options();
         read_options.read(true);
-        let mut create_options = read_options.clone();
-        create_options.create(true).truncate(false).write(true);
-        'restart: loop {
-            check_lease_file_if_present(lock_path).map_err(describe)?;
-            let file = open_regular_lease_file(&create_options, lock_path).map_err(describe)?;
-            let mut attempt = 1;
-            loop {
-                match file.try_lock() {
-                    Ok(()) => break,
-                    Err(std::fs::TryLockError::Error(error)) => return Err(describe(error)),
-                    Err(std::fs::TryLockError::WouldBlock) if attempt == OWNER_LOCK_ATTEMPTS => {
-                        return Err(describe(std::io::ErrorKind::WouldBlock.into()));
-                    }
-                    Err(std::fs::TryLockError::WouldBlock) => {
-                        attempt += 1;
-                        std::thread::sleep(OWNER_LOCK_RETRY);
-                    }
-                }
-            }
-            let held = same_file::Handle::from_file(file.try_clone().map_err(describe)?)
-                .map_err(describe)?;
-            match open_regular_lease_file(&read_options, lock_path)
-                .and_then(same_file::Handle::from_file)
-            {
-                Ok(at_path) if at_path == held => return Ok(file),
-                Ok(_) => continue 'restart,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue 'restart,
-                Err(error) => return Err(describe(error)),
-            }
+        let published = open_regular_lease_file(&read_options, lock_path)
+            .and_then(same_file::Handle::from_file)
+            .map_err(describe)?;
+        if published != held {
+            return Err(describe(io::Error::other(
+                "the published lock is not the file this owner locked",
+            )));
         }
+        Ok(file)
     }
 
     /// Count `keys` in and, when any was not held, rewrite the record. A failed
@@ -462,6 +576,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+type BeforeOwnerLockPublish = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_OWNER_LOCK_PUBLISH: std::cell::RefCell<Option<BeforeOwnerLockPublish>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(all(test, unix))]
 type BeforeOwnerLockOpen = Box<dyn FnOnce(&Path)>;
 
@@ -513,7 +636,61 @@ pub fn live_leases(db_path: &Path) -> Result<Vec<RevisionKey>, String> {
             format!("failed to list lease directory {}: {error}", dir.display())
         })?;
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some(LOCK_EXTENSION) {
+        let extension = path.extension().and_then(|ext| ext.to_str());
+        if extension == Some(PENDING_EXTENSION) {
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "failed to inspect lease file {}: {error}",
+                        path.display()
+                    ));
+                }
+            };
+            if metadata.is_file()
+                && metadata
+                    .modified()
+                    .map_err(|error| {
+                        format!("failed to inspect lease file {}: {error}", path.display())
+                    })?
+                    .elapsed()
+                    .is_ok_and(|age| age > PENDING_GRACE)
+            {
+                // Age alone does not prove the owner dead: one paused past the
+                // grace period still holds this lock, and may publish it at
+                // any moment. Remove the file only while holding its lock, and
+                // never the stem's record or staging file: an owner writes
+                // those only after publishing, so they are not this cleanup's
+                // to remove, and deleting them could drop a live lease.
+                let probe = match open_regular_lease_file(&read_options, &path) {
+                    Ok(probe) => probe,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(format!(
+                            "failed to open lease file {}: {error}",
+                            path.display()
+                        ));
+                    }
+                };
+                match probe.try_lock() {
+                    Ok(()) => {
+                        let probe = HeldFileLock::new(probe, path.clone());
+                        remove_ignoring_missing(&path);
+                        drop(probe);
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    Err(std::fs::TryLockError::Error(error)) => {
+                        return Err(format!(
+                            "failed to probe lease file {}: {error}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+        if extension != Some(LOCK_EXTENSION) {
             continue;
         }
         match entry.file_type() {
@@ -540,13 +717,10 @@ pub fn live_leases(db_path: &Path) -> Result<Vec<RevisionKey>, String> {
         };
         match probe.try_lock() {
             Ok(()) => {
-                // Dead owner. The probe lock is held while its files go,
-                // including the lock file itself: an owner that created this
-                // file but had not locked it yet cannot take the lock until
-                // the path is gone, and then its same-file check sends it to
-                // create a fresh one. Unlinking after the probe is released
-                // would let that owner lock a file about to be unlinked and
-                // become invisible to every later listing (#13570).
+                let probe = HeldFileLock::new(probe, path.clone());
+                // A published owner lock was already locked before rename.
+                // Keep the probe through cleanup so concurrent collectors do
+                // not mistake this dead owner's record for a live lease.
                 remove_ignoring_missing(&path.with_extension(RECORD_EXTENSION));
                 remove_ignoring_missing(&path.with_extension(STAGING_EXTENSION));
                 #[cfg(test)]
@@ -604,6 +778,27 @@ pub fn live_leases(db_path: &Path) -> Result<Vec<RevisionKey>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19654: inherited lease descriptors kept dead owners live"
+    )]
+    fn inherited_owner_descriptor_does_not_keep_lease_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        let registry = super::LeaseRegistry::new(&db);
+        let lease = registry.acquire([key(7)]).unwrap();
+        let owner = &lease.owner;
+        let inherited = owner.lock.as_ref().unwrap().file().try_clone().unwrap();
+        let alias = owner.lock_path.with_file_name("inherited.lock");
+        std::fs::hard_link(&owner.lock_path, &alias).unwrap();
+        std::fs::copy(&owner.json_path, alias.with_extension("json")).unwrap();
+        assert_eq!(super::live_leases(&db).unwrap(), vec![key(7)]);
+        drop(lease);
+        drop(registry);
+        assert!(super::live_leases(&db).unwrap().is_empty());
+        drop(inherited);
+    }
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
@@ -775,65 +970,95 @@ mod tests {
         "#13570: the collector unlinked a dead-looking lock file after releasing its probe, so a new owner could hold an unlinked lock"
     )]
     fn an_owner_racing_the_dead_owner_probe_never_holds_an_unlinked_lock() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().canonicalize().unwrap().join("cache.db");
         let dir = lease_dir(&db);
         std::fs::create_dir_all(&dir).unwrap();
-        // A new owner has created its lock file and not locked it yet, so the
-        // collector's probe succeeds and takes the owner for dead.
-        let lock_path = dir.join(format!("racer.{LOCK_EXTENSION}"));
+        let lock_path = dir.join("racer.lock");
         File::create(&lock_path).unwrap();
+        let racer_path = lock_path.clone();
+        BEFORE_DEAD_LOCK_UNLINK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                assert!(Owner::lock_file(&racer_path).is_err());
+            }));
+        });
+        assert!(live_leases(&db).unwrap().is_empty());
+        assert!(!lock_path.exists());
+    }
 
-        let owner = Rc::new(RefCell::new(None));
-        let locked_during_probe = Rc::new(RefCell::new(None));
-        // The receiver outlives the hook: the owner reports its lock after the
-        // probe is gone, which is the outcome this test expects.
-        let (locked, on_locked) = std::sync::mpsc::channel();
-        let on_locked = Rc::new(on_locked);
-        {
-            let owner = Rc::clone(&owner);
-            let locked_during_probe = Rc::clone(&locked_during_probe);
-            let on_locked = Rc::clone(&on_locked);
-            let racer_path = lock_path.clone();
-            BEFORE_DEAD_LOCK_UNLINK.with(|slot| {
-                *slot.borrow_mut() = Some(Box::new(move || {
-                    *owner.borrow_mut() = Some(std::thread::spawn(move || {
-                        let file = Owner::lock_file(&racer_path);
-                        locked.send(()).unwrap();
-                        file
-                    }));
-                    // Well inside the owner's retry window (20 x 5 ms).
-                    *locked_during_probe.borrow_mut() =
-                        Some(on_locked.recv_timeout(Duration::from_millis(20)).is_ok());
-                }));
-            });
-        }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16832: a collector probing a fresh owner lock made the owner give up after 100 ms"
+    )]
+    fn collector_ignores_a_locked_pending_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().canonicalize().unwrap().join("cache.db");
+        let hook_db = db.clone();
+        BEFORE_OWNER_LOCK_PUBLISH.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |pending| {
+                assert!(pending.is_file());
+                assert!(live_leases(&hook_db).unwrap().is_empty());
+                assert!(pending.is_file());
+            }));
+        });
+        let registry = LeaseRegistry::new(&db);
+        let _lease = registry.acquire([key(7)]).unwrap();
+        assert_eq!(live_leases(&db).unwrap(), vec![key(7)]);
+    }
 
-        assert_eq!(live_leases(&db).unwrap(), Vec::<RevisionKey>::new());
-        assert_eq!(
-            locked_during_probe.borrow_mut().take(),
-            Some(false),
-            "the owner took the lock while the collector still held its probe"
+    // Unix only: Windows keeps a deleted file's name while a handle is open,
+    // so the pending path cannot be recreated under the owner.
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_refuses_to_publish_a_replaced_pending_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().canonicalize().unwrap().join("cache.db");
+        BEFORE_OWNER_LOCK_PUBLISH.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|pending| {
+                std::fs::remove_file(pending).unwrap();
+                File::create(pending).unwrap();
+            }));
+        });
+        let registry = LeaseRegistry::new(&db);
+        let error = registry
+            .acquire([key(8)])
+            .expect_err("publishing a replaced pending file must fail");
+        assert!(
+            error.contains("not the file this owner locked"),
+            "unexpected error: {error}"
         );
-        let held = owner
-            .borrow_mut()
-            .take()
-            .expect("the probe found the racing owner's file")
-            .join()
-            .unwrap()
-            .expect("the owner locks a fresh file once the probe is gone");
-        assert_eq!(
-            same_file::Handle::from_file(held.try_clone().unwrap()).unwrap(),
-            same_file::Handle::from_path(&lock_path).unwrap(),
-            "the owner holds the lock file that is at its path"
-        );
-        // While the owner still holds it, a later listing sees a live owner.
-        assert_eq!(live_leases(&db).unwrap(), Vec::<RevisionKey>::new());
-        assert!(lock_path.exists(), "a live owner's lock file is kept");
-        drop(held);
+    }
+
+    #[test]
+    fn collector_removes_only_old_pending_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().canonicalize().unwrap().join("cache.db");
+        let dir = lease_dir(&db);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.new");
+        let fresh = dir.join("fresh.new");
+        let old_file = File::create(&old).unwrap();
+        old_file
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        File::create(&fresh).unwrap();
+        // An old pending file whose owner is alive: still locked, perhaps
+        // about to publish. Its stem's record belongs to that owner.
+        let paused = dir.join("paused.new");
+        let paused_file = File::create(&paused).unwrap();
+        paused_file
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        paused_file.try_lock().unwrap();
+        File::create(paused.with_extension(RECORD_EXTENSION)).unwrap();
+        File::create(paused.with_extension(STAGING_EXTENSION)).unwrap();
+        assert!(live_leases(&db).unwrap().is_empty());
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        assert!(paused.exists());
+        assert!(paused.with_extension(RECORD_EXTENSION).exists());
+        assert!(paused.with_extension(STAGING_EXTENSION).exists());
+        drop(paused_file);
     }
 
     #[test]

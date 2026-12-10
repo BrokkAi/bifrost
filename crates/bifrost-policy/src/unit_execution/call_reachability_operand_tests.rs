@@ -196,6 +196,7 @@ fn try_evaluate_with(
         cancellation: None,
         limits,
         depth_opt_in: false,
+        barrier_out_at_sinks: false,
         workspace_files: &files,
         subject_batch: None,
         guard_identity: None,
@@ -222,7 +223,8 @@ fn try_evaluate_with(
     // constraints and encode successfully, rather than only enter the front cache.
     store.lock().unwrap().inner.flush().unwrap();
     assert_eq!(
-        sliced.merged.completion() == brokk_bifrost_rql::CodeQueryCompletion::Complete,
+        sliced.merged.completion()
+            == brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete,
         complete
     );
     store.lock().unwrap().events.lock().unwrap().scanned_files = sliced.merged.work.scanned_files;
@@ -242,7 +244,7 @@ fn try_evaluate_with(
     );
     assert_eq!(
         cold.completion,
-        brokk_bifrost_rql::CodeQueryCompletion::Complete
+        brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
     );
     let items: Vec<_> = cold.rows.iter().map(|row| &row.item).collect();
     let evidence: Vec<_> = cold.rows.iter().map(|row| &row.evidence).collect();
@@ -271,7 +273,7 @@ fn sink_rows(workspace: &WorkspaceAnalyzer) -> serde_json::Value {
     );
     assert_eq!(
         result.completion,
-        brokk_bifrost_rql::CodeQueryCompletion::Complete
+        brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
     );
     serde_json::to_value(result.rows).unwrap()
 }
@@ -747,10 +749,9 @@ fn call_reachability_content_incomplete_sink_keeps_its_typed_cause() {
     // Preserve the producer's actual typed causes. SemanticResultsOmitted
     // currently has an inherent operational classification, even when its
     // underlying traversal gap is content-dependent; demand must not rewrite it.
-    use brokk_bifrost_rql::query::CodeQueryPlanSource;
-    use brokk_bifrost_rql::structural::search::{
-        CallReachabilityOperands, execute_call_reachability_sink,
-    };
+    use brokk_bifrost_rql_api::query::CodeQueryPlanSource;
+    use brokk_bifrost_rql_api::structural::search::call_reachability_operands::CallReachabilityOperands;
+    use brokk_bifrost_rql_api::structural::search::execute_call_reachability_sink;
     let CodeQueryPlanSource::CallReachability(operator) = &query.plan.source else {
         unreachable!()
     };
@@ -907,7 +908,7 @@ fn legacy_call_sites_from_retained_work_keeps_call_site_charges() {
     );
     assert_eq!(
         result.completion,
-        brokk_bifrost_rql::CodeQueryCompletion::Complete
+        brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
     );
     // First captured from the retained seed product written by 08e4dc8aa9 (shared
     // measure binary SHA256 92caafa43f7507df3e42477423e5ed4f26f0eb707433fb954441e80016206fed).

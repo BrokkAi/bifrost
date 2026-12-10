@@ -780,6 +780,16 @@ impl TaintTransferSummary {
         })
     }
 
+    fn replay_ranges(
+        &self,
+        input: &StableTaintFact,
+    ) -> (std::ops::Range<usize>, std::ops::Range<usize>, usize) {
+        let rows = self.row_range(input);
+        let observations = self.observation_range(input);
+        let reservation = rows.len().saturating_add(observations.len());
+        (rows, observations, reservation)
+    }
+
     pub fn retained_bytes(&self) -> usize {
         size_of::<Self>()
             .saturating_add(self.key.retained_bytes())
@@ -940,13 +950,19 @@ impl TaintContractSet {
         semantics: &TaintSemanticSummarySet<'_>,
         request: &mut DataflowRequest<'_>,
     ) -> Result<Self, TaintTransferSummaryError> {
+        // A symbolic gap can become non-empty for a later source class. Never
+        // reuse its procedure; the dependency closure also excludes callers.
+        let gap_procedures: HashSet<_> = plan
+            .write_gaps()
+            .map(|(_, binding)| binding.point.procedure().clone())
+            .collect();
         let mut builders = HashMap::<ProcedureHandle, PreparedTaintContractBuilder>::new();
         for (procedure, identity) in plan.value_flow().carrier_summary_identities() {
             if request.cancellation.is_cancelled() {
-                return Ok(Self {
-                    by_procedure: HashMap::new(),
-                    by_key: HashMap::new(),
-                });
+                return Ok(Self::empty());
+            }
+            if gap_procedures.contains(&procedure) {
+                continue;
             }
             let Some(semantic) = semantics.unique_summary_for(&procedure) else {
                 continue;
@@ -960,10 +976,7 @@ impl TaintContractSet {
 
         for binding in plan.sources() {
             if request.cancellation.is_cancelled() {
-                return Ok(Self {
-                    by_procedure: HashMap::new(),
-                    by_key: HashMap::new(),
-                });
+                return Ok(Self::empty());
             }
             let spec = plan
                 .value_flow()
@@ -1071,10 +1084,7 @@ impl TaintContractSet {
         }
         for binding in plan.sinks() {
             if request.cancellation.is_cancelled() {
-                return Ok(Self {
-                    by_procedure: HashMap::new(),
-                    by_key: HashMap::new(),
-                });
+                return Ok(Self::empty());
             }
             let spec = plan
                 .value_flow()
@@ -1315,10 +1325,7 @@ impl TaintContractSet {
         let mut by_procedure = HashMap::new();
         for (root_key, (root_procedure, root_local, observers)) in &local {
             if request.cancellation.is_cancelled() {
-                return Ok(Self {
-                    by_procedure: HashMap::new(),
-                    by_key: HashMap::new(),
-                });
+                return Ok(Self::empty());
             }
             let Some(node_id) = node_by_member.get(root_key).copied() else {
                 continue;
@@ -1722,12 +1729,10 @@ impl ReusableIdeSummaryProvider<TaintFact, AttributedTaintFunction> for TaintSum
             return Ok(None);
         };
         let called_procedures = self.called_procedures(procedure, contract);
-        let row_range = summary.row_range(&entry);
-        let observation_range = summary.observation_range(&entry);
+        let (row_range, observation_range, reservation) = summary.replay_ranges(&entry);
         let rows = row_range.len();
-        let observations = observation_range.len();
         if let Some(termination) = request.reserve(SolverWork {
-            callback_rows: rows.saturating_add(observations),
+            callback_rows: reservation,
             propagated_outputs: rows,
             ..SolverWork::default()
         }) {
@@ -2176,13 +2181,15 @@ fn flatten_taint_observations(
     let mut worklist = VecDeque::<FlattenedObservationKey>::new();
     for (reached, function) in result.result().reached_jump_functions() {
         entries.insert(reached.entry().clone());
-        let observation = StableTaintFact::from_live(
-            *result
-                .fact_result()
-                .fact(reached.fact())
-                .ok_or(TaintTransferSummaryError::InvalidFact)?,
-            plan,
-        )?;
+        let live_fact = *result
+            .fact_result()
+            .fact(reached.fact())
+            .ok_or(TaintTransferSummaryError::InvalidFact)?;
+        // Gap observations are terminal and cannot be stored in summaries.
+        if live_fact.write_gap().is_some() {
+            continue;
+        }
+        let observation = StableTaintFact::from_live(live_fact, plan)?;
         if matches!(observation, StableTaintFact::SinkObservation { .. }) {
             continue;
         }

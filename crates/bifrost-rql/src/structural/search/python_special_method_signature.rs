@@ -332,6 +332,15 @@ pub(super) fn python_special_method_context(
                 body: PlaceholderBody::Unknown("source_limit"),
             });
         }
+        outcome @ StructuralSyntaxLimitedOutcome::Stopped(_) => {
+            return Some(PythonSpecialMethodContext {
+                arity,
+                staticmethod: None,
+                body: PlaceholderBody::Unknown(
+                    outcome.stop_reason().expect("stopped syntax has a reason"),
+                ),
+            });
+        }
         StructuralSyntaxLimitedOutcome::Cancelled => {
             return Some(PythonSpecialMethodContext {
                 arity,

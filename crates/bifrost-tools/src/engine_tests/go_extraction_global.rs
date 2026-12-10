@@ -858,14 +858,11 @@ mod go_extraction_tests_global {
                     let reason = ResolutionIncompleteReason::UnsupportedSemantic(
                         SemanticId::for_test(b"inventory-gap"),
                     );
-                    source.root_reverse_inventory_completion = ResolutionCompletion::Incomplete(
-                        if count == 1 {
-                            vec![reason, reason]
-                        } else {
-                            Vec::new()
-                        }
-                        .into(),
-                    );
+                    source.root_reverse_inventory_completion = if count == 1 {
+                        ResolutionCompletion::incomplete([reason, reason])
+                    } else {
+                        ResolutionCompletion::Complete
+                    };
                     let demand = ResolutionLookupSemanticRecipe::new(
                         Language::Go,
                         ResolutionNamespace::Value,
@@ -1329,11 +1326,11 @@ mod go_extraction_tests_global {
 
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionIdentifierRole;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
 
@@ -1392,11 +1389,13 @@ mod go_extraction_tests_global {
 
         use brokk_bifrost_test_macros::hardwon;
 
-        use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: tests :: native_query_plan_tests :: shared_support :: registry ;
+        use brokk_bifrost_store::analyzer::store:: resolution_operation :: tests :: native_query_plan_tests :: shared_support :: registry ;
 
         #[test]
         fn go_target_key_acquisition_access_cost() {
-            use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, PersistBatchTargets};
+            use brokk_bifrost_analysis::analyzer::store::{
+                ConcreteAnalyzerStore, PersistBatchTargets,
+            };
             use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
             use brokk_bifrost_core::analyzer::Language;
             use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
@@ -1407,14 +1406,14 @@ mod go_extraction_tests_global {
             const BLOB_QUERY: &str = "SELECT unit_key FROM code_units WHERE blob_id = ?1 AND identifier = ?2 AND in_declarations = 1";
 
             let root = tempfile::tempdir().expect("Go access cost project root");
-            let store = AnalyzerStore::open_ephemeral().expect("Go access cost store");
+            let store = ConcreteAnalyzerStore::open_ephemeral().expect("Go access cost store");
             let generation = store
                 .ensure_language_epoch_value("go", "go-access-cost-v1")
                 .expect("Go access cost language epoch");
             store
                 .ensure_resolution_producer_epoch("go", Language::Go)
                 .expect("Go access cost producer epoch");
-            let adapter = GoAdapter;
+            let adapter = GoAdapter::default();
 
             for size in [20, 100, 300] {
                 let mut prepared = Vec::new();
@@ -1435,7 +1434,7 @@ mod go_extraction_tests_global {
                     let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes())
                         .expect("hash Go access cost source");
                     prepared.push(
-                        AnalyzerStore::prepare_parsed_blob(
+                        ConcreteAnalyzerStore::prepare_parsed_blob(
                             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                             generation,
                             &adapter,
@@ -1444,8 +1443,9 @@ mod go_extraction_tests_global {
                         .expect("prepare Go access cost blob"),
                     );
                 }
-                let (outcomes, _) =
-                    store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+                let (outcomes, _) = store
+                    .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+                    .unwrap();
                 assert!(
                     outcomes.iter().all(|outcome| outcome.error.is_none()),
                     "{outcomes:#?}"
@@ -1506,7 +1506,9 @@ mod go_extraction_tests_global {
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
         )]
         fn go_target_key_selected_query_cost_across_blobs() {
-            use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, PersistBatchTargets};
+            use brokk_bifrost_analysis::analyzer::store::{
+                ConcreteAnalyzerStore, PersistBatchTargets,
+            };
             use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
             use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
             use git2::{ObjectType, Oid};
@@ -1523,7 +1525,7 @@ mod go_extraction_tests_global {
                 .store
                 .ensure_language_epoch_value("go", "resolution-operation-go-root-test-v1")
                 .unwrap();
-            let adapter = GoAdapter;
+            let adapter = GoAdapter::default();
             let mut smallest: Option<[i32; 3]> = None;
             for (prior, size) in [(3, 20), (20, 100), (100, 300)] {
                 let mut prepared = Vec::new();
@@ -1535,7 +1537,7 @@ mod go_extraction_tests_global {
                     let (state, _) = parsed_go_state(fixture._project_root.path(), &path, &source);
                     let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap();
                     prepared.push(
-                        AnalyzerStore::prepare_parsed_blob(
+                        ConcreteAnalyzerStore::prepare_parsed_blob(
                             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
                             generation,
                             &adapter,
@@ -1546,7 +1548,8 @@ mod go_extraction_tests_global {
                 }
                 let (outcomes, _) = fixture
                     .store
-                    .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+                    .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+                    .unwrap();
                 assert!(
                     outcomes.iter().all(|outcome| outcome.error.is_none()),
                     "{outcomes:#?}"
@@ -1568,9 +1571,9 @@ mod go_extraction_tests_global {
                 let keys_json = serde_json::to_string(&keys).unwrap();
                 let mut steps = Vec::new();
                 for (name, sql, binds) in [
-                    ("acquisition", brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::go_target_key_acquisition_sql_for_test(), vec![rusqlite::types::Value::Integer(ordinal), rusqlite::types::Value::Text("go".to_owned()), rusqlite::types::Value::Text("String".to_owned())]),
-                    ("unresolved", brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::go_unresolved_route_sql_for_test(), vec![rusqlite::types::Value::Integer(ordinal)]),
-                    ("nomination", brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::go_target_nominated_semantics_sql_for_test(), vec![rusqlite::types::Value::Integer(ordinal), rusqlite::types::Value::Text(keys_json.clone())]),
+                    ("acquisition", brokk_bifrost_store::analyzer::store::resolution_operation::native_units::go_target_key_acquisition_sql_for_test(), vec![rusqlite::types::Value::Integer(ordinal), rusqlite::types::Value::Text("go".to_owned()), rusqlite::types::Value::Text("String".to_owned())]),
+                    ("unresolved", brokk_bifrost_store::analyzer::store::resolution_operation::native_units::go_unresolved_route_sql_for_test(), vec![rusqlite::types::Value::Integer(ordinal)]),
+                    ("nomination", brokk_bifrost_store::analyzer::store::resolution_operation::native_units::go_target_nominated_semantics_sql_for_test(), vec![rusqlite::types::Value::Integer(ordinal), rusqlite::types::Value::Text(keys_json.clone())]),
                 ] {
                     let plan: Vec<String> = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                         .unwrap().query_map(rusqlite::params_from_iter(binds.iter()), |row| row.get(3))
@@ -1657,8 +1660,8 @@ mod go_extraction_tests_global {
         )]
         fn go_target_keys_match_full_units_and_selected_anchor() {
             use brokk_bifrost_analysis::analyzer::resolution::SelectedResolutionMountOrdinal;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoTargetKeys;
             use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::GoTargetKeys;
 
             let source = "package consumer\ntype Left struct{}\ntype Right struct{}\nfunc (Left) Run() {}\nfunc (Right) Run() {}\nfunc Helper() {}\n";
             let fixture = GoRootResolutionOperationFixture::with_sources([
@@ -1678,7 +1681,7 @@ mod go_extraction_tests_global {
                 [GO_ROOT_CONSUMER_PATH], |row| row.get(0),
             ).unwrap();
             let ordinal = SelectedResolutionMountOrdinal::new(ordinal);
-            let sql = brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::go_target_key_acquisition_sql_for_test();
+            let sql = brokk_bifrost_store::analyzer::store::resolution_operation::native_units::go_target_key_acquisition_sql_for_test();
             let plan: Vec<String> = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
@@ -1748,8 +1751,8 @@ mod go_extraction_tests_global {
         )]
         fn go_target_keys_keep_equal_rows_and_refuse_broken_hydration() {
             use brokk_bifrost_analysis::analyzer::resolution::SelectedResolutionMountOrdinal;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoTargetKeys;
             use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::GoTargetKeys;
             use rusqlite::params;
 
             // "equal" copies the target row under a second key; "corrupt"
@@ -1778,7 +1781,7 @@ mod go_extraction_tests_global {
                 );
                 // Fixture rows: code_units belongs to the sealed blob-row family.
                 fixture.store.conn.execute_fixture(move |conn| {
-                    conn.execute_batch("PRAGMA foreign_keys = ON; DROP TRIGGER code_unit_fq_segments_no_insert_after_completion; DROP TRIGGER code_unit_fq_segments_no_delete_after_completion").unwrap();
+                    conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
                     let (blob, key): (i64, i64) = conn.query_row(
                         "SELECT blob_id,unit_key FROM code_units WHERE identifier='Helper' AND in_declarations=1 LIMIT 1",
                         [], |row| Ok((row.get(0)?,row.get(1)?)),
@@ -1833,8 +1836,8 @@ mod go_extraction_tests_global {
         )]
         fn go_unresolved_route_boundary_shapes() {
             use brokk_bifrost_analysis::analyzer::resolution::SelectedResolutionMountOrdinal;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoUnresolvedRoute;
             use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::GoUnresolvedRoute;
             use rusqlite::params;
 
             for mode in [
@@ -1871,7 +1874,7 @@ mod go_extraction_tests_global {
                         .unwrap(),
                 );
                 fixture.store.conn.execute_fixture(move |conn| {
-                    conn.execute_batch("PRAGMA foreign_keys=ON; DROP TRIGGER source_declaration_units_no_delete_after_seal; DROP TRIGGER source_declaration_units_no_update_after_seal; DROP TRIGGER source_native_declaration_bridges_no_delete_after_seal; DROP TRIGGER source_declarations_no_update_after_seal; DROP TRIGGER source_go_types_no_insert_after_seal").unwrap();
+                    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
                     let identifier = if mode == "other_file" { "Other" } else { "Helper" };
                     let (blob, key): (i64, i64) = conn.query_row("SELECT blob_id,unit_key FROM code_units WHERE identifier=?1 AND in_declarations=1 LIMIT 1", [identifier], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
                     let missing_key: i64 = conn.query_row("SELECT MAX(unit_key)+100 FROM code_units WHERE blob_id=?1", [blob], |row| row.get(0)).unwrap();
@@ -1969,7 +1972,7 @@ mod go_extraction_tests_global {
             let operation = fixture.open_ready(&cancellation);
             let conn = operation.ready.inventory.connection();
             let ordinal: i64 = conn.query_row("SELECT mount_ordinal FROM temp.selected_resolution_mounts WHERE persisted_relative_path=?1", [GO_ROOT_CONSUMER_PATH], |row| row.get(0)).unwrap();
-            let sql = brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::go_unresolved_route_sql_for_test();
+            let sql = brokk_bifrost_store::analyzer::store::resolution_operation::native_units::go_unresolved_route_sql_for_test();
             let plan: Vec<String> = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
@@ -2030,7 +2033,7 @@ mod go_extraction_tests_global {
                 [blob_id], |row| row.get(0),
             ).unwrap();
             let keys = serde_json::to_string(&[unit_key]).unwrap();
-            let sql = brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::go_target_nominated_semantics_sql_for_test();
+            let sql = brokk_bifrost_store::analyzer::store::resolution_operation::native_units::go_target_nominated_semantics_sql_for_test();
             let plan: Vec<String> = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
@@ -2069,7 +2072,7 @@ mod go_extraction_tests_global {
 
         #[test]
         fn go_reverse_target_ignores_unrelated_multi_unit_struct_method() {
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::GoReverseCandidateOutcome;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::GoReverseCandidateOutcome;
             let source = "package consumer\ntype Outer struct { A, B struct { X int } }\ntype Worker struct{}\nfunc (Worker) Run() error { return nil }\n";
             let fixture = GoRootResolutionOperationFixture::with_sources([
                 source,
@@ -2089,10 +2092,10 @@ mod go_extraction_tests_global {
                     .clone()
             };
             let cancellation = CancellationToken::new();
-            let operation = fixture.open_ready(&cancellation);
+            let operation = fixture.open_go_ready(context, &cancellation);
             let worker = selected_consumer_unit(&unit("Worker.Run"));
             let match_result = operation.go_hierarchy_definition_match(&worker, &cancellation, &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession::unbounded()).unwrap();
-            assert!(matches!(match_result, brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch::Found(_)), "{match_result:?}");
+            assert!(matches!(match_result, brokk_bifrost_store::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch::Found(_)), "{match_result:?}");
             let result = operation
                 .go_reverse_candidate_sites(&worker, context, true, &[0; 32], &cancellation)
                 .unwrap();
@@ -2115,9 +2118,9 @@ mod go_extraction_tests_global {
             "#9224: an unrelated malformed definition made every target match in its file Unavailable"
         )]
         fn go_target_match_keeps_unrelated_conflicts_out_of_scope() {
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::GoReverseCandidateOutcome;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch;
             use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::GoReverseCandidateOutcome;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch;
             use rusqlite::params;
 
             const SOURCE: &str =
@@ -2183,7 +2186,7 @@ mod go_extraction_tests_global {
                     assert!(violations.is_empty(), "{mode}: {violations:?}");
                 });
                 let cancellation = CancellationToken::new();
-                let operation = fixture.open_ready(&cancellation);
+                let operation = fixture.open_go_ready(context, &cancellation);
                 let answer = operation
                     .go_hierarchy_definition_match(
                         &target,
@@ -2278,9 +2281,9 @@ mod go_extraction_tests_global {
 
         #[test]
         fn go_import_spec_does_not_refuse_hierarchy_or_reverse_targets() {
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::GoReverseCandidateOutcome;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch;
             use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::GoReverseCandidateOutcome;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch;
 
             let mut observed = Vec::new();
             for import in ["", "import \"example.test/root/provider\"\n"] {
@@ -2298,7 +2301,7 @@ mod go_extraction_tests_global {
                 let (state, _) =
                     parsed_go_state(fixture._project_root.path(), GO_ROOT_CONSUMER_PATH, &source);
                 let cancellation = CancellationToken::new();
-                let operation = fixture.open_ready(&cancellation);
+                let operation = fixture.open_go_ready(context, &cancellation);
                 let mut shape = Vec::new();
                 for name in ["Runner", "Worker.Run"] {
                     let unit = selected_consumer_unit(
@@ -2331,7 +2334,7 @@ mod go_extraction_tests_global {
 
         #[test]
         fn go_inline_interface_neighbor_reverse_target_must_cover_worker() {
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::GoReverseCandidateOutcome;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::GoReverseCandidateOutcome;
             let source = "package consumer\ntype Outer struct { A, B interface { Run() error } }\ntype Worker struct{}\nfunc (Worker) Run() error { return nil }\n";
             let fixture = GoRootResolutionOperationFixture::with_sources([
                 source,
@@ -2350,9 +2353,9 @@ mod go_extraction_tests_global {
                     .expect("Worker.Run"),
             );
             let cancellation = CancellationToken::new();
-            let operation = fixture.open_ready(&cancellation);
+            let operation = fixture.open_go_ready(context, &cancellation);
             let match_result = operation.go_hierarchy_definition_match(&worker, &cancellation, &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession::unbounded()).unwrap();
-            assert!(matches!(match_result, brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch::Found(_)), "{match_result:?}");
+            assert!(matches!(match_result, brokk_bifrost_store::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch::Found(_)), "{match_result:?}");
             let result = operation
                 .go_reverse_candidate_sites(&worker, context, true, &[0; 32], &cancellation)
                 .unwrap();
@@ -2370,8 +2373,8 @@ mod go_extraction_tests_global {
         fn go_hierarchy_lookup_blobs_and_selection_coverage() {
             use brokk_bifrost_analysis::analyzer::resolution::fact_source::TypedFactPageVisitor;
             use brokk_bifrost_analysis::analyzer::resolution::model::{SemanticId, SharedNameId};
-            use brokk_bifrost_analysis::analyzer::store::resolution::TypedFactRelation;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_context::GoHierarchySelectionCoverage;
+            use brokk_bifrost_store::analyzer::store::resolution::TypedFactRelation;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_context::GoHierarchySelectionCoverage;
             use rusqlite::params;
 
             let fixture = GoRootResolutionOperationFixture::with_sources([
@@ -2409,7 +2412,7 @@ mod go_extraction_tests_global {
                 ).unwrap();
                 let name = SemanticId::shared_name(SharedNameId::interned(id));
                 let mut found = Vec::new();
-                let mut callback = |page: &[brokk_bifrost_analysis::analyzer::store::resolution_typed::GoLookupCandidate]| {
+                let mut callback = |page: &[brokk_bifrost_store::analyzer::store::resolution_typed::GoLookupCandidate]| {
                     found.extend_from_slice(page);
                     Ok(true)
                 };
@@ -2476,13 +2479,12 @@ mod go_extraction_tests_global {
             // Both relations use this same indexed membership statement; only
             // the relation literal differs.
             let pin =
-                brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned(
+                brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned(
                     "selected_typed_shared_membership",
                 );
             let plan =
-                brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::plan_rows(
-                    conn,
-                    &pin,
+                brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::plan_rows(
+                    conn, &pin,
                 )
                 .unwrap();
             assert!(
@@ -2548,7 +2550,7 @@ mod go_extraction_tests_global {
         )]
         fn go_selected_type_support_is_local_and_role_filtered() {
             use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::GoTypeSupport;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoTypeSupport;
             use rusqlite::params;
 
             let fixture = GoRootResolutionOperationFixture::with_sources([
@@ -2599,7 +2601,7 @@ mod go_extraction_tests_global {
         )]
         fn go_alias_type_support_uses_typed_interface_evidence_with_or_without_bridge() {
             use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::GoTypeSupport;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoTypeSupport;
             use rusqlite::params;
 
             let fixture = GoRootResolutionOperationFixture::with_sources([
@@ -2659,10 +2661,6 @@ mod go_extraction_tests_global {
             fixture.store.conn.execute_fixture(|conn| {
                 // Model an already-published blob from the old producer, which
                 // emitted this alias without a bridge. This store is isolated.
-                conn.execute_batch(
-                    "DROP TRIGGER source_native_declaration_bridges_no_delete_after_seal",
-                )
-                .unwrap();
                 conn.execute(
                     "DELETE FROM source_native_declaration_bridges
                      WHERE (blob_id, declaration_id) IN
@@ -2830,6 +2828,222 @@ mod go_extraction_tests_global {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).unwrap();
             SemanticId::local(ordinal, key)
+        }
+
+        #[test]
+        #[hardwon("#16491: selected Go aliases repeatedly scanned unrelated workspace facts")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: compare selected SQL plans on a fixture, not a production answer"
+        )]
+        fn go_alias_member_projection_matches_original_for_selected_types() {
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
+
+            // Include distinct literal aliases, a named chain, a cycle, and an
+            // ambiguous duplicate name. Source facts retain open cases.
+            let mut provider = String::from(
+                "package provider; type Literal = interface { M(); N() }; type Wrapped = (interface { Q() }); type Chain = Literal; type CycleA = CycleB; type CycleB = CycleA; type Ambiguous = interface { X() }; type Ambiguous = interface { Y() }; type Other struct{}; ",
+            );
+            for index in 0..64 {
+                provider.push_str(&format!(
+                    "type Many{index} = interface {{ Method{index}() }}; "
+                ));
+            }
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                &provider,
+                "package provider; type OtherFile = interface { Z() }",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let coordinates = conn.prepare(
+                "SELECT DISTINCT mount.mount_ordinal,member.definition_key FROM temp.selected_resolution_mounts mount JOIN resolution_package_members member ON member.blob_id=mount.blob_id AND member.namespace='type' WHERE mount.semantic_language='go' ORDER BY 1,2"
+            ).unwrap().query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert!(!coordinates.is_empty());
+
+            let current = pinned("go_alias_member_declarations").sql;
+            let start = current
+                .find("SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id")
+                .unwrap();
+            let end = current
+                .find("),\nhead(blob_id,type_id,depth,pointer_hops")
+                .unwrap();
+            let old_seed = "SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id FROM json_each(?1) request JOIN temp.selected_resolution_mounts seed_mount ON seed_mount.mount_ordinal=json_extract(request.value,'$[0]') JOIN main.source_go_aliases alias ON alias.blob_id=seed_mount.blob_id WHERE alias.target_type_id IS NOT NULL";
+            // Recreate the c538 projection and the original pre-c538 SQL;
+            // neither carries a requested key through the recursive walk.
+            let previous = current
+                .replace(
+                    ",\n                        json_extract(request.value,'$[1]')",
+                    "",
+                )
+                .replace(",requested_definition_key", "")
+                .replace(",input.requested_definition_key", "")
+                .replace(",head.requested_definition_key", "")
+                .replace(
+                    " alias_member INDEXED BY resolution_package_members_definition",
+                    " alias_member",
+                )
+                .replace(
+                    " AND alias_member.definition_key=head.requested_definition_key",
+                    "",
+                );
+            let previous_start = previous
+                .find("SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id")
+                .unwrap();
+            let previous_end = previous
+                .find("),\nhead(blob_id,type_id,depth,pointer_hops")
+                .unwrap();
+            let original = format!(
+                "{}{}{}",
+                &previous[..previous_start],
+                old_seed,
+                &previous[previous_end..]
+            )
+            .replace("\n          CROSS JOIN main.", "\n          JOIN main.");
+            assert!(end > start);
+            let read = |sql: &str, requests: &[(u32, u32)]| {
+                let input = serde_json::to_string(requests).unwrap();
+                conn.prepare(sql)
+                    .unwrap()
+                    .query_map([input], |row| {
+                        Ok((
+                            row.get::<_, u32>(0)?,
+                            row.get::<_, u32>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, u32>(3)?,
+                        ))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            let original_all = read(&original, &coordinates);
+            assert!(
+                !original_all.is_empty(),
+                "fixture must project at least one literal alias"
+            );
+            assert!(
+                original_all.len() >= 64,
+                "same-file alias batch must project each method"
+            );
+            assert_eq!(read(&previous, &coordinates), original_all);
+            assert_eq!(read(&current, &coordinates), original_all);
+            for coordinate in &coordinates {
+                assert_eq!(
+                    read(&current, &[*coordinate]),
+                    read(&original, &[*coordinate])
+                );
+            }
+            let mut repeated = coordinates.clone();
+            repeated.extend_from_slice(&coordinates);
+            assert_eq!(read(&current, &repeated), read(&original, &repeated));
+            assert_eq!(read(&current, &repeated), read(&previous, &repeated));
+
+            // The shared helper also feeds these four hierarchy readers. Replay
+            // their original join order with real alias/method coordinates.
+            use rusqlite::types::Value;
+            let provider_mount: u32 = conn.query_row(
+                "SELECT mount_ordinal FROM temp.selected_resolution_mounts WHERE persisted_relative_path=?1",
+                [GO_ROOT_PROVIDER_PATH], |row| row.get(0),
+            ).unwrap();
+            let (mount, _, name, method) = original_all
+                .iter()
+                .find(|(mount, _, name, _)| *mount == provider_mount && name == "Method0")
+                .expect("the large provider's first literal-alias method is projected");
+            let blob: i64 = conn
+                .query_row(
+                    "SELECT blob_id FROM temp.selected_resolution_mounts WHERE mount_ordinal=?1",
+                    [mount],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let m = Value::Integer(i64::from(*mount));
+            let method = Value::Integer(i64::from(*method));
+            let name = Value::Text(name.clone());
+            let context = Value::Integer(context);
+            let role = Value::Text("go".to_string());
+            let cases = [
+                (
+                    "go_unprojected_interface_method",
+                    vec![Value::Integer(blob), name.clone()],
+                ),
+                (
+                    "go_method_interface_owners",
+                    vec![
+                        m.clone(),
+                        Value::Integer(blob),
+                        name,
+                        context.clone(),
+                        role.clone(),
+                    ],
+                ),
+                (
+                    "go_interface_owner_for_method",
+                    vec![m.clone(), method.clone(), context.clone(), role.clone()],
+                ),
+                (
+                    "go_hierarchy_method_identity",
+                    vec![m, method, context, role],
+                ),
+            ];
+            let spelling_joins = r#"
+          CROSS JOIN main.resolution_identities alias_identity INDEXED BY resolution_identities_spelling
+           ON alias_identity.spelling=alias.name
+          CROSS JOIN main.resolution_semantic_catalog alias_lookup INDEXED BY resolution_semantic_catalog_shared_identity
+           ON alias_lookup.shared_identity=alias_identity.id AND alias_lookup.blob_id=alias.blob_id
+          CROSS JOIN main.resolution_package_members alias_member INDEXED BY resolution_package_members_lookup
+           ON alias_member.blob_id=alias.blob_id AND alias_member.lookup_key=alias_lookup.local_key
+           AND alias_member.namespace='type'"#;
+            let old_joins = r#"
+          CROSS JOIN main.resolution_package_members alias_member
+           ON alias_member.blob_id=alias.blob_id AND alias_member.namespace='type'
+          CROSS JOIN main.resolution_semantic_catalog alias_lookup
+           ON alias_lookup.blob_id=alias_member.blob_id
+           AND alias_lookup.local_key=alias_member.lookup_key
+          CROSS JOIN main.resolution_identities alias_identity
+           ON alias_identity.id=alias_lookup.shared_identity
+           AND alias_identity.spelling=alias.name"#;
+            for (name, params) in cases {
+                let current = pinned(name).sql;
+                assert!(
+                    current.contains(spelling_joins),
+                    "{name}: spelling joins are present"
+                );
+                let previous = current.replace(spelling_joins, old_joins);
+                let master =
+                    previous.replace("\n          CROSS JOIN main.", "\n          JOIN main.");
+                let read = |label: &str, sql: &str| {
+                    let mut plan_statement =
+                        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                    let plan = plan_statement
+                        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                            row.get::<_, String>(3)
+                        })
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    let mut statement = conn.prepare(sql).unwrap();
+                    let columns = statement.column_count();
+                    let rows = statement
+                        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                            (0..columns)
+                                .map(|i| row.get::<_, Value>(i))
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                        })
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+                    eprintln!("#16491 {name} {label} steps={steps} rows={rows:?} plan={plan:?}");
+                    rows
+                };
+                let actual = read("new", &current);
+                assert_eq!(actual, read("a615", &previous), "{name}: previous");
+                assert_eq!(actual, read("master", &master), "{name}: master");
+            }
         }
 
         #[test]
@@ -4121,7 +4335,7 @@ mod go_extraction_tests_global {
             );
             assert!(family.implements.read_keys.coverage.is_some());
             assert!(family.implements.read_keys.names.iter().any(|key| {
-                key.relation == brokk_bifrost_analysis::analyzer::store::resolution::TypedFactRelation::InterfaceMethodLookup
+                key.relation == brokk_bifrost_store::analyzer::store::resolution::TypedFactRelation::InterfaceMethodLookup
             }));
             let decoy_method: (u32, u32) = conn.query_row(
                 "SELECT mount.mount_ordinal,semantic.semantic_key FROM temp.selected_resolution_mounts mount JOIN source_go_callables callable ON callable.blob_id=mount.blob_id JOIN source_native_declaration_bridges bridge ON bridge.blob_id=callable.blob_id AND bridge.declaration_id=callable.declaration_id JOIN resolution_semantic_sites semantic ON semantic.blob_id=bridge.blob_id AND semantic.source_site=bridge.source_site AND semantic.semantic_role='definition' WHERE mount.persisted_relative_path=?1 AND callable.name='M'",
@@ -4306,11 +4520,11 @@ mod go_extraction_tests_global {
             use brokk_bifrost_analysis::analyzer::resolution::ResolutionTypeRef;
             use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
             use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::GoStrictPositiveStopProbe;
             use brokk_bifrost_core::analyzer::usages::receiver_analysis::{
                 ReceiverAnalysisBudget, ReceiverBudgetLimit,
             };
             use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoStrictPositiveStopProbe;
             use rusqlite::params;
 
             let fixture = GoRootResolutionOperationFixture::with_sources([
@@ -4605,7 +4819,7 @@ type aliasPointerMixed struct { *MixedAlias }
             let alias_target_names = statement.query_map(
                 params![
                     GO_ROOT_CONSUMER_PATH,
-                    brokk_bifrost_analysis::analyzer::store::resolution::TypedFactRelation::AliasTargetLookup.code(),
+                    brokk_bifrost_store::analyzer::store::resolution::TypedFactRelation::AliasTargetLookup.code(),
                 ],
                 |row| row.get::<_, String>(0),
             ).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
@@ -4751,6 +4965,284 @@ type aliasPointerMixed struct { *MixedAlias }
         }
 
         #[test]
+        #[hardwon("#19921: analyzed Go alias summary scanned every occurrence arena")]
+        #[expect(clippy::disallowed_methods, reason = "#12820: diagnostic planner test")]
+        fn go_alias_registered_plans_bound_arena_work() {
+            use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
+            use rusqlite::{StatementStatus, params};
+
+            let captured_states = PlannerStatisticsState::BOTH.map(|planner_state| {
+                let label = match planner_state {
+                    PlannerStatisticsState::Absent => "captured absent",
+                    PlannerStatisticsState::Representative => "captured representative",
+                };
+                (label, Some(planner_state))
+            });
+            for (state, planner_state) in [("absent", None), ("analyzed", None), ("large", None)]
+                .into_iter()
+                .chain(captured_states)
+            {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer; import provider \"example.test/root/provider\"; type Alias = provider.Item; type Local = Alias",
+                    "package provider; type Item struct {}; type Alias = Item",
+                    "package provider; type Decoy struct {}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute_fixture(move |conn| {
+                    conn.execute_batch("ANALYZE;").unwrap();
+                    if state == "absent" {
+                        conn.execute_batch("DELETE FROM sqlite_stat1; DELETE FROM sqlite_stat4;").unwrap();
+                    } else if state == "large" {
+                        let rows: Vec<(String, Option<String>, String)> = conn.prepare("SELECT tbl,idx,stat FROM sqlite_stat1 WHERE tbl IN ('blobs','source_occurrence_arenas','source_go_types','source_go_aliases','resolution_sites')").unwrap()
+                            .query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+                        for (table, index, stat) in rows {
+                            // Model 10,000 arenas, 200,000 types/sites spread across
+                            // the blobs, and 30,000 aliases in only 100 blobs (300
+                            // aliases per populated blob). Each later key narrows to 1.
+                            let (total, per_first) = match table.as_str() {
+                                "blobs" | "source_occurrence_arenas" => (10_000, 1),
+                                "source_go_aliases" if index.as_deref() == Some("source_go_aliases_fk_target_type_id") => (30_000, 1),
+                                "source_go_aliases" => (30_000, 300),
+                                _ => (200_000, 20),
+                            };
+                            let count = stat.split_whitespace().count();
+                            let mut values = vec![total.to_string()];
+                            if count > 1 { values.push(per_first.to_string()); }
+                            values.extend((2..count).map(|_| "1".to_owned()));
+                            conn.execute("UPDATE sqlite_stat1 SET stat=?1 WHERE tbl=?2 AND idx IS ?3", params![values.join(" "),table,index]).unwrap();
+                        }
+                        conn.execute_batch("DELETE FROM sqlite_stat4;").unwrap();
+                    }
+                    if let Some(planner_state) = planner_state {
+                        if planner_state == PlannerStatisticsState::Absent {
+                            conn.execute_batch(
+                                "DELETE FROM sqlite_stat1; DELETE FROM sqlite_stat4;",
+                            )
+                            .unwrap();
+                        }
+                        planner_state.install(conn);
+                    }
+                    conn.execute_batch("ANALYZE sqlite_schema;").unwrap();
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(conn);
+                let snapshot = &fixture.snapshots["go"];
+                conn.execute("DELETE FROM temp.go_summary_snapshot", [])
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO temp.go_summary_snapshot VALUES(?1,'go',?2,?3)",
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        snapshot.revision
+                    ],
+                )
+                .unwrap();
+                let epoch: String = conn
+                    .query_row(
+                        "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='go'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let populated: i64 = conn.query_row("SELECT blob_id FROM source_go_aliases WHERE target_type_id IS NOT NULL LIMIT 1", [], |r| r.get(0)).unwrap();
+                let empty: i64 = conn.query_row("SELECT blob_id FROM source_occurrence_arenas a WHERE NOT EXISTS (SELECT 1 FROM source_go_aliases g WHERE g.blob_id=a.blob_id AND g.target_type_id IS NOT NULL) LIMIT 1", [], |r| r.get(0)).unwrap();
+                let seed = pinned("go_alias_target_sites_seed").sql;
+                let summary = pinned("go_interval_go_unit_summaries_unit_alias_exports_sql").sql;
+                let package: i64 = conn
+                    .query_row(
+                        "SELECT package_id FROM go_package_instances WHERE context_id=?1 LIMIT 1",
+                        [context],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let plan = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+                    conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                        .unwrap()
+                        .query_map(args, |r| r.get(3))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap()
+                };
+                let check = |plan: &[String], state_label: &str| {
+                    let pos = |needle: &str| {
+                        plan.iter()
+                            .position(|line| line.contains(needle))
+                            .unwrap_or_else(|| panic!("{state_label}: missing {needle}: {plan:#?}"))
+                    };
+                    for table in [
+                        "arena",
+                        "gate",
+                        "aliases",
+                        "target",
+                        "sites",
+                        "source_go_aliases",
+                        "source_go_types",
+                        "resolution_sites",
+                    ] {
+                        assert!(
+                            !plan
+                                .iter()
+                                .any(|line| line.split_whitespace().take(2).eq(["SCAN", table])),
+                            "{state_label}: {plan:#?}"
+                        );
+                    }
+                    assert!(
+                        !plan.iter().any(|line| {
+                            line.split_whitespace()
+                                .take(2)
+                                .any(|word| word.starts_with("source_occurrence"))
+                                && line.starts_with("SCAN ")
+                        }),
+                        "{state_label}: {plan:#?}"
+                    );
+                    pos("SEARCH arena USING INTEGER PRIMARY KEY (rowid=?)");
+                    assert!(
+                        pos("SEARCH gate USING PRIMARY KEY (blob_id=?)")
+                            < pos("SCAN entry VIRTUAL TABLE"),
+                        "{state_label}: {plan:#?}"
+                    );
+                    pos(
+                        "SEARCH target USING INDEX sqlite_autoindex_source_go_types_2 (blob_id=? AND occurrence_id=?)",
+                    );
+                    pos(
+                        "SEARCH sites USING COVERING INDEX resolution_sites_reference_range (blob_id=? AND start_byte>? AND start_byte<?)",
+                    );
+                };
+                let seed_plan = plan(&seed, &[&populated]);
+                check(&seed_plan, state);
+                let summary_plan = plan(
+                    &summary,
+                    &[
+                        &context,
+                        &package,
+                        &"go",
+                        &snapshot.generation.get(),
+                        &epoch,
+                    ],
+                );
+                let start = summary_plan
+                    .iter()
+                    .position(|line| line.contains("MATERIALIZE surface_go_alias_target_sites"))
+                    .unwrap();
+                let end = summary_plan
+                    .iter()
+                    .enumerate()
+                    .skip(start + 1)
+                    .find(|(_, line)| line.starts_with("MATERIALIZE "))
+                    .map_or(summary_plan.len(), |(i, _)| i);
+                check(&summary_plan[start..end], state);
+                // Shared selected_blobs_cte! file/blob scans predate #19921 and are out of scope.
+                for line in &summary_plan {
+                    let mut words = line.split_whitespace();
+                    if words.next() == Some("SCAN") {
+                        let table = words.next().unwrap_or("");
+                        assert!(
+                            ![
+                                "arena",
+                                "gate",
+                                "aliases",
+                                "target",
+                                "sites",
+                                "source_go_aliases",
+                                "source_go_types",
+                                "resolution_sites"
+                            ]
+                            .contains(&table)
+                                && !table.starts_with("source_occurrence"),
+                            "{state}: {summary_plan:#?}"
+                        );
+                    }
+                }
+                eprintln!("{state} seed: {seed_plan:#?}\n{state} full summary: {summary_plan:#?}");
+                let first = summary.find("surface_go_types AS MATERIALIZED").unwrap();
+                let first_end = summary
+                    .find(",\n     surface_go_type_names AS MATERIALIZED")
+                    .unwrap();
+                let old_cte = summary[first..first_end]
+                    .replace("surface_go_types", "surface_go_alias_target_sites");
+                let bridge = summary
+                    .find("surface_go_alias_target_sites AS MATERIALIZED")
+                    .unwrap();
+                let bridge_end = summary
+                    .find(",\n     surface_go_paths AS MATERIALIZED")
+                    .unwrap();
+                let old_summary =
+                    format!("{}{old_cte}{}", &summary[..bridge], &summary[bridge_end..]);
+                let packages: Vec<i64> = conn
+                    .prepare("SELECT package_id FROM go_package_instances WHERE context_id=?1")
+                    .unwrap()
+                    .query_map([context], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                for package in packages {
+                    let read = |sql: &str| {
+                        let mut statement = conn.prepare(sql).unwrap();
+                        let columns = statement.column_count();
+                        let mut rows: Vec<String> = statement
+                            .query_map(
+                                params![context, package, "go", snapshot.generation.get(), epoch],
+                                |row| {
+                                    let values = (0..columns)
+                                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                                    Ok(format!("{values:?}"))
+                                },
+                            )
+                            .unwrap()
+                            .collect::<rusqlite::Result<_>>()
+                            .unwrap();
+                        rows.sort();
+                        if sql == summary {
+                            let fullscan = statement.get_status(StatementStatus::FullscanStep);
+                            eprintln!(
+                                "{state} summary package {package}: fullscan={fullscan} vm={}",
+                                statement.get_status(StatementStatus::VmStep)
+                            );
+                        }
+                        assert!(
+                            statement.get_status(StatementStatus::VmStep) < 100_000,
+                            "{state}: summary budget"
+                        );
+                        rows
+                    };
+                    assert_eq!(
+                        read(&old_summary),
+                        read(&summary),
+                        "{state}: package {package}"
+                    );
+                }
+                for blob in [populated, empty] {
+                    let mut stmt = conn.prepare(&seed).unwrap();
+                    let rows = stmt
+                        .query_map([blob], |_| Ok(()))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    let count = rows.len();
+                    let steps = stmt.get_status(StatementStatus::VmStep);
+                    assert_eq!(
+                        stmt.get_status(StatementStatus::FullscanStep),
+                        0,
+                        "{state}: {blob}"
+                    );
+                    if blob == empty {
+                        assert_eq!(count, 0);
+                        assert!(steps <= 40, "{state}: {steps}");
+                    } else {
+                        assert!(count > 0);
+                        assert!(steps < 10000, "{state}: {steps}");
+                    }
+                }
+            }
+        }
+
+        #[test]
         #[hardwon("#5658: Go alias summaries materialized occurrence arenas for unrelated blobs")]
         #[expect(
             clippy::disallowed_methods,
@@ -4766,7 +5258,7 @@ type aliasPointerMixed struct { *MixedAlias }
             let cancellation = CancellationToken::new();
             let operation = fixture.open_ready(&cancellation);
             let conn = operation.ready.inventory.connection();
-            brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(conn);
+            brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(conn);
             let snapshot = &fixture.snapshots["go"];
             conn.execute("DELETE FROM temp.go_summary_snapshot", [])
                 .unwrap();
@@ -4786,10 +5278,25 @@ type aliasPointerMixed struct { *MixedAlias }
                 .find(|(name, _)| name.ends_with("::UNIT_ALIAS_EXPORTS_SQL"))
                 .unwrap()
                 .1;
-            let join = "LEFT JOIN surface_go_occurrences AS target_occurrence";
-            assert_eq!(sql.matches(join).count(), 1, "{sql}");
-            let old = sql.replace(
-                join,
+            let start = sql.find("surface_go_types AS MATERIALIZED").unwrap();
+            let end = sql
+                .find(",\n     surface_go_type_names AS MATERIALIZED")
+                .unwrap();
+            let occurrence_cte =
+                sql[start..end].replace("surface_go_types", "surface_go_occurrences");
+            let old = sql.replacen(
+                "surface_go_type_names AS MATERIALIZED",
+                &format!("{occurrence_cte},\n     surface_go_type_names AS MATERIALIZED"),
+                1,
+            ).replace(
+                "LEFT JOIN surface_go_type_names AS qualifier",
+                "LEFT JOIN surface_go_occurrences AS target_occurrence ON target_occurrence.blob_id = target_type.blob_id AND target_occurrence.occurrence_id = target_type.occurrence_id\n     LEFT JOIN surface_go_type_names AS qualifier",
+            ).replace(
+                "target_site.occurrence_id = target_type.occurrence_id",
+                "target_site.occurrence_id = target_occurrence.occurrence_id",
+            );
+            let raw_occurrence = old.replace(
+                "LEFT JOIN surface_go_occurrences AS target_occurrence",
                 "LEFT JOIN main.source_occurrences AS target_occurrence",
             );
             let generation = fixture.snapshots["go"].generation.get();
@@ -4830,6 +5337,7 @@ type aliasPointerMixed struct { *MixedAlias }
                 };
                 let expected = read(&old);
                 assert_eq!(expected, read(sql), "package {package}");
+                assert_eq!(expected, read(&raw_occurrence), "package {package}");
                 count += expected.len();
                 eprintln!("package {package}: {expected:#?}");
             }
@@ -4852,13 +5360,13 @@ type aliasPointerMixed struct { *MixedAlias }
 
         use brokk_bifrost_analysis :: analyzer :: store :: resolution_operation :: resolution_operation_tests_go_support :: operation_fixture_support :: site_for_identifier ;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::package_context::SelectedPackageRows;
 
         #[test]
         fn selected_go_package_members_group_matches_per_lookup_with_staged_rename() {
-            use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec::encode_node;
+            use brokk_bifrost_store::analyzer::store::resolution_stage::codec::encode_node;
 
-            use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec::encode_semantic;
+            use brokk_bifrost_store::analyzer::store::resolution_stage::codec::encode_semantic;
 
             let provider = "package provider; type Item struct{}; type Replacement struct{}";
             let fixture = GoRootResolutionOperationFixture::with_sources([
@@ -4975,10 +5483,10 @@ type aliasPointerMixed struct { *MixedAlias }
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
         )]
         fn selected_go_package_member_mount_queries_seek_in_both_statistics_states() {
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-            use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
             use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
             for statistics in PlannerStatisticsState::BOTH {
                 let fixture = GoRootResolutionOperationFixture::new();
@@ -5512,8 +6020,6 @@ type aliasPointerMixed struct { *MixedAlias }
     mod go_forward_proof_stop_controls {
         use crate::inline_project::InlineTestProject;
         use brokk_bifrost_analysis::CodeUnitIndex;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::GoForwardProofStopProbe;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::GoHierarchyPreparationStopProbe;
         use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, capture_query_reads};
         use brokk_bifrost_core::analyzer::capabilities::{
             HierarchyOpenReason, TypeHierarchyProvider,
@@ -5524,6 +6030,8 @@ type aliasPointerMixed struct { *MixedAlias }
         use brokk_bifrost_go_analysis::analyzer::go::{
             GoAnalyzer, persist_live_go_sources_for_test,
         };
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoForwardProofStopProbe;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoHierarchyPreparationStopProbe;
 
         #[test]
         fn go_hierarchy_reused_preparation_observes_latched_stop() {
@@ -5937,7 +6445,7 @@ type aliasPointerMixed struct { *MixedAlias }
             "#10588: a later stop discarded finalized Go inverse targets before delayed hydration"
         )]
         fn go_family_strict_positive_stop_retains_only_projected_edges() {
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::GoStrictPositiveStopProbe;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoStrictPositiveStopProbe;
             if std::env::var_os("BIFROST_10588_STRICT_SEAM_CHILD").is_none() {
                 let qualified = concat!(
                     module_path!(),

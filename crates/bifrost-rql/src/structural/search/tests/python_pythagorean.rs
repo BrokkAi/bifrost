@@ -47,8 +47,9 @@ fn python_pythagorean_selects_sums_of_literal_squares_and_same_name_products() {
                 "m.sqrt(c*c + d*d)\n",
                 "root(e**2 + f**2)\n",
                 "math.sqrt(g + h)\n",
-                "math = object()\n",
-                "math.sqrt(i**2 + j**2)\n",
+                // A workspace replacement of the module name withholds every exact
+                // external call in that workspace (#17762); the external-authority
+                // tests own that interaction. Keep this fixture on selector shape.
                 "other.sqrt(i**2 + j**2)\n",
                 "sqrt(k**2 + l**2)\n",
             ),

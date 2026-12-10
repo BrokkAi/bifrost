@@ -8,7 +8,8 @@
 
 use crate::analyzer::parser_language_for_dialect;
 use crate::analyzer::semantic::{
-    ContentIdentity, SemanticProviderError, StableDigest, StructuralNodeIdentity,
+    ArtifactConstructionReservation, ContentIdentity, SemanticBudget, SemanticProviderError,
+    StableDigest, StructuralNodeIdentity,
 };
 use crate::analyzer::structural::extract::{
     LimitedFileFacts, extract_file_facts_from_forest_limited,
@@ -23,6 +24,7 @@ use tree_sitter::Node;
 pub struct StructuralNodeIndex {
     content: ContentIdentity,
     node_ids: HashMap<usize, u32>,
+    construction: Option<ArtifactConstructionReservation>,
 }
 
 #[doc(hidden)]
@@ -43,17 +45,27 @@ impl StructuralNodeIndex {
         spec: &dyn StructuralSpec,
         prepared: &PreparedSyntaxTree,
         max_work_items: usize,
+        budget: &SemanticBudget,
         cancellation: &CancellationToken,
     ) -> Result<StructuralNodeIndexOutcome, SemanticProviderError> {
+        let mut forest_reservation = budget.construction_reservation();
         let forest =
-            match brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest::parse(
+            match brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest::parse_with_admission(
                 spec,
                 prepared.tree().root_node(),
                 prepared.source(),
                 max_work_items,
                 Some(cancellation),
+                &mut forest_reservation,
             ) {
                 Ok(forest) => forest,
+                Err(
+                    brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxStop::Memory(
+                        error,
+                    ),
+                ) => {
+                    return Err(SemanticProviderError::Memory(error));
+                }
                 Err(
                     brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxStop::Cancelled,
                 ) => return Ok(StructuralNodeIndexOutcome::Cancelled),
@@ -65,7 +77,15 @@ impl StructuralNodeIndex {
                     });
                 }
             };
-        Self::for_source_with_forest(spec, prepared, &forest, max_work_items, cancellation, None)
+        Self::for_source_with_forest(
+            spec,
+            prepared,
+            &forest,
+            max_work_items,
+            budget,
+            cancellation,
+            None,
+        )
     }
 
     #[doc(hidden)]
@@ -74,6 +94,7 @@ impl StructuralNodeIndex {
         prepared: &'tree PreparedSyntaxTree,
         forest: &'tree brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest,
         max_work_items: usize,
+        budget: &SemanticBudget,
         cancellation: &CancellationToken,
         hooks: Option<
             &dyn brokk_bifrost_core::analyzer::structural::spec::StructuralFileHooks<'tree>,
@@ -82,24 +103,44 @@ impl StructuralNodeIndex {
         let grammar = parser_language_for_dialect(prepared.dialect()).ok_or_else(|| {
             SemanticProviderError::internal("semantic lowering has no structural parser language")
         })?;
+        let mut construction = budget.construction_reservation();
+        let mut scratch = budget.construction_reservation();
         let extracted = extract_file_facts_from_forest_limited(
             spec,
             &grammar,
             prepared.tree(),
             forest,
             prepared.source(),
+            prepared.preprocessor().map(|p| p.as_ref()),
             max_work_items,
             Some(cancellation),
             hooks,
+            &mut |bytes| construction.reserve(bytes),
+            &mut scratch,
         );
-        let (facts, node_ids) = match extracted {
-            LimitedFileFacts::CompleteWithNodeIndex { facts, node_ids } => (facts, node_ids),
+        let (work_items, node_ids) = match extracted {
+            LimitedFileFacts::CompleteWithNodeIndex {
+                work_items,
+                node_ids,
+            } => (work_items, node_ids),
             LimitedFileFacts::Exceeded { minimum_fact_nodes } => {
                 return Ok(StructuralNodeIndexOutcome::Exceeded {
                     minimum_work_items: minimum_fact_nodes,
                 });
             }
             LimitedFileFacts::Cancelled => return Ok(StructuralNodeIndexOutcome::Cancelled),
+            LimitedFileFacts::Memory(error) => return Err(SemanticProviderError::Memory(error)),
+            LimitedFileFacts::IndexOverflow => {
+                let failure = SemanticProviderError::IndexOverflow("structural fact".into());
+                // dual-write: failure
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                return Err(failure);
+            }
+            LimitedFileFacts::MissingPreprocessor => {
+                return Err(SemanticProviderError::internal(
+                    "admitted structural extraction requires a prepared source preprocessor",
+                ));
+            }
             LimitedFileFacts::Unavailable => {
                 return Err(SemanticProviderError::internal(
                     "structural identity extraction is unavailable",
@@ -111,21 +152,17 @@ impl StructuralNodeIndex {
                 ));
             }
         };
-        let facts =
-            facts.with_parse_identity(prepared.dialect().language(), prepared.parse_variant());
-        let work_items = facts.work_item_count();
-        let content = facts.source_identity();
-        assert_eq!(
-            content,
-            ContentIdentity::from_source_digest(
-                StableDigest::from_array(prepared.source_sha256()),
-                prepared.dialect().language(),
-                prepared.parse_variant()
-            ),
-            "structural facts must be extracted from the semantic artifact source"
+        let content = ContentIdentity::from_source_digest(
+            StableDigest::from_array(prepared.source_sha256()),
+            prepared.dialect().language(),
+            prepared.parse_variant(),
         );
         Ok(StructuralNodeIndexOutcome::Complete {
-            index: Self { content, node_ids },
+            index: Self {
+                content,
+                node_ids,
+                construction: Some(construction),
+            },
             work_items,
         })
     }
@@ -145,5 +182,11 @@ impl StructuralNodeIndex {
                 self.node_ids.capacity(),
             ),
         )
+    }
+
+    /// Called only after another owner has admitted the retained index.
+    #[doc(hidden)]
+    pub fn release_construction_reservation(&mut self) {
+        self.construction = None;
     }
 }

@@ -8,7 +8,10 @@
 
 pub mod fixpoint;
 pub use fixpoint::{
-    GuardProjectionMode, compute_partial_flows_in_mode, partial_flows_from_projection_in_mode,
+    CallProjectionMasks, GuardProjectionMode, compute_partial_flows_in_mode,
+    compute_partial_flows_in_mode_with_call_masks,
+    compute_partial_flows_with_implicit_reads_and_call_masks,
+    partial_flows_from_projection_in_mode, partial_flows_from_projection_in_mode_with_call_masks,
 };
 pub mod guard_bindings;
 pub mod ports;
@@ -69,6 +72,7 @@ pub use crate::analyzer::semantic::partial_flow::fixpoint::join_crossed;
 
 pub use crate::analyzer::semantic::partial_flow::fixpoint::observation_value;
 
+pub use crate::analyzer::semantic::partial_flow::ports::CallSlotPhase;
 pub use crate::analyzer::semantic::partial_flow::ports::HeapSelector;
 
 pub use crate::analyzer::semantic::partial_flow::ports::PartialFlowPort;
@@ -132,9 +136,10 @@ use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 ///
 /// Every question the file cannot answer gets the conservative answer: no
 /// runtime refinements, no discharge and no refuted catch binding. It proves
-/// only an exact member overwrite through an unrebound formal and a closed
-/// Rust value object's exact local member overwrite; other stores remain weak
-/// without the workspace heap oracle.
+/// an exact member overwrite through an unrebound formal and a closed Rust
+/// value object's exact local member overwrite. The shared projector also
+/// independently verifies producer-certified indexed writes; other stores
+/// remain weak without the workspace heap oracle.
 #[allow(
     dead_code,
     reason = "the parse-time partial-flow writer will construct the host; the tree is \
@@ -177,15 +182,28 @@ impl RelationProjectionHost for FileLocalProjectionHost<'_> {
         })
     }
 
+    /// A file alone cannot prove that no other file of the package declares
+    /// a predeclared name, so a builtin function call the lowering omitted
+    /// keeps the procedure open: shadowing it changes the procedure's flows.
+    ///
+    /// A predeclared type reading does not: the lowering keeps the same
+    /// value-flow relations whether `int` is the universe type or a sibling
+    /// file's `type int interface{ ... }`, and only boxing conversions,
+    /// coverage claims and static classes differ. The readers of those
+    /// (footprint and call/control admission, static-class call conversions)
+    /// and the workspace snapshot consult the read-recording package lookup
+    /// when they read the answer, so this file-local derivation, which also
+    /// feeds parse-time stored heads, does not treat the reading as open
+    /// (#10626).
     fn go_builtin_scope_absent(
         &self,
         _procedure: &ProcedureHandle,
-        _builtin: GoPredeclaredBuiltin,
+        builtin: GoPredeclaredBuiltin,
         _limit: usize,
         _staged: &mut WorkStager,
         _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> Result<bool, Interruption> {
-        Ok(false)
+        Ok(builtin.is_type())
     }
 
     fn refuted_catch_bindings(

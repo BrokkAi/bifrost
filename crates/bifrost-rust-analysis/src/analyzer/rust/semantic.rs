@@ -5,6 +5,7 @@
 //! shared semantic substrate.
 
 use brokk_bifrost_analysis::analyzer::common::is_comment_kind;
+use brokk_bifrost_analysis::analyzer::operation::RustSelectedOperation;
 use brokk_bifrost_semantic::analyzer::semantic::inventory::{
     ProcedureInventoryBuilder, ProcedureInventoryOutcome, ProcedureLoweringInput,
     ProcedureTreeWalkOutcome, ProcedureWalkScopes, ProcedureWalkStep,
@@ -49,6 +50,49 @@ use brokk_bifrost_analysis::analyzer::semantic::structural_identity::StructuralN
 use brokk_bifrost_analysis::analyzer::semantic::structural_identity::StructuralNodeIndexOutcome;
 use tree_sitter::Node;
 
+const RUST_COMPOUND_OPERATORS: &[CompoundAssignmentOperator<()>] = &[
+    CompoundAssignmentOperator {
+        compound: "+=",
+        can_throw: |_| true,
+    },
+    CompoundAssignmentOperator {
+        compound: "-=",
+        can_throw: |_| true,
+    },
+    CompoundAssignmentOperator {
+        compound: "*=",
+        can_throw: |_| true,
+    },
+    CompoundAssignmentOperator {
+        compound: "/=",
+        can_throw: |_| true,
+    },
+    CompoundAssignmentOperator {
+        compound: "%=",
+        can_throw: |_| true,
+    },
+    CompoundAssignmentOperator {
+        compound: "&=",
+        can_throw: |_| false,
+    },
+    CompoundAssignmentOperator {
+        compound: "|=",
+        can_throw: |_| false,
+    },
+    CompoundAssignmentOperator {
+        compound: "^=",
+        can_throw: |_| false,
+    },
+    CompoundAssignmentOperator {
+        compound: "<<=",
+        can_throw: |_| true,
+    },
+    CompoundAssignmentOperator {
+        compound: ">>=",
+        can_throw: |_| true,
+    },
+];
+
 enum ExactNominalSelection {
     Found(
         brokk_bifrost_core::analyzer::model::CodeUnit,
@@ -62,18 +106,13 @@ enum ExactNominalSelection {
 fn open_nominal_proof_operation<'a>(
     workspace: &'a brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-) -> Option<
-    brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<
-        'a,
-        'a,
-    >,
-> {
+) -> Option<Box<dyn RustSelectedOperation<'a> + 'a>> {
     let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
         workspace.analyzer(),
         cancellation,
     )?;
     match factory.open(cancellation).ok()? {
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => Some(*operation),
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome::Ready(operation) => Some(operation),
         _ => None,
     }
 }
@@ -88,7 +127,7 @@ fn resolve_exact_nominal_site(
     annotation: Node<'_>,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     charge: &mut impl FnMut(usize) -> Result<(), SemanticProviderError>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> Result<ExactNominalSelection, SemanticProviderError> {
     let (source, tree) = source_tree;
     use brokk_bifrost_analysis::analyzer::languages::{BoundedReceiverQuery, LanguageSupport};
@@ -249,7 +288,7 @@ pub fn with_rust_verdict_selection<T>(
     workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     scan: impl FnOnce(
-        Option<&brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>>,
+        Option<&dyn brokk_bifrost_analysis::analyzer::inventory::SelectedMountInventory>,
     ) -> T,
 ) -> Result<T, brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause> {
     use brokk_bifrost_analysis::analyzer::derivation_host::{
@@ -273,7 +312,7 @@ pub fn with_rust_verdict_selection<T>(
     let mut scan = Some(scan);
     // An unavailable selection (including a Rust selected operation that
     // registered no read frame, #14842) withholds only the verdict.
-    let identity = rust_route_question_identity(rust, rust.analyzer_store(), snapshot);
+    let identity = rust_route_question_identity(rust, rust.analyzer_store().as_ref(), snapshot);
     match read_frame::with_published_read_frame(
         &identity,
         || rust.require_selected_rust_route_inventory(cancellation),
@@ -385,7 +424,6 @@ pub fn rust_drop_inventory_proof(
     use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
     use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, LookupQuestion, ReadKey};
     use brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::RustDropInventory;
-    use brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::RustDropInventoryReason;
     let analyzer = workspace.analyzer();
     if request.cancellation.is_cancelled() {
         return Ok(RustDropInventoryProof::Stopped(
@@ -393,13 +431,13 @@ pub fn rust_drop_inventory_proof(
         ));
     }
     let Some(store) = workspace.store() else {
-        super::std_types::unavailable_proof_input("drop_inventory_store_unavailable");
+        super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::DropInventoryStoreUnavailable);
         return Ok(RustDropInventoryProof::Stopped(
             DerivationExecutionCause::Provider,
         ));
     };
     let Some(snapshots) = analyzer.request_workspace_snapshots_for_reads() else {
-        super::std_types::unavailable_proof_input("drop_inventory_snapshots_unavailable");
+        super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::DropInventorySnapshotsUnavailable);
         return Ok(RustDropInventoryProof::Stopped(
             DerivationExecutionCause::Provider,
         ));
@@ -414,9 +452,6 @@ pub fn rust_drop_inventory_proof(
         declaration_bytes.end,
     )
     .map_err(|error| drop_store_failure(analyzer, error))?;
-    // A clone is an overlay view, not a new canonical unit publication. Read
-    // membership even for an empty overlay, so a later edit invalidates reuse.
-    let overlays = analyzer.project().overlay_content();
     let selection_digest = drop_subject_digest(&subject);
     let subject = match subject {
         Ok(subject) => subject,
@@ -427,35 +462,6 @@ pub fn rust_drop_inventory_proof(
             }));
         }
     };
-    if let Some(overlays) = overlays {
-        for (file, _, oid) in overlays.entries_with_blob_ids() {
-            // One overlay entry is one store read; poll before each.
-            if request.cancellation.is_cancelled() {
-                return Ok(RustDropInventoryProof::Stopped(
-                    DerivationExecutionCause::Cancelled,
-                ));
-            }
-            request.budget.charge_work(SemanticWork {
-                nested_entries: 1,
-                ..SemanticWork::default()
-            });
-            if store
-                .rust_drop_inventory_overlay_affects(
-                    &snapshots,
-                    subject.owning_unit,
-                    &brokk_bifrost_analysis::path_utils::rel_path_string(file),
-                    &oid,
-                )
-                .map_err(|error| drop_store_failure(analyzer, error))?
-            {
-                super::std_types::incomplete_proof("overlay_inventory_unavailable");
-                return Ok(RustDropInventoryProof::Answer(RustDropInventory::Unknown {
-                    reason: RustDropInventoryReason::ModuleUniverseOpen,
-                    digest: selection_digest,
-                }));
-            }
-        }
-    }
     let question = LookupQuestion::RustDropInventory {
         rel_path: rel_path.into(),
         blob: selected_blob
@@ -485,12 +491,12 @@ pub fn rust_drop_inventory_proof(
     let stdlib_revision = super::candidate_macro_admission::selected_stdlib_revision(analyzer);
     let answer = memo
         .retained_answer(
-            store,
+            store.as_ref(),
             &snapshots,
             &subject,
             stdlib_revision.as_deref(),
             request.cancellation,
-            || {
+            &mut || {
                 request.budget.charge_work(SemanticWork {
                     nested_entries: 1,
                     ..SemanticWork::default()
@@ -609,7 +615,7 @@ pub(crate) fn selected_unit_struct_value_gaps(
             path,
             cancellation,
             &mut charge,
-            operation,
+            &mut **operation,
         )? {
             ExactNominalSelection::Found(declaration, range, blob) => (declaration, range, blob),
             ExactNominalSelection::Unknown => continue,
@@ -732,7 +738,7 @@ fn selected_nominal_annotation_ownership(
     tree: &tree_sitter::Tree,
     annotation: Node<'_>,
     request: &mut SemanticRequest<'_>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> Result<
     brokk_bifrost_analysis::analyzer::languages::SelectedCallResultOwnership,
     SemanticProviderError,
@@ -919,11 +925,11 @@ fn selected_nominal_annotation_ownership(
     let answer = store
         .rust_copy_absence_answer(
             snapshots.as_ref(),
-            Some(&operation.ready.inventory),
+            Some(operation.inventory()),
             &question,
             stdlib_revision.as_deref(),
             cancellation,
-            || {
+            &mut || {
                 request.budget.charge_work(SemanticWork {
                     nested_entries: 1,
                     ..SemanticWork::default()
@@ -1107,7 +1113,7 @@ pub(crate) fn selected_call_result_ownership(
             &tree,
             return_type,
             request,
-            &mut operation,
+            &mut *operation,
         )
     })();
     if request.cancellation.is_cancelled() || request.budget.refusal_count() > refusal_before {
@@ -1285,7 +1291,7 @@ pub(crate) fn selected_formal_ownership(
             &tree,
             annotation,
             request,
-            &mut operation,
+            &mut *operation,
         )
     })();
     if request.cancellation.is_cancelled() || request.budget.refusal_count() > refusal_before {
@@ -1427,7 +1433,7 @@ fn selected_receiver_formal_ownership(
         &tree,
         annotation,
         request,
-        &mut operation,
+        &mut *operation,
     )?;
     Ok(if request.stop_observed() {
         Ownership::Unknown
@@ -1749,7 +1755,7 @@ fn selected_formal_nominal_identity(
     procedure: &ProcedureHandle,
     ordinal: u32,
     request: &mut SemanticRequest<'_>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> Result<
     Option<(
         brokk_bifrost_core::analyzer::model::CodeUnit,
@@ -2051,7 +2057,7 @@ pub(crate) fn selected_formal_identity_conversion(
         source,
         source_ordinal,
         request,
-        &mut operation,
+        &mut *operation,
     )?
     else {
         return Ok(Conversion::Unknown);
@@ -2064,7 +2070,7 @@ pub(crate) fn selected_formal_identity_conversion(
         target,
         target_ordinal,
         request,
-        &mut operation,
+        &mut *operation,
     )?
     else {
         return Ok(Conversion::Unknown);
@@ -2476,7 +2482,9 @@ use brokk_bifrost_analysis::analyzer::declared_scalar::rust_scalar_type_from_lit
 
 use brokk_bifrost_analysis::analyzer::declared_scalar::rust_scalar_type_from_type;
 
-use brokk_bifrost_analysis::analyzer::lexical_definitions::formal_parameter_slots_for_owner_with_nodes;
+use brokk_bifrost_analysis::analyzer::lexical_definitions::{
+    WrittenFormalParameterSlots, written_formal_parameter_slots_for_owner,
+};
 
 use crate::analyzer::semantic::cfg::{
     CleanupRegionId, CompletionKind, CompletionRequest, CompletionRoute, ProcedureCfgBuilder,
@@ -2495,6 +2503,10 @@ use brokk_bifrost_semantic::analyzer::semantic::service::ProgramSemanticsLowerer
 use brokk_bifrost_semantic::analyzer::semantic::service::SemanticAdapterIdentity;
 
 use brokk_bifrost_analysis::analyzer::semantic::*;
+
+use brokk_bifrost_analysis::analyzer::store::structural_vocabulary::{
+    StructuralFormatIdentity, structural_format_identity,
+};
 
 use crate::analyzer::semantic_model::SemanticModelCallApplication;
 
@@ -2531,6 +2543,10 @@ use crate::analyzer::RustOverlayCrates;
 use brokk_bifrost_core::hash::HashMap;
 
 use brokk_bifrost_core::hash::HashSet;
+
+mod temporary_scopes;
+
+use temporary_scopes::{TemporaryRoot, straight_line_temporaries};
 
 // Bumping this rotates every public wire id hashed from the adapter
 // fingerprint (`SemanticArtifactKey::push_environment_identity`). A checked-in
@@ -2848,6 +2864,23 @@ impl_program_semantics_provider!(RustAnalyzer, RustSemanticLowerer);
 #[doc(hidden)]
 pub struct RustSemanticLowerer;
 
+fn rust_identity_for_format(format: StructuralFormatIdentity) -> SemanticAdapterIdentity {
+    let legacy =
+        brokk_bifrost_analysis::analyzer::semantic::lowering::semantic_model_dependency_fingerprint(
+            None,
+            b"rust-semantic-model-set-v1\0",
+        );
+    SemanticAdapterIdentity::for_adapter(
+        "rust",
+        adapter_version(),
+        b"rust-intrafile-execution-defaults-v1",
+        format.dependency_fingerprint_with_legacy(
+            b"bifrost.rust-semantic.structural-facts-dependency.v1",
+            legacy,
+        ),
+    )
+}
+
 #[cfg(test)]
 thread_local! {
     static RUST_NATIVE_LOWERINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2856,15 +2889,7 @@ thread_local! {
 
 impl ProgramSemanticsLowerer for RustSemanticLowerer {
     fn identity(&self) -> SemanticAdapterIdentity {
-        SemanticAdapterIdentity::for_adapter(
-            "rust",
-            adapter_version(),
-            b"rust-intrafile-execution-defaults-v1",
-            brokk_bifrost_analysis::analyzer::semantic::lowering::semantic_model_dependency_fingerprint(
-                None,
-                b"rust-semantic-model-set-v1\0",
-            ),
-        )
+        rust_identity_for_format(structural_format_identity(Language::Rust))
     }
 
     fn capabilities(&self) -> SemanticCapabilities {
@@ -3042,6 +3067,9 @@ fn with_rust_file_inputs_inner<R>(
         &CancellationToken,
     ) -> Result<SemanticOutcome<R>, SemanticProviderError>,
 ) -> RetainedInputsOutcome<R> {
+    let preparation_peak = budget
+        .construction_peak_scope()
+        .map_err(SemanticProviderError::Memory)?;
     #[cfg(test)]
     RUST_FILE_INPUT_PREPARATIONS.with(|count| count.set(count.get() + 1));
     // One scope index serves every procedure of this file. Lowering runs only
@@ -3085,8 +3113,9 @@ fn with_rust_file_inputs_inner<R>(
         }
     };
     debug_assert_eq!(lexical_caches.scope_index_builds(), 1);
+    let mut forest_reservation = budget.construction_reservation();
     let operand_forest =
-        match brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest::parse(
+        match brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest::parse_with_admission(
             &RUST_STRUCTURAL_SPEC,
             prepared.tree().root_node(),
             prepared.source(),
@@ -3094,8 +3123,14 @@ fn with_rust_file_inputs_inner<R>(
             // still bound retained operand nodes.
             budget.limits().nested_entries,
             Some(cancellation),
+            &mut forest_reservation,
         ) {
             Ok(forest) => forest,
+            Err(brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxStop::Memory(
+                error,
+            )) => {
+                return Err(SemanticProviderError::Memory(error));
+            }
             Err(brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxStop::Cancelled) => {
                 return Ok(SemanticOutcome::Cancelled {
                     partial: None,
@@ -3175,13 +3210,14 @@ fn with_rust_file_inputs_inner<R>(
     let structural_hooks = brokk_bifrost_rust::structural::RustStructuralFileHooks {
         scope: &plain_scope,
     };
-    let mut structural_identity_stop = None;
+    let structural_identity_stop = None;
     let structural_node_index = match StructuralNodeIndex::for_source_with_forest(
         &RUST_STRUCTURAL_SPEC,
         prepared,
         &operand_forest,
         // Unbounded under the producer budget; a caller budget may bound it.
         budget.limits().nested_entries,
+        budget,
         cancellation,
         Some(&structural_hooks),
     )? {
@@ -3193,12 +3229,18 @@ fn with_rust_file_inputs_inner<R>(
             Some(index)
         }
         StructuralNodeIndexOutcome::Exceeded { minimum_work_items } => {
-            structural_identity_stop = Some(SemanticBudgetExceeded::new(
-                SemanticBudgetDimension::NestedEntries,
-                budget.limits().nested_entries,
-                minimum_work_items,
-            ));
-            None
+            return Ok(SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded: SemanticBudgetExceeded::new(
+                    SemanticBudgetDimension::NestedEntries,
+                    budget.limits().nested_entries,
+                    minimum_work_items,
+                ),
+                work: initial_work.conservative_add(SemanticWork {
+                    nested_entries: minimum_work_items,
+                    ..SemanticWork::default()
+                }),
+            });
         }
         StructuralNodeIndexOutcome::Cancelled => {
             return Ok(SemanticOutcome::Cancelled {
@@ -3207,6 +3249,7 @@ fn with_rust_file_inputs_inner<R>(
             });
         }
     };
+    let preparation_charge = preparation_peak.finish();
     let outcome = run(
         prepared,
         RustProcedureInputs {
@@ -3258,6 +3301,7 @@ fn with_rust_file_inputs_inner<R>(
                     owned_specs,
                     inventory_work,
                     budget.limits().nested_entries,
+                    preparation_charge,
                     memory_owner,
                 )
             } else {
@@ -3325,6 +3369,12 @@ fn ownership_prepared_syntax(
         PreparedSyntaxLimitedOutcome::Available(_, prepared) => prepared,
         PreparedSyntaxLimitedOutcome::Cancelled => {
             return SemanticOutcome::Cancelled {
+                partial: None,
+                work: SemanticWork::default(),
+            };
+        }
+        PreparedSyntaxLimitedOutcome::Stopped(_) => {
+            return SemanticOutcome::Unknown {
                 partial: None,
                 work: SemanticWork::default(),
             };
@@ -3415,7 +3465,7 @@ fn pointer_write_candidates_with_scope<'tree>(
             if segments.len() == 1 && scope.local_binding_at(path, &mut charge)?.is_some() {
                 continue;
             }
-            if matches!(name, "write" | "write_unaligned") {
+            if matches!(name, "write" | "write_unaligned" | "drop_in_place") {
                 candidates.push(path);
                 continue;
             }
@@ -3424,9 +3474,9 @@ fn pointer_write_candidates_with_scope<'tree>(
             }
             let mut imported_write = false;
             let kind = scope.value_at_with_import_path(path, &mut charge, &mut |path| {
-                imported_write = path
-                    .last()
-                    .is_some_and(|name| matches!(name.as_str(), "write" | "write_unaligned"));
+                imported_write = path.last().is_some_and(|name| {
+                    matches!(name.as_str(), "write" | "write_unaligned" | "drop_in_place")
+                });
             })?;
             if matches!(kind, RustValueName::Import) && imported_write {
                 candidates.push(path);
@@ -3536,6 +3586,7 @@ pub(super) fn ownership_file_base(
     SemanticProviderError,
 > {
     use crate::analyzer::semantic::{SemanticArtifact, SemanticArtifactBuildError};
+    let construction = request.budget.construction_scope();
     let Some(rust) = crate::analyzer::multi_analyzer::resolve_analyzer::<super::RustAnalyzer>(
         workspace.analyzer(),
     ) else {
@@ -3662,7 +3713,15 @@ pub(super) fn ownership_file_base(
         &mut staged,
         request.cancellation,
     ) {
-        Ok(artifact) => artifact.with_query_source(std::sync::Arc::from(prepared.source())),
+        Ok(artifact) => {
+            let mut source_reservation = staged.construction_reservation();
+            let source = source_reservation
+                .copy_query_source(prepared.source())
+                .map_err(SemanticProviderError::Memory)?;
+            let artifact = artifact.with_query_source(source);
+            source_reservation.hand_over(&staged);
+            artifact
+        }
         Err(SemanticArtifactBuildError::ExceededBudget(exceeded)) => {
             return Ok(SemanticOutcome::ExceededBudget {
                 partial: None,
@@ -3679,13 +3738,25 @@ pub(super) fn ownership_file_base(
         Err(SemanticArtifactBuildError::Invalid(error)) => {
             return Err(SemanticProviderError::internal(error.to_string()));
         }
+        Err(SemanticArtifactBuildError::IndexOverflow(error)) => {
+            let failure = SemanticProviderError::IndexOverflow(error.to_string().into());
+            // dual-write: failure
+            brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+            return Err(failure);
+        }
+        Err(SemanticArtifactBuildError::Memory(error)) => {
+            return Err(SemanticProviderError::Memory(error));
+        }
     };
     assert_eq!(
         artifact.materialization_id(),
         base.artifact().materialization_id(),
         "ownership reconstruction must preserve native contents"
     );
-    artifact.charge_guarded_arena(rust.inner.analyzer_store().retention_budget());
+    construction.charge_guarded_and_hand_over(
+        &mut artifact,
+        rust.inner.analyzer_store().retention_budget(),
+    )?;
     let artifact = std::sync::Arc::new(artifact);
     if request.cancellation.is_cancelled() {
         return Ok(SemanticOutcome::Cancelled {
@@ -3736,6 +3807,7 @@ pub(super) fn ownership_procedure_interpretation(
     SemanticProviderError,
 > {
     use crate::analyzer::semantic::{SemanticArtifact, SemanticArtifactBuildError};
+    let construction = request.budget.construction_scope();
     let Some(rust) = crate::analyzer::multi_analyzer::resolve_analyzer::<super::RustAnalyzer>(
         workspace.analyzer(),
     ) else {
@@ -3879,7 +3951,6 @@ pub(super) fn ownership_procedure_interpretation(
         SemanticArtifact::try_lexical_ownership_projection(
             shared.artifact.clone(),
             alternate,
-            shared.native_rows[base.id().index()],
             &mut request.budget.clone(),
             request.cancellation,
         )
@@ -3888,14 +3959,16 @@ pub(super) fn ownership_procedure_interpretation(
             shared.artifact.clone(),
             alternate,
             records,
-            shared.native_rows[base.id().index()],
             &mut request.budget.clone(),
             request.cancellation,
         )
     };
     let artifact = match projected {
         Ok(mut artifact) => {
-            artifact.charge_guarded_arena(rust.inner.analyzer_store().retention_budget());
+            construction.charge_guarded_and_hand_over(
+                &mut artifact,
+                rust.inner.analyzer_store().retention_budget(),
+            )?;
             std::sync::Arc::new(artifact)
         }
         Err(SemanticArtifactBuildError::ExceededBudget(exceeded)) => {
@@ -3913,6 +3986,15 @@ pub(super) fn ownership_procedure_interpretation(
         }
         Err(SemanticArtifactBuildError::Invalid(error)) => {
             return Err(SemanticProviderError::internal(error.to_string()));
+        }
+        Err(SemanticArtifactBuildError::IndexOverflow(error)) => {
+            let failure = SemanticProviderError::IndexOverflow(error.to_string().into());
+            // dual-write: failure
+            brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+            return Err(failure);
+        }
+        Err(SemanticArtifactBuildError::Memory(error)) => {
+            return Err(SemanticProviderError::Memory(error));
         }
     };
     let handle = artifact
@@ -4043,8 +4125,8 @@ fn prove_ownership_lexical_guards(
             });
             let value = if pending {
                 analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason: "ownership macro route proof unavailable",
-                    cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::OwnershipMacroRouteProofUnavailable),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 });
                 ExecutableRuleOutcome::Pending
             } else if answers
@@ -4071,6 +4153,11 @@ fn prove_ownership_lexical_guards(
         .map(|outcome| outcome.map(|admitted| admitted.is_some()))
 }
 
+const OWNERSHIP_STANDARD_ROOTS: [brokk_bifrost_rust::ownership::RustStandardRoot; 2] = [
+    brokk_bifrost_rust::ownership::RustStandardRoot::Std,
+    brokk_bifrost_rust::ownership::RustStandardRoot::Core,
+];
+
 /// Certify actual standard-call candidates through the same query-local proof
 /// session used by demanded primitive heads. Spelling alone certifies nothing.
 #[allow(clippy::too_many_arguments)]
@@ -4084,24 +4171,25 @@ fn prove_ownership_standard_roots<'a, 'tree>(
     context: &mut crate::analyzer::semantic::service::ExecutableRuleContext<'_>,
     request: &mut SemanticRequest<'_>,
 ) -> Result<
-    SemanticOutcome<Vec<brokk_bifrost_rust::ownership::RustStandardRoot>>,
+    SemanticOutcome<Vec<super::external_calls::SelectedStandardRootProof>>,
     SemanticProviderError,
 > {
     use crate::analyzer::semantic::service::ExecutableRuleOutcome;
-    use brokk_bifrost_rust::ownership::RustStandardRoot;
     let root_demands = inputs.ownership.with_lexical_no_items_guards(
         &guards.iter().map(|(_, _, node)| *node).collect::<Vec<_>>(),
         &[],
         || {
-            [RustStandardRoot::Std, RustStandardRoot::Core]
+            OWNERSHIP_STANDARD_ROOTS
                 .into_iter()
                 .filter(|root| {
                     write_candidates.iter().any(|path| {
-                        ["write", "write_unaligned"].iter().any(|member| {
-                            inputs
-                                .ownership
-                                .resolves_standard_path(*path, &[root.name(), "ptr", member])
-                        })
+                        ["write", "write_unaligned", "drop_in_place"]
+                            .iter()
+                            .any(|member| {
+                                inputs
+                                    .ownership
+                                    .resolves_standard_path(*path, &[root.name(), "ptr", member])
+                            })
                     })
                 })
                 .collect::<Vec<_>>()
@@ -4115,7 +4203,7 @@ fn prove_ownership_standard_roots<'a, 'tree>(
                     .map(|proof| proof.with_cancellation(request.cancellation))
             });
             let Some(resolver) = resolver.as_ref() else {
-                super::std_types::unavailable_proof_input("standard root proof unavailable");
+                super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootProofUnavailable);
                 return Ok(SemanticOutcome::Complete {
                     value: ExecutableRuleOutcome::Pending,
                     work: SemanticWork::default(),
@@ -4198,6 +4286,9 @@ fn reconstruct_rust_target_parts<'tree>(
         .and_then(|inputs| inputs.downcast_ref::<ownership_inputs::RetainedRustFileInputs>())
         .filter(|inputs| inputs.can_replay(prepared, shared.prepass_work, &reconstruction_budget));
     let outcome = if let Some(retained) = retained {
+        let _canonical_preparation = retained
+            .reserve_canonical_preparation(&reconstruction_budget)
+            .map_err(SemanticProviderError::Memory)?;
         retained.with_borrowed_inputs(memory_owner, |prepared, inputs, specs| {
             reconstruct_rust_target_parts_with_inputs(
                 workspace,
@@ -4366,7 +4457,19 @@ fn reconstruct_rust_target_parts_with_inputs<'tree>(
                     work,
                 });
             }
-            Err(RustLoweringError::Invalid(detail)) => {
+            Err(RustLoweringError::Memory(error, _)) => {
+                return Err(SemanticProviderError::Memory(error));
+            }
+            Err(RustLoweringError::IndexOverflow(kind)) => {
+                let failure = SemanticProviderError::IndexOverflow(kind.into());
+                // dual-write: failure
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                return Err(failure);
+            }
+            Err(
+                RustLoweringError::Invalid(detail)
+                | RustLoweringError::UnsupportedCallableShape(detail),
+            ) => {
                 return Err(SemanticProviderError::internal(detail));
             }
         };
@@ -4466,17 +4569,18 @@ fn reconstruct_rust_target_parts_with_inputs<'tree>(
         let mut answers = HashMap::<RustGlobTypeName, bool>::default();
         let mut proof_budget = alternate_budget.clone();
         let mut proof_request = request.staged(&mut proof_budget);
-        let mut prove =
-            |declaration_tree: usize, key: &RustGlobTypeName| -> Result<bool, RustLoweringError> {
-                if declaration_tree != prepared.tree().root_node().id() {
-                    // Fragment-local globs have no selected publication in
-                    // the primary file. Preserve OpenGlobInventory.
-                    return Ok(false);
-                }
-                if let Some(&answer) = answers.get(key) {
-                    return Ok(answer);
-                }
-                let outcome = context
+        let mut prove = |declaration_tree: usize,
+                         key: &RustGlobTypeName|
+         -> Result<bool, RustLoweringError> {
+            if declaration_tree != prepared.tree().root_node().id() {
+                // Fragment-local globs have no selected publication in
+                // the primary file. Preserve OpenGlobInventory.
+                return Ok(false);
+            }
+            if let Some(&answer) = answers.get(key) {
+                return Ok(answer);
+            }
+            let outcome = context
                     .capture(&mut proof_request, |analyzer, request| {
                         let resolver = resolver.get_or_insert_with(|| {
                             super::std_types::RustTypeProof::new(workspace.analyzer())
@@ -4484,7 +4588,7 @@ fn reconstruct_rust_target_parts_with_inputs<'tree>(
                         });
                         let Some(resolver) = resolver.as_ref() else {
                             super::std_types::unavailable_proof_input(
-                                "primitive glob export proof unavailable",
+                                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::PrimitiveGlobExportProofUnavailable,
                             );
                             return Ok(SemanticOutcome::Complete {
                                 value: ExecutableRuleOutcome::Pending,
@@ -4525,12 +4629,13 @@ fn reconstruct_rust_target_parts_with_inputs<'tree>(
                                     ExecutableRuleOutcome::Realized(())
                                 }
                                 RustGlobNameAbsence::Present
-                                | RustGlobNameAbsence::ExternalGlobInventoryUnavailable => {
+                                | RustGlobNameAbsence::ExternalGlobInventoryUnavailable
+                                | RustGlobNameAbsence::SelectedGlobRouteMissing => {
                                     ExecutableRuleOutcome::Opaque
                                 }
                                 RustGlobNameAbsence::Incomplete => {
                                     super::std_types::unavailable_proof_input(
-                                        "primitive glob export proof unavailable",
+                                        brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::PrimitiveGlobExportProofUnavailable,
                                     );
                                     ExecutableRuleOutcome::Pending
                                 }
@@ -4542,24 +4647,28 @@ fn reconstruct_rust_target_parts_with_inputs<'tree>(
                         })
                     })
                     .map_err(|error| RustLoweringError::Invalid(error.to_string()))?;
-                let answer = match outcome {
-                    SemanticOutcome::Complete { value, .. } => value.is_some(),
-                    SemanticOutcome::Cancelled { work, .. } => {
-                        return Err(RustLoweringError::Cancelled(Box::new(work)));
-                    }
-                    SemanticOutcome::ExceededBudget { exceeded, work, .. } => {
-                        return Err(RustLoweringError::Budget(exceeded, Box::new(work)));
-                    }
-                    SemanticOutcome::Unknown { .. } => false,
-                    _ => unreachable!("optional glob proof returns a decision or operational stop"),
-                };
-                answers.insert(key.clone(), answer);
-                Ok(answer)
+            let answer = match outcome {
+                SemanticOutcome::Complete { value, .. } => value.is_some(),
+                SemanticOutcome::Cancelled { work, .. } => {
+                    return Err(RustLoweringError::Cancelled(Box::new(work)));
+                }
+                SemanticOutcome::ExceededBudget { exceeded, work, .. } => {
+                    return Err(RustLoweringError::Budget(exceeded, Box::new(work)));
+                }
+                SemanticOutcome::Unknown { .. } => false,
+                _ => unreachable!("optional glob proof returns a decision or operational stop"),
             };
+            answers.insert(key.clone(), answer);
+            Ok(answer)
+        };
         let oracle = std::cell::RefCell::new(&mut prove as &mut RustPrimitiveGlobProof<'_>);
+        let admitted_roots = standard_roots
+            .iter()
+            .map(|proof| proof.root)
+            .collect::<Vec<_>>();
         let lowered = inputs.ownership.with_lexical_no_items_guards(
             &guards.iter().map(|(_, _, node)| *node).collect::<Vec<_>>(),
-            &standard_roots,
+            &admitted_roots,
             || {
                 lower_procedure_with_macro_pass(
                     prepared,
@@ -4637,7 +4746,19 @@ fn reconstruct_rust_target_parts_with_inputs<'tree>(
                     work,
                 });
             }
-            Err(RustLoweringError::Invalid(detail)) => {
+            Err(RustLoweringError::Memory(error, _)) => {
+                return Err(SemanticProviderError::Memory(error));
+            }
+            Err(RustLoweringError::IndexOverflow(kind)) => {
+                let failure = SemanticProviderError::IndexOverflow(kind.into());
+                // dual-write: failure
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                return Err(failure);
+            }
+            Err(
+                RustLoweringError::Invalid(detail)
+                | RustLoweringError::UnsupportedCallableShape(detail),
+            ) => {
                 return Err(SemanticProviderError::internal(detail));
             }
         }
@@ -4786,8 +4907,8 @@ pub(super) fn admit_ownership_procedure(
             workspace
                 .analyzer()
                 .record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason: "ownership macro route proof unavailable",
-                    cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::OwnershipMacroRouteProofUnavailable),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 });
         } else {
             let decisions = candidates
@@ -4836,6 +4957,7 @@ fn legacy_ownership_procedure_interpretation(
     use crate::analyzer::semantic::service::{CandidateProcedureSide, SelectedProcedureHandle};
     use crate::analyzer::semantic::{SemanticArtifact, SemanticArtifactBuildError};
     use brokk_bifrost_core::analyzer::query_token::QueryScope;
+    let construction = request.budget.construction_scope();
     let Some(rust) = crate::analyzer::multi_analyzer::resolve_analyzer::<super::RustAnalyzer>(
         workspace.analyzer(),
     ) else {
@@ -4998,7 +5120,17 @@ fn legacy_ownership_procedure_interpretation(
                         work,
                     });
                 }
-                Err(RustLoweringError::Invalid(detail)) => {
+                Err(RustLoweringError::Memory(error, _)) => {
+                    return Err(SemanticProviderError::Memory(error));
+                }
+                Err(RustLoweringError::IndexOverflow(kind)) => {
+                    brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                    return Err(SemanticProviderError::IndexOverflow(kind.into()));
+                }
+                Err(
+                    RustLoweringError::Invalid(detail)
+                    | RustLoweringError::UnsupportedCallableShape(detail),
+                ) => {
                     return Err(SemanticProviderError::internal(detail));
                 }
             };
@@ -5059,8 +5191,16 @@ fn legacy_ownership_procedure_interpretation(
         request.cancellation,
     ) {
         Ok(artifact) => {
-            let mut artifact = artifact.with_query_source(std::sync::Arc::from(prepared.source()));
-            artifact.charge_guarded_arena(rust.inner.analyzer_store().retention_budget());
+            let mut source_reservation = staged.construction_reservation();
+            let source = source_reservation
+                .copy_query_source(prepared.source())
+                .map_err(SemanticProviderError::Memory)?;
+            let mut artifact = artifact.with_query_source(source);
+            source_reservation.hand_over(&staged);
+            construction.charge_guarded_and_hand_over(
+                &mut artifact,
+                rust.inner.analyzer_store().retention_budget(),
+            )?;
             std::sync::Arc::new(artifact)
         }
         Err(SemanticArtifactBuildError::ExceededBudget(exceeded)) => {
@@ -5078,6 +5218,15 @@ fn legacy_ownership_procedure_interpretation(
         }
         Err(SemanticArtifactBuildError::Invalid(error)) => {
             return Err(SemanticProviderError::internal(error.to_string()));
+        }
+        Err(SemanticArtifactBuildError::IndexOverflow(error)) => {
+            brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+            return Err(SemanticProviderError::IndexOverflow(
+                error.to_string().into(),
+            ));
+        }
+        Err(SemanticArtifactBuildError::Memory(error)) => {
+            return Err(SemanticProviderError::Memory(error));
         }
     };
     if let Err(exceeded) = request.budget.charge_complete_artifact(&artifact) {
@@ -5142,8 +5291,8 @@ fn legacy_ownership_procedure_interpretation(
             workspace
                 .analyzer()
                 .record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason: "ownership macro route proof unavailable",
-                    cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::OwnershipMacroRouteProofUnavailable),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 });
         } else {
             let decisions = candidates
@@ -5955,7 +6104,8 @@ fn callable_shape<'tree>(
             },
             call_boundary: ProcedureCallBoundary::Direct,
             receiver_binding: Default::default(),
-            construction_return: Default::default(),
+            construction_return:
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation,
         },
     ))
 }
@@ -6046,8 +6196,10 @@ struct LoweringContext<'tree, 'targets> {
     diverges: HashMap<usize, bool>,
     session: ProcedureLoweringSession<'targets>,
     expression_values: HashMap<usize, ValueId>,
+    data_free_operator_values: HashSet<ValueId>,
     break_results: HashMap<ProgramPointId, ValueId>,
     parameters: HashMap<Box<str>, ValueId>,
+    cfg_formal_bindings: HashSet<ValueId>,
     locals: HashMap<Box<str>, Vec<LocalBinding<'tree>>>,
     // Declared after locals so all augmented buffers drop before their guard.
     local_binding_charge: brokk_bifrost_semantic::analyzer::semantic::lowering::ProvenanceCharge,
@@ -6116,6 +6268,22 @@ struct LoweringContext<'tree, 'targets> {
     uninitialized_declarations: Vec<(ProgramPointId, ValueId)>,
     assignment_drop_obligations: Vec<(ProgramPointId, usize, ValueId)>,
     deferred_drop_routes: Vec<(ProgramPointId, ProgramPointId, CleanupSegment)>,
+    /// A planned root match's temporary cleanup frames, keyed by the match
+    /// node. The match lowers its arms as children of these frames so an arm's
+    /// return, throw or unwind resolves through the scrutinee's cleanup while
+    /// the scrutinee expression itself keeps the outer frame.
+    temporary_match_arm_scopes: HashMap<usize, ScopeFrameId>,
+    /// The planned cleanup frame active at each unwinding operation, keyed by
+    /// the operation node. The frame chain it resolves through holds exactly
+    /// the temporaries created before the operation, so the operation's
+    /// exceptional edge crosses their shared cleanup segments. A miss means
+    /// the operation is outside every planned prefix.
+    planned_unwind_scopes: HashMap<usize, ScopeFrameId>,
+    /// Temporary values for which lowerer actually published (or found) the
+    /// `temporary cleanup requires ...` producing-point gap. A cleanup-owner
+    /// route gap for one of these would duplicate the existing obligation
+    /// instead of adding coverage.
+    published_temporary_drop_gaps: HashSet<ValueId>,
     cleanup_nodes: HashMap<CleanupRegionId, Node<'tree>>,
     binding_nodes: HashMap<ValueId, Node<'tree>>,
     binding_places: HashMap<ValueId, SemanticPlace>,
@@ -6125,6 +6293,7 @@ struct LoweringContext<'tree, 'targets> {
     binding_scopes: HashMap<ValueId, (usize, usize, usize)>,
     cleanup_drop_incompletes: HashMap<SemanticPlace, LifecycleIncompleteReason>,
     parameter_values: Vec<ValueId>,
+    conditional_formal_values: HashSet<ValueId>,
     move_outs: Vec<MoveOutFact>,
     pointer_origins: Vec<PointerOrigin>,
     pointer_aliases: Vec<PointerAlias>,
@@ -6438,6 +6607,16 @@ enum RustPointerPointee<'tree> {
     Unknown,
 }
 
+/// Where a pointer drop or deallocation anchors (see `pointer_source_binding`).
+struct PointerAnchor {
+    value: ValueId,
+    /// An address-preserving cast sat between the operation and the anchor.
+    casted: bool,
+    /// A `cast`, `cast_mut` or `cast_const` method call was not proven to be
+    /// the inherent raw-pointer method, so the anchor is the call's own copy.
+    unproved_method_cast: bool,
+}
+
 /// Byte sizes whose value has no target-layout input. Callers must prove the
 /// source binding first; pointer-width and nominal types have no entry here.
 const RUST_SIZED_PRIMITIVE_LAYOUTS: &[(&str, u128)] = &[
@@ -6689,6 +6868,7 @@ fn ownership_lexical_guard_refusal_detail(
         format_args!("ownership lexical guard refused; decision_kinds={kinds:?}"),
         decisions,
     )
+    .into_string()
 }
 
 #[cfg(test)]
@@ -6839,6 +7019,7 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
         spec.kind,
         SourceMappingId::new(0),
         EvidenceId::new(0),
+        spec.properties,
     );
     parts.lexical_parent = spec.lexical_parent;
     parts.properties = spec.properties;
@@ -6881,8 +7062,10 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
         diverges,
         session,
         expression_values: HashMap::default(),
+        data_free_operator_values: HashSet::default(),
         break_results: HashMap::default(),
         parameters: HashMap::default(),
+        cfg_formal_bindings: HashSet::default(),
         locals: HashMap::default(),
         local_binding_charge:
             brokk_bifrost_semantic::analyzer::semantic::lowering::ProvenanceCharge::new(
@@ -6926,6 +7109,9 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
         uninitialized_declarations: Vec::new(),
         assignment_drop_obligations: Vec::new(),
         deferred_drop_routes: Vec::new(),
+        temporary_match_arm_scopes: HashMap::default(),
+        planned_unwind_scopes: HashMap::default(),
+        published_temporary_drop_gaps: HashSet::default(),
         cleanup_nodes: HashMap::default(),
         binding_nodes: HashMap::default(),
         binding_places: HashMap::default(),
@@ -6935,6 +7121,7 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
         binding_scopes: HashMap::default(),
         cleanup_drop_incompletes: HashMap::default(),
         parameter_values: Vec::new(),
+        conditional_formal_values: HashSet::default(),
         move_outs: Vec::new(),
         pointer_origins: Vec::new(),
         pointer_aliases: Vec::new(),
@@ -6967,7 +7154,7 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
         context.next_cleanup_region = 1;
         let region = CleanupRegionId::new(0);
         let parameter_scope =
-            builder.push_scope(Some(function_scope), ScopeBinding::Cleanup { region });
+            builder.push_scope(Some(function_scope), ScopeBinding::Cleanup { region })?;
         let parameter_source = context
             .parameter_values
             .first()
@@ -6975,11 +7162,17 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
             .copied()
             .unwrap_or(spec.callable);
         context.cleanup_nodes.insert(region, parameter_source);
+        let cleanup_parameters: Vec<_> = context
+            .parameter_values
+            .iter()
+            .copied()
+            .filter(|value| !context.conditional_formal_values.contains(value))
+            .collect();
         let has_cleanup_actions = context.register_binding_cleanup_actions(
             &mut builder,
             parameter_scope,
             region,
-            &context.parameter_values.clone(),
+            &cleanup_parameters,
             entry,
         )?;
         if has_cleanup_actions {
@@ -7103,7 +7296,7 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
         } else if let Some(route) = builder.resolve_completion(
             body_scope,
             &CompletionRequest::new(CompletionKind::Return, None),
-        ) {
+        )? {
             context.route(&mut builder, implicit_return, &route)?;
         } else {
             return Err(RustLoweringError::Invalid(
@@ -7315,6 +7508,22 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
             };
             let segment =
                 builder.filter_cleanup_gap_segment(segment, origin_reachable, |owner| {
+                    // A temporary owner carries no lexical move or lifetime
+                    // proof here. Its Drop action runs no call or unwind edge
+                    // for the destructor itself, so an abrupt route that
+                    // crosses it is unrepresented unless the destructor is
+                    // proven inert. Slice 1 holds cleanup obligations at
+                    // master's set: when the producing-point lowering actually
+                    // published the temporary-cleanup gap for this value, the
+                    // route gap would duplicate it and overstate coverage.
+                    // Keep the route gap when no publication exists for the
+                    // value (for example a match scrutinee), so a temporary
+                    // master never reports is not left looking complete. New
+                    // obligations belong to the pending-argument work
+                    // (#13142).
+                    if !context.binding_places.contains_key(&owner) {
+                        return !context.published_temporary_drop_gaps.contains(&owner);
+                    }
                     match &owner_proofs[&owner] {
                         OwnerDrop::NoObligation => false,
                         OwnerDrop::Unmoved => origin_reachable,
@@ -7601,7 +7810,8 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
                                 event: events.len(),
                                 key: BindingEventKey {
                                     point,
-                                    event_index: event_index as u32,
+                                    event_index: BindingEventKey::checked_event_index(event_index)
+                                        .ok_or(RustLoweringError::IndexOverflow("binding event"))?,
                                     source: event.source,
                                 },
                                 binding: target,
@@ -7675,10 +7885,15 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
     }
     let (mut parts, mut work) =
         finish_procedure(builder, entry, normal_exit, exceptional_exit, cancellation)?;
-    // Trivial parameters omit the destructor cleanup scope. Addressed storage
-    // still expires on the callee's actual exit edges, including unwinding.
-    if body_scope == function_scope {
+    // Trivial and conditionally present parameters can omit the destructor
+    // cleanup scope. Addressed storage still expires on actual exit edges.
+    {
         for parameter in &context.parameter_values {
+            if body_scope != function_scope
+                && !context.conditional_formal_values.contains(parameter)
+            {
+                continue;
+            }
             let Some(place) = context.binding_places.get(parameter) else {
                 continue;
             };
@@ -7784,8 +7999,20 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
                 RustOwnershipClass::Move | RustOwnershipClass::AggregateCopy
             ) || context.ownership.drop_fields_for_type(ty).is_ok())
     };
-    let formal_cleanup_represented =
+    let conditional_formal_cleanup =
         spec.callable
+            .child_by_field_name("parameters")
+            .is_some_and(|parameters| {
+                brokk_bifrost_rust::syntax::rust_parameter_list_has_cfg_attribute(
+                    parameters,
+                    context.source,
+                ) || named_children(parameters).iter().any(|formal| {
+                    brokk_bifrost_rust::syntax::node_has_cfg_attribute(*formal, context.source)
+                })
+            });
+    let formal_cleanup_represented = !conditional_formal_cleanup
+        && spec
+            .callable
             .child_by_field_name("parameters")
             .is_none_or(|parameters| {
                 named_children(parameters)
@@ -7828,7 +8055,8 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
         FootprintClass::CleanupDropUnwind,
         // Every written formal is checked by its syntax, because a `_` formal
         // binds no value and is still dropped when the callee returns.
-        if context.cleanup_drop_incompletes.is_empty()
+        if !conditional_formal_cleanup
+            && context.cleanup_drop_incompletes.is_empty()
             && spec
                 .callable
                 .child_by_field_name("parameters")
@@ -8006,18 +8234,20 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
         }
         let mut defined = HashSet::default();
         for value in &parts.values {
-            if matches!(
-                value.kind,
-                SemanticValueKind::Constant
-                    | SemanticValueKind::ConstantString(_)
-                    | SemanticValueKind::Boolean(_)
-                    | SemanticValueKind::UnsignedInteger(_)
-                    | SemanticValueKind::SignedInteger(_)
-                    | SemanticValueKind::FloatingPoint { .. }
-                    | SemanticValueKind::Null
-                    | SemanticValueKind::Parameter { .. }
-                    | SemanticValueKind::Receiver { .. }
-            ) {
+            if matches!(&value.kind, SemanticValueKind::LanguageDefined(kind) if kind.as_ref() == RUST_BOOLEAN_OPERATOR_RESULT)
+                || matches!(
+                    value.kind,
+                    SemanticValueKind::Constant
+                        | SemanticValueKind::ConstantString(_)
+                        | SemanticValueKind::Boolean(_)
+                        | SemanticValueKind::UnsignedInteger(_)
+                        | SemanticValueKind::SignedInteger(_)
+                        | SemanticValueKind::FloatingPoint { .. }
+                        | SemanticValueKind::Null
+                        | SemanticValueKind::Parameter { .. }
+                        | SemanticValueKind::Receiver { .. }
+                )
+            {
                 defined.insert(value.id);
             }
         }
@@ -8204,14 +8434,28 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )));
         }
         // These blocks create a callable without written formal parameters.
+        let mut cfg_dependent = false;
         let slots = if matches!(callable.kind(), "async_block" | "gen_block") {
             self.session.footprint_formal_slots(Ok(0));
             Vec::new()
         } else {
-            match formal_parameter_slots_for_owner_with_nodes(Language::Rust, callable, self.source)
-            {
-                Some(slots) => {
+            match written_formal_parameter_slots_for_owner(Language::Rust, callable, self.source) {
+                Some(WrittenFormalParameterSlots::Layout(slots)) => {
                     self.session.footprint_formal_slots(Ok(slots.len()));
+                    slots
+                }
+                Some(WrittenFormalParameterSlots::ConfigurationDependent(slots)) => {
+                    cfg_dependent = true;
+                    self.session
+                        .footprint_formal_slots(Err(FootprintRefusal::FormalSlotsUnavailable));
+                    self.session.record_gap(
+                        builder,
+                        entry,
+                        SemanticGapSubject::Procedure,
+                        SemanticCapability::ParameterFlow,
+                        SemanticGapKind::Unknown,
+                        "Rust callable parameter layout depends on cfg configuration",
+                    )?;
                     slots
                 }
                 None => {
@@ -8268,6 +8512,39 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     .footprint_register(visibility, BoundaryDisposition::Lowered);
             }
         }
+        // An unconditional declaration wins. Multiple conditional declarations
+        // instead share one opaque binding with no declaration-specific facts.
+        let mut selected_names = HashMap::default();
+        let mut written_names: HashMap<String, Vec<String>> = HashMap::default();
+        if cfg_dependent {
+            for (slot, node) in &slots {
+                let conditional =
+                    brokk_bifrost_rust::syntax::node_has_cfg_attribute(*node, self.source);
+                for name in &slot.names {
+                    let written = name;
+                    let name =
+                        brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                            name,
+                        );
+                    let spellings = written_names.entry(name.to_owned()).or_default();
+                    if !spellings.contains(written) {
+                        spellings.push(written.clone());
+                    }
+                    let selected = selected_names.entry(name.to_owned()).or_insert((
+                        node.id(),
+                        conditional,
+                        false,
+                    ));
+                    if selected.0 != node.id() {
+                        if selected.1 && !conditional {
+                            *selected = (node.id(), false, false);
+                        } else if selected.1 && conditional {
+                            selected.2 = true;
+                        }
+                    }
+                }
+            }
+        }
         let mut ordinal = 0_u32;
         for (slot, node) in slots {
             if self.session.cancellation().is_cancelled() {
@@ -8297,7 +8574,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let place = self.local_binding_place(builder, metadata.source);
             let parameter_name = slot.unique_name().map(Box::<str>::from);
             let passing_mode = slot.passing_mode;
-            let value = if slot.receiver {
+            let conditional = brokk_bifrost_rust::syntax::node_has_cfg_attribute(node, self.source);
+            let cfg_formal = cfg_dependent && (!slot.receiver || conditional);
+            let value = if cfg_formal {
+                self.configuration_dependent_formal(builder, entry, metadata)?
+            } else if slot.receiver {
                 let value = self.session.add_value_with_metadata(
                     builder,
                     metadata,
@@ -8331,24 +8612,40 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.binding_metadata.insert(value, metadata);
                 self.binding_nodes.insert(value, node);
                 self.parameter_values.push(value);
+                if conditional {
+                    self.conditional_formal_values.insert(value);
+                }
                 let body = callable.child_by_field_name("body").unwrap_or(callable);
                 self.binding_scopes.insert(
                     value,
                     (body.start_byte(), body.start_byte(), body.end_byte()),
                 );
             }
-            if rust_parameter_is_definitely_non_dropping(node) {
+            if conditional {
+                for point in [self.normal_exit, self.exceptional_exit] {
+                    self.add_drop_omission_gaps(
+                        builder,
+                        point,
+                        "cfg-dependent formal may require cleanup",
+                        SemanticGapDischarge::None,
+                        SemanticGapSubject::Value(value),
+                    )?;
+                }
+            }
+            if !conditional && rust_parameter_is_definitely_non_dropping(node) {
                 self.definitely_non_dropping.insert(value);
             }
-            if node
-                .child_by_field_name("type")
-                .is_some_and(|ty| ty.kind() == "primitive_type")
+            if !conditional
+                && node
+                    .child_by_field_name("type")
+                    .is_some_and(|ty| ty.kind() == "primitive_type")
             {
                 self.definitely_primitive.insert(value);
             }
-            if node
-                .child_by_field_name("type")
-                .is_some_and(|type_node| type_node.kind() == "pointer_type")
+            if !conditional
+                && node
+                    .child_by_field_name("type")
+                    .is_some_and(|type_node| type_node.kind() == "pointer_type")
             {
                 self.add_incomplete_fact(
                     builder,
@@ -8361,11 +8658,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // Typed receivers retain their written wrapper and ownership.
             // Only bare self takes the type of its enclosing impl; substituting
             // that type for Box<Self> could incorrectly inherit a Copy proof.
-            let declared_type = node.child_by_field_name("type").or_else(|| {
-                slot.receiver
-                    .then(|| rust_impl_self_type(callable))
-                    .flatten()
-            });
+            let declared_type = (!conditional)
+                .then(|| {
+                    node.child_by_field_name("type").or_else(|| {
+                        slot.receiver
+                            .then(|| rust_impl_self_type(callable))
+                            .flatten()
+                    })
+                })
+                .flatten();
             if let Some(declared_type) = declared_type {
                 let value_type = if slot.receiver && direct_child_kind(node, "&") {
                     RustValueType::Borrowed {
@@ -8409,35 +8710,101 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }) {
                 let body = callable.child_by_field_name("body").unwrap_or(callable);
                 for name in rust_pattern_binding_identifiers(pattern) {
+                    let text = node_text(self.source, name).expect("pattern name has source text");
+                    if cfg_dependent
+                        && selected_names
+                            .get(brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(text))
+                            .is_some_and(|selected| selected.2 || selected.0 != node.id())
+                    {
+                        continue;
+                    }
                     let classification = self.plain_scope.pattern_name(name, &mut |entries| {
                         charge_rust_tuple_work(builder, self.session.cancellation(), entries)
                     })?;
-                    self.index_classified_local_binding(
+                    if let Some(binding) = self.index_classified_local_binding(
                         builder,
                         name,
                         classification,
                         body.start_byte(),
                         (body.start_byte(), body.end_byte()),
                         None,
-                    )?;
+                    )? {
+                        if cfg_formal {
+                            self.cfg_formal_bindings.insert(binding);
+                        }
+                        if cfg_dependent {
+                            let canonical = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(text);
+                            for spelling in &written_names[canonical] {
+                                self.parameters.insert(spelling.as_str().into(), binding);
+                            }
+                        }
+                    }
                 }
-                let pattern_gaps = self.unsupported_pattern_gaps(
+                let pattern_gaps = self.pattern_gaps_with_binding(
                     builder,
                     entry,
                     pattern,
                     node,
                     "Rust parameter pattern payload projections are not lowered",
+                    |this, builder, point, target| {
+                        if cfg_formal {
+                            this.session.append_language_defined_value_flows(
+                                builder,
+                                point,
+                                [value],
+                                target,
+                            )?;
+                        }
+                        Ok(cfg_formal)
+                    },
                 )?;
-                self.record_guarded_tuple_struct_projection(
-                    builder,
-                    entry,
-                    value,
-                    pattern,
-                    &pattern_gaps,
-                )?;
+                if !cfg_formal {
+                    self.record_guarded_tuple_struct_projection(
+                        builder,
+                        entry,
+                        value,
+                        pattern,
+                        &pattern_gaps,
+                    )?;
+                }
             } else {
                 for name in slot.names {
-                    self.parameters.insert(name.into_boxed_str(), value);
+                    if !cfg_dependent
+                        || selected_names
+                            .get(brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(&name))
+                            .is_some_and(|selected| !selected.2 && selected.0 == node.id())
+                    {
+                        if cfg_dependent {
+                            let canonical = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(&name);
+                            for spelling in &written_names[canonical] {
+                                self.parameters.insert(spelling.as_str().into(), value);
+                            }
+                        } else {
+                            self.parameters.insert(name.into_boxed_str(), value);
+                        }
+                    }
+                }
+            }
+        }
+        let mut ambiguous_names: Vec<_> = selected_names
+            .iter()
+            .filter_map(|(name, selected)| selected.2.then_some(name))
+            .collect();
+        ambiguous_names.sort_unstable();
+        if !ambiguous_names.is_empty() {
+            let parameters = callable
+                .child_by_field_name("parameters")
+                .expect("written formals have a parameter list");
+            let identity = self
+                .structural_node_index
+                .and_then(|index| index.identity(parameters));
+            let metadata = self
+                .session
+                .add_node_mapping_with_ast_identity(builder, parameters, identity)?;
+            for name in ambiguous_names {
+                let value = self.configuration_dependent_formal(builder, entry, metadata)?;
+                for spelling in &written_names[name] {
+                    self.parameters.insert(spelling.as_str().into(), value);
                 }
             }
         }
@@ -8445,6 +8812,40 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.parameters.insert("self".into(), receiver);
         }
         Ok(())
+    }
+
+    fn configuration_dependent_formal(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        metadata: PointMetadata,
+    ) -> Result<ValueId, RustLoweringError> {
+        let value = self.session.add_value_with_metadata(
+            builder,
+            metadata,
+            SemanticValueKind::LanguageDefined("rust_configuration_dependent_formal".into()),
+        )?;
+        self.cfg_formal_bindings.insert(value);
+        for (capability, detail) in [
+            (
+                SemanticCapability::ParameterFlow,
+                "Rust formal position depends on cfg configuration",
+            ),
+            (
+                SemanticCapability::Values,
+                "Rust formal input depends on cfg configuration",
+            ),
+        ] {
+            self.session.record_gap(
+                builder,
+                entry,
+                SemanticGapSubject::Value(value),
+                capability,
+                SemanticGapKind::Unknown,
+                detail,
+            )?;
+        }
+        Ok(value)
     }
 
     /// Record only syntax and existing value IDs. No value edge is admitted
@@ -8488,7 +8889,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         continue;
                     }
                     let binder_source = builder.value_source_mapping(binder).id;
-                    let candidate_ordinal = builder.next_guarded_pattern_projection_ordinal();
+                    let candidate_ordinal = builder.next_guarded_pattern_projection_ordinal()?;
                     builder.add_guarded_pattern_projection(GuardedPatternProjection {
                         ordinal: candidate_ordinal,
                         point,
@@ -10446,9 +10847,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )
     }
 
+    fn receiver_binding(&self) -> Option<ValueId> {
+        self.receiver
+            .or_else(|| self.parameters.get("self").copied())
+    }
+
     fn capture_source_value(&self, name: &str, declaration_start: usize) -> Option<ValueId> {
         self.local_declaration_value(name, declaration_start)
-            .or_else(|| (name == "self").then_some(self.receiver).flatten())
+            .or_else(|| (name == "self").then(|| self.receiver_binding()).flatten())
             .or_else(|| self.parameters.get(name).copied())
             .or_else(|| {
                 self.captured_binding_sources
@@ -10474,7 +10880,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let name = name.strip_prefix("r#").unwrap_or(name);
         match node.kind() {
             "self" => self
-                .receiver
+                .receiver_binding()
                 .or_else(|| self.captured_bindings.get(name).copied()),
             "identifier" => self
                 .local_at(name, node.start_byte())
@@ -10623,6 +11029,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Some((value, scalar_type))
     }
 
+    fn binding_has_unshadowed_primitive_type(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        binding: ValueId,
+    ) -> Result<bool, RustLoweringError> {
+        let Some(RustValueType::Declared(ty)) = self.value_types.get(&binding).copied() else {
+            return Ok(false);
+        };
+        Ok(ty.kind() == "primitive_type"
+            && self.plain_scope.primitive_at(ty, &mut |entries| {
+                charge_rust_tuple_work(builder, self.session.cancellation(), entries)
+            })?)
+    }
+
     fn scalar_literal_operand(&self, node: Node<'tree>) -> Option<DeclaredScalarType> {
         rust_scalar_type_from_literal(self.source, peel_rust_parentheses(node))
     }
@@ -10637,6 +11057,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         self.rust_integer_constant_value(node)
             .map(|value| (DeclaredScalarType::Unsigned(128), Some(value)))
+    }
+
+    fn operator_result_is_data_free(&self, node: Node<'tree>) -> bool {
+        node.kind() == "binary_expression"
+            && (rust_boolean_operator(node).is_some() || self.scalar_operator_is_builtin(node))
     }
 
     fn scalar_operator_is_builtin(&self, node: Node<'tree>) -> bool {
@@ -10691,6 +11116,107 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             _ => false,
         }
+    }
+
+    /// Whether a planned-prefix operator is proven built-in on primitive
+    /// operands, so it runs no user trait code that could panic while a
+    /// planned temporary is live.
+    /// Whether `ty` is a proven array or slice, possibly through one
+    /// reference, whose element type is primitive. Indexing it uses the
+    /// language's own bounds-checked read rather than a user `Index` impl.
+    fn primitive_sequence_element(&self, mut ty: RustValueType<'tree>) -> bool {
+        loop {
+            match ty {
+                RustValueType::ArrayOf(element) => {
+                    return matches!(
+                        self.inferred_types.borrow()[element],
+                        RustValueType::LiteralScalar(_)
+                    );
+                }
+                RustValueType::Declared(node)
+                    if matches!(node.kind(), "array_type" | "slice_type") =>
+                {
+                    return rust_sequence_element_type(node)
+                        .is_some_and(|element| element.kind() == "primitive_type");
+                }
+                RustValueType::Borrowed { referent, .. } => {
+                    return matches!(referent.kind(), "array_type" | "slice_type")
+                        && rust_sequence_element_type(referent)
+                            .is_some_and(|element| element.kind() == "primitive_type");
+                }
+                RustValueType::InferredBorrowed { referent, .. } => {
+                    ty = self.inferred_types.borrow()[referent];
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn planned_operator_is_builtin(&self, node: Node<'tree>) -> bool {
+        let node = unwrap_attributes(node);
+        match node.kind() {
+            "binary_expression" => {
+                if self.scalar_operator_is_builtin(node) {
+                    return true;
+                }
+                let arithmetic = node
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| {
+                        matches!(
+                            operator.kind(),
+                            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
+                        )
+                    });
+                arithmetic
+                    && node
+                        .child_by_field_name("left")
+                        .is_some_and(|operand| self.primitive_operand(operand))
+                    && node
+                        .child_by_field_name("right")
+                        .is_some_and(|operand| self.primitive_operand(operand))
+            }
+            "unary_expression" => {
+                let operator = node.child(0).map(|operator| operator.kind());
+                let operand = node.named_child(0);
+                match operator {
+                    // A reference dereference is the language's own place
+                    // read; any other deref may run a user `Deref`.
+                    Some("*") => operand.is_some_and(|operand| {
+                        matches!(
+                            self.expression_type(operand),
+                            Some(RustValueType::Borrowed { .. })
+                        )
+                    }),
+                    Some("!" | "-" | "+") => {
+                        operand.is_some_and(|operand| self.primitive_operand(operand))
+                    }
+                    _ => false,
+                }
+            }
+            "index_expression" => {
+                // The pinned grammar exposes the base and subscript as
+                // unnamed children; use the same structured extraction the
+                // index lowerer uses.
+                let children = runtime_expression_children(node);
+                let [base, index] = children.as_slice() else {
+                    return false;
+                };
+                self.expression_type(*base)
+                    .is_some_and(|ty| self.primitive_sequence_element(ty))
+                    && self.primitive_operand(*index)
+            }
+            "range_expression" => runtime_expression_children(node)
+                .iter()
+                .all(|operand| self.primitive_operand(*operand)),
+            "type_cast_expression" => node
+                .child_by_field_name("value")
+                .is_some_and(|value| self.primitive_operand(value)),
+            _ => false,
+        }
+    }
+
+    fn primitive_operand(&self, node: Node<'tree>) -> bool {
+        self.scalar_binding_operand(node).is_some() || self.scalar_constant_operand(node).is_some()
     }
 
     /// Keep inferred referents and array elements in this procedure's arena.
@@ -12261,6 +12787,14 @@ pub(super) fn canonical_field_member_locator(
     )
 }
 
+/// A planned temporary scope's normal-completion exit and the innermost
+/// cleanup frame whose actions must be resolved by every other completion of
+/// the planned expression.
+struct PlannedTemporaryScope {
+    exit: ProgramPointId,
+    innermost: ScopeFrameId,
+}
+
 impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     fn add_field_identity_gap(
         &mut self,
@@ -12859,9 +13393,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     }
                     pending.push((inner, RustDropProof::NonDropping));
                 }
-                // An array owns whatever its elements own and nothing else:
-                // `[T; N]` has no user `Drop` implementation of its own.
-                "array_expression" => {
+                // An array or tuple owns whatever its elements own and
+                // nothing else: neither type has a user `Drop` implementation
+                // of its own, so the stored elements decide.
+                "tuple_expression" | "array_expression" => {
                     if primitive_need {
                         return false;
                     }
@@ -13023,7 +13558,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if let Some(value) = self.expression_values.get(&node.id()) {
             return Ok(*value);
         }
-        let kind = if node.kind() == "reference_expression" {
+        let data_free = self.operator_result_is_data_free(node);
+        let kind = if data_free {
+            SemanticValueKind::LanguageDefined(RUST_BOOLEAN_OPERATOR_RESULT.into())
+        } else if node.kind() == "reference_expression" {
             SemanticValueKind::Address
         } else if node.kind() == "identifier" {
             let direct_call = node.parent().is_some_and(|parent| {
@@ -13035,7 +13573,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             } else {
                 self.value_name_kind(builder, node)?
             } {
-                RustValueName::Constant => SemanticValueKind::Constant,
+                RustValueName::Constant | RustValueName::ConstItem(_) => {
+                    SemanticValueKind::Constant
+                }
                 RustValueName::Callable(_) | RustValueName::PreludeCallable => {
                     SemanticValueKind::Callable
                 }
@@ -13062,13 +13602,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 session.add_node_mapping_with_ast_identity(builder, node, identity)
             },
         )?;
+        if data_free {
+            self.data_free_operator_values.insert(value);
+        }
         if node.kind() == "reference_expression" {
             use crate::analyzer::semantic::ActualBorrowKind;
             let borrow = if node.has_error() {
                 ActualBorrowKind::Unknown
-            } else if (0..node.child_count())
-                .any(|index| node.child(index).is_some_and(|child| child.kind() == "raw"))
-            {
+            } else if brokk_bifrost_rust::structural::rust_reference_is_raw(node) {
                 ActualBorrowKind::Raw
             } else if rust_reference_is_mutable(node) {
                 ActualBorrowKind::Mutable
@@ -13383,7 +13924,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 .get(name)
                 .copied()
                 .map(|value| (Some(value), ValueFlowKind::Local))
-                .unwrap_or((self.receiver, ValueFlowKind::Receiver))
+                .unwrap_or((self.receiver_binding(), ValueFlowKind::Receiver))
         } else if node.kind() == "identifier" {
             if let Some(local) = self.local_at(name, node.start_byte()) {
                 (Some(local), ValueFlowKind::Local)
@@ -13396,6 +13937,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             (None, ValueFlowKind::Local)
         };
         if let Some(source) = source {
+            let kind = if self.cfg_formal_bindings.contains(&source) {
+                ValueFlowKind::LanguageDefined
+            } else {
+                kind
+            };
             if source != target {
                 // The read is spelled by the name itself, not by the enclosing
                 // evaluation's point: for `x = y` that point is the whole
@@ -13510,7 +14056,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         "identifier value has no local, parameter, capture, static, or unit-struct producer",
                     )?;
                     }
-                    RustValueName::Constant => {}
+                    RustValueName::Constant | RustValueName::ConstItem(_) => {}
                 }
             }
             // #10301: the source-boundary footprint claim, independent of the IR.
@@ -13589,7 +14135,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 let decision = self.point(builder, node, Vec::new())?;
                 let success = self.point(builder, pattern, Vec::new())?;
                 if !self.declaration_binding_values(node).is_empty() {
-                    let pattern_gaps = self.unsupported_pattern_gaps(
+                    let pattern_gaps = self.unsupported_value_pattern_gaps(
                         builder,
                         success,
                         pattern,
@@ -13609,14 +14155,27 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.session.add_target_edge(
                     builder,
                     decision,
-                    EdgeTarget {
-                        point: success,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
+                    EdgeTarget::conditional_true(success),
                 )?;
                 self.session
                     .add_target_edge(builder, decision, when_false)?;
-                self.session.add_target_edge(builder, success, when_true)?;
+                // #16466: the pattern-success point is reached only from the
+                // decision's true arm, so this continuation is not a second
+                // decision. It must be Normal: a fact-less ConditionalTrue
+                // here makes guarded-paths fall back to a SemanticGap. A
+                // reader cannot infer this from "one successor" alone: a
+                // failed match guard also enters the next arm's pattern point,
+                // so dropping the gap by successor count is unsound.
+                self.session.add_target_edge(
+                    builder,
+                    success,
+                    EdgeTarget::normal(when_true.point),
+                )?;
+                builder.assert_sole_predecessor(
+                    success,
+                    decision,
+                    ControlEdgeKind::ConditionalTrue,
+                );
                 let subject =
                     self.expression_value(builder, value, expression_value_kind(value))?;
                 self.session.add_guard_fact(
@@ -13796,7 +14355,24 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         node: Node<'tree>,
     ) -> Result<Option<RustNormalizedGuard>, RustLoweringError> {
         let node = peel_rust_parentheses(node);
-        if let Some(value) = rust_constant_condition(node) {
+        let value = if self.facts.primitive_names_shadowed
+            || self.current_tree.root_node().id() != self.source_root.id()
+        {
+            rust_constant_condition(node)
+        } else {
+            match brokk_bifrost_semantic::analyzer::semantic::constant_eval::evaluate(
+                &mut RustConstantEvaluator { context: self },
+                node,
+            ) {
+                Some(
+                    brokk_bifrost_semantic::analyzer::semantic::constant_eval::Value::Boolean(
+                        value,
+                    ),
+                ) => Some(value),
+                _ => None,
+            }
+        };
+        if let Some(value) = value {
             return Ok(Some(RustNormalizedGuard {
                 predicate: GuardPredicate::ConstantBoolean { value },
                 subject: None,
@@ -13857,6 +14433,87 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 subject: None,
                 predicate_true_on_condition_true: true,
             }));
+        }
+
+        // Select named constants through the lexical resolver, not the file-wide
+        // name inventory: a closer item can have the same spelling.
+        if let Some(relation) = match operator {
+            "<" => Some(IntegerComparison::LessThan),
+            "<=" => Some(IntegerComparison::LessThanOrEqual),
+            ">" => Some(IntegerComparison::GreaterThan),
+            ">=" => Some(IntegerComparison::GreaterThanOrEqual),
+            _ => None,
+        } {
+            let left_item = left.kind() == "identifier"
+                && matches!(
+                    self.value_name_kind(builder, left)?,
+                    RustValueName::ConstItem(_)
+                );
+            let right_item = right.kind() == "identifier"
+                && matches!(
+                    self.value_name_kind(builder, right)?,
+                    RustValueName::ConstItem(_)
+                );
+            if left_item || right_item {
+                if left_item && right_item {
+                    return Ok(None);
+                }
+                let (constant_node, subject_node, subject_binding, reversed) = if left_item {
+                    (left, right, right_binding, true)
+                } else {
+                    (right, left, left_binding, false)
+                };
+                let Some((
+                    binding,
+                    DeclaredScalarType::Signed(_) | DeclaredScalarType::Unsigned(_),
+                )) = subject_binding
+                else {
+                    return Ok(None);
+                };
+                if !self.binding_has_unshadowed_primitive_type(builder, binding)? {
+                    return Ok(None);
+                }
+                let RustValueName::ConstItem(item) =
+                    self.value_name_kind(builder, constant_node)?
+                else {
+                    return Ok(None);
+                };
+                let Some(RustValueType::Declared(subject_type)) =
+                    self.value_types.get(&binding).copied()
+                else {
+                    return Ok(None);
+                };
+                let Some(constant_type) = item.child_by_field_name("type") else {
+                    return Ok(None);
+                };
+                if !node_text(self.source, subject_type)
+                    .zip(node_text(self.source, constant_type))
+                    .is_some_and(|(subject, constant)| subject == constant)
+                {
+                    return Ok(None);
+                }
+                let Some(constant) = self.ordered_integer_guard_constant(builder, constant_node)?
+                else {
+                    return Ok(None);
+                };
+                let subject = self.expression_value(
+                    builder,
+                    subject_node,
+                    expression_value_kind(subject_node),
+                )?;
+                return Ok(Some(RustNormalizedGuard {
+                    predicate: GuardPredicate::OrderedIntegerComparison {
+                        relation: if reversed {
+                            relation.reverse()
+                        } else {
+                            relation
+                        },
+                        constant,
+                    },
+                    subject: Some(subject),
+                    predicate_true_on_condition_true: true,
+                }));
+            }
         }
 
         let left_literal = self.scalar_constant_operand(left);
@@ -13985,6 +14642,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 _ => None,
             };
             let constant = if relation.is_some() {
+                // The fallback retains master's literal-only ordered admission.
+                // Named constants are admitted only by the checked path above.
+                if peel_rust_parentheses(fallback_constant_node).kind() == "identifier" {
+                    return Ok(None);
+                }
                 let Some(constant) =
                     self.ordered_integer_guard_constant(builder, fallback_constant_node)?
                 else {
@@ -14031,22 +14693,56 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(None)
     }
 
-    /// The one place that decides which Rust ordered comparisons refine as
-    /// integers (#11755). `GuardPredicate::OrderedIntegerComparison` requires a
-    /// represented integer operand (`SemanticValueKind::is_represented_integer`),
-    /// and only an integer literal lowers to one:
-    /// a named constant lowers to an opaque constant value (`expression_value`
-    /// resolves the name), even when its initializer is a known literal. A
-    /// named constant therefore returns `None` and the caller publishes the
-    /// comparison as an opaque guard, with no refinement. Representing a
-    /// literal-initialized constant as its integer value is a separate
-    /// precision follow-up (#11758), not constant evaluation here.
+    /// Decide which operands can refine an ordered comparison as integers.
+    /// Named constants need a selected declaration and an exact typed literal;
+    /// their ordinary expression value remains an opaque constant.
     fn ordered_integer_guard_constant(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         node: Node<'tree>,
     ) -> Result<Option<ValueId>, RustLoweringError> {
         let node = peel_rust_parentheses(node);
+        if node.kind() == "identifier" {
+            let RustValueName::ConstItem(item) = self.value_name_kind(builder, node)? else {
+                return Ok(None);
+            };
+            let Some(ty) = item.child_by_field_name("type") else {
+                return Ok(None);
+            };
+            if ty.kind() != "primitive_type"
+                || !self.plain_scope.primitive_at(ty, &mut |entries| {
+                    charge_rust_tuple_work(builder, self.session.cancellation(), entries)
+                })?
+            {
+                return Ok(None);
+            }
+            let Some(kind) = rust_typed_integer_const(self.source, item, ty, &mut |entries| {
+                charge_rust_tuple_work(builder, self.session.cancellation(), entries)
+            })?
+            else {
+                return Ok(None);
+            };
+            // Guard normalization precedes expression lowering. If another path
+            // already created this occurrence, preserve its existing meaning.
+            if self.expression_values.contains_key(&node.id()) {
+                return Ok(None);
+            }
+            let identity = self
+                .structural_node_index
+                .and_then(|index| index.identity(node));
+            return self
+                .session
+                .cached_node_value(
+                    builder,
+                    &mut self.expression_values,
+                    node,
+                    kind,
+                    |session, builder, node| {
+                        session.add_node_mapping_with_ast_identity(builder, node, identity)
+                    },
+                )
+                .map(Some);
+        }
         let Some(kind) = rust_literal_value_kind(self.source, node).or_else(|| {
             rust_integer_constant_value(self.source, node).map(SemanticValueKind::UnsignedInteger)
         }) else {
@@ -14094,10 +14790,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let success = entries
                 .get(index + 1)
                 .copied()
-                .map(|point| EdgeTarget {
-                    point,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                })
+                .map(EdgeTarget::conditional_true)
                 .unwrap_or(when_true);
             stack.push(Work::Condition {
                 node: conditions[index],
@@ -14127,6 +14820,24 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     first_named_child(node).ok_or_else(|| missing_field(node, "expression"))?;
                 self.session
                     .footprint_register(node, BoundaryDisposition::Lowered);
+                // The statement's temporaries drop at the end of the
+                // statement, except for a semicolonless block tail: that is
+                // the block result, whose temporary scope is edition-
+                // dependent and stays master's. Use the same classifier
+                // block-result lowering uses.
+                let next = if expression_is_block_tail(expression) {
+                    next
+                } else {
+                    self.plan_temporary_scope(
+                        builder,
+                        node,
+                        expression,
+                        TemporaryRoot::Discarded,
+                        scope,
+                        next,
+                    )?
+                    .map_or(next, |planned| EdgeTarget::normal(planned.exit))
+                };
                 stack.push(Work::Expression {
                     node: expression,
                     entry,
@@ -14203,7 +14914,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     break_target: next.point,
                     break_edge_kind: next.kind,
                 },
-            )
+            )?
         } else {
             scope
         };
@@ -14319,7 +15030,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             next.point
         };
         let route =
-            builder.normal_cleanup_completion_until(active_scope, stop_before, cleanup_target);
+            builder.normal_cleanup_completion_until(active_scope, stop_before, cleanup_target)?;
         if let Some(scope_exit) = scope_exit {
             self.route(builder, scope_exit, &route)?;
         } else if active_scope != stop_before {
@@ -14350,7 +15061,302 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         );
         self.next_cleanup_region += 1;
         self.cleanup_nodes.insert(region, source);
-        Ok(builder.push_scope(Some(parent), ScopeBinding::Cleanup { region }))
+        Ok(builder.push_scope(Some(parent), ScopeBinding::Cleanup { region })?)
+    }
+
+    /// Whether a planned temporary needs a Drop fact.
+    ///
+    /// Mirrors the producing-point predicate in `temporary_drop_gap`, so a
+    /// value that needs no cleanup obligation gets no Drop either. The
+    /// temporary's type is usually unknown before lowering; the Drop's
+    /// unknown-destructor behavior carries that, matching how master states
+    /// the same value's cleanup obligation as unknown.
+    fn temporary_needs_drop(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        value: ValueId,
+    ) -> Result<bool, RustLoweringError> {
+        // A call's own value is the callee's declared return. Its argument
+        // temporaries are materialized as their own sites, so the
+        // whole-expression proof, which includes them, must not decide this
+        // temporary: `size(&make_guard())` still has a scalar result.
+        let result_node = peel_rust_parentheses(node);
+        let call_result_non_dropping = result_node.kind() == "call_expression"
+            && self.call_result_is_proven_non_dropping(builder, result_node)?;
+        if self.value_is_manually_drop(value)
+            || self.proven_copies.contains_key(&value)
+            || call_result_non_dropping
+            || (result_node.kind() != "call_expression"
+                && self.expression_is_definitely_non_dropping(node))
+            || matches!(
+                self.expression_type(node),
+                Some(RustValueType::Borrowed { .. } | RustValueType::InferredBorrowed { .. })
+            )
+            || matches!(self.drop_behavior(value).0, DropBehavior::Trivial)
+        {
+            return Ok(false);
+        }
+        // A same-file `fn` with no return type and no `async` yields `()`,
+        // matching the producing-point gap's known-unit exclusion.
+        if node.kind() == "call_expression"
+            && let Some(function) = node.child_by_field_name("function")
+            && function.kind() == "identifier"
+            && matches!(
+                self.value_name_kind(builder, function)?,
+                RustValueName::Callable(declaration)
+                    if declaration.child_by_field_name("return_type").is_none()
+                        && !function_is_async(declaration)
+            )
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// The declaration a call's callee expression names, unwrapping the
+    /// syntax that is transparent to the callable identity.
+    ///
+    /// `generic_function` and parentheses do not change which declaration a
+    /// call invokes, so every caller must resolve through them.
+    fn call_callee_declaration(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        call: Node<'tree>,
+    ) -> Result<Option<Node<'tree>>, RustLoweringError> {
+        let Some(function) = call.child_by_field_name("function") else {
+            return Ok(None);
+        };
+        let mut target = unwrap_attributes(function);
+        loop {
+            target = unwrap_attributes(target);
+            match target.kind() {
+                "parenthesized_expression" => {
+                    let Some(inner) = first_named_child(target) else {
+                        return Ok(None);
+                    };
+                    target = inner;
+                }
+                "generic_function" => {
+                    let Some(inner) = target.child_by_field_name("function") else {
+                        return Ok(None);
+                    };
+                    target = inner;
+                }
+                _ => break,
+            }
+        }
+        match self.value_name_kind(builder, target)? {
+            RustValueName::Callable(declaration) => Ok(Some(declaration)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether a call's own result value is proven to need no Drop.
+    ///
+    /// One callee resolution decides both the async fact and the declared
+    /// return type, so they cannot disagree: an async call constructs a
+    /// future even though its declared output is the future's item, and the
+    /// output type must not certify the call's own temporary. Argument
+    /// temporaries are planned separately.
+    fn call_result_is_proven_non_dropping(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        call: Node<'tree>,
+    ) -> Result<bool, RustLoweringError> {
+        let Some(declaration) = self.call_callee_declaration(builder, call)? else {
+            return Ok(false);
+        };
+        if function_is_async(declaration) {
+            return Ok(false);
+        }
+        Ok(match declaration.child_by_field_name("return_type") {
+            Some(ty) => matches!(self.drop_behavior_for_type(ty).0, DropBehavior::Trivial),
+            None => true,
+        })
+    }
+
+    /// Register one materialized temporary's owner, Drop and scope end.
+    ///
+    /// The value's own provenance anchors the place and carries the evidence,
+    /// so the Drop and the owner name the exact producing sub-expression. The
+    /// owner gives a consumer a typed value-to-drop association without
+    /// deriving it from span text; its place and source are the Drop's own.
+    fn register_temporary_cleanup(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        scope: ScopeFrameId,
+        value: ValueId,
+    ) -> Result<(), RustLoweringError> {
+        let (source, evidence) = builder.value_provenance(value);
+        let place = self.local_binding_place(builder, source);
+        let behavior = self.drop_behavior(value).0;
+        builder.register_scope_cleanup_owner(
+            scope,
+            CleanupOwnerEntry {
+                value,
+                place: place.clone(),
+                lifecycle: CleanupOwnerLifecycle::None,
+                invalidation: None,
+                source,
+                evidence,
+            },
+        )?;
+        builder.register_scope_cleanup_action(
+            scope,
+            ScopeCleanupAction::Drop {
+                place: place.clone(),
+                behavior,
+                source,
+                evidence,
+            },
+        )?;
+        builder.register_scope_cleanup_action(
+            scope,
+            ScopeCleanupAction::ScopeEnd {
+                place,
+                source,
+                evidence,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Plan the straight-line temporaries of `expression` and route `next`
+    /// through their cleanup.
+    ///
+    /// Each temporary that needs a Drop gets its own nested cleanup scope in
+    /// creation order, so the normal completion drops them in reverse creation
+    /// order. `None` keeps master's lowering for a form this slice does not
+    /// prove; the producing-point gaps published by the existing calls remain.
+    /// The returned innermost frame encloses the match arms or loop body that
+    /// runs while the temporaries are live, so an abrupt or unwind completion
+    /// there resolves through their cleanup instead of bypassing it. The
+    /// planned expression itself keeps the outer frame: a call in it may
+    /// consume one of the temporaries, and routing that call's unwind through
+    /// the temporary cleanup would drop a consumed value.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_temporary_scope(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        boundary_node: Node<'tree>,
+        expression: Node<'tree>,
+        root: TemporaryRoot,
+        parent_scope: ScopeFrameId,
+        next: EdgeTarget,
+    ) -> Result<Option<PlannedTemporaryScope>, RustLoweringError> {
+        let cancellation = self.session.cancellation();
+        let plan = straight_line_temporaries(
+            expression,
+            root,
+            |node| self.proven_unit_struct_value(node),
+            || charge_lowering_traversal_step(builder, cancellation),
+        )?;
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+        // An operator that is not proven built-in on primitive operands can
+        // run user trait code that panics while planned temporaries live, and
+        // an overloaded result can itself be a droppable pending value.
+        // Refuse the plan and keep master's gaps.
+        for operator in &plan.operators {
+            if !self.planned_operator_is_builtin(*operator) {
+                return Ok(None);
+            }
+        }
+        // A receiver temporary gets no statement-end Drop in slice 1:
+        // lowering cannot prove the callee's self mode from one file, because
+        // method probing checks by-value trait methods before autoref. The
+        // receiver value is still live across the consuming invocation, which
+        // can unwind, so a plan that publishes any cleanup route would
+        // certify a path that skips it. Refuse the plan instead; master's
+        // producing-point gaps and the ordinary lowering stay.
+        for site in &plan.sites {
+            if !site.receiver {
+                continue;
+            }
+            let value = self.expression_value(builder, site.node, SemanticValueKind::Temporary)?;
+            // Receiver admission and Drop registration share one proof:
+            // whatever registration would call droppable must refuse here.
+            if self.temporary_needs_drop(builder, site.node, value)? {
+                return Ok(None);
+            }
+        }
+        let mut innermost = parent_scope;
+        let mut planned_any = false;
+        let mut frames = Vec::new();
+        for site in plan.sites {
+            let node = site.node;
+            // A receiver-role temporary never gets a caller Drop in slice 1.
+            // The admission above already refused every receiver this proof
+            // calls droppable, so a receiver reaching here is proven trivial.
+            if site.receiver {
+                continue;
+            }
+            let value = self.expression_value(builder, node, SemanticValueKind::Temporary)?;
+            if !self.temporary_needs_drop(builder, node, value)? {
+                continue;
+            }
+            let scope = self.push_cleanup_scope(builder, innermost, node)?;
+            let region = CleanupRegionId::new(
+                u32::try_from(self.next_cleanup_region - 1)
+                    .expect("push_cleanup_scope allocated this region"),
+            );
+            builder.mark_implicit_lifetime_region(region);
+            self.register_temporary_cleanup(builder, scope, value)?;
+            frames.push((site.position, scope));
+            innermost = scope;
+            planned_any = true;
+        }
+        if !planned_any {
+            return Ok(None);
+        }
+        let cleanup_target = if next.kind == ControlEdgeKind::Normal {
+            next.point
+        } else {
+            let relay = self
+                .session
+                .add_cleanup_boundary_point(builder, boundary_node)?;
+            self.session.add_target_edge(builder, relay, next)?;
+            relay
+        };
+        let exit = self
+            .session
+            .add_cleanup_boundary_point(builder, boundary_node)?;
+        let route =
+            builder.normal_cleanup_completion_until(innermost, parent_scope, cleanup_target)?;
+        self.route(builder, exit, &route)?;
+        // A root match's arms run while the scrutinee's temporaries are live.
+        // Hand them the cleanup frame; the scrutinee expression itself keeps
+        // the outer frame so a call's own unwind cannot route a Drop for a
+        // value that call may have consumed.
+        let root_node = peel_rust_parentheses(expression);
+        debug_assert!(
+            !expression_is_block_tail(root_node),
+            "a block-tail match scope is not planned"
+        );
+        if root != TemporaryRoot::Moved && root_node.kind() == "match_expression" {
+            self.temporary_match_arm_scopes
+                .insert(root_node.id(), innermost);
+        }
+        // Each frame becomes the active unwind scope at its temporary's
+        // creation position, nested inside the previous temporary's frame, so
+        // an operation's exceptional edge crosses exactly the frames of the
+        // temporaries created before it.
+        let mut frames = frames.into_iter().peekable();
+        let mut active = parent_scope;
+        for operation in plan.operations {
+            while let Some(&(position, scope)) = frames.peek() {
+                if position >= operation.position {
+                    break;
+                }
+                active = scope;
+                frames.next();
+            }
+            self.planned_unwind_scopes
+                .insert(unwrap_attributes(operation.node).id(), active);
+        }
+        Ok(Some(PlannedTemporaryScope { exit, innermost }))
     }
 
     fn condition_needs_pattern_cleanup(&self, node: Node<'tree>) -> bool {
@@ -14414,7 +15420,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(), RustLoweringError> {
         assert!(matches!(
             discharge,
-            SemanticGapDischarge::InertDropGlue | SemanticGapDischarge::ImplicitDropExecution
+            SemanticGapDischarge::None
+                | SemanticGapDischarge::InertDropGlue
+                | SemanticGapDischarge::ImplicitDropExecution
         ));
         assert!(
             discharge != SemanticGapDischarge::InertDropGlue
@@ -14468,13 +15476,47 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(())
     }
 
-    fn unsupported_pattern_gaps(
+    fn unsupported_value_pattern_gaps(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         point: ProgramPointId,
         pattern: Node<'tree>,
         scrutinee: Node<'tree>,
         detail: &str,
+    ) -> Result<HashMap<ValueId, SemanticGapId>, RustLoweringError> {
+        let whole = self.expression_value(builder, scrutinee, expression_value_kind(scrutinee))?;
+        self.pattern_gaps_with_binding(
+            builder,
+            point,
+            pattern,
+            scrutinee,
+            detail,
+            |this, builder, point, target| {
+                this.session.append_language_defined_value_flows(
+                    builder,
+                    point,
+                    [whole],
+                    target,
+                )?;
+                Ok(true)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pattern_gaps_with_binding(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        pattern: Node<'tree>,
+        scrutinee: Node<'tree>,
+        detail: &str,
+        mut dependency: impl FnMut(
+            &mut Self,
+            &mut ProcedureCfgBuilder,
+            ProgramPointId,
+            ValueId,
+        ) -> Result<bool, RustLoweringError>,
     ) -> Result<HashMap<ValueId, SemanticGapId>, RustLoweringError> {
         let mut root = scrutinee;
         let root_binding = loop {
@@ -14548,11 +15590,25 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         },
                     )?;
                 }
-                if !by_reference {
-                    // Selecting a pattern initializes its slot, but the payload
-                    // projection is still unknown. Never assign the aggregate's
-                    // scalar facts to a component.
+                if by_reference {
+                    dependency(self, builder, point, value)?;
+                } else {
+                    // Guarded projection admission replaces this exact assignment.
+                    // Its fallback dependency therefore cannot contaminate an
+                    // admitted field relation or its gap discharge.
                     let payload = self.value(builder, point, SemanticValueKind::Temporary)?;
+                    if !dependency(self, builder, point, payload)? {
+                        self.session.add_gap_with_impacts_and_discharge(
+                            builder,
+                            point,
+                            SemanticGapSubject::Value(payload),
+                            SemanticCapability::LocalFlow,
+                            SemanticGapImpacts::NONE,
+                            SemanticGapKind::Unsupported,
+                            SemanticGapDischarge::DataDependency,
+                            "Rust pattern payload projection is not modeled",
+                        )?;
+                    }
                     self.append_effect(
                         builder,
                         point,
@@ -14622,7 +15678,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             return self.session.add_target_edge(builder, entry, next);
         };
         let binding = self.source_point(builder, node, Vec::new())?;
-        let mut initialized = binding;
+        let binding_effect = if alternative.is_some() {
+            self.point(builder, node, Vec::new())?
+        } else {
+            binding
+        };
+        let mut initialized = binding_effect;
+        let mut initializer_next = EdgeTarget::normal(binding);
         let mut accounted_binding = false;
         let mut established_binding = false;
         if let Some(pattern) = node.child_by_field_name("pattern") {
@@ -14643,6 +15705,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         SemanticGapDischarge::InertDropGlue,
                         SemanticGapSubject::Value(owner),
                     )?;
+                }
+                // `_` extends nothing: an owned initializer temporary drops at
+                // the end of this statement. Borrow and extension forms stay
+                // fail-closed inside the classifier.
+                if alternative.is_none()
+                    && let Some(planned) = self.plan_temporary_scope(
+                        builder,
+                        node,
+                        value,
+                        TemporaryRoot::DiscardedLet,
+                        scope,
+                        initializer_next,
+                    )?
+                {
+                    initializer_next = EdgeTarget::normal(planned.exit);
                 }
             } else if let Some(name) = identity_binding_identifier(pattern).filter(|name| {
                 node_text(self.source, *name)
@@ -14669,7 +15746,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 let copied_array = self.transferred_array_elements(value).is_some();
                 let transfer = self.append_ownership_transfer(
                     builder,
-                    binding,
+                    binding_effect,
                     value,
                     source,
                     target,
@@ -14688,14 +15765,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     if copied_struct {
                         self.session.add_allocation(
                             builder,
-                            binding,
+                            binding_effect,
                             target,
                             AllocationKind::Object,
                         )?;
                     } else if copied_array {
                         self.session.add_allocation(
                             builder,
-                            binding,
+                            binding_effect,
                             target,
                             AllocationKind::Array,
                         )?;
@@ -14703,11 +15780,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 }
             } else if let Some(proof) = self.tuple_lets.remove(&node.id()) {
                 match proof {
-                    Ok(proof) => initialized = self.append_tuple_let(builder, binding, proof)?,
+                    Ok(proof) => {
+                        initialized = self.append_tuple_let(builder, binding_effect, proof)?
+                    }
                     Err(reason) => {
-                        let pattern_gaps = self.unsupported_pattern_gaps(
+                        let pattern_gaps = self.unsupported_value_pattern_gaps(
                             builder,
-                            binding,
+                            binding_effect,
                             pattern,
                             value,
                             &format!(
@@ -14719,7 +15798,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             self.expression_value(builder, value, expression_value_kind(value))?;
                         self.record_guarded_tuple_struct_projection(
                             builder,
-                            binding,
+                            binding_effect,
                             whole,
                             pattern,
                             &pattern_gaps,
@@ -14727,9 +15806,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     }
                 }
             } else {
-                let pattern_gaps = self.unsupported_pattern_gaps(
+                let pattern_gaps = self.unsupported_value_pattern_gaps(
                     builder,
-                    binding,
+                    binding_effect,
                     pattern,
                     value,
                     "destructuring and by-reference Rust let patterns are not lowered as identity-preserving local flow",
@@ -14737,7 +15816,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 let whole = self.expression_value(builder, value, expression_value_kind(value))?;
                 self.record_guarded_tuple_struct_projection(
                     builder,
-                    binding,
+                    binding_effect,
                     whole,
                     pattern,
                     &pattern_gaps,
@@ -14767,7 +15846,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
         }
         if let Some(alternative) = alternative {
-            let success = self.point(builder, node, Vec::new())?;
+            let success = binding_effect;
             let alternative_entry = self.point(builder, alternative, Vec::new())?;
             // No control-flow gap: the matched and diverging successors are
             // both represented as edges below. What the pattern binds is a
@@ -14776,18 +15855,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 binding,
-                EdgeTarget {
-                    point: success,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                },
+                EdgeTarget::conditional_true(success),
             )?;
             self.session.add_target_edge(
                 builder,
                 binding,
-                EdgeTarget {
-                    point: alternative_entry,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                EdgeTarget::conditional_false(alternative_entry),
             )?;
             // Pattern success is a decision, not a Boolean operand value.
             self.session.add_guard_fact(
@@ -14806,7 +15879,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     kind: ControlEdgeKind::ConditionalFalse,
                 }),
             )?;
-            self.session.add_target_edge(builder, success, next)?;
+            self.session.add_target_edge(builder, initialized, next)?;
             stack.push(Work::Statement {
                 node: alternative,
                 entry: alternative_entry,
@@ -14820,7 +15893,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack.push(Work::Expression {
             node: value,
             entry,
-            next: EdgeTarget::normal(binding),
+            next: initializer_next,
             scope,
         });
         Ok(())
@@ -14917,30 +15990,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             "binary_expression" if rust_boolean_operator(node).is_some() => {
                 let merge = self.point(builder, node, Vec::new())?;
-                // Both arms of the short circuit reconvene here, and the
-                // boolean this expression produces derives from whichever
-                // operands were evaluated to reach it.
-                let result = self.expression_value(builder, node, expression_value_kind(node))?;
-                let operands = short_circuit_value_operands(node)
-                    .into_iter()
-                    .map(|child| {
-                        self.expression_value(builder, child, expression_value_kind(child))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.session
-                    .append_language_defined_value_flows(builder, merge, operands, result)?;
                 self.session.add_target_edge(builder, merge, next)?;
                 stack.push(Work::Condition {
                     node,
                     entry,
-                    when_true: EdgeTarget {
-                        point: merge,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: merge,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(merge),
+                    when_false: EdgeTarget::conditional_false(merge),
                     scope,
                 });
                 Ok(())
@@ -14994,14 +16049,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 stack.push(Work::Condition {
                     node,
                     entry,
-                    when_true: EdgeTarget {
-                        point: merge,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: merge,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(merge),
+                    when_false: EdgeTarget::conditional_false(merge),
                     scope,
                 });
                 Ok(())
@@ -15200,14 +16249,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
 
     // Lowering cannot certify nominal Drop absence from one file. The value
     // anchor lets query-time inventory discharge this cleanup obligation.
-    fn temporary_drop_gap(
-        &mut self,
-        builder: &mut ProcedureCfgBuilder,
-        node: Node<'tree>,
-        point: ProgramPointId,
-        result: ValueId,
-    ) -> Result<(), RustLoweringError> {
-        if self.value_is_manually_drop(result)
+    /// Master's producing-point temporary-drop predicate: true when the
+    /// `temporary cleanup requires ...` gap applies to this site.
+    fn temporary_drop_gap_is_required(&self, node: Node<'tree>, result: ValueId) -> bool {
+        !(self.value_is_manually_drop(result)
             || self.proven_copies.contains_key(&result)
             || self.expression_is_definitely_non_dropping(node)
             || self.expression_type(node).is_some_and(|ty| match ty {
@@ -15216,10 +16261,55 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 RustValueType::Declared(ty) => {
                     matches!(self.drop_behavior_for_type(ty).0, DropBehavior::Trivial)
                 }
-            })
+            }))
+    }
+
+    fn temporary_drop_gap(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        point: ProgramPointId,
+        result: ValueId,
+    ) -> Result<(), RustLoweringError> {
+        if !self.temporary_drop_gap_is_required(node, result) {
+            return Ok(());
+        }
+        // A selected primitive const produces a Copy scalar. This is a cleanup
+        // proof only: do not classify the expression as a scalar binding.
+        if node.kind() == "identifier"
+            && let RustValueName::ConstItem(item) = self.value_name_kind(builder, node)?
+            && let Some(ty) = item.child_by_field_name("type")
+            && ty.kind() == "primitive_type"
+            && matches!(
+                node_text(self.source, ty),
+                Some(
+                    "u8" | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                        | "f32"
+                        | "f64"
+                        | "bool"
+                        | "char"
+                )
+            )
+            && self.plain_scope.primitive_at(ty, &mut |entries| {
+                charge_rust_tuple_work(builder, self.session.cancellation(), entries)
+            })?
         {
             return Ok(());
         }
+        // Record the actual publication (or the already-present gap) so the
+        // cleanup-route filter distinguishes a gapped site from a merely
+        // predicate-eligible one.
+        self.published_temporary_drop_gaps.insert(result);
         for capability in [
             SemanticCapability::CleanupControlFlow,
             SemanticCapability::ResourceManagement,
@@ -16287,11 +17377,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let parent = node.parent()?;
             match parent.kind() {
                 "reference_expression" if parent.child_by_field_name("value") == Some(node) => {
-                    let raw = (0..parent.child_count()).any(|index| {
-                        parent
-                            .child(index)
-                            .is_some_and(|child| child.kind() == "raw")
-                    });
+                    let raw = brokk_bifrost_rust::structural::rust_reference_is_raw(parent);
                     return Some((raw, projected));
                 }
                 "parenthesized_expression" => node = parent,
@@ -16439,12 +17525,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let terminal = self.point(builder, node, Vec::new())?;
         let result = self.expression_value(builder, node, expression_value_kind(node))?;
         let children = runtime_expression_children(node);
-        let operands = children
-            .iter()
-            .map(|child| self.expression_value(builder, *child, expression_value_kind(*child)))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.session
-            .append_language_defined_value_flows(builder, terminal, operands, result)?;
+        if !self.data_free_operator_values.contains(&result) {
+            let operands = children
+                .iter()
+                .map(|child| self.expression_value(builder, *child, expression_value_kind(*child)))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.session
+                .append_language_defined_value_flows(builder, terminal, operands, result)?;
+        }
         if !self.scalar_operator_is_builtin(node) {
             self.session.record_gap(
                 builder,
@@ -16456,7 +17544,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     .expect("operator expressions carry an implicit-call reason"),
             )?;
         }
-        if rust_operation_can_abort(node) {
+        if rust_operation_can_abort(node)
+            && !self.route_planned_implicit_abort(builder, node, terminal, scope)?
+        {
             self.add_non_rejoining_exceptional_exit_gap(
                 builder,
                 terminal,
@@ -16585,13 +17675,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 SemanticGapKind::Unknown,
                 "field projection may require implicit autoderef operations that are not emitted as call sites",
             )?;
-            self.add_non_rejoining_exceptional_exit_gap(
-                builder,
-                access,
-                scope,
-                SemanticGapKind::Unsupported,
-                "an implicit Rust autoderef may abort here; that abort edge is not lowered",
-            )?;
+            if !self.route_planned_implicit_abort(builder, node, access, scope)? {
+                self.add_non_rejoining_exceptional_exit_gap(
+                    builder,
+                    access,
+                    scope,
+                    SemanticGapKind::Unsupported,
+                    "an implicit Rust autoderef may abort here; that abort edge is not lowered",
+                )?;
+            }
         }
         self.session.add_target_edge(builder, access, next)?;
         self.schedule_expressions(
@@ -16711,13 +17803,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         }
         // Built in or not, an index read may abort on an out-of-range index.
-        self.add_non_rejoining_exceptional_exit_gap(
-            builder,
-            access,
-            scope,
-            SemanticGapKind::Unsupported,
-            "indexing may abort on an out-of-range index; that abort edge is not lowered",
-        )?;
+        if !self.route_planned_implicit_abort(builder, node, access, scope)? {
+            self.add_non_rejoining_exceptional_exit_gap(
+                builder,
+                access,
+                scope,
+                SemanticGapKind::Unsupported,
+                "indexing may abort on an out-of-range index; that abort edge is not lowered",
+            )?;
+        }
         self.session.add_target_edge(builder, access, next)?;
         self.schedule_expressions(
             builder,
@@ -16828,25 +17922,31 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
         };
         let operand = self.expression_value(builder, right, expression_value_kind(right))?;
-        // Place adjustments and replacement Drop are reported by
-        // assignment_target at the terminal, separately from the operator call.
-        self.implicit_call_boundary(builder, node, boundary, scope)?;
         // Operator-assignment traits may compute anything. Keep both data
-        // dependencies for value-flow and taint, without preserving scalar facts.
+        // dependencies without preserving scalar facts.
         let result = self.value(builder, boundary, SemanticValueKind::Temporary)?;
-        self.session.append_language_defined_value_flows(
+        let operator = required_field(node, "operator")?;
+        let can_abort = self.session.append_compound_operation(
             builder,
-            boundary,
-            [old, operand],
-            result,
+            RUST_COMPOUND_OPERATORS,
+            operator.kind(),
+            (),
+            CompoundOperation {
+                operation: boundary,
+                write: terminal,
+                old,
+                right: operand,
+                result,
+            },
+            compute_language_defined_compound_assignment,
         )?;
+        // Place adjustments and replacement Drop are reported at the terminal.
+        self.implicit_call_boundary(builder, node, boundary, scope, can_abort)?;
         self.write_assignment_target(builder, terminal, target, node, result)?;
         if left.kind() == "field_expression" {
             self.record_field_access(builder, left, terminal)?;
         }
         self.assign_unit_result(builder, node, entry)?;
-        self.session
-            .add_target_edge(builder, boundary, EdgeTarget::normal(terminal))?;
         self.session.add_target_edge(builder, terminal, next)?;
         evaluations.push(right);
         self.schedule_expressions(
@@ -16865,6 +17965,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         node: Node<'tree>,
         boundary: ProgramPointId,
         scope: ScopeFrameId,
+        can_abort: bool,
     ) -> Result<(), RustLoweringError> {
         let reason = implicit_runtime_call_reason(node.kind())
             .expect("implicit-call expressions are dispatched by node kind");
@@ -16876,17 +17977,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             SemanticGapKind::Unknown,
             reason,
         )?;
-        if rust_operation_can_abort(node) {
+        if can_abort {
             // Not lowering the abort edge is `Unsupported`, the shape the
             // shared implicit-abort discharge closes; an operation that cannot
             // abort publishes nothing at all.
-            self.add_non_rejoining_exceptional_exit_gap(
-                builder,
-                boundary,
-                scope,
-                SemanticGapKind::Unsupported,
-                "an implicit Rust built-in check may abort here; that abort edge is not lowered",
-            )?;
+            if !self.route_planned_implicit_abort(builder, node, boundary, scope)? {
+                self.add_non_rejoining_exceptional_exit_gap(
+                    builder,
+                    boundary,
+                    scope,
+                    SemanticGapKind::Unsupported,
+                    "an implicit Rust built-in check may abort here; that abort edge is not lowered",
+                )?;
+            }
         }
         Ok(())
     }
@@ -16902,7 +18005,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RustLoweringError> {
         let boundary = self.point(builder, node, Vec::new())?;
-        self.implicit_call_boundary(builder, node, boundary, scope)?;
+        self.implicit_call_boundary(
+            builder,
+            node,
+            boundary,
+            scope,
+            rust_operation_can_abort(node),
+        )?;
         let result = self.expression_value(builder, node, expression_value_kind(node))?;
         self.session.record_gap(
             builder,
@@ -16978,14 +18087,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             stack.push(Work::Condition {
                 node: condition,
                 entry: condition_entry,
-                when_true: EdgeTarget {
-                    point: consequence_entry.unwrap_or(next.point),
-                    kind: ControlEdgeKind::ConditionalTrue,
-                },
-                when_false: EdgeTarget {
-                    point: next.point,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                when_true: EdgeTarget::conditional_true(consequence_entry.unwrap_or(next.point)),
+                when_false: EdgeTarget::conditional_false(next.point),
                 scope,
             });
             return self.session.add_target_edge(
@@ -17042,14 +18145,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack.push(Work::Condition {
             node: condition,
             entry: condition_entry,
-            when_true: EdgeTarget {
-                point: consequence_entry.unwrap_or(merge),
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-            when_false: EdgeTarget {
-                point: alternative_entry.unwrap_or(merge),
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::conditional_true(consequence_entry.unwrap_or(merge)),
+            when_false: EdgeTarget::conditional_false(alternative_entry.unwrap_or(merge)),
             scope,
         });
         self.session
@@ -17114,7 +18211,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             return Ok(());
         }
-        let pattern_gaps = self.unsupported_pattern_gaps(
+        let pattern_gaps = self.unsupported_value_pattern_gaps(
             builder,
             point,
             pattern,
@@ -17197,10 +18294,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         .unwrap_or_else(|| self.point(builder, *arm, Vec::new()))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            // A planned root match hands its scrutinee's cleanup frames to the
+            // arms: returns and unwinds from an arm must resolve through them.
+            // The scrutinee expression keeps its own outer frame.
+            let arm_scope_parent = self
+                .temporary_match_arm_scopes
+                .remove(&node.id())
+                .unwrap_or(scope);
             let mut arm_scopes = Vec::with_capacity(arms.len());
             for (index, candidate) in candidates.iter().enumerate() {
                 let pattern = required_field(arms[index], "pattern")?;
-                arm_scopes.push(self.push_cleanup_scope(builder, scope, pattern)?);
+                arm_scopes.push(self.push_cleanup_scope(builder, arm_scope_parent, pattern)?);
                 // Only an arm that actually binds a name introduces a value
                 // whose identity and drop obligation are unresolved. A literal
                 // or wildcard arm introduces neither.
@@ -17238,14 +18342,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     stack.push(Work::Condition {
                         node: guard,
                         entry: candidates[index],
-                        when_true: EdgeTarget {
-                            point: arm_entry,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        when_false: EdgeTarget {
-                            point: candidates.get(index + 1).copied().unwrap_or(merge),
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        when_true: EdgeTarget::conditional_true(arm_entry),
+                        when_false: EdgeTarget::conditional_false(
+                            candidates.get(index + 1).copied().unwrap_or(merge),
+                        ),
                         scope: arm_scopes[index],
                     });
                 } else {
@@ -17300,14 +18400,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: body_entry,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            next: EdgeTarget::loop_back(body_entry),
             scope: loop_scope,
         });
         self.session
@@ -17340,7 +18437,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: condition_entry,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         let body_has_bindings = self.condition_needs_pattern_cleanup(condition);
         let body_scope = if body_has_bindings {
             self.push_cleanup_scope(builder, loop_scope, condition)?
@@ -17359,23 +18456,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: condition_entry,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            next: EdgeTarget::loop_back(condition_entry),
             scope: body_scope,
         });
         stack.push(Work::Condition {
             node: condition,
             entry: condition_entry,
-            when_true: EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-            when_false: EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::conditional_true(body_entry),
+            when_false: EdgeTarget::conditional_false(next.point),
             scope: loop_scope,
         });
         self.session
@@ -17397,16 +18485,36 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let test = self.point(builder, node, Vec::new())?;
         self.assign_unit_result(builder, node, entry)?;
         let body_entry = self.point(builder, body, Vec::new())?;
+        // The iterable's own temporaries live until the loop exits, not until
+        // the iterable expression completes. Their cleanup frames enclose the
+        // loop frame, so the routed break/exhaustion exit and a return or
+        // throw from the body resolve through them instead of bypassing the
+        // cleanup. The iterable expression itself keeps the outer frame: a
+        // call there may consume a temporary, so routing that call's own
+        // unwind through the temporary cleanup would drop a consumed value.
+        // Those calls keep master's implicit-abort gaps.
+        // A block-tail `for` desugars to a match whose scrutinee temporaries
+        // outlive the block's locals in edition 2021, so its iterable scope
+        // is edition-dependent and stays master's.
+        let planned = if expression_is_block_tail(node) {
+            None
+        } else {
+            self.plan_temporary_scope(builder, node, iterable, TemporaryRoot::Moved, scope, next)?
+        };
+        let iterable_has_cleanup = planned.is_some();
+        let (loop_exit, loop_parent) = planned.map_or((next, scope), |planned| {
+            (EdgeTarget::normal(planned.exit), planned.innermost)
+        });
         let loop_scope = builder.push_scope(
-            Some(scope),
+            Some(loop_parent),
             ScopeBinding::Loop {
                 label: control_label(node, self.source),
-                break_target: next.point,
-                break_edge_kind: next.kind,
+                break_target: loop_exit.point,
+                break_edge_kind: loop_exit.kind,
                 continue_target: test,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         let pattern = required_field(node, "pattern")?;
         let body_scope = self.push_cleanup_scope(builder, loop_scope, pattern)?;
         // The values the pattern binds are values of this procedure like any
@@ -17469,21 +18577,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // No `NormalControlFlow` gap: both successors of the exhaustion test
         // are represented below, so claiming the loop's control flow is
         // unknown over-states what is missing.
+        self.session
+            .add_target_edge(builder, test, EdgeTarget::conditional_true(body_entry))?;
         self.session.add_target_edge(
             builder,
             test,
-            EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
-        self.session.add_target_edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            EdgeTarget::conditional_false(loop_exit.point),
         )?;
         // Iterator exhaustion has no Boolean condition value to refine.
         self.session.add_guard_fact(
@@ -17498,17 +18597,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 kind: ControlEdgeKind::ConditionalTrue,
             }),
             Some(GuardArm {
-                target_point: next.point,
+                target_point: loop_exit.point,
                 kind: ControlEdgeKind::ConditionalFalse,
             }),
         )?;
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: test,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            next: EdgeTarget::loop_back(test),
             scope: body_scope,
         });
         // When the iterable provably yields at least one element, the first
@@ -17522,10 +18618,25 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         } else {
             EdgeTarget::normal(test)
         };
+        // IntoIterator::into_iter runs after the iterable expression and
+        // Iterator::next runs at the loop head; both may unwind while the
+        // iterable's temporaries are live, so both throw edges cross their
+        // cleanup frames. The Calls gap above still states that the calls
+        // themselves are not fabricated.
+        let iterable_next = if iterable_has_cleanup {
+            let into_iter = self.point(builder, node, Vec::new())?;
+            self.route_throw_through_cleanup(builder, node, into_iter, loop_parent)?;
+            self.route_throw_through_cleanup(builder, node, test, loop_parent)?;
+            self.session
+                .add_target_edge(builder, into_iter, first_iteration)?;
+            EdgeTarget::normal(into_iter)
+        } else {
+            first_iteration
+        };
         stack.push(Work::Expression {
             node: iterable,
             entry,
-            next: first_iteration,
+            next: iterable_next,
             scope,
         });
         Ok(())
@@ -17550,7 +18661,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         };
         let label = label_node.and_then(|label| node_text(self.source, label));
         let route = builder
-            .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Break, label));
+            .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Break, label))?;
         let result = route.as_ref().and_then(|route| {
             self.break_results
                 .get(&route.destination().target())
@@ -17726,23 +18837,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 },
             )?;
         }
-        self.session.add_target_edge(
-            builder,
-            branch,
-            EdgeTarget {
-                point: continued,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, branch, EdgeTarget::conditional_true(continued))?;
         self.session.add_target_edge(builder, continued, next)?;
-        self.session.add_target_edge(
-            builder,
-            branch,
-            EdgeTarget {
-                point: residual,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, branch, EdgeTarget::conditional_false(residual))?;
         // Try::branch tests the variant, not the operand's Boolean truth.
         self.session.add_guard_fact(
             builder,
@@ -17930,7 +19029,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             })
             .collect::<Vec<_>>();
         if let Some(cancellation_route) =
-            builder.resolve_cancellation(scope, self.exceptional_exit, &live_places)
+            builder.resolve_cancellation(scope, self.exceptional_exit, &live_places)?
         {
             if !completion_has_unrouted_drop(builder, &cancellation_route) {
                 self.add_drop_omission_gaps(
@@ -18299,14 +19398,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 Work::Condition {
                     node: guard.item,
                     entry: arm,
-                    when_true: EdgeTarget {
-                        point: when_true,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: when_false,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(when_true),
+                    when_false: EdgeTarget::conditional_false(when_false),
                     scope: arm_scope,
                 },
                 guard.context,
@@ -18456,14 +19549,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .add_target_edge(builder, input, EdgeTarget::normal(invoke))?;
         self.session
             .add_target_edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.session.add_target_edge(builder, normal, next)?;
         self.abrupt(builder, exceptional, scope, CompletionKind::Throw, None)?;
         self.session.add_callable_resolution_gaps(
@@ -18525,13 +19612,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             },
         )?;
 
-        let runtime_layout =
-            brokk_bifrost_rust::format_args::rust_macro_runtime_layout_for_path(path, self.source);
-        let is_sink_macro = runtime_layout.is_some_and(|layout| layout.owner != "alloc");
-        let has_writer_receiver = matches!(
+        let lowering_layout = brokk_bifrost_rust::format_args::rust_macro_lowering_layout(
+            path,
+            self.source,
             candidate,
-            RustMacroCallCandidate::Formatting(macro_kind) if macro_kind.has_writer_receiver()
         );
+        let runtime_layout = lowering_layout.runtime;
+        let is_sink_macro = runtime_layout.is_some_and(|layout| layout.owner != "alloc");
+        let has_writer_receiver = lowering_layout.has_writer_receiver;
         let mut vector_element_count = None;
         let parsed = match candidate {
             RustMacroCallCandidate::AddressOf => unreachable!("address macro is an intrinsic"),
@@ -18901,12 +19989,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             aggregate
                         }
                         RustMacroRuntimeArgument::AssertionKind => {
-                            let kind = match candidate {
-                                RustMacroCallCandidate::Value(
-                                    RustValueMacro::AssertNe | RustValueMacro::DebugAssertNe,
-                                ) => "Ne",
-                                _ => "Eq",
+                            let RustMacroCallCandidate::Value(kind) = candidate else {
+                                unreachable!(
+                                    "assertion-kind slot requires comparison macro syntax"
+                                );
                             };
+                            let kind = kind
+                                .assertion_kind()
+                                .expect("assertion-kind slot requires comparison macro syntax");
                             self.value_at_source_range(
                                 builder,
                                 node.range(),
@@ -19046,17 +20136,22 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .add_target_edge(builder, argument_evaluation, EdgeTarget::normal(invoke))?;
         self.session
             .add_target_edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.session.add_target_edge(builder, normal, next)?;
         self.add_droppable_initializer_temporary_gap(builder, node, exceptional, scope)?;
-        self.abrupt(builder, exceptional, scope, CompletionKind::Throw, None)?;
+        let unwind_scope = self
+            .planned_unwind_scopes
+            .get(&unwrap_attributes(node).id())
+            .copied()
+            .unwrap_or(scope);
+        self.abrupt(
+            builder,
+            exceptional,
+            unwind_scope,
+            CompletionKind::Throw,
+            None,
+        )?;
         // This is the same query-deferred target representation and paired
         // refinement gaps as an ordinary Rust path call. A user macro remains
         // open when its resolved identity has no intrinsic summary.
@@ -19524,14 +20619,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         self.session
             .add_target_edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         // A local passed as `&mut local` may be written through the borrow
         // during the call, and the borrow's value is that local's own value
         // (a reference expression is transparent here). After the call the
@@ -19612,7 +20701,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         self.session.add_target_edge(builder, normal, next)?;
         self.add_droppable_initializer_temporary_gap(builder, node, exceptional, scope)?;
-        self.abrupt(builder, exceptional, scope, CompletionKind::Throw, None)?;
+        let unwind_scope = self
+            .planned_unwind_scopes
+            .get(&unwrap_attributes(node).id())
+            .copied()
+            .unwrap_or(scope);
+        self.abrupt(
+            builder,
+            exceptional,
+            unwind_scope,
+            CompletionKind::Throw,
+            None,
+        )?;
         if receiver_node.is_some() {
             // The receiver adjustment is part of the question the call's
             // resolution answers, so it rides on the call-target gap instead
@@ -19741,6 +20841,186 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )
     }
 
+    /// The binding a pointer operation anchors to, and whether an
+    /// address-preserving cast sat between the operation and that binding.
+    /// Parentheses, `as *mut T` casts of a declared raw pointer and the
+    /// `cast`, `cast_mut` and `cast_const` methods are peeled (chains
+    /// included). Value flow runs from a binding into the call's argument
+    /// copy, never back, so an event seeded on the copy could not reach later
+    /// accesses through the binding. An unproved cast operand leaves the anchor
+    /// on the call's own copy `value`; an unproved method cast is also reported
+    /// by `unproved_method_cast` so the caller can emit the gap.
+    fn pointer_source_binding(&self, argument: Node<'tree>, value: ValueId) -> PointerAnchor {
+        let mut node = peel_rust_parentheses(argument);
+        let mut casted = false;
+        loop {
+            let operand = if node.kind() == "type_cast_expression"
+                && node
+                    .child_by_field_name("type")
+                    .is_some_and(|target| target.kind() == "pointer_type")
+            {
+                node.child_by_field_name("value").filter(|operand| {
+                    matches!(self.expression_type(*operand), Some(RustValueType::Declared(ty)) if ty.kind() == "pointer_type")
+                })
+            } else if let Some(receiver) = rust_pointer_cast_method_receiver(self.source, node) {
+                if !self.proven_inherent_pointer_cast(node, receiver) {
+                    return PointerAnchor {
+                        value,
+                        casted: true,
+                        unproved_method_cast: true,
+                    };
+                }
+                Some(receiver)
+            } else {
+                return PointerAnchor {
+                    value: self.binding_value(node).unwrap_or(value),
+                    casted,
+                    unproved_method_cast: false,
+                };
+            };
+            casted = true;
+            let Some(operand) = operand else {
+                return PointerAnchor {
+                    value,
+                    casted,
+                    unproved_method_cast: false,
+                };
+            };
+            node = peel_rust_parentheses(operand);
+        }
+    }
+
+    /// Whether the method cast `call` on `receiver` is the inherent `core::ptr`
+    /// method. Inherent methods take `self` by value and win over a user trait
+    /// method at the receiver's own step, so the proof is the receiver's
+    /// declared pointer mutability: `cast` exists on `*const` and `*mut`,
+    /// `cast_const` only on `*mut`, `cast_mut` only on `*const`. A user trait
+    /// can supply the other two. An inferred receiver, including a chained
+    /// cast call, has no declared type and is not proven.
+    fn proven_inherent_pointer_cast(&self, call: Node<'tree>, receiver: Node<'tree>) -> bool {
+        let Some(function) = call.child_by_field_name("function") else {
+            return false;
+        };
+        let Some((_, member)) = rust_method_call_parts(function) else {
+            return false;
+        };
+        let Some(RustValueType::Declared(receiver_type)) = self.expression_type(receiver) else {
+            return false;
+        };
+        if receiver_type.kind() != "pointer_type" || !call_arguments(call).is_empty() {
+            return false;
+        }
+        let receiver_is_mut = direct_named_child_kind(receiver_type, "mutable_specifier").is_some();
+        match node_text(self.source, member) {
+            Some("cast") => true,
+            Some("cast_const") => receiver_is_mut && function.kind() != "generic_function",
+            Some("cast_mut") => !receiver_is_mut && function.kind() != "generic_function",
+            _ => false,
+        }
+    }
+
+    fn add_unproved_cast_gap(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        invoke: ProgramPointId,
+        value: ValueId,
+        metadata: PointMetadata,
+    ) -> Result<(), RustLoweringError> {
+        self.add_incomplete_fact(
+            builder,
+            invoke,
+            SemanticIncompleteSubject::Value(value),
+            SemanticIncompleteReason::Pointer(PointerIncompleteReason::UnsupportedOperation),
+            metadata,
+        )
+    }
+
+    fn emit_pointee_drop(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        value: ValueId,
+        invoke: ProgramPointId,
+        metadata: PointMetadata,
+    ) -> Result<(), RustLoweringError> {
+        let node = peel_rust_parentheses(node);
+        let declared_type = self
+            .binding_value(node)
+            .and_then(|value| self.value_types.get(&value).copied())
+            .or_else(|| self.expression_type(node));
+        let declared = match declared_type {
+            Some(RustValueType::Declared(ty)) if ty.kind() == "pointer_type" => {
+                ty.child_by_field_name("type").map(RustPointerPointee::Type)
+            }
+            _ => None,
+        };
+        let pointee = declared.or_else(|| self.pointer_pointee(node));
+        let strength = match pointee {
+            Some(RustPointerPointee::Byte) => return Ok(()),
+            Some(RustPointerPointee::Type(ty)) => {
+                if ty.kind() == "pointer_type" {
+                    return Ok(());
+                }
+                let class = self
+                    .classify_value_type_bounded(RustValueType::Declared(ty), |entries| {
+                        charge_rust_tuple_work(builder, self.session.cancellation(), entries)
+                    })?;
+                if class.is_definitely_non_dropping() {
+                    return Ok(());
+                }
+                let standard_drop = rust_type_path_node(ty).is_some_and(|path| {
+                    [
+                        ("std", "vec", "Vec"),
+                        ("alloc", "vec", "Vec"),
+                        ("std", "string", "String"),
+                        ("alloc", "string", "String"),
+                        ("std", "boxed", "Box"),
+                        ("alloc", "boxed", "Box"),
+                    ]
+                    .iter()
+                    .any(|(root, module, name)| {
+                        self.ownership
+                            .resolves_standard_path(path, &[*root, *module, *name])
+                    })
+                });
+                // Must needs positive drop evidence: a standard dropping type or
+                // a resolved `Drop` impl. `Move` alone is transfer semantics (for
+                // example `[&mut T; N]` is Move but has no drop glue).
+                let has_drop_impl =
+                    matches!(self.ownership.drop_impl_method_for_type(ty), Ok(Some(_)));
+                if standard_drop || has_drop_impl {
+                    PointerRelationStrength::Must
+                } else {
+                    PointerRelationStrength::May
+                }
+            }
+            _ => PointerRelationStrength::May,
+        };
+        // The dropped type comes from the cast target while the invalidation
+        // anchors to the cast operand's binding, which may be declared with a
+        // different pointee. A later write through that binding need not cover
+        // the dropped value, so such a drop stays May and is never cleared by a
+        // reinitializing write.
+        let anchor = self.pointer_source_binding(node, value);
+        if anchor.unproved_method_cast {
+            self.add_unproved_cast_gap(builder, invoke, value, metadata)?;
+        }
+        let pointer = anchor.value;
+        let strength = if anchor.casted {
+            PointerRelationStrength::May
+        } else {
+            strength
+        };
+        self.add_pointer_invalidation(
+            builder,
+            invoke,
+            PointerInvalidationTarget::Pointer(pointer),
+            PointerInvalidationCause::PointeeDropped,
+            strength,
+            metadata,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_pointer_call_facts(
         &mut self,
@@ -19775,6 +21055,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     self.ownership
                         .resolves_certified_standard_path(path, &[owner, "ptr", member])
                 })
+            })
+            && self.bare_call_names_import(builder, path)?;
+        let is_drop_in_place = self.binding_value(path).is_none()
+            && ["core", "std"].iter().any(|owner| {
+                self.ownership
+                    .resolves_certified_standard_path(path, &[owner, "ptr", "drop_in_place"])
             })
             && self.bare_call_names_import(builder, path)?;
         let is_from_reference = self.is_standard_reference_conversion(path)
@@ -19854,15 +21140,27 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let method_name = path
             .child_by_field_name("field")
             .and_then(|field| node_text(self.source, field));
-        let modeled_raw_pointer_receiver = receiver_node
-            .is_some_and(|receiver| self.is_raw_pointer_expression(receiver))
-            && matches!(
-                method_name,
-                Some("read" | "read_unaligned" | "as_ref" | "cast" | "add")
-            );
+        let receiver_is_raw_pointer_expression =
+            receiver_node.is_some_and(|receiver| self.is_raw_pointer_expression(receiver));
+        // The lowering below and the gap suppression share this one admission
+        // proof: a declared `*mut` receiver with no arguments.
+        let is_drop_in_place_method = receiver_is_raw_pointer_expression
+            && method_name == Some("drop_in_place")
+            && arguments.is_empty()
+            && receiver_declared_type.is_some_and(|ty| {
+                ty.kind() == "pointer_type"
+                    && direct_named_child_kind(ty, "mutable_specifier").is_some()
+            });
+        let modeled_raw_pointer_receiver = receiver_is_raw_pointer_expression
+            && (is_drop_in_place_method
+                || matches!(
+                    method_name,
+                    Some("read" | "read_unaligned" | "as_ref" | "cast" | "add")
+                ));
         let modeled_raw_pointer_arguments = is_read
             || is_read_unaligned
             || is_write
+            || is_drop_in_place
             || is_from_raw_parts
             || is_from_reference
             || is_alloc
@@ -19893,8 +21191,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 }
             }
         }
-        if receiver_declared_type.is_some_and(|type_node| type_node.kind() == "pointer_type")
+        // An inferred raw pointer has no declared type to test, so an unproved
+        // `drop_in_place` receiver gets the gap explicitly.
+        let unproved_drop_in_place = receiver_is_raw_pointer_expression
+            && method_name == Some("drop_in_place")
+            && !is_drop_in_place_method;
+        if (receiver_declared_type.is_some_and(|type_node| type_node.kind() == "pointer_type")
             && !modeled_raw_pointer_receiver
+            || unproved_drop_in_place)
             && let Some(receiver_value) = receiver_value
         {
             self.add_incomplete_fact(
@@ -19909,9 +21213,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if is_read || is_read_unaligned || is_write {
             if let (Some(argument), Some(pointer)) = (arguments.first(), argument_values.first()) {
                 let width = self.pointer_width_for_expression(builder, *argument)?;
-                let pointer = self.binding_value(*argument).unwrap_or(*pointer);
+                // Look through parentheses so `ptr::write((p), v)` anchors to the
+                // same binding as `drop_in_place(p)`.
+                let pointer = self
+                    .binding_value(peel_rust_parentheses(*argument))
+                    .unwrap_or(*pointer);
                 let kind = if is_write {
-                    PointerAccessKind::Write
+                    PointerAccessKind::WriteWithoutDrop
                 } else {
                     PointerAccessKind::Read
                 };
@@ -20026,39 +21334,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     );
                 }
             }
+        } else if is_drop_in_place {
+            if let ([argument], [value]) = (arguments, argument_values) {
+                self.emit_pointee_drop(builder, *argument, *value, invoke, metadata)?;
+            }
         } else if is_dealloc {
-            if let Some(pointer) =
-                arguments
-                    .first()
-                    .zip(argument_values.first())
-                    .map(|(argument, value)| {
-                        let argument = peel_rust_parentheses(*argument);
-                        // Anchor the event to the source binding, as pointer
-                        // accesses are. Value flow runs from a binding into the
-                        // call's argument copy, never back, so an event seeded on
-                        // the copy cannot reach later accesses through the
-                        // binding. A raw-pointer-to-raw-pointer cast keeps the
-                        // address, so it anchors to its operand's binding.
-                        let source = if argument.kind() == "type_cast_expression"
-                            && argument
-                                .child_by_field_name("type")
-                                .is_some_and(|target| target.kind() == "pointer_type")
-                        {
-                            argument.child_by_field_name("value").filter(|operand| {
-                                matches!(
-                                    self.expression_type(*operand),
-                                    Some(RustValueType::Declared(ty))
-                                        if ty.kind() == "pointer_type"
-                                )
-                            })
-                        } else {
-                            Some(argument)
-                        };
-                        source
-                            .and_then(|node| self.binding_value(node))
-                            .unwrap_or(*value)
-                    })
-            {
+            if let Some((argument, value)) = arguments.first().zip(argument_values.first()) {
+                let anchor = self.pointer_source_binding(*argument, *value);
+                if anchor.unproved_method_cast {
+                    self.add_unproved_cast_gap(builder, invoke, *value, metadata)?;
+                }
+                let pointer = anchor.value;
                 self.add_pointer_invalidation(
                     builder,
                     invoke,
@@ -20460,6 +21746,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         metadata,
                     )?;
                 }
+            } else if is_drop_in_place_method {
+                self.emit_pointee_drop(builder, receiver_node, receiver_value, invoke, metadata)?;
             } else if receiver_is_raw_pointer
                 && matches!(method, "read" | "read_unaligned" | "as_ref")
             {
@@ -20630,7 +21918,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(), RustLoweringError> {
         if self.call_is_droppable_let_initializer(node)
             && !builder
-                .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))
+                .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))?
                 .is_some_and(|route| completion_has_unrouted_drop(builder, &route))
         {
             let owner = self.expression_value(builder, node, expression_value_kind(node))?;
@@ -20714,13 +22002,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if let Some(environment) = environment {
             for (index, capture) in target.captures.iter().enumerate() {
                 let captured = self.capture_source_value(&capture.name, capture.declaration_start);
-                debug_assert!(
-                    captured.is_some(),
-                    "missing Rust capture source: name={} declaration_start={} closure={:?}",
-                    capture.name,
-                    capture.declaration_start,
-                    (node.start_byte(), node.end_byte())
-                );
                 let missing_source = captured.is_none();
                 let captured = match captured {
                     Some(value) => value,
@@ -20885,7 +22166,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         kind: CompletionKind,
         label: Option<&str>,
     ) -> Result<(), RustLoweringError> {
-        let Some(route) = builder.resolve_completion(scope, &CompletionRequest::new(kind, label))
+        let Some(route) =
+            builder.resolve_completion(scope, &CompletionRequest::new(kind, label))?
         else {
             if matches!(kind, CompletionKind::Break | CompletionKind::Continue) {
                 self.session.add_unmatched_completion_gap(
@@ -21101,6 +22383,53 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// Rust aborts do not resume normal evaluation after the failing
     /// operation. Preserve that proof on this exceptional-flow gap only when
     /// the exact evaluation scope has no already-active cleanup user code.
+    /// Lower this implicit operation's abort edge through the planned cleanup
+    /// frame active at its position.
+    ///
+    /// Returns true when the edge was lowered, so the caller must not publish
+    /// the unlowered-abort gap. An operation outside a planned prefix, or one
+    /// with no planned temporary live yet, keeps that gap.
+    fn route_planned_implicit_abort(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        from: ProgramPointId,
+        scope: ScopeFrameId,
+    ) -> Result<bool, RustLoweringError> {
+        let Some(&unwind_scope) = self
+            .planned_unwind_scopes
+            .get(&unwrap_attributes(node).id())
+        else {
+            return Ok(false);
+        };
+        if unwind_scope == scope {
+            return Ok(false);
+        }
+        self.route_throw_through_cleanup(builder, node, from, unwind_scope)?;
+        Ok(true)
+    }
+
+    /// Route one throw through `unwind_scope`, adding an exceptional
+    /// continuation point for the operation.
+    fn route_throw_through_cleanup(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        from: ProgramPointId,
+        unwind_scope: ScopeFrameId,
+    ) -> Result<(), RustLoweringError> {
+        let exceptional = self.point(builder, node, Vec::new())?;
+        self.session
+            .add_target_edge(builder, from, EdgeTarget::exceptional(exceptional))?;
+        self.abrupt(
+            builder,
+            exceptional,
+            unwind_scope,
+            CompletionKind::Throw,
+            None,
+        )
+    }
+
     fn add_non_rejoining_exceptional_exit_gap(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -21110,7 +22439,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         detail: &str,
     ) -> Result<(), RustLoweringError> {
         let route = builder
-            .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))
+            .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))?
             .expect("a Rust evaluation scope must resolve abort completion");
         let discharge = if builder.cleanup_regions(&route).next().is_none() {
             SemanticGapDischarge::NonRejoiningExceptionalExit
@@ -21139,7 +22468,7 @@ fn completion_has_unrouted_drop(builder: &ProcedureCfgBuilder, route: &Completio
     builder.cleanup_route_counts(route)[0] > 0
 }
 
-fn call_operand_evaluations(call: Node<'_>) -> Result<Vec<Node<'_>>, RustLoweringError> {
+pub(super) fn call_operand_evaluations(call: Node<'_>) -> Result<Vec<Node<'_>>, RustLoweringError> {
     let function = required_field(call, "function")?;
     let mut result = Vec::new();
     let runtime_function = call_function_target(function);
@@ -21156,7 +22485,7 @@ fn call_operand_evaluations(call: Node<'_>) -> Result<Vec<Node<'_>>, RustLowerin
     Ok(result)
 }
 
-fn call_arguments(node: Node<'_>) -> Vec<Node<'_>> {
+pub(crate) fn call_arguments(node: Node<'_>) -> Vec<Node<'_>> {
     node.child_by_field_name("arguments")
         .map(named_children)
         .unwrap_or_default()
@@ -21254,6 +22583,20 @@ pub(crate) fn is_rust_nested_execution_boundary(node: Node<'_>) -> bool {
         node.kind(),
         "function_item" | "closure_expression" | "async_block" | "gen_block"
     )
+}
+
+/// The receiver of a raw-pointer cast method call (`p.cast::<T>()`,
+/// `p.cast_mut()`, `p.cast_const()`); the caller proves the inherent method.
+fn rust_pointer_cast_method_receiver<'a>(source: &str, node: Node<'a>) -> Option<Node<'a>> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let (receiver, member) = rust_method_call_parts(node.child_by_field_name("function")?)?;
+    matches!(
+        node_text(source, member)?,
+        "cast" | "cast_mut" | "cast_const"
+    )
+    .then_some(receiver)
 }
 
 fn peel_rust_parentheses(mut node: Node<'_>) -> Node<'_> {
@@ -21582,6 +22925,7 @@ struct RustFileFacts {
     /// `None` marks a duplicate or unsupported initializer, which no longer
     /// proves one constant identity.
     integer_constants: HashMap<Box<str>, Option<u128>>,
+    primitive_names_shadowed: bool,
     /// One unambiguous same-file bare function name and its declared return
     /// type. Duplicate names retain `None` rather than selecting by spelling.
     function_return_types: HashMap<Box<str>, Option<RustSyntaxRange>>,
@@ -21810,6 +23154,28 @@ impl RustFileFacts {
         bytes
     }
 
+    // Report raw value-item spelling, opaque block scopes, and any opaque
+    // scope, including the terminal module or file scope.
+    fn constant_read_scope_hazards(
+        &self,
+        node: Node<'_>,
+        raw_name: &str,
+    ) -> Option<(bool, bool, bool)> {
+        let mut current = self.identifier_scopes.get(&node.id())?.as_ref().copied();
+        let mut raw_item = false;
+        let mut opaque_block = false;
+        let mut opaque_any = false;
+        while let Some(scope) = current {
+            let facts = &self.value_item_scopes[&scope];
+            raw_item |=
+                facts.declarations.contains_key(raw_name) || facts.use_names.contains(raw_name);
+            opaque_block |= facts.enclosing.is_some() && facts.opaque_names;
+            opaque_any |= facts.opaque_names;
+            current = facts.enclosing;
+        }
+        Some((raw_item, opaque_block, opaque_any))
+    }
+
     /// The fn, const or static item that an unqualified read of `name` at
     /// `node` provably denotes, or `None` when a use, an unexpanded macro, an
     /// attribute, a duplicate or an `extern` declaration could bind it instead.
@@ -21867,6 +23233,18 @@ struct ValueItemScope {
 fn is_rust_value_item_scope_kind(kind: &str, parent_kind: Option<&str>) -> bool {
     matches!(kind, "block" | "source_file")
         || kind == "declaration_list" && parent_kind == Some("mod_item")
+}
+
+// The shared predicate handles statements whose direct child is a macro.
+// Rust's expression attribute wrapper can intervene at that same position.
+fn rust_file_facts_item_macro_invocation(item: Node<'_>) -> bool {
+    brokk_bifrost_rust::lexical_scope::rust_item_macro_invocation(item)
+        || (item.kind() == "expression_statement"
+            && item.named_child(0).is_some_and(|child| {
+                brokk_bifrost_rust::lexical_scope::rust_item_macro_invocation(unwrap_attributes(
+                    child,
+                ))
+            }))
 }
 
 /// The scopes with facts, plus the scope each identifier starts its lookup in.
@@ -21932,12 +23310,7 @@ fn rust_value_item_scopes<'tree>(
                     None => facts.opaque_names = true,
                 }
             }
-            let item_macro = item.kind() == "macro_invocation"
-                || item.kind() == "expression_statement"
-                    && named_children(item)
-                        .first()
-                        .is_some_and(|child| child.kind() == "macro_invocation");
-            if item_macro {
+            if rust_file_facts_item_macro_invocation(item) {
                 declares = true;
                 facts.opaque_names = true;
             }
@@ -22069,6 +23442,45 @@ fn rust_module_owner_id(node: Node<'_>) -> usize {
     current.id()
 }
 
+fn rust_inline_module_path_target(
+    owner: usize,
+    is_module_level: bool,
+    module_path: &[Box<str>],
+    root: usize,
+    parents: &HashMap<usize, usize>,
+    children: &HashMap<usize, HashMap<Box<str>, Option<usize>>>,
+    uses: &HashMap<usize, HashSet<Box<str>>>,
+) -> Option<usize> {
+    use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+    let (first, rest) = module_path.split_first()?;
+    let (mut current, mut allow_super, remaining) = match &**first {
+        "crate" => (root, false, rest),
+        "self" => (owner, false, rest),
+        "super" => (*parents.get(&owner)?, true, rest),
+        _ if is_module_level => (owner, false, module_path),
+        _ => return None,
+    };
+    for segment in remaining {
+        if allow_super && &**segment == "super" {
+            current = *parents.get(&current)?;
+            continue;
+        }
+        allow_super = false;
+        if matches!(&**segment, "crate" | "self" | "super") {
+            return None;
+        }
+        let normalized = strip_raw_identifier_prefix(segment);
+        if uses
+            .get(&current)
+            .is_some_and(|uses| uses.contains(normalized))
+        {
+            return None;
+        }
+        current = children.get(&current)?.get(normalized).copied().flatten()?;
+    }
+    Some(current)
+}
+
 #[derive(Debug, Clone)]
 struct RustStaticDeclaration {
     name: Box<str>,
@@ -22086,6 +23498,9 @@ struct RustTypedBinding {
     kind: RustTypedBindingKind,
     declared_type: Option<RustSyntaxRange>,
     initializer: Option<RustSyntaxRange>,
+    /// The declaration carries its own `#[cfg]` / `#[cfg_attr]`, so it may be
+    /// inactive in the selected configuration.
+    cfg_gated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22099,11 +23514,88 @@ fn rust_file_facts(prepared: &PreparedSyntaxTree) -> RustFileFacts {
     rust_file_facts_from_tree(prepared.source(), prepared.tree())
 }
 
+// Carry structural ancestry through the prescan. Tree-sitter's `parent()`
+// searches from the root, so asking it for every node is quadratic on deep files.
+#[derive(Clone, Copy)]
+struct RustFileFactsFrame<'tree> {
+    raw: Node<'tree>,
+    attribute_group: Option<Node<'tree>>,
+    parent: Option<Node<'tree>>,
+    grandparent: Option<Node<'tree>>,
+    module_owner: usize,
+    block: Option<Node<'tree>>,
+    parent_conditional: bool,
+    parent_rewritten_module: bool,
+}
+
+impl<'tree> RustFileFactsFrame<'tree> {
+    fn attributes(self) -> Vec<Node<'tree>> {
+        if let Some(group) = self.attribute_group {
+            return brokk_bifrost_core::analyzer::tree_walk::named_children_iter(group)
+                .filter(|node| node.kind() == "attribute_item")
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn push_children(self, stack: &mut Vec<Self>, conditional: bool, rewritten_module: bool) {
+        let node = unwrap_attributes(self.raw);
+        debug_assert!(!matches!(
+            node.kind(),
+            "declaration_with_attribute"
+                | "expression_with_attribute"
+                | "block_expression_with_attribute"
+        ));
+        let module_owner = if node.kind() == "mod_item" {
+            node.id()
+        } else {
+            self.module_owner
+        };
+        let block = if node.kind() == "mod_item" {
+            None
+        } else if node.kind() == "block" {
+            Some(node)
+        } else {
+            self.block
+        };
+        // Attribute groups in delimited lists precede their entry. Track them
+        // while walking siblings once instead of repeatedly asking for the
+        // previous sibling, which is also depth/position dependent.
+        let mut previous = None;
+        let mut cursor = node.walk();
+        for raw in node.children(&mut cursor) {
+            if raw.is_extra() || is_comment_kind(raw.kind()) {
+                continue;
+            }
+            if raw.kind() != "attributes" && raw.is_named() {
+                let attribute_group =
+                    brokk_bifrost_rust::syntax::attached_attributes_with_predecessor(
+                        raw,
+                        Some(node),
+                        || previous,
+                    );
+                stack.push(Self {
+                    raw,
+                    attribute_group,
+                    parent: Some(node),
+                    grandparent: self.parent,
+                    module_owner,
+                    block,
+                    parent_conditional: conditional,
+                    parent_rewritten_module: rewritten_module,
+                });
+            }
+            previous = Some(raw);
+        }
+    }
+}
+
 fn rust_file_facts_from_tree<'tree>(
     source: &'tree str,
     tree: &'tree tree_sitter::Tree,
 ) -> RustFileFacts {
     let mut integer_constants: HashMap<Box<str>, Option<u128>> = HashMap::default();
+    let mut primitive_names_shadowed = false;
     let mut function_return_types: HashMap<Box<str>, Option<RustSyntaxRange>> = HashMap::default();
     let mut nested_item_names: HashSet<Box<str>> = HashSet::default();
     let mut nested_unlisted_import = false;
@@ -22114,6 +23606,10 @@ fn rust_file_facts_from_tree<'tree>(
     let mut unit_enum_variants: HashMap<(Box<str>, Box<str>, usize), bool> = HashMap::default();
     let mut associated_constants = HashMap::default();
     let mut type_owner_counts: HashMap<(Box<str>, usize), usize> = HashMap::default();
+    let mut struct_owner_counts: HashMap<Box<str>, usize> = HashMap::default();
+    let mut generic_type_names: HashSet<Box<str>> = HashSet::default();
+    let mut conditional_struct_names: HashSet<Box<str>> = HashSet::default();
+    let mut attribute_ambiguous_names: HashSet<Box<str>> = HashSet::default();
     let mut use_bindings: HashMap<Box<str>, Option<Vec<Box<str>>>> = HashMap::default();
     let mut receiver_use_bindings: HashMap<Box<str>, Option<Vec<Box<str>>>> = HashMap::default();
     let mut shadowed_type_names: HashSet<Box<str>> = HashSet::default();
@@ -22144,9 +23640,22 @@ fn rust_file_facts_from_tree<'tree>(
     let mut inline_mod_parent: HashMap<usize, usize> = HashMap::default();
     let mut module_use_names: HashMap<usize, HashSet<Box<str>>> = HashMap::default();
     let mut modules_with_macro_items: HashSet<usize> = HashSet::default();
+    struct DeriveItem {
+        owner: usize,
+        item_name: Option<Box<str>>,
+        names: Option<Vec<Box<str>>>,
+    }
+    // Derive selection is settled after the walk so later imports count too.
+    let mut derive_items = Vec::<DeriveItem>::new();
+    let mut macro_import_names: HashMap<usize, HashSet<Box<str>>> = HashMap::default();
+    let mut macro_glob_modules: HashSet<usize> = HashSet::default();
+    let mut crate_macro_use = false;
+    let mut textual_macro_names: HashSet<Box<str>> = HashSet::default();
     // Per module, the type-namespace items and explicit imports it declares
     // itself; an explicit name in a module shadows a glob import of that name.
     let mut module_type_names: HashMap<usize, HashSet<Box<str>>> = HashMap::default();
+    // Unlike imports, these source items are known to bind the type namespace.
+    let mut module_authored_types: HashMap<usize, HashSet<Box<str>>> = HashMap::default();
     // Modules with a glob import from outside this crate's own paths, and
     // whether any block (a function body) has one.
     let mut foreign_glob_modules: HashSet<usize> = HashSet::default();
@@ -22158,29 +23667,239 @@ fn rust_file_facts_from_tree<'tree>(
     let mut glob_block_ids: HashSet<usize> = HashSet::default();
     let mut glob_blocks: Vec<Node<'tree>> = Vec::new();
     use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
-    let module_level = |node: Node<'_>| {
-        node.parent().is_some_and(|parent| {
-            parent.kind() == "source_file"
-                || (parent.kind() == "declaration_list"
-                    && parent
-                        .parent()
-                        .is_some_and(|owner| owner.kind() == "mod_item"))
-        })
-    };
     let mut typed_bindings = Vec::new();
     let mut static_declarations = Vec::new();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
+    let root = tree.root_node();
+    let mut stack = vec![RustFileFactsFrame {
+        raw: root,
+        attribute_group: None,
+        parent: None,
+        grandparent: None,
+        module_owner: root.id(),
+        block: None,
+        parent_conditional: false,
+        parent_rewritten_module: false,
+    }];
+    while let Some(frame) = stack.pop() {
+        let node = unwrap_attributes(frame.raw);
+        let parent = frame.parent;
+        let attributes = frame.attributes();
+        let has_attributes = !attributes.is_empty();
         if matches!(
             node.kind(),
-            "enum_item" | "struct_item" | "union_item" | "type_item" | "trait_item" | "mod_item"
-        ) && module_level(node)
+            "struct_item" | "enum_item" | "union_item" | "type_item" | "trait_item"
+        ) && let Some(name) = node
+            .child_by_field_name("name")
+            .and_then(|name| node_text(source, name))
+            && {
+                let name = strip_raw_identifier_prefix(name);
+                name == "bool" || (!name.is_empty() && rust_constant_domain(name).is_some())
+            }
+        {
+            primitive_names_shadowed = true;
+        }
+        let inner_attributes: Vec<_> =
+            if matches!(node.kind(), "source_file" | "declaration_list" | "block") {
+                brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node)
+                    .filter(|child| child.kind() == "inner_attribute_item")
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let conditional = frame.parent_conditional
+            || brokk_bifrost_rust::rust_attributes_have_cfg(attributes.iter().copied(), source)
+            || brokk_bifrost_rust::rust_attributes_have_cfg(
+                inner_attributes.iter().copied(),
+                source,
+            )
+            || attributes.iter().copied().any(|attribute| {
+                brokk_bifrost_rust::syntax::attribute_item_is_cfg(attribute, source)
+            });
+        let inner_can_expand = inner_attributes
+            .iter()
+            .copied()
+            .any(|attribute| brokk_bifrost_rust::rust_attribute_item_can_expand(attribute, source));
+        let module_level = parent.is_some_and(|parent| {
+            parent.kind() == "source_file"
+                || (parent.kind() == "declaration_list"
+                    && frame
+                        .grandparent
+                        .is_some_and(|owner| owner.kind() == "mod_item"))
+        });
+        let item_macro = rust_file_facts_item_macro_invocation(node);
+        let attributed_item = item_macro
+            || matches!(
+                node.kind(),
+                "struct_item"
+                    | "enum_item"
+                    | "union_item"
+                    | "type_item"
+                    | "trait_item"
+                    | "function_item"
+                    | "impl_item"
+                    | "mod_item"
+                    | "const_item"
+                    | "static_item"
+                    | "use_declaration"
+                    | "extern_crate_declaration"
+                    | "foreign_mod_item"
+                    | "macro_definition"
+            );
+        let mut derived_item = false;
+        let item_attribute_can_rewrite =
+            if matches!(node.kind(), "struct_item" | "enum_item" | "union_item") {
+                match brokk_bifrost_rust::rust_effective_attributes(
+                    attributes.iter().copied(),
+                    source,
+                ) {
+                    Some(effective) => {
+                        let mut can_rewrite = false;
+                        for attribute in &effective {
+                            let is_derive = attribute.path.len() == 1
+                                && attribute.path[0].kind() == "identifier"
+                                && node_text(source, attribute.path[0]).is_some_and(|name| {
+                                    strip_raw_identifier_prefix(name) == "derive"
+                                });
+                            derived_item |= is_derive;
+                            can_rewrite |= !is_derive
+                                && !brokk_bifrost_rust::rust_effective_attribute_is_inert(
+                                    attribute, source,
+                                );
+                        }
+                        can_rewrite
+                    }
+                    None => true,
+                }
+            } else if node.kind() == "extern_crate_declaration" {
+                match brokk_bifrost_rust::rust_effective_attributes(
+                    attributes.iter().copied(),
+                    source,
+                ) {
+                    Some(effective) => {
+                        let mut can_rewrite = false;
+                        for attribute in &effective {
+                            let is_macro_use = attribute.path.len() == 1
+                                && attribute.path[0].kind() == "identifier"
+                                && node_text(source, attribute.path[0]).is_some_and(|name| {
+                                    strip_raw_identifier_prefix(name) == "macro_use"
+                                });
+                            crate_macro_use |= is_macro_use;
+                            can_rewrite |= !is_macro_use
+                                && !brokk_bifrost_rust::rust_effective_attribute_is_inert(
+                                    attribute, source,
+                                );
+                        }
+                        can_rewrite
+                    }
+                    None => true,
+                }
+            } else {
+                attributes.iter().copied().any(|attribute| {
+                    brokk_bifrost_rust::rust_attribute_item_can_expand(attribute, source)
+                })
+            };
+        let item_scope = module_level
+            || parent.is_some_and(|parent| parent.kind() == "block")
+            || parent.is_some_and(|parent| parent.kind() == "declaration_list")
+            || (item_macro
+                && parent.is_some_and(|parent| parent.kind() == "expression_statement")
+                && frame.grandparent.is_some_and(|grandparent| {
+                    matches!(
+                        grandparent.kind(),
+                        "source_file" | "block" | "declaration_list"
+                    )
+                }));
+        let expanding_item = attributed_item && item_scope && item_attribute_can_rewrite;
+        let module_body = node.kind() == "source_file"
+            || (node.kind() == "declaration_list"
+                && parent.is_some_and(|parent| parent.kind() == "mod_item"));
+        let rewritten_module = frame.parent_rewritten_module
+            || (node.kind() == "mod_item" && expanding_item)
+            || (module_body && inner_can_expand);
+        if expanding_item || inner_can_expand {
+            // Attribute expansion can add items to the enclosing module. Bodies
+            // of attributed functions and impls are analyzed as written.
+            modules_with_macro_items.insert(frame.module_owner);
+        }
+        if matches!(node.kind(), "struct_item" | "enum_item" | "union_item")
+            && (rewritten_module || expanding_item)
             && let Some(name) = node
                 .child_by_field_name("name")
                 .and_then(|name| node_text(source, name))
         {
+            attribute_ambiguous_names.insert(strip_raw_identifier_prefix(name).into());
+        }
+        if item_scope && item_macro {
+            modules_with_macro_items.insert(frame.module_owner);
+        }
+        if derived_item {
+            // The shared derive parser receives the wrapper we already carry:
+            // it need not search for the item's parent at each nesting level.
+            let paths = brokk_bifrost_rust::rust_item_derive_facts(frame.raw, source).paths;
+            let names: Option<Vec<Box<str>>> = paths
+                .iter()
+                .filter(|path| !path.is_empty())
+                .map(|path| {
+                    let [name] = path.as_slice() else { return None };
+                    if name.kind() != "identifier" {
+                        return None;
+                    }
+                    let name = strip_raw_identifier_prefix(node_text(source, *name)?);
+                    brokk_bifrost_rust::prelude::rust_builtin_derive(&[name])?;
+                    Some(name.into())
+                })
+                .collect();
+            derive_items.push(DeriveItem {
+                owner: frame.module_owner,
+                item_name: node
+                    .child_by_field_name("name")
+                    .and_then(|name| node_text(source, name))
+                    .map(|name| strip_raw_identifier_prefix(name).into()),
+                names: names.filter(|names| !names.is_empty()),
+            });
+        }
+        if node.kind() == "macro_definition"
+            && let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| node_text(source, name))
+        {
+            textual_macro_names.insert(strip_raw_identifier_prefix(name).into());
+        }
+        if node.kind() == "type_parameter"
+            && let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| node_text(source, name))
+        {
+            generic_type_names.insert(strip_raw_identifier_prefix(name).into());
+        }
+        if node.kind() == "struct_item"
+            && let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| node_text(source, name))
+        {
+            let name: Box<str> = strip_raw_identifier_prefix(name).into();
+            *struct_owner_counts.entry(name.clone()).or_default() += 1;
+            if conditional {
+                conditional_struct_names.insert(name);
+            }
+        }
+        if matches!(
+            node.kind(),
+            "enum_item" | "struct_item" | "union_item" | "type_item" | "trait_item" | "mod_item"
+        ) && !conditional
+            && !rewritten_module
+            && !expanding_item
+            && module_level
+            && let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| node_text(source, name))
+        {
+            module_authored_types
+                .entry(frame.module_owner)
+                .or_default()
+                .insert(strip_raw_identifier_prefix(name).into());
             module_type_names
-                .entry(rust_module_owner_id(node))
+                .entry(frame.module_owner)
                 .or_default()
                 .insert(strip_raw_identifier_prefix(name).into());
         }
@@ -22192,20 +23911,21 @@ fn rust_file_facts_from_tree<'tree>(
             .and_then(|name| node_text(source, name))
         {
             *type_owner_counts
-                .entry((name.into(), rust_module_owner_id(node)))
+                .entry((name.into(), frame.module_owner))
                 .or_default() += 1;
         }
         if matches!(node.kind(), "const_item" | "static_item" | "struct_item")
             && let Some(name) = node
                 .child_by_field_name("name")
                 .and_then(|name| node_text(source, name))
-            && node.parent().is_some_and(|parent| {
-                parent.kind() != "source_file"
-                    && !(parent.kind() == "declaration_list"
-                        && parent.parent().is_some_and(|owner| {
-                            matches!(owner.kind(), "impl_item" | "trait_item")
-                        }))
-            })
+            && (has_attributes
+                || parent.is_some_and(|parent| {
+                    parent.kind() != "source_file"
+                        && !(parent.kind() == "declaration_list"
+                            && frame.grandparent.is_some_and(|owner| {
+                                matches!(owner.kind(), "impl_item" | "trait_item")
+                            }))
+                }))
         {
             // A constant, static or tuple struct of a nested module or block
             // can be what a bare name there binds.
@@ -22232,7 +23952,7 @@ fn rust_file_facts_from_tree<'tree>(
                             .and_then(|name| node_text(source, name))
                         {
                             unit_enum_variants
-                                .entry((owner.into(), name.into(), rust_module_owner_id(node)))
+                                .entry((owner.into(), name.into(), frame.module_owner))
                                 .and_modify(|unique| *unique = false)
                                 .or_insert(true);
                         }
@@ -22244,19 +23964,22 @@ fn rust_file_facts_from_tree<'tree>(
                     .child_by_field_name("name")
                     .and_then(|name| node_text(source, name))
                 {
-                    let parent = node.parent();
-                    if parent.is_some_and(|parent| parent.kind() == "source_file") {
+                    if !has_attributes
+                        && parent.is_some_and(|parent| parent.kind() == "source_file")
+                    {
                         let return_type = node.child_by_field_name("return_type");
                         function_return_types
                             .entry(name.into())
                             .and_modify(|unique| *unique = None)
                             .or_insert(return_type.map(RustSyntaxRange::of));
-                    } else if !parent.is_some_and(|parent| {
-                        parent.kind() == "declaration_list"
-                            && parent.parent().is_some_and(|owner| {
-                                matches!(owner.kind(), "impl_item" | "trait_item")
-                            })
-                    }) {
+                    } else if has_attributes
+                        || !parent.is_some_and(|parent| {
+                            parent.kind() == "declaration_list"
+                                && frame.grandparent.is_some_and(|owner| {
+                                    matches!(owner.kind(), "impl_item" | "trait_item")
+                                })
+                        })
+                    {
                         // A function of a nested module or block can be what a
                         // bare call of the same name binds, so the name proves
                         // no one return type.
@@ -22356,6 +24079,10 @@ fn rust_file_facts_from_tree<'tree>(
                         kind: RustTypedBindingKind::Parameter,
                         declared_type: node.child_by_field_name("type").map(RustSyntaxRange::of),
                         initializer: None,
+                        cfg_gated: brokk_bifrost_rust::rust_attributes_have_cfg(
+                            attributes.iter().copied(),
+                            source,
+                        ),
                     });
                 }
             }
@@ -22372,6 +24099,10 @@ fn rust_file_facts_from_tree<'tree>(
                         kind: RustTypedBindingKind::Parameter,
                         declared_type: Some(RustSyntaxRange::of(declared_type)),
                         initializer: None,
+                        cfg_gated: brokk_bifrost_rust::rust_attributes_have_cfg(
+                            attributes.iter().copied(),
+                            source,
+                        ),
                     });
                 }
             }
@@ -22390,14 +24121,17 @@ fn rust_file_facts_from_tree<'tree>(
                         kind: RustTypedBindingKind::Local,
                         declared_type: node.child_by_field_name("type").map(RustSyntaxRange::of),
                         initializer: node.child_by_field_name("value").map(RustSyntaxRange::of),
+                        cfg_gated: brokk_bifrost_rust::rust_attributes_have_cfg(
+                            attributes.iter().copied(),
+                            source,
+                        ),
                     });
                 }
             }
             "static_item" | "const_item" => {
                 if node.kind() == "const_item"
-                    && node
-                        .parent()
-                        .is_some_and(|parent| parent.kind() == "source_file")
+                    && !has_attributes
+                    && parent.is_some_and(|parent| parent.kind() == "source_file")
                     && let Some(name) = node
                         .child_by_field_name("name")
                         .and_then(|name| node_text(source, name))
@@ -22428,6 +24162,10 @@ fn rust_file_facts_from_tree<'tree>(
                         kind: RustTypedBindingKind::StaticOrConst,
                         declared_type: node.child_by_field_name("type").map(RustSyntaxRange::of),
                         initializer: None,
+                        cfg_gated: brokk_bifrost_rust::rust_attributes_have_cfg(
+                            attributes.iter().copied(),
+                            source,
+                        ),
                     });
                 }
                 // Statics are also memory locations for resource identity
@@ -22477,22 +24215,34 @@ fn rust_file_facts_from_tree<'tree>(
                 }
             }
             "use_declaration" => {
+                // A glob or an unlistable import may shadow a primitive name.
+                // Macro-generated items remain outside this source-file prescan.
+                if node
+                    .child_by_field_name("argument")
+                    .is_none_or(|clause| rust_use_clause_bindings(clause, source).is_none())
+                {
+                    primitive_names_shadowed = true;
+                }
                 if let Some(clause) = node.child_by_field_name("argument") {
-                    let owner = rust_module_owner_id(node);
-                    let is_module_level = module_level(node);
+                    let owner = frame.module_owner;
+                    let is_module_level = module_level;
                     let parsed = rust_use_clause_field_bindings(clause, source);
+                    primitive_names_shadowed |= parsed.bindings.iter().any(|binding| {
+                        let name = strip_raw_identifier_prefix(&binding.terminal);
+                        name == "bool" || (!name.is_empty() && rust_constant_domain(name).is_some())
+                    });
+                    let macro_names = macro_import_names.entry(owner).or_default();
+                    macro_names.extend(
+                        parsed
+                            .bindings
+                            .iter()
+                            .map(|binding| strip_raw_identifier_prefix(&binding.terminal).into()),
+                    );
                     if !parsed.globs.is_empty() {
-                        let block = if is_module_level {
-                            None
-                        } else {
-                            let mut scope = node.parent();
-                            while let Some(current) =
-                                scope.filter(|current| current.kind() != "block")
-                            {
-                                scope = current.parent();
-                            }
-                            scope
-                        };
+                        macro_glob_modules.insert(owner);
+                    }
+                    if !parsed.globs.is_empty() {
+                        let block = if is_module_level { None } else { frame.block };
                         for glob in parsed.globs {
                             use_globs.push(UseGlob {
                                 owner,
@@ -22509,7 +24259,9 @@ fn rust_file_facts_from_tree<'tree>(
                         for binding in &parsed.bindings {
                             let normalized: Box<str> =
                                 strip_raw_identifier_prefix(&binding.terminal).into();
-                            type_names.insert(normalized.clone());
+                            if !has_attributes {
+                                type_names.insert(normalized.clone());
+                            }
                             use_names.insert(normalized);
                         }
                     }
@@ -22521,16 +24273,15 @@ fn rust_file_facts_from_tree<'tree>(
                         } else {
                             unrenamed_imports.push(UnrenamedImport {
                                 owner,
-                                is_module_level,
+                                // Conditional imports do not gain route authority.
+                                is_module_level: is_module_level && !has_attributes,
                                 terminal: normalized,
                                 segments: binding.segments,
                             });
                         }
                     }
                 }
-                if node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() != "source_file")
+                if (has_attributes || parent.is_some_and(|parent| parent.kind() != "source_file"))
                     && let Some(clause) = node.named_child(0)
                 {
                     // A `use` below file scope can bind a name over a
@@ -22541,15 +24292,14 @@ fn rust_file_facts_from_tree<'tree>(
                     match rust_use_clause_bindings(clause, source) {
                         Some(bindings) => nested_item_names
                             .extend(bindings.into_iter().map(|(terminal, _)| terminal)),
-                        None => nested_unlisted_import |= rust_in_root_module(node),
+                        None => nested_unlisted_import |= frame.module_owner == root.id(),
                     }
                 }
                 // Only file-scope imports bind for these procedures; a `use`
                 // inside a nested module keeps its own scope, and resolving
                 // it by hand would guess a scope this prescan does not own.
-                if node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "source_file")
+                if !has_attributes
+                    && parent.is_some_and(|parent| parent.kind() == "source_file")
                     && let Some(clause) = node.named_child(0)
                 {
                     let bindings = rust_use_clause_bindings(clause, source);
@@ -22585,17 +24335,20 @@ fn rust_file_facts_from_tree<'tree>(
                 {
                     shadowed_type_names.insert(name.into());
                     if node.kind() == "mod_item" {
-                        if module_level(node) {
+                        if module_level {
                             let normalized: Box<str> = strip_raw_identifier_prefix(name).into();
-                            let parent = rust_module_owner_id(node);
+                            let parent = frame.module_owner;
                             let children = inline_mods_by_parent.entry(parent).or_default();
+                            // Attribute macros on out-of-line modules are not stable Rust.
                             if node.child_by_field_name("body").is_none() {
                                 children.insert(normalized, None);
                             } else {
                                 children
                                     .entry(normalized)
                                     .and_modify(|slot| *slot = None)
-                                    .or_insert(Some(node.id()));
+                                    // Physical ancestry proves `super` from inside,
+                                    // not activation of a path from outside.
+                                    .or_insert((!has_attributes).then_some(node.id()));
                                 inline_mod_parent.insert(node.id(), parent);
                             }
                         }
@@ -22604,115 +24357,235 @@ fn rust_file_facts_from_tree<'tree>(
                     }
                 }
             }
-            "macro_invocation" if module_level(node) => {
-                modules_with_macro_items.insert(rust_module_owner_id(node));
-            }
             _ => {}
         }
-        stack.extend(named_children(node));
+        frame.push_children(&mut stack, conditional, rewritten_module);
     }
 
     let root_module_id = tree.root_node().id();
-    let module_path_stays_within_inline_modules =
-        |owner: usize, is_module_level: bool, module_path: &[Box<str>]| -> bool {
-            let Some((first, rest)) = module_path.split_first() else {
-                return false;
-            };
-            let (mut current, mut allow_super, remaining): (usize, bool, &[Box<str>]) =
-                match &**first {
-                    "crate" => (root_module_id, false, rest),
-                    "self" => (owner, false, rest),
-                    "super" => {
-                        let Some(&parent) = inline_mod_parent.get(&owner) else {
-                            return false;
-                        };
-                        (parent, true, rest)
-                    }
-                    _ if is_module_level => (owner, false, module_path),
-                    _ => return false,
-                };
-            for segment in remaining {
-                if allow_super && &**segment == "super" {
-                    let Some(&parent) = inline_mod_parent.get(&current) else {
-                        return false;
-                    };
-                    current = parent;
-                    continue;
-                }
-                allow_super = false;
-                if matches!(&**segment, "crate" | "self" | "super") {
-                    return false;
-                }
-                if modules_with_macro_items.contains(&current) {
-                    return false;
-                }
-                let normalized = strip_raw_identifier_prefix(segment);
-                if module_use_names
-                    .get(&current)
-                    .is_some_and(|uses| uses.contains(normalized))
-                {
-                    return false;
-                }
-                let Some(next) = inline_mods_by_parent
-                    .get(&current)
-                    .and_then(|children| children.get(normalized))
-                    .copied()
-                    .flatten()
-                else {
-                    return false;
-                };
-                current = next;
-            }
-            !modules_with_macro_items.contains(&current)
+    let module_path_target = |owner: usize, is_module_level: bool, module_path: &[Box<str>]| {
+        rust_inline_module_path_target(
+            owner,
+            is_module_level,
+            module_path,
+            root_module_id,
+            &inline_mod_parent,
+            &inline_mods_by_parent,
+            &module_use_names,
+        )
+    };
+    // A local, closed glob target that contains no imported or derived macros
+    // cannot shadow the prelude. Otherwise keep macro identity unproved. This
+    // uses the same conservative textual macro inventory as the drop proof in
+    // std_types::workspace_attributes_preserve_drop.
+    let derive_owners: HashSet<_> = derive_items.iter().map(|item| item.owner).collect();
+    let mut glob_macro_hazard = HashSet::default();
+    for glob in &use_globs {
+        let target = (!glob.is_leading_absolute)
+            .then(|| module_path_target(glob.owner, glob.is_module_level, &glob.module_path))
+            .flatten();
+        if target.is_none_or(|target| {
+            modules_with_macro_items.contains(&target)
+                || macro_glob_modules.contains(&target)
+                || derive_owners.contains(&target)
+                || module_use_names
+                    .get(&target)
+                    .is_some_and(|names| !names.is_empty())
+        }) {
+            glob_macro_hazard.insert(glob.owner);
+        }
+    }
+    // This per-file check cannot see a crate-root `#[macro_use] extern crate`
+    // in another file (#14438, #16486); crate-level identity must close it.
+    for DeriveItem {
+        owner,
+        item_name,
+        names,
+    } in derive_items
+    {
+        let imports = macro_import_names.get(&owner);
+        let shadowed = |name: &str| {
+            imports.is_some_and(|names| names.contains(name))
+                || textual_macro_names.contains(name)
+                || glob_macro_hazard.contains(&owner)
+                || crate_macro_use
         };
+        if shadowed("derive") {
+            if let Some(name) = item_name {
+                attribute_ambiguous_names.insert(name.clone());
+                if let Some(names) = module_type_names.get_mut(&owner) {
+                    names.remove(&name);
+                }
+                if let Some(names) = module_authored_types.get_mut(&owner) {
+                    names.remove(&name);
+                }
+            }
+            modules_with_macro_items.insert(owner);
+        }
+        let standard = names
+            .as_ref()
+            .is_some_and(|names| names.iter().all(|name| !shadowed(name)));
+        if !standard {
+            modules_with_macro_items.insert(owner);
+        }
+    }
+    let mut local_open_globs = Vec::new();
+    let mut foreign_block_ids = HashSet::default();
+    let mut open_block_targets: HashMap<usize, HashSet<usize>> = HashMap::default();
     for glob in use_globs {
-        let local_glob = !glob.is_leading_absolute
-            && module_path_stays_within_inline_modules(
-                glob.owner,
-                glob.is_module_level,
-                &glob.module_path,
-            );
-        if !local_glob {
-            if glob.is_module_level {
+        let target = (!glob.is_leading_absolute)
+            .then(|| module_path_target(glob.owner, glob.is_module_level, &glob.module_path))
+            .flatten();
+        match target {
+            Some(target) if !modules_with_macro_items.contains(&target) => {}
+            Some(target) if glob.is_module_level => local_open_globs.push((glob.owner, target)),
+            Some(target) => {
+                if let Some(block) = glob.block {
+                    open_block_targets
+                        .entry(block.id())
+                        .or_default()
+                        .insert(target);
+                    if glob_block_ids.insert(block.id()) {
+                        glob_blocks.push(block);
+                    }
+                }
+            }
+            None if glob.is_module_level => {
                 foreign_glob_modules.insert(glob.owner);
-            } else if let Some(block) = glob.block
-                && glob_block_ids.insert(block.id())
-            {
-                glob_blocks.push(block);
+            }
+            None => {
+                if let Some(block) = glob.block {
+                    foreign_block_ids.insert(block.id());
+                    if glob_block_ids.insert(block.id()) {
+                        glob_blocks.push(block);
+                    }
+                }
             }
         }
     }
     if !glob_blocks.is_empty() {
-        let mut visited_glob_blocks: HashSet<usize> = HashSet::default();
-        for block in glob_blocks {
-            if !visited_glob_blocks.insert(block.id()) {
-                continue;
-            }
-            let mut pending = vec![block];
-            while let Some(current) = pending.pop() {
-                if current.kind() == "type_identifier"
-                    && let Some(name) = node_text(source, current)
-                {
-                    block_glob_type_names.insert(strip_raw_identifier_prefix(name).into());
+        // Visit each block once. Enter/exit accounting carries all enclosing
+        // glob hazards, so a nested block gets both its own and its parent's
+        // imports without rescanning a deep subtree for each glob.
+        #[derive(Default)]
+        struct GlobBlock {
+            children: Vec<usize>,
+            type_names: Vec<Box<str>>,
+        }
+        let mut blocks: HashMap<usize, GlobBlock> = HashMap::default();
+        let mut roots = Vec::new();
+        let mut pending = vec![(root, None)];
+        while let Some((node, enclosing)) = pending.pop() {
+            let enclosing = if node.kind() == "mod_item" {
+                None
+            } else {
+                enclosing
+            };
+            let block = if node.kind() == "block" {
+                let id = node.id();
+                blocks.entry(id).or_default();
+                if let Some(parent) = enclosing {
+                    blocks.entry(parent).or_default().children.push(id);
+                } else {
+                    roots.push(id);
                 }
-                for child in named_children(current) {
-                    if child.kind() == "block" && !visited_glob_blocks.insert(child.id()) {
-                        continue;
+                Some(id)
+            } else {
+                enclosing
+            };
+            if node.kind() == "type_identifier"
+                && let Some(block) = block
+                && let Some(name) = node_text(source, node)
+            {
+                blocks
+                    .entry(block)
+                    .or_default()
+                    .type_names
+                    .push(strip_raw_identifier_prefix(name).into());
+            }
+            pending.extend(named_children(node).into_iter().map(|child| (child, block)));
+        }
+        enum Visit {
+            Enter(usize),
+            Exit(usize),
+        }
+        let mut pending: Vec<_> = roots.into_iter().map(Visit::Enter).collect();
+        let mut active_foreign = 0usize;
+        let mut active_targets: HashMap<usize, usize> = HashMap::default();
+        let mut active_target_count = 0usize;
+        let mut authored_coverage: HashMap<Box<str>, usize> = HashMap::default();
+        while let Some(visit) = pending.pop() {
+            match visit {
+                Visit::Enter(id) => {
+                    active_foreign += usize::from(foreign_block_ids.contains(&id));
+                    if let Some(targets) = open_block_targets.get(&id) {
+                        for target in targets {
+                            let count = active_targets.entry(*target).or_default();
+                            if *count == 0 {
+                                active_target_count += 1;
+                                if let Some(names) = module_authored_types.get(target) {
+                                    for name in names {
+                                        *authored_coverage.entry(name.clone()).or_default() += 1;
+                                    }
+                                }
+                            }
+                            *count += 1;
+                        }
                     }
-                    pending.push(child);
+                    let block = &blocks[&id];
+                    for name in &block.type_names {
+                        if active_foreign != 0
+                            || authored_coverage.get(name).copied().unwrap_or(0)
+                                < active_target_count
+                        {
+                            block_glob_type_names.insert(name.clone());
+                        }
+                    }
+                    pending.push(Visit::Exit(id));
+                    pending.extend(block.children.iter().copied().map(Visit::Enter));
+                }
+                Visit::Exit(id) => {
+                    active_foreign -= usize::from(foreign_block_ids.contains(&id));
+                    if let Some(targets) = open_block_targets.get(&id) {
+                        for target in targets {
+                            let count =
+                                active_targets.get_mut(target).expect("entered glob target");
+                            *count -= 1;
+                            if *count == 0 {
+                                active_targets.remove(target);
+                                active_target_count -= 1;
+                                if let Some(names) = module_authored_types.get(target) {
+                                    for name in names {
+                                        let count = authored_coverage
+                                            .get_mut(name)
+                                            .expect("entered authored name");
+                                        *count -= 1;
+                                        if *count == 0 {
+                                            authored_coverage.remove(name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+        debug_assert_eq!(active_foreign, 0);
+        debug_assert_eq!(active_target_count, 0);
     }
     for import in unrenamed_imports {
         let local_import = import
             .segments
             .split_last()
             .is_some_and(|(_, module_path)| {
-                module_path_stays_within_inline_modules(
-                    import.owner,
-                    import.is_module_level,
-                    module_path,
+                module_path_target(import.owner, import.is_module_level, module_path).is_some_and(
+                    |target| {
+                        !modules_with_macro_items.contains(&target)
+                            || module_authored_types
+                                .get(&target)
+                                .is_some_and(|names| names.contains(import.terminal.as_ref()))
+                    },
                 )
             });
         if !local_import {
@@ -22733,7 +24606,15 @@ fn rust_file_facts_from_tree<'tree>(
     // glob in a function block can redirect only the type names written in that
     // block.
     let mut ambiguous_struct_names = non_struct_type_names;
+    ambiguous_struct_names.extend(attribute_ambiguous_names);
     ambiguous_struct_names.extend(foreign_imported_names);
+    ambiguous_struct_names.extend(generic_type_names);
+    ambiguous_struct_names.extend(conditional_struct_names);
+    ambiguous_struct_names.extend(
+        struct_owner_counts
+            .into_iter()
+            .filter_map(|(name, count)| (count > 1).then_some(name)),
+    );
     ambiguous_struct_names.extend(
         struct_field_lists
             .keys()
@@ -22744,6 +24625,14 @@ fn rust_file_facts_from_tree<'tree>(
                         !module_type_names
                             .get(module)
                             .is_some_and(|names| names.contains(normalized))
+                    })
+                    || local_open_globs.iter().any(|(owner, target)| {
+                        !module_authored_types
+                            .get(owner)
+                            .is_some_and(|names| names.contains(normalized))
+                            && !module_authored_types
+                                .get(target)
+                                .is_some_and(|names| names.contains(normalized))
                     })
             })
             .map(|name| Box::<str>::from(strip_raw_identifier_prefix(name)))
@@ -22790,6 +24679,7 @@ fn rust_file_facts_from_tree<'tree>(
         nested_item_names,
         nested_unlisted_import,
         integer_constants,
+        primitive_names_shadowed,
         function_return_types,
         non_dropping_return_functions,
         struct_fields,
@@ -22874,15 +24764,53 @@ fn rust_nodes_after_declaration<'tree>(
 /// shorthand that merely spells it counts: failing closed costs only a
 /// certificate.
 fn rust_subtree_spells_name(source: &str, root: Node<'_>, name: &str) -> bool {
+    // `r#s` and `s` name the same binding, so a raw-identifier binder shadows
+    // a plain one and the other way round (#13753 review).
+    let strip = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+    let name = strip(name);
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
         if matches!(node.kind(), "identifier" | "shorthand_field_identifier")
-            && node_text(source, node) == Some(name)
+            && node_text(source, node).map(strip) == Some(name)
         {
             return true;
         }
         let mut cursor = node.walk();
         pending.extend(node.children(&mut cursor));
+    }
+    false
+}
+
+/// Whether a boundary that does not capture locals separates `expression`
+/// from the local or parameter `binding`: a nested item (`fn`, `impl`, `mod`,
+/// `trait`, `const`, `static`, `enum` discriminants) or an anonymous constant
+/// (an inline `const { .. }` block, an array length in a type, a const
+/// generic argument). A name inside such a boundary never refers to the
+/// enclosing function's binding, even though the binding's byte-range scope
+/// covers it (#13753 review). Closures and `async` blocks capture, so they
+/// are not boundaries.
+fn rust_item_between(expression: Node<'_>, binding: &RustReceiverBindingFact) -> bool {
+    let mut current = expression.parent();
+    while let Some(node) = current {
+        if node.start_byte() <= binding.declaration_start {
+            return false;
+        }
+        if matches!(
+            node.kind(),
+            "function_item"
+                | "impl_item"
+                | "trait_item"
+                | "mod_item"
+                | "const_item"
+                | "static_item"
+                | "enum_item"
+                | "const_block"
+                | "array_type"
+                | "type_arguments"
+        ) {
+            return true;
+        }
+        current = node.parent();
     }
     false
 }
@@ -22950,6 +24878,7 @@ struct RustReceiverBindingFact {
     kind: RustTypedBindingKind,
     declared_type: Option<RustSourceRange>,
     initializer: Option<RustSourceRange>,
+    cfg_gated: bool,
 }
 
 /// Query-scoped source facts needed to bind a value receiver to one exact
@@ -22991,6 +24920,43 @@ enum RustReceiverTypeWork<'tree> {
     },
 }
 
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RustReceiverTypeFacts {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::hash::{allocated_table_slot_bytes, vec_slot_bytes};
+        std::mem::size_of::<Self>()
+            + allocated_table_slot_bytes::<(Box<str>, Vec<RustReceiverBindingFact>)>(
+                self.bindings.capacity(),
+            )
+            + self
+                .bindings
+                .iter()
+                .map(|(name, facts)| name.retained_bytes() + vec_slot_bytes(facts))
+                .sum::<usize>()
+            + allocated_table_slot_bytes::<(Box<str>, Option<RustSourceRange>)>(
+                self.function_return_types.capacity(),
+            )
+            + self
+                .function_return_types
+                .keys()
+                .map(|name| name.retained_bytes())
+                .sum::<usize>()
+            + allocated_table_slot_bytes::<(Box<str>, Option<Vec<Box<str>>>)>(
+                self.use_bindings.capacity(),
+            )
+            + self
+                .use_bindings
+                .iter()
+                .map(|(name, paths)| name.retained_bytes() + paths.retained_bytes())
+                .sum::<usize>()
+            + allocated_table_slot_bytes::<Box<str>>(self.shadowed_type_names.capacity())
+            + self
+                .shadowed_type_names
+                .iter()
+                .map(|name| name.retained_bytes())
+                .sum::<usize>()
+    }
+}
+
 impl RustReceiverTypeFacts {
     pub(crate) fn from_tree(source: &str, tree: &tree_sitter::Tree) -> Self {
         let facts = rust_file_facts_from_tree(source, tree);
@@ -23011,6 +24977,7 @@ impl RustReceiverTypeFacts {
                     kind: binding.kind,
                     declared_type: binding.declared_type.map(RustSourceRange::from_syntax),
                     initializer: binding.initializer.map(RustSourceRange::from_syntax),
+                    cfg_gated: binding.cfg_gated,
                 });
         }
         Self {
@@ -23279,6 +25246,42 @@ impl RustReceiverTypeFacts {
         }
     }
 
+    /// The written type annotation of the binding `expression` names, without
+    /// following an initializer or any adjustment that changes the value type.
+    ///
+    /// [`Self::declared_receiver_type`] follows a `let` initializer and unary
+    /// `*`, which is not the value's type when the operand is a smart pointer
+    /// or a user `Deref`. A proof that instantiates a declaration's type
+    /// parameters from a receiver base needs the written type itself (#13753).
+    /// The binding must also still name that declaration: receiver facts
+    /// record only simple `let` and parameter bindings, so a destructuring
+    /// pattern, `if let`, `match` arm, `for` pattern or closure parameter can
+    /// shadow the name without leaving a fact of its own (#13753 review).
+    pub(crate) fn annotated_receiver_type<'tree>(
+        &self,
+        source: &str,
+        tree: &'tree tree_sitter::Tree,
+        expression: Node<'tree>,
+    ) -> Option<Node<'tree>> {
+        if expression.kind() == "self" {
+            // `self` cannot be re-bound inside its method.
+            let binding = self.binding_at("self", expression.start_byte())?;
+            return binding
+                .declared_type
+                .and_then(|range| rust_node_at_range(tree, range));
+        }
+        // A `static` or `const` is recorded with the whole file as its scope,
+        // so a same-named item in a sibling module can win the lookup. Only
+        // parameters and locals, whose scope is their own function or block,
+        // name the binding the field resolver read (#13753 review).
+        let binding = self
+            .written_binding(source, tree, expression)
+            .filter(|binding| binding.kind != RustTypedBindingKind::StaticOrConst)?;
+        binding
+            .declared_type
+            .and_then(|range| rust_node_at_range(tree, range))
+    }
+
     /// Whether `expression` is a plain identifier whose type is written at its
     /// declaration and that no later binder in its scope re-declares.
     /// `declared_receiver_type` also looks through borrows, dereferences, casts
@@ -23294,13 +25297,31 @@ impl RustReceiverTypeFacts {
         tree: &tree_sitter::Tree,
         expression: Node<'_>,
     ) -> bool {
-        let Some(name) = self.binding_name(source, expression) else {
-            return false;
-        };
+        self.written_binding(source, tree, expression).is_some()
+    }
+
+    /// The binding an identifier names, when its declaration writes a type and
+    /// no later binder re-declares the name in the binding's scope. This is the
+    /// single predicate behind [`Self::binding_has_written_type`] and
+    /// [`Self::annotated_receiver_type`], so a shadowing form covered here
+    /// cannot drift between the two (#13753 review).
+    fn written_binding(
+        &self,
+        source: &str,
+        tree: &tree_sitter::Tree,
+        expression: Node<'_>,
+    ) -> Option<RustReceiverBindingFact> {
+        let name = self.binding_name(source, expression)?;
         self.binding_at(name, expression.start_byte())
-            .is_some_and(|binding| {
+            .filter(|binding| {
                 binding.declared_type.is_some()
-                    && !rust_name_redeclared_after(source, tree, &binding, name)
+                    // A `#[cfg]`-gated declaration may be inactive, and a
+                    // same-named live binding then supplies the value; its
+                    // written type is not evidence (#13753 review).
+                    && !binding.cfg_gated
+                    && (binding.kind == RustTypedBindingKind::StaticOrConst
+                        || !rust_item_between(expression, binding))
+                    && !rust_name_redeclared_after(source, tree, binding, name)
             })
     }
 
@@ -24003,6 +26024,301 @@ fn rust_iteration_element_is_definitely_non_dropping(iterable: Node<'_>) -> bool
     iterable.kind() == "range_expression"
 }
 
+// Untyped literals are checked at their eventual typed operation or binding.
+// Arithmetic without a known type uses the range common to all integer types.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RustConstantDomain {
+    Literal,
+    Unknown,
+    Signed(u32),
+    Unsigned(u32),
+    Isize,
+    Usize,
+}
+
+fn rust_constant_domain(name: &str) -> Option<RustConstantDomain> {
+    use RustConstantDomain::*;
+    Some(match name {
+        "" => Literal,
+        "i8" => Signed(8),
+        "i16" => Signed(16),
+        "i32" => Signed(32),
+        "isize" => Isize,
+        "i64" => Signed(64),
+        "i128" => Signed(128),
+        "u8" => Unsigned(8),
+        "u16" => Unsigned(16),
+        "u32" => Unsigned(32),
+        "usize" => Usize,
+        "u64" => Unsigned(64),
+        "u128" => Unsigned(128),
+        _ => return None,
+    })
+}
+
+struct RustConstantEvaluator<'a, 'tree, 'targets> {
+    context: &'a LoweringContext<'tree, 'targets>,
+}
+
+impl<'tree> brokk_bifrost_semantic::analyzer::semantic::constant_eval::ConstantLanguage
+    for RustConstantEvaluator<'_, 'tree, '_>
+{
+    type Node = Node<'tree>;
+    type Domain = RustConstantDomain;
+
+    fn expression(
+        &mut self,
+        node: Self::Node,
+    ) -> Option<
+        brokk_bifrost_semantic::analyzer::semantic::constant_eval::Expression<
+            Self::Node,
+            Self::Domain,
+        >,
+    > {
+        use brokk_bifrost_semantic::analyzer::semantic::constant_eval::{
+            Binary as B, Expression as E, Unary as U, Value as V,
+        };
+        let source = self.context.source;
+        Some(match node.kind() {
+            "parenthesized_expression" | "boolean_literal" => {
+                E::Inner(first_named_child(node).or_else(|| node.child(0))?)
+            }
+            "true" => E::Value(V::Boolean(true)),
+            "false" => E::Value(V::Boolean(false)),
+            "integer_literal" => {
+                let (value, suffix) = rust_integer_literal_parts(source, node)?;
+                E::Value(V::Integer(
+                    i128::try_from(value).ok()?,
+                    rust_constant_domain(suffix)?,
+                ))
+            }
+            "unary_expression" => {
+                let op = match node.child(0)?.kind() {
+                    "-" => U::Minus,
+                    "!" => U::Not,
+                    _ => return None,
+                };
+                E::Unary(op, node.named_child(0)?)
+            }
+            "binary_expression" => {
+                let op = match node.child_by_field_name("operator")?.kind() {
+                    "+" => B::Add,
+                    "-" => B::Subtract,
+                    "*" => B::Multiply,
+                    "/" => B::Divide,
+                    "%" => B::Remainder,
+                    "&" => B::BitAnd,
+                    "|" => B::BitOr,
+                    "^" => B::BitXor,
+                    "==" => B::Equal,
+                    "!=" => B::NotEqual,
+                    "<" => B::Less,
+                    "<=" => B::LessEqual,
+                    ">" => B::Greater,
+                    ">=" => B::GreaterEqual,
+                    "&&" => B::And,
+                    "||" => B::Or,
+                    _ => return None,
+                };
+                E::Binary(
+                    op,
+                    node.child_by_field_name("left")?,
+                    node.child_by_field_name("right")?,
+                )
+            }
+            "identifier" => {
+                let name = node_text(source, node)?;
+                let name = name.strip_prefix("r#").unwrap_or(name);
+                let raw_name = format!("r#{name}");
+                if self
+                    .context
+                    .local_binding_at(&raw_name, node.start_byte())
+                    .is_some()
+                    || self.context.parameters.contains_key(raw_name.as_str())
+                    || self
+                        .context
+                        .captured_bindings
+                        .contains_key(raw_name.as_str())
+                {
+                    return None;
+                }
+                let (raw_item_name, opaque_block, _) = self
+                    .context
+                    .facts
+                    .constant_read_scope_hazards(node, &raw_name)?;
+                if let Some(binding) = self.context.local_binding_at(name, node.start_byte()) {
+                    if opaque_block {
+                        return None;
+                    }
+                    let name_node = self.context.source_root.named_descendant_for_byte_range(
+                        binding.declaration_start,
+                        binding.declaration_start + name.len(),
+                    )?;
+                    let declaration = name_node.parent()?;
+                    if declaration.kind() != "let_declaration"
+                        || brokk_bifrost_rust::syntax::outer_attributes_with_parent(
+                            declaration,
+                            declaration.parent(),
+                        )
+                        .next()
+                        .is_some()
+                        || declaration.child_by_field_name("pattern")?.id() != name_node.id()
+                        || named_children(declaration)
+                            .iter()
+                            .any(|n| n.kind() == "mutable_specifier")
+                        || declaration.child_by_field_name("alternative").is_some()
+                    {
+                        return None;
+                    }
+                    let init = declaration.child_by_field_name("value")?;
+                    match declaration.child_by_field_name("type") {
+                        None => E::DefaultBinding(init, RustConstantDomain::Unknown),
+                        Some(ty) if ty.kind() == "primitive_type" => {
+                            let (_, _, opaque_type_scope) = self
+                                .context
+                                .facts
+                                .constant_read_scope_hazards(name_node, &raw_name)?;
+                            if self.context.facts.primitive_names_shadowed || opaque_type_scope {
+                                return None;
+                            }
+                            match node_text(source, ty)? {
+                                "bool" => E::BooleanBinding(init, false),
+                                name => E::IntegerBinding(init, rust_constant_domain(name)?, false),
+                            }
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    if self.context.binding_value(node).is_some() {
+                        return None;
+                    }
+                    // Any enclosing const parameter can shadow the item name.
+                    let mut ancestor = Some(node);
+                    while let Some(owner) = ancestor {
+                        if owner.child_by_field_name("type_parameters").is_some_and(|parameters| {
+                            named_children(parameters).into_iter().any(|parameter| {
+                                parameter.kind() == "const_parameter"
+                                    && parameter.child_by_field_name("name")
+                                        .and_then(|name| node_text(source, name))
+                                        .is_some_and(|parameter_name| {
+                                            brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(parameter_name) == name
+                                        })
+                            })
+                        }) {
+                            return None;
+                        }
+                        ancestor = owner.parent();
+                    }
+                    if node_text(source, node)? != name || raw_item_name {
+                        return None;
+                    }
+                    let item = self.context.facts.locally_proven_value_item(
+                        self.context.source_root,
+                        node,
+                        name,
+                    )?;
+                    if item.kind() != "const_item" {
+                        return None;
+                    }
+                    let ty = item.child_by_field_name("type")?;
+                    if ty.kind() != "primitive_type" {
+                        return None;
+                    }
+                    let item_name = item.child_by_field_name("name")?;
+                    let (_, _, opaque_type_scope) = self
+                        .context
+                        .facts
+                        .constant_read_scope_hazards(item_name, &raw_name)?;
+                    if self.context.facts.primitive_names_shadowed || opaque_type_scope {
+                        return None;
+                    }
+                    let init = item.child_by_field_name("value")?;
+                    match node_text(source, ty)? {
+                        "bool" => E::BooleanBinding(init, true),
+                        name => E::IntegerBinding(init, rust_constant_domain(name)?, true),
+                    }
+                }
+            }
+            _ => return None,
+        })
+    }
+    fn binding_domain(&self, source: Self::Domain, target: Self::Domain) -> Option<Self::Domain> {
+        use RustConstantDomain::*;
+        (source == target || matches!(source, Literal | Unknown)).then_some(target)
+    }
+    fn default_domain(&self, source: Self::Domain, _: Self::Domain) -> Self::Domain {
+        source
+    }
+    fn binary_domain(&self, a: Self::Domain, b: Self::Domain) -> Option<Self::Domain> {
+        use RustConstantDomain::*;
+        match (a, b) {
+            (Literal | Unknown, Literal | Unknown) => Some(Unknown),
+            (Literal | Unknown, t) | (t, Literal | Unknown) => Some(t),
+            (a, b) if a == b => Some(a),
+            _ => None,
+        }
+    }
+    fn fits(&self, domain: Self::Domain, value: i128) -> bool {
+        use RustConstantDomain::*;
+        match domain {
+            Literal => true,
+            Unknown => (0..=127).contains(&value),
+            Isize => (i32::MIN as i128..=i32::MAX as i128).contains(&value),
+            Usize => (0..=u32::MAX as i128).contains(&value),
+            Signed(128) => true,
+            Signed(bits) => {
+                let limit = 1i128 << (bits - 1);
+                (-limit..limit).contains(&value)
+            }
+            Unsigned(128) => value >= 0,
+            Unsigned(bits) => (0..(1i128 << bits)).contains(&value),
+        }
+    }
+    fn divide(&self, domain: Self::Domain, a: i128, b: i128) -> Option<i128> {
+        if rust_signed_division_overflows(domain, a, b) {
+            return None;
+        }
+        a.checked_div(b)
+    }
+    fn remainder(&self, domain: Self::Domain, a: i128, b: i128) -> Option<i128> {
+        if rust_signed_division_overflows(domain, a, b) {
+            return None;
+        }
+        a.checked_rem(b)
+    }
+    fn complement(&self, _: Self::Domain, _: i128) -> Option<i128> {
+        None
+    }
+    fn shift(
+        &self,
+        _: brokk_bifrost_semantic::analyzer::semantic::constant_eval::Binary,
+        _: Self::Domain,
+        _: i128,
+        _: Self::Domain,
+        _: i128,
+        _: bool,
+    ) -> Option<i128> {
+        None
+    }
+}
+
+fn rust_signed_division_overflows(domain: RustConstantDomain, a: i128, b: i128) -> bool {
+    if b != -1 {
+        return false;
+    }
+    let bits = match domain {
+        RustConstantDomain::Signed(bits) => bits,
+        RustConstantDomain::Isize => 32,
+        _ => return false,
+    };
+    let min = if bits == 128 {
+        i128::MIN
+    } else {
+        -(1i128 << (bits - 1))
+    };
+    a == min
+}
+
 /// The outcome a literal branch condition fixes, when it is literal.
 ///
 /// `if true` and `if false` -- and the same wrapped in parentheses -- decide
@@ -24082,15 +26398,6 @@ fn rust_operation_can_abort(node: Node<'_>) -> bool {
                 _ => false,
             }
         }
-        "compound_assignment_expr" => {
-            node.child_by_field_name("operator")
-                .is_some_and(|operator| {
-                    matches!(
-                        operator.kind(),
-                        "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>="
-                    )
-                })
-        }
         // Indexing aborts on an out-of-range index, and a field projection
         // reaches its field through an autoderef chain whose `Deref`
         // implementation this adapter has not resolved and cannot rule out.
@@ -24124,6 +26431,1473 @@ fn rust_field_member_key(source: &str, field: Node<'_>) -> Option<String> {
     }
 }
 
+// Pointer-sized integers use the common 16-bit range when the target is unknown.
+fn recursion_exact_node<'tree>(
+    root: Node<'tree>,
+    start: usize,
+    end: usize,
+    kind: &str,
+    charge: &mut impl FnMut(usize) -> Result<(), SemanticProviderError>,
+) -> Result<Option<Node<'tree>>, SemanticProviderError> {
+    charge(1)?;
+    let Some(mut node) = root.descendant_for_byte_range(start, end) else {
+        return Ok(None);
+    };
+    if node.start_byte() != start || node.end_byte() != end {
+        return Ok(None);
+    }
+    loop {
+        charge(1)?;
+        if node.kind() == kind {
+            return Ok(Some(node));
+        }
+        let Some(parent) = node.parent() else {
+            return Ok(None);
+        };
+        if parent.start_byte() != start || parent.end_byte() != end {
+            return Ok(None);
+        }
+        node = parent;
+    }
+}
+
+fn rust_first_named_child_bounded<'tree, E>(
+    node: Node<'tree>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<Node<'tree>>, E> {
+    for child in brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node) {
+        charge(1)?;
+        if !is_comment_kind(child.kind()) && child.kind() != "attributes" {
+            return brokk_bifrost_rust::syntax::unwrap_attributes_bounded(child, charge).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn rust_peel_parentheses_bounded<'tree, E>(
+    mut node: Node<'tree>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Node<'tree>, E> {
+    loop {
+        node = brokk_bifrost_rust::syntax::unwrap_attributes_bounded(node, charge)?;
+        charge(1)?;
+        if node.kind() != "parenthesized_expression" {
+            return Ok(node);
+        }
+        let Some(inner) = rust_first_named_child_bounded(node, charge)? else {
+            return Ok(node);
+        };
+        node = inner;
+    }
+}
+
+fn recursion_matches_name(
+    candidate: &str,
+    names: &[&str],
+    charge: &mut impl FnMut(usize) -> Result<(), SemanticProviderError>,
+) -> Result<bool, SemanticProviderError> {
+    use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+    let candidate = strip_raw_identifier_prefix(candidate);
+    for name in names {
+        charge(1)?;
+        let name = strip_raw_identifier_prefix(name);
+        if candidate.len() != name.len() {
+            continue;
+        }
+        let mut equal = true;
+        for (left, right) in candidate.bytes().zip(name.bytes()) {
+            charge(1)?;
+            if left != right {
+                equal = false;
+                break;
+            }
+        }
+        if equal {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Certify only calls whose Rust syntax cannot invoke the selected owner.
+pub(super) fn self_recursion_call_exclusions(
+    rust: &super::RustAnalyzer,
+    prepared: &PreparedSyntaxTree,
+    expected_source: &str,
+    procedure: &crate::analyzer::semantic::ProcedureHandle,
+    reserve_certificates: &mut dyn FnMut(usize) -> bool,
+    admit_work: &mut dyn FnMut(usize) -> bool,
+    request: &mut SemanticRequest<'_>,
+) -> Result<
+    Option<brokk_bifrost_analysis::analyzer::languages::RecursionCallExclusions>,
+    SemanticProviderError,
+> {
+    use brokk_bifrost_analysis::analyzer::languages::RecursionCallExclusions;
+    use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+    use brokk_bifrost_rust::graph_support::RustSource;
+    if prepared.source() != expected_source {
+        return Ok(None);
+    }
+    let root = prepared.tree().root_node();
+    if root.has_error() {
+        return Ok(None);
+    }
+    let cancellation = request.cancellation;
+    let mut charge = |entries| {
+        if cancellation.is_cancelled() || cancellation.soft_deadline_passed() {
+            return Err(SemanticProviderError::internal(
+                "recursion exclusion cancelled",
+            ));
+        }
+        if !admit_work(entries) {
+            return Err(SemanticProviderError::internal(
+                "recursion exclusion work refused",
+            ));
+        }
+        let work = SemanticWork {
+            nested_entries: entries,
+            ..SemanticWork::default()
+        };
+        request.budget.charge_work(work);
+        Ok(())
+    };
+    let sem = procedure.semantics();
+    let span = sem.locator().anchor().span();
+    let Some(owner) = recursion_exact_node(
+        root,
+        span.start_byte() as usize,
+        span.end_byte() as usize,
+        "function_item",
+        &mut charge,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(body) = owner.child_by_field_name("body") else {
+        return Ok(None);
+    };
+    let Some(owner_name) = owner
+        .child_by_field_name("name")
+        .and_then(|node| node_text(expected_source, node))
+    else {
+        return Ok(None);
+    };
+    let owner_name = strip_raw_identifier_prefix(owner_name);
+    let is_method = owner.parent().is_some_and(|parent| {
+        parent.kind() == "declaration_list"
+            && parent
+                .parent()
+                .is_some_and(|item| matches!(item.kind(), "impl_item" | "trait_item"))
+    });
+    let scope = RustPlainScope::new_bounded(prepared, rust.lexical_caches(), &mut charge)?;
+    let mut excluded_flags = Vec::with_capacity(sem.call_sites().len());
+    let mut excluded_count = 0usize;
+    for call in sem.call_sites() {
+        charge(1)?;
+        excluded_flags.push(false);
+        let Some(mapping) = sem.source_mapping(call.source) else {
+            continue;
+        };
+        if mapping.kind != SourceMappingKind::Exact {
+            continue;
+        }
+        let span = mapping.locator.anchor().span();
+        let Some(call_node) = recursion_exact_node(
+            root,
+            span.start_byte() as usize,
+            span.end_byte() as usize,
+            "call_expression",
+            &mut charge,
+        )?
+        else {
+            continue;
+        };
+        let mut cursor = Some(call_node);
+        let mut in_body = false;
+        let mut opaque = false;
+        while let Some(node) = cursor {
+            charge(1)?;
+            if node.kind() == "macro_invocation" {
+                opaque = true;
+                break;
+            }
+            if node.id() == body.id() {
+                in_body = true;
+                break;
+            }
+            cursor = node.parent();
+        }
+        if opaque || !in_body {
+            continue;
+        }
+        let Some(function) = call_node.child_by_field_name("function") else {
+            continue;
+        };
+        let excluded = if function.kind() == "field_expression" {
+            let Some(member) = function.child_by_field_name("field") else {
+                continue;
+            };
+            if member.kind() != "field_identifier" {
+                continue;
+            }
+            let Some(name) = node_text(expected_source, member) else {
+                continue;
+            };
+            !is_method || !recursion_matches_name(name, &[owner_name], &mut charge)?
+        } else if function.kind() == "identifier" {
+            if scope
+                .local_binding_at_normalized(function, &mut charge)?
+                .is_some()
+            {
+                false
+            } else {
+                match scope.value_at(function, &mut charge)? {
+                    RustValueName::PreludeCallable | RustValueName::Constant => true,
+                    RustValueName::Callable(item) => {
+                        item.id() != owner.id()
+                            || item.start_byte() != owner.start_byte()
+                            || item.end_byte() != owner.end_byte()
+                    }
+                    _ => false,
+                }
+            }
+        } else {
+            false
+        };
+        if excluded {
+            *excluded_flags
+                .last_mut()
+                .expect("the current call has a flag") = true;
+            excluded_count += 1;
+        }
+    }
+    let bytes = brokk_bifrost_core::allocation_size::allocation_size(
+        excluded_count.saturating_mul(std::mem::size_of::<CallSiteId>()),
+    );
+    if !reserve_certificates(bytes) {
+        return Ok(None);
+    }
+    let mut nonself_calls = Vec::with_capacity(excluded_count);
+    for (call, excluded) in sem.call_sites().iter().zip(excluded_flags) {
+        charge(1)?;
+        if excluded {
+            nonself_calls.push(call.id);
+        }
+    }
+    let owner_name_node = owner.child_by_field_name("name").map(|node| node.id());
+    let mut pending = vec![owner];
+    while let Some(node) = pending.pop() {
+        charge(1)?;
+        // Body attributes may remove or transform any guard or call. Until
+        // configuration is modeled, do not certify a recursion bound there.
+        if node.start_byte() >= body.start_byte()
+            && node.end_byte() <= body.end_byte()
+            && matches!(
+                node.kind(),
+                "attribute_item" | "inner_attribute_item" | "attribute"
+            )
+        {
+            return Ok(Some(RecursionCallExclusions {
+                nonself_calls,
+                self_value_open: true,
+            }));
+        }
+        if matches!(
+            node.kind(),
+            "macro_invocation"
+                | "generic_pattern"
+                | "token_binding_pattern"
+                | "token_repetition_pattern"
+                | "token_tree_pattern"
+        ) {
+            return Ok(Some(RecursionCallExclusions {
+                nonself_calls,
+                self_value_open: true,
+            }));
+        }
+        let is_owner_name = if node.kind() == "identifier" && Some(node.id()) != owner_name_node {
+            match node_text(expected_source, node) {
+                Some(name) => recursion_matches_name(name, &[owner_name], &mut charge)?,
+                None => false,
+            }
+        } else {
+            false
+        };
+        if is_owner_name {
+            let parent = node.parent();
+            let path = parent
+                .filter(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "scoped_identifier" | "scoped_type_identifier"
+                    ) && parent.child_by_field_name("name") == Some(node)
+                })
+                .unwrap_or(node);
+            let direct_callee = path.parent().is_some_and(|call| {
+                call.kind() == "call_expression"
+                    && call.child_by_field_name("function") == Some(path)
+            });
+            if direct_callee {
+                let mut ancestor = path.parent().and_then(|call| call.parent());
+                while let Some(current) = ancestor {
+                    charge(1)?;
+                    if current.id() == body.id() {
+                        break;
+                    }
+                    if matches!(current.kind(), "closure_expression" | "function_item") {
+                        return Ok(Some(RecursionCallExclusions {
+                            nonself_calls,
+                            self_value_open: true,
+                        }));
+                    }
+                    ancestor = current.parent();
+                }
+            }
+            if !direct_callee {
+                if path.id() != node.id() {
+                    return Ok(Some(RecursionCallExclusions {
+                        nonself_calls,
+                        self_value_open: true,
+                    }));
+                }
+                if scope
+                    .local_binding_at_normalized(node, &mut charge)?
+                    .is_none()
+                {
+                    match scope.value_at(node, &mut charge)? {
+                        RustValueName::Callable(item)
+                            if item.id() == owner.id()
+                                && item.start_byte() == owner.start_byte()
+                                && item.end_byte() == owner.end_byte() =>
+                        {
+                            return Ok(Some(RecursionCallExclusions {
+                                nonself_calls,
+                                self_value_open: true,
+                            }));
+                        }
+                        RustValueName::Unknown | RustValueName::Import => {
+                            return Ok(Some(RecursionCallExclusions {
+                                nonself_calls,
+                                self_value_open: true,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            charge(1)?;
+            pending.push(child);
+        }
+    }
+    Ok(Some(RecursionCallExclusions {
+        nonself_calls,
+        self_value_open: false,
+    }))
+}
+
+/// Build request-local Rust syntax certificates for the shared recursion proof.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn self_recursion_syntax(
+    rust: &super::RustAnalyzer,
+    prepared: &PreparedSyntaxTree,
+    expected_source: &str,
+    procedure: &crate::analyzer::semantic::ProcedureHandle,
+    calls: &[CallSiteId],
+    reserve_certificates: &mut dyn FnMut(usize) -> bool,
+    admit_work: &mut dyn FnMut(usize) -> bool,
+    request: &mut SemanticRequest<'_>,
+) -> Result<
+    Option<brokk_bifrost_analysis::analyzer::languages::RecursionSyntaxFacts>,
+    SemanticProviderError,
+> {
+    use brokk_bifrost_analysis::analyzer::languages::{RecursionActual, RecursionSyntaxFacts};
+    use brokk_bifrost_rust::graph_support::RustSource;
+    if prepared.source() != expected_source {
+        return Ok(None);
+    }
+    let sem = procedure.semantics();
+    if !matches!(
+        sem.kind(),
+        ProcedureKind::Function | ProcedureKind::Method | ProcedureKind::LocalFunction
+    ) {
+        return Ok(None);
+    }
+    let cancellation = request.cancellation;
+    let mut charge = |entries| {
+        if cancellation.is_cancelled() || cancellation.soft_deadline_passed() {
+            return Err(SemanticProviderError::internal(
+                "recursion syntax cancelled",
+            ));
+        }
+        if !admit_work(entries) {
+            return Err(SemanticProviderError::internal(
+                "recursion syntax work refused",
+            ));
+        }
+        let work = SemanticWork {
+            nested_entries: entries,
+            ..SemanticWork::default()
+        };
+        request.budget.charge_work(work);
+        Ok(())
+    };
+    let source = prepared.source();
+    let root = prepared.tree().root_node();
+    if root.has_error() {
+        return Ok(None);
+    }
+    let span = sem.locator().anchor().span();
+    let Some(mut owner) =
+        root.descendant_for_byte_range(span.start_byte() as usize, span.end_byte() as usize)
+    else {
+        return Ok(None);
+    };
+    if owner.start_byte() != span.start_byte() as usize
+        || owner.end_byte() != span.end_byte() as usize
+    {
+        return Ok(None);
+    }
+    while owner.kind() != "function_item" {
+        charge(1)?;
+        let Some(parent) = owner.parent() else {
+            return Ok(None);
+        };
+        if parent.start_byte() != owner.start_byte() || parent.end_byte() != owner.end_byte() {
+            return Ok(None);
+        }
+        owner = parent;
+    }
+    let Some(body) = owner.child_by_field_name("body") else {
+        return Ok(None);
+    };
+    let scope = RustPlainScope::new_bounded(prepared, rust.lexical_caches(), &mut charge)?;
+    // Build the ordinal inventory once, before considering individual formals.
+    // A semantic parameter must fit a syntactic slot; this also bounds the
+    // scratch index by the already-reserved syntax tree size.
+    let parameter_limit = owner
+        .child_by_field_name("parameters")
+        .map_or(0, |parameters| parameters.named_child_count());
+    let mut parameter_values = HashMap::default();
+    let mut ordinary = 0usize;
+    let mut receiver = false;
+    for value in sem.values() {
+        charge(1)?;
+        match value.kind {
+            SemanticValueKind::Parameter {
+                ordinal,
+                ref multiplicity,
+                ..
+            } => {
+                if ordinary >= parameter_limit
+                    || *multiplicity != FormalMultiplicity::One
+                    || parameter_values.insert(ordinal, value.id).is_some()
+                {
+                    return Ok(None);
+                }
+                ordinary += 1;
+            }
+            SemanticValueKind::Receiver { .. } => receiver = true,
+            _ => {}
+        }
+    }
+    let Some(formals) = recursion_plain_formals(
+        procedure,
+        owner,
+        source,
+        &scope,
+        &parameter_values,
+        &mut charge,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut incomplete_formals = false;
+    let mut calls_gaps = 0usize;
+    for gap in sem.gaps() {
+        charge(1)?;
+        calls_gaps += usize::from(gap.capability == SemanticCapability::Calls);
+    }
+    let actual_count = calls.len().saturating_mul(formals.len());
+    let allocation = brokk_bifrost_core::allocation_size::allocation_size;
+    let certificate_bytes =
+        allocation(actual_count.saturating_mul(std::mem::size_of::<RecursionActual>()))
+            .saturating_add(allocation(
+                sem.guard_facts()
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(ValueId, ValueId)>()),
+            ))
+            .saturating_add(allocation(calls_gaps.saturating_mul(std::mem::size_of::<(
+                SemanticGapId,
+                brokk_bifrost_analysis::analyzer::languages::RecursionCallGap,
+            )>())));
+    if !reserve_certificates(certificate_bytes) {
+        return Ok(None);
+    }
+    let mut actuals = Vec::with_capacity(actual_count);
+    let mut formal_bindings = HashMap::default();
+    for formal in &formals {
+        charge(1)?;
+        let Some(mapping) = sem
+            .value(formal.value)
+            .and_then(|value| sem.source_mapping(value.source))
+        else {
+            return Ok(None);
+        };
+        let span = mapping.locator.anchor().span();
+        if formal_bindings
+            .insert(
+                (span.start_byte() as usize, span.end_byte() as usize),
+                formal.value,
+            )
+            .is_some()
+        {
+            return Ok(None);
+        }
+    }
+    charge(formals.len())?;
+    let mut candidates = vec![0u8; formals.len()];
+    for &id in calls {
+        charge(1)?;
+        let Some(call) = sem.call_site(id) else {
+            return Ok(None);
+        };
+        let Some(handle) = procedure.call_site_handle(id) else {
+            return Ok(None);
+        };
+        if receiver && handle.target_receiver_value(true).is_none() {
+            return Ok(None);
+        }
+        if handle.target_argument_index(receiver, ordinary) != Some(call.arguments.len()) {
+            return Ok(None);
+        }
+        let call_node = if let Some(mapping) = sem.source_mapping(call.source)
+            && mapping.kind == SourceMappingKind::Exact
+        {
+            let span = mapping.locator.anchor().span();
+            recursion_exact_node(
+                root,
+                span.start_byte() as usize,
+                span.end_byte() as usize,
+                "call_expression",
+                &mut charge,
+            )?
+        } else {
+            None
+        };
+        let mut syntax_arguments = Vec::new();
+        if let Some(arguments) = call_node.and_then(|node| node.child_by_field_name("arguments")) {
+            for argument in arguments.named_children(&mut arguments.walk()) {
+                charge(1)?;
+                if !is_meaningful_named_child(argument) {
+                    continue;
+                }
+                let argument =
+                    brokk_bifrost_rust::syntax::unwrap_attributes_bounded(argument, &mut charge)?;
+                if !is_compile_time_syntax(argument.kind()) {
+                    syntax_arguments.push(argument);
+                }
+            }
+        }
+        let syntax = RecursionActualSyntax {
+            procedure,
+            call_id: id,
+            formal_bindings: &formal_bindings,
+            root,
+            source,
+            receiver,
+            call_node,
+            arguments: &syntax_arguments,
+            scope: &scope,
+        };
+        for (index, formal) in formals.iter().enumerate() {
+            charge(1)?;
+            let increment = recursion_actual_increment(&syntax, formal, &mut charge)?;
+            use brokk_bifrost_analysis::analyzer::languages::RecursionIncrement;
+            match increment {
+                RecursionIncrement::Mismatch => candidates[index] = 1,
+                RecursionIncrement::Unavailable if candidates[index] == 0 => candidates[index] = 2,
+                _ => {}
+            }
+            actuals.push(RecursionActual {
+                call: id,
+                ordinal: formal.ordinal,
+                increment,
+            });
+        }
+    }
+    let mut advancing = Vec::new();
+    for (formal, candidate) in formals.into_iter().zip(candidates) {
+        charge(1)?;
+        match candidate {
+            0 => advancing.push(formal),
+            2 => incomplete_formals = true,
+            _ => {}
+        }
+    }
+    let ir_stable = recursion_formals_ir_stable(procedure, &advancing, &mut charge)?;
+    let mut eligible = Vec::new();
+    for (formal, stable) in advancing.into_iter().zip(ir_stable) {
+        charge(1)?;
+        if stable {
+            eligible.push(formal);
+        }
+    }
+    let lexical_stable =
+        recursion_formals_lexically_stable(procedure, body, root, source, &eligible, &mut charge)?;
+    let mut stable = Vec::new();
+    for (formal, is_stable) in eligible.into_iter().zip(lexical_stable) {
+        charge(1)?;
+        if is_stable {
+            stable.push(formal);
+        } else {
+            incomplete_formals = true;
+        }
+    }
+    let mut subjects = Vec::with_capacity(sem.guard_facts().len());
+    for fact in sem.guard_facts() {
+        charge(1)?;
+        let Some(subject) = fact.subject else {
+            continue;
+        };
+        let Some(value) = sem.value(subject) else {
+            continue;
+        };
+        let Some(mapping) = sem.source_mapping(value.source) else {
+            continue;
+        };
+        if mapping.kind != SourceMappingKind::Exact {
+            continue;
+        }
+        let span = mapping.locator.anchor().span();
+        let Some(node) =
+            root.descendant_for_byte_range(span.start_byte() as usize, span.end_byte() as usize)
+        else {
+            continue;
+        };
+        if node.start_byte() != span.start_byte() as usize
+            || node.end_byte() != span.end_byte() as usize
+        {
+            continue;
+        }
+        if let Some(formal) =
+            recursion_identifier_formal(procedure, node, &stable, &scope, &mut charge)?
+        {
+            subjects.push((subject, formal));
+        }
+    }
+    let gaps = recursion_call_gaps(procedure, owner, body, root, calls_gaps, &mut charge)?;
+    Ok(Some(RecursionSyntaxFacts {
+        incomplete_formals,
+        formals: stable,
+        subjects,
+        actuals,
+        gaps,
+    }))
+}
+
+/// Collect the syntactic portion of formal certificates. Writes, aliases and
+/// all actual/guard occurrences must still be checked by the caller.
+fn recursion_plain_formals<'tree>(
+    procedure: &crate::analyzer::semantic::ProcedureHandle,
+    owner: Node<'tree>,
+    source: &str,
+    scope: &RustPlainScope<'tree>,
+    parameter_values: &HashMap<u32, ValueId>,
+    charge: &mut impl FnMut(usize) -> Result<(), SemanticProviderError>,
+) -> Result<
+    Option<Vec<brokk_bifrost_analysis::analyzer::languages::RecursionFormal>>,
+    SemanticProviderError,
+> {
+    use brokk_bifrost_analysis::analyzer::languages::RecursionFormal;
+    let mut stopped = None;
+    let slots = {
+        let mut step = || match charge(1) {
+            Ok(()) => true,
+            Err(error) => {
+                stopped = Some(error);
+                false
+            }
+        };
+        brokk_bifrost_analysis::analyzer::lexical_definitions::rust_formal_parameter_slots_with_nodes_bounded(
+            owner, source, &mut step,
+        )
+    };
+    if let Some(error) = stopped {
+        return Err(error);
+    }
+    let Some((layout, nodes)) = slots else {
+        return Ok(None);
+    };
+    let sem = procedure.semantics();
+    let mut formals = Vec::new();
+    let mut ordinal = 0u32;
+    for (slot, parameter) in layout.slots.into_iter().zip(nodes) {
+        charge(1 + parameter.named_child_count())?;
+        if slot.receiver {
+            continue;
+        }
+        let current = ordinal;
+        let Some(next) = ordinal.checked_add(1) else {
+            return Ok(None);
+        };
+        ordinal = next;
+        if parameter.kind() != "parameter" {
+            return Ok(None);
+        }
+        let Some(pattern) = parameter.child_by_field_name("pattern") else {
+            return Ok(None);
+        };
+        if pattern.kind() != "identifier"
+            || (0..parameter.named_child_count())
+                .filter_map(|i| parameter.named_child(i))
+                .any(|node| node.kind() == "mutable_specifier")
+        {
+            continue;
+        }
+        let Some(ty) = parameter.child_by_field_name("type") else {
+            continue;
+        };
+        if ty.kind() != "primitive_type" || !scope.primitive_at(ty, charge)? {
+            continue;
+        }
+        let Some((signed, bits)) = node_text(source, ty).and_then(rust_integer_primitive_layout)
+        else {
+            continue;
+        };
+        let Some(value) = parameter_values.get(&current).and_then(|id| sem.value(*id)) else {
+            return Ok(None);
+        };
+        let Some(mapping) = sem.source_mapping(value.source) else {
+            return Ok(None);
+        };
+        let span = mapping.locator.anchor().span();
+        if mapping.kind != SourceMappingKind::Exact
+            || span.start_byte() as usize != parameter.start_byte()
+            || span.end_byte() as usize != parameter.end_byte()
+        {
+            return Ok(None);
+        }
+        formals.push(RecursionFormal {
+            value: value.id,
+            ordinal: current,
+            signed,
+            bits,
+        });
+    }
+    Ok(Some(formals))
+}
+
+/// Reject IR writes, invalidations, and stores to each candidate's place.
+/// The event stream and memory locations are each visited once for all candidates.
+fn recursion_formals_ir_stable(
+    procedure: &crate::analyzer::semantic::ProcedureHandle,
+    formals: &[brokk_bifrost_analysis::analyzer::languages::RecursionFormal],
+    charge: &mut impl FnMut(usize) -> Result<(), SemanticProviderError>,
+) -> Result<Vec<bool>, SemanticProviderError> {
+    use crate::analyzer::semantic::binding_initialization::{
+        binding_write_target, invalidated_binding,
+    };
+    let sem = procedure.semantics();
+    charge(formals.len())?;
+    let mut stable = vec![true; formals.len()];
+    if formals.is_empty() {
+        return Ok(stable);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    RECURSION_IR_STABILITY_SCANS.with(|count| count.set(count.get() + 1));
+    let mut by_value = HashMap::default();
+    for (index, formal) in formals.iter().enumerate() {
+        charge(1)?;
+        if sem.value(formal.value).is_none() {
+            stable[index] = false;
+        }
+        assert!(by_value.insert(formal.value, index).is_none());
+    }
+    let mut by_location = HashMap::default();
+    charge(formals.len())?;
+    let mut has_location = vec![false; formals.len()];
+    for location in sem.memory_locations() {
+        charge(1)?;
+        let binding = match location.kind {
+            MemoryLocationKind::LexicalCell { binding }
+            | MemoryLocationKind::Capture {
+                binding: Some(binding),
+                ..
+            } => binding,
+            _ => continue,
+        };
+        if let Some(&index) = by_value.get(&binding) {
+            assert!(
+                !has_location[index],
+                "one semantic binding cannot own multiple locations"
+            );
+            has_location[index] = true;
+            by_location.insert(location.id, index);
+        }
+    }
+    for point in sem.points() {
+        charge(1)?;
+        for event in point.events.iter() {
+            charge(1)?;
+            for value in [
+                binding_write_target(&event.effect),
+                invalidated_binding(&event.effect),
+            ] {
+                charge(1)?;
+                if let Some(&index) = value.and_then(|value| by_value.get(&value)) {
+                    let initial = point.id == sem.entry_point()
+                        && sem
+                            .value(formals[index].value)
+                            .is_some_and(|value| event.source == value.source);
+                    if !initial {
+                        stable[index] = false;
+                    }
+                }
+            }
+            if let SemanticEffect::MemoryStore { location, .. } = event.effect
+                && let Some(&index) = by_location.get(&location)
+            {
+                let initial = point.id == sem.entry_point()
+                    && sem
+                        .value(formals[index].value)
+                        .is_some_and(|value| event.source == value.source);
+                if !initial {
+                    stable[index] = false;
+                }
+            }
+        }
+    }
+    Ok(stable)
+}
+
+/// Mark each formal mentioned by an ambiguous borrow, capture, or shadow.
+fn recursion_mark_unstable_name(
+    candidate: &str,
+    names: &HashMap<&str, Vec<usize>>,
+    stable: &mut [bool],
+    charge: &mut impl FnMut(usize) -> Result<(), SemanticProviderError>,
+) -> Result<(), SemanticProviderError> {
+    let candidate =
+        brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(candidate);
+    charge(1 + candidate.len())?;
+    if let Some(indexes) = names.get(candidate) {
+        for &index in indexes {
+            charge(1)?;
+            stable[index] = false;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static RECURSION_STABILITY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECURSION_IR_STABILITY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_recursion_stability_scans_for_test() {
+    RECURSION_STABILITY_SCANS.with(|count| count.set(0));
+    RECURSION_IR_STABILITY_SCANS.with(|count| count.set(0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn recursion_stability_scans_for_test() -> (usize, usize) {
+    (
+        RECURSION_IR_STABILITY_SCANS.with(|count| count.get()),
+        RECURSION_STABILITY_SCANS.with(|count| count.get()),
+    )
+}
+
+/// Check lexical aliases and shadows for all surviving formals in one body walk.
+fn recursion_formals_lexically_stable<'tree>(
+    procedure: &crate::analyzer::semantic::ProcedureHandle,
+    body: Node<'tree>,
+    root: Node<'tree>,
+    source: &str,
+    formals: &[brokk_bifrost_analysis::analyzer::languages::RecursionFormal],
+    charge: &mut impl FnMut(usize) -> Result<(), SemanticProviderError>,
+) -> Result<Vec<bool>, SemanticProviderError> {
+    let sem = procedure.semantics();
+    charge(formals.len())?;
+    let mut stable = vec![true; formals.len()];
+    if formals.is_empty() {
+        return Ok(stable);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    RECURSION_STABILITY_SCANS.with(|count| count.set(count.get() + 1));
+    let mut names: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (index, formal) in formals.iter().enumerate() {
+        charge(1)?;
+        let mapping = sem
+            .value(formal.value)
+            .and_then(|value| sem.source_mapping(value.source));
+        let parameter = if let Some(mapping) = mapping {
+            let span = mapping.locator.anchor().span();
+            recursion_exact_node(
+                root,
+                span.start_byte() as usize,
+                span.end_byte() as usize,
+                "parameter",
+                charge,
+            )?
+        } else {
+            None
+        };
+        let name = parameter
+            .and_then(|parameter| parameter.child_by_field_name("pattern"))
+            .and_then(|node| node_text(source, node));
+        if let Some(name) = name {
+            let name = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(name);
+            charge(1 + name.len())?;
+            names.entry(name).or_default().push(index);
+        } else {
+            stable[index] = false;
+        }
+    }
+    let mut stack = vec![(body, false, false)];
+    while let Some((node, in_borrow, in_closure)) = stack.pop() {
+        charge(1)?;
+        if matches!(node.kind(), "macro_invocation" | "unsafe_block") {
+            charge(stable.len())?;
+            stable.fill(false);
+            return Ok(stable);
+        }
+        let in_borrow = in_borrow || node.kind() == "reference_expression";
+        let in_closure = in_closure || node.kind() == "closure_expression";
+        if (in_borrow || in_closure)
+            && node.kind() == "identifier"
+            && let Some(name) = node_text(source, node)
+        {
+            recursion_mark_unstable_name(name, &names, &mut stable, charge)?;
+        }
+        let mut ref_initializer = None;
+        if matches!(
+            node.kind(),
+            "let_declaration" | "let_condition" | "for_expression" | "match_arm"
+        ) && let Some(pattern) = node.child_by_field_name("pattern")
+        {
+            for binding in
+                brokk_bifrost_rust::lexical_scope::rust_pattern_binding_identifiers_bounded(
+                    pattern, charge,
+                )?
+            {
+                charge(1)?;
+                if let Some(name) = node_text(source, binding) {
+                    recursion_mark_unstable_name(name, &names, &mut stable, charge)?;
+                }
+            }
+            let mut pending = vec![pattern];
+            let mut by_ref = false;
+            while let Some(part) = pending.pop() {
+                charge(1)?;
+                if matches!(part.kind(), "ref_pattern" | "reference_pattern") {
+                    by_ref = true;
+                    break;
+                }
+                let mut cursor = part.walk();
+                for child in part.named_children(&mut cursor) {
+                    charge(1)?;
+                    pending.push(child);
+                }
+            }
+            if by_ref {
+                if node.kind() == "match_arm" {
+                    let mut parent = node.parent();
+                    while let Some(current) = parent {
+                        charge(1)?;
+                        if current.kind() == "match_expression" {
+                            let Some(value) = current.child_by_field_name("value") else {
+                                charge(stable.len())?;
+                                stable.fill(false);
+                                return Ok(stable);
+                            };
+                            let mut values = vec![value];
+                            while let Some(value) = values.pop() {
+                                charge(1)?;
+                                if value.kind() == "identifier"
+                                    && let Some(name) = node_text(source, value)
+                                {
+                                    recursion_mark_unstable_name(
+                                        name,
+                                        &names,
+                                        &mut stable,
+                                        charge,
+                                    )?;
+                                }
+                                let mut cursor = value.walk();
+                                for child in value.named_children(&mut cursor) {
+                                    charge(1)?;
+                                    values.push(child);
+                                }
+                            }
+                            break;
+                        }
+                        if current.id() == body.id() {
+                            charge(stable.len())?;
+                            stable.fill(false);
+                            return Ok(stable);
+                        }
+                        parent = current.parent();
+                    }
+                } else {
+                    ref_initializer = node.child_by_field_name("value").map(|value| value.id());
+                    if ref_initializer.is_none() {
+                        charge(stable.len())?;
+                        stable.fill(false);
+                        return Ok(stable);
+                    }
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            charge(1)?;
+            stack.push((
+                child,
+                in_borrow || ref_initializer == Some(child.id()),
+                in_closure,
+            ));
+        }
+    }
+    Ok(stable)
+}
+
+/// Classify Calls gaps by exact AST anchor and typed cause. Dispatch gaps
+/// remain conditional on the shared inventory's complete resolution.
+fn recursion_call_gaps(
+    procedure: &crate::analyzer::semantic::ProcedureHandle,
+    owner: Node<'_>,
+    body: Node<'_>,
+    root: Node<'_>,
+    calls_gaps: usize,
+    charge: &mut impl FnMut(usize) -> Result<(), SemanticProviderError>,
+) -> Result<
+    Vec<(
+        SemanticGapId,
+        brokk_bifrost_analysis::analyzer::languages::RecursionCallGap,
+    )>,
+    SemanticProviderError,
+> {
+    use brokk_bifrost_analysis::analyzer::languages::RecursionCallGap::{
+        Implicit, RefinedCall, Unavailable,
+    };
+    let sem = procedure.semantics();
+    let mut ancestor = owner.parent();
+    let mut trait_owner = false;
+    while let Some(node) = ancestor {
+        charge(1)?;
+        if node.kind() == "trait_item"
+            || (node.kind() == "impl_item" && node.child_by_field_name("trait").is_some())
+        {
+            trait_owner = true;
+            break;
+        }
+        if node.kind() == "impl_item" {
+            break;
+        }
+        ancestor = node.parent();
+    }
+    let mut outside = owner.parent();
+    while let Some(node) = outside {
+        charge(1)?;
+        if node.kind() == "macro_invocation" {
+            let mut gaps = Vec::with_capacity(calls_gaps);
+            for gap in sem.gaps() {
+                charge(1)?;
+                if gap.capability == SemanticCapability::Calls {
+                    gaps.push((gap.id, Unavailable));
+                }
+            }
+            return Ok(gaps);
+        }
+        outside = node.parent();
+    }
+    let mut result = Vec::with_capacity(calls_gaps);
+    for gap in sem.gaps() {
+        charge(1)?;
+        if gap.capability != SemanticCapability::Calls {
+            continue;
+        }
+        let mut stopped = None;
+        let mut step = || match charge(1) {
+            Ok(()) => true,
+            Err(error) => {
+                stopped = Some(error);
+                false
+            }
+        };
+        let mut classify = || -> Option<_> {
+            if !step() {
+                return None;
+            }
+            if trait_owner {
+                return None;
+            }
+            let point = sem.point(gap.point)?;
+            if point.source != gap.source {
+                return None;
+            }
+            let mapping = sem.source_mapping(gap.source)?;
+            let point_mapping = sem.source_mapping(point.source)?;
+            if mapping.kind != SourceMappingKind::Exact
+                || point_mapping.kind != SourceMappingKind::Exact
+            {
+                return None;
+            }
+            let span = mapping.locator.anchor().span();
+            let point_span = point_mapping.locator.anchor().span();
+            if span.start_byte() != point_span.start_byte()
+                || span.end_byte() != point_span.end_byte()
+            {
+                return None;
+            }
+            let mut node = root
+                .descendant_for_byte_range(span.start_byte() as usize, span.end_byte() as usize)?;
+            if node.start_byte() != span.start_byte() as usize
+                || node.end_byte() != span.end_byte() as usize
+            {
+                return None;
+            }
+            let mut cursor = Some(node);
+            let mut within_body = false;
+            while let Some(current) = cursor {
+                if !step() {
+                    return None;
+                }
+                if current.kind() == "macro_invocation" || current.kind() == "try_block" {
+                    return None;
+                }
+                if current.id() == body.id()
+                    || (current.id() == owner.id() && gap.is_implicit_drop_omission())
+                {
+                    within_body = true;
+                    break;
+                }
+                cursor = current.parent();
+            }
+            if !within_body {
+                return None;
+            }
+            // Typed Drop can be anchored on a function or call expression;
+            // its cause is independent of any target-refinement gap there.
+            if gap.is_implicit_drop_omission() {
+                return Some(Implicit);
+            }
+            while let Some(parent) = node.parent() {
+                if !step() {
+                    return None;
+                }
+                if implicit_runtime_call_reason(node.kind()).is_some()
+                    || matches!(node.kind(), "for_expression" | "await_expression")
+                {
+                    break;
+                }
+                if parent.start_byte() != node.start_byte() || parent.end_byte() != node.end_byte()
+                {
+                    break;
+                }
+                if parent.kind() == "call_expression" {
+                    node = parent;
+                    break;
+                }
+                node = parent;
+            }
+            if node.kind() == "call_expression" {
+                let SemanticGapSubject::CallSite(id) = gap.subject else {
+                    return None;
+                };
+                let call_mapping = sem.source_mapping(sem.call_site(id)?.source)?;
+                let call_span = call_mapping.locator.anchor().span();
+                if call_mapping.kind != SourceMappingKind::Exact
+                    || call_span.start_byte() != span.start_byte()
+                    || call_span.end_byte() != span.end_byte()
+                {
+                    return None;
+                }
+                return (crate::analyzer::semantic::workspace_oracle::call_target_refinement_call(
+                    sem, gap,
+                ) == Some(id))
+                .then_some(RefinedCall(id));
+            }
+            if gap.discharge == SemanticGapDischarge::DataDependency {
+                return None;
+            }
+            if implicit_runtime_call_reason(node.kind()).is_some()
+                || matches!(node.kind(), "for_expression" | "await_expression")
+            {
+                return Some(Implicit);
+            }
+            None
+        };
+        let classification = classify().unwrap_or(Unavailable);
+        if let Some(error) = stopped {
+            return Err(error);
+        }
+        result.push((gap.id, classification));
+    }
+    Ok(result)
+}
+
+/// Resolve an exact identifier occurrence to one of the selected formals.
+fn recursion_identifier_formal<'tree>(
+    procedure: &crate::analyzer::semantic::ProcedureHandle,
+    identifier: Node<'tree>,
+    formals: &[brokk_bifrost_analysis::analyzer::languages::RecursionFormal],
+    scope: &RustPlainScope<'tree>,
+    charge: &mut impl FnMut(usize) -> Result<(), SemanticProviderError>,
+) -> Result<Option<crate::analyzer::semantic::ValueId>, SemanticProviderError> {
+    if identifier.kind() != "identifier" {
+        return Ok(None);
+    }
+    let Some(binding) = scope.local_binding_at_normalized(identifier, charge)? else {
+        return Ok(None);
+    };
+    let sem = procedure.semantics();
+    let mut matched = None;
+    for formal in formals {
+        charge(1)?;
+        let matches = sem
+            .value(formal.value)
+            .and_then(|value| sem.source_mapping(value.source))
+            .is_some_and(|mapping| {
+                let span = mapping.locator.anchor().span();
+                mapping.kind == SourceMappingKind::Exact
+                    && span.start_byte() as usize == binding.start_byte()
+                    && span.end_byte() as usize == binding.end_byte()
+            });
+        if matches && matched.replace(formal.value).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(matched)
+}
+
+struct RecursionActualSyntax<'a, 'tree> {
+    procedure: &'a crate::analyzer::semantic::ProcedureHandle,
+    call_id: CallSiteId,
+    formal_bindings: &'a HashMap<(usize, usize), ValueId>,
+    root: Node<'tree>,
+    source: &'a str,
+    receiver: bool,
+    call_node: Option<Node<'tree>>,
+    arguments: &'a [Node<'tree>],
+    scope: &'a RustPlainScope<'tree>,
+}
+
+/// Check one actual's exact syntax and lexical parameter identity.
+fn recursion_actual_increment(
+    syntax: &RecursionActualSyntax<'_, '_>,
+    formal: &brokk_bifrost_analysis::analyzer::languages::RecursionFormal,
+    charge: &mut impl FnMut(usize) -> Result<(), SemanticProviderError>,
+) -> Result<brokk_bifrost_analysis::analyzer::languages::RecursionIncrement, SemanticProviderError>
+{
+    use brokk_bifrost_analysis::analyzer::languages::RecursionIncrement::{
+        Mismatch, Positive, Unavailable,
+    };
+    let sem = syntax.procedure.semantics();
+    let Some(call) = sem.call_site(syntax.call_id) else {
+        return Ok(Unavailable);
+    };
+    let Some(handle) = syntax.procedure.call_site_handle(syntax.call_id) else {
+        return Ok(Unavailable);
+    };
+    if syntax.receiver && handle.target_receiver_value(true).is_none() {
+        return Ok(Unavailable);
+    }
+    let Some(index) = handle.target_argument_index(syntax.receiver, formal.ordinal as usize) else {
+        return Ok(Unavailable);
+    };
+    let Some(argument) = call.arguments.get(index) else {
+        return Ok(Mismatch);
+    };
+    if !matches!(
+        &argument.expansion,
+        CallArgumentExpansion::Direct(
+            ArgumentDomain::Positional | ArgumentDomain::PositionalOrKeyword
+        )
+    ) || argument.keyword.is_some()
+    {
+        return Ok(Unavailable);
+    }
+    let Some(value) = sem.value(argument.value) else {
+        return Ok(Unavailable);
+    };
+    let Some(mapping) = sem.source_mapping(value.source) else {
+        return Ok(Unavailable);
+    };
+    if mapping.kind != SourceMappingKind::Exact || syntax.call_node.is_none() {
+        return Ok(Unavailable);
+    }
+    let span = mapping.locator.anchor().span();
+    let Some(actual) = syntax.arguments.get(index).copied() else {
+        return Ok(Unavailable);
+    };
+    if actual.start_byte() != span.start_byte() as usize
+        || actual.end_byte() != span.end_byte() as usize
+    {
+        return Ok(Unavailable);
+    }
+    let actual = rust_peel_parentheses_bounded(actual, charge)?;
+    if actual.kind() != "binary_expression" {
+        return Ok(Mismatch);
+    }
+    if actual
+        .child_by_field_name("operator")
+        .is_none_or(|operator| operator.kind() != "+")
+    {
+        return Ok(Mismatch);
+    }
+    let Some(left) = actual.child_by_field_name("left") else {
+        return Ok(Unavailable);
+    };
+    let Some(right) = actual.child_by_field_name("right") else {
+        return Ok(Unavailable);
+    };
+    let left = rust_peel_parentheses_bounded(left, charge)?;
+    if left.kind() != "identifier" {
+        return Ok(Mismatch);
+    }
+    let Some(binding) = syntax.scope.local_binding_at_normalized(left, charge)? else {
+        return Ok(Unavailable);
+    };
+    match syntax
+        .formal_bindings
+        .get(&(binding.start_byte(), binding.end_byte()))
+    {
+        Some(value) if *value == formal.value => {}
+        Some(_) => return Ok(Mismatch),
+        None => return Ok(Unavailable),
+    }
+    let right = rust_peel_parentheses_bounded(right, charge)?;
+    let Some((increment, suffix)) =
+        rust_integer_literal_parts_bounded(syntax.source, right, charge)?
+    else {
+        return Ok(Mismatch);
+    };
+    if increment == 0 {
+        return Ok(Mismatch);
+    }
+    let Some(formal_value) = sem.value(formal.value) else {
+        return Ok(Unavailable);
+    };
+    let Some(formal_mapping) = sem.source_mapping(formal_value.source) else {
+        return Ok(Unavailable);
+    };
+    let formal_span = formal_mapping.locator.anchor().span();
+    let Some(parameter) = recursion_exact_node(
+        syntax.root,
+        formal_span.start_byte() as usize,
+        formal_span.end_byte() as usize,
+        "parameter",
+        charge,
+    )?
+    else {
+        return Ok(Unavailable);
+    };
+    let Some(ty) = parameter
+        .child_by_field_name("type")
+        .and_then(|node| node_text(syntax.source, node))
+    else {
+        return Ok(Unavailable);
+    };
+    if !suffix.is_empty() && suffix != ty {
+        return Ok(Mismatch);
+    }
+    let limit = if formal.signed {
+        formal.bits - 1
+    } else {
+        formal.bits
+    };
+    if limit < 128 && increment >= (1u128 << limit) {
+        // Pointer-sized integers may be wider than their guaranteed minimum.
+        return Ok(if matches!(ty, "usize" | "isize") {
+            Unavailable
+        } else {
+            Mismatch
+        });
+    }
+    Ok(Positive(increment))
+}
+
+fn rust_integer_primitive_layout(name: &str) -> Option<(bool, u32)> {
+    Some(match name {
+        "u8" => (false, 8),
+        "u16" | "usize" => (false, 16),
+        "u32" => (false, 32),
+        "u64" => (false, 64),
+        "u128" => (false, 128),
+        "i8" => (true, 8),
+        "i16" | "isize" => (true, 16),
+        "i32" => (true, 32),
+        "i64" => (true, 64),
+        "i128" => (true, 128),
+        _ => return None,
+    })
+}
+
+fn rust_typed_integer_const<E>(
+    source: &str,
+    item: Node<'_>,
+    ty: Node<'_>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<SemanticValueKind>, E> {
+    charge(1)?;
+    let Some(name) = node_text(source, ty) else {
+        return Ok(None);
+    };
+    let Some((signed, width)) = rust_integer_primitive_layout(name) else {
+        return Ok(None);
+    };
+    let Some(value) = item.child_by_field_name("value") else {
+        return Ok(None);
+    };
+    let value_node = rust_peel_parentheses_bounded(value, charge)?;
+    let (negative, literal) = if value_node.kind() == "unary_expression"
+        && value_node.child(0).is_some_and(|op| op.kind() == "-")
+    {
+        let Some(operand) = rust_first_named_child_bounded(value_node, charge)? else {
+            return Ok(None);
+        };
+        (true, rust_peel_parentheses_bounded(operand, charge)?)
+    } else {
+        (false, value_node)
+    };
+    let Some((magnitude, suffix)) = rust_integer_literal_parts_bounded(source, literal, charge)?
+    else {
+        return Ok(None);
+    };
+    if !suffix.is_empty() && suffix != name {
+        return Ok(None);
+    }
+    if !signed {
+        if negative || (width < 128 && magnitude >= (1u128 << width)) {
+            return Ok(None);
+        }
+        return Ok(Some(SemanticValueKind::UnsignedInteger(magnitude)));
+    }
+    let limit = 1u128 << (width - 1);
+    if negative {
+        if magnitude > limit {
+            return Ok(None);
+        }
+        let value = if magnitude == (1u128 << 127) {
+            i128::MIN
+        } else {
+            -(magnitude as i128)
+        };
+        Ok(Some(SemanticValueKind::SignedInteger(value)))
+    } else {
+        if magnitude >= limit {
+            return Ok(None);
+        }
+        Ok(Some(SemanticValueKind::SignedInteger(magnitude as i128)))
+    }
+}
+
 fn rust_integer_constant_value(source: &str, node: Node<'_>) -> Option<u128> {
     let mut cursor = unwrap_attributes(node);
     loop {
@@ -24143,10 +27917,21 @@ pub(crate) fn rust_integer_literal_parts<'source>(
     source: &'source str,
     node: Node<'_>,
 ) -> Option<(u128, &'source str)> {
+    rust_integer_literal_parts_bounded(source, node, &mut |_| Ok::<_, std::convert::Infallible>(()))
+        .expect("an unbounded literal scan cannot stop")
+}
+
+fn rust_integer_literal_parts_bounded<'source, E>(
+    source: &'source str,
+    node: Node<'_>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<(u128, &'source str)>, E> {
     if node.kind() != "integer_literal" {
-        return None;
+        return Ok(None);
     }
-    let text = node_text(source, node)?;
+    let Some(text) = node_text(source, node) else {
+        return Ok(None);
+    };
     let bytes = text.as_bytes();
     let (radix, start) = if bytes.starts_with(b"0b") {
         (2, 2)
@@ -24161,6 +27946,7 @@ pub(crate) fn rust_integer_literal_parts<'source>(
     let mut digits = 0;
     let mut value = 0u128;
     while let Some(byte) = bytes.get(offset).copied() {
+        charge(1)?;
         if byte == b'_' {
             offset += 1;
             continue;
@@ -24168,16 +27954,22 @@ pub(crate) fn rust_integer_literal_parts<'source>(
         let Some(digit) = char::from(byte).to_digit(radix) else {
             break;
         };
-        value = value
-            .checked_mul(u128::from(radix))?
-            .checked_add(u128::from(digit))?;
+        let Some(next) = value
+            .checked_mul(u128::from(radix))
+            .and_then(|value| value.checked_add(u128::from(digit)))
+        else {
+            return Ok(None);
+        };
+        value = next;
         digits += 1;
         offset += 1;
     }
     if digits == 0 {
-        return None;
+        return Ok(None);
     }
-    let suffix = text.get(offset..)?;
+    let Some(suffix) = text.get(offset..) else {
+        return Ok(None);
+    };
     if !matches!(
         suffix,
         "" | "u8"
@@ -24193,9 +27985,9 @@ pub(crate) fn rust_integer_literal_parts<'source>(
             | "isize"
             | "usize"
     ) {
-        return None;
+        return Ok(None);
     }
-    Some((value, suffix))
+    Ok(Some((value, suffix)))
 }
 
 /// The runtime initializer expression(s) represented by a Rust array
@@ -24211,7 +28003,7 @@ fn rust_array_initializer_elements(node: Node<'_>) -> Vec<Node<'_>> {
         .collect()
 }
 
-fn runtime_expression_children(node: Node<'_>) -> Vec<Node<'_>> {
+pub(super) fn runtime_expression_children(node: Node<'_>) -> Vec<Node<'_>> {
     let node = unwrap_attributes(node);
     match node.kind() {
         "binary_expression" | "assignment_expression" | "compound_assignment_expr" => [
@@ -24302,6 +28094,47 @@ fn block_tail_expression(block: Node<'_>) -> Option<Node<'_>> {
     } else {
         is_rust_expression(tail.kind()).then_some(tail)
     }
+}
+
+/// Whether `expression` is the value of its block's semicolonless tail
+/// expression statement. Uses the same classifier block-result lowering uses.
+fn expression_is_block_tail(expression: Node<'_>) -> bool {
+    let Some(statement) = expression
+        .parent()
+        .filter(|statement| statement.kind() == "expression_statement")
+    else {
+        return false;
+    };
+    // A semicolon means this statement is not the block's tail. A following
+    // meaningful sibling does too, but comments and attributes are not
+    // siblings the shared classifier counts; skipping them keeps the
+    // precheck O(1) amortized while agreeing with block_tail_expression.
+    if direct_child_kind(statement, ";") {
+        return false;
+    }
+    let mut sibling = statement.next_named_sibling();
+    while let Some(next) = sibling {
+        if !tail_ignorable_sibling(next) {
+            return false;
+        }
+        sibling = next.next_named_sibling();
+    }
+    let Some(block) = statement.parent().filter(|parent| parent.kind() == "block") else {
+        return false;
+    };
+    let answer = block_tail_expression(block).is_some_and(|tail| tail.id() == expression.id());
+    // The precheck just concluded this is the block's last meaningful
+    // statement, so the shared classifier must agree. This catches a
+    // precheck/classifier drift before it can plan a tail temporary.
+    debug_assert!(
+        !first_named_child(statement).is_some_and(|first| first.id() == expression.id()) || answer,
+        "the O(1) block-tail precheck must agree with block_tail_expression"
+    );
+    answer
+}
+
+fn tail_ignorable_sibling(node: Node<'_>) -> bool {
+    node.is_extra() || is_comment_kind(node.kind()) || node.kind() == "attributes"
 }
 
 fn rust_block_last(block: Node<'_>) -> Option<Node<'_>> {
@@ -24554,37 +28387,7 @@ fn rust_transparent_value_leaf(mut node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-/// The operands whose own lowering produces a value when a short-circuit
-/// expression is lowered through `LoweringContext::condition`.
-///
-/// `condition` splits `&&`, `||`, parentheses, and `!` into their operands
-/// without lowering the compound node itself, so a compound node never gets a
-/// producer. Only the leaf operands do, so the boolean the expression
-/// produces derives from the leaves. #11491.
-fn short_circuit_value_operands(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut leaves = Vec::new();
-    let mut pending: Vec<_> = runtime_expression_children(node)
-        .into_iter()
-        .rev()
-        .collect();
-    while let Some(operand) = pending.pop() {
-        match (operand.kind(), rust_boolean_operator(operand)) {
-            ("binary_expression", Some(_)) => {
-                pending.extend(runtime_expression_children(operand).into_iter().rev());
-            }
-            ("parenthesized_expression", _) => pending.extend(first_named_child(operand)),
-            ("unary_expression", _)
-                if operand
-                    .child(0)
-                    .is_some_and(|operator| operator.kind() == "!") =>
-            {
-                pending.extend(operand.named_child(0));
-            }
-            _ => leaves.push(operand),
-        }
-    }
-    leaves
-}
+const RUST_BOOLEAN_OPERATOR_RESULT: &str = "rust.boolean_operator_result";
 
 fn rust_boolean_operator(node: Node<'_>) -> Option<&'static str> {
     brokk_bifrost_core::analyzer::structural::adapter_helpers::short_circuit_operator(node)
@@ -24775,7 +28578,7 @@ fn implicit_runtime_call_reason(kind: &str) -> Option<&'static str> {
     }
 }
 
-fn is_runtime_leaf(kind: &str) -> bool {
+pub(super) fn is_runtime_leaf(kind: &str) -> bool {
     kind.ends_with("_literal")
         || matches!(
             kind,
@@ -24817,16 +28620,19 @@ fn is_compile_time_syntax(kind: &str) -> bool {
 
 fn meaningful_named_children<'tree>(node: Node<'tree>) -> impl Iterator<Item = Node<'tree>> {
     brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node)
-        .filter(|child| !is_comment_kind(child.kind()))
-        .filter(|child| child.kind() != "attributes")
+        .filter(|child| is_meaningful_named_child(*child))
         .map(unwrap_attributes)
+}
+
+fn is_meaningful_named_child(node: Node<'_>) -> bool {
+    !is_comment_kind(node.kind()) && node.kind() != "attributes"
 }
 
 pub(crate) fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
     meaningful_named_children(node).collect()
 }
 
-fn first_named_child(node: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn first_named_child(node: Node<'_>) -> Option<Node<'_>> {
     meaningful_named_children(node).next()
 }
 
@@ -24856,6 +28662,32 @@ mod semantic_lowering_tests {
     use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxSource;
 
     use brokk_bifrost_core::text_utils::compute_line_starts;
+
+    #[test]
+    fn named_integer_constant_scanner_charges_and_can_stop() {
+        let source = format!("const LIMIT: usize = 1{}usize;", "_".repeat(2048));
+        let prepared = prepare_fixture(&source);
+        let root = prepared.tree().root_node();
+        let item = root.named_child(0).expect("constant item");
+        let ty = item.child_by_field_name("type").expect("constant type");
+        let mut visits = 0usize;
+        let stopped = rust_typed_integer_const(&source, item, ty, &mut |amount| {
+            visits += amount;
+            if visits > 32 { Err("stopped") } else { Ok(()) }
+        });
+        assert_eq!(stopped, Err("stopped"));
+        let mut visits = 0usize;
+        let result = rust_typed_integer_const(&source, item, ty, &mut |amount| {
+            visits += amount;
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(result, Some(SemanticValueKind::UnsignedInteger(1)));
+        assert!(
+            visits > 2048,
+            "the long literal must be visited and charged"
+        );
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -24914,12 +28746,10 @@ mod semantic_lowering_tests {
             }
         }
         assert_eq!(alternatives, 4);
-        use brokk_bifrost_semantic::analyzer::semantic::service::{
-            retained_artifact_base_bytes, semantic_artifact_retained_bytes,
-        };
+        use brokk_bifrost_semantic::analyzer::semantic::service::semantic_artifact_retained_bytes;
         assert!(
             semantic_artifact_retained_bytes(&artifact)
-                >= retained_artifact_base_bytes(&artifact) + alternate_retained
+                >= artifact.base_retained_bytes() + alternate_retained
         );
     }
 
@@ -25024,7 +28854,6 @@ fn macro_closure() { let _ = matches!(|| helper(), _); }
             compute_line_starts(source),
             LanguageDialect::Standard(Language::Rust),
             PreparedSourceOrigin::Disk,
-            None,
         )
     }
 
@@ -25931,6 +29760,1106 @@ fn subject() { let _callback = opaque!(|| 1); }"#,
 
     use brokk_bifrost_test_macros::hardwon;
 
+    // These tests inspect source strings; the analyzed Rust is never executed.
+    fn issue_16488_field_is_known(source: &str) -> bool {
+        let prepared = prepare_fixture(source);
+        rust_file_facts(&prepared)
+            .struct_fields
+            .get(&(Box::from("App"), Box::from("controller")))
+            .is_some_and(Option::is_some)
+    }
+
+    fn issue_16488_assert_lock_receiver_anchor(source: &str) {
+        let parts = lower_fixture(source);
+        let part = parts
+            .iter()
+            .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+            .expect("method f");
+        let receiver = part
+            .call_sites
+            .iter()
+            .find_map(|call| call.receiver)
+            .expect("lock receiver");
+        let location = part
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .find_map(|event| match event.effect {
+                SemanticEffect::MemoryLoad {
+                    kind: MemoryAccessKind::Field,
+                    location,
+                    result,
+                } if result == receiver => Some(location),
+                _ => None,
+            })
+            .expect("lock receiver is a field load");
+        let location = part
+            .memory_locations
+            .iter()
+            .find(|row| row.id == location)
+            .unwrap();
+        let MemoryLocationKind::Field { member, .. } = &location.kind else {
+            panic!("field location")
+        };
+        assert_eq!(member.path().as_path().to_str(), Some("capture.rs"));
+        assert_eq!(
+            member.anchor().span().start_byte() as usize,
+            source.find("controller").unwrap()
+        );
+    }
+
+    #[test]
+    #[hardwon("#16488: a test function in the child module preserves the outer receiver")]
+    fn issue_16488_test_function_keeps_outer_receiver_anchor() {
+        let source = "use std::sync::Mutex; struct App { controller: Mutex<u32> } impl App { fn f(&self) { self.controller.lock(); } } #[cfg(test)] mod tests { use super::*; #[test] fn t() {} }";
+        issue_16488_assert_lock_receiver_anchor(source);
+        let tokio = "use std::sync::Mutex; struct App { controller: Mutex<u32> } impl App { fn f(&self) { self.controller.lock(); } } #[cfg(test)] mod tests { use super::*; #[tokio::test] async fn t() {} }";
+        issue_16488_assert_lock_receiver_anchor(tokio);
+    }
+
+    #[test]
+    #[hardwon("#16488: ordinary attributed items and test functions preserve the outer receiver")]
+    fn issue_16488_real_shape_keeps_outer_receiver_anchor() {
+        let source = "use std::sync::Mutex; #[derive(Debug, Clone)] struct Other; #[inline] fn helper() {} struct App { controller: Mutex<u32> } impl App { fn f(&self) { self.controller.lock(); } } #[cfg(test)] mod tests { use super::*; #[test] fn a() {} #[test] fn b() { let _ = 1; } }";
+        issue_16488_assert_lock_receiver_anchor(source);
+    }
+
+    #[test]
+    #[hardwon("#16488: empty attributed child glob preserves the outer receiver")]
+    fn issue_16488_empty_test_module_keeps_outer_receiver_anchor() {
+        let source = "use std::sync::Mutex; struct App { controller: Mutex<u32> } impl App { fn f(&self) { self.controller.lock(); } } #[cfg(test)] mod tests { use super::*; }";
+        issue_16488_assert_lock_receiver_anchor(source);
+    }
+
+    #[test]
+    #[hardwon("#16488: an attributed function cannot replace an authored sibling field")]
+    fn issue_16488_macro_open_local_glob_keeps_authored_field() {
+        for (attribute, child) in [
+            ("#[my_attr]", "#[cfg(test)] mod tests { use super::*; }"),
+            ("#[my_attr]", "mod tests { use super::*; }"),
+            ("#[my_attr]", "#[cfg(test)] mod tests {}"),
+            ("", "#[cfg(test)] mod tests { use super::*; }"),
+        ] {
+            let source = format!(
+                "use std::sync::Mutex; {attribute} fn helper() {{}} struct App {{ controller: Mutex<u32> }} impl App {{ fn f(&self) {{ self.controller.lock(); }} }} {child}"
+            );
+            issue_16488_assert_lock_receiver_anchor(&source);
+        }
+        assert!(!issue_16488_field_is_known(
+            "struct App { controller: u32 } mod m { use super::App; #[my_attr] fn helper() {} } mod n { use super::m::*; }"
+        ));
+        assert!(!issue_16488_field_is_known(
+            "struct App { controller: u32 } mod m { #[my_attr] fn helper() {} } mod n { use super::m::*; }"
+        ));
+        assert!(!issue_16488_field_is_known(
+            "struct App { controller: u32 } mod m { fn helper() { #[derive(Custom)] struct Other; } } mod n { use super::m::*; }"
+        ));
+    }
+
+    #[test]
+    #[hardwon("#16488: nested glob blocks retain their own foreign import hazards")]
+    fn issue_16488_nested_glob_block_keeps_foreign_hazard() {
+        let source = "mod m { pub struct App { controller: u32 } #[my_attr] fn helper() {} } fn f() { { use dep::*; let _: App; } use crate::m::*; }";
+        assert!(!issue_16488_field_is_known(source));
+        let outer_foreign = "mod m { pub struct App { controller: u32 } #[my_attr] fn helper() {} } fn f() { use dep::*; { use crate::m::*; let _: App; } }";
+        assert!(!issue_16488_field_is_known(outer_foreign));
+        let local_only = "mod m { pub struct App { controller: u32 } #[my_attr] fn helper() {} } fn f() { use crate::m::*; { use crate::m::*; let _: App; } }";
+        assert!(issue_16488_field_is_known(local_only));
+    }
+
+    #[test]
+    #[hardwon("#16488: propagating nested glob hazards visits each block once")]
+    fn issue_16488_nested_glob_hazards_are_linear() {
+        let depth = 20_000;
+        let source = format!(
+            "struct App {{ controller: u32 }} fn f() {{ use dep::*; {}{} }}",
+            "{ let _: App; ".repeat(depth),
+            "}".repeat(depth)
+        );
+        assert!(!issue_16488_field_is_known(&source));
+    }
+
+    #[test]
+    #[hardwon("#16488: a value-only import cannot close a type glob target")]
+    fn issue_16488_value_import_does_not_close_type_glob() {
+        let source = "struct App { controller: u32 } mod helpers { pub fn App() {} } mod m { #[my_attr] fn helper() {} pub use crate::helpers::App; } mod n { use super::m::*; }";
+        assert!(!issue_16488_field_is_known(source));
+        let importing_scope = "struct App { controller: u32 } mod helpers { pub fn App() {} } mod m { #[my_attr] fn helper() {} } mod n { use crate::helpers::App; use super::m::*; }";
+        assert!(!issue_16488_field_is_known(importing_scope));
+    }
+
+    #[test]
+    #[hardwon("#16488: a macro-open glob stays open through a re-export chain")]
+    fn issue_16488_macro_open_glob_reexport_chain_is_unknown() {
+        let source = "struct App { controller: u32 } mod generated { #[my_attr] fn f() {} } mod facade { pub use crate::generated::*; } mod c { use crate::facade::*; fn r(a: &App) { a.controller; } }";
+        assert!(!issue_16488_field_is_known(source));
+    }
+
+    #[test]
+    #[hardwon("#16488: duplicate authored owners stay uncertain through glob re-exports")]
+    fn issue_16488_authored_duplicate_in_glob_reexport_chain_is_unknown() {
+        let source = "struct App { controller: u32 } mod generated { #[my_attr] fn f() {} } mod facade { pub struct App { controller: u32 } pub use crate::generated::*; } mod c { use crate::facade::*; fn r(a: &App) { a.controller; } }";
+        assert!(!issue_16488_field_is_known(source));
+    }
+
+    #[test]
+    #[hardwon("#16488: explicit re-exports from a macro-open target stay uncertain")]
+    fn issue_16488_macro_open_explicit_reexport_chain_is_unknown() {
+        let source = "struct App { controller: u32 } mod generated { #[my_attr] fn f() {} } mod facade { pub use crate::generated::App; } mod c { use crate::facade::*; fn r(a: &App) { a.controller; } }";
+        assert!(!issue_16488_field_is_known(source));
+    }
+
+    #[test]
+    #[hardwon("#16488: closed local globs do not shadow standard derive attributes")]
+    fn issue_16488_closed_local_globs_keep_derived_fields() {
+        let source = include_str!("../../../tests/fixtures/field-access/rust-generated/lib.rs");
+        let prepared = prepare_fixture(source);
+        let facts = rust_file_facts(&prepared);
+        for owner in ["Derived", "ConditionalDerived", "Inert"] {
+            assert!(
+                facts
+                    .struct_fields
+                    .get(&(owner.into(), "f".into()))
+                    .is_some_and(Option::is_some),
+                "{owner}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#16488: expanding attributes affect only their item or module subtree")]
+    fn issue_16488_expanding_attributes_keep_unrelated_struct_fields() {
+        for source in [
+            "#[my_attr] struct App { controller: u32 } struct Other { other: u32 }",
+            "#[serde(tag = \"x\")] struct App { controller: u32 } struct Other { other: u32 }",
+            "#[my_attr] mod m { struct App { controller: u32 } } struct Other { other: u32 }",
+            "mod m { #![my_attr] struct App { controller: u32 } } struct Other { other: u32 }",
+        ] {
+            let prepared = prepare_fixture(source);
+            let facts = rust_file_facts(&prepared);
+            assert!(
+                !facts
+                    .struct_fields
+                    .get(&("App".into(), "controller".into()))
+                    .is_some_and(Option::is_some),
+                "{source}"
+            );
+            assert!(
+                facts
+                    .struct_fields
+                    .get(&("Other".into(), "other".into()))
+                    .is_some_and(Option::is_some),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#16488: attributed method bodies are analyzed as written")]
+    fn issue_16488_attributed_method_body_keeps_field() {
+        let source = "use std::sync::Mutex; struct App { controller: Mutex<u32> } impl App { #[my_attr] fn f(&self) { self.controller.lock(); } }";
+        issue_16488_assert_lock_receiver_anchor(source);
+    }
+
+    #[test]
+    #[hardwon("#16488: carried file-fact ancestry matches structured Rust parents")]
+    fn issue_16488_carried_ancestry_matches_structural_helpers() {
+        let source = "#[cfg(test)] #[allow(dead_code)] mod outer { #[allow(dead_code)] mod inner { use super::*; } #[allow(dead_code)] struct S { #[allow(dead_code)] x: u32 } fn f(#[allow(unused)] value: u32) { let _ = (#[allow(unused)] value, 2); match value { #[cfg(test)] 0 => 1, _ => 2 }; } }";
+        let prepared = prepare_fixture(source);
+        let root = prepared.tree().root_node();
+        let mut stack = vec![RustFileFactsFrame {
+            raw: root,
+            attribute_group: None,
+            parent: None,
+            grandparent: None,
+            module_owner: root.id(),
+            block: None,
+            parent_conditional: false,
+            parent_rewritten_module: false,
+        }];
+        while let Some(frame) = stack.pop() {
+            let node = unwrap_attributes(frame.raw);
+            assert_eq!(
+                frame.parent,
+                brokk_bifrost_rust::syntax::parent_outside_attributes(node),
+                "{}",
+                node.kind()
+            );
+            assert_eq!(
+                frame.module_owner,
+                rust_module_owner_id(node),
+                "{}",
+                node.kind()
+            );
+            assert_eq!(
+                frame
+                    .attributes()
+                    .into_iter()
+                    .map(|node| node.id())
+                    .collect::<Vec<_>>(),
+                outer_attributes(node)
+                    .map(|node| node.id())
+                    .collect::<Vec<_>>(),
+                "{}",
+                node.kind()
+            );
+            frame.push_children(&mut stack, false, false);
+        }
+    }
+
+    #[test]
+    #[hardwon("#16488: an attributed child glob must retain foreign uncertainty")]
+    fn issue_16488_attributed_foreign_glob_is_unknown() {
+        let source = "struct App { controller: u32 } mod tests { #[cfg(test)] use other::*; }";
+        assert!(
+            !issue_16488_field_is_known(source),
+            "an attributed foreign glob can introduce another App"
+        );
+    }
+
+    #[test]
+    #[hardwon("#16488: an attributed item macro opens its module's glob exports")]
+    fn issue_16488_attributed_macro_opens_glob_target() {
+        let source = "struct App { controller: u32 } mod m { #[cfg(test)] make!(); } mod n { use super::m::*; }";
+        assert!(
+            !issue_16488_field_is_known(source),
+            "an attributed item macro can introduce another App"
+        );
+    }
+
+    #[test]
+    #[hardwon("#16488: derives preserve their source struct's field anchor")]
+    fn issue_16488_derives_preserve_field_anchor() {
+        for (decoration, field_attr, field_type, body, suffix) in [
+            (
+                "#[derive(Debug)]",
+                "",
+                "Mutex<u32>",
+                "self.controller.lock();",
+                "",
+            ),
+            (
+                "#[derive(Clone, serde::Serialize)]",
+                "#[serde(skip)]",
+                "u32",
+                "let _ = self.controller;",
+                "",
+            ),
+            (
+                "#[cfg_attr(test, derive(Debug))]",
+                "",
+                "Mutex<u32>",
+                "self.controller.lock();",
+                "",
+            ),
+            (
+                "#[cfg_attr(test, derive(Custom))]",
+                "",
+                "Mutex<u32>",
+                "self.controller.lock();",
+                "",
+            ),
+            (
+                "#[derive(Debug)]",
+                "",
+                "Mutex<u32>",
+                "self.controller.lock();",
+                "#[cfg(test)] mod tests { use super::*; }",
+            ),
+        ] {
+            let source = format!(
+                "use std::sync::Mutex; {decoration} struct App {{ {field_attr} controller: {field_type} }} impl App {{ fn f(&self) {{ {body} }} }} {suffix}"
+            );
+            let parts = lower_fixture(&source);
+            let part = parts
+                .iter()
+                .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let member = part
+                .memory_locations
+                .iter()
+                .find_map(|location| match &location.kind {
+                    MemoryLocationKind::Field { member, .. } => Some(member),
+                    _ => None,
+                })
+                .expect("field load");
+            assert_eq!(
+                member.path().as_path().to_str(),
+                Some("capture.rs"),
+                "{decoration}"
+            );
+            assert_eq!(
+                member.anchor().span().start_byte() as usize,
+                source.find("controller").unwrap(),
+                "{decoration}"
+            );
+        }
+        assert!(!issue_16488_field_is_known(
+            "#[my_attr] #[derive(Debug)] struct App { controller: u32 }"
+        ));
+        assert!(!issue_16488_field_is_known(
+            "#[cfg_attr(test, derive(Debug), my_attr)] struct App { controller: u32 }"
+        ));
+        assert!(issue_16488_field_is_known(
+            "#[derive(Debug)] struct App { controller: u32 } #[cfg(test)] mod tests { use super::*; }"
+        ));
+        for source in [
+            "#[derive(Debug)] #[my_attr] struct App { controller: u32 }",
+            "#[my_attr] #[derive(Debug)] struct App { controller: u32 }",
+            "#[cfg_attr(test, my_attr)] struct App { controller: u32 }",
+            "use m::derive; #[derive(Debug)] struct App { controller: u32 }",
+            "#[serde(tag = \"x\")] #[derive(Custom)] struct App { controller: u32 }",
+        ] {
+            assert!(!issue_16488_field_is_known(source), "{source}");
+            let fixture =
+                format!("{source} impl App {{ fn f(&self) {{ let _ = self.controller; }} }}");
+            let parts = lower_fixture(&fixture);
+            let part = parts
+                .iter()
+                .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            assert!(!part.memory_locations.iter().any(|location| matches!(
+                &location.kind,
+                MemoryLocationKind::Field { member, .. }
+                    if member.path().as_path().to_str() == Some("capture.rs")
+                        && member.anchor().span().start_byte() as usize == fixture.find("controller").unwrap()
+            )), "{source}");
+        }
+        for source in [
+            "use m::Debug; #[derive(Debug)] struct App { controller: u32 } #[cfg(test)] mod tests { use super::*; }",
+            "#[derive(Custom)] struct App { controller: u32 } #[cfg(test)] mod tests { use super::*; }",
+        ] {
+            assert!(issue_16488_field_is_known(source), "{source}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#16488: crate macro imports shadow derives without hiding unrelated fields")]
+    fn issue_16488_macro_use_shadows_child_module_derive() {
+        assert!(issue_16488_field_is_known(
+            "#[macro_use] extern crate evil; struct App { controller: u32 }"
+        ));
+        assert!(issue_16488_field_is_known(
+            "#[cfg_attr(test, macro_use)] extern crate evil; struct App { controller: u32 }"
+        ));
+        assert!(!issue_16488_field_is_known(
+            "#[macro_use] extern crate evil; mod m { #[derive(Debug)] struct App { controller: u32 } #[cfg(test)] mod tests { use super::*; } }"
+        ));
+        assert!(!issue_16488_field_is_known(
+            "#[cfg_attr(test, macro_use)] extern crate evil; mod m { #[derive(Debug)] struct App { controller: u32 } }"
+        ));
+        assert!(!issue_16488_field_is_known(
+            "fn f() { use evil::derive; #[derive(Debug)] struct App { controller: u32 } }"
+        ));
+    }
+
+    #[test]
+    #[hardwon("#16488: raw derive paths keep a child glob target open")]
+    fn issue_16488_raw_derive_keeps_glob_target_open() {
+        let source = "mod m { #[derive(Debug)] #[r#derive(Custom)] struct App { controller: u32 } #[cfg(test)] mod tests { use super::*; } }";
+        assert!(issue_16488_field_is_known(source));
+        let missing = "struct App { controller: u32 } mod m { #[derive(Debug)] #[r#derive(Custom)] struct Other; } mod n { use super::m::*; }";
+        assert!(!issue_16488_field_is_known(missing));
+    }
+
+    #[test]
+    #[hardwon("#16488: attributed item macros keep value scope names open")]
+    fn issue_16488_attributed_macro_statement_opens_value_scope() {
+        for (source, known) in [
+            (
+                "fn helper() {} fn f() { #[cfg(test)] make!(); helper(); }",
+                false,
+            ),
+            ("fn helper() {} fn f() { helper(); }", true),
+        ] {
+            let prepared = prepare_fixture(source);
+            let root = prepared.tree().root_node();
+            let mut stack = vec![root];
+            let mut read = None;
+            while let Some(node) = stack.pop() {
+                stack.extend(named_children(node));
+                if node.kind() == "identifier"
+                    && node.start_byte() == source.rfind("helper").unwrap()
+                {
+                    read = Some(node);
+                }
+            }
+            let facts = rust_file_facts(&prepared);
+            assert_eq!(
+                facts
+                    .locally_proven_value_item(root, read.unwrap(), "helper")
+                    .is_some(),
+                known,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#16488: item macro statements leave attributed child glob targets open")]
+    fn issue_16488_macro_statement_opens_glob_target() {
+        for source in [
+            "struct App { controller: u32 } make!(); #[cfg(test)] mod tests { use super::*; }",
+            "struct App { controller: u32 } #[cfg(test)] make!(); #[cfg(test)] mod tests { use super::*; }",
+            "struct App { controller: u32 } make! {} #[cfg(test)] mod tests { use super::*; }",
+        ] {
+            assert!(issue_16488_field_is_known(source), "{source}");
+        }
+        assert!(!issue_16488_field_is_known(
+            "struct App { controller: u32 } mod m { make!(); } #[cfg(test)] mod tests { use super::m::*; }"
+        ));
+    }
+
+    #[test]
+    #[hardwon("#16488: same-name structs with disjoint fields cannot share field identity")]
+    fn issue_16488_distinct_same_name_structs_are_unknown() {
+        let source = "struct App { controller: u32 } mod tests { struct App { other: u32 } }";
+        assert!(
+            !issue_16488_field_is_known(source),
+            "distinct same-name owners cannot share a field declaration"
+        );
+    }
+
+    #[test]
+    #[hardwon("#16488: a generic type parameter can shadow a struct's field owner")]
+    fn issue_16488_generic_owner_is_unknown() {
+        let source = "struct App { controller: u32 } fn f<App>(a: App) { a.controller; }";
+        let parts = lower_fixture(source);
+        let part = parts
+            .iter()
+            .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        let member = part
+            .memory_locations
+            .iter()
+            .find_map(|location| match &location.kind {
+                MemoryLocationKind::Field { member, .. } => Some(member),
+                _ => None,
+            })
+            .expect("field access lowers");
+        assert_ne!(
+            member.path().as_path().to_str(),
+            Some("capture.rs"),
+            "generic App cannot resolve to the struct field"
+        );
+    }
+
+    #[test]
+    #[hardwon("#16488: attributed module ancestry preserves the real field receiver")]
+    fn issue_16488_local_globs_preserve_receiver_anchor() {
+        let prefix = "use std::sync::Mutex; struct App { controller: Mutex<u32> } impl App { fn f(&self) { self.controller.lock(); } } ";
+        for suffix in [
+            "#[cfg(test)] mod tests { use super::*; }",
+            "mod tests { use super::*; }",
+            "#[cfg(test)] mod tests {}",
+            "#[allow(dead_code)] mod tests { use super::*; }",
+            "#[allow(dead_code)] #[cfg(test)] mod tests { use super::*; }",
+            "#[cfg_attr(test, allow(dead_code))] mod tests { use super::*; }",
+            "#[cfg(test)] mod outer { #[allow(dead_code)] mod inner { use super::*; use super::super::*; } }",
+            "",
+        ] {
+            let source = format!("{prefix}{suffix}");
+            let parts = lower_fixture(&source);
+            let part = parts
+                .iter()
+                .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let receiver = part
+                .call_sites
+                .iter()
+                .find_map(|call| call.receiver)
+                .expect("method receiver");
+            let location = part
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .find_map(|event| match event.effect {
+                    SemanticEffect::MemoryLoad {
+                        kind: MemoryAccessKind::Field,
+                        location,
+                        result,
+                    } if result == receiver => Some(location),
+                    _ => None,
+                })
+                .expect("receiver is a field load");
+            let location = part
+                .memory_locations
+                .iter()
+                .find(|row| row.id == location)
+                .unwrap();
+            let MemoryLocationKind::Field { member, .. } = &location.kind else {
+                panic!("field location")
+            };
+            assert_eq!(
+                member.path().as_path().to_str(),
+                Some("capture.rs"),
+                "{suffix}"
+            );
+            assert_eq!(
+                member.anchor().span().start_byte() as usize,
+                source.find("controller").unwrap(),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#16488: foreign globs and conditional explicit bindings remain uncertain")]
+    fn issue_16488_foreign_glob_and_conditional_names_are_unknown() {
+        for suffix in [
+            "#[cfg(test)] mod tests { use other::*; }",
+            "#[cfg(test)] mod tests { #[cfg(test)] use other::*; }",
+            "mod tests { #[cfg(test)] use other::*; }",
+            "mod tests { #[cfg(test)] use local::App; use other::*; }",
+            "#[cfg(test)] mod tests { #[cfg(test)] use other::Thing as App; }",
+            "#[cfg(test)] mod tests { use other::App; }",
+            "#[cfg(test)] mod child { struct Other; } mod other { use super::child::*; }",
+        ] {
+            let source = format!("struct App {{ controller: u32 }} {suffix}");
+            assert!(!issue_16488_field_is_known(&source), "{suffix}");
+        }
+        for source in [
+            "#[cfg(test)] struct App { controller: u32 }",
+            "#[r#cfg(test)] struct App { controller: u32 }",
+            "#[cfg_attr(x, cfg(y))] struct App { controller: u32 }",
+            "#[cfg_attr(test, my_attr)] struct App { controller: u32 }",
+        ] {
+            assert!(!issue_16488_field_is_known(source), "{source}");
+        }
+        assert!(issue_16488_field_is_known(
+            "#[cfg_attr(test, allow(dead_code))] struct App { controller: u32 }"
+        ));
+    }
+
+    #[test]
+    #[hardwon("#16488: inner scope attributes constrain enclosed field owners")]
+    fn issue_16488_inner_scope_attributes_constrain_fields() {
+        for source in [
+            "mod m { #![cfg(test)] pub struct App { pub controller: u32 } }",
+            "#![cfg(test)] struct App { controller: u32 }",
+            "fn f() { #![cfg(test)] struct App { controller: u32 } }",
+            "#![cfg_attr(test, my_attr)] struct App { controller: u32 }",
+        ] {
+            assert!(!issue_16488_field_is_known(source), "{source}");
+        }
+        for source in [
+            "mod m { #![allow(dead_code)] struct App { controller: u32 } }",
+            "#![allow(dead_code)] struct App { controller: u32 }",
+            "mod m { #![my_attr] } struct App { controller: u32 }",
+        ] {
+            assert!(issue_16488_field_is_known(source), "{source}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#16488: attributed extern and macro items do not rewrite sibling structs")]
+    fn issue_16488_expanding_additional_item_kinds_are_scoped() {
+        for suffix in [
+            "#[my_attr] extern crate dep;",
+            "fn other() { #[my_attr] extern crate dep; }",
+            "#[my_attr] extern \"C\" { fn other(); }",
+            "#[my_attr] macro_rules! other { () => {}; }",
+            "#[my_attr] other!();",
+            "fn other() { #[my_attr] item!(); }",
+        ] {
+            let source = format!("struct App {{ controller: u32 }} {suffix}");
+            assert!(issue_16488_field_is_known(&source), "{suffix}");
+        }
+        assert!(issue_16488_field_is_known(
+            "struct App { controller: u32 } #[allow(unused)] extern crate dep;"
+        ));
+        assert!(!issue_16488_field_is_known(
+            "struct App { controller: u32 } mod m { #[my_attr] extern crate dep; } mod n { use super::m::*; }"
+        ));
+    }
+
+    #[test]
+    #[hardwon("#16488: nested raw cfg must not certify a conditional struct")]
+    fn issue_16488_nested_raw_cfg_is_unknown() {
+        let source = "#[cfg_attr(test, r#cfg(feature = \"x\"))] struct App { controller: u32 }";
+        let prepared = prepare_fixture(source);
+        let item = named_children(prepared.tree().root_node())
+            .into_iter()
+            .find(|node| node.kind() == "struct_item")
+            .expect("struct item");
+        assert!(brokk_bifrost_rust::rust_attributes_have_cfg(
+            outer_attributes(item),
+            source
+        ));
+        assert!(!issue_16488_field_is_known(source));
+    }
+
+    #[test]
+    #[hardwon("#16488: expanding attributes do not rewrite sibling structs")]
+    fn issue_16488_expanding_attributes_are_scoped() {
+        for suffix in [
+            "#[cfg_attr(test, my_attr)] mod tests { use super::*; }",
+            "#[my_attr] mod tests {}",
+            "#[my_attr] struct Other;",
+            "#[my_attr] fn other() {}",
+            "#[my_attr] impl Other {}",
+            "#[my_attr] const VALUE: u32 = 1;",
+            "#[my_attr] static VALUE: u32 = 1;",
+            "fn other() { #[my_attr] struct Other; }",
+        ] {
+            let source = format!("struct App {{ controller: u32 }} {suffix}");
+            assert!(issue_16488_field_is_known(&source), "{suffix}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#16488: raw identifier and cfg-gated owner collisions are uncertain")]
+    fn issue_16488_raw_and_conditional_owner_collisions() {
+        for suffix in [
+            "mod other { struct r#App { other: u32 } }",
+            "#[cfg(test)] mod other { #[cfg(test)] struct App { other: u32 } }",
+            "mod other { struct App { controller: u64 } }",
+            "fn other<r#App>(value: r#App) {}",
+        ] {
+            let source = format!("struct App {{ controller: u32 }} {suffix}");
+            assert!(!issue_16488_field_is_known(&source), "{suffix}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#16488: cfg-gated root names cannot become unconditional inventory")]
+    fn issue_16488_conditional_root_bindings_remain_unproven() {
+        let source = "#[cfg(test)] use std::sync::Mutex; #[cfg(test)] fn build() -> u32 { 1 } const NUM: u32 = 1; #[cfg(test)] const NUM: u32 = 2;";
+        let prepared = prepare_fixture(source);
+        let facts = rust_file_facts(&prepared);
+        assert!(!facts.use_bindings.contains_key("Mutex"));
+        assert!(!facts.receiver_use_bindings.contains_key("Mutex"));
+        assert!(
+            facts
+                .function_return_types
+                .get("build")
+                .copied()
+                .flatten()
+                .is_none()
+        );
+        assert!(facts.nested_item_names.contains("NUM"));
+    }
+
+    #[test]
+    #[hardwon("#16488: a macro definition alone does not open a module's item surface")]
+    fn issue_16488_attributed_macro_definition_does_not_introduce_types() {
+        let source = "struct App { controller: u32 } mod m { #[macro_export] macro_rules! make { () => {}; } } mod n { use super::m::*; }";
+        assert!(issue_16488_field_is_known(source));
+    }
+
+    #[test]
+    #[hardwon("#16488: attributes on a method or impl do not hide its self type")]
+    fn issue_16488_attributed_method_and_impl_keep_self_type() {
+        for source in [
+            "struct App { controller: u32 } impl App { #[allow(dead_code)] fn f(&self) { self.controller; } }",
+            "struct App { controller: u32 } #[allow(dead_code)] impl App { fn f(&self) { self.controller; } }",
+        ] {
+            let parts = lower_fixture(source);
+            let part = parts
+                .iter()
+                .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            assert!(part.memory_locations.iter().any(|location| matches!(&location.kind, MemoryLocationKind::Field { member, .. } if member.path().as_path().to_str() == Some("capture.rs"))), "{source}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18147: cfg-dependent formals must remain available to closures"
+    )]
+    fn cfg_formal_closure_capture_source() {
+        for source in [
+            "fn f(a: i32, #[cfg(test)] b: bool) { let c = || a; }",
+            "fn f(a: i32, #[cfg(test)] b: bool) { let c = || { let d = || a; d }; }",
+        ] {
+            let procedures = lower_fixture(source);
+            let parent = procedures
+                .iter()
+                .find(|p| p.lexical_parent.is_none())
+                .unwrap();
+            let formal = parent.values.iter().find(|v| matches!(&v.kind, SemanticValueKind::LanguageDefined(name) if name.as_ref() == "rust_configuration_dependent_formal")).unwrap();
+            assert!(
+                parent
+                    .captures
+                    .iter()
+                    .any(|capture| capture.captured == CaptureSource::Value(formal.id))
+            );
+            assert!(procedures.iter().flat_map(|p| &p.gaps).all(|gap| {
+                !gap.detail
+                    .contains("Rust closure capture source is unresolved")
+            }));
+            assert_artifact_builds(procedures, source);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18147: cfg formals must shadow items and retain unknown input flow"
+    )]
+    fn cfg_formals_remain_unknown_bindings() {
+        for source in [
+            "fn a() -> i32 { 0 } fn f(a: i32, #[cfg(test)] b: bool) -> i32 { a }",
+            "fn f(mut a: i32, #[cfg(test)] b: bool) -> i32 { a = 3; a }",
+            "fn f((a, b): (i32, i32), #[cfg(test)] c: bool) -> i32 { a }",
+            "struct S; impl S { fn f(#[cfg(test)] &self, x: i32) { self; x; } }",
+        ] {
+            let procedures = lower_fixture(source);
+            let parent = procedures
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let formals: Vec<_> = parent.values.iter().filter(|v| matches!(&v.kind, SemanticValueKind::LanguageDefined(name) if name.as_ref() == "rust_configuration_dependent_formal")).collect();
+            assert_eq!(formals.len(), 2, "{source}");
+            assert!(
+                parent.values.iter().all(|v| !matches!(
+                    v.kind,
+                    SemanticValueKind::Parameter { .. } | SemanticValueKind::Receiver { .. }
+                )),
+                "{source}"
+            );
+            assert!(
+                parent
+                    .gaps
+                    .iter()
+                    .any(|g| g.subject == SemanticGapSubject::Procedure
+                        && g.capability == SemanticCapability::ParameterFlow
+                        && g.kind == SemanticGapKind::Unknown)
+            );
+            for formal in &formals {
+                assert!(
+                    parent
+                        .gaps
+                        .iter()
+                        .any(|g| g.subject == SemanticGapSubject::Value(formal.id)
+                            && g.capability == SemanticCapability::ParameterFlow
+                            && g.kind == SemanticGapKind::Unknown)
+                );
+            }
+            assert!(parent.points.iter().flat_map(|p| &p.events).any(|event| matches!(event.effect, SemanticEffect::ValueFlow { kind: ValueFlowKind::LanguageDefined, source, .. } if formals.iter().any(|f| f.id == source))), "{source}");
+            if source.starts_with("fn a()") {
+                let formal = formals[0].id;
+                let read = source.rfind("a }").unwrap();
+                assert!(
+                    parent.points.iter().flat_map(|p| &p.events).any(|event| {
+                        if let SemanticEffect::ValueFlow {
+                            kind: ValueFlowKind::LanguageDefined,
+                            source,
+                            target,
+                        } = event.effect
+                        {
+                            let mapping = &parent.source_mappings
+                                [parent.values[target.index()].source.index()];
+                            source == formal
+                                && mapping.locator.anchor().span().start_byte() as usize == read
+                        } else {
+                            false
+                        }
+                    }),
+                    "the body read must resolve to the shadowing formal"
+                );
+            }
+            assert_artifact_builds(procedures, source);
+        }
+        for (source, expected) in [
+            (
+                "fn f(#[cfg(test)] x: &str, #[cfg(not(test))] x: String) { x; }",
+                "(",
+            ),
+            (
+                "fn f(#[cfg(test)] (x,): (i32,), #[cfg(not(test))] (x,): (i32,)) { x; }",
+                "(",
+            ),
+            ("fn f(x: &str, #[cfg(any())] x: String) { x; }", "x: &str"),
+            ("fn f(#[cfg(any())] x: String, x: &str) { x; }", "x: &str"),
+            ("fn f(#[cfg(test)] (x,): (i32,), (x,): (i32,)) { x; }", "x,"),
+            (
+                "fn f(#[cfg(any())] (x,): (i32,), (r#x,): (i32,)) { x; }",
+                "r#x,",
+            ),
+        ] {
+            let parts = lower_fixture(source);
+            let procedure = &parts[0];
+            let read = source
+                .rfind("x;")
+                .or_else(|| source.rfind("x.len()"))
+                .unwrap();
+            let binding = procedure
+                .points
+                .iter()
+                .flat_map(|p| &p.events)
+                .find_map(|event| {
+                    if let SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::LanguageDefined,
+                        source: binding,
+                        target,
+                    } = event.effect
+                    {
+                        let target_source = &procedure.source_mappings
+                            [procedure.values[target.index()].source.index()];
+                        (target_source.locator.anchor().span().start_byte() as usize == read)
+                            .then_some(binding)
+                    } else {
+                        None
+                    }
+                })
+                .expect("body read has a language-defined binding");
+            let mapping =
+                &procedure.source_mappings[procedure.values[binding.index()].source.index()];
+            let span = mapping.locator.anchor().span();
+            let expected_start = if source.contains("(x,):") && expected != "(" {
+                source.rfind(expected).unwrap()
+            } else {
+                source.find(expected).unwrap()
+            };
+            assert_eq!(span.start_byte() as usize, expected_start, "{source}");
+            if expected == "(" {
+                assert!(
+                    procedure
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.subject == SemanticGapSubject::Value(binding)
+                            && gap.capability == SemanticCapability::ParameterFlow
+                            && gap.kind == SemanticGapKind::Unknown)
+                );
+                assert!(
+                    procedure
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.subject == SemanticGapSubject::Value(binding)
+                            && gap.capability == SemanticCapability::Values
+                            && gap.kind == SemanticGapKind::Unknown)
+                );
+                assert!(!procedure.points.iter().flat_map(|p| &p.events).any(|event| matches!(event.effect, SemanticEffect::ValueFlow { target, .. } if target == binding)));
+            }
+            assert_artifact_builds(parts, source);
+        }
+        for source in [
+            "fn f(#[cfg(test)] x: i32, #[cfg(not(test))] x: i32) { let c = || x; }",
+            "fn f(#[cfg(test)] (x,): (i32,), #[cfg(not(test))] (x,): (i32,)) { let c = || x; }",
+        ] {
+            let parts = lower_fixture(source);
+            let parent = parts.iter().find(|p| p.lexical_parent.is_none()).unwrap();
+            let CaptureSource::Value(binding) = parent.captures[0].captured else {
+                panic!("capture source must be a value")
+            };
+            let mapping = &parent.source_mappings[parent.values[binding.index()].source.index()];
+            assert_eq!(
+                mapping.locator.anchor().span().start_byte() as usize,
+                source.find('(').unwrap()
+            );
+            assert_artifact_builds(parts, source);
+        }
+        for (source, read_spelling, ambiguous) in [
+            (
+                "fn f(#[cfg(any())] x: String, r#x: &str) -> usize { x.len() }",
+                "x.len()",
+                false,
+            ),
+            (
+                "fn f(#[cfg(any())] x: String, r#x: &str) -> usize { r#x.len() }",
+                "r#x.len()",
+                false,
+            ),
+            (
+                "fn f(#[cfg(test)] x: &str, #[cfg(not(test))] r#x: String) { x; r#x; }",
+                "x;",
+                true,
+            ),
+        ] {
+            let parts = lower_fixture(source);
+            let procedure = &parts[0];
+            let disabled = procedure
+                .values
+                .iter()
+                .find(|value| {
+                    let mapping = &procedure.source_mappings[value.source.index()];
+                    mapping.locator.anchor().span().start_byte() as usize
+                        == source.find("x: ").unwrap()
+                })
+                .unwrap()
+                .id;
+            let read = if ambiguous {
+                source.find(read_spelling).unwrap()
+            } else {
+                source.rfind(read_spelling).unwrap()
+            };
+            let flow_source = |start| {
+                procedure
+                    .points
+                    .iter()
+                    .flat_map(|p| &p.events)
+                    .find_map(|event| {
+                        if let SemanticEffect::ValueFlow {
+                            source: binding,
+                            target,
+                            ..
+                        } = event.effect
+                        {
+                            let mapping = &procedure.source_mappings
+                                [procedure.values[target.index()].source.index()];
+                            (mapping.locator.anchor().span().start_byte() as usize == start)
+                                .then_some(binding)
+                        } else {
+                            None
+                        }
+                    })
+            };
+            assert_ne!(
+                flow_source(read),
+                Some(disabled),
+                "disabled declaration must not bind the read"
+            );
+            if ambiguous {
+                let opaque = flow_source(read).expect("ambiguous name has an opaque source");
+                assert_eq!(flow_source(source.rfind("r#x;").unwrap()), Some(opaque));
+                let mapping =
+                    &procedure.source_mappings[procedure.values[opaque.index()].source.index()];
+                assert_eq!(
+                    mapping.locator.anchor().span().start_byte() as usize,
+                    source.find('(').unwrap()
+                );
+            } else {
+                let binding = flow_source(read).expect("selected formal binds each group spelling");
+                let mapping =
+                    &procedure.source_mappings[procedure.values[binding.index()].source.index()];
+                assert_eq!(
+                    mapping.locator.anchor().span().start_byte() as usize,
+                    source.find("r#x: &str").unwrap()
+                );
+            }
+            assert_artifact_builds(parts, source);
+        }
+        let source = "struct G; impl Drop for G { fn drop(&mut self) {} } fn f(always: G, #[cfg(test)] g: G) {}";
+        let parts = lower_fixture(source);
+        let procedure = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        let formals: Vec<_> = procedure.values.iter().filter(|v| matches!(&v.kind, SemanticValueKind::LanguageDefined(name) if name.as_ref() == "rust_configuration_dependent_formal")).collect();
+        let owners: Vec<_> = procedure
+            .cleanup_chains
+            .nodes()
+            .iter()
+            .flat_map(|node| node.owners.iter().map(|owner| owner.value))
+            .collect();
+        assert!(
+            owners.contains(&formals[0].id),
+            "unconditional formal retains cleanup"
+        );
+        assert!(
+            !owners.contains(&formals[1].id),
+            "conditional formal has no cleanup action"
+        );
+        assert!(procedure.gaps.iter().any(|gap| gap.subject
+            == SemanticGapSubject::Value(formals[1].id)
+            && gap.capability == SemanticCapability::CleanupControlFlow
+            && gap.kind == SemanticGapKind::Unknown
+            && gap.discharge == SemanticGapDischarge::None));
+        assert!(procedure.call_sites.is_empty());
+        assert_artifact_builds(parts, source);
+
+        for source in [
+            "fn f(#[cfg(test)] x: i32) -> *const i32 { &x }",
+            "struct G; impl Drop for G { fn drop(&mut self) {} } fn f(always: G, #[cfg(test)] x: i32) -> *const i32 { &x }",
+        ] {
+            let parts = lower_fixture(source);
+            let procedure = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let formal = procedure
+                .values
+                .iter()
+                .find(|v| {
+                    let mapping = &procedure.source_mappings[v.source.index()];
+                    mapping.locator.anchor().span().start_byte() as usize
+                        == source.find("x: i32").unwrap()
+                })
+                .unwrap();
+            let place = procedure
+                .pointer_origins
+                .iter()
+                .find_map(|origin| match &origin.kind {
+                    PointerOriginKind::StackPlace {
+                        place: SemanticPlace::LocalBinding(locator),
+                    } if locator.anchor().span().start_byte() as usize
+                        == source.find("x: i32").unwrap() =>
+                    {
+                        Some(SemanticPlace::LocalBinding(locator.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("address of the conditional formal has a stack origin");
+            assert!(
+                procedure
+                    .scope_ends
+                    .iter()
+                    .any(|end| end.place == place && matches!(end.at, ScopeEndAt::Edge { .. })),
+                "formal storage expires on exit"
+            );
+            assert!(
+                procedure
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.subject == SemanticGapSubject::Value(formal.id)
+                        && gap.capability == SemanticCapability::CleanupControlFlow
+                        && gap.discharge == SemanticGapDischarge::None)
+            );
+            assert_artifact_builds(parts, source);
+        }
+        let source = "struct S { f: i32 } impl S { fn m(#[cfg(test)] &self) { let _ = &self.f; } }";
+        let parts = lower_fixture(source);
+        let method = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("m"))
+            .unwrap();
+        let formal = method.values.iter().find(|v| matches!(&v.kind, SemanticValueKind::LanguageDefined(name) if name.as_ref() == "rust_configuration_dependent_formal")).unwrap();
+        let read = source.rfind("self.f").unwrap();
+        assert!(
+            method
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .any(|event| {
+                    if let SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::LanguageDefined,
+                        source: value,
+                        target,
+                    } = event.effect
+                    {
+                        let mapping =
+                            &method.source_mappings[method.values[target.index()].source.index()];
+                        value == formal.id
+                            && mapping.locator.anchor().span().start_byte() as usize == read
+                    } else {
+                        false
+                    }
+                }),
+            "self in the addressed field resolves to the cfg formal"
+        );
+        assert!(
+            !method
+                .gaps
+                .iter()
+                .any(|gap| gap.detail.contains("self receiver is not modeled"))
+        );
+        assert_artifact_builds(parts, source);
+
+        let source = "struct S; impl S { fn f(&self, #[cfg(test)] x: i32) { self; } }";
+        let procedures = lower_fixture(source);
+        let method = procedures
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        assert!(
+            method
+                .values
+                .iter()
+                .any(|v| matches!(v.kind, SemanticValueKind::Receiver { .. }))
+        );
+        assert_artifact_builds(procedures, source);
+    }
+
     fn lower_fixture(source: &str) -> Vec<ProcedureSemanticsParts> {
         let prepared = prepare_fixture(source);
         let lowerer = RustSemanticLowerer;
@@ -25948,6 +30877,33 @@ fn subject() { let _callback = opaque!(|| 1); }"#,
             panic!("fixture lowering must complete");
         };
         value
+    }
+
+    #[test]
+    #[hardwon("#17795: unsupported pattern payload temporaries had no producer or value gap")]
+    fn pattern_payloads_have_strict_census_coverage() {
+        let parts = lower_fixture(
+            "struct Pair(u32, u32); fn formal(Pair(a, b): Pair) { let _ = (a, b); } fn outer(p: Pair) { let Pair(a, b) = p; let f = || { let Pair(c, d) = Pair(a, b); c + d }; f(); }",
+        );
+        let gaps = parts
+            .iter()
+            .flat_map(|part| &part.gaps)
+            .filter(|gap| {
+                gap.capability == SemanticCapability::LocalFlow
+                    && gap.kind == SemanticGapKind::Unsupported
+                    && gap.discharge == SemanticGapDischarge::DataDependency
+                    && matches!(gap.subject, SemanticGapSubject::Value(_))
+            })
+            .count();
+        assert!(gaps >= 2, "fixture must exercise opaque pattern payloads");
+        for part in &parts {
+            assert!(
+                part.strict_temporary_census().is_empty(),
+                "{:?}: {:?}",
+                part.locator,
+                part.strict_temporary_census()
+            );
+        }
     }
 
     #[test]
@@ -26616,8 +31572,12 @@ fn subject() { let _callback = opaque!(|| 1); }"#,
     fn standard_pointer_write_accesses_require_proven_ownership() {
         for root in ["std", "core"] {
             for (member, kind, arguments) in [
-                ("write", PointerAccessKind::Write, "p, 42"),
-                ("write_unaligned", PointerAccessKind::Write, "p, 42"),
+                ("write", PointerAccessKind::WriteWithoutDrop, "p, 42"),
+                (
+                    "write_unaligned",
+                    PointerAccessKind::WriteWithoutDrop,
+                    "p, 42",
+                ),
                 ("read", PointerAccessKind::Read, "p"),
                 ("read_unaligned", PointerAccessKind::Read, "p"),
             ] {
@@ -26635,7 +31595,7 @@ fn subject() { let _callback = opaque!(|| 1); }"#,
                     );
                     let parts = lower_fixture(&source);
                     let procedure = &parts[0];
-                    if kind == PointerAccessKind::Write {
+                    if kind == PointerAccessKind::WriteWithoutDrop {
                         assert!(
                             procedure.pointer_accesses.is_empty(),
                             "native source has no selected standard-root certificate: {source}"
@@ -27634,7 +32594,6 @@ fn local_comparison() { let a = Input { n: 1 }; let b = Input { n: 2 }; let equa
             compute_line_starts(SOURCE),
             LanguageDialect::Standard(Language::Rust),
             PreparedSourceOrigin::Disk,
-            None,
         );
         let lowerer = RustSemanticLowerer;
         let file = ProjectFile::new(std::env::temp_dir(), "invalid.rs");
@@ -30050,6 +35009,276 @@ fn has_modifier(node: Node<'_>, source: &str) -> bool {
         );
         assert_artifact_builds(procedures, SOURCE);
     }
+
+    fn lowered_snippet(
+        parts: &ProcedureSemanticsParts,
+        source: &str,
+        mapping: SourceMappingId,
+    ) -> String {
+        let mapping = parts
+            .source_mappings
+            .get(mapping.index())
+            .expect("source mapping");
+        let span = mapping.locator.anchor().span();
+        source
+            .get(span.start_byte() as usize..span.end_byte() as usize)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn let_condition_facts<'a>(
+        parts: &'a ProcedureSemanticsParts,
+        source: &str,
+        subject: bool,
+    ) -> Vec<&'a brokk_bifrost_semantic::analyzer::semantic::GuardFactParts> {
+        parts
+            .guard_facts
+            .iter()
+            .filter(|guard| {
+                matches!(guard.predicate, GuardPredicate::Opaque { .. })
+                    && guard.subject.is_some() == subject
+                    && lowered_snippet(parts, source, guard.source).starts_with("let ")
+            })
+            .collect()
+    }
+
+    fn assert_let_continuation(
+        parts: &ProcedureSemanticsParts,
+        fact: &brokk_bifrost_semantic::analyzer::semantic::GuardFactParts,
+        row: &str,
+    ) {
+        let success = fact
+            .true_arm
+            .unwrap_or_else(|| panic!("{row}: let condition has no true arm"))
+            .target_point;
+        let incoming = parts
+            .control_edges
+            .iter()
+            .filter(|edge| edge.target_point == success)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            incoming.len(),
+            1,
+            "{row}: the pattern-success point must have one predecessor: {incoming:?}"
+        );
+        assert_eq!(
+            (incoming[0].source_point, incoming[0].kind),
+            (fact.point, ControlEdgeKind::ConditionalTrue),
+            "{row}: the success point must be reached only by the decision's true arm"
+        );
+
+        let outgoing = parts
+            .control_edges
+            .iter()
+            .filter(|edge| edge.source_point == success)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outgoing.len(),
+            1,
+            "{row}: the pattern-success point must have one continuation: {outgoing:?}"
+        );
+        assert_eq!(
+            outgoing[0].kind,
+            ControlEdgeKind::Normal,
+            "{row}: the pattern-success continuation must be normal, not a second conditional edge"
+        );
+
+        assert!(
+            !parts.guard_facts.iter().any(|guard| {
+                [guard.true_arm, guard.false_arm]
+                    .into_iter()
+                    .flatten()
+                    .any(|arm| {
+                        arm.target_point == outgoing[0].target_point && arm.kind == outgoing[0].kind
+                    })
+            }),
+            "{row}: a guard fact must not claim the normal continuation"
+        );
+        assert!(
+            !parts
+                .control_edges
+                .iter()
+                .any(|edge| edge.source_point == success && matched_kind_is_conditional(edge.kind)),
+            "{row}: the success point cannot also emit a conditional edge"
+        );
+    }
+
+    fn matched_kind_is_conditional(kind: ControlEdgeKind) -> bool {
+        matches!(
+            kind,
+            ControlEdgeKind::ConditionalTrue | ControlEdgeKind::ConditionalFalse
+        )
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16466: a let-condition pattern success continued through a fact-less conditional edge instead of a normal one"
+    )]
+    fn let_condition_success_continuations_are_normal() {
+        enum Expected {
+            LetConditions(usize),
+            LetElse,
+            Generic,
+            MatchArm,
+        }
+        let rows: &[(&str, &str, Expected)] = &[
+            (
+                "if let",
+                "fn f(o: Option<u32>) { if let Some(x) = o { a(x); } }",
+                Expected::LetConditions(1),
+            ),
+            (
+                "if let else",
+                "fn f(o: Option<u32>) { if let Some(x) = o { a(x); } else { b(); } }",
+                Expected::LetConditions(1),
+            ),
+            (
+                "while let",
+                "fn f(o: Option<u32>) { while let Some(x) = o { a(x); } }",
+                Expected::LetConditions(1),
+            ),
+            (
+                "let chain",
+                "fn f(o: Option<u32>) { if let Some(x) = o && x > 1 { a(x); } }",
+                Expected::LetConditions(1),
+            ),
+            (
+                "or pattern",
+                "fn f(o: Option<u32>) { if let Some(1) | Some(2) = o { a(); } }",
+                Expected::LetConditions(1),
+            ),
+            (
+                "nested let",
+                "fn f(o: Option<u32>, r: Result<u32, ()>) { if let Some(x) = o { if let Ok(y) = r { a(x, y); } } }",
+                Expected::LetConditions(2),
+            ),
+            (
+                "let else control",
+                "fn f(o: Option<u32>) { let Some(x) = o else { return; }; a(x); }",
+                Expected::LetElse,
+            ),
+            (
+                "generic if control",
+                "fn f(a: i32) { if a > 0 { x(); } }",
+                Expected::Generic,
+            ),
+            (
+                "generic while control",
+                "fn f(mut i: i32, n: i32) { while i < n { i += 1; } }",
+                Expected::Generic,
+            ),
+            (
+                "match arm control",
+                "fn f(n: i32, take: bool) { match n { 0 if take => a(), 1 => b(), _ => c() } }",
+                Expected::MatchArm,
+            ),
+        ];
+
+        for (row, source, expected) in rows {
+            let parts = lower_fixture(source);
+            let procedure = parts
+                .iter()
+                .find(|part| {
+                    part.kind == ProcedureKind::Function
+                        && part.locator.declaration().last_segment_name() == Some("f")
+                })
+                .unwrap_or_else(|| panic!("{row}: function f"));
+            match expected {
+                Expected::LetConditions(count) => {
+                    let facts = let_condition_facts(procedure, source, true);
+                    assert_eq!(facts.len(), *count, "{row}: let-condition facts");
+                    for fact in facts {
+                        assert_let_continuation(procedure, fact, row);
+                    }
+                }
+                Expected::LetElse => {
+                    let facts = let_condition_facts(procedure, source, false);
+                    assert_eq!(facts.len(), 1, "{row}: let-else fact");
+                    assert_let_continuation(procedure, facts[0], row);
+                }
+                Expected::Generic => {
+                    let facts = procedure
+                        .guard_facts
+                        .iter()
+                        .filter(|guard| {
+                            guard.true_arm.is_some()
+                                && !lowered_snippet(procedure, source, guard.source)
+                                    .starts_with("let ")
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(facts.len(), 1, "{row}: one generic decision fact");
+                    let fact = facts[0];
+                    let target = fact.true_arm.expect("generic true arm").target_point;
+                    let incoming = procedure
+                        .control_edges
+                        .iter()
+                        .filter(|edge| edge.target_point == target)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        incoming.len(),
+                        1,
+                        "{row}: the generic true target has one predecessor"
+                    );
+                    assert_eq!(
+                        (incoming[0].source_point, incoming[0].kind),
+                        (fact.point, ControlEdgeKind::ConditionalTrue),
+                        "{row}: the generic decision edge stays conditional"
+                    );
+                    assert_eq!(
+                        procedure
+                            .control_edges
+                            .iter()
+                            .filter(|edge| edge.source_point == fact.point)
+                            .count(),
+                        2,
+                        "{row}: the generic decision still has exactly two arms"
+                    );
+                }
+                Expected::MatchArm => {
+                    let pattern_point = procedure
+                        .points
+                        .iter()
+                        .find(|point| {
+                            lowered_snippet(procedure, source, point.source) == "1"
+                                && procedure.control_edges.iter().any(|edge| {
+                                    edge.source_point == point.id
+                                        && edge.kind == ControlEdgeKind::SwitchCase
+                                })
+                        })
+                        .expect("the unguarded arm 1 pattern point");
+                    let incoming = procedure
+                        .control_edges
+                        .iter()
+                        .filter(|edge| edge.target_point == pattern_point.id)
+                        .count();
+                    assert!(
+                        incoming >= 2,
+                        "{row}: the guarded arm's false edge must still reach the next pattern point"
+                    );
+                    let outgoing = procedure
+                        .control_edges
+                        .iter()
+                        .filter(|edge| edge.source_point == pattern_point.id)
+                        .collect::<Vec<_>>();
+                    assert_eq!(outgoing.len(), 1, "{row}: one unguarded arm continuation");
+                    assert_eq!(
+                        outgoing[0].kind,
+                        ControlEdgeKind::SwitchCase,
+                        "{row}: the match arm continuation must stay conditional"
+                    );
+                    let guard_false = procedure
+                        .guard_facts
+                        .iter()
+                        .find_map(|guard| guard.false_arm)
+                        .expect("the guarded arm has a false arm");
+                    assert_eq!(
+                        guard_false.target_point, pattern_point.id,
+                        "{row}: the guard-false edge targets the next arm's pattern point"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -30239,7 +35468,7 @@ fn rust_match_pattern_body(pattern: Node<'_>) -> Option<Node<'_>> {
 /// one pattern child (an or-pattern is its own `or_pattern` node); the
 /// optional guard (`condition` field) is a scheduled expression and claims
 /// itself.
-fn rust_literal_or_wildcard_pattern(pattern: Node<'_>) -> Option<Option<Node<'_>>> {
+pub(super) fn rust_literal_or_wildcard_pattern(pattern: Node<'_>) -> Option<Option<Node<'_>>> {
     // A native macro-operand pattern is the pattern itself, not a match_pattern wrapper.
     if pattern.kind() == "_" {
         return Some(None);
@@ -30637,15 +35866,16 @@ pub mod drop_inventory {
     use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
 
     type DropInventory = Accounted<RustDropCrateInventory>;
-    type SelectedInventory<'a> =
-        brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'a>;
 
     /// One crate scan, which holds no currentness verdict.
     pub type DropFill =
         brokk_bifrost_analysis::analyzer::store::Result<Option<(RustDropCrateInventory, usize)>>;
     /// The owner's Current verdict as the summary digest it certifies.
     pub type DropVerdict = brokk_bifrost_analysis::analyzer::store::Result<Option<StableDigest>>;
-    pub type DropVerdictRead<'s> = dyn FnMut(Option<&SelectedInventory<'_>>) -> DropVerdict + 's;
+    pub type DropVerdictRead<'s> = dyn FnMut(
+            Option<&dyn brokk_bifrost_analysis::analyzer::inventory::SelectedMountInventory>,
+        ) -> DropVerdict
+        + 's;
 
     /// Read one verdict with the workspace's selected Rust inventory, as
     /// [`super::with_rust_verdict_selection`] binds it.
@@ -30654,9 +35884,7 @@ pub mod drop_inventory {
         cancellation: &'a CancellationToken,
     ) -> impl FnOnce(&mut DropVerdictRead<'_>) -> Result<DropVerdict, DerivationExecutionCause> + 'a
     {
-        move |read| {
-            super::with_rust_verdict_selection(workspace, cancellation, |selection| read(selection))
-        }
+        move |read| super::with_rust_verdict_selection(workspace, cancellation, read)
     }
 
     /// The exact selected snapshot of one store: a hit is certified only for the
@@ -30697,7 +35925,7 @@ pub mod drop_inventory {
         type Authority = DropInventoryAuthority;
         fn authority(&self) -> DropInventoryAuthority {
             DropInventoryAuthority {
-                store_owner: self.store as *const _ as usize,
+                store_owner: self.store as *const _ as *const () as usize,
                 snapshots: self.snapshots.clone(),
             }
         }
@@ -31021,7 +36249,9 @@ pub mod drop_inventory {
         /// selection there is no verdict and nothing to cache.
         fn verdict(
             &self,
-            selection: Option<&SelectedInventory<'_>>,
+            selection: Option<
+                &dyn brokk_bifrost_analysis::analyzer::inventory::SelectedMountInventory,
+            >,
             owner: StableDigest,
             summary: StableDigest,
             cancellation: &CancellationToken,
@@ -31074,10 +36304,9 @@ pub mod drop_inventory {
         "#10879: a cancelled Drop inventory fill must not cache absence"
     )]
     fn cancelled_drop_inventory_does_not_cache_absence() {
-        use brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::RustDropInventorySubject;
         use brokk_bifrost_core::domain_memo::DomainMemo as _;
-        let store =
-            brokk_bifrost_analysis::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        use brokk_bifrost_store::analyzer::store::rust_drop_inventory::RustDropInventorySubject;
+        let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
         let memo = RustDropInventoryMemo::new(store.retention_budget());
         let subject = RustDropInventorySubject {
             owning_unit: StableDigest::from_array([1; 32]),
@@ -31194,7 +36423,7 @@ pub mod drop_inventory {
             super::super::candidate_macro_admission::selected_stdlib_revision(analyzer);
         let answer = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
             memo.answer(
-                store,
+                store.as_ref(),
                 &snapshots,
                 &subject,
                 stdlib_revision.as_deref(),
@@ -31474,3 +36703,37 @@ edition = "2024"
 #[cfg(test)]
 #[path = "semantic/physical_tree_work_tests.rs"]
 mod physical_tree_work_tests;
+
+#[cfg(test)]
+mod structural_dependency_tests {
+    use super::*;
+
+    #[test]
+    fn rust_structural_identity_retains_baseline_and_separates_formats() {
+        let legacy = brokk_bifrost_analysis::analyzer::semantic::lowering::semantic_model_dependency_fingerprint(None, b"rust-semantic-model-set-v1\0");
+        let base = StructuralFormatIdentity::new(61, None);
+        let a = StructuralFormatIdentity::new(61, Some([1; 32]));
+        let base_identity = rust_identity_for_format(base);
+        let old = SemanticAdapterIdentity::for_adapter(
+            "rust",
+            adapter_version(),
+            b"rust-intrafile-execution-defaults-v1",
+            legacy,
+        );
+        assert_eq!(base_identity.adapter, old.adapter);
+        assert_eq!(base_identity.configuration, old.configuration);
+        assert_eq!(base_identity.dependencies, old.dependencies);
+        let changed = rust_identity_for_format(a);
+        assert_eq!(changed.adapter, base_identity.adapter);
+        assert_eq!(changed.configuration, base_identity.configuration);
+        assert_ne!(changed.dependencies, legacy);
+        assert_ne!(
+            legacy,
+            rust_identity_for_format(StructuralFormatIdentity::new(62, None)).dependencies
+        );
+        assert_eq!(
+            RustSemanticLowerer.identity().dependencies,
+            rust_identity_for_format(structural_format_identity(Language::Rust)).dependencies
+        );
+    }
+}

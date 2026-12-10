@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
+    fmt,
     io::{BufRead, Write},
 };
 
@@ -313,12 +313,7 @@ impl ExtensionWorkspace {
             .map(|record| &record.source.span.path)
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|path| {
-                (
-                    path.clone(),
-                    read_observation_source(self.project_root(), path),
-                )
-            })
+            .map(|path| (path.clone(), read_observation_source(self.project(), path)))
             .collect::<BTreeMap<_, _>>();
         for record in &document.records {
             if cancellation.is_cancelled() {
@@ -514,10 +509,14 @@ fn intersects(a: &SourceSpan, b: &SourceSpan) -> bool {
 }
 
 fn read_observation_source(
-    root: &std::path::Path,
+    project: &dyn brokk_bifrost_analysis::analyzer::Project,
     path: &NormalizedRelativePath,
 ) -> Option<Vec<u8>> {
-    fs::read(root.join(path.as_str())).ok()
+    let file = brokk_bifrost_analysis::analyzer::ProjectFile::new(project.root(), path.as_str());
+    project
+        .read_file_snapshot(&file)
+        .ok()
+        .map(|snapshot| snapshot.bytes().to_vec())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -14,31 +14,13 @@ use super::client::{
     TypestateSolveError, TypestateSummaryResult, solve_typestate_backward_on_snapshot,
     solve_typestate_with_summaries,
 };
+pub use brokk_bifrost_flow_api::typestate::planned::TypestateCanonicalObservation;
+
 use super::{CompiledProtocol, TypestateBindingPlan};
-
-/// A stable typestate reached observation independent of solver direction.
-///
-/// Context-specific rows that agree on the same semantic point and protocol
-/// fact are intentionally canonicalized together. Direction-specific context
-/// and call evidence remain available through [`TypestatePlannedEvidence`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TypestateCanonicalObservation {
-    point: crate::analyzer::semantic::ProgramPointHandle,
-    fact: TypestateFact,
-}
-
-impl TypestateCanonicalObservation {
-    pub fn point(&self) -> &crate::analyzer::semantic::ProgramPointHandle {
-        &self.point
-    }
-
-    pub const fn fact(&self) -> TypestateFact {
-        self.fact
-    }
-}
 
 /// Native evidence retained by one planned typestate run.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // Boxing both variants would change the public typed result envelope.
 pub enum TypestatePlannedEvidence {
     Forward(TypestateSummaryResult),
     Backward(TypestateBackwardResult),
@@ -193,12 +175,11 @@ fn canonical_summary_findings(
         .reached()
         .iter()
         .filter_map(|reached| {
-            result.result().fact(reached.fact()).copied().map(|fact| {
-                TypestateCanonicalObservation {
-                    point: reached.point().clone(),
-                    fact,
-                }
-            })
+            result
+                .result()
+                .fact(reached.fact())
+                .copied()
+                .map(|fact| TypestateCanonicalObservation::new(reached.point().clone(), fact))
         })
         .collect::<Vec<_>>();
     canonicalize_findings(&mut findings);
@@ -220,7 +201,7 @@ fn canonical_backward_findings(
                 .node(reached.node())?
                 .point()
                 .clone();
-            Some(TypestateCanonicalObservation { point, fact })
+            Some(TypestateCanonicalObservation::new(point, fact))
         })
         .collect::<Vec<_>>();
     canonicalize_findings(&mut findings);
@@ -229,10 +210,10 @@ fn canonical_backward_findings(
 
 fn canonicalize_findings(findings: &mut Vec<TypestateCanonicalObservation>) {
     findings.sort_by(|left, right| {
-        left.point
+        left.point()
             .durable_key()
-            .cmp(&right.point.durable_key())
-            .then_with(|| left.fact.cmp(&right.fact))
+            .cmp(&right.point().durable_key())
+            .then_with(|| left.fact().cmp(&right.fact()))
     });
     findings.dedup();
 }

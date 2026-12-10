@@ -1,4 +1,8 @@
 //! Replayable module invocation reads, independent of summary output cutoffs.
+pub use brokk_bifrost_store_api::rust_macro_invocations::{
+    RustMacroInvocation, RustMacroInvocationsAnswer,
+};
+
 use super::{AnalyzerStore, Result, StoreError, WorkspaceSnapshots};
 use crate::analyzer::canonical_hash::CanonicalHasher;
 use crate::analyzer::read_ledger::LookupQuestion;
@@ -6,23 +10,20 @@ use crate::analyzer::semantic::ids::StableDigest;
 use brokk_bifrost_core::cancellation::CancellationToken;
 use rusqlite::{Connection, params, types::ValueRef};
 
-#[derive(Debug)]
-pub struct RustMacroInvocation {
-    pub relative_path: String,
-    pub macro_name: String,
-    pub start_byte: usize,
-    pub end_byte: usize,
-    pub private_module_route: bool,
-}
-
-pub struct RustMacroInvocationsAnswer {
-    pub digest: StableDigest,
-    pub invocations: Vec<RustMacroInvocation>,
-    /// The number of sites that the owner's selected publication states for this key.
-    /// `None` is unavailable: the unit has no selected publication, the publication has no
-    /// such key, or the key is the empty one. Unavailable is never a count of zero, and the
-    /// caller keeps the obligation unanchored.
-    pub occurrences: Option<u32>,
+/// Decode an inventory evidence item's macro name. A path-written invocation has no head
+/// row, so the producer writes a present JSON null for the unavailable empty-name key.
+/// An absent field or any other non-string value is malformed and fails closed.
+pub(super) fn inventory_macro_name(field: Option<&serde_json::Value>) -> Result<String> {
+    match field {
+        None => Err(StoreError::corrupt(
+            "Rust macro inventory invocation cannot be resolved: missing macro name key",
+        )),
+        Some(serde_json::Value::Null) => Ok(String::new()),
+        Some(serde_json::Value::String(name)) => Ok(name.clone()),
+        Some(other) => Err(StoreError::corrupt(format!(
+            "Rust macro inventory names its macro with a non-string value: {other}"
+        ))),
+    }
 }
 
 // Read the owner's published inventory key and its sites, rather than rediscovering eligible
@@ -168,5 +169,139 @@ impl AnalyzerStore {
         super::resolution::with_resolution_read_progress_handler(&conn, cancellation, |conn| {
             read(conn, question)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::resolution_operation::foreign_inventory_question;
+    use super::super::resolution_typed::own_inventory_macro_gaps;
+    use super::*;
+    use crate::analyzer::resolution::SemanticId;
+    use serde_json::json;
+
+    /// The persisted tables the own reader joins, with one named invocation (occurrence 8) and
+    /// no head row for the path-written one (occurrence 9), which is how the producer stores it.
+    fn own_connection() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE source_rust_macro_invocations(
+               blob_id, occurrence_id, macro_name, start_byte, end_byte);
+             INSERT INTO source_rust_macro_invocations VALUES(1,8,'named',10,20);
+             CREATE TABLE source_rust_item_macro_expansions(
+               blob_id, invocation_occurrence_id, invocation_start_byte, invocation_end_byte);
+             CREATE TABLE source_rust_module_scopes(blob_id, ordinal, declaration_id);
+             CREATE TABLE source_rust_module_declarations(blob_id, declaration_id);
+             CREATE TABLE source_declarations(blob_id, declaration_id, start_byte, end_byte);
+             CREATE TABLE source_rust_declaration_properties(blob_id, declaration_id, visibility);
+             CREATE TEMP TABLE selected_resolution_mounts(
+               blob_id, storage_language, persisted_relative_path);
+             INSERT INTO temp.selected_resolution_mounts VALUES(1,'rust','src/lib.rs');",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn evidence(occurrence: u32, macro_field: Option<serde_json::Value>) -> String {
+        let mut item = json!({
+            "reason": "UnsupportedMacroGeneratedModule",
+            "member_blob": 1,
+            "invocation_occurrence": occurrence,
+        });
+        if let Some(value) = macro_field {
+            item["macro"] = value;
+        }
+        json!({"evidence": [item]}).to_string()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15655: a path-written macro invocation has no head row, so its inventory evidence \
+         names no macro; the own reader raised an integrity error instead of the empty-name key"
+    )]
+    fn own_reader_decodes_a_null_macro_name_as_the_unanchored_empty_key() {
+        let conn = own_connection();
+        let semantic = SemanticId::local(0, 1);
+        own_inventory_macro_gaps(&conn, &evidence(9, None), semantic)
+            .expect_err("an absent macro name is malformed evidence");
+        let macro_field = Some(serde_json::Value::Null);
+        let gaps = own_inventory_macro_gaps(&conn, &evidence(9, macro_field), semantic)
+            .expect("a null macro name is the documented empty-name key");
+        let [gap] = gaps.as_slice() else {
+            panic!("one obligation per evidence item: {gaps:?}");
+        };
+        assert_eq!(gap.macro_name, "");
+        assert!(gap.anchor.is_none(), "{gap:?}");
+        let gaps =
+            own_inventory_macro_gaps(&conn, &evidence(8, Some(json!("named"))), semantic).unwrap();
+        let [gap] = gaps.as_slice() else {
+            panic!("{gaps:?}");
+        };
+        assert_eq!(gap.macro_name, "named");
+        let anchor = gap.anchor.as_ref().expect("a named invocation is anchored");
+        assert_eq!(
+            (
+                anchor.relative_path.as_str(),
+                anchor.start_byte,
+                anchor.end_byte
+            ),
+            ("src/lib.rs", 10, 20)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15655: the foreign decoder required a string macro name, so a path-written invocation \
+         owned by another unit failed the whole native batch"
+    )]
+    fn foreign_reader_decodes_a_null_macro_name_as_the_unavailable_empty_key() {
+        let item = |name: serde_json::Value, macro_field: Option<serde_json::Value>| {
+            let mut item = json!({
+                "reason": "UnsupportedMacroGeneratedModule",
+                "kind": "macro_invocation", "namespace": "macro", "origin": "invocation",
+                "unit_key": "00".repeat(32), "module_path": "crate",
+                "name": name, "decided": false,
+            });
+            if let Some(value) = macro_field {
+                item["macro"] = value;
+            }
+            item
+        };
+        let conn = own_connection();
+        let mut absent = item(serde_json::Value::Null, Some(serde_json::Value::Null));
+        absent.as_object_mut().unwrap().remove("name");
+        foreign_inventory_question(&absent, "detail")
+            .expect_err("an absent name is malformed evidence");
+        let item = item(serde_json::Value::Null, Some(serde_json::Value::Null));
+        let (question, macro_name) = foreign_inventory_question(&item, "detail")
+            .expect("a null macro name is the documented empty-name key");
+        assert_eq!(macro_name, "");
+        let answer = read(&conn, &question).unwrap();
+        assert!(answer.invocations.is_empty());
+        assert_eq!(
+            answer.occurrences, None,
+            "the empty key is never a count of zero"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15655: the own reader extracted $.macro as text, so a structured value was accepted \
+         as the macro name"
+    )]
+    fn a_non_string_macro_name_fails_closed() {
+        let conn = own_connection();
+        let semantic = SemanticId::local(0, 1);
+        own_inventory_macro_gaps(&conn, &evidence(9, Some(json!(7))), semantic)
+            .expect_err("a numeric macro name is malformed evidence");
+        own_inventory_macro_gaps(&conn, &evidence(9, Some(json!(["a"]))), semantic)
+            .expect_err("a structured macro name is malformed evidence");
+        let item = json!({
+            "kind": "macro_invocation", "namespace": "macro", "origin": "invocation",
+            "unit_key": "00".repeat(32), "module_path": "crate",
+            "name": 7, "macro": 7, "decided": false,
+        });
+        foreign_inventory_question(&item, "detail")
+            .expect_err("a numeric macro name is malformed evidence");
     }
 }

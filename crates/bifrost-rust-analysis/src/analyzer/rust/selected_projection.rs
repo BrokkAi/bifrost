@@ -6,7 +6,7 @@
 
 use crate::analyzer::rust::RustAnalyzer;
 
-use brokk_bifrost_analysis::analyzer::resolution::batch::FactReferenceSiteMetadata;
+use brokk_bifrost_resolution::resolution::batch::FactReferenceSiteMetadata;
 
 use brokk_bifrost_core::analyzer::structural::edges::OwnerRelation;
 
@@ -28,12 +28,8 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
 };
 
 pub(crate) fn rust_selected_workspace_identity_gap(rust: &RustAnalyzer) -> Option<String> {
-    (!rust.inner.workspace_declaration_identities_authoritative()).then(|| {
-        format!(
-            "selected Rust package identity inputs are not authoritative: {:?}",
-            rust.inner.project().overlay_content()
-        )
-    })
+    (!rust.inner.workspace_declaration_identities_authoritative())
+        .then(|| "selected Rust package identity inputs are not authoritative".to_owned())
 }
 
 pub(crate) struct RustSelectedReferenceFile<'analyzer> {

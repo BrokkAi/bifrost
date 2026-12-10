@@ -13,7 +13,9 @@ struct InterfaceState {
     reason = "#12820: diagnostic inspection of persisted rows for an incremental/fresh oracle"
 )]
 fn interface_states(workspace: &WorkspaceAnalyzer) -> BTreeMap<String, InterfaceState> {
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     let conn = store.read_conn().unwrap();
     let mut statement = conn.prepare("SELECT c.crate_name,s.summary_id,s.interface_digest,s.lookup_digest FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY c.crate_name").unwrap();
     statement.query_map([], |row| {
@@ -159,9 +161,11 @@ fn interface_private_edit_matrix(referenced: bool) {
             "{edit}: private edit changed product answers"
         );
         let topologies = |workspace: &WorkspaceAnalyzer| {
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let conn = store.read_conn().unwrap();
-            conn.prepare("SELECT hex(v.crate_key), hex(t.topology_digest) FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) WHERE v.valid_until IS NULL ORDER BY v.crate_key").unwrap()
+            conn.prepare("SELECT hex(v.unit_key), hex(r.digest) FROM resolution_unit_summary_versions v JOIN resolution_unit_summary_reads r USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND r.kind='context_publication' ORDER BY v.unit_key").unwrap()
                 .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap()
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>().unwrap()
         };
@@ -494,7 +498,9 @@ fn private_probe() {
     mid_lib.write(updated_mid).unwrap();
     let workspace = workspace.update(&BTreeSet::from([mid_lib]));
 
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     let conn = store.read_conn().unwrap();
 
     let summary_rows: Vec<(i64, String)> = conn
@@ -531,10 +537,10 @@ fn private_probe() {
     );
     assert!(
         count(
-            "SELECT count(*) FROM rust_resolution_unit_summary_exports WHERE origin='declaration'"
+            "SELECT count(*) FROM rust_resolution_unit_summary_exports_surface WHERE origin='declaration'"
         ) > 0
             && count(
-                "SELECT count(*) FROM rust_resolution_unit_summary_exports WHERE origin='reexport'"
+                "SELECT count(*) FROM rust_resolution_unit_summary_exports_surface WHERE origin='reexport'"
             ) > 0,
         "fixture must populate declaration and reexport rows"
     );
@@ -582,15 +588,15 @@ fn private_probe() {
     );
     assert!(
         count(
-            "SELECT count(*) FROM rust_resolution_unit_summary_trait_endpoints WHERE endpoint_state='resolved'"
+            "SELECT count(*) FROM rust_resolution_unit_summary_trait_endpoints_surface WHERE endpoint_state='resolved'"
         ) > 0
             && count(
-                "SELECT count(*) FROM rust_resolution_unit_summary_trait_endpoints WHERE endpoint_state='unresolved'"
+                "SELECT count(*) FROM rust_resolution_unit_summary_trait_endpoints_surface WHERE endpoint_state='unresolved'"
             ) > 0,
         "fixture must populate resolved and unresolved trait endpoints"
     );
     assert!(
-        count("SELECT count(*) FROM rust_resolution_unit_summary_inherent_impls") > 0,
+        count("SELECT count(*) FROM rust_resolution_unit_summary_inherent_impls_surface") > 0,
         "fixture must populate inherent impls"
     );
     // Identical included file placed at multiple module containers.
@@ -757,4 +763,108 @@ fn private_probe() {
             "persisted interface_digest mismatch on summary_id={summary_id} crate={crate_name}"
         );
     }
+}
+
+#[test]
+#[hardwon("#15786: cfg-unknown imports in function bodies changed dependency interfaces")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#15786: inspect digest and witness publication"
+)]
+fn rust_cfg_unknown_local_imports_preserve_dependency_digests() {
+    fn surface(workspace: &WorkspaceAnalyzer) -> Vec<u8> {
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        store.read_conn().unwrap().query_row(
+            "SELECT c.export_surface_digest FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts c USING(summary_id)
+             WHERE v.lang='rust' AND v.valid_until IS NULL AND c.crate_name='a' AND c.target_kind='lib'", [], |r| r.get(0)).unwrap()
+    }
+    let fixture = interface_fixture("fn private_body() {}", true);
+    let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    let before = interface_states(&workspace);
+    let before_surface = surface(&workspace);
+    let before_output = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    )
+    .rust_publication_digest_oracle_comparison(before["a"].id)
+    .unwrap()
+    .actual_output_supplement;
+    let changed = BTreeSet::from([fixture.file("a/src/lib.rs")]);
+    for body in [
+        "fn private_body() { #[cfg(unknown)] use crate::core::target as chosen; }",
+        "fn private_body() { #[cfg(unknown)] use crate::core::target as renamed; }",
+    ] {
+        fixture
+            .file("a/src/lib.rs")
+            .write(format!("{INTERFACE_ROOT}{body}"))
+            .unwrap();
+        workspace = workspace.update(&changed);
+        let after = interface_states(&workspace);
+        assert_eq!(
+            before_surface,
+            surface(&workspace),
+            "local imports are not topology exports"
+        );
+        assert_eq!(
+            before["a"].interface, after["a"].interface,
+            "local imports are not dependency interfaces"
+        );
+        for name in ["b", "c"] {
+            assert_eq!(before[name].id, after[name].id, "reuse dependent {name}");
+            assert_eq!(before[name].reads, after[name].reads);
+            assert_eq!(before[name].dependencies, after[name].dependencies);
+        }
+        let comparison = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .rust_publication_digest_oracle_comparison(after["a"].id)
+        .unwrap();
+        assert_ne!(
+            before_output, comparison.actual_output_supplement,
+            "local output retains the activation evidence"
+        );
+        assert_eq!(comparison.actual_interface, comparison.oracle_interface);
+        assert_eq!(
+            comparison.actual_output_supplement,
+            comparison.oracle_output_supplement
+        );
+    }
+    fixture.file("a/src/lib.rs").write(format!("{INTERFACE_ROOT}#[cfg(unknown)] pub use crate::core::target as chosen;\nfn private_body() {{ #[cfg(unknown)] use crate::core::target as chosen; }}")).unwrap();
+    workspace = workspace.update(&changed);
+    let module = interface_states(&workspace);
+    let module_surface = surface(&workspace);
+    assert_ne!(before_surface, module_surface);
+    assert_ne!(
+        before["a"].interface, module["a"].interface,
+        "mixed evidence retains the module import"
+    );
+    fixture.file("a/src/lib.rs").write(format!("{INTERFACE_ROOT}#[cfg(unknown)] pub use crate::core::target as chosen;\nfn private_body() {{ #[cfg(unknown)] use crate::core::target as renamed; }}")).unwrap();
+    workspace = workspace.update(&changed);
+    let mixed = interface_states(&workspace);
+    // #15786 follow-up: renaming a local alias that shares a module-unknown
+    // name can remove demand-created module Pending rows. This rare shape
+    // still over-invalidates; scope filtering must not hide those module rows.
+    let mixed_surface = surface(&workspace);
+    let comparison = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    )
+    .rust_publication_digest_oracle_comparison(mixed["a"].id)
+    .unwrap();
+    assert_eq!(comparison.actual_interface, comparison.oracle_interface);
+    assert_eq!(
+        comparison.actual_output_supplement,
+        comparison.oracle_output_supplement
+    );
+    fixture.file("a/src/lib.rs").write(format!("{INTERFACE_ROOT}#[cfg(unknown)] pub use crate::core::target as public_alias;\nfn private_body() {{ #[cfg(unknown)] use crate::core::target as renamed; }}")).unwrap();
+    workspace = workspace.update(&changed);
+    assert_ne!(
+        mixed_surface,
+        surface(&workspace),
+        "module alias edits change exports"
+    );
+    assert_ne!(
+        mixed["a"].interface,
+        interface_states(&workspace)["a"].interface
+    );
 }

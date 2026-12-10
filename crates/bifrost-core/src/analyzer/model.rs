@@ -7,7 +7,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 
@@ -190,6 +189,20 @@ impl Language {
         }
     }
 
+    /// Extensions tried when resolving an import path that has no source
+    /// extension, as `base.ext` and `base/index.ext`.
+    ///
+    /// This is narrower than [`Language::extensions`] for TypeScript:
+    /// TypeScript reaches `.mts` and `.cts` files only through an explicit
+    /// `.mjs`/`.cjs` runtime specifier (or the source extension itself), never
+    /// from an extensionless specifier or a directory index.
+    pub fn extensionless_probe_extensions(self) -> &'static [&'static str] {
+        match self {
+            Language::TypeScript => &["ts", "tsx"],
+            _ => self.extensions(),
+        }
+    }
+
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
             Language::None => &[],
@@ -201,7 +214,7 @@ impl Language {
             // indexed like any other C header.
             Language::Cpp => &["c", "cc", "cpp", "cxx", "h", "hin", "hpp", "hh", "hxx"],
             Language::JavaScript => &["js", "mjs", "cjs", "jsx"],
-            Language::TypeScript => &["ts", "tsx"],
+            Language::TypeScript => &["ts", "tsx", "mts", "cts"],
             Language::Python => &["py"],
             Language::Rust => &["rs"],
             Language::Php => &["php"],
@@ -275,10 +288,13 @@ impl Language {
 
     /// Whether no analyzable language claims `path`, by file name, by source
     /// extension or by reference-only sibling extension. A file with no
-    /// extension and no claimed name qualifies: nothing can name it. This is
-    /// the eligibility rule for include-driven language inference (#1837).
+    /// extension and no claimed name qualifies: nothing can name it. Synthetic
+    /// Bifrost locators under [`SYNTHETIC_LOCATOR_NAMESPACE`] are excluded
+    /// because they are not project files. This is the eligibility rule for
+    /// include-driven language inference (#1837, #16831).
     pub fn path_is_unclaimed(path: &Path) -> bool {
-        Self::from_file_name(path).is_none()
+        !is_synthetic_locator_path(path)
+            && Self::from_file_name(path).is_none()
             && path
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -346,6 +362,28 @@ pub enum LanguageDialect {
 /// declaration surface, so a reviewed model declared for any one of them
 /// answers the same external identity for all three.
 pub const JVM_SEMANTIC_PACK_LANGUAGES: [&str; 3] = ["java", "kotlin", "scala"];
+
+/// Declaration categories relevant to language-specific name comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclarationNameKind {
+    Type,
+    Namespace,
+    Function,
+    Method,
+    Value,
+}
+
+/// Whether declaration names in this category use ASCII case folding.
+pub fn declaration_name_folds_ascii_case(language: &str, kind: DeclarationNameKind) -> bool {
+    language == "php"
+        && matches!(
+            kind,
+            DeclarationNameKind::Type
+                | DeclarationNameKind::Namespace
+                | DeclarationNameKind::Function
+                | DeclarationNameKind::Method
+        )
+}
 
 /// The durable key one semantic-pack language's shared facts are indexed under.
 ///
@@ -753,6 +791,25 @@ pub struct ParameterMetadata {
     end_byte: usize,
 }
 
+impl ParameterMetadata {
+    pub fn estimated_retained_bytes(&self) -> usize {
+        use crate::allocation_size::allocation_size;
+        std::mem::size_of::<Self>()
+            .saturating_add(allocation_size(self.label.capacity()))
+            .saturating_add(
+                self.name
+                    .as_ref()
+                    .map_or(0, |name| allocation_size(name.capacity())),
+            )
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for ParameterMetadata {
+    fn retained_bytes(&self) -> usize {
+        self.estimated_retained_bytes()
+    }
+}
+
 /// How an import of one declaration can be consumed without the importing file
 /// spelling the imported name.
 ///
@@ -794,6 +851,17 @@ pub struct CallableArity {
     repeated: bool,
 }
 
+impl crate::retention_budget::RetainedBytes for CallableArity {
+    fn retained_bytes(&self) -> usize {
+        let Self {
+            required: _,
+            total: _,
+            repeated: _,
+        } = self;
+        std::mem::size_of::<Self>()
+    }
+}
+
 impl CallableArity {
     pub const fn new(required: usize, total: usize, repeated: bool) -> Self {
         Self {
@@ -809,6 +877,11 @@ impl CallableArity {
 
     pub const fn accepts(self, arity: usize) -> bool {
         arity >= self.required && (self.repeated || arity <= self.total)
+    }
+
+    /// Whether some argument count at or above `minimum` is accepted.
+    pub const fn accepts_at_least(self, minimum: usize) -> bool {
+        self.repeated || self.total >= minimum
     }
 
     /// How many arguments a call must supply. Lower than [`Self::total`]
@@ -950,9 +1023,8 @@ pub enum CallableLinkage {
 
 impl CallableLinkage {
     /// The spelling this variant is stored as in
-    /// `unit_signature_metadata.callable_linkage`. The column's CHECK
-    /// constraint in `crates/bifrost-core/migrations/cache/0023-signature-metadata-columns.sql`
-    /// lists exactly these strings, so a new variant needs a migration.
+    /// `unit_signature_metadata.callable_linkage`. The store decoder rejects
+    /// unknown labels as corruption.
     pub const fn label(self) -> &'static str {
         match self {
             Self::External => "external",
@@ -983,9 +1055,8 @@ pub enum CppFieldLinkage {
 
 impl CppFieldLinkage {
     /// The spelling this variant is stored as in
-    /// `unit_signature_metadata.cpp_field_linkage`. The column's CHECK
-    /// constraint lists exactly these strings, so a new variant needs a
-    /// migration.
+    /// `unit_signature_metadata.cpp_field_linkage`. The store decoder rejects
+    /// unknown labels as corruption.
     pub const fn label(self) -> &'static str {
         match self {
             Self::External => "external",
@@ -1258,10 +1329,98 @@ pub struct SignatureMetadata {
     /// nested class can reach an instance member of an enclosing class.
     #[serde(default)]
     class_like_is_static: bool,
+    /// Whether a Java class-like declaration has the sealed modifier.
+    #[serde(default)]
+    class_like_is_sealed: bool,
     /// None means this row does not publish Java type construction shape.
     /// It is not proof that the type has no implicit constructor.
     #[serde(default)]
     java_type_constructor_shape: Option<JavaTypeConstructorShape>,
+}
+
+impl SignatureMetadata {
+    /// Allocator-accurate retained size (inline + owned heap buffers).
+    pub fn estimated_retained_bytes(&self) -> usize {
+        use crate::allocation_size::allocation_size;
+        let opt_str = |value: &Option<String>| {
+            value
+                .as_ref()
+                .map_or(0, |text| allocation_size(text.capacity()))
+        };
+        let str_vec = |values: &[String], capacity: usize| {
+            allocation_size(capacity.saturating_mul(std::mem::size_of::<String>())).saturating_add(
+                values
+                    .iter()
+                    .map(|text| allocation_size(text.capacity()))
+                    .fold(0usize, usize::saturating_add),
+            )
+        };
+        let opt_type_id = |identity: &Option<StructuredTypeIdentity>| {
+            identity
+                .as_ref()
+                .map_or(0, StructuredTypeIdentity::estimated_retained_bytes)
+        };
+        std::mem::size_of::<Self>()
+            .saturating_add(allocation_size(self.label.capacity()))
+            .saturating_add(allocation_size(
+                self.parameters
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ParameterMetadata>()),
+            ))
+            .saturating_add(
+                self.parameters
+                    .iter()
+                    .map(|param| {
+                        param
+                            .estimated_retained_bytes()
+                            .saturating_sub(std::mem::size_of::<ParameterMetadata>())
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(opt_str(&self.return_type_text))
+            .saturating_add(opt_type_id(&self.return_type_identity))
+            .saturating_add(allocation_size(
+                self.result_type_identities
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<StructuredTypeIdentity>()),
+            ))
+            .saturating_add(
+                self.result_type_identities
+                    .iter()
+                    .map(StructuredTypeIdentity::estimated_retained_bytes)
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(allocation_size(
+                self.parameter_type_identities
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Option<StructuredTypeIdentity>>()),
+            ))
+            .saturating_add(
+                self.parameter_type_identities
+                    .iter()
+                    .map(opt_type_id)
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(opt_type_id(&self.underlying_type_identity))
+            .saturating_add(str_vec(
+                &self.type_parameters,
+                self.type_parameters.capacity(),
+            ))
+            .saturating_add(opt_str(&self.bare_return_type_parameter))
+            .saturating_add(opt_str(&self.extension_receiver_type))
+            .saturating_add(opt_type_id(&self.extension_receiver_type_identity))
+            .saturating_add(
+                self.callable_parameter_types
+                    .as_ref()
+                    .map_or(0, |types| str_vec(types, types.capacity())),
+            )
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for SignatureMetadata {
+    fn retained_bytes(&self) -> usize {
+        self.estimated_retained_bytes()
+    }
 }
 
 /// A parser-derived nominal type name, including the lexical scope in which an
@@ -1282,7 +1441,7 @@ const MAX_STRUCTURED_TYPE_IDENTITY_EDGES: usize = 40_000;
 /// The largest a single stored signature-metadata text or JSON column may be.
 ///
 /// Enforced by CHECK constraints in
-/// `crates/bifrost-core/migrations/cache/0023-signature-metadata-columns.sql`,
+/// `crates/bifrost-core/migrations/cache/current-schema.sql`,
 /// which spells the value as the literal 8388608 because a checked-in SQL file
 /// cannot interpolate a Rust constant. A const assertion in
 /// `crates/bifrost-core/src/cache_db.rs` keeps the two equal.
@@ -1635,11 +1794,17 @@ impl StructuredTypeName {
     }
 
     pub fn estimated_retained_bytes(&self) -> usize {
-        crate::analyzer::common::estimated_string_vec_bytes(&self.path, self.path.capacity())
-            .saturating_add(crate::analyzer::common::estimated_string_vec_bytes(
-                &self.lexical_scope,
-                self.lexical_scope.capacity(),
-            ))
+        use crate::allocation_size::allocation_size;
+        let vec_str = |values: &[String], cap: usize| {
+            allocation_size(cap.saturating_mul(std::mem::size_of::<String>())).saturating_add(
+                values
+                    .iter()
+                    .map(|text| allocation_size(text.capacity()))
+                    .fold(0usize, usize::saturating_add),
+            )
+        };
+        vec_str(&self.path, self.path.capacity())
+            .saturating_add(vec_str(&self.lexical_scope, self.lexical_scope.capacity()))
     }
 
     fn is_valid(&self) -> bool {
@@ -2210,21 +2375,26 @@ impl StructuredTypeIdentity {
 
     /// Heap storage owned by the flat type arena, excluding this value itself.
     pub fn estimated_retained_bytes(&self) -> usize {
-        self.nodes
-            .capacity()
-            .saturating_mul(std::mem::size_of::<StructuredTypeNode>())
-            .saturating_add(
-                self.nodes
-                    .iter()
-                    .map(|node| match node {
-                        StructuredTypeNode::Named(name) => name.estimated_retained_bytes(),
-                        StructuredTypeNode::Generic { arguments, .. } => arguments
+        use crate::allocation_size::allocation_size;
+        allocation_size(
+            self.nodes
+                .capacity()
+                .saturating_mul(std::mem::size_of::<StructuredTypeNode>()),
+        )
+        .saturating_add(
+            self.nodes
+                .iter()
+                .map(|node| match node {
+                    StructuredTypeNode::Named(name) => name.estimated_retained_bytes(),
+                    StructuredTypeNode::Generic { arguments, .. } => allocation_size(
+                        arguments
                             .capacity()
                             .saturating_mul(std::mem::size_of::<StructuredTypeNodeId>()),
-                        _ => 0,
-                    })
-                    .fold(0usize, usize::saturating_add),
-            )
+                    ),
+                    _ => 0,
+                })
+                .fold(0usize, usize::saturating_add),
+        )
     }
 
     pub fn nominal_name(&self) -> Option<&StructuredTypeName> {
@@ -2679,6 +2849,7 @@ impl SignatureMetadata {
             class_like_is_interface: false,
             class_like_kind: None,
             class_like_is_static: false,
+            class_like_is_sealed: false,
             java_type_constructor_shape: None,
         }
     }
@@ -2867,6 +3038,15 @@ impl SignatureMetadata {
             .map_or(self.class_like_is_interface, |kind| {
                 kind == ClassLikeKind::Interface
             })
+    }
+
+    pub fn with_class_like_sealed(mut self, sealed: bool) -> Self {
+        self.class_like_is_sealed = sealed;
+        self
+    }
+
+    pub fn class_like_is_sealed(&self) -> bool {
+        self.class_like_is_sealed
     }
 
     pub fn class_like_is_static(&self) -> bool {
@@ -3265,6 +3445,45 @@ fn project_file_path_hash(root: &Path, rel_path: &Path) -> u64 {
     hasher.finish()
 }
 
+/// Reserved top-level workspace-relative directory for synthetic Bifrost
+/// locators (for example `"__bifrost__/rust-field-members"`). Paths under this
+/// namespace name synthetic engine entities, never project source files.
+pub const SYNTHETIC_LOCATOR_NAMESPACE: &str = "__bifrost__";
+
+/// Whether a workspace-relative path sits inside Bifrost's reserved synthetic
+/// locator namespace (`__bifrost__/...`).
+///
+/// Uses OS-independent path components so both `/` and Windows `\` separators
+/// match, while a bare `"__bifrost__"` or nested `"src/__bifrost__/..."` does
+/// not. Leading `.` and internal `..` segments are folded lexically so
+/// unnormalized paths agree with [`ProjectFile`].
+pub fn is_synthetic_locator_path(path: &Path) -> bool {
+    let mut components = path
+        .components()
+        .skip_while(|component| matches!(component, std::path::Component::CurDir));
+    let Some(std::path::Component::Normal(first)) = components.next() else {
+        return false;
+    };
+    if first != SYNTHETIC_LOCATOR_NAMESPACE {
+        return false;
+    }
+    let mut depth = 1usize;
+    for component in components {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::ParentDir => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    depth >= 2
+}
+
 #[derive(Debug)]
 struct ProjectFileInner {
     /// Interned, so files sharing a workspace share one allocation and
@@ -3442,27 +3661,6 @@ impl ProjectFile {
             Ok(_) => true,
             Err(error) => crate::contained_read::refusal(&error).is_some(),
         }
-    }
-
-    pub fn is_binary(&self) -> io::Result<bool> {
-        let root = crate::contained_read::ContainedRoot::open(self.root())?;
-        match root.metadata(self.rel_path()) {
-            Ok(metadata) if metadata.is_file() => {}
-            // A path that resolves outside the workspace is refused, not
-            // reported as a text file that is merely absent.
-            Err(error) if crate::contained_read::refusal(&error).is_some() => return Err(error),
-            Ok(_) | Err(_) => return Ok(false),
-        }
-
-        let mut file = root.open_file(self.rel_path())?;
-        let mut buf = [0u8; 8192];
-        let read = file.read(&mut buf)?;
-        Ok(buf[..read].contains(&0))
-    }
-
-    pub fn read_to_string(&self) -> io::Result<String> {
-        let bytes = crate::contained_read::read(self.root(), self.rel_path())?;
-        String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     pub fn write(&self, contents: impl AsRef<str>) -> io::Result<()> {
@@ -3686,6 +3884,25 @@ impl DeclarationSiteId {
 impl fmt::Display for DeclarationSiteId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
+    }
+}
+
+/// Counts each Arc-backed declaration allocation once in an owned collection.
+#[derive(Default)]
+pub struct CodeUnitAllocationCensus {
+    seen: crate::hash::HashSet<*const ()>,
+}
+
+impl CodeUnitAllocationCensus {
+    /// Heap bytes owned by this declaration, excluding its inline handle.
+    pub fn allocated_heap_bytes(&mut self, unit: &CodeUnit) -> usize {
+        let identity = Arc::as_ptr(&unit.0).cast::<()>();
+        if self.seen.insert(identity) {
+            unit.allocated_bytes()
+                .saturating_sub(std::mem::size_of::<CodeUnit>())
+        } else {
+            0
+        }
     }
 }
 
@@ -4412,6 +4629,17 @@ pub struct SummaryFileProjection {
     pub children: HashMap<CodeUnit, Vec<CodeUnit>>,
 }
 
+/// Test evidence attached to a symbol-search candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSymbolTestVerdict {
+    Test,
+    Production,
+    /// Local evidence proves production, but a parent may gate the whole file.
+    LocalProductionNeedsFileCheck,
+    /// Local evidence could not be read; retry the declaration classifier.
+    Unknown,
+}
+
 /// Persisted facts needed to rank and render one symbol-search result without
 /// hydrating the complete source file state.
 #[derive(Debug, Clone)]
@@ -4432,13 +4660,8 @@ pub struct SearchSymbolCandidate {
     /// Whether the persisted declaration represents a type alias. This keeps
     /// `search_symbols` rendering out of the complete file-state path.
     pub is_type_alias: bool,
-    /// Per-declaration test-region taint (issue #1102): whether this specific
-    /// symbol is inside a structurally-evidenced test region. `search_symbols`
-    /// combines it with a path-based test check to decide test filtering, so a
-    /// production symbol in a file with inline tests still surfaces. `None`
-    /// when the classifier could not decide; `search_symbols` asks it again
-    /// for the typed reason only when the verdict filters the result.
-    pub in_test_region: Option<bool>,
+    /// Per-declaration and, where needed, file-level test evidence (#1102, #11385).
+    pub test_verdict: SearchSymbolTestVerdict,
 }
 
 /// A tree-sitter parse-error span captured during analysis so the LSP
@@ -6395,6 +6618,8 @@ mod language_extension_contract_tests {
             ("jsx", LanguageDialect::JavaScriptJsx),
             ("ts", LanguageDialect::Standard(Language::TypeScript)),
             ("tsx", LanguageDialect::TypeScriptTsx),
+            ("mts", LanguageDialect::Standard(Language::TypeScript)),
+            ("cts", LanguageDialect::Standard(Language::TypeScript)),
             ("py", LanguageDialect::Standard(Language::Python)),
             ("rs", LanguageDialect::Standard(Language::Rust)),
             ("php", LanguageDialect::Standard(Language::Php)),
@@ -6444,13 +6669,7 @@ mod language_extension_contract_tests {
 }
 
 #[cfg(test)]
-fn absolute_test_root(name: &str) -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(format!(r"C:\{name}"))
-    } else {
-        PathBuf::from(format!("/{name}"))
-    }
-}
+use crate::test_support::absolute_test_root;
 
 /// Equivalence and mechanism pins for `ProjectFile`'s identity fast paths.
 ///
@@ -7191,6 +7410,7 @@ mod identity_cost_tests {
             "src/util/Helper.kt",
             "src/Widget.vue",
             "third_party/tbb/include/mutex",
+            "__bifrost__/rust-field-members",
         ] {
             let file = ProjectFile::new(absolute_root(), path);
             assert_eq!(
@@ -7201,6 +7421,52 @@ mod identity_cost_tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn synthetic_bifrost_locator_paths_are_not_unclaimed_or_claimed_by_cpp() {
+        for synthetic in [
+            "__bifrost__/rust-field-members",
+            "./__bifrost__/rust-field-members",
+            "__bifrost__/nested/entity",
+            "__bifrost__/a/../b",
+        ] {
+            assert!(
+                is_synthetic_locator_path(Path::new(synthetic)),
+                "{synthetic}"
+            );
+            assert!(
+                !Language::path_is_unclaimed(Path::new(synthetic)),
+                "{synthetic}"
+            );
+        }
+        for non_synthetic in [
+            "__bifrost__",
+            "__bifrost__/",
+            "__bifrost__/a/..",
+            "__bifrost__/../src/lib.rs",
+            "src/__bifrost__/entity",
+            "__bifrost__other/entity",
+            "/__bifrost__/rust-field-members",
+        ] {
+            assert!(
+                !is_synthetic_locator_path(Path::new(non_synthetic)),
+                "{non_synthetic}"
+            );
+        }
+
+        let file = ProjectFile::new(absolute_root(), "__bifrost__/rust-field-members");
+        assert_eq!(file.language(), Language::None);
+        assert!(!file.has_unclaimed_extension());
+        assert_eq!(file.declaration_language(), Language::None);
+        assert_eq!(
+            crate::analyzer::common::workspace_language_for_file(&file),
+            Language::None
+        );
+        assert!(!crate::analyzer::common::languages_may_analyze(
+            &BTreeSet::from([Language::Cpp, Language::Rust]),
+            &file,
+        ));
     }
 }
 
@@ -7717,5 +7983,51 @@ mod parse_completeness_label_tests {
         for corrupt in ["corrupt", "", "Complete", "PARTIAL", "complete "] {
             assert_eq!(ParseCompleteness::from_label(corrupt), None, "{corrupt:?}");
         }
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for StructuredTypeName {
+    fn retained_bytes(&self) -> usize {
+        let Self {
+            path: _,
+            lexical_scope: _,
+            absolute: _,
+        } = self;
+        std::mem::size_of::<Self>() + self.estimated_retained_bytes()
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for CppTemplateExpression {
+    fn retained_bytes(&self) -> usize {
+        let Self { text, term } = self;
+        std::mem::size_of::<Self>() + text.retained_bytes() - std::mem::size_of::<String>()
+            + term.retained_bytes()
+            - std::mem::size_of::<CppTemplateTerm>()
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for CppTemplateTerm {
+    fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>();
+        let mut stack = vec![self];
+        while let Some(term) = stack.pop() {
+            match term {
+                Self::Parameter(name) => {
+                    bytes += name.retained_bytes() - std::mem::size_of::<String>()
+                }
+                Self::Atom { kind, text } => {
+                    bytes += kind.retained_bytes() + text.retained_bytes()
+                        - 2 * std::mem::size_of::<String>()
+                }
+                Self::Node { kind, children } => {
+                    bytes += kind.retained_bytes() - std::mem::size_of::<String>();
+                    bytes += crate::allocation_size::allocation_size(
+                        children.capacity() * std::mem::size_of::<Self>(),
+                    );
+                    stack.extend(children);
+                }
+            }
+        }
+        bytes
     }
 }

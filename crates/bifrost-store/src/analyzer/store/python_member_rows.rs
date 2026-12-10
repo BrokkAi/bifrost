@@ -1,15 +1,7 @@
 //! Retained member syntax for one selected source owner. Every result is query-local.
-pub(crate) const PYTHON_BASE_PRESERVATION_RULE: crate::analyzer::resolution::BasePreservationRule =
-    crate::analyzer::resolution::BasePreservationRule {
-        terminal: "builtins.type",
-        absent_members: &["__new__", "__init__", "mro"],
-        enclosing_absent_members: &["__new__", "__init__", "__call__", "__prepare__"],
-    };
-pub(crate) const PYTHON_MRO_ONLY_RULE: crate::analyzer::resolution::BasePreservationRule =
-    crate::analyzer::resolution::BasePreservationRule {
-        absent_members: &["mro"],
-        ..PYTHON_BASE_PRESERVATION_RULE
-    };
+pub(crate) use crate::analyzer::resolution::python_hierarchy_policy::{
+    PYTHON_BASE_PRESERVATION_RULE, PYTHON_MRO_ONLY_RULE,
+};
 
 use super::{Result, StoreError};
 use crate::CancellationToken;
@@ -90,7 +82,8 @@ CROSS JOIN resolution_reference_lookup_identities lookup INDEXED BY resolution_r
  ON lookup.identity_id=name.id
 CROSS JOIN resolution_semantic_sites target ON target.blob_id=lookup.blob_id
  AND target.semantic_key=lookup.semantic_key AND target.semantic_role='reference'
-CROSS JOIN python_member_receiver_writes writes ON writes.blob_id=target.blob_id AND writes.site=target.source_site
+CROSS JOIN python_member_sites writes ON writes.blob_id=target.blob_id AND writes.site=target.source_site
+ AND writes.write_receiver IS NOT NULL
 CROSS JOIN resolution_qualified_routes qualified ON qualified.blob_id=target.blob_id AND qualified.reference=target.semantic_key
 LEFT JOIN resolution_binding_projections direct ON direct.blob_id=qualified.blob_id
  AND direct.output_slot=qualified.qualifier_slot AND direct.kind<>?4
@@ -164,22 +157,24 @@ pub(crate) fn patch_target_literal(
         connection,
         cancellation,
         |connection| {
-            let mut statement = connection.prepare_cached(PATCH_TARGET_LITERAL_SQL)?;
-            let mut value = None;
-            for row in
-                statement.query_map(params![blob, name_site], |row| row.get::<_, String>(0))?
-            {
-                if cancellation.is_cancelled() {
-                    return Ok(None);
+            super::python_binding_rows::with_admitted_python_source(connection, blob, || {
+                let mut statement = connection.prepare_cached(PATCH_TARGET_LITERAL_SQL)?;
+                let mut value = None;
+                for row in
+                    statement.query_map(params![blob, name_site], |row| row.get::<_, String>(0))?
+                {
+                    if cancellation.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let decoded = row?;
+                    if let Some(previous) = &value {
+                        assert_eq!(previous, &decoded, "one literal span has one decoded value");
+                    } else {
+                        value = Some(decoded);
+                    }
                 }
-                let decoded = row?;
-                if let Some(previous) = &value {
-                    assert_eq!(previous, &decoded, "one literal span has one decoded value");
-                } else {
-                    value = Some(decoded);
-                }
-            }
-            Ok(value)
+                Ok(value)
+            })
         },
     )
 }
@@ -316,25 +311,35 @@ pub fn publish(
             retained.insert(identifier.site);
         }
     }
+    // A direct attribute write is a nullable column pair on its own site row:
+    // `write_receiver IS NOT NULL` is the write's presence marker.
+    let mut writes = crate::hash::HashMap::default();
+    for row in &facts.python_receiver_writes {
+        let previous = writes.insert(row.site, (row.receiver.get(), row.value.map(|id| id.get())));
+        assert!(previous.is_none(), "one receiver write per site");
+    }
     let sites = facts
         .sites
         .iter()
         .enumerate()
         .filter(|(ordinal, _)| retained.contains(&ResolutionSiteId::new(*ordinal as u32)))
         .map(|(ordinal, row)| {
+            let write = writes.get(&ResolutionSiteId::new(ordinal as u32));
             (
                 blob,
                 ordinal as u32,
                 row.scope.get(),
                 row.start_byte as i64,
                 row.end_byte as i64,
+                write.map(|(receiver, _)| *receiver),
+                write.and_then(|(_, value)| *value),
             )
         })
         .collect::<Vec<_>>();
     if !super::row_batch::insert_typed_rows(
         tx,
         "INSERT INTO python_member_sites VALUES",
-        "(?,?,?,?,?)",
+        "(?,?,?,?,?,?,?)",
         &sites,
         cancellation,
     )? {
@@ -463,6 +468,14 @@ pub fn publish(
         .python_decorators
         .iter()
         .map(|row| {
+            // NULL receiver: the decorator expression has no structured receiver.
+            let receiver = facts
+                .identifiers
+                .iter()
+                .find(|id| id.site == row.expression_site)
+                .and_then(|id| id.qualifier)
+                .and_then(|slot| receivers.get(&slot))
+                .map(|slot| facts.type_slots[slot.index()].site.get());
             (
                 blob,
                 row.declaration.get(),
@@ -470,13 +483,14 @@ pub fn publish(
                 row.expression_site.get(),
                 row.value_slot.get(),
                 decorator_role_code(row.role),
+                receiver,
             )
         })
         .collect::<Vec<_>>();
     if !super::row_batch::insert_typed_rows(
         tx,
         "INSERT INTO python_member_decorators VALUES",
-        "(?,?,?,?,?,?)",
+        "(?,?,?,?,?,?,?)",
         &batch,
         cancellation,
     )? {
@@ -630,55 +644,6 @@ pub fn publish(
         return Err(StoreError::new(
             "cancelled retaining structured member receiver",
         ));
-    }
-    let decorator_receivers = facts
-        .python_decorators
-        .iter()
-        .filter_map(|decorator| {
-            let receiver = facts
-                .identifiers
-                .iter()
-                .find(|id| id.site == decorator.expression_site)
-                .and_then(|id| id.qualifier)
-                .and_then(|slot| receivers.get(&slot))
-                .map(|slot| facts.type_slots[slot.index()].site)?;
-            Some((
-                blob,
-                decorator.declaration.get(),
-                decorator.ordinal,
-                receiver.get(),
-            ))
-        })
-        .collect::<Vec<_>>();
-    if !super::row_batch::insert_typed_rows(
-        tx,
-        "INSERT INTO python_member_decorator_receivers VALUES",
-        "(?,?,?,?)",
-        &decorator_receivers,
-        cancellation,
-    )? {
-        return Err(StoreError::new("cancelled retaining member inputs"));
-    }
-    let batch = facts
-        .python_receiver_writes
-        .iter()
-        .map(|row| {
-            (
-                blob,
-                row.site.get(),
-                row.receiver.get(),
-                row.value.map(|id| id.get()),
-            )
-        })
-        .collect::<Vec<_>>();
-    if !super::row_batch::insert_typed_rows(
-        tx,
-        "INSERT INTO python_member_receiver_writes VALUES",
-        "(?,?,?,?)",
-        &batch,
-        cancellation,
-    )? {
-        return Err(StoreError::new("cancelled retaining member inputs"));
     }
     // Operation names need each generated operation ID from last_insert_rowid.
     for row in &facts.python_member_operations {
@@ -852,8 +817,7 @@ pub(crate) fn admitted_python_import_member(
 /// No source spelling alone proves standard-library authority.
 /// Resolve a structurally selected name, attribute or call to its admitted import identity.
 #[allow(clippy::too_many_arguments)]
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-fn expression_import_identity(
+pub(crate) fn expression_import_identity(
     selection: &SelectedResolutionMountInventory<'_>,
     environment: i64,
     blob: i64,
@@ -864,8 +828,37 @@ fn expression_import_identity(
     ordinary_class_namespace: Option<SemanticId>,
     mutations: &super::resolution_operation::PythonMutationQuery<'_, '_>,
 ) -> Result<(Option<(String, String)>, String)> {
+    let session =
+        brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession::unbounded();
+    expression_import_identity_in_session(
+        selection,
+        environment,
+        blob,
+        path,
+        expression_site,
+        rows,
+        cancellation,
+        ordinary_class_namespace,
+        mutations,
+        &session,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+pub(crate) fn expression_import_identity_in_session(
+    selection: &SelectedResolutionMountInventory<'_>,
+    environment: i64,
+    blob: i64,
+    path: &str,
+    expression_site: u32,
+    rows: &super::python_binding_rows::PythonBindingRows,
+    cancellation: &CancellationToken,
+    ordinary_class_namespace: Option<SemanticId>,
+    mutations: &super::resolution_operation::PythonMutationQuery<'_, '_>,
+    session: &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
+) -> Result<(Option<(String, String)>, String)> {
     use crate::analyzer::store::resolution_operation::python_lexical::PythonBindingProfile;
-    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
     let conn = selection.connection();
     let profile: String = conn
         .prepare_cached(
@@ -877,7 +870,6 @@ fn expression_import_identity(
         "typing" => PythonBindingProfile::Typing,
         _ => return Err(StoreError::corrupt("invalid Python decorator observation")),
     };
-    let session = ResolutionSession::unbounded();
     // A call decorator is classified by its AST-produced callee, not its
     // result. Ordinary name and attribute decorators already name a reference.
     let call =
@@ -937,13 +929,102 @@ fn expression_import_identity(
                     member,
                     ordinary_class_namespace,
                 },
-                &session,
+                session,
                 cancellation,
                 mutations,
             )?;
         }
     }
     Ok((identity, spelling))
+}
+
+/// Whether a decorator expression site is a call (`@dec(...)`) rather than a
+/// bare reference (`@dec`). The two applied forms are not interchangeable.
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+pub(crate) fn decorator_expression_is_call(
+    selection: &SelectedResolutionMountInventory<'_>,
+    blob: i64,
+    expression_site: u32,
+) -> Result<bool> {
+    let call =
+        crate::analyzer::resolution::call_semantic_identity(ResolutionSiteId::new(expression_site))
+            .fragment_local_digest();
+    let exists: bool = selection
+        .connection()
+        .prepare_cached(
+            "SELECT EXISTS(
+               SELECT 1 FROM resolution_semantic_catalog call
+               JOIN resolution_call_obligations obligation
+                 ON obligation.blob_id=call.blob_id AND obligation.call=call.local_key
+               WHERE call.blob_id=?1 AND call.identity_digest=?2)",
+        )?
+        .query_row(params![blob, call.as_slice()], |row| row.get(0))?;
+    Ok(exists)
+}
+
+/// A keyword-only factory is admitted only with complete, consistent call evidence.
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+fn decorator_call_keywords_admitted(
+    selection: &SelectedResolutionMountInventory<'_>,
+    blob: i64,
+    expression: u32,
+    allowed: &[&str],
+) -> Result<bool> {
+    let conn = selection.connection();
+    let digest =
+        crate::analyzer::resolution::call_semantic_identity(ResolutionSiteId::new(expression))
+            .fragment_local_digest();
+    let counts: Option<(usize, usize, usize)> = conn
+        .prepare_cached(
+            "SELECT json_array_length(obligation.argument_slots, '$[0]'),
+          (SELECT count(*) FROM python_member_call_arguments WHERE blob_id=?1 AND call=?3),
+          (SELECT count(*) FROM resolution_call_arguments WHERE blob_id=?1 AND call_site=?3)
+         FROM resolution_semantic_catalog call JOIN resolution_call_obligations obligation
+           ON obligation.blob_id=call.blob_id AND obligation.call=call.local_key
+         WHERE call.blob_id=?1 AND call.identity_digest=?2",
+        )?
+        .query_row(params![blob, digest.as_slice(), expression], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    let Some((expected, members, labels)) = counts else {
+        return Ok(false);
+    };
+    if expected != members || expected != labels {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT argument.kind, label.label, item.value->>'$[3]'
+         FROM resolution_semantic_catalog call JOIN resolution_call_obligations obligation
+           ON obligation.blob_id=call.blob_id AND obligation.call=call.local_key
+         JOIN json_each(obligation.argument_slots, '$[0]') item
+         LEFT JOIN python_member_call_arguments argument ON argument.blob_id=call.blob_id
+           AND argument.call=?3 AND argument.ordinal=item.value->>'$[1]'
+         LEFT JOIN resolution_call_arguments label ON label.blob_id=call.blob_id
+           AND label.call_site=?3 AND label.list_ordinal=item.value->>'$[0]'
+           AND label.ordinal=item.value->>'$[1]'
+         WHERE call.blob_id=?1 AND call.identity_digest=?2",
+    )?;
+    let rows = stmt.query_map(params![blob, digest.as_slice(), expression], |row| {
+        Ok((
+            row.get::<_, Option<i64>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut seen = std::collections::HashSet::new();
+    for row in rows {
+        let (kind, label, obligation_label) = row?;
+        let Some(label) = label else { return Ok(false) };
+        if kind != Some(1)
+            || obligation_label.as_ref() != Some(&label)
+            || !allowed.contains(&label.as_str())
+            || !seen.insert(label)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1005,22 +1086,30 @@ fn class_decorator_completion(
             None,
             mutations,
         )?;
-        let admitted = identity.as_ref().is_some_and(|(module, member)| {
+        let is_call = decorator_expression_is_call(selection, blob, expression_site)?;
+        let entry = identity.as_ref().and_then(|(module, member)| {
             brokk_bifrost_python::intrinsics::MEMBER_PRESERVING_CLASS_DECORATORS
-                .contains(&(module.as_str(), member.as_str()))
+                .iter()
+                .find(|entry| entry.module == module && entry.member == member)
         });
+        let admitted = match entry {
+            Some(entry) if is_call && entry.call => match entry.call_keywords {
+                Some(keywords) => {
+                    decorator_call_keywords_admitted(selection, blob, expression_site, keywords)?
+                }
+                None => true,
+            },
+            Some(entry) if !is_call => entry.bare,
+            _ => false,
+        };
         if !admitted {
             // #7979: workspace decorators preserve candidates without a member-preservation proof.
-            let kind = "python_class_decorator_unproven";
-            let label = format!("{kind}:{path}#class={class_site}:{spelling}");
+            let kind =
+                brokk_bifrost_store_api::resolution::FrozenLabel::PythonClassDecoratorUnproven;
+            let label = format!("{}:{path}#class={class_site}:{spelling}", kind.label());
             let mut hash = CanonicalHasher::new(b"python-class-decorator-unproven:v1");
             hash.field("subject", label.as_bytes());
-            let reason = identities.named_semantic(
-                hash.finish(),
-                kind,
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-                &label,
-            );
+            let reason = identities.named_unaudited_semantic(hash.finish(), kind, &label);
             completion = completion.combine(&ResolutionCompletion::incomplete([
                 ResolutionIncompleteReason::UnsupportedSemantic(reason),
             ]));
@@ -1034,7 +1123,6 @@ fn class_decorator_completion(
 #[doc(hidden)]
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub fn implicit_inputs(
-    selection: &SelectedResolutionMountInventory<'_>,
     identities: &crate::analyzer::resolution::SelectedContextIdentities,
     environment: i64,
     owner: SemanticId,
@@ -1047,6 +1135,7 @@ pub fn implicit_inputs(
     let (Some(ordinal), Some(key)) = (owner.ordinal(), owner.local_key()) else {
         return Ok(None);
     };
+    let selection = mutations.selection();
     let mount = selection.mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
     if mount.semantic_language() != crate::analyzer::Language::Python {
         return Ok(None);
@@ -1228,7 +1317,7 @@ pub fn receiver_seed(
         } else {
             context.open(
                 slot,
-                "python_receiver_owner_ambiguous",
+                brokk_bifrost_store_api::resolution::FrozenLabel::PythonReceiverOwnerAmbiguous,
                 "The selected receiver has multiple exact owner rows",
             )
         });
@@ -1302,7 +1391,7 @@ pub fn receiver_seed(
             ) else {
                 return Ok(context.open(
                     slot,
-                    "python_classmethod_identity_unavailable",
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonClassmethodIdentityUnavailable,
                     "The selected classmethod builtin identity is unavailable",
                 ));
             };
@@ -1349,7 +1438,7 @@ pub fn receiver_seed(
         _ => {
             return Ok(context.open(
                 slot,
-                "python_receiver_decorator_open",
+                brokk_bifrost_store_api::resolution::FrozenLabel::PythonReceiverDecoratorOpen,
                 "The selected method has an unsupported or unresolved decorator transformation",
             ));
         }
@@ -1379,7 +1468,8 @@ fn dataclass_init_option(
     expression: u32,
 ) -> Result<Option<bool>> {
     let conn = selection.connection();
-    let args = conn.prepare_cached(
+    super::python_binding_rows::with_admitted_python_source(conn, blob, || {
+        let args = conn.prepare_cached(
         "SELECT argument.kind, label.label, site.start_byte, site.end_byte
          FROM python_member_call_arguments argument
          JOIN python_member_type_slots slot ON slot.blob_id=argument.blob_id AND slot.slot=argument.value
@@ -1389,29 +1479,30 @@ fn dataclass_init_option(
          WHERE argument.blob_id=?1 AND argument.call=?2 ORDER BY argument.ordinal",
     )?.query_map(params![blob,expression], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,Option<String>>(1)?,row.get::<_,u32>(2)?,row.get::<_,u32>(3)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut enabled = true;
-    for (kind, name, start, end) in args {
-        if kind != 1 {
-            return Ok(None);
-        }
-        if name.as_deref() != Some("init") {
-            continue;
-        }
-        let values = conn
-            .prepare_cached(
-                "SELECT node.value->>'$[1]' FROM source_structural_facts facts
+        let mut enabled = true;
+        for (kind, name, start, end) in args {
+            if kind != 1 {
+                return Ok(None);
+            }
+            if name.as_deref() != Some("init") {
+                continue;
+            }
+            let values = conn
+                .prepare_cached(
+                    "SELECT node.value->>'$[1]' FROM source_structural_facts facts
              CROSS JOIN json_each(facts.nodes) node
              WHERE facts.blob_id=?1 AND node.value->>'$[3]'=?2 AND node.value->>'$[4]'=?3
                AND json_type(node.value,'$[1]')='integer'",
-            )?
-            .query_map(params![blob, start, end], |row| row.get::<_, bool>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let [value] = values.as_slice() else {
-            return Ok(None);
-        };
-        enabled = *value;
-    }
-    Ok(Some(enabled))
+                )?
+                .query_map(params![blob, start, end], |row| row.get::<_, bool>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let [value] = values.as_slice() else {
+                return Ok(None);
+            };
+            enabled = *value;
+        }
+        Ok(Some(enabled))
+    })
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -1625,18 +1716,25 @@ pub(crate) fn dataclass_keyword_field(
         use brokk_bifrost_core::analyzer::structural::{
             code::VocabularyCode, kinds::NormalizedKind,
         };
-        let kinds = conn
-            .prepare_cached(
-                "SELECT node.value->>'$[0]' FROM python_member_sites site
+        let Some(kinds) =
+            super::python_binding_rows::with_admitted_python_source(conn, mount.blob_id(), || {
+                let kinds = conn
+                    .prepare_cached(
+                        "SELECT node.value->>'$[0]' FROM python_member_sites site
              JOIN source_structural_facts facts ON facts.blob_id=site.blob_id
              CROSS JOIN json_each(facts.nodes) node
              WHERE site.blob_id=?1 AND site.site=?2
                AND node.value->>'$[3]'=site.start_byte AND node.value->>'$[4]'=site.end_byte",
-            )?
-            .query_map(params![mount.blob_id(), expression], |row| {
-                row.get::<_, u8>(0)
+                    )?
+                    .query_map(params![mount.blob_id(), expression], |row| {
+                        row.get::<_, u8>(0)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(Some(kinds))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        else {
+            return Ok(None);
+        };
         if !kinds
             .into_iter()
             .filter_map(NormalizedKind::from_code)

@@ -1,5 +1,5 @@
 use crate::analyzer::query_batch::LimitedQueryRows;
-use crate::analyzer::reuse_verdict::{CarriesReuseVerdict, ExecutionCause, ReuseVerdict};
+use crate::analyzer::reuse_verdict::{CarriesReuseVerdict, ExecutionCause, Judged, ReuseVerdict};
 use crate::analyzer::usages::receiver_analysis::{
     ReceiverAnalysisBudget, ReceiverAnalysisWork, ReceiverBudgetLimit,
 };
@@ -54,7 +54,8 @@ impl<T> BoundedResolution<T> {
 /// Each is execution dependent, as the budget stops they replaced were: the
 /// incompleteness may come from the files or providers a request happened to
 /// see. A reason outside this list is not a session stop.
-pub const SESSION_UNAVAILABLE_REASONS: [&str; 5] = [
+pub const SESSION_UNAVAILABLE_REASONS: [&str; 6] = [
+    "python_module_mutation_facts_file_budget",
     "provider_rows_incomplete",
     "csharp_unresolved_ancestry",
     "csharp_unseeded_variable_declarator",
@@ -100,6 +101,11 @@ struct ResolutionState {
     stop: Option<ResolutionStop>,
     /// Joined at every ambient mark this session makes.
     reuse: ReuseVerdict,
+    /// How many ambient marks this session has made. A stopped session marks
+    /// again at every later observation, so a scope that opens its own capture
+    /// around part of the session's work compares this count, not the verdict,
+    /// to learn whether its capture received a mark.
+    ambient_marks: u64,
 }
 
 impl ResolutionState {
@@ -119,8 +125,13 @@ impl ResolutionState {
     #[track_caller]
     fn join_execution_dependence(&mut self) {
         crate::analyzer::carried_context::mark_execution_dependent();
-        self.reuse
-            .join_in(ReuseVerdict::ExecutionDependent(ExecutionCause::Other));
+        self.join_marked(ReuseVerdict::ExecutionDependent(ExecutionCause::Other));
+    }
+
+    /// Keep the verdict of an ambient mark this session made.
+    fn join_marked(&mut self, verdict: ReuseVerdict) {
+        self.reuse.join_in(verdict);
+        self.ambient_marks += 1;
     }
 }
 
@@ -157,6 +168,9 @@ pub struct ResolutionSession {
     /// Scope steps asked of this session, whether or not it counts or admits
     /// them, so shared work can charge other sessions what it cost.
     scope_step_calls: std::cell::Cell<usize>,
+    /// Whether this session's terminal stop was already counted; `finish`
+    /// may run several times on one latched stop.
+    stop_counted: std::cell::Cell<bool>,
     budget: Option<ReceiverAnalysisBudget>,
     total_work_limit: Option<usize>,
     cancellation: Option<CancellationToken>,
@@ -213,6 +227,7 @@ impl ResolutionSession {
             expanded_owners: RefCell::default(),
             id: next_session_id(),
             scope_step_calls: std::cell::Cell::new(0),
+            stop_counted: std::cell::Cell::new(false),
         }
     }
 
@@ -231,6 +246,7 @@ impl ResolutionSession {
             expanded_owners: RefCell::default(),
             id: next_session_id(),
             scope_step_calls: std::cell::Cell::new(0),
+            stop_counted: std::cell::Cell::new(false),
         }
     }
 
@@ -251,6 +267,7 @@ impl ResolutionSession {
             expanded_owners: RefCell::default(),
             id: next_session_id(),
             scope_step_calls: std::cell::Cell::new(0),
+            stop_counted: std::cell::Cell::new(false),
         }
     }
 
@@ -278,6 +295,7 @@ impl ResolutionSession {
             expanded_owners: RefCell::default(),
             id: next_session_id(),
             scope_step_calls: std::cell::Cell::new(0),
+            stop_counted: std::cell::Cell::new(false),
         }
     }
 
@@ -327,6 +345,31 @@ impl ResolutionSession {
         (self.finish(()), value)
     }
 
+    /// Snapshot only the stop already recorded by this session. Unlike
+    /// `finish`, this does not observe cancellation or store failure and does
+    /// not change reuse evidence.
+    pub fn current_stop(&self) -> Option<BoundedResolution<()>> {
+        let state = *self.state.borrow();
+        match state.stop {
+            Some(ResolutionStop::Exceeded(limit)) => Some(BoundedResolution::Exceeded {
+                limit,
+                work: state.work,
+            }),
+            Some(ResolutionStop::Cancelled) => {
+                Some(BoundedResolution::Cancelled { work: state.work })
+            }
+            Some(ResolutionStop::StoreFailure) => Some(BoundedResolution::Unavailable {
+                reason: "native_store_error",
+                work: state.work,
+            }),
+            Some(ResolutionStop::Unavailable(reason)) => Some(BoundedResolution::Unavailable {
+                reason,
+                work: state.work,
+            }),
+            None => None,
+        }
+    }
+
     pub fn finish<T>(&self, value: T) -> BoundedResolution<T> {
         self.observe_store_failure();
         self.observe_cancellation();
@@ -337,6 +380,17 @@ impl ResolutionSession {
             }
             *state
         };
+        // Count terminal stops independently of selected-binding joins, so
+        // #18759 can identify consumers that still lack a binding join. Count
+        // each stopped session once, however often `finish` observes it.
+        if matches!(
+            state.stop,
+            Some(ResolutionStop::Exceeded(_) | ResolutionStop::Cancelled)
+        ) && crate::profiling::counters_enabled()
+            && !self.stop_counted.replace(true)
+        {
+            crate::profile_count!("resolution_session.finish_stopped", 1);
+        }
         match state.stop {
             Some(ResolutionStop::Exceeded(limit)) => BoundedResolution::Exceeded {
                 limit,
@@ -458,7 +512,7 @@ impl ResolutionSession {
         )
         .try_allow(1)
         .expect_err("the limit is reached");
-        state.reuse.join_in(refused.reuse_verdict());
+        state.join_marked(refused.reuse_verdict());
         state.stop = Some(ResolutionStop::Exceeded(ReceiverBudgetLimit::TotalWork));
         drop(state);
         self.cancellation
@@ -726,6 +780,12 @@ impl ResolutionSession {
         self.stop(ResolutionStop::StoreFailure);
     }
 
+    /// Whether this session has stopped due to a request store failure.
+    pub fn store_failed(&self) -> bool {
+        self.observe_store_failure();
+        matches!(self.state.borrow().stop, Some(ResolutionStop::StoreFailure))
+    }
+
     fn observe_store_failure(&self) {
         if crate::analyzer::carried_context::request_store_failed() {
             self.mark_store_failure();
@@ -802,7 +862,7 @@ impl ResolutionSession {
             )
             .try_allow(1)
         }) {
-            state.reuse.join_in(refused.reuse_verdict());
+            state.join_marked(refused.reuse_verdict());
             state.stop = Some(ResolutionStop::Exceeded(ReceiverBudgetLimit::TotalWork));
             drop(state);
             self.cancellation
@@ -840,7 +900,7 @@ impl ResolutionSession {
         if let Err(refused) =
             crate::analyzer::work_budget::LimitedCounter::from_usage(*used, maximum).try_allow(1)
         {
-            state.reuse.join_in(refused.reuse_verdict());
+            state.join_marked(refused.reuse_verdict());
             state.stop = Some(ResolutionStop::Exceeded(limit));
             drop(state);
             self.cancellation
@@ -873,6 +933,29 @@ impl CarriesReuseVerdict for ResolutionSession {
     }
 }
 
+impl ResolutionSession {
+    /// Run `work`, which uses this session inside a capture it opens, and
+    /// judge it by the ambient marks the session made while it ran. Every
+    /// session mark is `Other`, so the verdict is exactly what those marks
+    /// gave the capture. A session that stopped earlier marks again when
+    /// `work` observes it, so the verdict cannot be read from a before and
+    /// after comparison of `reuse_verdict`.
+    pub fn judge_marks<T>(&self, work: impl FnOnce() -> T) -> Judged<T> {
+        let before = self.state.borrow().ambient_marks;
+        let value = work();
+        let reuse = if self.state.borrow().ambient_marks > before {
+            self.reuse_verdict()
+        } else {
+            ReuseVerdict::Content
+        };
+        debug_assert!(
+            reuse.is_content() || reuse == ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
+            "every session mark is Other: {reuse:?}"
+        );
+        Judged { value, reuse }
+    }
+}
+
 fn total_work(work: &ReceiverAnalysisWork) -> usize {
     work.charged_total()
 }
@@ -882,6 +965,64 @@ mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
 
+    #[test]
+    fn finish_stopped_counter_excludes_complete_sessions() {
+        const CHILD: &str = "BIFROST_18694_FINISH_COUNTER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "analyzer::usages::resolution_session::tests::finish_stopped_counter_excludes_complete_sessions",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "counter child failed: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "counter child must execute its exact test: {output:?}"
+            );
+            return;
+        }
+        crate::profiling::FORCE_COUNTERS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let name = "resolution_session.finish_stopped";
+        let before = crate::profiling::counters_snapshot()
+            .expect("child enables counters")
+            .get(name)
+            .copied()
+            .unwrap_or(0);
+        let complete = ResolutionSession::unbounded();
+        assert!(matches!(
+            complete.finish(()),
+            BoundedResolution::Complete { .. }
+        ));
+        let stopped =
+            ResolutionSession::bounded_with_total_work(ReceiverAnalysisBudget::default(), 1, None);
+        assert!(stopped.scope_step());
+        assert!(!stopped.scope_step());
+        assert!(matches!(
+            stopped.finish(()),
+            BoundedResolution::Exceeded { .. }
+        ));
+        // A repeated finish of the same latched stop is not a second stop.
+        assert!(matches!(
+            stopped.finish(()),
+            BoundedResolution::Exceeded { .. }
+        ));
+        let token = CancellationToken::new();
+        let cancelled = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&token));
+        token.cancel();
+        assert!(matches!(
+            cancelled.finish(()),
+            BoundedResolution::Cancelled { .. }
+        ));
+        assert!(matches!(
+            cancelled.finish(()),
+            BoundedResolution::Cancelled { .. }
+        ));
+        let after = crate::profiling::counters_snapshot().unwrap();
+        assert_eq!(after.get(name).copied(), Some(before + 2));
+    }
     #[test]
     #[hardwon(
         "#14591: replaying a reused Python initialization walk step by step made every memo hit cost the whole walk"
@@ -1491,15 +1632,17 @@ mod tests {
     }
 
     impl crate::analyzer::carried_context::ExecutionAttribution for CountingCapture {
-        fn mark_execution_dependent(&self) {
+        fn mark_execution_dependent(&self) -> bool {
             self.execution
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
         }
 
-        fn mark_budget_refusal(&self) {
+        fn mark_budget_refusal(&self) -> bool {
             self.mark_execution_dependent();
             self.budget
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
         }
     }
 
@@ -1519,6 +1662,7 @@ mod tests {
         let ambient = crate::analyzer::reuse_verdict::ReuseVerdict::from_counts(
             capture.execution.load(std::sync::atomic::Ordering::Relaxed),
             capture.budget.load(std::sync::atomic::Ordering::Relaxed),
+            0,
             0,
         );
         assert_eq!(explicit, ambient, "{case}");

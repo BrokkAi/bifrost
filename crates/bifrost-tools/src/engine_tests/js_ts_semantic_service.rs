@@ -7,7 +7,6 @@ mod js_ts_extraction_tests {
     use brokk_bifrost_analysis::analyzer::semantic::ids::AdapterSemanticsVersion;
     use brokk_bifrost_analysis::analyzer::semantic::ids::SemanticArtifactKey;
     use brokk_bifrost_analysis::analyzer::semantic::ids::SourceRevision;
-    use brokk_bifrost_analysis::analyzer::semantic::ir::artifact::ProcedureSemantics;
     use brokk_bifrost_analysis::analyzer::semantic::ir::artifact::SemanticArtifact;
     use brokk_bifrost_analysis::analyzer::semantic::provider::SemanticOutcome;
     use brokk_bifrost_analysis::analyzer::semantic::provider::SemanticProviderError;
@@ -19,8 +18,10 @@ mod js_ts_extraction_tests {
     use brokk_bifrost_analysis::analyzer::semantic::service::SemanticAdapterIdentity;
     use brokk_bifrost_analysis::analyzer::semantic::service::current_artifact_source_with_lowerer;
     use brokk_bifrost_analysis::analyzer::semantic::service::materialize_with_lowerer;
-    use brokk_bifrost_analysis::analyzer::semantic::service::retained_artifact_base_bytes;
     use brokk_bifrost_analysis::analyzer::semantic::service::retained_artifact_bytes;
+    use brokk_bifrost_analysis::analyzer::semantic::service::{
+        artifact_base_retained_bytes, artifact_exclusive_retained_bytes,
+    };
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
     use brokk_bifrost_core::analyzer::model::ProjectFile;
     use brokk_bifrost_core::retention_budget::{ENTRY_OVERHEAD_BYTES, RetainedBytes, SelfCharged};
@@ -48,10 +49,6 @@ mod js_ts_extraction_tests {
     use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 
     use brokk_bifrost_core::analyzer::model::Language;
-
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-
-    use brokk_bifrost_core::analyzer::project::Project;
 
     use brokk_bifrost_core::analyzer::project::TestProject;
 
@@ -268,7 +265,11 @@ mod js_ts_extraction_tests {
     ) {
         assert_census_charged(
             budget,
-            file.read_to_string().expect("fixture source").len(),
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap()
+            .len(),
             artifact,
         );
     }
@@ -409,23 +410,14 @@ mod js_ts_extraction_tests {
         );
     }
     #[test]
-    fn current_artifact_source_reuses_atomic_overlay_source_and_revision() {
+    fn current_artifact_source_serves_the_analyzed_project_bytes() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("root");
-        let file = write_file(&root, "src/main.ts", "export const disk = 0;\n");
-        let base: Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
-            Arc::new(TestProject::new(root.clone(), Language::TypeScript));
-        let overlay = Arc::new(OverlayProject::new(base));
         let source = "export const value = 1;\n";
-        assert!(overlay.set(file.abs_path(), source.to_owned()));
-        let project_source = overlay
-            .read_source_snapshot(&file)
-            .expect("first atomic overlay snapshot")
-            .into_source();
-        let analyzer = TreeSitterAnalyzer::new(
-            Arc::clone(&overlay) as Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
-            TypescriptAdapter,
-        );
+        let file = write_file(&root, "src/main.ts", source);
+        let project: Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
+            Arc::new(TestProject::new(root.clone(), Language::TypeScript));
+        let analyzer = TreeSitterAnalyzer::new(project, TypescriptAdapter);
         let cache = CompleteSemanticArtifactCache::default();
         let lowerer = FakeLowerer::new(FakeMode::Complete);
 
@@ -439,7 +431,7 @@ mod js_ts_extraction_tests {
         };
         let first_key = first.key().clone();
         let (_, first_source) = first.into_parts();
-        assert!(Arc::ptr_eq(&project_source, &first_source));
+        assert_eq!(&*first_source, source);
         assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 0);
 
         let artifact = {
@@ -455,32 +447,14 @@ mod js_ts_extraction_tests {
             )
             .available_value()
             .cloned()
-            .expect("first overlay artifact")
+            .expect("first artifact")
         };
         assert_eq!(artifact.key(), &first_key);
-
-        // A new overlay revision invalidates the old artifact even when its
-        // source bytes (and therefore content identity) are unchanged.
-        assert!(overlay.set(file.abs_path(), source.to_owned()));
-        let second = {
-            let _scope = AnalyzerQueryScope::new(&analyzer);
-            current_artifact_source_with_lowerer(&analyzer, &lowerer, &file, source.len())
-                .expect("second artifact source lookup")
-                .held_or_refused()
-                .unwrap()
-                .expect("second artifact source")
-        };
-        assert_eq!(second.source(), source);
-        assert_eq!(
-            first_key.revision().content(),
-            second.key().revision().content()
-        );
-        assert_ne!(artifact.key(), second.key());
 
         let _scope = AnalyzerQueryScope::new(&analyzer);
         assert!(matches!(
             current_artifact_source_with_lowerer(&analyzer, &lowerer, &file, source.len() - 1)
-                .expect("bounded overlay lookup"),
+                .expect("bounded artifact lookup"),
             brokk_bifrost_analysis::analyzer::semantic::SemanticArtifactSourceOutcome::Refused(_)
         ));
     }
@@ -761,12 +735,12 @@ mod js_ts_extraction_tests {
         drop(artifact);
         // Logical eviction precedes Moka's epoch-reclamation grace period.
         // Cache-only ownership is already excluded from the resident census.
-        brokk_bifrost_core::test_support::wait_for_nonzero_count(
-            || {
+        assert!(
+            brokk_bifrost_core::test_support::wait_for_epoch_reclamation(|| {
                 assert_eq!(cache.len(), 0);
-                usize::from(allocation.strong_count() == 0)
-            },
-            "evicted semantic allocation did not finish epoch reclamation",
+                allocation.strong_count() == 0
+            }),
+            "evicted semantic allocation did not finish epoch reclamation"
         );
         assert_eq!(budget.resident().nested_entries, 0);
         assert_eq!(budget.resident().owned_text_bytes, 0);
@@ -1099,61 +1073,6 @@ mod js_ts_extraction_tests {
                 .is_complete()
         );
         assert_eq!(lowerer.calls(), 1);
-    }
-    #[test]
-    fn adjacent_overlay_revisions_do_not_reuse_stale_artifacts() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("root");
-        let file = write_file(&root, "src/main.ts", "export const value = 0;\n");
-        let base: Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
-            Arc::new(TestProject::new(root.clone(), Language::TypeScript));
-        let overlay = Arc::new(OverlayProject::new(base));
-        let analyzer = TreeSitterAnalyzer::new(overlay.clone(), TypescriptAdapter);
-        let cache = CompleteSemanticArtifactCache::default();
-        let lowerer = FakeLowerer::new(FakeMode::Complete);
-
-        assert!(overlay.set(file.abs_path(), "export const value = 1;\n".to_string()));
-        let mut budget = SemanticBudget::default();
-        let SemanticOutcome::Complete { value: first, .. } = materialize(
-            &analyzer,
-            &cache,
-            &lowerer,
-            &file,
-            &mut budget,
-            &brokk_bifrost_core::cancellation::CancellationToken::default(),
-        ) else {
-            panic!("first overlay")
-        };
-        assert!(overlay.set(file.abs_path(), "export const value = 2;\n".to_string()));
-        let mut budget = SemanticBudget::default();
-        let SemanticOutcome::Complete { value: second, .. } = materialize(
-            &analyzer,
-            &cache,
-            &lowerer,
-            &file,
-            &mut budget,
-            &brokk_bifrost_core::cancellation::CancellationToken::default(),
-        ) else {
-            panic!("second overlay")
-        };
-
-        assert_ne!(first.key().revision(), second.key().revision());
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert!(overlay.set(file.abs_path(), "export const value = 1;\n".to_string()));
-        let mut budget = SemanticBudget::default();
-        let SemanticOutcome::Complete { value: third, .. } = materialize(
-            &analyzer,
-            &cache,
-            &lowerer,
-            &file,
-            &mut budget,
-            &brokk_bifrost_core::cancellation::CancellationToken::default(),
-        ) else {
-            panic!("third overlay")
-        };
-        assert_ne!(first.key().revision(), third.key().revision());
-        assert!(!Arc::ptr_eq(&first, &third));
-        assert_eq!(lowerer.calls(), 3);
     }
     #[test]
     fn independently_validated_cancelled_partial_is_charged_but_not_cached() {
@@ -1534,17 +1453,17 @@ mod js_ts_extraction_tests {
         let call_index_bytes = artifact
             .procedures()
             .iter()
-            .map(ProcedureSemantics::call_indexes_retained_bytes)
+            .map(|procedure| procedure.call_indexes_retained_bytes())
             .sum::<u64>();
         let value_identity_index_bytes = artifact
             .procedures()
             .iter()
-            .map(ProcedureSemantics::value_identity_index_retained_bytes)
+            .map(|procedure| procedure.value_identity_index_retained_bytes())
             .sum::<u64>();
         let callable_selection_dominance_bytes = artifact
             .procedures()
             .iter()
-            .map(ProcedureSemantics::callable_selection_dominance_reserved_bytes)
+            .map(|procedure| procedure.callable_selection_dominance_reserved_bytes())
             .sum::<u64>();
         let lexical_children_index_bytes = artifact.lexical_children_index_retained_bytes();
         let call_source_extent_bytes = artifact.call_source_extents_retained_bytes();
@@ -1552,34 +1471,42 @@ mod js_ts_extraction_tests {
             call_index_bytes > 0,
             "fixture must retain derived call-phase indexes"
         );
-        let base_bytes = retained_artifact_base_bytes(&artifact);
+        let base_bytes = artifact_base_retained_bytes(
+            artifact
+                .base_allocation()
+                .expect("an ordinary artifact has a base container"),
+        );
         let retained_bytes = retained_artifact_bytes(artifact.key(), &artifact);
         assert_eq!(
             retained_bytes,
-            base_bytes
-                .saturating_add(call_index_bytes)
-                .saturating_add(callable_selection_dominance_bytes)
-                .saturating_add(
-                    artifact
-                        .procedures()
-                        .iter()
-                        .map(ProcedureSemantics::call_gap_index_reserved_bytes)
-                        .sum::<u64>()
-                )
-                .saturating_add(value_identity_index_bytes)
-                .saturating_add(lexical_children_index_bytes)
-                .saturating_add(call_source_extent_bytes),
+            base_bytes.saturating_add(artifact_exclusive_retained_bytes(&artifact)),
+            "an artifact weighs its base container plus what it holds alone"
+        );
+        let derived_index_bytes = call_index_bytes
+            .saturating_add(callable_selection_dominance_bytes)
+            .saturating_add(
+                artifact
+                    .procedures()
+                    .iter()
+                    .map(|procedure| procedure.call_gap_index_reserved_bytes())
+                    .sum::<u64>(),
+            )
+            .saturating_add(value_identity_index_bytes)
+            .saturating_add(lexical_children_index_bytes)
+            .saturating_add(call_source_extent_bytes);
+        assert!(
+            base_bytes >= derived_index_bytes,
             "cache weight must include every derived semantic-index allocation"
         );
 
         assert_eq!(
-            artifact.allocation_charge().bytes(),
+            artifact.allocation_charge().bytes() + artifact.base_charged_bytes(),
             retained_bytes,
-            "the self-charged artifact includes its derived indexes"
+            "the self-charged artifact and its container include its derived indexes"
         );
     }
     #[test]
-    fn dialect_and_source_origin_are_part_of_snapshot_identity() {
+    fn dialect_is_part_of_snapshot_identity() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("root");
         let source = "export const value = 1;\n";
@@ -1587,8 +1514,7 @@ mod js_ts_extraction_tests {
         let tsx = write_file(&root, "src/same.tsx", source);
         let base: Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
             Arc::new(TestProject::new(root.clone(), Language::TypeScript));
-        let overlay = Arc::new(OverlayProject::new(base));
-        let analyzer = TreeSitterAnalyzer::new(overlay.clone(), TypescriptAdapter);
+        let analyzer = TreeSitterAnalyzer::new(base, TypescriptAdapter);
         let cache = CompleteSemanticArtifactCache::default();
         let lowerer = FakeLowerer::new(FakeMode::Complete);
 
@@ -1619,29 +1545,7 @@ mod js_ts_extraction_tests {
             panic!("tsx artifact")
         };
         assert_ne!(disk.key().language(), tsx_artifact.key().language());
-
-        assert!(overlay.set(ts.abs_path(), source.to_string()));
-        let mut budget = SemanticBudget::default();
-        let SemanticOutcome::Complete {
-            value: overlay_artifact,
-            ..
-        } = materialize(
-            &analyzer,
-            &cache,
-            &lowerer,
-            &ts,
-            &mut budget,
-            &brokk_bifrost_core::cancellation::CancellationToken::default(),
-        )
-        else {
-            panic!("overlay artifact")
-        };
-        assert_ne!(disk.key(), overlay_artifact.key());
         assert!(matches!(disk.key().revision(), SourceRevision::Disk { .. }));
-        assert!(matches!(
-            overlay_artifact.key().revision(),
-            SourceRevision::Overlay { .. }
-        ));
     }
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -1726,6 +1630,21 @@ mod js_ts_extraction_tests {
             budget.used().source_bytes,
             "export const value = 1;\n".len()
         );
+        assert_eq!(cache.len(), 0);
+        let retry_cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let retry = materialize(
+            &analyzer,
+            &cache,
+            &lowerer,
+            &file,
+            &mut SemanticBudget::default(),
+            &retry_cancellation,
+        );
+        assert!(matches!(
+            retry,
+            SemanticOutcome::Cancelled { partial: None, .. }
+        ));
+        assert_eq!(lowerer.calls(), 2);
         assert_eq!(cache.len(), 0);
     }
     #[test]

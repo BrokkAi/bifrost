@@ -1,6 +1,9 @@
 use crate::imports::parse_ruby_load_syntax;
 use crate::local_bindings::PrimaryLocalBindings;
-use crate::mixins::{encode_mixin_relation, encode_superclass_relation, mixin_specs_for_call};
+use crate::mixins::{
+    RubyConstantPath, RubySuperclass, encode_mixin_relation, encode_superclass_relation,
+    is_constant_path, mixin_specs_for_call,
+};
 use crate::structural::{RUBY_STRUCTURAL_SPEC, is_nested_scope_root, is_value_read_position};
 use brokk_bifrost_core::analyzer::fq_name::{FqName, SegmentKind, segment_interner};
 use brokk_bifrost_core::analyzer::model::{
@@ -112,13 +115,41 @@ struct RubyWork<'tree> {
 struct RubyBodyContext {
     /// The field-declaring context assignments under this node belong to.
     fields: Option<usize>,
-    /// Index into the walk's lexical scope table.
+    /// Index into the walk's [`RubyLexicalScopes`].
     lexical_scope: usize,
     /// The innermost directly enclosing module, until a class, a method or a
     /// `module_function` call cuts it.
     module: Option<usize>,
     /// The mixin container whose `include`/`extend` calls this node may add to.
     mixin: Option<usize>,
+}
+
+/// The declaration walk's lexical scope table. Entry 0 is the top level; each
+/// other entry is one `class`/`module` body: the segments of the namespace it
+/// opens and the index of the entry that encloses it.
+struct RubyLexicalScopes(Vec<(Vec<String>, usize)>);
+
+impl RubyLexicalScopes {
+    fn segments(&self, scope: usize) -> &[String] {
+        &self.0[scope].0
+    }
+
+    fn push(&mut self, segments: Vec<String>, enclosing: usize) -> usize {
+        self.0.push((segments, enclosing));
+        self.0.len() - 1
+    }
+
+    /// `Module.nesting` inside `scope`: each enclosing body's `$`-joined
+    /// namespace, innermost first.
+    fn nesting(&self, mut scope: usize) -> Vec<String> {
+        let mut nesting = Vec::new();
+        while scope != 0 {
+            let (segments, enclosing) = &self.0[scope];
+            nesting.push(segments.join("$"));
+            scope = *enclosing;
+        }
+        nesting
+    }
 }
 
 #[derive(Default)]
@@ -195,7 +226,7 @@ impl RubyVisitor<'_> {
             .drain(..)
             .map(|work| (work.node.id(), work))
             .collect();
-        let mut lexical_scopes = vec![Vec::<String>::new()];
+        let mut lexical_scopes = RubyLexicalScopes(vec![(Vec::new(), 0)]);
         let mut walk = vec![(root, None, root_bindings, RubyBodyContext::default())];
         while let Some((node, parent, inherited_bindings, enclosing)) = walk.pop() {
             let mut body = self.descend(node, enclosing, &mut lexical_scopes);
@@ -236,7 +267,7 @@ impl RubyVisitor<'_> {
                     kind: syntax.kind,
                     has_receiver: syntax.has_receiver,
                     autoload_constant: syntax.constant.map(|constant| {
-                        let mut name = lexical_scopes[body.lexical_scope].clone();
+                        let mut name = lexical_scopes.segments(body.lexical_scope).to_vec();
                         name.push(constant);
                         name
                     }),
@@ -280,8 +311,9 @@ impl RubyVisitor<'_> {
                     .expect("Ruby structural collection is unbounded");
                 let mut sink = structural.role_sink(&mut self.source_facts);
                 spec.extract(node, kind, &mut sink);
+                let parts = sink.into_parts();
                 structural
-                    .accept_roles(fact, sink.into_parts())
+                    .accept_roles(fact, parts)
                     .expect("Ruby structural roles are unbounded");
                 structural_parent = Some(fact);
             }
@@ -304,7 +336,19 @@ impl RubyVisitor<'_> {
             }
             if let Some(work) = statements.remove(&node.id()) {
                 if !field_assignment {
-                    self.visit_statement(node, &work.segments, work.parent.as_ref(), &mut pending);
+                    // A superclass is evaluated outside the class body it names.
+                    let outer_nesting = if node.kind() == "class" {
+                        lexical_scopes.nesting(enclosing.lexical_scope)
+                    } else {
+                        Vec::new()
+                    };
+                    self.visit_statement(
+                        node,
+                        &work.segments,
+                        work.parent.as_ref(),
+                        &outer_nesting,
+                        &mut pending,
+                    );
                 }
                 statements.extend(pending.drain(..).map(|work| (work.node.id(), work)));
             }
@@ -316,16 +360,23 @@ impl RubyVisitor<'_> {
             if matches!(node.kind(), "assignment" | "operator_assignment") {
                 body.fields = None;
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    walk.push((child, structural_parent, binding_scope, body));
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
+                node,
+                &mut walk,
+                |child| (child, structural_parent, binding_scope, body),
+            );
         }
         assert!(
             statements.is_empty(),
             "Ruby statement admission must follow primary nodes"
         );
+        // A class or module reopened in this file is one declaration with one
+        // container per block, so its relations are the union of its blocks',
+        // in source order. Ruby ignores a repeated `include` of one module, and
+        // a reopened block may repeat its superclass; exact repeats are kept
+        // once.
+        let mut relations_by_owner: Vec<(CodeUnit, Vec<(String, String)>)> = Vec::new();
+        let mut owner_slots: HashMap<CodeUnit, usize> = HashMap::default();
         for root in 0..self.mixin_containers.len() {
             let Some((owner, mut relations)) = self.mixin_containers[root].owner.take() else {
                 continue;
@@ -338,6 +389,18 @@ impl RubyVisitor<'_> {
                 relations.append(&mut self.mixin_containers[container].relations);
                 pending.extend(self.mixin_containers[container].children.iter().copied());
             }
+            let slot = *owner_slots.entry(owner.clone()).or_insert_with(|| {
+                relations_by_owner.push((owner, Vec::new()));
+                relations_by_owner.len() - 1
+            });
+            let owned = &mut relations_by_owner[slot].1;
+            for relation in relations {
+                if !owned.contains(&relation) {
+                    owned.push(relation);
+                }
+            }
+        }
+        for (owner, relations) in relations_by_owner {
             if relations.is_empty() {
                 self.parsed.raw_supertypes.remove(&owner);
                 self.parsed.supertype_lookup_paths.remove(&owner);
@@ -409,7 +472,7 @@ impl RubyVisitor<'_> {
         &mut self,
         node: Node<'_>,
         enclosing: RubyBodyContext,
-        lexical_scopes: &mut Vec<Vec<String>>,
+        lexical_scopes: &mut RubyLexicalScopes,
     ) -> RubyBodyContext {
         let mut body = enclosing;
         if matches!(node.kind(), "class" | "module")
@@ -419,24 +482,27 @@ impl RubyVisitor<'_> {
             let mut segments = if path.absolute {
                 Vec::new()
             } else {
-                lexical_scopes[body.lexical_scope].clone()
+                lexical_scopes.segments(body.lexical_scope).to_vec()
             };
             segments.extend(path.segments);
-            body.lexical_scope = lexical_scopes.len();
-            lexical_scopes.push(segments);
+            body.lexical_scope = lexical_scopes.push(segments, body.lexical_scope);
         }
         if let Some(root) = self.mixin_roots.remove(&node.id()) {
             body.mixin = Some(root);
         } else if let Some(container) = body.mixin {
             body.mixin = if node.kind() == "call" {
-                self.mixin_containers[container].relations.extend(
-                    mixin_specs_for_call(node, self.source)
-                        .into_iter()
-                        .map(|spec| {
-                            let encoded = encode_mixin_relation(&spec);
-                            (spec.raw_target, encoded)
-                        }),
-                );
+                let specs = if crate::mixins::is_mixin_call(node, self.source) {
+                    let nesting = lexical_scopes.nesting(body.lexical_scope);
+                    mixin_specs_for_call(node, self.source, &nesting)
+                } else {
+                    Vec::new()
+                };
+                self.mixin_containers[container]
+                    .relations
+                    .extend(specs.into_iter().map(|spec| {
+                        let encoded = encode_mixin_relation(&spec);
+                        (spec.path.joined(), encoded)
+                    }));
                 namespace_call_block(node, self.source)
                     .is_some()
                     .then(|| self.child_mixin_container(container))
@@ -509,11 +575,12 @@ impl RubyVisitor<'_> {
         node: Node<'tree>,
         segments: &[String],
         parent: Option<&CodeUnit>,
+        outer_nesting: &[String],
         stack: &mut Vec<RubyWork<'tree>>,
     ) {
         match node.kind() {
-            "class" => self.visit_class_like(node, segments, parent, false, stack),
-            "module" => self.visit_class_like(node, segments, parent, true, stack),
+            "class" => self.visit_class_like(node, segments, parent, outer_nesting, false, stack),
+            "module" => self.visit_class_like(node, segments, parent, outer_nesting, true, stack),
             "singleton_class" => {
                 // `class << self` — its methods belong to the enclosing type.
                 if let Some(body) = node.child_by_field_name("body") {
@@ -542,6 +609,7 @@ impl RubyVisitor<'_> {
         node: Node<'tree>,
         segments: &[String],
         parent: Option<&CodeUnit>,
+        outer_nesting: &[String],
         is_module: bool,
         stack: &mut Vec<RubyWork<'tree>>,
     ) {
@@ -584,12 +652,9 @@ impl RubyVisitor<'_> {
         self.parsed
             .add_signature(code_unit.clone(), first_line(node, self.source));
 
-        let owner_relations = extract_ruby_supertypes(node, self.source)
+        let owner_relations = ruby_superclass(node, self.source, outer_nesting)
             .into_iter()
-            .map(|target| {
-                let encoded = encode_superclass_relation(&target);
-                (target, encoded)
-            })
+            .map(|(raw, superclass)| (raw, encode_superclass_relation(&superclass)))
             .collect();
         let root = self.mixin_containers.len();
         self.mixin_containers.push(RubyMixinContainer {
@@ -1169,28 +1234,29 @@ pub fn extract_name_path(name_node: Node<'_>, source: &str) -> RubyNamePath {
     path
 }
 
-/// Renders a `constant`/`scope_resolution` reference node into the internal
-/// `$`-joined name used as a `CodeUnit` key (e.g. `A::B` -> `A$B`).
-pub fn qualified_internal_name(node: Node<'_>, source: &str) -> Option<String> {
-    let segments = extract_name_segments(node, source);
-    (!segments.is_empty()).then(|| segments.join("$"))
-}
-
-/// Collects a class/module's true superclass. Ruby mixins are intentionally not
-/// type hierarchy ancestors; they are modeled separately for method lookup.
-fn extract_ruby_supertypes(node: Node<'_>, source: &str) -> Vec<String> {
-    let mut supertypes = Vec::new();
-
-    if let Some(superclass) = node.child_by_field_name("superclass") {
-        let mut cursor = superclass.walk();
-        if let Some(expr) = superclass.named_children(&mut cursor).next()
-            && let Some(name) = qualified_internal_name(expr, source)
-        {
-            supertypes.push(name);
-        }
+/// A class's true superclass, written in `outer_nesting`, with its persisted
+/// `raw_supertypes` text. Ruby mixins are intentionally not type hierarchy
+/// ancestors; they are modeled separately for method lookup.
+fn ruby_superclass(
+    node: Node<'_>,
+    source: &str,
+    outer_nesting: &[String],
+) -> Option<(String, RubySuperclass)> {
+    let superclass = node.child_by_field_name("superclass")?;
+    let mut cursor = superclass.walk();
+    let expr = superclass.named_children(&mut cursor).next()?;
+    let raw = extract_name_segments(expr, source).join("$");
+    if raw.is_empty() {
+        return None;
     }
-
-    supertypes
+    let path = is_constant_path(expr)
+        .then(|| RubyConstantPath::from_node(expr, source, outer_nesting))
+        .flatten();
+    let superclass = match path {
+        Some(path) => RubySuperclass::Path(path),
+        None => RubySuperclass::Expression(ruby_node_text(expr, source).trim().to_owned()),
+    };
+    Some((raw, superclass))
 }
 
 /// Extracts the bare name from a literal `attr_*`/`alias_method` argument,

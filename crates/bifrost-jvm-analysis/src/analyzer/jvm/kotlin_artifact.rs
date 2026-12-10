@@ -1,7 +1,3 @@
-use crate::analyzer::jvm::java_artifact::ZipDirectoryStatus;
-
-use crate::analyzer::jvm::java_artifact::zip_directory_status;
-
 use crate::analyzer::jvm::parent_index;
 
 use crate::analyzer::jvm::restrict_effective_visibility;
@@ -14,23 +10,25 @@ use brokk_bifrost_core::analyzer::common::node_source_text_trimmed;
 
 use crate::analyzer::kotlin::language;
 #[cfg(test)]
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactPackProducer;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactPackProducer;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProduction;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProduction;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProductionRequest;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProductionRequest;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredPayload;
 
+use brokk_bifrost_analysis::analyzer::semantic_model::Completeness;
+
 use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredShard;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::HierarchyFact;
 
@@ -40,7 +38,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::Locator;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::MemberFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::MemberIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::MemberIdentity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::MemberKind;
 
@@ -54,7 +52,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::StructuredTypeExpression;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::TypeFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::TypeIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::TypeIdentity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::TypeKind;
 
@@ -62,13 +60,13 @@ use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Visibility;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::validate::is_canonical_relative_path;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::validate::is_canonical_relative_path;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::member_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::member_declaration_id;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_artifact_while;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact_while;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::type_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::type_declaration_id;
 
 use brokk_bifrost_core::analyzer::parsed_file::ParsedFile;
 
@@ -133,7 +131,7 @@ impl KnownTypes {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KotlinSourceJarPackProducer;
 
-brokk_bifrost_semantic::implement_external_artifact_pack_producer!(
+brokk_bifrost_semantic_model::implement_external_artifact_pack_producer!(
     KotlinSourceJarPackProducer,
     produce
 );
@@ -161,7 +159,7 @@ impl KotlinSourceJarPackProducer {
         cancellation: Option<&CancellationToken>,
     ) -> ArtifactProduction {
         if request.artifact_kind != ExternalArtifactKind::KotlinSourceJar {
-            return brokk_bifrost_semantic::analyzer::semantic_model::producer::failed_artifact_production(
+            return brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production(
                 "artifact.kind",
                 "Kotlin producer requires a Kotlin source JAR artifact",
                 limits,
@@ -183,24 +181,8 @@ impl KotlinSourceJarPackProducer {
         cancellation: Option<&CancellationToken>,
         artifact: &ExactArtifact,
     ) -> ArtifactProduction {
-        match zip_directory_status(artifact.bytes()) {
-            ZipDirectoryStatus::Valid => {}
-            ZipDirectoryStatus::Exceeded => {
-                return brokk_bifrost_semantic::analyzer::semantic_model::producer::failed_artifact_production(
-                    "limit.archive_directory",
-                    "Kotlin JAR central directory exceeds bounded entry or byte limits",
-                    limits,
-                );
-            }
-            ZipDirectoryStatus::Invalid => {
-                return brokk_bifrost_semantic::analyzer::semantic_model::producer::failed_artifact_production(
-                    "kotlin.archive.invalid",
-                    "artifact has an invalid ZIP/JAR central directory",
-                    limits,
-                );
-            }
-        }
         let mut diagnostics = BoundedProducerDiagnostics::new(limits);
+        let mut semantic_loss = false;
         let entries = match crate::analyzer::jvm::source_archive_entries(
             artifact,
             &[".kt"],
@@ -209,9 +191,13 @@ impl KotlinSourceJarPackProducer {
             limits,
             cancellation,
             &mut diagnostics,
+            &mut semantic_loss,
         ) {
             Ok(entries) => entries,
-            Err(production) => return *production,
+            Err(mut production) => {
+                production.artifact_sha256 = Some(artifact.sha256().to_owned());
+                return *production;
+            }
         };
 
         if limits.max_records == 0 {
@@ -226,6 +212,7 @@ impl KotlinSourceJarPackProducer {
                 Vec::new(),
                 Vec::new(),
                 diagnostics,
+                true,
             );
         }
 
@@ -235,14 +222,17 @@ impl KotlinSourceJarPackProducer {
         let mut inventory_diagnostics = BoundedProducerDiagnostics::new(limits);
         for (name, source) in &entries {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return brokk_bifrost_semantic::analyzer::semantic_model::producer::failed_artifact_production(
+                let mut failed = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production(
                     "artifact.cancelled",
                     "Kotlin archive production was cancelled",
                     limits,
                 );
+                failed.artifact_sha256 = Some(artifact.sha256().to_owned());
+                return failed;
             }
             inventoried_entries += 1;
             let Some((_, parsed)) = parse_entry(name, source, &mut inventory_diagnostics) else {
+                semantic_loss = true;
                 continue;
             };
             let available = limits.max_records.saturating_sub(inventoried_records);
@@ -262,6 +252,7 @@ impl KotlinSourceJarPackProducer {
                 .declarations()
                 .len()
                 .saturating_add(usize::from(!parsed.package_name.is_empty()));
+            semantic_loss |= records > available;
             inventoried_records = inventoried_records
                 .saturating_add(records)
                 .min(limits.max_records);
@@ -269,6 +260,12 @@ impl KotlinSourceJarPackProducer {
                 break;
             }
         }
+        // The name index deliberately stops retaining an overfull candidate
+        // family; its missing candidates cannot certify a complete receipt.
+        semantic_loss |= known_types
+            .by_simple_name
+            .values()
+            .any(|values| values.len() > MAX_NESTED_NAME_CANDIDATES);
         let mut types = Vec::new();
         let mut members = Vec::new();
         let mut remaining = limits.max_records;
@@ -283,13 +280,16 @@ impl KotlinSourceJarPackProducer {
                 break;
             }
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return brokk_bifrost_semantic::analyzer::semantic_model::producer::failed_artifact_production(
+                let mut failed = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production(
                     "artifact.cancelled",
                     "Kotlin archive production was cancelled",
                     limits,
                 );
+                failed.artifact_sha256 = Some(artifact.sha256().to_owned());
+                return failed;
             }
             let Some((tree, parsed)) = parse_entry(&name, &source, &mut diagnostics) else {
+                semantic_loss = true;
                 continue;
             };
             let mut stack = vec![tree.root_node()];
@@ -305,6 +305,7 @@ impl KotlinSourceJarPackProducer {
                 stack.extend(node.named_children(&mut cursor));
             }
             if context_function_type {
+                semantic_loss = true;
                 diagnostics.warning_for_source_entry(
                     "kotlin.source.context_function_type",
                     Some(name.clone()),
@@ -322,11 +323,13 @@ impl KotlinSourceJarPackProducer {
                 &mut signature_limit_hit,
                 &mut remaining,
                 &mut limit_hit,
+                &mut semantic_loss,
             );
             types.append(&mut entry_types);
             members.append(&mut entry_members);
         }
         if limit_hit {
+            semantic_loss = true;
             diagnostics.warning(
                 "limit.records",
                 None,
@@ -337,6 +340,7 @@ impl KotlinSourceJarPackProducer {
             );
         }
         if signature_limit_hit {
+            semantic_loss = true;
             diagnostics.warning(
                 "limit.signature_depth",
                 None,
@@ -346,13 +350,35 @@ impl KotlinSourceJarPackProducer {
                 ),
             );
         }
+        let mut owners = brokk_bifrost_core::hash::HashSet::default();
+        for ty in &types {
+            if !ty
+                .aliases
+                .iter()
+                .any(|alias| alias == KOTLIN_PACKAGE_MARKER)
+                && !owners.insert(ty.id.clone())
+            {
+                semantic_loss = true;
+            }
+        }
         merge_types(&mut types);
         types.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         members.sort_unstable_by(|left, right| {
             (&left.owner, &left.name, &left.id).cmp(&(&right.owner, &right.name, &right.id))
         });
-        members.dedup_by(|left, right| left.id == right.id);
-        finish(request, artifact.sha256(), types, members, diagnostics)
+        members.dedup_by(|left, right| {
+            let duplicate = left.id == right.id;
+            semantic_loss |= duplicate;
+            duplicate
+        });
+        finish(
+            request,
+            artifact.sha256(),
+            types,
+            members,
+            diagnostics,
+            semantic_loss,
+        )
     }
 }
 
@@ -421,6 +447,11 @@ fn source_shape_within_limits(root: Node<'_>, source: &str) -> bool {
         .map(|node| (node, package_bytes))
         .collect::<Vec<_>>();
     while let Some((node, owner_bytes)) = stack.pop() {
+        if matches!(node.kind(), "type_identifier" | "simple_identifier")
+            && node_source_text_trimmed(node, source).len() > MAX_QUALIFIED_NAME_BYTES
+        {
+            return false;
+        }
         let declaration = matches!(
             node.kind(),
             "class_declaration"
@@ -477,6 +508,7 @@ fn entry_facts(
     signature_limit_hit: &mut bool,
     remaining: &mut usize,
     limit_hit: &mut bool,
+    semantic_loss: &mut bool,
 ) -> (Vec<TypeFact>, Vec<MemberFact>) {
     let parents = parent_index(parsed);
     let mut declarations = parsed.declarations().iter().collect::<Vec<_>>();
@@ -492,11 +524,13 @@ fn entry_facts(
         types.push(package_fact(entry, &parsed.package_name));
     }
     for declaration in declarations.iter().copied().filter(|unit| unit.is_class()) {
-        let Some(visibility) = effective_visibility(tree, source, parsed, declaration, &parents)
+        let Some(visibility) =
+            effective_visibility(tree, source, parsed, declaration, &parents, semantic_loss)
         else {
             continue;
         };
         let Some(node) = declaration_node(tree, parsed, declaration) else {
+            *semantic_loss = true;
             continue;
         };
         if !take_record(remaining, limit_hit) {
@@ -504,6 +538,7 @@ fn entry_facts(
         }
         let name = declaration.fq_name();
         if name.len() > MAX_QUALIFIED_NAME_BYTES {
+            *semantic_loss = true;
             continue;
         }
         let id = type_declaration_id(TypeIdentity {
@@ -511,6 +546,9 @@ fn entry_facts(
             name: &name,
         });
         let kind = type_kind(node, parsed.type_aliases.contains(declaration));
+        if kind == TypeKind::TypeAlias && direct_alias_type(node).is_none() {
+            *semantic_loss = true;
+        }
         type_ids.insert(declaration.clone(), id.clone());
         type_kinds.insert(declaration.clone(), kind);
         let hierarchy_owners = lexical_type_owners(
@@ -527,6 +565,7 @@ fn entry_facts(
             implemented_traits_complete: false,
             generic_trait_impls_complete: false,
             jvm_inventory: None,
+            jvm_hierarchy_only: None,
             type_parameter_defaults: Vec::new(),
             implemented_traits: Vec::new(),
             generic_trait_impls: Vec::new(),
@@ -543,18 +582,24 @@ fn entry_facts(
             has_explicit_type_terms: false,
             type_parameters: type_parameters(node, source),
             type_parameter_constraints: Vec::new(),
+            enclosing_type_parameters: Vec::new(),
+            declaration_type_parameter_bounds: None,
             underlying_type: (kind == TypeKind::TypeAlias)
                 .then(|| {
-                    direct_alias_type(node).map(|value| StructuredTypeExpression {
-                        display: bounded_text(node_source_text_trimmed(value, source)),
-                        referenced_types: vec![qualified_type_ref(
-                            value,
-                            source,
-                            parsed,
-                            known_types,
-                            max_signature_depth,
-                            signature_limit_hit,
-                        )],
+                    direct_alias_type(node).map(|value| {
+                        let text = node_source_text_trimmed(value, source);
+                        *semantic_loss |= text.len() > MAX_QUALIFIED_NAME_BYTES;
+                        StructuredTypeExpression {
+                            display: bounded_text(text),
+                            referenced_types: vec![qualified_type_ref(
+                                value,
+                                source,
+                                parsed,
+                                known_types,
+                                max_signature_depth,
+                                signature_limit_hit,
+                            )],
+                        }
                     })
                 })
                 .flatten(),
@@ -566,7 +611,12 @@ fn entry_facts(
                 .into_iter()
                 .flatten()
                 .filter_map(|name| {
-                    qualified_type_name(name, parsed, known_types, &hierarchy_owners)
+                    let qualified =
+                        qualified_type_name(name, parsed, known_types, &hierarchy_owners);
+                    if qualified.is_none() {
+                        *semantic_loss = true;
+                    }
+                    qualified
                 })
                 .map(|name| HierarchyFact {
                     hierarchy_kind: HierarchyKind::Extends,
@@ -602,14 +652,27 @@ fn entry_facts(
             break;
         }
         if declaration.fq_name().len() > MAX_QUALIFIED_NAME_BYTES {
+            *semantic_loss = true;
             continue;
         }
         let owner = parents.get(declaration);
+        if let Some(owner) = owner
+            && !type_ids.contains_key(owner)
+        {
+            // Excluded private/internal owners cannot publish their members.
+            // A visible owner missing from the emitted inventory is a loss.
+            if effective_visibility(tree, source, parsed, owner, &parents, semantic_loss).is_some()
+            {
+                *semantic_loss = true;
+            }
+            continue;
+        }
         let Some(owner_id) = owner
             .and_then(|value| type_ids.get(value))
             .cloned()
             .or_else(|| package_owner.clone())
         else {
+            *semantic_loss = true;
             continue;
         };
         let constructor = declaration.is_function()
@@ -632,13 +695,23 @@ fn entry_facts(
         let name = declaration.identifier().to_owned();
         let ranges = parsed.declaration_ranges(declaration);
         let metadata = parsed.signature_metadata.get(declaration);
+        if ranges.is_empty() {
+            *semantic_loss = true;
+        }
         for (ordinal, range) in ranges.iter().enumerate() {
             let Some(node) = exact_node(tree.root_node(), range.start_byte, range.end_byte) else {
+                *semantic_loss = true;
                 continue;
             };
-            let Some(visibility) =
-                effective_member_visibility(tree, source, parsed, declaration, node, &parents)
-            else {
+            let Some(visibility) = effective_member_visibility(
+                tree,
+                source,
+                parsed,
+                declaration,
+                node,
+                &parents,
+                semantic_loss,
+            ) else {
                 continue;
             };
             if !take_record(remaining, limit_hit) {
@@ -673,6 +746,7 @@ fn entry_facts(
                 lexical_owners,
                 max_signature_depth,
                 signature_limit_hit,
+                semantic_loss,
             );
             let declaration_type_parameters = type_parameters(node, source);
             let extension_receiver = node.child_by_field_name("receiver").map(|receiver| {
@@ -732,6 +806,8 @@ fn entry_facts(
                 parameter_types: &identity_types,
                 parameter_variadics: &[],
                 extension_receiver: None,
+                method_type_parameters: &[],
+                type_parameter_bounds: &[],
                 return_type: signature.as_ref().and_then(|value| value.returns.as_ref()),
             });
             members.push(MemberFact {
@@ -770,7 +846,15 @@ fn entry_facts(
             });
         }
     }
-    apply_extension_surfaces(&mut types, parsed, tree, source, &parents, known_types);
+    apply_extension_surfaces(
+        &mut types,
+        parsed,
+        tree,
+        source,
+        &parents,
+        known_types,
+        semantic_loss,
+    );
     (types, members)
 }
 
@@ -782,6 +866,7 @@ fn package_fact(entry: &str, name: &str) -> TypeFact {
         implemented_traits_complete: false,
         generic_trait_impls_complete: false,
         jvm_inventory: None,
+        jvm_hierarchy_only: None,
         type_parameter_defaults: Vec::new(),
         implemented_traits: Vec::new(),
         generic_trait_impls: Vec::new(),
@@ -801,6 +886,8 @@ fn package_fact(entry: &str, name: &str) -> TypeFact {
         has_explicit_type_terms: false,
         type_parameters: Vec::new(),
         type_parameter_constraints: Vec::new(),
+        enclosing_type_parameters: Vec::new(),
+        declaration_type_parameter_bounds: None,
         underlying_type: None,
         value_semantics: None,
         embedded_types: Vec::new(),
@@ -837,10 +924,14 @@ fn effective_visibility(
     parsed: &ParsedFile,
     declaration: &CodeUnit,
     parents: &HashMap<CodeUnit, CodeUnit>,
+    semantic_loss: &mut bool,
 ) -> Option<Visibility> {
     let enclosing = std::iter::successors(Some(declaration), |candidate| parents.get(*candidate))
         .map(|candidate| {
-            let node = declaration_node(tree, parsed, candidate)?;
+            let Some(node) = declaration_node(tree, parsed, candidate) else {
+                *semantic_loss = true;
+                return None;
+            };
             match kotlin_declared_visibility(node, source) {
                 KotlinDeclaredVisibility::Public => Some(Visibility::Public),
                 KotlinDeclaredVisibility::Protected => Some(Visibility::Protected),
@@ -850,6 +941,7 @@ fn effective_visibility(
     restrict_effective_visibility(Visibility::Public, enclosing)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn effective_member_visibility(
     tree: &Tree,
     source: &str,
@@ -857,6 +949,7 @@ fn effective_member_visibility(
     declaration: &CodeUnit,
     node: Node<'_>,
     parents: &HashMap<CodeUnit, CodeUnit>,
+    semantic_loss: &mut bool,
 ) -> Option<Visibility> {
     let visibility = match kotlin_declared_visibility(node, source) {
         KotlinDeclaredVisibility::Public => Visibility::Public,
@@ -865,7 +958,10 @@ fn effective_member_visibility(
     };
     let enclosing = std::iter::successors(parents.get(declaration), |owner| parents.get(*owner))
         .map(|owner| {
-            let node = declaration_node(tree, parsed, owner)?;
+            let Some(node) = declaration_node(tree, parsed, owner) else {
+                *semantic_loss = true;
+                return None;
+            };
             match kotlin_declared_visibility(node, source) {
                 KotlinDeclaredVisibility::Public => Some(Visibility::Public),
                 KotlinDeclaredVisibility::Protected => Some(Visibility::Protected),
@@ -898,14 +994,23 @@ fn signature(
     lexical_owners: &[String],
     max_depth: usize,
     depth_limit_hit: &mut bool,
+    semantic_loss: &mut bool,
 ) -> Option<Signature> {
+    if metadata.is_none() && first_named_descendant_of_kind(node, "parameter").is_some() {
+        *semantic_loss = true;
+    }
     let type_parameters = type_parameters(node, source);
     let mut vararg_seen = false;
     let parameters = metadata
         .into_iter()
         .flat_map(|value| value.parameters())
         .filter_map(|parameter| {
-            let parameter_node = exact_node(node, parameter.start_byte(), parameter.end_byte())?;
+            let Some(parameter_node) =
+                exact_node(node, parameter.start_byte(), parameter.end_byte())
+            else {
+                *semantic_loss = true;
+                return None;
+            };
             let name = first_named_child_of_kind(parameter_node, "simple_identifier")
                 .map(|value| node_source_text_trimmed(value, source))
                 .filter(|value| value.len() <= MAX_QUALIFIED_NAME_BYTES)
@@ -1607,6 +1712,7 @@ fn apply_extension_surfaces(
     source: &str,
     parents: &HashMap<CodeUnit, CodeUnit>,
     known_types: &KnownTypes,
+    semantic_loss: &mut bool,
 ) {
     let ids = types
         .iter()
@@ -1633,6 +1739,7 @@ fn apply_extension_surfaces(
             .map(CodeUnit::fq_name)
             .unwrap_or_else(|| parsed.package_name.clone());
         let Some(owner_id) = ids.get(&owner_name) else {
+            *semantic_loss = true;
             continue;
         };
         let receiver = declaration_node(tree, parsed, declaration)
@@ -1640,6 +1747,7 @@ fn apply_extension_surfaces(
             .and_then(|node| kotlin_type_spelling(node, source))
             .and_then(|name| qualified_type_name(&name, parsed, known_types, &[]));
         let Some(receiver) = receiver else {
+            *semantic_loss = true;
             continue;
         };
         surfaces.entry(owner_id.clone()).or_default().push(receiver);
@@ -1685,6 +1793,7 @@ fn finish(
     types: Vec<TypeFact>,
     members: Vec<MemberFact>,
     mut bounded: BoundedProducerDiagnostics,
+    semantic_loss: bool,
 ) -> ArtifactProduction {
     if types.is_empty() {
         bounded.error(
@@ -1713,9 +1822,10 @@ fn finish(
             deferred_yields: None,
             conditional_type_refinements: None,
             callable_values: None,
+            macro_effects: None,
         }]
     };
-    brokk_bifrost_semantic::analyzer::semantic_model::producer::finish_authored_pack_production(
+    let mut production = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::finish_authored_pack_production(
         request,
         digest,
         "bifrost-kotlin-source-jar",
@@ -1723,7 +1833,21 @@ fn finish(
         diagnostics,
         suppressed_diagnostics,
         shards,
-    )
+    );
+    if let Some(pack) = &mut production.pack {
+        let completeness = if semantic_loss {
+            Completeness::Partial
+        } else {
+            Completeness::Complete
+        };
+        pack.completeness = completeness;
+        production.completeness = completeness;
+        production.loss_report.exhaustive = true;
+        if semantic_loss {
+            production.loss_report.losses.push(brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProductionLoss::Unscoped);
+        }
+    }
+    production
 }
 
 #[cfg(test)]
@@ -1731,13 +1855,13 @@ mod tests {
 
     use crate::analyzer::jvm::kotlin_artifact::*;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::compiler::CompilerOptions;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::CompilerOptions;
 
     use brokk_bifrost_analysis::analyzer::semantic_model::Provenance;
 
     use brokk_bifrost_analysis::analyzer::semantic_model::SuppressedDiagnostics;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::compiler::compile_pack;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::compile_pack;
 
     use brokk_bifrost_analysis::test_support::write_zip;
 
@@ -1778,6 +1902,171 @@ class Other {
 }
 private fun hidden(): Unit = Unit
 "#;
+
+    #[test]
+    fn kotlin_source_receipt_and_pack_ignore_diagnostic_caps() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProductionLoss;
+        for (broken, depth_limit, record_limit, long_path, unowned, unresolved) in [
+            (false, false, false, false, false, false),
+            (true, false, false, false, false, false),
+            (false, true, false, false, false, false),
+            (false, false, true, false, false, false),
+            (false, false, false, true, false, false),
+            (false, false, false, false, true, false),
+            (false, false, false, false, false, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let archive = root.path().join("source.jar");
+            let mut entries = vec![(
+                "demo/Good.kt",
+                r#"package demo
+fun id(v: List<List<String>>): String = """#,
+            )];
+            if broken {
+                entries.push(("demo/Broken.kt", "package demo\nclass {"));
+            }
+            if unowned {
+                entries.push(("NoPackage.kt", "fun outside() = 1"));
+            }
+            if unresolved {
+                entries.push(("demo/Child.kt", "package demo\nclass Child : Unavailable()"));
+            }
+            let long_name = format!("{}.kt", "a".repeat(MAX_LOCATOR_PATH_BYTES));
+            if long_path {
+                entries.push((&long_name, "package demo\nclass Lost"));
+            }
+            write_zip(&archive, &entries);
+            let run = |max_diagnostics| {
+                KotlinSourceJarPackProducer.produce_exact_artifact(
+                    &request(archive.clone()),
+                    &ArtifactProducerLimits {
+                        max_diagnostics,
+                        max_diagnostic_message_bytes: if max_diagnostics == 0 { 0 } else { 4096 },
+                        max_signature_depth: if depth_limit { 1 } else { 64 },
+                        max_records: if record_limit { 1 } else { 250_000 },
+                        ..Default::default()
+                    },
+                )
+            };
+            let visible = run(64);
+            let suppressed = run(0);
+            assert_eq!(visible.loss_report, suppressed.loss_report);
+            assert!(visible.loss_report.exhaustive);
+            assert_eq!(
+                visible
+                    .loss_report
+                    .losses
+                    .contains(&ProductionLoss::Unscoped),
+                broken || depth_limit || record_limit || long_path || unowned || unresolved
+            );
+            let left = visible.pack.as_ref().expect("valid sibling pack");
+            let right = suppressed.pack.as_ref().expect("valid sibling pack");
+            assert_eq!(
+                left.completeness,
+                if broken || depth_limit || record_limit || long_path || unowned || unresolved {
+                    Completeness::Partial
+                } else {
+                    Completeness::Complete
+                }
+            );
+            assert_eq!(
+                serde_json::to_value(left).unwrap(),
+                serde_json::to_value(right).unwrap()
+            );
+            let left = compile_pack(left, &CompilerOptions::default()).unwrap();
+            let right = compile_pack(right, &CompilerOptions::default()).unwrap();
+            assert_eq!(left.manifest_bytes, right.manifest_bytes);
+            assert_eq!(left.shards, right.shards);
+        }
+    }
+
+    #[test]
+    fn kotlin_artifact_byte_limit_never_produces_a_clean_pack() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("source.jar");
+        write_zip(
+            &archive,
+            &[("demo/Good.kt", "package demo\nfun visible() = 1")],
+        );
+        for max_diagnostics in [0, 64] {
+            let result = KotlinSourceJarPackProducer.produce_exact_artifact(
+                &request(archive.clone()),
+                &ArtifactProducerLimits {
+                    max_artifact_bytes: 1,
+                    max_diagnostics,
+                    ..Default::default()
+                },
+            );
+            assert!(result.pack.is_none());
+            assert!(!result.loss_report.exhaustive);
+        }
+    }
+
+    #[test]
+    fn kotlin_private_owner_does_not_open_clean_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("source.jar");
+        write_zip(
+            &archive,
+            &[(
+                "demo/Private.kt",
+                "package demo\nprivate class Hidden { fun hidden() = 1 }\nfun visible() = 1",
+            )],
+        );
+        for max_diagnostics in [0, 64] {
+            let result = KotlinSourceJarPackProducer.produce_exact_artifact(
+                &request(archive.clone()),
+                &ArtifactProducerLimits {
+                    max_diagnostics,
+                    ..Default::default()
+                },
+            );
+            assert!(result.loss_report.exhaustive);
+            assert!(
+                result.loss_report.losses.is_empty(),
+                "{:#?}",
+                result.diagnostics
+            );
+            assert_eq!(
+                result.pack.as_ref().unwrap().completeness,
+                Completeness::Complete
+            );
+        }
+    }
+
+    #[test]
+    fn kotlin_inventory_cap_counts_unpublished_declarations() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProductionLoss;
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("source.jar");
+        write_zip(
+            &archive,
+            &[(
+                "demo/Private.kt",
+                "package demo\nprivate class A\nprivate class B\nprivate class C\nfun publicApi() = 1",
+            )],
+        );
+        for max_diagnostics in [0, 64] {
+            let result = KotlinSourceJarPackProducer.produce_exact_artifact(
+                &request(archive.clone()),
+                &ArtifactProducerLimits {
+                    max_records: 3,
+                    max_diagnostics,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                result
+                    .loss_report
+                    .losses
+                    .contains(&ProductionLoss::Unscoped)
+            );
+            assert_eq!(
+                result.pack.as_ref().unwrap().completeness,
+                Completeness::Partial
+            );
+        }
+    }
 
     #[test]
     fn produces_source_level_kotlin_api() {

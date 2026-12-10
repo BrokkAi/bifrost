@@ -199,7 +199,7 @@ pub fn resolve_type_batch_with_budget(
     requests
         .into_iter()
         .map(|request| {
-            let scope = crate::analyzer::AnalyzerQueryScope::independent_answer(analyzer, None);
+            let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
             let outcome = resolve_one(analyzer, &mut context, request, budget);
             (outcome, scope.read_completion().err())
         })
@@ -239,7 +239,7 @@ pub fn resolve_type_at_reference_site_with_budget(
 
 struct TypeBatchContext<'a> {
     analyzer: &'a dyn IAnalyzer,
-    sources: HashMap<ProjectFile, Result<Arc<String>, String>>,
+    sources: HashMap<ProjectFile, Arc<String>>,
     trees: HashMap<(ProjectFile, Language), Option<Tree>>,
     support: AnalyzerDefinitionLookup<'a>,
 }
@@ -255,19 +255,39 @@ impl<'a> TypeBatchContext<'a> {
     }
 
     fn source(&mut self, file: &ProjectFile) -> Result<Arc<String>, String> {
-        self.sources
-            .entry(file.clone())
-            .or_insert_with(|| read_source(self.analyzer, file).map(Arc::new))
-            .clone()
+        if let Some(source) = self.sources.get(file) {
+            return Ok(Arc::clone(source));
+        }
+        match crate::analyzer::common::complete_query_cache_fill(self.analyzer, || {
+            read_source(self.analyzer, file).map(Arc::new)
+        }) {
+            Ok(value) => {
+                if let Ok(source) = &value {
+                    self.sources.insert(file.clone(), Arc::clone(source));
+                }
+                value
+            }
+            Err(value) => value,
+        }
     }
 
+    /// The tree of `source`, cached only when `source` is the cached complete
+    /// read of `file`: a tree parsed from a gapped or uncached read must not be
+    /// paired with a later, complete reread of the same file.
     fn tree(
         &mut self,
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
         language: Language,
-        source: &str,
+        source: &Arc<String>,
     ) -> Option<Tree> {
+        let cacheable = self
+            .sources
+            .get(file)
+            .is_some_and(|cached| Arc::ptr_eq(cached, source));
+        if !cacheable {
+            return parse_tree_for_type_lookup(file, language, source);
+        }
         let key = (file.clone(), language);
         if let Some(tree) = self.trees.get(&key) {
             return tree.clone();
@@ -655,6 +675,115 @@ pub fn projection_target_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15918: a type batch reused failed or gapped source reads, or their trees, in a clean sibling scope"
+    )]
+    fn type_batch_does_not_cache_failed_or_gapped_sources() {
+        use crate::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+        use std::collections::BTreeSet;
+        struct MissingSource {
+            project: crate::analyzer::TestProject,
+            source: Option<String>,
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        impl crate::analyzer::CodeUnitIndex for MissingSource {
+            fn project(&self) -> &dyn crate::analyzer::Project {
+                &self.project
+            }
+            fn languages(&self) -> BTreeSet<Language> {
+                BTreeSet::from([Language::Java])
+            }
+            fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+                Box::new(std::iter::empty())
+            }
+            fn search_definitions(&self, _: &str, _: bool) -> BTreeSet<CodeUnit> {
+                BTreeSet::new()
+            }
+            fn enclosing_code_unit(
+                &self,
+                _: &ProjectFile,
+                _: &crate::analyzer::Range,
+            ) -> Option<CodeUnit> {
+                None
+            }
+            fn enclosing_code_unit_for_lines(
+                &self,
+                _: &ProjectFile,
+                _: usize,
+                _: usize,
+            ) -> Option<CodeUnit> {
+                None
+            }
+            fn get_skeleton(&self, _: &CodeUnit) -> Option<String> {
+                None
+            }
+            fn get_skeleton_header(&self, _: &CodeUnit) -> Option<String> {
+                None
+            }
+            fn get_sources(&self, _: &CodeUnit, _: bool) -> BTreeSet<String> {
+                BTreeSet::new()
+            }
+            fn indexed_source(&self, _: &ProjectFile) -> Option<String> {
+                self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                    "candidate source".into(),
+                ));
+                self.reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.source.clone()
+            }
+        }
+        impl IAnalyzer for MissingSource {
+            fn record_query_incomplete(&self, reason: QueryReadIncomplete) {
+                crate::analyzer::i_analyzer::record_query_incomplete_on_current_contexts(reason);
+            }
+            fn update_with_listing(
+                &self,
+                _: &BTreeSet<ProjectFile>,
+                _: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+            ) -> Self {
+                unimplemented!()
+            }
+            fn update_all(&self) -> Self {
+                unimplemented!()
+            }
+            fn find_nearest_declaration(
+                &self,
+                _: &ProjectFile,
+                _: usize,
+                _: usize,
+                _: &str,
+            ) -> Option<crate::analyzer::DeclarationInfo> {
+                None
+            }
+
+            fn is_access_expression(&self, _: &ProjectFile, _: usize, _: usize) -> bool {
+                false
+            }
+        }
+        for source in [None, Some("value = 1\n".to_owned())] {
+            let analyzer = MissingSource {
+                project: crate::analyzer::TestProject::new(std::env::temp_dir(), Language::Java),
+                source,
+                reads: Default::default(),
+            };
+            let file = ProjectFile::new(std::env::temp_dir(), "Source.java");
+            let mut context = TypeBatchContext::new(&analyzer);
+            for _ in 0..2 {
+                let item = AnalyzerQueryScope::new(&analyzer);
+                let value = context.source(&file);
+                assert_eq!(value.is_ok(), analyzer.source.is_some());
+                if let Ok(source) = &value {
+                    context.tree(&analyzer, &file, Language::None, source);
+                }
+                assert!(item.read_completion().is_err());
+            }
+            assert_eq!(analyzer.reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+            // A tree parsed from a gapped read is not kept for a later reread.
+            assert!(context.trees.is_empty());
+        }
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

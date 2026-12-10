@@ -129,6 +129,69 @@ pub struct GoHierarchyIndex {
 }
 
 impl GoHierarchyIndex {
+    pub fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::hash::allocated_table_slot_bytes;
+        let string_set = |set: &HashSet<String>| {
+            allocated_table_slot_bytes::<String>(set.capacity())
+                + set.iter().map(String::capacity).sum::<usize>()
+        };
+        let ancestors =
+            allocated_table_slot_bytes::<(String, Vec<CodeUnit>)>(self.direct_ancestors.capacity())
+                + self
+                    .direct_ancestors
+                    .iter()
+                    .map(|(name, units)| {
+                        name.capacity()
+                            + units.capacity() * std::mem::size_of::<CodeUnit>()
+                            + units.iter().map(CodeUnit::allocated_bytes).sum::<usize>()
+                    })
+                    .sum::<usize>();
+        let descendants = allocated_table_slot_bytes::<(String, HashSet<CodeUnit>)>(
+            self.direct_descendants.capacity(),
+        ) + self
+            .direct_descendants
+            .iter()
+            .map(|(name, units)| {
+                name.capacity()
+                    + allocated_table_slot_bytes::<CodeUnit>(units.capacity())
+                    + units.iter().map(CodeUnit::allocated_bytes).sum::<usize>()
+            })
+            .sum::<usize>();
+        let members = |map: &HashMap<String, Vec<GoMemberFamilyEdge>>| {
+            allocated_table_slot_bytes::<(String, Vec<GoMemberFamilyEdge>)>(map.capacity())
+                + map
+                    .iter()
+                    .map(|(name, edges)| {
+                        name.capacity()
+                            + edges.capacity() * std::mem::size_of::<GoMemberFamilyEdge>()
+                            + edges
+                                .iter()
+                                .map(|edge| {
+                                    edge.member.allocated_bytes() + edge.owner.allocated_bytes()
+                                })
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
+        };
+        let bytes = std::mem::size_of::<Self>()
+            + ancestors
+            + descendants
+            + members(&self.member_implements)
+            + members(&self.member_implemented_by)
+            + string_set(&self.supported)
+            + string_set(&self.tracked_methods)
+            + string_set(&self.unenumerated_methods);
+        #[cfg(any(test, feature = "test-support"))]
+        let bytes = bytes
+            + self.relations.capacity() * std::mem::size_of::<TypeRelation>()
+            + self
+                .relations
+                .iter()
+                .map(|relation| relation.from.allocated_bytes() + relation.to.allocated_bytes())
+                .sum::<usize>();
+        bytes.saturating_mul(2)
+    }
+
     /// Position-free answer for all hierarchy questions about one qualified name.
     pub fn read_answer(&self, name: &str) -> [u8; 32] {
         use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;

@@ -8,63 +8,9 @@ use std::collections::BTreeSet;
 // Audited FK closure of the resolution, IR and surface publication headers.
 // Keep this explicit so a schema change cannot silently widen write authority.
 const DERIVED_TABLES: &[&str] = &[
-    "candidate_macro_semantic_ir_allocations",
-    "candidate_macro_semantic_ir_blocks",
-    "candidate_macro_semantic_ir_call_arguments",
-    "candidate_macro_semantic_ir_call_control_classes",
-    "candidate_macro_semantic_ir_call_control_coverage",
-    "candidate_macro_semantic_ir_call_control_obligations",
-    "candidate_macro_semantic_ir_call_sites",
-    "candidate_macro_semantic_ir_callable_targets",
     "candidate_macro_semantic_ir_candidates",
-    "candidate_macro_semantic_ir_captures",
-    "candidate_macro_semantic_ir_cleanup_actions",
-    "candidate_macro_semantic_ir_cleanup_anchors",
-    "candidate_macro_semantic_ir_cleanup_nodes",
-    "candidate_macro_semantic_ir_cleanup_owners",
-    "candidate_macro_semantic_ir_cleanup_projection_members",
-    "candidate_macro_semantic_ir_cleanup_projections",
-    "candidate_macro_semantic_ir_control_edges",
-    "candidate_macro_semantic_ir_declaration_segments",
-    "candidate_macro_semantic_ir_drops",
-    "candidate_macro_semantic_ir_event_async_suspends",
-    "candidate_macro_semantic_ir_event_callables",
-    "candidate_macro_semantic_ir_event_offsets",
-    "candidate_macro_semantic_ir_event_synchronizations",
-    "candidate_macro_semantic_ir_event_transfers",
-    "candidate_macro_semantic_ir_events",
-    "candidate_macro_semantic_ir_evidence",
-    "candidate_macro_semantic_ir_footprint_call_target_obligations",
-    "candidate_macro_semantic_ir_footprint_coverage",
-    "candidate_macro_semantic_ir_footprint_coverage_classes",
-    "candidate_macro_semantic_ir_gaps",
-    "candidate_macro_semantic_ir_guard_facts",
-    "candidate_macro_semantic_ir_guarded_pattern_projections",
-    "candidate_macro_semantic_ir_guarded_pattern_steps",
-    "candidate_macro_semantic_ir_incomplete_facts",
-    "candidate_macro_semantic_ir_locators",
-    "candidate_macro_semantic_ir_loop_sites",
-    "candidate_macro_semantic_ir_memory_locations",
-    "candidate_macro_semantic_ir_move_outs",
-    "candidate_macro_semantic_ir_partial_flow_heads",
-    "candidate_macro_semantic_ir_partial_flows",
-    "candidate_macro_semantic_ir_pointer_accesses",
-    "candidate_macro_semantic_ir_pointer_aliases",
-    "candidate_macro_semantic_ir_pointer_invalidations",
-    "candidate_macro_semantic_ir_pointer_origins",
-    "candidate_macro_semantic_ir_points",
-    "candidate_macro_semantic_ir_ports",
     "candidate_macro_semantic_ir_procedures",
-    "candidate_macro_semantic_ir_program_point_sources",
-    "candidate_macro_semantic_ir_receiver_type_facts",
-    "candidate_macro_semantic_ir_result_type_classes",
-    "candidate_macro_semantic_ir_scope_ends",
-    "candidate_macro_semantic_ir_source_mappings",
-    "candidate_macro_semantic_ir_statement_entries",
-    "candidate_macro_semantic_ir_switch_cases",
-    "candidate_macro_semantic_ir_switch_facts",
-    "candidate_macro_semantic_ir_texts",
-    "candidate_macro_semantic_ir_values",
+    "candidate_macro_semantic_ir_publications",
     "csharp_global_using_extent",
     "legacy_resolution_declaration_visibility_properties",
     "python_binding_export_operations",
@@ -79,13 +25,11 @@ const DERIVED_TABLES: &[&str] = &[
     "python_member_call_arguments",
     "python_member_class_keywords",
     "python_member_classes",
-    "python_member_decorator_receivers",
     "python_member_decorators",
     "python_member_member_roles",
     "python_member_operation_names",
     "python_member_operations",
     "python_member_parameters",
-    "python_member_receiver_writes",
     "python_member_sites",
     "python_member_super_contexts",
     "python_member_super_members",
@@ -143,7 +87,6 @@ const DERIVED_TABLES: &[&str] = &[
     "resolution_macro_type_segments",
     "resolution_member_owner_properties",
     "resolution_member_scope_properties",
-    "resolution_member_type_coverage",
     "resolution_named_argument_labels",
     "resolution_node_catalog",
     "resolution_package_members",
@@ -180,71 +123,13 @@ const DERIVED_TABLES: &[&str] = &[
     "resolution_type_transfers",
     "resolution_typed_fact_lookups",
     "resolution_underlying_types",
-    "rust_crate_inherent_impls",
-    "rust_crate_root_references",
-    "rust_crate_trait_impls",
-    "rust_crate_unresolved_inherent_impls",
-    "rust_crate_unresolved_trait_impls",
     "rust_placement_root_route_publications",
     "rust_placement_root_route_seals",
+    "rust_placement_root_route_selections",
+    "rust_placement_root_route_witnesses",
     "rust_placement_root_routes",
-    "semantic_ir_allocations",
-    "semantic_ir_blocks",
-    "semantic_ir_call_arguments",
-    "semantic_ir_call_control_classes",
-    "semantic_ir_call_control_coverage",
-    "semantic_ir_call_control_obligations",
-    "semantic_ir_call_sites",
-    "semantic_ir_callable_targets",
-    "semantic_ir_captures",
-    "semantic_ir_cleanup_actions",
-    "semantic_ir_cleanup_anchors",
-    "semantic_ir_cleanup_nodes",
-    "semantic_ir_cleanup_owners",
-    "semantic_ir_cleanup_projection_members",
-    "semantic_ir_cleanup_projections",
-    "semantic_ir_control_edges",
-    "semantic_ir_declaration_segments",
-    "semantic_ir_drops",
-    "semantic_ir_event_async_suspends",
-    "semantic_ir_event_callables",
-    "semantic_ir_event_offsets",
-    "semantic_ir_event_synchronizations",
-    "semantic_ir_event_transfers",
-    "semantic_ir_events",
-    "semantic_ir_evidence",
-    "semantic_ir_footprint_call_target_obligations",
-    "semantic_ir_footprint_coverage",
-    "semantic_ir_footprint_coverage_classes",
-    "semantic_ir_gaps",
-    "semantic_ir_guard_facts",
-    "semantic_ir_guarded_pattern_projections",
-    "semantic_ir_guarded_pattern_steps",
-    "semantic_ir_incomplete_facts",
-    "semantic_ir_locators",
-    "semantic_ir_loop_sites",
-    "semantic_ir_memory_locations",
-    "semantic_ir_move_outs",
-    "semantic_ir_partial_flow_heads",
-    "semantic_ir_partial_flows",
-    "semantic_ir_pointer_accesses",
-    "semantic_ir_pointer_aliases",
-    "semantic_ir_pointer_invalidations",
-    "semantic_ir_pointer_origins",
-    "semantic_ir_points",
-    "semantic_ir_ports",
     "semantic_ir_procedures",
-    "semantic_ir_program_point_sources",
     "semantic_ir_publications",
-    "semantic_ir_receiver_type_facts",
-    "semantic_ir_result_type_classes",
-    "semantic_ir_scope_ends",
-    "semantic_ir_source_mappings",
-    "semantic_ir_statement_entries",
-    "semantic_ir_switch_cases",
-    "semantic_ir_switch_facts",
-    "semantic_ir_texts",
-    "semantic_ir_values",
     "surface_ids",
     "surface_sets",
 ];
@@ -312,6 +197,19 @@ fn permits_write(action: AuthAction<'_>) -> bool {
             table_name: "blobs",
             column_name: "cascade_logical_rows" | "cascade_payload_bytes",
         } => true,
+        // #11173 bounds Rust head summary repair by the parsed-content
+        // sequence. A parsed source or resolution write must advance that
+        // sequence in the same writer transaction so a recorded
+        // `summary_attempted_seq` can never claim content the transaction did
+        // not see. It carries no answer content, so it is explicit bookkeeping
+        // outside DERIVED_TABLES, like workspace_selection_epochs. The permit
+        // stays column-scoped: revision, derivation_identity,
+        // route_publication_attempt and the summary_attempted_* tuple remain
+        // outside derived publication authority.
+        AuthAction::Update {
+            table_name: "rust_crate_reconciliations",
+            column_name: "head_parsed_seq",
+        } => true,
         AuthAction::Update {
             table_name: "csharp_compilation_using_coverage",
             column_name: "publications_installed" | "reasons",
@@ -369,13 +267,17 @@ fn assert_derived_table_boundary(conn: &Connection) {
 pub fn audit_publications(
     store: &AnalyzerStore,
     prepared: Vec<PreparedAnalysisPublication>,
-) -> (
-    Vec<PersistPreparedOutcome<PreparedAnalysisPublication>>,
+) -> Result<(
+    Vec<PersistPreparedOutcome<PreparedAnalysisPublicationRows>>,
     PersistBatchStats,
     u64,
-) {
+)> {
+    let prepared = prepared
+        .into_iter()
+        .map(PreparedAnalysisPublication::into_store_payload::<PreparedAnalysisPublicationRows>)
+        .collect::<Result<Vec<_>>>()?;
     let counters = store.prepared_write_counters();
-    store.conn.execute(move |conn| {
+    Ok(store.conn.execute(move |conn| {
         assert_derived_table_boundary(conn);
         let denied = Arc::new(Mutex::new(BTreeSet::new()));
         let sink = Arc::clone(&denied);
@@ -392,7 +294,7 @@ pub fn audit_publications(
             },
             |conn| {
                 PreparedPersistenceWriter::new(conn, counters, CancellationToken::default())
-                    .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+                    .persist_prepared_blob_rows(prepared, PersistBatchTargets::PRODUCTION)
             },
         );
         assert!(
@@ -401,19 +303,20 @@ pub fn audit_publications(
             denied.lock().unwrap()
         );
         (result.0, result.1, conn.total_changes() - before)
-    })
+    }))
 }
 
 /// A sealed derived job must not reopen the canonical Rust type decoder.
 pub fn publish_without_source_recount(
     store: &AnalyzerStore,
     prepared: PreparedAnalysisPublication,
-) -> (
-    Vec<PersistPreparedOutcome<PreparedAnalysisPublication>>,
+) -> Result<(
+    Vec<PersistPreparedOutcome<PreparedAnalysisPublicationRows>>,
     PersistBatchStats,
-) {
+)> {
+    let prepared = prepared.into_store_payload::<PreparedAnalysisPublicationRows>()?;
     let counters = store.prepared_write_counters();
-    store.conn.execute(move |conn| {
+    Ok(store.conn.execute(move |conn| {
         connection_authorizer::with_test_authorizer(
             conn,
             |context: AuthContext<'_>| {
@@ -431,10 +334,10 @@ pub fn publish_without_source_recount(
             },
             |conn| {
                 PreparedPersistenceWriter::new(conn, counters, CancellationToken::default())
-                    .persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION)
+                    .persist_prepared_blob_rows(vec![prepared], PersistBatchTargets::PRODUCTION)
             },
         )
-    })
+    }))
 }
 
 /// The transaction body used by public selected-content admission. Admission
@@ -444,8 +347,9 @@ pub fn audit_selected_publication(
     owner: WorkspaceSnapshotId,
     path: String,
     prepared: PreparedParsedBlob,
-) -> resolution_publication::ResolutionContentPublicationOutcome {
-    store.conn.execute(move |conn| {
+) -> Result<resolution_publication::ResolutionContentPublicationOutcome> {
+    let prepared = prepared.into_store_payload::<PreparedParsedBlobRows>()?;
+    Ok(store.conn.execute(move |conn| {
         let denied = Arc::new(Mutex::new(BTreeSet::new()));
         let sink = Arc::clone(&denied);
         let outcome = connection_authorizer::with_test_authorizer(
@@ -485,16 +389,20 @@ pub fn audit_selected_publication(
             denied.lock().unwrap()
         );
         outcome
-    })
+    }))
 }
 
 /// Compare with the unchanged full-source publication path, including cascades.
 pub fn measure_source_replacement(
     store: &AnalyzerStore,
     prepared: Vec<PreparedParsedBlob>,
-) -> (Vec<PersistBlobOutcome>, PersistBatchStats, u64) {
+) -> Result<(Vec<PersistBlobRowsOutcome>, PersistBatchStats, u64)> {
+    let prepared = prepared
+        .into_iter()
+        .map(PreparedParsedBlob::into_store_payload::<PreparedParsedBlobRows>)
+        .collect::<Result<Vec<_>>>()?;
     let counters = store.prepared_write_counters();
-    store.conn.execute(move |conn| {
+    Ok(store.conn.execute(move |conn| {
         let before = conn.total_changes();
         let (outcomes, stats) = source_publication::repair_prepared_blobs_on_connection(
             conn,
@@ -504,7 +412,7 @@ pub fn measure_source_replacement(
             PersistBatchTargets::PRODUCTION,
         );
         (outcomes, stats, conn.total_changes() - before)
-    })
+    }))
 }
 
 /// Install a predecessor publication without changing canonical source identity.
@@ -624,26 +532,6 @@ pub fn derived_rows(store: &AnalyzerStore) -> Vec<(String, Vec<String>)> {
                     if table == "surface_sets" && column == "publication_witness" {
                         continue;
                     }
-                    // Cleanup rows have allocation-only backing IDs. Their
-                    // procedure/node/ordinal/anchor/projection keys and every
-                    // foreign key use the logical columns retained below.
-                    if column == "id"
-                        && matches!(
-                            table,
-                            "semantic_ir_cleanup_nodes"
-                                | "semantic_ir_cleanup_actions"
-                                | "semantic_ir_cleanup_anchors"
-                                | "semantic_ir_cleanup_owners"
-                                | "semantic_ir_cleanup_projections"
-                                | "candidate_macro_semantic_ir_cleanup_nodes"
-                                | "candidate_macro_semantic_ir_cleanup_actions"
-                                | "candidate_macro_semantic_ir_cleanup_anchors"
-                                | "candidate_macro_semantic_ir_cleanup_owners"
-                                | "candidate_macro_semantic_ir_cleanup_projections"
-                        )
-                    {
-                        continue;
-                    }
                     let value: rusqlite::types::Value = row.get(index).unwrap();
                     let value = match (column.as_str(), value) {
                         // Python's surface space 3 is the blob owner itself;
@@ -681,5 +569,56 @@ pub fn derived_rows(store: &AnalyzerStore) -> Vec<(String, Vec<String>)> {
             result.push((table.to_owned(), values));
         }
         result
+    })
+}
+
+/// Withdraw a derived surface while retaining its source and resolution.
+pub fn withdraw_surface(store: &AnalyzerStore, key: &BlobKey) -> Result<()> {
+    let key = key.clone();
+    store.conn.execute(move |conn| {
+        let tx = conn.transaction()?;
+        let source = SourcePublicationWitness::read(&tx, &key)?
+            .ok_or_else(|| StoreError::new("missing source for surface withdrawal"))?;
+        {
+            let _cascade = sealed_families::CascadeDelete::new(&tx);
+            tx.execute(
+                "DELETE FROM surface_sets WHERE blob_id=?1",
+                [source.blob_id()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Withdraw C# certificates and extents while retaining its resolution head.
+pub fn withdraw_csharp_extent(store: &AnalyzerStore, key: &BlobKey) -> Result<()> {
+    let key = key.clone();
+    store.conn.execute(move |conn| {
+        let tx = conn.transaction()?;
+        csharp_compilation::extent::before_blob_delete(&tx, &key)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Corrupt only the stored source-format identity, retaining otherwise-ready source.
+pub fn invalidate_source_format(store: &AnalyzerStore, key: &BlobKey) -> Result<()> {
+    let key = key.clone();
+    store.conn.execute(move |conn| {
+        let _fixture = sealed_families::Fixture::new(conn);
+        let tx = conn.unchecked_transaction()?;
+        let source = SourcePublicationWitness::read(&tx, &key)?
+            .ok_or_else(|| StoreError::new("missing source for format invalidation"))?;
+        let trigger: String = tx.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='source_fact_manifests_declared_fields_are_immutable'",
+            [], |row| row.get(0),
+        )?;
+        tx.execute_batch("DROP TRIGGER source_fact_manifests_declared_fields_are_immutable")?;
+        let changed = tx.execute("UPDATE source_fact_manifests SET structural_format_identity=zeroblob(32) WHERE blob_id=?1", [source.blob_id()])?;
+        assert_eq!(changed, 1);
+        tx.execute_batch(&trigger)?;
+        tx.commit()?;
+        Ok(())
     })
 }

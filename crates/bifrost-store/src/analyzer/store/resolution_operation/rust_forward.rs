@@ -2,52 +2,8 @@
 
 use super::*;
 use crate::analyzer::resolution::{FactResolutionOperation, ResolutionCompletionAccumulator};
-
-/// Values returned by this callback are provisional. The enclosing selected
-/// operation performs the final authority check before publishing them.
-#[doc(hidden)]
-pub trait SelectedRustForwardQueries {
-    /// Project each raw producer reason before public identities collapse.
-    fn diagnostic_read_causes(
-        &mut self,
-        reasons: &[native_units::SelectedCallReason],
-        sources: &dyn native_units::SelectedCallDiagnosticSources,
-    ) -> Result<
-        Option<
-            Vec<(
-                SemanticId,
-                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete,
-            )>,
-        >,
-    >;
-
-    /// Canonical declarations and intrinsic names, in input order. None stops
-    /// publication; a missing per-item projection remains explicit evidence.
-    fn diagnostic_definitions(
-        &mut self,
-        definitions: &[SemanticId],
-    ) -> Result<Option<Vec<native_units::SelectedDiagnosticIdentity>>>;
-
-    /// Certify the producer's reference inventory for one admitted source
-    /// fragment, including a fragment with no reference rows. This does not
-    /// certify typing or invocation applicability of individual references.
-    fn reference_inventory_completion(
-        &mut self,
-        fragment: BindingFragmentId,
-    ) -> Result<ResolutionCompletion>;
-
-    /// Resolve one structured locator using the shared fact session.
-    ///
-    /// The caller owns the metrics sink and must pass a fresh default value for
-    /// every locator. A populated sink is rejected before any fact work starts.
-    fn resolve_reference(
-        &mut self,
-        locator: &SelectedSemanticLocator,
-        point_metrics: &mut ResolutionBatchMetrics,
-    ) -> Result<
-        SelectedResolutionOperationOutcome<SelectedResolutionLocated<SelectedRustReferenceAnswer>>,
-    >;
-}
+use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
+pub use brokk_bifrost_resolution::operation::rust::SelectedRustForwardQueries;
 
 struct RustForwardQueries<'query, 'facts, 'store, 'input> {
     selected: &'query SelectedResolutionOperation<'store, 'input>,
@@ -250,6 +206,11 @@ impl SelectedRustForwardQueries for RustForwardQueries<'_, '_, '_, '_> {
                     &self.selected.ready,
                     resolution.binding().completion(),
                 ),
+                frozen_reasons: super::frozen_reason_semantics(
+                    &self.selected.ready,
+                    resolution.binding().completion(),
+                    |semantic| self.facts.service_reason_label(semantic),
+                ),
                 // A reverse-side forward query never reaches a definition lookup's
                 // evidence, so it reads no gap origins.
                 gap_origins: Vec::new(),
@@ -260,11 +221,16 @@ impl SelectedRustForwardQueries for RustForwardQueries<'_, '_, '_, '_> {
                 retained_gap_frontiers: Vec::new(),
                 enumeration: None,
                 inventory_details: Vec::new(),
+                has_rust_import_precedence_conflict: super::has_rust_import_precedence_conflict(
+                    &self.selected.ready,
+                    resolution.binding().completion(),
+                ),
                 // Call scans render captured producer reasons once at the
                 // admitted-source boundary; standalone decoration may do I/O.
                 named_reasons: Default::default(),
                 boundary_import_names: Vec::new(),
                 boundary_import_witnesses: Vec::new(),
+                boundary_import_coordinates: Vec::new(),
                 resolution,
                 definitions,
                 lexical_definitions,
@@ -370,8 +336,8 @@ impl SelectedResolutionOperation<'_, '_> {
                 operation_cancellation,
                 session,
             )? {
-                SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-                SelectedFactOperationBlueprintConstruction::Cancelled {
+                ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+                ConcreteFactOperationBlueprintConstruction::Cancelled {
                     cancellation_completion,
                     contextual_reverse_inventory_completion,
                 } => {

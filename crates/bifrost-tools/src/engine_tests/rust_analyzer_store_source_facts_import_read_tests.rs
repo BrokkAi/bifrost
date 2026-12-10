@@ -1,17 +1,17 @@
 #[cfg(test)]
 mod rust_departing_tests_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::import_read::read_source_imports;
+    use brokk_bifrost_store::analyzer::store::source_facts::import_read::read_source_imports;
 
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::test_support::blob_id;
+    use brokk_bifrost_store::analyzer::store::test_support::blob_id;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
@@ -70,7 +70,7 @@ mod rust_departing_tests_tests {
         );
 
         let oid = oid_for(IMPORT_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral analyzer store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral analyzer store");
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -92,7 +92,7 @@ mod rust_departing_tests_tests {
             .build();
         let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
         let oid = oid_for(IMPORT_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral analyzer store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral analyzer store");
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -109,11 +109,8 @@ mod rust_departing_tests_tests {
 
         let corrupted = store.conn.execute_fixture(move |conn| {
             let id = blob_id(conn, oid);
-            conn.execute_batch(
-                "SAVEPOINT import_reader_corruption;
-                 DROP TRIGGER source_import_segments_no_delete_after_seal;",
-            )
-            .expect("open canonical import corruption savepoint");
+            conn.execute_batch("SAVEPOINT import_reader_corruption;")
+                .expect("open canonical import corruption savepoint");
             let changed = conn
                 .execute(
                     "DELETE FROM source_import_segments

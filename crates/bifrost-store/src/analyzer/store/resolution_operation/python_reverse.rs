@@ -11,22 +11,12 @@ use super::reverse_nomination::{
     ReverseNominationHooks, ReverseSourceLookup, nominate_reverse_target,
 };
 use super::*;
-use brokk_bifrost_core::analyzer::resolution_facts::ResolutionCallableReceiverOrigin;
 use brokk_bifrost_core::analyzer::usages::scan_scope::UsageScanScope;
 use rusqlite::{OptionalExtension, params};
 use std::cell::Cell;
 use std::path::Path;
 
-/// Scan budget, independent of the usages assembler's final result cap.
-#[derive(Clone, Copy, Debug)]
-pub struct PythonReverseLimits {
-    pub max_sites: usize,
-}
-impl Default for PythonReverseLimits {
-    fn default() -> Self {
-        Self { max_sites: 100_000 }
-    }
-}
+pub use brokk_bifrost_resolution::operation::python::PythonReverseLimits;
 
 struct PythonReverseRequest<'a> {
     scope: Option<&'a UsageScanScope<'a>>,
@@ -114,7 +104,7 @@ const NAMESPACES: [ResolutionNamespace; 6] = [
 
 /// The selected environment's header, valid only while its recorded member inputs
 /// equal those of the blobs this operation selected at the Python revision.
-static PYTHON_REVERSE_HEADER_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+fn python_reverse_header_sql() -> String {
     let selected = |column: &str| {
         format!("(SELECT {column} FROM temp.selected_workspace_revisions WHERE lang='python')")
     };
@@ -128,7 +118,7 @@ static PYTHON_REVERSE_HEADER_SQL: std::sync::LazyLock<String> = std::sync::LazyL
             &selected("revision"),
         )
     )
-});
+}
 
 /// Selected independently of candidate hits. The summary is the exact retained
 /// profile/revision selected by the native publication entry. Provider rows
@@ -156,7 +146,7 @@ impl PythonReverseView {
         let summary = environment.summary;
         let conn = operation.ready.inventory.connection();
         let Some((mut unit, digest, output, complete)): Option<(Vec<u8>, String, String, bool)> =
-            conn.prepare_cached(&PYTHON_REVERSE_HEADER_SQL)?
+            conn.prepare_cached(&python_reverse_header_sql())?
                 .query_row([summary], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })
@@ -243,10 +233,9 @@ impl PythonReverseView {
             hash.field("unit", &raw_unit);
             hash.field("profile", profile.as_bytes());
             hash.field("gap", label.as_bytes());
-            let reason = operation.ready.context_identities.named_semantic(
+            let reason = operation.ready.context_identities.named_unaudited_semantic(
                 hash.finish(),
-                "python_reverse_environment_gap",
-                crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                brokk_bifrost_store_api::resolution::FrozenLabel::PythonReverseEnvironmentGap,
                 &label,
             );
             obligations.push(PythonReverseObligation {
@@ -530,6 +519,9 @@ impl PythonReverseHooks<'_, '_, '_> {
                     matches!(anchor, crate::analyzer::PackageAnchor::OwnModule { pop: 0 })
                         .then(|| prefix.clone())
                 },
+            )?
+            .ok_or_else(
+                brokk_bifrost_store_api::declaration_candidates::anchor_unavailable_error,
             )?;
             Ok(super::super::code_unit_from_hydrated_row(
                 row, &file, fq, count,
@@ -1028,6 +1020,7 @@ impl SelectedResolutionOperation<'_, '_> {
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn python_summary_coverage(&self, summary: i64) -> Result<PythonSummaryCoverage> {
+        self.require_python_summary_readiness()?;
         use super::super::unit_summaries::member_input_selected;
         let conn = self.ready.inventory.connection();
         let paths = conn.prepare_cached(
@@ -1101,10 +1094,9 @@ impl SelectedResolutionOperation<'_, '_> {
         let label = format!("python_summary_uncovered:{path}:{cause}");
         let mut hash = CanonicalHasher::new(b"python-summary-uncovered:v1");
         hash.field("label", label.as_bytes());
-        let reason = self.ready.context_identities.named_semantic(
+        let reason = self.ready.context_identities.named_unaudited_semantic(
             hash.finish(),
-            "python_summary_uncovered",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::PythonSummaryUncovered,
             &label,
         );
         (
@@ -1159,6 +1151,7 @@ impl SelectedResolutionOperation<'_, '_> {
         python_version: Option<brokk_bifrost_python::intrinsics::PythonVersion>,
         cancel: &CancellationToken,
     ) -> Result<PythonNativeReverseResult> {
+        self.require_python_summary_readiness()?;
         self.python_reverse_operation(
             &PythonSelectedEnvironment {
                 summary,
@@ -1187,6 +1180,7 @@ impl SelectedResolutionOperation<'_, '_> {
         environment: &PythonSelectedEnvironment,
         cancellation: &CancellationToken,
     ) -> Result<Option<(Vec<String>, Vec<String>)>> {
+        self.require_python_summary_readiness()?;
         let Some(view) = PythonReverseView::select(self, environment, cancellation)? else {
             return Ok(None);
         };
@@ -1209,6 +1203,7 @@ impl SelectedResolutionOperation<'_, '_> {
     ) -> Result<
         Vec<brokk_bifrost_core::analyzer::usages::inverted_edges::RelativeImportRouteEvidence>,
     > {
+        self.require_python_summary_readiness()?;
         use brokk_bifrost_core::analyzer::usages::inverted_edges::{
             RelativeImportGap, RelativeImportGapKind,
         };
@@ -1345,6 +1340,7 @@ impl SelectedResolutionOperation<'_, '_> {
         scope: &UsageScanScope<'_>,
         limits: PythonReverseLimits,
     ) -> Result<PythonNativeReverseResult> {
+        self.require_python_summary_readiness()?;
         let cancellation = scope.cancellation().cloned().unwrap_or_default();
         self.python_reverse_operation(
             environment,
@@ -1368,6 +1364,7 @@ impl SelectedResolutionOperation<'_, '_> {
         limits: PythonReverseLimits,
         session: &ResolutionSession,
     ) -> Result<PythonNativeReverseResult> {
+        self.require_python_summary_readiness()?;
         let cancellation = scope.cancellation().cloned().unwrap_or_default();
         self.python_reverse_operation(
             environment,
@@ -1392,6 +1389,7 @@ impl SelectedResolutionOperation<'_, '_> {
         let cancel = request.cancellation;
         if let Some(reason) = request.stop_reason(0) {
             return Ok(PythonNativeReverseResult {
+                site_limit: request.limits.max_sites,
                 targets: Vec::new(),
                 unavailable: Vec::new(),
                 inventory: String::new(),
@@ -1459,6 +1457,7 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let Some(view) = PythonReverseView::select(self, environment, cancel)? else {
             return Ok(PythonNativeReverseResult {
+                site_limit: request.limits.max_sites,
                 targets: Vec::new(),
                 unavailable: targets
                     .iter()
@@ -1493,6 +1492,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 row.get::<_,Option<u32>>(8)?,row.get::<_,bool>(9)?,row.get::<_,String>(10)?,row.get::<_,Option<String>>(11)?))
         })? { output.push_str(&row?); }
         let mut result = PythonNativeReverseResult {
+            site_limit: request.limits.max_sites,
             inventory: output,
             query_obligations: view.query_obligations.clone(),
             nominated_paths: Vec::new(),
@@ -1629,7 +1629,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 ));
             }
             for row in conn.prepare_cached("SELECT kind,container,name,scope FROM temp.python_reverse_evidence ORDER BY kind,container,name,scope,blob,site")?.query_map([],|row|Ok(format!("exposure {} {:?} {:?} scope={}\n",row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?)))? {output.push_str(&row?);}
-            let mut answer = PythonNativeReverseTarget {
+            let mut answer = PythonReverseWorkingTarget {
                 target: target.clone(),
                 semantic,
                 authored_definitions: semantics.len(),
@@ -1821,6 +1821,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     max_sites: request.limits.max_sites,
                     constructions: &constructions,
                     receivers: &receivers,
+                    bound_units: HashMap::default(),
                 },
             )?;
             let scan_stopped = truncated.get()
@@ -1881,7 +1882,17 @@ impl SelectedResolutionOperation<'_, '_> {
             answer.confirmation_sql = before
                 .zip(brokk_bifrost_core::cache_db::sql_profile::totals_with_rows())
                 .map(|(before, after)| (after.0 - before.0, after.1 - before.1));
-            result.targets.push(answer);
+            result.targets.push(PythonNativeReverseTarget {
+                target: answer.target,
+                authored_definitions: answer.authored_definitions,
+                sites: answer.sites,
+                complete: answer.complete,
+                obligations: answer.obligations,
+                confirmation_sql: answer.confirmation_sql,
+                confirmation_elapsed: answer.confirmation_elapsed,
+                receipt: answer.receipt,
+                required_context_count: answer.proof.required.len(),
+            });
             if stopped {
                 // Later targets carry the cause of the stop (scan limit,
                 // session, time, cancellation) when the request names one.
@@ -2507,24 +2518,15 @@ impl<'store, 'input> reverse::ReverseLifecycle for PythonReverseLifecycle<'_, 's
         &mut self,
         prepared: &Self::Prepared,
     ) -> Result<reverse::ReverseBatch<SelectedResolutionContextInputs, Self::Limit>> {
-        Ok(
-            match self.operation.prepare_context_in_session(
+        Ok(self
+            .operation
+            .prepare_context_in_session(
                 prepared.clone(),
                 self.cancellation,
                 &SelectedResolutionContextMetrics,
                 self.session,
-            )? {
-                SelectedResolutionContextValidationOutcome::Ready(context) => {
-                    reverse::ReverseBatch::Ready(context)
-                }
-                SelectedResolutionContextValidationOutcome::Cancelled => {
-                    reverse::ReverseBatch::Cancelled {
-                        stage: reverse::ReverseCancellationStage::Prepare,
-                        completion: cancelled_completion(),
-                    }
-                }
-            },
-        )
+            )?
+            .into())
     }
     fn with_scope<'a, T>(
         &'a mut self,
@@ -2609,10 +2611,7 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                             // ResolutionSession::finish owns the stop classification:
                             // scope-step exhaustion becomes Exceeded from the session's
                             // stop state, even though this stage reports Cancelled.
-                            return Ok(reverse::ReverseBatch::Cancelled {
-                                stage: reverse::ReverseCancellationStage::Projection,
-                                completion: cancelled_completion(),
-                            });
+                            return Ok(reverse::ReverseBatch::cancelled(reverse::ReverseCancellationStage::Projection));
                         }
                         external_imports.borrow_mut().requested_reference = Some(semantic);
                         let receiver = self.receivers.get(locator);
@@ -2693,10 +2692,12 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                                         for reason in reasons.iter() {
                                             let label = match reason {
                                                 ResolutionIncompleteReason::UnsupportedSemantic(semantic) | ResolutionIncompleteReason::ReceiverSubclassObligation(semantic) => operation.service_reason_details(*semantic).map(|(name,_)| name.to_owned()).unwrap_or_else(|| "unsupported_semantic".into()),
+                                                ResolutionIncompleteReason::RustUnownedReverseCaller(_) => "rust_unowned_reverse_caller".into(),
                                                 ResolutionIncompleteReason::OpenBoundary {..} => "open_boundary".into(),
                                                 ResolutionIncompleteReason::Cancelled => "cancelled".into(),
                                                 ResolutionIncompleteReason::CyclicExpansion(_) => "cyclic_expansion".into(),
                                                 ResolutionIncompleteReason::CyclicPrefixDependency(_) => "cyclic_prefix_dependency".into(),
+                                                ResolutionIncompleteReason::ProviderPublicationChanged(_) => "jvm_provider_publication_changed".into(),
                                                 ResolutionIncompleteReason::InconsistentPrecedence(_) => "inconsistent_precedence".into(),
                                                 ResolutionIncompleteReason::ReceiverBudgetExhausted(_) => "receiver_budget_exhausted".into(),
                                                 ResolutionIncompleteReason::TimeBudgetExceeded(_) => "time_budget_exceeded".into(),
@@ -2742,24 +2743,12 @@ struct PythonReverseContext {
     unit: Vec<u8>,
 }
 
-/// Query-local native answers; production Python find-usages stays on its
-/// existing strategy until publication and cost admission are approved.
-pub struct PythonNativeReverseResult {
-    /// All scoped nomination files, including excluded and unconfirmed sites.
-    pub nominated_paths: Vec<String>,
-    /// Openness outside the selected environment, reported once per query.
-    pub query_obligations: Vec<String>,
-    pub targets: Vec<PythonNativeReverseTarget>,
-    pub unavailable: Vec<PythonNativeReverseUnavailableTarget>,
-    /// Targets not attempted because a preceding target stopped the batch.
-    pub unprocessed: Vec<PythonNativeReverseUnavailableTarget>,
-    inventory: String,
-}
-pub struct PythonNativeReverseUnavailableTarget {
-    pub target: CodeUnit,
-    pub reason: String,
-}
-pub struct PythonNativeReverseTarget {
+pub use brokk_bifrost_resolution::operation::python::{
+    PythonNativeReverseResult, PythonNativeReverseSite, PythonNativeReverseTarget,
+    PythonNativeReverseUnavailableTarget,
+};
+
+struct PythonReverseWorkingTarget {
     pub target: CodeUnit,
     // The ledger keys this unit request by its first authored identity. The
     // classifier retains and tests the complete authored group alongside it.
@@ -2775,86 +2764,6 @@ pub struct PythonNativeReverseTarget {
     receipt: String,
     proof: reverse::ReverseProofBatch<PythonReverseContext>,
 }
-#[derive(Debug)]
-pub struct PythonNativeReverseSite {
-    pub path: String,
-    pub start: usize,
-    pub end: usize,
-    pub certain: bool,
-    pub potential: bool,
-    /// A point-answer relation requiring complete binding and applicability.
-    /// Route and target obligations remain in the target's completeness.
-    /// Environment-wide openness is retained once on the query result. This
-    /// is not a certain negative for consumers outside the selected environment.
-    pub excluded: bool,
-    /// A site with no reports is undecided with python_reverse_locator_missing,
-    /// never excluded.
-    pub undecided: bool,
-    /// Forward origins from answers matching this target, independent of owner relation.
-    pub receiver_origins: Vec<ResolutionCallableReceiverOrigin>,
-    pub obligations: Vec<String>,
-}
-impl PythonNativeReverseResult {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn render(&self) -> String {
-        use std::fmt::Write;
-        let mut output = self.inventory.clone();
-        writeln!(output, "query-obligations={:?}", self.query_obligations).expect("String write");
-        for target in &self.targets {
-            output.push_str(&target.receipt);
-            writeln!(output, "context-obligations={:?}", target.obligations).expect("String write");
-            for label in ["certain", "potential", "excluded", "undecided"] {
-                let sites = target
-                    .sites
-                    .iter()
-                    .filter(|site| match label {
-                        "certain" => site.certain,
-                        "potential" => site.potential,
-                        "excluded" => site.excluded,
-                        _ => site.undecided,
-                    })
-                    .map(|site| format!("{}:{}..{}", site.path, site.start, site.end))
-                    .collect::<Vec<_>>();
-                writeln!(output, "{label}={sites:?}").expect("String write");
-            }
-            for site in &target.sites {
-                writeln!(
-                    output,
-                    "  {}:{}..{} obligations={:?}",
-                    site.path, site.start, site.end, site.obligations
-                )
-                .expect("String write");
-            }
-            writeln!(
-                output,
-                "confirmation complete={} contexts={}",
-                target.complete,
-                target.proof.required.len()
-            )
-            .expect("String write");
-        }
-        for unavailable in &self.unavailable {
-            writeln!(
-                output,
-                "target {} unavailable={}",
-                unavailable.target.fq_name_str(),
-                unavailable.reason
-            )
-            .expect("String write");
-        }
-        for unprocessed in &self.unprocessed {
-            writeln!(
-                output,
-                "target {} unprocessed={}",
-                unprocessed.target.fq_name_str(),
-                unprocessed.reason
-            )
-            .expect("String write");
-        }
-        output
-    }
-}
-
 // Ordinary references and operation-only names have distinct retained
 // position domains. Member sites do not inventory ordinary references.
 fn python_site_range(conn: &rusqlite::Connection, blob: i64, site: u32) -> Result<(usize, usize)> {
@@ -2874,12 +2783,16 @@ struct PythonReverseFiles<'a, 'store, 'input> {
     view: &'a PythonReverseView,
     python_version: Option<brokk_bifrost_python::intrinsics::PythonVersion>,
     cancellation: &'a CancellationToken,
-    target: &'a mut PythonNativeReverseTarget,
+    target: &'a mut PythonReverseWorkingTarget,
     session: Option<&'a ResolutionSession>,
     retained: &'a Cell<usize>,
     truncated: &'a Cell<bool>,
     max_sites: usize,
     receivers: &'a HashMap<SelectedSemanticLocator, PythonReverseReceiver>,
+    /// Projected source units for forward-bound definitions observed at
+    /// excluded sites. One request-local memo serves every site that binds to
+    /// the same static target.
+    bound_units: HashMap<SemanticId, Option<CodeUnit>>,
 }
 impl PythonReverseFiles<'_, '_, '_> {
     fn retain_site(&mut self, site: PythonNativeReverseSite) {
@@ -2891,6 +2804,43 @@ impl PythonReverseFiles<'_, '_, '_> {
             self.retained.set(self.retained.get() + 1);
         }
         self.target.sites.push(site);
+    }
+
+    /// Project the source units of a site's forward-bound definitions so the
+    /// analysis layer can nominate the site for an override the static binding
+    /// is a base of. Projection is memoized per definition and per request.
+    fn bound_target_units(&mut self, semantics: &[SemanticId]) -> Result<Vec<CodeUnit>> {
+        let mut units = Vec::new();
+        for &semantic in semantics {
+            if let Some(unit) = self.bound_units.get(&semantic) {
+                units.extend(unit.iter().cloned());
+                continue;
+            }
+            let projected = super::native_units::project_native_definition_units_each(
+                &self.operation.ready,
+                &[semantic],
+                self.cancellation,
+            )?;
+            let Some(projected) = projected else {
+                self.target.complete = false;
+                self.target
+                    .obligations
+                    .push("python_reverse_override_binding_unavailable".into());
+                self.bound_units.insert(semantic, None);
+                continue;
+            };
+            let unit = projected
+                .into_iter()
+                .find_map(|(_, definition)| match definition {
+                    Some(super::native_units::SelectedNativeDefinition::Unit(unit)) => Some(unit),
+                    _ => None,
+                });
+            self.bound_units.insert(semantic, unit.clone());
+            units.extend(unit);
+        }
+        units.sort();
+        units.dedup();
+        Ok(units)
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -2952,6 +2902,7 @@ impl PythonReverseFiles<'_, '_, '_> {
             undecided: true,
             receiver_origins: Vec::new(),
             obligations: Vec::new(),
+            bound_targets: Vec::new(),
         })
     }
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -2976,10 +2927,13 @@ impl PythonReverseFiles<'_, '_, '_> {
                 let label = format!("{}:{}..{}", rendered.path, rendered.start, rendered.end);
                 let mut hash = CanonicalHasher::new(b"python-reverse-missing-locator:v1");
                 hash.field("site", label.as_bytes());
-                let reason = self.operation.ready.context_identities.named_semantic(
+                let reason = self
+                    .operation
+                    .ready
+                    .context_identities
+                    .named_unaudited_semantic(
                     hash.finish(),
-                    "python_reverse_locator_missing",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonReverseLocatorMissing,
                     &label,
                 );
                 for &context in &required {
@@ -3011,12 +2965,15 @@ impl PythonReverseFiles<'_, '_, '_> {
                 let label = format!("{}:{}..{}", rendered.path, rendered.start, rendered.end);
                 let mut hash = CanonicalHasher::new(b"python-reverse-unknown-member-name:v1");
                 hash.field("site", label.as_bytes());
-                let reason = self.operation.ready.context_identities.named_semantic(
-                    hash.finish(),
-                    "python_unknown_member_name",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-                    &label,
-                );
+                let reason = self
+                    .operation
+                    .ready
+                    .context_identities
+                    .named_unaudited_semantic(
+                        hash.finish(),
+                        brokk_bifrost_store_api::resolution::FrozenLabel::PythonUnknownMemberName,
+                        &label,
+                    );
                 rendered
                     .obligations
                     .push("python_unknown_member_name".into());
@@ -3106,12 +3063,15 @@ impl PythonReverseFiles<'_, '_, '_> {
                         .get()
                         .to_le_bytes(),
                 );
-                let open_reason = self.operation.ready.context_identities.named_semantic(
-                    hash.finish(),
-                    "python_named_argument_open",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-                    locator.relative_path(),
-                );
+                let open_reason = self
+                    .operation
+                    .ready
+                    .context_identities
+                    .named_unaudited_semantic(
+                        hash.finish(),
+                        brokk_bifrost_store_api::resolution::FrozenLabel::PythonNamedArgumentOpen,
+                        locator.relative_path(),
+                    );
                 ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
                     open_reason,
                 )])
@@ -3227,6 +3187,28 @@ impl PythonReverseFiles<'_, '_, '_> {
                     .obligations
                     .extend(answer.obligations.iter().cloned());
             }
+            // An excluded site whose complete forward answer selected a method
+            // is retained with that target so the analysis layer can nominate
+            // it for a workspace override of that method. The store has no
+            // class hierarchy; the target-scoped override walk runs there.
+            if rendered.excluded && self.target.target.is_function() {
+                let mut semantics = Vec::new();
+                for answer in reduction
+                    .binding
+                    .iter()
+                    .chain(&reduction.rejecting)
+                    .chain(&reduction.undecided)
+                {
+                    for &target in answer.answer.binding().targets() {
+                        if !semantics.contains(&target) {
+                            semantics.push(target);
+                        }
+                    }
+                }
+                if !semantics.is_empty() {
+                    rendered.bound_targets = self.bound_target_units(&semantics)?;
+                }
+            }
             // Environment obligations are independent of point answers, even
             // when a reference binds or is completely disjoint from this target.
             rendered.obligations.extend(
@@ -3320,10 +3302,9 @@ impl reverse::ReverseFileHooks<Vec<SelectedSemanticLocator>> for PythonReverseFi
                         SelectedResolutionUnavailable::CatalogInputUnavailable { reason },
                     )
                 }
-                BoundedResolution::Cancelled { .. } => reverse::ReverseBatch::Cancelled {
-                    stage: reverse::ReverseCancellationStage::Context,
-                    completion: cancelled_completion(),
-                },
+                BoundedResolution::Cancelled { .. } => {
+                    reverse::ReverseBatch::cancelled(reverse::ReverseCancellationStage::Context)
+                }
             })
         })
     }
@@ -3349,16 +3330,15 @@ impl reverse::ReverseFileHooks<Vec<SelectedSemanticLocator>> for PythonReverseFi
                     .push(format!("python_reverse_resolution_budget_exceeded:{label}"));
                 let mut hash = CanonicalHasher::new(b"python-resolution-budget:v1");
                 hash.field("limit", label.as_bytes());
-                let reason = self.operation.ready.context_identities.named_semantic(
+                let reason = self.operation.ready.context_identities.named_unlisted_semantic(
                     hash.finish(),
-                    "python_resolution_budget_exceeded",
-                    crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                    brokk_bifrost_store_api::resolution::UnlistedLabel::PythonResolutionBudgetExceeded,
                     label,
                 );
                 (
                     reverse::ReverseBlobControl::Continue,
                     ResolutionCompletion::incomplete([
-                        ResolutionIncompleteReason::UnsupportedSemantic(reason),
+                        ResolutionIncompleteReason::ReceiverBudgetExhausted(reason),
                     ]),
                     label,
                 )

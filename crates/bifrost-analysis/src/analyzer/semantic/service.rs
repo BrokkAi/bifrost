@@ -18,16 +18,12 @@ use crate::analyzer::semantic::{
     StoredSemanticIrObservation, StoredSemanticIrPublicationHead, StoredSemanticIrRead,
     StoredSemanticIrSelection, classify,
 };
-use crate::analyzer::store::semantic_ir::SemanticIrHeadObservation;
+use crate::analyzer::store::semantic_ir::{GuardedBaseRead, SemanticIrHeadObservation};
 use crate::analyzer::store::semantic_ir::{
     SemanticIrMountFields, SemanticIrMountScope, StoredFootprintCoverage, StoredFootprintRefusal,
 };
-use crate::analyzer::tree_sitter_analyzer::{
-    PreparedSourceFailure, PreparedSourceOrigin, PreparedSyntaxLimitedOutcome,
-};
-use crate::analyzer::{
-    LanguageAdapter, LanguageDialect, ProjectFile, ProjectSourceOrigin, TreeSitterAnalyzer,
-};
+use crate::analyzer::tree_sitter_analyzer::{PreparedSourceFailure, PreparedSyntaxLimitedOutcome};
+use crate::analyzer::{LanguageDialect, ProjectFile, TreeSitterAnalyzerCore};
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::path_utils::rel_path_string;
 pub use brokk_bifrost_semantic::analyzer::semantic::service::*;
@@ -37,7 +33,19 @@ pub use brokk_bifrost_semantic::analyzer::semantic::{
     FootprintAdmission, FootprintAdmissionRefusal,
 };
 
-impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
+fn join_semantic_error<T>(
+    analyzer: &dyn IAnalyzer,
+    result: Result<T, SemanticProviderError>,
+) -> Result<T, SemanticProviderError> {
+    if let Err(error) = &result {
+        analyzer.join_reuse_verdict(
+            crate::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(error),
+        );
+    }
+    result
+}
+
+impl TreeSitterAnalyzerCore {
     pub fn stored_footprint_coverage(
         &self,
         procedure: &ProcedureHandle,
@@ -67,6 +75,13 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
                 call_target_obligations,
             } => FootprintAdmission::Admitted {
                 call_target_obligations,
+            },
+            StoredFootprintCoverage::DeferredCallResultConversion {
+                call_target_obligations,
+                residual_conversions,
+            } => FootprintAdmission::DeferredCallResultConversion {
+                call_target_obligations,
+                residual_conversions,
             },
             StoredFootprintCoverage::Refused(reason) => FootprintAdmission::Refused(match reason {
                 StoredFootprintRefusal::CoverageUnavailable => {
@@ -114,6 +129,13 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
             } => FootprintAdmission::Admitted {
                 call_target_obligations,
             },
+            StoredFootprintCoverage::DeferredCallResultConversion {
+                call_target_obligations,
+                residual_conversions,
+            } => FootprintAdmission::DeferredCallResultConversion {
+                call_target_obligations,
+                residual_conversions,
+            },
             StoredFootprintCoverage::Refused(reason) => FootprintAdmission::Refused(match reason {
                 StoredFootprintRefusal::CoverageUnavailable => {
                     FootprintAdmissionRefusal::CoverageUnavailable
@@ -132,8 +154,8 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
 
 #[doc(hidden)]
 pub use primary_declarations::lower_with_primary_declarations;
-pub(crate) fn validate_semantic_file<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub(crate) fn validate_semantic_file(
+    analyzer: &TreeSitterAnalyzerCore,
     file: &ProjectFile,
 ) -> Result<(), SemanticProviderError> {
     if file.root() != analyzer.project().root() {
@@ -158,8 +180,8 @@ pub(crate) fn validate_semantic_file<A: LanguageAdapter>(
 /// same atomic project snapshot. This deliberately does not parse, consult the
 /// artifact cache, lower procedures, or mutate a semantic budget.
 #[doc(hidden)]
-pub fn current_artifact_source_with_lowerer<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub fn current_artifact_source_with_lowerer(
+    analyzer: &TreeSitterAnalyzerCore,
     lowerer: &dyn ProgramSemanticsLowerer,
     file: &ProjectFile,
     max_source_bytes: usize,
@@ -202,10 +224,6 @@ pub fn current_artifact_source_with_lowerer<A: LanguageAdapter>(
             ));
         }
     };
-    let overlay_revision = match snapshot.origin() {
-        ProjectSourceOrigin::Disk => None,
-        ProjectSourceOrigin::Overlay(revision) => Some(revision),
-    };
     let source = snapshot.into_source();
     // Identity of exactly these bytes, hashed once per distinct content rather
     // than once per freshness check: this path runs for every call site the
@@ -240,7 +258,7 @@ pub fn current_artifact_source_with_lowerer<A: LanguageAdapter>(
         file,
         LanguageDialect::for_path(analyzer.adapter().language(), file.rel_path()),
         content,
-        overlay_revision,
+        None,
         lowerer.identity(),
     )?;
     Ok(
@@ -255,8 +273,8 @@ pub fn current_artifact_source_with_lowerer<A: LanguageAdapter>(
 /// The content digest, source origin, dialect, tree, and source mappings all
 /// come from `prepared_syntax`; no second source read can race key derivation.
 #[doc(hidden)]
-pub fn materialize_with_lowerer<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub fn materialize_with_lowerer(
+    analyzer: &TreeSitterAnalyzerCore,
     cache: &CompleteSemanticArtifactCache,
     lowerer: &dyn ProgramSemanticsLowerer,
     file: &ProjectFile,
@@ -280,8 +298,8 @@ pub fn materialize_with_lowerer<A: LanguageAdapter>(
     Ok(outcome)
 }
 
-pub(crate) fn materialize_with_lowerer_inner<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub(crate) fn materialize_with_lowerer_inner(
+    analyzer: &TreeSitterAnalyzerCore,
     cache: &CompleteSemanticArtifactCache,
     lowerer: &dyn ProgramSemanticsLowerer,
     file: &ProjectFile,
@@ -332,27 +350,32 @@ pub(crate) fn materialize_with_lowerer_inner<A: LanguageAdapter>(
                 .expect("validated semantic path"),
             language: LanguageDialect::for_path(analyzer.adapter().language(), file.rel_path()),
         };
-        let (read, parts) = stored_semantic_ir_publication_read(
+        let (read, _) = stored_semantic_ir_publication_read(
             analyzer,
             file,
-            |store, blob| store.read_semantic_ir_with_observed_scope(blob, &fields),
+            |store, blob| {
+                store
+                    .semantic_ir_head_observation(blob)
+                    .map(|head| (head, None::<()>))
+            },
             None,
             request.cancellation,
         )?;
-        let (content, source_bytes, parts, built_from) = match read {
+        let (content, source_bytes, row_digest, built_from, selected) = match read {
             StoredSemanticIrRead::Observed(observation) => match &observation.head {
                 StoredSemanticIrPublicationHead::Present {
                     content,
                     source_bytes,
+                    row_digest,
                     ..
                 } => {
-                    record_stored_publication(analyzer, &observation, *content);
                     let built_from = publication_built_from(&observation, *content);
                     (
                         ContentIdentity::from_digest(StableDigest::from_array(*content)),
                         *source_bytes,
-                        parts.expect("complete publication has rows"),
+                        StableDigest::from_array(*row_digest),
                         built_from,
+                        observation,
                     )
                 }
                 _ => {
@@ -424,26 +447,94 @@ pub(crate) fn materialize_with_lowerer_inner<A: LanguageAdapter>(
         );
         let staged_budget = request.budget.clone();
         let outcome = match acquisition {
-            BudgetedValueAcquisition::Cached { value: artifact } => publish_cached(
-                cache,
-                Arc::clone(artifact.arc()),
-                SemanticWork::default(),
-                staged_budget,
-                request,
-            ),
-            BudgetedValueAcquisition::Leader { permit } => publish_from_semantic_ir_rows(
-                analyzer,
-                cache,
-                lowerer,
-                key,
-                source_bytes,
-                parts,
-                Some(permit),
-                SemanticWork::default(),
-                staged_budget,
-                started_work,
-                request,
-            ),
+            BudgetedValueAcquisition::Cached { value: artifact } => {
+                record_stored_publication(analyzer, &selected, *content.as_bytes());
+                publish_cached(
+                    cache,
+                    Arc::clone(artifact.arc()),
+                    SemanticWork::default(),
+                    staged_budget,
+                    request,
+                )
+            }
+            BudgetedValueAcquisition::Leader { permit } => {
+                #[cfg(any(test, feature = "test-support"))]
+                before_stored_semantic_hydration();
+                let mut decode_guard = request.budget.execution_memory().map_or_else(
+                    brokk_bifrost_core::execution_memory_budget::MemoryReservation::empty,
+                    |memory| {
+                        brokk_bifrost_core::execution_memory_budget::MemoryReservation::new(
+                            Arc::clone(memory),
+                        )
+                    },
+                );
+                let (decoded, parts) = stored_semantic_ir_publication_read(
+                    analyzer,
+                    file,
+                    |store, blob| {
+                        store.read_semantic_ir_with_peak_admitted(blob, &fields, &mut |bytes| {
+                            decode_guard.reserve(bytes)
+                        })
+                    },
+                    None,
+                    request.cancellation,
+                )?;
+                let same = matches!(&decoded, StoredSemanticIrRead::Observed(observed)
+                    if observed.selection == selected.selection && observed.head == selected.head);
+                if !same {
+                    drop(parts);
+                    drop(decode_guard);
+                    drop(permit);
+                    if request.cancellation.is_cancelled() {
+                        return Ok(SemanticOutcome::Cancelled {
+                            partial: None,
+                            work: SemanticWork::default(),
+                        });
+                    }
+                    analyzer.refuse_read_reuse();
+                    return materialize_with_lowerer_after_miss(
+                        analyzer,
+                        cache,
+                        lowerer,
+                        file,
+                        request,
+                        started_work,
+                    );
+                }
+                let parts = parts
+                    .expect("complete publication has rows")
+                    .map_err(|error| {
+                        let failure = SemanticProviderError::Memory(error);
+                        // dual-write: failure
+                        brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+                        analyzer.join_reuse_verdict(
+                            crate::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(
+                                &failure,
+                            ),
+                        );
+                        failure
+                    })?;
+                record_stored_publication(analyzer, &selected, *content.as_bytes());
+                request
+                    .budget
+                    .adopt_decode_reservation(decode_guard)
+                    .map_err(SemanticProviderError::Memory)?;
+                publish_from_semantic_ir_rows(
+                    analyzer,
+                    cache,
+                    lowerer,
+                    key,
+                    source_bytes,
+                    row_digest,
+                    parts.0,
+                    parts.1,
+                    Some(permit),
+                    SemanticWork::default(),
+                    staged_budget,
+                    started_work,
+                    request,
+                )
+            }
             BudgetedValueAcquisition::Rejected => {
                 unreachable!("semantic artifact cache never publishes rejected flights")
             }
@@ -460,8 +551,8 @@ pub(crate) fn materialize_with_lowerer_inner<A: LanguageAdapter>(
 }
 
 /// Lowers a file that no semantic IR rows or unchanged-source artifact served.
-pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub(crate) fn materialize_with_lowerer_after_miss(
+    analyzer: &TreeSitterAnalyzerCore,
     cache: &CompleteSemanticArtifactCache,
     lowerer: &dyn ProgramSemanticsLowerer,
     file: &ProjectFile,
@@ -469,6 +560,10 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
     started_work: SemanticWork,
 ) -> Result<SemanticOutcome<Arc<SemanticArtifact>>, SemanticProviderError> {
     let mut producer_budget = crate::analyzer::semantic::SemanticBudget::producer();
+    if let Some(memory) = request.budget.execution_memory() {
+        producer_budget = producer_budget.with_execution_memory(Arc::clone(memory));
+    }
+    let _construction = producer_budget.construction_scope();
     let max_source_bytes = producer_budget.remaining().source_bytes;
     let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
     let (source_identity, prepared) = match analyzer.prepared_syntax_limited_cancellable(
@@ -494,6 +589,15 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
             return Err(SemanticProviderError::source_access(format!(
                 "could not prepare the current source snapshot for `{file}`"
             )));
+        }
+        PreparedSyntaxLimitedOutcome::Stopped(cause) => {
+            return Err(SemanticProviderError::operational(
+                cause.cause(),
+                format!(
+                    "syntax preparation stopped for `{file}`: {}",
+                    cause.reason()
+                ),
+            ));
         }
         PreparedSyntaxLimitedOutcome::Exceeded(limit) => {
             let work = SemanticWork {
@@ -565,14 +669,20 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
         path: key.path().clone(),
         language: key.language(),
     };
-    let (read, parts) = if analyzer.reusable_live_oid(file).is_some() {
+    let live_selection = analyzer.reusable_live_oid(file).is_some();
+    let read = if live_selection {
         stored_semantic_ir_publication_read(
             analyzer,
             file,
-            |store, blob| store.read_semantic_ir_with_observed_scope(blob, &fields),
+            |store, blob| {
+                store
+                    .semantic_ir_head_observation(blob)
+                    .map(|head| (head, None::<()>))
+            },
             None,
             request.cancellation,
         )?
+        .0
     } else {
         analyzer.refuse_read_reuse();
         // Content-addressed rows remain usable, but this read is unrecorded
@@ -585,15 +695,18 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
                 .into(),
             variant: prepared.parse_variant(),
         };
-        let (head, parts) = if matches!(prepared.origin(), PreparedSourceOrigin::Disk) {
+        let head = if matches!(
+            prepared.origin(),
+            brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceOrigin::Disk
+        ) {
             analyzer
                 .analyzer_store()
-                .read_semantic_ir_with_observed_scope(&blob, &fields)
+                .semantic_ir_head_observation(&blob)
                 .map_err(|error| SemanticProviderError::internal(error.to_string()))?
         } else {
-            (SemanticIrHeadObservation::Missing, None)
+            SemanticIrHeadObservation::Missing
         };
-        let read = match head {
+        match head {
             SemanticIrHeadObservation::Present {
                 active_epoch,
                 row_digest,
@@ -617,8 +730,7 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
                 rows: None,
             })),
             _ => StoredSemanticIrRead::Refused,
-        };
-        (read, parts)
+        }
     };
     let built_from = read_built_from(&read, *content.as_bytes());
     let permit = {
@@ -639,6 +751,40 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
         }
         match acquisition {
             BudgetedValueAcquisition::Cached { value: artifact } => {
+                if artifact.is_failure() {
+                    // A cached failure is an answer like a cached artifact: a
+                    // request cancelled after acquisition reports cancellation,
+                    // keeping the source work it already performed.
+                    if request.cancellation.is_cancelled() {
+                        request.budget.record_performed_work(source_work);
+                        return Ok(SemanticOutcome::Cancelled {
+                            partial: None,
+                            work: source_work,
+                        });
+                    }
+                    match &read {
+                        StoredSemanticIrRead::Observed(observation) => {
+                            if analyzer.reusable_live_oid(file).is_some() {
+                                record_stored_publication(
+                                    analyzer,
+                                    observation,
+                                    *content.as_bytes(),
+                                );
+                            }
+                        }
+                        StoredSemanticIrRead::Refused => analyzer.refuse_read_reuse(),
+                    }
+                    let (error, work) = artifact.failure().expect("failure cache entry");
+                    let produced_source = SemanticWork {
+                        source_bytes: work.source_bytes,
+                        ..SemanticWork::default()
+                    };
+                    request.budget.record_performed_work(produced_source);
+                    request
+                        .budget
+                        .charge_work(work.saturating_sub(produced_source));
+                    return Err(error);
+                }
                 if let StoredSemanticIrRead::Observed(observation) = &read
                     && analyzer.reusable_live_oid(file).is_some()
                 {
@@ -674,7 +820,13 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
             record_stored_publication(analyzer, &observation, *content.as_bytes());
         }
         if matches!(answer, StoredSemanticIrPublicationAnswer::Present { .. }) {
-            let StoredSemanticIrPublicationHead::Present { source_bytes, .. } = observation.head
+            #[cfg(any(test, feature = "test-support"))]
+            before_stored_semantic_hydration();
+            let StoredSemanticIrPublicationHead::Present {
+                source_bytes,
+                row_digest,
+                ..
+            } = &observation.head
             else {
                 unreachable!()
             };
@@ -683,16 +835,97 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
                 "rows_hit",
                 file.rel_path().display(),
             );
+            let mut decode_guard = request.budget.execution_memory().map_or_else(
+                brokk_bifrost_core::execution_memory_budget::MemoryReservation::empty,
+                |memory| {
+                    brokk_bifrost_core::execution_memory_budget::MemoryReservation::new(Arc::clone(
+                        memory,
+                    ))
+                },
+            );
+            let (same, parts) = if live_selection {
+                let (decoded, parts) = stored_semantic_ir_publication_read(
+                    analyzer,
+                    file,
+                    |store, blob| {
+                        store.read_semantic_ir_with_peak_admitted(blob, &fields, &mut |bytes| {
+                            decode_guard.reserve(bytes)
+                        })
+                    },
+                    None,
+                    request.cancellation,
+                )?;
+                (
+                    matches!(&decoded, StoredSemanticIrRead::Observed(value) if value.selection == observation.selection && value.head == observation.head),
+                    parts,
+                )
+            } else {
+                let blob = BlobKey {
+                    oid: source_identity,
+                    lang: analyzer
+                        .adapter()
+                        .storage_language_key_for_file(file)
+                        .into(),
+                    variant: prepared.parse_variant(),
+                };
+                let (head, parts) = analyzer
+                    .analyzer_store()
+                    .read_semantic_ir_with_peak_admitted(&blob, &fields, &mut |bytes| {
+                        decode_guard.reserve(bytes)
+                    })
+                    .map_err(|error| SemanticProviderError::internal(error.to_string()))?;
+                let same = matches!(head, SemanticIrHeadObservation::Present { active_epoch, row_digest: digest, content: observed, source_bytes: size, .. }
+                    if active_epoch.as_str() == match &observation.head { StoredSemanticIrPublicationHead::Present { active_epoch, .. } => active_epoch.as_ref(), _ => unreachable!() }
+                    && digest.as_bytes() == row_digest && observed.as_bytes() == content.as_bytes() && size == *source_bytes);
+                (same, parts)
+            };
+            if !same {
+                drop(parts);
+                drop(decode_guard);
+                drop(permit);
+                if request.cancellation.is_cancelled() {
+                    return Ok(SemanticOutcome::Cancelled {
+                        partial: None,
+                        work: source_work,
+                    });
+                }
+                analyzer.refuse_read_reuse();
+                return Ok(SemanticOutcome::Unknown {
+                    partial: None,
+                    work: source_work,
+                });
+            }
+            let (parts, construction_peak) = parts
+                .expect("complete publication has rows")
+                .map_err(|error| {
+                    let failure = SemanticProviderError::Memory(error);
+                    // dual-write: failure
+                    brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+                    analyzer.join_reuse_verdict(
+                        crate::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(
+                            &failure,
+                        ),
+                    );
+                    failure
+                })?;
+            let source_bytes = *source_bytes;
+            let row_digest = *row_digest;
             drop(prepared);
             let mut staged_budget = staged_budget;
             staged_budget.record_performed_work(source_work);
+            request
+                .budget
+                .adopt_decode_reservation(decode_guard)
+                .map_err(SemanticProviderError::Memory)?;
             let outcome = publish_from_semantic_ir_rows(
                 analyzer,
                 cache,
                 lowerer,
                 key,
                 source_bytes,
-                parts.expect("complete publication has rows"),
+                StableDigest::from_array(row_digest),
+                parts,
+                construction_peak,
                 permit,
                 source_work,
                 staged_budget,
@@ -734,8 +967,9 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
                     .0
             },
         )
+        .map_err(LoweringFailure::from)
     } else {
-        lowerer.lower(
+        lowerer.lower_classified(
             file,
             &prepared,
             &producer_budget,
@@ -775,8 +1009,15 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
         .charge_work(producer_work.saturating_sub(produced_source));
     let lowered = match lowered {
         Ok(lowered) => lowered,
-        Err(error) => {
-            return Err(error);
+        Err(failure) => {
+            if failure.deterministic && !request.cancellation.is_cancelled() {
+                cache.publish_deterministic_failure(
+                    permit.expect("artifact flight"),
+                    &failure.error,
+                    producer_work,
+                );
+            }
+            return Err(failure.error);
         }
     };
     if request.cancellation.is_cancelled() {
@@ -801,6 +1042,8 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
             cache.retention_budget(),
             key,
             lowerer.capabilities(),
+            None,
+            None,
             lowered,
             source_work,
             SemanticWork::default(),
@@ -852,8 +1095,8 @@ pub(crate) fn materialize_with_lowerer_after_miss<A: LanguageAdapter>(
 /// `current_artifact_source_with_lowerer` derives it, from the path and the
 /// lowerer's identity, so a stale adapter, configuration, dependency, or IR
 /// version cannot be served: it produces a different key, which misses.
-pub(crate) fn served_from_unchanged_source<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub(crate) fn served_from_unchanged_source(
+    analyzer: &TreeSitterAnalyzerCore,
     cache: &CompleteSemanticArtifactCache,
     lowerer: &dyn ProgramSemanticsLowerer,
     file: &ProjectFile,
@@ -916,8 +1159,8 @@ pub(crate) fn served_from_unchanged_source<A: LanguageAdapter>(
 /// The blob's complete semantic IR rows under the active producer epoch. Any
 /// other publication outcome is not served: the caller lowers the file.
 /// Bind selection, one SQLite observation, and the post-observation selection.
-pub fn stored_semantic_ir_publication_read<A: LanguageAdapter, T>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub fn stored_semantic_ir_publication_read<T>(
+    analyzer: &TreeSitterAnalyzerCore,
     file: &ProjectFile,
     child_read: impl FnOnce(
         &crate::analyzer::store::AnalyzerStore,
@@ -961,7 +1204,7 @@ pub fn stored_semantic_ir_publication_read<A: LanguageAdapter, T>(
         variant: selection.variant,
     };
     let store = analyzer.analyzer_store();
-    let (observation, child) = child_read(store, &key)
+    let (observation, child) = child_read(store.as_ref(), &key)
         .map_err(|error| SemanticProviderError::internal(error.to_string()))?;
     #[cfg(any(test, feature = "test-support"))]
     STORED_READ_AFTER_OBSERVATION.with(|hook| {
@@ -1088,8 +1331,8 @@ mod provenance_tests {
     }
 }
 
-pub(crate) fn record_stored_publication<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub(crate) fn record_stored_publication(
+    analyzer: &TreeSitterAnalyzerCore,
     observation: &StoredSemanticIrObservation,
     subject: [u8; 32],
 ) {
@@ -1106,8 +1349,8 @@ pub(crate) fn record_stored_publication<A: LanguageAdapter>(
     ));
 }
 
-fn admitted_stored_child<A: LanguageAdapter, T>(
-    analyzer: &TreeSitterAnalyzer<A>,
+fn admitted_stored_child<T>(
+    analyzer: &TreeSitterAnalyzerCore,
     file: &ProjectFile,
     subject: [u8; 32],
     child_read: impl FnOnce(
@@ -1140,10 +1383,46 @@ fn admitted_stored_child<A: LanguageAdapter, T>(
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static CANDIDATE_SELECTION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANDIDATE_ADMISSION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BEFORE_OWNERSHIP_ARBITRATION_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
     static STORED_READ_AFTER_OBSERVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+    static BEFORE_STORED_SEMANTIC_HYDRATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     static STORED_READ_VARIANT_OVERRIDE: std::cell::Cell<Option<brokk_bifrost_core::gitblob::ParseVariant>> =
         const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    static VERIFY_SELECTED_PROCEDURE_RECEIPTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+fn with_verify_selected_procedure_receipts<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    if !enabled {
+        return f();
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            VERIFY_SELECTED_PROCEDURE_RECEIPTS.with(|depth| depth.set(depth.get() - 1));
+        }
+    }
+    VERIFY_SELECTED_PROCEDURE_RECEIPTS.with(|depth| depth.set(depth.get() + 1));
+    let _guard = Guard;
+    f()
+}
+
+fn verify_selected_procedure_receipts_active() -> bool {
+    VERIFY_SELECTED_PROCEDURE_RECEIPTS.with(std::cell::Cell::get) > 0
+}
+
+fn verification_cancelled(analyzer: &dyn IAnalyzer, cancellation: &CancellationToken) -> bool {
+    cancellation.is_cancelled()
+        || analyzer
+            .active_query_cancellation()
+            .is_some_and(|token| token.is_cancelled())
 }
 
 /// Count actual admission-owner invocations, including memo hits, on this
@@ -1158,9 +1437,42 @@ pub fn measure_candidate_selections<T>(run: impl FnOnce() -> T) -> (T, usize) {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn measure_candidate_admissions<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let before = CANDIDATE_ADMISSION_CALLS.with(std::cell::Cell::get);
+    let result = run();
+    let after = CANDIDATE_ADMISSION_CALLS.with(std::cell::Cell::get);
+    (result, after - before)
+}
+
+#[cfg(test)]
+fn on_before_ownership_arbitration_lock(hook: impl FnOnce() + 'static) {
+    BEFORE_OWNERSHIP_ARBITRATION_LOCK.with(|slot| {
+        assert!(slot.borrow_mut().replace(Box::new(hook)).is_none());
+    });
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub fn on_stored_read_after_observation(hook: impl FnOnce() + 'static) {
     STORED_READ_AFTER_OBSERVATION.with(|slot| {
         assert!(slot.borrow_mut().replace(Box::new(hook)).is_none());
+    });
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn on_before_stored_semantic_hydration(hook: impl FnOnce() + 'static) {
+    BEFORE_STORED_SEMANTIC_HYDRATION.with(|slot| {
+        assert!(slot.borrow_mut().replace(Box::new(hook)).is_none());
+    });
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn before_stored_semantic_hydration() {
+    BEFORE_STORED_SEMANTIC_HYDRATION.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
     });
 }
 
@@ -1173,8 +1485,8 @@ pub fn override_stored_read_variant(variant: Option<brokk_bifrost_core::gitblob:
 /// carries the artifact `key`. `None` when there is no complete
 /// publication, or its content is another revision's; the caller then computes
 /// the flows at query time.
-pub(crate) fn stored_partial_flows<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub(crate) fn stored_partial_flows(
+    analyzer: &TreeSitterAnalyzerCore,
     file: &ProjectFile,
     key: &SemanticArtifactKey,
     procedure: ProcedureId,
@@ -1196,11 +1508,10 @@ pub(crate) fn stored_partial_flows<A: LanguageAdapter>(
 /// Reconstruct guarded parts in their complete base context. The publication
 /// authority check records the head; the guarded decoder verifies the seal.
 /// Nothing here selects an alternate for execution or retains it across queries.
-pub(crate) fn stored_candidate_macro_artifact<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub(crate) fn stored_candidate_macro_artifact(
+    analyzer: &TreeSitterAnalyzerCore,
     file: &ProjectFile,
-    key: &SemanticArtifactKey,
-    capabilities: &crate::analyzer::semantic::SemanticCapabilities,
+    base: &SemanticArtifact,
     request: &mut SemanticRequest<'_>,
 ) -> Result<
     SemanticOutcome<Option<crate::analyzer::semantic::StoredCandidateMacroArtifact>>,
@@ -1209,8 +1520,7 @@ pub(crate) fn stored_candidate_macro_artifact<A: LanguageAdapter>(
     stored_candidate_macro_with_projection(
         analyzer,
         file,
-        key,
-        capabilities,
+        base,
         |guarded, source_bytes| {
             let work = SemanticWork {
                 source_bytes,
@@ -1226,11 +1536,10 @@ pub(crate) fn stored_candidate_macro_artifact<A: LanguageAdapter>(
     )
 }
 
-fn stored_candidate_macro_with_projection<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+fn stored_candidate_macro_with_projection(
+    analyzer: &TreeSitterAnalyzerCore,
     file: &ProjectFile,
-    key: &SemanticArtifactKey,
-    capabilities: &crate::analyzer::semantic::SemanticCapabilities,
+    base: &SemanticArtifact,
     project: impl FnOnce(
         Vec<crate::analyzer::store::semantic_ir::GuardedProcedure>,
         usize,
@@ -1252,16 +1561,21 @@ fn stored_candidate_macro_with_projection<A: LanguageAdapter>(
             work: SemanticWork::default(),
         });
     }
+    let key = base.key();
     let scope = SemanticIrMountScope {
         mount: key.mount(),
         path: key.path().clone(),
         language: key.language(),
         content: key.revision().content(),
     };
+    // The store reuses the resident base only when its sealed row digest is the
+    // one this publication carries; otherwise it decodes the base afresh.
     let (read, rows) = stored_semantic_ir_publication_read(
         analyzer,
         file,
-        |store, blob| store.semantic_ir_candidate_macro_alternate(blob, &scope),
+        |store, blob| {
+            store.semantic_ir_candidate_macro_alternate(blob, &scope, base.base_publication())
+        },
         Some(request.budget.limits().source_bytes),
         request.cancellation,
     )?;
@@ -1289,12 +1603,17 @@ fn stored_candidate_macro_with_projection<A: LanguageAdapter>(
             work: SemanticWork::default(),
         });
     }
-    let Some((base, guarded)) = rows else {
+    let Some(rows) = rows else {
         return Ok(SemanticOutcome::Complete {
             value: None,
             work: SemanticWork::default(),
         });
     };
+    let (fresh_base, guarded) = match rows {
+        GuardedBaseRead::Reused(guarded) => (None, guarded),
+        GuardedBaseRead::Fresh((base, guarded)) => (Some(base), guarded),
+    };
+    let shared_base = fresh_base.is_none();
     if request.cancellation.is_cancelled() {
         return Ok(SemanticOutcome::Cancelled {
             partial: None,
@@ -1312,14 +1631,22 @@ fn stored_candidate_macro_with_projection<A: LanguageAdapter>(
             work: SemanticWork::default(),
         });
     }
-    let artifact = SemanticArtifact::try_new_with_candidate_alternates_and_budget(
-        key.clone(),
-        capabilities.clone(),
-        base,
-        alternates,
-        request.budget,
-        request.cancellation,
-    );
+    let artifact = match fresh_base {
+        None => SemanticArtifact::try_new_over_shared_base(
+            base,
+            alternates,
+            request.budget,
+            request.cancellation,
+        ),
+        Some(fresh_base) => SemanticArtifact::try_new_with_candidate_alternates_and_budget(
+            key.clone(),
+            base.capabilities().clone(),
+            fresh_base,
+            alternates,
+            request.budget,
+            request.cancellation,
+        ),
+    };
     let mut artifact = match artifact {
         Ok(artifact) => artifact,
         Err(crate::analyzer::semantic::SemanticArtifactBuildError::Cancelled) => {
@@ -1330,6 +1657,18 @@ fn stored_candidate_macro_with_projection<A: LanguageAdapter>(
         }
         Err(crate::analyzer::semantic::SemanticArtifactBuildError::Invalid(error)) => {
             return Err(error.into());
+        }
+        Err(crate::analyzer::semantic::SemanticArtifactBuildError::IndexOverflow(error)) => {
+            let failure = SemanticProviderError::IndexOverflow(error.to_string().into());
+            // dual-write: failure
+            brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+            analyzer.join_reuse_verdict(
+                crate::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(&failure),
+            );
+            return Err(failure);
+        }
+        Err(crate::analyzer::semantic::SemanticArtifactBuildError::Memory(error)) => {
+            return Err(SemanticProviderError::Memory(error));
         }
         Err(crate::analyzer::semantic::SemanticArtifactBuildError::ExceededBudget(exceeded)) => {
             return Ok(SemanticOutcome::ExceededBudget {
@@ -1346,9 +1685,31 @@ fn stored_candidate_macro_with_projection<A: LanguageAdapter>(
             work,
         });
     }
+    if shared_base
+        && request
+            .budget
+            .has_charged_artifact(artifact.key().fingerprint())
+    {
+        request
+            .budget
+            .charge_work(artifact.work().saturating_sub(base.base_work()));
+    }
     artifact.include_candidate_census(read_work);
-    artifact.charge_guarded_arena(analyzer.analyzer_store().retention_budget());
+    // This artifact is query-local and uncharged. A caller that retains it
+    // attaches its evidence and then charges it once, because the evidence is
+    // part of the weight that the charge covers (#16225).
     let artifact = Arc::new(artifact);
+    if shared_base
+        && let Err(exceeded) = request
+            .budget
+            .charge_artifact_with_pre_admission(&artifact, read_work)
+    {
+        return Ok(SemanticOutcome::ExceededBudget {
+            partial: None,
+            exceeded,
+            work,
+        });
+    }
     request
         .budget
         .record_charged_artifact(artifact.key().fingerprint());
@@ -1361,8 +1722,8 @@ fn stored_candidate_macro_with_projection<A: LanguageAdapter>(
 
 /// Decode the selected procedure without reconstructing every procedure of
 /// the blob. Publication and content checks match the whole-blob reader.
-pub(crate) fn stored_semantic_ir_procedure<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub(crate) fn stored_semantic_ir_procedure(
+    analyzer: &TreeSitterAnalyzerCore,
     file: &ProjectFile,
     key: &SemanticArtifactKey,
     procedure: ProcedureId,
@@ -1383,11 +1744,20 @@ pub(crate) fn stored_semantic_ir_procedure<A: LanguageAdapter>(
 
 /// Whether the file's complete semantic IR publication carries the content of
 /// the artifact `key`.
-pub(crate) fn has_complete_semantic_ir_rows<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub(crate) fn has_complete_semantic_ir_rows(
+    analyzer: &TreeSitterAnalyzerCore,
     file: &ProjectFile,
     key: &SemanticArtifactKey,
 ) -> Result<bool, SemanticProviderError> {
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    assert!(
+        crate::analyzer::semantic_ir_backfill::semantic_ir_language_ensured(
+            analyzer.analyzer_store(),
+            key.language().language(),
+        ),
+        "semantic IR for {:?} was read without ensure/verify",
+        key.language().language()
+    );
     Ok(admitted_stored_child(
         analyzer,
         file,
@@ -1401,20 +1771,31 @@ pub(crate) fn has_complete_semantic_ir_rows<A: LanguageAdapter>(
     .is_some())
 }
 
+/// Releases an adopted decode reservation even if publication unwinds.
+struct DecodeReservationGuard(crate::analyzer::semantic::SemanticBudget);
+
+impl Drop for DecodeReservationGuard {
+    fn drop(&mut self) {
+        self.0.release_decode_reservation();
+    }
+}
+
 /// Decodes one blob's rows and publishes them as the artifact that lowering
 /// the same source produces. The caller holds the flight `permit` for `key`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_from_semantic_ir_rows(
-    analyzer: &TreeSitterAnalyzer<impl LanguageAdapter>,
+    analyzer: &TreeSitterAnalyzerCore,
     cache: &CompleteSemanticArtifactCache,
     lowerer: &dyn ProgramSemanticsLowerer,
     key: SemanticArtifactKey,
     source_bytes: usize,
+    row_digest: StableDigest,
     parts: Vec<ProcedureSemanticsParts>,
+    construction_peak: u64,
     permit: Option<
         BudgetedValuePermit<
             ProvenancedArtifactKey,
-            brokk_bifrost_store::analyzer::semantic::service::CachedSemanticArtifact,
+            brokk_bifrost_resolution_api::store_api::CachedSemanticArtifact,
         >,
     >,
     source_work: SemanticWork,
@@ -1422,6 +1803,7 @@ pub(crate) fn publish_from_semantic_ir_rows(
     started_work: SemanticWork,
     request: &mut SemanticRequest<'_>,
 ) -> Result<SemanticOutcome<Arc<SemanticArtifact>>, SemanticProviderError> {
+    let decode_guard = DecodeReservationGuard(request.budget.clone());
     let work = SemanticWork {
         source_bytes,
         ..SemanticWork::default()
@@ -1430,12 +1812,16 @@ pub(crate) fn publish_from_semantic_ir_rows(
         analyzer.analyzer_store().retention_budget(),
         key,
         lowerer.capabilities(),
+        // The parts were decoded in the same snapshot that observed this digest.
+        Some(row_digest),
+        Some(construction_peak),
         SemanticOutcome::Complete { value: parts, work },
         source_work,
         started_work,
         staged_budget,
         request,
     );
+    drop(decode_guard);
     if let Ok(SemanticOutcome::Complete { value, .. }) = &outcome
         && let Some(permit) = permit
     {
@@ -1542,7 +1928,13 @@ impl<'a> ExecutableRuleContext<'a> {
         use crate::analyzer::read_ledger::DerivationExecutionCause;
         use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
         let ((judged, refusal), reads) = QueryReadReceipt::capture_deferred(self.analyzer, || {
-            request.judged_with_refusal(|request| rule(self.analyzer, request))
+            let judged = request.judged_with_refusal(|request| rule(self.analyzer, request));
+            if let Err(error) = &judged.0.value {
+                self.analyzer.join_reuse_verdict(
+                    crate::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(error),
+                );
+            }
+            judged
         });
         let outcome = judged.value;
         let work = outcome
@@ -1567,7 +1959,8 @@ impl<'a> ExecutableRuleContext<'a> {
             // A request-pinned input stops nothing: the rule saw this request's
             // snapshot, and its replayed reads carry the pinned dependence.
             ReuseVerdict::Content
-            | ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned) => {}
+            | ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned)
+            | ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused) => {}
             ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal) => {
                 unreachable!("a scoped refusal was handled with its recorded cause")
             }
@@ -1582,8 +1975,11 @@ impl<'a> ExecutableRuleContext<'a> {
                 // An execution-ledger stop has no semantic resident dimension.
                 self.analyzer.record_query_incomplete(
                     crate::analyzer::i_analyzer::QueryReadIncomplete::ProofStopped {
-                        reason: "executable rule acquisition stopped",
-                        cause: Some(DerivationExecutionCause::Budget),
+                        stop:
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                                "executable rule acquisition stopped",
+                            ),
+                        scope: crate::analyzer::i_analyzer::QueryReadIncomplete::GLOBAL_STOP,
                     },
                 );
                 return Ok(SemanticOutcome::Unknown {
@@ -1690,7 +2086,10 @@ impl OwnershipProcedureSelection {
 /// Effective semantic-model snapshot identity for request-local ownership memos.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum OwnershipSnapshotViewKey {
-    Active(crate::analyzer::semantic::StableDigest),
+    Active {
+        input_identity: crate::analyzer::semantic::StableDigest,
+        models: crate::analyzer::semantic::StableDigest,
+    },
     Absent(crate::analyzer::semantic::StableDigest),
 }
 
@@ -1701,6 +2100,19 @@ pub(crate) enum OwnershipSnapshotViewKey {
 pub(crate) enum OwnershipOverlayViewKey {
     NotSelected,
     Published(crate::analyzer::semantic_model::OverlayIdentity),
+    Unavailable(crate::analyzer::semantic::StableDigest),
+}
+
+// Ready, NoModels, and NoActivation carry no additional status payload.
+// The other variants distinguish states that must fail closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum OwnershipActivationStatusKey {
+    NoActivation,
+    Ready,
+    NoModels,
+    Pending,
+    Partial,
+    Unavailable,
 }
 
 /// Read-only effective semantic-model view that scopes both request-local
@@ -1709,6 +2121,7 @@ pub(crate) enum OwnershipOverlayViewKey {
 pub(crate) struct OwnershipModelViewKey {
     snapshot: OwnershipSnapshotViewKey,
     overlay: OwnershipOverlayViewKey,
+    status: OwnershipActivationStatusKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1723,15 +2136,52 @@ pub(crate) struct OwnershipProcedureMemoKey {
     pub(crate) model_view: OwnershipModelViewKey,
 }
 
-/// Atomic sample of the caller's effective semantic-model view plus the
-/// per-analyzer live publication sequence when the request is unpinned (#15503).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Retain the immutable activation read rather than copying its diagnostics.
+#[derive(Debug, Clone)]
+struct SampledActivationStatus(
+    Option<crate::analyzer::semantic_model::SemanticModelActivationRead>,
+);
+
+impl SampledActivationStatus {
+    fn status(&self) -> Option<&crate::analyzer::semantic_model::SemanticModelOverlayStatus> {
+        self.0.as_ref().map(|read| read.status())
+    }
+}
+
+impl PartialEq for SampledActivationStatus {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(left), Some(right)) => left.has_same_status_as(right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SampledActivationStatus {}
+
+/// Atomic sample of the caller's effective model view and activation, plus
+/// the per-analyzer publication sequence when the request is unpinned (#15503).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnershipModelViewSample {
     pub(crate) key: Option<OwnershipModelViewKey>,
     pub(crate) unpinned_pub_seq: Option<u64>,
+    activation_status: SampledActivationStatus,
+    pub(crate) snapshot_models: Option<crate::analyzer::semantic::StableDigest>,
+    pub(crate) published_overlay_models: Option<crate::analyzer::semantic::StableDigest>,
+    pub(crate) activation_snapshot_matches: bool,
+    pub(crate) model_free_overlay: bool,
+    pub(crate) no_models_activation_valid: bool,
+    pub(crate) snapshot_present: bool,
 }
 
 impl OwnershipModelViewSample {
+    pub(crate) fn activation_status(
+        &self,
+    ) -> Option<&crate::analyzer::semantic_model::SemanticModelOverlayStatus> {
+        self.activation_status.status()
+    }
+
     /// Returns `true` when pinned (`unpinned_pub_seq == None`) or when this
     /// analyzer's live publication sequence and effective view still match.
     pub(crate) fn is_still_stable(&self, analyzer: &dyn IAnalyzer) -> bool {
@@ -1753,25 +2203,110 @@ pub(crate) fn current_ownership_model_view_sample(
     // Sampling the model view is a model dependency: an epoch-only fill
     // reaching a model-keyed memo must trip the #14951 guard warm or cold.
     brokk_bifrost_core::analyzer::carried_context::debug_assert_model_reads_allowed();
-    let (overlay, snapshot, unpinned_pub_seq) =
+    let (overlay, snapshot, unpinned_pub_seq, activation_read) =
         crate::analyzer::i_analyzer::unattributed_semantic_model_state_for_memo_with_seq(analyzer);
+    let activation_status = activation_read.as_ref().map(|read| read.status());
+    let activation_snapshot_matches = activation_read.as_ref().map_or(snapshot.is_none(), |read| {
+        match (read.snapshot(), snapshot.as_ref()) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    });
+    let snapshot_models = activation_read
+        .as_ref()
+        .and_then(|read| read.snapshot())
+        .map(|snapshot| analyzer.model_snapshot_digest(Some(snapshot)));
+    // Only an empty activation can establish a model-free overlay view.
+    // Its snapshot may still identify an active publication without an overlay.
+    let snapshot_present = snapshot.is_some();
+    let snapshot_empty = snapshot
+        .as_ref()
+        .is_none_or(|snapshot| snapshot.active_models().shards().is_empty());
+    let model_free_overlay =
+        snapshot_empty && matches!(overlay, SemanticModelOverlayRead::NotSelected);
+    let no_models_activation_valid = snapshot_empty
+        && (model_free_overlay
+            || (snapshot_present && matches!(overlay, SemanticModelOverlayRead::Published(_))));
+    let published_overlay_models = match &overlay {
+        SemanticModelOverlayRead::Published(overlay) => {
+            Some(analyzer.model_set_digest(Some(overlay.active_model_set_hash())))
+        }
+        SemanticModelOverlayRead::NotSelected
+            if model_free_overlay
+                && matches!(
+                    activation_status,
+                    None | Some(
+                        crate::analyzer::semantic_model::SemanticModelOverlayStatus::NoModels
+                            | crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready
+                    )
+                ) =>
+        {
+            Some(
+                analyzer.model_publication_digest(
+                    snapshot
+                        .as_ref()
+                        .map(|snapshot| snapshot.active_models().active_model_set_hash()),
+                    false,
+                ),
+            )
+        }
+        _ => None,
+    };
+    let status = match activation_status {
+        None => OwnershipActivationStatusKey::NoActivation,
+        Some(crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready) => {
+            OwnershipActivationStatusKey::Ready
+        }
+        Some(crate::analyzer::semantic_model::SemanticModelOverlayStatus::NoModels) => {
+            OwnershipActivationStatusKey::NoModels
+        }
+        Some(crate::analyzer::semantic_model::SemanticModelOverlayStatus::Pending { .. }) => {
+            OwnershipActivationStatusKey::Pending
+        }
+        Some(crate::analyzer::semantic_model::SemanticModelOverlayStatus::Partial { .. }) => {
+            OwnershipActivationStatusKey::Partial
+        }
+        Some(crate::analyzer::semantic_model::SemanticModelOverlayStatus::Unavailable {
+            ..
+        }) => OwnershipActivationStatusKey::Unavailable,
+    };
     let key = match overlay {
         SemanticModelOverlayRead::NotSelected => Some(OwnershipOverlayViewKey::NotSelected),
         SemanticModelOverlayRead::Published(overlay) => Some(OwnershipOverlayViewKey::Published(
             overlay.overlay_identity(),
         )),
+        SemanticModelOverlayRead::Unavailable(reason) => {
+            Some(OwnershipOverlayViewKey::Unavailable(
+                crate::analyzer::semantic::StableDigest::sha256(reason.answer_order_key()),
+            ))
+        }
         SemanticModelOverlayRead::Pending(_) => None,
     }
     .map(|overlay| {
         let snapshot = match snapshot {
-            Some(snapshot) => OwnershipSnapshotViewKey::Active(snapshot.input_identity()),
+            Some(snapshot) => OwnershipSnapshotViewKey::Active {
+                input_identity: snapshot.input_identity(),
+                models: analyzer.model_snapshot_digest(Some(&snapshot)),
+            },
             None => OwnershipSnapshotViewKey::Absent(analyzer.model_set_digest(None)),
         };
-        OwnershipModelViewKey { snapshot, overlay }
+        OwnershipModelViewKey {
+            snapshot,
+            overlay,
+            status,
+        }
     });
     OwnershipModelViewSample {
         key,
         unpinned_pub_seq,
+        activation_status: SampledActivationStatus(activation_read),
+        snapshot_models,
+        published_overlay_models,
+        activation_snapshot_matches,
+        model_free_overlay,
+        no_models_activation_valid,
+        snapshot_present,
     }
 }
 
@@ -1794,7 +2329,7 @@ pub(crate) struct QueryOwnershipFile {
 
 #[derive(Debug)]
 pub(crate) struct OwnershipFileSlot {
-    value: std::sync::Mutex<Option<QueryOwnershipFile>>,
+    value: std::sync::Mutex<Option<Arc<QueryOwnershipFile>>>,
     _charge: brokk_bifrost_core::retention_budget::AllocationCharge,
 }
 impl OwnershipFileSlot {
@@ -1816,7 +2351,13 @@ impl OwnershipFileSlot {
 #[derive(Debug, Clone)]
 pub(crate) struct QueryOwnershipProcedure {
     selected: SelectedProcedureHandle,
+    /// Strict authorizing receipt verified on executable reuse (#13102).
     receipt: crate::analyzer::i_analyzer::QueryReadReceipt,
+    /// Non-authorizing observations (declined optional `selection_reads` and
+    /// `unserved_observations`) kept outside the verified receipt and replayed
+    /// on hits and exact replay so execution-dependent optional observations
+    /// never invalidate a valid proof while still propagating Partial coverage.
+    non_authorizing_observations: Vec<crate::analyzer::i_analyzer::QueryReadReceipt>,
     _charge: Arc<brokk_bifrost_core::retention_budget::AllocationCharge>,
 }
 
@@ -1840,8 +2381,8 @@ fn record_ownership_acquisition_stopped(
 ) {
     analyzer.record_query_incomplete(
         crate::analyzer::i_analyzer::QueryReadIncomplete::ProofStopped {
-            reason: "ownership lexical guard acquisition stopped",
-            cause: Some(cause),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::OwnershipLexicalGuardAcquisitionStopped, cause),
+            scope: crate::analyzer::i_analyzer::QueryReadIncomplete::GLOBAL_STOP,
         },
     );
 }
@@ -1890,7 +2431,6 @@ fn replay_acquired_procedure(
     procedure: &ProcedureHandle,
     request: &mut SemanticRequest<'_>,
 ) -> Result<SemanticOutcome<Option<SelectedProcedureHandle>>, SemanticProviderError> {
-    use crate::analyzer::read_ledger::DerivationExecutionCause;
     let unchanged = || SemanticOutcome::Complete {
         value: None,
         work: SemanticWork::default(),
@@ -1904,8 +2444,8 @@ fn replay_acquired_procedure(
         crate::analyzer::semantic::ProcedureInterpretation::ExecutableAlternate => {
             workspace.analyzer().record_query_incomplete(
                 crate::analyzer::i_analyzer::QueryReadIncomplete::ProofStopped {
-                    reason: "executable body has no acquiring request receipt",
-                    cause: Some(DerivationExecutionCause::Provider),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ExecutableBodyHasNoAcquiringRequestReceipt),
+                    scope: crate::analyzer::i_analyzer::QueryReadIncomplete::GLOBAL_STOP,
                 },
             );
             SemanticOutcome::Unknown {
@@ -1935,10 +2475,47 @@ fn replay_acquired_procedure(
     let Some(hit) = hit else {
         return Ok(without_receipt());
     };
-    if !sample.is_still_stable(workspace.analyzer()) {
+    let verify_receipt = procedure.interpretation()
+        == crate::analyzer::semantic::ProcedureInterpretation::ExecutableAlternate;
+    if verify_receipt {
+        if verification_cancelled(workspace.analyzer(), request.cancellation) {
+            return Ok(SemanticOutcome::Cancelled {
+                partial: None,
+                work: SemanticWork::default(),
+            });
+        }
+        if !sample.is_still_stable(workspace.analyzer())
+            || !crate::analyzer::derivation_host::verify_query_receipt(
+                Some(workspace),
+                workspace.analyzer(),
+                &hit.receipt,
+                Some(model_view),
+                request.cancellation,
+            )
+        {
+            if verification_cancelled(workspace.analyzer(), request.cancellation) {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work: SemanticWork::default(),
+                });
+            }
+            let mut map = query
+                .ownership_procedures
+                .lock()
+                .expect("ownership selection lock");
+            if map.get(&key).is_some_and(|entry| Arc::ptr_eq(entry, &hit)) {
+                map.remove(&key);
+            }
+            drop(map);
+            return Ok(without_receipt());
+        }
+    } else if !sample.is_still_stable(workspace.analyzer()) {
         return Ok(without_receipt());
     }
     hit.receipt.replay(workspace.analyzer());
+    for observation in &hit.non_authorizing_observations {
+        observation.replay(workspace.analyzer());
+    }
     if request.cancellation.is_cancelled() {
         return Ok(SemanticOutcome::Cancelled {
             partial: None,
@@ -1957,7 +2534,7 @@ fn replay_acquired_procedure(
     }
     observe_ownership_artifact(workspace, &hit.selected, request);
     Ok(SemanticOutcome::Complete {
-        value: Some(hit.selected),
+        value: Some(hit.selected.clone()),
         work: SemanticWork::default(),
     })
 }
@@ -2146,6 +2723,15 @@ trait OwnershipAcquisitionFactory {
     /// A proved Base result still belongs to the authority that acquired it.
     fn interpretation(&self) -> crate::analyzer::semantic::ProcedureInterpretation;
 
+    /// Whether this factory verifies consumed memo receipts live (#13102).
+    /// Only executable acquisitions (`ExecutableAlternate`) verify receipts;
+    /// shipping lexical ownership (`CandidateAlternate`) retains its existing
+    /// request-local memo behavior.
+    fn verifies_memo_receipts(&self) -> bool {
+        self.interpretation()
+            == crate::analyzer::semantic::ProcedureInterpretation::ExecutableAlternate
+    }
+
     fn memo_key(&self, base: &ProcedureHandle) -> crate::analyzer::semantic::DurableProcedureKey {
         let mut key = base.base_interpretation().durable_key();
         key.2 = self.interpretation();
@@ -2258,6 +2844,7 @@ impl OwnershipAcquisitionFactory for ExecutableFactory {
         request: &mut SemanticRequest<'_>,
     ) -> OwnershipTargetResult {
         use crate::analyzer::semantic::SemanticArtifactBuildError;
+        let construction = request.budget.construction_scope();
         let mut rules = ExecutableRuleContext::new(workspace.analyzer());
         let outcome = support
             .executable_procedure_interpretation(workspace, base, shared, &mut rules, request)?;
@@ -2280,12 +2867,12 @@ impl OwnershipAcquisitionFactory for ExecutableFactory {
         let artifact = match SemanticArtifact::try_executable_projection(
             shared.artifact.clone(),
             parts,
-            shared.native_rows[base.id().index()],
             &mut request.budget.clone(),
             request.cancellation,
         ) {
             Ok(mut artifact) => {
-                artifact.charge_guarded_arena(workspace.retention_budget());
+                construction
+                    .charge_guarded_and_hand_over(&mut artifact, workspace.retention_budget())?;
                 Arc::new(artifact)
             }
             Err(SemanticArtifactBuildError::ExceededBudget(exceeded)) => {
@@ -2303,6 +2890,18 @@ impl OwnershipAcquisitionFactory for ExecutableFactory {
             }
             Err(SemanticArtifactBuildError::Invalid(error)) => {
                 return Err(SemanticProviderError::internal(error.to_string()));
+            }
+            Err(SemanticArtifactBuildError::IndexOverflow(error)) => {
+                let failure = SemanticProviderError::IndexOverflow(error.to_string().into());
+                // dual-write: failure
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                workspace.analyzer().join_reuse_verdict(
+                    crate::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(&failure),
+                );
+                return Err(failure);
+            }
+            Err(SemanticArtifactBuildError::Memory(error)) => {
+                return Err(SemanticProviderError::Memory(error));
             }
         };
         if let Err(exceeded) = request.budget.charge_complete_artifact(&artifact) {
@@ -2379,6 +2978,7 @@ fn acquire_owned_procedure(
     if !factory.can_refine(support, &base) {
         return workspace.selected_procedure_handle(&base, request);
     }
+    let verify_receipts = factory.verifies_memo_receipts();
     let query = crate::analyzer::i_analyzer::candidate_overlay_query_context();
     let procedure_key = factory.memo_key(&base);
     // An unpinned request can race with a live semantic-model publication on
@@ -2391,8 +2991,20 @@ fn acquire_owned_procedure(
     let stop_on_view_churn = |work| {
         analyzer.record_query_incomplete(
             crate::analyzer::i_analyzer::QueryReadIncomplete::ProofStopped {
-                reason: "semantic model view shifted during unpinned ownership acquisition",
-                cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SemanticModelViewShiftedDuringUnpinnedOwnershipAcquisition),
+                scope: crate::analyzer::i_analyzer::QueryReadIncomplete::GLOBAL_STOP,
+            },
+        );
+        SemanticOutcome::Unknown {
+            partial: None,
+            work,
+        }
+    };
+    let stop_on_unverified_receipt = |work| {
+        analyzer.record_query_incomplete(
+            crate::analyzer::i_analyzer::QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ExecutableAcquisitionInputsChangedDuringReceiptVerification),
+                scope: crate::analyzer::i_analyzer::QueryReadIncomplete::GLOBAL_STOP,
             },
         );
         SemanticOutcome::Unknown {
@@ -2408,6 +3020,13 @@ fn acquire_owned_procedure(
             OwnershipModelViewSample {
                 key: None,
                 unpinned_pub_seq: None,
+                activation_status: SampledActivationStatus(None),
+                snapshot_models: None,
+                published_overlay_models: None,
+                activation_snapshot_matches: false,
+                model_free_overlay: false,
+                no_models_activation_valid: false,
+                snapshot_present: false,
             }
         };
         let model_view = sample.key;
@@ -2415,7 +3034,14 @@ fn acquire_owned_procedure(
         // Preserve the executable candidate contract for mixed bodies.
         let (original, selection_reads) =
             crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(analyzer, || {
-                workspace.selected_procedure_handle(&base, request)
+                join_semantic_error(
+                    analyzer,
+                    with_verify_selected_procedure_receipts(verify_receipts, || {
+                        crate::analyzer::i_analyzer::join_semantic_refusals(analyzer, || {
+                            workspace.selected_procedure_handle(&base, request)
+                        })
+                    }),
+                )
             });
         // Preserve provider errors and operational stops (cancellation / budget
         // refusal) even if a live model publication occurred concurrently.
@@ -2483,14 +3109,62 @@ fn acquire_owned_procedure(
                 }
                 return Ok(stop_on_view_churn(SemanticWork::default()));
             }
-            selection_reads.replay(analyzer);
-            return adopt_winning_ownership_procedure(
-                workspace,
+            if !verify_receipts {
+                selection_reads.replay(analyzer);
+                return adopt_winning_ownership_procedure(
+                    workspace,
+                    analyzer,
+                    hit,
+                    request,
+                    SemanticWork::default(),
+                );
+            }
+            if verification_cancelled(analyzer, request.cancellation) {
+                selection_reads.replay(analyzer);
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work: SemanticWork::default(),
+                });
+            }
+            if crate::analyzer::derivation_host::verify_query_receipt(
+                Some(workspace),
                 analyzer,
-                hit,
-                request,
-                SemanticWork::default(),
-            );
+                &hit.receipt,
+                model_view,
+                request.cancellation,
+            ) {
+                selection_reads.replay(analyzer);
+                return adopt_winning_ownership_procedure(
+                    workspace,
+                    analyzer,
+                    hit,
+                    request,
+                    SemanticWork::default(),
+                );
+            }
+            if verification_cancelled(analyzer, request.cancellation) {
+                selection_reads.replay(analyzer);
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work: SemanticWork::default(),
+                });
+            }
+            if let Some((query, model_view)) = query.as_ref().zip(model_view) {
+                let proc_key = OwnershipProcedureMemoKey {
+                    procedure: procedure_key.clone(),
+                    model_view,
+                };
+                let mut map = query
+                    .ownership_procedures
+                    .lock()
+                    .expect("ownership selection lock");
+                if map
+                    .get(&proc_key)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &hit))
+                {
+                    map.remove(&proc_key);
+                }
+            }
         }
         let Some(support) = support else {
             selection_reads.replay(analyzer);
@@ -2510,170 +3184,227 @@ fn acquire_owned_procedure(
             });
         }
         let inherited_work = proof_budget.performed();
-        let (outcome, mut receipt) =
+        let (outcome, receipt) =
             crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(analyzer, || {
-                if selection_is_required {
-                    selection_reads.replay(analyzer);
-                }
-                let slot = match (query.as_ref(), model_view) {
-                    (Some(query), Some(model_view)) => {
-                        let file_key = OwnershipFileMemoKey {
-                            file: base.artifact().materialization_id(),
-                            model_view,
-                        };
-                        let existing = query
-                            .ownership_files
-                            .lock()
-                            .expect("ownership file lock")
-                            .get(&file_key)
-                            .cloned();
-                        match existing {
-                            Some(slot) => slot,
-                            None => {
-                                let mut candidate =
-                                    Some(Arc::new(OwnershipFileSlot::new(workspace)));
-                                let slot = {
-                                    let mut map =
-                                        query.ownership_files.lock().expect("ownership file lock");
-                                    match map.entry(file_key) {
-                                        std::collections::hash_map::Entry::Occupied(entry) => {
-                                            entry.get().clone()
+                // The proof charges `proof_budget` directly; its refusals join
+                // this capture as their verdict, beside their ambient marks.
+                let result = crate::analyzer::i_analyzer::join_semantic_refusals(analyzer, || {
+                    if selection_is_required {
+                        selection_reads.replay(analyzer);
+                    }
+                    let slot = match (query.as_ref(), model_view) {
+                        (Some(query), Some(model_view)) => {
+                            let file_key = OwnershipFileMemoKey {
+                                file: base.artifact().materialization_id(),
+                                model_view,
+                            };
+                            let existing = query
+                                .ownership_files
+                                .lock()
+                                .expect("ownership file lock")
+                                .get(&file_key)
+                                .cloned();
+                            match existing {
+                                Some(slot) => slot,
+                                None => {
+                                    let mut candidate =
+                                        Some(Arc::new(OwnershipFileSlot::new(workspace)));
+                                    let slot = {
+                                        let mut map = query
+                                            .ownership_files
+                                            .lock()
+                                            .expect("ownership file lock");
+                                        match map.entry(file_key) {
+                                            std::collections::hash_map::Entry::Occupied(entry) => {
+                                                entry.get().clone()
+                                            }
+                                            std::collections::hash_map::Entry::Vacant(slot) => slot
+                                                .insert(candidate.take().expect("fresh slot"))
+                                                .clone(),
                                         }
-                                        std::collections::hash_map::Entry::Vacant(slot) => slot
-                                            .insert(candidate.take().expect("fresh slot"))
-                                            .clone(),
-                                    }
-                                };
-                                drop(candidate);
-                                slot
+                                    };
+                                    drop(candidate);
+                                    slot
+                                }
                             }
                         }
-                    }
-                    _ => Arc::new(OwnershipFileSlot::new(workspace)),
-                };
-                // The per-file lock covers cold construction only, never target
-                // lowering. Concurrent targets share one completed base.
-                let mut cache = slot.value.lock().expect("ownership base construction lock");
-                if let Some(hit) = cache.as_ref() {
-                    if !sample.is_still_stable(analyzer) {
+                        _ => Arc::new(OwnershipFileSlot::new(workspace)),
+                    };
+                    // The per-file lock covers cold construction only, never target
+                    // lowering or live receipt verification. Concurrent targets
+                    // share one completed base.
+                    let mut cache = slot.value.lock().expect("ownership base construction lock");
+                    for _ in 0..2 {
+                        let Some(hit) = cache.as_ref().cloned() else {
+                            break;
+                        };
+                        if !sample.is_still_stable(analyzer) {
+                            drop(cache);
+                            return Ok(SemanticOutcome::Unknown {
+                                partial: None,
+                                work: SemanticWork::default(),
+                            });
+                        }
                         drop(cache);
-                        return Ok(SemanticOutcome::Unknown {
+                        if !verify_receipts {
+                            hit.receipt.replay(analyzer);
+                            return factory.target(
+                                support,
+                                workspace,
+                                &base,
+                                admitted,
+                                &hit.file,
+                                &mut request.staged(&mut proof_budget),
+                            );
+                        }
+                        if verification_cancelled(analyzer, request.cancellation) {
+                            return Ok(SemanticOutcome::Cancelled {
+                                partial: None,
+                                work: SemanticWork::default(),
+                            });
+                        }
+                        if crate::analyzer::derivation_host::verify_query_receipt(
+                            Some(workspace),
+                            analyzer,
+                            &hit.receipt,
+                            model_view,
+                            request.cancellation,
+                        ) {
+                            hit.receipt.replay(analyzer);
+                            return factory.target(
+                                support,
+                                workspace,
+                                &base,
+                                admitted,
+                                &hit.file,
+                                &mut request.staged(&mut proof_budget),
+                            );
+                        }
+                        if verification_cancelled(analyzer, request.cancellation) {
+                            return Ok(SemanticOutcome::Cancelled {
+                                partial: None,
+                                work: SemanticWork::default(),
+                            });
+                        }
+                        cache = slot.value.lock().expect("ownership base construction lock");
+                        if cache
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &hit))
+                        {
+                            *cache = None;
+                            break;
+                        }
+                    }
+                    let before_file = proof_budget.performed();
+                    let mut file_budget = proof_budget.clone();
+                    let (built, reads) =
+                        crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, || {
+                            join_semantic_error(
+                                analyzer,
+                                crate::analyzer::i_analyzer::join_semantic_refusals(
+                                    analyzer,
+                                    || {
+                                        factory.file_base(
+                                            support,
+                                            workspace,
+                                            &base,
+                                            admitted,
+                                            &mut request.staged(&mut file_budget),
+                                        )
+                                    },
+                                ),
+                            )
+                        });
+                    let file_performed = file_budget.performed().saturating_sub(before_file);
+                    let built = match built? {
+                        SemanticOutcome::Complete {
+                            value: Some(built), ..
+                        } => built,
+                        SemanticOutcome::Complete { value: None, work } => {
+                            proof_budget.charge_work(file_performed);
+                            return Ok(SemanticOutcome::Complete { value: None, work });
+                        }
+                        other => {
+                            proof_budget.charge_work(file_performed);
+                            return Ok(other.map(|_| unreachable!("stopped file has no value")));
+                        }
+                    };
+                    let target_work = built
+                        .target
+                        .as_ref()
+                        .map_or(SemanticWork::default(), |target| target.work);
+                    if request.cancellation.is_cancelled() {
+                        proof_budget.charge_work(file_performed);
+                        return Ok(SemanticOutcome::Cancelled {
                             partial: None,
-                            work: SemanticWork::default(),
+                            work: target_work,
                         });
                     }
-                    hit.receipt.replay(analyzer);
-                    let shared = hit.file.clone();
+                    if reads
+                        .incomplete_reasons()
+                        .iter()
+                        .any(|reason| reason.is_execution_dependent())
+                    {
+                        proof_budget.charge_work(file_performed);
+                        return Ok(SemanticOutcome::Unknown {
+                            partial: None,
+                            work: target_work,
+                        });
+                    }
+                    if !sample.is_still_stable(analyzer) {
+                        drop(cache);
+                        proof_budget.charge_work(file_performed);
+                        return Ok(SemanticOutcome::Unknown {
+                            partial: None,
+                            work: target_work,
+                        });
+                    }
+                    let shared = built.base.clone();
+                    if model_view.is_some() && cache.is_none() {
+                        let receipt_bytes = reads
+                            .retained_bytes()
+                            .saturating_add(std::mem::size_of::<QueryOwnershipFile>());
+                        *cache = Some(Arc::new(QueryOwnershipFile {
+                            file: built.base,
+                            receipt: reads,
+                            _charge: Arc::new(
+                                brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                                    workspace.retention_budget(),
+                                    receipt_bytes,
+                                ),
+                            ),
+                        }));
+                    }
                     drop(cache);
-                    return factory.target(
-                        support,
-                        workspace,
-                        &base,
-                        admitted,
-                        &shared,
-                        &mut request.staged(&mut proof_budget),
-                    );
-                }
-                let before_file = proof_budget.performed();
-                let mut file_budget = proof_budget.clone();
-                let (built, reads) =
-                    crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, || {
-                        factory.file_base(
+                    if let Some(target) = built.target {
+                        proof_budget.charge_work(file_performed);
+                        factory.admit_first(
                             support,
                             workspace,
                             &base,
                             admitted,
-                            &mut request.staged(&mut file_budget),
+                            &target,
+                            &mut request.staged(&mut proof_budget),
                         )
-                    });
-                let file_performed = file_budget.performed().saturating_sub(before_file);
-                let built = match built? {
-                    SemanticOutcome::Complete {
-                        value: Some(built), ..
-                    } => built,
-                    SemanticOutcome::Complete { value: None, work } => {
-                        proof_budget.charge_work(file_performed);
-                        return Ok(SemanticOutcome::Complete { value: None, work });
+                    } else {
+                        let before_target = proof_budget.performed();
+                        let target = factory.target(
+                            support,
+                            workspace,
+                            &base,
+                            admitted,
+                            &shared,
+                            &mut request.staged(&mut proof_budget),
+                        );
+                        // A target that replays the file work charges it itself. One that
+                        // stops early (cancelled during nomination) may charge only part
+                        // of it, so charge whatever the completed file work still lacks.
+                        let floor = before_target.conservative_add(file_performed);
+                        proof_budget.charge_work(floor.saturating_sub(proof_budget.performed()));
+                        target
                     }
-                    other => {
-                        proof_budget.charge_work(file_performed);
-                        return Ok(other.map(|_| unreachable!("stopped file has no value")));
-                    }
-                };
-                let target_work = built
-                    .target
-                    .as_ref()
-                    .map_or(SemanticWork::default(), |target| target.work);
-                if request.cancellation.is_cancelled() {
-                    proof_budget.charge_work(file_performed);
-                    return Ok(SemanticOutcome::Cancelled {
-                        partial: None,
-                        work: target_work,
-                    });
-                }
-                if reads
-                    .incomplete_reasons()
-                    .iter()
-                    .any(|reason| reason.is_execution_dependent())
-                {
-                    proof_budget.charge_work(file_performed);
-                    return Ok(SemanticOutcome::Unknown {
-                        partial: None,
-                        work: target_work,
-                    });
-                }
-                if !sample.is_still_stable(analyzer) {
-                    drop(cache);
-                    proof_budget.charge_work(file_performed);
-                    return Ok(SemanticOutcome::Unknown {
-                        partial: None,
-                        work: target_work,
-                    });
-                }
-                let shared = built.base.clone();
-                if model_view.is_some() {
-                    let receipt_bytes = reads
-                        .retained_bytes()
-                        .saturating_add(std::mem::size_of::<QueryOwnershipFile>());
-                    *cache = Some(QueryOwnershipFile {
-                        file: built.base,
-                        receipt: reads,
-                        _charge: Arc::new(
-                            brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
-                                workspace.retention_budget(),
-                                receipt_bytes,
-                            ),
-                        ),
-                    });
-                }
-                drop(cache);
-                if let Some(target) = built.target {
-                    proof_budget.charge_work(file_performed);
-                    factory.admit_first(
-                        support,
-                        workspace,
-                        &base,
-                        admitted,
-                        &target,
-                        &mut request.staged(&mut proof_budget),
-                    )
-                } else {
-                    let before_target = proof_budget.performed();
-                    let target = factory.target(
-                        support,
-                        workspace,
-                        &base,
-                        admitted,
-                        &shared,
-                        &mut request.staged(&mut proof_budget),
-                    );
-                    // A target that replays the file work charges it itself. One that
-                    // stops early (cancelled during nomination) may charge only part
-                    // of it, so charge whatever the completed file work still lacks.
-                    let floor = before_target.conservative_add(file_performed);
-                    proof_budget.charge_work(floor.saturating_sub(proof_budget.performed()));
-                    target
-                }
+                });
+                join_semantic_error(analyzer, result)
             });
         let attempt_work = proof_budget.performed().saturating_sub(inherited_work);
         request.budget.charge_work(attempt_work);
@@ -2751,19 +3482,56 @@ fn acquire_owned_procedure(
                                 work,
                             });
                         }
+                        // Keep optional declined `selection_reads` and
+                        // `unserved_observations` outside the verified receipt
+                        // so execution-dependent optional observations never
+                        // invalidate a proved body while still replaying
+                        // Partial coverage and forbidding durable unit reuse.
+                        let mut non_authorizing_observations = Vec::new();
                         if !selection_is_required {
-                            receipt.extend(&selection_reads);
+                            non_authorizing_observations.push(selection_reads.clone());
                         }
-                        // Unserved optional needs never authorize this selection. Keep
-                        // their causes after strict admission so a useful proved body can
-                        // coexist with Partial coverage and forbid durable unit reuse.
                         if let Some(unserved) = unserved_observations {
-                            receipt.extend(&unserved);
+                            non_authorizing_observations.push(unserved);
                         }
+                        let replay_candidate_receipts = || {
+                            receipt.replay(analyzer);
+                            for observation in &non_authorizing_observations {
+                                observation.replay(analyzer);
+                            }
+                        };
                         assert!(
                             factory.accepts_selection(&selected),
                             "a factory only mints its own admitted interpretation"
                         );
+                        if verify_receipts {
+                            if verification_cancelled(analyzer, request.cancellation) {
+                                replay_candidate_receipts();
+                                return Ok(SemanticOutcome::Cancelled {
+                                    partial: None,
+                                    work,
+                                });
+                            }
+                            if !crate::analyzer::derivation_host::verify_query_receipt(
+                                Some(workspace),
+                                analyzer,
+                                &receipt,
+                                model_view,
+                                request.cancellation,
+                            ) {
+                                if verification_cancelled(analyzer, request.cancellation) {
+                                    replay_candidate_receipts();
+                                    return Ok(SemanticOutcome::Cancelled {
+                                        partial: None,
+                                        work,
+                                    });
+                                }
+                                if attempt + 1 < MAX_UNPINNED_VIEW_ATTEMPTS {
+                                    continue;
+                                }
+                                return Ok(stop_on_unverified_receipt(work));
+                            }
+                        }
                         // This memo is request-local, not a reusable derived product. An
                         // unrelated outer gap may forbid durable reuse without invalidating
                         // the completed proof in this frozen request. Defer replaying our
@@ -2780,8 +3548,12 @@ fn acquire_owned_procedure(
                                 model_view,
                             };
                             // 1. Pre-acquire retention charge outside `ownership_procedures.lock()`.
+                            let non_auth_bytes = non_authorizing_observations
+                                .iter()
+                                .fold(0usize, |acc, obs| acc.saturating_add(obs.retained_bytes()));
                             let bytes = receipt
                                 .retained_bytes()
+                                .saturating_add(non_auth_bytes)
                                 .saturating_add(std::mem::size_of::<QueryOwnershipProcedure>())
                                 .saturating_add(std::mem::size_of_val(&proc_key))
                                 .saturating_add(
@@ -2812,17 +3584,90 @@ fn acquire_owned_procedure(
                                 .filter(|entry| factory.accepts_selection(&entry.selected))
                                 .cloned();
                             if let Some(winner) = existing {
-                                drop(charge);
                                 if !sample.is_still_stable(analyzer) {
+                                    drop(charge);
                                     if attempt + 1 < MAX_UNPINNED_VIEW_ATTEMPTS {
                                         continue;
                                     }
                                     return Ok(stop_on_view_churn(work));
                                 }
-                                selection_reads.replay(analyzer);
-                                return adopt_winning_ownership_procedure(
-                                    workspace, analyzer, winner, request, work,
-                                );
+                                if !verify_receipts {
+                                    drop(charge);
+                                    selection_reads.replay(analyzer);
+                                    return adopt_winning_ownership_procedure(
+                                        workspace, analyzer, winner, request, work,
+                                    );
+                                }
+                                if verification_cancelled(analyzer, request.cancellation) {
+                                    drop(charge);
+                                    replay_candidate_receipts();
+                                    return Ok(SemanticOutcome::Cancelled {
+                                        partial: None,
+                                        work,
+                                    });
+                                }
+                                if crate::analyzer::derivation_host::verify_query_receipt(
+                                    Some(workspace),
+                                    analyzer,
+                                    &winner.receipt,
+                                    Some(model_view),
+                                    request.cancellation,
+                                ) {
+                                    drop(charge);
+                                    selection_reads.replay(analyzer);
+                                    return adopt_winning_ownership_procedure(
+                                        workspace, analyzer, winner, request, work,
+                                    );
+                                }
+                                if verification_cancelled(analyzer, request.cancellation) {
+                                    drop(charge);
+                                    replay_candidate_receipts();
+                                    return Ok(SemanticOutcome::Cancelled {
+                                        partial: None,
+                                        work,
+                                    });
+                                }
+                                let mut map = query
+                                    .ownership_procedures
+                                    .lock()
+                                    .expect("ownership selection lock");
+                                if map
+                                    .get(&proc_key)
+                                    .is_some_and(|entry| Arc::ptr_eq(entry, &winner))
+                                {
+                                    map.remove(&proc_key);
+                                }
+                                drop(map);
+                                // Revalidate our own candidate after checking the
+                                // stale winner so an input shift during the winner
+                                // check cannot publish a now-stale replacement.
+                                if !sample.is_still_stable(analyzer) {
+                                    drop(charge);
+                                    if attempt + 1 < MAX_UNPINNED_VIEW_ATTEMPTS {
+                                        continue;
+                                    }
+                                    return Ok(stop_on_view_churn(work));
+                                }
+                                if !crate::analyzer::derivation_host::verify_query_receipt(
+                                    Some(workspace),
+                                    analyzer,
+                                    &receipt,
+                                    Some(model_view),
+                                    request.cancellation,
+                                ) {
+                                    drop(charge);
+                                    if verification_cancelled(analyzer, request.cancellation) {
+                                        replay_candidate_receipts();
+                                        return Ok(SemanticOutcome::Cancelled {
+                                            partial: None,
+                                            work,
+                                        });
+                                    }
+                                    if attempt + 1 < MAX_UNPINNED_VIEW_ATTEMPTS {
+                                        continue;
+                                    }
+                                    return Ok(stop_on_unverified_receipt(work));
+                                }
                             }
                             // 3. Charge our candidate artifact outside the lock on a trial budget
                             //    so ExceededBudget never inserts and a step-4 race never double-charges.
@@ -2831,7 +3676,7 @@ fn acquire_owned_procedure(
                                 trial_budget.charge_complete_artifact(selected.handle.artifact())
                             {
                                 drop(charge);
-                                receipt.replay(analyzer);
+                                replay_candidate_receipts();
                                 return Ok(SemanticOutcome::ExceededBudget {
                                     partial: None,
                                     exceeded,
@@ -2844,7 +3689,7 @@ fn acquire_owned_procedure(
                             if request.cancellation.is_cancelled() {
                                 drop(charge);
                                 drop(trial_budget);
-                                receipt.replay(analyzer);
+                                replay_candidate_receipts();
                                 return Ok(SemanticOutcome::Cancelled {
                                     partial: None,
                                     work,
@@ -2861,12 +3706,18 @@ fn acquire_owned_procedure(
                             if request.stop_observed() {
                                 drop(charge);
                                 *request.budget = trial_budget;
-                                receipt.replay(analyzer);
+                                replay_candidate_receipts();
                                 observe_ownership_artifact(workspace, &selected, request);
                                 return Ok(SemanticOutcome::Complete {
                                     value: selected,
                                     work,
                                 });
+                            }
+                            #[cfg(any(test, feature = "test-support"))]
+                            if let Some(hook) = BEFORE_OWNERSHIP_ARBITRATION_LOCK
+                                .with(|slot| slot.borrow_mut().take())
+                            {
+                                hook();
                             }
                             // 4. Short first-insert-wins arbitration with zero inner locks held.
                             let winner = {
@@ -2874,40 +3725,165 @@ fn acquire_owned_procedure(
                                     .ownership_procedures
                                     .lock()
                                     .expect("ownership selection lock");
-                                match map.entry(proc_key) {
+                                match map.entry(proc_key.clone()) {
                                     std::collections::hash_map::Entry::Occupied(existing)
                                         if factory.accepts_selection(&existing.get().selected) =>
                                     {
                                         Some(existing.get().clone())
                                     }
                                     std::collections::hash_map::Entry::Vacant(slot) => {
-                                        slot.insert(QueryOwnershipProcedure {
+                                        slot.insert(Arc::new(QueryOwnershipProcedure {
                                             selected: selected.clone(),
                                             receipt: receipt.clone(),
+                                            non_authorizing_observations:
+                                                non_authorizing_observations.clone(),
                                             _charge: charge.take().expect("pre-acquired charge"),
-                                        });
+                                        }));
                                         None
                                     }
                                     std::collections::hash_map::Entry::Occupied(_) => None,
                                 }
                             };
-                            drop(charge);
                             if let Some(winner) = winner {
-                                drop(trial_budget);
-                                selection_reads.replay(analyzer);
-                                return adopt_winning_ownership_procedure(
-                                    workspace, analyzer, winner, request, work,
-                                );
+                                if !verify_receipts {
+                                    drop(charge);
+                                    drop(trial_budget);
+                                    selection_reads.replay(analyzer);
+                                    return adopt_winning_ownership_procedure(
+                                        workspace, analyzer, winner, request, work,
+                                    );
+                                }
+                                if verification_cancelled(analyzer, request.cancellation) {
+                                    drop(charge);
+                                    drop(trial_budget);
+                                    replay_candidate_receipts();
+                                    return Ok(SemanticOutcome::Cancelled {
+                                        partial: None,
+                                        work,
+                                    });
+                                }
+                                if crate::analyzer::derivation_host::verify_query_receipt(
+                                    Some(workspace),
+                                    analyzer,
+                                    &winner.receipt,
+                                    Some(model_view),
+                                    request.cancellation,
+                                ) {
+                                    drop(charge);
+                                    drop(trial_budget);
+                                    selection_reads.replay(analyzer);
+                                    return adopt_winning_ownership_procedure(
+                                        workspace, analyzer, winner, request, work,
+                                    );
+                                }
+                                if verification_cancelled(analyzer, request.cancellation) {
+                                    drop(charge);
+                                    drop(trial_budget);
+                                    replay_candidate_receipts();
+                                    return Ok(SemanticOutcome::Cancelled {
+                                        partial: None,
+                                        work,
+                                    });
+                                }
+                                {
+                                    let mut map = query
+                                        .ownership_procedures
+                                        .lock()
+                                        .expect("ownership selection lock");
+                                    if map
+                                        .get(&proc_key)
+                                        .is_some_and(|current| Arc::ptr_eq(current, &winner))
+                                    {
+                                        map.remove(&proc_key);
+                                    }
+                                }
+                                // Revalidate our own candidate before publishing
+                                // or returning it: inputs may have changed while
+                                // checking the competing stale winner.
+                                if !sample.is_still_stable(analyzer) {
+                                    drop(charge);
+                                    drop(trial_budget);
+                                    if attempt + 1 < MAX_UNPINNED_VIEW_ATTEMPTS {
+                                        continue;
+                                    }
+                                    return Ok(stop_on_view_churn(work));
+                                }
+                                if verification_cancelled(analyzer, request.cancellation) {
+                                    drop(charge);
+                                    drop(trial_budget);
+                                    replay_candidate_receipts();
+                                    return Ok(SemanticOutcome::Cancelled {
+                                        partial: None,
+                                        work,
+                                    });
+                                }
+                                if !crate::analyzer::derivation_host::verify_query_receipt(
+                                    Some(workspace),
+                                    analyzer,
+                                    &receipt,
+                                    Some(model_view),
+                                    request.cancellation,
+                                ) {
+                                    drop(charge);
+                                    drop(trial_budget);
+                                    if verification_cancelled(analyzer, request.cancellation) {
+                                        replay_candidate_receipts();
+                                        return Ok(SemanticOutcome::Cancelled {
+                                            partial: None,
+                                            work,
+                                        });
+                                    }
+                                    if attempt + 1 < MAX_UNPINNED_VIEW_ATTEMPTS {
+                                        continue;
+                                    }
+                                    return Ok(stop_on_unverified_receipt(work));
+                                }
+                                let inserted = {
+                                    let mut map = query
+                                        .ownership_procedures
+                                        .lock()
+                                        .expect("ownership selection lock");
+                                    if map.get(&proc_key).is_none() {
+                                        map.insert(
+                                            proc_key,
+                                            Arc::new(QueryOwnershipProcedure {
+                                                selected: selected.clone(),
+                                                receipt: receipt.clone(),
+                                                non_authorizing_observations:
+                                                    non_authorizing_observations.clone(),
+                                                _charge: charge
+                                                    .take()
+                                                    .expect("pre-acquired charge"),
+                                            }),
+                                        );
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if !inserted {
+                                    // A concurrent acquisition filled the slot while we
+                                    // revalidated our replacement. Re-enter the attempt loop
+                                    // so we verify and return the handle actually published in
+                                    // the slot (whose receipt exact replay requires).
+                                    drop(charge);
+                                    drop(trial_budget);
+                                    if attempt + 1 < MAX_UNPINNED_VIEW_ATTEMPTS {
+                                        continue;
+                                    }
+                                    return Ok(stop_on_unverified_receipt(work));
+                                }
                             }
+                            drop(charge);
                             *request.budget = trial_budget;
-                            receipt.replay(analyzer);
+                            replay_candidate_receipts();
                             observe_ownership_artifact(workspace, &selected, request);
                             return Ok(SemanticOutcome::Complete {
                                 value: selected,
                                 work,
                             });
                         }
-                        receipt.replay(analyzer);
+                        replay_candidate_receipts();
                         if let Err(exceeded) = request
                             .budget
                             .charge_complete_artifact(selected.handle.artifact())
@@ -2949,11 +3925,14 @@ fn acquire_owned_procedure(
 fn adopt_winning_ownership_procedure(
     workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
     analyzer: &dyn IAnalyzer,
-    winner: QueryOwnershipProcedure,
+    winner: Arc<QueryOwnershipProcedure>,
     request: &mut SemanticRequest<'_>,
     work: SemanticWork,
 ) -> Result<SemanticOutcome<SelectedProcedureHandle>, SemanticProviderError> {
     winner.receipt.replay(analyzer);
+    for observation in &winner.non_authorizing_observations {
+        observation.replay(analyzer);
+    }
     if request.cancellation.is_cancelled() {
         return Ok(SemanticOutcome::Cancelled {
             partial: None,
@@ -2972,7 +3951,7 @@ fn adopt_winning_ownership_procedure(
     }
     observe_ownership_artifact(workspace, &winner.selected, request);
     Ok(SemanticOutcome::Complete {
-        value: winner.selected,
+        value: winner.selected.clone(),
         work,
     })
 }
@@ -3148,9 +4127,8 @@ fn candidate_macro_admission(
         CandidateMacroRealization, CandidateMacroRefusal,
     };
     use crate::analyzer::semantic::CandidateRealization;
-    let ((admission, key), receipt) = crate::analyzer::i_analyzer::QueryReadReceipt::capture(
-        context.analyzer,
-        || {
+    let ((admission, key), receipt) =
+        crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(context.analyzer, || {
             context.analyzer.record_read(ReadKey::artifact(
                 crate::analyzer::invalidation::DerivedArtifactId::semantic_artifact(
                     context.head.public_fingerprint(),
@@ -3205,10 +4183,11 @@ fn candidate_macro_admission(
                     candidates
                         .iter()
                         .map(|candidate| {
-                            let (_, reads) = crate::analyzer::i_analyzer::QueryReadReceipt::capture(
-                                context.analyzer,
-                                || (),
-                            );
+                            let (_, reads) =
+                                crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                                    context.analyzer,
+                                    || (),
+                                );
                             CandidateMacroAdmissionAnswer::new(
                                 candidate.region,
                                 CandidateMacroDecision::Refused(
@@ -3243,10 +4222,21 @@ fn candidate_macro_admission(
                         .collect::<Vec<_>>()
                 ))),
             };
-            (admission, key.finish())
-        },
-    );
+            (
+                join_semantic_error(context.analyzer, admission),
+                key.finish(),
+            )
+        });
     ((admission, key), receipt)
+}
+
+/// Memo key for `AnalyzerQueryContext.selected_procedures`, scoping each
+/// procedure's macro admission decision to the effective semantic-model
+/// snapshot and overlay view (#15557).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SelectedProcedureMemoKey {
+    procedure: crate::analyzer::semantic::DurableProcedureKey,
+    model_view: OwnershipModelViewKey,
 }
 
 /// Execution-dependent stops are retained only by this query's selection table.
@@ -3259,13 +4249,15 @@ pub(crate) enum CandidateSelectionStatus {
 }
 
 /// Admission inputs are pinned at first observation for the root query's
-/// lifetime (one request). A hit neither re-validates nor re-runs admission,
-/// since that would give one request two selections for one procedure.
-/// Only real admission outcomes (complete, or a typed execution-dependent
-/// stop) are retained. A cancelled or over-budget acquisition selected nothing
-/// and is local to that acquisition, so a later one in the same query runs
-/// admission. Durable products built on a selection carry its receipt through
-/// replay.
+/// lifetime (one request) within one effective semantic-model view. A hit
+/// neither re-validates nor re-runs admission, since that would give one
+/// request two selections for one procedure in the same view.
+/// Only real admission outcomes (complete, or a non-`SemanticModelsPending`
+/// typed execution-dependent stop) computed under a stable non-pending model
+/// view are retained. A cancelled, over-budget, pending-overlay, or
+/// view-shifted acquisition is local to that acquisition, so a later one in
+/// the same query runs admission. Durable products built on a selection carry
+/// its receipt through replay.
 #[derive(Debug, Clone)]
 pub(crate) struct QuerySelectedProcedure {
     pub(crate) handle: ProcedureHandle,
@@ -3283,6 +4275,21 @@ pub(crate) fn candidate_procedure_decision(
     context: crate::analyzer::languages::CandidateMacroAdmissionRequest<'_>,
     request: &mut SemanticRequest<'_>,
 ) -> Result<QuerySelectedProcedure, SemanticProviderError> {
+    candidate_procedure_decision_with_admitter(prepared, base, context.analyzer, request, || {
+        candidate_macro_admission(prepared, base, &context)
+    })
+}
+
+fn candidate_procedure_decision_with_admitter(
+    prepared: &crate::analyzer::semantic::StoredCandidateMacroArtifact,
+    base: &ProcedureHandle,
+    analyzer: &dyn IAnalyzer,
+    request: &mut SemanticRequest<'_>,
+    mut admit: impl FnMut() -> (
+        (CandidateAdmission, [u8; 32]),
+        crate::analyzer::i_analyzer::QueryReadReceipt,
+    ),
+) -> Result<QuerySelectedProcedure, SemanticProviderError> {
     use crate::analyzer::languages::CandidateMacroDecision;
     #[cfg(any(test, feature = "test-support"))]
     CANDIDATE_SELECTION_CALLS.with(|calls| {
@@ -3293,133 +4300,354 @@ pub(crate) fn candidate_procedure_decision(
                 .expect("selection counter overflow"),
         );
     });
+    let verify_receipts = verify_selected_procedure_receipts_active();
+    let cancelled_entry = || {
+        let (_, receipt) = crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, || ());
+        QuerySelectedProcedure {
+            handle: base.base_interpretation(),
+            side: CandidateProcedureSide::Base,
+            refusals: Vec::new(),
+            answers: Vec::new(),
+            receipt,
+            digest: [0; 32],
+            status: CandidateSelectionStatus::Cancelled,
+        }
+    };
     let query = crate::analyzer::i_analyzer::candidate_overlay_query_context();
-    // A value key, so a selected alternate handle passed back in finds the
-    // selection its base made.
-    let key = base.base_interpretation().durable_key();
-    // Admission can perform route queries. Never hold the selection mutex while
-    // calling language code; concurrent acquisitions use the first published entry.
-    if let Some(query) = &query {
-        let entry = query
-            .selected_procedures
-            .lock()
-            .expect("selection lock")
-            .get(&key)
-            .cloned();
-        if let Some(entry) = entry {
-            entry.receipt.replay(context.analyzer);
+    let durable_key = base.base_interpretation().durable_key();
+    let stop_on_view_churn = || {
+        let reason = crate::analyzer::i_analyzer::QueryReadIncomplete::ProofStopped {
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SemanticModelViewShiftedDuringUnpinnedCandidateMacroSelection),
+            scope: crate::analyzer::i_analyzer::QueryReadIncomplete::GLOBAL_STOP,
+        };
+        let (_, receipt) =
+            crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(analyzer, || {
+                analyzer.record_query_incomplete(reason.clone());
+            });
+        receipt.replay(analyzer);
+        QuerySelectedProcedure {
+            handle: base.base_interpretation(),
+            side: CandidateProcedureSide::Base,
+            refusals: Vec::new(),
+            answers: Vec::new(),
+            receipt,
+            digest: [0; 32],
+            status: CandidateSelectionStatus::ExecutionDependent(reason),
+        }
+    };
+    const MAX_UNPINNED_VIEW_ATTEMPTS: usize = 3;
+    'attempts: for attempt in 0..MAX_UNPINNED_VIEW_ATTEMPTS {
+        let sample = if query.is_some() {
+            current_ownership_model_view_sample(analyzer)
+        } else {
+            OwnershipModelViewSample {
+                key: None,
+                unpinned_pub_seq: None,
+                activation_status: SampledActivationStatus(None),
+                snapshot_models: None,
+                published_overlay_models: None,
+                activation_snapshot_matches: false,
+                model_free_overlay: false,
+                no_models_activation_valid: false,
+                snapshot_present: false,
+            }
+        };
+        // A value key scoped to the effective semantic-model view, so a
+        // selected alternate handle passed back in finds the selection its
+        // base made in the same view, while `Pending` bypasses the memo.
+        let key = sample.key.map(|model_view| SelectedProcedureMemoKey {
+            procedure: durable_key.clone(),
+            model_view,
+        });
+        // Admission can perform route queries. Never hold the selection mutex
+        // while calling language code; concurrent acquisitions use the first
+        // published entry.
+        if let (Some(query), Some(key)) = (&query, &key) {
+            let entry = query
+                .selected_procedures
+                .lock()
+                .expect("selection lock")
+                .get(key)
+                .cloned();
+            if let Some(entry) = entry {
+                if !sample.is_still_stable(analyzer) {
+                    if attempt + 1 < MAX_UNPINNED_VIEW_ATTEMPTS {
+                        continue;
+                    }
+                    return Ok(stop_on_view_churn());
+                }
+                // A memoized selection is a consumed query receipt: replay it
+                // only after it verifies against this acquisition's inputs.
+                if !verify_receipts {
+                    entry.receipt.replay(analyzer);
+                    return Ok((*entry).clone());
+                }
+                if verification_cancelled(analyzer, request.cancellation) {
+                    return Ok(cancelled_entry());
+                }
+                let expected_model_view = current_ownership_model_view_sample(analyzer).key;
+                if crate::analyzer::derivation_host::verify_query_receipt_with_artifact_key(
+                    None,
+                    analyzer,
+                    &entry.receipt,
+                    expected_model_view,
+                    Some(base.artifact().key()),
+                    request.cancellation,
+                ) {
+                    entry.receipt.replay(analyzer);
+                    return Ok((*entry).clone());
+                }
+                if verification_cancelled(analyzer, request.cancellation) {
+                    return Ok(cancelled_entry());
+                }
+                let mut map = query.selected_procedures.lock().expect("selection lock");
+                if map
+                    .get(key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &entry))
+                {
+                    map.remove(key);
+                }
+            }
+        }
+        let (alternate, records) = prepared
+            .artifact
+            .procedure(base.id())
+            .expect("validated procedure")
+            .candidate_macro_alternate()
+            .expect("candidate alternate");
+        let candidate_work = SemanticWork {
+            call_sites: records.len(),
+            ..Default::default()
+        };
+        let mut status = if request.cancellation.is_cancelled() {
+            CandidateSelectionStatus::Cancelled
+        } else if let Err(exceeded) = request.budget.check_admission(candidate_work) {
+            CandidateSelectionStatus::ExceededBudget(exceeded)
+        } else {
+            CandidateSelectionStatus::Complete
+        };
+        let admitted = matches!(status, CandidateSelectionStatus::Complete);
+        let ((admission, digest), receipt) = if admitted {
+            #[cfg(any(test, feature = "test-support"))]
+            CANDIDATE_ADMISSION_CALLS.with(|calls| calls.set(calls.get() + 1));
+            admit()
+        } else {
+            let (_, receipt) =
+                crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(analyzer, || ());
+            (
+                (Ok((CandidateProcedureSide::Base, Vec::new())), [0; 32]),
+                receipt,
+            )
+        };
+        // Preserve provider errors even if a live model publication occurred
+        // concurrently.
+        let (side, answers) = match admission {
+            Ok(value) => value,
+            Err(error) => {
+                receipt.replay(analyzer);
+                return Err(error);
+            }
+        };
+        if admitted {
+            assert_eq!(answers.len(), records.len());
+        }
+        if request.cancellation.is_cancelled()
+            || answers.iter().any(|answer| {
+                matches!(
+                    answer.decision,
+                    CandidateMacroDecision::Refused(
+                        crate::analyzer::languages::CandidateMacroRefusal::Cancelled
+                    )
+                )
+            })
+        {
+            status = CandidateSelectionStatus::Cancelled;
+        }
+        if matches!(status, CandidateSelectionStatus::Complete) {
+            if receipt
+                .incomplete_reasons()
+                .iter()
+                .any(|reason| reason.belongs_to_leader_request())
+            {
+                status = CandidateSelectionStatus::Cancelled;
+            } else if let Some(reason) = receipt
+                .incomplete_reasons()
+                .iter()
+                .find(|reason| reason.is_execution_dependent())
+            {
+                status = CandidateSelectionStatus::ExecutionDependent(reason.clone());
+            }
+        }
+        let refusals = answers
+            .iter()
+            .zip(records)
+            .filter_map(|(answer, record)| {
+                let CandidateMacroDecision::Refused(reason) = &answer.decision else {
+                    return None;
+                };
+                Some(
+                    crate::analyzer::semantic::service::CandidateMacroRefusalEvidence {
+                        anchor: alternate.candidate_source_anchor(record),
+                        reason: reason.clone(),
+                    },
+                )
+            })
+            .collect();
+        let handle = match side {
+            CandidateProcedureSide::Base => base.base_interpretation(),
+            CandidateProcedureSide::Alternate => prepared
+                .artifact
+                .candidate_alternate_handle(base.id())
+                .expect("candidate alternate"),
+        };
+        let entry = QuerySelectedProcedure {
+            handle,
+            side,
+            refusals,
+            answers,
+            receipt,
+            digest,
+            status,
+        };
+        // Preserve operational stops (cancellation / budget refusal) ahead of
+        // unpinned view-shift retries so they are never masked.
+        if matches!(
+            entry.status,
+            CandidateSelectionStatus::Cancelled | CandidateSelectionStatus::ExceededBudget(_)
+        ) {
+            entry.receipt.replay(analyzer);
             return Ok(entry);
         }
-    }
-    let (alternate, records) = prepared
-        .artifact
-        .procedure(base.id())
-        .expect("validated procedure")
-        .candidate_macro_alternate()
-        .expect("candidate alternate");
-    let candidate_work = SemanticWork {
-        call_sites: records.len(),
-        ..Default::default()
-    };
-    let mut status = if request.cancellation.is_cancelled() {
-        CandidateSelectionStatus::Cancelled
-    } else if let Err(exceeded) = request.budget.check_admission(candidate_work) {
-        CandidateSelectionStatus::ExceededBudget(exceeded)
-    } else {
-        CandidateSelectionStatus::Complete
-    };
-    let admitted = matches!(status, CandidateSelectionStatus::Complete);
-    let ((admission, digest), receipt) = if admitted {
-        candidate_macro_admission(prepared, base, &context)
-    } else {
-        let (_, receipt) =
-            crate::analyzer::i_analyzer::QueryReadReceipt::capture(context.analyzer, || ());
-        (
-            (Ok((CandidateProcedureSide::Base, Vec::new())), [0; 32]),
-            receipt,
-        )
-    };
-    receipt.replay(context.analyzer);
-    let (side, answers) = admission?;
-    if admitted {
-        assert_eq!(answers.len(), records.len());
-    }
-    if request.cancellation.is_cancelled()
-        || answers.iter().any(|answer| {
+        // If an unpinned live publication shifted on THIS analyzer during
+        // admission, discard the mixed-view deferred receipt and retry cleanly.
+        if !sample.is_still_stable(analyzer) {
+            if attempt + 1 < MAX_UNPINNED_VIEW_ATTEMPTS {
+                continue;
+            }
+            return Ok(stop_on_view_churn());
+        }
+        // Cancellation, budget stops, and transient `SemanticModelsPending`
+        // observations belong to this acquisition: a later caller in the same
+        // query with a live token, larger budget, or settled model view runs
+        // admission.
+        let has_semantic_models_pending = entry.receipt.incomplete_reasons().iter().any(|reason| {
             matches!(
-                answer.decision,
-                CandidateMacroDecision::Refused(
-                    crate::analyzer::languages::CandidateMacroRefusal::Cancelled
-                )
+                reason.base_cause(),
+                crate::analyzer::i_analyzer::QueryReadIncomplete::SemanticModelsPending
             )
-        })
-    {
-        status = CandidateSelectionStatus::Cancelled;
-    }
-    if matches!(status, CandidateSelectionStatus::Complete)
-        && let Some(reason) = receipt
-            .incomplete_reasons()
-            .iter()
-            .find(|reason| reason.is_execution_dependent())
-    {
-        status = if matches!(
-            reason.base_cause(),
-            crate::analyzer::i_analyzer::QueryReadIncomplete::Cancelled
-        ) {
-            CandidateSelectionStatus::Cancelled
-        } else {
-            CandidateSelectionStatus::ExecutionDependent(reason.clone())
-        };
-    }
-    let refusals = answers
-        .iter()
-        .zip(records)
-        .filter_map(|(answer, record)| {
-            let CandidateMacroDecision::Refused(reason) = &answer.decision else {
-                return None;
+        });
+        let publishable_status = !has_semantic_models_pending
+            && matches!(
+                entry.status,
+                CandidateSelectionStatus::Complete
+                    | CandidateSelectionStatus::ExecutionDependent(_)
+            );
+        if publishable_status && let (Some(query), Some(key)) = (&query, key) {
+            // A published selection is a consumed query receipt: a competing
+            // entry must verify before this acquisition replays it. An entry
+            // whose own receipt no longer verifies is evicted, and this
+            // acquisition's fresh receipt must verify before it replaces it.
+            let stale_selection = || {
+                let reason = crate::analyzer::i_analyzer::QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ExecutableCandidateMacroSelectionInputsChangedDuringReceiptVerification),
+                    scope: crate::analyzer::i_analyzer::QueryReadIncomplete::GLOBAL_STOP,
+                };
+                analyzer.record_query_incomplete(reason.clone());
+                let (_, empty_receipt) =
+                    crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                        analyzer,
+                        || (),
+                    );
+                QuerySelectedProcedure {
+                    handle: base.base_interpretation(),
+                    side: CandidateProcedureSide::Base,
+                    refusals: Vec::new(),
+                    answers: Vec::new(),
+                    receipt: empty_receipt,
+                    digest: [0; 32],
+                    status: CandidateSelectionStatus::ExecutionDependent(reason),
+                }
             };
-            Some(
-                crate::analyzer::semantic::service::CandidateMacroRefusalEvidence {
-                    anchor: alternate.candidate_source_anchor(record),
-                    reason: reason.clone(),
-                },
-            )
-        })
-        .collect();
-    let handle = match side {
-        CandidateProcedureSide::Base => base.base_interpretation(),
-        CandidateProcedureSide::Alternate => prepared
-            .artifact
-            .candidate_alternate_handle(base.id())
-            .expect("candidate alternate"),
-    };
-    let entry = QuerySelectedProcedure {
-        handle,
-        side,
-        refusals,
-        answers,
-        receipt,
-        digest,
-        status,
-    };
-    // Cancellation and budget stops belong to this acquisition: a later caller
-    // in the same query with a live token or a larger budget runs admission.
-    if matches!(
-        entry.status,
-        CandidateSelectionStatus::Complete | CandidateSelectionStatus::ExecutionDependent(_)
-    ) && let Some(query) = &query
-    {
-        let winner = query
-            .selected_procedures
-            .lock()
-            .expect("selection lock")
-            .entry(key)
-            .or_insert(entry)
-            .clone();
-        winner.receipt.replay(context.analyzer);
-        return Ok(winner);
+            let entry = Arc::new(entry);
+            for _ in 0..3 {
+                let existing = {
+                    let mut map = query.selected_procedures.lock().expect("selection lock");
+                    match map.entry(key.clone()) {
+                        std::collections::hash_map::Entry::Occupied(slot) => {
+                            Some(slot.get().clone())
+                        }
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(Arc::clone(&entry));
+                            None
+                        }
+                    }
+                };
+                if !sample.is_still_stable(analyzer) {
+                    if attempt + 1 < MAX_UNPINNED_VIEW_ATTEMPTS {
+                        continue 'attempts;
+                    }
+                    return Ok(stop_on_view_churn());
+                }
+                let Some(winner) = existing else {
+                    entry.receipt.replay(analyzer);
+                    return Ok((*entry).clone());
+                };
+                if !verify_receipts {
+                    winner.receipt.replay(analyzer);
+                    return Ok((*winner).clone());
+                }
+                if verification_cancelled(analyzer, request.cancellation) {
+                    return Ok(cancelled_entry());
+                }
+                let expected_model_view = current_ownership_model_view_sample(analyzer).key;
+                if crate::analyzer::derivation_host::verify_query_receipt_with_artifact_key(
+                    None,
+                    analyzer,
+                    &winner.receipt,
+                    expected_model_view,
+                    Some(base.artifact().key()),
+                    request.cancellation,
+                ) {
+                    winner.receipt.replay(analyzer);
+                    return Ok((*winner).clone());
+                }
+                if verification_cancelled(analyzer, request.cancellation) {
+                    return Ok(cancelled_entry());
+                }
+                {
+                    let mut map = query.selected_procedures.lock().expect("selection lock");
+                    if map
+                        .get(&key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &winner))
+                    {
+                        map.remove(&key);
+                    }
+                }
+                if verification_cancelled(analyzer, request.cancellation) {
+                    return Ok(cancelled_entry());
+                }
+                let revalidated =
+                    crate::analyzer::derivation_host::verify_query_receipt_with_artifact_key(
+                        None,
+                        analyzer,
+                        &entry.receipt,
+                        current_ownership_model_view_sample(analyzer).key,
+                        Some(base.artifact().key()),
+                        request.cancellation,
+                    );
+                if verification_cancelled(analyzer, request.cancellation) {
+                    return Ok(cancelled_entry());
+                }
+                if !revalidated {
+                    return Ok(stale_selection());
+                }
+            }
+            return Ok(stale_selection());
+        }
+        entry.receipt.replay(analyzer);
+        return Ok(entry);
     }
-    Ok(entry)
+    Ok(stop_on_view_churn())
 }
 
 /// Query-local receipt observation for complete flow acquisition.
@@ -3457,6 +4685,49 @@ mod executable_rule_tests {
     use super::*;
     use crate::analyzer::i_analyzer::{AnalyzerQueryScope, QueryReadIncomplete, QueryReadReceipt};
     use crate::analyzer::{MultiAnalyzer, ReadLedger};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: pending model view samples share diagnostics and compare the full status"
+    )]
+    fn pending_model_view_sample_shares_and_compares_activation_status() {
+        use crate::analyzer::semantic_model::{
+            PendingSemanticPackAcquisition, SemanticModelActivationRead,
+            SemanticModelOverlayStatus, SemanticModelWarmStage,
+        };
+
+        let analyzer = MultiAnalyzer::default();
+        let read = |dependency_id: &str| {
+            SemanticModelActivationRead::for_test(
+                None,
+                SemanticModelOverlayStatus::Pending {
+                    stage: SemanticModelWarmStage::AcquisitionPending,
+                    pending_acquisitions: vec![PendingSemanticPackAcquisition {
+                        ecosystem: "jvm".into(),
+                        dependency_id: dependency_id.into(),
+                    }],
+                    shipped_pack_acquisition: Some("shipped".into()),
+                },
+            )
+        };
+        let original = read("jdk:a");
+        let sample = |activation: &SemanticModelActivationRead| {
+            let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                activation.clone(),
+            );
+            current_ownership_model_view_sample(&analyzer)
+        };
+        let first = sample(&original);
+        assert!(first.key.is_none());
+        assert!(std::ptr::eq(
+            first.activation_status().unwrap(),
+            original.status()
+        ));
+        assert_eq!(first, sample(&original));
+        assert_eq!(first, sample(&read("jdk:a")));
+        assert_ne!(first, sample(&read("jdk:b")));
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -3625,6 +4896,35 @@ mod executable_rule_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#9440: deferred executable capture dropped a provider error's reuse verdict"
+    )]
+    fn executable_rule_error_joins_reuse_before_deferred_capture_closes() {
+        let analyzer = MultiAnalyzer::default();
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let cancellation = CancellationToken::new();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let (result, reads) = crate::analyzer::i_analyzer::capture_query_reads(&analyzer, || {
+            let mut rules = ExecutableRuleContext::new(&analyzer);
+            rules.capture::<()>(&mut request, |_, _| {
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                Err(SemanticProviderError::IndexOverflow("test overflow".into()))
+            })
+        });
+        assert!(matches!(
+            result,
+            Err(SemanticProviderError::IndexOverflow(_))
+        ));
+        assert_eq!(
+            reads.channels().explicit_verdict,
+            brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+            ),
+            "the deferred error carries its execution verdict"
+        );
+    }
+
+    #[test]
     fn executable_rule_stops_preserve_pending_and_do_not_become_fallbacks() {
         use crate::analyzer::semantic::{SemanticBudgetDimension, SemanticBudgetExceeded};
         let analyzer = MultiAnalyzer::default();
@@ -3670,7 +4970,12 @@ mod executable_rule_tests {
                     })
                     .unwrap();
                 assert_eq!(pending.available_value(), Some(&None));
-                let result = rules.capture::<()>(&mut request, |_, _request| stop);
+                let result = rules.capture::<()>(&mut request, |_, _request| {
+                    if stop.is_err() {
+                        brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                    }
+                    stop
+                });
                 let actual = match result {
                     Ok(SemanticOutcome::Cancelled { partial: None, .. }) => "cancelled",
                     Ok(SemanticOutcome::ExceededBudget { partial: None, .. }) => "budget",
@@ -4021,7 +5326,6 @@ mod executable_rule_tests {
         );
         let base_handle = artifact.procedure_handle(parts.id).unwrap();
         let base = &base_handle;
-        let census = crate::analyzer::semantic::ir::measure_procedure_work(&parts);
         let candidates = vec![CandidateRecord {
             anchor: CandidateAnchor::of_call(&parts, call).unwrap(),
             base_call: call,
@@ -4034,7 +5338,6 @@ mod executable_rule_tests {
                 base.artifact().clone(),
                 parts.clone(),
                 candidates,
-                census,
                 &mut crate::analyzer::semantic::SemanticBudget::default(),
                 &cancellation,
             )
@@ -4046,7 +5349,6 @@ mod executable_rule_tests {
             SemanticArtifact::try_executable_projection(
                 base.artifact().clone(),
                 parts,
-                census,
                 &mut crate::analyzer::semantic::SemanticBudget::default(),
                 &cancellation,
             )
@@ -4073,10 +5375,20 @@ mod executable_rule_tests {
             let model_view = current_ownership_model_view_key(workspace.analyzer()).unwrap();
             let mut expected = Vec::new();
             for handle in order {
-                let marker = ReadKey::Configuration(StableDigest::sha256(format!(
-                    "acquired {:?}",
-                    handle.interpretation()
-                )));
+                let marker =
+                    if handle.interpretation() == ProcedureInterpretation::ExecutableAlternate {
+                        ReadKey::Models(
+                            crate::analyzer::i_analyzer::current_model_set_read_digest(
+                                workspace.analyzer(),
+                            )
+                            .expect("current model set digest"),
+                        )
+                    } else {
+                        ReadKey::Configuration(StableDigest::sha256(format!(
+                            "acquired {:?}",
+                            handle.interpretation()
+                        )))
+                    };
                 let (_, receipt) = QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
                     workspace.analyzer().record_read(marker);
                 });
@@ -4086,16 +5398,17 @@ mod executable_rule_tests {
                         procedure: handle.durable_key(),
                         model_view,
                     },
-                    QueryOwnershipProcedure {
+                    Arc::new(QueryOwnershipProcedure {
                         selected: selection(handle.clone()),
                         receipt,
+                        non_authorizing_observations: Vec::new(),
                         _charge: Arc::new(
                             brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
                                 workspace.retention_budget(),
                                 1,
                             ),
                         ),
-                    },
+                    }),
                 );
             }
             assert_eq!(query.ownership_procedures.lock().unwrap().len(), 2);
@@ -4380,7 +5693,6 @@ mod executable_rule_tests {
                         crate::analyzer::semantic::SemanticArtifact::try_executable_projection(
                             shared.artifact.clone(),
                             self.parts.clone(),
-                            self.census,
                             &mut request.budget.clone(),
                             request.cancellation,
                         )
@@ -4392,7 +5704,6 @@ mod executable_rule_tests {
                         shared.artifact.clone(),
                         self.parts.clone(),
                         self.candidates.clone(),
-                        self.census,
                         &mut request.budget.clone(),
                         request.cancellation,
                     )
@@ -4425,7 +5736,6 @@ mod executable_rule_tests {
     )]
     fn ownership_pending_overlay_with_zero_model_reads_bypasses_memos_and_replay() {
         use crate::analyzer::semantic::ProcedureInterpretation;
-        use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
         use std::sync::atomic::Ordering;
 
         let (_fixture, workspace, base, parts, candidates, census) = ownership_memo_test_fixture();
@@ -4435,9 +5745,19 @@ mod executable_rule_tests {
         let cancellation = CancellationToken::new();
         let _root = AnalyzerQueryScope::new(workspace.analyzer());
         let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
-        let _pending = AnalyzerQueryScope::with_frozen_semantic_model_overlay(
+        let _pending = AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            SemanticModelOverlayRead::Pending(QueryReadIncomplete::SemanticModelsPending),
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    None,
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Pending {
+                        stage:
+                            crate::analyzer::semantic_model::SemanticModelWarmStage::ActivatingInstalledPacks,
+                        pending_acquisitions: Vec::new(),
+                        shipped_pack_acquisition: None,
+                    },
+                ),
+            ),
         );
         assert_eq!(current_ownership_model_view_key(workspace.analyzer()), None);
 
@@ -4493,6 +5813,194 @@ mod executable_rule_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a settled cached empty activation must allow executable acquisition and reuse"
+    )]
+    fn executable_cached_empty_activation_acquires_and_reuses() {
+        use crate::analyzer::semantic::ProcedureInterpretation;
+        use crate::analyzer::semantic_model::runtime::{
+            SemanticModelOverlayRead, acquire_active_semantic_models_with_read,
+            publish_nonempty_snapshot_fixture,
+        };
+        use crate::analyzer::semantic_model::{
+            HostActivationContext, SemanticModelActivationRequest, SemanticModelOverlayStatus,
+            SemanticModelRuntimeLimits, SemanticPackCatalog,
+        };
+        use std::sync::atomic::Ordering;
+
+        let (_fixture, workspace, base, parts, candidates, census) = ownership_memo_test_fixture();
+        let _lang = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            crate::analyzer::Language::TypeScript,
+        ]);
+        let analyzer = workspace.analyzer();
+        let cancellation = CancellationToken::new();
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 1),
+            approximate_standard_libraries: Vec::new(),
+            evidence: Vec::new(),
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let (_, activation) = acquire_active_semantic_models_with_read(
+            analyzer,
+            &catalog,
+            None,
+            &request,
+            &cancellation,
+        );
+        assert_eq!(activation.status(), &SemanticModelOverlayStatus::NoModels);
+        assert!(activation.active_models().unwrap().shards().is_empty());
+        assert!(matches!(
+            activation.overlay_read(),
+            SemanticModelOverlayRead::Published(_)
+        ));
+        let factory = TestOwnershipFactory::new(
+            ProcedureInterpretation::ExecutableAlternate,
+            parts,
+            candidates,
+            census,
+            None,
+            None,
+        )
+        .with_on_target(Box::new(|_, analyzer| {
+            let _ = analyzer.active_semantic_model_snapshot();
+            let _ = analyzer.semantic_model_overlay_read().published();
+        }));
+        let (receipt, expected) = {
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+            let (cold, receipt) = QueryReadReceipt::capture(analyzer, || {
+                acquire_owned_procedure(
+                    &workspace,
+                    &base,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                    &factory,
+                )
+                .unwrap()
+                .available_value()
+                .unwrap()
+                .clone()
+            });
+            let warm = acquire_owned_procedure(
+                &workspace,
+                &base,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+                &factory,
+            )
+            .unwrap()
+            .available_value()
+            .unwrap()
+            .clone();
+            assert_eq!(cold.handle, warm.handle);
+            assert_eq!(factory.target_calls.load(Ordering::SeqCst), 1);
+            let expected = current_ownership_model_view_key(analyzer);
+            assert!(crate::analyzer::derivation_host::verify_query_receipt(
+                None,
+                analyzer,
+                &receipt,
+                expected,
+                &cancellation,
+            ));
+            (receipt, expected)
+        };
+        publish_nonempty_snapshot_fixture(analyzer);
+        let _new_scope = AnalyzerQueryScope::new(analyzer);
+        assert!(
+            !analyzer
+                .active_semantic_model_snapshot()
+                .unwrap()
+                .active_models()
+                .shards()
+                .is_empty()
+        );
+        assert!(!crate::analyzer::derivation_host::verify_query_receipt(
+            None,
+            analyzer,
+            &receipt,
+            expected,
+            &cancellation,
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: split snapshot and overlay reads prevented exact executable replay"
+    )]
+    fn executable_split_model_view_replays_both_channels() {
+        use crate::analyzer::semantic::ProcedureInterpretation;
+        use crate::analyzer::semantic_model::runtime::{
+            resolved_active_models_fixture, snapshot_from_overlay_fixture,
+        };
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlay, SemanticModelOverlayStatus,
+        };
+        use std::sync::atomic::Ordering;
+        let (_fixture, workspace, base, parts, candidates, census) = ownership_memo_test_fixture();
+        let _lang = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            crate::analyzer::Language::TypeScript,
+        ]);
+        let analyzer = workspace.analyzer();
+        let cancellation = CancellationToken::new();
+        let active_a = Arc::new(resolved_active_models_fixture("test:replay-a", vec![]));
+        let active_b = Arc::new(resolved_active_models_fixture("test:replay-b", vec![]));
+        let overlay = Arc::new(
+            SemanticModelOverlay::build(
+                analyzer,
+                &active_b,
+                &cancellation,
+                u64::MAX,
+                workspace.retention_budget(),
+            )
+            .unwrap(),
+        );
+        let split = snapshot_from_overlay_fixture(active_a, overlay);
+        let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+            analyzer,
+            SemanticModelActivationRead::for_test(Some(split), SemanticModelOverlayStatus::Ready),
+        );
+        let factory = TestOwnershipFactory::new(
+            ProcedureInterpretation::ExecutableAlternate,
+            parts,
+            candidates,
+            census,
+            None,
+            None,
+        )
+        .with_on_target(Box::new(|_, analyzer| {
+            let _ = analyzer.active_semantic_model_snapshot();
+            let _ = analyzer.semantic_model_overlay_read().published();
+        }));
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let (acquired, receipt) = QueryReadReceipt::capture(analyzer, || {
+            acquire_owned_procedure(
+                &workspace,
+                &base,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+                &factory,
+            )
+            .unwrap()
+            .available_value()
+            .unwrap()
+            .clone()
+        });
+        assert_eq!(factory.target_calls.load(Ordering::SeqCst), 1);
+        let (replayed, replay_receipt) = QueryReadReceipt::capture(analyzer, || {
+            workspace
+                .executable_procedure_handle(
+                    &acquired.handle,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+        });
+        assert_eq!(replayed.available_value().unwrap().handle, acquired.handle);
+        assert_eq!(replay_receipt.digest(), receipt.digest());
+        assert_eq!(factory.target_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#15503: bare incompatible overlay acquires and replays in its own view without bleeding into outer view"
     )]
     fn ownership_incompatible_bare_overlay_acquires_and_replays_in_own_view_only() {
@@ -4515,14 +6023,33 @@ mod executable_rule_tests {
         );
 
         let cancellation = CancellationToken::new();
-        let _outer = AnalyzerQueryScope::with_semantic_model_overlay(
+        let snapshot_one =
+            crate::analyzer::semantic_model::ActiveSemanticModelSnapshot::for_test_with_overlay(
+                Arc::clone(&overlay_one),
+            );
+        let snapshot_two =
+            crate::analyzer::semantic_model::ActiveSemanticModelSnapshot::for_test_with_overlay(
+                Arc::clone(&overlay_two),
+            );
+        let _outer = AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            Some(Arc::clone(&overlay_one)),
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(snapshot_one),
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                ),
+            ),
         );
         let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
 
-        let marker_one = ReadKey::Configuration(StableDigest::sha256("overlay-one"));
-        let marker_two = ReadKey::Configuration(StableDigest::sha256("overlay-two"));
+        let marker_one = ReadKey::PathAbsent {
+            language: crate::analyzer::Language::TypeScript,
+            rel_path: "overlay-one-absent.ts".into(),
+        };
+        let marker_two = ReadKey::PathAbsent {
+            language: crate::analyzer::Language::TypeScript,
+            rel_path: "overlay-two-absent.ts".into(),
+        };
         let exec_factory_one = TestOwnershipFactory::new(
             ProcedureInterpretation::ExecutableAlternate,
             parts.clone(),
@@ -4556,9 +6083,14 @@ mod executable_rule_tests {
         assert_eq!(exec_factory_one.file_base_calls.load(Ordering::SeqCst), 1);
 
         let exec_two = {
-            let _inner = AnalyzerQueryScope::with_semantic_model_overlay(
+            let _inner = AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(Arc::clone(&overlay_two)),
+                crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                    crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                        Some(snapshot_two),
+                        crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                    ),
+                ),
             );
             let (exec_two, receipt_two) = QueryReadReceipt::capture(workspace.analyzer(), || {
                 acquire_owned_procedure(
@@ -4770,9 +6302,14 @@ mod executable_rule_tests {
         );
         let pinned_snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(overlay);
         let cancellation = CancellationToken::new();
-        let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _scope = AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            Some(pinned_snapshot),
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(pinned_snapshot),
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                ),
+            ),
         );
         let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
         let marker = ReadKey::Configuration(StableDigest::sha256("pinned-survives-epoch"));
@@ -4845,7 +6382,7 @@ mod executable_rule_tests {
         caches.publish_semantic_model_snapshot_for_test(&snap_one);
 
         let cancellation = CancellationToken::new();
-        let _unpinned = AnalyzerQueryScope::new(workspace.analyzer());
+        let _unpinned = AnalyzerQueryScope::new_unpinned_for_test(workspace.analyzer());
         let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
         let marker_m1 = ReadKey::Configuration(StableDigest::sha256("attempt-0-m1"));
         let marker_m2 = ReadKey::Configuration(StableDigest::sha256("attempt-1-m2"));
@@ -4906,5 +6443,1318 @@ mod executable_rule_tests {
             replayed.available_value().unwrap().as_ref().unwrap(),
             &acquired.handle
         );
+    }
+
+    #[test]
+    fn executable_stale_own_candidate_retries_and_reports_distinct_stop_reason() {
+        use crate::analyzer::semantic::ProcedureInterpretation;
+        use std::sync::atomic::Ordering;
+
+        let (_fixture, workspace, base, parts, candidates, census) = ownership_memo_test_fixture();
+        let _lang = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            crate::analyzer::Language::TypeScript,
+        ]);
+        let cancellation = CancellationToken::new();
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+
+        // `ReadKey::Configuration` fails live receipt verification, simulating
+        // an executable acquisition whose own candidate receipt cannot be verified.
+        let unverifiable = ReadKey::Configuration(StableDigest::sha256("stale-own-candidate"));
+        let factory = TestOwnershipFactory::new(
+            ProcedureInterpretation::ExecutableAlternate,
+            parts,
+            candidates,
+            census,
+            Some(unverifiable),
+            None,
+        );
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let (outcome, receipt) = QueryReadReceipt::capture(workspace.analyzer(), || {
+            acquire_owned_procedure(
+                &workspace,
+                &base,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+                &factory,
+            )
+            .unwrap()
+        });
+        assert!(matches!(
+            outcome,
+            SemanticOutcome::Unknown { partial: None, .. }
+        ));
+        assert_eq!(factory.target_calls.load(Ordering::SeqCst), 3);
+        assert!(query.ownership_procedures.lock().unwrap().is_empty());
+        assert!(
+            receipt.incomplete_reasons().iter().any(|reason| matches!(
+                reason.base_cause(),
+                QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ExecutableAcquisitionInputsChangedDuringReceiptVerification),
+                    ..
+                }
+            )),
+            "expected distinct receipt-verification stop reason, got {:?}",
+            receipt.incomplete_reasons()
+        );
+        assert!(
+            !receipt.incomplete_reasons().iter().any(|reason| matches!(
+                reason.base_cause(),
+                QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SemanticModelViewShiftedDuringUnpinnedOwnershipAcquisition),
+                    ..
+                }
+            )),
+            "stale own candidate must not reuse the view-shift stop reason: {:?}",
+            receipt.incomplete_reasons()
+        );
+    }
+
+    #[test]
+    fn executable_stale_winner_at_arbitration_step_is_replaced_by_fresh_candidate() {
+        use crate::analyzer::semantic::ProcedureInterpretation;
+        use std::sync::atomic::Ordering;
+
+        let (_fixture, workspace, base, parts, candidates, census) = ownership_memo_test_fixture();
+        let _lang = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            crate::analyzer::Language::TypeScript,
+        ]);
+        let cancellation = CancellationToken::new();
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+        let model_view = current_ownership_model_view_key(workspace.analyzer()).unwrap();
+
+        let fresh_marker = ReadKey::PathAbsent {
+            language: crate::analyzer::Language::TypeScript,
+            rel_path: "arbitration-fresh.ts".into(),
+        };
+        let factory = TestOwnershipFactory::new(
+            ProcedureInterpretation::ExecutableAlternate,
+            parts.clone(),
+            candidates.clone(),
+            census,
+            Some(fresh_marker.clone()),
+            None,
+        );
+
+        // Pre-build a distinct stale executable handle to inject right after
+        // step 2's quick check sees None and right before step 4 locks the map.
+        let stale_artifact = Arc::new(
+            crate::analyzer::semantic::SemanticArtifact::try_executable_projection(
+                base.artifact().clone(),
+                parts,
+                &mut crate::analyzer::semantic::SemanticBudget::default(),
+                &cancellation,
+            )
+            .unwrap(),
+        );
+        let stale_handle = stale_artifact
+            .executable_alternate_handle(base.id())
+            .unwrap();
+        let (_, stale_receipt) = QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+            workspace
+                .analyzer()
+                .record_read(ReadKey::Configuration(StableDigest::sha256(
+                    "stale-arbitration-winner",
+                )));
+        });
+        let stale_entry = Arc::new(QueryOwnershipProcedure {
+            selected: SelectedProcedureHandle {
+                handle: stale_handle.clone(),
+                side: CandidateProcedureSide::Alternate,
+                refusals: Vec::new(),
+            },
+            receipt: stale_receipt,
+            non_authorizing_observations: Vec::new(),
+            _charge: Arc::new(
+                brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                    workspace.retention_budget(),
+                    1,
+                ),
+            ),
+        });
+        let proc_key = OwnershipProcedureMemoKey {
+            procedure: factory.memo_key(&base),
+            model_view,
+        };
+        let query_hook = Arc::clone(&query);
+        let proc_key_hook = proc_key.clone();
+        let stale_entry_hook = Arc::clone(&stale_entry);
+        on_before_ownership_arbitration_lock(move || {
+            query_hook
+                .ownership_procedures
+                .lock()
+                .unwrap()
+                .insert(proc_key_hook, stale_entry_hook);
+        });
+
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let (outcome, reads) =
+            crate::analyzer::i_analyzer::capture_query_reads(workspace.analyzer(), || {
+                acquire_owned_procedure(
+                    &workspace,
+                    &base,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                    &factory,
+                )
+                .unwrap()
+            });
+        let selected = outcome
+            .available_value()
+            .expect("fresh candidate must replace stale arbitration winner")
+            .clone();
+        assert_eq!(factory.target_calls.load(Ordering::SeqCst), 1);
+        assert_ne!(
+            selected.handle, stale_handle,
+            "step-4 arbitration must reject stale winner and return fresh candidate"
+        );
+        assert!(reads.keys().contains(&fresh_marker));
+        let stored = query
+            .ownership_procedures
+            .lock()
+            .unwrap()
+            .get(&proc_key)
+            .cloned()
+            .expect("fresh entry stored");
+        assert!(!Arc::ptr_eq(&stored, &stale_entry));
+        assert_eq!(stored.selected.handle, selected.handle);
+    }
+
+    #[test]
+    fn executable_candidate_that_turns_stale_during_arbitration_is_not_published() {
+        use crate::analyzer::semantic::ProcedureInterpretation;
+        use std::sync::atomic::Ordering;
+
+        let (fixture, workspace, base, parts, candidates, census) = ownership_memo_test_fixture();
+        let _lang = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            crate::analyzer::Language::TypeScript,
+        ]);
+        let cancellation = CancellationToken::new();
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+        let model_view = current_ownership_model_view_key(workspace.analyzer()).unwrap();
+
+        let created_path = fixture.root().join("arbitration-turns-stale.ts");
+        let attempt_zero_marker = ReadKey::PathAbsent {
+            language: crate::analyzer::Language::TypeScript,
+            rel_path: "arbitration-turns-stale.ts".into(),
+        };
+        let attempt_one_marker = ReadKey::PathAbsent {
+            language: crate::analyzer::Language::TypeScript,
+            rel_path: "arbitration-retry-clean.ts".into(),
+        };
+        let attempt_zero_hook = attempt_zero_marker.clone();
+        let attempt_one_hook = attempt_one_marker.clone();
+        let factory = TestOwnershipFactory::new(
+            ProcedureInterpretation::ExecutableAlternate,
+            parts.clone(),
+            candidates.clone(),
+            census,
+            None,
+            None,
+        )
+        .with_on_target(Box::new(move |attempt, analyzer| {
+            if attempt == 0 {
+                analyzer.record_read(attempt_zero_hook.clone());
+            } else {
+                analyzer.record_read(attempt_one_hook.clone());
+            }
+        }));
+
+        // Inject a stale winner AND materialize `arbitration-turns-stale.ts` on
+        // disk right before step 4 so BOTH the competing winner AND our attempt-0
+        // candidate are stale by the time step 4 finishes checking the winner.
+        let stale_artifact = Arc::new(
+            crate::analyzer::semantic::SemanticArtifact::try_executable_projection(
+                base.artifact().clone(),
+                parts,
+                &mut crate::analyzer::semantic::SemanticBudget::default(),
+                &cancellation,
+            )
+            .unwrap(),
+        );
+        let stale_handle = stale_artifact
+            .executable_alternate_handle(base.id())
+            .unwrap();
+        let (_, stale_receipt) = QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+            workspace
+                .analyzer()
+                .record_read(ReadKey::Configuration(StableDigest::sha256(
+                    "stale-winner-during-shift",
+                )));
+        });
+        let stale_entry = Arc::new(QueryOwnershipProcedure {
+            selected: SelectedProcedureHandle {
+                handle: stale_handle.clone(),
+                side: CandidateProcedureSide::Alternate,
+                refusals: Vec::new(),
+            },
+            receipt: stale_receipt,
+            non_authorizing_observations: Vec::new(),
+            _charge: Arc::new(
+                brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                    workspace.retention_budget(),
+                    1,
+                ),
+            ),
+        });
+        let proc_key = OwnershipProcedureMemoKey {
+            procedure: factory.memo_key(&base),
+            model_view,
+        };
+        let query_hook = Arc::clone(&query);
+        let proc_key_hook = proc_key.clone();
+        let stale_entry_hook = Arc::clone(&stale_entry);
+        let created_path_hook = created_path.clone();
+        on_before_ownership_arbitration_lock(move || {
+            query_hook
+                .ownership_procedures
+                .lock()
+                .unwrap()
+                .insert(proc_key_hook, stale_entry_hook);
+            std::fs::write(&created_path_hook, "export const x = 1;\n").unwrap();
+        });
+
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let (outcome, reads) =
+            crate::analyzer::i_analyzer::capture_query_reads(workspace.analyzer(), || {
+                acquire_owned_procedure(
+                    &workspace,
+                    &base,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                    &factory,
+                )
+                .unwrap()
+            });
+        let selected = outcome
+            .available_value()
+            .expect("retry after stale arbitration candidate must complete")
+            .clone();
+        assert_eq!(
+            factory.target_calls.load(Ordering::SeqCst),
+            2,
+            "attempt 0 must not publish after turning stale during arbitration; attempt 1 rebuilds cleanly"
+        );
+        assert_ne!(selected.handle, stale_handle);
+        assert!(reads.keys().contains(&attempt_one_marker));
+        assert!(
+            !reads.keys().contains(&attempt_zero_marker),
+            "stale attempt-0 candidate must not leak its reads into attempt 1"
+        );
+        let stored = query
+            .ownership_procedures
+            .lock()
+            .unwrap()
+            .get(&proc_key)
+            .cloned()
+            .expect("attempt-1 entry published");
+        assert_eq!(stored.selected.handle, selected.handle);
+    }
+
+    #[test]
+    fn executable_cancellation_never_evicts_valid_memo_entries() {
+        use crate::analyzer::semantic::ProcedureInterpretation;
+        use std::sync::atomic::Ordering;
+
+        let (_fixture, workspace, base, parts, candidates, census) = ownership_memo_test_fixture();
+        let _lang = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            crate::analyzer::Language::TypeScript,
+        ]);
+        let live_cancel = CancellationToken::new();
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+        let model_view = current_ownership_model_view_key(workspace.analyzer()).unwrap();
+
+        let marker = ReadKey::PathAbsent {
+            language: crate::analyzer::Language::TypeScript,
+            rel_path: "cancel-preserve-entry.ts".into(),
+        };
+        let factory = TestOwnershipFactory::new(
+            ProcedureInterpretation::ExecutableAlternate,
+            parts,
+            candidates,
+            census,
+            Some(marker),
+            None,
+        );
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let acquired = acquire_owned_procedure(
+            &workspace,
+            &base,
+            &mut SemanticRequest::new(&mut budget, &live_cancel),
+            &factory,
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+        assert_eq!(factory.target_calls.load(Ordering::SeqCst), 1);
+
+        let proc_key = OwnershipProcedureMemoKey {
+            procedure: factory.memo_key(&base),
+            model_view,
+        };
+        let file_key = OwnershipFileMemoKey {
+            file: base.artifact().materialization_id(),
+            model_view,
+        };
+        let proc_entry_before = query
+            .ownership_procedures
+            .lock()
+            .unwrap()
+            .get(&proc_key)
+            .cloned()
+            .expect("proc entry populated");
+        let file_entry_before = query
+            .ownership_files
+            .lock()
+            .unwrap()
+            .get(&file_key)
+            .unwrap()
+            .value
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("file entry populated");
+
+        // 1. Cancelled replay_acquired_procedure returns Cancelled and preserves proc entry.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let replay_outcome = replay_acquired_procedure(
+            &workspace,
+            &acquired.handle,
+            &mut SemanticRequest::new(&mut budget, &cancelled),
+        )
+        .unwrap();
+        assert!(matches!(replay_outcome, SemanticOutcome::Cancelled { .. }));
+        let proc_after_replay = query
+            .ownership_procedures
+            .lock()
+            .unwrap()
+            .get(&proc_key)
+            .cloned()
+            .expect("cancelled replay must not evict proc entry");
+        assert!(Arc::ptr_eq(&proc_entry_before, &proc_after_replay));
+
+        // 2. Cancelled acquire_owned_procedure returns Cancelled and preserves both memos.
+        let acquire_outcome = acquire_owned_procedure(
+            &workspace,
+            &base,
+            &mut SemanticRequest::new(&mut budget, &cancelled),
+            &factory,
+        )
+        .unwrap();
+        assert!(matches!(acquire_outcome, SemanticOutcome::Cancelled { .. }));
+        let proc_after_acquire = query
+            .ownership_procedures
+            .lock()
+            .unwrap()
+            .get(&proc_key)
+            .cloned()
+            .expect("cancelled acquire must not evict proc entry");
+        assert!(Arc::ptr_eq(&proc_entry_before, &proc_after_acquire));
+
+        // 3. Remove proc entry so acquire reaches ownership_files hit under outer
+        //    query cancellation; file slot must remain intact.
+        query.ownership_procedures.lock().unwrap().remove(&proc_key);
+        let outer_cancel = CancellationToken::new();
+        outer_cancel.cancel();
+        {
+            let _cancel_scope =
+                AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &outer_cancel);
+            let file_hit_outcome = acquire_owned_procedure(
+                &workspace,
+                &base,
+                &mut SemanticRequest::new(&mut budget, &live_cancel),
+                &factory,
+            )
+            .unwrap();
+            assert!(matches!(
+                file_hit_outcome,
+                SemanticOutcome::Cancelled { .. }
+            ));
+        }
+        let file_after_cancel = query
+            .ownership_files
+            .lock()
+            .unwrap()
+            .get(&file_key)
+            .unwrap()
+            .value
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("cancelled file-slot verify must not evict file entry");
+        assert!(Arc::ptr_eq(&file_entry_before, &file_after_cancel));
+        assert_eq!(factory.file_base_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Subsequent live acquire still hits the preserved file slot cleanly.
+        let recovered = acquire_owned_procedure(
+            &workspace,
+            &base,
+            &mut SemanticRequest::new(&mut budget, &live_cancel),
+            &factory,
+        )
+        .unwrap();
+        assert!(matches!(recovered, SemanticOutcome::Complete { .. }));
+        assert_eq!(factory.file_base_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn selected_procedures_uses_allocation_identity_when_two_entries_share_a_handle() {
+        let (_fixture, workspace, base, _parts, _candidates, _census) =
+            ownership_memo_test_fixture();
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+        let model_view = current_ownership_model_view_key(workspace.analyzer()).unwrap();
+        let key = SelectedProcedureMemoKey {
+            procedure: base.base_interpretation().durable_key(),
+            model_view,
+        };
+
+        let (_, stale_receipt) = QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+            workspace
+                .analyzer()
+                .record_read(ReadKey::Configuration(StableDigest::sha256(
+                    "stale-selected-entry",
+                )));
+        });
+        let (_, fresh_receipt) = QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+            workspace.analyzer().record_read(ReadKey::PathAbsent {
+                language: crate::analyzer::Language::TypeScript,
+                rel_path: "fresh-selected-entry.ts".into(),
+            });
+        });
+
+        let entry_a = Arc::new(QuerySelectedProcedure {
+            handle: base.base_interpretation(),
+            side: CandidateProcedureSide::Base,
+            refusals: Vec::new(),
+            answers: Vec::new(),
+            receipt: stale_receipt,
+            digest: [1; 32],
+            status: CandidateSelectionStatus::Complete,
+        });
+        let entry_b = Arc::new(QuerySelectedProcedure {
+            handle: base.base_interpretation(),
+            side: CandidateProcedureSide::Base,
+            refusals: Vec::new(),
+            answers: Vec::new(),
+            receipt: fresh_receipt,
+            digest: [2; 32],
+            status: CandidateSelectionStatus::Complete,
+        });
+        // Both entries share the exact same ProcedureHandle value, so handle
+        // equality alone cannot distinguish them, whereas Arc::ptr_eq does.
+        assert_eq!(entry_a.handle, entry_b.handle);
+        assert!(!Arc::ptr_eq(&entry_a, &entry_b));
+
+        {
+            let mut map = query.selected_procedures.lock().unwrap();
+            map.insert(key.clone(), Arc::clone(&entry_a));
+            // Simulate another thread replacing entry_a with entry_b while an
+            // earlier caller verified entry_a as stale.
+            map.insert(key.clone(), Arc::clone(&entry_b));
+            if map
+                .get(&key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &entry_a))
+            {
+                map.remove(&key);
+            }
+            let retained = map
+                .get(&key)
+                .expect("Arc::ptr_eq guard must not evict newer entry_b sharing the same handle");
+            assert!(Arc::ptr_eq(retained, &entry_b));
+        }
+
+        // Verify that cancelled verification inside candidate_procedure_decision
+        // never evicts entry_b either.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let file = ProjectFile::new(
+            workspace.analyzer().project().root().to_path_buf(),
+            base.artifact().key().path().as_path(),
+        );
+        let prepared = crate::analyzer::semantic::StoredCandidateMacroArtifact {
+            artifact: Arc::clone(base.artifact()),
+        };
+        let scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let token = brokk_bifrost_core::analyzer::query_token::QueryScope::token(&scope);
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
+            .expect("grammar loads");
+        let source = "class A {}\n";
+        let tree = parser.parse(source, None).expect("parsed");
+        let syntax = brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree::new(
+            brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxSource::Exact(Arc::from(
+                source,
+            )),
+            tree,
+            vec![0],
+            crate::analyzer::LanguageDialect::Standard(crate::analyzer::Language::TypeScript),
+            brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceOrigin::Disk,
+        );
+        let decision = with_verify_selected_procedure_receipts(true, || {
+            candidate_procedure_decision(
+                &prepared,
+                &base,
+                crate::analyzer::languages::CandidateMacroAdmissionRequest {
+                    analyzer: workspace.analyzer(),
+                    token,
+                    file: &file,
+                    head: base.artifact().key(),
+                    procedure: base.id(),
+                    candidates: &[],
+                    syntax: &syntax,
+                    cancellation: &cancelled,
+                },
+                &mut SemanticRequest::new(&mut budget, &cancelled),
+            )
+            .unwrap()
+        });
+        assert!(matches!(
+            decision.status,
+            CandidateSelectionStatus::Cancelled
+        ));
+        let retained = query
+            .selected_procedures
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .expect("cancelled verify must preserve entry_b");
+        assert!(Arc::ptr_eq(&retained, &entry_b));
+    }
+
+    #[test]
+    fn executable_pinned_memo_survives_unrelated_global_epoch_bump_with_verification_on() {
+        use crate::analyzer::semantic::ProcedureInterpretation;
+        use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+        use std::sync::atomic::Ordering;
+
+        let (_fixture, workspace, base, parts, candidates, census) = ownership_memo_test_fixture();
+        let _lang = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            crate::analyzer::Language::TypeScript,
+        ]);
+        let overlay = Arc::new(
+            crate::analyzer::semantic_model::overlay::test_support::overlay(vec![], vec![]),
+        );
+        let pinned_snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(overlay);
+        let cancellation = CancellationToken::new();
+        let _scope = AnalyzerQueryScope::with_semantic_model_input(
+            workspace.analyzer(),
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(pinned_snapshot),
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                ),
+            ),
+        );
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+        let marker = ReadKey::PathAbsent {
+            language: crate::analyzer::Language::TypeScript,
+            rel_path: "exec-pinned-survives-epoch.ts".into(),
+        };
+        let factory = TestOwnershipFactory::new(
+            ProcedureInterpretation::ExecutableAlternate,
+            parts,
+            candidates,
+            census,
+            Some(marker),
+            None,
+        )
+        .with_on_target(Box::new(|_, _| {
+            brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
+        }));
+        assert!(factory.verifies_memo_receipts());
+
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let (acquired, acquire_receipt) = QueryReadReceipt::capture(workspace.analyzer(), || {
+            acquire_owned_procedure(
+                &workspace,
+                &base,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+                &factory,
+            )
+            .unwrap()
+            .available_value()
+            .unwrap()
+            .clone()
+        });
+        assert_eq!(factory.target_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(query.ownership_files.lock().unwrap().len(), 1);
+        assert_eq!(query.ownership_procedures.lock().unwrap().len(), 1);
+
+        // Second acquire hits the memo with verification on (zero extra builds).
+        let second = acquire_owned_procedure(
+            &workspace,
+            &base,
+            &mut SemanticRequest::new(&mut budget, &cancellation),
+            &factory,
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+        assert_eq!(factory.target_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second.handle, acquired.handle);
+
+        // Exact replay verifies and replays identically.
+        let (replayed, replay_receipt) = QueryReadReceipt::capture(workspace.analyzer(), || {
+            workspace
+                .executable_procedure_handle(
+                    &acquired.handle,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+        });
+        assert_eq!(replayed.available_value().unwrap().handle, acquired.handle);
+        assert_eq!(replay_receipt.digest(), acquire_receipt.digest());
+    }
+
+    #[test]
+    fn executable_unpinned_mid_fill_swap_retries_from_view_shift_not_verification() {
+        use crate::analyzer::semantic::ProcedureInterpretation;
+        use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+        use std::sync::atomic::Ordering;
+
+        let (_fixture, workspace, base, parts, candidates, census) = ownership_memo_test_fixture();
+        let _lang = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            crate::analyzer::Language::TypeScript,
+        ]);
+        let overlay_one = Arc::new(
+            crate::analyzer::semantic_model::overlay::test_support::overlay(vec![], vec![]),
+        );
+        let overlay_two = Arc::new(
+            crate::analyzer::semantic_model::overlay::test_support::overlay(vec![], vec![]),
+        );
+        let snap_one = ActiveSemanticModelSnapshot::for_test_with_overlay(overlay_one);
+        let snap_two = ActiveSemanticModelSnapshot::for_test_with_overlay(overlay_two);
+        let caches = workspace.analyzer().snapshot_caches().unwrap();
+        caches.publish_semantic_model_snapshot_for_test(&snap_one);
+
+        let cancellation = CancellationToken::new();
+        let _unpinned = AnalyzerQueryScope::new_unpinned_for_test(workspace.analyzer());
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+        let marker_m1 = ReadKey::PathAbsent {
+            language: crate::analyzer::Language::TypeScript,
+            rel_path: "exec-attempt-0-m1.ts".into(),
+        };
+        let marker_m2 = ReadKey::PathAbsent {
+            language: crate::analyzer::Language::TypeScript,
+            rel_path: "exec-attempt-1-m2.ts".into(),
+        };
+        // Prove attempt 0's marker verifies true on its own, so target_calls == 2
+        // below cannot be explained by a verification failure.
+        let (_, m1_only_receipt) = QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+            workspace.analyzer().record_read(marker_m1.clone());
+        });
+        assert!(
+            crate::analyzer::derivation_host::verify_query_receipt_for_test(
+                Some(&workspace),
+                workspace.analyzer(),
+                &m1_only_receipt,
+                &cancellation,
+            ),
+            "attempt-0 marker must be verifiable so retry is strictly due to view shift"
+        );
+
+        let marker_m1_hook = marker_m1.clone();
+        let marker_m2_hook = marker_m2.clone();
+        let snap_two_hook = Arc::clone(&snap_two);
+        let factory = TestOwnershipFactory::new(
+            ProcedureInterpretation::ExecutableAlternate,
+            parts,
+            candidates,
+            census,
+            None,
+            None,
+        )
+        .with_on_target(Box::new(move |attempt, analyzer| {
+            if attempt == 0 {
+                analyzer.record_read(marker_m1_hook.clone());
+                analyzer
+                    .snapshot_caches()
+                    .unwrap()
+                    .publish_semantic_model_snapshot_for_test(&snap_two_hook);
+            } else {
+                analyzer.record_read(marker_m2_hook.clone());
+            }
+        }));
+        assert!(factory.verifies_memo_receipts());
+
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let (acquired, reads) =
+            crate::analyzer::i_analyzer::capture_query_reads(workspace.analyzer(), || {
+                acquire_owned_procedure(
+                    &workspace,
+                    &base,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                    &factory,
+                )
+                .unwrap()
+                .available_value()
+                .unwrap()
+                .clone()
+            });
+        assert_eq!(factory.target_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(factory.file_base_calls.load(Ordering::SeqCst), 2);
+        assert!(reads.keys().contains(&marker_m2));
+        assert!(!reads.keys().contains(&marker_m1));
+        assert_eq!(query.ownership_procedures.lock().unwrap().len(), 1);
+
+        let replayed = workspace
+            .executable_procedure_handle(
+                &acquired.handle,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap();
+        assert_eq!(replayed.available_value().unwrap().handle, acquired.handle);
+    }
+
+    fn selected_procedure_memo_test_fixture() -> (
+        crate::inline_project::BuiltInlineTestProject,
+        crate::analyzer::WorkspaceAnalyzer,
+        ProcedureHandle,
+        crate::analyzer::semantic::StoredCandidateMacroArtifact,
+        crate::analyzer::semantic::CallSiteId,
+    ) {
+        let (fixture, workspace, base, parts, candidates, _) = ownership_memo_test_fixture();
+        let call_site = candidates[0].base_call;
+        let cancellation = CancellationToken::new();
+        let projected = Arc::new(
+            crate::analyzer::semantic::SemanticArtifact::try_ownership_projection(
+                base.artifact().clone(),
+                parts,
+                candidates,
+                &mut crate::analyzer::semantic::SemanticBudget::default(),
+                &cancellation,
+            )
+            .unwrap(),
+        );
+        let prepared = crate::analyzer::semantic::StoredCandidateMacroArtifact {
+            artifact: projected,
+        };
+        (fixture, workspace, base, prepared, call_site)
+    }
+
+    fn test_candidate_admission_result(
+        analyzer: &dyn IAnalyzer,
+        call_site: crate::analyzer::semantic::CallSiteId,
+        admit_alternate: bool,
+        marker: Option<ReadKey>,
+        incomplete: &[QueryReadIncomplete],
+        digest_byte: u8,
+    ) -> ((CandidateAdmission, [u8; 32]), QueryReadReceipt) {
+        use crate::analyzer::languages::{
+            CandidateMacroAdmissionAnswer, CandidateMacroDecision, CandidateMacroRefusal,
+        };
+        let (admission, receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+            if let Some(marker) = marker {
+                analyzer.record_read(marker);
+            }
+            for reason in incomplete {
+                analyzer.record_query_incomplete(reason.clone());
+            }
+            let (_, answer_reads) = QueryReadReceipt::capture_deferred(analyzer, || ());
+            let (side, decision) = if admit_alternate {
+                (
+                    CandidateProcedureSide::Alternate,
+                    CandidateMacroDecision::Admitted {
+                        package_identity_digest: [digest_byte; 32],
+                    },
+                )
+            } else {
+                (
+                    CandidateProcedureSide::Base,
+                    CandidateMacroDecision::Refused(CandidateMacroRefusal::UnsupportedLanguage),
+                )
+            };
+            Ok((
+                side,
+                vec![CandidateMacroAdmissionAnswer::new(
+                    call_site,
+                    decision,
+                    answer_reads,
+                )],
+            ))
+        });
+        ((admission, [digest_byte; 32]), receipt)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15557: pending overlays whose macro admission reads zero models must bypass selected_procedures"
+    )]
+    fn selected_procedures_pending_overlay_with_zero_model_reads_bypasses_memo() {
+        let (_fixture, workspace, base, prepared, call_site) =
+            selected_procedure_memo_test_fixture();
+        let cancellation = CancellationToken::new();
+        let _root = AnalyzerQueryScope::new(workspace.analyzer());
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+        let _pending = AnalyzerQueryScope::with_semantic_model_input(
+            workspace.analyzer(),
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    None,
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Pending {
+                        stage:
+                            crate::analyzer::semantic_model::SemanticModelWarmStage::ActivatingInstalledPacks,
+                        pending_acquisitions: Vec::new(),
+                        shipped_pack_acquisition: None,
+                    },
+                ),
+            ),
+        );
+        assert_eq!(current_ownership_model_view_key(workspace.analyzer()), None);
+
+        let mut calls = 0usize;
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let first = candidate_procedure_decision_with_admitter(
+            &prepared,
+            &base,
+            workspace.analyzer(),
+            &mut SemanticRequest::new(&mut budget, &cancellation),
+            || {
+                calls += 1;
+                test_candidate_admission_result(workspace.analyzer(), call_site, true, None, &[], 1)
+            },
+        )
+        .unwrap();
+        let second = candidate_procedure_decision_with_admitter(
+            &prepared,
+            &base,
+            workspace.analyzer(),
+            &mut SemanticRequest::new(&mut budget, &cancellation),
+            || {
+                calls += 1;
+                test_candidate_admission_result(
+                    workspace.analyzer(),
+                    call_site,
+                    false,
+                    None,
+                    &[],
+                    2,
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(first.side, CandidateProcedureSide::Alternate);
+        assert_eq!(second.side, CandidateProcedureSide::Base);
+        assert!(query.selected_procedures.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15557: bare incompatible overlays must isolate selected_procedures entries and receipts"
+    )]
+    fn selected_procedures_bare_incompatible_overlay_isolates_views() {
+        let (_fixture, workspace, base, prepared, call_site) =
+            selected_procedure_memo_test_fixture();
+        let overlay_one = Arc::new(
+            crate::analyzer::semantic_model::overlay::test_support::overlay(vec![], vec![]),
+        );
+        let overlay_two = Arc::new(
+            crate::analyzer::semantic_model::overlay::test_support::overlay(vec![], vec![]),
+        );
+        assert_ne!(
+            overlay_one.overlay_identity(),
+            overlay_two.overlay_identity()
+        );
+
+        let marker_one = ReadKey::Configuration(StableDigest::sha256("sel-overlay-one"));
+        let marker_two = ReadKey::Configuration(StableDigest::sha256("sel-overlay-two"));
+        let cancellation = CancellationToken::new();
+        let snapshot_one =
+            crate::analyzer::semantic_model::ActiveSemanticModelSnapshot::for_test_with_overlay(
+                Arc::clone(&overlay_one),
+            );
+        let snapshot_two =
+            crate::analyzer::semantic_model::ActiveSemanticModelSnapshot::for_test_with_overlay(
+                Arc::clone(&overlay_two),
+            );
+        let _outer = AnalyzerQueryScope::with_semantic_model_input(
+            workspace.analyzer(),
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(snapshot_one),
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                ),
+            ),
+        );
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let mut outer_calls = 0usize;
+        let (outer_first, outer_reads) =
+            crate::analyzer::i_analyzer::capture_query_reads(workspace.analyzer(), || {
+                candidate_procedure_decision_with_admitter(
+                    &prepared,
+                    &base,
+                    workspace.analyzer(),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                    || {
+                        outer_calls += 1;
+                        test_candidate_admission_result(
+                            workspace.analyzer(),
+                            call_site,
+                            true,
+                            Some(marker_one.clone()),
+                            &[],
+                            1,
+                        )
+                    },
+                )
+                .unwrap()
+            });
+        assert_eq!(outer_calls, 1);
+        assert_eq!(outer_first.side, CandidateProcedureSide::Alternate);
+        assert!(outer_reads.keys().contains(&marker_one));
+        assert!(!outer_reads.keys().contains(&marker_two));
+
+        {
+            let _inner = AnalyzerQueryScope::with_semantic_model_input(
+                workspace.analyzer(),
+                crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                    crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                        Some(snapshot_two),
+                        crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                    ),
+                ),
+            );
+            let mut inner_calls = 0usize;
+            let (inner_first, inner_reads) =
+                crate::analyzer::i_analyzer::capture_query_reads(workspace.analyzer(), || {
+                    candidate_procedure_decision_with_admitter(
+                        &prepared,
+                        &base,
+                        workspace.analyzer(),
+                        &mut SemanticRequest::new(&mut budget, &cancellation),
+                        || {
+                            inner_calls += 1;
+                            test_candidate_admission_result(
+                                workspace.analyzer(),
+                                call_site,
+                                false,
+                                Some(marker_two.clone()),
+                                &[],
+                                2,
+                            )
+                        },
+                    )
+                    .unwrap()
+                });
+            assert_eq!(inner_calls, 1);
+            assert_eq!(inner_first.side, CandidateProcedureSide::Base);
+            assert!(inner_reads.keys().contains(&marker_two));
+            assert!(!inner_reads.keys().contains(&marker_one));
+            assert_eq!(query.selected_procedures.lock().unwrap().len(), 2);
+        }
+
+        // Returning to outer overlay hits outer memo cleanly without re-running admission.
+        let (outer_hit, outer_hit_reads) =
+            crate::analyzer::i_analyzer::capture_query_reads(workspace.analyzer(), || {
+                candidate_procedure_decision_with_admitter(
+                    &prepared,
+                    &base,
+                    workspace.analyzer(),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                    || panic!("outer selected_procedures entry must be a warm hit"),
+                )
+                .unwrap()
+            });
+        assert_eq!(outer_hit.side, CandidateProcedureSide::Alternate);
+        assert!(outer_hit_reads.keys().contains(&marker_one));
+        assert!(!outer_hit_reads.keys().contains(&marker_two));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15557: concurrent selected_procedures fill must publish first-insert-wins without loser receipt pollution"
+    )]
+    fn selected_procedures_concurrent_admission_first_insert_wins_without_loser_receipt_pollution()
+    {
+        let (_fixture, workspace, base, prepared, call_site) =
+            selected_procedure_memo_test_fixture();
+        let workspace = Arc::new(workspace);
+        let cancellation = CancellationToken::new();
+        let _root = AnalyzerQueryScope::new(workspace.analyzer());
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let marker_zero = ReadKey::Configuration(StableDigest::sha256("sel-concurrent-0"));
+        let marker_one = ReadKey::Configuration(StableDigest::sha256("sel-concurrent-1"));
+
+        let results: Vec<(
+            CandidateProcedureSide,
+            Vec<ReadKey>,
+            crate::analyzer::read_ledger::ReadSetDigest,
+        )> = std::thread::scope(|s| {
+            let handles: Vec<_> = [
+                (true, marker_zero.clone(), 10u8),
+                (false, marker_one.clone(), 20u8),
+            ]
+            .into_iter()
+            .map(|(admit_alternate, marker, digest_byte)| {
+                let workspace = Arc::clone(&workspace);
+                let base = base.clone();
+                let prepared = &prepared;
+                let query = Arc::clone(&query);
+                let barrier = Arc::clone(&barrier);
+                let cancellation = cancellation.clone();
+                s.spawn(move || {
+                    let _entered = query.enter();
+                    let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+                    let (selected, receipt) =
+                        QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+                            candidate_procedure_decision_with_admitter(
+                                prepared,
+                                &base,
+                                workspace.analyzer(),
+                                &mut SemanticRequest::new(&mut budget, &cancellation),
+                                || {
+                                    barrier.wait();
+                                    test_candidate_admission_result(
+                                        workspace.analyzer(),
+                                        call_site,
+                                        admit_alternate,
+                                        Some(marker.clone()),
+                                        &[],
+                                        digest_byte,
+                                    )
+                                },
+                            )
+                            .unwrap()
+                        });
+                    let (_, ledger) = crate::analyzer::i_analyzer::capture_query_reads(
+                        workspace.analyzer(),
+                        || {
+                            receipt.replay(workspace.analyzer());
+                        },
+                    );
+                    (selected.side, ledger.keys().to_vec(), receipt.digest())
+                })
+            })
+            .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+
+        assert_eq!(query.selected_procedures.lock().unwrap().len(), 1);
+        assert_eq!(
+            results[0].0, results[1].0,
+            "both racing threads must adopt the exact winning side"
+        );
+        assert_eq!(
+            results[0].2, results[1].2,
+            "loser must replay only the winning receipt without loser read pollution"
+        );
+        let has_zero = results[0].1.contains(&marker_zero);
+        let has_one = results[0].1.contains(&marker_one);
+        assert!(
+            has_zero ^ has_one,
+            "exact winning marker must appear alone without loser pollution: {:?}",
+            results[0].1
+        );
+        assert_eq!(results[1].1.contains(&marker_zero), has_zero);
+        assert_eq!(results[1].1.contains(&marker_one), has_one);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15557: transient SemanticModelsPending during admission must never be published into selected_procedures"
+    )]
+    fn selected_procedures_semantic_models_pending_execution_dependent_never_publishes() {
+        let (_fixture, workspace, base, prepared, call_site) =
+            selected_procedure_memo_test_fixture();
+        let cancellation = CancellationToken::new();
+        let _root = AnalyzerQueryScope::new(workspace.analyzer());
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let (first, first_receipt) = QueryReadReceipt::capture(workspace.analyzer(), || {
+            candidate_procedure_decision_with_admitter(
+                &prepared,
+                &base,
+                workspace.analyzer(),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+                || {
+                    test_candidate_admission_result(
+                        workspace.analyzer(),
+                        call_site,
+                        false,
+                        None,
+                        &[QueryReadIncomplete::SemanticModelsPending],
+                        1,
+                    )
+                },
+            )
+            .unwrap()
+        });
+        assert!(matches!(
+            first.status,
+            CandidateSelectionStatus::ExecutionDependent(
+                QueryReadIncomplete::SemanticModelsPending
+            )
+        ));
+        assert!(
+            first_receipt
+                .incomplete_reasons()
+                .contains(&QueryReadIncomplete::SemanticModelsPending)
+        );
+        assert!(
+            query.selected_procedures.lock().unwrap().is_empty(),
+            "SemanticModelsPending alone must not publish into selected_procedures"
+        );
+
+        // Even when paired with another execution-dependent reason, SemanticModelsPending
+        // must still block publication.
+        let (second, _) = QueryReadReceipt::capture(workspace.analyzer(), || {
+            candidate_procedure_decision_with_admitter(
+                &prepared,
+                &base,
+                workspace.analyzer(),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+                || {
+                    test_candidate_admission_result(
+                        workspace.analyzer(),
+                        call_site,
+                        false,
+                        None,
+                        &[
+                            QueryReadIncomplete::InternalInvariant("transient"),
+                            QueryReadIncomplete::SemanticModelsPending,
+                        ],
+                        2,
+                    )
+                },
+            )
+            .unwrap()
+        });
+        assert!(matches!(
+            second.status,
+            CandidateSelectionStatus::ExecutionDependent(_)
+        ));
+        assert!(
+            query.selected_procedures.lock().unwrap().is_empty(),
+            "combined SemanticModelsPending must not publish into selected_procedures"
+        );
+
+        // Once models settle, a subsequent call runs admission and publishes Complete.
+        let third = candidate_procedure_decision_with_admitter(
+            &prepared,
+            &base,
+            workspace.analyzer(),
+            &mut SemanticRequest::new(&mut budget, &cancellation),
+            || test_candidate_admission_result(workspace.analyzer(), call_site, true, None, &[], 3),
+        )
+        .unwrap();
+        assert!(matches!(third.status, CandidateSelectionStatus::Complete));
+        assert_eq!(third.side, CandidateProcedureSide::Alternate);
+        assert_eq!(query.selected_procedures.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15557: unpinned mid-admission live snapshot swap discards mixed-view attempt and retries cleanly"
+    )]
+    fn selected_procedures_unpinned_mid_admission_live_swap_retries_without_mixed_view() {
+        use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+
+        let (_fixture, workspace, base, prepared, call_site) =
+            selected_procedure_memo_test_fixture();
+        let overlay_one = Arc::new(
+            crate::analyzer::semantic_model::overlay::test_support::overlay(vec![], vec![]),
+        );
+        let overlay_two = Arc::new(
+            crate::analyzer::semantic_model::overlay::test_support::overlay(vec![], vec![]),
+        );
+        let snap_one = ActiveSemanticModelSnapshot::for_test_with_overlay(overlay_one);
+        let snap_two = ActiveSemanticModelSnapshot::for_test_with_overlay(overlay_two);
+        let caches = workspace.analyzer().snapshot_caches().unwrap();
+        caches.publish_semantic_model_snapshot_for_test(&snap_one);
+
+        let cancellation = CancellationToken::new();
+        let _unpinned = AnalyzerQueryScope::new_unpinned_for_test(workspace.analyzer());
+        let query = crate::analyzer::i_analyzer::candidate_overlay_query_context().unwrap();
+
+        let marker_m1 = ReadKey::Configuration(StableDigest::sha256("sel-attempt-0-m1"));
+        let marker_m2 = ReadKey::Configuration(StableDigest::sha256("sel-attempt-1-m2"));
+        let mut attempts = 0usize;
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let (selected, reads) =
+            crate::analyzer::i_analyzer::capture_query_reads(workspace.analyzer(), || {
+                candidate_procedure_decision_with_admitter(
+                    &prepared,
+                    &base,
+                    workspace.analyzer(),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                    || {
+                        let attempt = attempts;
+                        attempts += 1;
+                        if attempt == 0 {
+                            let res = test_candidate_admission_result(
+                                workspace.analyzer(),
+                                call_site,
+                                true,
+                                Some(marker_m1.clone()),
+                                &[],
+                                1,
+                            );
+                            caches.publish_semantic_model_snapshot_for_test(&snap_two);
+                            res
+                        } else {
+                            test_candidate_admission_result(
+                                workspace.analyzer(),
+                                call_site,
+                                false,
+                                Some(marker_m2.clone()),
+                                &[],
+                                2,
+                            )
+                        }
+                    },
+                )
+                .unwrap()
+            });
+        assert_eq!(attempts, 2);
+        assert_eq!(selected.side, CandidateProcedureSide::Base);
+        assert!(reads.keys().contains(&marker_m2));
+        assert!(
+            !reads.keys().contains(&marker_m1),
+            "discarded mixed-view admission must not leak M1 reads into M2: {:?}",
+            reads.keys()
+        );
+        assert_eq!(query.selected_procedures.lock().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod decode_reservation_unwind_tests {
+    use super::DecodeReservationGuard;
+    use brokk_bifrost_core::execution_memory_budget::{ExecutionMemoryBudget, MemoryReservation};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#9440: unwinding SQLite publication leaked its adopted execution reservation"
+    )]
+    fn adopted_decode_reservation_is_released_on_unwind() {
+        let memory = ExecutionMemoryBudget::new(4096, None);
+        let budget = crate::analyzer::semantic::SemanticBudget::producer()
+            .with_execution_memory(memory.clone());
+        let mut reservation = MemoryReservation::new(memory.clone());
+        reservation.reserve(4096).unwrap();
+        budget.adopt_decode_reservation(reservation).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = DecodeReservationGuard(budget.clone());
+            assert_eq!(memory.local_live_bytes(), 4096);
+            panic!("injected publication failure");
+        }));
+        assert!(result.is_err());
+        assert_eq!(memory.local_live_bytes(), 0);
     }
 }

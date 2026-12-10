@@ -25,7 +25,9 @@ fn workspace_selection_tool_sql_is_deterministic_across_unrelated_commit() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
             .unwrap();
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     let writer = brokk_bifrost_core::cache_db::open_unified_connection(
         &workspace.persisted_store_path().unwrap(),
     )
@@ -107,7 +109,12 @@ fn measure_workspace_selection_trigger_write_cost() {
     let counters = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
     let captured = Arc::clone(&counters);
     let listener = {
-        let conn = context.store.conn.lock().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            context.store.as_ref(),
+        )
+        .conn
+        .lock()
+        .unwrap();
         let triggers: Vec<String> = conn.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'workspace_selection_epochs_*'").unwrap()
             .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
         assert_eq!(triggers.len(), 20);
@@ -156,7 +163,11 @@ fn measure_workspace_selection_trigger_write_cost() {
         .each_ref()
         .map(|counter| counter.load(Ordering::Relaxed));
     drop(listener);
-    let conn = workspace.store().unwrap().read_conn().unwrap();
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     let units: i64 = conn
         .query_row(
             "SELECT count(*) FROM resolution_unit_summary_versions WHERE lang='rust'",

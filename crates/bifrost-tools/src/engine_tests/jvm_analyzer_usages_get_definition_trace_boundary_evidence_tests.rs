@@ -573,9 +573,9 @@ mod boundary_evidence_tests {
     );
 
     fn jdk_collections_type_id() -> String {
-        use brokk_bifrost_semantic::analyzer::semantic_model::identity::TypeIdentity;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::TypeIdentity;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::identity::type_declaration_id;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::type_declaration_id;
 
         type_declaration_id(TypeIdentity {
             ecosystem: "jdk",
@@ -1754,7 +1754,7 @@ mod boundary_evidence_tests {
             "an in-workspace selection is workspace-local: {selected:?}"
         );
         assert_eq!(
-            dispatch_quality_for_status(Some(outcome.status), None),
+            dispatch_quality_for_status(Some(outcome.status), None, false),
             DispatchQuality::Complete
         );
     }
@@ -1800,8 +1800,12 @@ mod boundary_evidence_tests {
         assert_eq!(direct_status, BoundaryStatus::ExternalIndexed);
         assert_eq!(direct_target.as_deref(), Some("java.util.Collections"));
 
+        let named_selected = trace.selected().any(|row| {
+            row.boundary == BoundaryStatus::ExternalIndexed && row.external_target.is_some()
+        });
+        assert!(named_selected, "the indexed route has a selected target");
         assert_eq!(
-            dispatch_quality_for_status(Some(outcome.status), Some(direct_status)),
+            dispatch_quality_for_status(Some(outcome.status), Some(direct_status), named_selected),
             DispatchQuality::Complete
         );
     }
@@ -1843,7 +1847,11 @@ mod boundary_evidence_tests {
         assert_eq!(direct_target, None);
 
         assert_eq!(
-            dispatch_quality_for_status(Some(outcome.status), Some(direct_status)),
+            dispatch_quality_for_status(
+                Some(outcome.status),
+                Some(direct_status),
+                direct_target.is_some(),
+            ),
             DispatchQuality::Unknown
         );
     }
@@ -1884,9 +1892,9 @@ mod boundary_evidence_tests {
         // Kotlin and Scala, so this one is not on the classpath and must not
         // upgrade the reference.
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::identity::TypeIdentity;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::TypeIdentity;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::identity::type_declaration_id;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::type_declaration_id;
 
         let fixture = BoundaryFixture::with_config(
             Language::Java,

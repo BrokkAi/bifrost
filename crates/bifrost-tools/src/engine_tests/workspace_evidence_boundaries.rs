@@ -4,9 +4,7 @@ use brokk_bifrost_analysis::analyzer::workspace::{
 };
 use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 use brokk_bifrost_core::analyzer::model::{Language, ProjectFile};
-use brokk_bifrost_core::analyzer::project::{
-    FilesystemProject, OverlayProject, Project, TestProject,
-};
+use brokk_bifrost_core::analyzer::project::{FilesystemProject, Project, TestProject};
 use brokk_bifrost_core::cancellation::CancellationToken;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -112,7 +110,7 @@ fn installed_activation_deduplicates_evidence_before_enforcing_runtime_budget() 
     assert!(
         workspace
             .analyzer()
-            .dependency_discovery_evidence(Language::TypeScript)
+            .peek_dependency_discovery_evidence(Language::TypeScript)
             .is_some()
     );
     let SemanticModelRuntimeOutcome::Ready {
@@ -175,7 +173,7 @@ fn invalidation_withdraws_every_requested_ecosystem() {
             assert!(
                 workspace
                     .analyzer()
-                    .dependency_discovery_evidence(language)
+                    .peek_dependency_discovery_evidence(language)
                     .is_some()
             );
         }
@@ -184,7 +182,7 @@ fn invalidation_withdraws_every_requested_ecosystem() {
             assert!(
                 workspace
                     .analyzer()
-                    .dependency_discovery_evidence(language)
+                    .peek_dependency_discovery_evidence(language)
                     .is_none(),
                 "{language:?}"
             );
@@ -249,12 +247,8 @@ fn source_snapshot_limit_counts_utf8_bytes() {
     let file = ProjectFile::new(&root, "app.ts");
     let source = "export const value = '\u{e9}';\n";
     file.write(source).unwrap();
-    let overlay = Arc::new(OverlayProject::new(Arc::new(TestProject::new(
-        &root,
-        Language::TypeScript,
-    ))));
     let mut workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
-        Arc::new(overlay.snapshot()),
+        Arc::new(TestProject::new(root.clone(), Language::TypeScript)),
         AnalyzerConfig::default(),
     )
     .unwrap();
@@ -263,13 +257,16 @@ fn source_snapshot_limit_counts_utf8_bytes() {
         .enumerate()
     {
         if index > 0 {
-            assert!(overlay.set(file.abs_path(), source.to_owned()));
+            file.write(source).expect("write changed TypeScript source");
             workspace = workspace
-                .clone_with_project(Arc::new(overlay.snapshot()))
+                .clone_with_project(Arc::new(TestProject::new(
+                    root.clone(),
+                    Language::TypeScript,
+                )))
                 .update(&BTreeSet::from([file.clone()]));
         }
         let fresh = WorkspaceAnalyzer::build_ephemeral_footgun(
-            Arc::new(overlay.snapshot()),
+            Arc::new(TestProject::new(root.clone(), Language::TypeScript)),
             AnalyzerConfig::default(),
         )
         .unwrap();
@@ -305,6 +302,9 @@ fn full_refresh_from_empty_discovers_all_new_languages() {
     let root = temp.path().canonicalize().unwrap();
     let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.clone()).unwrap());
     let empty =
+        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::clone(&project), AnalyzerConfig::default())
+            .unwrap();
+    let progress_base =
         WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
     ProjectFile::new(&root, "A.java")
         .write("class AddedJava {}\n")
@@ -334,7 +334,10 @@ fn full_refresh_from_empty_discovers_all_new_languages() {
         "{expected:?}"
     );
     assert_eq!(names(&empty.update_all()), expected);
-    assert_eq!(names(&empty.update_all_with_progress(|_| {})), expected);
+    assert_eq!(
+        names(&progress_base.update_all_with_progress(|_| {})),
+        expected
+    );
 }
 
 #[test]

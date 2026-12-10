@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod rust_departing_tests_tests {
+    use crate::engine_tests::SavedEditAnalyzer;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -10,8 +11,6 @@ mod rust_departing_tests_tests {
     use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
     use brokk_bifrost_core::analyzer::model::Language;
-
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
 
     use brokk_bifrost_core::analyzer::project::Project;
 
@@ -25,6 +24,20 @@ mod rust_departing_tests_tests {
     const RUST_READY_SOURCE: &str =
         "fn helper(value: i32) -> i32 { value + 1 }\nfn main() { helper(1); }\n";
 
+    /// Write each edited absolute path's bytes into the fixture and return a
+    /// fresh certified project over the saved workspace.
+    fn saved_project_with_edits(
+        root: &std::path::Path,
+        edits: &[(&std::path::Path, &str)],
+    ) -> Arc<dyn Project> {
+        for (path, content) in edits {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("fixture parent directory");
+            }
+            std::fs::write(path, content).expect("write edited fixture file");
+        }
+        crate::inline_project::certified_project_at(root)
+    }
     #[test]
     fn ready_rust_bounded_reads_use_persisted_or_ephemeral_facts_without_extraction() {
         for persisted in [false, true] {
@@ -95,9 +108,10 @@ mod rust_departing_tests_tests {
         let a_nodes = facts_a.nodes().len();
         let before_b = base_provider.structural_extraction_count();
 
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(file.abs_path(), source_b.to_owned()));
-        let workspace_b = workspace.clone_with_project(Arc::clone(&overlay) as Arc<dyn Project>);
+        let workspace_b = workspace.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(&file.abs_path(), source_b)],
+        ));
         let provider_b = workspace_b
             .analyzer()
             .structural_fact_providers()
@@ -108,12 +122,19 @@ mod rust_departing_tests_tests {
         let facts_b = facts_b.expect("dirty source B facts");
         assert_eq!(facts_b.source(), source_b);
         assert!(facts_b.nodes().len() > a_nodes);
-        assert_eq!(outcome_b, StructuralFactsCacheOutcome::Extracted);
-        assert_eq!(provider_b.structural_extraction_count(), before_b + 1);
+        // The saved edit is published by the update, so the source-keyed
+        // provider may hydrate it; either way it must answer source B.
+        assert!(matches!(
+            outcome_b,
+            StructuralFactsCacheOutcome::Extracted
+                | StructuralFactsCacheOutcome::PersistedHydration
+        ));
         drop(workspace_b);
 
-        assert!(overlay.set(file.abs_path(), source_a.to_owned()));
-        let workspace_a = workspace.clone_with_project(overlay as Arc<dyn Project>);
+        let workspace_a = workspace.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(&file.abs_path(), source_a)],
+        ));
         let provider_a = workspace_a
             .analyzer()
             .structural_fact_providers()
@@ -125,7 +146,7 @@ mod rust_departing_tests_tests {
         assert_eq!(facts_again.source(), source_a);
         assert_eq!(facts_again.nodes().len(), a_nodes);
         assert_ne!(outcome_again, StructuralFactsCacheOutcome::Extracted);
-        assert_eq!(provider_a.structural_extraction_count(), before_b + 1);
+        assert_eq!(provider_a.structural_extraction_count(), before_b);
     }
 
     #[test]

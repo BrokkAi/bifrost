@@ -93,6 +93,18 @@ use crate::analyzer::php::source_artifact::is_php_entry;
 
 use crate::analyzer::php::source_artifact::project_php_source;
 
+const PHP_PACK_PRODUCER_VERSION: u32 = 2;
+
+fn php_pack_producer_version() -> &'static str {
+    static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "{}+php-pack-{PHP_PACK_PRODUCER_VERSION}",
+            env!("CARGO_PKG_VERSION")
+        )
+    });
+    VERSION.as_str()
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PhpDependencyPackAdapter;
 
@@ -101,8 +113,16 @@ impl DependencyPackAdapter for PhpDependencyPackAdapter {
         "bifrost-php-dependency"
     }
 
+    fn adapter_version(&self) -> &str {
+        php_pack_producer_version()
+    }
+
     fn producer(&self) -> Producer {
-        (Producer::for_name("bifrost-composer-package")).with_dependency_revision()
+        Producer {
+            name: "bifrost-composer-package".to_owned(),
+            version: self.adapter_version().to_owned(),
+        }
+        .with_dependency_revision()
     }
 
     fn can_produce(&self, dependency: &ResolvedDependency) -> bool {
@@ -139,6 +159,7 @@ impl DependencyPackAdapter for PhpDependencyPackAdapter {
 
         let mut diagnostics = BoundedProducerDiagnostics::new(limits);
         let mut types: HashMap<String, TypeFact> = HashMap::default();
+        let mut type_names: HashMap<String, (String, String, usize, usize)> = HashMap::default();
         let mut members: HashMap<String, MemberFact> = HashMap::default();
         let mut complete = true;
 
@@ -188,6 +209,7 @@ impl DependencyPackAdapter for PhpDependencyPackAdapter {
                     projection,
                     &mut types,
                     &mut members,
+                    &mut type_names,
                     &mut diagnostics,
                     &mut complete,
                     |fact, _, _| Some(fact),
@@ -212,6 +234,17 @@ impl DependencyPackAdapter for PhpDependencyPackAdapter {
                 "composer.package.no_declarations",
                 None,
                 "Composer package autoloads no projectable PHP declarations",
+            );
+            complete = false;
+        }
+        if complete
+            && diagnostics.is_empty()
+            && !link_member_types(&types, &mut members, cancellation)
+        {
+            diagnostics.error(
+                "composer.projection.cancelled",
+                None,
+                "PHP declaration projection was cancelled",
             );
             complete = false;
         }
@@ -265,12 +298,13 @@ impl DependencyPackAdapter for PhpDependencyPackAdapter {
             .map(|entry| entry.value.clone());
 
         DependencyPackProduction {
+            loss_report: Default::default(),
             pack: (!types.is_empty() || !members.is_empty()).then(|| AuthoredSemanticModelPack {
-                extraction: Some(brokk_bifrost_analysis::analyzer::semantic_model::ArtifactExtraction::from_verified_slots(
+                extraction: Some(<brokk_bifrost_analysis::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_verified_slots(
                     ExternalArtifactKind::ComposerPackageSourceSet, &brokk_bifrost_analysis::analyzer::semantic_model::dependency::verified_raw_slots(artifacts))),
                 schema_version: SEMANTIC_MODEL_SCHEMA_VERSION,
                 pack_id: "bifrost.external.php".to_owned(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
+                version: php_pack_producer_version().to_owned(),
                 producer: self.producer(),
                 language: "php".to_owned(),
                 ecosystem: COMPOSER_ECOSYSTEM.to_owned(),
@@ -307,6 +341,7 @@ type_forwards: Vec::new(),
                     deferred_yields: None,
                     conditional_type_refinements: None,
                     callable_values: None,
+                    macro_effects: None,
                 }],
             }),
             diagnostics,
@@ -384,6 +419,7 @@ impl ComposerPackagePackProducer {
         }
         let mut diagnostics = BoundedProducerDiagnostics::new(limits);
         let mut types: HashMap<String, TypeFact> = HashMap::default();
+        let mut type_names: HashMap<String, (String, String, usize, usize)> = HashMap::default();
         let mut members: HashMap<String, MemberFact> = HashMap::default();
         let mut complete = true;
 
@@ -437,6 +473,7 @@ impl ComposerPackagePackProducer {
                     projection,
                     &mut types,
                     &mut members,
+                    &mut type_names,
                     &mut diagnostics,
                     &mut complete,
                     |fact, _, _| Some(fact),
@@ -464,6 +501,17 @@ impl ComposerPackagePackProducer {
             );
             complete = false;
         }
+        if complete
+            && diagnostics.is_empty()
+            && !link_member_types(&types, &mut members, cancellation)
+        {
+            diagnostics.error(
+                "composer.projection.cancelled",
+                None,
+                "PHP declaration projection was cancelled",
+            );
+            complete = false;
+        }
         let completeness = if complete && diagnostics.is_empty() {
             Completeness::Complete
         } else {
@@ -480,15 +528,16 @@ impl ComposerPackagePackProducer {
             selector.artifact_sha256 = Some(artifact.sha256().to_owned());
         }
         ArtifactProduction {
+            loss_report: Default::default(),
             artifact_sha256: Some(artifact.sha256().to_owned()),
             pack: (!types.is_empty() || !members.is_empty()).then(|| AuthoredSemanticModelPack {
-                extraction: Some(brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtraction::from_artifact(request.artifact_kind, artifact)),
+                extraction: Some(<brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_artifact(request.artifact_kind, artifact)),
 schema_version: SEMANTIC_MODEL_SCHEMA_VERSION,
                 pack_id: request.pack_id.clone(),
                 version: request.pack_version.clone(),
                 producer: Producer {
                     name: "bifrost-composer-package".to_owned(),
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    version: php_pack_producer_version().to_owned(),
                 },
                 language: "php".to_owned(),
                 ecosystem: request.ecosystem.clone(),
@@ -519,6 +568,7 @@ type_forwards: Vec::new(),
                     deferred_yields: None,
                     conditional_type_refinements: None,
                     callable_values: None,
+                    macro_effects: None,
                 }],
             }),
             completeness,
@@ -580,6 +630,7 @@ impl PhpDeclarationStubPackProducer {
         }
         let mut diagnostics = BoundedProducerDiagnostics::new(limits);
         let mut types: HashMap<String, TypeFact> = HashMap::default();
+        let mut type_names: HashMap<String, (String, String, usize, usize)> = HashMap::default();
         let mut members: HashMap<String, MemberFact> = HashMap::default();
         let mut complete = true;
 
@@ -641,6 +692,7 @@ impl PhpDeclarationStubPackProducer {
                 projection,
                 &mut types,
                 &mut members,
+                &mut type_names,
                 &mut diagnostics,
                 &mut complete,
                 |fact, diagnostics, complete| {
@@ -745,6 +797,17 @@ impl PhpDeclarationStubPackProducer {
             );
             complete = false;
         }
+        if complete
+            && diagnostics.is_empty()
+            && !link_member_types(&types, &mut members, cancellation)
+        {
+            diagnostics.error(
+                "php.stub.projection.cancelled",
+                None,
+                "PHP declaration projection was cancelled",
+            );
+            complete = false;
+        }
         let completeness = if complete && diagnostics.is_empty() {
             Completeness::Complete
         } else {
@@ -765,15 +828,16 @@ impl PhpDeclarationStubPackProducer {
         // the artifact really is installed in the analyzed workspace.
         let activation = request.activation.clone();
         ArtifactProduction {
+            loss_report: Default::default(),
             artifact_sha256: Some(artifact.sha256().to_owned()),
             pack: (!types.is_empty() || !members.is_empty()).then(|| AuthoredSemanticModelPack {
-                extraction: Some(brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtraction::from_artifact(request.artifact_kind, artifact)),
+                extraction: Some(<brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_artifact(request.artifact_kind, artifact)),
 schema_version: SEMANTIC_MODEL_SCHEMA_VERSION,
                 pack_id: request.pack_id.clone(),
                 version: request.pack_version.clone(),
                 producer: Producer {
                     name: "bifrost-php-declaration-stub".to_owned(),
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    version: php_pack_producer_version().to_owned(),
                 },
                 language: "php".to_owned(),
                 ecosystem: request.ecosystem.clone(),
@@ -804,6 +868,7 @@ type_forwards: Vec::new(),
                     deferred_yields: None,
                     conditional_type_refinements: None,
                     callable_values: None,
+                    macro_effects: None,
                 }],
             }),
             completeness,
@@ -824,10 +889,89 @@ fn terminal_attribute_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
+fn link_member_types(
+    types: &HashMap<String, TypeFact>,
+    members: &mut HashMap<String, MemberFact>,
+    cancellation: Option<&CancellationToken>,
+) -> bool {
+    link_member_types_while(types, members, || {
+        !cancellation.is_some_and(CancellationToken::is_cancelled)
+    })
+}
+
+fn link_member_types_while(
+    types: &HashMap<String, TypeFact>,
+    members: &mut HashMap<String, MemberFact>,
+    mut keep_going: impl FnMut() -> bool,
+) -> bool {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{TypeKind, TypeRef};
+    if !keep_going() {
+        return false;
+    }
+    let mut names: HashMap<String, Option<String>> = HashMap::default();
+    for fact in types
+        .values()
+        .filter(|fact| fact.type_kind != TypeKind::Module)
+    {
+        if !keep_going() {
+            return false;
+        }
+        names
+            .entry(fact.name.to_ascii_lowercase())
+            .and_modify(|entry| *entry = None)
+            .or_insert_with(|| Some(fact.id.clone()));
+    }
+    let mut staged = Vec::new();
+    for (key, fact) in members.iter() {
+        if !keep_going() {
+            return false;
+        }
+        if let Some(signature) = &fact.signature {
+            let mut linked = signature.clone();
+            let mut changed = false;
+            for ty in linked
+                .parameters
+                .iter_mut()
+                .map(|p| &mut p.r#type)
+                .chain(linked.returns.iter_mut())
+            {
+                if let TypeRef::Named {
+                    name,
+                    arguments,
+                    nullable,
+                } = ty
+                    && let Some(Some(id)) = names.get(&name.to_ascii_lowercase())
+                {
+                    *ty = TypeRef::Declared {
+                        id: id.clone(),
+                        arguments: std::mem::take(arguments),
+                        nullable: *nullable,
+                    };
+                    changed = true;
+                }
+            }
+            if changed {
+                staged.push((key.clone(), linked));
+            }
+        }
+    }
+    if !keep_going() {
+        return false;
+    }
+    for (key, signature) in staged {
+        members
+            .get_mut(&key)
+            .expect("member remains present during linking")
+            .signature = Some(signature);
+    }
+    true
+}
+
 fn merge_projection(
     projection: PhpSourceProjection,
     types: &mut HashMap<String, TypeFact>,
     members: &mut HashMap<String, MemberFact>,
+    type_names: &mut HashMap<String, (String, String, usize, usize)>,
     diagnostics: &mut BoundedProducerDiagnostics,
     complete: &mut bool,
     mut include_member: impl FnMut(
@@ -838,8 +982,26 @@ fn merge_projection(
 ) -> Vec<PhpDeclarationNote> {
     *complete &= projection.complete && projection.suppressed_diagnostics.total() == 0;
     append_diagnostics(diagnostics, projection.diagnostics);
-    for fact in projection.types {
-        merge_type(types, fact, diagnostics, complete);
+    assert_eq!(projection.types.len(), projection.type_occurrences.len());
+    for (fact, occurrence) in projection
+        .types
+        .into_iter()
+        .zip(projection.type_occurrences)
+    {
+        if fact.type_kind != brokk_bifrost_analysis::analyzer::semantic_model::TypeKind::Module {
+            let key = fact.name.to_ascii_lowercase();
+            let occurrence = occurrence.expect("declaration has a source occurrence");
+            if let Some(first) = type_names.get(&key) {
+                if first != &occurrence {
+                    diagnostics.warning("composer.declaration.conflict", Some(locator_path(&fact.locator).to_owned()),
+                    format!("Composer package declares {} more than once; the first declaration came from source content {} at {} bytes {}..{}", fact.name, first.0, first.1, first.2, first.3));
+                    *complete = false;
+                }
+            } else {
+                type_names.insert(key, occurrence);
+            }
+        }
+        types.entry(fact.id.clone()).or_insert(fact);
     }
     for fact in projection.members {
         if let Some(fact) = include_member(fact, diagnostics, complete) {
@@ -849,46 +1011,12 @@ fn merge_projection(
     projection.notes
 }
 
-/// Merge one projected type into the package surface.
-///
-/// A namespace scaffold repeats across every file that declares into it, so it
-/// merges silently. Two different declarations of the same class name are a
-/// real Composer conflict and must not collapse into one silent winner.
-fn merge_type(
-    types: &mut HashMap<String, TypeFact>,
-    incoming: TypeFact,
-    diagnostics: &mut BoundedProducerDiagnostics,
-    complete: &mut bool,
-) {
-    use brokk_bifrost_analysis::analyzer::semantic_model::TypeKind;
-    match types.get(&incoming.id) {
-        None => {
-            types.insert(incoming.id.clone(), incoming);
-        }
-        Some(existing) if existing.type_kind == TypeKind::Module => {}
-        Some(existing) => {
-            if existing.locator != incoming.locator {
-                diagnostics.warning(
-                    "composer.declaration.conflict",
-                    Some(locator_path(&incoming.locator).to_owned()),
-                    format!(
-                        "Composer package declares {} more than once; the first declaration came from {}",
-                        incoming.name,
-                        locator_path(&existing.locator)
-                    ),
-                );
-                *complete = false;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod fixture {
     use std::fs;
     use std::path::PathBuf;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::sha256_hex;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::sha256_hex;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
@@ -1405,6 +1533,640 @@ mod declaration_stub_tests {
             diagnostics: production.diagnostics.clone(),
             completeness: production.completeness,
         }
+    }
+
+    #[test]
+    fn signature_types_link_and_diagnostics_follow_member_identity() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
+        let produced = produce(&[(
+            "types.php",
+            r#"<?php
+            class Base {}
+            class Widget extends Base {
+                #[LanguageLevelTypeAware] public function make(): self {}
+                public function base(): parent {}
+                public function maybe(): Widget|null {}
+                public function pair(Widget|Base $x): Widget|Base {}
+                public function late(): static {}
+                public Widget|Base $property;
+            }
+            trait T { public function method(): self {} }
+        "#,
+        )]);
+        assert_eq!(produced.completeness, Completeness::Partial);
+        let result = |owner, name| {
+            produced
+                .member_named(owner, name)
+                .signature
+                .as_ref()
+                .unwrap()
+        };
+        assert!(
+            matches!(result("Widget", "make").returns.as_ref(), Some(TypeRef::Named { name, nullable: false, .. }) if name == "Widget")
+        );
+        assert!(
+            matches!(result("Widget", "base").returns.as_ref(), Some(TypeRef::Named { name, nullable: false, .. }) if name == "Base")
+        );
+        assert!(
+            matches!(result("Widget", "maybe").returns.as_ref(), Some(TypeRef::Named { name, nullable: true, .. }) if name == "Widget")
+        );
+        for (owner, name) in [
+            ("Widget", "pair"),
+            ("Widget", "late"),
+            ("Widget", "property"),
+            ("T", "method"),
+        ] {
+            assert_eq!(
+                result(owner, name).returns,
+                Some(TypeRef::Unknown),
+                "{owner}::{name}"
+            );
+        }
+        assert_eq!(
+            result("Widget", "pair").parameters[0].r#type,
+            TypeRef::Unknown
+        );
+        let make = produced.member_named("Widget", "make");
+        assert!(
+            produced
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "php.stub.language_level_type"
+                    && d.declaration.as_deref() == Some(&make.id))
+        );
+    }
+
+    #[test]
+    fn composer_signature_shapes_are_faithful() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
+        let tree = stub_tree(&[(
+            "types.php",
+            r#"<?php
+            namespace Pkg;
+            class Base {}
+            class Other {}
+            class Widget extends Base {
+                function named(): Widget {}
+                function thisClass(): self {}
+                function base(): parent {}
+                function late(): static {}
+                function optional(): ?Widget {}
+                function nullable(): Widget|null {}
+                function commented(): Widget /* c */ | null {}
+                function nullableFirst(): null|Widget {}
+                function pair(Widget|Other $x): Widget|Other {}
+                function falsable(): Widget|false {}
+                function intersection(): Widget&Countable {}
+                function dnf(): (Widget&Countable)|Other {}
+                function dnfNull(): (Widget&Countable)|null {}
+                function builtin(): int {}
+                function outside(): \Outside\Pkg\Thing {}
+                public Widget|Other $p;
+                function nested() { return new class { function inner(): self {} function innerBase(): parent {} }; }
+            }
+            class RelativeChild extends namespace\Base {
+                function parentType(): parent {}
+            }
+            trait T { function method(): self {} }
+        "#,
+        )]);
+        let mut request = stub_request();
+        request.artifact_kind = ExternalArtifactKind::ComposerPackageSourceSet;
+        request.ecosystem = "composer".to_owned();
+        let production = ComposerPackagePackProducer.produce_loaded_source_set(
+            &request,
+            &ArtifactProducerLimits::default(),
+            None,
+            &tree.artifact,
+            &[ComposerPinnedAutoloadRule::Classmap {
+                files: tree.stubs.clone(),
+            }],
+        );
+        assert_eq!(
+            production.completeness,
+            Completeness::Complete,
+            "{:#?}",
+            production.diagnostics
+        );
+        let pack = production.pack.expect("Composer package");
+        let AuthoredPayload::DeclarationFacts { types, members, .. } = &pack.shards[0].payload
+        else {
+            panic!("declaration facts")
+        };
+        let id = |name: &str| &types.iter().find(|t| t.name == name).unwrap().id;
+        let ret = |owner: &str, name: &str| {
+            &members
+                .iter()
+                .find(|m| &m.owner == id(owner) && m.name == name)
+                .unwrap()
+                .signature
+                .as_ref()
+                .unwrap()
+                .returns
+        };
+        for name in ["named", "thisClass"] {
+            assert!(
+                matches!(ret("Pkg.Widget", name), Some(TypeRef::Declared { id: found, nullable: false, .. }) if found == id("Pkg.Widget")),
+                "{name}"
+            );
+        }
+        assert!(
+            matches!(ret("Pkg.Widget", "base"), Some(TypeRef::Declared { id: found, nullable: false, .. }) if found == id("Pkg.Base"))
+        );
+        for name in ["optional", "nullable", "commented", "nullableFirst"] {
+            assert!(
+                matches!(ret("Pkg.Widget", name), Some(TypeRef::Declared { id: found, nullable: true, .. }) if found == id("Pkg.Widget")),
+                "{name}"
+            );
+        }
+        for name in [
+            "late",
+            "pair",
+            "falsable",
+            "intersection",
+            "dnf",
+            "dnfNull",
+            "p",
+        ] {
+            assert_eq!(*ret("Pkg.Widget", name), Some(TypeRef::Unknown), "{name}");
+        }
+        assert!(
+            matches!(ret("Pkg.RelativeChild", "parentType"), Some(TypeRef::Declared { id: found, nullable: false, .. }) if found == id("Pkg.Base"))
+        );
+        let child = types
+            .iter()
+            .find(|ty| ty.name == "Pkg.RelativeChild")
+            .unwrap();
+        assert!(child.hierarchy.iter().any(
+            |entry| matches!(&entry.target, TypeRef::Named { name, .. } if name == "Pkg.Base")
+        ));
+        assert_eq!(*ret("Pkg.T", "method"), Some(TypeRef::Unknown));
+        assert!(
+            matches!(ret("Pkg.Widget", "builtin"), Some(TypeRef::Named { name, .. }) if name == "int")
+        );
+        assert!(
+            matches!(ret("Pkg.Widget", "outside"), Some(TypeRef::Named { name, .. }) if name == "Outside.Pkg.Thing")
+        );
+        let pair = members.iter().find(|m| m.name == "pair").unwrap();
+        assert_eq!(
+            pair.signature.as_ref().unwrap().parameters[0].r#type,
+            TypeRef::Unknown
+        );
+        assert!(
+            !members
+                .iter()
+                .any(|m| m.name == "inner" || m.name == "innerBase")
+        );
+    }
+
+    #[test]
+    #[hardwon("#18035: the same Composer file under two rules is one declaration")]
+    fn overlapping_composer_rules_link_types() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
+        let tree = stub_tree(&[(
+            "src/Widget.php",
+            "<?php namespace Pkg; class Widget { function make(): Widget {} }",
+        )]);
+        let mut request = stub_request();
+        request.artifact_kind = ExternalArtifactKind::ComposerPackageSourceSet;
+        request.ecosystem = "composer".to_owned();
+        let production = ComposerPackagePackProducer.produce_loaded_source_set(
+            &request,
+            &ArtifactProducerLimits::default(),
+            None,
+            &tree.artifact,
+            &[
+                ComposerPinnedAutoloadRule::Psr4 {
+                    namespace_prefix: "Pkg".to_owned(),
+                    files: tree.stubs.clone(),
+                },
+                ComposerPinnedAutoloadRule::Classmap {
+                    files: tree.stubs.clone(),
+                },
+            ],
+        );
+        assert_eq!(
+            production.completeness,
+            Completeness::Complete,
+            "{:#?}",
+            production.diagnostics
+        );
+        let pack = production.pack.unwrap();
+        let AuthoredPayload::DeclarationFacts { types, members, .. } = &pack.shards[0].payload
+        else {
+            panic!("declaration facts")
+        };
+        let widget = types.iter().find(|ty| ty.name == "Pkg.Widget").unwrap();
+        let make = members.iter().find(|member| member.name == "make").unwrap();
+        assert!(
+            matches!(make.signature.as_ref().unwrap().returns.as_ref(), Some(TypeRef::Declared { id, .. }) if id == &widget.id)
+        );
+    }
+
+    #[test]
+    fn conflicting_composer_type_is_not_linked() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
+        let duplicate = produce(&[(
+            "duplicate.php",
+            "<?php class Widget {} class Widget {} class Factory { function make(): Widget {} }",
+        )]);
+        assert_eq!(duplicate.completeness, Completeness::Partial);
+        assert!(duplicate.codes().contains(&"composer.declaration.conflict"));
+        assert!(matches!(
+            duplicate
+                .member_named("Factory", "make")
+                .signature
+                .as_ref()
+                .unwrap()
+                .returns,
+            Some(TypeRef::Named { .. })
+        ));
+
+        let tree = stub_tree(&[
+            (
+                "one.php",
+                "<?php class Factory { function make(): Widget {} } class Widget {}",
+            ),
+            ("two.php", "<?php class Factory {}"),
+        ]);
+        let mut request = stub_request();
+        request.artifact_kind = ExternalArtifactKind::ComposerPackageSourceSet;
+        request.ecosystem = "composer".to_owned();
+        let owner_conflict = ComposerPackagePackProducer.produce_loaded_source_set(
+            &request,
+            &ArtifactProducerLimits::default(),
+            None,
+            &tree.artifact,
+            &[ComposerPinnedAutoloadRule::Classmap {
+                files: tree.stubs.clone(),
+            }],
+        );
+        assert_eq!(owner_conflict.completeness, Completeness::Partial);
+        assert!(
+            owner_conflict
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "composer.declaration.conflict")
+        );
+        let pack = owner_conflict.pack.unwrap();
+        let AuthoredPayload::DeclarationFacts { members, .. } = &pack.shards[0].payload else {
+            panic!("declaration facts")
+        };
+        let make = members.iter().find(|m| m.name == "make").unwrap();
+        assert!(matches!(
+            make.signature.as_ref().unwrap().returns,
+            Some(TypeRef::Named { .. })
+        ));
+
+        for second in ["Widget", "widget"] {
+            let tree = stub_tree(&[
+                ("one.php", "<?php namespace Pkg; class Widget {}"),
+                (
+                    "two.php",
+                    &format!("<?php namespace Pkg; class {second} {{}} // distinct source bytes"),
+                ),
+                (
+                    "factory.php",
+                    "<?php namespace Pkg; class Factory { function make(): Widget {} }",
+                ),
+            ]);
+            let mut request = stub_request();
+            request.artifact_kind = ExternalArtifactKind::ComposerPackageSourceSet;
+            request.ecosystem = "composer".to_owned();
+            let production = ComposerPackagePackProducer.produce_loaded_source_set(
+                &request,
+                &ArtifactProducerLimits::default(),
+                None,
+                &tree.artifact,
+                &[ComposerPinnedAutoloadRule::Classmap {
+                    files: tree.stubs.clone(),
+                }],
+            );
+            assert!(
+                production
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "composer.declaration.conflict"),
+                "{:#?}",
+                production.diagnostics
+            );
+            assert_eq!(production.completeness, Completeness::Partial);
+            let pack = production.pack.unwrap();
+            let AuthoredPayload::DeclarationFacts { members, .. } = &pack.shards[0].payload else {
+                panic!("declaration facts")
+            };
+            let make = members.iter().find(|m| m.name == "make").unwrap();
+            assert!(
+                matches!(make.signature.as_ref().unwrap().returns.as_ref(), Some(TypeRef::Named { name, nullable: false, .. }) if name == "Pkg.Widget")
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#18035: same-path PHP projections deduplicate while distinct paths conflict")]
+    fn composer_occurrence_identity_includes_entry_path() {
+        use crate::analyzer::php::external::fixture::PackageSpec;
+        use crate::analyzer::php::external::fixture::VendorFixture;
+        use crate::analyzer::php::resolve_php_semantic_pack_dependencies;
+        use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits;
+        use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
+        use brokk_bifrost_analysis::analyzer::semantic_model::producer::read_exact_source_set;
+
+        let package = PackageSpec {
+            name: "vendor/widget",
+            version: "1.2.3",
+            reference: "ref-widget",
+            autoload: r#"{"classmap":["src/"]}"#,
+            files: &[("src/Widget.php", "<?php namespace Pkg; class Widget {}")],
+        };
+        let fixture = VendorFixture::new(&[package]);
+        let limits = DependencyPackLimits::default();
+        let discovery = resolve_php_semantic_pack_dependencies(
+            &fixture.config,
+            &fixture.project,
+            &limits,
+            None,
+        );
+        let mut dependency = discovery.dependencies.into_iter().next().unwrap();
+
+        let mut exact_artifacts = Vec::new();
+        for include_factory in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let source_dir = root.path().join("src");
+            std::fs::create_dir_all(&source_dir).unwrap();
+            std::fs::write(
+                source_dir.join("Widget.php"),
+                "<?php namespace Pkg; class Widget {}",
+            )
+            .unwrap();
+            let mut paths = vec![PathBuf::from("src/Widget.php")];
+            if include_factory {
+                std::fs::write(
+                    source_dir.join("Factory.php"),
+                    "<?php namespace Pkg; class Factory { function make(): Widget {} }",
+                )
+                .unwrap();
+                paths.push(PathBuf::from("src/Factory.php"));
+            }
+            let artifact = read_exact_source_set(
+                root.path(),
+                &paths,
+                1_000,
+                32,
+                &ArtifactProducerLimits::default(),
+            )
+            .unwrap();
+            exact_artifacts.push(ExactDependencyArtifact::from_exact(
+                DependencyArtifactRole::Declarations,
+                ExternalArtifactKind::ComposerPackageSourceSet,
+                None,
+                artifact,
+            ));
+        }
+        assert_ne!(
+            exact_artifacts[0].sha256(),
+            exact_artifacts[1].sha256(),
+            "the two source set artifacts must have different identities"
+        );
+        dependency.artifacts.clear();
+        let production = PhpDependencyPackAdapter.produce(
+            &dependency,
+            &exact_artifacts,
+            &ArtifactProducerLimits::default(),
+            None,
+        );
+        let pack = production.pack.unwrap();
+        assert_eq!(pack.completeness, Completeness::Complete);
+        assert!(
+            !production
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "composer.declaration.conflict")
+        );
+        let AuthoredPayload::DeclarationFacts { members, .. } = &pack.shards[0].payload else {
+            panic!("declaration facts")
+        };
+        let make = members.iter().find(|member| member.name == "make").unwrap();
+        assert!(matches!(
+            make.signature.as_ref().unwrap().returns.as_ref(),
+            Some(TypeRef::Declared { .. })
+        ));
+
+        let root = tempfile::tempdir().unwrap();
+        let identical_widget = "<?php namespace Pkg; class Widget {}";
+        for (path, source) in [
+            ("src/Widget.php", identical_widget),
+            ("lib/Widget.php", identical_widget),
+            (
+                "src/Factory.php",
+                "<?php namespace Pkg; class Factory { function make(): Widget {} }",
+            ),
+        ] {
+            let full_path = root.path().join(path);
+            std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+            std::fs::write(full_path, source).unwrap();
+        }
+        let artifact = read_exact_source_set(
+            root.path(),
+            &[
+                PathBuf::from("src/Widget.php"),
+                PathBuf::from("lib/Widget.php"),
+                PathBuf::from("src/Factory.php"),
+            ],
+            1_000,
+            32,
+            &ArtifactProducerLimits::default(),
+        )
+        .unwrap();
+        let duplicate_path_artifact = ExactDependencyArtifact::from_exact(
+            DependencyArtifactRole::Declarations,
+            ExternalArtifactKind::ComposerPackageSourceSet,
+            None,
+            artifact,
+        );
+        let production = PhpDependencyPackAdapter.produce(
+            &dependency,
+            &[duplicate_path_artifact],
+            &ArtifactProducerLimits::default(),
+            None,
+        );
+        assert_eq!(
+            production.pack.as_ref().unwrap().completeness,
+            Completeness::Partial
+        );
+        assert!(
+            production
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "composer.declaration.conflict")
+        );
+        let pack = production.pack.unwrap();
+        let AuthoredPayload::DeclarationFacts { members, .. } = &pack.shards[0].payload else {
+            panic!("declaration facts")
+        };
+        let make = members.iter().find(|member| member.name == "make").unwrap();
+        assert!(matches!(
+            make.signature.as_ref().unwrap().returns.as_ref(),
+            Some(TypeRef::Named { .. })
+        ));
+
+        let mut conflicting_artifacts = Vec::new();
+        for (widget_source, include_factory) in [
+            (
+                "<?php namespace Pkg; class Widget { function alpha(): void {} }",
+                true,
+            ),
+            (
+                "<?php namespace Pkg; class Widget { function bravo(): void {} }",
+                false,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source_dir = root.path().join("src");
+            std::fs::create_dir_all(&source_dir).unwrap();
+            std::fs::write(source_dir.join("Widget.php"), widget_source).unwrap();
+            let mut paths = vec![PathBuf::from("src/Widget.php")];
+            if include_factory {
+                std::fs::write(
+                    source_dir.join("Factory.php"),
+                    "<?php namespace Pkg; class Factory { function make(): Widget {} }",
+                )
+                .unwrap();
+                paths.push(PathBuf::from("src/Factory.php"));
+            }
+            let artifact = read_exact_source_set(
+                root.path(),
+                &paths,
+                1_000,
+                32,
+                &ArtifactProducerLimits::default(),
+            )
+            .unwrap();
+            conflicting_artifacts.push(ExactDependencyArtifact::from_exact(
+                DependencyArtifactRole::Declarations,
+                ExternalArtifactKind::ComposerPackageSourceSet,
+                None,
+                artifact,
+            ));
+        }
+        assert_ne!(
+            conflicting_artifacts[0].sha256(),
+            conflicting_artifacts[1].sha256()
+        );
+        let production = PhpDependencyPackAdapter.produce(
+            &dependency,
+            &conflicting_artifacts,
+            &ArtifactProducerLimits::default(),
+            None,
+        );
+        assert_eq!(
+            production.pack.as_ref().unwrap().completeness,
+            Completeness::Partial
+        );
+        assert!(
+            production
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "composer.declaration.conflict")
+        );
+        let pack = production.pack.unwrap();
+        let AuthoredPayload::DeclarationFacts { members, .. } = &pack.shards[0].payload else {
+            panic!("declaration facts")
+        };
+        let make = members.iter().find(|member| member.name == "make").unwrap();
+        assert!(matches!(
+            make.signature.as_ref().unwrap().returns.as_ref(),
+            Some(TypeRef::Named { .. })
+        ));
+    }
+
+    #[test]
+    fn stub_member_identity_survives_linking_and_unknown_types() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(!link_member_types(
+            &HashMap::default(),
+            &mut HashMap::default(),
+            Some(&cancelled),
+        ));
+        let source = "<?php class Factory { function f(A|B $x) {} function f(C|D $x) {} function make(): Foo {} }";
+        let without = produce(&[("factory.php", source)]);
+        let with = produce(&[("factory.php", source), ("foo.php", "<?php class Foo {}")]);
+        let types: HashMap<_, _> = with
+            .types
+            .iter()
+            .map(|fact| (fact.id.clone(), fact.clone()))
+            .collect();
+        let mut members: HashMap<_, _> = without
+            .members
+            .iter()
+            .map(|fact| (fact.id.clone(), fact.clone()))
+            .collect();
+        // More than one linkable member ensures cancellation can interrupt after a rewrite was staged.
+        let make = members
+            .values()
+            .find(|fact| fact.name == "make")
+            .unwrap()
+            .clone();
+        for index in 0..8 {
+            let mut copy = make.clone();
+            copy.id = format!("copy{index}");
+            members.insert(copy.id.clone(), copy);
+        }
+        let type_count = types
+            .values()
+            .filter(|fact| {
+                fact.type_kind != brokk_bifrost_analysis::analyzer::semantic_model::TypeKind::Module
+            })
+            .count();
+        let mut checks = 0;
+        assert!(!link_member_types_while(&types, &mut members, || {
+            checks += 1;
+            checks < type_count + without.members.len() + 8 + 2
+        }));
+        assert!(
+            members
+                .values()
+                .filter(|fact| fact.name == "make")
+                .all(|fact| matches!(
+                    fact.signature.as_ref().unwrap().returns,
+                    Some(TypeRef::Named { .. })
+                ))
+        );
+        let tree = stub_tree(&[("factory.php", source)]);
+        let production = PhpDeclarationStubPackProducer.produce_loaded_source_set(
+            &stub_request(),
+            &ArtifactProducerLimits::default(),
+            Some(&cancelled),
+            &tree.artifact,
+            &tree.stubs,
+        );
+        assert_ne!(production.completeness, Completeness::Complete);
+        assert!(
+            production
+                .diagnostics
+                .iter()
+                .any(|d| d.code.contains("cancelled"))
+        );
+        let fs = with
+            .members
+            .iter()
+            .filter(|m| m.name == "f")
+            .collect::<Vec<_>>();
+        assert_eq!(fs.len(), 2);
+        assert_ne!(fs[0].id, fs[1].id);
+        assert!(
+            fs.iter()
+                .all(|m| m.signature.as_ref().unwrap().parameters[0].r#type == TypeRef::Unknown)
+        );
+        let before = without.members.iter().find(|m| m.name == "make").unwrap();
+        let after = with.members.iter().find(|m| m.name == "make").unwrap();
+        assert_eq!(before.id, after.id);
+        assert!(matches!(
+            after.signature.as_ref().unwrap().returns,
+            Some(TypeRef::Declared { .. })
+        ));
     }
 
     const PDO_STUB: &str = r#"<?php

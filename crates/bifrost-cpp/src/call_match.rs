@@ -602,6 +602,10 @@ pub fn cpp_signature_ref_qualifier(signature: &str) -> Option<CppRefQualifier> {
 
 fn cpp_parameter_name_token(token: &str) -> bool {
     let token = token.trim_start_matches('*').trim_start_matches('&').trim();
+    // Stays ASCII on purpose: text alone cannot tell an unnamed parameter's
+    // type (`const T`) from a parameter name, so widening this guess to
+    // Unicode would strip Unicode type names. The fix is declarator syntax
+    // (#18621).
     token
         .chars()
         .next()

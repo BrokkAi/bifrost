@@ -2,17 +2,17 @@ use crate::analyzer::go::GoAdapter;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::BindingFragmentId;
+use brokk_bifrost_resolution::resolution::model::BindingFragmentId;
 
-use brokk_bifrost_analysis::analyzer::resolution::batch::CandidatePathIdentity;
+use brokk_bifrost_resolution::resolution::batch::CandidatePathIdentity;
 
-use brokk_bifrost_analysis::analyzer::resolution::selected_context::CatalogRootImportAnchors;
+use brokk_bifrost_resolution::resolution::selected_context::CatalogRootImportAnchors;
 
-use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedRootPathHalf;
+use brokk_bifrost_resolution::resolution::selected_context::SelectedRootPathHalf;
 
-use brokk_bifrost_analysis::analyzer::resolution::selected_context::classify_selected_root_path_half;
+use brokk_bifrost_resolution::resolution::selected_context::classify_selected_root_path_half;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::lower_for_test;
+use brokk_bifrost_resolution::resolution::fact_lowering::lower_for_test;
 
 use brokk_bifrost_core::analyzer::model::Language;
 
@@ -29,7 +29,7 @@ func use(local Local) { _ = pkg.Member; pkg.Call(); _ = local.Member }
 "#;
     // Parsing needs a logical absolute source identity, not an on-disk project.
     let file = ProjectFile::new(std::env::temp_dir(), "qualifier.go");
-    let adapter = GoAdapter;
+    let adapter = GoAdapter::default();
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&adapter.parser_language_for_file(&file))
@@ -107,19 +107,19 @@ func use(local Local) { _ = pkg.Member; pkg.Call(); _ = local.Member }
 
 #[test]
 fn parsed_go_local_type_activation_preserves_outer_and_recursive_bindings() {
-    use brokk_bifrost_analysis::analyzer::resolution::batch::BatchResolutionEngine;
+    use brokk_bifrost_resolution::resolution::batch::BatchResolutionEngine;
 
-    use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweredSemanticRole;
+    use brokk_bifrost_resolution::resolution::fact_lowering::LoweredSemanticRole;
 
-    use brokk_bifrost_analysis::analyzer::resolution::engine::PreloadedFragmentSource;
+    use brokk_bifrost_resolution::resolution::engine::PreloadedFragmentSource;
 
-    use brokk_bifrost_analysis::analyzer::resolution::engine::ResolutionQuery;
+    use brokk_bifrost_resolution::resolution::engine::ResolutionQuery;
 
-    use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::lower_lexical_for_test;
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionIdentifierRole;
+    use brokk_bifrost_resolution::resolution::fact_lowering::lower_lexical_for_test;
     let source = "package p\ntype T struct{}\nfunc use() { var before *T; type T struct { Next *T }; var after *T }\n";
     let file = ProjectFile::new(std::env::temp_dir(), "type_activation.go");
-    let adapter = GoAdapter;
+    let adapter = GoAdapter::default();
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&adapter.parser_language_for_file(&file))
@@ -181,7 +181,7 @@ fn parse_go_spelling_facts(
     source: &str,
 ) -> brokk_bifrost_core::analyzer::resolution_facts::FileResolutionFacts {
     let file = ProjectFile::new(std::env::temp_dir(), "spelling.go");
-    let adapter = GoAdapter;
+    let adapter = GoAdapter::default();
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&adapter.parser_language_for_file(&file))
@@ -192,14 +192,14 @@ fn parse_go_spelling_facts(
 
 #[test]
 fn parsed_go_spelling_union_respects_scope_activation_and_wrong_namespace_blockers() {
-    use brokk_bifrost_analysis::analyzer::resolution::batch::BatchResolutionEngine;
+    use brokk_bifrost_resolution::resolution::batch::BatchResolutionEngine;
 
-    use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweredSemanticRole;
+    use brokk_bifrost_resolution::resolution::fact_lowering::LoweredSemanticRole;
 
-    use brokk_bifrost_analysis::analyzer::resolution::engine::PreloadedFragmentSource;
+    use brokk_bifrost_resolution::resolution::engine::PreloadedFragmentSource;
 
-    use brokk_bifrost_analysis::analyzer::resolution::engine::ResolutionQuery;
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionIdentifierRole;
+    use brokk_bifrost_resolution::resolution::engine::ResolutionQuery;
     let facts = parse_go_spelling_facts(
         r#"package p
         type Outer struct{}
@@ -281,14 +281,14 @@ fn parsed_go_spelling_union_respects_scope_activation_and_wrong_namespace_blocke
 
 #[test]
 fn parsed_go_aliases_forward_target_identity_without_nominal_alias_types() {
-    use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweredSemanticRole;
+    use brokk_bifrost_resolution::resolution::fact_lowering::LoweredSemanticRole;
 
-    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::PreloadedFactResolutionService;
+    use brokk_bifrost_resolution::resolution::fact_resolution::PreloadedFactResolutionService;
 
-    use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionSlotValue;
     use brokk_bifrost_core::analyzer::resolution_facts::{
         ResolutionIdentifierRole, ResolutionNamespace,
     };
+    use brokk_bifrost_resolution::resolution::model::ResolutionSlotValue;
     let facts = parse_go_spelling_facts(
         r#"package p
         type Original struct { Member int }

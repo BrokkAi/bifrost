@@ -67,6 +67,7 @@ pub(super) fn callable_signature_expansions_for_declaration(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut EnvironmentTraversalCache,
     declaration: &DeclarationValue,
+    python_receiver_demand: PythonReceiverDemand,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
@@ -78,13 +79,21 @@ pub(super) fn callable_signature_expansions_for_declaration(
     crate::analyzer::record_position_read(analyzer, declaration.unit.source());
     let declaration_site_id = declaration.site_id();
     let special_method_context = python_special_method_context(analyzer, declaration);
-    let python_receiver = super::python_method_receiver::receiver_evidence(
-        analyzer,
-        environment_cache,
-        declaration,
-        cancellation,
-        diagnostics,
-    );
+    let python_receiver = match python_receiver_demand {
+        PythonReceiverDemand::None => {
+            super::python_method_receiver::PythonMethodReceiverEvidence::default()
+        }
+        PythonReceiverDemand::SyntaxOnly | PythonReceiverDemand::Full => {
+            super::python_method_receiver::receiver_evidence(
+                analyzer,
+                environment_cache,
+                declaration,
+                python_receiver_demand == PythonReceiverDemand::Full,
+                cancellation,
+                diagnostics,
+            )
+        }
+    };
     let entries = analyzer.signature_metadata(&declaration.unit);
     callable_signature_reports(&declaration_site_id, &declaration.unit, &entries)
         .into_iter()

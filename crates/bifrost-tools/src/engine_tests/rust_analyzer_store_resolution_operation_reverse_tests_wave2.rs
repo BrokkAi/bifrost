@@ -12,23 +12,23 @@ mod rust_departing_wave2_root_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::ResolutionLocalKey;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustBindingDefinitionUnitsOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustBindingDefinitionUnitsOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustContextOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustContextOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustDefinitionProjection;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustDefinitionProjection;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustDefinitionSemanticMapOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustDefinitionSemanticMapOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::take_selected_mount_table_visits_for_test;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::take_selected_mount_table_visits_for_test;
     use brokk_bifrost_test_macros::hardwon;
     #[test]
     #[expect(
@@ -83,7 +83,7 @@ mod rust_departing_wave2_root_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn selected_macro_inputs_hit_with_the_fill_rows() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_path_key;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_path_key;
         let mut fixture = RustRootResolutionOperationFixture::new_with_scale_sources(
             4,
             0,
@@ -112,6 +112,7 @@ pub fn caller(t: &Tensor) {
         // What a fill reads: the blob's sealed rows, through the same reader.
         let sealed = capsule
             .macro_rows()
+            .unwrap()
             .input_rows(
                 operation.ready.inventory.connection(),
                 capsule.blob_id(),
@@ -155,8 +156,8 @@ pub fn caller() -> u8 { helper() }
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn selected_rust_import_provenance_hits_with_the_fill_rows() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_access::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperation;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_access::{
             build_rust_import_provenance_rows_for_test,
             clear_selected_rust_import_provenance_for_test,
             selected_rust_import_provenance_probe_for_test,
@@ -273,11 +274,11 @@ pub fn caller() -> u8 { helper() }
     fn selected_definition_hydration_vm_work_is_bounded_by_requested_keys() {
         use brokk_bifrost_core::analyzer::model::CodeUnitType;
 
-        use brokk_bifrost_analysis::analyzer::store::selected_definition::SELECTED_DEFINITION_UNITS_SQL;
+        use brokk_bifrost_store::analyzer::store::selected_definition::SELECTED_DEFINITION_UNITS_SQL;
 
-        use brokk_bifrost_analysis::analyzer::store::selected_definition::SelectedDefinitionUnitReadOutcome;
+        use brokk_bifrost_store::analyzer::store::selected_definition::SelectedDefinitionUnitReadOutcome;
 
-        use brokk_bifrost_analysis::analyzer::store::selected_definition::take_selected_definition_unit_sql_work;
+        use brokk_bifrost_store::analyzer::store::selected_definition::take_selected_definition_unit_sql_work;
 
         let mut old_workspace_growth = Vec::new();
         for sampled_statistics in [false, true] {
@@ -385,7 +386,7 @@ pub fn caller() -> u8 { helper() }
                 };
                 assert_eq!(repeated, rows);
                 assert_eq!(take_selected_definition_unit_sql_work(), (0, 0));
-                use brokk_bifrost_analysis::analyzer::store::selected_definition::{
+                use brokk_bifrost_store::analyzer::store::selected_definition::{
                     SelectedLexicalDefinitionReadOutcome,
                     take_selected_lexical_definition_sql_executions,
                 };

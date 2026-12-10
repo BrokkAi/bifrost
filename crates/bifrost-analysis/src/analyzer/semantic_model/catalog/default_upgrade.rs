@@ -527,6 +527,17 @@ thread_local! {
     static BEFORE_SNAPSHOT_OBJECTS: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(super) fn snapshot_for_private_activation(
+    source: &Path,
+    target: &Path,
+) -> Result<(), CatalogError> {
+    let source = storage::open_read_only_root(source)?;
+    snapshot(&source, target, &mut Vec::new()).map_err(|failure| match failure {
+        SnapshotFailure::Unusable(error) => error,
+        SnapshotFailure::Environment { error, .. } => *error,
+    })
+}
+
 fn snapshot(
     source: &Path,
     target: &Path,
@@ -704,7 +715,11 @@ fn discard_rebuildable_state(connection: &Connection) -> Result<(), CatalogError
     // Generated packs with no durable source, pin or activation can be
     // collected by the old process despite our WAL snapshot. They are caches.
     let mut protected = vec!["EXISTS(SELECT 1 FROM catalog_sources s WHERE s.manifest_digest=catalog_packs.manifest_digest AND s.source_kind <> 'generated')".to_owned()];
-    for table in ["catalog_pins", "catalog_activations"] {
+    for table in [
+        "catalog_pins",
+        "catalog_activations",
+        "catalog_activation_prepared",
+    ] {
         if names.iter().any(|name| name == table) {
             protected.push(format!(
                 "EXISTS(SELECT 1 FROM {} p WHERE p.manifest_digest=catalog_packs.manifest_digest)",
@@ -948,6 +963,41 @@ mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
 
+    #[test]
+    fn private_snapshot_keeps_verified_operator_content_isolated() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("operator");
+        let options = CatalogOptions::default();
+        let operator =
+            SemanticPackCatalog::open(&root, CatalogOpenMode::ReadWrite, options.clone()).unwrap();
+        let pack = super::super::go_extraction_support_22::callable_pack();
+        operator
+            .install(
+                &pack,
+                &DurablePackSource {
+                    kind: DurablePackSourceKind::Installed,
+                    source_id: "offline-custom-pack".into(),
+                },
+            )
+            .unwrap();
+
+        let private = SemanticPackCatalog::open_private_snapshot(&root, options).unwrap();
+        assert_ne!(private.root(), operator.root());
+        assert!(private.is_writable());
+        let private_db = raw_open(private.root(), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        let pack_count = |connection: &Connection| {
+            connection
+                .query_row("SELECT count(*) FROM catalog_packs", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(pack_count(&private_db), 1);
+        private_db.execute("DELETE FROM catalog_packs", []).unwrap();
+        let operator_db = raw_open(operator.root(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(pack_count(&operator_db), 1);
+    }
+
     fn seed(parent: &Path) -> PathBuf {
         let root = parent.join("semantic-pack-catalog.v29");
         let catalog =
@@ -975,6 +1025,41 @@ mod tests {
         drop(db);
         root
     }
+    #[test]
+    #[hardwon("#15021: catalog upgrade discarded packs retained by expired preparations")]
+    fn upgrade_keeps_prepared_and_publication_rows() {
+        let parent = tempfile::tempdir().unwrap();
+        let source = seed(parent.path());
+        let catalog = SemanticPackCatalog::open(
+            &source,
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let connection = catalog.connection.lock().unwrap();
+        connection
+            .execute("UPDATE catalog_sources SET source_kind='generated'", [])
+            .unwrap();
+        connection.execute("INSERT INTO catalog_activation_prepared(scope_id, attempt_id, manifest_digest, source_kind, source_id, expires_at) SELECT 'scope', zeroblob(16), manifest_digest, 'generated', source_id, 0 FROM catalog_sources", []).unwrap();
+        connection
+            .execute(
+                "INSERT INTO catalog_activation_publication VALUES('scope', zeroblob(16), 1, ?1)",
+                ["a".repeat(64)],
+            )
+            .unwrap();
+        discard_rebuildable_state(&connection).unwrap();
+        let counts: (i64,i64,i64) = connection.query_row("SELECT (SELECT count(*) FROM catalog_packs), (SELECT count(*) FROM catalog_activation_prepared), (SELECT count(*) FROM catalog_activation_publication)", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(counts, (1, 1, 1));
+        connection.execute("INSERT INTO catalog_activations SELECT 'scope', ?1, manifest_digest, 'generated', source_id, 1 FROM catalog_sources", ["a".repeat(64)]).unwrap();
+        drop(connection);
+        drop(catalog);
+        let target = parent.path().join("semantic-pack-catalog.v30");
+        let upgraded = open(&target, 30, CatalogOptions::default()).unwrap();
+        let conn = upgraded.connection.lock().unwrap();
+        let counts: (i64,i64,i64,i64) = conn.query_row("SELECT (SELECT count(*) FROM catalog_packs), (SELECT count(*) FROM catalog_activation_prepared), (SELECT count(*) FROM catalog_activations), (SELECT count(*) FROM catalog_activation_publication)", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(counts, (1, 1, 1, 1));
+    }
+
     #[test]
     #[hardwon("#12422: a populated schema upgrade can leave dependent semantic rows dangling")]
     fn populated_upgrade_and_import_keep_dependent_rows_consistent() {

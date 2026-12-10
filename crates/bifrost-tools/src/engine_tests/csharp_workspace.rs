@@ -1,11 +1,8 @@
 #[cfg(test)]
 mod csharp_extraction_tests {
-    use brokk_bifrost_analysis::analyzer::{
-        AnalyzerConfig, Language, OverlayProject, Project, WorkspaceAnalyzer,
-    };
+    use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language, WorkspaceAnalyzer};
     use brokk_bifrost_analysis::inline_project::InlineTestProject;
     use std::collections::BTreeSet;
-    use std::sync::Arc;
 
     #[brokk_bifrost_test_macros::hardwon(
         "#6729: C# membership-scoped scans queried through a cloned analyzer whose request caches reset on every nested scope"
@@ -14,10 +11,10 @@ mod csharp_extraction_tests {
     fn csharp_warm_usage_scan_reuses_request_reads_across_membership_scopes() {
         // This regression now runs on the pooled store.
         use crate::searchtools::{ScanUsagesByReferenceParams, scan_usages_by_reference};
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
-            begin_production_selected_sql_trace, finish_production_selected_sql_trace,
-        };
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
+            begin_production_general_sql_trace, finish_production_general_sql_trace,
+        };
 
         let fixture = InlineTestProject::new()
             .file("Base.cs", "namespace Example; public class Base { public virtual int Run() { return 1; } }")
@@ -46,10 +43,12 @@ mod csharp_extraction_tests {
         let warm = scan();
         assert_eq!(warm.summary.found, 1, "{warm:#?}");
         assert!(warm.results[0].total_hits.unwrap() > 0, "{warm:#?}");
-        let store = workspace.store().unwrap();
-        begin_production_selected_sql_trace(store);
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let _trace_scope = begin_production_general_sql_trace(store);
         let measured = scan();
-        let cost = finish_production_selected_sql_trace(store);
+        let cost = finish_production_general_sql_trace(store);
         assert_eq!(
             serde_json::to_value(&warm).unwrap(),
             serde_json::to_value(&measured).unwrap()
@@ -97,16 +96,26 @@ mod csharp_extraction_tests {
         let rust_file = fixture.file("src/lib.rs");
         let scheduled_source =
             "pub trait Scheduled {}\npub struct Worker;\nimpl Scheduled for Worker {}\n";
-        let live_project = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(live_project.set(rust_file.abs_path(), scheduled_source.to_owned()));
+        rust_file
+            .write(scheduled_source)
+            .expect("write scheduled Rust source");
         let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
-            Arc::clone(&live_project) as Arc<dyn Project>,
+            fixture.project_dyn(),
             AnalyzerConfig::default(),
         )
         .expect("mixed ephemeral workspace should build");
         assert!(!workspace.query_indexes_warm());
 
-        let frozen_project: Arc<dyn Project> = Arc::new(live_project.snapshot());
+        let frozen_project = super::super::declaration_candidates::image_project_at(
+            fixture.root(),
+            &[
+                ("src/lib.rs", scheduled_source),
+                ("src/JavaWorker.java", "class JavaWorker {}\n"),
+                ("src/KotlinWorker.kt", "class KotlinWorker\n"),
+                ("src/ScalaWorker.scala", "class ScalaWorker\n"),
+                ("src/CSharpWorker.cs", "class CSharpWorker {}\n"),
+            ],
+        );
         let warm_snapshot = workspace.clone_for_index_warm(frozen_project);
         assert!(!warm_snapshot.query_indexes_warm());
         warm_snapshot.warm_query_indexes();
@@ -116,10 +125,9 @@ mod csharp_extraction_tests {
             "warming the frozen clone must publish into every live generation-owned cell"
         );
 
-        assert!(live_project.set(
-            rust_file.abs_path(),
-            "pub trait Later {}\npub struct Worker;\nimpl Later for Worker {}\n".to_owned(),
-        ));
+        rust_file
+            .write("pub trait Later {}\npub struct Worker;\nimpl Later for Worker {}\n")
+            .expect("write later Rust source");
         assert_eq!(
             warm_snapshot
                 .analyzer()

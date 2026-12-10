@@ -88,11 +88,6 @@ fn csharp_case_increment(node: Node<'_>, _source: &str) -> u32 {
     count
 }
 
-pub fn csharp_extract_call_receiver(reference: &str) -> Option<String> {
-    brokk_bifrost_core::analyzer::common::extract_call_reference_parts(reference, &["."])
-        .map(|(receiver, _)| receiver.to_string())
-}
-
 /// The `short_name` spellings a dotted C# path can have been stored under, one
 /// per length of its leading type-nesting run.
 ///
@@ -138,7 +133,7 @@ pub fn csharp_nested_owner_short_name_candidates(normalized: &str) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::{
-        csharp_case_increment, csharp_extract_call_receiver, csharp_is_irrefutable_pattern,
+        csharp_case_increment, csharp_is_irrefutable_pattern,
         csharp_nested_owner_short_name_candidates,
     };
     use tree_sitter::{Parser, Tree};
@@ -304,14 +299,5 @@ class C {
                 .collect::<Vec<_>>()
         );
         assert_eq!(csharp_case_increment(expression, source), 0);
-    }
-
-    #[test]
-    fn call_receiver_extraction_handles_member_and_bare_invocations() {
-        assert_eq!(
-            csharp_extract_call_receiver("value.Member()"),
-            Some("value".into())
-        );
-        assert_eq!(csharp_extract_call_receiver("Member()"), None);
     }
 }

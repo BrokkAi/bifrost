@@ -4,14 +4,40 @@ use crate::definition::{
     TaintGuardBarrierSpec, TaintGuardOperand, TaintGuardPredicate, TaintGuardRelation,
 };
 use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::{
-    CompiledGuardBinding, CompiledGuardBindings, GuardBindingCandidate, GuardBindingDecline,
-    GuardBindingProof, GuardBindingReason, GuardInteriorMutability, GuardRemovals,
-    GuardStorageExclusivity,
+    CompiledGuardBinding, CompiledGuardBindings, GuardBinding, GuardBindingCandidate,
+    GuardBindingDecline, GuardBindingProof, GuardBindingReason, GuardInteriorMutability,
+    GuardRemovals, GuardSliceCallUse, GuardStorageExclusivity,
 };
 use brokk_bifrost_analysis::analyzer::semantic::{
-    BarrierObservation, GuardFact, GuardPredicate, IntegerComparison, ReceiverMode,
-    SemanticRequest, SemanticValueKind,
+    BarrierObservation, CallSiteId, GapKey, GuardFact, GuardPredicate, IntegerComparison,
+    SemanticRequest, SemanticValueKind, ValueTypeBarrierContext,
 };
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
+use brokk_bifrost_analysis::analyzer::semantic_model::{
+    CompiledProcedureSummary, CompiledSummaryExitKind, CompiledSummaryInput, CompiledSummaryOutput,
+    CompiledSummaryValuePreservation, CompiledSummaryValueTransferKind,
+    CompiledSummaryValueTransferOperation, Completeness, MemberFact, RustSelfForm,
+    SemanticModelCallApplication, SemanticModelCallableKey, SemanticModelOverlay,
+    SemanticModelSymbol, TypeRef, selected_model_callable,
+};
+
+fn select_member_declaration(
+    active: &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels,
+    symbol: &SemanticModelSymbol,
+) -> Option<Arc<MemberFact>> {
+    if symbol.provenance.ambiguous {
+        return None;
+    }
+    let mut records = active.all_member_records_with_id(&symbol.id);
+    if let Some(open) = records.open_for_language(&symbol.language) {
+        let _cause = SemanticModelOverlay::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelMemberDeclaration);
+        return None;
+    }
+    records
+        .rows
+        .find(|record| record.shard.manifest.semantic_sha256 == symbol.provenance.pack_digest)
+        .map(|record| record.into_record())
+}
 
 fn comparison_operands(
     guard: &GuardFact,
@@ -85,31 +111,531 @@ fn operational_or(
     }
 }
 
+/// Extract a typed operational stop from a [`SemanticOutcome`] or its enclosing
+/// [`SemanticRequest`] so cancellation and budget exhaustion (including
+/// conversion-oracle budget stops) are never erased into content declines (#12805).
+pub(super) fn outcome_operational_reason<T>(
+    outcome: &brokk_bifrost_analysis::analyzer::semantic::SemanticOutcome<T>,
+    request: &brokk_bifrost_analysis::analyzer::semantic::SemanticRequest<'_>,
+) -> Option<GuardBindingReason> {
+    use brokk_bifrost_analysis::analyzer::semantic::SemanticOutcome;
+    match outcome {
+        SemanticOutcome::Cancelled { .. } => Some(GuardBindingReason::Cancelled),
+        SemanticOutcome::ExceededBudget { .. } => Some(GuardBindingReason::BudgetExceeded),
+        _ if request.cancellation.is_cancelled() => Some(GuardBindingReason::Cancelled),
+        _ if request.stop_observed() => Some(GuardBindingReason::BudgetExceeded),
+        _ => None,
+    }
+}
+
+/// Result of checking a procedure snapshot for gap discharge evidence
+/// admissible to owned-carrier guard proofs (#12805): `Values` gaps plus the
+/// selected pattern certificate's opaque payload gap (#17795).
+pub(crate) struct AdmittedValueGapDischarges {
+    pub(crate) discharged: HashSet<GapKey>,
+    #[cfg(test)]
+    pub(crate) snapshot_complete: bool,
+}
+
+/// Canonical shared snapshot-status admission helper.
+///
+/// Cancelled, budget-exceeded, truncated (`CandidateCoverage::Truncated`),
+/// lowering-budget-limited, or pattern-delta-limited snapshots yield an empty
+/// set so callers never admit uncertified discharges or cache non-final
+/// decisions. Structurally open snapshots (e.g. `Unknown` with `Open` coverage
+/// from unrelated method-call `CallSite` gaps) still carry complete,
+/// receipt-attested `Values`-gap discharges and the selected pattern
+/// certificate's atomically paired opaque payload gap; the shared guard proof
+/// independently verifies every remaining gap.
+pub(crate) fn admit_complete_snapshot_value_gap_discharges(
+    procedure: &ProcedureHandle,
+    snapshot: Option<&brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot>,
+    status: SemanticInputStatus,
+) -> AdmittedValueGapDischarges {
+    if matches!(
+        status,
+        SemanticInputStatus::Cancelled | SemanticInputStatus::ExceededBudget { .. }
+    ) {
+        return AdmittedValueGapDischarges {
+            discharged: HashSet::new(),
+            #[cfg(test)]
+            snapshot_complete: false,
+        };
+    }
+    let Some(snapshot) = snapshot else {
+        return AdmittedValueGapDischarges {
+            discharged: HashSet::new(),
+            #[cfg(test)]
+            snapshot_complete: false,
+        };
+    };
+    if brokk_bifrost_flow_lib::composition::snapshot_is_budget_limited(procedure, Some(snapshot))
+        || !snapshot.pattern_delta().limitations.is_empty()
+    {
+        return AdmittedValueGapDischarges {
+            discharged: HashSet::new(),
+            #[cfg(test)]
+            snapshot_complete: false,
+        };
+    }
+    let pattern_payload_gaps =
+        brokk_bifrost_analysis::analyzer::semantic::pattern_payload_gaps(procedure)
+            .collect::<HashSet<_>>();
+    let discharged = procedure
+        .semantics()
+        .logical_gaps()
+        .filter(|gap| {
+            (gap.base.capability
+                == brokk_bifrost_analysis::analyzer::semantic::SemanticCapability::Values
+                || pattern_payload_gaps.contains(&gap.base.id))
+                && snapshot.gap_is_discharged(gap.key())
+        })
+        .map(|gap| gap.key())
+        .collect();
+    AdmittedValueGapDischarges {
+        discharged,
+        #[cfg(test)]
+        snapshot_complete: status == SemanticInputStatus::Complete,
+    }
+}
+
+/// Canonical check for an external dispatch boundary that both
+/// `dispatch_targets_are_complete` and `resolve_external_boundary` accept.
+fn supported_external_boundary(
+    boundary: &brokk_bifrost_analysis::analyzer::semantic::DispatchBoundary,
+) -> Option<&brokk_bifrost_analysis::analyzer::semantic::UnmaterializedExternalTarget> {
+    if !matches!(boundary.proof, ProofStatus::Proven) {
+        return None;
+    }
+    boundary
+        .unmaterialized_external_target()
+        .filter(|target| target.admits_authored_summary() && !target.unadmitted_receiver_deref)
+}
+
+fn dispatch_targets_are_complete(
+    dispatch: &brokk_bifrost_analysis::analyzer::semantic::DispatchResult,
+) -> bool {
+    if dispatch.coverage() != CandidateCoverage::Exhaustive {
+        return false;
+    }
+    if dispatch.candidates().is_empty() && dispatch.boundaries().is_empty() {
+        return false;
+    }
+    let candidates_ok = dispatch.candidates().iter().all(|candidate| {
+        matches!(candidate.proof(), ProofStatus::Proven)
+            && candidate.completeness() == &EvidenceCompleteness::Complete
+    });
+    let boundaries_ok = dispatch
+        .boundaries()
+        .iter()
+        .all(|boundary| supported_external_boundary(boundary).is_some());
+    candidates_ok && boundaries_ok
+}
+
+fn summary_has_no_hidden_effects(summary: &CompiledProcedureSummary) -> bool {
+    summary.completeness == Completeness::Complete
+        && summary.locations.is_empty()
+        && summary.transfer_partitions.is_empty()
+        && summary.returned_callables.is_empty()
+        && summary.declared_effects.is_empty()
+        && summary.subject_effects.is_empty()
+        && summary.lifecycle_coverage.is_empty()
+        && summary
+            .preconditions
+            .as_ref()
+            .is_none_or(|conditions| conditions.is_empty())
+        && summary.result_contracts.is_empty()
+        && summary.result_use_obligations.is_empty()
+        && summary.conditional_result_refinements.is_empty()
+        && summary.conditional_indirect_writes.is_empty()
+        && summary.normal_return_refinements.is_empty()
+        && summary.normal_return_type_refinements.is_empty()
+        && summary.class_decorator_identity.is_none()
+        && summary.ordinary_heap_unchanged
+        && summary.no_concurrency_effects
+        && summary.concurrency_effects.is_empty()
+        && summary.effects.is_empty()
+}
+
+/// Certify that an external call cannot publish a mutated copy of its guarded
+/// operand through modeled heap, capture, receiver, parameter, indirect-write,
+/// or exceptional-return effects (#12805).
+fn summary_rules_out_effect_escape(summary: &CompiledProcedureSummary) -> bool {
+    summary_has_no_hidden_effects(summary)
+        && summary.transfers.iter().all(|transfer| {
+            transfer.exit_kind == CompiledSummaryExitKind::Normal
+                && matches!(
+                    transfer.output,
+                    CompiledSummaryOutput::NormalReturn { .. }
+                        | CompiledSummaryOutput::IndexedNormalReturn { .. }
+                )
+        })
+}
+
+fn summary_has_pure_identity_transfer(
+    summary: &CompiledProcedureSummary,
+    expected_input: &CompiledSummaryInput,
+) -> bool {
+    if !summary_has_no_hidden_effects(summary)
+        || summary.normal_continuation_absent
+        || !summary.normal_result_count.is_none_or(|count| count == 1)
+    {
+        return false;
+    }
+    // Every transfer in the summary (including any exceptional-exit transfer)
+    // must be a normal-exit identity transfer of `expected_input` onto
+    // `NormalReturn`: a competing normal-return transfer or any
+    // `ExceptionalReturn` output could observe or carry a different value.
+    let mut saw_identity = false;
+    for transfer in &summary.transfers {
+        let is_exact_identity = transfer.exit_kind == CompiledSummaryExitKind::Normal
+            && &transfer.input == expected_input
+            && matches!(
+                transfer.output,
+                CompiledSummaryOutput::NormalReturn { path: None }
+            )
+            && transfer.value_transfer.as_ref().is_some_and(|vt| {
+                matches!(vt.operation, CompiledSummaryValueTransferOperation::None {})
+                    && matches!(
+                        vt.kind,
+                        CompiledSummaryValueTransferKind::Copy {}
+                            | CompiledSummaryValueTransferKind::Conversion {
+                                preservation: CompiledSummaryValuePreservation::Identity,
+                            }
+                    )
+            });
+        if !is_exact_identity {
+            return false;
+        }
+        saw_identity = true;
+    }
+    saw_identity
+}
+
+/// Certify that a non-terminal external owned-value conversion (such as
+/// `PathBuf::from(s: String) -> PathBuf`) returns an exclusive, interior-
+/// immutable carrier rather than wrapping the guarded value in shared or
+/// interior-mutable storage (`Rc<String>`, `RefCell<String>`, raw pointer, or
+/// opaque reference).
+fn certify_external_owned_return(
+    signature: Option<&brokk_bifrost_analysis::analyzer::semantic_model::Signature>,
+    context: &dyn ValueTypeBarrierContext,
+    request: &mut SemanticRequest<'_>,
+) -> Result<(), GuardBindingReason> {
+    let Some(ret_ty) = signature.and_then(|sig| sig.returns.as_ref()) else {
+        return Err(GuardBindingReason::UnknownBorrow);
+    };
+    match ret_ty {
+        TypeRef::Pointer { .. } => Err(GuardBindingReason::RawAlias),
+        TypeRef::ByRef { .. } | TypeRef::TypeParameter { .. } => {
+            Err(GuardBindingReason::UnknownBorrow)
+        }
+        other => {
+            match context.guard_type_ref_storage_exclusivity(other, request) {
+                GuardStorageExclusivity::Exclusive => {}
+                GuardStorageExclusivity::NotExclusive => {
+                    return Err(operational_or(
+                        request,
+                        GuardBindingReason::StorageNotExclusive,
+                    ));
+                }
+                GuardStorageExclusivity::Unknown => {
+                    return Err(operational_or(request, GuardBindingReason::UnknownBorrow));
+                }
+            }
+            match context.guard_type_ref_interior_mutability(other, request) {
+                GuardInteriorMutability::Absent => Ok(()),
+                GuardInteriorMutability::Present => Err(operational_or(
+                    request,
+                    GuardBindingReason::InteriorMutabilityPresent,
+                )),
+                GuardInteriorMutability::Unknown => Err(operational_or(
+                    request,
+                    GuardBindingReason::InteriorMutabilityUnknown,
+                )),
+            }
+        }
+    }
+}
+
+/// Certify that a non-terminal external shared-receiver / shared-argument
+/// identity call returns an exclusive, interior-immutable owned value.
+///
+/// Rust model signatures encode both `&T` and `&mut T` as `TypeRef::ByRef`
+/// without carrying borrow mutability. Therefore `TypeRef::ByRef` is rejected
+/// unless `is_single_hop_view` is true — i.e. the call is the guard's own
+/// single-hop `&self` identity view whose sole normal result is consumed
+/// directly as the receiver of the guard's checked predicate call and has no
+/// other IR use anywhere in the procedure (such as `file_name.as_str().contains("..")`).
+fn certify_external_shared_return(
+    signature: Option<&brokk_bifrost_analysis::analyzer::semantic_model::Signature>,
+    is_single_hop_view: bool,
+    context: &dyn ValueTypeBarrierContext,
+    request: &mut SemanticRequest<'_>,
+) -> Result<(), GuardBindingReason> {
+    let Some(ret_ty) = signature.and_then(|sig| sig.returns.as_ref()) else {
+        return Err(GuardBindingReason::UnknownBorrow);
+    };
+    match ret_ty {
+        TypeRef::Pointer { .. } => Err(GuardBindingReason::RawAlias),
+        TypeRef::TypeParameter { .. } => Err(GuardBindingReason::UnknownBorrow),
+        TypeRef::ByRef { element, .. } => {
+            if !is_single_hop_view {
+                return Err(GuardBindingReason::UnknownBorrow);
+            }
+            match context.guard_type_ref_interior_mutability(element, request) {
+                GuardInteriorMutability::Absent => Ok(()),
+                GuardInteriorMutability::Present => Err(operational_or(
+                    request,
+                    GuardBindingReason::InteriorMutabilityPresent,
+                )),
+                GuardInteriorMutability::Unknown => Err(operational_or(
+                    request,
+                    GuardBindingReason::InteriorMutabilityUnknown,
+                )),
+            }
+        }
+        _ => certify_external_owned_return(signature, context, request),
+    }
+}
+
+/// Certify the unique consumer call of a single-hop shared-borrow view (e.g.,
+/// `str::contains` consuming the temporary `&str` produced by `String::as_str`):
+/// complete external-only dispatch (no workspace callees), zero user-code
+/// implicit conversions, shared receiver (`&self`), and a reviewed summary
+/// ruling out heap writes, concurrency, indirect writes, and exceptional returns.
+#[allow(clippy::too_many_arguments)]
+fn certify_single_hop_view_consumer(
+    workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+    active_semantic_models: Option<
+        &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels,
+    >,
+    active_snapshot: Option<
+        &brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+    >,
+    oracle: &WorkspaceSemanticOracle<'_>,
+    procedure: &ProcedureHandle,
+    consumer_call_id: CallSiteId,
+    request: &mut SemanticRequest<'_>,
+) -> Result<(), GuardBindingReason> {
+    let Some(consumer_handle) = procedure.call_site_handle(consumer_call_id) else {
+        return Err(GuardBindingReason::UnresolvedSelectedCall);
+    };
+    let dispatch = oracle
+        .resolve_call(&consumer_handle, request)
+        .map_err(|_| operational_or(request, GuardBindingReason::MissingCapability))?;
+    if let Some(op) = outcome_operational_reason(&dispatch, request) {
+        return Err(op);
+    }
+    let Some(targets) = dispatch
+        .available_value()
+        .filter(|_| dispatch.is_complete())
+    else {
+        return Err(GuardBindingReason::UnresolvedSelectedCall);
+    };
+    if !dispatch_targets_are_complete(targets)
+        || !targets.candidates().is_empty()
+        || targets.boundaries().is_empty()
+    {
+        return Err(GuardBindingReason::UnknownBorrow);
+    }
+    let conversion = oracle
+        .call_conversion_may_run_user_code(&consumer_handle, &dispatch, request)
+        .map_err(|_| operational_or(request, GuardBindingReason::MissingCapability))?;
+    if let Some(op) = outcome_operational_reason(&conversion, request) {
+        return Err(op);
+    }
+    if !conversion.is_complete() || conversion.available_value().copied() != Some(false) {
+        return Err(GuardBindingReason::MissingCapability);
+    }
+    for boundary in targets.boundaries() {
+        let (member, summary) = resolve_external_boundary(
+            workspace,
+            active_semantic_models,
+            active_snapshot,
+            boundary,
+        )?;
+        if member.self_form != Some(RustSelfForm::Shared)
+            || !summary
+                .as_deref()
+                .is_some_and(summary_rules_out_effect_escape)
+        {
+            return Err(GuardBindingReason::UnknownBorrow);
+        }
+    }
+    Ok(())
+}
+
+/// Shared single-hop certified shared-borrow `Identity` view lookup (e.g.,
+/// `String::as_str`) used by both `prove_guard_candidate` and conditional
+/// sanitizer carrier observation so both sites enforce the exact same contract
+/// and propagate operational stops identically (#12805).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_single_hop_certified_view_receiver(
+    workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+    active_semantic_models: Option<
+        &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels,
+    >,
+    active_snapshot: Option<
+        &brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+    >,
+    oracle: &WorkspaceSemanticOracle<'_>,
+    procedure: &ProcedureHandle,
+    view_call_id: CallSiteId,
+    request: &mut SemanticRequest<'_>,
+) -> Result<Option<ValueId>, GuardBindingReason> {
+    let Some(view_site) = procedure.semantics().call_site(view_call_id) else {
+        return Ok(None);
+    };
+    let Some(receiver) = view_site.receiver else {
+        return Ok(None);
+    };
+    let Some(view_handle) = procedure.call_site_handle(view_call_id) else {
+        return Ok(None);
+    };
+    let dispatch = oracle
+        .resolve_call(&view_handle, request)
+        .map_err(|_| operational_or(request, GuardBindingReason::MissingCapability))?;
+    if let Some(op) = outcome_operational_reason(&dispatch, request) {
+        return Err(op);
+    }
+    let Some(targets) = dispatch
+        .available_value()
+        .filter(|_| dispatch.is_complete())
+    else {
+        return Ok(None);
+    };
+    if !dispatch_targets_are_complete(targets)
+        || !targets.candidates().is_empty()
+        || targets.boundaries().is_empty()
+    {
+        return Ok(None);
+    }
+    let conversion = oracle
+        .call_conversion_may_run_user_code(&view_handle, &dispatch, request)
+        .map_err(|_| operational_or(request, GuardBindingReason::MissingCapability))?;
+    if let Some(op) = outcome_operational_reason(&conversion, request) {
+        return Err(op);
+    }
+    if !conversion.is_complete() || conversion.available_value().copied() != Some(false) {
+        return Ok(None);
+    }
+    for boundary in targets.boundaries() {
+        let Ok((member, Some(summary))) =
+            resolve_external_boundary(workspace, active_semantic_models, active_snapshot, boundary)
+        else {
+            return Ok(None);
+        };
+        if member.self_form != Some(RustSelfForm::Shared)
+            || !brokk_bifrost_analysis::analyzer::semantic_model::is_complete_receiver_identity_summary(
+                &summary,
+            )
+            || !summary_has_pure_identity_transfer(
+                &summary,
+                &CompiledSummaryInput::Receiver { path: None },
+            )
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(receiver))
+}
+
+/// Resolve the owning pack's [`MemberFact`] and optional admitted
+/// [`CompiledProcedureSummary`] for a proven complete external dispatch
+/// boundary.
+fn resolve_external_boundary(
+    workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+    active_semantic_models: Option<
+        &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels,
+    >,
+    active_snapshot: Option<
+        &brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+    >,
+    boundary: &brokk_bifrost_analysis::analyzer::semantic::DispatchBoundary,
+) -> Result<(Arc<MemberFact>, Option<Arc<CompiledProcedureSummary>>), GuardBindingReason> {
+    let Some(target) = supported_external_boundary(boundary) else {
+        return Err(GuardBindingReason::UnresolvedSelectedCall);
+    };
+    let analyzer = workspace.analyzer();
+    let Some(overlay) = analyzer.semantic_model_overlay_read().published() else {
+        return Err(GuardBindingReason::UnresolvedSelectedCall);
+    };
+    let Some(active) = active_semantic_models else {
+        return Err(GuardBindingReason::UnresolvedSelectedCall);
+    };
+    let Some(selected) = selected_model_callable(
+        analyzer,
+        &overlay,
+        SemanticModelCallableKey::new(
+            target.language().language().config_label(),
+            target.owner_fqn(),
+            target.member(),
+            target.has_receiver(),
+            target.arity(),
+        )
+        .with_ruby_member_domain(target.ruby_is_static),
+        target.selected_external_descriptor.as_ref(),
+        &SemanticModelCallApplication::positional(target.arity()),
+    ) else {
+        return Err(GuardBindingReason::UnresolvedSelectedCall);
+    };
+    let Some(symbol) = selected.matched.unique() else {
+        return Err(GuardBindingReason::UnresolvedSelectedCall);
+    };
+    let member = select_member_declaration(active, &symbol)
+        .ok_or(GuardBindingReason::UnresolvedSelectedCall)?;
+    let raw_summary_match = active.procedure_summaries_for_external_target(target);
+    let summary_match = match active_snapshot {
+        Some(snapshot) => snapshot.admit_procedure_summary_match(raw_summary_match),
+        None => brokk_bifrost_analysis::analyzer::semantic_model::endpoint_projections::refuse_unvalidated_summary_match(raw_summary_match),
+    };
+    let summary = match summary_match.disposition {
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelMatchDisposition::Empty => {
+            None
+        }
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelMatchDisposition::Unique => {
+            select_unmaterialized_flow_summary(&summary_match)
+                .ok()
+                .flatten()
+                .map(|activated| Arc::clone(&activated.record))
+        }
+        // Any conflicting or open summary match leaves guard-relevant effects
+        // (heap writes, concurrency, conditional indirect writes, transfers)
+        // ambiguous across competing summaries; fail closed.
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelMatchDisposition::Conflict
+        | brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelMatchDisposition::Open(
+            _,
+        ) => {
+            return Err(GuardBindingReason::UnknownBorrow);
+        }
+    };
+    Ok((member, summary))
+}
+
 impl TaintPolicyCompiler<'_> {
     /// The exact call target must be statically selected. A name-only selector
     /// is nomination, including CodeQL's intentionally broad `contains` rule.
-    fn guard_call_resolves(&mut self, call: &CallSiteHandle) -> Result<(), GuardBindingReason> {
-        let oracle = WorkspaceSemanticOracle::with_dispatch_hints(
+    pub(super) fn guard_call_resolves(
+        &mut self,
+        call: &CallSiteHandle,
+    ) -> Result<(), GuardBindingReason> {
+        let oracle = WorkspaceSemanticOracle::with_semantic_model_input_and_dispatch_hints(
             self.selectors.workspace(),
-            self.active_semantic_model_snapshot.clone(),
+            self.semantic_model_input.clone(),
             DispatchHints::empty(),
         );
         let mut request = self.selectors.semantic_request();
         let dispatch = oracle
             .resolve_call(call, &mut request)
             .map_err(|_| operational_or(&request, GuardBindingReason::MissingCapability))?;
-        if request.cancellation.is_cancelled() {
-            return Err(GuardBindingReason::Cancelled);
+        if let Some(op) = outcome_operational_reason(&dispatch, &request) {
+            return Err(op);
         }
         if !dispatch.is_complete()
-            || !dispatch.available_value().is_some_and(|dispatch| {
-                dispatch.coverage() == CandidateCoverage::Exhaustive
-                    && !dispatch.candidates().is_empty()
-                    && dispatch.candidates().iter().all(|candidate| {
-                        matches!(candidate.proof(), ProofStatus::Proven)
-                            && candidate.completeness() == &EvidenceCompleteness::Complete
-                    })
-            })
+            || !dispatch
+                .available_value()
+                .is_some_and(dispatch_targets_are_complete)
         {
             return Err(operational_or(
                 &request,
@@ -119,7 +645,10 @@ impl TaintPolicyCompiler<'_> {
         let conversion = oracle
             .call_conversion_may_run_user_code(call, &dispatch, &mut request)
             .map_err(|_| operational_or(&request, GuardBindingReason::MissingCapability))?;
-        if conversion.available_value().copied() != Some(false) {
+        if let Some(op) = outcome_operational_reason(&conversion, &request) {
+            return Err(op);
+        }
+        if !conversion.is_complete() || conversion.available_value().copied() != Some(false) {
             return Err(GuardBindingReason::MissingCapability);
         }
         Ok(())
@@ -128,16 +657,34 @@ impl TaintPolicyCompiler<'_> {
     fn guard_call_requirements(
         &mut self,
         procedure: &ProcedureHandle,
-        call: &brokk_bifrost_analysis::analyzer::semantic::SemanticCallSite,
+        handle: &CallSiteHandle,
+        row: Option<&crate::selector_compiler::PolicySelectedCallBinding>,
         requires: &[crate::definition::TaintSanitizerRequirement],
         selected_results: &[Vec<CallSiteHandle>],
     ) -> Result<bool, GuardBindingReason> {
+        let call = procedure
+            .semantics()
+            .call_site(handle.id())
+            .expect("selected guard call");
         for (index, requirement) in requires.iter().enumerate() {
-            let operand = sanitizer_operand(call, &requirement.operand)
-                .ok_or(GuardBindingReason::AmbiguousOperand)?;
+            let operand = sanitizer_operand(
+                &self.operand_width,
+                procedure,
+                handle,
+                row,
+                &requirement.operand,
+            )
+            .map_err(GuardBindingReason::UnknownOperandWidth)?
+            .ok_or(GuardBindingReason::AmbiguousOperand)?;
             let mut request = self.selectors.semantic_request();
             let origin = sanitizer_requirement_origin(procedure, operand, call.point, &mut request)
-                .map_err(|_| operational_or(&request, GuardBindingReason::AmbiguousDefinition))?;
+                .map_err(|err| match err {
+                    SanitizerRequirementError::Cancelled => GuardBindingReason::Cancelled,
+                    SanitizerRequirementError::BudgetExceeded => GuardBindingReason::BudgetExceeded,
+                    SanitizerRequirementError::Unproven(_) => {
+                        operational_or(&request, GuardBindingReason::AmbiguousDefinition)
+                    }
+                })?;
             let kind = &procedure
                 .semantics()
                 .value(origin)
@@ -148,6 +695,7 @@ impl TaintPolicyCompiler<'_> {
                 TaintSanitizerCondition::Equals(literal) => {
                     sanitizer_constant_equals(kind, literal, procedure.artifact().key().language())
                         .map_err(|_| GuardBindingReason::MissingCapability)?
+                        .ok_or(GuardBindingReason::MissingCapability)?
                 }
                 TaintSanitizerCondition::ResultOf(_) => {
                     selected_results[index].iter().any(|selected| {
@@ -177,6 +725,7 @@ impl TaintPolicyCompiler<'_> {
         selectors: &HashMap<&PolicySelectorPath, &ResolvedPolicySelector>,
         procedure: &ProcedureHandle,
         observations: &[ProgramPointId],
+        discharged_gaps: &HashSet<GapKey>,
     ) -> Result<CompiledGuardBindings, TaintPolicyCompileError> {
         let mut compiled = CompiledGuardBindings::default();
         // A guard needs a branch to hold on, so a procedure without guard facts
@@ -271,6 +820,7 @@ impl TaintPolicyCompiler<'_> {
                             }
                             candidates.push(GuardBindingCandidate {
                                 guard: guard.id,
+                                call: None,
                                 operand,
                                 read_point: guard.point,
                                 accepts: definition.clean_when,
@@ -347,7 +897,8 @@ impl TaintPolicyCompiler<'_> {
                             let admission = self.guard_call_resolves(&handle).and_then(|()| {
                                 self.guard_call_requirements(
                                     procedure,
-                                    call,
+                                    &handle,
+                                    selected.call_binding.as_ref(),
                                     requires,
                                     &selected_results,
                                 )
@@ -364,14 +915,30 @@ impl TaintPolicyCompiler<'_> {
                             if admission == Ok(false) {
                                 continue;
                             }
-                            let Some(operand) = sanitizer_operand(call, operand) else {
-                                compiled.declines.push(GuardBindingDecline {
-                                    id: definition.id.as_str().into(),
-                                    procedure: procedure.clone(),
-                                    guard: None,
-                                    reason: GuardBindingReason::AmbiguousOperand,
-                                });
-                                continue;
+                            let operand = match sanitizer_operand(
+                                &self.operand_width,
+                                procedure,
+                                &handle,
+                                selected.call_binding.as_ref(),
+                                operand,
+                            ) {
+                                Ok(Some(operand)) => operand,
+                                other => {
+                                    let reason = match other {
+                                        Err(reason) => {
+                                            GuardBindingReason::UnknownOperandWidth(reason)
+                                        }
+                                        Ok(None) => GuardBindingReason::AmbiguousOperand,
+                                        Ok(Some(_)) => unreachable!(),
+                                    };
+                                    compiled.declines.push(GuardBindingDecline {
+                                        id: definition.id.as_str().into(),
+                                        procedure: procedure.clone(),
+                                        guard: None,
+                                        reason,
+                                    });
+                                    continue;
+                                }
                             };
                             for guard in procedure.semantics().guard_facts() {
                                 let Some(subject) = guard.subject else {
@@ -403,6 +970,7 @@ impl TaintPolicyCompiler<'_> {
                                         {
                                             candidates.push(GuardBindingCandidate {
                                                 guard: guard.id,
+                                                call: Some(call.id),
                                                 operand,
                                                 // Invocation admission anchor; the shared proof
                                                 // recovers the operand's exact evaluation event.
@@ -426,89 +994,14 @@ impl TaintPolicyCompiler<'_> {
                 }
             }
             for candidate in candidates {
-                let oracle = WorkspaceSemanticOracle::with_dispatch_hints(
-                    self.selectors.workspace(),
-                    self.active_semantic_model_snapshot.clone(),
-                    DispatchHints::empty(),
+                let answer = self.prove_guard_candidate(
+                    procedure,
+                    &proof,
+                    candidate,
+                    observations,
+                    discharged_gaps,
+                    context.as_deref(),
                 );
-                let mut request = self.selectors.semantic_request();
-                let origins = proof.origins();
-                let answer = proof.prove(candidate, observations, &mut request,
-                    |binding, request| {
-                        let Some(context) = context.as_deref() else { return Ok(GuardInteriorMutability::Unknown) };
-                        let observation = BarrierObservation::new(procedure.point_handle(candidate.read_point).expect("candidate read point"), binding, ObservationPhase::BeforeEffects);
-                        match context.guard_storage_exclusivity(&observation, request) {
-                            GuardStorageExclusivity::Exclusive => {},
-                            GuardStorageExclusivity::NotExclusive => return Err(operational_or(request, GuardBindingReason::StorageNotExclusive)),
-                            GuardStorageExclusivity::Unknown => return Err(operational_or(request, GuardBindingReason::StorageExclusivityUnknown)),
-                        }
-                        Ok(context.guard_interior_mutability(&observation, request))
-                    },
-                    |call, binding, request| {
-                        let call = procedure.call_site_handle(call).expect("slice call");
-                        let dispatch = oracle.resolve_call(&call, request).map_err(|_| operational_or(request, GuardBindingReason::MissingCapability))?;
-                        let Some(targets) = dispatch.available_value().filter(|_| dispatch.is_complete()) else { return Err(operational_or(request, GuardBindingReason::UnresolvedSelectedCall)) };
-                        if targets.coverage() != CandidateCoverage::Exhaustive || targets.candidates().is_empty() { return Err(GuardBindingReason::UnresolvedSelectedCall); }
-                        let site = procedure.semantics().call_site(call.id()).expect("slice call");
-                        let shared_payload = |actual, request: &mut SemanticRequest<'_>| {
-                            let Some(context) = context.as_deref() else { return Err(GuardBindingReason::InteriorMutabilityUnknown); };
-                            match context.guard_interior_mutability(&BarrierObservation::new(
-                                procedure.point_handle(site.point).expect("related shared use point"),
-                                actual, ObservationPhase::BeforeEffects), request) {
-                                GuardInteriorMutability::Absent => Ok(()),
-                                GuardInteriorMutability::Present => Err(operational_or(request, GuardBindingReason::InteriorMutabilityPresent)),
-                                GuardInteriorMutability::Unknown => Err(operational_or(request, GuardBindingReason::InteriorMutabilityUnknown)),
-                            }
-                        };
-                        // Explicit argument borrows have the adapter's actual
-                        // identity. An implicit receiver additionally requires
-                        // every statically selected callee to take shared self.
-                        if let Some(receiver) = site.receiver.filter(|value| origins.unique_binding_origin(*value) == Some(binding)) {
-                            if !targets.candidates().iter().all(|target| target.target().semantics().values().iter().any(|value| matches!(value.kind, SemanticValueKind::Receiver { mode: ReceiverMode::SharedBorrow, .. }))) {
-                                return Err(GuardBindingReason::MutableBorrow);
-                            }
-                            // A related receiver can wrap the original binding
-                            // in a raw capability before the guard. Certify its
-                            // actual payload as well as its selected self mode.
-                            shared_payload(receiver, request)?;
-                        }
-                        // A non-Address actual may already be a mutable reference.
-                        // Its selected formal must prove the access capability too.
-                        let positional = site.arguments.iter().all(|argument| matches!(argument.expansion,
-                            brokk_bifrost_analysis::analyzer::semantic::CallArgumentExpansion::Direct(
-                                brokk_bifrost_analysis::analyzer::semantic::ArgumentDomain::Positional
-                                | brokk_bifrost_analysis::analyzer::semantic::ArgumentDomain::PositionalOrKeyword)));
-                        for (index, argument) in site.arguments.iter().enumerate() {
-                            if origins.unique_binding_origin(argument.value) != Some(binding) {
-                                continue;
-                            }
-                            let Some(value) = procedure.semantics().value(argument.value) else { return Err(GuardBindingReason::UnknownBorrow) };
-                            if value.kind != SemanticValueKind::Address {
-                                if !positional { return Err(GuardBindingReason::UnknownBorrow); }
-                                let Some(context) = context.as_deref() else { return Err(GuardBindingReason::UnknownBorrow); };
-                                for target in targets.candidates() {
-                                    let callee = target.target();
-                                    if request.cancellation.is_cancelled() { return Err(GuardBindingReason::Cancelled); }
-                                    if !request.charge_execution_traversal(callee.semantics().values().len()) { return Err(GuardBindingReason::BudgetExceeded); }
-                                    let formal = callee.semantics().values().iter().find(|value| matches!(value.kind,
-                                        SemanticValueKind::Parameter { ordinal, .. } if ordinal as usize == index))
-                                        .ok_or(GuardBindingReason::UnknownBorrow)?;
-                                    context.guard_argument_nonmutating(&BarrierObservation::new(
-                                        callee.point_handle(callee.semantics().entry_point()).expect("selected callee entry"),
-                                        formal.id, ObservationPhase::BeforeEffects), request)
-                                        .map_err(|reason| operational_or(request, reason))?;
-                                }
-                                continue;
-                            }
-                            match value.actual_borrow {
-                                brokk_bifrost_analysis::analyzer::semantic::ActualBorrowKind::Shared => shared_payload(argument.value, request)?,
-                                brokk_bifrost_analysis::analyzer::semantic::ActualBorrowKind::Mutable => return Err(GuardBindingReason::MutableBorrow),
-                                brokk_bifrost_analysis::analyzer::semantic::ActualBorrowKind::Raw => return Err(GuardBindingReason::RawAlias),
-                                brokk_bifrost_analysis::analyzer::semantic::ActualBorrowKind::Unknown => return Err(GuardBindingReason::UnknownBorrow),
-                            }
-                        }
-                        Ok(())
-                    });
                 match answer {
                     Ok(binding) => compiled.bindings.push(CompiledGuardBinding {
                         id: definition.id.as_str().into(),
@@ -533,34 +1026,704 @@ impl TaintPolicyCompiler<'_> {
         Ok(compiled)
     }
 
-    pub(super) fn record_guard_declines(&mut self, guards: &CompiledGuardBindings) {
+    /// Prove one branch-guard candidate against the shared [`GuardBindingProof`],
+    /// supporting inline owned storage, reviewed exclusive external types
+    /// (`String`, `PathBuf`), destructured pattern binders (`Query(file_name)`),
+    /// certified single-hop shared-borrow views (`s.as_str()`), and exhaustively
+    /// resolved external stdlib calls (#12805).
+    ///
+    /// Strictly fail-closed:
+    /// - `Values` gap discharges come ONLY from `discharged_gaps` (populated by
+    ///   `admit_complete_snapshot_value_gap_discharges` from a complete,
+    ///   non-budget-limited workspace snapshot); never fabricated locally. The
+    ///   selected pattern certificate's atomically paired opaque payload gap
+    ///   follows the same rule.
+    /// - Workspace callees with an alias operand (receivers, references, or
+    ///   non-scalar arguments) are refused; only non-propagating by-value
+    ///   referent-immutable scalar formals pass through `guard_argument_nonmutating`.
+    pub(super) fn prove_guard_candidate(
+        &mut self,
+        procedure: &ProcedureHandle,
+        proof: &GuardBindingProof<'_>,
+        candidate: GuardBindingCandidate,
+        observations: &[ProgramPointId],
+        discharged_gaps: &HashSet<GapKey>,
+        context: Option<&dyn ValueTypeBarrierContext>,
+    ) -> Result<GuardBinding, GuardBindingReason> {
+        let workspace = self.selectors.workspace();
+        let active_semantic_models = self.active_semantic_models.clone();
+        let semantic_model_input = self.semantic_model_input.clone();
+        let active_snapshot = semantic_model_input.snapshot().cloned();
+        let _model_scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+                workspace.analyzer(),
+                semantic_model_input.clone(),
+            );
+        let oracle = WorkspaceSemanticOracle::with_semantic_model_input_and_dispatch_hints(
+            workspace,
+            semantic_model_input,
+            DispatchHints::empty(),
+        );
+        let mut request = self.selectors.semantic_request();
+        let origins = proof.origins();
+        let language = match procedure.artifact().key().language() {
+            SemanticLanguage::Standard(language) => Some(language),
+            _ => None,
+        };
+        let mut drops_inert_memo: Option<bool> = None;
+        let mut admitted_pattern_types: HashMap<ValueId, Option<TypeRef>> = HashMap::new();
+        if !procedure
+            .semantics()
+            .guarded_pattern_projections()
+            .is_empty()
+            && let Some(support) =
+                language.and_then(brokk_bifrost_analysis::analyzer::languages::language_support)
+        {
+            for pattern_cand in procedure.semantics().guarded_pattern_projections() {
+                let tuple_binding = support
+                    .admit_selected_tuple_binding(
+                        workspace,
+                        procedure,
+                        pattern_cand,
+                        active_snapshot.as_deref(),
+                        &mut request,
+                    )
+                    .map_err(|_| {
+                        operational_or(&request, GuardBindingReason::StorageExclusivityUnknown)
+                    })?;
+                match tuple_binding {
+                    brokk_bifrost_analysis::analyzer::languages::SelectedTupleBinding::Admitted(
+                        admitted,
+                    ) => match admitted_pattern_types.entry(pattern_cand.binder) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(admitted.field_type));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            slot.insert(None);
+                        }
+                    },
+                    brokk_bifrost_analysis::analyzer::languages::SelectedTupleBinding::Unavailable(
+                        brokk_bifrost_analysis::analyzer::languages::SelectedBindingUnavailable::Cancelled,
+                    ) => return Err(GuardBindingReason::Cancelled),
+                    brokk_bifrost_analysis::analyzer::languages::SelectedTupleBinding::Unavailable(
+                        brokk_bifrost_analysis::analyzer::languages::SelectedBindingUnavailable::LimitExceeded(_)
+                        | brokk_bifrost_analysis::analyzer::languages::SelectedBindingUnavailable::ExternalLimitExceeded(_),
+                    ) => return Err(GuardBindingReason::BudgetExceeded),
+                    brokk_bifrost_analysis::analyzer::languages::SelectedTupleBinding::Unavailable(
+                        brokk_bifrost_analysis::analyzer::languages::SelectedBindingUnavailable::Operational(cause, _),
+                    ) => return Err(GuardBindingReason::GuardSelectorOperational(cause)),
+                    brokk_bifrost_analysis::analyzer::languages::SelectedTupleBinding::Rejected {
+                        ..
+                    }
+                    | brokk_bifrost_analysis::analyzer::languages::SelectedTupleBinding::Unavailable(
+                        brokk_bifrost_analysis::analyzer::languages::SelectedBindingUnavailable::ExternalRootUnproven,
+                    )
+                    | brokk_bifrost_analysis::analyzer::languages::SelectedTupleBinding::Observed(
+                        _,
+                    ) => {
+                        admitted_pattern_types.insert(pattern_cand.binder, None);
+                    }
+                }
+            }
+        }
+        let admitted_pattern_field_type = |binding: ValueId,
+                                           request: &mut SemanticRequest<'_>|
+         -> Result<Option<TypeRef>, GuardBindingReason> {
+            let has_pattern_cand = procedure
+                .semantics()
+                .guarded_pattern_projections()
+                .iter()
+                .any(|cand| cand.binder == binding);
+            if !has_pattern_cand {
+                return Ok(None);
+            }
+            match admitted_pattern_types.get(&binding) {
+                Some(Some(field_type)) => Ok(Some(field_type.clone())),
+                _ => Err(operational_or(
+                    request,
+                    GuardBindingReason::StorageExclusivityUnknown,
+                )),
+            }
+        };
+        proof.prove_with_context(
+            candidate,
+            observations,
+            discharged_gaps,
+            &mut request,
+            |binding, request| {
+                let Some(context) = context else {
+                    return Ok(GuardInteriorMutability::Unknown);
+                };
+                // If `binding` is a destructured guarded-pattern binder (e.g.
+                // `Query(file_name): Query<String>`), prove its projected field
+                // type via `admit_selected_tuple_binding` rather than reading
+                // the outer wrapper's syntax type.
+                if let Some(field_type) = admitted_pattern_field_type(binding, request)? {
+                    match context.guard_type_ref_storage_exclusivity(&field_type, request) {
+                        GuardStorageExclusivity::Exclusive => {}
+                        GuardStorageExclusivity::NotExclusive => {
+                            return Err(operational_or(
+                                request,
+                                GuardBindingReason::StorageNotExclusive,
+                            ));
+                        }
+                        GuardStorageExclusivity::Unknown => {
+                            return Err(operational_or(
+                                request,
+                                GuardBindingReason::StorageExclusivityUnknown,
+                            ));
+                        }
+                    }
+                    return match context.guard_type_ref_interior_mutability(&field_type, request) {
+                        GuardInteriorMutability::Absent => Ok(GuardInteriorMutability::Absent),
+                        GuardInteriorMutability::Present => Err(operational_or(
+                            request,
+                            GuardBindingReason::InteriorMutabilityPresent,
+                        )),
+                        GuardInteriorMutability::Unknown => Err(operational_or(
+                            request,
+                            GuardBindingReason::InteriorMutabilityUnknown,
+                        )),
+                    };
+                }
+                let observation = BarrierObservation::new(
+                    procedure
+                        .point_handle(candidate.read_point)
+                        .expect("candidate read point"),
+                    binding,
+                    ObservationPhase::BeforeEffects,
+                );
+                match context.guard_storage_exclusivity(&observation, request) {
+                    GuardStorageExclusivity::Exclusive => {}
+                    GuardStorageExclusivity::NotExclusive => {
+                        return Err(operational_or(
+                            request,
+                            GuardBindingReason::StorageNotExclusive,
+                        ));
+                    }
+                    GuardStorageExclusivity::Unknown => {
+                        return Err(operational_or(
+                            request,
+                            GuardBindingReason::StorageExclusivityUnknown,
+                        ));
+                    }
+                }
+                match context.guard_interior_mutability(&observation, request) {
+                    GuardInteriorMutability::Absent => Ok(GuardInteriorMutability::Absent),
+                    GuardInteriorMutability::Present => Err(operational_or(
+                        request,
+                        GuardBindingReason::InteriorMutabilityPresent,
+                    )),
+                    GuardInteriorMutability::Unknown => Err(operational_or(
+                        request,
+                        GuardBindingReason::InteriorMutabilityUnknown,
+                    )),
+                }
+            },
+            |view_call_id: CallSiteId, request| {
+                resolve_single_hop_certified_view_receiver(
+                    workspace,
+                    active_semantic_models.as_deref(),
+                    active_snapshot.as_deref(),
+                    &oracle,
+                    procedure,
+                    view_call_id,
+                    request,
+                )
+            },
+            |call_id: CallSiteId, request| {
+                // Discharge a parse-time `CallResolution` autoderef/autoref gap
+                // only when query-time dispatch is complete and exhaustive AND
+                // `call_conversion_may_run_user_code` affirmatively proves no
+                // user `Deref`/`DerefMut` code can run at `call_id`.
+                let Some(call_handle) = procedure.call_site_handle(call_id) else {
+                    return Ok(false);
+                };
+                let dispatch = oracle
+                    .resolve_call(&call_handle, request)
+                    .map_err(|_| operational_or(request, GuardBindingReason::MissingCapability))?;
+                if let Some(op) = outcome_operational_reason(&dispatch, request) {
+                    return Err(op);
+                }
+                let Some(targets) = dispatch.available_value().filter(|_| dispatch.is_complete())
+                else {
+                    return Ok(false);
+                };
+                if !dispatch_targets_are_complete(targets) {
+                    return Ok(false);
+                }
+                let conversion = oracle
+                    .call_conversion_may_run_user_code(&call_handle, &dispatch, request)
+                    .map_err(|_| operational_or(request, GuardBindingReason::MissingCapability))?;
+                if let Some(op) = outcome_operational_reason(&conversion, request) {
+                    return Err(op);
+                }
+                Ok(conversion.is_complete() && conversion.available_value().copied() == Some(false))
+            },
+            |request| {
+                if let Some(proven) = drops_inert_memo {
+                    return Ok(proven);
+                }
+                let proven = oracle
+                    .procedure_drops_proven_inert(procedure, request)
+                    .map_err(|_| operational_or(request, GuardBindingReason::MissingCapability))?;
+                if request.cancellation.is_cancelled() {
+                    return Err(GuardBindingReason::Cancelled);
+                }
+                if request.stop_observed() {
+                    return Err(GuardBindingReason::BudgetExceeded);
+                }
+                drops_inert_memo = Some(proven);
+                Ok(proven)
+            },
+            |call_id, target_value, call_use: GuardSliceCallUse, request| {
+                let call = procedure.call_site_handle(call_id).expect("slice call");
+                let dispatch = oracle
+                    .resolve_call(&call, request)
+                    .map_err(|_| operational_or(request, GuardBindingReason::MissingCapability))?;
+                if let Some(op) = outcome_operational_reason(&dispatch, request) {
+                    return Err(op);
+                }
+                let Some(targets) = dispatch.available_value().filter(|_| dispatch.is_complete())
+                else {
+                    return Err(operational_or(
+                        request,
+                        GuardBindingReason::UnresolvedSelectedCall,
+                    ));
+                };
+                if !dispatch_targets_are_complete(targets) {
+                    return Err(GuardBindingReason::UnresolvedSelectedCall);
+                }
+                let conversion = oracle
+                    .call_conversion_may_run_user_code(&call, &dispatch, request)
+                    .map_err(|_| operational_or(request, GuardBindingReason::MissingCapability))?;
+                if let Some(op) = outcome_operational_reason(&conversion, request) {
+                    return Err(op);
+                }
+                if !conversion.is_complete() || conversion.available_value().copied() != Some(false)
+                {
+                    return Err(GuardBindingReason::MissingCapability);
+                }
+                let site = procedure.semantics().call_site(call.id()).expect("slice call");
+                let matches_target = |actual: ValueId| {
+                    actual == target_value
+                        || origins.unique_binding_origin(actual) == Some(target_value)
+                };
+                let shared_payload = |actual, request: &mut SemanticRequest<'_>| {
+                    let Some(context) = context else {
+                        return Err(GuardBindingReason::InteriorMutabilityUnknown);
+                    };
+                    let pattern_binder = origins.unique_binding_origin(actual).unwrap_or(actual);
+                    let interior =
+                        if let Some(field_type) = admitted_pattern_field_type(pattern_binder, request)? {
+                            context.guard_type_ref_interior_mutability(&field_type, request)
+                        } else {
+                            context.guard_interior_mutability(
+                                &BarrierObservation::new(
+                                    procedure
+                                        .point_handle(site.point)
+                                        .expect("related shared use point"),
+                                    actual,
+                                    ObservationPhase::BeforeEffects,
+                                ),
+                                request,
+                            )
+                        };
+                    match interior {
+                        GuardInteriorMutability::Absent => Ok(()),
+                        GuardInteriorMutability::Present => Err(operational_or(
+                            request,
+                            GuardBindingReason::InteriorMutabilityPresent,
+                        )),
+                        GuardInteriorMutability::Unknown => Err(operational_or(
+                            request,
+                            GuardBindingReason::InteriorMutabilityUnknown,
+                        )),
+                    }
+                };
+                let mut external_targets = Vec::with_capacity(targets.boundaries().len());
+                for boundary in targets.boundaries() {
+                    external_targets.push(resolve_external_boundary(
+                        workspace,
+                        active_semantic_models.as_deref(),
+                        active_snapshot.as_deref(),
+                        boundary,
+                    )?);
+                }
+                if let Some(receiver) = site.receiver.filter(|value| matches_target(*value)) {
+                    // Workspace callees receiving an alias operand (method receiver)
+                    // are conservatively refused: we do not run an ad-hoc callee body
+                    // alias walk in place of a reviewed summary (#12805).
+                    if !targets.candidates().is_empty() {
+                        return Err(GuardBindingReason::UnknownBorrow);
+                    }
+                    for (member, summary) in &external_targets {
+                        match member.self_form {
+                            Some(RustSelfForm::Shared) => {
+                                if call_use.result_propagates {
+                                    let pure_identity =
+                                        summary.as_deref().is_some_and(|summary| {
+                                            summary_has_pure_identity_transfer(
+                                                summary,
+                                                &CompiledSummaryInput::Receiver { path: None },
+                                            )
+                                        });
+                                    if !pure_identity {
+                                        return Err(GuardBindingReason::UnknownBorrow);
+                                    }
+                                    if let Some(context) = context {
+                                        certify_external_shared_return(
+                                            member.signature.as_ref(),
+                                            call_use.single_hop_view_consumer.is_some(),
+                                            context,
+                                            request,
+                                        )?;
+                                    } else {
+                                        return Err(GuardBindingReason::UnknownBorrow);
+                                    }
+                                    if let Some(consumer_id) = call_use.single_hop_view_consumer {
+                                        certify_single_hop_view_consumer(
+                                            workspace,
+                                            active_semantic_models.as_deref(),
+                                            active_snapshot.as_deref(),
+                                            &oracle,
+                                            procedure,
+                                            consumer_id,
+                                            request,
+                                        )?;
+                                    }
+                                } else if call_use.in_accepting_slice || call_use.is_terminal_sink {
+                                    if !summary
+                                        .as_deref()
+                                        .is_some_and(summary_rules_out_effect_escape)
+                                    {
+                                        return Err(GuardBindingReason::UnknownBorrow);
+                                    }
+                                } else if let Some(summary) = summary.as_deref()
+                                    && !summary_rules_out_effect_escape(summary)
+                                {
+                                    return Err(GuardBindingReason::UnknownBorrow);
+                                }
+                            }
+                            Some(RustSelfForm::Value) => {
+                                let terminal_no_escape = call_use.is_terminal_sink
+                                    && !call_use.result_propagates
+                                    && summary
+                                        .as_deref()
+                                        .is_some_and(summary_rules_out_effect_escape);
+                                if !terminal_no_escape {
+                                    let pure_identity = summary.as_deref().is_some_and(|summary| {
+                                        summary_has_pure_identity_transfer(
+                                            summary,
+                                            &CompiledSummaryInput::Receiver { path: None },
+                                        )
+                                    });
+                                    if !pure_identity {
+                                        return Err(GuardBindingReason::MutableBorrow);
+                                    }
+                                    if let Some(context) = context {
+                                        certify_external_owned_return(
+                                            member.signature.as_ref(),
+                                            context,
+                                            request,
+                                        )?;
+                                    } else {
+                                        return Err(GuardBindingReason::UnknownBorrow);
+                                    }
+                                }
+                            }
+                            Some(RustSelfForm::Mutable) => {
+                                return Err(GuardBindingReason::MutableBorrow);
+                            }
+                            Some(RustSelfForm::Other { .. }) | None => {
+                                return Err(GuardBindingReason::UnknownBorrow);
+                            }
+                        }
+                    }
+                    shared_payload(receiver, request)?;
+                }
+                let positional = site.arguments.iter().all(|argument| {
+                    matches!(
+                        argument.expansion,
+                        brokk_bifrost_analysis::analyzer::semantic::CallArgumentExpansion::Direct(
+                            brokk_bifrost_analysis::analyzer::semantic::ArgumentDomain::Positional
+                                | brokk_bifrost_analysis::analyzer::semantic::ArgumentDomain::PositionalOrKeyword
+                        )
+                    )
+                });
+                for (index, argument) in site.arguments.iter().enumerate() {
+                    if !matches_target(argument.value) {
+                        continue;
+                    }
+                    let Some(value) = procedure.semantics().value(argument.value) else {
+                        return Err(GuardBindingReason::UnknownBorrow);
+                    };
+                    if value.kind != SemanticValueKind::Address {
+                        if !positional {
+                            return Err(GuardBindingReason::UnknownBorrow);
+                        }
+                        let Some(context) = context else {
+                            return Err(GuardBindingReason::UnknownBorrow);
+                        };
+                        if !targets.candidates().is_empty() {
+                            if call_use.result_propagates {
+                                return Err(GuardBindingReason::UnknownBorrow);
+                            }
+                            // Only a by-value referent-immutable Copy scalar (never a
+                            // reference like `&str` and never an owned heap/nominal
+                            // carrier like `String` or `PathBuf`) can cross a workspace
+                            // callee without giving the callee any alias capability.
+                            let actual_obs = BarrierObservation::new(
+                                procedure
+                                    .point_handle(site.point)
+                                    .expect("slice call actual point"),
+                                argument.value,
+                                ObservationPhase::BeforeEffects,
+                            );
+                            let observed_actual = context
+                                .observed_type(&actual_obs, request)
+                                .map_err(|_| {
+                                    operational_or(request, GuardBindingReason::UnknownBorrow)
+                                })?;
+                            let is_copy_scalar = match observed_actual {
+                                ObservedValueType::Named { ref canonical } => {
+                                    canonical != "&str"
+                                        && language
+                                            .and_then(
+                                                brokk_bifrost_analysis::analyzer::semantic::languages::language_knowledge,
+                                            )
+                                            .is_some_and(|k| {
+                                                k.declared_type_is_referent_immutable(canonical)
+                                            })
+                                }
+                                ObservedValueType::Undecided(
+                                    brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason::Cancelled,
+                                ) => return Err(GuardBindingReason::Cancelled),
+                                ObservedValueType::Undecided(
+                                    brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason::OperationalStop { cause },
+                                ) => return Err(GuardBindingReason::GuardSelectorOperational(cause)),
+                                ObservedValueType::NonNamed(_)
+                                | ObservedValueType::Undecided(_) => false,
+                            };
+                            if !is_copy_scalar {
+                                return Err(GuardBindingReason::UnknownBorrow);
+                            }
+                            for target in targets.candidates() {
+                                let callee = target.target();
+                                if request.cancellation.is_cancelled() {
+                                    return Err(GuardBindingReason::Cancelled);
+                                }
+                                if !request
+                                    .charge_execution_traversal(callee.semantics().values().len())
+                                {
+                                    return Err(GuardBindingReason::BudgetExceeded);
+                                }
+                                let formal = callee
+                                    .semantics()
+                                    .values()
+                                    .iter()
+                                    .find(|value| {
+                                        matches!(
+                                            value.kind,
+                                            SemanticValueKind::Parameter { ordinal, .. }
+                                                if ordinal as usize == index
+                                        )
+                                    })
+                                    .ok_or(GuardBindingReason::UnknownBorrow)?;
+                                let formal_obs = BarrierObservation::new(
+                                    callee
+                                        .point_handle(callee.semantics().entry_point())
+                                        .expect("selected callee entry"),
+                                    formal.id,
+                                    ObservationPhase::BeforeEffects,
+                                );
+                                context
+                                    .guard_argument_nonmutating(&formal_obs, request)
+                                    .map_err(|reason| operational_or(request, reason))?;
+                            }
+                        }
+                        for (member, summary) in &external_targets {
+                            let param = member
+                                .signature
+                                .as_ref()
+                                .and_then(|sig| sig.parameters.get(index))
+                                .ok_or(GuardBindingReason::UnknownBorrow)?;
+                            let terminal_no_escape = call_use.is_terminal_sink
+                                && !call_use.result_propagates
+                                && summary
+                                    .as_deref()
+                                    .is_some_and(summary_rules_out_effect_escape);
+                            match &param.r#type {
+                                TypeRef::Pointer { .. } => {
+                                    return Err(GuardBindingReason::RawAlias);
+                                }
+                                TypeRef::ByRef { .. } => {
+                                    if !terminal_no_escape {
+                                        return Err(GuardBindingReason::UnknownBorrow);
+                                    }
+                                }
+                                TypeRef::TypeParameter { .. } => {
+                                    if !terminal_no_escape {
+                                        return Err(GuardBindingReason::UnknownBorrow);
+                                    }
+                                }
+                                other => {
+                                    if terminal_no_escape {
+                                        continue;
+                                    }
+                                    let pure_identity = summary.as_deref().is_some_and(|summary| {
+                                        summary_has_pure_identity_transfer(
+                                            summary,
+                                            &CompiledSummaryInput::Parameter {
+                                                ordinal: index as u32,
+                                                path: None,
+                                            },
+                                        )
+                                    });
+                                    if !pure_identity {
+                                        return Err(GuardBindingReason::UnknownBorrow);
+                                    }
+                                    match context.guard_type_ref_storage_exclusivity(other, request)
+                                    {
+                                        GuardStorageExclusivity::Exclusive => {}
+                                        GuardStorageExclusivity::NotExclusive => {
+                                            return Err(operational_or(
+                                                request,
+                                                GuardBindingReason::StorageNotExclusive,
+                                            ));
+                                        }
+                                        GuardStorageExclusivity::Unknown => {
+                                            return Err(operational_or(
+                                                request,
+                                                GuardBindingReason::UnknownBorrow,
+                                            ));
+                                        }
+                                    }
+                                    match context
+                                        .guard_type_ref_interior_mutability(other, request)
+                                    {
+                                        GuardInteriorMutability::Absent => {}
+                                        GuardInteriorMutability::Present => {
+                                            return Err(operational_or(
+                                                request,
+                                                GuardBindingReason::InteriorMutabilityPresent,
+                                            ));
+                                        }
+                                        GuardInteriorMutability::Unknown => {
+                                            return Err(operational_or(
+                                                request,
+                                                GuardBindingReason::InteriorMutabilityUnknown,
+                                            ));
+                                        }
+                                    }
+                                    certify_external_owned_return(
+                                        member.signature.as_ref(),
+                                        context,
+                                        request,
+                                    )?;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    match value.actual_borrow {
+                        brokk_bifrost_analysis::analyzer::semantic::ActualBorrowKind::Shared => {
+                            shared_payload(argument.value, request)?;
+                            if !positional {
+                                return Err(GuardBindingReason::UnknownBorrow);
+                            }
+                            // Workspace callees receiving an explicit shared borrow
+                            // operand are conservatively refused (#12805).
+                            if !targets.candidates().is_empty() {
+                                return Err(GuardBindingReason::UnknownBorrow);
+                            }
+                            for (member, summary) in &external_targets {
+                                let param = member
+                                    .signature
+                                    .as_ref()
+                                    .and_then(|sig| sig.parameters.get(index))
+                                    .ok_or(GuardBindingReason::UnknownBorrow)?;
+                                if matches!(param.r#type, TypeRef::Pointer { .. }) {
+                                    return Err(GuardBindingReason::RawAlias);
+                                }
+                                if call_use.result_propagates {
+                                    let pure_identity =
+                                        summary.as_deref().is_some_and(|summary| {
+                                            summary_has_pure_identity_transfer(
+                                                summary,
+                                                &CompiledSummaryInput::Parameter {
+                                                    ordinal: index as u32,
+                                                    path: None,
+                                                },
+                                            )
+                                        });
+                                    if !pure_identity {
+                                        return Err(GuardBindingReason::UnknownBorrow);
+                                    }
+                                    if let Some(context) = context {
+                                        certify_external_shared_return(
+                                            member.signature.as_ref(),
+                                            false,
+                                            context,
+                                            request,
+                                        )?;
+                                    } else {
+                                        return Err(GuardBindingReason::UnknownBorrow);
+                                    }
+                                } else if call_use.in_accepting_slice || call_use.is_terminal_sink {
+                                    if !summary
+                                        .as_deref()
+                                        .is_some_and(summary_rules_out_effect_escape)
+                                    {
+                                        return Err(GuardBindingReason::UnknownBorrow);
+                                    }
+                                } else if let Some(summary) = summary.as_deref()
+                                    && !summary_rules_out_effect_escape(summary)
+                                {
+                                    return Err(GuardBindingReason::UnknownBorrow);
+                                }
+                            }
+                        }
+                        brokk_bifrost_analysis::analyzer::semantic::ActualBorrowKind::Mutable => {
+                            return Err(GuardBindingReason::MutableBorrow);
+                        }
+                        brokk_bifrost_analysis::analyzer::semantic::ActualBorrowKind::Raw => {
+                            return Err(GuardBindingReason::RawAlias);
+                        }
+                        brokk_bifrost_analysis::analyzer::semantic::ActualBorrowKind::Unknown => {
+                            return Err(GuardBindingReason::UnknownBorrow);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub(super) fn record_guard_declines(
+        &mut self,
+        guards: &CompiledGuardBindings,
+        effect: TaintSelectorEffect,
+    ) {
         for decline in &guards.declines {
             let path = PolicySelectorPath::new(format!("/analysis/guard_barriers/{}", decline.id))
                 .expect("authored guard path");
-            let incompleteness = match decline.reason {
-                GuardBindingReason::Cancelled => brokk_bifrost_rql::Incompleteness::Operational(
-                    brokk_bifrost_rql::DiagnosticExecutionCause::Cancelled,
-                ),
-                GuardBindingReason::BudgetExceeded => {
-                    brokk_bifrost_rql::Incompleteness::Operational(
-                        brokk_bifrost_rql::DiagnosticExecutionCause::Budget,
-                    )
-                }
-                GuardBindingReason::GuardSelectorOperational(cause) => {
-                    brokk_bifrost_rql::Incompleteness::Operational(cause)
-                }
-                GuardBindingReason::GuardSelectorResultCap => {
-                    brokk_bifrost_rql::Incompleteness::ConfiguredCap
-                }
-                _ => brokk_bifrost_rql::Incompleteness::Content,
+            let Some(incompleteness) = selector_incompleteness(decline.reason) else {
+                continue;
             };
             self.selectors
                 .extend_incomplete_taint_selectors(vec![IncompleteTaintSelector {
+                    effect,
+                    original_diagnostic_messages: Default::default(),
+                    metadata_reservation: None,
+                    gap_sites: None,
+                    typed_causes: Default::default(),
                     path,
                     message: format!("guard `{}` is undecided: {:?}", decline.id, decline.reason),
                     discovery: Vec::new(),
                     refusal_subjects: Vec::new(),
                     has_non_utf8_refusal: false,
+                    has_unattributed_withheld_rows: false,
                     refusal_reason: String::new(),
                     truncated: false,
                     incompleteness: vec![incompleteness],
@@ -572,7 +1735,7 @@ impl TaintPolicyCompiler<'_> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_match_guard_barriers_in(
     workspace: &WorkspaceAnalyzer,
-    flow_state: &brokk_bifrost_rql::SemanticFlowResources,
+    flow_state: &brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
     query_limits: CodeQueryExecutionLimits,
     max_selector_results: usize,
     cancellation: &CancellationToken,
@@ -603,9 +1766,10 @@ pub(crate) fn bind_match_guard_barriers_in(
         max_selector_results,
         cancellation,
     )
-    .with_active_semantic_model_snapshot(workspace.analyzer().active_semantic_model_snapshot());
+    .with_semantic_model_input(SemanticModelInput::capture(workspace.analyzer()));
+    let empty_gaps = HashSet::new();
     let mut compiled = compiler
-        .bind_guard_barriers_in(&definitions, &selectors, procedure, &[])
+        .bind_guard_barriers_in(&definitions, &selectors, procedure, &[], &empty_gaps)
         .map_err(|error| error.to_string())?;
     // This compiler is request-local and is discarded below. Preserve its
     // selector gaps rather than turning partial selection into complete empty.
@@ -616,15 +1780,15 @@ pub(crate) fn bind_match_guard_barriers_in(
             gap.incompleteness
                 .iter()
                 .map(|cause| match cause {
-                    brokk_bifrost_rql::Incompleteness::Content => {
+                    brokk_bifrost_rql_api::structural::results::Incompleteness::Content => {
                         GuardBindingReason::IncompleteGuardSelector
                     }
-                    brokk_bifrost_rql::Incompleteness::ConfiguredCap => {
+                    brokk_bifrost_rql_api::structural::results::Incompleteness::ConfiguredCap => {
                         GuardBindingReason::GuardSelectorResultCap
                     }
-                    brokk_bifrost_rql::Incompleteness::Operational(cause) => {
-                        GuardBindingReason::GuardSelectorOperational(*cause)
-                    }
+                    brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                        cause,
+                    ) => GuardBindingReason::GuardSelectorOperational(*cause),
                 })
                 .collect()
         };
@@ -660,7 +1824,7 @@ pub(crate) fn bind_match_guard_barriers_in(
 
 pub(super) fn edge_kills(
     guards: &CompiledGuardBindings,
-    sources: brokk_bifrost_flow::value_flow::ValueFlowSourceListId,
+    sources: brokk_bifrost_flow_lib::value_flow::ValueFlowSourceListId,
     universe: &TaintUniverse,
 ) -> Result<Vec<ValueFlowEdgeKillSpec>, TaintPolicyCompileError> {
     guards
@@ -677,6 +1841,7 @@ pub(super) fn edge_kills(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(ValueFlowEdgeKillSpec {
+                call_to_return: false,
                 point: guard
                     .binding
                     .procedure
@@ -694,4 +1859,139 @@ pub(super) fn edge_kills(
             })
         })
         .collect()
+}
+
+/// Only discovery and execution stops open selector completeness. All other
+/// reasons describe an unsuccessful proof about an already selected guard.
+pub(crate) fn selector_incompleteness(
+    reason: GuardBindingReason,
+) -> Option<brokk_bifrost_rql_api::structural::results::Incompleteness> {
+    use GuardBindingReason::*;
+    use brokk_bifrost_rql_api::structural::results::Incompleteness;
+    match reason {
+        GuardSelectorOperational(_) | BudgetExceeded | Cancelled | IndexOverflow => Some(
+            Incompleteness::Operational(reason.execution_cause().expect("execution stop")),
+        ),
+        GuardSelectorResultCap => Some(Incompleteness::ConfiguredCap),
+        IncompleteGuardSelector | UnknownOperandWidth(_) => Some(Incompleteness::Content),
+        OpaqueGuard
+        | UnprovenComparisonSemantics
+        | UnresolvedSelectedCall
+        | AmbiguousOperand
+        | MissingAcceptingEdge
+        | AmbiguousDefinition
+        | ChangedDefinition
+        | UnknownBorrow
+        | MutableBorrow
+        | RawAlias
+        | Capture
+        | InteriorMutabilityPresent
+        | InteriorMutabilityUnknown
+        | StorageNotExclusive
+        | StorageExclusivityUnknown
+        | MissingCapability
+        | IncompleteUses => None,
+    }
+}
+
+pub(crate) fn taint_guard_decline(
+    decline: &GuardBindingDecline,
+    policy_id: Option<PolicyId>,
+    removes: Vec<TaintLabel>,
+) -> SanitizerDecline {
+    let handle = &decline.procedure;
+    let point = decline
+        .guard
+        .and_then(|id| {
+            handle
+                .semantics()
+                .guard_facts()
+                .iter()
+                .find(|guard| guard.id == id)
+                .map(|guard| guard.point)
+        })
+        .and_then(|point| handle.point_handle(point))
+        .unwrap_or_else(|| {
+            handle
+                .point_handle(handle.semantics().entry_point())
+                .expect("entry point")
+        });
+    SanitizerDecline {
+        crossing: if selector_incompleteness(decline.reason).is_none() {
+            SanitizerDeclineCrossing::Procedure
+        } else {
+            SanitizerDeclineCrossing::Point
+        },
+        policy_id,
+        removes,
+        sanitizer: decline.id.clone(),
+        point,
+        target: None,
+        reason: format!("guard `{}` is undecided: {:?}", decline.id, decline.reason),
+        // No GuardBindingReason proves that the predicate is false: even
+        // known mutation/aliasing only invalidates the proof of stability.
+        kind: brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::Unproven,
+    }
+}
+
+#[cfg(test)]
+mod issue_16311_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::semantic::{
+        DispatchBoundary, DispatchBoundaryKind, EvidenceCompleteness, SemanticLanguage,
+        UnmaterializedExternalTarget,
+    };
+    use brokk_bifrost_analysis::analyzer::store::active_models::RustExternalMemberApplicability;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18620: audit found guard-barrier unknown width declined silently"
+    )]
+    fn guard_width_decline_is_content_incompleteness() {
+        use brokk_bifrost_rql_api::structural::results::Incompleteness;
+        for reason in [
+            crate::runtime_operand::UnknownWidthReason::EarlierExpandedOperand,
+            crate::runtime_operand::UnknownWidthReason::SoleCallResult,
+        ] {
+            assert!(matches!(
+                selector_incompleteness(GuardBindingReason::UnknownOperandWidth(reason)),
+                Some(Incompleteness::Content)
+            ));
+        }
+        assert!(selector_incompleteness(GuardBindingReason::AmbiguousOperand).is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16311: guard binding must not certify an unjoined Rust trait impl member"
+    )]
+    fn issue_16311_guard_requires_rust_member_applicability() {
+        let target = UnmaterializedExternalTarget::new_modeled(
+            "test.Cell",
+            "f",
+            SemanticLanguage::Standard(Language::Rust),
+            0,
+            true,
+        )
+        .unwrap();
+        let mut boundary = DispatchBoundary {
+            kind: DispatchBoundaryKind::External(Some(target.locator().clone())),
+            executed_external_target: None,
+            from_import_boundary: false,
+            external_callee_identity: None,
+            exact_external_target: None,
+            unmaterialized_external_target: Some(target),
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            partial_cause: None,
+            provenance: Box::new([]),
+        };
+        assert!(supported_external_boundary(&boundary).is_none());
+        boundary
+            .unmaterialized_external_target
+            .as_mut()
+            .unwrap()
+            .set_rust_member_applicability(RustExternalMemberApplicability::Applies);
+        assert!(supported_external_boundary(&boundary).is_some());
+    }
 }

@@ -7,7 +7,7 @@
 -- item, so it leaves no frontier and opens nothing here.
 --
 -- Every other decided invocation (`cr_item_macro_decisions`) has its items
--- declared by the crate instead (`rust_crate_macro_items.sql`), with the
+-- declared by the crate instead (the generated-item stage), with the
 -- activation its decoration and each item's own `cfg` give them.
 -- `rust_crate_macro_item_coverage.sql` records the ones every item of which is
 -- accounted for: declared, inactive, or a member of an `impl` or trait body.
@@ -28,6 +28,9 @@
 -- parent is the `impl` or trait, the same test the coverage statement uses.
 -- An `extern` block's body has a module parent, so its invocations stay here.
 --
+-- `?3` carries the final module-walk pass's invocations whose top-ranked
+-- macro has unknown activation. They open inventory even when same-file
+-- lowering proved replay and therefore did not publish a native gap.
 -- A covered invocation's items are declared against the invoking file's
 -- persisted blob. When a request edits that file, the point route's
 -- inventory read (`rust_crate_point_inventory.sql`) reopens the module.
@@ -97,6 +100,9 @@ WHERE COALESCE(cr_cfg(input.cfg_condition, ?2), -1)<>0
                               AND frontier.site=input.native_gap_site
                               AND frontier.origin=?1))
            OR invocation.expansion_kind <> 0
+           OR EXISTS (SELECT 1 FROM json_each(?3) AS unknown
+                      WHERE unknown.value ->> 0 = invocation.blob_id
+                        AND unknown.value ->> 1 = invocation.invocation_occurrence_id)
      END
  AND NOT EXISTS (SELECT 1 FROM cr_scopes AS inner_module
                  WHERE inner_module.blob_id=member.blob_id
@@ -167,7 +173,7 @@ UNION ALL
 -- names it, so without this row the module's inventory looked closed and a
 -- lookup of the name answered a proved absence. An item written inside an
 -- item-macro invocation is excluded: the crate declares it through
--- `rust_crate_macro_items`, and the invocation arms above decide whether it
+-- the generated-item stage, and the invocation arms above decide whether it
 -- opens the module.
 SELECT 'open_export_inventory', candidate.module_path,
        json_object('subject_level', 'module', 'member_blob', candidate.blob_id,

@@ -1,16 +1,13 @@
 //! Recorded SQL capabilities for one immutable selected inventory.
+use super::StoreError;
 use super::resolution_operation::{ReadySelectedResolution, SelectedAnalyzerServices};
 use super::resolution_selection::SelectedResolutionMountInventory;
 use super::selected_read_memo::{ExactReadByteBudget, ExactReadMemo};
-use super::{StoreError, WorkspaceSnapshotId};
 use crate::analyzer::Language;
 use brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal;
 use brokk_bifrost_core::gitblob::ParseVariant;
 use brokk_bifrost_semantic::analyzer::semantic::derivation::{
     DerivationAuthority, DerivationFrame, DerivationKindId, DerivationQuestion, DerivationRevision,
-};
-use brokk_bifrost_semantic::analyzer::semantic::read_ledger::{
-    LookupQuestion, WorkspaceFactFamily,
 };
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
@@ -22,6 +19,9 @@ use std::sync::Arc;
 #[doc(hidden)]
 pub mod registry;
 pub mod relations;
+pub use brokk_bifrost_resolution::operation::selected_read::{
+    SelectedDependency, SelectedReadRecorder, SelectedReadRecording,
+};
 pub type SelectedReadError = StoreError;
 
 type CapturedReceipt = Arc<dyn Any + Send + Sync>;
@@ -60,81 +60,6 @@ impl<T> NonEmpty<T> {
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         std::iter::once(&self.first).chain(&self.rest)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SelectedDependency {
-    Derivation {
-        kind: DerivationKindId,
-        question: Box<DerivationQuestion>,
-    },
-    /// An observation of the selected inventory, never arbitrary raw bytes.
-    /// The language's membership capability determines its recorded proof;
-    /// without one, retain the legacy File/PathAbsent contract.
-    Path {
-        language: Language,
-        rel_path: Box<str>,
-        selected: Option<(git2::Oid, ParseVariant)>,
-    },
-    /// Whether the path is selected for `language`, independently of content.
-    Membership {
-        language: Language,
-        rel_path: Box<str>,
-        selected: bool,
-    },
-    Scope {
-        languages: Box<[Language]>,
-    },
-    WorkspaceFact {
-        family: WorkspaceFactFamily,
-        question: Box<LookupQuestion>,
-        snapshot: WorkspaceSnapshotId,
-        base_profile: [u8; 32],
-    },
-    /// A workspace fact whose digest the store already computed over the exact
-    /// rows the query read. The recorded key is `Lookup WorkspaceFact` with
-    /// that digest; verification asks the owning analyzer for the head digest,
-    /// computed by the same store function (#13276).
-    WorkspaceFactDigest {
-        question: Box<LookupQuestion>,
-        digest: brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest,
-    },
-}
-
-/// The analysis layer retains the complete ledger, including refusal channels.
-pub trait SelectedReadRecording {
-    /// Whether an outer read consumer is currently collecting a receipt.
-    fn recording_active(&self) -> bool {
-        true
-    }
-    fn capture(
-        &self,
-        work: &mut dyn FnMut() -> Result<(), SelectedReadError>,
-    ) -> (Result<(), SelectedReadError>, CapturedReceipt);
-    fn replay(&self, receipt: &(dyn Any + Send + Sync));
-    fn reusable(&self, receipt: &(dyn Any + Send + Sync)) -> bool;
-    fn receipt_bytes(&self, receipt: &(dyn Any + Send + Sync)) -> usize;
-    fn failed(&self, error: &SelectedReadError, cancelled: bool);
-    fn matches_frame(
-        &self,
-        owner: DerivationKindId,
-        revision: &dyn Any,
-        authority: &dyn Any,
-        inventory: &SelectedResolutionMountInventory<'_>,
-    ) -> bool;
-}
-#[derive(Clone, Copy)]
-pub struct SelectedReadRecorder<'a> {
-    recording: &'a dyn SelectedReadRecording,
-}
-impl<'a> SelectedReadRecorder<'a> {
-    pub fn new(recording: &'a dyn SelectedReadRecording) -> Self {
-        Self { recording }
-    }
-    pub(crate) fn same_owner(self, other: SelectedReadRecorder<'_>) -> bool {
-        // Opaque receipts also depend on how the recorder dispatches.
-        std::ptr::eq(self.recording, other.recording)
     }
 }
 
@@ -390,6 +315,69 @@ pub fn selected_source_membership(
     Ok(answer)
 }
 
+/// Verify evidence using the same pinned connection and registered query path.
+pub(super) fn selected_dependency_evidence_digest(
+    inventory: &SelectedResolutionMountInventory<'_>,
+    language: Language,
+) -> Result<Option<crate::analyzer::semantic::ids::StableDigest>, SelectedReadError> {
+    if inventory.selected_read_cancellation().is_cancelled() {
+        return Err(StoreError::cancelled("selected evidence read cancelled"));
+    }
+    // The selected configuration content proof below covers Rust inputs only.
+    if language != Language::Rust {
+        return Ok(None);
+    }
+    let _lease = inventory.derivation_read()?;
+    let binding = inventory.derivation_reader_binding()?;
+    if !inventory.proves_configuration_only_selection()? {
+        return Ok(None);
+    }
+    let Some(selected) = inventory
+        .languages()?
+        .iter()
+        .find(|selected| selected.semantic_language() == language)
+    else {
+        return Ok(None);
+    };
+    let selection = queries::evidence::EvidenceSelection {
+        language,
+        snapshot: selected.snapshot_id(),
+    };
+    let answer =
+        read_query::<queries::evidence::SelectedDependencyEvidence>(inventory, &selection)?;
+    let Some(digest) = answer else {
+        return Ok(None);
+    };
+    let Some(paths) = read_query::<queries::evidence::SelectedEvidenceLocalPaths>(
+        inventory,
+        &queries::evidence::EvidencePaths { selection, digest },
+    )?
+    else {
+        return Ok(None);
+    };
+    let paths: std::collections::BTreeSet<_> = paths
+        .into_iter()
+        .map(|path| {
+            brokk_bifrost_core::path_utils::workspace_relative_slash_path(std::path::Path::new(
+                &path,
+            ))
+        })
+        .collect();
+    if !inventory
+        .selected_content_comparisons(&[], |path| {
+            paths.contains(&brokk_bifrost_core::path_utils::workspace_relative_slash_path(path))
+        })?
+        .iter()
+        .all(|comparison| comparison.unchanged())
+    {
+        return Ok(None);
+    }
+    if !inventory.derivation_read_still_bound(&binding) {
+        return Err(StoreError::new("selected evidence binding changed"));
+    }
+    Ok(answer)
+}
+
 #[cfg_attr(any(test, feature = "test-support"), derive(Clone))]
 pub struct SelectedRead<'a> {
     inventory: &'a SelectedResolutionMountInventory<'a>,
@@ -533,6 +521,19 @@ impl<P: Eq + Hash + 'static, A: 'static> AnyEpochReadMemo for EpochReadMemo<P, A
         self
     }
 }
+
+impl SelectedReadCache {
+    /// Drop accumulated per-operation read memos once a long-lived retained
+    /// operation exceeds `max_bytes`, keeping transient heap bounded across
+    /// interprocedural solves.
+    pub(crate) fn prune_if_over(&self, max_bytes: usize) {
+        if self.budget.borrow().used_bytes() > max_bytes {
+            self.memos.borrow_mut().clear();
+            *self.derivation_receipts.borrow_mut() = Default::default();
+            self.budget.borrow_mut().clear();
+        }
+    }
+}
 struct MemoValue<A> {
     answer: A,
     receipt: Receipt,
@@ -575,10 +576,19 @@ impl<'a> SelectedRead<'a> {
         )
     }
     pub fn from_inventory(
-        inventory: &'a SelectedResolutionMountInventory<'a>,
+        inventory: &'a dyn brokk_bifrost_resolution::inventory::SelectedMountInventory,
         services: &'a dyn SelectedAnalyzerServices,
-    ) -> Self {
-        Self::with_inventory(inventory, Some(services), Some(services), Rc::default())
+    ) -> super::Result<Self> {
+        let concrete =
+            super::resolution_api_impl::concrete_inventory(inventory).ok_or_else(|| {
+                StoreError::new("SelectedRead requires a store-backed SelectedMountInventory")
+            })?;
+        Ok(Self::with_inventory(
+            concrete,
+            Some(services),
+            Some(services),
+            Rc::default(),
+        ))
     }
     pub(crate) fn with_inventory(
         inventory: &'a SelectedResolutionMountInventory<'a>,
@@ -1185,6 +1195,136 @@ impl<'a> SelectedRead<'a> {
         }))
     }
 
+    /// The placement inputs used by ordinary Rust prelude and root lookup.
+    /// Every ancestor path is recorded so selected overlays can replay it.
+    pub(crate) fn rust_implicit_prelude(
+        &self,
+        content: RecordedContent,
+        summary_id: i64,
+        module_path: &str,
+        rel_path: &str,
+    ) -> Result<brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude, SelectedReadError>
+    {
+        Ok(self
+            .rust_implicit_prelude_with_admission(
+                content,
+                summary_id,
+                module_path,
+                rel_path,
+                false,
+                &mut |_| true,
+            )?
+            .expect("unlimited admission"))
+    }
+
+    pub(crate) fn rust_implicit_prelude_with_admission(
+        &self,
+        content: RecordedContent,
+        summary_id: i64,
+        module_path: &str,
+        rel_path: &str,
+        exact_root: bool,
+        admitted: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<
+        Option<brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude>,
+        SelectedReadError,
+    > {
+        use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
+        // Charge even on memo hits, conservatively bounding all SQL reads.
+        if !admitted(1) {
+            return Ok(None);
+        }
+        let inputs = self.selection::<queries::rust::RustImplicitPreludeInputs>(
+            &queries::rust::RustImplicitPreludeKey {
+                content,
+                summary_id,
+                module_path: module_path.into(),
+                rel_path: rel_path.into(),
+            },
+        )?;
+        if inputs.is_empty() {
+            return Ok(Some(RustImplicitPrelude::Unknown));
+        }
+        // Inline placements reuse the root file: its inner attributes are
+        // already covered by exact root evidence, but declaration states and
+        // out-of-line file attributes still belong to this ancestry proof.
+        let root_paths: std::collections::HashMap<_, _> = inputs
+            .iter()
+            .filter(|i| i.is_root)
+            .filter_map(|i| i.path.as_ref().map(|p| (i.route, p.clone())))
+            .collect();
+        let mut groups = std::collections::BTreeMap::<(i64, i64), (bool, bool, bool)>::new();
+        for input in inputs {
+            let group = groups.entry((input.route, input.ordinal)).or_default();
+            let Some(path) = input.path else {
+                group.2 = true;
+                continue;
+            };
+            if !admitted(1) {
+                return Ok(None);
+            }
+            if self.mount_by_path(Language::Rust, &path)?.is_none() {
+                group.2 = true;
+                continue;
+            }
+            match input.activation {
+                0 => continue,
+                1 => group.0 = true,
+                -1 => {
+                    group.2 = true;
+                    continue;
+                }
+                other => {
+                    return Err(StoreError::corrupt(format!(
+                        "invalid Rust module activation {other}"
+                    )));
+                }
+            }
+            let root_state = if exact_root && root_paths.get(&input.route) == Some(&path) {
+                Some(0)
+            } else {
+                Some(input.root_state)
+            };
+            for value in [input.state, root_state] {
+                match value {
+                    Some(0) => {}
+                    Some(1) => group.1 = true,
+                    Some(2) | None => group.2 = true,
+                    Some(other) => {
+                        return Err(StoreError::corrupt(format!(
+                            "invalid Rust implicit-prelude state {other}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(Some(combine_implicit_prelude_routes(groups)))
+    }
+
+    /// Record content for the mount already selected by a native semantic ID.
+    pub(crate) fn mount_content_by_ordinal(
+        &self,
+        ordinal: u32,
+    ) -> Result<RecordedContent, SelectedReadError> {
+        let (mount, receipt) = self.execute::<queries::common::MountContentByOrdinal>(
+            &ordinal,
+            |answer, record_derivations| {
+                for dependency in
+                    queries::common::MountContentByOrdinal::dependencies(&ordinal, answer).iter()
+                {
+                    self.record_dependency(dependency, record_derivations)?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(RecordedContent {
+            identity: self.identity,
+            mount,
+            receipt_bytes: self.receipt_bytes(&receipt),
+            receipt,
+        })
+    }
+
     pub fn classify_rust_unseeded_reference(
         &self,
         reference: crate::analyzer::resolution::SemanticId,
@@ -1254,32 +1394,28 @@ impl<'a> SelectedRead<'a> {
         if matches!(root_name, "crate" | "self" | "super" | "Self") {
             return Ok(RustUnseededReferenceClassification::LocalItem);
         }
-        // When the path head is itself bound by an in-scope non-glob import
-        // (for example `use crate::Lease; Lease::open_probe(22)`,
-        // `use hickory_resolver::config::ResolverOpts; ResolverOpts::default()`,
-        // or `use serde::{self as sd}; use sd::Serializer;`), follow its
-        // import root first so a crate-local import resolves from the file
-        // itself without demanding crate-membership derivations.
-        let import_root = if shape.has_matching_import_target {
-            self.selection::<queries::rust::RustReferenceImportRoot>(
+        // Unconditional file-local imports need no crate-membership derivation.
+        if shape.has_matching_import_target
+            && let queries::rust::RustImportRoot::Active {
+                root,
+                unconditional: true,
+                ..
+            } = self.selection::<queries::rust::RustReferenceImportRoot>(
                 &queries::rust::RustReferenceImportRootKey {
+                    summary: None,
                     content: content.clone(),
                     mount_ordinal,
                     semantic_key,
                     name: root_name.into(),
                 },
             )?
-        } else {
-            None
-        };
-        if let Some(import_root_name) = import_root.as_deref()
-            && matches!(import_root_name, "crate" | "self" | "super" | "Self")
+            && matches!(root.as_ref(), "crate" | "self" | "super" | "Self")
         {
             return Ok(RustUnseededReferenceClassification::LocalItem);
         }
         let placements = self.selection::<queries::rust::RustReferencePlacementContext>(
             &queries::rust::RustReferencePlacementKey {
-                content,
+                content: content.clone(),
                 mount_ordinal,
                 module_declaration: shape.module_declaration,
             },
@@ -1299,8 +1435,19 @@ impl<'a> SelectedRead<'a> {
             };
             match current {
                 None => next,
-                Some(existing) if rank(&next) > rank(&existing) => next,
-                Some(existing) => existing,
+                Some(existing) => match (&existing, &next) {
+                    (
+                        RustUnseededReferenceClassification::PackDeclaredExtern { root: current },
+                        RustUnseededReferenceClassification::PackDeclaredExtern { root: next },
+                    ) if current == next => existing,
+                    // Complete pack coverage needs the same root in every placement.
+                    (RustUnseededReferenceClassification::PackDeclaredExtern { .. }, _)
+                    | (_, RustUnseededReferenceClassification::PackDeclaredExtern { .. }) => {
+                        RustUnseededReferenceClassification::Unclassified
+                    }
+                    _ if rank(&next) > rank(&existing) => next,
+                    _ => existing,
+                },
             }
         };
         // A path head names a type-namespace item (a module, crate or type).
@@ -1313,33 +1460,150 @@ impl<'a> SelectedRead<'a> {
         };
         let mut combined: Option<RustUnseededReferenceClassification> = None;
         let mut unresolved_placements = Vec::new();
-        for placement in &placements {
+        for placement in placements
+            .iter()
+            .map(Some)
+            .chain(placements.is_empty().then_some(None))
+        {
+            let import_root = if shape.has_matching_import_target {
+                self.selection::<queries::rust::RustReferenceImportRoot>(
+                    &queries::rust::RustReferenceImportRootKey {
+                        summary: placement.map(|row| (row.summary_id, row.unit_key)),
+                        content: content.clone(),
+                        mount_ordinal,
+                        semantic_key,
+                        name: root_name.into(),
+                    },
+                )?
+            } else {
+                queries::rust::RustImportRoot::Absent
+            };
+            let (import_root, module_relative, block_scope) = match import_root {
+                queries::rust::RustImportRoot::Unknown => {
+                    combined = Some(merge_classification(
+                        combined,
+                        RustUnseededReferenceClassification::Unclassified,
+                    ));
+                    continue;
+                }
+                queries::rust::RustImportRoot::Active { root, .. }
+                    if matches!(root.as_ref(), "crate" | "self" | "super" | "Self") =>
+                {
+                    combined = Some(merge_classification(
+                        combined,
+                        RustUnseededReferenceClassification::LocalItem,
+                    ));
+                    continue;
+                }
+                queries::rust::RustImportRoot::Active {
+                    root,
+                    module_relative,
+                    block_scope,
+                    ..
+                } => (Some(root), module_relative, block_scope),
+                queries::rust::RustImportRoot::Absent => (None, false, None),
+            };
+
+            let Some(placement) = placement else {
+                unresolved_placements.push((
+                    None,
+                    import_root,
+                    false,
+                    brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude::Enabled,
+                ));
+                continue;
+            };
+            use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
+            let path = if placement.container_path.is_empty() {
+                "crate"
+            } else {
+                &placement.container_path
+            };
+            let state = self.rust_implicit_prelude(
+                content.clone(),
+                placement.summary_id,
+                path,
+                mount.persisted_relative_path(),
+            )?;
+            let absolute = shape.absolute_import
+                || (is_import_site && placement.edition.as_deref() == Some("2015"));
+            let explicit_root = import_root.is_some() && !module_relative;
+            let injected_2015 = placement.edition.as_deref() == Some("2015")
+                && path == "crate"
+                && placement.prelude.as_deref() == Some(root_name);
+            let availability =
+                crate::analyzer::store::rust_crates::derivation::extern_prelude_availability(
+                    state,
+                    absolute || explicit_root || injected_2015,
+                );
+            // An alias can hide a module declared in this placement. Only a
+            // root that resolves in this module's scope is probed: a leading
+            // `::` or `extern crate` names the extern prelude, and Rust 2015
+            // starts `use` paths at the crate root, so those keep the
+            // head-name checks.
+            if let Some(effective_root) = import_root.as_deref()
+                && effective_root != root_name
+                && module_relative
+                && self.selection::<queries::rust::RustReferenceDeclaresLocalName>(
+                    &queries::rust::RustLocalNameKey {
+                        summary_id: placement.summary_id,
+                        owner_unit_key: placement.unit_key,
+                        container_path: placement.container_path.clone(),
+                        name: effective_root.into(),
+                        namespace: "type".into(),
+                        visible_block: None,
+                    },
+                )?
+            {
+                combined = Some(merge_classification(
+                    combined,
+                    RustUnseededReferenceClassification::LocalItem,
+                ));
+                continue;
+            }
             // The module's own names come first; the names an ancestor glob
             // import brings in (`use super::*;`) are in scope behind them.
             // Any other glob may bind the root too, so it leaves the head
-            // undecidable from the inventory alone.
+            // undecidable from the inventory alone. Only the reference's own
+            // module can show a block-scoped import or glob: a module reached
+            // through a glob is read at module level.
+            let own_block =
+                block_scope.map(|scope| (scope, Box::<str>::from(mount.persisted_relative_path())));
             let mut containers = vec![placement.container_path.clone()];
             let mut next = 0;
             let mut class = None;
             let mut unfollowed_glob = false;
+            // An explicit import that binds the head shadows every glob, so
+            // the globs do not widen the search: the head is decided by the
+            // reference's own module and the effective root.
+            let follow_globs = import_root.is_none();
             while class.is_none()
                 && let Some(container_path) = containers.get(next).cloned()
             {
-                next += 1;
+                let own_module = next == 0;
                 class = self.classify_rust_root_in_module(
                     placement,
                     &container_path,
                     root_name,
                     &local_namespace,
+                    if own_module { own_block.clone() } else { None },
                     derivation_identity,
+                    availability == RustImplicitPrelude::Enabled,
                 )?;
-                if class.is_none() {
+                next += 1;
+                if class.is_none() && follow_globs {
                     for (source, followed) in self
                         .selection::<queries::rust::RustReferenceGlobSources>(
                             &queries::rust::RustGlobSourceKey {
                                 summary_id: placement.summary_id,
                                 owner_unit_key: placement.unit_key,
                                 container_path: container_path.clone(),
+                                reference: own_module.then(|| queries::rust::RustGlobReference {
+                                    content: content.clone(),
+                                    mount_ordinal,
+                                    semantic_key,
+                                    rel_path: mount.persisted_relative_path().into(),
+                                }),
                             },
                         )?
                     {
@@ -1353,10 +1617,15 @@ impl<'a> SelectedRead<'a> {
             }
             match class {
                 Some(class) => combined = Some(merge_classification(combined, class)),
-                None => unresolved_placements.push((placement, unfollowed_glob)),
+                None => unresolved_placements.push((
+                    Some(placement),
+                    import_root,
+                    unfollowed_glob,
+                    availability,
+                )),
             }
         }
-        if !placements.is_empty() && unresolved_placements.is_empty() {
+        if unresolved_placements.is_empty() {
             return Ok(combined.unwrap_or(RustUnseededReferenceClassification::LocalItem));
         }
         // A root an active semantic-model pack declares answers through the
@@ -1366,38 +1635,44 @@ impl<'a> SelectedRead<'a> {
             Some(captured) => captured.clone(),
             None => match self.services.and_then(|services| services.active_models()) {
                 Some(models) => {
-                    super::resolution_operation::SelectedClassificationModels::Active(models)
+                    super::resolution_operation::SelectedClassificationModels::Active(models, None)
                 }
                 None => super::resolution_operation::SelectedClassificationModels::Absent(None),
             },
         };
+        let mut pack_roots = Vec::new();
         match (models, self.services) {
             (
-                super::resolution_operation::SelectedClassificationModels::Active(models),
+                super::resolution_operation::SelectedClassificationModels::Active(
+                    models,
+                    has_overlay,
+                ),
                 services,
             ) => {
                 if let Some(services) = services {
-                    services.record_model_authority_read(models.active_model_set_hash());
+                    if let Some(has_overlay) = has_overlay {
+                        services.record_model_authority_read(
+                            models.active_model_set_hash(),
+                            has_overlay,
+                        );
+                    } else {
+                        services.refuse_read_reuse();
+                    }
                 } else {
                     self.refuse();
                 }
-                if models.declares_type_root(root_name) {
-                    return Ok(merge_classification(
-                        combined,
-                        RustUnseededReferenceClassification::PackDeclaredExtern {
-                            root: root_name.into(),
-                        },
-                    ));
-                }
-                if let Some(import_root_name) = import_root.as_deref()
-                    && models.declares_type_root(import_root_name)
-                {
-                    return Ok(merge_classification(
-                        combined,
-                        RustUnseededReferenceClassification::PackDeclaredExtern {
-                            root: import_root_name.into(),
-                        },
-                    ));
+                // Each placement answers through its own effective root: the
+                // active import root when one binds the head, else the head.
+                for (_, import_root, _, availability) in &unresolved_placements {
+                    if *availability
+                        != brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude::Enabled
+                    {
+                        continue;
+                    }
+                    let root = import_root.as_deref().unwrap_or(root_name);
+                    if models.declares_type_root(root) {
+                        pack_roots.push(root.to_owned());
+                    }
                 }
             }
             (
@@ -1415,23 +1690,51 @@ impl<'a> SelectedRead<'a> {
         // them from it would make one source answer differently between a full
         // and an incremental evaluation (#13601). A `no_std` crate's `std` head is
         // unresolved either way, and both outcomes are incomplete.
-        let effective_root = import_root.as_deref().unwrap_or(root_name);
-        if matches!(
-            effective_root,
-            "std" | "core" | "alloc" | "proc_macro" | "test"
-        ) {
-            return Ok(merge_classification(
-                combined,
-                RustUnseededReferenceClassification::ExternDependencyOrSysroot,
-            ));
-        }
-        if placements.is_empty() {
-            // Detached / unplaced source: no workspace crate inventory exists,
-            // so an unbound path head has left the workspace (2026-09-17 owner
-            // decision).
-            return Ok(RustUnseededReferenceClassification::ExternDependencyOrSysroot);
-        }
-        for (placement, unfollowed_glob) in unresolved_placements {
+        for (placement, import_root, unfollowed_glob, availability) in unresolved_placements {
+            use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
+            if availability != RustImplicitPrelude::Enabled {
+                combined = Some(merge_classification(
+                    combined,
+                    match availability {
+                        RustImplicitPrelude::Disabled => {
+                            RustUnseededReferenceClassification::ExternUnknown
+                        }
+                        RustImplicitPrelude::Unknown => {
+                            RustUnseededReferenceClassification::Unclassified
+                        }
+                        RustImplicitPrelude::Enabled => unreachable!(),
+                    },
+                ));
+                continue;
+            }
+            let effective_root = import_root.as_deref().unwrap_or(root_name);
+            if pack_roots.iter().any(|declared| declared == effective_root) {
+                combined = Some(merge_classification(
+                    combined,
+                    RustUnseededReferenceClassification::PackDeclaredExtern {
+                        root: effective_root.into(),
+                    },
+                ));
+                continue;
+            }
+            if matches!(
+                effective_root,
+                "std" | "core" | "alloc" | "proc_macro" | "test"
+            ) {
+                combined = Some(merge_classification(
+                    combined,
+                    RustUnseededReferenceClassification::ExternDependencyOrSysroot,
+                ));
+                continue;
+            }
+            let Some(placement) = placement else {
+                // Detached source without a placement has no workspace inventory.
+                combined = Some(merge_classification(
+                    combined,
+                    RustUnseededReferenceClassification::ExternDependencyOrSysroot,
+                ));
+                continue;
+            };
             let boundary = self.selection::<queries::rust::RustSummaryDependencyBoundary>(
                 &queries::rust::RustSummaryDependencyKey {
                     summary_id: placement.summary_id,
@@ -1487,13 +1790,16 @@ impl<'a> SelectedRead<'a> {
     /// What `root_name` names in one module of one placement, from that
     /// module's own crate aliases, item-macro modules and local names; `None`
     /// when the module binds nothing under it.
+    #[expect(clippy::too_many_arguments, reason = "the lookup inputs are distinct")]
     fn classify_rust_root_in_module(
         &self,
         placement: &queries::rust::RustReferencePlacementRow,
         container_path: &str,
         root_name: &str,
         local_namespace: &str,
+        visible_block: Option<(i64, Box<str>)>,
         derivation_identity: [u8; 32],
+        implicit_extern_available: bool,
     ) -> Result<
         Option<crate::analyzer::resolution::model::RustUnseededReferenceClassification>,
         SelectedReadError,
@@ -1507,6 +1813,7 @@ impl<'a> SelectedRead<'a> {
                     container_path: container_path.into(),
                     name: root_name.into(),
                     derivation_identity,
+                    implicit_extern_available,
                 },
             )?
         {
@@ -1533,11 +1840,46 @@ impl<'a> SelectedRead<'a> {
                 container_path: container_path.into(),
                 name: root_name.into(),
                 namespace: local_namespace.into(),
+                visible_block,
             },
         )? {
             return Ok(Some(RustUnseededReferenceClassification::LocalItem));
         }
         Ok(None)
+    }
+}
+
+/// Fold ancestors within each route, then require agreement between routes.
+pub(super) fn combine_implicit_prelude_routes(
+    groups: std::collections::BTreeMap<(i64, i64), (bool, bool, bool)>,
+) -> brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude {
+    use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude::{
+        Disabled, Enabled, Unknown,
+    };
+    let mut routes = std::collections::BTreeMap::new();
+    for ((route, _), (active, disabled, unknown)) in groups {
+        let state = if disabled {
+            Disabled
+        } else if !active || unknown {
+            Unknown
+        } else {
+            Enabled
+        };
+        routes
+            .entry(route)
+            .and_modify(|current| {
+                *current = match (*current, state) {
+                    (Disabled, _) | (_, Disabled) => Disabled,
+                    (Unknown, _) | (_, Unknown) => Unknown,
+                    _ => Enabled,
+                };
+            })
+            .or_insert(state);
+    }
+    let mut states = routes.into_values();
+    match states.next() {
+        Some(state @ (Enabled | Disabled)) if states.all(|other| other == state) => state,
+        _ => Unknown,
     }
 }
 
@@ -1547,6 +1889,81 @@ mod tests {
     use rusqlite::hooks::{AuthAction, Authorization};
     use std::collections::BTreeSet;
     use std::sync::Mutex;
+
+    #[test]
+    fn implicit_prelude_requires_route_agreement() {
+        use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude::{
+            Disabled, Enabled, Unknown,
+        };
+        let enabled = (true, false, false);
+        let disabled = (true, true, false);
+        let unknown = (true, false, true);
+        let fold = |rows| combine_implicit_prelude_routes(std::collections::BTreeMap::from(rows));
+        assert_eq!(fold([((1, 1), disabled), ((2, 2), enabled)]), Unknown);
+        assert_eq!(fold([((1, 1), disabled), ((2, 2), unknown)]), Unknown);
+        assert_eq!(fold([((1, 1), disabled), ((1, 2), unknown)]), Disabled);
+        assert_eq!(fold([((1, 1), disabled), ((2, 2), disabled)]), Disabled);
+        assert_eq!(fold([((1, 1), enabled), ((2, 2), enabled)]), Enabled);
+    }
+
+    #[test]
+    fn selected_dependency_evidence_rejects_go_overlay_before_reading() {
+        use super::super::dependency_file_evidence::NonQueryEvidenceReadRecorder;
+        use super::super::language_support::neutral_fixture::neutral_rules_fixture;
+        use super::super::resolution_selection::{
+            SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
+            tests::qualifier_completion_gap_fixture,
+        };
+
+        let _support = neutral_rules_fixture(&[Language::Rust, Language::Go]);
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let snapshot = snapshots["go"].clone();
+        store.conn.execute(move |conn| -> super::super::Result<()> {
+            let tx = conn.transaction()?;
+            tx.execute("INSERT INTO dependency_evidence_sets(workspace_id,lang,generation,input_digest,ownership_kind) VALUES(?1,?2,?3,?4,'selection_owned')", rusqlite::params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.get(), "a".repeat(64)])?;
+            let set = tx.last_insert_rowid();
+            tx.execute("INSERT INTO dependency_evidence_selections(workspace_id,lang,generation,revision,set_id) VALUES(?1,?2,?3,?4,?5)", rusqlite::params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.get(), snapshot.revision, set])?;
+            tx.commit()?;
+            Ok(())
+        }).unwrap();
+        assert!(
+            store
+                .selected_dependency_evidence_digest(
+                    &snapshots,
+                    Language::Go,
+                    &NonQueryEvidenceReadRecorder
+                )
+                .unwrap()
+                .is_some(),
+            "Go evidence must be present for this test"
+        );
+        let cancellation = crate::CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(inventory) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("Go inventory unavailable")
+        };
+        inventory.with_owned_temp_write(|conn| {
+            conn.execute("INSERT INTO temp.selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent) VALUES('go','go.mod','removal')", [])?;
+            Ok(())
+        }).unwrap();
+        assert!(
+            inventory.proves_configuration_only_selection().unwrap(),
+            "Rust-only proof does not cover the Go overlay"
+        );
+        assert_eq!(
+            selected_dependency_evidence_digest(&inventory, Language::Go).unwrap(),
+            None
+        );
+    }
 
     #[test]
     #[expect(

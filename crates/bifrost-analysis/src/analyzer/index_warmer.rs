@@ -279,6 +279,23 @@ impl IndexWarmer {
                     eprintln!(
                         "background index warm failed: {payload}; failed index builds remain unpublished and can retry on demand"
                     );
+                    if brokk_bifrost_core::hosted_resident::enabled() {
+                        // The warm mutates resident index state that an unwind
+                        // can leave half built, and nothing owed a reply, so a
+                        // hosted server retires at once (#15242), unless a
+                        // request panic already owns the retirement: exiting
+                        // then could drop that owner's typed reply. This crate
+                        // has no `tracing`; stderr carries the same fields.
+                        if brokk_bifrost_core::hosted_resident::claim_retirement() {
+                            eprintln!(
+                                "ERROR hosted-resident server retiring after a panic: context=\"background index warm\" policy_id=\"\" message={payload:?}"
+                            );
+                            brokk_bifrost_core::hosted_resident::exit_retired();
+                        }
+                        eprintln!(
+                            "ERROR additional panic while retiring: context=\"background index warm\" policy_id=\"\" message={payload:?}"
+                        );
+                    }
                     return;
                 }
                 #[cfg(test)]

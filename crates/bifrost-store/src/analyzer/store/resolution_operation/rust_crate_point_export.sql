@@ -4,7 +4,7 @@
 --
 -- One lookup reads both kinds of declaration a module can export. A persisted
 -- declaration returns its site and a NULL declaration id. An item the crate
--- declared for a cross-file passthrough invocation (`rust_crate_macro_items`)
+-- declared for a cross-file passthrough invocation (generated summary names)
 -- has no persisted site: it returns a NULL site and declaration replay's
 -- declaration id in the invoking file, which the caller maps to the item's
 -- request-scoped capsule definition. Its visibility predicate is the same one
@@ -21,26 +21,26 @@
  -- The module's own files are reached by the summary placement key. A macro
  -- lookup at the crate root additionally considers every member placement.
  SELECT targets.summary_id, targets.module_path, targets.name, unit.summary_id,
-        source.enum_scope_node_key, source.parent_module_path,
+        source.enum_definition_surface_ordinal, source.parent_module_path,
         mount.blob_id AS selected_blob, mount.mount_ordinal
  FROM targets
  CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=targets.summary_id
  CROSS JOIN temp.rust_unit_summary_placements AS source
   ON source.summary_id=unit.summary_id AND source.module_path=targets.module_path
- CROSS JOIN main.resolution_unit_summary_members AS member
+ CROSS JOIN temp.selected_rust_unit_members AS member
   ON member.summary_id=source.summary_id AND member.member_ordinal=source.member_ordinal
  CROSS JOIN temp.selected_resolution_mounts AS mount
   ON mount.storage_language='rust' AND mount.persisted_relative_path=member.rel_path
  WHERE mount.blob_id<>member.blob_id
  UNION
  SELECT targets.summary_id, targets.module_path, targets.name, unit.summary_id,
-        source.enum_scope_node_key, source.parent_module_path,
+        source.enum_definition_surface_ordinal, source.parent_module_path,
         mount.blob_id AS selected_blob, mount.mount_ordinal
  FROM targets
  CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=targets.summary_id
  CROSS JOIN temp.rust_unit_summary_placements AS source
   ON source.summary_id=unit.summary_id
- CROSS JOIN main.resolution_unit_summary_members AS member
+ CROSS JOIN temp.selected_rust_unit_members AS member
   ON member.summary_id=source.summary_id AND member.member_ordinal=source.member_ordinal
  CROSS JOIN temp.selected_resolution_mounts AS mount
   ON mount.storage_language='rust' AND mount.persisted_relative_path=member.rel_path
@@ -48,7 +48,7 @@
 ), selected_exports AS (
  SELECT source.selected_blob, source.mount_ordinal, authority.source_site, source.summary_id,
         source.summary_id, source.module_path,
-        CASE WHEN properties.macro_exported=1 OR source.enum_scope_node_key IS NOT NULL
+        CASE WHEN properties.macro_exported=1 OR source.enum_definition_surface_ordinal IS NOT NULL
              THEN 'public' ELSE properties.visibility END AS visibility,
         cr_restriction(properties.visibility,source.module_path,
           source.parent_module_path) AS restricted_module_path
@@ -76,55 +76,42 @@
   ON enum_mapping.blob_id=enum_authority.blob_id AND enum_mapping.declaration_id=enum_authority.declaration
  LEFT JOIN code_units AS enum_unit
   ON enum_unit.blob_id=enum_mapping.blob_id AND enum_unit.unit_key=enum_mapping.unit_key
- WHERE ((source.enum_scope_node_key IS NULL
+ WHERE ((source.enum_definition_surface_ordinal IS NULL
         AND properties.nearest_declaration_boundary=0
         AND properties.declaration_kind NOT IN (8,9,14)
         AND ((properties.macro_exported=1 AND source.module_path='crate')
              OR (properties.macro_exported<>1 AND placement.container_path=source.module_path)))
-       OR (source.enum_scope_node_key IS NOT NULL AND properties.declaration_kind=9
+       OR (source.enum_definition_surface_ordinal IS NOT NULL AND properties.declaration_kind=9
            AND source.module_path=placement.container_path || '::' || enum_unit.identifier))
   AND cr_cfg(properties.cfg_condition,json(owner.cfg_atoms))=1
 )
-SELECT DISTINCT member.blob_id, exports.declaration_site, unit.summary_id,
+SELECT DISTINCT member.blob_id, site.dense_id, unit.summary_id,
        exports.module_path, mount.mount_ordinal, NULL,
        (SELECT json(gap.detail) FROM temp.selected_rust_unplaced_gaps AS gap
         WHERE gap.summary_id=unit.summary_id AND gap.gap_kind='unplaced_module'
-          AND gap.subject=exports.module_path LIMIT 1)
+          AND gap.subject=exports.module_path ORDER BY gap.detail LIMIT 1)
 FROM targets
 CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=targets.summary_id
-CROSS JOIN main.rust_resolution_unit_summary_exports AS exports
+CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS exports
  ON exports.summary_id=unit.summary_id AND exports.module_path=targets.module_path
 AND exports.namespace=?3 AND exports.name=targets.name
-CROSS JOIN main.resolution_unit_summary_members AS member
+CROSS JOIN temp.selected_rust_member_surface_sets AS member
  ON member.summary_id=exports.summary_id
 AND member.member_ordinal=exports.declaration_member_ordinal
 CROSS JOIN temp.selected_resolution_mounts AS mount
  ON mount.storage_language='rust' AND mount.persisted_relative_path=member.rel_path
 AND mount.blob_id=member.blob_id
-LEFT JOIN main.resolution_unit_summary_exports AS shared_export
- INDEXED BY resolution_unit_summary_exports_surface_lookup
- ON shared_export.summary_id=unit.summary_id
-AND shared_export.declaration_member_ordinal=(
- SELECT min(shared_member.member_ordinal)
- FROM main.resolution_unit_summary_members AS shared_member
- WHERE shared_member.summary_id=member.summary_id
-   AND shared_member.blob_id=member.blob_id)
-AND shared_export.site_surface_ordinal=(
- SELECT site.surface_ordinal FROM temp.surface_dense AS site
- WHERE site.blob_id=mount.blob_id AND site.id_space=0
-   AND site.dense_id=exports.declaration_site)
-AND shared_export.identity_id=exports.identity_id
-AND shared_export.namespace=exports.namespace
-AND shared_export.target_kind='own'
+CROSS JOIN main.surface_ids AS site
+ ON site.set_id=member.set_id AND site.id_space=0
+AND site.surface_ordinal=exports.declaration_site_surface_ordinal
 WHERE exports.origin='declaration' AND (exports.visibility='public' OR (targets.summary_id=?5 AND (exports.visibility='crate' OR (exports.visibility='private' AND (?6=exports.module_path OR substr(?6,1,length(exports.module_path)+2)=exports.module_path || '::')) OR (exports.visibility='restricted' AND (?6=exports.restricted_module_path OR substr(?6,1,length(exports.restricted_module_path)+2)=exports.restricted_module_path || '::')))))
-AND (exports.visibility<>'public' OR shared_export.identity_id IS NOT NULL)
 
 UNION
 SELECT member.blob_id, NULL, unit.summary_id, item.module_path,
        mount.mount_ordinal, item.declaration_id,
        (SELECT json(gap.detail) FROM temp.selected_rust_unplaced_gaps AS gap
         WHERE gap.summary_id=unit.summary_id AND gap.gap_kind='unplaced_module'
-          AND gap.subject=item.module_path LIMIT 1)
+          AND gap.subject=item.module_path ORDER BY gap.detail LIMIT 1)
 FROM targets
 CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=targets.summary_id
 CROSS JOIN main.rust_resolution_unit_summary_generated_names AS item
@@ -140,7 +127,7 @@ UNION
 SELECT selected_blob,source_site,summary_id,module_path,mount_ordinal,NULL,
        (SELECT json(gap.detail) FROM temp.selected_rust_unplaced_gaps AS gap
         WHERE gap.summary_id=exports.summary_id AND gap.gap_kind='unplaced_module'
-          AND gap.subject=exports.module_path LIMIT 1) FROM selected_exports AS exports
+          AND gap.subject=exports.module_path ORDER BY gap.detail LIMIT 1) FROM selected_exports AS exports
 WHERE cr_visibility(exports.visibility)='public'
  OR (exports.summary_id=?5 AND (
   cr_visibility(exports.visibility)='crate'

@@ -62,6 +62,7 @@ type CensusTable = (
 
 #[rustfmt::skip]
 const SUMMARY_COLUMN_CENSUS: &[CensusTable] = &[
+    ("rust_summary_coordinate_families", &["summary_id", "family", "list_digest"], &[], &[]),
     // consumed_count is OWN: the header seals the count of its own recorded consumption rows.
     ("resolution_unit_summaries", &[ "summary_id", "lang", "unit_kind", "unit_key", "summary_digest", "producer_epoch", "derivation_identity", "complete", "member_count", "export_count", "import_count", "consumed_count", "output_digest", "interface_digest", "publication_state", "lookup_digest", ], &[], &[]),
     ("resolution_unit_summary_consumed_units", &[ "summary_id", "read_reexport_hop", "read_module_hop", "read_endpoint", "read_absence", "read_closure_bindings", "read_trait_endpoint", ], &["consumed_unit_key", "consumed_interface_digest"], &["consumed_summary_id"]),
@@ -82,7 +83,13 @@ const SUMMARY_COLUMN_CENSUS: &[CensusTable] = &[
     ("rust_resolution_unit_summary_binding_names", &[ "summary_id", "owner_handle", "namespace", "name", "complete", ], &[], &[]),
     ("rust_resolution_unit_summary_binding_owners", &[ "summary_id", "owner_handle", "module_path", "kind", "member_ordinal", "native_scope", "parent_owner_handle", "closed", ], &[], &[]),
     ("rust_resolution_unit_summary_container_attributes", &["summary_id", "container_path", "module_path", "kind"], &[], &[]),
-    ("rust_resolution_unit_summary_contexts", &[ "summary_id", "target_kind", "crate_name", "edition", "prelude", "cfg_atoms", "inventory_complete", "development_capable", "broad_complete", ], &[], &[]),
+    // #11173 P1.1 adds the unit's own context inputs: the prelude/scope flags,
+    // its workspace root path, and its export-surface witness digest.
+    ("rust_resolution_unit_summary_contexts", &[ "summary_id", "target_kind", "crate_name", "edition", "prelude", "cfg_atoms", "inventory_complete", "development_capable", "broad_complete", "extern_prelude_open", "broad_partial_scope", "workspace_root_dir", "export_surface_digest", ], &[], &[]),
+    // The folded path spellings this unit's walk and naming answered are its
+    // own input coordinates; the output supplement keeps probe_key Pending
+    // for the output digest until a foreign reader consumes it.
+    ("rust_resolution_unit_summary_path_probes", &["summary_id", "probe_key"], &[], &[]),
     ("rust_resolution_unit_summary_dependencies",
         &["summary_id", "ordinal", "extern_name", "kind", "availability"],
         &["assigned_key"], &[]),
@@ -91,6 +98,7 @@ const SUMMARY_COLUMN_CENSUS: &[CensusTable] = &[
         &["from_manifest", "to_manifest"], &[]),
     ("rust_resolution_unit_summary_effective_bindings", &[ "summary_id", "member_ordinal", "module_path", "binder_scope", "name", "namespace", "visibility_kind", "visibility_crate_root", "visibility_module_path", "route_provenance_ordinal", "source_import_id", "source_import_ordinal", ], &[ "target_unit_key", "target_identity_id", "target_module_path", "target_name", ], &[]),
     ("rust_resolution_unit_summary_exports", &[ "summary_id", "module_path", "namespace", "name", "identity_id", "visibility", "restricted_module_path", "origin", "declaration_member_ordinal", "declaration_site", "surface", ], &[ "declaration_kind", "occurrences", "alias_dependency_ordinal", "target_unit_key", "alias_identity_id", "target_module_path", "target_name", ], &[]),
+    ("rust_resolution_unit_summary_exports_surface", &[ "summary_id", "module_path", "namespace", "name", "identity_id", "visibility", "restricted_module_path", "origin", "declaration_member_ordinal", "declaration_site_surface_ordinal", "surface", ], &[ "declaration_kind", "occurrences", "alias_dependency_ordinal", "target_unit_key", "alias_identity_id", "target_module_path", "target_name", ], &[]),
     ("rust_resolution_unit_summary_file_naming", &[ "summary_id", "member_ordinal", "package_components", "package_path", "root_components", ], &[], &[]),
     ("rust_resolution_unit_summary_gaps", &["summary_id", "gap_kind", "subject"], &["detail"], &[]),
     ("rust_resolution_unit_summary_gap_references", &["summary_id", "gap_kind", "subject", "evidence_ordinal", "ref_role", "ref_ordinal", "ref_form", "member_ordinal", "coordinate_kind", "coordinate", "macro_name", "reason", "replay_covered", "decided", "occurrences"], &["unit_key", "module_path", "kind", "namespace", "name", "origin"], &[]),
@@ -101,6 +109,7 @@ const SUMMARY_COLUMN_CENSUS: &[CensusTable] = &[
     ("rust_resolution_unit_summary_import_routes", &[ "summary_id", "member_ordinal", "import_id", "route_ordinal", "module_path", "binder_scope", "namespace", "bound_name", ], &[ "target_unit_key", "dependency_ordinal", "target_module_path", "target_name", ], &[]),
     ("rust_resolution_unit_summary_inactive_placements", &[ "summary_id", "placement_ordinal", "module_path", "input_file_ordinal", "placement", "module_scope_surface_ordinal", "activation", ], &[], &[]),
     ("rust_resolution_unit_summary_inherent_impls", &[ "summary_id", "impl_member_ordinal", "impl_site", "impl_declaration_id", "subject_ordinal", "subject_form", "subject_member_ordinal", "subject_site", ], &[ "subject_unit_key", "subject_module_path", "subject_kind", "subject_namespace", "subject_name", "subject_origin", ], &[]),
+    ("rust_resolution_unit_summary_inherent_impls_surface", &[ "summary_id", "impl_member_ordinal", "impl_site_surface_ordinal", "impl_declaration_surface_ordinal", "subject_ordinal", "subject_form", "subject_member_ordinal", "subject_site_surface_ordinal", ], &[ "subject_unit_key", "subject_module_path", "subject_kind", "subject_namespace", "subject_name", "subject_origin", ], &[]),
     ("rust_resolution_unit_summary_macro_decisions", &[ "summary_id", "member_ordinal", "invocation_occurrence_id", "decoration_cfg", ], &[], &[]),
     ("rust_resolution_unit_summary_path_question_results",
         &["summary_id", "phase", "question_kind", "question_key", "exact_path"], &[], &[]),
@@ -108,12 +117,15 @@ const SUMMARY_COLUMN_CENSUS: &[CensusTable] = &[
         &["summary_id", "question_ordinal", "phase", "question_kind", "question_key",
           "placement_ordinal", "classification"], &[], &[]),
     ("rust_resolution_unit_summary_placement_attributes", &[ "summary_id", "container_path", "member_ordinal", "module_path", "placement", "source_kind", "enum_scope_node_key", ], &[], &[]),
+    ("rust_resolution_unit_summary_placement_attributes_surface", &[ "summary_id", "container_path", "member_ordinal", "module_path", "placement", "source_kind", "enum_definition_surface_ordinal", ], &[], &[]),
     ("rust_resolution_unit_summary_public_surface_gaps", &["summary_id", "gap_kind", "subject"], &[], &[]),
     ("rust_resolution_unit_summary_reexport_routes", &[ "summary_id", "module_path", "bound_name", "visibility", "restricted_module_path", ], &[ "target_unit_key", "dependency_ordinal", "target_module_path", "target_name", ], &[]),
     ("rust_resolution_unit_summary_root_routes", &[ "root_route_id", "summary_id", "member_ordinal", "module_path", "route_key", "reference_source_site", ], &["target_unit_key", "target_module_path", "target_name"], &[]),
     ("rust_resolution_unit_summary_trait_endpoints", &[ "summary_id", "member_ordinal", "owner_module_path", "source_relation_key", "endpoint_role", "endpoint_state", "impl_site", "impl_declaration_id", "local_target_member_ordinal", "unresolved_spelling", "unresolved_reason", ], &[ "target_unit_key", "target_module_path", "target_identity_id", "dependency_ordinal", ], &[]),
+    ("rust_resolution_unit_summary_trait_endpoints_surface", &[ "summary_id", "member_ordinal", "owner_module_path", "relation_surface_ordinal", "endpoint_role", "endpoint_state", "impl_site_surface_ordinal", "impl_declaration_surface_ordinal", "local_target_member_ordinal", "unresolved_spelling", "unresolved_reason", ], &[ "target_unit_key", "target_module_path", "target_identity_id", "dependency_ordinal", ], &[]),
     ("rust_resolution_unit_summary_unresolved_inherent_impls", &[ "summary_id", "spelling", "impl_member_ordinal", "impl_site", "impl_declaration_id", "reason", "target_module_path", ], &[], &[]),
-    ("rust_resolution_unit_summary_versions", &[ "workspace_id", "lang", "generation", "unit_key", "profile_digest", "valid_from", "summary_id", "manifest_file_version_id", "topology_id", ], &[], &[], ),
+    ("rust_resolution_unit_summary_unresolved_inherent_impls_surface", &[ "summary_id", "spelling", "impl_member_ordinal", "impl_site_surface_ordinal", "impl_declaration_surface_ordinal", "reason", "target_module_path", ], &[], &[]),
+    ("rust_resolution_unit_summary_versions", &[ "workspace_id", "lang", "generation", "unit_key", "profile_digest", "valid_from", "summary_id", "manifest_file_version_id", ], &[], &[], ),
     // The walk ordinals and source fingerprints refer to this summary's
     // selected placements. Receipt counts and digests seal the same evidence.
     ("rust_resolution_unit_summary_walk_occurrences",
@@ -150,7 +162,7 @@ const SUMMARY_COLUMN_CENSUS: &[CensusTable] = &[
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
 fn every_summary_column_has_an_ownership_class() {
-    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
     let conn = store.read_conn().unwrap();
     let actual: BTreeMap<String, BTreeSet<String>> = {
         let mut statement = conn
@@ -158,7 +170,7 @@ fn every_summary_column_has_an_ownership_class() {
                 "SELECT m.name, p.name FROM sqlite_master m, pragma_table_xinfo(m.name) p
                  WHERE m.type = 'table'
                    AND (m.name LIKE 'rust_resolution_unit_summary_%' OR m.name LIKE 'resolution_unit_summar%'
-                     OR m.name LIKE 'rust_summary_inventory_%')",
+                     OR m.name LIKE 'rust_summary_inventory_%' OR m.name = 'rust_summary_coordinate_families')",
             )
             .unwrap();
         let mut tables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -256,6 +268,9 @@ const GAP_VALUE_LEAVES: &[&str] = &[
     "side",
     "spelling",
     "rel_path",
+    // The impl file is a workspace-relative path value, like rel_path, not a
+    // dense coordinate owned by another unit.
+    "impl_rel_path",
     "declaration",
     "target_module_path",
     "path",
@@ -356,23 +371,23 @@ fn forwarded_inventory_fixture(kernel: &str) -> crate::inline_project::BuiltInli
     manifest
         .write(format!(
             "{}kernel = {{ path = \"kernel\" }}\n",
-            manifest.read_to_string().unwrap()
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(manifest.root(), manifest.rel_path())
+                    .unwrap()
+            )
+            .unwrap()
         ))
         .unwrap();
     fixture
 }
 
-/// Every gap document of every unit, with the publishing unit's key, the table and the
-/// crate name: the dedicated summary gap table and the topology gap table they are copied from.
+/// Every summary gap document with the publishing unit's key and crate name.
 fn gap_documents(conn: &rusqlite::Connection) -> Vec<(String, String, String, serde_json::Value)> {
     conn.prepare(
         "SELECT 'rust', hex(s.unit_key), c.crate_name, json(g.detail)
          FROM rust_resolution_unit_summary_gaps g
          JOIN resolution_unit_summaries s USING(summary_id)
-         JOIN rust_resolution_unit_summary_contexts c USING(summary_id)
-         UNION ALL
-         SELECT 'topology', hex(t.crate_key), t.crate_name, json(g.detail)
-         FROM rust_crate_gaps g JOIN rust_crate_topologies t USING(topology_id)",
+         JOIN rust_resolution_unit_summary_contexts c USING(summary_id)",
     )
     .unwrap()
     .query_map([], |row| {
@@ -400,7 +415,9 @@ fn gap_detail_keys_are_classified_and_name_no_foreign_coordinate() {
     let mut seen_dense = BTreeSet::new();
     for (case, fixture) in census_fixtures() {
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let conn = store.read_conn().unwrap();
         for (table, publishing_unit, crate_name, detail) in gap_documents(&conn) {
             for (path, unit) in gap_leaf_paths(&detail) {
@@ -423,7 +440,7 @@ fn gap_detail_keys_are_classified_and_name_no_foreign_coordinate() {
     // At this checkpoint a forwarded inventory is already published by name: the
     // capture normalization (rust_crate_foreign_capture.rs `normalize`) drops the
     // dependency's `member_blob` and `invocation_occurrence` before the writer sees
-    // them. This guard keeps it so at every nesting depth, for all three gap tables.
+    // them. This guard keeps it so at every nesting depth in persisted summary gaps.
     assert_eq!(
         foreign_dense,
         BTreeSet::new(),
@@ -454,7 +471,9 @@ fn forwarded_inventory_json_has_one_object_per_key_and_the_count_lives_in_refere
             continue;
         }
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let conn = store.read_conn().unwrap();
         let mut at_owner = 0;
         let mut forwarded = BTreeSet::new();
@@ -536,7 +555,7 @@ fn forwarded_inventory_json_has_one_object_per_key_and_the_count_lives_in_refere
 /// instead of the writer inventing a key.
 #[test]
 fn the_reference_writer_counts_distinct_sites_and_refuses_corrupt_inventories() {
-    use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::GAP_REFERENCES_SQL;
+    use brokk_bifrost_store::analyzer::store::rust_unit_summaries::GAP_REFERENCES_SQL;
     let own = format!("{:0>64}", "1");
     let other = "AA".repeat(32);
     let inventory = |unit: &str, occurrence: i64, name: Option<&str>| {
@@ -558,11 +577,11 @@ fn the_reference_writer_counts_distinct_sites_and_refuses_corrupt_inventories() 
     };
     // Runs the writer on a fresh summary holding these gap rows.
     let publish = |gaps: Vec<(&str, Vec<serde_json::Value>)>| {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
         // Fixture rows in sealed summary tables are allowed in tests only.
         let _fixture =
-            brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+            brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
         conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;")
             .unwrap();
         conn.execute(
@@ -727,7 +746,11 @@ fn path_invoked_macros_share_the_empty_key_and_no_model_discharges_their_gaps() 
         manifest
             .write(format!(
                 "{}kernel = {{ path = \"kernel\" }}\n",
-                manifest.read_to_string().unwrap()
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(manifest.root(), manifest.rel_path())
+                        .unwrap()
+                )
+                .unwrap()
             ))
             .unwrap();
         fixture
@@ -764,7 +787,9 @@ fn path_invoked_macros_share_the_empty_key_and_no_model_discharges_their_gaps() 
             matches!(activation, SemanticModelRuntimeOutcome::Ready { .. }),
             "{activation:?}"
         );
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let conn = store.read_conn().unwrap();
         let rows: Vec<(String, i64)> = conn
             .prepare(
@@ -823,7 +848,9 @@ fn the_invocation_reader_counts_published_sites_and_never_reads_unavailable_as_z
             .unwrap()
             .1;
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let kernel: [u8; 32] = store
             .read_conn()
             .unwrap()
@@ -1068,7 +1095,9 @@ fn permuting_declaration_or_dependency_order_changes_no_count_or_digest() {
             .iter()
             .map(|fixture| {
                 let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
-                let store = workspace.store().unwrap();
+                let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref(),
+                );
                 let conn = store.read_conn().unwrap();
                 (
                     render_read_time_multiplicity(&conn),
@@ -1244,11 +1273,17 @@ fn chain_edits_leave_the_incremental_store_equal_to_a_fresh_one_and_the_golden_p
             let before_interface = interface_states(&workspace);
             let before_digests = digests(&workspace);
             let file = fixture.file(path);
-            file.write(format!("{}{text}\n", file.read_to_string().unwrap()))
-                .unwrap();
+            file.write(format!(
+                "{}{text}\n",
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap()
+                )
+                .unwrap()
+            ))
+            .unwrap();
             workspace = workspace.update(&BTreeSet::from([file]));
             brokk_bifrost_analysis::analyzer::store::rust_crates::assert_rust_barrier_direct_edges_match_legacy(
-                workspace.store().unwrap(),
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref()),
             ).unwrap();
             let after_interface = interface_states(&workspace);
             let edited = match position {
@@ -1345,7 +1380,9 @@ fn a_literal_only_edit_in_a_leaves_no_stale_blob_in_a_dependents_summary_rows() 
     // (crate name -> (rel_path, blob_oid) of every member of its live summary)
     let members = |workspace: &WorkspaceAnalyzer| -> BTreeMap<String, Vec<(String, String)>> {
         let live = live_summaries(workspace);
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let conn = store.read_conn().unwrap();
         live.iter()
             .map(|(name, (summary_id, _))| {
@@ -1378,10 +1415,11 @@ fn a_literal_only_edit_in_a_leaves_no_stale_blob_in_a_dependents_summary_rows() 
     let a_file = fixture.file("a/src/lib.rs");
     a_file
         .write(
-            a_file
-                .read_to_string()
-                .unwrap()
-                .replace("{ 1 }", "{ 12345 }"),
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(a_file.root(), a_file.rel_path()).unwrap(),
+            )
+            .unwrap()
+            .replace("{ 1 }", "{ 12345 }"),
         )
         .unwrap();
     workspace = workspace.update(&BTreeSet::from([a_file]));
@@ -1395,9 +1433,9 @@ fn a_literal_only_edit_in_a_leaves_no_stale_blob_in_a_dependents_summary_rows() 
     // A row can name a blob only through a summary member: it is the one summary column that
     // references `blobs`. Every other coordinate in a dependent's row is a position in a file
     // of its own summary, or a symbolic name (the census manifest classifies each column).
-    let blob_references: Vec<(String, String)> = workspace
+    let blob_references: Vec<(String, String)> = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace
         .store()
-        .unwrap()
+        .unwrap().as_ref())
         .read_conn()
         .unwrap()
         .prepare(
@@ -1420,7 +1458,14 @@ fn a_literal_only_edit_in_a_leaves_no_stale_blob_in_a_dependents_summary_rows() 
     // Every live member of every crate names the current content of its own file.
     for (name, rows) in &members_after {
         for (rel_path, oid) in rows {
-            let content = fixture.file(rel_path).read_to_string().unwrap();
+            let content = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(
+                    fixture.file(rel_path).root(),
+                    fixture.file(rel_path).rel_path(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
             let current =
                 git2::Oid::hash_object(git2::ObjectType::Blob, content.as_bytes()).unwrap();
             assert_eq!(
@@ -1484,7 +1529,9 @@ fn gap_reference_rows_match_the_golden_for_every_census_fixture() {
     let mut rendered = String::new();
     for (case, fixture) in census_fixtures().into_iter().chain(multiplicity_fixtures()) {
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let conn = store.read_conn().unwrap();
         // Own and foreign rows are told apart by the unit: a local row names its own unit,
         // a foreign row another one, and nothing else decides it.
@@ -1532,7 +1579,9 @@ fn export_and_trait_endpoint_rows_keep_foreign_locality_in_one_form() {
     let mut foreign_endpoints = 0;
     for (case, fixture) in census_fixtures() {
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let conn = store.read_conn().unwrap();
         // The relation the RS_exports locality CHECK would state: a re-export row whose
         // target is another unit selects that unit by dependency ordinal and has no
@@ -1542,7 +1591,7 @@ fn export_and_trait_endpoint_rows_keep_foreign_locality_in_one_form() {
                 "SELECT c.crate_name || ' ' || e.module_path || '::' || e.name || ' dependency='
                         || ifnull(e.alias_dependency_ordinal, 'null') || ' member='
                         || ifnull(e.declaration_member_ordinal, 'null')
-                 FROM rust_resolution_unit_summary_exports e
+                 FROM rust_resolution_unit_summary_exports_surface e
                  JOIN resolution_unit_summaries s USING(summary_id)
                  JOIN rust_resolution_unit_summary_contexts c USING(summary_id)
                  WHERE e.origin <> 'declaration'
@@ -1559,16 +1608,16 @@ fn export_and_trait_endpoint_rows_keep_foreign_locality_in_one_form() {
             "{case}: export locality {violations:?}"
         );
         exports += conn
-            .query_row("SELECT count(*) FROM rust_resolution_unit_summary_exports WHERE origin <> 'declaration'", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM rust_resolution_unit_summary_exports_surface WHERE origin <> 'declaration'", [], |row| row.get::<_, i64>(0))
             .unwrap();
         foreign_exports += conn
-            .query_row("SELECT count(*) FROM rust_resolution_unit_summary_exports WHERE alias_dependency_ordinal IS NOT NULL", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM rust_resolution_unit_summary_exports_surface WHERE alias_dependency_ordinal IS NOT NULL", [], |row| row.get::<_, i64>(0))
             .unwrap();
         // A resolved endpoint in another unit is a published endpoint, not a member.
         let endpoint_violations: Vec<(String, i64, Option<i64>, Option<i64>)> = conn
             .prepare(
-                "SELECT c.crate_name, t.source_relation_key, t.local_target_member_ordinal, t.dependency_ordinal
-                 FROM rust_resolution_unit_summary_trait_endpoints t
+                "SELECT c.crate_name, t.relation_surface_ordinal, t.local_target_member_ordinal, t.dependency_ordinal
+                 FROM rust_resolution_unit_summary_trait_endpoints_surface t
                  JOIN resolution_unit_summaries s USING(summary_id)
                  JOIN rust_resolution_unit_summary_contexts c USING(summary_id)
                  WHERE t.endpoint_state = 'resolved'
@@ -1585,7 +1634,7 @@ fn export_and_trait_endpoint_rows_keep_foreign_locality_in_one_form() {
             "{case}: trait endpoint locality {endpoint_violations:?}"
         );
         foreign_endpoints += conn
-            .query_row("SELECT count(*) FROM rust_resolution_unit_summary_trait_endpoints t JOIN resolution_unit_summaries s USING(summary_id) WHERE t.endpoint_state = 'resolved' AND t.target_unit_key <> s.unit_key", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM rust_resolution_unit_summary_trait_endpoints_surface t JOIN resolution_unit_summaries s USING(summary_id) WHERE t.endpoint_state = 'resolved' AND t.target_unit_key <> s.unit_key", [], |row| row.get::<_, i64>(0))
             .unwrap();
         // Own-member references stay inside the owning summary.
         let broken: Vec<(String, i64)> = conn
@@ -1621,7 +1670,9 @@ fn invocation_reader_separates_decided_inventory_keys() {
     let source = "use external::unknown; unknown!(); unknown!(); macro_rules! unknown { ($($item:item)*) => { $( #[cfg(all())] $item )* }; } unknown! { use external::Thing; }";
     let fixture = crates_fixture("root", &["kernel"], "", &[("kernel", &[], source)]);
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     let unit: [u8; 32] = store.read_conn().unwrap().query_row(
         "SELECT s.unit_key FROM resolution_unit_summaries s JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE c.crate_name='kernel'", [], |row| row.get(0)).unwrap();
     let snapshots = workspace
@@ -1683,7 +1734,11 @@ edition = "2021"
         .file("src/b.rs", "unknown!();")
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
-    let conn = workspace.store().unwrap().read_conn().unwrap();
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     let rows: Vec<(String, String)> = conn.prepare(
         "SELECT DISTINCT r.module_path, m.rel_path FROM rust_resolution_unit_summary_gap_references r
          JOIN resolution_unit_summary_members m USING(summary_id, member_ordinal)

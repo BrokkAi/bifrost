@@ -5,13 +5,14 @@ use super::graph_unit::{
 use super::graph_workers::run_analyzer_graph_stages;
 use super::native_graph::NativeGraphBatch;
 use crate::CancellationToken;
-use crate::analyzer::resolution::fact_resolution::SelectedFactOperationBlueprint;
+use crate::analyzer::operation::stage::GraphStageOperation;
 use crate::analyzer::resolution::*;
 use crate::analyzer::store::python_unit_summaries::PythonSelectedEnvironment;
 use crate::analyzer::store::resolution_operation::graph_stage::*;
 use crate::analyzer::store::resolution_operation::*;
 use crate::analyzer::{IAnalyzer, ProjectFile};
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+use brokk_bifrost_resolution_api::resolution::snapshot_api::SelectedFactResolutionBlueprintApi;
 use brokk_bifrost_store_api::error::Result;
 use std::collections::BTreeMap;
 
@@ -33,7 +34,7 @@ impl GraphStageAdapter for PythonGraphStageAdapter<'_> {
     type HelperTables<'stage> = PythonGraphTables;
     fn units(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn GraphStageOperation<'_>,
         files: &[ProjectFile],
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<GraphStageAdmission<()>>> {
@@ -73,18 +74,18 @@ impl GraphStageAdapter for PythonGraphStageAdapter<'_> {
     }
     fn helper_tables(
         &self,
-        _operation: &SelectedResolutionOperation<'_, '_>,
+        _operation: &dyn GraphStageOperation<'_>,
         _unit: &(),
     ) -> Result<PythonGraphTables> {
         Ok(PythonGraphTables)
     }
     #[allow(clippy::too_many_arguments)]
-    fn run_unit<'operation, 'store, 'input>(
+    fn run_unit<'operation, 'input>(
         &self,
-        operation: &'operation SelectedResolutionOperation<'store, 'input>,
+        operation: &'operation dyn GraphStageOperation<'input>,
         _unit: &(),
         files: &[ProjectFile],
-        _guard: &mut GraphStageGuard<'operation, 'store, PythonGraphTables>,
+        _guard: &mut GraphStageGuard<'operation, PythonGraphTables>,
         maximum_batch_size: usize,
         cancellation: &CancellationToken,
         context_metrics: &mut SelectedResolutionContextMetrics,
@@ -106,7 +107,7 @@ impl GraphStageAdapter for PythonGraphStageAdapter<'_> {
             &mut NativeReferenceEdgeBatchProjector::new(self.analyzer),
             |projector, definitions, session, missing| {
                 project_native_graph_definitions(
-                    operation.ready(),
+                    operation,
                     projector,
                     definitions,
                     cancellation,
@@ -135,7 +136,7 @@ impl GraphUnitRules for PythonGraphUnitRules {
     }
     fn prepare_file_context(
         &mut self,
-        _operation: &SelectedResolutionOperation<'_, '_>,
+        _operation: &dyn GraphStageOperation<'_>,
         _path: &str,
         _cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<Option<SelectedResolutionContextSet>>> {
@@ -146,8 +147,8 @@ impl GraphUnitRules for PythonGraphUnitRules {
     #[allow(clippy::too_many_arguments)]
     fn stage_unit_batches(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
-        blueprint: &SelectedFactOperationBlueprint,
+        operation: &dyn GraphStageOperation<'_>,
+        blueprint: &dyn SelectedFactResolutionBlueprintApi,
         files: &[GraphUnitFile<'_>],
         _lexical: &dyn BatchResolutionFragmentSource,
         _typed: &dyn SelectedTypedFactSource,
@@ -171,7 +172,7 @@ impl GraphUnitRules for PythonGraphUnitRules {
 /// Reuse analyzer read capture and shared graph admission/replay.
 #[allow(clippy::too_many_arguments)]
 pub fn stage_python_graph_units(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn GraphStageOperation<'_>,
     analyzer: &dyn IAnalyzer,
     environment: PythonSelectedEnvironment,
     files: &[ProjectFile],

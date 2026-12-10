@@ -12,6 +12,8 @@ use crate::code_quality::append_ambiguous_path_notes;
 
 use crate::code_quality::resolve_project_files;
 
+use crate::searchtools::summaries::SummaryIncompleteReason;
+
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_analysis::path_utils::AmbiguousPathInput;
@@ -35,9 +37,27 @@ pub struct ComputeCognitiveComplexityResult {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub ambiguous_paths: Vec<AmbiguousPathInput>,
+    /// Always serialized. `false` when any read behind the report failed or
+    /// was refused, so a declaration the walk could not see is not read as
+    /// one without a finding (#12929).
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
 
+crate::code_quality::impl_read_completed_report!(ComputeCognitiveComplexityResult);
+
 pub fn compute_cognitive_complexity(
+    analyzer: &dyn IAnalyzer,
+    params: ComputeCognitiveComplexityParams,
+) -> ComputeCognitiveComplexityResult {
+    crate::code_quality::with_read_completion(analyzer, || {
+        cognitive_complexity_report(analyzer, params)
+    })
+}
+
+/// The report before its scope's read completion is folded in.
+fn cognitive_complexity_report(
     analyzer: &dyn IAnalyzer,
     params: ComputeCognitiveComplexityParams,
 ) -> ComputeCognitiveComplexityResult {
@@ -88,5 +108,7 @@ pub fn compute_cognitive_complexity(
         report,
         truncated,
         ambiguous_paths,
+        complete: true,
+        incomplete_reason: None,
     }
 }

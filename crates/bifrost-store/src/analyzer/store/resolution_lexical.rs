@@ -14,6 +14,7 @@
 
 const ORDINARY_SYNTHETIC_REFERENCE_SITES_SQL: &str = "SELECT s.site, s.namespace, c.source_occurrence, s.owner FROM resolution_sites s JOIN resolution_rust_reference_contexts c ON c.blob_id=s.blob_id AND c.semantic_key=s.site WHERE s.blob_id=?1 AND s.site IN (SELECT value FROM json_each(?2)) AND s.role=0 AND s.site_kind IS NULL";
 
+use super::resolution_operation::PointReadRowsExt;
 use super::resolution_stage::lexical_readers as stage;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -76,6 +77,22 @@ use super::resolution_selection::{
 use super::resolution_typed::SelectedResolutionTypedSource;
 use super::selected_read_memo::{ExactReadByteBudget, ExactReadMemo};
 use super::{Result as StoreResult, StoreError};
+
+pub(super) fn lookup_scope_step(
+    session: &ResolutionSession,
+    cancellation: &CancellationToken,
+) -> StoreResult<bool> {
+    if cancellation.is_cancelled() {
+        return Ok(false);
+    }
+    if session.scope_step() {
+        return Ok(true);
+    }
+    if session.store_failed() {
+        return Err(StoreError::new("request already failed reading the store"));
+    }
+    Ok(false)
+}
 
 fn json_array_of_arrays(elements: &[String]) -> String {
     format!("[{}]", elements.join(","))
@@ -306,7 +323,7 @@ pub(in crate::analyzer::store) fn reference_gap_completions_sql() -> String {
  WHERE fact.blob_id=:blob AND fact.covers=4
    AND fact.subject IN(SELECT value FROM json_each(:keys))
 )
-SELECT g.covers,g.subject,g.reason_key FROM raw_gaps g
+SELECT g.covers,g.subject,g.reason_key,g.origin FROM raw_gaps g
 WHERE {} ORDER BY g.covers,g.subject"#,
         super::resolution_stage::frontier_completion::effective_gap_remains_sql()
     )
@@ -567,7 +584,7 @@ WHERE h.direction = 'reverse'
 // reader sorts and dedups the reasons it builds.
 #[doc(hidden)]
 pub const CANDIDATE_GAP_UNCONDITIONAL_SQL: &str = r#"
-SELECT m.mount_ordinal, h.reason
+SELECT m.mount_ordinal, h.reason, (SELECT origin FROM main.resolution_gap_reasons r WHERE r.blob_id=h.blob_id AND r.reason=h.reason)
 FROM temp.selected_resolution_scope_mounts AS scope
 CROSS JOIN temp.selected_resolution_mounts AS m
      ON m.mount_ordinal = scope.mount_ordinal
@@ -580,7 +597,7 @@ CROSS JOIN main.resolution_gaps AS h
 
 // Restrict the indexed gap read to the mounts this candidate visit admits.
 pub(super) const CANDIDATE_GAP_UNCONDITIONAL_IN_MOUNTS_SQL: &str = r#"
-SELECT m.mount_ordinal, h.reason
+SELECT m.mount_ordinal, h.reason, (SELECT origin FROM main.resolution_gap_reasons r WHERE r.blob_id=h.blob_id AND r.reason=h.reason)
 FROM json_each(?2) AS wanted
 CROSS JOIN temp.selected_resolution_scope_mounts AS scope
      ON scope.mount_ordinal = wanted.value
@@ -592,7 +609,7 @@ CROSS JOIN main.resolution_gaps AS h
     AND h.covers IN (0, ?1)
     AND h.blob_id = m.blob_id
 UNION ALL
-SELECT -1, 0
+SELECT -1, 0, 0
 WHERE NOT EXISTS (
     SELECT 1 FROM main.resolution_gaps AS absent
          INDEXED BY resolution_gaps_fragment_wide
@@ -615,7 +632,7 @@ WHERE NOT EXISTS (
 // and requested lookup just to prove that global absence. For nonempty buckets,
 // scope still drives the selective (covers, blob_id, lookup) header seeks.
 pub(super) const CANDIDATE_GAP_BOUNDARY_BRANCHES_SQL: &str = r#"
-SELECT m.mount_ordinal, h.lookup, h.reason
+SELECT m.mount_ordinal, h.lookup, h.reason, (SELECT origin FROM main.resolution_gap_reasons r WHERE r.blob_id=h.blob_id AND r.reason=h.reason)
 FROM (
   SELECT 1 FROM main.resolution_gaps AS available
        INDEXED BY resolution_gaps_root_branches
@@ -640,7 +657,7 @@ CROSS JOIN main.resolution_gaps AS h
 // about 66,000 rows per execution for a one-mount Go import visit. The mount
 // list drives the join; the request-scope join keeps the closure rule.
 pub(super) const CANDIDATE_GAP_BOUNDARY_BRANCHES_IN_MOUNTS_SQL: &str = r#"
-SELECT m.mount_ordinal, h.lookup, h.reason
+SELECT m.mount_ordinal, h.lookup, h.reason, (SELECT origin FROM main.resolution_gap_reasons r WHERE r.blob_id=h.blob_id AND r.reason=h.reason)
 FROM json_each(?3) AS wanted
 CROSS JOIN temp.selected_resolution_scope_mounts AS scope
      ON scope.mount_ordinal = wanted.value
@@ -656,7 +673,7 @@ CROSS JOIN main.resolution_gaps AS h
 "#;
 
 pub(super) const CANDIDATE_GAP_BOUNDARY_BRANCHES_ALL_IN_MOUNTS_SQL: &str = r#"
-SELECT m.mount_ordinal, h.lookup, h.reason
+SELECT m.mount_ordinal, h.lookup, h.reason, (SELECT origin FROM main.resolution_gap_reasons r WHERE r.blob_id=h.blob_id AND r.reason=h.reason)
 FROM json_each(?2) AS wanted
 CROSS JOIN temp.selected_resolution_scope_mounts AS scope
      ON scope.mount_ordinal = wanted.value
@@ -672,7 +689,7 @@ CROSS JOIN main.resolution_gaps AS h
 // An open-tail selector has no finite lookup set; its completion is the union
 // of every keyed bucket plus lookup 0, so it necessarily reads all root rows.
 pub(super) const CANDIDATE_GAP_BOUNDARY_BRANCHES_ALL_SQL: &str = r#"
-SELECT m.mount_ordinal, h.lookup, h.reason
+SELECT m.mount_ordinal, h.lookup, h.reason, (SELECT origin FROM main.resolution_gap_reasons r WHERE r.blob_id=h.blob_id AND r.reason=h.reason)
 FROM temp.selected_resolution_scope_mounts AS scope
 CROSS JOIN temp.selected_resolution_mounts AS m
      ON m.mount_ordinal = scope.mount_ordinal
@@ -698,14 +715,14 @@ CROSS JOIN main.resolution_gaps AS h
 // The caller deduplicates both key arrays and removes exact keys for subjects
 // already covered by the all-lookup arm, so UNION ALL cannot duplicate a row.
 pub(super) const CANDIDATE_GAP_ENDPOINT_BRANCHES_SQL: &str = r#"
-SELECT h.subject, h.lookup, h.reason
+SELECT h.subject, h.lookup, h.reason, (SELECT origin FROM main.resolution_gap_reasons r WHERE r.blob_id=h.blob_id AND r.reason=h.reason)
 FROM json_each(?3) AS requested
 CROSS JOIN main.resolution_gaps AS h
   ON h.blob_id = ?1 AND h.covers = ?2
  AND h.subject = json_extract(requested.value, '$[0]')
  AND h.lookup = json_extract(requested.value, '$[1]')
 UNION ALL
-SELECT h.subject, h.lookup, h.reason
+SELECT h.subject, h.lookup, h.reason, (SELECT origin FROM main.resolution_gap_reasons r WHERE r.blob_id=h.blob_id AND r.reason=h.reason)
 FROM json_each(?4) AS requested
 CROSS JOIN main.resolution_gaps AS h
   ON h.blob_id = ?1 AND h.covers = ?2 AND h.subject = requested.value
@@ -784,37 +801,9 @@ LEFT JOIN main.resolution_fragment_interiors AS interior
  AND interior.publication_state = 'complete'
 "#;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedSemanticSite {
-    #[doc(hidden)]
-    pub semantic: SemanticId,
-    node: BindingNodeId,
-    namespace: ResolutionNamespace,
-}
-
-impl SelectedSemanticSite {
-    #[doc(hidden)]
-    pub const fn semantic(self) -> SemanticId {
-        self.semantic
-    }
-
-    pub(crate) const fn node(self) -> BindingNodeId {
-        self.node
-    }
-
-    pub(crate) const fn namespace(self) -> ResolutionNamespace {
-        self.namespace
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedSemanticLookupOutcome {
-    Found(Vec<SelectedSemanticSite>),
-    Missing,
-    Cancelled,
-}
+pub use brokk_bifrost_resolution::operation::jvm::{
+    SelectedSemanticLookupOutcome, SelectedSemanticSite,
+};
 
 #[derive(Debug)]
 struct BoundaryPresenceDirectory {
@@ -874,8 +863,112 @@ type ContextPathsMemo = RefCell<
 >;
 
 /// The shared memo of reverse candidate rows read for one selected context.
-pub(crate) type ReverseCandidateRowsMemo =
-    std::rc::Rc<RefCell<ExactReadMemo<ReverseCandidateReadKey, Vec<Vec<OfferedCandidateRow>>>>>;
+pub(crate) type ReverseCandidateRowsMemo = std::rc::Rc<
+    RefCell<ExactReadMemo<ReverseCandidateReadKey, std::rc::Rc<Vec<Vec<OfferedCandidateRow>>>>>,
+>;
+
+fn offered_candidate_rows_bytes(
+    key_base_bytes: usize,
+    arrays: &[Vec<String>],
+    rows: &[Vec<OfferedCandidateRow>],
+) -> usize {
+    let key_bytes = key_base_bytes
+        .saturating_add(
+            arrays
+                .len()
+                .saturating_mul(std::mem::size_of::<Vec<String>>()),
+        )
+        .saturating_add(
+            arrays
+                .iter()
+                .map(|array| {
+                    array
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>())
+                        .saturating_add(array.iter().map(String::capacity).sum::<usize>())
+                })
+                .sum::<usize>(),
+        );
+    let value_bytes = std::mem::size_of::<Vec<Vec<OfferedCandidateRow>>>()
+        .saturating_add(
+            rows.len()
+                .saturating_mul(std::mem::size_of::<Vec<OfferedCandidateRow>>()),
+        )
+        .saturating_add(
+            rows.iter()
+                .map(|group| {
+                    group
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<OfferedCandidateRow>())
+                        .saturating_add(
+                            group
+                                .iter()
+                                .map(|row| row.endpoint.estimated_heap_bytes())
+                                .sum::<usize>(),
+                        )
+                })
+                .sum::<usize>(),
+        );
+    key_bytes.saturating_add(value_bytes)
+}
+
+fn boundary_candidate_branches_bytes(
+    key: &BoundaryCandidateReadKey,
+    branches: &BoundaryCandidateBranches,
+) -> usize {
+    let key_bytes = std::mem::size_of::<BoundaryCandidateReadKey>()
+        .saturating_add(key.lookup_set.as_ref().map_or(0, |v| {
+            v.capacity().saturating_mul(std::mem::size_of::<i64>())
+        }))
+        .saturating_add(key.visit_mounts.as_ref().map_or(0, |v| {
+            v.capacity().saturating_mul(std::mem::size_of::<u32>())
+        }));
+    let entry_size = std::mem::size_of::<(usize, ResolutionIncompleteReason)>();
+    let value_bytes = std::mem::size_of::<BoundaryCandidateBranches>()
+        .saturating_add(branches.unkeyed.capacity().saturating_mul(entry_size))
+        .saturating_add(branches.by_shared_lookup.capacity().saturating_mul(
+            std::mem::size_of::<(SharedNameId, Vec<(usize, ResolutionIncompleteReason)>)>() + 1,
+        ))
+        .saturating_add(
+            branches
+                .by_shared_lookup
+                .values()
+                .map(|bucket| bucket.capacity().saturating_mul(entry_size))
+                .sum::<usize>(),
+        );
+    key_bytes.saturating_add(value_bytes)
+}
+
+fn unconditional_candidate_box_bytes(
+    key: &UnconditionalCandidateReadKey,
+    published: &UnconditionalCandidateBox,
+) -> usize {
+    std::mem::size_of::<UnconditionalCandidateReadKey>()
+        .saturating_add(key.mounts.as_ref().map_or(0, |v| {
+            v.len()
+                .saturating_mul(std::mem::size_of::<SelectedResolutionMountOrdinal>())
+        }))
+        .saturating_add(std::mem::size_of::<UnconditionalCandidateBox>())
+        .saturating_add(published.positions.len().saturating_mul(
+            std::mem::size_of::<usize>() + std::mem::size_of::<ResolutionIncompleteReason>(),
+        ))
+}
+
+fn context_path_rows_bytes(
+    key_bytes: usize,
+    rows: &[(CandidatePathIdentity, PartialPath)],
+) -> usize {
+    let mut heap = super::cache_budget::RetainedHeap::default();
+    heap.add(key_bytes);
+    heap.add(
+        rows.len()
+            .saturating_mul(std::mem::size_of::<(CandidatePathIdentity, PartialPath)>()),
+    );
+    for (_, path) in rows {
+        path.charge_retained(&mut heap);
+    }
+    heap.bytes()
+}
 
 type JvmRootPresenceReadKey = (String, [u8; 32], (u64, u64));
 
@@ -1019,30 +1112,7 @@ struct ContextPathReadKey {
     candidates: Vec<CandidatePathIdentity>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct GraphStageReaderStats {
-    pub(crate) forward_executions: usize,
-    pub(crate) forward_decoded_rows: usize,
-    pub(crate) forward_memo_hits: usize,
-    pub(crate) forward_max_batch: usize,
-    pub(crate) context_executions: usize,
-    pub(crate) context_decoded_rows: usize,
-    pub(crate) context_memo_hits: usize,
-    pub(crate) context_max_batch: usize,
-}
-
-impl GraphStageReaderStats {
-    pub(crate) fn accumulate(&mut self, other: Self) {
-        self.forward_executions += other.forward_executions;
-        self.forward_decoded_rows += other.forward_decoded_rows;
-        self.forward_memo_hits += other.forward_memo_hits;
-        self.forward_max_batch = self.forward_max_batch.max(other.forward_max_batch);
-        self.context_executions += other.context_executions;
-        self.context_decoded_rows += other.context_decoded_rows;
-        self.context_memo_hits += other.context_memo_hits;
-        self.context_max_batch = self.context_max_batch.max(other.context_max_batch);
-    }
-}
+pub(crate) use brokk_bifrost_resolution::graph_stage::GraphStageReaderStats;
 
 /// Exact lexical answers shared by one semantic operation or one graph-stage unit.
 /// Graph-stage instances are removed by the unit guard before the next unit.
@@ -1061,6 +1131,20 @@ pub struct UnconditionalCandidateCache {
 }
 
 impl UnconditionalCandidateCache {
+    pub(crate) fn exceeds_bounds(&self, max_entries: usize, max_bytes: usize) -> bool {
+        let gap_boxes = self.gap_boxes.borrow();
+        let reverse_rows = self.reverse_rows.borrow();
+        let context_paths = self.context_paths.borrow();
+        let context_snapshots = self.context_snapshots.borrow();
+        let entries =
+            gap_boxes.len() + reverse_rows.len() + context_paths.len() + context_snapshots.len();
+        let bytes = gap_boxes.weighed_bytes()
+            + reverse_rows.weighed_bytes()
+            + context_paths.weighed_bytes()
+            + context_snapshots.weighed_bytes();
+        entries > max_entries || bytes > max_bytes
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_empty_for_test(&self) -> bool {
         self.gap_boxes.borrow().is_empty()
@@ -2255,20 +2339,6 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         })
     }
 
-    /// The same, restricted to the routes whose first segment is a type
-    /// prefix rather than a module name.
-    pub(crate) fn prefixed_root_demand_reference_sites(
-        &self,
-        blob: i64,
-        terminal: SemanticId,
-        cancellation: &CancellationToken,
-    ) -> StoreResult<Option<Vec<ResolutionSiteId>>> {
-        self.with_blob_mount(blob, cancellation, |mount, cancellation| {
-            self.authority
-                .prefixed_root_demand_reference_sites(mount, terminal, cancellation)
-        })
-    }
-
     /// The type references one reference site observes through its
     /// type-identity projection and the blob's identity transfers.
     pub(crate) fn type_identity_observation_sites(
@@ -2317,20 +2387,6 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
             Ok(conn
                 .prepare_cached(RUST_UNENUMERABLE_MEMBER_DISPATCH_SQL)?
                 .query_row(rusqlite::params![mount.blob_id(), key], |row| row.get(0))?)
-        })
-    }
-
-    /// The references in one blob whose structured qualified route looks one
-    /// name up.
-    pub(crate) fn qualified_route_reference_sites(
-        &self,
-        blob: i64,
-        lookup: SemanticId,
-        cancellation: &CancellationToken,
-    ) -> StoreResult<Option<Vec<ResolutionSiteId>>> {
-        self.with_blob_mount(blob, cancellation, |mount, cancellation| {
-            self.authority
-                .qualified_route_reference_sites(mount, lookup, cancellation)
         })
     }
 
@@ -2453,9 +2509,7 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         unconditional_candidate_read_memo: std::rc::Rc<
             RefCell<ExactReadMemo<UnconditionalCandidateReadKey, UnconditionalCandidateBox>>,
         >,
-        reverse_candidate_read_memo: std::rc::Rc<
-            RefCell<ExactReadMemo<ReverseCandidateReadKey, Vec<Vec<OfferedCandidateRow>>>>,
-        >,
+        reverse_candidate_read_memo: ReverseCandidateRowsMemo,
         boundary_candidate_read_memo: BoundaryCandidateReadMemo,
     ) -> Self {
         Self::with_authority_and_read_memos(
@@ -2570,7 +2624,7 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         session: &ResolutionSession,
     ) -> StoreResult<SelectedSemanticLookupOutcome> {
         let authority = &self.authority;
-        if cancellation.is_cancelled() || !session.scope_step() {
+        if !lookup_scope_step(session, cancellation)? {
             return Ok(SelectedSemanticLookupOutcome::Cancelled);
         }
         let Some(mount) = self
@@ -2629,10 +2683,8 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         }
         Ok(SelectedSemanticLookupOutcome::Found(
             rows.into_iter()
-                .map(|(semantic, node, namespace)| SelectedSemanticSite {
-                    semantic,
-                    node,
-                    namespace,
+                .map(|(semantic, node, namespace)| {
+                    SelectedSemanticSite::new(semantic, node, namespace)
                 })
                 .collect(),
         ))
@@ -3338,10 +3390,11 @@ JOIN temp.selected_resolution_stage_recipes recipe
                 };
                 let semantic =
                     gap_reason_semantic(row, 1, ordinal, "unconditional candidate gap reason")?;
-                reasons.push((
-                    ResolutionIncompleteReason::UnsupportedSemantic(semantic),
-                    position,
-                ));
+                let origin = row
+                    .get::<_, Option<i64>>(2)?
+                    .map(super::resolution_prepare::resolution_rows::gap_origin_from_code)
+                    .transpose()?;
+                reasons.push((coverage_gap_reason(semantic, origin), position));
             }
             Ok(Some(()))
         })?;
@@ -3374,7 +3427,7 @@ JOIN temp.selected_resolution_stage_recipes recipe
                 .map(|(reason, _)| reason)
                 .collect::<Box<[ResolutionIncompleteReason]>>();
             UnconditionalCandidateBox {
-                whole: ResolutionCompletion::Incomplete(CompletionReasons::shared_from_canonical(
+                whole: ResolutionCompletion::Incomplete(CompletionReasons::from_canonical_box(
                     base,
                 )),
                 positions,
@@ -3384,15 +3437,15 @@ JOIN temp.selected_resolution_stage_recipes recipe
             let mut memo = memo.borrow_mut();
             if globally_empty {
                 assert!(matches!(published.whole, ResolutionCompletion::Complete));
-                memo.insert(
-                    UnconditionalCandidateReadKey {
-                        mounts: None,
-                        ..key.clone()
-                    },
-                    published.clone(),
-                );
+                let global_key = UnconditionalCandidateReadKey {
+                    mounts: None,
+                    ..key.clone()
+                };
+                let global_bytes = unconditional_candidate_box_bytes(&global_key, &published);
+                memo.insert_bounded_weighed(global_key, published.clone(), global_bytes);
             }
-            memo.insert(key, published.clone());
+            let bytes = unconditional_candidate_box_bytes(&key, &published);
+            memo.insert_bounded_weighed(key, published.clone(), bytes);
         }
         Ok(Some(if scope.is_none() || globally_empty {
             std::borrow::Cow::Borrowed(
@@ -3496,6 +3549,9 @@ JOIN temp.selected_resolution_stage_recipes recipe
                     ordinal,
                     nonnegative_i64(row, 1, "boundary candidate gap lookup")?,
                     gap_reason_semantic(row, 2, ordinal, "boundary candidate gap reason")?,
+                    row.get::<_, Option<i64>>(3)?
+                        .map(super::resolution_prepare::resolution_rows::gap_origin_from_code)
+                        .transpose()?,
                 ));
             }
             Ok(Some(()))
@@ -3507,14 +3563,11 @@ JOIN temp.selected_resolution_stage_recipes recipe
         // As above: the reason is the row's dense local key on the gap's own
         // mount, so nothing is opened to state one. `lookup` is 0 or a shared
         // name; no local lookup can reach a row, which the writer asserts.
-        for (ordinal, lookup, semantic) in rows {
+        for (ordinal, lookup, semantic, origin) in rows {
             let Some(position) = self.selected_position(ordinal) else {
                 continue;
             };
-            let reason = (
-                position,
-                ResolutionIncompleteReason::UnsupportedSemantic(semantic),
-            );
+            let reason = (position, coverage_gap_reason(semantic, origin));
             if lookup == 0 {
                 branches.unkeyed.push(reason);
             } else {
@@ -3538,7 +3591,9 @@ JOIN temp.selected_resolution_stage_recipes recipe
         }
         let branches = std::rc::Rc::new(branches);
         if let Some(memo) = &self.boundary_candidate_read_memo {
-            memo.borrow_mut().insert(key, std::rc::Rc::clone(&branches));
+            let bytes = boundary_candidate_branches_bytes(&key, &branches);
+            memo.borrow_mut()
+                .insert_bounded_weighed(key, std::rc::Rc::clone(&branches), bytes);
         }
         Ok(Some(branches))
     }
@@ -3712,14 +3767,17 @@ JOIN temp.selected_resolution_stage_recipes recipe
                         mount.ordinal(),
                         "candidate endpoint gap reason",
                     )?;
+                    let origin = row
+                        .get::<_, Option<i64>>(3)?
+                        .map(super::resolution_prepare::resolution_rows::gap_origin_from_code)
+                        .transpose()?;
                     for &(index, wanted) in &nodes[&node] {
                         if match wanted {
                             WantedLookup::Every => true,
                             WantedLookup::Unkeyed => lookup == 0,
                             WantedLookup::Shared(name) => lookup == 0 || lookup == name,
                         } {
-                            reasons[index]
-                                .push(ResolutionIncompleteReason::UnsupportedSemantic(reason));
+                            reasons[index].push(coverage_gap_reason(reason, origin));
                         }
                     }
                 }
@@ -4585,7 +4643,7 @@ JOIN temp.selected_resolution_stage_recipes recipe
             CandidateDirection::Reverse => 5,
         }];
         let empty = arrays.iter().all(|array| array.is_empty());
-        let Some(mut offered) = self.read_offered_candidates(
+        let Some(offered) = self.read_offered_candidates(
             empty,
             direction,
             statement,
@@ -4598,12 +4656,79 @@ JOIN temp.selected_resolution_stage_recipes recipe
         else {
             return Ok(CandidatePageVisit::Cancelled);
         };
+        // #15855: a placed child cannot add non-macro names to its parent.
+        // Filter only its dedicated terminal at the current lookup step.
+        // Never close the reason globally or alter a shared hydrated path.
+        // Parent item/attribute/derive uses keep their own surface markers;
+        // statement-generated local items are the separate baseline #15879.
+        // Macro channels from descendants (#15837/#15863) keep this terminal.
+        let mut non_macro_requests = std::collections::BTreeSet::new();
+        let mut placed = HashSet::new();
+        if direction == CandidateDirection::Forward
+            && mount.semantic_language() == crate::analyzer::Language::Rust
+            && offered.iter().any(|rows| !rows.is_empty())
+        {
+            let Some(proofs) = self
+                .selection
+                .active_placed_module_boundaries_of_mounts([mount.ordinal().get()], cancellation)?
+            else {
+                return Ok(CandidatePageVisit::Cancelled);
+            };
+            placed.extend(proofs.into_iter().map(|proof| proof.terminal));
+            // The cached structural proof must have an offered terminal before
+            // a request pays for namespace classification. Ordinary mounts and
+            // unrelated requests keep their existing work accounting (#15855).
+            let recipes = requests
+                .iter()
+                .enumerate()
+                .filter(|(ordinal, _)| {
+                    offered[*ordinal]
+                        .iter()
+                        .any(|row| placed.contains(&row.end_node))
+                })
+                .filter_map(|(ordinal, request)| {
+                    request.endpoint().symbols().fixed().first().map(|symbol| {
+                        (
+                            ordinal,
+                            SelectedLookupRecipeRequest {
+                                fragment,
+                                semantic: symbol.symbol(),
+                            },
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !recipes.is_empty() {
+                let lookups = recipes
+                    .iter()
+                    .map(|(_, request)| *request)
+                    .collect::<Vec<_>>();
+                let SelectedLookupRecipeReadOutcome::Ready(classified) =
+                    // Candidate admission owns the request/row charges. This
+                    // filter must not consume an aggregate allowance or withhold
+                    // other candidates in the same page (#15855).
+                    self.lookup_semantic_recipes(&lookups, cancellation, None)?
+                else {
+                    return Ok(CandidatePageVisit::Cancelled);
+                };
+                for ((ordinal, _), recipe) in recipes.iter().zip(classified.iter()) {
+                    if recipe.as_ref().is_some_and(|recipe| {
+                        recipe.identity_domain()
+                            == crate::analyzer::resolution::fact_source::language_identity_domain(
+                                crate::analyzer::Language::Rust,
+                            )
+                            && recipe.namespace() != ResolutionNamespace::Macro
+                    }) {
+                        non_macro_requests.insert(*ordinal);
+                    }
+                }
+            }
+        }
         let context = PathBodyContext { fragment };
         let mut page = Vec::with_capacity(maximum_page_rows);
         let mut work = 0_usize;
         let mut visit = CandidatePageVisit::Exhausted;
-        'requests: for ((ordinal, request), rows) in
-            requests.iter().enumerate().zip(offered.iter_mut())
+        'requests: for ((ordinal, request), rows) in requests.iter().enumerate().zip(offered.iter())
         {
             assert_eq!(
                 request.request_ordinal(),
@@ -4616,16 +4741,15 @@ JOIN temp.selected_resolution_stage_recipes recipe
             {
                 break;
             }
-            // Candidate-identity order inside a request is what the interior's
-            // merge of its sorted buckets produced, and it is what keeps a
-            // page-limited read's answer identical.
-            rows.sort_unstable_by_key(|row| row.identity);
             for row in rows.iter() {
                 work += 1;
                 if work.is_multiple_of(CANDIDATE_ROW_CANCELLATION_QUANTUM)
                     && cancellation.is_cancelled()
                 {
                     break 'requests;
+                }
+                if non_macro_requests.contains(&ordinal) && placed.contains(&row.end_node) {
+                    continue;
                 }
                 let offered_endpoint = decode_selected_endpoint(&context, row.node, &row.endpoint)?;
                 if !request.admits_candidate(&offered_endpoint) {
@@ -4669,7 +4793,7 @@ JOIN temp.selected_resolution_stage_recipes recipe
         requests: usize,
         arrays: &[&[String]],
         cancellation: &CancellationToken,
-    ) -> StoreResult<Option<Vec<Vec<OfferedCandidateRow>>>> {
+    ) -> StoreResult<Option<std::rc::Rc<Vec<Vec<OfferedCandidateRow>>>>> {
         if let Some(cache) = &self.candidate_cache
             && let Some(batch_size) = cache.graph_stage_read_batch_size
         {
@@ -4679,7 +4803,9 @@ JOIN temp.selected_resolution_stage_recipes recipe
             );
         }
         if empty {
-            return Ok(Some((0..requests).map(|_| Vec::new()).collect::<Vec<_>>()));
+            return Ok(Some(std::rc::Rc::new(
+                (0..requests).map(|_| Vec::new()).collect::<Vec<_>>(),
+            )));
         }
         let forward_key = ForwardCandidateReadKey {
             fragment,
@@ -4751,32 +4877,47 @@ JOIN temp.selected_resolution_stage_recipes recipe
                         CandidateDirection::Forward => row.get(2)?,
                         CandidateDirection::Reverse => row.get(3)?,
                     },
-                    endpoint: parse_endpoint_cells(&row.get::<_, String>(4)?),
+                    end_node: row.get(3)?,
+                    endpoint: parse_endpoint_cells(&super::stored_json_column::<_, String>(
+                        row, 4,
+                    )?)?,
                 });
             }
-            Ok(Some(offered))
+            // Candidate-identity order inside a request is what the interior's
+            // merge of its sorted buckets produced, and it is what keeps a
+            // page-limited read's answer identical across memo hits without
+            // cloning or re-sorting the row vectors.
+            for group in &mut offered {
+                group.sort_unstable_by_key(|row| row.identity);
+            }
+            Ok(Some(std::rc::Rc::new(offered)))
         })?;
         if let Some(rows) = result.as_ref() {
             match direction {
                 CandidateDirection::Forward => {
-                    let bytes = forward_key
-                        .arrays
-                        .iter()
-                        .flatten()
-                        .map(String::len)
-                        .sum::<usize>()
-                        .saturating_add(
-                            rows.iter().map(Vec::len).sum::<usize>().saturating_mul(512),
-                        );
+                    let bytes = offered_candidate_rows_bytes(
+                        std::mem::size_of::<ForwardCandidateReadKey>(),
+                        &forward_key.arrays,
+                        rows,
+                    );
                     self.selection
                         .forward_candidate_rows
                         .borrow_mut()
-                        .insert_bounded_weighed(forward_key, rows.clone(), bytes);
+                        .insert_bounded_weighed(forward_key, std::rc::Rc::clone(rows), bytes);
                 }
                 CandidateDirection::Reverse => {
                     if let Some(memo) = &self.reverse_candidate_read_memo {
-                        memo.borrow_mut()
-                            .insert(reverse_key.expect("reverse key"), rows.clone());
+                        let reverse_key = reverse_key.expect("reverse key");
+                        let bytes = offered_candidate_rows_bytes(
+                            std::mem::size_of::<ReverseCandidateReadKey>(),
+                            &reverse_key.arrays,
+                            rows,
+                        );
+                        memo.borrow_mut().insert_bounded_weighed(
+                            reverse_key,
+                            std::rc::Rc::clone(rows),
+                            bytes,
+                        );
                     }
                 }
             }
@@ -4810,7 +4951,8 @@ JOIN temp.selected_resolution_stage_recipes recipe
         let key_array = json_array(keys.iter().copied());
         // A cancelled read still reports the gaps it reached.
         let mut reached = Vec::new();
-        let mut read = || -> StoreResult<Option<Vec<(i64, i64, i64)>>> {
+        type ReferenceGapRows = Vec<(i64, i64, i64, i64)>;
+        let mut read = || -> StoreResult<Option<ReferenceGapRows>> {
             reached.clear();
             let read = self.read_statement(cancellation, |conn| {
                 let mut statement = conn.prepare_cached(&sql)?;
@@ -4821,7 +4963,7 @@ JOIN temp.selected_resolution_stage_recipes recipe
                     ":local_base":super::resolution_stage::codec::encode_semantic(SemanticId::local(0,0)),
                 })?;
                 while let Some(row) = rows.next()? {
-                    reached.push((row.get(0)?, row.get(1)?, row.get(2)?));
+                    reached.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
                     if cancellation.is_cancelled() {
                         return Ok(None);
                     }
@@ -4860,18 +5002,19 @@ JOIN temp.selected_resolution_stage_recipes recipe
                 self.memo_connection_tag(),
                 &mut || Ok(read()?.map(PointReadRows::reference_gaps)),
             )?
-            .map(PointReadRows::into_reference_gaps),
+            .map(PointReadRows::into_reference_gaps)
+            .transpose()?,
             None => read()?,
         };
         let cancelled = rows.is_none();
         let mut fragment = ResolutionCompletion::Complete;
         let mut local = HashMap::<i64, ResolutionCompletion>::default();
-        for (covers, subject, reason) in rows.unwrap_or(reached) {
-            let completion = ResolutionCompletion::incomplete([
-                ResolutionIncompleteReason::UnsupportedSemantic(
+        for (covers, subject, reason, origin) in rows.unwrap_or(reached) {
+            let completion =
+                ResolutionCompletion::incomplete([ResolutionIncompleteReason::from_coverage_gap(
                     super::resolution_stage::codec::decode_semantic(reason),
-                ),
-            ]);
+                    super::resolution_prepare::resolution_rows::gap_origin_from_code(origin)?,
+                )]);
             if covers == 0 {
                 fragment = fragment.combine(&completion);
             } else {
@@ -5132,7 +5275,7 @@ JOIN temp.selected_resolution_stage_recipes recipe
         let Some(share) = self.point_reads else {
             return read();
         };
-        Ok(read_through_point_share(
+        read_through_point_share(
             share,
             PointReadKey::reference_sites(
                 self.selection.routing_digest(),
@@ -5144,7 +5287,8 @@ JOIN temp.selected_resolution_stage_recipes recipe
             self.memo_connection_tag(),
             &mut || Ok(read()?.map(PointReadRows::reference_sites)),
         )?
-        .map(PointReadRows::into_reference_sites))
+        .map(PointReadRows::into_reference_sites)
+        .transpose()
     }
 
     /// One blob's site rows, by key, in one statement for the whole call.
@@ -5507,9 +5651,67 @@ JOIN temp.selected_resolution_stage_recipes recipe
         }
     }
 
-    /// Group a batch of fragment-local semantics by the mount that owns them,
-    /// each with its blob-local key, so that a batch costs one statement per
-    /// blob.
+    /// Read the Go namespace bits from the same ordinary site rows and staged
+    /// semantic rows used by endpoint classification.
+    pub(crate) fn go_definition_namespaces(
+        &self,
+        nodes: &[BindingNodeId],
+        definitions: &[(BindingNodeId, SemanticId)],
+        cancellation: &CancellationToken,
+    ) -> StoreResult<
+        Option<HashMap<BindingNodeId, crate::analyzer::resolution::GoDefinitionNamespaces>>,
+    > {
+        let Some(mut namespaces) =
+            stage::go_definition_namespaces(self.selection, nodes, cancellation)?
+        else {
+            return Ok(None);
+        };
+        let definition_keys = definitions
+            .iter()
+            .filter_map(|(node, definition)| {
+                definition.local_key().map(|key| (*node, i64::from(key)))
+            })
+            .collect::<HashMap<_, _>>();
+        let Some(groups) = self.grouped_endpoint_node_keys(nodes, cancellation) else {
+            return Ok(None);
+        };
+        for (ordinal, members) in groups {
+            let record = &*self.mount_record(ordinal)?;
+            if record.semantic_language() != crate::analyzer::Language::Go {
+                continue;
+            }
+            let Some(sites) = self.read_site_rows(
+                record.blob_id(),
+                members
+                    .iter()
+                    .filter_map(|(node, _)| definition_keys.get(node).copied()),
+                cancellation,
+            )?
+            else {
+                return Ok(None);
+            };
+            for (node, _) in members {
+                if let Some(bits) = definition_keys
+                    .get(&node)
+                    .and_then(|key| sites.get(key))
+                    .and_then(|site| site.go_definition_namespaces)
+                {
+                    let value =
+                        crate::analyzer::resolution::GoDefinitionNamespaces::from_bits(bits);
+                    if let Some(previous) = namespaces.insert(node, value)
+                        && previous != value
+                    {
+                        return Err(invalid_fact(format!(
+                            "ordinary and stage Go endpoint namespaces disagree: {node:?}, {previous:?}, {value:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(Some(namespaces))
+    }
+
+    /// Group fragment-local semantics by owning mount for batched reads.
     #[allow(clippy::type_complexity)]
     fn group_semantics_by_mount(
         &self,
@@ -5694,10 +5896,17 @@ JOIN temp.selected_resolution_stage_recipes recipe
                 .iter()
                 .filter_map(|&ordinal| self.selected_position(ordinal)),
         );
+        let bytes = std::mem::size_of::<PathEndpointHeaderReadKey>()
+            .saturating_add(key.explicit_mounts.as_ref().map_or(0, String::capacity))
+            .saturating_add(
+                ordinals
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<SelectedResolutionMountOrdinal>()),
+            );
         self.selection
             .path_endpoint_header_memo()
             .borrow_mut()
-            .insert(key, ordinals);
+            .insert_bounded_weighed(key, ordinals, bytes);
         Ok(())
     }
 
@@ -6305,6 +6514,7 @@ fn read_reference_local_path_evidence(
                     &mut || Ok(read()?.map(PointReadRows::reference_evidence)),
                 )?
                 .map(PointReadRows::into_reference_evidence)
+                .transpose()?
             }
             None => read()?,
         };
@@ -6566,7 +6776,7 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
             false
         } else {
             let sql =
-                super::resolution_operation::jvm_context::jvm_named_package_member_targets_sql();
+                super::resolution_operation::jvm_context::jvm_named_package_member_presence_sql();
             let mut statement = conn.prepare_cached(&sql)?;
             statement.exists(rusqlite::params![
                 package,
@@ -7044,16 +7254,6 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
         let Some(stage_catalog) = stage::scope_nodes(self.selection, nodes, cancellation)? else {
             return Ok(None);
         };
-        let mut go_namespaces = if self.selection.has_go_semantics() {
-            let Some(namespaces) =
-                stage::go_definition_namespaces(self.selection, nodes, cancellation)?
-            else {
-                return Ok(None);
-            };
-            namespaces
-        } else {
-            HashMap::default()
-        };
         // Generated include boundaries have catalog identity without a node
         // payload. Registration proves membership, not a synthetic node kind.
         let mut catalog_only = stage_catalog.into_keys().collect::<HashSet<_>>();
@@ -7061,6 +7261,7 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
             return Ok(None);
         };
         let mut go_mounts = HashSet::<SelectedResolutionMountOrdinal>::default();
+        let mut ordinary_definitions = Vec::new();
 
         for (ordinal, members) in groups {
             let record = &*self.mount_record(ordinal)?;
@@ -7078,43 +7279,12 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
             else {
                 return Ok(None);
             };
-            let go_sites = if record.semantic_language() == crate::analyzer::Language::Go {
-                let Some(sites) = self.read_site_rows(
-                    record.blob_id(),
-                    ordinary.values().filter_map(|payload| match payload {
-                        Some(BindingNodeKind::Definition(semantic)) => {
-                            semantic.local_key().map(i64::from)
-                        }
-                        _ => None,
-                    }),
-                    cancellation,
-                )?
-                else {
-                    return Ok(None);
-                };
-                sites
-            } else {
-                HashMap::default()
-            };
             for (node, key) in members {
                 let Some(payload) = ordinary.get(&key) else {
                     continue;
                 };
-                if let Some(BindingNodeKind::Definition(semantic)) = payload
-                    && let Some(bits) = semantic
-                        .local_key()
-                        .and_then(|key| go_sites.get(&i64::from(key)))
-                        .and_then(|site| site.go_definition_namespaces)
-                {
-                    let namespaces =
-                        crate::analyzer::resolution::GoDefinitionNamespaces::from_bits(bits);
-                    if let Some(previous) = go_namespaces.insert(node, namespaces)
-                        && previous != namespaces
-                    {
-                        return Err(invalid_fact(format!(
-                            "ordinary and stage Go endpoint namespaces disagree: {node:?}, {previous:?}, {namespaces:?}"
-                        )));
-                    }
+                if let Some(BindingNodeKind::Definition(definition)) = payload {
+                    ordinary_definitions.push((node, *definition));
                 }
                 match payload {
                     Some(payload) => {
@@ -7150,6 +7320,16 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
                 }
             }
         }
+        let mut go_namespaces = if self.selection.has_go_semantics() {
+            let Some(namespaces) =
+                self.go_definition_namespaces(nodes, &ordinary_definitions, cancellation)?
+            else {
+                return Ok(None);
+            };
+            namespaces
+        } else {
+            HashMap::default()
+        };
         let mut go_members = HashMap::default();
         if self.selection.has_go_semantics() {
             let mut definitions = payloads
@@ -7503,19 +7683,23 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
                             role: row.get(3)?,
                             site_kind: row.get(4)?,
                         };
-                        let body: String = row.get(5)?;
+                        let body: String = super::stored_json_column(row, 5)?;
                         let activation: Option<i64> = row.get(6)?;
                         bodies.insert(
                             key,
                             CandidatePathRow {
                                 start_node,
                                 end_node,
-                                body: parse_path_body(&body),
-                                activation: activation.map(|ordinal| {
-                                    u32::try_from(ordinal).expect(
-                                        "a stored root import activation fits a source offset",
-                                    )
-                                }),
+                                body: parse_path_body(&body)?,
+                                activation: activation
+                                    .map(|ordinal| {
+                                        u32::try_from(ordinal).map_err(|_| {
+                                            StoreError::corrupt(format!(
+                                                "invalid root import activation: {ordinal}"
+                                            ))
+                                        })
+                                    })
+                                    .transpose()?,
                                 origin,
                             },
                         );
@@ -7793,7 +7977,7 @@ fn reverse_completion_from_rows(
 /// the answer query, never by the all-host exclusion proof query.
 pub(in crate::analyzer::store) fn ordinary_reverse_gap_rows_sql() -> String {
     format!(
-        "{} SELECT g.host,g.covers,g.node,g.lookup,g.gap_key,g.reason_key,EXISTS(SELECT 1 FROM temp.selected_resolution_scope_mounts scope WHERE scope.mount_ordinal=g.host) AND (:scope IS NULL OR g.host IN(SELECT value FROM json_each(:scope))) AND ({}) FROM raw_gaps g WHERE {}",
+        "{} SELECT g.host,g.covers,g.node,g.lookup,g.gap_key,g.reason_key,g.origin,EXISTS(SELECT 1 FROM temp.selected_resolution_scope_mounts scope WHERE scope.mount_ordinal=g.host) AND (:scope IS NULL OR g.host IN(SELECT value FROM json_each(:scope))) AND ({}) FROM raw_gaps g WHERE {}",
         ordinary_reverse_gap_projection_sql(),
         super::resolution_stage::frontier_completion::effective_gap_remains_sql(),
         super::resolution_stage::frontier_completion::QUALIFIED_GAP_REMAINS_SQL
@@ -7848,8 +8032,9 @@ impl ReverseCoverageEvidence {
         };
 
         let host = BindingFragmentId::at_ordinal(row.get(0)?);
-        let reason = ResolutionIncompleteReason::UnsupportedSemantic(
+        let reason = ResolutionIncompleteReason::from_coverage_gap(
             super::resolution_stage::codec::decode_semantic(row.get(5)?),
+            super::resolution_prepare::resolution_rows::gap_origin_from_code(row.get(6)?)?,
         );
         let covers: i64 = row.get(1)?;
         let gap = if covers == 0 {
@@ -7889,7 +8074,7 @@ impl ReverseCoverageEvidence {
             host,
             gap,
             reason,
-            eligible: row.get(6)?,
+            eligible: row.get(7)?,
         })
     }
 }
@@ -8324,6 +8509,7 @@ impl RawSiteRow {
 pub(crate) struct OfferedCandidateRow {
     identity: CandidatePathIdentity,
     node: i64,
+    end_node: i64,
     endpoint: ParsedEndpointCells,
 }
 
@@ -10365,7 +10551,11 @@ fn completion_reason(
             Some(ResolutionIncompleteReason::InconsistentPrecedence(semantic))
         }
         (ResolutionCompletionReasonKind::OpenBoundary, None, Some(semantic), Some(status)) => {
-            Some(ResolutionIncompleteReason::OpenBoundary { semantic, status })
+            Some(ResolutionIncompleteReason::OpenBoundary {
+                semantic,
+                status,
+                provenance: None,
+            })
         }
         (ResolutionCompletionReasonKind::UnsupportedSemantic, None, Some(semantic), None) => {
             Some(ResolutionIncompleteReason::UnsupportedSemantic(semantic))
@@ -10427,6 +10617,19 @@ fn gap_reason_semantic(
         ))
     })?;
     Ok(SemanticId::local(ordinal.get(), key))
+}
+
+/// A gap names its origin only when its reason row exists. Synthetic rows and
+/// rows written before provenance was stored keep the semantic-only reason
+/// instead of failing the whole read.
+fn coverage_gap_reason(
+    semantic: SemanticId,
+    origin: Option<crate::analyzer::resolution::LoweringGapOrigin>,
+) -> ResolutionIncompleteReason {
+    match origin {
+        Some(origin) => ResolutionIncompleteReason::from_coverage_gap(semantic, origin),
+        None => ResolutionIncompleteReason::UnsupportedSemantic(semantic),
+    }
 }
 
 fn gap_identity_digest(
@@ -10785,7 +10988,7 @@ mod root_prefix_tests {
                     let decoded = decode_selected_endpoint(
                         &context,
                         row.get(3).unwrap(),
-                        &parse_endpoint_cells(&cells),
+                        &parse_endpoint_cells(&cells).unwrap(),
                     )
                     .unwrap();
                     if ordinal < batch.len() {
@@ -11011,10 +11214,11 @@ impl crate::analyzer::resolution::SelectedContextPathSource
         }
         let paths = stage::context_paths(self.selection, context, cancellation)?;
         if let Some(paths) = &paths {
+            let bytes = context_path_rows_bytes(std::mem::size_of::<ContextReadIdentity>(), paths);
             cache
                 .context_snapshots
                 .borrow_mut()
-                .insert(key, paths.clone());
+                .insert_bounded_weighed(key, paths.clone(), bytes);
         }
         Ok(paths)
     }
@@ -11079,10 +11283,19 @@ impl crate::analyzer::resolution::SelectedContextPathSource
                 stats.context_decoded_rows += decoded_rows;
                 stats.context_max_batch = stats.context_max_batch.max(page.len());
             });
-            cache
-                .context_paths
-                .borrow_mut()
-                .insert(key, std::rc::Rc::new(rows.clone()));
+            let bytes = context_path_rows_bytes(
+                std::mem::size_of::<ContextPathReadKey>().saturating_add(
+                    key.candidates
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<CandidatePathIdentity>()),
+                ),
+                &rows,
+            );
+            cache.context_paths.borrow_mut().insert_bounded_weighed(
+                key,
+                std::rc::Rc::new(rows.clone()),
+                bytes,
+            );
             hydrated.extend(rows);
         }
         let mut seen = crate::hash::HashSet::default();
@@ -11242,6 +11455,14 @@ pub(crate) struct CandidatePathReadMemo {
     pub(crate) statements: usize,
 }
 impl CandidatePathReadMemo {
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn weighed_bytes(&self) -> usize {
+        self.rows.weighed_bytes()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_empty_for_test(&self) -> bool {
         self.rows.is_empty()
@@ -11252,6 +11473,161 @@ impl CandidatePathReadMemo {
     pub(crate) fn counts_for_test(&self) -> (usize, usize, usize, usize) {
         let (fills, refusals) = self.rows.bounded_counts();
         (self.statements, fills, refusals, self.rows.weighed_bytes())
+    }
+}
+
+#[cfg(test)]
+mod reverse_memo_bounds_tests {
+    use super::*;
+
+    fn sample_offered_row(label: &str) -> OfferedCandidateRow {
+        let endpoint_json = format!(r#"[["{label}","extra"],null,[],null]"#);
+        OfferedCandidateRow {
+            identity: CandidatePathIdentity::new(
+                BindingFragmentId::at_ordinal(1),
+                PartialPathId::local(1, 1),
+            ),
+            node: 7,
+            end_node: 7,
+            endpoint: parse_endpoint_cells(&endpoint_json).unwrap(),
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14266: unbounded reverse_rows and boundary_candidate_read_memo grew to 466 MiB across long-lived selected operations"
+    )]
+    fn reverse_and_boundary_memos_charge_weighed_bytes_and_trigger_dormant_bounds() {
+        let cache = UnconditionalCandidateCache::for_operation();
+        let big_label = "x".repeat(4096);
+        let rows = std::rc::Rc::new(vec![
+            (0..256)
+                .map(|_| sample_offered_row(&big_label))
+                .collect::<Vec<_>>(),
+        ]);
+        let key = ReverseCandidateReadKey {
+            direct_write_epoch: 0,
+            scope: [1; 32],
+            fragment: BindingFragmentId::at_ordinal(1),
+            blob_id: 42,
+            request_count: 1,
+            arrays: vec![vec!["root".to_string()]],
+        };
+        let single_bytes = offered_candidate_rows_bytes(
+            std::mem::size_of::<ReverseCandidateReadKey>(),
+            &key.arrays,
+            &rows,
+        );
+        assert!(
+            single_bytes > 1024 * 1024,
+            "nested ParsedEndpointCells heap bytes must be weighed (got {single_bytes})"
+        );
+        // Only 3 entries (< 512 entry cap) must still cross a 2 MiB dormant byte threshold
+        // and refuse admission past the 16 MiB ExactReadMemo byte cap.
+        let mut admitted = 0_usize;
+        let mut refused = 0_usize;
+        for blob_id in 0..32_i64 {
+            let entry_key = ReverseCandidateReadKey {
+                blob_id,
+                ..key.clone()
+            };
+            if cache.reverse_rows.borrow_mut().insert_bounded_weighed(
+                entry_key,
+                std::rc::Rc::clone(&rows),
+                single_bytes,
+            ) {
+                admitted += 1;
+            } else {
+                refused += 1;
+            }
+            if blob_id == 2 {
+                assert!(
+                    cache.exceeds_bounds(512, 2 * 1024 * 1024),
+                    "exceeds_bounds must detect weighed reverse_rows bytes even with 3 entries"
+                );
+            }
+        }
+        assert!(
+            admitted > 0 && refused > 0,
+            "admitted={admitted} refused={refused}"
+        );
+        assert!(
+            cache.reverse_rows.borrow().weighed_bytes() <= 16 * 1024 * 1024,
+            "reverse_rows must stay within ExactReadMemo byte cap"
+        );
+
+        let mut branches = BoundaryCandidateBranches::default();
+        let reason = ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::local(1, 1));
+        branches.unkeyed = vec![(0, reason); 4096];
+        branches
+            .by_shared_lookup
+            .insert(SharedNameId::interned(1), vec![(1, reason); 4096]);
+        let branches = std::rc::Rc::new(branches);
+        let bkey = BoundaryCandidateReadKey {
+            direct_write_epoch: 0,
+            covers: 1,
+            mount_set: [2; 32],
+            lookup_set: Some(vec![0, 1]),
+            visit_mounts: None,
+        };
+        let bbytes = boundary_candidate_branches_bytes(&bkey, &branches);
+        assert!(
+            bbytes > 128 * 1024,
+            "BoundaryCandidateBranches heap bytes must be weighed (got {bbytes})"
+        );
+        let mut bmemo: ExactReadMemo<
+            BoundaryCandidateReadKey,
+            std::rc::Rc<BoundaryCandidateBranches>,
+        > = ExactReadMemo::default();
+        let mut badmitted = 0_usize;
+        let mut brefused = 0_usize;
+        for epoch in 0..256_u64 {
+            let entry_key = BoundaryCandidateReadKey {
+                direct_write_epoch: epoch,
+                ..bkey.clone()
+            };
+            if bmemo.insert_bounded_weighed(entry_key, std::rc::Rc::clone(&branches), bbytes) {
+                badmitted += 1;
+            } else {
+                brefused += 1;
+            }
+        }
+        assert!(
+            badmitted > 0 && brefused > 0,
+            "boundary_candidate_read_memo must stop admitting past its byte cap (admitted={badmitted} refused={brefused})"
+        );
+        assert!(bmemo.weighed_bytes() <= 16 * 1024 * 1024);
+
+        let endpoint = EndpointSignature::new(
+            BindingNodeId::local(1, 1),
+            StackPattern::closed(Vec::<SemanticId>::new()),
+            StackPattern::closed(Vec::<BindingNodeId>::new()),
+        );
+        let small_path = PartialPath::new(
+            endpoint.clone(),
+            endpoint.clone(),
+            Vec::new(),
+            Vec::new(),
+            ResolutionCompletion::Complete,
+        );
+        let large_witness = vec![WitnessStep::Node(BindingNodeId::local(1, 2)); 1024];
+        let large_path = PartialPath::new(
+            endpoint.clone(),
+            endpoint,
+            Vec::new(),
+            large_witness,
+            ResolutionCompletion::Complete,
+        );
+        let cid = CandidatePathIdentity::new(
+            BindingFragmentId::at_ordinal(1),
+            PartialPathId::local(1, 1),
+        );
+        let small_bytes = context_path_rows_bytes(0, &[(cid, small_path)]);
+        let large_bytes = context_path_rows_bytes(0, &[(cid, large_path)]);
+        assert!(
+            large_bytes >= small_bytes + 1024 * std::mem::size_of::<WitnessStep>(),
+            "context_path_rows_bytes must count owned PartialPath heap allocations (small={small_bytes} large={large_bytes})"
+        );
     }
 }
 
@@ -11454,8 +11830,9 @@ mod occurrence_arena_synthetic_reference_tests {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
             assert!(
-                arena_plan.iter().any(|step| step
-                    .contains("SEARCH source_occurrence_arenas USING PRIMARY KEY (blob_id=?)")),
+                arena_plan.iter().any(|step| step.contains(
+                    "SEARCH source_occurrence_arenas USING INTEGER PRIMARY KEY (rowid=?)"
+                )),
                 "{state:?}: {arena_plan:#?}"
             );
             assert!(

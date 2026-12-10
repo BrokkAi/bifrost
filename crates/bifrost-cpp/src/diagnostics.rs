@@ -24,13 +24,16 @@ use brokk_bifrost_core::analyzer::model::{
     SemanticAbsenceProof, SemanticDiagnostic, SemanticDiagnosticDomain,
     SemanticDiagnosticIncompleteReason, SemanticDiagnosticReport,
 };
+use brokk_bifrost_core::analyzer::project::Project;
+use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
 use brokk_bifrost_core::analyzer::semantic_diagnostics::{node_range, node_text};
 use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
 use brokk_bifrost_core::analyzer::tree_walk::collect_parse_errors;
 use brokk_bifrost_core::analyzer::{ProjectFile, Range};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
-use brokk_bifrost_core::path_utils::rel_path_string;
+use brokk_bifrost_core::path_utils::{normalize_relative_path_from, rel_path_string};
 use brokk_bifrost_core::text_utils::compute_line_starts;
+use std::collections::BTreeSet;
 use std::path::Path;
 use tree_sitter::{Node, Parser, Tree};
 
@@ -103,7 +106,7 @@ pub fn collect_cpp_semantic_diagnostics(
 
     let mut closures = Vec::with_capacity(contexts.len());
     for context in contexts.iter() {
-        match prove_include_closure(file, source, context) {
+        match prove_include_closure(analyzer.project(), file, source, context) {
             Ok(closure) => closures.push((context, closure)),
             // One unprovable configuration sinks the file: a name absent from
             // the configurations that did prove out may well be present in the
@@ -268,6 +271,7 @@ fn has_parse_errors(root: Node<'_>) -> bool {
 /// The walk uses an explicit stack for both the file queue and the node walk,
 /// so neither a deep include chain nor a deeply nested AST recurses.
 fn prove_include_closure(
+    project: &dyn Project,
     source_file: &ProjectFile,
     source: &str,
     context: &CppCompileContext,
@@ -326,14 +330,18 @@ fn prove_include_closure(
                             },
                         );
                     };
-                    let header = resolve_project_header(&file, &include, context)?;
-                    let Ok(header_source) = header.read_to_string() else {
-                        return Err(
-                            SemanticDiagnosticIncompleteReason::MissingDependencyDiscovery {
-                                boundary: BoundaryStatus::ExternalDeclaredUnindexed,
-                            },
-                        );
-                    };
+                    let header = resolve_project_header(project, &file, &include, context)?;
+                    // The admitted header's bytes come from the same selected
+                    // view that admitted its path, so an overlay or pinned
+                    // revision supplies the text the closure parses.
+                    let header_source = project.read_source(&header).map_err(|error| {
+                        SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable {
+                            detail: format!(
+                                "included header `{}` could not be read from the selected view: {error}",
+                                rel_path_string(&header)
+                            ),
+                        }
+                    })?;
                     pending.push((header, header_source));
                 }
                 "preproc_def" | "preproc_function_def" => {
@@ -468,23 +476,60 @@ fn quoted_include_path(node: Node<'_>, source: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Resolve a quoted include to the one project header the selected view
+/// admits.
+///
+/// Candidates are the workspace-relative coordinates the include path names
+/// under the including file's directory and each project include root. Each
+/// one is judged by the selected view, not by the live disk. A candidate the
+/// view refuses, cannot decide, or finds nonregular could be the header the
+/// compiler picks, so it stops the proof instead of counting as absent.
 fn resolve_project_header(
+    project: &dyn Project,
     source_file: &ProjectFile,
     include: &str,
     context: &CppCompileContext,
 ) -> Result<ProjectFile, SemanticDiagnosticIncompleteReason> {
-    let mut candidates = HashSet::default();
+    let mut coordinates = BTreeSet::new();
     if let Some(source_parent) = source_file.abs_path().parent().map(Path::to_path_buf) {
         for root in
             std::iter::once(source_parent).chain(context.project_include_roots.iter().cloned())
         {
-            let candidate = root.join(include);
-            if candidate.is_file() && candidate.starts_with(source_file.root()) {
-                candidates.insert(candidate);
+            let Ok(under_root) = root
+                .join(include)
+                .strip_prefix(source_file.root())
+                .map(Path::to_path_buf)
+            else {
+                continue;
+            };
+            // Lexical normalization makes `a/../h.h` and `h.h` one coordinate;
+            // a path that climbs out of the project names no project header.
+            if let Some(coordinate) = normalize_relative_path_from(Path::new(""), &under_root)
+                && !coordinate.as_os_str().is_empty()
+            {
+                coordinates.insert(coordinate);
             }
         }
     }
-    match candidates.len() {
+    let mut admitted = Vec::new();
+    let mut unavailable = Vec::new();
+    for coordinate in coordinates {
+        match project.lookup_literal(&coordinate) {
+            (Some(file), _) => admitted.push(file),
+            (None, WorkspacePathKind::Absent | WorkspacePathKind::Directory) => {}
+            (None, kind) => unavailable.push((coordinate, kind)),
+        }
+    }
+    if !unavailable.is_empty() {
+        return Err(
+            SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable {
+                detail: format!(
+                    "`#include \"{include}\"` has candidate headers the selected view does not admit as regular files (path, cause): {unavailable:?}"
+                ),
+            },
+        );
+    }
+    match admitted.len() {
         // The build declares the header; no project file supplies it, so its
         // declarations exist somewhere nothing here has indexed.
         0 => Err(
@@ -492,16 +537,7 @@ fn resolve_project_header(
                 boundary: BoundaryStatus::ExternalDeclaredUnindexed,
             },
         ),
-        1 => Ok(ProjectFile::new(
-            source_file.root().to_path_buf(),
-            candidates
-                .into_iter()
-                .next()
-                .expect("one candidate")
-                .strip_prefix(source_file.root())
-                .expect("candidate inside project")
-                .to_path_buf(),
-        )),
+        1 => Ok(admitted.pop().expect("one admitted header")),
         // Several include roots supply the same name. Picking one would mean
         // reimplementing the compiler's search order.
         _ => Err(SemanticDiagnosticIncompleteReason::UnsupportedSemantics {

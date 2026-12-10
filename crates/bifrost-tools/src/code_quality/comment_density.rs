@@ -9,6 +9,7 @@
 //! shared helper's silent-skip contract.
 
 use crate::code_quality::sanitize_table_cell;
+use crate::searchtools::summaries::SummaryIncompleteReason;
 
 use brokk_bifrost_core::analyzer::model::CommentDensityStats;
 
@@ -44,7 +45,15 @@ pub struct ReportCommentDensityForCodeUnitResult {
     pub report: String,
     /// `true` when the markdown report was clipped to `max_lines` rendered lines.
     pub truncated: bool,
+    /// Always serialized. `false` when any read behind the report failed or
+    /// was refused, so a declaration the walk could not see is not read as
+    /// one without comments (#12929).
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
+
+crate::code_quality::impl_read_completed_report!(ReportCommentDensityForCodeUnitResult);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportCommentDensityForFilesParams {
@@ -65,7 +74,15 @@ pub struct ReportCommentDensityForFilesResult {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub ambiguous_paths: Vec<AmbiguousPathInput>,
+    /// Always serialized. `false` when any read behind the report failed or
+    /// was refused, so a declaration the walk could not see is not read as
+    /// one without comments (#12929).
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
+
+crate::code_quality::impl_read_completed_report!(ReportCommentDensityForFilesResult);
 
 /// MCP `report_comment_density_for_code_unit` handler. Looks up the requested
 /// symbol, selects the first parsed definition that supports density, then renders the per-symbol
@@ -74,23 +91,79 @@ pub fn report_comment_density_for_code_unit(
     analyzer: &dyn IAnalyzer,
     params: ReportCommentDensityForCodeUnitParams,
 ) -> ReportCommentDensityForCodeUnitResult {
-    let key = params.fq_name.trim();
-    if key.is_empty() {
-        return ReportCommentDensityForCodeUnitResult {
-            report: "Missing fqName.".to_string(),
-            truncated: false,
-        };
-    }
     let cap = if params.max_lines > 0 {
         params.max_lines
     } else {
         DEFAULT_COMMENT_DENSITY_MAX_LINES
     };
+    let mut result = crate::code_quality::with_read_completion(analyzer, || {
+        comment_density_for_code_unit_report(analyzer, params)
+    });
+    apply_line_cap(&mut result, cap);
+    result
+}
+
+/// The cap counts the whole report. When the read completion added its
+/// trailing `Incomplete:` line, that line and the omission footer of a clipped
+/// body both keep a line of the `cap`, so the notice survives and neither is
+/// what pushes the result over the cap.
+fn apply_line_cap(result: &mut ReportCommentDensityForCodeUnitResult, cap: i32) {
+    let notice = if result.complete {
+        None
+    } else {
+        result
+            .report
+            .rsplit_once('\n')
+            .map(|(body, notice)| (body.to_owned(), notice.to_owned()))
+    };
+    let Some((body, notice)) = notice else {
+        let (report, truncated) = truncate_to_line_cap(std::mem::take(&mut result.report), cap);
+        result.report = report;
+        result.truncated = truncated;
+        return;
+    };
+    let body_lines: Vec<&str> = body.lines().collect();
+    let cap = cap.max(1) as usize;
+    if body_lines.len() < cap {
+        result.report = format!("{body}\n{notice}");
+        result.truncated = false;
+    } else if cap == 1 {
+        result.report = notice;
+        result.truncated = !body.is_empty();
+    } else {
+        let kept = cap - 2;
+        let footer = omission_footer(body_lines.len() - kept);
+        result.report = body_lines[..kept]
+            .iter()
+            .copied()
+            .chain([footer.as_str(), notice.as_str()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        result.truncated = true;
+    }
+}
+
+/// The report before its scope's read completion is folded in.
+fn comment_density_for_code_unit_report(
+    analyzer: &dyn IAnalyzer,
+    params: ReportCommentDensityForCodeUnitParams,
+) -> ReportCommentDensityForCodeUnitResult {
+    let key = params.fq_name.trim();
+    if key.is_empty() {
+        return ReportCommentDensityForCodeUnitResult {
+            report: "Missing fqName.".to_string(),
+            truncated: false,
+            complete: true,
+            incomplete_reason: None,
+        };
+    }
     let defs = analyzer.get_definitions(key);
     if defs.is_empty() {
         return ReportCommentDensityForCodeUnitResult {
             report: format!("No definition found for: {key}"),
             truncated: false,
+            complete: true,
+            incomplete_reason: None,
         };
     }
     let Some(stats) = defs
@@ -100,10 +173,17 @@ pub fn report_comment_density_for_code_unit(
         return ReportCommentDensityForCodeUnitResult {
             report: COMMENT_DENSITY_UNAVAILABLE.to_string(),
             truncated: false,
+            complete: true,
+            incomplete_reason: None,
         };
     };
-    let (report, truncated) = truncate_to_line_cap(format_comment_density_for_unit(&stats), cap);
-    ReportCommentDensityForCodeUnitResult { report, truncated }
+    // The caller applies the line cap, after the completion notice is known.
+    ReportCommentDensityForCodeUnitResult {
+        report: format_comment_density_for_unit(&stats),
+        truncated: false,
+        complete: true,
+        incomplete_reason: None,
+    }
 }
 
 /// MCP `report_comment_density_for_files` handler. For each requested file
@@ -112,6 +192,16 @@ pub fn report_comment_density_for_code_unit(
 /// Unsupported files and missing files produce single-line placeholders so the
 /// output stays useful when callers pass mixed lists.
 pub fn report_comment_density_for_files(
+    analyzer: &dyn IAnalyzer,
+    params: ReportCommentDensityForFilesParams,
+) -> ReportCommentDensityForFilesResult {
+    crate::code_quality::with_read_completion(analyzer, || {
+        comment_density_for_files_report(analyzer, params)
+    })
+}
+
+/// The report before its scope's read completion is folded in.
+fn comment_density_for_files_report(
     analyzer: &dyn IAnalyzer,
     params: ReportCommentDensityForFilesParams,
 ) -> ReportCommentDensityForFilesResult {
@@ -141,9 +231,38 @@ pub fn report_comment_density_for_files(
         let trimmed = input.trim();
         let display = if trimmed.is_empty() { input } else { trimmed };
         let file = match resolver.resolve_literal(trimmed) {
-            ResolvedFileInput::File(file) if file.exists() => file,
+            ResolvedFileInput::File(file)
+                if brokk_bifrost_analysis::path_utils::project_path_present(
+                    analyzer.project(),
+                    file.rel_path(),
+                ) =>
+            {
+                file
+            }
             ResolvedFileInput::File(_) | ResolvedFileInput::NotFound(_) => {
                 lines.push(format!("- Missing file (skipped): `{display}`"));
+                files_shown += 1;
+                continue;
+            }
+            ResolvedFileInput::AnalyzerOwned(item) => {
+                lines.push(format!(
+                    "- Analyzer-owned path (skipped): `{}` ({})",
+                    item.input, item.class
+                ));
+                files_shown += 1;
+                continue;
+            }
+            ResolvedFileInput::Blocked { input, kind } => {
+                lines.push(format!(
+                    "- Refused file (skipped): `{}` ({})",
+                    input,
+                    match kind {
+                        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Refused => {
+                            "the path resolves outside the workspace"
+                        }
+                        _ => "the workspace cannot certify this path",
+                    }
+                ));
                 files_shown += 1;
                 continue;
             }
@@ -216,6 +335,8 @@ pub fn report_comment_density_for_files(
         report: lines.join("\n"),
         truncated: rows_truncated || files_truncated,
         ambiguous_paths,
+        complete: true,
+        incomplete_reason: None,
     }
 }
 
@@ -247,8 +368,12 @@ fn truncate_to_line_cap(text: String, max_lines: i32) -> (String, bool) {
     }
     let kept: Vec<&str> = text.lines().take(cap).collect();
     let omitted = line_count - cap;
-    let truncated_text = format!("{}\n\n... ({omitted} more lines omitted)", kept.join("\n"));
+    let truncated_text = format!("{}\n\n{}", kept.join("\n"), omission_footer(omitted));
     (truncated_text, true)
+}
+
+fn omission_footer(omitted: usize) -> String {
+    format!("... ({omitted} more lines omitted)")
 }
 
 #[cfg(test)]
@@ -275,6 +400,77 @@ mod tests {
                               \x20       int y = 2;\n\
                               \x20   }\n\
                               }\n";
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15918: a two-line incomplete report gained a leading blank third line"
+    )]
+    fn two_line_incomplete_report_has_no_leading_blank_line() {
+        use crate::searchtools::summaries::{ReadCompleted, SummaryIncompleteReason};
+        let mut result = ReportCommentDensityForCodeUnitResult {
+            report: "one\ntwo\nthree".into(),
+            truncated: false,
+            complete: true,
+            incomplete_reason: None,
+        };
+        result.mark_read_incomplete(SummaryIncompleteReason::Cancelled);
+        apply_line_cap(&mut result, 2);
+        assert_eq!(result.report.lines().count(), 2);
+        assert!(!result.report.starts_with('\n'));
+        assert!(
+            result
+                .report
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("Incomplete:")
+        );
+        assert!(result.truncated);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15918: a clipped incomplete comment-density report put the omission footer and the notice outside max_lines"
+    )]
+    fn the_completion_notice_counts_against_the_line_cap() {
+        use crate::searchtools::summaries::{ReadCompleted, SummaryIncompleteReason};
+        let ten_lines = (1..=10)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let make = || ReportCommentDensityForCodeUnitResult {
+            report: ten_lines.clone(),
+            truncated: false,
+            complete: true,
+            incomplete_reason: None,
+        };
+        let notice = crate::searchtools::summaries::read_incomplete_notice(Some(
+            SummaryIncompleteReason::SemanticEvidenceUnavailable,
+        ));
+
+        let mut result = make();
+        result.mark_read_incomplete(SummaryIncompleteReason::SemanticEvidenceUnavailable);
+        apply_line_cap(&mut result, 4);
+        let lines = result.report.lines().collect::<Vec<_>>();
+        assert_eq!(lines.last(), Some(&notice.as_str()), "{}", result.report);
+        assert!(result.truncated);
+        // The omission footer and the notice both sit inside the cap.
+        assert_eq!(lines.len(), 4, "{}", result.report);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("line ")).count(), 2);
+        assert_eq!(lines[2], "... (8 more lines omitted)");
+
+        // A cap of one keeps only the notice, and says content was dropped.
+        let mut tight = make();
+        tight.mark_read_incomplete(SummaryIncompleteReason::SemanticEvidenceUnavailable);
+        apply_line_cap(&mut tight, 1);
+        assert_eq!(tight.report, notice);
+        assert!(tight.truncated);
+
+        // A complete report is capped as before.
+        let mut complete = make();
+        apply_line_cap(&mut complete, 4);
+        assert!(complete.truncated && complete.report.starts_with("line 1\nline 2"));
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

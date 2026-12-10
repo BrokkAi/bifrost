@@ -175,6 +175,32 @@ impl ClassRangeIndex {
             .min_by_key(|(length, _)| *length)
             .map(|(_, resolved)| resolved)
     }
+
+    pub fn estimated_retained_bytes(&self) -> usize {
+        use crate::allocation_size::allocation_size;
+        std::mem::size_of::<Self>()
+            + allocation_size(self.ranges.capacity().saturating_mul(std::mem::size_of::<(
+                usize,
+                usize,
+                CodeUnit,
+                String,
+            )>()))
+            + self
+                .ranges
+                .iter()
+                .map(|(_, _, unit, fqn)| {
+                    unit.retained_bytes()
+                        .saturating_sub(std::mem::size_of::<CodeUnit>())
+                        .saturating_add(allocation_size(fqn.capacity()))
+                })
+                .sum::<usize>()
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for ClassRangeIndex {
+    fn retained_bytes(&self) -> usize {
+        self.estimated_retained_bytes()
+    }
 }
 
 /// Broad semantic category of a proven usage reference. The categories stay
@@ -474,6 +500,27 @@ pub struct UsageEdges<K = String> {
     /// resolved over, `None` when the inventory was complete. The edges stand;
     /// what they do not hold may be in a source the inventory missed.
     pub incomplete_inventory: Option<Vec<crate::analyzer::query_batch::QueryIncompleteReason>>,
+    #[doc(hidden)]
+    pub retention_charge: crate::retention_budget::LazyRetentionCharge,
+}
+
+impl<K> crate::retention_budget::SelfCharged for UsageEdges<K> {
+    fn allocation_charge(&self) -> &crate::retention_budget::AllocationCharge {
+        self.retention_charge.allocation_charge()
+    }
+}
+
+impl<K> UsageEdges<K> {
+    #[doc(hidden)]
+    pub fn charge_to_budget(
+        &self,
+        budget: &crate::retention_budget::RetentionBudget,
+        payload_bytes: usize,
+    ) -> bool {
+        self.retention_charge.ensure_charged(budget.owner_id(), || {
+            crate::retention_budget::AllocationCharge::acquire(budget, payload_bytes)
+        })
+    }
 }
 
 // Hand-written so the bound is `K: Ord` (BTreeMap), not `K: Default` that
@@ -488,6 +535,7 @@ impl<K: Ord> Default for UsageEdges<K> {
             unproven_sites_complete: true,
             unresolved_relative_imports: BTreeMap::new(),
             incomplete_inventory: None,
+            retention_charge: Default::default(),
         }
     }
 }
@@ -950,6 +998,29 @@ impl<K: NodeKey> PerFileEdges<K> {
             return;
         };
         for &callee in candidates {
+            self.record_unproven_target(input, callee.clone(), name, kind, start, end);
+        }
+    }
+
+    /// Record matching terminal candidates accepted by the caller.
+    pub fn record_unproven_name_filtered(
+        &mut self,
+        input: &FileEdgeScanInput<'_, K>,
+        name: &str,
+        start: usize,
+        end: usize,
+        mut keep: impl FnMut(&K) -> bool,
+    ) {
+        let kind = CodeUnitType::Function;
+        let normalized = input.knowledge.normalize_terminal_name(name, kind);
+        let Some(candidates) = input
+            .nodes_by_terminal
+            .get(&kind)
+            .and_then(|index| index.get(normalized.as_ref()))
+        else {
+            return;
+        };
+        for &callee in candidates.iter().filter(|candidate| keep(candidate)) {
             self.record_unproven_target(input, callee.clone(), name, kind, start, end);
         }
     }

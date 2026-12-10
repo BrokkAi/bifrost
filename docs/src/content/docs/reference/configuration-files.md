@@ -45,6 +45,12 @@ directory. A workspace outside any Git repository keeps the cache under its own
 root. `BIFROST_CACHE_ROOT` and `BIFROST_CACHE_DIR` move it; see
 [Environment Variables](/reference/environment/).
 
+If Git tracks a cache database in that default directory, Bifrost warns and
+uses a separate per-repository directory under the machine-level cache instead.
+The tracked file is left untouched. If no machine-level cache location can be
+determined, Bifrost uses a temporary-directory cache and says so in the warning.
+The choice remains fixed for the life of the process.
+
 | Entry | Purpose |
 | --- | --- |
 | `bifrost_cache.v<N>.db` and its `-wal` and `-shm` files | SQLite analyzer database. `<N>` is the cache schema version that the running build reads. Different Bifrost versions use different files in the same directory. Collection preserves the running build's file and chooses at most one other by most recent use. Extra versioned files are removed regardless of age; the retained other file is removed after two weeks without use. A busy store stays until a later collection. |
@@ -108,12 +114,6 @@ Two dependency-discovery modes run a tool:
   which only a Rust embedding selects. By default it reads build files.
 
 See [Semantic Packs Reference](/reference/semantic-packs/).
-
-### Files That Other Programs Write
-
-The VS Code extension can offer to replace a `.gitignore` line that ignores
-all of `.bifrost` with `.bifrost/cache/`. Its suppression command writes
-records to a suppression file in `.bifrost/`. See [VS Code](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/vscode.md).
 
 ## Machine-Level Files
 

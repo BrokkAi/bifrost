@@ -12,3 +12,14 @@
 # Replaced the numbered literal `php-value-semantics-v14`.
 11570-slice2a-token-files
 13434-php-foreach-object-value-gap
+17164-php-strict-literal-comparison
+17178-17179-php-comparison-taint-and-closure
+17531-php-conditional-expression-value-flow
+17808-php-match-switch-subject-parentheses
+17745-php-parameter-declaration-anchor
+17746-php-commented-first-class-callable
+18787-php-unpacked-call-arguments
+18957-php-undefined-temporaries-definitions
+19036-constructor-preserves-allocation
+19149-php-byvalue-captures-and-magic-constants
+19246-php-inline-closure-calls

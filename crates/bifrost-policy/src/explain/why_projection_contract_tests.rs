@@ -87,6 +87,7 @@ fn proof_preserves_multiple_reason_labels_with_separators() {
             )
             .unwrap();
             crate::projection::TaintProjectionPayload {
+                gap_sites: Default::default(),
                 engine: None,
                 scope: None,
                 projections: vec![projected],

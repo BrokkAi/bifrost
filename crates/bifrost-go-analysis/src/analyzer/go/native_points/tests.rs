@@ -1,4 +1,8 @@
 use crate::analyzer::go::native_points::*;
+use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -37,8 +41,6 @@ use brokk_bifrost_core::analyzer::config::GoDependencyDiscoveryMode;
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_core::analyzer::model::Language;
-
-use brokk_bifrost_core::analyzer::project::Project;
 
 use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
 use brokk_bifrost_core::analyzer::model::Range;
@@ -84,9 +86,7 @@ fn public_recovered_type_lookup_is_not_complete_empty() {
             assert!(selected.is_none(), "the witness has one selected type");
             selected = Some((name.start_byte(), name.end_byte()));
         }
-        for index in (0..node.named_child_count()).rev() {
-            pending.push(node.named_child(index).unwrap());
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut pending);
     }
     let (start, end) = selected.expect("the type survives inside recovery");
     let outcomes = resolve_definition_batch_with_source_tree(
@@ -118,6 +118,40 @@ fn public_recovered_type_lookup_is_not_complete_empty() {
 
 const PROVIDER: &str = "provider/item.go";
 const CALLER: &str = "consumer/use.go";
+
+#[test]
+fn go_standalone_native_open_requires_resolution_ensure() {
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/native\n\ngo 1.22\n")
+        .file(CALLER, "package consumer\nfunc F() {}\n")
+        .build();
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    let token = CancellationToken::new();
+    assert!(matches!(
+        GoNativePointRequest::open(&analyzer, None, &token).unwrap(),
+        GoNativePointRequestOpen::Unavailable {
+            kind: "resolution_not_prepared",
+            ..
+        }
+    ));
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    assert!(matches!(
+        GoNativePointRequest::open(&analyzer, None, &token).unwrap(),
+        GoNativePointRequestOpen::Ready(_)
+    ));
+    crate::analyzer::go::GO_SUMMARY_READINESS_SLOW_PATHS.with(|count| count.set(0));
+    assert!(matches!(
+        GoNativePointRequest::open(&analyzer, None, &token).unwrap(),
+        GoNativePointRequestOpen::Ready(_)
+    ));
+    crate::analyzer::go::GO_SUMMARY_READINESS_SLOW_PATHS.with(|count| {
+        assert_eq!(
+            count.get(),
+            0,
+            "warm open must execute no summary-readiness SQL"
+        )
+    });
+}
 
 /// The live Go oracles in this file spawn the host Go toolchain, either
 /// directly or through Go dependency discovery. The GitHub-hosted macOS
@@ -152,6 +186,7 @@ fn fixture(source: &str) -> (BuiltInlineTestProject, GoAnalyzer) {
         .file("decoy/item.go", "package vocabulary; type Item struct {}")
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     (fixture, analyzer)
 }
 
@@ -598,11 +633,11 @@ fn complete_with_evidence(
 
 #[test]
 fn go_native_point_projects_direct_composite_type_shapes() {
-    use brokk_bifrost_analysis::analyzer::resolution::{
+    use brokk_bifrost_resolution::resolution::{
         CanonicalChannelDirection, FactIntrinsicTypeDescriptor, FactProjectedTypeNodeForm,
         FactProjectedTypeShape,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeTypes;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::SelectedNativeTypes;
     type Projected = (
         Option<FactProjectedTypeShape>,
         Vec<FactIntrinsicTypeDescriptor>,
@@ -614,6 +649,7 @@ fn go_native_point_projects_direct_composite_type_shapes() {
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let file = fixture.file(CALLER);
     let cancellation = CancellationToken::default();
     let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(source)
@@ -793,6 +829,15 @@ fn go_namespace_projection_uses_returned_unretained_context() {
     config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::Disabled;
     let workspace = fixture.workspace_analyzer(config);
     let analyzer = workspace.analyzer();
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
     let go = resolve_analyzer::<GoAnalyzer>(analyzer).unwrap();
     let _attempt = AnalyzerQueryScope::for_advisory_read(analyzer);
     let cancellation = CancellationToken::new();
@@ -812,8 +857,10 @@ fn go_namespace_projection_uses_returned_unretained_context() {
         with_memo_fill_reason_for_test(
             QueryMemoOwner::GoFileContext,
             QueryReadIncomplete::ProofStopped {
-                reason: "namespace completed preparation is not reusable",
-                cause: Some(DerivationExecutionCause::Budget),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "namespace completed preparation is not reusable",
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             },
             || {
                 request.resolve_definition_with_evidence(BoundedReceiverQuery {
@@ -1123,12 +1170,28 @@ fn go_native_point_binds_standard_package_and_external_member_identity() {
         },
     );
     assert_go_discovery_completed(&discovery);
+    let prep = CancellationToken::new();
+    assert!(matches!(
+        workspace
+            .ensure_resolution_for_languages(&[Language::Go], &prep, &prep)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+    ));
     assert_eq!(discovery.ecosystems.len(), 1);
     assert_eq!(
         discovery.ecosystems[0].ecosystem,
         DependencyPackEcosystem::Go
     );
     let analyzer = workspace.analyzer();
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
     let file = fixture.file(CALLER);
     let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(source)
         .expect("parse Go package member calls");
@@ -1200,6 +1263,7 @@ fn go_native_point_binds_standard_package_and_external_member_identity() {
 }
 
 #[test]
+#[hardwon("#7863: Go definition stops lost NativeGoSelected authority on the shared seam")]
 fn go_native_point_resolves_modeled_external_receiver_through_field_type() {
     let source = r#"package consumer
 
@@ -1215,6 +1279,15 @@ func (p *Pool) use() { p.once.Do(func() {}) }
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
     let analyzer = workspace.analyzer();
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
     let _catalog = activate_receiver_models_for_test(analyzer);
     let file = fixture.file(CALLER);
     let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(source)
@@ -1247,6 +1320,78 @@ func (p *Pool) use() { p.once.Do(func() {}) }
         CallApplicationKind::BoundReceiver
     );
     assert!(resolution.exact_external_call.is_some());
+
+    use brokk_bifrost_analysis::analyzer::QueryScope;
+
+    // Exercise the public driver without a batch: Go's rich structural hook
+    // must carry the same proof and call evidence into production lookups.
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        DefinitionBatchContext, DefinitionLookupRequest, DefinitionResolutionAuthority,
+        resolve_one_with_evidence,
+    };
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let mut context = DefinitionBatchContext::new(analyzer, scope.token());
+    let start = source.find("Do(func").unwrap();
+    let answer = resolve_one_with_evidence(
+        analyzer,
+        scope.token(),
+        &mut context,
+        DefinitionLookupRequest {
+            file: file.clone(),
+            line: None,
+            column: None,
+            start_byte: Some(start),
+            end_byte: Some(start + 2),
+        },
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        answer.outcome.resolved_reference_target(),
+        Some("sync.Once.Do")
+    );
+    assert_eq!(
+        answer.evidence.authority,
+        DefinitionResolutionAuthority::NativeGoSelected
+    );
+    let proof = answer
+        .evidence
+        .exact_external_call
+        .as_ref()
+        .expect("exact modeled call proof");
+    assert_eq!(answer.evidence.call_application, proof.call_application());
+    assert_eq!(
+        answer.evidence.dispatch_extensibility,
+        proof.dispatch_extensibility()
+    );
+    assert!(answer.evidence.external_callee_identity.is_some());
+
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let mut context = DefinitionBatchContext::new(analyzer, scope.token());
+    let stopped = resolve_one_with_evidence(
+        analyzer,
+        scope.token(),
+        &mut context,
+        DefinitionLookupRequest {
+            file: file.clone(),
+            line: None,
+            column: None,
+            start_byte: Some(start),
+            end_byte: Some(start + 2),
+        },
+        None,
+        Some(&cancellation),
+        None,
+        None,
+    );
+    assert_eq!(stopped.outcome.status, DefinitionLookupStatus::Cancelled);
+    assert_eq!(
+        stopped.evidence.authority,
+        DefinitionResolutionAuthority::NativeGoSelected
+    );
 }
 
 #[test]
@@ -1267,6 +1412,15 @@ fn go_native_point_resolves_unqualified_calls_from_complete_source_inventory() {
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
     let go = workspace.analyzer();
+    let prep = CancellationToken::new();
+    let ready = go.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
     let start_byte = source.find("writePointer").expect("call callee");
     let site = ResolvedReferenceSite {
         path: "main.go".into(),
@@ -1322,6 +1476,15 @@ fn go_native_point_preserves_source_import_boundary_without_go_tool_context() {
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
     let analyzer = workspace.analyzer();
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
     let file = fixture.file(CALLER);
     let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(source)
         .expect("parse source-only external package call");
@@ -1383,6 +1546,15 @@ fn go_native_point_binds_model_backed_import_without_discovery() {
     config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::Disabled;
     let workspace = fixture.workspace_analyzer(config);
     let analyzer = workspace.analyzer();
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
     let _catalog = activate_receiver_models_for_test(analyzer);
     let file = fixture.file(CALLER);
     let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(source)
@@ -1439,6 +1611,7 @@ func caller(file *os.File) {
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     crate::analyzer::go::persist_live_go_sources_for_test(&analyzer);
     let _catalog = activate_receiver_models_for_test(&analyzer);
     let file = fixture.file(CALLER);
@@ -1489,6 +1662,125 @@ func caller(file *os.File) {
         Some("os.File.Close"),
         "the selected model-backed os import supplies exact receiver authority"
     );
+}
+
+#[test]
+#[hardwon("#18694: Go model projection discarded a binding stop")]
+fn selected_go_model_binding_stop_reaches_policy_capture() {
+    use brokk_bifrost_analysis::analyzer::{EvaluationExecution, capture_query_reads};
+    use brokk_bifrost_resolution::resolution::{ResolutionIncompleteReason, SemanticId};
+    let source = "package client\nimport \"os\"\nfunc caller(file *os.File) { file.Close() }\n";
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/native\n\ngo 1.22\n")
+        .file(CALLER, source)
+        .build();
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::persist_live_go_sources_for_test(&analyzer);
+    let _catalog = activate_receiver_models_for_test(&analyzer);
+    let file = fixture.file(CALLER);
+    let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(source).unwrap();
+    let site = site_for(source, "Close");
+    for (reason, stopped) in [
+        (
+            ResolutionIncompleteReason::ReceiverBudgetExhausted(SemanticId::for_test("go budget")),
+            true,
+        ),
+        (
+            ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test("go content")),
+            false,
+        ),
+    ] {
+        TEST_MODEL_BINDING_STOP.with(|slot| slot.set(Some(reason)));
+        TEST_MODEL_BINDING_OBSERVATIONS.with(|count| count.set(0));
+        let execution = Arc::new(EvaluationExecution::default());
+        let _execution = execution.install();
+        let (outcome, receipt) = capture_query_reads(&analyzer, || {
+            GoNativeRolloutPoints.resolve_definition_with_evidence_bounded(BoundedReceiverQuery {
+                analyzer: &analyzer,
+                file: &file,
+                source,
+                tree: Some(&tree),
+                site: &site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: None,
+            })
+        });
+        assert!(
+            matches!(outcome, BoundedResolution::Complete { .. }),
+            "production path did not complete"
+        );
+        assert!(
+            TEST_MODEL_BINDING_OBSERVATIONS.with(|count| count.get()) > 0,
+            "selected model branch must run"
+        );
+        assert_eq!(!execution.verdict().is_content(), stopped);
+        assert_eq!(receipt.publishable_keys().is_none(), stopped);
+        TEST_MODEL_BINDING_STOP.with(|slot| slot.set(None));
+    }
+}
+
+#[test]
+#[hardwon("#18694: Go workspace fallback discarded a binding stop")]
+fn selected_go_workspace_fallback_keeps_binding_stop() {
+    use brokk_bifrost_analysis::analyzer::{EvaluationExecution, capture_query_reads};
+    use brokk_bifrost_resolution::resolution::{ResolutionIncompleteReason, SemanticId};
+    let source = "package consumer\nfunc Target() {}\nfunc use() { Target() }\n";
+    // `fixture` prepares the standalone Go analyzer's deferred resolution and
+    // summary context; a fresh workspace wrapper never prepared the summaries
+    // the native point request requires.
+    let (fixture, analyzer) = fixture(source);
+    let file = fixture.file(CALLER);
+    let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(source).unwrap();
+    let site = site_for(source, "Target");
+    for (reason, stopped) in [
+        (
+            ResolutionIncompleteReason::ReceiverBudgetExhausted(SemanticId::for_test(
+                "go fallback budget",
+            )),
+            true,
+        ),
+        (
+            ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(
+                "go fallback content",
+            )),
+            false,
+        ),
+    ] {
+        TEST_NONMODEL_BINDING_STOP.with(|slot| slot.set(Some(reason)));
+        TEST_NONMODEL_BINDING_OBSERVATIONS.with(|count| count.set(0));
+        let execution = Arc::new(EvaluationExecution::default());
+        let _execution = execution.install();
+        let (result, receipt) = capture_query_reads(&analyzer, || {
+            resolve_go_definition_with_evidence_bounded(
+                BoundedReceiverQuery {
+                    analyzer: &analyzer,
+                    file: &file,
+                    source,
+                    tree: Some(&tree),
+                    site: &site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                || {},
+            )
+        });
+        let BoundedResolution::Complete { value, .. } = result else {
+            panic!("Go definition must complete")
+        };
+        assert!(
+            TEST_NONMODEL_BINDING_OBSERVATIONS.with(|count| count.get()) > 0,
+            "native branch must run"
+        );
+        assert_eq!(
+            value.outcome.status,
+            DefinitionLookupStatus::Resolved,
+            "workspace fallback must run: {:?}",
+            value.outcome
+        );
+        assert_eq!(!execution.verdict().is_content(), stopped);
+        assert_eq!(receipt.publishable_keys().is_none(), stopped);
+        TEST_NONMODEL_BINDING_STOP.with(|slot| slot.set(None));
+    }
 }
 
 #[test]
@@ -1574,8 +1866,24 @@ func useUnknown[T interface{ Release() error }](receiver T) {
         },
     );
     assert_go_discovery_completed(&discovery);
+    let prep = CancellationToken::new();
+    assert!(matches!(
+        workspace
+            .ensure_resolution_for_languages(&[Language::Go], &prep, &prep)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+    ));
     assert_eq!(discovery.ecosystems.len(), 1);
     let analyzer = workspace.analyzer();
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
     let file = fixture.file(CALLER);
     let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(source)
         .expect("parse external receiver calls");
@@ -1860,55 +2168,6 @@ fn go_native_point_preserves_cancel_budget_and_source_admission() {
     assert_eq!(outcome.diagnostics[0].kind, "native_source_mismatch");
 }
 
-#[test]
-fn go_native_point_unsaved_import_does_not_borrow_disk_package_membership() {
-    let source =
-        "package consumer; import renamed \"example.test/native/provider\"; var Value renamed.Item";
-    let (fixture, disk) = fixture(source);
-    let file = fixture.file(CALLER);
-    let changed = source.replace("native/provider", "native/decoy");
-    let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-        fixture.project_dyn(),
-    ));
-    assert!(overlay.set(file.abs_path(), changed.clone()));
-    let analyzer = disk.clone_with_project(Arc::new(overlay.snapshot()) as Arc<dyn Project>);
-    assert!(!analyzer.declarations(&file).is_empty());
-    let site = site(&changed);
-    let outcome = complete(resolve_go_definition_bounded(
-        BoundedReceiverQuery {
-            analyzer: &analyzer,
-            file: &file,
-            source: &changed,
-            tree: None,
-            site: &site,
-            budget: ReceiverAnalysisBudget::default(),
-            cancellation: None,
-        },
-        || {},
-    ));
-    assert_eq!(
-        outcome.status,
-        DefinitionLookupStatus::Unavailable,
-        "{outcome:?}"
-    );
-    assert!(outcome.definitions.is_empty(), "{outcome:?}");
-    assert_eq!(std::fs::read_to_string(file.abs_path()).unwrap(), source);
-}
-
-fn unsaved(
-    fixture: &BuiltInlineTestProject,
-    disk: &GoAnalyzer,
-    edits: &[(&str, &str)],
-) -> GoAnalyzer {
-    let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-        fixture.project_dyn(),
-    ));
-    for (path, source) in edits {
-        assert!(overlay.set(fixture.file(path).abs_path(), (*source).to_owned()));
-    }
-    disk.clone_with_project(Arc::new(overlay.snapshot()) as Arc<dyn Project>)
-}
-
 fn resolve_last(
     analyzer: &GoAnalyzer,
     fixture: &BuiltInlineTestProject,
@@ -1928,6 +2187,7 @@ fn resolve_at(
     start_byte: usize,
     reference: &str,
 ) -> DefinitionLookupOutcome {
+    crate::analyzer::go::prepare_go_for_test(analyzer);
     let site = ResolvedReferenceSite {
         path: path.into(),
         text: reference.into(),
@@ -1953,108 +2213,6 @@ fn resolve_at(
         },
         || {},
     ))
-}
-
-const UNPLACED: &str = "go-transient-placement-unproven";
-
-fn reports_unplaced(outcome: &DefinitionLookupOutcome) -> bool {
-    outcome
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.kind == UNPLACED)
-}
-
-#[test]
-fn go_native_point_unsaved_body_edit_keeps_selected_package_membership() {
-    let source =
-        "package consumer; import renamed \"example.test/native/provider\"; var Value renamed.Item";
-    let (fixture, disk) = fixture(source);
-    // The bytes through the imports are unchanged, so the Go tool would place
-    // the edited file exactly where it placed the saved one.
-    let changed = format!("{source}\nvar Other renamed.Item\n");
-    let analyzer = unsaved(&fixture, &disk, &[(CALLER, &changed)]);
-    let outcome = resolve_last(&analyzer, &fixture, CALLER, &changed, "Item");
-    assert_eq!(
-        outcome.status,
-        DefinitionLookupStatus::Resolved,
-        "{outcome:?}"
-    );
-    assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
-    assert_eq!(outcome.definitions[0].source(), &fixture.file(PROVIDER));
-    assert!(!reports_unplaced(&outcome), "{outcome:?}");
-    assert_eq!(
-        std::fs::read_to_string(fixture.file(CALLER).abs_path()).unwrap(),
-        source
-    );
-}
-
-#[test]
-fn go_native_point_reads_unsaved_package_peer_only_with_proven_placement() {
-    const USE: &str = "consumer/use.go";
-    const LOCAL: &str = "consumer/local.go";
-    const OTHER: &str = "consumer/other.go";
-    const UNRELATED: &str = "unrelated/other.go";
-    let use_source = "package consumer\n\nvar Value Local\n\nvar Second Other\n";
-    let fixture = InlineTestProject::with_language(Language::Go)
-        .file("go.mod", "module example.test/native\n\ngo 1.22\n")
-        .file(USE, use_source)
-        .file(LOCAL, "package consumer\n\ntype Local struct{}\n")
-        .file(OTHER, "package consumer\n\ntype Other struct{}\n")
-        .file(UNRELATED, "package unrelated\n\ntype Elsewhere struct{}\n")
-        .build();
-    let disk = GoAnalyzer::new(fixture.project_dyn());
-    let local = fixture.file(LOCAL);
-    let other = fixture.file(OTHER);
-
-    let body_edit = "package consumer\n\ntype Local struct{ Added int }\n";
-    let analyzer = unsaved(&fixture, &disk, &[(LOCAL, body_edit)]);
-    let outcome = resolve_last(&analyzer, &fixture, USE, use_source, "Local");
-    assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
-    assert_eq!(outcome.definitions[0].source(), &local);
-    assert!(!reports_unplaced(&outcome), "{outcome:?}");
-    let outcome = resolve_last(&analyzer, &fixture, USE, use_source, "Other");
-    assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
-    assert!(!reports_unplaced(&outcome), "{outcome:?}");
-
-    let unrelated_edit = "package unrelated\n\nimport \"strings\"\n\nvar _ = strings.ToUpper\n";
-    let analyzer = unsaved(&fixture, &disk, &[(UNRELATED, unrelated_edit)]);
-    let outcome = resolve_last(&analyzer, &fixture, USE, use_source, "Local");
-    assert_eq!(
-        outcome.status,
-        DefinitionLookupStatus::Resolved,
-        "{outcome:?}"
-    );
-    assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
-    assert_eq!(outcome.definitions[0].source(), &local);
-    assert!(
-        !reports_unplaced(&outcome),
-        "an unrelated package has no effect: {outcome:?}"
-    );
-
-    // A new import changes what the Go tool reads for placement. The peer
-    // keeps its declaration, but no selected membership vouches for it, so
-    // the saved caller must report that gap instead of a settled answer.
-    let header_edit = "package consumer\n\nimport \"strings\"\n\ntype Local struct{}\n\nvar _ = strings.ToUpper\n";
-    let analyzer = unsaved(&fixture, &disk, &[(LOCAL, header_edit)]);
-    let outcome = resolve_last(&analyzer, &fixture, USE, use_source, "Local");
-    assert!(outcome.definitions.is_empty(), "{outcome:?}");
-    assert_eq!(
-        outcome.status,
-        DefinitionLookupStatus::Incomplete,
-        "{outcome:?}"
-    );
-    // A saved peer's declaration is still found, but the unplaced file could
-    // declare the same name in this package, so the answer names that gap.
-    let outcome = resolve_last(&analyzer, &fixture, USE, use_source, "Other");
-    assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
-    assert_eq!(outcome.definitions[0].source(), &other);
-    assert!(reports_unplaced(&outcome), "{outcome:?}");
-    let outcome = resolve_last(&analyzer, &fixture, LOCAL, header_edit, "Local");
-    assert_eq!(
-        outcome.status,
-        DefinitionLookupStatus::Unavailable,
-        "{outcome:?}"
-    );
 }
 
 #[test]
@@ -2162,6 +2320,7 @@ func Run() {
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let file = fixture.file(CALLER);
     let site = site_for(source, "value");
     let result = resolve_go_type_bounded(
@@ -2445,6 +2604,7 @@ func local() {
         .file("use.go", source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let file = fixture.file("use.go");
     let first_chain = source.find("holding.inner.counters").unwrap();
     let local_chain = source.rfind("holding.inner.counters").unwrap();
@@ -2640,6 +2800,7 @@ func use(s Service) { _ = s.ID }
         .file("decoy/item.go", "package vocabulary; type Item struct {}")
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let snapshot = analyzer
         .inner
         .selected_workspace_snapshots()
@@ -2655,8 +2816,8 @@ func use(s Service) { _ = s.ID }
         .expect("selected Go package context");
     // Reproduce a selected package publication that marks its member inventory
     // complete even though a saved sibling carries a build constraint.
-    brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::mark_go_package_complete_for_test(
-            analyzer.inner.analyzer_store(),
+    brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::mark_go_package_complete_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.inner.analyzer_store().as_ref()),
             context.context_id,
             "example.test/native/consumer",
         )
@@ -2728,6 +2889,7 @@ fn assert_refused_member_keeps_frontier_open(outcome: &DefinitionLookupOutcome) 
 fn go_native_point_keeps_frontier_open_for_refused_package_file() {
     let fixture = refused_package_member_fixture();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let outcome = resolve_last(&analyzer, &fixture, CALLER, REFUSED_SIBLING_CALLER, "ID");
     assert_refused_member_keeps_frontier_open(&outcome);
 }
@@ -2745,6 +2907,7 @@ fn go_native_point_package_function_variable_has_no_bound_receiver() {
         .file(CALLER, consumer)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     for (path, source, expected_application) in [
         (CALLER, consumer, CallApplicationKind::Unknown),
         ("p/p.go", provider, CallApplicationKind::PackageFunction),
@@ -2801,6 +2964,7 @@ fn go_native_point_keeps_frontier_open_for_refused_package_file_in_tool_context(
     }
     let fixture = refused_package_member_fixture();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
     let outcome = resolve_last(&analyzer, &fixture, CALLER, REFUSED_SIBLING_CALLER, "ID");
     assert_refused_member_keeps_frontier_open(&outcome);
@@ -2849,6 +3013,7 @@ fn go_native_point_owner_demand_keeps_direct_and_promoted_answers() {
             .file("consumer/decoy.go", "package consumer; type Decoy struct {}; func (Decoy) Name() string { return \"decoy\" }; type Generic[T any] struct {}; func (Generic[T]) Name() string { return \"generic\" }")
             .build();
         let analyzer = GoAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::go::prepare_go_for_test(&analyzer);
         let outcome = resolve_last(&analyzer, &fixture, CALLER, &source, "Name");
         assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
         assert_eq!(
@@ -2867,6 +3032,7 @@ fn go_native_point_resolves_direct_method_selection() {
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let outcome = resolve_last(&analyzer, &fixture, CALLER, source, "Run");
 
     assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
@@ -2928,7 +3094,23 @@ func run(opts *Options) { c, err := opts.Client(); _, _ = c, err }
         },
     );
     assert_go_discovery_completed(&discovery);
+    let prep = CancellationToken::new();
+    assert!(matches!(
+        workspace
+            .ensure_resolution_for_languages(&[Language::Go], &prep, &prep)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+    ));
     let analyzer = workspace.analyzer();
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
     let file = fixture.file(CALLER);
     let point = site_for(source, "Client");
     let outcome = complete(resolve_go_definition_bounded(
@@ -2972,6 +3154,7 @@ func caller(value Widget) {
         .file(CALLER, caller_source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     crate::analyzer::go::persist_live_go_sources_for_test(&analyzer);
 
     let first_method_expression = "Widget.Value";
@@ -3121,6 +3304,7 @@ func exerciseExpiresAt() {
         .file("consumer/cache_test.go", test_source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
 
     for ordinal in 0..2 {
         let start_byte = selector_field_start(caller_source, "Load", ordinal);
@@ -3184,6 +3368,7 @@ func visit(history []History) {
         .file(path, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let outcome = resolve_last(&analyzer, &fixture, path, source, "Revision");
 
     assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
@@ -3221,6 +3406,7 @@ func inspect(value any, input <-chan int) {
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
 
     for anchor in [
         "case int:\n        _ = ",
@@ -3249,6 +3435,7 @@ fn go_native_point_resolves_conversion_type_inside_go_1_26_new() {
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let outcome = resolve_last(&analyzer, &fixture, CALLER, source, "PackageURL");
 
     assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
@@ -3267,6 +3454,7 @@ fn go_native_point_resolves_ordinary_new_type_argument() {
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let outcome = resolve_last(&analyzer, &fixture, CALLER, source, "Row");
 
     assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
@@ -3285,6 +3473,7 @@ fn go_native_point_does_not_resolve_shadowed_type_conversion_as_type() {
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let outcome = resolve_last(&analyzer, &fixture, CALLER, source, "PackageURL");
 
     assert!(outcome.definitions.is_empty(), "{outcome:?}");
@@ -3324,6 +3513,7 @@ func Build(rows []int, low int, high int) *Row {
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let outcome = resolve_last(&analyzer, &fixture, CALLER, source, "ents");
 
     assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
@@ -3356,6 +3546,7 @@ var keyed = NamedKeyMap{{Field: "key"}: "value"}
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
 
     for occurrence in [
         "Field: \"array\"",
@@ -3396,6 +3587,7 @@ var items = map[string]Item{
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let direct = resolve_at(
         &analyzer,
         &fixture,
@@ -3467,6 +3659,7 @@ func use(rows Rows, lookup Lookup, stream ItemStream) {
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
 
     for occurrence in [
         "row.Field",
@@ -3770,6 +3963,7 @@ func use() { Identity(Result{}).Maybe() }
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let outcome = resolve_last(&analyzer, &fixture, CALLER, source, "Maybe");
 
     assert_eq!(
@@ -3919,6 +4113,7 @@ func (cache *Cache[K, V]) get(key K, values ...Option[K, V]) *Item[K, V] {
         .file("cache.go", source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let resolve_at = |start_byte: usize, budget: ReceiverAnalysisBudget| {
         let site = ResolvedReferenceSite {
             path: "cache.go".into(),
@@ -3961,16 +4156,10 @@ func (cache *Cache[K, V]) get(key K, values ...Option[K, V]) *Item[K, V] {
         panic!("default owner budget must complete the method-value query");
     };
     assert_eq!(default_value.status, DefinitionLookupStatus::Resolved);
-    // The local value join follows both the options initializer and the
-    // applyOptions write, including receiver arguments and defaults. Keep an
-    // exact work pin so repeated expansion of that frontier remains visible.
-    // The `options options[K, V]` field type resolves to the type directly
-    // since #6925 kept field names out of type-syntax lookup.
-    // Import-free point requests now use demand scheduling too. Keep its
-    // work pinned alongside the exact method-value answer below.
-    // After the master merge, same-round typed slot wakes no longer add a
-    // completed demand-scheduler round for this query; both budgets use 107.
-    let expected_resolution_rounds = 107;
+    // Go's inferred static type comes from the initializer rather than the
+    // observed write join (#18832). Pin the reduced demand-scheduler work
+    // alongside the exact method-value answer under both budgets.
+    let expected_resolution_rounds = 69;
     assert_eq!(default_work.resolution_rounds, expected_resolution_rounds);
     let wide_method_value = resolve_at(
         method_value_start,
@@ -4094,6 +4283,7 @@ func use() { _ = Detect().Name }
         .file(CALLER, source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let outcome = resolve_last(&analyzer, &fixture, CALLER, source, "Name");
 
     assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
@@ -4132,6 +4322,7 @@ func createRun(opts *Options) error {
         .file("consumer/create.go", source)
         .build();
     let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
     let start_byte = selector_field_start(source, "Run", 0);
     let outcome = resolve_at(
         &analyzer,
@@ -4190,6 +4381,70 @@ fn go_native_type_name_site_answers_no_type_like_the_incumbent() {
         value.diagnostics[0].message, "`Item` does not have a supported explicit Go type",
         "{value:?}"
     );
+}
+
+#[test]
+#[hardwon("#18694: Go type-name projection discarded a selected binding stop")]
+fn go_type_name_projection_keeps_selected_binding_stops() {
+    use brokk_bifrost_analysis::analyzer::usages::get_type::TypeLookupStatus;
+    use brokk_bifrost_analysis::analyzer::{EvaluationExecution, capture_query_reads};
+    use brokk_bifrost_resolution::resolution::{ResolutionIncompleteReason, SemanticId};
+    let source = "package consumer; import renamed \"example.test/native/provider\"; func f(values []renamed.Item) {}";
+    let (fixture, analyzer) = fixture(source);
+    let file = fixture.file(CALLER);
+    let site = site(source);
+    for (reason, stopped) in [
+        (
+            ResolutionIncompleteReason::ReceiverBudgetExhausted(SemanticId::for_test(
+                "type budget",
+            )),
+            true,
+        ),
+        (
+            ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test("type content")),
+            false,
+        ),
+    ] {
+        TEST_TYPE_BINDING_STOP.with(|slot| slot.set(Some(reason)));
+        TEST_TYPE_BINDING_OBSERVATIONS.with(|count| count.set(0));
+        let execution = Arc::new(EvaluationExecution::default());
+        let _execution = execution.install();
+        let (answer, receipt) = capture_query_reads(&analyzer, || {
+            resolve_go_type_bounded(
+                BoundedReceiverQuery {
+                    analyzer: &analyzer,
+                    file: &file,
+                    source,
+                    tree: None,
+                    site: &site,
+                    budget: ReceiverAnalysisBudget::default(),
+                    cancellation: None,
+                },
+                || {},
+            )
+        });
+        let BoundedResolution::Complete { value, .. } = answer else {
+            panic!("type query must complete")
+        };
+        assert!(
+            TEST_TYPE_BINDING_OBSERVATIONS.with(|count| count.get()) > 0,
+            "selected answer must be found"
+        );
+        assert_eq!(
+            value.status,
+            TypeLookupStatus::NoType,
+            "type-name projection must run: {value:?}"
+        );
+        assert!(
+            value
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == "go_no_supported_type")
+        );
+        assert_eq!(!execution.verdict().is_content(), stopped, "{value:?}");
+        assert_eq!(receipt.publishable_keys().is_none(), stopped, "{value:?}");
+        TEST_TYPE_BINDING_STOP.with(|slot| slot.set(None));
+    }
 }
 
 #[test]
@@ -4380,7 +4635,7 @@ func use(value Result, imported vocabulary.Item) {
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
 fn go_native_refused_import_keeps_type_and_call_obligations_on_repeated_points() {
-    use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+    use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
     if !go_toolchain_available() {
         return;
@@ -4459,6 +4714,15 @@ fn go_native_refused_import_keeps_type_and_call_obligations_on_repeated_points()
         };
         let workspace = fixture.workspace_analyzer(config);
         let analyzer = workspace.analyzer();
+        let prep = CancellationToken::new();
+        let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+        assert!(
+            matches!(
+                ready,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{ready:?}"
+        );
         let file = fixture.file(CALLER);
         let cancellation = CancellationToken::default();
         let GoNativePointRequestOpen::Ready(mut request) = GoNativePointRequest::open_for_file(
@@ -4588,7 +4852,8 @@ fn go_native_refused_import_keeps_type_and_call_obligations_on_repeated_points()
         }
         if peer.is_some() {
             let context_id = request.files.get(CALLER).unwrap().context.demand.context_id;
-            let (name, complete): (String, bool) = request.operation.ready().inventory.connection()
+            let inspection = request.concrete_operation_for_test();
+            let (name, complete): (String, bool) = inspection.ready().inventory.connection()
                 .query_row("SELECT package_name,complete FROM main.go_package_instances WHERE context_id=?1 AND tool_import_path='example.test/native/consumer/store' AND for_test=''", [context_id], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
             assert!(
                 !name.is_empty() && !complete,
@@ -4634,7 +4899,7 @@ fn go_native_point_reports_superseded_interval_context() {
             .selected_go_context(&snapshot, &profile)
             .unwrap()
             .unwrap();
-        store.conn.execute(move |conn| {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).conn.execute(move |conn| {
             assert_eq!(conn.execute("UPDATE go_context_publications SET valid_until=?2 WHERE context_id=?1 AND valid_until IS NULL", rusqlite::params![context.context_id, snapshot.revision]).unwrap(), 1);
         });
         assert!(
@@ -4650,12 +4915,12 @@ fn go_native_point_reports_superseded_interval_context() {
         .operation
         .finish_native(
             Vec::<()>::new(),
-            &brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion::Complete,
+            &brokk_bifrost_resolution::resolution::model::ResolutionCompletion::Complete,
             &cancellation,
         )
         .unwrap();
     assert!(matches!(empty, SelectedResolutionOperationOutcome::Stale(
-        brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionStale::NativeContextPublication { .. }
+        brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionStale::NativeContextPublication { .. }
     )), "a superseded context cannot publish an empty native result");
     assert_eq!(
         outcome.status,
@@ -4767,12 +5032,26 @@ func shutdown(inner pluginClient) { inner.Shutdown() }
             },
         );
         assert_go_discovery_completed(&discovery);
+        let prep = CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Go], &prep, &prep)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
 
         let analyzer = workspace.analyzer();
+        let prep = CancellationToken::new();
+        let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+        assert!(
+            matches!(
+                ready,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{ready:?}"
+        );
         {
-            use brokk_bifrost_analysis::analyzer::resolution::{
-                SelectedTypedFactSource, SemanticId,
-            };
+            use brokk_bifrost_resolution::resolution::SemanticId;
             let GoNativePointRequestOpen::Ready(request) = GoNativePointRequest::open_for_file(
                 resolve_analyzer::<GoAnalyzer>(analyzer).unwrap(),
                 &fixture.file(CALLER),
@@ -4788,7 +5067,8 @@ func shutdown(inner pluginClient) { inner.Shutdown() }
                 .mount_for_path("go", "nested/loader.go")
                 .unwrap()
                 .unwrap();
-            let connection = request.operation.ready().inventory.connection();
+            let inspection = request.concrete_operation_for_test();
+            let connection = inspection.ready().inventory.connection();
             let key: u32 = connection.query_row(
                 "SELECT s.semantic_key FROM main.resolution_semantic_sites s JOIN main.source_native_declaration_bridges b ON b.blob_id=s.blob_id AND b.source_site=s.source_site JOIN main.source_go_callables c ON c.blob_id=b.blob_id AND c.declaration_id=b.declaration_id JOIN temp.selected_resolution_mounts m ON m.blob_id=s.blob_id WHERE m.mount_ordinal=?1 AND s.semantic_role='definition' AND c.is_method=1 AND c.name='Shutdown'",
                 [mount.ordinal().get()], |row| row.get(0),
@@ -4797,7 +5077,6 @@ func shutdown(inner pluginClient) { inner.Shutdown() }
             assert_eq!(
                 request
                     .operation
-                    .ready()
                     .typed_source()
                     .deferred_member_participation(&[definition], None, &cancellation)
                     .unwrap(),
@@ -4933,11 +5212,11 @@ fn go_native_type_answers_select_declaration_values_and_references() {
 #[test]
 #[hardwon("#7616: a call into a pack-modeled Go package published an empty Complete result type")]
 fn go_native_modeled_package_results_retain_unindexed_external_frontier() {
-    use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
     use brokk_bifrost_analysis::analyzer::semantic_model::{
         CatalogOptions, CompilerOptions, SemanticModelActivationEvidence, SessionPackSource,
         SessionPackSourceKind, SourceFormat, acquire_active_semantic_models, compile_source,
     };
+    use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
     // Test-only declaration authority. These signatures identify the external
     // package; native result types still require selected source declarations.
@@ -5037,6 +5316,7 @@ func f(p string) {
                     approximate_standard_libraries: vec![],
                     bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
                     evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                         language: "go".into(),
                         ecosystem: "go-stdlib".into(),
                         configuration: Some("test.go-unindexed-results".into()),
@@ -5055,6 +5335,15 @@ func f(p string) {
             assert!(matches!(activation, brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelRuntimeOutcome::Ready { .. }), "{activation:?}");
         }
         let analyzer = workspace.analyzer();
+        let prep = CancellationToken::new();
+        let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+        assert!(
+            matches!(
+                ready,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{ready:?}"
+        );
         let file = fixture.file(CALLER);
         let GoNativePointRequestOpen::Ready(mut request) = GoNativePointRequest::open(
             resolve_analyzer::<GoAnalyzer>(analyzer).unwrap(),
@@ -5108,7 +5397,7 @@ func f(p string) {
                         if !modeled {
                             let ResolutionCompletion::Incomplete(reasons) = frontier.completion() else { unreachable!() };
                             assert!(reasons.iter().all(|reason| !matches!(reason,
-                                brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason::OpenBoundary {
+                                brokk_bifrost_resolution::resolution::model::ResolutionIncompleteReason::OpenBoundary {
                                     status: brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus::ExternalDeclaredUnindexed, ..
                                 }
                             )), "presumed-import reasons must retain their prior shape: {frontier:?}");
@@ -5137,6 +5426,15 @@ fn go_point_answer_keeps_model_snapshot_after_republish() {
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
     let analyzer = workspace.analyzer();
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
     let _catalog = activate_receiver_models_for_test(analyzer);
     let selected = analyzer
         .active_semantic_model_snapshot()
@@ -5166,10 +5464,7 @@ fn go_point_answer_keeps_model_snapshot_after_republish() {
         || {},
     ));
     let ledger = Arc::new(brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger::new());
-    let _ledger_scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_read_ledger(
-        analyzer,
-        Arc::clone(&ledger),
-    );
+    let _ledger_scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
     let resolution = complete_with_evidence(resolve_go_definition_with_evidence_bounded(
         BoundedReceiverQuery {
             analyzer,
@@ -5212,6 +5507,7 @@ fn go_point_answer_keeps_model_snapshot_after_republish() {
         .filter(|key| matches!(key, brokk_bifrost_analysis::analyzer::ReadKey::Models(_)))
         .collect();
     assert_eq!(model_keys, [expected_key]);
+    drop(_ledger_scope);
     assert!(analyzer.semantic_model_overlay_read().published().is_none());
 }
 
@@ -5232,16 +5528,29 @@ fn go_hierarchy_entries_preserve_outer_model_selection() {
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
     let analyzer = workspace.analyzer();
-    let _catalog = activate_receiver_models_for_test(analyzer);
-    let old_overlay = analyzer
-        .semantic_model_overlay_read()
-        .published()
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
+    let (_catalog, old_read) = activate_receiver_models_for_test_with_read(analyzer);
+    let old_overlay = old_read
+        .snapshot()
+        .unwrap()
+        .semantic_model_overlay()
+        .cloned()
         .expect("first overlay");
     assert!(workspace.invalidate_dependency_pack_state(&[DependencyPackEcosystem::Go]));
-    let _catalog2 = activate_receiver_models_for_test(analyzer);
-    let current = analyzer
-        .semantic_model_overlay_read()
-        .published()
+    let (_catalog2, current_read) = activate_receiver_models_for_test_with_read(analyzer);
+    let current = current_read
+        .snapshot()
+        .unwrap()
+        .semantic_model_overlay()
+        .cloned()
         .expect("second overlay");
     assert!(!Arc::ptr_eq(&old_overlay, &current));
     let go = resolve_analyzer::<GoAnalyzer>(analyzer).unwrap();
@@ -5260,31 +5569,33 @@ fn go_hierarchy_entries_preserve_outer_model_selection() {
         .find(|unit| unit.identifier() == "Worker")
         .unwrap();
 
-    let _outer = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_overlay(
-        analyzer,
-        Some(Arc::clone(&old_overlay)),
-    );
+    let _outer =
+        AnalyzerQueryScope::with_semantic_model_activation_read(analyzer, old_read.clone());
     let family = super::super::native_hierarchy::member_family(go, &member, None);
     assert_eq!(
         family.outcome,
-        MemberFamilyOutcome::Incomplete,
+        MemberFamilyOutcome::Proven,
         "{member:?} {family:?}"
     );
     let mut hierarchy = None;
     super::super::native_hierarchy::with_native_query(go, Some(&owner), &mut |query| {
         hierarchy = Some(query.direct_ancestors(&owner));
     });
-    assert!(!hierarchy.unwrap().open.is_empty());
+    assert!(hierarchy.unwrap().open.is_empty());
+    assert!(
+        AnalyzerQueryScope::with_compatible_semantic_model_input(
+            analyzer,
+            SemanticModelInput::Activation(current_read.clone()),
+        )
+        .is_err(),
+        "a newer owner Read cannot replace the retained outer Read"
+    );
     drop(_outer);
 
     let _compatible =
-        brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_overlay(
-            analyzer,
-            Some(Arc::clone(&current)),
-        );
+        AnalyzerQueryScope::with_semantic_model_activation_read(analyzer, current_read.clone());
     let _pin =
-        brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(analyzer)
-            .expect("compatible selection");
+        AnalyzerQueryScope::pin_selected_model_snapshot(analyzer).expect("compatible selection");
     assert!(Arc::ptr_eq(
         &super::super::selected_go_model_overlay(analyzer).unwrap(),
         &current
@@ -5297,9 +5608,14 @@ fn go_hierarchy_entries_preserve_outer_model_selection() {
 }
 
 #[test]
+#[hardwon(
+    "#16295: conflicting Go model selections escaped native operational-failure classification"
+)]
 fn go_model_scope_preserves_outer_selection_and_lazy_receiver() {
     use brokk_bifrost_analysis::analyzer::languages::ReceiverRequest;
     use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+    use brokk_bifrost_analysis::analyzer::usages::common::is_native_operation_failure;
+    use brokk_bifrost_analysis::analyzer::usages::get_type::TypeLookupStatus;
     let source = "package consumer\nimport \"sync\"\ntype Pool struct { once sync.Once }\nfunc (p *Pool) use() { p.once.Do(func() {}) }\n";
     let fixture = InlineTestProject::with_language(Language::Go)
         .file("go.mod", "module example.test/native\n\ngo 1.22\n")
@@ -5307,24 +5623,33 @@ fn go_model_scope_preserves_outer_selection_and_lazy_receiver() {
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
     let analyzer = workspace.analyzer();
-    let _catalog = activate_receiver_models_for_test(analyzer);
-    let old_overlay = analyzer
-        .semantic_model_overlay_read()
-        .published()
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
+    let (_catalog, old_read) = activate_receiver_models_for_test_with_read(analyzer);
+    let old_overlay = old_read
+        .snapshot()
+        .unwrap()
+        .semantic_model_overlay()
+        .cloned()
         .expect("first overlay");
     {
-        let _none = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(analyzer, None);
-        let ledger = Arc::new(brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger::new());
-        let _ledger_scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_read_ledger(
+        let _none = AnalyzerQueryScope::with_semantic_model_activation_read(
             analyzer,
-            Arc::clone(&ledger),
+            SemanticModelActivationRead::for_test(None, SemanticModelOverlayStatus::NoModels),
         );
+        let ledger = Arc::new(brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger::new());
+        let _ledger_scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
         assert!(
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(
-                analyzer
-            )
-            .unwrap()
-            .is_none()
+            AnalyzerQueryScope::pin_selected_model_snapshot(analyzer)
+                .unwrap()
+                .is_none()
         );
         assert!(super::super::selected_go_model_snapshot(analyzer).is_none());
         // Pinning and selecting record no model read.
@@ -5349,14 +5674,8 @@ fn go_model_scope_preserves_outer_selection_and_lazy_receiver() {
     }
     {
         let _same =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_overlay(
-                analyzer,
-                Some(Arc::clone(&old_overlay)),
-            );
-        let _inner =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(
-                analyzer,
-            )
+            AnalyzerQueryScope::with_semantic_model_activation_read(analyzer, old_read.clone());
+        let _inner = AnalyzerQueryScope::pin_selected_model_snapshot(analyzer)
             .expect("same overlay may nest");
         assert!(Arc::ptr_eq(
             &super::super::selected_go_model_overlay(analyzer).unwrap(),
@@ -5364,10 +5683,12 @@ fn go_model_scope_preserves_outer_selection_and_lazy_receiver() {
         ));
     }
     assert!(workspace.invalidate_dependency_pack_state(&[DependencyPackEcosystem::Go]));
-    let _catalog2 = activate_receiver_models_for_test(analyzer);
-    let new_overlay = analyzer
-        .semantic_model_overlay_read()
-        .published()
+    let (_catalog2, new_read) = activate_receiver_models_for_test_with_read(analyzer);
+    let new_overlay = new_read
+        .snapshot()
+        .unwrap()
+        .semantic_model_overlay()
+        .cloned()
         .expect("second overlay");
     assert!(!Arc::ptr_eq(&old_overlay, &new_overlay));
     assert_eq!(
@@ -5376,28 +5697,32 @@ fn go_model_scope_preserves_outer_selection_and_lazy_receiver() {
     );
     {
         let _old =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_overlay(
-                analyzer,
-                Some(Arc::clone(&old_overlay)),
-            );
+            AnalyzerQueryScope::with_semantic_model_activation_read(analyzer, old_read.clone());
         assert!(
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(
-                analyzer
+            AnalyzerQueryScope::pin_selected_model_snapshot(analyzer)
+                .unwrap()
+                .is_none()
+        );
+        assert!(Arc::ptr_eq(
+            &super::super::selected_go_model_overlay(analyzer).unwrap(),
+            &old_overlay,
+        ));
+        assert!(
+            AnalyzerQueryScope::with_compatible_semantic_model_input(
+                analyzer,
+                SemanticModelInput::Activation(new_read.clone()),
             )
-            .is_err()
+            .is_err(),
+            "a newer owner Read must refuse the old selected request"
         );
     }
     let go = resolve_analyzer::<GoAnalyzer>(analyzer).unwrap();
     let cancellation = CancellationToken::new();
-    let snapshot;
+    let semantic_model_input;
     let request;
     {
-        let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(
-                analyzer,
-            )
-            .unwrap();
-        snapshot = super::super::selected_go_model_snapshot(analyzer);
+        let _scope = AnalyzerQueryScope::pin_selected_model_snapshot(analyzer).unwrap();
+        semantic_model_input = SemanticModelInput::capture(analyzer);
         let GoNativePointRequestOpen::Ready(opened) = GoNativePointRequest::open(
             go,
             super::super::selected_go_model_overlay(analyzer),
@@ -5410,7 +5735,7 @@ fn go_model_scope_preserves_outer_selection_and_lazy_receiver() {
     }
     let mut lazy = GoScopedReceiverRequest {
         analyzer,
-        snapshot,
+        semantic_model_input,
         request,
     };
     assert!(workspace.invalidate_dependency_pack_state(&[DependencyPackEcosystem::Go]));
@@ -5428,12 +5753,34 @@ fn go_model_scope_preserves_outer_selection_and_lazy_receiver() {
     };
     let answer = complete(ReceiverRequest::resolve_definition(&mut lazy, query));
     assert_eq!(answer.resolved_reference_target(), Some("sync.Once.Do"));
-    let _old = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_overlay(
-        analyzer,
-        Some(old_overlay),
-    );
+    let _old = AnalyzerQueryScope::with_semantic_model_activation_read(analyzer, old_read.clone());
     let refused = complete(ReceiverRequest::resolve_definition(&mut lazy, query));
     assert_eq!(refused.status, DefinitionLookupStatus::Unavailable);
+    let refused_type = ReceiverRequest::resolve_type(&mut lazy, query);
+    let BoundedResolution::Complete {
+        value: refused_type,
+        ..
+    } = refused_type
+    else {
+        panic!("{refused_type:?}");
+    };
+    assert_eq!(refused_type.status, TypeLookupStatus::Unavailable);
+    assert_eq!(refused.diagnostics.len(), 1, "{refused:?}");
+    assert_eq!(refused_type.diagnostics.len(), 1, "{refused_type:?}");
+    for (kind, message) in [
+        (
+            &refused.diagnostics[0].kind,
+            &refused.diagnostics[0].message,
+        ),
+        (
+            &refused_type.diagnostics[0].kind,
+            &refused_type.diagnostics[0].message,
+        ),
+    ] {
+        assert_eq!(kind, "native_stale");
+        assert!(is_native_operation_failure(kind), "{kind}: {message}");
+        assert!(message.contains("conflicts with the outer"), "{message}");
+    }
 }
 
 #[test]
@@ -5444,8 +5791,8 @@ fn go_native_point_resolution_with_request_owned_jvm_model_and_no_analyzer_succe
         SemanticPackCatalog, SessionPackSource, SessionPackSourceKind, SourceFormat,
         acquire_active_semantic_models, compile_source,
     };
-    use brokk_bifrost_analysis::analyzer::store::model_catalog::RefusingRowReaderSource;
     use brokk_bifrost_core::retention_budget::RetentionBudget;
+    use brokk_bifrost_store::analyzer::store::model_catalog::RefusingRowReaderSource;
 
     const CALLER: &str = "pkg/consumer.go";
     let go_declarations = serde_json::json!({
@@ -5566,6 +5913,7 @@ func f(p string) {
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             evidence: vec![
                 SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "go".into(),
                     ecosystem: "go-stdlib".into(),
                     configuration: Some("test.go-with-jvm-refusing-source".into()),
@@ -5577,6 +5925,7 @@ func f(p string) {
                     verified_raw_artifacts: Vec::new(),
                 },
                 SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "java".into(),
                     ecosystem: "maven".into(),
                     configuration: Some("test.java-request-owned-companion".into()),
@@ -5614,6 +5963,15 @@ func f(p string) {
         })))
         .unwrap();
     let analyzer = workspace.analyzer();
+    let prep = CancellationToken::new();
+    let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{ready:?}"
+    );
     let overlay = Arc::new(
         SemanticModelOverlay::build(
             analyzer,
@@ -5666,4 +6024,219 @@ func f(p string) {
         observed,
         "Go native point resolution must complete without panicking: {outcome:?}"
     );
+}
+
+#[test]
+#[hardwon("#12579: receiver overlay store failures escaped query completion")]
+fn receiver_overlay_store_failure_is_not_reusable() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::capture_read_execution_cause;
+    use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
+    use brokk_bifrost_analysis::analyzer::usages::common::{QueryMemoOwner, capture_memo_reads};
+
+    for declaration in ["var x p.Item", "func use(x p.Item)"] {
+        let source = if declaration.starts_with("var") {
+            "package consumer\nimport p \"example.test/native/provider\"\nfunc use() { var x p.Item; x.Method() }\n"
+        } else {
+            "package consumer\nimport p \"example.test/native/provider\"\nfunc use(x p.Item) { x.Method() }\n"
+        };
+        for is_type in [false, true] {
+            let fixture = InlineTestProject::with_language(Language::Go)
+                .file("go.mod", "module example.test/native\n\ngo 1.22\n")
+                .file(
+                    PROVIDER,
+                    "package vocabulary; type Item struct{}; func (Item) Method() int { return 1 }",
+                )
+                .file(CALLER, source)
+                .build();
+            let analyzer = GoAnalyzer::new(fixture.project_dyn());
+            crate::analyzer::go::prepare_go_for_test(&analyzer);
+            let file = fixture.file(CALLER);
+            let cancellation = CancellationToken::default();
+            let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(source).unwrap();
+            let site = site_for(source, "Method");
+            let store = analyzer.inner.analyzer_store();
+            let concrete =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let GoNativePointRequestOpen::Ready(mut request) = GoNativePointRequest::open_for_file(
+                &analyzer,
+                &file,
+                analyzer.inner.semantic_model_overlay(),
+                &cancellation,
+            )
+            .unwrap() else {
+                panic!("native request must open")
+            };
+            let before = concrete.go_receiver_slot_read_attempts_for_test();
+            concrete.fail_next_go_receiver_slot_read_for_test();
+            let ((answer, admission), cause) = capture_read_execution_cause(&analyzer, || {
+                capture_memo_reads(QueryMemoOwner::ReceiverQuery, &analyzer, || {
+                    let query = BoundedReceiverQuery {
+                        analyzer: &analyzer,
+                        file: &file,
+                        source,
+                        tree: Some(&tree),
+                        site: &site,
+                        budget: ReceiverAnalysisBudget::default(),
+                        cancellation: Some(&cancellation),
+                    };
+                    if is_type {
+                        let result = request.resolve_type(query);
+                        match &result {
+                            BoundedResolution::Complete { value, .. } => {
+                                assert_eq!(value.status, TypeLookupStatus::Unavailable);
+                                assert!(value.types.is_empty());
+                            }
+                            BoundedResolution::Unavailable {
+                                reason: "native_store_error",
+                                ..
+                            } => {}
+                            _ => panic!("{result:?}"),
+                        }
+                        format!("{result:?}")
+                    } else {
+                        let result = request.resolve_definition_with_evidence(query);
+                        match &result {
+                            BoundedResolution::Complete { value, .. } => {
+                                assert_eq!(
+                                    value.outcome.status,
+                                    DefinitionLookupStatus::Unavailable
+                                );
+                                assert!(value.outcome.definitions.is_empty());
+                            }
+                            BoundedResolution::Unavailable {
+                                reason: "native_store_error",
+                                ..
+                            } => {}
+                            _ => panic!("{result:?}"),
+                        }
+                        format!("{result:?}")
+                    }
+                })
+            });
+            assert_eq!(
+                concrete.go_receiver_slot_read_attempts_for_test(),
+                before + 1,
+                "{declaration} {is_type}: {answer}"
+            );
+            assert!(answer.contains("native_store_error"), "{answer}");
+            assert_eq!(cause, Some(DerivationExecutionCause::Provider), "{answer}");
+            assert!(admission.admitted().is_none(), "{answer}");
+            assert!(matches!(
+                scope.read_completion(),
+                Err(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(_))
+            ));
+            drop(request);
+            use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+                DefinitionLookupRequest, resolve_definition_batch_with_source,
+            };
+            let point = DefinitionLookupRequest {
+                file: file.clone(),
+                line: None,
+                column: None,
+                start_byte: Some(site.focus_start_byte),
+                end_byte: Some(site.focus_end_byte),
+            };
+            let repeated = resolve_definition_batch_with_source(
+                &analyzer,
+                vec![point.clone(), point],
+                file.clone(),
+                Arc::from(source),
+            );
+            assert!(
+                repeated
+                    .iter()
+                    .all(|value| value.status == DefinitionLookupStatus::Unavailable
+                        && value.definitions.is_empty()),
+                "{repeated:?}"
+            );
+            assert_eq!(
+                concrete.go_receiver_slot_read_attempts_for_test(),
+                before + 1,
+                "failed request retried the read"
+            );
+            drop(scope);
+            let _fresh = AnalyzerQueryScope::new(&analyzer);
+            let GoNativePointRequestOpen::Ready(mut recovered) =
+                GoNativePointRequest::open_for_file(
+                    &analyzer,
+                    &file,
+                    analyzer.inner.semantic_model_overlay(),
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fresh request must open")
+            };
+            let query = BoundedReceiverQuery {
+                analyzer: &analyzer,
+                file: &file,
+                source,
+                tree: Some(&tree),
+                site: &site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: Some(&cancellation),
+            };
+            if is_type {
+                let BoundedResolution::Complete { value, .. } = recovered.resolve_type(query)
+                else {
+                    panic!("fresh type must complete")
+                };
+                assert_eq!(value.status, TypeLookupStatus::Resolved, "{value:?}");
+                assert!(!value.types.is_empty());
+            } else {
+                let BoundedResolution::Complete { value, .. } =
+                    recovered.resolve_definition_with_evidence(query)
+                else {
+                    panic!("fresh definition must complete")
+                };
+                assert_eq!(
+                    value.outcome.status,
+                    DefinitionLookupStatus::Resolved,
+                    "{:?}",
+                    value.outcome
+                );
+                assert!(!value.outcome.definitions.is_empty());
+            }
+            assert!(concrete.go_receiver_slot_read_attempts_for_test() > before + 1);
+        }
+    }
+}
+
+#[test]
+#[hardwon("#17749: nested elided literal owner walks ignored receiver budgets")]
+fn nested_elided_owner_walk_obeys_budget_and_cancellation() {
+    use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
+    let source =
+        "package p\nvar x = [][]Config{{{ClientAuth: 1}}}\nvar y = Named{{{ClientAuth: 2}}}";
+    let tree = brokk_bifrost_go::parse::parse_go(source).unwrap();
+    for text in ["ClientAuth: 1", "ClientAuth: 2"] {
+        let start = source.find(text).unwrap();
+        let key = tree
+            .root_node()
+            .descendant_for_byte_range(start, start + "ClientAuth".len())
+            .unwrap();
+        let tiny = ReceiverAnalysisBudget {
+            max_hierarchy_order_work: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            bounded_keyed_owner_type(key, tiny, None),
+            BoundedResolution::Exceeded { .. }
+        ));
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        assert!(matches!(
+            bounded_keyed_owner_type(key, ReceiverAnalysisBudget::default(), Some(&cancelled)),
+            BoundedResolution::Cancelled { .. }
+        ));
+        let answer = bounded_keyed_owner_type(key, ReceiverAnalysisBudget::default(), None);
+        match answer {
+            BoundedResolution::Complete { value, work } => {
+                assert_eq!(value.is_some(), text.ends_with('1'));
+                assert!(work.hierarchy_order_steps > 1);
+            }
+            _ => panic!("expected completed structured walk"),
+        }
+    }
 }

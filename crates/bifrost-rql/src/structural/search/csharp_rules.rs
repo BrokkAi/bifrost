@@ -28,9 +28,11 @@ use brokk_bifrost_csharp::documentation::{Documentation, TagKind, for_declaratio
 use brokk_bifrost_csharp::syntax::csharp_identifier_text;
 use tree_sitter::{Node, Tree};
 
-use super::documentation_tags::{NamedTag, has_unknown_tag, missing_tag};
+use super::documentation_tags::{NamedTag, has_unknown_tag, missing_tag, unknown_tag_ranges};
 use super::field_metadata::{FieldSite, field_sites};
-use super::language_rules::{LanguageRuleMatch, LanguageRuleMatches, UndecidedSite};
+use super::language_rules::{
+    LanguageRuleMatch, LanguageRuleMatches, UndecidedSite, declaration_name_range,
+};
 
 /// Return the exact structural spans selected by one closed C# relation.
 pub(super) fn matches_for_file(
@@ -103,6 +105,11 @@ fn documentation_parameter_matches(
 ) -> LanguageRuleMatches {
     let mut matches = Vec::new();
     let mut undecided = Vec::new();
+    let line_starts = std::sync::OnceLock::new();
+    let unknown_rule = matches!(
+        rule,
+        CSharpRule::UnknownXmldocParameter | CSharpRule::UnknownXmldocTypeParameter
+    );
     for declaration in descendants(tree.root_node()) {
         let type_rule = matches!(
             rule,
@@ -219,7 +226,24 @@ fn documentation_parameter_matches(
             .map(|tag| NamedTag {
                 name: tag.name.as_deref(),
                 acceptable: tag.has_body,
-                range: None,
+                range: unknown_rule.then(|| {
+                    let starts = line_starts.get_or_init(|| {
+                        std::iter::once(0)
+                            .chain(
+                                source
+                                    .bytes()
+                                    .enumerate()
+                                    .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
+                            )
+                            .collect::<Vec<_>>()
+                    });
+                    Range {
+                        start_byte: tag.range.start,
+                        end_byte: tag.range.end,
+                        start_line: starts.partition_point(|start| *start <= tag.range.start),
+                        end_line: starts.partition_point(|start| *start <= tag.range.end),
+                    }
+                }),
             })
             .collect::<Vec<_>>();
         match rule {
@@ -241,7 +265,19 @@ fn documentation_parameter_matches(
             }
             CSharpRule::UnknownXmldocParameter | CSharpRule::UnknownXmldocTypeParameter => {
                 if has_unknown_tag(&named_tags, &names) {
-                    matches.push(node_range(declaration).into());
+                    let select = node_range(declaration);
+                    let report = unknown_tag_ranges(&named_tags, &names)
+                        .into_iter()
+                        .min_by_key(|range| range.start_byte)
+                        .or_else(|| declaration_name_range(declaration));
+                    if let Some(report) = report {
+                        matches.push(LanguageRuleMatch::anchored(select, report));
+                    } else {
+                        undecided.push(UndecidedSite::at(
+                            select,
+                            "declaration name is missing or malformed",
+                        ));
+                    }
                 }
             }
             _ => unreachable!(),

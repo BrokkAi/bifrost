@@ -1,27 +1,166 @@
 use brokk_bifrost_core::analyzer::ProjectFile;
-use brokk_bifrost_core::analyzer::common::{collapse_whitespace, node_source_text as node_text};
+use brokk_bifrost_core::analyzer::common::node_source_text as node_text;
 use brokk_bifrost_core::analyzer::model::{TestAssertionSmell, TestAssertionWeights};
-use brokk_bifrost_core::analyzer::test_assertions::{
-    TestAssertionSignal, append_test_assertion_findings, is_common_assertion_literal,
-    normalize_assertion_expression, oversized_quoted_literal,
+use brokk_bifrost_core::analyzer::test_assertions::CommonTestAssertionKind as Kind;
+use brokk_bifrost_core::analyzer::test_detection::{
+    self, AssertionShape, TestCase, TestCaseMatch, TestSyntax,
 };
-use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, walk_named_tree_preorder};
-use brokk_bifrost_core::path_utils::workspace_relative_slash_path;
-use regex::Regex;
-use std::sync::LazyLock;
 use tree_sitter::Node;
 
-pub fn rust_source_contains_tests(root: Node<'_>, source: &str) -> bool {
-    let mut found = false;
-    walk_named_tree_preorder(root, true, |node| {
-        found |= node.kind() == "attribute_item" && rust_attribute_is_test_evidence(node, source);
-        if found {
-            WalkControl::SkipChildren
-        } else {
-            WalkControl::Continue
+struct RustSyntax;
+impl TestSyntax for RustSyntax {
+    fn test_case<'t>(&self, node: Node<'t>, source: &'t str) -> TestCaseMatch<'t> {
+        if node.kind() != "function_item" {
+            return TestCaseMatch::NotTest;
         }
-    });
-    found
+        let test = crate::syntax::outer_attributes(node).any(|attr| {
+            rust_attribute_node(attr)
+                .and_then(|a| a.named_child(0))
+                .and_then(|p| rust_attribute_path_last_segment(p, source))
+                .is_some_and(|name| matches!(name, "test" | "rstest"))
+        });
+        let (Some(name), Some(body)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("body"),
+        ) else {
+            return TestCaseMatch::NotTest;
+        };
+        if test {
+            TestCaseMatch::Test(TestCase {
+                name: node_text(name, source).to_string(),
+                node,
+                body,
+            })
+        } else {
+            TestCaseMatch::NotTest
+        }
+    }
+    fn is_test_evidence(&self, node: Node<'_>, source: &str) -> bool {
+        node.kind() == "attribute_item" && rust_attribute_is_test_evidence(node, source)
+    }
+    // Rust symbols use the workspace-relative slash path so they are the
+    // same on every platform.
+    fn symbol(&self, file: &ProjectFile, test_case: &TestCase<'_>) -> String {
+        format!(
+            "{}::{}",
+            brokk_bifrost_core::path_utils::workspace_relative_slash_path(file.rel_path()),
+            test_case.name
+        )
+    }
+    // Lambdas, closures and string interpolations run during the test
+    // (iterator callbacks, immediately invoked closures), so only named
+    // declarations and plain literals are foreign.
+    fn is_foreign_scope(&self, node: Node<'_>, _: &str) -> bool {
+        matches!(
+            node.kind(),
+            "function_item" | "string_literal" | "raw_string_literal"
+        )
+    }
+    fn assertion<'t>(
+        &self,
+        node: Node<'t>,
+        source: &str,
+        weights: &TestAssertionWeights,
+    ) -> Option<AssertionShape<'t>> {
+        if node.kind() != "macro_invocation" {
+            return None;
+        }
+        // A path-qualified call (`std::assert_eq!`) names the macro by its
+        // last segment.
+        let path = node.child_by_field_name("macro")?;
+        let name = match path.kind() {
+            "scoped_identifier" => path.child_by_field_name("name")?,
+            _ => path,
+        };
+        let name = node_text(name, source);
+        if !matches!(name, "assert_eq" | "assert" | "matches") {
+            return None;
+        }
+        if name == "matches" {
+            return Some(AssertionShape::Common(Kind::Meaningful));
+        }
+        let Some(operands) = crate::macro_matcher::parse_macro_operands(node, source) else {
+            return Some(AssertionShape::Common(Kind::Meaningful));
+        };
+        let Some(first) = operands.first() else {
+            return Some(AssertionShape::Common(Kind::Meaningful));
+        };
+        let first = first.node();
+        if name == "assert_eq" {
+            return Some(if let Some(right) = operands.get(1) {
+                test_detection::comparison_assertion_shape(
+                    first,
+                    right.node(),
+                    Kind::Meaningful,
+                    source,
+                    weights,
+                    self,
+                )
+            } else {
+                AssertionShape::Common(Kind::Meaningful)
+            });
+        }
+        let kind = if matches!(node_text(first, source), "true" | "false") {
+            Kind::ConstantTruth
+        } else if first.kind() == "call_expression"
+            && first.child_by_field_name("function").is_some_and(|f| {
+                f.kind() == "field_expression"
+                    && f.child_by_field_name("field").is_some_and(|field| {
+                        matches!(node_text(field, source), "is_some" | "is_none")
+                    })
+            })
+        {
+            Kind::NullnessOnly
+        } else {
+            Kind::Meaningful
+        };
+        Some(AssertionShape::Common(kind))
+    }
+    fn is_constant_literal(&self, node: Node<'_>, source: &str) -> bool {
+        // A signed number (`-1`) is as constant as its literal.
+        if brokk_bifrost_core::analyzer::tree_walk::is_signed_numeric_literal(
+            node,
+            "unary_expression",
+            |operand| matches!(operand.kind(), "integer_literal" | "float_literal"),
+        ) {
+            return true;
+        }
+        matches!(
+            node.kind(),
+            "integer_literal"
+                | "float_literal"
+                | "string_literal"
+                | "raw_string_literal"
+                | "char_literal"
+                | "boolean_literal"
+        ) || node_text(node, source) == "None"
+    }
+    fn static_string_len(&self, node: Node<'_>, source: &str) -> Option<usize> {
+        (node.kind() == "string_literal").then(|| node_text(node, source).len().saturating_sub(2))
+    }
+}
+pub fn rust_source_contains_tests(root: Node<'_>, source: &str) -> bool {
+    test_detection::tree_contains_tests(root, source, &RustSyntax)
+}
+pub fn detect_rust_test_assertion_smells(
+    file: &ProjectFile,
+    source: &str,
+    weights: &TestAssertionWeights,
+) -> Vec<TestAssertionSmell> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .expect("Rust grammar");
+    let tree = parser.parse(source, None).expect("Rust parse");
+    test_detection::detect_test_assertion_smells(
+        file,
+        tree.root_node(),
+        source,
+        weights,
+        &RustSyntax,
+        usize::MAX,
+    )
+    .findings
 }
 
 /// Shared attribute test-evidence predicate used by both file-level test
@@ -116,214 +255,38 @@ fn cfg_has_positive_test_atom(
     stack[0].0
 }
 
-static RUST_TEST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?s)#\s*\[\s*test\s*\]\s*fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[^{]*\{(?P<body>.*?)\n\}"#,
-    )
-    .expect("valid regex")
-});
-static RUST_ASSERT_EQ_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"assert_eq!\s*\((?P<left>[^,\n]+?)\s*,\s*(?P<right>[^,\n\)]+)"#)
-        .expect("valid regex")
-});
-static RUST_ASSERT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"assert!\s*\((?P<expr>[^\n\)]+)"#).expect("valid regex"));
-static RUST_MATCHES_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"matches!\s*\("#).expect("valid regex"));
+#[cfg(test)]
+mod issue7245_tests {
+    use super::*;
+    fn findings(source: &str) -> Vec<TestAssertionSmell> {
+        let file = ProjectFile::new(std::env::temp_dir(), "tests.rust");
+        let weights = TestAssertionWeights::defaults();
 
-#[derive(Clone)]
-struct RustAssertionSignal {
-    kind: String,
-    score: i32,
-    shallow: bool,
-    meaningful: bool,
-    reason: String,
-    excerpt: String,
-    start_byte: usize,
-}
-
-pub fn detect_rust_test_assertion_smells(
-    file: &ProjectFile,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> Vec<TestAssertionSmell> {
-    let mut findings = Vec::new();
-    for captures in RUST_TEST_FN_RE.captures_iter(source) {
-        let Some(name_match) = captures.name("name") else {
-            continue;
-        };
-        let Some(body_match) = captures.name("body") else {
-            continue;
-        };
-        analyze_rust_test_case(
-            file,
-            name_match.as_str(),
-            body_match.as_str(),
-            body_match.start(),
-            weights,
-            &mut findings,
+        detect_rust_test_assertion_smells(&file, source, &weights)
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7245: assertion text in comments and strings was counted"
+    )]
+    fn ignores_assertions_in_comments_and_strings() {
+        let result = findings(
+            r#"#[test] fn case() { // assert_eq!(1, 1)
+ let s = "assert_eq!(1, 1)"; }"#,
+        );
+        assert!(
+            result.iter().any(|f| f.assertion_kind == "no-assertions"),
+            "{result:?}"
         );
     }
-    findings
-}
-
-fn analyze_rust_test_case(
-    file: &ProjectFile,
-    name: &str,
-    body: &str,
-    start_byte: usize,
-    weights: &TestAssertionWeights,
-    out: &mut Vec<TestAssertionSmell>,
-) {
-    let symbol = format!(
-        "{}::{}",
-        workspace_relative_slash_path(file.rel_path()),
-        name
-    );
-    let assertions: Vec<_> = collect_rust_assertions(body, weights)
-        .into_iter()
-        .map(|assertion| TestAssertionSignal {
-            kind: assertion.kind,
-            score: assertion.score,
-            shallow: assertion.shallow,
-            meaningful: assertion.meaningful,
-            reasons: vec![assertion.reason],
-            excerpt: assertion.excerpt,
-            start_byte: start_byte + assertion.start_byte,
-        })
-        .collect();
-    append_test_assertion_findings(
-        file,
-        symbol,
-        collapse_whitespace(body),
-        start_byte,
-        &assertions,
-        weights,
-        out,
-    );
-}
-
-fn collect_rust_assertions(body: &str, weights: &TestAssertionWeights) -> Vec<RustAssertionSignal> {
-    let mut assertions = Vec::new();
-
-    for captures in RUST_ASSERT_EQ_RE.captures_iter(body) {
-        let whole = captures.get(0).expect("whole match");
-        let left = normalize_rust_expr(captures.name("left").map(|m| m.as_str()).unwrap_or(""));
-        let right = normalize_rust_expr(captures.name("right").map(|m| m.as_str()).unwrap_or(""));
-        let signal = if left == right {
-            let (kind, reason, score) = if is_rust_literal(&left) {
-                (
-                    "constant-equality",
-                    "constant-equality",
-                    weights.constant_equality_weight,
-                )
-            } else {
-                (
-                    "self-comparison",
-                    "self-comparison",
-                    weights.tautological_assertion_weight,
-                )
-            };
-            RustAssertionSignal {
-                kind: kind.to_string(),
-                score,
-                shallow: false,
-                meaningful: false,
-                reason: reason.to_string(),
-                excerpt: collapse_whitespace(whole.as_str()),
-                start_byte: whole.start(),
-            }
-        } else if let Some(literal) = oversized_rust_literal(&left, &right, weights) {
-            RustAssertionSignal {
-                kind: "overspecified-literal".to_string(),
-                score: weights.overspecified_literal_weight,
-                shallow: true,
-                meaningful: false,
-                reason: format!("overspecified-literal:{literal}"),
-                excerpt: collapse_whitespace(whole.as_str()),
-                start_byte: whole.start(),
-            }
-        } else {
-            RustAssertionSignal {
-                kind: "meaningful-assertion".to_string(),
-                score: 0,
-                shallow: false,
-                meaningful: true,
-                reason: "meaningful-assertion".to_string(),
-                excerpt: collapse_whitespace(whole.as_str()),
-                start_byte: whole.start(),
-            }
-        };
-        assertions.push(signal);
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7245: nested commas and parentheses truncated comparison operands"
+    )]
+    fn compares_complete_nested_operands() {
+        let result = findings(r#"#[test] fn case() { assert_eq!(f(a, b), f(a, b)); }"#);
+        assert!(
+            result.iter().any(|f| f.assertion_kind == "self-comparison"),
+            "{result:?}"
+        );
     }
-
-    for captures in RUST_ASSERT_RE.captures_iter(body) {
-        let whole = captures.get(0).expect("whole match");
-        let expr = normalize_rust_expr(captures.name("expr").map(|m| m.as_str()).unwrap_or(""));
-        let trimmed = expr.trim();
-        let signal = if trimmed == "true" || trimmed == "false" {
-            RustAssertionSignal {
-                kind: "constant-truth".to_string(),
-                score: weights.constant_truth_weight,
-                shallow: true,
-                meaningful: false,
-                reason: "constant-truth".to_string(),
-                excerpt: collapse_whitespace(whole.as_str()),
-                start_byte: whole.start(),
-            }
-        } else if trimmed.contains(".is_some()") || trimmed.contains(".is_none()") {
-            RustAssertionSignal {
-                kind: "nullness-only".to_string(),
-                score: weights.nullness_only_weight,
-                shallow: true,
-                meaningful: false,
-                reason: "nullness-only".to_string(),
-                excerpt: collapse_whitespace(whole.as_str()),
-                start_byte: whole.start(),
-            }
-        } else {
-            RustAssertionSignal {
-                kind: "meaningful-assertion".to_string(),
-                score: 0,
-                shallow: false,
-                meaningful: true,
-                reason: "meaningful-assertion".to_string(),
-                excerpt: collapse_whitespace(whole.as_str()),
-                start_byte: whole.start(),
-            }
-        };
-        assertions.push(signal);
-    }
-
-    for captures in RUST_MATCHES_RE.captures_iter(body) {
-        let whole = captures.get(0).expect("whole match");
-        assertions.push(RustAssertionSignal {
-            kind: "meaningful-assertion".to_string(),
-            score: 0,
-            shallow: false,
-            meaningful: true,
-            reason: "meaningful-assertion".to_string(),
-            excerpt: collapse_whitespace(whole.as_str()),
-            start_byte: whole.start(),
-        });
-    }
-
-    assertions
-}
-
-fn normalize_rust_expr(expr: &str) -> String {
-    normalize_assertion_expression(expr.trim().trim_end_matches(','))
-}
-
-fn is_rust_literal(expr: &str) -> bool {
-    let trimmed = expr.trim();
-    is_common_assertion_literal(trimmed) || matches!(trimmed, "true" | "false" | "None")
-}
-
-fn oversized_rust_literal(
-    left: &str,
-    right: &str,
-    weights: &TestAssertionWeights,
-) -> Option<String> {
-    oversized_quoted_literal(left, right, weights, &['"'])
 }

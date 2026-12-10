@@ -94,7 +94,7 @@ pub fn c_assignment_candidates(
     let Some(cpp) = resolve_analyzer::<CppAnalyzer>(workspace.analyzer()) else {
         return build_c_assignment_candidates(workspace, procedure, cancellation);
     };
-    (*cpp.c_assignment_candidates_for(workspace, procedure, cancellation)).clone()
+    (**cpp.c_assignment_candidates_for(workspace, procedure, cancellation)).clone()
 }
 
 pub(crate) fn build_c_assignment_candidates(
@@ -132,6 +132,9 @@ pub(crate) fn build_c_assignment_candidates(
         Some(StructuralSyntaxLimitedOutcome::Available(syntax)) => syntax,
         Some(StructuralSyntaxLimitedOutcome::Exceeded { .. }) => {
             return unavailable(derivation_reason::SOURCE_BUDGET_EXHAUSTED);
+        }
+        Some(outcome @ StructuralSyntaxLimitedOutcome::Stopped(_)) => {
+            return unavailable(outcome.stop_reason().expect("stopped syntax has a reason"));
         }
         Some(StructuralSyntaxLimitedOutcome::Cancelled) => {
             return unavailable(derivation_reason::CANCELLED);
@@ -284,7 +287,7 @@ pub fn cpp_overwritten_local_candidates(
     let Some(cpp) = resolve_analyzer::<CppAnalyzer>(workspace.analyzer()) else {
         return build_cpp_overwritten_local_candidates(workspace, procedure, cancellation);
     };
-    (*cpp.cpp_overwritten_candidates_for(workspace, procedure, cancellation)).clone()
+    (**cpp.cpp_overwritten_candidates_for(workspace, procedure, cancellation)).clone()
 }
 
 pub(crate) fn build_cpp_overwritten_local_candidates(
@@ -318,6 +321,11 @@ pub(crate) fn build_cpp_overwritten_local_candidates(
         Some(StructuralSyntaxLimitedOutcome::Available(syntax)) => syntax,
         Some(StructuralSyntaxLimitedOutcome::Exceeded { .. }) => {
             return overwritten_unavailable(derivation_reason::SOURCE_BUDGET_EXHAUSTED);
+        }
+        Some(outcome @ StructuralSyntaxLimitedOutcome::Stopped(_)) => {
+            return overwritten_unavailable(
+                outcome.stop_reason().expect("stopped syntax has a reason"),
+            );
         }
         Some(StructuralSyntaxLimitedOutcome::Cancelled) => {
             return overwritten_unavailable(derivation_reason::CANCELLED);

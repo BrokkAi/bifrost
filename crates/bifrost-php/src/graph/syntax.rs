@@ -6,9 +6,10 @@ use crate::graph::PhpGraphSource;
 use crate::graph_support::PhpSource;
 use crate::graph_support::php_direct_declared_class_parent;
 use crate::graph_support::php_is_constructor_name;
-use crate::knowledge::PhpKnowledge;
 use crate::phpdoc::parameter_element_type as phpdoc_parameter_element_type;
-use brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge;
+use brokk_bifrost_core::analyzer::model::{
+    CodeUnitType, DeclarationNameKind, declaration_name_folds_ascii_case,
+};
 use brokk_bifrost_core::analyzer::php_facts::{
     PhpDeclarationSourceFact, PhpDeclaredSourceType, PhpFieldWriteKind,
 };
@@ -63,7 +64,15 @@ where
 /// Names explicitly captured by a PHP anonymous function's `use (...)`
 /// clause. Arrow functions have implicit capture and do not use this helper.
 pub fn anonymous_function_capture_names(node: Node<'_>, source: &str) -> HashSet<String> {
-    let mut captured = HashSet::default();
+    anonymous_function_capture_entries(node)
+        .into_iter()
+        .map(|(node, _)| variable_identifier(node, source).to_string())
+        .collect()
+}
+
+/// Explicit capture variables and whether their use-list entry is by reference.
+pub fn anonymous_function_capture_entries(node: Node<'_>) -> Vec<(Node<'_>, bool)> {
+    let mut captured = Vec::new();
     let mut cursor = node.walk();
     let Some(clause) = node
         .named_children(&mut cursor)
@@ -71,14 +80,16 @@ pub fn anonymous_function_capture_names(node: Node<'_>, source: &str) -> HashSet
     else {
         return captured;
     };
-    let mut stack = vec![clause];
-    while let Some(current) = stack.pop() {
+    let mut stack = vec![(clause, false)];
+    while let Some((current, by_ref)) = stack.pop() {
+        let by_ref = by_ref || matches!(current.kind(), "by_ref" | "reference_modifier");
         if current.kind() == "variable_name" {
-            captured.insert(variable_identifier(current, source).to_string());
+            captured.push((current, by_ref));
             continue;
         }
         let mut cursor = current.walk();
-        stack.extend(current.named_children(&mut cursor));
+        let children: Vec<_> = current.named_children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev().map(|child| (child, by_ref)));
     }
     captured
 }
@@ -351,12 +362,18 @@ pub fn is_relative_scope_keyword(raw: &str) -> bool {
 
 /// Whether a declared PHP member answers to the name written at a use site.
 /// Method names are ASCII case-insensitive while property and constant names
-/// are exact; the rule itself is [`PhpKnowledge`]'s terminal-name normalization,
-/// which the shared unproven-site accounting applies too.
+/// are exact.
 pub fn php_member_name_matches(candidate: &CodeUnit, written: &str) -> bool {
-    let kind = candidate.kind();
-    PhpKnowledge.normalize_terminal_name(candidate.identifier(), kind)
-        == PhpKnowledge.normalize_terminal_name(written, kind)
+    let kind = if candidate.kind() == CodeUnitType::Function {
+        DeclarationNameKind::Method
+    } else {
+        DeclarationNameKind::Value
+    };
+    if declaration_name_folds_ascii_case("php", kind) {
+        candidate.identifier().eq_ignore_ascii_case(written)
+    } else {
+        candidate.identifier() == written
+    }
 }
 
 /// Resolve the class named by a PHP static scope. Unlike ordinary type syntax,
@@ -2627,8 +2644,17 @@ pub(crate) mod graph_boundary_tests {
             &self,
             file: &ProjectFile,
             _: &dyn Fn() -> bool,
-        ) -> Option<Arc<PhpFileSourceFacts>> {
-            (file == &self.file).then(|| self.facts.clone())
+        ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PhpFileSourceFacts>>>
+        {
+            (file == &self.file).then(|| {
+                Arc::new(
+                    brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                        &brokk_bifrost_core::retention_budget::RetentionBudget::new(u64::MAX),
+                        (*self.facts).clone(),
+                        self.facts.estimated_retained_bytes(),
+                    ),
+                )
+            })
         }
     }
     impl PhpCallableFacts for Fixture {
@@ -2746,6 +2772,30 @@ function caller() {
     }
 
     #[test]
+    #[hardwon("#17971: PHP candidate parsing ignored the query cancellation token")]
+    fn php_candidate_scanner_uses_cancelled_token() {
+        let fixture = Fixture::new("<?php function target() {} function caller() { target(); }");
+        let spec =
+            crate::graph::resolver::TargetSpec::from_target(&fixture, &fixture.unit("target"))
+                .unwrap();
+        let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+        token.cancel();
+        let result = crate::graph::extractor::scan_file(
+            &fixture,
+            fixture.graph(),
+            &fixture.file,
+            &spec,
+            &Default::default(),
+            &mut BTreeSet::new(),
+            &token,
+        );
+        assert!(matches!(
+            result,
+            Err(crate::graph::extractor::PhpScanStop::Cancelled)
+        ));
+    }
+
+    #[test]
     #[hardwon(
         "847cee536608: quicksilver round 9 on brokk-bifrost-php: mixed-case method names lost targeted references"
     )]
@@ -2759,13 +2809,17 @@ function caller() {
         let hierarchy =
             crate::graph::resolver::PhpHierarchyIndex::for_target_owner(&fixture, &spec);
         let mut hits = BTreeSet::new();
-        crate::graph::extractor::scan_file(
-            &fixture,
-            fixture.graph(),
-            &fixture.file,
-            &spec,
-            &hierarchy,
-            &mut hits,
+        assert!(
+            crate::graph::extractor::scan_file(
+                &fixture,
+                fixture.graph(),
+                &fixture.file,
+                &spec,
+                &hierarchy,
+                &mut hits,
+                &brokk_bifrost_core::cancellation::CancellationToken::default(),
+            )
+            .is_ok()
         );
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(
@@ -2780,13 +2834,17 @@ function caller() {
             let hierarchy =
                 crate::graph::resolver::PhpHierarchyIndex::for_target_owner(&fixture, &spec);
             let mut hits = BTreeSet::new();
-            crate::graph::extractor::scan_file(
-                &fixture,
-                fixture.graph(),
-                &fixture.file,
-                &spec,
-                &hierarchy,
-                &mut hits,
+            assert!(
+                crate::graph::extractor::scan_file(
+                    &fixture,
+                    fixture.graph(),
+                    &fixture.file,
+                    &spec,
+                    &hierarchy,
+                    &mut hits,
+                    &brokk_bifrost_core::cancellation::CancellationToken::default(),
+                )
+                .is_ok()
             );
             assert_eq!(hits.len(), 1, "case-sensitive {target}: {hits:?}");
             let hit = hits.first().unwrap();
@@ -2817,13 +2875,17 @@ function caller() {
             let hierarchy =
                 crate::graph::resolver::PhpHierarchyIndex::for_target_owner(&fixture, &spec);
             let mut hits = BTreeSet::new();
-            crate::graph::extractor::scan_file(
-                &fixture,
-                fixture.graph(),
-                &fixture.file,
-                &spec,
-                &hierarchy,
-                &mut hits,
+            assert!(
+                crate::graph::extractor::scan_file(
+                    &fixture,
+                    fixture.graph(),
+                    &fixture.file,
+                    &spec,
+                    &hierarchy,
+                    &mut hits,
+                    &brokk_bifrost_core::cancellation::CancellationToken::default(),
+                )
+                .is_ok()
             );
             for hit in hits {
                 targeted.push(format!("{} -> {callee}\n", hit.enclosing.fq_name()));
@@ -2988,13 +3050,17 @@ function caller() {
         let hierarchy =
             crate::graph::resolver::PhpHierarchyIndex::for_target_owner(&fixture, &spec);
         let mut hits = BTreeSet::new();
-        crate::graph::extractor::scan_file(
-            &fixture,
-            fixture.graph(),
-            &fixture.file,
-            &spec,
-            &hierarchy,
-            &mut hits,
+        assert!(
+            crate::graph::extractor::scan_file(
+                &fixture,
+                fixture.graph(),
+                &fixture.file,
+                &spec,
+                &hierarchy,
+                &mut hits,
+                &brokk_bifrost_core::cancellation::CancellationToken::default(),
+            )
+            .is_ok()
         );
         assert_eq!(hits.len(), 3, "{hits:?}");
         assert_eq!(
@@ -3019,7 +3085,7 @@ function caller() {
                 let spec = crate::graph::resolver::TargetSpec::from_target(&fixture, &fixture.unit(target)).unwrap();
                 let hierarchy = crate::graph::resolver::PhpHierarchyIndex::for_target_owner(&fixture, &spec);
                 let mut hits = BTreeSet::new();
-                crate::graph::extractor::scan_file(&fixture, fixture.graph(), &fixture.file, &spec, &hierarchy, &mut hits);
+                assert!(crate::graph::extractor::scan_file(&fixture, fixture.graph(), &fixture.file, &spec, &hierarchy, &mut hits, &brokk_bifrost_core::cancellation::CancellationToken::default()).is_ok());
                 assert_eq!(hits.len(), expected, "{target}: {hits:?}");
             }
         }).unwrap().join().expect("bounded-stack graph scans");

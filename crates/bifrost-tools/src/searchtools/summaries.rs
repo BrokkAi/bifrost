@@ -56,7 +56,7 @@ pub struct SummaryResult {
     pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryIncompleteReason {
     Cancelled,
@@ -75,11 +75,16 @@ fn summary_read_reason(
     reason: QueryReadIncomplete,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> SummaryIncompleteReason {
+    // Callers without an explicit token still run under the MCP request's
+    // inherited deadline. All shared folds use the same classification.
+    let active_cancellation =
+        brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation();
+    let cancellation = cancellation.or(active_cancellation.as_ref());
     // A proof stop keeps its execution cause, so a budget stop is reported as
     // the time budget rather than through the generic label.
-    if let QueryReadIncomplete::ProofStopped { cause, .. } = &reason {
+    if let QueryReadIncomplete::ProofStopped { stop, .. } = reason.base_cause() {
         use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
-        return match cause {
+        return match stop.cause() {
             None => SummaryIncompleteReason::SemanticEvidenceGap,
             Some(DerivationExecutionCause::Cancelled)
                 if cancellation.is_some_and(|token| token.is_timed_out()) =>
@@ -88,6 +93,11 @@ fn summary_read_reason(
             }
             Some(DerivationExecutionCause::Cancelled) => SummaryIncompleteReason::Cancelled,
             Some(DerivationExecutionCause::Budget) => SummaryIncompleteReason::TimeBudget,
+            Some(DerivationExecutionCause::Provider)
+                if crate::result_incomplete::known_rust_evidence_gap(stop.reason()) =>
+            {
+                SummaryIncompleteReason::SemanticEvidenceGap
+            }
             Some(DerivationExecutionCause::Provider | DerivationExecutionCause::Snapshot) => {
                 SummaryIncompleteReason::SemanticEvidenceUnavailable
             }
@@ -191,6 +201,12 @@ pub struct SkimFilesResult {
     pub note: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub ambiguous_paths: Vec<AmbiguousPathInput>,
+    /// Always serialized. `false` when any read behind the outline failed or
+    /// was refused, in which case a file can list fewer declarations than it
+    /// holds; `incomplete_reason` names the first recorded cause (#12929).
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
 
 /// A ranked file plus the test classification the caller needs to apply its own
@@ -236,9 +252,16 @@ pub enum MostRelevantFilesIncompleteReason {
     /// is the case that motivated the distinction: walking its history makes Git
     /// refetch absent objects one round trip at a time (issue #1373).
     HistoryUnavailable,
+    HistoryPartial,
+    UsageGraphIncompleteAndHistoryPartial,
+    ImportNeighbourhoodIncompleteAndHistoryPartial,
     /// The usage graph was incomplete and recent commit history was also
     /// unavailable; neither independent quality shortfall is hidden.
     UsageGraphIncompleteAndHistoryUnavailable,
+    /// The reverse-import neighbourhood could not be certified complete.
+    ImportNeighbourhoodIncomplete,
+    /// Both the reverse-import neighbourhood and recent history were incomplete.
+    ImportNeighbourhoodIncompleteAndHistoryUnavailable,
 }
 
 pub(crate) fn default_recency_half_life() -> Option<f64> {
@@ -258,7 +281,13 @@ pub(crate) struct SummaryTargets {
     pub(crate) listings: Vec<ContainerListing>,
     pub(crate) symbol_targets: Vec<String>,
     pub(crate) ambiguous_paths: Vec<AmbiguousPathInput>,
+    /// Targets in the analyzer-owned namespace, reported in `not_found` with
+    /// their class.
+    pub(crate) analyzer_owned: Vec<NotFoundInput>,
     pub(crate) too_broad: Vec<TooBroadScope>,
+    /// Targets the workspace refused or cannot certify: reported, never
+    /// silently dropped or flattened to a normal not-found.
+    pub(crate) blocked: Vec<NotFoundInput>,
 }
 
 #[cfg(test)]
@@ -300,7 +329,9 @@ fn route_summary_targets_with_cancellation(
     let mut listed_containers = HashSet::default();
     let mut symbol_targets = Vec::new();
     let mut ambiguous_paths = Vec::new();
+    let mut analyzer_owned = Vec::new();
     let mut too_broad = Vec::new();
+    let mut blocked = Vec::new();
 
     for target in targets
         .iter()
@@ -349,6 +380,14 @@ fn route_summary_targets_with_cancellation(
             continue;
         }
 
+        // An owned literal is refused before the `path#symbol` split, which
+        // would otherwise read `catalog/model#v2.rs` as a symbol anchor.
+        let literal = resolver.resolve_literal(target);
+        if let ResolvedFileInput::AnalyzerOwned(item) = &literal {
+            analyzer_owned.push(analyzer_owned_not_found_input(item));
+            continue;
+        }
+
         if matches!(
             split_definition_selector_with_workspace_files(&resolver, target),
             DefinitionSelector::FileAnchored { .. }
@@ -357,7 +396,7 @@ fn route_summary_targets_with_cancellation(
             continue;
         }
 
-        match resolver.resolve_literal(target) {
+        match literal {
             ResolvedFileInput::File(file) => {
                 file_targets.insert(file);
                 continue;
@@ -366,7 +405,17 @@ fn route_summary_targets_with_cancellation(
                 ambiguous_paths.push(item);
                 continue;
             }
+            ResolvedFileInput::AnalyzerOwned(_) => {
+                unreachable!("an owned literal is reported above")
+            }
             ResolvedFileInput::NotFound(_) => {}
+            // A blocked target claims the input: no glob, directory, package
+            // or basename fallback runs for a refused or uncertain path, and
+            // the reason is reported rather than silently dropping the target.
+            ResolvedFileInput::Blocked { input, kind } => {
+                blocked.push(blocked_not_found_input(input, kind));
+                continue;
+            }
         }
 
         let matches =
@@ -420,7 +469,9 @@ fn route_summary_targets_with_cancellation(
         listings,
         symbol_targets,
         ambiguous_paths,
+        analyzer_owned,
         too_broad,
+        blocked,
     }
 }
 
@@ -885,17 +936,165 @@ fn finish_summary_result(
     analyzer_query: &AnalyzerQueryScope<'_>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> SummaryResult {
-    if let Err(reason) = analyzer_query.read_completion() {
-        result
-            .incomplete_reason
-            .get_or_insert(summary_read_reason(reason, cancellation));
-    }
-    result.complete = result.incomplete_reason.is_none();
+    result.complete =
+        fold_read_completion(&mut result.incomplete_reason, analyzer_query, cancellation);
     result
+}
+
+/// The one fold of request read completion into a result's
+/// `incomplete_reason`, shared by every product result built from traversals
+/// that return plain `Vec`s (summaries, `list_symbols`, the code-quality
+/// reports). A reason already recorded wins; otherwise any read the scope saw
+/// fail becomes the reason. Returns the value of the result's `complete`
+/// field, which those results serialize unconditionally: an absent field never
+/// means complete (#12929).
+pub(crate) fn fold_read_completion(
+    incomplete_reason: &mut Option<SummaryIncompleteReason>,
+    analyzer_query: &AnalyzerQueryScope<'_>,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> bool {
+    if let Err(reason) = analyzer_query.read_completion() {
+        incomplete_reason.get_or_insert(summary_read_reason(reason, cancellation));
+    }
+    incomplete_reason.is_none()
+}
+
+/// Fold the request scope's read completion into a result that reports itself
+/// complete. The tool-function counterpart of [`enforce_root_read_completion`]
+/// for a tool that has no scope-wide fold of its own: a library caller gets the
+/// same incompleteness as the service. A result that already reports a gap
+/// keeps it.
+pub(crate) fn fold_root_read_gap<R: ReadCompleted>(
+    result: &mut R,
+    analyzer_query: &AnalyzerQueryScope<'_>,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) {
+    if result.reports_complete()
+        && let Err(reason) = analyzer_query.read_completion()
+    {
+        result.mark_read_incomplete(summary_read_reason(reason, cancellation));
+    }
+}
+
+/// A product result built from `Vec`-returning traversals (`direct_children`,
+/// `top_level_declarations`, ...), whose placement-backed reads collapse a
+/// refusal into an empty answer. It reports completion in one place, and the
+/// dispatch layer checks that report against the whole request's read
+/// completion (#12929).
+pub trait ReadCompleted {
+    /// Whether the result reports itself complete.
+    fn reports_complete(&self) -> bool;
+    /// Report the result incomplete, keeping a reason it already carries.
+    fn mark_read_incomplete(&mut self, reason: SummaryIncompleteReason);
+}
+
+/// The dispatch tripwire: `root` is the read completion of the request-wide
+/// context. A request that saw an incomplete read must not return a result
+/// that reports itself complete. That is a bug in the tool, so test and debug
+/// builds panic; release builds report the result incomplete with the root's
+/// reason (fail closed). Cancellation is the exception: it (and the deadline,
+/// which cancels the same token and reports as the time budget) can arrive
+/// after a tool folded its completion, so a cancelled root marks the result
+/// incomplete in every build and never panics.
+pub fn enforce_root_read_completion<R: ReadCompleted>(
+    result: &mut R,
+    root: Result<(), QueryReadIncomplete>,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) {
+    let Err(reason) = root else {
+        return;
+    };
+    if !result.reports_complete() {
+        return;
+    }
+    let reason = summary_read_reason(reason, cancellation);
+    if cfg!(debug_assertions)
+        && !matches!(
+            reason,
+            SummaryIncompleteReason::Cancelled | SummaryIncompleteReason::TimeBudget
+        )
+    {
+        panic!(
+            "a tool result reported complete although its request recorded an incomplete read ({reason:?}); fold the read completion in the tool function"
+        );
+    }
+    result.mark_read_incomplete(reason);
+}
+
+impl ReadCompleted for SkimFilesResult {
+    fn reports_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn mark_read_incomplete(&mut self, reason: SummaryIncompleteReason) {
+        self.complete = false;
+        self.incomplete_reason.get_or_insert(reason);
+    }
+}
+
+impl ReadCompleted for SummaryResult {
+    fn reports_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn mark_read_incomplete(&mut self, reason: SummaryIncompleteReason) {
+        self.complete = false;
+        self.incomplete_reason.get_or_insert(reason);
+    }
+}
+
+impl ReadCompleted for MostRelevantFilesResult {
+    fn reports_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn mark_read_incomplete(&mut self, reason: SummaryIncompleteReason) {
+        use MostRelevantFilesIncompleteReason as R;
+        self.complete = false;
+        // A cancelled request publishes no ranked prefix, as the tool does
+        // when it sees the cancellation itself.
+        if matches!(
+            reason,
+            SummaryIncompleteReason::Cancelled | SummaryIncompleteReason::TimeBudget
+        ) {
+            self.files.clear();
+        }
+        self.incomplete_reason.get_or_insert(match reason {
+            SummaryIncompleteReason::Cancelled => R::Cancelled,
+            SummaryIncompleteReason::TimeBudget => R::TimeBudget,
+            _ => R::UsageGraphIncomplete,
+        });
+    }
+}
+
+/// Text notice for a result that folded an incomplete read, for results whose
+/// rendering is not the summary notice.
+pub fn read_incomplete_notice(reason: Option<SummaryIncompleteReason>) -> String {
+    let notice = match reason {
+        Some(SummaryIncompleteReason::SemanticModelsPending) => {
+            "semantic models selected but not published"
+        }
+        Some(SummaryIncompleteReason::Cancelled) => "the request was cancelled",
+        Some(SummaryIncompleteReason::TimeBudget) => "the request exceeded its time budget",
+        Some(SummaryIncompleteReason::StructureUnavailable) => "indexed syntax was unavailable",
+        Some(SummaryIncompleteReason::SemanticEvidenceUnavailable) => {
+            "structured semantic evidence was unavailable"
+        }
+        Some(SummaryIncompleteReason::ArtifactUnavailable) => "a required artifact was unavailable",
+        Some(SummaryIncompleteReason::SemanticEvidenceGap) => {
+            "structured semantic evidence was incomplete"
+        }
+        Some(SummaryIncompleteReason::StoreFailure) => "indexed reads failed",
+        Some(SummaryIncompleteReason::InternalInvariant) => "an internal engine error occurred",
+        Some(SummaryIncompleteReason::SourceUnavailable) => "source content was unavailable",
+        None => "the answer was incomplete",
+    };
+    format!("Incomplete: {notice}.")
 }
 
 pub(crate) fn skim_files_for_files(
     analyzer: &dyn IAnalyzer,
+    analyzer_query: &AnalyzerQueryScope<'_>,
     files: Vec<ProjectFile>,
 ) -> SkimFilesResult {
     let total_files = files.len();
@@ -925,6 +1124,8 @@ pub(crate) fn skim_files_for_files(
         .collect();
     files.sort_by(|left, right| left.path.cmp(&right.path));
     let note = skim_files_note(truncated, files.len(), total_files);
+    let mut incomplete_reason = None;
+    let complete = fold_read_completion(&mut incomplete_reason, analyzer_query, None);
 
     SkimFilesResult {
         truncated,
@@ -932,6 +1133,8 @@ pub(crate) fn skim_files_for_files(
         files,
         note,
         ambiguous_paths: Vec::new(),
+        complete,
+        incomplete_reason,
     }
 }
 
@@ -1203,6 +1406,12 @@ fn summarize_routed_targets_with_cancellation(
     // fan-out (#1908). One target can only produce one of them.
     file_output.too_broad.extend(symbol_output.too_broad);
     file_output.not_found.extend(symbol_output.not_found);
+    file_output
+        .not_found
+        .extend(summary_targets.analyzer_owned.clone());
+    file_output
+        .not_found
+        .extend(summary_targets.blocked.clone());
     file_output.ambiguous.extend(symbol_output.ambiguous);
     file_output
         .ambiguous_paths
@@ -1227,8 +1436,9 @@ pub fn list_symbols(analyzer: &dyn IAnalyzer, params: FilePatternsParams) -> Ski
     // of Y" note computed from the whole match set, so cutting the expansion
     // short would make it report a number it did not measure. It still resolves
     // globs against the cheap listing universe rather than the analyzed set.
+    let analyzer_query = AnalyzerQueryScope::new(analyzer);
     let expanded = resolve_file_patterns(analyzer, &params.file_patterns, None);
-    let mut result = skim_files_for_files(analyzer, expanded.files);
+    let mut result = skim_files_for_files(analyzer, &analyzer_query, expanded.files);
     result.ambiguous_paths = expanded.ambiguous_paths;
     result
 }
@@ -1249,12 +1459,67 @@ pub fn most_relevant_files_with_cancellation(
     params: MostRelevantFilesParams,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> Result<MostRelevantFilesResult, String> {
+    most_relevant_files_with_cancellation_and_prepare(
+        analyzer,
+        params,
+        cancellation,
+        |cancellation| match crate::result_incomplete::ensure_resolution(
+            analyzer,
+            Some(cancellation),
+        ) {
+            Ok(()) => Ok(MostRelevantResolutionPreparation::Ready),
+            Err(_) if cancellation.is_cancelled() => {
+                Ok(MostRelevantResolutionPreparation::Cancelled)
+            }
+            Err(error) => Err(error),
+        },
+    )
+    .map_err(|error| match error {
+        MostRelevantFilesPreparationError::InvalidParams(message)
+        | MostRelevantFilesPreparationError::Prepare(message) => message,
+    })
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MostRelevantResolutionPreparation {
+    Ready,
+    Cancelled,
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum MostRelevantFilesPreparationError<E> {
+    InvalidParams(String),
+    Prepare(E),
+}
+
+impl<E> From<String> for MostRelevantFilesPreparationError<E> {
+    fn from(message: String) -> Self {
+        Self::InvalidParams(message)
+    }
+}
+
+#[doc(hidden)]
+pub fn most_relevant_files_with_cancellation_and_prepare<E>(
+    analyzer: &dyn IAnalyzer,
+    params: MostRelevantFilesParams,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    mut prepare: impl FnMut(
+        &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<MostRelevantResolutionPreparation, E>,
+) -> Result<MostRelevantFilesResult, MostRelevantFilesPreparationError<E>> {
     most_relevant_files_with_ranker(
         analyzer,
         params,
         cancellation,
-        |token, seeds, top_k, half_life, ranking_mode, cancellation| {
-            Ok(
+        |token, seeds, top_k, half_life, ranking_mode, cancellation| match prepare(cancellation)
+            .map_err(MostRelevantFilesPreparationError::Prepare)?
+        {
+            MostRelevantResolutionPreparation::Cancelled => {
+                Ok(MostRelevantProjectFilesOutcome::Cancelled)
+            }
+            MostRelevantResolutionPreparation::Ready => Ok(
                 most_relevant_project_files_with_ranking_mode_and_cancellation(
                     analyzer,
                     token,
@@ -1264,7 +1529,7 @@ pub fn most_relevant_files_with_cancellation(
                     ranking_mode,
                     cancellation,
                 ),
-            )
+            ),
         },
     )
 }
@@ -1341,8 +1606,14 @@ impl ResolvedMostRelevantSeeds {
                 }
             }
             ResolvedFileInput::Ambiguous(item) => self.ambiguous_paths.push(item),
+            ResolvedFileInput::AnalyzerOwned(item) => {
+                self.not_found.push(analyzer_owned_not_found_input(&item));
+            }
             ResolvedFileInput::NotFound(item) => {
                 self.not_found.push(file_not_found_input(item));
+            }
+            ResolvedFileInput::Blocked { input, kind } => {
+                self.not_found.push(blocked_not_found_input(input, kind));
             }
         }
     }
@@ -1353,7 +1624,7 @@ impl ResolvedMostRelevantSeeds {
     }
 }
 
-fn most_relevant_files_with_ranker(
+fn most_relevant_files_with_ranker<E: From<String>>(
     analyzer: &dyn IAnalyzer,
     params: MostRelevantFilesParams,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
@@ -1364,14 +1635,14 @@ fn most_relevant_files_with_ranker(
         Option<f64>,
         MostRelevantFilesRankingMode,
         &brokk_bifrost_core::cancellation::CancellationToken,
-    ) -> Result<MostRelevantProjectFilesOutcome, String>,
-) -> Result<MostRelevantFilesResult, String> {
+    ) -> Result<MostRelevantProjectFilesOutcome, E>,
+) -> Result<MostRelevantFilesResult, E> {
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     let _scope = profiling::scope("searchtools::most_relevant_files");
     validate_most_relevant_files_params(&params)?;
     if cancellation.is_cancelled() {
-        return Err(most_relevant_files_cancellation_message(cancellation));
+        return Err(most_relevant_files_cancellation_message(cancellation).into());
     }
     let resolver = WorkspaceFileResolver::for_analyzer(analyzer);
     let mut resolved = ResolvedMostRelevantSeeds::default();
@@ -1386,7 +1657,7 @@ fn most_relevant_files_with_ranker(
         let _scope = profiling::scope("searchtools::most_relevant_files.resolve_seeds");
         for (input, weight) in params.seed_file_paths.into_iter().zip(seed_weights) {
             if cancellation.is_cancelled() {
-                return Err(most_relevant_files_cancellation_message(cancellation));
+                return Err(most_relevant_files_cancellation_message(cancellation).into());
             }
             resolved.resolve(&resolver, &input, weight);
         }
@@ -1429,6 +1700,9 @@ fn most_relevant_files_with_ranker(
                 // The import leg still ranked these files; only the commit-history
                 // leg was missing, so the ranking is served with the shortfall
                 // named rather than discarded.
+                MostRelevantProjectFilesOutcome::HistoryPartial(files) => (files, false, ranking_mode, Some(MostRelevantFilesIncompleteReason::HistoryPartial)),
+                MostRelevantProjectFilesOutcome::UsageGraphIncompleteAndHistoryPartial(files) => (files, false, ranking_mode, Some(MostRelevantFilesIncompleteReason::UsageGraphIncompleteAndHistoryPartial)),
+                MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncompleteAndHistoryPartial(files) => (files, false, ranking_mode, Some(MostRelevantFilesIncompleteReason::ImportNeighbourhoodIncompleteAndHistoryPartial)),
                 MostRelevantProjectFilesOutcome::HistoryUnavailable(files) => (
                     files,
                     false,
@@ -1443,6 +1717,22 @@ fn most_relevant_files_with_ranker(
                     ranking_mode,
                     Some(
                         MostRelevantFilesIncompleteReason::UsageGraphIncompleteAndHistoryUnavailable,
+                    ),
+                ),
+                MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncomplete(files) => (
+                    files,
+                    false,
+                    ranking_mode,
+                    Some(MostRelevantFilesIncompleteReason::ImportNeighbourhoodIncomplete),
+                ),
+                MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncompleteAndHistoryUnavailable(
+                    files,
+                ) => (
+                    files,
+                    false,
+                    ranking_mode,
+                    Some(
+                        MostRelevantFilesIncompleteReason::ImportNeighbourhoodIncompleteAndHistoryUnavailable,
                     ),
                 ),
                 // Issue #1304: a producer-local cancellation may use the
@@ -1472,24 +1762,33 @@ fn most_relevant_files_with_ranker(
                 }
             };
         let mut files = Vec::with_capacity(ranked.len());
-        for file in ranked {
-            if cancellation.is_cancelled() {
-                files.clear();
-                complete = false;
-                incomplete_reason = Some(most_relevant_files_incomplete_reason(cancellation));
-                break;
-            }
-            // The one shared classifier, so a ranked file carries exactly the
-            // verdict `classify_test_files` would give it. Bounded by `limit`
-            // entries.
-            files.push(MostRelevantFile {
-                test: crate::searchtools::scan_usages::classify_resolved_test_file(
-                    analyzer, &file,
-                )?
-                .kind,
-                path: rel_path_string(&file),
-            });
-        }
+        let mut ranked = Some(ranked);
+        let mut classification = None;
+        analyzer.with_batched_route_reads(&mut || {
+            classification = Some((|| -> Result<(), String> {
+                for file in ranked.take().expect("route frame invokes callback once") {
+                    if cancellation.is_cancelled() {
+                        files.clear();
+                        complete = false;
+                        incomplete_reason =
+                            Some(most_relevant_files_incomplete_reason(cancellation));
+                        break;
+                    }
+                    // The one shared classifier, so a ranked file carries exactly the
+                    // verdict `classify_test_files` would give it. Bounded by `limit`
+                    // entries.
+                    files.push(MostRelevantFile {
+                        test: crate::searchtools::scan_usages::classify_resolved_test_file(
+                            analyzer, &file,
+                        )?
+                        .kind,
+                        path: rel_path_string(&file),
+                    });
+                }
+                Ok(())
+            })());
+        });
+        classification.expect("route frame invokes callback")?;
         if cancellation.is_cancelled() {
             files.clear();
             complete = false;
@@ -1516,9 +1815,17 @@ fn most_relevant_files_with_ranker(
             } else {
                 match incomplete_reason {
                     Some(reason @ (R::Cancelled | R::TimeBudget)) => reason,
+                    Some(R::HistoryPartial | R::UsageGraphIncompleteAndHistoryPartial) => {
+                        R::UsageGraphIncompleteAndHistoryPartial
+                    }
+                    Some(reason @ R::ImportNeighbourhoodIncompleteAndHistoryPartial) => reason,
                     Some(R::HistoryUnavailable | R::UsageGraphIncompleteAndHistoryUnavailable) => {
                         R::UsageGraphIncompleteAndHistoryUnavailable
                     }
+                    Some(
+                        reason @ (R::ImportNeighbourhoodIncomplete
+                        | R::ImportNeighbourhoodIncompleteAndHistoryUnavailable),
+                    ) => reason,
                     _ => R::UsageGraphIncomplete,
                 }
             },
@@ -1594,7 +1901,12 @@ pub fn most_relevant_files_history_only(
         .collect::<Result<Vec<_>, String>>()?;
     let (complete, incomplete_reason) = match history_status {
         crate::relevance::HistoryRankingStatus::Complete => (true, None),
-        crate::relevance::HistoryRankingStatus::HistoryUnavailable => (
+        crate::relevance::HistoryRankingStatus::HistoryPartial => (
+            false,
+            Some(MostRelevantFilesIncompleteReason::HistoryPartial),
+        ),
+        crate::relevance::HistoryRankingStatus::HistoryUnavailable
+        | crate::relevance::HistoryRankingStatus::HistoryWarming => (
             false,
             Some(MostRelevantFilesIncompleteReason::HistoryUnavailable),
         ),
@@ -2381,20 +2693,98 @@ mod issue_1304_tests {
     }
 
     #[test]
+    #[hardwon("#11173: expected Rust placement gaps surfaced as analysis failures")]
+    fn summary_keeps_expected_rust_gaps_distinct_from_provider_failures() {
+        for (reason, expected) in [
+            (brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementGap, "semantic_evidence_gap"),
+            (
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustHierarchyEvidenceUnavailable,
+                "semantic_evidence_gap",
+            ),
+            (brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable, "semantic_evidence_unavailable"),
+        ] {
+            let stop = QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(reason),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
+            };
+            let attributed = stop.clone().attributed(
+                brokk_bifrost_core::analyzer::query_read_incomplete::QueryLookupProvenance {
+                    file: brokk_bifrost_core::analyzer::ProjectFile::new(
+                        std::env::temp_dir(),
+                        "src/lib.rs",
+                    ),
+                    byte_span: 0..1,
+                    name: "x".into(),
+                    tier: "test",
+                },
+            );
+            for input in [stop, attributed] {
+                let actual = summary_read_reason(input, None);
+                assert_eq!(serde_json::to_value(actual).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
     #[hardwon("#11145: cancelled proof stops under a timed-out token report time_budget")]
     fn summary_cancelled_proof_reports_time_budget() {
-        use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
         let token = brokk_bifrost_core::cancellation::CancellationToken::default()
             .with_timeout(Duration::ZERO);
         assert!(token.is_cancelled());
         let reason = summary_read_reason(
             QueryReadIncomplete::ProofStopped {
-                reason: "test proof stopped",
-                cause: Some(DerivationExecutionCause::Cancelled),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "test proof stopped",
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             },
             Some(&token),
         );
         assert_eq!(serde_json::to_value(reason).unwrap(), "time_budget");
+    }
+
+    #[test]
+    #[hardwon(
+        "#15918: shared completion folds labelled inherited deadlines as explicit cancellation"
+    )]
+    fn shared_folds_use_the_active_request_deadline() {
+        use crate::code_quality::ReportCommentDensityForCodeUnitResult;
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+        for deadline in [false, true] {
+            let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new(&[(
+                "A.java",
+                "class A {}",
+            )]);
+            let analyzer = fixture.analyzer.analyzer();
+            let token = if deadline {
+                brokk_bifrost_core::cancellation::CancellationToken::default()
+                    .with_timeout(Duration::ZERO)
+            } else {
+                let token = brokk_bifrost_core::cancellation::CancellationToken::default();
+                token.cancel();
+                token
+            };
+            // A real read checkpoint observes the expiry before recording Cancelled.
+            assert!(token.is_cancelled());
+            let scope = AnalyzerQueryScope::with_cancellation(analyzer, &token);
+            let report = crate::code_quality::with_read_completion(analyzer, || {
+                analyzer.record_query_incomplete(QueryReadIncomplete::Cancelled);
+                ReportCommentDensityForCodeUnitResult {
+                    report: "report".into(),
+                    truncated: false,
+                    complete: true,
+                    incomplete_reason: None,
+                }
+            });
+            let expected = if deadline {
+                SummaryIncompleteReason::TimeBudget
+            } else {
+                SummaryIncompleteReason::Cancelled
+            };
+            assert_eq!(report.incomplete_reason, Some(expected));
+            let skim = skim_files_for_files(analyzer, &scope, Vec::new());
+            assert_eq!(skim.incomplete_reason, Some(expected));
+        }
     }
 
     #[test]
@@ -2413,6 +2803,28 @@ mod issue_1304_tests {
         assert_eq!(
             most_relevant_files_incomplete_reason(&cancelled),
             MostRelevantFilesIncompleteReason::Cancelled
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15918: a cancellation that arrived after a tool folded its completion tripped the debug assertion"
+    )]
+    fn a_cancelled_root_marks_the_result_incomplete_without_panicking() {
+        let mut result = SkimFilesResult {
+            truncated: false,
+            total_files: 0,
+            files: Vec::new(),
+            note: None,
+            ambiguous_paths: Vec::new(),
+            complete: true,
+            incomplete_reason: None,
+        };
+        enforce_root_read_completion(&mut result, Err(QueryReadIncomplete::Cancelled), None);
+        assert!(!result.complete);
+        assert_eq!(
+            result.incomplete_reason,
+            Some(SummaryIncompleteReason::Cancelled)
         );
     }
 }

@@ -136,6 +136,28 @@ Other tools:
 | `search_file_contents`, `find_files_containing` | `truncated`, `invalid_patterns`, `unmatched_paths` | A match limit removed results; a pattern could not be read; a path selector matched nothing. |
 | `get_file_contents` | `files[].truncated` | The file has more than 50 lines and only its first 25 and last 25 lines were returned. |
 
+## The lsp tool
+
+The `lsp` tool (toolset `lsp`) prints the result text of Claude Code's built-in
+LSP tool, so a bare result looks like a language server's. Bifrost appends
+`Note:` lines where it knows an answer is partial. Read the notes before you
+claim anything:
+
+| Result text | Safe wording | Unsafe wording |
+| --- | --- | --- |
+| `Found N references ...` with no note | “Bifrost found these references, imports included.” | “These are all the references” when a note says the scan is incomplete. |
+| `Found 1 reference:` plus a note that the only location is the declaration and nothing else refers to it | “Bifrost verified nothing else refers to it.” | “It has one use.” |
+| `No references found.` plus `Note: ... not proven absent (reason)` | “Bifrost found none, but could not prove absence.” | “There are no references.” |
+| `Also K unconfirmed candidate references` | “Possible references that Bifrost could not prove.” | Counting them as references. |
+| `Note: incomplete (reason); there may be other ...` | “At least these.” | “These are all.” |
+| `Note: ambiguous; ...` | “Several definitions are possible.” | Naming one as the definition. |
+| `goToImplementation` with `Note: Bifrost has no override relation for this language` | “Bifrost cannot say which members implement this.” | “Nothing implements it.” |
+| `Note: incomplete (call_classification_undecided)` on incoming or outgoing calls | “These calls are proven; the sites named in the note may also be calls.” | “These are all the callers.” |
+| `No incoming calls found (nothing calls this function)` with no note | “Bifrost found no callers in the searched scope.” | “Nothing can call this at runtime.” |
+
+An empty answer with `Note: no symbol at L:C` means the position was not on an
+identifier. Use the listed columns and ask again; it is not an absence.
+
 ## Separate Structural Matches From Identity
 
 A structural match proves that parsed source has the requested normalized shape. A call whose callee text is `audit` is not automatically the declaration `package.Service.audit`. Use `enclosing_decl`, reference traversal, or call traversal when exact indexed identity is required.
@@ -158,7 +180,7 @@ When the question asks for definite callers, filter to `proof: "proven"` and des
 
 ## Preserve Provenance And Locations
 
-Derived results include one or more provenance paths from the structural seed through ordered steps. Declaration-returning reference and call traversals record the exact supporting site under `via`. Cite the terminal path/range and, when explaining why it was returned, the relevant seed and `via` site.
+Derived results include one or more provenance paths from the structural seed through ordered steps. MCP compact structuredContent omits these paths; request `result_detail: "full"` to inspect them. The `provenance_truncated` flag remains available in compact mode when true. Declaration-returning reference and call traversals record the exact supporting site under `via`. Cite the terminal path/range and, when explaining why it was returned, the relevant seed and `via` site.
 
 At most sixteen provenance paths are retained per terminal result. If `provenance_truncated` is true, the terminal result remains valid, but the response is not a complete explanation of every route that reached it.
 

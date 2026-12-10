@@ -26,15 +26,16 @@
 //! them stopped against a budget, and the query envelope alone would read that
 //! run as exhaustive.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
-use brokk_bifrost_rql::structural::CodeQueryCompletion;
-use brokk_bifrost_rql::structural::search::{
-    CodeQueryDiagnostic, CodeQueryDiagnosticImpact, CodeQueryRowCoverage,
-    CodeQueryRowCoverageExtent, DetailedCodeQueryDomain, UnitRowEvidence, UnitRowItem,
+use brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain;
+use brokk_bifrost_rql_api::structural::results::{
+    CodeQueryCompletion, CodeQueryDiagnostic, CodeQueryDiagnosticImpact, CodeQueryRowCoverage,
+    CodeQueryRowCoverageExtent, GapAttribution, GapReceipt,
 };
+use brokk_bifrost_rql_api::structural::search::unit_rows::{UnitRowEvidence, UnitRowItem};
 
 use crate::definition::{PolicyAssertId, RowBindingName, RowGroupName};
 use crate::finding::{PolicyCapability, PolicyIncompleteReason};
@@ -161,6 +162,10 @@ pub(crate) struct FilePartitionedInput<'a> {
     /// assertions continue to use global coverage for absence obligations.
     pub coverage: Option<FilePartitionedCoverage>,
     pub evidence: &'a [UnitRowEvidence],
+    /// Present only when the producer's complete gap ledger accounts for
+    /// every source of incompleteness by owner. Borrowed to avoid duplicating
+    /// the bounded receipt and its memory charge.
+    pub owner_gaps: Option<&'a std::collections::BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -175,50 +180,53 @@ impl FilePartitionedCoverage {
         evidence: &[UnitRowEvidence],
         completion: &CodeQueryCompletion,
         truncated: bool,
+        receipt: &GapReceipt,
         diagnostics: &[CodeQueryDiagnostic],
     ) -> Self {
         let mut result = Self {
             global: RelationCoverage::exhaustive(),
             by_file: BTreeMap::new(),
         };
-        let mut attributed_codes = BTreeSet::new();
         for diagnostic in diagnostics {
-            match diagnostic.impact {
-                CodeQueryDiagnosticImpact::DeclaredNonExhaustive => {
-                    result.restrict(None, RelationCoverage::proven_subset());
-                    continue;
+            if diagnostic.impact == CodeQueryDiagnosticImpact::DeclaredNonExhaustive {
+                result.restrict(None, RelationCoverage::proven_subset());
+            }
+        }
+        let mut reasons = crate::evaluator::incomplete_reasons(completion);
+        // A memory-only stop is reported through the completion reasons
+        // above. Add the row-budget reason only when a row or result limit
+        // was also reported, or when completion cannot attribute truncation.
+        let row_truncation = !reasons.contains(&PolicyIncompleteReason::ExecutionMemoryBudget)
+            || reasons.contains(&PolicyIncompleteReason::PipelineRowBudget)
+            || reasons.contains(&PolicyIncompleteReason::QueryResultLimit);
+        if reasons.is_empty() {
+            reasons.push(PolicyIncompleteReason::PartialDiscovery);
+        }
+        match receipt {
+            GapReceipt::NoGap => {}
+            GapReceipt::Gap(
+                GapAttribution::Files(paths) | GapAttribution::FilesWithCauses { files: paths, .. },
+            ) => {
+                for path in paths.paths() {
+                    result.restrict(
+                        Some(Arc::from(path.as_str())),
+                        RelationCoverage::incomplete(reasons.clone()),
+                    );
                 }
-                CodeQueryDiagnosticImpact::Incomplete => {}
-                _ => continue,
             }
-            let file = diagnostic
-                .withheld_rows_path
-                .as_deref()
-                .and_then(|path| WorkspaceRelativePath::new(path).ok());
-            if file.is_some() {
-                attributed_codes.insert(diagnostic.code);
+            GapReceipt::Gap(GapAttribution::Unknown | GapAttribution::UnknownWithCauses(_)) => {
+                result.restrict(None, RelationCoverage::incomplete(reasons.clone()));
             }
-            result.restrict(
-                file.as_ref().map(|path| Arc::from(path.as_str())),
-                RelationCoverage::incomplete(vec![crate::evaluator::incomplete_reason_for_code(
-                    &diagnostic.code,
-                )]),
-            );
         }
         match completion {
             CodeQueryCompletion::Complete => {}
-            CodeQueryCompletion::Incomplete { codes }
-                if !codes.is_empty()
-                    && codes.iter().all(|code| attributed_codes.contains(code)) => {}
+            CodeQueryCompletion::Incomplete { .. } if !matches!(receipt, GapReceipt::NoGap) => {}
             CodeQueryCompletion::ProvenSubset { .. } => {
                 result.restrict(None, RelationCoverage::proven_subset());
             }
-            _ => result.restrict(
-                None,
-                RelationCoverage::incomplete(crate::evaluator::incomplete_reasons(completion)),
-            ),
+            _ => result.restrict(None, RelationCoverage::incomplete(reasons)),
         }
-        if truncated {
+        if truncated && row_truncation {
             result.restrict(None, RelationCoverage::row_budget());
         }
         if rows.len() != evidence.len() || evidence.iter().any(|row| row.nonportable_native_path) {
@@ -349,10 +357,10 @@ impl RelationCoverage {
     /// budget, or found the capability unavailable.
     pub(crate) fn from_query(
         rows: &[UnitRowItem],
-        completion: &brokk_bifrost_rql::structural::CodeQueryCompletion,
+        completion: &brokk_bifrost_rql_api::structural::results::CodeQueryCompletion,
         truncated: bool,
     ) -> Self {
-        use brokk_bifrost_rql::structural::CodeQueryCompletion;
+        use brokk_bifrost_rql_api::structural::results::CodeQueryCompletion;
         let mut coverage = match completion {
             CodeQueryCompletion::Complete if !truncated => Self::exhaustive(),
             CodeQueryCompletion::ProvenSubset { .. } => Self::proven_subset(),
@@ -423,6 +431,10 @@ impl RelationCoverage {
     }
 
     /// The coverage of a relation whose rows were bounded by a plan limit.
+    pub fn memory_budget() -> Self {
+        Self::incomplete(vec![PolicyIncompleteReason::ExecutionMemoryBudget])
+    }
+
     pub fn row_budget() -> Self {
         Self::incomplete(vec![PolicyIncompleteReason::PipelineRowBudget])
     }
@@ -434,7 +446,7 @@ impl RelationCoverage {
             extent: CoverageExtent::Unsupported {
                 capability: PolicyCapability::query_feature(
                     "relational",
-                    brokk_bifrost_rql::structural::search::SUPPRESSED_ROW_SET_CAPABILITY,
+                    brokk_bifrost_rql_api::structural::results::SUPPRESSED_ROW_SET_CAPABILITY,
                 )
                 .expect("a static capability identifier is a valid report identifier"),
             },
@@ -611,7 +623,7 @@ impl RelationalObligation {
 /// The number of unmet obligations one evaluation retains. The run's typed
 /// incomplete reasons are folded from every obligation before this bound
 /// applies, so truncation loses detail for reporting, never soundness.
-pub const MAX_RETAINED_RELATIONAL_OBLIGATIONS: usize = 64;
+pub use brokk_bifrost_policy_api::MAX_RETAINED_RELATIONAL_OBLIGATIONS;
 
 #[cfg(test)]
 mod tests {

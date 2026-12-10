@@ -1,14 +1,16 @@
-//! Generation-selected Java declaration syntax and exact mounted unit bridges.
+//! Generation-selected Java declaration syntax (from the JSONB arena) and exact mounted unit bridges.
 
 use crate::analyzer::store::StoreLanguageAdapter;
 
 use crate::analyzer::store::source_facts::SOURCE_DECLARATION_UNITS_SQL;
 
-use crate::analyzer::store::source_facts::SOURCE_FACTS_VERSION;
+use brokk_bifrost_store_api::structural_vocabulary::structural_format_identity;
 
 use crate::analyzer::store::source_facts::declaration_read::read_source_identity_rows;
 
-use crate::analyzer::store::source_facts::strict_bool;
+use crate::analyzer::store::source_facts::arena_json::{
+    Value, array, flag, list, load_arena, names, nonempty_text, optional, tag, tuple, uint32,
+};
 
 use crate::analyzer::store::AnalyzerStore;
 
@@ -40,19 +42,279 @@ pub const JAVA_SOURCE_HEADER_SQL: &str =
      JOIN blob_meta AS meta ON meta.blob_id = blob.id
      JOIN source_fact_readiness AS ready ON ready.blob_id = blob.id
      WHERE blob.blob_oid = ?1 AND blob.lang = 'java' AND blob.parse_variant = x'' AND blob.generation = ?2
-       AND marker.facts_version = ?3 AND source.facts_version = ?4
+       AND marker.facts_version = ?3 AND source.facts_version = ?4 AND source.structural_format_identity IS ?5
        AND source.publication_state = 'complete' AND meta.is_complete = 1 AND ready.available = 1";
 
 fn required<T>(value: Option<T>, label: &str) -> Result<T> {
     crate::analyzer::store::required_source_value(value, "Java source syntax", label)
 }
 
-impl<A: StoreLanguageAdapter> JavaSourceStorage<A> for AnalyzerStore {
+#[doc(hidden)]
+pub const JAVA_ARENA_SQL: &str =
+    "SELECT json(payload_jsonb) FROM source_java_arenas WHERE blob_id = ?1";
+
+/// A type id that must name an entry of an arena of `count` types.
+fn type_ref(value: &Value, count: usize, label: &str) -> Result<JavaSourceTypeId> {
+    let id = uint32(value, label)?;
+    if id as usize >= count {
+        return Err(StoreError::corrupt(format!(
+            "{label} {id} is outside the {count} Java types"
+        )));
+    }
+    Ok(JavaSourceTypeId::new(id))
+}
+
+fn declaration_ref(value: &Value, label: &str) -> Result<SourceDeclarationId> {
+    uint32(value, label).map(SourceDeclarationId::new)
+}
+
+fn occurrence_ref(value: &Value, label: &str) -> Result<SourceOccurrenceId> {
+    uint32(value, label).map(SourceOccurrenceId::new)
+}
+
+/// The declaration keys of a list must strictly ascend: the old child tables
+/// were keyed by declaration, so a repeated or unordered key is damage.
+fn ascending(label: &str, keys: impl IntoIterator<Item = SourceDeclarationId>) -> Result<()> {
+    let mut previous = None;
+    for key in keys {
+        if previous.is_some_and(|previous| previous >= key) {
+            return Err(StoreError::corrupt(format!(
+                "Java {label} declarations are not strictly ascending at {}",
+                key.get()
+            )));
+        }
+        previous = Some(key);
+    }
+    Ok(())
+}
+
+/// A type entry. `index` is the entry's type id: generic bases and arguments,
+/// array elements and annotated inners must precede it.
+fn decode_type(index: usize, entry: &Value) -> Result<JavaTypeSyntaxFact> {
+    let items = array(entry, "Java type")?;
+    let (Some(occurrence), Some(kind)) = (items.first(), items.get(1)) else {
+        return Err(StoreError::corrupt(format!(
+            "Java type {index} lacks its occurrence or kind"
+        )));
+    };
+    let occurrence = occurrence_ref(occurrence, "Java type occurrence")?;
+    let earlier = |value: &Value, label: &str| type_ref(value, index, label);
+    let shape = match tag(kind, "Java type kind")? {
+        0 => {
+            let [_, _, parameter, absolute, path, scope] = tuple::<6>(entry, "Java named type")?;
+            JavaTypeSyntaxShape::Named {
+                name: StructuredTypeName::new(
+                    names(path, "Java type path")?,
+                    names(scope, "Java type lexical scope")?,
+                    flag(absolute, "Java type absolute flag")?,
+                )
+                .ok_or_else(|| {
+                    StoreError::corrupt(format!("Java type {index} has an invalid name"))
+                })?,
+                parameter: optional(parameter, |id| {
+                    declaration_ref(id, "Java type parameter declaration")
+                })?,
+            }
+        }
+        1 => {
+            let [_, _, base, arguments] = tuple::<4>(entry, "Java generic type")?;
+            JavaTypeSyntaxShape::Generic {
+                base: earlier(base, "Java generic base")?,
+                arguments: list(arguments, "Java generic arguments", |argument| {
+                    earlier(argument, "Java generic argument")
+                })?,
+            }
+        }
+        2 => {
+            let [_, _, element, dimensions] = tuple::<4>(entry, "Java array type")?;
+            let dimensions = uint32(dimensions, "Java array dimensions")?;
+            if dimensions == 0 {
+                return Err(StoreError::corrupt(format!(
+                    "Java array type {index} has no dimensions"
+                )));
+            }
+            JavaTypeSyntaxShape::Array {
+                element: earlier(element, "Java array element")?,
+                dimensions,
+            }
+        }
+        3 => {
+            let [_, _, inner] = tuple::<3>(entry, "Java annotated type")?;
+            JavaTypeSyntaxShape::Annotated(earlier(inner, "Java annotated inner")?)
+        }
+        4 => {
+            tuple::<2>(entry, "Java non-nominal type")?;
+            JavaTypeSyntaxShape::NonNominal
+        }
+        5 => {
+            tuple::<2>(entry, "Java unknown type")?;
+            JavaTypeSyntaxShape::Unknown
+        }
+        other => {
+            return Err(StoreError::corrupt(format!(
+                "invalid Java type kind {other}"
+            )));
+        }
+    };
+    Ok(JavaTypeSyntaxFact { occurrence, shape })
+}
+
+/// Decode the arena written by `source_publication::encode_arena`. Type links
+/// and the shape of every entry are checked here; links into the occurrence and
+/// declaration arenas, the type-parameter and containment rules are checked by
+/// `JavaSourceFacts::valid_links` against the published source rows.
+pub(crate) fn decode_arena(payload: &Value) -> Result<JavaSourceFacts> {
+    let [
+        types,
+        type_parameters,
+        callable_returns,
+        local_types,
+        anonymous_returns,
+        declaration_owners,
+    ] = tuple::<6>(payload, "Java arena")?;
+    let types = array(types, "Java types")?
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| decode_type(index, entry))
+        .collect::<Result<Vec<_>>>()?;
+    let count = types.len();
+    let type_parameters = list(type_parameters, "Java type parameters", |entry| {
+        let [declaration, owner, ordinal, name, bounds] = tuple::<5>(entry, "Java type parameter")?;
+        Ok(JavaTypeParameterFact {
+            declaration: declaration_ref(declaration, "Java type parameter declaration")?,
+            owner: declaration_ref(owner, "Java type parameter owner")?,
+            ordinal: uint32(ordinal, "Java type parameter ordinal")?,
+            name: nonempty_text(name, "Java type parameter name")?.to_owned(),
+            bounds: list(bounds, "Java type bounds", |bound| {
+                type_ref(bound, count, "Java type bound")
+            })?,
+        })
+    })?;
+    ascending(
+        "type parameter",
+        type_parameters.iter().map(|fact| fact.declaration),
+    )?;
+    let mut occurrences: Vec<_> = types.iter().map(|fact| fact.occurrence.get()).collect();
+    occurrences.sort_unstable();
+    if occurrences.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(StoreError::corrupt("duplicate Java type occurrence"));
+    }
+    let mut slots: Vec<_> = type_parameters
+        .iter()
+        .map(|fact| (fact.owner, fact.ordinal))
+        .collect();
+    slots.sort_unstable();
+    if slots.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(StoreError::corrupt("duplicate Java type parameter slot"));
+    }
+    for fact in &types {
+        if let JavaTypeSyntaxShape::Named {
+            parameter: Some(parameter),
+            ..
+        } = &fact.shape
+            && type_parameters
+                .binary_search_by_key(parameter, |fact| fact.declaration)
+                .is_err()
+        {
+            return Err(StoreError::corrupt("dangling Java type parameter link"));
+        }
+    }
+    let callable_returns = list(callable_returns, "Java callable returns", |entry| {
+        let [callable, ty] = tuple::<2>(entry, "Java callable return")?;
+        Ok(JavaCallableReturnFact {
+            callable: declaration_ref(callable, "Java callable return declaration")?,
+            ty: optional(ty, |id| type_ref(id, count, "Java callable return type"))?,
+        })
+    })?;
+    ascending(
+        "callable return",
+        callable_returns.iter().map(|fact| fact.callable),
+    )?;
+    let local_types = list(local_types, "Java local types", |entry| {
+        let [declaration, scope] = tuple::<2>(entry, "Java local type")?;
+        Ok(JavaLocalTypeFact {
+            declaration: declaration_ref(declaration, "Java local type declaration")?,
+            lexical_scope: occurrence_ref(scope, "Java local type scope")?,
+        })
+    })?;
+    ascending(
+        "local type",
+        local_types.iter().map(|fact| fact.declaration),
+    )?;
+    let anonymous_returns = list(anonymous_returns, "Java anonymous returns", |entry| {
+        let [callable, status, entries] = tuple::<3>(entry, "Java anonymous return")?;
+        let status = match tag(status, "Java anonymous return status")? {
+            0 => JavaAnonymousReturnStatus::AllAnonymous,
+            1 => JavaAnonymousReturnStatus::Unknown,
+            other => {
+                return Err(StoreError::corrupt(format!(
+                    "invalid Java anonymous return status {other}"
+                )));
+            }
+        };
+        let returns = list(entries, "Java anonymous return entries", |entry| {
+            let [return_occurrence, object_creation, declared_type] =
+                tuple::<3>(entry, "Java anonymous return entry")?;
+            Ok(JavaAnonymousReturnEntry {
+                return_occurrence: occurrence_ref(return_occurrence, "Java anonymous return")?,
+                object_creation_occurrence: occurrence_ref(
+                    object_creation,
+                    "Java anonymous object creation",
+                )?,
+                declared_type: type_ref(declared_type, count, "Java anonymous declared type")?,
+            })
+        })?;
+        if (status == JavaAnonymousReturnStatus::AllAnonymous) == returns.is_empty() {
+            return Err(StoreError::corrupt(format!(
+                "Java anonymous return status {status:?} disagrees with its {} entries",
+                returns.len()
+            )));
+        }
+        Ok(JavaAnonymousReturnFact {
+            callable: declaration_ref(callable, "Java anonymous return callable")?,
+            status,
+            returns,
+        })
+    })?;
+    ascending(
+        "anonymous return",
+        anonymous_returns.iter().map(|fact| fact.callable),
+    )?;
+    let declaration_owners = list(declaration_owners, "Java declaration owners", |entry| {
+        let [declaration, owner] = tuple::<2>(entry, "Java declaration owner")?;
+        let declaration = declaration_ref(declaration, "Java owned declaration")?;
+        let owner = declaration_ref(owner, "Java declaration owner")?;
+        if owner >= declaration {
+            return Err(StoreError::corrupt(format!(
+                "Java owner {} does not precede declaration {}",
+                owner.get(),
+                declaration.get()
+            )));
+        }
+        Ok((declaration, owner))
+    })?;
+    ascending(
+        "owner",
+        declaration_owners
+            .iter()
+            .map(|(declaration, _)| *declaration),
+    )?;
+    Ok(JavaSourceFacts {
+        types,
+        type_parameters,
+        callable_returns,
+        local_types,
+        anonymous_returns,
+        declaration_owners,
+    })
+}
+
+impl JavaSourceStorage for AnalyzerStore {
     fn java_source_facts(
         &self,
         oid: Oid,
         generation: GenerationId,
-        adapter: &A,
+        adapter: &dyn StoreLanguageAdapter,
         file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
     ) -> Result<Option<StoredJavaSourceFacts>> {
@@ -60,6 +322,7 @@ impl<A: StoreLanguageAdapter> JavaSourceStorage<A> for AnalyzerStore {
             return Ok(None);
         }
         self.read_source_transaction("java", generation, |tx| {
+            let format = structural_format_identity(adapter.language());
             let header = tx
                 .query_row(
                     JAVA_SOURCE_HEADER_SQL,
@@ -67,7 +330,8 @@ impl<A: StoreLanguageAdapter> JavaSourceStorage<A> for AnalyzerStore {
                         oid.to_string(),
                         generation.get(),
                         JAVA_SOURCE_FACTS_VERSION,
-                        SOURCE_FACTS_VERSION
+                        format.facts_version,
+                        format.witness.as_ref().map(|w| w.as_slice())
                     ],
                     |row| {
                         Ok((
@@ -115,178 +379,20 @@ impl<A: StoreLanguageAdapter> JavaSourceStorage<A> for AnalyzerStore {
             else {
                 return Ok(None);
             };
-            let mut names: HashMap<(u32, i64), Vec<String>> = HashMap::default();
-            read_rows!(
-                "SELECT type_id,axis,ordinal,name FROM source_java_type_names WHERE blob_id=?1 ORDER BY type_id,axis,ordinal",
-                row,
-                {
-                    let axis: i64 = row.get(1)?;
-                    if !matches!(axis, 0 | 1) {
-                        return Err(StoreError::new("invalid Java name axis"));
-                    }
-                    let list = names.entry((row.get(0)?, axis)).or_default();
-                    if row.get::<_, usize>(2)? != list.len() {
-                        return Err(StoreError::new("non-dense Java type name"));
-                    }
-                    list.push(row.get(3)?);
-                }
-            );
-            let mut arguments: HashMap<u32, Vec<JavaSourceTypeId>> = HashMap::default();
-            read_rows!(
-                "SELECT type_id,ordinal,child_id FROM source_java_type_arguments WHERE blob_id=?1 ORDER BY type_id,ordinal",
-                row,
-                {
-                    let list = arguments.entry(row.get(0)?).or_default();
-                    if row.get::<_, usize>(1)? != list.len() {
-                        return Err(StoreError::new("non-dense Java arguments"));
-                    }
-                    list.push(JavaSourceTypeId::new(row.get(2)?));
-                }
-            );
-            let mut facts = JavaSourceFacts::default();
-            read_rows!("SELECT type_id,occurrence_id,kind,child_id,parameter_declaration_id,absolute,array_dimensions
-                FROM source_java_types WHERE blob_id=?1 ORDER BY type_id", row, {
-                let id: u32 = row.get(0)?;
-                if id as usize != facts.types.len() { return Err(StoreError::new("non-dense Java type arena")); }
-                let kind: i64 = row.get(2)?;
-                let child = row.get::<_,Option<u32>>(3)?.map(JavaSourceTypeId::new);
-                let parameter = row.get::<_,Option<u32>>(4)?.map(SourceDeclarationId::new);
-                let absolute: Option<i64> = row.get(5)?;
-                let dimensions: Option<u32> = row.get(6)?;
-                if matches!(kind,1..=3) != child.is_some() || (kind==0) != absolute.is_some()
-                    || (kind==2) != dimensions.is_some() || (kind!=0 && parameter.is_some())
-                    || (kind==0) != names.contains_key(&(id,0)) || (kind!=0 && names.contains_key(&(id,1)))
-                    || (kind!=1 && arguments.contains_key(&id)) {
-                    return Err(StoreError::new(format!("inconsistent Java type columns for {id}/{kind}")));
-                }
-                let shape = match kind {
-                    0 => JavaTypeSyntaxShape::Named { name: required(StructuredTypeName::new(
-                        names.remove(&(id,0)).unwrap_or_default(),names.remove(&(id,1)).unwrap_or_default(),
-                        strict_bool(required(absolute,"absolute name")?,"Java absolute name")?),"type name")?, parameter },
-                    1 => JavaTypeSyntaxShape::Generic { base: required(child,"generic base")?,arguments: arguments.remove(&id).unwrap_or_default() },
-                    2 => JavaTypeSyntaxShape::Array { element: required(child,"array element")?,dimensions: required(dimensions,"array dimensions")? },
-                    3 => JavaTypeSyntaxShape::Annotated(required(child,"annotated type")?),
-                    4 => JavaTypeSyntaxShape::NonNominal,
-                    5 => JavaTypeSyntaxShape::Unknown,
-                    _ => return Err(StoreError::new(format!("invalid Java type kind {kind}"))),
-                };
-                facts.types.push(JavaTypeSyntaxFact { occurrence: SourceOccurrenceId::new(row.get(1)?),shape });
-            });
-            if !names.is_empty() || !arguments.is_empty() {
-                return Err(StoreError::new(format!(
-                    "orphan Java type details: {names:?}, {arguments:?}"
-                )));
+            if !keep_going() {
+                return Ok(None);
             }
-            let mut bounds: HashMap<u32, Vec<JavaSourceTypeId>> = HashMap::default();
-            read_rows!(
-                "SELECT declaration_id,ordinal,type_id FROM source_java_type_bounds WHERE blob_id=?1 ORDER BY declaration_id,ordinal",
-                row,
-                {
-                    let list = bounds.entry(row.get(0)?).or_default();
-                    if row.get::<_, usize>(1)? != list.len() {
-                        return Err(StoreError::new("non-dense Java bounds"));
-                    }
-                    list.push(JavaSourceTypeId::new(row.get(2)?));
-                }
-            );
-            read_rows!(
-                "SELECT declaration_id,owner_declaration_id,ordinal,name FROM source_java_type_parameters WHERE blob_id=?1 ORDER BY declaration_id",
-                row,
-                {
-                    let id: u32 = row.get(0)?;
-                    facts.type_parameters.push(JavaTypeParameterFact {
-                        declaration: SourceDeclarationId::new(id),
-                        owner: SourceDeclarationId::new(row.get(1)?),
-                        ordinal: row.get(2)?,
-                        name: row.get(3)?,
-                        bounds: bounds.remove(&id).unwrap_or_default(),
-                    });
-                }
-            );
-            if !bounds.is_empty() {
-                return Err(StoreError::new(format!("orphan Java bounds: {bounds:?}")));
-            }
-            read_rows!(
-                "SELECT declaration_id,type_id FROM source_java_callable_returns WHERE blob_id=?1 ORDER BY declaration_id",
-                row,
-                {
-                    facts.callable_returns.push(JavaCallableReturnFact {
-                        callable: SourceDeclarationId::new(row.get(0)?),
-                        ty: row.get::<_, Option<u32>>(1)?.map(JavaSourceTypeId::new),
-                    });
-                }
-            );
-            read_rows!(
-                "SELECT declaration_id,lexical_scope_occurrence_id FROM source_java_local_types WHERE blob_id=?1 ORDER BY declaration_id",
-                row,
-                {
-                    facts.local_types.push(JavaLocalTypeFact {
-                        declaration: SourceDeclarationId::new(row.get(0)?),
-                        lexical_scope: SourceOccurrenceId::new(row.get(1)?),
-                    });
-                }
-            );
-            let mut entries: HashMap<u32, Vec<JavaAnonymousReturnEntry>> = HashMap::default();
-            read_rows!(
-                "SELECT declaration_id,ordinal,return_occurrence_id,object_occurrence_id,type_id FROM source_java_anonymous_return_entries WHERE blob_id=?1 ORDER BY declaration_id,ordinal",
-                row,
-                {
-                    let list = entries.entry(row.get(0)?).or_default();
-                    if row.get::<_, usize>(1)? != list.len() {
-                        return Err(StoreError::new("non-dense Java anonymous returns"));
-                    }
-                    list.push(JavaAnonymousReturnEntry {
-                        return_occurrence: SourceOccurrenceId::new(row.get(2)?),
-                        object_creation_occurrence: SourceOccurrenceId::new(row.get(3)?),
-                        declared_type: JavaSourceTypeId::new(row.get(4)?),
-                    });
-                }
-            );
-            read_rows!(
-                "SELECT declaration_id,status FROM source_java_anonymous_returns WHERE blob_id=?1 ORDER BY declaration_id",
-                row,
-                {
-                    let id: u32 = row.get(0)?;
-                    let status = match row.get::<_, i64>(1)? {
-                        0 => JavaAnonymousReturnStatus::AllAnonymous,
-                        1 => JavaAnonymousReturnStatus::Unknown,
-                        value => {
-                            return Err(StoreError::new(format!(
-                                "invalid Java anonymous return status {value}"
-                            )));
-                        }
-                    };
-                    facts.anonymous_returns.push(JavaAnonymousReturnFact {
-                        callable: SourceDeclarationId::new(id),
-                        status,
-                        returns: entries.remove(&id).unwrap_or_default(),
-                    });
-                }
-            );
-            if !entries.is_empty() {
-                return Err(StoreError::new(format!(
-                    "orphan Java anonymous returns: {entries:?}"
-                )));
-            }
-            read_rows!(
-                "SELECT declaration_id,owner_declaration_id FROM source_java_declaration_owners WHERE blob_id=?1 ORDER BY declaration_id",
-                row,
-                {
-                    facts.declaration_owners.push((
-                        SourceDeclarationId::new(row.get(0)?),
-                        SourceDeclarationId::new(row.get(1)?),
-                    ));
-                }
-            );
+            let facts = decode_arena(&load_arena(tx, JAVA_ARENA_SQL, blob_id, "Java source")?)?;
             if !facts.valid_links(&source)
                 || super::java_publication::cost(&facts) != (expected_rows, expected_bytes)
             {
-                return Err(StoreError::new(format!(
+                return Err(StoreError::corrupt(format!(
                     "invalid or incomplete Java source publication: {facts:?}"
                 )));
             }
             let Some(units) = read_source_unit_map(
-                tx,&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
+                tx,
+                &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 adapter,
                 file,
                 keep_going,
@@ -323,5 +429,328 @@ impl<A: StoreLanguageAdapter> JavaSourceStorage<A> for AnalyzerStore {
                 declaration_units,
             }))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::java_publication::{cost, encode_arena};
+    use super::*;
+    use crate::analyzer::store::source_facts::arena_json::json;
+    use brokk_bifrost_core::analyzer::Range;
+    use brokk_bifrost_core::analyzer::source_facts::{
+        SourceDeclaration, SourceFactRows, SourceOccurrence, SourceOccurrenceProvenance,
+    };
+
+    fn named(path: &[&str], scope: &[&str], absolute: bool) -> StructuredTypeName {
+        StructuredTypeName::new(
+            path.iter().map(|part| part.to_string()).collect(),
+            scope.iter().map(|part| part.to_string()).collect(),
+            absolute,
+        )
+        .unwrap()
+    }
+
+    /// Every type shape, a bounded type parameter, both anonymous-return
+    /// statuses, a local type and sparse owners, with source rows that satisfy
+    /// `valid_links`.
+    fn sample() -> (JavaSourceFacts, SourceFactRows) {
+        let id = SourceOccurrenceId::new;
+        let declaration = SourceDeclarationId::new;
+        let ty = JavaSourceTypeId::new;
+        let spans = [
+            (0, 200),
+            (6, 11),
+            (12, 40),
+            (12, 13),
+            (20, 40),
+            (50, 90),
+            (52, 70),
+            (52, 56),
+            (58, 59),
+            (52, 70),
+            (15, 40),
+            (53, 54),
+            (80, 88),
+            (82, 86),
+            (78, 89),
+            (75, 90),
+            (100, 120),
+        ];
+        let rows = SourceFactRows::new(
+            spans
+                .iter()
+                .map(|&(start_byte, end_byte)| SourceOccurrence {
+                    range: Range {
+                        start_byte,
+                        end_byte,
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    provenance: SourceOccurrenceProvenance::PrimaryNode,
+                })
+                .collect(),
+            [(0, Some(1)), (2, Some(3)), (5, None), (16, None)]
+                .into_iter()
+                .map(|(occurrence, name)| SourceDeclaration {
+                    occurrence: id(occurrence),
+                    name: name.map(id),
+                })
+                .collect(),
+        );
+        let types = vec![
+            (
+                4,
+                JavaTypeSyntaxShape::Named {
+                    name: named(&["Number"], &[], false),
+                    parameter: None,
+                },
+            ),
+            (
+                7,
+                JavaTypeSyntaxShape::Named {
+                    name: named(&["List"], &[], false),
+                    parameter: None,
+                },
+            ),
+            (
+                8,
+                JavaTypeSyntaxShape::Named {
+                    name: named(&["T"], &[], false),
+                    parameter: Some(declaration(1)),
+                },
+            ),
+            (
+                6,
+                JavaTypeSyntaxShape::Generic {
+                    base: ty(1),
+                    arguments: vec![ty(2)],
+                },
+            ),
+            (
+                9,
+                JavaTypeSyntaxShape::Array {
+                    element: ty(3),
+                    dimensions: 2,
+                },
+            ),
+            (10, JavaTypeSyntaxShape::Annotated(ty(0))),
+            (11, JavaTypeSyntaxShape::NonNominal),
+            (12, JavaTypeSyntaxShape::Unknown),
+            (
+                13,
+                JavaTypeSyntaxShape::Named {
+                    name: named(&["java", "lang", "Runnable"], &["Types"], true),
+                    parameter: None,
+                },
+            ),
+        ]
+        .into_iter()
+        .map(|(occurrence, shape)| JavaTypeSyntaxFact {
+            occurrence: id(occurrence),
+            shape,
+        })
+        .collect();
+        let facts = JavaSourceFacts {
+            types,
+            type_parameters: vec![JavaTypeParameterFact {
+                owner: declaration(0),
+                ordinal: 0,
+                declaration: declaration(1),
+                name: "T".into(),
+                bounds: vec![ty(0), ty(5)],
+            }],
+            callable_returns: vec![
+                JavaCallableReturnFact {
+                    callable: declaration(2),
+                    ty: Some(ty(4)),
+                },
+                JavaCallableReturnFact {
+                    callable: declaration(3),
+                    ty: None,
+                },
+            ],
+            local_types: vec![JavaLocalTypeFact {
+                declaration: declaration(2),
+                lexical_scope: id(0),
+            }],
+            anonymous_returns: vec![
+                JavaAnonymousReturnFact {
+                    callable: declaration(2),
+                    status: JavaAnonymousReturnStatus::AllAnonymous,
+                    returns: vec![JavaAnonymousReturnEntry {
+                        return_occurrence: id(15),
+                        object_creation_occurrence: id(14),
+                        declared_type: ty(8),
+                    }],
+                },
+                JavaAnonymousReturnFact {
+                    callable: declaration(3),
+                    status: JavaAnonymousReturnStatus::Unknown,
+                    returns: Vec::new(),
+                },
+            ],
+            declaration_owners: vec![
+                (declaration(1), declaration(0)),
+                (declaration(2), declaration(0)),
+                (declaration(3), declaration(0)),
+            ],
+        };
+        assert!(facts.valid_links(&rows));
+        (facts, rows)
+    }
+
+    #[test]
+    fn arena_round_trips_every_shape_and_accounting_matches_the_cost_view_model() {
+        let (facts, rows) = sample();
+        let payload = encode_arena(&facts);
+        let decoded = decode_arena(&payload).unwrap();
+        assert_eq!(decoded, facts);
+        assert!(decoded.valid_links(&rows));
+        // The same payload is priced by the SQL view `source_java_declaration_costs`
+        // (checked against SQLite in the engine tests): 30 logical rows and the
+        // UTF-8 length of every text value.
+        assert_eq!(cost(&decoded), (30, 33));
+        assert_eq!(
+            decode_arena(&encode_arena(&JavaSourceFacts::default())).unwrap(),
+            JavaSourceFacts::default()
+        );
+    }
+
+    #[test]
+    fn links_outside_the_published_source_rows_are_rejected() {
+        let (facts, rows) = sample();
+        let dangling = |edit: &dyn Fn(&mut JavaSourceFacts)| {
+            let mut facts = facts.clone();
+            edit(&mut facts);
+            match decode_arena(&encode_arena(&facts)) {
+                Ok(decoded) => assert!(!decoded.valid_links(&rows), "{decoded:?} was accepted"),
+                Err(error) => assert!(error.is_corrupt()),
+            }
+        };
+        let declaration = SourceDeclarationId::new(99);
+        let occurrence = SourceOccurrenceId::new(99);
+        dangling(&|facts| facts.callable_returns[0].callable = declaration);
+        dangling(&|facts| facts.type_parameters[0].owner = declaration);
+        dangling(&|facts| facts.local_types[0].lexical_scope = occurrence);
+        dangling(&|facts| facts.anonymous_returns[0].callable = declaration);
+        dangling(&|facts| {
+            facts.declaration_owners[0] = (declaration, SourceDeclarationId::new(50))
+        });
+        dangling(&|facts| facts.types[0].occurrence = occurrence);
+        dangling(&|facts| {
+            facts.types[2].shape = JavaTypeSyntaxShape::Named {
+                name: named(&["T"], &[], false),
+                parameter: Some(declaration),
+            }
+        });
+        // A type parameter whose spelling differs from its use.
+        dangling(&|facts| facts.type_parameters[0].name = "U".into());
+        // Duplicate type occurrence.
+        dangling(&|facts| facts.types[1].occurrence = facts.types[0].occurrence);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: arena consolidation lost SQL uniqueness and foreign keys"
+    )]
+    fn stored_java_arena_rejects_duplicate_and_dangling_keys() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE arenas(payload BLOB NOT NULL)")
+            .unwrap();
+        let (facts, _) = sample();
+        let good = encode_arena(&facts).to_string();
+        for patch in [
+            "jsonb_set(jsonb(?1), '$[0][1][0]', json_extract(?1, '$[0][0][0]'))",
+            "jsonb_set(jsonb(?1), '$[0][2][2]', 999999)",
+        ] {
+            conn.execute("DELETE FROM arenas", []).unwrap();
+            conn.execute(&format!("INSERT INTO arenas VALUES({patch})"), [&good])
+                .unwrap();
+            let text: String = conn
+                .query_row("SELECT json(payload) FROM arenas", [], |row| row.get(0))
+                .unwrap();
+            let payload: Value = serde_json::from_str(&text).unwrap();
+            assert!(decode_arena(&payload).unwrap_err().is_corrupt());
+        }
+    }
+
+    #[test]
+    fn corrupt_arena_is_an_error_not_a_panic() {
+        let (facts, _) = sample();
+        let good = encode_arena(&facts);
+        assert!(decode_arena(&good).is_ok());
+        let edit = |path: &[usize], replacement: Value| {
+            let mut payload = good.clone();
+            let mut slot = &mut payload;
+            for &step in path {
+                slot = &mut slot[step];
+            }
+            *slot = replacement;
+            payload
+        };
+        for corrupt in [
+            // Not a six-element array, or a wrong container type.
+            json!([]),
+            json!({"types": []}),
+            json!([[], [], [], [], []]),
+            edit(&[0], json!({})),
+            edit(&[1], json!(7)),
+            // Types: unknown kind, wrong tuple length for the kind, non-numeric
+            // ids, forward and self references, zero dimensions, bad names.
+            edit(&[0, 0, 1], json!(6)),
+            edit(&[0, 0, 1], json!("0")),
+            edit(&[0, 0], json!([4])),
+            edit(&[0, 0], json!([4, 0, null, false, ["Number"]])),
+            edit(&[0, 6], json!([11, 4, 0])),
+            edit(&[0, 0, 0], json!(-1)),
+            edit(&[0, 0, 0], json!("4")),
+            edit(&[0, 0, 3], json!(0)),
+            edit(&[0, 0, 4], json!([])),
+            edit(&[0, 0, 4], json!([""])),
+            edit(&[0, 0, 4], json!([5])),
+            edit(&[0, 0, 5], json!({})),
+            edit(&[0, 2, 2], json!(-1)),
+            edit(&[0, 3, 2], json!(3)),
+            edit(&[0, 3, 2], json!(9)),
+            edit(&[0, 3, 3], json!([3])),
+            edit(&[0, 3, 3], json!([1.5])),
+            edit(&[0, 4, 3], json!(0)),
+            edit(&[0, 4, 2], json!(4)),
+            edit(&[0, 5, 2], json!(5)),
+            // Type parameters.
+            edit(&[1, 0], json!([1, 0, 0, "T"])),
+            edit(&[1, 0, 2], json!(-1)),
+            edit(&[1, 0, 3], json!("")),
+            edit(&[1, 0, 3], json!(1)),
+            edit(&[1, 0, 4], json!([9])),
+            edit(&[1], json!([[1, 0, 0, "T", []], [1, 0, 1, "U", []]])),
+            edit(&[1], json!([[2, 0, 0, "T", []], [1, 0, 1, "U", []]])),
+            // Callable returns.
+            edit(&[2, 0, 1], json!(9)),
+            edit(&[2], json!([[3, null], [2, 4]])),
+            edit(&[2], json!([[2, null], [2, 4]])),
+            edit(&[2, 0], json!([2])),
+            // Local types.
+            edit(&[3, 0], json!([2, 0, 0])),
+            edit(&[3, 0, 1], json!(null)),
+            edit(&[3], json!([[2, 0], [2, 0]])),
+            // Anonymous returns: status, entries, ordering.
+            edit(&[4, 0, 1], json!(2)),
+            edit(&[4, 0, 2], json!([])),
+            edit(&[4, 1, 2], json!([[1, 2, 0]])),
+            edit(&[4, 0, 2, 0], json!([15, 14])),
+            edit(&[4, 0, 2, 0, 2], json!(99)),
+            edit(&[4], json!([[3, 1, []], [2, 1, []]])),
+            // Declaration owners: owner must precede, keys must ascend.
+            edit(&[5, 0], json!([1, 1])),
+            edit(&[5, 0], json!([1, 5])),
+            edit(&[5], json!([[2, 0], [1, 0]])),
+            edit(&[5], json!([[2, 0], [2, 1]])),
+            edit(&[5, 0, 1], json!("0")),
+        ] {
+            let error = decode_arena(&corrupt).unwrap_err();
+            assert!(error.is_corrupt(), "{corrupt} gave {error:?}");
+        }
     }
 }

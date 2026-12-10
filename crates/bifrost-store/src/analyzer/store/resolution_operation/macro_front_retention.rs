@@ -429,6 +429,9 @@ impl MacroFrontOutput {
             operation.macro_front_is_pristine(),
             "front restoration requires pristine SQL and ready bookkeeping"
         );
+        if self.stage.tables.iter().all(|table| table.cells.is_empty()) {
+            return Ok(());
+        }
         let inventory = &operation.ready.inventory;
         inventory.with_macro_frontier_temp_transaction(cap, |connection| {
             for table in &self.stage.tables {
@@ -486,6 +489,21 @@ impl RetainedBytes for MacroFrontOutput {
     }
     fn eviction_bytes(&self) -> usize {
         std::mem::size_of_val(self).saturating_add(self.stage.backing.bytes() as usize)
+    }
+    fn reclaimable_bytes_as_resident(
+        &self,
+        entry_charge: u64,
+        backing: u64,
+        _already_selected_shared: usize,
+        owner_accounted: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<(u64, bool)> {
+        let stage_backing = self.stage.backing.reclaimable_bytes_for(owner_accounted);
+        Some((
+            entry_charge
+                .saturating_add(backing)
+                .saturating_add(stage_backing),
+            false,
+        ))
     }
 }
 
@@ -628,6 +646,81 @@ mod construction_tests {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: fixture builds a synthetic stage snapshot"
+    )]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18018: empty macro restore falsely removes Main authority"
+    )]
+    fn empty_and_nonempty_restores_account_only_real_rows() {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let cancellation = CancellationToken::new();
+        let languages = [
+            super::super::super::resolution_selection::SelectedResolutionLanguage::new(
+                "go",
+                Language::Go,
+            ),
+        ];
+        let operation = match store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap()
+        {
+            SelectedResolutionOperationOpenOutcome::Ready(operation) => operation,
+            other => panic!("fixture open outcome: {other:?}"),
+        };
+        let inventory = &operation.ready.inventory;
+        let budget = RetentionBudget::for_tests();
+        let mut snapshot = output(inventory.connection(), &budget);
+        assert!(
+            snapshot
+                .stage
+                .tables
+                .iter()
+                .all(|table| table.cells.is_empty())
+        );
+        let mut cap = inventory.begin_macro_frontier_staging();
+        snapshot.restore(&operation, &cap).unwrap();
+        cap.commit_clean();
+        drop(cap);
+        assert_eq!(inventory.staged_read_epoch(), (0, 0));
+        inventory.begin_stage_read().unwrap();
+        assert!(inventory.reader_binding().unwrap().proves_main_selection());
+        inventory.end_stage_read().unwrap();
+
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TEMP TABLE selected_resolution_stage_allocation_counters(host_ordinal INTEGER, domain INTEGER, next_key INTEGER); INSERT INTO selected_resolution_stage_allocation_counters VALUES(0, 0, 2147483648)").unwrap();
+        snapshot.stage.tables = vec![
+            TableLayout::measure(
+                &connection,
+                "selected_resolution_stage_allocation_counters".to_owned(),
+            )
+            .unwrap()
+            .capture(&connection)
+            .unwrap(),
+        ];
+        let mut cap = inventory.begin_macro_frontier_staging();
+        snapshot.restore(&operation, &cap).unwrap();
+        cap.commit_clean();
+        drop(cap);
+        assert_eq!(inventory.staged_read_epoch().0, 1);
+        inventory.begin_stage_read().unwrap();
+        assert!(!inventory.reader_binding().unwrap().proves_main_selection());
+        inventory.end_stage_read().unwrap();
+    }
     fn key() -> MacroFrontKey {
         MacroFrontKey {
             requested_files: vec![PathBuf::from("src/lib.rs")],
@@ -738,5 +831,24 @@ mod lifecycle_tests {
             0,
             "final held drop frees the payload reservation"
         );
+    }
+
+    #[test]
+    fn macro_front_output_forwards_reclaim_hooks() {
+        use brokk_bifrost_core::retention_budget::assert_wrapper_reclaim_forwarding;
+        let connection = connection();
+        let budget = RetentionBudget::for_test_capacity(64 * 1024);
+        let wrapped = MacroFrontOutput {
+            checked_files: HashSet::default(),
+            prepared_files: HashSet::default(),
+            overlay: MacroOverlaySlot::default(),
+            receipt: Box::new(()),
+            receipt_bytes: 0,
+            stage: StageSnapshot::capture(&connection, &budget, 4_096)
+                .unwrap()
+                .unwrap(),
+        };
+        let backing_bytes = wrapped.reserved_bytes();
+        assert_wrapper_reclaim_forwarding::<_, ()>(&budget, wrapped, None, backing_bytes);
     }
 }

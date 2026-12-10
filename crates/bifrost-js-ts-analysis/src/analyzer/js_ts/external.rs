@@ -11,14 +11,18 @@ use serde_json::Value;
 use tree_sitter::{Node, Parser};
 
 use brokk_bifrost_core::cancellation::CancellationToken;
-use brokk_bifrost_core::path_normalization::is_canonical_spelling;
+use brokk_bifrost_core::path_normalization::{NormalizePath, is_canonical_spelling};
 
 use brokk_bifrost_semantic::analyzer::semantic::common::bounded_message;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::BoundedReadError;
 use brokk_bifrost_analysis::analyzer::dependency_support::{
-    declare_external_discovery_reads_complete, recorded_reads_diagnostic,
-    refuse_external_discovery_reads, report_external_discovery_read, report_path_observation,
+    PackageVersionActivation, workspace_version_activations,
+};
+use brokk_bifrost_analysis::analyzer::dependency_support::{
+    declare_external_discovery_reads_complete, host_external_root, read_project_bounded_bytes,
+    recorded_reads_diagnostic, refuse_external_discovery_reads, report_external_discovery_read,
+    report_path_observation, resolve_host_external_path,
 };
 use brokk_bifrost_analysis::analyzer::semantic_model::{
     ExternalDiscoveryRead, PathObservationOp, canonicalize_observation,
@@ -166,7 +170,8 @@ use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_js_ts::model::node_text;
 use brokk_bifrost_js_ts::syntax::static_string_literal_fragment;
 use brokk_bifrost_js_ts::tsconfig::{
-    TypeScriptLibrarySelection, canonical_library_name, effective_library_selection_for_config,
+    TypeScriptLibrarySelection, canonical_library_name,
+    effective_library_selection_for_project_config_with_reads,
     typescript_library_activation_closure,
 };
 use brokk_bifrost_js_ts::typescript::ts_is_global_internal_module as is_global_internal_module;
@@ -188,15 +193,29 @@ pub struct TypeScriptLibraryActivationOutcome {
     pub diagnostics: Vec<String>,
 }
 
-pub fn typescript_library_activation_evidence(
+#[cfg(test)]
+fn typescript_library_activation_evidence(
     config_path: &Path,
     canonical_root: &Path,
 ) -> TypeScriptLibraryActivationOutcome {
-    let selection = effective_library_selection_for_config(config_path, canonical_root);
+    let project =
+        brokk_bifrost_core::analyzer::project::FilesystemProject::new(canonical_root).unwrap();
+    let selection = effective_library_selection_for_project_config_with_reads(
+        &project,
+        config_path,
+        &mut Default::default(),
+    );
+    typescript_activation_from_selection(selection)
+}
+
+fn typescript_activation_from_selection(
+    selection: TypeScriptLibrarySelection,
+) -> TypeScriptLibraryActivationOutcome {
     let evidence = if selection.is_complete() {
         typescript_library_activation_closure(selection.libraries())
             .iter()
             .map(|library| SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "typescript".to_owned(),
                 ecosystem: "npm".to_owned(),
                 package: Some(CatalogCoordinate {
@@ -252,35 +271,66 @@ pub fn resolve_js_ts_semantic_pack_dependencies(
     }
 
     let root = project.root();
+    // Workspace snapshots are tracked by Project, not by the external path
+    // receipt format. Until discovery carries both authorities, do not reuse
+    // an external-only receipt for a tree-backed result.
+    if project.host_external_context().is_some() {
+        refuse_external_discovery_reads();
+    }
     let lockfiles = lockfile_candidates(config, root);
-    let approved_roots = approved_package_roots(config, root);
+    let approved_roots = approved_package_roots(config, project);
     let mut dependencies = Vec::new();
     let mut diagnostics = Vec::new();
     let mut metadata_inputs_considered = 0usize;
     let mut installed_packages = Vec::new();
+    let mut installed_locks = Vec::new();
+    let host_available = host_external_root(project).is_some();
+    if !host_available {
+        refuse_external_discovery_reads();
+        diagnostics.push(NpmDiagnostic {
+            code: "npm.external.unavailable",
+            dependency_id: None,
+            location: None,
+            message: "installed npm packages are unavailable without a host root".to_owned(),
+        });
+    }
 
     for lockfile in lockfiles {
         if cancelled(cancellation) {
             return cancelled_outcome();
         }
-        if !report_file_probe(&lockfile, config.max_lockfile_bytes) {
-            if config
-                .lockfile_paths
-                .iter()
-                .any(|path| resolve(root, path) == lockfile)
-            {
-                diagnostics.push(NpmDiagnostic {
-                    code: "npm.lockfile.missing",
-                    dependency_id: None,
-                    location: Some(lockfile.display().to_string()),
-                    message: "configured npm lockfile does not exist".to_owned(),
-                });
+        let result = if project.host_external_context().is_some() {
+            match lockfile.strip_prefix(root) {
+                Ok(relative) => {
+                    read_project_bounded_bytes(project, relative, config.max_lockfile_bytes)
+                }
+                Err(_) => {
+                    refuse_external_discovery_reads();
+                    Err("configured lockfile is outside the workspace".to_owned())
+                }
             }
-            continue;
-        }
-        metadata_inputs_considered = metadata_inputs_considered.saturating_add(1);
-        let lock = match read_json_bounded(&lockfile, config.max_lockfile_bytes) {
-            Ok(lock) => lock,
+        } else if report_file_probe(&lockfile, config.max_lockfile_bytes) {
+            read_json_bytes_bounded(&lockfile, config.max_lockfile_bytes).map(Some)
+        } else {
+            Ok(None)
+        };
+        let bytes = match result {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                if config
+                    .lockfile_paths
+                    .iter()
+                    .any(|path| resolve(root, path) == lockfile)
+                {
+                    diagnostics.push(NpmDiagnostic {
+                        code: "npm.lockfile.missing",
+                        dependency_id: None,
+                        location: Some(lockfile.display().to_string()),
+                        message: "configured npm lockfile does not exist".to_owned(),
+                    });
+                }
+                continue;
+            }
             Err(message) => {
                 diagnostics.push(NpmDiagnostic {
                     code: "npm.lockfile.invalid",
@@ -291,6 +341,20 @@ pub fn resolve_js_ts_semantic_pack_dependencies(
                 continue;
             }
         };
+        let lock = match serde_json::from_slice(&bytes) {
+            Ok(lock) => lock,
+            Err(error) => {
+                diagnostics.push(NpmDiagnostic {
+                    code: "npm.lockfile.invalid",
+                    dependency_id: None,
+                    location: Some(lockfile.display().to_string()),
+                    message: format!("could not parse JSON metadata: {error}"),
+                });
+                continue;
+            }
+        };
+        installed_locks.push((lockfile.clone(), bytes));
+        metadata_inputs_considered = metadata_inputs_considered.saturating_add(1);
         let packages = match exact_npm_packages_table(&lock) {
             Ok(packages) => packages,
             Err(message) => {
@@ -313,7 +377,12 @@ pub fn resolve_js_ts_semantic_pack_dependencies(
     installed_packages
         .sort_unstable_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
 
+    let mut observations: Vec<(String, String, Option<()>)> = Vec::new();
+
     for (lockfile, lock_path, lock_entry) in installed_packages {
+        if !host_available {
+            break;
+        }
         if cancelled(cancellation) {
             return cancelled_outcome();
         }
@@ -331,6 +400,7 @@ pub fn resolve_js_ts_semantic_pack_dependencies(
         }
         metadata_inputs_considered = metadata_inputs_considered.saturating_add(1);
         match resolve_locked_package(
+            project,
             &lockfile,
             &lock_path,
             &lock_entry,
@@ -349,19 +419,35 @@ pub fn resolve_js_ts_semantic_pack_dependencies(
         .filter(|language| languages.contains(language))
         .collect::<Vec<_>>();
     if !lock_languages.is_empty() {
-        let (mut locked, lock_cancelled) = npm_lock_activation_rows(
+        let (mut locked, lock_cancelled, lock_observations) = npm_lock_activation_rows(
             project,
             &lock_languages,
             limits,
             cancellation,
             &mut lock_diagnostics,
+            &installed_locks,
+            config.max_lockfile_bytes,
         );
         if lock_cancelled {
             return cancelled_outcome();
         }
         metadata_inputs_considered = metadata_inputs_considered.saturating_add(locked.len());
         dependencies.append(&mut locked);
+        observations.extend(
+            lock_observations
+                .into_iter()
+                .map(|(package, version)| (package, version, None)),
+        );
     }
+    let ambiguous =
+        brokk_bifrost_analysis::analyzer::dependency_support::ambiguous_package_versions(
+            &observations,
+        );
+    brokk_bifrost_analysis::analyzer::dependency_support::block_ambiguous_packages(
+        &mut dependencies,
+        "npm",
+        &ambiguous,
+    );
 
     declare_external_discovery_reads_complete();
     dependencies.sort_by(|left, right| left.id.cmp(&right.id));
@@ -457,6 +543,29 @@ fn npm_registry_source(row: &DependencyEvidence) -> bool {
     }
 }
 
+/// Lock observations as (package, raw version) pairs.
+type NpmLockObservations = Vec<(String, String)>;
+
+/// Every complete npm locked row, owned or not, as an ambiguity observation.
+fn npm_ambiguity_observations(rows: &[DependencyEvidence]) -> NpmLockObservations {
+    rows.iter()
+        .filter(|row| {
+            row.ecosystem == "npm" && row.kind == DependencyEvidenceKind::Locked && row.complete
+        })
+        .filter_map(|row| {
+            // A non-exact source names another provider of the same package, just
+            // like Ruby GIT/PATH rows, and must count toward ambiguity even though
+            // it cannot itself activate a package model.
+            let version = row
+                .exact_version
+                .as_deref()
+                .or(row.source.as_deref())
+                .filter(|v| !v.is_empty())?;
+            Some((row.package.clone(), version.to_owned()))
+        })
+        .collect()
+}
+
 /// Package activation rows for the exact npm packages the workspace's
 /// manifests lock (#11365).
 ///
@@ -475,15 +584,19 @@ fn npm_registry_source(row: &DependencyEvidence) -> bool {
 ///   would apply to code that loads another. That ambiguity is reported as
 ///   `npm.lockfile.ambiguous_activation`.
 ///
-/// Returns the rows and whether acquisition was cancelled.
+/// Returns rows, cancellation, and the lock observations that decide
+/// ambiguity: every complete locked row, owned or not, from the selected
+/// inputs and from installed-only lockfiles.
 fn npm_lock_activation_rows(
     project: &dyn Project,
     languages: &[Language],
     limits: &DependencyPackLimits,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut BoundedDependencyDiagnostics,
-) -> (Vec<ResolvedDependency>, bool) {
-    let (selected, _, cancelled) = select_dependency_input_snapshots(
+    installed_locks: &[(PathBuf, Vec<u8>)],
+    max_lockfile_bytes: u64,
+) -> (Vec<ResolvedDependency>, bool, NpmLockObservations) {
+    let (selected, _, selection_cancelled) = select_dependency_input_snapshots(
         project,
         "npm",
         "npm",
@@ -497,8 +610,8 @@ fn npm_lock_activation_rows(
         cancellation,
         diagnostics,
     );
-    if cancelled {
-        return (Vec::new(), true);
+    if selection_cancelled {
+        return (Vec::new(), true, Vec::new());
     }
     let evidence = js_ts_selected_dependency_file_evidence(
         &selected,
@@ -526,44 +639,108 @@ fn npm_lock_activation_rows(
             .find(|condition| condition.kind == "alias")
             .map(|condition| condition.value.clone())
     };
+    // Unowned instances can still be loaded, so all complete locked rows count.
+    // Use the same interpreter for indexed and installed-only lockfiles.
+    let mut lock_observations = npm_ambiguity_observations(&evidence.rows);
+    for (path, bytes) in installed_locks {
+        let relative = path.strip_prefix(project.root()).unwrap_or(path);
+        // Alias targets are determined by the lockfile's own declarations;
+        // no manifest is needed for these non-activating observations.
+        let max_bytes = usize::try_from(max_lockfile_bytes).unwrap_or(usize::MAX);
+        let extra_limits = DependencyFileEvidenceLimits {
+            max_file_bytes: max_bytes,
+            max_total_bytes: max_bytes,
+            ..DependencyFileEvidenceLimits::default()
+        };
+        let extra = match super::dependency_evidence::discover_npm_lock_file_evidence(
+            super::dependency_evidence::JsTsEvidenceInput {
+                path: relative,
+                bytes,
+            },
+            &extra_limits,
+            cancellation,
+        ) {
+            Ok(extra) => extra,
+            Err(message) => {
+                diagnostics.push(DependencyPackDiagnostic::new(
+                    DependencyPackDiagnosticFields {
+                        severity: DependencyPackDiagnosticSeverity::Error,
+                        code: "npm.lockfile.projection".to_owned(),
+                        dependency_id: None,
+                        location: Some(slash_path(relative)),
+                        message,
+                    },
+                ));
+                continue;
+            }
+        };
+        if cancelled(cancellation) {
+            return (Vec::new(), true, Vec::new());
+        }
+        // Per-entry gaps remain on the evidence surface; incomplete rows are tracked in #18506.
+        for gap in &extra.gaps {
+            if gap.kind == DependencyEvidenceGapKind::Limit {
+                diagnostics.push(DependencyPackDiagnostic::new(
+                    DependencyPackDiagnosticFields {
+                        severity: DependencyPackDiagnosticSeverity::Error,
+                        code: "limit.npm_lock_rows".to_owned(),
+                        dependency_id: None,
+                        location: Some(slash_path(&gap.build_file)),
+                        message: gap.message.clone(),
+                    },
+                ));
+            }
+        }
+        lock_observations.extend(npm_ambiguity_observations(
+            &extra
+                .rows
+                .iter()
+                .filter(|row| row.build_file == relative)
+                .cloned()
+                .collect::<Vec<_>>(),
+        ));
+    }
     let owned = evidence.rows.iter().filter(|row| {
         row.ecosystem == "npm"
             && row.kind == DependencyEvidenceKind::Locked
             && row.complete
             && row.declared_by.is_some()
     });
-    let mut possible_versions = BTreeMap::<&str, BTreeSet<&str>>::new();
-    let mut activating = BTreeMap::<(&str, &str), Vec<&DependencyEvidence>>::new();
-    for row in owned {
-        let Some(version) = row.exact_version.as_deref() else {
-            continue;
-        };
-        possible_versions
-            .entry(row.package.as_str())
-            .or_default()
-            .insert(version);
-        if alias(row).as_deref() == Some(row.package.as_str()) && npm_registry_source(row) {
-            activating
-                .entry((row.package.as_str(), version))
-                .or_default()
-                .push(row);
-        }
-    }
+    let observations = owned.filter_map(|row| {
+        // A non-exact source names another provider of the same package, just
+        // like Ruby GIT/PATH rows, and must count toward ambiguity even though
+        // it cannot itself activate a package model.
+        let version = row
+            .exact_version
+            .as_deref()
+            .or(row.source.as_deref())
+            .filter(|version| !version.is_empty())?;
+        // Aliased and non-registry instances still block workspace activation.
+        let activating = (row.exact_version.is_some()
+            && alias(row).as_deref() == Some(row.package.as_str())
+            && npm_registry_source(row))
+        .then_some(row);
+        Some((row.package.as_str(), version, activating))
+    });
+    let observations = observations.collect::<Vec<_>>();
     let mut rows = Vec::new();
-    for ((package, version), owners) in activating {
-        let versions = &possible_versions[package];
-        if versions.len() > 1 {
-            // Recorded reads: decided solely from selected workspace npm manifest
-            // and lockfile project snapshots.
-            diagnostics.push(recorded_reads_diagnostic(
-                "npm.lockfile.ambiguous_activation",
-                None,
-                format!(
-                    "workspace manifests lock npm package {package} at versions {versions:?}; no version activates package-scoped semantic models"
-                ),
-            ));
-            continue;
-        }
+    for (package, activation) in workspace_version_activations(observations) {
+        let (version, owners) = match activation {
+            PackageVersionActivation::Unique { version, rows } => (version, rows),
+            PackageVersionActivation::Ambiguous(versions) => {
+                let versions = versions.into_iter().collect::<BTreeSet<_>>();
+                // Recorded reads: decided solely from selected workspace npm manifest
+                // and lockfile project snapshots.
+                diagnostics.push(recorded_reads_diagnostic(
+                    "npm.lockfile.ambiguous_activation",
+                    None,
+                    format!(
+                        "workspace manifests lock npm package {package} at versions {versions:?}; no version activates package-scoped semantic models"
+                    ),
+                ));
+                continue;
+            }
+        };
         let Ok(parsed) = Version::parse(version) else {
             continue;
         };
@@ -600,6 +777,7 @@ fn npm_lock_activation_rows(
                 rows.push(ResolvedDependency {
                     id: format!("npm:lock:{language}:{owner}:{package}@{version}"),
                     evidence: SemanticModelActivationEvidence {
+                        authored_block: None,
                         language: language.to_owned(),
                         ecosystem: "npm".to_owned(),
                         package: Some(CatalogCoordinate {
@@ -621,7 +799,7 @@ fn npm_lock_activation_rows(
             }
         }
     }
-    (rows, false)
+    (rows, false, lock_observations)
 }
 
 /// What TypeScript discovery concluded about the TypeScript standard-library
@@ -698,7 +876,7 @@ pub struct TypeScriptDeclarationPackProducer;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JsTsDependencyPackAdapter;
 
-brokk_bifrost_semantic::implement_external_artifact_pack_producer!(
+brokk_bifrost_semantic_model::implement_external_artifact_pack_producer!(
     TypeScriptDeclarationPackProducer,
     produce
 );
@@ -819,6 +997,7 @@ impl TypeScriptDeclarationPackProducer {
         let mut diagnostics = Vec::new();
         let mut suppressed_diagnostics = SuppressedDiagnostics::default();
         let partial = |diagnostics, suppressed_diagnostics| ArtifactProduction {
+            loss_report: Default::default(),
             artifact_sha256: Some(artifact.sha256().to_owned()),
             pack: None,
             completeness: Completeness::Partial,
@@ -954,6 +1133,7 @@ impl TypeScriptDeclarationPackProducer {
             deferred_yields: None,
             conditional_type_refinements: None,
             callable_values: None,
+            macro_effects: None,
         };
         let shards = if has_declarations {
             vec![shard]
@@ -1010,6 +1190,7 @@ impl TypeScriptDeclarationPackProducer {
             );
             let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
             return ArtifactProduction {
+                loss_report: Default::default(),
                 artifact_sha256: Some(artifact.sha256().to_owned()),
                 pack: None,
                 completeness: Completeness::Partial,
@@ -1025,6 +1206,7 @@ impl TypeScriptDeclarationPackProducer {
             );
             let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
             return ArtifactProduction {
+                loss_report: Default::default(),
                 artifact_sha256: Some(artifact.sha256().to_owned()),
                 pack: None,
                 completeness: Completeness::Partial,
@@ -1288,6 +1470,7 @@ impl TypeScriptDeclarationPackProducer {
                 deferred_yields: None,
                 conditional_type_refinements: None,
                 callable_values: None,
+                macro_effects: None,
             });
         }
         shards.sort_unstable_by(|left, right| left.id.cmp(&right.id));
@@ -1307,9 +1490,10 @@ impl TypeScriptDeclarationPackProducer {
             Completeness::Partial
         };
         ArtifactProduction {
+            loss_report: Default::default(),
             artifact_sha256: Some(artifact.sha256().to_owned()),
             pack: (!shards.is_empty()).then(|| AuthoredSemanticModelPack {
-                extraction: Some(brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtraction::from_artifact(request.artifact_kind, artifact)),
+                extraction: Some(<brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_artifact(request.artifact_kind, artifact)),
 schema_version: crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION,
                 pack_id: request.pack_id.clone(),
                 version: request.pack_version.clone(),
@@ -1773,6 +1957,7 @@ impl DependencyPackAdapter for JsTsDependencyPackAdapter {
                 &libraries,
             );
             return DependencyPackProduction {
+                loss_report: Default::default(),
                 pack: production.pack,
                 diagnostics: production.diagnostics,
                 suppressed_diagnostics: production.suppressed_diagnostics,
@@ -1816,6 +2001,7 @@ impl DependencyPackAdapter for JsTsDependencyPackAdapter {
             pack.producer = self.producer();
         }
         DependencyPackProduction {
+            loss_report: Default::default(),
             pack: production.pack,
             diagnostics: production.diagnostics,
             suppressed_diagnostics: production.suppressed_diagnostics,
@@ -2306,6 +2492,7 @@ impl<'source, 'cancel> DeclarationCollector<'source, 'cancel> {
             implemented_traits_complete: false,
             generic_trait_impls_complete: false,
             jvm_inventory: None,
+            jvm_hierarchy_only: None,
             type_parameter_defaults: Vec::new(),
             implemented_traits: Vec::new(),
             generic_trait_impls: Vec::new(),
@@ -2322,6 +2509,8 @@ impl<'source, 'cancel> DeclarationCollector<'source, 'cancel> {
             has_explicit_type_terms: false,
             type_parameters,
             type_parameter_constraints: Vec::new(),
+            enclosing_type_parameters: Vec::new(),
+            declaration_type_parameter_bounds: None,
             underlying_type: None,
             value_semantics: None,
             embedded_types: Vec::new(),
@@ -2363,6 +2552,8 @@ impl<'source, 'cancel> DeclarationCollector<'source, 'cancel> {
             parameter_types: &parameter_types,
             parameter_variadics: &[],
             extension_receiver: None,
+            method_type_parameters: &[],
+            type_parameter_bounds: &[],
             return_type: draft
                 .signature
                 .as_ref()
@@ -2829,6 +3020,7 @@ fn finish_typescript_production(
         deferred_yields: None,
         conditional_type_refinements: None,
         callable_values: None,
+        macro_effects: None,
     };
     let shards = if has_declarations {
         vec![shard]
@@ -2961,6 +3153,7 @@ fn failed_loaded_production(
 }
 
 fn resolve_locked_package(
+    project: &dyn Project,
     lockfile: &Path,
     lock_path: &str,
     lock_entry: &Value,
@@ -2983,10 +3176,24 @@ fn resolve_locked_package(
             "lockfile package path is not a safe installed node_modules path".to_owned(),
         ));
     };
-    let package_path = lockfile
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(relative_package_path);
+    let lock_parent = lockfile.parent().unwrap_or_else(|| Path::new("."));
+    let package_base = if project.host_external_context().is_some() {
+        let relative = lock_parent.strip_prefix(project.root()).map_err(|_| {
+            failure(
+                "npm.package.path",
+                "lockfile is outside the workspace".to_owned(),
+            )
+        })?;
+        resolve_host_external_path(project, relative).ok_or_else(|| {
+            failure(
+                "npm.external.unavailable",
+                "host root is unavailable".to_owned(),
+            )
+        })?
+    } else {
+        lock_parent.to_path_buf()
+    };
+    let package_path = package_base.join(relative_package_path);
     let canonical_package = package_path.canonicalize();
     report_path_observation(
         &package_path,
@@ -3070,10 +3277,12 @@ fn resolve_locked_package(
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("tsconfig.json");
-        let activation = typescript_library_activation_evidence(
+        let selection = effective_library_selection_for_project_config_with_reads(
+            project,
             &config_path,
-            lockfile.parent().unwrap_or_else(|| Path::new(".")),
+            &mut Default::default(),
         );
+        let activation = typescript_activation_from_selection(selection);
         // The core config resolver follows extends and probes paths internally.
         // Its reads have no external discovery recorder here.
         refuse_external_discovery_reads();
@@ -3106,6 +3315,7 @@ fn resolve_locked_package(
             .into_iter()
             .map(|library| {
                 let evidence = SemanticModelActivationEvidence {
+                    authored_block: None,
                     language: "typescript".to_owned(),
                     ecosystem: "npm".to_owned(),
                     package: Some(CatalogCoordinate {
@@ -3175,6 +3385,7 @@ fn resolve_locked_package(
             ResolvedDependency {
                 id: format!("npm:{name}@{version_text}:{}", entry.module),
                 evidence: SemanticModelActivationEvidence {
+                    authored_block: None,
                     language: "typescript".to_owned(),
                     ecosystem: "npm".to_owned(),
                     package: Some(CatalogCoordinate {
@@ -3353,7 +3564,9 @@ fn explicit_types_export(value: &Value) -> Result<Option<&str>, String> {
 
 fn declaration_path(value: &str) -> Result<PathBuf, String> {
     if !is_declaration_path(value) {
-        return Err(format!("declaration target is not a .d.ts file: {value}"));
+        return Err(format!(
+            "declaration target is not a .d.ts, .d.mts, or .d.cts file: {value}"
+        ));
     }
     let path = Path::new(value.strip_prefix("./").unwrap_or(value));
     if path.is_absolute()
@@ -3413,14 +3626,38 @@ pub(crate) fn exact_npm_packages_table(
         .ok_or_else(|| "npm lockfile has no exact packages table".to_owned())
 }
 
-fn approved_package_roots(config: &JsTsDependencyDiscoveryConfig, root: &Path) -> Vec<PathBuf> {
+fn approved_package_roots(
+    config: &JsTsDependencyDiscoveryConfig,
+    project: &dyn Project,
+) -> Vec<PathBuf> {
+    if host_external_root(project).is_none() {
+        return Vec::new();
+    }
     let candidates: Vec<_> = if config.node_modules_roots.is_empty() {
-        vec![root.join("node_modules")]
+        resolve_host_external_path(project, Path::new("node_modules"))
+            .into_iter()
+            .collect()
     } else {
         config
             .node_modules_roots
             .iter()
-            .map(|path| resolve(root, path))
+            .filter_map(|path| {
+                if project.host_external_context().is_some() {
+                    let relative = if path.is_absolute() {
+                        match path.strip_prefix(project.root()) {
+                            Ok(relative) => relative,
+                            Err(_) => return resolve_host_external_path(project, path),
+                        }
+                    } else {
+                        path.as_path()
+                    };
+                    let resolved = resolve_host_external_path(project, relative)?.normalize();
+                    return resolved
+                        .starts_with(host_external_root(project)?)
+                        .then_some(resolved);
+                }
+                resolve_host_external_path(project, path)
+            })
             .collect()
     };
     candidates
@@ -3463,6 +3700,12 @@ fn lock_path_contains_node_modules(value: &str) -> bool {
 }
 
 fn read_json_bounded(path: &Path, max_bytes: u64) -> Result<Value, String> {
+    let bytes = read_json_bytes_bounded(path, max_bytes)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("could not parse JSON metadata: {error}"))
+}
+
+fn read_json_bytes_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let metadata = path
         .metadata()
         .map_err(|error| format!("could not inspect JSON metadata: {error}"))?;
@@ -3480,8 +3723,7 @@ fn read_json_bounded(path: &Path, max_bytes: u64) -> Result<Value, String> {
         }
     })?;
     report_external_discovery_read(ExternalDiscoveryRead::file(path, &bytes));
-    serde_json::from_slice(&bytes)
-        .map_err(|error| format!("could not parse JSON metadata: {error}"))
+    Ok(bytes)
 }
 
 fn report_file_probe(path: &Path, max_bytes: u64) -> bool {
@@ -3572,10 +3814,146 @@ mod producer_tests {
     use brokk_bifrost_analysis::analyzer::dependency_support::capture_external_discovery_reads;
     use brokk_bifrost_core::analyzer::model::Language;
     use brokk_bifrost_core::analyzer::project::TestProject;
+    use brokk_bifrost_core::path_normalization::NormalizePath;
 
     use compiler::compile_pack;
 
     use producer::read_exact_source_set;
+
+    struct TreeProject {
+        root: PathBuf,
+        host: brokk_bifrost_core::analyzer::tree_identity::HostExternalContext,
+        lock: String,
+    }
+    impl Project for TreeProject {
+        fn root(&self) -> &Path {
+            &self.root
+        }
+        fn host_external_context(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::tree_identity::HostExternalContext> {
+            Some(&self.host)
+        }
+        fn analyzer_languages(&self) -> BTreeSet<Language> {
+            BTreeSet::new()
+        }
+        fn all_files(
+            &self,
+        ) -> std::io::Result<BTreeSet<brokk_bifrost_core::analyzer::ProjectFile>> {
+            Ok(BTreeSet::new())
+        }
+        fn analyzable_files(
+            &self,
+            _: Language,
+        ) -> std::io::Result<BTreeSet<brokk_bifrost_core::analyzer::ProjectFile>> {
+            self.all_files()
+        }
+        fn file_by_rel_path(
+            &self,
+            rel: &Path,
+        ) -> Option<brokk_bifrost_core::analyzer::ProjectFile> {
+            (rel == Path::new("package-lock.json"))
+                .then(|| brokk_bifrost_core::analyzer::ProjectFile::new(&self.root, rel))
+        }
+        fn lookup_literal(
+            &self,
+            rel: &Path,
+        ) -> (
+            Option<brokk_bifrost_core::analyzer::ProjectFile>,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        ) {
+            use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+            let file = self.file_by_rel_path(rel);
+            let kind = if file.is_some() {
+                WorkspacePathKind::File
+            } else {
+                WorkspacePathKind::Absent
+            };
+            (file, kind)
+        }
+        fn read_source_limited(
+            &self,
+            _: &brokk_bifrost_core::analyzer::ProjectFile,
+            max: usize,
+        ) -> std::io::Result<Option<String>> {
+            Ok((self.lock.len() <= max).then(|| self.lock.clone()))
+        }
+        fn read_file_snapshot(
+            &self,
+            _: &brokk_bifrost_core::analyzer::ProjectFile,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot> {
+            Ok(
+                brokk_bifrost_core::analyzer::project::ProjectFileSnapshot::disk(
+                    self.lock.as_bytes().to_vec(),
+                ),
+            )
+        }
+    }
+
+    #[test]
+    fn tree_lockfile_uses_project_and_installed_packages_use_host_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let synthetic = temp.path().join("synthetic");
+        let host = temp.path().join("host");
+        let package = host.join("node_modules/widget");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"widget","version":"2.1.0","types":"index.d.ts"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("index.d.ts"),
+            "export declare const widget: string;",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&synthetic).unwrap();
+        std::fs::write(synthetic.join("package-lock.json"), "not the tree lockfile").unwrap();
+        let mut project = TreeProject {
+            root: synthetic,
+            host: Default::default(),
+            lock: r#"{"lockfileVersion":3,"packages":{"node_modules/widget":{"version":"2.1.0"}}}"#
+                .to_owned(),
+        };
+        let config = JsTsDependencyDiscoveryConfig::default();
+        let (hostless, reads) = capture_external_discovery_reads(|| {
+            resolve_js_ts_semantic_pack_dependencies(
+                &config,
+                &project,
+                &DependencyPackLimits::default(),
+                None,
+            )
+        });
+        assert!(!reads.complete);
+        assert!(
+            hostless
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "npm.external.unavailable")
+        );
+        assert!(
+            !hostless
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "npm.lockfile.invalid")
+        );
+        project.host.host_root = Some(host);
+        let (hosted, _) = capture_external_discovery_reads(|| {
+            resolve_js_ts_semantic_pack_dependencies(
+                &config,
+                &project,
+                &DependencyPackLimits::default(),
+                None,
+            )
+        });
+        assert!(!hosted.dependencies.is_empty(), "{:?}", hosted.diagnostics);
+        assert!(
+            !hosted
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "npm.lockfile.invalid")
+        );
+    }
 
     #[test]
     #[hardwon("#13580: a Windows canonical spelling difference refused npm external-read carry")]
@@ -3614,6 +3992,124 @@ mod producer_tests {
             reads.complete,
             "a benign node_modules spelling must not refuse external-read carry"
         );
+    }
+
+    #[test]
+    #[hardwon("#19791: configured extensionless npm locks bypassed ambiguity")]
+    fn configured_custom_npm_lock_counts_installed_versions() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"foo":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{"":{"name":"app","version":"1.0.0","dependencies":{"foo":"1.0.0"}},"node_modules/foo":{"version":"1.0.0","resolved":"https://registry.npmjs.org/foo/-/foo-1.0.0.tgz"}}}"#).unwrap();
+        let vendor = format!(
+            "{}{}",
+            " ".repeat(4 * 1024 * 1024 + 1),
+            r#"{"lockfileVersion":3,"packages":{"node_modules/foo":{"version":"2.0.0","resolved":"https://registry.npmjs.org/foo/-/foo-2.0.0.tgz"}}}"#
+        );
+        std::fs::write(root.join("vendor-lock"), vendor).unwrap();
+        let package = root.join("node_modules/foo");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"foo","version":"2.0.0","types":"index.d.ts"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("index.d.ts"),
+            "export declare const foo: string;\n",
+        )
+        .unwrap();
+        let project = TestProject::new(root, Language::TypeScript);
+        let config = JsTsDependencyDiscoveryConfig {
+            lockfile_paths: vec!["vendor-lock".into()],
+            ..Default::default()
+        };
+        let outcome = resolve_js_ts_semantic_pack_dependencies(
+            &config,
+            &project,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        let rows = outcome
+            .dependencies
+            .iter()
+            .filter(|row| {
+                row.evidence
+                    .package
+                    .as_ref()
+                    .is_some_and(|p| p.name == "foo")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !rows.is_empty(),
+            "production path must yield foo rows: {:?}",
+            outcome.diagnostics
+        );
+        for row in rows {
+            assert_eq!(
+                row.evidence.authored_block,
+                Some(AuthoredActivationBlock::AmbiguousLockedVersions {
+                    versions: vec!["1.0.0".into(), "2.0.0".into()]
+                })
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#19791: large indexed npm locks bypassed ambiguity")]
+    fn large_indexed_npm_lock_blocks_split() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"foo":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let lock = format!(
+            "{}{}",
+            " ".repeat(4 * 1024 * 1024 + 1),
+            r#"{"lockfileVersion":3,"packages":{"":{"name":"app","version":"1.0.0","dependencies":{"foo":"1.0.0"}},"node_modules/foo":{"version":"1.0.0"},"node_modules/other/node_modules/foo":{"version":"2.0.0"}}}"#
+        );
+        std::fs::write(root.join("package-lock.json"), lock).unwrap();
+        let package = root.join("node_modules/foo");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"foo","version":"1.0.0","types":"index.d.ts"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("index.d.ts"),
+            "export declare const foo: string;\n",
+        )
+        .unwrap();
+        let project = TestProject::new(root, Language::TypeScript);
+        let outcome = resolve_js_ts_semantic_pack_dependencies(
+            &JsTsDependencyDiscoveryConfig::default(),
+            &project,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        let rows = outcome
+            .dependencies
+            .iter()
+            .filter(|r| r.evidence.package.as_ref().is_some_and(|p| p.name == "foo"))
+            .collect::<Vec<_>>();
+        assert!(!rows.is_empty(), "{:?}", outcome.diagnostics);
+        for row in rows {
+            assert_eq!(
+                row.evidence.authored_block,
+                Some(AuthoredActivationBlock::AmbiguousLockedVersions {
+                    versions: vec!["1.0.0".into(), "2.0.0".into()]
+                })
+            );
+        }
     }
 
     #[test]
@@ -4151,10 +4647,13 @@ declare namespace HiddenSpace { interface Widget { hidden: true } }
 
     #[test]
     fn library_activation_evidence_is_exact_and_narrow() {
-        let root = tempfile::tempdir().unwrap();
-        let config = root.path().join("tsconfig.json");
+        let root_dir = tempfile::tempdir().unwrap();
+        // FilesystemProject stores the canonical root (macOS /private/var, Windows long
+        // names instead of an 8.3 TEMP spelling); the config path must use it.
+        let root = root_dir.path().canonicalize().unwrap().normalize();
+        let config = root.as_path().join("tsconfig.json");
         std::fs::write(&config, r#"{"compilerOptions":{"lib":["ES5","DOM"]}}"#).unwrap();
-        let outcome = typescript_library_activation_evidence(&config, root.path());
+        let outcome = typescript_library_activation_evidence(&config, root.as_path());
         assert!(outcome.selection.is_complete(), "{outcome:?}");
         assert_eq!(outcome.selection.libraries(), ["dom", "es5"]);
         assert!(outcome.evidence.len() > 2);

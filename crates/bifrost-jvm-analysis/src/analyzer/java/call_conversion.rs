@@ -62,9 +62,11 @@ use crate::analyzer::usages::get_definition::java::{
 
 use crate::analyzer::usages::get_definition::java::java_external_invocation_return_type;
 
-use crate::analyzer::usages::get_definition::java::java_source_invocation_return_declaration;
+use crate::analyzer::usages::get_definition::java::{
+    a2_java_source_invocation_return_declaration, java_source_invocation_return_declaration,
+};
 
-use crate::analyzer::usages::get_definition::java::java_type_from_node_with_context;
+use crate::analyzer::usages::get_definition::java::java_type_text_with_context;
 
 use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
 
@@ -327,6 +329,7 @@ pub(super) fn modeled_result_formal_identity(
             brokk_bifrost_analysis::analyzer::store::active_models::selected_external_descriptor(
                 snapshot.active_models(),
                 descriptor,
+                "java",
             )
         else {
             return unknown();
@@ -393,7 +396,7 @@ pub(super) fn modeled_result_formal_identity(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TypeResolutionFailure {
+pub(crate) enum TypeResolutionFailure {
     Unresolved,
     AmbiguousBinding,
     GenericSubstitution,
@@ -432,7 +435,7 @@ impl TypeResolutionFailure {
 /// owns array identity so a lexical `String[]` actual applies only to an
 /// `Array(String)` model formal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum JavaConversionType {
+pub(crate) enum JavaConversionType {
     Value(ResolvedConversionType),
     Array(Box<JavaConversionType>),
 }
@@ -464,9 +467,9 @@ pub(crate) fn prove_argument(
 
     let java =
         resolve_analyzer::<JavaAnalyzer>(analyzer).ok_or(ConversionUnknown::UnsupportedLanguage)?;
-    let scope = AnalyzerQueryScope::new(java);
-    let token = scope.token();
     let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
+    let scope = AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
+    let token = scope.token();
 
     let target = if sources.fixed_array_invocation.is_some() && formal.kind() == "spread_parameter"
     {
@@ -502,8 +505,9 @@ pub(crate) fn prove_argument(
     // formals, including null and covariant arrays.
     #[cfg(any(test, feature = "test-support"))]
     if sources.fixed_array_invocation.is_some() && formal.kind() == "spread_parameter" {
-        let target =
-            java_conversion_type_ref(target).ok_or(ConversionUnknown::UnresolvedTargetType)?;
+        let target = java_conversion_type_ref(target)
+            .ok_or(ConversionUnknown::UnresolvedTargetType)?
+            .ty;
         return match native_argument_applicability(analyzer, java, file, actual, source, &target) {
             ModelArgumentApplicability::Applicable(conversion) => Ok(*conversion),
             ModelArgumentApplicability::Inapplicable => {
@@ -733,9 +737,10 @@ impl<'a> JavaLocalAssignmentConversionProver<'a> {
         {
             return Err(ConversionUnknown::Cancelled);
         }
-        let scope = AnalyzerQueryScope::new(java);
-        let token = scope.token();
         let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(self.analyzer);
+        let scope =
+            AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
+        let token = scope.token();
         let type_node =
             declared_type_node(declaration).ok_or(ConversionUnknown::UnresolvedTargetType)?;
         if declaration_declares_array(declaration, type_node) {
@@ -812,8 +817,10 @@ fn resolve_source_invocation_type(
     file: &ProjectFile,
     expression: Node<'_>,
     source: &str,
+    remaining: usize,
 ) -> Option<Result<JavaConversionType, ConversionUnknown>> {
-    let _model_scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
+    let _model_scope =
+        AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
     let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
     let cancellation = java.active_query_cancellation();
     let session = JavaResolutionSession::bounded(
@@ -821,6 +828,7 @@ fn resolve_source_invocation_type(
         ReceiverAnalysisBudget::default(),
         cancellation.as_ref(),
     );
+    session.set_expression_budget(remaining);
     let selected =
         java_source_invocation_return_declaration(java, token, &session, file, source, expression);
     let (declaration, range) = match session.finish(selected) {
@@ -904,6 +912,588 @@ fn resolve_source_invocation_type(
     })())
 }
 
+/// The declared return type of the one source method a call selects.
+///
+/// `None` means the bounded source lookup selected no source callable, so an
+/// independent external resolver may still type the call. A selected source
+/// callable answers here: its declared, non-generic, non-array return type,
+/// or a typed refusal. Ambiguity is never handed to the external fallback.
+/// The call may carry arguments when its receiver names a complete indexed
+/// overload set and every actual is proven convertible to its formal.
+pub(crate) fn a2_resolve_source_invocation_type(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
+    file: &ProjectFile,
+    expression: Node<'_>,
+    source: &str,
+) -> Option<Result<JavaConversionType, ConversionUnknown>> {
+    a2_resolve_source_invocation_type_bounded(
+        java,
+        token,
+        packs,
+        file,
+        expression,
+        source,
+        JAVA_EXPRESSION_DEPTH_LIMIT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn a2_resolve_source_invocation_type_bounded(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
+    file: &ProjectFile,
+    expression: Node<'_>,
+    source: &str,
+    remaining: usize,
+) -> Option<Result<JavaConversionType, ConversionUnknown>> {
+    let _model_scope =
+        AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
+    let (declaration, range) = match a2_source_invocation_declaration_bounded(
+        java, token, file, source, expression, remaining,
+    )? {
+        Ok(selected) => selected,
+        Err(reason) => return Some(Err(reason)),
+    };
+    Some((|| {
+        // Preserve source identity and inspect the selected declaration's
+        // type node; no displayed return signature participates.
+        let declaration_file = declaration.source();
+        let other_source;
+        let other_tree;
+        let (declaration_source, declaration_root) = if declaration_file == file {
+            (source, root_of(expression))
+        } else {
+            other_source = java
+                .indexed_source(declaration_file)
+                .ok_or(ConversionUnknown::UnresolvedSourceType)?;
+            other_tree = parse_tree_for_language(declaration_file, Language::Java, &other_source)
+                .ok_or(ConversionUnknown::UnresolvedSourceType)?;
+            (other_source.as_str(), other_tree.root_node())
+        };
+        let method = parameter_owner_for_range(Language::Java, declaration_root, &range)
+            .ok_or(ConversionUnknown::UnresolvedSourceType)?;
+        if method.kind() != "method_declaration"
+            || method.has_error()
+            || method.child_by_field_name("type_parameters").is_some()
+        {
+            return Err(ConversionUnknown::GenericSubstitution);
+        }
+        let result_type = method
+            .child_by_field_name("type")
+            .ok_or(ConversionUnknown::UnresolvedSourceType)?;
+        if declaration_declares_array(method, result_type) {
+            return Err(ConversionUnknown::UnsupportedConversion);
+        }
+        // A return type that names the declaring class's type parameter has no
+        // class of its own without the receiver's type argument.
+        if brokk_bifrost_jvm::java::graph_support::java_type_parameter_in_scope(
+            result_type,
+            declaration_source,
+            node_text(result_type, declaration_source),
+        )
+        .is_some()
+        {
+            return Err(ConversionUnknown::GenericSubstitution);
+        }
+        resolve_type_node(
+            java,
+            token,
+            packs,
+            declaration_file,
+            result_type,
+            declaration_source,
+        )
+        .map(JavaConversionType::Value)
+        .map_err(TypeResolutionFailure::source)
+    })())
+}
+
+/// The source declaration one invocation selects, with the same bounded
+/// resolver and typed refusals [`resolve_source_invocation_type`] exposes.
+pub(super) fn a2_source_invocation_declaration(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    file: &ProjectFile,
+    source: &str,
+    expression: Node<'_>,
+) -> Option<Result<(CodeUnit, brokk_bifrost_core::analyzer::model::Range), ConversionUnknown>> {
+    a2_source_invocation_declaration_bounded(
+        java,
+        token,
+        file,
+        source,
+        expression,
+        JAVA_EXPRESSION_DEPTH_LIMIT,
+    )
+}
+
+fn a2_source_invocation_declaration_bounded(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    file: &ProjectFile,
+    source: &str,
+    expression: Node<'_>,
+    remaining: usize,
+) -> Option<Result<(CodeUnit, brokk_bifrost_core::analyzer::model::Range), ConversionUnknown>> {
+    let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
+    let cancellation = java.active_query_cancellation();
+    let session = JavaResolutionSession::bounded(
+        &definitions,
+        ReceiverAnalysisBudget::default(),
+        cancellation.as_ref(),
+    );
+    session.set_expression_budget(remaining);
+    let selected = a2_java_source_invocation_return_declaration(
+        java, token, &session, file, source, expression,
+    );
+    Some(match session.finish(selected) {
+        BoundedResolution::Complete {
+            value: JavaSourceInvocationReturn::Source { declaration, range },
+            ..
+        } => {
+            let checked = source_method_arguments_applicable(
+                java,
+                token,
+                file,
+                source,
+                expression,
+                &declaration,
+                &range,
+                remaining,
+            );
+            checked.map(|()| (declaration, range))
+        }
+        BoundedResolution::Complete {
+            value: JavaSourceInvocationReturn::NoSourceDeclaration,
+            ..
+        } => return None,
+        BoundedResolution::Complete {
+            value: JavaSourceInvocationReturn::Ambiguous,
+            ..
+        } => Err(ConversionUnknown::AmbiguousBinding),
+        BoundedResolution::Complete {
+            value: JavaSourceInvocationReturn::UnprovenApplicability,
+            ..
+        } => Err(ConversionUnknown::UnsupportedConversion),
+        BoundedResolution::Complete {
+            value: JavaSourceInvocationReturn::Incomplete,
+            ..
+        } => Err(ConversionUnknown::UnresolvedSourceType),
+        BoundedResolution::Exceeded { .. } => Err(ConversionUnknown::BudgetExhausted),
+        BoundedResolution::Unavailable { .. } => Err(ConversionUnknown::UnresolvedSourceType),
+        BoundedResolution::Cancelled { .. } => Err(ConversionUnknown::Cancelled),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn source_method_arguments_applicable(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    file: &ProjectFile,
+    source: &str,
+    call: Node<'_>,
+    declaration: &CodeUnit,
+    range: &brokk_bifrost_core::analyzer::model::Range,
+    remaining: usize,
+) -> Result<(), ConversionUnknown> {
+    let actuals = crate::analyzer::usages::get_definition::java::java_invocation_arguments(call)
+        .ok_or(ConversionUnknown::UnresolvedSignature)?;
+    if actuals.is_empty() {
+        return Ok(());
+    }
+    let remaining = remaining
+        .checked_sub(1)
+        .ok_or(ConversionUnknown::BudgetExhausted)?;
+    let formal_source = java
+        .indexed_source(declaration.source())
+        .ok_or(ConversionUnknown::UnresolvedSignature)?;
+    let tree = parse_tree_for_language(declaration.source(), Language::Java, &formal_source)
+        .ok_or(ConversionUnknown::UnresolvedSignature)?;
+    let method = parameter_owner_for_range(Language::Java, tree.root_node(), range)
+        .ok_or(ConversionUnknown::UnresolvedSignature)?;
+    let formals =
+        formal_parameter_slots_for_owner_with_nodes(Language::Java, method, &formal_source)
+            .ok_or(ConversionUnknown::UnresolvedSignature)?
+            .into_iter()
+            .filter(|(slot, _)| !slot.receiver)
+            .collect::<Vec<_>>();
+    let variadic = formals
+        .last()
+        .is_some_and(|(slot, _)| slot.variadic.is_some());
+    if formals.is_empty()
+        || (!variadic && actuals.len() != formals.len())
+        || (variadic && actuals.len() < formals.len() - 1)
+    {
+        return Err(ConversionUnknown::UnsupportedConversion);
+    }
+    let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(java);
+    for (index, actual) in actuals.into_iter().enumerate() {
+        if java
+            .active_query_cancellation()
+            .is_some_and(|c| c.is_cancelled())
+        {
+            return Err(ConversionUnknown::Cancelled);
+        }
+        let formal = formals[index.min(formals.len() - 1)].1;
+        let mut literal = actual;
+        let mut literal_remaining = remaining;
+        while literal.kind() == "parenthesized_expression" {
+            literal_remaining = literal_remaining
+                .checked_sub(1)
+                .ok_or(ConversionUnknown::BudgetExhausted)?;
+            literal = literal
+                .named_child(0)
+                .ok_or(ConversionUnknown::UnsupportedExpression)?;
+        }
+        if actual.has_error() || actual.is_missing() || literal.has_error() || literal.is_missing()
+        {
+            return Err(ConversionUnknown::UnsupportedExpression);
+        }
+        let actual_type = if let Some(primitive) = numeric_literal_type(literal, source) {
+            Ok(JavaConversionType::Value(
+                ResolvedConversionType::JavaPrimitive(primitive),
+            ))
+        } else {
+            match resolve_actual_type_bounded(
+                None,
+                java,
+                token,
+                packs.clone(),
+                file,
+                actual,
+                source,
+                remaining,
+            ) {
+                Err(
+                    ConversionUnknown::UnresolvedSourceType
+                    | ConversionUnknown::UnsupportedExpression,
+                ) => {
+                    resolve_plain_own_field_type(java, token, packs.clone(), file, literal, source)
+                        .unwrap_or(Err(ConversionUnknown::UnresolvedSourceType))
+                }
+                result => result,
+            }
+        };
+        let formal_type = resolve_formal_type(
+            java,
+            token,
+            packs.clone(),
+            declaration.source(),
+            formal,
+            &formal_source,
+        );
+        if literal.kind() == "null_literal" {
+            if matches!(&actual_type, Err(ConversionUnknown::Cancelled))
+                || matches!(&formal_type, Err(ConversionUnknown::Cancelled))
+            {
+                return Err(ConversionUnknown::Cancelled);
+            }
+            if matches!(&actual_type, Err(ConversionUnknown::BudgetExhausted))
+                || matches!(&formal_type, Err(ConversionUnknown::BudgetExhausted))
+            {
+                return Err(ConversionUnknown::BudgetExhausted);
+            }
+            let is_reference = match &formal_type {
+                Ok(JavaConversionType::Array(_)) => true,
+                Ok(JavaConversionType::Value(
+                    ResolvedConversionType::Declaration(_)
+                    | ResolvedConversionType::External { .. },
+                )) => true,
+                Err(ConversionUnknown::UnresolvedTargetType) => [
+                    JavaPrimitive::Boolean,
+                    JavaPrimitive::Byte,
+                    JavaPrimitive::Short,
+                    JavaPrimitive::Char,
+                    JavaPrimitive::Int,
+                    JavaPrimitive::Long,
+                    JavaPrimitive::Float,
+                    JavaPrimitive::Double,
+                ]
+                .into_iter()
+                .any(|primitive| {
+                    a2_implicit_java_lang_formal_conversion(
+                        java,
+                        token,
+                        packs.clone(),
+                        declaration.source(),
+                        formal,
+                        &formal_source,
+                        primitive,
+                    )
+                    .is_some()
+                }),
+                _ => false,
+            };
+            if !is_reference {
+                return Err(ConversionUnknown::UnsupportedConversion);
+            }
+            continue;
+        }
+        let applicable = match (actual_type, formal_type) {
+            (
+                Err(reason @ (ConversionUnknown::Cancelled | ConversionUnknown::BudgetExhausted)),
+                _,
+            )
+            | (
+                _,
+                Err(reason @ (ConversionUnknown::Cancelled | ConversionUnknown::BudgetExhausted)),
+            ) => return Err(reason),
+            (
+                Ok(JavaConversionType::Value(ResolvedConversionType::Declaration(actual))),
+                Ok(JavaConversionType::Value(ResolvedConversionType::Declaration(formal))),
+            ) => crate::analyzer::java::residual_conversion::workspace_reference_widening(
+                java, &actual, &formal,
+            ),
+            (Ok(actual), Ok(formal)) => matches!(
+                classify_java_conversion_applicability(java, packs.as_deref(), actual, formal),
+                ModelArgumentApplicability::Applicable(_)
+            ),
+            (
+                Ok(JavaConversionType::Value(ResolvedConversionType::JavaPrimitive(p))),
+                Err(ConversionUnknown::UnresolvedTargetType),
+            ) => {
+                matches!(a2_implicit_java_lang_formal_conversion(java, token, packs.clone(), declaration.source(), formal, &formal_source, p), Some(c) if c != JavaConversion::Inapplicable)
+            }
+            _ => unresolved_string_argument_matches(
+                java,
+                token,
+                &packs,
+                file,
+                actual,
+                source,
+                declaration.source(),
+                formal,
+                &formal_source,
+            ),
+        };
+        if !applicable {
+            return Err(ConversionUnknown::UnsupportedConversion);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unresolved_string_argument_matches(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    packs: &crate::analyzer::jvm::external::ConsumedJvmModels,
+    file: &ProjectFile,
+    actual: Node<'_>,
+    source: &str,
+    formal_file: &ProjectFile,
+    formal: Node<'_>,
+    formal_source: &str,
+) -> bool {
+    let implicit_string = |file: &ProjectFile, ty: Node<'_>, source: &str| {
+        ty.kind() == "type_identifier"
+            && node_text(ty, source) == "String"
+            && java_type_parameter_in_scope(ty, source, "String").is_none()
+            && JavaTypeName::from_components(vec!["String".to_owned()]).is_some_and(|name| {
+                java.names_only_through_implicit_java_lang(
+                    token,
+                    packs.clone(),
+                    file,
+                    &name,
+                    &UseSite {
+                        token,
+                        source,
+                        node: ty,
+                    },
+                )
+            })
+    };
+    let Some(formal_type) = declared_type_node(formal) else {
+        return false;
+    };
+    if !matches!(declared_java_type_shape(formal, formal_type), Ok((_, 0)))
+        || !implicit_string(formal_file, formal_type, formal_source)
+    {
+        return false;
+    }
+    let actual = unwrap_parenthesized_expression(actual);
+    if matches!(actual.kind(), "string_literal" | "text_block") {
+        return true;
+    }
+    if actual.kind() != "identifier" {
+        return false;
+    }
+    let Some(binding) = resolve_lexical_binding(
+        Language::Java,
+        root_of(actual),
+        source,
+        actual.start_byte(),
+        actual.end_byte(),
+        node_text(actual, source),
+    ) else {
+        return false;
+    };
+    let range = match binding {
+        LexicalBindingResolution::Parameter(b) | LexicalBindingResolution::OtherLocal(b) => {
+            b.declaration_range
+        }
+    };
+    let Some(decl) =
+        root_of(actual).named_descendant_for_byte_range(range.start_byte, range.end_byte)
+    else {
+        return false;
+    };
+    let decl = decl
+        .parent()
+        .filter(|p| {
+            p.kind() == "variable_declarator" && p.child_by_field_name("name") == Some(decl)
+        })
+        .unwrap_or(decl);
+    let Some(ty) = declared_type_node(decl) else {
+        return false;
+    };
+    matches!(declared_java_type_shape(decl, ty), Ok((_, 0))) && implicit_string(file, ty, source)
+}
+
+pub(super) fn source_receiver_is_type(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    file: &ProjectFile,
+    source: &str,
+    receiver: Node<'_>,
+) -> bool {
+    let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
+    let cancellation = java.active_query_cancellation();
+    let session = JavaResolutionSession::bounded(
+        &definitions,
+        ReceiverAnalysisBudget::default(),
+        cancellation.as_ref(),
+    );
+    let is_type = crate::analyzer::usages::get_definition::java::java_receiver_is_type_qualifier(
+        java, token, java, &session, file, source, receiver,
+    );
+    matches!(
+        session.finish(is_type),
+        BoundedResolution::Complete { value: true, .. }
+    )
+}
+
+pub(super) fn source_field_is_own(
+    java: &JavaAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    operand: Node<'_>,
+    declarator: Node<'_>,
+) -> bool {
+    let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
+    let cancellation = java.active_query_cancellation();
+    let session = JavaResolutionSession::bounded(
+        &definitions,
+        ReceiverAnalysisBudget::default(),
+        cancellation.as_ref(),
+    );
+    let own = crate::analyzer::usages::get_definition::java::java_field_is_own(
+        java, &session, file, source, operand, declarator,
+    );
+    matches!(
+        session.finish(own),
+        BoundedResolution::Complete { value: true, .. }
+    )
+}
+
+/// Whether an unresolved target conversion is still provably an identity or
+/// reference widening by Java's own scoping rules (#14261).
+///
+/// Without an external JDK surface [`resolve_source_invocation_type`] cannot
+/// resolve `String`, `Object` or another `java.lang` type, and the shared
+/// classifier cannot compare the two sides. Two structured cases remain
+/// provable:
+///
+/// * both the selected return type and the target are the same simple name,
+///   and `names_only_through_implicit_java_lang` proves each is bound only by
+///   the implicit `java.lang.*` import (no import, same-package type, type
+///   parameter or enclosing member shadows it), so both denote
+///   `java.lang.<name>`;
+/// * the selected return type is a bare type variable whose erasure is a
+///   reference type and the target is `Object`, the erasure of every type
+///   variable's bound and a supertype of every reference type.
+#[allow(clippy::too_many_arguments)] // The call site, target node and both exact sources are distinct inputs.
+pub(crate) fn source_invocation_return_matches_unresolved_java_lang_target(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
+    file: &ProjectFile,
+    expression: Node<'_>,
+    source: &str,
+    target: Node<'_>,
+    target_source: &str,
+) -> bool {
+    let _model_scope =
+        AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
+    let Some(Ok((declaration, range))) =
+        a2_source_invocation_declaration(java, token, file, source, expression)
+    else {
+        return false;
+    };
+    if target.kind() != "type_identifier" {
+        return false;
+    }
+    let declaration_file = declaration.source();
+    let other_source;
+    let other_tree;
+    let (declaration_source, declaration_root) = if declaration_file == file {
+        (source, root_of(expression))
+    } else {
+        let Some(source) = java.indexed_source(declaration_file) else {
+            return false;
+        };
+        other_source = source;
+        let Some(tree) = parse_tree_for_language(declaration_file, Language::Java, &other_source)
+        else {
+            return false;
+        };
+        other_tree = tree;
+        (other_source.as_str(), other_tree.root_node())
+    };
+    let Some(method) = parameter_owner_for_range(Language::Java, declaration_root, &range) else {
+        return false;
+    };
+    if method.kind() != "method_declaration" || method.has_error() {
+        return false;
+    }
+    let Some(result_type) = method.child_by_field_name("type") else {
+        return false;
+    };
+    if result_type.kind() != "type_identifier" {
+        return false;
+    }
+    let result_text = node_text(result_type, declaration_source);
+    let target_text = node_text(target, target_source);
+    let unshadowed = |node: Node<'_>, node_source: &str, site_file: &ProjectFile| {
+        let Some(components) = java_type_name_components(node, node_source) else {
+            return false;
+        };
+        let Some(name) = JavaTypeName::from_components(components) else {
+            return false;
+        };
+        java.names_only_through_implicit_java_lang(
+            token,
+            packs.clone(),
+            site_file,
+            &name,
+            &UseSite {
+                token,
+                source: node_source,
+                node,
+            },
+        )
+    };
+    if java_type_parameter_in_scope(result_type, declaration_source, result_text).is_some() {
+        return target_text == "Object" && unshadowed(target, target_source, file);
+    }
+    target_text == result_text
+        && unshadowed(target, target_source, file)
+        && unshadowed(result_type, declaration_source, declaration_file)
+}
+
 /// Read the static primitive type of one exact call argument for Java overload
 /// selection. Overload selection needs only the argument's type (JLS 15.12.2),
 /// so a numeric literal's type and a primitive cast's target type count here.
@@ -915,19 +1505,26 @@ pub(crate) fn primitive_actual_type(
     file: &ProjectFile,
     actual: Node<'_>,
     source: &str,
+    remaining: usize,
 ) -> Option<JavaPrimitive> {
     if let Some(primitive) = primitive_actual_type_from_syntax(actual, source) {
         return Some(primitive);
     }
+    // Entering recursive expression typing spends one step; syntax-only
+    // answers above need no recursive budget.
+    let remaining = remaining.checked_sub(1)?;
     let java = resolve_analyzer::<JavaAnalyzer>(analyzer)?;
-    let scope = AnalyzerQueryScope::new(java);
-    let resolved = resolve_actual_type(
+    let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
+    let scope = AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
+    let resolved = resolve_actual_type_bounded(
+        None,
         java,
         scope.token(),
-        crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
+        packs,
         file,
         actual,
         source,
+        remaining,
     )
     .ok()?;
     match resolved {
@@ -1029,6 +1626,189 @@ pub(crate) fn formal_shapes(
         .collect()
 }
 
+/// Structured source formals for the shared invocation selector. A missing
+/// type or bound remains open instead of manufacturing an erased type.
+pub(crate) struct JavaSourceFormals {
+    pub(crate) parameters: Vec<TypeRef>,
+    pub(crate) workspace_types: Vec<CodeUnit>,
+    pub(crate) method_type_parameters: Vec<String>,
+    pub(crate) unbounded_method_variables: Vec<String>,
+    pub(crate) variadic: bool,
+}
+
+pub(crate) fn source_invocation_formals(
+    analyzer: &dyn IAnalyzer,
+    candidate: &CodeUnit,
+    root: Node<'_>,
+    source: &str,
+) -> Option<JavaSourceFormals> {
+    let java = resolve_analyzer::<JavaAnalyzer>(analyzer)?;
+    let ranges = analyzer.ranges_of(candidate);
+    let [range] = ranges.as_slice() else {
+        return None;
+    };
+    let owner = parameter_owner_for_range(Language::Java, root, range)?;
+    if owner.has_error() || owner.is_missing() {
+        return None;
+    }
+    let method_parameters =
+        brokk_bifrost_jvm::java::graph_support::java_declared_type_parameters(owner);
+    let mut names = Vec::new();
+    let mut unbounded = Vec::new();
+    for parameter in method_parameters {
+        let name =
+            brokk_bifrost_jvm::java::graph_support::java_type_parameter_name(parameter, source)?
+                .to_owned();
+        let mut cursor = parameter.walk();
+        if !parameter
+            .named_children(&mut cursor)
+            .any(|child| child.kind() == "type_bound")
+        {
+            unbounded.push(name.clone());
+        }
+        names.push(name);
+    }
+    let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
+    let scope = AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
+    if unbounded.len() != names.len() {
+        unbounded.clear();
+    }
+    let slots = formal_parameter_slots_for_owner_with_nodes(Language::Java, owner, source)?;
+    let mut parameters = Vec::new();
+    let mut workspace_types = Vec::new();
+    let mut variadic = false;
+    for (slot, formal) in slots.into_iter().filter(|(slot, _)| !slot.receiver) {
+        let type_node = if slot.variadic.is_some() {
+            variadic = true;
+            brokk_bifrost_jvm::java::declarations::spread_parameter_type_node(formal)?
+        } else {
+            declared_type_node(formal)?
+        };
+        let (element, mut rank) = if slot.variadic.is_some() {
+            java_type_node_shape(type_node).ok()?
+        } else {
+            declared_java_type_shape(formal, type_node).ok()?
+        };
+        if slot.variadic.is_some() {
+            rank = rank.checked_add(1)?;
+        }
+        if rank > JAVA_ARRAY_RANK_LIMIT {
+            return None;
+        }
+        let mut ty = source_invocation_type(
+            java,
+            scope.token(),
+            packs.clone(),
+            candidate.source(),
+            element,
+            source,
+            &names,
+            8,
+            &mut workspace_types,
+        )?;
+        for _ in 0..rank {
+            ty = TypeRef::Array {
+                element: Box::new(ty),
+            };
+        }
+        parameters.push(ty);
+    }
+    Some(JavaSourceFormals {
+        parameters,
+        workspace_types,
+        method_type_parameters: names,
+        unbounded_method_variables: unbounded,
+        variadic,
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // This bounded AST reader carries the selected source context.
+fn source_invocation_type(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
+    file: &ProjectFile,
+    node: Node<'_>,
+    source: &str,
+    method_variables: &[String],
+    remaining: usize,
+    workspace_types: &mut Vec<CodeUnit>,
+) -> Option<TypeRef> {
+    let remaining = remaining.checked_sub(1)?;
+    if node.has_error() || node.is_missing() {
+        return None;
+    }
+    if let Some(primitive) = primitive_type(node) {
+        return Some(primitive_type_ref(primitive));
+    }
+    if node.kind() == "type_identifier" {
+        let text = node_text(node, source);
+        if method_variables.iter().any(|variable| variable == text) {
+            return Some(TypeRef::TypeParameter {
+                name: text.to_owned(),
+            });
+        }
+    }
+    if node.kind() == "generic_type" {
+        let mut cursor = node.walk();
+        let base = node
+            .named_children(&mut cursor)
+            .find(|child| !child.is_extra() && child.kind() != "type_arguments")?;
+        let mut outer = source_invocation_type(
+            java,
+            token,
+            packs.clone(),
+            file,
+            base,
+            source,
+            method_variables,
+            remaining,
+            workspace_types,
+        )?;
+        let arguments = brokk_bifrost_jvm::java::graph_support::java_type_argument_nodes(node)
+            .into_iter()
+            .filter(|argument| !argument.is_extra())
+            .map(|argument| {
+                source_invocation_type(
+                    java,
+                    token,
+                    packs.clone(),
+                    file,
+                    argument,
+                    source,
+                    method_variables,
+                    remaining,
+                    workspace_types,
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if arguments.is_empty() {
+            return None;
+        }
+        match &mut outer {
+            TypeRef::Named {
+                arguments: target, ..
+            }
+            | TypeRef::Declared {
+                arguments: target, ..
+            } => *target = arguments,
+            _ => return None,
+        }
+        return Some(outer);
+    }
+    let resolved = match resolve_type_node(java, token, packs, file, node, source) {
+        Ok(resolved) => resolved,
+        Err(TypeResolutionFailure::GenericSubstitution) => {
+            resolve_workspace_generic_reference(java, token, file, node, source).ok()?
+        }
+        Err(_) => return None,
+    };
+    if let ResolvedConversionType::Declaration(unit) = &resolved {
+        workspace_types.push(unit.clone());
+    }
+    Some(java_conversion_type_ref(JavaConversionType::Value(resolved))?.ty)
+}
+
 pub(crate) static CALL_ARGUMENT_CONVERSION_PROVER: JavaCallArgumentConversionProver =
     JavaCallArgumentConversionProver;
 
@@ -1114,18 +1894,8 @@ impl CallArgumentConversionProver for JavaCallArgumentConversionProver {
                     })
                     .collect::<Vec<_>>();
                 let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
-                let selected = java.selected_jdk_home_for_file(file).ok().and_then(|home| {
-                    analyzer
-                        .active_semantic_model_snapshot()?
-                        .jdk_artifact_for_home(home)
-                        .cloned()
-                });
-                let surface = match selected
-                    .as_ref()
-                    .and_then(|evidence| evidence.single_raw_sha256())
-                    .as_deref()
-                {
-                    Some(digest) => java.external_declarations_for_source_jdk(packs, digest),
+                let surface = match java.selected_jdk_identity_for_file(analyzer, file).as_ref() {
+                    Some(digest) => java.external_declarations_for_jdk_identity(packs, digest),
                     None => java.external_declarations(packs),
                 };
                 crate::analyzer::jvm::external::select_java_external_model_invocation(
@@ -1171,9 +1941,10 @@ impl CallArgumentConversionProver for JavaCallArgumentConversionProver {
         let Some(java) = resolve_analyzer::<JavaAnalyzer>(analyzer) else {
             return false;
         };
-        let scope = AnalyzerQueryScope::new(java);
-        let token = scope.token();
         let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
+        let scope =
+            AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
+        let token = scope.token();
         let mut differs = false;
         for (specific_formal, other_formal) in specific.parameters.iter().zip(&other.parameters) {
             if specific_formal.r#type == other_formal.r#type {
@@ -1235,9 +2006,9 @@ fn java_model_argument_applicability(
     if std::env::var_os("BIFROST_TRIAL_NATIVE_JAVA").is_some() {
         return native_argument_applicability(analyzer, java, file, actual, source, formal_type);
     }
-    let scope = AnalyzerQueryScope::new(java);
-    let token = scope.token();
     let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
+    let scope = AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
+    let token = scope.token();
     let source_type = match actual_type(java, token, packs.clone(), file, actual, source) {
         Ok(source_type) => source_type,
         Err(reason) => return ModelArgumentApplicability::Unknown(reason),
@@ -1343,17 +2114,210 @@ pub(crate) fn legacy_static_argument_type(
     actual: Node<'_>,
     source: &str,
 ) -> Option<TypeRef> {
+    legacy_static_argument_with_provenance(analyzer, file, actual, source).map(|actual| actual.ty)
+}
+
+/// The incumbent resolver erases generic arguments. Preserve that fact for
+/// invocation selection instead of representing it as a proven raw type.
+pub(crate) fn legacy_static_argument_with_provenance(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    actual: Node<'_>,
+    source: &str,
+) -> Option<crate::analyzer::java::invocation::JavaTypedActual> {
     if let Some(intrinsic) = intrinsic_argument_type(actual, source) {
-        return Some(intrinsic);
+        return Some(crate::analyzer::java::invocation::JavaTypedActual::from_type_ref(intrinsic));
     }
     let java = resolve_analyzer::<JavaAnalyzer>(analyzer)?;
     let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
-    let scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
-    let ty = resolve_actual_type(java, scope.token(), packs, file, actual, source).ok()?;
-    java_conversion_type_ref(ty)
+    let scope = AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
+    let expression = unwrap_parenthesized_expression(actual);
+    if expression.kind() == "class_literal" {
+        return java_class_literal_actual(java, scope.token(), packs, file, expression, source)
+            .ok();
+    }
+    match resolve_actual_type(java, scope.token(), packs.clone(), file, actual, source) {
+        Ok(ty) => java_conversion_type_ref(ty),
+        Err(ConversionUnknown::GenericSubstitution) if expression.kind() == "identifier" => {
+            let declaration =
+                resolve_lexical_actual_declaration(None, java, file, expression, source).ok()?;
+            let type_node = declared_type_node(declaration)?;
+            let (element, rank) = declared_java_type_shape(declaration, type_node).ok()?;
+            if element.kind() == "generic_type" {
+                let mut workspace_types = Vec::new();
+                let mut ty = source_invocation_type(
+                    java,
+                    scope.token(),
+                    packs,
+                    file,
+                    element,
+                    source,
+                    &[],
+                    8,
+                    &mut workspace_types,
+                )?;
+                for _ in 0..rank {
+                    ty = TypeRef::Array {
+                        element: Box::new(ty),
+                    };
+                }
+                let mut actual =
+                    crate::analyzer::java::invocation::JavaTypedActual::from_type_ref(ty);
+                actual.workspace_types = workspace_types;
+                return Some(actual);
+            }
+            // A bare use of a uniquely identified generic workspace class is raw.
+            if rank != 0 {
+                return None;
+            }
+            let ResolvedConversionType::Declaration(unit) =
+                resolve_workspace_generic_reference(java, scope.token(), file, element, source)
+                    .ok()?
+            else {
+                return None;
+            };
+            let metadata = java.signature_metadata(&unit);
+            let first = metadata.first()?;
+            if !first.type_parameters_recorded()
+                || first.type_parameters().is_empty()
+                || !metadata.iter().all(|entry| {
+                    entry.type_parameters_recorded()
+                        && entry.type_parameters() == first.type_parameters()
+                })
+            {
+                return None;
+            }
+            Some(crate::analyzer::java::invocation::JavaTypedActual {
+                ty: TypeRef::Declared {
+                    id: unit.declaration_id().as_str().to_owned(),
+                    arguments: Vec::new(),
+                    nullable: false,
+                },
+                arguments: crate::analyzer::java::invocation::JavaArgumentProvenance::Raw,
+                workspace_types: vec![unit],
+            })
+        }
+        Err(_) => None,
+    }
 }
 
-fn java_conversion_type_ref(mut ty: JavaConversionType) -> Option<TypeRef> {
+/// A class literal always produces Class of the written type. An unresolved
+/// written type is not evidence for the raw Class type.
+fn java_class_literal_actual(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
+    file: &ProjectFile,
+    literal: Node<'_>,
+    source: &str,
+) -> Result<crate::analyzer::java::invocation::JavaTypedActual, ConversionUnknown> {
+    if literal.has_error() || literal.is_missing() {
+        return Err(ConversionUnknown::UnsupportedExpression);
+    }
+    let mut cursor = literal.walk();
+    let mut children = literal
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra());
+    let written = children
+        .next()
+        .ok_or(ConversionUnknown::UnresolvedSourceType)?;
+    if children.next().is_some() {
+        return Err(ConversionUnknown::UnsupportedExpression);
+    }
+    let (element, rank) = java_type_node_shape(written)?;
+    if rank > JAVA_ARRAY_RANK_LIMIT {
+        return Err(ConversionUnknown::BudgetExhausted);
+    }
+    let mut workspace_types = Vec::new();
+    let mut argument = if element.kind() == "void_type" {
+        if rank != 0 {
+            return Err(ConversionUnknown::UnsupportedExpression);
+        }
+        TypeRef::named("java.lang.Void")
+    } else if let Some(primitive) = primitive_type(element) {
+        if rank == 0 {
+            TypeRef::named(brokk_bifrost_jvm::java::conversion::wrapper_name(primitive))
+        } else {
+            primitive_type_ref(primitive)
+        }
+    } else {
+        let resolved = match resolve_type_node(java, token, packs, file, element, source) {
+            Ok(resolved) => resolved,
+            Err(TypeResolutionFailure::GenericSubstitution) => {
+                resolve_workspace_generic_reference(java, token, file, element, source)?
+            }
+            Err(reason) => return Err(reason.source()),
+        };
+        if let ResolvedConversionType::Declaration(unit) = &resolved {
+            workspace_types.push(unit.clone());
+        }
+        java_conversion_type_ref(JavaConversionType::Value(resolved))
+            .ok_or(ConversionUnknown::UnresolvedSourceType)?
+            .ty
+    };
+    for _ in 0..rank {
+        argument = TypeRef::Array {
+            element: Box::new(argument),
+        };
+    }
+    Ok(crate::analyzer::java::invocation::JavaTypedActual {
+        ty: TypeRef::Named {
+            name: "java.lang.Class".into(),
+            arguments: vec![argument],
+            nullable: false,
+        },
+        arguments: crate::analyzer::java::invocation::JavaArgumentProvenance::Parameterized,
+        workspace_types,
+    })
+}
+
+fn resolve_workspace_generic_reference(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    file: &ProjectFile,
+    node: Node<'_>,
+    source: &str,
+) -> Result<ResolvedConversionType, ConversionUnknown> {
+    if has_generic_shape(node) {
+        return Err(ConversionUnknown::GenericSubstitution);
+    }
+    let names =
+        java_type_name_components(node, source).ok_or(ConversionUnknown::UnresolvedSourceType)?;
+    if names.len() == 1 && java_type_parameter_in_scope(node, source, &names[0]).is_some() {
+        return Err(ConversionUnknown::GenericSubstitution);
+    }
+    let lookup = AnalyzerDefinitionLookup::new(java, Language::Java);
+    let cancellation = java.active_query_cancellation();
+    let session = JavaResolutionSession::bounded(
+        &lookup,
+        ReceiverAnalysisBudget::default(),
+        cancellation.as_ref(),
+    );
+    let unit = java_type_text_with_context(
+        java,
+        token,
+        java,
+        &session,
+        file,
+        source,
+        &names.join("."),
+        node,
+    );
+    let unit = match session.finish(unit) {
+        BoundedResolution::Complete {
+            value: Some(unit), ..
+        } => unit,
+        BoundedResolution::Cancelled { .. } => return Err(ConversionUnknown::Cancelled),
+        BoundedResolution::Exceeded { .. } => return Err(ConversionUnknown::BudgetExhausted),
+        _ => return Err(ConversionUnknown::UnresolvedSourceType),
+    };
+    validate_workspace_type_identity(java, &unit).map_err(TypeResolutionFailure::source)?;
+    Ok(ResolvedConversionType::Declaration(unit))
+}
+
+fn java_conversion_type_ref(
+    mut ty: JavaConversionType,
+) -> Option<crate::analyzer::java::invocation::JavaTypedActual> {
     let mut rank = 0;
     while let JavaConversionType::Array(element) = ty {
         rank += 1;
@@ -1361,6 +2325,10 @@ fn java_conversion_type_ref(mut ty: JavaConversionType) -> Option<TypeRef> {
     }
     let JavaConversionType::Value(value) = ty else {
         unreachable!("array traversal ends at its value type")
+    };
+    let workspace_types = match &value {
+        ResolvedConversionType::Declaration(unit) => vec![unit.clone()],
+        _ => Vec::new(),
     };
     let mut term = match value {
         ResolvedConversionType::JavaPrimitive(primitive) => primitive_type_ref(primitive),
@@ -1377,7 +2345,9 @@ fn java_conversion_type_ref(mut ty: JavaConversionType) -> Option<TypeRef> {
             element: Box::new(term),
         };
     }
-    Some(term)
+    let mut actual = crate::analyzer::java::invocation::JavaTypedActual::from_type_ref(term);
+    actual.workspace_types = workspace_types;
+    Some(actual)
 }
 
 /// Java intrinsic expression types do not require an indexed platform class.
@@ -1399,7 +2369,9 @@ pub(crate) fn intrinsic_argument_type(mut expression: Node<'_>, source: &str) ->
     }
 }
 
-fn primitive_type_ref(primitive: brokk_bifrost_jvm::java::primitives::JavaPrimitive) -> TypeRef {
+pub(crate) fn primitive_type_ref(
+    primitive: brokk_bifrost_jvm::java::primitives::JavaPrimitive,
+) -> TypeRef {
     use brokk_bifrost_jvm::java::primitives::JavaPrimitive;
     let name = match primitive {
         JavaPrimitive::Boolean => "boolean",
@@ -1484,20 +2456,41 @@ fn resolve_actual_type_bounded(
 
     match expression.kind() {
         "identifier" => {
-            resolve_lexical_actual_type(sources, java, token, packs, file, expression, source)
+            match resolve_lexical_actual_type(
+                sources,
+                java,
+                token,
+                packs.clone(),
+                file,
+                expression,
+                source,
+            ) {
+                Err(
+                    ConversionUnknown::UnresolvedSourceType
+                    | ConversionUnknown::UnsupportedExpression,
+                ) => resolve_plain_own_field_type(java, token, packs, file, expression, source)
+                    .unwrap_or(Err(ConversionUnknown::UnresolvedSourceType)),
+                result => result,
+            }
         }
         "method_invocation" => {
             // A source callable answers first; only a call that selects no
             // source declaration may be typed by the external resolver.
-            if let Some(typed) =
-                resolve_source_invocation_type(java, token, packs.clone(), file, expression, source)
-            {
+            if let Some(typed) = resolve_source_invocation_type(
+                java,
+                token,
+                packs.clone(),
+                file,
+                expression,
+                source,
+                remaining,
+            ) {
                 return typed;
             }
             // The caller may be a multi-language analyzer whose query owns
             // the activated overlay. Freeze it on the Java delegate too.
             let _model_scope =
-                AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
+                AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
             let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
             let cancellation = java.active_query_cancellation();
             let session = JavaResolutionSession::bounded(
@@ -1541,7 +2534,7 @@ fn resolve_actual_type_bounded(
         // field access the external surface does not type stays unsupported.
         "field_access" => {
             let _model_scope =
-                AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
+                AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
             let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
             let cancellation = java.active_query_cancellation();
             let session = JavaResolutionSession::bounded(
@@ -1572,6 +2565,12 @@ fn resolve_actual_type_bounded(
             }
         }
         "object_creation_expression" => {
+            if expression
+                .child_by_field_name("type")
+                .is_none_or(has_parameterized_qualifier)
+            {
+                return Err(ConversionUnknown::GenericSubstitution);
+            }
             use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCallableKey;
             let nested_remaining = remaining
                 .checked_sub(1)
@@ -1601,7 +2600,7 @@ fn resolve_actual_type_bounded(
                 .clone()
                 .ok_or(ConversionUnknown::UnresolvedSourceType)?;
             let _model_scope =
-                AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
+                AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
             let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
             let cancellation = java.active_query_cancellation();
             let session = JavaResolutionSession::bounded(
@@ -1724,6 +2723,27 @@ fn resolve_actual_type_bounded(
     }
 }
 
+fn resolve_plain_own_field_type(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
+    file: &ProjectFile,
+    expression: Node<'_>,
+    source: &str,
+) -> Option<Result<JavaConversionType, ConversionUnknown>> {
+    let declarator =
+        crate::analyzer::java::residual_conversion::own_plain_field_operand(expression, source)?;
+    if !source_field_is_own(java, file, source, expression, declarator) {
+        return None;
+    }
+    let ty = declarator.parent()?.child_by_field_name("type")?;
+    Some(
+        resolve_type_node(java, token, packs, file, ty, source)
+            .map(JavaConversionType::Value)
+            .map_err(TypeResolutionFailure::source),
+    )
+}
+
 /// What a creation of a workspace class proves about its value (#10089).
 ///
 /// A creation's value can type a receiver or an outer actual only when the
@@ -1775,7 +2795,8 @@ pub(crate) fn java_source_creation(
         .named_children(&mut cursor)
         .filter(|argument| !argument.is_extra())
         .collect::<Vec<_>>();
-    let _model_scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
+    let _model_scope =
+        AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
     let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
     let cancellation = java.active_query_cancellation();
     let session = JavaResolutionSession::bounded(
@@ -1783,8 +2804,20 @@ pub(crate) fn java_source_creation(
         ReceiverAnalysisBudget::default(),
         cancellation.as_ref(),
     );
-    let selected = java_type_from_node_with_context(
-        java, token, java, &session, file, source, type_node,
+    let Some(components) =
+        java_type_name_components(type_node, source).filter(|_| !has_generic_shape(type_node))
+    else {
+        return JavaSourceCreation::NotSource;
+    };
+    let selected = java_type_text_with_context(
+        java,
+        token,
+        java,
+        &session,
+        file,
+        source,
+        &components.join("."),
+        type_node,
     )
     .map(|owner| {
         let arity = Some(actuals.len());
@@ -1999,6 +3032,23 @@ pub(crate) fn java_source_creation(
 /// `java.lang.<name>` by that rule, and the shared classifier decides the
 /// names it knows: the primitive's wrapper and `Object` apply, `String` never
 /// does. Any other name, and any formal another import could bind, is `None`.
+#[allow(clippy::too_many_arguments)]
+fn a2_implicit_java_lang_formal_conversion(
+    java: &JavaAnalyzer,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
+    file: &ProjectFile,
+    formal: Node<'_>,
+    source: &str,
+    primitive: JavaPrimitive,
+) -> Option<JavaConversion> {
+    let type_node = declared_type_node(formal)?;
+    if !matches!(declared_java_type_shape(formal, type_node), Ok((_, 0))) {
+        return None;
+    }
+    implicit_java_lang_formal_conversion(java, token, packs, file, formal, source, primitive)
+}
+
 fn implicit_java_lang_formal_conversion(
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
@@ -2108,7 +3158,7 @@ pub(crate) fn java_source_creation_refused(
     creation: Node<'_>,
 ) -> bool {
     let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(java);
-    let scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
+    let scope = AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
     matches!(
         java_source_creation(
             None,
@@ -2380,6 +3430,24 @@ fn resolve_lexical_actual_type(
     actual: Node<'_>,
     source: &str,
 ) -> Result<JavaConversionType, ConversionUnknown> {
+    let declaration = resolve_lexical_actual_declaration(sources, java, file, actual, source)?;
+    let type_node =
+        declared_type_node(declaration).ok_or(ConversionUnknown::UnresolvedSourceType)?;
+    let (element_type_node, array_dimensions) = declared_java_type_shape(declaration, type_node)?;
+    let element = resolve_type_node(java, token, packs, file, element_type_node, source)
+        .map_err(TypeResolutionFailure::source)?;
+    Ok(array_java_type(element, array_dimensions))
+}
+
+fn resolve_lexical_actual_declaration<'tree>(
+    sources: Option<
+        &brokk_bifrost_analysis::analyzer::usages::call_conversion::CallConversionContext<'_>,
+    >,
+    java: &JavaAnalyzer,
+    file: &ProjectFile,
+    actual: Node<'tree>,
+    source: &str,
+) -> Result<Node<'tree>, ConversionUnknown> {
     let identifier = node_text(actual, source);
     if identifier.is_empty() {
         return Err(ConversionUnknown::UnresolvedSourceType);
@@ -2423,12 +3491,7 @@ fn resolve_lexical_actual_type(
         }
         _ => declaration,
     };
-    let type_node =
-        declared_type_node(declaration).ok_or(ConversionUnknown::UnresolvedSourceType)?;
-    let (element_type_node, array_dimensions) = declared_java_type_shape(declaration, type_node)?;
-    let element = resolve_type_node(java, token, packs, file, element_type_node, source)
-        .map_err(TypeResolutionFailure::source)?;
-    Ok(array_java_type(element, array_dimensions))
+    Ok(declaration)
 }
 
 fn java_array_dimension_count_bounded(dimensions: Node<'_>) -> Result<usize, ConversionUnknown> {
@@ -2498,7 +3561,7 @@ fn array_java_type(element: ResolvedConversionType, dimensions: usize) -> JavaCo
     java_type
 }
 
-fn resolve_type_node(
+pub(crate) fn resolve_type_node(
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
     packs: crate::analyzer::jvm::external::ConsumedJvmModels,
@@ -2537,8 +3600,16 @@ fn resolve_type_node(
         ReceiverAnalysisBudget::default(),
         cancellation.as_ref(),
     );
-    let resolved =
-        java_type_from_node_with_context(java, token, java, &session, file, source, type_node);
+    let resolved = java_type_text_with_context(
+        java,
+        token,
+        java,
+        &session,
+        file,
+        source,
+        &components.join("."),
+        type_node,
+    );
     match session.finish(resolved) {
         BoundedResolution::Complete {
             value: Some(unit), ..
@@ -2697,7 +3768,7 @@ fn resolve_model_named_type(
 /// shapes recurse to their element pair, so the recorded fact carries the
 /// element identities with the proven kind; a shape mismatch stays a typed
 /// rejection and never falls back to element compatibility.
-fn classify_java_conversion_with_hierarchy(
+pub(crate) fn classify_java_conversion_with_hierarchy(
     java: &JavaAnalyzer,
     overlay: Option<
         &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
@@ -3089,21 +4160,27 @@ fn workspace_declaration_is_generic(java: &JavaAnalyzer, unit: &CodeUnit) -> boo
     false
 }
 
-fn workspace_type_identity(
+fn validate_workspace_type_identity(
     java: &JavaAnalyzer,
-    unit: CodeUnit,
-) -> Result<ResolvedConversionType, TypeResolutionFailure> {
-    // The receiver resolver can return one nested declaration from a
-    // best-effort lookup. Conversion proof requires a unique declaration,
-    // including when duplicate declarations share one indexed identity.
+    unit: &CodeUnit,
+) -> Result<(), TypeResolutionFailure> {
+    // Best-effort lookup alone cannot certify a unique declaration.
     let candidates: Vec<_> = java
         .get_definitions(&unit.fq_name())
         .into_iter()
         .filter(|candidate| candidate.is_class() && candidate.fq_name() == unit.fq_name())
         .collect();
-    if candidates.as_slice() != std::slice::from_ref(&unit) || java.ranges_of(&unit).len() != 1 {
+    if candidates.as_slice() != std::slice::from_ref(unit) || java.ranges_of(unit).len() != 1 {
         return Err(TypeResolutionFailure::AmbiguousBinding);
     }
+    Ok(())
+}
+
+fn workspace_type_identity(
+    java: &JavaAnalyzer,
+    unit: CodeUnit,
+) -> Result<ResolvedConversionType, TypeResolutionFailure> {
+    validate_workspace_type_identity(java, &unit)?;
     if workspace_declaration_is_generic(java, &unit) {
         return Err(TypeResolutionFailure::GenericSubstitution);
     }
@@ -3226,6 +4303,20 @@ pub(crate) fn primitive_type(node: Node<'_>) -> Option<JavaPrimitive> {
         })
 }
 
+// A parameterized enclosing type cannot be represented by the nominal
+// CodeUnit lookup used for actual and formal types.
+fn has_parameterized_qualifier(node: Node<'_>) -> bool {
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if current.kind() == "scoped_type_identifier" && has_generic_shape(current) {
+            return true;
+        }
+        let mut cursor = current.walk();
+        stack.extend(current.named_children(&mut cursor));
+    }
+    false
+}
+
 fn has_generic_shape(node: Node<'_>) -> bool {
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {
@@ -3295,12 +4386,8 @@ fn native_argument_applicability(
             .jdk_artifact_for_home(home)
             .cloned()
     });
-    let surface = match selected
-        .as_ref()
-        .and_then(|evidence| evidence.single_raw_sha256())
-        .as_deref()
-    {
-        Some(digest) => java.external_declarations_for_source_jdk(packs.clone(), digest),
+    let surface = match java.selected_jdk_identity_for_file(analyzer, file).as_ref() {
+        Some(digest) => java.external_declarations_for_jdk_identity(packs.clone(), digest),
         None => java.external_declarations(packs.clone()),
     }
     .with_active_models(
@@ -3399,6 +4486,126 @@ mod tests {
     use crate::analyzer::java::call_conversion::*;
 
     #[test]
+    fn pattern_variable_never_falls_back_to_shadowed_field() {
+        use brokk_bifrost_core::analyzer::exception_handling::collect_nodes_by_kind;
+        let source = "class App { int value; void run(Object o) { if (o instanceof String value) take(value); take(value); } void take(Object v) {} }";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("App.java", source)
+            .build();
+        let analyzer = JavaAnalyzer::from_project(project.project().clone());
+        let file = project.file("App.java");
+        let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
+        let args = collect_nodes_by_kind(tree.root_node(), "argument_list");
+        let actual = args[0].named_child(0).unwrap();
+        let resolved = legacy_static_argument_with_provenance(&analyzer, &file, actual, source);
+        assert!(!resolved.is_some_and(|ty| ty.ty == primitive_type_ref(JavaPrimitive::Int)));
+        let field = legacy_static_argument_with_provenance(
+            &analyzer,
+            &file,
+            args[1].named_child(0).unwrap(),
+            source,
+        )
+        .expect("own field must resolve");
+        assert_eq!(field.ty, primitive_type_ref(JavaPrimitive::Int));
+    }
+
+    #[test]
+    fn lexical_generic_actuals_keep_written_arguments_and_raw_use() {
+        use crate::analyzer::java::invocation::JavaArgumentProvenance;
+        use brokk_bifrost_core::analyzer::exception_handling::collect_nodes_by_kind;
+        let source = "class Foo {} class Box<T> {} class App { void run(Box<Foo> p, Box raw) { consume(p); consume(raw); } void consume(Object x) {} }";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("App.java", source)
+            .build();
+        let analyzer = JavaAnalyzer::from_project(project.project().clone());
+        let file = project.file("App.java");
+        let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
+        let arguments = collect_nodes_by_kind(tree.root_node(), "argument_list");
+        assert_eq!(arguments.len(), 2);
+        let typed = |index: usize| {
+            legacy_static_argument_with_provenance(
+                &analyzer,
+                &file,
+                arguments[index].named_child(0).unwrap(),
+                source,
+            )
+            .expect("typed lexical argument")
+        };
+        let parameterized = typed(0);
+        assert_eq!(
+            parameterized.arguments,
+            JavaArgumentProvenance::Parameterized
+        );
+        assert!(
+            matches!(parameterized.ty, TypeRef::Declared { arguments, .. } if matches!(&arguments[..], [TypeRef::Declared { .. }]))
+        );
+        let raw = typed(1);
+        assert_eq!(raw.arguments, JavaArgumentProvenance::Raw);
+        assert!(matches!(raw.ty, TypeRef::Declared { arguments, .. } if arguments.is_empty()));
+    }
+
+    #[test]
+    fn source_formals_preserve_workspace_generic_method_parameter() {
+        let source = "class Box<T> {} class App { <T> void take(Box<T> value) {} }";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("App.java", source)
+            .build();
+        let analyzer = JavaAnalyzer::from_project(project.project().clone());
+        let candidate = analyzer
+            .all_declarations()
+            .find(|unit| unit.is_function() && unit.identifier() == "take")
+            .expect("method");
+        let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
+        let formals = source_invocation_formals(&analyzer, &candidate, tree.root_node(), source)
+            .expect("structured generic formal");
+        assert_eq!(formals.unbounded_method_variables, ["T"]);
+        assert!(
+            matches!(&formals.parameters[..], [TypeRef::Declared { arguments, .. }] if matches!(&arguments[..], [TypeRef::TypeParameter { name }] if name == "T"))
+        );
+    }
+
+    #[test]
+    fn class_literal_types_box_primitives_and_keep_array_elements() {
+        use brokk_bifrost_core::analyzer::exception_handling::collect_nodes_by_kind;
+        let source = "class Foo {} class G<T> {} class App { Object[] v = { int.class, void.class, int[].class, Foo.class, Foo[].class, G.class, Missing.class }; }";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("App.java", source)
+            .build();
+        let analyzer = JavaAnalyzer::from_project(project.project().clone());
+        let file = project.file("App.java");
+        let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
+        assert!(!tree.root_node().has_error());
+        let literals = collect_nodes_by_kind(tree.root_node(), "class_literal");
+        assert_eq!(literals.len(), 7);
+        let argument = |index| {
+            let value =
+                legacy_static_argument_with_provenance(&analyzer, &file, literals[index], source)?;
+            match value.ty {
+                TypeRef::Named {
+                    name, arguments, ..
+                } if name == "java.lang.Class" => arguments.into_iter().next(),
+                _ => None,
+            }
+        };
+        assert_eq!(argument(0), Some(TypeRef::named("java.lang.Integer")));
+        assert_eq!(argument(1), Some(TypeRef::named("java.lang.Void")));
+        assert_eq!(
+            argument(2),
+            Some(TypeRef::Array {
+                element: Box::new(TypeRef::named("int"))
+            })
+        );
+        assert!(matches!(argument(3), Some(TypeRef::Declared { .. })));
+        assert!(
+            matches!(argument(4), Some(TypeRef::Array { element }) if matches!(*element, TypeRef::Declared { .. }))
+        );
+        assert!(
+            matches!(argument(5), Some(TypeRef::Declared { arguments, .. }) if arguments.is_empty())
+        );
+        assert_eq!(argument(6), None);
+    }
+
+    #[test]
     fn fixed_model_hierarchy_limit_covers_positive_and_negative_queries() {
         use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
         use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
@@ -3412,10 +4619,10 @@ mod tests {
             SemanticModelActivationRequest, SemanticModelRuntimeLimits, SessionPackSource,
             SessionPackSourceKind,
         };
-        use brokk_bifrost_semantic::analyzer::semantic_model::compiler::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::{
             CompilerOptions, compile_source,
         };
-        use brokk_bifrost_semantic::analyzer::semantic_model::source::SourceFormat;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::source::SourceFormat;
         use std::sync::Arc;
 
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Java)
@@ -3475,6 +4682,7 @@ mod tests {
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "jdk".into(),
                 package: None,
@@ -3506,7 +4714,17 @@ mod tests {
             )
             .unwrap(),
         );
-        let _models = AnalyzerQueryScope::with_semantic_model_overlay(&java, Some(overlay.clone()));
+        let read =
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                Some(
+                    brokk_bifrost_analysis::test_support::test_snapshot_from_overlay(
+                        Arc::clone(&active),
+                        Arc::clone(&overlay),
+                    ),
+                ),
+                brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+            );
+        let _models = AnalyzerQueryScope::with_semantic_model_activation_read(&java, read);
         let ty = |name: &str| {
             JavaConversionType::Value(ResolvedConversionType::External {
                 identity: ExternalConversionIdentity::from_provenance(

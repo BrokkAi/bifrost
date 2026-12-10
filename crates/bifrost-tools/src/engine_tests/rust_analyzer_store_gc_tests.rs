@@ -3,13 +3,13 @@ mod rust_departing_tests_tests {
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::Arc;
 
-    use brokk_bifrost_analysis::analyzer::store::gc::AnalyzerGcCoordinator;
+    use brokk_bifrost_store::analyzer::store::gc::AnalyzerGcCoordinator;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::gc::WorkerHold;
+    use brokk_bifrost_store::analyzer::store::gc::WorkerHold;
 
-    use brokk_bifrost_analysis::analyzer::store::gc::run_gc;
+    use brokk_bifrost_store::analyzer::store::gc::run_gc;
 
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
 
@@ -59,7 +59,7 @@ mod rust_departing_tests_tests {
             .expect("a persisted build reports its store path");
         drop(workspace);
 
-        let store = AnalyzerStore::open_persistent(&db_path).expect("open the built store");
+        let store = ConcreteAnalyzerStore::open_persistent(&db_path).expect("open the built store");
         let outcome = run_gc(&store, &repository, &root).expect("scheduled collection");
 
         assert!(
@@ -119,14 +119,15 @@ mod rust_departing_tests_tests {
         // The MCP regression's setup: a store that holds blobs and is due.
         brokk_bifrost_core::cache_gc::set_accounting_for_test(&db_path, 0, 0)
             .expect("make collection due");
-        let store =
-            Arc::new(AnalyzerStore::open_persistent(&db_path).expect("open the built store"));
+        let store = Arc::new(
+            ConcreteAnalyzerStore::open_persistent(&db_path).expect("open the built store"),
+        );
 
         let hold = Arc::new(WorkerHold::default());
         let coordinator = Arc::new(AnalyzerGcCoordinator::holding_workers_for_test(Arc::clone(
             &hold,
         )));
-        coordinator.schedule(&root, Arc::clone(&store));
+        coordinator.schedule(&root, store.clone());
         let final_drop = std::thread::spawn(move || drop(coordinator));
         hold.wait_until_parked();
 

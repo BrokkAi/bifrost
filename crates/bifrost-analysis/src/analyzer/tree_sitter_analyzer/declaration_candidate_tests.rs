@@ -2,25 +2,99 @@
 
 use super::{CodeUnit, CodeUnitType, ProjectFile, TreeSitterAnalyzer};
 use crate::analyzer::Language;
-use crate::analyzer::store::StoreLanguageAdapter;
 use crate::analyzer::tree_sitter_analyzer::{LanguageAdapter, ParsedFile};
 use crate::hash::HashSet;
+use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
 
 struct TestAdapter;
 
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18640+38ac5b5b2b51: request-wide domains retained dead clone owners"
+)]
+fn retained_domain_prunes_sequential_analyzer_clones() {
+    use crate::analyzer::{AnalyzerQueryScope, FileSetProject, MultiAnalyzer};
+    use std::sync::Arc;
+    let _rules =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+    let root = tempfile::tempdir().unwrap();
+    let analyzer =
+        TreeSitterAnalyzer::new(Arc::new(FileSetProject::new(root.path(), [])), TestAdapter);
+    let scope_analyzer = MultiAnalyzer::default();
+    {
+        let _fill = AnalyzerQueryScope::for_retained_fill(&scope_analyzer);
+        drop(analyzer.query_read_cache_lock());
+        for _ in 0..300 {
+            let clone = analyzer.clone();
+            drop(clone.query_read_cache_lock());
+            assert_eq!(clone.retained_fill_domain_count_for_test(), 1);
+        }
+        assert_eq!(analyzer.retained_fill_domain_count_for_test(), 1);
+    }
+    assert_eq!(analyzer.retained_fill_domain_count_for_test(), 0);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18640: live owner limit panicked while locked and aborted domain retirement"
+)]
+fn retained_domain_live_limit_and_poisoned_cache_retire() {
+    use crate::analyzer::{AnalyzerQueryScope, FileSetProject, MultiAnalyzer};
+    use std::sync::Arc;
+    let _rules =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+    let root = tempfile::tempdir().unwrap();
+    let analyzer =
+        TreeSitterAnalyzer::new(Arc::new(FileSetProject::new(root.path(), [])), TestAdapter);
+    let scope_analyzer = MultiAnalyzer::default();
+    let clones: Vec<_> = (0..257).map(|_| analyzer.clone()).collect();
+    {
+        let _fill = AnalyzerQueryScope::for_retained_fill(&scope_analyzer);
+        for clone in &clones[..256] {
+            drop(clone.query_read_cache_lock());
+        }
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(clones[256].query_read_cache_lock());
+        }))
+        .unwrap_err();
+        let message = error.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("257 live owners, 257 total registrations"),
+            "{message}"
+        );
+        let cache = Arc::clone(&clones[0].query_read_cache);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = cache.write().unwrap();
+                panic!("poison cache");
+            })
+            .join()
+            .is_err()
+        );
+    }
+    for clone in &clones {
+        let cache = clone
+            .query_read_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(cache.domains.is_empty());
+    }
+}
+
 impl StoreLanguageAdapter for TestAdapter {
     // Test adapter.
-    fn parse_time_semantic_lowerer(
-        &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
     fn language(&self) -> Language {
         Language::Python
     }
 }
 
 impl LanguageAdapter for TestAdapter {
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
         brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
             literals: &[],
@@ -34,10 +108,6 @@ impl LanguageAdapter for TestAdapter {
 
     fn file_extension(&self) -> &'static str {
         "py"
-    }
-
-    fn extract_call_receiver(&self, _reference: &str) -> Option<String> {
-        None
     }
 
     fn parse_file(
@@ -74,9 +144,7 @@ fn live_source_refusal_does_not_fall_back_to_git_index() {
     use std::sync::Arc;
 
     let _rules =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
-            Language::Python,
-        ]);
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
     let checkout = tempfile::tempdir().unwrap();
     let root = checkout.path();
     let repo = git2::Repository::init(root).unwrap();
@@ -114,7 +182,7 @@ fn workspace_declaration_merge_is_order_independent_and_unique() {
     authoritative.insert(file("src/dirty.rs"));
 
     let merge = |persisted: Vec<CodeUnit>, overlay: Vec<CodeUnit>| {
-        TreeSitterAnalyzer::<TestAdapter>::merge_workspace_declaration_rows(
+        super::TreeSitterAnalyzerCore::merge_workspace_declaration_rows(
             persisted.into_iter().map(|unit| (unit, ())).collect(),
             &authoritative,
             overlay.into_iter().map(|unit| (unit, ())),

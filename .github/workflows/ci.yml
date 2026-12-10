@@ -11,29 +11,25 @@ permissions:
 jobs:
   unit-doctests:
     runs-on: ubuntu-latest
-    # A cold runner needs compilation, all workspace libraries, and doctests.
-    # Keep that coverage independent of whether a dependency cache is available.
-    # Public runs 41958451237 and 43023447328 took 79-81 minutes. The v0.15.3
-    # projection's run 43968766724 was cancelled at 90 minutes twice: attempt 1
-    # compiled for 34 minutes and passed 13345 of 13763 lib tests; attempt 2
-    # compiled for 56 minutes on a cold cache and passed 6868. A cold compile
-    # plus the full test run needs about 115 minutes. Both v0.15.4 projections
-    # (runs 44683962047 and 44758949692) were cancelled at 150 minutes on slow
-    # hosted runners: the compile took 45 minutes instead of 30 and 14685 lib
-    # tests ran over 90 minutes instead of 66 (#15127). Both v0.15.5
-    # projections (runs 45982361008 and 46060689866) were cancelled at 240
-    # minutes: a 44-minute cold compile, then 16063 of 16707 lib tests in
-    # three hours with none failing. 360 minutes is the hosted-runner maximum,
-    # so splitting the job is now required, not optional; this cap only
-    # carries v0.15.5 until then.
-    timeout-minutes: 360
+    # Public CI checks that the projected tree compiles: formatting, locked
+    # metadata, the workspace-hack feature union, every workspace library's
+    # unit-test harness built without running it (`--lib --no-run`), and the
+    # public doctests. mcp-contract runs the MCP binary, integration and
+    # conformance tests. The full `--workspace --lib` test run happens before
+    # projection: the source repository's release gate runs it on the
+    # projected tree on a 16-vCPU runner. Repeating it here, unoptimized on a
+    # 4-vCPU hosted runner, took 3h40m to 4h30m for v0.15.5 against the
+    # 360-minute hosted maximum, and two tests hit nextest's 600-second limit
+    # (#17144, #15127, #16848). A cold compile took about 45 minutes in those
+    # runs; 120 minutes covers it and the doctests with margin.
+    timeout-minutes: 120
     # One compiler job. The brokk-bifrost-analysis lib and its lib-test
     # harness each peak near 12 GB (max RSS 12.1-12.2 GB in public runs
     # 39188363767 and 39216334491) on a 16 GiB runner. On a cold cache the
     # harness waits for its dev-dependencies, so two jobs never overlapped
     # them. A warm dependency cache starts both at once, and the runner was
     # lost twice ("shutdown signal", exit 143) minutes after analysis began
-    # compiling. Test scheduling stays unchanged.
+    # compiling.
     env:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 0
@@ -67,9 +63,6 @@ jobs:
       - name: Install uv for source-owned sidecar tests
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
 
-      - name: Install cargo-nextest
-        run: cargo install cargo-nextest --version 0.9.140 --locked
-
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -82,15 +75,15 @@ jobs:
       - name: Check workspace feature union
         run: node scripts/public/workspace-hack.mjs --check
 
-      - name: Run source-owned unit tests
+      - name: Build source-owned unit tests
         env:
           JAVA_HOME: ''
           BIFROST_OPEN_PACKS_DISABLE: '1'
-        # One outer scheduler covers every library; Cargo runs libraries serially.
-        # Preserve the ordinary ignored-test selection and expose first failures.
-        run: bash scripts/public/time-command.sh cargo nextest run --workspace --lib --locked --max-fail 100 --retries 0
+        # Compile every library's unit-test harness without running it. The
+        # Release gate runs these tests on the projected tree before projection.
+        run: bash scripts/public/time-command.sh cargo test --workspace --lib --no-run --locked
 
-      - name: Record runner storage after unit tests
+      - name: Record runner storage after unit-test build
         if: always()
         run: df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 

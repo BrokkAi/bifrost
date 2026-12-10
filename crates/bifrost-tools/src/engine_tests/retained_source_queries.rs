@@ -1,7 +1,7 @@
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerStreamingFileScope;
 use brokk_bifrost_analysis::analyzer::read_verification::WorkspaceFactIndex;
 use brokk_bifrost_analysis::analyzer::source_admission::SourceAdmissionRefusal;
-use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, StoreLanguageAdapter};
+use brokk_bifrost_analysis::analyzer::store::{ConcreteAnalyzerStore, StoreLanguageAdapter};
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
     DirtyFileStateStatus, LanguageAdapter, ParsedFile, PreparedSyntaxPreparation,
     TreeSitterAnalyzer, prepare_exact_syntax_tree, store_context_from_store,
@@ -28,16 +28,10 @@ struct JavaRanges {
 
 impl StoreLanguageAdapter for JavaRanges {
     // Test adapter.
-    fn parse_time_semantic_lowerer(
+    fn source_fact_writer(
         &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
-    fn source_fact_storage(
-        &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        JavaAdapter.source_fact_storage()
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        JavaAdapter.source_fact_writer()
     }
     fn produces_canonical_source_facts(&self) -> bool {
         JavaAdapter.produces_canonical_source_facts()
@@ -61,6 +55,12 @@ impl StoreLanguageAdapter for JavaRanges {
 }
 
 impl LanguageAdapter for JavaRanges {
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
         JavaAdapter.line_data_kinds()
     }
@@ -69,9 +69,6 @@ impl LanguageAdapter for JavaRanges {
     }
     fn file_extension(&self) -> &'static str {
         "java"
-    }
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        JavaAdapter.extract_call_receiver(reference)
     }
     fn parse_file(&self, file: &ProjectFile, source: &str, tree: &Tree) -> ParsedFile {
         JavaAdapter.parse_file(file, source, tree)
@@ -112,7 +109,6 @@ fn exact_preparation_distinguishes_rejection_cancellation_and_timeout() {
             &file,
             PreparedSyntaxSource::Exact(Arc::from("class A {}\n")),
             PreparedSourceOrigin::Disk,
-            None,
             token,
             deadline,
         )
@@ -223,7 +219,7 @@ fn rejected_dirty_reparse_advances_backoff_and_preserves_declarations() {
     let file = ProjectFile::new(root.clone(), "Retry.java");
     file.write("class Retry {}\n").unwrap();
     let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Java));
-    let store = AnalyzerStore::open_persistent(&root.join("analyzer.db")).unwrap();
+    let store = ConcreteAnalyzerStore::open_persistent(&root.join("analyzer.db")).unwrap();
     store.conn.execute(|conn| conn.execute_batch("CREATE TRIGGER reject_blob BEFORE INSERT ON blobs BEGIN SELECT RAISE(ABORT, 'publication failure'); END;").unwrap());
     let reject = Arc::new(AtomicBool::new(false));
     let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
@@ -233,7 +229,7 @@ fn rejected_dirty_reparse_advances_backoff_and_preserves_declarations() {
             keys: vec!["java"],
         },
         AnalyzerConfig::default(),
-        store_context_from_store(project.as_ref(), store, false),
+        store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false),
         None,
     )
     .unwrap();
@@ -300,10 +296,11 @@ fn stale_generation_publication_retains_terminal_live_declarations() {
         .build();
     let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
     let file = fixture.file("Stale.java");
-    analyzer
-        .analyzer_store()
-        .ensure_language_epoch_value("java", "different-parser-generation")
-        .unwrap();
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .ensure_language_epoch_value("java", "different-parser-generation")
+    .unwrap();
     let source = "class After {}\n";
     file.write(source).unwrap();
     analyzer.prepare_canonical_source_facts(&file, source.to_owned());
@@ -337,13 +334,13 @@ fn failed_publication_keeps_identical_source_alias_declarations() {
             .unwrap();
     }
     let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Java));
-    let store = AnalyzerStore::open_persistent(&root.join("analyzer.db")).unwrap();
+    let store = ConcreteAnalyzerStore::open_persistent(&root.join("analyzer.db")).unwrap();
     store.conn.execute(|conn| conn.execute_batch("CREATE TRIGGER reject_blob BEFORE INSERT ON blobs BEGIN SELECT RAISE(ABORT, 'publication failure'); END;").unwrap());
     let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         Arc::clone(&project),
         JavaAdapter,
         AnalyzerConfig::default(),
-        store_context_from_store(project.as_ref(), store, false),
+        store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false),
         None,
     )
     .unwrap();
@@ -378,10 +375,11 @@ fn failed_publication_keeps_identical_source_alias_declarations() {
             (std::path::PathBuf::from("Second.java"), "Shared".to_owned())
         ]
     );
-    analyzer
-        .analyzer_store()
-        .conn
-        .execute(|conn| conn.execute_batch("DROP TRIGGER reject_blob").unwrap());
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .conn
+    .execute(|conn| conn.execute_batch("DROP TRIGGER reject_blob").unwrap());
     let fresh = TreeSitterAnalyzer::new(Arc::clone(&project), JavaAdapter);
     assert_eq!(retained, inventory(&fresh));
 }
@@ -400,13 +398,13 @@ fn dirty_identifier_candidates_include_matches_and_exclude_disjoint_files() {
         .write("class Other\n  def value\n    Unrelated.new\n  end\nend\n")
         .unwrap();
     let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Ruby));
-    let store = AnalyzerStore::open_persistent(&root.join("analyzer.db")).unwrap();
+    let store = ConcreteAnalyzerStore::open_persistent(&root.join("analyzer.db")).unwrap();
     store.conn.execute(|conn| conn.execute_batch("CREATE TRIGGER reject_blob BEFORE INSERT ON blobs BEGIN SELECT RAISE(ABORT, 'publication failure'); END;").unwrap());
     let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         Arc::clone(&project),
         RubyAdapter,
         AnalyzerConfig::default(),
-        store_context_from_store(project.as_ref(), store, false),
+        store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false),
         None,
     )
     .unwrap();
@@ -417,10 +415,11 @@ fn dirty_identifier_candidates_include_matches_and_exclude_disjoint_files() {
         analyzer.reverse_identifier_candidates(&identifiers, &CancellationToken::new()),
         expected
     );
-    analyzer
-        .analyzer_store()
-        .conn
-        .execute(|conn| conn.execute_batch("DROP TRIGGER reject_blob").unwrap());
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .conn
+    .execute(|conn| conn.execute_batch("DROP TRIGGER reject_blob").unwrap());
     let fresh = TreeSitterAnalyzer::new(project, RubyAdapter);
     assert_eq!(
         fresh.reverse_identifier_candidates(&identifiers, &CancellationToken::new()),
@@ -443,8 +442,8 @@ fn indexed_filesystem_identity_revalidates_after_an_unannounced_edit() {
     repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .unwrap();
     let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Java));
-    let store = AnalyzerStore::open_ephemeral().unwrap();
-    let mut context = store_context_from_store(project.as_ref(), store, false);
+    let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+    let mut context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
     context.live_paths =
         Arc::new(brokk_bifrost_analysis::analyzer::store::liveness::LivePathMap::default());
     let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
@@ -478,16 +477,10 @@ struct CancellablePython {
 }
 impl StoreLanguageAdapter for CancellablePython {
     // Test adapter.
-    fn parse_time_semantic_lowerer(
+    fn source_fact_writer(
         &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
-    fn source_fact_storage(
-        &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        self.delegate.source_fact_storage()
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        self.delegate.source_fact_writer()
     }
     // Python module units belong to path hydration, not the code_units table.
     fn should_persist_code_unit(&self, unit: &CodeUnit) -> bool {
@@ -508,6 +501,12 @@ impl StoreLanguageAdapter for CancellablePython {
     }
 }
 impl LanguageAdapter for CancellablePython {
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn for_project(&self, project: Arc<dyn Project>) -> Option<Self> {
         Some(Self {
             delegate: self.delegate.for_project(project).unwrap(),
@@ -521,9 +520,6 @@ impl LanguageAdapter for CancellablePython {
     }
     fn file_extension(&self) -> &'static str {
         "py"
-    }
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        self.delegate.extract_call_receiver(reference)
     }
     fn parse_file(&self, file: &ProjectFile, source: &str, tree: &Tree) -> ParsedFile {
         self.delegate.parse_file(file, source, tree)
@@ -641,16 +637,10 @@ struct CancellableStorage {
 }
 impl StoreLanguageAdapter for CancellableStorage {
     // Test adapter.
-    fn parse_time_semantic_lowerer(
+    fn source_fact_writer(
         &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
-    fn source_fact_storage(
-        &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        JavaAdapter.source_fact_storage()
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        JavaAdapter.source_fact_writer()
     }
     fn produces_canonical_source_facts(&self) -> bool {
         JavaAdapter.produces_canonical_source_facts()
@@ -680,6 +670,12 @@ impl StoreLanguageAdapter for CancellableStorage {
     }
 }
 impl LanguageAdapter for CancellableStorage {
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
         JavaAdapter.line_data_kinds()
     }
@@ -688,9 +684,6 @@ impl LanguageAdapter for CancellableStorage {
     }
     fn file_extension(&self) -> &'static str {
         "java"
-    }
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        JavaAdapter.extract_call_receiver(reference)
     }
     fn parse_file(&self, file: &ProjectFile, source: &str, tree: &Tree) -> ParsedFile {
         JavaAdapter.parse_file(file, source, tree)
@@ -709,7 +702,7 @@ fn cancellation_after_path_classification_discards_dirty_reference_candidates() 
     dirty.write(source).unwrap();
     let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
     let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Java));
-    let store = AnalyzerStore::open_persistent(&root.join("analyzer.db")).unwrap();
+    let store = ConcreteAnalyzerStore::open_persistent(&root.join("analyzer.db")).unwrap();
     store.conn.execute(move |conn| conn.execute_batch(&format!("CREATE TRIGGER reject_blob BEFORE INSERT ON blobs WHEN NEW.blob_oid = '{oid}' BEGIN SELECT RAISE(ABORT, 'publication failure'); END;")).unwrap());
     let token = CancellationToken::new();
     let classifications = Arc::new(AtomicUsize::new(0));
@@ -722,7 +715,7 @@ fn cancellation_after_path_classification_discards_dirty_reference_candidates() 
             cancel_at: Arc::clone(&cancel_at),
         },
         AnalyzerConfig::default(),
-        store_context_from_store(project.as_ref(), store, false),
+        store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false),
         None,
     )
     .unwrap();
@@ -1056,7 +1049,8 @@ fn unavailable_production_descendant_index_reports_open_answer() {
         Err(SourceExclusionUnavailable)
     };
     let scope = DescendantIndexScope::excluding_sources(&cancellation, &excluded);
-    let memo = new_replayable_descendant_memo();
+    let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+    let memo = new_replayable_descendant_memo(&budget, "test.descendants.unavailable");
     for _ in 0..2 {
         let answer = complete_descendant_query(
             &analyzer,
@@ -1164,7 +1158,8 @@ fn an_over_cap_whole_workspace_fill_is_retained_under_its_covering_read() {
             false,
         ),
     ] {
-        let memo = new_replayable_descendant_memo();
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let memo = new_replayable_descendant_memo(&budget, "test.descendants.covered");
         let fill = || {
             brokk_bifrost_analysis::analyzer::IAnalyzer::record_read(&analyzer, padding.clone());
             build_direct_descendant_index(&analyzer, &analyzer, &scope)
@@ -1257,7 +1252,8 @@ fn open_ancestor_candidates_are_carried_not_refused() {
             ..HierarchyAnswer::complete(Vec::new())
         },
     };
-    let memo = new_replayable_descendant_memo();
+    let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+    let memo = new_replayable_descendant_memo(&budget, "test.descendants.open");
     let reader = AnalyzerQueryScope::new(&analyzer);
     let answer = complete_descendant_query(
         &analyzer,
@@ -1310,7 +1306,7 @@ fn open_ancestor_candidates_are_carried_not_refused() {
             ..HierarchyAnswer::complete(Vec::new())
         },
     };
-    let memo = new_replayable_descendant_memo();
+    let memo = new_replayable_descendant_memo(&budget, "test.descendants.stopped");
     let answer = complete_descendant_query(
         &analyzer,
         &scope,
@@ -1338,7 +1334,7 @@ fn open_ancestor_candidates_are_carried_not_refused() {
     assert!(!answer.is_complete());
 
     // Without an open candidate the answer is the complete one.
-    let memo = new_replayable_descendant_memo();
+    let memo = new_replayable_descendant_memo(&budget, "test.descendants.stopped");
     let answer = complete_descendant_query(
         &analyzer,
         &scope,

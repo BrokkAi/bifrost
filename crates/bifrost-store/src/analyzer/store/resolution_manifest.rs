@@ -3,39 +3,7 @@
 use super::resolution_prepare::{resolution_rows::*, typed_rows::*};
 use crate::CancellationToken;
 
-#[doc(hidden)]
-pub const BODY_MANIFEST_COLUMNS: &[&str] = &[
-    "expected_path_body_count",
-    "expected_site_body_count",
-    "expected_gap_body_count",
-    "expected_gap_reason_count",
-    "expected_type_frontier_count",
-    "expected_type_transfer_count",
-    "expected_type_component_count",
-    "expected_type_production_count",
-    "expected_declared_type_argument_count",
-    "expected_type_argument_count",
-    "expected_underlying_type_count",
-    "expected_generic_type_alias_parameter_count",
-    "expected_generic_formal_default_count",
-    "expected_generic_formal_count",
-    "expected_intrinsic_seed_count",
-    "expected_intrinsic_seed_identity_count",
-    "expected_binding_projection_count",
-    "expected_qualified_route_count",
-    "expected_declaration_type_count",
-    "expected_deferred_member_owner_count",
-    "expected_construction_requirement_count",
-    "expected_supertype_count",
-    "expected_definition_property_gap_count",
-    "expected_call_obligation_count",
-    "expected_callable_signature_count",
-    "expected_callable_parameter_owner_count",
-    "expected_binary_operation_count",
-    "expected_capsule_input_count",
-    "expected_capsule_declaration_count",
-    "expected_capsule_reference_context_count",
-];
+pub use brokk_bifrost_resolution::operation::publication::BODY_MANIFEST_COLUMNS;
 
 /// The fixed-schema byte encoding that the complete-bundle digests hash.
 ///
@@ -638,7 +606,6 @@ pub(super) const COMPLETE_PUBLICATION_COUNTS_SQL: &str =
        (SELECT COUNT(*) FROM resolution_extern_aliases WHERE blob_id = ?1),
        (SELECT COUNT(*) FROM resolution_compilation_imports WHERE blob_id = ?1),
        (SELECT COUNT(*) FROM resolution_reference_package_contexts WHERE blob_id = ?1),
-       (SELECT COUNT(*) FROM resolution_member_type_coverage WHERE blob_id = ?1),
        (SELECT COUNT(*) FROM resolution_paths WHERE blob_id = ?1),
        (SELECT COUNT(*) FROM resolution_sites WHERE blob_id = ?1),
        (SELECT COUNT(*) FROM resolution_gaps WHERE blob_id = ?1),
@@ -673,7 +640,8 @@ pub(super) const COMPLETE_PUBLICATION_COUNTS_SQL: &str =
        (SELECT COUNT(*) FROM resolution_implicit_root_candidates WHERE blob_id = ?1),
        (SELECT COUNT(*) FROM resolution_declaration_modifiers WHERE blob_id = ?1)";
 
-// This byte sum always runs, even when consistency validation is sampled.
+// Independent byte oracle for debug assertions and publication tests.
+#[cfg(any(debug_assertions, test, feature = "test-support"))]
 pub(super) const COMPLETE_PUBLICATION_PAYLOAD_BYTES_SQL: &str = "SELECT (SELECT COALESCE(SUM(length(CAST(anchor AS BLOB)) + length(CAST(kind AS BLOB)) + coalesce(length(CAST(bound_name AS BLOB)),0)),0) FROM resolution_root_imports WHERE blob_id=?1)
        + (SELECT COALESCE(SUM(length(CAST(segment AS BLOB))),0) FROM resolution_root_import_segments WHERE blob_id=?1)
        + (SELECT COALESCE(SUM(length(CAST(name AS BLOB)) + coalesce(length(CAST(target_kind AS BLOB)),0) + coalesce(length(CAST(target_name AS BLOB)),0)),0) FROM resolution_root_import_demands WHERE blob_id=?1)
@@ -693,7 +661,7 @@ pub(super) const COMPLETE_PUBLICATION_PAYLOAD_BYTES_SQL: &str = "SELECT (SELECT 
        + (SELECT COALESCE(SUM(COALESCE(length(CAST(identity_digest AS BLOB)),0)),0) FROM resolution_definition_unit_crosswalks WHERE blob_id = ?1)
        + (SELECT COALESCE(SUM(COALESCE(length(CAST(visibility AS BLOB)),0)),0) FROM resolution_declaration_visibility_properties WHERE blob_id = ?1)
        + (SELECT COALESCE(SUM(COALESCE(length(CAST(package_region AS BLOB)),0)),0) FROM resolution_declaration_access_boundaries WHERE blob_id = ?1)
-       + (SELECT COALESCE(SUM(length(CAST(scope_kind AS BLOB))),0) FROM resolution_member_scope_properties WHERE blob_id = ?1)
+       + (SELECT COALESCE(SUM(length(CAST(scope_kind AS BLOB)) + COALESCE(length(CAST(type_coverage AS BLOB)),0) + COALESCE(length(CAST(type_open_reason AS BLOB)),0)),0) FROM resolution_member_scope_properties WHERE blob_id = ?1)
        + (SELECT COALESCE(SUM(COALESCE(length(CAST(member_name AS BLOB)),0) + COALESCE(length(CAST(member_kind AS BLOB)),0) + COALESCE(length(CAST(member_access AS BLOB)),0) + COALESCE(length(CAST(qualifier_compatibility AS BLOB)),0)),0) FROM resolution_member_owner_properties WHERE blob_id = ?1)
        + (SELECT COALESCE(SUM(COALESCE(length(CAST(segment AS BLOB)),0) + COALESCE(length(CAST(terminal_spelling AS BLOB)),0)),0) FROM resolution_inherent_implementations WHERE blob_id = ?1)
        + (SELECT COALESCE(SUM(length(CAST(trait_terminal_spelling AS BLOB))),0) FROM resolution_rust_structural_trait_impls WHERE blob_id = ?1)
@@ -708,7 +676,6 @@ pub(super) const COMPLETE_PUBLICATION_PAYLOAD_BYTES_SQL: &str = "SELECT (SELECT 
        + (SELECT COALESCE(SUM(COALESCE(length(CAST(spelling AS BLOB)),0)),0) FROM resolution_jvm_alias_owner_segments WHERE blob_id = ?1)
        + (SELECT COALESCE(SUM(COALESCE(length(CAST(spelling AS BLOB)),0)),0) FROM resolution_package_route_segments WHERE blob_id = ?1)
        + (SELECT COALESCE(SUM(length(prefixes)),0) FROM resolution_reference_package_contexts WHERE blob_id = ?1)
-       + (SELECT COALESCE(SUM(length(CAST(coverage AS BLOB)) + COALESCE(length(CAST(open_reason AS BLOB)),0)),0) FROM resolution_member_type_coverage WHERE blob_id = ?1)
        + (SELECT COALESCE(SUM(COALESCE(length(CAST(kind AS BLOB)),0)),0) FROM resolution_singleton_relations WHERE blob_id = ?1)
        + (SELECT COALESCE(SUM(COALESCE(length(CAST(body AS BLOB)),0) + COALESCE(length(CAST(end_fixed_key AS BLOB)),0)),0) FROM resolution_paths WHERE blob_id = ?1)
        + (SELECT COALESCE(SUM(COALESCE(length(CAST(completion AS BLOB)),0)),0) FROM resolution_type_transfers WHERE blob_id = ?1)
@@ -876,7 +843,7 @@ mod tests {
             INSERT INTO source_declarations(blob_id, declaration_id, occurrence_id,
               start_byte, end_byte, start_line, end_line, provenance)
             VALUES(1, 0, 0, 0, 1, 1, 1, 0);
-            INSERT INTO source_declaration_visibilities VALUES(1, 0, 'public');
+            UPDATE source_declarations SET visibility = 'public' WHERE blob_id = 1 AND declaration_id = 0;
             INSERT INTO source_native_declaration_bridges VALUES(1, 9, 0);
             INSERT INTO source_declaration_visibility_manifests VALUES(1, 1, 1, 1, 0);
             UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=1;

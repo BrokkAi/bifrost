@@ -306,6 +306,9 @@ class CodeGenerator:
         self.class_names: set[str] = set()
         self.function_names: set[str] = set()
         self.decoder_names: set[str] = set()
+        self.active_plans: dict[str, int] = {}
+        self.active_unions: dict[str, tuple[dict[str, Any], str]] = {}
+        self.recursive_unions: set[str] = set()
         self.root_plan = self.plan_for(document.root, "", self.root_name)
 
     def unique_class_name(self, preferred: str) -> str:
@@ -337,6 +340,28 @@ class CodeGenerator:
         return candidate
 
     def plan_for(self, schema: dict[str, Any], pointer: str, preferred_name: str) -> TypePlan:
+        depth = self.active_plans.get(pointer, 0)
+        # Preserve existing plans for small recursive schemas. Cap re-entry so
+        # large cyclic graphs use a forward plan before Python's stack runs out.
+        if depth and (depth >= 32 or sum(self.active_plans.values()) >= 96) and pointer not in self.plans:
+            if pointer not in self.active_unions:
+                raise schema_error(pointer, "recursive reference requires an object or tagged union")
+            union_schema, union_name = self.active_unions[pointer]
+            plan = TypePlan(pointer, "union", union_schema, union_name,
+                            self.unique_decoder_name(pointer), class_name=union_name)
+            self.plans[pointer] = plan
+            self.recursive_unions.add(pointer)
+            return plan
+        self.active_plans[pointer] = depth + 1
+        try:
+            return self._plan_for(schema, pointer, preferred_name)
+        finally:
+            if depth:
+                self.active_plans[pointer] = depth
+            else:
+                del self.active_plans[pointer]
+
+    def _plan_for(self, schema: dict[str, Any], pointer: str, preferred_name: str) -> TypePlan:
         if pointer in self.plans:
             return self.plans[pointer]
         normalized = normalize_schema(schema, pointer)
@@ -497,6 +522,7 @@ class CodeGenerator:
         alternatives: list[dict[str, Any]],
         nullable: bool,
     ) -> TypePlan:
+        self.active_unions.setdefault(pointer, (schema, preferred_name))
         plans = []
         for index, alternative in enumerate(alternatives):
             variant_name = f"{preferred_name}Variant{index + 1}"
@@ -521,7 +547,8 @@ class CodeGenerator:
         if nullable:
             type_parts.append("None")
         type_expression = " | ".join(dict.fromkeys(type_parts))
-        function_name = self.unique_decoder_name(pointer)
+        forward = self.plans.get(pointer) if pointer in self.recursive_unions else None
+        function_name = forward.decoder_name if forward else self.unique_decoder_name(pointer)
         plan = TypePlan(
             pointer,
             "union",
@@ -714,7 +741,7 @@ class CodeGenerator:
         return tag_name, tag_value
 
     def finish_union(self, plan: TypePlan) -> None:
-        if plan.kind != "union":
+        if plan.kind != "union" or not plan.union_plans:
             return
         variants: list[tuple[Any, TypePlan]] = []
         tags: set[str] = set()
@@ -988,6 +1015,9 @@ def emit_union_class(plan: TypePlan) -> str:
 def emit_dataclass(plan: TypePlan) -> str:
     assert plan.class_name is not None
     lines = [f"@dataclass(frozen=True)", f"class {plan.class_name}:"]
+    description = plan.schema.get("description")
+    if isinstance(description, str) and description:
+        lines.append(f"    {description!r}")
     if not plan.fields:
         lines.append("    pass")
         return "\n".join(lines)
@@ -1026,6 +1056,9 @@ def generate(root: Any, root_name: str) -> str:
     codegen = CodeGenerator(document, root_name)
     for plan in list(codegen.plans.values()):
         codegen.finish_union(plan)
+    for pointer in codegen.recursive_unions:
+        if not codegen.plans[pointer].union_variants:
+            raise schema_error(pointer, "recursive union requires a discriminator")
     for pointer, plan in list(codegen.plans.items()):
         canonical = codegen.plans.get(plan.pointer)
         if canonical is not None:

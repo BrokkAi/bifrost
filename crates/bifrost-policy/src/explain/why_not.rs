@@ -21,18 +21,19 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use brokk_bifrost_analysis::analyzer::ProjectFile;
-use brokk_bifrost_analysis::analyzer::semantic::{
-    WorkspaceRelativePath, WorkspaceRelativePathError,
-};
-use brokk_bifrost_rql::structural::search::{
-    CodeQueryExecutionScope, execute_code_query_detailed_eager_index_in_scope,
+use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
+use brokk_bifrost_rql_api::engine::wrappers::{
+    execute_code_query_detailed_eager_index_in_scope,
     execute_code_query_detailed_eager_index_workspace_in_scope,
 };
-use brokk_bifrost_rql::structural::{
-    CodeQuery, CodeQueryCompletion, CodeQueryResultDetail, CodeQueryResultValue,
-    DetailedCodeQueryEvidence, DetailedCodeQueryProvenanceEvidence,
+use brokk_bifrost_rql_api::query::{
+    CodeQuery, CodeQueryPlanSource, CodeQueryResultDetail, QueryStep, SetOperator,
 };
-use brokk_bifrost_rql::{CodeQueryPlanSource, QueryStep, SetOperator};
+use brokk_bifrost_rql_api::structural::results::{
+    CodeQueryCompletion, CodeQueryResultValue, DetailedCodeQueryEvidence,
+    DetailedCodeQueryProvenanceEvidence,
+};
+use brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope;
 
 use crate::budget::PolicyBudget;
 use crate::definition::{PolicyAnalysis, PolicyAnalysisType};
@@ -40,6 +41,7 @@ use crate::evaluator::{PolicyEvaluationContext, incomplete_reason_for_code, inco
 use crate::finding::{PolicyIncompleteReason, PolicySourceLocation};
 use crate::resolved::LoadedPolicy;
 
+use super::model::ExplanationLimitsExt;
 use super::model::{
     ExplainError, ExplanationBudgetLimit, ExplanationLimits, ExplanationNodeKind,
     ExplanationOutcome, ExplanationQuestion, ExplanationSubject, PolicyExplanation, RawNode,
@@ -81,6 +83,9 @@ pub fn explain_candidate(
     budget: &PolicyBudget,
     limits: &ExplanationLimits,
 ) -> Result<PolicyExplanation, ExplainError> {
+    if let Some(workspace) = context.workspace {
+        super::host::ensure_explanation_semantic_ir(workspace, None, context.cancellation)?;
+    }
     let semantic_models = limits.stating_semantic_models_of(context.analyzer)?;
     let limits = semantic_models.limits();
     match &policy.definition().analysis {
@@ -108,71 +113,7 @@ pub fn explain_candidate(
     }
 }
 
-/// One explicit position a caller believes should have matched.
-///
-/// A candidate is a workspace-relative path plus a byte range. A single offset
-/// is spelled as an empty range at that offset ([`ExplanationCandidate::at_offset`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExplanationCandidate {
-    path: WorkspaceRelativePath,
-    byte_start: u64,
-    byte_end: u64,
-}
-
-impl ExplanationCandidate {
-    /// A candidate at one byte offset.
-    ///
-    /// # Errors
-    ///
-    /// [`ExplainError::CandidateOutsideWorkspace`] when `path` is absolute,
-    /// escapes the workspace with `..`, or is otherwise not a portable
-    /// workspace-relative path.
-    pub fn at_offset(path: &str, byte_offset: u64) -> Result<Self, ExplainError> {
-        Self::in_range(path, byte_offset, byte_offset)
-    }
-
-    /// A candidate covering the half-open byte range `[byte_start, byte_end)`.
-    ///
-    /// # Errors
-    ///
-    /// [`ExplainError::CandidateOutsideWorkspace`] for a path that is not
-    /// workspace-relative, and [`ExplainError::ReversedCandidateRange`] when
-    /// the range ends before it starts.
-    pub fn in_range(path: &str, byte_start: u64, byte_end: u64) -> Result<Self, ExplainError> {
-        if byte_start > byte_end {
-            return Err(ExplainError::ReversedCandidateRange {
-                start: byte_start,
-                end: byte_end,
-            });
-        }
-        let parsed =
-            WorkspaceRelativePath::new(path).map_err(|reason: WorkspaceRelativePathError| {
-                ExplainError::CandidateOutsideWorkspace {
-                    path: path.to_string(),
-                    reason,
-                }
-            })?;
-        Ok(Self {
-            path: parsed,
-            byte_start,
-            byte_end,
-        })
-    }
-
-    pub const fn path(&self) -> &WorkspaceRelativePath {
-        &self.path
-    }
-    pub const fn byte_start(&self) -> u64 {
-        self.byte_start
-    }
-    pub const fn byte_end(&self) -> u64 {
-        self.byte_end
-    }
-    /// True when this candidate names one position rather than a region.
-    pub const fn is_point(&self) -> bool {
-        self.byte_start == self.byte_end
-    }
-}
+pub use brokk_bifrost_policy_api::ExplanationCandidate;
 
 /// Does one analyzer row cover this candidate?
 ///
@@ -200,13 +141,13 @@ pub(crate) fn row_covers_candidate(
     let start = u64::try_from(row_span.start).unwrap_or(u64::MAX);
     let end = u64::try_from(row_span.end).unwrap_or(u64::MAX);
     if candidate.is_point() {
-        let offset = candidate.byte_start;
+        let offset = candidate.byte_start();
         if start == end {
             return start == offset;
         }
         return start <= offset && offset < end;
     }
-    start <= candidate.byte_start && candidate.byte_end <= end
+    start <= candidate.byte_start() && candidate.byte_end() <= end
 }
 
 /// Explain why one explicit candidate is not reported by a match policy.
@@ -265,6 +206,9 @@ pub fn explain_match_candidate(
     budget: &PolicyBudget,
     limits: &ExplanationLimits,
 ) -> Result<PolicyExplanation, ExplainError> {
+    if let Some(workspace) = context.workspace {
+        super::host::ensure_explanation_semantic_ir(workspace, None, context.cancellation)?;
+    }
     let semantic_models = limits.stating_semantic_models_of(context.analyzer)?;
     let limits = semantic_models.limits();
     let analysis_type = policy.definition().analysis.analysis_type();
@@ -299,6 +243,7 @@ pub fn explain_match_candidate(
         limits.max_prefix_executions(),
         PrefixExecution::AnalyzerOnly,
         budget.max_findings(),
+        policy.definition().barrier_out_at_sinks(),
     );
     let mut root = candidate_root(candidate, query, stages);
     if let Some(reason) = policy.definition().metadata.proven_subset_reason.as_deref() {
@@ -318,9 +263,9 @@ pub fn explain_match_candidate(
         policy.semantic_hash(),
         PolicyAnalysisType::Match,
         ExplanationSubject::Candidate {
-            path: candidate.path.as_str().to_string(),
-            byte_start: candidate.byte_start,
-            byte_end: candidate.byte_end,
+            path: candidate.path().as_str().to_string(),
+            byte_start: candidate.byte_start(),
+            byte_end: candidate.byte_end(),
         },
         root,
         limits,
@@ -373,7 +318,8 @@ pub(super) struct StageWalk {
     executed: usize,
     prefixes_truncated: bool,
     omitted_prefixes: u64,
-    pub(super) terminal_rows: Vec<brokk_bifrost_rql::structural::search::UnitRowItem>,
+    pub(super) terminal_rows:
+        Vec<brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItem>,
     pub(super) terminal_coverage: crate::relational::RelationCoverage,
     pub(super) candidate_rows: Vec<usize>,
 }
@@ -401,6 +347,7 @@ impl StageWalk {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_prefixes(
     selector: &CodeQuery,
     context: &PolicyEvaluationContext<'_>,
@@ -409,6 +356,7 @@ pub(super) fn run_prefixes(
     max_executions: usize,
     execution: PrefixExecution,
     row_limit: usize,
+    barrier_out_at_sinks: bool,
 ) -> StageWalk {
     let step_count = selector.plan.steps.len();
     let wanted = step_count.saturating_add(1);
@@ -437,7 +385,9 @@ pub(super) fn run_prefixes(
                     &query,
                     budget.query_limits(),
                     context.cancellation,
-                    CodeQueryExecutionScope::whole_workspace().with_depth_bound_status(false),
+                    CodeQueryExecutionScope::whole_workspace()
+                        .with_depth_bound_status(false)
+                        .with_barrier_out_at_sinks(barrier_out_at_sinks),
                 )
             }
             _ => execute_code_query_detailed_eager_index_in_scope(
@@ -446,7 +396,9 @@ pub(super) fn run_prefixes(
                 &query,
                 budget.query_limits(),
                 context.cancellation,
-                CodeQueryExecutionScope::whole_workspace().with_depth_bound_status(false),
+                CodeQueryExecutionScope::whole_workspace()
+                    .with_depth_bound_status(false)
+                    .with_barrier_out_at_sinks(barrier_out_at_sinks),
             ),
         }
     };
@@ -487,7 +439,7 @@ pub(super) fn run_prefixes(
                 .result
                 .results
                 .iter()
-                .map(brokk_bifrost_rql::structural::search::UnitRowItem::project)
+                .map(brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItem::project)
         })
         .collect();
     let terminal_coverage = terminal.map_or_else(
@@ -737,18 +689,18 @@ enum RowLineageAnchor {
 
 #[derive(PartialEq, Eq)]
 struct DetailedRowIdentity {
-    domain: brokk_bifrost_rql::structural::DetailedCodeQueryDomain,
-    key: brokk_bifrost_rql::structural::DetailedCodeQueryKey,
+    domain: brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain,
+    key: brokk_bifrost_rql_api::structural::results::DetailedCodeQueryKey,
     file: ProjectFile,
     byte_span: Option<Range<usize>>,
-    identities: brokk_bifrost_rql::structural::DetailedCodeQueryProvenanceIdentities,
+    identities: brokk_bifrost_rql_api::structural::results::DetailedCodeQueryProvenanceIdentities,
     source_slice_sha256: Option<[u8; 32]>,
 }
 
 impl CandidateLineage {
     fn from_result(
         prefix: usize,
-        results: &[brokk_bifrost_rql::structural::CodeQueryResultItem],
+        results: &[brokk_bifrost_rql_api::structural::results::CodeQueryResultItem],
         evidence: &[DetailedCodeQueryEvidence],
         candidate: &ExplanationCandidate,
     ) -> Self {
@@ -877,7 +829,7 @@ fn evidence_covers_candidate(
 ) -> bool {
     WorkspaceRelativePath::try_from_path(evidence.file.rel_path())
         .ok()
-        .is_some_and(|path| path == candidate.path)
+        .is_some_and(|path| path == *candidate.path())
         && row_covers_candidate(evidence.byte_span.as_ref(), candidate)
 }
 
@@ -913,7 +865,7 @@ fn describe_lineage_covering(evidence: &DetailedCodeQueryEvidence) -> String {
 
 fn lineage_covering<'a>(
     prefix: usize,
-    results: &[brokk_bifrost_rql::structural::CodeQueryResultItem],
+    results: &[brokk_bifrost_rql_api::structural::results::CodeQueryResultItem],
     evidence: &'a [DetailedCodeQueryEvidence],
     lineage: &CandidateLineage,
 ) -> Option<&'a DetailedCodeQueryEvidence> {
@@ -950,7 +902,7 @@ fn lineage_covering<'a>(
 
 fn evidence_matches_ref(
     evidence: &DetailedCodeQueryEvidence,
-    reference: &brokk_bifrost_rql::structural::DetailedCodeQueryProvenanceRefEvidence,
+    reference: &brokk_bifrost_rql_api::structural::results::DetailedCodeQueryProvenanceRefEvidence,
 ) -> bool {
     evidence.domain == reference.domain
         && evidence.key == reference.key
@@ -1020,7 +972,9 @@ pub(super) fn stage_node(stage: StageOutcome, candidate: &ExplanationCandidate) 
     )
     .with_expected("a returned row covers the candidate")
     .with_actual(stage.actual)
-    .with_location(Some(PolicySourceLocation::artifact(candidate.path.clone())))
+    .with_location(Some(PolicySourceLocation::artifact(
+        candidate.path().clone(),
+    )))
     .with_reasons(stage.reasons);
     if let Some(completion_label) = completion_label {
         node.push_child(
@@ -1074,7 +1028,9 @@ fn candidate_root(
         selector.plan.steps.len().saturating_add(1)
     ))
     .with_actual(actual)
-    .with_location(Some(PolicySourceLocation::artifact(candidate.path.clone())))
+    .with_location(Some(PolicySourceLocation::artifact(
+        candidate.path().clone(),
+    )))
     .with_source_truncation(walk.prefixes_truncated, walk.omitted_prefixes);
 
     for stage in walk.stages {
@@ -1098,6 +1054,7 @@ const fn plan_source_label(source: &CodeQueryPlanSource) -> &'static str {
         CodeQueryPlanSource::CallReachability(_) => "call_reachability",
         CodeQueryPlanSource::Correlate(_) => "correlate",
         CodeQueryPlanSource::RequireBoth(_) => "require_both",
+        CodeQueryPlanSource::Join(_) => "join",
         CodeQueryPlanSource::Set { op, .. } => match op {
             SetOperator::Union => "union",
             SetOperator::Intersect => "intersect",

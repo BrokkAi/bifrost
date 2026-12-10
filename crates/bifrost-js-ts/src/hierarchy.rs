@@ -1,11 +1,13 @@
 use crate::graph::resolver::JsTsUsageIndex;
-use crate::imports::resolve_js_ts_module_specifier;
+use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+use crate::providers::JsTsSource;
 use crate::tsconfig::AliasResolver;
 use brokk_bifrost_core::analyzer::capabilities::{
     DescendantIndexScope, DirectDescendantIndex, TypeHierarchyProvider,
 };
 use brokk_bifrost_core::analyzer::common::nonempty_node_source_text as non_empty_node_text;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::first_named_child;
+use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
 use brokk_bifrost_core::analyzer::usages::model::ImportKind;
 use brokk_bifrost_core::analyzer::{CodeUnit, CodeUnitIndex, Language, ProjectFile};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
@@ -56,14 +58,12 @@ fn collect_ts_heritage_types(
         ) {
             collect_heritage_clause_types(node, source, raw, seen);
         }
-        for index in (0..node.named_child_count()).rev() {
-            stack.push(node.named_child(index).expect("named child in bounds"));
-        }
+        push_named_children_reversed(node, &mut stack);
     }
 }
 
 pub fn resolve_direct_ancestors(
-    analyzer: &dyn CodeUnitIndex,
+    analyzer: &dyn JsTsSource,
     index: &JsTsUsageIndex,
     language: Language,
     alias_resolver: &AliasResolver,
@@ -194,7 +194,7 @@ fn type_reference_text(mut node: Node<'_>, source: &str) -> Option<String> {
 }
 
 fn resolve_unique_type(
-    analyzer: &dyn CodeUnitIndex,
+    analyzer: &dyn JsTsSource,
     index: &JsTsUsageIndex,
     language: Language,
     alias_resolver: &AliasResolver,
@@ -260,7 +260,7 @@ fn resolve_unique_type(
 }
 
 fn resolve_imported_type(
-    analyzer: &dyn CodeUnitIndex,
+    analyzer: &dyn JsTsSource,
     index: &JsTsUsageIndex,
     language: Language,
     alias_resolver: &AliasResolver,
@@ -302,7 +302,7 @@ fn resolve_imported_type(
 }
 
 fn resolve_local_import_binding(
-    analyzer: &dyn CodeUnitIndex,
+    analyzer: &dyn JsTsSource,
     index: &JsTsUsageIndex,
     language: Language,
     alias_resolver: &AliasResolver,
@@ -332,7 +332,7 @@ fn resolve_local_import_binding(
 }
 
 fn imported_export_type_declarations(
-    analyzer: &dyn CodeUnitIndex,
+    analyzer: &dyn JsTsSource,
     index: &JsTsUsageIndex,
     language: Language,
     alias_resolver: &AliasResolver,
@@ -340,12 +340,49 @@ fn imported_export_type_declarations(
     module_specifier: &str,
     exported_name: &str,
 ) -> Vec<CodeUnit> {
-    let module_files = resolve_js_ts_module_specifier(
+    let module_files = match resolve_js_ts_binder_module(
+        alias_resolver.project(),
         source_file,
         module_specifier,
         language,
         Some(alias_resolver),
-    );
+    ) {
+        JsTsModuleResolution::Resolved(files) => files,
+        JsTsModuleResolution::External => return Vec::new(),
+        JsTsModuleResolution::Unresolved => {
+            analyzer.record_read_gap(crate::imports::unresolved_import_gap(
+                source_file,
+                module_specifier,
+            ));
+            return Vec::new();
+        }
+        JsTsModuleResolution::Unanalyzed(target) => {
+            analyzer.record_read_gap(crate::imports::unanalyzed_import_target_gap(
+                source_file,
+                module_specifier,
+                &target,
+            ));
+            return Vec::new();
+        }
+        JsTsModuleResolution::InventoryUnavailable => {
+            analyzer.record_read_gap(crate::imports::import_inventory_unavailable());
+            return Vec::new();
+        }
+    };
+    if let Some(target) = module_files.iter().find(|target| {
+        target.language() != language
+            && matches!(
+                target.language(),
+                Language::JavaScript | Language::TypeScript
+            )
+    }) {
+        analyzer.record_read_gap(crate::imports::cross_language_import_target_gap(
+            source_file,
+            module_specifier,
+            target,
+        ));
+        return Vec::new();
+    }
     exported_type_declarations(analyzer, index, &module_files, exported_name)
 }
 

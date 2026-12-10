@@ -13,10 +13,14 @@ pub fn repair_prepared_blobs(
     prepared: Vec<PreparedParsedBlob>,
     cancellation: &CancellationToken,
     limits: PersistBatchTargets,
-) -> (Vec<PersistBlobOutcome>, PersistBatchStats) {
+) -> Result<(Vec<PersistBlobOutcome>, PersistBatchStats)> {
+    let prepared = prepared
+        .into_iter()
+        .map(PreparedParsedBlob::into_store_payload::<PreparedParsedBlobRows>)
+        .collect::<Result<Vec<_>>>()?;
     let counters = store.prepared_write_counters();
     let cancellation = cancellation.clone();
-    store.conn.execute(move |conn| {
+    let (outcomes, stats) = store.conn.execute(move |conn| {
         super::source_publication::repair_prepared_blobs_on_connection(
             conn,
             prepared,
@@ -24,7 +28,17 @@ pub fn repair_prepared_blobs(
             cancellation,
             limits,
         )
-    })
+    });
+    Ok((
+        outcomes
+            .into_iter()
+            .map(|outcome| PersistPreparedOutcome {
+                prepared: prepared_api::seal(outcome.prepared),
+                error: outcome.error,
+            })
+            .collect(),
+        stats,
+    ))
 }
 
 #[doc(hidden)]
@@ -267,4 +281,299 @@ pub fn operation_rust_path_present(
     path: &str,
 ) -> Result<bool> {
     operation.mount_table().path_selected("rust", path)
+}
+
+/// Test-only resolution read audit. SQLite authorizes at preparation time, so
+/// callers must prepare statements inside the relevant scope.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ResolutionReadAudit {
+    strict: bool,
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    scoped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    violations: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ResolutionReadAudit {
+    /// Run a selected-mount operation, whose owner is responsible for selection.
+    pub fn selected<T>(&self, action: impl FnOnce() -> T) -> T {
+        assert!(!self.strict, "strict audits cannot admit selected reads");
+        self.scope(action)
+    }
+
+    /// Admit a specifically reviewed, active-epoch complete-interior statement.
+    pub fn prepare_gated<'conn>(
+        &self,
+        conn: &'conn Connection,
+        sql: &str,
+    ) -> rusqlite::Result<rusqlite::Statement<'conn>> {
+        assert!(!self.strict, "strict audits cannot admit gated reads");
+        assert!(
+            [
+                super::source_facts::REFERENCE_NAMES_IN_FILES_SQL,
+                super::csharp_compilation::FILE_PROGRAM_EVIDENCE_SQL,
+                super::csharp_compilation::extent::SOURCE_ENUMERATION_SQL,
+                super::csharp_compilation::extent::BLOB_COVERING_GAP_SQL,
+                super::csharp_compilation::extent::path_source_enumeration_sql(),
+            ]
+            .contains(&sql),
+            "unregistered gated resolution SQL: {sql}"
+        );
+        self.scope(|| conn.prepare(sql))
+    }
+
+    fn scope<T>(&self, action: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::Ordering;
+        assert!(!self.scoped.swap(true, Ordering::SeqCst));
+        struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset(&self.scoped);
+        action()
+    }
+
+    #[doc(hidden)]
+    pub fn set_enabled(&self, enabled: bool) {
+        self.active
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn violations(&self) -> Vec<String> {
+        self.violations.lock().unwrap().clone()
+    }
+}
+
+/// Install an authorizer while preserving the store's existing writer guard.
+#[doc(hidden)]
+pub fn with_resolution_read_audit<T>(
+    conn: &mut Connection,
+    strict: bool,
+    action: impl FnOnce(&mut Connection, &ResolutionReadAudit) -> T,
+) -> T {
+    let audit = ResolutionReadAudit::new(strict);
+    super::connection_authorizer::with_test_authorizer(
+        conn,
+        resolution_audit_authorizer(&audit),
+        |conn| action(conn, &audit),
+    )
+}
+
+impl ResolutionReadAudit {
+    fn new(strict: bool) -> Self {
+        Self {
+            strict,
+            active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            scoped: Default::default(),
+            violations: Default::default(),
+        }
+    }
+}
+
+fn resolution_audit_authorizer(
+    audit: &ResolutionReadAudit,
+) -> impl for<'a> Fn(rusqlite::hooks::AuthContext<'a>) -> rusqlite::hooks::Authorization
++ Send
++ Sync
++ 'static {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    use std::sync::atomic::Ordering;
+    let strict = audit.strict;
+    let active = audit.active.clone();
+    let scoped = audit.scoped.clone();
+    let violations = audit.violations.clone();
+    move |context| {
+        if let AuthAction::Read { table_name, .. } = context.action {
+            let protected = table_name.starts_with("resolution_")
+                || table_name.starts_with("surface_")
+                || table_name.starts_with("rust_resolution_")
+                || table_name.starts_with("rust_placement_")
+                || table_name.starts_with("python_unit_summary_")
+                || table_name.starts_with("python_binding_")
+                || table_name.starts_with("python_member_")
+                || table_name.starts_with("python_import_operand")
+                || table_name.starts_with("python_registry")
+                || matches!(
+                    table_name,
+                    "csharp_using_publications"
+                        | "csharp_global_using_extent"
+                        | "csharp_compilation_using_coverage"
+                        | "python_module_registry_writes"
+                        | "python_import_module_operands"
+                        | "python_package_path_extensions"
+                        | "rust_macro_types"
+                        | "rust_function_shapes"
+                        | "rust_closure_literals"
+                );
+            if protected
+                && active.load(Ordering::SeqCst)
+                && (strict
+                    || (table_name != "resolution_producer_epochs"
+                        && !scoped.load(Ordering::SeqCst)))
+            {
+                violations
+                    .lock()
+                    .unwrap()
+                    .push(format!("{table_name} (accessor {:?})", context.accessor));
+                return Authorization::Deny;
+            }
+        }
+        Authorization::Allow
+    }
+}
+
+pub(super) fn install_resolution_read_audit(conn: &Connection, audit: &ResolutionReadAudit) {
+    super::connection_authorizer::compose_guard(conn, resolution_audit_authorizer(audit))
+        .expect("install resolution reader audit");
+}
+
+/// Audit each checked-out reader and the writer for the duration of an operation.
+#[doc(hidden)]
+pub fn with_store_resolution_read_audit<T>(
+    store: &super::AnalyzerStore,
+    strict: bool,
+    action: impl FnOnce(&ResolutionReadAudit) -> T,
+) -> T {
+    use std::sync::atomic::Ordering;
+    let audit = ResolutionReadAudit::new(strict);
+    {
+        let mut slot = store
+            .resolution_read_audit
+            .lock()
+            .expect("resolution audit poisoned");
+        assert!(
+            slot.is_none(),
+            "nested store resolution audits are unsupported"
+        );
+        *slot = Some(audit.clone());
+    }
+    struct Reset<'a> {
+        store: &'a super::AnalyzerStore,
+        audit: ResolutionReadAudit,
+    }
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.audit.active.store(false, Ordering::SeqCst);
+            *self
+                .store
+                .resolution_read_audit
+                .lock()
+                .expect("resolution audit poisoned") = None;
+        }
+    }
+    let reset = Reset {
+        store,
+        audit: audit.clone(),
+    };
+    let writer_audit = audit.clone();
+    store
+        .conn
+        .execute(move |conn| install_resolution_read_audit(conn, &writer_audit));
+    let result = action(&audit);
+    drop(reset);
+    result
+}
+
+/// Count actual persisted Python summary row mutations during an operation.
+#[doc(hidden)]
+pub fn count_python_summary_writes<T>(
+    store: &super::AnalyzerStore,
+    action: impl FnOnce() -> T,
+) -> (T, usize) {
+    store.conn.execute(|conn| {
+        conn.execute_batch("CREATE TEMP TABLE python_summary_write_counter(n INTEGER NOT NULL); INSERT INTO temp.python_summary_write_counter VALUES(0)").unwrap();
+        let tables = conn.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name='resolution_unit_summaries' OR name GLOB 'resolution_unit_summary_*' OR name GLOB 'python_unit_summary_*') ORDER BY name").unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        for (index, table) in tables.iter().enumerate() {
+            for (suffix, event) in [("i", "INSERT"), ("u", "UPDATE"), ("d", "DELETE")] {
+                conn.execute_batch(&format!("CREATE TEMP TRIGGER py_summary_count_{index}_{suffix} AFTER {event} ON main.\"{table}\" BEGIN UPDATE python_summary_write_counter SET n=n+1; END")).unwrap();
+            }
+        }
+    });
+    let value = action();
+    let count = store.conn.execute(|conn| {
+        let count = conn.query_row("SELECT n FROM temp.python_summary_write_counter", [], |row| row.get::<_, usize>(0)).unwrap();
+        let triggers = conn.prepare("SELECT name FROM sqlite_temp_schema WHERE type='trigger' AND name GLOB 'py_summary_count_*'").unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        for trigger in triggers { conn.execute_batch(&format!("DROP TRIGGER temp.\"{trigger}\"")).unwrap(); }
+        conn.execute_batch("DROP TABLE temp.python_summary_write_counter").unwrap();
+        count
+    });
+    (value, count)
+}
+
+#[cfg(test)]
+mod resolution_read_audit_tests {
+    use super::*;
+
+    #[test]
+    fn registered_gated_statements_prepare_under_audit() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        with_resolution_read_audit(&mut conn, false, |conn, audit| {
+            for sql in [
+                super::super::source_facts::REFERENCE_NAMES_IN_FILES_SQL,
+                super::super::csharp_compilation::FILE_PROGRAM_EVIDENCE_SQL,
+                super::super::csharp_compilation::extent::SOURCE_ENUMERATION_SQL,
+                super::super::csharp_compilation::extent::BLOB_COVERING_GAP_SQL,
+            ] {
+                audit.prepare_gated(conn, sql).unwrap();
+            }
+            assert!(audit.violations().is_empty());
+        });
+    }
+
+    #[test]
+    fn audit_denies_unscoped_resolution_and_surface_reads() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE resolution_gap_reasons(blob_id INTEGER); CREATE TABLE surface_sets(blob_id INTEGER); CREATE TABLE blobs(id INTEGER); CREATE TABLE source_declarations(id INTEGER); CREATE TABLE resolution_producer_epochs(lang TEXT); CREATE TABLE csharp_using_publications(blob_id INTEGER); CREATE TABLE python_binding_source(blob_id INTEGER); CREATE TABLE rust_macro_types(blob_id INTEGER); CREATE TABLE rust_placement_root_route_seals(blob_id INTEGER); CREATE TABLE rust_placement_root_route_publications(blob_id INTEGER); CREATE TABLE python_unit_summary_versions(blob_id INTEGER); CREATE TABLE python_module_registry_writes(blob_id INTEGER); CREATE TABLE csharp_compilation_using_coverage(blob_id INTEGER);").unwrap();
+        with_resolution_read_audit(&mut conn, true, |conn, audit| {
+            assert!(conn.prepare("SELECT * FROM blobs").is_ok());
+            assert!(conn.prepare("SELECT * FROM source_declarations").is_ok());
+            assert!(
+                conn.prepare("SELECT 1 FROM resolution_gap_reasons")
+                    .is_err()
+            );
+            assert!(conn.prepare("SELECT 1 FROM surface_sets").is_err());
+            assert!(
+                conn.prepare("SELECT 1 FROM csharp_using_publications")
+                    .is_err()
+            );
+            assert!(conn.prepare("SELECT 1 FROM python_binding_source").is_err());
+            assert!(conn.prepare("SELECT 1 FROM rust_macro_types").is_err());
+            for table in [
+                "rust_placement_root_route_seals",
+                "rust_placement_root_route_publications",
+                "python_unit_summary_versions",
+                "python_module_registry_writes",
+                "csharp_compilation_using_coverage",
+            ] {
+                assert!(
+                    conn.prepare(&format!("SELECT 1 FROM {table}")).is_err(),
+                    "{table}"
+                );
+            }
+            assert_eq!(audit.violations().len(), 10);
+        });
+        with_resolution_read_audit(&mut conn, false, |conn, audit| {
+            assert!(
+                conn.prepare("SELECT * FROM resolution_producer_epochs")
+                    .is_ok()
+            );
+            assert!(
+                conn.prepare("SELECT 1 FROM resolution_gap_reasons")
+                    .is_err()
+            );
+            for table in [
+                "rust_placement_root_route_seals",
+                "rust_placement_root_route_publications",
+            ] {
+                assert!(
+                    conn.prepare(&format!("SELECT 1 FROM {table}")).is_err(),
+                    "{table}"
+                );
+            }
+            assert_eq!(audit.violations().len(), 3);
+        });
+    }
 }

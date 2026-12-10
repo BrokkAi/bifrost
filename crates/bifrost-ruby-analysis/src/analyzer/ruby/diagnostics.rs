@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crate::analyzer::ruby::constant_identity::RubyOverlayConstants;
 
-use brokk_bifrost_analysis::analyzer::semantic_model::dependency::DependencyDiscoveryEvidence;
+use brokk_bifrost_analysis::analyzer::semantic_model::dependency::DependencyBoundaryEvidence;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::dependency::RetainedDiscoveryVerdict;
 
@@ -79,7 +79,7 @@ pub(crate) fn collect_ruby_semantic_diagnostics(
 /// directory.
 struct RetainedRubyGems {
     overlay: Option<Arc<SemanticModelOverlay>>,
-    evidence: Option<Arc<DependencyDiscoveryEvidence>>,
+    evidence: Option<DependencyBoundaryEvidence>,
 }
 
 impl RetainedRubyGems {
@@ -90,7 +90,7 @@ impl RetainedRubyGems {
     /// How far retained discovery could see for a name no activated pack
     /// publishes.
     fn missing_evidence(&self, name: &str) -> SemanticDiagnosticIncompleteReason {
-        match retained_discovery_verdict(self.evidence.as_deref(), name) {
+        match retained_discovery_verdict(self.evidence.as_ref(), name) {
             RetainedDiscoveryVerdict::NoDiscovery | RetainedDiscoveryVerdict::Undeclared => {
                 SemanticDiagnosticIncompleteReason::MissingDependencyDiscovery {
                     boundary: brokk_bifrost_analysis::analyzer::semantic_model::dependency::missing_dependency_boundary(false),
@@ -151,7 +151,7 @@ impl RubyGemSurface for RetainedRubyGems {
         use brokk_bifrost_analysis::analyzer::semantic_model::dependency::{
             DeclaredDependencyVerdict, declared_dependency_verdict,
         };
-        match declared_dependency_verdict(self.evidence.as_deref(), require_path, '/', |package| {
+        match declared_dependency_verdict(self.evidence.as_ref(), require_path, '/', |package| {
             self.overlay
                 .as_ref()
                 .is_some_and(|overlay| overlay.package_active("ruby", "rubygems", package))
@@ -183,7 +183,9 @@ mod tests {
 
     use brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogCoordinate;
 
-    use brokk_bifrost_analysis::analyzer::semantic_model::dependency::DependencyDiscoveryEvidence;
+    use brokk_bifrost_analysis::analyzer::semantic_model::dependency::{
+        DependencyBoundaryEvidence, DependencyDiscoveryEvidence,
+    };
 
     use brokk_bifrost_analysis::analyzer::semantic_model::dependency::DependencyDiscoveryOutcome;
 
@@ -201,6 +203,7 @@ mod tests {
             .map(|gem| ResolvedDependency {
                 id: format!("rubygems:{gem}"),
                 evidence: SemanticModelActivationEvidence {
+                    authored_block: None,
                     language: "ruby".to_owned(),
                     ecosystem: "rubygems".to_owned(),
                     package: Some(CatalogCoordinate {
@@ -228,7 +231,7 @@ mod tests {
     fn gems(evidence: Option<DependencyDiscoveryEvidence>) -> RetainedRubyGems {
         RetainedRubyGems {
             overlay: None,
-            evidence: evidence.map(Arc::new),
+            evidence: evidence.map(|value| DependencyBoundaryEvidence::new(Arc::new(value))),
         }
     }
 

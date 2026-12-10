@@ -55,7 +55,7 @@ impl ImportAnalysisProvider for CSharpAnalyzer {
         let mut facts = self.inner.bulk_file_dependency_facts(files.iter().cloned());
         let test_files = self.hierarchy_test_files();
         for (file, facts) in &mut facts {
-            if test_files.contains(file) {
+            if test_files.value().contains(file) {
                 facts.contains_tests = Some(true);
             }
         }
@@ -80,9 +80,18 @@ impl ImportAnalysisProvider for CSharpAnalyzer {
                     let namespaces = self.using_namespaces_of(token, file);
                     let aliases = self.using_aliases_of(token, file);
                     if namespaces.is_empty() && aliases.is_empty() {
+                        let empty = HashSet::default();
                         return Arc::new(
-                            brokk_bifrost_core::retention_budget::Accounted::uncharged(
-                                HashSet::default(),
+                            brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                                imported_code_units_memo.budget(),
+                                empty,
+                                brokk_bifrost_core::allocation_size::allocation_size(
+                                    std::mem::size_of::<
+                                        brokk_bifrost_core::retention_budget::Accounted<
+                                            HashSet<CodeUnit>,
+                                        >,
+                                    >() + 2 * std::mem::size_of::<usize>(),
+                                ),
                             ),
                         );
                     }
@@ -98,13 +107,22 @@ impl ImportAnalysisProvider for CSharpAnalyzer {
                     for target in aliases.values() {
                         imported.extend(visible_type_candidates(self, token, file, target));
                     }
-                    let imported = Arc::new(
-                        brokk_bifrost_core::retention_budget::Accounted::uncharged(imported),
-                    );
                     if cache_fill.is_complete() {
-                        imported_code_units_memo.insert(file.clone(), Arc::clone(&imported));
+                        return imported_code_units_memo.insert(file.clone(), imported);
                     }
-                    imported
+                    let bytes = (super::cache::estimate_code_unit_set(&imported) as usize)
+                        .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                            std::mem::size_of::<
+                                brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>,
+                            >() + 2 * std::mem::size_of::<usize>(),
+                        ));
+                    Arc::new(
+                        brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                            imported_code_units_memo.budget(),
+                            imported,
+                            bytes,
+                        ),
+                    )
                 },
                 |_| self.membership_authority_inputs(),
             )
@@ -121,7 +139,7 @@ impl ImportAnalysisProvider for CSharpAnalyzer {
                         let scope = AnalyzerQueryScope::new(self);
                         let token = scope.token();
                         if let Some(cached) = referencing_files_memo.get(file) {
-                            return (*cached).clone();
+                            return (**cached).clone();
                         }
                         let cache_fill =
                             brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
@@ -152,7 +170,7 @@ impl ImportAnalysisProvider for CSharpAnalyzer {
                             )
                         };
                         let reverse_index =
-                            brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+                            brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
                                 self,
                                 reverse_import_index_memo,
                                 parallel,
@@ -168,7 +186,7 @@ impl ImportAnalysisProvider for CSharpAnalyzer {
                         }
 
                         if cache_fill.is_complete() {
-                            referencing_files_memo.insert(file.clone(), Arc::new(result.clone()));
+                            referencing_files_memo.insert(file.clone(), result.clone());
                         }
                         result
                     },
@@ -185,6 +203,14 @@ impl ImportAnalysisProvider for CSharpAnalyzer {
         file: &ProjectFile,
     ) -> Vec<brokk_bifrost_core::analyzer::model::ImportInfo> {
         self.inner.import_info_of(token, file)
+    }
+
+    fn import_info_of_checked(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<Vec<brokk_bifrost_core::analyzer::model::ImportInfo>> {
+        self.inner.import_info_of_checked(token, file)
     }
 
     fn import_infos_for_files(
@@ -324,12 +350,15 @@ impl ImportAnalysisProvider for CSharpAnalyzer {
 impl CSharpAnalyzer {
     fn reachability_index(
         &self,
-    ) -> Arc<HashMap<ProjectFile, brokk_bifrost_csharp::graph_support::CSharpReachabilityFacts>>
-    {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, brokk_bifrost_csharp::graph_support::CSharpReachabilityFacts>,
+        >,
+    > {
         self.memo_caches.reachability.read(
             &memo_attribution(self),
             |reachability_memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_on_dedicated_pool(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_on_dedicated_pool(
                     self,
                     reachability_memo,
                     || {
@@ -400,11 +429,14 @@ impl CSharpAnalyzer {
         Some(candidates)
     }
 
-    fn file_dependencies_by_namespace(&self) -> Arc<HashMap<String, Arc<Vec<ProjectFile>>>> {
+    fn file_dependencies_by_namespace(
+        &self,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, Arc<Vec<ProjectFile>>>>>
+    {
         self.memo_caches.file_dependencies_by_namespace.read(
             &memo_attribution(self),
             |file_dependencies_by_namespace_memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_on_dedicated_pool(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_on_dedicated_pool(
                     self,
                     file_dependencies_by_namespace_memo,
                     || {
@@ -437,11 +469,15 @@ impl CSharpAnalyzer {
     fn implicit_reference_index(
         &self,
         token: QueryToken<'_>,
-    ) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    > {
         self.memo_caches.implicit_reference_index.read(
             &memo_attribution(self),
             |implicit_reference_index_memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
                     self,
                     implicit_reference_index_memo,
                     || compute_implicit_reference_index(self, token, true),
@@ -487,11 +523,11 @@ mod tests {
         let global = fixture.file("A/GlobalUsings.cs");
         let cancellation = CancellationToken::new();
         let conn = brokk_bifrost_core::cache_db::open_unified_connection(
-            analyzer
-                .inner
-                .analyzer_store()
-                .db_path()
-                .expect("persistent database"),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.inner.analyzer_store().as_ref(),
+            )
+            .db_path()
+            .expect("persistent database"),
         )
         .unwrap();
         conn.execute_batch(

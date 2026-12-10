@@ -64,9 +64,12 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for Typescrip
 #[cfg(test)]
 mod receiver_analysis_tests;
 pub(crate) mod receiver_facts;
+#[cfg(test)]
+pub(crate) mod refusing_project;
 #[doc(hidden)]
 pub mod semantic;
-pub(crate) mod source_publication;
+#[cfg(test)]
+mod source_acquisition_tests;
 #[doc(hidden)]
 pub mod source_storage;
 mod structural;
@@ -85,13 +88,14 @@ pub use brokk_bifrost_js_ts::typescript::ts_object_literal_property_name;
 pub use external::{
     JsTsDependencyPackAdapter, TYPESCRIPT_STDLIB_PACKAGE, TYPESCRIPT_STDLIB_VERSION,
     TypeScriptDeclarationPackProducer, TypeScriptLibraryActivationOutcome,
-    resolve_js_ts_semantic_pack_dependencies, typescript_library_activation_evidence,
+    resolve_js_ts_semantic_pack_dependencies,
 };
 use std::sync::LazyLock;
 
 // Query execution shares these grammar helpers through its analysis boundary.
 
 use brokk_bifrost_analysis::analyzer::cognitive_complexity;
+use brokk_bifrost_analysis::analyzer::structural::identity::wrapper_content;
 
 use brokk_bifrost_core::analyzer::common::language_for_target;
 
@@ -254,310 +258,6 @@ pub(crate) fn cognitive_complexity_config() -> &'static cognitive_complexity::Co
     &JS_TS_COGNITIVE_CONFIG
 }
 
-/// Whether the parsed tree contains a conventional JavaScript test DSL call.
-///
-/// This deliberately examines call-expression structure instead of searching
-/// source text. A production call such as `emit(...)`, `init(...)`, or
-/// `split(...)` can contain the bytes `it(` in its spelling, but it is not a
-/// test declaration. Requiring a function-shaped final argument also avoids
-/// treating an ordinary helper invocation named `test` as a test declaration.
-fn tree_contains_test_dsl_calls(tree: &tree_sitter::Tree, source: &str) -> bool {
-    fn identifier_text<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> Option<&'a str> {
-        (node.kind() == "identifier")
-            .then(|| node.utf8_text(source.as_bytes()).ok())
-            .flatten()
-    }
-
-    fn identifier_or_property_text<'a>(
-        node: tree_sitter::Node<'a>,
-        source: &'a str,
-    ) -> Option<&'a str> {
-        matches!(node.kind(), "identifier" | "property_identifier")
-            .then(|| node.utf8_text(source.as_bytes()).ok())
-            .flatten()
-    }
-
-    fn is_test_dsl_name(name: &str) -> bool {
-        matches!(
-            name,
-            "context" | "describe" | "it" | "specify" | "suite" | "test"
-        )
-    }
-
-    fn is_test_dsl_modifier(name: &str) -> bool {
-        matches!(
-            name,
-            "concurrent" | "each" | "fails" | "only" | "serial" | "skip" | "todo"
-        )
-    }
-
-    fn is_test_dsl_callee(node: tree_sitter::Node<'_>, source: &str) -> bool {
-        match node.kind() {
-            "identifier" => identifier_text(node, source).is_some_and(is_test_dsl_name),
-            "member_expression" => {
-                let Some(object) = node.child_by_field_name("object") else {
-                    return false;
-                };
-                let Some(property) = node.child_by_field_name("property") else {
-                    return false;
-                };
-                identifier_text(object, source).is_some_and(is_test_dsl_name)
-                    && identifier_or_property_text(property, source)
-                        .is_some_and(is_test_dsl_modifier)
-            }
-            // `test.each(cases)(name, callback)` has a call expression as its
-            // outer callee. Retain the structured proof by following that
-            // expression back to the known DSL member, without accepting an
-            // arbitrary production call merely because it has a callback.
-            "call_expression" => node
-                .child_by_field_name("function")
-                .is_some_and(|function| is_test_dsl_callee(function, source)),
-            _ => false,
-        }
-    }
-
-    fn has_callback_argument(node: tree_sitter::Node<'_>) -> bool {
-        let Some(arguments) = node.child_by_field_name("arguments") else {
-            return false;
-        };
-        arguments
-            .named_children(&mut arguments.walk())
-            .last()
-            .is_some_and(|last| matches!(last.kind(), "arrow_function" | "function_expression"))
-    }
-
-    fn is_test_dsl_call(node: tree_sitter::Node<'_>, source: &str) -> bool {
-        let Some(function) = node.child_by_field_name("function") else {
-            return false;
-        };
-        is_test_dsl_callee(function, source) && has_callback_argument(node)
-    }
-
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "call_expression" && is_test_dsl_call(node, source) {
-            return true;
-        }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    false
-}
-
-/// Whether the parsed tree contains an ESLint-style RuleTester suite.
-///
-/// RuleTester files commonly live at `tests/lib/rules/foo.js`, which is not a
-/// filename convention recognized by [`path_contains_tests`]. Their test
-/// invocation is also a method call (`ruleTester.run`) rather than one of the
-/// framework-global calls covered by [`tree_contains_test_dsl_calls`]. Keep this
-/// recognition structural: establish a RuleTester import, find a local
-/// constructed tester, and then require its `.run()` call.
-fn rule_tester_suite_contains_tests(tree: &tree_sitter::Tree, source: &str) -> bool {
-    fn identifier_text<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> Option<&'a str> {
-        (node.kind() == "identifier")
-            .then(|| node.utf8_text(source.as_bytes()).ok())
-            .flatten()
-    }
-
-    fn property_text<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> Option<&'a str> {
-        (node.kind() == "property_identifier")
-            .then(|| node.utf8_text(source.as_bytes()).ok())
-            .flatten()
-    }
-
-    fn is_require_call(node: tree_sitter::Node<'_>, source: &str) -> bool {
-        node.kind() == "call_expression"
-            && node
-                .child_by_field_name("function")
-                .and_then(|function| identifier_text(function, source))
-                == Some("require")
-    }
-
-    fn string_fragment<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> Option<&'a str> {
-        (node.kind() == "string")
-            .then(|| node.named_child(0))
-            .flatten()
-            .filter(|child| child.kind() == "string_fragment")
-            .and_then(|child| child.utf8_text(source.as_bytes()).ok())
-    }
-
-    fn require_module<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> Option<&'a str> {
-        if !is_require_call(node, source) {
-            return None;
-        }
-        let argument = node.child_by_field_name("arguments")?.named_child(0)?;
-        string_fragment(argument, source)
-    }
-
-    fn is_rule_tester_module(module: &str) -> bool {
-        module == "eslint"
-            || module.ends_with("/rule-tester")
-            || module.ends_with("/rule-tester/rule-tester")
-    }
-
-    fn add_destructured_rule_tester_bindings(
-        pattern: tree_sitter::Node<'_>,
-        source: &str,
-        bindings: &mut HashSet<String>,
-    ) {
-        if pattern.kind() != "object_pattern" {
-            return;
-        }
-        let mut cursor = pattern.walk();
-        for child in pattern.named_children(&mut cursor) {
-            if child.kind() == "shorthand_property_identifier_pattern"
-                && child.utf8_text(source.as_bytes()).ok() == Some("RuleTester")
-            {
-                bindings.insert("RuleTester".to_string());
-            } else if child.kind() == "pair_pattern"
-                && child
-                    .child_by_field_name("key")
-                    .and_then(|key| key.utf8_text(source.as_bytes()).ok())
-                    == Some("RuleTester")
-                && let Some(value) = child
-                    .child_by_field_name("value")
-                    .and_then(|value| identifier_text(value, source))
-            {
-                bindings.insert(value.to_string());
-            }
-        }
-    }
-
-    let mut nodes = Vec::new();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-        nodes.push(node);
-    }
-
-    let mut rule_tester_bindings = HashSet::default();
-    for node in &nodes {
-        if node.kind() == "variable_declarator" {
-            let Some(name) = node.child_by_field_name("name") else {
-                continue;
-            };
-            let Some(value) = node.child_by_field_name("value") else {
-                continue;
-            };
-            let is_rule_tester_value = require_module(value, source)
-                .is_some_and(is_rule_tester_module)
-                || (value.kind() == "member_expression"
-                    && value
-                        .child_by_field_name("property")
-                        .and_then(|property| property.utf8_text(source.as_bytes()).ok())
-                        == Some("RuleTester")
-                    && value
-                        .child_by_field_name("object")
-                        .and_then(|object| require_module(object, source))
-                        .is_some_and(is_rule_tester_module));
-            if is_rule_tester_value {
-                if identifier_text(name, source) == Some("RuleTester") {
-                    rule_tester_bindings.insert("RuleTester".to_string());
-                }
-                add_destructured_rule_tester_bindings(name, source, &mut rule_tester_bindings);
-            }
-        }
-
-        if node.kind() != "import_statement" {
-            continue;
-        }
-        let Some(module) = node
-            .child_by_field_name("source")
-            .and_then(|source_node| string_fragment(source_node, source))
-        else {
-            continue;
-        };
-        if !is_rule_tester_module(module) {
-            continue;
-        }
-        let import_clause = node
-            .named_children(&mut node.walk())
-            .find(|child| child.kind() == "import_clause");
-        if let Some(import_clause) = import_clause {
-            let mut clause_cursor = import_clause.walk();
-            for child in import_clause.named_children(&mut clause_cursor) {
-                if child.kind() == "identifier"
-                    && child.utf8_text(source.as_bytes()).ok() == Some("RuleTester")
-                {
-                    rule_tester_bindings.insert("RuleTester".to_string());
-                }
-            }
-        }
-        let mut import_stack = vec![*node];
-        while let Some(import_node) = import_stack.pop() {
-            let mut cursor = import_node.walk();
-            import_stack.extend(import_node.named_children(&mut cursor));
-            if import_node.kind() != "import_specifier" {
-                continue;
-            }
-            let Some(imported) = import_node
-                .child_by_field_name("name")
-                .and_then(|name| identifier_text(name, source))
-            else {
-                continue;
-            };
-            if imported != "RuleTester" {
-                continue;
-            }
-            let local = import_node
-                .child_by_field_name("alias")
-                .and_then(|alias| identifier_text(alias, source))
-                .unwrap_or(imported);
-            rule_tester_bindings.insert(local.to_string());
-        }
-    }
-
-    if rule_tester_bindings.is_empty() {
-        return false;
-    }
-
-    let tester_bindings: HashSet<String> = nodes
-        .iter()
-        .filter_map(|node| {
-            if node.kind() != "variable_declarator" {
-                return None;
-            }
-            let name = node.child_by_field_name("name")?;
-            let value = node.child_by_field_name("value")?;
-            let constructor = value
-                .kind()
-                .eq("new_expression")
-                .then(|| value.child_by_field_name("constructor"))
-                .flatten()?;
-            let constructor_name = identifier_text(constructor, source)?;
-            let binding_name = identifier_text(name, source)?;
-            rule_tester_bindings
-                .contains(constructor_name)
-                .then(|| binding_name.to_string())
-        })
-        .collect();
-
-    if tester_bindings.is_empty() {
-        return false;
-    }
-
-    nodes.iter().any(|node| {
-        if node.kind() != "call_expression" {
-            return false;
-        }
-        let Some(function) = node.child_by_field_name("function") else {
-            return false;
-        };
-        if function.kind() != "member_expression" {
-            return false;
-        }
-        let Some(object) = function.child_by_field_name("object") else {
-            return false;
-        };
-        let Some(property) = function.child_by_field_name("property") else {
-            return false;
-        };
-        property_text(property, source) == Some("run")
-            && tester_bindings.contains(identifier_text(object, source).unwrap_or_default())
-    })
-}
-
 fn has_strong_test_root(file: &ProjectFile) -> bool {
     let rel = brokk_bifrost_core::path_utils::rel_path_string(file);
     Path::new(&rel).components().any(|component| {
@@ -615,12 +315,11 @@ pub(crate) fn hydrate_contains_tests(stored: bool, file: &ProjectFile) -> bool {
 
 pub(crate) fn contains_tests(file: &ProjectFile, source: &str, tree: &tree_sitter::Tree) -> bool {
     path_contains_tests(file)
-        || tree_contains_test_dsl_calls(tree, source)
-        || rule_tester_suite_contains_tests(tree, source)
+        || brokk_bifrost_js_ts::test_detection::js_ts_tree_contains_tests(tree.root_node(), source)
 }
 
 pub(crate) fn synthesize_hydrated_module(file: &ProjectFile, source: &str, state: &mut FileState) {
-    if state.imports.is_empty() {
+    if !brokk_bifrost_js_ts::model::module_has_imports(state.imports.len()) {
         return;
     }
     let module = module_code_unit(file);
@@ -639,7 +338,7 @@ pub(crate) fn synthesize_summary_module(
     has_structured_imports: bool,
     projection: &mut SummaryFileProjection,
 ) {
-    if !has_structured_imports {
+    if !brokk_bifrost_js_ts::model::module_has_imports(usize::from(has_structured_imports)) {
         return;
     }
     let module = module_code_unit(file);
@@ -731,6 +430,48 @@ fn js_ts_single_segment_external_owner(
     // package, which is what `js_ts_module_identity` answers `None` for. The
     // same call folds Node's `node:` scheme away, so `node:fs` and `fs` mint one
     // owner (#2609).
+    let root = site.tree.root_node();
+    let lexical = binder.lexical_bindings()?;
+    if lexical.implicit_require_may_rebind()
+        && binder
+            .binding_records_for(owner)
+            .any(|event| brokk_bifrost_js_ts::syntax::is_import_require_event(root, event))
+    {
+        return None;
+    }
+    if binder
+        .binding_records_for(owner)
+        .any(|event| !event.is_static)
+    {
+        let ranges = lexical.binding_identifier_ranges_at(owner, site.callee_start_byte);
+        let [range] = ranges.as_slice() else {
+            return None;
+        };
+        let declaration = root.descendant_for_byte_range(range.start_byte, range.end_byte)?;
+        let mut ancestor = declaration;
+        let is_commonjs = loop {
+            if ancestor.kind() == "variable_declarator" {
+                break true;
+            }
+            if ancestor.kind() == "import_statement" {
+                break false;
+            }
+            ancestor = ancestor.parent()?;
+        };
+        if is_commonjs {
+            let use_site =
+                root.descendant_for_byte_range(site.callee_start_byte, site.callee_start_byte + 1)?;
+            if !brokk_bifrost_js_ts::syntax::exact_commonjs_binding(
+                root,
+                site.source,
+                lexical,
+                declaration,
+                use_site,
+            ) {
+                return None;
+            }
+        }
+    }
     let module = js_ts_module_identity(&binding.module_specifier)?;
     match binding.kind {
         ImportKind::Default | ImportKind::Namespace | ImportKind::CommonJsRequire => {
@@ -752,7 +493,7 @@ fn js_ts_single_segment_external_owner(
                     lexical,
                     &binder,
                 )
-                .mutation(member)
+                .mutation_at(member, site.tree.root_node(), site.callee_start_byte)
                 .is_none()
                 .then(|| module.specifier.to_owned())
         }
@@ -848,7 +589,112 @@ impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
     }
 }
 
+/// Nodes that continue an optional chain through their callee or object.
+const OPTIONAL_CHAIN_CONTINUATIONS: &[&str] = &[
+    "call_expression",
+    "member_expression",
+    "subscript_expression",
+    "instantiation_expression",
+];
+
+/// TypeScript type-only wrappers: the chain continues through them, but they
+/// do not themselves continue it.
+const TS_TYPE_WRAPPERS: &[&str] = &[
+    "non_null_expression",
+    "as_expression",
+    "satisfies_expression",
+    "type_assertion",
+];
+
+fn keeps_optional_chain_wrapper(node: tree_sitter::Node<'_>, kinds: &[&str]) -> Option<bool> {
+    use brokk_bifrost_analysis::analyzer::structural::identity::MAX_COMPARISON_TREE_NODES;
+    use semantic::syntax::{has_optional_chain_token, optional_chain_step};
+    if !OPTIONAL_CHAIN_CONTINUATIONS.contains(&node.kind()) || has_optional_chain_token(node) {
+        return Some(false);
+    }
+    // Descend through any mix of parentheses and type-only wrappers to the
+    // expression this node continues. Parentheses anywhere on that path end
+    // an optional chain inside them; type-only wrappers do not.
+    let Some(mut operand) = optional_chain_step(node) else {
+        return Some(false);
+    };
+    let mut grouped = false;
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        if steps > MAX_COMPARISON_TREE_NODES {
+            return None;
+        }
+        if TS_TYPE_WRAPPERS.contains(&operand.kind()) {
+            let Some(next) = optional_chain_step(operand) else {
+                return Some(false);
+            };
+            operand = next;
+        } else if let Some(inner) = wrapper_content(Some(operand), kinds)? {
+            grouped = true;
+            operand = inner;
+        } else {
+            break;
+        }
+    }
+    if !grouped {
+        return Some(false);
+    }
+    let mut spine = operand;
+    for _ in 0..MAX_COMPARISON_TREE_NODES {
+        if OPTIONAL_CHAIN_CONTINUATIONS.contains(&spine.kind()) {
+            if has_optional_chain_token(spine) {
+                return Some(true);
+            }
+        } else if !TS_TYPE_WRAPPERS.contains(&spine.kind()) {
+            return Some(false);
+        }
+        let Some(next) = optional_chain_step(spine) else {
+            return Some(false);
+        };
+        spine = next;
+    }
+    None
+}
+
 impl LanguageSupport for JavascriptSupport {
+    fn identity_optional_child(
+        &self,
+        parent: tree_sitter::Node<'_>,
+        children: &[(Option<&'static str>, tree_sitter::Node<'_>)],
+        index: usize,
+    ) -> bool {
+        parent.kind() == "expression_statement"
+            && !children[index].1.is_named()
+            && children[index].1.kind() == ";"
+    }
+
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &["arguments", "array", "object"]
+    }
+
+    fn identity_keeps_child_wrapper(&self, node: tree_sitter::Node<'_>) -> Option<bool> {
+        keeps_optional_chain_wrapper(node, self.identity_transparent_wrapper_kinds())
+    }
+
+    fn supports_light_adapter(&self) -> bool {
+        true
+    }
+
+    /// Node.js hands callbacks to library calls (`fs.stat(path, cb)`,
+    /// `http.createServer(handler)`) whose bodies are outside the workspace.
+    /// The lowering binds each closure's value captures at its creation.
+    fn unmodeled_callback_entry(&self) -> bool {
+        true
+    }
+
+    fn light_adapter(
+        &self,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter>>
+    {
+        Some(Box::new(crate::analyzer::javascript::JavascriptAdapter))
+    }
+
     fn prepare_call_result_use(
         &self,
         root: tree_sitter::Node<'_>,
@@ -1063,7 +909,7 @@ impl LanguageSupport for JavascriptSupport {
         _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
         file: &brokk_bifrost_core::analyzer::model::ProjectFile,
         leading: &str,
-        evidence: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryEvidence,
+        evidence: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyBoundaryEvidence,
     ) -> bool {
         let language = self.knowledge().language();
 
@@ -1090,6 +936,29 @@ impl LanguageSupport for JavascriptSupport {
             tree.root_node(),
             source,
             self.knowledge().language(),
+        )
+    }
+
+    fn definition_lexical_site<'a>(
+        &self,
+        analyzer: &'a dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+        context: &mut brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionBatchContext<'a, '_>,
+        request: &brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest,
+        source: &str,
+        tree: Option<&tree_sitter::Tree>,
+        site: brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
+    ) -> std::ops::ControlFlow<
+        brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolution,
+        brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
+    > {
+        crate::analyzer::usages::get_definition::js_ts::destructured_require_lexical_site(
+            analyzer,
+            context,
+            &request.file,
+            self.knowledge().language(),
+            source,
+            tree,
+            site,
         )
     }
 
@@ -1166,6 +1035,43 @@ impl LanguageSupport for JavascriptSupport {
 pub struct TypescriptSupport;
 
 impl LanguageSupport for TypescriptSupport {
+    fn identity_optional_child(
+        &self,
+        parent: tree_sitter::Node<'_>,
+        children: &[(Option<&'static str>, tree_sitter::Node<'_>)],
+        index: usize,
+    ) -> bool {
+        parent.kind() == "expression_statement"
+            && !children[index].1.is_named()
+            && children[index].1.kind() == ";"
+    }
+
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &["arguments", "array", "object"]
+    }
+
+    fn identity_keeps_child_wrapper(&self, node: tree_sitter::Node<'_>) -> Option<bool> {
+        keeps_optional_chain_wrapper(node, self.identity_transparent_wrapper_kinds())
+    }
+
+    fn supports_light_adapter(&self) -> bool {
+        true
+    }
+
+    /// Node.js hands callbacks to library calls (`fs.stat(path, cb)`,
+    /// `http.createServer(handler)`) whose bodies are outside the workspace.
+    /// The lowering binds each closure's value captures at its creation.
+    fn unmodeled_callback_entry(&self) -> bool {
+        true
+    }
+
+    fn light_adapter(
+        &self,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter>>
+    {
+        Some(Box::new(crate::analyzer::typescript::TypescriptAdapter))
+    }
+
     fn prepare_call_result_use(
         &self,
         root: tree_sitter::Node<'_>,
@@ -1383,7 +1289,7 @@ impl LanguageSupport for TypescriptSupport {
         _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
         file: &brokk_bifrost_core::analyzer::model::ProjectFile,
         leading: &str,
-        evidence: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryEvidence,
+        evidence: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyBoundaryEvidence,
     ) -> bool {
         let language = self.knowledge().language();
 
@@ -1414,6 +1320,29 @@ impl LanguageSupport for TypescriptSupport {
             tree.root_node(),
             source,
             self.knowledge().language(),
+        )
+    }
+
+    fn definition_lexical_site<'a>(
+        &self,
+        analyzer: &'a dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+        context: &mut brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionBatchContext<'a, '_>,
+        request: &brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest,
+        source: &str,
+        tree: Option<&tree_sitter::Tree>,
+        site: brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
+    ) -> std::ops::ControlFlow<
+        brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolution,
+        brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
+    > {
+        crate::analyzer::usages::get_definition::js_ts::destructured_require_lexical_site(
+            analyzer,
+            context,
+            &request.file,
+            self.knowledge().language(),
+            source,
+            tree,
+            site,
         )
     }
 
@@ -1509,9 +1438,22 @@ impl LanguageEdgePass for JsTsEdgePass {
     }
 
     fn edge_weights(&self, ctx: &EdgeWeightScanCtx<'_>) -> Option<LanguageEdgeWeights> {
-        let scope = AnalyzerQueryScope::new(ctx.analyzer);
-        build_jsts_scoped_usage_edges(ctx.analyzer, scope.token(), ctx.scoped_nodes, ctx.keep_file)
-            .map(LanguageEdgeWeights::Scoped)
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(ctx.analyzer);
+        let edges = build_jsts_scoped_usage_edges(
+            ctx.analyzer,
+            scope.token(),
+            ctx.scoped_nodes,
+            ctx.keep_file,
+        );
+        if scope.captured_read_incompleteness_count() != 0 {
+            return Some(LanguageEdgeWeights::Unavailable(
+                brokk_bifrost_analysis::analyzer::languages::LanguageEdgeFailure {
+                    reason: "JS/TS graph evidence unavailable",
+                    files: Vec::new(),
+                },
+            ));
+        }
+        edges.map(LanguageEdgeWeights::Scoped)
     }
 }
 
@@ -1560,9 +1502,12 @@ impl DeadCodeBulkProof for JsTsDeadCodeBulk {
             .map(|unit| UsageNodeKey::from_unit(&unit))
             .collect();
         nodes.extend(candidates.iter().map(UsageNodeKey::from_unit));
-        let scope = AnalyzerQueryScope::new(analyzer);
-        build_jsts_scoped_usage_edges(analyzer, scope.token(), &nodes, |_| true)
-            .map(DeadCodeBulkEdges::Scoped)
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+        let edges = build_jsts_scoped_usage_edges(analyzer, scope.token(), &nodes, |_| true);
+        if scope.captured_read_incompleteness_count() != 0 {
+            return None;
+        }
+        edges.map(DeadCodeBulkEdges::Scoped)
     }
 }
 
@@ -1636,6 +1581,58 @@ mod tests {
     use crate::analyzer::js_ts::*;
     use tree_sitter::Tree;
 
+    #[test]
+    #[hardwon("#17729: a later export removed the earlier external owner")]
+    fn top_level_export_preserves_prior_external_owner() {
+        use brokk_bifrost_analysis::analyzer::languages::{
+            ExternalCalleeFileEvidence, ExternalCalleeSite,
+        };
+        for (source, expected) in [
+            (
+                "const cp = require('child_process'); cp.execSync(); module.exports = cp;",
+                Some("child_process"),
+            ),
+            (
+                "const cp = require('child_process'); module.exports = cp; cp.execSync();",
+                None,
+            ),
+            (
+                "const cp = require('child_process'); (cp.execSync(), module.exports = cp);",
+                None,
+            ),
+            (
+                "const cp = require('child_process'); while(x) cp.execSync(); module.exports = cp;",
+                None,
+            ),
+            (
+                "const cp = require('child_process'); function f(){cp.execSync()} module.exports = cp;",
+                None,
+            ),
+            (
+                "const cp = require('child_process'); cp.execSync(); function f(){patch(cp)}",
+                None,
+            ),
+            (
+                "const cp = require('child_process'); cp.execSync(); export {cp};",
+                None,
+            ),
+        ] {
+            let tree = parse_javascript(source);
+            let evidence = ExternalCalleeFileEvidence::default();
+            let site = ExternalCalleeSite {
+                source,
+                tree: &tree,
+                callee_start_byte: source.find("cp.execSync").unwrap(),
+                file_evidence: &evidence,
+            };
+            assert_eq!(
+                js_ts_single_segment_external_owner("cp", "execSync", &site).as_deref(),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
     fn parse_javascript(source: &str) -> Tree {
         brokk_bifrost_js_ts::test_support::parse_javascript(source)
     }
@@ -1688,49 +1685,59 @@ const ruleTester = new RuleTester({});
 ruleTester.run("rule", rule, {});
 "#;
         let import_tree = parse_typescript(import_source);
-        assert!(rule_tester_suite_contains_tests(
-            &import_tree,
-            import_source
-        ));
+        assert!(
+            brokk_bifrost_js_ts::test_detection::js_ts_tree_contains_tests(
+                import_tree.root_node(),
+                import_source
+            )
+        );
         let destructured_source = r#"const { RuleTester } = require("eslint");
 const ruleTester = new RuleTester({});
 ruleTester.run("rule", rule, {});
 "#;
         let destructured_tree = parse_javascript(destructured_source);
-        assert!(rule_tester_suite_contains_tests(
-            &destructured_tree,
-            destructured_source
-        ));
+        assert!(
+            brokk_bifrost_js_ts::test_detection::js_ts_tree_contains_tests(
+                destructured_tree.root_node(),
+                destructured_source
+            )
+        );
 
         let member_source = r#"const RuleTester = require("eslint").RuleTester;
 const ruleTester = new RuleTester({});
 ruleTester.run("rule", rule, {});
 "#;
         let member_tree = parse_javascript(member_source);
-        assert!(rule_tester_suite_contains_tests(
-            &member_tree,
-            member_source
-        ));
+        assert!(
+            brokk_bifrost_js_ts::test_detection::js_ts_tree_contains_tests(
+                member_tree.root_node(),
+                member_source
+            )
+        );
 
         let aliased_source = r#"const { RuleTester: RT } = require("eslint");
 const tester = new RT({});
 tester.run("rule", rule, {});
 "#;
         let aliased_tree = parse_javascript(aliased_source);
-        assert!(rule_tester_suite_contains_tests(
-            &aliased_tree,
-            aliased_source
-        ));
+        assert!(
+            brokk_bifrost_js_ts::test_detection::js_ts_tree_contains_tests(
+                aliased_tree.root_node(),
+                aliased_source
+            )
+        );
 
         let default_source = r#"import RuleTester from "eslint";
 const tester = new RuleTester({});
 tester.run("rule", rule, {});
 "#;
         let default_tree = parse_typescript(default_source);
-        assert!(rule_tester_suite_contains_tests(
-            &default_tree,
-            default_source
-        ));
+        assert!(
+            brokk_bifrost_js_ts::test_detection::js_ts_tree_contains_tests(
+                default_tree.root_node(),
+                default_source
+            )
+        );
     }
     #[test]
     #[hardwon("162329a7af0f: unrelated bindings and source text must not create a test scope")]
@@ -1779,7 +1786,13 @@ ruleTester.run("rule", rule, {});
 
         for source in cases {
             let tree = parse_javascript(source);
-            assert!(!rule_tester_suite_contains_tests(&tree, source), "{source}");
+            assert!(
+                !brokk_bifrost_js_ts::test_detection::js_ts_tree_contains_tests(
+                    tree.root_node(),
+                    source
+                ),
+                "{source}"
+            );
         }
     }
     #[test]
@@ -1793,10 +1806,21 @@ ruleTester.run("rule", rule, {});
             r#"it.only("case", async () => {});"#,
             r#"test.each(cases)("case", () => {});"#,
             r#"suite("suite", () => {});"#,
+            r#"test("case", () => {}, 1000);"#,
+            r#"test(caseName, () => {}, TIMEOUT_MS);"#,
+            // AVA passes macro arguments after the implementation.
+            r#"test("case", (t, input, expected) => {}, input, expected);"#,
+            r#"test.concurrent.only("case", function* () {});"#,
         ];
         for source in positive_sources {
             let tree = parse_javascript(source);
-            assert!(tree_contains_test_dsl_calls(&tree, source), "{source}");
+            assert!(
+                brokk_bifrost_js_ts::test_detection::js_ts_tree_contains_tests(
+                    tree.root_node(),
+                    source
+                ),
+                "{source}"
+            );
         }
 
         let near_miss_sources = [
@@ -1809,10 +1833,23 @@ ruleTester.run("rule", rule, {});
             // A same-named helper without a test callback is not a DSL
             // declaration.
             r#"test("ordinary helper");"#,
+            // A member subtest is analyzed inside test files but is not file
+            // evidence: production APIs such as Yup's `schema.test` share it.
+            r#"object.test("case", () => {});"#,
+            r#"pattern.test(text);"#,
+            // A function in a non-final slot is a helper argument, not a test body.
+            r#"test(predicate => predicate.ready, record);"#,
+            r#"test.custom.only("case", () => {});"#,
         ];
         for source in near_miss_sources {
             let tree = parse_javascript(source);
-            assert!(!tree_contains_test_dsl_calls(&tree, source), "{source}");
+            assert!(
+                !brokk_bifrost_js_ts::test_detection::js_ts_tree_contains_tests(
+                    tree.root_node(),
+                    source
+                ),
+                "{source}"
+            );
         }
     }
 

@@ -1,0 +1,2 @@
+# #18809: retire Scala import graphs built before canonical file-edge resolution
+18809-scala-file-edge-route

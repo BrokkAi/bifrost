@@ -8,6 +8,7 @@
 //! the shared durable dependency/query contract. Nothing is retained on an
 //! analyzer, and queries must consume persisted rows rather than call acquisition.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use brokk_bifrost_rust::cargo_config::{
@@ -17,7 +18,8 @@ use brokk_bifrost_rust::cargo_config::{
 use brokk_bifrost_rust::cargo_manifest::RustCargoManifestDocument;
 use brokk_bifrost_rust::cargo_routes::{
     RustCargoDependencyKind, cargo_dependency_directory_with, cargo_dependency_tables_with_kind,
-    cargo_dependency_value, cargo_package_string, cargo_workspace_manifest_directory,
+    cargo_dependency_value, cargo_package_edition, cargo_package_string, cargo_selected_path,
+    cargo_selected_workspace_directory,
 };
 use semver::{Version, VersionReq};
 use toml_edit::ImDocument;
@@ -46,6 +48,9 @@ use crate::analyzer::semantic_model::{
     DependencyProvenance, ResolvedDependency, SemanticModelActivationEvidence,
 };
 use brokk_bifrost_analysis::analyzer::dependency_support::{
+    PackageVersionActivation, workspace_version_activations,
+};
+use brokk_bifrost_analysis::analyzer::dependency_support::{
     dependency_diagnostic as diagnostic, dependency_provenance_entry as entry,
     recorded_reads_diagnostic, select_dependency_input_snapshots,
 };
@@ -72,8 +77,6 @@ use brokk_bifrost_core::hash::HashMap;
 
 use brokk_bifrost_core::hash::HashSet;
 
-use brokk_bifrost_core::path_normalization::NormalizePath;
-
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// Acquire selected disk/overlay snapshots without invoking any Cargo tool.
@@ -95,6 +98,48 @@ fn acquire_cargo_discovery_rows(
 pub(super) fn acquire_cargo_discovery_rows_with_configuration(
     project: &dyn Project,
     limits: &DependencyPackLimits,
+    cancellation: Option<&CancellationToken>,
+    recorded: Option<&RustCargoConfiguration>,
+) -> (
+    DependencyDiscoveryOutcome,
+    usize,
+    Vec<(ProjectFile, ProjectSourceSnapshot)>,
+    RustCargoConfiguration,
+) {
+    acquire_cargo_rows_with_projection_limits(project, limits, limits, cancellation, recorded)
+}
+
+// Activation must see the complete candidate inventory, independently of the
+// artifact preparation budget and the file-evidence row budget. The input
+// selection and configuration retain the caller's original limits.
+pub(super) fn acquire_cargo_activation_rows_with_configuration(
+    project: &dyn Project,
+    limits: &DependencyPackLimits,
+    cancellation: Option<&CancellationToken>,
+    recorded: Option<&RustCargoConfiguration>,
+) -> (
+    DependencyDiscoveryOutcome,
+    usize,
+    Vec<(ProjectFile, ProjectSourceSnapshot)>,
+    RustCargoConfiguration,
+) {
+    let projection_limits = DependencyPackLimits {
+        max_dependencies: limits.max_activation_inventory_rows,
+        ..*limits
+    };
+    acquire_cargo_rows_with_projection_limits(
+        project,
+        limits,
+        &projection_limits,
+        cancellation,
+        recorded,
+    )
+}
+
+fn acquire_cargo_rows_with_projection_limits(
+    project: &dyn Project,
+    limits: &DependencyPackLimits,
+    projection_limits: &DependencyPackLimits,
     cancellation: Option<&CancellationToken>,
     recorded: Option<&RustCargoConfiguration>,
 ) -> (
@@ -137,9 +182,10 @@ pub(super) fn acquire_cargo_discovery_rows_with_configuration(
     }
     let mut outcome = cargo_file_discovery_rows_with_configuration(
         project.root(),
+        project.root(),
         &selected,
         &configuration,
-        limits,
+        projection_limits,
         cancellation,
     );
     for entry in outcome.diagnostics.drain(..) {
@@ -230,6 +276,7 @@ fn cargo_file_discovery_rows(
     let configuration = selected_cargo_configuration(selected).with_acquisition_complete(true);
     cargo_file_discovery_rows_with_configuration(
         root,
+        root,
         selected,
         &configuration,
         limits,
@@ -238,6 +285,7 @@ fn cargo_file_discovery_rows(
 }
 
 fn cargo_file_discovery_rows_with_configuration(
+    snapshot_root: &Path,
     root: &Path,
     selected: &[(ProjectFile, ProjectSourceSnapshot)],
     configuration: &RustCargoConfiguration,
@@ -261,6 +309,9 @@ fn cargo_file_discovery_rows_with_configuration(
     let mut sources = HashMap::default();
     let mut documents = HashMap::default();
     let mut locks = HashMap::default();
+    let mut rejected_documents = Vec::new();
+    let mut needs_workspace_scan = false;
+    let mut invalid_workspace_roots = BTreeSet::new();
     let mut rows = Vec::new();
     let mut retained_bytes = 0_u64;
     let mut total_bytes = 0_u64;
@@ -293,7 +344,7 @@ fn cargo_file_discovery_rows_with_configuration(
             ));
             break;
         }
-        if file.root() != root
+        if file.root() != snapshot_root
             || !file.rel_path().is_relative()
             || file
                 .rel_path()
@@ -352,21 +403,49 @@ fn cargo_file_discovery_rows_with_configuration(
             .to_path_buf();
         match file.rel_path().file_name().and_then(|name| name.to_str()) {
             Some("Cargo.toml") => match RustCargoManifestDocument::from_source(snapshot.source()) {
-                Ok(manifest) => match validate_manifest(&manifest) {
-                    Ok(()) => {
-                        manifests.insert(directory, manifest);
+                Ok(manifest) => {
+                    let invalid_workspace_dependencies = manifest
+                        .get("workspace")
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|workspace| workspace.contains_key("dependencies"))
+                        && manifest.validate_workspace_dependencies().is_err();
+                    if invalid_workspace_dependencies {
+                        invalid_workspace_roots.insert(file.rel_path().to_path_buf());
                     }
-                    Err(error) => diagnostics.push(diagnostic(
-                        "rust.manifest.invalid_shape",
+                    needs_workspace_scan |= invalid_workspace_dependencies
+                        || manifest
+                            .get("workspace")
+                            .and_then(|workspace| workspace.get("exclude"))
+                            .is_some()
+                        || cargo_dependency_tables_with_kind(&manifest)
+                            .into_iter()
+                            .any(|(_, _, table)| {
+                                table.values().any(|value| {
+                                    value.get("workspace").and_then(toml::Value::as_bool)
+                                        == Some(true)
+                                })
+                            });
+                    match validate_manifest(&manifest) {
+                        Ok(()) => {
+                            manifests.insert(directory, manifest);
+                        }
+                        Err(error) => {
+                            rejected_documents.push((file.rel_path().to_path_buf(), manifest));
+                            diagnostics.push(diagnostic(
+                                "rust.manifest.invalid_shape",
+                                Some(file.rel_path()),
+                                error,
+                            ));
+                        }
+                    }
+                }
+                Err(error) => {
+                    diagnostics.push(diagnostic(
+                        "rust.manifest.invalid_toml",
                         Some(file.rel_path()),
                         error,
-                    )),
-                },
-                Err(error) => diagnostics.push(diagnostic(
-                    "rust.manifest.invalid_toml",
-                    Some(file.rel_path()),
-                    error,
-                )),
+                    ));
+                }
             },
             Some("Cargo.lock") => match decode_cargo_lockfile(snapshot.source(), file.rel_path()) {
                 Ok(lock) => {
@@ -384,6 +463,64 @@ fn cargo_file_discovery_rows_with_configuration(
             "no readable selected Cargo manifest; absence of dependencies is unverified",
         ));
     }
+    let mut check_cancellation = || {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            Err("Cargo evidence acquisition cancelled".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    let mut failure_view_unavailable = false;
+    let (selected_workspace, failures) = if needs_workspace_scan && !cancelled {
+        let prepared = (|| {
+            use brokk_bifrost_rust::selected_context::{
+                RustSelectedManifestMount, RustTargetConfigurationWorkspace,
+            };
+            let mut mounts = Vec::new();
+            let mount_documents = manifests
+                .iter()
+                .map(|(directory, manifest)| (directory.join("Cargo.toml"), manifest.clone()))
+                .chain(rejected_documents);
+            for (path, document) in mount_documents {
+                check_cancellation()?;
+                if let Ok(mount) = RustSelectedManifestMount::from_document(path, document) {
+                    mounts.push(mount);
+                }
+            }
+            check_cancellation()?;
+            let workspace = if root.is_absolute() {
+                RustTargetConfigurationWorkspace::new_with_project_root_and_check(
+                    mounts,
+                    root,
+                    &mut check_cancellation,
+                )?
+            } else {
+                RustTargetConfigurationWorkspace::new_with_check(mounts, &mut check_cancellation)?
+            };
+            let failures = workspace.workspace_failures(
+                configuration,
+                &invalid_workspace_roots,
+                &mut check_cancellation,
+            )?;
+            Ok::<_, String>((workspace, failures))
+        })();
+        match prepared {
+            Ok((workspace, failures)) => (Some(workspace), Some(failures)),
+            Err(error) => {
+                cancelled |= cancellation.is_some_and(CancellationToken::is_cancelled);
+                failure_view_unavailable = true;
+                diagnostics.push(diagnostic(
+                    "rust.workspace.unresolved_failure_view",
+                    None,
+                    error,
+                ));
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let mut invocation_failures = HashMap::default();
     let mut directories = manifests.keys().collect::<Vec<_>>();
     directories.sort();
     for directory in directories {
@@ -393,6 +530,17 @@ fn cargo_file_discovery_rows_with_configuration(
         }
         let manifest = &manifests[directory];
         let path = directory.join("Cargo.toml");
+        let failed_owner = failure_view_unavailable
+            || failures
+                .as_ref()
+                .is_some_and(|failures| failures.affects_manifest(&path));
+        if failed_owner {
+            diagnostics.push(diagnostic(
+                "rust.workspace.invalid",
+                Some(&path),
+                "Cargo workspace validation failed; dependency authority is incomplete",
+            ));
+        }
         let snapshot = sources[&path];
         let spans = &documents[&path];
         validate_members(directory, manifest, &manifests, &mut diagnostics);
@@ -401,7 +549,51 @@ fn cargo_file_discovery_rows_with_configuration(
         if manifest.package_name().is_none() {
             continue;
         }
-        let workspace = cargo_workspace_manifest_directory(root, directory, manifest, &manifests);
+        let workspace = match (&selected_workspace, &failures) {
+            (Some(selected), Some(failures)) => selected.invocation_owner(&path, failures),
+            _ => cargo_selected_workspace_directory(root, directory, manifest, &manifests),
+        };
+        if workspace.is_none() {
+            diagnostics.push(diagnostic(
+                "rust.workspace.unresolved_ownership",
+                Some(&path),
+                "Cargo workspace ownership is not established for this package",
+            ));
+        }
+        let invocation_failure = workspace.as_deref().and_then(|workspace_root| {
+            match (&selected_workspace, &failures) {
+                (Some(selected), Some(failures)) => invocation_failures
+                    .entry(workspace_root.to_path_buf())
+                    .or_insert_with(|| {
+                        use brokk_bifrost_rust::selected_context::ReachingClosureFailure;
+                        selected
+                            .validate_invocation(
+                                workspace_root,
+                                configuration,
+                                failures,
+                                &mut |_| false,
+                                &mut check_cancellation,
+                            )
+                            .err()
+                            .and_then(|error| match error {
+                                ReachingClosureFailure::InvalidWorkspace(message) => {
+                                    Some(("rust.workspace.invalid_invocation", message))
+                                }
+                                ReachingClosureFailure::WorkspaceUncertain(message) => {
+                                    Some(("rust.workspace.unresolved_invocation", message))
+                                }
+                                ReachingClosureFailure::Transient(_)
+                                | ReachingClosureFailure::Deterministic(_) => None,
+                            })
+                    })
+                    .clone(),
+                _ => None,
+            }
+        });
+        if let Some((code, message)) = &invocation_failure {
+            diagnostics.push(diagnostic(code, Some(&path), message.clone()));
+        }
+        let failed_workspace = failed_owner || invocation_failure.is_some();
         let membership = workspace.as_deref().is_some_and(|workspace| {
             workspace == directory || explicit_member(root, workspace, directory, &manifests)
         });
@@ -416,7 +608,10 @@ fn cargo_file_discovery_rows_with_configuration(
                     diagnostics.push(recorded_reads_diagnostic(
                         "limit.dependencies",
                         Some(&path),
-                        "Cargo evidence row limit exceeded",
+                        format!(
+                            "Cargo evidence row limit {} exceeded",
+                            limits.max_dependencies
+                        ),
                     ));
                     break;
                 }
@@ -425,10 +620,11 @@ fn cargo_file_discovery_rows_with_configuration(
                     break;
                 }
                 let inherited = raw.get("workspace").and_then(toml::Value::as_bool) == Some(true);
-                let effective = if inherited && !membership {
+                let effective = if inherited && (!membership || failed_owner) {
                     None
                 } else {
                     cargo_dependency_value(root, directory, manifest, alias, raw, &manifests)
+                        .filter(|(_, base)| !inherited || workspace.as_ref() == Some(base))
                 };
                 let mut provenance = vec![
                     entry("evidence.kind", "declared"),
@@ -514,7 +710,31 @@ fn cargo_file_discovery_rows_with_configuration(
                         ));
                     }
                 }
-                provenance.push(entry("cargo.source_base", display(base)));
+                let path_base_unknown =
+                    brokk_bifrost_rust::cargo_routes::cargo_dependency_path_base_unknown(value);
+                if path_base_unknown {
+                    diagnostics.push(diagnostic(
+                        "rust.manifest.unresolved_path",
+                        Some(&path),
+                        format!("{alias}: Cargo dependency path base is not established"),
+                    ));
+                } else {
+                    provenance.push(entry("cargo.source_base", display(base)));
+                }
+                if !path_base_unknown
+                    && value
+                        .get("path")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|path| {
+                            cargo_selected_path(root, base, Path::new(path)).is_none()
+                        })
+                {
+                    diagnostics.push(diagnostic(
+                        "rust.manifest.unresolved_path",
+                        Some(&path),
+                        format!("{alias}: dependency path is outside the selected project or cannot be represented"),
+                    ));
+                }
                 let package = value
                     .get("package")
                     .and_then(toml::Value::as_str)
@@ -554,13 +774,20 @@ fn cargo_file_discovery_rows_with_configuration(
                     .and_then(toml::Value::as_bool)
                     .unwrap_or(false);
                 provenance.push(entry("cargo.optional", optional));
-                let default_features = value
-                    .get("default-features")
-                    .or_else(|| value.get("default_features"))
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(true);
-                // In inherited declarations member false cannot disable an
-                // inherited true. Retain both authored settings as evidence.
+                let default_features = if inherited && effective.is_some() {
+                    let edition = cargo_package_edition(root, directory, manifest, &manifests)
+                        .expect("validated inherited dependency has a known edition");
+                    brokk_bifrost_rust::cargo_manifest::inherited_dependency_default_features(
+                        value, raw, &edition,
+                    )
+                } else {
+                    value
+                        .get("default-features")
+                        .or_else(|| value.get("default_features"))
+                        .and_then(toml::Value::as_bool)
+                        .unwrap_or(true)
+                };
+                // Retain both the effective value and the member's authored setting.
                 provenance.push(entry("cargo.default_features", default_features));
                 if let Some(setting) = raw
                     .get("default-features")
@@ -619,6 +846,10 @@ fn cargo_file_discovery_rows_with_configuration(
                     },
                     declared_by: Some(owner.id()),
                 };
+                if failed_workspace {
+                    row.provenance
+                        .push(entry("cargo.workspace_incomplete", "true"));
+                }
                 if inherited && effective.is_none() {
                     // The alias is known, but the inherited package identity
                     // is not. Do not turn the alias into a package identity.
@@ -637,8 +868,10 @@ fn cargo_file_discovery_rows_with_configuration(
                         .as_ref()
                         .ok()
                         .and_then(|value| value.as_ref()),
-                    effective.is_some() && version_requirement.is_ok(),
-                    workspace.as_deref().filter(|_| membership),
+                    !failed_workspace && effective.is_some() && version_requirement.is_ok(),
+                    workspace
+                        .as_deref()
+                        .filter(|_| membership && !failed_workspace),
                     &manifests,
                     &locks,
                     configuration,
@@ -690,7 +923,10 @@ fn cargo_file_discovery_rows_with_configuration(
                 diagnostics.push(recorded_reads_diagnostic(
                     "limit.dependencies",
                     Some(&path),
-                    "Cargo evidence row limit exceeded",
+                    format!(
+                        "Cargo evidence row limit {} exceeded",
+                        limits.max_dependencies
+                    ),
                 ));
                 break;
             }
@@ -818,6 +1054,7 @@ fn lock_identity(path: &Path, package: &CargoLockPackage) -> String {
 }
 fn activation(package: &str, version: Option<Version>) -> SemanticModelActivationEvidence {
     SemanticModelActivationEvidence {
+        authored_block: None,
         language: "rust".to_owned(),
         ecosystem: "cargo".to_owned(),
         package: Some(CatalogCoordinate {
@@ -918,7 +1155,10 @@ fn push_row(
         diagnostics.push(recorded_reads_diagnostic(
             "limit.dependencies",
             Some(path),
-            "Cargo evidence row limit exceeded",
+            format!(
+                "Cargo evidence row limit {} exceeded",
+                limits.max_dependencies
+            ),
         ));
         false
     } else {
@@ -1053,32 +1293,17 @@ fn validate_manifest(manifest: &RustCargoManifestDocument) -> Result<(), String>
             return Err("package.workspace must be a string".to_owned());
         }
     }
-    if let Some(workspace) = manifest.get("workspace") {
-        if let Some(dependencies) = workspace
-            .get("dependencies")
-            .and_then(toml::Value::as_table)
-        {
-            for (alias, dependency) in dependencies {
-                if dependency.get("optional").and_then(toml::Value::as_bool) == Some(true)
-                    || dependency.get("workspace").is_some()
-                {
-                    return Err(format!(
-                        "workspace dependency {alias} cannot be optional or inherit workspace"
-                    ));
-                }
-            }
-        }
-        if let Some(version) = workspace
-            .get("package")
-            .and_then(|package| package.get("version"))
-        {
-            Version::parse(
-                version
-                    .as_str()
-                    .ok_or("workspace.package.version must be a string")?,
-            )
-            .map_err(|error| format!("invalid workspace package version: {error}"))?;
-        }
+    if let Some(version) = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("package"))
+        .and_then(|package| package.get("version"))
+    {
+        Version::parse(
+            version
+                .as_str()
+                .ok_or("workspace.package.version must be a string")?,
+        )
+        .map_err(|error| format!("invalid workspace package version: {error}"))?;
     }
     let mut containers = Vec::new();
     for (target, container) in manifest
@@ -1092,7 +1317,7 @@ fn validate_manifest(manifest: &RustCargoManifestDocument) -> Result<(), String>
         }
         containers.push(Some(container));
     }
-    containers.push(manifest.get("workspace"));
+    manifest.validate_workspace_dependencies()?;
     for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
         let all = std::iter::once(manifest.get(table)).chain(
             containers
@@ -1168,9 +1393,11 @@ fn explicit_member(
             .and_then(|package| package.get("workspace"))
             .and_then(toml::Value::as_str)
             .is_some_and(|path| {
-                root.join(candidate).join(path).normalize() == root.join(workspace).normalize()
+                cargo_selected_path(root, candidate, Path::new(path)).as_deref() == Some(workspace)
             });
-        if !matches("exclude", candidate)
+        if cargo_selected_workspace_directory(root, candidate, manifest, manifests).as_deref()
+            == Some(workspace)
+            && !matches("exclude", candidate)
             && (candidate == workspace || matches("members", candidate) || explicit_workspace)
         {
             known.insert(candidate.clone());
@@ -1190,19 +1417,25 @@ fn explicit_member(
                 else {
                     continue;
                 };
+                if brokk_bifrost_rust::cargo_routes::cargo_dependency_path_base_unknown(value) {
+                    continue;
+                }
                 let Some(path) = value.get("path").and_then(toml::Value::as_str) else {
                     continue;
                 };
-                let absolute = root.join(base).join(path).normalize();
-                let Ok(candidate) = absolute.strip_prefix(root.to_path_buf().normalize()) else {
+                let Some(candidate) = cargo_selected_path(root, &base, Path::new(path)) else {
                     continue;
                 };
                 if candidate.starts_with(workspace)
-                    && manifests.contains_key(candidate)
-                    && !matches("exclude", candidate)
-                    && known.insert(candidate.to_path_buf())
+                    && manifests.get(&candidate).is_some_and(|manifest| {
+                        cargo_selected_workspace_directory(root, &candidate, manifest, manifests)
+                            .as_deref()
+                            == Some(workspace)
+                    })
+                    && !matches("exclude", &candidate)
+                    && known.insert(candidate.clone())
                 {
-                    pending.push(candidate.to_path_buf());
+                    pending.push(candidate);
                 }
             }
         }
@@ -1257,6 +1490,616 @@ fn lock_reference_matches(
         && source.is_none_or(|source| Some(source) == package.source.as_deref()))
 }
 
+/// Match an owner's recorded dependency edges against one locked package.
+/// Both file evidence and the selected certificate use this exact test.
+fn owner_references_lock_package<'a>(
+    references: impl Iterator<Item = &'a String>,
+    package: &CargoLockPackage,
+    check: &mut impl FnMut() -> Result<(), String>,
+) -> Result<(Option<&'a str>, bool), String> {
+    let mut first = None;
+    let mut duplicate = false;
+    for reference in references {
+        check()?;
+        if lock_reference_matches(reference, package).map_err(str::to_string)? {
+            if first.is_some() {
+                duplicate = true;
+            } else {
+                first = Some(reference.as_str());
+            }
+        }
+    }
+    Ok((first, duplicate))
+}
+
+/// The same local owner identity used by file evidence and selected lock
+/// proofs. Multiple selected manifests with the same coordinate cannot be
+/// distinguished by Cargo.lock's source-less package entry.
+fn unique_local_lock_owner<'a>(
+    candidates: impl Iterator<Item = &'a CargoLockPackage>,
+    name: Option<&str>,
+    version: Option<&str>,
+    manifest_identity_unique: bool,
+) -> Option<&'a CargoLockPackage> {
+    let mut owners = candidates.filter(|locked| {
+        Some(locked.name.as_str()) == name
+            && Some(locked.version.as_str()) == version
+            && locked.source.is_none()
+    });
+    let owner = owners.next()?;
+    (manifest_identity_unique && owners.next().is_none()).then_some(owner)
+}
+
+struct SelectedCargoLock {
+    oid: git2::Oid,
+    lock: Option<CargoLockfile>,
+    by_name: HashMap<String, Vec<usize>>,
+    edges_by_name: Vec<HashMap<String, Vec<usize>>>,
+}
+
+/// Parsed by the same lock reader as file evidence and owned by one selected
+/// read fence. Indexing once avoids a lockfile scan for each unit/dependency.
+pub(super) struct SelectedCargoLockCatalog {
+    locks: HashMap<PathBuf, SelectedCargoLock>,
+    manifest_identities: HashMap<(String, String), usize>,
+    #[cfg(test)]
+    workspace_manifests: HashMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl SelectedCargoLockCatalog {
+    /// Measurement-only registry edge, independently checked against the
+    /// selected declaration and the decoded owner's lock references.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn external_package(
+        &self,
+        workspace: &brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace,
+        declaration: &DependencyEvidence,
+        locked: &DependencyEvidence,
+        source_kind: brokk_bifrost_rust::cargo_lock_identity::CargoLockSourceKind,
+        check: &mut impl FnMut() -> Result<(), String>,
+    ) -> Result<Option<brokk_bifrost_rust::cargo_lock_identity::CargoLockedPackage>, String> {
+        use brokk_bifrost_rust::cargo_lock_identity::{
+            CargoLockAssociationKey, CargoLockChecksum, CargoLockedPackage,
+        };
+        let condition = |name: &str| {
+            declaration
+                .conditions
+                .iter()
+                .find(|item| item.kind == name)
+                .map(|item| item.value.as_str())
+        };
+        let Some(owner_mount) = workspace.manifests().get(&declaration.build_file) else {
+            return Ok(None);
+        };
+        let Some(alias) = condition("cargo.alias") else {
+            return Ok(None);
+        };
+        let facts = owner_mount
+            .facts
+            .dependencies
+            .iter()
+            .filter(|fact| {
+                fact.manifest_name == alias && Some(match fact.kind {
+                    brokk_bifrost_rust::selected_context::RustCargoDependencyKind::Normal => {
+                        "normal"
+                    }
+                    brokk_bifrost_rust::selected_context::RustCargoDependencyKind::Development => {
+                        "dev"
+                    }
+                    brokk_bifrost_rust::selected_context::RustCargoDependencyKind::Build => "build",
+                }) == condition("cargo.dependency_kind")
+                    && fact.target_predicate.as_deref() == condition("cargo.target_condition")
+            })
+            .collect::<Vec<_>>();
+        let [fact] = facts.as_slice() else {
+            return Ok(None);
+        };
+        let directory = workspace.directory(&declaration.build_file)?;
+        let lock_path = directory.join("Cargo.lock");
+        if lock_path != locked.build_file {
+            return Ok(None);
+        }
+        let Some(selected) = self.locks.get(&lock_path) else {
+            return Ok(None);
+        };
+        if selected.oid.to_string() != locked.source_digest {
+            return Ok(None);
+        }
+        let Some(lock) = &selected.lock else {
+            return Ok(None);
+        };
+        let Some(owner_name) = owner_mount.document().package_name() else {
+            return Ok(None);
+        };
+        let owner_dir = declaration.build_file.parent().unwrap_or(Path::new(""));
+        let owner_version = cargo_package_string(
+            Path::new(""),
+            owner_dir,
+            owner_mount.document(),
+            workspace.cargo_manifests(),
+            "version",
+        );
+        let unique = owner_version.as_ref().is_some_and(|version| {
+            self.manifest_identities
+                .get(&(owner_name.to_owned(), version.clone()))
+                == Some(&1)
+        });
+        let owners = selected
+            .by_name
+            .get(owner_name)
+            .into_iter()
+            .flatten()
+            .map(|index| &lock.packages[*index]);
+        let Some(owner) =
+            unique_local_lock_owner(owners, Some(owner_name), owner_version.as_deref(), unique)
+        else {
+            return Ok(None);
+        };
+        if owner.checksum.is_some() {
+            return Ok(None);
+        }
+        let owner_index = selected.by_name[owner_name]
+            .iter()
+            .copied()
+            .find(|index| std::ptr::eq(&lock.packages[*index], owner))
+            .expect("indexed owner");
+        let mut candidates = Vec::new();
+        for index in selected.by_name.get(&locked.package).into_iter().flatten() {
+            check()?;
+            let package = &lock.packages[*index];
+            if Some(&package.version) != locked.exact_version.as_ref()
+                || package.source != locked.source
+            {
+                continue;
+            }
+            let references = selected.edges_by_name[owner_index]
+                .get(&locked.package)
+                .into_iter()
+                .flatten()
+                .map(|index| &owner.dependencies[*index]);
+            let (reference, duplicate) = owner_references_lock_package(references, package, check)?;
+            if duplicate {
+                return Ok(None);
+            }
+            if let Some(reference) = reference {
+                candidates.push((reference, package));
+            }
+        }
+        let [(reference, package)] = candidates.as_slice() else {
+            return Ok(None);
+        };
+        let checksum = match &package.checksum {
+            None => CargoLockChecksum::Missing,
+            Some(value)
+                if value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                CargoLockChecksum::Sha256(value.clone())
+            }
+            Some(value) => CargoLockChecksum::Malformed(value.clone()),
+        };
+        Ok(Some(CargoLockedPackage {
+            key: CargoLockAssociationKey {
+                owner_manifest: declaration.build_file.clone(),
+                owner_manifest_oid: owner_mount.content_oid,
+                dependency_key: fact.manifest_name.clone(),
+                dependency_kind: fact.kind,
+                target_predicate: fact.target_predicate.clone(),
+            },
+            lock_path,
+            lock_oid: selected.oid,
+            dependency_reference: (*reference).to_owned(),
+            name: package.name.clone(),
+            version: package.version.clone(),
+            source_kind,
+            source: package.source.clone(),
+            checksum,
+        }))
+    }
+
+    pub(super) fn from_selected_inputs(
+        inputs: &[(String, String, Vec<u8>)],
+        workspace: &brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace,
+        failures: &brokk_bifrost_rust::selected_context::RustSelectedWorkspaceFailures,
+        check: &mut impl FnMut() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let mut locks = HashMap::default();
+        #[cfg(not(test))]
+        let _ = failures;
+        for (path, oid, bytes) in inputs {
+            if Path::new(path)
+                .file_name()
+                .is_none_or(|name| name != "Cargo.lock")
+            {
+                continue;
+            }
+            check()?;
+            let lock = std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|source| decode_cargo_lockfile(source, Path::new(path)).ok());
+            let mut by_name: HashMap<String, Vec<usize>> = HashMap::default();
+            let mut edges_by_name = Vec::new();
+            if let Some(lock) = &lock {
+                for (index, package) in lock.packages.iter().enumerate() {
+                    check()?;
+                    by_name.entry(package.name.clone()).or_default().push(index);
+                    let mut edges: HashMap<String, Vec<usize>> = HashMap::default();
+                    for (ordinal, reference) in package.dependencies.iter().enumerate() {
+                        check()?;
+                        let (name, _, _) =
+                            cargo_lock_reference(reference).map_err(str::to_string)?;
+                        edges.entry(name.to_owned()).or_default().push(ordinal);
+                    }
+                    edges_by_name.push(edges);
+                }
+            }
+            locks.insert(
+                PathBuf::from(path),
+                SelectedCargoLock {
+                    oid: git2::Oid::from_str(oid).map_err(|e| e.to_string())?,
+                    lock,
+                    by_name,
+                    edges_by_name,
+                },
+            );
+        }
+        let mut manifest_identities = HashMap::default();
+        #[cfg(test)]
+        let mut workspace_manifests: HashMap<PathBuf, Vec<PathBuf>> = HashMap::default();
+        for (path, mount) in workspace.manifests() {
+            check()?;
+            if let Some(package) = &mount.facts.package {
+                let directory = path.parent().unwrap_or(Path::new(""));
+                if let Some(version) = cargo_package_string(
+                    Path::new(""),
+                    directory,
+                    mount.document(),
+                    workspace.cargo_manifests(),
+                    "version",
+                ) {
+                    *manifest_identities
+                        .entry((package.package_name.clone(), version))
+                        .or_insert(0) += 1;
+                }
+                #[cfg(test)]
+                match workspace.directory(path) {
+                    Ok(owner) => workspace_manifests
+                        .entry(owner)
+                        .or_default()
+                        .push(path.clone()),
+                    Err(_) if failures.affects_manifest(path) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(Self {
+            locks,
+            manifest_identities,
+            #[cfg(test)]
+            workspace_manifests,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn associations_for_workspace(
+        &self,
+        directory: &Path,
+        workspace: &brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace,
+        configuration: &RustCargoConfiguration,
+        check: &mut impl FnMut() -> Result<(), String>,
+    ) -> Result<brokk_bifrost_rust::cargo_lock_identity::CargoLockAssociations, String> {
+        let paths = self
+            .workspace_manifests
+            .get(directory)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let failures = workspace.workspace_failures(configuration, &BTreeSet::new(), check)?;
+        self.associations_for_build_root(
+            directory,
+            paths,
+            workspace,
+            configuration,
+            &failures,
+            check,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn associations_for_build_root(
+        &self,
+        directory: &Path,
+        paths: &[PathBuf],
+        workspace: &brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace,
+        configuration: &RustCargoConfiguration,
+        failures: &brokk_bifrost_rust::selected_context::RustSelectedWorkspaceFailures,
+        check: &mut impl FnMut() -> Result<(), String>,
+    ) -> Result<brokk_bifrost_rust::cargo_lock_identity::CargoLockAssociations, String> {
+        use brokk_bifrost_rust::selected_context::ReachingClosureFailure;
+        let invocation_unavailable = matches!(
+            workspace.validate_invocation(
+                directory,
+                configuration,
+                failures,
+                &mut |_| false,
+                check
+            ),
+            Err(ReachingClosureFailure::InvalidWorkspace(_)
+                | ReachingClosureFailure::WorkspaceUncertain(_))
+        );
+        check()?;
+        self.associations_for_build_root_inner(
+            directory,
+            paths,
+            workspace,
+            configuration,
+            invocation_unavailable,
+            check,
+        )
+    }
+
+    /// Use the reaching set already validated for this same root and configuration.
+    pub(super) fn associations_for_validated_build_root(
+        &self,
+        directory: &Path,
+        paths: &[PathBuf],
+        workspace: &brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace,
+        configuration: &RustCargoConfiguration,
+        _failures: &brokk_bifrost_rust::selected_context::RustSelectedWorkspaceFailures,
+        check: &mut impl FnMut() -> Result<(), String>,
+    ) -> Result<brokk_bifrost_rust::cargo_lock_identity::CargoLockAssociations, String> {
+        self.associations_for_build_root_inner(
+            directory,
+            paths,
+            workspace,
+            configuration,
+            false,
+            check,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn associations_for_build_root_inner(
+        &self,
+        directory: &Path,
+        paths: &[PathBuf],
+        workspace: &brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace,
+        configuration: &RustCargoConfiguration,
+        invocation_unavailable: bool,
+        check: &mut impl FnMut() -> Result<(), String>,
+    ) -> Result<brokk_bifrost_rust::cargo_lock_identity::CargoLockAssociations, String> {
+        use brokk_bifrost_rust::cargo_lock_identity::{
+            CargoLockAssociation, CargoLockAssociationKey,
+        };
+        let mut result = brokk_bifrost_rust::cargo_lock_identity::CargoLockAssociations::new();
+        for path in paths {
+            check()?;
+            let mount = &workspace.manifests()[path];
+            let manifest_directory = path.parent().unwrap_or(Path::new(""));
+            for fact in mount.facts.dependencies.iter() {
+                check()?;
+                let key = CargoLockAssociationKey {
+                    owner_manifest: path.clone(),
+                    owner_manifest_oid: mount.content_oid,
+                    dependency_key: fact.manifest_name.clone(),
+                    dependency_kind: fact.kind,
+                    target_predicate: fact.target_predicate.clone(),
+                };
+                if invocation_unavailable {
+                    result.insert(key, CargoLockAssociation::SourceOrVersionMismatch);
+                    continue;
+                }
+                let raw = fact.source_value(mount.document());
+                let effective = cargo_dependency_value(
+                    Path::new(""),
+                    manifest_directory,
+                    mount.document(),
+                    &fact.manifest_name,
+                    raw,
+                    workspace.cargo_manifests(),
+                );
+                let Some((value, _)) = effective else {
+                    result.insert(key, CargoLockAssociation::SourceOrVersionMismatch);
+                    continue;
+                };
+                if value.get("path").is_some()
+                    || value.get("package").and_then(toml::Value::as_str).is_some()
+                {
+                    continue;
+                }
+                let candidate =
+                    brokk_bifrost_rust::cargo_routes::cargo_dependency_directory_for_build_root(
+                        Path::new(""),
+                        manifest_directory,
+                        mount.document(),
+                        &fact.manifest_name,
+                        raw,
+                        workspace.cargo_manifests(),
+                        configuration,
+                        Some(directory),
+                        &mut brokk_bifrost_rust::selected_context::normalize_selected_path,
+                    );
+                let Some(candidate) = candidate else {
+                    continue;
+                };
+                let proof = self.local_patch_association(
+                    directory,
+                    workspace,
+                    key.clone(),
+                    value,
+                    &candidate,
+                    check,
+                )?;
+                result.insert(key, proof);
+            }
+        }
+        Ok(result)
+    }
+
+    fn local_patch_association(
+        &self,
+        workspace_directory: &Path,
+        workspace: &brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace,
+        key: brokk_bifrost_rust::cargo_lock_identity::CargoLockAssociationKey,
+        value: &toml::Value,
+        candidate_directory: &Path,
+        check: &mut impl FnMut() -> Result<(), String>,
+    ) -> Result<brokk_bifrost_rust::cargo_lock_identity::CargoLockAssociation, String> {
+        use brokk_bifrost_rust::cargo_lock_identity::{
+            CargoLocalPatchEvidence, CargoLockAssociation as A, CargoLockChecksum,
+            CargoLockSourceKind, CargoLockedPackage,
+        };
+        let lock_path = workspace_directory.join("Cargo.lock");
+        let Some(selected) = self.locks.get(&lock_path) else {
+            return Ok(A::MissingLockfile);
+        };
+        let Some(lock) = &selected.lock else {
+            return Ok(A::InvalidLockfile);
+        };
+        let owner_mount = &workspace.manifests()[&key.owner_manifest];
+        let owner_dir = key.owner_manifest.parent().unwrap_or(Path::new(""));
+        let Some(owner_name) = owner_mount.document().package_name() else {
+            return Ok(A::MissingOwner);
+        };
+        let owner_version = cargo_package_string(
+            Path::new(""),
+            owner_dir,
+            owner_mount.document(),
+            workspace.cargo_manifests(),
+            "version",
+        );
+        let unique_owner = owner_version.as_ref().is_some_and(|version| {
+            self.manifest_identities
+                .get(&(owner_name.to_string(), version.clone()))
+                == Some(&1)
+        });
+        let owners = selected
+            .by_name
+            .get(owner_name)
+            .into_iter()
+            .flatten()
+            .map(|index| &lock.packages[*index]);
+        let Some(owner) = unique_local_lock_owner(
+            owners,
+            Some(owner_name),
+            owner_version.as_deref(),
+            unique_owner,
+        ) else {
+            return Ok(A::AmbiguousOwner);
+        };
+        if owner.checksum.is_some() {
+            return Ok(A::UnexpectedChecksum);
+        }
+        let owner_index = selected
+            .by_name
+            .get(owner_name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|index| std::ptr::eq(&lock.packages[*index], owner))
+            .expect("selected owner belongs to the indexed lock");
+        let package_name = value
+            .get("package")
+            .and_then(toml::Value::as_str)
+            .unwrap_or(&key.dependency_key);
+        let mut candidates = Vec::new();
+        for index in selected.by_name.get(package_name).into_iter().flatten() {
+            check()?;
+            let package = &lock.packages[*index];
+            let references = selected.edges_by_name[owner_index]
+                .get(package_name)
+                .into_iter()
+                .flatten()
+                .map(|index| &owner.dependencies[*index]);
+            let (reference, duplicate) = owner_references_lock_package(references, package, check)?;
+            if duplicate {
+                return Ok(A::ConditionalAmbiguity);
+            }
+            if let Some(reference) = reference {
+                candidates.push((reference, package));
+            }
+        }
+        let (reference, package) = match candidates.as_slice() {
+            [] => return Ok(A::MissingEdge),
+            [candidate] => *candidate,
+            _ => return Ok(A::ConditionalAmbiguity),
+        };
+        let Some(candidate) = workspace.cargo_manifests().get(candidate_directory) else {
+            return Ok(A::SourceOrVersionMismatch);
+        };
+        let selected_manifest = candidate_directory.join("Cargo.toml");
+        let Some(candidate_mount) = workspace.manifests().get(&selected_manifest) else {
+            return Ok(A::SourceOrVersionMismatch);
+        };
+        let version = cargo_package_string(
+            Path::new(""),
+            candidate_directory,
+            candidate,
+            workspace.cargo_manifests(),
+            "version",
+        );
+        let requirement = value
+            .as_str()
+            .or_else(|| value.get("version").and_then(toml::Value::as_str))
+            .map(VersionReq::parse)
+            .transpose();
+        let Ok(requirement) = requirement else {
+            return Ok(A::SourceOrVersionMismatch);
+        };
+        if candidate.package_name() != Some(package_name)
+            || package.source.is_some()
+            || version.as_deref() != Some(package.version.as_str())
+            || !version.as_ref().is_some_and(|v| {
+                self.manifest_identities
+                    .get(&(package_name.to_string(), v.clone()))
+                    == Some(&1)
+            })
+            || requirement.is_some_and(|requirement| {
+                Version::parse(&package.version)
+                    .ok()
+                    .is_none_or(|version| !requirement.matches(&version))
+            })
+        {
+            return Ok(A::SourceOrVersionMismatch);
+        }
+        let checksum = match &package.checksum {
+            None => CargoLockChecksum::Missing,
+            Some(value)
+                if value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
+            {
+                CargoLockChecksum::Sha256(value.clone())
+            }
+            Some(value) => CargoLockChecksum::Malformed(value.clone()),
+        };
+        match &checksum {
+            CargoLockChecksum::Missing => {}
+            CargoLockChecksum::Malformed(_) => return Ok(A::MalformedChecksum),
+            CargoLockChecksum::Sha256(_) => return Ok(A::UnexpectedChecksum),
+        }
+        Ok(A::LocalPatch {
+            package: Box::new(CargoLockedPackage {
+                key,
+                lock_path,
+                lock_oid: selected.oid,
+                dependency_reference: reference.to_string(),
+                name: package.name.clone(),
+                version: package.version.clone(),
+                source_kind: CargoLockSourceKind::Path,
+                source: package.source.clone(),
+                checksum,
+            }),
+            evidence: CargoLocalPatchEvidence {
+                manifest: selected_manifest,
+                manifest_oid: candidate_mount.content_oid,
+            },
+        })
+    }
+}
+
 pub use brokk_bifrost_rust::ecosystem::CARGO_LOCK_ASSOCIATIONS;
 
 #[allow(clippy::too_many_arguments)]
@@ -1287,15 +2130,6 @@ fn associate(
         return "unresolved";
     };
     let member_version = cargo_package_string(root, directory, manifest, manifests, "version");
-    let owners = lock
-        .packages
-        .iter()
-        .filter(|locked| {
-            Some(locked.name.as_str()) == manifest.package_name()
-                && Some(locked.version.as_str()) == member_version.as_deref()
-                && locked.source.is_none()
-        })
-        .collect::<Vec<_>>();
     let member_identity_unique = manifests
         .iter()
         .filter(|(candidate_directory, candidate)| {
@@ -1305,9 +2139,14 @@ fn associate(
         })
         .count()
         == 1;
-    let owner = match owners.as_slice() {
-        [owner] if member_identity_unique => *owner,
-        _ => {
+    let owner = match unique_local_lock_owner(
+        lock.packages.iter(),
+        manifest.package_name(),
+        member_version.as_deref(),
+        member_identity_unique,
+    ) {
+        Some(owner) => owner,
+        None => {
             provenance.push(entry(
                 "cargo.lock_reason",
                 "missing_or_ambiguous_member_lock_identity",
@@ -1325,13 +2164,7 @@ fn associate(
         raw,
         manifests,
         &RustCargoConfiguration::default(),
-        &mut |base, path| {
-            let absolute = root.join(base).join(path).normalize();
-            absolute
-                .strip_prefix(root.to_path_buf().normalize())
-                .ok()
-                .map(Path::to_path_buf)
-        },
+        &mut |base, path| cargo_selected_path(root, base, path),
     );
     let local_version = selected_path.as_ref().and_then(|directory| {
         manifests
@@ -1366,15 +2199,19 @@ fn associate(
     // The route helper proves only supported local patches. A git patch,
     // alternate registry, replacement, or conflicting patch remains explicit.
     let patch_present = patches.is_some_and(|sources| {
-        sources
-            .values()
-            .filter_map(toml::Value::as_table)
-            .any(|table| {
+        sources.values().any(|source| {
+            source.as_table().is_none_or(|table| {
                 table.iter().any(|(name, patch)| {
-                    name == package
-                        || patch.get("package").and_then(toml::Value::as_str) == Some(package)
+                    patch.as_table().is_none()
+                        || patch.get("package").is_some_and(|value| !value.is_str())
+                        || patch
+                            .get("package")
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or(name)
+                            == package
                 })
             })
+        })
     });
     let replacement_present = manifests
         .get(workspace)
@@ -1455,15 +2292,17 @@ fn associate(
         {
             continue;
         }
-        let referenced = owner.dependencies.iter().any(|reference| {
-            match lock_reference_matches(reference, locked) {
-                Ok(matches) => matches,
-                Err(_) => {
-                    malformed_reference = true;
-                    false
-                }
+        let referenced = match owner_references_lock_package(
+            owner.dependencies.iter(),
+            locked,
+            &mut || Ok(()),
+        ) {
+            Ok((reference, _)) => reference.is_some(),
+            Err(_) => {
+                malformed_reference = true;
+                false
             }
-        });
+        };
         if referenced && (!source_known || source_matches(locked)) {
             candidates.push(locked);
         }
@@ -1507,7 +2346,7 @@ pub fn acquire_rust_file_dependency_evidence(
 ) -> DependencyFileEvidence {
     let (outcome, bytes, selected, configuration) =
         acquire_cargo_discovery_rows(project, &discovery_limits(limits), cancellation);
-    let mut evidence = shared_file_evidence(outcome, bytes, limits);
+    let mut evidence = shared_file_evidence(project.root(), outcome, bytes, limits);
     push_rust_toolchain_evidence(
         project.root(),
         &selected,
@@ -1538,34 +2377,21 @@ pub fn acquire_rust_file_dependency_evidence(
 /// acquisition limit that may have omitted rows.
 ///
 /// Returns the rows, those diagnostics, and whether acquisition was cancelled.
+type AmbiguousLockedPackages = Vec<(String, Vec<String>)>;
+
 pub(super) fn cargo_lock_activation_rows_from_outcome(
     outcome: DependencyDiscoveryOutcome,
-) -> (Vec<ResolvedDependency>, Vec<DependencyPackDiagnostic>, bool) {
+) -> (
+    Vec<ResolvedDependency>,
+    Vec<DependencyPackDiagnostic>,
+    bool,
+    AmbiguousLockedPackages,
+) {
     fn value<'a>(row: &'a ResolvedDependency, key: &str) -> Option<&'a str> {
         row.provenance
             .iter()
             .find(|entry| entry.key == key)
             .map(|entry| entry.value.as_str())
-    }
-    // Activation is workspace-wide, while configuration belongs to each
-    // Cargo workspace. A known owner's row cannot certify a package model for
-    // another owner whose source configuration is unresolved. Preserve the
-    // former global refusal for source-changing/unknown config, while allowing
-    // fully acquired source-neutral settings.
-    if outcome.dependencies.iter().any(|row| {
-        row.provenance.iter().any(|provenance| {
-            provenance.key == "cargo.lock_reason"
-                && provenance.value == "unresolved_cargo_configuration"
-        })
-    }) {
-        let mut diagnostics = outcome
-            .diagnostics
-            .into_iter()
-            .filter(|entry| entry.code.starts_with("limit."))
-            .collect::<Vec<_>>();
-        diagnostics.push(diagnostic("rust.lockfile.unresolved_configuration_activation",None,
-            "Cargo source configuration is unresolved for an indexed owner; workspace-wide package model activation is not established"));
-        return (Vec::new(), diagnostics, outcome.cancelled);
     }
     let locks = outcome
         .dependencies
@@ -1573,8 +2399,7 @@ pub(super) fn cargo_lock_activation_rows_from_outcome(
         .filter(|row| value(row, "evidence.kind") == Some("locked"))
         .map(|row| (row.id.as_str(), row))
         .collect::<HashMap<_, _>>();
-    let mut by_package = std::collections::BTreeMap::<&str, Vec<ResolvedDependency>>::new();
-    let mut possible_versions = HashMap::<&str, Vec<&Version>>::default();
+    let mut observations = Vec::new();
     for declaration in &outcome.dependencies {
         for candidate in declaration
             .provenance
@@ -1596,10 +2421,8 @@ pub(super) fn cargo_lock_activation_rows_from_outcome(
                 .version
                 .as_ref()
                 .expect("lock rows name their version");
-            possible_versions
-                .entry(package.name.as_str())
-                .or_default()
-                .push(version);
+            // Every crates.io lock candidate counts toward the package's versions, with or without an exact association.
+            observations.push((package.name.as_str(), version, None));
         }
         if value(declaration, "cargo.lock_association") != Some("exact") {
             continue;
@@ -1628,17 +2451,51 @@ pub(super) fn cargo_lock_activation_rows_from_outcome(
             .package
             .as_ref()
             .expect("lock rows name their package");
-        by_package
-            .entry(package.name.as_str())
-            .or_default()
-            .push(ResolvedDependency {
+        observations.push((
+            package.name.as_str(),
+            package
+                .version
+                .as_ref()
+                .expect("lock rows name their version"),
+            Some(ResolvedDependency {
                 id: identity("lock_activation", &[&declaration.id, &locked.id]),
                 evidence: locked.evidence.clone(),
                 provenance,
                 artifacts: Vec::new(),
                 scope: declaration.scope,
                 declared_by: declaration.declared_by.clone(),
-            });
+            }),
+        ));
+    }
+    // The blocker describes all observed versions, even when no association is
+    // exact enough to contribute an activation row.
+    let raw_observations = observations
+        .iter()
+        .map(|(package, version, _)| (*package, version.to_string(), None::<()>))
+        .collect::<Vec<_>>();
+    let ambiguous =
+        brokk_bifrost_analysis::analyzer::dependency_support::ambiguous_package_versions(
+            &raw_observations,
+        );
+    // Activation is workspace-wide, while configuration belongs to each
+    // Cargo workspace. A known owner's row cannot certify a package model for
+    // another owner whose source configuration is unresolved. Preserve the
+    // former global refusal for source-changing/unknown config, while allowing
+    // fully acquired source-neutral settings.
+    if outcome.dependencies.iter().any(|row| {
+        row.provenance.iter().any(|provenance| {
+            provenance.key == "cargo.lock_reason"
+                && provenance.value == "unresolved_cargo_configuration"
+        })
+    }) {
+        let mut diagnostics = outcome
+            .diagnostics
+            .into_iter()
+            .filter(|entry| entry.code.starts_with("limit."))
+            .collect::<Vec<_>>();
+        diagnostics.push(diagnostic("rust.lockfile.unresolved_configuration_activation",None,
+            "Cargo source configuration is unresolved for an indexed owner; workspace-wide package model activation is not established"));
+        return (Vec::new(), diagnostics, outcome.cancelled, ambiguous);
     }
     let mut rows = Vec::new();
     // Other acquisition diagnostics stay on the files-only evidence surface:
@@ -1649,30 +2506,29 @@ pub(super) fn cargo_lock_activation_rows_from_outcome(
         .filter(|entry| entry.code.starts_with("limit."))
         .cloned()
         .collect::<Vec<_>>();
-    for (package, mut candidates) in by_package {
-        let mut versions = possible_versions
-            .remove(package)
-            .expect("an exact row's lock instance is a candidate of its declaration");
-        versions.sort();
-        versions.dedup();
-        if versions.len() > 1 {
-            let versions = versions.iter().map(ToString::to_string).collect::<Vec<_>>();
-            // Recorded reads: decided from the selected Cargo.toml and Cargo.lock snapshots,
-            // which the read ledger records (a failed snapshot read is an unattributed project
-            // read, which refuses carry), and the acquired Cargo configuration, whose external
-            // reads are recorded and refuse when incomplete.
-            diagnostics.push(recorded_reads_diagnostic(
-                "rust.lockfile.ambiguous_activation",
-                None,
-                format!(
-                    "members lock package {package} at versions {versions:?}; no version activates package-scoped semantic models"
-                ),
-            ));
-            continue;
+    for (package, activation) in workspace_version_activations(observations) {
+        match activation {
+            PackageVersionActivation::Unique {
+                rows: mut candidates,
+                ..
+            } => rows.append(&mut candidates),
+            PackageVersionActivation::Ambiguous(versions) => {
+                let versions = versions.iter().map(ToString::to_string).collect::<Vec<_>>();
+                // Recorded reads: decided from the selected Cargo.toml and Cargo.lock snapshots,
+                // which the read ledger records (a failed snapshot read is an unattributed project
+                // read, which refuses carry), and the acquired Cargo configuration, whose external
+                // reads are recorded and refuse when incomplete.
+                diagnostics.push(recorded_reads_diagnostic(
+                    "rust.lockfile.ambiguous_activation",
+                    None,
+                    format!(
+                        "members lock package {package} at versions {versions:?}; no version activates package-scoped semantic models"
+                    ),
+                ));
+            }
         }
-        rows.append(&mut candidates);
     }
-    (rows, diagnostics, outcome.cancelled)
+    (rows, diagnostics, outcome.cancelled, ambiguous)
 }
 
 /// Interpret explicitly selected snapshots, including immutable revision or
@@ -1702,8 +2558,12 @@ pub(crate) fn rust_file_dependency_evidence_with_config_view(
     limits: &DependencyFileEvidenceLimits,
     cancellation: Option<&CancellationToken>,
 ) -> DependencyFileEvidence {
+    // The selected input root is a snapshot namespace, not proof that Cargo
+    // interpreted absolute declarations against a physical project directory.
+    let cargo_root = Path::new("");
     let outcome = cargo_file_discovery_rows_with_configuration(
         root,
+        cargo_root,
         selected,
         configuration,
         &discovery_limits(limits),
@@ -1716,8 +2576,8 @@ pub(crate) fn rust_file_dependency_evidence_with_config_view(
         .fold(0_usize, |total, (_, snapshot)| {
             total.saturating_add(snapshot.source().len())
         });
-    let mut evidence = shared_file_evidence(outcome, bytes, limits);
-    push_rust_toolchain_evidence(root, selected, configuration, limits, &mut evidence);
+    let mut evidence = shared_file_evidence(cargo_root, outcome, bytes, limits);
+    push_rust_toolchain_evidence(cargo_root, selected, configuration, limits, &mut evidence);
     evidence
 }
 
@@ -1797,6 +2657,7 @@ fn discovery_limits(limits: &DependencyFileEvidenceLimits) -> DependencyPackLimi
 }
 
 fn shared_file_evidence(
+    root: &Path,
     outcome: DependencyDiscoveryOutcome,
     bytes: usize,
     limits: &DependencyFileEvidenceLimits,
@@ -1840,14 +2701,12 @@ fn shared_file_evidence(
         } else if let Some(git) = get("cargo.git") {
             Some(format!("git+{git}"))
         } else if let Some(path) = get("cargo.path") {
-            Some(format!(
-                "path:{}",
-                display(
-                    &Path::new(get("cargo.source_base").unwrap_or(""))
-                        .join(path)
-                        .normalize()
-                )
-            ))
+            cargo_selected_path(
+                root,
+                Path::new(get("cargo.source_base").unwrap_or("")),
+                Path::new(path),
+            )
+            .map(|path| format!("path:{}", display(&path)))
         } else if let Some(registry) =
             get("cargo.registry").filter(|registry| *registry != "crates-io")
         {
@@ -1875,6 +2734,8 @@ fn shared_file_evidence(
                 value: entry.value.clone(),
             })
             .collect::<Vec<_>>();
+        let complete = (kind == DependencyEvidenceKind::Locked || source.is_some())
+            && get("cargo.workspace_incomplete") != Some("true");
         let fact = DependencyEvidence {
             ecosystem: "cargo".to_owned(),
             package: package.name.clone(),
@@ -1891,7 +2752,7 @@ fn shared_file_evidence(
                 .expect("Cargo snapshot identity")
                 .to_owned(),
             byte_range: start..end,
-            complete: true,
+            complete,
         };
         if kind == DependencyEvidenceKind::Locked {
             locks.insert(row.id.as_str(), fact.clone());
@@ -2098,6 +2959,303 @@ fn shared_file_evidence(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14438: reached unit lock association must use the actual build root"
+    )]
+    fn selected_patch_uses_reaching_build_roots_lock() {
+        use super::*;
+        use brokk_bifrost_rust::cargo_lock_identity::{
+            CargoLockAssociation, CargoLockAssociationKey,
+        };
+        use brokk_bifrost_rust::selected_context::{
+            RustCargoDependencyKind, RustSelectedManifestMount, RustTargetConfigurationWorkspace,
+        };
+        let make = |path, source| RustSelectedManifestMount::from_source(path, source).unwrap();
+        let a = make(
+            "a/Cargo.toml",
+            "[package]\nname='a'\nversion='0.1.0'\n[dependencies]\nb={path='../b'}\n[patch.crates-io]\nwidget={path='../x'}\n",
+        );
+        let b = make(
+            "b/Cargo.toml",
+            "[package]\nname='b'\nversion='0.1.0'\n[dependencies]\nwidget='1'\n[patch.crates-io]\nwidget={path='../y'}\n",
+        );
+        let key = CargoLockAssociationKey {
+            owner_manifest: "b/Cargo.toml".into(),
+            owner_manifest_oid: b.content_oid,
+            dependency_key: "widget".into(),
+            dependency_kind: RustCargoDependencyKind::Normal,
+            target_predicate: None,
+        };
+        let x = make(
+            "x/Cargo.toml",
+            "[package]\nname='widget'\nversion='1.0.0'\n",
+        );
+        let y = make(
+            "y/Cargo.toml",
+            "[package]\nname='widget'\nversion='1.1.0'\n",
+        );
+        let workspace = RustTargetConfigurationWorkspace::new(vec![a, b, x, y]);
+        let lock = |v: &str| {
+            format!(
+                "version=3\n[[package]]\nname='b'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='{v}'\n"
+            )
+        };
+        let inputs = [
+            ("a/Cargo.lock", lock("1.0.0")),
+            ("b/Cargo.lock", lock("1.1.0")),
+        ]
+        .into_iter()
+        .map(|(path, contents)| {
+            (
+                path.to_string(),
+                git2::Oid::hash_object(git2::ObjectType::Blob, contents.as_bytes())
+                    .unwrap()
+                    .to_string(),
+                contents.into_bytes(),
+            )
+        })
+        .collect::<Vec<_>>();
+        let catalog = SelectedCargoLockCatalog::from_selected_inputs(
+            &inputs,
+            &workspace,
+            &Default::default(),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        for (root, expected) in [("a", "x/Cargo.toml"), ("b", "y/Cargo.toml")] {
+            let proofs = catalog
+                .associations_for_build_root(
+                    Path::new(root),
+                    &["b/Cargo.toml".into()],
+                    &workspace,
+                    &RustCargoConfiguration::default(),
+                    &Default::default(),
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            let Some(CargoLockAssociation::LocalPatch { package, evidence }) = proofs.get(&key)
+            else {
+                panic!(
+                    "missing local proof for root {root}: {:?}",
+                    proofs.get(&key)
+                );
+            };
+            assert_eq!(evidence.manifest, Path::new(expected));
+            assert_eq!(package.lock_path, Path::new(root).join("Cargo.lock"));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14438: a compatible local patch is only a Cargo candidate"
+    )]
+    fn selected_patch_requires_the_recorded_owner_lock_edge() {
+        use super::*;
+        use brokk_bifrost_rust::cargo_lock_identity::{
+            CargoLockAssociation, CargoLockAssociationKey,
+        };
+        use brokk_bifrost_rust::selected_context::{
+            RustSelectedManifestMount, RustTargetConfigurationWorkspace,
+        };
+        fn check(requirement: &str, lock: Option<&str>) -> CargoLockAssociation {
+            let manifest = RustSelectedManifestMount::from_source("Cargo.toml", &format!("[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nfoo={requirement}\n[patch.crates-io]\nfoo={{path='foo'}}\n")).unwrap();
+            let key = CargoLockAssociationKey {
+                owner_manifest: PathBuf::from("Cargo.toml"),
+                owner_manifest_oid: manifest.content_oid,
+                dependency_key: "foo".into(),
+                dependency_kind:
+                    brokk_bifrost_rust::selected_context::RustCargoDependencyKind::Normal,
+                target_predicate: None,
+            };
+            let foo = RustSelectedManifestMount::from_source(
+                "foo/Cargo.toml",
+                "[package]\nname='foo'\nversion='1.0.0'\n[lib]\nname='core'\n",
+            )
+            .unwrap();
+            let workspace = RustTargetConfigurationWorkspace::new(vec![manifest, foo]);
+            let inputs = lock
+                .into_iter()
+                .map(|lock| {
+                    (
+                        "Cargo.lock".to_string(),
+                        git2::Oid::hash_object(git2::ObjectType::Blob, lock.as_bytes())
+                            .unwrap()
+                            .to_string(),
+                        lock.as_bytes().to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let catalog = SelectedCargoLockCatalog::from_selected_inputs(
+                &inputs,
+                &workspace,
+                &Default::default(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+            catalog
+                .associations_for_workspace(
+                    Path::new(""),
+                    &workspace,
+                    &RustCargoConfiguration::default(),
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .remove(&key)
+                .unwrap()
+        }
+        let local = "version=3\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['foo']\n[[package]]\nname='foo'\nversion='1.0.0'\n";
+        let registry = "version=3\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)']\n[[package]]\nname='foo'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n[[package]]\nname='foo'\nversion='1.0.0'\n";
+        let ambiguous = "version=3\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['foo 1.0.0', 'foo 2.0.0']\n[[package]]\nname='foo'\nversion='1.0.0'\n[[package]]\nname='foo'\nversion='2.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n";
+        let stale = "version=3\n[[package]]\nname='app'\nversion='0.2.0'\ndependencies=['foo']\n[[package]]\nname='foo'\nversion='1.0.0'\n";
+        for requirement in ["'1'", "{version='1'}"] {
+            assert!(matches!(
+                check(requirement, Some(local)),
+                CargoLockAssociation::LocalPatch { .. }
+            ));
+            assert!(matches!(
+                check(requirement, None),
+                CargoLockAssociation::MissingLockfile
+            ));
+            assert!(matches!(
+                check(requirement, Some(registry)),
+                CargoLockAssociation::SourceOrVersionMismatch
+            ));
+            assert!(matches!(
+                check(requirement, Some(ambiguous)),
+                CargoLockAssociation::ConditionalAmbiguity
+            ));
+            assert!(matches!(
+                check(requirement, Some(stale)),
+                CargoLockAssociation::AmbiguousOwner
+            ));
+        }
+        let stale_version = "version=3\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['foo']\n[[package]]\nname='foo'\nversion='2.0.0'\n";
+        assert!(matches!(
+            check("'1'", Some(stale_version)),
+            CargoLockAssociation::SourceOrVersionMismatch
+        ));
+        let malformed_checksum = format!("{local}checksum='bad'\n");
+        assert!(matches!(
+            check("'1'", Some(&malformed_checksum)),
+            CargoLockAssociation::MalformedChecksum
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17001: an explicit package equal to the key skips the lock association, implicit stays eligible"
+    )]
+    fn explicit_package_equal_to_the_key_skips_the_lock_association() {
+        use super::*;
+        use brokk_bifrost_rust::cargo_lock_identity::{
+            CargoLockAssociation, CargoLockAssociationKey,
+        };
+        use brokk_bifrost_rust::selected_context::{
+            RustCargoDependencyKind, RustSelectedManifestMount, RustTargetConfigurationWorkspace,
+        };
+        let make = |path: &str, source: &str| {
+            RustSelectedManifestMount::from_source(path, source).unwrap()
+        };
+        let lock = "version=3\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.0.0'\n";
+        // One fixture shape for every case: the workspace root holds the
+        // patch, the member declares the dependency either directly
+        // (`member`) or through `[workspace.dependencies]` (`inherited`).
+        let association = |member: &str, inherited: Option<&str>| {
+            let root = make(
+                "Cargo.toml",
+                &match inherited {
+                    Some(dependency) => format!(
+                        "[workspace]\nmembers=['app']\n[workspace.dependencies]\nwidget={dependency}\n[patch.crates-io]\nwidget={{path='widget'}}\n"
+                    ),
+                    None => {
+                        "[workspace]\nmembers=['app']\n[patch.crates-io]\nwidget={path='widget'}\n"
+                            .to_string()
+                    }
+                },
+            );
+            let app = make(
+                "app/Cargo.toml",
+                &format!(
+                    "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nwidget={member}\n"
+                ),
+            );
+            let key = CargoLockAssociationKey {
+                owner_manifest: PathBuf::from("app/Cargo.toml"),
+                owner_manifest_oid: app.content_oid,
+                dependency_key: "widget".into(),
+                dependency_kind: RustCargoDependencyKind::Normal,
+                target_predicate: None,
+            };
+            let widget = make(
+                "widget/Cargo.toml",
+                "[package]\nname='widget'\nversion='1.0.0'\n",
+            );
+            let workspace = RustTargetConfigurationWorkspace::new(vec![root, app, widget]);
+            let catalog = SelectedCargoLockCatalog::from_selected_inputs(
+                &[(
+                    "Cargo.lock".to_string(),
+                    git2::Oid::hash_object(git2::ObjectType::Blob, lock.as_bytes())
+                        .unwrap()
+                        .to_string(),
+                    lock.as_bytes().to_vec(),
+                )],
+                &workspace,
+                &Default::default(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+            catalog
+                .associations_for_workspace(
+                    Path::new(""),
+                    &workspace,
+                    &RustCargoConfiguration::default(),
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .remove(&key)
+        };
+        // Direct entries are validated when the selected manifest is mounted.
+        let invalid = RustSelectedManifestMount::from_source(
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nwidget={version='1',package=true}",
+        )
+        .expect_err("a direct package name must be a string");
+        assert!(
+            invalid.contains("dependency widget has invalid package"),
+            "{invalid}"
+        );
+        assert!(
+            RustSelectedManifestMount::from_source(
+                "Cargo.toml",
+                "[workspace]\n[workspace.dependencies]\nwidget={version='1',package=true}",
+            )
+            .is_err()
+        );
+        // An unrenamed requirement keeps its lock-association proof; an
+        // explicit string package equal to the key binds the key, so no lock
+        // association is computed for it.
+        for (member, inherited, eligible) in [
+            ("'1'", None, true),
+            ("{version='1',package='widget'}", None, false),
+            ("{workspace=true}", Some("'1'"), true),
+            (
+                "{workspace=true}",
+                Some("{version='1',package='widget'}"),
+                false,
+            ),
+        ] {
+            let proof = association(member, inherited);
+            if eligible {
+                assert!(
+                    matches!(proof, Some(CargoLockAssociation::LocalPatch { .. })),
+                    "member={member} inherited={inherited:?}: {proof:?}"
+                );
+            } else {
+                assert_eq!(proof, None, "member={member} inherited={inherited:?}");
+            }
+        }
+    }
 
     use crate::analyzer::rust::file_dependency_evidence::*;
 
@@ -2228,6 +3386,908 @@ source = "git+https://git.example/unused#abcdef"
             ("patched/Cargo.toml", PATCHED),
             ("Cargo.lock", LOCK),
         ]
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17979: Cargo activation must outlive the file evidence row budget"
+    )]
+    fn cargo_activation_has_independent_row_budget() {
+        use brokk_bifrost_core::analyzer::{Language, project::TestProject};
+        let temp = tempfile::tempdir().unwrap();
+        for (path, source) in fixture() {
+            let file = temp.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        let project = TestProject::new(temp.path(), Language::Rust);
+        let config = RustCargoConfiguration::from_files(Vec::new()).with_acquisition_complete(true);
+        let limits = DependencyPackLimits {
+            max_dependencies: 2,
+            max_activation_inventory_rows: 100,
+            ..Default::default()
+        };
+        let (ordinary, _, _, _) =
+            acquire_cargo_discovery_rows_with_configuration(&project, &limits, None, Some(&config));
+        let (activation, _, _, _) = acquire_cargo_activation_rows_with_configuration(
+            &project,
+            &limits,
+            None,
+            Some(&config),
+        );
+        assert_eq!(ordinary.dependencies.len(), 2);
+        assert!(activation.dependencies.len() > ordinary.dependencies.len());
+        assert!(
+            !activation
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "limit.dependencies")
+        );
+    }
+
+    #[test]
+    fn foreign_workspace_bridge_cannot_prove_child_membership() {
+        let lock = format!(
+            "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['bridge']\n[[package]]\nname='bridge'\nversion='0.1.0'\ndependencies=['child']\n[[package]]\nname='child'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.2.3'\nsource='{CRATES_IO}'\n"
+        );
+        for members in ["'app'", "'app','bridge'"] {
+            let workspace =
+                format!("[workspace]\nmembers=[{members}]\n[workspace.dependencies]\nwidget='1'\n");
+            for (pointer, admitted) in [("..", true), ("../..", false)] {
+                let bridge = format!(
+                    "[package]\nname='bridge'\nversion='0.1.0'\nworkspace='{pointer}'\n[dependencies]\nchild={{path='../child'}}\n"
+                );
+                let outcome = evidence(&[
+                    ("Cargo.toml", &workspace),
+                    (
+                        "app/Cargo.toml",
+                        "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nbridge={path='../bridge'}\n",
+                    ),
+                    ("bridge/Cargo.toml", &bridge),
+                    (
+                        "child/Cargo.toml",
+                        "[package]\nname='child'\nversion='0.1.0'\n[dependencies]\nwidget.workspace=true\n",
+                    ),
+                    ("Cargo.lock", &lock),
+                ]);
+                let child = declared(&outcome, "child/Cargo.toml", "widget", "normal");
+                assert_eq!(
+                    values(child, "cargo.lock_association").next() == Some("exact"),
+                    admitted,
+                    "{members}: {pointer}"
+                );
+                assert_eq!(child.evidence.package.is_some(), admitted);
+                assert_eq!(
+                    values(child, "cargo.inherited_from").next().is_some(),
+                    admitted
+                );
+                let child_owner = member_entity(Path::new("child")).id();
+                let shared = shared_file_evidence(
+                    &root(),
+                    outcome,
+                    0,
+                    &DependencyFileEvidenceLimits::default(),
+                );
+                assert_eq!(
+                    shared
+                        .rows
+                        .iter()
+                        .any(|row| row.kind == DependencyEvidenceKind::Locked
+                            && row.package == "widget"
+                            && row.declared_by.as_deref() == Some(child_owner.as_str())),
+                    admitted
+                );
+                if !admitted {
+                    assert!(!shared.gaps.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_patch_competitor_cannot_prove_exact_lock() {
+        let lock = "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.2.3'\n";
+        for (contender, exact) in [
+            ("path='good'", true),
+            ("path='old'", true),
+            ("path='wrong'", true),
+            ("path='good',base='workspace'", false),
+            ("path='../escape'", false),
+            ("path='missing'", false),
+            ("git='https://example.com/widget'", false),
+        ] {
+            let workspace = format!(
+                "[workspace]\nmembers=['app']\n[patch.crates-io]\ngood={{package='widget',path='good'}}\nother={{package='widget',{contender}}}\n"
+            );
+            let outcome = evidence(&[
+                ("Cargo.toml", &workspace),
+                (
+                    "app/Cargo.toml",
+                    "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nwidget='1'\n",
+                ),
+                (
+                    "good/Cargo.toml",
+                    "[package]\nname='widget'\nversion='1.2.3'\n",
+                ),
+                (
+                    "old/Cargo.toml",
+                    "[package]\nname='widget'\nversion='2.0.0'\n",
+                ),
+                (
+                    "wrong/Cargo.toml",
+                    "[package]\nname='other'\nversion='1.2.3'\n",
+                ),
+                ("Cargo.lock", lock),
+            ]);
+            let row = declared(&outcome, "app/Cargo.toml", "widget", "normal");
+            assert_eq!(
+                values(row, "cargo.lock_association").next() == Some("exact"),
+                exact,
+                "{contender}"
+            );
+            assert_eq!(values(row, "cargo.path_candidate").next().is_some(), exact);
+            let shared = shared_file_evidence(
+                &root(),
+                outcome,
+                0,
+                &DependencyFileEvidenceLimits::default(),
+            );
+            let app_owner = member_entity(Path::new("app")).id();
+            assert_eq!(
+                shared
+                    .rows
+                    .iter()
+                    .any(|row| row.kind == DependencyEvidenceKind::Locked
+                        && row.package == "widget"
+                        && row.declared_by.as_deref() == Some(app_owner.as_str())),
+                exact
+            );
+            if !exact {
+                assert!(!shared.gaps.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn unclassifiable_patch_does_not_fall_back_to_registry_lock() {
+        let lock = format!(
+            "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.2.3'\nsource='{CRATES_IO}'\n"
+        );
+        for (patch, exact) in [
+            ("alien={path='alien'}", true),
+            ("alien=7", false),
+            ("alien={package=7,path='alien'}", false),
+        ] {
+            let workspace = format!("[workspace]\nmembers=['app']\n[patch.crates-io]\n{patch}\n");
+            let outcome = evidence(&[
+                ("Cargo.toml", &workspace),
+                (
+                    "app/Cargo.toml",
+                    "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nwidget='1'\n",
+                ),
+                ("Cargo.lock", &lock),
+            ]);
+            let row = declared(&outcome, "app/Cargo.toml", "widget", "normal");
+            assert_eq!(
+                values(row, "cargo.lock_association").next() == Some("exact"),
+                exact,
+                "{patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn renamed_patch_key_does_not_compete_with_its_old_name() {
+        let outcome = evidence(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['app']\n[patch.crates-io]\nwidget={package='other',git='https://example.com/other'}\nlocal={package='widget',path='local'}\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nwidget='1'\n",
+            ),
+            (
+                "local/Cargo.toml",
+                "[package]\nname='widget'\nversion='1.2.3'\n",
+            ),
+            (
+                "Cargo.lock",
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.2.3'\n",
+            ),
+        ]);
+        let row = declared(&outcome, "app/Cargo.toml", "widget", "normal");
+        assert_eq!(values(row, "cargo.lock_association").next(), Some("exact"));
+        assert_eq!(
+            values(row, "cargo.path_candidate").next(),
+            Some("local/Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn selected_config_wrapper_does_not_treat_snapshot_root_as_cargo_authority() {
+        use brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport;
+        use brokk_bifrost_rust::cargo_config::acquired::{
+            RustCargoAcquiredConfigView, RustCargoConfigOwnerFacts,
+        };
+        use brokk_bifrost_rust::cargo_config::{RustCargoConfigSourceEffect, RustStdlibBuildMode};
+        let mut view = RustCargoAcquiredConfigView {
+            complete: true,
+            ..Default::default()
+        };
+        view.owners.insert(
+            PathBuf::new(),
+            RustCargoConfigOwnerFacts {
+                workspace: PathBuf::new(),
+                targets: Vec::new(),
+                target_configured: false,
+                target_defining: Vec::new(),
+                target_unsupported: false,
+                build_mode: RustStdlibBuildMode::Prebuilt,
+                cfg_atoms: Default::default(),
+                host_cfg_atoms: Default::default(),
+                has_extern_flags: false,
+                source_effect: RustCargoConfigSourceEffect::Preserves,
+                complete: true,
+                external_source_unresolved: false,
+                local_layers: Vec::new(),
+            },
+        );
+        let absolute = root().join("child").to_string_lossy().replace('\\', "/");
+        let lock = "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['child']\n[[package]]\nname='child'\nversion='0.1.0'\n";
+        for (path, proven) in [(absolute.as_str(), false), ("../child", true)] {
+            let app = format!(
+                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nchild={{path='{path}'}}\n"
+            );
+            let selected = inputs(&[
+                ("Cargo.toml", "[workspace]\nmembers=['app']\n"),
+                ("app/Cargo.toml", &app),
+                (
+                    "child/Cargo.toml",
+                    "[package]\nname='child'\nversion='0.1.0'\n",
+                ),
+                ("Cargo.lock", lock),
+            ]);
+            let rows = super::super::RustSupport
+                .selected_dependency_file_evidence_with_rust_config(
+                    &root(),
+                    &selected
+                        .iter()
+                        .map(|(file, source)| (file.clone(), source.clone(), Some(true)))
+                        .collect::<Vec<_>>(),
+                    Some(&view),
+                    &DependencyFileEvidenceLimits::default(),
+                );
+            let row = rows
+                .rows
+                .iter()
+                .find(|row| row.kind == DependencyEvidenceKind::Declared && row.package == "child")
+                .unwrap();
+            assert_eq!(row.source.as_deref(), proven.then_some("path:child"));
+            assert_eq!(row.complete, proven);
+            assert!(!row.byte_range.is_empty());
+            assert_eq!(
+                row.conditions
+                    .iter()
+                    .any(|c| c.kind == "cargo.lock_association" && c.value == "exact"),
+                proven
+            );
+            assert_eq!(
+                rows.rows
+                    .iter()
+                    .any(|row| row.kind == DependencyEvidenceKind::Locked
+                        && row.package == "child"
+                        && row.declared_by.is_some()),
+                proven
+            );
+            if !proven {
+                assert!(!rows.gaps.is_empty());
+            }
+        }
+        let workspace_path = root().to_string_lossy().replace('\\', "/");
+        let app = format!(
+            "[package]\nname='app'\nversion='0.1.0'\nrust-version='1.70'\nworkspace='{workspace_path}'\n[dependencies]\nwidget.workspace=true\n"
+        );
+        let selected = inputs(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['app']\n[workspace.dependencies]\nwidget='1'\n",
+            ),
+            ("app/Cargo.toml", &app),
+            (
+                "Cargo.lock",
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.2.3'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n",
+            ),
+        ]);
+        let rows = super::super::RustSupport.selected_dependency_file_evidence_with_rust_config(
+            &root(),
+            &selected
+                .iter()
+                .map(|(file, source)| (file.clone(), source.clone(), Some(true)))
+                .collect::<Vec<_>>(),
+            Some(&view),
+            &DependencyFileEvidenceLimits::default(),
+        );
+        assert!(rows.rows.iter().any(|row| {
+            row.conditions
+                .iter()
+                .any(|c| c.kind == "rust.toolchain_evidence" && c.value == "workspace_unavailable")
+        }));
+        assert!(
+            rows.rows
+                .iter()
+                .all(|row| row.package != "widget" || row.declared_by.is_none())
+        );
+        assert!(!rows.gaps.is_empty());
+    }
+
+    #[test]
+    fn acquired_physical_root_can_prove_absolute_path() {
+        use brokk_bifrost_core::analyzer::{Language, project::TestProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let absolute = root.join("child").to_string_lossy().replace('\\', "/");
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers=['app']\n".to_owned()),
+            ("app/Cargo.toml", format!("[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nchild={{path='{absolute}'}}\n")),
+            ("child/Cargo.toml", "[package]\nname='child'\nversion='0.1.0'\n".to_owned()),
+            ("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['child']\n[[package]]\nname='child'\nversion='0.1.0'\n".to_owned()),
+        ];
+        for (path, source) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        let project = TestProject::new(root, Language::Rust);
+        let config = RustCargoConfiguration::from_files(Vec::new()).with_acquisition_complete(true);
+        let (outcome, bytes, _, _) = acquire_cargo_discovery_rows_with_configuration(
+            &project,
+            &DependencyPackLimits::default(),
+            None,
+            Some(&config),
+        );
+        let row = declared(&outcome, "app/Cargo.toml", "child", "normal");
+        assert_eq!(values(row, "cargo.lock_association").next(), Some("exact"));
+        let shared = shared_file_evidence(
+            root,
+            outcome,
+            bytes,
+            &DependencyFileEvidenceLimits::default(),
+        );
+        let row = shared
+            .rows
+            .iter()
+            .find(|row| row.kind == DependencyEvidenceKind::Declared && row.package == "child")
+            .unwrap();
+        assert_eq!(row.source.as_deref(), Some("path:child"));
+    }
+
+    #[test]
+    fn acquired_physical_workspace_pointer_preserves_inherited_lock() {
+        use brokk_bifrost_core::analyzer::{Language, project::TestProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let pointer = root.to_string_lossy().replace('\\', "/");
+        let files = [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['app']\n[workspace.dependencies]\nwidget='1'\n".to_owned(),
+            ),
+            (
+                "app/Cargo.toml",
+                format!(
+                    "[package]\nname='app'\nversion='0.1.0'\nworkspace='{pointer}'\n[dependencies]\nwidget.workspace=true\n"
+                ),
+            ),
+            (
+                "Cargo.lock",
+                format!(
+                    "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.0.0'\nsource='{CRATES_IO}'\n"
+                ),
+            ),
+        ];
+        for (path, source) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        let project = TestProject::new(root, Language::Rust);
+        let config = RustCargoConfiguration::from_files(Vec::new()).with_acquisition_complete(true);
+        let (outcome, _, _, _) = acquire_cargo_discovery_rows_with_configuration(
+            &project,
+            &DependencyPackLimits::default(),
+            None,
+            Some(&config),
+        );
+        let row = declared(&outcome, "app/Cargo.toml", "widget", "normal");
+        assert_eq!(
+            values(row, "cargo.inherited_from").next(),
+            Some("Cargo.toml")
+        );
+        assert_eq!(
+            values(row, "cargo.lock_association").next(),
+            Some("exact"),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn physical_root_resolves_workspace_pointer_but_snapshot_and_escape_do_not() {
+        let physical = root();
+        let lock = "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n";
+        let workspace = "[workspace]\nmembers=['app']\n[workspace.dependencies]\nwidget='1'\n";
+        let config = RustCargoConfiguration::from_files(Vec::new()).with_acquisition_complete(true);
+        for (pointer, cargo_root, exact) in [
+            (physical.clone(), physical.as_path(), true),
+            (physical.clone(), Path::new(""), false),
+            (
+                physical.parent().unwrap().join("outside"),
+                physical.as_path(),
+                false,
+            ),
+        ] {
+            let pointer = pointer.to_string_lossy().replace('\\', "/");
+            let app = format!(
+                "[package]\nname='app'\nversion='0.1.0'\nworkspace='{pointer}'\n[dependencies]\nwidget.workspace=true\n"
+            );
+            let selected = inputs(&[
+                ("Cargo.toml", workspace),
+                ("app/Cargo.toml", &app),
+                ("Cargo.lock", lock),
+            ]);
+            let result = cargo_file_discovery_rows_with_configuration(
+                &physical,
+                cargo_root,
+                &selected,
+                &config,
+                &DependencyPackLimits::default(),
+                None,
+            );
+            let row = declared(&result, "app/Cargo.toml", "widget", "normal");
+            assert_eq!(
+                values(row, "cargo.lock_association").next() == Some("exact"),
+                exact,
+                "{result:?}"
+            );
+            assert_eq!(row.evidence.package.is_some(), exact);
+            assert_eq!(values(row, "cargo.inherited_from").next().is_some(), exact);
+        }
+    }
+
+    #[test]
+    fn acquired_absolute_path_reaches_invalid_workspace() {
+        use brokk_bifrost_core::analyzer::{Language, project::TestProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("foreign").to_string_lossy().replace('\\', "/");
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers=['app']\n".to_owned()),
+            ("app/Cargo.toml", format!("[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nforeign={{path='{path}'}}\nfoo='1'\n")),
+            ("foreign/Cargo.toml", "[package]\nname='foreign'\nversion='0.1.0'\n[workspace]\n[workspace.dependencies]\nwidget={}\n[dependencies]\nwidget.workspace=true\n".to_owned()),
+            ("Cargo.lock", format!("version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['foo']\n[[package]]\nname='foo'\nversion='1.0.0'\nsource='{CRATES_IO}'\n")),
+        ];
+        for (path, source) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        let project = TestProject::new(root, Language::Rust);
+        let config = RustCargoConfiguration::from_files(Vec::new()).with_acquisition_complete(true);
+        let (outcome, _, _, _) = acquire_cargo_discovery_rows_with_configuration(
+            &project,
+            &DependencyPackLimits::default(),
+            None,
+            Some(&config),
+        );
+        let row = declared(&outcome, "app/Cargo.toml", "foo", "normal");
+        assert_ne!(values(row, "cargo.lock_association").next(), Some("exact"));
+        assert_eq!(
+            values(row, "cargo.workspace_incomplete").next(),
+            Some("true")
+        );
+        assert!(!outcome.complete);
+    }
+
+    #[test]
+    fn physical_absolute_reached_invalid_workspace_blocks_sibling_lock() {
+        let physical = root();
+        let path = physical
+            .join("foreign")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let app = format!(
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nforeign={{path='{path}'}}\nfoo='1'\n"
+        );
+        let lock = "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['foo']\n[[package]]\nname='foo'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n";
+        let config = RustCargoConfiguration::from_files(Vec::new()).with_acquisition_complete(true);
+        for (dependency, exact) in [("{}", false), ("'1'", true)] {
+            let foreign = format!(
+                "[package]\nname='foreign'\nversion='0.1.0'\n[workspace]\n[workspace.dependencies]\nwidget={dependency}\n[dependencies]\nwidget.workspace=true\n"
+            );
+            let selected = inputs(&[
+                ("Cargo.toml", "[workspace]\nmembers=['app']\n"),
+                ("app/Cargo.toml", &app),
+                ("foreign/Cargo.toml", &foreign),
+                ("Cargo.lock", lock),
+            ]);
+            let result = cargo_file_discovery_rows_with_configuration(
+                &physical,
+                &physical,
+                &selected,
+                &config,
+                &DependencyPackLimits::default(),
+                None,
+            );
+            let row = declared(&result, "app/Cargo.toml", "foo", "normal");
+            assert_eq!(
+                values(row, "cargo.lock_association").next() == Some("exact"),
+                exact,
+                "{result:?}"
+            );
+            if !exact {
+                assert_eq!(
+                    values(row, "cargo.workspace_incomplete").next(),
+                    Some("true")
+                );
+                assert!(!result.complete);
+            }
+        }
+        let escaped = physical
+            .parent()
+            .unwrap()
+            .join("outside")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (dependency_path, cargo_root) in [
+            (path.as_str(), Path::new("")),
+            (escaped.as_str(), physical.as_path()),
+        ] {
+            let app = format!(
+                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nforeign={{path='{dependency_path}'}}\n"
+            );
+            let selected = inputs(&[
+                ("Cargo.toml", "[workspace]\nmembers=['app']\n"),
+                ("app/Cargo.toml", &app),
+                (
+                    "foreign/Cargo.toml",
+                    "[package]\nname='foreign'\nversion='0.1.0'\n",
+                ),
+                ("Cargo.lock", lock),
+            ]);
+            let result = cargo_file_discovery_rows_with_configuration(
+                &physical,
+                cargo_root,
+                &selected,
+                &config,
+                &DependencyPackLimits::default(),
+                None,
+            );
+            let row = declared(&result, "app/Cargo.toml", "foreign", "normal");
+            assert_ne!(values(row, "cargo.lock_association").next(), Some("exact"));
+            assert!(values(row, "cargo.path_candidate").next().is_none());
+        }
+    }
+
+    #[test]
+    fn checked_member_edges_and_path_sources_preserve_lock_proofs() {
+        let workspace = "[workspace]\nmembers=['app']\n[workspace.dependencies]\nwidget='1'\n";
+        let child =
+            "[package]\nname='child'\nversion='0.1.0'\n[dependencies]\nwidget.workspace=true\n";
+        let lock = format!(
+            "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['child']\n[[package]]\nname='child'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.2.3'\nsource='{CRATES_IO}'\n"
+        );
+        for (path, contained) in [("../child", true), ("../../child", false)] {
+            let app = format!(
+                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nchild={{path='{path}'}}\n"
+            );
+            let outcome = evidence(&[
+                ("Cargo.toml", workspace),
+                ("app/Cargo.toml", &app),
+                ("child/Cargo.toml", child),
+                ("Cargo.lock", &lock),
+            ]);
+            let inherited = declared(&outcome, "child/Cargo.toml", "widget", "normal");
+            assert_eq!(
+                values(inherited, "cargo.lock_association").next() == Some("exact"),
+                contained
+            );
+            assert_eq!(
+                inherited.evidence.package.as_ref().map(|p| p.name.as_str()),
+                contained.then_some("widget")
+            );
+            let direct = declared(&outcome, "app/Cargo.toml", "child", "normal");
+            assert_eq!(
+                values(direct, "cargo.lock_association").next() == Some("exact"),
+                contained
+            );
+            assert_eq!(
+                values(direct, "cargo.path_candidate").next(),
+                contained.then_some("child/Cargo.toml")
+            );
+            let shared = shared_file_evidence(
+                &root(),
+                outcome,
+                0,
+                &DependencyFileEvidenceLimits::default(),
+            );
+            let direct = shared
+                .rows
+                .iter()
+                .find(|row| {
+                    row.kind == DependencyEvidenceKind::Declared
+                        && row.build_file == Path::new("app/Cargo.toml")
+                })
+                .unwrap();
+            assert_eq!(direct.source.as_deref(), contained.then_some("path:child"));
+            assert_eq!(direct.complete, contained);
+            assert!(!direct.byte_range.is_empty());
+            if !contained {
+                assert!(!shared.gaps.is_empty());
+                assert!(
+                    !shared
+                        .rows
+                        .iter()
+                        .any(|row| row.kind == DependencyEvidenceKind::Locked
+                            && row.declared_by.is_some())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checked_workspace_and_patch_paths_cannot_borrow_lock_authority() {
+        let lock = "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.2.3'\n";
+        for (pointer, patch, contained) in [
+            ("..", "widget", true),
+            ("../..", "widget", false),
+            ("..", "../widget", false),
+        ] {
+            let workspace = format!(
+                "[workspace]\nmembers=['app']\n[workspace.dependencies]\nwidget='1'\n[patch.crates-io]\nwidget={{path='{patch}'}}\n"
+            );
+            let app = format!(
+                "[package]\nname='app'\nversion='0.1.0'\nworkspace='{pointer}'\n[dependencies]\nwidget.workspace=true\n"
+            );
+            let outcome = evidence(&[
+                ("Cargo.toml", &workspace),
+                ("app/Cargo.toml", &app),
+                (
+                    "widget/Cargo.toml",
+                    "[package]\nname='widget'\nversion='1.2.3'\n",
+                ),
+                ("Cargo.lock", lock),
+            ]);
+            let row = declared(&outcome, "app/Cargo.toml", "widget", "normal");
+            assert_eq!(
+                values(row, "cargo.lock_association").next() == Some("exact"),
+                contained
+            );
+            assert_eq!(
+                values(row, "cargo.path_candidate").next(),
+                contained.then_some("widget/Cargo.toml")
+            );
+            if pointer == "../.." {
+                assert!(row.evidence.package.is_none());
+                assert!(values(row, "cargo.inherited_from").next().is_none());
+            }
+            if !contained {
+                let shared = shared_file_evidence(
+                    &root(),
+                    outcome,
+                    0,
+                    &DependencyFileEvidenceLimits::default(),
+                );
+                assert!(!shared.gaps.is_empty());
+                assert!(
+                    !shared
+                        .rows
+                        .iter()
+                        .any(|row| row.kind == DependencyEvidenceKind::Locked
+                            && row.declared_by.is_some())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rootless_membership_and_lock_paths_do_not_clamp_escape() {
+        let lock = decode_cargo_lockfile("version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['child']\n[[package]]\nname='child'\nversion='0.1.0'\n", Path::new("Cargo.lock")).unwrap();
+        let locks = HashMap::from_iter([(PathBuf::new(), lock)]);
+        let configuration =
+            RustCargoConfiguration::from_files(Vec::new()).with_acquisition_complete(true);
+        let child =
+            RustCargoManifestDocument::from_source("[package]\nname='child'\nversion='0.1.0'\n")
+                .unwrap();
+        for (path, is_patch, contained) in [
+            ("../child", false, true),
+            ("../../child", false, false),
+            ("child", true, true),
+            ("../child", true, false),
+        ] {
+            let workspace = if is_patch {
+                format!(
+                    "[workspace]\nmembers=['app']\n[patch.crates-io]\nchild={{path='{path}'}}\n"
+                )
+            } else {
+                "[workspace]\nmembers=['app']\n".to_owned()
+            };
+            let dependency = if is_patch {
+                "'0.1'".to_owned()
+            } else {
+                format!("{{path='{path}'}}")
+            };
+            let app = RustCargoManifestDocument::from_source(&format!(
+                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nchild={dependency}\n"
+            ))
+            .unwrap();
+            let manifests = HashMap::from_iter([
+                (
+                    PathBuf::new(),
+                    RustCargoManifestDocument::from_source(&workspace).unwrap(),
+                ),
+                (PathBuf::from("app"), app.clone()),
+                (PathBuf::from("child"), child.clone()),
+            ]);
+            if !is_patch {
+                assert_eq!(
+                    explicit_member(Path::new(""), Path::new(""), Path::new("child"), &manifests),
+                    contained
+                );
+            }
+            let raw = app.get("dependencies").unwrap().get("child").unwrap();
+            let mut provenance = Vec::new();
+            let requirement = VersionReq::parse("0.1").unwrap();
+            let association = associate(
+                Path::new(""),
+                Path::new("app"),
+                &app,
+                "child",
+                raw,
+                raw,
+                Path::new("app"),
+                "child",
+                is_patch.then_some(&requirement),
+                true,
+                Some(Path::new("")),
+                &manifests,
+                &locks,
+                &configuration,
+                &mut provenance,
+            );
+            assert_eq!(association == "exact", contained);
+            assert_eq!(
+                provenance
+                    .iter()
+                    .any(|item| item.key == "cargo.path_candidate"),
+                contained
+            );
+        }
+        let workspace =
+            RustCargoManifestDocument::from_source("[workspace]\nmembers=['app']\n").unwrap();
+        let escaped = RustCargoManifestDocument::from_source(
+            "[package]\nname='child'\nversion='0.1.0'\nworkspace='../..'\n",
+        )
+        .unwrap();
+        let manifests = HashMap::from_iter([
+            (PathBuf::new(), workspace),
+            (PathBuf::from("child"), escaped),
+        ]);
+        assert!(!explicit_member(
+            Path::new(""),
+            Path::new(""),
+            Path::new("child"),
+            &manifests
+        ));
+    }
+
+    #[test]
+    fn unresolved_path_preserves_lock_ambiguity() {
+        let outcome = evidence(&[
+            ("Cargo.toml", "[workspace]\nmembers=['app']\n"),
+            (
+                "app/Cargo.toml",
+                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nchild={path='../../child'}\n",
+            ),
+            (
+                "child/Cargo.toml",
+                "[package]\nname='child'\nversion='0.1.0'\n",
+            ),
+            (
+                "Cargo.lock",
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['child 0.1.0', 'child 0.2.0']\n[[package]]\nname='child'\nversion='0.1.0'\n[[package]]\nname='child'\nversion='0.2.0'\n",
+            ),
+        ]);
+        let row = declared(&outcome, "app/Cargo.toml", "child", "normal");
+        assert_eq!(
+            values(row, "cargo.lock_association").next(),
+            Some("ambiguous")
+        );
+        assert_eq!(values(row, "cargo.lock_candidate").count(), 2);
+        assert!(values(row, "cargo.path_candidate").next().is_none());
+    }
+
+    #[test]
+    fn unresolved_dependency_path_base_cannot_prove_lock_association() {
+        let lock = "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['child']\n[[package]]\nname='child'\nversion='0.1.0'\n";
+        for case in ["direct", "inherited", "manifest_patch"] {
+            let root = match case {
+                "inherited" => {
+                    "[workspace]\nmembers=['app']\n[workspace.dependencies]\nchild={path='app/child',base='workspace'}\n"
+                }
+                "manifest_patch" => {
+                    "[workspace]\nmembers=['app']\n[patch.crates-io]\nchild={path='app/child',base='workspace'}\n"
+                }
+                _ => "[workspace]\nmembers=['app']\n",
+            };
+            let dep = match case {
+                "direct" => "child={path='child',base='workspace'}",
+                "inherited" => "child.workspace=true",
+                _ => "child='1'",
+            };
+            let app = format!("[package]\nname='app'\nversion='0.1.0'\n[dependencies]\n{dep}\n");
+            let outcome = evidence(&[
+                ("Cargo.toml", root),
+                ("app/Cargo.toml", &app),
+                (
+                    "app/child/Cargo.toml",
+                    "[package]\nname='child'\nversion='0.1.0'\n",
+                ),
+                ("Cargo.lock", lock),
+            ]);
+            let row = declared(&outcome, "app/Cargo.toml", "child", "normal");
+            assert_ne!(
+                values(row, "cargo.lock_association").next(),
+                Some("exact"),
+                "{case}"
+            );
+            assert!(
+                values(row, "cargo.path_candidate").next().is_none(),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_path_identity_requires_a_physical_root() {
+        let absolute = root().join("child");
+        let app = format!(
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nchild={{path='{}'}}\n",
+            absolute.to_string_lossy().replace('\\', "/")
+        );
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers=['app']\n"),
+            ("app/Cargo.toml", app.as_str()),
+            (
+                "child/Cargo.toml",
+                "[package]\nname='child'\nversion='0.1.0'\n",
+            ),
+            (
+                "Cargo.lock",
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['child']\n[[package]]\nname='child'\nversion='0.1.0'\n",
+            ),
+        ];
+        for project_root in [PathBuf::new(), root()] {
+            // ProjectFile requires an absolute root; vary the projection root only.
+            let outcome = evidence(&files);
+            let shared = shared_file_evidence(
+                &project_root,
+                outcome,
+                0,
+                &DependencyFileEvidenceLimits::default(),
+            );
+            let row = shared
+                .rows
+                .iter()
+                .find(|row| {
+                    row.kind == DependencyEvidenceKind::Declared
+                        && row.build_file == Path::new("app/Cargo.toml")
+                })
+                .unwrap();
+            assert_eq!(
+                row.source.as_deref(),
+                project_root.is_absolute().then_some("path:child")
+            );
+        }
     }
 
     #[test]
@@ -2494,6 +4554,302 @@ source = "git+https://git.example/unused#abcdef"
                 values(patched, "cargo.lock_association").next(),
                 Some("exact")
             );
+        }
+    }
+
+    #[test]
+    fn excluded_literal_member_cannot_use_stale_member_lock() {
+        let app = "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nfoo='1'\n";
+        let lock = |version: &str| {
+            format!(
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['foo']\n[[package]]\nname='foo'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
+            )
+        };
+        let root_lock = lock("1.0.0");
+        let stale_lock = lock("1.1.0");
+        for (members, exact) in [
+            ("['app']", false),
+            ("['./app']", false),
+            ("['a*','app']", false),
+            ("['a*']", true),
+        ] {
+            let root = format!("[workspace]\nmembers={members}\nexclude=['app']\n");
+            let outcome = evidence(&[
+                ("Cargo.toml", &root),
+                ("app/Cargo.toml", app),
+                ("Cargo.lock", &root_lock),
+                ("app/Cargo.lock", &stale_lock),
+            ]);
+            let row = declared(&outcome, "app/Cargo.toml", "foo", "normal");
+            // Baseline membership leaves the excluded literal unresolved; do
+            // not promote the stale member lock to exact authority. Cargo uses
+            // the member lock only for the glob-only exclusion control.
+            assert_eq!(
+                values(row, "cargo.lock_association").next() == Some("exact"),
+                exact,
+                "members={members}: {outcome:?}"
+            );
+            if exact {
+                assert_eq!(
+                    values(row, "cargo.workspace_manifest").next(),
+                    Some("app/Cargo.toml")
+                );
+            } else {
+                assert!(values(row, "cargo.lock_candidate").next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn excluded_package_uses_its_own_invocation_and_lock() {
+        let member = "[package]\nname='member'\nversion='0.1.0'\n[dependencies]\nbroken.workspace=true\nfoo='1'\n";
+        let excluded = "[package]\nname='excluded'\nversion='0.1.0'\n[dependencies]\nfoo='1'\n";
+        let lock = |owner: &str, version: &str| {
+            format!(
+                "version=4\n[[package]]\nname='{owner}'\nversion='0.1.0'\ndependencies=['foo']\n[[package]]\nname='foo'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
+            )
+        };
+        let owner_lock = lock("member", "1.0.0");
+        let excluded_lock = lock("excluded", "1.1.0");
+        for (entry, excluded_exact) in [("{}", true), ("{version='1', optional=true}", false)] {
+            let workspace = format!(
+                "[workspace]\nmembers=['member']\nexclude=['excluded']\n[workspace.dependencies]\nbroken={entry}\nstolen='1'\n"
+            );
+            let outcome = evidence(&[
+                ("Cargo.toml", &workspace),
+                ("member/Cargo.toml", member),
+                ("excluded/Cargo.toml", excluded),
+                ("Cargo.lock", &owner_lock),
+                ("excluded/Cargo.lock", &excluded_lock),
+            ]);
+            let member_row = declared(&outcome, "member/Cargo.toml", "foo", "normal");
+            let excluded_row = declared(&outcome, "excluded/Cargo.toml", "foo", "normal");
+
+            assert_ne!(
+                values(member_row, "cargo.lock_association").next(),
+                Some("exact")
+            );
+            assert_eq!(
+                values(excluded_row, "cargo.lock_association").next() == Some("exact"),
+                excluded_exact,
+                "{outcome:?}"
+            );
+            if excluded_exact {
+                assert_eq!(
+                    values(excluded_row, "cargo.workspace_manifest").next(),
+                    Some("excluded/Cargo.toml")
+                );
+                assert!(
+                    values(excluded_row, "cargo.lock_candidate")
+                        .next()
+                        .is_some()
+                );
+                assert!(
+                    values(excluded_row, "cargo.workspace_incomplete")
+                        .next()
+                        .is_none()
+                );
+            }
+            assert!(!outcome.complete);
+            let bad_excluded = format!("{excluded}stolen.workspace=true\n");
+            let inherited = evidence(&[
+                ("Cargo.toml", &workspace),
+                ("member/Cargo.toml", member),
+                ("excluded/Cargo.toml", &bad_excluded),
+                ("Cargo.lock", &owner_lock),
+                ("excluded/Cargo.lock", &excluded_lock),
+            ]);
+            let stolen = declared(&inherited, "excluded/Cargo.toml", "stolen", "normal");
+            assert!(stolen.evidence.package.is_none());
+            assert!(values(stolen, "cargo.inherited_from").next().is_none());
+            assert_ne!(
+                values(stolen, "cargo.lock_association").next(),
+                Some("exact")
+            );
+        }
+    }
+
+    #[test]
+    fn reached_valid_package_ignores_its_unrelated_invalid_workspace_sibling() {
+        let ws = "[workspace]\nmembers=['app']\n";
+        let app = "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nforeign={path='../../foreign/good'}\nfoo='1'\n";
+        let foreign = "[workspace]\nmembers=['good','bad']\n[workspace.dependencies]\nwidget={}\n";
+        let good = "[package]\nname='foreign'\nversion='0.1.0'\n";
+        let bad = "[package]\nname='bad'\nversion='0.1.0'\n[dependencies]\nwidget.workspace=true\n";
+        let lock = "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['foo']\n[[package]]\nname='foo'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n";
+        let outcome = evidence(&[
+            ("ws/Cargo.toml", ws),
+            ("ws/app/Cargo.toml", app),
+            ("foreign/Cargo.toml", foreign),
+            ("foreign/good/Cargo.toml", good),
+            ("foreign/bad/Cargo.toml", bad),
+            ("ws/Cargo.lock", lock),
+        ]);
+        let row = declared(&outcome, "ws/app/Cargo.toml", "foo", "normal");
+        assert_eq!(
+            values(row, "cargo.lock_association").next(),
+            Some("exact"),
+            "{outcome:?}"
+        );
+        assert!(values(row, "cargo.workspace_incomplete").next().is_none());
+        assert!(!outcome.complete);
+    }
+
+    #[test]
+    fn reached_invalid_workspace_withholds_invocation_lock_authority() {
+        let root_manifest = "[workspace]\nmembers=['app']\n";
+        let app = "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nforeign={path='../../foreign'}\nfoo='1'\n";
+        let foreign = |entry: &str| {
+            format!(
+                "[package]\nname='foreign'\nversion='0.1.0'\n[workspace]\n[workspace.dependencies]\nwidget={entry}\n[dependencies]\nwidget.workspace=true\n"
+            )
+        };
+        let other =
+            "[package]\nname='other'\nversion='0.1.0'\n[workspace]\n[dependencies]\nfoo='1'\n";
+        let lock = |owner: &str| {
+            format!(
+                "version=4\n[[package]]\nname='{owner}'\nversion='0.1.0'\ndependencies=['foo']\n[[package]]\nname='foo'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
+            )
+        };
+        let app_lock = lock("app");
+        let other_lock = lock("other");
+        for (entry, invalid) in [("{}", true), ("'1'", false)] {
+            let foreign_manifest = foreign(entry);
+            let outcome = evidence(&[
+                ("ws/Cargo.toml", root_manifest),
+                ("ws/app/Cargo.toml", app),
+                ("foreign/Cargo.toml", &foreign_manifest),
+                ("other/Cargo.toml", other),
+                ("ws/Cargo.lock", &app_lock),
+                ("other/Cargo.lock", &other_lock),
+            ]);
+            let app_row = declared(&outcome, "ws/app/Cargo.toml", "foo", "normal");
+            let other_row = declared(&outcome, "other/Cargo.toml", "foo", "normal");
+            assert_eq!(
+                values(app_row, "cargo.lock_association").next() == Some("exact"),
+                !invalid,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                values(other_row, "cargo.lock_association").next(),
+                Some("exact"),
+                "{outcome:?}"
+            );
+            if invalid {
+                assert_eq!(
+                    values(app_row, "cargo.workspace_incomplete").next(),
+                    Some("true")
+                );
+                assert!(!outcome.complete);
+            }
+        }
+    }
+
+    #[test]
+    fn effective_patch_failure_withholds_static_lock_authority() {
+        let files = [
+            (
+                "ws/Cargo.toml",
+                "[workspace]\nmembers=['app']\n[workspace.dependencies]\nwidget={}\n[patch.crates-io]\nfoo={path='bad'}\n",
+            ),
+            (
+                "ws/app/Cargo.toml",
+                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nfoo='1'\n",
+            ),
+            (
+                "ws/bad/Cargo.toml",
+                "[package]\nname='foo'\nversion='1.0.0'\n[dependencies]\nwidget.workspace=true\n",
+            ),
+            (
+                "ws/good/Cargo.toml",
+                "[package]\nname='foo'\nversion='1.0.0'\n",
+            ),
+            (
+                "ws/Cargo.lock",
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['foo']\n[[package]]\nname='foo'\nversion='1.0.0'\n",
+            ),
+        ];
+        for (entry, expect_failure) in [
+            ("path='bad'", true),
+            ("path='good'", false),
+            ("path='good',base='workspace'", true),
+        ] {
+            let document = RustCargoConfigDocument::from_source_bytes(
+                format!("[patch.crates-io]\nfoo={{{entry}}}\n").as_bytes(),
+            )
+            .unwrap();
+            let configuration = RustCargoConfiguration::from_files([(
+                PathBuf::from("ws/.cargo/config.toml"),
+                document,
+            )])
+            .with_acquisition_complete(true);
+            let result = cargo_file_discovery_rows_with_configuration(
+                &root(),
+                &root(),
+                &inputs(&files),
+                &configuration,
+                &DependencyPackLimits::default(),
+                None,
+            );
+            let row = declared(&result, "ws/app/Cargo.toml", "foo", "normal");
+            assert_eq!(
+                values(row, "cargo.workspace_incomplete").next().is_some(),
+                expect_failure
+            );
+            if expect_failure {
+                assert_ne!(values(row, "cargo.lock_association").next(), Some("exact"));
+                assert!(!result.complete);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_inherited_sibling_prevents_workspace_lock_authority() {
+        let workspace =
+            "[workspace]\nmembers=['app','bad']\n[workspace.dependencies]\nwidget='1'\nbroken={}\n";
+        let app = "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nwidget.workspace=true\n";
+        let bad =
+            "[package]\nname='bad'\nversion='0.1.0'\n[build-dependencies]\nbroken.workspace=true\n";
+        let lock = "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['widget']\n[[package]]\nname='widget'\nversion='1.0.0'\n";
+        let outcome = evidence(&[
+            ("Cargo.toml", workspace),
+            ("app/Cargo.toml", app),
+            ("bad/Cargo.toml", bad),
+            ("Cargo.lock", lock),
+        ]);
+        assert!(!outcome.complete);
+        let row = declared(&outcome, "app/Cargo.toml", "widget", "normal");
+        assert_ne!(values(row, "cargo.lock_association").next(), Some("exact"));
+        assert_eq!(
+            values(row, "cargo.workspace_incomplete").next(),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn workspace_dependency_validation_is_staged_and_defaults_follow_edition() {
+        for entry in [
+            "optional=false, workspace='ignored'",
+            "version='1', workspace=7",
+        ] {
+            let source = format!("[workspace]\n[workspace.dependencies]\nunused={{{entry}}}\n");
+            let doc = RustCargoManifestDocument::from_source(&source).unwrap();
+            assert!(validate_manifest(&doc).is_ok(), "{source}");
+        }
+        let bad = RustCargoManifestDocument::from_source(
+            "[workspace]\n[workspace.dependencies]\nbad={version='1', optional=true}\n",
+        )
+        .unwrap();
+        assert!(validate_manifest(&bad).is_err());
+
+        for (edition, expected) in [("2021", "true"), ("2024", "false")] {
+            let workspace = "[workspace]\nmembers=['app']\n[workspace.dependencies]\nwidget={version='1', default-features=true}\n";
+            let member = format!(
+                "[package]\nname='app'\nversion='0.1.0'\nedition='{edition}'\n[dependencies]\nwidget={{workspace=true,default-features=false}}\n"
+            );
+            let outcome = evidence(&[("Cargo.toml", workspace), ("app/Cargo.toml", &member)]);
+            let row = declared(&outcome, "app/Cargo.toml", "widget", "normal");
+            assert_eq!(values(row, "cargo.default_features").next(), Some(expected));
         }
     }
 
@@ -2792,7 +5148,7 @@ source = "git+https://git.example/unused#abcdef"
             .map(|row| row.id.clone())
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(declaration_ids.len(), 5);
-        let (locked, diagnostics, cancelled) = cargo_lock_activation_rows_from_outcome(outcome);
+        let (locked, diagnostics, cancelled, _) = cargo_lock_activation_rows_from_outcome(outcome);
         assert!(!cancelled);
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         assert_eq!(
@@ -2816,6 +5172,57 @@ source = "git+https://git.example/unused#abcdef"
                 "#14012: locked roots are currently global: {root}"
             );
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18373: unresolved Cargo configuration erased another owner's ambiguous lock blockers"
+    )]
+    fn unresolved_owner_preserves_other_owners_ambiguous_candidates() {
+        let alpha = "[package]\nname='alpha'\nversion='0.1.0'\n[dependencies]\nwidget='*'\n";
+        let beta = alpha.replace("alpha", "beta");
+        let lock = LOCK.replace(
+            "name = \"beta\"\nversion = \"0.1.0\"\ndependencies = [\"widget 2.3.4 (registry+https://github.com/rust-lang/crates.io-index)\"]",
+            "name = \"beta\"\nversion = \"0.1.0\"\ndependencies = [\"widget 1.2.3 (registry+https://github.com/rust-lang/crates.io-index)\", \"widget 2.3.4 (registry+https://github.com/rust-lang/crates.io-index)\"]",
+        );
+        let outcome = evidence(&[
+            ("alpha/Cargo.toml", alpha),
+            ("beta/Cargo.toml", &beta),
+            ("alpha/Cargo.lock", &lock),
+            ("beta/Cargo.lock", &lock),
+            (
+                "alpha/.cargo/config.toml",
+                "[source.crates-io]\nreplace-with='private'\n",
+            ),
+        ]);
+        let beta_row = declared(&outcome, "beta/Cargo.toml", "widget", "normal");
+        assert_eq!(
+            values(beta_row, "cargo.lock_association").next(),
+            Some("ambiguous")
+        );
+        assert_eq!(values(beta_row, "cargo.lock_candidate").count(), 2);
+        let (rows, diagnostics, _, ambiguous) = cargo_lock_activation_rows_from_outcome(outcome);
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == "rust.lockfile.unresolved_configuration_activation")
+        );
+        let mut configured = vec![ResolvedDependency::undeclared_scope(
+            "configured".into(),
+            activation("widget", Some(Version::new(1, 2, 3))),
+            Vec::new(),
+            Vec::new(),
+        )];
+        brokk_bifrost_analysis::analyzer::dependency_support::block_ambiguous_packages(
+            &mut configured,
+            "cargo",
+            &ambiguous,
+        );
+        assert!(
+            configured[0].evidence.authored_block.is_some(),
+            "{ambiguous:?}"
+        );
     }
 
     #[test]
@@ -2844,7 +5251,7 @@ source = "git+https://git.example/unused#abcdef"
             .next(),
             Some("exact")
         );
-        let (activation, diagnostics, _) = cargo_lock_activation_rows_from_outcome(outcome);
+        let (activation, diagnostics, _, _) = cargo_lock_activation_rows_from_outcome(outcome);
         assert!(activation.is_empty());
         assert!(diagnostics.iter().any(
             |diagnostic| diagnostic.code == "rust.lockfile.unresolved_configuration_activation"

@@ -9,26 +9,27 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionIdentifierRole, ResolutionMemberKind, ResolutionMemberOwnerFact, ResolutionNamespace,
     ResolutionSiteFact, ResolutionSiteId, ResolutionSiteKind, ResolutionTypeTransferKind,
 };
+use brokk_bifrost_resolution_api::resolution::snapshot_api::SelectedFactResolutionSnapshotApi;
 
 use crate::analyzer::resolution::LoweredTypedFragment;
-use crate::analyzer::resolution::fact_lowering::{
-    LoweredResolutionFragment, LoweredSemanticRole, lexical_lookup_routes, lookup_routes,
-    lookup_semantic, mounted_site_semantic,
-};
-use crate::analyzer::resolution::fact_resolution::{
+use crate::analyzer::resolution::answer_dto::{
     FactBatchedReferenceAnswer, FactCallableReceiverTargetDisposition, FactReferenceBatchAnswer,
-    FactReferenceReceiverGap, FactResolutionBatchSummary, SelectedFactResolutionSnapshot,
+    FactReferenceReceiverGap, FactResolutionBatchSummary,
 };
-use crate::analyzer::resolution::fact_source::{
-    FactResolutionSource, language_callables_occupy_value_namespace,
-};
+use crate::analyzer::resolution::fact_source::language_callables_occupy_value_namespace;
+use crate::analyzer::resolution::lexical_identity::{lookup_semantic, mounted_site_semantic};
 use crate::analyzer::resolution::local_identity::ResolutionIdentityTranslation;
-use crate::analyzer::resolution::worker_transport::WorkerAnswer;
+use crate::analyzer::resolution::lowering_dto::LoweredResolutionFragment;
 use crate::analyzer::resolution::{
     FactCallableReceiverChannels, FactReferenceSiteMetadata, MAX_REFERENCE_SEEDS_PER_BATCH,
     ResolutionBatchMetrics,
 };
+use crate::analyzer::store::worker_transport::WorkerAnswer;
 use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+use brokk_bifrost_resolution_api::resolution::lookup_routes::{
+    lexical_lookup_routes, lookup_routes,
+};
+use brokk_bifrost_resolution_api::resolution::lowering_dto::LoweredSemanticRole;
 use brokk_bifrost_store_api::resolution::BindingFragmentId;
 use brokk_bifrost_store_api::resolution::ResolutionAnswer;
 use brokk_bifrost_store_api::resolution::ResolutionCompletion;
@@ -55,7 +56,7 @@ use brokk_bifrost_store_api::reference_vocabulary::EdgeIncompleteReason;
 use brokk_bifrost_store_api::reference_vocabulary::EdgeSite;
 use brokk_bifrost_store_api::reference_vocabulary::is_same_owner_member_reference;
 use brokk_bifrost_store_api::reference_vocabulary::{
-    ReferenceEdgeRow, WithheldCallee, WithheldReference,
+    ReferenceEdgeRow, WithheldCallee, WithheldReference, WithheldReferenceReason,
 };
 #[cfg(any(test, feature = "test-support"))]
 use std::cmp::Ordering;
@@ -557,6 +558,7 @@ impl<'analyzer> NativeReferenceEdgeBatchProjector<'analyzer> {
     pub(crate) fn new(analyzer: &'analyzer dyn IAnalyzer) -> Self {
         Self {
             catalog: FactReferenceEdgeCatalog::new(analyzer),
+            // The projector belongs to one selected stage and is dropped with it.
             owner_relations: OwnerRelationMemo::default(),
             projected_definitions: HashSet::default(),
         }
@@ -1986,14 +1988,11 @@ impl SelectedReferenceEdgeMembership {
     }
 }
 
-fn validate_selected_reference_edge_membership<S>(
-    selected: &SelectedFactResolutionSnapshot<'_, S>,
+fn validate_selected_reference_edge_membership(
+    selected: &dyn SelectedFactResolutionSnapshotApi,
     catalog: &FactReferenceEdgeCatalog<'_>,
     cancellation: &CancellationToken,
-) -> StoreResult<Option<SelectedReferenceEdgeMembership>>
-where
-    S: FactResolutionSource,
-{
+) -> StoreResult<Option<SelectedReferenceEdgeMembership>> {
     let Some(snapshot_fragments) = selected.selected_fragments() else {
         return Ok(None);
     };
@@ -2028,15 +2027,12 @@ where
 /// invariant. Consumer-specific graph or query checks belong at their call
 /// sites, not in a second copy of this fragment/file authority.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn validate_selected_reference_edge_coverage<S>(
+pub(crate) fn validate_selected_reference_edge_coverage(
     analyzer: &dyn IAnalyzer,
-    selected: &SelectedFactResolutionSnapshot<'_, S>,
+    selected: &dyn SelectedFactResolutionSnapshotApi,
     catalog: &FactReferenceEdgeCatalog<'_>,
     cancellation: &CancellationToken,
-) -> StoreResult<Option<SelectedReferenceEdgeCoverage>>
-where
-    S: FactResolutionSource,
-{
+) -> StoreResult<Option<SelectedReferenceEdgeCoverage>> {
     let Some(membership) =
         validate_selected_reference_edge_membership(selected, catalog, cancellation)?
     else {
@@ -2453,6 +2449,7 @@ const fn inverse_reason_rank(reason: &EdgeIncompleteReason) -> u8 {
         EdgeIncompleteReason::ForwardMetadataIncomplete => 9,
         EdgeIncompleteReason::InverseIndexReferenceEnumerationIncomplete => 10,
         EdgeIncompleteReason::InverseIndexResolutionIncomplete => 11,
+        EdgeIncompleteReason::RustUnownedReverseCaller => 21,
         EdgeIncompleteReason::InverseIndexAdmissionIncomplete => 12,
         EdgeIncompleteReason::InverseIndexMetadataIncomplete => 13,
         EdgeIncompleteReason::InverseIndexTargetUncovered => 14,
@@ -2829,16 +2826,13 @@ impl SelectedReferenceInverseIndexAccumulator {
 /// Stream the complete selected canonical edge operation once into a
 /// generation-bound inverse target index.
 #[cfg(any(test, feature = "test-support"))]
-pub fn build_selected_reference_inverse_index<S>(
+pub fn build_selected_reference_inverse_index(
     analyzer: &dyn IAnalyzer,
-    selected: &SelectedFactResolutionSnapshot<'_, S>,
+    selected: &dyn SelectedFactResolutionSnapshotApi,
     catalog: &FactReferenceEdgeCatalog<'_>,
     maximum_batch_size: usize,
     cancellation: &CancellationToken,
-) -> StoreResult<SelectedReferenceInverseIndexBuildOutcome>
-where
-    S: FactResolutionSource,
-{
+) -> StoreResult<SelectedReferenceInverseIndexBuildOutcome> {
     if cancellation.is_cancelled() {
         return Ok(SelectedReferenceInverseIndexBuildOutcome::Cancelled);
     }
@@ -3329,11 +3323,13 @@ fn note_undrawn_target(
     withheld: &mut Vec<WithheldReference>,
     site: Option<&EdgeSite>,
     target: &CodeUnit,
+    reason: WithheldReferenceReason,
 ) {
     if let Some(site) = site {
         let reference = WithheldReference {
             site: site.clone(),
             callee: WithheldCallee::Declaration(target.clone()),
+            reason,
         };
         if !withheld.contains(&reference) {
             withheld.push(reference);
@@ -3576,7 +3572,7 @@ pub fn binding_gap_domain_without_metadata(
 }
 
 enum FactProjectedReferenceOwner {
-    Unknown,
+    Unknown(WithheldReferenceReason),
     Root,
     Declaration(CodeUnit),
 }
@@ -3584,7 +3580,7 @@ enum FactProjectedReferenceOwner {
 impl FactProjectedReferenceOwner {
     const fn enclosing(&self) -> Option<&CodeUnit> {
         match self {
-            Self::Unknown | Self::Root => None,
+            Self::Unknown(_) | Self::Root => None,
             Self::Declaration(owner) => Some(owner),
         }
     }
@@ -3695,9 +3691,11 @@ fn reference_owner(
         );
         push_edge_reason(
             reasons,
-            EdgeIncompleteReason::AxisUnsupported(EdgeAxis::OwnerClassification),
+            WithheldReferenceReason::UnknownReferenceOwner.edge_reason(),
         );
-        return Ok(FactProjectedReferenceOwner::Unknown);
+        return Ok(FactProjectedReferenceOwner::Unknown(
+            WithheldReferenceReason::UnknownReferenceOwner,
+        ));
     };
     let Some(owner) = owner else {
         return Ok(FactProjectedReferenceOwner::Root);
@@ -3727,9 +3725,11 @@ fn reference_owner(
             );
             push_edge_reason(
                 reasons,
-                EdgeIncompleteReason::AxisUnsupported(EdgeAxis::OwnerClassification),
+                WithheldReferenceReason::OutOfGraphReferenceOwner.edge_reason(),
             );
-            Ok(FactProjectedReferenceOwner::Unknown)
+            Ok(FactProjectedReferenceOwner::Unknown(
+                WithheldReferenceReason::OutOfGraphReferenceOwner,
+            ))
         }
     }
 }
@@ -3808,6 +3808,7 @@ pub fn project_fact_reference_edge_batch(
                             withheld_references.push(WithheldReference {
                                 site: site.clone(),
                                 callee: WithheldCallee::Named(name.clone()),
+                                reason: WithheldReferenceReason::MissingSiteMetadata,
                             })
                         }
                         _ => unresolved_names = None,
@@ -3821,13 +3822,14 @@ pub fn project_fact_reference_edge_batch(
                                 &mut withheld_references,
                                 site.as_ref(),
                                 declaration,
+                                WithheldReferenceReason::MissingSiteMetadata,
                             );
                         }
                     }
                 }
                 push_edge_reason(
                     &mut reasons,
-                    EdgeIncompleteReason::ForwardMetadataIncomplete,
+                    WithheldReferenceReason::MissingSiteMetadata.edge_reason(),
                 );
             }
             continue;
@@ -3870,11 +3872,17 @@ pub fn project_fact_reference_edge_batch(
             continue;
         };
 
-        if matches!(
+        let open_binding_reason = if matches!(
             classify_fact_reference_binding(binding),
             FactReferenceBindingShape::Incomplete { .. }
-        ) || undecided_callable_receiver_site(answer)
-        {
+        ) {
+            Some(WithheldReferenceReason::IncompleteBinding)
+        } else if undecided_callable_receiver_site(answer) {
+            Some(WithheldReferenceReason::UndecidedCallableReceiver)
+        } else {
+            None
+        };
+        if let Some(open_binding_reason) = open_binding_reason {
             push_edge_gap(
                 &mut gaps,
                 FactReferenceEdgeGap::IncompleteBinding {
@@ -3882,10 +3890,7 @@ pub fn project_fact_reference_edge_batch(
                     domain: reference_domain,
                 },
             );
-            push_edge_reason(
-                &mut reasons,
-                EdgeIncompleteReason::ForwardResolutionIncomplete,
-            );
+            push_edge_reason(&mut reasons, open_binding_reason.edge_reason());
             if let Some(targets) = answer.scoped_withheld_targets() {
                 // The producer has already scoped this open label to possible
                 // attribute declarations. A name-only row would also withhold
@@ -3894,7 +3899,12 @@ pub fn project_fact_reference_edge_batch(
                     if let FactReferenceEdgeDeclaration::Graph(declaration) =
                         catalog.declaration(target)?
                     {
-                        note_undrawn_target(&mut withheld_references, site.as_ref(), declaration);
+                        note_undrawn_target(
+                            &mut withheld_references,
+                            site.as_ref(),
+                            declaration,
+                            open_binding_reason,
+                        );
                     }
                 }
             } else {
@@ -3903,10 +3913,11 @@ pub fn project_fact_reference_edge_batch(
                     .reference_facts
                     .get(&answer.reference())
                     .map(|(name, _)| name.clone());
-                unresolved_sites
-                    .entry(key)
-                    .or_default()
-                    .push((site.clone(), name));
+                unresolved_sites.entry(key).or_default().push((
+                    site.clone(),
+                    name,
+                    open_binding_reason,
+                ));
             }
         }
 
@@ -3960,12 +3971,17 @@ pub fn project_fact_reference_edge_batch(
                     );
                     push_edge_reason(
                         &mut reasons,
-                        EdgeIncompleteReason::ForwardAdmissionIncomplete,
+                        WithheldReferenceReason::ReceiverAdmission(gap).edge_reason(),
                     );
                     // A drawn external edge already reaches the target; the
                     // undecided channel can add a row, never its first one.
                     if !admission.external_candidate() {
-                        note_undrawn_target(&mut withheld_references, site.as_ref(), &target);
+                        note_undrawn_target(
+                            &mut withheld_references,
+                            site.as_ref(),
+                            &target,
+                            WithheldReferenceReason::ReceiverAdmission(gap),
+                        );
                     }
                 }
                 if admission.external_candidate() || admission.same_owner_inventory() {
@@ -3989,10 +4005,10 @@ pub fn project_fact_reference_edge_batch(
                 &mut gaps,
                 &mut reasons,
             )?;
-            if matches!(enclosing, FactProjectedReferenceOwner::Unknown) {
+            if let FactProjectedReferenceOwner::Unknown(reason) = &enclosing {
                 // A row without a source owner is no graph edge.
                 for (_, target) in &graph_projections {
-                    note_undrawn_target(&mut withheld_references, site.as_ref(), target);
+                    note_undrawn_target(&mut withheld_references, site.as_ref(), target, *reason);
                 }
             }
             let mut emitted = HashSet::default();
@@ -4073,10 +4089,10 @@ pub fn project_fact_reference_edge_batch(
             &mut gaps,
             &mut reasons,
         )?;
-        if matches!(enclosing, FactProjectedReferenceOwner::Unknown) {
+        if let FactProjectedReferenceOwner::Unknown(reason) = &enclosing {
             // A row without a source owner is no graph edge.
             for (_, target) in &graph_targets {
-                note_undrawn_target(&mut withheld_references, site.as_ref(), target);
+                note_undrawn_target(&mut withheld_references, site.as_ref(), target, *reason);
             }
         }
         let mut emitted = HashSet::default();
@@ -4089,7 +4105,7 @@ pub fn project_fact_reference_edge_batch(
                     ResolutionSiteKind::ValueReference | ResolutionSiteKind::MemberReference
                 );
             let admission_unknown = match &enclosing {
-                FactProjectedReferenceOwner::Unknown => true,
+                FactProjectedReferenceOwner::Unknown(_) => true,
                 FactProjectedReferenceOwner::Root => false,
                 FactProjectedReferenceOwner::Declaration(_) => {
                     owner_relation == OwnerRelation::Unknown
@@ -4107,9 +4123,20 @@ pub fn project_fact_reference_edge_batch(
                 );
                 push_edge_reason(
                     &mut reasons,
-                    EdgeIncompleteReason::ForwardAdmissionIncomplete,
+                    WithheldReferenceReason::UnclassifiedOwnerRelation.edge_reason(),
                 );
-                note_undrawn_target(&mut withheld_references, site.as_ref(), &target);
+                // Without a source owner the admission is unknown because of
+                // that owner, not the receiver; the owner reason above already
+                // withheld this target. A known owner whose relation to the
+                // target cannot be classified withholds it for that relation.
+                if !matches!(enclosing, FactProjectedReferenceOwner::Unknown(_)) {
+                    note_undrawn_target(
+                        &mut withheld_references,
+                        site.as_ref(),
+                        &target,
+                        WithheldReferenceReason::UnclassifiedOwnerRelation,
+                    );
+                }
                 continue;
             }
             let same_owner_inventory = value_like
@@ -4166,12 +4193,13 @@ pub fn project_fact_reference_edge_batch(
         }
     }
     for alternatives in unresolved_sites.into_values() {
-        for (site, name) in alternatives {
+        for (site, name, reason) in alternatives {
             match (site, name) {
                 (Some(site), Some(name)) => {
                     let reference = WithheldReference {
                         site,
                         callee: WithheldCallee::Named(name),
+                        reason,
                     };
                     if !withheld_references.contains(&reference) {
                         withheld_references.push(reference);
@@ -4234,16 +4262,13 @@ fn include_batch_edge_reasons(
 /// provisional until this function returns a non-cancelled summary. A source,
 /// catalog, or callback error returns `Err`; cancellation returns zero accepted
 /// cardinalities plus `Cancelled`, invalidating every prior callback stage.
-pub fn stage_selected_reference_edge_batches<S>(
-    selected: &SelectedFactResolutionSnapshot<'_, S>,
+pub fn stage_selected_reference_edge_batches(
+    selected: &dyn SelectedFactResolutionSnapshotApi,
     catalog: &FactReferenceEdgeCatalog<'_>,
     maximum_batch_size: usize,
     cancellation: &CancellationToken,
     stager: &mut dyn FnMut(&FactReferenceEdgeBatch) -> StoreResult<()>,
-) -> StoreResult<FactReferenceEdgeSummary>
-where
-    S: FactResolutionSource,
-{
+) -> StoreResult<FactReferenceEdgeSummary> {
     assert!(
         (1..=MAX_REFERENCE_SEEDS_PER_BATCH).contains(&maximum_batch_size),
         "reference edge batch size must be in 1..={MAX_REFERENCE_SEEDS_PER_BATCH}"
@@ -4257,6 +4282,7 @@ where
     let mut reference_count = 0_usize;
     let mut edge_count = 0_usize;
     let mut batch_count = 0_usize;
+    // This local memo cannot escape the selected snapshot's staging call.
     let mut owner_relations = OwnerRelationMemo::default();
     let summary: FactResolutionBatchSummary =
         selected.stage_all_reference_batches(maximum_batch_size, cancellation, &mut |batch| {

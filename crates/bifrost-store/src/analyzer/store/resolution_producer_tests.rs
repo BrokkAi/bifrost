@@ -176,12 +176,15 @@ fn assert_bounded_complete_analysis_plan(plan: &[String]) {
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn persist_one(store: &AnalyzerStore, prepared: PreparedParsedBlob) -> PersistBatchStats {
+pub fn persist_one(
+    store: &AnalyzerStore,
+    prepared: PreparedParsedBlob,
+) -> Result<PersistBatchStats> {
     let (outcomes, stats) =
-        store.persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION);
+        store.persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION)?;
     assert_eq!(outcomes.len(), 1);
     assert!(outcomes[0].error.is_none(), "{:#?}", outcomes[0].error);
-    stats
+    Ok(stats)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1057,6 +1060,76 @@ fn complete_analysis_queries_seek_persistent_authority_tables() {
 }
 
 #[cfg(test)]
+pub(super) fn cost_plan_tree(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[rusqlite::types::Value],
+) -> Vec<(i64, i64, String)> {
+    conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn root_route_certificate_temporary_steps(plan: &[(i64, i64, String)]) -> Vec<usize> {
+    let descendant = |mut id: i64, ancestor: i64| {
+        for _ in 0..plan.len() {
+            if id == ancestor {
+                return true;
+            }
+            let Some((_, parent, _)) = plan.iter().find(|(node, _, _)| *node == id) else {
+                break;
+            };
+            id = *parent;
+        }
+        false
+    };
+    let has_probes = |root: i64| {
+        [
+            "SEARCH seal USING INDEX rust_placement_root_route_seals_blob (blob_id=?)",
+            "SEARCH selection USING INDEX rust_placement_root_route_selections_product (summary_id=? AND rel_path=? AND blob_id=? AND product_digest=?)",
+            "SEARCH publication USING PRIMARY KEY (workspace_id=? AND lang=? AND generation=? AND revision>?)",
+        ].iter().all(|probe| plan.iter().any(|(id, _, detail)| descendant(*id, root) && detail.replace("USING COVERING INDEX", "USING INDEX").contains(*probe)))
+    };
+    let scopes: Vec<_> = plan
+        .iter()
+        .filter(|(id, _, detail)| {
+            detail.starts_with("CORRELATED SCALAR SUBQUERY ") && has_probes(*id)
+        })
+        .map(|(id, _, _)| *id)
+        .collect();
+    assert!(
+        !scopes.is_empty(),
+        "missing correlated per-blob certificate probes: {plan:#?}"
+    );
+    let mut allowed = Vec::new();
+    for (id, _, detail) in plan {
+        let Some(name) = detail.strip_prefix("CO-ROUTINE ") else {
+            continue;
+        };
+        if !name.starts_with("(subquery-") || !name.ends_with(')') || !has_probes(*id) {
+            continue;
+        }
+        let Some(scope) = scopes.iter().find(|scope| descendant(*id, **scope)) else {
+            continue;
+        };
+        for (index, (node, _, step)) in plan.iter().enumerate() {
+            if (step == "USE TEMP B-TREE FOR DISTINCT" && descendant(*node, *id))
+                || (step == &format!("SCAN {name}") && descendant(*node, *scope))
+            {
+                allowed.push(index);
+            }
+        }
+    }
+    allowed
+}
+
+#[cfg(test)]
 #[test]
 fn stale_generation_reclamation_cost_plan_uses_gc_order_and_keyed_probes() {
     let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
@@ -1064,17 +1137,16 @@ fn stale_generation_reclamation_cost_plan_uses_gc_order_and_keyed_probes() {
     let sql = stale_generation_blob_costs_sql(&conn).unwrap();
     for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
         state.install(&conn);
-        let plan = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .expect("prepare stale-generation GC plan")
-            .query_map([], |row| row.get::<_, String>(3))
-            .expect("query stale-generation GC plan")
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .expect("read stale-generation GC plan");
-
+        let tree = cost_plan_tree(&conn, &sql, &[]);
+        let ephemeral = root_route_certificate_temporary_steps(&tree);
+        let plan: Vec<_> = tree.into_iter().map(|(_, _, detail)| detail).collect();
         let scans = plan
             .iter()
-            .filter_map(|detail| {
+            .enumerate()
+            .filter_map(|(index, detail)| {
+                if ephemeral.contains(&index) {
+                    return None;
+                }
                 detail
                     .split_once("SCAN ")
                     .and_then(|(_, tail)| tail.split_ascii_whitespace().next())
@@ -1103,9 +1175,10 @@ fn stale_generation_reclamation_cost_plan_uses_gc_order_and_keyed_probes() {
         }
         assert_plan_search(
             &plan,
-            "referrer",
-            "rust_crate_container_members_blob (blob_id=?)",
+            "member",
+            "resolution_unit_summary_members_blob (blob_id=?)",
         );
+        assert_plan_search(&plan, "input", "rust_route_unit_summary (summary_id=?)");
         // Schema 117 left one `facts` alias in the reclamation cost: the canonical
         // source-fact manifest. The four retired `structural_fact_*` families each
         // had one of the other probes.
@@ -1117,8 +1190,9 @@ fn stale_generation_reclamation_cost_plan_uses_gc_order_and_keyed_probes() {
             "the canonical source-fact family must be a keyed correlated probe: {state:?}: {plan:#?}"
         );
         assert!(
-            plan.iter().all(|detail| {
-                !detail.contains("AUTOMATIC") && !detail.contains("USE TEMP B-TREE")
+            plan.iter().enumerate().all(|(index, detail)| {
+                !detail.contains("AUTOMATIC")
+                    && (!detail.contains("USE TEMP B-TREE") || ephemeral.contains(&index))
             }),
             "GC must not synthesize an index or sort its ordered inventory: {state:?}: {plan:#?}"
         );
@@ -1172,3 +1246,253 @@ pub mod producer_test_support {
 #[cfg(test)]
 #[cfg(any(test, feature = "test-support"))]
 use crate::analyzer::store::resolution_producer_tests_go_support::go_extraction_support_10::*;
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17407: multi-MB JSONB in WITHOUT ROWID tables made metadata-only seeks copy whole records"
+)]
+fn unbounded_payload_tables_use_rowid_or_have_a_measured_exception() {
+    // Small observed rows are corpus-scoped exceptions, not schema size bounds.
+    // Fixed-width BLOB identities with explicit length bounds are not payloads.
+    // Leave headroom below the 8,198-byte local limit for several compact identities.
+    const MAX_COMPACT_IDENTITY_BYTES: usize = 256;
+
+    fn compact_check(expression: &[String], column: &str, blob: bool) -> bool {
+        use super::schema_mutation_boundary_tests::{
+            sql_identifier_name, sql_split_top_level, sql_strip_outer_parentheses as outer,
+        };
+        let column_ref = |token: &str| {
+            !token.starts_with('\'') && sql_identifier_name(token) == column.to_ascii_lowercase()
+        };
+        let length_bound = |expression: &[String], text: bool| {
+            let tokens = outer(expression);
+            let (name, operator, limit, byte_cast) = match tokens {
+                [function, open, name, close, operator, limit]
+                    if function.eq_ignore_ascii_case("length") && open == "(" && close == ")" =>
+                {
+                    (name, operator, limit, false)
+                }
+                [
+                    function,
+                    open,
+                    cast,
+                    cast_open,
+                    name,
+                    as_kw,
+                    blob,
+                    cast_close,
+                    close,
+                    operator,
+                    limit,
+                ] if function.eq_ignore_ascii_case("length")
+                    && open == "("
+                    && cast.eq_ignore_ascii_case("cast")
+                    && cast_open == "("
+                    && as_kw.eq_ignore_ascii_case("as")
+                    && blob.eq_ignore_ascii_case("blob")
+                    && cast_close == ")"
+                    && close == ")" =>
+                {
+                    (name, operator, limit, true)
+                }
+                _ => return false,
+            };
+            (!text || byte_cast)
+                && column_ref(name)
+                && matches!(operator.as_str(), "=" | "<=" | "<")
+                && limit
+                    .parse::<usize>()
+                    .is_ok_and(|limit| limit <= MAX_COMPACT_IDENTITY_BYTES)
+        };
+        let type_bound = |expression: &[String], kind: &str| {
+            let [function, open, name, close, equal, actual] = outer(expression) else {
+                return false;
+            };
+            function.eq_ignore_ascii_case("typeof")
+                && open == "("
+                && column_ref(name)
+                && close == ")"
+                && equal == "="
+                && actual == kind
+        };
+        let typed_length = |expression: &[String]| {
+            sql_split_top_level(outer(expression), "AND").is_some_and(|(left, right)| {
+                [(left, right), (right, left)]
+                    .into_iter()
+                    .any(|(length, ty)| {
+                        (type_bound(ty, "'blob'") && length_bound(length, false))
+                            || (type_bound(ty, "'text'") && length_bound(length, true))
+                    })
+            })
+        };
+        let nullable_length = |expression: &[String]| {
+            sql_split_top_level(outer(expression), "OR").is_some_and(|(left, right)| {
+                let [name, is, null] = outer(left) else {
+                    return false;
+                };
+                column_ref(name)
+                    && is.eq_ignore_ascii_case("IS")
+                    && null.eq_ignore_ascii_case("NULL")
+                    && (length_bound(right, !blob) || typed_length(right))
+            })
+        };
+        let expression = outer(expression);
+        length_bound(expression, !blob)
+            || typed_length(expression)
+            || nullable_length(expression)
+            || sql_split_top_level(expression, "AND").is_some_and(|(left, right)| {
+                (nullable_length(left) && type_bound(right, "'blob'"))
+                    || (type_bound(left, "'blob'") && nullable_length(right))
+            })
+    }
+    #[rustfmt::skip]
+    const EXCEPTIONS: &[(&str, &str)] = &[
+        ("class_set_summary_reads", "unmeasured: empty in the #17407 measured Rust workspace corpus; measure on a corpus that populates it (#17407)"),
+        ("csharp_compilation_items", "#17407 measured Rust workspace corpus: 1 rows; measured whole-record maximum 126 bytes"),
+        ("csharp_compilation_using_coverage", "#17407 measured Rust workspace corpus: 1 rows; measured whole-record maximum 85 bytes"),
+        ("csharp_undecided_chains", "unmeasured: empty in the #17407 measured Rust workspace corpus; measure on a corpus that populates it (#17407)"),
+        ("dependency_file_evidence", "#17407 measured Rust workspace corpus: 12,620 rows; measured whole-record maximum 4,786 bytes"),
+        ("jvm_external_owner_members", "#17407 measured Rust workspace corpus: 74,394 rows; measured whole-record maximum 2,409 bytes"),
+        ("jvm_external_owner_supertypes", "#17407 measured Rust workspace corpus: 7,618 rows; measured whole-record maximum 339 bytes"),
+        ("jvm_external_owners", "#17407 measured Rust workspace corpus: 4,733 rows; measured whole-record maximum 217 bytes"),
+        ("materialization_records", "#17407 measured Rust workspace corpus: 1,260 rows; measured whole-record maximum 117 bytes"),
+        ("pending_candidate_rust_feature_projection_packages", "unmeasured: empty in the #17407 measured Rust workspace corpus; measure on a corpus that populates it (#17407)"),
+        ("policy_evaluation_policies", "unmeasured: empty in the #17407 measured Rust workspace corpus; measure on a corpus that populates it (#17407)"),
+        ("python_binding_export_operations", "#17407 measured Rust workspace corpus: 9 rows; measured whole-record maximum 6,168 bytes"),
+        ("python_binding_imports", "#17407 measured Rust workspace corpus: 1,924 rows; measured whole-record maximum 79 bytes"),
+        ("resolution_call_obligations", "#17407 measured Rust workspace corpus: 1,123,838 rows; measured whole-record maximum 2,821 bytes"),
+        ("resolution_callable_signatures", "#17407 measured Rust workspace corpus: 104,378 rows; measured whole-record maximum 1,063 bytes"),
+        ("resolution_csharp_friend_attributes", "unmeasured: empty in the #17407 measured Rust workspace corpus; measure on a corpus that populates it (#17407)"),
+        ("resolution_deferred_member_owners", "#17407 measured Rust workspace corpus: 28,541 rows; measured whole-record maximum 36 bytes"),
+        ("resolution_intrinsic_seeds", "#17407 measured Rust workspace corpus: 290,211 rows; measured whole-record maximum 112 bytes"),
+        ("resolution_paths", "#17407 measured Rust workspace corpus: 6,576,930 rows; measured whole-record maximum 583 bytes"),
+        ("resolution_reference_package_contexts", "#17407 measured Rust workspace corpus: 2,336 rows; measured whole-record maximum 59 bytes"),
+        ("resolution_rust_declaration_authorities", "#17407 measured Rust workspace corpus: 169,956 rows; measured whole-record maximum 175 bytes"),
+        ("resolution_rust_reference_contexts", "#17407 measured Rust workspace corpus: 4,065,533 rows; measured whole-record maximum 163 bytes"),
+        ("resolution_type_transfers", "#17407 measured Rust workspace corpus: 4,992,087 rows; measured whole-record maximum 54 bytes"),
+        ("resolution_unit_summary_gaps", "#17407 measured Rust workspace corpus: 559 rows; measured whole-record maximum 1,075 bytes"),
+        ("rust_crate_exports", "target_crate_key: every branch bounds it: length 32, or equal to owner_crate_key (itself length 32) (P1 zone)"),
+        ("rust_crate_file_naming", "pending #11173"),
+        ("rust_crate_gaps", "pending #11173"),
+        ("rust_feature_projection_packages", "#17407 measured Rust workspace corpus: 789 rows; measured whole-record maximum 257 bytes"),
+        ("rust_resolution_unit_summary_file_naming", "pending #11173"),
+        ("rust_resolution_unit_summary_versions", "pending #11173"),
+        ("rust_resolution_unit_summary_walk_rows", "pending #11173"),
+        ("rust_resolution_unit_summary_walk_scopes", "pending #11173"),
+        ("rust_snapshot_manifest_set_digests", "manifest_set_digest: every state branch is NULL or length 32 (P1 zone)"),
+        ("rust_source_listing_certificates", "#17407 measured Rust workspace corpus: 1 rows; measured whole-record maximum 111 bytes"),
+        ("scala_exports", "unmeasured: empty in the #17407 measured Rust workspace corpus; measure on a corpus that populates it (#17407)"),
+        ("source_fact_manifests", "#17407 measured Rust workspace corpus: 6,099 rows; measured whole-record maximum 71 bytes"),
+        ("source_go_fields", "#17407 measured Rust workspace corpus: 670 rows; measured whole-record maximum 44 bytes"),
+        ("source_rust_declaration_properties", "pending #11173"),
+        ("source_rust_impl_census_boundaries", "pending #11173"),
+        ("source_rust_import_contexts", "pending #11173"),
+        ("source_rust_inner_attributes", "pending #11173"),
+        ("source_rust_item_contexts", "pending #11173"),
+        ("source_rust_items", "#15587 measured source rows: maximum 11 bytes; bounded integer columns and short kind yield approximately 154 bytes"),
+        ("source_rust_macro_arms", "pending #11173"),
+        ("unit_signature_metadata", "#17407 measured Rust workspace corpus: 173,080 rows; measured whole-record maximum 7,892 bytes"),
+        ("workspace_import_edge_facts", "unmeasured: empty in the #17407 measured Rust workspace corpus; measure on a corpus that populates it (#17407)"),
+        ("workspace_source_refusals", "#17407 measured Rust workspace corpus: 1 rows; measured whole-record maximum 213 bytes"),
+    ];
+    assert!(EXCEPTIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let conn = store.conn.lock().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE layout_guard_large_bound(
+            id INTEGER NOT NULL PRIMARY KEY,
+            payload BLOB CHECK(length(payload) <= 1048576),
+            kind TEXT,
+            conditional_payload BLOB CHECK(kind = 'raw' OR length(conditional_payload) <= 256),
+            nullable_digest BLOB CHECK(nullable_digest IS NULL OR length(nullable_digest) = 32),
+            nullable_inside BLOB CHECK(nullable_inside IS NULL OR (typeof(nullable_inside) = 'blob' AND length(nullable_inside) = 32)),
+            nullable_text BLOB CHECK(nullable_text IS NULL OR (typeof(nullable_text) = 'text' AND length(CAST(nullable_text AS BLOB)) <= 256)),
+            typed_blob BLOB CHECK((length(typed_blob) = 32) AND (typeof(typed_blob) = 'blob')),
+            typed_text BLOB CHECK(typeof(typed_text) = 'text' AND length(CAST(typed_text AS BLOB)) < 256),
+            unsafe_text BLOB CHECK(typeof(unsafe_text) = 'text' AND length(unsafe_text) <= 256),
+            nullable_typed BLOB CHECK((nullable_typed IS NULL OR length(nullable_typed) = 32) AND typeof(nullable_typed) = 'blob'),
+            compact_exact BLOB CHECK(length(compact_exact) = 256),
+            compact_upper BLOB CHECK(length(compact_upper) <= 256),
+            compact_strict BLOB CHECK(length(compact_strict) < 256),
+            digest BLOB CHECK(length(digest) = 32),
+            table_digest BLOB,
+            CHECK(((table_digest IS NULL OR length(table_digest) = 32)))
+         ) WITHOUT ROWID;",
+    )
+    .unwrap();
+    let tables = conn
+        .prepare(
+            "SELECT tables.name, tables.wr, schema.sql FROM pragma_table_list AS tables
+         JOIN sqlite_schema AS schema ON schema.name=tables.name AND schema.type='table'
+         WHERE tables.schema='main' AND tables.type='table' ORDER BY tables.name",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let mut offending = Vec::new();
+    let mut payload_tables = 0;
+    for (table, without_rowid, ddl) in tables {
+        let checks = super::schema_mutation_boundary_tests::sql_check_expressions(&ddl);
+        let columns = conn
+            .prepare("SELECT name, type FROM pragma_table_info(?1)")
+            .unwrap()
+            .query_map([&table], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let payloads: Vec<_> = columns
+            .into_iter()
+            .filter_map(|(column, kind)| {
+                let name = regex::escape(&column);
+                let json =
+                    regex::Regex::new(&format!(r#"(?i)json_valid\s*\(\s*"?{name}"?\s*[,)]"#))
+                        .unwrap();
+                let compact_identity = checks
+                    .iter()
+                    .any(|check| compact_check(check, &column, kind == "BLOB"));
+                ((kind == "BLOB" || json.is_match(&ddl)) && !compact_identity).then_some(column)
+            })
+            .collect();
+        if payloads.is_empty() {
+            continue;
+        }
+        payload_tables += 1;
+        if without_rowid
+            && EXCEPTIONS
+                .binary_search_by_key(&table.as_str(), |(name, _)| *name)
+                .is_err()
+        {
+            offending.push((table, payloads));
+        }
+    }
+    // Discover production payloads as well as the deliberately large scratch column.
+    assert!(payload_tables > 1, "schema payload discovery did not run");
+    let probe = (
+        "layout_guard_large_bound".to_owned(),
+        vec![
+            "payload".to_owned(),
+            "conditional_payload".to_owned(),
+            "unsafe_text".to_owned(),
+        ],
+    );
+    assert!(
+        offending.contains(&probe),
+        "large bounded payload was not flagged: {offending:#?}"
+    );
+    offending.retain(|entry| entry != &probe);
+    assert!(
+        offending.is_empty(),
+        "unbounded WITHOUT ROWID payloads need a layout decision: {offending:#?}"
+    );
+}

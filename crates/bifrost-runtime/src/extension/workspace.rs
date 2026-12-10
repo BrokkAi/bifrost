@@ -2,6 +2,7 @@ use super::typestate::{
     TypestateFindingKind as WireTypestateFindingKind, typestate_request_digest,
 };
 use super::*;
+use brokk_bifrost_analysis::CancellationToken;
 use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::ProcedureControlDependenceStop;
 use brokk_bifrost_analysis::analyzer::semantic::{
     AbstractObject, AccessPathRoot, ObjectCardinality, ProcedureHandle, ProgramPointHandle,
@@ -15,26 +16,29 @@ use brokk_bifrost_analysis::analyzer::semantic::{
     ValuePreservation, WorkspaceSemanticOracle,
     cfg_algorithms::derive_procedure_control_dependence,
 };
+use brokk_bifrost_analysis::analyzer::tree_identity::{HostExternalContext, TreeScope};
 use brokk_bifrost_analysis::analyzer::{
-    AnalyzerConfig, AnalyzerQueryScope, FilesystemProject, InformationTier, OverlayProject,
-    Project, ProjectFile, WorkspaceAnalyzer, common::language_for_file,
+    AnalyzerConfig, AnalyzerQueryScope, InformationTier, Project, ProjectFile,
+    SemanticIrEnsureOutcome, WorkspaceAnalyzer, common::language_for_file,
 };
-use brokk_bifrost_flow::dataflow::{
+use brokk_bifrost_analysis::path_normalization::NormalizePath;
+use brokk_bifrost_analysis::revision_input::image::{RevisionImageProject, RevisionObjectDatabase};
+use brokk_bifrost_analysis::revision_input::tree_builder::{OversizedSourceFile, SavedDiskCapture};
+use brokk_bifrost_flow_lib::dataflow::{
     DataflowRequest, SemanticInputStatus, SolverBudget, SolverTermination, SolverWork,
     SummaryReadRecorder, SummaryWitnessStepKind, WitnessReconstructionLimits,
 };
-use brokk_bifrost_flow::typestate::{
+use brokk_bifrost_flow_lib::typestate::{
     BoundTypestateSubjectSpec, CompiledProtocol, ProductionTypestateExecutionContext,
     ProtocolEventKey, ProtocolExpectationKey, ProtocolSpec, ProtocolStateKey,
     TypestateBindingContext, TypestateBindingPlan, TypestateBindingQuality,
     TypestateEventBindingSpec, TypestateFinding, TypestateFindingCertainty, TypestateFindingKind,
     TypestateFindingLimits, TypestateInitialSeedSpec, TypestateObjectRole,
     TypestateObservationSite, TypestateSubjectClassKey, TypestateSubjectKey,
-    TypestateTerminalBindingSpec, TypestateUncertainty, collect_summary_findings_with_limits,
-    solve_typestate_with_production_summaries,
+    TypestateTerminalBindingSpec, TypestateUncertainty,
 };
-use brokk_bifrost_flow::{FlowWorkspaceState, value_flow::ValueFlowCarrier};
-use brokk_bifrost_rql::{
+use brokk_bifrost_flow_lib::{FlowWorkspaceState, value_flow::ValueFlowCarrier};
+use brokk_bifrost_rql_api::{
     CodeQueryCompletion, CodeQueryExecutionLimits, execute_workspace_request_with_cancellation,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -177,7 +181,7 @@ pub struct ExtensionWorkspaceDescription {
     #[serde(default)]
     pub open_tiers: ExtensionTierReport,
     /// Workspace files excluded from analysis at open time (for example
-    /// binary content, which cannot enter the UTF-8 source overlay). Recorded
+    /// binary content refused by the source reader). Recorded
     /// so an extension can distinguish "present but not analyzed" from
     /// "absent"; an empty slice means every listed file was acquired.
     #[serde(default)]
@@ -196,8 +200,8 @@ pub struct ExtensionWorkspace {
 }
 
 impl ExtensionWorkspace {
-    pub(crate) fn project_root(&self) -> &std::path::Path {
-        self.analyzer.analyzer().project().root()
+    pub(crate) fn project(&self) -> &dyn Project {
+        self.analyzer.analyzer().project()
     }
 
     pub fn open(
@@ -209,53 +213,67 @@ impl ExtensionWorkspace {
                 "API version 1 requires exactly one workspace root".into(),
             ));
         }
-        let filesystem = FilesystemProject::new(options.roots[0].clone()).map_err(|error| {
+        let root = options.roots[0].canonicalize().map_err(|error| {
             ExtensionWorkspaceError::Project(error.to_string().into_boxed_str())
         })?;
-        let filesystem: Arc<dyn Project> = Arc::new(filesystem);
-        let files = filesystem.all_files_shared().map_err(|error| {
+        let alternates: Vec<_> = brokk_bifrost_analysis::gitblob::discover(&root)
+            .map(|repo| vec![repo.commondir().join("objects")])
+            .unwrap_or_default();
+        let objects = Arc::new(RevisionObjectDatabase::new_ephemeral(&alternates).map_err(
+            |error| ExtensionWorkspaceError::Project(error.to_string().into_boxed_str()),
+        )?);
+        let capture =
+            SavedDiskCapture::capture(&root, &objects, options.limits.values().source_bytes)
+                .map_err(|error| {
+                    if let Some(oversized) = error
+                        .get_ref()
+                        .and_then(|cause| cause.downcast_ref::<OversizedSourceFile>())
+                    {
+                        return ExtensionWorkspaceError::Project(
+                            format!(
+                                "source exceeds extension open limit: {}",
+                                oversized.rel_path.display()
+                            )
+                            .into_boxed_str(),
+                        );
+                    }
+                    ExtensionWorkspaceError::Project(error.to_string().into_boxed_str())
+                })?;
+        let persistence_root = match options.persistence {
+            ExtensionPersistenceMode::Persisted => Some(root.clone()),
+            ExtensionPersistenceMode::Ephemeral => None,
+        };
+        let image = RevisionImageProject::from_tree(
+            objects,
+            capture.tree_oid,
+            root.clone(),
+            TreeScope::Whole,
+            HostExternalContext {
+                host_root: Some(root),
+                ..Default::default()
+            },
+            capture.omissions,
+            persistence_root,
+        )
+        .map_err(|error| ExtensionWorkspaceError::Project(error.to_string().into_boxed_str()))?;
+        let blob_identities = image.blob_identities();
+        let project: Arc<dyn Project> = Arc::new(image);
+        let files = project.all_files_shared().map_err(|error| {
             ExtensionWorkspaceError::Project(error.to_string().into_boxed_str())
         })?;
-        let frozen = OverlayProject::with_max_bytes(
-            Arc::clone(&filesystem),
+        let (identities, open_diagnostics) = workspace_identities_for(
+            project.as_ref(),
+            &files,
+            &options.analyzer_config,
             options.limits.values().source_bytes as usize,
-        );
-        let mut open_diagnostics = Vec::new();
-        for file in files.iter() {
-            let source = match filesystem.read_source(file) {
-                Ok(source) => source,
-                // Real repositories routinely carry binary assets, and binary
-                // content cannot enter the UTF-8 source overlay. Skip the file
-                // and record the skip instead of aborting the open: the
-                // incompleteness stays visible in the description rather than
-                // becoming a silent absence (#2329).
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                    open_diagnostics.push(unsupported_content_diagnostic(file));
-                    continue;
-                }
-                Err(error) => {
-                    return Err(ExtensionWorkspaceError::Project(
-                        error.to_string().into_boxed_str(),
-                    ));
-                }
-            };
-            if !frozen.set(file.abs_path(), source) {
-                return Err(ExtensionWorkspaceError::Project(
-                    format!(
-                        "source exceeds extension open limit: {}",
-                        file.rel_path().display()
-                    )
-                    .into_boxed_str(),
-                ));
-            }
-        }
-        let project: Arc<dyn Project> = Arc::new(frozen.snapshot());
+        )?;
         let (analyzer, build_tier_access) = match options.persistence {
             ExtensionPersistenceMode::Ephemeral => {
                 WorkspaceAnalyzer::build_ephemeral_with_tier_access_footgun(
                     Arc::clone(&project),
                     options.analyzer_config.clone(),
                     retention_budget,
+                    Some(Arc::clone(&blob_identities)),
                 )
                 .map_err(|error| {
                     ExtensionWorkspaceError::Analyzer(error.to_string().into_boxed_str())
@@ -266,6 +284,7 @@ impl ExtensionWorkspace {
                     Arc::clone(&project),
                     options.analyzer_config.clone(),
                     retention_budget,
+                    Some(blob_identities),
                 )
                 .map_err(|error| {
                     ExtensionWorkspaceError::Store(error.to_string().into_boxed_str())
@@ -283,6 +302,11 @@ impl ExtensionWorkspace {
                     "a persisted build reaching here has a store path: the engine rejects a \
                      persisted request over a project with no persistence root",
                 );
+                // The store opens through a canonicalized directory, which
+                // Windows spells verbatim (`\\?\C:\...`). Report the
+                // ordinary spelling the project root uses, so the path compares
+                // with and displays like every other workspace path.
+                let path = path.normalize();
                 ExtensionStoreReport {
                     requested: ExtensionPersistenceMode::Persisted,
                     engaged: ExtensionPersistenceMode::Persisted,
@@ -297,7 +321,6 @@ impl ExtensionWorkspace {
                 diagnostics: Box::new([]),
             },
         };
-        let identities = workspace_identities_for(&analyzer, &options.analyzer_config)?;
         let open_tiers = ExtensionTierReport {
             syntax: build_tier_access.tier_access_count(InformationTier::Syntax) as u64,
             imports: build_tier_access.tier_access_count(InformationTier::Imports) as u64,
@@ -868,7 +891,7 @@ impl ExtensionWorkspace {
                                     .map(|impact| impact.label().into())
                                     .collect(),
                                 subject: gap.subject.label().into(),
-                                detail: gap.detail.clone(),
+                                detail: gap.detail.as_ref().into(),
                                 span: source_span(gap.source),
                                 evidence: SemanticEvidence {
                                     kind: "semantic_gap".into(),
@@ -906,6 +929,9 @@ impl ExtensionWorkspace {
                         .map(|cause| match cause {
                             brokk_bifrost_analysis::analyzer::semantic::oracle::value_flow::ValueFlowOmissionCause::UntransportedReturnMember => {
                                 SemanticRelationOmissionCause::UntransportedReturnMember
+                            }
+                            brokk_bifrost_analysis::analyzer::semantic::oracle::value_flow::ValueFlowOmissionCause::RecapturedCaptureSlot => {
+                                SemanticRelationOmissionCause::RecapturedCaptureSlot
                             }
                         })
                         .collect::<Vec<_>>()
@@ -1132,19 +1158,71 @@ impl ExtensionWorkspace {
         let protocol_hash = StableDigest::parse(protocol.hash().to_string())
             .expect("a protocol hash renders as lower-hex SHA-256");
 
+        let project_root = self.analyzer.analyzer().project().root();
+        let seed_path = request.subject.acquisition.path.clone();
+        let file = ProjectFile::new(project_root.to_path_buf(), seed_path.as_str());
+        let provider = self.analyzer.program_semantics_provider_for_file(&file);
+        if provider.is_some() {
+            // The production typestate solver reads persisted call-control and
+            // footprint coverage for the root and every reached procedure. A
+            // cold workspace must prepare those rows before the solve or the
+            // first request loses coverage the cache would otherwise hold.
+            // Build-phase lowering uses its own token; the request token only
+            // bounds the wait.
+            let languages = self
+                .analyzer
+                .analyzer()
+                .languages()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let build_cancellation = CancellationToken::new();
+            match self.analyzer.ensure_resolution_for_languages(&languages, &build_cancellation, cancellation.token())
+                .map_err(|error| ExtensionError::Execution(error.to_string().into_boxed_str()))? {
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_) => {}
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled
+                | brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::StillPreparing { .. } => {
+                    return Ok(make_outcome(None, ExtensionCompletion::Cancelled, &self.generation, &echoed, operation, stability, ExtensionWork::default()));
+                }
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared { missing_count } => return Err(ExtensionError::Execution(format!("resolution is not prepared for {missing_count} file(s) before typestate check").into_boxed_str())),
+            }
+            let outcome = self
+                .analyzer
+                .ensure_semantic_ir_for_languages(
+                    &languages,
+                    &build_cancellation,
+                    cancellation.token(),
+                )
+                .map_err(|error| ExtensionError::Execution(error.to_string().into_boxed_str()))?;
+            match outcome {
+                SemanticIrEnsureOutcome::Ready(_) => {}
+                SemanticIrEnsureOutcome::Cancelled
+                | SemanticIrEnsureOutcome::StillPreparing { .. } => {
+                    return Ok(make_outcome(
+                        None,
+                        ExtensionCompletion::Cancelled,
+                        &self.generation,
+                        &echoed,
+                        operation,
+                        stability,
+                        ExtensionWork::default(),
+                    ));
+                }
+                SemanticIrEnsureOutcome::NotPrepared { missing_count } => {
+                    return Err(ExtensionError::Execution(
+                        format!(
+                            "semantic IR is not prepared for {missing_count} file(s) before typestate check"
+                        )
+                        .into_boxed_str(),
+                    ));
+                }
+            }
+        }
         // One request boundary around every analyzer read, for the same reason
         // `semantic_relations` opens one: shared request memoization, and a
         // tier report that is only truthful for work under an open scope.
         let scope =
             AnalyzerQueryScope::with_cancellation(self.analyzer.analyzer(), cancellation.token());
-        let project_root = self.analyzer.analyzer().project().root();
-        let seed_path = request.subject.acquisition.path.clone();
-        let file = ProjectFile::new(project_root.to_path_buf(), seed_path.as_str());
-        if self
-            .analyzer
-            .program_semantics_provider_for_file(&file)
-            .is_none()
-        {
+        if provider.is_none() {
             return Ok(with_tiers(
                 make_outcome(
                     None,
@@ -1256,21 +1334,22 @@ impl ExtensionWorkspace {
         let icfg = WorkspaceIcfgProvider::new(&self.analyzer);
         let mut solver_budget = SolverBudget::new(solver_limits);
         let mut dataflow_request = DataflowRequest::new(&mut solver_budget, cancellation.token());
-        let solved = solve_typestate_with_production_summaries(
-            summaries.as_ref(),
-            &summary_reads,
-            &root,
-            &[],
-            &icfg,
-            &icfg,
-            Some(&self.analyzer),
-            ProductionTypestateExecutionContext::Workspace,
-            &protocol,
-            &bindings,
-            &mut budget,
-            &mut dataflow_request,
-        )
-        .map_err(|error| ExtensionError::Execution(error.to_string().into_boxed_str()))?;
+        let solved = brokk_bifrost_flow_lib::engine::engine()
+            .solve_typestate_with_production_summaries(
+                summaries.as_ref(),
+                &summary_reads,
+                &root,
+                &[],
+                &icfg,
+                &icfg,
+                Some(&self.analyzer),
+                ProductionTypestateExecutionContext::Workspace,
+                &protocol,
+                &bindings,
+                &mut budget,
+                &mut dataflow_request,
+            )
+            .map_err(|error| ExtensionError::Execution(error.to_string().into_boxed_str()))?;
 
         let mut boundaries: Vec<TypestateBoundary> = Vec::new();
         match solved.result().result().termination() {
@@ -1309,14 +1388,15 @@ impl ExtensionWorkspace {
             usize::try_from(values.max_witness_bytes).unwrap_or(usize::MAX),
         )
         .expect("validated typestate finding limits are within the engine bounds");
-        let report = collect_summary_findings_with_limits(
-            &protocol,
-            &bindings,
-            solved.result(),
-            finding_limits,
-            cancellation.token(),
-        )
-        .map_err(|error| ExtensionError::Execution(error.to_string().into_boxed_str()))?;
+        let report = brokk_bifrost_flow_lib::engine::engine()
+            .collect_summary_findings_with_limits(
+                &protocol,
+                &bindings,
+                solved.result(),
+                finding_limits,
+                cancellation.token(),
+            )
+            .map_err(|error| ExtensionError::Execution(error.to_string().into_boxed_str()))?;
 
         if report.omitted() > 0 {
             boundaries.push(TypestateBoundary {
@@ -2050,9 +2130,11 @@ struct WorkspaceIdentities {
 }
 
 fn workspace_identities_for(
-    analyzer: &WorkspaceAnalyzer,
+    project: &dyn Project,
+    files: &std::collections::BTreeSet<ProjectFile>,
     config: &AnalyzerConfig,
-) -> Result<WorkspaceIdentities, ExtensionWorkspaceError> {
+    max_source_bytes: usize,
+) -> Result<(WorkspaceIdentities, Vec<ExtensionDiagnostic>), ExtensionWorkspaceError> {
     let config_debug = format!("{config:?}");
     let mut generation_hasher = Sha256::new();
     generation_hasher.update(b"brokk-bifrost-extension-workspace-generation-v1\0");
@@ -2066,11 +2148,8 @@ fn workspace_identities_for(
     update_framed(&mut content_hasher, &api_major);
     update_framed(&mut content_hasher, config_debug.as_bytes());
 
-    let project = analyzer.analyzer().project();
     generation_hasher.update(project.root().to_string_lossy().as_bytes());
-    let files = project
-        .all_files_shared()
-        .map_err(|error| ExtensionWorkspaceError::Project(error.to_string().into_boxed_str()))?;
+    let mut open_diagnostics = Vec::new();
     for file in files.iter() {
         // Keep this stream byte-for-byte compatible with the pre-existing
         // local generation. The portable identity below deliberately uses
@@ -2085,6 +2164,15 @@ fn workspace_identities_for(
         match project.read_source_snapshot(file) {
             Ok(source) => {
                 let source = source.source().as_bytes();
+                if source.len() > max_source_bytes {
+                    return Err(ExtensionWorkspaceError::Project(
+                        format!(
+                            "source exceeds extension open limit: {}",
+                            file.rel_path().display()
+                        )
+                        .into_boxed_str(),
+                    ));
+                }
                 generation_hasher.update(source);
                 update_framed(&mut content_hasher, source);
             }
@@ -2093,6 +2181,7 @@ fn workspace_identities_for(
             // generation so adding, removing, or renaming such a file changes
             // the generation even though its content is never analyzed.
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                open_diagnostics.push(unsupported_content_diagnostic(file));
                 let marker = b"<unsupported-file-content>";
                 generation_hasher.update(marker);
                 update_framed(&mut content_hasher, marker);
@@ -2104,32 +2193,35 @@ fn workspace_identities_for(
             }
         }
     }
-    Ok(WorkspaceIdentities {
-        generation: WorkspaceGeneration::new(
-            StableDigest::parse(
-                brokk_bifrost_analysis::analyzer::canonical_hash::lower_hex_string(
-                    &generation_hasher.finalize().into(),
-                ),
-            )
-            .expect("SHA-256 is canonical"),
-        ),
-        content_identity: WorkspaceContentIdentity::new(
-            StableDigest::parse(
-                brokk_bifrost_analysis::analyzer::canonical_hash::lower_hex_string(
-                    &content_hasher.finalize().into(),
-                ),
-            )
-            .expect("SHA-256 is canonical"),
-        ),
-    })
+    Ok((
+        WorkspaceIdentities {
+            generation: WorkspaceGeneration::new(
+                StableDigest::parse(
+                    brokk_bifrost_analysis::analyzer::canonical_hash::lower_hex_string(
+                        &generation_hasher.finalize().into(),
+                    ),
+                )
+                .expect("SHA-256 is canonical"),
+            ),
+            content_identity: WorkspaceContentIdentity::new(
+                StableDigest::parse(
+                    brokk_bifrost_analysis::analyzer::canonical_hash::lower_hex_string(
+                        &content_hasher.finalize().into(),
+                    ),
+                )
+                .expect("SHA-256 is canonical"),
+            ),
+        },
+        open_diagnostics,
+    ))
 }
 
 fn update_framed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
-/// Diagnostic for a workspace file skipped at open time because its content
-/// is not valid UTF-8 (binary assets, mixed-encoding files). The span is
+/// Diagnostic for a workspace file skipped at open time because the source
+/// reader could not ingest its content. The span is
 /// omitted only when the file's own path cannot be expressed as a normalized
 /// relative path; the message always names the file.
 fn unsupported_content_diagnostic(file: &ProjectFile) -> ExtensionDiagnostic {
@@ -2396,6 +2488,7 @@ mod tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::structural::StructuralFactProvider;
     use brokk_bifrost_analysis::gitblob::{CACHE_DIR_ENV, CACHE_ROOT_ENV};
+    use brokk_bifrost_analysis::revision_input::tree_builder::SavedDiskCaptureCache;
     use brokk_bifrost_test_macros::hardwon;
     use std::path::Path;
 
@@ -2533,7 +2626,7 @@ mod tests {
         let file = ProjectFile::new(root.clone(), "app.ts");
 
         let first = open(&root, true);
-        let project_root = first.project_root().to_path_buf();
+        let project_root = first.project().root().to_path_buf();
         let store = first.store().clone();
         assert_eq!(store.requested, ExtensionPersistenceMode::Persisted);
         assert_eq!(store.engaged, ExtensionPersistenceMode::Persisted);
@@ -2604,7 +2697,7 @@ mod tests {
         let file = ProjectFile::new(root.clone(), "app.ts");
 
         let first = open(&root, true);
-        let project_root = first.project_root().to_path_buf();
+        let project_root = first.project().root().to_path_buf();
         let store = first.store().clone();
         assert_eq!(store.requested, ExtensionPersistenceMode::Persisted);
         assert_eq!(store.engaged, ExtensionPersistenceMode::Persisted);
@@ -2695,5 +2788,577 @@ mod tests {
             !linked_root.join(".bifrost").exists(),
             "a linked worktree must not fork a private cache"
         );
+    }
+
+    #[test]
+    fn warm_extension_capture_reads_only_edited_file() {
+        fn wait_for_next_timestamp_second(path: &Path) {
+            let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+            if let Ok(delay) = (modified + std::time::Duration::from_secs(1))
+                .duration_since(std::time::SystemTime::now())
+            {
+                std::thread::sleep(delay);
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = git2::Repository::init(root).unwrap();
+        // A host's global core.autocrlf would change the bytes Git records,
+        // which the size check rightly hashes; pin LF so the counts are exact.
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
+        for i in 0..16 {
+            std::fs::write(
+                root.join(format!("file{i}.ts")),
+                format!("// file {i}: {}\n", "x".repeat(1024)),
+            )
+            .unwrap();
+        }
+        commit_all(&repo);
+        // A repository at rest: the index written well after its entries.
+        // Entries recorded within one timestamp tick of the index write are
+        // racy and rightly hashed; a sleep before the write left that margin
+        // to the host's clocks.
+        let index_path = repo.path().join("index");
+        std::fs::File::options()
+            .write(true)
+            .open(&index_path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(10),
+                ),
+            )
+            .unwrap();
+        let first = open(root, false);
+        std::fs::write(root.join("file0.ts"), b"edited\n").unwrap();
+        let frozen = first.analyzer.analyzer().project();
+        let original = frozen.file_by_rel_path(Path::new("file0.ts")).unwrap();
+        assert!(
+            frozen
+                .read_source(&original)
+                .unwrap()
+                .starts_with("// file 0:")
+        );
+        let objects =
+            RevisionObjectDatabase::new_ephemeral(&[repo.commondir().join("objects")]).unwrap();
+        // The reusable cache only trusts a prior stat when its mtime is in a
+        // whole second before the preceding capture began.
+        wait_for_next_timestamp_second(&root.join("file0.ts"));
+        let mut capture_cache = SavedDiskCaptureCache::default();
+        let capture = capture_cache.capture(root, &objects, u64::MAX).unwrap();
+        let stateless = SavedDiskCapture::capture(root, &objects, u64::MAX).unwrap();
+        assert_eq!(capture.tree_oid, stateless.tree_oid);
+        assert_eq!(capture.omissions, stateless.omissions);
+        let filesystem = brokk_bifrost_analysis::analyzer::FilesystemProject::new(root).unwrap();
+        let files = filesystem.all_files_shared().unwrap();
+        let baseline_bytes: u64 = files
+            .iter()
+            .map(|file| std::fs::metadata(file.abs_path()).unwrap().len())
+            .sum();
+
+        std::fs::write(root.join("file1.ts"), b"a second dirty edit\n").unwrap();
+        wait_for_next_timestamp_second(&root.join("file1.ts"));
+        let second_cached = capture_cache.capture(root, &objects, u64::MAX).unwrap();
+        let second_stateless = SavedDiskCapture::capture(root, &objects, u64::MAX).unwrap();
+        assert_eq!(second_cached.tree_oid, second_stateless.tree_oid);
+        assert_eq!(second_cached.omissions, second_stateless.omissions);
+
+        std::fs::write(root.join("file0.ts"), b"file zero changed again\n").unwrap();
+        wait_for_next_timestamp_second(&root.join("file0.ts"));
+        let third_cached = capture_cache.capture(root, &objects, u64::MAX).unwrap();
+        let third_stateless = SavedDiskCapture::capture(root, &objects, u64::MAX).unwrap();
+        assert_eq!(third_cached.tree_oid, third_stateless.tree_oid);
+        assert_eq!(third_cached.omissions, third_stateless.omissions);
+        let trusted = brokk_bifrost_analysis::content_digest::on_trusted_local_file_system(root);
+        if cfg!(unix) && trusted {
+            assert!(
+                second_cached.stats.files_opened < second_stateless.stats.files_opened,
+                "cache should reuse the first still-dirty file: cached={:?} stateless={:?}",
+                second_cached.stats,
+                second_stateless.stats
+            );
+            assert!(
+                third_cached.stats.files_opened < third_stateless.stats.files_opened,
+                "cache should reuse the second still-dirty file: cached={:?} stateless={:?}",
+                third_cached.stats,
+                third_stateless.stats
+            );
+        }
+
+        // Open's diagnostic loop reads every listed blob once. Count those
+        // reads and their bytes from the captured tree's ODB headers; the
+        // fixture's UTF-8 text needs no decoding expansion.
+        let diagnostic_bytes: usize = objects
+            .with_repository(|repo| {
+                let tree = repo.find_tree(capture.tree_oid.into()).unwrap();
+                let odb = repo.odb().unwrap();
+                files
+                    .iter()
+                    .map(|file| {
+                        let entry = tree.get_path(file.rel_path()).unwrap();
+                        odb.read_header(entry.id()).unwrap().0
+                    })
+                    .sum()
+            })
+            .unwrap();
+        eprintln!(
+            "warm edit capture: files_opened={} bytes_hashed={}; repeated cached captures: second_files_opened={} third_files_opened={}; master OverlayProject full-read baseline: files_opened={} bytes_read={baseline_bytes} bytes_hashed={baseline_bytes}; diagnostic ODB: blob_reads={} bytes_read={diagnostic_bytes}",
+            capture.stats.files_opened,
+            capture.stats.bytes_hashed,
+            second_cached.stats.files_opened,
+            third_cached.stats.files_opened,
+            files.len(),
+            files.len(),
+        );
+        assert!(capture.stats.files_opened >= 1, "{:?}", capture.stats);
+        // The exact count needs what the clean-index shortcut requires:
+        // sub-second change times and a trusted local file system. Elsewhere,
+        // Windows included, every file is read and hashed.
+        let entry = repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("file1.ts"), 0)
+            .unwrap();
+        let context = format!(
+            "stats={:?} index_written={:?} file1.mtime={:?} file1.ctime={:?} trusted={trusted}",
+            capture.stats,
+            std::fs::metadata(&index_path).and_then(|metadata| metadata.modified()),
+            entry.mtime,
+            entry.ctime,
+        );
+        if cfg!(unix) && entry.ctime.nanoseconds() != 0 && trusted {
+            assert_eq!(capture.stats.files_opened, 1, "{context}");
+            assert_eq!(capture.stats.bytes_hashed, 7, "{context}");
+        } else {
+            assert_eq!(capture.stats.files_opened, 16, "{context}");
+            assert_eq!(capture.stats.bytes_hashed, baseline_bytes, "{context}");
+        }
+        assert_eq!(files.len(), 16);
+        assert_eq!(diagnostic_bytes as u64, baseline_bytes);
+        let second = open(root, false);
+        assert_ne!(first.content_identity(), second.content_identity());
+    }
+
+    #[test]
+    #[hardwon("29923620e0a2: capture omitted Git-ignored analysis rules")]
+    fn extension_open_honors_git_ignored_bifrostignore() {
+        use brokk_bifrost_analysis::analyzer::Language;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = git2::Repository::init(root).unwrap();
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/hidden.ts"), SOURCE).unwrap();
+        std::fs::write(root.join("nested/visible.ts"), SOURCE).unwrap();
+        std::fs::write(root.join("nested/.bifrostignore"), "hidden.ts\n").unwrap();
+        std::fs::write(repo.path().join("info/exclude"), ".bifrostignore\n").unwrap();
+        commit_all(&repo);
+        assert!(
+            repo.status_should_ignore(Path::new("nested/.bifrostignore"))
+                .unwrap()
+        );
+        assert!(
+            repo.index()
+                .unwrap()
+                .get_path(Path::new("nested/.bifrostignore"), 0)
+                .is_none()
+        );
+        let objects =
+            RevisionObjectDatabase::new_ephemeral(&[repo.commondir().join("objects")]).unwrap();
+        let capture = SavedDiskCapture::capture(root, &objects, u64::MAX).unwrap();
+        assert!(capture.stats.files_opened >= 1);
+        assert!(capture.stats.bytes_hashed >= "hidden.ts\n".len() as u64);
+        let workspace = open(root, false);
+        let project = workspace.analyzer.analyzer().project();
+        assert!(
+            project
+                .file_by_rel_path(Path::new("nested/.bifrostignore"))
+                .is_some()
+        );
+        let analyzable = project.analyzable_files(Language::TypeScript).unwrap();
+        assert!(
+            analyzable
+                .iter()
+                .any(|file| file.rel_path() == Path::new("nested/visible.ts"))
+        );
+        assert!(
+            !analyzable
+                .iter()
+                .any(|file| file.rel_path() == Path::new("nested/hidden.ts"))
+        );
+        let declarations: Vec<_> = workspace.analyzer.analyzer().all_declarations().collect();
+        assert!(
+            declarations
+                .iter()
+                .any(|unit| unit.source().rel_path() == Path::new("nested/visible.ts"))
+        );
+        assert!(
+            !declarations
+                .iter()
+                .any(|unit| unit.source().rel_path() == Path::new("nested/hidden.ts"))
+        );
+    }
+
+    #[test]
+    #[hardwon("#16449: an oversized text file was hashed and stored before the open refused it")]
+    fn open_reports_unsupported_content_and_preserves_size_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("good.rs"), "fn good() {}\n").unwrap();
+        std::fs::write(temp.path().join("bad.bin"), [0xff, 0, 0xfe]).unwrap();
+        std::fs::write(temp.path().join("bad.rs"), [0xff, 0, 0xfe]).unwrap();
+        let workspace = open(temp.path(), false);
+        let diagnostics = workspace.describe().open_diagnostics;
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("bad.bin"))
+        );
+
+        let limited = tempfile::tempdir().unwrap();
+        std::fs::write(limited.path().join("large.txt"), "abc").unwrap();
+        let mut options = ExtensionWorkspaceOptions::new(limited.path());
+        let mut values = options.limits.values();
+        values.source_bytes = 2;
+        options.limits = ExtensionLimits::new(values).unwrap();
+        let error = match ExtensionWorkspace::open(
+            options,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        ) {
+            Err(ExtensionWorkspaceError::Project(message)) => message,
+            _ => panic!("expected source-size project error"),
+        };
+        assert_eq!(&*error, "source exceeds extension open limit: large.txt");
+
+        // An oversized dirty binary is exempt from the early refusal: it has
+        // always opened with the unsupported-content diagnostic instead.
+        let binary = tempfile::tempdir().unwrap();
+        std::fs::write(binary.path().join("big.bin"), [0xff, 0, 0xfe, 0xfd]).unwrap();
+        let mut options = ExtensionWorkspaceOptions::new(binary.path());
+        let mut values = options.limits.values();
+        values.source_bytes = 2;
+        options.limits = ExtensionLimits::new(values).unwrap();
+        let workspace = ExtensionWorkspace::open(
+            options,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        assert!(
+            workspace
+                .describe()
+                .open_diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("big.bin"))
+        );
+
+        // At capture level the oversized text is refused before it is read,
+        // hashed or written: its blob never reaches the private store.
+        let objects = RevisionObjectDatabase::new_ephemeral(&[]).unwrap();
+        let error = match SavedDiskCapture::capture(limited.path(), &objects, 2) {
+            Ok(_) => panic!("oversized text capture must fail"),
+            Err(error) => error,
+        };
+        let oversized = error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<OversizedSourceFile>())
+            .expect("capture error carries the oversized source path");
+        assert_eq!(oversized.rel_path, Path::new("large.txt"));
+        let blob_oid = git2::Oid::hash_object(git2::ObjectType::Blob, b"abc").unwrap();
+        let private_git_dir = objects
+            .with_repository(|repo| repo.path().to_path_buf())
+            .unwrap();
+        let private = git2::Repository::open_bare(&private_git_dir).unwrap();
+        assert!(!private.odb().unwrap().exists(blob_oid));
+
+        // A multi-byte UTF-8 sequence split across a classifier chunk boundary
+        // must not be mistaken for binary. This file is valid UTF-8 with a NUL
+        // byte, so it is text and must still be refused.
+        let boundary = tempfile::tempdir().unwrap();
+        let mut bytes = vec![b'a'; 64 * 1024 - 1];
+        bytes[0] = 0;
+        bytes.extend_from_slice(&[0xc3, 0xa9]);
+        std::fs::write(boundary.path().join("split.txt"), &bytes).unwrap();
+        let objects = RevisionObjectDatabase::new_ephemeral(&[]).unwrap();
+        let error = match SavedDiskCapture::capture(boundary.path(), &objects, 4) {
+            Ok(_) => panic!("a split UTF-8 sequence must not classify as binary"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<OversizedSourceFile>())
+                .is_some()
+        );
+
+        // A `.bifrostignore` match does not remove the file from `all_files`:
+        // the decoded-source post-check already refused an oversized ignored
+        // file before capture had a limit. The capture pre-check must agree,
+        // for a dirty Git root, a non-Git root, and a clean committed file.
+        // `large.txt` is 11 bytes and the rule file is exactly 10, so the
+        // limit refuses only the ignored source.
+        for (label, git, committed) in [
+            ("git-untracked", true, false),
+            ("non-git", false, false),
+            ("git-committed", true, true),
+        ] {
+            let ignored = tempfile::tempdir().unwrap();
+            let root = ignored.path();
+            std::fs::write(root.join(".bifrostignore"), "large.txt\n").unwrap();
+            std::fs::write(root.join("large.txt"), "0123456789A").unwrap();
+            std::fs::write(root.join("small.rs"), "x").unwrap();
+            if git {
+                let repo = git2::Repository::init(root).unwrap();
+                if committed {
+                    let signature =
+                        git2::Signature::now("bifrost-test", "test@example.invalid").unwrap();
+                    crate::test_git_support::commit_all_without_parent(&repo, "init", &signature);
+                }
+            }
+            let mut options = ExtensionWorkspaceOptions::new(root);
+            let mut values = options.limits.values();
+            values.source_bytes = 10;
+            options.limits = ExtensionLimits::new(values).unwrap();
+            let error = match ExtensionWorkspace::open(
+                options,
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            ) {
+                Err(ExtensionWorkspaceError::Project(message)) => message,
+                _ => panic!("{label}: expected the ignored oversized source to be refused"),
+            };
+            assert_eq!(
+                &*error, "source exceeds extension open limit: large.txt",
+                "{label}"
+            );
+
+            // The same file and limit with no capture pre-check, so only the
+            // decoded-source post-check can refuse it.
+            let root = root.canonicalize().unwrap();
+            let alternates: Vec<_> = brokk_bifrost_analysis::gitblob::discover(&root)
+                .map(|repo| vec![repo.commondir().join("objects")])
+                .unwrap_or_default();
+            let objects = Arc::new(RevisionObjectDatabase::new_ephemeral(&alternates).unwrap());
+            let capture = SavedDiskCapture::capture(&root, &objects, u64::MAX).unwrap();
+            let image = RevisionImageProject::from_tree(
+                objects,
+                capture.tree_oid,
+                root.clone(),
+                TreeScope::Whole,
+                HostExternalContext {
+                    host_root: Some(root),
+                    ..Default::default()
+                },
+                capture.omissions,
+                None,
+            )
+            .unwrap();
+            let project: Arc<dyn Project> = Arc::new(image);
+            let files = project.all_files_shared().unwrap();
+            assert!(
+                files
+                    .iter()
+                    .any(|file| file.rel_path() == Path::new("large.txt")),
+                "{label}: .bifrostignore must not remove the file from all_files"
+            );
+            let error = match workspace_identities_for(
+                project.as_ref(),
+                &files,
+                &AnalyzerConfig::default(),
+                10,
+            ) {
+                Err(ExtensionWorkspaceError::Project(message)) => message,
+                _ => panic!("{label}: the post-check must refuse the ignored source"),
+            };
+            assert_eq!(
+                &*error, "source exceeds extension open limit: large.txt",
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_identity_and_diagnostics_read_each_source_once() {
+        use brokk_bifrost_analysis::analyzer::{
+            FilesystemProject, Language, ProjectSourceSnapshot,
+        };
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProject {
+            inner: FilesystemProject,
+            reads: AtomicUsize,
+        }
+        impl Project for CountingProject {
+            fn root(&self) -> &Path {
+                self.inner.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.inner.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.inner.file_by_rel_path(path)
+            }
+            fn read_source_snapshot(
+                &self,
+                file: &ProjectFile,
+            ) -> std::io::Result<ProjectSourceSnapshot> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_source_snapshot(file)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("source.ts"), SOURCE).unwrap();
+        std::fs::write(temp.path().join("binary.bin"), [0xff, 0]).unwrap();
+        let project = CountingProject {
+            inner: FilesystemProject::new(temp.path()).unwrap(),
+            reads: AtomicUsize::new(0),
+        };
+        let files = project.all_files().unwrap();
+        let (_, diagnostics) =
+            workspace_identities_for(&project, &files, &AnalyzerConfig::default(), usize::MAX)
+                .unwrap();
+        assert_eq!(project.reads.load(Ordering::Relaxed), files.len());
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("binary.bin"));
+    }
+
+    #[test]
+    fn extension_open_includes_edited_submodule_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let child = git2::Repository::init(&source).unwrap();
+        write_project(&source);
+        commit_all(&child);
+        let _parent = git2::Repository::init(&root).unwrap();
+        let add = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["-c", "protocol.file.allow=always", "submodule", "add", "--"])
+            .arg(&source)
+            .arg("vendor/child")
+            .output()
+            .unwrap();
+        assert!(
+            add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let changed = "export function answer() { return 43; }\n";
+        std::fs::write(root.join("vendor/child/app.ts"), changed).unwrap();
+        let workspace = open(&root, false);
+        let project = workspace.analyzer.analyzer().project();
+        let file = project
+            .file_by_rel_path(Path::new("vendor/child/app.ts"))
+            .unwrap();
+        assert_eq!(project.read_source(&file).unwrap(), changed);
+        assert_eq!(
+            provider(&workspace)
+                .structural_facts(&file)
+                .unwrap()
+                .source(),
+            changed
+        );
+    }
+
+    #[test]
+    fn extension_open_tracks_materialized_skip_worktree_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = git2::Repository::init(root).unwrap();
+        write_project(root);
+        commit_all(&repo);
+        let mark = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["update-index", "--skip-worktree", "app.ts"])
+            .output()
+            .unwrap();
+        assert!(
+            mark.status.success(),
+            "{}",
+            String::from_utf8_lossy(&mark.stderr)
+        );
+        std::fs::remove_file(root.join("app.ts")).unwrap();
+        let absent = open(root, false);
+        assert!(
+            absent
+                .analyzer
+                .analyzer()
+                .project()
+                .file_by_rel_path(Path::new("app.ts"))
+                .is_none()
+        );
+        let edited = "export function answer() { return 43; }\n";
+        std::fs::write(root.join("app.ts"), edited).unwrap();
+        let present = open(root, false);
+        let project = present.analyzer.analyzer().project();
+        let file = project.file_by_rel_path(Path::new("app.ts")).unwrap();
+        assert_eq!(project.read_source(&file).unwrap(), edited);
+    }
+
+    #[test]
+    fn tree_extension_build_uses_captured_source_after_disk_deletion() {
+        for persisted in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            write_project(&root);
+            let objects = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+            let capture = SavedDiskCapture::capture(&root, &objects, u64::MAX).unwrap();
+            let image = RevisionImageProject::from_tree(
+                objects,
+                capture.tree_oid,
+                root.clone(),
+                TreeScope::Whole,
+                HostExternalContext {
+                    host_root: Some(root.clone()),
+                    ..Default::default()
+                },
+                capture.omissions,
+                persisted.then(|| root.clone()),
+            )
+            .unwrap();
+            let identities = image.blob_identities();
+            let project: Arc<dyn Project> = Arc::new(image);
+            std::fs::remove_file(root.join("app.ts")).unwrap();
+            let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+            let (analyzer, _) = if persisted {
+                WorkspaceAnalyzer::build_persisted_with_tier_access(
+                    project,
+                    AnalyzerConfig::default(),
+                    &budget,
+                    Some(identities),
+                )
+                .unwrap()
+            } else {
+                WorkspaceAnalyzer::build_ephemeral_with_tier_access_footgun(
+                    project,
+                    AnalyzerConfig::default(),
+                    &budget,
+                    Some(identities),
+                )
+                .unwrap()
+            };
+            let file = ProjectFile::new(root, "app.ts");
+            let provider = &analyzer.analyzer().structural_fact_providers()[0];
+            assert_eq!(
+                provider.structural_facts(&file).unwrap().source(),
+                SOURCE,
+                "persisted={persisted}"
+            );
+        }
     }
 }

@@ -141,6 +141,11 @@ struct TabulationState<'graph, Fact> {
     unproven_edges: HashSet<IcfgEdgeId>,
     partial_edges: HashSet<IcfgEdgeId>,
     transfer_scratch: TransferScratch<Fact>,
+    closed_call_nodes:
+        HashMap<IcfgNodeId, &'graph crate::analyzer::semantic::IcfgClosedCallEvidence>,
+    missing_closed_call_evidence: bool,
+    has_closed_call_candidates: bool,
+    checked_closed_nodes: HashSet<IcfgNodeId>,
 }
 
 impl<'graph, Fact> TabulationState<'graph, Fact>
@@ -157,7 +162,171 @@ where
             unproven_edges: HashSet::default(),
             partial_edges: HashSet::default(),
             transfer_scratch: TransferScratch::new(),
+            closed_call_nodes: HashMap::default(),
+            missing_closed_call_evidence: false,
+            has_closed_call_candidates: false,
+            checked_closed_nodes: HashSet::default(),
         }
+    }
+
+    /// Prepare only rows captured during this exact graph's materialization.
+    /// Empty evidence takes no graph scan or retained allocation.
+    fn prepare_closed_calls(
+        &mut self,
+        input_status: super::IcfgInputStatus,
+        request: &mut DataflowRequest<'_>,
+        mut eligible: impl FnMut(
+            &crate::analyzer::semantic::CallSiteHandle,
+            &crate::analyzer::semantic::IcfgClosedCallEvidence,
+        ) -> bool,
+    ) -> Option<SolverTermination> {
+        if matches!(
+            input_status,
+            super::IcfgInputStatus::Cancelled
+                | super::IcfgInputStatus::ExceededBudget { .. }
+                | super::IcfgInputStatus::Unsupported { .. }
+        ) {
+            return None;
+        }
+        if !self.has_closed_call_candidates || self.snapshot.closed_call_evidence().is_empty() {
+            return None;
+        }
+        let mut limited = HashSet::default();
+        for boundary in self.snapshot.boundaries() {
+            if let Some(termination) = request.reserve(SolverWork {
+                callback_rows: 1,
+                ..SolverWork::default()
+            }) {
+                return Some(termination);
+            }
+            if matches!(
+                boundary.kind,
+                crate::analyzer::semantic::IcfgBoundaryKind::Limit(_)
+            ) {
+                limited.insert(boundary.at);
+            }
+        }
+        for evidence in self.snapshot.closed_call_evidence() {
+            if request.cancellation.is_cancelled() {
+                return Some(SolverTermination::Cancelled);
+            }
+            let Some(node) = self.snapshot.node(evidence.node) else {
+                continue;
+            };
+            let Some(site) = node
+                .point()
+                .procedure()
+                .semantics()
+                .call_site(evidence.call)
+            else {
+                continue;
+            };
+            if site.point != node.point().id() {
+                continue;
+            }
+            let Some(call) = node.point().procedure().call_site_handle(site.id) else {
+                continue;
+            };
+            if let Some(termination) = request.reserve(SolverWork {
+                callback_rows: 1,
+                ..SolverWork::default()
+            }) {
+                return Some(termination);
+            }
+            if !eligible(&call, evidence) {
+                continue;
+            }
+            let mut normal = false;
+            let mut exceptional = false;
+            let mut compatible = true;
+            for (_, edge) in self.snapshot.successor_edges(evidence.node) {
+                if let Some(termination) = request.reserve(SolverWork {
+                    callback_rows: 1,
+                    ..SolverWork::default()
+                }) {
+                    return Some(termination);
+                }
+                if edge.origin.as_ref() != Some(&call) {
+                    if edge.boundary.is_some() {
+                        compatible = false;
+                    }
+                    continue;
+                }
+                match edge.kind {
+                    IcfgEdgeKind::Call => compatible = false,
+                    IcfgEdgeKind::CallToNormalContinuation
+                    | IcfgEdgeKind::CallToExceptionalContinuation => {
+                        if edge.proof != evidence.proof
+                            || edge.completeness != evidence.completeness
+                            || !self.matches_closed_call_continuation(evidence, edge)
+                        {
+                            compatible = false;
+                            continue;
+                        }
+                        match edge.kind {
+                            IcfgEdgeKind::CallToNormalContinuation => normal = true,
+                            IcfgEdgeKind::CallToExceptionalContinuation => exceptional = true,
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if limited.contains(&evidence.node) {
+                compatible = false;
+            }
+            if compatible
+                && normal
+                && (site.exceptional_continuation.target().is_none() || exceptional)
+            {
+                self.closed_call_nodes.insert(evidence.node, evidence);
+            }
+        }
+        None
+    }
+
+    fn observe_closed_call_node(
+        &mut self,
+        node: IcfgNodeId,
+        request: &mut DataflowRequest<'_>,
+        mut requires: impl FnMut(&crate::analyzer::semantic::CallSiteHandle) -> bool,
+    ) -> Option<SolverTermination> {
+        if !self.has_closed_call_candidates || self.checked_closed_nodes.contains(&node) {
+            return None;
+        }
+        if let Some(termination) = request.reserve(SolverWork {
+            callback_rows: 1,
+            ..SolverWork::default()
+        }) {
+            return Some(termination);
+        }
+        self.checked_closed_nodes.insert(node);
+        let point = self
+            .snapshot
+            .node(node)
+            .expect("validated reached node")
+            .point();
+        let semantic = point
+            .procedure()
+            .semantics()
+            .point(point.id())
+            .expect("validated point");
+        for event in &semantic.events {
+            if let Some(termination) = request.reserve(SolverWork {
+                callback_rows: 1,
+                ..SolverWork::default()
+            }) {
+                return Some(termination);
+            }
+            if let crate::analyzer::semantic::SemanticEffect::Invoke { call_site } = event.effect
+                && let Some(call) = point.procedure().call_site_handle(call_site)
+                && requires(&call)
+                && !self.closed_call_nodes.contains_key(&node)
+            {
+                self.missing_closed_call_evidence = true;
+            }
+        }
+        None
     }
 
     fn initialize<P>(
@@ -316,6 +485,14 @@ where
                 continue;
             }
             let fact = self.facts[queued.state.fact.index()];
+            if self.has_closed_call_candidates
+                && let Some(termination) =
+                    self.observe_closed_call_node(queued.state.node, request, |call| {
+                        problem.snapshot_closed_call_requires_evidence(call)
+                    })
+            {
+                return Ok(termination);
+            }
 
             for (edge_id, edge) in self.snapshot.successor_edges(queued.state.node) {
                 if withheld_call_to_return(edge, problem.resolved_call_to_return()) {
@@ -326,8 +503,10 @@ where
                     return Ok(SolverTermination::Cancelled);
                 }
 
+                let closed_call_eligible = self.closed_call_edge_eligible(edge);
                 let descriptor = DataflowEdge::from_snapshot(self.snapshot, edge_id)
-                    .expect("validated ICFG edge remains in its immutable snapshot");
+                    .expect("validated ICFG edge remains in its immutable snapshot")
+                    .with_closed_call_eligible(closed_call_eligible);
                 let canonical_outputs = match evaluate_transfer(
                     problem,
                     descriptor,
@@ -340,7 +519,15 @@ where
                     TransferEvaluation::Outputs(outputs) => outputs,
                     TransferEvaluation::Terminated(termination) => return Ok(termination),
                 };
-                let output_quality = queued.quality.through_edge(edge);
+                // Only the certified call boundary is discharged; conjoining
+                // preserves any weaker evidence already on the incoming path.
+                let output_quality = if closed_call_eligible {
+                    queued
+                        .quality
+                        .conjoin(super::edge_transfer_quality(&descriptor))
+                } else {
+                    queued.quality.through_edge(edge)
+                };
                 if let Some(termination) =
                     self.publish_outputs(edge.target, output_quality, &canonical_outputs, request)?
                 {
@@ -372,6 +559,14 @@ where
                 continue;
             }
             let output_fact = self.facts[queued.state.fact.index()];
+            if self.has_closed_call_candidates
+                && let Some(termination) =
+                    self.observe_closed_call_node(queued.state.node, request, |call| {
+                        problem.snapshot_closed_call_requires_evidence(call)
+                    })
+            {
+                return Ok(termination);
+            }
 
             for (edge_id, edge) in self.snapshot.predecessor_edges(queued.state.node) {
                 if withheld_call_to_return(edge, problem.resolved_call_to_return()) {
@@ -384,8 +579,10 @@ where
 
                 // `edge` is still the original source-to-target descriptor;
                 // only the adjacency traversal is reversed.
+                let closed_call_eligible = self.closed_call_edge_eligible(edge);
                 let descriptor = DataflowEdge::from_snapshot(self.snapshot, edge_id)
-                    .expect("validated ICFG edge remains in its immutable snapshot");
+                    .expect("validated ICFG edge remains in its immutable snapshot")
+                    .with_closed_call_eligible(closed_call_eligible);
                 let canonical_outputs = match evaluate_backward_transfer(
                     problem,
                     descriptor,
@@ -398,7 +595,15 @@ where
                     TransferEvaluation::Outputs(outputs) => outputs,
                     TransferEvaluation::Terminated(termination) => return Ok(termination),
                 };
-                let output_quality = queued.quality.through_edge(edge);
+                // Only the certified call boundary is discharged; conjoining
+                // preserves any weaker evidence already on the incoming path.
+                let output_quality = if closed_call_eligible {
+                    queued
+                        .quality
+                        .conjoin(super::edge_transfer_quality(&descriptor))
+                } else {
+                    queued.quality.through_edge(edge)
+                };
                 if let Some(termination) =
                     self.publish_outputs(edge.source, output_quality, &canonical_outputs, request)?
                 {
@@ -407,6 +612,54 @@ where
             }
         }
         Ok(SolverTermination::FixedPoint)
+    }
+
+    // Admission and transfer must agree on the actual continuation of this
+    // occurrence; local point IDs alone are not context-qualified identities.
+    fn matches_closed_call_continuation(
+        &self,
+        evidence: &crate::analyzer::semantic::IcfgClosedCallEvidence,
+        edge: &IcfgEdge,
+    ) -> bool {
+        let Some(call) = edge.origin.as_ref() else {
+            return false;
+        };
+        let (Some(source), Some(target)) = (
+            self.snapshot.node(edge.source),
+            self.snapshot.node(edge.target),
+        ) else {
+            return false;
+        };
+        if edge.source != evidence.node
+            || call.id() != evidence.call
+            || call.procedure() != source.point().procedure()
+            || target.point().procedure() != call.procedure()
+            || source.call_context() != target.call_context()
+            || source.argument_callable() != target.argument_callable()
+            || edge.boundary.as_ref() != Some(&evidence.boundary)
+        {
+            return false;
+        }
+        let Some(site) = call.procedure().semantics().call_site(call.id()) else {
+            return false;
+        };
+        if site.point != source.point().id() {
+            return false;
+        }
+        let continuation = match edge.kind {
+            IcfgEdgeKind::CallToNormalContinuation => site.normal_continuation,
+            IcfgEdgeKind::CallToExceptionalContinuation => site.exceptional_continuation,
+            _ => return false,
+        };
+        continuation.target() == Some(target.point().id())
+    }
+
+    fn closed_call_edge_eligible(&self, edge: &IcfgEdge) -> bool {
+        !self.closed_call_nodes.is_empty()
+            && self
+                .closed_call_nodes
+                .get(&edge.source)
+                .is_some_and(|evidence| self.matches_closed_call_continuation(evidence, edge))
     }
 
     fn observe_edge(&mut self, edge_id: IcfgEdgeId, edge: &crate::analyzer::semantic::IcfgEdge) {
@@ -498,6 +751,11 @@ where
             .cloned()
             .collect::<Vec<_>>();
 
+        let input_status = if self.missing_closed_call_evidence {
+            input_status.merge(super::IcfgInputStatus::Unknown)
+        } else {
+            input_status
+        };
         let coverage = DataflowCoverage::from_parts(
             input_status,
             self.unproven_edges.into_iter().collect(),
@@ -559,7 +817,17 @@ where
     solve_with_callbacks::<P::Fact>(
         input,
         request,
-        |state, request| state.initialize(problem, request),
+        |state, request| {
+            state.has_closed_call_candidates = problem.snapshot_has_closed_calls();
+            if let Some(termination) =
+                state.prepare_closed_calls(input.status(), request, |call, evidence| {
+                    problem.snapshot_closed_call_eligible(call, evidence)
+                })
+            {
+                return Ok(Some(termination));
+            }
+            state.initialize(problem, request)
+        },
         |state, request| state.propagate(problem, request),
     )
 }
@@ -600,7 +868,17 @@ where
     solve_with_callbacks::<P::Fact>(
         input,
         request,
-        |state, request| state.initialize_backward(problem, request),
+        |state, request| {
+            state.has_closed_call_candidates = problem.snapshot_has_closed_calls();
+            if let Some(termination) =
+                state.prepare_closed_calls(input.status(), request, |call, evidence| {
+                    problem.snapshot_closed_call_eligible(call, evidence)
+                })
+            {
+                return Ok(Some(termination));
+            }
+            state.initialize_backward(problem, request)
+        },
         |state, request| state.propagate_backward(problem, request),
     )
 }

@@ -6,9 +6,10 @@
 //! recursive call graphs while still letting a reader traverse and replay the
 //! exact graph under its own bounds.
 
+pub use brokk_bifrost_store_api::class_set_procedure_surfaces::*;
+
 use brokk_bifrost_core::gitblob::ParseVariant;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use sha2::Sha256;
 use std::sync::LazyLock;
 
 use super::class_set_summaries::ClassSetSummaryDigest;
@@ -16,472 +17,69 @@ use super::read_keys::{ReadKeyBatch, ReadKeyColumns};
 use super::{AnalyzerStore, PARSED_BLOB_COMPLETE_CONDITION, Result, StoreError};
 use crate::CancellationToken;
 use crate::analyzer::Language;
+#[cfg(test)]
 use crate::analyzer::read_ledger::{LookupKind, LookupQuestion, ReadKey};
-use crate::analyzer::semantic::ids::StableDigest;
 use crate::analyzer::semantic::{CandidateCoverage, SemanticCapability};
-use crate::hash::HashSet;
+const MAX_CLASS_SET_SURFACE_JSONB_BYTES_PER_ROW: usize = 64 * 1024;
+const CLASS_SET_SURFACE_JSONB_BASE_BYTES: usize = 1024;
 
-pub const MAX_CLASS_SET_SURFACE_CALLS: usize = 100_000;
-pub const MAX_CLASS_SET_SURFACE_BINDINGS: usize = 1_000_000;
-pub const MAX_CLASS_SET_SURFACE_ENTERED: usize = 1_000_000;
-pub const MAX_CLASS_SET_SURFACE_LEXICAL_CHILDREN: usize = 100_000;
-pub const MAX_CLASS_SET_SURFACE_READS: usize = 100_000;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetProcedureSurfaceKey {
-    pub procedure_lineage: ClassSetSummaryDigest,
-    pub owner_rel_path: String,
-    pub owner_storage_language_key: crate::analyzer::semantic::StorageLanguageKey,
-    pub language: Language,
-    pub schema_version: u32,
-    pub local_structure_digest: ClassSetSummaryDigest,
-    pub behavior_read_digest: ClassSetSummaryDigest,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ClassSetProcedureIdentityRow {
-    pub procedure_lineage: ClassSetSummaryDigest,
-    pub rel_path: String,
-    pub language: Language,
-    pub artifact_public_identity: ClassSetSummaryDigest,
-    pub artifact_content_identity: ClassSetSummaryDigest,
-    pub local_structure_digest: ClassSetSummaryDigest,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ClassSetProcedureSurfaceStatusRow {
-    Complete,
-    Ambiguous,
-    Unknown,
-    Unsupported { capability: SemanticCapability },
-    Unproven,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClassSetProcedureSurfaceDispatchRow {
-    Resolved {
-        status: ClassSetProcedureSurfaceStatusRow,
-        coverage: CandidateCoverage,
-    },
-    Unavailable {
-        status: ClassSetProcedureSurfaceStatusRow,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetProcedureSurfaceCallRow {
-    /// The artifact-local `CallSiteId` ordinal. Call ids are unique but need
-    /// not be dense in a projected procedure surface.
-    pub call_ordinal: u32,
-    pub has_uncovered_boundary: bool,
-    pub truncated: bool,
-    pub complete_receiver_hint_refinable: bool,
-    pub dispatch: ClassSetProcedureSurfaceDispatchRow,
-    /// One answered status for every in-mount dispatch candidate, including
-    /// candidates whose semantic outcome did not yield an available binding.
-    pub binding_statuses: Vec<ClassSetProcedureSurfaceStatusRow>,
-    /// Targets whose answered binding was available, in deterministic entered
-    /// order. This is intentionally separate from `binding_statuses`: the two
-    /// lists need not have equal length.
-    pub entered: Vec<ClassSetProcedureIdentityRow>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetProcedureSurfaceHeaderRow {
-    pub key: ClassSetProcedureSurfaceKey,
-    pub owner_blob_oid: String,
-    /// Write-time owner identity, recovered through the owner blob FK on load.
-    pub owner_parse_variant: ParseVariant,
-    pub artifact_public_identity: ClassSetSummaryDigest,
-    pub artifact_content_identity: ClassSetSummaryDigest,
-    /// Exact provider behavior that produced this certificate. This is replay
-    /// provenance rather than semantic surface identity: an equal canonical
-    /// surface may refresh it in place when current behavior is revalidated.
-    pub exact_behavior_digest: ClassSetSummaryDigest,
-    pub carrier_semantics_digest: ClassSetSummaryDigest,
-    /// Existing class-set procedure contract over call coverage and entered
-    /// lineage identities. Replay of this opaque digest certifies consumers
-    /// that still use that established key recipe.
-    pub direct_calls_digest: ClassSetSummaryDigest,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetProcedureSurfaceRow {
-    pub header: ClassSetProcedureSurfaceHeaderRow,
-    pub calls: Vec<ClassSetProcedureSurfaceCallRow>,
-    pub lexical_children: Vec<ClassSetProcedureIdentityRow>,
-    pub reads: Vec<ReadKey>,
-    surface_digest: ClassSetSummaryDigest,
-    exact_provenance_digest: ClassSetSummaryDigest,
-}
-
-/// Lightweight candidate returned by compatible-family discovery. Child rows
-/// are loaded only after the caller has reserved validation work and selected
-/// this digest for replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetProcedureSurfaceCandidateRow {
-    pub surface_digest: ClassSetSummaryDigest,
-    pub exact_provenance_digest: ClassSetSummaryDigest,
-    pub header: ClassSetProcedureSurfaceHeaderRow,
-    pub call_count: usize,
-    pub binding_count: usize,
-    pub entered_count: usize,
-    pub lexical_child_count: usize,
-    pub read_count: usize,
-}
-
-impl ClassSetProcedureSurfaceRow {
-    pub fn try_new(
-        header: ClassSetProcedureSurfaceHeaderRow,
-        mut calls: Vec<ClassSetProcedureSurfaceCallRow>,
-        mut lexical_children: Vec<ClassSetProcedureIdentityRow>,
-        mut reads: Vec<ReadKey>,
-    ) -> Result<Self> {
-        if header.key.schema_version == 0 {
-            return Err(StoreError::new(
-                "class-set procedure surface schema version is zero",
-            ));
-        }
-        require_identity_fields(
-            header.key.owner_rel_path.as_str(),
-            header.key.language,
-            "surface owner",
-        )?;
-        if header.owner_blob_oid.is_empty() {
-            return Err(StoreError::new(
-                "class-set procedure surface owner blob is empty",
-            ));
-        }
-
-        calls.sort_unstable_by_key(|call| call.call_ordinal);
-        if calls
-            .windows(2)
-            .any(|rows| rows[0].call_ordinal == rows[1].call_ordinal)
-        {
-            return Err(StoreError::new(
-                "class-set procedure surface duplicates a call site",
-            ));
-        }
-        let mut binding_count = 0usize;
-        let mut entered_count = 0usize;
-        for call in &calls {
-            if call.truncated
-                || matches!(
-                    call.dispatch,
-                    ClassSetProcedureSurfaceDispatchRow::Resolved {
-                        coverage: CandidateCoverage::Truncated,
-                        ..
-                    }
-                )
-            {
-                return Err(StoreError::new(
-                    "class-set procedure surface contains truncated call coverage",
-                ));
-            }
-            if call.entered.len() > call.binding_statuses.len()
-                || matches!(
-                    call.dispatch,
-                    ClassSetProcedureSurfaceDispatchRow::Unavailable { .. }
-                ) && (!call.binding_statuses.is_empty() || !call.entered.is_empty())
-            {
-                return Err(StoreError::new(
-                    "class-set procedure surface call binding and entered shape disagrees",
-                ));
-            }
-            binding_count = binding_count
-                .checked_add(call.binding_statuses.len())
-                .ok_or_else(|| {
-                    StoreError::new("class-set procedure surface binding count overflow")
-                })?;
-            entered_count = entered_count
-                .checked_add(call.entered.len())
-                .ok_or_else(|| {
-                    StoreError::new("class-set procedure surface entered count overflow")
-                })?;
-            for entered in &call.entered {
-                require_identity(entered, "entered target")?;
-            }
-        }
-
-        lexical_children
-            .sort_unstable_by(|left, right| semantic_identity(left).cmp(&semantic_identity(right)));
-        if lexical_children
-            .windows(2)
-            .any(|rows| semantic_identity(&rows[0]) == semantic_identity(&rows[1]))
-        {
-            return Err(StoreError::new(
-                "class-set procedure surface duplicates a lexical child",
-            ));
-        }
-        for child in &lexical_children {
-            require_identity(child, "lexical child")?;
-        }
-
-        reads.sort_unstable();
-        let mut read_keys = HashSet::default();
-        for read in &reads {
-            if !matches!(
-                read,
-                ReadKey::Lookup {
-                    kind: LookupKind::ProcedureDispatch,
-                    question: LookupQuestion::CallSite { .. },
-                    ..
-                }
-            ) {
-                return Err(StoreError::new(
-                    "class-set procedure surface contains a non-procedure-dispatch read",
-                ));
-            }
-            if !read_keys.insert(*read.canonical_digest().as_bytes()) {
-                return Err(StoreError::new(
-                    "class-set procedure surface duplicates a dispatch read",
-                ));
-            }
-        }
-        validate_counts(
-            calls.len(),
-            binding_count,
-            entered_count,
-            lexical_children.len(),
-            reads.len(),
-        )?;
-
-        let mut row = Self {
-            header,
-            calls,
-            lexical_children,
-            reads,
-            surface_digest: [0; 32],
-            exact_provenance_digest: [0; 32],
-        };
-        row.surface_digest = row.canonical_surface_digest();
-        row.exact_provenance_digest = row.canonical_exact_provenance_digest();
-        Ok(row)
-    }
-
-    pub const fn surface_digest(&self) -> &ClassSetSummaryDigest {
-        &self.surface_digest
-    }
-
-    pub const fn exact_provenance_digest(&self) -> &ClassSetSummaryDigest {
-        &self.exact_provenance_digest
-    }
-
-    /// Validate the exact replay provenance retained at construction time.
-    /// Runtime repositories call this before trusting a surface that could
-    /// have been mutated after construction.
-    pub fn has_valid_exact_provenance(&self) -> bool {
-        self.exact_provenance_digest == self.canonical_exact_provenance_digest()
-    }
-
-    pub fn canonical_surface_digest(&self) -> ClassSetSummaryDigest {
-        self.surface_digest_with_reads(self.reads.iter().map(ReadKey::canonical_digest))
-    }
-
-    fn surface_digest_with_reads(
-        &self,
-        reads: impl ExactSizeIterator<Item = StableDigest>,
-    ) -> ClassSetSummaryDigest {
-        let mut hash = SurfaceDigest::new(b"bifrost-class-set-procedure-surface-v1");
-        let key = &self.header.key;
-        hash.bytes(&key.procedure_lineage);
-        hash.text(&key.owner_rel_path);
-        hash.text(key.language.config_label());
-        hash.u64(u64::from(key.schema_version));
-        hash.bytes(&key.local_structure_digest);
-        hash.bytes(&key.behavior_read_digest);
-        hash.bytes(&self.header.carrier_semantics_digest);
-        hash.bytes(&self.header.direct_calls_digest);
-        hash.u64(self.calls.len() as u64);
-        for call in &self.calls {
-            hash.u64(u64::from(call.call_ordinal));
-            hash.tag(u8::from(call.has_uncovered_boundary));
-            hash.tag(u8::from(call.truncated));
-            hash.tag(u8::from(call.complete_receiver_hint_refinable));
-            match call.dispatch {
-                ClassSetProcedureSurfaceDispatchRow::Resolved { status, coverage } => {
-                    hash.text("resolved");
-                    hash.status(status);
-                    hash.text(coverage.label());
-                }
-                ClassSetProcedureSurfaceDispatchRow::Unavailable { status } => {
-                    hash.text("unavailable");
-                    hash.status(status);
-                }
-            }
-            hash.u64(call.binding_statuses.len() as u64);
-            for status in &call.binding_statuses {
-                hash.status(*status);
-            }
-            hash.u64(call.entered.len() as u64);
-            for entered in &call.entered {
-                hash.identity(entered);
-            }
-        }
-        hash.u64(self.lexical_children.len() as u64);
-        for child in &self.lexical_children {
-            hash.identity(child);
-        }
-        hash.u64(reads.len() as u64);
-        for digest in reads {
-            hash.bytes(digest.as_bytes());
-        }
-        hash.finish()
-    }
-
-    fn canonical_exact_provenance_digest(&self) -> ClassSetSummaryDigest {
-        self.exact_provenance_for_surface(&self.canonical_surface_digest())
-    }
-
-    fn exact_provenance_for_surface(
-        &self,
-        surface_digest: &ClassSetSummaryDigest,
-    ) -> ClassSetSummaryDigest {
-        let mut hash = SurfaceDigest::new(b"bifrost-class-set-procedure-surface-provenance-v1");
-        hash.bytes(surface_digest);
-        hash.bytes(&self.header.exact_behavior_digest);
-        hash.bytes(&self.header.artifact_public_identity);
-        hash.bytes(&self.header.artifact_content_identity);
-        hash.u64(self.calls.len() as u64);
-        for call in &self.calls {
-            hash.u64(u64::from(call.call_ordinal));
-            hash.u64(call.entered.len() as u64);
-            for (ordinal, entered) in call.entered.iter().enumerate() {
-                hash.u64(ordinal as u64);
-                hash.identity(entered);
-                hash.bytes(&entered.artifact_public_identity);
-                hash.bytes(&entered.artifact_content_identity);
-            }
-        }
-        hash.u64(self.lexical_children.len() as u64);
-        for (ordinal, child) in self.lexical_children.iter().enumerate() {
-            hash.u64(ordinal as u64);
-            hash.identity(child);
-            hash.bytes(&child.artifact_public_identity);
-            hash.bytes(&child.artifact_content_identity);
-        }
-        hash.finish()
-    }
-
-    fn has_same_semantic_surface(&self, other: &Self) -> bool {
-        self.header.key == other.header.key
-            && self.header.carrier_semantics_digest == other.header.carrier_semantics_digest
-            && self.header.direct_calls_digest == other.header.direct_calls_digest
-            && self.calls.len() == other.calls.len()
-            && self.calls.iter().zip(&other.calls).all(|(left, right)| {
-                left.call_ordinal == right.call_ordinal
-                    && left.has_uncovered_boundary == right.has_uncovered_boundary
-                    && left.truncated == right.truncated
-                    && left.complete_receiver_hint_refinable
-                        == right.complete_receiver_hint_refinable
-                    && left.dispatch == right.dispatch
-                    && left.binding_statuses == right.binding_statuses
-                    && left.entered.len() == right.entered.len()
-                    && left
-                        .entered
-                        .iter()
-                        .zip(&right.entered)
-                        .all(|(left, right)| semantic_identity(left) == semantic_identity(right))
-            })
-            && self.lexical_children.len() == other.lexical_children.len()
-            && self
-                .lexical_children
-                .iter()
-                .zip(&other.lexical_children)
-                .all(|(left, right)| semantic_identity(left) == semantic_identity(right))
-            && self.reads == other.reads
-    }
-}
-
-fn semantic_identity(
-    identity: &ClassSetProcedureIdentityRow,
-) -> (&ClassSetSummaryDigest, &str, &str, &ClassSetSummaryDigest) {
-    (
-        &identity.procedure_lineage,
-        identity.rel_path.as_str(),
-        identity.language.config_label(),
-        &identity.local_structure_digest,
-    )
-}
-
-fn require_identity(identity: &ClassSetProcedureIdentityRow, label: &str) -> Result<()> {
-    require_identity_fields(&identity.rel_path, identity.language, label)
-}
-
-fn require_identity_fields(rel_path: &str, language: Language, label: &str) -> Result<()> {
-    if rel_path.is_empty() || language == Language::None {
-        return Err(StoreError::new(format!(
-            "class-set procedure surface {label} has an invalid path or language"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_counts(
+fn max_surface_jsonb_bytes(
     calls: usize,
     bindings: usize,
     entered: usize,
     lexical: usize,
     reads: usize,
-) -> Result<()> {
-    for (actual, limit, label) in [
-        (calls, MAX_CLASS_SET_SURFACE_CALLS, "call"),
-        (bindings, MAX_CLASS_SET_SURFACE_BINDINGS, "binding"),
-        (entered, MAX_CLASS_SET_SURFACE_ENTERED, "entered"),
-        (
-            lexical,
-            MAX_CLASS_SET_SURFACE_LEXICAL_CHILDREN,
-            "lexical child",
-        ),
-        (reads, MAX_CLASS_SET_SURFACE_READS, "read"),
-    ] {
-        if actual > limit {
-            return Err(StoreError::new(format!(
-                "class-set procedure surface {label} count {actual} exceeds {limit}"
-            )));
-        }
-    }
-    Ok(())
+) -> usize {
+    calls
+        .saturating_add(bindings)
+        .saturating_add(entered)
+        .saturating_add(lexical)
+        .saturating_add(reads)
+        .saturating_mul(MAX_CLASS_SET_SURFACE_JSONB_BYTES_PER_ROW)
+        .saturating_add(CLASS_SET_SURFACE_JSONB_BASE_BYTES)
 }
 
-struct SurfaceDigest(Sha256);
-
-impl SurfaceDigest {
-    fn new(domain: &[u8]) -> Self {
-        Self(super::new_sha256_with_length_prefixed_domain(domain))
+fn enforce_surface_jsonb_bytes(
+    conn: &rusqlite::Connection,
+    column: &str,
+    key: &dyn rusqlite::ToSql,
+) -> Result<()> {
+    let (calls, bindings, entered, lexical, reads, total): (i64, i64, i64, i64, i64, i64) = conn
+        .query_row(
+            &format!(
+                "SELECT call_count, binding_count, entered_count, lexical_child_count, read_count,
+                        calls_jsonb_bytes + bindings_jsonb_bytes + entered_jsonb_bytes
+                        + lexical_children_jsonb_bytes + reads_jsonb_bytes
+                   FROM class_set_procedure_surfaces
+                  WHERE {column} = ?1"
+            ),
+            [key],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
+    let max_bytes = max_surface_jsonb_bytes(
+        usize::try_from(calls).unwrap_or(0),
+        usize::try_from(bindings).unwrap_or(0),
+        usize::try_from(entered).unwrap_or(0),
+        usize::try_from(lexical).unwrap_or(0),
+        usize::try_from(reads).unwrap_or(0),
+    );
+    let total = usize::try_from(total)
+        .map_err(|_| StoreError::corrupt("negative class-set procedure surface JSONB bytes"))?;
+    if total > max_bytes {
+        return Err(StoreError::new(format!(
+            "class-set procedure surface JSONB size {total} exceeds admitted bound {max_bytes}"
+        )));
     }
-    fn bytes(&mut self, value: &[u8]) {
-        super::update_sha256_with_length_prefix(&mut self.0, value);
-    }
-    fn text(&mut self, value: &str) {
-        super::update_sha256_with_length_prefixed_text(&mut self.0, value);
-    }
-    fn tag(&mut self, value: u8) {
-        super::update_sha256_with_length_prefixed_byte(&mut self.0, value);
-    }
-    fn u64(&mut self, value: u64) {
-        super::update_sha256_with_length_prefixed_u64(&mut self.0, value);
-    }
-    fn status(&mut self, status: ClassSetProcedureSurfaceStatusRow) {
-        let (label, capability) = status_columns(status);
-        self.text(label);
-        match capability {
-            Some(capability) => {
-                self.tag(1);
-                self.text(capability);
-            }
-            None => self.tag(0),
-        }
-    }
-    fn identity(&mut self, identity: &ClassSetProcedureIdentityRow) {
-        self.bytes(&identity.procedure_lineage);
-        self.text(&identity.rel_path);
-        self.text(identity.language.config_label());
-        self.bytes(&identity.local_structure_digest);
-    }
-    fn finish(self) -> [u8; 32] {
-        brokk_bifrost_core::analyzer::canonical_hash::finish_sha256(self.0)
-    }
+    Ok(())
 }
 
 pub(crate) static CLASS_SET_PROCEDURE_SURFACE_FAMILY_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -532,23 +130,59 @@ pub(crate) const SURFACE_CALLS_SQL: &str =
     "SELECT call_ordinal,has_uncovered_boundary,truncated,complete_receiver_hint_refinable,
             dispatch_kind,dispatch_status,dispatch_capability,dispatch_coverage,
             binding_count,entered_count
-     FROM class_set_procedure_surface_calls WHERE surface_id=?1 ORDER BY call_ordinal LIMIT ?2";
+     FROM (SELECT json_extract(entry.value,'$[0]') AS call_ordinal,
+            json_extract(entry.value,'$[1]') AS has_uncovered_boundary,
+            json_extract(entry.value,'$[2]') AS truncated,
+            json_extract(entry.value,'$[3]') AS complete_receiver_hint_refinable,
+            json_extract(entry.value,'$[4]') AS dispatch_kind,
+            json_extract(entry.value,'$[5]') AS dispatch_status,
+            json_extract(entry.value,'$[6]') AS dispatch_capability,
+            json_extract(entry.value,'$[7]') AS dispatch_coverage,
+            json_extract(entry.value,'$[8]') AS binding_count,
+            json_extract(entry.value,'$[9]') AS entered_count
+           FROM class_set_procedure_surfaces AS parent, json_each(parent.calls_jsonb) AS entry
+           WHERE parent.surface_id=?1)
+     WHERE 1 ORDER BY call_ordinal LIMIT ?2";
 pub(crate) const SURFACE_BINDINGS_SQL: &str =
     "SELECT call_ordinal,binding_ordinal,binding_status,binding_capability
-     FROM class_set_procedure_surface_bindings WHERE surface_id=?1
+     FROM (SELECT json_extract(entry.value,'$[0]') AS call_ordinal,
+            json_extract(entry.value,'$[1]') AS binding_ordinal,
+            json_extract(entry.value,'$[2]') AS binding_status,
+            json_extract(entry.value,'$[3]') AS binding_capability
+           FROM class_set_procedure_surfaces AS parent, json_each(parent.bindings_jsonb) AS entry
+           WHERE parent.surface_id=?1)
+     WHERE 1
      ORDER BY call_ordinal,binding_ordinal LIMIT ?2";
 pub(crate) const SURFACE_ENTERED_SQL: &str =
     "SELECT call_ordinal,entered_ordinal,target_procedure_lineage,target_rel_path,target_lang,
             target_artifact_public_identity,target_artifact_content_identity,
             target_local_structure_digest
-     FROM class_set_procedure_surface_entered WHERE surface_id=?1
+     FROM (SELECT json_extract(entry.value,'$[0]') AS call_ordinal,
+            json_extract(entry.value,'$[1]') AS entered_ordinal,
+            CASE WHEN json_type(entry.value,'$[2]')='null' OR (json_type(entry.value,'$[2]')='text' AND hex(unhex(json_extract(entry.value,'$[2]')))=upper(json_extract(entry.value,'$[2]'))) THEN unhex(json_extract(entry.value,'$[2]')) ELSE json('invalid class-set hex blob') END AS target_procedure_lineage,
+            json_extract(entry.value,'$[3]') AS target_rel_path,
+            json_extract(entry.value,'$[4]') AS target_lang,
+            CASE WHEN json_type(entry.value,'$[5]')='null' OR (json_type(entry.value,'$[5]')='text' AND hex(unhex(json_extract(entry.value,'$[5]')))=upper(json_extract(entry.value,'$[5]'))) THEN unhex(json_extract(entry.value,'$[5]')) ELSE json('invalid class-set hex blob') END AS target_artifact_public_identity,
+            CASE WHEN json_type(entry.value,'$[6]')='null' OR (json_type(entry.value,'$[6]')='text' AND hex(unhex(json_extract(entry.value,'$[6]')))=upper(json_extract(entry.value,'$[6]'))) THEN unhex(json_extract(entry.value,'$[6]')) ELSE json('invalid class-set hex blob') END AS target_artifact_content_identity,
+            CASE WHEN json_type(entry.value,'$[7]')='null' OR (json_type(entry.value,'$[7]')='text' AND hex(unhex(json_extract(entry.value,'$[7]')))=upper(json_extract(entry.value,'$[7]'))) THEN unhex(json_extract(entry.value,'$[7]')) ELSE json('invalid class-set hex blob') END AS target_local_structure_digest
+           FROM class_set_procedure_surfaces AS parent, json_each(parent.entered_jsonb) AS entry
+           WHERE parent.surface_id=?1)
+     WHERE 1
      ORDER BY call_ordinal,entered_ordinal LIMIT ?2";
 pub(crate) const SURFACE_LEXICAL_CHILDREN_SQL: &str =
     "SELECT child_ordinal,child_procedure_lineage,child_rel_path,child_lang,
             child_artifact_public_identity,child_artifact_content_identity
             ,child_local_structure_digest
-     FROM class_set_procedure_surface_lexical_children
-     WHERE surface_id=?1 ORDER BY child_ordinal LIMIT ?2";
+     FROM (SELECT json_extract(entry.value,'$[0]') AS child_ordinal,
+            CASE WHEN json_type(entry.value,'$[1]')='null' OR (json_type(entry.value,'$[1]')='text' AND hex(unhex(json_extract(entry.value,'$[1]')))=upper(json_extract(entry.value,'$[1]'))) THEN unhex(json_extract(entry.value,'$[1]')) ELSE json('invalid class-set hex blob') END AS child_procedure_lineage,
+            json_extract(entry.value,'$[2]') AS child_rel_path,
+            json_extract(entry.value,'$[3]') AS child_lang,
+            CASE WHEN json_type(entry.value,'$[4]')='null' OR (json_type(entry.value,'$[4]')='text' AND hex(unhex(json_extract(entry.value,'$[4]')))=upper(json_extract(entry.value,'$[4]'))) THEN unhex(json_extract(entry.value,'$[4]')) ELSE json('invalid class-set hex blob') END AS child_artifact_public_identity,
+            CASE WHEN json_type(entry.value,'$[5]')='null' OR (json_type(entry.value,'$[5]')='text' AND hex(unhex(json_extract(entry.value,'$[5]')))=upper(json_extract(entry.value,'$[5]'))) THEN unhex(json_extract(entry.value,'$[5]')) ELSE json('invalid class-set hex blob') END AS child_artifact_content_identity,
+            CASE WHEN json_type(entry.value,'$[6]')='null' OR (json_type(entry.value,'$[6]')='text' AND hex(unhex(json_extract(entry.value,'$[6]')))=upper(json_extract(entry.value,'$[6]'))) THEN unhex(json_extract(entry.value,'$[6]')) ELSE json('invalid class-set hex blob') END AS child_local_structure_digest
+           FROM class_set_procedure_surfaces AS parent, json_each(parent.lexical_children_jsonb) AS entry
+           WHERE parent.surface_id=?1)
+     WHERE 1 ORDER BY child_ordinal LIMIT ?2";
 pub(crate) const SURFACE_READS_SQL: &str =
     "SELECT key_digest,kind,family,languages,rel_path,name,index_key,blob_oid,subject,
             start_byte,end_byte,digest,site_ordinal,NULL AS decl_kind,NULL AS decl_signature,NULL AS workspace_fact_family,NULL AS fact_member,NULL AS fact_names,read_ordinal,
@@ -556,7 +190,23 @@ pub(crate) const SURFACE_READS_SQL: &str =
             NULL AS copy_census_version,NULL AS copy_config_digest,NULL AS copy_producer_digest,
             NULL AS parse_variant_kind,NULL AS parse_variant_digest,NULL AS structural_role,NULL AS structural_keyword,
             NULL AS selected_receiver_question,NULL AS selected_resolution_epoch,NULL AS selected_application_digest,NULL AS selected_receiver_digest,NULL AS selected_transfer_rule_digest,NULL AS selected_reference_digest
-     FROM class_set_procedure_surface_reads WHERE surface_id=?1 ORDER BY read_ordinal LIMIT ?2";
+     FROM (SELECT json_extract(entry.value,'$[0]') AS read_ordinal,
+            CASE WHEN json_type(entry.value,'$[1]')='null' OR (json_type(entry.value,'$[1]')='text' AND hex(unhex(json_extract(entry.value,'$[1]')))=upper(json_extract(entry.value,'$[1]'))) THEN unhex(json_extract(entry.value,'$[1]')) ELSE json('invalid class-set hex blob') END AS key_digest,
+            json_extract(entry.value,'$[2]') AS kind,
+            json_extract(entry.value,'$[3]') AS family,
+            json_extract(entry.value,'$[4]') AS languages,
+            json_extract(entry.value,'$[5]') AS rel_path,
+            json_extract(entry.value,'$[6]') AS name,
+            CASE WHEN json_type(entry.value,'$[7]')='null' OR (json_type(entry.value,'$[7]')='text' AND hex(unhex(json_extract(entry.value,'$[7]')))=upper(json_extract(entry.value,'$[7]'))) THEN unhex(json_extract(entry.value,'$[7]')) ELSE json('invalid class-set hex blob') END AS index_key,
+            json_extract(entry.value,'$[8]') AS blob_oid,
+            CASE WHEN json_type(entry.value,'$[9]')='null' OR (json_type(entry.value,'$[9]')='text' AND hex(unhex(json_extract(entry.value,'$[9]')))=upper(json_extract(entry.value,'$[9]'))) THEN unhex(json_extract(entry.value,'$[9]')) ELSE json('invalid class-set hex blob') END AS subject,
+            json_extract(entry.value,'$[10]') AS start_byte,
+            json_extract(entry.value,'$[11]') AS end_byte,
+            CASE WHEN json_type(entry.value,'$[12]')='null' OR (json_type(entry.value,'$[12]')='text' AND hex(unhex(json_extract(entry.value,'$[12]')))=upper(json_extract(entry.value,'$[12]'))) THEN unhex(json_extract(entry.value,'$[12]')) ELSE json('invalid class-set hex blob') END AS digest,
+            json_extract(entry.value,'$[13]') AS site_ordinal
+           FROM class_set_procedure_surfaces AS parent, json_each(parent.reads_jsonb) AS entry
+           WHERE parent.surface_id=?1)
+     WHERE 1 ORDER BY read_ordinal LIMIT ?2";
 
 impl AnalyzerStore {
     pub fn publish_class_set_procedure_surface(
@@ -572,7 +222,7 @@ impl AnalyzerStore {
                 ensure_not_cancelled(&cancellation)?;
                 let blob_id = live_owner_blob_id(&tx, &surface)?;
                 if let Some(existing) =
-                    load_physical_surface_for_digest(&tx, surface.surface_digest)?
+                    load_physical_surface_for_digest(&tx, *surface.surface_digest())?
                 {
                     if existing == surface {
                         tx.commit()?;
@@ -589,7 +239,7 @@ impl AnalyzerStore {
                 }
                 tx.execute(
                     "DELETE FROM class_set_procedure_surfaces WHERE surface_digest=?1",
-                    params![surface.surface_digest.as_slice()],
+                    params![surface.surface_digest().as_slice()],
                 )?;
                 insert_surface(&tx, &surface, blob_id, &cancellation)?;
                 ensure_not_cancelled(&cancellation)?;
@@ -720,7 +370,7 @@ fn validate_surface_for_publication(
     surface: &ClassSetProcedureSurfaceRow,
     cancellation: &CancellationToken,
 ) -> Result<()> {
-    if surface.surface_digest != surface.canonical_surface_digest() {
+    if *surface.surface_digest() != surface.canonical_surface_digest() {
         return Err(StoreError::new(
             "class-set procedure surface changed after canonical construction",
         ));
@@ -942,6 +592,26 @@ fn load_surface(
         read_count,
     )?;
     let language = decode_language(&lang)?;
+    super::class_set_jsonb::admit_and_validate(
+        conn,
+        "class_set_procedure_surfaces",
+        "surface_id",
+        id,
+        &[
+            ("calls_jsonb", 10, call_count),
+            ("bindings_jsonb", 4, binding_count),
+            ("entered_jsonb", 8, entered_count),
+            ("lexical_children_jsonb", 7, lexical_count),
+            ("reads_jsonb", 14, read_count),
+        ],
+        max_surface_jsonb_bytes(
+            call_count,
+            binding_count,
+            entered_count,
+            lexical_count,
+            read_count,
+        ),
+    )?;
     let mut calls = load_calls(conn, id, call_count)?;
     let bindings = load_bindings(conn, id, binding_count)?;
     for (call_ordinal, statuses) in bindings {
@@ -1007,7 +677,7 @@ fn load_surface(
         ));
     }
     reads.finish_with(|keys, digests| {
-        let mut row = ClassSetProcedureSurfaceRow::try_new(
+        let row = ClassSetProcedureSurfaceRow::try_new(
             surface_header(SurfaceHeaderFields {
                 procedure_lineage: digest(lineage, "procedure lineage")?,
                 owner_rel_path: rel_path,
@@ -1043,8 +713,7 @@ fn load_surface(
                 "class-set procedure surface exact provenance digest mismatch",
             ));
         }
-        row.surface_digest = computed_surface;
-        row.exact_provenance_digest = computed_provenance;
+
         Ok(row)
     })
 }
@@ -1060,9 +729,9 @@ fn load_calls(conn: &rusqlite::Connection, id: i64, expected: usize) -> Result<V
     let rows = statement.query_map(params![id, sql_limit(expected)?], |row| {
         Ok((
             row.get::<_, u32>(0)?,
-            row.get::<_, bool>(1)?,
-            row.get::<_, bool>(2)?,
-            row.get::<_, bool>(3)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
             row.get::<_, String>(4)?,
             row.get::<_, String>(5)?,
             row.get::<_, Option<String>>(6)?,
@@ -1084,6 +753,9 @@ fn load_calls(conn: &rusqlite::Connection, id: i64, expected: usize) -> Result<V
             bindings,
             entered,
         ) = row?;
+        let uncovered = decode_call_flag(uncovered, "has-uncovered-boundary")?;
+        let truncated = decode_call_flag(truncated, "truncated")?;
+        let refinable = decode_call_flag(refinable, "complete-receiver-hint-refinable")?;
         let status = decode_status(&status, capability.as_deref())?;
         let dispatch = match (kind.as_str(), coverage.as_deref()) {
             ("resolved", Some(coverage)) => ClassSetProcedureSurfaceDispatchRow::Resolved {
@@ -1310,7 +982,7 @@ fn insert_surface(
            entered_count,lexical_child_count,read_count,completion,published_at
          ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,'complete',unixepoch())",
         params![
-            surface.surface_digest.as_slice(),
+            surface.surface_digest().as_slice(),
             key.procedure_lineage.as_slice(),
             &key.owner_rel_path,
             blob_id,
@@ -1321,7 +993,7 @@ fn insert_surface(
             key.local_structure_digest.as_slice(),
             key.behavior_read_digest.as_slice(),
             header.exact_behavior_digest.as_slice(),
-            surface.exact_provenance_digest.as_slice(),
+            surface.exact_provenance_digest().as_slice(),
             header.carrier_semantics_digest.as_slice(),
             header.direct_calls_digest.as_slice(),
             surface.calls.len(),
@@ -1332,13 +1004,16 @@ fn insert_surface(
         ],
     )?;
     let id = conn.last_insert_rowid();
+    let mut json_calls_jsonb = super::class_set_jsonb::JsonRows::default();
+    let mut json_bindings_jsonb = super::class_set_jsonb::JsonRows::default();
+    let (json_entered_jsonb, json_lexical_children_jsonb) =
+        surface_identity_payloads(surface, cancellation)?;
+    let mut json_reads_jsonb = super::class_set_jsonb::JsonRows::default();
     for call in &surface.calls {
         ensure_not_cancelled(cancellation)?;
         let (dispatch_kind, status, capability, coverage) = dispatch_columns(call.dispatch);
-        conn.execute(
-            "INSERT INTO class_set_procedure_surface_calls VALUES(
-             ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![
+        json_calls_jsonb.push(
+            &params![
                 id,
                 call.call_ordinal,
                 call.has_uncovered_boundary,
@@ -1350,61 +1025,20 @@ fn insert_surface(
                 coverage,
                 call.binding_statuses.len(),
                 call.entered.len()
-            ],
+            ][1..],
         )?;
         for (ordinal, binding_status) in call.binding_statuses.iter().enumerate() {
             ensure_not_cancelled(cancellation)?;
             let (status, capability) = status_columns(*binding_status);
-            conn.execute(
-                "INSERT INTO class_set_procedure_surface_bindings VALUES(?1,?2,?3,?4,?5)",
-                params![id, call.call_ordinal, ordinal, status, capability],
-            )?;
+            json_bindings_jsonb
+                .push(&params![id, call.call_ordinal, ordinal, status, capability][1..])?;
         }
-        for (ordinal, target) in call.entered.iter().enumerate() {
-            ensure_not_cancelled(cancellation)?;
-            conn.execute(
-                "INSERT INTO class_set_procedure_surface_entered VALUES(
-                   ?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![
-                    id,
-                    call.call_ordinal,
-                    ordinal,
-                    target.procedure_lineage.as_slice(),
-                    &target.rel_path,
-                    target.language.config_label(),
-                    target.artifact_public_identity.as_slice(),
-                    target.artifact_content_identity.as_slice(),
-                    target.local_structure_digest.as_slice()
-                ],
-            )?;
-        }
-    }
-    for (ordinal, child) in surface.lexical_children.iter().enumerate() {
-        ensure_not_cancelled(cancellation)?;
-        conn.execute(
-            "INSERT INTO class_set_procedure_surface_lexical_children VALUES(
-               ?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                id,
-                ordinal,
-                child.procedure_lineage.as_slice(),
-                &child.rel_path,
-                child.language.config_label(),
-                child.artifact_public_identity.as_slice(),
-                child.artifact_content_identity.as_slice(),
-                child.local_structure_digest.as_slice()
-            ],
-        )?;
     }
     for (ordinal, read) in surface.reads.iter().enumerate() {
         ensure_not_cancelled(cancellation)?;
         let columns = ReadKeyColumns::of(read)?;
-        conn.execute(
-            "INSERT INTO class_set_procedure_surface_reads(
-               surface_id,read_ordinal,key_digest,kind,family,languages,rel_path,name,
-               index_key,blob_oid,subject,start_byte,end_byte,digest,site_ordinal
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
-            params![
+        json_reads_jsonb.push(
+            &params![
                 id,
                 ordinal,
                 columns.key_digest.as_slice(),
@@ -1420,10 +1054,85 @@ fn insert_surface(
                 columns.end_byte,
                 columns.digest,
                 columns.site_ordinal
-            ],
+            ][1..],
         )?;
     }
+    json_calls_jsonb.publish(
+        conn,
+        "class_set_procedure_surfaces",
+        "surface_id",
+        id,
+        "calls_jsonb",
+    )?;
+    json_bindings_jsonb.publish(
+        conn,
+        "class_set_procedure_surfaces",
+        "surface_id",
+        id,
+        "bindings_jsonb",
+    )?;
+    json_entered_jsonb.publish(
+        conn,
+        "class_set_procedure_surfaces",
+        "surface_id",
+        id,
+        "entered_jsonb",
+    )?;
+    json_lexical_children_jsonb.publish(
+        conn,
+        "class_set_procedure_surfaces",
+        "surface_id",
+        id,
+        "lexical_children_jsonb",
+    )?;
+    json_reads_jsonb.publish(
+        conn,
+        "class_set_procedure_surfaces",
+        "surface_id",
+        id,
+        "reads_jsonb",
+    )?;
+    enforce_surface_jsonb_bytes(conn, "surface_id", &id)?;
     Ok(())
+}
+
+fn surface_identity_payloads(
+    surface: &ClassSetProcedureSurfaceRow,
+    cancellation: &CancellationToken,
+) -> Result<(
+    super::class_set_jsonb::JsonRows,
+    super::class_set_jsonb::JsonRows,
+)> {
+    let mut entered = super::class_set_jsonb::JsonRows::default();
+    let mut lexical = super::class_set_jsonb::JsonRows::default();
+    for call in &surface.calls {
+        for (ordinal, target) in call.entered.iter().enumerate() {
+            ensure_not_cancelled(cancellation)?;
+            entered.push(params![
+                call.call_ordinal,
+                ordinal,
+                target.procedure_lineage.as_slice(),
+                &target.rel_path,
+                target.language.config_label(),
+                target.artifact_public_identity.as_slice(),
+                target.artifact_content_identity.as_slice(),
+                target.local_structure_digest.as_slice()
+            ])?;
+        }
+    }
+    for (ordinal, child) in surface.lexical_children.iter().enumerate() {
+        ensure_not_cancelled(cancellation)?;
+        lexical.push(params![
+            ordinal,
+            child.procedure_lineage.as_slice(),
+            &child.rel_path,
+            child.language.config_label(),
+            child.artifact_public_identity.as_slice(),
+            child.artifact_content_identity.as_slice(),
+            child.local_structure_digest.as_slice()
+        ])?;
+    }
+    Ok((entered, lexical))
 }
 
 fn refresh_surface_provenance(
@@ -1432,19 +1141,32 @@ fn refresh_surface_provenance(
     blob_id: i64,
     cancellation: &CancellationToken,
 ) -> Result<()> {
+    let (entered, lexical) = surface_identity_payloads(surface, cancellation)?;
+    let entered = entered.encode()?;
+    let lexical = lexical.encode()?;
     ensure_not_cancelled(cancellation)?;
     let changed = conn.execute(
         "UPDATE class_set_procedure_surfaces
          SET owner_blob_id=?2, artifact_public_identity=?3, artifact_content_identity=?4,
-             exact_behavior_digest=?5, exact_provenance_digest=?6, published_at=unixepoch()
-         WHERE surface_digest=?1",
+             exact_behavior_digest=?5, exact_provenance_digest=?6, published_at=unixepoch(),
+             entered_jsonb=jsonb(?7), entered_jsonb_bytes=length(jsonb(?7)),
+             lexical_children_jsonb=jsonb(?8), lexical_children_jsonb_bytes=length(jsonb(?8))
+         WHERE surface_digest=?1 AND entered_count=?9 AND lexical_child_count=?10",
         params![
-            surface.surface_digest.as_slice(),
+            surface.surface_digest().as_slice(),
             blob_id,
             surface.header.artifact_public_identity.as_slice(),
             surface.header.artifact_content_identity.as_slice(),
             surface.header.exact_behavior_digest.as_slice(),
-            surface.exact_provenance_digest.as_slice()
+            surface.exact_provenance_digest().as_slice(),
+            entered,
+            lexical,
+            surface
+                .calls
+                .iter()
+                .map(|call| call.entered.len())
+                .sum::<usize>(),
+            surface.lexical_children.len()
         ],
     )?;
     if changed != 1 {
@@ -1452,66 +1174,21 @@ fn refresh_surface_provenance(
             "class-set procedure surface provenance refresh lost its row",
         ));
     }
-    for call in &surface.calls {
-        for (ordinal, entered) in call.entered.iter().enumerate() {
-            ensure_not_cancelled(cancellation)?;
-            let changed = conn.execute(
-                "UPDATE class_set_procedure_surface_entered
-                 SET target_artifact_public_identity=?4,
-                     target_artifact_content_identity=?5
-                 WHERE surface_id=(SELECT surface_id FROM class_set_procedure_surfaces
-                                   WHERE surface_digest=?1)
-                   AND call_ordinal=?2 AND entered_ordinal=?3",
-                params![
-                    surface.surface_digest.as_slice(),
-                    call.call_ordinal,
-                    ordinal,
-                    entered.artifact_public_identity.as_slice(),
-                    entered.artifact_content_identity.as_slice()
-                ],
-            )?;
-            if changed != 1 {
-                return Err(StoreError::new(
-                    "class-set procedure surface entered provenance refresh lost its row",
-                ));
-            }
-        }
-    }
-    for (ordinal, child) in surface.lexical_children.iter().enumerate() {
-        ensure_not_cancelled(cancellation)?;
-        let changed = conn.execute(
-            "UPDATE class_set_procedure_surface_lexical_children
-             SET child_artifact_public_identity=?3, child_artifact_content_identity=?4
-             WHERE surface_id=(SELECT surface_id FROM class_set_procedure_surfaces
-                               WHERE surface_digest=?1)
-               AND child_ordinal=?2",
-            params![
-                surface.surface_digest.as_slice(),
-                ordinal,
-                child.artifact_public_identity.as_slice(),
-                child.artifact_content_identity.as_slice()
-            ],
-        )?;
-        if changed != 1 {
-            return Err(StoreError::new(
-                "class-set procedure surface lexical provenance refresh lost its row",
-            ));
-        }
-    }
+    enforce_surface_jsonb_bytes(conn, "surface_digest", &surface.surface_digest().as_slice())?;
     Ok(())
 }
 
-fn status_columns(
-    status: ClassSetProcedureSurfaceStatusRow,
-) -> (&'static str, Option<&'static str>) {
-    match status {
-        ClassSetProcedureSurfaceStatusRow::Complete => ("complete", None),
-        ClassSetProcedureSurfaceStatusRow::Ambiguous => ("ambiguous", None),
-        ClassSetProcedureSurfaceStatusRow::Unknown => ("unknown", None),
-        ClassSetProcedureSurfaceStatusRow::Unsupported { capability } => {
-            ("unsupported", Some(capability.label()))
-        }
-        ClassSetProcedureSurfaceStatusRow::Unproven => ("unproven", None),
+/// JSONB holds the writer's integer 0 or 1, matching the CHECK the dropped
+/// child tables carried. rusqlite's `bool` `FromSql` accepts any nonzero
+/// integer, so decoding the integer and rejecting everything else is what
+/// keeps a malformed flag from passing the shape and digest checks.
+fn decode_call_flag(value: i64, field: &str) -> Result<bool> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(StoreError::corrupt(format!(
+            "class-set procedure surface call {field} flag is corrupt: {value}"
+        ))),
     }
 }
 
@@ -1591,6 +1268,7 @@ mod tests {
         ephemeral_store_with_complete_python_blob, insert_complete_python_blob,
         stored_blob_cascade_costs,
     };
+    use crate::hash::HashSet;
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
 
     const BLOB_A: &str = "1111111111111111111111111111111111111111";
@@ -1679,6 +1357,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn surface_refuses_selected_language_inventory_read() {
+        use crate::analyzer::read_ledger::{FactSubject, WorkspaceFactFamily};
+        let original = surface(16);
+        let mut reads = original.reads.clone();
+        reads.push(ReadKey::lookup(
+            LookupKind::WorkspaceFact,
+            LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::SelectedLanguageFileInventory,
+                language: Language::JavaScript,
+                subject: FactSubject::Whole,
+            },
+            StableDigest::sha256(b"selected-inventory"),
+        ));
+        let error = ClassSetProcedureSurfaceRow::try_new(
+            original.header,
+            original.calls,
+            original.lexical_children,
+            reads,
+        )
+        .expect_err("workspace facts cannot enter the dispatch-only surface codec");
+        assert!(error.to_string().contains("non-procedure-dispatch read"));
+    }
+
     fn cascade_rows(store: &AnalyzerStore, oid: &str) -> usize {
         stored_blob_cascade_costs(store, oid).0
     }
@@ -1763,7 +1465,7 @@ mod tests {
                 // A newer writer may admit a family this schema does not know.
                 conn.execute_batch("PRAGMA ignore_check_constraints=ON")
                     .unwrap();
-                conn.execute("UPDATE class_set_procedure_surface_reads SET family=?1 WHERE surface_id=(SELECT surface_id FROM class_set_procedure_surfaces WHERE surface_digest=?2)", params![label, affected.surface_digest().as_slice()]).unwrap();
+                conn.execute("UPDATE class_set_procedure_surfaces SET reads_jsonb=jsonb_set(reads_jsonb,'$[0][3]',?1), reads_jsonb_bytes=length(jsonb_set(reads_jsonb,'$[0][3]',?1)) WHERE surface_digest=?2", params![label, affected.surface_digest().as_slice()]).unwrap();
                 conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
                     .unwrap();
             }
@@ -1804,7 +1506,7 @@ mod tests {
                 conn.execute_batch("PRAGMA ignore_check_constraints=ON")
                     .unwrap();
                 conn.execute(
-                    "UPDATE class_set_procedure_surface_reads SET family='future_lookup'",
+                    "UPDATE class_set_procedure_surfaces SET reads_jsonb=jsonb_set(reads_jsonb,'$[0][3]','future_lookup'), reads_jsonb_bytes=length(jsonb_set(reads_jsonb,'$[0][3]','future_lookup'))",
                     [],
                 )
                 .unwrap();
@@ -1951,8 +1653,8 @@ mod tests {
         );
         assert_eq!(
             cascade_rows(&store, BLOB_B) - b_rows_before_refresh,
-            8,
-            "surface-owner mutation cost includes the surface graph and its cross-owner summary"
+            10,
+            "surface-owner mutation cost includes the surface graph and its cross-owner summary; folded JSONB families are charged by their declared counts (the fixture summary declares one exit and one charge)"
         );
         let conn = store.conn.lock().unwrap();
         assert_eq!(
@@ -2028,8 +1730,30 @@ mod tests {
                 params![expected.surface_digest().as_slice()],
             )
             .unwrap();
+            // `$[0][3]` is the stored `complete_receiver_hint_refinable` flag,
+            // written as 1. Decoding it as a bool would accept 2, and the digest
+            // (computed from the normalized true) would not expose the damage.
             conn.execute(
-                "UPDATE class_set_procedure_surface_calls SET binding_count=1",
+                "UPDATE class_set_procedure_surfaces SET calls_jsonb=jsonb_set(calls_jsonb,'$[0][3]',2), calls_jsonb_bytes=length(jsonb_set(calls_jsonb,'$[0][3]',2))",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .class_set_procedure_surface_for_digest(*expected.surface_digest())
+                .is_err(),
+            "a call flag other than 0 or 1 must fail closed"
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE class_set_procedure_surfaces SET calls_jsonb=jsonb_set(calls_jsonb,'$[0][3]',1), calls_jsonb_bytes=length(jsonb_set(calls_jsonb,'$[0][3]',1))",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE class_set_procedure_surfaces SET calls_jsonb=jsonb_set(calls_jsonb,'$[0][8]',1), calls_jsonb_bytes=length(jsonb_set(calls_jsonb,'$[0][8]',1))",
                 [],
             )
             .unwrap();
@@ -2042,14 +1766,12 @@ mod tests {
         {
             let conn = store.conn.lock().unwrap();
             conn.execute(
-                "UPDATE class_set_procedure_surface_calls SET binding_count=2",
+                "UPDATE class_set_procedure_surfaces SET calls_jsonb=jsonb_set(calls_jsonb,'$[0][8]',2), calls_jsonb_bytes=length(jsonb_set(calls_jsonb,'$[0][8]',2))",
                 [],
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO class_set_procedure_surface_bindings
-                 SELECT surface_id,call_ordinal,2,'complete',NULL
-                 FROM class_set_procedure_surface_calls",
+                "UPDATE class_set_procedure_surfaces SET bindings_jsonb=jsonb_insert(bindings_jsonb,'$[#]',json_array(0,2,'complete',NULL)), bindings_jsonb_bytes=length(jsonb_insert(bindings_jsonb,'$[#]',json_array(0,2,'complete',NULL)))",
                 [],
             )
             .unwrap();
@@ -2095,7 +1817,7 @@ mod tests {
                 .is_err()
         );
         let mut forced_collision = changed;
-        forced_collision.surface_digest = *original.surface_digest();
+        forced_collision.header.direct_calls_digest = original.header.direct_calls_digest;
         assert!(
             store
                 .publish_class_set_procedure_surface(forced_collision, &CancellationToken::new())
@@ -2168,6 +1890,63 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon("#15587: surface scalar limits precede corrupt JSONB")]
+    fn surface_jsonb_scalar_admission_and_corruption() {
+        for (column, cap) in [
+            ("call_count", MAX_CLASS_SET_SURFACE_CALLS),
+            ("binding_count", MAX_CLASS_SET_SURFACE_BINDINGS),
+            ("entered_count", MAX_CLASS_SET_SURFACE_ENTERED),
+            (
+                "lexical_child_count",
+                MAX_CLASS_SET_SURFACE_LEXICAL_CHILDREN,
+            ),
+            ("read_count", MAX_CLASS_SET_SURFACE_READS),
+        ] {
+            let store = store();
+            let expected = surface(16);
+            store
+                .publish_class_set_procedure_surface(expected.clone(), &CancellationToken::new())
+                .unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "PRAGMA ignore_check_constraints=ON; UPDATE class_set_procedure_surfaces
+                 SET {column}={}, reads_jsonb=X'FF';",
+                    cap + 1,
+                ))
+                .unwrap();
+            let error = store
+                .class_set_procedure_surface_for_digest(*expected.surface_digest())
+                .unwrap_err();
+            assert!(error.to_string().contains("exceeds"), "{column}: {error}");
+        }
+        for mutation in [
+            "PRAGMA ignore_check_constraints=ON; UPDATE class_set_procedure_surfaces SET calls_jsonb=X'FF';",
+            "UPDATE class_set_procedure_surfaces SET calls_jsonb=jsonb_set(calls_jsonb,'$[0][4]','future_dispatch'), calls_jsonb_bytes=length(jsonb_set(calls_jsonb,'$[0][4]','future_dispatch'));",
+        ] {
+            let store = store();
+            let expected = surface(16);
+            store
+                .publish_class_set_procedure_surface(expected.clone(), &CancellationToken::new())
+                .unwrap();
+            assert_eq!(
+                store
+                    .class_set_procedure_surface_for_digest(*expected.surface_digest())
+                    .unwrap(),
+                Some(expected.clone())
+            );
+            store.conn.lock().unwrap().execute_batch(mutation).unwrap();
+            assert!(
+                store
+                    .class_set_procedure_surface_for_digest(*expected.surface_digest())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn class_set_procedure_surface_queries_seek_persisted_indexes() {
         for state in PlannerStatisticsState::BOTH {
             let store = store();
@@ -2209,23 +1988,16 @@ mod tests {
             params![BLOB_A],
         )
         .unwrap();
-        for table in [
-            "class_set_procedure_surfaces",
-            "class_set_procedure_surface_calls",
-            "class_set_procedure_surface_bindings",
-            "class_set_procedure_surface_entered",
-            "class_set_procedure_surface_lexical_children",
-            "class_set_procedure_surface_reads",
-        ] {
-            assert_eq!(
-                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get::<_, usize>(0)
-                })
-                .unwrap(),
-                0,
-                "{table} did not cascade"
-            );
-        }
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM class_set_procedure_surfaces",
+                [],
+                |row| { row.get::<_, usize>(0) }
+            )
+            .unwrap(),
+            0,
+            "class_set_procedure_surfaces did not cascade"
+        );
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
                 row.get::<_, usize>(0)

@@ -87,7 +87,11 @@ pub(in crate::analyzer::java::semantic) fn callable_shape<'tree>(
             dispatch_extensibility,
             call_boundary: ProcedureCallBoundary::Direct,
             receiver_binding: Default::default(),
-            construction_return: Default::default(),
+            construction_return: if kind == ProcedureKind::Constructor {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::PreservesAllocation
+            } else {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation
+            },
         },
     ))
 }
@@ -122,31 +126,35 @@ pub(in crate::analyzer::java::semantic) fn is_sole_initializer_fragment(
     };
     let mut fragments = 0usize;
     for child in named_children(container) {
-        fragments += match child.kind() {
-            "static_initializer" if is_static => 1,
-            "block" if !is_static => 1,
-            "field_declaration" | "constant_declaration" => {
-                let field_static =
-                    child.kind() == "constant_declaration" || has_modifier(child, "static");
-                if field_static == is_static {
-                    named_children(child)
-                        .into_iter()
-                        .filter(|declarator| {
-                            declarator.kind() == "variable_declarator"
-                                && declarator.child_by_field_name("value").is_some()
-                        })
-                        .count()
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        };
+        fragments += initializer_fragment_count(child, is_static);
         if fragments > 1 {
             return false;
         }
     }
     fragments == 1
+}
+
+pub(super) fn initializer_fragment_count(child: Node<'_>, is_static: bool) -> usize {
+    match child.kind() {
+        "static_initializer" if is_static => 1,
+        "block" if !is_static => 1,
+        "field_declaration" | "constant_declaration" => {
+            let field_static =
+                child.kind() == "constant_declaration" || has_modifier(child, "static");
+            if field_static == is_static {
+                named_children(child)
+                    .into_iter()
+                    .filter(|declarator| {
+                        declarator.kind() == "variable_declarator"
+                            && declarator.child_by_field_name("value").is_some()
+                    })
+                    .count()
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// The `class_body` that directly owns `node`'s initializer fragment. `None`
@@ -218,15 +226,10 @@ pub(in crate::analyzer::java::semantic) fn switch_label_guard(label: Node<'_>) -
 pub(in crate::analyzer::java::semantic) fn object_creation_qualifier(
     node: Node<'_>,
 ) -> Option<Node<'_>> {
-    let type_node = node.child_by_field_name("type");
-    let arguments = node.child_by_field_name("arguments");
-    named_children(node).into_iter().find(|child| {
-        type_node.is_none_or(|candidate| candidate.id() != child.id())
-            && arguments.is_none_or(|candidate| candidate.id() != child.id())
-            && child.kind() != "class_body"
-            && !is_annotation_kind(child.kind())
-            && !is_type_syntax(child.kind())
-    })
+    let type_node = node.child_by_field_name("type")?;
+    brokk_bifrost_jvm::java::graph_support::java_object_creation_enclosing_expression(
+        node, type_node,
+    )
 }
 
 pub(in crate::analyzer::java::semantic) fn method_reference_qualifier(

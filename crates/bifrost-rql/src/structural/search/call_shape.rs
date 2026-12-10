@@ -30,6 +30,58 @@ use brokk_bifrost_core::analyzer::structural::callable::{
     CallKind, CallShapeCoverage, CalleeProvenance, CalleeProvenanceFact, CalleeTypeShape,
 };
 
+/// Facts-only Rust shape used before any row-specific resolution. File-level
+/// admission and recovery diagnostics remain owned by the structural input.
+pub(super) fn rust_call_shape_input(
+    row: &PipelineRow,
+) -> Option<(&ProjectFile, Range, Option<u32>)> {
+    let input = match &row.value {
+        PipelineValue::StructuralMatch(seed) => (
+            &seed.file,
+            seed.facts.node(seed.fact_match.node).range,
+            Some(seed.fact_match.node),
+        ),
+        PipelineValue::Occurrence(value) => (value.file(), value.row.range, None),
+        PipelineValue::CallSite(site) => (&site.0.file, site.0.range, None),
+        _ => return None,
+    };
+    (input.0.language() == Language::Rust).then_some(input)
+}
+
+pub(super) fn facts_only_rust_outcome(
+    row: &PipelineRow,
+    facts: &Arc<FileFacts>,
+) -> Option<crate::analyzer::usages::call_shape::CallShapeOutcome> {
+    let (file, range, known_node) = rust_call_shape_input(row)?;
+    facts_only_rust_outcome_at(file, range, known_node, facts)
+}
+
+pub(super) fn facts_only_rust_outcome_at(
+    file: &ProjectFile,
+    range: Range,
+    known_node: Option<u32>,
+    facts: &Arc<FileFacts>,
+) -> Option<crate::analyzer::usages::call_shape::CallShapeOutcome> {
+    let call_id = known_node
+        .filter(|&node| facts.node(node).kind.satisfies(NormalizedKind::Call))
+        .map(|node| spawn_operand_call(facts, node).unwrap_or(node))
+        .or_else(|| innermost_call_for_range(facts, range))?;
+    crate::analyzer::usages::call_shape::call_shape_for_call(facts, file, call_id, None)
+        .map(|report| report.outcome)
+}
+
+pub(super) fn needs_rust_provenance_refinement(
+    outcome: &crate::analyzer::usages::call_shape::CallShapeOutcome,
+) -> bool {
+    outcome.coverage.is_exact()
+        && outcome.receiver_range.is_some()
+        && outcome
+            .callee_provenance
+            .as_ref()
+            .is_some_and(|fact| fact.provenance == CalleeProvenance::Unknown)
+        && outcome.callee_range.is_some()
+}
+
 /// Acquire a step-local semantic context whenever any call-shape input needs
 /// macro admission or Go multi-result sole-argument expansion. Keeping this
 /// predicate invariant per row prevents an unrelated batch row from changing
@@ -97,6 +149,8 @@ pub(super) fn call_shape_expansions_for_input(
     known_facts: Option<&Arc<FileFacts>>,
     known_node: Option<u32>,
     bindings: &mut CallBindingCache,
+    selected_python_callees: Option<&Arc<[Range]>>,
+    isolated_rust_refinement: bool,
     receiver_facts: &mut HashMap<ProjectFile, Arc<FileFacts>>,
     budget: &mut CodeQueryExecutionBudget,
     limits: CodeQueryExecutionLimits,
@@ -120,7 +174,7 @@ pub(super) fn call_shape_expansions_for_input(
             diagnostics,
             cache_profile,
         ) {
-            PipelineReceiverFacts::Available(facts) => facts,
+            PipelineReceiverFacts::Available(facts, _) => facts,
             PipelineReceiverFacts::Unavailable => return Vec::new(),
             PipelineReceiverFacts::Halted => {
                 *shared_budget_exhausted = true;
@@ -223,8 +277,13 @@ pub(super) fn call_shape_expansions_for_input(
     // syntactic function/method kind to a constructor.
     if crate::analyzer::common::language_for_file(file) == Language::Python
         && let Some(callee_range) = report.outcome.callee_range
-        && let Some(lookup) =
-            bindings.resolved_call_target(analyzer, file, callee_range, cancellation)
+        && let Some(lookup) = bindings.resolved_selected_call_target(
+            analyzer,
+            file,
+            callee_range,
+            selected_python_callees,
+            cancellation,
+        )
         && lookup.outcome.status == DefinitionLookupStatus::Resolved
     {
         let model_definitions = lookup.outcome.modeled_definitions;
@@ -245,16 +304,13 @@ pub(super) fn call_shape_expansions_for_input(
     // Refine only undecided method provenance with the resolver's complete,
     // closed declaration proof. The binding cache also replays query reads on hits.
     if crate::analyzer::common::language_for_file(file) == Language::Rust
-        && report.outcome.coverage.is_exact()
-        && report.outcome.receiver_range.is_some()
-        && report
-            .outcome
-            .callee_provenance
-            .as_ref()
-            .is_some_and(|fact| fact.provenance == CalleeProvenance::Unknown)
+        && needs_rust_provenance_refinement(&report.outcome)
         && let Some(callee_range) = report.outcome.callee_range
-        && let Some(lookup) =
+        && let Some(lookup) = if isolated_rust_refinement {
+            bindings.resolved_call_target_with_exact_shared_batch(analyzer, file, callee_range, cancellation)
+        } else {
             bindings.resolved_call_target(analyzer, file, callee_range, cancellation)
+        }
         && lookup.outcome.status == DefinitionLookupStatus::Resolved
         && lookup.outcome.diagnostics.is_empty()
         && !lookup.truncated
@@ -347,12 +403,12 @@ pub(super) fn prefetch_python_callees(
     limit: usize,
     bindings: &mut CallBindingCache,
     cancellation: Option<&CancellationToken>,
-) {
+) -> HashMap<ProjectFile, Arc<[Range]>> {
     let mut files = Vec::<(&ProjectFile, Vec<Range>)>::new();
     let mut indices = HashMap::default();
     for row in rows.iter().take(limit) {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
-            return;
+            return HashMap::default();
         }
         let PipelineValue::StructuralMatch(seed) = &row.value else {
             continue;
@@ -377,14 +433,93 @@ pub(super) fn prefetch_python_callees(
         }
         files[index].1.push(callee);
     }
-    for (file, ranges) in files {
+    let mut selected = HashMap::default();
+    for (file, mut ranges) in files {
         // A batch reads and parses its file before it resolves anything, so a
         // cancelled step must not start the next file.
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
-            return;
+            break;
         }
-        bindings.prefetch_call_targets_in_file(analyzer, file, ranges, cancellation);
+        ranges.sort();
+        ranges.dedup();
+        bindings.prefetch_call_targets_in_file(
+            analyzer,
+            file,
+            ranges.iter().copied(),
+            cancellation,
+        );
+        if let Some(batch) = bindings.selected_call_batch(file, &ranges) {
+            selected.insert(file.clone(), batch);
+        }
     }
+    selected
+}
+
+/// Resolve the requested target names once for the whole step. The locator's
+/// stable identity and Rust facade routes may both name its canonical symbol.
+pub(super) fn exact_external_callee_target_names(
+    analyzer: &dyn IAnalyzer,
+    target: &crate::query::CallIdentity,
+    language: Language,
+    cancellation: Option<&CancellationToken>,
+) -> HashSet<String> {
+    assert_eq!(
+        language,
+        Language::Rust,
+        "Rust-only validation must reject non-Rust targeted external callees"
+    );
+    let expected = match target {
+        crate::query::CallIdentity::Qualified { value, .. }
+        | crate::query::CallIdentity::Stable(value) => value,
+    };
+    let mut names = HashSet::default();
+    if target.effective_identity().is_none() {
+        names.insert(expected.clone());
+    }
+    if let Some(overlay) = analyzer.semantic_model_overlay_read().published() {
+        if let Some(identity) = target.effective_identity() {
+            let language_name = "rust";
+            for symbol in overlay.symbols_with_id_for(identity, language_name).records {
+                if crate::analyzer::semantic_model::overlay::member_is_callable(&symbol) {
+                    names.insert(symbol.qualified_name.clone());
+                }
+            }
+            if let crate::query::CallIdentity::Qualified {
+                resolved: Some(resolved),
+                ..
+            } = target
+            {
+                names.extend(
+                    super::pipeline::attested_model_callable_names(
+                        analyzer,
+                        resolved,
+                        language_name,
+                    )
+                    .into_iter()
+                    .map(|(_, qualified)| qualified),
+                );
+            }
+        }
+        use crate::analyzer::semantic_model::overlay::{RustReexportLookup, RustReexportNamespace};
+        if target.effective_identity().is_none()
+            && let RustReexportLookup::Bound { symbol } = overlay
+                .rust_reexport_lookup_recording_with_cancellation(
+                    expected,
+                    RustReexportNamespace::Value,
+                    cancellation,
+                )
+        {
+            names.insert(symbol.qualified_name.clone());
+        }
+    }
+    if names.is_empty() {
+        analyzer.record_query_incomplete(
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                "external callee target could not be expanded".into(),
+            ),
+        );
+    }
+    names
 }
 
 /// Attach the resolver's exact external identity to a call shape only when a
@@ -393,9 +528,16 @@ pub(super) fn exact_external_callee_expansions(
     analyzer: &dyn IAnalyzer,
     bindings: &mut CallBindingCache,
     value: &CallShapeValue,
+    target: Option<&HashSet<String>>,
+    target_identity: Option<&crate::query::CallIdentity>,
     cancellation: Option<&CancellationToken>,
 ) -> Vec<PipelineExpansion> {
     let outcome = &value.report.outcome;
+    assert!(
+        target.is_none() || outcome.file.language() == Language::Rust,
+        "Rust-only validation must reject non-Rust targeted external callees"
+    );
+    let mut proven_different = false;
     let resolved_external_callee = match crate::analyzer::common::language_for_file(&outcome.file) {
         Language::Python => outcome.callee_range.and_then(|callee_range| {
             bindings.resolved_exact_external_callee(
@@ -405,29 +547,66 @@ pub(super) fn exact_external_callee_expansions(
                 cancellation,
             )
         }),
-        Language::Rust
-            if matches!(
+        Language::Rust => {
+            let macro_call = matches!(
                 outcome.coverage,
                 CallShapeCoverage::ExactMacroDerived | CallShapeCoverage::AdmittedCandidateMacro
-            ) =>
-        {
-            bindings
-                .resolved_external_call_dispatch(
+            );
+            let dispatch = if let Some(target_names) = target {
+                let (dispatch, different) = bindings
+                    .targeted_external_call_dispatch_with_exclusion(
+                        analyzer,
+                        &outcome.file,
+                        outcome.range,
+                        cancellation,
+                        macro_call,
+                        target_names,
+                    );
+                proven_different = different;
+                dispatch
+            } else if macro_call {
+                bindings.complete_macro_external_call_dispatch(
                     analyzer,
                     &outcome.file,
                     outcome.range,
                     cancellation,
                 )
-                .map(|target| {
-                    format!(
-                        "{}.{}",
-                        target.identity().owner_fqn(),
-                        target.identity().member()
-                    )
-                })
+            } else {
+                bindings.complete_external_call_dispatch(
+                    analyzer,
+                    &outcome.file,
+                    outcome.range,
+                    cancellation,
+                )
+            };
+            dispatch.map(|target| {
+                format!(
+                    "{}.{}",
+                    target.identity().owner_fqn(),
+                    target.identity().member()
+                )
+            })
         }
         _ => None,
     };
+    if resolved_external_callee.is_none()
+        && !proven_different
+        && target_identity
+            .is_some_and(crate::query::CallIdentity::is_resolved_possible_semantic_model)
+    {
+        analyzer.record_query_incomplete(
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                "possible overload family call could not be resolved".into(),
+            ),
+        );
+    }
+    if target.is_some_and(|names| {
+        !resolved_external_callee
+            .as_ref()
+            .is_some_and(|actual| names.contains(actual))
+    }) {
+        return Vec::new();
+    }
     let mut value = value.clone();
     value.resolved_external_callee = resolved_external_callee;
     vec![pipeline_expansion(PipelineValue::CallShape(value))]
@@ -516,6 +695,7 @@ fn report_suppressed_call_shape(
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: Incompleteness::Content,

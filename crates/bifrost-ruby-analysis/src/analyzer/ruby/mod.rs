@@ -1,11 +1,8 @@
 use brokk_bifrost_analysis::analyzer::read_ledger::ReadKey;
 use brokk_bifrost_analysis::analyzer::read_ledger::WorkspaceFactFamily;
-use brokk_bifrost_analysis::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
+use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{
     AuthorityInputs, WorkspaceAuthorityMemo,
-};
-use brokk_bifrost_analysis::analyzer::workspace_authority::{
-    ReplayingMemo, ReplayingMemoEntry, memo_attribution,
 };
 #[doc(hidden)]
 pub mod adapter;
@@ -27,7 +24,6 @@ mod signature_storage;
 mod source_artifact;
 #[doc(hidden)]
 pub mod source_facts;
-pub(crate) mod source_publication;
 #[doc(hidden)]
 pub mod source_storage;
 pub(crate) mod structural;
@@ -61,9 +57,9 @@ fn nullable_type(type_ref: TypeRef) -> TypeRef {
     }
 }
 
-use brokk_bifrost_analysis::analyzer::cache_weight::weight_code_unit_vec;
-
 use brokk_bifrost_analysis::analyzer::clone_detection::detect_language_structural_clone_smells;
+
+use brokk_bifrost_ruby::hierarchy::RubyDirectAncestors;
 
 use brokk_bifrost_core::analyzer::common::language_for_file as file_language;
 
@@ -129,8 +125,6 @@ use crate::analyzer::usages::ruby_graph::build_ruby_usage_edges;
 
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
 
-use brokk_bifrost_core::analyzer::weighted_cache::build_weighted_cache;
-
 use brokk_bifrost_core::analyzer::weighted_cache::weight_project_file_set;
 
 use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
@@ -152,8 +146,6 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
 
 use brokk_bifrost_core::analyzer::model::Language;
-
-use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
 
 use brokk_bifrost_core::analyzer::project::Project;
 
@@ -182,10 +174,9 @@ use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 use brokk_bifrost_core::hash::HashMap;
 
 use brokk_bifrost_core::hash::HashSet;
-use moka::sync::Cache;
 use std::collections::BTreeSet;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 pub(crate) use crate::analyzer::ruby::adapter::RubyAdapter;
 
@@ -203,69 +194,137 @@ pub use crate::analyzer::ruby::external::RubyGemArchivePackProducer;
 
 pub use crate::analyzer::ruby::semantic::ruby_declared_scalar_types;
 
-type MemoEntry<T> = Arc<ReplayingMemoEntry<T, ReadKey>>;
-type BoundedMemo<K, V> = Arc<ReplayingMemo<Cache<K, MemoEntry<V>>>>;
 type AuthorityCell<T> =
     Arc<WorkspaceAuthorityMemo<brokk_bifrost_analysis::analyzer::common::QueryCacheCell<T>>>;
 type ReverseImports = HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>;
 type AutoloadConstantFiles = HashMap<String, HashSet<ProjectFile>>;
-type SingletonMutationMemo = Cache<(Box<str>, Box<str>), bool>;
+type SingletonMutationMemo =
+    brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<(Box<str>, Box<str>), bool>;
 /// The collection epoch at which every disk signature file of the snapshot
 /// had stored facts (`None`: some did not), checked once and again after a
 /// collection, and the answers per `(owner, member)`.
 type WorkspaceSignatureMemo = (
     std::sync::Mutex<Option<Option<i64>>>,
-    Cache<(Box<str>, Box<str>), Arc<workspace_signatures::RubyWorkspaceSignatureAnswer>>,
+    brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        (Box<str>, Box<str>),
+        workspace_signatures::RubyWorkspaceSignatureAnswer,
+    >,
 );
 
-fn weight_signature_answer(
-    key: &(Box<str>, Box<str>),
-    answer: &Arc<workspace_signatures::RubyWorkspaceSignatureAnswer>,
-) -> u32 {
-    u32::try_from(key.0.len() + key.1.len() + answer.retained_bytes())
-        .unwrap_or(u32::MAX)
-        .max(1)
+pub(crate) struct RubyWithAuthorityFiles<T> {
+    pub(crate) value: Arc<brokk_bifrost_core::retention_budget::Accounted<T>>,
+    pub(crate) files: Vec<ReadKey>,
+    files_charge: brokk_bifrost_core::retention_budget::LazyRetentionCharge,
 }
-type AuthorityWithFiles<M> = Arc<WorkspaceAuthorityMemo<(M, Cache<(), Arc<[ReadKey]>>)>>;
 
-fn weight_load_authority_files(_key: &(), files: &Arc<[ReadKey]>) -> u32 {
-    let mut heap = RetainedHeap::default();
-    heap.slice(files.as_ref());
-    for key in files.iter() {
-        retained_read_key(&mut heap, key);
+impl<T> RubyWithAuthorityFiles<T> {
+    pub(crate) fn new(
+        value: Arc<brokk_bifrost_core::retention_budget::Accounted<T>>,
+        files: Vec<ReadKey>,
+    ) -> Self {
+        Self {
+            value,
+            files,
+            files_charge: brokk_bifrost_core::retention_budget::LazyRetentionCharge::default(),
+        }
     }
-    u32::try_from(heap.total()).unwrap_or(u32::MAX).max(1)
+
+    fn files_retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.files
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ReadKey>()),
+            )
+            .saturating_add(
+                self.files
+                    .iter()
+                    .map(brokk_bifrost_analysis::analyzer::common::allocated_read_key_bytes)
+                    .sum::<usize>(),
+            )
+    }
 }
+
+impl<T> brokk_bifrost_core::retention_budget::SelfCharged for RubyWithAuthorityFiles<T> {
+    fn allocation_charge(&self) -> &brokk_bifrost_core::retention_budget::AllocationCharge {
+        self.files_charge.allocation_charge()
+    }
+}
+
+type AuthorityWithFilesCell<T> = Arc<
+    WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedSelfChargedCell<
+            RubyWithAuthorityFiles<T>,
+        >,
+    >,
+>;
 
 #[derive(Clone)]
 pub struct RubyAnalyzer {
     inner: TreeSitterAnalyzer<RubyAdapter>,
     memo_budget: u64,
-    imported_code_units: BoundedMemo<
-        ProjectFile,
-        Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>,
+    pinned_authority_probe: std::sync::OnceLock<
+        brokk_bifrost_analysis::analyzer::workspace_authority::PinnedInputProbe,
     >,
-    referencing_files: BoundedMemo<ProjectFile, Arc<HashSet<ProjectFile>>>,
-    direct_ancestors: BoundedMemo<CodeUnit, Arc<Vec<CodeUnit>>>,
+    #[cfg(test)]
+    pinned_probe_count: Arc<std::sync::atomic::AtomicUsize>,
+    imported_code_units: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+        ProjectFile,
+        HashSet<CodeUnit>,
+    >,
+    referencing_files: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache<
+        ProjectFile,
+        Arc<HashSet<ProjectFile>>,
+    >,
+    direct_ancestors: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache<
+        CodeUnit,
+        Arc<RubyDirectAncestors>,
+    >,
     /// Byte-bounded outcomes and read receipts, separated by test-filter
     /// variant (#1748). Cold builds do not wait behind another query's deadline.
     direct_descendant_index: Arc<
         WorkspaceAuthorityMemo<brokk_bifrost_analysis::analyzer::common::ReplayableDescendantMemo>,
     >,
-    reverse_import_index: AuthorityWithFiles<PoolSafeMemo<Arc<ReverseImports>>>,
-    autoload_constant_files: AuthorityWithFiles<OnceLock<Arc<AutoloadConstantFiles>>>,
+    reverse_import_index: AuthorityWithFilesCell<ReverseImports>,
+    autoload_constant_files: AuthorityWithFilesCell<AutoloadConstantFiles>,
     source_readiness: AuthorityCell<()>,
     zeitwerk_project: AuthorityCell<bool>,
-    zeitwerk_autoload_files: AuthorityCell<Arc<HashSet<ProjectFile>>>,
-    zeitwerk_consumer_files: AuthorityCell<Arc<HashSet<ProjectFile>>>,
-    zeitwerk_autoload_code_units: AuthorityCell<Arc<HashSet<CodeUnit>>>,
-    #[allow(dead_code)]
-    mixin_relations: AuthorityCell<Arc<Vec<TypeRelation>>>,
-    semantic_facts: AuthorityCell<Arc<RubySemanticFacts>>,
+    zeitwerk_autoload_files: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<HashSet<ProjectFile>>,
+        >,
+    >,
+    zeitwerk_consumer_files: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<HashSet<ProjectFile>>,
+        >,
+    >,
+    zeitwerk_autoload_code_units: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<HashSet<CodeUnit>>,
+        >,
+    >,
+    mixin_relations: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<Vec<TypeRelation>>,
+        >,
+    >,
+    semantic_facts: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<RubySemanticFacts>,
+        >,
+    >,
     /// Class/module declarations indexed by their trailing identifier, for
     /// resolving relative (unqualified) supertype references without scanning
     /// every declaration.
-    types_by_identifier: AuthorityCell<Arc<HashMap<String, Vec<CodeUnit>>>>,
+    #[allow(clippy::type_complexity)]
+    constants_by_identifier: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+                HashMap<String, Vec<CodeUnit>>,
+            >,
+        >,
+    >,
     /// Workspace scans for rewrites of a model-declared singleton method,
     /// keyed by owner constant path and member name (#9336).
     singleton_member_mutation_free: Arc<WorkspaceAuthorityMemo<SingletonMutationMemo>>,
@@ -290,7 +349,10 @@ impl RubyAnalyzer {
         self.singleton_member_mutation_free.read(
             &memo_attribution(self),
             |memo| {
-                memo.optionally_get_with((owner.into(), member.into()), || {
+                let key = (Box::<str>::from(owner), Box::<str>::from(member));
+                if let Some(value) = memo.get(&key) {
+                    **value
+                } else {
                     mutation_facts::singleton_member_mutation_free(
                         self,
                         owner,
@@ -298,8 +360,11 @@ impl RubyAnalyzer {
                         mutation_facts::SINGLETON_MUTATION_MAX_NODES,
                         keep_going,
                     )
-                })
-                .unwrap_or(false)
+                    .inspect(|&value| {
+                        memo.insert(key, value);
+                    })
+                    .unwrap_or(false)
+                }
             },
             |answer| mutation_facts::singleton_inputs(owner, member, *answer),
         )
@@ -313,26 +378,51 @@ impl RubyAnalyzer {
         owner: &str,
         member: &str,
         keep_going: &dyn Fn() -> bool,
-    ) -> Arc<workspace_signatures::RubyWorkspaceSignatureAnswer> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            workspace_signatures::RubyWorkspaceSignatureAnswer,
+        >,
+    > {
         self.workspace_signatures.read(
             &memo_attribution(self),
             |(heads_known, memo)| {
-                memo.optionally_get_with((owner.into(), member.into()), || {
-                    workspace_signatures::workspace_signature_answer(
-                        self,
-                        owner,
-                        member,
-                        heads_known,
-                        keep_going,
-                    )
-                    .map(Arc::new)
-                })
-                .unwrap_or_else(|| {
-                    Arc::new(workspace_signatures::RubyWorkspaceSignatureAnswer::new([]))
-                })
+                let key = (Box::<str>::from(owner), Box::<str>::from(member));
+                if let Some(answer) = memo.get(&key) {
+                    return answer;
+                }
+                match workspace_signatures::workspace_signature_answer(
+                    self,
+                    owner,
+                    member,
+                    heads_known,
+                    keep_going,
+                ) {
+                    Some(answer) => memo.insert(key, answer),
+                    None => Arc::new(
+                        brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                            memo.budget(),
+                            workspace_signatures::RubyWorkspaceSignatureAnswer::new([]),
+                            0,
+                        ),
+                    ),
+                }
             },
             |answer| workspace_signatures::signature_inputs(owner, member, answer),
         )
+    }
+
+    fn observe_authority_inputs(&self) {
+        brokk_bifrost_analysis::analyzer::workspace_authority::observe_pinned_authority_inputs(
+            self,
+            &self.pinned_authority_probe,
+            || self.inner.pins_source_against_live_disk(),
+            || {
+                #[cfg(test)]
+                self.pinned_probe_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.authority_inputs()
+            },
+        );
     }
 
     fn authority_inputs(&self) -> AuthorityInputs<'static> {
@@ -405,107 +495,142 @@ impl RubyAnalyzer {
     }
 
     fn from_inner(inner: TreeSitterAnalyzer<RubyAdapter>, memo_budget: u64) -> Self {
+        let budget = inner.analyzer_store().retention_budget().clone();
         Self {
             inner,
             memo_budget,
-            imported_code_units: Arc::new(ReplayingMemo::new(build_weighted_cache(
-                memo_budget / 4,
-                |_key,
-                 entry: &MemoEntry<
-                    Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>,
-                >| {
-                    u32::try_from(entry.retained_bytes(|key| {
-                        let mut heap = RetainedHeap::default();
-                        retained_read_key(&mut heap, key);
-                        heap.total()
-                    }))
-                    .unwrap_or(u32::MAX)
-                    .max(1)
-                },
-            ))),
-            referencing_files: Arc::new(ReplayingMemo::new(build_weighted_cache(
-                memo_budget / 8,
-                |_key, entry: &MemoEntry<Arc<HashSet<ProjectFile>>>| {
-                    u32::try_from(entry.retained_bytes(|key| {
-                        let mut heap = RetainedHeap::default();
-                        retained_read_key(&mut heap, key);
-                        heap.total()
-                    }))
-                    .unwrap_or(u32::MAX)
-                    .max(1)
-                },
-            ))),
-            direct_ancestors: Arc::new(ReplayingMemo::new(build_weighted_cache(
-                memo_budget / 8,
-                |_key, entry: &MemoEntry<Arc<Vec<CodeUnit>>>| {
-                    u32::try_from(entry.retained_bytes(|key| {
-                        let mut heap = RetainedHeap::default();
-                        retained_read_key(&mut heap, key);
-                        heap.total()
-                    }))
-                    .unwrap_or(u32::MAX)
-                    .max(1)
-                },
-            ))),
+            pinned_authority_probe: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            pinned_probe_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            imported_code_units: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(
+                &budget, "ruby.imported_code_units", memo_budget / 4,
+                |file: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file),
+            ),
+            referencing_files: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache::with_byte_cap(
+                &budget, "ruby.referencing_files", memo_budget / 8,
+                |file: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file),
+            ),
+            direct_ancestors: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache::with_byte_cap(
+                &budget, "ruby.direct_ancestors", memo_budget / 8,
+                |unit: &CodeUnit| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(unit),
+            ),
             direct_descendant_index: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyDirectDescendants,
-                brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(),
+                brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(
+                    &budget,
+                    "ruby.direct_descendant_index",
+                ),
             )),
             reverse_import_index: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyReverseImports,
-                (
-                    PoolSafeMemo::new(),
-                    build_weighted_cache(memo_budget / 16, weight_load_authority_files),
+                brokk_bifrost_analysis::analyzer::common::BudgetedSelfChargedCell::new(
+                    &budget,
+                    "ruby.reverse_import_index",
+                    |entry: &RubyWithAuthorityFiles<ReverseImports>, budget| {
+                        brokk_bifrost_core::retention_budget::SelfCharged::allocation_charge(
+                            entry.value.as_ref(),
+                        )
+                        .is_charged()
+                            && entry.files_charge.ensure_charged(budget.owner_id(), || {
+                                brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                                    budget,
+                                    entry.files_retained_bytes(),
+                                )
+                            })
+                    },
                 ),
             )),
             autoload_constant_files: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyAutoloadConstants,
-                (
-                    OnceLock::new(),
-                    build_weighted_cache(memo_budget / 16, weight_load_authority_files),
+                brokk_bifrost_analysis::analyzer::common::BudgetedSelfChargedCell::new(
+                    &budget,
+                    "ruby.autoload_constant_files",
+                    |entry: &RubyWithAuthorityFiles<AutoloadConstantFiles>, budget| {
+                        brokk_bifrost_core::retention_budget::SelfCharged::allocation_charge(
+                            entry.value.as_ref(),
+                        )
+                        .is_charged()
+                            && entry.files_charge.ensure_charged(budget.owner_id(), || {
+                                brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                                    budget,
+                                    entry.files_retained_bytes(),
+                                )
+                            })
+                    },
                 ),
             )),
             source_readiness: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyCanonicalSourcesReady,
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new_budgeted(&budget, "ruby.source_readiness", |_| 0),
             )),
             zeitwerk_project: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyZeitwerkConventions,
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new_budgeted(&budget, "ruby.zeitwerk_project", |_| std::mem::size_of::<bool>()),
             )),
             zeitwerk_autoload_files: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyZeitwerkAutoloadFiles,
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::new(&budget, "ruby.zeitwerk_autoload_files", |set: &HashSet<ProjectFile>| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(set)),
             )),
             zeitwerk_consumer_files: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyZeitwerkConsumerFiles,
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::new(&budget, "ruby.zeitwerk_consumer_files", |set: &HashSet<ProjectFile>| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(set)),
             )),
             zeitwerk_autoload_code_units: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyZeitwerkAutoloadCodeUnits,
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::new(&budget, "ruby.zeitwerk_autoload_code_units", |set: &HashSet<CodeUnit>| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(set)),
             )),
             mixin_relations: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyMixinRelations,
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::new(
+                    &budget,
+                    "ruby.mixin_relations",
+                    |relations: &Vec<TypeRelation>| {
+                        relations.capacity() * std::mem::size_of::<TypeRelation>()
+                            + relations
+                                .iter()
+                                .map(|relation| {
+                                    relation
+                                        .from
+                                        .retained_bytes()
+                                        .saturating_sub(std::mem::size_of::<CodeUnit>())
+                                        + relation
+                                            .to
+                                            .retained_bytes()
+                                            .saturating_sub(std::mem::size_of::<CodeUnit>())
+                                })
+                                .sum::<usize>()
+                    },
+                ),
             )),
             semantic_facts: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubySemanticFacts,
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::new(&budget, "ruby.semantic_facts", |facts: &RubySemanticFacts| {
+                    use brokk_bifrost_core::retention_budget::RetainedBytes;
+                    facts.ancestors.retained_bytes() + facts.mixin_included_owners.retained_bytes() + facts.mixin_prepended_owners.retained_bytes() + facts.mixin_class_owners.retained_bytes()
+                }),
             )),
-            types_by_identifier: Arc::new(WorkspaceAuthorityMemo::new(
+            constants_by_identifier: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyTypesByIdentifier,
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::new(&budget, "ruby.constants_by_identifier", |map: &HashMap<String, Vec<CodeUnit>>| {
+                    // The cell charges the inline map inside its `Accounted` allocation.
+                    brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(map).saturating_sub(std::mem::size_of_val(map))
+                }),
             )),
             singleton_member_mutation_free: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubySingletonMemberMutation,
-                Cache::builder().max_capacity(4_096).build(),
+                SingletonMutationMemo::with_entry_cap(
+                    &budget,
+                    "ruby.singleton_member_mutation_free",
+                    Some(4096),
+                    |key| key.0.len() + key.1.len(),
+                    |_| 0,
+                ),
             )),
             workspace_signatures: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyWorkspaceSignatures,
                 (
                     std::sync::Mutex::new(None),
-                    build_weighted_cache(memo_budget / 32, weight_signature_answer),
+                    brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(&budget, "ruby.workspace_signatures", memo_budget / 32, |key: &(Box<str>, Box<str>)| key.0.len() + key.1.len(), |answer: &workspace_signatures::RubyWorkspaceSignatureAnswer| answer.retained_bytes()),
                 ),
             )),
         }
@@ -539,6 +664,7 @@ impl RubyAnalyzer {
 
     #[cfg(test)]
     pub(crate) fn global_semantic_index_initialized_for_test(&self) -> bool {
+        self.observe_authority_inputs();
         self.semantic_facts.read(
             &memo_attribution(self),
             |memo| memo.get().is_some(),
@@ -552,10 +678,11 @@ impl RubyAnalyzer {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn relational_batch_reader_checkouts_for_test(&self) -> usize {
-        self.inner
-            .analyzer_store()
-            .relational_batch_counts_for_test()
-            .0
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            self.inner.analyzer_store().as_ref(),
+        )
+        .relational_batch_counts_for_test()
+        .0
     }
 
     pub(crate) fn declaration_candidates_by_identifier_limited(
@@ -646,11 +773,14 @@ impl RubyAnalyzer {
         self.inner.ranges_limited(unit, limit)
     }
 
-    pub(crate) fn semantic_facts(&self) -> std::sync::Arc<RubySemanticFacts> {
+    pub(crate) fn semantic_facts(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<RubySemanticFacts>> {
+        self.observe_authority_inputs();
         self.semantic_facts.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
                     || brokk_bifrost_ruby::graph_support::build_ruby_semantic_facts(self),
@@ -725,6 +855,14 @@ impl CodeUnitIndex for RubyAnalyzer {
 
     brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
         fn indexed_source(&self, file: &ProjectFile) -> Option<String>;
+        fn shared_usage_parse(
+            &self,
+            file: &ProjectFile,
+            source: std::borrow::Cow<'_, str>,
+            spec_id: &'static str,
+            spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+            cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        ) -> Result<Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>, brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure>;
     }
 
     brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
@@ -768,6 +906,7 @@ impl CodeUnitIndex for RubyAnalyzer {
 
     brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
         fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
+        fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool;
     }
 
     fn materialization_records(
@@ -858,6 +997,17 @@ impl CodeUnitIndex for RubyAnalyzer {
 }
 
 impl IAnalyzer for RubyAnalyzer {
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &brokk_bifrost_analysis::CancellationToken,
+        wait: &brokk_bifrost_analysis::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        self.inner.ensure_resolution_for_tool(build, wait)
+    }
+
     brokk_bifrost_analysis::forward_query_read_ledger!();
 
     fn dependency_file_evidence(
@@ -1010,10 +1160,6 @@ impl IAnalyzer for RubyAnalyzer {
         source: &str,
     ) -> brokk_bifrost_core::analyzer::model::SemanticDiagnosticReport {
         diagnostics::collect_ruby_semantic_diagnostics(self, file, source)
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn extract_call_receiver(&self, reference: &str) -> Option<String>;
     }
 
     brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
@@ -1190,6 +1336,86 @@ impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
 }
 
 impl LanguageSupport for RubySupport {
+    fn positional_width(
+        &self,
+        argument: &brokk_bifrost_analysis::analyzer::semantic::SemanticCallArgument,
+        later_positional: bool,
+    ) -> brokk_bifrost_analysis::analyzer::languages::PositionalWidth {
+        use brokk_bifrost_analysis::analyzer::languages::PositionalWidth;
+        use brokk_bifrost_analysis::analyzer::semantic::{ArgumentDomain, CallArgumentExpansion};
+        if semantic::is_ruby_block_pass(argument)
+            || matches!(&argument.expansion, CallArgumentExpansion::Direct(ArgumentDomain::LanguageDefined(domain)) if domain.as_ref() == "ruby.block")
+        {
+            PositionalWidth::Zero
+        } else if matches!(
+            &argument.expansion,
+            CallArgumentExpansion::Direct(ArgumentDomain::Keyword)
+                | CallArgumentExpansion::Spread(ArgumentDomain::Keyword)
+        ) {
+            PositionalWidth::Unknown
+        } else {
+            brokk_bifrost_analysis::analyzer::languages::default_positional_width(
+                argument,
+                later_positional,
+            )
+        }
+    }
+
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &["argument_list", "array", "hash"]
+    }
+
+    fn identity_optional_child(
+        &self,
+        parent: tree_sitter::Node<'_>,
+        children: &[(Option<&'static str>, tree_sitter::Node<'_>)],
+        index: usize,
+    ) -> bool {
+        parent.kind() == "argument_list"
+            && !children[index].1.is_named()
+            && ((index == 0 && children[index].1.kind() == "(")
+                || (index + 1 == children.len() && children[index].1.kind() == ")"))
+    }
+
+    fn workspace_member_dispatch_domain(
+        &self,
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+        member: &CodeUnit,
+        cancellation: Option<&brokk_bifrost_core::CancellationToken>,
+    ) -> Option<bool> {
+        crate::analyzer::usages::get_definition::ruby::workspace_member_dispatch_domain(
+            analyzer,
+            member,
+            cancellation,
+        )
+    }
+
+    fn workspace_member_domains(
+        &self,
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+        owner: &str,
+        member: &str,
+        cancellation: Option<&brokk_bifrost_core::CancellationToken>,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic_model::RubyWorkspaceMemberDomains> {
+        crate::analyzer::usages::get_definition::ruby::workspace_member_domains(
+            analyzer,
+            owner,
+            member,
+            cancellation,
+        )
+    }
+
+    fn supports_light_adapter(&self) -> bool {
+        true
+    }
+
+    fn light_adapter(
+        &self,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter>>
+    {
+        Some(Box::new(self::adapter::RubyAdapter))
+    }
+
     fn declared_scalar_types(
         &self,
         procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
@@ -1692,6 +1918,14 @@ impl DeadCodeBulkProof for RubyDeadCodeBulk {
 }
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for RubyAnalyzer {
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider,
+    > {
+        Some(&self.inner)
+    }
+
     fn analyzer(&self) -> &dyn IAnalyzer {
         self
     }
@@ -1839,9 +2073,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for RubySuppo
         );
         for directory in directories {
             for name in [".ruby-version", ".tool-versions"] {
-                if let Some(file) = project.file_by_rel_path(&directory.join(name)) {
-                    inputs.insert(file);
-                }
+                brokk_bifrost_analysis::analyzer::store::workspace_inputs::admit_optional_metadata_rel(project, &directory.join(name), inputs)?;
             }
         }
         Ok(())

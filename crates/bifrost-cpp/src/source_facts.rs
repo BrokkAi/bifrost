@@ -854,6 +854,7 @@ pub(crate) fn capture_namespace_alias(
     ancestry: &ParentIndex<'_>,
     namespaces: &crate::graph::resolver::OrphanedNamespaceScopeIndex,
     collector: &mut PrimarySourceFactCollector<'_>,
+    guard_cache: &mut crate::graph::resolver::PreprocessorContextCache,
 ) -> Option<CppNamespaceAliasFact> {
     if node.kind() != "namespace_alias_definition" {
         return None;
@@ -885,7 +886,7 @@ pub(crate) fn capture_namespace_alias(
         target_global: target.child(0).is_some_and(|child| child.kind() == "::"),
         namespace: namespaces.enclosing_namespace_components(node, source),
         block: block.map(|block| collector.intern_node(block)),
-        guards: crate::graph::resolver::binding_site_guards(node, source)
+        guards: crate::graph::resolver::binding_site_guards_with_cache(node, source, guard_cache)
             .as_ref()
             .map(crate::source_context::cpp_guard_set_from_runtime),
     })
@@ -1600,6 +1601,13 @@ pub struct CppFileSourceFacts {
     pub facts: CppSourceFacts,
     pub declaration_units: brokk_bifrost_core::hash::HashMap<SourceDeclarationId, Vec<CodeUnit>>,
     by_unit: brokk_bifrost_core::hash::HashMap<CodeUnit, Vec<usize>>,
+    retention_charge: brokk_bifrost_core::retention_budget::LazyRetentionCharge,
+}
+
+impl brokk_bifrost_core::retention_budget::SelfCharged for CppFileSourceFacts {
+    fn allocation_charge(&self) -> &brokk_bifrost_core::retention_budget::AllocationCharge {
+        self.retention_charge.allocation_charge()
+    }
 }
 
 impl CppFileSourceFacts {
@@ -1625,6 +1633,7 @@ impl CppFileSourceFacts {
             facts,
             declaration_units,
             by_unit,
+            retention_charge: Default::default(),
         }
     }
 
@@ -1637,18 +1646,65 @@ impl CppFileSourceFacts {
     }
 
     pub fn estimated_retained_bytes(&self) -> usize {
-        self.source.estimated_bytes()
-            + self.facts.estimated_retained_bytes()
-            + self
-                .declaration_units
-                .values()
-                .map(|units| units.capacity() * std::mem::size_of::<CodeUnit>())
-                .sum::<usize>()
-            + self
-                .by_unit
-                .values()
-                .map(|indices| indices.capacity() * std::mem::size_of::<usize>())
-                .sum::<usize>()
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut bytes =
+            allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
+                .saturating_add(self.source.estimated_bytes())
+                .saturating_add(self.facts.estimated_retained_bytes())
+                .saturating_add(allocation_size(
+                    self.declaration_units.capacity().saturating_mul(
+                        2 * std::mem::size_of::<(SourceDeclarationId, Vec<CodeUnit>)>() + 1,
+                    ),
+                ))
+                .saturating_add(allocation_size(
+                    self.by_unit
+                        .capacity()
+                        .saturating_mul(2 * std::mem::size_of::<(CodeUnit, Vec<usize>)>() + 1),
+                ));
+        for units in self.declaration_units.values() {
+            bytes = bytes.saturating_add(allocation_size(
+                units
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CodeUnit>()),
+            ));
+            for unit in units {
+                bytes = bytes.saturating_add(unit.allocated_bytes());
+            }
+        }
+        for (unit, indices) in &self.by_unit {
+            bytes = bytes
+                .saturating_add(unit.allocated_bytes())
+                .saturating_add(allocation_size(
+                    indices
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<usize>()),
+                ));
+        }
+        bytes
+    }
+
+    pub fn charge_to_budget(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> bool {
+        self.retention_charge.ensure_charged(budget.owner_id(), || {
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                budget,
+                self.estimated_retained_bytes(),
+            )
+        })
+    }
+
+    pub fn charge_required_to_budget(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> bool {
+        self.retention_charge.ensure_charged(budget.owner_id(), || {
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                budget,
+                self.estimated_retained_bytes(),
+            )
+        })
     }
 }
 

@@ -93,7 +93,7 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
             return Ok(unavailable());
         };
         let mut operation = match factory.open(cancellation)? {
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome::Ready(operation) => operation,
             _ if cancellation.is_cancelled() => return Ok(Read::Unavailable(Stop::Cancelled)),
             _ => return Ok(unavailable()),
         };
@@ -105,7 +105,7 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
             site,
             site.focus_start_byte,
             &factory,
-            &mut operation,
+            &mut *operation,
             Some(cancellation),
         );
         if cancellation.is_cancelled() {
@@ -156,7 +156,7 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
     > {
         use brokk_bifrost_analysis::analyzer::semantic_model::{
             SemanticModelSymbolKind,
-            overlay::{ModelProvider, ModelSymbolRef, RustReexportNamespace},
+            overlay::{ModelProvider, ModelRefMapping, ModelSymbolRef, RustReexportNamespace},
         };
         use brokk_bifrost_analysis::analyzer::store::language_support::SelectedTypeOwner;
         let scope = AnalyzerQueryScope::new(self.analyzer);
@@ -173,9 +173,9 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
         let node = selected_node
             .child_by_field_name("name")
             .unwrap_or(selected_node);
-        let mut outcomes = brokk_bifrost_analysis::analyzer::usages::get_definition::resolve_definition_batch_with_source_tree(
+        let mut outcomes = brokk_bifrost_analysis::analyzer::usages::get_definition::resolve_definition_only_batch_with_source_tree(
             self.analyzer, vec![DefinitionLookupRequest {file:file.clone(), line:None,column:None,start_byte:Some(node.start_byte()),end_byte:Some(node.end_byte())}],
-            file.clone(), std::sync::Arc::from(parsed.source()), Some(parsed.tree().clone()),
+            file.clone(), std::sync::Arc::from(parsed.source()), Some(parsed.tree().clone()), None,
         );
         let outcome = outcomes
             .pop()
@@ -191,6 +191,7 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
                     self.analyzer,
                     file,
                     &std::sync::Arc::from(parsed.source()),
+                    parsed.tree(),
                     selected_node,
                     &cancellation,
                 )
@@ -229,11 +230,32 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
         ) {
             return Ok(SelectedTypeProofRead::Unavailable);
         }
+        let Some(overlay) = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.semantic_model_overlay())
+        else {
+            return Ok(SelectedTypeProofRead::Unavailable);
+        };
+        let Some(active) = overlay.active_models() else {
+            return Ok(SelectedTypeProofRead::Unavailable);
+        };
+        let cancellation = self
+            .analyzer
+            .active_query_cancellation()
+            .unwrap_or_default();
+        let reference = ModelSymbolRef {
+            symbol_id: symbol.id.clone(),
+            provider: ModelProvider::from(&symbol.provenance),
+        };
+        let Ok(ModelRefMapping::Mapped(reference)) = overlay.model_canonical_ref(
+            &reference,
+            &active.model_provider_selection(),
+            &cancellation,
+        ) else {
+            return Ok(SelectedTypeProofRead::Unavailable);
+        };
         Ok(SelectedTypeProofRead::Available(SelectedTypeOwner::Model(
-            ModelSymbolRef {
-                symbol_id: symbol.id.clone(),
-                provider: ModelProvider::from(&symbol.provenance),
-            },
+            reference,
         )))
     }
     fn prelude_type(
@@ -308,7 +330,7 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
         let Some(parsed) = self.rust_analyzer().prepared_syntax(scope.token(), file) else {
             return Ok(SelectedTypeProofRead::Unavailable);
         };
-        let mut outcomes = brokk_bifrost_analysis::analyzer::usages::get_definition::resolve_definition_batch_with_source_tree(
+        let mut outcomes = brokk_bifrost_analysis::analyzer::usages::get_definition::resolve_definition_only_batch_with_source_tree(
             self.analyzer,
             vec![DefinitionLookupRequest {
                 file: file.clone(),
@@ -320,6 +342,7 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
             file.clone(),
             std::sync::Arc::from(parsed.source()),
             Some(parsed.tree().clone()),
+            None,
         );
         let outcome = outcomes
             .pop()
@@ -380,19 +403,19 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
 
     fn named_reason(
         &self,
-        _: brokk_bifrost_analysis::analyzer::resolution::SemanticId,
+        _: brokk_bifrost_resolution::resolution::SemanticId,
     ) -> Option<(&'static str, std::sync::Arc<str>)> {
         None
     }
     fn cached_external_type_import_paths(
         &self,
-        _: brokk_bifrost_analysis::analyzer::resolution::SemanticId,
+        _: brokk_bifrost_resolution::resolution::SemanticId,
     ) -> Vec<Vec<String>> {
         Vec::new()
     }
     fn external_type_import_path(
         &mut self,
-        _: brokk_bifrost_analysis::analyzer::resolution::SemanticId,
+        _: brokk_bifrost_resolution::resolution::SemanticId,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<Vec<String>>> {
         Ok(None)
     }

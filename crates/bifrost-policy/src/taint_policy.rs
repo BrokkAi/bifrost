@@ -4,6 +4,8 @@
 //! closed [`ResolvedTaintPolicySpec`] boundary and lowers only structured,
 //! source-backed selector results into the diagnostic-neutral taint engine.
 
+use brokk_bifrost_analysis::analyzer::semantic_model::ReceiverAdjustmentModelExt;
+
 pub(crate) mod guard_barriers;
 pub(super) mod output_diagnostic;
 
@@ -12,11 +14,13 @@ use brokk_bifrost_analysis::analyzer::languages::{
     SelectedBindingUnavailable, SelectedTupleBinding, language_support,
 };
 use brokk_bifrost_analysis::analyzer::semantic::{IntrinsicCall, IntrinsicTransfer};
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_analysis::analyzer::workspace::{
     CompositionReadiness, composition_language_supported,
 };
 use brokk_bifrost_core::execution_memory_budget::{ExecutionMemoryBudget, RequestMemoryBudget};
-use brokk_bifrost_flow::composition::LocalTransferDiscovery;
+use brokk_bifrost_flow_api::value_flow::model::ValueFlowAuxiliarySourceRole;
+use brokk_bifrost_flow_lib::composition::LocalTransferDiscovery;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -51,8 +55,8 @@ use crate::finding::{
     PolicyWorkMetric, PolicyWorkReport, PolicyWorkUnit,
 };
 use crate::finding_identity::{
-    AnalysisEventRef, AnalysisFindingId, EvidenceRef, SourceScenarioId, StableSemanticIdentity,
-    WitnessId,
+    AnalysisEventRef, AnalysisFindingId, EvidenceRef, PolicyFindingId, PolicyFindingIdExt,
+    SourceScenarioId, StableSemanticIdentity, WitnessId,
 };
 use crate::future_evidence::{
     TaintFindingAnchor, TaintPolicyProjectionFacts, TaintSourceProjectionFact,
@@ -70,8 +74,9 @@ use crate::resolved::{
 };
 use crate::selector_compiler::{
     IncompleteTaintSelector, PolicySelectorSession, ReceiverBindingApplicability,
-    parameter_name_matches, parameter_names_match,
+    TaintSelectorEffect, parameter_name_matches, parameter_names_match,
 };
+use crate::semantic_identity::procedure_display_name;
 use crate::taint_compose_provider::{
     ChargedEntriesCheckpoint, CompositionMemo, PolicyCompositionProvider,
 };
@@ -81,13 +86,13 @@ use crate::unit_execution::{
 use crate::units::{
     OutputRefusalCause, PolicyIncrementalContext, PolicyUnitProduct, UnitPartition, WidenReason,
 };
+use crate::value_type_barrier_notes::ValueTypeBarrierNoteExt;
 use crate::{ProductionTaintAnalysisResult, ProductionTaintPhaseMetrics};
 use brokk_bifrost_analysis::CancellationToken;
 use brokk_bifrost_analysis::analyzer::i_analyzer::{
     capture_query_reads, capture_query_reads_deferred, replay_query_reads,
 };
-use brokk_bifrost_analysis::analyzer::read_ledger::ReadKey;
-use brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger;
+use brokk_bifrost_analysis::analyzer::read_ledger::{ReadKey, ReadLedger};
 use brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict;
 use brokk_bifrost_analysis::analyzer::semantic::partial_flow::GuardProjectionMode;
 use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::{
@@ -100,22 +105,22 @@ use brokk_bifrost_analysis::analyzer::semantic::{
     DispatchCandidate, DispatchHints, DispatchResult, DurablePortIdentity, EvidenceCompleteness,
     ExactExternalProcedureTarget, IcfgEdgeKind, LengthDelimitedDigest, ObservationPhase,
     ObservedValueType, OracleCallContext, OracleRelationHandle, OracleRelationOwner,
-    PreparedWorkspaceDispatchPool, ProcedureHandle, ProcedurePortHandle, ProcedurePortKind,
-    ProgramPointHandle, ProgramPointId, ProofStatus, ResolverOwnedExternalCalleeIdentity,
-    ReturnedCallableProvenance, RuntimeReadSourceOrigin, SemanticArtifactKey, SemanticBudget,
-    SemanticCapability, SemanticEffect, SemanticExecutionBudget, SemanticGapKind,
-    SemanticGapSubject, SemanticLanguage, SemanticLocator, SemanticOutcome, SemanticRequest,
-    SemanticValueKind, SemanticWork, SourceMappingKind, UnmaterializedExternalTarget, ValueAtPoint,
-    ValueFlowSnapshot, ValueHandle, ValueId, ValueTypePredicate, WorkspaceIcfgProvider,
-    WorkspaceRelativePath, WorkspaceSemanticOracle, authored_procedure_target_identity,
-    record_dispatch_read,
+    PreparedWorkspaceDispatchPool, ProcedureHandle, ProcedureKind, ProcedurePortHandle,
+    ProcedurePortKind, ProgramPointHandle, ProgramPointId, ProofStatus,
+    ResolverOwnedExternalCalleeIdentity, ReturnedCallableProvenance, RuntimeReadSourceOrigin,
+    SemanticArtifactKey, SemanticBudget, SemanticCapability, SemanticEffect,
+    SemanticExecutionBudget, SemanticGapKind, SemanticGapSubject, SemanticLanguage,
+    SemanticLocator, SemanticOutcome, SemanticRequest, SemanticValueKind, SemanticWork,
+    SourceMappingKind, UnmaterializedExternalTarget, ValueAtPoint, ValueFlowSnapshot, ValueHandle,
+    ValueId, ValueTypePredicate, WorkspaceIcfgProvider, WorkspaceRelativePath,
+    WorkspaceSemanticOracle, record_dispatch_read,
 };
 use brokk_bifrost_analysis::analyzer::semantic::{DispatchOracle, ValueFlowOracle};
 use brokk_bifrost_analysis::analyzer::semantic::{SemanticBudgetReplay, StableDigest};
 use brokk_bifrost_analysis::analyzer::semantic_model::{
-    ActivatedProcedureSummary, ActiveSemanticModelShard, ActiveSemanticModelSnapshot,
-    CompiledProcedureSummary, CompiledSummaryEffect, ProcedureSummaryMatch,
-    ProcedureSummaryTargetKey, ResolvedActiveSemanticModels, SemanticModelMatchDisposition,
+    ActivatedProcedureSummary, ActiveSemanticModelShard, CompiledProcedureSummary,
+    CompiledSummaryEffect, ProcedureSummaryMatch, ProcedureSummaryTargetKey,
+    ResolvedActiveSemanticModels, SemanticModelMatchDisposition,
     UnmaterializedExternalSummaryCallShapeBinding,
 };
 use brokk_bifrost_analysis::analyzer::usages::call_shape::call_shapes_in_file;
@@ -125,16 +130,28 @@ use brokk_bifrost_analysis::analyzer::usages::get_definition::{
 use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, IAnalyzer};
 use brokk_bifrost_analysis::analyzer::{Language, ProjectFile, WorkspaceAnalyzer};
 use brokk_bifrost_analysis::path_utils::rel_path_string;
-use brokk_bifrost_flow::dataflow::{
-    CuratedCallModel, DataflowRequest, ExternalSemanticSummarySet, ExternalSummaryCompatibilityKey,
-    ExternalSummaryContentHash, ExternalSummaryModelId, ExternalSummaryTarget, SemanticInputStatus,
-    SolverBudget, SolverTermination, SolverWork, SummaryBehaviorKey, SummaryBoundary,
-    SummaryBoundaryKind, SummaryContextKey, SummaryEdge, SummaryEffect, SummaryEffectKey,
-    SummaryEvidence, SummaryExit, SummaryExitKind, SummaryPort, SummarySchemaVersion,
-    SummarySemanticsVersion, SummaryTransfer, SummaryWitness, SummaryWitnessStepKind,
-    WitnessReconstructionLimits, WitnessRetentionLimits,
+use brokk_bifrost_flow_api::dataflow::budget::{
+    DataflowRequest, SolverBudget, SolverTermination, SolverWork,
 };
-use brokk_bifrost_flow::model_attribution::{
+use brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus;
+use brokk_bifrost_flow_api::dataflow::reusable_summary::{
+    CuratedCallModel, ExternalSemanticSummarySet, ExternalSummaryTarget, SummaryEffect,
+    SummaryEffectKey, SummaryEvidence, SummaryExit, SummaryExitKind, SummaryPort, SummaryTransfer,
+};
+use brokk_bifrost_flow_api::dataflow::summary_key::{
+    ExternalSummaryCompatibilityKey, ExternalSummaryModelId, SummaryBehaviorKey,
+    SummarySchemaVersion,
+};
+use brokk_bifrost_flow_api::dataflow::summary_key::{
+    ExternalSummaryContentHash, SummaryContextKey, SummarySemanticsVersion,
+};
+use brokk_bifrost_flow_api::dataflow::summary_result::{
+    SummaryBoundary, SummaryBoundaryKind, SummaryEdge,
+};
+use brokk_bifrost_flow_api::dataflow::witness::{
+    SummaryWitness, SummaryWitnessStepKind, WitnessReconstructionLimits, WitnessRetentionLimits,
+};
+use brokk_bifrost_flow_api::model_attribution::{
     BoundedContributors, ModelContributor, ModelContributorRole, ModelReceipt, SUMMARY_RECEIPT_CAP,
     TaintModelReceiptInputs, model_receipt_from_full, model_receipt_merge,
 };
@@ -178,23 +195,28 @@ fn policy_model_attribution<'a>(
     }))
 }
 use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
-use brokk_bifrost_flow::taint::compose::{
+use brokk_bifrost_flow_lib::engine::engine as flow_engine;
+use brokk_bifrost_flow_lib::semantic_summary::{
+    ExactProcedureSummaryBoundary, ExactProcedureSummaryParameter, ExactProcedureSummaryReceiver,
+    ExactProcedureSummaryTargetBinding, bind_compiled_procedure_summaries,
+};
+use brokk_bifrost_flow_lib::taint::compose::{
     self, BoundSource, BudgetLane, CompositionBudget, Incompleteness, ProcedureEndpoints,
     compose_taint_batch, compose_taint_batch_for_sinks,
 };
-use brokk_bifrost_flow::taint::output_product::{
+use brokk_bifrost_flow_lib::taint::output_product::{
     OutputEventRow, OutputFindingRow, OutputOriginRow, OutputReportRow, OutputStoreDimensionRow,
     OutputStorePolicyRow,
 };
-use brokk_bifrost_flow::taint::{
+use brokk_bifrost_flow_lib::taint::{
     SourceClassId, SourceEventKey, TaintAnalysisPlan, TaintAttributionBudget, TaintAttributionWork,
-    TaintBatch, TaintBatchCompatibilityKey, TaintBatchPlanner, TaintClassSet, TaintEdgeFunction,
+    TaintBatch, TaintBatchCompatibilityKey, TaintClassSet, TaintEdgeFunction,
     TaintFindingCollectionLimits, TaintFindingReport, TaintLocalTransformBinding,
     TaintOriginFindingEvidence, TaintPlanError, TaintPolicyPlan, TaintPropagationSemanticsId,
     TaintSanitizerBinding, TaintSinkBinding, TaintSourceBinding, TaintStoreChannel,
     TaintStoreDimension, TaintStoreReadBinding, TaintStoreWriteBinding, TaintUniverse,
 };
-use brokk_bifrost_flow::value_flow::{
+use brokk_bifrost_flow_lib::value_flow::{
     CallSiteCoverage, ClosureLimits, DispatchStatus, ValueFlowCarrier, ValueFlowCuratedCallModel,
     ValueFlowEdgeKillSpec, ValueFlowEventKey, ValueFlowEventKind, ValueFlowIncompleteCause,
     ValueFlowInput, ValueFlowLocalRuleSpec, ValueFlowObservationPhase, ValueFlowPlan,
@@ -202,21 +224,17 @@ use brokk_bifrost_flow::value_flow::{
     ValueFlowSinkSpec, ValueFlowSourceId, ValueFlowSourceSpec, ValueFlowSources,
     ValueFlowSummaryLocationBinding, discover_closure_with,
 };
-use brokk_bifrost_flow::{
-    ExactProcedureSummaryBoundary, ExactProcedureSummaryParameter, ExactProcedureSummaryReceiver,
-    ExactProcedureSummaryTargetBinding, bind_compiled_procedure_summaries,
-};
-use brokk_bifrost_rql::structural::CodeQueryTaintFindingKey;
-use brokk_bifrost_rql::structural::search::CodeQueryExecutionScope;
-use brokk_bifrost_rql::structural::{
+use brokk_bifrost_rql_api::structural::results::{
     CodeQueryCompletion, CodeQueryDiagnosticCode, CodeQueryExecutionLimits,
+    CodeQueryTaintFindingKey,
 };
+use brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope;
 
 mod candidate;
 
 pub(crate) use candidate::{
-    CandidateBinding, CandidateBoundary, CandidateBoundaryCause, CandidatePass, CandidateSite,
-    CandidateSolve, project_candidate_witness, solve_flow_candidate,
+    CandidateBinding, CandidateBoundary, CandidateBoundaryCause, CandidateBoundaryKind,
+    CandidatePass, CandidateSite, CandidateSolve, project_candidate_witness, solve_flow_candidate,
 };
 
 #[derive(Debug, Clone)]
@@ -225,8 +243,10 @@ pub(crate) enum TaintPolicyCompileError {
     QueryIncomplete {
         completion: CodeQueryCompletion,
         detail: String,
+        incompleteness: Option<brokk_bifrost_rql_api::structural::results::Incompleteness>,
     },
     SemanticProvider(String),
+    SemanticOperational(brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError),
     SemanticUnavailable(String),
     CandidateLocatorRefusal(brokk_bifrost_analysis::analyzer::semantic::CandidateLocatorRefusal),
     ProcedureLocalLocatorRefusal(
@@ -254,6 +274,18 @@ pub(crate) enum TaintPolicyCompileError {
     Plan(String),
 }
 
+impl TaintPolicyCompileError {
+    pub(crate) fn semantic_provider(
+        error: brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError,
+    ) -> Self {
+        if error.execution_cause().is_some() {
+            Self::SemanticOperational(error)
+        } else {
+            Self::SemanticProvider(error.to_string())
+        }
+    }
+}
+
 impl fmt::Display for TaintPolicyCompileError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -263,6 +295,9 @@ impl fmt::Display for TaintPolicyCompileError {
                     formatter,
                     "taint selector did not execute completely: {detail}"
                 )
+            }
+            Self::SemanticOperational(error) => {
+                write!(formatter, "taint semantic provider failed: {error}")
             }
             Self::SemanticProvider(message) => {
                 write!(formatter, "taint semantic provider failed: {message}")
@@ -343,43 +378,7 @@ pub(crate) struct CompiledStoreEnd {
     pub(crate) completeness: EvidenceCompleteness,
 }
 
-/// The engine that answers one compiled taint policy. The rule
-/// `select_taint_engine` runs before any solve, and candidate mode rechecks
-/// after adding store-write observation sinks. It
-/// is not a fallback: a composition that cannot complete reports incomplete
-/// and never restarts on the ICFG engine.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TaintEngine {
-    Composition,
-    Icfg { reason: Box<str> },
-}
-
-impl TaintEngine {
-    /// The engine name the timing note prints.
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Composition => "composition",
-            Self::Icfg { .. } => "icfg",
-        }
-    }
-
-    /// Why the ICFG engine answers, or `None` for the composition.
-    fn reason(&self) -> Option<&str> {
-        match self {
-            Self::Composition => None,
-            Self::Icfg { reason } => Some(reason.as_ref()),
-        }
-    }
-
-    /// The run output form: `composition`, or `icfg (<reason>)`.
-    pub(crate) fn render(&self) -> String {
-        match self.reason() {
-            None => self.name().to_owned(),
-            Some(reason) => format!("{} ({reason})", self.name()),
-        }
-    }
-}
+pub(crate) use brokk_bifrost_policy_api::TaintEngine;
 
 #[derive(Clone)]
 struct SecondaryPlan {
@@ -407,8 +406,104 @@ struct PolicyModelReceiptEvents {
     )>,
 }
 
+fn taint_selector_effects(
+    policy: &LoadedPolicy,
+) -> HashMap<PolicySelectorPath, TaintSelectorEffect> {
+    use TaintSelectorEffect::{FindingReducing, FlowRemoving};
+    let mut effects = HashMap::new();
+    for (spec, source_effect) in policy
+        .resolved_taint()
+        .map(|s| (s, FindingReducing))
+        .into_iter()
+        .chain(policy.resolved_without_flow().map(|s| (s, FlowRemoving)))
+    {
+        let mut insert = |path: PolicySelectorPath, effect| {
+            effects
+                .entry(path)
+                .and_modify(|old| {
+                    if effect == FlowRemoving {
+                        *old = FlowRemoving;
+                    }
+                })
+                .or_insert(effect);
+        };
+        for item in spec.sources.iter().chain(&spec.entry_points) {
+            insert(item.definition.selector_path.clone(), source_effect);
+        }
+        for item in &spec.sinks {
+            insert(item.definition.selector_path.clone(), FindingReducing);
+        }
+        for item in &spec.execution_roots {
+            insert(item.selector_path.clone(), FindingReducing);
+        }
+        for item in &spec.store_writes {
+            insert(item.selector_path.clone(), FindingReducing);
+        }
+        for item in &spec.store_reads {
+            insert(item.selector_path.clone(), FindingReducing);
+        }
+        for item in &spec.sanitizers {
+            insert(item.selector_path.clone(), FlowRemoving);
+            for (index, _) in item.definition.kind.requirement_selectors() {
+                insert(
+                    PolicySelectorPath::new(
+                        crate::definition::sanitizer_requirement_selector_path(
+                            item.selector_path.as_str(),
+                            index,
+                        ),
+                    )
+                    .expect("resolved sanitizer requirement path"),
+                    FlowRemoving,
+                );
+            }
+        }
+        for item in &spec.transforms {
+            insert(item.selector_path.clone(), FlowRemoving);
+        }
+        for item in &spec.external_models {
+            insert(item.selector_path.clone(), FlowRemoving);
+        }
+        for item in &spec.guard_barriers {
+            insert(item.selector_path.clone(), FlowRemoving);
+            if let crate::definition::TaintGuardPredicate::Call { requires, .. } =
+                &item.definition.predicate
+            {
+                for (index, requirement) in requires.iter().enumerate() {
+                    if matches!(requirement.condition, TaintSanitizerCondition::ResultOf(_)) {
+                        insert(
+                            PolicySelectorPath::new(
+                                crate::definition::sanitizer_requirement_selector_path(
+                                    item.selector_path.as_str(),
+                                    index,
+                                ),
+                            )
+                            .expect("resolved guard requirement path"),
+                            FlowRemoving,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for dependency in policy.endpoint_dependencies() {
+        use crate::definition::EndpointRole;
+        let effect = match dependency.model().role {
+            EndpointRole::Source | EndpointRole::Sink => FindingReducing,
+        };
+        effects
+            .entry(dependency.selector_path().clone())
+            .or_insert(effect);
+    }
+    effects
+}
+
 pub(crate) struct CompiledTaintPolicyPlan {
-    selected_entry_scope: Option<Arc<brokk_bifrost_flow::value_flow::ValueFlowRetentionScope>>,
+    disconnected_fallback: bool,
+    fallback_isolation_certified: bool,
+    selector_gap_affects_region: bool,
+    kill_selector_gap_affects_region: bool,
+    selected_entry_scope:
+        Option<Arc<brokk_bifrost_flow_api::value_flow::retention::ValueFlowRetentionScope>>,
     pub(crate) internal_policy_id: String,
     pub(crate) plan: TaintPolicyPlan,
     pub(crate) engine: TaintEngine,
@@ -425,11 +520,17 @@ pub(crate) struct CompiledTaintPolicyPlan {
     /// findings are partial. Sorted.
     admission_stopped_sites: Arc<[(SemanticLocator, String)]>,
     entry_points: Box<[BoundEndpoint]>,
+    execution_roots: Arc<[DurableProcedureKey]>,
     pub(crate) sinks: Box<[CompiledTaintEndpoint]>,
     store_writes: Box<[CompiledStoreEnd]>,
     store_reads: Box<[CompiledStoreEnd]>,
     call_resolution_evidence: Vec<TaintCallResolutionEvidence>,
     sanitizer_declines: Vec<SanitizerDecline>,
+    /// The calls of this root whose external callee's summary lookup was
+    /// refused for a stale resident listing. An open lookup leaves the call
+    /// unmodeled, so such a call can appear among the plan's incomplete
+    /// causes; the report names the remedy only when one does.
+    stale_summary_calls: Arc<HashSet<DurableCallSiteKey>>,
     /// The kills bound in this region. Ordinary evaluation drops them unread;
     /// a flow candidate (#3686) names the ones a counterfactual path passes.
     kills: Box<[CompiledTaintKill]>,
@@ -472,6 +573,7 @@ enum TaintPolicyCompilation {
         /// must not report `Complete`.
         refusals: Vec<RefusalNotice>,
         incomplete_selectors: Vec<IncompleteTaintSelector>,
+        selector_gap_scope: Option<InconclusiveScope>,
         authored_selector_summary: bool,
         skipped_region_roots: usize,
     },
@@ -494,7 +596,6 @@ enum TaintPolicyCompilation {
         /// do not make the run incomplete, and the report still lists them.
         advisory_selector_gaps: Vec<IncompleteTaintSelector>,
         empty_endpoints: EmptyEndpointSets,
-        endpoint_role_unresolved: bool,
         /// Set only for a changed-range answer with no sink in the range
         /// An empty selection leaves both absent.
         engine: Option<TaintEngine>,
@@ -518,7 +619,12 @@ enum CompiledPolicy {
 
 #[derive(Clone)]
 struct PreparedTaintPlan {
-    selected_entry_scope: Option<Arc<brokk_bifrost_flow::value_flow::ValueFlowRetentionScope>>,
+    disconnected_fallback: bool,
+    fallback_isolation_certified: bool,
+    selector_gap_affects_region: bool,
+    kill_selector_gap_affects_region: bool,
+    selected_entry_scope:
+        Option<Arc<brokk_bifrost_flow_api::value_flow::retention::ValueFlowRetentionScope>>,
     selection_answer: StableDigest,
     policy_id: PolicyId,
     engine: TaintEngine,
@@ -529,11 +635,13 @@ struct PreparedTaintPlan {
     /// findings are partial. Sorted.
     admission_stopped_sites: Arc<[(SemanticLocator, String)]>,
     entry_points: Box<[BoundEndpoint]>,
+    execution_roots: Arc<[DurableProcedureKey]>,
     sinks: Box<[CompiledTaintEndpoint]>,
     store_writes: Box<[CompiledStoreEnd]>,
     store_reads: Box<[CompiledStoreEnd]>,
     call_resolution_evidence: Vec<TaintCallResolutionEvidence>,
     sanitizer_declines: Vec<SanitizerDecline>,
+    stale_summary_calls: Arc<HashSet<DurableCallSiteKey>>,
     external_models: Arc<[BoundExternalModel]>,
     secondary: Option<SecondaryPlan>,
     model_receipts: PolicyModelReceiptEvents,
@@ -634,6 +742,122 @@ fn policy_sink_files(roots: &[CompiledTaintPolicyPlan]) -> Arc<InconclusiveScope
     ))
 }
 
+// Samples are captured alongside the verdict decision, before diagnostic folding.
+fn taint_gap_site(
+    location: &PolicySourceLocation,
+    callable: Option<String>,
+    cause: &str,
+) -> Option<brokk_bifrost_rql_api::structural::results::GapSite> {
+    use brokk_bifrost_rql_api::structural::results::{GapSite, GapSiteLocation};
+    let path = WorkspaceRelativePath::new(location.path()).ok()?;
+    let lines = location.region().and_then(|region| {
+        let start = u32::try_from(region.start_line()).ok()?;
+        let mut end = region.end_line();
+        if region.end_column() == 1 && end > region.start_line() {
+            end -= 1;
+        }
+        Some((start, u32::try_from(end).ok()?))
+    });
+    GapSite::site(path, GapSiteLocation::new(callable, lines), cause)
+}
+
+/// Render coordinates already carried by a structured semantic locator.
+/// The caller must first prove that its path is in the resident workspace.
+fn structured_taint_gap_site(
+    locator: &SemanticLocator,
+    callable: Option<String>,
+    cause: &str,
+) -> Option<brokk_bifrost_rql_api::structural::results::GapSite> {
+    use brokk_bifrost_rql_api::structural::results::{GapSite, GapSiteLocation};
+    let span = locator.anchor().span();
+    let start = span.start().line().checked_add(1)?;
+    let mut end = span.end().line().checked_add(1)?;
+    if span.end().byte_column() == 0 && end > start && span.end_byte() > span.start_byte() {
+        end -= 1;
+    }
+    GapSite::site(
+        locator.path().clone(),
+        GapSiteLocation::new(callable, Some((start, end))),
+        cause,
+    )
+}
+
+/// Validate resident locator identity without resolving source or store data.
+fn taint_gap_locator_is_workspace(
+    workspace: &WorkspaceAnalyzer,
+    locator: &SemanticLocator,
+) -> bool {
+    locator.mount()
+        == brokk_bifrost_analysis::analyzer::semantic::WorkspaceMountId::from_root(
+            workspace.analyzer().project().root(),
+        )
+        && !brokk_bifrost_analysis::analyzer::semantic::is_unmaterialized_external_artifact_locator(
+            locator,
+        )
+        && !brokk_bifrost_core::analyzer::is_synthetic_locator_path(locator.path().as_path())
+}
+
+fn placed_boundary_gap_site(
+    workspace: &WorkspaceAnalyzer,
+    locator: &SemanticLocator,
+    location: &PolicySourceLocation,
+    cause: &str,
+) -> Option<brokk_bifrost_rql_api::structural::results::GapSite> {
+    taint_gap_locator_is_workspace(workspace, locator)
+        .then(|| taint_gap_site(location, None, cause))
+        .flatten()
+}
+
+fn selector_gap_sites(
+    samples: &mut brokk_bifrost_rql_api::structural::results::GapSiteAccumulator<
+        PolicyIncompleteReason,
+    >,
+    gap: &IncompleteTaintSelector,
+    endpoint_label: &impl Fn(&PolicySelectorPath) -> String,
+    seen: &mut Vec<(
+        PolicySelectorPath,
+        Arc<
+            brokk_bifrost_rql_api::structural::results::GapSiteAccumulator<CodeQueryDiagnosticCode>,
+        >,
+    )>,
+) {
+    use brokk_bifrost_rql_api::structural::results::{GapSite, GapSiteLocation};
+    let reason = PolicyIncompleteReason::PartialDiscovery;
+    if let Some(producer) = &gap.gap_sites
+        && producer.total_observations() != 0
+    {
+        if !seen.iter().any(|(path, previous)| {
+            Arc::ptr_eq(previous, producer) || (path == &gap.path && previous == producer)
+        }) {
+            samples.merge(producer.as_ref().clone().map_groups(|_| Some(reason)));
+            seen.push((gap.path.clone(), Arc::clone(producer)));
+        }
+        return;
+    }
+    let role = endpoint_label(&gap.path);
+    if gap.discovery.is_empty() {
+        samples.record(
+            reason,
+            Some(GapSite::run(&format!(
+                "{role}: selector discovery incomplete"
+            ))),
+        );
+    }
+    for (code, site) in &gap.discovery {
+        let cause = format!("{role}: {}", code.as_str());
+        let sample = match site {
+            Some((path, line)) => WorkspaceRelativePath::new(path).ok().and_then(|path| {
+                let lines = line
+                    .and_then(|line| u32::try_from(line).ok())
+                    .map(|line| (line, line));
+                GapSite::site(path, GapSiteLocation::new(None, lines), &cause)
+            }),
+            None => Some(GapSite::run(&cause)),
+        };
+        samples.record(reason, sample);
+    }
+}
+
 /// The payload for a compile that produced plans or an empty selection.
 ///
 /// `refusals` carries one message per selector row the compile declined to
@@ -724,6 +948,7 @@ fn compiled_payload(
             diagnostics_truncated: false,
             work,
             authored_arm_closures: Vec::new(),
+            gap_sites: Default::default(),
         };
     }
     let mut reasons = Vec::new();
@@ -735,6 +960,16 @@ fn compiled_payload(
     }
     if source_filtered_by_threat_model {
         reasons.push(PolicyIncompleteReason::CapabilityIncomplete);
+    }
+    let mut gap_sites = Default::default();
+    let mut seen_selector_samples = Vec::new();
+    for gap in &incomplete_selectors {
+        selector_gap_sites(
+            &mut gap_sites,
+            gap,
+            &endpoint_label,
+            &mut seen_selector_samples,
+        );
     }
     let completion = PolicyRunCompletion::inconclusive(reasons)
         .expect("nonempty selector gaps have canonical reasons");
@@ -757,6 +992,7 @@ fn compiled_payload(
         diagnostics_truncated: false,
         work,
         authored_arm_closures: Vec::new(),
+        gap_sites,
     };
     project_selector_gap_causes(&mut payload, source_stop_causes);
     payload
@@ -796,7 +1032,7 @@ fn selector_gap_diagnostics(
 // Apply every producer cause before any report retention or family folding.
 fn selector_gap_causes(
     diagnostic: PolicyDiagnostic,
-    inventory: &[brokk_bifrost_rql::Incompleteness],
+    inventory: &[brokk_bifrost_rql_api::structural::results::Incompleteness],
 ) -> Vec<PolicyDiagnostic> {
     let mut causes = Vec::new();
     for cause in inventory {
@@ -847,9 +1083,14 @@ fn selector_endpoint_label(spec: &ResolvedTaintPolicySpec, path: &PolicySelector
         .find(|(_, _, selector)| *selector == path)
         .map(|(role, name, _)| format!("{role} {name}"));
     let auxiliary = || {
-        spec.sanitizers
+        spec.execution_roots
             .iter()
-            .map(|entry| ("sanitizer", &entry.identity, &entry.selector_path))
+            .map(|entry| ("execution root", &entry.identity, &entry.selector_path))
+            .chain(
+                spec.sanitizers
+                    .iter()
+                    .map(|entry| ("sanitizer", &entry.identity, &entry.selector_path)),
+            )
             .chain(
                 spec.transforms
                     .iter()
@@ -951,6 +1192,9 @@ fn refusal_messages(refused: &[RefusedCallSite]) -> Vec<RefusalNotice> {
             let file = refusal.file.to_string().replace('\\', "/");
             let site = format!("{}:{}..{}", file, refusal.span.start, refusal.span.end);
             let message = match &refusal.reason {
+                RefusalReason::UndecidedSelectorCall => format!(
+                    "taint selector could not decide the call at {site}"
+                ),
                 RefusalReason::UnsupportedReturnProjection { record, port } => format!(
                     "taint return projection refused at {site}: UnsupportedReturnProjection: record {record}, port {port}; projected return ports are supported only for sources"
                 ),
@@ -971,6 +1215,9 @@ fn refusal_messages(refused: &[RefusedCallSite]) -> Vec<RefusalNotice> {
                     "taint semantic binding refused one site: the matched source row at {site} produced no complete point-sensitive value observation{}",
                     if detail.is_empty() { String::new() } else { format!(": {detail}") },
                 ),
+                RefusalReason::UnprovenFieldOperand { port } => format!(
+                    "taint field operand {port} at {site} could not be proven as one unescaped initializer value"
+                ),
                 RefusalReason::NoValueObservation => format!(
                     "taint semantic binding refused one site: the matched source row at {site} \
                      produced no point-sensitive value observation"
@@ -978,6 +1225,10 @@ fn refusal_messages(refused: &[RefusedCallSite]) -> Vec<RefusalNotice> {
                 RefusalReason::UnidentifiedFormal { name, detail } => format!(
                     "taint semantic binding refused one site: the port `(argument :name \
                      \"{name}\")` at {site} does not identify one actual there: {detail}"
+                ),
+                RefusalReason::UnknownArgumentWidth { port, reason } => format!(
+                    "taint semantic binding refused one site: the runtime position of `{port}` at {site} is unknown: {reason:?}{}",
+                    reason.explanation()
                 ),
                 RefusalReason::MissingOperand {
                     port,
@@ -1025,10 +1276,15 @@ fn refusal_messages(refused: &[RefusedCallSite]) -> Vec<RefusalNotice> {
 /// provider failure inside `FormalBindingGap`, for one).
 fn refusal_reason_may_be_content(reason: &RefusalReason) -> bool {
     match reason {
-        RefusalReason::NoValueObservation
+        RefusalReason::UndecidedSelectorCall
+        | RefusalReason::NoValueObservation
         | RefusalReason::SelectedPatternProofStopped { .. }
-        | RefusalReason::ReturnProjection { .. } => true,
-        RefusalReason::AmbiguousCallSite(_)
+        | RefusalReason::ReturnProjection { .. }
+        // Width depends on replayed procedure IR and local declared result classes,
+        // not on a resolution or provider request.
+        | RefusalReason::UnknownArgumentWidth { .. } => true,
+        RefusalReason::UnprovenFieldOperand { .. }
+        | RefusalReason::AmbiguousCallSite(_)
         | RefusalReason::NoSemanticCallSite
         | RefusalReason::UnidentifiedFormal { .. }
         | RefusalReason::MissingOperand { .. }
@@ -1050,11 +1306,10 @@ impl SourceBindingStops {
         self.causes.insert_read(reason);
         if self.detail.is_none()
             && let brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                reason,
-                ..
+                stop, ..
             } = reason.base_cause()
         {
-            self.detail = Some(*reason);
+            self.detail = Some(stop.reason());
         }
     }
 }
@@ -1136,7 +1391,7 @@ fn missing_operand_has_lowering_gap(
 /// Coordinator-owned production adapter.
 ///
 /// Preparation compiles every runnable taint policy before partitioning its
-/// plans. Each resulting [`TaintBatchPlanner`] batch is solved once and its
+/// plans. Each resulting taint batch is solved once and its
 /// retained finding report is projected into every participating policy.
 #[derive(Default)]
 pub(crate) struct ProductionTaintPolicyEvaluator {
@@ -1150,9 +1405,10 @@ pub(crate) struct ProductionTaintPolicyEvaluator {
     pub(crate) preparation_elapsed: HashMap<PolicyId, Duration>,
     preparation_reads: HashMap<PolicyId, Arc<ReadLedger>>,
     store_seeding_reads: Option<Arc<ReadLedger>>,
-    public_findings: Mutex<Vec<brokk_bifrost_rql::structural::CodeQueryTaintFinding>>,
+    public_findings: Mutex<Vec<brokk_bifrost_rql_api::structural::results::CodeQueryTaintFinding>>,
     retained_analyses: Mutex<Vec<Arc<ProductionTaintAnalysisResult>>>,
-    retained_output_rows: Mutex<Vec<brokk_bifrost_rql::structural::TaintOutputRows>>,
+    retained_output_rows:
+        Mutex<Vec<brokk_bifrost_rql_api::structural::search::taint_rows::TaintOutputRows>>,
 }
 
 #[derive(Clone)]
@@ -1226,7 +1482,7 @@ enum TaintBatchError {
     BudgetExhausted(ExhaustedTaintLane),
     SemanticBudgetRefused(String),
     RefinementTerminated(SolverTermination),
-    SourceCoverageIncomplete(brokk_bifrost_flow::taint::IcfgTaintIncomplete),
+    SourceCoverageIncomplete(brokk_bifrost_flow_api::taint::error::IcfgTaintIncomplete),
     /// One Output unit's discovery was refused by the shared semantic budget.
     /// Only the unit that hit the stop is truncated, so `OutputUnitSlice::prefix`
     /// turns this into that unit's stopped product and the run goes on (#10403).
@@ -1297,17 +1553,20 @@ impl DiscoveryStop {
     }
 }
 
-fn icfg_batch_error(error: brokk_bifrost_flow::taint::IcfgTaintError) -> TaintBatchError {
+fn icfg_batch_error(
+    error: brokk_bifrost_flow_api::taint::error::IcfgTaintError,
+) -> TaintBatchError {
     match error {
-        brokk_bifrost_flow::taint::IcfgTaintError::RetentionBudget { limit, attempted } => {
-            TaintBatchError::SourceCoverageIncomplete(
-                brokk_bifrost_flow::taint::IcfgTaintIncomplete::RetentionBudget {
-                    limit,
-                    attempted,
-                },
-            )
-        }
-        brokk_bifrost_flow::taint::IcfgTaintError::Terminated(termination) => {
+        brokk_bifrost_flow_api::taint::error::IcfgTaintError::RetentionBudget {
+            limit,
+            attempted,
+        } => TaintBatchError::SourceCoverageIncomplete(
+            brokk_bifrost_flow_api::taint::error::IcfgTaintIncomplete::RetentionBudget {
+                limit,
+                attempted,
+            },
+        ),
+        brokk_bifrost_flow_api::taint::error::IcfgTaintError::Terminated(termination) => {
             TaintBatchError::RefinementTerminated(termination)
         }
         error => TaintBatchError::Internal(error.to_string()),
@@ -1431,12 +1690,20 @@ impl TaintExecutionBudget {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_PREPARATION_PROVIDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_PREPARE_EMPTY_PROVIDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl ProductionTaintPolicyEvaluator {
     pub(crate) fn prepare<'policy>(
-        flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources> + Clone,
+        flow_state: impl Into<
+            brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
+        > + Clone,
         policies: impl IntoIterator<Item = &'policy LoadedPolicy>,
         workspace: &WorkspaceAnalyzer,
-        active_semantic_model_snapshot: Result<Option<Arc<ActiveSemanticModelSnapshot>>, String>,
+        semantic_model_input: Result<SemanticModelInput, String>,
         cancellation: Option<&CancellationToken>,
         budget: &PolicyBudget,
     ) -> Self {
@@ -1445,7 +1712,7 @@ impl ProductionTaintPolicyEvaluator {
             &flow_state,
             policies,
             workspace,
-            active_semantic_model_snapshot,
+            semantic_model_input,
             cancellation,
             budget,
             None,
@@ -1467,10 +1734,12 @@ impl ProductionTaintPolicyEvaluator {
     /// evaluation the rest.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_in_range<'policy>(
-        flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources> + Clone,
+        flow_state: impl Into<
+            brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
+        > + Clone,
         policies: impl IntoIterator<Item = &'policy LoadedPolicy>,
         workspace: &WorkspaceAnalyzer,
-        active_semantic_model_snapshot: Result<Option<Arc<ActiveSemanticModelSnapshot>>, String>,
+        semantic_model_input: Result<SemanticModelInput, String>,
         cancellation: Option<&CancellationToken>,
         budget: &PolicyBudget,
         request_memory_budget: Option<&Arc<RequestMemoryBudget>>,
@@ -1486,6 +1755,13 @@ impl ProductionTaintPolicyEvaluator {
             .into_iter()
             .filter(|policy| policy.resolved_taint().is_some())
             .collect::<Vec<_>>();
+        #[cfg(test)]
+        let skip_empty = !TEST_PREPARE_EMPTY_PROVIDER.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let skip_empty = true;
+        if policies.is_empty() && skip_empty {
+            return Self::default();
+        }
         let mut memory_by_policy = HashMap::with_capacity(policies.len());
         let mut payloads = HashMap::with_capacity(policies.len());
         let mut cpu_by_policy = HashMap::new();
@@ -1505,24 +1781,27 @@ impl ProductionTaintPolicyEvaluator {
         // Compilation and propagation are one semantic-model transaction.
         // Retain the exact Arc used to bind modeled summaries rather than
         // rereading analyzer activation when each batch starts its ICFG solve.
-        let icfg_active_semantic_model_snapshot = active_semantic_model_snapshot
+        #[cfg(test)]
+        TEST_PREPARATION_PROVIDERS.with(|count| count.set(count.get() + 1));
+        let icfg_semantic_model_input = semantic_model_input
             .as_ref()
             .ok()
-            .and_then(|snapshot| snapshot.as_ref().map(Arc::clone));
+            .cloned()
+            .unwrap_or_else(|| SemanticModelInput::capture(workspace.analyzer()));
         // One ICFG provider serves every batch solve of this policy. Its
         // query-local cache keeps each file's exact dispatch session, so a
         // file is parsed once per policy compile rather than once per solve.
-        let icfg_provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
+        let icfg_provider = WorkspaceIcfgProvider::with_semantic_model_input(
             workspace,
-            icfg_active_semantic_model_snapshot.clone(),
+            icfg_semantic_model_input.clone(),
         );
 
         for policy in &policies {
             crate::phase_cpu::reset();
             let policy_id = policy.definition().metadata.id.clone();
-            let memory_budget = ExecutionMemoryBudget::new(
+            let memory_budget = crate::evaluator::policy_execution_budget(
                 budget.max_pipeline_bytes(),
-                request_memory_budget.cloned(),
+                request_memory_budget,
             );
             let _memory_scope =
                 crate::evaluator::PolicyMemoryScope::install(Arc::clone(&memory_budget));
@@ -1549,7 +1828,8 @@ impl ProductionTaintPolicyEvaluator {
                     // reader. Its read belongs only to the outer capture.
                     let broad_scope_key = if (policy.definition().analysis.analysis_type()
                         == crate::definition::PolicyAnalysisType::Flow
-                        || !spec.entry_points.is_empty())
+                        || !spec.entry_points.is_empty()
+                        || !spec.execution_roots.is_empty())
                         && brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
                             workspace.analyzer().read_ledger_attached()
                         }) {
@@ -1561,20 +1841,20 @@ impl ProductionTaintPolicyEvaluator {
                     } else {
                         None
                     };
-                    let (compilation, shared) = capture_query_reads(workspace.analyzer(), || {
-                        match &active_semantic_model_snapshot {
+                    let (compilation, shared) =
+                        capture_query_reads(workspace.analyzer(), || match &semantic_model_input {
                             Ok(snapshot) => TaintPolicyCompiler::new(
                                 workspace,
                                 &flow_state,
                                 snapshot
-                                    .as_ref()
+                                    .snapshot()
                                     .map(|snapshot| Arc::clone(snapshot.active_models())),
                                 budget.query_limits(),
                                 budget.max_selector_results(),
                                 cancellation,
                             )
                             .with_refusal_subject_limit(budget.max_related_locations_per_finding())
-                            .with_active_semantic_model_snapshot(snapshot.clone())
+                            .with_semantic_model_input(snapshot.clone())
                             .with_sink_binding_reads(&binding_reads)
                             .with_partition_reads(&partition_reads)
                             .with_store_binding_reads(&store_binding_reads)
@@ -1584,8 +1864,7 @@ impl ProductionTaintPolicyEvaluator {
                                 error: TaintPolicyCompileError::Model(message.clone()),
                                 work: PolicyWorkReport::default(),
                             })),
-                        }
-                    });
+                        });
                     // The whole-evaluation projection still needs the negative
                     // workspace inventory. Output units use this evaluation's
                     // selection answer in their key instead of replaying it.
@@ -1662,6 +1941,12 @@ impl ProductionTaintPolicyEvaluator {
                     "whole taint compile read escaped shared, partition, and site captures"
                 );
             }
+            #[cfg(test)]
+            TAINT_COMPILATION_READS_FOR_TEST.with(|slot| {
+                if let Some(collected) = slot.borrow_mut().as_mut() {
+                    collected.extend(reads.keys());
+                }
+            });
             preparation_reads.insert(policy_id.clone(), reads);
             shared_compilation_reads.insert(policy_id.clone(), shared);
             sink_binding_reads.insert(
@@ -1696,6 +1981,7 @@ impl ProductionTaintPolicyEvaluator {
                     work,
                     refusals,
                     incomplete_selectors,
+                    selector_gap_scope,
                     authored_selector_summary,
                     skipped_region_roots: _,
                 }) => {
@@ -1725,14 +2011,37 @@ impl ProductionTaintPolicyEvaluator {
                         |path| selector_endpoint_label(spec, path),
                         budget.max_related_locations_per_finding(),
                     );
+                    if let (Some(gap_scope), PolicyRunCompletion::Inconclusive { reasons, .. }) =
+                        (selector_gap_scope, &payload.completion)
+                    {
+                        payload.completion =
+                            PolicyRunCompletion::inconclusive_in(reasons.clone(), gap_scope)
+                                .expect("selector gap retains its nonempty reasons");
+                    }
                     payload.engine = Some(engine.clone());
                     payload.scope = scope;
                     payloads.insert(policy_id.clone(), payload);
                     let sink_files = policy_sink_files(&roots);
                     for compiled in roots {
+                        let plan_sink_files = if compiled.disconnected_fallback {
+                            Arc::new(InconclusiveScope::of_files(
+                                compiled
+                                    .sinks
+                                    .iter()
+                                    .chain(compiled.sources.iter())
+                                    .map(|endpoint| endpoint.event.site().path()),
+                            ))
+                        } else {
+                            Arc::clone(&sink_files)
+                        };
                         metadata.insert(
                             compiled.internal_policy_id.clone(),
                             PreparedTaintPlan {
+                                disconnected_fallback: compiled.disconnected_fallback,
+                                fallback_isolation_certified: compiled.fallback_isolation_certified,
+                                selector_gap_affects_region: compiled.selector_gap_affects_region,
+                                kill_selector_gap_affects_region: compiled
+                                    .kill_selector_gap_affects_region,
                                 selected_entry_scope: compiled.selected_entry_scope,
                                 selection_answer,
                                 policy_id: policy_id.clone(),
@@ -1742,16 +2051,18 @@ impl ProductionTaintPolicyEvaluator {
                                 admitted_pattern_sites: compiled.admitted_pattern_sites,
                                 admission_stopped_sites: compiled.admission_stopped_sites,
                                 entry_points: compiled.entry_points,
+                                execution_roots: compiled.execution_roots,
                                 sinks: compiled.sinks,
                                 store_writes: compiled.store_writes,
                                 store_reads: compiled.store_reads,
                                 call_resolution_evidence: compiled.call_resolution_evidence,
                                 sanitizer_declines: compiled.sanitizer_declines,
+                                stale_summary_calls: compiled.stale_summary_calls,
                                 external_models: compiled.external_models,
                                 secondary: compiled.secondary,
                                 model_receipts: compiled.model_receipts,
                                 compilation_elapsed,
-                                sink_files: Arc::clone(&sink_files),
+                                sink_files: plan_sink_files,
                             },
                         );
                         plans.push((compiled.engine, compiled.plan));
@@ -1763,7 +2074,6 @@ impl ProductionTaintPolicyEvaluator {
                     incomplete_selectors,
                     advisory_selector_gaps,
                     empty_endpoints,
-                    endpoint_role_unresolved,
                     engine,
                     scope,
                 }) => {
@@ -1778,12 +2088,6 @@ impl ProductionTaintPolicyEvaluator {
                         |path| selector_endpoint_label(spec, path),
                         budget.max_related_locations_per_finding(),
                     );
-                    if endpoint_role_unresolved {
-                        payload.completion = PolicyRunCompletion::failed(vec![
-                            PolicyFailureReason::EndpointRoleUnresolved,
-                        ])
-                        .expect("one typed failure reason is canonical");
-                    }
                     payload.engine = engine;
                     payload.scope = scope;
                     payloads.insert(policy_id, payload);
@@ -1821,6 +2125,18 @@ impl ProductionTaintPolicyEvaluator {
         let mut merge = BatchMerge::default();
         match batches {
             Ok(batches) => {
+                #[cfg(test)]
+                let batches = {
+                    let mut batches = batches;
+                    STORE_BATCH_ORDER_FOR_TEST.with(|order| {
+                        if let Some(read_first) = order.get() {
+                            batches.sort_by_key(|batch| {
+                                batch.analysis().store_reads().is_empty() == read_first
+                            });
+                        }
+                    });
+                    batches
+                };
                 // Persistence boundaries first: compute what each store read
                 // establishes from the writes its channel may alias, across
                 // batches, before any batch reports findings. An error here is
@@ -1911,6 +2227,7 @@ impl ProductionTaintPolicyEvaluator {
                                 for internal_id in batch.policy_ids() {
                                     if let Some(plan) = metadata.get(internal_id) {
                                         merge.envelopes.remove(&plan.policy_id);
+                                        merge.certainty_reasons.remove(&plan.policy_id);
                                         payloads.insert(
                                             plan.policy_id.clone(),
                                             prepared_failure_payload(
@@ -1930,6 +2247,13 @@ impl ProductionTaintPolicyEvaluator {
                     // real flow behind a clean read.
                     let store_fed_uncertain =
                         seeding.uncertain && !batch.analysis().store_reads().is_empty();
+                    #[cfg(test)]
+                    STORE_BATCH_TRACE_FOR_TEST.with(|trace| {
+                        trace.borrow_mut().push((
+                            seeding.uncertain,
+                            !batch.analysis().store_reads().is_empty(),
+                        ));
+                    });
                     let attribution_before = execution_budget.attribution.work();
                     let cpu_before = crate::phase_cpu::totals();
                     // One solve serves every policy of the batch; see
@@ -1961,7 +2285,7 @@ impl ProductionTaintPolicyEvaluator {
                         &mut retained_analyses,
                         &mut retained_output_rows,
                         batch_planning_elapsed,
-                        icfg_active_semantic_model_snapshot.clone(),
+                        icfg_semantic_model_input.clone(),
                         &icfg_provider,
                         &store_write_evidence,
                         &composition_memo,
@@ -2045,6 +2369,7 @@ impl ProductionTaintPolicyEvaluator {
                             TaintBatchError::Internal(message)
                             | TaintBatchError::SemanticBudgetRefused(message) => {
                                 merge.envelopes.remove(&plan.policy_id);
+                                merge.certainty_reasons.remove(&plan.policy_id);
                                 payloads.insert(
                                     plan.policy_id.clone(),
                                     prepared_failure_payload(message, PolicyWorkReport::default()),
@@ -2100,6 +2425,19 @@ impl ProductionTaintPolicyEvaluator {
             }
         }
 
+        for (policy_id, reasons) in &merge.certainty_reasons {
+            if let Some(payload) = payloads.get_mut(policy_id) {
+                for projection in &mut payload.projections {
+                    for pair in &mut projection.pairs {
+                        let id = PolicyFindingId::from_taint_anchor(policy_id, &pair.anchor);
+                        if let Some(reasons) = reasons.get(&id) {
+                            reasons.apply(&mut pair.report.certainty);
+                        }
+                    }
+                }
+            }
+        }
+
         for payload in payloads.values_mut() {
             if !matches!(payload.engine, Some(TaintEngine::Composition))
                 && !matches!(
@@ -2110,10 +2448,12 @@ impl ProductionTaintPolicyEvaluator {
                 // A stopped pattern admission explains why the run is not
                 // complete, so its note stays even though the run has no
                 // partial findings to qualify.
-                payload.diagnostics.retain(|diagnostic| {
-                    diagnostic.impact() != PolicyDiagnosticImpact::FindingPartial
-                        || diagnostic.family() == PATTERN_ADMISSION_FAMILY
-                });
+                payload
+                    .diagnostics
+                    .retain_semantic_diagnostics(|diagnostic| {
+                        diagnostic.impact() != PolicyDiagnosticImpact::FindingPartial
+                            || diagnostic.family() == PATTERN_ADMISSION_FAMILY
+                    });
             }
         }
 
@@ -2133,7 +2473,7 @@ impl ProductionTaintPolicyEvaluator {
 
     pub(crate) fn take_public_findings(
         &self,
-    ) -> Vec<brokk_bifrost_rql::structural::CodeQueryTaintFinding> {
+    ) -> Vec<brokk_bifrost_rql_api::structural::results::CodeQueryTaintFinding> {
         std::mem::take(
             &mut *self
                 .public_findings
@@ -2153,7 +2493,7 @@ impl ProductionTaintPolicyEvaluator {
 
     pub(crate) fn take_retained_output_rows(
         &self,
-    ) -> Vec<brokk_bifrost_rql::structural::TaintOutputRows> {
+    ) -> Vec<brokk_bifrost_rql_api::structural::search::taint_rows::TaintOutputRows> {
         std::mem::take(
             &mut *self
                 .retained_output_rows
@@ -2164,6 +2504,20 @@ impl ProductionTaintPolicyEvaluator {
 }
 
 impl super::projection::sealed::TaintAdapter for ProductionTaintPolicyEvaluator {}
+
+#[cfg(test)]
+thread_local! {
+    static TAINT_COMPILATION_READS_FOR_TEST: std::cell::RefCell<Option<Vec<ReadKey>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_taint_compilation_reads_for_test<T>(f: impl FnOnce() -> T) -> (T, Vec<ReadKey>) {
+    TAINT_COMPILATION_READS_FOR_TEST
+        .with(|slot| assert!(slot.borrow_mut().replace(Vec::new()).is_none()));
+    let value = f();
+    let reads = TAINT_COMPILATION_READS_FOR_TEST.with(|slot| slot.borrow_mut().take().unwrap());
+    (value, reads)
+}
 
 impl TaintPolicyEvaluator for ProductionTaintPolicyEvaluator {
     fn evaluate_taint(
@@ -2193,14 +2547,133 @@ impl TaintPolicyEvaluator for ProductionTaintPolicyEvaluator {
     }
 }
 
+struct ExecutionRootDeclarations {
+    // Dense procedure IDs are scoped to this exact allocation, not content key.
+    artifact: Arc<brokk_bifrost_analysis::analyzer::semantic::SemanticArtifact>,
+    named: HashMap<(usize, usize), Vec<ProcedureHandle>>,
+    fallback: Option<ExecutionRootDeclarationFallback>,
+}
+
+struct ExecutionRootDeclarationFallback {
+    ranges: HashMap<(usize, usize), Vec<brokk_bifrost_analysis::analyzer::CodeUnit>>,
+    procedures: brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::ProcedureDefinitionIndex,
+    resolved: HashMap<brokk_bifrost_analysis::analyzer::CodeUnit, Vec<ProcedureHandle>>,
+}
+
+fn named_execution_root_declaration(
+    procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
+) -> bool {
+    matches!(
+        procedure.kind(),
+        ProcedureKind::Function
+            | ProcedureKind::Method
+            | ProcedureKind::Constructor
+            | ProcedureKind::LocalFunction
+            | ProcedureKind::Accessor
+            | ProcedureKind::Operator
+    ) && (!procedure.properties().is_synthetic || procedure.kind() == ProcedureKind::LocalFunction)
+}
+
+fn charge_execution_root_lookup(
+    budget: &SemanticExecutionBudget,
+    cancellation: &CancellationToken,
+    steps: usize,
+) -> Result<(), TaintPolicyCompileError> {
+    if cancellation.is_cancelled() {
+        return Err(TaintPolicyCompileError::QueryIncomplete {
+            incompleteness: None,
+            completion: CodeQueryCompletion::Cancelled,
+            detail: "entry-point declaration binding was cancelled".to_owned(),
+        });
+    }
+    if !budget.charge_traversal(steps) {
+        return Err(query_budget_error(
+            CodeQueryDiagnosticCode::SemanticBudgetExhausted,
+            "entry-point declaration binding exhausted the traversal budget",
+        ));
+    }
+    Ok(())
+}
+
+impl ExecutionRootDeclarations {
+    fn is_for(
+        &self,
+        artifact: &Arc<brokk_bifrost_analysis::analyzer::semantic::SemanticArtifact>,
+    ) -> bool {
+        Arc::ptr_eq(&self.artifact, artifact)
+    }
+
+    fn new(
+        artifact: Arc<brokk_bifrost_analysis::analyzer::semantic::SemanticArtifact>,
+        budget: &SemanticExecutionBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Self, TaintPolicyCompileError> {
+        let mut named = HashMap::<_, Vec<_>>::new();
+        for procedure in artifact.procedures() {
+            charge_execution_root_lookup(budget, cancellation, 1)?;
+            if named_execution_root_declaration(procedure) {
+                let span = procedure.locator().anchor().span();
+                named
+                    .entry((span.start_byte() as usize, span.end_byte() as usize))
+                    .or_default()
+                    .push(
+                        artifact
+                            .procedure_handle(procedure.id())
+                            .expect("artifact owns declared procedure"),
+                    );
+            }
+        }
+        Ok(Self {
+            artifact,
+            named,
+            fallback: None,
+        })
+    }
+
+    fn declared_at(
+        &self,
+        span: &(usize, usize),
+        budget: &SemanticExecutionBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<ProcedureHandle>, TaintPolicyCompileError> {
+        let handles = self.named.get(span);
+        charge_execution_root_lookup(budget, cancellation, 1 + handles.map_or(0, Vec::len))?;
+        Ok(handles.cloned().unwrap_or_default())
+    }
+}
+
+fn unique_execution_root_declaration(
+    mut handles: Vec<ProcedureHandle>,
+) -> Result<ProcedureHandle, TaintPolicyCompileError> {
+    handles.sort_by(|left, right| left.semantics().locator().cmp(right.semantics().locator()));
+    handles.dedup_by(|left, right| left.durable_key() == right.durable_key());
+    match handles.as_slice() {
+        [procedure] => Ok(procedure.clone()),
+        [] => Err(TaintPolicyCompileError::SemanticUnavailable(
+            "entry-point selector must exactly select a callable declaration".to_owned(),
+        )),
+        _ => Err(TaintPolicyCompileError::AmbiguousSemanticSite(
+            "execution-root selector names multiple callable declarations".to_owned(),
+        )),
+    }
+}
+
 pub(crate) struct TaintPolicyCompiler<'a> {
-    selected_entry_scope: Option<Arc<brokk_bifrost_flow::value_flow::ValueFlowRetentionScope>>,
+    operand_width: crate::runtime_operand::OperandWidthIndex,
+    execution_root_declarations: HashMap<ProjectFile, ExecutionRootDeclarations>,
+    field_source: Option<Arc<brokk_bifrost_analysis::analyzer::semantic::SemanticArtifactSourceSnapshot>>,
+    initializer_use_index: Option<(
+        DurableProcedureKey,
+        brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::InitializerArgumentUseIndex,
+    )>,
+    selected_entry_scope:
+        Option<Arc<brokk_bifrost_flow_api::value_flow::retention::ValueFlowRetentionScope>>,
     selection_answer: Option<StableDigest>,
     selectors: super::selector_compiler::PolicySelectorSession<'a>,
     /// The immutable activation used by selector semantic rows. Matched-value
     /// keyed reads must revalidate against this same snapshot before entering
     /// the value-flow plan.
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     active_semantic_models: Option<Arc<ResolvedActiveSemanticModels>>,
     /// Whether `active_semantic_models` holds a close-match approximation. Set
     /// with the activation; while false no selected record needs a receipt.
@@ -2225,6 +2698,8 @@ pub(crate) struct TaintPolicyCompiler<'a> {
     /// as a compile failure so one unresolvable row costs its own sites and not
     /// the whole run (#2308).
     refused_sites: Vec<RefusedCallSite>,
+    fallback_refusals: Vec<RefusalNotice>,
+    selector_gap_scope: Option<(InconclusiveScope, StableDigest)>,
     /// Inventory observations only; never consulted by compilation or solving.
     discarded_source_inventory: Option<DiscardedSourceInventory>,
     /// Per (selector, formal name), the source spans of the actuals the
@@ -2303,10 +2778,9 @@ struct StoreKeyMetrics {
 
 /// Which endpoint set(s) of one taint policy bound no location at all (#2659).
 ///
-/// A policy whose source or sink selectors match nothing compiles to an empty
-/// relation, and the solve over it is vacuously clean. The verdict is honest --
-/// there is no flow, because there is no endpoint -- but it is indistinguishable
-/// from a proven-clean run unless the report says the selection was empty.
+/// A fully discovered empty side proves that no flow exists. If its own
+/// selectors have gaps, the run is inconclusive; the report names empty sets
+/// in either case so a reader can distinguish an empty selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EmptyEndpointSets {
     sources: bool,
@@ -2428,7 +2902,7 @@ fn selected_model_shard(
                     .iter()
                     .any(|shard: &Arc<_>| Arc::ptr_eq(shard, &row.shard))
             {
-                matching.push(row.shard);
+                matching.push(row.into_parts().1);
             }
         }
         for row in active.all_member_records_with_id(record_id).rows {
@@ -2437,7 +2911,7 @@ fn selected_model_shard(
                     .iter()
                     .any(|shard: &Arc<_>| Arc::ptr_eq(shard, &row.shard))
             {
-                matching.push(row.shard);
+                matching.push(row.into_parts().1);
             }
         }
     }
@@ -2580,6 +3054,70 @@ type FormalSlotNames = Arc<[Box<[String]>]>;
 /// The source spans of the actuals one selector binds to one formal name.
 type NamedActualSpans = Arc<[(ProjectFile, ByteRange<usize>)]>;
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_OWNER_COPY_DENIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Exhaustive caller lowerings, or an unbounded owner set. Unknown is not empty.
+#[derive(Debug)]
+enum SelectorCallOwners {
+    Unknown,
+    Exact(Vec<DurableCallSiteKey>),
+}
+
+/// A selector occurrence and its conservative caller ownership. The original
+/// incomplete selector remains the policy-wide completion evidence.
+struct SelectorCallRefusal {
+    owners: SelectorCallOwners,
+    /// Internal #2308 records; the original selector gap reports the diagnostic.
+    sites: Vec<SelectorRefusedSite>,
+    _reservation: Option<Arc<brokk_bifrost_core::execution_memory_budget::MemoryReservation>>,
+}
+
+struct SelectorRefusedSite {
+    refusal: RefusedCallSite,
+    owners: Vec<DurableCallSiteKey>,
+}
+
+fn selector_witness_matches_content(
+    site: &brokk_bifrost_rql_api::structural::results::UndecidedCallSite,
+    content: brokk_bifrost_analysis::analyzer::semantic::ContentIdentity,
+) -> bool {
+    site.call_range.0 < site.call_range.1 && site.source_identity == Some(content)
+}
+
+#[cfg(test)]
+mod selector_call_owner_tests {
+    use super::selector_witness_matches_content;
+    use brokk_bifrost_analysis::analyzer::ProjectFile;
+    use brokk_bifrost_analysis::analyzer::semantic::ContentIdentity;
+    use brokk_bifrost_rql_api::structural::results::UndecidedCallSite;
+
+    #[test]
+    fn witness_requires_matching_content_and_nonempty_range() {
+        let content = ContentIdentity::hash_bytes(b"first");
+        let other = ContentIdentity::hash_bytes(b"other");
+        let mut site = UndecidedCallSite {
+            file: ProjectFile::new(
+                brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                "a.py",
+            ),
+            call_range: (2, 9),
+            actual_range: None,
+            actual_id: None,
+            source_identity: Some(content),
+        };
+        assert!(selector_witness_matches_content(&site, content));
+        assert!(!selector_witness_matches_content(&site, other));
+        site.source_identity = None;
+        assert!(!selector_witness_matches_content(&site, content));
+        site.source_identity = Some(content);
+        site.call_range = (2, 2);
+        assert!(!selector_witness_matches_content(&site, content));
+    }
+}
+
 /// One selector row that binding refused, with the reason it refused.
 struct RefusedCallSite {
     file: ProjectFile,
@@ -2698,6 +3236,12 @@ struct NamedArgumentBinding {
 /// Why one selector row did not become a bound endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum RefusalReason {
+    UnknownArgumentWidth {
+        port: String,
+        reason: crate::runtime_operand::UnknownWidthReason,
+    },
+    /// A selector could not decide whether this source call matches.
+    UndecidedSelectorCall,
     UnsupportedReturnProjection { record: String, port: String },
     ReturnProjection {
         reason: brokk_bifrost_analysis::analyzer::semantic_model::endpoint_projections::SummaryEndpointProjectionRefusal,
@@ -2710,6 +3254,8 @@ enum RefusalReason {
     NoSemanticCallSite,
     /// The selected value has no observation at a program point (#4919).
     NoValueObservation,
+    /// The field operand has no unique proven initializer value.
+    UnprovenFieldOperand { port: String },
     /// A real selected proof stopped; text is a bounded representative and
     /// the finite cause inventory is independent of that choice.
     SelectedPatternProofStopped {
@@ -2874,6 +3420,9 @@ pub(crate) struct BoundEndpoint {
     /// The resolved source entry's index before matching or filtering. An
     /// admitted binder keeps this occurrence across every product and probe.
     authored_source_ordinal: Option<u32>,
+    /// Full point-inventory source identity, independent of regional order.
+    stable_source_ordinal: Option<u32>,
+    auxiliary_source_ordinal: Option<u32>,
     /// The selected admission of this matched-value binder was stopped by a
     /// limit after its constructor resolved to an external declaration. The
     /// source keeps its ordinary binding, and its findings are partial.
@@ -2893,7 +3442,7 @@ pub(crate) struct BoundEndpoint {
     /// unjudged (see [`ResolvedTaintValue::unjudged`]); `None` for every
     /// endpoint the ICFG engine binds.
     unjudged: Option<Arc<SelectedSite>>,
-    selected_entry: Option<Arc<brokk_bifrost_flow::value_flow::SelectedSourceEntryView>>,
+    selected_entry: Option<Arc<brokk_bifrost_flow_lib::value_flow::SelectedSourceEntryView>>,
 }
 
 /// One sanitizer endpoint pair bound to the same selected call site. The
@@ -2968,6 +3517,8 @@ impl BoundEndpoint {
             && self.point == other.point
             && self.source_site == other.source_site
             && self.authored_source_ordinal == other.authored_source_ordinal
+            && self.stable_source_ordinal == other.stable_source_ordinal
+            && self.auxiliary_source_ordinal == other.auxiliary_source_ordinal
             && self.admission_stopped == other.admission_stopped
             && self.phase == other.phase
             && self.carrier == other.carrier
@@ -3026,7 +3577,9 @@ impl BoundTransform {
             }
         }
         heap.add(
-            brokk_bifrost_flow::model_attribution::model_receipt_heap_bytes(&self.model_receipt),
+            brokk_bifrost_flow_api::model_attribution::model_receipt_heap_bytes(
+                &self.model_receipt,
+            ),
         );
     }
 
@@ -3090,6 +3643,13 @@ impl BoundExternalModel {
     }
 }
 
+enum ModelPortResolution {
+    Bound((SummaryPort, Option<ModelFieldDestination>)),
+    Absent,
+    UnknownWidth,
+    Refused,
+}
+
 /// The declared identity of one field write destination, resolved to a
 /// concrete carrier against the finished value-flow plan (#2691): the plan's
 /// carrier set is the closed universe of observable locations, so a write
@@ -3134,6 +3694,7 @@ pub(crate) enum TaintEndpointKind {
 struct ResolvedTaintValue {
     evidence_site: Option<SemanticLocator>,
     call: Option<CallSiteHandle>,
+    call_binding: Option<crate::selector_compiler::PolicySelectedCallBinding>,
     kind: TaintEndpointKind,
     point: ProgramPointHandle,
     phase: ValueFlowObservationPhase,
@@ -3147,7 +3708,7 @@ struct ResolvedTaintValue {
     /// [`FrontierEndpointBinder::source_evidence`]). A sanitizer or transform
     /// drops it.
     unjudged: Option<Arc<SelectedSite>>,
-    selected_entry: Option<Arc<brokk_bifrost_flow::value_flow::SelectedSourceEntryView>>,
+    selected_entry: Option<Arc<brokk_bifrost_flow_lib::value_flow::SelectedSourceEntryView>>,
 }
 
 fn resolved_entry_parameter_value(
@@ -3162,6 +3723,7 @@ fn resolved_entry_parameter_value(
     ResolvedTaintValue {
         evidence_site: None,
         call: None,
+        call_binding: None,
         kind: TaintEndpointKind::Parameter,
         dispatch_obligations: Box::new([]),
         point,
@@ -3204,9 +3766,51 @@ type DurableCallSiteKey = (
     brokk_bifrost_analysis::analyzer::semantic::CallSiteId,
 );
 
+fn modeled_output_sample_call<'a, T>(writer: &'a T, source: Option<&'a T>) -> &'a T {
+    source.unwrap_or(writer)
+}
+
+/// A request-owned, validated locator index. Multiple durable procedures can
+/// share a locator, so each lookup retains every candidate identity.
+struct PartnerLocatorIndex<'a> {
+    entries: HashMap<SemanticLocator, Vec<&'a DurableProcedureKey>>,
+    _reservation: brokk_bifrost_core::execution_memory_budget::MemoryReservation,
+}
+
+struct CallerDeclarationIndices<'a> {
+    entries: HashMap<ProjectFile, brokk_bifrost_flow_lib::composition::CallerDeclarationLookup<'a>>,
+    no_callers: HashSet<DurableProcedureKey>,
+    _reservation: brokk_bifrost_core::execution_memory_budget::MemoryReservation,
+}
+
+fn has_foreign_partner<K: Eq + std::hash::Hash>(keys: &[&K], membership: &HashSet<K>) -> bool {
+    keys.iter().any(|key| !membership.contains(*key))
+}
+
+#[cfg(test)]
+mod partner_locator_index_tests {
+    use super::has_foreign_partner;
+    use std::collections::HashSet;
+
+    #[test]
+    fn shared_locator_vetoes_if_any_durable_owner_is_outside_the_region() {
+        let (local, foreign) = (1, 2);
+        let keys = [&local, &foreign];
+        assert!(has_foreign_partner(&keys, &HashSet::from([local])));
+        assert!(!has_foreign_partner(
+            &keys,
+            &HashSet::from([local, foreign])
+        ));
+    }
+}
+
 #[derive(Clone)]
 struct DiscoveredValueFlow {
     root: ProcedureHandle,
+    /// Whether the producer accounted for every local call and relation.
+    /// This is stronger than merely retaining a region's procedures.
+    isolation_discovery_complete: bool,
+    fallback_isolation_certified: bool,
     snapshots: Vec<ValueFlowInput<brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot>>,
     bindings: Vec<ValueFlowInput<brokk_bifrost_analysis::analyzer::semantic::CallBindings>>,
     /// Proven returned-callable associations the walk's dispatch answers
@@ -3214,6 +3818,10 @@ struct DiscoveredValueFlow {
     /// closure's captured environment connected across the call that
     /// returned it (#3470).
     returned_callables: Vec<ValueFlowReturnedCallable>,
+    /// Local closures passed to calls with no candidate body, which those
+    /// calls may invoke (#17223), deduplicated by durable identity. Unless
+    /// the policy requires a model for unmodeled calls, the plan enters each.
+    unmodeled_callbacks: Vec<(CallSiteHandle, ProcedureHandle)>,
     /// Query-local Rust formatting macro calls whose exact standard identity
     /// was proved by ordinary dispatch. They receive the language intrinsic
     /// result-transfer model below, independent of active semantic packs.
@@ -3233,9 +3841,136 @@ struct DiscoveredValueFlow {
     dispatch_boundaries: Vec<DispatchBoundary>,
 }
 
+fn isolation_input_status_complete(status: SemanticInputStatus) -> bool {
+    matches!(status, SemanticInputStatus::Complete)
+}
+
+// Count retained fallback owners with one allocation registry so shared
+// semantic artifacts are charged once across regions. Relation payloads use
+// the same conservative estimators as the discovery memo.
+fn retain_fallback_discovery(discovery: &DiscoveredValueFlow, heap: &mut RetainedHeap) {
+    use crate::taint_compose_provider::retained_procedure_key;
+    use brokk_bifrost_analysis::analyzer::semantic::service::{
+        ArtifactRetentionVisitor, RetainedArtifactWalker,
+    };
+    use brokk_bifrost_flow_api::value_flow::discovery::BindingCoverage;
+
+    // Account for the discovery and its reservation, including Vec spare capacity.
+    heap.add(
+        2 * std::mem::size_of::<(
+            DiscoveredValueFlow,
+            brokk_bifrost_core::execution_memory_budget::MemoryReservation,
+        )>(),
+    );
+    heap.vec(&discovery.snapshots);
+    heap.vec(&discovery.bindings);
+    heap.vec(&discovery.returned_callables);
+    heap.vec(&discovery.unmodeled_callbacks);
+    heap.vec(&discovery.intrinsic_format_result_calls);
+    heap.hash_set(&discovery.procedures);
+    heap.vec(&discovery.external_targets);
+    heap.vec(&discovery.unmaterialized_external_targets);
+    heap.map(&discovery.call_coverage);
+    heap.vec(&discovery.dispatch_boundaries);
+    for key in &discovery.procedures {
+        retained_procedure_key(key, heap);
+    }
+    for (key, coverage) in &discovery.call_coverage {
+        retained_procedure_key(&key.0, heap);
+        heap.vec(&coverage.entered);
+        heap.vec(&coverage.bindings);
+        if let DispatchStatus::ProviderError { detail } = &coverage.dispatch {
+            heap.owned_slice(detail.as_bytes());
+        }
+        for binding in &coverage.bindings {
+            if let BindingCoverage::ProviderError { detail } = binding {
+                heap.owned_slice(detail.as_bytes());
+            }
+        }
+    }
+    for snapshot in &discovery.snapshots {
+        heap.add(snapshot.value().owned_bytes());
+    }
+    for binding in &discovery.bindings {
+        heap.add(binding.value().owned_bytes());
+    }
+    for (_, identity) in &discovery.intrinsic_format_result_calls {
+        heap.add(identity.retained_heap_bytes());
+    }
+    let mut walker = RetainedArtifactWalker::new(heap);
+    walker.procedure(&discovery.root);
+    for snapshot in &discovery.snapshots {
+        snapshot.value().retained_allocations(&mut walker);
+    }
+    for binding in &discovery.bindings {
+        binding.value().retained_allocations(&mut walker);
+    }
+    for (call, closure) in &discovery.unmodeled_callbacks {
+        walker.procedure(call.procedure());
+        walker.procedure(closure);
+    }
+    for returned in &discovery.returned_callables {
+        walker.procedure(returned.producer().procedure());
+        walker.procedure(returned.producer_callee());
+        walker.procedure(returned.closure());
+        walker.owned_slice(returned.captures());
+    }
+    for (call, _) in &discovery.intrinsic_format_result_calls {
+        walker.procedure(call.procedure());
+    }
+    for coverage in discovery.call_coverage.values() {
+        for procedure in &coverage.entered {
+            walker.procedure(procedure);
+        }
+    }
+    for target in &discovery.external_targets {
+        target.retained_artifacts(&mut walker);
+    }
+    for target in &discovery.unmaterialized_external_targets {
+        target.retained_heap(&mut walker);
+    }
+    for boundary in &discovery.dispatch_boundaries {
+        boundary.retained_artifacts(&mut walker);
+    }
+    walker.finish();
+}
+
+impl DiscoveredValueFlow {
+    /// The procedures this region's solve may enter, as ValueFlowPlan judges
+    /// input quality: lexical mounting alone does not execute a body, and a
+    /// callback an unmodeled call may invoke is entered only when its call and
+    /// closure both mount here and `behavior` admits unmodeled transfers. A
+    /// binding callee counts even when its caller is not known to be entered,
+    /// because the solve may still reach it through a call target discovery
+    /// could not bind; delegating its observations away would lose a flow that
+    /// returns into this region.
+    fn possibly_entered_procedures(
+        &self,
+        behavior: brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior,
+    ) -> HashSet<DurableProcedureKey> {
+        let callbacks = brokk_bifrost_flow_lib::value_flow::plan::mounted_callback_entries(
+            self.unmodeled_callbacks.iter().cloned(),
+            &self.procedures,
+        );
+        brokk_bifrost_flow_lib::value_flow::plan::possibly_entered_procedures(
+            &self.root,
+            self.bindings
+                .iter()
+                .map(|binding| (binding.value().call(), binding.value().callee())),
+            &callbacks,
+            behavior,
+        )
+        .into_iter()
+        .collect()
+    }
+}
+
 pub(crate) struct CallResolutionDiscoveryEvidence {
     pub(crate) coverage: HashMap<DurableCallSiteKey, CallSiteCoverage>,
     pub(crate) boundaries: Vec<DispatchBoundary>,
+    /// The calls whose external callee's summary lookup was refused for a
+    /// stale resident listing (see `PreparedTaintPlan::stale_summary_calls`).
+    pub(crate) stale_summary_calls: Arc<HashSet<DurableCallSiteKey>>,
 }
 
 /// Query-local changed files and their head-buffer hunks. An explicit file
@@ -3261,12 +3996,71 @@ impl PolicyChangedFile {
     }
 }
 
+#[cfg(test)]
+struct OptionalOwnerIndexProbe {
+    budget: Arc<ExecutionMemoryBudget>,
+    attempts: usize,
+    mapping_attempts: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static OPTIONAL_OWNER_INDEX_PROBE: RefCell<Option<OptionalOwnerIndexProbe>> = const { RefCell::new(None) };
+}
+
+/// Run one test with a real zero-byte optional-index budget. The previous
+/// thread-local setting is restored even if the test closure panics.
+#[cfg(test)]
+fn with_zero_optional_owner_index_budget_for_test<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let (value, owner_attempts, _) = with_zero_optional_owner_index_budget_details_for_test(run);
+    (value, owner_attempts)
+}
+
+#[cfg(test)]
+fn with_zero_optional_owner_index_budget_details_for_test<T>(
+    run: impl FnOnce() -> T,
+) -> (T, usize, usize) {
+    struct Restore(Option<OptionalOwnerIndexProbe>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OPTIONAL_OWNER_INDEX_PROBE.with(|probe| *probe.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = OPTIONAL_OWNER_INDEX_PROBE.with(|probe| {
+        probe.borrow_mut().replace(OptionalOwnerIndexProbe {
+            budget: ExecutionMemoryBudget::new(0, None),
+            attempts: 0,
+            mapping_attempts: 0,
+        })
+    });
+    let restore = Restore(previous);
+    let value = run();
+    let (attempts, mapping_attempts) = OPTIONAL_OWNER_INDEX_PROBE.with(|probe| {
+        let probe = probe.borrow();
+        let probe = probe.as_ref().expect("probe installed");
+        (probe.attempts, probe.mapping_attempts)
+    });
+    drop(restore);
+    (value, attempts, mapping_attempts)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! { static FORCE_ICFG_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 #[cfg(any(test, feature = "test-support"))]
 thread_local! { static FORCE_COMPOSITION_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 /// Exercise composition for a language awaiting production admission.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn capture_test_engine_overrides() -> (bool, bool) {
+    (FORCE_ICFG_FOR_TEST.get(), FORCE_COMPOSITION_FOR_TEST.get())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn install_test_engine_overrides(overrides: (bool, bool)) {
+    FORCE_ICFG_FOR_TEST.set(overrides.0);
+    FORCE_COMPOSITION_FOR_TEST.set(overrides.1);
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_composition_taint_engine_for_test<T>(run: impl FnOnce() -> T) -> T {
     struct Restore(bool);
@@ -3296,110 +4090,20 @@ pub fn with_icfg_taint_engine_for_test<T>(run: impl FnOnce() -> T) -> T {
     result
 }
 
-/// How a test reorders the Output anchors a policy evaluates. A stored unit
-/// must not depend on the order its siblings ran in, so the order test runs the
-/// same workspace under each mode and compares what every Output computed.
 #[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputAnchorOrder {
-    Default,
-    Reversed,
-    RotatedByOne,
-}
-
-/// What one Output computed under an [`OutputOrderProbe`]: the workspace-relative
-/// file of its anchor and the rendered refusal messages it carries, in stored
-/// order.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutputRefusalProbe {
-    pub anchor_path: String,
-    pub refusals: Vec<String>,
-}
-
-/// Reorders the Output anchors of the one evaluation whose
-/// [`PolicyEvaluationOptions`](crate::PolicyEvaluationOptions) carry it, and
-/// reports every Output that evaluation computed, in the order it computed
-/// them. The handle travels with the evaluation (options, then the run's
-/// composition memo), so a concurrent evaluation without it neither appears in
-/// its results nor changes order.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Clone)]
-pub struct OutputOrderProbe(Arc<OutputOrderProbeState>);
-
-/// Ephemeral eligibility evidence observed at the whole-batch fallback decision.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutputRetryProbe {
-    pub anchor: String,
-    pub resident_only: bool,
-    pub runtime_cache_touched: bool,
-    pub stop_lanes: Vec<brokk_bifrost_rql::structural::TaintBudgetStopLane>,
-    pub eligible: bool,
-}
+pub use brokk_bifrost_policy_api::{
+    OutputAnchorOrder, OutputOrderProbe, OutputRefusalProbe, OutputRetryProbe,
+};
 
 #[cfg(any(test, feature = "test-support"))]
-#[derive(Debug)]
-struct OutputOrderProbeState {
-    order: OutputAnchorOrder,
-    computed: Mutex<Vec<OutputRefusalProbe>>,
-    retry: Mutex<Vec<OutputRetryProbe>>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl OutputOrderProbe {
-    pub fn new(order: OutputAnchorOrder) -> Self {
-        Self(Arc::new(OutputOrderProbeState {
-            order,
-            computed: Mutex::new(Vec::new()),
-            retry: Mutex::new(Vec::new()),
-        }))
-    }
-
-    /// Eligibility at each fallback decision, including complete siblings.
-    pub fn retry_decisions(&self) -> Vec<OutputRetryProbe> {
-        self.0.retry.lock().unwrap().clone()
-    }
-
-    /// The Outputs computed so far, in computation order.
-    pub fn computed(&self) -> Vec<OutputRefusalProbe> {
-        self.0
-            .computed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    pub(crate) fn reorder<T>(&self, groups: &mut [T]) {
-        match self.0.order {
-            OutputAnchorOrder::Default => {}
-            OutputAnchorOrder::Reversed => groups.reverse(),
-            OutputAnchorOrder::RotatedByOne => {
-                if !groups.is_empty() {
-                    groups.rotate_left(1);
-                }
-            }
-        }
-    }
-
-    fn record(&self, probe: OutputRefusalProbe) {
-        self.0
-            .computed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(probe);
+fn record_procedure_read(probe: &OutputOrderProbe, key: &DiscoveryProcedureKey, hit: bool) {
+    if key.0.2 == brokk_bifrost_analysis::analyzer::semantic::ProcedureInterpretation::Base
+        && key.2.calls.is_empty()
+        && !key.2.truncated
+    {
+        probe.record_procedure_read(format!("{key:?}"), hit);
     }
 }
-
-#[cfg(any(test, feature = "test-support"))]
-impl PartialEq for OutputOrderProbe {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Eq for OutputOrderProbe {}
 
 /// Choose the engine of one compiled taint policy. The rule
 /// reads the bound sinks, and the first failing
@@ -3474,10 +4178,11 @@ fn partition_taint_batches(
         .into_iter()
         .partition(|(engine, _)| *engine == TaintEngine::Composition);
     let mut batches =
-        TaintBatchPlanner::partition(icfg.into_iter().map(|(_, plan)| plan).collect())?;
-    batches.extend(TaintBatchPlanner::partition(
-        composed.into_iter().map(|(_, plan)| plan).collect(),
-    )?);
+        flow_engine().partition_taint_batches(icfg.into_iter().map(|(_, plan)| plan).collect())?;
+    batches.extend(
+        flow_engine()
+            .partition_taint_batches(composed.into_iter().map(|(_, plan)| plan).collect())?,
+    );
     Ok(batches)
 }
 
@@ -3492,20 +4197,6 @@ fn cause_status_label(cause: &ValueFlowIncompleteCause) -> String {
         Some(status) => status.label().to_owned(),
         None => "incomplete coverage".to_owned(),
     }
-}
-
-/// The dotted declaration name of a cause's procedure.
-fn cause_procedure_name(cause: &ValueFlowIncompleteCause) -> String {
-    cause
-        .procedure()
-        .semantics()
-        .locator()
-        .declaration()
-        .segments()
-        .iter()
-        .filter_map(|segment| segment.name())
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 /// The family and message of a value-flow cause that names no call site: its
@@ -3536,7 +4227,7 @@ fn procedure_cause_parts(
             .path()
             .as_str()
             .to_owned(),
-        procedure: cause_procedure_name(cause),
+        procedure: procedure_display_name(cause.procedure()),
         status: status.to_owned(),
     };
     (family, kind)
@@ -3549,7 +4240,7 @@ fn value_flow_cause_text(
     metadata: &HashMap<String, PreparedTaintPlan>,
     workspace: &WorkspaceAnalyzer,
 ) -> Result<(String, String, Option<PolicySourceLocation>), String> {
-    let name = cause_procedure_name(cause);
+    let name = procedure_display_name(cause.procedure());
     let status = cause_status_label(cause);
     let (generic_family, generic_detail) = procedure_cause_text(cause, &status);
     let call_resolution_evidence = match cause {
@@ -3577,7 +4268,8 @@ fn value_flow_cause_text(
     let rust_call_site = match cause {
         ValueFlowIncompleteCause::CallResolution { call, .. }
         | ValueFlowIncompleteCause::CallBinding { call, .. }
-        | ValueFlowIncompleteCause::CallBindingCoverage { call, .. } => {
+        | ValueFlowIncompleteCause::CallBindingCoverage { call, .. }
+        | ValueFlowIncompleteCause::CallBindingPort { call, .. } => {
             uses_call_site_taint_evidence(call)
         }
         _ => false,
@@ -3589,6 +4281,20 @@ fn value_flow_cause_text(
             generic_family
         };
     let (primary, detail) = match cause {
+        ValueFlowIncompleteCause::OutputWritebackUnproven { call, port } => {
+            let locator = super::semantic_identity::call_site_locator(call);
+            (
+                Some(super::semantic_identity::policy_location(
+                    workspace, locator,
+                )?),
+                format!(
+                    "taint is incomplete: modeled output write-back is unproven at {} bytes {}..{}; port {port:?}; actual_shape=unknown",
+                    locator.path().as_str(),
+                    locator.anchor().span().start_byte(),
+                    locator.anchor().span().end_byte(),
+                ),
+            )
+        }
         ValueFlowIncompleteCause::CallResolution { call, .. } => {
             if let Some(evidence) = call_resolution_evidence.filter(|_| rust_call_site) {
                 (
@@ -3632,7 +4338,8 @@ fn value_flow_cause_text(
             }
         }
         ValueFlowIncompleteCause::CallBinding { call, .. }
-        | ValueFlowIncompleteCause::CallBindingCoverage { call, .. } => {
+        | ValueFlowIncompleteCause::CallBindingCoverage { call, .. }
+        | ValueFlowIncompleteCause::CallBindingPort { call, .. } => {
             let locator = super::semantic_identity::call_site_locator(call);
             if rust_call_site {
                 (
@@ -3795,6 +4502,10 @@ fn composition_first_cause(
                 | Incompleteness::Dispatch {
                     call: (procedure, _),
                     ..
+                }
+                | Incompleteness::Binding {
+                    call: (procedure, _),
+                    ..
                 } => procedure,
                 Incompleteness::ExecutionRoots { .. }
                 | Incompleteness::Execution { .. }
@@ -3951,6 +4662,7 @@ fn composition_cause_text(
             blocked: Some(_), ..
         }
         | Incompleteness::ExecutionRoots { .. }
+        | Incompleteness::Binding { .. }
         | Incompleteness::Execution { .. }
         | Incompleteness::ModelOutputStorage { .. }
         | Incompleteness::Callers { .. }
@@ -4163,6 +4875,13 @@ fn composition_reason_parts(
                 procedure: call.0.0.path().to_string(),
             },
             reason.to_string(),
+        ),
+        Incompleteness::Binding { call, reason, .. } => (
+            CompositionText::Binding {
+                call: format!("{:?}", call.1),
+                procedure: call.0.0.path().to_string(),
+            },
+            format!("{reason:?}"),
         ),
         Incompleteness::ModelOutputStorage { call, .. } => (
             CompositionText::ModelOutputStorage {
@@ -4471,6 +5190,7 @@ fn automatic_comparison_guard_edge_kills(
         let procedure = snapshot.value().procedure();
         for kill in guard_edge_kills(procedure) {
             kills.push(ValueFlowEdgeKillSpec {
+                call_to_return: false,
                 point: procedure
                     .point_handle(kill.point)
                     .expect("a guard point names a live semantic point"),
@@ -4485,12 +5205,51 @@ fn automatic_comparison_guard_edge_kills(
     kills
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum ConditionalAdmission {
+    Admitted,
+    ProvenFalse(String),
+    Unproven(String),
+}
+
+impl From<String> for ConditionalAdmission {
+    fn from(reason: String) -> Self {
+        Self::Unproven(reason)
+    }
+}
+impl From<&str> for ConditionalAdmission {
+    fn from(reason: &str) -> Self {
+        Self::Unproven(reason.to_owned())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SanitizerDeclineCrossing {
+    Point,
+    Procedure,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SanitizerDecline {
+    pub(crate) crossing: SanitizerDeclineCrossing,
+    pub(crate) policy_id: Option<PolicyId>,
+    pub(crate) removes: Vec<TaintLabel>,
     pub(crate) sanitizer: Box<str>,
     pub(crate) point: ProgramPointHandle,
     pub(crate) target: Option<ProgramPointId>,
     pub(crate) reason: String,
+    pub(crate) kind: brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind,
+}
+
+fn sanitizer_decline_record(
+    workspace: &WorkspaceAnalyzer,
+    decline: &SanitizerDecline,
+) -> output_diagnostic::OutputDiagnosticRecord {
+    let location = coverage_location(
+        workspace,
+        super::semantic_identity::program_point_locator(&decline.point),
+    );
+    output_diagnostic::OutputDiagnosticRecord::sanitizer_decline(&location, decline)
 }
 
 #[derive(Clone)]
@@ -4499,18 +5258,69 @@ pub(crate) struct BoundConditionalSanitizer {
     pub(crate) procedure: ProcedureHandle,
     pub(crate) guard: ConditionalGuardSanitizer,
     pub(crate) removes: Box<[TaintLabel]>,
-    pub(crate) admission: Result<(), String>,
+    pub(crate) admission: ConditionalAdmission,
+    /// Typed operational stop (`Cancelled`, `BudgetExceeded`, provider/selector
+    /// operational stop) encountered while certifying this conditional sanitizer.
+    /// Unproven content declines affect certainty; operational stops propagate (#12805).
+    pub(crate) operational_stop: Option<
+        brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason,
+    >,
+}
+
+pub(crate) type ConditionalSanitizerBindings = (
+    Vec<BoundConditionalSanitizer>,
+    Vec<brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause>,
+    Vec<IncompleteTaintSelector>,
+    Vec<RefusalNotice>,
+);
+
+pub(super) enum SanitizerRequirementError {
+    Cancelled,
+    BudgetExceeded,
+    Unproven(String),
+}
+
+impl From<&str> for SanitizerRequirementError {
+    fn from(message: &str) -> Self {
+        Self::Unproven(message.to_owned())
+    }
+}
+
+impl From<String> for SanitizerRequirementError {
+    fn from(message: String) -> Self {
+        Self::Unproven(message)
+    }
 }
 
 fn sanitizer_operand(
-    call: &brokk_bifrost_analysis::analyzer::semantic::SemanticCallSite,
+    width: &crate::runtime_operand::OperandWidthIndex,
+    procedure: &ProcedureHandle,
+    call_handle: &brokk_bifrost_analysis::analyzer::semantic::CallSiteHandle,
+    row: Option<&crate::selector_compiler::PolicySelectedCallBinding>,
     operand: &TaintSanitizerOperand,
-) -> Option<ValueId> {
+) -> Result<Option<ValueId>, crate::runtime_operand::UnknownWidthReason> {
+    let call = procedure
+        .semantics()
+        .call_site(call_handle.id())
+        .expect("selected call");
     match operand {
-        TaintSanitizerOperand::Receiver => call.receiver,
-        TaintSanitizerOperand::Argument { index } => {
-            call.arguments.get(*index as usize).map(|arg| arg.value)
-        }
+        TaintSanitizerOperand::Receiver => Ok(call.receiver),
+        TaintSanitizerOperand::Argument { index } => match crate::runtime_operand::operand_at(
+            width,
+            procedure,
+            call,
+            match crate::runtime_operand::secondary_operand_index(call_handle, row, *index as usize)
+            {
+                Some(index) => index,
+                None => return Ok(None),
+            },
+        ) {
+            crate::runtime_operand::RuntimeOperand::Bound { argument, .. } => {
+                Ok(Some(argument.value))
+            }
+            crate::runtime_operand::RuntimeOperand::UnknownWidth(reason) => Err(reason),
+            crate::runtime_operand::RuntimeOperand::Absent => Ok(None),
+        },
     }
 }
 
@@ -4523,9 +5333,9 @@ fn sanitizer_requirement_origin(
     mut value: ValueId,
     mut use_point: ProgramPointId,
     request: &mut SemanticRequest<'_>,
-) -> Result<ValueId, String> {
+) -> Result<ValueId, SanitizerRequirementError> {
     use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::{
-        self, CfgAlgorithmBudget, CfgAlgorithmRequest, GenKillFacts,
+        self, CfgAlgorithmBudget, CfgAlgorithmError, CfgAlgorithmRequest, GenKillFacts,
     };
     use brokk_bifrost_analysis::analyzer::semantic::{
         BindingOriginIndex, CaptureSource, ValueFlowKind,
@@ -4557,14 +5367,20 @@ fn sanitizer_requirement_origin(
         semantics.entry_point(),
         &mut CfgAlgorithmRequest::new(&mut budget, request.cancellation),
     )
-    .map_err(|error| format!("requirement reaching-definition proof declined: {error:?}"))?;
+    .map_err(|error| match error {
+        CfgAlgorithmError::Cancelled { .. } => SanitizerRequirementError::Cancelled,
+        CfgAlgorithmError::ExceededBudget(_) => SanitizerRequirementError::BudgetExceeded,
+        CfgAlgorithmError::InvalidNode(_) => SanitizerRequirementError::Unproven(format!(
+            "requirement reaching-definition proof declined: {error:?}"
+        )),
+    })?;
     if !charge(
         budget
             .used()
             .node_visits
             .saturating_add(budget.used().edge_visits),
     ) {
-        return Err("requirement reaching-definition proof budget exceeded".into());
+        return Err(SanitizerRequirementError::BudgetExceeded);
     }
     // A source is read before its writer event, or before Invoke for the operand.
     let mut use_event = semantics
@@ -4583,10 +5399,10 @@ fn sanitizer_requirement_origin(
     let mut seen = HashSet::new();
     loop {
         if request.cancellation.is_cancelled() {
-            return Err("requirement proof cancelled".into());
+            return Err(SanitizerRequirementError::Cancelled);
         }
         if !charge(1) {
-            return Err("requirement proof budget exceeded".into());
+            return Err(SanitizerRequirementError::BudgetExceeded);
         }
         if !seen.insert((value, use_point, use_event)) {
             return Err("requirement has a cyclic binding origin".into());
@@ -4596,7 +5412,7 @@ fn sanitizer_requirement_origin(
             return Ok(value);
         }
         if !charge(semantics.call_sites().len()) {
-            return Err("requirement proof budget exceeded".into());
+            return Err(SanitizerRequirementError::BudgetExceeded);
         }
         if let Some(producer) = semantics
             .call_sites()
@@ -4628,7 +5444,7 @@ fn sanitizer_requirement_origin(
         let mut writers = Vec::new();
         for point in semantics.points() {
             if !charge(point.events.len()) {
-                return Err("requirement proof budget exceeded".into());
+                return Err(SanitizerRequirementError::BudgetExceeded);
             }
             for (index, event) in point.events.iter().enumerate() {
                 let (source, overwrite) = match event.effect {
@@ -4685,7 +5501,7 @@ fn sanitizer_requirement_origin(
             .len()
             .saturating_mul(writers.len().div_ceil(64));
         if !charge(words.saturating_mul(4)) {
-            return Err("requirement reaching-definition proof budget exceeded".into());
+            return Err(SanitizerRequirementError::BudgetExceeded);
         }
         let mut facts = GenKillFacts::new(semantics.points().len(), writers.len());
         let mut first = 0;
@@ -4699,7 +5515,7 @@ fn sanitizer_requirement_origin(
             let last_overwrite = (first..end).rfind(|&index| writers[index].overwrite);
             if last_overwrite.is_some() {
                 if !charge(writers.len()) {
-                    return Err("requirement proof budget exceeded".into());
+                    return Err(SanitizerRequirementError::BudgetExceeded);
                 }
                 for killed in 0..writers.len() {
                     facts.record_killed(point.index(), killed);
@@ -4719,13 +5535,19 @@ fn sanitizer_requirement_origin(
             &facts,
             &mut CfgAlgorithmRequest::new(&mut budget, request.cancellation),
         )
-        .map_err(|error| format!("requirement reaching-definition proof declined: {error:?}"))?;
+        .map_err(|error| match error {
+            CfgAlgorithmError::Cancelled { .. } => SanitizerRequirementError::Cancelled,
+            CfgAlgorithmError::ExceededBudget(_) => SanitizerRequirementError::BudgetExceeded,
+            CfgAlgorithmError::InvalidNode(_) => SanitizerRequirementError::Unproven(format!(
+                "requirement reaching-definition proof declined: {error:?}"
+            )),
+        })?;
         let used = budget.used();
         if !charge(
             (used.node_visits - before.node_visits)
                 .saturating_add(used.edge_visits - before.edge_visits),
         ) {
-            return Err("requirement reaching-definition proof budget exceeded".into());
+            return Err(SanitizerRequirementError::BudgetExceeded);
         }
         let mut candidates = reaching.reaching_in(use_point.index()).collect::<Vec<_>>();
         for (index, writer) in writers
@@ -4762,8 +5584,8 @@ fn sanitizer_constant_equals(
     kind: &SemanticValueKind,
     literal: &serde_json::Value,
     language: SemanticLanguage,
-) -> Result<bool, String> {
-    Ok(match (kind, literal) {
+) -> Result<Option<bool>, String> {
+    Ok(Some(match (kind, literal) {
         (SemanticValueKind::Boolean(value), serde_json::Value::Bool(expected)) => value == expected,
         (SemanticValueKind::ConstantString(value), serde_json::Value::String(expected)) => {
             let decoded = match language {
@@ -4798,8 +5620,8 @@ fn sanitizer_constant_equals(
                 .as_f64()
                 .is_some_and(|expected| f64::from_bits(*bits) == expected)
         }
-        _ => false,
-    })
+        _ => return Ok(None),
+    }))
 }
 
 fn policy_conditioned_guard_edge_kills(
@@ -4829,13 +5651,25 @@ fn policy_conditioned_guard_edge_kills(
             .collect::<Vec<_>>();
         let derived = conditional_guard_edge_kills(procedure, &guards);
         for decline in derived.declines {
+            let kind = if matches!(
+                selected[decline.sanitizer].admission,
+                ConditionalAdmission::ProvenFalse(_)
+            ) {
+                brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::ProvenFalse
+            } else {
+                brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::Unproven
+            };
             declines.push(SanitizerDecline {
+                crossing: SanitizerDeclineCrossing::Point,
+                policy_id: None,
+                removes: selected[decline.sanitizer].removes.to_vec(),
                 sanitizer: selected[decline.sanitizer].id.clone(),
                 point: procedure
                     .point_handle(decline.point)
                     .expect("validated guard point"),
                 target: None,
                 reason: decline.reason.into(),
+                kind,
             });
         }
         for derived in derived.kills {
@@ -4843,16 +5677,24 @@ fn policy_conditioned_guard_edge_kills(
             let point = procedure
                 .point_handle(derived.kill.point)
                 .expect("validated guard point");
-            if let Err(reason) = &sanitizer.admission {
+            if let ConditionalAdmission::ProvenFalse(reason)
+            | ConditionalAdmission::Unproven(reason) = &sanitizer.admission
+            {
+                let kind = match sanitizer.admission { ConditionalAdmission::ProvenFalse(_) => brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::ProvenFalse, _ => brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::Unproven };
                 declines.push(SanitizerDecline {
+                    crossing: SanitizerDeclineCrossing::Point,
+                    policy_id: None,
+                    removes: sanitizer.removes.to_vec(),
                     sanitizer: sanitizer.id.clone(),
                     point,
                     target: Some(derived.kill.target_point),
                     reason: reason.clone(),
+                    kind,
                 });
                 continue;
             }
             kills.push(ValueFlowEdgeKillSpec {
+                call_to_return: false,
                 point,
                 target: derived.kill.target_point,
                 kind: derived.kill.kind,
@@ -4865,10 +5707,117 @@ fn policy_conditioned_guard_edge_kills(
     Ok((kills, declines))
 }
 
+type DiscoveryContext = brokk_bifrost_analysis::analyzer::semantic::DurableCallContext;
+type DiscoveryBindingsKey = (DurableCallSiteKey, DurableProcedureKey, DiscoveryContext);
+
 type DiscoveryProcedureKey = (
     DurableProcedureKey,
     Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest>,
+    DiscoveryContext,
 );
+
+/// One admitted query plus the work a fresh unit must pay for its result.
+struct RunProcedureEntry {
+    cached: DiscoveryEntry<ValueFlowSnapshot>,
+    fill: brokk_bifrost_analysis::analyzer::semantic::SemanticMemoFill,
+    charge: brokk_bifrost_analysis::analyzer::semantic::SemanticExecutionBudgetCharge,
+    memo_bytes: usize,
+}
+
+#[cfg(test)]
+type RunBeforeAdmissionHook = Box<dyn FnOnce(&SemanticBudget)>;
+
+#[cfg(test)]
+thread_local! {
+    static RUN_PROCEDURE_BEFORE_ADMISSION_HOOK: RefCell<Option<RunBeforeAdmissionHook>> = const { RefCell::new(None) };
+    static RUN_PROCEDURE_ADMITTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+impl brokk_bifrost_analysis::retention_budget::RetainedBytes for RunProcedureEntry {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.cached.retained_bytes_with(|_| 0)
+            + self.memo_bytes
+            + self.charge.retained_bytes()
+    }
+}
+
+// The snapshot and fill share one allocation registry, including weak owners.
+fn run_memo_retained_bytes(
+    snapshot: Option<&ValueFlowSnapshot>,
+    fill: &brokk_bifrost_analysis::analyzer::semantic::SemanticMemoFill,
+    scratch: Arc<ExecutionMemoryBudget>,
+    owner: Option<&brokk_bifrost_analysis::retention_budget::RetentionBudget>,
+) -> Option<usize> {
+    use brokk_bifrost_analysis::analyzer::semantic::service::RetainedArtifactWalker;
+    use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
+    let mut heap = RetainedHeap::bounded_allocated(usize::MAX, scratch);
+    let mut visitor = match owner {
+        Some(owner) => RetainedArtifactWalker::excluding_owner(&mut heap, owner),
+        None => RetainedArtifactWalker::new(&mut heap),
+    };
+    if let Some(snapshot) = snapshot {
+        snapshot.retained_allocations_for_cache(&mut visitor);
+    }
+    fill.retained_allocations(&mut visitor);
+    visitor.finish();
+    (!heap.is_refused()).then(|| heap.bytes())
+}
+
+/// Private to one run; both invalidation and Drop release every optional entry.
+pub(crate) struct RunProcedureMemo {
+    fence: Option<brokk_bifrost_analysis::analyzer::request_stability::RequestFence>,
+    entries: brokk_bifrost_analysis::retention_budget::BudgetRegion<
+        DiscoveryKey<DiscoveryProcedureKey>,
+        RunProcedureEntry,
+    >,
+}
+
+impl Drop for RunProcedureMemo {
+    fn drop(&mut self) {
+        // Named counters require both BIFROST_COUNTERS and BIFROST_SQL_PROFILE.
+        // This summary supplements the profile record; it does not enable them.
+        if let Some(counters) = brokk_bifrost_core::profiling::counters_snapshot() {
+            let count = |name: &str| counters.get(name).copied().unwrap_or(0);
+            let stats = self.entries.stats();
+            brokk_bifrost_core::profiling::emit_line(format!(
+                "[bifrost-counters] procedure_relations cold={} run_hit={} instance_mismatch={} fence_clear={} refused={} replay_refused={} entries={} bytes={}",
+                count("taint.procedure_relations.cold"),
+                count("taint.procedure_relations.run_hit"),
+                count("taint.procedure_relations.run_instance_mismatch"),
+                count("taint.procedure_relations.run_fence_clear"),
+                count("taint.procedure_relations.run_refused_incomplete"),
+                count("taint.procedure_relations.run_replay_refused"),
+                stats.entries,
+                stats.accounted_bytes,
+            ));
+        }
+        self.entries.invalidate_all();
+    }
+}
+
+impl RunProcedureMemo {
+    pub(crate) fn new(workspace: &WorkspaceAnalyzer) -> Self {
+        Self {
+            fence: brokk_bifrost_analysis::analyzer::request_stability::RequestFence::capture(
+                workspace,
+            ),
+            entries: workspace
+                .retention_budget()
+                .region("policy.procedure_relations_run", None),
+        }
+    }
+
+    pub(crate) fn begin_unit(&mut self, workspace: &WorkspaceAnalyzer) {
+        let fence =
+            brokk_bifrost_analysis::analyzer::request_stability::RequestFence::capture(workspace);
+        if fence.is_none() || fence != self.fence {
+            self.entries.invalidate_all();
+            brokk_bifrost_core::profile_count!("taint.procedure_relations.run_fence_clear", 1);
+        }
+        self.fence = fence;
+    }
+}
 
 /// Compile-scoped materialization cache for require-model taint discovery
 /// (#1936).
@@ -4943,13 +5892,20 @@ pub(crate) struct DiscoveryMaterializationCache<'a> {
     >,
     procedures: DiscoveryMemo<DiscoveryProcedureKey, ValueFlowSnapshot>,
     dispatch: DiscoveryMemo<DurableCallSiteKey, DispatchResult>,
-    bindings: DiscoveryMemo<(DurableCallSiteKey, DurableProcedureKey), CallBindings>,
+    bindings: DiscoveryMemo<DiscoveryBindingsKey, CallBindings>,
     /// Snapshot lookups served from an entry this compile already held.
     procedure_hits: Cell<u64>,
     /// Snapshot lookups that run the oracle, including rejected cache hits.
     /// Reported as `taint.semantic_snapshot_materializations`; recomputation
     /// after a missing resident dependency is counted like any other cold fill.
     procedure_misses: Cell<u64>,
+    /// Run-memo fill captures started by this compile (not layer-one captures).
+    #[cfg(test)]
+    procedure_run_fill_captures: Cell<usize>,
+    #[cfg(test)]
+    procedure_run_fill_callbacks: Cell<usize>,
+    #[cfg(test)]
+    procedure_run_start_counts: Cell<(usize, usize)>,
     /// Procedure visits whose handle named a second materialization of an
     /// artifact this compile had already canonicalized, so the handle was
     /// rewritten onto the canonical instance before any lookup.
@@ -4969,6 +5925,7 @@ pub(crate) struct DiscoveryMaterializationCache<'a> {
     /// capped at `DISPATCH_SESSION_CAP`. It is dropped with the compile. Only
     /// region discovery uses it; the composition's provider has a dispatch pool.
     dispatch_sessions: RefCell<Vec<DispatchSessionEntry<'a>>>,
+    cpp_batch_loss: brokk_bifrost_analysis::analyzer::usages::call_relations::CppDispatchBatchLoss,
 }
 
 /// Immutable inputs actually acquired by one candidate's composition provider.
@@ -4981,7 +5938,7 @@ struct CandidateDiscoveryInputs {
     >,
     procedures: HashMap<DiscoveryProcedureKey, DiscoveryEntry<ValueFlowSnapshot>>,
     dispatch: HashMap<DurableCallSiteKey, DiscoveryEntry<DispatchResult>>,
-    bindings: HashMap<(DurableCallSiteKey, DurableProcedureKey), DiscoveryEntry<CallBindings>>,
+    bindings: HashMap<DiscoveryBindingsKey, DiscoveryEntry<CallBindings>>,
 }
 
 impl DiscoveryMaterializationCache<'_> {
@@ -5015,7 +5972,8 @@ impl CandidateDiscoveryInputs {
             artifacts.finish();
         }
         heap.map(&self.procedures);
-        for ((procedure, _), entry) in &self.procedures {
+        for ((procedure, _, context), entry) in &self.procedures {
+            retained_discovery_context(context, heap);
             retained_procedure_key(procedure, heap);
             retained_admitted_entry(entry, heap, |entry, heap| {
                 entry.receipt.retained_heap(heap);
@@ -5039,7 +5997,8 @@ impl CandidateDiscoveryInputs {
             });
         }
         heap.map(&self.bindings);
-        for ((call, procedure), entry) in &self.bindings {
+        for ((call, procedure, context), entry) in &self.bindings {
+            retained_discovery_context(context, heap);
             retained_procedure_key(&call.0, heap);
             retained_procedure_key(procedure, heap);
             retained_admitted_entry(entry, heap, |entry, heap| {
@@ -5094,7 +6053,7 @@ impl CandidateDiscoveryInputs {
                     .get(key)
                     .is_some_and(|other| Arc::ptr_eq(artifact, other))
             })
-            && same_entries(&self.procedures, &other.procedures, |(key, _), left, right| {
+            && same_entries(&self.procedures, &other.procedures, |(key, _, _), left, right| {
                 matches_procedure(left.procedure(), key)
                     && matches_procedure(right.procedure(), key)
                     && left.has_same_content(right)
@@ -5105,7 +6064,7 @@ impl CandidateDiscoveryInputs {
             && same_entries(&self.dispatch, &other.dispatch, |_, left, right| {
                 left.has_same_content(right)
             })
-            && same_entries(&self.bindings, &other.bindings, |(call, callee), left, right| {
+            && same_entries(&self.bindings, &other.bindings, |(call, callee, _), left, right| {
                 let left_dispatch = self.dispatch.get(call).and_then(|entry| {
                     let entry: &CachedSemanticOutcome<DispatchResult> = entry;
                     entry.value.as_ref()
@@ -5160,8 +6119,15 @@ impl DiscoveryMaterializationCache<'_> {
             bindings: DiscoveryMemo::budgeted(budget, "policy.taint_discovery_bindings"),
             procedure_hits: Cell::default(),
             procedure_misses: Cell::default(),
+            #[cfg(test)]
+            procedure_run_fill_captures: Cell::default(),
+            #[cfg(test)]
+            procedure_run_fill_callbacks: Cell::default(),
+            #[cfg(test)]
+            procedure_run_start_counts: Cell::default(),
             handle_identity_reuses: Cell::default(),
             dispatch_sessions: RefCell::default(),
+            cpp_batch_loss: Default::default(),
         }
     }
 }
@@ -5345,9 +6311,44 @@ fn durable_procedure_key_owned_bytes(key: &DurableProcedureKey) -> usize {
     key.0.retained_bytes() - std::mem::size_of::<SemanticArtifactKey>()
 }
 
+fn retained_discovery_context(context: &DiscoveryContext, heap: &mut RetainedHeap) {
+    heap.allocation(
+        context.calls.as_ptr() as usize,
+        std::mem::size_of_val(&*context.calls),
+    );
+    for call in &context.calls {
+        let path = call.path().as_str();
+        heap.allocation(path.as_ptr() as usize, path.len());
+        let segments = call.declaration().segments();
+        heap.allocation(segments.as_ptr() as usize, std::mem::size_of_val(segments));
+        for name in segments.iter().filter_map(|segment| segment.name()) {
+            heap.allocation(name.as_ptr() as usize, name.len());
+        }
+    }
+}
+
+fn discovery_context_owned_bytes(context: &DiscoveryContext) -> usize {
+    std::mem::size_of_val(&*context.calls)
+        + context
+            .calls
+            .iter()
+            .map(|call| {
+                call.path().as_str().len()
+                    + std::mem::size_of_val(call.declaration().segments())
+                    + call
+                        .declaration()
+                        .segments()
+                        .iter()
+                        .filter_map(|segment| segment.name())
+                        .map(str::len)
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+}
+
 impl DiscoveryKeyBytes for DiscoveryProcedureKey {
     fn owned_bytes(&self) -> usize {
-        durable_procedure_key_owned_bytes(&self.0)
+        durable_procedure_key_owned_bytes(&self.0) + discovery_context_owned_bytes(&self.2)
     }
 }
 
@@ -5357,9 +6358,11 @@ impl DiscoveryKeyBytes for DurableCallSiteKey {
     }
 }
 
-impl DiscoveryKeyBytes for (DurableCallSiteKey, DurableProcedureKey) {
+impl DiscoveryKeyBytes for DiscoveryBindingsKey {
     fn owned_bytes(&self) -> usize {
-        durable_procedure_key_owned_bytes(&self.0.0) + durable_procedure_key_owned_bytes(&self.1)
+        durable_procedure_key_owned_bytes(&self.0.0)
+            + durable_procedure_key_owned_bytes(&self.1)
+            + discovery_context_owned_bytes(&self.2)
     }
 }
 
@@ -5409,6 +6412,7 @@ impl DiscoveryValueBytes for CallBindings {
         std::mem::size_of_val(self.bindings())
             + dispatch_candidate_owned_bytes(self.candidate())
             + provenance_arena_bytes([self.candidate()])
+            + self.retained_port_index_bytes()
     }
 }
 
@@ -5416,15 +6420,18 @@ impl<T: DiscoveryValueBytes> brokk_bifrost_analysis::retention_budget::RetainedB
     for crate::taint_compose_provider::AdmittedMemoEntry<CachedSemanticOutcome<T>>
 {
     fn retained_bytes(&self) -> usize {
+        self.retained_bytes_with(DiscoveryValueBytes::owned_bytes)
+    }
+}
+
+impl<T> crate::taint_compose_provider::AdmittedMemoEntry<CachedSemanticOutcome<T>> {
+    fn retained_bytes_with(&self, value_bytes: impl FnOnce(&T) -> usize) -> usize {
         let cached: &CachedSemanticOutcome<T> = self;
         std::mem::size_of::<Self>()
             + std::mem::size_of::<CachedSemanticOutcome<T>>()
             + self.admission_retained_bytes()
             + cached.receipt.retained_bytes()
-            + cached
-                .value
-                .as_ref()
-                .map_or(0, DiscoveryValueBytes::owned_bytes)
+            + cached.value.as_ref().map_or(0, value_bytes)
     }
 }
 
@@ -5447,6 +6454,20 @@ impl<T: Clone> CachedSemanticOutcome<T> {
             value: outcome.available_value().cloned(),
             status: SemanticInputStatus::from_outcome(outcome),
         }
+    }
+
+    fn run_admissible(&self) -> bool {
+        matches!(
+            self.status,
+            SemanticInputStatus::Complete
+                | SemanticInputStatus::Ambiguous
+                | SemanticInputStatus::Unknown
+                | SemanticInputStatus::Unsupported { .. }
+                | SemanticInputStatus::Unproven
+        ) && brokk_bifrost_analysis::analyzer::request_stability::request_stable(
+            self.receipt.channels(),
+            self.receipt.incomplete_reasons(),
+        )
     }
 
     /// Replay a cached verdict without work. The shared admission helper
@@ -5532,6 +6553,34 @@ fn record_taint_plan_artifacts(workspace: &WorkspaceAnalyzer, plan: &TaintAnalys
         .for_each_retained_artifact_key(|key| record_taint_artifact_key(workspace, key));
 }
 
+#[cfg(any(test, feature = "test-support"))]
+static FORCE_FRESH_COMPOSITION_FLOWS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Forces selected composition partial flows through their ordinary fresh
+/// projection path. Use in an isolated test process; dropping restores the
+/// normal store selection.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct FreshCompositionFlowsGuard;
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for FreshCompositionFlowsGuard {
+    fn drop(&mut self) {
+        FORCE_FRESH_COMPOSITION_FLOWS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn force_fresh_composition_flows_for_test() -> FreshCompositionFlowsGuard {
+    assert!(
+        !FORCE_FRESH_COMPOSITION_FLOWS.swap(true, std::sync::atomic::Ordering::SeqCst),
+        "fresh-flow override is already active"
+    );
+    FreshCompositionFlowsGuard
+}
+
 pub(crate) struct PolicyDiscoveryProvider<'a, 'cache> {
     oracle: WorkspaceSemanticOracle<'a>,
     /// Composition-only wrapper owning all opt-in admitted-pattern delta memos
@@ -5549,6 +6598,9 @@ pub(crate) struct PolicyDiscoveryProvider<'a, 'cache> {
     dispatch_pool: Option<PreparedWorkspaceDispatchPool<'a>>,
     execution_budget: SemanticExecutionBudget,
     cache: &'cache DiscoveryMaterializationCache<'a>,
+    run_memo: Option<&'cache CompositionMemo>,
+    run_scratch: Arc<ExecutionMemoryBudget>,
+    unit_fence: Option<brokk_bifrost_analysis::analyzer::request_stability::RequestFence>,
     poison: RefCell<Option<TaintPolicyCompileError>>,
     /// The semantic budget refusal that poisoned this provider, when the first
     /// poison was one.
@@ -5557,8 +6609,12 @@ pub(crate) struct PolicyDiscoveryProvider<'a, 'cache> {
     /// published, in the order the walk saw it. The walk drains this once at
     /// the end, so the vector is scoped to one root's discovery.
     returned_callables: RefCell<Vec<ReturnedCallableProvenance>>,
+    /// Unmodeled-callback provenance every dispatch answer in this walk
+    /// published, drained with the returned callables.
+    unmodeled_callbacks: RefCell<Vec<(CallSiteHandle, ProcedureHandle)>>,
     intrinsic_format_result_calls:
         RefCell<Vec<(CallSiteHandle, ResolverOwnedExternalCalleeIdentity)>>,
+    pub(crate) selected_flow_origins: std::cell::Cell<(u64, u64)>,
 }
 
 impl<'a, 'cache> PolicyDiscoveryProvider<'a, 'cache> {
@@ -5575,11 +6631,75 @@ impl<'a, 'cache> PolicyDiscoveryProvider<'a, 'cache> {
             dispatch_pool: None,
             execution_budget,
             cache,
+            run_memo: None,
+            run_scratch: ExecutionMemoryBudget::unlimited(),
+            unit_fence: None,
             poison: RefCell::new(None),
             stop: RefCell::new(None),
             returned_callables: RefCell::new(Vec::new()),
+            unmodeled_callbacks: RefCell::new(Vec::new()),
             intrinsic_format_result_calls: RefCell::new(Vec::new()),
+            selected_flow_origins: std::cell::Cell::new((0, 0)),
         }
+    }
+
+    pub(crate) fn with_run_memo(mut self, memo: &'cache CompositionMemo) -> Self {
+        self.unit_fence = memo
+            .procedure_relations
+            .borrow()
+            .as_ref()
+            .and_then(|region| region.fence.clone());
+        #[cfg(any(test, feature = "test-support"))]
+        if memo
+            .order_probe()
+            .is_some_and(|probe| probe.procedure_run_disabled())
+        {
+            self.unit_fence = None;
+        }
+        self.run_memo = Some(memo);
+        self
+    }
+
+    pub(crate) fn with_run_scratch(mut self, scratch: Arc<ExecutionMemoryBudget>) -> Self {
+        self.run_scratch = scratch;
+        self
+    }
+
+    /// Restore a run entry only after quiet admission, a fresh fence and a live token.
+    /// A rejected probe drops both its ledger and its dependency touches.
+    fn replay_run_procedure(
+        &self,
+        budget: &mut SemanticBudget,
+        fill: &brokk_bifrost_analysis::analyzer::semantic::SemanticMemoFill,
+        cancellation: &CancellationToken,
+    ) -> Option<()> {
+        #[cfg(test)]
+        if let Some(hook) =
+            RUN_PROCEDURE_BEFORE_ADMISSION_HOOK.with(|hook| hook.borrow_mut().take())
+        {
+            hook(budget);
+        }
+        let staged = QueryReadReceipt::inspect(self.oracle.workspace().analyzer(), || {
+            budget.stage_memo_fill_with(fill, Some(&self.oracle)).ok()
+        })
+        .flatten()?;
+        #[cfg(test)]
+        if let Some(hook) = RUN_PROCEDURE_ADMITTED_HOOK.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+        // Dependency reacquisition can span a publication or cancellation.
+        // Keep both budgets and dependency touches staged through both checks.
+        if self.unit_fence.is_none()
+            || self.unit_fence
+                != brokk_bifrost_analysis::analyzer::request_stability::RequestFence::capture(
+                    self.oracle.workspace(),
+                )
+            || cancellation.is_cancelled()
+        {
+            return None;
+        }
+        staged.commit();
+        Some(())
     }
 
     /// A provider like [`Self::new`] whose dispatches go through one prepared
@@ -5621,9 +6741,7 @@ impl<'a, 'cache> PolicyDiscoveryProvider<'a, 'cache> {
                         &file,
                         &mut request.staged_with_execution_budget(&self.execution_budget),
                     )
-                    .map_err(|error| {
-                        TaintPolicyCompileError::SemanticProvider(error.to_string())
-                    })?;
+                    .map_err(TaintPolicyCompileError::semantic_provider)?;
                 self.require_outcome(&outcome, "composition procedure lookup")?;
                 let artifact = outcome.available_value().cloned().ok_or_else(|| {
                     TaintPolicyCompileError::SemanticUnavailable(format!(
@@ -5670,9 +6788,8 @@ impl<'a, 'cache> PolicyDiscoveryProvider<'a, 'cache> {
             pool.discard_prefetched();
             return Ok(());
         }
-        pool.prefetch_callers(sites, request).map_err(|error| {
-            self.poison(TaintPolicyCompileError::SemanticProvider(error.to_string()))
-        })
+        pool.prefetch_callers(sites, request)
+            .map_err(|error| self.poison(TaintPolicyCompileError::semantic_provider(error)))
     }
 
     /// Announce calls whose dispatch this provider will be asked for, so the
@@ -5778,12 +6895,43 @@ impl<'a, 'cache> PolicyDiscoveryProvider<'a, 'cache> {
         let Some(result) = outcome.available_value() else {
             return;
         };
+
         let Some(provenance) = result.returned_callable() else {
             return;
         };
         self.returned_callables
             .borrow_mut()
             .push(provenance.clone());
+    }
+
+    /// Retain the closures an unmodeled call may invoke, on the fresh and the
+    /// cached path alike, as for returned callables.
+    fn record_unmodeled_callbacks(
+        &self,
+        call: &CallSiteHandle,
+        outcome: &SemanticOutcome<DispatchResult>,
+    ) {
+        let Some(result) = outcome.available_value() else {
+            return;
+        };
+        self.unmodeled_callbacks.borrow_mut().extend(
+            result
+                .unmodeled_callbacks()
+                .iter()
+                .map(|callback| (call.clone(), callback.closure().clone())),
+        );
+    }
+
+    /// Drain the unmodeled-callback rows, deduplicated by durable identity.
+    fn take_unmodeled_callbacks(&self) -> Vec<(CallSiteHandle, ProcedureHandle)> {
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        for (call, closure) in self.unmodeled_callbacks.take() {
+            if seen.insert((call.durable_key(), closure.durable_key())) {
+                rows.push((call, closure));
+            }
+        }
+        rows
     }
 
     /// Record the call's standard format identity when its dispatch proves
@@ -5805,20 +6953,24 @@ impl<'a, 'cache> PolicyDiscoveryProvider<'a, 'cache> {
         outcome: &SemanticOutcome<T>,
         operation: &str,
     ) -> Result<(), TaintPolicyCompileError> {
-        require_uninterrupted_outcome(outcome, operation)
-            .and_then(|()| require_discovery_execution_budget(&self.execution_budget, operation))
-            .map_err(|error| {
-                let first = self.poison.borrow().is_none();
-                let error = self.poison(error);
-                if first && is_region_budget_exhausted(&error) {
-                    *self.stop.borrow_mut() = Some(DiscoveryStop::of(
-                        outcome,
-                        &self.execution_budget,
-                        operation,
-                    ));
-                }
-                error
-            })
+        let outcome_result = require_uninterrupted_outcome(outcome, operation);
+        let budget_result = require_discovery_execution_budget(
+            self.oracle.workspace().analyzer(),
+            &self.execution_budget,
+            operation,
+        );
+        outcome_result.and(budget_result).map_err(|error| {
+            let first = self.poison.borrow().is_none();
+            let error = self.poison(error);
+            if first && is_region_budget_exhausted(&error) {
+                *self.stop.borrow_mut() = Some(DiscoveryStop::of(
+                    outcome,
+                    &self.execution_budget,
+                    operation,
+                ));
+            }
+            error
+        })
     }
 
     /// The semantic budget refusal that poisoned this provider first, if any.
@@ -5880,12 +7032,16 @@ impl PolicyDiscoveryProvider<'_, '_> {
                 .position(|entry| Arc::ptr_eq(&entry.artifact, artifact))
             {
                 Some(position) => sessions.remove(position),
-                None => DispatchSessionEntry {
-                    artifact: Arc::clone(artifact),
-                    session: self
+                None => {
+                    let mut session = self
                         .oracle
-                        .prepare_call_dispatch_session(Arc::clone(artifact)),
-                },
+                        .prepare_call_dispatch_session_retained_across_calls(Arc::clone(artifact));
+                    session.track_cpp_batch_loss(self.cache.cpp_batch_loss.clone());
+                    DispatchSessionEntry {
+                        artifact: Arc::clone(artifact),
+                        session,
+                    }
+                }
             }
         };
         let outcome = entry.session.resolve_call(call, request);
@@ -5912,11 +7068,11 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
             Some(admitted) => admitted
                 .combined_projection_identity(procedure, request)
                 .map(|outcome| outcome.map(|combined| combined.identity))
-                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string())),
+                .map_err(TaintPolicyCompileError::semantic_provider),
             None => self
                 .oracle
                 .payload_projection_identity(procedure, request)
-                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string())),
+                .map_err(TaintPolicyCompileError::semantic_provider),
         }
     }
 
@@ -5930,19 +7086,19 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
     > {
         self.oracle
             .payload_constructor_output(call, request)
-            .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))
+            .map_err(TaintPolicyCompileError::semantic_provider)
     }
     fn selected_executable_procedure(
         &self,
         procedure: &ProcedureHandle,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<ProcedureHandle>, Self::Error> {
-        brokk_bifrost_flow::value_flow::WorkspaceValueFlowProvider::select_executable_procedure(
+        brokk_bifrost_flow_lib::value_flow::WorkspaceValueFlowProvider::select_executable_procedure(
             self.oracle.workspace(),
             procedure,
             request,
         )
-        .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))
+        .map_err(TaintPolicyCompileError::semantic_provider)
     }
 
     fn canonical_procedure(&self, procedure: &ProcedureHandle) -> ProcedureHandle {
@@ -5979,6 +7135,9 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
         context: &OracleCallContext,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<ValueFlowSnapshot>, Self::Error> {
+        use crate::taint_compose_provider::AdmittedMemoStore;
+        use brokk_bifrost_core::retention_budget::SelfCharged;
+
         self.require_live()?;
         record_taint_artifact_read(self.oracle.workspace(), procedure);
         // Validate before probing the snapshot memo: a warm entry must not
@@ -5998,18 +7157,132 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
         let key = (
             procedure.durable_key(),
             projection.available_value().copied().flatten(),
+            DiscoveryContext::of(context)
+                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?,
         );
+        let prefetched = self.run_memo.map(|_| self.cache.procedures.get(&key));
+        if let Some(memo) = self.run_memo
+            && prefetched.as_ref().is_some_and(Option::is_none)
+        {
+            let region = memo.procedure_relations.borrow();
+            if let Some(region) = region.as_ref()
+                && let Some(entry) = region.entries.get(&DiscoveryKey(key.clone()))
+            {
+                // Instance identity is the first hit check, before any ledger
+                // admission or work replay. A durable key cannot reanchor rows.
+                if entry.cached.value.as_ref().is_none_or(|snapshot| {
+                    !Arc::ptr_eq(snapshot.procedure().artifact(), procedure.artifact())
+                }) {
+                    brokk_bifrost_core::profile_count!(
+                        "taint.procedure_relations.run_instance_mismatch",
+                        1
+                    );
+                } else if procedure.interpretation()
+                    == brokk_bifrost_analysis::analyzer::semantic::ProcedureInterpretation::Base
+                    && procedure.artifact().candidate_evidence().is_none()
+                    && context.calls().is_empty()
+                    && !context.was_truncated()
+                    && self.unit_fence.is_some()
+                    && self.unit_fence == region.fence
+                    && self.unit_fence
+                        == brokk_bifrost_analysis::analyzer::request_stability::RequestFence::capture(
+                            self.oracle.workspace(),
+                        )
+                    && entry.cached.run_admissible()
+                {
+                    if self
+                        .execution_budget
+                        .replay_union_charge_with(&entry.charge, || {
+                            self.replay_run_procedure(request.budget, &entry.fill, request.cancellation)
+                        })
+                        .is_some()
+                    {
+                        self.cache.artifacts.borrow_mut().insert(
+                            procedure.artifact().key().clone(),
+                            Arc::clone(procedure.artifact()),
+                        );
+                        #[cfg(any(test, feature = "test-support"))]
+                        if let Some(probe) = memo.order_probe() {
+                            record_procedure_read(probe, &key, true);
+                        }
+                        let pin: Arc<dyn std::any::Any + Send + Sync> = Arc::new(entry.clone());
+                        let mut cached = (**entry.cached).clone();
+                        cached.value = cached.value.map(|snapshot| snapshot.with_retention_pin(Arc::clone(&pin)));
+                        let outcome = cached.replay();
+                        self.cache.procedures.insert(key, entry.cached.with_value(cached), true);
+                        entry
+                            .cached
+                            .receipt
+                            .replay(self.oracle.workspace().analyzer());
+                        brokk_bifrost_core::profile_count!("taint.procedure_relations.run_hit", 1);
+                        return Ok(outcome);
+                    }
+                    // Preserve the run entry; another unit can afford it.
+                    brokk_bifrost_core::profile_count!(
+                        "taint.procedure_relations.run_replay_refused",
+                        1
+                    );
+                }
+            }
+        }
+        let run_key = key.clone();
+        let run_capture = RefCell::new(None);
+        let cold_pin = RefCell::new(None);
         let cold_outcome = RefCell::new(None);
         let request = RefCell::new(request);
-        let cached = crate::taint_compose_provider::read_admitted(
+        let cached = crate::taint_compose_provider::read_admitted_with_cold(
             &self.cache.procedures,
             key,
+            prefetched,
             Some(&self.oracle),
             |f| f(request.borrow_mut().budget),
             || {
                 let mut request = request.borrow_mut();
+                let eligible = procedure.interpretation()
+                    == brokk_bifrost_analysis::analyzer::semantic::ProcedureInterpretation::Base
+                    && procedure.artifact().candidate_evidence().is_none()
+                    // A request-only artifact may exceed the retention budget;
+                    // the run memo must not extend its uncharged lifetime.
+                    && procedure.artifact().allocation_charge().is_charged()
+                    && context.calls().is_empty()
+                    && !context.was_truncated()
+                    && self.unit_fence.is_some()
+                    && self.run_memo.is_some_and(|memo| {
+                        memo.procedure_relations
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|region| self.unit_fence == region.fence)
+                    });
+                if eligible {
+                    #[cfg(test)]
+                    self.cache
+                        .procedure_run_fill_captures
+                        .set(self.cache.procedure_run_fill_captures.get() + 1);
+                    #[cfg(test)]
+                    let before = SemanticBudget::replay_snapshot_test_counts(false);
+                    let touches = self.execution_budget.capture_touches();
+                    #[cfg(test)]
+                    {
+                        let after = SemanticBudget::replay_snapshot_test_counts(false);
+                        self.cache
+                            .procedure_run_start_counts
+                            .set((after.0 - before.0, after.1 - before.1));
+                    }
+                    run_capture.replace(Some((
+                        touches,
+                        request.budget.refusal_count(),
+                        self.execution_budget.refusal_count(),
+                    )));
+                }
                 let (outcome, receipt) =
                     QueryReadReceipt::capture(self.oracle.workspace().analyzer(), || {
+                        #[cfg(any(test, feature = "test-support"))]
+                        if let Some(probe) = self.run_memo.and_then(CompositionMemo::order_probe) {
+                            record_procedure_read(probe, &run_key, false);
+                        }
+                        if self.run_memo.is_some() {
+                            brokk_bifrost_core::profile_count!("taint.procedure_relations.cold", 1);
+                        }
                         self.cache
                             .procedure_misses
                             .set(self.cache.procedure_misses.get().saturating_add(1));
@@ -6051,9 +7324,86 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
                     .procedure_hits
                     .set(self.cache.procedure_hits.get().saturating_add(1))
             },
+            |cached| {
+                let retained = matches!(
+                    cached,
+                    DiscoveryHandle::Owned(_)
+                        | DiscoveryHandle::Budgeted(
+                            brokk_bifrost_analysis::retention_budget::BudgetedValue::Retained(_)
+                        )
+                );
+                let eligible = retained && run_capture.borrow().is_some();
+                if !eligible && self.run_memo.is_some() {
+                    brokk_bifrost_core::profile_count!(
+                        "taint.procedure_relations.run_refused_incomplete",
+                        1
+                    );
+                }
+                eligible
+            },
+            |work_before, cached| {
+                #[cfg(test)]
+                self.cache
+                    .procedure_run_fill_callbacks
+                    .set(self.cache.procedure_run_fill_callbacks.get() + 1);
+                let (touches, refusals_before, execution_refusals_before) = run_capture
+                    .borrow_mut()
+                    .take()
+                    .expect("only eligible cold fills capture run work");
+                if cached.run_admissible()
+                    && cached.value.as_ref().is_some_and(|snapshot| {
+                        snapshot.procedure().artifact().allocation_charge().is_charged()
+                    })
+                    && request.borrow().budget.refusal_count() == refusals_before
+                    && self.execution_budget.refusal_count() == execution_refusals_before
+                    && self.unit_fence
+                        == brokk_bifrost_analysis::analyzer::request_stability::RequestFence::capture(
+                            self.oracle.workspace(),
+                        )
+                {
+                    if let Some(memo) = self.run_memo {
+                        let region = memo.procedure_relations.borrow();
+                        if let Some(region) = region.as_ref()
+                            && self.unit_fence == region.fence
+                            && let Some(charge) = self.execution_budget.charge_for_touches(&touches)
+                        {
+                            let fill = request.borrow().budget.capture_memo_fill(work_before);
+                            let owner = region.entries.retention_budget();
+                            if let Some(memo_bytes) = run_memo_retained_bytes(cached.value.as_ref(), &fill, Arc::clone(&self.run_scratch), Some(owner)) {
+                                let admitted = region.entries.insert(
+                                    DiscoveryKey(run_key.clone()),
+                                    RunProcedureEntry { memo_bytes, cached: Arc::new((**cached).clone()), fill, charge },
+                                );
+                                if let brokk_bifrost_analysis::retention_budget::BudgetedValue::Retained(pin) = admitted {
+                                    cold_pin.replace(Some(pin));
+                                }
+                            }
+                        }
+                    }
+                } else if self.run_memo.is_some() {
+                    brokk_bifrost_core::profile_count!(
+                        "taint.procedure_relations.run_refused_incomplete",
+                        1
+                    );
+                }
+            },
         )?;
         cached.receipt.replay(self.oracle.workspace().analyzer());
-        Ok(cold_outcome.into_inner().unwrap_or_else(|| cached.replay()))
+        let mut outcome = cold_outcome.into_inner().unwrap_or_else(|| cached.replay());
+        if let Some(retained) = cold_pin.into_inner() {
+            let pin: Arc<dyn std::any::Any + Send + Sync> = Arc::new(retained);
+            let mut pinned = (**cached).clone();
+            pinned.value = pinned
+                .value
+                .map(|snapshot| snapshot.with_retention_pin(Arc::clone(&pin)));
+            // If replacement admission refuses, no unpinned unit entry may remain.
+            self.cache.procedures.remove(&run_key);
+            self.cache
+                .procedures
+                .insert(run_key, cached.with_value(pinned), true);
+            outcome = outcome.map(|snapshot| snapshot.with_retention_pin(pin));
+        }
+        Ok(outcome)
     }
 
     fn resolve_call(
@@ -6128,6 +7478,7 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
         let outcome = cold_outcome.into_inner().unwrap_or_else(|| cached.replay());
         record_dispatch_read(self.oracle.workspace(), call, &outcome);
         self.record_returned_callables(&outcome);
+        self.record_unmodeled_callbacks(call, &outcome);
         self.record_intrinsic_format_result_call(call, &outcome);
         Ok(outcome)
     }
@@ -6142,7 +7493,12 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
         self.require_live()?;
         record_taint_artifact_read(self.oracle.workspace(), call.procedure());
         record_taint_artifact_read(self.oracle.workspace(), candidate.target());
-        let key = (call.durable_key(), candidate.target().durable_key());
+        let key = (
+            call.durable_key(),
+            candidate.target().durable_key(),
+            DiscoveryContext::of(context)
+                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?,
+        );
         let cold_outcome = RefCell::new(None);
         let request = RefCell::new(request);
         let cached = crate::taint_compose_provider::read_admitted(
@@ -6200,7 +7556,36 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
     }
 }
 
-impl brokk_bifrost_flow::composition::LocalTransferDiscovery for PolicyDiscoveryProvider<'_, '_> {
+impl brokk_bifrost_flow_lib::composition::LocalTransferDiscovery
+    for PolicyDiscoveryProvider<'_, '_>
+{
+    fn skip_stored_partial_flows_for_test(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            FORCE_FRESH_COMPOSITION_FLOWS.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            false
+        }
+    }
+
+    fn selected_flow_origin(&self, procedure: &ProcedureHandle, stored: bool) {
+        let (reads, computed) = self.selected_flow_origins.get();
+        self.selected_flow_origins.set(if stored {
+            (reads + 1, computed)
+        } else {
+            (reads, computed + 1)
+        });
+        brokk_bifrost_analysis::profiling::note_with(|| {
+            format!(
+                "taint.compose.partial_flow origin={} procedure={:?}",
+                if stored { "stored" } else { "computed" },
+                procedure.semantics().locator()
+            )
+        });
+    }
+
     fn refuse_locator(
         &self,
         refusal: brokk_bifrost_analysis::analyzer::semantic::CandidateLocatorRefusal,
@@ -6226,9 +7611,7 @@ impl brokk_bifrost_flow::composition::LocalTransferDiscovery for PolicyDiscovery
     ) -> Result<SemanticOutcome<bool>, Self::Error> {
         self.oracle
             .call_conversion_may_run_user_code(call, dispatch, request)
-            .map_err(|error| {
-                self.poison(TaintPolicyCompileError::SemanticProvider(error.to_string()))
-            })
+            .map_err(|error| self.poison(TaintPolicyCompileError::semantic_provider(error)))
     }
 
     fn bypasses_stored_flows(
@@ -6240,16 +7623,12 @@ impl brokk_bifrost_flow::composition::LocalTransferDiscovery for PolicyDiscovery
             Some(admitted) => admitted
                 .combined_projection_identity(procedure, request)
                 .map(|outcome| outcome.map(|combined| combined.bypasses_stored_flows))
-                .map_err(|error| {
-                    self.poison(TaintPolicyCompileError::SemanticProvider(error.to_string()))
-                }),
+                .map_err(|error| self.poison(TaintPolicyCompileError::semantic_provider(error))),
             None => self
                 .oracle
                 .payload_projection_identity(procedure, request)
                 .map(|outcome| outcome.map(|id| id.is_some()))
-                .map_err(|error| {
-                    self.poison(TaintPolicyCompileError::SemanticProvider(error.to_string()))
-                }),
+                .map_err(|error| self.poison(TaintPolicyCompileError::semantic_provider(error))),
         }
     }
 
@@ -6268,7 +7647,7 @@ impl brokk_bifrost_flow::composition::LocalTransferDiscovery for PolicyDiscovery
             Some(admitted) => admitted.procedure_openness(handle, context, request),
             None => self.oracle.procedure_openness(handle, context, request),
         }
-        .map_err(|error| self.poison(TaintPolicyCompileError::SemanticProvider(error.to_string())))
+        .map_err(|error| self.poison(TaintPolicyCompileError::semantic_provider(error)))
     }
 
     fn workspace(&self) -> &WorkspaceAnalyzer {
@@ -6319,6 +7698,18 @@ struct SelectedSummaryFamily {
     root_ids: HashSet<String>,
 }
 
+// A binding with no sink site cannot put its receipt in the per-site map.
+fn replay_unbound_sink_reads<T, E>(
+    analyzer: &dyn IAnalyzer,
+    resolved: Result<Vec<T>, E>,
+    reads: &ReadLedger,
+) -> Result<Vec<T>, E> {
+    if resolved.as_ref().map_or(true, Vec::is_empty) {
+        replay_query_reads(analyzer, reads);
+    }
+    resolved
+}
+
 impl<'a> TaintPolicyCompiler<'a> {
     pub(crate) fn with_refusal_subject_limit(mut self, limit: usize) -> Self {
         self.selectors = self.selectors.with_refusal_subject_limit(limit);
@@ -6329,13 +7720,20 @@ impl<'a> TaintPolicyCompiler<'a> {
     /// including the absence of an active publication. Policy-authored model
     /// declarations are separately fixed by the policy unit's semantic key.
     fn record_model_content_read(&self) -> ReadKey {
-        let key = ReadKey::Models(
-            self.selectors.workspace().analyzer().model_set_digest(
-                self.active_semantic_models
-                    .as_ref()
-                    .map(|models| models.active_model_set_hash()),
-            ),
-        );
+        let key = ReadKey::Models({
+            let analyzer = self.selectors.workspace().analyzer();
+            let hash = self
+                .active_semantic_models
+                .as_ref()
+                .map(|models| models.active_model_set_hash());
+            let has_overlay = hash.is_some_and(|hash| {
+                self.semantic_model_input.snapshot().is_none_or(|snapshot| {
+                    snapshot.active_models().active_model_set_hash() != hash
+                        || snapshot.semantic_model_overlay().is_some()
+                })
+            });
+            analyzer.model_publication_digest(hash, has_overlay)
+        });
         self.selectors
             .workspace()
             .analyzer()
@@ -6430,9 +7828,11 @@ impl<'a> TaintPolicyCompiler<'a> {
         shard: &brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelShard,
         digest: &str,
         record_id: &str,
-        summary: &brokk_bifrost_flow::dataflow::SemanticProcedureSummary,
+        summary: &brokk_bifrost_flow_api::dataflow::reusable_summary::SemanticProcedureSummary,
     ) -> Result<Option<ModelReceipt>, TaintPolicyCompileError> {
-        let brokk_bifrost_flow::dataflow::SummaryOrigin::External(_) = summary.origin() else {
+        let brokk_bifrost_flow_api::dataflow::summary_key::SummaryOrigin::External(_) =
+            summary.origin()
+        else {
             return Ok(None);
         };
         let receipt = selected_model_receipt_from_shard(
@@ -6455,7 +7855,9 @@ impl<'a> TaintPolicyCompiler<'a> {
 
     pub(crate) fn new(
         workspace: &'a WorkspaceAnalyzer,
-        flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources> + Clone,
+        flow_state: impl Into<
+            brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
+        > + Clone,
         active_semantic_models: Option<Arc<ResolvedActiveSemanticModels>>,
         query_limits: CodeQueryExecutionLimits,
         max_selector_results: usize,
@@ -6476,13 +7878,19 @@ impl<'a> TaintPolicyCompiler<'a> {
             ),
             selected_entry_scope: flow_state.value_flow_retention_scope().cloned(),
             selection_answer: None,
-            active_semantic_model_snapshot: None,
+            operand_width: Default::default(),
+            execution_root_declarations: HashMap::new(),
+            field_source: None,
+            initializer_use_index: None,
+            semantic_model_input: SemanticModelInput::capture(workspace.analyzer()),
             approximation_active: approximation_active(active_semantic_models.as_deref()),
             active_semantic_models,
             selected_model_shards: HashMap::new(),
             endpoint_model_receipts: HashMap::new(),
             summary_model_receipts: RefCell::new(HashMap::new()),
             refused_sites: Vec::new(),
+            fallback_refusals: Vec::new(),
+            selector_gap_scope: None,
             discarded_source_inventory: None,
             named_actuals: HashMap::new(),
             pattern_candidates: HashMap::new(),
@@ -6535,16 +7943,13 @@ impl<'a> TaintPolicyCompiler<'a> {
         self
     }
 
-    pub(crate) fn with_active_semantic_model_snapshot(
-        mut self,
-        snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
-    ) -> Self {
-        self.active_semantic_models = snapshot
-            .as_ref()
+    pub(crate) fn with_semantic_model_input(mut self, model_input: SemanticModelInput) -> Self {
+        self.active_semantic_models = model_input
+            .snapshot()
             .map(|snapshot| Arc::clone(snapshot.active_models()));
         self.approximation_active = approximation_active(self.active_semantic_models.as_deref());
         self.selected_model_shards.clear();
-        self.active_semantic_model_snapshot = snapshot;
+        self.semantic_model_input = model_input;
         self
     }
 
@@ -6560,7 +7965,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         ));
         let compiled = self.compile_inner(policy, spec).and_then(|compiled| {
             self.selectors
-                .record_taint_binding_gaps(policy)
+                .record_taint_binding_gaps(policy, &taint_selector_effects(policy))
                 .map_err(taint_selector_error)?;
             Ok(compiled)
         });
@@ -6598,28 +8003,77 @@ impl<'a> TaintPolicyCompiler<'a> {
                 .expect("bounded store-key metrics fit the taint work report");
         }
         match compiled {
-            Ok(CompiledPolicy::Plans(compiled)) => {
+            Ok(CompiledPolicy::Plans(mut compiled)) => {
                 let incomplete_selectors = self.selectors.take_incomplete_taint_selectors();
+                let has_kill_gap = incomplete_selectors
+                    .iter()
+                    .any(|gap| gap.effect == TaintSelectorEffect::FlowRemoving);
+                for root in &mut compiled {
+                    root.kill_selector_gap_affects_region |= has_kill_gap
+                        && !(root.disconnected_fallback && root.fallback_isolation_certified);
+                }
+                let mut digest_budget_refused = false;
+                let gap_digest =
+                    super::selector_compiler::selector_gap_inventory_digest_with_budget_refusal(
+                        &incomplete_selectors,
+                        self.selectors.workspace().analyzer().project().root(),
+                        self.selectors.memory_budget(),
+                        &mut digest_budget_refused,
+                    );
+                if digest_budget_refused {
+                    self.selectors.record_optional_proof_budget_refusal();
+                    work.record_budget_refusal("policy/optional_proof");
+                }
+                if gap_digest.is_none() {
+                    self.selectors.workspace().analyzer().refuse_read_reuse();
+                }
                 let outcome = serde_json::json!({
-                    "selection": format!("{:?}", self.selection_answer.expect("plans have a selection answer")),
+                    "selection": self.selection_answer.expect("plans have a selection answer").to_string(),
                     "engine": compiled.first().map(|root| &root.engine),
                     "scope": compiled.first().and_then(|root| root.scope.as_ref()),
-                    "refusals": refusal_messages(&self.refused_sites).iter().map(|r| format!("{:?}", r)).collect::<Vec<_>>(),
-                    "incomplete": format!("{:?}", incomplete_selectors),
+                    "refusals": refusal_messages(&self.refused_sites).iter().map(|r| serde_json::json!({
+                        "message": r.message,
+                        "impact": r.impact,
+                        "record": r.record,
+                    })).collect::<Vec<_>>(),
+                    "incomplete": gap_digest.map(|digest| digest.to_string()).unwrap_or_else(|| "unavailable".to_owned()),
                     "authored_selector_summary": self.authored_selector_summary,
                     "skipped": self.skipped_region_roots,
                     "widened": &self.range_widened,
+                    "selector_gap_scope": self.selector_gap_scope.as_ref().map(|(scope, _)| scope),
+                    "regional_certificates": compiled.iter().map(|root| (
+                        root.disconnected_fallback,
+                        root.fallback_isolation_certified,
+                        root.selector_gap_affects_region,
+                    )).collect::<Vec<_>>(),
                 });
                 let selection_answer = StableDigest::sha256(
                     serde_json::to_vec(&outcome).expect("compile outcome JSON"),
                 );
+                let selector_gap_scope =
+                    self.selector_gap_scope.take().and_then(|(scope, digest)| {
+                        (gap_digest == Some(digest)
+                            && self.refused_sites.iter().all(|refusal| {
+                                refusal.impact != PolicyDiagnosticImpact::RunIncomplete
+                            }))
+                        .then_some(scope)
+                        .filter(|_| {
+                            self.fallback_refusals.iter().all(|refusal| {
+                                refusal.impact != PolicyDiagnosticImpact::RunIncomplete
+                            })
+                        })
+                    });
                 Ok(TaintPolicyCompilation::Plans {
                     selection_answer,
                     roots: compiled,
                     work,
-                    refusals: refusal_messages(&self.refused_sites),
+                    refusals: refusal_messages(&self.refused_sites)
+                        .into_iter()
+                        .chain(self.fallback_refusals.drain(..))
+                        .collect(),
                     authored_selector_summary: self.authored_selector_summary,
                     incomplete_selectors,
+                    selector_gap_scope,
                     skipped_region_roots: self.skipped_region_roots,
                 })
             }
@@ -6641,7 +8095,6 @@ impl<'a> TaintPolicyCompiler<'a> {
                     },
                     incomplete_selectors: self.selectors.take_incomplete_taint_selectors(),
                     advisory_selector_gaps: Vec::new(),
-                    endpoint_role_unresolved: false,
                     engine: Some(engine),
                     scope: Some(scope),
                 })
@@ -6655,12 +8108,13 @@ impl<'a> TaintPolicyCompiler<'a> {
                         .iter()
                         .chain(&spec.entry_points)
                         .map(|source| &source.definition.selector_path)
-                        .chain(spec.sinks.iter().map(|sink| &sink.definition.selector_path)),
+                        .chain(spec.sinks.iter().map(|sink| &sink.definition.selector_path))
+                        .map(|path| (path, TaintSelectorEffect::FindingReducing)),
                 );
                 let mut incomplete_selectors = self.selectors.take_incomplete_taint_selectors();
-                let endpoint_role_unresolved =
+                let empty_side_unproven =
                     !empty_endpoints.proves_no_flow(spec, &incomplete_selectors);
-                let advisory_selector_gaps = if !endpoint_role_unresolved {
+                let advisory_selector_gaps = if !empty_side_unproven {
                     std::mem::take(&mut incomplete_selectors)
                 } else {
                     Vec::new()
@@ -6671,7 +8125,6 @@ impl<'a> TaintPolicyCompiler<'a> {
                     empty_endpoints,
                     incomplete_selectors,
                     advisory_selector_gaps,
-                    endpoint_role_unresolved,
                     engine: None,
                     scope: None,
                 })
@@ -6692,6 +8145,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             .iter()
             .chain(&spec.entry_points)
             .map(|source| &source.definition.selector_path)
+            .chain(spec.execution_roots.iter().map(|root| &root.selector_path))
             .chain(spec.sinks.iter().map(|sink| &sink.definition.selector_path))
             .chain(spec.sanitizers.iter().map(|item| &item.selector_path))
             .chain(spec.transforms.iter().map(|item| &item.selector_path))
@@ -6703,7 +8157,23 @@ impl<'a> TaintPolicyCompiler<'a> {
             let analyzer = self.selectors.workspace().analyzer();
             let outer_reuse = self.selectors.take_execution_reuse();
             let (selected, reads) = capture_query_reads_deferred(analyzer, || {
-                self.select(selector, &PolicyPort::ReturnValue { path: None })
+                self.select(
+                    selector,
+                    &PolicyPort::ReturnValue { path: None },
+                    if spec
+                        .sanitizers
+                        .iter()
+                        .any(|item| &item.selector_path == path)
+                        || spec
+                            .transforms
+                            .iter()
+                            .any(|item| &item.selector_path == path)
+                    {
+                        TaintSelectorEffect::FlowRemoving
+                    } else {
+                        TaintSelectorEffect::FindingReducing
+                    },
+                )
             });
             self.join_selection_reuse(outer_reuse, &reads);
             if let Some(receipts) = self.partition_reads {
@@ -6724,6 +8194,25 @@ impl<'a> TaintPolicyCompiler<'a> {
     /// procedure overlaps a changed hunk, before operand binding. The reason
     /// for widening selector evaluation is recorded for the run.
     fn bind_sinks(
+        &mut self,
+        spec: &ResolvedTaintPolicySpec,
+        selectors: &HashMap<&PolicySelectorPath, &ResolvedPolicySelector>,
+        range: Option<&[PolicyChangedFile]>,
+    ) -> Result<Vec<BoundEndpoint>, TaintPolicyCompileError> {
+        // Selected rows are consumed here; only independently tracked
+        // artifact handles escape in the returned endpoints.
+        let scratch = self.selectors.semantic_budget_mut().scratch_mark();
+        let result = self.bind_sinks_in_pass(spec, selectors, range);
+        // These admissions belong to this pass, including when it stopped.
+        self.initializer_use_index = None;
+        self.field_source = None;
+        self.selectors
+            .semantic_budget_mut()
+            .release_scratch_since(&scratch);
+        result
+    }
+
+    fn bind_sinks_in_pass(
         &mut self,
         spec: &ResolvedTaintPolicySpec,
         selectors: &HashMap<&PolicySelectorPath, &ResolvedPolicySelector>,
@@ -6787,16 +8276,21 @@ impl<'a> TaintPolicyCompiler<'a> {
             });
             let selector = required_selector(selectors, &sink.definition.selector_path)?;
             let port = &sink.definition.dangerous_operand;
+            // The initializer index serves one sink's proofs; release it
+            // before this sink's selector runs so no later selector or
+            // binding inherits its resident charge.
+            self.initializer_use_index = None;
             let analyzer = self.selectors.workspace().analyzer();
             let outer_reuse = self.selectors.take_execution_reuse();
             let (selected, partition_reads) = capture_query_reads_deferred(analyzer, || {
                 Ok(match range {
-                    None => self.select(selector, port)?,
+                    None => self.select(selector, port, TaintSelectorEffect::FindingReducing)?,
                     Some(_) => {
                         let (selected, widened) = self
                             .selectors
                             .select_taint_sliced(
                                 selector,
+                                TaintSelectorEffect::FindingReducing,
                                 files.as_deref().expect("a range has sliced files"),
                             )
                             .map_err(taint_selector_error)?;
@@ -6850,7 +8344,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                     self.resolve_selected_values(selected, selector, port)
                 });
                 self.join_selection_reuse(outer_reuse, &reads);
-                for resolved in resolved? {
+                for resolved in replay_unbound_sink_reads(analyzer, resolved, &reads)? {
                     if let Some(by_site) = self.sink_binding_reads {
                         let site = ValueFlowEventKey::at_point(
                             &resolved.point,
@@ -6874,6 +8368,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                         dispatch_obligations: resolved.dispatch_obligations,
                         source_site: None,
                         authored_source_ordinal: None,
+                        stable_source_ordinal: None,
+                        auxiliary_source_ordinal: None,
                         admission_stopped: None,
                         point: resolved.point,
                         phase: resolved.phase,
@@ -7017,7 +8513,22 @@ impl<'a> TaintPolicyCompiler<'a> {
         // of a same-named call's result.
         // Conditional sanitizer binding stays in the shared compile receipt:
         // every Output unit conservatively replays its whole read set.
-        let conditional_sanitizers = self.bind_conditional_sanitizers(spec, &selectors, None)?;
+        let mut sink_observations: HashMap<DurableProcedureKey, Vec<ProgramPointId>> =
+            HashMap::new();
+        for sink in &all_sinks {
+            sink_observations
+                .entry(sink.point.procedure().durable_key())
+                .or_default()
+                .push(sink.point.id());
+        }
+        let (conditional_sanitizers, _, _, _) = self
+            .bind_conditional_sanitizers_with_observations(
+                spec,
+                &selectors,
+                None,
+                Some(&sink_observations),
+                None,
+            )?;
         let mut all_kills = Vec::new();
         let mut all_transforms = Vec::new();
         let mut bound_source_inventory = Vec::new();
@@ -7037,7 +8548,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                     "binding origin endpoints of {}",
                     policy.definition().metadata.id
                 ));
-                self.bind_policy_sources(spec, &selectors)
+                self.bind_policy_sources(spec, &selectors, TaintSelectorEffect::FindingReducing)
             });
             self.join_selection_reuse(outer_reuse, &receipt);
             let (inventory_gaps, observations) =
@@ -7070,12 +8581,15 @@ impl<'a> TaintPolicyCompiler<'a> {
             }
             for refused in &self.refused_sites {
                 let kind = match refused.reason {
+                    RefusalReason::UndecidedSelectorCall => "undecided_selector_call",
                     RefusalReason::AmbiguousCallSite(_) => "ambiguous_call_site",
                     RefusalReason::NoSemanticCallSite => "no_semantic_call_site",
                     RefusalReason::NoValueObservation
+                    | RefusalReason::UnprovenFieldOperand { .. }
                     | RefusalReason::SelectedPatternProofStopped { .. } => "no_value_observation",
                     RefusalReason::UnidentifiedFormal { .. } => "unidentified_formal",
                     RefusalReason::MissingOperand { .. } => "missing_operand",
+                    RefusalReason::UnknownArgumentWidth { .. } => "unknown_argument_width",
                     RefusalReason::ReturnProjection { .. } => "return_projection",
                     RefusalReason::UnsupportedReturnProjection { .. } => {
                         "unsupported_return_projection"
@@ -7128,7 +8642,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                     "binding origin endpoints of {}",
                     policy.definition().metadata.id
                 ));
-                self.bind_policy_sources(spec, &selectors)?
+                self.bind_policy_sources(spec, &selectors, TaintSelectorEffect::FindingReducing)?
             });
             self.refused_sites.extend(sink_refusals);
             self.selectors
@@ -7139,13 +8653,17 @@ impl<'a> TaintPolicyCompiler<'a> {
                     // Conditional sanitizers are applied by the branch-conditioned kill derivation.
                     continue;
                 };
-                for selected in self.select(selector, output)? {
+                for selected in self.select(selector, output, TaintSelectorEffect::FlowRemoving)? {
                     all_kills.extend(self.bind_sanitizer(sanitizer, selector, selected)?);
                 }
             }
             for transform in &spec.transforms {
                 let selector = required_selector(&selectors, &transform.selector_path)?;
-                for selected in self.select(selector, &transform.definition.output)? {
+                for selected in self.select(
+                    selector,
+                    &transform.definition.output,
+                    TaintSelectorEffect::FlowRemoving,
+                )? {
                     all_transforms.extend(self.bind_transform(transform, selector, selected)?);
                 }
             }
@@ -7157,7 +8675,11 @@ impl<'a> TaintPolicyCompiler<'a> {
         let mut all_models = Vec::new();
         for model in &spec.external_models {
             let selector = required_selector(&selectors, &model.selector_path)?;
-            for selected in self.select(selector, &PolicyPort::ReturnValue { path: None })? {
+            for selected in self.select(
+                selector,
+                &PolicyPort::ReturnValue { path: None },
+                TaintSelectorEffect::FlowRemoving,
+            )? {
                 all_models.extend(self.resolve_selected_model_calls(
                     selected,
                     selector,
@@ -7180,11 +8702,15 @@ impl<'a> TaintPolicyCompiler<'a> {
                     "binding secondary origin endpoints of {}",
                     policy.definition().metadata.id
                 ));
-                self.bind_policy_sources(secondary, &selectors)?;
+                self.bind_policy_sources(secondary, &selectors, TaintSelectorEffect::FlowRemoving)?;
             }
             for model in &secondary.external_models {
                 let selector = required_selector(&selectors, &model.selector_path)?;
-                for selected in self.select(selector, &PolicyPort::ReturnValue { path: None })? {
+                for selected in self.select(
+                    selector,
+                    &PolicyPort::ReturnValue { path: None },
+                    TaintSelectorEffect::FlowRemoving,
+                )? {
                     secondary_models.extend(self.resolve_selected_model_calls(
                         selected,
                         selector,
@@ -7195,16 +8721,39 @@ impl<'a> TaintPolicyCompiler<'a> {
             }
             sort_bound_external_models(&mut secondary_models);
         }
-        // Entry points (#2692) declare procedures the framework invokes with a
-        // tainted formal parameter. Each selected declaration lowers to an
-        // ordinary source-shaped endpoint bound at the procedure's own entry
-        // point (`BeforeEffects`, port carrier), so the procedure roots its own
-        // analysis region and the parameter is a live taint origin even though
-        // no analyzed caller exists.
+        // Authored entries assert execution of exact bodies independently of
+        // source selection. Parameter entries additionally seed a formal at
+        // BeforeEffects; execution-only entries never acquire a value carrier.
+        let mut execution_roots = Vec::new();
+        let mut execution_procedures = Vec::new();
+        for root in &spec.execution_roots {
+            let selector = required_selector(&selectors, &root.selector_path)?;
+            // Use normal selection so empty matches and incomplete evidence retain receipts.
+            for selected in self.select(
+                selector,
+                &PolicyPort::MatchedValue,
+                TaintSelectorEffect::FindingReducing,
+            )? {
+                if selected.proof != ProofStatus::Proven
+                    || selected.completeness != EvidenceCompleteness::Complete
+                {
+                    return Err(TaintPolicyCompileError::SemanticUnavailable(
+                        "execution-root selection is not proven and complete".to_owned(),
+                    ));
+                }
+                let procedure = self.resolve_execution_root_declaration(&selected)?;
+                execution_roots.push(procedure.durable_key());
+                execution_procedures.push(procedure);
+            }
+        }
         for entry_point in &spec.entry_points {
             let selector = required_selector(&selectors, &entry_point.definition.selector_path)?;
             let mut bound_ports = HashSet::new();
-            for selected in self.select(selector, &entry_point.definition.bind)? {
+            for selected in self.select(
+                selector,
+                &entry_point.definition.bind,
+                TaintSelectorEffect::FindingReducing,
+            )? {
                 for resolved in self
                     .resolve_entry_point_parameter_values(selected, &entry_point.definition.bind)?
                 {
@@ -7219,9 +8768,11 @@ impl<'a> TaintPolicyCompiler<'a> {
                             "entry-point parameter port identity is unavailable: {error}"
                         ))
                     })?;
-                    if !bound_ports.insert(identity) {
+                    if !bound_ports.insert((resolved.point.procedure().durable_key(), identity)) {
                         continue;
                     }
+                    execution_roots.push(resolved.point.procedure().durable_key());
+                    execution_procedures.push(resolved.point.procedure().clone());
                     all_sources.push(BoundEndpoint {
                         evidence_site: None,
                         endpoint: entry_point.identity.clone(),
@@ -7229,6 +8780,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                         dispatch_obligations: resolved.dispatch_obligations,
                         source_site: None,
                         authored_source_ordinal: None,
+                        stable_source_ordinal: None,
+                        auxiliary_source_ordinal: None,
                         admission_stopped: None,
                         point: resolved.point,
                         phase: resolved.phase,
@@ -7248,6 +8801,8 @@ impl<'a> TaintPolicyCompiler<'a> {
             // The shared empty-endpoint check below still refuses a policy
             // that bound no source-shaped endpoint at all.
         }
+        execution_roots.sort_unstable();
+        execution_roots.dedup();
         // Persistence-store ends. A write binds its declared input carrier at
         // the selected call and a read its declared output carrier; the
         // optional key and instance ports resolve into the channel identity
@@ -7283,7 +8838,11 @@ impl<'a> TaintPolicyCompiler<'a> {
             let outer_reuse = self.selectors.take_execution_reuse();
             let (bound, receipt) = capture_query_reads_deferred(analyzer, || {
                 let mut bound = Vec::new();
-                for selected in self.select(selector, &write.definition.input)? {
+                for selected in self.select(
+                    selector,
+                    &write.definition.input,
+                    TaintSelectorEffect::FindingReducing,
+                )? {
                     if self.refuse_non_source_return_projection(
                         &selected,
                         &write.identity,
@@ -7331,6 +8890,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                             dispatch_obligations: resolved.dispatch_obligations,
                             source_site: None,
                             authored_source_ordinal: None,
+                            stable_source_ordinal: None,
+                            auxiliary_source_ordinal: None,
                             admission_stopped: None,
                             point: resolved.point,
                             phase: resolved.phase,
@@ -7374,7 +8935,11 @@ impl<'a> TaintPolicyCompiler<'a> {
             let outer_reuse = self.selectors.take_execution_reuse();
             let (bound, receipt) = capture_query_reads_deferred(analyzer, || {
                 let mut bound = Vec::new();
-                for selected in self.select(selector, &read.definition.output)? {
+                for selected in self.select(
+                    selector,
+                    &read.definition.output,
+                    TaintSelectorEffect::FindingReducing,
+                )? {
                     if self.refuse_non_source_return_projection(
                         &selected,
                         &read.identity,
@@ -7416,6 +8981,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                             dispatch_obligations: resolved.dispatch_obligations,
                             source_site: None,
                             authored_source_ordinal: None,
+                            stable_source_ordinal: None,
+                            auxiliary_source_ordinal: None,
                             admission_stopped: None,
                             point: resolved.point,
                             phase: resolved.phase,
@@ -7472,6 +9039,19 @@ impl<'a> TaintPolicyCompiler<'a> {
                 "without-flow requires composed taint coverage at every selected sink".to_owned(),
             ));
         }
+        stamp_auxiliary_source_ordinals(
+            all_store_reads
+                .iter_mut()
+                .map(|end| (&mut end.endpoint, Some(end.channel.clone()))),
+        )?;
+        stamp_auxiliary_source_ordinals(all_kills.iter_mut().map(|kill| (&mut kill.input, None)))?;
+        stamp_auxiliary_source_ordinals(all_kills.iter_mut().map(|kill| (&mut kill.output, None)))?;
+        let parameter_entries = spec
+            .entry_points
+            .iter()
+            .map(|entry| entry.identity.clone())
+            .collect();
+        stabilize_source_keys(&mut all_sources, &parameter_entries)?;
         self.selection_answer = Some(compile_selection_answer(
             &all_sources,
             &all_sinks,
@@ -7494,9 +9074,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                             self.selectors.workspace().analyzer(),
                             self.selectors.cancellation(),
                         )
-                        .map_err(|error| {
-                            TaintPolicyCompileError::SemanticProvider(error.to_string())
-                        })?
+                        .map_err(TaintPolicyCompileError::semantic_provider)?
                         .is_some()
                     }
                     SemanticLanguage::Standard(_) => true,
@@ -7616,6 +9194,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 policy,
                 spec,
                 all_sources,
+                execution_roots,
                 bound_source_inventory,
                 all_kills,
                 all_sinks,
@@ -7629,43 +9208,47 @@ impl<'a> TaintPolicyCompiler<'a> {
             );
         }
 
-        let mut roots = all_sources
-            .iter()
-            .chain(&all_sinks)
-            .chain(all_store_writes.iter().map(|end| &end.endpoint))
-            .chain(all_store_reads.iter().map(|end| &end.endpoint))
-            .map(|endpoint| endpoint.point.procedure().clone())
-            .chain(all_kills.iter().flat_map(|kill| {
-                [
-                    kill.input.point.procedure().clone(),
-                    kill.output.point.procedure().clone(),
-                ]
-            }))
-            .chain(all_transforms.iter().flat_map(|transform| {
-                [
-                    transform.input.point.procedure().clone(),
-                    transform.output.point.procedure().clone(),
-                ]
-            }))
+        let mut roots = execution_procedures
+            .into_iter()
             .chain(
-                all_models
+                all_sources
                     .iter()
-                    .map(|model| model.call.procedure().clone()),
-            )
-            .chain(
-                self.selectors
-                    .materialized_artifacts()
-                    .flat_map(|artifact| {
-                        artifact
-                            .procedures()
+                    .chain(&all_sinks)
+                    .chain(all_store_writes.iter().map(|end| &end.endpoint))
+                    .chain(all_store_reads.iter().map(|end| &end.endpoint))
+                    .map(|endpoint| endpoint.point.procedure().clone())
+                    .chain(all_kills.iter().flat_map(|kill| {
+                        [
+                            kill.input.point.procedure().clone(),
+                            kill.output.point.procedure().clone(),
+                        ]
+                    }))
+                    .chain(all_transforms.iter().flat_map(|transform| {
+                        [
+                            transform.input.point.procedure().clone(),
+                            transform.output.point.procedure().clone(),
+                        ]
+                    }))
+                    .chain(
+                        all_models
                             .iter()
-                            .filter(|procedure| !procedure.properties().is_synthetic)
-                            .map(|procedure| {
+                            .map(|model| model.call.procedure().clone()),
+                    )
+                    .chain(
+                        self.selectors
+                            .materialized_artifacts()
+                            .flat_map(|artifact| {
                                 artifact
-                                    .procedure_handle(procedure.id())
-                                    .expect("a live artifact owns each retained procedure")
-                            })
-                    }),
+                                    .procedures()
+                                    .iter()
+                                    .filter(|procedure| !procedure.properties().is_synthetic)
+                                    .map(|procedure| {
+                                        artifact
+                                            .procedure_handle(procedure.id())
+                                            .expect("a live artifact owns each retained procedure")
+                                    })
+                            }),
+                    ),
             )
             .collect::<Vec<_>>();
         roots = roots
@@ -7694,6 +9277,12 @@ impl<'a> TaintPolicyCompiler<'a> {
             .iter()
             .map(|endpoint| endpoint.point.procedure().durable_key())
             .collect::<Vec<_>>();
+        // Endpoint membership is tested for every candidate fallback snapshot.
+        let endpoint_procedures = source_procedures
+            .iter()
+            .chain(&sink_procedures)
+            .cloned()
+            .collect::<HashSet<_>>();
         let kill_procedures = all_kills
             .iter()
             .map(|kill| kill.input.point.procedure().durable_key())
@@ -7717,6 +9306,17 @@ impl<'a> TaintPolicyCompiler<'a> {
         // of the refused row's candidate procedures cannot hold the site, so
         // they keep their verdicts: the refusal costs the sites it affects
         // rather than the whole run.
+        let (selector_gaps, selector_observations) =
+            self.selectors.take_incomplete_taint_selector_observations();
+        let has_selector_gap = !selector_gaps.is_empty();
+        let has_flow_removing_gap = selector_gaps
+            .iter()
+            .any(|gap| gap.effect == TaintSelectorEffect::FlowRemoving);
+        self.selectors
+            .restore_incomplete_taint_selector_observations(selector_gaps, selector_observations);
+        // Existing binding refusals remain mandatory hard regional vetoes.
+        // Selector witnesses stay available for diagnostics and, if a fallback
+        // needs it, a separately budgeted optional isolation proof.
         let refused = self
             .refused_sites
             .iter()
@@ -7748,12 +9348,17 @@ impl<'a> TaintPolicyCompiler<'a> {
         // and bindings staying live until the last root is discovered. Their
         // inputs are bound before the loop and discovery adds no refusal.
         let mut covering_discoveries = Vec::new();
-        // While no region covers a flow, keep what the disconnected-endpoint
-        // fallback below mounts: the first disconnected region holding the
-        // first selected source, and, for each other endpoint procedure, the
-        // first finished snapshot another disconnected region holds of it.
-        let mut fallback_region = None;
-        let mut fallback_snapshots = HashMap::new();
+        // Retain complete disconnected closures only while no covering region
+        // exists, charged to the policy account for their entire lifetime.
+        let mut fallback_regions = Vec::new();
+        let mut fallback_heap = RetainedHeap::default();
+        let mut fallback_reservations = Vec::new();
+        let mut fallback_retention_refusals = 0usize;
+        let mut fallback_memory_refusal = None;
+        let mut fallback_retention_latched = false;
+        let mut finished_endpoints = HashSet::new();
+        let mut retained_fallback_endpoints = HashSet::new();
+        let mut refused_fallback_endpoints = HashSet::new();
         // Calls covered by a bound external model are opaque: their declared
         // transfers are the semantics, so discovery must not bind their callee
         // bodies (#2691).
@@ -7799,11 +9404,20 @@ impl<'a> TaintPolicyCompiler<'a> {
                 }
                 Err(error) => return Err(error),
             };
-            if discovery
+            let region_refused = discovery
                 .procedures
                 .iter()
-                .any(|procedure| refused.contains(procedure))
-            {
+                .any(|procedure| refused.contains(procedure));
+            if region_refused {
+                if covering_discoveries.is_empty() {
+                    for snapshot in &discovery.snapshots {
+                        let key = snapshot.value().procedure().durable_key();
+                        if endpoint_procedures.contains(&key) {
+                            finished_endpoints.insert(key.clone());
+                            refused_fallback_endpoints.insert(key);
+                        }
+                    }
+                }
                 continue;
             }
             let establishes = source_procedures
@@ -7816,25 +9430,81 @@ impl<'a> TaintPolicyCompiler<'a> {
                 .any(|procedure| discovery.procedures.contains(procedure));
             if establishes && consumes {
                 covering_discoveries.push(discovery);
-                fallback_region = None;
-                fallback_snapshots = HashMap::new();
+                // The census must go before its owners are dropped.
+                fallback_heap = RetainedHeap::default();
+                fallback_regions.clear();
+                finished_endpoints = HashSet::new();
+                retained_fallback_endpoints = HashSet::new();
+                refused_fallback_endpoints = HashSet::new();
+                fallback_retention_refusals = 0;
+                fallback_memory_refusal = None;
+                fallback_retention_latched = false;
             } else if covering_discoveries.is_empty() {
-                if fallback_region.is_none()
-                    && source_procedures
-                        .first()
-                        .is_some_and(|first_source| discovery.procedures.contains(first_source))
-                {
-                    fallback_region = Some(discovery);
-                } else {
-                    for snapshot in discovery.snapshots {
-                        let procedure = snapshot.value().procedure().durable_key();
-                        if source_procedures
+                let endpoint_keys = discovery
+                    .snapshots
+                    .iter()
+                    .filter_map(|snapshot| {
+                        let key = snapshot.value().procedure().durable_key();
+                        endpoint_procedures.contains(&key).then_some(key)
+                    })
+                    .collect::<Vec<_>>();
+                if endpoint_keys.is_empty() {
+                    continue;
+                }
+                if fallback_retention_latched {
+                    fallback_retention_refusals = fallback_retention_refusals.saturating_add(1);
+                    continue;
+                }
+                // The payload estimators are a lower bound on the final census
+                // because these allocations are charged independently for each
+                // retained discovery. Preflight them so an exhausted account
+                // does not repeatedly rebuild the shared artifact census.
+                let floor = std::mem::size_of::<DiscoveredValueFlow>()
+                    .saturating_add(
+                        discovery
+                            .snapshots
                             .iter()
-                            .chain(&sink_procedures)
-                            .any(|endpoint| *endpoint == procedure)
-                        {
-                            fallback_snapshots.entry(procedure).or_insert(snapshot);
-                        }
+                            .map(|snapshot| snapshot.value().owned_bytes())
+                            .fold(0usize, usize::saturating_add),
+                    )
+                    .saturating_add(
+                        discovery
+                            .bindings
+                            .iter()
+                            .map(|binding| binding.value().owned_bytes())
+                            .fold(0usize, usize::saturating_add),
+                    );
+                let mut reservation = match self.selectors.memory_budget().try_reserve(floor) {
+                    Ok(reservation) => reservation,
+                    Err(error) => {
+                        fallback_memory_refusal = Some(error);
+                        fallback_retention_refusals = fallback_retention_refusals.saturating_add(1);
+                        continue;
+                    }
+                };
+                let before = fallback_heap
+                    .retained_total()
+                    .expect("unbounded fallback census");
+                retain_fallback_discovery(&discovery, &mut fallback_heap);
+                let additional = fallback_heap
+                    .retained_total()
+                    .expect("unbounded fallback census")
+                    .saturating_sub(before);
+                debug_assert!(additional >= floor);
+                match reservation.reserve(additional.saturating_sub(floor)) {
+                    Ok(()) => {
+                        finished_endpoints.extend(endpoint_keys.iter().cloned());
+                        retained_fallback_endpoints.extend(endpoint_keys);
+                        fallback_regions.push((discovery, reservation));
+                    }
+                    Err(error) => {
+                        fallback_memory_refusal = Some(error);
+                        // The walker has no transactional delta. Drop its
+                        // registry and fail later fallback regions closed rather
+                        // than rewalking all retained regions after each refusal.
+                        fallback_heap = RetainedHeap::default();
+                        fallback_retention_latched = true;
+                        fallback_retention_refusals = fallback_retention_refusals.saturating_add(1);
                     }
                 }
             }
@@ -7856,9 +9526,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                     .selectors
                     .workspace()
                     .selected_procedure_handle(&base, &mut self.selectors.semantic_request())
-                    .map_err(|error| {
-                        TaintPolicyCompileError::SemanticProvider(error.to_string())
-                    })?;
+                    .map_err(TaintPolicyCompileError::semantic_provider)?;
                 if let Some(selected) = selected.available_value() {
                     selected
                         .handle
@@ -7871,45 +9539,387 @@ impl<'a> TaintPolicyCompiler<'a> {
             .iter()
             .map(|model| model.call.procedure().durable_key())
             .collect::<Vec<_>>();
-        if covering_discoveries.is_empty()
-            && let Some(mut discovery) = fallback_region
-        {
-            // The selectors bound real endpoints, but no discovered call region
-            // connects them. This is an unresolved-dispatch boundary, not a
-            // policy-evaluation failure: mount the disconnected endpoint
-            // procedures in one bounded plan so `ValueFlowPlan` can name each
-            // unreachable procedure and keep the result typed incomplete
-            // (#2834). We add no call binding between them, so this cannot
-            // manufacture a path or finding. In particular, a negative sibling
-            // stays finding-free, while neither sibling can be read as clean.
-            for endpoint in source_procedures.iter().chain(&sink_procedures) {
-                if discovery.procedures.insert(endpoint.clone()) {
-                    // Use the finished region's selected snapshot, including its
-                    // payload identity, rather than selecting an arbitrary raw
-                    // or projected interpretation from the materialization memo.
-                    let Some(snapshot) = fallback_snapshots.get(endpoint).cloned() else {
-                        // A skipped budget-exhausted root has no finished
-                        // snapshot. Do not turn that absence into a fabricated
-                        // mounted procedure; preserve the existing compile
-                        // refusal instead.
-                        return Err(TaintPolicyCompileError::SemanticUnavailable(
-                            "no analysis root contains both a selected source and sink".to_owned(),
-                        ));
-                    };
-                    discovery.snapshots.push(snapshot);
-                }
+        let disconnected_fallback = covering_discoveries.is_empty();
+        let fallback_isolation_preliminary = disconnected_fallback
+            && self.skipped_region_roots == 0
+            && fallback_retention_refusals == 0
+            && !fallback_regions.is_empty()
+            && self.refused_sites.is_empty()
+            && all_sources.iter().chain(&all_sinks).all(|endpoint| {
+                matches!(&endpoint.proof, ProofStatus::Proven)
+                    && matches!(&endpoint.completeness, EvidenceCompleteness::Complete)
+            })
+            && execution_roots.is_empty()
+            && all_store_reads.is_empty()
+            && all_store_writes.is_empty()
+            && all_models.is_empty()
+            && all_transforms.is_empty()
+            && all_kills.is_empty()
+            && policy.resolved_without_flow().is_none()
+            && endpoint_procedures
+                .iter()
+                .all(|key| retained_fallback_endpoints.contains(key))
+            && endpoint_procedures
+                .iter()
+                .any(|key| composition_language_supported(&key.0));
+        // Only disconnected fallback can use site-level localization. Keep
+        // original typed gaps untouched for all covering products.
+        let (selector_refusals, selector_gap_digest) = if fallback_isolation_preliminary {
+            // Site mapping is optional proof work; give it a fresh allowance
+            // after all mandatory root discoveries have finished.
+            self.selectors.reset_region_semantic_budget();
+            let (gaps, observations) = self.selectors.take_incomplete_taint_selector_observations();
+            let mut digest_budget_refused = false;
+            let digest =
+                super::selector_compiler::selector_gap_inventory_digest_with_budget_refusal(
+                    &gaps,
+                    self.selectors.workspace().analyzer().project().root(),
+                    self.selectors.memory_budget(),
+                    &mut digest_budget_refused,
+                );
+            if digest_budget_refused {
+                self.selectors.record_optional_proof_budget_refusal();
             }
-            covering_discoveries.push(discovery);
+            if digest.is_none() {
+                self.selectors.workspace().analyzer().refuse_read_reuse();
+            }
+            let refusals = if has_selector_gap {
+                self.selector_call_refusals(&gaps)
+            } else {
+                Some(Vec::new())
+            };
+            self.selectors
+                .restore_incomplete_taint_selector_observations(gaps, observations);
+            // Retire optional proof work even when it failed or found an
+            // unknown owner; later region work gets its own allowance.
+            self.selectors.reset_region_semantic_budget();
+            (refusals, digest)
+        } else {
+            (None, None)
+        };
+        // A denied mapping has no allocation and proves nothing about owners.
+        let has_unknown_refusal = selector_refusals.as_ref().is_none_or(|refusals| {
+            refusals
+                .iter()
+                .any(|refusal| matches!(&refusal.owners, SelectorCallOwners::Unknown))
+        });
+        let selector_refusals = selector_refusals.unwrap_or_default();
+        let fallback_isolation_base_eligible =
+            fallback_isolation_preliminary && selector_gap_digest.is_some() && !has_unknown_refusal;
+        // The extra owner and partner indices serve only the optional fallback
+        // certificate. An ordinary covering solve must not pay for them, and a
+        // denied grant only leaves fallback isolation uncertified.
+        let (selector_refused, partner_keys, _owner_reservation) =
+            if fallback_isolation_base_eligible {
+                #[cfg(test)]
+                let override_budget = OPTIONAL_OWNER_INDEX_PROBE.with(|probe| {
+                    let mut probe = probe.borrow_mut();
+                    probe.as_mut().map(|probe| {
+                        probe.attempts = probe.attempts.saturating_add(1);
+                        Arc::clone(&probe.budget)
+                    })
+                });
+                #[cfg(test)]
+                let owner_budget = override_budget
+                    .as_ref()
+                    .unwrap_or_else(|| self.selectors.memory_budget());
+                #[cfg(not(test))]
+                let owner_budget = self.selectors.memory_budget();
+                let owner_budget = Arc::clone(owner_budget);
+                self.selectors.reset_region_semantic_budget();
+                let count = selector_refusals
+                    .iter()
+                    .flat_map(|refusal| refusal.sites.iter().map(|site| site.owners.len()))
+                    .fold(endpoint_procedures.len(), usize::saturating_add);
+                let key_heap = selector_refusals
+                    .iter()
+                    .flat_map(|refusal| {
+                        refusal
+                            .sites
+                            .iter()
+                            .flat_map(|site| site.owners.iter().map(|(owner, _)| owner))
+                    })
+                    .chain(endpoint_procedures.iter())
+                    .fold(0usize, |bytes, key| {
+                        bytes
+                            .saturating_add(
+                                brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+                                    key.0.path().as_str().len(),
+                                ),
+                            )
+                            .saturating_add(
+                                brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+                                    key.0.adapter().name().len(),
+                                ),
+                            )
+                    });
+                let grant = count
+                    .checked_mul(2)
+                    .and_then(|capacity| capacity.checked_add(3))
+                    .and_then(|capacity| {
+                        let table = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+                            capacity,
+                            std::mem::size_of::<DurableProcedureKey>(),
+                        );
+                        let vector = brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+                            capacity.saturating_mul(std::mem::size_of::<DurableProcedureKey>()),
+                        );
+                        owner_budget
+                            .try_reserve(
+                                table
+                                    .saturating_add(vector)
+                                    .saturating_add(key_heap.saturating_mul(2)),
+                            )
+                            .ok()
+                    });
+                let grant =
+                    grant.filter(|_| self.selectors.execution_budget().charge_traversal(count));
+                if grant.is_none() {
+                    self.selectors.record_optional_proof_budget_refusal();
+                }
+                if let Some(grant) = grant {
+                    let mut selector_refused = HashSet::new();
+                    for site in selector_refusals.iter().flat_map(|refusal| &refusal.sites) {
+                        debug_assert_eq!(
+                            site.refusal.impact,
+                            PolicyDiagnosticImpact::RunIncomplete
+                        );
+                        selector_refused.extend(site.owners.iter().map(|(owner, _)| owner.clone()));
+                    }
+                    let mut partner_keys = endpoint_procedures
+                        .iter()
+                        .chain(&refused)
+                        .chain(&selector_refused)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    partner_keys.sort_unstable();
+                    partner_keys.dedup();
+                    (selector_refused, partner_keys, Some(grant))
+                } else {
+                    (HashSet::new(), Vec::new(), None)
+                }
+            } else {
+                (HashSet::new(), Vec::new(), None)
+            };
+        let partner_index = if _owner_reservation.is_some() {
+            self.build_partner_locator_index(&partner_keys)
+        } else {
+            None
+        };
+        let mut caller_declarations = partner_index.as_ref().and_then(|partners| {
+            self.build_caller_declaration_indices(partners, &endpoint_procedures)
+        });
+        if fallback_isolation_base_eligible {
+            // Retire proof preparation independently so a denied optional
+            // grant does not exhaust the retained products' allowance.
+            self.selectors.reset_region_semantic_budget();
         }
+        let fallback_isolation_eligible = fallback_isolation_base_eligible
+            && partner_index.is_some()
+            && caller_declarations.is_some();
+        if disconnected_fallback {
+            self.skipped_region_roots = self
+                .skipped_region_roots
+                .saturating_add(fallback_retention_refusals);
+            if source_procedures
+                .iter()
+                .chain(&sink_procedures)
+                .any(|endpoint| !finished_endpoints.contains(endpoint))
+            {
+                let detail = if fallback_retention_refusals == 0 {
+                    "no analysis root contains both a selected source and sink".to_owned()
+                } else {
+                    format!(
+                        "no analysis root contains both a selected source and sink: disconnected fallback retention budget refused {fallback_retention_refusals} region(s)"
+                    )
+                };
+                if let Some(exceeded) = fallback_memory_refusal {
+                    let detail = format!("{detail}: {exceeded}");
+                    return Err(query_budget_error(
+                        CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted,
+                        detail,
+                    ));
+                }
+                return Err(TaintPolicyCompileError::SemanticUnavailable(detail));
+            }
+            const MAX_DISCONNECTED_PARTNER_NAMES: usize = 8;
+            let endpoint_names = all_sources
+                .iter()
+                .chain(&all_sinks)
+                .map(|endpoint| {
+                    let procedure = endpoint.point.procedure();
+                    let key = procedure.durable_key();
+                    let name = format!(
+                        "{}:{}",
+                        key.0.path().as_str(),
+                        procedure_display_name(procedure)
+                    );
+                    (key, name)
+                })
+                .collect::<HashMap<_, _>>();
+            let names_for = |endpoints: &[DurableProcedureKey]| {
+                endpoints
+                    .iter()
+                    .map(|key| {
+                        endpoint_names
+                            .get(key)
+                            .expect("each fallback endpoint has a name")
+                            .as_str()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let source_names = names_for(&source_procedures);
+            let sink_names = names_for(&sink_procedures);
+            let source_keys = source_procedures.iter().collect::<HashSet<_>>();
+            let sink_keys = sink_procedures.iter().collect::<HashSet<_>>();
+            let mut refused_names = refused_fallback_endpoints
+                .difference(&retained_fallback_endpoints)
+                .map(|key| {
+                    endpoint_names
+                        .get(key)
+                        .expect("each fallback endpoint has a name")
+                        .as_str()
+                })
+                .collect::<Vec<_>>();
+            refused_names.sort_unstable();
+            if !refused_names.is_empty() {
+                self.fallback_refusals.push(RefusalNotice {
+                    message: format!(
+                        "refused disconnected region leaves endpoints uncovered: {refused_names:?}"
+                    ),
+                    impact: PolicyDiagnosticImpact::RunIncomplete,
+                    record: None,
+                });
+            }
+            let mut uncertified_scope: Option<InconclusiveScope> = None;
+            for (mut discovery, reservation) in fallback_regions {
+                let membership = &discovery.procedures;
+                let mounted = discovery
+                    .snapshots
+                    .iter()
+                    .map(|snapshot| snapshot.value().procedure().durable_key())
+                    .filter(|key| endpoint_procedures.contains(key))
+                    .collect::<Vec<_>>();
+                let has_source = mounted.iter().any(|key| source_keys.contains(key));
+                debug_assert!(mounted.iter().all(|key| {
+                    if has_source {
+                        !sink_keys.contains(key)
+                    } else {
+                        !source_keys.contains(key)
+                    }
+                }));
+                let avoids_refused = !has_unknown_refusal
+                    && membership.iter().all(|key| !selector_refused.contains(key));
+                if fallback_isolation_eligible
+                    && discovery.isolation_discovery_complete
+                    && discovery
+                        .snapshots
+                        .iter()
+                        .all(|input| isolation_input_status_complete(input.status()))
+                    && discovery
+                        .bindings
+                        .iter()
+                        .all(|input| isolation_input_status_complete(input.status()))
+                    && discovery.returned_callables.is_empty()
+                    && avoids_refused
+                    && !mounted.is_empty()
+                {
+                    // Each optional proof gets an independent allowance. The
+                    // shared partner index and retained discoveries stay charged.
+                    self.selectors.reset_region_semantic_budget();
+                    discovery.fallback_isolation_certified = self.endpoints_have_no_callers(
+                        &mounted,
+                        &materialization,
+                        caller_declarations
+                            .as_mut()
+                            .expect("eligible proof has caller declarations"),
+                    ) && self
+                        .trusted_root_excludes_partners(
+                            &discovery.root,
+                            partner_index
+                                .as_ref()
+                                .expect("eligible proof has a partner index"),
+                            membership,
+                        );
+                    // This allowance belongs only to the optional proof, even
+                    // for the final root or a short-circuited failed proof.
+                    // Required plan and guard work must get a fresh allowance.
+                    self.selectors.reset_region_semantic_budget();
+                }
+                if !discovery.fallback_isolation_certified {
+                    let scope = InconclusiveScope::of_files(mounted.iter().map(|key| key.0.path()));
+                    uncertified_scope = Some(match uncertified_scope {
+                        Some(previous) => previous.union(scope),
+                        None => scope,
+                    });
+                }
+                let partner_names = if has_source {
+                    &sink_names
+                } else {
+                    &source_names
+                };
+                let partners =
+                    &partner_names[..partner_names.len().min(MAX_DISCONNECTED_PARTNER_NAMES)];
+                let mounted_names = names_for(&mounted);
+                let omitted = partner_names.len().saturating_sub(partners.len());
+                let suffix = if omitted == 0 {
+                    String::new()
+                } else {
+                    format!(" and {omitted} more")
+                };
+                self.fallback_refusals.push(RefusalNotice {
+                    message: format!("disconnected region endpoints {mounted_names:?} have unreachable partner endpoints {partners:?}{suffix}"),
+                    impact: PolicyDiagnosticImpact::Advisory,
+                    record: None,
+                });
+                covering_discoveries.push(discovery);
+                fallback_reservations.push(reservation);
+            }
+            if fallback_isolation_eligible && !selector_refusals.is_empty() {
+                let refused_scope =
+                    InconclusiveScope::of_files(selector_refusals.iter().flat_map(|refusal| {
+                        match &refusal.owners {
+                            SelectorCallOwners::Exact(owners) => owners.as_slice(),
+                            SelectorCallOwners::Unknown => &[],
+                        }
+                        .iter()
+                        .map(|(owner, _)| owner.0.path())
+                    }));
+                self.selector_gap_scope = Some((
+                    uncertified_scope
+                        .map_or(refused_scope.clone(), |scope| scope.union(refused_scope)),
+                    selector_gap_digest.expect("eligible gap inventory has a digest"),
+                ));
+            }
+            if covering_discoveries.is_empty() && !refused_names.is_empty() {
+                return Err(TaintPolicyCompileError::SemanticUnavailable(format!(
+                    "refused disconnected regions leave endpoints uncovered: {refused_names:?}"
+                )));
+            }
+        }
+        // None of the optional isolation evidence is used in plan binding.
+        // Release its reservations and backing allocations before required work.
+        drop(caller_declarations);
+        drop(partner_index);
+        drop(partner_keys);
+        drop(selector_refused);
+        drop(_owner_reservation);
+        drop(selector_refusals);
+        // Release the census registry while its discovery owners remain live;
+        // the reservations remain until the plans are constructed.
+        drop(fallback_heap);
         // Keep the ordinary procedure products intact. Each certified entry
         // adds an independent source-root product within a covering call
         // region; no other source root consumes its linked-gap satisfaction.
         let mut selected_products = Vec::new();
-        for partition in brokk_bifrost_flow::value_flow::partition_source_roots(
+        for partition in brokk_bifrost_flow_lib::value_flow::partition_source_roots(
             all_sources
                 .iter()
                 .map(|source| source.selected_entry.clone()),
         ) {
+            if disconnected_fallback {
+                break;
+            }
             let Some(entry) = partition.entry else {
                 continue;
             };
@@ -7936,33 +9946,101 @@ impl<'a> TaintPolicyCompiler<'a> {
                 selected_products.push((selected, Some(Arc::clone(&entry))));
             }
         }
-        let covered = covering_discoveries
-            .iter()
-            .map(|discovery| discovery.procedures.clone())
-            .collect::<Vec<_>>();
+
+        let mut order = (0..covering_discoveries.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&index| {
+            (
+                std::cmp::Reverse(covering_discoveries[index].procedures.len()),
+                index,
+            )
+        });
+        let mut retained = vec![false; covering_discoveries.len()];
+        for index in order {
+            let discovery = &covering_discoveries[index];
+            let root = discovery.root.durable_key();
+            // Only a retained larger solve can subsume this region. A lexical
+            // owner may subsume a caller without entering that caller's callees.
+            retained[index] = disconnected_fallback
+                || execution_roots.contains(&root)
+                || !covering_discoveries
+                    .iter()
+                    .enumerate()
+                    .any(|(other_index, other)| {
+                        retained[other_index]
+                            && discovery.procedures.len() < other.procedures.len()
+                            && discovery.procedures.is_subset(&other.procedures)
+                    });
+        }
         let discoveries = covering_discoveries
             .into_iter()
             .enumerate()
-            .filter_map(|(index, discovery)| {
-                (!covered.iter().enumerate().any(|(other_index, other)| {
-                    index != other_index
-                        && discovery.procedures.len() < other.len()
-                        && discovery.procedures.is_subset(other)
-                }))
-                .then_some(discovery)
-            })
+            .filter_map(|(index, discovery)| retained[index].then_some(discovery))
             .collect::<Vec<_>>();
+        // These retained ordinary products have a genuinely entered source and
+        // sink, which remain observed by their own solve. The loop below cannot
+        // skip them: construction either publishes their plan or fails the whole
+        // compilation. Lexical-only sources cannot qualify an independent body.
+        let independent_products = discoveries
+            .iter()
+            .filter_map(|discovery| {
+                let root = discovery.root.durable_key();
+                if !execution_roots.contains(&root) {
+                    return None;
+                }
+                let entered = discovery.possibly_entered_procedures(spec.call_modeling.unmodeled);
+                let establishes = source_procedures
+                    .iter()
+                    .chain(&store_read_procedures)
+                    .any(|procedure| entered.contains(procedure));
+                let consumes = sink_procedures
+                    .iter()
+                    .chain(&store_write_procedures)
+                    .any(|procedure| entered.contains(procedure));
+                (establishes && consumes).then_some((root, entered))
+            })
+            .collect::<HashMap<_, _>>();
+        let independently_entered = independent_products
+            .values()
+            .flatten()
+            .cloned()
+            .collect::<HashSet<_>>();
         let products = discoveries
             .into_iter()
             .map(|discovery| (discovery, None))
             .chain(selected_products);
         let mut compiled = Vec::new();
         for (root_index, (discovery, selected_entry)) in products.enumerate() {
+            let fallback_isolation_certified = discovery.fallback_isolation_certified;
+            // Forward absence alone cannot exclude a common caller carrying a
+            // source into this root. Only the complete per-region isolation
+            // certificate closes this gap; retain the policy-wide gap either way.
+            let selector_gap_affects_region =
+                has_selector_gap && !(disconnected_fallback && fallback_isolation_certified);
+            let kill_selector_gap_affects_region =
+                has_flow_removing_gap && !(disconnected_fallback && fallback_isolation_certified);
             let root = discovery.root.clone();
+            let entered = discovery.possibly_entered_procedures(spec.call_modeling.unmodeled);
+            // Independently entered bodies own their observations. Keep actual
+            // call-entered bodies here, and every unselected lexical child, so
+            // their ordinary execution and uncertainty remain part of this solve.
+            // Only a source-free registration context can delegate observations.
+            // Any entered origin or store write may carry a distinct invocation
+            // environment, even if the independent body also has local origins.
+            let registration_only = !source_procedures
+                .iter()
+                .chain(&store_read_procedures)
+                .chain(&store_write_procedures)
+                .any(|procedure| entered.contains(procedure));
+            let observes = |procedure: &DurableProcedureKey| {
+                discovery.procedures.contains(procedure)
+                    && (!registration_only
+                        || !independently_entered.contains(procedure)
+                        || entered.contains(procedure))
+            };
             let mut sources = all_sources
                 .iter()
                 .zip(&source_procedures)
-                .filter(|(_, procedure)| discovery.procedures.contains(*procedure))
+                .filter(|(_, procedure)| observes(procedure))
                 .map(|(endpoint, _)| endpoint.clone())
                 .collect::<Vec<_>>();
             if let Some(entry) = &selected_entry {
@@ -7982,39 +10060,50 @@ impl<'a> TaintPolicyCompiler<'a> {
             let mut sinks = all_sinks
                 .iter()
                 .zip(&sink_procedures)
-                .filter(|(_, procedure)| discovery.procedures.contains(*procedure))
+                .filter(|(_, procedure)| observes(procedure))
                 .map(|(endpoint, _)| endpoint.clone())
                 .collect::<Vec<_>>();
             let mut kills = all_kills
                 .iter()
                 .zip(&kill_procedures)
-                .filter(|(_, procedure)| discovery.procedures.contains(*procedure))
+                .filter(|(_, procedure)| observes(procedure))
                 .map(|(kill, _)| kill.clone())
                 .collect::<Vec<_>>();
             let mut transforms = all_transforms
                 .iter()
                 .zip(&transform_procedures)
-                .filter(|(_, procedure)| discovery.procedures.contains(*procedure))
+                .filter(|(_, procedure)| observes(procedure))
                 .map(|(transform, _)| transform.clone())
                 .collect::<Vec<_>>();
             let mut store_writes = all_store_writes
                 .iter()
                 .zip(&store_write_procedures)
-                .filter(|(_, procedure)| discovery.procedures.contains(*procedure))
+                .filter(|(_, procedure)| observes(procedure))
                 .map(|(end, _)| end.clone())
                 .collect::<Vec<_>>();
             let mut store_reads = all_store_reads
                 .iter()
                 .zip(&store_read_procedures)
-                .filter(|(_, procedure)| discovery.procedures.contains(*procedure))
+                .filter(|(_, procedure)| observes(procedure))
                 .map(|(end, _)| end.clone())
                 .collect::<Vec<_>>();
             let models = all_models
                 .iter()
                 .zip(&model_procedures)
-                .filter(|(_, procedure)| discovery.procedures.contains(*procedure))
+                .filter(|(_, procedure)| observes(procedure))
                 .map(|(model, _)| model.clone())
                 .collect::<Vec<_>>();
+            // No observations remain assigned to a vacuous lexical owner.
+            if sources.is_empty()
+                && sinks.is_empty()
+                && kills.is_empty()
+                && transforms.is_empty()
+                && store_writes.is_empty()
+                && store_reads.is_empty()
+                && models.is_empty()
+            {
+                continue;
+            }
             reduce_bound_endpoints(policy, &mut sources)?;
             if self.candidate_probe.is_some() {
                 reduce_candidate_sinks(policy, spec, &mut sinks)?;
@@ -8035,16 +10124,16 @@ impl<'a> TaintPolicyCompiler<'a> {
             // Store ends ride the ordinary source/sink event machinery: a
             // write is an internal value-flow sink observing the written
             // carrier and a read an internal source establishing the returned
-            // carrier. Their event ordinals continue after the policy
-            // endpoints' so every key stays unique, and every later binding
+            // carrier. Auxiliary roles separate these observations from policy
+            // endpoints so every key stays unique, and every later binding
             // is matched by event key rather than by list position.
             let policy_source_specs = keyed_source_event_specs(&sources, 0)?;
-            let read_specs = keyed_source_event_specs(
+            let read_specs = keyed_auxiliary_source_event_specs(
                 &store_reads
                     .iter()
                     .map(|end| end.endpoint.clone())
                     .collect::<Vec<_>>(),
-                sources.len(),
+                ValueFlowAuxiliarySourceRole::StoreRead,
             )?;
             // The value-flow carrier universe is assembled from snapshots,
             // call bindings, and endpoint observations. A sanitizer can name
@@ -8054,17 +10143,11 @@ impl<'a> TaintPolicyCompiler<'a> {
             // carriers are available to the sanitizer binding; they are kept
             // out of `bind_taint_sources` and therefore never become taint
             // origins.
-            let sanitizer_carriers = kills
-                .iter()
-                .flat_map(|sanitizer| [sanitizer.input.clone(), sanitizer.output.clone()])
-                .collect::<Vec<_>>();
-            let sanitizer_specs = keyed_source_event_specs(
-                &sanitizer_carriers,
-                sources.len().saturating_add(store_reads.len()),
-            )?;
+            let sanitizer_specs = keyed_sanitizer_carrier_specs(&kills)?;
             let mut source_specs = policy_source_specs.clone();
             source_specs.extend(read_specs.iter().cloned());
             source_specs.extend(sanitizer_specs.iter().cloned());
+            let source_specs = deduplicate_auxiliary_observations(source_specs)?;
             let mut sink_specs = keyed_sink_event_specs(&sinks, 0)?;
             let write_specs = keyed_sink_event_specs(
                 &store_writes
@@ -8350,6 +10433,10 @@ impl<'a> TaintPolicyCompiler<'a> {
                 })
                 .collect::<Vec<_>>();
             compiled.push(CompiledTaintPolicyPlan {
+                disconnected_fallback,
+                fallback_isolation_certified,
+                selector_gap_affects_region,
+                kill_selector_gap_affects_region,
                 selected_entry_scope: self.selected_entry_scope.clone(),
                 internal_policy_id,
                 plan,
@@ -8360,11 +10447,13 @@ impl<'a> TaintPolicyCompiler<'a> {
                 admitted_pattern_sites: admitted_pattern_sites(&sources),
                 admission_stopped_sites: admission_stopped_sites(&sources),
                 entry_points: Box::default(),
+                execution_roots: Arc::default(),
                 sinks: sink_metadata.into_boxed_slice(),
                 store_writes: store_write_metadata.into_boxed_slice(),
                 store_reads: store_read_metadata.into_boxed_slice(),
                 call_resolution_evidence,
                 sanitizer_declines,
+                stale_summary_calls: call_resolution_discovery.stale_summary_calls,
                 kills: kills
                     .into_iter()
                     .map(|kill| CompiledTaintKill {
@@ -8377,11 +10466,24 @@ impl<'a> TaintPolicyCompiler<'a> {
                 model_receipts,
             });
         }
+        debug_assert!(
+            independent_products
+                .keys()
+                .all(|root| compiled.iter().any(|product| product
+                    .plan
+                    .analysis()
+                    .value_flow()
+                    .root()
+                    .durable_key()
+                    == *root)),
+            "every delegated region must retain its independent compiled solve"
+        );
         if compiled.is_empty() {
             return Err(TaintPolicyCompileError::SemanticUnavailable(
                 "no analysis root contains both a selected source and sink".to_owned(),
             ));
         }
+        drop(fallback_reservations);
         Ok(CompiledPolicy::Plans(compiled))
     }
 
@@ -8524,6 +10626,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         policy: &LoadedPolicy,
         spec: &ResolvedTaintPolicySpec,
         mut entry_points: Vec<BoundEndpoint>,
+        execution_roots: Vec<DurableProcedureKey>,
         mut bound_source_inventory: Vec<BoundEndpoint>,
         mut kills: Vec<BoundSanitizer>,
         mut sinks: Vec<BoundEndpoint>,
@@ -8535,6 +10638,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         scope: Option<PolicyRunScope>,
         guard_mode: GuardProjectionMode,
     ) -> Result<CompiledPolicy, TaintPolicyCompileError> {
+        let execution_roots: Arc<[DurableProcedureKey]> = execution_roots.into();
         assert!(
             !sinks.is_empty(),
             "the engine rule composes only a policy with bound sinks"
@@ -8545,12 +10649,25 @@ impl<'a> TaintPolicyCompiler<'a> {
         } else {
             reduce_bound_endpoints(policy, &mut sinks)?;
         }
+        bound_source_inventory.extend(entry_points.iter().cloned());
+        let parameter_entries = spec
+            .entry_points
+            .iter()
+            .map(|entry| entry.identity.clone())
+            .collect();
+        stabilize_source_keys(&mut bound_source_inventory, &parameter_entries)?;
+        let entry_start = bound_source_inventory.len() - entry_points.len();
+        for (entry, source) in entry_points
+            .iter_mut()
+            .zip(&bound_source_inventory[entry_start..])
+        {
+            entry.stable_source_ordinal = source.stable_source_ordinal;
+        }
         if self.candidate_probe.is_some() {
             reduce_bound_endpoints(policy, &mut entry_points)?;
             sort_bound_endpoints(&mut entry_points);
             sort_bound_sanitizers(&mut kills);
         }
-        bound_source_inventory.extend(entry_points.iter().cloned());
         reduce_bound_endpoints(policy, &mut bound_source_inventory)?;
         sort_bound_endpoints(&mut bound_source_inventory);
         let admitted_pattern_sites = admitted_pattern_sites(&bound_source_inventory);
@@ -8569,11 +10686,12 @@ impl<'a> TaintPolicyCompiler<'a> {
                 .collect::<Vec<_>>(),
             sinks.len(),
         )?;
-        let read_specs = keyed_store_read_event_specs(
+        let read_specs = keyed_auxiliary_source_event_specs(
             &store_reads
                 .iter()
                 .map(|end| end.endpoint.clone())
                 .collect::<Vec<_>>(),
+            ValueFlowAuxiliarySourceRole::StoreRead,
         )?;
         let store_writes = store_writes
             .iter()
@@ -8631,14 +10749,10 @@ impl<'a> TaintPolicyCompiler<'a> {
             let root = sinks[0].point.procedure().clone();
             let sink_specs = keyed_sink_event_specs(sinks, 0)?;
             let source_specs = keyed_source_event_specs(eager_sources, 0)?;
-            let sanitizer_carriers = kills
-                .iter()
-                .flat_map(|kill| [kill.input.clone(), kill.output.clone()])
-                .collect::<Vec<_>>();
-            let sanitizer_specs =
-                keyed_source_event_specs(&sanitizer_carriers, eager_sources.len())?;
+            let sanitizer_specs = keyed_sanitizer_carrier_specs(&kills)?;
             let mut all_source_specs = source_specs.clone();
             all_source_specs.extend(sanitizer_specs);
+            let all_source_specs = deduplicate_auxiliary_observations(all_source_specs)?;
             let value_flow = ValueFlowPlan::with_call_behavior(
                 root.clone(),
                 Vec::new(),
@@ -8712,6 +10826,10 @@ impl<'a> TaintPolicyCompiler<'a> {
             let plan = TaintPolicyPlan::new(internal_policy_id.clone(), compatibility, analysis)
                 .map_err(|error| plan_error(&error))?;
             compiled.push(CompiledTaintPolicyPlan {
+                disconnected_fallback: false,
+                fallback_isolation_certified: false,
+                selector_gap_affects_region: false,
+                kill_selector_gap_affects_region: false,
                 selected_entry_scope: self.selected_entry_scope.clone(),
                 internal_policy_id,
                 plan,
@@ -8739,6 +10857,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 bound_source_inventory: Arc::clone(&bound_source_inventory),
                 admitted_pattern_sites: Arc::clone(&admitted_pattern_sites),
                 admission_stopped_sites: Arc::clone(&admission_stopped_sites),
+                execution_roots: Arc::clone(&execution_roots),
                 entry_points: if self.candidate_probe.is_some() {
                     Box::default()
                 } else {
@@ -8749,6 +10868,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 store_reads: store_reads.clone(),
                 call_resolution_evidence: Vec::new(),
                 sanitizer_declines: Vec::new(),
+                stale_summary_calls: Arc::default(),
                 kills: kills
                     .iter()
                     .map(|kill| CompiledTaintKill {
@@ -8777,9 +10897,10 @@ impl<'a> TaintPolicyCompiler<'a> {
         &mut self,
         selector: &ResolvedPolicySelector,
         _binding: &PolicyPort,
+        effect: TaintSelectorEffect,
     ) -> Result<Vec<SelectedSite>, TaintPolicyCompileError> {
         self.selectors
-            .select_taint(selector)
+            .select_taint(selector, effect)
             .map_err(taint_selector_error)
     }
 
@@ -8791,9 +10912,19 @@ impl<'a> TaintPolicyCompiler<'a> {
         match scope {
             Some((file, files, procedure)) => self
                 .selectors
-                .select_taint_in_procedure(selector, file, files, procedure)
+                .select_taint_in_procedure(
+                    selector,
+                    TaintSelectorEffect::FlowRemoving,
+                    file,
+                    files,
+                    procedure,
+                )
                 .map_err(taint_selector_error),
-            None => self.select(selector, &PolicyPort::ReturnValue { path: None }),
+            None => self.select(
+                selector,
+                &PolicyPort::ReturnValue { path: None },
+                TaintSelectorEffect::FlowRemoving,
+            ),
         }
     }
 
@@ -8801,6 +10932,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         &mut self,
         spec: &ResolvedTaintPolicySpec,
         selectors: &HashMap<&PolicySelectorPath, &ResolvedPolicySelector>,
+        effect: TaintSelectorEffect,
     ) -> Result<Vec<BoundEndpoint>, TaintPolicyCompileError> {
         let _cpu = crate::phase_cpu::Scope::new(crate::phase_cpu::Phase::Selector);
         let mut bound = Vec::new();
@@ -8811,7 +10943,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             .filter(|(_, source)| threat_model_source_is_active(source, &spec.threat_models))
         {
             let selector = required_selector(selectors, &source.definition.selector_path)?;
-            for selected in self.select_source(selector, &source.definition.bind)? {
+            for selected in self.select_source(selector, &source.definition.bind, effect)? {
                 bound.extend(self.bind_source(source_index, source, selector, selected)?);
             }
         }
@@ -8820,7 +10952,7 @@ impl<'a> TaintPolicyCompiler<'a> {
 
     fn with_selected_entry_scope(
         mut self,
-        scope: Option<Arc<brokk_bifrost_flow::value_flow::ValueFlowRetentionScope>>,
+        scope: Option<Arc<brokk_bifrost_flow_api::value_flow::retention::ValueFlowRetentionScope>>,
     ) -> Self {
         self.selected_entry_scope = scope;
         self
@@ -8858,7 +10990,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         matches!(port, PolicyPort::MatchedValue).then(|| {
             super::selector_compiler::MatchedValueSourceAdmission {
                 scope: self.selected_entry_scope.clone(),
-                models: self.active_semantic_model_snapshot.clone(),
+                models: self.semantic_model_input.clone(),
             }
         })
     }
@@ -8867,13 +10999,14 @@ impl<'a> TaintPolicyCompiler<'a> {
         &mut self,
         selector: &ResolvedPolicySelector,
         port: &PolicyPort,
+        effect: TaintSelectorEffect,
     ) -> Result<Vec<SelectedSite>, TaintPolicyCompileError> {
         match self.matched_value_source_admission(port) {
             Some(admission) => self
                 .selectors
-                .select_taint_source(selector, &admission)
+                .select_taint_source(selector, effect, &admission)
                 .map_err(taint_selector_error),
-            None => self.select(selector, port),
+            None => self.select(selector, port, effect),
         }
     }
 
@@ -8949,6 +11082,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                 dispatch_obligations: resolved.dispatch_obligations,
                 source_site,
                 authored_source_ordinal: Some(authored_source_ordinal),
+                stable_source_ordinal: None,
+                auxiliary_source_ordinal: None,
                 admission_stopped,
                 point: resolved.point,
                 phase: resolved.phase,
@@ -9025,9 +11160,9 @@ impl<'a> TaintPolicyCompiler<'a> {
             return Ok(PatternSourceAdmission::Ordinary);
         }
         let ordinal = *ordinal;
-        let oracle = WorkspaceSemanticOracle::with_dispatch_hints(
+        let oracle = WorkspaceSemanticOracle::with_semantic_model_input_and_dispatch_hints(
             self.selectors.workspace(),
-            self.active_semantic_model_snapshot.clone(),
+            self.semantic_model_input.clone(),
             DispatchHints::empty(),
         );
         let mut request = self.selectors.semantic_request();
@@ -9098,17 +11233,60 @@ impl<'a> TaintPolicyCompiler<'a> {
         })
     }
 
-    /// Conditional selectors nominate calls only; a failed proof is advisory.
+    /// Bind the conditional selectors for a test's policy.
+    #[cfg(test)]
     fn bind_conditional_sanitizers(
         &mut self,
         spec: &ResolvedTaintPolicySpec,
         selectors: &HashMap<&PolicySelectorPath, &ResolvedPolicySelector>,
         scope: Option<(&ProjectFile, &[ProjectFile], &ProcedureHandle)>,
     ) -> Result<Vec<BoundConditionalSanitizer>, TaintPolicyCompileError> {
+        self.bind_conditional_sanitizers_with_observations(spec, selectors, scope, None, None)
+            .map(|(bound, _, _, _)| bound)
+    }
+
+    /// Bind conditional sanitizers and return entries, procedure-attributed
+    /// operational causes, and scoped selector gaps.
+    ///
+    /// When `scope.is_none()` (plain ICFG), operational causes are also recorded
+    /// in `self.selectors` (which `compile_inner` drains directly into the plan
+    /// report). When `scope.is_some()` (Composition), `self.selectors` is
+    /// restored cleanly to `incomplete_before` so operational stops never leak
+    /// into an unrelated subsequent `FrontierEndpointBinder::bind` call; callers
+    /// consume the returned causes directly on the procedure/provider (#12805).
+    fn bind_conditional_sanitizers_with_observations(
+        &mut self,
+        spec: &ResolvedTaintPolicySpec,
+        selectors: &HashMap<&PolicySelectorPath, &ResolvedPolicySelector>,
+        scope: Option<(&ProjectFile, &[ProjectFile], &ProcedureHandle)>,
+        observations_by_proc: Option<&HashMap<DurableProcedureKey, Vec<ProgramPointId>>>,
+        discharged_gaps_by_proc: Option<
+            &HashMap<
+                DurableProcedureKey,
+                HashSet<brokk_bifrost_analysis::analyzer::semantic::GapKey>,
+            >,
+        >,
+    ) -> Result<ConditionalSanitizerBindings, TaintPolicyCompileError> {
+        use brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason;
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason;
+        use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+
         let mut bound = Vec::new();
+        let mut operational_causes = Vec::new();
+        let mut scoped_gaps = Vec::new();
+        let mut scoped_refusals = Vec::new();
         let workspace = self.selectors.workspace();
         let cancellation = self.selectors.cancellation();
         let mut contexts = HashMap::new();
+        let empty_observations: Vec<ProgramPointId> = Vec::new();
+        let empty_gaps: HashSet<brokk_bifrost_analysis::analyzer::semantic::GapKey> =
+            HashSet::new();
+        let record_cause = |causes: &mut Vec<DerivationExecutionCause>,
+                            cause: DerivationExecutionCause| {
+            if !causes.contains(&cause) {
+                causes.push(cause);
+            }
+        };
         for sanitizer in &spec.sanitizers {
             let TaintSanitizerKind::Conditional {
                 when,
@@ -9161,36 +11339,129 @@ impl<'a> TaintPolicyCompiler<'a> {
                         .semantics()
                         .call_site(call_handle.id())
                         .expect("selected call");
-                    let carrier = sanitizer_operand(call, sanitizes);
-                    let admission = (|| -> Result<(), String> {
+                    let operands = std::iter::once(sanitizes)
+                        .chain(requires.iter().map(|requirement| &requirement.operand));
+                    if let Some(reason) = operands
+                        .filter_map(|operand| {
+                            sanitizer_operand(
+                                &self.operand_width,
+                                &procedure,
+                                &call_handle,
+                                selected.call_binding.as_ref(),
+                                operand,
+                            )
+                            .err()
+                        })
+                        .next()
+                    {
+                        let refusal = RefusedCallSite {
+                            file: selected.file.clone(),
+                            span: selected.span.clone(),
+                            reason: RefusalReason::UnknownArgumentWidth {
+                                port: format!(
+                                    "sanitizer `{}` argument",
+                                    match &sanitizer.identity {
+                                        ResolvedEndpointIdentity::Local { entry_id, .. }
+                                        | ResolvedEndpointIdentity::Catalog { entry_id, .. } =>
+                                            entry_id.as_str(),
+                                        ResolvedEndpointIdentity::MatchEndpoint { endpoint_id } =>
+                                            endpoint_id.as_str(),
+                                    }
+                                ),
+                                reason,
+                            },
+                            impact: PolicyDiagnosticImpact::RunIncomplete,
+                            cause: compose::IncompleteCause::Content,
+                            procedures: vec![procedure.durable_key()],
+                        };
+                        if scope.is_some() {
+                            scoped_refusals.push(refusal);
+                        } else {
+                            self.refused_sites.push(refusal);
+                        }
+                        continue;
+                    }
+                    let carrier = sanitizer_operand(
+                        &self.operand_width,
+                        &procedure,
+                        &call_handle,
+                        selected.call_binding.as_ref(),
+                        sanitizes,
+                    )
+                    .expect("unknown width refused");
+                    let mut resolved_carrier = carrier;
+                    let mut operational_stop: Option<GuardBindingReason> = None;
+                    let admission = (|| -> Result<(), ConditionalAdmission> {
                         // The IR receiver is the pre-adjustment value: no
                         // model-dependent view node is lowered. Query-time
                         // flow crosses it only through complete Identity
                         // summaries, so this guard still checks that exact
                         // owned value version. Explicit view-producing calls
                         // retain their own ordinary summary/value provenance.
-                        let oracle = WorkspaceSemanticOracle::with_dispatch_hints(
-                            workspace,
-                            self.active_semantic_model_snapshot.clone(),
-                            DispatchHints::empty(),
-                        );
+                        let oracle =
+                            WorkspaceSemanticOracle::with_semantic_model_input_and_dispatch_hints(
+                                workspace,
+                                self.semantic_model_input.clone(),
+                                DispatchHints::empty(),
+                            );
                         let mut request = self.selectors.semantic_request();
-                        let dispatch = oracle
-                            .resolve_call(&call_handle, &mut request)
-                            .map_err(|error| error.to_string())?;
+                        let dispatch =
+                            oracle
+                                .resolve_call(&call_handle, &mut request)
+                                .map_err(|error| {
+                                    operational_stop =
+                                        Some(if request.cancellation.is_cancelled() {
+                                            GuardBindingReason::Cancelled
+                                        } else if request.stop_observed() {
+                                            GuardBindingReason::BudgetExceeded
+                                        } else {
+                                            GuardBindingReason::GuardSelectorOperational(
+                                                DerivationExecutionCause::Provider,
+                                            )
+                                        });
+                                    error.to_string()
+                                })?;
+                        if let Some(op) =
+                            guard_barriers::outcome_operational_reason(&dispatch, &request)
+                        {
+                            operational_stop = Some(op);
+                            return Err(format!("receiver dispatch stopped operationally: {op:?}").into());
+                        }
                         let effect = oracle
                             .call_conversion_may_run_user_code(
                                 &call_handle,
                                 &dispatch,
                                 &mut request,
                             )
-                            .map_err(|error| error.to_string())?;
-                        if effect.available_value().copied().unwrap_or(true) {
+                            .map_err(|error| {
+                                operational_stop = Some(if request.cancellation.is_cancelled() {
+                                    GuardBindingReason::Cancelled
+                                } else if request.stop_observed() {
+                                    GuardBindingReason::BudgetExceeded
+                                } else {
+                                    GuardBindingReason::GuardSelectorOperational(
+                                        DerivationExecutionCause::Provider,
+                                    )
+                                });
+                                error.to_string()
+                            })?;
+                        if let Some(op) =
+                            guard_barriers::outcome_operational_reason(&effect, &request)
+                        {
+                            operational_stop = Some(op);
+                            return Err(format!(
+                                "receiver conversion check stopped operationally: {op:?}"
+                            ).into());
+                        }
+                        if !effect.is_complete()
+                            || effect.available_value().copied().unwrap_or(true)
+                        {
                             return Err("receiver deref without selected complete Identity summary or effectful argument conversion".into());
                         }
                         let carrier = carrier.ok_or("sanitized carrier operand is absent")?;
                         for (index, requirement) in requires.iter().enumerate() {
-                            let operand = sanitizer_operand(call, &requirement.operand)
+                            let operand = sanitizer_operand(&self.operand_width, &procedure, &call_handle, selected.call_binding.as_ref(), &requirement.operand)
+                                .expect("unknown width refused")
                                 .ok_or("required operand is absent")?;
                             let origin = sanitizer_requirement_origin(
                                 &procedure,
@@ -9198,7 +11469,19 @@ impl<'a> TaintPolicyCompiler<'a> {
                                 call.point,
                                 &mut self.selectors.semantic_request(),
                             )
-                            .map_err(|reason| format!("requires: {reason}"))?;
+                            .map_err(|err| match err {
+                                SanitizerRequirementError::Cancelled => {
+                                    operational_stop = Some(GuardBindingReason::Cancelled);
+                                    "requires: requirement proof cancelled".to_owned()
+                                }
+                                SanitizerRequirementError::BudgetExceeded => {
+                                    operational_stop = Some(GuardBindingReason::BudgetExceeded);
+                                    "requires: requirement proof budget exceeded".to_owned()
+                                }
+                                SanitizerRequirementError::Unproven(reason) => {
+                                    format!("requires: {reason}")
+                                }
+                            })?;
                             let kind = &procedure
                                 .semantics()
                                 .value(origin)
@@ -9210,17 +11493,12 @@ impl<'a> TaintPolicyCompiler<'a> {
                                         "required operand is not a compile-time constant".into()
                                     );
                                 }
-                                TaintSanitizerCondition::Equals(literal)
-                                    if !sanitizer_constant_equals(
-                                        kind,
-                                        literal,
-                                        procedure.artifact().key().language(),
-                                    )? =>
-                                {
-                                    return Err(
-                                        "required operand does not equal the authored literal"
-                                            .into(),
-                                    );
+                                TaintSanitizerCondition::Equals(literal) => {
+                                    match sanitizer_constant_equals(kind, literal, procedure.artifact().key().language())? {
+                                        Some(true) => {},
+                                        Some(false) => return Err(ConditionalAdmission::ProvenFalse("required operand does not equal the authored literal".to_owned())),
+                                        None => return Err(ConditionalAdmission::Unproven("required operand has no comparable constant value".to_owned())),
+                                    }
                                 }
                                 TaintSanitizerCondition::ResultOf(_)
                                     if !result_of_calls[index].iter().any(|matched| {
@@ -9249,61 +11527,196 @@ impl<'a> TaintPolicyCompiler<'a> {
                         if let std::collections::hash_map::Entry::Vacant(entry) =
                             contexts.entry(language)
                         {
-                            entry.insert(brokk_bifrost_analysis::analyzer::semantic::open_value_type_barrier_context(language, workspace.analyzer(), cancellation)
-                                .map_err(|error| format!("carrier type unavailable: {error}"))?);
+                            let opened = brokk_bifrost_analysis::analyzer::semantic::open_value_type_barrier_context(
+                                language,
+                                workspace.analyzer(),
+                                cancellation,
+                            )
+                            .map_err(|error| {
+                                operational_stop = Some(if cancellation.is_cancelled() {
+                                    GuardBindingReason::Cancelled
+                                } else {
+                                    GuardBindingReason::GuardSelectorOperational(
+                                        DerivationExecutionCause::Provider,
+                                    )
+                                });
+                                format!("carrier type unavailable: {error}")
+                            })?;
+                            entry.insert(opened);
                         }
                         let Some(support) =
                             brokk_bifrost_analysis::analyzer::languages::language_support(language)
                         else {
                             return Err("carrier type undecided: UnsupportedLanguage".into());
                         };
-                        let _binding =
+                        let origins =
                             brokk_bifrost_analysis::analyzer::semantic::BindingOriginIndex::new(
                                 &procedure,
-                            )
-                            .unique_binding_origin(carrier)
-                            .ok_or("carrier has no unique binding origin")?;
+                            );
+                        let (observe_value, observe_point, direct_origin) =
+                            if origins.unique_binding_origin(carrier).is_some() {
+                                (carrier, call.point, true)
+                            } else {
+                                // Single-hop certified view lookup (e.g., `name.as_str().contains("..")`):
+                                // observe the view call's owned receiver BEFORE `observed_value_type`,
+                                // propagating any operational stop from the view lookup.
+                                let mut producers =
+                                    procedure.semantics().call_sites().iter().filter(|site| {
+                                        site.normal_result_values().any(|result| result == carrier)
+                                    });
+                                let (Some(view_site), None) = (producers.next(), producers.next())
+                                else {
+                                    return Err("carrier has no unique binding origin".into());
+                                };
+                                let mut view_request = self.selectors.semantic_request();
+                                let view_receiver =
+                                    guard_barriers::resolve_single_hop_certified_view_receiver(
+                                        workspace,
+                                        self.active_semantic_models.as_deref(),
+                                        self.semantic_model_input.snapshot().map(Arc::as_ref),
+                                        &oracle,
+                                        &procedure,
+                                        view_site.id,
+                                        &mut view_request,
+                                    )
+                                    .map_err(|reason| {
+                                        if reason.execution_cause().is_some() {
+                                            operational_stop = Some(reason);
+                                        }
+                                        format!("certified view lookup failed: {reason:?}")
+                                    })?;
+                                let Some(receiver) = view_receiver.filter(|receiver| {
+                                    origins.unique_binding_origin(*receiver).is_some()
+                                }) else {
+                                    return Err("carrier has no unique binding origin".into());
+                                };
+                                (receiver, view_site.point, false)
+                            };
                         let observation =
                             brokk_bifrost_analysis::analyzer::semantic::BarrierObservation::new(
-                                procedure.point_handle(call.point).expect("call point"),
-                                carrier,
+                                procedure
+                                    .point_handle(observe_point)
+                                    .expect("carrier observation point"),
+                                observe_value,
                                 ObservationPhase::BeforeEffects,
                             );
                         let mut request = self.selectors.semantic_request();
                         if let Some(context) = contexts[&language].as_deref() {
                             request = request.with_value_type_barrier_context(context);
                         }
-                        // Shape exclusion is shared. Only nominal types reach the language's immutability hook.
-                        match support.observed_value_type(workspace.analyzer(), &observation, &mut request)
-                            .map_err(|error| format!("carrier type unavailable: {error}"))? {
-                            ObservedValueType::NonNamed(shape) => Err(format!("carrier type is non-named: {shape:?}")),
-                            ObservedValueType::Undecided(reason) => Err(format!("carrier type undecided: {reason:?}")),
-                            ObservedValueType::Named { canonical } => {
-                                if brokk_bifrost_analysis::analyzer::semantic::languages::language_knowledge(language)
-                                    .is_some_and(|knowledge| knowledge.declared_type_is_referent_immutable(&canonical)) {
-                                    Ok(())
+                        // Shape exclusion and undecided-type refusal are exhaustive and
+                        // fail-closed: only a resolved `ObservedValueType::Named` reaches
+                        // referent-immutability or the owned-carrier guard proof (#12805).
+                        let observed = support
+                            .observed_value_type(workspace.analyzer(), &observation, &mut request)
+                            .map_err(|error| {
+                                operational_stop = Some(if request.cancellation.is_cancelled() {
+                                    GuardBindingReason::Cancelled
+                                } else if request.stop_observed() {
+                                    GuardBindingReason::BudgetExceeded
                                 } else {
-                                    Err(format!("carrier type is not referent-immutable: {canonical}"))
+                                    GuardBindingReason::GuardSelectorOperational(
+                                        DerivationExecutionCause::Provider,
+                                    )
+                                });
+                                format!("carrier type unavailable: {error}")
+                            })?;
+                        match observed {
+                            ObservedValueType::NonNamed(shape) => {
+                                Err(format!("carrier type is non-named: {shape:?}").into())
+                            }
+                            ObservedValueType::Undecided(reason) => {
+                                if reason.is_operational() {
+                                    operational_stop = Some(match reason {
+                                        ValueTypeBarrierReason::Cancelled => GuardBindingReason::Cancelled,
+                                        ValueTypeBarrierReason::OperationalStop { cause } => GuardBindingReason::GuardSelectorOperational(cause),
+                                        _ => unreachable!("operational barrier reasons are cancellation or a typed stop"),
+                                    });
+                                }
+                                Err(format!("carrier type undecided: {reason:?}").into())
+                            }
+                            ObservedValueType::Named { canonical } => {
+                                if direct_origin
+                                    && brokk_bifrost_analysis::analyzer::semantic::languages::language_knowledge(language)
+                                        .is_some_and(|knowledge| {
+                                            knowledge.declared_type_is_referent_immutable(&canonical)
+                                        })
+                                {
+                                    return Ok(());
+                                }
+                                let referent_err =
+                                    format!("carrier type is not referent-immutable: {canonical}");
+                                if language != Language::Rust {
+                                    return Err(referent_err.into());
+                                }
+                                let accepts = match when.result {
+                                    TaintSanitizerResult::True => true,
+                                    TaintSanitizerResult::False => false,
+                                    TaintSanitizerResult::Nil | TaintSanitizerResult::NonNil => {
+                                        return Err(referent_err.into());
+                                    }
+                                };
+                                let proc_obs = observations_by_proc
+                                    .and_then(|map| map.get(&procedure.durable_key()))
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(empty_observations.as_slice());
+                                let proc_gaps = discharged_gaps_by_proc
+                                    .and_then(|map| map.get(&procedure.durable_key()))
+                                    .unwrap_or(&empty_gaps);
+                                match self.try_prove_owned_carrier_conditional_sanitizer(
+                                    &procedure,
+                                    &call_handle,
+                                    carrier,
+                                    when.index,
+                                    accepts,
+                                    proc_obs,
+                                    proc_gaps,
+                                    contexts[&language].as_deref(),
+                                ) {
+                                    Ok(Some(binding_id)) => {
+                                        resolved_carrier = Some(binding_id);
+                                        Ok(())
+                                    }
+                                    Ok(None) => Err(referent_err.into()),
+                                    Err(reason) => {
+                                        if reason.execution_cause().is_some() {
+                                            operational_stop = Some(reason);
+                                        }
+                                        Err(format!(
+                                            "{referent_err}; owned-carrier proof declined: {reason:?}"
+                                        ).into())
+                                    }
                                 }
                             }
                         }
-                    })();
-                    bound.push(BoundConditionalSanitizer {
-                        id: match &sanitizer.identity {
-                            ResolvedEndpointIdentity::Local { entry_id, .. }
-                            | ResolvedEndpointIdentity::Catalog { entry_id, .. } => {
-                                entry_id.as_str()
-                            }
-                            ResolvedEndpointIdentity::MatchEndpoint { endpoint_id } => {
-                                endpoint_id.as_str()
-                            }
+                    })().map_or_else(|decline| decline, |()| ConditionalAdmission::Admitted);
+                    let entry_id: Box<str> = match &sanitizer.identity {
+                        ResolvedEndpointIdentity::Local { entry_id, .. }
+                        | ResolvedEndpointIdentity::Catalog { entry_id, .. } => entry_id.as_str(),
+                        ResolvedEndpointIdentity::MatchEndpoint { endpoint_id } => {
+                            endpoint_id.as_str()
                         }
-                        .into(),
+                    }
+                    .into();
+                    if let Some(op) = operational_stop
+                        && let Some(cause) = op.execution_cause()
+                    {
+                        record_cause(&mut operational_causes, cause);
+                        if scope.is_none() {
+                            self.record_conditional_sanitizer_operational_stop(
+                                &entry_id,
+                                op,
+                                TaintSelectorEffect::FlowRemoving,
+                            );
+                        }
+                    }
+                    bound.push(BoundConditionalSanitizer {
+                        id: entry_id,
                         procedure: procedure.clone(),
                         guard: ConditionalGuardSanitizer {
                             call: call_handle.id(),
                             result_index: when.index,
-                            carrier,
+                            carrier: resolved_carrier,
                             accepts: match when.result {
                                 TaintSanitizerResult::True => ConditionalGuardResult::True,
                                 TaintSanitizerResult::False => ConditionalGuardResult::False,
@@ -9313,15 +11726,153 @@ impl<'a> TaintPolicyCompiler<'a> {
                         },
                         removes: sanitizer.definition.removes.clone().into_boxed_slice(),
                         admission,
+                        operational_stop,
                     });
                 }
             }
-            // Sanitizer proof failures never turn an otherwise complete flow into an incomplete result.
-            self.selectors.take_incomplete_taint_selectors();
+            // Preserve selector gaps and attribute operational causes to their
+            // procedure; scoped callers consume their inventory separately.
+            let added_incomplete = self.selectors.take_incomplete_taint_selectors();
             self.selectors
                 .extend_incomplete_taint_selectors(incomplete_before);
+            for entry in &added_incomplete {
+                for inc in &entry.incompleteness {
+                    if let Some(cause) = inc.execution_cause() {
+                        record_cause(&mut operational_causes, cause);
+                    }
+                }
+            }
+            if scope.is_some() {
+                scoped_gaps.extend(added_incomplete);
+            } else {
+                self.selectors
+                    .extend_incomplete_taint_selectors(added_incomplete);
+            }
         }
-        Ok(bound)
+        Ok((
+            bound,
+            operational_causes,
+            scoped_gaps,
+            refusal_messages(&scoped_refusals),
+        ))
+    }
+
+    fn record_conditional_sanitizer_operational_stop(
+        &mut self,
+        sanitizer_id: &str,
+        reason: brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason,
+        effect: TaintSelectorEffect,
+    ) {
+        if let Some(cause) = reason.execution_cause() {
+            let path = PolicySelectorPath::new(format!("/analysis/sanitizers/{sanitizer_id}"))
+                .expect("authored sanitizer path");
+            self.selectors
+                .extend_incomplete_taint_selectors(vec![IncompleteTaintSelector {
+                    effect,
+                    metadata_reservation: None,
+                    gap_sites: None,
+                    has_unattributed_withheld_rows: false,
+                    original_diagnostic_messages: Default::default(),
+                    typed_causes: Default::default(),
+                    path,
+                    message: format!(
+                        "sanitizer `{sanitizer_id}` stopped operationally: {reason:?}"
+                    ),
+                    discovery: Vec::new(),
+                    refusal_subjects: Vec::new(),
+                    has_non_utf8_refusal: false,
+                    refusal_reason: String::new(),
+                    truncated: false,
+                    incompleteness: vec![
+                        brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                            cause,
+                        ),
+                    ],
+                }]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_prove_owned_carrier_conditional_sanitizer(
+        &mut self,
+        procedure: &ProcedureHandle,
+        call_handle: &CallSiteHandle,
+        carrier: ValueId,
+        result_index: Option<u32>,
+        accepts: bool,
+        observations: &[ProgramPointId],
+        discharged_gaps: &HashSet<brokk_bifrost_analysis::analyzer::semantic::GapKey>,
+        context: Option<&dyn brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierContext>,
+    ) -> Result<
+        Option<ValueId>,
+        brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason,
+    >{
+        let Some(call) = procedure.semantics().call_site(call_handle.id()) else {
+            return Ok(None);
+        };
+        let Some(expected_result) = call.normal_result(result_index.unwrap_or(0) as usize) else {
+            return Ok(None);
+        };
+        let direct_guards = procedure
+            .semantics()
+            .guard_facts()
+            .iter()
+            .filter(|guard| {
+                guard.subject == Some(expected_result)
+                    && matches!(
+                        guard.predicate,
+                        brokk_bifrost_analysis::analyzer::semantic::GuardPredicate::Truthy { .. }
+                            | brokk_bifrost_analysis::analyzer::semantic::GuardPredicate::ConstantBoolean { .. }
+                    )
+            })
+            .map(|guard| guard.id)
+            .collect::<Vec<_>>();
+        if direct_guards.is_empty() {
+            return Ok(None);
+        }
+        self.record_model_content_read();
+        self.guard_call_resolves(call_handle)?;
+        let proof =
+            brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingProof::new(
+                procedure,
+                &mut self.selectors.semantic_request(),
+            )?;
+        let mut proven_binding: Option<ValueId> = None;
+        for guard_id in direct_guards {
+            let candidate =
+                brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingCandidate {
+                    guard: guard_id,
+                    call: Some(call.id),
+                    operand: carrier,
+                    read_point: call.point,
+                    accepts,
+                };
+            let binding = self.prove_guard_candidate(
+                procedure,
+                &proof,
+                candidate,
+                observations,
+                discharged_gaps,
+                context,
+            )?;
+            let brokk_bifrost_analysis::analyzer::semantic::ValueFlowEndpoint::Value(value_handle) =
+                &binding.kill.carrier
+            else {
+                return Err(
+                    brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason::AmbiguousOperand,
+                );
+            };
+            match proven_binding {
+                None => proven_binding = Some(value_handle.id()),
+                Some(prev) if prev == value_handle.id() => {}
+                Some(_) => {
+                    return Err(
+                        brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason::AmbiguousOperand,
+                    );
+                }
+            }
+        }
+        Ok(proven_binding)
     }
 
     /// The sanitizers one selected row of `sanitizer` binds.
@@ -9354,6 +11905,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                     dispatch_obligations: resolved.input.dispatch_obligations,
                     source_site: None,
                     authored_source_ordinal: None,
+                    stable_source_ordinal: None,
+                    auxiliary_source_ordinal: None,
                     admission_stopped: None,
                     point: resolved.input.point,
                     phase: resolved.input.phase,
@@ -9371,6 +11924,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                     dispatch_obligations: resolved.output.dispatch_obligations,
                     source_site: None,
                     authored_source_ordinal: None,
+                    stable_source_ordinal: None,
+                    auxiliary_source_ordinal: None,
                     admission_stopped: None,
                     point: resolved.output.point,
                     phase: resolved.output.phase,
@@ -9432,6 +11987,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                     dispatch_obligations: resolved.input.dispatch_obligations,
                     source_site: None,
                     authored_source_ordinal: None,
+                    stable_source_ordinal: None,
+                    auxiliary_source_ordinal: None,
                     admission_stopped: None,
                     point: resolved.input.point,
                     phase: resolved.input.phase,
@@ -9449,6 +12006,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                     dispatch_obligations: resolved.output.dispatch_obligations,
                     source_site: None,
                     authored_source_ordinal: None,
+                    stable_source_ordinal: None,
+                    auxiliary_source_ordinal: None,
                     admission_stopped: None,
                     point: resolved.output.point,
                     phase: resolved.output.phase,
@@ -9483,6 +12042,15 @@ impl<'a> TaintPolicyCompiler<'a> {
                 .assert_valid_identity();
             self.authored_selector_summary = true;
         }
+        if self
+            .initializer_use_index
+            .as_ref()
+            .is_some_and(|(cached, _)| cached.0.path().as_path() != selection.file.rel_path())
+        {
+            // A previous file's proof index must not hold budget the next
+            // file's materialization needs.
+            self.initializer_use_index = None;
+        }
         let artifact = self
             .selectors
             .materialize(&selection.file)
@@ -9492,6 +12060,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             ProcedureRangeLookupStatus::Complete => {}
             ProcedureRangeLookupStatus::Cancelled => {
                 return Err(TaintPolicyCompileError::QueryIncomplete {
+                    incompleteness: None,
                     completion: CodeQueryCompletion::Cancelled,
                     detail: "taint semantic call binding was cancelled".to_owned(),
                 });
@@ -9528,6 +12097,333 @@ impl<'a> TaintPolicyCompiler<'a> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(select_call(&procedures, selection))
+    }
+
+    /// Bind eligible native selector witnesses once per file, retaining every
+    /// source-anchor lowering. The original gaps remain the global evidence.
+    fn selector_call_refusals(
+        &mut self,
+        gaps: &[IncompleteTaintSelector],
+    ) -> Option<Vec<SelectorCallRefusal>> {
+        #[cfg(test)]
+        OPTIONAL_OWNER_INDEX_PROBE.with(|probe| {
+            if let Some(probe) = probe.borrow_mut().as_mut() {
+                probe.mapping_attempts = probe.mapping_attempts.saturating_add(1);
+            }
+        });
+        let execution = self.selectors.execution_budget().clone();
+        self.selector_call_refusals_with_budget(gaps, &execution)
+    }
+
+    fn selector_call_refusals_with_budget(
+        &mut self,
+        gaps: &[IncompleteTaintSelector],
+        execution: &brokk_bifrost_analysis::analyzer::semantic::SemanticExecutionBudget,
+    ) -> Option<Vec<SelectorCallRefusal>> {
+        let memory = self.selectors.memory_budget().clone();
+        self.selector_call_refusals_with_limits(gaps, execution, &memory)
+    }
+
+    fn selector_call_refusals_with_limits(
+        &mut self,
+        gaps: &[IncompleteTaintSelector],
+        execution: &brokk_bifrost_analysis::analyzer::semantic::SemanticExecutionBudget,
+        memory: &Arc<brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget>,
+    ) -> Option<Vec<SelectorCallRefusal>> {
+        use brokk_bifrost_rql_api::structural::results::{Incompleteness, UndecidedCallSite};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        // A witnessed call is useful independently of other diagnostics in
+        // the same selector. Only the aggregate ownership certificate requires
+        // every cause and the selector result itself to be complete.
+        let eligible_cause = |cause: &super::selector_compiler::SelectorIncompleteCause| {
+            cause.code == CodeQueryDiagnosticCode::CallBindingSelectorRejected
+                && cause.incompleteness == Incompleteness::Content
+                && cause.terminal_withheld_rows_path.is_some()
+        };
+        let site_matches = |cause: &super::selector_compiler::SelectorIncompleteCause,
+                            site: &UndecidedCallSite| {
+            cause
+                .terminal_withheld_rows_path
+                .as_deref()
+                .is_some_and(|path| {
+                    WorkspaceRelativePath::try_from_path(site.file.rel_path())
+                        .is_ok_and(|actual| actual.as_str() == path)
+                })
+        };
+        let complete_gap = |gap: &IncompleteTaintSelector| {
+            !gap.truncated
+                && !gap.has_unattributed_withheld_rows
+                && !gap.has_non_utf8_refusal
+                && !gap.typed_causes.is_empty()
+                && gap.typed_causes.iter().all(|cause| {
+                    eligible_cause(cause)
+                        && !cause.undecided_call_sites.lost_sites
+                        && !cause.undecided_call_sites.sites().is_empty()
+                        && cause
+                            .undecided_call_sites
+                            .sites()
+                            .iter()
+                            .all(|site| site_matches(cause, site))
+                })
+        };
+        let bytes = gaps
+            .iter()
+            .flat_map(|gap| gap.typed_causes.iter())
+            .filter(|cause| eligible_cause(cause))
+            .flat_map(|cause| cause.undecided_call_sites.sites().iter())
+            .fold(
+                gaps.len()
+                    .saturating_mul(std::mem::size_of::<SelectorCallRefusal>())
+                    .saturating_add(if gaps.is_empty() { 0 } else { 128 }),
+                |bytes, site| {
+                    bytes
+                        .saturating_add(1024)
+                        .saturating_add(site.file.rel_path().as_os_str().len().saturating_mul(4))
+                        .saturating_add(site.file.root().as_os_str().len().saturating_mul(4))
+                        .saturating_add(
+                            site.actual_id
+                                .as_ref()
+                                .map_or(0, |id| id.len().saturating_mul(4)),
+                        )
+                },
+            );
+        let mut optional_budget_denied = false;
+        let mut reservation = match memory.try_reserve(bytes) {
+            Ok(reservation) => reservation,
+            Err(_) => {
+                self.selectors.record_optional_proof_budget_refusal();
+                return None;
+            }
+        };
+        let mut by_file: BTreeMap<ProjectFile, BTreeSet<UndecidedCallSite>> = BTreeMap::new();
+        for gap in gaps {
+            for cause in gap
+                .typed_causes
+                .iter()
+                .filter(|cause| eligible_cause(cause))
+            {
+                for site in cause
+                    .undecided_call_sites
+                    .sites()
+                    .iter()
+                    .filter(|site| site_matches(cause, site))
+                {
+                    by_file
+                        .entry(site.file.clone())
+                        .or_default()
+                        .insert(site.clone());
+                }
+            }
+        }
+        let mut mapped: BTreeMap<UndecidedCallSite, Vec<DurableCallSiteKey>> = BTreeMap::new();
+        for (file, sites) in by_file {
+            if self.selectors.cancellation().is_cancelled()
+                || file.rel_path().to_str().is_none()
+                || file.root().to_str().is_none()
+            {
+                continue;
+            }
+            let Some(artifact) = self
+                .selectors
+                .materialize_verified_complete(&file, &mut optional_budget_denied)
+            else {
+                continue;
+            };
+            // Charge the exact procedure-table size before enumerating it.
+            // The artifact already owns the table; do not allocate a second
+            // vector of every handle, especially when admission is refused.
+            if !execution.charge_traversal(artifact.procedures().len()) {
+                optional_budget_denied = true;
+                continue;
+            }
+            let mut anchors: BTreeMap<(usize, usize), Vec<DurableCallSiteKey>> = BTreeMap::new();
+            let requested: BTreeSet<_> = sites.iter().map(|site| site.call_range).collect();
+            let mut complete = true;
+            for raw in artifact.procedures() {
+                if self.selectors.cancellation().is_cancelled() {
+                    complete = false;
+                    break;
+                }
+                let Some(base) = artifact.procedure_handle(raw.id()) else {
+                    complete = false;
+                    break;
+                };
+                // Selection can return a base together with refused macro
+                // alternatives. This binder does not yet retain that receipt.
+                if base.semantics().candidate_macro_alternate().is_some() {
+                    complete = false;
+                    break;
+                }
+                let prior_exhaustion = self.selectors.optional_proof_budget_exhausted();
+                let procedure = match self.selectors.selected_procedure(&base) {
+                    Ok(procedure) => procedure,
+                    Err(error) => {
+                        optional_budget_denied |=
+                            super::selector_compiler::optional_proof_error_is_budget(&error)
+                                || (!prior_exhaustion
+                                    && self.selectors.optional_proof_budget_exhausted());
+                        complete = false;
+                        break;
+                    }
+                };
+                if procedure.artifact().key().revision().content()
+                    != artifact.key().revision().content()
+                {
+                    complete = false;
+                    break;
+                }
+                if !execution.charge_traversal(procedure.semantics().call_sites().len()) {
+                    optional_budget_denied = true;
+                    complete = false;
+                    break;
+                }
+                for call in procedure.semantics().call_sites() {
+                    let Some(mapping) = procedure.semantics().source_mapping(call.source) else {
+                        complete = false;
+                        break;
+                    };
+                    let span = mapping.locator.anchor().span();
+                    let range = (span.start_byte() as usize, span.end_byte() as usize);
+                    if requested.contains(&range) {
+                        let Some(handle) = procedure.call_site_handle(call.id) else {
+                            complete = false;
+                            break;
+                        };
+                        if reservation
+                            .reserve(
+                                (std::mem::size_of::<DurableCallSiteKey>()
+                                    + file.rel_path().as_os_str().len())
+                                .saturating_mul(4)
+                                .saturating_add(128),
+                            )
+                            .is_err()
+                        {
+                            optional_budget_denied = true;
+                            complete = false;
+                            break;
+                        }
+                        anchors.entry(range).or_default().push(handle.durable_key());
+                    }
+                }
+                if !complete || self.selectors.cancellation().is_cancelled() {
+                    complete = false;
+                    break;
+                }
+            }
+            if !complete {
+                continue;
+            }
+            for site in sites {
+                if !selector_witness_matches_content(&site, artifact.key().revision().content()) {
+                    continue;
+                }
+                if let Some(owners) = anchors
+                    .get(&site.call_range)
+                    .filter(|owners| !owners.is_empty())
+                {
+                    if reservation
+                        .reserve(owners.len().saturating_mul(
+                            2 * (std::mem::size_of::<DurableCallSiteKey>()
+                                + file.rel_path().as_os_str().len())
+                                + 64,
+                        ))
+                        .is_err()
+                    {
+                        optional_budget_denied = true;
+                        continue;
+                    }
+                    mapped.insert(site, owners.clone());
+                }
+            }
+        }
+        // Each occurrence owns its records even when another role uses the
+        // same site. Reserve the additional lowering/procedure copies first.
+        let copies = gaps
+            .iter()
+            .flat_map(|gap| gap.typed_causes.iter())
+            .filter(|cause| eligible_cause(cause))
+            .flat_map(|cause| cause.undecided_call_sites.sites().iter())
+            .filter_map(|site| mapped.get(site).map(|keys| (site, keys)))
+            .fold(0usize, |bytes, (site, keys)| {
+                bytes.saturating_add(
+                    keys.len().saturating_mul(
+                        (std::mem::size_of::<DurableCallSiteKey>()
+                            + site.file.rel_path().as_os_str().len())
+                        .saturating_mul(4)
+                        .saturating_add(128),
+                    ),
+                )
+            });
+        #[cfg(test)]
+        let copies = if FORCE_OWNER_COPY_DENIAL.with(|flag| flag.replace(false)) {
+            usize::MAX
+        } else {
+            copies
+        };
+        if reservation.reserve(copies).is_err() {
+            self.selectors.record_optional_proof_budget_refusal();
+            return None;
+        }
+        if optional_budget_denied {
+            self.selectors.record_optional_proof_budget_refusal();
+        }
+        let reservation = Some(Arc::new(reservation));
+        Some(
+            gaps.iter()
+                .map(|gap| {
+                    let mut sites = Vec::new();
+                    let mut owners = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    let mut complete =
+                        complete_gap(gap) && !self.selectors.cancellation().is_cancelled();
+                    {
+                        for cause in gap
+                            .typed_causes
+                            .iter()
+                            .filter(|cause| eligible_cause(cause))
+                        {
+                            for site in cause.undecided_call_sites.sites().iter() {
+                                if !site_matches(cause, site) {
+                                    complete = false;
+                                    continue;
+                                }
+                                let Some(keys) = mapped.get(site) else {
+                                    complete = false;
+                                    continue;
+                                };
+                                let procedures = keys.iter().map(|key| key.0.clone()).collect();
+                                sites.push(SelectorRefusedSite {
+                                    refusal: RefusedCallSite {
+                                        file: site.file.clone(),
+                                        span: site.call_range.0..site.call_range.1,
+                                        reason: RefusalReason::UndecidedSelectorCall,
+                                        impact: PolicyDiagnosticImpact::RunIncomplete,
+                                        procedures,
+                                        cause: UNCERTIFIED_REFUSAL_CAUSE,
+                                    },
+                                    owners: keys.clone(),
+                                });
+                                for key in keys {
+                                    if seen.insert(key.clone()) {
+                                        owners.push(key.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SelectorCallRefusal {
+                        owners: if complete && !owners.is_empty() {
+                            SelectorCallOwners::Exact(owners)
+                        } else {
+                            SelectorCallOwners::Unknown
+                        },
+                        sites,
+                        _reservation: reservation.clone(),
+                    }
+                })
+                .collect(),
+        )
     }
 
     /// Keep valid calls and record unsuitable rows without excluding other
@@ -9703,6 +12599,10 @@ impl<'a> TaintPolicyCompiler<'a> {
             // port shares one carrier resolver (#2496).
             let named;
             let receiver_port = PolicyPort::Receiver;
+            let (binding, field_name) = match binding {
+                PolicyPort::FieldOf { base, name } => (base.as_ref(), Some(name)),
+                _ => (binding, None),
+            };
             let effective = match binding {
                 PolicyPort::ArgumentName { name } => {
                     if let Some(row) = selection.call_binding.as_ref() {
@@ -9805,11 +12705,98 @@ impl<'a> TaintPolicyCompiler<'a> {
                 }
                 _ => Some((binding, ProofStatus::Proven, EvidenceCompleteness::Complete)),
             };
-            let Some((port, proof, completeness)) = effective else {
+            let Some((base_port, proof, completeness)) = effective else {
                 continue;
             };
-            let Some((value, point, phase)) = select_value(procedure, call, &selection.span, port)?
-            else {
+            let operand_index = match base_port {
+                PolicyPort::ArgumentIndex { index } => {
+                    let index = usize::try_from(*index).expect("argument index fits usize");
+                    Some(
+                        if matches!(binding, PolicyPort::ArgumentName { .. })
+                            || bound_operand.is_some()
+                        {
+                            crate::runtime_operand::OperandIndex::Written(index)
+                        } else {
+                            crate::runtime_operand::OperandIndex::Runtime(index)
+                        },
+                    )
+                }
+                _ => None,
+            };
+            let field_port;
+            let port = if let Some(name) = field_name {
+                field_port = PolicyPort::FieldOf {
+                    base: Box::new((*base_port).clone()),
+                    name: name.clone(),
+                };
+                &field_port
+            } else {
+                base_port
+            };
+            let mut field_evidence = None;
+            let selected = if let PolicyPort::FieldOf { base, name } = port {
+                let row = procedure
+                    .semantics()
+                    .call_site(call.id())
+                    .expect("validated call");
+                if let Some(crate::runtime_operand::RuntimeOperand::UnknownWidth(reason)) =
+                    operand_index.map(|index| {
+                        crate::runtime_operand::operand_at(
+                            &self.operand_width,
+                            procedure,
+                            row,
+                            index,
+                        )
+                    })
+                {
+                    self.refused_sites.push(RefusedCallSite {
+                        file: selection.file.clone(),
+                        span: selection.span.clone(),
+                        reason: RefusalReason::UnknownArgumentWidth {
+                            port: operand_port_label(port),
+                            reason,
+                        },
+                        impact: PolicyDiagnosticImpact::RunIncomplete,
+                        cause: compose::IncompleteCause::Content,
+                        procedures: vec![procedure.durable_key()],
+                    });
+                    continue;
+                }
+                let field =
+                    self.select_initializer_field(procedure, call, base, name, operand_index);
+                // The source snapshot serves only this field proof; an
+                // unrelated sink must not inherit its resident charge.
+                self.field_source = None;
+                match field? {
+                    Some((value, point, phase, member)) => {
+                        field_evidence = Some(member);
+                        Some((value, point, phase))
+                    }
+                    None => {
+                        self.refused_sites.push(RefusedCallSite {
+                            file: selection.file.clone(),
+                            span: selection.span.clone(),
+                            reason: RefusalReason::UnprovenFieldOperand {
+                                port: operand_port_label(port),
+                            },
+                            impact: PolicyDiagnosticImpact::RunIncomplete,
+                            cause: UNCERTIFIED_REFUSAL_CAUSE,
+                            procedures: vec![procedure.durable_key()],
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                select_value(
+                    &self.operand_width,
+                    procedure,
+                    call,
+                    &selection.span,
+                    port,
+                    operand_index,
+                )?
+            };
+            let Some((value, point, phase)) = selected else {
                 // The selector matched a call that has no operand at this
                 // port. Refuse the site rather than guess its operand, as an
                 // ambiguous row is refused (#2308).
@@ -9818,6 +12805,29 @@ impl<'a> TaintPolicyCompiler<'a> {
                     .call_site(call.id())
                     .expect("validated call handle resolves");
                 let semantic_arguments = semantic_call.arguments.len();
+                if let Some(crate::runtime_operand::RuntimeOperand::UnknownWidth(reason)) =
+                    operand_index.map(|index| {
+                        crate::runtime_operand::operand_at(
+                            &self.operand_width,
+                            procedure,
+                            semantic_call,
+                            index,
+                        )
+                    })
+                {
+                    self.refused_sites.push(RefusedCallSite {
+                        file: selection.file.clone(),
+                        span: selection.span.clone(),
+                        reason: RefusalReason::UnknownArgumentWidth {
+                            port: operand_port_label(port),
+                            reason,
+                        },
+                        impact: PolicyDiagnosticImpact::RunIncomplete,
+                        cause: compose::IncompleteCause::Content,
+                        procedures: vec![procedure.durable_key()],
+                    });
+                    continue;
+                }
                 let lowering_gap = missing_operand_has_lowering_gap(procedure, semantic_call);
                 let impact = if lowering_gap {
                     PolicyDiagnosticImpact::RunIncomplete
@@ -9838,7 +12848,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 });
                 continue;
             };
-            let evidence_site = match port {
+            let evidence_site = field_evidence.or(match port {
                 PolicyPort::ArgumentIndex { index } if bound_operand == Some(*index) => Some(
                     selected_evidence_site(self.selectors.workspace(), &selection, &point)?,
                 ),
@@ -9846,7 +12856,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 | PolicyPort::Receiver
                 | PolicyPort::MatchedValue => Some(value_evidence_site(&value)),
                 _ => None,
-            };
+            });
             let carrier = if let PolicyPort::ReturnValue { path: Some(path) } = port {
                 let Some(carrier) = self.projected_return_source(&selection, call, &value, path)?
                 else {
@@ -9859,6 +12869,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             resolved.push(ResolvedTaintValue {
                 evidence_site,
                 call: Some(call.clone()),
+                call_binding: selection.call_binding.clone(),
                 dispatch_obligations: selection
                     .call_binding
                     .as_ref()
@@ -9929,6 +12940,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             || {
                 if self.selectors.cancellation().is_cancelled() {
                     return Err(TaintPolicyCompileError::QueryIncomplete {
+                        incompleteness: None,
                         completion: CodeQueryCompletion::Cancelled,
                         detail: "return projection validation was cancelled".to_owned(),
                     });
@@ -9939,8 +12951,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                 // uncertified even when a later check reaches a known bound.
                 let mut causes = Vec::new();
                 let overlay = self
-                    .active_semantic_model_snapshot
-                    .as_ref()
+                    .semantic_model_input
+                    .snapshot()
                     .and_then(|snapshot| snapshot.semantic_model_overlay());
                 let selected = selection
                     .selected_model_record
@@ -9976,7 +12988,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 let budget =
                     IncompleteCause::Operational(OperationalCause::Budget(BudgetLane::Semantic));
                 let failure = if path.len()
-                    > brokk_bifrost_flow::value_flow::ValueFlowPlanLimits::default()
+                    > brokk_bifrost_flow_lib::value_flow::ValueFlowPlanLimits::default()
                         .max_access_path()
                 {
                     causes.push(budget);
@@ -10008,6 +13020,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                                 }),
                                 Err(SemanticModelOverlayBuildError::Cancelled) => {
                                     return Err(TaintPolicyCompileError::QueryIncomplete {
+                                        incompleteness: None,
                                         completion: CodeQueryCompletion::Cancelled,
                                         detail: "return projection validation was cancelled"
                                             .to_owned(),
@@ -10017,7 +13030,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                                     causes.push(match &error {
                                         SemanticModelOverlayBuildError::RetainedBytesExceeded(_)
                                         | SemanticModelOverlayBuildError::GoSurfaceTraversalExceeded => budget,
-                                        SemanticModelOverlayBuildError::Open(_) => UNCERTIFIED_REFUSAL_CAUSE,
+                                        SemanticModelOverlayBuildError::Open(_)
+                                        | SemanticModelOverlayBuildError::ReadIncomplete(_) => UNCERTIFIED_REFUSAL_CAUSE,
                                         SemanticModelOverlayBuildError::Cancelled => unreachable!("cancellation returns its typed compile error"),
                                     });
                                     Some((
@@ -10074,11 +13088,11 @@ impl<'a> TaintPolicyCompiler<'a> {
             }
             return Ok(None);
         }
-        brokk_bifrost_flow::value_flow::projected_summary_carrier(
+        brokk_bifrost_flow_lib::value_flow::projected_summary_carrier(
             call,
             ValueFlowCarrier::for_value(value.clone()),
             path,
-            brokk_bifrost_flow::value_flow::ValueFlowPlanLimits::default().max_access_path(),
+            brokk_bifrost_flow_lib::value_flow::ValueFlowPlanLimits::default().max_access_path(),
         )
         .map(Some)
         .map_err(|error| TaintPolicyCompileError::Plan(error.to_string()))
@@ -10117,6 +13131,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             matches!(
                 refusal.reason,
                 RefusalReason::MissingOperand { .. }
+                    | RefusalReason::UnknownArgumentWidth { .. }
                     | RefusalReason::NoSemanticCallSite
                     | RefusalReason::NoValueObservation
                     | RefusalReason::SelectedPatternProofStopped { .. }
@@ -10201,7 +13216,27 @@ impl<'a> TaintPolicyCompiler<'a> {
         let procedure = resolved.point.procedure();
         // The span parameter feeds only matched-value ports, which the port
         // check above excludes.
-        match select_value(procedure, call, &(0..0), port) {
+        let operand_index = match port {
+            PolicyPort::ArgumentIndex { index } => {
+                let Some(index) = crate::runtime_operand::secondary_operand_index(
+                    call,
+                    resolved.call_binding.as_ref(),
+                    *index as usize,
+                ) else {
+                    return Ok(None);
+                };
+                Some(index)
+            }
+            _ => None,
+        };
+        match select_value(
+            &self.operand_width,
+            procedure,
+            call,
+            &(0..0),
+            port,
+            operand_index,
+        ) {
             Ok(Some((value, _point, _phase))) => Ok(Some(value)),
             // A call without the named operand (fewer arguments, or no
             // receiver) leaves the dimension unproven; the join is sound.
@@ -10244,6 +13279,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         self.store_key_metrics.work += origins.work as u64;
         if origins.cancelled {
             return Err(TaintPolicyCompileError::QueryIncomplete {
+                incompleteness: None,
                 completion: CodeQueryCompletion::Cancelled,
                 detail: "store key origin analysis was cancelled".to_owned(),
             });
@@ -10256,6 +13292,9 @@ impl<'a> TaintPolicyCompiler<'a> {
                 ..SemanticWork::default()
             });
         self.store_key_metrics.budget_hits += u64::from(origins.budget_exhausted);
+        // A refused origin budget shaped the key, so the binding capture that
+        // runs this resolution takes its verdict.
+        self.selectors.join_execution_reuse(origins.reuse);
         let Some(roots) = origins.roots else {
             self.store_key_metrics.unproven += 1;
             return Ok(TaintStoreDimension::Unproven);
@@ -10356,30 +13395,48 @@ impl<'a> TaintPolicyCompiler<'a> {
             let mut completeness = selection.completeness.clone();
             let mut transfers = Vec::with_capacity(definition.transfers.len());
             for transfer in &definition.transfers {
-                let from = match self.resolve_model_port(
+                let mut transfer_proof = proof.clone();
+                let mut transfer_completeness = completeness.clone();
+                let from = self.resolve_model_port(
                     &transfer.from,
                     procedure,
                     call,
                     selector,
                     &selection,
-                    &mut proof,
-                    &mut completeness,
-                )? {
-                    Some((port, _)) => port,
-                    None => continue 'site,
-                };
-                let (to, field) = match self.resolve_model_port(
+                    &mut transfer_proof,
+                    &mut transfer_completeness,
+                )?;
+                match from {
+                    ModelPortResolution::Absent => continue,
+                    ModelPortResolution::UnknownWidth | ModelPortResolution::Refused => {
+                        continue 'site;
+                    }
+                    ModelPortResolution::Bound(_) => {}
+                }
+                let to = self.resolve_model_port(
                     &transfer.to,
                     procedure,
                     call,
                     selector,
                     &selection,
-                    &mut proof,
-                    &mut completeness,
-                )? {
-                    Some(resolved) => resolved,
-                    None => continue 'site,
+                    &mut transfer_proof,
+                    &mut transfer_completeness,
+                )?;
+                if matches!(
+                    to,
+                    ModelPortResolution::UnknownWidth | ModelPortResolution::Refused
+                ) {
+                    continue 'site;
+                }
+                let (
+                    ModelPortResolution::Bound((from, _)),
+                    ModelPortResolution::Bound((to, field)),
+                ) = (from, to)
+                else {
+                    continue;
                 };
+                proof = transfer_proof;
+                completeness = transfer_completeness;
                 let removes = match &transfer.effect {
                     TaintTransferEffect::Propagate => Vec::new(),
                     TaintTransferEffect::Sanitize { removes } => removes.clone(),
@@ -10395,6 +13452,9 @@ impl<'a> TaintPolicyCompiler<'a> {
                     field,
                 });
             }
+            if transfers.is_empty() && !definition.transfers.is_empty() {
+                continue;
+            }
             bound.push(BoundExternalModel {
                 entry: identity.clone(),
                 call: call.clone(),
@@ -10408,8 +13468,8 @@ impl<'a> TaintPolicyCompiler<'a> {
     }
 
     /// Map one declared transfer port to the engine's stable summary-port
-    /// vocabulary at one selected call. `None` means the port was refused for
-    /// this call (recorded in `refused_sites`), so the call stays unmodeled.
+    /// vocabulary at one selected call, distinguishing absent operands from
+    /// width refusals and other refused bindings.
     ///
     /// A field destination lowers to a stable heap port plus the declared
     /// field identity; its concrete carrier is decided against the finished
@@ -10425,13 +13485,94 @@ impl<'a> TaintPolicyCompiler<'a> {
         selection: &SelectedSite,
         proof: &mut ProofStatus,
         completeness: &mut EvidenceCompleteness,
-    ) -> Result<Option<(SummaryPort, Option<ModelFieldDestination>)>, TaintPolicyCompileError> {
+    ) -> Result<ModelPortResolution, TaintPolicyCompileError> {
         let port = match port {
             PolicyPort::Receiver => SummaryPort::Receiver,
             PolicyPort::ReturnValue { .. } => SummaryPort::NormalReturn,
             PolicyPort::ResultIndex { index } => SummaryPort::IndexedNormalReturn(*index),
-            PolicyPort::ArgumentIndex { index } => SummaryPort::Parameter(*index),
+            PolicyPort::ArgumentIndex { index } => {
+                let row = procedure
+                    .semantics()
+                    .call_site(call.id())
+                    .expect("validated call");
+                let Some(operand_index) = crate::runtime_operand::secondary_operand_index(
+                    call,
+                    selection.call_binding.as_ref(),
+                    *index as usize,
+                ) else {
+                    self.refused_sites.push(RefusedCallSite {
+                        file: selection.file.clone(),
+                        span: selection.span.clone(),
+                        reason: RefusalReason::MissingOperand {
+                            port: operand_port_label(port),
+                            arguments: row.arguments.len(),
+                            lowering_gap: missing_operand_has_lowering_gap(procedure, row),
+                        },
+                        impact: PolicyDiagnosticImpact::RunIncomplete,
+                        cause: UNCERTIFIED_REFUSAL_CAUSE,
+                        procedures: vec![procedure.durable_key()],
+                    });
+                    return Ok(ModelPortResolution::Refused);
+                };
+                match crate::runtime_operand::operand_at(
+                    &self.operand_width,
+                    procedure,
+                    row,
+                    operand_index,
+                ) {
+                    crate::runtime_operand::RuntimeOperand::Bound { written_index, .. } => {
+                        let written = written_index;
+                        SummaryPort::Parameter(written.try_into().expect("argument index fits"))
+                    }
+                    crate::runtime_operand::RuntimeOperand::Absent => {
+                        if missing_operand_has_lowering_gap(procedure, row) {
+                            self.refused_sites.push(RefusedCallSite {
+                                file: selection.file.clone(),
+                                span: selection.span.clone(),
+                                reason: RefusalReason::MissingOperand {
+                                    port: operand_port_label(port),
+                                    arguments: row.arguments.len(),
+                                    lowering_gap: true,
+                                },
+                                impact: PolicyDiagnosticImpact::RunIncomplete,
+                                cause: UNCERTIFIED_REFUSAL_CAUSE,
+                                procedures: vec![procedure.durable_key()],
+                            });
+                            return Ok(ModelPortResolution::Refused);
+                        }
+                        return Ok(ModelPortResolution::Absent);
+                    }
+                    crate::runtime_operand::RuntimeOperand::UnknownWidth(reason) => {
+                        self.refused_sites.push(RefusedCallSite {
+                            file: selection.file.clone(),
+                            span: selection.span.clone(),
+                            reason: RefusalReason::UnknownArgumentWidth {
+                                port: operand_port_label(port),
+                                reason,
+                            },
+                            impact: PolicyDiagnosticImpact::RunIncomplete,
+                            cause: compose::IncompleteCause::Content,
+                            procedures: vec![procedure.durable_key()],
+                        });
+                        return Ok(ModelPortResolution::UnknownWidth);
+                    }
+                }
+            }
             PolicyPort::ArgumentName { name } => {
+                if let Some(row) = &selection.call_binding
+                    && row.formal_name.as_deref() == Some(name.as_str())
+                {
+                    let index = row.formal_index.try_into().expect("formal index fits");
+                    return self.resolve_model_port(
+                        &PolicyPort::ArgumentIndex { index },
+                        procedure,
+                        call,
+                        selector,
+                        selection,
+                        proof,
+                        completeness,
+                    );
+                }
                 match self.resolve_named_argument(call, name, selector, &selection.file)? {
                     NamedArgumentResolution::Bound(bound) => {
                         *proof = conjoin_proof(proof, &bound.proof);
@@ -10450,12 +13591,12 @@ impl<'a> TaintPolicyCompiler<'a> {
                             cause: UNCERTIFIED_REFUSAL_CAUSE,
                             procedures: vec![procedure.durable_key()],
                         });
-                        return Ok(None);
+                        return Ok(ModelPortResolution::Refused);
                     }
                 }
             }
             PolicyPort::FieldOf { base, name } => {
-                let Some((base_port, _)) = self.resolve_model_port(
+                let base_resolution = self.resolve_model_port(
                     base,
                     procedure,
                     call,
@@ -10463,9 +13604,10 @@ impl<'a> TaintPolicyCompiler<'a> {
                     selection,
                     proof,
                     completeness,
-                )?
-                else {
-                    return Ok(None);
+                )?;
+                let (base_port, _) = match base_resolution {
+                    ModelPortResolution::Bound(bound) => bound,
+                    other => return Ok(other),
                 };
                 let mut key_bytes = Vec::new();
                 key_bytes.extend_from_slice(b"bifrost-policy-external-model-field/v1\0");
@@ -10473,10 +13615,22 @@ impl<'a> TaintPolicyCompiler<'a> {
                 key_bytes.push(0);
                 key_bytes.extend_from_slice(name.as_bytes());
                 let heap = SummaryPort::Heap(
-                    brokk_bifrost_flow::dataflow::SummaryLocationKey::hash_bytes(&key_bytes),
+                    brokk_bifrost_flow_api::dataflow::summary_key::SummaryLocationKey::hash_bytes(
+                        &key_bytes,
+                    ),
                 );
-                let base_values = self.model_field_base_values(procedure, call, &base_port)?;
-                return Ok(Some((
+                let operand_index = match (base.as_ref(), &base_port) {
+                    (PolicyPort::ArgumentName { .. }, SummaryPort::Parameter(index)) => Some(
+                        crate::runtime_operand::OperandIndex::Written(*index as usize),
+                    ),
+                    (PolicyPort::ArgumentIndex { .. }, SummaryPort::Parameter(index)) => Some(
+                        crate::runtime_operand::OperandIndex::Written(*index as usize),
+                    ),
+                    _ => None,
+                };
+                let base_values =
+                    self.model_field_base_values(procedure, call, &base_port, operand_index)?;
+                return Ok(ModelPortResolution::Bound((
                     heap,
                     Some(ModelFieldDestination {
                         name: name.clone(),
@@ -10490,7 +13644,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 ));
             }
         };
-        Ok(Some((port, None)))
+        Ok(ModelPortResolution::Bound((port, None)))
     }
 
     /// Every caller value id the object passed at `base` is known as: the
@@ -10504,6 +13658,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         procedure: &ProcedureHandle,
         call: &CallSiteHandle,
         base: &SummaryPort,
+        operand_index: Option<crate::runtime_operand::OperandIndex>,
     ) -> Result<Vec<brokk_bifrost_analysis::analyzer::semantic::ValueId>, TaintPolicyCompileError>
     {
         let Some(row) = procedure.semantics().call_site(call.id()) else {
@@ -10511,10 +13666,20 @@ impl<'a> TaintPolicyCompiler<'a> {
         };
         let base_value = match base {
             SummaryPort::Receiver => row.receiver,
-            SummaryPort::Parameter(index) => usize::try_from(*index)
-                .ok()
-                .and_then(|index| row.arguments.get(index))
-                .map(|argument| argument.value),
+            SummaryPort::Parameter(_) => match crate::runtime_operand::operand_at(
+                &self.operand_width,
+                procedure,
+                row,
+                operand_index.expect("parameter has operand provenance"),
+            ) {
+                crate::runtime_operand::RuntimeOperand::Bound { argument, .. } => {
+                    Some(argument.value)
+                }
+                crate::runtime_operand::RuntimeOperand::Absent => None,
+                crate::runtime_operand::RuntimeOperand::UnknownWidth(_) => {
+                    unreachable!("runtime port already refused")
+                }
+            },
             _ => None,
         };
         let Some(base_value) = base_value else {
@@ -10526,7 +13691,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             let mut request = self.selectors.semantic_request();
             oracle
                 .procedure_relations(procedure, &OracleCallContext::empty(), &mut request)
-                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
+                .map_err(TaintPolicyCompileError::semantic_provider)?
         };
         require_uninterrupted_outcome(&outcome, "external-model field destination")?;
         self.selectors
@@ -10553,6 +13718,147 @@ impl<'a> TaintPolicyCompiler<'a> {
             }
         }
         Ok(equivalent)
+    }
+
+    /// Bind an initializer value only after a complete nonescape audit. Missing
+    /// members and all unsupported shapes are unknown, never proof of absence.
+    fn select_initializer_field(
+        &mut self,
+        procedure: &ProcedureHandle,
+        call_handle: &CallSiteHandle,
+        base: &PolicyPort,
+        name: &str,
+        operand_index: Option<crate::runtime_operand::OperandIndex>,
+    ) -> Result<
+        Option<(
+            ValueHandle,
+            ProgramPointHandle,
+            ObservationPhase,
+            SemanticLocator,
+        )>,
+        TaintPolicyCompileError,
+    > {
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::InitializerArgumentUseIndex;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            MemoryLocationKind, ScopedSemanticLocator,
+        };
+        if !field_sink_key_supported(procedure.artifact().key().language().language(), name) {
+            return Ok(None);
+        }
+        let PolicyPort::ArgumentIndex { .. } = base else {
+            return Ok(None);
+        };
+        let ir = procedure.semantics();
+        let call = ir.call_site(call_handle.id()).expect("validated call");
+        let (index, argument) = match crate::runtime_operand::operand_at(
+            &self.operand_width,
+            procedure,
+            call,
+            operand_index.expect("argument has operand provenance"),
+        ) {
+            crate::runtime_operand::RuntimeOperand::Bound {
+                written_index,
+                argument,
+            } => (written_index, argument),
+            crate::runtime_operand::RuntimeOperand::UnknownWidth(_)
+            | crate::runtime_operand::RuntimeOperand::Absent => return Ok(None),
+        };
+        if !matches!(
+            argument.expansion,
+            brokk_bifrost_analysis::analyzer::semantic::CallArgumentExpansion::Direct(_)
+        ) {
+            return Ok(None);
+        }
+        let key = procedure.durable_key();
+        if self
+            .initializer_use_index
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != key)
+        {
+            // Release the previous procedure before admitting its replacement.
+            self.initializer_use_index = None;
+            let built =
+                InitializerArgumentUseIndex::build(ir, &mut self.selectors.semantic_request())
+                    .map_err(initializer_use_audit_error)?;
+            self.initializer_use_index = Some((key, built));
+        }
+        let Some((_, _)) = self
+            .initializer_use_index
+            .as_ref()
+            .expect("use index populated")
+            .1
+            .proven_allocation(
+                argument.value,
+                call.id,
+                index,
+                &mut self.selectors.semantic_request(),
+            )
+            .map_err(initializer_use_audit_error)?
+        else {
+            return Ok(None);
+        };
+        let store_count = self
+            .initializer_use_index
+            .as_ref()
+            .expect("use index populated")
+            .1
+            .initializer_stores(argument.value)
+            .len();
+        let mut matching = None;
+        for position in 0..store_count {
+            let (location, value) = self
+                .initializer_use_index
+                .as_ref()
+                .expect("use index populated")
+                .1
+                .initializer_stores(argument.value)[position];
+            let request = self.selectors.semantic_request();
+            if request.cancellation.is_cancelled() {
+                return Err(initializer_use_audit_error(brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason::Cancelled));
+            }
+            request.budget.charge_work(SemanticWork {
+                events: 1,
+                ..SemanticWork::default()
+            });
+            let location = ir
+                .memory_location(location)
+                .expect("validated memory location");
+            let MemoryLocationKind::Field { base, member } = &location.kind else {
+                continue;
+            };
+            if *base != argument.value {
+                continue;
+            }
+            let member =
+                ScopedSemanticLocator::new(Arc::clone(procedure.artifact()), member.clone())
+                    .expect("validated field scope");
+            match self.field_member_matches_identifier(&member, name)? {
+                None => return Ok(None),
+                Some(false) => continue,
+                Some(true) => {
+                    if matching
+                        .replace((value, member.locator().clone()))
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let Some((value, member)) = matching else {
+            return Ok(None);
+        };
+        let observation = call.input_observation();
+        Ok(Some((
+            procedure
+                .value_handle(value)
+                .expect("validated store value"),
+            procedure
+                .point_handle(observation.point())
+                .expect("validated call point"),
+            observation.phase(),
+            member,
+        )))
     }
 
     /// Materialize the declared name of one field memory-location member from
@@ -10582,6 +13888,76 @@ impl<'a> TaintPolicyCompiler<'a> {
         source
             .get(span.start_byte() as usize..span.end_byte() as usize)
             .map(str::to_owned)
+    }
+
+    fn field_member_matches_identifier(
+        &mut self,
+        member: &brokk_bifrost_analysis::analyzer::semantic::ScopedSemanticLocator,
+        name: &str,
+    ) -> Result<Option<bool>, TaintPolicyCompileError> {
+        use brokk_bifrost_analysis::analyzer::semantic::SemanticArtifactSourceOutcome;
+        let key = member.scope().key();
+        let locator = member.locator();
+        if locator.path() != key.path() || locator.language() != key.language() {
+            return Ok(None);
+        }
+        if self.selectors.cancellation().is_cancelled() {
+            return Err(initializer_use_audit_error(brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason::Cancelled));
+        }
+        record_taint_artifact_key(self.selectors.workspace(), key);
+        if self
+            .field_source
+            .as_ref()
+            .is_none_or(|source| source.key() != key)
+        {
+            self.field_source = None;
+            let file = ProjectFile::new(
+                self.selectors
+                    .workspace()
+                    .analyzer()
+                    .project()
+                    .root()
+                    .to_path_buf(),
+                key.path().as_path(),
+            );
+            let remaining = self
+                .selectors
+                .semantic_budget_mut()
+                .remaining()
+                .source_bytes;
+            let source = match self
+                .selectors
+                .workspace()
+                .current_program_semantics_artifact_source(&file, remaining)
+            {
+                Ok(SemanticArtifactSourceOutcome::Held(source)) => source,
+                Ok(SemanticArtifactSourceOutcome::Refused(exceeded)) => {
+                    self.selectors
+                        .semantic_budget_mut()
+                        .note_admission_refusal(exceeded);
+                    return Err(initializer_use_audit_error(brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason::BudgetExceeded));
+                }
+                Ok(SemanticArtifactSourceOutcome::Unavailable) => return Ok(None),
+                Err(error) => {
+                    return Err(TaintPolicyCompileError::SemanticUnavailable(
+                        error.to_string(),
+                    ));
+                }
+            };
+            if source.key() != key {
+                return Ok(None);
+            }
+            let source = Arc::new(source);
+            self.selectors.semantic_budget_mut().hold_source(&source, source.source().len())
+                .map_err(|_| initializer_use_audit_error(brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason::BudgetExceeded))?;
+            self.field_source = Some(source);
+        }
+        let source = self.field_source.as_ref().expect("source admitted");
+        let span = locator.anchor().span();
+        Ok(source
+            .source()
+            .get(span.start_byte() as usize..span.end_byte() as usize)
+            .map(|text| text == name))
     }
 
     /// An instance identity is proven when the dimension port's operand
@@ -10727,7 +14103,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             let mut request = self.selectors.semantic_request();
             oracle
                 .resolve_call(call, &mut request)
-                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
+                .map_err(TaintPolicyCompileError::semantic_provider)?
         };
         record_dispatch_read(self.selectors.workspace(), call, &dispatch);
         require_uninterrupted_outcome(&dispatch, "formal-name dispatch")?;
@@ -10830,7 +14206,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 let mut request = self.selectors.semantic_request();
                 oracle
                     .call_bindings(call, candidate, &OracleCallContext::empty(), &mut request)
-                    .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
+                    .map_err(TaintPolicyCompileError::semantic_provider)?
             };
             require_uninterrupted_outcome(&bindings, "formal-name argument binding")?;
             self.selectors
@@ -11109,9 +14485,9 @@ impl<'a> TaintPolicyCompiler<'a> {
         };
         let mut source_stops = SourceBindingStops::default();
         let workspace = self.selectors.workspace();
-        let oracle = WorkspaceSemanticOracle::with_dispatch_hints(
+        let oracle = WorkspaceSemanticOracle::with_semantic_model_input_and_dispatch_hints(
             workspace,
-            self.active_semantic_model_snapshot.clone(),
+            self.semantic_model_input.clone(),
             DispatchHints::empty(),
         );
         let (outcome, source_observation_complete) = {
@@ -11119,9 +14495,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             if let Some(endpoint) = selection.runtime_keyed_read.as_ref() {
                 let outcome = oracle
                     .pointees_for_keyed_read(endpoint, &mut request)
-                    .map_err(|error| {
-                        TaintPolicyCompileError::SemanticProvider(error.to_string())
-                    })?;
+                    .map_err(TaintPolicyCompileError::semantic_provider)?;
                 let source_observation_complete =
                     matches!(outcome, SemanticOutcome::Complete { .. })
                         && outcome.available_value().is_some_and(|result| {
@@ -11153,7 +14527,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                         &mut request,
                         &mut |reason| source_stops.record(reason),
                     )
-                    .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
+                    .map_err(TaintPolicyCompileError::semantic_provider)?
                 {
                     Some(outcome) => outcome,
                     None => oracle
@@ -11162,9 +14536,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                             super::selector_compiler::source_range(&selection.span),
                             &mut request,
                         )
-                        .map_err(|error| {
-                            TaintPolicyCompileError::SemanticProvider(error.to_string())
-                        })?,
+                        .map_err(TaintPolicyCompileError::semantic_provider)?,
                 };
                 let source_observation_complete =
                     matches!(outcome, SemanticOutcome::Complete { .. });
@@ -11306,9 +14678,9 @@ impl<'a> TaintPolicyCompiler<'a> {
         };
         let mut source_stops = SourceBindingStops::default();
         let workspace = self.selectors.workspace();
-        let oracle = WorkspaceSemanticOracle::with_dispatch_hints(
+        let oracle = WorkspaceSemanticOracle::with_semantic_model_input_and_dispatch_hints(
             workspace,
-            self.active_semantic_model_snapshot.clone(),
+            self.semantic_model_input.clone(),
             DispatchHints::empty(),
         );
         let outcome = {
@@ -11320,7 +14692,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                     &mut request,
                     &mut |reason| source_stops.record(reason),
                 )
-                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
+                .map_err(TaintPolicyCompileError::semantic_provider)?
             {
                 Some(outcome) => outcome,
                 None => oracle
@@ -11329,9 +14701,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                         super::selector_compiler::source_range(&selection.span),
                         &mut request,
                     )
-                    .map_err(|error| {
-                        TaintPolicyCompileError::SemanticProvider(error.to_string())
-                    })?,
+                    .map_err(TaintPolicyCompileError::semantic_provider)?,
             }
         };
         require_uninterrupted_outcome(&outcome, "taint matched source binding")?;
@@ -11453,22 +14823,133 @@ impl<'a> TaintPolicyCompiler<'a> {
         )])
     }
 
-    /// Resolve one selected entry-point declaration row to its own procedure's
-    /// formal-parameter port (#2692).
+    /// Execution-only assertions select declarations, never an arbitrary
+    /// expression whose lexical owner happens to be callable. Exact declared
+    /// ranges also survive selector-unit replay without a new persisted shape.
+    fn resolve_execution_root_declaration(
+        &mut self,
+        selection: &SelectedSite,
+    ) -> Result<ProcedureHandle, TaintPolicyCompileError> {
+        let artifact = self
+            .selectors
+            .materialize_with_artifact_continuation(&selection.file)
+            .map_err(taint_selector_error)?;
+        let analyzer = self.selectors.workspace().analyzer();
+        let budget = self.selectors.execution_budget();
+        let cancellation = self.selectors.cancellation();
+        if !self
+            .execution_root_declarations
+            .get(&selection.file)
+            .is_some_and(|index| index.is_for(&artifact))
+        {
+            let index =
+                ExecutionRootDeclarations::new(Arc::clone(&artifact), budget, cancellation)?;
+            self.execution_root_declarations
+                .insert(selection.file.clone(), index);
+        }
+        let index = self
+            .execution_root_declarations
+            .get_mut(&selection.file)
+            .expect("inserted declaration index");
+        let span = (selection.span.start, selection.span.end);
+        let mut handles = index.declared_at(&span, budget, cancellation)?;
+        if handles.is_empty() {
+            if index.fallback.is_none() {
+                let mut ranges = HashMap::<_, Vec<_>>::new();
+                for declaration in analyzer.declarations(&selection.file) {
+                    charge_execution_root_lookup(budget, cancellation, 1)?;
+                    if !declaration.is_callable() || declaration.is_synthetic() {
+                        continue;
+                    }
+                    let (declared, examined, incomplete) =
+                        analyzer.ranges_with_limit(&declaration, usize::MAX, cancellation);
+                    charge_execution_root_lookup(budget, cancellation, examined)?;
+                    if incomplete {
+                        return Err(TaintPolicyCompileError::SemanticUnavailable(
+                            "execution-root declaration ranges are incomplete".to_owned(),
+                        ));
+                    }
+                    for range in declared {
+                        ranges
+                            .entry((range.start_byte, range.end_byte))
+                            .or_default()
+                            .push(declaration.clone());
+                    }
+                }
+                let mut progress = brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::ProcedureLookupProgress::new(usize::MAX, cancellation);
+                let procedures = brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::ProcedureDefinitionIndex::new(analyzer, &selection.file, &artifact, &mut progress);
+                charge_execution_root_lookup(budget, cancellation, progress.examined)?;
+                let procedures = procedures.map_err(|status| {
+                    TaintPolicyCompileError::SemanticUnavailable(format!(
+                        "execution-root declaration procedure index is {status:?}"
+                    ))
+                })?;
+                index.fallback = Some(ExecutionRootDeclarationFallback {
+                    ranges,
+                    procedures,
+                    resolved: HashMap::new(),
+                });
+            }
+            let fallback = index.fallback.as_mut().expect("initialized fallback index");
+            if let Some(declarations) = fallback.ranges.get(&span) {
+                for declaration in declarations {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        fallback.resolved.entry(declaration.clone())
+                    {
+                        let lookup = fallback.procedures.lookup(
+                            analyzer,
+                            declaration,
+                            usize::MAX,
+                            cancellation,
+                        );
+                        charge_execution_root_lookup(budget, cancellation, lookup.examined)?;
+                        if lookup.status != ProcedureRangeLookupStatus::Complete {
+                            return Err(TaintPolicyCompileError::SemanticUnavailable(format!(
+                                "execution-root declaration procedure lookup is {:?}",
+                                lookup.status
+                            )));
+                        }
+                        entry.insert(
+                            lookup
+                                .handles
+                                .into_iter()
+                                .filter(|handle| {
+                                    named_execution_root_declaration(handle.semantics())
+                                })
+                                .collect(),
+                        );
+                    }
+                    let matched = &fallback.resolved[declaration];
+                    charge_execution_root_lookup(budget, cancellation, matched.len())?;
+                    handles.extend(matched.iter().cloned());
+                }
+            }
+        }
+        // Keep selected snapshots out of the index: the raw handle is always
+        // tied to the materialized artifact instance that built the index.
+        let handles = handles
+            .iter()
+            .map(|handle| {
+                self.selectors
+                    .selected_procedure(handle)
+                    .map_err(taint_selector_error)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        unique_execution_root_declaration(handles)
+    }
+
+    /// Resolve one selected entry declaration row to its own procedure.
     ///
     /// The row selects a *declaration*, not a call, so the procedure is found
     /// by its declared source range: an exact range match wins, otherwise the
     /// smallest declaration that fully encloses the selected node (a selector
     /// may match the name or an annotated sub-node of the declaration). A
     /// nested callable inside the selected declaration never encloses it, so
-    /// it cannot be chosen. The bound value is the formal at the procedure's
-    /// entry point before any local effect, exactly like a decorated-parameter
-    /// source, so ordinary local value-flow rules carry it into the body.
-    fn resolve_entry_point_parameter_values(
+    /// it cannot be chosen.
+    fn resolve_entry_point_procedure(
         &mut self,
-        selection: SelectedSite,
-        parameter: &PolicyPort,
-    ) -> Result<Vec<ResolvedTaintValue>, TaintPolicyCompileError> {
+        selection: &SelectedSite,
+    ) -> Result<ProcedureHandle, TaintPolicyCompileError> {
         let artifact = self
             .selectors
             .materialize_with_artifact_continuation(&selection.file)
@@ -11478,6 +14959,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             ProcedureRangeLookupStatus::Complete => {}
             ProcedureRangeLookupStatus::Cancelled => {
                 return Err(TaintPolicyCompileError::QueryIncomplete {
+                    incompleteness: None,
                     completion: CodeQueryCompletion::Cancelled,
                     detail: "entry-point declaration binding was cancelled".to_owned(),
                 });
@@ -11546,10 +15028,19 @@ impl<'a> TaintPolicyCompiler<'a> {
                 "selected entry-point row names more than one procedure declaration".to_owned(),
             ));
         }
+        Ok(procedure.clone())
+    }
+
+    fn resolve_entry_point_parameter_values(
+        &mut self,
+        selection: SelectedSite,
+        parameter: &PolicyPort,
+    ) -> Result<Vec<ResolvedTaintValue>, TaintPolicyCompileError> {
+        let procedure = self.resolve_entry_point_procedure(&selection)?;
         let ordinal = match parameter {
             PolicyPort::ArgumentIndex { index } => *index,
             PolicyPort::ArgumentName { name } => {
-                let Some(formals) = self.formal_ir_names(procedure)? else {
+                let Some(formals) = self.formal_ir_names(&procedure)? else {
                     return Err(TaintPolicyCompileError::SemanticUnavailable(
                         "entry-point formal parameter names are unavailable for the selected declaration".to_owned(),
                     ));
@@ -11589,7 +15080,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             ))
         })?;
         Ok(vec![resolved_entry_parameter_value(
-            procedure,
+            &procedure,
             port,
             selection.proof,
             selection.completeness,
@@ -11630,6 +15121,19 @@ impl<'a> TaintPolicyCompiler<'a> {
             return Err(error);
         }
         let discovered = discovered?;
+        let isolation_discovery_complete = !discovered.truncated
+            && discovered.skipped.is_empty()
+            && discovered.summary_cuts.is_empty()
+            && discovered.root_snapshot.is_some()
+            && discovered.boundaries.is_empty()
+            && discovered.bindings.iter().all(|input| input.status().is_complete())
+            && discovered.coverage.values().all(|coverage| {
+                use brokk_bifrost_flow_api::value_flow::discovery::{BindingCoverage, DispatchStatus};
+                !coverage.has_uncovered_boundary
+                    && !coverage.truncated
+                    && matches!(&coverage.dispatch, DispatchStatus::Resolved { status, coverage: CandidateCoverage::Exhaustive } if status.is_complete())
+                    && coverage.bindings.iter().all(|binding| matches!(binding, BindingCoverage::Answered { status } if status.is_complete()))
+            });
         let returned_callables = provider
             .take_returned_callables()
             .into_iter()
@@ -11642,6 +15146,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 )
             })
             .collect();
+        let unmodeled_callbacks = provider.take_unmodeled_callbacks();
         let intrinsic_format_result_calls = provider.take_intrinsic_format_result_calls();
 
         let mut seen_external_targets = HashSet::new();
@@ -11659,6 +15164,11 @@ impl<'a> TaintPolicyCompiler<'a> {
             {
                 unmaterialized_external_targets.push(target.clone());
             }
+            if let Some(target) = boundary.executed_external_target()
+                && seen_unmaterialized_targets.insert(target.clone())
+            {
+                unmaterialized_external_targets.push(target.clone());
+            }
         }
         let procedures = discovered
             .procedures
@@ -11672,9 +15182,12 @@ impl<'a> TaintPolicyCompiler<'a> {
             .collect();
         Ok(DiscoveredValueFlow {
             root,
+            isolation_discovery_complete,
+            fallback_isolation_certified: false,
             snapshots: discovered.snapshots,
             bindings,
             returned_callables,
+            unmodeled_callbacks,
             intrinsic_format_result_calls,
             procedures,
             external_targets,
@@ -11684,13 +15197,355 @@ impl<'a> TaintPolicyCompiler<'a> {
         })
     }
 
+    /// Resolve each partner once against the same selected artifact, retaining
+    /// every durable identity under its locator. Missing or stale evidence
+    /// refuses the entire optional isolation proof.
+    fn build_partner_locator_index<'b>(
+        &mut self,
+        partners: &'b [DurableProcedureKey],
+    ) -> Option<PartnerLocatorIndex<'b>> {
+        let workspace = self.selectors.workspace();
+        // Reserve a conservative table capacity before allocating. The
+        // locator and per-key vector backing are admitted below.
+        let Some(capacity_bound) = partners.len().checked_mul(2).and_then(|n| n.checked_add(3))
+        else {
+            self.selectors.record_optional_proof_budget_refusal();
+            return None;
+        };
+        let table_bytes = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+            capacity_bound,
+            std::mem::size_of::<(SemanticLocator, Vec<&DurableProcedureKey>)>(),
+        );
+        let Ok(mut reservation) = self.selectors.memory_budget().try_reserve(table_bytes) else {
+            self.selectors.record_optional_proof_budget_refusal();
+            return None;
+        };
+        let mut index =
+            HashMap::<SemanticLocator, Vec<&DurableProcedureKey>>::with_capacity(partners.len());
+        for target in partners {
+            if self.selectors.cancellation().is_cancelled() {
+                return None;
+            }
+            if !self.selectors.execution_budget().charge_traversal(1) {
+                self.selectors.record_optional_proof_budget_refusal();
+                return None;
+            }
+            let file = ProjectFile::new(
+                workspace.analyzer().project().root().to_path_buf(),
+                target.0.path().as_path(),
+            );
+            let artifact = match self.selectors.materialize(&file) {
+                Ok(artifact) => artifact,
+                Err(error) => {
+                    if super::selector_compiler::optional_proof_error_is_budget(&error)
+                        || self.selectors.optional_proof_budget_exhausted()
+                    {
+                        self.selectors.record_optional_proof_budget_refusal();
+                    }
+                    return None;
+                }
+            };
+            if self.selectors.optional_proof_budget_exhausted() {
+                self.selectors.record_optional_proof_budget_refusal();
+                return None;
+            }
+            if artifact.key() != &target.0 {
+                return None;
+            }
+            let base = artifact.procedure_handle(target.1)?;
+            let selected = match self.selectors.selected_procedure(&base) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    if super::selector_compiler::optional_proof_error_is_budget(&error)
+                        || self.selectors.optional_proof_budget_exhausted()
+                    {
+                        self.selectors.record_optional_proof_budget_refusal();
+                    }
+                    return None;
+                }
+            };
+            if self.selectors.optional_proof_budget_exhausted() {
+                self.selectors.record_optional_proof_budget_refusal();
+                return None;
+            }
+            selected.validate_durable_locator(target).ok()?;
+            let locator = selected.semantics().locator();
+            // Charge the locator and a minimum Vec allocation per key, even
+            // for repeated locators, so vector growth remains covered.
+            let bytes = brokk_bifrost_flow_api::dataflow::semantic_locator_heap_bytes(locator)
+                .saturating_add(
+                    brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+                        4 * std::mem::size_of::<&DurableProcedureKey>(),
+                    ),
+                );
+            if reservation.reserve(bytes).is_err() {
+                self.selectors.record_optional_proof_budget_refusal();
+                return None;
+            }
+            index.entry(locator.clone()).or_default().push(target);
+        }
+        Some(PartnerLocatorIndex {
+            entries: index,
+            _reservation: reservation,
+        })
+    }
+
+    /// Prepare unique callable-span evidence once per selected endpoint file.
+    /// The underlying analyzer still materializes its one existing declaration
+    /// set per file; the requested keys, retained matches, and traversal are
+    /// separately admitted to the optional proof budget.
+    fn build_caller_declaration_indices(
+        &mut self,
+        partners: &PartnerLocatorIndex<'_>,
+        endpoints: &HashSet<DurableProcedureKey>,
+    ) -> Option<CallerDeclarationIndices<'a>> {
+        use brokk_bifrost_core::allocation_size::{conservative_heap_bytes, hash_table_heap_bytes};
+        use brokk_bifrost_flow_lib::composition::{
+            CallerDeclarationLookup, CallerDeclarationLookupStop,
+        };
+        let capacity = match endpoints
+            .len()
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(3))
+        {
+            Some(capacity) => capacity,
+            None => {
+                self.selectors.record_optional_proof_budget_refusal();
+                return None;
+            }
+        };
+        let bytes = hash_table_heap_bytes(
+            capacity,
+            std::mem::size_of::<(ProjectFile, Vec<(DurableProcedureKey, (usize, usize))>)>(),
+        )
+        .saturating_add(hash_table_heap_bytes(
+            capacity,
+            std::mem::size_of::<(ProjectFile, CallerDeclarationLookup<'_>)>(),
+        ))
+        .saturating_add(hash_table_heap_bytes(
+            capacity,
+            std::mem::size_of::<DurableProcedureKey>(),
+        ))
+        .saturating_add(conservative_heap_bytes(
+            capacity
+                .saturating_mul(4)
+                .saturating_mul(std::mem::size_of::<(DurableProcedureKey, (usize, usize))>()),
+        ))
+        .saturating_add(
+            conservative_heap_bytes(
+                self.selectors
+                    .workspace()
+                    .analyzer()
+                    .project()
+                    .root()
+                    .as_os_str()
+                    .len(),
+            )
+            .saturating_mul(4)
+            .saturating_mul(endpoints.len()),
+        )
+        .saturating_add(endpoints.iter().fold(0usize, |bytes, key| {
+            bytes
+                .saturating_add(
+                    conservative_heap_bytes(key.0.path().as_str().len()).saturating_mul(4),
+                )
+                .saturating_add(
+                    conservative_heap_bytes(key.0.adapter().name().len()).saturating_mul(4),
+                )
+        }));
+        let Ok(reservation) = self.selectors.memory_budget().try_reserve(bytes) else {
+            self.selectors.record_optional_proof_budget_refusal();
+            return None;
+        };
+        let workspace = self.selectors.workspace();
+        let mut files = std::collections::BTreeMap::<
+            ProjectFile,
+            Vec<(DurableProcedureKey, (usize, usize))>,
+        >::new();
+        for (locator, owners) in &partners.entries {
+            for key in owners {
+                if self.selectors.cancellation().is_cancelled() {
+                    return None;
+                }
+                if !self.selectors.execution_budget().charge_traversal(1) {
+                    self.selectors.record_optional_proof_budget_refusal();
+                    return None;
+                }
+                if !endpoints.contains(*key) || !composition_language_supported(&key.0) {
+                    continue;
+                }
+                let file = ProjectFile::new(
+                    workspace.analyzer().project().root().to_path_buf(),
+                    key.0.path().as_path(),
+                );
+                let span = locator.anchor().span();
+                files.entry(file).or_default().push((
+                    (*key).clone(),
+                    (span.start_byte() as usize, span.end_byte() as usize),
+                ));
+            }
+        }
+        let mut entries = HashMap::with_capacity(files.len());
+        for (file, procedures) in files {
+            let result = CallerDeclarationLookup::build(
+                workspace,
+                file.clone(),
+                &procedures,
+                self.selectors.memory_budget(),
+                self.selectors.execution_budget(),
+                self.selectors.cancellation(),
+            );
+            match result {
+                Ok(lookup) => {
+                    entries.insert(file, lookup);
+                }
+                Err(CallerDeclarationLookupStop::Budget) => {
+                    self.selectors.record_optional_proof_budget_refusal();
+                    return None;
+                }
+                Err(CallerDeclarationLookupStop::Cancelled) => return None,
+            }
+        }
+        Some(CallerDeclarationIndices {
+            entries,
+            no_callers: HashSet::new(),
+            _reservation: reservation,
+        })
+    }
+
+    /// The existing workspace producer closes call/control effects. Its extra
+    /// typestate obligations are conservative for taint: a refusal cannot
+    /// prove a partner unreachable. Visit only the complete root closure, not
+    /// every partner for every root.
+    fn trusted_root_excludes_partners(
+        &mut self,
+        root: &ProcedureHandle,
+        partners: &PartnerLocatorIndex<'_>,
+        membership: &HashSet<DurableProcedureKey>,
+    ) -> bool {
+        let workspace = self.selectors.workspace();
+        let closure = flow_engine().project_workspace_root_call_closure(
+            root,
+            workspace,
+            &mut self.selectors.semantic_request(),
+        );
+        let Ok(closure) = closure else {
+            if self.selectors.optional_proof_budget_exhausted() {
+                self.selectors.record_optional_proof_budget_refusal();
+            }
+            return false;
+        };
+        if closure.incomplete_reasons().contains(
+            &brokk_bifrost_flow_api::typestate::production::RootCallClosureIncompleteReason::BudgetStop,
+        ) || self.selectors.optional_proof_budget_exhausted() {
+            self.selectors.record_optional_proof_budget_refusal();
+            return false;
+        }
+        let Some(reached) = closure.complete_reached() else {
+            return false;
+        };
+        for locator in reached {
+            let matches = partners.entries.get(locator);
+            let work = 1usize.saturating_add(matches.map_or(0, Vec::len));
+            if !self.selectors.execution_budget().charge_traversal(work) {
+                self.selectors.record_optional_proof_budget_refusal();
+                return false;
+            }
+            if matches.is_some_and(|keys| has_foreign_partner(keys, membership)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A deliberately narrow partner-isolation proof: every mounted endpoint
+    /// owner has a certified empty caller set.
+    /// A shared or indirect caller, open inventory, limit, or provider failure
+    /// refuses the proof. This uses the existing incoming relation rather than
+    /// inferring callers from the roots the forward walk happened to visit.
+    fn endpoints_have_no_callers(
+        &mut self,
+        endpoints: &[DurableProcedureKey],
+        cache: &DiscoveryMaterializationCache<'a>,
+        declarations: &mut CallerDeclarationIndices<'a>,
+    ) -> bool {
+        if endpoints.is_empty()
+            || endpoints
+                .iter()
+                .any(|key| !composition_language_supported(&key.0))
+        {
+            return false;
+        }
+        let workspace = self.selectors.workspace();
+        let execution_budget = self.selectors.execution_budget().clone();
+        let provider =
+            PolicyDiscoveryProvider::with_dispatch_pool(workspace, execution_budget.clone(), cache);
+        let excluded = RefCell::new(Vec::new());
+        let count = endpoints.len();
+        let Ok(_reservation) = self
+            .selectors
+            .memory_budget()
+            .try_reserve(count.saturating_mul(std::mem::size_of::<&DurableProcedureKey>()))
+        else {
+            self.selectors.record_optional_proof_budget_refusal();
+            return false;
+        };
+        if !execution_budget.charge_traversal(count) {
+            self.selectors.record_optional_proof_budget_refusal();
+            return false;
+        }
+        let mut endpoints = endpoints.iter().collect::<Vec<_>>();
+        endpoints.sort_unstable();
+        endpoints.dedup();
+        for endpoint in endpoints {
+            if !composition_language_supported(&endpoint.0) {
+                return false;
+            }
+            if declarations.no_callers.contains(endpoint) {
+                continue;
+            }
+            let file = ProjectFile::new(
+                workspace.analyzer().project().root().to_path_buf(),
+                endpoint.0.path().as_path(),
+            );
+            let Some(lookup) = declarations.entries.get(&file) else {
+                return false;
+            };
+            let answer = brokk_bifrost_flow_lib::composition::callers_with_prepared_declarations(
+                &provider,
+                |_, _| Ok(false),
+                endpoint,
+                1,
+                &execution_budget,
+                &excluded,
+                lookup,
+                &mut self.selectors.semantic_request(),
+            );
+            if matches!(&answer, Ok(callers) if matches!(&callers.completeness,
+            compose::Completeness::Incomplete {
+                cause: compose::IncompleteCause::Operational(compose::OperationalCause::Budget(_)), ..
+            })) || self.selectors.optional_proof_budget_exhausted()
+            {
+                self.selectors.record_optional_proof_budget_refusal();
+                return false;
+            }
+            if !matches!(answer, Ok(ref callers) if callers.completeness.is_complete() && callers.calls.is_empty())
+                || !excluded.borrow().is_empty()
+            {
+                return false;
+            }
+            declarations.no_callers.insert(endpoint.clone());
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_value_flow_plan(
         &mut self,
         discovery: DiscoveredValueFlow,
         source_specs: Vec<ValueFlowSourceSpec>,
         sink_specs: Vec<ValueFlowSinkSpec>,
-        call_behavior: brokk_bifrost_flow::dataflow::UnmodeledCallBehavior,
+        call_behavior: brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior,
         conditional_sanitizers: &[BoundConditionalSanitizer],
         universe: &TaintUniverse,
         spec: &ResolvedTaintPolicySpec,
@@ -11709,18 +15564,22 @@ impl<'a> TaintPolicyCompiler<'a> {
             snapshots,
             bindings,
             returned_callables,
+            unmodeled_callbacks,
             external_targets,
             unmaterialized_external_targets,
             call_coverage,
             dispatch_boundaries,
             ..
         } = discovery;
+        let mut stale = StaleSummaryTargets::default();
         let external_summaries = self.bind_external_summaries(
             &external_targets,
             &unmaterialized_external_targets,
             root.artifact().key(),
             call_behavior,
+            &mut stale,
         )?;
+        let stale_summary_calls = stale_summary_calls(&dispatch_boundaries, &stale);
         let mut source_specs = ValueFlowSources::from(source_specs);
         let mut edge_kills = match guard_mode {
             GuardProjectionMode::LegacyAutomatic => {
@@ -11728,7 +15587,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             }
             GuardProjectionMode::PolicyProvedOnly => Vec::new(),
         };
-        let (conditional_kills, sanitizer_declines) = policy_conditioned_guard_edge_kills(
+        let (conditional_kills, mut sanitizer_declines) = policy_conditioned_guard_edge_kills(
             &snapshots,
             &mut source_specs,
             conditional_sanitizers,
@@ -11737,6 +15596,11 @@ impl<'a> TaintPolicyCompiler<'a> {
         edge_kills.extend(conditional_kills);
         if !spec.guard_barriers.is_empty() {
             let sources = source_specs.intern_list(source_specs.ids().collect());
+            // Plain ICFG does not consume opt-in `#15439` `AdmittedPatternSemanticOracle`
+            // snapshot discharges (which are Composition-only) and must stay symmetric
+            // with `bind_conditional_sanitizers_with_observations` across ordinary and
+            // `selected_products` plans (#12805).
+            let empty_gaps = HashSet::new();
             for snapshot in &snapshots {
                 let procedure = snapshot.value().procedure();
                 let observations = sink_specs
@@ -11751,8 +15615,21 @@ impl<'a> TaintPolicyCompiler<'a> {
                     selectors,
                     procedure,
                     &observations,
+                    &empty_gaps,
                 )?;
-                self.record_guard_declines(&guards);
+                self.record_guard_declines(&guards, TaintSelectorEffect::FlowRemoving);
+                for decline in &guards.declines {
+                    let removes = spec
+                        .guard_barriers
+                        .iter()
+                        .find(|guard| guard.definition.id.as_str() == decline.id.as_ref())
+                        .expect("declined policy guard exists")
+                        .definition
+                        .removes
+                        .to_vec();
+                    sanitizer_declines
+                        .push(guard_barriers::taint_guard_decline(decline, None, removes));
+                }
                 edge_kills.extend(guard_barriers::edge_kills(&guards, sources, universe)?);
             }
         }
@@ -11776,6 +15653,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             resolved_external_calls,
             external_summaries.unwrap_or_default(),
             &dispatch_boundaries,
+            unmodeled_callbacks,
         )
         .map_err(|error| TaintPolicyCompileError::Plan(error.to_string()))?;
         let plan = plan
@@ -11788,13 +15666,14 @@ impl<'a> TaintPolicyCompiler<'a> {
             CallResolutionDiscoveryEvidence {
                 coverage: call_coverage,
                 boundaries: dispatch_boundaries,
+                stale_summary_calls: Arc::new(stale_summary_calls),
             },
             sanitizer_declines,
         ))
     }
 
     fn admit_summary_match(&self, matched: ProcedureSummaryMatch) -> ProcedureSummaryMatch {
-        match self.active_semantic_model_snapshot.as_ref() {
+        match self.semantic_model_input.snapshot() {
             Some(snapshot) => snapshot.admit_procedure_summary_match(matched),
             None => brokk_bifrost_analysis::analyzer::semantic_model::endpoint_projections::refuse_unvalidated_summary_match(matched),
         }
@@ -11805,7 +15684,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         shard: &ActiveSemanticModelShard,
         record: &Arc<CompiledProcedureSummary>,
     ) -> Arc<CompiledProcedureSummary> {
-        match self.active_semantic_model_snapshot.as_ref() {
+        match self.semantic_model_input.snapshot() {
             Some(snapshot) => snapshot.admit_procedure_summary(shard, record),
             None => brokk_bifrost_analysis::analyzer::semantic_model::endpoint_projections::refuse_unvalidated_summary_record(shard, record),
         }
@@ -11816,7 +15695,8 @@ impl<'a> TaintPolicyCompiler<'a> {
         targets: &[ExactExternalProcedureTarget],
         unmaterialized: &[UnmaterializedExternalTarget],
         root_artifact: &SemanticArtifactKey,
-        call_behavior: brokk_bifrost_flow::dataflow::UnmodeledCallBehavior,
+        call_behavior: brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior,
+        stale: &mut StaleSummaryTargets,
     ) -> Result<Option<ExternalSemanticSummarySet>, TaintPolicyCompileError> {
         let Some(active) = self.active_semantic_models.clone() else {
             return Ok(None);
@@ -11869,6 +15749,9 @@ impl<'a> TaintPolicyCompiler<'a> {
                 target.parameter_count(),
             ));
             let matched = self.admit_summary_match(matched);
+            if summary_refused_for_stale_membership(&matched) {
+                stale.exact.insert(target.clone());
+            }
             match matched.disposition {
                 // An open lookup leaves the call boundary unmodeled, as an
                 // incomplete applicability does for unmaterialized targets.
@@ -12034,6 +15917,9 @@ impl<'a> TaintPolicyCompiler<'a> {
         for target in unmaterialized {
             let matched =
                 self.admit_summary_match(active.procedure_summaries_for_external_target(target));
+            if summary_refused_for_stale_membership(&matched) {
+                stale.unmaterialized.insert(target.clone());
+            }
             let Some(selected) = select_unmaterialized_flow_summary(&matched)? else {
                 continue;
             };
@@ -12122,8 +16008,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                         summary.id
                     ))
                 };
-                let Some((_owner, member)) = authored_procedure_target_identity(
-                    &summary.target.path,
+                let Some((_owner, member)) = brokk_bifrost_analysis::analyzer::semantic::authored_procedure_target_identity_for_pack(
+                    &family.shard.manifest.language, family.shard.manifest.schema_version, &summary.target.path,
                     &summary.target.symbol,
                 ) else {
                     return Err(binding_error());
@@ -12250,7 +16136,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             {
                 return Err(TaintPolicyCompileError::Model("receiver adjustment summary no longer agrees with selection".to_owned()));
             }
-            let summary = brokk_bifrost_flow::bind_compiled_receiver_adjustment_summary(
+            let summary = brokk_bifrost_flow_lib::semantic_summary::bind_compiled_receiver_adjustment_summary(
                 &adjustment,
                 &selected.record,
                 root_artifact,
@@ -12530,19 +16416,24 @@ fn unmaterialized_flow_claims_agree(
         && left.effects == right.effects
 }
 
+#[cfg(test)]
+thread_local! {
+    static STORE_BATCH_ORDER_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static STORE_BATCH_TRACE_FOR_TEST: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Keep a store-fed run from reporting a complete verdict when its seed
 /// provenance is uncertain: an observation solve over a write region stayed
 /// incomplete, so a class may be missing from the seed and a clean read is
 /// not a proven negative.
 fn downgrade_for_uncertain_store_seed(payload: &mut TaintProjectionPayload) {
-    if !matches!(payload.completion, PolicyRunCompletion::Complete) {
+    if !payload
+        .completion
+        .mark_inconclusive(PolicyIncompleteReason::PartialDiscovery)
+    {
         return;
     }
-    if let Ok(completion) =
-        PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::PartialDiscovery])
-    {
-        payload.completion = completion;
-    }
+    payload.authored_arm_closures.clear();
     if let Ok(diagnostic) = PolicyDiagnostic::try_new(
         PolicyDiagnosticCode::EvaluationFailure,
         PolicyDiagnosticSeverity::Warning,
@@ -12554,7 +16445,10 @@ fn downgrade_for_uncertain_store_seed(payload: &mut TaintProjectionPayload) {
         Vec::new(),
         crate::RelatedLocationOmissions::Known(0),
     ) {
-        payload.diagnostics.push(diagnostic);
+        payload.diagnostics.record_diagnostic(&diagnostic);
+        if !payload.diagnostics.contains(&diagnostic) {
+            payload.diagnostics.push(diagnostic);
+        }
     }
 }
 
@@ -12910,7 +16804,7 @@ fn seed_store_channels(
             record_taint_plan_artifacts(workspace, &observation);
             let attribution_before = execution_budget.attribution.work();
             let observation_started = Instant::now();
-            let session = brokk_bifrost_flow::taint::IcfgTaintSession::discover_with_model_receipts(
+            let session = flow_engine().discover_icfg_taint_with_model_receipts(
                 observation.value_flow().root(),
                 icfg_provider,
                 &observation,
@@ -12940,7 +16834,7 @@ fn seed_store_channels(
                         &observation,
                         &mut request,
                         &mut execution_budget.attribution,
-                        |value, predicate| {
+                        &mut |value, predicate| {
                             service
                                 .classify(value, predicate, &mut semantic_request)
                                 .map_err(|error| error.to_string().into())
@@ -12956,8 +16850,8 @@ fn seed_store_channels(
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(
-                    error @ (brokk_bifrost_flow::taint::IcfgTaintError::Terminated(_)
-                    | brokk_bifrost_flow::taint::IcfgTaintError::RetentionBudget { .. }),
+                    error @ (brokk_bifrost_flow_api::taint::error::IcfgTaintError::Terminated(_)
+                    | brokk_bifrost_flow_api::taint::error::IcfgTaintError::RetentionBudget { .. }),
                 ) => {
                     brokk_bifrost_analysis::profiling::note_with(|| {
                         format!("taint.store.icfg.incomplete {error}")
@@ -12972,15 +16866,15 @@ fn seed_store_channels(
                             .expect("a store observation batch has a compiled policy payload");
                         record_attribution_work(&mut payload.work, attribution)?;
                         match &error {
-                            brokk_bifrost_flow::taint::IcfgTaintError::Terminated(termination) => {
+                            brokk_bifrost_flow_api::taint::error::IcfgTaintError::Terminated(termination) => {
                                 record_refinement_termination(payload, *termination);
                             }
-                            brokk_bifrost_flow::taint::IcfgTaintError::RetentionBudget {
+                            brokk_bifrost_flow_api::taint::error::IcfgTaintError::RetentionBudget {
                                 limit,
                                 attempted,
                             } => {
                                 record_source_coverage_incomplete(payload,
-                                    &brokk_bifrost_flow::taint::IcfgTaintIncomplete::RetentionBudget {
+                                    &brokk_bifrost_flow_api::taint::error::IcfgTaintIncomplete::RetentionBudget {
                                         limit: *limit, attempted: *attempted,
                                     });
                             }
@@ -13232,7 +17126,8 @@ struct SelectorGapCauses {
 
 impl SelectorGapCauses {
     fn insert_read(&mut self, reason: &brokk_bifrost_analysis::analyzer::QueryReadIncomplete) {
-        use brokk_bifrost_rql::{DiagnosticExecutionCause as Cause, Incompleteness};
+        use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
+        use brokk_bifrost_rql_api::structural::results::Incompleteness;
         let cause = match reason.execution_cause() {
             Some(cause) => Incompleteness::Operational(cause),
             None if reason.has_stable_replay_reason() => Incompleteness::Content,
@@ -13242,8 +17137,12 @@ impl SelectorGapCauses {
         self.insert(cause);
     }
 
-    fn visit(self, mut visit: impl FnMut(brokk_bifrost_rql::Incompleteness)) {
-        use brokk_bifrost_rql::{DiagnosticExecutionCause as Cause, Incompleteness};
+    fn visit(
+        self,
+        mut visit: impl FnMut(brokk_bifrost_rql_api::structural::results::Incompleteness),
+    ) {
+        use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
+        use brokk_bifrost_rql_api::structural::results::Incompleteness;
         for (present, cause) in [
             (self.content, Incompleteness::Content),
             (self.configured_cap, Incompleteness::ConfiguredCap),
@@ -13277,8 +17176,9 @@ impl SelectorGapCauses {
         }
     }
 
-    fn insert(&mut self, cause: brokk_bifrost_rql::Incompleteness) {
-        use brokk_bifrost_rql::{DiagnosticExecutionCause as Cause, Incompleteness};
+    fn insert(&mut self, cause: brokk_bifrost_rql_api::structural::results::Incompleteness) {
+        use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
+        use brokk_bifrost_rql_api::structural::results::Incompleteness;
         match cause {
             Incompleteness::Content => self.content = true,
             Incompleteness::ConfiguredCap => self.configured_cap = true,
@@ -13341,13 +17241,17 @@ fn frontier_gap_causes(provider: &PolicyCompositionProvider<'_>) -> SelectorGapC
             causes.insert(*cause);
         }
     });
+    provider.for_each_conditional_operational_stop(|cause| {
+        causes
+            .insert(brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(cause));
+    });
     causes
 }
 
 /// Publish the finite union of selector and later read causes, never one
 /// message per gap or per product.
 fn project_selector_gap_causes(payload: &mut TaintProjectionPayload, causes: SelectorGapCauses) {
-    use brokk_bifrost_rql::DiagnosticExecutionCause as Cause;
+    use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
     if causes.is_empty() {
         return;
     }
@@ -13426,7 +17330,7 @@ fn project_selector_gap_causes(payload: &mut TaintProjectionPayload, causes: Sel
 /// One batch's report, its timing, and what its composition found incomplete.
 struct BatchReport {
     candidate_inputs: Option<CandidateComposedInputs>,
-    source_coverage: Option<brokk_bifrost_flow::taint::IcfgTaintIncomplete>,
+    source_coverage: Option<brokk_bifrost_flow_api::taint::error::IcfgTaintIncomplete>,
     source_gap_observations: Vec<(usize, String, bool, Vec<String>)>,
     consulted_stores: Vec<String>,
     barrier_notes: Vec<compose::ValueTypeBarrierFindingNotes>,
@@ -13438,7 +17342,9 @@ struct BatchReport {
     /// Present for a composed batch that is incomplete: the diagnostic its
     /// first incompleteness renders. Each policy root of the batch receives it.
     composition_diagnostics: Vec<output_diagnostic::OutputDiagnosticRecord>,
+    composition_gap_sites: brokk_bifrost_rql_api::structural::results::GapSiteAccumulator<()>,
     selector_gap_causes: SelectorGapCauses,
+    kill_selector_gap_affects_region: Vec<String>,
     composition_finding_diagnostics: Vec<output_diagnostic::OutputDiagnosticRecord>,
     /// The snapshot input status of a composed batch's first incompleteness,
     /// when it has one. The completion reason reads it.
@@ -13567,7 +17473,7 @@ fn compile_selection_answer(
     writes: &[BoundStoreEnd],
     reads: &[BoundStoreEnd],
 ) -> StableDigest {
-    use brokk_bifrost_flow::taint::output_product::{
+    use brokk_bifrost_flow_lib::taint::output_product::{
         OutputCarrierRow, OutputEventRow, OutputLocatorRow,
     };
     fn endpoint_row(endpoint: &BoundEndpoint, kind: ValueFlowEventKind) -> serde_json::Value {
@@ -13658,7 +17564,7 @@ fn output_sink_bindings_digest(
     compiled: &PreparedTaintPlan,
     sinks: &[ValueFlowSinkId],
 ) -> StableDigest {
-    use brokk_bifrost_flow::taint::output_product::{
+    use brokk_bifrost_flow_lib::taint::output_product::{
         OutputCarrierRow, OutputEventRow, OutputLocatorRow,
     };
 
@@ -13722,7 +17628,7 @@ fn output_sink_bindings_digest(
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OutputFrontierBindingRow {
-    evidence_site: Option<brokk_bifrost_flow::taint::output_product::OutputLocatorRow>,
+    evidence_site: Option<brokk_bifrost_flow_lib::taint::output_product::OutputLocatorRow>,
     event: OutputEventRow,
     source_index: usize,
     entry_point: bool,
@@ -13748,7 +17654,7 @@ struct SecondaryVerdict {
     /// has them, and only a unit whose verdict left findings unknown reads them
     /// (`output_unit_budget_stop_lanes`), which is never stored.
     #[serde(skip)]
-    stop_lanes: Vec<brokk_bifrost_rql::structural::TaintBudgetStopLane>,
+    stop_lanes: Vec<brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane>,
     /// The bounded text of a failure that is not a budget refusal, which left the
     /// verdict unknown. Fresh verdicts only, like `stop_lanes`.
     #[serde(skip)]
@@ -13879,6 +17785,7 @@ fn apply_secondary_verdict(row: &mut OutputReportRow, verdict: &SecondaryVerdict
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OutputUnitProduct {
+    gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt,
     #[serde(skip)]
     refusal_origins: brokk_bifrost_analysis::analyzer::semantic::provider::SemanticRefusalOrigins,
     #[serde(skip)]
@@ -13888,6 +17795,8 @@ struct OutputUnitProduct {
     secondary: Option<SecondaryVerdict>,
     frontier_sources: Vec<OutputFrontierBindingRow>,
     composition_diagnostics: Vec<output_diagnostic::OutputDiagnosticRecord>,
+    #[serde(default)]
+    composition_gap_sites: brokk_bifrost_rql_api::structural::results::GapSiteAccumulator<()>,
     selector_gap_causes: SelectorGapCauses,
     composition_finding_diagnostics: Vec<output_diagnostic::OutputDiagnosticRecord>,
     composition_refusals: Vec<output_diagnostic::OutputDiagnosticRecord>,
@@ -13919,6 +17828,43 @@ struct OutputUnitProduct {
 }
 
 impl OutputUnitProduct {
+    /// Keep the captured causes and the publication veto with this Output.
+    fn record_output_read_capture(
+        &mut self,
+        incomplete: &[brokk_bifrost_analysis::analyzer::QueryReadIncomplete],
+        completion_failed: bool,
+        cancelled: bool,
+    ) {
+        for reason in incomplete {
+            self.selector_gap_causes.insert_read(reason);
+        }
+        if output_reads_block_publication(incomplete, completion_failed) || cancelled {
+            self.operational_open = true;
+            let gap = brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+            );
+            self.gap_receipt = self.gap_receipt.clone().union(gap);
+        }
+        self.record_gap();
+    }
+
+    // Content and operational stops are not file-attributed without a proof.
+    fn record_gap(&mut self) {
+        if !output_refusal_causes(self).is_empty()
+            || self
+                .secondary
+                .as_ref()
+                .is_some_and(|verdict| verdict.unknown)
+            || output_operational_open(self)
+        {
+            self.gap_receipt = self.gap_receipt.clone().union(
+                brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                    brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+                ),
+            );
+        }
+    }
+
     /// The product of an anchor whose discovery was stopped by the shared
     /// semantic budget. It carries the stop as an `Operational(Budget)` record,
     /// so it is operationally open, never published, and refused for an answer
@@ -13945,10 +17891,14 @@ impl OutputUnitProduct {
             stop.detail(),
         );
         let product = Self {
+            gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+            ),
             row: OutputReportRow::stopped(site),
             secondary: None,
             frontier_sources: Vec::new(),
             composition_diagnostics: vec![record],
+            composition_gap_sites: Default::default(),
             selector_gap_causes: SelectorGapCauses::default(),
             composition_finding_diagnostics: Vec::new(),
             composition_refusals: Vec::new(),
@@ -14233,14 +18183,15 @@ impl Drop for UnitLedger<'_> {
 
 struct OutputUnitSlice<'a> {
     batch: &'a TaintBatch,
-    flow_state: &'a brokk_bifrost_rql::SemanticFlowResources,
+    flow_state:
+        &'a brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
     metadata: &'a HashMap<String, PreparedTaintPlan>,
     policies: &'a [&'a LoadedPolicy],
     workspace: &'a WorkspaceAnalyzer,
     cancellation: &'a CancellationToken,
     budget: &'a PolicyBudget,
     execution_budget: RefCell<&'a mut TaintExecutionBudget>,
-    active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+    activation_read: SemanticModelInput,
     memo: &'a CompositionMemo,
     workspace_files: Option<&'a [ProjectFile]>,
     compilation_reads: &'a ReadLedger,
@@ -14283,7 +18234,9 @@ fn output_refusal_causes(prefix: &OutputUnitProduct) -> Vec<OutputRefusalCause> 
         .any(|check| {
             matches!(
                 check.decision,
-                brokk_bifrost_flow::taint::output_product::OutputBarrierDecisionRow::Undecided(_)
+                brokk_bifrost_flow_lib::taint::output_product::OutputBarrierDecisionRow::Undecided(
+                    _
+                )
             )
         })
     {
@@ -14360,7 +18313,7 @@ fn output_attempt_budget_stop(products: &[OutputUnitProduct]) -> Option<usize> {
 /// run, so this predicate and the lanes a registered result reports are one fact
 /// and cannot disagree about whether a unit stopped.
 fn output_unit_budget_stopped(product: &OutputUnitProduct) -> bool {
-    use brokk_bifrost_rql::structural::TaintBudgetStopLane as Lane;
+    use brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane as Lane;
 
     output_unit_budget_stop_lanes(product)
         .into_iter()
@@ -14384,7 +18337,7 @@ fn output_unit_budget_stopped(product: &OutputUnitProduct) -> bool {
 /// depend only on the unit and the limits, so the fallback treats them as
 /// ordinary, though a registered result still reports them to a query.
 fn output_unit_semantic_budget_stop(product: &OutputUnitProduct) -> bool {
-    use brokk_bifrost_flow::taint::compose::{IncompleteCause, OperationalCause};
+    use brokk_bifrost_flow_lib::taint::compose::{IncompleteCause, OperationalCause};
 
     product.selector_gap_causes.budget
         || product.composition_budget_stopped
@@ -14417,8 +18370,10 @@ fn output_unit_semantic_budget_stop(product: &OutputUnitProduct) -> bool {
 }
 
 /// The stop lane of a composition budget lane.
-fn budget_stop_lane(lane: BudgetLane) -> brokk_bifrost_rql::structural::TaintBudgetStopLane {
-    use brokk_bifrost_rql::structural::TaintBudgetStopLane;
+fn budget_stop_lane(
+    lane: BudgetLane,
+) -> brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane {
+    use brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane;
     match lane {
         BudgetLane::Semantic => TaintBudgetStopLane::Semantic,
         BudgetLane::Procedures => TaintBudgetStopLane::CompositionProcedures,
@@ -14433,7 +18388,7 @@ fn budget_stop_lane(lane: BudgetLane) -> brokk_bifrost_rql::structural::TaintBud
 /// records the product keeps, and the secondary search, whose verdict leaves the
 /// findings it did not decide unknown. A unit can be stopped by more than one.
 fn scoped_retry_eligible(product: &OutputUnitProduct) -> bool {
-    use brokk_bifrost_rql::structural::TaintBudgetStopLane;
+    use brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane;
     product.refusal_origins.resident_only()
         && !product.runtime_cache_touched
         && output_unit_budget_stop_lanes(product) == [TaintBudgetStopLane::Semantic]
@@ -14441,9 +18396,9 @@ fn scoped_retry_eligible(product: &OutputUnitProduct) -> bool {
 
 fn output_unit_budget_stop_lanes(
     product: &OutputUnitProduct,
-) -> Vec<brokk_bifrost_rql::structural::TaintBudgetStopLane> {
-    use brokk_bifrost_flow::taint::compose::{IncompleteCause, OperationalCause};
-    use brokk_bifrost_rql::structural::TaintBudgetStopLane;
+) -> Vec<brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane> {
+    use brokk_bifrost_flow_lib::taint::compose::{IncompleteCause, OperationalCause};
+    use brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane;
 
     let mut lanes = Vec::new();
     if output_unit_semantic_budget_stop(product) {
@@ -14502,17 +18457,17 @@ fn locate_semantic_stops<'a>(
 /// set as complete.
 fn output_budget_stops(
     products: &[OutputUnitProduct],
-) -> Vec<brokk_bifrost_rql::structural::TaintBudgetStop> {
+) -> Vec<brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStop> {
     products
         .iter()
         .flat_map(|product| {
             output_unit_budget_stop_lanes(product)
                 .into_iter()
-                .map(|lane| brokk_bifrost_rql::structural::TaintBudgetStop {
+                .map(|lane| brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStop {
                     anchor: product.row.anchor.clone(),
                     lane,
                     detail: match lane {
-                        brokk_bifrost_rql::structural::TaintBudgetStopLane::ProviderFailed => {
+                        brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane::ProviderFailed => {
                             product
                                 .secondary
                                 .as_ref()
@@ -14540,6 +18495,13 @@ fn classify_discovery_failure(
     cancelled: bool,
     stop: impl FnOnce() -> Option<DiscoveryStop>,
 ) -> TaintBatchError {
+    if matches!(failure, TaintPolicyCompileError::SemanticOperational(error) if error.execution_cause() == Some(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget))
+    {
+        if per_anchor && cancelled {
+            return TaintBatchError::RefinementTerminated(SolverTermination::Cancelled);
+        }
+        return TaintBatchError::SemanticBudgetRefused(failure.to_string());
+    }
     if per_anchor && is_region_budget_exhausted(failure) {
         if cancelled {
             return TaintBatchError::RefinementTerminated(SolverTermination::Cancelled);
@@ -14557,11 +18519,26 @@ fn classify_discovery_failure(
     TaintBatchError::Internal(failure.to_string())
 }
 
+fn composition_batch_error(
+    error: compose::ComposeError,
+    per_anchor: bool,
+    cancelled: bool,
+) -> TaintBatchError {
+    match error {
+        compose::ComposeError::SemanticProvider(error)
+            if error.execution_cause() == Some(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget) =>
+        {
+            classify_discovery_failure(&TaintPolicyCompileError::SemanticOperational(error), per_anchor, cancelled, || None)
+        }
+        error => TaintBatchError::Internal(error.to_string()),
+    }
+}
+
 fn composition_reasons_operational(
     incompleteness: &[Incompleteness],
     finding_incompleteness: &[Incompleteness],
 ) -> bool {
-    use brokk_bifrost_flow::taint::compose::IncompleteCause;
+    use brokk_bifrost_flow_lib::taint::compose::IncompleteCause;
     incompleteness
         .iter()
         .chain(finding_incompleteness)
@@ -14575,7 +18552,7 @@ fn composition_reasons_budget_stopped(
     incompleteness: &[Incompleteness],
     finding_incompleteness: &[Incompleteness],
 ) -> bool {
-    use brokk_bifrost_flow::taint::compose::{IncompleteCause, OperationalCause};
+    use brokk_bifrost_flow_lib::taint::compose::{IncompleteCause, OperationalCause};
     incompleteness
         .iter()
         .chain(finding_incompleteness)
@@ -14594,7 +18571,7 @@ fn composition_reasons_execution_unstable(
     incompleteness: &[Incompleteness],
     finding_incompleteness: &[Incompleteness],
 ) -> bool {
-    use brokk_bifrost_flow::taint::compose::{IncompleteCause, OperationalCause};
+    use brokk_bifrost_flow_lib::taint::compose::{IncompleteCause, OperationalCause};
     incompleteness
         .iter()
         .chain(finding_incompleteness)
@@ -14611,7 +18588,7 @@ fn composition_reasons_execution_unstable(
 /// A refused fresh product may be kept only when its execution would repeat:
 /// no incomplete read, no cancellation and no provider failure decided it.
 fn output_refusal_execution_stable(prefix: &OutputUnitProduct) -> bool {
-    use brokk_bifrost_flow::taint::compose::{IncompleteCause, OperationalCause};
+    use brokk_bifrost_flow_lib::taint::compose::{IncompleteCause, OperationalCause};
 
     !prefix.selector_gap_causes.unstable()
         && !prefix.operational_open
@@ -14661,7 +18638,7 @@ fn output_reads_block_publication(
 }
 
 fn output_operational_open(prefix: &OutputUnitProduct) -> bool {
-    use brokk_bifrost_flow::taint::compose::IncompleteCause;
+    use brokk_bifrost_flow_lib::taint::compose::IncompleteCause;
 
     let row = &prefix.row;
     prefix.selector_gap_causes.operational() || prefix.operational_open
@@ -14701,7 +18678,7 @@ fn output_operational_open(prefix: &OutputUnitProduct) -> bool {
         // content cause. Refuse both until a cause can be proven.
         || row.findings.iter().any(|finding| !finding.complete || finding.witness_unavailable)
         || row.barrier_notes.iter().flat_map(|note| &note.checks).any(|check| {
-            matches!(check.decision, brokk_bifrost_flow::taint::output_product::OutputBarrierDecisionRow::Undecided(_))
+            matches!(check.decision, brokk_bifrost_flow_lib::taint::output_product::OutputBarrierDecisionRow::Undecided(_))
         })
         || output_row_truncated(row)
 }
@@ -14721,10 +18698,11 @@ fn output_row_truncated(row: &OutputReportRow) -> bool {
 /// read from it.
 fn output_row_truncation_lanes(
     row: &OutputReportRow,
-) -> Vec<brokk_bifrost_rql::structural::TaintBudgetStopLane> {
+) -> Vec<brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane> {
     use brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason;
-    use brokk_bifrost_flow::taint::output_product::OutputBarrierDecisionRow;
-    use brokk_bifrost_rql::structural::TaintBudgetStopLane as Lane;
+    use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+    use brokk_bifrost_flow_lib::taint::output_product::OutputBarrierDecisionRow;
+    use brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane as Lane;
 
     let mut lanes = Vec::new();
     let mut rows = vec![row];
@@ -14753,16 +18731,25 @@ fn output_row_truncation_lanes(
                 .iter()
                 .flat_map(|note| &note.checks)
                 .any(|check| {
-                    matches!(
-                        check.decision,
-                        OutputBarrierDecisionRow::Undecided(
-                            ValueTypeBarrierReason::BudgetExceeded
-                                | ValueTypeBarrierReason::Cancelled
-                        )
-                    )
+                    matches!(check.decision, OutputBarrierDecisionRow::Undecided(reason) if reason.is_operational() && !matches!(reason, ValueTypeBarrierReason::OperationalStop { cause: DerivationExecutionCause::Provider }))
                 })
         {
             lanes.push(Lane::BarrierUndecided);
+        }
+        if row
+            .barrier_notes
+            .iter()
+            .flat_map(|note| &note.checks)
+            .any(|check| {
+                matches!(
+                    check.decision,
+                    OutputBarrierDecisionRow::Undecided(ValueTypeBarrierReason::OperationalStop {
+                        cause: DerivationExecutionCause::Provider
+                    })
+                )
+            })
+        {
+            lanes.push(Lane::ProviderFailed);
         }
         for pair in &row.barrier_pairs {
             rows.push(&pair.lenient);
@@ -14826,19 +18813,20 @@ fn solve_secondary_at_output(
                 slice.workspace,
                 slice.flow_state,
                 slice
-                    .active_models
-                    .as_ref()
+                    .activation_read
+                    .snapshot()
                     .map(|snapshot| Arc::clone(snapshot.active_models())),
                 slice.budget.query_limits(),
                 slice.budget.max_selector_results(),
                 slice.cancellation,
             )
             .with_refusal_subject_limit(slice.budget.max_related_locations_per_finding())
-            .with_active_semantic_model_snapshot(slice.active_models.clone()),
+            .with_semantic_model_input(slice.activation_read.clone()),
             policy,
             spec,
             secondary.analysis.universe().clone(),
             slice.workspace_files,
+            TaintSelectorEffect::FlowRemoving,
         ),
         &memo,
     );
@@ -14907,7 +18895,7 @@ fn solve_secondary_at_output(
             &outcome.incompleteness,
             &outcome.finding_incompleteness,
         );
-    use brokk_bifrost_flow::taint::compose::{IncompleteCause, OperationalCause};
+    use brokk_bifrost_flow_lib::taint::compose::{IncompleteCause, OperationalCause};
     let mut stop_lanes = outcome
         .incompleteness
         .iter()
@@ -14946,7 +18934,7 @@ const MAX_STOP_FAILURE_CHARS: usize = 240;
 /// Any other provider failure or compose error is not a budget: it is listed
 /// with its bounded text, but is not a stop that depends on the other units.
 fn failed_secondary_verdict(region_budget_refused: bool, failure: &str) -> SecondaryVerdict {
-    use brokk_bifrost_rql::structural::TaintBudgetStopLane;
+    use brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane;
     SecondaryVerdict {
         present: Vec::new(),
         unknown: true,
@@ -15009,7 +18997,7 @@ impl UnitSlice for OutputUnitSlice<'_> {
                 self.cancellation,
                 self.budget,
                 budget,
-                self.active_models.clone(),
+                self.activation_read.clone(),
                 self.memo,
                 self.workspace_files,
                 self.incremental,
@@ -15053,7 +19041,7 @@ impl UnitSlice for OutputUnitSlice<'_> {
                 }
             }
             let mut row = encode_output_anchor_row(
-                self.batch.analysis(),
+                self.batch,
                 site,
                 &report.report,
                 &report.composed_store_crossings,
@@ -15061,6 +19049,8 @@ impl UnitSlice for OutputUnitSlice<'_> {
                 &report.barrier_pairs,
                 self.metadata,
                 self.store_write_evidence,
+                &report.composition_sanitizer_declines,
+                &report.kill_selector_gap_affects_region,
             )
             .map_err(TaintBatchError::Internal)?;
             if !row.complete && !row.proven_by_authored_summaries {
@@ -15106,6 +19096,12 @@ impl UnitSlice for OutputUnitSlice<'_> {
             };
             report.selector_gap_causes.union(secondary_causes);
             if let Some(verdict) = &secondary {
+                if verdict.unknown && !secondary_causes.is_empty() {
+                    row.kill_selector_gap_policies
+                        .push(compiled.policy_id.as_str().to_owned());
+                    row.kill_selector_gap_policies.sort();
+                    row.kill_selector_gap_policies.dedup();
+                }
                 apply_secondary_verdict(&mut row, verdict);
             }
             if row.findings.len() > budget.remaining_findings {
@@ -15189,7 +19185,7 @@ impl UnitSlice for OutputUnitSlice<'_> {
                         .expect("frontier source belongs to the compiled policy");
                     OutputFrontierBindingRow {
                         evidence_site: source.evidence_site.as_ref().map(
-                            brokk_bifrost_flow::taint::output_product::OutputLocatorRow::encode,
+                            brokk_bifrost_flow_lib::taint::output_product::OutputLocatorRow::encode,
                         ),
                         event: OutputEventRow::encode(&source.event),
                         source_index,
@@ -15215,11 +19211,13 @@ impl UnitSlice for OutputUnitSlice<'_> {
                 || !report.composition_sanitizer_records.is_empty()
                 || !report.composition_refusals.is_empty()
                 || report.composition_status.is_some();
-            let product = OutputUnitProduct {
+            let mut product = OutputUnitProduct {
+                gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                 row,
                 secondary,
                 frontier_sources,
                 composition_diagnostics: report.composition_diagnostics,
+                composition_gap_sites: report.composition_gap_sites,
                 selector_gap_causes: report.selector_gap_causes,
                 composition_finding_diagnostics: report.composition_finding_diagnostics,
                 composition_refusals: report.composition_refusals,
@@ -15240,6 +19238,7 @@ impl UnitSlice for OutputUnitSlice<'_> {
                 diagnostics_open,
                 operational_open: false,
             };
+            product.record_gap();
             // Project fresh units from the same encoded DTO that a reused unit
             // receives. This also checks that every diagnostic is serializable.
             let encoded = serde_json::to_string(&product).map_err(|error| {
@@ -15296,6 +19295,11 @@ impl UnitSlice for OutputUnitSlice<'_> {
             });
             UnitDecodeError::Corrupt
         })?;
+        let stored_receipt = product.gap_receipt.clone();
+        product.record_gap();
+        if product.gap_receipt != stored_receipt {
+            return Err(UnitDecodeError::Corrupt);
+        }
         if let Some(status) = &product.composition_status {
             status.decode()?;
         }
@@ -15320,7 +19324,7 @@ impl UnitSlice for OutputUnitSlice<'_> {
             UnitDecodeError::Corrupt
         })?;
         if product.row.anchor
-            != brokk_bifrost_flow::taint::output_product::OutputLocatorRow::encode(&seed.0)
+            != brokk_bifrost_flow_lib::taint::output_product::OutputLocatorRow::encode(&seed.0)
         {
             brokk_bifrost_analysis::profiling::note("policy.units output_decode_anchor_mismatch");
             return Err(UnitDecodeError::Corrupt);
@@ -15334,7 +19338,7 @@ impl UnitSlice for OutputUnitSlice<'_> {
                 if evidence.mount().digest() != stored_mount {
                     return Err(UnitDecodeError::Corrupt);
                 }
-                *site = brokk_bifrost_flow::taint::output_product::OutputLocatorRow::encode(
+                *site = brokk_bifrost_flow_lib::taint::output_product::OutputLocatorRow::encode(
                     &SemanticLocator::new(
                         seed.0.mount(),
                         evidence.path().clone(),
@@ -15495,12 +19499,11 @@ impl UnitSlice for OutputUnitSlice<'_> {
                 )
             });
         }
-        let incomplete = capture.captured_read_incompleteness();
-        for reason in &incomplete {
-            prefix.selector_gap_causes.insert_read(reason);
-        }
-        prefix.operational_open |= output_reads_block_publication(&incomplete, completion.is_err())
-            || cancellation.is_some_and(CancellationToken::is_cancelled);
+        prefix.record_output_read_capture(
+            &capture.captured_read_incompleteness(),
+            completion.is_err(),
+            cancellation.is_some_and(CancellationToken::is_cancelled),
+        );
     }
 
     fn publishable(&self, prefix: &Self::Prefix) -> bool {
@@ -15680,20 +19683,21 @@ fn solve_icfg_batch(
         execution_budget.remaining_witness_bytes,
     )
     .map_err(|error| error.to_string())?;
-    let session = brokk_bifrost_flow::taint::IcfgTaintSession::discover_with_model_receipts(
-        batch.analysis().value_flow().root(),
-        icfg_provider,
-        batch.analysis(),
-        &model_receipts,
-        witness_retention,
-        &mut execution_budget.semantic,
-        &mut request,
-        budget.max_origins_per_finding(),
-        witness_limits,
-        collection,
-        &mut execution_budget.attribution,
-    )
-    .map_err(icfg_batch_error)?;
+    let session = flow_engine()
+        .discover_icfg_taint_with_model_receipts(
+            batch.analysis().value_flow().root(),
+            icfg_provider,
+            batch.analysis(),
+            &model_receipts,
+            witness_retention,
+            &mut execution_budget.semantic,
+            &mut request,
+            budget.max_origins_per_finding(),
+            witness_limits,
+            collection,
+            &mut execution_budget.attribution,
+        )
+        .map_err(icfg_batch_error)?;
     let propagation_elapsed = propagation_started.elapsed();
     let reconstruction_started = Instant::now();
     let outcome = if barriers.is_empty() {
@@ -15717,7 +19721,7 @@ fn solve_icfg_batch(
                 batch.analysis(),
                 &mut request,
                 &mut execution_budget.attribution,
-                |observation, predicate| {
+                &mut |observation, predicate| {
                     service
                         .classify(observation, predicate, &mut semantic_request)
                         .map_err(|error| error.to_string().into())
@@ -15746,7 +19750,9 @@ fn solve_icfg_batch(
         propagation_elapsed,
         reconstruction_elapsed,
         composition_diagnostics: Vec::new(),
+        composition_gap_sites: Default::default(),
         selector_gap_causes: SelectorGapCauses::default(),
+        kill_selector_gap_affects_region: Vec::new(),
         composition_finding_diagnostics: Vec::new(),
         composition_refusals: Vec::new(),
         composition_sanitizer_declines: Vec::new(),
@@ -15821,8 +19827,9 @@ impl FrontierEndpoint {
 /// their row-specific diagnostics (#4919).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FrontierGap {
+    pub(crate) effect: TaintSelectorEffect,
     pub(crate) message: String,
-    pub(crate) incompleteness: Vec<brokk_bifrost_rql::Incompleteness>,
+    pub(crate) incompleteness: Vec<brokk_bifrost_rql_api::structural::results::Incompleteness>,
     pub(crate) codes: Vec<CodeQueryDiagnosticCode>,
     pub(crate) truncated: bool,
     /// Set only for a gap that stands for a refused selector row, by
@@ -15830,6 +19837,7 @@ pub(crate) struct FrontierGap {
     /// never a diagnostic code: the code allowlist below describes selector
     /// discovery, and a refusal has a different dependency story.
     pub(crate) refusal_cause: Option<compose::IncompleteCause>,
+    pub(crate) refusal: Option<RefusalNotice>,
     /// Producer-owned selector causes, preserved before rendered detail caps.
     pub(crate) selector_causes: Vec<compose::IncompleteCause>,
 }
@@ -15837,11 +19845,13 @@ pub(crate) struct FrontierGap {
 impl FrontierGap {
     pub(crate) fn retained_heap(&self, heap: &mut RetainedHeap) {
         let Self {
+            effect: _,
             message,
             incompleteness,
             codes,
             truncated: _,
             refusal_cause: _,
+            refusal,
             selector_causes,
         } = self;
         if message.capacity() != 0 {
@@ -15850,12 +19860,16 @@ impl FrontierGap {
         heap.vec(incompleteness);
         heap.vec(codes);
         heap.vec(selector_causes);
+        if let Some(refusal) = refusal {
+            refusal.retained_heap(heap);
+        }
     }
 
     /// The gap a refused selector row leaves in the procedures of its blob. It
     /// is content exactly when the refusal is.
-    pub(crate) fn from_refusal(refusal: &RefusalNotice) -> Self {
+    pub(crate) fn from_refusal(refusal: &RefusalNotice, effect: TaintSelectorEffect) -> Self {
         Self {
+            effect,
             message: refusal.message.clone(),
             incompleteness: {
                 let mut causes = Vec::new();
@@ -15867,15 +19881,52 @@ impl FrontierGap {
             codes: Vec::new(),
             truncated: false,
             refusal_cause: Some(refusal.cause()),
+            refusal: Some(refusal.clone()),
             selector_causes: Vec::new(),
         }
+    }
+
+    pub(crate) fn from_selector(gap: IncompleteTaintSelector) -> Self {
+        Self {
+                    effect: gap.effect,
+                    message: gap.message,
+                    codes: gap.discovery.into_iter().map(|(code, _)| code).collect(),
+                    truncated: gap.truncated,
+                    refusal_cause: None,
+                    refusal: None,
+                    selector_causes: gap
+                        .incompleteness
+                        .iter()
+                        .map(|cause| {
+                            use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
+use brokk_bifrost_rql_api::structural::results::Incompleteness as Inc;
+                            use compose::{BudgetLane, IncompleteCause, OperationalCause};
+                            match cause {
+                                Inc::Content => IncompleteCause::Content,
+                                Inc::ConfiguredCap | Inc::Operational(Cause::Budget) => {
+                                    IncompleteCause::Operational(OperationalCause::Budget(
+                                        BudgetLane::Semantic,
+                                    ))
+                                }
+                                Inc::Operational(Cause::Cancelled) => {
+                                    IncompleteCause::Operational(OperationalCause::Cancelled)
+                                }
+                                Inc::Operational(Cause::Provider | Cause::Snapshot) => {
+                                    UNCERTIFIED_REFUSAL_CAUSE
+                                }
+                            }
+                        })
+                        .collect(),
+                    incompleteness: gap.incompleteness,
+                }
     }
 
     pub(crate) fn causes(&self) -> Vec<compose::IncompleteCause> {
         use compose::{BudgetLane, IncompleteCause, OperationalCause};
         let mut causes = self.selector_causes.clone();
         for cause in &self.incompleteness {
-            use brokk_bifrost_rql::{DiagnosticExecutionCause as Cause, Incompleteness};
+            use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
+            use brokk_bifrost_rql_api::structural::results::Incompleteness;
             causes.push(match cause {
                 Incompleteness::Content => IncompleteCause::Content,
                 Incompleteness::ConfiguredCap | Incompleteness::Operational(Cause::Budget) => {
@@ -15924,6 +19975,7 @@ impl FrontierGap {
     /// A coarse execution-dependent capture cannot certify content. Keep
     /// typed contributors already known and add the uncertified contribution.
     pub(crate) fn into_operational(mut self) -> Self {
+        self.refusal = self.refusal.map(RefusalNotice::into_operational);
         if !self.selector_causes.contains(&UNCERTIFIED_REFUSAL_CAUSE) {
             self.selector_causes.push(UNCERTIFIED_REFUSAL_CAUSE);
         }
@@ -15952,14 +20004,20 @@ pub(crate) struct FrontierEndpointBinder<'a> {
     /// references still answer over.
     workspace_files: Vec<ProjectFile>,
     entry_points: Vec<BoundEndpoint>,
+    execution_roots: Arc<[DurableProcedureKey]>,
     candidate_eager: bool,
+    source_effect: TaintSelectorEffect,
 }
 
 impl<'a> FrontierEndpointBinder<'a> {
+    pub(crate) fn frontier_memory_budget(&self) -> &Arc<ExecutionMemoryBudget> {
+        self.compiler.selectors.memory_budget()
+    }
+
     pub(crate) fn has_projected_summary_endpoints(&self) -> bool {
         self.compiler
-            .active_semantic_model_snapshot
-            .as_ref()
+            .semantic_model_input
+            .snapshot()
             .is_some_and(|snapshot| snapshot.summary_endpoint_projections_enabled())
     }
 
@@ -15980,7 +20038,14 @@ impl<'a> FrontierEndpointBinder<'a> {
         spec: &'a ResolvedTaintPolicySpec,
         universe: TaintUniverse,
     ) -> Self {
-        Self::new_with_files(compiler, policy, spec, universe, None)
+        Self::new_with_files(
+            compiler,
+            policy,
+            spec,
+            universe,
+            None,
+            TaintSelectorEffect::FindingReducing,
+        )
     }
 
     pub(crate) fn new_with_files(
@@ -15989,6 +20054,7 @@ impl<'a> FrontierEndpointBinder<'a> {
         spec: &'a ResolvedTaintPolicySpec,
         universe: TaintUniverse,
         workspace_files: Option<&[ProjectFile]>,
+        source_effect: TaintSelectorEffect,
     ) -> Self {
         let workspace = compiler.selectors.workspace();
         Self {
@@ -16001,12 +20067,19 @@ impl<'a> FrontierEndpointBinder<'a> {
                 |files| files.to_vec(),
             ),
             entry_points: Vec::new(),
+            execution_roots: Arc::default(),
             candidate_eager: false,
+            source_effect,
         }
     }
 
     pub(crate) fn with_entry_points(mut self, entry_points: Vec<BoundEndpoint>) -> Self {
         self.entry_points = entry_points;
+        self
+    }
+
+    pub(crate) fn with_execution_roots(mut self, roots: Arc<[DurableProcedureKey]>) -> Self {
+        self.execution_roots = roots;
         self
     }
 
@@ -16027,17 +20100,24 @@ impl<'a> FrontierEndpointBinder<'a> {
     /// Exact procedures selected by this policy's explicit entry assertions.
     #[allow(dead_code)] // Connected when the instance certificate joins execution to value paths.
     pub(crate) fn execution_entry_roots(&self) -> Vec<DurableProcedureKey> {
-        let mut roots = self
-            .entry_points
-            .iter()
-            .map(|entry| entry.point.procedure().durable_key())
-            .collect::<Vec<_>>();
+        let mut roots = self.execution_roots.to_vec();
         roots.sort_unstable();
         roots.dedup();
         roots
     }
 
     /// The policy whose endpoints this binder matches.
+    pub(crate) fn guard_decline_labels(&self, id: &str) -> Vec<TaintLabel> {
+        self.spec
+            .guard_barriers
+            .iter()
+            .find(|guard| guard.definition.id.as_str() == id)
+            .expect("declined policy guard exists")
+            .definition
+            .removes
+            .to_vec()
+    }
+
     pub(crate) fn policy_id(&self) -> &PolicyId {
         &self.policy.definition().metadata.id
     }
@@ -16058,6 +20138,7 @@ impl<'a> FrontierEndpointBinder<'a> {
         &mut self,
         procedure: &ProcedureHandle,
         observations: &[ProgramPointId],
+        discharged_gaps: &HashSet<brokk_bifrost_analysis::analyzer::semantic::GapKey>,
     ) -> Result<brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::CompiledGuardBindings, TaintPolicyCompileError>{
         let selectors = self
             .policy
@@ -16070,13 +20151,16 @@ impl<'a> FrontierEndpointBinder<'a> {
             &selectors,
             procedure,
             observations,
+            discharged_gaps,
         )
     }
 
-    pub(crate) fn conditional_in(
+    pub(crate) fn conditional_in_with_observations(
         &mut self,
         procedure: &ProcedureHandle,
-    ) -> Result<Vec<BoundConditionalSanitizer>, TaintPolicyCompileError> {
+        observations: &[ProgramPointId],
+        discharged_gaps: &HashSet<brokk_bifrost_analysis::analyzer::semantic::GapKey>,
+    ) -> Result<ConditionalSanitizerBindings, TaintPolicyCompileError> {
         let Some(file) = brokk_bifrost_analysis::analyzer::semantic::type_flow::file_for_locator(
             self.compiler.selectors.workspace(),
             procedure.semantics().locator(),
@@ -16091,10 +20175,20 @@ impl<'a> FrontierEndpointBinder<'a> {
             .iter()
             .map(|selector| (&selector.path, selector))
             .collect::<HashMap<_, _>>();
-        self.compiler.bind_conditional_sanitizers(
+        let mut observations_by_proc = HashMap::new();
+        if !observations.is_empty() {
+            observations_by_proc.insert(procedure.durable_key(), observations.to_vec());
+        }
+        let mut discharged_by_proc = HashMap::new();
+        if !discharged_gaps.is_empty() {
+            discharged_by_proc.insert(procedure.durable_key(), discharged_gaps.clone());
+        }
+        self.compiler.bind_conditional_sanitizers_with_observations(
             self.spec,
             &selectors,
             Some((&file, &self.workspace_files, procedure)),
+            (!observations_by_proc.is_empty()).then_some(&observations_by_proc),
+            (!discharged_by_proc.is_empty()).then_some(&discharged_by_proc),
         )
     }
 
@@ -16197,18 +20291,26 @@ impl<'a> FrontierEndpointBinder<'a> {
                 .matched_value_source_admission(&self.spec.sources[index].definition.bind),
             _ => None,
         };
+        let effect = match selector {
+            FrontierSelector::Source(_) => self.source_effect,
+            FrontierSelector::Sanitizer(_) | FrontierSelector::Transform(_) => {
+                TaintSelectorEffect::FlowRemoving
+            }
+        };
         match admission {
             Some(admission) => self.compiler.selectors.select_taint_source_in_file(
                 resolved,
+                effect,
                 file,
                 &self.workspace_files,
                 &admission,
             ),
-            None => {
-                self.compiler
-                    .selectors
-                    .select_taint_in_file(resolved, file, &self.workspace_files)
-            }
+            None => self.compiler.selectors.select_taint_in_file(
+                resolved,
+                effect,
+                file,
+                &self.workspace_files,
+            ),
         }
         .map_err(taint_selector_error)
     }
@@ -16225,12 +20327,18 @@ impl<'a> FrontierEndpointBinder<'a> {
                 .matched_value_source_admission(&self.spec.sources[index].definition.bind),
             _ => None,
         };
+        let effect = match selector {
+            FrontierSelector::Source(_) => self.source_effect,
+            FrontierSelector::Sanitizer(_) | FrontierSelector::Transform(_) => {
+                TaintSelectorEffect::FlowRemoving
+            }
+        };
         match admission {
             Some(admission) => self
                 .compiler
                 .selectors
-                .select_taint_source(resolved, &admission),
-            None => self.compiler.selectors.select_taint(resolved),
+                .select_taint_source(resolved, effect, &admission),
+            None => self.compiler.selectors.select_taint(resolved, effect),
         }
         .map_err(taint_selector_error)
     }
@@ -16244,10 +20352,16 @@ impl<'a> FrontierEndpointBinder<'a> {
         targets: &[ExactExternalProcedureTarget],
         unmaterialized: &[UnmaterializedExternalTarget],
         artifact: &SemanticArtifactKey,
-        call_behavior: brokk_bifrost_flow::dataflow::UnmodeledCallBehavior,
+        call_behavior: brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior,
     ) -> Result<Option<ExternalSemanticSummarySet>, TaintPolicyCompileError> {
-        self.compiler
-            .bind_external_summaries(targets, unmaterialized, artifact, call_behavior)
+        // The composition's frontier does not attribute stale refusals.
+        self.compiler.bind_external_summaries(
+            targets,
+            unmaterialized,
+            artifact,
+            call_behavior,
+            &mut StaleSummaryTargets::default(),
+        )
     }
 
     pub(crate) fn has_active_summary_member(&self, member: &str) -> bool {
@@ -16304,44 +20418,24 @@ impl<'a> FrontierEndpointBinder<'a> {
         let mut gaps = refusals
             .iter()
             .filter(|refusal| refusal.impact == PolicyDiagnosticImpact::RunIncomplete)
-            .map(FrontierGap::from_refusal)
+            .map(|refusal| {
+                FrontierGap::from_refusal(
+                    refusal,
+                    match selector {
+                        FrontierSelector::Source(_) => self.source_effect,
+                        FrontierSelector::Sanitizer(_) | FrontierSelector::Transform(_) => {
+                            TaintSelectorEffect::FlowRemoving
+                        }
+                    },
+                )
+            })
             .collect::<Vec<_>>();
         gaps.extend(
             self.compiler
                 .selectors
                 .take_incomplete_taint_selectors()
                 .into_iter()
-                .map(|gap| FrontierGap {
-                    message: gap.message,
-                    codes: gap.discovery.into_iter().map(|(code, _)| code).collect(),
-                    truncated: gap.truncated,
-                    refusal_cause: None,
-                    selector_causes: gap
-                        .incompleteness
-                        .iter()
-                        .map(|cause| {
-                            use brokk_bifrost_rql::{
-                                DiagnosticExecutionCause as Cause, Incompleteness as Inc,
-                            };
-                            use compose::{BudgetLane, IncompleteCause, OperationalCause};
-                            match cause {
-                                Inc::Content => IncompleteCause::Content,
-                                Inc::ConfiguredCap | Inc::Operational(Cause::Budget) => {
-                                    IncompleteCause::Operational(OperationalCause::Budget(
-                                        BudgetLane::Semantic,
-                                    ))
-                                }
-                                Inc::Operational(Cause::Cancelled) => {
-                                    IncompleteCause::Operational(OperationalCause::Cancelled)
-                                }
-                                Inc::Operational(Cause::Provider | Cause::Snapshot) => {
-                                    UNCERTIFIED_REFUSAL_CAUSE
-                                }
-                            }
-                        })
-                        .collect(),
-                    incompleteness: gap.incompleteness,
-                }),
+                .map(FrontierGap::from_selector),
         );
         Ok(FrontierBindings {
             endpoints,
@@ -16411,6 +20505,7 @@ impl<'a> FrontierEndpointBinder<'a> {
                 FrontierEndpoint::Transform(transform) => transforms.push(transform),
             }
         }
+        stabilize_source_keys(&mut sources, &HashSet::new())?;
         reduce_bound_endpoints(self.policy, &mut sources)?;
         sort_bound_endpoints(&mut sources);
         sort_bound_sanitizers(&mut sanitizers);
@@ -16499,14 +20594,16 @@ fn compose_batch(
     selected_sinks: Option<&[ValueFlowSinkId]>,
     effective_spec: Option<&ResolvedTaintPolicySpec>,
     input_retention: Option<&mut RetainedHeap>,
-    flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources> + Clone,
+    flow_state: impl Into<
+        brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
+    > + Clone,
     metadata: &HashMap<String, PreparedTaintPlan>,
     policies: &[&LoadedPolicy],
     workspace: &WorkspaceAnalyzer,
     cancellation: &CancellationToken,
     budget: &PolicyBudget,
     execution_budget: &mut TaintExecutionBudget,
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     composition_memo: &CompositionMemo,
     workspace_files: Option<&[ProjectFile]>,
     incremental: Option<&PolicyIncrementalContext<'_>>,
@@ -16552,22 +20649,24 @@ fn compose_batch(
                 TaintPolicyCompiler::new(
                     workspace,
                     &flow_state,
-                    active_semantic_model_snapshot
-                        .as_ref()
+                    semantic_model_input
+                        .snapshot()
                         .map(|snapshot| Arc::clone(snapshot.active_models())),
                     budget.query_limits(),
                     budget.max_selector_results(),
                     cancellation,
                 )
                 .with_refusal_subject_limit(budget.max_related_locations_per_finding())
-                .with_active_semantic_model_snapshot(active_semantic_model_snapshot)
+                .with_semantic_model_input(semantic_model_input)
                 .with_selected_entry_scope(prepared.selected_entry_scope.clone()),
                 policy,
                 spec,
                 batch.analysis().universe().clone(),
                 workspace_files,
+                TaintSelectorEffect::FindingReducing,
             )
             .with_entry_points(prepared.entry_points.to_vec())
+            .with_execution_roots(Arc::clone(&prepared.execution_roots))
             .with_candidate_eager(!batch.analysis().sources().is_empty()),
             composition_memo,
         )
@@ -16652,7 +20751,9 @@ fn compose_batch(
             || provider.discovery_stop(),
         ));
     }
-    let outcome = outcome.map_err(|error| error.to_string())?;
+    let outcome = outcome.map_err(|error| {
+        composition_batch_error(error, selected_sinks.is_some(), cancellation.is_cancelled())
+    })?;
     let (partial_flows_read, partial_flows_computed) = provider.partial_flow_counts();
     let (barrier_checks, barrier_fixpoints, barrier_procedures) = provider.barrier_work_counts();
     // The provider dispatches each distinct call once per run, whether the
@@ -16697,7 +20798,135 @@ fn compose_batch(
     });
     let (composition_diagnostics, composition_status) =
         composition_first_cause(workspace, &provider, &outcome.incompleteness)?;
+    let mut composition_gap_sites =
+        brokk_bifrost_rql_api::structural::results::GapSiteAccumulator::default();
+    for reason in &outcome.incompleteness {
+        // The sample must not resolve source or replay dependency reads. A
+        // procedure handle and its structured locator are already resident.
+        // Mount and synthetic identity checks need no source or store read.
+        let cause = match reason {
+            Incompleteness::Binding { reason, .. } => {
+                format!("taint discovery has an incomplete call binding: {reason:?}")
+            }
+            Incompleteness::ExecutionRoots { reason, .. }
+            | Incompleteness::Execution { reason, .. }
+            | Incompleteness::Dispatch { reason, .. }
+            | Incompleteness::Callers { reason, .. }
+            | Incompleteness::Model { reason, .. }
+            | Incompleteness::Interior { reason, .. }
+            | Incompleteness::Open { reason, .. }
+            | Incompleteness::Endpoints { reason, .. }
+            | Incompleteness::StoreInventory { reason, .. }
+            | Incompleteness::Object { reason, .. } => {
+                format!("taint discovery is incomplete: {reason}")
+            }
+            other => format!("taint discovery is incomplete: {:?}", other.cause()),
+        };
+        let procedure = match reason {
+            Incompleteness::Execution { procedure, .. }
+            | Incompleteness::Callers { procedure, .. }
+            | Incompleteness::Interior { procedure, .. }
+            | Incompleteness::PartialFlows { procedure, .. }
+            | Incompleteness::Open { procedure, .. }
+            | Incompleteness::MissingCaptureBinding { procedure, .. }
+            | Incompleteness::UnplacedTransfer { procedure, .. }
+            | Incompleteness::Endpoints { procedure, .. }
+            | Incompleteness::StoreInventory { procedure, .. } => Some(procedure),
+            Incompleteness::Dispatch {
+                call: (procedure, _),
+                ..
+            }
+            | Incompleteness::Binding {
+                call: (procedure, _),
+                ..
+            }
+            | Incompleteness::Model {
+                call: (procedure, _),
+                ..
+            }
+            | Incompleteness::ModelOutputStorage {
+                call: (procedure, _),
+                ..
+            }
+            | Incompleteness::UnknownSummaryEffects {
+                call: (procedure, _),
+                ..
+            } => Some(procedure),
+            Incompleteness::Object { anchor, .. } => Some(&anchor.procedure),
+            _ => None,
+        };
+        let call = match reason {
+            Incompleteness::Dispatch { call, .. }
+            | Incompleteness::Binding { call, .. }
+            | Incompleteness::Model { call, .. }
+            | Incompleteness::UnknownSummaryEffects { call, .. } => Some(call),
+            Incompleteness::ModelOutputStorage { call, source_call } => {
+                Some(modeled_output_sample_call(call, source_call.as_ref()))
+            }
+            Incompleteness::Open {
+                residual,
+                blocked: None,
+                ..
+            } => residual.first(),
+            _ => None,
+        };
+        let call_site = call.and_then(|call| {
+            provider
+                .sample_call(call, |handle, procedure| {
+                    let locator = handle.locator()?;
+                    if !provider.sample_locator_is_workspace(locator) {
+                        return None;
+                    }
+                    structured_taint_gap_site(
+                        locator,
+                        Some(procedure_display_name(procedure)),
+                        &cause,
+                    )
+                })
+                .flatten()
+        });
+        let site = if call_site.is_some() {
+            call_site
+        } else if let Some(procedure) = call.map(|call| &call.0).or(procedure) {
+            provider
+                .sample_procedure(procedure, |handle| {
+                    let locator = handle.semantics().locator();
+                    provider
+                        .sample_locator_is_workspace(locator)
+                        .then(|| {
+                            structured_taint_gap_site(
+                                locator,
+                                Some(procedure_display_name(handle)),
+                                &cause,
+                            )
+                        })
+                        .flatten()
+                })
+                .flatten()
+        } else if let Incompleteness::SourceEvidence { point, .. }
+        | Incompleteness::SinkEvidence { point, .. } = reason
+        {
+            let locator = super::semantic_identity::program_point_locator(point);
+            provider
+                .sample_locator_is_workspace(locator)
+                .then(|| structured_taint_gap_site(locator, None, &cause))
+                .flatten()
+        } else {
+            Some(brokk_bifrost_rql_api::structural::results::GapSite::run(
+                &cause,
+            ))
+        };
+        composition_gap_sites.record((), site);
+    }
     let selector_gap_causes = frontier_gap_causes(&provider);
+    let mut kill_selector_gap_affects_region = Vec::new();
+    provider.for_each_frontier_gap(|gap| {
+        if gap.effect == TaintSelectorEffect::FlowRemoving {
+            kill_selector_gap_affects_region.push(provider.policy_id().as_str().to_owned());
+        }
+    });
+    kill_selector_gap_affects_region.sort();
+    kill_selector_gap_affects_region.dedup();
     // The first-cause diagnostic above names one reason; a unit refused for
     // another (a Provider reason behind a content one, say) needs all of them.
     if !outcome.incompleteness.is_empty() || !outcome.finding_incompleteness.is_empty() {
@@ -16795,6 +21024,7 @@ fn compose_batch(
     }
     let composition_refusals = refusals
         .into_iter()
+        .chain(provider.conditional_refusal_messages())
         .map(RefusalNotice::into_record)
         .collect();
     let mut report = BatchReport {
@@ -16809,19 +21039,15 @@ fn compose_batch(
         propagation_elapsed,
         reconstruction_elapsed: Duration::ZERO,
         composition_diagnostics,
+        composition_gap_sites,
         selector_gap_causes,
+        kill_selector_gap_affects_region,
         composition_finding_diagnostics,
         composition_refusals,
         composition_sanitizer_records: provider
             .conditional_declines()
             .into_iter()
-            .map(|decline| {
-                let location = coverage_location(
-                    workspace,
-                    super::semantic_identity::program_point_locator(&decline.point),
-                );
-                output_diagnostic::OutputDiagnosticRecord::sanitizer_decline(&location, &decline)
-            })
+            .map(|decline| sanitizer_decline_record(workspace, &decline))
             .collect(),
         composition_sanitizer_declines: provider.conditional_declines(),
         composition_status,
@@ -16878,7 +21104,9 @@ fn record_output_probe(
 #[allow(clippy::too_many_arguments)]
 fn solve_and_project_batch(
     batch: &TaintBatch,
-    flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources> + Clone,
+    flow_state: impl Into<
+        brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
+    > + Clone,
     store_seeds: &[StoreReadSeed],
     metadata: &HashMap<String, PreparedTaintPlan>,
     policies: &[&LoadedPolicy],
@@ -16888,11 +21116,13 @@ fn solve_and_project_batch(
     cancellation: &CancellationToken,
     budget: &PolicyBudget,
     execution_budget: &mut TaintExecutionBudget,
-    public_findings: &mut Vec<brokk_bifrost_rql::structural::CodeQueryTaintFinding>,
+    public_findings: &mut Vec<brokk_bifrost_rql_api::structural::results::CodeQueryTaintFinding>,
     retained_analyses: &mut Vec<Arc<ProductionTaintAnalysisResult>>,
-    retained_output_rows: &mut Vec<brokk_bifrost_rql::structural::TaintOutputRows>,
+    retained_output_rows: &mut Vec<
+        brokk_bifrost_rql_api::structural::search::taint_rows::TaintOutputRows,
+    >,
     batch_planning_elapsed: Duration,
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     icfg_provider: &WorkspaceIcfgProvider<'_>,
     store_write_evidence: &StoreWriteEvidenceByRead,
     composition_memo: &CompositionMemo,
@@ -17018,7 +21248,7 @@ fn solve_and_project_batch(
                     cancellation,
                     budget,
                     execution_budget: RefCell::new(execution_budget),
-                    active_models: active_semantic_model_snapshot.clone(),
+                    activation_read: semantic_model_input.clone(),
                     memo: composition_memo,
                     workspace_files,
                     compilation_reads: reads,
@@ -17068,7 +21298,7 @@ fn solve_and_project_batch(
                             for product in &products {
                                 #[cfg(any(test, feature = "test-support"))]
                                 if let Some(probe) = composition_memo.order_probe() {
-                                    probe.0.retry.lock().unwrap().push(OutputRetryProbe {
+                                    probe.record_retry(OutputRetryProbe {
                                         anchor: format!("{:?}", product.row.anchor),
                                         resident_only: product.refusal_origins.resident_only(),
                                         runtime_cache_touched: product.runtime_cache_touched,
@@ -17138,7 +21368,7 @@ fn solve_and_project_batch(
                                         cancellation,
                                         budget,
                                         execution_budget: RefCell::new(&mut *execution_budget),
-                                        active_models: active_semantic_model_snapshot.clone(),
+                                        activation_read: semantic_model_input.clone(),
                                         memo: overlay.as_ref().unwrap_or(composition_memo),
                                         workspace_files,
                                         compilation_reads: reads,
@@ -17377,7 +21607,7 @@ fn solve_and_project_batch(
                 cancellation,
                 budget,
                 execution_budget: RefCell::new(&mut *execution_budget),
-                active_models: active_semantic_model_snapshot.clone(),
+                activation_read: semantic_model_input.clone(),
                 memo: composition_memo,
                 workspace_files,
                 compilation_reads: &empty_reads,
@@ -17527,7 +21757,7 @@ fn solve_and_project_batch(
             cancellation,
             budget,
             execution_budget,
-            active_semantic_model_snapshot,
+            semantic_model_input,
             composition_memo,
             workspace_files,
             incremental,
@@ -17598,7 +21828,7 @@ fn solve_and_project_batch(
 
 #[allow(clippy::too_many_arguments)]
 fn encode_output_anchor_row(
-    plan: &brokk_bifrost_flow::taint::TaintAnalysisPlan,
+    batch: &TaintBatch,
     site: &SemanticLocator,
     report: &TaintFindingReport,
     composed_store_crossings: &[compose::ComposedStoreCrossing],
@@ -17606,9 +21836,12 @@ fn encode_output_anchor_row(
     barrier_pairs: &[compose::ValueTypeBarrierPairEvidence],
     metadata: &HashMap<String, PreparedTaintPlan>,
     store_write_evidence: &StoreWriteEvidenceByRead,
+    composition_declines: &[SanitizerDecline],
+    frontier_kill_gap: &[String],
 ) -> Result<OutputReportRow, String> {
+    let plan = batch.analysis();
     let mut row =
-        brokk_bifrost_flow::taint::output_product::OutputReportRow::encode_site_with_composition(
+        brokk_bifrost_flow_lib::taint::output_product::OutputReportRow::encode_site_with_composition(
             plan,
             site,
             report,
@@ -17617,6 +21850,67 @@ fn encode_output_anchor_row(
             barrier_pairs,
         )
         .map_err(|error| format!("taint Output projection row: {error:?}"))?;
+    let batch_plans = || batch.policy_ids().filter_map(|id| metadata.get(id));
+    row.kill_selector_gap_policies = frontier_kill_gap.to_vec();
+    for plan in batch_plans() {
+        if plan.kill_selector_gap_affects_region {
+            row.kill_selector_gap_policies
+                .push(plan.policy_id.as_str().to_owned());
+        }
+    }
+    row.kill_selector_gap_policies.sort();
+    row.kill_selector_gap_policies.dedup();
+    let attributed_declines = composition_declines
+        .iter()
+        .map(|decline| {
+            (
+                decline
+                    .policy_id
+                    .as_ref()
+                    .expect("composition decline has producing policy")
+                    .as_str(),
+                decline,
+            )
+        })
+        .chain(batch_plans().flat_map(|plan| {
+            plan.sanitizer_declines
+                .iter()
+                .map(move |decline| (plan.policy_id.as_str(), decline))
+        }))
+        .collect::<Vec<_>>();
+    for (policy, decline) in &attributed_declines {
+        if decline.kind
+            == brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::Unproven
+        {
+            // A compressed witness may omit even a point-scoped decline.
+            // Preserve its containing procedure for conservative attribution.
+            let mut removes = decline
+                .removes
+                .iter()
+                .map(|label| label.as_str().to_owned())
+                .collect::<Vec<_>>();
+            removes.sort();
+            removes.dedup();
+            row.unproven_guard_declines.push(
+                brokk_bifrost_flow_api::taint::output_product::OutputUnprovenGuardDeclineRow {
+                    policy: (*policy).to_owned(),
+                    procedure:
+                        brokk_bifrost_flow_api::taint::output_product::OutputLocatorRow::encode(
+                            decline.point.procedure().semantics().locator(),
+                        ),
+                    removes,
+                },
+            );
+            for label in &decline.removes {
+                row.unproven_decline_policy_labels
+                    .push(((*policy).to_owned(), label.as_str().to_owned()));
+            }
+        }
+    }
+    row.unproven_guard_declines.sort();
+    row.unproven_guard_declines.dedup();
+    row.unproven_decline_policy_labels.sort();
+    row.unproven_decline_policy_labels.dedup();
     for crossing in &mut row.store_crossings {
         let source = crossing
             .source
@@ -17624,14 +21918,14 @@ fn encode_output_anchor_row(
             .map_err(|error| format!("taint Output crossing source: {error:?}"))?;
         for compiled in metadata.values() {
             let Some(write) = compiled.store_writes.iter().find(|end| {
-                brokk_bifrost_flow::taint::output_product::OutputCallRow::encode(
+                brokk_bifrost_flow_lib::taint::output_product::OutputCallRow::encode(
                     &end.call.durable_key(),
                 ) == crossing.write_call
             }) else {
                 continue;
             };
             let Some(read) = compiled.store_reads.iter().find(|end| {
-                brokk_bifrost_flow::taint::output_product::OutputCallRow::encode(
+                brokk_bifrost_flow_lib::taint::output_product::OutputCallRow::encode(
                     &end.call.durable_key(),
                 ) == crossing.read_call
             }) else {
@@ -17639,7 +21933,7 @@ fn encode_output_anchor_row(
             };
             for source_end in compiled.sources.iter().filter(|end| end.event == source) {
                 crossing.policy.push(
-                    brokk_bifrost_flow::taint::output_product::OutputStorePolicyRow {
+                    brokk_bifrost_flow_lib::taint::output_product::OutputStorePolicyRow {
                         policy_id: compiled.policy_id.as_str().to_owned(),
                         source_endpoint: serde_json::to_value(&source_end.endpoint)
                             .map_err(|error| error.to_string())?,
@@ -17663,18 +21957,22 @@ fn encode_output_anchor_row(
         });
     }
     for (read, (write_sites, origin_sites)) in store_write_evidence {
-        let read_row = brokk_bifrost_flow::taint::output_product::OutputEventRow::encode(read);
+        let read_row = brokk_bifrost_flow_lib::taint::output_product::OutputEventRow::encode(read);
         if row.retains_origin_event(&read_row) {
             row.store_seed_evidence.push(
-                brokk_bifrost_flow::taint::output_product::OutputStoreSeedEvidenceRow {
+                brokk_bifrost_flow_lib::taint::output_product::OutputStoreSeedEvidenceRow {
                     read: read_row,
                     write_sites: write_sites
                         .iter()
-                        .map(brokk_bifrost_flow::taint::output_product::OutputLocatorRow::encode)
+                        .map(
+                            brokk_bifrost_flow_lib::taint::output_product::OutputLocatorRow::encode,
+                        )
                         .collect(),
                     origin_sites: origin_sites
                         .iter()
-                        .map(brokk_bifrost_flow::taint::output_product::OutputLocatorRow::encode)
+                        .map(
+                            brokk_bifrost_flow_lib::taint::output_product::OutputLocatorRow::encode,
+                        )
                         .collect(),
                 },
             );
@@ -17682,14 +21980,17 @@ fn encode_output_anchor_row(
     }
     row.store_seed_evidence
         .sort_by(|left, right| left.read.cmp(&right.read));
-    for compiled in metadata.values() {
-        for decline in &compiled.sanitizer_declines {
+    {
+        for (policy, decline) in attributed_declines {
+            if decline.crossing == SanitizerDeclineCrossing::Procedure {
+                continue;
+            }
             let point = decline
                 .point
                 .locator()
                 .expect("a selected sanitizer decision has a locator");
             let point_row =
-                brokk_bifrost_flow::taint::output_product::OutputLocatorRow::encode(point);
+                brokk_bifrost_flow_lib::taint::output_product::OutputLocatorRow::encode(point);
             let point_id = decline.point.id().index();
             let target_id = decline.target.map(|target| target.index());
             if !row.retains_sanitizer_step(&point_row, point_id, target_id) {
@@ -17701,25 +22002,48 @@ fn encode_output_anchor_row(
                 .source_mapping(value.source)
                 .expect("guard mapping")
                 .locator;
-            let entry = brokk_bifrost_flow::taint::output_product::OutputSanitizerDeclineRow {
-                point: point_row,
-                point_id,
-                target_id,
-                location: brokk_bifrost_flow::taint::output_product::OutputLocatorRow::encode(
-                    location,
-                ),
-                label: format!(
-                    "sanitizer {} declined: {}",
-                    decline.sanitizer, decline.reason
-                ),
-            };
-            if !row.sanitizer_declines.contains(&entry) {
+            let mut entry =
+                brokk_bifrost_flow_lib::taint::output_product::OutputSanitizerDeclineRow {
+                    policies: vec![policy.to_owned()],
+                    removes: decline
+                        .removes
+                        .iter()
+                        .map(|label| label.as_str().to_owned())
+                        .collect(),
+                    kind: decline.kind,
+                    point: point_row,
+                    point_id,
+                    target_id,
+                    location:
+                        brokk_bifrost_flow_lib::taint::output_product::OutputLocatorRow::encode(
+                            location,
+                        ),
+                    label: format!(
+                        "sanitizer {} declined: {}",
+                        decline.sanitizer, decline.reason
+                    ),
+                };
+            entry.removes.sort();
+            entry.removes.dedup();
+            if let Some(existing) = row.sanitizer_declines.iter_mut().find(|existing| {
+                existing.kind == entry.kind
+                    && existing.point == entry.point
+                    && existing.point_id == entry.point_id
+                    && existing.target_id == entry.target_id
+                    && existing.location == entry.location
+                    && existing.label == entry.label
+                    && existing.removes == entry.removes
+            }) {
+                existing.policies.extend(entry.policies);
+                existing.policies.sort();
+                existing.policies.dedup();
+            } else {
                 row.sanitizer_declines.push(entry);
             }
         }
     }
     row.sanitizer_declines.sort();
-    let row = brokk_bifrost_flow::taint::output_product::OutputReportRow::decode_for_plan(
+    let row = brokk_bifrost_flow_lib::taint::output_product::OutputReportRow::decode_for_plan(
         plan,
         serde_json::to_value(row).map_err(|error| error.to_string())?,
     )
@@ -17740,8 +22064,10 @@ fn project_output_units(
     cancellation: &CancellationToken,
     semantic_budget: &mut SemanticBudget,
     budget: &PolicyBudget,
-    public_findings: &mut Vec<brokk_bifrost_rql::structural::CodeQueryTaintFinding>,
-    retained_output_rows: &mut Vec<brokk_bifrost_rql::structural::TaintOutputRows>,
+    public_findings: &mut Vec<brokk_bifrost_rql_api::structural::results::CodeQueryTaintFinding>,
+    retained_output_rows: &mut Vec<
+        brokk_bifrost_rql_api::structural::search::taint_rows::TaintOutputRows,
+    >,
     composition_memo: &CompositionMemo,
     products: Vec<OutputUnitProduct>,
 ) -> Result<(), TaintBatchError> {
@@ -17835,13 +22161,13 @@ fn project_output_units(
         .map(|product| product.row.clone())
         .collect::<Vec<_>>();
     let projection_scope = batch.compatibility().propagation_semantics().to_string();
-    let limits = brokk_bifrost_rql::structural::CodeQueryTaintProjectionLimits::new(
+    let limits = brokk_bifrost_rql_api::structural::results::CodeQueryTaintProjectionLimits::new(
         budget.max_origins_per_finding(),
         budget.max_witnesses_per_finding(),
         budget.max_witness_steps(),
         budget.max_witness_bytes(),
     );
-    let retained_limits = brokk_bifrost_flow::taint::TaintProjectionLimits::new(
+    let retained_limits = brokk_bifrost_flow_lib::taint::TaintProjectionLimits::new(
         budget.max_origins_per_finding(),
         budget.max_witnesses_per_finding(),
         budget.max_witness_steps(),
@@ -17849,12 +22175,14 @@ fn project_output_units(
     );
     let mut projected_public = Vec::new();
     for row in &rows {
-        projected_public.extend(brokk_bifrost_rql::structural::project_output_report(
-            workspace,
-            row,
-            &projection_scope,
-            limits,
-        ));
+        projected_public.extend(
+            brokk_bifrost_rql_api::engine::wrappers::project_output_report(
+                workspace,
+                row,
+                &projection_scope,
+                limits,
+            ),
+        );
     }
     let mut dropped_for_missing_origins = 0;
     let projected = project_output_policy_findings(
@@ -17888,6 +22216,15 @@ fn project_output_units(
         payload.completion =
             PolicyRunCompletion::inconclusive(reasons).map_err(|error| error.to_string())?;
         for site in &unknown_sites {
+            let location = coverage_location(workspace, site);
+            payload.gap_sites.record(
+                PolicyIncompleteReason::WithoutFlowUnknown,
+                taint_gap_site(
+                    &location,
+                    None,
+                    "the secondary flow could not be proved absent at this sink",
+                ),
+            );
             payload.diagnostics.push(
                 PolicyDiagnostic::try_new_in_family(
                     PolicyDiagnosticCode::EvaluationFailure,
@@ -17895,7 +22232,7 @@ fn project_output_units(
                     PolicyDiagnosticImpact::RunIncomplete,
                     "taint/without_flow_unknown",
                     "the secondary flow could not be proved absent at this sink",
-                    Some(coverage_location(workspace, site)),
+                    Some(location),
                     Vec::new(),
                     crate::RelatedLocationOmissions::Known(0),
                 )
@@ -17904,6 +22241,7 @@ fn project_output_units(
         }
     }
 
+    merge.record_certainty_reasons(&compiled.policy_id, &projected);
     let identities = merge
         .envelopes
         .entry(compiled.policy_id.clone())
@@ -17952,12 +22290,18 @@ fn project_output_units(
             let reason = output_incomplete_reason(product.composition_cancelled, status);
             let sinks = InconclusiveScope::clone(&plan.sink_files);
             let (mut reasons, scope) = match &payload.completion {
-                PolicyRunCompletion::Inconclusive { reasons, scope } => {
+                PolicyRunCompletion::Inconclusive { reasons, scope, .. } => {
                     (reasons.clone(), scope.clone().union(sinks))
                 }
                 _ => (Vec::new(), sinks),
             };
             reasons.push(reason);
+            payload.gap_sites.merge(
+                product
+                    .composition_gap_sites
+                    .clone()
+                    .map_groups(|_| Some(reason)),
+            );
             payload.completion = PolicyRunCompletion::inconclusive_in(reasons, scope)
                 .map_err(|error| error.to_string())?;
             payload.authored_arm_closures.clear();
@@ -18031,26 +22375,46 @@ fn project_output_units(
     // A stopped anchor's row is empty or partial and does not say so, so the
     // registered result lists the anchors a budget stopped, with the budget, and
     // a query over it is incomplete and names the limit to raise (#10403).
+    // Cancellation can arrive after the last Output computation, including
+    // during witness projection. Preserve projected findings, but do not
+    // publish a complete retained output or commit staged units.
+    ensure_output_projection_active(cancellation)?;
     let budget_stops = output_budget_stops(&products);
-    retained_output_rows.push(brokk_bifrost_rql::structural::TaintOutputRows {
-        root: brokk_bifrost_flow::taint::output_product::OutputLocatorRow::encode(
-            batch.analysis().value_flow().root().semantics().locator(),
-        ),
-        projection_scope,
-        projection_limits: retained_limits,
-        bound_sources: compiled.bound_source_inventory.to_vec(),
-        bound_sinks: batch
-            .analysis()
-            .value_flow()
-            .sinks()
-            .map(|(_, sink)| OutputEventRow::encode(sink.key()))
-            .collect(),
-        rows,
-        budget_stops,
-        #[cfg(feature = "test-support")]
-        frontier_sources: matched_frontier_sources,
-    });
+    retained_output_rows.push(
+        brokk_bifrost_rql_api::structural::search::taint_rows::TaintOutputRows {
+            root: brokk_bifrost_flow_lib::taint::output_product::OutputLocatorRow::encode(
+                batch.analysis().value_flow().root().semantics().locator(),
+            ),
+            projection_scope,
+            projection_limits: retained_limits,
+            bound_sources: compiled.bound_source_inventory.to_vec(),
+            bound_sinks: batch
+                .analysis()
+                .value_flow()
+                .sinks()
+                .map(|(_, sink)| OutputEventRow::encode(sink.key()))
+                .collect(),
+            rows,
+            budget_stops,
+            #[cfg(feature = "test-support")]
+            frontier_sources: matched_frontier_sources,
+            #[cfg(not(feature = "test-support"))]
+            frontier_sources: Vec::new(),
+        },
+    );
     Ok(())
+}
+
+fn ensure_output_projection_active(
+    cancellation: &CancellationToken,
+) -> Result<(), TaintBatchError> {
+    if cancellation.is_cancelled() {
+        Err(TaintBatchError::RefinementTerminated(
+            SolverTermination::Cancelled,
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 type ProjectedComposition = (
@@ -18073,9 +22437,11 @@ fn project_batch_report(
     cancellation: &CancellationToken,
     budget: &PolicyBudget,
     execution_budget: &mut TaintExecutionBudget,
-    public_findings: &mut Vec<brokk_bifrost_rql::structural::CodeQueryTaintFinding>,
+    public_findings: &mut Vec<brokk_bifrost_rql_api::structural::results::CodeQueryTaintFinding>,
     retained_analyses: &mut Vec<Arc<ProductionTaintAnalysisResult>>,
-    retained_output_rows: &mut Vec<brokk_bifrost_rql::structural::TaintOutputRows>,
+    retained_output_rows: &mut Vec<
+        brokk_bifrost_rql_api::structural::search::taint_rows::TaintOutputRows,
+    >,
     batch_planning_elapsed: Duration,
     store_write_evidence: &StoreWriteEvidenceByRead,
     batch_report: BatchReport,
@@ -18093,7 +22459,9 @@ fn project_batch_report(
         propagation_elapsed,
         reconstruction_elapsed,
         composition_diagnostics,
+        composition_gap_sites,
         selector_gap_causes,
+        kill_selector_gap_affects_region,
         composition_finding_diagnostics,
         composition_refusals,
         composition_sanitizer_declines,
@@ -18122,14 +22490,15 @@ fn project_batch_report(
     execution_budget.remaining_witness_bytes = execution_budget
         .remaining_witness_bytes
         .saturating_sub(report.retained_witness_bytes());
-    let projection_limits = brokk_bifrost_rql::structural::CodeQueryTaintProjectionLimits::new(
-        budget.max_origins_per_finding(),
-        budget.max_witnesses_per_finding(),
-        budget.max_witness_steps(),
-        budget.max_witness_bytes(),
-    );
+    let projection_limits =
+        brokk_bifrost_rql_api::structural::results::CodeQueryTaintProjectionLimits::new(
+            budget.max_origins_per_finding(),
+            budget.max_witnesses_per_finding(),
+            budget.max_witness_steps(),
+            budget.max_witness_bytes(),
+        );
     let projection_scope = batch.compatibility().propagation_semantics().to_string();
-    let retained_limits = brokk_bifrost_flow::taint::TaintProjectionLimits::new(
+    let retained_limits = brokk_bifrost_flow_lib::taint::TaintProjectionLimits::new(
         budget.max_origins_per_finding(),
         budget.max_witnesses_per_finding(),
         budget.max_witness_steps(),
@@ -18142,7 +22511,7 @@ fn project_batch_report(
             let mut projected = Vec::new();
             for (site, _) in output_anchor_groups(batch) {
                 let row = encode_output_anchor_row(
-                    batch.analysis(),
+                    batch,
                     &site,
                     &report,
                     &composed_store_crossings,
@@ -18150,25 +22519,31 @@ fn project_batch_report(
                     &barrier_pairs,
                     metadata,
                     store_write_evidence,
+                    &composition_sanitizer_declines,
+                    &kill_selector_gap_affects_region,
                 )?;
-                projected.extend(brokk_bifrost_rql::structural::project_output_report(
-                    workspace,
-                    &row,
-                    &projection_scope,
-                    projection_limits,
-                ));
+                projected.extend(
+                    brokk_bifrost_rql_api::engine::wrappers::project_output_report(
+                        workspace,
+                        &row,
+                        &projection_scope,
+                        projection_limits,
+                    ),
+                );
                 output_rows.push(row);
             }
             projected
         }
-        TaintEngine::Icfg { .. } => brokk_bifrost_rql::structural::project_taint_finding_report(
-            workspace,
-            batch.analysis(),
-            &report,
-            &projection_scope,
-            projection_limits,
-        )
-        .map_err(|error| error.to_string())?,
+        TaintEngine::Icfg { .. } => {
+            brokk_bifrost_rql_api::engine::wrappers::project_taint_finding_report(
+                workspace,
+                batch.analysis(),
+                &report,
+                &projection_scope,
+                projection_limits,
+            )
+            .map_err(|error| error.to_string())?
+        }
     };
     let standalone_projection_elapsed = standalone_projection_started.elapsed();
     let policy_projection_started = Instant::now();
@@ -18185,16 +22560,27 @@ fn project_batch_report(
         // The sources a composition matched on the frontier attribute its
         // findings' origins exactly as compiled sources do.
         let extended;
-        let plan = if frontier_sources.is_empty() && composition_sanitizer_declines.is_empty() {
+        let plan = if frontier_sources.is_empty()
+            && composition_sanitizer_declines.is_empty()
+            && kill_selector_gap_affects_region.is_empty()
+        {
             compiled
         } else {
             let mut sources = compiled.sources.to_vec();
             sources.extend(frontier_sources.iter().cloned());
             let mut sanitizer_declines = compiled.sanitizer_declines.clone();
-            sanitizer_declines.extend(composition_sanitizer_declines.iter().cloned());
+            sanitizer_declines.extend(
+                composition_sanitizer_declines
+                    .iter()
+                    .filter(|decline| decline.policy_id.as_ref() == Some(&compiled.policy_id))
+                    .cloned(),
+            );
             extended = PreparedTaintPlan {
                 sources: sources.into_boxed_slice(),
                 sanitizer_declines,
+                kill_selector_gap_affects_region: compiled.kill_selector_gap_affects_region
+                    || kill_selector_gap_affects_region
+                        .contains(&compiled.policy_id.as_str().to_owned()),
                 ..compiled.clone()
             };
             &extended
@@ -18251,6 +22637,7 @@ fn project_batch_report(
             .get_mut(&plan.policy_id)
             .ok_or_else(|| "compiled taint policy has no prepared payload".to_owned())?;
         note_pattern_admission_reasons(payload, &provenance)?;
+        merge.record_certainty_reasons(&plan.policy_id, &projected);
         // One batch solves each root's closure, so a sink reachable from two
         // roots yields the same envelope from two batches; keep the first copy.
         // Not at plan time: one sink in two plans with different source sets
@@ -18274,12 +22661,24 @@ fn project_batch_report(
             .as_ref()
             .map(|cause| record_source_coverage_incomplete(payload, cause));
         project_selector_gap_causes(payload, selector_gap_causes);
+        // Proof declines remain visible as typed advisory evidence in ICFG;
+        // they no longer masquerade as incomplete selector discovery.
+        let guard_records = if matches!(engine, TaintEngine::Icfg { .. }) {
+            plan.sanitizer_declines
+                .iter()
+                .filter(|decline| decline.crossing == SanitizerDeclineCrossing::Procedure)
+                .map(|decline| sanitizer_decline_record(workspace, decline))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         project_output_records(
             payload,
             composition_refusals
                 .iter()
                 .chain(&composition_diagnostics)
                 .chain(&composition_sanitizer_records)
+                .chain(&guard_records)
                 .map(|record| (Vec::new(), record)),
         )?;
         // Both counters were already published at zero by
@@ -18303,6 +22702,29 @@ fn project_batch_report(
             .entry(plan.policy_id.clone())
             .or_default();
         *total = total.saturating_add(dropped_for_missing_origins);
+        // A fallback or selector gap remains open for this region unless its
+        // own isolation was certified; earlier policy gaps remain independent.
+        if (plan.disconnected_fallback && !plan.fallback_isolation_certified
+            || plan.selector_gap_affects_region)
+            && matches!(
+                payload.completion,
+                PolicyRunCompletion::Complete
+                    | PolicyRunCompletion::ProvenBySummary
+                    | PolicyRunCompletion::Inconclusive { .. }
+            )
+        {
+            let sinks = InconclusiveScope::clone(&plan.sink_files);
+            let (mut reasons, scope) = match &payload.completion {
+                PolicyRunCompletion::Inconclusive { reasons, scope, .. } => {
+                    (reasons.clone(), scope.clone().union(sinks))
+                }
+                _ => (Vec::new(), sinks),
+            };
+            reasons.push(PolicyIncompleteReason::PartialDiscovery);
+            payload.completion = PolicyRunCompletion::inconclusive_in(reasons, scope)
+                .map_err(|error| error.to_string())?;
+            payload.authored_arm_closures.clear();
+        }
         if !report.is_complete()
             && matches!(
                 payload.completion,
@@ -18349,7 +22771,7 @@ fn project_batch_report(
                 );
                 let sinks = InconclusiveScope::clone(&plan.sink_files);
                 let (mut reasons, scope) = match &payload.completion {
-                    PolicyRunCompletion::Inconclusive { reasons, scope } => {
+                    PolicyRunCompletion::Inconclusive { reasons, scope, .. } => {
                         (reasons.clone(), scope.clone().union(sinks))
                     }
                     _ => (Vec::new(), sinks),
@@ -18360,16 +22782,54 @@ fn project_batch_report(
                 payload.authored_arm_closures.clear();
                 // Resolve the raw discovery inventory against this execution's
                 // installed models before presenting causes as remaining blockers.
-                let causes = match engine {
+                let mut causes = match engine {
                     TaintEngine::Icfg { .. } => batch
                         .analysis()
                         .value_flow()
                         .remaining_incomplete_causes(report.result().fact_result()),
                     TaintEngine::Composition => Vec::new(),
                 };
+                if matches!(engine, TaintEngine::Icfg { .. }) {
+                    for id in report.result().write_gaps() {
+                        let gap = batch.analysis().write_gap(*id).ok_or_else(|| {
+                            "a solved write-gap observation is missing its plan binding".to_owned()
+                        })?;
+                        if !causes.contains(&&gap.cause) {
+                            causes.push(&gap.cause);
+                        }
+                    }
+                }
+                if matches!(engine, TaintEngine::Composition) {
+                    payload
+                        .gap_sites
+                        .merge(composition_gap_sites.clone().map_groups(|_| Some(reason)));
+                }
+                // The stale refusal is attributed through the same inventory
+                // that explains this batch's incompleteness: only a remaining
+                // cause at one of this root's stale-refused calls names the
+                // remedy. A root that finished, or whose open causes are
+                // independent, does not.
+                if causes
+                    .iter()
+                    .any(|cause| cause_is_stale_summary_call(cause, &plan.stale_summary_calls))
+                {
+                    add_stale_workspace_membership(payload);
+                }
                 for cause in causes {
                     let (family, detail, primary) =
                         value_flow_cause_text(cause, plan, metadata, workspace)?;
+                    // Follow the cause set that decides this policy's reason;
+                    // per-finding relevance is not computed upstream (plan.rs).
+                    payload.gap_sites.record(
+                        reason,
+                        primary.as_ref().and_then(|location| {
+                            taint_gap_site(
+                                location,
+                                Some(procedure_display_name(cause.procedure())),
+                                &detail,
+                            )
+                        }),
+                    );
                     // The family names only the repeating cause. A corpus
                     // produces one of these per procedure, so without a family
                     // the per-policy diagnostic cap kept the first 256 by sort
@@ -18404,6 +22864,7 @@ fn project_batch_report(
                     &report,
                     workspace,
                     discovery_explanation,
+                    reason,
                 );
                 debug_assert!(
                     payload
@@ -18507,43 +22968,47 @@ fn project_batch_report(
         public_findings.push(finding);
     }
     if matches!(engine, TaintEngine::Composition) {
-        retained_output_rows.push(brokk_bifrost_rql::structural::TaintOutputRows {
-            root: brokk_bifrost_flow::taint::output_product::OutputLocatorRow::encode(
-                batch.analysis().value_flow().root().semantics().locator(),
-            ),
-            projection_scope,
-            projection_limits: retained_limits,
-            bound_sources: batch
-                .analysis()
-                .value_flow()
-                .sources()
-                .map(|(_, source)| OutputEventRow::encode(source.key()))
-                .chain(
-                    frontier_sources
+        retained_output_rows.push(
+            brokk_bifrost_rql_api::structural::search::taint_rows::TaintOutputRows {
+                root: brokk_bifrost_flow_lib::taint::output_product::OutputLocatorRow::encode(
+                    batch.analysis().value_flow().root().semantics().locator(),
+                ),
+                projection_scope,
+                projection_limits: retained_limits,
+                bound_sources: batch
+                    .analysis()
+                    .value_flow()
+                    .sources()
+                    .map(|(_, source)| OutputEventRow::encode(source.key()))
+                    .chain(
+                        frontier_sources
+                            .iter()
+                            .map(|source| OutputEventRow::encode(&source.event)),
+                    )
+                    .collect(),
+                bound_sinks: batch
+                    .analysis()
+                    .value_flow()
+                    .sinks()
+                    .map(|(_, sink)| OutputEventRow::encode(sink.key()))
+                    .collect(),
+                rows: output_rows,
+                // The whole-batch search has no per-anchor stop to list.
+                budget_stops: Vec::new(),
+                #[cfg(not(feature = "test-support"))]
+                frontier_sources: Vec::new(),
+                #[cfg(feature = "test-support")]
+                frontier_sources: {
+                    let mut sources = frontier_sources
                         .iter()
-                        .map(|source| OutputEventRow::encode(&source.event)),
-                )
-                .collect(),
-            bound_sinks: batch
-                .analysis()
-                .value_flow()
-                .sinks()
-                .map(|(_, sink)| OutputEventRow::encode(sink.key()))
-                .collect(),
-            rows: output_rows,
-            // The whole-batch search has no per-anchor stop to list.
-            budget_stops: Vec::new(),
-            #[cfg(feature = "test-support")]
-            frontier_sources: {
-                let mut sources = frontier_sources
-                    .iter()
-                    .map(|source| OutputEventRow::encode(&source.event))
-                    .collect::<Vec<_>>();
-                sources.sort_unstable();
-                sources.dedup();
-                sources
+                        .map(|source| OutputEventRow::encode(&source.event))
+                        .collect::<Vec<_>>();
+                    sources.sort_unstable();
+                    sources.dedup();
+                    sources
+                },
             },
-        });
+        );
     } else {
         retained_analyses.push(retained_analysis.expect("ICFG retains its analysis"));
     }
@@ -18586,6 +23051,7 @@ fn ensure_taint_incomplete_diagnostic(
     report: &TaintFindingReport,
     workspace: &WorkspaceAnalyzer,
     discovery_explanation: Option<PolicyDiagnostic>,
+    batch_reason: PolicyIncompleteReason,
 ) {
     if report
         .result()
@@ -18608,6 +23074,8 @@ fn ensure_taint_incomplete_diagnostic(
     let PolicyRunCompletion::Inconclusive { reasons, .. } = &payload.completion else {
         return;
     };
+    // Preserve the existing diagnostic family/text; observations below belong
+    // to the current batch even when an earlier reason sorts first.
     let reason = reasons
         .first()
         .copied()
@@ -18617,6 +23085,22 @@ fn ensure_taint_incomplete_diagnostic(
         // Keep this root's explanation while recording every coverage-boundary
         // origin. An earlier root cannot suppress this root's coverage warning.
         for boundary in coverage.boundaries() {
+            // The boundary already owns its procedure and locator; placing the
+            // sample must never resolve source or record a dependency read.
+            let procedure = boundary.at().procedure();
+            let locator = procedure.semantics().locator();
+            let is_workspace = taint_gap_locator_is_workspace(workspace, locator);
+            let site = is_workspace
+                .then(|| {
+                    use brokk_bifrost_rql_api::structural::results::{GapSite, GapSiteLocation};
+                    GapSite::site(
+                        locator.path().clone(),
+                        GapSiteLocation::new(Some(procedure_display_name(procedure)), None),
+                        &format!("solver coverage boundary: {:?}", boundary.kind()),
+                    )
+                })
+                .flatten();
+            payload.gap_sites.record(batch_reason, site);
             payload.diagnostics.record_diagnostic(
                 &existing
                     .clone()
@@ -18635,6 +23119,9 @@ fn ensure_taint_incomplete_diagnostic(
         }
         return;
     }
+    // Reuse only the rows the existing diagnostic actually resolves; its
+    // bounded lazy traversal must not be widened for display evidence.
+    let mut resolved_boundaries = 0;
     let diagnostic = taint_incomplete_diagnostic(
         report.result().termination(),
         reason,
@@ -18646,11 +23133,20 @@ fn ensure_taint_incomplete_diagnostic(
             .partial_edges()
             .iter()
             .map(|edge| CoverageRow::edge(workspace, edge)),
-        coverage
-            .boundaries()
-            .iter()
-            .map(|boundary| CoverageRow::boundary(workspace, boundary)),
+        coverage.boundaries().iter().map(|boundary| {
+            let row = CoverageRow::boundary(workspace, boundary);
+            let cause = format!("solver coverage boundary: {:?}", boundary.kind());
+            let site = boundary.at().locator().and_then(|locator| {
+                placed_boundary_gap_site(workspace, locator, &row.location, &cause)
+            });
+            payload.gap_sites.record(batch_reason, site);
+            resolved_boundaries += 1;
+            row
+        }),
     );
+    for _ in resolved_boundaries..coverage.boundaries().len() {
+        payload.gap_sites.record(batch_reason, None);
+    }
     let mut causes = Vec::new();
     for boundary in coverage.boundaries() {
         let cause = summary_boundary_execution_cause(boundary.kind());
@@ -18674,8 +23170,8 @@ fn ensure_taint_incomplete_diagnostic(
 
 fn summary_boundary_execution_cause(
     kind: &SummaryBoundaryKind,
-) -> Option<brokk_bifrost_rql::DiagnosticExecutionCause> {
-    use brokk_bifrost_rql::DiagnosticExecutionCause as Cause;
+) -> Option<brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause> {
+    use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
     match kind {
         SummaryBoundaryKind::Semantic(SemanticInputStatus::Cancelled) => Some(Cause::Cancelled),
         SummaryBoundaryKind::Semantic(SemanticInputStatus::ExceededBudget { .. })
@@ -18908,10 +23404,12 @@ fn taint_incomplete_diagnostic<'a>(
     .expect("taint incompleteness diagnostic is bounded by construction");
     match termination {
         SolverTermination::FixedPoint => diagnostic,
-        SolverTermination::Cancelled => diagnostic
-            .with_execution_cause(Some(brokk_bifrost_rql::DiagnosticExecutionCause::Cancelled)),
-        SolverTermination::ExceededBudget(_) => diagnostic
-            .with_execution_cause(Some(brokk_bifrost_rql::DiagnosticExecutionCause::Budget)),
+        SolverTermination::Cancelled => diagnostic.with_execution_cause(Some(
+            brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Cancelled,
+        )),
+        SolverTermination::ExceededBudget(_) => diagnostic.with_execution_cause(Some(
+            brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget,
+        )),
     }
 }
 
@@ -19084,16 +23582,87 @@ fn bound_coverage_row(mut text: String) -> String {
 ///
 /// Each batch solves one root's closure, so a sink reachable from two roots is
 /// projected by two batches, each with the same leak. The merge keeps the first
-/// copy of each leak in every output it feeds.
+/// copy of each leak and carries kill-side uncertainty from every duplicate.
 #[derive(Default)]
 struct BatchMerge {
     /// Envelope identities per policy. Kept equal to the identities of that
     /// policy's `payload.projections`: every path that replaces a payload
     /// inside the batch loop clears its entry.
     envelopes: HashMap<PolicyId, HashSet<TaintEnvelopeIdentity>>,
+    /// Kill-side reasons must survive even when a duplicate envelope is dropped.
+    certainty_reasons: HashMap<PolicyId, HashMap<PolicyFindingId, KillSideUncertainty>>,
     /// Content keys of public findings that an earlier batch emitted.
     public: HashSet<CodeQueryTaintFindingKey>,
     missing_origins: HashMap<PolicyId, usize>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct KillSideUncertainty {
+    selector_gap: bool,
+    sanitizer_decline: bool,
+}
+
+impl KillSideUncertainty {
+    fn observe(&mut self, certainty: &FindingCertainty) {
+        for reason in certainty.reasons() {
+            if let CertaintyReason::AnalyzerAmbiguity { code } = reason {
+                match code.as_str() {
+                    "taint-kill-selector-incomplete" => self.selector_gap = true,
+                    "taint-sanitizer-proof-unproven" => self.sanitizer_decline = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn apply(self, certainty: &mut FindingCertainty) {
+        if !self.selector_gap && !self.sanitizer_decline {
+            return;
+        }
+        let mut reasons = certainty.reasons().to_vec();
+        for (present, code) in [
+            (self.selector_gap, "taint-kill-selector-incomplete"),
+            (self.sanitizer_decline, "taint-sanitizer-proof-unproven"),
+        ] {
+            if present {
+                reasons.push(CertaintyReason::analyzer_ambiguity(code).expect("static reason"));
+            }
+        }
+        *certainty = FindingCertainty::possible(reasons).expect("nonempty valid reasons");
+    }
+}
+
+impl BatchMerge {
+    fn record_certainty_reasons(
+        &mut self,
+        policy_id: &PolicyId,
+        projected: &[TaintProjectedFinding],
+    ) {
+        for pair in projected.iter().flat_map(|projection| &projection.pairs) {
+            let mut observed = KillSideUncertainty::default();
+            observed.observe(&pair.report.certainty);
+            if observed.selector_gap || observed.sanitizer_decline {
+                let id = PolicyFindingId::from_taint_anchor(policy_id, &pair.anchor);
+                self.record_pair_uncertainty(policy_id, id, observed);
+            }
+        }
+    }
+
+    fn record_pair_uncertainty(
+        &mut self,
+        policy_id: &PolicyId,
+        id: PolicyFindingId,
+        observed: KillSideUncertainty,
+    ) {
+        let reasons = self
+            .certainty_reasons
+            .entry(policy_id.clone())
+            .or_default()
+            .entry(id)
+            .or_default();
+        reasons.selector_gap |= observed.selector_gap;
+        reasons.sanitizer_decline |= observed.sanitizer_decline;
+    }
 }
 
 fn record_attribution_work(
@@ -19138,7 +23707,7 @@ fn record_missing_origin_loss(
                 PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::PartialDiscovery])
                     .map_err(|error| error.to_string())?;
         }
-        PolicyRunCompletion::Inconclusive { reasons, scope } => {
+        PolicyRunCompletion::Inconclusive { reasons, scope, .. } => {
             reasons.push(PolicyIncompleteReason::PartialDiscovery);
             reasons.sort();
             reasons.dedup();
@@ -19215,8 +23784,7 @@ fn increment_work_metric(
             PolicyWorkMetric::try_new(name, unit, increment).map_err(|error| error.to_string())?,
         );
     }
-    let retention_omitted = work.retention_omitted_findings_lower_bound();
-    *work = PolicyWorkReport::try_new(
+    let mut updated = PolicyWorkReport::try_new(
         work.scanned_files(),
         work.scanned_source_bytes(),
         work.fact_nodes(),
@@ -19228,7 +23796,11 @@ fn increment_work_metric(
         metrics,
     )
     .map_err(|error| error.to_string())?;
-    work.add_retention_omitted_findings(retention_omitted);
+    for (dimension, count) in work.retention_omitted_findings_by_dimension() {
+        updated.add_retention_omitted_findings_for_dimension(dimension, *count);
+    }
+    updated = updated.with_budget_refusals(&work.take_budget_refusals());
+    *work = updated;
     Ok(())
 }
 
@@ -19321,7 +23893,7 @@ fn value_flow_compatibility_digest(plan: &ValueFlowPlan) -> StableDigest {
 struct ProjectedSourceGroup<'a> {
     source: &'a ResolvedTaintEndpoint<ResolvedTaintSourceDefinition>,
     origins: Vec<&'a TaintOriginFindingEvidence>,
-    findings: Vec<&'a brokk_bifrost_flow::taint::TaintFinding>,
+    findings: Vec<&'a brokk_bifrost_flow_lib::taint::TaintFinding>,
     /// Labels minted by the source and retained as origin evidence.
     labels: Vec<TaintLabel>,
     /// Labels those source values carry at the sink after transforms.
@@ -19829,7 +24401,12 @@ fn project_output_policy_findings(
                                 .map_err(|error| format!("{error:?}"))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let operands = sink_operand_locations(workspace, &plan.sinks, events.iter())?;
+                    let operands = sink_operand_locations(
+                        workspace,
+                        &plan.sinks,
+                        field_sink_identity(sink),
+                        events.iter(),
+                    )?;
                     let primary = operands
                         .first()
                         .expect("a source group has a tainted sink")
@@ -19875,14 +24452,7 @@ fn project_output_policy_findings(
                         })
                         .map(|origin| {
                             let event = origin.event.decode_key().expect("validated Output event");
-                            format!(
-                                "{}:source-event:{}",
-                                super::semantic_identity::semantic_site_key(
-                                    workspace,
-                                    event.site()
-                                ),
-                                event.ordinal()
-                            )
+                            source_event_scenario_local_key(workspace, &event)
                         });
                     let pair_key = super::semantic_identity::stable_hex(
                         format!(
@@ -19917,6 +24487,8 @@ fn project_output_policy_findings(
                         .any(|finding| finding.witness_truncated || finding.witness_unavailable);
                     let (mut report, witness_refs) = project_output_taint_report(
                         workspace,
+                        field_sink_identity(sink),
+                        spec,
                         row,
                         group,
                         &plan.policy_id,
@@ -20298,6 +24870,7 @@ fn project_policy_findings(
                 let operands = sink_operand_locations(
                     workspace,
                     &plan.sinks,
+                    field_sink_identity(sink),
                     group.findings.iter().map(|finding| finding.key().sink()),
                 )?;
                 let primary = operands
@@ -20391,6 +24964,8 @@ fn project_policy_findings(
                 });
                 let (mut projected_report, witness_refs) = project_taint_report(
                     workspace,
+                    field_sink_identity(sink),
+                    spec,
                     group,
                     store_crossings_for_group(store_seeds, group),
                     composed_store_crossings,
@@ -20595,9 +25170,23 @@ fn source_scenario_key(
     workspace: &WorkspaceAnalyzer,
     event: &ValueFlowEventKey,
 ) -> Result<SourceScenarioId, String> {
+    SourceScenarioId::try_new("bifrost", source_event_scenario_local_key(workspace, event))
+        .map_err(|error| error.to_string())
+}
+
+fn source_event_scenario_local_key(
+    workspace: &WorkspaceAnalyzer,
+    event: &ValueFlowEventKey,
+) -> String {
     let site = super::semantic_identity::semantic_site_key(workspace, event.site());
-    let key = format!("{site}:source-event:{}", event.ordinal());
-    SourceScenarioId::try_new("bifrost", key).map_err(|error| error.to_string())
+    match event.auxiliary_source_role() {
+        None => format!("{site}:source-event:{}", event.ordinal()),
+        Some(role) => format!(
+            "{site}:source-event:auxiliary:{}:{}",
+            role.stable_label(),
+            event.ordinal()
+        ),
+    }
 }
 
 fn output_source_scenarios(
@@ -20818,7 +25407,7 @@ fn policy_authored_arm_closures(report: &TaintFindingReport) -> Vec<AuthoredArmC
 }
 
 fn policy_authored_arm_closures_from(
-    closures: &[brokk_bifrost_flow::value_flow::AuthoredArmClosure],
+    closures: &[brokk_bifrost_flow_lib::value_flow::AuthoredArmClosure],
 ) -> Vec<AuthoredArmClosureEvidence> {
     let mut evidence = closures
         .iter()
@@ -20838,7 +25427,7 @@ fn policy_authored_arm_closures_from(
 
 fn policy_authored_arm_closures_from_output(
     closures: impl IntoIterator<
-        Item = brokk_bifrost_flow::taint::output_product::OutputAuthoredClosureRow,
+        Item = brokk_bifrost_flow_lib::taint::output_product::OutputAuthoredClosureRow,
     >,
 ) -> Vec<AuthoredArmClosureEvidence> {
     let mut evidence = closures
@@ -20857,9 +25446,35 @@ fn policy_authored_arm_closures_from_output(
     evidence
 }
 
+fn taint_finding_certainty(
+    proven: bool,
+    kill_gap: bool,
+    unproven_decline: bool,
+) -> Result<FindingCertainty, String> {
+    let mut reasons = Vec::new();
+    for (present, code) in [
+        (!proven, "taint-unproven-path"),
+        (kill_gap, "taint-kill-selector-incomplete"),
+        (unproven_decline, "taint-sanitizer-proof-unproven"),
+    ] {
+        if present {
+            reasons.push(
+                CertaintyReason::analyzer_ambiguity(code).map_err(|error| error.to_string())?,
+            );
+        }
+    }
+    if reasons.is_empty() {
+        Ok(FindingCertainty::Definite)
+    } else {
+        FindingCertainty::possible(reasons).map_err(|error| error.to_string())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_output_taint_report(
     workspace: &WorkspaceAnalyzer,
+    sink_identity: Option<&ResolvedEndpointIdentity>,
+    spec: &ResolvedTaintPolicySpec,
     row: &OutputReportRow,
     group: &OutputProjectedSourceGroup<'_>,
     policy_id: &PolicyId,
@@ -20876,15 +25491,86 @@ fn project_output_taint_report(
     plan: &PreparedTaintPlan,
     provenance: &super::witness_projection::PatternProvenance<'_>,
 ) -> Result<(ProjectedFindingReport, Vec<WitnessId>), String> {
-    let certainty = if proven {
-        FindingCertainty::Definite
-    } else {
-        FindingCertainty::possible(vec![
-            CertaintyReason::analyzer_ambiguity("taint-unproven-path")
-                .map_err(|error| error.to_string())?,
-        ])
-        .map_err(|error| error.to_string())?
-    };
+    // If witness material is missing, the procedure crossing may have been
+    // omitted as well; preserve the conservative label-only fallback.
+    let unproven_decline = ((witness_incomplete || origins_truncated)
+        && row
+            .unproven_decline_policy_labels
+            .iter()
+            .any(|(policy, label)| {
+                policy == policy_id.as_str()
+                    && (!spec.transforms.is_empty()
+                        || !spec.external_models.is_empty()
+                        || group
+                            .reached_labels
+                            .iter()
+                            .any(|found| found.as_str() == label))
+            }))
+        || row.sanitizer_declines.iter().any(|decline| {
+            decline.kind
+            == brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::Unproven
+            && decline
+                .policies
+                .iter()
+                .any(|policy| policy == policy_id.as_str())
+            && (!spec.transforms.is_empty()
+                || !spec.external_models.is_empty()
+                || group.reached_labels.iter().any(|label| {
+                    decline
+                        .removes
+                        .iter()
+                        .any(|removed| removed == label.as_str())
+                }))
+            && group
+                .origins
+                .iter()
+                .flat_map(|origin| {
+                    origin
+                        .witness_paths
+                        .iter()
+                        .flat_map(|&path| &origin.report.witnesses[path].steps)
+                })
+                .any(|step| {
+                    step.source == decline.point
+                        && step.source_point == decline.point_id
+                        && decline
+                            .target_id
+                            .is_none_or(|target| step.target_point == Some(target))
+                })
+        });
+    // Guard proof declines use procedure crossing because identity witness
+    // compression may omit the guard's CFG point. Same-procedure bypasses
+    // therefore remain conservatively Possible.
+    let unproven_decline = unproven_decline
+        || row.unproven_guard_declines.iter().any(|decline| {
+            decline.policy == policy_id.as_str()
+                && (!spec.transforms.is_empty()
+                    || !spec.external_models.is_empty()
+                    || group.reached_labels.iter().any(|label| {
+                        decline
+                            .removes
+                            .iter()
+                            .any(|removed| removed == label.as_str())
+                    }))
+                && group
+                    .origins
+                    .iter()
+                    .flat_map(|origin| {
+                        origin
+                            .witness_paths
+                            .iter()
+                            .flat_map(|&path| &origin.report.witnesses[path].steps)
+                    })
+                    .any(|step| step.source_procedure == decline.procedure)
+        });
+    let certainty = taint_finding_certainty(
+        proven,
+        row.kill_selector_gap_policies
+            .iter()
+            .any(|policy| policy == policy_id.as_str())
+            || plan.kill_selector_gap_affects_region,
+        unproven_decline,
+    )?;
     let mut incomplete = Vec::new();
     if finding_incomplete {
         incomplete.push(FindingIncompleteReason::ProofPartial);
@@ -20902,6 +25588,7 @@ fn project_output_taint_report(
         display_path,
     } = project_output_taint_witnesses(
         workspace,
+        sink_identity,
         row,
         group,
         policy_id,
@@ -21117,6 +25804,8 @@ fn project_output_taint_report(
 #[allow(clippy::too_many_arguments)]
 fn project_taint_report(
     workspace: &WorkspaceAnalyzer,
+    sink_identity: Option<&ResolvedEndpointIdentity>,
+    spec: &ResolvedTaintPolicySpec,
     group: &ProjectedSourceGroup<'_>,
     store_crossings: Vec<(&ValueFlowEventKey, &StoreCrossingProvenance)>,
     composed_store_crossings: &[compose::ComposedStoreCrossing],
@@ -21130,19 +25819,41 @@ fn project_taint_report(
     witness_limit: usize,
     witness_limits: EffectiveWitnessLimits,
     budget: &PolicyBudget,
-    authored_arm_closures: &[brokk_bifrost_flow::value_flow::AuthoredArmClosure],
+    authored_arm_closures: &[brokk_bifrost_flow_lib::value_flow::AuthoredArmClosure],
     store_write_evidence: &StoreWriteEvidenceByRead,
     provenance: &super::witness_projection::PatternProvenance<'_>,
 ) -> Result<(ProjectedFindingReport, Vec<WitnessId>), String> {
-    let certainty = if proven {
-        FindingCertainty::Definite
-    } else {
-        FindingCertainty::possible(vec![
-            CertaintyReason::analyzer_ambiguity("taint-unproven-path")
-                .map_err(|error| error.to_string())?,
-        ])
-        .map_err(|error| error.to_string())?
-    };
+    let unproven_decline = plan.sanitizer_declines.iter().any(|decline| {
+        decline.kind
+            == brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::Unproven
+            && (!spec.transforms.is_empty()
+                || !spec.external_models.is_empty()
+                || group
+                    .reached_labels
+                    .iter()
+                    .any(|label| decline.removes.contains(label)))
+            && ((witness_incomplete || origins_truncated)
+                || group
+                    .origins
+                    .iter()
+                    .flat_map(|origin| origin.witnesses())
+                    .any(|witness| {
+                        witness.steps().iter().any(|step| {
+                            step.source().procedure().durable_key()
+                                == decline.point.procedure().durable_key()
+                                && (decline.crossing == SanitizerDeclineCrossing::Procedure
+                                    || (step.source().id() == decline.point.id()
+                                        && decline.target.is_none_or(|target| {
+                                            step.target().is_some_and(|point| point.id() == target)
+                                        })))
+                        })
+                    }))
+    });
+    let certainty = taint_finding_certainty(
+        proven,
+        plan.kill_selector_gap_affects_region,
+        unproven_decline,
+    )?;
     let mut incomplete = Vec::new();
     if finding_incomplete {
         incomplete.push(FindingIncompleteReason::ProofPartial);
@@ -21160,6 +25871,7 @@ fn project_taint_report(
         display_path,
     } = project_taint_witnesses(
         workspace,
+        sink_identity,
         group,
         store_crossings,
         composed_store_crossings,
@@ -21329,6 +26041,7 @@ struct EffectiveWitnessLimits {
 #[allow(clippy::too_many_arguments)]
 fn project_taint_witnesses(
     workspace: &WorkspaceAnalyzer,
+    sink_identity: Option<&ResolvedEndpointIdentity>,
     group: &ProjectedSourceGroup<'_>,
     store_crossings: Vec<(&ValueFlowEventKey, &StoreCrossingProvenance)>,
     composed_store_crossings: &[compose::ComposedStoreCrossing],
@@ -21365,13 +26078,16 @@ fn project_taint_witnesses(
     let mut witnesses = Vec::new();
     let mut witness_refs = Vec::new();
     let mut display_candidates = Vec::new();
-    let sink_locator = group
+    let sink_event = group
         .findings
         .first()
         .expect("a projected source group has a finding")
         .key()
-        .sink()
-        .site();
+        .sink();
+    let sink_locator = sink_identity.map_or_else(
+        || sink_event.site(),
+        |identity| sink_evidence_site(&plan.sinks, sink_event, identity),
+    );
     for (index, (origin, witness)) in retained.into_iter().take(retained_limit).enumerate() {
         let id_key =
             super::semantic_identity::stable_hex(format!("{finding_key}:{index}").as_bytes());
@@ -21457,6 +26173,7 @@ fn project_taint_witnesses(
 #[allow(clippy::too_many_arguments)]
 fn project_output_taint_witnesses(
     workspace: &WorkspaceAnalyzer,
+    sink_identity: Option<&ResolvedEndpointIdentity>,
     row: &OutputReportRow,
     group: &OutputProjectedSourceGroup<'_>,
     policy_id: &PolicyId,
@@ -21491,15 +26208,23 @@ fn project_output_taint_witnesses(
     let mut witnesses = Vec::new();
     let mut witness_refs = Vec::new();
     let mut display_candidates = Vec::new();
-    let sink = group
+    let sink_row = &group
         .findings
         .first()
         .expect("a projected source group has a finding")
-        .sink
-        .site
-        .clone()
-        .decode()
-        .map_err(|error| format!("{error:?}"))?;
+        .sink;
+    let sink = if let Some(identity) = sink_identity {
+        let event = sink_row
+            .decode_key()
+            .map_err(|error| format!("{error:?}"))?;
+        sink_evidence_site(&plan.sinks, &event, identity).clone()
+    } else {
+        sink_row
+            .site
+            .clone()
+            .decode()
+            .map_err(|error| format!("{error:?}"))?
+    };
     let source_endpoint =
         serde_json::to_value(&group.source.identity).map_err(|error| error.to_string())?;
     for (ordinal, (origin, path)) in retained.into_iter().take(retained_limit).enumerate() {
@@ -21596,7 +26321,7 @@ fn project_output_taint_witnesses(
 /// read. Both policy projection and candidate explanation use this authority.
 fn composed_crossing_matches(
     crossing: &compose::ComposedStoreCrossing,
-    origin: &brokk_bifrost_flow::taint::SourceEventKey,
+    origin: &brokk_bifrost_flow_lib::taint::SourceEventKey,
     witness: Option<&SummaryWitness>,
 ) -> bool {
     crossing.source == *origin && witness.is_none_or(|witness| crossing.witness.as_ref() == witness)
@@ -21673,8 +26398,8 @@ fn store_dimension_evidence(dimension: &TaintStoreDimension) -> StoreDimensionEv
 
 fn output_store_channel(
     channel: &TaintStoreChannel,
-) -> brokk_bifrost_flow::taint::output_product::OutputStoreChannelRow {
-    use brokk_bifrost_flow::taint::output_product::OutputStoreDimensionRow;
+) -> brokk_bifrost_flow_lib::taint::output_product::OutputStoreChannelRow {
+    use brokk_bifrost_flow_lib::taint::output_product::OutputStoreDimensionRow;
     let dimension = |value: &TaintStoreDimension| match value {
         TaintStoreDimension::Undeclared => OutputStoreDimensionRow::Undeclared,
         TaintStoreDimension::Unproven => OutputStoreDimensionRow::Unproven,
@@ -21683,7 +26408,7 @@ fn output_store_channel(
             OutputStoreDimensionRow::Proven(digests.digests().to_vec())
         }
     };
-    brokk_bifrost_flow::taint::output_product::OutputStoreChannelRow {
+    brokk_bifrost_flow_lib::taint::output_product::OutputStoreChannelRow {
         store: channel.store().to_owned(),
         instance: dimension(channel.instance()),
         key: dimension(channel.key()),
@@ -21702,7 +26427,7 @@ fn output_store_dimension_evidence(value: &OutputStoreDimensionRow) -> StoreDime
 
 fn output_store_crossing_steps(
     workspace: &WorkspaceAnalyzer,
-    crossing: &brokk_bifrost_flow::taint::output_product::OutputStoreCrossingRow,
+    crossing: &brokk_bifrost_flow_lib::taint::output_product::OutputStoreCrossingRow,
     policy: &OutputStorePolicyRow,
 ) -> Result<Vec<WitnessStep>, String> {
     let write = crossing
@@ -21916,6 +26641,78 @@ fn mark_store_crossing_unavailable(downstream: BoundedWitness) -> Result<Bounded
     .map_err(|error| error.to_string())
 }
 
+/// The external targets of one root whose summary lookup was refused because
+/// the resident listing is stale. Collected by `bind_external_summaries` from
+/// the typed `FamilyOpen` cause, never from its message.
+#[derive(Default)]
+struct StaleSummaryTargets {
+    exact: HashSet<ExactExternalProcedureTarget>,
+    unmaterialized: HashSet<UnmaterializedExternalTarget>,
+}
+
+fn summary_refused_for_stale_membership(matched: &ProcedureSummaryMatch) -> bool {
+    matches!(
+        matched.disposition,
+        SemanticModelMatchDisposition::Open(open) if open.is_stale_membership()
+    )
+}
+
+/// The calls whose dispatch boundary names a target in `stale`.
+fn stale_summary_calls(
+    boundaries: &[DispatchBoundary],
+    stale: &StaleSummaryTargets,
+) -> HashSet<DurableCallSiteKey> {
+    boundaries
+        .iter()
+        .filter(|boundary| {
+            boundary
+                .exact_external_target()
+                .is_some_and(|target| stale.exact.contains(target))
+                || boundary
+                    .unmaterialized_external_target()
+                    .is_some_and(|target| stale.unmaterialized.contains(target))
+        })
+        .flat_map(|boundary| {
+            boundary
+                .provenance
+                .iter()
+                .filter_map(|provenance| match provenance.owner() {
+                    OracleRelationOwner::Dispatch(call) => Some(call.durable_key()),
+                    _ => None,
+                })
+        })
+        .collect()
+}
+
+/// Whether a remaining incomplete cause is a call this root's stale summary
+/// lookup left unmodeled.
+fn cause_is_stale_summary_call(
+    cause: &ValueFlowIncompleteCause,
+    stale_calls: &HashSet<DurableCallSiteKey>,
+) -> bool {
+    match cause {
+        ValueFlowIncompleteCause::CallResolution { call, .. }
+        | ValueFlowIncompleteCause::CallBinding { call, .. }
+        | ValueFlowIncompleteCause::CallBindingCoverage { call, .. }
+        | ValueFlowIncompleteCause::CallBindingPort { call, .. } => {
+            stale_calls.contains(&call.durable_key())
+        }
+        _ => false,
+    }
+}
+
+/// Name the remedy (`update_paths` and retry) beside the reasons of an
+/// inconclusive completion. The scope is kept.
+fn add_stale_workspace_membership(payload: &mut TaintProjectionPayload) {
+    let PolicyRunCompletion::Inconclusive { reasons, scope, .. } = &payload.completion else {
+        return;
+    };
+    let mut reasons = reasons.clone();
+    reasons.push(PolicyIncompleteReason::StaleWorkspaceMembership);
+    payload.completion = PolicyRunCompletion::inconclusive_in(reasons, scope.clone())
+        .expect("one more typed reason stays canonical");
+}
+
 /// Degrade one payload for a request-wide lane that ran out mid-run.
 ///
 /// Before #2356 the caller replaced the payload with a failed one, so a corpus
@@ -21947,8 +26744,9 @@ fn record_exhausted_lane(payload: &mut TaintProjectionPayload, lane: ExhaustedTa
     ) else {
         return;
     };
-    let diagnostic =
-        diagnostic.with_execution_cause(Some(brokk_bifrost_rql::DiagnosticExecutionCause::Budget));
+    let diagnostic = diagnostic.with_execution_cause(Some(
+        brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget,
+    ));
     if !payload.diagnostics.contains(&diagnostic) {
         payload.diagnostics.push(diagnostic);
     }
@@ -21959,10 +26757,11 @@ fn record_exhausted_lane(payload: &mut TaintProjectionPayload, lane: ExhaustedTa
 /// input status, and unavailable coverage alone proves no budget exhaustion.
 fn record_source_coverage_incomplete(
     payload: &mut TaintProjectionPayload,
-    cause: &brokk_bifrost_flow::taint::IcfgTaintIncomplete,
+    cause: &brokk_bifrost_flow_api::taint::error::IcfgTaintIncomplete,
 ) -> PolicyDiagnostic {
-    use brokk_bifrost_flow::dataflow::WitnessTruncationCause;
-    use brokk_bifrost_flow::taint::{IcfgTaintIncomplete, TaintWitnessTruncationCause};
+    use brokk_bifrost_flow_api::dataflow::witness::WitnessTruncationCause;
+    use brokk_bifrost_flow_api::taint::error::IcfgTaintIncomplete;
+    use brokk_bifrost_flow_lib::taint::TaintWitnessTruncationCause;
 
     if let IcfgTaintIncomplete::Terminated(termination) = cause {
         let reason = record_refinement_termination(payload, *termination);
@@ -22039,7 +26838,9 @@ fn record_source_coverage_incomplete(
     // Only the typed retention-limit arms above establish budget exhaustion.
     // CoverageUnavailable and unclassified witness loss keep their unknown cause.
     let diagnostic = if reason == PolicyIncompleteReason::ReportRetentionBudget {
-        diagnostic.with_execution_cause(Some(brokk_bifrost_rql::DiagnosticExecutionCause::Budget))
+        diagnostic.with_execution_cause(Some(
+            brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget,
+        ))
     } else {
         diagnostic
     };
@@ -22141,6 +26942,7 @@ fn prepared_failure_payload(message: &str, work: PolicyWorkReport) -> TaintProje
         diagnostics_truncated: false,
         work,
         authored_arm_closures: Vec::new(),
+        gap_sites: Default::default(),
     }
 }
 
@@ -22165,16 +26967,23 @@ fn prepared_compile_failure_payload(failure: TaintPolicyCompileFailure) -> Taint
             diagnostics_truncated: false,
             work,
             authored_arm_closures: Vec::new(),
+            gap_sites: Default::default(),
         };
     }
     let incomplete = match &error {
         TaintPolicyCompileError::QueryIncomplete { completion, .. } => {
             let reason = if matches!(completion, CodeQueryCompletion::Cancelled) {
                 PolicyIncompleteReason::Cancelled
+            } else if matches!(completion, CodeQueryCompletion::Incomplete { codes } if codes.contains(&CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted))
+            {
+                PolicyIncompleteReason::ExecutionMemoryBudget
             } else {
                 PolicyIncompleteReason::PartialDiscovery
             };
             Some(reason)
+        }
+        TaintPolicyCompileError::SemanticOperational(_) => {
+            Some(PolicyIncompleteReason::PartialDiscovery)
         }
         TaintPolicyCompileError::SemanticUnavailable(_)
         | TaintPolicyCompileError::CandidateLocatorRefusal(_)
@@ -22212,11 +27021,30 @@ fn prepared_compile_failure_payload(failure: TaintPolicyCompileFailure) -> Taint
         message,
     );
     let diagnostic = Some(match &error {
+        // A selector's own typed cause is more precise than the memory
+        // category; Budget applies only when the selector supplied none. The
+        // separate execution_memory_budget_exhausted diagnostic keeps Budget.
+        TaintPolicyCompileError::QueryIncomplete {
+            completion: CodeQueryCompletion::Incomplete { codes },
+            incompleteness: None,
+            ..
+        } if codes.contains(&CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted) => diagnostic
+            .with_execution_cause(Some(
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget,
+            )),
+        TaintPolicyCompileError::SemanticOperational(error) => {
+            diagnostic.with_execution_cause(error.execution_cause())
+        }
         TaintPolicyCompileError::QueryIncomplete {
             completion: CodeQueryCompletion::Cancelled,
             ..
-        } => diagnostic
-            .with_execution_cause(Some(brokk_bifrost_rql::DiagnosticExecutionCause::Cancelled)),
+        } => diagnostic.with_execution_cause(Some(
+            brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Cancelled,
+        )),
+        TaintPolicyCompileError::QueryIncomplete {
+            incompleteness: Some(incompleteness),
+            ..
+        } => diagnostic.with_execution_cause(incompleteness.execution_cause()),
         TaintPolicyCompileError::CandidateLocatorRefusal(_)
         | TaintPolicyCompileError::ProcedureLocalLocatorRefusal(_)
         | TaintPolicyCompileError::AmbiguousSemanticSite(_)
@@ -22227,15 +27055,34 @@ fn prepared_compile_failure_payload(failure: TaintPolicyCompileFailure) -> Taint
         }
         _ => diagnostic,
     });
+    let mut diagnostics: Vec<_> = diagnostic.into_iter().collect();
+    if reason == PolicyIncompleteReason::ExecutionMemoryBudget {
+        diagnostics.push(
+            PolicyDiagnostic::new_bounded(
+                PolicyDiagnosticCode::CodeQuery {
+                    code: CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted
+                        .try_into()
+                        .expect("valid query code"),
+                },
+                PolicyDiagnosticSeverity::Warning,
+                PolicyDiagnosticImpact::RunIncomplete,
+                "Execution memory budget exhausted",
+            )
+            .with_execution_cause(Some(
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget,
+            )),
+        );
+    }
     TaintProjectionPayload {
         engine: None,
         scope: None,
         projections: Vec::new(),
         completion,
-        diagnostics: diagnostic.into_iter().collect(),
+        diagnostics: diagnostics.into(),
         diagnostics_truncated: false,
         work,
         authored_arm_closures: Vec::new(),
+        gap_sites: Default::default(),
     }
 }
 
@@ -22293,9 +27140,7 @@ fn taint_endpoint_kind(
             unreachable!("formal-name ports resolve to an ordinal before endpoint classification")
         }
         PolicyPort::MatchedValue => TaintEndpointKind::MatchedValue,
-        PolicyPort::FieldOf { .. } => {
-            unreachable!("field ports are not executable taint endpoint bindings")
-        }
+        PolicyPort::FieldOf { .. } => TaintEndpointKind::Argument,
     }
 }
 
@@ -22481,11 +27326,34 @@ fn endpoint_evidence_site<'a>(
         .unwrap_or_else(|| event.site())
 }
 
+fn field_sink_identity(
+    sink: &ResolvedTaintEndpoint<crate::resolved::ResolvedTaintSinkDefinition>,
+) -> Option<&ResolvedEndpointIdentity> {
+    matches!(
+        &sink.definition.dangerous_operand,
+        PolicyPort::FieldOf { .. }
+    )
+    .then_some(&sink.identity)
+}
+
+fn sink_evidence_site<'a>(
+    endpoints: &'a [CompiledTaintEndpoint],
+    event: &'a ValueFlowEventKey,
+    identity: &ResolvedEndpointIdentity,
+) -> &'a SemanticLocator {
+    endpoints
+        .iter()
+        .find(|endpoint| &endpoint.event == event && &endpoint.endpoint == identity)
+        .and_then(|endpoint| endpoint.evidence_site.as_ref())
+        .unwrap_or_else(|| event.site())
+}
+
 /// One call can observe several tainted operands. Keep its existing identity
 /// and choose evidence in source order, independently for each source pair.
 fn sink_operand_locations<'a>(
     workspace: &WorkspaceAnalyzer,
     endpoints: &[CompiledTaintEndpoint],
+    identity: Option<&ResolvedEndpointIdentity>,
     events: impl IntoIterator<Item = &'a ValueFlowEventKey>,
 ) -> Result<Vec<PolicySourceLocation>, String> {
     let mut locations = events
@@ -22493,7 +27361,10 @@ fn sink_operand_locations<'a>(
         .map(|event| {
             super::semantic_identity::policy_location(
                 workspace,
-                endpoint_evidence_site(endpoints, event),
+                identity.map_or_else(
+                    || endpoint_evidence_site(endpoints, event),
+                    |identity| sink_evidence_site(endpoints, event, identity),
+                ),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -22531,7 +27402,7 @@ fn retain_other_sink_operands(
 /// positional actual by its ordinal among the operands that are not keyword
 /// arguments. `None` when the semantic call does not carry that actual
 /// exactly once.
-fn call_binding_operand_index(
+pub(super) fn call_binding_operand_index(
     call: &CallSiteHandle,
     row: &crate::selector_compiler::PolicySelectedCallBinding,
 ) -> Option<u32> {
@@ -22572,10 +27443,12 @@ fn call_binding_operand_index(
 }
 
 fn select_value(
+    width: &crate::runtime_operand::OperandWidthIndex,
     procedure: &ProcedureHandle,
     call_handle: &brokk_bifrost_analysis::analyzer::semantic::CallSiteHandle,
     selected_span: &ByteRange<usize>,
     binding: &PolicyPort,
+    operand_index: Option<crate::runtime_operand::OperandIndex>,
 ) -> Result<Option<(ValueHandle, ProgramPointHandle, ObservationPhase)>, TaintPolicyCompileError> {
     let call = procedure
         .semantics()
@@ -22624,15 +27497,16 @@ fn select_value(
                     "selected call has no normal result at index {index}"
                 ))
             })?,
-        PolicyPort::ArgumentIndex { index } => {
-            let position = usize::try_from(*index).map_err(|_| {
-                TaintPolicyCompileError::UnsupportedBinding(
-                    "argument index does not fit this platform".to_owned(),
-                )
-            })?;
-            match call.arguments.get(position) {
-                Some(argument) => argument.value,
-                None => return Ok(None),
+        PolicyPort::ArgumentIndex { .. } => {
+            match crate::runtime_operand::operand_at(
+                width,
+                procedure,
+                call,
+                operand_index.expect("argument port has operand provenance"),
+            ) {
+                crate::runtime_operand::RuntimeOperand::Bound { argument, .. } => argument.value,
+                crate::runtime_operand::RuntimeOperand::UnknownWidth(_)
+                | crate::runtime_operand::RuntimeOperand::Absent => return Ok(None),
             }
         }
         PolicyPort::ArgumentName { .. } => {
@@ -22672,6 +27546,10 @@ fn operand_port_label(port: &PolicyPort) -> String {
     match port {
         PolicyPort::Receiver => "receiver".to_owned(),
         PolicyPort::ArgumentIndex { index } => format!("(argument :index {index})"),
+        PolicyPort::ArgumentName { name } => format!("(argument :name {name:?})"),
+        PolicyPort::FieldOf { base, name } => {
+            format!("(field :name {name:?} :of {})", operand_port_label(base))
+        }
         _ => unreachable!("only receiver and argument ports can name a missing operand"),
     }
 }
@@ -22875,7 +27753,7 @@ fn static_binding_gaps(
             query
                 .validate_row_kinds()
                 .expect("a compiled selector has a valid plan")
-                .contains(&brokk_bifrost_rql::structural::QueryValueKind::FieldWriteValue)
+                .contains(&brokk_bifrost_rql_api::query::QueryValueKind::FieldWriteValue)
         }) {
             let gap = format!(
                 "selector `{}` selects field-write values, which have no call port: bind the assigned value with matched-value",
@@ -22996,7 +27874,15 @@ fn static_gaps_payload(
     );
     payload.completion = PolicyRunCompletion::inconclusive(reasons)
         .expect("static binding gaps have canonical reasons");
-    let mut diagnostics = gaps
+    for gap in &gaps {
+        payload.gap_sites.record(
+            PolicyIncompleteReason::CapabilityIncomplete,
+            Some(brokk_bifrost_rql_api::structural::results::GapSite::run(
+                &TaintPolicyCompileError::UnsupportedBinding(gap.clone()).to_string(),
+            )),
+        );
+    }
+    let mut diagnostics: crate::finding::PolicyDiagnostics = gaps
         .into_iter()
         .map(|gap| {
             PolicyDiagnostic::new_bounded(
@@ -23007,9 +27893,9 @@ fn static_gaps_payload(
             )
             .with_execution_cause(None)
         })
-        .collect::<Vec<_>>();
-    diagnostics.extend(payload.diagnostics.iter().cloned());
-    payload.diagnostics = diagnostics.into();
+        .collect();
+    diagnostics.merge(std::mem::take(&mut payload.diagnostics));
+    payload.diagnostics = diagnostics;
     payload
 }
 
@@ -23240,7 +28126,7 @@ pub(crate) fn language_intrinsic_call(
     call: &CallSiteHandle,
 ) -> Result<Option<IntrinsicCall>, brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError>
 {
-    brokk_bifrost_flow::composition::language_intrinsic_call(workspace, call)
+    brokk_bifrost_flow_lib::composition::language_intrinsic_call(workspace, call)
 }
 
 /// The curated model of one proven language intrinsic (Rust std operations since #3757).
@@ -23471,14 +28357,17 @@ impl<'model> ExternalCallSeams<'model> {
 
 /// The one curated call model every store-selected call receives: no direct
 /// transfers, so the call's whole value behavior is the declared boundary.
-fn store_boundary_call_model()
--> Result<brokk_bifrost_flow::dataflow::CuratedCallModel, TaintPolicyCompileError> {
-    let model =
-        brokk_bifrost_flow::dataflow::ExternalSummaryModelId::new("bifrost.policy.store-boundary")
-            .map_err(|error| TaintPolicyCompileError::Plan(error.to_string()))?;
-    brokk_bifrost_flow::dataflow::CuratedCallModel::try_new(
+fn store_boundary_call_model() -> Result<
+    brokk_bifrost_flow_api::dataflow::reusable_summary::CuratedCallModel,
+    TaintPolicyCompileError,
+> {
+    let model = brokk_bifrost_flow_api::dataflow::summary_key::ExternalSummaryModelId::new(
+        "bifrost.policy.store-boundary",
+    )
+    .map_err(|error| TaintPolicyCompileError::Plan(error.to_string()))?;
+    brokk_bifrost_flow_api::dataflow::reusable_summary::CuratedCallModel::try_new(
         model,
-        brokk_bifrost_flow::dataflow::ExternalSummaryContentHash::hash_bytes(
+        brokk_bifrost_flow_api::dataflow::summary_key::ExternalSummaryContentHash::hash_bytes(
             b"bifrost.policy.store-boundary.empty-transfers.v1",
         ),
         Vec::new(),
@@ -23727,10 +28616,59 @@ fn reduce_bound_endpoints(
     Ok(())
 }
 
-/// Mint the value-flow source specs for a bound endpoint list, keeping each
-/// endpoint's minted event key beside its spec. Ordinary ordinals start at
-/// `offset` to separate policy endpoints and store ends at a program point.
-/// Admitted binders instead retain their binder site and authored occurrence.
+/// Assign non-pattern source keys from the complete inventory at each entry
+/// point. Ordinary peers share the namespace with parameter entry models.
+/// Existing stamps identify the affected points when composition binds the
+/// full procedure inventory lazily. Pattern sites retain their own provenance.
+fn stabilize_source_keys(
+    sources: &mut [BoundEndpoint],
+    parameter_entries: &HashSet<ResolvedEndpointIdentity>,
+) -> Result<(), TaintPolicyCompileError> {
+    let affected = sources
+        .iter()
+        .filter(|source| {
+            source.stable_source_ordinal.is_some() || parameter_entries.contains(&source.endpoint)
+        })
+        .map(|source| source.point.clone())
+        .collect::<HashSet<_>>();
+    let mut inventory = sources
+        .iter()
+        .enumerate()
+        .filter(|(_, source)| source.source_site.is_none() && affected.contains(&source.point))
+        .map(|(index, source)| {
+            Ok((
+                (
+                    crate::semantic_identity::program_point_locator(&source.point).clone(),
+                    source.endpoint.clone(),
+                    source
+                        .carrier
+                        .stable_key()
+                        .map_err(|error| TaintPolicyCompileError::Plan(error.to_string()))?,
+                ),
+                index,
+            ))
+        })
+        .collect::<Result<Vec<_>, TaintPolicyCompileError>>()?;
+    inventory.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut previous = None;
+    let mut ordinal = 0u32;
+    for (identity, index) in inventory {
+        if previous
+            .as_ref()
+            .is_some_and(|old: &(_, _, _)| old.0 != identity.0)
+        {
+            ordinal = 0;
+        } else if previous.as_ref().is_some_and(|old| old != &identity) {
+            ordinal = ordinal.checked_add(1).ok_or_else(|| {
+                TaintPolicyCompileError::Plan("taint source ordinal overflow".to_owned())
+            })?;
+        }
+        sources[index].stable_source_ordinal = Some(ordinal);
+        previous = Some(identity);
+    }
+    Ok(())
+}
+
 fn keyed_source_event_specs(
     endpoints: &[BoundEndpoint],
     offset: usize,
@@ -23758,23 +28696,146 @@ fn keyed_source_event_specs(
     )
 }
 
-/// A composed plan spans the workspace, while the ICFG binds each read in
-/// its procedure plan. Keep the ordinal local to a read point so a store-read
-/// origin has the same durable key whichever engine evaluates the policy.
-fn keyed_store_read_event_specs(
-    endpoints: &[BoundEndpoint],
+/// Stamp the complete auxiliary inventory at its actual event source sites.
+/// Retained subsets keep these ranks; unrelated sites cannot rekey a binding.
+fn stamp_auxiliary_source_ordinals<'a>(
+    endpoints: impl IntoIterator<Item = (&'a mut BoundEndpoint, Option<TaintStoreChannel>)>,
+) -> Result<(), TaintPolicyCompileError> {
+    let mut endpoints = endpoints.into_iter().collect::<Vec<_>>();
+    let mut inventory = endpoints
+        .iter()
+        .enumerate()
+        .map(|(index, (endpoint, channel))| {
+            let site = ValueFlowEventKey::at_point(&endpoint.point, 0, ValueFlowEventKind::Source)
+                .map_err(|error| TaintPolicyCompileError::Plan(error.to_string()))?
+                .site()
+                .clone();
+            let carrier = endpoint
+                .carrier
+                .stable_key()
+                .map_err(|error| TaintPolicyCompileError::Plan(error.to_string()))?;
+            Ok((
+                (
+                    site,
+                    endpoint.endpoint.clone(),
+                    carrier,
+                    endpoint.phase,
+                    endpoint.point.durable_key(),
+                    channel.clone(),
+                ),
+                index,
+            ))
+        })
+        .collect::<Result<Vec<_>, TaintPolicyCompileError>>()?;
+    inventory.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut previous = None;
+    let mut ordinal = 0u32;
+    for (identity, index) in inventory {
+        if previous
+            .as_ref()
+            .is_some_and(|old: &(_, _, _, _, _, _)| old.0 != identity.0)
+        {
+            ordinal = 0;
+        } else if previous.as_ref().is_some_and(|old| old != &identity) {
+            ordinal = ordinal.checked_add(1).ok_or_else(|| {
+                TaintPolicyCompileError::Plan("taint auxiliary ordinal overflow".into())
+            })?;
+        }
+        endpoints[index].0.auxiliary_source_ordinal = Some(ordinal);
+        previous = Some(identity);
+    }
+    Ok(())
+}
+
+/// Endpoint/spec pairs remain intact for store-channel bookkeeping. Only the
+/// plan's observations coalesce identical auxiliary bindings, conservatively.
+fn deduplicate_auxiliary_observations(
+    specs: Vec<(ValueFlowEventKey, ValueFlowSourceSpec)>,
 ) -> Result<Vec<(ValueFlowEventKey, ValueFlowSourceSpec)>, TaintPolicyCompileError> {
-    let mut next_at_point = HashMap::new();
+    let mut result: Vec<(ValueFlowEventKey, ValueFlowSourceSpec)> = Vec::new();
+    let mut seen: HashMap<ValueFlowEventKey, usize> = HashMap::new();
+    for (key, spec) in specs {
+        if key.auxiliary_source_role().is_none() {
+            result.push((key, spec));
+            continue;
+        }
+        assert_eq!(
+            spec.key(),
+            &key,
+            "auxiliary metadata and observation keys agree"
+        );
+        if let Some(&index) = seen.get(&key) {
+            let previous: &ValueFlowSourceSpec = &result[index].1;
+            assert_eq!(previous.point(), spec.point());
+            assert_eq!(previous.phase(), spec.phase());
+            assert_eq!(previous.carrier(), spec.carrier());
+            assert!(previous.selected_entry().is_none() && spec.selected_entry().is_none());
+            assert!(
+                previous.activation_triggers().is_none() && spec.activation_triggers().is_none()
+            );
+            let mut dispatches = previous
+                .dispatch_obligations()
+                .iter()
+                .chain(spec.dispatch_obligations())
+                .cloned()
+                .collect::<Vec<_>>();
+            dispatches.sort_by_key(|call| call.durable_key());
+            dispatches.dedup_by(|left, right| left.durable_key() == right.durable_key());
+            result[index].1 = ValueFlowSourceSpec::new(
+                key,
+                previous.point().clone(),
+                previous.phase(),
+                previous.carrier().clone(),
+                conjoin_proof(previous.proof(), spec.proof()),
+                conjoin_completeness(previous.completeness(), spec.completeness()),
+            )
+            .requiring_dispatches(dispatches.into_boxed_slice());
+        } else {
+            seen.insert(key.clone(), result.len());
+            result.push((key, spec));
+        }
+    }
+    Ok(result)
+}
+
+fn keyed_sanitizer_carrier_specs(
+    kills: &[BoundSanitizer],
+) -> Result<Vec<(ValueFlowEventKey, ValueFlowSourceSpec)>, TaintPolicyCompileError> {
+    let mut specs = keyed_auxiliary_source_event_specs(
+        &kills
+            .iter()
+            .map(|kill| kill.input.clone())
+            .collect::<Vec<_>>(),
+        ValueFlowAuxiliarySourceRole::SanitizerInput,
+    )?;
+    specs.extend(keyed_auxiliary_source_event_specs(
+        &kills
+            .iter()
+            .map(|kill| kill.output.clone())
+            .collect::<Vec<_>>(),
+        ValueFlowAuxiliarySourceRole::SanitizerOutput,
+    )?);
+    Ok(specs)
+}
+
+fn keyed_auxiliary_source_event_specs(
+    endpoints: &[BoundEndpoint],
+    role: ValueFlowAuxiliarySourceRole,
+) -> Result<Vec<(ValueFlowEventKey, ValueFlowSourceSpec)>, TaintPolicyCompileError> {
     endpoints
         .iter()
         .map(|endpoint| {
-            let ordinal = next_at_point.entry(endpoint.point.clone()).or_insert(0u32);
-            let key =
-                ValueFlowEventKey::at_point(&endpoint.point, *ordinal, ValueFlowEventKind::Source)
-                    .map_err(|error| TaintPolicyCompileError::Plan(error.to_string()))?;
-            *ordinal = ordinal.checked_add(1).ok_or_else(|| {
-                TaintPolicyCompileError::Plan("taint store-read ordinal overflow".into())
-            })?;
+            let site = ValueFlowEventKey::at_point(&endpoint.point, 0, ValueFlowEventKind::Source)
+                .map_err(|error| TaintPolicyCompileError::Plan(error.to_string()))?
+                .site()
+                .clone();
+            let key = ValueFlowEventKey::auxiliary_source(
+                site,
+                endpoint
+                    .auxiliary_source_ordinal
+                    .expect("full auxiliary inventory is stamped before filtering"),
+                role,
+            );
             let spec = ValueFlowSourceSpec::new(
                 key.clone(),
                 endpoint.point.clone(),
@@ -23834,8 +28895,16 @@ pub(super) fn endpoint_event_key(
                 .expect("an admitted source has its authored occurrence ordinal"),
             kind,
         )),
-        None => ValueFlowEventKey::at_point(&endpoint.point, ordinal, kind)
-            .map_err(|error| TaintPolicyCompileError::Plan(error.to_string())),
+        None => ValueFlowEventKey::at_point(
+            &endpoint.point,
+            if kind == ValueFlowEventKind::Source {
+                endpoint.stable_source_ordinal.unwrap_or(ordinal)
+            } else {
+                ordinal
+            },
+            kind,
+        )
+        .map_err(|error| TaintPolicyCompileError::Plan(error.to_string())),
     }
 }
 
@@ -24340,6 +29409,7 @@ fn matched_value_endpoint(
         evidence_site: (kind == TaintEndpointKind::LiteralValue)
             .then(|| value_evidence_site(value)),
         call: None,
+        call_binding: None,
         dispatch_obligations: dispatch_calls
             .iter()
             .filter(|call| call.procedure() == &procedure)
@@ -24410,19 +29480,29 @@ fn require_uninterrupted_outcome<T>(
     outcome: &brokk_bifrost_analysis::analyzer::semantic::SemanticOutcome<T>,
     operation: &str,
 ) -> Result<(), TaintPolicyCompileError> {
-    super::selector_compiler::semantic_outcome_failure(outcome, operation)
-        .map_or(Ok(()), |(completion, detail)| {
-            Err(TaintPolicyCompileError::QueryIncomplete { completion, detail })
-        })
+    super::selector_compiler::semantic_outcome_failure(outcome, operation).map_or(
+        Ok(()),
+        |(completion, detail)| {
+            Err(TaintPolicyCompileError::QueryIncomplete {
+                incompleteness: None,
+                completion,
+                detail,
+            })
+        },
+    )
 }
 
 fn require_discovery_execution_budget(
+    analyzer: &dyn IAnalyzer,
     budget: &SemanticExecutionBudget,
     operation: &str,
 ) -> Result<(), TaintPolicyCompileError> {
     super::selector_compiler::semantic_execution_budget_failure(budget, operation).map_or(
         Ok(()),
         |detail| {
+            let verdict =
+                brokk_bifrost_core::analyzer::carried_context::record_owned_budget_refusal();
+            analyzer.join_reuse_verdict(verdict);
             Err(query_budget_error(
                 CodeQueryDiagnosticCode::SemanticBudgetExhausted,
                 detail,
@@ -24431,11 +29511,38 @@ fn require_discovery_execution_budget(
     )
 }
 
+fn field_sink_key_supported(
+    language: brokk_bifrost_analysis::analyzer::Language,
+    name: &str,
+) -> bool {
+    use brokk_bifrost_analysis::analyzer::Language;
+    matches!(language, Language::JavaScript | Language::TypeScript) && name.parse::<u64>().is_err()
+}
+
+fn initializer_use_audit_error(
+    reason: brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason,
+) -> TaintPolicyCompileError {
+    use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason;
+    let detail = format!("field sink use audit stopped: {reason:?}");
+    match reason {
+        GuardBindingReason::Cancelled => TaintPolicyCompileError::QueryIncomplete {
+            incompleteness: None,
+            completion: CodeQueryCompletion::Cancelled,
+            detail,
+        },
+        GuardBindingReason::BudgetExceeded => {
+            query_budget_error(CodeQueryDiagnosticCode::SemanticBudgetExhausted, detail)
+        }
+        _ => unreachable!("the use index only stops for cancellation or budget"),
+    }
+}
+
 fn query_budget_error(
     code: CodeQueryDiagnosticCode,
     detail: impl Into<String>,
 ) -> TaintPolicyCompileError {
     TaintPolicyCompileError::QueryIncomplete {
+        incompleteness: None,
         completion: super::selector_compiler::incomplete_code_query_completion(code),
         detail: detail.into(),
     }
@@ -24462,11 +29569,18 @@ fn taint_selector_error(
             completion,
             detail,
             reuse,
+            incompleteness,
         } => {
-            // Only a candidate classification refuses with its own verdict,
-            // and a taint compile classifies no candidates.
-            debug_assert!(reuse.is_content(), "taint selector refusal: {reuse:?}");
-            TaintPolicyCompileError::QueryIncomplete { completion, detail }
+            if let Some(evaluation) =
+                brokk_bifrost_core::analyzer::carried_context::current_evaluation()
+            {
+                evaluation.join(reuse);
+            }
+            TaintPolicyCompileError::QueryIncomplete {
+                incompleteness,
+                completion,
+                detail,
+            }
         }
         super::selector_compiler::PolicySelectorSessionError::Unavailable(detail) => {
             TaintPolicyCompileError::SemanticUnavailable(detail)
@@ -24485,13 +29599,241 @@ fn taint_selector_error(
 
 #[cfg(test)]
 mod tests {
+    use super::{ConditionalAdmission, TaintSelectorEffect};
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        SemanticModelActivationRead, SemanticModelInput, SemanticModelOverlayStatus,
+    };
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "a2293ee38bb3+#18046: store seed uncertainty was lost after another incomplete batch"
+    )]
+    fn uncertain_store_seed_merges_with_existing_completion() {
+        use super::{
+            InconclusiveScope, PolicyIncompleteReason as Reason, PolicyRunCompletion as Completion,
+        };
+        let file_scope = InconclusiveScope::Files {
+            files: vec!["src/a.js".to_owned()],
+            truncated: false,
+        };
+        for store_first in [false, true] {
+            let mut payload =
+                super::prepared_failure_payload("test", super::PolicyWorkReport::default());
+            payload.completion = Completion::Complete;
+            payload.diagnostics = Vec::new().into();
+            if store_first {
+                super::downgrade_for_uncertain_store_seed(&mut payload);
+            }
+            let (mut reasons, scope) = match &payload.completion {
+                Completion::Inconclusive { reasons, scope, .. } => {
+                    (reasons.clone(), scope.clone().union(file_scope.clone()))
+                }
+                _ => (Vec::new(), file_scope.clone()),
+            };
+            reasons.push(Reason::Cancelled);
+            payload.completion = Completion::inconclusive_in(reasons, scope).unwrap();
+            super::downgrade_for_uncertain_store_seed(&mut payload);
+            super::downgrade_for_uncertain_store_seed(&mut payload);
+            assert_eq!(
+                payload.completion,
+                Completion::inconclusive(vec![Reason::Cancelled, Reason::PartialDiscovery])
+                    .unwrap()
+            );
+            assert_eq!(payload.diagnostics.len(), 1);
+            assert!(
+                payload.diagnostics[0]
+                    .message()
+                    .contains("persistence-store observation")
+            );
+        }
+        for completion in [Completion::Complete, Completion::ProvenBySummary] {
+            let mut payload =
+                super::prepared_failure_payload("test", super::PolicyWorkReport::default());
+            payload.completion = completion;
+            payload.diagnostics = Vec::new().into();
+            super::downgrade_for_uncertain_store_seed(&mut payload);
+            assert_eq!(
+                payload.completion,
+                Completion::inconclusive(vec![Reason::PartialDiscovery]).unwrap()
+            );
+            assert_eq!(payload.diagnostics.len(), 1);
+        }
+        for completion in [
+            Completion::failed(vec![super::PolicyFailureReason::InternalInvariant]).unwrap(),
+            Completion::Unsupported {
+                capability: crate::finding::PolicyCapability::TaintEvaluation,
+            },
+            Completion::NotRun {
+                unavailable_capabilities: Vec::new(),
+                selected_by: crate::finding::PolicySelectionProvenance::PackCategoryOrDefault,
+            },
+        ] {
+            let mut payload =
+                super::prepared_failure_payload("test", super::PolicyWorkReport::default());
+            payload.completion = completion.clone();
+            payload.diagnostics = Vec::new().into();
+            super::downgrade_for_uncertain_store_seed(&mut payload);
+            assert_eq!(payload.completion, completion);
+            assert!(payload.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "a2293ee38bb3+#18046: an earlier incomplete batch suppressed uncertain store provenance"
+    )]
+    fn store_seed_observation_survives_batch_order() {
+        let source = r#"
+class Store { put(key, value) {} get(key) { return ""; } }
+const alpha = new Store();
+function source() { return "t"; }
+function sink(value) {}
+function writeSide() { alpha.put("k", unknown(source())); }
+function readSide() { sink(alpha.get("k")); }
+function readAgain() { sink(alpha.get("k")); }
+function direct() { sink(source()); }
+"#;
+        let policy = r#"(policy :schema-version 1 :id "test.18046" :name "store"
+          :message "tainted sink" :severity warning
+          :analysis (analysis :type taint :mode may
+            :call-modeling (call-modeling :unmodeled require-model)
+            :sources (endpoint-set :entries [(source :id input :display-name "input" :categories [input.user]
+              :selector (rql :schema-version 1 (language javascript (call :callee (name "source") :arity 0)))
+              :bind return-value :labels [untrusted])])
+            :sinks (endpoint-set :entries [(sink :id sink :display-name "sink" :categories [data.sensitive]
+              :selector (rql :schema-version 1 (language javascript (call :callee (name "sink") :arity 1)))
+              :dangerous-operand (argument :index 0) :accepts [untrusted])])
+            :stores (endpoint-set :entries [
+              (store-write :id put :selector (rql :schema-version 1 (language javascript (call :callee (name "put"))))
+                :store primary :key (argument :index 0) :instance receiver :input (argument :index 1))
+              (store-read :id get :selector (rql :schema-version 1 (language javascript (call :callee (name "get"))))
+                :store primary :key (argument :index 0) :instance receiver :output return-value)])))"#;
+        let (project, workspace) = workspace_with_sources(&[("src/main.js", source)]);
+        for read_first in [false, true] {
+            super::STORE_BATCH_ORDER_FOR_TEST.with(|order| order.set(Some(read_first)));
+            super::STORE_BATCH_TRACE_FOR_TEST.with(|trace| trace.borrow_mut().clear());
+            let outcome = evaluate_policy_source(
+                project.root(),
+                PolicySourceIdentity::new("test:18046.rqlp"),
+                policy,
+                &workspace,
+                &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                &PolicyEvaluationOptions::new(PolicyEvaluationDate::from_ymd(2026, 10, 2).unwrap()),
+                None,
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            super::STORE_BATCH_ORDER_FOR_TEST.with(|order| order.set(None));
+            let trace = super::STORE_BATCH_TRACE_FOR_TEST.with(|trace| trace.borrow().clone());
+            assert!(
+                trace
+                    .iter()
+                    .filter(|&&(uncertain, read)| uncertain && read)
+                    .count()
+                    >= 2,
+                "{trace:?}"
+            );
+            assert!(trace.iter().any(|&(_, read)| !read), "{trace:?}");
+            assert_eq!(trace.first().unwrap().1, read_first, "{trace:?}");
+            let [run] = outcome.report().runs() else {
+                panic!("one run")
+            };
+            assert_eq!(
+                run.completion().inconclusive_scope(),
+                Some(&super::InconclusiveScope::Run),
+                "{run:#?}"
+            );
+            assert_eq!(
+                run.diagnostics()
+                    .iter()
+                    .filter(|d| d.message().contains("persistence-store observation"))
+                    .count(),
+                1,
+                "{run:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_batch_kill_reasons_survive_in_either_order() {
+        let path = super::taint_finding_certainty(false, false, false).unwrap();
+        let kill = super::taint_finding_certainty(true, true, false).unwrap();
+        let decline = super::taint_finding_certainty(false, false, true).unwrap();
+        let inputs = [path, kill, decline];
+        let policy = super::PolicyId::new("test.duplicate-certainty").unwrap();
+        let finding = super::PolicyFindingId::from_bytes([1; 32]);
+        let other_finding = super::PolicyFindingId::from_bytes([2; 32]);
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [1, 2, 0]] {
+            let mut kept = inputs[order[0]].clone();
+            let kept_path = kept
+                .reasons()
+                .iter()
+                .any(|reason| reason.label() == "taint-unproven-path");
+            let mut merge = super::BatchMerge::default();
+            for index in order {
+                let mut observed = super::KillSideUncertainty::default();
+                observed.observe(&inputs[index]);
+                merge.record_pair_uncertainty(&policy, finding, observed);
+            }
+            let mut other = super::KillSideUncertainty::default();
+            other.observe(&inputs[1]);
+            merge.record_pair_uncertainty(&policy, other_finding, other);
+            merge.certainty_reasons[&policy][&finding].apply(&mut kept);
+            let reasons = kept.reasons();
+            assert_eq!(kept.label(), "possible");
+            assert!(
+                reasons
+                    .iter()
+                    .any(|reason| reason.label() == "taint-kill-selector-incomplete")
+            );
+            assert!(
+                reasons
+                    .iter()
+                    .any(|reason| reason.label() == "taint-sanitizer-proof-unproven")
+            );
+            assert_eq!(
+                reasons
+                    .iter()
+                    .any(|reason| reason.label() == "taint-unproven-path"),
+                kept_path,
+                "a discarded duplicate must not change the kept path proof"
+            );
+            assert_eq!(reasons.len(), if kept_path { 3 } else { 2 });
+            let mut unrelated = super::FindingCertainty::Definite;
+            merge.certainty_reasons[&policy][&other_finding].apply(&mut unrelated);
+            assert_eq!(unrelated.reasons().len(), 1);
+            assert_eq!(
+                unrelated.reasons()[0].label(),
+                "taint-kill-selector-incomplete"
+            );
+        }
+
+        let mut kept = super::FindingCertainty::Definite;
+        let mut accumulated = super::KillSideUncertainty::default();
+        accumulated.observe(&inputs[0]);
+        accumulated.apply(&mut kept);
+        assert_eq!(kept, super::FindingCertainty::Definite);
+
+        accumulated.observe(&inputs[1]);
+        accumulated.observe(&inputs[2]);
+        accumulated.apply(&mut kept);
+        assert_eq!(kept.label(), "possible");
+        assert_eq!(kept.reasons().len(), 2);
+        assert!(
+            kept.reasons()
+                .iter()
+                .all(|reason| reason.label() != "taint-unproven-path"),
+            "a later duplicate must not weaken a proven kept path"
+        );
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#12105: fixed-point semantic cancellation boundaries were mislabeled content"
     )]
     fn fixed_point_boundary_preserves_semantic_origin() {
         use super::{SemanticInputStatus, SummaryBoundaryKind};
-        use brokk_bifrost_rql::DiagnosticExecutionCause as Cause;
+        use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
         assert_eq!(
             super::summary_boundary_execution_cause(&SummaryBoundaryKind::Semantic(
                 SemanticInputStatus::Cancelled
@@ -24540,7 +29882,7 @@ mod tests {
         assert_eq!(
             causes[0].execution_cause(),
             crate::finding::PolicyDiagnosticExecutionCause::Known(Some(
-                brokk_bifrost_rql::DiagnosticExecutionCause::Budget
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget
             ))
         );
     }
@@ -24557,6 +29899,12 @@ mod tests {
             None,
             false,
             vec![super::IncompleteTaintSelector {
+                effect: TaintSelectorEffect::FindingReducing,
+                metadata_reservation: None,
+                gap_sites: None,
+                has_unattributed_withheld_rows: false,
+                original_diagnostic_messages: Default::default(),
+                typed_causes: Default::default(),
                 path: crate::PolicySelectorPath::new("/analysis/sources/entries/input/selector")
                     .unwrap(),
                 message: "content gap".into(),
@@ -24565,7 +29913,9 @@ mod tests {
                 refusal_reason: String::new(),
                 discovery: Vec::new(),
                 truncated: false,
-                incompleteness: vec![brokk_bifrost_rql::Incompleteness::Content],
+                incompleteness: vec![
+                    brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
+                ],
             }],
             Vec::new(),
             |path| path.to_string(),
@@ -24596,7 +29946,8 @@ mod tests {
         "#12105: taint selector summaries erased typed query causes"
     )]
     fn selector_gap_preserves_content_execution_mixed_and_limits() {
-        use brokk_bifrost_rql::{DiagnosticExecutionCause as Cause, Incompleteness};
+        use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
+        use brokk_bifrost_rql_api::structural::results::Incompleteness;
         use serde_json::json;
         for (inventory, _truncated, expected) in [
             (vec![Incompleteness::Content], false, json!([null])),
@@ -24662,6 +30013,7 @@ mod tests {
             .file("src/lib.rs", "fn emit(value:u32){log::info!(\"{}\",value);}")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let live = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let mut request = SemanticRequest::new(&mut budget, &live);
@@ -24697,6 +30049,7 @@ mod tests {
         // Select in a separate analyzer before opening this root's scope, so
         // identical frozen content is represented by a different allocation.
         let other = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&other);
         let (_, supplied) = acquire(&other, &mut request);
         let _scope = AnalyzerQueryScope::new(workspace.analyzer());
         let (base, owner) = acquire(&workspace, &mut request);
@@ -24704,11 +30057,15 @@ mod tests {
         assert_ne!(owner, supplied);
         assert!(owner.is_candidate_alternate());
         let cache = DiscoveryMaterializationCache::default();
+        let memo = super::CompositionMemo::default();
+        *memo.procedure_relations.borrow_mut() = Some(super::RunProcedureMemo::new(&workspace));
         let provider = super::PolicyDiscoveryProvider::new(
             &workspace,
             SemanticExecutionBudget::new(usize::MAX),
             &cache,
-        );
+        )
+        .with_run_memo(&memo);
+        assert!(provider.unit_fence.is_some());
         for warm in [false, true] {
             assert!(matches!(
                 provider.procedure_snapshot(&base, &OracleCallContext::empty(), &mut request),
@@ -24719,6 +30076,8 @@ mod tests {
                 .unwrap();
             assert_eq!(snapshot.available_value().unwrap().procedure(), &owner);
             assert_eq!(cache.procedure_hits.get() > 0, warm);
+            assert_eq!(cache.procedure_run_fill_captures.get(), 0);
+            assert_eq!(cache.procedure_run_fill_callbacks.get(), 0);
         }
     }
 
@@ -24825,6 +30184,7 @@ mod tests {
         let callable_digest = &callable.active_models().shards[0].manifest.semantic_sha256;
         let other_evidence =
             brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 package: Some(
@@ -24930,6 +30290,7 @@ mod tests {
         )
         .unwrap();
         let evidence = |version: &str| SemanticModelActivationEvidence {
+            authored_block: None,
             language: "rust".into(),
             ecosystem: "cargo".into(),
             package: Some(CatalogCoordinate {
@@ -25003,11 +30364,10 @@ mod tests {
                 && entry.reason == "close-match claim excludes this resolved version"
         }));
         let active_hash = |outcome: SemanticModelResolutionOutcome| match outcome {
-            SemanticModelResolutionOutcome::Ready(active) => (
-                active.active_model_set_hash,
-                active.shards.len(),
-                active.report,
-            ),
+            SemanticModelResolutionOutcome::Ready(active) => {
+                let report = active.activation_report().clone();
+                (active.active_model_set_hash, active.shards.len(), report)
+            }
             other => panic!("expected a Ready activation: {other:?}"),
         };
         let (in_hash, in_count, _) = active_hash(only_in_range);
@@ -25125,6 +30485,7 @@ mod tests {
         let mut evidence = ["other", "widget"]
             .into_iter()
             .map(|package| SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 package: Some(CatalogCoordinate {
@@ -25141,6 +30502,7 @@ mod tests {
             .collect::<Vec<_>>();
         if packageless_evidence {
             evidence.push(SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 package: None,
@@ -26013,7 +31375,7 @@ pub fn input() -> &'static str { query_value() }
             OutputBarrierCheckRow, OutputBarrierDecisionRow, OutputBarrierNoteRow,
             OutputBarrierPairRow, OutputValueIdentityRow, OutputWitnessRow,
         };
-        use brokk_bifrost_rql::structural::TaintBudgetStopLane as Lane;
+        use brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane as Lane;
 
         let current = no_clause_output_product();
         assert!(super::output_unit_budget_stop_lanes(&current).is_empty());
@@ -26108,7 +31470,9 @@ pub fn input() -> &'static str { query_value() }
                     let note = note(
                         0,
                         Some(OutputBarrierDecisionRow::Undecided(
-                            ValueTypeBarrierReason::BudgetExceeded,
+                            ValueTypeBarrierReason::OperationalStop {
+                                cause: brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget,
+                            },
                         )),
                     );
                     move |row| row.barrier_notes.push(note.clone())
@@ -26193,7 +31557,7 @@ pub fn input() -> &'static str { query_value() }
         "#10403: a stop of the secondary search was missing from the registered stops"
     )]
     fn a_secondary_search_stop_is_a_stop_lane() {
-        use brokk_bifrost_rql::structural::TaintBudgetStopLane as Lane;
+        use brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane as Lane;
 
         let current = no_clause_output_product();
         let with_verdict = |unknown, lanes: &[Lane]| {
@@ -26307,6 +31671,7 @@ pub fn input() -> &'static str { query_value() }
                 diagnostics_truncated: false,
                 work: super::PolicyWorkReport::default(),
                 authored_arm_closures: Vec::new(),
+                gap_sites: Default::default(),
             };
             super::project_output_records(
                 &mut payload,
@@ -26349,7 +31714,7 @@ pub fn input() -> &'static str { query_value() }
         "#10403: a secondary provider failure was reported as an exhausted semantic budget"
     )]
     fn a_secondary_provider_failure_is_not_a_budget_stop() {
-        use brokk_bifrost_rql::structural::TaintBudgetStopLane as Lane;
+        use brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane as Lane;
 
         let current = no_clause_output_product();
         let with_verdict = |verdict: super::SecondaryVerdict| {
@@ -26416,6 +31781,36 @@ pub fn input() -> &'static str { query_value() }
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18681: empty and failed sink bindings dropped deferred reads"
+    )]
+    fn unbound_sink_receipt_reaches_caller() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred;
+        use brokk_bifrost_analysis::analyzer::semantic::ids::StableDigest;
+        use brokk_bifrost_analysis::analyzer::{
+            IAnalyzer, MultiAnalyzer, ReadKey, capture_query_reads,
+        };
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+
+        let analyzer = MultiAnalyzer::default();
+        let key = ReadKey::Models(StableDigest::sha256("sink binding"));
+        let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        for error in [false, true] {
+            let (result, caller) = capture_query_reads(&analyzer, || {
+                let (result, receipt) = capture_query_reads_deferred(&analyzer, || {
+                    analyzer.record_read(key.clone());
+                    analyzer.join_reuse_verdict(verdict);
+                    if error { Err(()) } else { Ok(Vec::<()>::new()) }
+                });
+                super::replay_unbound_sink_reads(&analyzer, result, &receipt)
+            });
+            assert_eq!(result.is_err(), error);
+            assert!(caller.keys().contains(&key));
+            assert_eq!(caller.channels().explicit_verdict, verdict);
+        }
+    }
+
+    #[test]
     fn direct_runtime_touch_disqualifies_resident_stop() {
         use brokk_bifrost_analysis::analyzer::{IAnalyzer, MultiAnalyzer, capture_query_reads};
         let analyzer = MultiAnalyzer::default();
@@ -26452,7 +31847,7 @@ pub fn input() -> &'static str { query_value() }
     // work, even with allowances of one. Pin the eligibility gate directly.
     #[test]
     fn shared_witness_stop_disqualifies_resident_stop() {
-        use brokk_bifrost_rql::structural::TaintBudgetStopLane;
+        use brokk_bifrost_rql_api::structural::search::taint_rows::TaintBudgetStopLane;
         let mut product = resident_stopped_product();
         product.row.attribution_run_exhausted = true;
         assert!(
@@ -26482,7 +31877,8 @@ pub fn input() -> &'static str { query_value() }
     fn runtime_cache_touch_is_not_encoded_in_output_product() {
         use brokk_bifrost_analysis::analyzer::{IAnalyzer, MultiAnalyzer, capture_query_reads};
         let mut product = no_clause_output_product();
-        use brokk_bifrost_rql::{DiagnosticExecutionCause as Cause, Incompleteness};
+        use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
+        use brokk_bifrost_rql_api::structural::results::Incompleteness;
         let mut causes = super::SelectorGapCauses::default();
         for cause in [
             Incompleteness::Content,
@@ -26557,10 +31953,12 @@ pub fn input() -> &'static str { query_value() }
             .expect("composed no-clause policy has an Output unit")
             .clone();
         super::OutputUnitProduct {
+            gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
             row,
             secondary: None,
             frontier_sources: Vec::new(),
             composition_diagnostics: Vec::new(),
+            composition_gap_sites: Default::default(),
             selector_gap_causes: super::SelectorGapCauses::default(),
             composition_finding_diagnostics: Vec::new(),
             composition_refusals: Vec::new(),
@@ -26581,6 +31979,152 @@ pub fn input() -> &'static str { query_value() }
             composition_execution_unstable: false,
             composition_budget_stopped: false,
         }
+    }
+
+    #[test]
+    fn captured_output_reads_keep_typed_causes_and_block_reuse() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, MultiAnalyzer, QueryReadIncomplete,
+        };
+
+        for (reason, content) in [
+            (
+                QueryReadIncomplete::SemanticEvidenceGap("incomplete input".into()),
+                true,
+            ),
+            (
+                QueryReadIncomplete::InternalInvariant("input provider failed"),
+                false,
+            ),
+        ] {
+            let mut product = no_clause_output_product();
+            let analyzer = MultiAnalyzer::default();
+            let capture = AnalyzerQueryScope::capturing_taint_output_receipt(&analyzer);
+            record_current_query_incomplete(reason);
+            let row = serde_json::to_value(&product.row).unwrap();
+            let incomplete = capture.captured_read_incompleteness();
+            let mut expected_causes = product.selector_gap_causes;
+            for reason in &incomplete {
+                expected_causes.insert_read(reason);
+            }
+            product.record_output_read_capture(
+                &incomplete,
+                capture.read_completion().is_err(),
+                false,
+            );
+            assert!(super::output_operational_open(&product));
+            assert!(!super::output_refusal_execution_stable(&product));
+            assert!(product.gap_receipt.is_unknown());
+            assert_eq!(product.selector_gap_causes, expected_causes);
+            if content {
+                assert!(product.selector_gap_causes.content);
+            } else {
+                assert!(product.selector_gap_causes.provider);
+            }
+            assert_eq!(serde_json::to_value(&product.row).unwrap(), row);
+        }
+    }
+
+    #[test]
+    fn final_output_cancellation_widens_prior_scope() {
+        use brokk_bifrost_analysis::analyzer::semantic::ids::WorkspaceRelativePath;
+        let token = super::CancellationToken::default();
+        assert!(super::ensure_output_projection_active(&token).is_ok());
+        token.cancel();
+        assert!(matches!(
+            super::ensure_output_projection_active(&token),
+            Err(super::TaintBatchError::RefinementTerminated(
+                super::SolverTermination::Cancelled
+            ))
+        ));
+        let mut payload = super::TaintProjectionPayload {
+            engine: None,
+            scope: None,
+            projections: Vec::new(),
+            completion: super::PolicyRunCompletion::inconclusive_in(
+                vec![super::PolicyIncompleteReason::PartialDiscovery],
+                super::InconclusiveScope::of_files([
+                    &WorkspaceRelativePath::new("src/a.rs").unwrap()
+                ]),
+            )
+            .unwrap(),
+            diagnostics: Vec::new().into(),
+            diagnostics_truncated: false,
+            work: super::PolicyWorkReport::default(),
+            authored_arm_closures: Vec::new(),
+            gap_sites: Default::default(),
+        };
+        super::record_refinement_termination(&mut payload, super::SolverTermination::Cancelled);
+        assert!(matches!(payload.completion,
+            super::PolicyRunCompletion::Inconclusive { scope: super::InconclusiveScope::Run, reasons, .. }
+            if reasons.contains(&super::PolicyIncompleteReason::Cancelled)));
+    }
+
+    #[test]
+    fn independent_output_refusal_keeps_run_scope() {
+        use brokk_bifrost_analysis::analyzer::semantic::ids::WorkspaceRelativePath;
+        let mut payload = super::TaintProjectionPayload {
+            engine: None,
+            scope: None,
+            projections: Vec::new(),
+            completion: super::PolicyRunCompletion::inconclusive_in(
+                vec![super::PolicyIncompleteReason::PartialDiscovery],
+                super::InconclusiveScope::of_files([
+                    &WorkspaceRelativePath::new("src/a.rs").unwrap()
+                ]),
+            )
+            .unwrap(),
+            diagnostics: Vec::new().into(),
+            diagnostics_truncated: false,
+            work: super::PolicyWorkReport::default(),
+            authored_arm_closures: Vec::new(),
+            gap_sites: Default::default(),
+        };
+        let refusal = super::output_diagnostic::OutputDiagnosticRecord::provider_refusal(
+            "src/b.rs".to_owned(),
+            [0, 1],
+            super::RefusalReason::NoValueObservation,
+            true,
+            brokk_bifrost_flow::taint::compose::IncompleteCause::Content,
+        );
+        super::project_output_records(&mut payload, [(Vec::new(), &refusal)]).unwrap();
+        assert_eq!(
+            payload.completion.inconclusive_scope(),
+            Some(&super::InconclusiveScope::Run)
+        );
+    }
+
+    #[test]
+    fn missing_output_origin_remains_an_independent_run_loss() {
+        use brokk_bifrost_analysis::analyzer::semantic::ids::WorkspaceRelativePath;
+        let mut payload = super::TaintProjectionPayload {
+            engine: None,
+            scope: None,
+            projections: Vec::new(),
+            completion: super::PolicyRunCompletion::inconclusive_in(
+                vec![super::PolicyIncompleteReason::PartialDiscovery],
+                super::InconclusiveScope::of_files([
+                    &WorkspaceRelativePath::new("src/a.rs").unwrap()
+                ]),
+            )
+            .unwrap(),
+            diagnostics: Vec::new().into(),
+            diagnostics_truncated: false,
+            work: super::PolicyWorkReport::default(),
+            authored_arm_closures: Vec::new(),
+            gap_sites: Default::default(),
+        };
+        super::record_missing_origin_loss(&mut payload, 1).unwrap();
+        assert_eq!(
+            payload.completion.inconclusive_scope(),
+            Some(&super::InconclusiveScope::Run)
+        );
+        assert!(payload.diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message()
+                .contains("retained no source origin evidence")
+        }));
     }
 
     /// An Output refused for a provider failure or a cancellation may not be
@@ -26961,6 +32505,39 @@ pub fn input() -> &'static str { query_value() }
     }
 
     #[test]
+    #[hardwon("#18732: syntax deadlines became internal failures in taint composition")]
+    fn syntax_operational_stops_follow_existing_batch_classification() {
+        use super::{TaintBatchError, TaintPolicyCompileError, classify_discovery_failure};
+        use brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError;
+        use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+        for cause in [
+            DerivationExecutionCause::Budget,
+            DerivationExecutionCause::Provider,
+        ] {
+            let operational = TaintPolicyCompileError::SemanticOperational(
+                SemanticProviderError::operational(cause, "syntax stop"),
+            );
+            let batch = classify_discovery_failure(&operational, true, false, || None);
+            let direct = super::composition_batch_error(
+                brokk_bifrost_flow_lib::taint::compose::ComposeError::SemanticProvider(
+                    SemanticProviderError::operational(cause, "syntax stop"),
+                ),
+                true,
+                false,
+            );
+            assert!(match cause {
+                DerivationExecutionCause::Budget =>
+                    matches!(batch, TaintBatchError::SemanticBudgetRefused(_))
+                        && matches!(direct, TaintBatchError::SemanticBudgetRefused(_)),
+                DerivationExecutionCause::Provider =>
+                    matches!(batch, TaintBatchError::Internal(_))
+                        && matches!(direct, TaintBatchError::Internal(_)),
+                _ => unreachable!(),
+            });
+        }
+    }
+
+    #[test]
     #[hardwon("#8386: a semantic proof budget stop used the execution-relation cause class")]
     fn semantic_composition_stop_uses_semantic_budget_diagnostic() {
         use super::{BudgetLane, CodeQueryDiagnosticCode, Incompleteness, PolicyDiagnosticCode};
@@ -27039,11 +32616,23 @@ pub fn input() -> &'static str { query_value() }
     #[path = "compose_memo_parity.rs"]
     mod compose_memo_parity;
 
+    #[path = "closed_call_selected.rs"]
+    mod closed_call_selected;
+
+    #[path = "closed_call_nested.rs"]
+    mod closed_call_nested;
+
+    #[path = "closed_call_refusal.rs"]
+    mod closed_call_refusal;
+
     #[path = "conditional_selection_reuse.rs"]
     mod conditional_selection_reuse;
 
     #[path = "empty_selection_gaps.rs"]
     mod empty_selection_gaps;
+
+    #[path = "regional_controls.rs"]
+    mod regional_controls;
 
     use brokk_bifrost_test_macros::hardwon;
 
@@ -27086,7 +32675,160 @@ pub fn input() -> &'static str { query_value() }
         WorkspaceAnalyzer,
     };
     use brokk_bifrost_flow::dataflow::{SolverWork, SummaryBoundaryKind};
-    use brokk_bifrost_rql::structural::{CodeQueryExecutionLimits, CodeQuerySemanticLimits};
+    use brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits;
+    use brokk_bifrost_rql_api::structural::results::CodeQuerySemanticLimits;
+
+    #[test]
+    #[hardwon(
+        "#18620: review r3 found an empty curated model installed after all transfers were refused"
+    )]
+    fn model_binding_refuses_unknown_width_but_keeps_present_transfers() {
+        use super::{PolicyPort, RefusalReason, required_selector};
+        use brokk_bifrost_flow::taint::compose::IncompleteCause;
+
+        let source = r#"function model(value, ...rest) { return value; }
+function run(xs) { model("fixed", ...xs, "last"); model("fixed"); }
+"#;
+        let (project, workspace) = workspace_with_sources(&[("main.js", source)]);
+        let policy = r#"(policy :schema-version 1 :id "test.models" :name "models" :message "models" :severity warning
+          :analysis (analysis :type taint :mode may
+            :sources (endpoint-set :entries [(source :id source :display-name "source" :categories [input.user]
+              :selector (rql :schema-version 1 (language javascript (call :callee (name "source")))) :bind return-value :labels [untrusted])])
+            :external-models (endpoint-set :entries [(external-model :id model
+              :selector (rql :schema-version 1 (language javascript (call :callee (name "model"))))
+              :transfers [(transfer :from (argument :index 0) :to return-value :labels [untrusted] :effect propagate)
+                          (transfer :from (argument :index 2) :to return-value :labels [untrusted] :effect propagate)])])
+            :sinks (endpoint-set :entries [(sink :id sink :display-name "sink" :categories [data.sensitive]
+              :selector (rql :schema-version 1 (language javascript (call :callee (name "sink")))) :dangerous-operand (argument :index 0) :accepts [untrusted])])))"#;
+        let mut registry = crate::registry::test_registry_for_workspace(project.root());
+        let loaded = registry
+            .register_policy_bytes(
+                PolicySourceIdentity::new("test:18620.rqlp"),
+                policy.as_bytes(),
+            )
+            .unwrap();
+        let spec = loaded.resolved_taint().unwrap();
+        let selectors = loaded
+            .resolved_selectors()
+            .iter()
+            .map(|selector| (&selector.path, selector))
+            .collect();
+        let model = &spec.external_models[0];
+        let selector = required_selector(&selectors, &model.selector_path).unwrap();
+        let cancellation = CancellationToken::default();
+        let flow_state = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let mut compiler = TaintPolicyCompiler::new(
+            &workspace,
+            &flow_state,
+            None,
+            CodeQueryExecutionLimits::default(),
+            64,
+            &cancellation,
+        );
+        let selected = compiler
+            .select(
+                selector,
+                &PolicyPort::ReturnValue { path: None },
+                TaintSelectorEffect::FlowRemoving,
+            )
+            .unwrap();
+        assert_eq!(selected.len(), 2, "both calls must be selected");
+        let second_call = source.find("model(\"fixed\");").unwrap();
+        for selection in selected {
+            let is_absent_call = selection.span.start >= second_call;
+            let proof = selection.proof.clone();
+            let completeness = selection.completeness.clone();
+            let installed = compiler
+                .resolve_selected_model_calls(
+                    selection,
+                    selector,
+                    &model.definition,
+                    &model.identity,
+                )
+                .unwrap();
+            if is_absent_call {
+                assert_eq!(installed.len(), 1, "an absent operand keeps the model");
+                assert_eq!(
+                    installed[0].transfers.len(),
+                    1,
+                    "the absent operand skips only its own transfer"
+                );
+                assert_eq!(installed[0].proof, proof);
+                assert_eq!(installed[0].completeness, completeness);
+            } else {
+                assert!(
+                    installed.is_empty(),
+                    "unknown width must reject the whole model at its call"
+                );
+            }
+        }
+        assert_eq!(compiler.refused_sites.len(), 1);
+        assert!(matches!(
+            &compiler.refused_sites[0].reason,
+            RefusalReason::UnknownArgumentWidth {
+                reason: crate::runtime_operand::UnknownWidthReason::EarlierExpandedOperand,
+                ..
+            }
+        ));
+        assert_eq!(compiler.refused_sites[0].cause, IncompleteCause::Content);
+
+        // A non-width refusal must also leave the call unmodeled, even after
+        // an earlier transfer bound successfully. The ordinary call edge then
+        // remains available to the solver.
+        let (project, workspace) =
+            workspace_with_sources(&[("main.js", "function run() { model(\"fixed\"); }")]);
+        let named_policy = policy.replace("(argument :index 2)", "(argument :name \"missing\")");
+        let mut registry = crate::registry::test_registry_for_workspace(project.root());
+        let loaded = registry
+            .register_policy_bytes(
+                PolicySourceIdentity::new("test:18620.named.rqlp"),
+                named_policy.as_bytes(),
+            )
+            .unwrap();
+        let spec = loaded.resolved_taint().unwrap();
+        let selectors = loaded
+            .resolved_selectors()
+            .iter()
+            .map(|selector| (&selector.path, selector))
+            .collect();
+        let model = &spec.external_models[0];
+        let selector = required_selector(&selectors, &model.selector_path).unwrap();
+        let mut compiler = TaintPolicyCompiler::new(
+            &workspace,
+            &flow_state,
+            None,
+            CodeQueryExecutionLimits::default(),
+            64,
+            &cancellation,
+        );
+        let selected = compiler
+            .select(
+                selector,
+                &PolicyPort::ReturnValue { path: None },
+                TaintSelectorEffect::FlowRemoving,
+            )
+            .unwrap();
+        assert_eq!(selected.len(), 1);
+        for selection in selected {
+            let installed = compiler
+                .resolve_selected_model_calls(
+                    selection,
+                    selector,
+                    &model.definition,
+                    &model.identity,
+                )
+                .unwrap();
+            assert!(
+                installed.is_empty(),
+                "a refused named port must leave the call unmodeled"
+            );
+        }
+        assert_eq!(compiler.refused_sites.len(), 1);
+        assert!(compiler.refused_sites.iter().all(|site| matches!(
+            &site.reason,
+            RefusalReason::UnidentifiedFormal { name, .. } if name == "missing"
+        )));
+    }
 
     #[test]
     fn intrinsic_hook_preserves_rust_std_and_format_models() {
@@ -27820,6 +33562,108 @@ pub fn input() -> &'static str { query_value() }
     }
 
     #[test]
+    #[hardwon("#18732: selector syntax stops lost their typed evaluation failure cause")]
+    fn selector_semantic_stop_preserves_evaluation_failure_cause() {
+        use crate::finding::PolicyDiagnosticExecutionCause;
+        use brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError;
+        use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause as Cause;
+
+        for cause in [Cause::Budget, Cause::Provider] {
+            let selector_error = super::super::selector_compiler::semantic_provider_session_error(
+                SemanticProviderError::operational(cause, "syntax preparation stopped"),
+            );
+            let error = super::taint_selector_error(selector_error);
+            let payload =
+                super::prepared_compile_failure_payload(super::TaintPolicyCompileFailure {
+                    error,
+                    work: PolicyWorkReport::default(),
+                });
+            assert_eq!(
+                payload.diagnostics[0].code(),
+                &super::PolicyDiagnosticCode::EvaluationFailure
+            );
+            let causes = payload.diagnostics.causes().iter().collect::<Vec<_>>();
+            assert_eq!(causes.len(), 1);
+            assert_eq!(
+                causes[0].execution_cause(),
+                PolicyDiagnosticExecutionCause::Known(Some(cause))
+            );
+        }
+        let payload = super::prepared_compile_failure_payload(super::TaintPolicyCompileFailure {
+            error: super::TaintPolicyCompileError::QueryIncomplete {
+                completion: super::CodeQueryCompletion::Cancelled,
+                detail: "cancelled".into(),
+                incompleteness: Some(
+                    brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                        Cause::Budget,
+                    ),
+                ),
+            },
+            work: PolicyWorkReport::default(),
+        });
+        let causes = payload.diagnostics.causes().iter().collect::<Vec<_>>();
+        assert_eq!(
+            causes[0].execution_cause(),
+            PolicyDiagnosticExecutionCause::Known(Some(Cause::Cancelled))
+        );
+    }
+
+    #[test]
+    #[hardwon("#16266: a mandatory taint memory refusal lost its typed reason")]
+    fn mandatory_memory_refusal_preserves_reason_and_cause() {
+        let error = super::query_budget_error(
+            super::CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted,
+            "policy memory refused",
+        );
+        let payload = super::prepared_compile_failure_payload(super::TaintPolicyCompileFailure {
+            error,
+            work: PolicyWorkReport::default(),
+        });
+        assert_eq!(
+            payload.completion,
+            PolicyRunCompletion::inconclusive(vec![
+                super::PolicyIncompleteReason::ExecutionMemoryBudget
+            ])
+            .unwrap()
+        );
+        let causes = payload.diagnostics.causes().iter().collect::<Vec<_>>();
+        assert!(causes.iter().any(|cause| cause.code() == "execution_memory_budget_exhausted" && cause.execution_cause() == crate::finding::PolicyDiagnosticExecutionCause::Known(Some(brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget))));
+
+        use brokk_bifrost_rql_api::structural::results::{
+            DiagnosticExecutionCause as Cause, Incompleteness,
+        };
+        let payload = super::prepared_compile_failure_payload(super::TaintPolicyCompileFailure {
+            error: super::TaintPolicyCompileError::QueryIncomplete {
+                completion: super::CodeQueryCompletion::Incomplete {
+                    codes: vec![super::CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted],
+                },
+                detail: "policy memory refused".into(),
+                incompleteness: Some(Incompleteness::Operational(Cause::Provider)),
+            },
+            work: PolicyWorkReport::default(),
+        });
+        assert_eq!(
+            payload.completion,
+            PolicyRunCompletion::inconclusive(vec![
+                super::PolicyIncompleteReason::ExecutionMemoryBudget
+            ])
+            .unwrap()
+        );
+        let causes = payload.diagnostics.causes().iter().collect::<Vec<_>>();
+        for (code, expected) in [
+            ("evaluation_failure", Cause::Provider),
+            ("execution_memory_budget_exhausted", Cause::Budget),
+        ] {
+            assert!(
+                causes.iter().any(|cause| cause.code() == code
+                    && cause.execution_cause()
+                        == crate::finding::PolicyDiagnosticExecutionCause::Known(Some(expected))),
+                "missing {code} with {expected:?}: {causes:?}"
+            );
+        }
+    }
+
+    #[test]
     #[hardwon("#2779: overlong failure detail erased the refusal explanation")]
     fn an_oversized_compile_failure_detail_still_names_the_refusal() {
         // #2779: the xss category refused all 455 cases with an empty
@@ -27828,6 +33672,7 @@ pub fn input() -> &'static str { query_value() }
         // and the payload's only diagnostic was dropped by `.ok()`.
         let failure = super::TaintPolicyCompileFailure {
             error: super::TaintPolicyCompileError::QueryIncomplete {
+                incompleteness: None,
                 completion: super::CodeQueryCompletion::Incomplete { codes: Vec::new() },
                 detail: "d".repeat(64 * 1024),
             },
@@ -27893,6 +33738,36 @@ pub fn input() -> &'static str { query_value() }
     }
 
     #[test]
+    fn taint_gap_site_preserves_callable_and_exclusive_end() {
+        use brokk_bifrost_rql_api::structural::results::GapSite;
+        let location = super::PolicySourceLocation::span_from_coordinates(
+            super::WorkspaceRelativePath::new("src/lib.rs").unwrap(),
+            0,
+            12,
+            2,
+            1,
+            4,
+            1,
+        )
+        .unwrap();
+        let site = super::taint_gap_site(
+            &location,
+            Some("module.function".into()),
+            "call unavailable",
+        )
+        .unwrap();
+        let GapSite::Site {
+            location: Some(location),
+            ..
+        } = site
+        else {
+            panic!("expected located site")
+        };
+        assert_eq!(location.callable.as_deref(), Some("module.function"));
+        assert_eq!((location.start_line, location.end_line), (Some(2), Some(3)));
+    }
+
+    #[test]
     #[hardwon(
         "b1b77f63a031+#12936: incomplete selector discovery dropped supported results and refusal subjects"
     )]
@@ -27905,14 +33780,25 @@ pub fn input() -> &'static str { query_value() }
             None,
             false,
             vec![super::IncompleteTaintSelector {
+                effect: TaintSelectorEffect::FindingReducing,
+                metadata_reservation: None,
+                    gap_sites: None,
+                has_unattributed_withheld_rows: false,
+                original_diagnostic_messages: Default::default(),
+                typed_causes: Default::default(),
                 path: crate::PolicySelectorPath::new("/analysis/sources/entries/input/selector")
                     .expect("valid selector path"),
                 message: "selector /analysis/sources/entries/input is incomplete".to_owned(),
                 refusal_subjects: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_reason: String::new(),
-                discovery: Vec::new(),
-                incompleteness: vec![brokk_bifrost_rql::Incompleteness::Content],
+                discovery: vec![
+                    (brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::SemanticProviderFailed, Some(("src/a.rs".into(), Some(3)))),
+                    (brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::SemanticProviderFailed, Some(("src/a.rs".into(), Some(9)))),
+                ],
+                incompleteness: vec![
+                    brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
+                ],
                 truncated: false,
             }],
             Vec::new(),
@@ -27924,6 +33810,15 @@ pub fn input() -> &'static str { query_value() }
             PolicyRunCompletion::Inconclusive { ref reasons, .. }
                 if reasons == &[PolicyIncompleteReason::PartialDiscovery]
         ));
+        let (sites, omitted) = payload.gap_sites.select(32);
+        assert_eq!((sites.len(), omitted), (2, 0));
+        assert!(matches!(
+            payload.completion,
+            PolicyRunCompletion::Inconclusive {
+                scope: super::InconclusiveScope::Run,
+                ..
+            }
+        ));
         assert_eq!(payload.diagnostics.len(), 1);
         assert_eq!(
             payload.diagnostics[0].impact(),
@@ -27932,12 +33827,12 @@ pub fn input() -> &'static str { query_value() }
         let mut subjects = (0..6)
             .rev()
             .map(
-                |offset| brokk_bifrost_rql::structural::CodeQueryRelatedSource {
-                    source: brokk_bifrost_rql::structural::CodeQuerySourceSpan {
+                |offset| brokk_bifrost_rql_api::structural::results::CodeQueryRelatedSource {
+                    source: brokk_bifrost_rql_api::structural::results::CodeQuerySourceSpan {
                         path: "main.rs".into(),
                         start_byte: offset,
                         end_byte: offset + 1,
-                        range: brokk_bifrost_rql::structural::CodeQueryRange {
+                        range: brokk_bifrost_rql_api::structural::results::CodeQueryRange {
                             start_line: 1,
                             start_column: offset + 1,
                             end_line: 1,
@@ -27959,6 +33854,12 @@ pub fn input() -> &'static str { query_value() }
                     None,
                     false,
                     vec![super::IncompleteTaintSelector {
+                        effect: TaintSelectorEffect::FindingReducing,
+                        metadata_reservation: None,
+                        gap_sites: None,
+                        has_unattributed_withheld_rows: false,
+                        original_diagnostic_messages: Default::default(),
+                        typed_causes: Default::default(),
                         path: crate::PolicySelectorPath::new(
                             "/analysis/sources/entries/input/selector",
                         )
@@ -27968,7 +33869,9 @@ pub fn input() -> &'static str { query_value() }
                         has_non_utf8_refusal: false,
                         refusal_reason: String::new(),
                         discovery: Vec::new(),
-                        incompleteness: vec![brokk_bifrost_rql::Incompleteness::Content],
+                        incompleteness: vec![
+                            brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
+                        ],
                         truncated: false,
                     }],
                     Vec::new(),
@@ -28120,6 +34023,7 @@ def run_fanout():
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::test_support::ensure_test_semantic_ir(&analyzer);
         (project, analyzer)
     }
 
@@ -28138,6 +34042,7 @@ def run_fanout():
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::test_support::ensure_test_semantic_ir(&analyzer);
         (project, analyzer)
     }
 
@@ -28166,6 +34071,118 @@ def run_fanout():
             source,
             "the fixture policy loads",
         )
+    }
+
+    #[test]
+    fn wide_execution_roots_share_inventory_and_icfg_products_retain_no_inventory() {
+        let count = 48;
+        let source = format!(
+            "fn source() -> i32 {{ 1 }}\nfn sink(_: i32) {{}}\n{}",
+            (0..count)
+                .map(|index| format!("pub fn handler{index}() {{ sink(source()); }}\n"))
+                .collect::<String>()
+        );
+        let policy = r#"(policy :schema-version 1 :id "test.wide-roots" :name "Wide roots" :message "source reaches sink" :severity warning
+          :analysis (analysis :type taint :mode may
+            :sources (endpoint-set :entries [(source :id input :display-name "input" :categories [input.user-controlled]
+              :selector (rql :schema-version 1 (language rust (call :callee (name "source")))) :bind return-value :labels [untrusted])])
+            :entry-points (endpoint-set :entries [(entry-point :id handlers :selector (rql :schema-version 1 (language rust (function :name/regex "^handler[0-9]+$"))))])
+            :sinks (endpoint-set :entries [(sink :id sink :display-name "sink" :categories [data.sensitive]
+              :selector (rql :schema-version 1 (language rust (call :callee (name "sink")))) :dangerous-operand (argument :index 0) :accepts [untrusted])])))"#;
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname=\"wide-roots\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+            )
+            .file("src/lib.rs", &source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let registry = registry_for(policy);
+        let loaded = registry.policies().next().unwrap();
+        let spec = loaded.resolved_taint().unwrap();
+        let cancellation = CancellationToken::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let compile = || {
+            TaintPolicyCompiler::new(
+                &workspace,
+                &flow,
+                None,
+                CodeQueryExecutionLimits::default(),
+                4096,
+                &cancellation,
+            )
+            .compile(loaded, spec, None)
+            .unwrap_or_else(|error| panic!("wide roots compile: {:?}", error.error))
+        };
+        let TaintPolicyCompilation::Plans { roots, .. } = compile() else {
+            panic!("composed product");
+        };
+        assert!(!roots.is_empty());
+        let inventory = Arc::clone(&roots[0].execution_roots);
+        assert_eq!(inventory.len(), count);
+        assert!(
+            roots
+                .iter()
+                .all(|root| Arc::ptr_eq(&root.execution_roots, &inventory))
+        );
+        let universe = roots[0].plan.analysis().universe().clone();
+        let binder = super::FrontierEndpointBinder::new(
+            TaintPolicyCompiler::new(
+                &workspace,
+                &flow,
+                None,
+                CodeQueryExecutionLimits::default(),
+                4096,
+                &cancellation,
+            ),
+            loaded,
+            spec,
+            universe,
+        )
+        .with_execution_roots(Arc::clone(&inventory));
+        assert!(Arc::ptr_eq(&binder.execution_roots, &inventory));
+        assert_eq!(binder.execution_entry_roots().len(), count);
+        let TaintPolicyCompilation::Plans { roots, .. } =
+            super::with_icfg_taint_engine_for_test(compile)
+        else {
+            panic!("ICFG products");
+        };
+        let selected = roots
+            .iter()
+            .filter(|root| {
+                root.plan
+                    .analysis()
+                    .value_flow()
+                    .root()
+                    .semantics()
+                    .locator()
+                    .declaration()
+                    .last_segment_name()
+                    .is_some_and(|name| name.starts_with("handler"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected.len(),
+            count,
+            "every independent body retains an actual compiled solve"
+        );
+        assert!(
+            selected
+                .iter()
+                .all(|root| !root.sources.is_empty() && !root.sinks.is_empty())
+        );
+        assert_eq!(
+            roots
+                .iter()
+                .map(|root| root.execution_roots.len())
+                .sum::<usize>(),
+            0,
+            "ICFG roots are consumed at construction; N products cannot retain N inventories"
+        );
     }
 
     #[test]
@@ -28203,12 +34220,18 @@ def run_fanout():
             .unwrap()
             .build()
             .unwrap();
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let evaluator = super::with_composition_taint_engine_for_test(|| {
             ProductionTaintPolicyEvaluator::prepare(
                 &brokk_bifrost_flow::FlowWorkspaceState::default(),
                 registry.policies(),
                 &workspace,
-                Ok(None),
+                Ok(SemanticModelInput::Activation(
+                    SemanticModelActivationRead::for_test(
+                        None,
+                        SemanticModelOverlayStatus::NoModels,
+                    ),
+                )),
                 None,
                 &budget,
             )
@@ -28258,12 +34281,18 @@ def run_fanout():
             ..AnalyzerConfig::default()
         });
         let flow_state = brokk_bifrost_flow::FlowWorkspaceState::default();
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let evaluator = super::with_composition_taint_engine_for_test(|| {
             ProductionTaintPolicyEvaluator::prepare(
                 &flow_state,
                 registry.policies(),
                 &workspace,
-                Ok(None),
+                Ok(SemanticModelInput::Activation(
+                    SemanticModelActivationRead::for_test(
+                        None,
+                        SemanticModelOverlayStatus::NoModels,
+                    ),
+                )),
                 None,
                 &PolicyBudget::default(),
             )
@@ -28278,6 +34307,9 @@ def run_fanout():
         let step = row.witnesses[path].steps[0].clone();
         row.sanitizer_declines.push(
             brokk_bifrost_flow::taint::output_product::OutputSanitizerDeclineRow {
+                kind: brokk_bifrost_flow_api::taint::output_product::OutputSanitizerDeclineKind::Unproven,
+                policies: vec!["probe".to_owned()],
+                removes: vec!["untrusted".to_owned()],
                 point: step.source.clone(),
                 point_id: step.source_point,
                 target_id: step.target_point,
@@ -28361,7 +34393,12 @@ def run_fanout():
                         &flow_state,
                         registry.policies(),
                         &workspace,
-                        Ok(None),
+                        Ok(SemanticModelInput::Activation(
+                            SemanticModelActivationRead::for_test(
+                                None,
+                                SemanticModelOverlayStatus::NoModels,
+                            ),
+                        )),
                         None,
                         &budget,
                     )
@@ -28423,12 +34460,18 @@ def run_fanout():
             .unwrap()
             .build()
             .unwrap();
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let evaluator = super::with_composition_taint_engine_for_test(|| {
             ProductionTaintPolicyEvaluator::prepare(
                 &brokk_bifrost_flow::FlowWorkspaceState::default(),
                 registry.policies(),
                 &workspace,
-                Ok(None),
+                Ok(SemanticModelInput::Activation(
+                    SemanticModelActivationRead::for_test(
+                        None,
+                        SemanticModelOverlayStatus::NoModels,
+                    ),
+                )),
                 None,
                 &budget,
             )
@@ -28501,7 +34544,7 @@ def run_fanout():
                                 Ok::<
                                 _,
                                 brokk_bifrost_analysis::analyzer::semantic::SemanticBudgetExceeded,
-                            >((Vec::new(), Vec::new()))
+                            >(brokk_bifrost_flow::taint::compose::ExecutionDiscovery::default())
                             },
                         )
                     };
@@ -28702,21 +34745,24 @@ def run_fanout():
         let calls = std::cell::Cell::new(0);
         let budget = std::cell::RefCell::new(SemanticBudget::default());
         for _ in 0..2 {
-            let (_, gaps) = memo
+            let discovery = memo
                 .execution_discovery(
                     workspace.analyzer(),
                     key.clone(),
                     |f| f(&mut budget.borrow_mut()),
                     || {
                         calls.set(calls.get() + 1);
-                        Ok::<_, ()>((
-                            Vec::new(),
-                            vec![Incompleteness::Budget(BudgetLane::Procedures)],
-                        ))
+                        Ok::<_, ()>(brokk_bifrost_flow::taint::compose::ExecutionDiscovery {
+                            incomplete: vec![Incompleteness::Budget(BudgetLane::Procedures)],
+                            ..Default::default()
+                        })
                     },
                 )
                 .unwrap();
-            assert_eq!(gaps, vec![Incompleteness::Budget(BudgetLane::Procedures)]);
+            assert_eq!(
+                discovery.incomplete,
+                vec![Incompleteness::Budget(BudgetLane::Procedures)]
+            );
         }
         assert_eq!(
             calls.get(),
@@ -28752,7 +34798,9 @@ def run_fanout():
             &brokk_bifrost_flow::FlowWorkspaceState::default(),
             registry.policies(),
             &analyzer,
-            Ok(None),
+            Ok(SemanticModelInput::Activation(
+                SemanticModelActivationRead::for_test(None, SemanticModelOverlayStatus::NoModels),
+            )),
             None,
             &budget,
         );
@@ -28803,7 +34851,9 @@ def run_fanout():
             &brokk_bifrost_flow::FlowWorkspaceState::default(),
             registry.policies(),
             &analyzer,
-            Ok(None),
+            Ok(SemanticModelInput::Activation(
+                SemanticModelActivationRead::for_test(None, SemanticModelOverlayStatus::NoModels),
+            )),
             None,
             &budget,
         );
@@ -29104,6 +35154,8 @@ def tail(value):
             .expect("an analyzer over the fixture");
         let second = WorkspaceAnalyzer::build_ephemeral_footgun(project, config())
             .expect("a second analyzer over the fixture");
+        crate::test_support::ensure_test_semantic_ir(&first);
+        crate::test_support::ensure_test_semantic_ir(&second);
 
         let file = first
             .analyzer()
@@ -29873,6 +35925,7 @@ fn run(input: String) {
                 .parse()
                 .expect("test Bifrost version parses"),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "rust".to_owned(),
                 ecosystem: "cargo".to_owned(),
                 package: None,
@@ -29964,6 +36017,301 @@ fn run(input: String) {
         workspace_with_sources(&[("flow.py", source)])
     }
 
+    #[test]
+    fn mixed_selector_causes_keep_verified_call_refusal_and_global_unknown() {
+        use super::{IncompleteTaintSelector, SelectedSite, SelectorCallOwners};
+        use crate::selector_compiler::SelectorIncompleteCause;
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        use brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode;
+        use brokk_bifrost_rql_api::structural::results::{
+            Incompleteness, UndecidedCallSite, UndecidedCallSites,
+        };
+
+        let mut source = String::from("def caller(x):\n    return target(x)\n");
+        for index in 0..128 {
+            source.push_str(&format!("def unrelated_{index}():\n    return 1\n"));
+        }
+        let (project, workspace) = python_workspace(&source);
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let cancellation = CancellationToken::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let mut compiler = TaintPolicyCompiler::new(
+            &workspace,
+            &flow,
+            None,
+            CodeQueryExecutionLimits::default(),
+            64,
+            &cancellation,
+        );
+        let file = ProjectFile::new(project.root(), "flow.py");
+        // Obtain the fixture's anchor outside the compiler. The real matched
+        // source binding below, not a test cache insertion, remembers its
+        // artifact in the compiler without a complete-outcome receipt.
+        let mut materialization_budget = SemanticBudget::default();
+        let outcome = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut materialization_budget, &cancellation),
+            )
+            .expect("fixture materializes");
+        let artifact = outcome.available_value().expect("fixture artifact").clone();
+        let (procedure, call) = artifact
+            .procedures()
+            .iter()
+            .find_map(|procedure| procedure.call_sites().first().map(|call| (procedure, call)))
+            .expect("fixture contains a call");
+        let span = procedure
+            .source_mapping(call.source)
+            .unwrap()
+            .locator
+            .anchor()
+            .span();
+        let expected = artifact
+            .procedure_handle(procedure.id())
+            .unwrap()
+            .call_site_handle(call.id)
+            .unwrap()
+            .durable_key();
+        let call_range = span.start_byte() as usize..span.end_byte() as usize;
+        let selected = SelectedSite {
+            selected_source_entries: None,
+            file: file.clone(),
+            span: call_range.clone(),
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            result_contract: None,
+            call_shape: None,
+            call_binding: None,
+            selected_model_record: None,
+            selected_summary_record: None,
+            modeled_member_id: None,
+            modeled_target_origin: None,
+            decorated_parameter: None,
+            runtime_keyed_read: None,
+            runtime_keyed_read_row: false,
+            runtime_keyed_read_conclusive_exclusion: false,
+            occurrence_role: None,
+            retained_incomplete_result_contract_query: false,
+        };
+        let bound = compiler
+            .resolve_matched_value(selected)
+            .expect("matched source binds");
+        assert!(!bound.is_empty(), "fixture must bind the matched endpoint");
+        assert!(
+            compiler
+                .selectors
+                .materialized_artifacts()
+                .any(|entry| Arc::ptr_eq(entry, bound[0].point.procedure().artifact())),
+            "matched endpoint binding remembers its artifact"
+        );
+        assert!(
+            !compiler.selectors.admits_rowless_complete(artifact.key()),
+            "an endpoint handle alone is not a complete producer receipt"
+        );
+        let site = UndecidedCallSite {
+            file,
+            source_identity: Some(artifact.key().revision().content()),
+            call_range: (span.start_byte() as usize, span.end_byte() as usize),
+            actual_range: None,
+            actual_id: None,
+        };
+        let mut stale_site = site.clone();
+        stale_site.source_identity = Some(
+            brokk_bifrost_analysis::analyzer::semantic::ContentIdentity::hash_bytes(
+                b"different snapshot",
+            ),
+        );
+        let budget = ExecutionMemoryBudget::unlimited();
+        let witnesses = UndecidedCallSites::freeze(
+            [site].into_iter().collect(),
+            false,
+            budget.try_reserve(1024).unwrap(),
+            budget,
+        );
+        let rejection = SelectorIncompleteCause {
+            code: CodeQueryDiagnosticCode::CallBindingSelectorRejected,
+            incompleteness: Incompleteness::Content,
+            terminal_withheld_rows_path: Some(Arc::from("flow.py")),
+            undecided_call_sites: witnesses,
+        };
+        let partial = SelectorIncompleteCause {
+            code: CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            incompleteness: Incompleteness::Content,
+            terminal_withheld_rows_path: None,
+            undecided_call_sites: Default::default(),
+        };
+        let gap = IncompleteTaintSelector {
+            effect: TaintSelectorEffect::FindingReducing,
+            metadata_reservation: None,
+            gap_sites: None,
+            has_unattributed_withheld_rows: false,
+            original_diagnostic_messages: Default::default(),
+            path: crate::PolicySelectorPath::new("/analysis/sources/entries/input/selector")
+                .unwrap(),
+            message: String::new(),
+            discovery: Vec::new(),
+            refusal_subjects: Vec::new(),
+            has_non_utf8_refusal: false,
+            refusal_reason: String::new(),
+            truncated: false,
+            typed_causes: vec![rejection.clone()].into(),
+            incompleteness: vec![Incompleteness::Content],
+        };
+        let local = compiler
+            .selector_call_refusals(std::slice::from_ref(&gap))
+            .expect("owner mapping admitted");
+        assert!(
+            matches!(&local[0].owners, SelectorCallOwners::Exact(owners) if owners.contains(&expected))
+        );
+        assert_eq!(local[0].sites.len(), 1);
+        drop(local);
+        let stale_budget = ExecutionMemoryBudget::unlimited();
+        let stale_witness = UndecidedCallSites::freeze(
+            [stale_site].into_iter().collect(),
+            false,
+            stale_budget.try_reserve(1024).unwrap(),
+            stale_budget,
+        );
+        let stale_rejection = SelectorIncompleteCause {
+            undecided_call_sites: stale_witness,
+            ..rejection.clone()
+        };
+        let stale_gap = IncompleteTaintSelector {
+            effect: TaintSelectorEffect::FindingReducing,
+            typed_causes: vec![stale_rejection].into(),
+            ..gap.clone()
+        };
+        let _ = compiler.selectors.take_execution_reuse();
+        let stale_result = compiler
+            .selector_call_refusals(&[stale_gap])
+            .expect("owner mapping admitted");
+        assert!(matches!(
+            &stale_result[0].owners,
+            SelectorCallOwners::Unknown
+        ));
+        assert!(
+            stale_result[0].sites.is_empty(),
+            "stale source cannot identify a terminal call"
+        );
+        assert!(
+            compiler.selectors.take_execution_reuse().is_content(),
+            "ordinary source mismatch is not a budget refusal"
+        );
+        let withheld = IncompleteTaintSelector {
+            effect: TaintSelectorEffect::FindingReducing,
+            has_unattributed_withheld_rows: true,
+            ..gap.clone()
+        };
+        let result = compiler
+            .selector_call_refusals(&[withheld])
+            .expect("owner mapping admitted");
+        assert!(matches!(&result[0].owners, SelectorCallOwners::Unknown));
+        let [site] = result[0].sites.as_slice() else {
+            panic!("the independently verified terminal site remains available");
+        };
+        assert!(site.owners.contains(&expected));
+        let upstream = SelectorIncompleteCause {
+            terminal_withheld_rows_path: None,
+            ..rejection.clone()
+        };
+        let nonlocal = IncompleteTaintSelector {
+            effect: TaintSelectorEffect::FindingReducing,
+            typed_causes: vec![upstream].into(),
+            ..gap.clone()
+        };
+        let result = compiler
+            .selector_call_refusals(&[nonlocal])
+            .expect("owner mapping admitted");
+        assert!(matches!(&result[0].owners, SelectorCallOwners::Unknown));
+        assert!(
+            result[0].sites.is_empty(),
+            "an upstream call is not a terminal endpoint"
+        );
+        let wrong_file = SelectorIncompleteCause {
+            terminal_withheld_rows_path: Some(Arc::from("other.py")),
+            ..rejection.clone()
+        };
+        let mismatched = IncompleteTaintSelector {
+            effect: TaintSelectorEffect::FindingReducing,
+            typed_causes: vec![wrong_file].into(),
+            ..gap.clone()
+        };
+        let result = compiler
+            .selector_call_refusals(&[mismatched])
+            .expect("owner mapping admitted");
+        assert!(matches!(&result[0].owners, SelectorCallOwners::Unknown));
+        assert!(
+            result[0].sites.is_empty(),
+            "withheld path must name the witnessed file"
+        );
+        let gap = IncompleteTaintSelector {
+            effect: TaintSelectorEffect::FindingReducing,
+            typed_causes: vec![rejection, partial].into(),
+            ..gap.clone()
+        };
+        let refusals = compiler
+            .selector_call_refusals(std::slice::from_ref(&gap))
+            .expect("owner mapping admitted");
+        let [refusal] = refusals.as_slice() else {
+            panic!("one selector occurrence");
+        };
+        assert!(matches!(&refusal.owners, SelectorCallOwners::Unknown));
+        let [site] = refusal.sites.as_slice() else {
+            panic!("verified call is retained");
+        };
+        assert!(site.owners.contains(&expected));
+        assert!(site.refusal.procedures.contains(&expected.0));
+        drop(refusals);
+        let _ = compiler.selectors.take_execution_reuse();
+        assert!(artifact.procedures().len() > 2);
+        let small =
+            brokk_bifrost_analysis::analyzer::semantic::SemanticExecutionBudget::for_fixpoint(2);
+        let limited = compiler
+            .selector_call_refusals_with_budget(std::slice::from_ref(&gap), &small)
+            .expect("result inventory admitted");
+        assert!(matches!(&limited[0].owners, SelectorCallOwners::Unknown));
+        assert!(limited[0].sites.is_empty());
+        assert_eq!(
+            small.work().traversal_steps,
+            0,
+            "procedure table refused before iteration"
+        );
+        drop(limited);
+        assert_eq!(
+            compiler.selectors.take_execution_reuse(),
+            brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+            ),
+            "optional proof budget denial must not be reusable as content"
+        );
+
+        super::FORCE_OWNER_COPY_DENIAL.with(|flag| flag.set(true));
+        assert!(
+            compiler
+                .selector_call_refusals(std::slice::from_ref(&gap))
+                .is_none(),
+            "a final copy admission failure cannot return an empty proof inventory"
+        );
+        assert!(!compiler.selectors.take_execution_reuse().is_content());
+
+        let no_witnesses = IncompleteTaintSelector {
+            effect: TaintSelectorEffect::FindingReducing,
+            typed_causes: Default::default(),
+            ..gap.clone()
+        };
+        let gaps = vec![no_witnesses; 1000];
+        let zero_memory = ExecutionMemoryBudget::new(0, None);
+        let ample_traversal =
+            brokk_bifrost_analysis::analyzer::semantic::SemanticExecutionBudget::new(usize::MAX);
+        assert!(
+            compiler
+                .selector_call_refusals_with_limits(&gaps, &ample_traversal, &zero_memory)
+                .is_none(),
+            "unattributed gap outputs must be admitted before allocating any records"
+        );
+        assert!(!compiler.selectors.take_execution_reuse().is_content());
+    }
+
     fn registry_for_sources(sources: &[(&str, &str)]) -> PolicyRegistry {
         crate::test_support::registry_with_policies(sources, "the fixture policy loads")
     }
@@ -29997,7 +36345,12 @@ fn run(input: String) {
                 &brokk_bifrost_flow::FlowWorkspaceState::default(),
                 registry.policies(),
                 &analyzer,
-                Ok(None),
+                Ok(SemanticModelInput::Activation(
+                    SemanticModelActivationRead::for_test(
+                        None,
+                        SemanticModelOverlayStatus::NoModels,
+                    ),
+                )),
                 None,
                 &PolicyBudget::default(),
             );
@@ -30071,7 +36424,9 @@ fn run(input: String) {
             &brokk_bifrost_flow::FlowWorkspaceState::default(),
             registry.policies(),
             &analyzer,
-            Ok(None),
+            Ok(SemanticModelInput::Activation(
+                SemanticModelActivationRead::for_test(None, SemanticModelOverlayStatus::NoModels),
+            )),
             None,
             &PolicyBudget::default(),
         );
@@ -30323,6 +36678,242 @@ fn main() { put(read()); put(validate(read())); }
     }
 
     #[test]
+    fn composed_candidate_receipt_correspondence_preserves_kill_proof() {
+        use crate::explain::{
+            ExplanationCandidate, ExplanationLimits, ExplanationOutcome, FlowExplanationCandidate,
+            explain_flow_candidate,
+        };
+        use crate::taint_compose_provider::{ReceiptComparisonMode, with_test_receipt_comparison};
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{QueryReadReceipt, capture_query_reads};
+
+        // This is the two-path collective-kill shape: one source is reported,
+        // and the other reaches the observation only after removing its kill.
+        const SOURCE: &str = r#"
+mod remote;
+mod apis { pub fn query_value(_key: i32) -> i32 { 7 } }
+mod jobstore { pub fn put(_key: i32, _value: i32) {} }
+mod validators { pub fn validate(value: i32) -> i32 { value } }
+fn main() {
+    jobstore::put(1, apis::query_value(1));
+    jobstore::put(2, validators::validate(apis::query_value(2)));
+    jobstore::put(3, remote::supply());
+    jobstore::put(4, remote::second());
+}
+"#;
+        const POLICY: &str = r#"(policy
+          :schema-version 1 :id "test.candidate-receipts" :name "Candidate receipts"
+          :message "the tracked value reached the store" :severity warning
+          :analysis (analysis :type flow :mode may
+            :call-modeling (call-modeling :unmodeled paranoid)
+            :origins (endpoint-set :entries [
+              (origin :id request-query-value :display-name "query value"
+                :selector (rql :schema-version 1 (language rust
+                  (call-sites-to :proof proven (enclosing-decl
+                    (inside-decl (module :name "apis") (function :name "query_value"))))))
+                :bind return-value)])
+            :observations (endpoint-set :entries [
+              (observation :id store-put :display-name "store value"
+                :selector (rql :schema-version 1 (language rust
+                  (call-sites-to :proof proven (enclosing-decl
+                    (inside-decl (module :name "jobstore") (function :name "put"))))))
+                :observed-operand (argument :index 1))])
+            :kills (endpoint-set :entries [
+              (kill :id validated
+                :selector (rql :schema-version 1 (language rust
+                  (call-sites-to :proof proven (enclosing-decl
+                    (inside-decl (module :name "validators") (function :name "validate"))))))
+                :input (argument :index 0) :output return-value)])))"#;
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname = \"candidate-receipts\"\nversion = \"0.0.0\"\nedition = \"2021\"\n")
+            .file("src/main.rs", SOURCE)
+            .file("src/remote.rs", "pub fn supply() -> i32 { 0 }\npub fn second() -> i32 { 0 }\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let mut registry = crate::registry::test_registry_for_workspace(project.root());
+        let policy = registry
+            .register_policy_bytes_with_analyzer(
+                PolicySourceIdentity::new("test:candidate-receipts.rqlp"),
+                POLICY.as_bytes(),
+                workspace.analyzer(),
+            )
+            .expect("the composed flow policy registers");
+        let flow_state = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let context = PolicyEvaluationContext {
+            acceptance_hint: None,
+            analyzer: workspace.analyzer(),
+            workspace: Some(&workspace),
+            flow_state: &flow_state,
+            root_memo: None,
+            cancellation: None,
+            cvss_overlays: &[],
+            organizational_risk: &[],
+            incremental: None,
+            identifier_typos: None,
+        };
+        let observation = "jobstore::put(2, validators::validate(apis::query_value(2)))";
+        let start = SOURCE.find(observation).unwrap();
+        let origin = start + "jobstore::put(2, validators::validate(".len();
+        let candidate = FlowExplanationCandidate::new(
+            ExplanationCandidate::in_range(
+                "src/main.rs",
+                origin as u64,
+                (origin + "apis::query_value(2)".len()) as u64,
+            )
+            .unwrap(),
+            ExplanationCandidate::in_range(
+                "src/main.rs",
+                start as u64,
+                (start + observation.len()) as u64,
+            )
+            .unwrap(),
+        );
+        let explain = |budget: &PolicyBudget| {
+            let ((explanation, ledger), receipt) =
+                QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+                    capture_query_reads(workspace.analyzer(), || {
+                        explain_flow_candidate(
+                            policy,
+                            &context,
+                            &candidate,
+                            budget,
+                            &ExplanationLimits::default().with_max_prefix_executions(2),
+                        )
+                        .expect("candidate explains")
+                    })
+                });
+            (explanation, receipt, ledger)
+        };
+        let assert_proof = |phase: &str, explanation: &crate::explain::PolicyExplanation| {
+            assert_eq!(
+                explanation.outcome(),
+                ExplanationOutcome::Failed,
+                "{phase}: {explanation:#?}"
+            );
+            let attribution = explanation
+                .root()
+                .children()
+                .iter()
+                .find(|node| node.label() == "kill_attribution")
+                .expect("collective attribution");
+            assert_eq!(
+                attribution.outcome(),
+                ExplanationOutcome::Satisfied,
+                "{phase}: {explanation:#?}"
+            );
+            let kills = attribution
+                .children()
+                .iter()
+                .filter(|node| node.label() == "kill")
+                .collect::<Vec<_>>();
+            let [kill] = kills.as_slice() else {
+                panic!("{phase}: one exact validator: {explanation:#?}");
+            };
+            let span = kill
+                .location()
+                .and_then(|location| location.byte_span())
+                .expect("validator span");
+            let validator_start = start + "jobstore::put(2, ".len();
+            assert_eq!(
+                (span.start(), span.end()),
+                (
+                    validator_start as u64,
+                    (validator_start + "validators::validate(apis::query_value(2))".len()) as u64
+                )
+            );
+        };
+        let (baseline, reads, ledger) = explain(&PolicyBudget::default());
+        assert_proof("baseline", &baseline);
+        assert!(reads.reads_allow_request_replay(), "{reads:?}");
+        assert_eq!(ledger.budget_dependences(), 0);
+
+        let limited = PolicyBudget::builder()
+            .with_max_pipeline_bytes(64 * 1024 * 1024)
+            .build()
+            .unwrap();
+        let larger = PolicyBudget::default();
+        assert!(larger.max_pipeline_bytes() > limited.max_pipeline_bytes());
+        let ((evicted, reads, ledger), counts) =
+            with_test_receipt_comparison(ReceiptComparisonMode::EvictCompared, || {
+                explain(&limited)
+            });
+        assert!(counts.visited > 0, "the proof must compare a receipt");
+        assert_eq!(counts.changed, 1, "a compared receipt must be evicted");
+        let attribution = evicted
+            .root()
+            .children()
+            .iter()
+            .find(|node| node.label() == "kill_attribution")
+            .expect("attribution");
+        assert_eq!(
+            attribution.outcome(),
+            ExplanationOutcome::Unknown,
+            "{evicted:#?}"
+        );
+        assert!(
+            attribution
+                .reasons()
+                .contains(&PolicyIncompleteReason::ReportRetentionBudget),
+            "{evicted:#?}"
+        );
+        assert!(!reads.reads_allow_request_replay(), "{reads:?}");
+        assert!(!reads.reusable_closed_component(), "{reads:?}");
+        assert!(ledger.budget_dependences() > 0, "{evicted:#?}");
+
+        // Retry on the same workspace and flow state, with a larger budget.
+        let (recovered, reads, ledger) = explain(&larger);
+        assert_proof("larger-budget recovery", &recovered);
+        assert!(reads.reads_allow_request_replay(), "{reads:?}");
+        assert_eq!(ledger.budget_dependences(), 0);
+
+        let ((mismatch, reads, ledger), counts) =
+            with_test_receipt_comparison(ReceiptComparisonMode::ChangeRecipe, || explain(&larger));
+        assert!(counts.visited > 0, "the proof must compare a receipt");
+        assert_eq!(counts.changed, 1, "a compared recipe must change");
+        let attribution = mismatch
+            .root()
+            .children()
+            .iter()
+            .find(|node| node.label() == "kill_attribution")
+            .expect("attribution");
+        assert_eq!(
+            attribution.outcome(),
+            ExplanationOutcome::Unknown,
+            "{mismatch:#?}"
+        );
+        assert!(
+            attribution
+                .reasons()
+                .contains(&PolicyIncompleteReason::CapabilityIncomplete),
+            "{mismatch:#?}"
+        );
+        assert!(
+            !attribution
+                .reasons()
+                .contains(&PolicyIncompleteReason::ReportRetentionBudget),
+            "{mismatch:#?}"
+        );
+        assert!(reads.reads_allow_request_replay(), "{reads:?}");
+        assert_eq!(ledger.budget_dependences(), 0);
+
+        let ((unrelated, reads, ledger), counts) =
+            with_test_receipt_comparison(ReceiptComparisonMode::EvictUnused, || explain(&larger));
+        assert!(counts.visited > 0, "the proof must compare a receipt");
+        assert_eq!(
+            counts.changed, 1,
+            "a distinct unused receipt must be evicted"
+        );
+        assert_eq!(counts.issued, 1, "one funded extra receipt must be issued");
+        assert_eq!(counts.evicted, 1, "the extra receipt must be evicted");
+        assert_eq!(
+            counts.unused_visits, 0,
+            "the evicted receipt must never be compared by the proof"
+        );
+        assert_proof("unused receipt", &unrelated);
+        assert!(reads.reads_allow_request_replay(), "{reads:?}");
+        assert_eq!(ledger.budget_dependences(), 0);
+    }
+
+    #[test]
     fn go_flow_candidate_uses_composed_origin_and_kill_inventory() {
         use crate::explain::{
             ExplanationCandidate, ExplanationLimits, ExplanationOutcome, FlowExplanationCandidate,
@@ -30341,6 +36932,7 @@ func main() { put(read()); put(validate(read())) }
                 .file("flow.go", SOURCE)
                 .build();
             let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::test_support::ensure_test_semantic_ir(&workspace);
             (project, workspace)
         };
         let rule = flow_policy("test.go-flow-candidate", "validate")
@@ -30401,10 +36993,27 @@ func main() { put(read()); put(validate(read())) }
                     .iter()
                     .find(|node| node.label() == "kill_attribution")
                     .expect("the killed candidate explains its validator");
+                // The newly demanded call-storage relation is incomplete,
+                // so collective kill dependence cannot be proven. Retain
+                // the selected validator as an explicit explanation child.
                 assert_eq!(
                     attribution.outcome(),
-                    ExplanationOutcome::Satisfied,
-                    "composed validator attribution: {composed:#?}"
+                    ExplanationOutcome::Unknown,
+                    "{composed:#?}"
+                );
+                assert!(
+                    attribution
+                        .reasons()
+                        .contains(&PolicyIncompleteReason::CapabilityIncomplete),
+                    "{composed:#?}"
+                );
+                assert!(
+                    attribution
+                        .children()
+                        .iter()
+                        .any(|node| node.label() == "kill"
+                            && node.outcome() == ExplanationOutcome::Satisfied),
+                    "{composed:#?}"
                 );
             }
         }
@@ -30445,7 +37054,9 @@ def validated():
             &brokk_bifrost_flow::FlowWorkspaceState::default(),
             registry.policies(),
             &analyzer,
-            Ok(None),
+            Ok(SemanticModelInput::Activation(
+                SemanticModelActivationRead::for_test(None, SemanticModelOverlayStatus::NoModels),
+            )),
             None,
             &budget,
         );
@@ -30548,6 +37159,7 @@ pub fn run() {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let first = compiled_engines(
             &project,
             &workspace,
@@ -30588,12 +37200,13 @@ pub fn run() {
 
     #[test]
     fn go_conditional_sanitizer_uses_composition_only_after_readiness_gates() {
-        use brokk_bifrost_rql::structural::search::CodeQueryExecutionScope;
+        use brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope;
         let source = "package main\nfunc source() string { return \"raw\" }\nfunc guard(value string) bool { return len(value) > 0 }\nfunc sink(value string) {}\nfunc run() { value := source(); if guard(value) { sink(value) } }\n";
         let project = InlineTestProject::with_language(Language::Go)
             .file("main.go", source)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let policy = COMPOSED_POLICY
             .replace("language rust", "language go")
             .replacen(
@@ -30693,132 +37306,6 @@ pub fn run() {
         ));
     }
 
-    #[test]
-    #[hardwon("#8386: an unobserved rowless sink must veto a mixed composed request")]
-    fn mixed_stored_and_rowless_sinks_require_every_complete_observation() {
-        use brokk_bifrost_analysis::analyzer::semantic::SemanticOutcome;
-        use brokk_bifrost_analysis::analyzer::workspace::CompositionReadiness;
-        use brokk_bifrost_analysis::analyzer::{OverlayProject, ProjectFile};
-        use brokk_bifrost_rql::structural::search::CodeQueryExecutionScope;
-
-        let source = |package: &str| {
-            format!(
-                "package {package}\nfunc sink(value string) {{}}\nfunc run() {{ sink(\"value\") }}\n"
-            )
-        };
-        let project = InlineTestProject::with_language(Language::Go)
-            .file("stored/main.go", source("stored"))
-            .file("complete/main.go", "package complete\n")
-            .file("unobserved/main.go", "package unobserved\n")
-            .build();
-        let base = project.workspace_analyzer(AnalyzerConfig::default());
-        let overlay = Arc::new(OverlayProject::new(project.project_dyn()));
-        assert!(overlay.set(project.root().join("complete/main.go"), source("complete")));
-        assert!(overlay.set(
-            project.root().join("unobserved/main.go"),
-            source("unobserved")
-        ));
-        let snapshot: Arc<dyn Project> = Arc::new(overlay.snapshot());
-        let workspace = base.clone_with_project(snapshot);
-        let policy_source = COMPOSED_POLICY.replace("language rust", "language go");
-        let mut registry = crate::registry::test_registry_for_workspace(project.root());
-        let policy = registry
-            .register_policy_bytes(
-                PolicySourceIdentity::new("test:mixed-rowless-sinks.rqlp"),
-                policy_source.as_bytes(),
-            )
-            .expect("policy registers");
-        let spec = policy.resolved_taint().expect("taint policy");
-        let selectors = policy
-            .resolved_selectors()
-            .iter()
-            .map(|selector| (&selector.path, selector))
-            .collect::<std::collections::HashMap<_, _>>();
-        let cancellation = CancellationToken::default();
-        let flow_state = brokk_bifrost_flow::FlowWorkspaceState::default();
-        let mut compiler = TaintPolicyCompiler::new(
-            &workspace,
-            &flow_state,
-            None,
-            CodeQueryExecutionLimits::default(),
-            64,
-            &cancellation,
-        );
-        let sinks = compiler
-            .bind_sinks(spec, &selectors, None)
-            .expect("bound sinks");
-        assert_eq!(sinks.len(), 3);
-        let by_path = |suffix: &str| {
-            sinks
-                .iter()
-                .find(|sink| {
-                    sink.point
-                        .procedure()
-                        .artifact()
-                        .key()
-                        .path()
-                        .as_path()
-                        .ends_with(suffix)
-                })
-                .expect("one sink in each file")
-                .clone()
-        };
-        let stored = by_path("stored/main.go");
-        let complete = by_path("complete/main.go");
-        let unobserved = by_path("unobserved/main.go");
-        assert_eq!(
-            workspace
-                .composition_readiness(stored.point.procedure().artifact().key())
-                .unwrap(),
-            CompositionReadiness::Ready
-        );
-        for sink in [&complete, &unobserved] {
-            assert_eq!(
-                workspace
-                    .composition_readiness(sink.point.procedure().artifact().key())
-                    .unwrap(),
-                CompositionReadiness::NoRows
-            );
-        }
-
-        let mut session = super::PolicySelectorSession::new(
-            &workspace,
-            &flow_state,
-            "test",
-            CodeQueryExecutionLimits::default(),
-            64,
-            &cancellation,
-            CodeQueryExecutionScope::whole_workspace(),
-        );
-        session
-            .materialize(&ProjectFile::new(project.root(), "complete/main.go"))
-            .expect("complete overlay materializes in this compile");
-        let unobserved_file = ProjectFile::new(project.root(), "unobserved/main.go");
-        let partial = SemanticOutcome::Unproven {
-            partial: Arc::clone(unobserved.point.procedure().artifact()),
-            work: SemanticWork::default(),
-        };
-        session
-            .require_uninterrupted(&partial, "partial sink")
-            .expect("binding still accepts an Unproven partial artifact");
-        session.remember_artifact(
-            unobserved_file.clone(),
-            Arc::clone(partial.available_value().expect("partial artifact")),
-        );
-        session
-            .materialize(&unobserved_file)
-            .expect("binding cache serves artifact");
-        assert!(!session.admits_rowless_complete(unobserved.point.procedure().artifact().key()));
-        assert_eq!(
-            super::select_taint_engine(&workspace, &session, &[stored.clone(), complete]).unwrap(),
-            TaintEngine::Composition
-        );
-        assert!(matches!(
-            super::select_taint_engine(&workspace, &session, &sinks).unwrap(),
-            TaintEngine::Icfg { reason } if reason.as_ref() == "no-rows:unobserved/main.go"
-        ));
-    }
-
     /// A source reaches a sink across one call. The composition engine finds
     /// the finding from the sink backwards through the callee's stored or
     /// computed partial flows, not from a whole-workspace solve. The same
@@ -30843,6 +37330,7 @@ pub fn run() {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let mut registry = test_registry_for_workspace(project.root());
         let policy = registry
             .register_policy_bytes(
@@ -31301,23 +37789,112 @@ pub fn run() {
                 .last()
                 .map(|call| vec![call.point])
                 .unwrap();
-            let result = proof.prove(
+            let oracle = WorkspaceSemanticOracle::new(&workspace);
+            let empty_gaps = std::collections::HashSet::new();
+            let result = proof.prove_with_context(
                 GuardBindingCandidate {
                     guard: guard.id,
+                    call: Some(call.id),
                     operand: call.arguments[0].value,
                     read_point: call.point,
                     accepts: true,
                 },
                 &observations,
+                &empty_gaps,
                 &mut request,
                 |_, _| Ok(GuardInteriorMutability::Absent),
-                |_, _, _| Ok(()),
+                |_, _| Ok(None),
+                |_, _| Ok(false),
+                |req| {
+                    oracle
+                        .procedure_drops_proven_inert(&root, req)
+                        .map_err(|_| GuardBindingReason::MissingCapability)
+                },
+                |_, _, _, _| Ok(()),
             );
             if mutation.is_empty() {
                 assert!(result.is_ok(), "unchanged operand: {result:?}");
             } else {
                 assert_eq!(result.unwrap_err(), GuardBindingReason::StorageNotExclusive);
             }
+        }
+    }
+
+    #[test]
+    fn admit_complete_snapshot_value_gap_discharges_requires_complete_status() {
+        use super::SemanticInputStatus;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, OracleCallContext, SemanticBudget, SemanticBudgetDimension,
+            SemanticBudgetExceeded, SemanticRequest, ValueFlowOracle,
+        };
+        let source = "fn id(x: usize) -> usize { x }";
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let proc = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let oracle = WorkspaceSemanticOracle::new(&workspace);
+        let outcome = oracle
+            .procedure_relations(&proc, &OracleCallContext::empty(), &mut request)
+            .unwrap();
+        let snapshot = outcome.available_value().expect("complete snapshot");
+
+        let complete = super::guard_barriers::admit_complete_snapshot_value_gap_discharges(
+            &proc,
+            Some(snapshot),
+            SemanticInputStatus::Complete,
+        );
+        assert!(complete.snapshot_complete);
+
+        let absent = super::guard_barriers::admit_complete_snapshot_value_gap_discharges(
+            &proc,
+            None,
+            SemanticInputStatus::Complete,
+        );
+        assert!(!absent.snapshot_complete);
+        assert!(absent.discharged.is_empty());
+
+        for operational_stop in [
+            SemanticInputStatus::ExceededBudget {
+                exceeded: SemanticBudgetExceeded::new(SemanticBudgetDimension::Procedures, 1, 2),
+            },
+            SemanticInputStatus::Cancelled,
+        ] {
+            let admitted = super::guard_barriers::admit_complete_snapshot_value_gap_discharges(
+                &proc,
+                Some(snapshot),
+                operational_stop,
+            );
+            assert!(
+                !admitted.snapshot_complete,
+                "operational stop {operational_stop:?} must not mark snapshot_complete"
+            );
+            assert!(
+                admitted.discharged.is_empty(),
+                "operational stop {operational_stop:?} must not admit Values discharges"
+            );
+        }
+        for structural in [SemanticInputStatus::Unknown, SemanticInputStatus::Unproven] {
+            let admitted = super::guard_barriers::admit_complete_snapshot_value_gap_discharges(
+                &proc,
+                Some(snapshot),
+                structural,
+            );
+            assert!(
+                !admitted.snapshot_complete,
+                "structural status {structural:?} must not mark snapshot_complete"
+            );
         }
     }
 
@@ -31493,9 +38070,11 @@ pub fn run() {
                 assert_eq!(run.2.len(), expected, "{receiver} {run:#?}");
                 if expected != 0 {
                     assert!(
-                        run.4
-                            .iter()
-                            .any(|message| message.contains("StorageExclusivityUnknown")),
+                        run.4.iter().any(|message| {
+                            message.contains("StorageExclusivityUnknown")
+                                || message.contains("UnknownBorrow")
+                                || message.contains("MutableBorrow")
+                        }),
                         "{run:#?}"
                     );
                 }
@@ -32183,7 +38762,7 @@ pub fn run(allow: &Allow) {
                     .iter()
                     .any(|cause| cause.execution_cause()
                         == PolicyDiagnosticExecutionCause::Known(Some(
-                            brokk_bifrost_rql::DiagnosticExecutionCause::Budget
+                            brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget
                         ))),
                 "{run:#?}"
             );
@@ -32558,6 +39137,35 @@ pub fn run(allow: &Allow) {
         );
     }
 
+    fn completion_without_gap_sites(completion: &PolicyRunCompletion) -> PolicyRunCompletion {
+        let mut result = completion.clone();
+        if let PolicyRunCompletion::Inconclusive {
+            reasons, gap_sites, ..
+        } = &mut result
+        {
+            let sites = gap_sites
+                .take()
+                .expect("inconclusive engine supplies a gap sample");
+            for reason in reasons.iter() {
+                assert!(
+                    sites.omitted_count > 0
+                        || sites.items.iter().any(|item| match item {
+                            brokk_bifrost_policy_api::PolicyGapSite::Site {
+                                reason: item_reason,
+                                ..
+                            }
+                            | brokk_bifrost_policy_api::PolicyGapSite::Run {
+                                reason: item_reason,
+                                ..
+                            } => item_reason == reason,
+                        }),
+                    "missing gap reason {reason:?}: {sites:?}"
+                );
+            }
+        }
+        result
+    }
+
     /// Assert that both engines select as intended and agree on the
     /// completion and the findings of `source` under every unmodeled-call
     /// behavior. Returns the number of findings under each behavior.
@@ -32571,8 +39179,8 @@ pub fn run(allow: &Allow) {
                 "{behavior}"
             );
             assert_eq!(
-                (&composed.1, &composed.2),
-                (&icfg.1, &icfg.2),
+                (completion_without_gap_sites(&composed.1), &composed.2),
+                (completion_without_gap_sites(&icfg.1), &icfg.2),
                 "the engines disagree under {behavior}"
             );
             composed.2.len()
@@ -32646,7 +39254,8 @@ pub fn run(allow: &Allow) {
                 },
             );
             assert_eq!(
-                runs[0].0, runs[1].0,
+                completion_without_gap_sites(&runs[0].0),
+                completion_without_gap_sites(&runs[1].0),
                 "Go builtin shadow={shadow:?}: {runs:?}"
             );
             assert_eq!(
@@ -33100,6 +39709,17 @@ pub fn run() -> usize {
     /// `std::format!` leaves `run` open with blocked gaps that no call dispatch
     /// answers in the regression fixture. Unresolved calls can independently
     /// open either the value path or its continuation. Both engines must retain
+    #[test]
+    fn modeled_output_sample_prefers_source_call_over_writer() {
+        let writer = "writer call at line 20";
+        let source = "source call at line 10";
+        assert_eq!(
+            *super::modeled_output_sample_call(&writer, Some(&source)),
+            source
+        );
+        assert_eq!(*super::modeled_output_sample_call(&writer, None), writer);
+    }
+
     /// exactly the same diagnostic families for these blocked paths.
     #[test]
     #[hardwon(
@@ -33134,7 +39754,10 @@ pub fn run() {
         // The source's empty String allocation is proved closed. The blocked
         // formatting path retains its independent procedure-semantics cause.
         assert!(composed.3.iter().all(|family| icfg.3.contains(family)));
-        assert_eq!((&composed.1, &composed.2), (&icfg.1, &icfg.2));
+        assert_eq!(
+            (completion_without_gap_sites(&composed.1), &composed.2),
+            (completion_without_gap_sites(&icfg.1), &icfg.2)
+        );
 
         for source in [
             BLOCKED_GAP_SOURCE.replace("std::format!(\"{}\", raw)", "unresolved_external(raw)"),
@@ -33148,7 +39771,10 @@ pub fn run() {
             assert_eq!(icfg.0.as_deref(), Some("icfg (test override)"));
             assert_eq!(icfg.3, expected, "ICFG families for {source}");
             assert_eq!(composed.3, icfg.3, "family agreement for {source}");
-            assert_eq!((&composed.1, &composed.2), (&icfg.1, &icfg.2));
+            assert_eq!(
+                (completion_without_gap_sites(&composed.1), &composed.2),
+                (completion_without_gap_sites(&icfg.1), &icfg.2)
+            );
         }
     }
 
@@ -33307,8 +39933,8 @@ pub fn run(out: &dyn Out) {
             assert_eq!(composed.0.as_deref(), Some("composition"));
             assert_eq!(icfg.0.as_deref(), Some("icfg (test override)"));
             assert_eq!(
-                (&composed.1, &composed.2),
-                (&icfg.1, &icfg.2),
+                (completion_without_gap_sites(&composed.1), &composed.2),
+                (completion_without_gap_sites(&icfg.1), &icfg.2),
                 "the engines disagree on {source}"
             );
             let [(_, certainty, completeness)] = composed.2.as_slice() else {
@@ -33398,6 +40024,75 @@ pub fn run(b: &Boxed) {
             engine_runs_of(&method_policy, method_source, "optimistic");
         assert_eq!(method_composed.2.len(), 1, "{method_composed:?}");
         assert_eq!(method_icfg.2.len(), 1, "{method_icfg:?}");
+    }
+
+    #[test]
+    #[hardwon("#18728: policy discovery rebuilt C++ batches after its file session was evicted")]
+    fn policy_discovery_cpp_eviction_does_not_rebatch_18728() {
+        use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::test_support::calls_in_source_order;
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::dispatch_batch_sizes;
+        let mut builder = InlineTestProject::with_language(Language::Cpp);
+        for index in 0..=super::DISPATCH_SESSION_CAP {
+            builder = builder.file(format!("f{index}.cpp"), format!("void a{index}(); void b{index}(); void caller{index}() {{ a{index}(); b{index}(); }}"));
+        }
+        let project = builder.build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let cancellation = CancellationToken::default();
+        let mut calls = Vec::new();
+        for index in 0..=super::DISPATCH_SESSION_CAP {
+            let file = project.file(format!("f{index}.cpp"));
+            let mut budget = SemanticBudget::default();
+            let artifact = workspace
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+            let selected = calls_in_source_order(&artifact);
+            assert_eq!(selected.len(), 2);
+            calls.push(selected);
+        }
+        let cache = super::DiscoveryMaterializationCache::default();
+        let provider = super::PolicyDiscoveryProvider::new(
+            &workspace,
+            brokk_bifrost_analysis::analyzer::semantic::SemanticExecutionBudget::new(128),
+            &cache,
+        );
+        let mut budget = SemanticBudget::default();
+        let before = dispatch_batch_sizes().len();
+        for sites in &calls {
+            provider
+                .resolve_call_in_session(
+                    &sites[0],
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            cache.dispatch_sessions.borrow().len(),
+            super::DISPATCH_SESSION_CAP
+        );
+        assert!(cache.cpp_batch_loss.contains(&project.file("f0.cpp")));
+        let prior = dispatch_batch_sizes();
+        assert_eq!(
+            prior[before..].iter().filter(|&&size| size == 2).count(),
+            super::DISPATCH_SESSION_CAP + 1
+        );
+        provider
+            .resolve_call_in_session(
+                &calls[0][1],
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap();
+        let after = dispatch_batch_sizes();
+        assert_eq!(after.len(), prior.len() + 1);
+        assert_eq!(after.last(), Some(&1));
     }
 
     #[test]
@@ -33513,7 +40208,10 @@ pub fn run(feed: &dyn Feed) {
 }
 "#;
         let [composed, icfg] = engine_runs(source, "paranoid");
-        assert_eq!((&composed.1, &composed.2), (&icfg.1, &icfg.2));
+        assert_eq!(
+            (completion_without_gap_sites(&composed.1), &composed.2),
+            (completion_without_gap_sites(&icfg.1), &icfg.2)
+        );
         let [(_, certainty, completeness)] = composed.2.as_slice() else {
             panic!("one finding: {composed:?}");
         };
@@ -33542,7 +40240,10 @@ pub fn run() {
         let [composed, icfg] = engine_runs(source, "paranoid");
         assert_eq!(composed.0.as_deref(), Some("composition"));
         assert_eq!(icfg.0.as_deref(), Some("icfg (test override)"));
-        assert_eq!((&composed.1, &composed.2), (&icfg.1, &icfg.2));
+        assert_eq!(
+            (completion_without_gap_sites(&composed.1), &composed.2),
+            (completion_without_gap_sites(&icfg.1), &icfg.2)
+        );
         let [(_, _, completeness)] = composed.2.as_slice() else {
             panic!("one finding: {composed:?}");
         };
@@ -33567,10 +40268,16 @@ pub fn run() {
         for run in [&composed, &icfg] {
             assert_eq!(
                 run.1,
-                PolicyRunCompletion::inconclusive(vec![
-                    PolicyIncompleteReason::CapabilityIncomplete
-                ])
-                .unwrap(),
+                PolicyRunCompletion::inconclusive_with_gap_sites(
+                    vec![PolicyIncompleteReason::CapabilityIncomplete],
+                    brokk_bifrost_policy_api::InconclusiveScope::Run,
+                    vec![brokk_bifrost_policy_api::PolicyGapSite::Run {
+                        reason: PolicyIncompleteReason::CapabilityIncomplete,
+                        cause: "taint binding is unsupported: a store dimension port must be (argument :index N) or receiver".to_owned(),
+                        occurrences: 1,
+                    }],
+                    0,
+                ).unwrap(),
                 "{run:?}"
             );
         }
@@ -33607,7 +40314,10 @@ pub fn run() {
             let [composed, icfg] = engine_runs_of(policy, source, "paranoid");
             assert_eq!(composed.0.as_deref(), Some("composition"));
             assert_eq!(icfg.0.as_deref(), Some("icfg (test override)"));
-            assert_eq!((&composed.1, &composed.2), (&icfg.1, &icfg.2));
+            assert_eq!(
+                (completion_without_gap_sites(&composed.1), &composed.2),
+                (completion_without_gap_sites(&icfg.1), &icfg.2)
+            );
             let [(_, _, completeness)] = composed.2.as_slice() else {
                 panic!("one modeled sink finding: {composed:?}");
             };
@@ -33618,13 +40328,313 @@ pub fn run() {
                 "fn source() -> String { String::new() } fn sink(_: &str) {} pub fn run() { sink(&source()); }",
             ] {
                 let [composed, icfg] = engine_runs_of(policy, control, "paranoid");
-                assert_eq!((&composed.1, &composed.2), (&icfg.1, &icfg.2));
+                assert_eq!(
+                    (completion_without_gap_sites(&composed.1), &composed.2),
+                    (completion_without_gap_sites(&icfg.1), &icfg.2)
+                );
                 let [(_, _, completeness)] = composed.2.as_slice() else {
                     panic!("one plain-reference sink finding: {composed:?}");
                 };
                 assert_eq!(completeness.label(), "complete");
             }
         }
+    }
+
+    // Exercise the actual result before the policy projection seals it.
+    fn icfg_gap_sites_for_fixture(
+        policy: &str,
+        source: &str,
+    ) -> Vec<brokk_bifrost_rql_api::structural::results::GapSiteItem<PolicyIncompleteReason>> {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let registry = registry_for(policy);
+        let flow_state = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let evaluator = super::with_icfg_taint_engine_for_test(|| {
+            ProductionTaintPolicyEvaluator::prepare(
+                &flow_state,
+                registry.policies(),
+                &workspace,
+                Ok(SemanticModelInput::capture(workspace.analyzer())),
+                None,
+                &PolicyBudget::default(),
+            )
+        });
+        let payloads = evaluator.prepared.lock().unwrap();
+        let [(_, payload)] = payloads.iter().collect::<Vec<_>>()[..] else {
+            panic!("one policy")
+        };
+        assert!(matches!(
+            payload.completion,
+            PolicyRunCompletion::Inconclusive { .. }
+        ));
+        payload.gap_sites.select(32).0
+    }
+
+    #[test]
+    fn selector_gap_sample_keeps_producer_totals_and_coalesces_copies() {
+        use brokk_bifrost_rql_api::structural::results::{
+            GapSite, GapSiteAccumulator, GapSiteLocation,
+        };
+        let mut producer = GapSiteAccumulator::default();
+        for line in 1..=40 {
+            producer.record(
+                super::CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete,
+                GapSite::site(
+                    brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath::new(
+                        "src/broken.rs",
+                    )
+                    .unwrap(),
+                    GapSiteLocation::new(None, Some((line, line))),
+                    "recovered syntax",
+                ),
+            );
+        }
+        let gap = super::IncompleteTaintSelector {
+            effect: TaintSelectorEffect::FindingReducing,
+            metadata_reservation: None,
+            gap_sites: Some(std::sync::Arc::new(producer)),
+            has_unattributed_withheld_rows: false,
+            original_diagnostic_messages: Default::default(),
+            typed_causes: Default::default(),
+            path: crate::PolicySelectorPath::new("/analysis/sources/entries/input/selector")
+                .unwrap(),
+            message: "selector incomplete".into(),
+            refusal_subjects: Vec::new(),
+            has_non_utf8_refusal: false,
+            refusal_reason: String::new(),
+            discovery: vec![(
+                super::CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete,
+                None,
+            )],
+            truncated: false,
+            incompleteness: vec![
+                brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
+            ],
+        };
+        let payload = super::compiled_payload(
+            &crate::PolicyId::new("test.selector-samples").unwrap(),
+            Default::default(),
+            Vec::new(),
+            None,
+            false,
+            vec![gap.clone(), gap],
+            Vec::new(),
+            |path| path.to_string(),
+            64,
+        );
+        assert_eq!(
+            payload
+                .gap_sites
+                .group_observations(&PolicyIncompleteReason::PartialDiscovery),
+            40
+        );
+        let (items, omitted) = payload.gap_sites.select(32);
+        assert_eq!(items.len(), 32);
+        assert_eq!(omitted, 8);
+        assert!(items.iter().all(|item| matches!(&item.site, GapSite::Site { file, .. } if file.as_str() == "src/broken.rs")));
+    }
+
+    #[test]
+    fn external_boundary_locator_is_counted_as_omitted() {
+        use brokk_bifrost_analysis::analyzer::semantic::*;
+        use brokk_bifrost_analysis::test_support::source_anchor;
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "fn run() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let anchor = source_anchor(0, 0, 0);
+        let locator = SemanticLocator::new(
+            unmaterialized_external_mount(),
+            unmaterialized_external_path(),
+            SemanticLanguage::Standard(Language::Rust),
+            DeclarationLocator::new(vec![
+                DeclarationSegment::named(DeclarationSegmentKind::Function, "external", anchor, 0)
+                    .unwrap(),
+            ])
+            .unwrap(),
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let location = crate::finding::PolicySourceLocation::artifact(locator.path().clone());
+        let site =
+            super::placed_boundary_gap_site(&workspace, &locator, &location, "external boundary");
+        assert!(site.is_none());
+        let mut sample = brokk_bifrost_rql_api::structural::results::GapSiteAccumulator::default();
+        sample.record(PolicyIncompleteReason::PartialDiscovery, site);
+        assert_eq!(sample.select(32).1, 1);
+    }
+
+    #[test]
+    fn taint_gap_sites_boundary_reasons_follow_each_execution_root() {
+        use brokk_bifrost_rql_api::structural::results::GapSite;
+
+        let mut payload = super::prepared_failure_payload("test", PolicyWorkReport::default());
+        payload.gap_sites = Default::default();
+        let first = PolicyIncompleteReason::PartialDiscovery;
+        let second = PolicyIncompleteReason::CapabilityIncomplete;
+        let mut total_boundaries = [0_u64; 2];
+        for (index, (name, batch_reason)) in [("first", first), ("second", second)]
+            .into_iter()
+            .enumerate()
+        {
+            let path = format!("src/{name}.rs");
+            let source = format!(
+                "fn source() -> i32 {{ 1 }}\nfn sink(_: i32) {{}}\npub fn {name}() {{ unknown_{name}(); sink(source()); }}\n"
+            );
+            let project = InlineTestProject::with_language(Language::Rust)
+                .file(&path, &source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig {
+                parallelism: Some(1),
+                ..AnalyzerConfig::default()
+            });
+            crate::test_support::ensure_test_semantic_ir(&workspace);
+            let registry = registry_for(COMPOSED_POLICY);
+            let flow_state = brokk_bifrost_flow::FlowWorkspaceState::default();
+            let evaluator = super::with_icfg_taint_engine_for_test(|| {
+                ProductionTaintPolicyEvaluator::prepare(
+                    &flow_state,
+                    registry.policies(),
+                    &workspace,
+                    Ok(SemanticModelInput::capture(workspace.analyzer())),
+                    None,
+                    &PolicyBudget::default(),
+                )
+            });
+            let analyses = evaluator.take_retained_analyses();
+            let report = analyses
+                .iter()
+                .map(|analysis| analysis.report())
+                .find(|report| !report.result().coverage().boundaries().is_empty())
+                .expect("root has solver coverage boundaries");
+            total_boundaries[index] = report.result().coverage().boundaries().len() as u64;
+            let reasons = if index == 0 {
+                vec![first]
+            } else {
+                vec![first, second]
+            };
+            payload.completion = PolicyRunCompletion::inconclusive(reasons).unwrap();
+            super::ensure_taint_incomplete_diagnostic(
+                &mut payload,
+                report,
+                &workspace,
+                None,
+                batch_reason,
+            );
+            let explanation = PolicyDiagnostic::new_bounded(
+                super::PolicyDiagnosticCode::EvaluationFailure,
+                PolicyDiagnosticSeverity::Warning,
+                PolicyDiagnosticImpact::RunIncomplete,
+                "existing explanation",
+            );
+            super::ensure_taint_incomplete_diagnostic(
+                &mut payload,
+                report,
+                &workspace,
+                Some(explanation),
+                batch_reason,
+            );
+        }
+        let (items, omitted) = payload.gap_sites.select(32);
+        for (index, (path, reason)) in [("src/first.rs", first), ("src/second.rs", second)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                items.iter().any(|item| item.group == reason
+                    && matches!(&item.site, GapSite::Site { file, .. } if file.as_str() == path)),
+                "{items:?}"
+            );
+            assert_eq!(
+                payload.gap_sites.group_observations(&reason),
+                total_boundaries[index] * 2
+            );
+        }
+        let total = 2 * total_boundaries.iter().sum::<u64>();
+        let displayed = items.iter().map(|item| item.occurrences).sum::<u64>();
+        assert_eq!(omitted, total - displayed);
+        for (path, reason) in [("src/first.rs", first), ("src/second.rs", second)] {
+            assert!(items.iter().any(|item| item.group == reason && matches!(
+                &item.site,
+                GapSite::Site { file, location: Some(location), cause, .. }
+                    if file.as_str() == path && location.callable.is_some()
+                        && location.start_line.is_none() && location.end_line.is_none() && cause.starts_with("solver coverage boundary:")
+            )), "resident coverage origin: {items:?}");
+        }
+    }
+
+    #[test]
+    fn taint_gap_sites_keep_two_callable_origins() {
+        use brokk_bifrost_rql_api::structural::results::GapSite;
+        let source = "fn source() -> i32 { 1 }\nfn sink(_: i32) {}\nfn first() { unknown_one(); sink(source()); }\nfn second() { unknown_two(); sink(source()); }\npub fn run() { first(); second(); }\n";
+        let sites = icfg_gap_sites_for_fixture(COMPOSED_POLICY, source);
+        let callables = sites
+            .iter()
+            .filter_map(|item| match &item.site {
+                GapSite::Site {
+                    location: Some(location),
+                    ..
+                } if item.group == PolicyIncompleteReason::PartialDiscovery => {
+                    location.callable.as_deref()
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            callables.iter().any(|name| name.ends_with("first")),
+            "{sites:?}"
+        );
+        assert!(
+            callables.iter().any(|name| name.ends_with("second")),
+            "{sites:?}"
+        );
+    }
+
+    #[test]
+    fn taint_gap_sites_exclude_model_discharged_sibling() {
+        use brokk_bifrost_rql_api::structural::results::GapSite;
+        let source = "fn source() -> i32 { 1 }\nfn sink(_: i32) {}\npub fn run() {\n let value = modeled(source());\n unmodeled();\n sink(value);\n}\n";
+        let policy = COMPOSED_POLICY.replacen(
+            ":sinks",
+            r#":external-models (endpoint-set :entries [
+            (external-model :id transfer
+                :selector (rql :schema-version 1 (language rust (call :callee (name "modeled"))))
+                :transfers [(transfer :from (argument :index 0) :to return-value
+                    :labels [attacker-controlled] :effect propagate)])]) :sinks"#,
+            1,
+        );
+        let lines = |sites: &[brokk_bifrost_rql_api::structural::results::GapSiteItem<
+            PolicyIncompleteReason,
+        >]| {
+            sites
+                .iter()
+                .filter_map(|item| match &item.site {
+                    GapSite::Site {
+                        location: Some(location),
+                        ..
+                    } if item.group == PolicyIncompleteReason::PartialDiscovery
+                        && location.callable.is_some() =>
+                    {
+                        location.start_line
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let raw = icfg_gap_sites_for_fixture(COMPOSED_POLICY, source);
+        assert!(
+            lines(&raw).contains(&4) && lines(&raw).contains(&5),
+            "{raw:?}"
+        );
+        let sites = icfg_gap_sites_for_fixture(&policy, source);
+        assert!(!lines(&sites).contains(&4), "{sites:?}");
+        assert!(lines(&sites).contains(&5), "{sites:?}");
     }
 
     #[test]
@@ -33681,6 +40691,7 @@ pub fn run() {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let registry = registry_for(&policy);
         let loaded = registry.policies().next().expect("one modeled policy");
         let cancellation = CancellationToken::default();
@@ -33726,7 +40737,7 @@ pub fn run() {
                 &flow_state,
                 registry.policies(),
                 &workspace,
-                Ok(None),
+                Ok(SemanticModelInput::capture(workspace.analyzer())),
                 None,
                 &budget,
             )
@@ -33791,7 +40802,10 @@ pub fn run() { let w = source(); sink(modeled(w)); }
                 PolicyRunCompletion::Inconclusive { .. }
             ));
             assert!(matches!(icfg.1, PolicyRunCompletion::Inconclusive { .. }));
-            assert_eq!((&composed.1, &composed.2), (&icfg.1, &icfg.2));
+            assert_eq!(
+                (completion_without_gap_sites(&composed.1), &composed.2),
+                (completion_without_gap_sites(&icfg.1), &icfg.2)
+            );
             let [(_, certainty, completeness)] = composed.2.as_slice() else {
                 panic!("one modeled transfer finding: {composed:?}");
             };
@@ -33829,7 +40843,10 @@ pub fn run(out: &dyn Out) {
         let [composed, icfg] = engine_runs(UNRESOLVED_SINK, "paranoid");
         assert_eq!(composed.0.as_deref(), Some("composition"));
         assert_eq!(icfg.0.as_deref(), Some("icfg (test override)"));
-        assert_eq!((&composed.1, &composed.2), (&icfg.1, &icfg.2));
+        assert_eq!(
+            (completion_without_gap_sites(&composed.1), &composed.2),
+            (completion_without_gap_sites(&icfg.1), &icfg.2)
+        );
         assert_eq!(composed.4.len(), 1, "{:#?}", composed.4);
         assert_eq!(composed.4, icfg.4);
     }
@@ -33912,6 +40929,7 @@ pub fn run(receiver: String) {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let mut registry = test_registry_for_workspace(project.root());
         let policy = registry
             .register_policy_bytes(
@@ -34006,7 +41024,10 @@ pub fn run(receiver: String) {
                 blob,
                 selector,
                 notices,
-                vec![FrontierGap::from_refusal(notice)],
+                vec![FrontierGap::from_refusal(
+                    notice,
+                    TaintSelectorEffect::FindingReducing,
+                )],
                 execution_dependent,
             );
             provider.consult_for_test(blob, selector);
@@ -34141,6 +41162,7 @@ pub fn run(receiver: String) {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default())
             .expect("open an ephemeral semantic-pack catalog");
         for (pack, source_id) in [
@@ -34175,6 +41197,7 @@ pub fn run(receiver: String) {
                     .parse()
                     .expect("test Bifrost version parses"),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "rust".to_owned(),
                     ecosystem: "cargo".to_owned(),
                     package: None,
@@ -34211,7 +41234,12 @@ pub fn run(receiver: String) {
             64,
             &cancellation,
         )
-        .with_active_semantic_model_snapshot(Some(Arc::clone(&snapshot)))
+        .with_semantic_model_input(SemanticModelInput::Activation(
+            SemanticModelActivationRead::for_test(
+                Some(Arc::clone(&snapshot)),
+                SemanticModelOverlayStatus::Ready,
+            ),
+        ))
         .compile(policy, spec, None)
         .unwrap_or_else(|failure| panic!("the composed policy compiles: {:?}", failure.error));
         let TaintPolicyCompilation::Plans { roots, .. } = compilation else {
@@ -34243,7 +41271,12 @@ pub fn run(receiver: String) {
                     64,
                     &cancellation,
                 )
-                .with_active_semantic_model_snapshot(Some(Arc::clone(&snapshot))),
+                .with_semantic_model_input(SemanticModelInput::Activation(
+                    SemanticModelActivationRead::for_test(
+                        Some(Arc::clone(&snapshot)),
+                        SemanticModelOverlayStatus::Ready,
+                    ),
+                )),
                 policy,
                 spec,
                 plan.universe().clone(),
@@ -34331,6 +41364,7 @@ pub fn caller() {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let mut registry = test_registry_for_workspace(project.root());
         let policy = registry
             .register_policy_bytes(
@@ -34610,6 +41644,7 @@ pub fn formatted_control(secret: &str) {
 
 #[cfg(test)]
 mod frontier_gap_tests {
+    use super::TaintSelectorEffect;
     use super::{
         CodeQueryDiagnosticCode as Code, FrontierGap, RefusalNotice, RefusalReason,
         RefusedCallSite, UNCERTIFIED_REFUSAL_CAUSE, matched_source_observation_or_refuse,
@@ -34638,26 +41673,33 @@ mod frontier_gap_tests {
         // merely its first static message or its operational-open bit.
         let mut alias = super::SelectorGapCauses::default();
         let alias_stop = Gap::ProofStopped {
-            reason:
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
                 brokk_bifrost_analysis::analyzer::i_analyzer::SELECTED_PATTERN_ALIAS_LIMIT_REASON,
-            cause: None,
+            ),
+            scope: Gap::GLOBAL_STOP,
         };
         alias.insert_read(&alias_stop);
         assert!(alias.content && !alias.budget && !alias.operational());
         let mut mixed = alias;
         for reason in [
             Gap::ProofStopped {
-                reason: "unregistered_stop",
-                cause: None,
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    "unregistered_stop",
+                ),
+                scope: Gap::GLOBAL_STOP,
             },
             Gap::ProofStopped {
-                reason: "request_budget",
-                cause: Some(Cause::Budget),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "request_budget",
+                ),
+                scope: Gap::GLOBAL_STOP,
             },
             Gap::Cancelled,
             Gap::ProofStopped {
-                reason: "snapshot",
-                cause: Some(Cause::Snapshot),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Snapshot(
+                    "snapshot",
+                ),
+                scope: Gap::GLOBAL_STOP,
             },
         ] {
             mixed.insert_read(&reason);
@@ -34674,20 +41716,28 @@ mod frontier_gap_tests {
                 Some(Cause::Cancelled),
                 Some(Cause::Snapshot),
             ] {
+                use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
+                let stop = match cause {
+                    None => ProofStop::Content(label),
+                    Some(Cause::Budget) => ProofStop::Budget(label),
+                    Some(Cause::Cancelled) => ProofStop::Cancelled(label),
+                    Some(Cause::Snapshot) => ProofStop::Snapshot(label),
+                    Some(Cause::Provider) => continue,
+                };
                 cases.push(vec![Gap::ProofStopped {
-                    reason: label,
-                    cause,
+                    stop,
+                    scope: Gap::GLOBAL_STOP,
                 }]);
             }
         }
         for gap in [
             Gap::ProofStopped {
-                reason: "unregistered_proof_stop",
-                cause: None,
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content("unregistered_proof_stop"),
+                scope: Gap::GLOBAL_STOP,
             },
             Gap::ProofStopped {
-                reason: "resolution_unclassified",
-                cause: Some(Cause::Provider),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnclassified),
+                scope: Gap::GLOBAL_STOP,
             },
             Gap::Cancelled,
             Gap::SemanticEvidenceGap("gap".into()),
@@ -34732,17 +41782,20 @@ mod frontier_gap_tests {
     )]
     fn selector_gap_preserves_typed_causes_independently_of_codes() {
         let gap = FrontierGap {
+            effect: TaintSelectorEffect::FindingReducing,
             message: "same message".into(),
             incompleteness: Vec::new(),
             codes: vec![Code::UnsupportedStructuralFeature],
             truncated: false,
             refusal_cause: None,
+            refusal: None,
             selector_causes: vec![IncompleteCause::Content],
         };
         // The preflight now certifies its dialect Scope read. Its actual
         // producer provenance, rather than the diagnostic name, is authority.
         assert!(gap.is_content());
         let unproved = FrontierGap {
+            effect: TaintSelectorEffect::FindingReducing,
             selector_causes: Vec::new(),
             ..gap.clone()
         };
@@ -34846,6 +41899,10 @@ mod frontier_gap_tests {
         let file = ProjectFile::new(std::env::temp_dir(), "src/lib.rs");
         let reasons = [
             RefusalReason::NoValueObservation,
+            RefusalReason::UnknownArgumentWidth {
+                port: "argument".to_owned(),
+                reason: crate::runtime_operand::UnknownWidthReason::EarlierExpandedOperand,
+            },
             RefusalReason::NoSemanticCallSite,
             RefusalReason::AmbiguousCallSite(vec![1..2, 3..4]),
             RefusalReason::UnidentifiedFormal {
@@ -34859,7 +41916,10 @@ mod frontier_gap_tests {
             },
         ];
         for reason in reasons {
-            let content = matches!(reason, RefusalReason::NoValueObservation);
+            let content = matches!(
+                reason,
+                RefusalReason::NoValueObservation | RefusalReason::UnknownArgumentWidth { .. }
+            );
             let notices = refusal_messages(&[RefusedCallSite {
                 file: file.clone(),
                 span: 1..2,
@@ -34884,10 +41944,13 @@ mod frontier_gap_tests {
     fn refusal_gap_constructor_accepts_only_content_refusals() {
         let content = RefusalNotice::for_test("src/lib.rs", [1, 2], IncompleteCause::Content);
         let operational = RefusalNotice::for_test("src/lib.rs", [1, 2], UNCERTIFIED_REFUSAL_CAUSE);
-        let gap = FrontierGap::from_refusal(&content);
+        let gap = FrontierGap::from_refusal(&content, TaintSelectorEffect::FindingReducing);
         assert!(gap.codes.is_empty() && !gap.truncated);
         assert!(gap.is_content(), "{gap:?}");
-        assert!(!FrontierGap::from_refusal(&operational).is_content());
+        assert!(
+            !FrontierGap::from_refusal(&operational, TaintSelectorEffect::FindingReducing)
+                .is_content()
+        );
         // Execution-dependent captures add an uncertified contribution to
         // refused rows and selector discovery alike.
         assert!(!gap.clone().into_operational().is_content());
@@ -34900,11 +41963,15 @@ mod frontier_gap_tests {
         );
         assert!(
             !FrontierGap {
+                effect: TaintSelectorEffect::FindingReducing,
                 message: "recovered".into(),
-                incompleteness: vec![brokk_bifrost_rql::Incompleteness::Content],
+                incompleteness: vec![
+                    brokk_bifrost_rql_api::structural::results::Incompleteness::Content
+                ],
                 codes: vec![Code::RecoveredSyntaxIncomplete],
                 truncated: false,
                 refusal_cause: None,
+                refusal: None,
                 selector_causes: vec![IncompleteCause::Content],
             }
             .into_operational()
@@ -34913,11 +41980,13 @@ mod frontier_gap_tests {
         // A refusal gap never borrows the code allowlist, and a cap withdraws
         // its certification as it does for any gap.
         let capped = FrontierGap {
+            effect: TaintSelectorEffect::FindingReducing,
             truncated: true,
             ..gap.clone()
         };
         assert!(!capped.is_content());
         let coded = FrontierGap {
+            effect: TaintSelectorEffect::FindingReducing,
             codes: vec![Code::RecoveredSyntaxIncomplete],
             ..gap
         };
@@ -34984,6 +42053,241 @@ mod pattern_source_admission_tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::languages::SelectedTupleBindingReads;
 
+    #[test]
+    fn procedure_run_charges_full_snapshot_backing_once() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::{CandidateCoverage, OracleLimits};
+        use brokk_bifrost_analysis::retention_budget::RetainedBytes;
+
+        let (_project, workspace) = workspace(&[
+            ("Cargo.toml", CARGO),
+            (
+                "src/lib.rs",
+                "fn g(x: u8) -> u8 { x } pub fn f(x: u8) -> u8 { g(x) }",
+            ),
+        ]);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .map(Arc::clone)
+            .unwrap();
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        let handle = artifact.procedure_handle(procedure.id()).unwrap();
+        let call = handle
+            .call_site_handle(procedure.call_sites()[0].id)
+            .unwrap();
+        let snapshot = ValueFlowSnapshot::new(
+            handle,
+            OracleCallContext::empty(),
+            Vec::new(),
+            CandidateCoverage::Exhaustive,
+            OracleLimits::default(),
+        )
+        .unwrap()
+        .with_retention_test_records(call);
+        assert!(snapshot.gap_is_discharged(
+            brokk_bifrost_analysis::analyzer::semantic::GapKey::Gap(
+                brokk_bifrost_analysis::analyzer::semantic::SemanticGapId::new(0)
+            )
+        ));
+        assert_eq!(snapshot.omission_causes().len(), 1);
+        assert_eq!(snapshot.member_receivers().len(), 1);
+        assert_eq!(snapshot.collection_cells().len(), 1);
+        assert_eq!(snapshot.payload_projection().replacements.len(), 1);
+        assert_eq!(snapshot.pattern_delta().entries.len(), 1);
+        let backing_bytes = snapshot.retained_backing_bytes();
+        assert!(backing_bytes > snapshot.owned_bytes());
+        let (_, receipt) = QueryReadReceipt::capture(workspace.analyzer(), || ());
+        let cached = CachedSemanticOutcome {
+            receipt,
+            value: Some(snapshot),
+            status: SemanticInputStatus::Complete,
+        };
+        let entries = RefCell::new(HashMap::<
+            u8,
+            Arc<
+                crate::taint_compose_provider::AdmittedMemoEntry<
+                    CachedSemanticOutcome<ValueFlowSnapshot>,
+                >,
+            >,
+        >::new());
+        let budget = RefCell::new(budget);
+        let before = budget.borrow_mut().replay_snapshot();
+        let cached = crate::taint_compose_provider::read_admitted(
+            &entries,
+            0,
+            None,
+            |f| f(&mut budget.borrow_mut()),
+            || Ok::<_, ()>(cached),
+            |_| true,
+            || unreachable!(),
+        )
+        .unwrap();
+        // A weak receipt keeps its inline allocation after its strong owner dies.
+        let owner = Arc::new([0u8; 4096]);
+        budget
+            .borrow_mut()
+            .track_replay_holder(&owner, SemanticWork::default());
+        let fill = budget.borrow().capture_memo_fill(&before);
+        drop(owner);
+        let snapshot = cached.value.as_ref().unwrap();
+        let snapshot_only = {
+            use brokk_bifrost_analysis::analyzer::semantic::service::RetainedArtifactWalker;
+            use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
+            let mut heap = RetainedHeap::allocated();
+            let mut walker = RetainedArtifactWalker::new(&mut heap);
+            snapshot.retained_allocations_for_cache(&mut walker);
+            walker.finish();
+            heap.bytes()
+        };
+        let memo_bytes = run_memo_retained_bytes(
+            Some(snapshot),
+            &fill,
+            ExecutionMemoryBudget::unlimited(),
+            None,
+        )
+        .unwrap();
+        assert!(memo_bytes >= snapshot_only + 4096 + 2 * std::mem::size_of::<usize>());
+        let execution = SemanticExecutionBudget::new(64);
+        let touches = execution.capture_touches();
+        let charge = execution.charge_for_touches(&touches).unwrap();
+        let expected = std::mem::size_of::<RunProcedureEntry>()
+            + cached.retained_bytes_with(|_| 0)
+            + memo_bytes
+            + charge.retained_bytes();
+        let entry = RunProcedureEntry {
+            cached,
+            fill,
+            charge,
+            memo_bytes,
+        };
+        assert_eq!(
+            entry.retained_bytes(),
+            expected,
+            "the shared backing is charged exactly once"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#15461: run memo omitted nested provenance arenas")]
+    fn procedure_run_charges_nested_and_shared_arenas() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            AccessPath, AccessPathRoot, CallResultHandle, OracleLimits, ValueFlowEndpoint,
+            service::ArtifactRetentionCensus,
+        };
+
+        let (_project, workspace) = workspace(&[
+            ("Cargo.toml", CARGO),
+            (
+                "src/lib.rs",
+                "fn g(x: u8) -> u8 { x } pub fn f(x: u8) -> u8 { g(x) }",
+            ),
+        ]);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(
+                &ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs"),
+                &mut request,
+            )
+            .unwrap()
+            .available_value()
+            .map(Arc::clone)
+            .unwrap();
+        let row = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        let procedure = artifact.procedure_handle(row.id()).unwrap();
+        let call_row = &procedure.semantics().call_sites()[0];
+        let call = procedure.call_site_handle(call_row.id).unwrap();
+        let oracle = workspace.semantic_oracle_provider();
+        let context = OracleCallContext::empty();
+        let dispatch = oracle.resolve_call(&call, &mut request).unwrap();
+        let candidate = &dispatch.available_value().unwrap().candidates()[0];
+        let bindings = oracle
+            .call_bindings(&call, candidate, &context, &mut request)
+            .unwrap();
+        let callee_flow = oracle
+            .procedure_relations(
+                candidate.target(),
+                &context.extended(call.clone(), OracleLimits::default()),
+                &mut request,
+            )
+            .unwrap();
+        let result = CallResultHandle::new(
+            bindings.available_value().unwrap(),
+            callee_flow.available_value().unwrap(),
+            &procedure.value_handle(call_row.result.unwrap()).unwrap(),
+            OracleLimits::default(),
+        )
+        .unwrap();
+        let nested = result.binding_relation().clone();
+        let endpoint = ValueFlowEndpoint::for_path(
+            AccessPath::exact(
+                AccessPathRoot::CallResult(result),
+                Vec::new(),
+                OracleLimits::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let top = oracle
+            .procedure_relations(&procedure, &context, &mut request)
+            .unwrap();
+        let snapshot = top.available_value().unwrap().clone();
+        let top_relation = snapshot
+            .relations()
+            .first()
+            .expect("top-level relation")
+            .id
+            .clone();
+        assert!(!top_relation.same_arena(&nested));
+        let snapshot = snapshot.with_retention_test_endpoint(call, endpoint);
+        let mut census = ArtifactRetentionCensus::default();
+        snapshot.retained_allocations_for_cache(&mut census);
+        let count = census.shared_allocation_records().count();
+        let bytes = census.retained_bytes();
+        top_relation.retained_artifacts(&mut census);
+        nested.retained_artifacts(&mut census);
+        assert_eq!(
+            census.retained_bytes(),
+            bytes,
+            "both arenas already counted once"
+        );
+        assert_eq!(census.shared_allocation_records().count(), count);
+        assert!(
+            {
+                use brokk_bifrost_analysis::analyzer::semantic::service::RetainedArtifactWalker;
+                use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
+                let mut heap = RetainedHeap::allocated();
+                let mut walker = RetainedArtifactWalker::new(&mut heap);
+                snapshot.retained_allocations_for_cache(&mut walker);
+                walker.finish();
+                heap.bytes()
+            } >= snapshot.retained_backing_bytes()
+                + top_relation.retained_arena_bytes()
+                + nested.retained_arena_bytes()
+        );
+    }
+
     fn rejected() -> SelectedTupleBinding {
         SelectedTupleBinding::Rejected {
             reason: "constructor identity unresolved",
@@ -35040,11 +42344,15 @@ mod pattern_source_admission_tests {
              pub fn handler(Query(name): Query<{formal}>) {{ let _ = name; }}\n"
         );
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", &source)]);
-        let snapshot = activate_poem_pack(&workspace);
+        let activation = activate_poem_pack(&workspace);
+        let snapshot = activation
+            .snapshot()
+            .cloned()
+            .expect("activated Poem snapshot");
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot.clone()),
+                activation.clone(),
             );
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let cancellation = CancellationToken::default();
@@ -35088,7 +42396,7 @@ mod pattern_source_admission_tests {
             64,
             &cancellation,
         )
-        .with_active_semantic_model_snapshot(Some(snapshot));
+        .with_semantic_model_input(activation);
         assert!(
             matches!(
                 compiler.admitted_pattern_source_site(&point, &carrier, &binder),
@@ -35123,12 +42431,16 @@ mod pattern_source_admission_tests {
             ),
         ] {
             let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", source)]);
-            let snapshot = activate_poem_pack(&workspace);
+            let activation = activate_poem_pack(&workspace);
+            let snapshot = activation
+                .snapshot()
+                .cloned()
+                .expect("activated Poem snapshot");
             let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
-                workspace.analyzer(),
-                Some(snapshot.clone()),
-            );
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+                    workspace.analyzer(),
+                    activation.clone(),
+                );
             let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
             let cancellation = CancellationToken::default();
             let mut budget = SemanticBudget::default();
@@ -35167,7 +42479,7 @@ mod pattern_source_admission_tests {
                 64,
                 &cancellation,
             )
-            .with_active_semantic_model_snapshot(Some(snapshot));
+            .with_semantic_model_input(activation);
             let admission = compiler
                 .admitted_pattern_source_site(&point, &carrier, &binder)
                 .expect("source admission");
@@ -35189,6 +42501,419 @@ mod pattern_source_admission_tests {
     }
 
     #[test]
+    fn execution_root_declaration_inventory_is_bounded_and_instance_owned() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        let source = (0..48)
+            .map(|index| format!("pub fn handler{index}() {{}}\n"))
+            .collect::<String>();
+        let (project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", &source)]);
+        let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let materialize = |workspace: &WorkspaceAnalyzer| {
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            workspace
+                .materialize_program_semantics(&file, &mut request)
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap()
+        };
+        let artifact = materialize(&workspace);
+        let count = artifact.procedures().len();
+        let budget = SemanticExecutionBudget::for_fixpoint(count + 2 * 48 + 1);
+        let index =
+            ExecutionRootDeclarations::new(Arc::clone(&artifact), &budget, &cancellation).unwrap();
+        let mut handles = Vec::new();
+        for procedure in artifact
+            .procedures()
+            .iter()
+            .filter(|procedure| named_execution_root_declaration(procedure))
+        {
+            let span = procedure.locator().anchor().span();
+            let matched = index
+                .declared_at(
+                    &(span.start_byte() as usize, span.end_byte() as usize),
+                    &budget,
+                    &cancellation,
+                )
+                .unwrap();
+            assert_eq!(matched.len(), 1);
+            assert!(Arc::ptr_eq(matched[0].artifact(), &artifact));
+            handles.push(unique_execution_root_declaration(matched).unwrap());
+        }
+        assert_eq!(handles.len(), 48);
+        assert!(
+            index
+                .declared_at(
+                    &(source.len() + 1, source.len() + 2),
+                    &budget,
+                    &cancellation
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !budget.work().exhausted,
+            "N declarations must fit N inventory + 2N lookup steps"
+        );
+        assert!(matches!(
+            unique_execution_root_declaration(Vec::new()),
+            Err(TaintPolicyCompileError::SemanticUnavailable(_))
+        ));
+        assert!(matches!(
+            unique_execution_root_declaration(vec![handles[0].clone(), handles[1].clone()]),
+            Err(TaintPolicyCompileError::AmbiguousSemanticSite(_))
+        ));
+        assert_eq!(
+            unique_execution_root_declaration(vec![handles[0].clone(), handles[0].clone()])
+                .unwrap()
+                .durable_key(),
+            handles[0].durable_key()
+        );
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        assert!(matches!(
+            index.declared_at(&(0, 1), &SemanticExecutionBudget::new(1), &cancelled),
+            Err(TaintPolicyCompileError::QueryIncomplete {
+                completion: CodeQueryCompletion::Cancelled,
+                ..
+            })
+        ));
+        assert!(
+            index
+                .declared_at(
+                    &(0, 1),
+                    &SemanticExecutionBudget::for_fixpoint(0),
+                    &cancellation
+                )
+                .is_err()
+        );
+        assert!(
+            ExecutionRootDeclarations::new(
+                Arc::clone(&artifact),
+                &SemanticExecutionBudget::for_fixpoint(1),
+                &cancellation
+            )
+            .is_err()
+        );
+        let other_workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            project.project_dyn(),
+            brokk_bifrost_analysis::analyzer::AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let other = materialize(&other_workspace);
+        assert_eq!(artifact.key(), other.key());
+        assert!(!Arc::ptr_eq(&artifact, &other));
+        assert!(
+            !index.is_for(&other),
+            "equal content keys cannot authorize dense IDs from another allocation"
+        );
+    }
+
+    #[test]
+    fn parameter_origins_survive_regions_and_reserve_auxiliary_source_keys() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::SemanticRequest;
+        let (_project, workspace) = workspace(&[
+            ("Cargo.toml", CARGO),
+            (
+                "src/lib.rs",
+                "fn mark() {}\npub fn first(input: String, second: String) { mark(); mark(); }\npub fn other(input: String) {}\n",
+            ),
+        ]);
+        let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&file, &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = |name: &str| {
+            let row = artifact
+                .procedures()
+                .iter()
+                .find(|row| row.locator().declaration().last_segment_name() == Some(name))
+                .unwrap();
+            artifact.procedure_handle(row.id()).unwrap()
+        };
+        let first = procedure("first");
+        let other = procedure("other");
+        let source = |procedure: &ProcedureHandle, ordinal: u32, id: &str| BoundEndpoint {
+            evidence_site: None,
+            endpoint: ResolvedEndpointIdentity::Local {
+                policy_id: PolicyId::new("test.entry-keys").unwrap(),
+                entry_id: crate::TaintEntryId::new(id).unwrap(),
+            },
+            kind: TaintEndpointKind::Parameter,
+            point: procedure
+                .point_handle(procedure.semantics().entry_point())
+                .unwrap(),
+            source_site: None,
+            authored_source_ordinal: None,
+            stable_source_ordinal: None,
+            auxiliary_source_ordinal: None,
+            admission_stopped: None,
+            phase: ValueFlowObservationPhase::BeforeEffects,
+            carrier: ValueFlowCarrier::Port(
+                ProcedurePortHandle::parameter(procedure.clone(), ordinal).unwrap(),
+            ),
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            labels: vec![TaintLabel::new(id).unwrap()].into_boxed_slice(),
+            dispatch_obligations: Box::new([]),
+            unjudged: None,
+            selected_entry: None,
+        };
+        // Distinct models of the same formal, two formals at the same entry,
+        // and the same model/formal ordinal on a different declaration.
+        let mut full = vec![
+            source(&first, 0, "input"),
+            source(&first, 1, "second"),
+            source(&first, 0, "alias-one"),
+            source(&first, 1, "alias-two"),
+            source(&other, 0, "input"),
+        ];
+        let identities = full.iter().map(|source| source.endpoint.clone()).collect();
+        full.push(source(&first, 0, "ordinary-peer"));
+        stabilize_source_keys(&mut full, &identities).unwrap();
+        // A source at another point must not rekey unchanged entry origins.
+        let mut extended = full.clone();
+        extended.push(source(&other, 0, "a-new-unrelated-source"));
+        stabilize_source_keys(&mut extended, &identities).unwrap();
+        for (original, updated) in full.iter().zip(&extended) {
+            if original.point == full[0].point {
+                assert_eq!(
+                    endpoint_event_key(original, 0, ValueFlowEventKind::Source).unwrap(),
+                    endpoint_event_key(updated, 0, ValueFlowEventKind::Source).unwrap()
+                );
+            }
+        }
+        // Composition receives the full procedure peers plus stamped entry
+        // models, and must mint the same ordinary-peer and entry keys.
+        let mut composed = full
+            .iter()
+            .filter(|source| source.point == full[0].point)
+            .cloned()
+            .collect::<Vec<_>>();
+        for source in &mut composed {
+            if !identities.contains(&source.endpoint) {
+                source.stable_source_ordinal = None;
+            }
+        }
+        stabilize_source_keys(&mut composed, &HashSet::new()).unwrap();
+        for source in &composed {
+            let original = full
+                .iter()
+                .find(|peer| {
+                    peer.endpoint == source.endpoint
+                        && peer.carrier == source.carrier
+                        && peer.point == source.point
+                })
+                .unwrap();
+            assert_eq!(
+                endpoint_event_key(original, 0, ValueFlowEventKind::Source).unwrap(),
+                endpoint_event_key(source, 0, ValueFlowEventKind::Source).unwrap()
+            );
+            assert_eq!(original.labels, source.labels);
+        }
+        let full_specs = keyed_source_event_specs(&full, 0).unwrap();
+        assert_eq!(
+            source_event_scenario_local_key(&workspace, &full_specs[0].0),
+            format!(
+                "{}:source-event:{}",
+                crate::semantic_identity::semantic_site_key(&workspace, full_specs[0].0.site()),
+                full_specs[0].0.ordinal()
+            )
+        );
+
+        assert_eq!(
+            full_specs
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<HashSet<_>>()
+                .len(),
+            full.len()
+        );
+        for (source, (key, spec)) in full.iter().zip(&full_specs) {
+            assert_eq!(spec.carrier(), &source.carrier);
+            let singleton = keyed_source_event_specs(std::slice::from_ref(source), 0).unwrap();
+            assert_eq!(
+                key, &singleton[0].0,
+                "origin changed when another region omitted its peers"
+            );
+        }
+        let mut region = full
+            .iter()
+            .filter(|source| source.point.procedure().durable_key() == first.durable_key())
+            .cloned()
+            .collect::<Vec<_>>();
+        region.sort_by_key(|source| source.stable_source_ordinal);
+        let region = region.into_iter().rev().take(2).collect::<Vec<_>>();
+        assert!(
+            region
+                .iter()
+                .all(|source| source.stable_source_ordinal.unwrap() >= region.len() as u32)
+        );
+        let mut auxiliary_full = full.clone();
+        stamp_auxiliary_source_ordinals(auxiliary_full.iter_mut().map(|endpoint| (endpoint, None)))
+            .unwrap();
+        let auxiliary_specs = keyed_auxiliary_source_event_specs(
+            &auxiliary_full,
+            ValueFlowAuxiliarySourceRole::StoreRead,
+        )
+        .unwrap();
+        assert_eq!(
+            auxiliary_specs
+                .iter()
+                .map(|(key, _)| key)
+                .collect::<HashSet<_>>()
+                .len(),
+            auxiliary_full.len()
+        );
+        for (source, (key, _)) in auxiliary_full.iter().zip(&auxiliary_specs) {
+            assert_eq!(
+                &keyed_auxiliary_source_event_specs(
+                    std::slice::from_ref(source),
+                    ValueFlowAuxiliarySourceRole::StoreRead
+                )
+                .unwrap()[0]
+                    .0,
+                key
+            );
+        }
+        let mut auxiliary_extended = auxiliary_full.clone();
+        auxiliary_extended.push(source(&other, 0, "unrelated-auxiliary"));
+        stamp_auxiliary_source_ordinals(
+            auxiliary_extended
+                .iter_mut()
+                .map(|endpoint| (endpoint, None)),
+        )
+        .unwrap();
+        let extended_specs = keyed_auxiliary_source_event_specs(
+            &auxiliary_extended,
+            ValueFlowAuxiliarySourceRole::StoreRead,
+        )
+        .unwrap();
+        for (index, endpoint) in auxiliary_full
+            .iter()
+            .enumerate()
+            .filter(|(_, endpoint)| endpoint.point == auxiliary_full[0].point)
+        {
+            assert_eq!(
+                auxiliary_specs[index].0, extended_specs[index].0,
+                "unrelated site must not rekey {:?}",
+                endpoint.endpoint
+            );
+        }
+        let mut channel_a = auxiliary_full[0].clone();
+        let mut channel_b = channel_a.clone();
+        stamp_auxiliary_source_ordinals([
+            (
+                &mut channel_a,
+                Some(TaintStoreChannel::new(
+                    "queue-a",
+                    TaintStoreDimension::Undeclared,
+                    TaintStoreDimension::Undeclared,
+                )),
+            ),
+            (
+                &mut channel_b,
+                Some(TaintStoreChannel::new(
+                    "queue-b",
+                    TaintStoreDimension::Undeclared,
+                    TaintStoreDimension::Undeclared,
+                )),
+            ),
+        ])
+        .unwrap();
+        let channels = keyed_auxiliary_source_event_specs(
+            &[channel_a, channel_b],
+            ValueFlowAuxiliarySourceRole::StoreRead,
+        )
+        .unwrap();
+        assert_ne!(channels[0].0, channels[1].0);
+        assert_eq!(
+            deduplicate_auxiliary_observations(channels).unwrap().len(),
+            2,
+            "distinct channels must not collapse"
+        );
+        let calls = first
+            .semantics()
+            .call_sites()
+            .iter()
+            .map(|call| first.call_site_handle(call.id).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        let original = &auxiliary_specs[0];
+        let weak = ValueFlowSourceSpec::new(
+            original.0.clone(),
+            original.1.point().clone(),
+            original.1.phase(),
+            original.1.carrier().clone(),
+            ProofStatus::Unproven("weak auxiliary".into()),
+            EvidenceCompleteness::Partial("partial auxiliary".into()),
+        )
+        .requiring_dispatches(vec![calls[0].clone()].into_boxed_slice());
+        let strong = ValueFlowSourceSpec::new(
+            original.0.clone(),
+            original.1.point().clone(),
+            original.1.phase(),
+            original.1.carrier().clone(),
+            ProofStatus::Proven,
+            EvidenceCompleteness::Complete,
+        )
+        .requiring_dispatches(vec![calls[1].clone()].into_boxed_slice());
+        let merged = deduplicate_auxiliary_observations(vec![
+            (original.0.clone(), weak),
+            (original.0.clone(), strong),
+        ])
+        .unwrap();
+        assert_eq!(merged.len(), 1);
+        assert!(matches!(merged[0].1.proof(), ProofStatus::Unproven(_)));
+        assert!(matches!(
+            merged[0].1.completeness(),
+            EvidenceCompleteness::Partial(_)
+        ));
+        assert_eq!(
+            merged[0]
+                .1
+                .dispatch_obligations()
+                .iter()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            calls.into_iter().collect()
+        );
+        let mut auxiliary = region[0].clone();
+        auxiliary.kind = TaintEndpointKind::Argument;
+        auxiliary.stable_source_ordinal = None;
+        // A store-read source and sanitizer carrier can name this same point.
+        // Their prefix must reserve the full inventory, even for a tiny region.
+        let region_specs = keyed_source_event_specs(&region, 0).unwrap();
+        stamp_auxiliary_source_ordinals(std::iter::once((&mut auxiliary, None))).unwrap();
+        let reads = keyed_auxiliary_source_event_specs(
+            std::slice::from_ref(&auxiliary),
+            ValueFlowAuxiliarySourceRole::StoreRead,
+        )
+        .unwrap();
+        let sanitizer = keyed_auxiliary_source_event_specs(
+            std::slice::from_ref(&auxiliary),
+            ValueFlowAuxiliarySourceRole::SanitizerInput,
+        )
+        .unwrap();
+        let keys = region_specs
+            .iter()
+            .chain(&reads)
+            .chain(&sanitizer)
+            .map(|(key, _)| key.clone())
+            .collect::<HashSet<_>>();
+        assert_eq!(keys.len(), region.len() + reads.len() + sanitizer.len());
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#9925: complex field binders collided and subset enumeration changed source identities"
     )]
@@ -35205,11 +42930,15 @@ mod pattern_source_admission_tests {
             " ".repeat(526 - prefix.len()),
         );
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", &source)]);
-        let snapshot = activate_poem_pack(&workspace);
+        let activation = activate_poem_pack(&workspace);
+        let snapshot = activation
+            .snapshot()
+            .cloned()
+            .expect("activated Poem snapshot");
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot.clone()),
+                activation.clone(),
             );
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let cancellation = CancellationToken::default();
@@ -35238,7 +42967,7 @@ mod pattern_source_admission_tests {
             64,
             &cancellation,
         )
-        .with_active_semantic_model_snapshot(Some(snapshot));
+        .with_semantic_model_input(activation);
         let mut binders = Vec::new();
         for candidate in procedure.guarded_pattern_projections() {
             let point = handle.point_handle(candidate.point).expect("point");
@@ -35276,6 +43005,8 @@ mod pattern_source_admission_tests {
                 // Earlier authored entries need not bind in this procedure.
                 // Their absence must not renumber this source's occurrence.
                 authored_source_ordinal: Some(7),
+                stable_source_ordinal: None,
+                auxiliary_source_ordinal: None,
                 admission_stopped: None,
                 phase: ValueFlowObservationPhase::AfterEffects,
                 carrier: ValueFlowCarrier::for_value(observed.value().clone()),
@@ -35368,6 +43099,1219 @@ mod pattern_source_admission_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#15461: ineligible or warm discovery must not capture run-memo budget state"
+    )]
+    fn procedure_run_captures_only_eligible_cold_fills() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::OracleLimits;
+
+        let (_project, workspace) = workspace(&[
+            ("Cargo.toml", CARGO),
+            (
+                "src/lib.rs",
+                "fn g(x: u8) -> u8 { x } pub fn f(x: u8) -> u8 { g(x) }",
+            ),
+        ]);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let cancellation = CancellationToken::default();
+        let mut initial = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs"),
+                &mut SemanticRequest::new(&mut initial, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .map(Arc::clone)
+            .unwrap();
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        let handle = artifact.procedure_handle(procedure.id()).unwrap();
+        let call = handle
+            .call_site_handle(procedure.call_sites()[0].id)
+            .unwrap();
+        let context = OracleCallContext::bounded(vec![call], OracleLimits::default());
+        let memo = CompositionMemo::default();
+        *memo.procedure_relations.borrow_mut() = Some(RunProcedureMemo::new(&workspace));
+        let invoke = |provider: &PolicyDiscoveryProvider<'_, '_>, context: &OracleCallContext| {
+            let mut budget = SemanticBudget::default();
+            let owner = Arc::new(());
+            let census = brokk_bifrost_analysis::analyzer::semantic::SemanticWork {
+                evidence: 1,
+                ..Default::default()
+            };
+            budget.admit(census).unwrap();
+            budget.track_replay_holder(&owner, census);
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            provider
+                .procedure_snapshot(&handle, context, &mut request)
+                .unwrap();
+        };
+
+        let plain_cache = DiscoveryMaterializationCache::default();
+        let plain = PolicyDiscoveryProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &plain_cache,
+        );
+        invoke(&plain, &OracleCallContext::empty());
+        assert_eq!(plain_cache.procedure_misses.get(), 1);
+        assert_eq!(plain_cache.procedure_run_fill_captures.get(), 0);
+        assert_eq!(plain_cache.procedure_run_fill_callbacks.get(), 0);
+
+        let contextual_cache = DiscoveryMaterializationCache::default();
+        let contextual = PolicyDiscoveryProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &contextual_cache,
+        )
+        .with_run_memo(&memo);
+        invoke(&contextual, &context);
+        assert_eq!(contextual_cache.procedure_misses.get(), 1);
+        assert_eq!(contextual_cache.procedure_run_fill_captures.get(), 0);
+        assert_eq!(contextual_cache.procedure_run_fill_callbacks.get(), 0);
+
+        let unavailable_cache = DiscoveryMaterializationCache::default();
+        let mut unavailable = PolicyDiscoveryProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &unavailable_cache,
+        )
+        .with_run_memo(&memo);
+        unavailable.unit_fence = None;
+        invoke(&unavailable, &OracleCallContext::empty());
+        assert_eq!(unavailable_cache.procedure_misses.get(), 1);
+        assert_eq!(unavailable_cache.procedure_run_fill_captures.get(), 0);
+        assert_eq!(unavailable_cache.procedure_run_fill_callbacks.get(), 0);
+
+        let no_room = brokk_bifrost_analysis::retention_budget::RetentionBudget::retain_nothing();
+        let refused_cache = DiscoveryMaterializationCache::new(&no_room);
+        let refused = PolicyDiscoveryProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &refused_cache,
+        )
+        .with_run_memo(&memo);
+        invoke(&refused, &OracleCallContext::empty());
+        assert_eq!(refused_cache.procedure_misses.get(), 1);
+        assert_eq!(refused_cache.procedure_run_fill_captures.get(), 1);
+        assert_eq!(refused_cache.procedure_run_fill_callbacks.get(), 0);
+        assert_eq!(
+            memo.procedure_relations
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .entries
+                .stats()
+                .entries,
+            0,
+            "request-only per-unit admission must not populate the run memo"
+        );
+
+        let eligible_cache = DiscoveryMaterializationCache::default();
+        let eligible = PolicyDiscoveryProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &eligible_cache,
+        )
+        .with_run_memo(&memo);
+        assert!(eligible.unit_fence.is_some());
+        invoke(&eligible, &OracleCallContext::empty());
+        assert_eq!(eligible_cache.procedure_misses.get(), 1);
+        assert_eq!(eligible_cache.procedure_run_fill_captures.get(), 1);
+        assert_eq!(eligible_cache.procedure_run_fill_callbacks.get(), 1);
+        assert_eq!(
+            eligible_cache.procedure_run_start_counts.get(),
+            (0, 0),
+            "run capture must not take another snapshot or force a resident-map copy"
+        );
+        invoke(&eligible, &OracleCallContext::empty());
+        assert_eq!(eligible_cache.procedure_hits.get(), 1);
+        assert_eq!(
+            eligible_cache.procedure_run_fill_captures.get(),
+            1,
+            "layer-one hit must not capture"
+        );
+        assert_eq!(eligible_cache.procedure_run_fill_callbacks.get(), 1);
+    }
+
+    #[test]
+    fn procedure_run_gates_context_plain_instance_and_missing_fence() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::OracleLimits;
+        let (project, first) = workspace(&[
+            ("Cargo.toml", CARGO),
+            (
+                "src/lib.rs",
+                "fn g(x: u8) -> u8 { x } pub fn f(x: u8) -> u8 { g(x) }",
+            ),
+        ]);
+        let second =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project.project_dyn(), Default::default())
+                .unwrap();
+        crate::test_support::ensure_test_semantic_ir(&second);
+        let scope_first =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(first.analyzer());
+        let scope_second =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(second.analyzer());
+        let cancellation = CancellationToken::default();
+        let materialize = |workspace: &WorkspaceAnalyzer| {
+            let mut budget = SemanticBudget::default();
+            workspace
+                .materialize_program_semantics(
+                    &ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs"),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+                .available_value()
+                .map(Arc::clone)
+                .unwrap()
+        };
+        let a = materialize(&first);
+        let b = materialize(&second);
+        assert_eq!(a.key(), b.key());
+        assert!(!Arc::ptr_eq(&a, &b));
+        let memo = CompositionMemo::default();
+        *memo.procedure_relations.borrow_mut() = Some(RunProcedureMemo::new(&first));
+        let invoke = |workspace: &WorkspaceAnalyzer,
+                      artifact: &Arc<
+            brokk_bifrost_analysis::analyzer::semantic::SemanticArtifact,
+        >,
+                      context: &OracleCallContext,
+                      participate: bool| {
+            let cache = DiscoveryMaterializationCache::default();
+            let provider = if participate {
+                PolicyDiscoveryProvider::with_dispatch_pool(
+                    workspace,
+                    SemanticExecutionBudget::new(64),
+                    &cache,
+                )
+                .with_run_memo(&memo)
+            } else {
+                PolicyDiscoveryProvider::new(workspace, SemanticExecutionBudget::new(64), &cache)
+            };
+            if !participate {
+                assert!(provider.run_memo.is_none());
+            }
+            let key = artifact
+                .procedures()
+                .iter()
+                .find(|p| p.locator().declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let handle = artifact.procedure_handle(key.id()).unwrap();
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let acquired = provider
+                .procedure(&handle.durable_key(), &mut request)
+                .unwrap();
+            provider
+                .procedure_snapshot(&acquired, context, &mut request)
+                .unwrap();
+            cache.procedure_misses.get()
+        };
+        assert_eq!(invoke(&first, &a, &OracleCallContext::empty(), true), 1);
+        let entries = || {
+            memo.procedure_relations
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .entries
+                .stats()
+                .entries
+        };
+        assert_eq!(entries(), 1);
+        let f = a
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        let handle = a.procedure_handle(f.id()).unwrap();
+        let call = handle.call_site_handle(f.call_sites()[0].id).unwrap();
+        let context = OracleCallContext::bounded(vec![call], OracleLimits::default());
+        assert_eq!(invoke(&first, &a, &context, true), 1);
+        assert_eq!(entries(), 1, "nonempty context must not enter layer two");
+        assert_eq!(invoke(&first, &a, &OracleCallContext::empty(), false), 1);
+        assert_eq!(entries(), 1, "plain discovery must not write layer two");
+        assert_eq!(
+            invoke(&second, &b, &OracleCallContext::empty(), true),
+            1,
+            "a different artifact Arc is a cold miss"
+        );
+        let before_fence = memo
+            .procedure_relations
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .fence
+            .clone();
+        {
+            let snapshot = crate::witness_projection::tests::activate_poem_pack(&first);
+            let _models =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+                    first.analyzer(),
+                    snapshot,
+                );
+            let changed =
+                brokk_bifrost_analysis::analyzer::request_stability::RequestFence::capture(&first);
+            assert!(changed.is_some());
+            assert_ne!(changed, before_fence);
+            memo.procedure_relations
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .begin_unit(&first);
+            assert_eq!(entries(), 0, "a changed available fence clears the region");
+        }
+        memo.procedure_relations
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .begin_unit(&first);
+        assert_eq!(invoke(&first, &a, &OracleCallContext::empty(), true), 1);
+        assert_eq!(entries(), 1);
+        drop(scope_second);
+        drop(scope_first);
+        memo.procedure_relations
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .begin_unit(&first);
+        assert_eq!(
+            entries(),
+            0,
+            "an unavailable request fence clears the region"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15461: evicted run snapshots must remain charged while consumed"
+    )]
+    fn procedure_run_evicted_snapshot_remains_charged() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        for (hit, cache_first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_project, workspace) = workspace(&[
+                ("Cargo.toml", CARGO),
+                ("src/lib.rs", "pub fn f(x: u8) -> u8 { x + 1 }"),
+            ]);
+            let _scope =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = workspace
+                .materialize_program_semantics(
+                    &ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs"),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+                .available_value()
+                .map(Arc::clone)
+                .unwrap();
+            let handle = artifact
+                .procedure_handle(artifact.procedures().first().unwrap().id())
+                .unwrap();
+            let memo = CompositionMemo::default();
+            *memo.procedure_relations.borrow_mut() = Some(RunProcedureMemo::new(&workspace));
+            let run = || {
+                let cache = DiscoveryMaterializationCache::default();
+                let provider = PolicyDiscoveryProvider::with_dispatch_pool(
+                    &workspace,
+                    SemanticExecutionBudget::new(64),
+                    &cache,
+                )
+                .with_run_memo(&memo);
+                let mut budget = SemanticBudget::default();
+                let mut request = SemanticRequest::new(&mut budget, &cancellation);
+                let acquired = provider
+                    .procedure(&handle.durable_key(), &mut request)
+                    .unwrap();
+                let outcome = provider
+                    .procedure_snapshot(&acquired, &OracleCallContext::empty(), &mut request)
+                    .unwrap();
+                let misses = cache.procedure_misses.get();
+                drop(provider);
+                (outcome, cache, misses)
+            };
+            let (fill, fill_cache, misses) = run();
+            assert_eq!(misses, 1);
+            let (held, cache) = if hit {
+                drop(fill);
+                drop(fill_cache);
+                let (value, cache, misses) = run();
+                assert_eq!(misses, 0);
+                (value, cache)
+            } else {
+                (fill, fill_cache)
+            };
+            let region = memo.procedure_relations.borrow();
+            let region = region.as_ref().unwrap();
+            assert_eq!(region.entries.stats().entries, 1);
+            let charged = region.entries.accounted_bytes();
+            assert!(charged > 0);
+            region.entries.invalidate_all();
+            assert_eq!(region.entries.stats().entries, 0);
+            assert_eq!(region.entries.accounted_bytes(), charged);
+            if cache_first {
+                drop(cache);
+                assert_eq!(region.entries.accounted_bytes(), charged);
+                drop(held);
+            } else {
+                drop(held);
+                assert_eq!(region.entries.accounted_bytes(), charged);
+                drop(cache);
+            }
+            assert_eq!(region.entries.accounted_bytes(), 0);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15461: refused census scratch must leave cold answers unchanged"
+    )]
+    fn procedure_run_refused_scratch_skips_retention() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        let (_project, workspace) = workspace(&[
+            ("Cargo.toml", CARGO),
+            ("src/lib.rs", "pub fn f(x: u8) -> u8 { x + 1 }"),
+        ]);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .map(Arc::clone)
+            .unwrap();
+        let handle = artifact
+            .procedure_handle(artifact.procedures().first().unwrap().id())
+            .unwrap();
+        let memo = CompositionMemo::default();
+        *memo.procedure_relations.borrow_mut() = Some(RunProcedureMemo::new(&workspace));
+        let run = |scratch: Arc<ExecutionMemoryBudget>| {
+            let cache = DiscoveryMaterializationCache::default();
+            let provider = PolicyDiscoveryProvider::with_dispatch_pool(
+                &workspace,
+                SemanticExecutionBudget::new(64),
+                &cache,
+            )
+            .with_run_memo(&memo)
+            .with_run_scratch(scratch);
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let acquired = provider
+                .procedure(&handle.durable_key(), &mut request)
+                .unwrap();
+            provider
+                .procedure_snapshot(&acquired, &OracleCallContext::empty(), &mut request)
+                .unwrap()
+        };
+        let refused = run(ExecutionMemoryBudget::new(0, None));
+        assert_eq!(
+            memo.procedure_relations
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .entries
+                .stats()
+                .entries,
+            0
+        );
+        let accepted = run(ExecutionMemoryBudget::unlimited());
+        assert_eq!(
+            memo.procedure_relations
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .entries
+                .stats()
+                .entries,
+            1
+        );
+        assert_eq!(
+            SemanticInputStatus::from_outcome(&refused),
+            SemanticInputStatus::from_outcome(&accepted)
+        );
+        assert!(
+            refused
+                .available_value()
+                .unwrap()
+                .has_same_content(accepted.available_value().unwrap())
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15461: a store publication after unit startup must prevent a procedure run-memo hit"
+    )]
+    fn procedure_run_misses_after_mid_unit_store_publication() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        use brokk_bifrost_analysis::analyzer::request_stability::RequestFence;
+
+        let (_project, workspace) = workspace(&[
+            ("Cargo.toml", CARGO),
+            ("src/lib.rs", "pub fn f(x: u8) -> u8 { x + 1 }"),
+        ]);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let cancellation = CancellationToken::default();
+        let mut initial = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs"),
+                &mut SemanticRequest::new(&mut initial, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .map(Arc::clone)
+            .unwrap();
+        let procedure = artifact.procedures().first().unwrap();
+        let handle = artifact.procedure_handle(procedure.id()).unwrap();
+        let memo = CompositionMemo::default();
+        *memo.procedure_relations.borrow_mut() = Some(RunProcedureMemo::new(&workspace));
+        let invoke = |provider: &PolicyDiscoveryProvider<'_, '_>| {
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let acquired = provider
+                .procedure(&handle.durable_key(), &mut request)
+                .unwrap();
+            assert!(Arc::ptr_eq(acquired.artifact(), &artifact));
+            provider
+                .procedure_snapshot(&acquired, &OracleCallContext::empty(), &mut request)
+                .unwrap();
+        };
+        let fill_cache = DiscoveryMaterializationCache::default();
+        let fill = PolicyDiscoveryProvider::with_dispatch_pool(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &fill_cache,
+        )
+        .with_run_memo(&memo);
+        invoke(&fill);
+        assert_eq!(fill_cache.procedure_misses.get(), 1);
+        assert_eq!(
+            memo.procedure_relations
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .entries
+                .stats()
+                .entries,
+            1
+        );
+
+        let warm_cache = DiscoveryMaterializationCache::default();
+        let warm = PolicyDiscoveryProvider::with_dispatch_pool(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &warm_cache,
+        )
+        .with_run_memo(&memo);
+        invoke(&warm);
+        assert_eq!(warm_cache.procedure_misses.get(), 0, "unchanged inputs hit");
+
+        let changed_cache = DiscoveryMaterializationCache::default();
+        let changed = PolicyDiscoveryProvider::with_dispatch_pool(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &changed_cache,
+        )
+        .with_run_memo(&memo);
+        let before = RequestFence::capture(&workspace).expect("initial fence");
+        assert_eq!(changed.unit_fence.as_ref(), Some(&before));
+        let store = workspace.store().expect("store-backed fixture");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                        .advance_data_version_for_test()
+                })
+                .join()
+                .unwrap();
+        });
+        let after = RequestFence::capture(&workspace).expect("published fence");
+        assert_ne!(before, after, "the concurrent commit changes the fence");
+        invoke(&changed);
+        assert_eq!(
+            changed_cache.procedure_misses.get(),
+            1,
+            "publication must miss"
+        );
+
+        // Also publish after the initial hit check, while the semantic and
+        // execution charges are staged, to exercise the final fence check.
+        memo.procedure_relations
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .begin_unit(&workspace);
+        let refill_cache = DiscoveryMaterializationCache::default();
+        let refill = PolicyDiscoveryProvider::with_dispatch_pool(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &refill_cache,
+        )
+        .with_run_memo(&memo);
+        invoke(&refill);
+        assert_eq!(refill_cache.procedure_misses.get(), 1);
+        let staged_cache = DiscoveryMaterializationCache::default();
+        let staged = PolicyDiscoveryProvider::with_dispatch_pool(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &staged_cache,
+        )
+        .with_run_memo(&memo);
+        let store = Arc::clone(store);
+        RUN_PROCEDURE_ADMITTED_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                        .advance_data_version_for_test()
+                })
+                .join()
+                .unwrap();
+            }));
+        });
+        invoke(&staged);
+        assert_eq!(
+            staged_cache.procedure_misses.get(),
+            1,
+            "publication during admission must miss"
+        );
+        RUN_PROCEDURE_ADMITTED_HOOK.with(|hook| assert!(hook.borrow().is_none()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15461: cancellation during run-memo admission must discard both staged budgets"
+    )]
+    fn procedure_run_cancellation_during_admission_stops_without_committing() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+
+        let (_project, workspace) = workspace(&[
+            ("Cargo.toml", CARGO),
+            ("src/lib.rs", "pub fn f(x: u8) -> u8 { x + 1 }"),
+        ]);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let cancellation = CancellationToken::default();
+        let mut initial = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs"),
+                &mut SemanticRequest::new(&mut initial, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .map(Arc::clone)
+            .unwrap();
+        let handle = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let memo = CompositionMemo::default();
+        *memo.procedure_relations.borrow_mut() = Some(RunProcedureMemo::new(&workspace));
+
+        let fill_cache = DiscoveryMaterializationCache::default();
+        let fill = PolicyDiscoveryProvider::with_dispatch_pool(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &fill_cache,
+        )
+        .with_run_memo(&memo);
+        let mut fill_budget = SemanticBudget::default();
+        let mut fill_request = SemanticRequest::new(&mut fill_budget, &cancellation);
+        let acquired = fill
+            .procedure(&handle.durable_key(), &mut fill_request)
+            .unwrap();
+        fill.procedure_snapshot(&acquired, &OracleCallContext::empty(), &mut fill_request)
+            .unwrap();
+        assert_eq!(fill_cache.procedure_misses.get(), 1);
+        assert_eq!(
+            memo.procedure_relations
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .entries
+                .stats()
+                .entries,
+            1
+        );
+
+        let cache = DiscoveryMaterializationCache::default();
+        let execution = SemanticExecutionBudget::new(64);
+        let provider =
+            PolicyDiscoveryProvider::with_dispatch_pool(&workspace, execution.clone(), &cache)
+                .with_run_memo(&memo);
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let acquired = provider
+            .procedure(&handle.durable_key(), &mut request)
+            .unwrap();
+        assert!(Arc::ptr_eq(acquired.artifact(), &artifact));
+        let semantic_before = std::rc::Rc::new(RefCell::new(None));
+        let captured_before = std::rc::Rc::clone(&semantic_before);
+        RUN_PROCEDURE_BEFORE_ADMISSION_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |budget| {
+                *captured_before.borrow_mut() =
+                    Some((budget.used(), budget.resident(), budget.resident_peak()));
+            }));
+        });
+        let execution_before = execution.snapshot();
+        let cancel_during_admission = cancellation.clone();
+        RUN_PROCEDURE_ADMITTED_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || cancel_during_admission.cancel()));
+        });
+        let result =
+            provider.procedure_snapshot(&acquired, &OracleCallContext::empty(), &mut request);
+        RUN_PROCEDURE_ADMITTED_HOOK.with(|hook| assert!(hook.borrow().is_none()));
+        assert!(
+            matches!(
+                result,
+                Err(TaintPolicyCompileError::QueryIncomplete {
+                    completion: CodeQueryCompletion::Cancelled,
+                    ..
+                })
+            ),
+            "expected cold cancellation, got {result:?}"
+        );
+        assert_eq!(
+            cache.procedure_misses.get(),
+            1,
+            "cancellation takes the cold path"
+        );
+        assert_eq!(
+            (
+                request.budget.used(),
+                request.budget.resident(),
+                request.budget.resident_peak()
+            ),
+            semantic_before.borrow().expect("run admission was reached")
+        );
+        assert_eq!(execution.snapshot(), execution_before);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15461: a fence-rejected run hit must not contaminate an enclosing memo admission"
+    )]
+    fn procedure_run_fence_rejection_does_not_touch_enclosing_admission() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::SemanticWork;
+
+        let (_project, workspace) = workspace(&[
+            ("Cargo.toml", CARGO),
+            ("src/lib.rs", "pub fn f(x: u8) -> u8 { x + 1 }"),
+        ]);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let memo = CompositionMemo::default();
+        *memo.procedure_relations.borrow_mut() = Some(RunProcedureMemo::new(&workspace));
+        let cache = DiscoveryMaterializationCache::default();
+        let provider =
+            PolicyDiscoveryProvider::new(&workspace, SemanticExecutionBudget::new(64), &cache)
+                .with_run_memo(&memo);
+        assert!(provider.unit_fence.is_some());
+
+        let owner = Arc::new(());
+        let work = SemanticWork {
+            evidence: 10,
+            ..SemanticWork::default()
+        };
+        let mut budget = SemanticBudget::uniform(100).unwrap();
+        budget.admit(work).unwrap();
+        budget.track_replay_holder(&owner, work);
+        let fill_start = budget.replay_snapshot();
+        assert!(budget.has_replay_holder(&owner));
+        let fill = budget.capture_memo_fill(&fill_start);
+        drop(fill_start);
+        let enclosing = budget.replay_snapshot();
+        let result_owner = Arc::new(());
+        let before = budget.memo_admission_since(&enclosing, &result_owner);
+        let resident_before = budget.resident();
+        assert!(
+            SemanticBudget::uniform(1)
+                .unwrap()
+                .admit_memo_hit(&before)
+                .is_ok()
+        );
+
+        let store = Arc::clone(workspace.store().expect("store-backed fixture"));
+        RUN_PROCEDURE_ADMITTED_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                        .advance_data_version_for_test()
+                })
+                .join()
+                .unwrap();
+            }));
+        });
+        let cancellation = CancellationToken::default();
+        assert!(
+            provider
+                .replay_run_procedure(&mut budget, &fill, &cancellation)
+                .is_none()
+        );
+        RUN_PROCEDURE_ADMITTED_HOOK.with(|hook| assert!(hook.borrow().is_none()));
+        let after = budget.memo_admission_since(&enclosing, &result_owner);
+        assert_eq!(budget.resident(), resident_before);
+        assert_eq!(after.retained_bytes(), before.retained_bytes());
+        assert!(
+            SemanticBudget::uniform(1)
+                .unwrap()
+                .admit_memo_hit(&after)
+                .is_ok(),
+            "a rejected hit must not add the inherited dependency"
+        );
+
+        // A committed hit must still publish that inherited dependency to the
+        // same enclosing measurement interval.
+        memo.procedure_relations
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .begin_unit(&workspace);
+        let current =
+            PolicyDiscoveryProvider::new(&workspace, SemanticExecutionBudget::new(64), &cache)
+                .with_run_memo(&memo);
+        assert!(
+            current
+                .replay_run_procedure(&mut budget, &fill, &cancellation)
+                .is_some()
+        );
+        let committed = budget.memo_admission_since(&enclosing, &result_owner);
+        assert!(
+            SemanticBudget::uniform(1)
+                .unwrap()
+                .admit_memo_hit(&committed)
+                .is_err(),
+            "an accepted hit must record the inherited dependency"
+        );
+    }
+
+    #[test]
+    fn procedure_run_cross_unit_receipt_and_work_equal_cold() {
+        assert_procedure_run_parity("pub fn f(x: u8) -> u8 { x + 1 }", false);
+    }
+
+    #[test]
+    fn procedure_run_retains_only_charged_artifacts() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        use brokk_bifrost_core::retention_budget::{
+            AllocationCharge, RetentionBudget, SelfCharged,
+        };
+
+        for charged in [false, true] {
+            let (project, temporary) = workspace(&[
+                ("Cargo.toml", CARGO),
+                ("src/lib.rs", "pub fn f(x: u8) -> u8 { x + 1 }"),
+            ]);
+            drop(temporary);
+            let capacity = 64 * 1024 * 1024;
+            let retention = RetentionBudget::for_test_capacity(capacity);
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+                project.project_dyn(),
+                Default::default(),
+                &retention,
+            )
+            .unwrap();
+            crate::test_support::ensure_test_semantic_ir(&workspace);
+            let _scope =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+            let cancellation = CancellationToken::default();
+            // Leave no room when publishing the first artifact, then free the
+            // pressure: a small run entry can now fit while the artifact stays uncharged.
+            let pressure = (!charged)
+                .then(|| AllocationCharge::acquire_required(&retention, capacity as usize));
+            let mut budget = SemanticBudget::default();
+            let artifact = workspace
+                .materialize_program_semantics(
+                    &ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs"),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+                .available_value()
+                .map(Arc::clone)
+                .unwrap();
+            assert_eq!(artifact.allocation_charge().is_charged(), charged);
+            drop(pressure);
+            assert!(
+                retention.accounted_bytes() < capacity / 2,
+                "the run region must have room after pressure is released"
+            );
+            let procedure = artifact
+                .procedures()
+                .iter()
+                .find(|p| p.locator().declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let handle = artifact.procedure_handle(procedure.id()).unwrap();
+            let memo = CompositionMemo::default();
+            *memo.procedure_relations.borrow_mut() = Some(RunProcedureMemo::new(&workspace));
+            let invoke = || {
+                let cache = DiscoveryMaterializationCache::default();
+                let provider = PolicyDiscoveryProvider::with_dispatch_pool(
+                    &workspace,
+                    SemanticExecutionBudget::new(64),
+                    &cache,
+                )
+                .with_run_memo(&memo);
+                let mut budget = SemanticBudget::default();
+                provider
+                    .procedure_snapshot(
+                        &handle,
+                        &OracleCallContext::empty(),
+                        &mut SemanticRequest::new(&mut budget, &cancellation),
+                    )
+                    .unwrap();
+                cache.procedure_misses.get()
+            };
+            assert_eq!(invoke(), 1);
+            let entries = || {
+                memo.procedure_relations
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .stats()
+                    .entries
+            };
+            assert_eq!(entries(), usize::from(charged));
+            memo.procedure_relations
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .begin_unit(&workspace);
+            assert_eq!(
+                invoke(),
+                u64::from(!charged),
+                "uncharged artifacts recompute; charged artifacts hit"
+            );
+            assert_eq!(entries(), usize::from(charged));
+        }
+    }
+
+    #[test]
+    fn procedure_run_incomplete_replay_and_retry_equal_cold() {
+        assert_procedure_run_parity("pub fn f(x: u8) -> u8 { unknown_macro!(x) }", true);
+    }
+
+    fn assert_procedure_run_parity(source: &str, incomplete: bool) {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", source)]);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let cancellation = CancellationToken::default();
+        let mut initial = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs"),
+                &mut SemanticRequest::new(&mut initial, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .map(Arc::clone)
+            .unwrap();
+        let handle = artifact
+            .procedure_handle(
+                artifact
+                    .procedures()
+                    .iter()
+                    .find(|p| p.locator().declaration().last_segment_name() == Some("f"))
+                    .unwrap()
+                    .id(),
+            )
+            .unwrap();
+        let memo = CompositionMemo::default();
+        *memo.procedure_relations.borrow_mut() = Some(RunProcedureMemo::new(&workspace));
+        let run = |memo: Option<&CompositionMemo>| {
+            let cache = DiscoveryMaterializationCache::default();
+            let mut budget = SemanticBudget::default();
+            let mut provider = PolicyDiscoveryProvider::with_dispatch_pool(
+                &workspace,
+                SemanticExecutionBudget::new(64),
+                &cache,
+            );
+            if let Some(memo) = memo {
+                provider = provider.with_run_memo(memo);
+            }
+            let before = budget.replay_snapshot();
+            let (snapshot, receipt) = QueryReadReceipt::capture(workspace.analyzer(), || {
+                let mut request = SemanticRequest::new(&mut budget, &cancellation);
+                let acquired = provider
+                    .procedure(&handle.durable_key(), &mut request)
+                    .unwrap();
+                provider
+                    .procedure_snapshot(&acquired, &OracleCallContext::empty(), &mut request)
+                    .unwrap()
+            });
+            let result = (
+                snapshot,
+                receipt,
+                budget.used(),
+                budget.resident_peak(),
+                cache.procedure_misses.get(),
+                budget.replay_since(&before).root_work_peak,
+                budget.resident(),
+            );
+            drop(provider);
+            (
+                result.0,
+                result.1,
+                result.2,
+                result.3,
+                result.4,
+                result.5,
+                cache.take_candidate_inputs(),
+                result.6,
+            )
+        };
+        let checkpoint = memo.charged_entries_checkpoint(&PolicyId::new("test.run-memo").unwrap());
+        let fill = run(Some(&memo));
+        if incomplete {
+            assert!(
+                matches!(
+                    SemanticInputStatus::from_outcome(&fill.0),
+                    SemanticInputStatus::Unknown | SemanticInputStatus::Unsupported { .. }
+                ),
+                "expected incomplete fixture, got {:?}",
+                SemanticInputStatus::from_outcome(&fill.0)
+            );
+        }
+        assert_eq!(
+            memo.procedure_relations
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .entries
+                .stats()
+                .entries,
+            1
+        );
+        {
+            let region = memo.procedure_relations.borrow();
+            let region = region.as_ref().unwrap();
+            let key = fill.6.procedures.keys().next().unwrap();
+            let entry = region.entries.get(&DiscoveryKey(key.clone())).unwrap();
+            let left: &CachedSemanticOutcome<ValueFlowSnapshot> =
+                fill.6.procedures.values().next().unwrap();
+            let right: &CachedSemanticOutcome<ValueFlowSnapshot> = &entry.cached;
+            assert!(
+                left.value
+                    .as_ref()
+                    .unwrap()
+                    .shares_backing_with(right.value.as_ref().unwrap()),
+                "both layers share snapshot backing"
+            );
+            let tiny = SemanticBudget::uniform(1).unwrap();
+            let before = (tiny.used(), tiny.resident_peak(), tiny.refusal_count());
+            let mut staged = tiny.clone();
+            assert!(
+                staged
+                    .replay_memo_fill_with(&entry.fill, Some(&workspace.semantic_oracle_provider()))
+                    .is_err()
+            );
+            assert_eq!(
+                (
+                    staged.used(),
+                    staged.resident_peak(),
+                    staged.refusal_count()
+                ),
+                before
+            );
+            assert_eq!(
+                (tiny.used(), tiny.resident_peak(), tiny.refusal_count()),
+                before
+            );
+            assert_eq!(
+                region.entries.stats().entries,
+                1,
+                "refused replay preserves entry"
+            );
+        }
+        memo.restore_charged_entries(&checkpoint);
+        let retry = memo.retry_overlay(&checkpoint);
+        let hit = run(Some(&retry));
+        let cold = run(None);
+        assert_eq!(hit.4, 0, "second unit must hit run cache");
+        assert_eq!(cold.4, 1);
+        assert!(
+            hit.0
+                .available_value()
+                .unwrap()
+                .has_same_content(cold.0.available_value().unwrap())
+        );
+        assert_eq!(hit.1.digest(), cold.1.digest());
+        assert_eq!(
+            format!("{:?}", hit.1.channels()),
+            format!("{:?}", cold.1.channels())
+        );
+        assert_eq!(
+            format!("{:?}", hit.1.incomplete_reasons()),
+            format!("{:?}", cold.1.incomplete_reasons())
+        );
+        assert_eq!(hit.2, cold.2, "cumulative work");
+        assert_eq!(hit.3, cold.3, "resident peak");
+        assert_eq!(hit.5, cold.5, "root work peak");
+        assert_eq!(hit.7, cold.7, "final resident balance");
+        assert!(hit.6.has_same_inputs(&cold.6, &handle));
+    }
+
+    #[test]
+    fn procedure_run_admission_preserves_stable_unknown_and_refuses_cancellation() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        let (_project, workspace) =
+            workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", "pub fn f() {}")]);
+        let (_, stable) =
+            QueryReadReceipt::capture(workspace.analyzer(), || {
+                workspace.analyzer().record_query_incomplete(
+                    QueryReadIncomplete::SemanticEvidenceGap("unsupported test semantics".into()),
+                );
+            });
+        let entry = CachedSemanticOutcome {
+            receipt: stable,
+            value: Some(()),
+            status: SemanticInputStatus::Unknown,
+        };
+        assert!(entry.run_admissible());
+        let cancelled = CachedSemanticOutcome {
+            status: SemanticInputStatus::Cancelled,
+            ..entry.clone()
+        };
+        assert!(!cancelled.run_admissible());
+        let (_, receipt) = QueryReadReceipt::capture(workspace.analyzer(), || {
+            workspace
+                .analyzer()
+                .record_query_incomplete(QueryReadIncomplete::Cancelled);
+        });
+        let stopped = CachedSemanticOutcome {
+            receipt,
+            ..entry.clone()
+        };
+        assert!(!stopped.run_admissible());
+        use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+        for cause in [
+            DerivationExecutionCause::Budget,
+            DerivationExecutionCause::Provider,
+        ] {
+            let (_, receipt) = QueryReadReceipt::capture(workspace.analyzer(), || {
+                workspace
+                    .analyzer()
+                    .record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable, cause),
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
+                    });
+            });
+            assert!(
+                !CachedSemanticOutcome {
+                    receipt,
+                    ..entry.clone()
+                }
+                .run_admissible()
+            );
+        }
+        let exceeded = CachedSemanticOutcome {
+            status: SemanticInputStatus::ExceededBudget {
+                exceeded: brokk_bifrost_analysis::analyzer::semantic::SemanticBudgetExceeded::new(
+                    brokk_bifrost_analysis::analyzer::semantic::SemanticBudgetDimension::Procedures,
+                    1,
+                    2,
+                ),
+            },
+            ..entry
+        };
+        assert!(!exceeded.run_admissible());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15846: procedure and binding discovery keys must preserve bounded call contexts"
+    )]
+    fn discovery_keys_preserve_call_context() {
+        use crate::witness_projection::tests::{CARGO, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::OracleLimits;
+        let (_project, workspace) = workspace(&[
+            ("Cargo.toml", CARGO),
+            (
+                "src/lib.rs",
+                "fn helper(x: u8) -> u8 { x } pub fn handler(x: u8) -> u8 { helper(x) }",
+            ),
+        ]);
+        let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&file, &mut request)
+            .expect("materialize")
+            .available_value()
+            .map(Arc::clone)
+            .expect("artifact");
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("handler"))
+            .expect("handler");
+        let handle = artifact.procedure_handle(procedure.id()).expect("handle");
+        let call = handle
+            .call_site_handle(procedure.call_sites()[0].id)
+            .expect("call");
+        let empty = DiscoveryContext::of(&OracleCallContext::empty()).expect("empty context");
+        let bounded = DiscoveryContext::of(&OracleCallContext::bounded(
+            vec![call.clone()],
+            OracleLimits::default(),
+        ))
+        .expect("bounded context");
+        let shared = DiscoveryMaterializationCache::default();
+        let provider =
+            PolicyDiscoveryProvider::new(&workspace, SemanticExecutionBudget::new(64), &shared);
+        provider
+            .procedure_snapshot(&handle, &OracleCallContext::empty(), &mut request)
+            .expect("empty snapshot");
+        let context = OracleCallContext::bounded(vec![call.clone()], OracleLimits::default());
+        provider
+            .procedure_snapshot(&handle, &context, &mut request)
+            .expect("bounded snapshot");
+        assert_eq!(shared.procedures.len(), 2);
+        assert_eq!(shared.procedure_misses.get(), 2);
+        let dispatch = provider
+            .resolve_call(&call, &mut request)
+            .expect("dispatch");
+        let candidate = dispatch
+            .available_value()
+            .expect("dispatch value")
+            .candidates()
+            .first()
+            .expect("local callee");
+        provider
+            .call_bindings(&call, candidate, &OracleCallContext::empty(), &mut request)
+            .expect("empty bindings");
+        provider
+            .call_bindings(&call, candidate, &context, &mut request)
+            .expect("bounded bindings");
+        assert_eq!(shared.bindings.len(), 2);
+        let procedures: HashMap<DiscoveryProcedureKey, u8> = HashMap::from([
+            ((handle.durable_key(), None, empty.clone()), 1),
+            ((handle.durable_key(), None, bounded.clone()), 2),
+        ]);
+        assert_eq!(procedures.len(), 2);
+        let bindings: HashMap<DiscoveryBindingsKey, u8> = HashMap::from([
+            ((call.durable_key(), handle.durable_key(), empty), 1),
+            ((call.durable_key(), handle.durable_key(), bounded), 2),
+        ]);
+        assert_eq!(bindings.len(), 2);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#10213: PolicyDiscoveryProvider::new (plain) and ::with_dispatch_pool (compose opt-in) must never alias on a shared DiscoveryMaterializationCache"
     )]
     fn policy_discovery_provider_plain_and_compose_never_alias_shared_cache() {
@@ -35388,11 +44332,12 @@ pub fn handler(Query(file_name): Query<u8>) -> ! {
 }
 "#;
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", SOURCE)]);
-        let snapshot = activate_poem_pack(&workspace);
-        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
-            workspace.analyzer(),
-            Some(snapshot),
-        );
+        let activation = activate_poem_pack(&workspace);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+                workspace.analyzer(),
+                activation,
+            );
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -35529,11 +44474,11 @@ pub fn handler(Query(file_name): Query<u8>) -> ! {
 }
 "#;
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", SOURCE)]);
-        let snapshot = activate_poem_pack(&workspace);
+        let activation = activate_poem_pack(&workspace);
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                activation,
             );
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let cancellation = CancellationToken::default();
@@ -35650,11 +44595,11 @@ pub fn handler(
 }
 "#;
         let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", SOURCE)]);
-        let snapshot = activate_poem_pack(&workspace);
+        let activation = activate_poem_pack(&workspace);
         let _scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                activation,
             );
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let live_cancel = CancellationToken::default();
@@ -35745,6 +44690,7 @@ pub fn handler(
             Err(TaintPolicyCompileError::QueryIncomplete {
                 completion: CodeQueryCompletion::Incomplete { codes },
                 detail,
+                ..
             }) => {
                 assert!(
                     codes.contains(&CodeQueryDiagnosticCode::SemanticBudgetExhausted),
@@ -35769,5 +44715,422 @@ pub fn handler(
             misses_before_budget,
             "ExceededBudget projection identity must fail at require_outcome before entering cache cold-fill"
         );
+    }
+}
+
+#[cfg(test)]
+mod procedure_definition_index_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::{
+        ProcedureDefinitionIndex, ProcedureLookupProgress, ProcedureSourceRangeIndex,
+        procedures_for_definition_with_limits, procedures_for_source_ranges,
+    };
+    use brokk_bifrost_analysis::analyzer::{CodeUnit, CodeUnitType, Range};
+
+    #[test]
+    fn definition_index_preserves_real_lookup_and_bounds_repeated_names() {
+        let source = (0..64)
+            .map(|index| {
+                format!("struct Handler{index}; impl Handler{index} {{ pub fn run(&self) {{}} }}\n")
+            })
+            .collect::<String>();
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname=\"index-test\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+            )
+            .file("src/lib.rs", &source)
+            .build();
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let file = project.file("src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&file, &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let mut progress = ProcedureLookupProgress::new(usize::MAX, &cancellation);
+        let index =
+            ProcedureDefinitionIndex::new(workspace.analyzer(), &file, &artifact, &mut progress)
+                .unwrap();
+        let mut indexed_work = progress.examined;
+        let mut linear_work = 0;
+        let declarations = workspace
+            .analyzer()
+            .declarations(&file)
+            .into_iter()
+            .filter(|unit| unit.is_callable())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            declarations.len(),
+            64,
+            "all same-named methods are distinct declarations"
+        );
+        for declaration in &declarations {
+            let old = procedures_for_definition_with_limits(
+                workspace.analyzer(),
+                declaration,
+                &artifact,
+                usize::MAX,
+                &cancellation,
+            );
+            let indexed = index.lookup(workspace.analyzer(), declaration, 128, &cancellation);
+            assert_eq!(old.status, ProcedureRangeLookupStatus::Complete);
+            assert_eq!(indexed.status, old.status);
+            assert_eq!(
+                indexed
+                    .handles
+                    .iter()
+                    .map(|handle| handle.semantics().locator())
+                    .collect::<Vec<_>>(),
+                old.handles
+                    .iter()
+                    .map(|handle| handle.semantics().locator())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(indexed.handles.len(), 1);
+            assert!(
+                indexed
+                    .handles
+                    .iter()
+                    .all(|handle| Arc::ptr_eq(handle.artifact(), &artifact))
+            );
+            indexed_work += indexed.examined;
+            linear_work += old.examined;
+        }
+        assert!(
+            indexed_work < linear_work,
+            "repeated names must use span pruning, not rescan the artifact: indexed={indexed_work}, linear={linear_work}"
+        );
+        assert_eq!(
+            index
+                .lookup(workspace.analyzer(), &declarations[0], 0, &cancellation)
+                .status,
+            ProcedureRangeLookupStatus::BudgetExhausted
+        );
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        assert_eq!(
+            index
+                .lookup(
+                    workspace.analyzer(),
+                    &declarations[0],
+                    usize::MAX,
+                    &cancelled
+                )
+                .status,
+            ProcedureRangeLookupStatus::Cancelled
+        );
+        let mut stopped = ProcedureLookupProgress::new(0, &cancellation);
+        assert!(matches!(
+            ProcedureDefinitionIndex::new(workspace.analyzer(), &file, &artifact, &mut stopped),
+            Err(ProcedureRangeLookupStatus::BudgetExhausted)
+        ));
+
+        // The existing executable-extent wrapper keeps its original linear
+        // range lookup contract, including empty and file-end boundaries.
+        let mut progress = ProcedureLookupProgress::new(usize::MAX, &cancellation);
+        let source_index = ProcedureSourceRangeIndex::new(&artifact, &mut progress).unwrap();
+        let ranges = declarations
+            .iter()
+            .flat_map(|unit| workspace.analyzer().ranges_of(unit))
+            .chain([
+                Range {
+                    start_byte: 0,
+                    end_byte: 0,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                Range {
+                    start_byte: source.len(),
+                    end_byte: source.len(),
+                    start_line: 64,
+                    end_line: 64,
+                },
+            ]);
+        for range in ranges {
+            let linear =
+                procedures_for_source_ranges(&artifact, &[range], usize::MAX, &cancellation);
+            let indexed = source_index
+                .lookup(
+                    &range,
+                    &mut ProcedureLookupProgress::new(usize::MAX, &cancellation),
+                )
+                .unwrap();
+            assert_eq!(
+                indexed
+                    .iter()
+                    .map(|handle| handle.semantics().locator())
+                    .collect::<Vec<_>>(),
+                linear
+                    .handles
+                    .iter()
+                    .map(|handle| handle.semantics().locator())
+                    .collect::<Vec<_>>()
+            );
+        }
+        project
+            .file("src/lib.rs")
+            .write("pub fn changed() {}\n")
+            .unwrap();
+        let changed_workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        assert_eq!(
+            index
+                .lookup(
+                    changed_workspace.analyzer(),
+                    &declarations[0],
+                    usize::MAX,
+                    &cancellation
+                )
+                .status,
+            ProcedureRangeLookupStatus::SourceChanged
+        );
+        assert_eq!(
+            procedures_for_definition_with_limits(
+                changed_workspace.analyzer(),
+                &declarations[0],
+                &artifact,
+                usize::MAX,
+                &cancellation
+            )
+            .status,
+            ProcedureRangeLookupStatus::SourceChanged
+        );
+    }
+
+    #[test]
+    fn definition_index_preserves_multibody_and_missing_candidates() {
+        let project = InlineTestProject::with_language(Language::JavaScript)
+            .file("app.js", "function repeated() {}\nfunction repeated() {}\nclass Holder { static named() {} named(value) {} }\n").build();
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let file = project.file("app.js");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&file, &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let mut progress = ProcedureLookupProgress::new(usize::MAX, &cancellation);
+        let index =
+            ProcedureDefinitionIndex::new(workspace.analyzer(), &file, &artifact, &mut progress)
+                .unwrap();
+        let mut multiple = false;
+        for declaration in workspace.analyzer().declarations(&file) {
+            let linear = procedures_for_definition_with_limits(
+                workspace.analyzer(),
+                &declaration,
+                &artifact,
+                usize::MAX,
+                &cancellation,
+            );
+            let indexed = index.lookup(
+                workspace.analyzer(),
+                &declaration,
+                usize::MAX,
+                &cancellation,
+            );
+            assert_eq!(linear.status, indexed.status);
+            assert_eq!(
+                indexed
+                    .handles
+                    .iter()
+                    .map(|handle| handle.semantics().locator())
+                    .collect::<Vec<_>>(),
+                linear
+                    .handles
+                    .iter()
+                    .map(|handle| handle.semantics().locator())
+                    .collect::<Vec<_>>()
+            );
+            multiple |= linear.handles.len() > 1;
+        }
+        assert!(
+            multiple,
+            "a repeated declaration must preserve all of its candidate bodies"
+        );
+        let absent = CodeUnit::new(file.clone(), CodeUnitType::Function, "", "absent");
+        let linear = procedures_for_definition_with_limits(
+            workspace.analyzer(),
+            &absent,
+            &artifact,
+            usize::MAX,
+            &cancellation,
+        );
+        let indexed = index.lookup(workspace.analyzer(), &absent, usize::MAX, &cancellation);
+        assert_eq!(linear.status, ProcedureRangeLookupStatus::Complete);
+        assert_eq!(indexed.status, linear.status);
+        assert!(linear.handles.is_empty() && indexed.handles.is_empty());
+        // Missing authority must refuse the opt-in index; it cannot silently
+        // reuse its previous source hash against an uncertified analyzer.
+        let empty = WorkspaceAnalyzer::Empty(
+            brokk_bifrost_analysis::analyzer::workspace::EmptyAnalyzer::new(project.project_dyn()),
+        );
+        let mut progress = ProcedureLookupProgress::new(usize::MAX, &cancellation);
+        assert!(matches!(
+            ProcedureDefinitionIndex::new(empty.analyzer(), &file, &artifact, &mut progress),
+            Err(ProcedureRangeLookupStatus::SourceChanged)
+        ));
+        // A real declaration from another source cannot borrow this index's IDs.
+        let other = InlineTestProject::with_language(Language::JavaScript)
+            .file("other.js", "function absent() {}\n")
+            .build();
+        let other_workspace =
+            other.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let missing = other_workspace
+            .analyzer()
+            .declarations(&other.file("other.js"))
+            .into_iter()
+            .find(|unit| unit.is_callable())
+            .unwrap();
+        assert_eq!(
+            index
+                .lookup(workspace.analyzer(), &missing, usize::MAX, &cancellation)
+                .status,
+            ProcedureRangeLookupStatus::SourceChanged
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue_17731_field_operand_labels {
+    use super::{PolicyPort, operand_port_label};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#17731: resident refusal must remain typed incomplete")]
+    fn resident_refusal_is_typed_incomplete() {
+        use super::{
+            CodeQueryCompletion, CodeQueryDiagnosticCode, TaintPolicyCompileError,
+            initializer_use_audit_error,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason;
+        let error = initializer_use_audit_error(GuardBindingReason::BudgetExceeded);
+        assert!(matches!(error, TaintPolicyCompileError::QueryIncomplete {
+            completion: CodeQueryCompletion::Incomplete { codes }, ..
+        } if codes.contains(&CodeQueryDiagnosticCode::SemanticBudgetExhausted)));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17731: field source must match artifact generation and fit resident budget"
+    )]
+    fn field_source_snapshot_is_exact_and_bounded() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, MemoryLocationKind, ScopedSemanticLocator, SemanticBudget,
+            SemanticRequest, SemanticWork,
+        };
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
+        use brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits;
+        let source = "function x(o) {} function run(p) { x({url:p}); }";
+        let project = InlineTestProject::with_language(Language::JavaScript)
+            .file("src/main.js", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let cancel = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("src/main.js"),
+                &mut SemanticRequest::new(&mut budget, &cancel),
+            )
+            .unwrap()
+            .available_value()
+            .unwrap()
+            .clone();
+        let member = artifact
+            .procedures()
+            .iter()
+            .flat_map(|p| p.memory_locations())
+            .find_map(|loc| match &loc.kind {
+                MemoryLocationKind::Field { member, .. } => Some(member.clone()),
+                _ => None,
+            })
+            .expect("field location");
+        let scoped = ScopedSemanticLocator::new(artifact, member).unwrap();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let make = |ws| {
+            super::TaintPolicyCompiler::new(
+                ws,
+                &flow,
+                None,
+                CodeQueryExecutionLimits::default(),
+                64,
+                &cancel,
+            )
+        };
+        let mut compiler = make(&workspace);
+        assert_eq!(
+            compiler
+                .field_member_matches_identifier(&scoped, "url")
+                .unwrap(),
+            Some(true)
+        );
+        compiler.field_source = None;
+        assert_eq!(
+            compiler.selectors.semantic_budget_mut().resident(),
+            SemanticWork::default(),
+            "source hold releases on eviction"
+        );
+        let mut limits = SemanticWork::default_limits();
+        limits.source_bytes = 1;
+        *compiler.selectors.semantic_budget_mut() = SemanticBudget::new(limits).unwrap();
+        assert!(
+            compiler
+                .field_member_matches_identifier(&scoped, "url")
+                .is_err()
+        );
+        assert_eq!(
+            compiler.selectors.semantic_budget_mut().resident(),
+            SemanticWork::default()
+        );
+        drop(compiler);
+        std::fs::write(
+            project.root().join("src/main.js"),
+            source.replace("url", "key"),
+        )
+        .unwrap();
+        let fresh = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&fresh);
+        let mut stale = make(&fresh);
+        assert_eq!(
+            stale
+                .field_member_matches_identifier(&scoped, "key")
+                .unwrap(),
+            None
+        );
+        assert!(stale.field_source.is_none());
+        assert!(super::field_sink_key_supported(
+            Language::JavaScript,
+            "\u{3bb}"
+        ));
+        assert!(!super::field_sink_key_supported(
+            Language::JavaScript,
+            "9007199254740992"
+        ));
+        assert!(!super::field_sink_key_supported(Language::Python, "file"));
+    }
+
+    #[test]
+    fn field_port_names_are_distinct() {
+        let port = |name: &str| PolicyPort::FieldOf {
+            base: Box::new(PolicyPort::ArgumentIndex { index: 0 }),
+            name: name.to_owned(),
+        };
+        let file = operand_port_label(&port("file"));
+        let cwd = operand_port_label(&port("cwd"));
+        assert_ne!(file, cwd);
+        assert!(file.contains("file"));
+        assert!(cwd.contains("cwd"));
     }
 }

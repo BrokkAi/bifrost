@@ -24,28 +24,28 @@ use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::{
     CfgAlgorithmBudget, CfgAlgorithmError, CfgAlgorithmRequest, shortest_path,
 };
 use brokk_bifrost_analysis::analyzer::semantic::{
-    CallArgumentExpansion, CallSiteId, EvidenceCompleteness, IcfgProvider, ObservationPhase,
-    ProcedureHandle, ProcedurePortHandle, ProgramPointHandle, ProofStatus, SemanticArtifact,
-    SemanticArtifactKey, SemanticBudget, SemanticEffect, SemanticExecutionBudget, SemanticLocator,
-    SemanticOutcome, SemanticRequest, SemanticValueKind, ValueAtPoint, ValueFlowKind, ValueId,
-    WorkspaceIcfgProvider,
+    ArgumentDomain, CallArgumentExpansion, CallSiteId, EvidenceCompleteness, IcfgProvider,
+    ObservationPhase, ProcedureHandle, ProcedurePortHandle, ProgramPointHandle, ProofStatus,
+    SemanticArtifact, SemanticArtifactKey, SemanticBudget, SemanticCallArgument, SemanticEffect,
+    SemanticExecutionBudget, SemanticLocator, SemanticOutcome, SemanticRequest, SemanticValueKind,
+    ValueAtPoint, ValueFlowKind, ValueId, WorkspaceIcfgProvider,
 };
 use brokk_bifrost_core::analyzer::model::{ProjectFile, Range};
 use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::text_utils::{compute_line_starts, line_column_for_offset};
-use brokk_bifrost_flow::composition::UnitCompositionProvider;
-use brokk_bifrost_flow::dataflow::WitnessTruncationCause;
-use brokk_bifrost_flow::taint::compose::{
+use brokk_bifrost_flow_api::dataflow::witness::WitnessTruncationCause;
+use brokk_bifrost_flow_lib::composition::UnitCompositionProvider;
+use brokk_bifrost_flow_lib::taint::compose::{
     BudgetLane, ComposeError, CompositionBudget, Hop, HopQuality, IncompleteCause, Incompleteness,
-    OperationalCause, SourceSinkPair, search_value_flow,
+    OperationalCause, SearchDemand, SearchStats, SourceSinkPair, search_value_flow_with_demand,
 };
-use brokk_bifrost_flow::value_flow::{
+use brokk_bifrost_flow_lib::value_flow::{
     DurableCallSiteKey, DurableProcedureKey, ValueFlowCache, ValueFlowCarrier, ValueFlowEventKey,
     ValueFlowEventKind, ValueFlowObservationPhase, ValueFlowPlan, ValueFlowSinkSpec,
     ValueFlowSourceSpec, WorkspaceValueFlowProvider,
 };
-use brokk_bifrost_rql::CodeQueryExecutionLimits;
+use brokk_bifrost_rql_api::CodeQueryExecutionLimits;
 use brokk_bifrost_tools::program_point_selection::{
     PointSelectionRefusal, SelectedProgramPoint, SourcePosition, select_program_point,
 };
@@ -125,6 +125,24 @@ pub enum FlowQueryError {
     Internal(String),
     /// Required site presentation could not be admitted by the existing owner.
     PresentationRefused(SiteAdmissionRefusal),
+    /// The workspace is still preparing the persisted semantic IR the flow
+    /// question reads. Nothing was answered; a retry can succeed.
+    SemanticIrStillPreparing {
+        completed: usize,
+        total: usize,
+    },
+    /// This view cannot write semantic IR (a read-only or hosted resident
+    /// view) and its analyzed files lack it, so the question fails closed.
+    SemanticIrNotPrepared {
+        missing_count: usize,
+    },
+    ResolutionStillPreparing {
+        completed: usize,
+        total: usize,
+    },
+    ResolutionNotPrepared {
+        missing_count: usize,
+    },
 }
 
 impl From<SiteAdmissionRefusal> for FlowQueryError {
@@ -279,7 +297,7 @@ impl<T: Serialize> Serialize for NonEmpty<T> {
     }
 }
 
-/// Complete, or incomplete with the engine's reasons, unchanged.
+/// Complete, or incomplete with typed reasons for the answer.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Completeness {
@@ -297,8 +315,7 @@ impl Completeness {
     }
 }
 
-/// One typed engine reason. A variant is the engine's own typed outcome; the
-/// `reason` text is the engine's own, where the engine carries one.
+/// One typed reason. Where the engine carries reason text, it is preserved.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EngineReason {
@@ -312,6 +329,14 @@ pub enum EngineReason {
         reason: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         procedure: Option<ProcedureIdentity>,
+    },
+    /// The selected witness is not both proven and complete.
+    WitnessHop {
+        /// Zero-based witness step, when an individual uncertain hop is retained.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hop: Option<usize>,
+        proven: bool,
+        complete: bool,
     },
     /// The composition search failed to run.
     CompositionError { error: String },
@@ -629,6 +654,57 @@ pub fn run_flow_query(
     params: &FlowQueryParams,
     cancellation: &CancellationToken,
 ) -> Result<FlowQueryResult, FlowQueryError> {
+    run_flow_query_with_build_cancellation(workspace, flow_state, params, None, cancellation)
+}
+
+/// [`run_flow_query`] with the host's build-phase cancellation token, so
+/// semantic IR preparation survives the request deadline and commits durably.
+pub fn run_flow_query_with_build_cancellation(
+    workspace: &WorkspaceAnalyzer,
+    flow_state: &FlowWorkspaceState,
+    params: &FlowQueryParams,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
+    cancellation: &CancellationToken,
+) -> Result<FlowQueryResult, FlowQueryError> {
+    run_flow_query_inner(
+        workspace,
+        flow_state,
+        params,
+        semantic_ir_build_cancellation,
+        cancellation,
+        &mut None,
+    )
+}
+
+/// Run the product flow-query path and return composition statistics for tests.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn run_flow_query_with_stats(
+    workspace: &WorkspaceAnalyzer,
+    flow_state: &FlowWorkspaceState,
+    params: &FlowQueryParams,
+    cancellation: &CancellationToken,
+) -> Result<(FlowQueryResult, Option<SearchStats>), FlowQueryError> {
+    let mut stats = None;
+    let result = run_flow_query_inner(
+        workspace,
+        flow_state,
+        params,
+        None,
+        cancellation,
+        &mut stats,
+    )?;
+    Ok((result, stats))
+}
+
+fn run_flow_query_inner(
+    workspace: &WorkspaceAnalyzer,
+    flow_state: &FlowWorkspaceState,
+    params: &FlowQueryParams,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
+    cancellation: &CancellationToken,
+    stats: &mut Option<SearchStats>,
+) -> Result<FlowQueryResult, FlowQueryError> {
     if params.from.is_empty() || params.to.is_empty() {
         return Err(FlowQueryError::Invalid(
             "from and to each need at least one point".to_owned(),
@@ -653,6 +729,68 @@ pub fn run_flow_query(
             },
         });
     }
+    // Every flow question reads composed persisted semantic IR for the
+    // workspace's analyzed languages, before the first point is selected.
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<brokk_bifrost_analysis::analyzer::Language>>();
+    if !languages.is_empty() {
+        let build_cancellation = semantic_ir_build_cancellation.cloned().unwrap_or_default();
+        match workspace.ensure_resolution_for_languages(
+            &languages,
+            &build_cancellation,
+            cancellation,
+        ) {
+            Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)) => {}
+            Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::StillPreparing {
+                completed,
+                total,
+            }) => return Err(FlowQueryError::ResolutionStillPreparing { completed, total }),
+            Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                missing_count,
+            }) => return Err(FlowQueryError::ResolutionNotPrepared { missing_count }),
+            Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
+                return Err(FlowQueryError::Internal(
+                    "resolution preparation was cancelled".to_owned(),
+                ));
+            }
+            Err(error) => {
+                return Err(FlowQueryError::Internal(format!(
+                    "failed to prepare resolution for flow_query: {error}"
+                )));
+            }
+        }
+        match workspace.ensure_semantic_ir_for_languages(
+            &languages,
+            &build_cancellation,
+            cancellation,
+        ) {
+            Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)) => {}
+            Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::StillPreparing {
+                completed,
+                total,
+            }) => {
+                return Err(FlowQueryError::SemanticIrStillPreparing { completed, total });
+            }
+            Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::NotPrepared {
+                missing_count,
+            }) => {
+                return Err(FlowQueryError::SemanticIrNotPrepared { missing_count });
+            }
+            Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Cancelled) => {
+                return Err(FlowQueryError::Internal(
+                    "semantic IR preparation was cancelled".to_owned(),
+                ));
+            }
+            Err(error) => {
+                return Err(FlowQueryError::Internal(format!(
+                    "failed to prepare semantic IR for flow_query: {error}"
+                )));
+            }
+        }
+    }
     let from = match select_all(workspace, "from", &params.from, cancellation)? {
         Ok(points) => points,
         Err(reason) => return Ok(FlowQueryResult::Unsupported { question, reason }),
@@ -662,7 +800,7 @@ pub fn run_flow_query(
         Err(reason) => return Ok(FlowQueryResult::Unsupported { question, reason }),
     };
     match question {
-        FlowQuestion::ValueFlow => value_flow(workspace, &from, &to, cancellation),
+        FlowQuestion::ValueFlow => value_flow(workspace, &from, &to, cancellation, stats),
         FlowQuestion::ControlPath => control_path(workspace, &from[0], &to[0], cancellation),
         FlowQuestion::CallPath => {
             call_path_query::call_path(workspace, flow_state, &from[0], &to[0], cancellation)
@@ -869,15 +1007,13 @@ fn observe_endpoints(
             };
             let observation = match role {
                 SiteRole::Argument { index, .. } => {
-                    if call.arguments.iter().any(|argument| {
-                        !matches!(&argument.expansion, CallArgumentExpansion::Direct(_))
-                    }) {
+                    let Some(ordinary) = ordinary_call_arguments(&call.arguments) else {
                         return Ok(Err(ObservationStop::Incomplete(
                             point.label.clone(),
                             NotAnalyzedCause::Unknown,
                         )));
-                    }
-                    if let Some(argument) = call.arguments.get(*index) {
+                    };
+                    if let Some(argument) = ordinary.get(*index) {
                         expected.push(argument.value);
                     }
                     call.input_observation()
@@ -1109,7 +1245,7 @@ enum ObservationStop {
     Ambiguous(String, usize),
 }
 
-fn composition_reason(item: &Incompleteness) -> EngineReason {
+fn composition_reason(item: &Incompleteness) -> (EngineReason, Option<DurableProcedureKey>) {
     let identity = |procedure: &DurableProcedureKey| ProcedureIdentity {
         path: procedure.0.path().as_str().to_owned(),
         procedure: procedure.1.index(),
@@ -1125,6 +1261,7 @@ fn composition_reason(item: &Incompleteness) -> EngineReason {
             Incompleteness::Dispatch { call, reason, .. } => {
                 ("dispatch", Some(reason), Some(&call.0))
             }
+            Incompleteness::Binding { call, .. } => ("binding", None, Some(&call.0)),
             Incompleteness::ModelOutputStorage { call, .. } => {
                 ("model_output_storage", None, Some(&call.0))
             }
@@ -1166,12 +1303,17 @@ fn composition_reason(item: &Incompleteness) -> EngineReason {
             Incompleteness::Cancelled => ("cancelled", None, None),
             Incompleteness::Object { reason, .. } => ("object", Some(reason), None),
         };
-    EngineReason::Composition {
+    let procedure = procedure.cloned();
+    let reason = EngineReason::Composition {
         incompleteness: label,
         cause: cause_view(item.cause()),
-        reason: reason.map(str::to_owned),
-        procedure: procedure.map(identity),
-    }
+        reason: match item {
+            Incompleteness::Binding { reason, .. } => Some(format!("{reason:?}")),
+            _ => reason.map(str::to_owned),
+        },
+        procedure: procedure.as_ref().map(identity),
+    };
+    (reason, procedure)
 }
 
 fn point_key(point: &ProgramPointHandle) -> DurableProcedureKey {
@@ -1183,6 +1325,7 @@ fn value_flow(
     from: &[Selected],
     to: &[Selected],
     cancellation: &CancellationToken,
+    stats: &mut Option<SearchStats>,
 ) -> Result<FlowQueryResult, FlowQueryError> {
     let question = FlowQuestion::ValueFlow;
     let unsupported = |reason| Ok(FlowQueryResult::Unsupported { question, reason });
@@ -1206,10 +1349,7 @@ fn value_flow(
     }
 
     let limits = CodeQueryExecutionLimits::default();
-    let icfg = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
-        workspace,
-        workspace.analyzer().active_semantic_model_snapshot(),
-    );
+    let icfg = WorkspaceIcfgProvider::new(workspace);
     let mut semantic_budget = SemanticBudget::default();
     let sources = match observe_endpoints(icfg.oracle(), from, &mut semantic_budget, cancellation) {
         Ok(Ok(bound)) => bound,
@@ -1309,42 +1449,6 @@ fn value_flow(
         max_hops: limits.value_flow.max_retained_relations,
         max_callers_per_procedure: limits.value_flow.max_endpoints,
     };
-    let mut request = SemanticRequest::new(&mut semantic_budget, cancellation);
-    let outcome = match search_value_flow(&plan, &composition, budget, &mut request) {
-        Ok(outcome) => outcome,
-        // A refused acquisition is a typed engine stop. Any other error is a
-        // provider or store failure, which is not an answer.
-        Err(error @ ComposeError::AcquisitionRefused(_)) => {
-            return answered_all(
-                &SiteAdmission::new(Some(workspace.retention_budget())),
-                question,
-                from,
-                to,
-                |_, _| PairOutcome {
-                    answer: Answer::Incomplete,
-                    witness: None,
-                    reasons: vec![EngineReason::CompositionError {
-                        error: error.to_string(),
-                    }],
-                },
-                FlowEngine::CompositionSearch,
-                FlowGranularity::Point,
-            );
-        }
-        Err(error) => return Err(FlowQueryError::Internal(error.to_string())),
-    };
-
-    // The search's incompleteness is global to the search, not per pair.
-    let mut reasons: Vec<EngineReason> =
-        outcome.incomplete.iter().map(composition_reason).collect();
-    // The plan holds only the endpoints, as policy composition builds it, so
-    // its own discovery flag is not read here: it would report every endpoint
-    // outside the root procedure as unentered. The search discovers each
-    // procedure itself and reports what it could not as `outcome.incomplete`.
-    if cancellation.is_cancelled() && reasons.is_empty() {
-        reasons.push(EngineReason::DeadlineExceeded);
-    }
-
     // Plan order: sinks are sorted by key, sources keep registration order.
     let sink_candidate: Vec<usize> = plan
         .sinks()
@@ -1367,18 +1471,113 @@ fn value_flow(
         })
         .collect();
 
+    let mut request = SemanticRequest::new(&mut semantic_budget, cancellation);
+    let demand = SearchDemand::PairWitnesses {
+        source_candidates: source_candidate.clone(),
+        sink_candidates: sink_candidate.clone(),
+    };
+    let outcome =
+        match search_value_flow_with_demand(&plan, &composition, budget, &mut request, demand) {
+            Ok(outcome) => outcome,
+            // A refused acquisition is a typed engine stop. Any other error is a
+            // provider or store failure, which is not an answer.
+            Err(error @ ComposeError::AcquisitionRefused(_)) => {
+                return answered_all(
+                    &SiteAdmission::new(Some(workspace.retention_budget())),
+                    question,
+                    from,
+                    to,
+                    |_, _| PairOutcome {
+                        answer: Answer::Incomplete,
+                        witness: None,
+                        reasons: vec![EngineReason::CompositionError {
+                            error: error.to_string(),
+                        }],
+                    },
+                    FlowEngine::CompositionSearch,
+                    FlowGranularity::Point,
+                );
+            }
+            Err(error) => return Err(FlowQueryError::Internal(error.to_string())),
+        };
+
+    *stats = Some(outcome.stats);
+    // The search's incompleteness is global to the search, not per pair.
+    let mut reasons: Vec<EngineReason> = outcome
+        .incomplete
+        .iter()
+        .map(|item| composition_reason(item).0)
+        .collect();
+    // The plan holds only the endpoints, as policy composition builds it, so
+    // its own discovery flag is not read here: it would report every endpoint
+    // outside the root procedure as unentered. The search discovers each
+    // procedure itself and reports what it could not as `outcome.incomplete`.
+    if cancellation.is_cancelled() && reasons.is_empty() {
+        reasons.push(EngineReason::DeadlineExceeded);
+    }
+
     let mut sites = StepSites::new(workspace, cancellation);
     let mut by_pair: HashMap<(usize, usize), &SourceSinkPair> = HashMap::new();
+    // Match search::witness_procedures: certain over proven; ties follow plan
+    // (sink, source) order and insertion order within a carrier.
     for pair in &outcome.pairs {
+        // Value-flow searches have no certified execution roots.
+        debug_assert!(pair.certificate.is_none());
         let key = (
             source_candidate[pair.source.index()],
             sink_candidate[pair.sink.get() as usize],
         );
-        by_pair.entry(key).or_insert(pair);
+        by_pair
+            .entry(key)
+            .and_modify(|previous| {
+                if better_carrier(&pair.paths, &previous.paths) {
+                    *previous = pair;
+                }
+            })
+            .or_insert(pair);
     }
-    let mut witnesses: HashMap<(usize, usize), Witness> = HashMap::new();
+    debug_assert!(
+        !outcome.demand_satisfied
+            // A refused outcome discards its pairs even if the demand was met.
+            || outcome.pairs.is_empty()
+            || source_candidate.iter().all(|from| {
+                sink_candidate.iter().all(|to| {
+                    by_pair.get(&(*from, *to)).is_some_and(|pair| {
+                        best_path(pair).is_some_and(|(_, quality)| quality.proven)
+                    })
+                })
+            })
+    );
+    let mut witnesses = HashMap::new();
     for (key, pair) in &by_pair {
-        witnesses.insert(*key, hop_witness(&mut sites, pair)?);
+        let selected = best_path(pair);
+        let mut witness_reasons = Vec::new();
+        if !selected.is_some_and(|(_, quality)| quality.is_certain()) {
+            let mut procedures = std::collections::HashSet::new();
+            if let Some((hops, _)) = selected {
+                for hop in hops {
+                    procedures.extend(hop.procedures().into_iter().cloned());
+                }
+            }
+            if let Some((_, source)) = plan.sources().nth(pair.source.index()) {
+                procedures.insert(source.point().procedure().durable_key());
+            }
+            if let Some(sink) = plan.sink(pair.sink) {
+                procedures.insert(sink.point().procedure().durable_key());
+            }
+            witness_reasons = outcome
+                .incomplete
+                .iter()
+                .filter_map(|item| {
+                    let (reason, procedure) = composition_reason(item);
+                    procedure
+                        .filter(|procedure| procedures.contains(procedure))
+                        .map(|_| reason)
+                })
+                .collect();
+            witness_reasons.push(witness_hop_reason(selected));
+        }
+        witnesses.insert(*key, (hop_witness(&mut sites, pair)?, witness_reasons));
     }
     let from_index: HashMap<&str, usize> = from
         .iter()
@@ -1401,10 +1600,10 @@ fn value_flow(
                 to_index[to_point.label.as_str()],
             );
             match witnesses.remove(&key) {
-                Some(witness) => PairOutcome {
+                Some((witness, witness_reasons)) => PairOutcome {
                     answer: Answer::Reached,
                     witness: Some(witness),
-                    reasons: reasons.clone(),
+                    reasons: witness_reasons,
                 },
                 None if reasons.is_empty() => PairOutcome {
                     answer: Answer::NotReached,
@@ -1423,13 +1622,58 @@ fn value_flow(
     )
 }
 
+fn witness_hop_reason(selected: Option<&(Vec<Hop>, HopQuality)>) -> EngineReason {
+    let (hop, quality) = selected.map_or((None, HopQuality::UNCERTAIN), |(hops, quality)| {
+        debug_assert!(!quality.is_certain());
+        hops.iter()
+            .enumerate()
+            .find(|(_, hop)| !hop.quality().is_certain())
+            .map_or((None, *quality), |(index, hop)| {
+                (Some(index), hop.quality())
+            })
+    });
+    EngineReason::WitnessHop {
+        hop,
+        proven: quality.proven,
+        // Joined alternatives can be proven and complete without one certain path.
+        complete: quality.is_certain() || (!quality.proven && quality.complete),
+    }
+}
+
+fn quality_rank(quality: HopQuality) -> u8 {
+    if quality.is_certain() {
+        3
+    } else if quality.proven {
+        2
+    } else {
+        1
+    }
+}
+
+fn better_carrier(
+    candidate: &[(Vec<Hop>, HopQuality)],
+    previous: &[(Vec<Hop>, HopQuality)],
+) -> bool {
+    let rank = |paths| best_quality_path(paths).map_or(0, |(_, quality)| quality_rank(*quality));
+    rank(candidate) > rank(previous)
+}
+
+fn best_path(pair: &SourceSinkPair) -> Option<&(Vec<Hop>, HopQuality)> {
+    best_quality_path(&pair.paths)
+}
+
+fn best_quality_path(paths: &[(Vec<Hop>, HopQuality)]) -> Option<&(Vec<Hop>, HopQuality)> {
+    paths.iter().fold(None, |best, path| match best {
+        Some(previous) if quality_rank(previous.1) >= quality_rank(path.1) => Some(previous),
+        _ => Some(path),
+    })
+}
+
 fn hop_witness(
     sites: &mut StepSites<'_>,
     pair: &SourceSinkPair,
 ) -> Result<Witness, SiteAdmissionRefusal> {
-    // The engine keeps one path per distinct label function; the first is the
-    // engine's own first.
-    let Some((hops, _quality)) = pair.paths.first() else {
+    let Some((hops, _quality)) = best_path(pair) else {
         return Ok(Witness::WitnessUnavailable {
             cause: WitnessTruncationCause::RetentionExhausted.into(),
         });
@@ -1443,7 +1687,7 @@ fn hop_witness(
 }
 
 fn summary_identity(
-    key: &brokk_bifrost_flow::dataflow::ProcedureSummaryKey,
+    key: &brokk_bifrost_flow_api::dataflow::summary_key::ProcedureSummaryKey,
 ) -> SummaryIdentityView {
     SummaryIdentityView {
         path: key.artifact().path().as_str().to_owned(),
@@ -1524,6 +1768,13 @@ fn hop_step(sites: &mut StepSites<'_>, hop: &Hop) -> Result<WitnessStep, SiteAdm
             summary.as_deref().map(summary_identity),
         ),
         Hop::Unmodeled { call, .. } => ("unmodeled", sites.call_site(call), uncertain(true), None),
+        Hop::ClosedCall { call, .. } => ("model", sites.call_site(call), uncertain(false), None),
+        Hop::OrdinaryCallSlot { call, quality, .. } => (
+            "call_handoff",
+            sites.call_site(call),
+            Some((*quality).into()),
+            None,
+        ),
         Hop::Sanitizer {
             call,
             proven,
@@ -1804,5 +2055,112 @@ impl Selected {
 
     pub(crate) fn point(&self) -> &ProgramPointHandle {
         &self.selected.point
+    }
+}
+
+// Argument indices name ordinary written operands, not an attached Ruby block.
+fn ordinary_call_arguments(arguments: &[SemanticCallArgument]) -> Option<&[SemanticCallArgument]> {
+    let (ordinary, _) = SemanticCallArgument::split_trailing_ruby_block(arguments);
+    ordinary
+        .iter()
+        .all(|argument| {
+            matches!(
+                &argument.expansion,
+                CallArgumentExpansion::LastFormal
+                    | CallArgumentExpansion::Direct(
+                        ArgumentDomain::Positional
+                            | ArgumentDomain::Keyword
+                            | ArgumentDomain::PositionalOrKeyword
+                    )
+            )
+        })
+        .then_some(ordinary)
+}
+
+#[cfg(test)]
+mod block_argument_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19920: an incomplete endpoint could have no incomplete witness hop or procedure reason"
+    )]
+    fn endpoint_only_witness_gap_has_a_typed_reason() {
+        let path = (Vec::new(), HopQuality::new(true, false));
+        assert_eq!(
+            serde_json::to_value(witness_hop_reason(Some(&path))).unwrap(),
+            serde_json::json!({"kind": "witness_hop", "proven": true, "complete": false})
+        );
+        let joined = HopQuality::new(true, false).join(HopQuality::new(false, true));
+        assert!(joined.proven && joined.complete && !joined.is_certain());
+        let path = (Vec::new(), joined);
+        assert_eq!(
+            serde_json::to_value(witness_hop_reason(Some(&path))).unwrap(),
+            serde_json::json!({"kind": "witness_hop", "proven": true, "complete": false})
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19920: an earlier unproven carrier hid a proven carrier for the same user pair"
+    )]
+    fn carrier_selection_prefers_proven_and_preserves_ties() {
+        let earlier = vec![(vec![], HopQuality::UNCERTAIN)];
+        let proven = vec![(vec![], HopQuality::new(true, false))];
+        let certain = vec![(vec![], HopQuality::CERTAIN)];
+        assert!(better_carrier(&proven, &earlier));
+        assert!(better_carrier(&certain, &proven));
+        assert!(!better_carrier(&proven, &proven));
+        assert!(!better_carrier(&earlier, &proven));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19920: flow_query selected an earlier unproven witness over a proven one"
+    )]
+    fn best_quality_path_prefers_proof_and_preserves_order_on_ties() {
+        let paths = vec![
+            (vec![], HopQuality::UNCERTAIN),
+            (vec![], HopQuality::new(true, false)),
+            (vec![], HopQuality::new(true, false)),
+        ];
+        assert!(std::ptr::eq(best_quality_path(&paths).unwrap(), &paths[1]));
+        let certain = vec![
+            (vec![], HopQuality::new(true, false)),
+            (vec![], HopQuality::CERTAIN),
+        ];
+        assert!(std::ptr::eq(
+            best_quality_path(&certain).unwrap(),
+            &certain[1]
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17741: flow_query treated a Ruby literal block as an ordinary argument"
+    )]
+    fn ruby_block_is_not_a_flow_query_argument() {
+        let positional = SemanticCallArgument::direct(ValueId::new(0), ArgumentDomain::Positional);
+        let block = SemanticCallArgument::direct(
+            ValueId::new(1),
+            ArgumentDomain::LanguageDefined("ruby.block".into()),
+        );
+        let args = [positional.clone(), block.clone()];
+        assert_eq!(ordinary_call_arguments(&args), Some(&args[..1]));
+        assert!(ordinary_call_arguments(&[block.clone(), positional]).is_none());
+        assert!(ordinary_call_arguments(&[block.clone(), block.clone()]).is_none());
+        let mut named_block = block;
+        named_block.keyword = Some("block".into());
+        assert!(ordinary_call_arguments(&[named_block]).is_none());
+        let block_pass = SemanticCallArgument::direct(
+            ValueId::new(3),
+            ArgumentDomain::LanguageDefined("ruby.block_pass".into()),
+        );
+        assert!(ordinary_call_arguments(&[block_pass]).is_none());
+        let other = SemanticCallArgument::direct(
+            ValueId::new(2),
+            ArgumentDomain::LanguageDefined("other".into()),
+        );
+        assert!(ordinary_call_arguments(&[other]).is_none());
     }
 }

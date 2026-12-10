@@ -689,6 +689,51 @@ labelled_enum! {
         /// row is read by the binding-mode evaluator before the output has a
         /// value.
         BindingModeScrutinee => "binding_mode_scrutinee",
+        /// The value a Rust `for` loop binds. The output is the iteration
+        /// source's `IntoIterator::Item`: the language certifies the source's
+        /// type from selected identity evidence and names the written type
+        /// argument (or the standard trait's `Item` binding) that supplies it.
+        /// A source whose identity is not certified contributes no value, so a
+        /// locally shadowed container or trait stays fail-closed. Kinds are
+        /// append-only because their ordinals are persisted vocabulary codes.
+        IterationElement => "iteration_element",
+        /// The item `.iter()` yields from a certified standard container: the
+        /// container's element behind one more reference layer.
+        IteratorReferenceItem => "iterator_reference_item",
+        /// The first element of the two-element item `.iter()` yields from a
+        /// certified standard map container.
+        IteratorTupleItemFirst => "iterator_tuple_item_first",
+        /// The second element of the two-element item `.iter()` yields from a
+        /// certified standard map container.
+        IteratorTupleItemSecond => "iterator_tuple_item_second",
+        /// The payload `Option::map` hands its closure from a certified
+        /// standard `Option`.
+        IteratorOptionPayload => "iterator_option_payload",
+        /// The payload `Option::as_ref()` hands a later `Option::map`/`map_or`
+        /// closure from a certified standard `Option`, behind one reference
+        /// layer the borrow adds.
+        IteratorOptionRefPayload => "iterator_option_ref_payload",
+        /// The element of a homogeneous sequence literal. Every source value
+        /// must share one type identity and one pointer/reference shape, so a
+        /// heterogeneous or valueless literal contributes no element. Array
+        /// literals are language syntax, not standard-library identities, so
+        /// this row needs no external boundary.
+        SequenceLiteralElement => "sequence_literal_element",
+        /// The `Item = Ty` associated-type binding written on a trait bound.
+        /// Its output is the bounded type's frontier, and only a certified
+        /// standard iteration trait's binding supplies an iteration element.
+        TraitBoundItem => "trait_bound_item",
+        /// The element `.into_iter()` yields from a sequence literal. Rust
+        /// 2021 and later iterate an array literal by value; 2015 and 2018
+        /// resolve the call through the array's reference, so the element is
+        /// borrowed. The evaluation step decides from the crate edition, so an
+        /// uncertified edition contributes no element.
+        SequenceLiteralIntoIter => "sequence_literal_into_iter",
+        /// A structural, value-free gate that names the adapter call a
+        /// certification depends on. Its source is that call's `CallResult`
+        /// slot; the row produces nothing and only lets the evaluation step
+        /// refuse an element whose adapter selected a workspace member.
+        IterationAdapterGate => "iteration_adapter_gate",
     }
 }
 
@@ -697,6 +742,42 @@ impl ResolutionTypeTransferKind {
     /// matched-value row the evaluator reads together.
     pub const fn is_binding_mode(self) -> bool {
         matches!(self, Self::BindingMode | Self::BindingModeScrutinee)
+    }
+
+    /// The rows that project a structural component (or an iteration element)
+    /// instead of forwarding a value. The shared evaluator excludes them from
+    /// ordinary value edges and reads each through its own step.
+    pub const fn is_structural_projection(self) -> bool {
+        self.component_kind().is_some() || self.is_iteration_item()
+    }
+
+    /// The rows the shared iteration step evaluates. A trait-bound item
+    /// binding is a structural link the source walk reads, not an element row.
+    pub const fn is_iteration_element_row(self) -> bool {
+        self.is_iteration_item()
+            && !matches!(self, Self::TraitBoundItem | Self::IterationAdapterGate)
+    }
+
+    /// A structural link that names evidence for another row and produces no
+    /// value of its own.
+    pub const fn is_iteration_evidence_link(self) -> bool {
+        matches!(self, Self::TraitBoundItem | Self::IterationAdapterGate)
+    }
+
+    pub const fn is_iteration_item(self) -> bool {
+        matches!(
+            self,
+            Self::IterationElement
+                | Self::SequenceLiteralElement
+                | Self::SequenceLiteralIntoIter
+                | Self::IteratorReferenceItem
+                | Self::IteratorTupleItemFirst
+                | Self::IteratorTupleItemSecond
+                | Self::IteratorOptionPayload
+                | Self::IteratorOptionRefPayload
+                | Self::TraitBoundItem
+                | Self::IterationAdapterGate
+        )
     }
 
     pub const fn is_operand_gate(self) -> bool {
@@ -1010,6 +1091,10 @@ labelled_enum! {
         Array => "array",
         /// A structural container whose identity is its type syntax slot.
         Structural => "structural",
+        /// A selected external owner named by this spelling (its FQN), not a
+        /// language built-in. Selected external owners of every owner language
+        /// read this kind; it is operation-local and never persisted.
+        ExternalOwner => "external_owner",
     }
 }
 
@@ -1524,6 +1609,10 @@ labelled_enum! {
         /// deref or instantiate to anything. The rules are Rust's, which is
         /// why this is the producer's statement.
         ArgumentCoercionFilter => "argument_coercion_filter",
+        /// A Scala infix argument list may be adapted to a single tuple or Unit
+        /// argument. Stored rule codes are positions in this list, so new
+        /// rules are appended.
+        ScalaInfixArgumentAdaptation => "scala_infix_argument_adaptation",
     }
 }
 
@@ -1828,6 +1917,13 @@ pub struct ResolutionRootReferenceFact {
     pub owner_continued: bool,
 }
 
+/// Whether a Rust root can be shadowed by an item, import, or item macro in its lexical scope chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RustRootLexicalShadowFact {
+    pub reference: ResolutionSiteId,
+    pub lexically_shadowable: bool,
+}
+
 /// One source-order segment of a direct root-qualified reference route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResolutionRootReferenceSegmentFact {
@@ -1853,26 +1949,16 @@ pub fn emit_positioned_root_prefixes<State, Token>(
         let Some(reference) = reference(state, token, ordinal) else {
             continue;
         };
-        let facts = facts(state);
-        facts.root_references.push(ResolutionRootReferenceFact {
-            reference,
-            root_scope,
-            anchor,
-            prefix_reference: None,
-            owner_continued: false,
-        });
-        facts
-            .root_reference_segments
-            .extend(
-                names[..ordinal]
-                    .iter()
-                    .enumerate()
-                    .map(|(position, &name)| ResolutionRootReferenceSegmentFact {
-                        reference,
-                        position: dense_ordinal(position, "positioned root prefix"),
-                        name,
-                    }),
-            );
+        facts(state).push_root_reference(
+            ResolutionRootReferenceFact {
+                reference,
+                root_scope,
+                anchor,
+                prefix_reference: None,
+                owner_continued: false,
+            },
+            names[..ordinal].iter().copied(),
+        );
     }
 }
 
@@ -1904,6 +1990,27 @@ pub struct ResolutionRootImportKindFact {
 pub enum ResolutionRootImportDemandTarget {
     NamedReference(ResolutionSiteId),
     SameNameGlob,
+}
+
+/// Wildcard demand candidates deduplicated on insertion, so buffering
+/// scales with distinct demands rather than import/reference pairs.
+///
+/// Deduplication covers only these candidates; the caller owns every row for
+/// their import sites. Publish with
+/// [`FileResolutionFacts::extend_unique_same_name_glob_demands`].
+#[derive(Debug, Default)]
+pub struct SameNameGlobDemands {
+    seen: HashSet<ResolutionRootImportDemandFact>,
+    demands: Vec<ResolutionRootImportDemandFact>,
+}
+
+impl SameNameGlobDemands {
+    /// Keep `demand` unless an earlier candidate was identical.
+    pub fn insert(&mut self, demand: ResolutionRootImportDemandFact) {
+        if self.seen.insert(demand) {
+            self.demands.push(demand);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2681,6 +2788,7 @@ pub struct FileResolutionFacts {
     pub root_import_demand_targets: Vec<ResolutionRootImportDemandTargetFact>,
     pub import_selectors: Vec<ResolutionImportSelectorFact>,
     pub root_references: Vec<ResolutionRootReferenceFact>,
+    pub rust_root_lexical_shadows: Vec<RustRootLexicalShadowFact>,
     /// Qualified references whose own prefix is proved absent by the producer:
     /// their qualifier has independent reference authority and feeds the
     /// selected typed route, possibly through a non-owning name chain.
@@ -2827,6 +2935,27 @@ pub fn source_owned_package_references(
 }
 
 impl FileResolutionFacts {
+    /// Publish one rooted route: `root`, then one segment row per name of the
+    /// route that precedes its terminal, numbered densely in the given order.
+    /// Producers own the grammar walk that finds the route's parts; this owns
+    /// the row shape, so a route's segments always follow their root row.
+    pub fn push_root_reference(
+        &mut self,
+        root: ResolutionRootReferenceFact,
+        route: impl IntoIterator<Item = ResolutionNameId>,
+    ) {
+        let reference = root.reference;
+        self.root_references.push(root);
+        self.root_reference_segments
+            .extend(route.into_iter().enumerate().map(|(position, name)| {
+                ResolutionRootReferenceSegmentFact {
+                    reference,
+                    position: dense_ordinal(position, "root reference segment"),
+                    name,
+                }
+            }));
+    }
+
     /// Bare lexical demands can retain their source-owned package lookup.
     pub fn is_bare_lexical_root(&self, root: &ResolutionRootReferenceFact) -> bool {
         root.anchor == ResolutionRootImportAnchor::Lexical
@@ -3035,6 +3164,21 @@ impl FileResolutionFacts {
         }
     }
 
+    /// Publish distinct wildcard demands, in first-occurrence order, with
+    /// their exact same-name provenance.
+    pub fn extend_unique_same_name_glob_demands(&mut self, candidates: SameNameGlobDemands) {
+        for demand in candidates.demands {
+            self.root_import_demands.push(demand);
+            self.root_import_demand_targets
+                .push(ResolutionRootImportDemandTargetFact {
+                    import_site: demand.import_site,
+                    namespace: demand.namespace,
+                    name: demand.name,
+                    target: ResolutionRootImportDemandTarget::SameNameGlob,
+                });
+        }
+    }
+
     /// Append a call with one result slot and no additional result slots.
     pub fn add_single_result_call(
         &mut self,
@@ -3140,6 +3284,7 @@ impl FileResolutionFacts {
             && self.root_import_demand_targets.is_empty()
             && self.import_selectors.is_empty()
             && self.root_references.is_empty()
+            && self.rust_root_lexical_shadows.is_empty()
             && self.typed_receiver_prefix_absences.is_empty()
             && self.root_reference_segments.is_empty()
             && self.root_exports.is_empty()
@@ -3453,6 +3598,7 @@ impl FileResolutionFacts {
             .saturating_add(rows(&self.root_import_demand_targets))
             .saturating_add(rows(&self.import_selectors))
             .saturating_add(rows(&self.root_references))
+            .saturating_add(rows(&self.rust_root_lexical_shadows))
             .saturating_add(rows(&self.typed_receiver_prefix_absences))
             .saturating_add(rows(&self.root_reference_segments))
             .saturating_add(rows(&self.root_exports))
@@ -3601,22 +3747,16 @@ pub fn publish_absolute_synthetic_type_reference(
         output: slot,
         kind: BindingProjectionKind::TargetTypeIdentity,
     });
-    facts.root_references.push(ResolutionRootReferenceFact {
-        reference,
-        root_scope: facts.scopes[0].id,
-        anchor: ResolutionRootImportAnchor::Absolute,
-        prefix_reference: None,
-        owner_continued: false,
-    });
-    facts
-        .root_reference_segments
-        .extend(prefix.iter().enumerate().map(|(position, &name)| {
-            ResolutionRootReferenceSegmentFact {
-                reference,
-                position: u32::try_from(position).expect("implicit superclass route fits u32"),
-                name,
-            }
-        }));
+    facts.push_root_reference(
+        ResolutionRootReferenceFact {
+            reference,
+            root_scope: facts.scopes[0].id,
+            anchor: ResolutionRootImportAnchor::Absolute,
+            prefix_reference: None,
+            owner_continued: false,
+        },
+        prefix.iter().copied(),
+    );
     slot
 }
 
@@ -3684,6 +3824,105 @@ mod tests {
         assert_vocabulary_round_trip!(ALL_RESOLUTION_GAP_KINDS, ResolutionGapKind);
 
         assert!(ResolutionNamespace::from_label("not_a_namespace").is_none());
+    }
+
+    /// Pins the shared publisher to the Scala and Rust loops it replaced: the
+    /// Scala loop skipped rows already present in either vector, and the Rust
+    /// loop kept a seen set and appended its demands after every target.
+    #[test]
+    fn unique_same_name_glob_demands_match_replaced_language_loops() {
+        let demand = |site, namespace, name| ResolutionRootImportDemandFact {
+            import_site: ResolutionSiteId::new(site),
+            namespace,
+            name: ResolutionNameId::new(name),
+        };
+        let same_name =
+            |demand: ResolutionRootImportDemandFact| ResolutionRootImportDemandTargetFact {
+                import_site: demand.import_site,
+                namespace: demand.namespace,
+                name: demand.name,
+                target: ResolutionRootImportDemandTarget::SameNameGlob,
+            };
+        // A named import owns site 0; glob candidates use sites 1 and 2 and
+        // repeat rows within and across reference iterations.
+        let named = demand(0, ResolutionNamespace::Type, 7);
+        let mut seeded = FileResolutionFacts::default();
+        seeded.root_import_demands.push(named);
+        seeded
+            .root_import_demand_targets
+            .push(ResolutionRootImportDemandTargetFact {
+                import_site: named.import_site,
+                namespace: named.namespace,
+                name: named.name,
+                target: ResolutionRootImportDemandTarget::NamedReference(ResolutionSiteId::new(3)),
+            });
+        let candidates = [
+            demand(2, ResolutionNamespace::Value, 5),
+            demand(1, ResolutionNamespace::Type, 7),
+            demand(2, ResolutionNamespace::Value, 5),
+            demand(1, ResolutionNamespace::Value, 7),
+            demand(1, ResolutionNamespace::Type, 7),
+            demand(2, ResolutionNamespace::Type, 5),
+            demand(1, ResolutionNamespace::Value, 7),
+        ];
+
+        let mut shared = seeded.clone();
+        let mut unique = SameNameGlobDemands::default();
+        for candidate in candidates {
+            unique.insert(candidate);
+        }
+        shared.extend_unique_same_name_glob_demands(unique);
+
+        let mut scala = seeded.clone();
+        for candidate in candidates {
+            if !scala.root_import_demands.contains(&candidate) {
+                scala.root_import_demands.push(candidate);
+            }
+            if !scala
+                .root_import_demand_targets
+                .contains(&same_name(candidate))
+            {
+                scala.root_import_demand_targets.push(same_name(candidate));
+            }
+        }
+        let mut rust = seeded.clone();
+        let mut seen = HashSet::default();
+        let mut demands = Vec::new();
+        for candidate in candidates {
+            if seen.insert((candidate.import_site, candidate.namespace, candidate.name)) {
+                demands.push(candidate);
+                rust.root_import_demand_targets.push(same_name(candidate));
+            }
+        }
+        rust.root_import_demands.extend(demands);
+
+        let expected = [
+            demand(2, ResolutionNamespace::Value, 5),
+            demand(1, ResolutionNamespace::Type, 7),
+            demand(1, ResolutionNamespace::Value, 7),
+            demand(2, ResolutionNamespace::Type, 5),
+        ];
+        assert_eq!(shared.root_import_demands[..1], [named]);
+        assert_eq!(shared.root_import_demands[1..], expected);
+        assert_eq!(
+            shared.root_import_demand_targets[1..],
+            expected.map(same_name)
+        );
+        for replaced in [&scala, &rust] {
+            assert_eq!(shared.root_import_demands, replaced.root_import_demands);
+            assert_eq!(
+                shared.root_import_demand_targets,
+                replaced.root_import_demand_targets
+            );
+        }
+
+        let mut empty = seeded.clone();
+        empty.extend_unique_same_name_glob_demands(SameNameGlobDemands::default());
+        assert_eq!(empty.root_import_demands, seeded.root_import_demands);
+        assert_eq!(
+            empty.root_import_demand_targets,
+            seeded.root_import_demand_targets
+        );
     }
 
     #[test]
@@ -3932,5 +4171,48 @@ mod tests {
                     .saturating_mul(std::mem::size_of::<ResolutionRootExportFact>()),
             );
         assert_eq!(facts.estimated_retained_bytes(), expected);
+    }
+
+    #[test]
+    fn push_root_reference_keeps_each_route_dense_and_after_its_root() {
+        let mut facts = FileResolutionFacts::default();
+        let root = |reference: u32, prefix_reference: Option<u32>| ResolutionRootReferenceFact {
+            reference: ResolutionSiteId::new(reference),
+            root_scope: ResolutionScopeId::new(0),
+            anchor: ResolutionRootImportAnchor::Lexical,
+            prefix_reference: prefix_reference.map(ResolutionSiteId::new),
+            owner_continued: true,
+        };
+        let names = |ids: &[u32]| {
+            ids.iter()
+                .map(|&id| ResolutionNameId::new(id))
+                .collect::<Vec<_>>()
+        };
+        // A multi-segment route keeps source order even when names repeat or
+        // are not ascending; an empty route publishes only its root; a later
+        // route restarts its positions at zero.
+        facts.push_root_reference(root(4, Some(1)), names(&[7, 2, 7]));
+        facts.push_root_reference(root(5, None), names(&[]));
+        facts.push_root_reference(root(6, Some(4)), names(&[3]));
+
+        assert_eq!(
+            facts.root_references,
+            vec![root(4, Some(1)), root(5, None), root(6, Some(4))]
+        );
+        let segment =
+            |reference: u32, position: u32, name: u32| ResolutionRootReferenceSegmentFact {
+                reference: ResolutionSiteId::new(reference),
+                position,
+                name: ResolutionNameId::new(name),
+            };
+        assert_eq!(
+            facts.root_reference_segments,
+            vec![
+                segment(4, 0, 7),
+                segment(4, 1, 2),
+                segment(4, 2, 7),
+                segment(6, 0, 3)
+            ]
+        );
     }
 }

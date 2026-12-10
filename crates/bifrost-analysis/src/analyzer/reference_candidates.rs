@@ -234,7 +234,7 @@ pub struct CensusBareNameBindings {
 /// declaration-visibility index where it also reaches the enclosing type's
 /// members.
 enum CensusBareNameScopes {
-    JsTsLexical(JsTsLexicalBindingIndex),
+    JsTsLexical(Box<JsTsLexicalBindingIndex>),
     ScalaDeclarations(ScalaBareNameDeclarationScopes),
     PhpFreeFunctions(PhpBareNameFunctionScopes),
 }
@@ -250,9 +250,9 @@ impl CensusBareNameBindings {
     /// implicit-receiver call at all (#1867).
     pub fn build(root: Node<'_>, source: &str, language: Language) -> Option<Self> {
         let scopes = match language {
-            Language::JavaScript | Language::TypeScript => {
-                CensusBareNameScopes::JsTsLexical(JsTsLexicalBindingIndex::build(root, source))
-            }
+            Language::JavaScript | Language::TypeScript => CensusBareNameScopes::JsTsLexical(
+                Box::new(JsTsLexicalBindingIndex::build(root, source)),
+            ),
             Language::Scala => CensusBareNameScopes::ScalaDeclarations(
                 ScalaBareNameDeclarationScopes::build(root, source),
             ),

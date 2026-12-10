@@ -40,17 +40,18 @@ fn set_retry_replaces_discarded_depth_status() {
     ProjectFile::new(root.clone(), "tiny.py")
         .write("def tiny(): pass\n")
         .unwrap();
-    let analyzer = two_language_analyzer(&root);
+    let workspace = two_language_analyzer(&root);
+    let analyzer = workspace.analyzer();
     let bounded = "(callees :depth 1 (enclosing-decl (language rust (function))))";
     let query = CodeQuery::from_sexp(bounded).unwrap();
-    let full = scan_only_run(&analyzer, &query, CodeQueryExecutionLimits::default());
+    let full = scan_only_run(analyzer, &query, CodeQueryExecutionLimits::default());
     assert!(!full.result.truncated, "{full:?}");
     assert_eq!(
         full.result.depth_bound_status,
         Some(DepthBoundStatus::NotReached)
     );
     let second = CodeQuery::from_sexp("(enclosing-decl (language python (function)))").unwrap();
-    let second_full = scan_only_run(&analyzer, &second, CodeQueryExecutionLimits::default());
+    let second_full = scan_only_run(analyzer, &second, CodeQueryExecutionLimits::default());
     let union = CodeQuery::from_sexp(&format!(
         "(union {bounded} (enclosing-decl (language python (function))))"
     ))
@@ -63,7 +64,7 @@ fn set_retry_replaces_discarded_depth_status() {
         .div_ceil(2);
     assert!(scan_limit.div_ceil(2) < usize::try_from(full.work.fact_nodes).unwrap());
     let limited = scan_only_run(
-        &analyzer,
+        analyzer,
         &union,
         CodeQueryExecutionLimits {
             max_fact_nodes: scan_limit,
@@ -1083,6 +1084,36 @@ fn java_result_obligation_without_registered_pack_has_no_obligations() {
             .count(),
         6
     );
+}
+
+#[test]
+#[hardwon("#17663: binding-uses expanded every occurrence once per binding")]
+fn binding_uses_expands_occurrences_once_per_file() {
+    let source = format!(
+        "def run({}):\n    return {}\n",
+        (0..80)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        (0..80)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    );
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("app.py", &source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_source("(binding-uses (bindings :kind [parameter]))").unwrap();
+    super::super::row_relations::BINDING_USES_EXPANSIONS.with(|count| count.set(0));
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    let expansions = super::super::row_relations::BINDING_USES_EXPANSIONS.with(|count| count.get());
+    assert_eq!(result.results.len(), 80, "{}", result.render_text());
+    assert!((80..=160).contains(&expansions), "{expansions} expansions");
 }
 
 #[test]
@@ -2583,9 +2614,9 @@ fn sequential_profile_replays_a_shared_seed_for_each_union_branch() {
 
     assert_eq!(detailed.result.results.len(), 1);
     let profile = detailed
-        .profile
+        .execution_profile()
         .expect("valid execution should be profiled");
-    assert_serial_profile_reconciles(&profile);
+    assert_serial_profile_reconciles(profile);
     assert_eq!(
         profile
             .operators
@@ -2703,7 +2734,7 @@ fn parallel_seed_union_matches_serial_fair_budget_roll_forward() {
     );
     assert_eq!(parallel.result.results.len(), 3);
 
-    let profile = parallel.profile.expect("parallel profile");
+    let profile = parallel.execution_profile().expect("parallel profile");
     assert_eq!(profile.format, "bifrost_code_query_execution_profile/v4");
     assert_eq!(profile.scheduler.worker_limit, 2);
     assert_eq!(profile.scheduler.tasks_enqueued, 2);
@@ -2732,7 +2763,7 @@ fn parallel_seed_union_matches_serial_fair_budget_roll_forward() {
     assert_eq!(operator_work, profile.execution_work);
     assert!(
         sequential
-            .profile
+            .execution_profile()
             .expect("sequential profile")
             .operators
             .iter()
@@ -2993,7 +3024,7 @@ fn absolute_exact_globs_cannot_panic_parallel_selection() {
             ]
         }))
         .expect("absolute globs remain valid query syntax");
-        let profile = execute_internal(
+        let detailed = execute_internal(
             &analyzer,
             None,
             &query,
@@ -3001,9 +3032,8 @@ fn absolute_exact_globs_cannot_panic_parallel_selection() {
             None,
             None,
             true,
-        )
-        .profile
-        .expect("profile");
+        );
+        let profile = detailed.execution_profile().expect("profile");
         assert!(
             profile
                 .operators
@@ -3054,7 +3084,9 @@ fn cancellation_bearing_parallel_union_runs_cancellation_safe_tasks() {
     );
 
     assert_eq!(detailed.result.completion(), CodeQueryCompletion::Cancelled);
-    let profile = detailed.profile.expect("cancelled execution profile");
+    let profile = detailed
+        .execution_profile()
+        .expect("cancelled execution profile");
     assert!(
         profile
             .operators
@@ -3148,8 +3180,8 @@ fn profile_marks_truncated_seed_materialization_and_replay_incomplete() {
     );
 
     assert!(detailed.result.truncated);
-    let profile = detailed.profile.expect("profile");
-    assert_serial_profile_reconciles(&profile);
+    let profile = detailed.execution_profile().expect("profile");
+    assert_serial_profile_reconciles(profile);
     assert_eq!(profile.cache.seed_result.lookups, 2);
     assert_eq!(profile.cache.seed_result.misses, 1);
     assert_eq!(profile.cache.seed_result.incomplete_builds, 1);
@@ -3208,8 +3240,8 @@ fn profile_reports_terminal_cap_without_memoizing_single_seed() {
         "exactly one truncation diagnostic, no double report: {:?}",
         detailed.result.diagnostics
     );
-    let profile = detailed.profile.expect("profile");
-    assert_serial_profile_reconciles(&profile);
+    let profile = detailed.execution_profile().expect("profile");
+    assert_serial_profile_reconciles(profile);
     assert_eq!(profile.cache.seed_result, Default::default());
     let seed = profile
         .operators
@@ -3301,10 +3333,6 @@ impl IAnalyzer for ImportUnsupportedAnalyzer {
         }
     }
 
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        IAnalyzer::extract_call_receiver(&self.inner, reference)
-    }
-
     fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool {
         IAnalyzer::is_access_expression(&self.inner, file, start_byte, end_byte)
     }
@@ -3361,8 +3389,8 @@ fn profile_marks_unsupported_import_builds_and_replays_incomplete() {
         CodeQueryCompletion::Incomplete { codes }
             if codes.contains(&CodeQueryDiagnosticCode::UnsupportedImportAnalysis)
     ));
-    let profile = detailed.profile.expect("profile");
-    assert_serial_profile_reconciles(&profile);
+    let profile = detailed.execution_profile().expect("profile");
+    assert_serial_profile_reconciles(profile);
     assert_eq!(profile.cache.import_forward.lookups, 2);
     assert_eq!(profile.cache.import_forward.misses, 1);
     assert_eq!(profile.cache.import_forward.incomplete_builds, 1);
@@ -3445,8 +3473,8 @@ fn profile_preserves_incomplete_reference_cache_state_for_a_sibling() {
             .iter()
             .all(|item| { !matches!(item.value, CodeQueryResultValue::File { .. }) })
     );
-    let profile = detailed.profile.expect("profile");
-    assert_serial_profile_reconciles(&profile);
+    let profile = detailed.execution_profile().expect("profile");
+    assert_serial_profile_reconciles(profile);
     assert_eq!(profile.cache.inbound_reference.lookups, 2);
     assert_eq!(profile.cache.inbound_reference.misses, 1);
     assert_eq!(profile.cache.inbound_reference.incomplete_builds, 1);
@@ -3523,8 +3551,8 @@ fn profile_attributes_root_limit_probe_to_the_limit_operator() {
 
     assert_eq!(detailed.result.results.len(), 2);
     assert!(detailed.result.truncated);
-    let profile = detailed.profile.expect("profile");
-    assert_serial_profile_reconciles(&profile);
+    let profile = detailed.execution_profile().expect("profile");
+    assert_serial_profile_reconciles(profile);
     let limit = profile
         .operators
         .iter()
@@ -3593,7 +3621,7 @@ fn skipped_set_profile_forwards_cancellation_safe_partial_cardinality() {
                 None,
                 true,
             );
-            let profile = detailed.profile.as_ref()?;
+            let profile = detailed.execution_profile()?;
             let union = profile.operators.iter().find(|observation| {
                 observation.operator == PhysicalQueryOperator::SequentialUnion
             })?;
@@ -3608,8 +3636,8 @@ fn skipped_set_profile_forwards_cancellation_safe_partial_cardinality() {
         })
         .expect("cancellation should interrupt a final branch step after a partial row");
 
-    let profile = detailed.profile.expect("profile");
-    assert_serial_profile_reconciles(&profile);
+    let profile = detailed.execution_profile().expect("profile");
+    assert_serial_profile_reconciles(profile);
     let union = profile
         .operators
         .iter()
@@ -3769,23 +3797,19 @@ fn skewed_two_language_workspace(root: &std::path::Path) {
         .expect("write Python source");
 }
 
-fn two_language_analyzer(root: &std::path::Path) -> MultiAnalyzer {
-    MultiAnalyzer::new(BTreeMap::from([
-        (
-            Language::Rust,
-            AnalyzerDelegate::new(RustAnalyzer::from_project(TestProject::new(
-                root.to_path_buf(),
-                Language::Rust,
-            ))),
-        ),
-        (
-            Language::Python,
-            AnalyzerDelegate::new(PythonAnalyzer::from_project(TestProject::new(
-                root.to_path_buf(),
-                Language::Python,
-            ))),
-        ),
-    ]))
+/// A two-language workspace with the generation listing a real build owns.
+///
+/// The bare `MultiAnalyzer::new` form has no listing, so a plan over it could
+/// not certify that the workspace was fully searched (`Unknown` inventory).
+fn two_language_analyzer(root: &std::path::Path) -> WorkspaceAnalyzer {
+    WorkspaceAnalyzer::build_ephemeral_footgun(
+        Arc::new(TestProject::with_languages(
+            root.to_path_buf(),
+            std::collections::BTreeSet::from([Language::Rust, Language::Python]),
+        )),
+        AnalyzerConfig::default(),
+    )
+    .expect("ephemeral two-language workspace")
 }
 
 fn functions_in(language: &str) -> serde_json::Value {
@@ -3838,7 +3862,8 @@ fn sequential_union_retries_a_starved_first_branch() {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical root");
     skewed_two_language_workspace(&root);
-    let analyzer = two_language_analyzer(&root);
+    let workspace = two_language_analyzer(&root);
+    let analyzer = workspace.analyzer();
 
     // Calibrate: the union's total fact budget is exactly what the two
     // branches cost on their own, so only the fair split can truncate.
@@ -3851,7 +3876,7 @@ fn sequential_union_retries_a_starved_first_branch() {
             "limit": 1000
         }))
         .expect("branch query");
-        let run = scan_only_run(&analyzer, &query, CodeQueryExecutionLimits::default());
+        let run = scan_only_run(analyzer, &query, CodeQueryExecutionLimits::default());
         assert!(!run.result.truncated, "{:?}", run.result.diagnostics);
         branch_facts.push(usize::try_from(run.work.fact_nodes).expect("facts fit usize"));
         branch_identities.push(result_identities(&run.result));
@@ -3872,7 +3897,7 @@ fn sequential_union_retries_a_starved_first_branch() {
         ..CodeQueryExecutionLimits::default()
     };
 
-    let detailed = scan_only_run(&analyzer, &union, limits);
+    let detailed = scan_only_run(analyzer, &union, limits);
 
     assert!(
         !detailed.result.truncated,
@@ -3900,14 +3925,15 @@ fn sequential_union_retry_keeps_reporting_genuine_exhaustion() {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical root");
     skewed_two_language_workspace(&root);
-    let analyzer = two_language_analyzer(&root);
+    let workspace = two_language_analyzer(&root);
+    let analyzer = workspace.analyzer();
     let probe = CodeQuery::from_json(&json!({
         "languages": ["rust"],
         "match": { "kind": "function" },
         "limit": 1000
     }))
     .expect("probe query");
-    let probe_run = scan_only_run(&analyzer, &probe, CodeQueryExecutionLimits::default());
+    let probe_run = scan_only_run(analyzer, &probe, CodeQueryExecutionLimits::default());
     assert!(!probe_run.result.truncated);
     let rust_facts = usize::try_from(probe_run.work.fact_nodes).expect("facts fit usize");
 
@@ -3922,7 +3948,7 @@ fn sequential_union_retry_keeps_reporting_genuine_exhaustion() {
         ..CodeQueryExecutionLimits::default()
     };
 
-    let detailed = scan_only_run(&analyzer, &union, limits);
+    let detailed = scan_only_run(analyzer, &union, limits);
 
     assert!(detailed.result.truncated);
     assert!(
@@ -5392,6 +5418,7 @@ fn execute_conditional_result_contract_files_with_operation(
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "go".to_owned(),
                 ecosystem: "go".to_owned(),
                 package: None,
@@ -5583,6 +5610,8 @@ func unknownStore(c *int, r *int) { *c = *r }
 func nilReadModifyWrite() { var c *int; *c += 1 }
 func parenthesizedRead() int { var c *int; return *(c) }
 func parenthesizedStore() { var c *int; *(c) = 1 }
+type counter struct{ n int }
+func nilFieldReadModifyWrite() { var c *counter; c.n += 1 }
 "#,
         )
         .build();
@@ -5594,6 +5623,7 @@ func parenthesizedStore() { var c *int; *(c) = 1 }
         ("nilReadModifyWrite", 1, "nil", "exact", "exhaustive"),
         ("parenthesizedRead", 1, "nil", "exact", "exhaustive"),
         ("parenthesizedStore", 1, "nil", "exact", "exhaustive"),
+        ("nilFieldReadModifyWrite", 1, "nil", "exact", "exhaustive"),
     ] {
         let query = CodeQuery::from_json(&json!({
             "languages": ["go"],
@@ -7344,6 +7374,24 @@ func earlyUse() string {
         .file("main.go", source)
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    // D2-2a (#18331) publishes Go per-file resolution lazily at the host
+    // boundary. This direct query is below that boundary; prepare it before
+    // calibrating the exact semantic ledger so the one-time preparation is not
+    // charged as query work.
+    let prepared = workspace
+        .ensure_resolution_for_languages(
+            &[Language::Go],
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .expect("Go resolution fixture");
+    assert!(
+        matches!(
+            prepared,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{prepared:?}"
+    );
     let pack_source = br#"{
         "schema_version": 2,
         "pack_id": "test.rql.go-result-contract",
@@ -7561,6 +7609,7 @@ func earlyUse() string {
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "go".to_owned(),
                 ecosystem: "go".to_owned(),
                 package: None,
@@ -7658,6 +7707,9 @@ func earlyUse() string {
         calibrated_dispatch_nested.push(dispatch_nested);
         required_nested = required_nested.saturating_add(dispatch_nested);
     }
+    // The parent flow state that `result_contract_uses` derives runs under its
+    // own `FlowStateTraversalCache` budget, so it is not charged to this
+    // query's semantic ledger.
     // `result_contract_uses` is a second bounded artifact window. Reopening
     // the same artifact under the same semantic ledger performs one honest
     // repeat-cache lookup; unlike the removed per-dispatch materialization,
@@ -7950,12 +8002,30 @@ const TYPE_FLOW_BUILTINS_PACK: &str = r#"{
   }]
 }"#;
 
-#[test]
-fn enclosing_decl_keeps_nested_source_filters_out_of_model_augmentation() {
+fn with_java_declaration_fixture(check: impl FnOnce(&WorkspaceAnalyzer)) {
     let project = InlineTestProject::with_language(Language::Java)
         .file("SourceClass.java", "class SourceClass {}\n")
         .build();
-    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let workspace =
+        project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    // #18125 publishes per-file resolution lazily; the modeled declaration
+    // overlay reads selected resolution, so prepare the fixture first.
+    let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let resolution = workspace
+        .ensure_resolution_for_languages(&languages, &cancellation, &cancellation)
+        .expect("java declaration fixture resolution");
+    assert!(
+        matches!(
+            resolution,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{resolution:?}"
+    );
     // Engine-only model fixture: an ordinary public class has no source
     // declaration attributes for the source-only predicates below to inspect.
     let source = json!({
@@ -8010,7 +8080,7 @@ fn enclosing_decl_keeps_nested_source_filters_out_of_model_augmentation() {
             },
         )
         .expect("register engine-only declaration fixture");
-    let activation = acquire_active_semantic_models(
+    let (activation, activation_read) = brokk_bifrost_analysis::analyzer::semantic_model::acquire_active_semantic_models_with_read(
         workspace.analyzer(),
         &catalog,
         None,
@@ -8020,6 +8090,7 @@ fn enclosing_decl_keeps_nested_source_filters_out_of_model_augmentation() {
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".to_owned(),
                 ecosystem: "maven".to_owned(),
                 package: None,
@@ -8035,37 +8106,186 @@ fn enclosing_decl_keeps_nested_source_filters_out_of_model_augmentation() {
         },
         &CancellationToken::default(),
     );
-    let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = activation else {
+    let activation_read = SemanticModelInput::Activation(activation_read);
+    let SemanticModelRuntimeOutcome::Ready { .. } = activation else {
         panic!("declaration fixture activates: {activation:#?}");
     };
-    let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+    let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
         workspace.analyzer(),
-        Some(snapshot),
+        activation_read,
     );
-    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
-    let baseline = execute_workspace(
+    check(&workspace);
+}
+
+#[test]
+fn enclosing_decl_keeps_nested_source_filters_out_of_model_augmentation() {
+    with_java_declaration_fixture(|workspace| {
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let baseline = execute_workspace(
+            workspace,
+            &flow,
+            &CodeQuery::from_sexp("(enclosing-decl (language java (class)))")
+                .expect("unfiltered modeled declarations"),
+        );
+        assert!(
+            baseline.results.iter().any(|item| matches!(
+                &item.value,
+                CodeQueryResultValue::Declaration { value } if value.fq_name == "example.Ordinary"
+            )),
+            "the model must participate before testing exclusions: {baseline:#?}"
+        );
+        for source in [
+            r#"(enclosing-decl (language java (class :and [(type-kind "interface")])))"#,
+            r#"(enclosing-decl (language java (class :and [(modifier "abstract")])))"#,
+            r#"(enclosing-decl (language java (class :or [(type-kind "interface") (modifier "abstract")])))"#,
+            r#"(enclosing-decl (language java (class :not (type-kind "class"))))"#,
+        ] {
+            let query = CodeQuery::from_sexp(source).expect("composed declaration filter");
+            let result = execute_workspace(workspace, &flow, &query);
+            assert!(result.results.is_empty(), "{source}: {result:#?}");
+        }
+    });
+}
+
+#[test]
+#[hardwon("#15819: semantic overlay bypassed a rendered-output refusal")]
+fn modeled_declarations_obey_rendered_output_limit_in_both_modes() {
+    with_java_declaration_fixture(|workspace| {
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let mut query = CodeQuery::from_sexp("(enclosing-decl (language java (class)))").unwrap();
+        for mode in [
+            CodeQueryExecutionMode::Results,
+            CodeQueryExecutionMode::Profile,
+        ] {
+            query.execution_mode = mode;
+            let execute = |cap| {
+                execute_workspace_request_with_limits(
+                    workspace,
+                    &flow,
+                    &query,
+                    CodeQueryExecutionLimits {
+                        max_rendered_output_bytes: cap,
+                        ..Default::default()
+                    },
+                )
+            };
+            let unpack = |response| match response {
+                CodeQueryResponse::Results(result) => result,
+                CodeQueryResponse::Profile(profile) => profile.result,
+                _ => panic!("result or profile"),
+            };
+            let full = unpack(execute(None));
+            assert!(full.results.iter().any(|item| matches!(&item.value, CodeQueryResultValue::Declaration { value } if value.fq_name == "example.Ordinary")));
+            // One byte rejects source presentation first. Overlay must not add a row afterward.
+            let refused = unpack(execute(Some(1)));
+            assert!(refused.truncated, "{refused:#?}");
+            assert!(refused.results.is_empty(), "{refused:#?}");
+            assert!(
+                refused
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code() == CodeQueryDiagnosticCode::PipelineBudgetExhausted),
+                "{refused:#?}"
+            );
+            // An exact modeled name has no source row: the refusal is in overlay admission.
+            let modeled = full.results.iter().find(|item| matches!(&item.value, CodeQueryResultValue::Declaration { value } if value.fq_name == "example.Ordinary")).unwrap();
+            let modeled_bytes = serde_json::to_vec(modeled).unwrap().len();
+            let mut modeled_query = CodeQuery::from_sexp(
+                "(enclosing-decl (language java (class :name \"example.Ordinary\")))",
+            )
+            .unwrap();
+            modeled_query.execution_mode = mode;
+            let modeled_full = unpack(execute_workspace_request_with_limits(
+                workspace,
+                &flow,
+                &modeled_query,
+                CodeQueryExecutionLimits::default(),
+            ));
+            assert_eq!(modeled_full.results.len(), 1, "{modeled_full:#?}");
+            let limited = unpack(execute_workspace_request_with_limits(
+                workspace,
+                &flow,
+                &modeled_query,
+                CodeQueryExecutionLimits {
+                    max_rendered_output_bytes: Some(modeled_bytes.saturating_sub(1)),
+                    ..Default::default()
+                },
+            ));
+            assert!(limited.truncated, "{limited:#?}");
+            assert!(!limited.results.iter().any(|item| matches!(&item.value, CodeQueryResultValue::Declaration { value } if value.fq_name == "example.Ordinary")), "{limited:#?}");
+            assert!(
+                limited
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code() == CodeQueryDiagnosticCode::PipelineBudgetExhausted),
+                "{limited:#?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn inside_iteration_captures_the_loop_that_executes_each_call() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file(
+            "app.py",
+            "for a in A:\n    for b in work(a):\n        body(b)\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(
+        r#"(result-detail full (language python (inside-iteration (loop :capture "region") (call))))"#,
+    )
+    .unwrap();
+    let result = execute_workspace(
         &workspace,
-        &flow,
-        &CodeQuery::from_sexp("(enclosing-decl (language java (class)))")
-            .expect("unfiltered modeled declarations"),
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
     );
-    assert!(
-        baseline.results.iter().any(|item| matches!(
-            &item.value,
-            CodeQueryResultValue::Declaration { value } if value.fq_name == "example.Ordinary"
-        )),
-        "the model must participate before testing exclusions: {baseline:#?}"
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
     );
-    for source in [
-        r#"(enclosing-decl (language java (class :and [(type-kind "interface")])))"#,
-        r#"(enclosing-decl (language java (class :and [(modifier "abstract")])))"#,
-        r#"(enclosing-decl (language java (class :or [(type-kind "interface") (modifier "abstract")])))"#,
-        r#"(enclosing-decl (language java (class :not (type-kind "class"))))"#,
-    ] {
-        let query = CodeQuery::from_sexp(source).expect("composed declaration filter");
-        let result = execute_workspace(&workspace, &flow, &query);
-        assert!(result.results.is_empty(), "{source}: {result:#?}");
-    }
+    let mut matches = result
+        .results
+        .iter()
+        .map(|item| {
+            let CodeQueryResultValue::StructuralMatch { value } = &item.value else {
+                panic!("expected structural match: {item:#?}");
+            };
+            let capture = value
+                .captures
+                .iter()
+                .find(|capture| capture.name == "region")
+                .unwrap();
+            (value.text.as_str(), capture.range.unwrap())
+        })
+        .collect::<Vec<_>>();
+    matches.sort_unstable();
+    assert_eq!(
+        matches,
+        [
+            (
+                "body(b)",
+                CodeQueryRange {
+                    start_line: 2,
+                    start_column: 5,
+                    end_line: 3,
+                    end_column: 16
+                }
+            ),
+            (
+                "work(a)",
+                CodeQueryRange {
+                    start_line: 1,
+                    start_column: 1,
+                    end_line: 3,
+                    end_column: 16
+                }
+            ),
+        ]
+    );
 }
 
 #[test]
@@ -8581,6 +8801,161 @@ fn type_flow_workspace() -> (inline_project::BuiltInlineTestProject, WorkspaceAn
     type_flow_workspace_with_source(TYPE_FLOW_PURPOSE_FIXTURE)
 }
 
+#[test]
+#[hardwon("#17685: module-qualified calls needlessly solved receiver type flow")]
+fn python_module_qualifier_skips_receiver_solve() {
+    for (source, writer, expected_solve) in [
+        ("import os\ndef f(p):\n    os.chmod(p, 0o777)\n", "", false),
+        (
+            "import os as o\ndef f(p):\n    o.chmod(p, 0o777)\n",
+            "",
+            false,
+        ),
+        (
+            "import os\ndef f(p):\n    os.chmod = repl\n    os.chmod(p, 0o777)\n",
+            "",
+            false,
+        ),
+        (
+            "import os\nos.chmod = repl\ndef f(p):\n    os.chmod(p, 0o777)\n",
+            "",
+            false,
+        ),
+        (
+            "import os\ndef f(p):\n    setattr(os, 'chmod', repl)\n    os.chmod(p, 0o777)\n",
+            "",
+            false,
+        ),
+        (
+            "import os\ndef f(p):\n    del os.chmod\n    os.chmod(p, 0o777)\n",
+            "",
+            false,
+        ),
+        (
+            "def f(p):\n    import os\n    os.chmod = repl\n    os.chmod(p, 0o777)\n",
+            "",
+            false,
+        ),
+        (
+            "import os\ndef f(p):\n    os.chmod(p, 0o777)\n",
+            "def mutate():\n    import os\n    os.chmod = repl\n",
+            false,
+        ),
+        (
+            "import os\ndef f(os, p):\n    os.chmod(p, 0o777)\n",
+            "",
+            true,
+        ),
+        (
+            "import os\ndef f(p):\n    os = MyClass()\n    os.chmod(p, 0o777)\n",
+            "",
+            true,
+        ),
+        (
+            "import os\ndef f(p):\n    global os\n    os = repl\n    os.chmod(p, 0o777)\n",
+            "",
+            true,
+        ),
+        (
+            "if flag:\n    import os\ndef f(p):\n    os.chmod(p, 0o777)\n",
+            "",
+            true,
+        ),
+        (
+            "from pkg import obj\ndef f(p):\n    obj.chmod(p, 0o777)\n",
+            "",
+            true,
+        ),
+        (
+            "import helper\ndef f(p):\n    helper.chmod(p, 0o777)\n",
+            "",
+            true,
+        ),
+    ] {
+        let (_project, workspace) = inline_project::python_workspace(&[
+            ("app.py", source),
+            ("writer.py", writer),
+            ("helper.py", "def chmod(*args): pass\n"),
+        ]);
+        activate_type_flow_models(&workspace, true);
+        let mut query = CodeQuery::from_sexp(
+            "(call-bindings (call-shape (language python (call :callee (name \"chmod\")))))",
+        )
+        .unwrap();
+        query.execution_mode = CodeQueryExecutionMode::Profile;
+        let CodeQueryResponse::Profile(profile) = execute_workspace_request(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        ) else {
+            panic!("expected profile")
+        };
+        let bindings = profile
+            .result
+            .results
+            .iter()
+            .filter_map(|item| {
+                if let CodeQueryResultValue::CallBinding { value } = &item.value {
+                    Some(value)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(!bindings.is_empty(), "{source}: {profile:#?}");
+        assert!(
+            bindings
+                .iter()
+                .all(|binding| binding.dispatch_proof != Some("proven")),
+            "{source}: {profile:#?}"
+        );
+        if !expected_solve {
+            assert!(
+                bindings
+                    .iter()
+                    .all(|binding| binding.dispatch_outcome == "unproven"
+                        && binding.dispatch_coverage == "open"),
+                "{source}: {profile:#?}"
+            );
+        }
+        assert_eq!(
+            profile.work.semantic.type_flow.solves > 0,
+            expected_solve,
+            "{source}: {profile:#?}"
+        );
+    }
+    for (source, member) in [
+        (
+            "import os\ndef f(p):\n    os.path = Handler()\n    os.path.exists(p)\n",
+            "exists",
+        ),
+        (
+            "import os.path\ndef f(p):\n    os.path.join(p, 'x')\n",
+            "join",
+        ),
+    ] {
+        let (_project, workspace) = inline_project::python_workspace(&[("app.py", source)]);
+        activate_type_flow_models(&workspace, true);
+        let mut query = CodeQuery::from_sexp(&format!(
+            "(call-bindings (call-shape (language python (call :callee (name \"{member}\")))))"
+        ))
+        .unwrap();
+        query.execution_mode = CodeQueryExecutionMode::Profile;
+        let CodeQueryResponse::Profile(profile) = execute_workspace_request(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        ) else {
+            panic!("expected profile")
+        };
+        assert!(!profile.result.results.is_empty(), "{source}: {profile:#?}");
+        assert!(
+            profile.work.semantic.type_flow.solves > 0,
+            "{source}: {profile:#?}"
+        );
+    }
+}
+
 fn type_flow_workspace_with_source(
     source: &str,
 ) -> (inline_project::BuiltInlineTestProject, WorkspaceAnalyzer) {
@@ -8590,6 +8965,24 @@ fn type_flow_workspace_with_source(
 }
 
 fn activate_type_flow_builtins(workspace: &WorkspaceAnalyzer) {
+    activate_type_flow_models(workspace, false);
+}
+
+fn activate_type_flow_models(workspace: &WorkspaceAnalyzer, with_os: bool) {
+    activate_type_flow_models_with_os_source(
+        workspace,
+        with_os,
+        include_str!(
+            "../../../../../bifrost-policy/tests/fixtures/option-iii-call-selectors/os-declarations.json"
+        ),
+    );
+}
+
+fn activate_type_flow_models_with_os_source(
+    workspace: &WorkspaceAnalyzer,
+    with_os: bool,
+    os_source: &str,
+) {
     let pack = compile_source(
         SourceFormat::Json,
         TYPE_FLOW_BUILTINS_PACK.as_bytes(),
@@ -8607,6 +9000,23 @@ fn activate_type_flow_builtins(workspace: &WorkspaceAnalyzer) {
             },
         )
         .expect("register builtins fixture pack");
+    if with_os {
+        let os = compile_source(
+            SourceFormat::Json,
+            os_source.as_bytes(),
+            &CompilerOptions::default(),
+        )
+        .expect("os fixture pack compiles");
+        catalog
+            .register_session_pack(
+                &os,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "test:rql-type-flow.os".to_owned(),
+                },
+            )
+            .expect("register os fixture pack");
+    }
     let activation = acquire_active_semantic_models(
         workspace.analyzer(),
         &catalog,
@@ -8616,20 +9026,21 @@ fn activate_type_flow_builtins(workspace: &WorkspaceAnalyzer) {
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
-            evidence: vec![SemanticModelActivationEvidence {
+            evidence: (if with_os { vec!["python", "pypi"] } else { vec!["python"] }).into_iter().map(|ecosystem| SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "python".to_owned(),
-                ecosystem: "python".to_owned(),
+                ecosystem: ecosystem.to_owned(),
                 package: None,
                 module: None,
                 toolchain: Some(crate::analyzer::semantic_model::CatalogCoordinate {
                     name: "cpython".to_owned(),
-                    version: Some(Version::parse("3.12.0").expect("toolchain version parses")),
+                    version: Some(Version::parse(if with_os { "3.13.5" } else { "3.12.0" }).expect("toolchain version parses")),
                 }),
                 target: None,
                 configuration: None,
                 production_input_digest: None,
                 verified_raw_artifacts: Vec::new(),
-            }],
+            }).collect(),
             controls: Vec::new(),
             limits: SemanticModelRuntimeLimits::default(),
         },
@@ -9078,6 +9489,7 @@ func BoxField() (Box[int], bool) { return Box[int]{}, false }
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "go".to_owned(),
                     ecosystem: "go".to_owned(),
                     package: None,
@@ -9489,11 +9901,14 @@ fn finding_free_root_result_persistence_reopens_before_discovery_and_serves_both
         &brokk_bifrost_flow::FlowWorkspaceState::new(),
         &query,
     );
-    let cold_store_snapshot = cold_workspace
-        .store()
-        .expect("persisted workspace has a store")
-        .class_set_root_result_store_snapshot_for_test()
-        .expect("cold root-result store snapshot");
+    let cold_store_snapshot = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        cold_workspace
+            .store()
+            .expect("persisted workspace has a store")
+            .as_ref(),
+    )
+    .class_set_root_result_store_snapshot_for_test()
+    .expect("cold root-result store snapshot");
     assert_eq!(cold_store_snapshot.generations.len(), 1);
     assert_eq!(cold_store_snapshot.results.len(), 1);
     assert!(!cold_store_snapshot.results[0].result.rows.is_empty());
@@ -9504,11 +9919,14 @@ fn finding_free_root_result_persistence_reopens_before_discovery_and_serves_both
             .expect("warm persisted workspace builds");
     activate_type_flow_builtins(&warm_workspace);
     assert_eq!(
-        warm_workspace
-            .store()
-            .expect("persisted workspace has a store")
-            .class_set_root_result_store_snapshot_for_test()
-            .expect("pre-hit root-result store snapshot"),
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm_workspace
+                .store()
+                .expect("persisted workspace has a store")
+                .as_ref()
+        )
+        .class_set_root_result_store_snapshot_for_test()
+        .expect("pre-hit root-result store snapshot"),
         cold_store_snapshot
     );
     let warm = execute_workspace_request(
@@ -9533,11 +9951,14 @@ fn finding_free_root_result_persistence_reopens_before_discovery_and_serves_both
         &absent_query,
     );
     assert_eq!(
-        warm_workspace
-            .store()
-            .expect("persisted workspace has a store")
-            .class_set_root_result_store_snapshot_for_test()
-            .expect("post-hit root-result store snapshot"),
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm_workspace
+                .store()
+                .expect("persisted workspace has a store")
+                .as_ref()
+        )
+        .class_set_root_result_store_snapshot_for_test()
+        .expect("post-hit root-result store snapshot"),
         cold_store_snapshot,
         "durable hits must not mutate rows or published_at"
     );
@@ -9758,11 +10179,14 @@ fn root_result_persistence_misses_when_non_root_workspace_content_changes() {
         "{cold:#?}"
     );
     let expected = serde_json::to_value(&cold.result.results).expect("cold rows serialize");
-    let before = cold_workspace
-        .store()
-        .expect("persisted workspace has a store")
-        .class_set_root_result_store_snapshot_for_test()
-        .expect("cold root-result snapshot");
+    let before = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        cold_workspace
+            .store()
+            .expect("persisted workspace has a store")
+            .as_ref(),
+    )
+    .class_set_root_result_store_snapshot_for_test()
+    .expect("cold root-result snapshot");
     assert_eq!(before.results.len(), 1);
     drop(cold_workspace);
 
@@ -9803,11 +10227,14 @@ fn root_result_persistence_misses_when_non_root_workspace_content_changes() {
     );
     assert_eq!(changed_work.solves, 1, "{changed_work:#?}");
 
-    let after = changed_workspace
-        .store()
-        .expect("persisted workspace has a store")
-        .class_set_root_result_store_snapshot_for_test()
-        .expect("changed root-result snapshot");
+    let after = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        changed_workspace
+            .store()
+            .expect("persisted workspace has a store")
+            .as_ref(),
+    )
+    .class_set_root_result_store_snapshot_for_test()
+    .expect("changed root-result snapshot");
     assert_eq!(after.generations.len(), 2);
     assert_eq!(after.results.len(), 2);
     assert_eq!(
@@ -9961,7 +10388,8 @@ fn root_result_persistence_store_failure_falls_back_without_mutating_durable_row
     let store = warm_workspace
         .store()
         .expect("persisted workspace has a store");
-    store.set_class_set_root_result_operational_failure_for_test(true);
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .set_class_set_root_result_operational_failure_for_test(true);
     let flow_state = brokk_bifrost_flow::FlowWorkspaceState::new();
     let fallback = execute_workspace_request(&warm_workspace, &flow_state, &query);
     let CodeQueryResponse::Profile(fallback) = fallback else {
@@ -9998,7 +10426,8 @@ fn root_result_persistence_store_failure_falls_back_without_mutating_durable_row
     );
     assert_eq!(fallback_work.solves, 1, "{fallback_work:#?}");
 
-    store.set_class_set_root_result_operational_failure_for_test(false);
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .set_class_set_root_result_operational_failure_for_test(false);
     let recovered = execute_workspace_request(&warm_workspace, &flow_state, &query);
     let CodeQueryResponse::Profile(recovered) = recovered else {
         panic!("profile-mode query returns a profile");
@@ -10055,7 +10484,7 @@ fn root_result_persistence_corrupt_and_overcap_rows_fall_back_and_repair_atomica
     let expected = serde_json::to_value(&cold.result.results).expect("cold rows serialize");
     let store = workspace.store().expect("persisted workspace has a store");
 
-    store
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
         .corrupt_only_class_set_root_result_content_digest_for_test()
         .expect("corrupt sole retained digest");
     let corrupt = run();
@@ -10078,7 +10507,7 @@ fn root_result_persistence_corrupt_and_overcap_rows_fall_back_and_repair_atomica
     );
     assert_eq!(corrupt_work.solves, 1, "{corrupt_work:#?}");
 
-    store
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
         .oversize_only_class_set_root_result_row_count_for_test()
         .expect("oversize sole retained row count");
     let overcap = run();
@@ -10156,7 +10585,8 @@ fn field_slot_store_failure_refuses_root_without_publishing_a_memory_hit() {
     let store = warm_workspace
         .store()
         .expect("persisted workspace has a store");
-    store.set_class_set_field_slot_operational_failure_for_test(true);
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .set_class_set_field_slot_operational_failure_for_test(true);
     let flow_state = brokk_bifrost_flow::FlowWorkspaceState::new();
     let failed_store = execute_workspace_request(&warm_workspace, &flow_state, &query);
     let CodeQueryResponse::Profile(failed_store) = failed_store else {
@@ -10201,7 +10631,8 @@ fn field_slot_store_failure_refuses_root_without_publishing_a_memory_hit() {
         "an operational failure is not rejected persisted evidence: {failed_work:#?}"
     );
     assert_eq!(failed_work.field_slot_publications, 0, "{failed_work:#?}");
-    store.set_class_set_field_slot_operational_failure_for_test(false);
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .set_class_set_field_slot_operational_failure_for_test(false);
     let recovered = execute_workspace_request(&warm_workspace, &flow_state, &query);
     let CodeQueryResponse::Profile(recovered) = recovered else {
         panic!("profile-mode query returns a profile");
@@ -11381,7 +11812,9 @@ fn cancellation_after_a_scoped_seed_stops_before_duplicate_reuse() {
             .iter()
             .any(|row| matches!(&row.value, CodeQueryResultValue::StateEvent { .. }))
     );
-    let baseline_profile = baseline.profile.as_ref().expect("uncancelled seed profile");
+    let baseline_profile = baseline
+        .execution_profile()
+        .expect("uncancelled seed profile");
     let plan = serde_json::to_value(&baseline_profile.plan).expect("physical plan serializes");
     let flow_nodes = plan["nodes"]
         .as_array()
@@ -11396,7 +11829,7 @@ fn cancellation_after_a_scoped_seed_stops_before_duplicate_reuse() {
         )
     };
     let completed_seed = |execution: &DetailedCodeQueryResult| {
-        execution.profile.as_ref().is_some_and(|profile| {
+        execution.execution_profile().is_some_and(|profile| {
             profile.operators.iter().any(|observation| {
                 is_flow(observation)
                     && observation.branch.as_slice() == [0]
@@ -11471,7 +11904,9 @@ fn cancellation_after_a_scoped_seed_stops_before_duplicate_reuse() {
             && diagnostic.incompleteness()
                 == Incompleteness::Operational(DerivationExecutionCause::Cancelled)
     }));
-    let profile = cancelled.profile.as_ref().expect("cancelled seed profile");
+    let profile = cancelled
+        .execution_profile()
+        .expect("cancelled seed profile");
     let prefix = profile
         .operators
         .iter()
@@ -11593,7 +12028,9 @@ fn guard_sibling_keeps_lazy_control_expansions_in_one_artifact_window() {
 
     // Inspect executed operators, not just the authored union: duplicate public
     // control rows alone cannot prove that two lazy expansions actually ran.
-    let profile = execution.profile.expect("lifetime execution profile");
+    let profile = execution
+        .execution_profile()
+        .expect("lifetime execution profile");
     let plan = serde_json::to_value(&profile.plan).expect("physical plan serializes");
     let control_nodes = plan["nodes"]
         .as_array()
@@ -11853,8 +12290,7 @@ fn call_diagnostic_evidence_is_independent_of_store_blob_ids() {
             // Blob row ids are store-local (max(id) + 1). Reserving a high id
             // before the build gives this store different ids for the same
             // source, as an incrementally populated store has.
-            store
-                .store
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.store.as_ref())
                 .conn
                 .lock()
                 .unwrap()
@@ -11930,9 +12366,24 @@ fn jvm_reader_cancellation_reaches_query_diagnostics() {
     use brokk_bifrost_analysis::analyzer::semantic_model::runtime::acquire_active_semantic_models;
     use brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogRowReader;
     let root = tempfile::tempdir().unwrap();
-    let analyzer = language_analyzer(
-        Language::Java,
-        TestProject::new(root.path(), Language::Java),
+    // The empty ephemeral catalog below cannot satisfy a discovered host JDK's
+    // selection shards, so keep this fixture hermetic like the other JVM tests.
+    let analyzer: Box<dyn crate::analyzer::IAnalyzer> =
+        Box::new(JavaAnalyzer::from_project_with_config(
+            TestProject::new(root.path(), Language::Java),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        ));
+    // #18125 prepares per-file resolution lazily; the JVM catalog reader
+    // below fails closed on unpinned selection shards without it.
+    let prepared = analyzer
+        .ensure_resolution_for_tool(&CancellationToken::new(), &CancellationToken::new())
+        .expect("Java resolution fixture");
+    assert!(
+        matches!(
+            prepared,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{prepared:?}"
     );
     let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
     let request = SemanticModelActivationRequest {
@@ -11990,6 +12441,7 @@ fn jvm_reader_cancellation_reaches_query_diagnostics() {
         0,
         &query,
         CodeQueryExecutionLimits::default(),
+        None,
         None,
         None,
         false,
@@ -12608,7 +13060,7 @@ fn qualifying_type_alternatives_preserve_possible_capture_witnesses() {
     "b59a30c965b6: policy seed-union units retained 16 qualifying unknowns already decided by written-name branches"
 )]
 fn qualifying_type_seed_union_units_match_whole_rows_and_diagnostics() {
-    use crate::structural::search::units::{
+    use crate::structural::search::{
         CodeQueryExecutionScope, UnitExecutionResult, execute_code_query_unit, merge_unit_rows,
     };
     let fixture = InlineTestProject::with_language(Language::Rust)
@@ -12677,6 +13129,15 @@ fn qualifying_type_seed_union_units_match_whole_rows_and_diagnostics() {
                     .unwrap()
             })
             .collect::<Vec<_>>();
+        for unit in &units {
+            assert_eq!(unit.gap_receipt, whole.gap_receipt, "receipt: {label}");
+        }
+        if diagnostic_count == 0 {
+            assert_eq!(whole.gap_receipt, GapReceipt::NoGap, "whole: {label}");
+            for unit in &units {
+                assert_eq!(unit.gap_receipt, GapReceipt::NoGap, "unit: {label}");
+            }
+        }
         let whole = merge_unit_rows(&query, [whole]);
         let partitioned = merge_unit_rows(&query, units);
         assert_eq!(partitioned.items, whole.items, "{label}");
@@ -12698,11 +13159,312 @@ fn qualifying_type_seed_union_units_match_whole_rows_and_diagnostics() {
 }
 
 #[test]
+#[hardwon("#6522: guarded-path advisory must not create an incomplete receipt")]
+fn guarded_path_advisory_keeps_the_unit_complete() {
+    use crate::structural::search::{CodeQueryExecutionScope, execute_code_query_unit};
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", "fn f(b: bool) { if b { hit(); } }")
+        .build();
+    let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_sexp(
+        r#"(guarded-paths :event call :depth 0 (procedure-of (function :name "f")))"#,
+    )
+    .unwrap();
+    let unit = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        Default::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    assert!(
+        unit.diagnostics
+            .iter()
+            .any(|d| d.impact == CodeQueryDiagnosticImpact::Advisory),
+        "{:?}",
+        unit.diagnostics
+    );
+    assert_eq!(unit.completion, CodeQueryCompletion::Complete);
+    assert_eq!(unit.gap_receipt, GapReceipt::NoGap);
+
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", "fn f() { g(); } fn g() { h(); } fn h() {}")
+        .build();
+    let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(r#"(guarded-paths :direction outgoing :event call :depth 1 (procedure-of (function :name "f")))"#).unwrap();
+    let unit = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        Default::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    assert!(
+        unit.diagnostics
+            .iter()
+            .any(|d| d.impact == CodeQueryDiagnosticImpact::DeclaredNonExhaustive),
+        "{:?}",
+        unit.diagnostics
+    );
+    assert!(
+        matches!(unit.completion, CodeQueryCompletion::Incomplete { .. }),
+        "{:?}: {:?}",
+        unit.completion,
+        unit.diagnostics
+    );
+    assert!(matches!(unit.gap_receipt, GapReceipt::Gap(_)));
+}
+
+#[test]
+#[hardwon("#6522: a gap at the global limit can displace a match in another file")]
+fn file_gap_at_result_limit_agrees_between_whole_and_sliced() {
+    use crate::structural::search::{
+        CodeQueryExecutionScope, execute_code_query_unit, merge_unit_rows,
+    };
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file("src/a.rs", "fn broken() { let x = ; }")
+        .file("src/b.rs", "fn f() { hit(); }")
+        .build();
+    let analyzer = RustAnalyzer::from_project(fixture.project().clone());
+    let files = analyzer.analyzed_files();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    for limit in [1, 2] {
+        let mut query = CodeQuery::from_sexp("(language rust (call))").unwrap();
+        query.limit = limit;
+        let whole = execute_code_query_unit(
+            &analyzer,
+            &flow,
+            None,
+            &query,
+            Default::default(),
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+        );
+        let units = files
+            .iter()
+            .map(|file| {
+                execute_code_query_unit(
+                    &analyzer,
+                    &flow,
+                    None,
+                    &query,
+                    Default::default(),
+                    None,
+                    CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(file), &files),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut sliced = merge_unit_rows(&query, units);
+        sliced.apply_result_limit(limit);
+        assert_eq!(whole.rows.len(), 1);
+        assert_eq!(whole.gap_receipt, sliced.gap_receipt, "limit={limit}");
+        if limit == 1 {
+            assert!(whole.gap_receipt.is_unknown());
+            assert!(whole.truncated && sliced.truncated);
+            assert!(whole.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == CodeQueryDiagnosticCode::ResultLimitReached
+            }));
+            assert!(sliced.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == CodeQueryDiagnosticCode::ResultLimitReached
+            }));
+        } else {
+            assert!(
+                whole.gap_receipt.file_paths().is_some_and(|paths| paths
+                    .paths()
+                    .iter()
+                    .any(|path| path.as_str() == "src/a.rs"))
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#6522: a union discharges qualifying sites while retaining another file's syntax gap")]
+fn qualifying_union_preserves_other_file_gap_in_whole_and_sliced_runs() {
+    use crate::structural::search::{
+        CodeQueryExecutionScope, execute_code_query_unit, merge_unit_rows,
+    };
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file("src/a.rs", "fn run() { Cipher::new(); }")
+        .file("src/b.rs", "fn broken() { let x = ; }")
+        .build();
+    let analyzer = RustAnalyzer::from_project(fixture.project().clone());
+    let files = analyzer.analyzed_files();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_sexp(r#"(union (where "src/a.rs" (language rust (call :qualifying-type (instantiated-type :identity (qualified "unresolved.Cipher"))))) (language rust (call)))"#).unwrap();
+    for limited in [false, true] {
+        let limits = if limited {
+            CodeQueryExecutionLimits {
+                max_fact_nodes: 1,
+                ..Default::default()
+            }
+        } else {
+            CodeQueryExecutionLimits::default()
+        };
+        let whole = execute_code_query_unit(
+            &analyzer,
+            &flow,
+            None,
+            &query,
+            limits,
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+        );
+        let units = files
+            .iter()
+            .map(|file| {
+                execute_code_query_unit(
+                    &analyzer,
+                    &flow,
+                    None,
+                    &query,
+                    limits,
+                    None,
+                    CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(file), &files),
+                )
+            })
+            .collect::<Vec<_>>();
+        if limited {
+            let broken = files
+                .iter()
+                .position(|file| file.rel_path().to_str() == Some("src/b.rs"))
+                .unwrap();
+            assert!(units[broken].gap_receipt.is_unknown());
+            assert!(
+                units[broken]
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code
+                        == CodeQueryDiagnosticCode::ExecutionBudgetExhausted)
+            );
+        }
+        let sliced = merge_unit_rows(&query, units);
+        assert_eq!(
+            whole.gap_receipt, sliced.gap_receipt,
+            "limited={limited}, whole={:?}, sliced={:?}",
+            whole.diagnostics, sliced.diagnostics
+        );
+        if limited {
+            assert!(whole.gap_receipt.is_unknown());
+        } else {
+            assert!(
+                whole
+                    .gap_receipt
+                    .file_paths()
+                    .is_some_and(|paths| paths.paths().len() == 1
+                        && paths.paths().iter().next().unwrap().as_str() == "src/b.rs"),
+                "receipt={:?}, diagnostics={:?}",
+                whole.gap_receipt,
+                whole.diagnostics
+            );
+            assert!(
+                whole
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete)
+            );
+            assert!(
+                !whole
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == CodeQueryDiagnosticCode::QualifyingTypeUnresolved)
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#6522: discharge qualifying sites before bounding whole and sliced receipts")]
+fn qualifying_union_discharge_agrees_across_258_files() {
+    use crate::structural::search::{
+        CodeQueryExecutionScope, execute_code_query_unit, merge_unit_rows,
+    };
+    for unresolved in [false, true] {
+        let mut project = InlineTestProject::with_language(Language::Rust);
+        for index in 0..258 {
+            let call = if unresolved && index == 257 {
+                "Cipher::other()"
+            } else {
+                "Cipher::new()"
+            };
+            project = project.file(
+                format!("src/f{index}.rs"),
+                format!("fn run() {{ {call}; }}"),
+            );
+        }
+        let fixture = project.build();
+        let analyzer = RustAnalyzer::from_project(fixture.project().clone());
+        let files = analyzer.analyzed_files();
+        assert_eq!(files.len(), 258);
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let mut query = CodeQuery::from_sexp(r#"(language rust (union (call :qualifying-type (instantiated-type :identity (qualified "unresolved.Cipher"))) (call :callee (name "new"))))"#).unwrap();
+        query.limit = 1000;
+        let whole = execute_code_query_unit(
+            &analyzer,
+            &flow,
+            None,
+            &query,
+            Default::default(),
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+        );
+        if !unresolved {
+            assert_eq!(whole.gap_receipt, GapReceipt::NoGap, "whole overflow");
+        }
+        let units = files
+            .iter()
+            .map(|file| {
+                execute_code_query_unit(
+                    &analyzer,
+                    &flow,
+                    None,
+                    &query,
+                    Default::default(),
+                    None,
+                    CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(file), &files),
+                )
+            })
+            .collect::<Vec<_>>();
+        let sliced = merge_unit_rows(&query, units);
+        assert_eq!(
+            whole.gap_receipt, sliced.gap_receipt,
+            "unresolved={unresolved}"
+        );
+        assert_eq!(matches!(whole.gap_receipt, GapReceipt::NoGap), !unresolved);
+        assert_eq!(
+            matches!(whole.completion, CodeQueryCompletion::Complete),
+            !unresolved
+        );
+        assert_eq!(
+            matches!(
+                code_query_completion(sliced.truncated, &sliced.diagnostics),
+                CodeQueryCompletion::Complete
+            ),
+            !unresolved,
+            "sliced completion: unresolved={unresolved}"
+        );
+    }
+}
+
+#[test]
 #[hardwon(
     "c931785ef074: rendered capture truncation falsely discharged earlier qualifying-type uncertainty in seed units"
 )]
 fn qualifying_type_seed_union_preserves_unknowns_after_capture_render_truncation() {
-    use crate::structural::search::units::{
+    use crate::structural::search::{
         CodeQueryExecutionScope, UnitExecutionResult, UnitRowItemTerminal, execute_code_query_unit,
         merge_unit_rows,
     };
@@ -12923,6 +13685,7 @@ fn rust_certified_macro_rebind_keeps_dead_and_live_writes() {
     // Let this fixture's new Git metadata leave that window before proving it.
     std::thread::sleep(std::time::Duration::from_millis(2100));
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
     use crate::analyzer::semantic_model::{
         CatalogCoordinate, CatalogPackSourceKind, test_snapshot_from_compiled_pack,
     };
@@ -12951,6 +13714,7 @@ fn rust_certified_macro_rebind_keeps_dead_and_live_writes() {
     let snapshot = test_snapshot_from_compiled_pack(
         compiled,
         SemanticModelActivationEvidence {
+            authored_block: None,
             language: "rust".into(),
             ecosystem: "cargo".into(),
             package: Some(CatalogCoordinate {
@@ -12969,9 +13733,12 @@ fn rust_certified_macro_rebind_keeps_dead_and_live_writes() {
         },
         CatalogPackSourceKind::EphemeralWorkspace,
     );
-    let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+    let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_activation_read(
         workspace.analyzer(),
-        Some(snapshot),
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+            Some(snapshot),
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+        ),
     );
     let file = project.file("main.rs");
     let token = crate::cancellation::CancellationToken::default();
@@ -13006,6 +13773,9 @@ fn rust_certified_macro_rebind_keeps_dead_and_live_writes() {
         &mut FlowStateRequest::new(
             &token,
             FlowStateRequestMemos::new(workspace.retention_budget()),
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+                workspace.analyzer(),
+            ),
         ),
     );
     assert_eq!(state.procedures.len(), 1, "{state:#?}");
@@ -13040,5 +13810,1240 @@ fn rust_certified_macro_rebind_keeps_dead_and_live_writes() {
         dead_write_rows(&result),
         [(2, "dead"), (3, "live")],
         "{result:#?}"
+    );
+}
+
+#[test]
+#[hardwon("#16371: Go nilness no-return omissions agree with proven semantic dispatch")]
+fn go_rql_nonreturn_omission_requires_proven_semantic_dispatch() {
+    use crate::analyzer::semantic::{CandidateCoverage, DispatchOracle, ProofStatus};
+    use brokk_bifrost_core::analyzer::config::GoDependencyDiscoveryMode;
+
+    let source = r#"package main
+import "embed"
+var embedded embed.FS
+func noReturn(flag bool, p *int) { var value *int; if flag { value = p; embedded.Open("stop") }; _ = *value }
+type opener interface { Open(string) }
+func openCall(value opener) { value.Open("other") }
+"#;
+    let project = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/dispatch\n")
+        .file("main.go", source)
+        .build();
+    let mut config = AnalyzerConfig::default();
+    config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::Disabled;
+    let workspace = project.workspace_analyzer(config);
+    let catalog =
+        brokk_bifrost_go_analysis::analyzer::go::native_points::activate_receiver_models_for_test(
+            workspace.analyzer(),
+        );
+    let pack = compile_source(SourceFormat::Json, br#"{
+      "schema_version":11,"pack_id":"test.go.16371-noreturn","version":"1.0.0",
+      "producer":{"name":"test","version":"1.0.0"},"language":"go","ecosystem":"go-module",
+      "compatibility":{},"provenance":{"source":"test-only #16371 Go RQL vs semantic dispatch"},
+      "license":"Apache-2.0","completeness":"complete",
+      "safety":{"generated_code_only":false,"review_required":false},
+      "shards":[{"id":"summaries","activation":[{}],"payload":{"kind":"procedure_summaries","summaries":[{"id":"test.go.16371.open","target":{"path":"synthetic/receiver.go","symbol":"embed.FS.Open(name string)","has_receiver":true,"parameter_count":1},"completeness":"complete","normal_continuation_absent":true,"transfers":[],"effects":[]}]}}]
+    }"#, &CompilerOptions::default()).expect("test-only Go model compiles");
+    catalog
+        .register_session_pack(
+            &pack,
+            &SessionPackSource {
+                kind: SessionPackSourceKind::Embedded,
+                source_id: "test:go-16371-noreturn".into(),
+            },
+        )
+        .unwrap();
+    let activation = acquire_active_semantic_models(workspace.analyzer(), &catalog, None,
+        &SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,language:"go".into(), ecosystem:"go-module".into(), package:None, module:None, toolchain:None, target:None, configuration:None, production_input_digest:None, verified_raw_artifacts:Vec::new()}],
+            controls:Vec::new(), limits:SemanticModelRuntimeLimits::default(),
+        }, &CancellationToken::default());
+    assert!(
+        matches!(activation, SemanticModelRuntimeOutcome::Ready { .. }),
+        "{activation:#?}"
+    );
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+    let file = project.file("main.go");
+    let facts = workspace
+        .analyzer()
+        .structural_fact_providers()
+        .into_iter()
+        .find_map(|provider| provider.structural_facts(&file))
+        .unwrap();
+    let shapes = crate::analyzer::usages::call_shape::call_shapes_in_file(
+        &facts,
+        &file,
+        facts.nodes().len(),
+    );
+    assert_eq!(shapes.len(), 2, "{shapes:#?}");
+    for shape in &shapes {
+        let text = &source[shape.outcome.range.start_byte..shape.outcome.range.end_byte];
+        let lookup = crate::analyzer::usages::effects::modeled_call_targets_for_shape(
+            workspace.analyzer(),
+            shape,
+            source.into(),
+            crate::analyzer::usages::call_relations::CallRelationLimits {
+                receiver_budget: Default::default(),
+                max_files: 1,
+                max_source_bytes: usize::MAX,
+                max_candidates: 100,
+            },
+            None,
+        );
+        let omitted = super::super::effects::test_modeled_call_proves_normal_continuation_absent(
+            workspace.analyzer(),
+            shape,
+        );
+        assert_eq!(
+            omitted,
+            text.starts_with("embedded.Open("),
+            "{text}: {lookup:#?}"
+        );
+    }
+
+    let cancellation = CancellationToken::default();
+    let outcome = workspace
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+        )
+        .unwrap();
+    let artifact = outcome.available_value().expect("Go artifact");
+    let mut checked = 0;
+    for procedure in artifact.procedures() {
+        let handle = artifact.procedure_handle(procedure.id()).unwrap();
+        for call in procedure.call_sites() {
+            let span = procedure
+                .source_mapping(call.source)
+                .unwrap()
+                .locator
+                .anchor()
+                .span();
+            if !source
+                .get(span.start_byte() as usize..span.end_byte() as usize)
+                .is_some_and(|text| text.starts_with("embedded.Open("))
+            {
+                continue;
+            }
+            let normal = call
+                .normal_continuation
+                .target()
+                .expect("the call has a normal continuation to omit");
+            assert!(
+                procedure
+                    .successor_edges(call.point)
+                    .any(|(_, control)| control.target_point == normal)
+            );
+            let call = handle.call_site_handle(call.id).unwrap();
+            let dispatch = workspace
+                .semantic_oracle_provider()
+                .resolve_call(
+                    &call,
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .unwrap();
+            let selected = dispatch.available_value().expect("semantic dispatch");
+            assert_eq!(
+                selected.coverage(),
+                CandidateCoverage::Exhaustive,
+                "{selected:#?}"
+            );
+            assert!(!selected.boundaries().is_empty(), "{selected:#?}");
+            assert!(
+                selected
+                    .boundaries()
+                    .iter()
+                    .all(|boundary| boundary.proof == ProofStatus::Proven),
+                "{selected:#?}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 1, "compare the sole non-returning modeled call");
+}
+
+#[test]
+fn gap_sites_are_not_duplicated_by_seed_memo_replay() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical root");
+    ProjectFile::new(root.clone(), PathBuf::from("app.ts"))
+        .write("function broken( {\n")
+        .expect("write source");
+    let analyzer = TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript));
+    let branch = json!({ "match": { "kind": "function" } });
+    let cold_query = CodeQuery::from_json(&branch).expect("single seed");
+    let replay_query =
+        CodeQuery::from_json(&json!({"union": [branch.clone(), branch]})).expect("union");
+    let run = |query| {
+        execute_internal(
+            &analyzer,
+            None,
+            query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            None,
+            true,
+        )
+    };
+    let cold = run(&cold_query);
+    let replay = run(&replay_query);
+    assert!(replay.execution_profile().unwrap().cache.seed_result.hits > 0);
+    let expected = cold.gap_sites.select(32);
+    assert!(
+        !expected.0.is_empty(),
+        "fixture must produce gap observations"
+    );
+    assert_eq!(expected, replay.gap_sites.select(32));
+    struct ResetMemo;
+    impl Drop for ResetMemo {
+        fn drop(&mut self) {
+            TEST_DISABLE_SEED_MEMO.with(|disabled| disabled.set(false));
+        }
+    }
+    TEST_DISABLE_SEED_MEMO.with(|disabled| disabled.set(true));
+    let _reset = ResetMemo;
+    let no_memo = run(&replay_query);
+    assert_eq!(
+        no_memo.execution_profile().unwrap().cache.seed_result.hits,
+        0
+    );
+    assert_eq!(expected, no_memo.gap_sites.select(32));
+}
+
+#[test]
+fn cancelled_set_keeps_the_earlier_operands_gap_site() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical root");
+    ProjectFile::new(root.clone(), PathBuf::from("app.ts"))
+        .write("function broken( {\n")
+        .expect("write source");
+    let analyzer = TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript));
+    let branch = json!({ "match": { "kind": "function" } });
+    let query = CodeQuery::from_json(&json!({"intersect": [branch.clone(), branch]})).unwrap();
+    // Warm the fixture before choosing a deterministic cancellation check.
+    let run = |cancellation: Option<&CancellationToken>| {
+        execute_internal(
+            &analyzer,
+            None,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            cancellation,
+            None,
+            true,
+        )
+    };
+    let _ = run(None);
+    let mut found = None;
+    for checks in 1..=1024 {
+        let token = CancellationToken::cancel_after_checks_for_test(checks);
+        let result = run(Some(&token));
+        let Some(profile) = result.execution_profile() else {
+            continue;
+        };
+        let first_finished = profile.operators.iter().any(|op| {
+            op.branch.as_slice() == [0]
+                && op.operator == PhysicalQueryOperator::SeedScan
+                && !op.result_cancelled
+        });
+        let later_cancelled = profile
+            .operators
+            .iter()
+            .any(|op| op.branch.as_slice() == [1] && op.result_cancelled);
+        if first_finished
+            && later_cancelled
+            && result.result.completion() == CodeQueryCompletion::Cancelled
+        {
+            found = Some(result);
+            break;
+        }
+    }
+    let result = found.expect("cancel after the first operand and during the second");
+    assert!(
+        result.result.diagnostics.semantic().iter().any(|d| d.code
+            == CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete
+            && d.branch.first() == Some(&0)),
+        "{:?}",
+        result.result.diagnostics
+    );
+    let sites = result.gap_sites.select(32).0;
+    assert!(
+        sites.iter().any(
+            |item| matches!(&item.site, GapSite::Site { file, .. } if file.as_str() == "app.ts")
+        ),
+        "{sites:?}"
+    );
+}
+
+#[test]
+fn gap_sites_survive_qualifying_unit_json_replay() {
+    use crate::structural::search::{
+        CodeQueryExecutionScope, execute_code_query_unit, merge_unit_rows,
+    };
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file("src/a.rs", "fn first() { Cipher::new(); }")
+        .file("src/b.rs", "fn second() { Cipher::other(); }")
+        .build();
+    let analyzer = RustAnalyzer::from_project(fixture.project().clone());
+    let files = analyzer.analyzed_files();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_sexp(r#"(language rust (union (call :qualifying-type (instantiated-type :identity (qualified "unresolved.Cipher"))) (call :callee (name "new"))))"#).unwrap();
+    let units: Vec<_> = files
+        .iter()
+        .map(|file| {
+            execute_code_query_unit(
+                &analyzer,
+                &flow,
+                None,
+                &query,
+                Default::default(),
+                None,
+                CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(file), &files),
+            )
+        })
+        .collect();
+    let replay: Vec<UnitExecutionResult> = units
+        .iter()
+        .map(|unit| serde_json::from_slice(&serde_json::to_vec(unit).unwrap()).unwrap())
+        .collect();
+    let cold = merge_unit_rows(&query, units).gap_sites.select(32);
+    let warm = merge_unit_rows(&query, replay).gap_sites.select(32);
+    assert!(
+        cold.0
+            .iter()
+            .any(|item| item.group == CodeQueryDiagnosticCode::QualifyingTypeUnresolved),
+        "fixture must leave one qualifying gap: {cold:#?}"
+    );
+    assert_eq!(cold, warm);
+}
+
+#[test]
+#[hardwon("#17663: unwrapped Python selector prepared unrelated Rust semantic IR")]
+fn intrinsic_python_selector_only_prepares_python_semantic_ir() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    ProjectFile::new(root.clone(), "test.py")
+        .write("def f(flag):\n    if flag:\n        value = 1\n    return value\n")
+        .unwrap();
+    ProjectFile::new(root.clone(), "lib.rs")
+        .write("fn f() { let x = 1; }\n")
+        .unwrap();
+    let workspace = two_language_analyzer(&root);
+    assert!(workspace.analyzer().languages().contains(&Language::Rust));
+    assert!(workspace.analyzer().languages().contains(&Language::Python));
+    let query = CodeQuery::from_sexp("(filter :where ((relation eq undefined_placeholder_variable) (outcome eq may_be_uninitialized) (proof eq proven) (completeness eq complete)) (python-uninitialized-variable (union (binding-uses (bindings)) (occurrences :class reference :role [value_reference receiver_position]))))").unwrap();
+    TEST_ENSURE_LANGUAGES.with(|record| record.borrow_mut().clear());
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert!(
+        !result.results.is_empty(),
+        "Python production path must run: {result:?}"
+    );
+    TEST_ENSURE_LANGUAGES.with(|record| assert_eq!(&*record.borrow(), &[vec![Language::Python]]));
+}
+
+#[test]
+#[hardwon("#17663: intrinsic narrowing must not recurse through invalid deep plans")]
+fn intrinsic_narrowing_rejects_deep_programmatic_plan_without_stack_overflow() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("main.py", "# value = 1\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let mut query = CodeQuery::from_source("(python-commented-out-code (comment))").unwrap();
+    let leaf = CodeQuery::from_source("(comment)").unwrap().plan;
+    let mut nested = std::mem::replace(&mut query.plan, leaf.clone());
+    for _ in 0..100_000 {
+        nested = CodeQueryPlan {
+            source: CodeQueryPlanSource::Set {
+                op: SetOperator::Union,
+                branches: vec![nested, leaf.clone()],
+            },
+            steps: Vec::new(),
+        };
+    }
+    query.plan = nested;
+    let detailed = execute_code_query_detailed(
+        workspace.analyzer(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+    );
+    let has_depth_error = detailed.result.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code() == CodeQueryDiagnosticCode::InvalidPlan
+            && diagnostic.message().contains("depth")
+    });
+    // Dropping the authored box/vector tree recursively would itself overflow.
+    let mut nested = std::mem::replace(&mut query.plan, leaf);
+    while let CodeQueryPlanSource::Set { mut branches, .. } = nested.source {
+        nested = branches.remove(0);
+    }
+    assert!(has_depth_error, "{:?}", detailed.result.diagnostics);
+}
+
+#[test]
+fn assignment_relation_names_filter_dead_writes_in_rust_and_python() {
+    for (language, label, path, source) in [
+        (
+            Language::Rust,
+            "rust",
+            "main.rs",
+            "fn sample() { let _scratch = 1; let scratch = 2; }\n",
+        ),
+        (
+            Language::Python,
+            "python",
+            "main.py",
+            "def sample():\n    _scratch = 1\n    scratch = 2\n",
+        ),
+    ] {
+        let project = InlineTestProject::with_language(language)
+            .file(path, source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let run = |filter: bool| {
+            let mut steps = vec![
+                json!({"op":"procedure_of"}),
+                json!({"op":"assignment_relations", "assignment_relation":["dead_write"]}),
+            ];
+            if filter {
+                steps.push(json!({"op":"filter", "where":[{"field":"name", "op":"regex", "value":{"string":"^[^_]"}}]}));
+            }
+            let query = CodeQuery::from_json(&json!({"languages":[label], "match":{"kind":"function", "name":"sample"}, "steps":steps, "result_detail":"full"})).unwrap();
+            execute_workspace(&workspace, &Default::default(), &query)
+        };
+        let unfiltered = run(false);
+        let names = |result: &brokk_bifrost_rql::CodeQueryResult| {
+            result
+                .results
+                .iter()
+                .filter_map(|item| match &item.value {
+                    CodeQueryResultValue::AssignmentRelation { value } => value.name.clone(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&unfiltered),
+            ["_scratch", "scratch"],
+            "{label}: {unfiltered:#?}"
+        );
+        let filtered = run(true);
+        assert_eq!(names(&filtered), ["scratch"], "{label}: {filtered:#?}");
+    }
+}
+
+#[test]
+fn assignment_relation_member_write_has_no_binding_name() {
+    let project = InlineTestProject::with_language(Language::Java)
+        .file(
+            "Field.java",
+            "class Field { int value; void check() { this.value = this.value; } }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["java"], "match": {"kind": "method", "name": "check"},
+        "steps": [{"op":"procedure_of"}, {"op":"assignment_relations", "assignment_relation":["self_assignment"]}],
+        "result_detail":"full"
+    })).unwrap();
+    let result = execute_workspace(&workspace, &Default::default(), &query);
+    assert!(!result.results.is_empty(), "{result:#?}");
+    for item in &result.results {
+        let CodeQueryResultValue::AssignmentRelation { value } = &item.value else {
+            panic!("{item:#?}")
+        };
+        assert_eq!(value.name, None, "{result:#?}");
+        assert_eq!(value.name_reason, None, "{result:#?}");
+        assert!(
+            matches!(value.storage_kind, "member" | "element" | "indirect"),
+            "{result:#?}"
+        );
+    }
+}
+
+#[test]
+fn php_assignment_relation_uses_binding_token_inside_variable_name() {
+    let project = InlineTestProject::with_language(Language::Php)
+        .file(
+            "sample.php",
+            "<?php function sample() { $scratch = 1; $scratch = $scratch; }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["php"], "match": {"kind": "function", "name": "sample"},
+        "steps": [{"op":"procedure_of"}, {"op":"assignment_relations", "assignment_relation":["self_assignment"]}],
+        "result_detail":"full"
+    })).unwrap();
+    let result = execute_workspace(&workspace, &Default::default(), &query);
+    let value = result
+        .results
+        .iter()
+        .find_map(|item| match &item.value {
+            CodeQueryResultValue::AssignmentRelation { value }
+                if value.verdict == "self_assignment" =>
+            {
+                Some(value)
+            }
+            _ => None,
+        })
+        .expect("PHP self-assignment row");
+    assert_eq!(value.name.as_deref(), Some("scratch"), "{result:#?}");
+}
+
+#[test]
+fn assignment_name_unknown_is_not_a_complete_filter_mismatch() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "main.rs",
+            "fn outer() { let mut scratch = 1; let mut c = || { scratch = scratch; }; c(); }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = |filter: bool| {
+        let mut steps = vec![
+            json!({"op":"procedure_of"}),
+            json!({"op":"assignment_relations", "assignment_relation":["self_assignment"]}),
+        ];
+        if filter {
+            steps.push(json!({"op":"filter", "where":[{"field":"name", "op":"regex", "value":{"string":"^[^_]"}}]}));
+        }
+        CodeQuery::from_json(&json!({"languages":["rust"], "match":{"kind":"callable"}, "steps":steps, "result_detail":"full"})).unwrap()
+    };
+    let raw = execute_workspace(&workspace, &Default::default(), &query(false));
+    assert!(raw.results.iter().any(|item| matches!(&item.value, CodeQueryResultValue::AssignmentRelation { value } if value.name_reason.is_some())), "{raw:#?}");
+    let filtered = execute_workspace(&workspace, &Default::default(), &query(true));
+    assert_ne!(
+        filtered.completion(),
+        CodeQueryCompletion::Complete,
+        "{filtered:#?}"
+    );
+    assert!(
+        filtered.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code() == CodeQueryDiagnosticCode::SemanticResultsOmitted
+                && diagnostic.message().contains("BindingName")
+        }),
+        "{filtered:#?}"
+    );
+    assert!(filtered.results.iter().all(|item| !matches!(
+        &item.value, CodeQueryResultValue::AssignmentRelation { value } if value.name_reason.is_some()
+    )), "{filtered:#?}");
+}
+
+#[test]
+fn assignment_name_filter_withholds_unresolved_cpp_initializer_target() {
+    let project = InlineTestProject::with_language(Language::Cpp)
+        .file("sample.cpp", "void sample() { int a=a, b=b; }\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = |filter: bool| {
+        let mut steps = vec![
+            json!({"op":"procedure_of"}),
+            json!({"op":"assignment_relations", "assignment_relation":["self_initializer"]}),
+        ];
+        if filter {
+            steps.push(json!({"op":"filter", "where":[{"field":"name", "op":"regex", "value":{"string":"^[^_]"}}]}));
+        }
+        CodeQuery::from_json(&json!({"languages":["cpp"], "match":{"kind":"function", "name":"sample"}, "steps":steps, "result_detail":"full"})).unwrap()
+    };
+    let raw = execute_workspace(&workspace, &Default::default(), &query(false));
+    assert!(raw.results.iter().any(|item| matches!(&item.value, CodeQueryResultValue::AssignmentRelation { value } if value.name_reason == Some(results::BindingNameUnknownReason::TargetUnresolved))), "{raw:#?}");
+    let filtered = execute_workspace(&workspace, &Default::default(), &query(true));
+    assert!(
+        filtered
+            .diagnostics
+            .iter()
+            .any(
+                |diagnostic| diagnostic.code() == CodeQueryDiagnosticCode::SemanticResultsOmitted
+                    && diagnostic.message().contains("TargetUnresolved")
+            ),
+        "{filtered:#?}"
+    );
+    assert!(filtered.results.iter().all(|item| !matches!(&item.value, CodeQueryResultValue::AssignmentRelation { value } if value.name_reason.is_some())), "{filtered:#?}");
+}
+
+#[test]
+#[hardwon("#17762: exact Python external selector ignored writes to the imported module member")]
+fn python_17762_external_member_replacement() {
+    for (name, source, writer) in [
+        (
+            "function",
+            "import os\ndef f(p):\n    os.chmod = repl\n    os.chmod(p, 0o777)\n",
+            "",
+        ),
+        (
+            "module",
+            "import os\nos.chmod = repl\ndef f(p):\n    os.chmod(p, 0o777)\n",
+            "",
+        ),
+        (
+            "cross",
+            "import os\ndef f(p):\n    os.chmod(p, 0o777)\n",
+            "import os\nos.chmod = repl\n",
+        ),
+        (
+            "setattr",
+            "import os\ndef f(p):\n    setattr(os, 'chmod', repl)\n    os.chmod(p, 0o777)\n",
+            "",
+        ),
+        (
+            "clean",
+            "import os\ndef f(p):\n    os.chmod(p, 0o777)\n",
+            "",
+        ),
+        (
+            "unrelated",
+            "import os\nos.getcwd = repl\ndef f(p):\n    os.chmod(p, 0o777)\n",
+            "",
+        ),
+        (
+            "from",
+            "from os import chmod\ndef f(p):\n    chmod(p, 0o777)\n",
+            "",
+        ),
+        (
+            "alias",
+            "import os as o\ndef f(p):\n    o.chmod(p, 0o777)\n",
+            "",
+        ),
+    ] {
+        let (_project, workspace) =
+            inline_project::python_workspace(&[("app.py", source), ("writer.py", writer)]);
+        activate_type_flow_models(&workspace, true);
+        let mut query = CodeQuery::from_sexp(
+            "(call-bindings (call-shape (language python (call :callee (name \"chmod\")))))",
+        )
+        .unwrap();
+        query.execution_mode = CodeQueryExecutionMode::Profile;
+        let CodeQueryResponse::Profile(profile) = execute_workspace_request(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        ) else {
+            panic!("expected profile")
+        };
+        let bindings = profile
+            .result
+            .results
+            .iter()
+            .filter_map(|item| {
+                if let CodeQueryResultValue::CallBinding { value } = &item.value {
+                    Some(value)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(!bindings.is_empty(), "{name}: {profile:#?}");
+        if matches!(name, "function" | "module" | "cross" | "setattr") {
+            assert!(
+                bindings.iter().all(|b| !b.selector_exact),
+                "{name}: {profile:#?}"
+            );
+            assert!(
+                matches!(
+                    profile.result.completion(),
+                    CodeQueryCompletion::Incomplete { .. }
+                ),
+                "{name}: {profile:#?}"
+            );
+            assert!(
+                profile.result.diagnostics.iter().any(|d| d.code()
+                    == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                    && d.message().contains("python_runtime_provider_incomplete")),
+                "{name}: {profile:#?}"
+            );
+        } else {
+            assert!(
+                bindings.iter().all(|b| b.selector_exact),
+                "{name}: {profile:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#17762: exact Python external selector ignored writes to the imported module member")]
+fn python_17762_external_member_replacement_warm_edit() {
+    use std::collections::BTreeSet;
+    let (project, workspace) = inline_project::python_workspace(&[
+        ("app.py", "import os\ndef f(p):\n    os.chmod(p, 0o777)\n"),
+        ("writer.py", "import os\n"),
+    ]);
+    activate_type_flow_models(&workspace, true);
+    let query = CodeQuery::from_sexp(
+        "(call-bindings (call-shape (language python (call :callee (name \"chmod\")))))",
+    )
+    .unwrap();
+    let run = |workspace: &WorkspaceAnalyzer| {
+        execute_workspace(
+            workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        )
+    };
+    let before = run(&workspace);
+    let bindings = |result: &CodeQueryResult| {
+        result
+            .results
+            .iter()
+            .filter_map(|item| match &item.value {
+                CodeQueryResultValue::CallBinding { value } => Some(value.selector_exact),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let initial = bindings(&before);
+    assert!(
+        !initial.is_empty() && initial.iter().all(|exact| *exact),
+        "{before:#?}"
+    );
+    let writer = project.file("writer.py");
+    writer.write("import os\nos.chmod = repl\n").unwrap();
+    let updated = workspace.update(&BTreeSet::from([writer]));
+    let after = run(&updated);
+    let changed = bindings(&after);
+    assert!(
+        !changed.is_empty() && changed.iter().all(|exact| !*exact),
+        "{after:#?}"
+    );
+    assert!(
+        matches!(after.completion(), CodeQueryCompletion::Incomplete { .. }),
+        "{after:#?}"
+    );
+}
+
+#[test]
+#[hardwon("#17762: exact Python external selector ignored writes to the imported module member")]
+fn python_17762_external_member_replacement_model_alias() {
+    let os_source = include_str!("../../../../../bifrost-policy/tests/fixtures/option-iii-call-selectors/os-declarations.json")
+        .replace("\"name\": \"chmod\",", "\"name\": \"chmod\", \"aliases\": [\"os.change_permissions\"],");
+    for (source, replaced) in [
+        (
+            "import os\ndef f(p):\n    os.change_permissions(p, 0o777)\n",
+            false,
+        ),
+        (
+            "import os\nos.change_permissions = repl\ndef f(p):\n    os.change_permissions(p, 0o777)\n",
+            true,
+        ),
+    ] {
+        let (_project, workspace) = inline_project::python_workspace(&[("app.py", source)]);
+        activate_type_flow_models_with_os_source(&workspace, true, &os_source);
+        let query = CodeQuery::from_sexp("(call-bindings (call-shape (language python (call :callee (name \"change_permissions\")))))").unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        let bindings = result
+            .results
+            .iter()
+            .filter_map(|item| match &item.value {
+                CodeQueryResultValue::CallBinding { value } => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!bindings.is_empty(), "{result:#?}");
+        assert!(
+            bindings
+                .iter()
+                .all(|binding| binding.selector_exact != replaced),
+            "{result:#?}"
+        );
+        if replaced {
+            assert!(
+                matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+                "{result:#?}"
+            );
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message().contains("python_runtime_provider_incomplete")),
+                "{result:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn resolved_value_ts_reuses_per_file_definition_context() {
+    use crate::analyzer::semantic_model::CatalogCoordinate;
+    let source = format!(
+        "import {{ Request }} from 'express';\nexport function h(req: Request) {{ {} }}\n",
+        "sink(req.body); ".repeat(24)
+    );
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("app.ts", source)
+        .file(
+            "package.json",
+            include_str!("../../../../tests/fixtures/ts-model-parameter-field/package.json"),
+        )
+        .file(
+            "package-lock.json",
+            include_str!("../../../../tests/fixtures/ts-model-parameter-field/package-lock.json"),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let compiled = compile_source(
+        SourceFormat::Json,
+        include_bytes!("../../../../tests/fixtures/ts-model-parameter-field/model.json"),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+    catalog
+        .register_session_pack(
+            &compiled,
+            &SessionPackSource {
+                kind: SessionPackSourceKind::Embedded,
+                source_id: "test:17730-window".into(),
+            },
+        )
+        .unwrap();
+    let activation = acquire_active_semantic_models(analyzer, &catalog, None, &SemanticModelActivationRequest {
+        release_selection: Default::default(),
+        host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+        approximate_standard_libraries: Vec::new(),
+        bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+        evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
+            language: "typescript".into(), ecosystem: "npm".into(),
+            package: Some(CatalogCoordinate { name: "express".into(), version: Some(Version::new(0, 6, 0)) }),
+            module: None, toolchain: None, target: None, configuration: None,
+            verified_raw_artifacts: Vec::new(), production_input_digest: None,
+        }],
+        controls: Vec::new(), limits: SemanticModelRuntimeLimits::default(),
+    }, &CancellationToken::default());
+    assert!(
+        matches!(activation, SemanticModelRuntimeOutcome::Ready { .. }),
+        "{activation:#?}"
+    );
+    let mut query = CodeQuery::from_sexp("(language typescript (resolved-value :resolves-to member.test.request.body :proof exact (field_access :field (name \"body\"))))").unwrap();
+    query.limit = 24;
+    use crate::analyzer::usages::get_definition::{
+        reset_value_context_test_counts, value_context_test_counts,
+    };
+    reset_value_context_test_counts();
+    let result = execute(analyzer, &query);
+    assert_eq!(result.results.len(), 24, "{result:#?}");
+    assert_eq!(value_context_test_counts(), (1, 24));
+
+    // The terminal limit admits one extra row to establish truncation.
+    query.limit = 1;
+    reset_value_context_test_counts();
+    let result = execute(analyzer, &query);
+    assert_eq!(result.results.len(), 1, "{result:#?}");
+    assert_eq!(value_context_test_counts(), (1, 2));
+}
+
+#[test]
+fn resolved_value_python_reuses_tree_for_decorators_and_fields() {
+    use super::super::resolved_value::{reset_tree_parse_count, tree_parse_count};
+    use crate::analyzer::usages::get_definition::{
+        reset_value_context_test_counts, value_context_test_counts,
+    };
+    let decorators = (0..24)
+        .map(|i| format!("@deco\ndef decorated_{i}(): pass\n"))
+        .collect::<String>();
+    let source = format!(
+        "import ssl\ndef deco(f): return f\n{decorators}\ndef f():\n{}",
+        "    print(ssl.PROTOCOL_TLSv1)\n".repeat(24)
+    );
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("app.py", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let declaration = analyzer
+        .all_declarations()
+        .find(|unit| unit.terminal_name() == "deco")
+        .unwrap();
+    let mut query = CodeQuery::from_sexp(
+        "(language python (resolved-value :resolves-to placeholder :proof exact (decorator)))",
+    )
+    .unwrap();
+    for step in &mut query.plan.steps {
+        if let QueryStep::ResolvedValue(filter) = step {
+            filter.resolves_to =
+                crate::query::CallIdentity::Stable(declaration.declaration_id().to_string());
+        }
+    }
+    reset_tree_parse_count();
+    let result = execute(analyzer, &query);
+    assert_eq!(result.results.len(), 24, "{result:#?}");
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.message().contains("resolved_value")),
+        "{result:#?}"
+    );
+    assert_eq!(tree_parse_count(), 1);
+    query.limit = 1;
+    reset_tree_parse_count();
+    reset_value_context_test_counts();
+    let limited = execute(analyzer, &query);
+    assert_eq!(limited.results.len(), 1, "{limited:#?}");
+    assert_eq!(tree_parse_count(), 1);
+    assert_eq!(value_context_test_counts().1, 2);
+
+    let query = CodeQuery::from_sexp("(language python (resolved-value :resolves-to placeholder :proof exact (field_access :field (name \"PROTOCOL_TLSv1\"))))").unwrap();
+    reset_tree_parse_count();
+    reset_value_context_test_counts();
+    let result = execute(analyzer, &query);
+    assert!(result.results.is_empty(), "{result:#?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message().contains("resolved_value")),
+        "{result:#?}"
+    );
+    assert_eq!(tree_parse_count(), 1);
+    assert_eq!(value_context_test_counts().1, 24);
+}
+
+#[test]
+fn resolved_value_csharp_reuses_tree_for_decorators_and_fields() {
+    use super::super::resolved_value::{reset_tree_parse_count, tree_parse_count};
+    let decorators = (0..24)
+        .map(|i| format!("[TagAttribute] class C{i} {{ }}\n"))
+        .collect::<String>();
+    let source = format!(
+        "class TagAttribute : System.Attribute {{ }}\n{decorators}\nclass Other {{ void Run(dynamic obj) {{ {} }} }}\n",
+        "Consume(obj.Value); ".repeat(24)
+    );
+    let project = InlineTestProject::with_language(Language::CSharp)
+        .file("app.cs", source)
+        .file("app.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let declaration = analyzer
+        .all_declarations()
+        .find(|unit| unit.terminal_name() == "TagAttribute")
+        .unwrap();
+    let mut query = CodeQuery::from_sexp(
+        "(language csharp (resolved-value :resolves-to placeholder :proof exact (decorator)))",
+    )
+    .unwrap();
+    for step in &mut query.plan.steps {
+        if let QueryStep::ResolvedValue(filter) = step {
+            filter.resolves_to =
+                crate::query::CallIdentity::Stable(declaration.declaration_id().to_string());
+        }
+    }
+    reset_tree_parse_count();
+    let result = execute(analyzer, &query);
+    assert_eq!(result.results.len(), 24, "{result:#?}");
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.message().contains("resolved_value")),
+        "{result:#?}"
+    );
+    assert_eq!(tree_parse_count(), 1);
+
+    let query = CodeQuery::from_sexp("(language csharp (resolved-value :resolves-to placeholder :proof exact (field_access :field (name \"Value\"))))").unwrap();
+    reset_tree_parse_count();
+    let result = execute(analyzer, &query);
+    assert!(result.results.is_empty(), "{result:#?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message().contains("resolved_value")),
+        "{result:#?}"
+    );
+    assert_eq!(tree_parse_count(), 1);
+}
+
+#[derive(Clone)]
+struct ImportGap19466 {
+    inner: PythonAnalyzer,
+    available: bool,
+    provider_missing: bool,
+}
+
+impl CodeUnitIndex for ImportGap19466 {
+    fn project(&self) -> &dyn crate::analyzer::Project {
+        CodeUnitIndex::project(&self.inner)
+    }
+
+    fn languages(&self) -> BTreeSet<Language> {
+        CodeUnitIndex::languages(&self.inner)
+    }
+
+    fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+        CodeUnitIndex::all_declarations(&self.inner)
+    }
+
+    fn search_definitions(&self, pattern: &str, auto_quote: bool) -> BTreeSet<CodeUnit> {
+        CodeUnitIndex::search_definitions(&self.inner, pattern, auto_quote)
+    }
+
+    fn enclosing_code_unit(&self, file: &ProjectFile, range: &Range) -> Option<CodeUnit> {
+        CodeUnitIndex::enclosing_code_unit(&self.inner, file, range)
+    }
+
+    fn enclosing_code_unit_for_lines(
+        &self,
+        file: &ProjectFile,
+        start_line: usize,
+        end_line: usize,
+    ) -> Option<CodeUnit> {
+        CodeUnitIndex::enclosing_code_unit_for_lines(&self.inner, file, start_line, end_line)
+    }
+
+    fn get_skeleton(&self, code_unit: &CodeUnit) -> Option<String> {
+        CodeUnitIndex::get_skeleton(&self.inner, code_unit)
+    }
+
+    fn get_skeleton_header(&self, code_unit: &CodeUnit) -> Option<String> {
+        CodeUnitIndex::get_skeleton_header(&self.inner, code_unit)
+    }
+
+    fn get_source(&self, code_unit: &CodeUnit, include_comments: bool) -> Option<String> {
+        CodeUnitIndex::get_source(&self.inner, code_unit, include_comments)
+    }
+
+    fn get_sources(&self, code_unit: &CodeUnit, include_comments: bool) -> BTreeSet<String> {
+        CodeUnitIndex::get_sources(&self.inner, code_unit, include_comments)
+    }
+}
+
+impl brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider for ImportGap19466 {
+    fn imported_code_units_of(
+        &self,
+        file: &ProjectFile,
+    ) -> std::sync::Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            brokk_bifrost_core::hash::HashSet<CodeUnit>,
+        >,
+    > {
+        self.inner
+            .import_analysis_provider()
+            .unwrap()
+            .imported_code_units_of(file)
+    }
+
+    fn referencing_files_of(
+        &self,
+        file: &ProjectFile,
+    ) -> brokk_bifrost_core::hash::HashSet<ProjectFile> {
+        self.inner
+            .import_analysis_provider()
+            .unwrap()
+            .referencing_files_of(file)
+    }
+
+    fn import_info_of(
+        &self,
+        _: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        _: &ProjectFile,
+    ) -> Vec<crate::analyzer::ImportInfo> {
+        Vec::new()
+    }
+
+    fn import_info_of_checked(
+        &self,
+        _: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        _: &ProjectFile,
+    ) -> Option<Vec<crate::analyzer::ImportInfo>> {
+        None
+    }
+}
+
+impl IAnalyzer for ImportGap19466 {
+    fn import_analysis_provider(
+        &self,
+    ) -> Option<&dyn brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider> {
+        if self.available {
+            self.inner.import_analysis_provider()
+        } else if self.provider_missing {
+            None
+        } else {
+            Some(self)
+        }
+    }
+
+    fn generation_membership(
+        &self,
+    ) -> &std::sync::Arc<crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership> {
+        IAnalyzer::generation_membership(&self.inner)
+    }
+
+    fn update_with_listing(
+        &self,
+        changed_files: &BTreeSet<ProjectFile>,
+        listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+    ) -> Self {
+        Self {
+            inner: IAnalyzer::update_with_listing(&self.inner, changed_files, listing),
+            available: self.available,
+            provider_missing: self.provider_missing,
+        }
+    }
+
+    fn update_all(&self) -> Self {
+        Self {
+            inner: IAnalyzer::update_all(&self.inner),
+            available: self.available,
+            provider_missing: self.provider_missing,
+        }
+    }
+
+    fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool {
+        IAnalyzer::is_access_expression(&self.inner, file, start_byte, end_byte)
+    }
+
+    fn find_nearest_declaration(
+        &self,
+        file: &ProjectFile,
+        start_byte: usize,
+        end_byte: usize,
+        ident: &str,
+    ) -> Option<crate::analyzer::DeclarationInfo> {
+        IAnalyzer::find_nearest_declaration(&self.inner, file, start_byte, end_byte, ident)
+    }
+
+    fn structural_fact_providers(
+        &self,
+    ) -> Vec<&dyn crate::analyzer::structural::StructuralFactProvider> {
+        IAnalyzer::structural_fact_providers(&self.inner)
+    }
+}
+
+#[test]
+#[hardwon("#19466: unavailable imports produced a false identical capture across scopes")]
+fn missing_imports_do_not_prove_identical_captures() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    ProjectFile::new(root.clone(), "lib.py").write("def f():\n    def one():\n        from a import V\n        sink1(V)\n    def two():\n        from b import V\n        sink2(V)\n").unwrap();
+    let analyzer = ImportGap19466 {
+        inner: PythonAnalyzer::from_project(TestProject::new(root.clone(), Language::Python)),
+        available: true,
+        provider_missing: false,
+    };
+    let query = CodeQuery::from_json(&json!({"match": {"kind": "function", "name": "f", "all": [{"has": {"kind": "call", "callee": {"name": "sink1"}, "args": [{"capture": "left"}]}}, {"has": {"kind": "call", "callee": {"name": "sink2"}, "args": [{"capture": "right"}]}}]}, "steps": [{"op": "identical_captures", "left": "left", "right": "right"}]})).unwrap();
+    let file = ProjectFile::new(root, "lib.py");
+    let scope = crate::analyzer::AnalyzerQueryScope::new(&analyzer);
+    assert_eq!(
+        analyzer
+            .import_analysis_provider()
+            .unwrap()
+            .import_info_of(scope.token(), &file)
+            .len(),
+        2
+    );
+    drop(scope);
+    let env =
+        crate::analyzer::structural::lexical_environment::environment_for_file(&analyzer, &file);
+    assert_eq!(
+        env.bindings
+            .iter()
+            .filter(|b| b.name == "V" && b.import.is_some())
+            .count(),
+        2
+    );
+    let available = execute(&analyzer, &query);
+    assert!(available.results.is_empty(), "{available:?}");
+    assert!(
+        matches!(
+            available.completion(),
+            CodeQueryCompletion::Incomplete { .. }
+        ),
+        "{available:?}"
+    );
+    for provider_missing in [false, true] {
+        let analyzer = ImportGap19466 {
+            available: false,
+            provider_missing,
+            ..analyzer.clone()
+        };
+        let unavailable = execute(&analyzer, &query);
+        assert!(unavailable.results.is_empty(), "{unavailable:?}");
+        assert!(
+            matches!(
+                unavailable.completion(),
+                CodeQueryCompletion::Incomplete { .. }
+            ),
+            "{unavailable:?}"
+        );
+    }
+}
+
+#[test]
+fn canonical_import_providers_witness_import_free_files() {
+    for (language, filename, source) in [
+        (Language::Cpp, "file.cpp", "int x;"),
+        (Language::CSharp, "file.cs", "class C {}"),
+        (Language::Go, "file.go", "package p\nvar x int\n"),
+        (Language::JavaScript, "file.js", "const x = 1;"),
+        (Language::TypeScript, "file.ts", "const x = 1;"),
+        (Language::Java, "File.java", "class File {}"),
+        (Language::Kotlin, "file.kt", "class C"),
+        (Language::Scala, "file.scala", "class C"),
+        (Language::Php, "file.php", "<?php class C {}"),
+        (Language::Python, "file.py", "x = 1\n"),
+        (Language::Rust, "file.rs", "fn f() {}"),
+        (Language::Ruby, "file.rb", "x = 1\n"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = ProjectFile::new(root.clone(), filename);
+        let missing = ProjectFile::new(root.clone(), format!("missing-{filename}"));
+        file.write(source).unwrap();
+        let analyzer = language_analyzer(language, TestProject::new(root, language));
+        let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer.as_ref());
+        let imports = analyzer
+            .import_analysis_provider_for_file(&file)
+            .expect("provider")
+            .import_info_of_checked(scope.token(), &file);
+        assert_eq!(imports, Some(Vec::new()), "{language:?}");
+        let unavailable = analyzer
+            .import_analysis_provider_for_file(&missing)
+            .expect("provider")
+            .import_info_of_checked(scope.token(), &missing);
+        assert_eq!(unavailable, None, "{language:?}");
+    }
+}
+
+#[test]
+#[hardwon("#19466: unavailable imports must not prove branch identity")]
+fn branch_relations_with_missing_imports_are_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    ProjectFile::new(root.clone(), "lib.py")
+        .write("def f(c):\n    from a import V\n    if c:\n        V\n    else:\n        V\n")
+        .unwrap();
+    let analyzer = ImportGap19466 {
+        inner: PythonAnalyzer::from_project(TestProject::new(root, Language::Python)),
+        available: false,
+        provider_missing: false,
+    };
+    let query = CodeQuery::from_sexp(
+        "(branch-relations :relation [identical-bodies] (language python (if)))",
+    )
+    .unwrap();
+    let result = execute(&analyzer, &query);
+    assert!(!result.results.is_empty(), "{result:?}");
+    assert!(
+        result.results.iter().all(|row| matches!(
+            &row.value, CodeQueryResultValue::BranchRelation { value } if value.verdict == "open"
+        )),
+        "{result:?}"
     );
 }

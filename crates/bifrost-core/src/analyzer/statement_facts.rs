@@ -143,9 +143,25 @@ pub struct StatementFactRows {
     pub gotos: Vec<GotoFact>,
     pub enums: Vec<EnumFact>,
     pub enumerators: Vec<EnumeratorFact>,
+    retention_charge: crate::retention_budget::LazyRetentionCharge,
+}
+
+impl crate::retention_budget::SelfCharged for StatementFactRows {
+    fn allocation_charge(&self) -> &crate::retention_budget::AllocationCharge {
+        self.retention_charge.allocation_charge()
+    }
 }
 
 impl StatementFactRows {
+    pub fn charge_to_budget(&self, budget: &crate::retention_budget::RetentionBudget) -> bool {
+        self.retention_charge.ensure_charged(budget.owner_id(), || {
+            crate::retention_budget::AllocationCharge::acquire(
+                budget,
+                self.estimated_retained_bytes(),
+            )
+        })
+    }
+
     pub fn valid(&self) -> bool {
         let valid_range = |range: &Range| range.start_byte <= range.end_byte;
         self.statements.iter().all(|fact| valid_range(&fact.range))
@@ -168,33 +184,90 @@ impl StatementFactRows {
     }
 
     pub fn estimated_retained_bytes(&self) -> usize {
-        let mut bytes = (self.statements.capacity() + self.undecided.capacity())
-            * std::mem::size_of::<StatementFact>()
-            + self.conditions.capacity() * std::mem::size_of::<ConditionFact>()
-            + self.loops.capacity() * std::mem::size_of::<LoopFact>()
-            + self.switches.capacity() * std::mem::size_of::<SwitchFact>()
-            + self.switch_cases.capacity() * std::mem::size_of::<SwitchCaseFact>()
-            + self.labels.capacity() * std::mem::size_of::<LabelFact>()
-            + self.gotos.capacity() * std::mem::size_of::<GotoFact>()
-            + self.enums.capacity() * std::mem::size_of::<EnumFact>()
-            + self.enumerators.capacity() * std::mem::size_of::<EnumeratorFact>();
+        use crate::allocation_size::allocation_size;
+        let mut bytes =
+            allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
+                .saturating_add(allocation_size(
+                    self.statements
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<StatementFact>()),
+                ))
+                .saturating_add(allocation_size(
+                    self.undecided
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<StatementFact>()),
+                ))
+                .saturating_add(allocation_size(
+                    self.conditions
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<ConditionFact>()),
+                ))
+                .saturating_add(allocation_size(
+                    self.loops
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<LoopFact>()),
+                ))
+                .saturating_add(allocation_size(
+                    self.switches
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<SwitchFact>()),
+                ))
+                .saturating_add(allocation_size(
+                    self.switch_cases
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<SwitchCaseFact>()),
+                ))
+                .saturating_add(allocation_size(
+                    self.labels
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<LabelFact>()),
+                ))
+                .saturating_add(allocation_size(
+                    self.gotos
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<GotoFact>()),
+                ))
+                .saturating_add(allocation_size(
+                    self.enums
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<EnumFact>()),
+                ))
+                .saturating_add(allocation_size(
+                    self.enumerators
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<EnumeratorFact>()),
+                ));
         for loop_fact in &self.loops {
-            bytes += loop_fact.variable.as_ref().map_or(0, String::capacity);
+            bytes = bytes.saturating_add(
+                loop_fact
+                    .variable
+                    .as_ref()
+                    .map_or(0, |s| allocation_size(s.capacity())),
+            );
         }
         for case in &self.switch_cases {
-            bytes += case.value.as_ref().map_or(0, String::capacity);
+            bytes = bytes.saturating_add(
+                case.value
+                    .as_ref()
+                    .map_or(0, |s| allocation_size(s.capacity())),
+            );
         }
         for label in &self.labels {
-            bytes += label.name.capacity();
+            bytes = bytes.saturating_add(allocation_size(label.name.capacity()));
         }
         for goto in &self.gotos {
-            bytes += goto.target.capacity();
+            bytes = bytes.saturating_add(allocation_size(goto.target.capacity()));
         }
         for enumeration in &self.enums {
-            bytes += enumeration.name.as_ref().map_or(0, String::capacity);
+            bytes = bytes.saturating_add(
+                enumeration
+                    .name
+                    .as_ref()
+                    .map_or(0, |s| allocation_size(s.capacity())),
+            );
         }
         for enumerator in &self.enumerators {
-            bytes += enumerator.name.capacity();
+            bytes = bytes.saturating_add(allocation_size(enumerator.name.capacity()));
         }
         bytes
     }

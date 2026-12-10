@@ -25,6 +25,7 @@ use brokk_bifrost_core::analyzer::usages::inverted_edges::UsageEdgeWeights;
 use brokk_bifrost_core::analyzer::usages::inverted_edges::UsageEdges;
 
 use brokk_bifrost_core::analyzer::usages::outcome::GraphUsageOutcome;
+use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 
 use crate::analyzer::usages::php_graph::shared::PhpEdgeResolver;
 
@@ -98,6 +99,46 @@ impl<'a> PhpAnalyzerFacts<'a> {
             declaration_returns: ReplayingMemo::new(Mutex::new(HashMap::default())),
             callable_returns: ReplayingMemo::new(Mutex::new(HashMap::default())),
         }
+    }
+
+    pub(crate) fn modeled_static_factory_return(
+        &self,
+        owner: &str,
+        member: &str,
+        session: Option<&ResolutionSession>,
+    ) -> Option<String> {
+        if self
+            .definitions
+            .fqn(owner)
+            .into_iter()
+            .any(|unit| unit.is_class())
+        {
+            return None;
+        }
+        let overlay = self.analyzer.semantic_model_overlay_read().published()?;
+        if !ResolutionSession::scope_step_with_optional_session(session) {
+            return None;
+        }
+        // The same exact-name, single-declaration owner lookup PHP's
+        // definition path uses; two packs publishing the name stay unknown.
+        let crate::analyzer::php::diagnostics::PhpOverlayType::Indexed(symbol_id) =
+            crate::analyzer::php::diagnostics::php_overlay_type(Some(&overlay), owner)
+        else {
+            return None;
+        };
+        let result = crate::analyzer::php::type_flow::modeled_static_factory_return(
+            &overlay,
+            &symbol_id,
+            member,
+            &mut |name| {
+                self.definitions
+                    .fqn(name)
+                    .into_iter()
+                    .any(|unit| unit.is_class())
+            },
+            &mut || ResolutionSession::scope_step_with_optional_session(session),
+        )?;
+        Some(result.qualified_name().to_owned())
     }
 
     fn callable_facts(&self, declarations: &[CodeUnit]) -> Option<Vec<RelationalCallableFact>> {
@@ -215,10 +256,16 @@ impl PhpCallableFacts for PhpAnalyzerFacts<'_> {
 
                     Ok::<_, ()>(resolved)
                 })?);
-                cache
-                    .lock()
-                    .expect("PHP return cache poisoned")
-                    .insert(unit.clone(), Arc::clone(&entry));
+                if entry.retainable_in(
+                    brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+                ) {
+                    cache
+                        .lock()
+                        .expect("PHP return cache poisoned")
+                        .insert(unit.clone(), Arc::clone(&entry));
+                } else {
+                    brokk_bifrost_core::profile_count!("memo.not_retained.unit", 1);
+                }
                 Ok(entry)
             })
             .ok()
@@ -249,10 +296,16 @@ impl PhpCallableFacts for PhpAnalyzerFacts<'_> {
 
                     Ok::<_, ()>(resolved)
                 })?);
-                cache
-                    .lock()
-                    .expect("PHP return cache poisoned")
-                    .insert(callable_fqn.to_string(), Arc::clone(&entry));
+                if entry.retainable_in(
+                    brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Unit,
+                ) {
+                    cache
+                        .lock()
+                        .expect("PHP return cache poisoned")
+                        .insert(callable_fqn.to_string(), Arc::clone(&entry));
+                } else {
+                    brokk_bifrost_core::profile_count!("memo.not_retained.unit", 1);
+                }
                 Ok(entry)
             })
             .ok()

@@ -1,10 +1,12 @@
 use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelNamespace;
 
+use super::configuration::ScalarValue;
 use super::dispatch::{DispatchCompleteness, DispatchProof};
 use super::presentation::PresentationRefusal;
 use super::results::CodeQueryConfigurationFact;
 use super::results::CodeQueryCrossDomain;
 use super::results::CodeQueryMatchRelations;
+use super::results::CodeQueryPair;
 use super::results::CodeQueryPointsToCandidate;
 use super::results::CodeQueryReferenceFacets;
 use super::results::CodeQueryRuntimeKeyedReadValue;
@@ -19,7 +21,7 @@ use brokk_bifrost_analysis::site_context::{
 
 use brokk_bifrost_core::analyzer::model::CallableArity;
 use brokk_bifrost_core::analyzer::structural::resolution::MethodFamilyRelation;
-use brokk_bifrost_flow::type_flow::AbsentMemberProof;
+use brokk_bifrost_flow_api::type_flow::result::AbsentMemberProof;
 
 use super::call_binding::{semantic_model_origin_label, semantic_model_proof_label};
 use brokk_bifrost_core::analyzer::configuration::ConfigurationNodeKind;
@@ -289,6 +291,22 @@ pub(super) fn render_pipeline_item(
         .map(|trace| render_provenance(analyzer, trace, detail, cache))
         .collect();
     let value = match row.value {
+        PipelineValue::Pair(pair) => CodeQueryResultValue::Pair {
+            value: Box::new(CodeQueryPair {
+                left: Box::new(render_pipeline_item(
+                    analyzer,
+                    pair.left.clone(),
+                    detail,
+                    cache,
+                )?),
+                right: Box::new(render_pipeline_item(
+                    analyzer,
+                    pair.right.clone(),
+                    detail,
+                    cache,
+                )?),
+            }),
+        },
         PipelineValue::StructuralMatch(seed) => {
             let mut value = render_match(
                 analyzer,
@@ -509,7 +527,16 @@ pub(super) fn render_pipeline_item(
         PipelineValue::BranchRelation(value) => CodeQueryResultValue::BranchRelation {
             value: Box::new(value.row.clone()),
         },
+        PipelineValue::ContractCase(value) => CodeQueryResultValue::ContractCase {
+            value: Box::new(value.row.clone()),
+        },
+        PipelineValue::GuardedPath(value) => CodeQueryResultValue::GuardedPath {
+            value: Box::new(value.row.clone()),
+        },
         PipelineValue::LoopRelation(value) => CodeQueryResultValue::LoopRelation {
+            value: Box::new(value.row.clone()),
+        },
+        PipelineValue::Directive(value) => CodeQueryResultValue::Directive {
             value: Box::new(value.row.clone()),
         },
         PipelineValue::CppExpression(value) => CodeQueryResultValue::CppExpression {
@@ -524,6 +551,9 @@ pub(super) fn render_pipeline_item(
             value: Box::new(value.row.clone()),
         },
         PipelineValue::PythonRuleFact(value) => CodeQueryResultValue::PythonRuleFact {
+            value: Box::new(value.row.clone()),
+        },
+        PipelineValue::LockHeld(value) => CodeQueryResultValue::LockHeld {
             value: Box::new(value.row.clone()),
         },
         PipelineValue::Guard(value) => CodeQueryResultValue::Guard {
@@ -973,7 +1003,10 @@ pub(super) fn render_trace_value_ref(
             control_relations::control_relation_ref(value)
         }
         PipelineTraceValue::BranchRelation(value) => branch_relations::result_ref(value),
+        PipelineTraceValue::GuardedPath(value) => value.result_ref(),
+        PipelineTraceValue::ContractCase(value) => value.result_ref(),
         PipelineTraceValue::LoopRelation(value) => loop_relations::result_ref(value),
+        PipelineTraceValue::Directive(value) => directives::result_ref(value),
         PipelineTraceValue::CppExpression(value) => cpp_expressions::result_ref(value),
         PipelineTraceValue::FailureHandlerState(value) => failure_handler_state::result_ref(value),
         PipelineTraceValue::StatementReachability(value) => {
@@ -982,6 +1015,7 @@ pub(super) fn render_trace_value_ref(
         PipelineTraceValue::PendingCleanupFlow(value) => pending_cleanup_flow::result_ref(value),
         PipelineTraceValue::PythonRuleFact(value) => python_rule_facts::result_ref(value),
         PipelineTraceValue::Guard(value) => guards::guard_ref(value),
+        PipelineTraceValue::LockHeld(value) => locks::result_ref(value),
         PipelineTraceValue::SourceSet(value) => topology_rows::source_set_ref(value),
         PipelineTraceValue::BuildTarget(value) => topology_rows::build_target_ref(value),
         PipelineTraceValue::TopologyEdge(value) => topology_rows::topology_edge_ref(value),
@@ -1113,11 +1147,7 @@ pub(super) fn render_call_site_ref(
         path: rel_path_string(&site.0.file),
         range: render_source_range(analyzer, &site.0.file, &site.0.range, cache),
         caller_fq_name: site.0.caller.fq_name(),
-        callee_fq_name: site
-            .6
-            .as_ref()
-            .and_then(|target| target.target_fq_name.clone())
-            .unwrap_or_else(|| site.0.callee.fq_name()),
+        callee_fq_name: site.callee_display_name(),
         proof: usage_proof_label(site.0.proof),
     }
 }
@@ -1374,20 +1404,23 @@ pub(super) fn render_edge_ref(
     }
 }
 
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::MEMBER_SELECTION_COVERAGE_LABELS;
 /// The mandatory member-selection summary for one occurrence, computed from
 /// the production resolver's candidate trace. `untraced` states the language
 /// The value domains the three `member_selection` summary fields publish.
 /// Minted by [`render_member_selection`] below rather than by a typed
 /// vocabulary (issue #2515).
-pub(super) const MEMBER_SELECTION_OUTCOME_LABELS: &[&str] = &["selected", "unresolved", "untraced"];
-pub(super) const MEMBER_SELECTION_TRACE_COMPLETENESS_LABELS: &[&str] =
-    &["full", "selection_only", "absent"];
-pub(super) const MEMBER_SELECTION_COVERAGE_LABELS: &[&str] = &["exhaustive", "open", "unsupported"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::MEMBER_SELECTION_OUTCOME_LABELS;
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::MEMBER_SELECTION_TRACE_COMPLETENESS_LABELS;
 
 /// The value domain the `member_family_edge.completeness` row field publishes.
 /// A family edge the resolver recorded is complete by construction, so the
 /// domain is the single label [`render_member_family_edge`] writes.
-pub(super) const MEMBER_FAMILY_EDGE_COMPLETENESS_LABELS: &[&str] = &["complete"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::MEMBER_FAMILY_EDGE_COMPLETENESS_LABELS;
 
 /// recorded no trace; it is never rendered as a proven-empty selection.
 pub(super) fn render_member_selection(
@@ -1403,6 +1436,14 @@ pub(super) fn render_member_selection(
         "unresolved"
     };
     let (outcome, trace_completeness, coverage) = match value.completeness {
+        Some(TraceCompleteness::Full)
+            if row
+                .candidates
+                .as_ref()
+                .is_some_and(|trace| trace.read_incompleteness.is_some()) =>
+        {
+            (resolved, "full", "open")
+        }
         Some(TraceCompleteness::Full) => (resolved, "full", "exhaustive"),
         Some(TraceCompleteness::SelectionOnly) => (resolved, "selection_only", "open"),
         None => ("untraced", "absent", "unsupported"),
@@ -1519,6 +1560,12 @@ pub(super) fn render_occurrence(
                     Some(render_declaration(analyzer, &declaration, detail, cache))
                 })
                 .collect(),
+        },
+        OccurrenceTarget::ModeledExternal(symbol) => CodeQueryOccurrenceTarget::ModeledExternal {
+            id: symbol.id.clone(),
+            fq_name: symbol.qualified_name.clone(),
+            kind: symbol.kind,
+            semantic_model: Box::new(symbol.provenance.clone()),
         },
         OccurrenceTarget::Lexical(lexical) => CodeQueryOccurrenceTarget::Lexical {
             name: lexical.identifier.clone(),
@@ -2321,12 +2368,17 @@ pub(super) fn render_cross_domain(
                 (Some(*value.code), value.configuration, None, binding)
             }
         }
-        CrossDomainValue::Correlated {
-            code,
-            configuration,
-            key,
-            binding,
-        } => (Some(*code), Some(configuration), Some(key), Some(binding)),
+        CrossDomainValue::Correlated { pair, key, binding } => {
+            let PipelineValue::ConfigurationFact(configuration) = &pair.right.value else {
+                unreachable!("configuration-key pair has a configuration fact on the right");
+            };
+            (
+                Some(pair.left.value.clone()),
+                Some(configuration.clone()),
+                Some(key),
+                Some(binding),
+            )
+        }
         CrossDomainValue::ConfigurationCode {
             code,
             configuration,
@@ -2482,6 +2534,11 @@ pub(super) fn render_configuration_fact(
             format!("{directory}/{file_name}")
         }
     );
+    let scalar = value.scalar_value();
+    let value_unknown_cause = match &scalar {
+        ScalarValue::Undecodable(cause) => Some(*cause),
+        _ => None,
+    };
     CodeQueryConfigurationFact {
         id: value.id(),
         fact_id: value.fact_id(),
@@ -2493,7 +2550,8 @@ pub(super) fn render_configuration_fact(
         node_kind: node_kind_label(fact.kind()),
         role: role.map(crate::query::schema::configuration_member_role_label),
         scalar_kind: scalar_kind.map(crate::query::schema::configuration_scalar_kind_label),
-        value: value.scalar_value().decoded(),
+        value: scalar.decoded(),
+        value_unknown_cause,
         provenance: "authored",
         completeness: match value.completeness() {
             crate::query::ConfigurationCompletenessFilter::Complete => "complete",
@@ -2695,13 +2753,30 @@ pub(super) fn augment_public_result_with_semantic_overlay(
     analyzer: &dyn IAnalyzer,
     query: &CodeQuery,
     result: &mut CodeQueryResult,
+    limits: CodeQueryExecutionLimits,
+    admission: Option<&mut OutputAdmission>,
 ) {
+    let effective_query = query.with_intrinsic_language_scopes();
+    let query = effective_query.as_ref();
+    let mut unbounded = OutputAdmission {
+        reservation: MemoryReservation::empty(),
+        rendering_truncated: false,
+    };
+    let admission = match admission {
+        Some(admission) => admission,
+        None if limits.max_rendered_output_bytes.is_none() => &mut unbounded,
+        None => return,
+    };
+    if admission.rendering_truncated {
+        return;
+    }
     let Some(seed) = query.seed() else {
         return;
     };
     if !seed.where_globs.is_empty()
         || seed.inside.is_some()
         || seed.inside_decl.is_some()
+        || seed.inside_iteration.is_some()
         || seed.not_inside.is_some()
         || !model_pattern_is_supported(&seed.root)
     {
@@ -2875,19 +2950,38 @@ pub(super) fn augment_public_result_with_semantic_overlay(
         if existing.contains(&symbol.qualified_name) {
             continue;
         }
-        if retained == available {
-            result.truncated = true;
-            break;
-        }
         let Some(language) = model_language_label(&symbol.language) else {
             continue;
         };
         let Some(kind) = model_declaration_kind(symbol.kind) else {
             continue;
         };
-        existing.insert(symbol.qualified_name.clone());
+        if retained == available {
+            result.truncated = true;
+            let diagnostics = result.diagnostics.semantic_mut();
+            // A limit diagnostic already present describes the base result's own
+            // truncation; only the overlay's own cap gets the overlay wording.
+            if !diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == CodeQueryDiagnosticCode::ResultLimitReached
+                    && diagnostic.branch.is_empty()
+            }) {
+                push_truncation_diagnostic(
+                    diagnostics,
+                    &CodeQueryExecutionBudget::default(),
+                    query.limit,
+                );
+                diagnostics
+                    .last_mut()
+                    .expect("limit diagnostic was just pushed")
+                    .message = brokk_bifrost_core::bounded_prose!(
+                    "query_code reached the query limit of {}; existing rows are kept and model declarations are appended in qualified-name order until the limit is reached",
+                    query.limit
+                );
+            }
+            break;
+        }
         let range = symbol.location.range();
-        result.results.push(CodeQueryResultItem {
+        let item = CodeQueryResultItem {
             value: CodeQueryResultValue::Declaration {
                 value: CodeQueryDeclaration {
                     path: symbol.location.identity().to_string(),
@@ -2908,7 +3002,31 @@ pub(super) fn augment_public_result_with_semantic_overlay(
             provenance: Vec::new(),
             provenance_truncated: false,
             row_projection: Vec::new(),
-        });
+        };
+        let bytes = rendered_row_bytes(
+            limits.max_rendered_output_bytes,
+            &item,
+            memory_accounting::result_item_bytes(&item),
+        );
+        if limits.max_rendered_output_bytes.is_some()
+            && let Err(exceeded) = reserve_rendered_output_bytes(
+                limits.max_rendered_output_bytes,
+                &mut SeedMemo::default(),
+                &mut admission.reservation,
+                bytes,
+            )
+        {
+            result.truncated = true;
+            admission.rendering_truncated = true;
+            push_memory_budget_diagnostic(
+                result.diagnostics.semantic_mut(),
+                exceeded,
+                "result_rendering",
+            );
+            break;
+        }
+        existing.insert(symbol.qualified_name.clone());
+        result.results.push(item);
         retained = retained.saturating_add(1);
     }
     if ambiguous_match
@@ -2926,6 +3044,7 @@ pub(super) fn augment_public_result_with_semantic_overlay(
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -2936,8 +3055,7 @@ pub(super) fn augment_public_result_with_semantic_overlay(
             branch: Vec::new(),
             language: "workspace",
             message:
-                "semantic-model declaration conflict prevented an authoritative CodeQuery result"
-                    .to_string(),
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed("semantic-model declaration conflict prevented an authoritative CodeQuery result"),
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
             step_index: None,
@@ -2956,6 +3074,7 @@ pub(super) fn augment_public_result_with_semantic_overlay(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -2965,9 +3084,13 @@ pub(super) fn augment_public_result_with_semantic_overlay(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: "workspace",
-                message: format!(
-                    "model hierarchy names unmodeled type {}; the walk stops there",
-                    missing_names.join(", ")
+                message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                    format_args!(
+                        "model hierarchy names unmodeled type {}; the walk stops there",
+                        missing_names.join(", ")
+                    ),
+                    format_args!("model hierarchy names unmodeled types; the walk stops there"),
+                    missing_names.iter(),
                 ),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
@@ -2992,6 +3115,7 @@ pub(super) fn augment_public_result_with_semantic_overlay(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: Incompleteness::Operational(
@@ -3003,7 +3127,9 @@ pub(super) fn augment_public_result_with_semantic_overlay(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: "semantic-model augmentation was cancelled".to_string(),
+                    message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                        "semantic-model augmentation was cancelled",
+                    ),
                     exhausted_roots: Vec::new(),
                     withheld_rows_path: None,
                     step_index: None,
@@ -3020,6 +3146,7 @@ pub(super) fn augment_public_result_with_semantic_overlay(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -3029,7 +3156,9 @@ pub(super) fn augment_public_result_with_semantic_overlay(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: "workspace",
-                message: "semantic-model inventory is incomplete".to_string(),
+                message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "semantic-model inventory is incomplete",
+                ),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
                 step_index: None,
@@ -3038,6 +3167,28 @@ pub(super) fn augment_public_result_with_semantic_overlay(
                 cause_codes: Vec::new(),
             }));
     }
+    // Augmentation can add rows or an incomplete diagnostic after native
+    // presentation; either invalidates an empty-result advisory.
+    if !result.results.is_empty()
+        || result.truncated
+        || result
+            .diagnostics
+            .semantic()
+            .iter()
+            .any(|d| d.impact == CodeQueryDiagnosticImpact::Incomplete)
+    {
+        result
+            .diagnostics
+            .semantic_mut()
+            .retain(|d| d.code != CodeQueryDiagnosticCode::KindExcludedName);
+    }
+    // Augmentation never runs for a `where`-scoped seed (it returns above), so
+    // a where-pattern advisory cannot describe this augmented answer. Drop any
+    // carried over rather than leave advice about a scope augmentation could
+    // have changed.
+    result.diagnostics.semantic_mut().retain(|diagnostic| {
+        diagnostic.code != CodeQueryDiagnosticCode::WherePatternMatchedNoFiles
+    });
 }
 
 struct ModelHierarchyResult {
@@ -3318,6 +3469,7 @@ pub(super) fn render_call_site(
         .is_none()
         .then(|| declaration_value_for_unit(analyzer, &site.0.callee, site.0.callee_range));
     Ok(CodeQueryCallSite {
+        self_recursion_bound: site.10.map(|(verdict, _)| verdict),
         site_id: site.4.clone(),
         program_point_id: site.3.clone(),
         path: rel_path_string(&site.0.file),
@@ -3972,12 +4124,13 @@ fn model_symbol_kind_label(
 /// with it the `receiver_evidence.completeness` field that copies it. Minted
 /// by [`render_receiver_outcome`] below rather than by a typed vocabulary
 /// (issue #2515).
-pub(super) const RECEIVER_COVERAGE_LABELS: &[&str] =
-    &["unsupported", "truncated", "open", "unknown", "exhaustive"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::RECEIVER_COVERAGE_LABELS;
 
 /// The value domain the `receiver_evidence.proof` row field publishes: an
 /// evidence row is `precise` exactly when its site's analysis was precise.
-pub(super) const RECEIVER_EVIDENCE_PROOF_LABELS: &[&str] = &["precise", "ambiguous"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::RECEIVER_EVIDENCE_PROOF_LABELS;
 
 struct RenderedReceiverSite {
     site_id: String,
@@ -4007,7 +4160,8 @@ fn render_receiver_site(
 pub(super) fn receiver_coverage(value: &ReceiverAnalysisValue, outcome: &str) -> &'static str {
     if outcome == "unsupported" {
         "unsupported"
-    } else if outcome == "exceeded_budget" || value.report.candidates_truncated {
+    } else if matches!(outcome, "exceeded_budget" | "stopped") || value.report.candidates_truncated
+    {
         "truncated"
     } else if value.report.semantic_unsupported.is_some()
         || outcome == "ambiguous"
@@ -4472,6 +4626,7 @@ pub(super) fn render_nilness_operation(
         fact: value.fact.label(),
         origin: value.origin,
         proof: value.proof,
+        certainty: value.certainty,
         coverage: value.coverage.label(),
         reason: value.reason,
     }
@@ -4515,6 +4670,8 @@ pub(super) fn render_assignment_relation(
         target_value_id: value.target_value_id,
         rhs_value_id: value.rhs_value_id,
         ast_id: value.ast_id.clone(),
+        name: value.name.clone(),
+        name_reason: value.name_reason,
         path: rel_path_string(&value.file),
         language: crate::analyzer::common::language_for_file(&value.file).config_label(),
         range: render_source_range(analyzer, &value.file, &value.range, cache),
@@ -5054,14 +5211,8 @@ pub(super) fn receiver_query_outcome_label(analysis: &ReceiverQueryAnalysis) -> 
 /// `receiver_outcome.outcome` row fields publish. Declared here because these
 /// labels are minted by [`receiver_outcome_metadata`] rather than by a typed
 /// vocabulary (issue #2515).
-pub(super) const RECEIVER_OUTCOME_LABELS: &[&str] = &[
-    "precise",
-    "ambiguous",
-    "incomplete",
-    "unknown",
-    "unsupported",
-    "exceeded_budget",
-];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::RECEIVER_OUTCOME_LABELS;
 
 pub(super) fn receiver_outcome_metadata<T>(
     outcome: &ReceiverAnalysisOutcome<T>,
@@ -5072,6 +5223,7 @@ pub(super) fn receiver_outcome_metadata<T>(
         ReceiverAnalysisOutcome::Incomplete { .. } => ("incomplete", None, None),
         ReceiverAnalysisOutcome::Unknown => ("unknown", None, None),
         ReceiverAnalysisOutcome::Unsupported { reason } => ("unsupported", Some(*reason), None),
+        ReceiverAnalysisOutcome::Stopped { reason, .. } => ("stopped", Some(*reason), None),
         ReceiverAnalysisOutcome::ExceededBudget { limit } => {
             ("exceeded_budget", None, Some(*limit))
         }
@@ -5080,7 +5232,8 @@ pub(super) fn receiver_outcome_metadata<T>(
 
 /// The value domain the `expression_site.input_kind` row field publishes,
 /// minted by [`expression_input_parts`] (issue #2515).
-pub(super) const EXPRESSION_INPUT_KIND_LABELS: &[&str] = &["receiver", "parameter"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::EXPRESSION_INPUT_KIND_LABELS;
 
 pub(super) fn expression_input_parts(
     input: &ExpressionInput,
@@ -5109,7 +5262,8 @@ pub(super) fn declaration_value_for_unit(
 /// The value domain the `call_site.call_kind` row field publishes. This is the
 /// usage-seam call syntax vocabulary, which is deliberately not the
 /// `call_shape.call_kind` one (issue #2515).
-pub(super) const CALL_SYNTAX_KIND_LABELS: &[&str] = &["function", "method", "constructor", "super"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::CALL_SYNTAX_KIND_LABELS;
 
 pub(super) fn call_syntax_kind_label(kind: CallSyntaxKind) -> &'static str {
     match kind {
@@ -5208,6 +5362,13 @@ pub(super) fn provider_supports_feature(
             })
             .all(|kind| provider.structural_supports_declaration_type_kind(kind)),
         QueryFeature::Role(role) => provider.structural_supports_role(role),
+        QueryFeature::KindRole(kind, role) => {
+            role.kind_capability_supported(kind, provider.structural_supported_kind_roles())
+        }
+        QueryFeature::KindRoleIfEmitted(kind, role) => {
+            !provider.structural_emitted_kinds().contains(&kind)
+                || role.kind_capability_supported(kind, provider.structural_supported_kind_roles())
+        }
         QueryFeature::BooleanLiteralValue => provider.structural_supports_boolean_literal_value(),
         QueryFeature::AsyncCallableValue => provider.structural_supports_async_callable_value(),
         QueryFeature::UnsafeContext => provider.structural_supports_unsafe_context(),
@@ -5253,19 +5414,6 @@ fn note_budget_work(code: CodeQueryDiagnosticCode, budget: &CodeQueryExecutionBu
             budget.provenance_steps
         )
     });
-}
-
-/// Whether this execution already named `code` for the branch being collected.
-///
-/// Budget walls are detected per file, per row, or per relation scan, so one
-/// execution can reach the same wall many times. The counters used to make
-/// each report look different; without them the repeats are the same sentence,
-/// and how many arrive depends on scheduling, so one report per code per
-/// branch is both the readable and the reproducible answer.
-fn already_reported(diagnostics: &[CodeQueryDiagnostic], code: CodeQueryDiagnosticCode) -> bool {
-    diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.branch.is_empty() && diagnostic.code == code)
 }
 
 pub(super) fn push_budget_diagnostic(
@@ -5356,9 +5504,16 @@ fn execution_budget_diagnostic(budget: &CodeQueryExecutionBudget) -> CodeQueryDi
     note_budget_work(CodeQueryDiagnosticCode::ExecutionBudgetExhausted, budget);
     incomplete_diagnostic(
         CodeQueryDiagnosticCode::ExecutionBudgetExhausted,
-        brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
+        brokk_bifrost_rql::Incompleteness::Operational(
+            brokk_bifrost_rql::DiagnosticExecutionCause::Budget,
+        ),
         "workspace",
-        "query_code execution budget exhausted before the query finished; refine the query with where, languages, kind/name anchors, or a narrower pattern".to_string(),
+        brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+            brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE,
+            format_args!(
+                "query_code execution budget exhausted before the query finished; refine the query with where, languages, kind/name anchors, or a narrower pattern"
+            ),
+        ),
         Vec::new(),
     )
 }
@@ -5533,17 +5688,25 @@ pub(super) fn push_pipeline_budget_diagnostic(
     // the query's reuse verdict.
     brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
     note_budget_work(CodeQueryDiagnosticCode::PipelineBudgetExhausted, budget);
-    if already_reported(
-        diagnostics,
-        CodeQueryDiagnosticCode::PipelineBudgetExhausted,
-    ) {
+    if diagnostics.iter().any(|diagnostic| {
+        diagnostic.branch.is_empty()
+            && diagnostic.code == CodeQueryDiagnosticCode::PipelineBudgetExhausted
+            && diagnostic
+                .exhausted_roots
+                .iter()
+                .any(|root| root.lane == "query/pipeline_rows")
+    }) {
         return;
     }
     let mut diagnostic = incomplete_diagnostic(
         CodeQueryDiagnosticCode::PipelineBudgetExhausted,
-        brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
+        brokk_bifrost_rql::Incompleteness::Operational(
+            brokk_bifrost_rql::DiagnosticExecutionCause::Budget,
+        ),
         "workspace",
-        "query_code pipeline budget exhausted while producing seed and edge rows; refine the match, where, or languages filters".to_string(),
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "query_code pipeline budget exhausted while producing seed and edge rows; refine the match, where, or languages filters",
+        ),
         Vec::new(),
     );
     diagnostic.exhausted_roots.push(CodeQueryExhaustedRoot {
@@ -5578,9 +5741,14 @@ pub(super) fn push_import_graph_budget_diagnostic(
     });
     let mut diagnostic = incomplete_diagnostic(
         CodeQueryDiagnosticCode::ImportGraphBudgetExhausted,
-        brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
+        brokk_bifrost_rql::Incompleteness::Operational(
+            brokk_bifrost_rql::DiagnosticExecutionCause::Budget,
+        ),
         "workspace",
-        "query_code import graph budget exhausted while resolving files and direct edges; import traversal results are partial".to_string(), Vec::new(),
+        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "query_code import graph budget exhausted while resolving files and direct edges; import traversal results are partial",
+        ),
+        Vec::new(),
     );
     for (lane, refused) in [
         ("query/scanned_files", refused_files),
@@ -5612,7 +5780,7 @@ pub(super) fn push_truncation_diagnostic(
         CodeQueryDiagnosticCode::ResultLimitReached,
         brokk_bifrost_rql::Incompleteness::ConfiguredCap,
         "workspace",
-        format!(
+        brokk_bifrost_core::bounded_prose!(
             "query_code reached the query limit of {limit} and returned the first {limit} results; results are ordered by project-relative path; refine the query with where, languages, exact names, or a narrower pattern"
         ),
         Vec::new(),
@@ -5645,6 +5813,7 @@ pub(super) fn push_broad_query_diagnostic(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -5654,7 +5823,7 @@ pub(super) fn push_broad_query_diagnostic(
         impact: CodeQueryDiagnosticImpact::Advisory,
         branch: Vec::new(),
         language: "workspace",
-        message: "broad unanchored query_code query scanned the workspace without a source anchor; add where, languages, exact name predicates, or a more specific pattern to reduce work and output".to_string(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("broad unanchored query_code query scanned the workspace without a source anchor; add where, languages, exact name predicates, or a more specific pattern to reduce work and output"),
     exhausted_roots: Vec::new(),
         withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),

@@ -135,7 +135,7 @@ pub enum SourceExportLocalDefinition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceExportFacts {
     pub exports: Vec<SourceExportFact>,
-    /// Whether the source explicitly declares an export surface such as
+    /// Whether the source declares or may dynamically declare an export surface such as
     /// Python's module-level `__all__`.
     pub declared: bool,
     /// False when a dynamic expression or unsupported mutation makes the

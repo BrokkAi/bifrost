@@ -34,7 +34,7 @@ use brokk_bifrost_analysis::site_context::{
 };
 use brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge;
 use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
-use brokk_bifrost_flow::flow_state::FlowStateIncompleteReason;
+use brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -507,7 +507,11 @@ fn access_id(
     digest.finish().to_string()
 }
 
-fn incomplete(semantic: &mut SemanticQueryContext<'_>, file: &ProjectFile, message: String) {
+fn incomplete(
+    semantic: &mut SemanticQueryContext<'_>,
+    file: &ProjectFile,
+    message: brokk_bifrost_core::bounded_output::BoundedProse,
+) {
     semantic.push_diagnostic(
         CodeQueryDiagnosticCode::SemanticAnalysisPartial,
         Incompleteness::Content,
@@ -604,14 +608,33 @@ pub(super) fn report_field_access_macros_from_provider(
     let syntax = match provider.structural_syntax_limited(file, facts.source().len(), cancellation)
     {
         StructuralSyntaxLimitedOutcome::Available(syntax) => syntax,
-        StructuralSyntaxLimitedOutcome::Exceeded { .. } => {
+        outcome @ (StructuralSyntaxLimitedOutcome::Exceeded { .. }
+        | StructuralSyntaxLimitedOutcome::Stopped(_)) => {
+            let cause = outcome
+                .stop_cause()
+                .unwrap_or(brokk_bifrost_rql::DiagnosticExecutionCause::Budget);
+            let code = match cause {
+                brokk_bifrost_rql::DiagnosticExecutionCause::Budget => {
+                    CodeQueryDiagnosticCode::SemanticBudgetExhausted
+                }
+                brokk_bifrost_rql::DiagnosticExecutionCause::Cancelled => {
+                    CodeQueryDiagnosticCode::Cancelled
+                }
+                brokk_bifrost_rql::DiagnosticExecutionCause::Provider
+                | brokk_bifrost_rql::DiagnosticExecutionCause::Snapshot => {
+                    CodeQueryDiagnosticCode::SemanticProviderFailed
+                }
+            };
             semantic.push_diagnostic(
-                CodeQueryDiagnosticCode::SemanticBudgetExhausted,
-                Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
+                code,
+                Incompleteness::Operational(cause),
                 CodeQueryDiagnosticImpact::Incomplete,
                 file,
                 &format!(
-                    "{step} exceeded syntax preparation budget inspecting macros for {} in {}",
+                    "{step} {} inspecting macros for {} in {}",
+                    outcome
+                        .stop_reason()
+                        .unwrap_or("exceeded syntax preparation budget"),
                     unit.fq_name(),
                     rel_path_string(file)
                 ),
@@ -636,7 +659,7 @@ pub(super) fn report_field_access_macros_from_provider(
             incomplete(
                 semantic,
                 file,
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "{step} has no prepared syntax to inspect macros for {} in {}",
                     unit.fq_name(),
                     rel_path_string(file)
@@ -733,7 +756,7 @@ fn report_procedure_incompleteness(
         // exceptional route that never rejoins the body performs none:
         // flow-state closes its relation axes over the same gaps.
         if gap.is_implicit_drop_omission()
-            || brokk_bifrost_flow::flow_state::gap_has_exit_only_control(gap)
+            || brokk_bifrost_flow_lib::flow_state::gap_has_exit_only_control(gap)
         {
             continue;
         }
@@ -969,11 +992,12 @@ fn enclosing_name(analyzer: &dyn IAnalyzer, file: &ProjectFile, range: &Range) -
 /// producer established for the value.
 fn stored_value(
     facts: &FileFacts,
+    file: &ProjectFile,
     node: Option<u32>,
     kind: Option<&SemanticValueKind>,
 ) -> SiteValue {
     let from_node = node.map_or(SiteValue::Unknown(UnknownValueCause::NotConstant), |node| {
-        node_site_value(facts.node(node))
+        node_site_value(facts.node(node), file)
     });
     if !matches!(
         from_node,
@@ -1094,6 +1118,7 @@ fn locate_accesses<'r>(
         }
         let value = stored_value(
             &scan.facts,
+            &candidate.file,
             spans.value_node,
             semantics.value(record.value).map(|value| &value.kind),
         );
@@ -1414,7 +1439,7 @@ fn scan_file<D: AccessDirection>(
         incomplete(
             semantic,
             seed_file,
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "{step} has no structural facts for {}, which uses {}",
                 rel_path_string(file),
                 seed.declaration.unit.fq_name()
@@ -1426,7 +1451,7 @@ fn scan_file<D: AccessDirection>(
         incomplete(
             semantic,
             seed_file,
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "{step} has no structural facts for {}, which uses {}",
                 rel_path_string(file),
                 seed.declaration.unit.fq_name()
@@ -1440,24 +1465,31 @@ fn scan_file<D: AccessDirection>(
         {
             Some(syntax.clone_prepared())
         }
-        brokk_bifrost_analysis::analyzer::structural::provider::StructuralSyntaxLimitedOutcome::Exceeded { .. } => {
+        outcome @ (brokk_bifrost_analysis::analyzer::structural::provider::StructuralSyntaxLimitedOutcome::Exceeded { .. } | brokk_bifrost_analysis::analyzer::structural::provider::StructuralSyntaxLimitedOutcome::Stopped(_)) => {
+            let cause = outcome.stop_cause().unwrap_or(brokk_bifrost_rql::DiagnosticExecutionCause::Budget);
+            let code = match cause {
+                brokk_bifrost_rql::DiagnosticExecutionCause::Budget => CodeQueryDiagnosticCode::SemanticBudgetExhausted,
+                brokk_bifrost_rql::DiagnosticExecutionCause::Cancelled => CodeQueryDiagnosticCode::Cancelled,
+                brokk_bifrost_rql::DiagnosticExecutionCause::Provider | brokk_bifrost_rql::DiagnosticExecutionCause::Snapshot => CodeQueryDiagnosticCode::SemanticProviderFailed,
+            };
             semantic.push_diagnostic(
-                CodeQueryDiagnosticCode::SemanticBudgetExhausted,
-                Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
+                code,
+                Incompleteness::Operational(cause),
                 CodeQueryDiagnosticImpact::Incomplete,
                 file,
                 &format!(
-                    "{step} exceeded syntax preparation budget for {}",
+                    "{step} {} for {}",
+                    outcome.stop_reason().unwrap_or("exceeded syntax preparation budget"),
                     rel_path_string(file)
                 ),
             );
             None
         }
-        _ => {
+        brokk_bifrost_analysis::analyzer::structural::provider::StructuralSyntaxLimitedOutcome::Available(_) | brokk_bifrost_analysis::analyzer::structural::provider::StructuralSyntaxLimitedOutcome::Cancelled | brokk_bifrost_analysis::analyzer::structural::provider::StructuralSyntaxLimitedOutcome::Unavailable => {
             incomplete(
                 semantic,
                 file,
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "{step} has no matching prepared syntax tree for {}",
                     rel_path_string(file)
                 ),
@@ -1579,7 +1611,7 @@ fn consume_file_scan<D: AccessDirection>(
         .collect();
     // Keep census-sized flags while the index is live. Wire IDs and map
     // nodes are allocated only after optional lookup storage is released.
-    let mut owner_bits = vec![0_u64; artifact.procedures().len().div_ceil(u64::BITS as usize)];
+    let mut owner_bits = vec![0_u64; artifact.slot_count().div_ceil(u64::BITS as usize)];
     let mut unowned_bits = vec![0_u64; ranges.len().div_ceil(u64::BITS as usize)];
     let visitor_bytes = std::mem::size_of_val(&owner_bits)
         + std::mem::size_of_val(&unowned_bits)
@@ -1658,7 +1690,19 @@ fn consume_file_scan<D: AccessDirection>(
         .filter_map(|handle| semantic.select_procedure(file, handle))
         .map(|handle| (semantic::procedure_wire_id(&handle), handle))
         .collect();
-    for (_, handle) in selected {
+    // Wire IDs fold the artifact fingerprint, which folds every adapter
+    // lever, so they must not decide the order of diagnostics and rows.
+    // All procedures belong to `file`; order them by source anchor (span,
+    // then the occurrence number that separates equal spans, as macro
+    // expansion produces), then by declaration path (names and kinds). The
+    // sort is stable, so only procedures equal in all of these keep wire ID
+    // order.
+    let mut selected: Vec<_> = selected.into_values().collect();
+    selected.sort_by(|left, right| {
+        let (left, right) = (left.semantics().locator(), right.semantics().locator());
+        (left.anchor(), left.declaration()).cmp(&(right.anchor(), right.declaration()))
+    });
+    for handle in selected {
         let result = match semantic.property_reaching_of(&handle) {
             Ok(result) => result,
             Err(reason) => {
@@ -1828,6 +1872,7 @@ fn access_expansions<D: AccessDirection>(
         max_hits,
         cancellation,
         cache_profile,
+        None,
     );
     report_unmodeled_field_access_macros(step, analyzer, semantic, &seed, cancellation);
     let mut usage_ranges: BTreeMap<ProjectFile, Vec<(Range, bool)>> = BTreeMap::new();
@@ -1957,7 +2002,7 @@ pub(super) fn field_read_expansions(
 #[cfg(test)]
 mod revision_tests {
     use super::*;
-    use crate::analyzer::{AnalyzerConfig, OverlayProject, TestProject, WorkspaceAnalyzer};
+    use crate::analyzer::{AnalyzerConfig, TestProject, WorkspaceAnalyzer};
     use crate::structural::CodeQuery;
     use brokk_bifrost_test_macros::hardwon;
     use serde_json::json;
@@ -1976,12 +2021,8 @@ mod revision_tests {
         let root = temp.path().canonicalize().expect("canonical root");
         let file = ProjectFile::new(root.clone(), "Example.java");
         file.write(original).expect("write original source");
-        let overlay = Arc::new(OverlayProject::new(Arc::new(TestProject::new(
-            root,
-            Language::Java,
-        ))));
         let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
-            Arc::clone(&overlay) as Arc<dyn crate::analyzer::Project>,
+            Arc::new(TestProject::new(root, Language::Java)),
             AnalyzerConfig::default(),
         )
         .expect("workspace");
@@ -2003,6 +2044,7 @@ mod revision_tests {
                 .expect("field declaration");
         let structural_seed = SeedMatch {
             language: Language::Java,
+            native_producer: None,
             file: file.clone(),
             facts: Arc::clone(&facts),
             fact_match,
@@ -2014,7 +2056,7 @@ mod revision_tests {
             &structural_seed,
             &mut HashMap::default(),
         );
-        assert!(!omitted);
+        assert!(omitted.is_none());
         let declaration = declaration.expect("field declaration projection");
         let seed = seed_of(&declaration);
         let make_scan = || FileScan {
@@ -2061,7 +2103,8 @@ mod revision_tests {
         );
         drop(positive);
 
-        assert!(overlay.set(file.abs_path(), changed.to_owned()));
+        file.write(changed).expect("write the changed source");
+        let workspace = workspace.update(&BTreeSet::from([file.clone()]));
         let mut semantic = SemanticQueryContext::new(
             &workspace,
             None,

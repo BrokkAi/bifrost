@@ -40,7 +40,7 @@ pub mod inverted_edges;
 pub mod native_incoming;
 
 #[doc(hidden)]
-pub mod java_usage_evidence_cache;
+pub mod usage_evidence_cache;
 
 pub mod member_completion;
 pub mod member_family;

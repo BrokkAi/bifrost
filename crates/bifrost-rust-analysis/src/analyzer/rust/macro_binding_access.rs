@@ -18,6 +18,46 @@ use brokk_bifrost_rust::macro_matcher::{
 };
 use brokk_bifrost_rust::usage_walks::RustUsageWalks;
 
+pub(super) struct PreparedRustMacroInventory(pub MacroDefinitionInventory);
+
+impl brokk_bifrost_analysis::analyzer::i_analyzer::PreparedMacroInventory
+    for PreparedRustMacroInventory
+{
+    fn accessed_names_batch(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        syntax: &PreparedSyntaxTree,
+        ranges: &[std::ops::Range<usize>],
+        keep_going: &dyn Fn() -> bool,
+    ) -> Vec<Option<Vec<String>>> {
+        let Some(rust) = resolve_analyzer::<RustAnalyzer>(analyzer) else {
+            return vec![None; ranges.len()];
+        };
+        // Nested proof frames reuse this file's selected snapshot. Each proof
+        // still creates its own walk and therefore its own completion state.
+        // The store retains file facts when admitted; refusal remains correct
+        // but can make subsequent ranges reread those facts.
+        brokk_bifrost_rust::graph_support::with_usage_read_frame(rust, || {
+            ranges
+                .iter()
+                .map(|range| self.accessed_names(analyzer, file, syntax, range.clone(), keep_going))
+                .collect()
+        })
+    }
+
+    fn accessed_names(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        syntax: &PreparedSyntaxTree,
+        range: std::ops::Range<usize>,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Option<Vec<String>> {
+        rust_macro_binding_access(analyzer, file, syntax, &self.0, range, keep_going)
+            .map(|proof| proof.accessed_names().map(str::to_owned).collect())
+    }
+}
 /// An over-approximation of all call-site local names a proved expansion can
 /// access. `None` from the producer is an opaque expansion, never NoAccess.
 #[derive(Debug)]
@@ -58,7 +98,7 @@ pub fn rust_macro_binding_access(
         let walks = RustUsageWalks::new_while(rust, scope.token(), keep_going).ok()?;
         let source = syntax.source();
         let root = syntax.tree().root_node();
-        let exported = inventory.exported();
+        let exported = inventory.exported(syntax.tree());
         let requested = range;
         let mut lexical_context = root.descendant_for_byte_range(requested.start, requested.end)?;
         // Structural facts can anchor invocations inside opaque token trees.
@@ -87,10 +127,12 @@ pub fn rust_macro_binding_access(
                 member: name,
             } = standard_macro_identity(
                 rust,
-                &walks,
+                walks.token(),
+                keep_going,
                 file,
                 invocation,
                 source,
+                syntax.tree(),
                 Some(&exported),
                 lexical_context,
                 &fragments,

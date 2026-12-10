@@ -30,6 +30,8 @@ use tempfile::TempDir;
 
 use super::plan::PhysicalQueryOperator;
 use super::profile::QueryExecutionProfile;
+#[cfg(test)]
+use crate::structural::search::DetailedProfileExt;
 use crate::structural::search::{
     CodeQueryCompletion, CodeQueryExecutionLimits, CodeQueryExecutionWork, DetailedCodeQueryResult,
     UnionExecutionStrategy, execute_code_query_with_union_strategy,
@@ -41,7 +43,8 @@ use brokk_bifrost_analysis::{
 use brokk_bifrost_core::benchmark_provenance::{
     command_output_in, git_tree_fingerprint as framed_git_tree_fingerprint,
 };
-use brokk_bifrost_rql::{CodeQuery, MAX_LIMIT};
+use brokk_bifrost_rql::CodeQuery;
+const WORKLOAD_RESULT_LIMIT: usize = 1000;
 
 const RESULT_PREFIX: &str = "BIFROST_CODE_QUERY_EXECUTION_BENCHMARK=";
 const SMALL_FILES_ENV: &str = "BIFROST_CODE_QUERY_BENCH_SMALL_FILES";
@@ -455,9 +458,11 @@ fn parallel_benchmark_sizes() -> Vec<usize> {
             .collect::<Vec<_>>();
     assert!(!sizes.is_empty(), "{PARALLEL_SIZES_ENV} must not be empty");
     assert!(
-        sizes.iter().all(|size| (1..=MAX_LIMIT / 2).contains(size)),
+        sizes
+            .iter()
+            .all(|size| (1..=WORKLOAD_RESULT_LIMIT / 2).contains(size)),
         "{PARALLEL_SIZES_ENV} sizes must be between 1 and {}",
-        MAX_LIMIT / 2
+        WORKLOAD_RESULT_LIMIT / 2
     );
     sizes
 }
@@ -600,7 +605,7 @@ fn typescript_cases(files_per_branch: usize) -> Vec<CaseSpec> {
             expected_branch_results: 1,
             query: parse_query(json!({
                 "union": [left_exact.clone(), left_exact],
-                "limit": MAX_LIMIT
+                "limit": WORKLOAD_RESULT_LIMIT
             })),
         },
         CaseSpec {
@@ -612,7 +617,7 @@ fn typescript_cases(files_per_branch: usize) -> Vec<CaseSpec> {
             expected_branch_results: 1,
             query: parse_query(json!({
                 "union": [left_exact, right_exact],
-                "limit": MAX_LIMIT
+                "limit": WORKLOAD_RESULT_LIMIT
             })),
         },
         CaseSpec {
@@ -624,7 +629,7 @@ fn typescript_cases(files_per_branch: usize) -> Vec<CaseSpec> {
             expected_branch_results: files_per_branch,
             query: parse_query(json!({
                 "union": [left_broad.clone(), left_broad],
-                "limit": MAX_LIMIT
+                "limit": WORKLOAD_RESULT_LIMIT
             })),
         },
         CaseSpec {
@@ -636,7 +641,7 @@ fn typescript_cases(files_per_branch: usize) -> Vec<CaseSpec> {
             expected_branch_results: files_per_branch,
             query: parse_query(json!({
                 "union": [left_broad, right_broad],
-                "limit": MAX_LIMIT
+                "limit": WORKLOAD_RESULT_LIMIT
             })),
         },
         CaseSpec {
@@ -648,7 +653,7 @@ fn typescript_cases(files_per_branch: usize) -> Vec<CaseSpec> {
             expected_branch_results: files_per_branch.saturating_mul(2),
             query: parse_query(json!({
                 "union": [shared_references.clone(), shared_references],
-                "limit": MAX_LIMIT
+                "limit": WORKLOAD_RESULT_LIMIT
             })),
         },
     ]
@@ -672,7 +677,7 @@ fn java_import_case(node_count: usize) -> CaseSpec {
         expected_branch_results: node_count,
         query: parse_query(json!({
             "union": [branch("Left"), branch("Right")],
-            "limit": MAX_LIMIT
+            "limit": WORKLOAD_RESULT_LIMIT
         })),
     }
 }
@@ -803,6 +808,11 @@ fn finish_sample(
         profile,
         ..
     } = detailed;
+    let profile = profile.map(|profile| {
+        profile
+            .into_inner::<QueryExecutionProfile>()
+            .expect("execution profiles are created by this executor")
+    });
     assert_eq!(
         profile.is_some(),
         mode == ExecutionMode::Profiled,
@@ -1292,7 +1302,9 @@ fn run_parallel_case(
         spec.expected_results,
         spec.name,
     );
-    let profile = profiled.profile.expect("forced parallel profile");
+    let profile = profiled
+        .execution_profile()
+        .expect("forced parallel profile");
     assert!(
         profile
             .operators
@@ -1311,7 +1323,7 @@ fn run_parallel_case(
         true,
     );
     assert_forced_pair_parity(&warmup.detailed, &auto, spec.expected_results, spec.name);
-    let auto_profile = auto.profile.expect("auto-selection profile");
+    let auto_profile = auto.execution_profile().expect("auto-selection profile");
     let auto_selected_parallel = auto_profile
         .operators
         .iter()
@@ -1366,7 +1378,7 @@ fn run_case(
     round: usize,
 ) -> CaseResult {
     assert!(
-        spec.expected_results <= MAX_LIMIT,
+        spec.expected_results <= WORKLOAD_RESULT_LIMIT,
         "primary benchmark cases must remain below the public result limit"
     );
     let project: Arc<dyn Project> = Arc::new(TestProject::new(root.to_path_buf(), language));
@@ -1838,8 +1850,16 @@ fn run_java_scale(
 #[test]
 #[ignore = "measure-first CodeQuery execution benchmark; run explicitly in release mode"]
 fn code_query_execution_profile_measurement() {
-    let small_files = positive_env(SMALL_FILES_ENV, DEFAULT_SMALL_FILES, MAX_LIMIT / 2);
-    let large_files = positive_env(LARGE_FILES_ENV, DEFAULT_LARGE_FILES, MAX_LIMIT / 2);
+    let small_files = positive_env(
+        SMALL_FILES_ENV,
+        DEFAULT_SMALL_FILES,
+        WORKLOAD_RESULT_LIMIT / 2,
+    );
+    let large_files = positive_env(
+        LARGE_FILES_ENV,
+        DEFAULT_LARGE_FILES,
+        WORKLOAD_RESULT_LIMIT / 2,
+    );
     let iterations = positive_env(ITERATIONS_ENV, DEFAULT_ITERATIONS, 30);
     let round = non_negative_env(ROUND_ENV);
     assert!(
@@ -1882,7 +1902,7 @@ fn code_query_execution_profile_measurement() {
             warm_iterations_per_mode: iterations,
             analyzer_parallelism: 1,
             memo_cache_budget_bytes: MEMO_CACHE_BUDGET_BYTES,
-            maximum_query_results: MAX_LIMIT,
+            maximum_query_results: WORKLOAD_RESULT_LIMIT,
             physical_execution: "forced_sequential_recursive",
             headroom_model: "ideal_perfect_overlap_projection",
             headroom_assumptions: [

@@ -399,7 +399,7 @@ pub fn build_zeitwerk_autoload_code_units(ruby: &dyn RubySource) -> HashSet<Code
 pub fn ruby_zeitwerk_visible_files_for(
     ruby: &dyn RubySource,
     file: &ProjectFile,
-) -> Option<std::sync::Arc<HashSet<ProjectFile>>> {
+) -> Option<std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>>> {
     ruby.zeitwerk_consumer_files()
         .contains(file)
         .then(|| ruby.zeitwerk_autoload_files())

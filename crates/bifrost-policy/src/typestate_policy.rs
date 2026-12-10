@@ -5,6 +5,12 @@
 //! source-backed values into the diagnostic-neutral typestate engine.
 
 use crate::finding::PolicyDiagnostics;
+use crate::finding_identity::PolicyFindingIdExt;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -66,7 +72,7 @@ use crate::units::{
 use brokk_bifrost_analysis::CancellationToken;
 use brokk_bifrost_analysis::analyzer::common::language_for_file;
 use brokk_bifrost_analysis::analyzer::lexical_definitions::formal_parameter_slots;
-use brokk_bifrost_analysis::analyzer::reuse_verdict::CarriesReuseVerdict;
+use brokk_bifrost_analysis::analyzer::reuse_verdict::{CarriesReuseVerdict, ReuseVerdict};
 use brokk_bifrost_analysis::analyzer::semantic::SemanticLanguage;
 use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::{
     CfgAlgorithmBudget, CfgAlgorithmError, CfgAlgorithmRequest, forward_reachability_avoiding,
@@ -91,54 +97,61 @@ use brokk_bifrost_analysis::analyzer::semantic::{
     ValueFlowRelationKind, ValueHandle, WorkspaceIcfgProvider,
 };
 use brokk_bifrost_analysis::analyzer::semantic_model::{
-    ActivatedProcedureSummary, ActiveSemanticModelSnapshot, AuthoredCoverageSubject,
-    AuthoredSummaryExitKind, CompiledDeclaredEffectCertainty, CompiledDeclaredEffectTiming,
-    CompiledProcedureSummary, CompiledSummaryEffect, CompiledSummaryExitKind, CompiledSummaryInput,
-    CompiledSummaryOutput, Completeness, MemberKind, ProcedureSummaryMemberKey,
-    ResolvedActiveSemanticModels, SemanticModelMatchDisposition,
+    ActivatedProcedureSummary, AuthoredCoverageSubject, AuthoredSummaryExitKind,
+    CompiledDeclaredEffectCertainty, CompiledDeclaredEffectTiming, CompiledProcedureSummary,
+    CompiledSummaryEffect, CompiledSummaryExitKind, CompiledSummaryInput, CompiledSummaryOutput,
+    Completeness, MemberKind, ProcedureSummaryMemberKey, ResolvedActiveSemanticModels,
+    SemanticModelMatchDisposition,
 };
 use brokk_bifrost_analysis::analyzer::usages::get_definition::parse_tree_for_language;
 use brokk_bifrost_analysis::analyzer::{Language, ProjectFile, Range, ReadKey, WorkspaceAnalyzer};
 use brokk_bifrost_analysis::path_utils::rel_path_string;
-use brokk_bifrost_flow::composition::{
-    TypestateCompositionProvider, WorkspaceCompositionDiscovery,
+use brokk_bifrost_flow_api::dataflow::budget::{DataflowRequest, SolverBudget, SolverTermination};
+use brokk_bifrost_flow_api::dataflow::summary_key::SummaryReadRecorder;
+use brokk_bifrost_flow_api::dataflow::witness::{
+    SummaryWitnessStepKind, WitnessReconstructionLimits,
 };
-use brokk_bifrost_flow::dataflow::{
-    DataflowRequest, SolverBudget, SolverTermination, SummaryReadRecorder, SummaryWitnessStepKind,
-    WitnessReconstructionLimits,
-};
-use brokk_bifrost_flow::taint::compose::{CompositionBudget, ObjectAnchor, search_object_roots};
-use brokk_bifrost_flow::typestate::{
-    BoundTypestateSubjectSpec, CompiledProtocol, CoverageCandidateGroupSpec,
-    CoverageCandidatePhase, CoverageCandidateSpec, CoverageDecisionKind, CoverageDecisionSpec,
-    CoverageRecordKey, CoverageRefusalReason, DirectScalarSource, PROTOCOL_SCHEMA_VERSION,
-    ProductionSummaryLifecycleCounters, ProductionTypestateExecutionContext,
-    ProductionTypestateSummaryRepository, ProtocolAnalysisMode, ProtocolEventKey,
-    ProtocolEventOccurrence, ProtocolEventSpec, ProtocolExpectationKey, ProtocolGuardSpec,
-    ProtocolObservationPhase, ProtocolObservationSpec, ProtocolProcedureExitKind,
-    ProtocolSemantics, ProtocolSpec, ProtocolStateKey, ProtocolTerminalExpectationSpec,
-    ProtocolTerminalObservationSpec, ProtocolTransitionSpec, ProtocolUncertaintyBehavior,
-    ProtocolUncertaintySemantics, ProtocolUnmatchedEventBehavior, RootCallClosure,
-    RootCallClosureIncompleteReason, TypestateBindingContext, TypestateBindingMultiplicity,
+use brokk_bifrost_flow_api::typestate::binding::{
+    BoundTypestateSubjectSpec, CoverageCandidateGroupSpec, CoverageCandidatePhase,
+    CoverageCandidateSpec, CoverageDecisionKind, CoverageDecisionSpec, CoverageRecordKey,
+    CoverageRefusalReason, TypestateBindingContext, TypestateBindingMultiplicity,
     TypestateBindingPlan, TypestateBindingQuality, TypestateCallNonInterferenceSpec,
     TypestateCoverageEventSet, TypestateCoverageSpec, TypestateEventBindingId,
     TypestateEventBindingSpec, TypestateEventBindings, TypestateEventCondition, TypestateEventPort,
+    TypestateInitialSeedSpec, TypestateObjectKey, TypestateObjectRole, TypestateObservationSite,
+    TypestateSelectedOperand, TypestateSubjectClassKey, TypestateSubjectId, TypestateSubjectKey,
+    TypestateTerminalBindingId, TypestateTerminalBindingSpec, UnprovenEventRelation,
+};
+use brokk_bifrost_flow_api::typestate::fact::{
+    TypestateFlowProblemError, TypestateSummaryResult, TypestateUncertainty,
+};
+use brokk_bifrost_flow_api::typestate::finding::{
     TypestateFinding, TypestateFindingCertainty, TypestateFindingKind, TypestateFindingLimits,
-    TypestateFlowProblemError, TypestateInitialSeedSpec, TypestateObjectKey, TypestateObjectRole,
-    TypestateObservationSite, TypestateProductionCacheStatus, TypestateSelectedOperand,
-    TypestateSubjectClassKey, TypestateSubjectId, TypestateSubjectKey, TypestateSummaryResult,
-    TypestateTerminalBindingId, TypestateTerminalBindingSpec, TypestateUncertainty,
-    UnprovenEventRelation, collect_summary_findings_with_limits, direct_scalar_source,
-    direct_snapshot_of, project_workspace_root_call_closure,
-    solve_typestate_with_production_summaries,
 };
-use brokk_bifrost_flow::typestate::{TypestateComposeLabels, judge_object_roots};
-use brokk_bifrost_flow::value_flow::{ValueFlowCache, WorkspaceValueFlowProvider};
-use brokk_bifrost_rql::structural::CodeQueryTypestateLimits;
-use brokk_bifrost_rql::structural::search::CodeQueryExecutionScope;
-use brokk_bifrost_rql::structural::{
+use brokk_bifrost_flow_api::typestate::production::{
+    DirectScalarSource, ProductionSummaryLifecycleCounters, ProductionTypestateExecutionContext,
+    RootCallClosure, RootCallClosureIncompleteReason, TypestateProductionCacheStatus,
+};
+use brokk_bifrost_flow_api::typestate::protocol::{
+    CompiledProtocol, PROTOCOL_SCHEMA_VERSION, ProtocolAnalysisMode, ProtocolEventOccurrence,
+    ProtocolEventSpec, ProtocolGuardSpec, ProtocolObservationPhase, ProtocolObservationSpec,
+    ProtocolProcedureExitKind, ProtocolSemantics, ProtocolSpec, ProtocolTerminalExpectationSpec,
+    ProtocolTerminalObservationSpec, ProtocolTransitionSpec, ProtocolUncertaintyBehavior,
+    ProtocolUncertaintySemantics, ProtocolUnmatchedEventBehavior,
+};
+use brokk_bifrost_flow_api::typestate::protocol::{
+    ProtocolEventKey, ProtocolExpectationKey, ProtocolStateKey,
+};
+use brokk_bifrost_flow_lib::composition::WorkspaceCompositionDiscovery;
+use brokk_bifrost_flow_lib::engine::ProductionTypestateSummaryRepository;
+use brokk_bifrost_flow_lib::engine::engine as flow_engine;
+use brokk_bifrost_flow_lib::taint::compose::CompositionBudget;
+use brokk_bifrost_flow_lib::value_flow::{ValueFlowCache, WorkspaceValueFlowProvider};
+use brokk_bifrost_rql_api::structural::results::{
     CodeQueryCompletion, CodeQueryDiagnosticCode, CodeQueryExecutionLimits, CodeQueryExecutionWork,
+    CodeQueryTypestateLimits,
 };
+use brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope;
 
 const INTERNAL_ESCAPE_EVENT_KEY: &str = "bifrost-internal-escape";
 
@@ -163,7 +176,7 @@ fn internal_escape_event_key<'a>(
 #[derive(Debug)]
 pub(crate) enum TypestatePolicyCompileError {
     InvalidEventSet(&'static str),
-    Protocol(brokk_bifrost_flow::typestate::ProtocolCompileError),
+    Protocol(brokk_bifrost_flow_api::typestate::protocol::ProtocolCompileError),
     MissingWorkspace,
     MissingSelector(String),
     QueryIncomplete {
@@ -175,7 +188,7 @@ pub(crate) enum TypestatePolicyCompileError {
     AmbiguousSemanticSite(String),
     EndpointDominanceUndecidable(String),
     UnsupportedBinding(String),
-    BindingPlan(brokk_bifrost_flow::typestate::TypestateBindingPlanError),
+    BindingPlan(brokk_bifrost_flow_api::typestate::binding::TypestateBindingPlanError),
     /// The sliced selector compile cannot claim to have produced what a whole
     /// compile would have produced. Not a compilation failure: the caller
     /// compiles the policy again with no units and reports the reason beside
@@ -333,6 +346,24 @@ thread_local! {
     static UNOWNED_FINISH_GAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn capture_test_overrides() -> (Option<TypestateEngineOverride>, bool, Option<usize>) {
+    (
+        TYPESTATE_ENGINE_OVERRIDE.get(),
+        UNOWNED_FINISH_GAP.get(),
+        ATTRIBUTION_BYTE_ALLOWANCE.get(),
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn install_test_overrides(
+    overrides: (Option<TypestateEngineOverride>, bool, Option<usize>),
+) {
+    TYPESTATE_ENGINE_OVERRIDE.set(overrides.0);
+    UNOWNED_FINISH_GAP.set(overrides.1);
+    ATTRIBUTION_BYTE_ALLOWANCE.set(overrides.2);
+}
+
 /// Inject a structured request-local gap after real root products are merged.
 /// The gap never enters a cached product. Restore the hook even on unwind.
 #[cfg(any(test, feature = "test-support"))]
@@ -456,7 +487,7 @@ pub(crate) struct CompiledTypestatePolicy {
     selector_scans: u64,
     artifact_leases: super::selector_compiler::PolicyArtifactLeases,
     result_contract_artifact_leases: usize,
-    binding_omissions: Box<[String]>,
+    binding_omissions: Box<[BindingOmission]>,
     /// Every site each subject selector selected, as (selector, file, span),
     /// recorded before binding. A site an omission, a resolution without a
     /// subject, or precedence reduction left without a subject of its own
@@ -468,9 +499,17 @@ pub(crate) struct CompiledTypestatePolicy {
     /// Why a workspace helper did not discharge one subject's obligation.
     /// Keyed by subject so a finding can name the helpers it called.
     close_contract_reasons: HashMap<TypestateSubjectKey, Vec<String>>,
+    /// Run-level gaps of selectors whose content-only gaps the compile
+    /// retained. Every run that retains one is partial discovery.
+    selector_content_gaps: Box<[TypestateGap]>,
+    /// Whether a retained selector gap is in a suppressing role: a missed site
+    /// there can mint a finding or hide a terminal observation, so every
+    /// finding of the run has to stay possible.
+    suppressing_selector_gap: bool,
 }
 
 struct TypestateEvaluationFailure {
+    cause: Option<brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause>,
     message: String,
     work: PolicyWorkReport,
     diagnostic_summary: PolicyDiagnostics,
@@ -691,6 +730,7 @@ fn formatted_bytes(arguments: std::fmt::Arguments<'_>) -> usize {
 }
 
 pub(crate) struct TypestatePolicyCompiler<'a> {
+    operand_width: crate::runtime_operand::OperandWidthIndex,
     selectors: super::selector_compiler::PolicySelectorSession<'a>,
     subject_scope: CodeQueryExecutionScope<'a>,
     /// The immutable activation whose model member and procedure identities
@@ -717,12 +757,27 @@ pub(crate) struct TypestatePolicyCompiler<'a> {
     /// recursive helper that closes through itself answers `Cycle` instead of
     /// recursing forever.
     close_contract_stack: Vec<FormalPortKey>,
-    binding_omissions: Vec<String>,
+    binding_omissions: Vec<BindingOmission>,
     selected_subject_sites: Vec<(String, ProjectFile, ByteRange<usize>)>,
     selection_fingerprint: Vec<String>,
     undecided_sites: Vec<UndecidedSelectorSite>,
     unproven_relations: Vec<UnprovenEventRelation>,
     binding_omission_procedures: HashSet<SemanticLocator>,
+}
+
+#[derive(Debug, Clone)]
+struct BindingOmission {
+    message: String,
+    width_reason: Option<crate::runtime_operand::UnknownWidthReason>,
+}
+
+impl From<String> for BindingOmission {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            width_reason: None,
+        }
+    }
 }
 
 /// Allocation-independent identity for a cached formal-parameter layout.
@@ -871,12 +926,12 @@ impl<'a> PolicyIcfgProvider<'a> {
         workspace: &'a WorkspaceAnalyzer,
         execution_budget: &SemanticExecutionBudget,
         artifact_collector: SemanticArtifactCollector,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Self {
         Self {
-            inner: WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
+            inner: WorkspaceIcfgProvider::with_semantic_model_input(
                 workspace,
-                active_semantic_model_snapshot,
+                semantic_model_input,
             ),
             execution_budget: execution_budget.clone(),
             artifact_collector,
@@ -902,6 +957,13 @@ impl DispatchOracle for PolicyIcfgProvider<'_> {
 }
 
 impl IcfgProvider for PolicyIcfgProvider<'_> {
+    fn begin_selected_operations(&self, cancellation: &CancellationToken) {
+        self.inner.begin_selected_operations(cancellation);
+    }
+    fn end_selected_operations(&self) {
+        self.inner.end_selected_operations();
+    }
+
     fn memo_dependency_reacquirer(
         &self,
     ) -> Option<&dyn brokk_bifrost_analysis::analyzer::semantic::MemoDependencyReacquirer> {
@@ -940,6 +1002,24 @@ impl IcfgProvider for PolicyIcfgProvider<'_> {
             .staged_with_execution_budget(&execution_budget)
             .with_artifact_collector(&self.artifact_collector);
         self.inner.call_transfers(caller, call, &mut request)
+    }
+
+    fn receiver_passing(
+        &self,
+        call: &CallSiteHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<
+        SemanticOutcome<brokk_bifrost_analysis::analyzer::semantic::ReceiverPassing>,
+        SemanticProviderError,
+    > {
+        let execution_budget = request
+            .execution_budget()
+            .cloned()
+            .unwrap_or_else(|| self.execution_budget.clone());
+        let mut request = request
+            .staged_with_execution_budget(&execution_budget)
+            .with_artifact_collector(&self.artifact_collector);
+        self.inner.receiver_passing(call, &mut request)
     }
 
     fn snapshot(
@@ -989,24 +1069,27 @@ pub(crate) struct ProductionTypestatePolicyEvaluator {
     /// selector compile and the root solve are two halves of the same attempt.
     attempt: Mutex<HashMap<crate::definition::PolicyId, (UnitAttempt, Option<WidenReason>)>>,
     /// Coordinator-captured activation shared with the other policy engines.
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: Option<SemanticModelInput>,
 }
 
 impl Default for ProductionTypestatePolicyEvaluator {
     fn default() -> Self {
-        Self::with_active_semantic_model_snapshot(None)
-    }
-}
-
-impl ProductionTypestatePolicyEvaluator {
-    pub(crate) fn with_active_semantic_model_snapshot(
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
-    ) -> Self {
         Self {
             prepared: Mutex::new(HashMap::new()),
             selector_units: Mutex::new(HashMap::new()),
             attempt: Mutex::new(HashMap::new()),
-            active_semantic_model_snapshot,
+            semantic_model_input: None,
+        }
+    }
+}
+
+impl ProductionTypestatePolicyEvaluator {
+    pub(crate) fn with_semantic_model_input(semantic_model_input: SemanticModelInput) -> Self {
+        Self {
+            prepared: Mutex::new(HashMap::new()),
+            selector_units: Mutex::new(HashMap::new()),
+            attempt: Mutex::new(HashMap::new()),
+            semantic_model_input: Some(semantic_model_input),
         }
     }
 
@@ -1023,7 +1106,7 @@ impl ProductionTypestatePolicyEvaluator {
         workspace: &WorkspaceAnalyzer,
         context: &PolicyEvaluationContext<'_>,
         budget: &PolicyBudget,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Result<CompiledTypestatePolicy, TypestateCompilationFailure> {
         Self::compile_with_units(
             policy,
@@ -1031,7 +1114,7 @@ impl ProductionTypestatePolicyEvaluator {
             workspace,
             context,
             budget,
-            active_semantic_model_snapshot,
+            semantic_model_input,
             CodeQueryExecutionScope::whole_workspace()
                 .with_execution_memory_budget(context.execution_memory_budget(budget)),
             None,
@@ -1049,7 +1132,7 @@ impl ProductionTypestatePolicyEvaluator {
         workspace: &WorkspaceAnalyzer,
         context: &PolicyEvaluationContext<'_>,
         budget: &PolicyBudget,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
         subject_scope: CodeQueryExecutionScope<'_>,
         incremental: Option<&PolicyIncrementalContext<'_>>,
     ) -> (
@@ -1064,7 +1147,7 @@ impl ProductionTypestatePolicyEvaluator {
             budget.query_limits(),
             budget.max_selector_results(),
             cancellation,
-            active_semantic_model_snapshot,
+            semantic_model_input,
         )
         .with_subject_scope(subject_scope);
         match incremental {
@@ -1103,7 +1186,9 @@ impl TypestatePolicyEvaluator for ProductionTypestatePolicyEvaluator {
             workspace,
             context,
             budget,
-            self.active_semantic_model_snapshot.clone(),
+            self.semantic_model_input
+                .clone()
+                .unwrap_or_else(|| SemanticModelInput::capture(workspace.analyzer())),
             subject_scope.clone(),
             context.incremental,
         );
@@ -1126,7 +1211,9 @@ impl TypestatePolicyEvaluator for ProductionTypestatePolicyEvaluator {
                     workspace,
                     context,
                     budget,
-                    self.active_semantic_model_snapshot.clone(),
+                    self.semantic_model_input
+                        .clone()
+                        .unwrap_or_else(|| SemanticModelInput::capture(workspace.analyzer())),
                     subject_scope,
                     None,
                 );
@@ -1285,7 +1372,9 @@ impl TypestatePolicyEvaluator for ProductionTypestatePolicyEvaluator {
                     workspace,
                     context,
                     budget,
-                    self.active_semantic_model_snapshot.clone(),
+                    self.semantic_model_input
+                        .clone()
+                        .unwrap_or_else(|| SemanticModelInput::capture(workspace.analyzer())),
                 ) {
                     Ok(recompiled) => recompiled,
                     Err(_) => {
@@ -1341,7 +1430,9 @@ impl ProductionTypestatePolicyEvaluator {
             budget,
             compiled,
             summaries,
-            self.active_semantic_model_snapshot.clone(),
+            self.semantic_model_input
+                .clone()
+                .unwrap_or_else(|| SemanticModelInput::capture(workspace.analyzer())),
             units,
         )
     }
@@ -1720,7 +1811,7 @@ impl<'a> RootUnits<'a> {
         workspace: &WorkspaceAnalyzer,
         selectors: super::selector_compiler::SelectorUnitOutcome,
         compilation: StableDigest,
-        flow: &brokk_bifrost_flow::FlowWorkspaceState,
+        flow: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
     ) -> Self {
         let files_by_rel = workspace
             .analyzer()
@@ -1846,7 +1937,7 @@ struct RootPassInputs<'a> {
     budget: &'a PolicyBudget,
     compiled: &'a CompiledTypestatePolicy,
     summaries: &'a ProductionTypestateSummaryRepository,
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     limits: CodeQueryTypestateLimits,
 }
 
@@ -1899,6 +1990,16 @@ pub(crate) enum TypestateGap {
     BindingOmitted {
         omission: String,
     },
+    UnknownArgumentWidth {
+        omission: String,
+        reason: crate::runtime_operand::UnknownWidthReason,
+    },
+    /// A selector whose discovery had content-only gaps kept the sites it
+    /// selected. The run is never complete while one stands, and a gap in a
+    /// suppressing selector also makes every finding of the run possible.
+    SelectorContentGap {
+        selector: String,
+    },
 }
 
 impl RetainedSize for TypestateGap {
@@ -1915,7 +2016,10 @@ impl RetainedSize for TypestateGap {
                 .capacity()
                 .saturating_add(phase.capacity())
                 .saturating_add(reason.capacity()),
-            Self::BindingOmitted { omission } => omission.capacity(),
+            Self::BindingOmitted { omission } | Self::UnknownArgumentWidth { omission, .. } => {
+                omission.capacity()
+            }
+            Self::SelectorContentGap { selector } => selector.capacity(),
             Self::ClassInitializationOpen { classes } => classes
                 .retained_size()
                 .saturating_sub(std::mem::size_of_val(classes)),
@@ -1958,6 +2062,8 @@ impl TypestateGap {
             Self::CompositionJudgmentIncomplete => "composition_judgment_incomplete",
             Self::CompositionAdmissionIncomplete => "composition_admission_incomplete",
             Self::BindingOmitted { .. } => "binding_omitted",
+            Self::UnknownArgumentWidth { .. } => "unknown_argument_width",
+            Self::SelectorContentGap { .. } => "selector_content_gap",
         }
     }
 
@@ -1979,7 +2085,10 @@ impl TypestateGap {
             Self::SemanticArtifactCapacity | Self::CallClosureBudgetStop => {
                 CodeQueryDiagnosticCode::SemanticBudgetExhausted
             }
-            Self::BindingOmitted { .. } => CodeQueryDiagnosticCode::SemanticCapabilityUnsupported,
+            Self::BindingOmitted { .. } | Self::UnknownArgumentWidth { .. } => {
+                CodeQueryDiagnosticCode::SemanticCapabilityUnsupported
+            }
+            Self::SelectorContentGap { .. } => CodeQueryDiagnosticCode::TypestateAnalysisPartial,
             Self::FindingAnalysisIncomplete
             | Self::CallControlCoverageRefused
             | Self::ClassInitializationOpen { .. }
@@ -2096,6 +2205,14 @@ impl TypestateGap {
             Self::BindingOmitted { omission } => {
                 write!(output, "typestate endpoint binding omitted: {omission}")
             }
+            Self::UnknownArgumentWidth { omission, reason } => {
+                write!(output, "typestate endpoint binding omitted: {omission}: {reason:?}{}", reason.explanation())
+            }
+            Self::SelectorContentGap { selector } => write!(
+                output,
+                "typestate selector `{selector}` retained a content-only gap, so its \
+                 discovery did not cover every site"
+            ),
         }
     }
 
@@ -2218,6 +2335,8 @@ struct RootPassState {
     remaining_finding_witness_expansions: usize,
     remaining_finding_witness_bytes: usize,
     evaluation_error: Option<String>,
+    evaluation_error_cause:
+        Option<brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause>,
     shared_lane_reached: bool,
 }
 
@@ -2276,6 +2395,9 @@ enum RootStep {
         product: RootProduct,
         cache_status: TypestateProductionCacheStatus,
         execution_dependent: bool,
+        /// The verdict of the findings the solve consumed: a witness
+        /// reconstruction limit that cut one is an execution dependence.
+        reuse: ReuseVerdict,
     },
     Unfinished,
     Stopped,
@@ -2356,6 +2478,7 @@ impl RootPassState {
             remaining_finding_witness_expansions,
             remaining_finding_witness_bytes,
             evaluation_error,
+            evaluation_error_cause: None,
             shared_lane_reached,
         }
     }
@@ -2391,7 +2514,7 @@ impl RootPassState {
             inputs.workspace,
             &self.evaluation_execution_budget,
             artifact_collector,
-            inputs.active_semantic_model_snapshot.clone(),
+            inputs.semantic_model_input.clone(),
         );
         let mut request = DataflowRequest::new(&mut self.solver_budget, inputs.cancellation);
         // The summary funnel this root crosses records through the analyzer's
@@ -2399,7 +2522,7 @@ impl RootPassState {
         // dispatch reads do; with no ledger attached it costs one relaxed load
         // per lookup.
         let summary_reads = SummaryReadRecorder::new(inputs.workspace.analyzer());
-        let production = solve_typestate_with_production_summaries(
+        let production = flow_engine().solve_typestate_with_production_summaries(
             inputs.summaries,
             &summary_reads,
             root,
@@ -2533,7 +2656,7 @@ impl RootPassState {
                 return RootStep::Failed;
             }
         };
-        let findings = match collect_summary_findings_with_limits(
+        let findings = match flow_engine().collect_summary_findings_with_limits(
             &inputs.compiled.protocol,
             &inputs.compiled.bindings,
             solved,
@@ -2609,6 +2732,7 @@ impl RootPassState {
         self.omitted_analysis_findings = self
             .omitted_analysis_findings
             .saturating_add(root_work.omitted_analysis_findings);
+        let reuse = findings.reuse_verdict();
         for finding in findings.findings() {
             let Some(subject) = inputs.compiled.bindings.subject(finding.subject()) else {
                 self.evaluation_error =
@@ -2686,12 +2810,20 @@ impl RootPassState {
                     .invalidate_evaluation_root_continuation_semantic_cache_if_armed_for_test();
                 RootStep::Solved {
                     product: RootProduct {
+                        gap_receipt: if root_gaps.is_empty() {
+                            brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap
+                        } else {
+                            brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                                brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+                            )
+                        },
                         findings: root_projections,
                         gaps: root_gaps,
                         work: root_work,
                     },
                     cache_status,
                     execution_dependent,
+                    reuse,
                 }
             }
             Err(
@@ -2721,6 +2853,7 @@ impl RootPassState {
     ) -> RootStep {
         let execution_boundary = RootExecutionBoundary::before(self, inputs);
         let mut composition_execution_dependent = false;
+        let mut reuse = ReuseVerdict::Content;
         let composition_budget = CompositionBudget {
             max_procedures: inputs.budget.max_composition_procedures(),
             max_hops: inputs.budget.max_composition_hops(),
@@ -2729,14 +2862,13 @@ impl RootPassState {
         let mut projections = Vec::new();
         let mut root_gaps = Vec::new();
         let closure = {
-            let provider = WorkspaceIcfgProvider::new(inputs.workspace);
             let mut request = SemanticRequest::new(
                 self.semantic_budget
                     .as_mut()
                     .expect("a compiled root retains a semantic budget"),
                 inputs.cancellation,
             );
-            project_workspace_root_call_closure(root, &provider, inputs.workspace, &mut request)
+            flow_engine().project_workspace_root_call_closure(root, inputs.workspace, &mut request)
         };
         let closure = match closure {
             Ok(closure) => closure,
@@ -2788,7 +2920,13 @@ impl RootPassState {
                     ),
                 ),
             );
-            let provider = TypestateCompositionProvider::new(
+            let mut request = SemanticRequest::new(
+                self.semantic_budget
+                    .as_mut()
+                    .expect("a compiled root retains a semantic budget"),
+                inputs.cancellation,
+            );
+            let composition = match flow_engine().compose_typestate_subject(
                 discovery,
                 self.evaluation_execution_budget.clone(),
                 composition_budget,
@@ -2797,65 +2935,40 @@ impl RootPassState {
                 subject,
                 TypestateBindingContext::root(),
                 inputs.budget.query_limits().semantic.max_retained_bytes,
-            );
-            let mut seen = HashSet::new();
-            let roots: Vec<ObjectAnchor> = provider
-                .terminal_roots()
-                .into_iter()
-                .map(|(_, anchor)| anchor)
-                .filter(|anchor| seen.insert(anchor.clone()))
-                .collect();
-            if roots.is_empty() {
-                continue;
-            }
-            let mut request = SemanticRequest::new(
-                self.semantic_budget
-                    .as_mut()
-                    .expect("a compiled root retains a semantic budget"),
-                inputs.cancellation,
-            );
-            let outcome = match search_object_roots(
-                roots,
-                TypestateComposeLabels::new(&inputs.compiled.protocol, &inputs.compiled.bindings),
-                &provider,
-                composition_budget,
                 &mut request,
             ) {
-                Ok(outcome) => outcome,
+                Ok(composition) => composition,
                 Err(error) => {
+                    if let brokk_bifrost_flow_lib::taint::compose::ComposeError::SemanticProvider(
+                        provider,
+                    ) = &error
+                    {
+                        self.evaluation_error_cause = provider.execution_cause();
+                    }
                     self.evaluation_error = Some(format!("typestate composition: {error:?}"));
                     return RootStep::Failed;
                 }
             };
-            composition_execution_dependent |= provider
-                .execution_observation(&outcome)
-                .execution_dependent();
-            let judgments = judge_object_roots(
-                &provider.terminal_roots(),
-                &outcome,
-                &inputs.compiled.protocol,
-                &inputs.compiled.bindings,
-            );
-            if judgments.iter().any(|judgment| !judgment.complete) {
+            composition_execution_dependent |=
+                composition.execution_observation.execution_dependent();
+            if composition
+                .judgments
+                .iter()
+                .any(|judgment| !judgment.complete)
+            {
                 root_gaps.push(TypestateGap::CompositionJudgmentIncomplete);
                 self.gaps.push(TypestateGap::CompositionJudgmentIncomplete);
             }
-            let (findings, admission_complete) =
-                match provider.composed_findings(&outcome, &mut request) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        self.evaluation_error = Some(error.to_string());
-                        return RootStep::Failed;
-                    }
-                };
-            if !admission_complete {
+            if !composition.admission_complete {
                 root_gaps.push(TypestateGap::CompositionAdmissionIncomplete);
                 self.gaps.push(TypestateGap::CompositionAdmissionIncomplete);
             }
             root_work.reached_rows = root_work
                 .reached_rows
-                .saturating_add(u64::try_from(outcome.object_reaches.len()).unwrap_or(u64::MAX));
+                .saturating_add(u64::try_from(composition.object_reach_count).unwrap_or(u64::MAX));
+            let findings = composition.composed_findings;
             for finding in &findings {
+                reuse.join_in(finding.reuse_verdict());
                 let Some(bound_subject) = inputs.compiled.bindings.subject(finding.subject())
                 else {
                     self.evaluation_error = Some("composed finding has no subject".into());
@@ -2898,12 +3011,20 @@ impl RootPassState {
             composition_execution_dependent || boundary_execution_dependent;
         RootStep::Solved {
             product: RootProduct {
+                gap_receipt: if root_gaps.is_empty() {
+                    brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap
+                } else {
+                    brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                        brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+                    )
+                },
                 findings: projections,
                 gaps: root_gaps,
                 work: root_work,
             },
             cache_status: TypestateProductionCacheStatus::MissIncomplete,
             execution_dependent: computed_execution_dependent,
+            reuse,
         }
     }
 
@@ -3067,8 +3188,14 @@ impl RootPassState {
         let mut combined = Vec::with_capacity(gaps.len().saturating_add(omissions));
         combined.append(gaps);
         combined.extend(inputs.compiled.binding_omissions.iter().map(|omission| {
-            TypestateGap::BindingOmitted {
-                omission: omission.clone(),
+            match omission.width_reason {
+                Some(reason) => TypestateGap::UnknownArgumentWidth {
+                    omission: omission.message.clone(),
+                    reason,
+                },
+                None => TypestateGap::BindingOmitted {
+                    omission: omission.message.clone(),
+                },
             }
         }));
         *gaps = combined;
@@ -3127,6 +3254,7 @@ impl RootPassState {
         let work = self.work_report(inputs);
         if let Some(message) = self.evaluation_error.take() {
             return RootsPass::Failed(TypestateEvaluationFailure {
+                cause: self.evaluation_error_cause,
                 message,
                 work,
                 diagnostic_summary: typestate_omission_summary(&self.gaps, inputs),
@@ -3214,6 +3342,7 @@ impl RootPassState {
             Ok(diagnostics) => diagnostics,
             Err(message) => {
                 return RootsPass::Failed(TypestateEvaluationFailure {
+                    cause: None,
                     message,
                     work,
                     diagnostic_summary: typestate_omission_summary(&self.gaps, inputs),
@@ -3267,9 +3396,10 @@ impl RootPassState {
                 related,
                 omitted,
             ) {
-                Ok(diagnostic) => diagnostics.push(diagnostic),
+                Ok(diagnostic) => diagnostics.push_recorded(diagnostic),
                 Err(error) => {
                     return RootsPass::Failed(TypestateEvaluationFailure {
+                        cause: None,
                         message: error.to_string(),
                         work: work.clone(),
                         diagnostic_summary: {
@@ -3302,6 +3432,7 @@ impl RootPassState {
             Ok(subjects) => subjects,
             Err(message) => {
                 return RootsPass::Failed(TypestateEvaluationFailure {
+                    cause: None,
                     message,
                     work: work.clone(),
                     diagnostic_summary: diagnostics.omitted_summary(),
@@ -3309,14 +3440,11 @@ impl RootPassState {
             }
         };
         drop(global_gaps);
-        if attribution_admitted {
-            self.semantic_budget
-                .as_mut()
-                .expect("admitted attribution budget")
-                .release_admission(SemanticWork {
-                    nested_entries: scratch.nested_entries,
-                    ..SemanticWork::default()
-                });
+        if attribution_admitted && let Some(budget) = self.semantic_budget.as_mut() {
+            budget.release_admission(SemanticWork {
+                nested_entries: scratch.nested_entries,
+                ..SemanticWork::default()
+            });
         }
         // Optional report work cannot change solve completion or attribution.
         // Its numeric counters change, but the fixed metric schema owns the
@@ -3347,17 +3475,27 @@ struct CompilerOmissionCensus {
 }
 
 impl CompilerOmissionCensus {
-    fn new(undecided: &[UndecidedSelectorSite], bindings: &[String]) -> Self {
+    fn new(undecided: &[UndecidedSelectorSite], bindings: &[BindingOmission]) -> Self {
         let mut census = Self {
             rows: bindings.len(),
             bytes: bindings.iter().fold(0usize, |bytes, omission| {
-                bytes.saturating_add(omission.len())
+                bytes.saturating_add(omission.message.len())
             }),
             nested_entries: bindings.len(),
             traversal_steps: bindings.len(),
-            max_message_bytes: bindings.iter().map(String::len).max().map_or(0, |bytes| {
-                bytes.saturating_add("typestate endpoint binding omitted: ".len())
-            }),
+            max_message_bytes: bindings
+                .iter()
+                .map(|omission| {
+                    omission.message.len().saturating_add(
+                        omission.width_reason.map_or(0, |reason| {
+                            format!(": {reason:?}{}", reason.explanation()).len()
+                        }),
+                    )
+                })
+                .max()
+                .map_or(0, |bytes| {
+                    bytes.saturating_add("typestate endpoint binding omitted: ".len())
+                }),
         };
         for site in undecided {
             let (text_bytes, formatting_bytes) = site.omission_text_census();
@@ -3551,7 +3689,11 @@ impl AttributionScratch {
             return false;
         }
         let Some(semantic) = semantic else {
-            return false;
+            // No root consumed a solve budget (a zero-subject compile), so the
+            // attribution has no lane to charge. The bytes bound above already
+            // limits the report; refusing here would silently drop the
+            // compiler gaps that kept the run partial.
+            return true;
         };
         admit_typestate_report_work(
             self.traversal_steps,
@@ -3582,7 +3724,7 @@ fn typestate_omission_summary(
 
 fn typestate_compiler_omission_summary(
     undecided_sites: &[UndecidedSelectorSite],
-    binding_omissions: &[String],
+    binding_omissions: &[BindingOmission],
 ) -> PolicyDiagnostics {
     let mut summary = PolicyDiagnostics::new();
     if !undecided_sites.is_empty() {
@@ -3591,7 +3733,7 @@ fn typestate_compiler_omission_summary(
             PolicyDiagnosticImpact::RunIncomplete,
         );
     }
-    if !binding_omissions.is_empty() {
+    if !undecided_sites.is_empty() || !binding_omissions.is_empty() {
         summary.record_query_cause(
             CodeQueryDiagnosticCode::SemanticCapabilityUnsupported,
             PolicyDiagnosticImpact::RunIncomplete,
@@ -3606,7 +3748,7 @@ fn typestate_compiler_omission_summary(
 fn attribution_refusal_diagnostics(
     gaps: &[TypestateGap],
     undecided_sites: &[UndecidedSelectorSite],
-    binding_omissions: &[String],
+    binding_omissions: &[BindingOmission],
     max_diagnostics: usize,
     mut available: usize,
 ) -> PolicyDiagnostics {
@@ -3708,7 +3850,7 @@ fn attribution_refusal_diagnostics(
             assert_eq!(diagnostics.capacity(), new_capacity);
         }
         available -= growth + heap;
-        diagnostics.push(diagnostic);
+        diagnostics.push_recorded(diagnostic);
         true
     };
     for gap in gaps.iter().filter(|gap| {
@@ -3798,6 +3940,10 @@ fn scoped_gap_diagnostics<'g>(
     if !undecided.is_empty() {
         causes.record_query_cause(
             CodeQueryDiagnosticCode::TypestateAnalysisPartial,
+            PolicyDiagnosticImpact::RunIncomplete,
+        );
+        causes.record_query_cause(
+            CodeQueryDiagnosticCode::SemanticCapabilityUnsupported,
             PolicyDiagnosticImpact::RunIncomplete,
         );
     }
@@ -4460,7 +4606,7 @@ fn evaluate_compiled_typestate(
     budget: &PolicyBudget,
     compiled: &CompiledTypestatePolicy,
     summaries: &ProductionTypestateSummaryRepository,
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     units: Option<&mut RootUnits<'_>>,
 ) -> RootsPass {
     let engine = compiled.engine.clone();
@@ -4475,10 +4621,15 @@ fn evaluate_compiled_typestate(
         budget,
         compiled,
         summaries,
-        active_semantic_model_snapshot,
+        semantic_model_input,
         limits: budget.query_limits().typestate,
     };
     let mut state = RootPassState::new(&inputs);
+    // Retained selector gaps are the compile's, not any one root's: they keep
+    // the run partial discovery even when every root is reused.
+    state
+        .gaps
+        .extend(compiled.selector_content_gaps.iter().cloned());
     if let Some(units) = units {
         if let Err(reason) = units.enumerate(&compiled.roots) {
             return RootsPass::Widen(reason);
@@ -4530,6 +4681,7 @@ enum RootOutcome {
         product: RootProduct,
         cache_status: TypestateProductionCacheStatus,
         execution_dependent: bool,
+        reuse: ReuseVerdict,
     },
     Unfinished,
 }
@@ -4579,15 +4731,23 @@ impl<'r> UnitSlice for TypestateRootSlice<'_, '_, 'r> {
                 product,
                 cache_status,
                 execution_dependent,
+                reuse,
             } => Ok(RootOutcome::Solved {
                 root: (*seed).clone(),
                 product,
                 cache_status,
                 execution_dependent,
+                reuse,
             }),
             RootStep::Unfinished => Ok(RootOutcome::Unfinished),
             RootStep::Stopped => Err(RootStop::Widen(WidenReason::MergedLimitReached)),
             RootStep::Failed => Err(RootStop::Failed),
+        }
+    }
+    fn reuse_verdict(&self, result: &Result<Self::Prefix, Self::Error>) -> ReuseVerdict {
+        match result {
+            Ok(RootOutcome::Solved { reuse, .. }) => *reuse,
+            Ok(RootOutcome::Reused(..) | RootOutcome::Unfinished) | Err(_) => ReuseVerdict::Content,
         }
     }
     fn decode(
@@ -4881,6 +5041,7 @@ fn project_finding(
             &acquisitions,
             &spellings,
             close_contract_reasons,
+            compiled.suppressing_selector_gap,
             &finding_key,
             &policy.definition().report,
             budget,
@@ -5032,7 +5193,7 @@ fn endpoint_provenance_slot(
 
 fn policy_state(
     protocol: &CompiledProtocol,
-    state: brokk_bifrost_flow::typestate::ProtocolStateId,
+    state: brokk_bifrost_flow_api::typestate::protocol::ProtocolStateId,
 ) -> Result<PolicyTypestateStateId, String> {
     let key = protocol
         .state_key(state)
@@ -5047,17 +5208,20 @@ fn projected_report(
     acquisitions: &[&brokk_bifrost_analysis::analyzer::semantic::SemanticLocator],
     spellings: &[&brokk_bifrost_analysis::analyzer::semantic::SemanticLocator],
     close_contract_reasons: &[String],
+    suppressing_selector_gap: bool,
     finding_key: &str,
     report_options: &PolicyReportOptions,
     budget: &PolicyBudget,
 ) -> Result<(ProjectedFindingReport, Vec<WitnessId>), String> {
     let primary = super::semantic_identity::policy_location(workspace, finding.site())?;
-    let certainty = match finding.certainty() {
-        TypestateFindingCertainty::Must => FindingCertainty::Definite,
-        TypestateFindingCertainty::May | TypestateFindingCertainty::Inconclusive => {
-            FindingCertainty::possible(certainty_reasons(finding, close_contract_reasons)?)
-                .map_err(|error| error.to_string())?
-        }
+    // Definite means no remaining uncertainty reason, including a complete
+    // analysis and a proven complete path. It does not claim every path
+    // violates the protocol.
+    let reasons = certainty_reasons(finding, close_contract_reasons, suppressing_selector_gap)?;
+    let certainty = if reasons.is_empty() {
+        FindingCertainty::Definite
+    } else {
+        FindingCertainty::possible(reasons).map_err(|error| error.to_string())?
     };
     let evidence = finding.evidence();
     let proof = ProofMetadata::try_new(
@@ -5194,6 +5358,7 @@ fn projected_report(
 fn certainty_reasons(
     finding: &TypestateFinding,
     close_contract_reasons: &[String],
+    suppressing_selector_gap: bool,
 ) -> Result<Vec<CertaintyReason>, String> {
     let uncertainty = finding.evidence().uncertainty();
     let mut reasons = Vec::new();
@@ -5209,16 +5374,16 @@ fn certainty_reasons(
     }
     for (kind, _) in finding.relation_sites() {
         let code = match kind {
-            brokk_bifrost_flow::typestate::FirstUnprovenRelationKind::Handoff => {
+            brokk_bifrost_flow_api::typestate::fact::FirstUnprovenRelationKind::Handoff => {
                 "typestate-unproven-handoff"
             }
-            brokk_bifrost_flow::typestate::FirstUnprovenRelationKind::UnresolvedCall => {
+            brokk_bifrost_flow_api::typestate::fact::FirstUnprovenRelationKind::UnresolvedCall => {
                 "typestate-unresolved-call"
             }
-            brokk_bifrost_flow::typestate::FirstUnprovenRelationKind::UnprovenConversion => {
+            brokk_bifrost_flow_api::typestate::fact::FirstUnprovenRelationKind::UnprovenConversion => {
                 "typestate-unproven-conversion"
             }
-            brokk_bifrost_flow::typestate::FirstUnprovenRelationKind::Guard => {
+            brokk_bifrost_flow_api::typestate::fact::FirstUnprovenRelationKind::Guard => {
                 "typestate-unproven-guard"
             }
         };
@@ -5228,13 +5393,27 @@ fn certainty_reasons(
             reasons.push(reason);
         }
     }
-    if reasons.is_empty() {
-        let code = match finding.certainty() {
-            TypestateFindingCertainty::May => "typestate-may-path",
-            TypestateFindingCertainty::Inconclusive => "typestate-inconclusive-path",
-            TypestateFindingCertainty::Must => return Ok(reasons),
-        };
-        reasons.push(CertaintyReason::analyzer_ambiguity(code).map_err(|error| error.to_string())?);
+    // A path that is not both proven and complete, or a run whose analysis is
+    // incomplete, keeps the finding possible even when no solver or relation
+    // uncertainty names a more specific cause.
+    let evidence = finding.evidence();
+    if finding.certainty() == TypestateFindingCertainty::Inconclusive
+        || !evidence.path_complete()
+        || !evidence.analysis_complete()
+    {
+        reasons.push(
+            CertaintyReason::analyzer_ambiguity("typestate-inconclusive-path")
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    // A retained gap in a suppressing selector can hide a close or mint a
+    // false error anywhere in the run, so every finding of it is possible.
+    if suppressing_selector_gap {
+        let reason = CertaintyReason::analyzer_ambiguity("typestate-selector-incomplete")
+            .map_err(|error| error.to_string())?;
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
     }
     // A helper call the contract did not discharge is the concrete reason this
     // finding kept its obligation, so it belongs in the report beside the
@@ -5250,7 +5429,8 @@ fn certainty_reasons(
 fn failed_projection_with_summary(
     failure: TypestateEvaluationFailure,
 ) -> TypestateProjectionPayload {
-    let mut payload = failed_projection_payload(&failure.message, failure.work);
+    let mut payload =
+        failed_projection_payload_with_cause(&failure.message, failure.work, failure.cause);
     payload
         .diagnostics
         .merge_omitted_summary(&failure.diagnostic_summary);
@@ -5262,12 +5442,25 @@ fn failed_projection_with_summary(
 }
 
 fn failed_projection_payload(message: &str, work: PolicyWorkReport) -> TypestateProjectionPayload {
+    failed_projection_payload_with_cause(message, work, None)
+}
+
+fn failed_projection_payload_with_cause(
+    message: &str,
+    work: PolicyWorkReport,
+    cause: Option<brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause>,
+) -> TypestateProjectionPayload {
     let completion = PolicyRunCompletion::failed(vec![PolicyFailureReason::InternalInvariant])
         .expect("one failure reason is canonical");
     TypestateProjectionPayload {
         projections: Vec::new(),
         completion,
-        diagnostics: vec![super::projection::failed_projection_diagnostic(message)].into(),
+        diagnostics: vec![match cause {
+            Some(cause) => super::projection::failed_projection_diagnostic(message)
+                .with_execution_cause(Some(cause)),
+            None => super::projection::failed_projection_diagnostic(message),
+        }]
+        .into(),
         diagnostics_truncated: false,
         work,
         subjects: None,
@@ -5278,6 +5471,11 @@ fn compile_failure(failure: TypestatePolicyCompileFailure) -> TypestateCompilati
     let TypestatePolicyCompileFailure { error, work } = failure;
     let message = error.to_string();
     match error {
+        TypestatePolicyCompileError::BindingPlan(
+            brokk_bifrost_flow_api::typestate::binding::TypestateBindingPlanError::TooManyEntries {
+                ..
+            },
+        ) => TypestateCompilationFailure::binding_plan_budget(message, work),
         TypestatePolicyCompileError::QueryIncomplete {
             completion: CodeQueryCompletion::Cancelled,
             ..
@@ -5368,8 +5566,16 @@ fn typestate_selector_error(
         super::selector_compiler::PolicySelectorSessionError::Incomplete {
             completion,
             detail,
-            reuse: _,
-        } => TypestatePolicyCompileError::QueryIncomplete { completion, detail },
+            reuse,
+            ..
+        } => {
+            if let Some(evaluation) =
+                brokk_bifrost_core::analyzer::carried_context::current_evaluation()
+            {
+                evaluation.join(reuse);
+            }
+            TypestatePolicyCompileError::QueryIncomplete { completion, detail }
+        }
         super::selector_compiler::PolicySelectorSessionError::Unavailable(detail) => {
             TypestatePolicyCompileError::SemanticUnavailable(detail)
         }
@@ -5413,6 +5619,90 @@ fn release_event_keys(protocol: &CompiledProtocol) -> HashSet<ProtocolEventKey> 
         .filter_map(|transition| protocol.event(transition.on()))
         .map(|event| event.key().clone())
         .collect()
+}
+
+/// How a retained selector gap can change this run's findings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetainedSelectorGapEffect {
+    /// A missed site can only remove or relocate a violation, or a subject.
+    Reducing,
+    /// A missed site can mint a false finding or hide a terminal observation.
+    Suppressing,
+}
+
+/// Classify one retained selector from the automaton and the spec's roles.
+///
+/// A subject selector is finding-reducing only when the protocol has no
+/// terminal expectations: with one, a missed earlier seed of the same object
+/// can surface a false leak. A call selector is reducing only when its event
+/// is. Every other role (filter or sanitizer, release or close, a terminal
+/// observation, a state transfer, or a path no role names) is suppressing, and
+/// a path used by any suppressing role is suppressing.
+fn retained_selector_gap_effect(
+    path: &str,
+    spec: &ResolvedTypestatePolicySpec,
+    protocol: &CompiledProtocol,
+) -> RetainedSelectorGapEffect {
+    let mut effect = RetainedSelectorGapEffect::Reducing;
+    let mut used = false;
+    for subject in &spec.subjects {
+        if subject.selector_path.as_str() != path {
+            continue;
+        }
+        used = true;
+        if !protocol.terminal_expectations().is_empty() {
+            effect = RetainedSelectorGapEffect::Suppressing;
+        }
+    }
+    for event in &spec.automaton.events {
+        let ResolvedTypestateEventTrigger::Calls { selector_path, .. } = &event.trigger else {
+            continue;
+        };
+        if selector_path.as_str() != path {
+            continue;
+        }
+        used = true;
+        let reducing = ProtocolEventKey::new(event.id.as_str())
+            .ok()
+            .and_then(|key| protocol.event_id(&key))
+            .is_some_and(|event| protocol.is_finding_reducing_event(event));
+        if !reducing {
+            effect = RetainedSelectorGapEffect::Suppressing;
+        }
+    }
+    // A transfer seeds a subject from a call's result, so a missed site can
+    // shift the history a later terminal observation reads.
+    if spec
+        .automaton
+        .transfers
+        .iter()
+        .any(|transfer| transfer.selector_path.as_str() == path)
+    {
+        used = true;
+        effect = RetainedSelectorGapEffect::Suppressing;
+    }
+    // A terminal expectation observes the object: a missed release or close can
+    // turn a closed object into a false leak.
+    for expectation in &spec.automaton.terminal_expectations {
+        let ResolvedTypestateTerminalTrigger::MatchEndpoints { endpoints, .. } =
+            &expectation.trigger
+        else {
+            continue;
+        };
+        for endpoint in endpoints {
+            if spec.endpoint_dependencies.iter().any(|dependency| {
+                dependency.identity() == endpoint && dependency.selector_path().as_str() == path
+            }) {
+                used = true;
+                effect = RetainedSelectorGapEffect::Suppressing;
+            }
+        }
+    }
+    if used {
+        effect
+    } else {
+        RetainedSelectorGapEffect::Suppressing
+    }
 }
 
 /// The authored release events a workspace-helper close is discharged through.
@@ -5490,7 +5780,7 @@ fn cfg_algorithm_error(
 /// call that resolves no close at all is not a helper that failed, it is just
 /// a call.
 fn close_contract_reason(formal: &ProcedurePortHandle, contract: &CloseContract) -> Option<String> {
-    let callee = procedure_display_name(formal.procedure());
+    let callee = helper_display_name(formal.procedure());
     match contract {
         CloseContract::Discharged | CloseContract::NoEvidence => None,
         CloseContract::Partial(gap) => Some(format!(
@@ -5512,21 +5802,21 @@ fn close_contract_reason(formal: &ProcedurePortHandle, contract: &CloseContract)
     }
 }
 
-/// The source-facing name of a procedure, taken from its declaration locator.
+/// The source-facing name of a helper procedure: the label of the innermost
+/// segment of its declaration locator.
 ///
 /// This is the name a reader of the finding sees in the code, which is what a
-/// reason has to name to be actionable.
-fn procedure_display_name(procedure: &ProcedureHandle) -> String {
-    procedure
+/// reason has to name to be actionable. An anonymous helper prints its kind
+/// and position rather than the name of the declaration that encloses it.
+fn helper_display_name(procedure: &ProcedureHandle) -> String {
+    let segment = procedure
         .semantics()
         .locator()
         .declaration()
         .segments()
-        .iter()
-        .rev()
-        .find_map(|segment| segment.name())
-        .unwrap_or("an unnamed helper")
-        .to_owned()
+        .last()
+        .expect("a declaration locator has at least one segment");
+    super::semantic_identity::declaration_segment_label(segment)
 }
 
 /// How many distinct helper reasons one subject's findings may carry.
@@ -5539,11 +5829,13 @@ const MAX_CLOSE_CONTRACT_REASONS: usize = 32;
 impl<'a> TypestatePolicyCompiler<'a> {
     pub(crate) fn new(
         workspace: &'a WorkspaceAnalyzer,
-        flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources> + Clone,
+        flow_state: impl Into<
+            brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
+        > + Clone,
         query_limits: CodeQueryExecutionLimits,
         max_selector_results: usize,
         cancellation: &'a CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Self {
         let flow_state = flow_state.into();
         let memory_budget = crate::evaluator::policy_memory_budget(query_limits.max_pipeline_bytes);
@@ -5559,12 +5851,14 @@ impl<'a> TypestatePolicyCompiler<'a> {
                 // the same query also selects scoped starting subjects.
                 CodeQueryExecutionScope::whole_workspace()
                     .with_execution_memory_budget(Arc::clone(&memory_budget)),
-            ),
+            )
+            .with_content_gap_retention(),
             subject_scope: CodeQueryExecutionScope::whole_workspace()
                 .with_execution_memory_budget(memory_budget),
-            active_semantic_models: active_semantic_model_snapshot
-                .as_ref()
+            active_semantic_models: semantic_model_input
+                .snapshot()
                 .map(|snapshot| Arc::clone(snapshot.active_models())),
+            operand_width: Default::default(),
             syntax_trees: HashMap::new(),
             formal_names: HashMap::new(),
             selected_template_targets: HashMap::new(),
@@ -5918,7 +6212,12 @@ impl<'a> TypestatePolicyCompiler<'a> {
         }
 
         let mut pending_transfers = Vec::new();
-        for transfer in &spec.automaton.transfers {
+        for transfer in spec
+            .automaton
+            .transfers
+            .iter()
+            .filter(|_| !subjects.is_empty())
+        {
             let selected = self.select(
                 selector(&selectors, &transfer.selector_path)?,
                 &SelectorBinding::ReturnValue,
@@ -5948,14 +6247,13 @@ impl<'a> TypestatePolicyCompiler<'a> {
                     let continuation = self
                         .selectors
                         .continue_semantic(|request| {
-                            let value =
-                                brokk_bifrost_flow::typestate::ordered::selected_transfer_source(
-                                    &discovery,
-                                    call,
-                                    from,
-                                    &OracleCallContext::empty(),
-                                    request,
-                                )?;
+                            let value = flow_engine().typestate_transfer_source(
+                                &discovery,
+                                call,
+                                from,
+                                &OracleCallContext::empty(),
+                                request,
+                            )?;
                             Ok(SemanticOutcome::Complete {
                                 value,
                                 work: SemanticWork::default(),
@@ -5966,7 +6264,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
                     continuation
                         .finish_scalar((), "typestate transfer source")
                         .map_err(typestate_selector_error)?;
-                    use brokk_bifrost_flow::typestate::ordered::TypestateTransferSource;
+                    use brokk_bifrost_flow_api::typestate::production::TypestateTransferSource;
                     if matches!(source, Some(TypestateTransferSource::NoSource)) {
                         continue;
                     }
@@ -5981,7 +6279,30 @@ impl<'a> TypestatePolicyCompiler<'a> {
             &mut roots,
             &mut subject_indexes,
         );
-        self.binding_omissions.extend(omissions);
+        self.binding_omissions
+            .extend(omissions.into_iter().map(Into::into));
+
+        // Subject discovery finished with no subject, seed, root or undecided
+        // site (an incomplete discovery has already failed or left an omission
+        // above). Every event and terminal binding attaches to a subject, so
+        // none can apply to anything and resolving their selections, which
+        // runs receiver points-to for each match, would be discarded work
+        // (#16160). The compiled policy then has no events or terminals.
+        let subject_free = subjects.is_empty() && self.undecided_sites.is_empty();
+        if subject_free {
+            assert!(
+                seeds.is_empty() && roots.is_empty() && state_transfers.is_empty(),
+                "a compile without subjects has no seeds, roots or state transfers"
+            );
+        }
+        let (events_to_resolve, terminals_to_resolve): (&[_], &[_]) = if subject_free {
+            (&[], &[])
+        } else {
+            (
+                &spec.automaton.events,
+                &spec.automaton.terminal_expectations,
+            )
+        };
 
         // The protocol's release events are identified from the automaton, not
         // from an event name, so a policy that spells its close differently
@@ -6005,7 +6326,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
             Option<(ActivatedProcedureSummary, String)>,
         >::new();
         let mut receiver_references = HashSet::<(TypestateSubjectKey, CallSiteHandle)>::new();
-        for (event_order, event) in spec.automaton.events.iter().enumerate() {
+        for (event_order, event) in events_to_resolve.iter().enumerate() {
             let order = u32::try_from(event_order).map_err(|_| {
                 TypestatePolicyCompileError::UnsupportedBinding(
                     "too many ordered typestate events".to_owned(),
@@ -6041,6 +6362,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
                             semantic_effect: event.semantic_effect.as_deref().map(Arc::from),
                             condition: None,
                             alias_derived: false,
+                            row_selector_doubt: false,
                             selected_operand: None,
                         });
                     }
@@ -6057,9 +6379,16 @@ impl<'a> TypestatePolicyCompiler<'a> {
                     &trigger.binding,
                     Some(trigger.phase),
                 )? {
-                    let condition_matches = argument_condition.map(|condition| {
-                        evaluate_argument_condition(resolved.call.as_ref(), condition)
+                    let condition_result = argument_condition.map(|condition| {
+                        evaluate_argument_condition(
+                            &self.operand_width,
+                            resolved.call.as_ref(),
+                            resolved.call_binding.as_ref(),
+                            condition,
+                        )
                     });
+                    let condition_matches = condition_result
+                        .map(|result| result.map(|(_, value)| value).unwrap_or(None));
                     let condition_unknown = matches!(condition_matches, Some(None));
                     if condition_unknown {
                         let location = super::semantic_identity::locator_label(
@@ -6067,14 +6396,21 @@ impl<'a> TypestatePolicyCompiler<'a> {
                             resolved.procedure.semantics().locator(),
                         )
                         .map_err(TypestatePolicyCompileError::SemanticUnavailable)?;
-                        self.binding_omissions.push(format!(
-                            "typestate event {} argument Boolean value is unknown at {location}",
-                            event.id,
-                        ));
+                        self.binding_omissions.push(match condition_result {
+                            Some(Err(reason)) => BindingOmission {
+                                message: format!("typestate event {} argument width is unknown at {location}", event.id),
+                                width_reason: Some(reason),
+                            },
+                            _ => format!("typestate event {} argument Boolean value is unknown at {location}", event.id).into(),
+                        });
                     }
-                    let flow_condition = argument_condition.map(|condition| {
-                        TypestateEventCondition::boolean_argument(condition.index, condition.equals)
-                    });
+                    let flow_condition =
+                        argument_condition.map(|condition| match condition_result {
+                            Some(Ok((Some(index), _))) => {
+                                TypestateEventCondition::boolean_argument(index, condition.equals)
+                            }
+                            _ => TypestateEventCondition::unknown(condition.equals),
+                        });
                     if release_event && !matches!(condition_matches, Some(None | Some(false))) {
                         self.note_close_sites(&resolved, &mut close_sites)?;
                     }
@@ -6122,7 +6458,10 @@ impl<'a> TypestatePolicyCompiler<'a> {
                                     order,
                                     role,
                                     quality: if condition_unknown {
-                                        condition_incomplete_quality(object.quality.clone())
+                                        condition_incomplete_quality(
+                                            object.quality.clone(),
+                                            condition_result.and_then(Result::err),
+                                        )
                                     } else {
                                         object.quality.clone()
                                     },
@@ -6131,6 +6470,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
                                     semantic_effect: None,
                                     condition: flow_condition,
                                     alias_derived: false,
+                                    row_selector_doubt: resolved.row_selector_doubt,
                                     selected_operand: Some(
                                         selected_operand
                                             .clone()
@@ -6182,7 +6522,10 @@ impl<'a> TypestatePolicyCompiler<'a> {
                                 object.binding_quality()
                             };
                             let quality = if condition_unknown {
-                                condition_incomplete_quality(quality)
+                                condition_incomplete_quality(
+                                    quality,
+                                    condition_result.and_then(Result::err),
+                                )
                             } else {
                                 quality
                             };
@@ -6200,6 +6543,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
                                 semantic_effect: event.semantic_effect.as_deref().map(Arc::from),
                                 condition: flow_condition,
                                 alias_derived: false,
+                                row_selector_doubt: resolved.row_selector_doubt,
                                 selected_operand: (trigger.phase
                                     != EndpointObservationPhase::AtMatch)
                                     .then(|| resolved.selected_operand.clone())
@@ -6242,7 +6586,10 @@ impl<'a> TypestatePolicyCompiler<'a> {
                             });
                         let quality = may_alias_quality(resolved.multiplicity);
                         let quality = if condition_unknown {
-                            condition_incomplete_quality(quality)
+                            condition_incomplete_quality(
+                                quality,
+                                condition_result.and_then(Result::err),
+                            )
                         } else {
                             quality
                         };
@@ -6260,6 +6607,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
                             semantic_effect: event.semantic_effect.as_deref().map(Arc::from),
                             condition: flow_condition,
                             alias_derived: true,
+                            row_selector_doubt: resolved.row_selector_doubt,
                             selected_operand: (trigger.phase != EndpointObservationPhase::AtMatch)
                                 .then(|| resolved.selected_operand.clone())
                                 .flatten(),
@@ -6270,7 +6618,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
         }
 
         let mut terminals = Vec::new();
-        for expectation in &spec.automaton.terminal_expectations {
+        for expectation in terminals_to_resolve {
             let expectation_key =
                 ProtocolExpectationKey::new(expectation.id.as_str()).map_err(|error| {
                     TypestatePolicyCompileError::UnsupportedBinding(error.to_string())
@@ -6620,6 +6968,8 @@ impl<'a> TypestatePolicyCompiler<'a> {
             .map(|binding| {
                 let condition = binding.condition;
                 let selected_operand = binding.selected_operand;
+                let alias_derived = binding.alias_derived;
+                let row_selector_doubt = binding.row_selector_doubt;
                 let spec = match binding.modeled_external_effect {
                     Some(effect_id) => TypestateEventBindingSpec::new_modeled_external_effect(
                         binding.event,
@@ -6639,6 +6989,9 @@ impl<'a> TypestatePolicyCompiler<'a> {
                         binding.quality,
                     ),
                 };
+                let spec = spec
+                    .with_alias_derived(alias_derived)
+                    .with_row_selector_doubt(row_selector_doubt);
                 let spec = spec.with_semantic_effect(binding.semantic_effect);
                 let spec = match condition {
                     Some(condition) => spec.with_condition(condition),
@@ -6663,6 +7016,8 @@ impl<'a> TypestatePolicyCompiler<'a> {
         let template_specs = event_templates
             .into_iter()
             .map(|binding| {
+                let alias_derived = binding.alias_derived;
+                let row_selector_doubt = binding.row_selector_doubt;
                 let mut spec = TypestateEventBindingSpec::new(
                     binding.event,
                     binding.subject,
@@ -6670,7 +7025,9 @@ impl<'a> TypestatePolicyCompiler<'a> {
                     binding.order,
                     binding.role,
                     binding.quality,
-                );
+                )
+                .with_alias_derived(alias_derived)
+                .with_row_selector_doubt(row_selector_doubt);
                 if let Some(condition) = binding.condition {
                     spec = spec.with_condition(condition);
                 }
@@ -6707,7 +7064,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
         if incomplete_result_contract_selectors > 0 {
             self.binding_omissions.push(format!(
                 "{incomplete_result_contract_selectors} result-contract selector query retained independently proven rows while guard or use discovery was incomplete"
-            ));
+            ).into());
         }
         for subject in &mut subject_specs {
             if incomplete_subjects.contains(subject.key()) {
@@ -6839,6 +7196,28 @@ impl<'a> TypestatePolicyCompiler<'a> {
                 );
             });
         }
+        // Every retained selector gap is attributed to its role here, after
+        // every subject, transfer, event and terminal selector has run. The
+        // run is never complete while one stands; a suppressing role also
+        // keeps every finding of the run possible, because a withheld row
+        // there could hide a close or mint a false error.
+        let mut retained_selector_gaps = self
+            .selectors
+            .take_retained_incomplete_content_gap_selectors();
+        retained_selector_gaps.sort_unstable();
+        retained_selector_gaps.dedup();
+        let mut suppressing_selector_gap = false;
+        let selector_content_gaps = retained_selector_gaps
+            .into_iter()
+            .map(|selector| {
+                if retained_selector_gap_effect(&selector, spec, &protocol)
+                    == RetainedSelectorGapEffect::Suppressing
+                {
+                    suppressing_selector_gap = true;
+                }
+                TypestateGap::SelectorContentGap { selector }
+            })
+            .collect::<Vec<_>>();
         Ok(CompiledTypestatePolicy {
             selection_fingerprint: std::mem::take(&mut self.selection_fingerprint),
             undecided_sites: std::mem::take(&mut self.undecided_sites),
@@ -6865,6 +7244,8 @@ impl<'a> TypestatePolicyCompiler<'a> {
             selected_subject_sites: std::mem::take(&mut self.selected_subject_sites),
             binding_omission_subjects: incomplete_subjects,
             close_contract_reasons,
+            selector_content_gaps: selector_content_gaps.into_boxed_slice(),
+            suppressing_selector_gap,
         })
     }
 
@@ -6937,6 +7318,17 @@ impl<'a> TypestatePolicyCompiler<'a> {
             .subject_uses_candidate_enumeration(selector)
             .map_err(typestate_selector_error)?
         {
+            if self.subject_scope.seed_files().is_some() {
+                let sites = self
+                    .selectors
+                    .select_for_binding_in_scope(
+                        selector,
+                        matches!(binding, SelectorBinding::Receiver),
+                        self.subject_scope.clone(),
+                    )
+                    .map_err(typestate_selector_error)?;
+                return Ok(Self::bound_selected_sites(sites, binding));
+            }
             return self.select(selector, binding);
         }
         use super::selector_compiler::candidate_enumeration::CandidateReason;
@@ -6990,9 +7382,14 @@ impl<'a> TypestatePolicyCompiler<'a> {
         Ok(Self::bound_selected_sites(selection.sites, binding))
     }
 
-    // An undecided transition can change a selected subject's history. Until
-    // that uncertainty can be attributed to subjects, retain whole-selector
-    // failure for event and terminal discovery rather than inventing findings.
+    // An undecided transition can change a selected subject's history, so a
+    // selector's content-only gaps are attributed after the automaton decides
+    // the role they were retained for: a finding-reducing subject or event gap
+    // keeps the rows it selected and only opens the run, while a suppressing
+    // gap (filter, release, terminal observation, transfer, or an event the
+    // automaton cannot miss safely) also makes every finding of the run
+    // possible. Operational stops, truncation, invalid plans, lost sites and
+    // the kinds that never opted in still fail the whole selector.
     fn select(
         &mut self,
         selector: &ResolvedPolicySelector,
@@ -7018,6 +7415,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
                     .map_or_else(|| site.span.clone(), |binding| binding.call_span.clone()),
                 file: site.file,
                 span: site.span,
+                call_binding: site.call_binding,
                 require_exact_call: matches!(binding, SelectorBinding::MatchedValue),
                 proof: site.proof,
                 completeness: site.completeness,
@@ -7037,6 +7435,11 @@ impl<'a> TypestatePolicyCompiler<'a> {
         binding: &SelectorBinding,
         phase: Option<EndpointObservationPhase>,
     ) -> Result<Vec<ResolvedSelection>, TypestatePolicyCompileError> {
+        // The row's own selector evidence, before any subject or object
+        // quality is conjoined with it. Only this doubt may authorize the
+        // incomplete-analysis fork; a doubtful subject or transfer must not.
+        let row_selector_doubt = !matches!(selection.proof, ProofStatus::Proven)
+            || !matches!(selection.completeness, EvidenceCompleteness::Complete);
         if let Some(contract) = &selection.result_contract {
             let SelectorBinding::ResultIndex(index) = binding else {
                 return Err(TypestatePolicyCompileError::UnsupportedBinding(
@@ -7063,7 +7466,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
             && matches!(phase, None | Some(EndpointObservationPhase::AtMatch))
         {
             return self
-                .resolve_matched_selection(selection)
+                .resolve_matched_selection(selection, row_selector_doubt)
                 .map(|resolved| vec![resolved]);
         }
         let artifact = self
@@ -7109,10 +7512,13 @@ impl<'a> TypestatePolicyCompiler<'a> {
                     .iter()
                     .map(|procedure| procedure.semantics().locator().clone()),
             );
-            self.binding_omissions.push(format!(
-                "{}:{}..{} does not identify a materialized semantic call site",
-                selection.file, selection.span.start, selection.span.end
-            ));
+            self.binding_omissions.push(
+                format!(
+                    "{}:{}..{} does not identify a materialized semantic call site",
+                    selection.file, selection.span.start, selection.span.end
+                )
+                .into(),
+            );
         }
         if !calls.is_empty() && matches!(binding, SelectorBinding::Receiver) {
             match self
@@ -7146,9 +7552,14 @@ impl<'a> TypestatePolicyCompiler<'a> {
         }
         let mut resolved = Vec::with_capacity(calls.len());
         for (procedure, call) in calls {
-            if let Some(call_selection) =
-                self.resolve_call_selection(&selection, binding, phase, procedure, call)?
-            {
+            if let Some(call_selection) = self.resolve_call_selection(
+                &selection,
+                binding,
+                phase,
+                procedure,
+                call,
+                row_selector_doubt,
+            )? {
                 resolved.push(call_selection);
             }
         }
@@ -7162,6 +7573,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
         phase: Option<EndpointObservationPhase>,
         procedure: ProcedureHandle,
         call: CallSiteHandle,
+        row_selector_doubt: bool,
     ) -> Result<Option<ResolvedSelection>, TypestatePolicyCompileError> {
         let named_argument;
         let effective_binding = if let SelectorBinding::ArgumentName(name) = binding {
@@ -7171,6 +7583,36 @@ impl<'a> TypestatePolicyCompiler<'a> {
         } else {
             binding
         };
+        let operand_index = match effective_binding {
+            SelectorBinding::ArgumentIndex(index) => {
+                Some(if matches!(binding, SelectorBinding::ArgumentName(_)) {
+                    crate::runtime_operand::OperandIndex::Written(*index as usize)
+                } else {
+                    crate::runtime_operand::OperandIndex::Runtime(*index as usize)
+                })
+            }
+            _ => None,
+        };
+        let row = procedure
+            .semantics()
+            .call_site(call.id())
+            .expect("validated call");
+        if let Some(crate::runtime_operand::RuntimeOperand::UnknownWidth(reason)) = operand_index
+            .map(|index| {
+                crate::runtime_operand::operand_at(&self.operand_width, &procedure, row, index)
+            })
+        {
+            self.binding_omission_procedures
+                .insert(procedure.semantics().locator().clone());
+            self.binding_omissions.push(BindingOmission {
+                message: format!(
+                    "{}:{}..{} has unknown runtime argument width",
+                    selection.file, selection.span.start, selection.span.end
+                ),
+                width_reason: Some(reason),
+            });
+            return Ok(None);
+        }
         let invocation_mode = procedure
             .semantics()
             .call_site(call.id())
@@ -7182,11 +7624,18 @@ impl<'a> TypestatePolicyCompiler<'a> {
             self.binding_omissions.push(format!(
                 "{}:{}..{} requests target completion from a detached call, whose completion is not observable in the caller",
                 selection.file, selection.span.start, selection.span.end
-            ));
+            ).into());
             return Ok(None);
         }
-        let (value, observation_point, role) =
-            select_value(&procedure, &call, &selection.span, effective_binding, phase)?;
+        let (value, observation_point, role) = select_value(
+            &self.operand_width,
+            &procedure,
+            &call,
+            &selection.span,
+            effective_binding,
+            phase,
+            operand_index,
+        )?;
         let selected_port = match effective_binding {
             SelectorBinding::Receiver => Some(TypestateEventPort::Receiver),
             SelectorBinding::ArgumentIndex(ordinal) => {
@@ -7229,17 +7678,16 @@ impl<'a> TypestatePolicyCompiler<'a> {
             Some(
                 self.selectors
                     .continue_semantic(|request| {
-                        let value =
-                            brokk_bifrost_flow::typestate::ordered::selected_receiver_event_object(
-                                &discovery,
-                                &procedure,
-                                &call,
-                                at_point.context(),
-                                protocol_observation_phase(
-                                    phase.expect("receiver continuation requires a return phase"),
-                                ),
-                                request,
-                            )?;
+                        let value = flow_engine().typestate_receiver_event_object(
+                            &discovery,
+                            &procedure,
+                            &call,
+                            at_point.context(),
+                            protocol_observation_phase(
+                                phase.expect("receiver continuation requires a return phase"),
+                            ),
+                            request,
+                        )?;
                         Ok(SemanticOutcome::Complete {
                             value,
                             work: SemanticWork::default(),
@@ -7341,7 +7789,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
                     self.binding_omissions.push(format!(
                             "{}:{}..{} reviewed fresh-allocation result does not have Proven+Complete evidence for one exact call-result identity",
                             selection.file, selection.span.start, selection.span.end
-                        ));
+                        ).into());
                 }
                 continuation
                     .finish_scalar((), "heap analysis")
@@ -7412,6 +7860,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
             }
         }
         let mut resolved = ResolvedSelection {
+            call_binding: selection.call_binding.clone(),
             procedure,
             selected_operand: selected_port
                 .map(|port| TypestateSelectedOperand::new(call.clone(), port)),
@@ -7432,6 +7881,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
             modeled_member_id: selection.modeled_member_id.clone(),
             modeled_target_origin: selection.modeled_target_origin,
             fresh_result_identity,
+            row_selector_doubt,
             retained_incomplete_result_contract_query: selection
                 .retained_incomplete_result_contract_query,
         };
@@ -7481,6 +7931,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
     fn resolve_matched_selection(
         &mut self,
         selection: SelectedSite,
+        row_selector_doubt: bool,
     ) -> Result<ResolvedSelection, TypestatePolicyCompileError> {
         let oracle = self.selectors.workspace().semantic_oracle_provider();
         let continuation = self
@@ -7537,6 +7988,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
             })
             .collect();
         let mut resolved = ResolvedSelection {
+            call_binding: selection.call_binding.clone(),
             procedure: observation.query().point().procedure().clone(),
             call: None,
             selected_operand: None,
@@ -7556,6 +8008,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
             modeled_member_id: selection.modeled_member_id,
             modeled_target_origin: selection.modeled_target_origin,
             fresh_result_identity: false,
+            row_selector_doubt,
             retained_incomplete_result_contract_query: selection
                 .retained_incomplete_result_contract_query,
         };
@@ -7806,7 +8259,8 @@ impl<'a> TypestatePolicyCompiler<'a> {
         root: &ProcedureHandle,
     ) -> Result<Vec<(TypestateObjectKey, ProgramPointHandle)>, TypestatePolicyCompileError> {
         let mut exact_transfers = Vec::new();
-        for transfer in brokk_bifrost_flow::detached_task::detached_task_transfers(root.semantics())
+        for transfer in
+            brokk_bifrost_flow_api::detached_task::detached_task_transfers(root.semantics())
         {
             let value = root
                 .value_handle(transfer.value)
@@ -8925,6 +9379,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
                                 semantic_effect: release.semantic_effect.clone(),
                                 condition: None,
                                 alias_derived: false,
+                                row_selector_doubt: false,
                                 selected_operand: None,
                             });
                         }
@@ -8990,6 +9445,7 @@ impl SelectorBinding {
         if matches!(
             binding,
             PolicyEndpointBinding::ReturnValue { path: Some(_) }
+                | PolicyEndpointBinding::FieldOf { .. }
         ) {
             return Err(TypestatePolicyCompileError::UnsupportedBinding(
                 "projected return-value endpoints are not supported by typestate".to_owned(),
@@ -9002,12 +9458,16 @@ impl SelectorBinding {
             PolicyEndpointBinding::ResultIndex { index } => Self::ResultIndex(*index),
             PolicyEndpointBinding::ArgumentIndex { index } => Self::ArgumentIndex(*index),
             PolicyEndpointBinding::ArgumentName { name } => Self::ArgumentName(name.clone()),
+            PolicyEndpointBinding::FieldOf { .. } => {
+                unreachable!("field endpoints are rejected by typestate")
+            }
         })
     }
 }
 
 #[derive(Clone)]
 struct SelectedSite {
+    call_binding: Option<super::selector_compiler::PolicySelectedCallBinding>,
     file: ProjectFile,
     span: ByteRange<usize>,
     /// The selected call's whole span when the row binds an argument of it,
@@ -9078,28 +9538,58 @@ fn authored_argument_condition(
 }
 
 fn evaluate_argument_condition(
+    width: &crate::runtime_operand::OperandWidthIndex,
     call: Option<&CallSiteHandle>,
+    selected_binding: Option<&super::selector_compiler::PolicySelectedCallBinding>,
     condition: TypestateArgumentCondition,
-) -> Option<bool> {
-    let call = call?;
+) -> Result<(Option<u32>, Option<bool>), crate::runtime_operand::UnknownWidthReason> {
+    let Some(call) = call else {
+        return Ok((None, None));
+    };
     let semantics = call.procedure().semantics();
-    let call_row = semantics.call_site(call.id())?;
-    let argument = call_row.arguments.get(condition.index as usize)?;
-    match direct_scalar_source(call.procedure(), argument.value) {
-        Some(DirectScalarSource::Boolean(value)) => Some(value == condition.equals),
-        Some(DirectScalarSource::Port(_))
-        | Some(DirectScalarSource::UnsignedInteger(_))
-        | Some(DirectScalarSource::ConstantString(_))
-        | Some(DirectScalarSource::IntegerOffset { .. })
-        | None => None,
-    }
+    let Some(call_row) = semantics.call_site(call.id()) else {
+        return Ok((None, None));
+    };
+    let Some(index) = crate::runtime_operand::secondary_operand_index(
+        call,
+        selected_binding,
+        condition.index as usize,
+    ) else {
+        return Ok((None, None));
+    };
+    let (written_index, argument) =
+        match crate::runtime_operand::operand_at(width, call.procedure(), call_row, index) {
+            crate::runtime_operand::RuntimeOperand::Bound {
+                written_index,
+                argument,
+            } => (written_index, argument),
+            crate::runtime_operand::RuntimeOperand::Absent => return Ok((None, None)),
+            crate::runtime_operand::RuntimeOperand::UnknownWidth(reason) => return Err(reason),
+        };
+    Ok((
+        Some(written_index.try_into().expect("argument index fits u32")),
+        match flow_engine().direct_scalar_source(call.procedure(), argument.value) {
+            Some(DirectScalarSource::Boolean(value)) => Some(value == condition.equals),
+            Some(DirectScalarSource::Port(_))
+            | Some(DirectScalarSource::UnsignedInteger(_))
+            | Some(DirectScalarSource::ConstantString(_))
+            | Some(DirectScalarSource::IntegerOffset { .. })
+            | None => None,
+        },
+    ))
 }
 
-fn condition_incomplete_quality(quality: TypestateBindingQuality) -> TypestateBindingQuality {
-    const REASON: &str = "typestate event argument Boolean value is unknown";
+fn condition_incomplete_quality(
+    quality: TypestateBindingQuality,
+    width_reason: Option<crate::runtime_operand::UnknownWidthReason>,
+) -> TypestateBindingQuality {
+    let reason = match width_reason {
+        Some(reason) => format!("typestate event argument width is unknown: {reason:?}"),
+        None => "typestate event argument Boolean value is unknown".to_owned(),
+    };
     TypestateBindingQuality::new(
         quality.proof().clone(),
-        EvidenceCompleteness::Partial(REASON.into()),
+        EvidenceCompleteness::Partial(reason.into()),
         quality.multiplicity(),
     )
 }
@@ -9181,6 +9671,7 @@ struct PendingEventBinding {
     semantic_effect: Option<Arc<str>>,
     condition: Option<TypestateEventCondition>,
     alias_derived: bool,
+    row_selector_doubt: bool,
     selected_operand: Option<TypestateSelectedOperand>,
 }
 
@@ -9378,15 +9869,21 @@ impl<'a> TypestatePolicyCompiler<'a> {
         // A constructor summary targets the construction expression, not a
         // receiver (the summary foundry's convention), and a constructor is
         // never inherited, so it needs no override coverage.
-        let has_receiver =
-            !member.record.is_static && member.record.member_kind != MemberKind::Constructor;
-        let matched = active.procedure_summaries_for_member(ProcedureSummaryMemberKey::new(
-            language,
-            &owner.record.name,
-            &member.record.name,
-            has_receiver,
-            parameter_count,
-        ));
+        let has_receiver = member.record.member_kind != MemberKind::Constructor
+            && (language == "ruby" || !member.record.is_static);
+        let matched = brokk_bifrost_analysis::analyzer::semantic_model::procedure_summaries_with_workspace_domain(
+            self.selectors.workspace().analyzer(),
+            active,
+            Some(self.selectors.cancellation()),
+            ProcedureSummaryMemberKey::new(
+                language,
+                &owner.record.name,
+                &member.record.name,
+                has_receiver,
+                parameter_count,
+            )
+            .with_ruby_member_domain((language == "ruby").then_some(member.record.is_static)),
+        );
         if matched.disposition != SemanticModelMatchDisposition::Unique {
             return None;
         }
@@ -9974,13 +10471,12 @@ fn reduce_event_bindings(
                 .iter()
                 .filter(|(_, candidate)| {
                     candidate.condition.is_none_or(|condition| {
-                        evaluate_argument_condition(
-                            candidate.site.call_site_handle(),
-                            TypestateArgumentCondition {
-                                index: condition.argument_index(),
-                                equals: condition.expected(),
-                            },
-                        ) != Some(false)
+                        condition.argument_index().is_none_or(|index| {
+                            let call = candidate.site.call_site_handle().expect("resolved condition has a call");
+                            let row = call.procedure().semantics().call_site(call.id()).expect("validated call");
+                            let argument = row.arguments.get(index as usize).expect("resolved condition has an argument");
+                            !matches!(flow_engine().direct_scalar_source(call.procedure(), argument.value), Some(DirectScalarSource::Boolean(value)) if value != condition.expected())
+                        })
                     })
                 })
                 .map(|(key, _)| key.clone())
@@ -10167,7 +10663,7 @@ fn may_alias_quality(multiplicity: TypestateBindingMultiplicity) -> TypestateBin
 }
 
 type SelectedTypestateTransfer = (
-    Option<brokk_bifrost_flow::typestate::ordered::TypestateTransferSource>,
+    Option<brokk_bifrost_flow_api::typestate::production::TypestateTransferSource>,
     ResolvedSelection,
     (ProjectFile, ByteRange<usize>),
 );
@@ -10182,7 +10678,7 @@ fn discover_transfer_subjects(
     roots: &mut Vec<ProcedureHandle>,
     subject_indexes: &mut HashMap<TypestateSubjectKey, usize>,
 ) -> (
-    Vec<brokk_bifrost_flow::typestate::TypestateStateTransferSpec>,
+    Vec<brokk_bifrost_flow_api::typestate::binding::TypestateStateTransferSpec>,
     Vec<String>,
 ) {
     let result_bound = pending_transfers
@@ -10214,7 +10710,7 @@ fn discover_transfer_subjects(
         final_omissions.clear();
         for (index, (source, resolved, selected_site)) in pending_transfers.iter().enumerate() {
             let call = resolved.call.as_ref().expect("selected transfer call");
-            use brokk_bifrost_flow::typestate::ordered::TypestateTransferSource;
+            use brokk_bifrost_flow_api::typestate::production::TypestateTransferSource;
             let tracked = match source {
                 Some(TypestateTransferSource::Certified(object)) => subjects
                     .iter()
@@ -10281,7 +10777,7 @@ fn discover_transfer_subjects(
                         });
                     }
                     state_transfers.push(
-                        brokk_bifrost_flow::typestate::TypestateStateTransferSpec {
+                        brokk_bifrost_flow_api::typestate::binding::TypestateStateTransferSpec {
                             call: call.clone(),
                             source: (!tracked.is_empty()).then(|| template.key.clone()),
                             result: key,
@@ -10289,6 +10785,8 @@ fn discover_transfer_subjects(
                     );
                 }
             }
+            // An excluded identity can still alias a retained subject via a
+            // parameter or return. Suppression needs acquisition-site evidence.
             if tracked.is_empty() {
                 final_omissions.push(format!(
                     "uncertified or untracked typestate transfer source at {} {:?}",
@@ -10314,6 +10812,7 @@ fn discover_transfer_subjects(
 }
 
 struct ResolvedSelection {
+    call_binding: Option<super::selector_compiler::PolicySelectedCallBinding>,
     procedure: ProcedureHandle,
     call: Option<CallSiteHandle>,
     selected_operand: Option<TypestateSelectedOperand>,
@@ -10340,6 +10839,9 @@ struct ResolvedSelection {
     modeled_member_id: Option<String>,
     modeled_target_origin: Option<&'static str>,
     fresh_result_identity: bool,
+    /// The event row's own selector proof or completeness is not definitive,
+    /// before this selection was combined with a subject or object quality.
+    row_selector_doubt: bool,
     retained_incomplete_result_contract_query: bool,
 }
 
@@ -10385,7 +10887,7 @@ fn snapshot_object_quality(
         _ => return None,
     };
     if named.procedure() != procedure
-        || !direct_snapshot_of(procedure, observation.value().id(), named.id())
+        || !flow_engine().direct_snapshot_of(procedure, observation.value().id(), named.id())
     {
         return None;
     }
@@ -10532,11 +11034,13 @@ fn select_calls(
 }
 
 fn select_value(
+    width: &crate::runtime_operand::OperandWidthIndex,
     procedure: &ProcedureHandle,
     call_handle: &CallSiteHandle,
     selected_span: &ByteRange<usize>,
     binding: &SelectorBinding,
     phase: Option<EndpointObservationPhase>,
+    operand_index: Option<crate::runtime_operand::OperandIndex>,
 ) -> Result<(ValueHandle, ProgramPointHandle, TypestateObjectRole), TypestatePolicyCompileError> {
     let call = procedure
         .semantics()
@@ -10594,21 +11098,25 @@ fn select_value(
             })?,
             TypestateObjectRole::NormalReturn,
         ),
-        SelectorBinding::ArgumentIndex(index) => (
-            call.arguments
-                .get(usize::try_from(*index).map_err(|_| {
-                    TypestatePolicyCompileError::UnsupportedBinding(
-                        "argument index does not fit this platform".to_owned(),
-                    )
-                })?)
-                .ok_or_else(|| {
-                    TypestatePolicyCompileError::SemanticUnavailable(format!(
+        SelectorBinding::ArgumentIndex(index) => {
+            let argument = match crate::runtime_operand::operand_at(
+                width,
+                procedure,
+                call,
+                operand_index.expect("argument has operand provenance"),
+            ) {
+                crate::runtime_operand::RuntimeOperand::Bound { argument, .. } => argument,
+                crate::runtime_operand::RuntimeOperand::Absent => {
+                    return Err(TypestatePolicyCompileError::SemanticUnavailable(format!(
                         "selected call has no argument at index {index}"
-                    ))
-                })?
-                .value,
-            TypestateObjectRole::Argument,
-        ),
+                    )));
+                }
+                crate::runtime_operand::RuntimeOperand::UnknownWidth(_) => {
+                    unreachable!("unknown width refused before selection")
+                }
+            };
+            (argument.value, TypestateObjectRole::Argument)
+        }
         SelectorBinding::ArgumentName(_) => unreachable!("formal-name bindings resolve first"),
     };
     let point_id = match phase {
@@ -10839,7 +11347,7 @@ pub(crate) fn compile_protocol(
                 unknown_call: ProtocolUncertaintyBehavior::PreserveUncertainty,
                 external_call: ProtocolUncertaintyBehavior::PreserveUncertainty,
                 escape: ProtocolUncertaintyBehavior::PreserveUncertainty,
-                incomplete_analysis: ProtocolUncertaintyBehavior::PreserveUncertainty,
+                incomplete_analysis: ProtocolUncertaintyBehavior::ConservativeFindingReducing,
             }
             .with_unmodeled_call_behavior(spec.call_modeling.unmodeled),
         },
@@ -11013,7 +11521,112 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
-    #[hardwon("#12769: active fallback omitted a class introduced in its root by a later transfer")]
+    #[hardwon("#14946: direct scoped typestate evaluation must not publish whole-workspace units")]
+    fn scoped_direct_evaluation_ignores_incremental_context() {
+        use crate::evaluator::DefaultPolicyEvaluator;
+        use crate::units::{
+            InMemoryPolicyUnitStore, IncrementalBaseState, PolicyUnitStore, UnitSnapshots,
+            WorkspaceUnitInputs, workspace_snapshot,
+        };
+        let source = crate::test_support::typestate_policy_source("test.scope-units", "Scope units")
+            .replace("(rql (name \"resource\"))", "(rql (language rust (call :callee (name \"open_res\"))))")
+            .replace("(transition :from open :on finish :to closed)]", "(transition :from open :on finish :to closed) (transition :from closed :on finish :to violated)]");
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/main.rs",
+                "fn open_res() -> i32 { 1 }\nfn run() { let _r = open_res(); }\n",
+            )
+            .file("excluded/other.rs", "fn other() {}\n")
+            .file("policy.rqlp", &source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let catalogs = Arc::new(crate::catalog::TaintCatalogRegistry::new_without_workspace(
+            Default::default(),
+        ));
+        let mut registry = PolicyRegistry::new_for_workspace(
+            project.root().to_path_buf(),
+            catalogs,
+            Default::default(),
+        )
+        .unwrap();
+        let policy = registry
+            .load_policy_path_with_analyzer(
+                std::path::Path::new("policy.rqlp"),
+                workspace.analyzer(),
+            )
+            .unwrap();
+        let store = Mutex::new(InMemoryPolicyUnitStore::new());
+        let store: &Mutex<dyn PolicyUnitStore> = &store;
+        let changed =
+            brokk_bifrost_analysis::analyzer::ChangedFacts::between(&workspace, &workspace);
+        let snapshot = workspace_snapshot(&workspace).unwrap();
+        let incremental = PolicyIncrementalContext::new(
+            store,
+            &workspace,
+            &changed,
+            WorkspaceUnitInputs::of(&workspace, None, None),
+            IncrementalBaseState::Evaluated,
+            UnitSnapshots::of(snapshot),
+        );
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let context = PolicyEvaluationContext {
+            acceptance_hint: None,
+            analyzer: workspace.analyzer(),
+            workspace: Some(&workspace),
+            flow_state: &flow,
+            root_memo: None,
+            cancellation: None,
+            cvss_overlays: &[],
+            organizational_risk: &[],
+            incremental: Some(&incremental),
+            identifier_typos: None,
+        };
+        let files = workspace.analyzer().analyzed_files();
+        let seeds = vec![project.file("src/main.rs")];
+        assert!(files.contains(&project.file("excluded/other.rs")));
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let adapter = ProductionTypestatePolicyEvaluator::default();
+        let run = DefaultPolicyEvaluator::new()
+            .with_typestate(&adapter)
+            .evaluate_in_scope(
+                policy,
+                &context,
+                &mut PolicyBudget::default(),
+                CodeQueryExecutionScope::for_seed_files(&seeds, &files),
+            )
+            .unwrap();
+        assert!(
+            matches!(run.completion(), PolicyRunCompletion::Complete),
+            "{run:#?}"
+        );
+        assert!(
+            run.subjects()
+                .is_some_and(|subjects| !subjects.entries.is_empty()),
+            "{run:#?}"
+        );
+        assert!(!incremental.has_run(&policy.definition().metadata.id));
+    }
+
+    #[test]
+    #[hardwon("#19107: binding-plan capacity limit was reported as an invalid execution plan")]
+    fn malformed_binding_plan_remains_failed() {
+        let failure = compile_failure(TypestatePolicyCompileFailure {
+            error: TypestatePolicyCompileError::BindingPlan(
+                brokk_bifrost_flow_api::typestate::binding::TypestateBindingPlanError::DuplicateSubject,
+            ),
+            work: PolicyWorkReport::default(),
+        });
+        assert!(matches!(
+            failure,
+            TypestateCompilationFailure::Failed {
+                reason: PolicyFailureReason::InvalidExecutionPlan,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    #[hardwon("#12769+#14946: preserve late classes and scoped transfer omissions")]
     fn active_fallback_tracks_late_root_classes() {
         use crate::definition::{PolicyId, TaintEntryId};
         use brokk_bifrost_analysis::analyzer::semantic::{
@@ -11030,6 +11643,7 @@ mod tests {
         // test: one source already has the certified identity rooted elsewhere.
         let project = InlineTestProject::with_language(Language::TypeScript)
             .file("main.ts", "function root(a: object, shared: object) { const x = untracked(a); const y = copied(shared); used(x); }\nfunction elsewhere(b: object) { const shared = exposed(b); }\n")
+            .file("excluded.ts", "function excluded(a: object) { const x = copied(a); }\n")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
         let artifact = workspace
@@ -11099,6 +11713,7 @@ mod tests {
             (
                 Some(source),
                 ResolvedSelection {
+                    call_binding: None,
                     procedure: call.procedure().clone(),
                     call: Some(call.clone()),
                     selected_operand: None,
@@ -11128,6 +11743,7 @@ mod tests {
                     modeled_member_id: None,
                     modeled_target_origin: None,
                     fresh_result_identity: false,
+                    row_selector_doubt: false,
                     retained_incomplete_result_contract_query: false,
                 },
                 (
@@ -11159,6 +11775,78 @@ mod tests {
                 escape_starts: Vec::new(),
             }
         };
+        // Discovery takes no scope: even a certified identity in an excluded
+        // file can alias the retained subject through an argument or return.
+        let excluded_file = project.file("excluded.ts");
+        let retained_file = project.file("main.ts");
+        let excluded_artifact = workspace
+            .materialize_program_semantics(
+                &excluded_file,
+                &mut SemanticRequest::new(
+                    &mut SemanticBudget::default(),
+                    &CancellationToken::default(),
+                ),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let excluded_row = excluded_artifact
+            .procedures()
+            .iter()
+            .find(|p| {
+                p.locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some("excluded")
+            })
+            .unwrap();
+        let excluded_proc = excluded_artifact
+            .procedure_handle(excluded_row.id())
+            .unwrap();
+        let excluded_call = excluded_proc
+            .call_site_handle(excluded_proc.semantics().call_sites()[0].id)
+            .unwrap();
+        let excluded_object = object_at_result(&excluded_call);
+        assert_ne!(excluded_file, retained_file);
+        let check_omissions = |source| {
+            let pending = vec![selected(source, &unknown, &x)];
+            let mut subjects = vec![initial_subject("a", &elsewhere)];
+            let mut specs = subjects
+                .iter()
+                .map(|s| {
+                    BoundTypestateSubjectSpec::new(
+                        s.key.class().clone(),
+                        s.object.clone(),
+                        TypestateBindingQuality::proven_unique(),
+                    )
+                })
+                .collect();
+            let mut roots = subjects.iter().map(|s| s.root.clone()).collect();
+            let mut indexes = subjects
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.key.clone(), i))
+                .collect();
+            discover_transfer_subjects(
+                &pending,
+                &mut subjects,
+                &mut specs,
+                &mut roots,
+                &mut indexes,
+            )
+            .1
+            .len()
+        };
+        use brokk_bifrost_flow_api::typestate::production::TypestateTransferSource as Source;
+        assert_eq!(
+            check_omissions(Source::Certified(Box::new(excluded_object))),
+            1
+        );
+        assert_eq!(check_omissions(Source::Certified(Box::new(x.clone()))), 1);
+        assert_eq!(check_omissions(Source::Uncertified), 1);
         let protocol = ProtocolSpec::from_json(br#"{
             "schema_version":1,"states":["insecure","violated"],"initial_state":"insecure",
             "accepting_states":["insecure"],"error_states":["violated"],
@@ -11413,6 +12101,48 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#18519: review found cause origins depended on the typestate attribution path")]
+    fn typestate_gap_origin_is_independent_of_attribution_allowance() {
+        let gaps = [TypestateGap::ExecutionBudgetExhausted];
+        let root_gaps = HashMap::new();
+        let scratch =
+            AttributionScratch::new(&gaps, &root_gaps, &[], CompilerOmissionCensus::default(), 8);
+        let execution = SemanticExecutionBudget::for_fixpoint(scratch.traversal_steps);
+        assert!(!scratch.admit(scratch.bytes - 1, &execution, None));
+        assert!(scratch.admit(scratch.bytes, &execution, None));
+        let omissions = ["unprojected binding".to_owned()];
+        let expanded = [
+            gaps[0].clone(),
+            TypestateGap::BindingOmitted {
+                omission: omissions[0].clone(),
+            },
+        ];
+        let fitted = scoped_gap_diagnostics(&expanded, &root_gaps, &[], &[], &[], 8).unwrap();
+        let refused =
+            attribution_refusal_diagnostics(&gaps, &[], &[omissions[0].clone().into()], 8, 0);
+        let gap_origins = |causes: &brokk_bifrost_policy_api::PolicyDiagnosticCauses,
+                           code: &str| {
+            let entries = serde_json::to_value(causes).unwrap();
+            let entry = entries
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["code"] == code)
+                .unwrap();
+            serde_json::to_vec(&entry["origins"]).unwrap()
+        };
+        for code in [
+            "execution_budget_exhausted",
+            "semantic_capability_unsupported",
+        ] {
+            assert_eq!(
+                gap_origins(fitted.causes.causes(), code),
+                gap_origins(refused.causes(), code)
+            );
+        }
+    }
+
+    #[test]
     #[hardwon("#11321: retained attribution-refusal gaps were falsely counted as omitted warnings")]
     fn attribution_refusal_omitted_severity_tracks_actual_losses() {
         let retained = [TypestateGap::ExecutionBudgetExhausted];
@@ -11432,7 +12162,7 @@ mod tests {
             attribution_refusal_diagnostics(
                 &retained,
                 &[],
-                &["unprojected compiler omission".to_owned()],
+                &["unprojected compiler omission".to_owned().into()],
                 8,
                 1024 * 1024,
             ),
@@ -11465,13 +12195,15 @@ mod tests {
                 CandidateReason::Disagreement { file, span: 6..9 },
             ],
         }];
-        let bindings = ["an omitted binding with retained detail; ".repeat(128)];
+        let bindings = [BindingOmission::from(
+            "an omitted binding with retained detail; ".repeat(128),
+        )];
         let (text_bytes, formatting_bytes) = undecided[0].omission_text_census();
         assert_eq!(text_bytes, undecided[0].to_string().len());
         assert!(formatting_bytes > 0);
         let compiler = CompilerOmissionCensus::new(&undecided, &bindings);
         assert_eq!(compiler.rows, 2);
-        assert!(compiler.bytes >= text_bytes + formatting_bytes + bindings[0].len());
+        assert!(compiler.bytes >= text_bytes + formatting_bytes + bindings[0].message.len());
         let root_gaps = [TypestateGap::CompositionAdmissionIncomplete];
         for gaps in [&[][..], root_gaps.as_slice()] {
             let scratch = AttributionScratch::new(gaps, &HashMap::new(), &[], compiler, 8);
@@ -11631,8 +12363,7 @@ mod tests {
             SemanticModelActivationEvidence, SemanticModelActivationRequest,
             SemanticModelControlAction, SemanticModelControlScope, SemanticModelPackSelector,
             SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome, SemanticPackCatalog,
-            SessionPackSource, SessionPackSourceKind, SourceFormat, acquire_active_semantic_models,
-            compile_source,
+            SessionPackSource, SessionPackSourceKind, SourceFormat, compile_source,
         };
         use serde_json::{Value, json};
 
@@ -11796,6 +12527,7 @@ mod tests {
             approximate_standard_libraries: Vec::new(),
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "go".into(),
                 ecosystem: "go-stdlib".into(),
                 package: None,
@@ -11823,19 +12555,20 @@ mod tests {
             .collect(),
             limits: SemanticModelRuntimeLimits::default(),
         };
-        let activation = acquire_active_semantic_models(
+        let (activation, activation_read) = brokk_bifrost_analysis::analyzer::semantic_model::acquire_active_semantic_models_with_read(
             workspace.analyzer(),
             &catalog,
             None,
             &request,
             &CancellationToken::default(),
         );
-        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = activation else {
+        let activation_read = SemanticModelInput::Activation(activation_read);
+        let SemanticModelRuntimeOutcome::Ready { .. } = activation else {
             panic!("{case:?}: activation failed: {activation:#?}");
         };
-        let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _scope = AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            Some(Arc::clone(&snapshot)),
+            activation_read.clone(),
         );
         let catalogs = Arc::new(TaintCatalogRegistry::new_without_workspace(
             CatalogRegistryLimits::default(),
@@ -11858,7 +12591,7 @@ mod tests {
             budget.query_limits(),
             budget.max_selector_results(),
             &cancellation,
-            Some(snapshot),
+            activation_read,
         )
         .compile_with_units(loaded, spec)
         .0
@@ -12077,6 +12810,7 @@ mod tests {
             .expect("fixture policy resolves typestate authoring");
         let cancellation = CancellationToken::default();
         let budget = PolicyBudget::default();
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let compile = |units: Option<&PolicyIncrementalContext<'_>>| {
             let compiler = TypestatePolicyCompiler::new(
                 &workspace,
@@ -12084,7 +12818,10 @@ mod tests {
                 budget.query_limits(),
                 budget.max_selector_results(),
                 &cancellation,
-                None,
+                SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                    None,
+                    SemanticModelOverlayStatus::NoModels,
+                )),
             );
             let (compiled, outcome) = match units {
                 Some(incremental) => compiler
@@ -12279,6 +13016,7 @@ mod tests {
                 semantic_effect: (index != 3).then(|| Arc::from("test.release")),
                 condition: None,
                 alias_derived: index == 1,
+                row_selector_doubt: false,
                 selected_operand: None,
             })
             .collect::<Vec<_>>();
@@ -12474,7 +13212,7 @@ mod tests {
                 &budget,
                 &compiled,
                 &summaries,
-                None,
+                SemanticModelInput::ModelFree,
                 None,
             ) else {
                 panic!("{phase}: marked policy evaluation must return a report");
@@ -12623,7 +13361,10 @@ mod tests {
             budget.query_limits(),
             budget.max_selector_results(),
             &cancellation,
-            None,
+            SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                None,
+                SemanticModelOverlayStatus::NoModels,
+            )),
         )
         .with_units(policy, &incremental, &budget)
         .compile_with_units(policy, spec);
@@ -12878,7 +13619,10 @@ func AmbiguousNearMiss(flag bool) {
             budget.query_limits(),
             budget.max_selector_results(),
             &cancellation,
-            None,
+            SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                None,
+                SemanticModelOverlayStatus::NoModels,
+            )),
         )
         .compile_with_units(policy, spec)
         .0
@@ -13022,7 +13766,10 @@ func MissingClose() {
             budget.query_limits(),
             budget.max_selector_results(),
             &cancellation,
-            None,
+            SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                None,
+                SemanticModelOverlayStatus::NoModels,
+            )),
         )
         .compile_with_units(policy, spec)
         .0
@@ -13051,7 +13798,9 @@ func MissingClose() {
             budget: &budget,
             compiled: &compiled,
             summaries: &summaries,
-            active_semantic_model_snapshot: None,
+            semantic_model_input: SemanticModelInput::Activation(
+                SemanticModelActivationRead::for_test(None, SemanticModelOverlayStatus::NoModels),
+            ),
             limits: budget.query_limits().typestate,
         };
         let mut state = RootPassState::new(&inputs);
@@ -13085,7 +13834,7 @@ func MissingClose() {
                     &workspace,
                 ),
             ),
-            None,
+            SemanticModelInput::ModelFree,
             None,
         ) {
             RootsPass::Failed(failure) => failure,
@@ -13368,5 +14117,308 @@ func MissingClose() {
             kind: ProcedurePortKind::Parameter { ordinal: 3 },
         };
         assert_ne!(first, different_ordinal);
+    }
+
+    /// A compile with no subject skips event and terminal resolution (#16160),
+    /// but an undecided subject candidate is not "no subject": it keeps the
+    /// event work, because the run's completeness is not decided yet.
+    #[test]
+    fn only_a_decided_empty_subject_discovery_skips_event_resolution() {
+        const POLICY_PATH: &str = "policies/lifecycle.rqlp";
+        const POLICY: &str = r#"(policy
+  :schema-version 1
+  :id "test.undecided-subject-lifecycle"
+  :name "Undecided-subject lifecycle"
+  :message "Handle can leave its analysis root without being closed"
+  :severity error
+  :analysis
+    (analysis
+      :type typestate
+      :mode may
+      :call-modeling (call-modeling :unmodeled paranoid)
+      :subjects
+        (subject-set
+          :entries [
+            (subject
+              :id java-handle
+              :selector
+                (rql
+                  :schema-version 1
+                  (resolved-call :resolves-to "test.Api.open" :proof declared
+                    (language java
+                      (call-bindings
+                        (call-shape (call :callee (name "open")))))))
+              :subject return-value)])
+      :uncertainty (uncertainty :escape inconclusive)
+      :automaton
+        (automaton
+          :states [open closed violated]
+          :initial open
+          :accepting-states [closed]
+          :error-states [violated]
+          :events [
+            (event
+              :id close-receiver
+              :calls
+                (calls
+                  :selector (rql :schema-version 1 (language java (call :callee (name "close"))))
+                  :subject receiver
+                  :phase after-normal-return))]
+          :transitions [
+            (transition :from open :on close-receiver :to closed)
+            (transition :from closed :on close-receiver :to violated)]
+          :terminal-expectations [
+            (terminal-expectation
+              :id "normal-exit-closed"
+              :on (normal-procedure-exit :scope analysis-root)
+              :expected-states [closed])])))"#;
+        // Compile with and without a candidate file; return the undecided-site
+        // count and the selector scans.
+        // `String.open` names a declared type whose callable inventory the test
+        // pack leaves incomplete, so the subject selector cannot decide it.
+        let scans = |subject_file: Option<&str>| {
+            let mut project = InlineTestProject::with_language(Language::Java).file(
+                "Probe.java",
+                "class Probe { void shutdown(java.io.Closeable handle) throws Exception { handle.close(); } }",
+            );
+            if let Some(source) = subject_file {
+                project = project.file("Candidate.java", source);
+            }
+            let project = project.file(POLICY_PATH, POLICY).build();
+            let workspace =
+                crate::selector_compiler::tests::candidate_isolation_workspace(&project);
+            let _request =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+            let catalogs = Arc::new(TaintCatalogRegistry::new_without_workspace(
+                CatalogRegistryLimits::default(),
+            ));
+            let mut registry = PolicyRegistry::new_for_workspace(
+                project.root().to_path_buf(),
+                catalogs,
+                PolicyRegistryLimits::default(),
+            )
+            .expect("absolute inline workspace opens for policy loading");
+            let policy = registry
+                .load_policy_path_with_analyzer(POLICY_PATH, workspace.analyzer())
+                .expect("fixture typestate policy loads");
+            let spec = policy
+                .resolved_typestate()
+                .expect("fixture policy resolves typestate authoring");
+            let cancellation = CancellationToken::default();
+            let budget = PolicyBudget::default();
+            let compiled = TypestatePolicyCompiler::new(
+                &workspace,
+                &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                budget.query_limits(),
+                budget.max_selector_results(),
+                &cancellation,
+                SemanticModelInput::ModelFree,
+            )
+            .compile_with_units(policy, spec)
+            .0
+            .unwrap_or_else(|failure| panic!("fixture policy compiles: {}", failure.error));
+            assert!(compiled.subjects.is_empty());
+            (compiled.undecided_sites.len(), compiled.selector_scans)
+        };
+        // No candidate: the certified subject selector's two scans, and no
+        // scan for the close event (it would be a third scan without the skip).
+        assert_eq!(scans(None), (0, 2));
+        // One undecided candidate: the subject selector's scans, the isolation
+        // scan of that candidate, and the close event's scan. The candidate
+        // keeps the event selection.
+        assert_eq!(
+            scans(Some(
+                "class Candidate { void run() { String.open(1, 2); } }"
+            )),
+            (1, 4)
+        );
+    }
+
+    /// A typestate policy whose subject selector has a content-only gap: the
+    /// `acquire` call has no workspace declaration, so `call-bindings` reports
+    /// unproven dispatch without a truncation, budget stop or lost site.
+    const CONTENT_GAP_POLICY: &str = r#"(policy :schema-version 1 :id "test.typestate-selector-content-gap" :name "Selector content gap"
+ :message "resource leaks" :severity warning
+ :analysis (analysis :type typestate :mode may
+ :call-modeling (call-modeling :unmodeled require-model)
+ :uncertainty (uncertainty :escape inconclusive)
+ :subjects (subject-set :entries [
+  (subject :id resource :subject return-value
+   :selector (rql :schema-version 1
+    (language rust (call-bindings (call-shape (call :callee (name "acquire")))))))])
+ :automaton (automaton :states [open closed violated] :error-states [violated]
+  :initial open :accepting-states [closed]
+ :events [
+  (event :id close :calls (calls
+   :selector (rql :schema-version 1 (language rust (call :callee (name "close"))))
+   :subject receiver :phase after-normal-return))
+  (event :id fail :on (exceptional-procedure-exit :scope analysis-root))]
+ :transitions [
+  (transition :from open :on close :to closed)
+  (transition :from closed :on close :to closed)
+  (transition :from open :on fail :to violated)]
+ :terminal-expectations [])))
+"#;
+
+    const CONTENT_GAP_SOURCE: &str = "fn caller() { let resource = acquire(); close(resource); }\n";
+
+    #[test]
+    #[hardwon("#14395: an operational selector stop must still refuse the typestate run")]
+    fn operational_selector_stop_still_refuses_content_gap_retention() {
+        use crate::selector_compiler::PolicySelectorSession;
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", CONTENT_GAP_SOURCE)
+            .file("policy.rqlp", CONTENT_GAP_POLICY)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let catalogs = Arc::new(TaintCatalogRegistry::new_without_workspace(
+            CatalogRegistryLimits::default(),
+        ));
+        let mut registry = PolicyRegistry::new_for_workspace(
+            project.root().to_path_buf(),
+            catalogs,
+            PolicyRegistryLimits::default(),
+        )
+        .expect("absolute inline workspace opens for policy loading");
+        let policy = registry
+            .load_policy_path("policy.rqlp")
+            .expect("fixture typestate policy loads");
+        let spec = policy
+            .resolved_typestate()
+            .expect("fixture policy resolves typestate authoring");
+        let selector = policy
+            .resolved_selectors()
+            .iter()
+            .find(|selector| selector.path.as_str().contains("/subjects/"))
+            .expect("the policy has a subject selector");
+        let cancellation = CancellationToken::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+
+        // The unshrunk budget retains the content-only gap instead of
+        // refusing, which is the change this test guards.
+        let budget = PolicyBudget::default();
+        let compiled = TypestatePolicyCompiler::new(
+            &workspace,
+            &flow,
+            budget.query_limits(),
+            budget.max_selector_results(),
+            &cancellation,
+            SemanticModelInput::ModelFree,
+        )
+        .compile_with_units(policy, spec)
+        .0
+        .unwrap_or_else(|failure| panic!("content-only gaps are retained: {}", failure.error));
+        assert!(
+            !compiled.selector_content_gaps.is_empty(),
+            "the subject selector's content gap must be attributed"
+        );
+
+        // Shrinking the query's fact budget turns the same gap into an
+        // operational stop, which keeps today's whole-selector refusal.
+        let limits = CodeQueryExecutionLimits {
+            max_fact_nodes: 1,
+            max_pipeline_rows: 1,
+            ..PolicyBudget::default().query_limits()
+        };
+        let budget = PolicyBudget::builder()
+            .with_query_limits(limits)
+            .expect("valid shrunk query limits")
+            .build()
+            .expect("valid shrunk policy budget");
+        let mut session = PolicySelectorSession::new(
+            &workspace,
+            &flow,
+            "typestate",
+            budget.query_limits(),
+            budget.max_selector_results(),
+            &cancellation,
+            CodeQueryExecutionScope::whole_workspace(),
+        )
+        .with_content_gap_retention();
+        let error = match session.select_for_binding(selector, false) {
+            Err(error) => error,
+            Ok(_) => panic!("an operational stop refuses instead of retaining sites"),
+        };
+        assert!(
+            matches!(
+                error,
+                crate::selector_compiler::PolicySelectorSessionError::Incomplete { .. }
+            ),
+            "{error:?}"
+        );
+        assert!(
+            session
+                .take_retained_incomplete_content_gap_selectors()
+                .is_empty(),
+            "an operational stop must not be recorded as a retained content gap"
+        );
+    }
+
+    #[test]
+    #[hardwon("#14395: a cancelled typestate selector still reports Cancelled")]
+    fn cancelled_selector_still_refuses_content_gap_retention() {
+        use crate::selector_compiler::PolicySelectorSession;
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", CONTENT_GAP_SOURCE)
+            .file("policy.rqlp", CONTENT_GAP_POLICY)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let catalogs = Arc::new(TaintCatalogRegistry::new_without_workspace(
+            CatalogRegistryLimits::default(),
+        ));
+        let mut registry = PolicyRegistry::new_for_workspace(
+            project.root().to_path_buf(),
+            catalogs,
+            PolicyRegistryLimits::default(),
+        )
+        .expect("absolute inline workspace opens for policy loading");
+        let policy = registry
+            .load_policy_path("policy.rqlp")
+            .expect("fixture typestate policy loads");
+        let selector = policy
+            .resolved_selectors()
+            .iter()
+            .find(|selector| selector.path.as_str().contains("/subjects/"))
+            .expect("the policy has a subject selector");
+        let budget = PolicyBudget::default();
+        let cancellation = CancellationToken::default();
+        cancellation.cancel();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let mut session = PolicySelectorSession::new(
+            &workspace,
+            &flow,
+            "typestate",
+            budget.query_limits(),
+            budget.max_selector_results(),
+            &cancellation,
+            CodeQueryExecutionScope::whole_workspace(),
+        )
+        .with_content_gap_retention();
+        let error = match session.select_for_binding(selector, false) {
+            Err(error) => error,
+            Ok(_) => panic!("a cancelled selector refuses instead of retaining sites"),
+        };
+        assert!(
+            matches!(
+                error,
+                crate::selector_compiler::PolicySelectorSessionError::Incomplete {
+                    completion: CodeQueryCompletion::Cancelled,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(
+            session
+                .take_retained_incomplete_content_gap_selectors()
+                .is_empty(),
+            "a cancelled selector must not be recorded as a retained content gap"
+        );
     }
 }

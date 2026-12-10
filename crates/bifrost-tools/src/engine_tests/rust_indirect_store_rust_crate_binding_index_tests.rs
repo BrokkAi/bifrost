@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod index_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::binding_relation::EXTRA_COVERING_INDEX;
     use brokk_bifrost_test_macros::hardwon;
 
     // Two route-precedence cases kept inline so this public test carries its own
@@ -75,32 +74,29 @@ mod shared { use crate::private_first::*; use crate::a::*; pub fn probe(_: T) { 
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    fn snapshot(files: &[(&str, &str)], with_index: bool) -> Vec<String> {
+    fn snapshot(files: &[(&str, &str)]) -> Vec<String> {
         use crate::inline_project::InlineTestProject;
         let mut project = InlineTestProject::new();
         for (name, contents) in files {
             project = project.file(*name, *contents);
         }
         let project = project.build();
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                EXTRA_COVERING_INDEX.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        EXTRA_COVERING_INDEX.store(with_index, std::sync::atomic::Ordering::SeqCst);
-        let _reset = Reset;
         let analyzer = project
             .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
-        let conn = analyzer.store().unwrap().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         let mut output = Vec::new();
         for sql in [
-        "SELECT json_array(owner.crate_name,export.module_path,export.namespace,export.name,export.origin,export.visibility,export.restricted_module_path,target.crate_name,export.target_module_path,export.target_name)
-         FROM rust_crate_exports export JOIN rust_crate_topologies owner USING(topology_id)
-         JOIN rust_crate_topologies target ON target.crate_key=export.target_crate_key ORDER BY 1",
-        "SELECT json_array(module_path,binder_scope,namespace,bound_name,target_module_path,target_name) FROM rust_crate_imports ORDER BY 1",
+        "SELECT json_array(context.crate_name,owner.module_path,binding.namespace,binding.name,binding.origin,binding.visibility,binding.restricted_module_path,hex(binding.target_unit_key),binding.target_module_path,binding.target_name)
+         FROM rust_resolution_unit_summary_binding_alternatives binding JOIN rust_resolution_unit_summary_binding_owners owner USING(summary_id,owner_handle)
+         JOIN rust_resolution_unit_summary_contexts context USING(summary_id) JOIN resolution_unit_summary_versions version USING(summary_id)
+         WHERE version.lang='rust' AND version.valid_until IS NULL ORDER BY 1",
+        "SELECT json_array(module_path,binder_scope,namespace,bound_name,target_module_path,target_name) FROM rust_resolution_unit_summary_import_routes JOIN resolution_unit_summary_versions USING(summary_id) WHERE lang='rust' AND valid_until IS NULL ORDER BY 1",
         "SELECT json_array(module_path,route_key,target_module_path,target_name) FROM rust_placement_root_routes ORDER BY 1",
-        "SELECT json_array(gap_kind,subject,json(detail)) FROM rust_crate_gaps ORDER BY 1",
+        "SELECT json_array(gap_kind,subject,json(detail)) FROM rust_resolution_unit_summary_gaps JOIN resolution_unit_summary_versions USING(summary_id) WHERE lang='rust' AND valid_until IS NULL ORDER BY 1",
     ] {
         output.extend(conn.prepare(sql).unwrap().query_map([], |row| row.get::<_,String>(0))
             .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap());
@@ -110,12 +106,12 @@ mod shared { use crate::private_first::*; use crate::a::*; pub fn probe(_: T) { 
 
     #[test]
     #[hardwon("#5780: a covering index changed the kept Rust import/export targets")]
-    fn covering_index_preserves_canonical_bindings_routes_and_evidence() {
+    fn native_derivation_preserves_canonical_bindings_routes_and_evidence() {
         for (case, files) in [
             ("glob-conflict", GLOB_CONFLICT),
             ("mixed-visibility-glob-order", MIXED_VISIBILITY_GLOB_ORDER),
         ] {
-            let expected = snapshot(files, false);
+            let expected = snapshot(files);
             assert!(
                 expected
                     .iter()
@@ -130,7 +126,7 @@ mod shared { use crate::private_first::*; use crate::a::*; pub fn probe(_: T) { 
                     "the fixture must retain mixed-visibility evidence: {expected:?}"
                 );
             }
-            assert_eq!(expected, snapshot(files, true), "{case}");
+            assert_eq!(expected, snapshot(files), "{case}");
         }
     }
 }

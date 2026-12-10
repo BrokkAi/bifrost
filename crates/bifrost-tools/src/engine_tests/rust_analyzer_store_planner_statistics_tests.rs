@@ -3,15 +3,15 @@ mod rust_departing_tests_tests {
     use brokk_bifrost_test_macros::hardwon;
     use rusqlite::Connection;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
     use brokk_bifrost_core::cache_gc::STORE_STATISTICS_ENV;
     use brokk_bifrost_core::cache_gc::planner_statistics_row_count;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
     use std::sync::Arc;
 
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
@@ -71,19 +71,20 @@ WHERE mount.storage_language='rust' AND placement.scope_surface_ordinal IS NOT N
 
     use brokk_bifrost_core::gitblob::test_repo::init_repo;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::rust_tests_test_support::statistics_env_lock;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::rust_tests_test_support::statistics_env_lock;
 
     #[test]
     fn selected_added_edge_target_reader_seeks_in_both_statistics_states() {
         for state in PlannerStatisticsState::BOTH {
-            let store = AnalyzerStore::open_ephemeral().expect("open planner store");
+            let store = ConcreteAnalyzerStore::open_ephemeral().expect("open planner store");
             let conn = store.conn.lock().expect("store mutex");
             prepare_pin_context(&conn);
             state.install(&conn);
-            let plan = brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin(
-                &conn,
-                &pinned("rust_selected_added_edge_target"),
-            );
+            let plan =
+                brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin(
+                    &conn,
+                    &pinned("rust_selected_added_edge_target"),
+                );
             assert!(
                 plan.iter().any(|step| {
                     step.contains("selected_rust_added_edges_target_path (target_path=?)")
@@ -102,12 +103,12 @@ WHERE mount.storage_language='rust' AND placement.scope_surface_ordinal IS NOT N
     )]
     fn rust_module_placement_readers_seek_materialized_selection_rows() {
         use brokk_bifrost_analysis::CancellationToken;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL;
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+        use brokk_bifrost_analysis::inline_project::InlineTestProject;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::{
             SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
             SelectedResolutionOverlayMask,
         };
-        use brokk_bifrost_analysis::inline_project::InlineTestProject;
         use rusqlite::types::Value;
 
         let project = InlineTestProject::new()
@@ -127,10 +128,12 @@ WHERE mount.storage_language='rust' AND placement.scope_surface_ordinal IS NOT N
             .file("provider/src/lib.rs", "pub struct Item; #[macro_export] macro_rules! chosen { () => {} }")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let workspace = {
             let conn = store.conn.lock().unwrap();
-            brokk_bifrost_analysis::analyzer::store::WorkspaceId(
+            brokk_bifrost_store::analyzer::store::WorkspaceId(
                 conn.query_row(
                     "SELECT workspace_id FROM workspace_heads WHERE lang='rust'",
                     [],
@@ -145,11 +148,11 @@ WHERE mount.storage_language='rust' AND placement.scope_surface_ordinal IS NOT N
         // Publication can replace summary rows without moving the workspace
         // revision. Both reader pools must invalidate that identical selection.
         store
-            .execute_selection_publication(|conn| -> brokk_bifrost_analysis::analyzer::store::Result<()> {
-                brokk_bifrost_analysis::analyzer::store::sealed_families::fixture_rows(conn, |conn| {
+            .execute_selection_publication(|conn| -> brokk_bifrost_store::analyzer::store::Result<()> {
+                brokk_bifrost_store::analyzer::store::sealed_families::fixture_rows(conn, |conn| {
                 let tx = conn.transaction()?;
                 tx.execute(
-                    brokk_bifrost_analysis::analyzer::store::unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL,
+                    brokk_bifrost_store::analyzer::store::unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL,
                     ["rust"],
                 )?;
                 tx.execute(
@@ -275,10 +278,10 @@ WHERE mount.storage_language='rust' AND placement.scope_surface_ordinal IS NOT N
                 equal,
                 "selected placements match the original every-mount alignment"
             );
-            let fill = brokk_bifrost_analysis::analyzer::store::rust_selected_units_fill_sql();
+            let fill = brokk_bifrost_store::analyzer::store::rust_selected_units_fill_sql();
             let units_select = fill
                 .split_once(
-                    brokk_bifrost_analysis::analyzer::store::rust_selected_units_insert_marker(),
+                    brokk_bifrost_store::analyzer::store::rust_selected_units_insert_marker(),
                 )
                 .unwrap()
                 .1
@@ -305,7 +308,7 @@ WHERE mount.storage_language='rust' AND placement.scope_surface_ordinal IS NOT N
         // writer after exercising the real read-only selection lifecycle.
         let conn = store.conn.lock().unwrap();
         prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::clear_selected_rust_units_for_test(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::clear_selected_rust_units_for_test(&conn).unwrap();
         conn.execute_batch(
             "DELETE FROM temp.selected_resolution_mounts;
                             DELETE FROM temp.selected_rust_transient_placement_attributes;
@@ -321,7 +324,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
             [workspace.as_str()],
         )
         .unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         conn.execute_batch("INSERT INTO temp.selected_resolution_mounts(
                              mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path)
                            SELECT row_number() OVER (ORDER BY rel_path),blob_id,'rust','rust',rel_path
@@ -330,7 +333,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
             .unwrap();
         let (blob, key): (i64, Vec<u8>) = conn.query_row(
             "SELECT placement_blob,unit_key FROM selected_rust_container_placements WHERE container_path='crate'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::GAP_CANDIDATE_SITES_SCHEMA_SQL).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::GAP_CANDIDATE_SITES_SCHEMA_SQL).unwrap();
         let (topology, summary): (i64, i64) = conn
             .query_row(
                 "SELECT summary_id,summary_id FROM selected_rust_unit_summaries WHERE unit_key=?1",
@@ -423,7 +426,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
                     "rust_scope_closure_mounts",
                     vec![Value::Text(
                         serde_json::to_string(&vec![
-                            brokk_bifrost_analysis::analyzer::store::resolution_lexical::hex_digest(
+                            brokk_bifrost_store::analyzer::store::resolution_lexical::hex_digest(
                                 key.clone().try_into().unwrap(),
                             ),
                         ])
@@ -536,22 +539,21 @@ DELETE FROM temp.selected_resolution_transient_placements;
             }
             let plan = explain_pin(&conn, &pinned("rust_reverse_gap_candidate_sites"));
             assert!(
-                plan.iter()
-                    .any(|row| row.contains("SEARCH host_owner USING ")
-                        && row.contains("selected_rust_unit_summaries_summary (summary_id=?)"))
-                    && plan.iter().any(|row| {
-                        // #11618: the placement view reads persisted placements of
-                        // an unchanged mount, reached through the members of the
-                        // owner summary.
-                        row.starts_with("SEARCH members USING PRIMARY KEY (summary_id=?)")
-                    })
-                    && plan.iter().all(|row| {
-                        !row.starts_with("SCAN p ")
-                            && !row.starts_with("SCAN placement")
-                            && !row.starts_with("SCAN members")
-                            && !row.starts_with("SCAN mount")
-                            && !row.starts_with("SCAN inactive")
-                    }),
+                plan.iter().any(|row| {
+                    row.contains("SEARCH host_owner USING ")
+                        && row.contains("selected_rust_unit_summaries_summary (summary_id=?")
+                }) && plan.iter().any(|row| {
+                    // #11618: the placement view reads persisted placements of
+                    // an unchanged mount, reached through the members of the
+                    // owner summary.
+                    row.starts_with("SEARCH members USING PRIMARY KEY (summary_id=?")
+                }) && plan.iter().all(|row| {
+                    !row.starts_with("SCAN p ")
+                        && !row.starts_with("SCAN placement")
+                        && !row.starts_with("SCAN members")
+                        && !row.starts_with("SCAN mount")
+                        && !row.starts_with("SCAN inactive")
+                }),
                 "{state} reverse target hosts must seek owners and placements by summary: {plan:?}"
             );
         }
@@ -655,7 +657,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
         );
         drop(statistics);
 
-        let store = AnalyzerStore::open_persistent(&db_path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&db_path).unwrap();
         assert!(
             store.conn.repaired_planner_statistics_on_open(),
             "reopening the store must repair what the switch suppressed"
@@ -680,12 +682,12 @@ DELETE FROM temp.selected_resolution_transient_placements;
     )]
     fn selected_placement_unplacing_work_follows_the_changed_edges_not_the_workspace() {
         use brokk_bifrost_analysis::CancellationToken;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL;
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+        use brokk_bifrost_analysis::inline_project::InlineTestProject;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::{
             SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
             SelectedResolutionOverlayMask,
         };
-        use brokk_bifrost_analysis::inline_project::InlineTestProject;
         use rusqlite::StatementStatus;
         use rusqlite::fallible_iterator::FallibleIterator;
 
@@ -745,10 +747,12 @@ DELETE FROM temp.selected_resolution_transient_placements;
             }
             let project = project.build();
             let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-            let store = analyzer.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store().unwrap().as_ref(),
+            );
             let workspace = {
                 let conn = store.conn.lock().unwrap();
-                brokk_bifrost_analysis::analyzer::store::WorkspaceId(
+                brokk_bifrost_store::analyzer::store::WorkspaceId(
                     conn.query_row(
                         "SELECT workspace_id FROM workspace_heads WHERE lang='rust'",
                         [],
@@ -873,8 +877,8 @@ DELETE FROM temp.selected_resolution_transient_placements;
     )]
     fn selected_placements_of_unchanged_and_changed_mounts_match_the_every_mount_alignment() {
         // Members activate every declared feature (#12164), so x stays undeclared.
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL;
         use brokk_bifrost_analysis::inline_project::InlineTestProject;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL;
         use rusqlite::fallible_iterator::FallibleIterator;
 
         let mut deep_open = String::new();
@@ -928,7 +932,9 @@ DELETE FROM temp.selected_resolution_transient_placements;
             )
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
         let workspace_id: String = conn
             .query_row(
@@ -970,7 +976,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
                  DELETE FROM temp.selected_workspace_revisions;",
             )
             .unwrap();
-            brokk_bifrost_analysis::analyzer::store::clear_selected_rust_units_for_test(&conn)
+            brokk_bifrost_store::analyzer::store::clear_selected_rust_units_for_test(&conn)
                 .unwrap();
             conn.execute(
                 "INSERT INTO temp.selected_workspace_revisions
@@ -979,7 +985,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
                 [&workspace_id],
             )
             .unwrap();
-            brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+            brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
             conn.execute(
                 "INSERT INTO temp.selected_resolution_mounts(
                   mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path)

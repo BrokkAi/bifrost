@@ -3643,6 +3643,8 @@ pub mod tests {
             &brokk_bifrost_core::retention_budget::RetentionBudget::new(u64::MAX),
             key,
             capabilities(&[]),
+            None,
+            None,
             SemanticOutcome::Complete {
                 value: vec![parts],
                 work: observed,
@@ -3796,6 +3798,8 @@ mod unbounded_production_regression {
                 cache.retention_budget(),
                 key.clone(),
                 capabilities(&[SemanticCapability::Values]),
+                None,
+                None,
                 SemanticOutcome::Complete {
                     value: vec![build()],
                     work: SemanticWork::default(),

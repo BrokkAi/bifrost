@@ -16,15 +16,16 @@ use brokk_bifrost_core::analyzer::structural::collector::{
 use brokk_bifrost_core::analyzer::structural::spec::{EmbeddedSyntaxForest, EmbeddedSyntaxStop};
 use tree_sitter::{Language as TsLanguage, ParseOptions, Parser};
 
+type ReserveConstruction<'a> = dyn FnMut(usize) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    + 'a;
+
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LimitedFileFacts {
     Complete(FileFacts),
-    /// Complete facts plus the exact tree-sitter-node to normalized-fact
-    /// mapping from the tree that was passed to the extraction pass. The
-    /// index is intentionally returned only for callers that retain that
-    /// exact tree, such as semantic lowering of a prepared syntax snapshot.
+    /// Exact live-node mapping and full-facts work count for semantic lowering.
     CompleteWithNodeIndex {
-        facts: FileFacts,
+        work_items: usize,
         node_ids: HashMap<usize, u32>,
     },
     Exceeded {
@@ -32,6 +33,9 @@ pub(crate) enum LimitedFileFacts {
     },
     Cancelled,
     Unavailable,
+    MissingPreprocessor,
+    Memory(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded),
+    IndexOverflow,
 }
 
 /// Parse `source` with `grammar` and extract normalized facts through `spec`.
@@ -45,10 +49,17 @@ pub fn extract_file_facts(
 ) -> Option<FileFacts> {
     match extract_file_facts_limited(spec, grammar, source, usize::MAX, None) {
         LimitedFileFacts::Complete(facts) => Some(facts),
-        LimitedFileFacts::CompleteWithNodeIndex { facts, .. } => Some(facts),
+        LimitedFileFacts::CompleteWithNodeIndex { .. } => {
+            unreachable!("ordinary extraction does not request an index")
+        }
         LimitedFileFacts::Exceeded { .. }
         | LimitedFileFacts::Cancelled
+        | LimitedFileFacts::IndexOverflow
         | LimitedFileFacts::Unavailable => None,
+        LimitedFileFacts::MissingPreprocessor => {
+            unreachable!("unbounded extraction does not require a resident preprocessor")
+        }
+        LimitedFileFacts::Memory(_) => unreachable!("unbounded extraction has no memory admission"),
     }
 }
 
@@ -124,6 +135,7 @@ pub(crate) fn extract_file_facts_limited(
     ) {
         Ok(forest) => forest,
         Err(EmbeddedSyntaxStop::Cancelled) => return LimitedFileFacts::Cancelled,
+        Err(EmbeddedSyntaxStop::Memory(error)) => return LimitedFileFacts::Memory(error),
         Err(EmbeddedSyntaxStop::Exceeded) => {
             return LimitedFileFacts::Exceeded {
                 minimum_fact_nodes: max_fact_nodes.saturating_add(1),
@@ -136,9 +148,12 @@ pub(crate) fn extract_file_facts_limited(
         source,
         tree,
         &forest,
+        None,
         max_fact_nodes,
         cancellation,
         false,
+        None,
+        None,
         None,
     )
 }
@@ -152,9 +167,12 @@ pub(crate) fn extract_file_facts_from_forest_limited<'tree>(
     tree: &'tree tree_sitter::Tree,
     forest: &'tree EmbeddedSyntaxForest,
     source: &str,
+    preprocessor: Option<&dyn brokk_bifrost_core::analyzer::prepared_syntax::SourcePreprocessor>,
     max_fact_nodes: usize,
     cancellation: Option<&CancellationToken>,
     hooks: Option<&dyn brokk_bifrost_core::analyzer::structural::spec::StructuralFileHooks<'tree>>,
+    reserve_index: &mut ReserveConstruction<'_>,
+    scratch: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
 ) -> LimitedFileFacts {
     collect_admitted_tree(
         spec,
@@ -162,10 +180,13 @@ pub(crate) fn extract_file_facts_from_forest_limited<'tree>(
         source,
         tree,
         forest,
+        preprocessor,
         max_fact_nodes,
         cancellation,
         true,
         hooks,
+        Some(reserve_index),
+        Some(scratch),
     )
 }
 
@@ -176,38 +197,95 @@ fn collect_admitted_tree<'tree>(
     source: &str,
     tree: &'tree tree_sitter::Tree,
     forest: &'tree EmbeddedSyntaxForest,
+    preprocessor: Option<&dyn brokk_bifrost_core::analyzer::prepared_syntax::SourcePreprocessor>,
     max_fact_nodes: usize,
     cancellation: Option<&CancellationToken>,
     include_node_index: bool,
     hooks: Option<&dyn brokk_bifrost_core::analyzer::structural::spec::StructuralFileHooks<'tree>>,
+    reserve_index: Option<&mut ReserveConstruction<'_>>,
+    mut scratch: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
 ) -> LimitedFileFacts {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return LimitedFileFacts::Cancelled;
+    }
+    if scratch.is_some() && spec.requires_preprocessor() && preprocessor.is_none() {
+        return LimitedFileFacts::MissingPreprocessor;
     }
     if max_fact_nodes == 0 {
         return LimitedFileFacts::Exceeded {
             minimum_fact_nodes: 1,
         };
     }
+    if let Some(admission) = scratch.as_deref_mut() {
+        let Some(count) = grammar.node_kind_count().checked_add(1) else {
+            return LimitedFileFacts::Memory(
+                brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded {
+                    scope: brokk_bifrost_core::execution_memory_budget::MemoryBudgetScope::Request,
+                    attempted_bytes: usize::MAX,
+                    live_bytes: 0,
+                    capacity_bytes: usize::MAX,
+                },
+            );
+        };
+        if let Err(error) = brokk_bifrost_core::analyzer::structural::admission::reserve_array::<
+            Option<brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind>,
+        >(count, admission)
+        {
+            return LimitedFileFacts::Memory(error);
+        }
+    }
     let compiled = CompiledKinds::compile(grammar, spec.kind_table());
     // One per-file scan, before any call site is classified: a language whose
     // call shapes depend on file-wide facts (C/C++ function-like macros) reads
     // the whole tree once here instead of once per call.
-    let call_site_context = match spec.call_site_context_limited(
+    let call_site_context = match spec.call_site_context_limited_with_admission(
         tree.root_node(),
         source,
         max_fact_nodes,
         cancellation,
+        scratch.as_mut().map(|a| &mut **a as &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission),
     ) {
         Ok(context) => context,
         Err(StructuralFactCollectorStop::Cancelled) => return LimitedFileFacts::Cancelled,
+        Err(StructuralFactCollectorStop::IndexOverflow) => return LimitedFileFacts::IndexOverflow,
+        Err(StructuralFactCollectorStop::MissingPreprocessor) => {
+            return LimitedFileFacts::MissingPreprocessor;
+        }
+        Err(StructuralFactCollectorStop::Memory(error)) => return LimitedFileFacts::Memory(error),
         Err(StructuralFactCollectorStop::Exceeded) => {
             return LimitedFileFacts::Exceeded {
                 minimum_fact_nodes: max_fact_nodes.saturating_add(1),
             };
         }
     };
-    let mut source_facts = PrimarySourceFactCollector::new(source);
+    let mut source_facts = if let Some(admission) = scratch.as_deref_mut() {
+        match PrimarySourceFactCollector::try_new_with_admission(source, admission) {
+            Ok(facts) => facts,
+            Err(error) => return LimitedFileFacts::Memory(error),
+        }
+    } else {
+        PrimarySourceFactCollector::new(source)
+    };
+
+    let registered = if let Some(admission) = scratch.as_deref_mut() {
+        forest.try_register_occurrences_with_admission(&mut source_facts, cancellation, admission)
+    } else {
+        forest.try_register_occurrences(&mut source_facts, cancellation)
+    };
+    match registered {
+        Ok(()) => {}
+        Err(StructuralFactCollectorStop::Cancelled) => return LimitedFileFacts::Cancelled,
+        Err(StructuralFactCollectorStop::IndexOverflow) => return LimitedFileFacts::IndexOverflow,
+        Err(StructuralFactCollectorStop::MissingPreprocessor) => {
+            return LimitedFileFacts::MissingPreprocessor;
+        }
+        Err(StructuralFactCollectorStop::Memory(error)) => return LimitedFileFacts::Memory(error),
+        Err(StructuralFactCollectorStop::Exceeded) => {
+            unreachable!("registering occurrences does not check a row budget")
+        }
+    }
 
     // The parser and the iterative walk remain language-owned. The collector
     // assembles rows at each event and retains exact AST node keys for role
@@ -220,9 +298,10 @@ fn collect_admitted_tree<'tree>(
         max_fact_nodes,
         cancellation,
     )
-    .with_file_hooks(hooks);
-    if !forest.register_occurrences(&mut source_facts, cancellation) {
-        return LimitedFileFacts::Cancelled;
+    .with_file_hooks(hooks)
+    .with_preprocessor(preprocessor);
+    if let Some(scratch) = scratch {
+        collector = collector.with_admission(scratch);
     }
     match collector.collect_syntax(tree.root_node(), None, forest, &compiled, &mut source_facts) {
         Ok(()) => {}
@@ -232,8 +311,27 @@ fn collect_admitted_tree<'tree>(
             };
         }
         Err(StructuralFactCollectorStop::Cancelled) => return LimitedFileFacts::Cancelled,
+        Err(StructuralFactCollectorStop::IndexOverflow) => return LimitedFileFacts::IndexOverflow,
+        Err(StructuralFactCollectorStop::MissingPreprocessor) => {
+            return LimitedFileFacts::MissingPreprocessor;
+        }
+        Err(StructuralFactCollectorStop::Memory(error)) => return LimitedFileFacts::Memory(error),
     }
-    let node_ids = include_node_index.then(|| collector.node_index().clone());
+    let node_ids = if include_node_index {
+        let capacity = collector.node_index().capacity();
+        let bytes = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+            capacity,
+            std::mem::size_of::<(usize, u32)>(),
+        );
+        if let Some(reserve) = reserve_index
+            && let Err(error) = reserve(bytes)
+        {
+            return LimitedFileFacts::Memory(error);
+        }
+        Some(collector.node_index().clone())
+    } else {
+        None
+    };
 
     let rows = match collector.finish(tree.root_node()) {
         Ok(rows) => rows,
@@ -243,13 +341,29 @@ fn collect_admitted_tree<'tree>(
             };
         }
         Err(StructuralFactCollectorStop::Cancelled) => return LimitedFileFacts::Cancelled,
+        Err(StructuralFactCollectorStop::IndexOverflow) => return LimitedFileFacts::IndexOverflow,
+        Err(StructuralFactCollectorStop::MissingPreprocessor) => {
+            return LimitedFileFacts::MissingPreprocessor;
+        }
+        Err(StructuralFactCollectorStop::Memory(error)) => return LimitedFileFacts::Memory(error),
     };
 
-    let facts = FileFacts::from_source_and_rows(source.to_string(), source_facts.finish(), rows);
     if let Some(node_ids) = node_ids {
-        LimitedFileFacts::CompleteWithNodeIndex { facts, node_ids }
+        // Full facts append one synthetic node per recovered region and no
+        // roles. The node index does not need their materialized projection.
+        let work_items = rows
+            .work_item_count()
+            .saturating_add(rows.recovered_regions().len());
+        LimitedFileFacts::CompleteWithNodeIndex {
+            work_items,
+            node_ids,
+        }
     } else {
-        LimitedFileFacts::Complete(facts)
+        LimitedFileFacts::Complete(FileFacts::from_source_and_rows(
+            source.to_string(),
+            source_facts.finish(),
+            rows,
+        ))
     }
 }
 
@@ -258,6 +372,45 @@ mod tests {
     use super::super::occurrences::OccurrenceRole;
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn nested_member_lists_preserve_declarators_and_order() {
+        use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
+
+        let cases: [(&dyn StructuralSpec, TsLanguage, &str, &str); 2] = [
+            (
+                &brokk_bifrost_jvm::java::structural::JAVA_STRUCTURAL_SPEC,
+                tree_sitter_java::LANGUAGE.into(),
+                "enum E { A; int first, second; void run() {} }",
+                "E",
+            ),
+            (
+                &brokk_bifrost_csharp::structural::CSHARP_STRUCTURAL_SPEC,
+                tree_sitter_c_sharp::LANGUAGE.into(),
+                "class E { int first, second; void run() {} }",
+                "E",
+            ),
+        ];
+        for (spec, grammar, source, owner_name) in cases {
+            let facts = extract_file_facts(spec, &grammar, source).expect("facts");
+            let owner = facts
+                .nodes()
+                .iter()
+                .enumerate()
+                .find_map(|(id, node)| {
+                    (node.kind == NormalizedKind::Class
+                        && facts.node_name_text(id as u32).as_deref() == Some(owner_name))
+                    .then_some(id as u32)
+                })
+                .expect("class fact");
+            let names: Vec<_> = facts
+                .role_targets(owner, Role::Members)
+                .filter_map(|target| target.node)
+                .filter_map(|id| facts.node_name_text(id).map(|name| name.into_owned()))
+                .collect();
+            assert_eq!(names, ["first", "second", "run"], "{source}");
+        }
+    }
 
     #[test]
     #[hardwon("#10389: raw Rust syntax depth cannot reject admitted cold facts")]
@@ -380,6 +533,59 @@ mod tests {
             extract_file_facts_limited(spec, &grammar, source, facts.nodes().len() - 1, None,),
             LimitedFileFacts::Exceeded { .. }
         ));
+    }
+
+    #[test]
+    #[hardwon("#19257: wrapped member calls lost their structural receiver")]
+    fn jsts_wrapped_member_call_roles_keep_receiver() {
+        use super::super::kinds::{NormalizedKind, Role};
+
+        for (spec, grammar, calls) in [
+            (
+                &brokk_bifrost_js_ts::structural::JAVASCRIPT_STRUCTURAL_SPEC,
+                tree_sitter_javascript::LANGUAGE.into(),
+                vec!["obj.m()", "(obj.m)()", "(0, obj.m)()"],
+            ),
+            (
+                &brokk_bifrost_js_ts::structural::TYPESCRIPT_STRUCTURAL_SPEC,
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                vec![
+                    "obj.m()",
+                    "(obj.m)()",
+                    "(obj.m as Fn)()",
+                    "((obj.m) satisfies Fn)()",
+                    "(0, obj.m)()",
+                    "(obj.m @)()",
+                    "(obj.m as )()",
+                    "new ns.C()",
+                    "new (ns.C as any)()",
+                ],
+            ),
+        ] {
+            for source in calls {
+                let facts = extract_file_facts(spec, &grammar, source).unwrap();
+                let call = facts
+                    .nodes()
+                    .iter()
+                    .position(|node| node.kind == NormalizedKind::Call)
+                    .unwrap() as u32;
+                let role = |kind| {
+                    facts
+                        .role_targets(call, kind)
+                        .map(|target| target.span.text(source))
+                        .collect::<Vec<_>>()
+                };
+                if source.starts_with("(0,") || source.contains(" @") || source.contains(" as )") {
+                    assert!(role(Role::Receiver).is_empty(), "{source}");
+                } else if source.starts_with("new ") {
+                    assert_eq!(role(Role::Callee), ["C"], "{source}");
+                    assert_eq!(role(Role::Receiver), ["ns"], "{source}");
+                } else {
+                    assert_eq!(role(Role::Callee), ["m"], "{source}");
+                    assert_eq!(role(Role::Receiver), ["obj"], "{source}");
+                }
+            }
+        }
     }
 
     #[test]

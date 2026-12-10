@@ -56,6 +56,29 @@ impl AccessPathRoot {
     pub fn for_each_retained_artifact(&self, visit: impl FnMut(&Arc<SemanticArtifact>)) {
         visit_retained_artifacts(RetainedNode::AccessRoot(self), visit);
     }
+
+    /// Visit the semantic artifacts that name this root's identity: the
+    /// same traversal as `for_each_retained_artifact`, without the relation
+    /// arenas a call-result root retains as audit provenance (dispatch
+    /// provenance, binding relation and return relations).
+    ///
+    /// Call-result equality excludes that provenance, so identities hashed
+    /// from this walk agree for equal roots. Every artifact visited here is
+    /// also visited, in the same relative order, by
+    /// `for_each_retained_artifact`.
+    pub fn for_each_identity_artifact(&self, mut visit: impl FnMut(&Arc<SemanticArtifact>)) {
+        visit_retained_graph_roots(
+            [RetainedNode::AccessRoot(self)],
+            RetainedScope::Identity,
+            |allocation| match allocation {
+                RetainedAllocation::Artifact(artifact) => visit(artifact),
+                #[cfg(feature = "test-support")]
+                RetainedAllocation::Relation(_) => {
+                    unreachable!("identity traversal never enters relation arenas")
+                }
+            },
+        );
+    }
 }
 
 impl AbstractLocation {
@@ -93,6 +116,14 @@ pub enum RetainedNode<'a> {
     ValueFlowEndpoint(&'a ValueFlowEndpoint),
 }
 
+/// Which retained edges one traversal follows. `Identity` stops at the
+/// audit-provenance relation arenas of a call result; `All` follows them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetainedScope {
+    All,
+    Identity,
+}
+
 enum RetainedAllocation<'a> {
     Artifact(&'a Arc<SemanticArtifact>),
     #[cfg(feature = "test-support")]
@@ -128,7 +159,7 @@ pub fn visit_retained_allocations_from_roots<'a>(
     census: &mut brokk_bifrost_core::retention_census::RetentionCensus<'_>,
     family: &'static str,
 ) {
-    visit_retained_graph_roots(roots, |allocation| match allocation {
+    visit_retained_graph_roots(roots, RetainedScope::All, |allocation| match allocation {
         RetainedAllocation::Artifact(artifact) => {
             artifact.retention_census_for_test(census, family)
         }
@@ -145,11 +176,12 @@ pub fn visit_retained_allocations_from_roots<'a>(
 }
 
 fn visit_retained_graph<'a>(root: RetainedNode<'a>, visit: impl FnMut(RetainedAllocation<'_>)) {
-    visit_retained_graph_roots([root], visit);
+    visit_retained_graph_roots([root], RetainedScope::All, visit);
 }
 
 fn visit_retained_graph_roots<'a>(
     roots: impl IntoIterator<Item = RetainedNode<'a>>,
+    scope: RetainedScope,
     mut visit: impl FnMut(RetainedAllocation<'_>),
 ) {
     let mut stack = roots.into_iter().collect::<Vec<_>>();
@@ -166,12 +198,14 @@ fn visit_retained_graph_roots<'a>(
                 }
             }
             RetainedNode::CallResult(result) => {
-                for relation in result.return_relations().iter().rev() {
-                    stack.push(RetainedNode::ValueFlow(relation));
-                }
-                stack.push(RetainedNode::Relation(result.binding_relation()));
-                for relation in result.dispatch_provenance().iter().rev() {
-                    stack.push(RetainedNode::Relation(relation));
+                if scope == RetainedScope::All {
+                    for relation in result.return_relations().iter().rev() {
+                        stack.push(RetainedNode::ValueFlow(relation));
+                    }
+                    stack.push(RetainedNode::Relation(result.binding_relation()));
+                    for relation in result.dispatch_provenance().iter().rev() {
+                        stack.push(RetainedNode::Relation(relation));
+                    }
                 }
                 stack.push(RetainedNode::CallContext(result.callee_context()));
                 stack.push(RetainedNode::CallContext(result.caller_context()));

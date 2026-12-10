@@ -1,4 +1,4 @@
-use std::{collections::HashSet, error::Error, fmt};
+use std::collections::HashSet;
 
 use crate::analyzer::semantic::{
     AccessPathRoot, CaptureMode, CaptureSource, EvidenceCompleteness, IcfgEdgeId, IcfgEdgeKind,
@@ -8,151 +8,19 @@ use crate::analyzer::semantic::{
 use crate::dataflow::{
     BoundedSnapshotDataflowProblem, DataflowEdge, DataflowOutput, DataflowRequest, DataflowSeed,
     DistributiveDataflowProblem, ReusableSummaryProvider, SolverBudgetExceeded, SolverWork,
-    SummaryDataflowError, SummarySolveInput, WitnessRetentionLimits,
-    solve_with_reusable_end_summaries, solve_with_reusable_root_and_end_summaries,
-    solve_with_summaries,
+    SummarySolveInput, WitnessRetentionLimits, solve_with_reusable_end_summaries,
+    solve_with_reusable_root_and_end_summaries, solve_with_summaries,
 };
 
 use super::plan::CallFlowRuleKind;
 use super::{
-    ValueFlowCarrier, ValueFlowCarrierId, ValueFlowPlan, ValueFlowSinkId, ValueFlowSourceId,
-    ValueFlowSummaryResult,
+    ValueFlowCarrier, ValueFlowCarrierId, ValueFlowPlan, ValueFlowSourceId, ValueFlowSummaryResult,
 };
 use crate::hash::HashMap;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ValueFlowUncertainty(u8);
-
-impl ValueFlowUncertainty {
-    const SEMANTIC: u8 = 1 << 0;
-
-    pub(crate) const fn empty() -> Self {
-        Self(0)
-    }
-
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    pub const fn is_uncertain(self) -> bool {
-        !self.is_empty()
-    }
-
-    pub(crate) const fn with_semantic(self) -> Self {
-        Self(self.0 | Self::SEMANTIC)
-    }
-
-    pub(crate) const fn with_complete(self, complete: bool) -> Self {
-        if complete { self } else { self.with_semantic() }
-    }
-
-    pub(crate) const fn from_semantic_uncertainty(uncertain: bool) -> Self {
-        if uncertain {
-            Self::empty().with_semantic()
-        } else {
-            Self::empty()
-        }
-    }
-
-    pub(crate) const fn with_quality(
-        self,
-        proof: &ProofStatus,
-        completeness: &EvidenceCompleteness,
-    ) -> Self {
-        if matches!(proof, ProofStatus::Proven)
-            && matches!(completeness, EvidenceCompleteness::Complete)
-        {
-            self
-        } else {
-            self.with_semantic()
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum ValueFlowFactKind {
-    Zero,
-    Carrier {
-        source: ValueFlowSourceId,
-        carrier: ValueFlowCarrierId,
-        uncertainty: ValueFlowUncertainty,
-    },
-    Meeting {
-        source: ValueFlowSourceId,
-        sink: ValueFlowSinkId,
-        uncertainty: ValueFlowUncertainty,
-    },
-}
-
-/// Finite source-sensitive fact used by the policy-free value-flow client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ValueFlowFact(ValueFlowFactKind);
-
-impl ValueFlowFact {
-    const ZERO: Self = Self(ValueFlowFactKind::Zero);
-
-    pub(crate) const fn zero() -> Self {
-        Self::ZERO
-    }
-
-    pub(crate) const fn carrier_fact(
-        source: ValueFlowSourceId,
-        carrier: ValueFlowCarrierId,
-        uncertainty: ValueFlowUncertainty,
-    ) -> Self {
-        Self(ValueFlowFactKind::Carrier {
-            source,
-            carrier,
-            uncertainty,
-        })
-    }
-
-    pub(crate) const fn meeting_fact(
-        source: ValueFlowSourceId,
-        sink: ValueFlowSinkId,
-        uncertainty: ValueFlowUncertainty,
-    ) -> Self {
-        Self(ValueFlowFactKind::Meeting {
-            source,
-            sink,
-            uncertainty,
-        })
-    }
-
-    pub const fn source(self) -> Option<ValueFlowSourceId> {
-        match self.0 {
-            ValueFlowFactKind::Carrier { source, .. }
-            | ValueFlowFactKind::Meeting { source, .. } => Some(source),
-            ValueFlowFactKind::Zero => None,
-        }
-    }
-
-    pub const fn carrier(self) -> Option<ValueFlowCarrierId> {
-        match self.0 {
-            ValueFlowFactKind::Carrier { carrier, .. } => Some(carrier),
-            ValueFlowFactKind::Zero | ValueFlowFactKind::Meeting { .. } => None,
-        }
-    }
-
-    pub const fn sink(self) -> Option<ValueFlowSinkId> {
-        match self.0 {
-            ValueFlowFactKind::Meeting { sink, .. } => Some(sink),
-            ValueFlowFactKind::Zero | ValueFlowFactKind::Carrier { .. } => None,
-        }
-    }
-
-    pub const fn uncertainty(self) -> ValueFlowUncertainty {
-        match self.0 {
-            ValueFlowFactKind::Carrier { uncertainty, .. }
-            | ValueFlowFactKind::Meeting { uncertainty, .. } => uncertainty,
-            ValueFlowFactKind::Zero => ValueFlowUncertainty(0),
-        }
-    }
-
-    pub(crate) const fn is_terminal_meeting(self) -> bool {
-        matches!(self.0, ValueFlowFactKind::Meeting { .. })
-    }
-}
+pub use brokk_bifrost_flow_api::value_flow::fact::{
+    ValueFlowFact, ValueFlowFactKind, ValueFlowUncertainty,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ActiveFlow {
@@ -163,11 +31,7 @@ struct ActiveFlow {
 
 impl ActiveFlow {
     const fn fact(self) -> ValueFlowFact {
-        ValueFlowFact(ValueFlowFactKind::Carrier {
-            source: self.source,
-            carrier: self.carrier,
-            uncertainty: self.uncertainty,
-        })
+        ValueFlowFact::carrier_fact(self.source, self.carrier, self.uncertainty)
     }
 
     const fn with_transfer_quality(
@@ -189,6 +53,7 @@ impl ActiveFlow {
 
 /// Fact-only direct/indirect value-flow client over one immutable plan.
 pub struct ValueFlowProblem<'plan> {
+    adjacent_uses: bool,
     plan: &'plan ValueFlowPlan,
     snapshot: Option<SnapshotValueFlow>,
     summary_captures: Option<SummaryCaptureAssociations>,
@@ -197,6 +62,7 @@ pub struct ValueFlowProblem<'plan> {
 impl<'plan> ValueFlowProblem<'plan> {
     pub const fn new(plan: &'plan ValueFlowPlan) -> Self {
         Self {
+            adjacent_uses: false,
             plan,
             snapshot: None,
             summary_captures: None,
@@ -227,6 +93,7 @@ impl<'plan> ValueFlowProblem<'plan> {
             return Err(ValueFlowSolveError::RootMismatch);
         }
         Ok(Self {
+            adjacent_uses: false,
             plan,
             summary_captures: None,
             snapshot: Some(SnapshotValueFlow {
@@ -236,10 +103,26 @@ impl<'plan> ValueFlowProblem<'plan> {
         })
     }
 
+    /// Query-local transfer view for the adjacent-use pointer client. That
+    /// client applies the same local rules while retaining definition/read
+    /// positions, then delegates exact call/capture/boundary transport here.
+    /// The ordinary value-flow constructors always apply their own rules.
+    pub(crate) fn for_adjacent_uses(
+        plan: &'plan ValueFlowPlan,
+        snapshot: &IcfgSnapshot,
+        request: &mut DataflowRequest<'_>,
+    ) -> Result<Self, ValueFlowSolveError> {
+        let mut problem = Self::for_snapshot(plan, snapshot, request)?;
+        problem.adjacent_uses = true;
+        Ok(problem)
+    }
+
     fn active_before_point(
         &self,
         point: &crate::analyzer::semantic::ProgramPointHandle,
         fact: ValueFlowFact,
+        edge: Option<DataflowEdge<'_, ValueFlowFact>>,
+        meetings: &mut Vec<ValueFlowFact>,
     ) -> Vec<ActiveFlow> {
         let mut active = Vec::new();
         let is_zero = matches!(fact.0, ValueFlowFactKind::Zero);
@@ -260,6 +143,8 @@ impl<'plan> ValueFlowProblem<'plan> {
             super::ValueFlowObservationPhase::BeforeEffects,
             is_zero,
             &active,
+            edge,
+            meetings,
         );
         active.extend(generated);
         active.sort_unstable();
@@ -273,7 +158,18 @@ impl<'plan> ValueFlowProblem<'plan> {
         phase: super::ValueFlowObservationPhase,
         is_zero: bool,
         active: &[ActiveFlow],
+        edge: Option<DataflowEdge<'_, ValueFlowFact>>,
+        meetings: &mut Vec<ValueFlowFact>,
     ) -> Vec<ActiveFlow> {
+        // The adjacent-use client owns invalidation-event activation. It
+        // still needs phase-correct native alias introductions from zero;
+        // conditional lifetime sources would be discarded by that client.
+        if self.adjacent_uses && !is_zero {
+            return Vec::new();
+        }
+        if !is_zero {
+            self.append_probe_meetings(point, phase, active, edge, meetings);
+        }
         let mut generated = Vec::new();
         for source in self.plan.sources_at(point, phase) {
             for carrier in self.plan.source_carriers(source.carrier) {
@@ -301,19 +197,115 @@ impl<'plan> ValueFlowProblem<'plan> {
                 }
             }
         }
+        if !generated.is_empty()
+            && self.plan.has_exact_calls()
+            && phase == super::ValueFlowObservationPhase::AfterEffects
+            && let Some(edge) = edge
+            && edge.kind() == IcfgEdgeKind::CallToExceptionalContinuation
+            && let Some(call) = edge.origin()
+            && self.plan.is_certified_call(call)
+        {
+            generated.retain(|flow| !self.plan.is_call_normal_result_carrier(call, flow.carrier));
+        }
         generated
     }
 
+    /// Probe exactly the input used by conditional sources, before any
+    /// same-phase source generation. Only terminal observations are emitted.
+    /// A meeting carries no carrier, so each probe emits one per distinct
+    /// (source, uncertainty) however many covered carriers the source is
+    /// active on.
+    fn append_probe_meetings(
+        &self,
+        point: &crate::analyzer::semantic::ProgramPointHandle,
+        phase: super::ValueFlowObservationPhase,
+        active: &[ActiveFlow],
+        edge: Option<DataflowEdge<'_, ValueFlowFact>>,
+        meetings: &mut Vec<ValueFlowFact>,
+    ) {
+        for sink in self.plan.activation_probes_at(point, phase) {
+            let Some((triggers, ending)) = sink.spec.conditional_activation() else {
+                continue;
+            };
+            if let Some((target, kind)) = ending {
+                let Some(edge) = edge else {
+                    continue;
+                };
+                // Eager lifecycle ending kills apply only to local edges.
+                if let IcfgEdgeKind::Intraprocedural(actual) = edge.kind()
+                    && (actual != kind || edge.target().id() != target)
+                {
+                    continue;
+                }
+            }
+            let triggers = self.plan.source_list(triggers);
+            let mut seen = HashSet::<(ValueFlowSourceId, ValueFlowUncertainty)>::new();
+            for flow in active
+                .iter()
+                .copied()
+                .filter(|flow| triggers.binary_search(&flow.source).is_ok())
+            {
+                let uncertainty = flow
+                    .uncertainty
+                    .with_quality(sink.spec.proof(), sink.spec.completeness());
+                // Test coverage first: a non-covered flow must not shadow a
+                // covered one with the same key.
+                if self.plan.source_carrier_covers(sink.carrier, flow.carrier)
+                    && seen.insert((flow.source, uncertainty))
+                {
+                    meetings.push(ValueFlowFact(ValueFlowFactKind::Meeting {
+                        source: flow.source,
+                        sink: sink.id,
+                        uncertainty,
+                    }));
+                }
+            }
+        }
+    }
+
+    /// Test observer for the meetings one probe pass buffers, before the
+    /// transfer sorts and deduplicates them.
+    #[cfg(test)]
+    pub(super) fn buffered_probe_meetings_for_test(
+        &self,
+        point: &crate::analyzer::semantic::ProgramPointHandle,
+        phase: super::ValueFlowObservationPhase,
+        flows: &[(ValueFlowSourceId, ValueFlowCarrierId)],
+    ) -> Vec<ValueFlowFact> {
+        let active = flows
+            .iter()
+            .map(|(source, carrier)| ActiveFlow {
+                source: *source,
+                carrier: *carrier,
+                uncertainty: ValueFlowUncertainty::empty(),
+            })
+            .collect::<Vec<_>>();
+        let mut meetings = Vec::new();
+        self.append_probe_meetings(point, phase, &active, None, &mut meetings);
+        meetings
+    }
+
+    #[cfg(test)]
     fn apply_point(
         &self,
         point: &crate::analyzer::semantic::ProgramPointHandle,
         fact: ValueFlowFact,
         meetings: &mut Vec<ValueFlowFact>,
     ) -> Vec<ActiveFlow> {
+        self.apply_point_at(point, fact, meetings, None)
+    }
+
+    fn apply_point_at(
+        &self,
+        point: &crate::analyzer::semantic::ProgramPointHandle,
+        fact: ValueFlowFact,
+        meetings: &mut Vec<ValueFlowFact>,
+        edge: Option<DataflowEdge<'_, ValueFlowFact>>,
+    ) -> Vec<ActiveFlow> {
         if fact.is_terminal_meeting() {
             return Vec::new();
         }
-        let active = self.active_before_point(point, fact);
+        let active = self.active_before_point(point, fact, edge, meetings);
         self.append_meetings(
             point,
             super::ValueFlowObservationPhase::BeforeEffects,
@@ -345,8 +337,10 @@ impl<'plan> ValueFlowProblem<'plan> {
             active
         };
         let mut active = active.into_iter().collect::<HashSet<_>>();
-        for rule in self.plan.local_rule_views(point) {
-            apply_local_rule(&mut active, rule);
+        if !self.adjacent_uses {
+            for rule in self.plan.local_rule_views(point) {
+                apply_local_rule(&mut active, rule);
+            }
         }
         let mut active = active.into_iter().collect::<Vec<_>>();
         let generated = self.source_flows_at(
@@ -354,6 +348,8 @@ impl<'plan> ValueFlowProblem<'plan> {
             super::ValueFlowObservationPhase::AfterEffects,
             matches!(fact.0, ValueFlowFactKind::Zero),
             &active,
+            edge,
+            meetings,
         );
         // Evaluate every conditional source against the incoming active set.
         // Extending only after this loop prevents a source generated here from
@@ -378,6 +374,9 @@ impl<'plan> ValueFlowProblem<'plan> {
         meetings: &mut Vec<ValueFlowFact>,
     ) {
         for sink in self.plan.sinks_at(point, phase) {
+            if sink.spec.conditional_activation().is_some() {
+                continue;
+            }
             for flow in active.iter().filter(|flow| flow.carrier == sink.carrier) {
                 let uncertainty = if matches!(sink.spec.proof(), ProofStatus::Proven)
                     && matches!(sink.spec.completeness(), EvidenceCompleteness::Complete)
@@ -418,7 +417,7 @@ impl<'plan> ValueFlowProblem<'plan> {
         out: &mut dyn DataflowOutput<ValueFlowFact>,
     ) {
         let mut meetings = Vec::new();
-        let active = self.apply_point(edge.source(), fact, &mut meetings);
+        let active = self.apply_point_at(edge.source(), fact, &mut meetings, Some(edge));
         let Some(call) = edge.origin() else {
             self.emit_all(Vec::new(), meetings, out);
             return;
@@ -524,7 +523,7 @@ impl<'plan> ValueFlowProblem<'plan> {
         out: &mut dyn DataflowOutput<ValueFlowFact>,
     ) {
         let mut meetings = Vec::new();
-        let active = self.apply_point(edge.source(), fact, &mut meetings);
+        let active = self.apply_point_at(edge.source(), fact, &mut meetings, Some(edge));
         let Some(call) = edge.origin() else {
             self.emit_all(Vec::new(), meetings, out);
             return;
@@ -592,7 +591,27 @@ impl<'plan> ValueFlowProblem<'plan> {
         out: &mut dyn DataflowOutput<ValueFlowFact>,
     ) {
         let mut meetings = Vec::new();
-        let active = self.apply_point(edge.source(), fact, &mut meetings);
+        let mut active = self.apply_point_at(edge.source(), fact, &mut meetings, Some(edge));
+        if edge.kind() == crate::analyzer::semantic::IcfgEdgeKind::CallToNormalContinuation {
+            let kills = self.plan.edge_kills(
+                edge.source(),
+                edge.target().id(),
+                crate::analyzer::semantic::ControlEdgeKind::Normal,
+            );
+            active.retain(|flow| {
+                !kills.iter().any(|kill| {
+                    kill.call_to_return
+                        && kill.labels.is_none()
+                        && kill.carrier == flow.carrier
+                        && self
+                            .plan
+                            .source_list(kill.sources)
+                            .binary_search(&flow.source)
+                            .is_ok()
+                })
+            });
+        }
+
         let Some(call) = edge.origin() else {
             self.emit_all(active, meetings, out);
             return;
@@ -611,6 +630,7 @@ impl<'plan> ValueFlowProblem<'plan> {
                 edge.boundary(),
                 edge.kind(),
                 edge.caller_conversion_may_run_user_code(),
+                edge.closed_call_eligible(),
                 flow.carrier,
                 |transfer| {
                     let transferred = ActiveFlow {
@@ -634,6 +654,12 @@ impl<'plan> ValueFlowProblem<'plan> {
                 edge.boundary(),
                 edge.kind(),
                 flow.carrier,
+            ) || self.plan.closed_call_overwrites(
+                call,
+                edge.kind(),
+                flow.carrier,
+                edge.caller_conversion_may_run_user_code(),
+                edge.closed_call_eligible(),
             ) {
                 continue;
             }
@@ -652,6 +678,14 @@ impl<'plan> ValueFlowProblem<'plan> {
     }
 }
 
+fn conditional_activation_matches(
+    flow: ActiveFlow,
+    carrier: ValueFlowCarrierId,
+    triggers: &[ValueFlowSourceId],
+) -> bool {
+    flow.carrier == carrier && triggers.binary_search(&flow.source).is_ok()
+}
+
 fn conditional_source_flows(
     source: ValueFlowSourceId,
     carrier: ValueFlowCarrierId,
@@ -662,7 +696,7 @@ fn conditional_source_flows(
 ) -> Vec<ActiveFlow> {
     active
         .into_iter()
-        .filter(|flow| flow.carrier == carrier && triggers.binary_search(&flow.source).is_ok())
+        .filter(|flow| conditional_activation_matches(*flow, carrier, triggers))
         .map(|flow| ActiveFlow {
             source,
             carrier,
@@ -818,7 +852,15 @@ fn capture_carrier_transports(
                 .carrier_id(candidate)
                 .expect("an enumerated carrier is retained");
             let mut proven = true;
-            for (procedure, carrier) in [(owner.procedure(), source), (port.procedure(), target)] {
+            // The owner-side rule can be Partial when an unfollowable prefix
+            // store makes the read inconclusive. The exact carrier and
+            // selector equality are already checked, so a proven owner store
+            // remains a may-flow, and its partial relation keeps the answer
+            // incomplete. The capture-slot side must stay complete.
+            for (procedure, carrier, require_complete) in [
+                (owner.procedure(), source, false),
+                (port.procedure(), target, true),
+            ] {
                 let mut retained = false;
                 for point in procedure.semantics().points() {
                     charge_capture_projection(request)?;
@@ -829,7 +871,8 @@ fn capture_carrier_transports(
                         charge_capture_projection(request)?;
                         retained |= (rule.source == carrier || rule.target == carrier)
                             && rule.proof == ProofStatus::Proven
-                            && rule.completeness == EvidenceCompleteness::Complete;
+                            && (!require_complete
+                                || rule.completeness == EvidenceCompleteness::Complete);
                     }
                 }
                 proven &= retained;
@@ -1140,6 +1183,22 @@ impl DistributiveDataflowProblem for ValueFlowProblem<'_> {
         true
     }
 
+    fn withholds_call_entry(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        callee: &crate::analyzer::semantic::ProcedureHandle,
+    ) -> bool {
+        self.plan.withholds_callback_entry(call, callee)
+    }
+
+    fn enters_unmodeled_callback(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        callee: &crate::analyzer::semantic::ProcedureHandle,
+    ) -> bool {
+        self.plan.is_callback_entry(call, callee)
+    }
+
     fn call_replaced_by_model(&self, call: &crate::analyzer::semantic::CallSiteHandle) -> bool {
         self.plan.curated_model_for_call(call).is_some()
     }
@@ -1149,6 +1208,39 @@ impl DistributiveDataflowProblem for ValueFlowProblem<'_> {
         call: &crate::analyzer::semantic::CallSiteHandle,
     ) -> bool {
         self.plan.curated_model_is_proven_complete(call)
+    }
+
+    fn call_replaced_by_closed_call(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        transfers: &crate::analyzer::semantic::icfg::CallTransferSet,
+    ) -> bool {
+        self.plan
+            .closed_call_eligible_for_transfers(call, transfers)
+    }
+
+    fn snapshot_has_closed_calls(&self) -> bool {
+        self.plan.has_exact_calls()
+    }
+
+    fn snapshot_closed_call_eligible(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        evidence: &crate::analyzer::semantic::IcfgClosedCallEvidence,
+    ) -> bool {
+        self.plan.closed_call_eligible_for_snapshot(call, evidence)
+    }
+
+    fn snapshot_closed_call_requires_evidence(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+    ) -> bool {
+        self.plan.curated_model_for_call(call).is_none()
+            && call
+                .procedure()
+                .semantics()
+                .certified_call(call.id())
+                .is_some()
     }
 
     fn normal_flow(
@@ -1205,7 +1297,7 @@ impl ValueFlowProblem<'_> {
         out: &mut dyn DataflowOutput<ValueFlowFact>,
     ) {
         let mut meetings = Vec::new();
-        let mut active = self.apply_point(edge.source(), fact, &mut meetings);
+        let mut active = self.apply_point_at(edge.source(), fact, &mut meetings, Some(edge));
         if let crate::analyzer::semantic::IcfgEdgeKind::Intraprocedural(kind) = edge.kind() {
             let kills = self
                 .plan
@@ -1213,7 +1305,8 @@ impl ValueFlowProblem<'_> {
             active.retain(|flow| {
                 !kills.iter().any(|kill| {
                     // A label narrowing cannot remove the whole provenance fact.
-                    kill.labels.is_none()
+                    !kill.call_to_return
+                        && kill.labels.is_none()
                         && kill.carrier == flow.carrier
                         && self
                             .plan
@@ -1258,6 +1351,8 @@ pub fn solve_value_flow_with_witnesses<Provider>(
 where
     Provider: IcfgProvider + ?Sized,
 {
+    let _selected_operations =
+        crate::analyzer::semantic::SelectedOperationScope::new(provider, request.cancellation);
     if root != plan.root() {
         return Err(ValueFlowSolveError::RootMismatch);
     }
@@ -1289,6 +1384,18 @@ pub fn solve_value_flow_summaries_on_snapshot<Provider>(
 where
     Provider: IcfgProvider + ?Sized,
 {
+    let _selected_operations =
+        crate::analyzer::semantic::SelectedOperationScope::new(provider, request.cancellation);
+    let producer_meter =
+        brokk_bifrost_core::analyzer::carried_context::current_rust_producer_meter()
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(
+                    brokk_bifrost_core::analyzer::carried_context::RustProducerMeter::new(),
+                )
+            });
+    let _producer_work = producer_meter.install();
+    let producer_before = producer_meter.performed();
+    let admission_before = producer_meter.admission_performed();
     let initial_work = request.budget.used();
     let snapshot = input.snapshot();
     let mut problem = ValueFlowProblem::for_snapshot(plan, snapshot, request)?;
@@ -1356,6 +1463,16 @@ where
         request,
     )?;
     result.set_query_work(request.budget.used().saturating_sub(initial_work));
+    brokk_bifrost_core::profiling::note_with(|| {
+        format!(
+            "value_flow.producer_work root={} work={:?} admission={:?}",
+            plan.root().id(),
+            producer_meter.performed().saturating_sub(producer_before),
+            producer_meter
+                .admission_performed()
+                .saturating_sub(admission_before),
+        )
+    });
     ValueFlowSummaryResult::from_result(plan, result)
 }
 
@@ -1432,73 +1549,7 @@ where
     ValueFlowSummaryResult::from_result(plan, result)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ValueFlowSolveError {
-    RootMismatch,
-    CallContextRequired,
-    CaptureProjectionCancelled,
-    CaptureProjectionBudgetExceeded(SolverBudgetExceeded),
-    InvalidResult,
-    Summary(SummaryDataflowError),
-    Snapshot(crate::dataflow::DataflowError),
-}
-
-impl ValueFlowSolveError {
-    pub(crate) const fn mandatory_summary_cut_miss(&self) -> Option<&ProcedureHandle> {
-        match self {
-            Self::Summary(SummaryDataflowError::MandatorySummaryCutMiss { procedure }) => {
-                Some(procedure)
-            }
-            Self::RootMismatch
-            | Self::CallContextRequired
-            | Self::InvalidResult
-            | Self::Summary(_)
-            | Self::Snapshot(_)
-            | Self::CaptureProjectionCancelled
-            | Self::CaptureProjectionBudgetExceeded(_) => None,
-        }
-    }
-}
-
-impl fmt::Display for ValueFlowSolveError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CaptureProjectionCancelled => {
-                formatter.write_str("callback capture projection cancelled")
-            }
-            Self::CaptureProjectionBudgetExceeded(error) => error.fmt(formatter),
-            Self::CallContextRequired => {
-                formatter.write_str("contextual call bindings require contextual summary execution")
-            }
-            Self::RootMismatch => formatter.write_str("value-flow root does not match the plan"),
-            Self::InvalidResult => {
-                formatter.write_str("value-flow result contains an invalid fact")
-            }
-            Self::Summary(error) => error.fmt(formatter),
-            Self::Snapshot(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl Error for ValueFlowSolveError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Summary(error) => Some(error),
-            Self::Snapshot(error) => Some(error),
-            Self::CaptureProjectionBudgetExceeded(error) => Some(error),
-            Self::RootMismatch
-            | Self::CallContextRequired
-            | Self::CaptureProjectionCancelled
-            | Self::InvalidResult => None,
-        }
-    }
-}
-
-impl From<SummaryDataflowError> for ValueFlowSolveError {
-    fn from(error: SummaryDataflowError) -> Self {
-        Self::Summary(error)
-    }
-}
+pub use brokk_bifrost_flow_api::value_flow::solve_error::ValueFlowSolveError;
 
 /// Whether a point-local rule replaces, rather than joins, the facts at its
 /// target carrier. The rule is defined once in
@@ -1528,9 +1579,9 @@ pub(super) fn quality_uncertainty(
     if matches!(proof, ProofStatus::Proven)
         && matches!(completeness, EvidenceCompleteness::Complete)
     {
-        ValueFlowUncertainty(0)
+        ValueFlowUncertainty::empty()
     } else {
-        ValueFlowUncertainty(0).with_semantic()
+        ValueFlowUncertainty::empty().with_semantic()
     }
 }
 
@@ -1542,12 +1593,6 @@ impl From<CaptureProjectionError> for ValueFlowSolveError {
                 Self::CaptureProjectionBudgetExceeded(error)
             }
         }
-    }
-}
-
-impl From<crate::dataflow::DataflowError> for ValueFlowSolveError {
-    fn from(error: crate::dataflow::DataflowError) -> Self {
-        Self::Snapshot(error)
     }
 }
 
@@ -1884,5 +1929,630 @@ mod tests {
         );
         assert!(matched.iter().any(|flow| flow.source == before_id));
         assert!(matched.iter().any(|flow| flow.source == after_id));
+    }
+}
+
+// Synthetic call-owned resolver and selected model. The model deliberately
+// collapses receiver to result, so the two source identities distinguish it
+// from the exact slot-to-result transfer.
+#[cfg(test)]
+mod closed_call_selected_model_tests {
+    use crate::analyzer::semantic::icfg::{CallBoundary, CallToReturnModel, CallTransferSet};
+    use crate::analyzer::semantic::oracle::value_flow::ClosedCallSlots;
+    use crate::analyzer::semantic::*;
+    use crate::analyzer::semantic_model::{
+        SemanticModelActivationEvidence, UnmaterializedExternalSummaryCallShapeBinding,
+    };
+    use crate::analyzer::{AnalyzerConfig, Language};
+    use crate::dataflow::*;
+    use crate::inline_project::InlineTestProject;
+    use crate::value_flow::*;
+    use brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryShapeAuthority;
+
+    struct Injected<'a> {
+        inner: WorkspaceIcfgProvider<'a>,
+        call: CallSiteHandle,
+        boundary: DispatchBoundary,
+        case: &'static str,
+    }
+    impl DispatchOracle for Injected<'_> {
+        fn resolve_call(
+            &self,
+            call: &CallSiteHandle,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<SemanticOutcome<DispatchResult>, SemanticProviderError> {
+            self.inner.resolve_call(call, request)
+        }
+    }
+    impl IcfgProvider for Injected<'_> {
+        fn memo_attribution(&self) -> crate::analyzer::workspace_authority::OwnedMemoCapability {
+            self.inner.memo_attribution()
+        }
+        fn call_transfers(
+            &self,
+            caller: &ProcedureHandle,
+            id: CallSiteId,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<SemanticOutcome<CallTransferSet>, SemanticProviderError> {
+            if caller == self.call.procedure() && id == self.call.id() {
+                let set = CallTransferSet {
+                    caller_conversion_may_run_user_code: false,
+                    caller_evaluation: if self.case == "unresolved-gap" {
+                        CallEvaluationStatus::Incomplete
+                    } else {
+                        CallEvaluationStatus::Complete
+                    },
+                    transfers: Box::default(),
+                    boundaries: vec![CallBoundary {
+                        origin: self.call.clone(),
+                        dispatch: self.boundary.clone(),
+                        model: CallToReturnModel::NormalAndExceptional,
+                    }]
+                    .into_boxed_slice(),
+                    coverage: CandidateCoverage::Exhaustive,
+                    family: None,
+                    family_inputs: None,
+                };
+                return Ok(match self.case {
+                    "unresolved-budget" | "named-budget" => SemanticOutcome::ExceededBudget {
+                        partial: Some(set),
+                        exceeded: crate::test_support::procedure_budget_error(1, 2),
+                        work: SemanticWork::default(),
+                    },
+                    "unresolved-gap" => SemanticOutcome::Unproven {
+                        partial: set,
+                        work: SemanticWork::default(),
+                    },
+                    "unresolved-only" => SemanticOutcome::Unknown {
+                        partial: Some(set),
+                        work: SemanticWork::default(),
+                    },
+                    _ => SemanticOutcome::Complete {
+                        value: set,
+                        work: SemanticWork::default(),
+                    },
+                });
+            }
+            self.inner.call_transfers(caller, id, request)
+        }
+        fn snapshot(
+            &self,
+            root: &ProcedureHandle,
+            limits: IcfgSnapshotLimits,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<SemanticOutcome<IcfgSnapshot>, SemanticProviderError> {
+            self.inner.snapshot(root, limits, request)
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16963: exact calls replace only the selected coarse summary"
+    )]
+    fn selected_summary_yields_to_certified_call_in_actual_icfg_solve() {
+        run_selected_summary_cases(&[
+            "ordinary",
+            "exact",
+            "unproven",
+            "changed-shape",
+            "unresolved-only",
+            "unresolved-gap",
+            "unresolved-budget",
+        ]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16963: projected result demands cannot be closed by scalar list transfers"
+    )]
+    fn selected_summary_projected_result_refuses_or_remains_incomplete() {
+        run_selected_summary_cases(&[
+            "projected-summary",
+            "ordinary-projected-summary",
+            "projected-demand",
+        ]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16963: a complete external model cannot close a caller budget stop"
+    )]
+    fn selected_summary_does_not_erase_caller_budget_refusal() {
+        run_selected_summary_cases(&["named-budget"]);
+    }
+
+    fn run_selected_summary_cases(cases: &[&'static str]) {
+        for (argument, case) in ["0", ""]
+            .into_iter()
+            .flat_map(|argument| cases.iter().copied().map(move |case| (argument, case)))
+        {
+            let exact = !matches!(case, "ordinary" | "ordinary-projected-summary");
+            let source = if exact {
+                let output = if case == "projected-demand" {
+                    "result.field"
+                } else {
+                    "result"
+                };
+                format!(
+                    "def run(param):\n    values = ['clean', param]\n    result = values.pop({argument})\n    return {output}\n"
+                )
+            } else {
+                format!(
+                    "def run(values):\n    result = values.pop({argument})\n    return result\n"
+                )
+            };
+            let project = InlineTestProject::with_language(Language::Python)
+                .file("app.py", source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let cancellation = CancellationToken::default();
+            let mut semantic_budget = SemanticBudget::default();
+            let artifact = workspace
+                .materialize_program_semantics(
+                    &project.file("app.py"),
+                    &mut SemanticRequest::new(&mut semantic_budget, &cancellation),
+                )
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+            let row = artifact
+                .procedures()
+                .iter()
+                .find(|p| p.locator().declaration().last_segment_name() == Some("run"))
+                .unwrap();
+            let root = artifact.procedure_handle(row.id()).unwrap();
+            let site = root.semantics().call_sites().first().unwrap();
+            assert_eq!(root.semantics().certified_call(site.id).is_some(), exact);
+            let call = root.call_site_handle(site.id).unwrap();
+            let point = root.point_handle(site.point).unwrap();
+            let normal = root
+                .point_handle(site.normal_continuation.target().unwrap())
+                .unwrap();
+            let receiver =
+                ValueFlowCarrier::for_value(root.value_handle(site.receiver.unwrap()).unwrap());
+            let result =
+                ValueFlowCarrier::for_value(root.value_handle(site.result.unwrap()).unwrap());
+            let outcome = workspace
+                .semantic_oracle_provider()
+                .procedure_relations(
+                    &root,
+                    &OracleCallContext::empty(),
+                    &mut SemanticRequest::new(&mut semantic_budget, &cancellation),
+                )
+                .unwrap();
+            let status = SemanticInputStatus::from_outcome(&outcome);
+            let snapshot = outcome.available_value().unwrap().clone();
+            let mut sources =
+                vec![ValueFlowSourceSpec::at_point(&point, 0, receiver.clone()).unwrap()];
+            let slot = if exact {
+                let Some(ClosedCallSlots::Available(slots)) = snapshot.closed_call_slots(site.id)
+                else {
+                    panic!("certified cells absent")
+                };
+                let removed = u32::from(argument.is_empty());
+                let location = slots
+                    .iter()
+                    .find(|(index, _)| *index == removed)
+                    .unwrap()
+                    .1
+                    .clone();
+                let slot = ValueFlowCarrier::from(&ValueFlowEndpoint::Location(Box::new(location)));
+                sources.push(ValueFlowSourceSpec::new(
+                    ValueFlowEventKey::at_point(&point, 1, ValueFlowEventKind::Source).unwrap(),
+                    point.clone(),
+                    ValueFlowObservationPhase::BeforeEffects,
+                    slot.clone(),
+                    ProofStatus::Proven,
+                    EvidenceCompleteness::Complete,
+                ));
+                Some(slot)
+            } else {
+                None
+            };
+            let path = vec![PatternProjectionStep::Named("field".into())].into_boxed_slice();
+            let (sink_point, sink_carrier) = if case == "projected-demand" {
+                let relation = snapshot.relations().iter().find(|relation| {
+                    matches!(relation.kind, ValueFlowRelationKind::MemoryLoad)
+                        && matches!(&relation.source, ValueFlowEndpoint::Location(location) if location.path().selectors().iter().any(|selector| matches!(selector, AccessSelector::Field(_))))
+                }).expect("product Python field load");
+                (
+                    relation.point.clone(),
+                    ValueFlowCarrier::from(&relation.source),
+                )
+            } else {
+                (normal, result)
+            };
+            let sink = ValueFlowSinkSpec::at_point(&sink_point, 0, sink_carrier).unwrap();
+            let evidence = SemanticModelActivationEvidence {
+                authored_block: None,
+                language: "python".into(),
+                ecosystem: "python".into(),
+                package: None,
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                verified_raw_artifacts: Vec::new(),
+                production_input_digest: None,
+            };
+            let target = UnmaterializedExternalTarget::new_modeled(
+                "builtins.list",
+                "pop",
+                SemanticLanguage::Standard(Language::Python),
+                u32::try_from(site.arguments.len()).unwrap(),
+                true,
+            )
+            .unwrap()
+            .with_python_formal_shape_for_test(evidence, 1, 0)
+            .with_python_mapping_for_test(Some(
+                (0..u32::try_from(site.arguments.len()).unwrap()).collect(),
+            ))
+            .with_call_arguments(site.arguments.as_ref());
+            let kind = DispatchBoundaryKind::External(Some(target.locator().clone()));
+            let provenance = OracleRelationArena::new(
+                OracleRelationOwner::Dispatch(call.clone()),
+                vec![
+                    OracleRelationRecord::dispatch_boundary(
+                        kind.clone(),
+                        [root.evidence_handle(site.evidence).unwrap()],
+                        OracleLimits::default(),
+                    )
+                    .unwrap(),
+                ],
+                OracleLimits::default(),
+            )
+            .unwrap()
+            .handle(OracleRelationId::new(0))
+            .unwrap();
+            let boundary = DispatchBoundary {
+                kind: kind.clone(),
+                executed_external_target: None,
+                from_import_boundary: false,
+                external_callee_identity: None,
+                exact_external_target: None,
+                unmaterialized_external_target: Some(target.clone()),
+                proof: ProofStatus::Proven,
+                completeness: EvidenceCompleteness::Complete,
+                partial_cause: None,
+                provenance: vec![provenance].into_boxed_slice(),
+            };
+            let origin = ExternalSummaryOrigin::new(
+                ExternalSummaryModelId::new("test.pop").unwrap(),
+                ExternalSummaryContentHash::hash_bytes(b"pop"),
+                1,
+                true,
+            )
+            .unwrap();
+            let formal_locator = target.formal_summary_locator(1);
+            let internal = ExternalSummaryTarget::internal_summary_locator(
+                &formal_locator,
+                origin.model().as_str(),
+            )
+            .unwrap();
+            let root_key = root.artifact().key();
+            let artifact_key = SemanticArtifactKey::new(
+                internal.mount(),
+                internal.path().clone(),
+                internal.language(),
+                root_key.revision(),
+                root_key.adapter().clone(),
+                root_key.ir_version(),
+                root_key.configuration(),
+                root_key.dependencies(),
+            );
+            let schema = SummarySchemaVersion::CURRENT;
+            let semantics = SummarySemanticsVersion::hash_bytes(b"test");
+            let context = SummaryContextKey::hash_bytes(b"test");
+            let behavior = SummaryBehaviorKey::hash_bytes(b"test");
+            let identity = ProcedureSummaryIdentity::new(
+                artifact_key,
+                internal.declaration().clone(),
+                schema,
+                semantics,
+                context,
+                behavior,
+                SummaryOrigin::External(origin.clone()),
+            );
+            let transfer = SummaryTransfer::try_new(
+                SummaryPort::Receiver,
+                SummaryExit::try_new(
+                    SummaryExitKind::Normal,
+                    SummaryPort::NormalReturn.projected(
+                        matches!(case, "projected-summary" | "ordinary-projected-summary")
+                            .then_some(&path),
+                    ),
+                )
+                .unwrap(),
+                SummaryEvidence::proven_complete(),
+            )
+            .unwrap();
+            let coverage = [SummaryDimension::ValueTransfer, SummaryDimension::Effect]
+                .into_iter()
+                .map(|dimension| {
+                    SummaryDimensionClaim::new(dimension, SummaryDimensionStatus::Complete).unwrap()
+                })
+                .collect();
+            let summary = SemanticProcedureSummary::try_new_with_coverage(
+                ProcedureSummaryKey::try_new(identity, &[], None).unwrap(),
+                vec![transfer],
+                vec![],
+                vec![],
+                SummaryCompleteness::Complete,
+                coverage,
+            )
+            .unwrap();
+            let binding = UnmaterializedExternalSummaryCallShapeBinding {
+                actual_locator: target.locator().clone(),
+                formal_locator,
+                actual_to_formal: Some((0..u32::try_from(site.arguments.len()).unwrap()).collect()),
+                receiver_binds_first_formal: false,
+                model_id: origin.model().as_str().into(),
+                content: origin.content().digest(),
+                contract_version: 1,
+                covers_overrides: true,
+            };
+            let compatibility = ExternalSummaryCompatibilityKey::new(
+                schema,
+                semantics,
+                context,
+                behavior,
+                root_key.dependencies(),
+                UnmodeledCallBehavior::RequireModel,
+            );
+            let models =
+                ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
+                    vec![],
+                    vec![(binding, summary)],
+                    compatibility,
+                )
+                .unwrap();
+            assert_eq!(
+                models.summary_for_boundary(&kind).unwrap().1.authority,
+                ExternalSummaryShapeAuthority::ResolverValidated
+            );
+            let boundary = if case.starts_with("unresolved-") {
+                let kind = DispatchBoundaryKind::Unresolved;
+                let provenance = OracleRelationArena::new(
+                    OracleRelationOwner::Dispatch(call.clone()),
+                    vec![
+                        OracleRelationRecord::dispatch_boundary(
+                            kind.clone(),
+                            [root.evidence_handle(site.evidence).unwrap()],
+                            OracleLimits::default(),
+                        )
+                        .unwrap(),
+                    ],
+                    OracleLimits::default(),
+                )
+                .unwrap()
+                .handle(OracleRelationId::new(0))
+                .unwrap();
+                DispatchBoundary {
+                    kind,
+                    unmaterialized_external_target: None,
+                    provenance: vec![provenance].into_boxed_slice(),
+                    ..boundary
+                }
+            } else {
+                boundary
+            };
+            let plan = ValueFlowPlan::with_external_summary_inputs(
+                root.clone(),
+                vec![ValueFlowInput::new(snapshot, status)],
+                vec![],
+                sources,
+                vec![sink],
+                vec![],
+                UnmodeledCallBehavior::RequireModel,
+                vec![],
+                models,
+                std::slice::from_ref(&boundary),
+                Vec::new(),
+            );
+            if matches!(case, "projected-summary" | "ordinary-projected-summary") {
+                assert!(
+                    matches!(plan, Err(ValueFlowPlanError::InvalidSummaryLocationPort)),
+                    "Python cannot represent this selected result-field projection"
+                );
+                continue;
+            }
+            let plan = plan.unwrap();
+            let receiver_source = plan
+                .sources()
+                .find(|(_, spec)| spec.carrier() == &receiver)
+                .unwrap()
+                .0;
+            let slot_source = slot.as_ref().map(|slot| {
+                plan.sources()
+                    .find(|(_, spec)| spec.carrier() == slot)
+                    .unwrap()
+                    .0
+            });
+            let mut actual_boundary = boundary;
+            if case == "unproven" {
+                actual_boundary.proof = ProofStatus::Unproven("test unresolved target".into());
+            }
+            if case == "changed-shape" {
+                actual_boundary
+                    .unmaterialized_external_target
+                    .as_mut()
+                    .unwrap()
+                    .resolver_owned_call_shape = false;
+            }
+            let provider = Injected {
+                inner: workspace.icfg_provider(),
+                call,
+                boundary: actual_boundary,
+                case,
+            };
+            let mut solver_budget = SolverBudget::default();
+            let solved = solve_value_flow_with_summaries(
+                &root,
+                &provider,
+                &plan,
+                &mut semantic_budget,
+                &mut DataflowRequest::new(&mut solver_budget, &cancellation),
+            )
+            .unwrap();
+            let found = |id| {
+                solved
+                    .meetings()
+                    .iter()
+                    .any(|meeting| meeting.source() == id)
+            };
+            if matches!(
+                case,
+                "unresolved-gap" | "unresolved-budget" | "named-budget"
+            ) {
+                assert!(
+                    !solved.is_complete(),
+                    "caller evaluation refusal remains incomplete"
+                );
+            }
+            if case == "named-budget" {
+                assert!(
+                    !plan.execution_result_complete_accepting_authored_summaries(solved.result()),
+                    "an ordinary complete model must not erase the caller's budget refusal"
+                );
+            }
+            if case == "projected-demand" {
+                assert!(
+                    !solved.is_complete(),
+                    "scalar summary must not close an unsupported return-field demand"
+                );
+            }
+            assert_eq!(
+                found(receiver_source),
+                matches!(
+                    case,
+                    "ordinary"
+                        | "unproven"
+                        | "changed-shape"
+                        | "projected-summary"
+                        | "named-budget"
+                ),
+                "coarse receiver-to-result is replaced only at the exact call"
+            );
+            if let Some(slot_source) = slot_source {
+                assert_eq!(
+                    found(slot_source),
+                    matches!(case, "exact" | "unresolved-only"),
+                    "only the admissible certificate transfers the slot"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod call_to_return_kill_regression {
+    use super::*;
+    use crate::analyzer::semantic::{CancellationToken, ControlEdgeKind, SemanticRequest};
+    use crate::analyzer::{AnalyzerConfig, Language};
+    use crate::inline_project::InlineTestProject;
+    use crate::value_flow::{
+        ValueFlowEdgeKillSpec, ValueFlowEventKey, ValueFlowEventKind, ValueFlowObservationPhase,
+        ValueFlowSourceSpec, ValueFlowSources,
+    };
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#13791: ordinary edge kills must not kill call-to-return flows")]
+    fn unmarked_kill_does_not_apply_on_call_to_return() {
+        let project = InlineTestProject::with_language(Language::Go)
+            .file(
+                "flow.go",
+                "package fixture\nfunc run(value string) string { return value }\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("flow.go"),
+                &mut SemanticRequest::new(&mut budget, &CancellationToken::default()),
+            )
+            .unwrap()
+            .available_value()
+            .unwrap()
+            .clone();
+        let root = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("run"))
+            .and_then(|p| artifact.procedure_handle(p.id()))
+            .unwrap();
+        let control = root
+            .semantics()
+            .control_edges()
+            .iter()
+            .find(|e| e.kind == ControlEdgeKind::Normal)
+            .unwrap();
+        let point = root.point_handle(control.source_point).unwrap();
+        let target = root.point_handle(control.target_point).unwrap();
+        let carrier =
+            ValueFlowCarrier::Port(ProcedurePortHandle::parameter(root.clone(), 0).unwrap());
+        let key = ValueFlowEventKey::at_point(&point, 0, ValueFlowEventKind::Source).unwrap();
+        let spec = ValueFlowSourceSpec::new(
+            key.clone(),
+            point.clone(),
+            ValueFlowObservationPhase::BeforeEffects,
+            carrier.clone(),
+            ProofStatus::Proven,
+            EvidenceCompleteness::Complete,
+        );
+        let mut sources = ValueFlowSources::from(vec![spec]);
+        let id = sources.id_for_key(&key).unwrap();
+        let list = sources.intern_list(vec![id]);
+        let kill = ValueFlowEdgeKillSpec {
+            call_to_return: false,
+            point: point.clone(),
+            target: target.id(),
+            kind: ControlEdgeKind::Normal,
+            carrier: carrier.clone(),
+            sources: list,
+            labels: None,
+        };
+        let plan = ValueFlowPlan::try_new_with_edge_kills(
+            root,
+            Vec::new(),
+            Vec::new(),
+            sources,
+            Vec::new(),
+            vec![kill],
+        )
+        .unwrap();
+        assert_eq!(
+            plan.edge_kills(&point, target.id(), ControlEdgeKind::Normal)
+                .len(),
+            1
+        );
+        let id = plan.source_id_for_key(&key).unwrap();
+        let carrier_id = plan
+            .carrier_id_for_key(&carrier.stable_key().unwrap())
+            .unwrap();
+        let fact = ValueFlowFact::carrier_fact(id, carrier_id, ValueFlowUncertainty::empty());
+        struct Output(Vec<ValueFlowFact>);
+        impl DataflowOutput<ValueFlowFact> for Output {
+            fn emit(&mut self, value: ValueFlowFact) -> bool {
+                self.0.push(value);
+                true
+            }
+        }
+        let mut out = Output(Vec::new());
+        let edge = DataflowEdge::new(
+            IcfgEdgeKind::CallToNormalContinuation,
+            None,
+            &point,
+            &target,
+            &ProofStatus::Proven,
+            &EvidenceCompleteness::Complete,
+        );
+        ValueFlowProblem::new(&plan).boundary_transfer(edge, fact, &mut out);
+        assert!(
+            out.0.contains(&fact),
+            "unmarked kill must leave the fact live"
+        );
     }
 }

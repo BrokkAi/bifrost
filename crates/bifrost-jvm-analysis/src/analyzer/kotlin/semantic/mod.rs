@@ -57,7 +57,9 @@ use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
 use brokk_bifrost_core::analyzer::tree_walk::WalkControl;
 
-use brokk_bifrost_core::analyzer::tree_walk::try_walk_named_tree_preorder;
+use brokk_bifrost_core::analyzer::tree_walk::{
+    try_walk_named_tree_preorder, try_walk_named_tree_preorder_with_parent,
+};
 
 use crate::analyzer::KotlinAnalyzer;
 
@@ -135,7 +137,7 @@ impl ProgramSemanticsLowerer for KotlinSemanticLowerer {
         cancellation: &CancellationToken,
         _memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Result<SemanticOutcome<Vec<ProcedureSemanticsParts>>, SemanticProviderError> {
-        let (mut specs, initial_work, inventory_work) =
+        let (mut specs, mut initial_work, inventory_work) =
             match enumerate_procedures(file, prepared, budget, cancellation)? {
                 ProcedureEnumeration::Complete {
                     value,
@@ -208,6 +210,7 @@ impl ProgramSemanticsLowerer for KotlinSemanticLowerer {
                                 name: capture.name.into(),
                                 declaration_start: capture.declaration_start,
                                 mutable: capture.mutable,
+                                formal: capture.formal,
                             })
                             .collect(),
                     },
@@ -231,6 +234,39 @@ impl ProgramSemanticsLowerer for KotlinSemanticLowerer {
             });
         };
 
+        let properties =
+            match properties::property_index(file, prepared, budget, cancellation, inventory_work)?
+            {
+                ProcedureInventoryOutcome::Complete {
+                    value,
+                    inventory_work: work,
+                    ..
+                } => {
+                    initial_work =
+                        initial_work.conservative_add(work.saturating_sub(inventory_work));
+                    value
+                }
+                ProcedureInventoryOutcome::ExceededBudget { exceeded, work } => {
+                    return Ok(SemanticOutcome::ExceededBudget {
+                        partial: None,
+                        exceeded,
+                        work,
+                    });
+                }
+                ProcedureInventoryOutcome::Cancelled { work } => {
+                    return Ok(SemanticOutcome::Cancelled {
+                        partial: None,
+                        work,
+                    });
+                }
+                ProcedureInventoryOutcome::Unknown { work } => {
+                    return Ok(SemanticOutcome::Unknown {
+                        partial: None,
+                        work,
+                    });
+                }
+            };
+
         // A nested callable's capture slot only has a lexical-parent binding
         // when that parent publishes one while lowering its own closure
         // creation. Kotlin lowers a local `fun` as a direct call and never
@@ -251,6 +287,7 @@ impl ProgramSemanticsLowerer for KotlinSemanticLowerer {
                     &procedure_targets,
                     &constructible_types,
                     &value_classes,
+                    &properties,
                     capture_binding_expected,
                     staged_budget,
                     cancellation,
@@ -339,6 +376,8 @@ fn kotlin_capabilities() -> SemanticCapabilities {
 
 mod control;
 mod inventory;
+#[expect(dead_code)]
+mod properties;
 mod syntax;
 pub(crate) use syntax::declaration_container_kind;
 
@@ -424,9 +463,11 @@ struct CleanupRegion<'tree> {
 
 struct LoweringContext<'tree, 'targets> {
     prepared: &'tree PreparedSyntaxTree,
+    properties: &'targets properties::PropertyIndex<'tree>,
     session: ProcedureLoweringSession<'targets>,
     expression_values: HashMap<usize, ValueId>,
     parameters: HashMap<Box<str>, ValueId>,
+    formal_values: HashMap<usize, ValueId>,
     locals: HashMap<Box<str>, Vec<LocalBinding>>,
     /// Kotlin primitive scalar types proven for local and parameter values.
     scalar_types: HashMap<ValueId, KotlinScalarType>,
@@ -456,6 +497,7 @@ struct LoweringContext<'tree, 'targets> {
     /// The return type this procedure's declaration writes, when it writes one.
     declared_return_type: Option<Node<'tree>>,
     receiver: Option<ValueId>,
+    has_dispatch_receiver: bool,
     captured_receiver: Option<ValueId>,
     captured_bindings: HashMap<Box<str>, ValueId>,
     /// The label a `return@label` may name to leave *this* procedure, set for a

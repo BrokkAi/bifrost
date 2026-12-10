@@ -25,11 +25,11 @@ use brokk_bifrost_analysis::analyzer::IAnalyzer;
 use brokk_bifrost_analysis::analyzer::canonical_hash::is_lower_sha256;
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelProvenance;
 use brokk_bifrost_analysis::workspace_document::{WorkspaceDirectoryEntry, WorkspaceRoot};
-use brokk_bifrost_rql::structural::identifier_typos::IdentifierTypoTable;
+use brokk_bifrost_rql_api::structural::identifier_typos::IdentifierTypoTable;
 use serde::{Deserialize, Serialize};
 
+use super::identity::PolicySemanticHashExt;
 use super::locator::is_qualified_locator_code;
-use super::retained::{RetainedSize, retained_extra, retained_size_with_extras};
 use super::{
     CatalogRegistryLimits, LoadedPolicy, PolicyId, PolicyRegistry, PolicyRegistryError,
     PolicyRegistryLimits, PolicySemanticHash, PolicySourceIdentity, ResolvedPolicyLocator,
@@ -770,6 +770,7 @@ fn describe_rejections<'a>(rejections: impl IntoIterator<Item = &'a RejectedPoli
         format_args!("rejected policy packs"),
         items.iter(),
     )
+    .into_string()
 }
 
 /// A rejected pack or policy as one built-in selection must report it.
@@ -824,68 +825,19 @@ pub struct BuiltInPolicyManifestEntry {
     pub activation: PolicyActivation,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BuiltInPolicySelection {
-    pub packs: Vec<String>,
-    pub categories: Vec<String>,
-    pub policy_ids: Vec<String>,
-    /// Policies removed after the positive selectors resolve. Each one must
-    /// name a policy that those selectors selected (issue 3721).
-    pub excluded_policy_ids: Vec<String>,
-}
+pub use brokk_bifrost_policy_api::BuiltInPolicySelection;
 
-impl BuiltInPolicySelection {
-    /// True when no selector of any kind was named. An exclusion is a
-    /// selector, so it never falls through to the zero-configuration default.
-    pub fn is_empty(&self) -> bool {
-        self.packs.is_empty()
-            && self.categories.is_empty()
-            && self.policy_ids.is_empty()
-            && self.excluded_policy_ids.is_empty()
+pub use brokk_bifrost_policy_api::BuiltInPolicySelectionRecord;
+
+impl brokk_bifrost_policy_api::SelectionRecordCatalog for BuiltInPolicyCatalog {
+    fn selection_digest(&self) -> &str {
+        self.digest()
     }
 }
 
-/// The built-in selection behind one run, recorded in the run's report. It
-/// names the shipped catalog, the policies that ran, and the policies an
-/// exclusion removed, so a consumer can tell a deliberate non-run from a
-/// policy the selection never reached.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct BuiltInPolicySelectionRecord {
-    catalog_digest: String,
-    selected_policy_ids: Vec<String>,
-    excluded_policy_ids: Vec<String>,
-}
-
-impl BuiltInPolicySelectionRecord {
-    pub fn new(
-        catalog: &BuiltInPolicyCatalog,
-        selected: &[SelectedBuiltInPolicy<'_>],
-        excluded_policy_ids: &[String],
-    ) -> Self {
-        let mut excluded_policy_ids = excluded_policy_ids.to_vec();
-        excluded_policy_ids.sort();
-        excluded_policy_ids.dedup();
-        Self {
-            catalog_digest: catalog.digest().to_owned(),
-            selected_policy_ids: selected
-                .iter()
-                .map(|policy| policy.manifest.id.clone())
-                .collect(),
-            excluded_policy_ids,
-        }
-    }
-}
-
-impl RetainedSize for BuiltInPolicySelectionRecord {
-    fn retained_size(&self) -> usize {
-        retained_size_with_extras(
-            self,
-            [
-                retained_extra(&self.catalog_digest),
-                retained_extra(&self.selected_policy_ids),
-                retained_extra(&self.excluded_policy_ids),
-            ],
-        )
+impl brokk_bifrost_policy_api::SelectionRecordPolicy for SelectedBuiltInPolicy<'_> {
+    fn selection_policy_id(&self) -> &str {
+        &self.manifest.id
     }
 }
 
@@ -1643,6 +1595,7 @@ impl BuiltInPolicyCatalog {
             format_args!("; these rejected packs and policies may have declared it"),
             lost.iter(),
         )
+        .into_string()
     }
 }
 
@@ -2540,7 +2493,7 @@ pub(crate) fn catalog_identifier_typos_gap() -> Option<String> {
 /// canonical plan is the policy's executable identity, so every query that
 /// can affect its answer appears in it.
 pub(crate) fn policy_reads_identifier_typos(policy: &LoadedPolicy) -> bool {
-    let label = brokk_bifrost_rql::query::JsRule::MisspelledIdentifier.label();
+    let label = brokk_bifrost_rql_api::query::JsRule::MisspelledIdentifier.label();
     let plan = policy.to_canonical_semantic_json();
     let mut pending = vec![&plan];
     while let Some(value) = pending.pop() {
@@ -2622,44 +2575,8 @@ pub(crate) fn catalog_registry_gap() -> Option<String> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuiltInPolicyError {
-    code: &'static str,
-    message: String,
-}
+pub use brokk_bifrost_policy_api::BuiltInPolicyError;
 
-impl BuiltInPolicyError {
-    const CATALOG_CODE: &'static str = "built-in-policy-catalog-invalid";
-
-    fn new(message: impl Into<String>) -> Self {
-        Self {
-            code: Self::CATALOG_CODE,
-            message: message.into(),
-        }
-    }
-
-    fn with_code(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-
-    /// The typed diagnostic code. Locator failures keep the code raised by the
-    /// loaded-policy boundary, such as `qualified-call-locator-inactive-model`
-    /// or `qualified-call-locator-ambiguous`.
-    pub const fn code(&self) -> &'static str {
-        self.code
-    }
-}
-
-impl fmt::Display for BuiltInPolicyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for BuiltInPolicyError {}
 /// Extracted premium policy archives: each directory holds a
 /// `policy-bundle.json` index and the `.rqlp` files it lists. The variable is
 /// one directory or an OS path list (the `PATH` syntax).
@@ -2961,6 +2878,199 @@ pub fn policy_bundles() -> Result<&'static PolicyBundles, BuiltInPolicyError> {
     Ok(POLICY_BUNDLES.get_or_init(|| bundles))
 }
 
+// Host-facing projections omit the backend-only state used to decide whether
+// rejected packs make a selection incomplete. The decision is made here.
+impl From<PolicyActivation> for brokk_bifrost_policy_api::CatalogPolicyActivation {
+    fn from(value: PolicyActivation) -> Self {
+        match value {
+            PolicyActivation::Default => Self::Default,
+            PolicyActivation::OptIn => Self::OptIn,
+        }
+    }
+}
+
+impl From<&BuiltInPolicyManifestEntry> for brokk_bifrost_policy_api::CatalogPolicyManifest {
+    fn from(entry: &BuiltInPolicyManifestEntry) -> Self {
+        Self {
+            path: entry.path.clone(),
+            id: entry.id.clone(),
+            authored_hash: entry.authored_hash.clone(),
+            resolved_semantic_hash: entry.resolved_semantic_hash.clone(),
+            category: entry.category.clone(),
+            supported_languages: entry.supported_languages.clone(),
+            required_capabilities: entry.required_capabilities.clone(),
+            severity_rationale: entry.severity_rationale.clone(),
+            remediation: entry.remediation.clone(),
+            activation: entry.activation.into(),
+        }
+    }
+}
+
+impl From<&BuiltInPolicyCatalogManifest> for brokk_bifrost_policy_api::CatalogManifest {
+    fn from(document: &BuiltInPolicyCatalogManifest) -> Self {
+        use brokk_bifrost_policy_api as api;
+        Self {
+            schema_version: document.schema_version,
+            packs: document
+                .packs
+                .iter()
+                .map(|pack| api::CatalogPackManifest {
+                    schema_version: pack.schema_version,
+                    id: pack.id.clone(),
+                    version: pack.version.clone(),
+                    name: pack.name.clone(),
+                    description: pack.description.clone(),
+                    policies: pack.policies.iter().map(Into::into).collect(),
+                    catalogs: pack
+                        .catalogs
+                        .iter()
+                        .map(|file| api::CatalogFile {
+                            path: file.path.clone(),
+                            semantic_hash: file.semantic_hash.clone(),
+                        })
+                        .collect(),
+                    identifier_typos: pack.identifier_typos.as_ref().map(|file| {
+                        api::CatalogDataFile {
+                            path: file.path.clone(),
+                            content_hash: file.content_hash.clone(),
+                        }
+                    }),
+                })
+                .collect(),
+            rejected_packs: document
+                .rejected_packs
+                .iter()
+                .map(|pack| api::CatalogRejectedPack {
+                    pack: pack.pack.clone(),
+                    reason: match pack.reason {
+                        PolicyPackRejection::NotAPack => api::CatalogPackRejection::NotAPack,
+                        PolicyPackRejection::UnsupportedEntry => {
+                            api::CatalogPackRejection::UnsupportedEntry
+                        }
+                        PolicyPackRejection::InvalidManifest => {
+                            api::CatalogPackRejection::InvalidManifest
+                        }
+                        PolicyPackRejection::InvalidContent => {
+                            api::CatalogPackRejection::InvalidContent
+                        }
+                        PolicyPackRejection::Conflict => api::CatalogPackRejection::Conflict,
+                    },
+                    message: pack.message.clone(),
+                })
+                .collect(),
+            rejected_policies: document
+                .rejected_policies
+                .iter()
+                .map(|policy| api::CatalogRejectedPolicy {
+                    pack: policy.pack.clone(),
+                    id: policy.id.clone(),
+                    path: policy.path.clone(),
+                    category: policy.category.clone(),
+                    activation: policy.activation.into(),
+                    reason: match policy.reason {
+                        PolicyRejection::StalePolicyPin => {
+                            api::CatalogPolicyRejection::StalePolicyPin
+                        }
+                        PolicyRejection::InvalidPolicySource => {
+                            api::CatalogPolicyRejection::InvalidPolicySource
+                        }
+                    },
+                    message: policy.message.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+struct SelectedCatalogPolicyHandle {
+    manifest: brokk_bifrost_policy_api::CatalogPolicyManifest,
+    input: brokk_bifrost_policy_api::PolicyEvaluationInput,
+}
+
+impl brokk_bifrost_policy_api::SelectedBuiltInPolicyHandle for SelectedCatalogPolicyHandle {
+    fn manifest(&self) -> &brokk_bifrost_policy_api::CatalogPolicyManifest {
+        &self.manifest
+    }
+
+    fn into_policy_input(self: Box<Self>) -> brokk_bifrost_policy_api::PolicyEvaluationInput {
+        self.input
+    }
+}
+
+impl From<BuiltInRejectionNotice> for brokk_bifrost_policy_api::CatalogRejectionNotice {
+    fn from(notice: BuiltInRejectionNotice) -> Self {
+        use brokk_bifrost_policy_api::CatalogRejectionKind;
+        Self {
+            kind: match &notice.rejection {
+                BuiltInRejection::Pack(_) => CatalogRejectionKind::Pack,
+                BuiltInRejection::Policy(_) => CatalogRejectionKind::Policy,
+            },
+            message: notice.rejection.to_string(),
+            selection_incomplete: notice.selection_incomplete,
+        }
+    }
+}
+
+impl brokk_bifrost_policy_api::BuiltInPolicyCatalogHandle for BuiltInPolicyCatalog {
+    fn digest(&self) -> &str {
+        self.digest()
+    }
+
+    fn document(&self) -> brokk_bifrost_policy_api::CatalogManifest {
+        self.document().into()
+    }
+
+    fn select(
+        &self,
+        selection: &BuiltInPolicySelection,
+    ) -> Result<
+        Vec<Box<dyn brokk_bifrost_policy_api::SelectedBuiltInPolicyHandle>>,
+        BuiltInPolicyError,
+    > {
+        self.select(selection).map(|selected| {
+            selected
+                .into_iter()
+                .map(|policy| {
+                    Box::new(SelectedCatalogPolicyHandle {
+                        manifest: policy.manifest().into(),
+                        input: brokk_bifrost_policy_api::PolicyEvaluationInput::selected_builtin(
+                            policy,
+                        ),
+                    })
+                        as Box<dyn brokk_bifrost_policy_api::SelectedBuiltInPolicyHandle>
+                })
+                .collect()
+        })
+    }
+
+    fn rejection_notices(
+        &self,
+        selection: &BuiltInPolicySelection,
+    ) -> Vec<brokk_bifrost_policy_api::CatalogRejectionNotice> {
+        use brokk_bifrost_policy_api::{CatalogRejectionKind, CatalogRejectionNotice};
+        self.rejection_notices(selection)
+            .into_iter()
+            .map(|notice| CatalogRejectionNotice {
+                kind: match &notice.rejection {
+                    BuiltInRejection::Pack(_) => CatalogRejectionKind::Pack,
+                    BuiltInRejection::Policy(_) => CatalogRejectionKind::Policy,
+                },
+                message: notice.rejection.to_string(),
+                selection_incomplete: notice.selection_incomplete,
+            })
+            .collect()
+    }
+}
+
+impl brokk_bifrost_policy_api::PolicyBundlesHandle for PolicyBundles {
+    fn take_selected(
+        &self,
+        selection: &mut BuiltInPolicySelection,
+    ) -> Result<Vec<brokk_bifrost_policy_api::PolicyEvaluationInput>, BuiltInPolicyError> {
+        self.take_selected(selection)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3080,6 +3190,112 @@ mod tests {
             ))
             .with_source("policies/deferred.rqlp", DEFERRED_QUALIFIED_POLICY),
         ]))
+    }
+
+    #[test]
+    fn catalog_handle_preserves_wire_schema_selection_and_rejections() {
+        use brokk_bifrost_policy_api::{
+            BuiltInPolicyCatalogHandle, CatalogManifest, CatalogRejectionKind,
+        };
+        use schemars::JsonSchema;
+
+        fn schema<T: JsonSchema>() -> serde_json::Value {
+            serde_json::to_value(
+                schemars::generate::SchemaSettings::draft2020_12()
+                    .for_serialize()
+                    .into_generator()
+                    .into_root_schema_for::<T>(),
+            )
+            .unwrap()
+        }
+
+        assert_eq!(
+            schema::<BuiltInPolicyCatalogManifest>(),
+            schema::<CatalogManifest>()
+        );
+
+        let mut catalog = deferred_catalog(None).unwrap();
+        let pack = &mut catalog.document.packs[0];
+        pack.catalogs.push(PolicyCatalogFile {
+            path: "data/catalog.json".into(),
+            semantic_hash: "catalog-hash".into(),
+        });
+        pack.identifier_typos = Some(PolicyDataFile {
+            path: "data/typos.txt".into(),
+            content_hash: "typos-hash".into(),
+        });
+        catalog.document.rejected_packs.push(RejectedPolicyPack {
+            pack: "rejected.pack".into(),
+            reason: PolicyPackRejection::InvalidContent,
+            message: "invalid content".into(),
+            may_supply: PackSupplies::UNKNOWN,
+            declared_policy_ids: vec!["missing.policy".into()],
+        });
+        catalog.document.rejected_policies.push(RejectedPolicy {
+            pack: "test.issue-3316".into(),
+            id: "missing.policy".into(),
+            path: "policies/missing.rqlp".into(),
+            category: "correctness".into(),
+            activation: PolicyActivation::Default,
+            reason: PolicyRejection::StalePolicyPin,
+            message: "stale pin".into(),
+        });
+        let handle: &dyn BuiltInPolicyCatalogHandle = &catalog;
+        assert_eq!(
+            serde_json::to_value(catalog.document()).unwrap(),
+            serde_json::to_value(handle.document()).unwrap(),
+        );
+
+        for selection in [
+            BuiltInPolicySelection {
+                packs: vec!["test.issue-3316".into()],
+                ..Default::default()
+            },
+            BuiltInPolicySelection {
+                policy_ids: vec!["test.issue-3316.deferred".into()],
+                ..Default::default()
+            },
+            BuiltInPolicySelection::default(),
+        ] {
+            let concrete = catalog.select(&selection).unwrap();
+            let projected = handle.select(&selection).unwrap();
+            assert_eq!(concrete.len(), projected.len());
+            for (original, projected) in concrete.into_iter().zip(projected) {
+                assert_eq!(
+                    serde_json::to_value(original.manifest()).unwrap(),
+                    serde_json::to_value(projected.manifest()).unwrap(),
+                );
+                assert_eq!(
+                    crate::PolicyEvaluationInput::selected_builtin(original),
+                    crate::PolicyEvaluationInput::selected_builtin(projected),
+                );
+            }
+            let concrete_notices = catalog.rejection_notices(&selection);
+            let projected_notices = handle.rejection_notices(&selection);
+            assert_eq!(concrete_notices.len(), projected_notices.len());
+            for (original, projected) in concrete_notices.into_iter().zip(projected_notices) {
+                assert_eq!(
+                    projected.selection_incomplete,
+                    original.selection_incomplete
+                );
+                assert_eq!(projected.message, original.rejection.to_string());
+                assert_eq!(
+                    projected.kind,
+                    match original.rejection {
+                        BuiltInRejection::Pack(_) => CatalogRejectionKind::Pack,
+                        BuiltInRejection::Policy(_) => CatalogRejectionKind::Policy,
+                    }
+                );
+            }
+        }
+        let invalid = BuiltInPolicySelection {
+            policy_ids: vec!["not.a.policy".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            catalog.select(&invalid).unwrap_err(),
+            handle.select(&invalid).err().unwrap()
+        );
     }
 
     #[test]

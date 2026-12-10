@@ -46,8 +46,6 @@ use crate::analyzer::semantic::ProofStatus;
 
 use crate::analyzer::semantic::SemanticArtifact;
 
-use crate::analyzer::semantic::SemanticBudgetExceeded;
-
 use crate::analyzer::semantic::SemanticCallSite;
 
 use crate::analyzer::semantic::SemanticCapability;
@@ -90,9 +88,9 @@ use crate::analyzer::semantic::ValueFlowKind;
 
 use crate::analyzer::semantic::ValueId;
 
-use crate::analyzer::semantic_model::ParameterPassingMode;
+use brokk_bifrost_semantic_api::analyzer::semantic_model::ParameterPassingMode;
 
-use crate::analyzer::semantic_model::Signature;
+use brokk_bifrost_semantic_api::analyzer::semantic_model::Signature;
 
 use crate::analyzer::semantic::trace::DispatchQuality;
 
@@ -123,6 +121,8 @@ pub struct DispatchTargetGroup {
     pub completeness: EvidenceCompleteness,
     #[doc(hidden)]
     pub receiver_hint: bool,
+    #[doc(hidden)]
+    pub implementor_identity_partial: bool,
     #[doc(hidden)]
     pub native_incomplete_source_reason: Option<Box<str>>,
 }
@@ -660,22 +660,6 @@ pub fn dispatch_boundary_kind_locator_work(kind: &DispatchBoundaryKind) -> Seman
 }
 
 #[doc(hidden)]
-pub fn source_budget_exceeded(
-    request: &SemanticRequest<'_>,
-    maximum_source_bytes: usize,
-) -> (SemanticBudgetExceeded, SemanticWork) {
-    let work = SemanticWork {
-        source_bytes: maximum_source_bytes.saturating_add(1),
-        ..SemanticWork::default()
-    };
-    let exceeded = request.budget.check_admission(work).map_or_else(
-        |exceeded| exceeded,
-        |_| unreachable!("bounded source omission must exceed the remaining budget"),
-    );
-    (exceeded, work)
-}
-
-#[doc(hidden)]
 pub fn python_external_model_formals(signature: &Signature) -> Vec<FormalParameterSlot> {
     let call_range = Range {
         start_byte: 0,
@@ -800,6 +784,12 @@ pub fn retain_dispatch_candidate(
         }
         if matches!(candidate.completeness, EvidenceCompleteness::Complete) {
             existing.completeness = EvidenceCompleteness::Complete;
+            existing.partial_cause = None;
+        } else if matches!(existing.completeness, EvidenceCompleteness::Partial(_))
+            && (existing.partial_cause != candidate.partial_cause
+                || existing.partial_cause != Some(crate::analyzer::semantic::oracle::dispatch::DispatchCandidatePartialCause::ImplementorIdentity))
+        {
+            existing.partial_cause = Some(crate::analyzer::semantic::oracle::dispatch::DispatchCandidatePartialCause::Unattributed);
         }
         return false;
     }
@@ -1030,13 +1020,120 @@ fn procedure_range_handles(
     Ok(handles)
 }
 
+/// Request-local span lookup storage shared by source extents and exact
+/// declaration anchors. The payload retains its caller's artifact ownership.
+pub struct ProcedureSpanIndex<T> {
+    extents: Vec<(usize, usize, T)>,
+    max_ends: Vec<usize>,
+}
+
+impl<T: Copy> ProcedureSpanIndex<T> {
+    pub fn new(
+        extents: Vec<(usize, usize, T)>,
+        progress: &mut ProcedureLookupProgress<'_>,
+        compare: impl Fn(&T, &T) -> Ordering,
+    ) -> Result<Self, ProcedureRangeLookupStatus> {
+        let extents = sort_with_lookup_progress(extents, progress, |left, right| {
+            (left.0, left.1)
+                .cmp(&(right.0, right.1))
+                .then_with(|| compare(&left.2, &right.2))
+        })?;
+        let mut max_ends = vec![0; 2 * extents.len()];
+        for (index, (_, end, _)) in extents.iter().enumerate() {
+            progress.examine()?;
+            max_ends[extents.len() + index] = *end;
+        }
+        for index in (1..extents.len()).rev() {
+            progress.examine()?;
+            max_ends[index] = max_ends[2 * index].max(max_ends[2 * index + 1]);
+        }
+        Ok(Self { extents, max_ends })
+    }
+
+    pub fn visit_containing(
+        &self,
+        range: &Range,
+        progress: &mut ProcedureLookupProgress<'_>,
+        visit: impl FnMut(
+            usize,
+            usize,
+            &T,
+            &mut ProcedureLookupProgress<'_>,
+        ) -> Result<(), ProcedureRangeLookupStatus>,
+    ) -> Result<(), ProcedureRangeLookupStatus> {
+        self.visit_bounds(range.start_byte, range.end_byte, progress, visit)
+    }
+
+    /// Include boundary-aligned spans as well as either direction of
+    /// containment. Definition lookup still decides the matching category.
+    pub fn visit_overlapping(
+        &self,
+        range: &Range,
+        progress: &mut ProcedureLookupProgress<'_>,
+        visit: impl FnMut(
+            usize,
+            usize,
+            &T,
+            &mut ProcedureLookupProgress<'_>,
+        ) -> Result<(), ProcedureRangeLookupStatus>,
+    ) -> Result<(), ProcedureRangeLookupStatus> {
+        self.visit_bounds(range.end_byte, range.start_byte, progress, visit)
+    }
+
+    fn visit_bounds(
+        &self,
+        max_start: usize,
+        min_end: usize,
+        progress: &mut ProcedureLookupProgress<'_>,
+        mut visit: impl FnMut(
+            usize,
+            usize,
+            &T,
+            &mut ProcedureLookupProgress<'_>,
+        ) -> Result<(), ProcedureRangeLookupStatus>,
+    ) -> Result<(), ProcedureRangeLookupStatus> {
+        progress.examine()?;
+        let candidates =
+            progress.partition_point(&self.extents, |&(start, _, _)| start <= max_start)?;
+        let mut pending = Vec::with_capacity(2 * usize::BITS as usize);
+        let mut left = self.extents.len();
+        let mut right = left + candidates;
+        while left < right {
+            progress.examine()?;
+            if left % 2 == 1 {
+                pending.push(left);
+                left += 1;
+            }
+            if right % 2 == 1 {
+                right -= 1;
+                pending.push(right);
+            }
+            left /= 2;
+            right /= 2;
+        }
+        while let Some(node) = pending.pop() {
+            progress.examine()?;
+            if self.max_ends[node] < min_end {
+                continue;
+            }
+            if node < self.extents.len() {
+                assert!(pending.len() + 2 <= pending.capacity());
+                pending.extend([2 * node, 2 * node + 1]);
+                continue;
+            }
+            let (start, end, value) = &self.extents[node - self.extents.len()];
+            visit(*start, *end, value, progress)?;
+        }
+        Ok(())
+    }
+}
+
 /// A transient index of procedure source extents for one artifact window.
 /// A range-maximum tree skips disjoint owners even when a file-wide
 /// initializer overlaps many sibling procedures.
 pub struct ProcedureSourceRangeIndex<'a> {
     artifact: &'a Arc<SemanticArtifact>,
-    extents: Vec<(usize, usize, &'a ProcedureSemantics)>,
-    max_ends: Vec<usize>,
+    spans: ProcedureSpanIndex<&'a ProcedureSemantics>,
 }
 
 impl<'a> ProcedureSourceRangeIndex<'a> {
@@ -1068,8 +1165,8 @@ impl<'a> ProcedureSourceRangeIndex<'a> {
         use std::mem::size_of;
         size_of::<Self>()
             + 4 * size_of::<usize>()
-            + self.extents.capacity() * size_of::<(usize, usize, &ProcedureSemantics)>()
-            + self.max_ends.capacity() * size_of::<usize>()
+            + self.spans.extents.capacity() * size_of::<(usize, usize, &ProcedureSemantics)>()
+            + self.spans.max_ends.capacity() * size_of::<usize>()
     }
 
     pub fn new(
@@ -1082,23 +1179,10 @@ impl<'a> ProcedureSourceRangeIndex<'a> {
             let (start, end) = procedure_source_extent(procedure);
             extents.push((start, end, procedure));
         }
-        let extents = sort_with_lookup_progress(extents, progress, |left, right| {
-            (left.0, left.1, left.2.locator()).cmp(&(right.0, right.1, right.2.locator()))
+        let spans = ProcedureSpanIndex::new(extents, progress, |left, right| {
+            left.locator().cmp(right.locator())
         })?;
-        let mut max_ends = vec![0; 2 * extents.len()];
-        for (index, &(_, end, _)) in extents.iter().enumerate() {
-            progress.examine()?;
-            max_ends[extents.len() + index] = end;
-        }
-        for index in (1..extents.len()).rev() {
-            progress.examine()?;
-            max_ends[index] = max_ends[2 * index].max(max_ends[2 * index + 1]);
-        }
-        Ok(Self {
-            artifact,
-            extents,
-            max_ends,
-        })
+        Ok(Self { artifact, spans })
     }
 
     /// Look up one range at a time so scratch storage is bounded by the
@@ -1110,54 +1194,22 @@ impl<'a> ProcedureSourceRangeIndex<'a> {
     ) -> Result<Vec<ProcedureHandle>, ProcedureRangeLookupStatus> {
         let mut exact = Vec::new();
         let mut enclosing = Vec::new();
-        progress.examine()?;
-        let candidates =
-            progress.partition_point(&self.extents, |&(start, _, _)| start <= range.start_byte)?;
-        // A prefix has at most one node per tree level. Descending one
-        // subtree adds at most one pending sibling per level, so two machine
-        // word depths cover the stack without capacity growth.
-        let mut pending = Vec::with_capacity(2 * usize::BITS as usize);
-        let mut left = self.extents.len();
-        let mut right = left + candidates;
-        while left < right {
-            progress.examine()?;
-            if left % 2 == 1 {
-                pending.push(left);
-                left += 1;
-            }
-            if right % 2 == 1 {
-                right -= 1;
-                pending.push(right);
-            }
-            left /= 2;
-            right /= 2;
-        }
-        while let Some(node) = pending.pop() {
-            progress.examine()?;
-            if self.max_ends[node] < range.end_byte {
-                continue;
-            }
-            if node < self.extents.len() {
-                assert!(pending.len() + 2 <= pending.capacity());
-                pending.extend([2 * node, 2 * node + 1]);
-                continue;
-            }
-            let (start, end, procedure) = self.extents[node - self.extents.len()];
-            if !procedure_owns_source_range(procedure, (start, end), range, progress)? {
-                continue;
-            }
-            let matches = if start == range.start_byte && end == range.end_byte {
-                &mut exact
-            } else {
-                &mut enclosing
-            };
-            if matches.capacity() == 0 {
-                // Reserve only the list that is used, with a census bound
-                // rather than relying on Vec's unspecified growth policy.
-                matches.reserve_exact(self.extents.len());
-            }
-            matches.push(procedure);
-        }
+        self.spans
+            .visit_containing(range, progress, |start, end, &procedure, progress| {
+                if !procedure_owns_source_range(procedure, (start, end), range, progress)? {
+                    return Ok(());
+                }
+                let matches = if start == range.start_byte && end == range.end_byte {
+                    &mut exact
+                } else {
+                    &mut enclosing
+                };
+                if matches.capacity() == 0 {
+                    matches.reserve_exact(self.spans.extents.len());
+                }
+                matches.push(procedure);
+                Ok(())
+            })?;
         procedure_range_handles(self.artifact, exact, enclosing, progress)
     }
 }
@@ -1430,5 +1482,103 @@ mod range_sort_tests {
         );
         assert_eq!(comparisons.get(), 1);
         assert_eq!(interrupted.examined, 1);
+    }
+}
+
+#[cfg(test)]
+mod procedure_span_index_tests {
+    use super::*;
+
+    #[test]
+    fn span_queries_preserve_linear_boundaries_ties_and_cancellation() {
+        let cancellation = CancellationToken::default();
+        for spans in [
+            vec![],
+            vec![
+                (0, 0, 0),
+                (0, 10, 1),
+                (2, 4, 2),
+                (2, 4, 3),
+                (4, 10, 4),
+                (10, 10, 5),
+            ],
+        ] {
+            let mut construction = ProcedureLookupProgress::new(usize::MAX, &cancellation);
+            let index =
+                ProcedureSpanIndex::new(spans.clone(), &mut construction, usize::cmp).unwrap();
+            for (start, end) in [
+                (0, 0),
+                (0, 10),
+                (2, 4),
+                (4, 4),
+                (10, 10),
+                (10, 11),
+                (11, 12),
+            ] {
+                let range = Range {
+                    start_byte: start,
+                    end_byte: end,
+                    start_line: 0,
+                    end_line: 0,
+                };
+                let mut containing = Vec::new();
+                let mut overlapping = Vec::new();
+                let mut progress = ProcedureLookupProgress::new(usize::MAX, &cancellation);
+                index
+                    .visit_containing(&range, &mut progress, |_, _, &value, _| {
+                        containing.push(value);
+                        Ok(())
+                    })
+                    .unwrap();
+                index
+                    .visit_overlapping(&range, &mut progress, |_, _, &value, _| {
+                        overlapping.push(value);
+                        Ok(())
+                    })
+                    .unwrap();
+                containing.sort();
+                overlapping.sort();
+                let expected = |predicate: fn(usize, usize, usize, usize) -> bool| {
+                    let mut values = spans
+                        .iter()
+                        .filter(|&&(lo, hi, _)| predicate(lo, hi, start, end))
+                        .map(|&(_, _, value)| value)
+                        .collect::<Vec<_>>();
+                    values.sort();
+                    values
+                };
+                assert_eq!(
+                    containing,
+                    expected(|lo, hi, start, end| lo <= start && end <= hi)
+                );
+                assert_eq!(
+                    overlapping,
+                    expected(|lo, hi, start, end| lo <= end && start <= hi)
+                );
+                let mut stopped = ProcedureLookupProgress::new(0, &cancellation);
+                assert_eq!(
+                    index.visit_containing(&range, &mut stopped, |_, _, _, _| panic!(
+                        "refused lookup cannot visit"
+                    )),
+                    Err(ProcedureRangeLookupStatus::BudgetExhausted)
+                );
+                let cancelled = CancellationToken::default();
+                cancelled.cancel();
+                let mut stopped = ProcedureLookupProgress::new(usize::MAX, &cancelled);
+                assert_eq!(
+                    index.visit_overlapping(&range, &mut stopped, |_, _, _, _| panic!(
+                        "cancelled lookup cannot visit"
+                    )),
+                    Err(ProcedureRangeLookupStatus::Cancelled)
+                );
+            }
+        }
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let mut progress = ProcedureLookupProgress::new(usize::MAX, &cancelled);
+        assert!(matches!(
+            ProcedureSpanIndex::new(vec![(0, 1, 0usize)], &mut progress, usize::cmp),
+            Err(ProcedureRangeLookupStatus::Cancelled)
+        ));
     }
 }

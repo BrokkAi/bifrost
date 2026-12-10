@@ -11,8 +11,9 @@ use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 
 use crate::analyzer::semantic::{
     AccessPathRoot, OracleContractError, ProcedureHandle, ProgramPointId, SemanticCapability,
-    SemanticEffect, SemanticGapId, SemanticGapImpact, SemanticGapKind, SemanticGapSubject,
-    SemanticOutcome, SemanticValueKind, SemanticWork, StableDigest, ValueFlowEndpoint,
+    SemanticEffect, SemanticGapDischarge, SemanticGapId, SemanticGapImpact, SemanticGapKind,
+    SemanticGapSubject, SemanticOutcome, SemanticValueKind, SemanticWork, StableDigest,
+    ValueFlowEndpoint,
 };
 
 /// Outcome state folded into composition's opt-in projection identity so
@@ -114,6 +115,7 @@ pub struct AdmittedPatternEventIndex {
 pub struct AdmittedPatternRelation {
     pub index: AdmittedPatternEventIndex,
     pub gap: SemanticGapId,
+    pub payload_gap: Option<SemanticGapId>,
     pub source: ValueFlowEndpoint,
     pub target: ValueFlowEndpoint,
     pub receipt_digest: StableDigest,
@@ -145,6 +147,12 @@ impl SelectedPatternRelationDelta {
                 .entries
                 .len()
                 .saturating_mul(2)
+                .saturating_add(
+                    self.entries
+                        .iter()
+                        .filter(|entry| entry.payload_gap.is_some())
+                        .count(),
+                )
                 .saturating_add(self.limitations.len()),
             ..Default::default()
         }
@@ -171,7 +179,9 @@ impl SelectedPatternRelationDelta {
     }
 
     pub fn discharges_gap(&self, gap: SemanticGapId) -> bool {
-        self.entries.iter().any(|entry| entry.gap == gap)
+        self.entries
+            .iter()
+            .any(|entry| entry.gap == gap || entry.payload_gap == Some(gap))
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -189,6 +199,74 @@ impl SelectedPatternRelationDelta {
         }
         bytes
     }
+}
+
+/// The opaque payload immediately preceding the unique placeholder assignment
+/// belongs to that placeholder. Other gaps and other binders remain untouched.
+#[doc(hidden)]
+pub fn pattern_placeholder_payload_gap(
+    procedure: &ProcedureHandle,
+    point_id: ProgramPointId,
+    binder: crate::analyzer::semantic::ValueId,
+) -> Option<SemanticGapId> {
+    let semantics = procedure.semantics();
+    let point = semantics.point(point_id)?;
+    let mut assignments = point
+        .events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            let SemanticEffect::Assignment { target, value } = event.effect else {
+                return None;
+            };
+            (target == binder
+                && semantics
+                    .value(value)
+                    .is_some_and(|v| v.kind == SemanticValueKind::Temporary))
+            .then_some((index, value))
+        });
+    let (index, payload) = assignments.next()?;
+    if assignments.next().is_some() {
+        return None;
+    }
+    let SemanticEffect::Gap { gap: id } = point.events.get(index.checked_sub(1)?)?.effect else {
+        return None;
+    };
+    let gap = semantics.gaps().get(id.index())?;
+    (gap.id == id
+        && gap.point == point_id
+        && gap.subject == SemanticGapSubject::Value(payload)
+        && gap.capability == SemanticCapability::LocalFlow
+        && gap.kind == SemanticGapKind::Unsupported
+        && gap.discharge == SemanticGapDischarge::DataDependency
+        && gap.impacts.contains(SemanticGapImpact::ValueFlow))
+    .then_some(id)
+}
+
+/// Every opaque payload gap a guarded pattern candidate in `procedure` pairs
+/// with its placeholder, found by [`pattern_placeholder_payload_gap`].
+///
+/// An admitted selected-pattern relation replaces the candidate's placeholder
+/// assignment, so its fallback payload's data-dependency gap is discharged
+/// atomically with the binder's `Values` gap. Consumers that admit snapshot
+/// discharges, such as owned-carrier guard proofs, enumerate this set to admit
+/// exactly those payload gaps and no other non-`Values` obligation.
+///
+/// Candidates whose admission was rejected or unavailable still contribute
+/// their pairing here; callers must additionally require the snapshot's own
+/// discharge (`ValueFlowSnapshot::gap_is_discharged`) before admitting one.
+/// Callers that need set membership deduplicate the returned ids.
+#[doc(hidden)]
+pub fn pattern_payload_gaps(
+    procedure: &ProcedureHandle,
+) -> impl Iterator<Item = SemanticGapId> + '_ {
+    procedure
+        .semantics()
+        .guarded_pattern_projections()
+        .iter()
+        .filter_map(|candidate| {
+            pattern_placeholder_payload_gap(procedure, candidate.point, candidate.binder)
+        })
 }
 
 /// Validate that every entry of `delta` corresponds exactly to one guarded pattern
@@ -220,6 +298,8 @@ pub(crate) fn validate_pattern_delta_against_procedure(
         if candidate.ordinal != entry.index.candidate_ordinal
             || candidate.point != entry.index.point
             || candidate.gap != Some(entry.gap)
+            || entry.payload_gap
+                != pattern_placeholder_payload_gap(procedure, candidate.point, candidate.binder)
         {
             return Err(OracleContractError::InvalidRelationIdentity);
         }

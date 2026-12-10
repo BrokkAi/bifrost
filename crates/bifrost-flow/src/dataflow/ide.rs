@@ -170,6 +170,16 @@ pub trait IdeDataflowProblem {
         false
     }
 
+    /// See [`super::DistributiveDataflowProblem::withholds_call_entry`].
+    fn withholds_call_entry(&self, _call: &CallSiteHandle, _callee: &ProcedureHandle) -> bool {
+        false
+    }
+
+    /// See [`super::DistributiveDataflowProblem::enters_unmodeled_callback`].
+    fn enters_unmodeled_callback(&self, _call: &CallSiteHandle, _callee: &ProcedureHandle) -> bool {
+        false
+    }
+
     /// See [`super::DistributiveDataflowProblem::call_replaced_by_model`].
     fn call_replaced_by_model(&self, _call: &CallSiteHandle) -> bool {
         false
@@ -177,6 +187,28 @@ pub trait IdeDataflowProblem {
 
     /// See [`super::DistributiveDataflowProblem::call_replaced_by_proven_model`].
     fn call_replaced_by_proven_model(&self, _call: &CallSiteHandle) -> bool {
+        false
+    }
+
+    fn call_replaced_by_closed_call(
+        &self,
+        _call: &CallSiteHandle,
+        _transfers: &crate::analyzer::semantic::icfg::CallTransferSet,
+    ) -> bool {
+        false
+    }
+
+    fn snapshot_has_closed_calls(&self) -> bool {
+        false
+    }
+    fn snapshot_closed_call_eligible(
+        &self,
+        _call: &CallSiteHandle,
+        _evidence: &crate::analyzer::semantic::IcfgClosedCallEvidence,
+    ) -> bool {
+        false
+    }
+    fn snapshot_closed_call_requires_evidence(&self, _call: &CallSiteHandle) -> bool {
         false
     }
 
@@ -213,6 +245,11 @@ pub trait IdeDataflowProblem {
     /// Whether `fact` records a monitored observation on the current path.
     /// See [`DistributiveDataflowProblem::is_flow_observation`].
     fn is_flow_observation(&self, _fact: &Self::Fact) -> bool {
+        false
+    }
+
+    /// Whether this terminal fact needs a solved value but no witness path.
+    fn is_terminal_observation_without_witness(&self, _fact: &Self::Fact) -> bool {
         false
     }
 
@@ -300,6 +337,7 @@ impl<'input, Fact, Value> IdeSummarySolveInput<'input, Fact, Value> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct TransferKey<Fact> {
     pub(crate) caller_conversion_may_run_user_code: bool,
+    pub(crate) closed_call_eligible: bool,
     pub(crate) edge: ProcedureIcfgEdge,
     pub(crate) call_transfer: Option<CallTransfer>,
     pub(crate) caller_context: Option<crate::analyzer::semantic::OracleCallContext>,
@@ -668,6 +706,7 @@ where
                 };
                 let key = TransferKey {
                     caller_conversion_may_run_user_code: edge.caller_conversion_may_run_user_code(),
+                    closed_call_eligible: edge.closed_call_eligible(),
                     edge: owned_edge(edge),
                     call_transfer: edge.call_transfer().cloned(),
                     caller_context,
@@ -784,6 +823,14 @@ where
         self.problem.resolved_call_to_return()
     }
 
+    fn withholds_call_entry(&self, call: &CallSiteHandle, callee: &ProcedureHandle) -> bool {
+        self.problem.withholds_call_entry(call, callee)
+    }
+
+    fn enters_unmodeled_callback(&self, call: &CallSiteHandle, callee: &ProcedureHandle) -> bool {
+        self.problem.enters_unmodeled_callback(call, callee)
+    }
+
     fn call_replaced_by_model(&self, call: &CallSiteHandle) -> bool {
         self.problem.call_replaced_by_model(call)
     }
@@ -792,8 +839,34 @@ where
         self.problem.call_replaced_by_proven_model(call)
     }
 
+    fn call_replaced_by_closed_call(
+        &self,
+        call: &CallSiteHandle,
+        transfers: &crate::analyzer::semantic::icfg::CallTransferSet,
+    ) -> bool {
+        self.problem.call_replaced_by_closed_call(call, transfers)
+    }
+
+    fn snapshot_has_closed_calls(&self) -> bool {
+        self.problem.snapshot_has_closed_calls()
+    }
+    fn snapshot_closed_call_eligible(
+        &self,
+        call: &CallSiteHandle,
+        evidence: &crate::analyzer::semantic::IcfgClosedCallEvidence,
+    ) -> bool {
+        self.problem.snapshot_closed_call_eligible(call, evidence)
+    }
+    fn snapshot_closed_call_requires_evidence(&self, call: &CallSiteHandle) -> bool {
+        self.problem.snapshot_closed_call_requires_evidence(call)
+    }
+
     fn is_flow_observation(&self, fact: &Self::Fact) -> bool {
         self.problem.is_flow_observation(fact)
+    }
+
+    fn is_terminal_observation_without_witness(&self, fact: &Self::Fact) -> bool {
+        self.problem.is_terminal_observation_without_witness(fact)
     }
 
     fn normal_flow(
@@ -2470,6 +2543,7 @@ where
                                 caller_conversion_may_run_user_code: record
                                     .key
                                     .caller_conversion_may_run_user_code,
+                                closed_call_eligible: record.key.closed_call_eligible,
                                 edge: return_edge,
                                 call_transfer: None,
                                 caller_context: record.key.caller_context.clone(),

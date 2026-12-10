@@ -2292,32 +2292,26 @@ impl<'source, 'collector, 'declarations>
                 self.facts.typed_receiver_prefix_absences.push(site);
             }
             let reference = *reference_sites.last().unwrap();
-            self.facts
-                .root_references
-                .push(ResolutionRootReferenceFact {
+            let route = reference_sites[..reference_sites.len() - 1]
+                .iter()
+                .map(|site| {
+                    self.facts
+                        .identifiers
+                        .iter()
+                        .find(|identifier| identifier.site == *site)
+                        .expect("type path segment has an identifier")
+                        .name
+                })
+                .collect::<Vec<_>>();
+            self.facts.push_root_reference(
+                ResolutionRootReferenceFact {
                     reference,
                     root_scope: self.package_scope,
                     anchor: ResolutionRootImportAnchor::Lexical,
                     prefix_reference: reference_sites.first().copied(),
                     owner_continued: false,
-                });
-            self.facts.root_reference_segments.extend(
-                reference_sites
-                    .iter()
-                    .take(reference_sites.len() - 1)
-                    .enumerate()
-                    .map(|(position, site)| ResolutionRootReferenceSegmentFact {
-                        reference,
-                        position: u32::try_from(position)
-                            .expect("Kotlin qualified type path fits u32"),
-                        name: self
-                            .facts
-                            .identifiers
-                            .iter()
-                            .find(|identifier| identifier.site == *site)
-                            .expect("type path segment has an identifier")
-                            .name,
-                    }),
+                },
+                route,
             );
         }
         final_slot
@@ -3894,18 +3888,33 @@ impl<'source, 'collector, 'declarations>
             let site = self.add_site(expression, ResolutionSiteKind::BinaryExpression, scope);
             self.sites_by_node.insert(expression.id(), site);
             let output = self.add_slot(site, role);
-            // The language promotion hook admits only the built-in numeric
-            // operator members. Operator overloads on other types stay open
-            // until their callable rules are represented.
-            for input in [left, right] {
-                self.facts.type_transfers.push(ResolutionTypeTransferFact {
-                    input,
-                    output,
-                    kind: ResolutionTypeTransferKind::NumericPromotion,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
-                    value_transform: ResolutionTypeTransferValueTransform::RuntimeOnly,
-                });
+            if expression
+                .child(1)
+                .is_some_and(|operator| operator.kind() == "+")
+            {
+                self.facts
+                    .binary_operations
+                    .push(ResolutionBinaryOperationFact {
+                        output,
+                        left,
+                        right,
+                        operator: ResolutionBinaryOperator::Add,
+                        right_reference: ResolutionBinaryReference::Unknown,
+                    });
+            } else {
+                // The language promotion hook admits only the built-in numeric
+                // operator members. Operator overloads on other types stay open
+                // until their callable rules are represented.
+                for input in [left, right] {
+                    self.facts.type_transfers.push(ResolutionTypeTransferFact {
+                        input,
+                        output,
+                        kind: ResolutionTypeTransferKind::NumericPromotion,
+                        indirection_delta: 0,
+                        reference_indirection_delta: 0,
+                        value_transform: ResolutionTypeTransferValueTransform::RuntimeOnly,
+                    });
+                }
             }
             output
         } else {

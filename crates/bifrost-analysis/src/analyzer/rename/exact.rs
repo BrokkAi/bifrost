@@ -13,7 +13,7 @@ use crate::analyzer::declaration_range::code_unit_declaration_name_range;
 use crate::analyzer::structural::reference_edges::{
     EdgeCompleteness, EdgeDerivationResult, EdgeSite,
 };
-use crate::analyzer::tree_sitter_analyzer::{LanguageAdapter, TreeSitterAnalyzer};
+use crate::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore;
 use crate::analyzer::{CodeUnit, IAnalyzer, Project, ProjectFile, Range};
 use brokk_bifrost_core::analyzer::usages::model::UsageProof;
 
@@ -155,8 +155,8 @@ impl Iterator for RenameEditCoordinateSegments<'_> {
 }
 
 /// Require the supplied source to match the selected native identity.
-pub fn admit_selected_native_source<A: LanguageAdapter>(
-    analyzer: &TreeSitterAnalyzer<A>,
+pub fn admit_selected_native_source(
+    analyzer: &TreeSitterAnalyzerCore,
     file: &ProjectFile,
     source: &str,
 ) -> Result<(), RenameSourceIssue> {
@@ -265,6 +265,9 @@ pub fn assemble_exact_rename<'a, H: ExactRenameHooks>(
         code_unit_declaration_name_range(analyzer, target.source(), &target_file.0, target)
             .ok_or(RenameAssemblyIssue::MissingDeclarationName)?;
 
+    let knowledge = crate::analyzer::languages::language_knowledge(
+        crate::analyzer::usages::common::language_for_target(target),
+    );
     for edge in &inventory.edges {
         if cancellation.is_cancelled() {
             return Ok(None);
@@ -282,7 +285,7 @@ pub fn assemble_exact_rename<'a, H: ExactRenameHooks>(
             }
         })?;
         // Aliased references retain their independent spelling.
-        if spelling == target.identifier() {
+        if knowledge.map_or(spelling, |k| k.canonical_identifier(spelling)) == target.identifier() {
             edits.push(RenameEdit {
                 start_byte,
                 end_byte,
@@ -296,7 +299,11 @@ pub fn assemble_exact_rename<'a, H: ExactRenameHooks>(
     let (source, _, edits) = files
         .get_mut(target.source())
         .expect("rename target was admitted");
-    if source.get(declaration.start_byte..declaration.end_byte) != Some(target.identifier()) {
+    if source
+        .get(declaration.start_byte..declaration.end_byte)
+        .map(|text| knowledge.map_or(text, |k| k.canonical_identifier(text)))
+        != Some(target.identifier())
+    {
         return Err(RenameAssemblyIssue::DeclarationSpellingMismatch);
     }
     edits.push(RenameEdit {
@@ -325,7 +332,7 @@ pub fn assemble_exact_rename<'a, H: ExactRenameHooks>(
             }
             same_range
         });
-        check_exact_rename_edits(&source, &edits, target.identifier(), new_name)
+        check_exact_rename_edits(&source, &edits, target.identifier(), new_name, knowledge)
             .map_err(RenameAssemblyIssue::Edit)?;
         sources.insert(file.clone(), source);
         if !edits.is_empty() {
@@ -349,6 +356,7 @@ pub fn check_exact_rename_edits(
     edits: &[RenameEdit],
     old_name: &str,
     new_name: &str,
+    knowledge: Option<&dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge>,
 ) -> Result<(), ExactRenameEditIssue> {
     if edits
         .windows(2)
@@ -357,7 +365,11 @@ pub fn check_exact_rename_edits(
         return Err(ExactRenameEditIssue::Overlap);
     }
     for edit in edits {
-        if edit.new_text != new_name || source.get(edit.start_byte..edit.end_byte) != Some(old_name)
+        if edit.new_text != new_name
+            || source
+                .get(edit.start_byte..edit.end_byte)
+                .map(|text| knowledge.map_or(text, |k| k.canonical_identifier(text)))
+                != Some(old_name)
         {
             return Err(ExactRenameEditIssue::InexactReplacement(edit.clone()));
         }

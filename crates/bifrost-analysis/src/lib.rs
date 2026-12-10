@@ -9,6 +9,10 @@
 //! historical path, so a consumer never has to know which side of the seam a
 //! name came from.
 
+// Anchor __brokk_bifrost_store_backend_v1 for hosts linking this crate.
+#[cfg(any(test, feature = "test-support"))]
+extern crate brokk_bifrost_store as _;
+
 extern crate self as brokk_bifrost_analysis;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -36,6 +40,8 @@ pub use brokk_bifrost_core::process;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod workspace_document;
+#[cfg(test)]
+mod workspace_fs_read_census;
 
 pub use brokk_bifrost_core::benchmark_provenance::git_commit;
 
@@ -43,6 +49,7 @@ pub use brokk_bifrost_core::allocation_size;
 pub use brokk_bifrost_core::cache_db;
 pub use brokk_bifrost_core::cancellation;
 pub use brokk_bifrost_core::compact_graph;
+pub use brokk_bifrost_core::content_digest;
 pub use brokk_bifrost_core::define_identifier;
 pub use brokk_bifrost_core::git_file;
 pub use brokk_bifrost_core::gitblob;
@@ -114,7 +121,6 @@ pub use analyzer::JvmStandardLibraryDiscoveryConfig;
 pub use analyzer::Language;
 pub use analyzer::MultiAnalyzer;
 pub use analyzer::MultiRootProject;
-pub use analyzer::OverlayProject;
 pub use analyzer::ParseCompleteness;
 pub use analyzer::ParseError;
 pub use analyzer::ParseErrorKind;
@@ -155,10 +161,10 @@ pub use navigation::NavigationOperation;
 #[cfg(any(test, feature = "test-support"))]
 pub mod native_resolution_test_support {
     pub use crate::analyzer::resolution::test_support::fixture_fragment;
-    pub use crate::analyzer::store::resolution_operation::go_demand::{
+    pub use brokk_bifrost_store::analyzer::store::resolution_operation::go_demand::{
         start_go_unprovided_member_probe_for_test, take_go_unprovided_member_probe_for_test,
     };
-    pub use crate::analyzer::store::resolution_operation::native_units::{
+    pub use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::{
         NativeCompletionReasonOwnership, start_native_completion_reason_probe_for_test,
         take_native_completion_reason_probe_for_test,
     };
@@ -181,7 +187,7 @@ pub mod native_resolution_test_support {
 
     pub use crate::analyzer::resolution::*;
 
-    pub use crate::analyzer::store::python_unit_summaries::PythonSummaryProfile;
+    pub use brokk_bifrost_store::analyzer::store::python_unit_summaries::PythonSummaryProfile;
     pub use brokk_bifrost_store_api::python_unit_summaries::PythonSummaryAuthority;
     pub use brokk_bifrost_store_api::python_unit_summaries::PythonSummaryObservation;
     pub use brokk_bifrost_store_api::python_unit_summaries::PythonSummaryReceipt;
@@ -238,7 +244,7 @@ pub mod native_resolution_test_support {
     /// Exercise the dormant Python source provider through the real scheduler
     /// and publisher, using the environment's exact retained profile/revision.
     pub fn python_native_route_probe(
-        publication: &crate::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
+        publication: &brokk_bifrost_store::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
         project: &dyn crate::analyzer::Project,
         revision: i64,
     ) -> brokk_bifrost_store_api::error::Result<String> {
@@ -258,7 +264,7 @@ pub mod native_resolution_test_support {
 
     /// Run the native route probe with the caller's metered session.
     pub fn python_native_route_probe_in_session(
-        publication: &crate::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
+        publication: &brokk_bifrost_store::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
         project: &dyn crate::analyzer::Project,
         revision: i64,
         session: &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
@@ -267,6 +273,7 @@ pub mod native_resolution_test_support {
             publication,
             project,
             revision,
+            None,
             |operation, summary, cancellation| {
                 let probe = operation.python_native_route_probe_in_session(
                     summary,
@@ -288,7 +295,7 @@ pub mod native_resolution_test_support {
 
     /// Selected implicit-root and intrinsic inventory integration golden.
     pub fn python_native_builtin_hierarchy_probe(
-        publication: &crate::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
+        publication: &brokk_bifrost_store::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
         project: &dyn crate::analyzer::Project,
         revision: i64,
     ) -> brokk_bifrost_store_api::error::Result<String> {
@@ -308,13 +315,13 @@ pub mod native_resolution_test_support {
 
     /// Dormant native confirmation through the shared reverse pipeline.
     pub fn python_native_reverse_confirmation(
-        publication: &crate::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
+        publication: &brokk_bifrost_store::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
         project: &dyn crate::analyzer::Project,
         revision: i64,
         targets: &[crate::CodeUnit],
     ) -> brokk_bifrost_store_api::error::Result<
-        crate::analyzer::store::resolution_operation::python_reverse::PythonNativeReverseResult,
-    > {
+        brokk_bifrost_store::analyzer::store::resolution_operation::python_reverse::PythonNativeReverseResult,
+    >{
         with_python_native_operation(
             publication,
             project,
@@ -332,11 +339,14 @@ pub mod native_resolution_test_support {
 
     /// Lend the selected validation operation without constructing an analyzer.
     pub fn with_python_native_operation<T>(
-        publication: &crate::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
+        publication: &brokk_bifrost_store::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
         project: &dyn crate::analyzer::Project,
         revision: i64,
         action: impl FnOnce(
-            &crate::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+            &brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperation<
+                '_,
+                '_,
+            >,
             i64,
             &crate::CancellationToken,
         ) -> brokk_bifrost_store_api::error::Result<T>,
@@ -345,6 +355,38 @@ pub mod native_resolution_test_support {
             publication,
             project,
             revision,
+            None,
+            |operation, summary, cancellation| {
+                (
+                    action(operation, summary, cancellation),
+                    crate::analyzer::reuse_verdict::ReuseVerdict::Content,
+                )
+            },
+        )
+    }
+
+    /// Open the selected native fixture with the analyzer's real read recorder.
+    pub fn with_recorded_python_native_operation<T>(
+        publication: &brokk_bifrost_store::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
+        project: &dyn crate::analyzer::Project,
+        revision: i64,
+        analyzer: &dyn crate::analyzer::IAnalyzer,
+        action: impl FnOnce(
+            &brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperation<
+                '_,
+                '_,
+            >,
+            i64,
+            &crate::CancellationToken,
+        ) -> brokk_bifrost_store_api::error::Result<T>,
+    ) -> brokk_bifrost_store_api::error::Result<T> {
+        let services =
+            crate::analyzer::native_points::selected_analyzer_services_for_test(analyzer);
+        with_python_native_operation_judged(
+            publication,
+            project,
+            revision,
+            Some(&services),
             |operation, summary, cancellation| {
                 (
                     action(operation, summary, cancellation),
@@ -356,16 +398,16 @@ pub mod native_resolution_test_support {
 
     /// [`with_python_native_operation`] for an action that returns its reuse
     /// verdict, which joins the operation's capture.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
     fn with_python_native_operation_judged<T>(
-        publication: &crate::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
+        publication: &brokk_bifrost_store::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
         project: &dyn crate::analyzer::Project,
         revision: i64,
+        analyzer: Option<&dyn brokk_bifrost_store::analyzer::store::resolution_operation::SelectedAnalyzerServices>,
         action: impl FnOnce(
-            &crate::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+            &brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperation<
+                '_,
+                '_,
+            >,
             i64,
             &crate::CancellationToken,
         ) -> (
@@ -382,109 +424,112 @@ pub mod native_resolution_test_support {
         let mut verdict = crate::analyzer::reuse_verdict::ReuseVerdict::Content;
         let (result, _receipt) = reads.capture_judged(|| {
             let result = (|| -> brokk_bifrost_store_api::error::Result<T> {
-            use crate::analyzer::store::resolution_operation::{
-                SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
-            };
-            use crate::analyzer::store::resolution_publication::{
-                ResolutionContentInput, ResolutionContentPublicationOutcome,
-            };
-            use crate::analyzer::store::resolution_selection::{SelectedResolutionContentMountRequest, SelectedResolutionLanguage};
-use brokk_bifrost_store_api::selection::{SelectedResolutionOverlayMask};
-            let summary = publication.selected_summary(revision)?.ok_or_else(|| {
-                brokk_bifrost_store_api::error::StoreError::new("no selected Python environment summary")
-            })?;
-            let mut snapshot = publication.snapshot.clone();
-            snapshot.revision = revision;
-            let mut snapshots = brokk_bifrost_store_api::snapshot::WorkspaceSnapshots::default();
-            snapshots.insert("python".into(), snapshot.clone());
-            let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
-            let cancellation = crate::CancellationToken::default();
-            // Select the exact admitted members behind this summary. The explicit
-            // mounts preserve the probes' counterfactual source witnesses even when
-            // ordinary workspace membership selects the same source content.
-            let members = {
-                let connection = publication.store.read_conn()?;
-                brokk_bifrost_store::analyzer::store::surface_relations::member_blobs_at_revision(
-                    &connection,
-                    summary,
-                    &snapshot,
-                )?
-            };
-            let mut mounts = Vec::with_capacity(members.len());
-            let mut masks = Vec::with_capacity(members.len());
-            for (rel_path, oid) in members {
-                let file = project
-                    .file_by_rel_path(std::path::Path::new(&rel_path))
-                    .ok_or_else(|| {
+                use brokk_bifrost_store::analyzer::store::resolution_operation::{
+                    SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+                };
+                use brokk_bifrost_store::analyzer::store::resolution_publication::{
+                    ResolutionContentInput, ResolutionContentPublicationOutcome,
+                };
+                use brokk_bifrost_store::analyzer::store::resolution_selection::{
+                    SelectedResolutionContentMountRequest, SelectedResolutionLanguage,
+                };
+                use brokk_bifrost_store_api::selection::SelectedResolutionOverlayMask;
+                let summary = publication.selected_summary(revision)?.ok_or_else(|| {
+                    brokk_bifrost_store_api::error::StoreError::new(
+                        "no selected Python environment summary",
+                    )
+                })?;
+                let mut snapshot = publication.snapshot.clone();
+                snapshot.revision = revision;
+                let mut snapshots =
+                    brokk_bifrost_store_api::snapshot::WorkspaceSnapshots::default();
+                snapshots.insert("python".into(), snapshot.clone());
+                let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+                let cancellation = crate::CancellationToken::default();
+                // Select the exact admitted members behind this summary. The explicit
+                // mounts preserve the probes' counterfactual source witnesses even when
+                // ordinary workspace membership selects the same source content.
+                let members = publication
+                    .store
+                    .member_blobs_at_revision(summary, &snapshot)?;
+                let mut mounts = Vec::with_capacity(members.len());
+                let mut masks = Vec::with_capacity(members.len());
+                for (rel_path, oid) in members {
+                    let file = project
+                        .file_by_rel_path(std::path::Path::new(&rel_path))
+                        .ok_or_else(|| {
+                            brokk_bifrost_store_api::error::StoreError::new(format!(
+                                "native source is not in the selected Project: {rel_path}"
+                            ))
+                        })?;
+                    let source = project.read_source(&file).map_err(|error| {
                         brokk_bifrost_store_api::error::StoreError::new(format!(
-                            "native source is not in the selected Project: {rel_path}"
+                            "read selected native source {rel_path}: {error}"
                         ))
                     })?;
-                let source = project.read_source(&file).map_err(|error| {
-                    brokk_bifrost_store_api::error::StoreError::new(format!(
-                        "read selected native source {rel_path}: {error}"
-                    ))
-                })?;
-                let base_digest =
-                    brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(source.as_bytes());
-                masks.push(SelectedResolutionOverlayMask::replacement(
-                    "python",
-                    rel_path.clone(),
-                ));
-                let oid = git2::Oid::from_str(&oid)?;
-                let content = publication.store.admit_cached_selected_content(
-                    &snapshot,
-                    &rel_path,
-                    &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
-                    &ResolutionContentInput::Parsed {
-                        key: brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
-                        semantic_language: Language::Python,
-                    },
-                    &cancellation,
-                )?;
-                let ResolutionContentPublicationOutcome::Ready(content) = content else {
-                    return Err(brokk_bifrost_store_api::error::StoreError::new(format!(
-                        "Python selected content: {content:?}"
-                    )));
-                };
-                mounts.push(
-                    SelectedResolutionContentMountRequest::new(
-                        content.into_parts().0,
-                        crate::analyzer::store::WorkspaceFileRow {
-                            decision: None,
-                            rel_path,
-                            blob_oid: oid,
+                    let base_digest = brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(
+                        source.as_bytes(),
+                    );
+                    masks.push(SelectedResolutionOverlayMask::replacement(
+                        "python",
+                        rel_path.clone(),
+                    ));
+                    let oid = git2::Oid::from_str(&oid)?;
+                    let content = brokk_bifrost_resolution_api::operation::open::SelectedResolutionOperationOpenApi::admit_cached_selected_content(&publication.store,
+                        &snapshot,
+                        &rel_path,
+                        &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
+                        &ResolutionContentInput::Parsed {
+                            key: brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
+                            semantic_language: Language::Python,
                         },
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                    .with_counterfactual_base_content_digest(base_digest),
-                );
-            }
-            let input = SelectedResolutionOperationInput::new(
-                project,
-                &snapshot.workspace_id,
-                &snapshots,
-                &languages,
-                &masks,
-            )
-            .with_content_mounts(mounts)
-            .with_read_reuse(&reads);
-            match publication
-                .store
-                .open_selected_resolution_operation(input, &cancellation)?
-            {
-                SelectedResolutionOperationOpenOutcome::Ready(operation) => {
-                    let (result, action_verdict) = action(&operation, summary, &cancellation);
-                    verdict = action_verdict;
-                    result
+                        &cancellation,
+                    )?;
+                    let ResolutionContentPublicationOutcome::Ready(content) = content else {
+                        return Err(brokk_bifrost_store_api::error::StoreError::new(format!(
+                            "Python selected content: {content:?}"
+                        )));
+                    };
+                    mounts.push(
+                        SelectedResolutionContentMountRequest::new(
+                            content.into_parts().0,
+                            brokk_bifrost_store::analyzer::store::WorkspaceFileRow {
+                                decision: None,
+                                rel_path,
+                                blob_oid: oid,
+                            },
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                        .with_counterfactual_base_content_digest(base_digest),
+                    );
                 }
-                outcome => Err(brokk_bifrost_store_api::error::StoreError::new(format!(
-                    "Python route selection: {outcome:?}"
-                ))),
-            }
+                let input = SelectedResolutionOperationInput::new(
+                    project,
+                    &snapshot.workspace_id,
+                    &snapshots,
+                    &languages,
+                    &masks,
+                )
+                .with_content_mounts(mounts)
+                .with_read_reuse(&reads)
+                .with_python_summaries_ready();
+                let input = if let Some(analyzer) = analyzer { input.with_analyzer(analyzer) } else { input };
+                match publication
+                    .store
+                    .open_selected_resolution_operation(input, &cancellation)?
+                {
+                    SelectedResolutionOperationOpenOutcome::Ready(operation) => {
+                        let (result, action_verdict) = action(&operation, summary, &cancellation);
+                        verdict = action_verdict;
+                        result
+                    }
+                    outcome => Err(brokk_bifrost_store_api::error::StoreError::new(format!(
+                        "Python route selection: {outcome:?}"
+                    ))),
+                }
             })();
             (result, verdict)
         });
@@ -818,3 +863,30 @@ use brokk_bifrost_store_api::selection::{SelectedResolutionOverlayMask};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use brokk_bifrost_core::retention_census;
+
+#[doc(hidden)]
+pub mod dependency_query_contracts;
+
+// Only the standalone unit-test executable supplies this partial registry.
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_language_knowledge_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<&'static dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge> {
+    use brokk_bifrost_core::analyzer::Language;
+    match language {
+        Language::Rust => Some(&brokk_bifrost_rust::RustKnowledge),
+        Language::Python => Some(&brokk_bifrost_python::PythonKnowledge),
+        Language::Cpp => Some(&brokk_bifrost_cpp::CppKnowledge),
+        Language::CSharp => Some(&brokk_bifrost_csharp::CSharpKnowledge),
+        Language::Ruby => Some(&brokk_bifrost_ruby::RubyKnowledge),
+        Language::Php => Some(&brokk_bifrost_php::PhpKnowledge),
+        Language::Go => Some(&brokk_bifrost_go::GoKnowledge),
+        Language::JavaScript => Some(&brokk_bifrost_js_ts::JavascriptKnowledge),
+        Language::TypeScript => Some(&brokk_bifrost_js_ts::TypescriptKnowledge),
+        Language::Java => Some(&brokk_bifrost_jvm::JavaKnowledge),
+        Language::Kotlin => Some(&brokk_bifrost_jvm::KotlinKnowledge),
+        Language::Scala => Some(&brokk_bifrost_jvm::ScalaKnowledge),
+        Language::None => None,
+    }
+}

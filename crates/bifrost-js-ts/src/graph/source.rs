@@ -41,6 +41,42 @@ pub fn declaration_ids_for_unit(
         .collect()
 }
 
+/// Whether the declaration occurs in a global context, including members.
+/// Shared with qualified definition lookup; preserve its historical semantics.
+pub fn code_unit_is_global_declaration(host: &dyn JsTsSource, unit: &CodeUnit) -> bool {
+    let Some(facts) = host.source_facts(unit.source()) else {
+        return false;
+    };
+    let declarations = declaration_ids_for_unit(&facts, unit);
+    if !facts.facts.file_is_esm {
+        return !declarations.is_empty();
+    }
+    facts
+        .facts
+        .declarations
+        .iter()
+        .any(|declaration| declarations.contains(&declaration.declaration) && declaration.is_global)
+}
+
+/// Whether the forward usage scan must report incomplete global coverage.
+/// CommonJS files are not ESM but their ordinary declarations are module-local.
+pub fn global_usage_may_be_missing(host: &dyn JsTsSource, unit: &CodeUnit) -> bool {
+    let Some(facts) = host.source_facts(unit.source()) else {
+        host.record_read_gap(brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::StructureUnavailable(unit.source().clone()));
+        return true;
+    };
+    if !code_unit_is_global_declaration(host, unit) {
+        return false;
+    }
+    if !facts.facts.file_is_external_module || facts.facts.file_is_esm {
+        return true;
+    }
+    // CommonJS-classified JS is module-local. TS may contain declare global,
+    // which cannot be distinguished from other CommonJS declarations here.
+    brokk_bifrost_core::analyzer::common::language_for_file(unit.source())
+        != brokk_bifrost_core::analyzer::Language::JavaScript
+}
+
 pub fn code_unit_is_script_global_binding(
     host: &dyn JsTsSource,
     candidate: &CodeUnit,

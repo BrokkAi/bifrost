@@ -232,7 +232,7 @@ fn catalog_schema_and_exact_match_origin_have_distinct_report_labels() {
         PolicyCategoryId, PolicyId, PolicyPort, PolicySelector, SchemaVersionOrigin,
         SchemaVersionResolution, TaintCatalogDefinition, TaintEntryId, TaintLabel, TaintSourceSpec,
     };
-    use brokk_bifrost_rql::CodeQuery;
+    use brokk_bifrost_rql_api::query::CodeQuery;
 
     let mut catalogs =
         TaintCatalogRegistry::new_without_workspace(CatalogRegistryLimits::default());
@@ -248,7 +248,7 @@ fn catalog_schema_and_exact_match_origin_have_distinct_report_labels() {
                 categories: vec![PolicyCategoryId::new("input.user").unwrap()],
                 selector: PolicySelector::Inline {
                     schema: SchemaVersionResolution {
-                        version: brokk_bifrost_rql::SCHEMA_VERSION as u32,
+                        version: brokk_bifrost_rql_api::query::SCHEMA_VERSION as u32,
                         origin: SchemaVersionOrigin::Explicit,
                     },
                     query: CodeQuery::from_sexp(

@@ -511,7 +511,7 @@ fn report_format_incomplete(
         FormatRule::OverflowingSnprintf => "cpp-overflowing-snprintf",
     };
     let language = crate::analyzer::common::language_for_file(value.file()).config_label();
-    let message = format!(
+    let message = brokk_bifrost_core::bounded_prose!(
         "{rule}: structured printf evidence is incomplete ({reason}) for {}",
         rel_path_string(value.file())
     );
@@ -527,6 +527,7 @@ fn report_format_incomplete(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,

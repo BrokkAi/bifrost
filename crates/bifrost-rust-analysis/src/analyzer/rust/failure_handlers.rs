@@ -1,8 +1,6 @@
 //! Rust-native failure-handler shapes for the empty failure-handler policy.
 
-use brokk_bifrost_analysis::analyzer::reuse_verdict::{
-    CarriesReuseVerdict, ExecutionCause, ReuseVerdict,
-};
+use brokk_bifrost_analysis::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
 use brokk_bifrost_analysis::analyzer::structural::failure_handlers::HandlerBodyGap;
 
 use brokk_bifrost_analysis::analyzer::structural::failure_handlers::HandlerBodyShape;
@@ -10,7 +8,7 @@ use brokk_bifrost_analysis::analyzer::structural::failure_handlers::HandlerBodyS
 use brokk_bifrost_analysis::analyzer::structural::failure_handlers::HandlerBodyState;
 
 use brokk_bifrost_analysis::analyzer::structural::failure_handlers::{
-    HandlerIdentityProof, NativeFailureBranch,
+    FailureSelection, HandlerIdentityProof, NativeFailureBranch,
 };
 
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
@@ -21,35 +19,16 @@ use brokk_bifrost_core::analyzer::model::Range;
 
 use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
 use brokk_bifrost_core::analyzer::tree_walk::node_range;
-use brokk_bifrost_core::hash::HashMap;
+use std::collections::HashMap;
 use tree_sitter::Node;
 
-use crate::analyzer::rust::std_types::RustResultVariant;
-
-use crate::analyzer::rust::std_types::{
-    RustProofAttempt, RustResultVariantProver, completed_proof,
+use brokk_bifrost_analysis::analyzer::i_analyzer::{
+    RustFailurePatternName, RustStdVariant as RustResultVariant,
 };
 
-/// The standard `Result` identity proof of every native failure-branch
-/// constructor in one file, keyed by the constructor's start byte.
-///
-/// Proving that a constructor names the prelude `Result` variant needs a
-/// selected resolution operation. One operation answers every constructor of
-/// the file, and the caller keeps this table for its query lifetime, so the
-/// per-callable walks share it.
-#[derive(Debug, Default)]
-pub struct RustFailureIdentities {
-    proofs: HashMap<usize, HandlerIdentityProof>,
-    /// Execution dependent when a proof stopped for this run's limits.
-    reuse: ReuseVerdict,
-}
+use crate::analyzer::rust::std_types::{RustProofAttempt, RustStdVariantProver, completed_proof};
 
-impl CarriesReuseVerdict for RustFailureIdentities {
-    fn reuse_verdict(&self) -> ReuseVerdict {
-        self.reuse
-    }
-}
-
+pub use brokk_bifrost_analysis::analyzer::i_analyzer::RustFailureIdentities;
 /// Prove the identity of every native failure-branch constructor in `file`.
 /// The table carries the reuse verdict of its proofs.
 ///
@@ -62,12 +41,20 @@ pub fn rust_failure_handler_identities(
     syntax: &PreparedSyntaxTree,
 ) -> RustFailureIdentities {
     let mut constructors = Vec::new();
+    let mut binding_candidates = Vec::new();
     let mut stack = vec![syntax.tree().root_node()];
     while let Some(node) = stack.pop() {
         if is_macro_container(node) {
             continue;
         }
         if let Some(constructor) = failure_constructor(syntax, node) {
+            if node.kind() == "match_arm"
+                && let Some(pattern) = node.child_by_field_name("pattern")
+                && let Some(payload) = constructor.0.parent().and_then(err_payload)
+                && pattern.child_by_field_name("condition").is_none()
+            {
+                collect_pattern_names(payload, &mut binding_candidates);
+            }
             constructors.push(constructor);
         }
         let mut cursor = node.walk();
@@ -79,7 +66,7 @@ pub fn rust_failure_handler_identities(
     let analyzer = workspace.analyzer();
     let mut reuse = ReuseVerdict::Content;
     let prover = completed_proof(analyzer, None, || {
-        RustResultVariantProver::new(analyzer, file, syntax.source())
+        RustStdVariantProver::new(analyzer, file, syntax.source())
     });
     let prover = match prover {
         RustProofAttempt::Complete(prover) => prover,
@@ -113,7 +100,25 @@ pub fn rust_failure_handler_identities(
             (constructor.start_byte(), identity)
         })
         .collect();
-    RustFailureIdentities { proofs, reuse }
+    let mut pattern_index = brokk_bifrost_rust::lexical_scope::RustStrictPatternIndex::default();
+    let pattern_names = binding_candidates
+        .into_iter()
+        .map(|name| {
+            use brokk_bifrost_rust::lexical_scope::RustPatternName;
+            let classified =
+                match pattern_index.classify(syntax.tree().root_node(), syntax.source(), name) {
+                    RustPatternName::Binding => RustFailurePatternName::Binding,
+                    RustPatternName::ValueItem => RustFailurePatternName::ValueItem,
+                    RustPatternName::Unknown => RustFailurePatternName::Unknown,
+                };
+            (name.start_byte(), classified)
+        })
+        .collect();
+    RustFailureIdentities {
+        proofs,
+        pattern_names,
+        reuse,
+    }
 }
 
 /// Find Rust's native failure branches inside one callable.
@@ -145,6 +150,7 @@ pub fn rust_failure_handler_body_shapes(
     let body_range = node_range(body);
     let mut stack = vec![body];
     let mut branches = Vec::new();
+    let mut later_fallbacks = HashMap::new();
     while let Some(node) = stack.pop() {
         if node_range(node) != body_range && is_nested_callable(node) {
             continue;
@@ -155,12 +161,17 @@ pub fn rust_failure_handler_body_shapes(
         if is_macro_container(node) {
             continue;
         }
+        if node.kind() == "match_block" {
+            collect_later_fallbacks(syntax, identities, node, &mut later_fallbacks);
+        }
         if let Some((constructor, variant)) = failure_constructor(syntax, node) {
             let identity = *identities
                 .proofs
                 .get(&constructor.start_byte())
                 .expect("the file walk proves every failure-branch constructor");
-            if let Some(branch) = failure_branch(node, variant, identity) {
+            if let Some(branch) =
+                failure_branch(identities, node, variant, identity, &later_fallbacks)
+            {
                 branches.push(branch);
             }
         }
@@ -191,7 +202,10 @@ fn failure_constructor<'tree>(
         node.parent()
             .filter(|parent| parent.kind() == "if_expression")?;
     }
-    let constructor = result_constructor(node.child_by_field_name("pattern")?)?;
+    let constructor = match arm_constructor(node.child_by_field_name("pattern")?) {
+        ArmConstructor::Constructor(node) => node,
+        ArmConstructor::Unknown | ArmConstructor::Other => return None,
+    };
     let variant = match constructor_name(syntax, constructor)? {
         "Err" => RustResultVariant::Err,
         "Ok" if let_condition => RustResultVariant::Ok,
@@ -202,9 +216,11 @@ fn failure_constructor<'tree>(
 
 /// The failure branch selected at `node`, whose constructor names `variant`.
 fn failure_branch(
+    identities: &RustFailureIdentities,
     node: Node<'_>,
     variant: RustResultVariant,
     identity: HandlerIdentityProof,
+    later_fallbacks: &HashMap<usize, FailureSelection>,
 ) -> Option<NativeFailureBranch> {
     if node.kind() == "match_arm" {
         let shape = if has_syntax_recovery(node) {
@@ -217,6 +233,7 @@ fn failure_branch(
         };
         return Some(NativeFailureBranch {
             handler: node_range(node),
+            selection: match_arm_selection(identities, node, later_fallbacks),
             identity,
             shape,
         });
@@ -227,6 +244,9 @@ fn failure_branch(
     let body = match variant {
         RustResultVariant::Err => owner.child_by_field_name("consequence"),
         RustResultVariant::Ok => alternative_body(owner),
+        RustResultVariant::Some | RustResultVariant::None => {
+            unreachable!("failure branches are Result variants")
+        }
     };
     if identity == HandlerIdentityProof::Exact && body.is_none() {
         return None;
@@ -241,9 +261,271 @@ fn failure_branch(
         // source-level node that identifies this native failure branch. The
         // shape carries the selected consequence or alternative body.
         handler: node_range(node),
+        selection: FailureSelection::Other,
         identity,
         shape,
     })
+}
+
+// These classifications are syntactic facts, not exhaustiveness proofs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refutability {
+    Refutable,
+    Irrefutable,
+    Unknown,
+}
+
+fn match_arm_selection(
+    identities: &RustFailureIdentities,
+    arm: Node<'_>,
+    later_fallbacks: &HashMap<usize, FailureSelection>,
+) -> FailureSelection {
+    let Some(pattern) = arm.child_by_field_name("pattern") else {
+        return FailureSelection::Unknown;
+    };
+    if has_syntax_recovery(pattern) {
+        return FailureSelection::Unknown;
+    }
+    let constructor = match arm_constructor(pattern) {
+        ArmConstructor::Constructor(node) => node,
+        ArmConstructor::Unknown => return FailureSelection::Unknown,
+        ArmConstructor::Other => return FailureSelection::Other,
+    };
+    if pattern.child_by_field_name("condition").is_none() {
+        let Some(payload) = constructor.parent().and_then(err_payload) else {
+            return FailureSelection::Unknown;
+        };
+        match payload_selection(payload, identities) {
+            Refutability::Irrefutable => return FailureSelection::Other,
+            Refutability::Unknown => return FailureSelection::Unknown,
+            Refutability::Refutable => {}
+        }
+    }
+    later_fallbacks
+        .get(&arm.start_byte())
+        .copied()
+        .unwrap_or(FailureSelection::Unknown)
+}
+
+// One reverse pass records the later-arm evidence for every arm of this match.
+fn collect_later_fallbacks(
+    syntax: &PreparedSyntaxTree,
+    identities: &RustFailureIdentities,
+    block: Node<'_>,
+    later_fallbacks: &mut HashMap<usize, FailureSelection>,
+) {
+    let mut cursor = block.walk();
+    let children = block.named_children(&mut cursor).collect::<Vec<_>>();
+    let mut suffix = FailureSelection::Other;
+    for later in children.into_iter().rev() {
+        if later.is_extra() {
+            continue;
+        }
+        if later.kind() == "match_arm" {
+            later_fallbacks.insert(later.start_byte(), suffix);
+        }
+        let evidence = later_fallback(syntax, identities, later);
+        suffix = match (suffix, evidence) {
+            (FailureSelection::Narrowed, _) | (_, FailureSelection::Narrowed) => {
+                FailureSelection::Narrowed
+            }
+            (FailureSelection::Unknown, _) | (_, FailureSelection::Unknown) => {
+                FailureSelection::Unknown
+            }
+            _ => FailureSelection::Other,
+        };
+    }
+}
+
+fn later_fallback(
+    syntax: &PreparedSyntaxTree,
+    identities: &RustFailureIdentities,
+    later: Node<'_>,
+) -> FailureSelection {
+    if has_syntax_recovery(later) {
+        return FailureSelection::Unknown;
+    }
+    if later.kind() != "match_arm" {
+        return FailureSelection::Other;
+    }
+    let mut cursor = later.walk();
+    if later
+        .named_children(&mut cursor)
+        .any(|child| matches!(child.kind(), "attributes" | "attribute_item"))
+    {
+        return FailureSelection::Unknown;
+    }
+    let Some(pattern) = later.child_by_field_name("pattern") else {
+        return FailureSelection::Unknown;
+    };
+    if pattern.child_by_field_name("condition").is_some() {
+        return FailureSelection::Other;
+    }
+    let constructor = match arm_constructor(pattern) {
+        ArmConstructor::Constructor(node) => node,
+        ArmConstructor::Unknown => return FailureSelection::Unknown,
+        ArmConstructor::Other => return FailureSelection::Other,
+    };
+    if constructor_name(syntax, constructor) != Some("Err") {
+        return FailureSelection::Other;
+    }
+    // A fallback spelled `Err` counts only when it is proved to be
+    // `Result::Err`; an alias such as `use Result::Ok as Err` must not
+    // establish narrowing.
+    if identities.proofs.get(&constructor.start_byte()) != Some(&HandlerIdentityProof::Exact) {
+        return FailureSelection::Unknown;
+    }
+    match constructor
+        .parent()
+        .and_then(err_payload)
+        .map(|p| payload_selection(p, identities))
+    {
+        Some(Refutability::Irrefutable) => FailureSelection::Narrowed,
+        Some(Refutability::Refutable) => FailureSelection::Other,
+        Some(Refutability::Unknown) | None => FailureSelection::Unknown,
+    }
+}
+
+fn err_payload(tuple: Node<'_>) -> Option<Node<'_>> {
+    if tuple.kind() != "tuple_struct_pattern" {
+        return None;
+    }
+    let ty = tuple.child_by_field_name("type")?;
+    let mut cursor = tuple.walk();
+    let mut children = tuple.children(&mut cursor).filter(|child| {
+        !child.is_extra() && *child != ty && (child.is_named() || child.kind() == "_")
+    });
+    let payload = children.next()?;
+    if children.next().is_some() {
+        return None;
+    }
+    Some(payload)
+}
+
+fn inner_pattern(pattern: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = pattern.walk();
+    pattern
+        .children(&mut cursor)
+        .filter(|child| {
+            !child.is_extra()
+                && ((child.is_named() && child.kind() != "mutable_specifier")
+                    || child.kind() == "_")
+        })
+        .last()
+}
+
+fn collect_pattern_names<'tree>(pattern: Node<'tree>, names: &mut Vec<Node<'tree>>) {
+    let mut pending = vec![pattern];
+    while let Some(pattern) = pending.pop() {
+        match pattern.kind() {
+            "identifier" => names.push(pattern),
+            "captured_pattern" => {
+                if let Some(inner) =
+                    inner_pattern(pattern).filter(|inner| inner.kind() != "identifier")
+                {
+                    pending.push(inner);
+                }
+            }
+            "ref_pattern" | "mut_pattern" | "reference_pattern" | "parenthesized_pattern" => {
+                if let Some(inner) = inner_pattern(pattern) {
+                    pending.push(inner);
+                }
+            }
+            "tuple_pattern" | "or_pattern" => {
+                let mut cursor = pattern.walk();
+                pending.extend(pattern.children(&mut cursor).filter(|child| {
+                    !child.is_extra() && (child.is_named() || child.kind() == "_")
+                }));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn payload_selection(pattern: Node<'_>, identities: &RustFailureIdentities) -> Refutability {
+    if has_syntax_recovery(pattern) {
+        return Refutability::Unknown;
+    }
+    enum Work<'tree> {
+        Visit(Node<'tree>),
+        Combine { count: usize, or: bool },
+    }
+    let mut pending = vec![Work::Visit(pattern)];
+    let mut results = Vec::new();
+    while let Some(work) = pending.pop() {
+        match work {
+            Work::Combine { count, or } => {
+                let start = results.len() - count;
+                let children = &results[start..];
+                let decisive = if or {
+                    Refutability::Irrefutable
+                } else {
+                    Refutability::Refutable
+                };
+                let result = if children.contains(&decisive) {
+                    decisive
+                } else if children.contains(&Refutability::Unknown) {
+                    Refutability::Unknown
+                } else if or {
+                    Refutability::Refutable
+                } else {
+                    Refutability::Irrefutable
+                };
+                results.truncate(start);
+                results.push(result);
+            }
+            Work::Visit(node) => match node.kind() {
+                "_" | "remaining_field_pattern" => {
+                    results.push(Refutability::Irrefutable);
+                }
+                "identifier" => {
+                    results.push(match identities.pattern_names.get(&node.start_byte()) {
+                        Some(RustFailurePatternName::Binding) => Refutability::Irrefutable,
+                        Some(RustFailurePatternName::ValueItem) => Refutability::Refutable,
+                        Some(RustFailurePatternName::Unknown) | None => Refutability::Unknown,
+                    })
+                }
+                "captured_pattern" => match inner_pattern(node) {
+                    Some(inner) if inner.kind() != "identifier" => pending.push(Work::Visit(inner)),
+                    _ => results.push(Refutability::Unknown),
+                },
+                "ref_pattern" | "mut_pattern" | "reference_pattern" | "parenthesized_pattern" => {
+                    match inner_pattern(node) {
+                        Some(inner) => pending.push(Work::Visit(inner)),
+                        None => results.push(Refutability::Unknown),
+                    }
+                }
+                "tuple_pattern" | "or_pattern" => {
+                    let mut cursor = node.walk();
+                    let children = node
+                        .children(&mut cursor)
+                        .filter(|child| {
+                            !child.is_extra() && (child.is_named() || child.kind() == "_")
+                        })
+                        .collect::<Vec<_>>();
+                    if node.kind() == "or_pattern" && children.is_empty() {
+                        results.push(Refutability::Unknown);
+                        continue;
+                    }
+                    pending.push(Work::Combine {
+                        count: children.len(),
+                        or: node.kind() == "or_pattern",
+                    });
+                    pending.extend(children.into_iter().map(Work::Visit));
+                }
+                "tuple_struct_pattern"
+                | "struct_pattern"
+                | "scoped_identifier"
+                | "scoped_type_identifier"
+                | "range_pattern"
+                | "slice_pattern" => results.push(Refutability::Refutable),
+                kind if kind.ends_with("_literal") => results.push(Refutability::Refutable),
+                _ => results.push(Refutability::Unknown),
+            },
+        }
+    }
+    assert_eq!(results.len(), 1, "pattern worklist yields one result");
+    results[0]
 }
 
 fn is_nested_callable(node: Node<'_>) -> bool {
@@ -260,15 +542,44 @@ fn is_macro_container(node: Node<'_>) -> bool {
     )
 }
 
-fn result_constructor(pattern: Node<'_>) -> Option<Node<'_>> {
+enum ArmConstructor<'tree> {
+    Constructor(Node<'tree>),
+    Unknown,
+    Other,
+}
+
+// Descend arm-level wrappers, without confusing payload patterns with arms.
+fn arm_constructor(pattern: Node<'_>) -> ArmConstructor<'_> {
     let mut current = pattern;
     loop {
-        current = match current.kind() {
-            "match_pattern" => current.named_child(0)?,
-            "tuple_struct_pattern" => return current.child_by_field_name("type"),
-            "ref_pattern" | "mut_pattern" | "parenthesized_pattern" => current.named_child(0)?,
-            _ => return None,
-        };
+        match current.kind() {
+            "match_pattern" => {
+                let mut cursor = current.walk();
+                let inner = current
+                    .children(&mut cursor)
+                    .find(|child| !child.is_extra() && (child.is_named() || child.kind() == "_"));
+                match inner {
+                    Some(inner) => current = inner,
+                    None => return ArmConstructor::Unknown,
+                }
+            }
+            "captured_pattern"
+            | "reference_pattern"
+            | "ref_pattern"
+            | "mut_pattern"
+            | "parenthesized_pattern" => match inner_pattern(current) {
+                Some(inner) => current = inner,
+                None => return ArmConstructor::Unknown,
+            },
+            "tuple_struct_pattern" => {
+                return match current.child_by_field_name("type") {
+                    Some(ty) => ArmConstructor::Constructor(ty),
+                    None => ArmConstructor::Unknown,
+                };
+            }
+            "_" | "identifier" => return ArmConstructor::Other,
+            _ => return ArmConstructor::Unknown,
+        }
     }
 }
 
@@ -365,6 +676,622 @@ mod tests {
     use brokk_bifrost_core::analyzer::model::Language;
     use brokk_bifrost_core::analyzer::query_token::QueryScope;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#16103: the standard prelude proof accepted Err with no_implicit_prelude")]
+    fn std_variant_and_return_type_boundaries() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            RustStdReturnType as T, RustStdVariant as V, RustStdVariantAnswer as A,
+            RustStdVariantRequest as R,
+        };
+        let rows = [
+            (
+                "bare Ok",
+                "fn probe() { let _ = Ok(1); }",
+                "Ok",
+                A::ConstructorName(Some(V::Ok)),
+                false,
+            ),
+            (
+                "commented argument",
+                "fn probe(v: u8) { let _ = Ok(/* comment */ v); }",
+                "Ok",
+                A::ConstructorName(Some(V::Ok)),
+                false,
+            ),
+            (
+                "line commented argument",
+                "fn probe(v: u8) { let _ = Ok(// comment\n v); }",
+                "Ok",
+                A::ConstructorName(Some(V::Ok)),
+                false,
+            ),
+            (
+                "comment without argument",
+                "fn probe() { let _ = Ok(/* comment */); }",
+                "Ok",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "comment with two arguments",
+                "fn probe(v: u8) { let _ = Ok(/* comment */ v, v); }",
+                "Ok",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "turbofish",
+                "fn probe() { let _ = Ok::<u8, u8>(1); }",
+                "Ok::<u8, u8>",
+                A::ConstructorName(Some(V::Ok)),
+                false,
+            ),
+            (
+                "some",
+                "fn probe() { let _ = Some(1); }",
+                "Some",
+                A::ConstructorName(Some(V::Some)),
+                false,
+            ),
+            (
+                "none",
+                "fn probe() { let _ = None; }",
+                "None",
+                A::ConstructorName(Some(V::None)),
+                false,
+            ),
+            (
+                "none call",
+                "fn probe() { let _ = None(); }",
+                "None",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "option some",
+                "fn probe() { let _ = Option::Some(1); }",
+                "Option::Some",
+                A::ConstructorName(Some(V::Some)),
+                false,
+            ),
+            (
+                "option terminal",
+                "fn probe() { let _ = Option::Some(1); }",
+                "Some",
+                A::ConstructorName(Some(V::Some)),
+                false,
+            ),
+            (
+                "custom terminal",
+                "enum Custom { Err(u8) } fn probe() { let _ = Custom::Err(1); }",
+                "Err",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "option none",
+                "fn probe() { let _ = Option::None; }",
+                "Option::None",
+                A::ConstructorName(Some(V::None)),
+                false,
+            ),
+            (
+                "result err",
+                "fn probe() { let _ = Result::Err(1); }",
+                "Result::Err",
+                A::ConstructorName(Some(V::Err)),
+                false,
+            ),
+            (
+                "qualified result",
+                "fn probe() { let _ = std::result::Result::Err(1); }",
+                "std::result::Result::Err",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "glob none",
+                "enum Kind { None } use Kind::*; fn probe(x: ()) { match x { None => () } }",
+                "None =>",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "glob ok",
+                "enum Kind { Ok(u8) } use Kind::*; fn probe(x: ()) { match x { Ok(_) => () } }",
+                "Ok(_)",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "glob err",
+                "enum Kind { Err(u8) } use Kind::*; fn probe(x: ()) { match x { Err(_) => () } }",
+                "Err(_)",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "glob function",
+                "mod m { pub fn Err(_: u8) {} } use m::*; fn probe(x: ()) { match x { Err(_) => () } }",
+                "Err(_)",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "macro function",
+                "mod m { macro_rules! make { () => { pub fn Err(_: u8) {} } } make!(); } use m::*; fn probe(x: ()) { match x { Err(_) => () } }",
+                "Err(_)",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "macro enum glob",
+                "macro_rules! m { () => { enum Kind { Err(u8) } } } m!(); use Kind::*; fn probe(x: ()) { match x { Err(_) => () } }",
+                "Err(_)",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "no prelude",
+                "#![no_implicit_prelude] fn probe(x: ()) { match x { Err(_) => () } }",
+                "Err(_)",
+                A::ConstructorName(None),
+                false,
+            ),
+            (
+                "result type",
+                "fn probe() -> Result<u8, u8> { loop {} }",
+                "Result<u8, u8>",
+                A::ReturnType(T::StdResult),
+                true,
+            ),
+            (
+                "option type",
+                "fn probe() -> Option<u8> { loop {} }",
+                "Option<u8>",
+                A::ReturnType(T::StdOption),
+                true,
+            ),
+            (
+                "borrowed option",
+                "fn probe() -> &Option<u8> { loop {} }",
+                "&Option<u8>",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "borrowed result",
+                "fn probe() -> &Result<u8, u8> { loop {} }",
+                "&Result<u8, u8>",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "pointer option",
+                "fn probe() -> *const Option<u8> { loop {} }",
+                "*const Option<u8>",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "array result",
+                "fn probe() -> [Result<u8, u8>; 1] { loop {} }",
+                "[Result<u8, u8>; 1]",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "tuple option",
+                "fn probe() -> (Option<u8>,) { loop {} }",
+                "(Option<u8>,)",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "alias type",
+                "type Result<T> = Option<T>; fn probe() -> Result<u8> { loop {} }",
+                "Result<u8>",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "struct type",
+                "struct Thing; fn probe() -> Thing { loop {} }",
+                "-> Thing",
+                A::ReturnType(T::NonAliasNominal),
+                true,
+            ),
+            (
+                "self type",
+                "struct Thing; impl Thing { fn probe() -> Self { loop {} } }",
+                "Self",
+                A::ReturnType(T::NonAliasNominal),
+                true,
+            ),
+            (
+                "nested self",
+                "struct Thing; impl Thing { fn outer() { fn inner() -> Self { loop {} } } }",
+                "Self",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "result alias",
+                "type Fallible<T> = Result<T, u8>; fn probe() -> Fallible<u8> { loop {} }",
+                "Fallible<u8>",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "option alias",
+                "type Maybe<T> = Option<T>; fn probe() -> Maybe<u8> { loop {} }",
+                "Maybe<u8>",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "two aliases",
+                "type First<T> = Result<T, u8>; type Second<T> = First<T>; fn probe() -> Second<u8> { loop {} }",
+                "Second<u8>",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "local result",
+                "struct Result; fn probe() -> Result { loop {} }",
+                "-> Result",
+                A::ReturnType(T::NonAliasNominal),
+                true,
+            ),
+            (
+                "qualified std result",
+                "fn probe() -> std::result::Result<u8, u8> { loop {} }",
+                "std::result::Result<u8, u8>",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "qualified core result",
+                "fn probe() -> core::result::Result<u8, u8> { loop {} }",
+                "core::result::Result<u8, u8>",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "io alias",
+                "use std::io; fn probe() -> io::Result<u8> { loop {} }",
+                "io::Result<u8>",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "fmt alias",
+                "use core::fmt; fn probe() -> fmt::Result { loop {} }",
+                "fmt::Result",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+            (
+                "cfg alias",
+                "#[cfg(feature = \"maybe\")] type X = Result<u8, u8>; fn probe() -> X { loop {} }",
+                "-> X",
+                A::ReturnType(T::Unknown),
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, source, needle, expected, type_request) in rows {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let analyzer = fixture.analyzer().analyzer();
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let syntax = resolve_analyzer::<RustAnalyzer>(analyzer)
+                .unwrap()
+                .prepared_syntax(scope.token(), &file)
+                .unwrap();
+            let start =
+                source.rfind(needle).unwrap() + if needle.starts_with("-> ") { 3 } else { 0 };
+            let len = match needle {
+                "None =>" => 4,
+                "Ok(_)" => 2,
+                "Err(_)" => 3,
+                "-> Thing" => 5,
+                "-> Result" => 6,
+                "-> X" => 1,
+                _ => needle.len(),
+            };
+            let range = start..start + len;
+            let request = if type_request {
+                R::ReturnType(range)
+            } else {
+                R::ConstructorName(range)
+            };
+            let answer = analyzer
+                .rust_std_variant_identities(
+                    analyzer,
+                    &file,
+                    &syntax,
+                    source,
+                    &[request],
+                    scope.token(),
+                )
+                .unwrap();
+            if answer != [expected.clone()] {
+                failures.push((label, expected, answer));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    #[hardwon("#16103: out-of-line modules inherited disabled preludes but Err proved standard")]
+    fn std_variant_respects_out_of_line_preludes() {
+        use super::super::test_support::{certified_analyzer, project};
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            RustStdVariantAnswer as A, RustStdVariantRequest as R,
+        };
+        let child = "pub fn probe(x: ()) { match x { Err(_) => () } }";
+        let mut failures = Vec::new();
+        for (label, root, middle, child_path, expected) in [
+            (
+                "module attribute",
+                "#[no_implicit_prelude] mod child;",
+                "",
+                "src/child.rs",
+                None,
+            ),
+            (
+                "crate attribute",
+                "#![no_implicit_prelude] mod child;",
+                "",
+                "src/child.rs",
+                None,
+            ),
+            (
+                "doc mentions disabling names",
+                "#[doc = \"no_implicit_prelude and no_core are mentioned\"] mod child;",
+                "",
+                "src/child.rs",
+                Some(brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariant::Err),
+            ),
+            (
+                "cfg_attr disables prelude",
+                "#[cfg_attr(feature = \"special\", no_implicit_prelude)] mod child;",
+                "",
+                "src/child.rs",
+                None,
+            ),
+            (
+                "cfg_attr doc mentions disabling names",
+                "#[cfg_attr(all(), doc = \"no_implicit_prelude and no_core\")] mod child;",
+                "",
+                "src/child.rs",
+                Some(brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariant::Err),
+            ),
+            (
+                "enabled child",
+                "mod child;",
+                "",
+                "src/child.rs",
+                Some(brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariant::Err),
+            ),
+            (
+                "nested disabled",
+                "#[no_implicit_prelude] mod middle;",
+                "mod child;",
+                "src/middle/child.rs",
+                None,
+            ),
+            (
+                "nested enabled",
+                "mod middle;",
+                "mod child;",
+                "src/middle/child.rs",
+                Some(brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariant::Err),
+            ),
+            ("detached", "", "", "src/child.rs", None),
+            ("detached disabled", "", "", "src/child.rs", None),
+            ("detached nested lib", "", "", "src/unmounted/lib.rs", None),
+            (
+                "inline disabled",
+                "#[no_implicit_prelude] mod wrapper { mod child; }",
+                "",
+                "src/wrapper/child.rs",
+                None,
+            ),
+            ("mixed roots", "mod child;", "", "src/child.rs", None),
+            (
+                "unresolved module",
+                "declare_unknown!();",
+                "",
+                "src/child.rs",
+                None,
+            ),
+            (
+                "path attribute disabled",
+                "#[no_implicit_prelude] #[path = \"alternate.rs\"] mod child;",
+                "",
+                "src/alternate.rs",
+                None,
+            ),
+        ] {
+            let child = if label == "detached disabled" {
+                "#![no_implicit_prelude] pub fn probe(x: ()) { match x { Err(_) => () } }"
+            } else {
+                child
+            };
+            let mut files = vec![
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"p\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", root),
+                ("src/middle.rs", middle),
+                (child_path, child),
+            ];
+            if label == "mixed roots" {
+                files.push((
+                    "src/main.rs",
+                    "#![no_implicit_prelude] mod child; fn main() {}",
+                ));
+            }
+            let (temp, _) = project(&files);
+            let (workspace, _) = certified_analyzer(temp.path());
+            let analyzer = workspace.analyzer();
+            let file = ProjectFile::new(analyzer.project().root(), child_path);
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let syntax = resolve_analyzer::<RustAnalyzer>(analyzer)
+                .unwrap()
+                .prepared_syntax(scope.token(), &file)
+                .unwrap();
+            let start = child.find("Err(_)").unwrap();
+            let answer = analyzer
+                .rust_std_variant_identities(
+                    analyzer,
+                    &file,
+                    &syntax,
+                    child,
+                    &[R::ConstructorName(start..start + 3)],
+                    scope.token(),
+                )
+                .unwrap();
+            if answer != [A::ConstructorName(expected)] {
+                failures.push((label, expected, answer));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#16103: the route-only prelude ownership proof certified a module whose other possible parent was unavailable"
+    )]
+    fn std_variant_is_unknown_when_a_possible_parent_is_unavailable() {
+        use super::super::test_support::{certified_analyzer, project};
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            RustStdVariant as V, RustStdVariantAnswer as A, RustStdVariantRequest as R,
+        };
+        let child = "pub fn probe() { let _ = Some(1); }";
+        let (temp, _) = project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname=\"p\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+            ),
+            ("src/lib.rs", "mod branch;"),
+            ("src/branch/mod.rs", "mod child;"),
+            ("src/branch/child.rs", child),
+        ]);
+        let (workspace, _) = certified_analyzer(temp.path());
+        let analyzer = workspace.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(analyzer.project().root(), "src/branch/child.rs");
+        let parent = ProjectFile::new(analyzer.project().root(), "src/branch/mod.rs");
+        let start = child.find("Some").unwrap();
+        let ask = || {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let syntax = rust.prepared_syntax(scope.token(), &file).unwrap();
+            analyzer
+                .rust_std_variant_identities(
+                    analyzer,
+                    &file,
+                    &syntax,
+                    child,
+                    &[R::ConstructorName(start..start + 4)],
+                    scope.token(),
+                )
+                .unwrap()
+        };
+        assert_eq!(ask(), [A::ConstructorName(Some(V::Some))]);
+        // The route index still lists every declaration it knows, but the
+        // membership of this other possible parent is now unknown, so a
+        // `#[no_implicit_prelude] mod child;` there cannot be excluded.
+        rust.inner.remove_live_source_mount_for_test(&parent);
+        assert_eq!(ask(), [A::ConstructorName(None)]);
+    }
+
+    /// The answer to a `Some` constructor request in `child`, through the
+    /// analyzer of `workspace` and the given source text.
+    fn some_answer(
+        workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+        file: &ProjectFile,
+        text: &str,
+    ) -> Vec<brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariantAnswer> {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariantRequest as R;
+        let analyzer = workspace.analyzer();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let syntax = resolve_analyzer::<RustAnalyzer>(analyzer)
+            .unwrap()
+            .prepared_syntax(scope.token(), file)
+            .unwrap();
+        let start = text.find("Some").unwrap();
+        analyzer
+            .rust_std_variant_identities(
+                analyzer,
+                file,
+                &syntax,
+                text,
+                &[R::ConstructorName(start..start + 4)],
+                scope.token(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    #[hardwon(
+        "#16103: the certified owner walk refused a topology-keeping body edit, so incremental and published runs disagreed"
+    )]
+    fn std_variant_answer_is_the_same_under_a_body_only_edit() {
+        use super::super::test_support::certified_analyzer;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            RustStdVariant as V, RustStdVariantAnswer as A,
+        };
+        let child = "pub fn probe() { let _ = Some(1); }";
+        let edited = "pub fn probe() { let _ = Some(1); let _unused = 0; }";
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='p'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "mod child;")
+            .file("src/child.rs", child)
+            .build();
+        let (workspace, _) = certified_analyzer(fixture.root());
+        let file = fixture.file("src/child.rs");
+        let published = some_answer(&workspace, &file, child);
+        assert_eq!(published, [A::ConstructorName(Some(V::Some))]);
+        file.write(edited).unwrap();
+        let updated = workspace.update_all();
+        assert_eq!(some_answer(&updated, &file, edited), published);
+    }
+
+    #[test]
+    #[hardwon(
+        "#16103: the certified owner walk refused a possible parent that exists only as a detached file"
+    )]
+    fn std_variant_answer_does_not_depend_on_the_walk_for_a_detached_possible_parent() {
+        use super::super::test_support::{certified_analyzer, project};
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            RustStdVariant as V, RustStdVariantAnswer as A,
+        };
+        let child = "pub fn probe() { let _ = Some(1); }";
+        let (temp, _) = project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='p'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "mod child;"),
+            ("src/child.rs", child),
+            // Reachable from no target, but named like a parent of child.rs.
+            ("src/mod.rs", "pub fn unrelated() {}"),
+        ]);
+        let (workspace, _) = certified_analyzer(temp.path());
+        let file = ProjectFile::new(workspace.analyzer().project().root(), "src/child.rs");
+        assert_eq!(
+            some_answer(&workspace, &file, child),
+            [A::ConstructorName(Some(V::Some))]
+        );
+    }
 
     #[hardwon("#8853: each Result constructor opened its own selected resolution operation")]
     #[test]

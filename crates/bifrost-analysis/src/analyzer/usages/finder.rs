@@ -1,4 +1,5 @@
 use crate::analyzer::languages::{CandidateCtx, candidate_augmentation, language_support_for_hook};
+use crate::analyzer::read_ledger::DerivationExecutionCause;
 use crate::analyzer::usages::candidates::find_default_candidates_within;
 use crate::analyzer::usages::common::language_for_target;
 use crate::analyzer::usages::model::{FuzzyResult, UsageProofAuthority};
@@ -90,6 +91,8 @@ pub struct QueryResult {
     /// Sources whose indexed contents were unavailable, independently of caps.
     #[doc(hidden)]
     pub unavailable_sources: Vec<ProjectFile>,
+    /// Request-local in-domain source admission and authority gaps, not candidates.
+    pub refused_sources: Vec<crate::analyzer::selected_source_gaps::RefusedSource>,
     pub scanned_source_bytes: usize,
     pub candidate_files_sample: Option<CandidateFilesSample>,
     pub result: FuzzyResult,
@@ -150,16 +153,24 @@ impl QueryResult {
                 self.candidate_files_budget_exhausted
                     || self.completion == UsageQueryCompletion::CandidateFilesBudgetExhausted,
                 "candidate_files_budget_exhausted",
+                DerivationExecutionCause::Budget,
             ),
             (
                 self.source_bytes_truncated
                     || self.source_byte_refusal.is_some()
                     || self.completion == UsageQueryCompletion::SourceBytesBudgetExhausted,
                 "source_bytes_budget_exhausted",
+                DerivationExecutionCause::Budget,
+            ),
+            (
+                !self.refused_sources.is_empty(),
+                "source_admission_refused",
+                DerivationExecutionCause::Provider,
             ),
             (
                 !self.unavailable_sources.is_empty(),
                 "indexed_source_unavailable",
+                DerivationExecutionCause::Provider,
             ),
         ];
         let fq_name = overloads
@@ -167,12 +178,15 @@ impl QueryResult {
             .map(|target| target.fq_name().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        for reason_kind in causes
+        for (reason_kind, execution_cause) in causes
             .iter()
-            .filter_map(|(observed, kind)| observed.then_some(*kind))
+            .filter_map(|(observed, kind, cause)| observed.then_some((*kind, *cause)))
             .chain(
-                (diagnostics.is_empty() && !causes.iter().any(|(observed, _)| *observed))
-                    .then_some("unavailable_canonical_facts"),
+                (diagnostics.is_empty() && !causes.iter().any(|(observed, ..)| *observed))
+                    .then_some((
+                        "unavailable_canonical_facts",
+                        DerivationExecutionCause::Provider,
+                    )),
             )
         {
             if diagnostics.iter().any(|diagnostic| {
@@ -181,6 +195,7 @@ impl QueryResult {
                 continue;
             }
             diagnostics.push(crate::analyzer::usages::model::UsageAnalysisDiagnostic {
+                callsite_cap: None,
                 fq_name: fq_name.clone(),
                 strategy: "source_admission".to_string(),
                 reason_kind: reason_kind.to_string(),
@@ -189,6 +204,7 @@ impl QueryResult {
                     self.completion, self.candidate_files_truncated, self.candidate_files_budget_exhausted,
                     self.source_bytes_truncated, self.source_byte_refusal, self.unavailable_sources, self.graph_failure
                 ),
+                execution_cause: Some(execution_cause),
             });
         }
         FuzzyResult::Incomplete {
@@ -209,6 +225,7 @@ impl QueryResult {
             && !self.candidate_files_budget_exhausted
             && self.source_byte_refusal.is_none()
             && self.unavailable_sources.is_empty()
+            && self.refused_sources.is_empty()
             && self.graph_failure.is_none()
     }
 }
@@ -279,6 +296,7 @@ pub struct ReferenceEngine<'a> {
     /// away seconds later (#1748).
     excluded_test_files: Option<FileFilter<'a>>,
     cancellation: CancellationToken,
+    source_gaps_reported_by_caller: bool,
 }
 
 impl<'a> ReferenceEngine<'a> {
@@ -289,7 +307,15 @@ impl<'a> ReferenceEngine<'a> {
             file_filter: None,
             excluded_test_files: None,
             cancellation,
+            source_gaps_reported_by_caller: false,
         }
+    }
+
+    /// The caller's planner reports selected refused-source gaps for this query domain.
+    /// RQL uses this when its refused-source gap planner owns that reporting.
+    pub fn with_source_gaps_reported_by_caller(mut self) -> Self {
+        self.source_gaps_reported_by_caller = true;
+        self
     }
 
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
@@ -434,7 +460,90 @@ impl<'a> ReferenceEngine<'a> {
         let mut query =
             finalize_graph_usage_query(outcome, &self.cancellation, admitted_query, strategy);
         record_classification_failures(&mut query, target, classification_failures);
+        let sources = if self.source_gaps_reported_by_caller || self.cancellation.is_cancelled() {
+            Vec::new()
+        } else {
+            crate::analyzer::selected_source_gaps::reverse_source_inventory(analyzer)
+        };
+        self.add_refused_sources(
+            analyzer,
+            overloads,
+            &sources,
+            explicit_provider.map(CandidateFileProvider::explicit_candidate_files),
+            self.file_filter.as_ref(),
+            &mut query,
+        );
         query
+    }
+
+    fn add_refused_sources(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        targets: &[CodeUnit],
+        sources: &[crate::analyzer::selected_source_gaps::RefusedSource],
+        explicit_files: Option<Option<&HashSet<ProjectFile>>>,
+        file_filter: Option<&FileFilter<'_>>,
+        query: &mut QueryResult,
+    ) {
+        use crate::analyzer::selected_source_gaps::{
+            covers_reverse_domain, record_refused_source_read,
+        };
+        if query.completion == UsageQueryCompletion::Cancelled {
+            return;
+        }
+        let languages = analyzer.languages();
+        let mut classification_failures = Vec::new();
+        for source in sources {
+            // The scope filter can do analyzer work; stop at the deadline.
+            // The check below then marks the query cancelled.
+            if self.cancellation.is_cancelled() {
+                break;
+            }
+            let covered = (source.bypasses_path_scope()
+                || source.class
+                    != crate::analyzer::selected_source_gaps::RefusedSourceClass::UnpublishedSource
+                || !matches!(explicit_files, Some(Some(files)) if !files.contains(&source.file)))
+                && targets.iter().any(|target| {
+                    covers_reverse_domain(source, language_for_target(target), &languages)
+                })
+                && (source.bypasses_path_scope()
+                    || file_filter.is_none_or(|filter| {
+                        // A file the scope cannot classify stays in scope, and
+                        // the failure is reported as candidate admission does.
+                        filter(&source.file).unwrap_or_else(|reason| {
+                            analyzer.record_query_incomplete(reason.clone());
+                            classification_failures.push(reason);
+                            true
+                        })
+                    }));
+            if covered {
+                record_refused_source_read(analyzer, source);
+                query.refused_sources.push(source.clone());
+            }
+        }
+        if let Some(target) = targets.first() {
+            record_classification_failures(query, target, classification_failures);
+        }
+        if !query.refused_sources.is_empty() {
+            let diagnostic = crate::analyzer::usages::model::UsageAnalysisDiagnostic {
+                callsite_cap: None,
+                fq_name: targets
+                    .iter()
+                    .map(|target| target.fq_name().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                strategy: "source_admission".into(),
+                reason_kind: "source_admission_refused".into(),
+                reason: refused_sources_reason(&query.refused_sources),
+                execution_cause: Some(DerivationExecutionCause::Provider),
+            };
+            append_usage_diagnostic(&mut query.result, diagnostic);
+        }
+        // This pass runs after finalization observed the token; a
+        // cancellation during it still withholds complete coverage.
+        if self.cancellation.is_cancelled() {
+            query.completion = UsageQueryCompletion::Cancelled;
+        }
     }
 
     fn admit_query(
@@ -460,6 +569,7 @@ impl<'a> ReferenceEngine<'a> {
                 source_bytes_truncated: false,
                 source_byte_refusal: None,
                 unavailable_sources: Vec::new(),
+                refused_sources: Vec::new(),
                 scanned_source_bytes: 0,
                 candidate_files_sample: None,
                 result: FuzzyResult::empty_success(),
@@ -651,7 +761,47 @@ impl<'a> ReferenceEngine<'a> {
                 Err(result) => answers[index] = Some(*result),
             }
         }
+        let mut filter_failures = Vec::new();
+        let present_languages = analyzer.languages();
+        let sources: Vec<_> =
+            if self.source_gaps_reported_by_caller || self.cancellation.is_cancelled() {
+                Vec::new()
+            } else {
+                crate::analyzer::selected_source_gaps::reverse_source_inventory(analyzer)
+                    .into_iter()
+                    .take_while(|_| !self.cancellation.is_cancelled())
+                    .filter(|source| {
+                        groups.keys().any(|language| {
+                            crate::analyzer::selected_source_gaps::covers_reverse_domain(
+                                source,
+                                *language,
+                                &present_languages,
+                            )
+                        })
+                    })
+                    .filter(|source| {
+                        source.bypasses_path_scope()
+                            || self.file_filter.as_ref().is_none_or(|filter| {
+                                filter(&source.file).unwrap_or_else(|reason| {
+                                    filter_failures.push((source.clone(), reason));
+                                    true
+                                })
+                            })
+                    })
+                    .collect()
+            };
         for (language, admitted) in groups {
+            let relevant_filter_failures: Vec<_> = filter_failures
+                .iter()
+                .filter(|(source, _)| {
+                    crate::analyzer::selected_source_gaps::covers_reverse_domain(
+                        source,
+                        language,
+                        &present_languages,
+                    )
+                })
+                .map(|(_, reason)| reason.clone())
+                .collect();
             let queries: Vec<_> = admitted
                 .iter()
                 .map(
@@ -699,6 +849,22 @@ impl<'a> ReferenceEngine<'a> {
                     &targets[target_index],
                     classification_failures,
                 );
+                for reason in &relevant_filter_failures {
+                    analyzer.record_query_incomplete(reason.clone());
+                }
+                record_classification_failures(
+                    &mut result,
+                    &targets[target_index],
+                    relevant_filter_failures.clone(),
+                );
+                self.add_refused_sources(
+                    analyzer,
+                    std::slice::from_ref(&targets[target_index]),
+                    &sources,
+                    None,
+                    None,
+                    &mut result,
+                );
                 answers[target_index] = Some(result);
             }
         }
@@ -728,6 +894,57 @@ impl<'a> ReferenceEngine<'a> {
     }
 }
 
+fn append_usage_diagnostic(
+    result: &mut FuzzyResult,
+    diagnostic: crate::analyzer::usages::model::UsageAnalysisDiagnostic,
+) {
+    *result = match std::mem::replace(result, FuzzyResult::empty_success()) {
+        FuzzyResult::Success {
+            hits_by_overload,
+            unproven_by_overload,
+            unproven_total_by_overload,
+        } => FuzzyResult::Incomplete {
+            hits_by_overload,
+            unproven_by_overload,
+            unproven_total_by_overload,
+            diagnostics: vec![diagnostic],
+        },
+        FuzzyResult::Incomplete {
+            hits_by_overload,
+            unproven_by_overload,
+            unproven_total_by_overload,
+            mut diagnostics,
+        } => {
+            diagnostics.push(diagnostic);
+            FuzzyResult::Incomplete {
+                hits_by_overload,
+                unproven_by_overload,
+                unproven_total_by_overload,
+                diagnostics,
+            }
+        }
+        terminal => terminal,
+    };
+}
+
+/// The shared per-source messages (path and cause), bounded so a workspace
+/// with many refusals keeps a short diagnostic; `refused_sources` keeps all.
+fn refused_sources_reason(
+    sources: &[crate::analyzer::selected_source_gaps::RefusedSource],
+) -> String {
+    const SHOWN: usize = 8;
+    let mut reason = sources
+        .iter()
+        .take(SHOWN)
+        .map(crate::analyzer::selected_source_gaps::RefusedSource::message)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if sources.len() > SHOWN {
+        reason.push_str(&format!("; and {} more", sources.len() - SHOWN));
+    }
+    reason
+}
+
 fn record_classification_failures(
     query: &mut QueryResult,
     target: &CodeUnit,
@@ -735,10 +952,15 @@ fn record_classification_failures(
 ) {
     for reason in classification_failures {
         let diagnostic = crate::analyzer::usages::model::UsageAnalysisDiagnostic {
+            callsite_cap: None,
             fq_name: target.fq_name().to_string(),
             strategy: "candidate_admission".to_string(),
             reason_kind: reason.label().to_string(),
             reason: format!("{reason:?}"),
+            // A content read here has always reported as operational.
+            execution_cause: reason
+                .execution_cause()
+                .or(Some(DerivationExecutionCause::Provider)),
         };
         query.result = match std::mem::replace(&mut query.result, FuzzyResult::empty_success()) {
             FuzzyResult::Success {
@@ -779,8 +1001,16 @@ pub fn finalize_graph_usage_query(
 ) -> QueryResult {
     let mut graph_failure = None;
     let mut advisory_diagnostics = Vec::new();
+    let mut post_admission_sources = Vec::new();
     let result = match outcome {
         GraphUsageOutcome::Resolved(result) => result,
+        GraphUsageOutcome::SourceIncomplete {
+            result,
+            unavailable_sources,
+        } => {
+            post_admission_sources = unavailable_sources;
+            result
+        }
         GraphUsageOutcome::ResolvedWithAdvisories { result, advisories } => {
             advisory_diagnostics = advisories;
             result
@@ -802,41 +1032,19 @@ pub fn finalize_graph_usage_query(
             }
         }
     };
-    let result = if admitted_query.unavailable_sources.is_empty() {
-        result
-    } else {
-        let diagnostic =
+    let mut result = result;
+    if !admitted_query.unavailable_sources.is_empty() {
+        append_usage_diagnostic(
+            &mut result,
             crate::analyzer::usages::model::UsageAnalysisDiagnostic::indexed_source_unavailable(
                 &admitted_query.unavailable_sources,
-            );
-        match result {
-            FuzzyResult::Success {
-                hits_by_overload,
-                unproven_by_overload,
-                unproven_total_by_overload,
-            } => FuzzyResult::Incomplete {
-                hits_by_overload,
-                unproven_by_overload,
-                unproven_total_by_overload,
-                diagnostics: vec![diagnostic],
-            },
-            FuzzyResult::Incomplete {
-                hits_by_overload,
-                unproven_by_overload,
-                unproven_total_by_overload,
-                mut diagnostics,
-            } => {
-                diagnostics.push(diagnostic);
-                FuzzyResult::Incomplete {
-                    hits_by_overload,
-                    unproven_by_overload,
-                    unproven_total_by_overload,
-                    diagnostics,
-                }
-            }
-            already_incomplete => already_incomplete,
-        }
-    };
+            ),
+        );
+    }
+    let mut unavailable_sources = admitted_query.unavailable_sources;
+    unavailable_sources.extend(post_admission_sources);
+    unavailable_sources.sort();
+    unavailable_sources.dedup();
     // A cancelled graph scan may still have established individual hits. Keep
     // those positives while marking the request's coverage incomplete.
     QueryResult {
@@ -851,7 +1059,8 @@ pub fn finalize_graph_usage_query(
         },
         candidate_files_budget_exhausted: admitted_query.candidate_files_budget_exhausted,
         source_byte_refusal: admitted_query.source_byte_refusal,
-        unavailable_sources: admitted_query.unavailable_sources,
+        unavailable_sources,
+        refused_sources: Vec::new(),
         candidate_files: admitted_query.candidate_files,
         candidate_files_truncated: admitted_query.candidate_files_truncated,
         source_bytes_truncated: admitted_query.source_bytes_truncated,
@@ -876,6 +1085,7 @@ fn cancelled_query_result() -> QueryResult {
         source_bytes_truncated: false,
         source_byte_refusal: None,
         unavailable_sources: Vec::new(),
+        refused_sources: Vec::new(),
         scanned_source_bytes: 0,
         candidate_files_sample: None,
         result: FuzzyResult::empty_success(),

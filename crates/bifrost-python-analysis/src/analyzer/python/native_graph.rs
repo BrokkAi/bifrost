@@ -1,10 +1,11 @@
-//! Trial-only native usage graph over one selected Python environment.
+//! Native usage graph over one selected Python environment.
 use super::{
     PythonAnalyzer,
     native_request::{PythonNativeOpen, open_python_native_request},
 };
 use brokk_bifrost_analysis::analyzer::languages::{
-    EdgePassId, LanguageEdgeFailure, NativeMethodOverride, NativeWorkspaceGraphProvider,
+    EdgePassId, LanguageEdgeFailure, NativeMethodOverride, NativeOverrideChain,
+    NativeWorkspaceGraphProvider,
 };
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 use brokk_bifrost_analysis::analyzer::store::Result;
@@ -14,11 +15,12 @@ use brokk_bifrost_analysis::analyzer::store_bridge::{
 use brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeIncompleteReason;
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph::canonical_workspace_graph::SelectedWorkspaceUsageGraphProjectionOutcome as Outcome;
-use brokk_bifrost_analysis::analyzer::{IAnalyzer, ProjectFile};
+use brokk_bifrost_analysis::analyzer::{CodeUnit, IAnalyzer, ProjectFile};
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 use brokk_bifrost_core::{cancellation::CancellationToken, hash::HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonSelectedOperation;
 static REQUESTS: AtomicUsize = AtomicUsize::new(0);
 /// Constant-size proof that the selected native provider executed.
 #[doc(hidden)]
@@ -27,6 +29,27 @@ pub fn python_native_graph_requests_for_test() -> usize {
 }
 
 pub(super) struct PythonNativeWorkspaceGraphProvider;
+#[cfg(test)]
+thread_local! {
+    static OVERRIDE_HIERARCHY_REQUESTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_override_hierarchy_requests() -> usize {
+    OVERRIDE_HIERARCHY_REQUESTS.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_AFTER_HIERARCHY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn cancel_after_next_hierarchy() {
+    CANCEL_AFTER_HIERARCHY.with(|flag| flag.set(true));
+}
+
 impl NativeWorkspaceGraphProvider for PythonNativeWorkspaceGraphProvider {
     fn id(&self) -> EdgePassId {
         EdgePassId::Python
@@ -84,7 +107,7 @@ impl NativeWorkspaceGraphProvider for PythonNativeWorkspaceGraphProvider {
     fn method_override(
         &self,
         analyzer: &dyn IAnalyzer,
-        method: &brokk_bifrost_analysis::analyzer::CodeUnit,
+        method: &CodeUnit,
         cancellation: &CancellationToken,
     ) -> NativeMethodOverride {
         use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
@@ -125,6 +148,171 @@ impl NativeWorkspaceGraphProvider for PythonNativeWorkspaceGraphProvider {
                     answer.outcome, answer.reason
                 ),
             },
+        }
+    }
+
+    fn overridden_methods(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        method: &CodeUnit,
+        cancellation: &CancellationToken,
+    ) -> Option<NativeOverrideChain> {
+        use brokk_bifrost_analysis::analyzer::semantic::type_flow::ClassIdentity;
+        use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+            PythonHierarchyOutcome, PythonHierarchyReason,
+        };
+        let python = resolve_analyzer::<PythonAnalyzer>(analyzer)?;
+        let owner = python.parent_of(method).filter(CodeUnit::is_class)?;
+        #[cfg(test)]
+        OVERRIDE_HIERARCHY_REQUESTS.with(|count| count.set(count.get() + 1));
+        let (hierarchy, replaced_bases) =
+            super::hierarchy::class_hierarchy_with_ownership(python, &owner, Some(cancellation));
+        // A class whose own decorator is unsupported may have been replaced by
+        // an unrelated object. Its authored bases are not proven, so the chain
+        // knows nothing past the class even if base facts were read. An MRO
+        // Python rejects (duplicate/cyclic/inconsistent bases) is likewise not
+        // a usable partial order: queue no bases at all.
+        if hierarchy.outcome != PythonHierarchyOutcome::Complete
+            && matches!(
+                hierarchy.reason,
+                Some(
+                    PythonHierarchyReason::UnsupportedBaseExpression
+                        | PythonHierarchyReason::DuplicateBase
+                        | PythonHierarchyReason::CyclicBases
+                        | PythonHierarchyReason::InconsistentLinearization
+                )
+            )
+        {
+            return Some((
+                Vec::new(),
+                Some((
+                    "method_override_incomplete",
+                    format!(
+                        "Python overridden-method walk: {:?} leaves no proven bases",
+                        hierarchy.reason
+                    ),
+                )),
+            ));
+        }
+        if replaced_bases.contains(&owner) {
+            return Some((
+                Vec::new(),
+                Some((
+                    "method_override_incomplete",
+                    "Python overridden-method walk: queried class may be replaced".into(),
+                )),
+            ));
+        }
+        let mut resolved_direct = std::collections::HashSet::new();
+        for base in &hierarchy.bases {
+            if let Some(identity) = base.target.as_ref()
+                && !resolved_direct.insert(identity)
+            {
+                return Some((
+                    Vec::new(),
+                    Some((
+                        "method_override_incomplete",
+                        "Python overridden-method walk: duplicate resolved direct base".into(),
+                    )),
+                ));
+            }
+        }
+        #[cfg(test)]
+        if CANCEL_AFTER_HIERARCHY.with(|flag| flag.replace(false)) {
+            cancellation.cancel();
+        }
+        let name = method.terminal_name();
+        let mut members = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut visits = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        if hierarchy.outcome != PythonHierarchyOutcome::Complete {
+            unresolved.push(format!("{:?}", hierarchy.reason));
+            for base in &hierarchy.bases {
+                match base.target.as_ref() {
+                    Some(ClassIdentity::Workspace(unit)) if replaced_bases.contains(unit) => {
+                        unresolved.push(format!("decorated base {}", unit.fq_name()));
+                    }
+                    Some(ClassIdentity::Workspace(unit)) => {
+                        queue.push_back(ClassIdentity::Workspace(unit.clone()));
+                    }
+                    Some(ClassIdentity::External { qualified_name, .. }) => {
+                        unresolved.push(qualified_name.to_string());
+                    }
+                    Some(ClassIdentity::Intrinsic { .. }) => {}
+                    None => unresolved.push(base.spelling.clone()),
+                }
+            }
+        } else {
+            queue.extend(hierarchy.mro.iter().skip(1).cloned());
+        }
+        while let Some(identity) = queue.pop_front() {
+            if cancellation.is_cancelled() {
+                return Some((
+                    members,
+                    Some((
+                        "method_override_incomplete",
+                        "Python overridden-method walk: cancelled".into(),
+                    )),
+                ));
+            }
+            let base = match identity {
+                ClassIdentity::Workspace(base) => base,
+                ClassIdentity::External { qualified_name, .. } => {
+                    unresolved.push(qualified_name.to_string());
+                    continue;
+                }
+                ClassIdentity::Intrinsic { .. } => continue,
+            };
+            if replaced_bases.contains(&base) {
+                unresolved.push(format!("decorated base {}", base.fq_name()));
+                continue;
+            }
+            if !seen.insert(base.clone()) {
+                continue;
+            }
+            let declarations = python.direct_children(&base);
+            if !super::hierarchy::charge_python_member_visits(&mut visits, declarations.len()) {
+                return Some((
+                    members,
+                    Some((
+                        "method_override_limit",
+                        "Python overridden-method walk: visit limit".into(),
+                    )),
+                ));
+            }
+            for member in declarations {
+                if member.is_function() && member != *method && member.terminal_name() == name {
+                    let signatures = python.signature_metadata(&member);
+                    if !signatures.is_empty()
+                        && signatures.iter().all(|signature| {
+                            signature.dispatch_extensibility()
+                            == Some(
+                                brokk_bifrost_core::analyzer::model::DispatchExtensibility::Closed,
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    members.push(member);
+                }
+            }
+        }
+        members.sort();
+        members.dedup();
+        unresolved.sort();
+        unresolved.dedup();
+        if unresolved.is_empty() {
+            Some((members, None))
+        } else {
+            Some((
+                members,
+                Some((
+                    "method_override_incomplete",
+                    format!("unresolved bases: {}", unresolved.join(", ")),
+                )),
+            ))
         }
     }
 
@@ -171,8 +359,8 @@ impl PythonNativeWorkspaceGraphProvider {
                 return Ok(Outcome::Unavailable(format!("{kind}: {message}")));
             }
         };
-        let Some((obligations, mut unplaced)) = request
-            .operation
+        let Some((obligations, mut unplaced)) = (&*request.operation
+            as &dyn PythonSelectedOperation<'_>)
             .python_graph_input_evidence(&request.environment, cancellation)?
         else {
             return Ok(Outcome::Unavailable(
@@ -186,7 +374,7 @@ impl PythonNativeWorkspaceGraphProvider {
         let mut relative_import_routes = Vec::new();
         let outcome = project_native_workspace_graph(
             analyzer,
-            &mut request.operation,
+            &mut *request.operation,
             &callers,
             UsageEcosystem::Python,
             cancellation,
@@ -206,10 +394,11 @@ impl PythonNativeWorkspaceGraphProvider {
                     cancellation,
                     &mut |source, edges| {
                         relative_import_routes.extend(
-                            operation.python_graph_relative_import_routes(
-                                &request.environment,
-                                source.answers(),
-                            )?,
+                            (operation as &dyn PythonSelectedOperation<'_>)
+                                .python_graph_relative_import_routes(
+                                    &request.environment,
+                                    source.answers(),
+                                )?,
                         );
                         builder.stage_batch(
                             analyzer,

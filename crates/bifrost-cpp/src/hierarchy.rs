@@ -2,7 +2,7 @@
 //! namespace/alias search that turns a written base specifier into a `CodeUnit`.
 //!
 //! `analyzer/cpp/hierarchy.rs` in `brokk-bifrost-analysis` keeps the
-//! `TypeHierarchyProvider` impl, the two moka caches it reads through and the
+//! `TypeHierarchyProvider` impl, the two budgeted caches it reads through and the
 //! `test-support` build counter; every decision they memoize is a function here.
 
 use crate::graph_support::CppSource;

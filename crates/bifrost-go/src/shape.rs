@@ -26,6 +26,17 @@ pub struct CompositeLiteralOwnerPath<'tree> {
 pub fn composite_literal_owner_path_for_key(
     node: Node<'_>,
 ) -> Option<CompositeLiteralOwnerPath<'_>> {
+    composite_literal_owner_path_for_key_with_scope(node, || true)
+}
+
+/// As above, charging each enclosing literal before inspecting it.
+pub fn composite_literal_owner_path_for_key_with_scope(
+    node: Node<'_>,
+    mut scope_step: impl FnMut() -> bool,
+) -> Option<CompositeLiteralOwnerPath<'_>> {
+    if !scope_step() {
+        return None;
+    }
     let keyed = keyed_element_for_key(node)?;
     let mut literal = keyed
         .parent()
@@ -33,6 +44,9 @@ pub fn composite_literal_owner_path_for_key(
     let mut steps = Vec::new();
 
     loop {
+        if !scope_step() {
+            return None;
+        }
         let parent = literal.parent()?;
         match parent.kind() {
             "composite_literal" => {

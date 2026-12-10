@@ -58,6 +58,10 @@ pub enum ReceiverAnalysisOutcome<T> {
     Unsupported {
         reason: &'static str,
     },
+    Stopped {
+        reason: &'static str,
+        cause: crate::analyzer::derivation_cause::DerivationExecutionCause,
+    },
     ExceededBudget {
         limit: &'static str,
     },
@@ -70,7 +74,8 @@ impl<T> ReceiverAnalysisOutcome<T> {
             Self::Incomplete { .. }
             | Self::Unknown
             | Self::Unsupported { .. }
-            | Self::ExceededBudget { .. } => None,
+            | Self::ExceededBudget { .. }
+            | Self::Stopped { .. } => None,
         }
     }
 
@@ -86,7 +91,10 @@ impl<T> ReceiverAnalysisOutcome<T> {
         match self {
             Self::Precise(values) | Self::Ambiguous(values) => values.truncate(limit),
             Self::Incomplete { candidates } => candidates.truncate(limit),
-            Self::Unknown | Self::Unsupported { .. } | Self::ExceededBudget { .. } => {}
+            Self::Unknown
+            | Self::Unsupported { .. }
+            | Self::ExceededBudget { .. }
+            | Self::Stopped { .. } => {}
         }
     }
 
@@ -97,7 +105,10 @@ impl<T> ReceiverAnalysisOutcome<T> {
     pub fn is_terminal_for_graph(&self) -> bool {
         matches!(
             self,
-            Self::Ambiguous(_) | Self::Unsupported { .. } | Self::ExceededBudget { .. }
+            Self::Ambiguous(_)
+                | Self::Unsupported { .. }
+                | Self::ExceededBudget { .. }
+                | Self::Stopped { .. }
         )
     }
 
@@ -108,7 +119,8 @@ impl<T> ReceiverAnalysisOutcome<T> {
             | Self::Incomplete { .. }
             | Self::Unknown
             | Self::Unsupported { .. }
-            | Self::ExceededBudget { .. } => None,
+            | Self::ExceededBudget { .. }
+            | Self::Stopped { .. } => None,
         }
     }
 }
@@ -171,6 +183,7 @@ where
         let mut values = Vec::new();
         let mut saw_non_precise = false;
         let mut saw_incomplete = false;
+        let mut refusal = None;
         for outcome in outcomes {
             match outcome {
                 Self::Precise(mut precise) => values.append(&mut precise),
@@ -183,9 +196,17 @@ where
                     saw_incomplete = true;
                     values.extend(candidates);
                 }
-                Self::Unsupported { reason } => return Self::Unsupported { reason },
-                Self::ExceededBudget { limit } => return Self::ExceededBudget { limit },
+                Self::Unsupported { reason } => {
+                    refusal.get_or_insert(Self::Unsupported { reason });
+                }
+                Self::ExceededBudget { limit } => {
+                    refusal.get_or_insert(Self::ExceededBudget { limit });
+                }
+                Self::Stopped { reason, cause } => return Self::Stopped { reason, cause },
             }
+        }
+        if let Some(refusal) = refusal {
+            return refusal;
         }
         if saw_incomplete {
             let mut candidates = Vec::new();
@@ -725,6 +746,31 @@ pub trait ReceiverFacts<'tree> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18732: receiver branch merge hid a syntax stop behind an unsupported branch"
+    )]
+    fn stopped_branch_takes_priority_over_content_refusals() {
+        use crate::analyzer::derivation_cause::DerivationExecutionCause;
+        let outcome = ReceiverAnalysisOutcome::<u8>::merge_branch_outcomes(
+            [
+                ReceiverAnalysisOutcome::Unsupported { reason: "shape" },
+                ReceiverAnalysisOutcome::Stopped {
+                    reason: "syntax_preparation_deadline",
+                    cause: DerivationExecutionCause::Budget,
+                },
+            ],
+            ReceiverAnalysisBudget::default(),
+        );
+        assert_eq!(
+            outcome,
+            ReceiverAnalysisOutcome::Stopped {
+                reason: "syntax_preparation_deadline",
+                cause: DerivationExecutionCause::Budget
+            }
+        );
+    }
 
     #[test]
     fn bounded_precise_returns_unknown_for_empty_values() {

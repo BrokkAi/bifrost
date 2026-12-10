@@ -191,9 +191,9 @@ def documented_function():
                 "outcome": "issue",
                 "path": "python/documentation.py",
                 "range": {
-                  "end_column": 13,
-                  "end_line": 4,
-                  "start_column": 1,
+                  "end_column": 20,
+                  "end_line": 1,
+                  "start_column": 5,
                   "start_line": 1
                 },
                 "relation": "documentation",
@@ -207,9 +207,9 @@ def documented_function():
                 "outcome": "issue",
                 "path": "python/documentation.py",
                 "range": {
-                  "end_column": 13,
-                  "end_line": 4,
-                  "start_column": 1,
+                  "end_column": 20,
+                  "end_line": 1,
+                  "start_column": 5,
                   "start_line": 1
                 },
                 "relation": "documentation",
@@ -220,14 +220,15 @@ def documented_function():
         }
       ],
       "range": {
-        "end_column": 13,
-        "end_line": 4,
-        "start_column": 1,
+        "end_column": 20,
+        "end_line": 1,
+        "start_column": 5,
         "start_line": 1
       },
       "relation": "documentation",
       "result_type": "python_rule_fact",
       "scope_is_public": true,
+      "script_module": "no",
       "test_scope": "no"
     }
   ],
@@ -312,9 +313,9 @@ def documented_function():
                 "outcome": "issue",
                 "path": "python/useless_class.py",
                 "range": {
-                  "end_column": 9,
-                  "end_line": 2,
-                  "start_column": 1,
+                  "end_column": 12,
+                  "end_line": 1,
+                  "start_column": 7,
                   "start_line": 1
                 },
                 "relation": "useless_class",
@@ -328,9 +329,9 @@ def documented_function():
                 "outcome": "issue",
                 "path": "python/useless_class.py",
                 "range": {
-                  "end_column": 9,
-                  "end_line": 2,
-                  "start_column": 1,
+                  "end_column": 12,
+                  "end_line": 1,
+                  "start_column": 7,
                   "start_line": 1
                 },
                 "relation": "useless_class",
@@ -342,9 +343,9 @@ def documented_function():
       ],
       "public_method_count": 0,
       "range": {
-        "end_column": 9,
-        "end_line": 2,
-        "start_column": 1,
+        "end_column": 12,
+        "end_line": 1,
+        "start_column": 7,
         "start_line": 1
       },
       "relation": "useless_class",
@@ -394,9 +395,9 @@ def documented_function():
                 "outcome": "issue",
                 "path": "python/useless_class.py",
                 "range": {
-                  "end_column": 13,
-                  "end_line": 6,
-                  "start_column": 1,
+                  "end_column": 16,
+                  "end_line": 4,
+                  "start_column": 7,
                   "start_line": 4
                 },
                 "relation": "useless_class",
@@ -410,9 +411,9 @@ def documented_function():
                 "outcome": "issue",
                 "path": "python/useless_class.py",
                 "range": {
-                  "end_column": 13,
-                  "end_line": 6,
-                  "start_column": 1,
+                  "end_column": 16,
+                  "end_line": 4,
+                  "start_column": 7,
                   "start_line": 4
                 },
                 "relation": "useless_class",
@@ -424,9 +425,9 @@ def documented_function():
       ],
       "public_method_count": 1,
       "range": {
-        "end_column": 13,
-        "end_line": 6,
-        "start_column": 1,
+        "end_column": 16,
+        "end_line": 4,
+        "start_column": 7,
         "start_line": 4
       },
       "relation": "useless_class",
@@ -454,6 +455,15 @@ class TwoMethods:
     def second(self):
         pass
 ```
+
+Python hierarchy analysis treats writes to `__bases__` and `__mro_entries__`
+as possible changes to class parents, including writes in function bodies.
+Assigning `__class__` changes an object's type or a class's metaclass and does
+not itself change class ancestry. When `setattr`, `delattr`, their `type`
+variants, or a patch operation receive a non-literal attribute name and their
+receiver is not known to be a class, the analysis assumes the operation does
+not change class parents. A debug trace reports
+the number of such assumed sites.
 
 ## Attributes That Hide Descendant Methods
 
@@ -842,9 +852,9 @@ class Simple:
                 "outcome": "issue",
                 "path": "python/overly_complex_delete.py",
                 "range": {
-                  "end_column": 25,
-                  "end_line": 8,
-                  "start_column": 5,
+                  "end_column": 16,
+                  "end_line": 2,
+                  "start_column": 9,
                   "start_line": 2
                 },
                 "relation": "overly_complex_delete",
@@ -858,9 +868,9 @@ class Simple:
                 "outcome": "issue",
                 "path": "python/overly_complex_delete.py",
                 "range": {
-                  "end_column": 25,
-                  "end_line": 8,
-                  "start_column": 5,
+                  "end_column": 16,
+                  "end_line": 2,
+                  "start_column": 9,
                   "start_line": 2
                 },
                 "relation": "overly_complex_delete",
@@ -871,9 +881,9 @@ class Simple:
         }
       ],
       "range": {
-        "end_column": 25,
-        "end_line": 8,
-        "start_column": 5,
+        "end_column": 16,
+        "end_line": 2,
+        "start_column": 9,
         "start_line": 2
       },
       "relation": "overly_complex_delete",

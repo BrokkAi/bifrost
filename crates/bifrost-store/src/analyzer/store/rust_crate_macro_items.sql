@@ -131,8 +131,20 @@ WITH RECURSIVE decided AS (
          properties.constructor_non_exhaustive IS NOT NULL AS value_constructor,
          cr_cfg(properties.cfg_condition, ?1) AS own, cr_cfg(items.decoration_cfg, ?1) AS added
   FROM items
+  -- Named macro candidates share the same duplicate admission as ordinary
+  -- declarations. An item with no `CodeUnit` has no name to duplicate and is
+  -- kept as a non-declarable candidate, so its invocation's inventory stays open.
+  LEFT JOIN cr_source_declarations AS admitted
+    ON admitted.module_path = items.module_path AND admitted.blob_id = items.blob_id
+   AND admitted.declaration_id = items.declaration_id
   CROSS JOIN source_rust_declaration_properties AS properties
     ON properties.blob_id = items.blob_id AND properties.declaration_id = items.declaration_id
+  WHERE admitted.declaration_id IS NOT NULL
+     OR NOT EXISTS (SELECT 1 FROM source_declaration_units AS mapping
+                    CROSS JOIN code_units AS unit
+                      ON unit.blob_id = mapping.blob_id AND unit.unit_key = mapping.unit_key
+                    WHERE mapping.blob_id = items.blob_id
+                      AND mapping.declaration_id = items.declaration_id)
 )
 INSERT INTO cr_macro_item_candidates(blob_id, invocation_occurrence_id, module_path,
                                      declaration_id, declaration_kind, value_constructor, name,

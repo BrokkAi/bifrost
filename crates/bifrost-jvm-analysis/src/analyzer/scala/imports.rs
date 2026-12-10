@@ -50,10 +50,34 @@ use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
 fn scala_sorted_package_namespace_exists(sorted_packages: &[String], candidate: &str) -> bool {
     let descendant_prefix = format!("{candidate}.");
-    let index = sorted_packages.partition_point(|package| package.as_str() < candidate);
-    sorted_packages
-        .get(index)
-        .is_some_and(|package| package == candidate || package.starts_with(&descendant_prefix))
+    let exact = sorted_packages
+        .binary_search_by(|package| package.as_str().cmp(candidate))
+        .is_ok();
+    let index =
+        sorted_packages.partition_point(|package| package.as_str() < descendant_prefix.as_str());
+    exact
+        || sorted_packages
+            .get(index)
+            .is_some_and(|package| package.starts_with(&descendant_prefix))
+}
+
+fn scala_import_name_candidates(request: &str) -> Vec<String> {
+    let normalized = brokk_bifrost_jvm::scala::scala_normalize_full_name(request);
+    let mut candidates = vec![
+        request.to_string(),
+        normalized.clone(),
+        format!("{normalized}$"),
+    ];
+    candidates.sort();
+    candidates.dedup();
+    candidates
+}
+
+fn scala_structured_name_key(name: &brokk_bifrost_core::analyzer::fq_name::FqName) -> String {
+    brokk_bifrost_jvm::scala::scala_normalize_fq_name(name).display_native(
+        Language::Scala,
+        brokk_bifrost_core::analyzer::fq_name::segment_interner(),
+    )
 }
 
 #[derive(Default)]
@@ -70,6 +94,96 @@ pub(crate) struct ScalaFileDependencyIndex {
 }
 
 impl ScalaFileDependencyIndex {
+    pub(super) fn retained_bytes(&self) -> usize {
+        fn table<K, V>(capacity: usize) -> usize {
+            capacity
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<(K, V)>() + 1)
+        }
+        fn string_set(set: &HashSet<String>) -> usize {
+            table::<String, ()>(set.capacity()).saturating_add(
+                set.iter()
+                    .map(String::capacity)
+                    .fold(0usize, usize::saturating_add),
+            )
+        }
+        fn files_map(map: &HashMap<String, HashSet<ProjectFile>>) -> usize {
+            table::<String, HashSet<ProjectFile>>(map.capacity()).saturating_add(
+                map.iter()
+                    .map(|(name, files)| {
+                        name.capacity().saturating_add(
+                            crate::analyzer::jvm::hierarchy::retained_referencing_file_set_bytes(
+                                files,
+                            ),
+                        )
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+        }
+        table::<ProjectFile, String>(self.package_by_file.capacity())
+            .saturating_add(
+                self.package_by_file
+                    .iter()
+                    .map(|(file, value)| {
+                        crate::analyzer::jvm::hierarchy::retained_referencing_file_bytes(file)
+                            .saturating_add(value.capacity())
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(table::<ProjectFile, HashSet<String>>(
+                self.type_identifiers_by_file.capacity(),
+            ))
+            .saturating_add(
+                self.type_identifiers_by_file
+                    .iter()
+                    .map(|(file, set)| {
+                        crate::analyzer::jvm::hierarchy::retained_referencing_file_bytes(file)
+                            .saturating_add(string_set(set))
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(table::<String, HashMap<String, HashSet<ProjectFile>>>(
+                self.same_package_declarations_by_name.capacity(),
+            ))
+            .saturating_add(
+                self.same_package_declarations_by_name
+                    .iter()
+                    .map(|(name, map)| name.capacity().saturating_add(files_map(map)))
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(files_map(&self.importable_files_by_package))
+            .saturating_add(files_map(&self.declaration_files))
+            .saturating_add(files_map(&self.direct_member_files))
+            .saturating_add(string_set(&self.stable_singletons))
+            .saturating_add(
+                self.package_namespaces
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>()),
+            )
+            .saturating_add(
+                self.package_namespaces
+                    .iter()
+                    .map(String::capacity)
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(table::<ProjectFile, HashSet<ProjectFile>>(
+                self.export_dependencies.capacity(),
+            ))
+            .saturating_add(
+                self.export_dependencies
+                    .iter()
+                    .map(|(file, set)| {
+                        crate::analyzer::jvm::hierarchy::retained_referencing_file_bytes(file)
+                            .saturating_add(
+                            crate::analyzer::jvm::hierarchy::retained_referencing_file_set_bytes(
+                                set,
+                            ),
+                        )
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
+
     fn build(
         analyzer: &ScalaAnalyzer,
         files: &[ProjectFile],
@@ -100,15 +214,15 @@ impl ScalaFileDependencyIndex {
                 .type_identifiers_by_file
                 .insert(file.clone(), state.type_identifiers.clone());
             for declaration in &state.declarations {
-                let normalized =
-                    brokk_bifrost_jvm::scala::scala_normalize_full_name(&declaration.fq_name());
                 index
                     .declaration_files
-                    .entry(normalized.clone())
+                    .entry(scala_structured_name_key(declaration.fq()))
                     .or_default()
                     .insert(file.clone());
                 if declaration.is_class() && declaration.fq_name().ends_with('$') {
-                    index.stable_singletons.insert(normalized);
+                    index
+                        .stable_singletons
+                        .insert(scala_structured_name_key(declaration.fq()));
                 }
                 if is_scala_importable_top_level(declaration) {
                     index
@@ -132,7 +246,7 @@ impl ScalaFileDependencyIndex {
                 }
             }
             for (owner, children) in state.children.iter() {
-                let owner = brokk_bifrost_jvm::scala::scala_normalize_full_name(&owner.fq_name());
+                let owner = scala_structured_name_key(owner.fq());
                 for child in children
                     .iter()
                     .filter(|child| is_scala_importable_direct_member(child))
@@ -165,7 +279,7 @@ impl ScalaFileDependencyIndex {
             if cancellation.is_cancelled() {
                 return None;
             }
-            let mut dependencies = index.resolve_imports(&file, &imports);
+            let mut dependencies = resolve_file_imports(&index, analyzer, &file, &imports);
             for owner_path in export_paths {
                 let rendered = owner_path.join(".");
                 for candidate in
@@ -198,144 +312,325 @@ impl ScalaFileDependencyIndex {
     }
 
     fn declaration_files(&self, candidate: &str) -> impl Iterator<Item = ProjectFile> + '_ {
-        let candidate = brokk_bifrost_jvm::scala::scala_normalize_full_name(candidate);
-        self.declaration_files
-            .get(&candidate)
+        scala_import_name_candidates(candidate)
             .into_iter()
-            .flatten()
-            .cloned()
-    }
-
-    fn files_in_package_tree(&self, package: &str) -> HashSet<ProjectFile> {
-        let descendant_prefix = format!("{package}.");
-        let start = self
-            .package_namespaces
-            .partition_point(|candidate| candidate.as_str() < package);
-        let mut files = HashSet::default();
-        for candidate in self.package_namespaces[start..]
-            .iter()
-            .take_while(|candidate| {
-                candidate.as_str() == package || candidate.starts_with(&descendant_prefix)
-            })
-        {
-            files.extend(
-                self.importable_files_by_package
-                    .get(candidate)
+            .flat_map(|name| {
+                self.declaration_files
+                    .get(&name)
                     .into_iter()
                     .flatten()
-                    .cloned(),
-            );
-        }
-        files
+                    .cloned()
+            })
     }
 
-    fn declaration_owner_files(
-        &self,
-        info: &ImportInfo,
-        package_prefixes: &[String],
-    ) -> HashSet<ProjectFile> {
-        let Some(path) = info.path.as_ref() else {
-            return HashSet::default();
-        };
-        for prefix_len in (1..path.segments.len()).rev() {
-            let rendered = path.segments[..prefix_len].join(".");
-            let mut files = HashSet::default();
-            for candidate in scala_import_path_candidates(&rendered, package_prefixes) {
-                files.extend(self.declaration_files(&candidate));
-            }
-            if !files.is_empty() {
-                return files;
-            }
+    fn packages_in_tree(&self, package: &str) -> Vec<String> {
+        let prefix = format!("{package}.");
+        let start = self
+            .package_namespaces
+            .partition_point(|p| p.as_str() < prefix.as_str());
+        let mut packages = Vec::new();
+        if self.importable_files_by_package.contains_key(package) {
+            packages.push(package.to_string());
         }
-        HashSet::default()
-    }
-
-    fn owner_facts(&self, candidate: &str) -> ScalaWildcardOwnerFacts {
-        let normalized = brokk_bifrost_jvm::scala::scala_normalize_full_name(candidate);
-        ScalaWildcardOwnerFacts {
-            package: self.importable_files_by_package.contains_key(candidate),
-            stable_singleton: self.stable_singletons.contains(&normalized),
-        }
-    }
-
-    fn resolve_imports(&self, file: &ProjectFile, imports: &[ImportInfo]) -> HashSet<ProjectFile> {
-        let Some(source_package) = self.package_by_file.get(file) else {
-            return HashSet::default();
-        };
-        let wildcard_environment = resolve_scala_wildcard_import_environment(
-            imports,
-            std::slice::from_ref(source_package),
-            |_| Vec::new(),
-            |candidate| self.owner_facts(candidate),
+        packages.extend(
+            self.package_namespaces[start..]
+                .iter()
+                .take_while(|p| p.starts_with(&prefix))
+                .cloned(),
         );
-        let mut imported = HashSet::default();
-        for (import_index, info) in imports.iter().enumerate() {
-            let Some(path) = scala_import_path(info) else {
-                continue;
-            };
-            if info.is_wildcard {
-                for owner in wildcard_environment
-                    .owners
-                    .iter()
-                    .filter(|owner| owner.import_index == import_index)
-                {
-                    match owner.kind {
-                        ScalaWildcardOwnerKind::Package => {
-                            imported.extend(
-                                self.importable_files_by_package
-                                    .get(&owner.fqn)
-                                    .into_iter()
-                                    .flatten()
-                                    .cloned(),
-                            );
-                        }
-                        ScalaWildcardOwnerKind::StableSingleton => {
-                            let normalized = brokk_bifrost_jvm::scala::scala_normalize_full_name(
-                                &owner.declaration_fqn(),
-                            );
-                            imported.extend(self.declaration_files(&normalized));
-                            imported.extend(
-                                self.direct_member_files
-                                    .get(&normalized)
-                                    .into_iter()
-                                    .flatten()
-                                    .cloned(),
-                            );
-                        }
-                    }
-                }
-                continue;
-            }
-            let package_prefixes = info
-                .path
-                .as_ref()
-                .map(|path| path.lexical_prefixes.as_slice())
-                .filter(|prefixes| !prefixes.is_empty())
-                .unwrap_or(std::slice::from_ref(source_package));
-            let Some(tier) =
-                resolve_scala_explicit_import_tier(&path, package_prefixes, |candidate| {
-                    ScalaExplicitImportFacts {
-                        declaration: self.declaration_files(candidate).next().is_some(),
-                        package: self.package_exists(candidate),
-                    }
-                })
-            else {
-                imported.extend(self.declaration_owner_files(info, package_prefixes));
-                continue;
-            };
-            if tier.declaration {
-                imported.extend(self.declaration_files(&tier.candidate));
-            }
-            if tier.package {
-                imported.extend(self.files_in_package_tree(&tier.candidate));
-            }
-        }
-        imported.remove(file);
-        imported
+        packages
     }
 }
 
+trait FileImportLookup {
+    fn package_exists(&self, candidate: &str) -> bool;
+    fn package_of_file(&self, file: &ProjectFile) -> Option<String>;
+    fn packages_in_tree(&self, package: &str) -> Vec<String>;
+    fn package_files(&self, package: &str) -> HashSet<ProjectFile>;
+    fn files_in_package_tree(&self, package: &str) -> HashSet<ProjectFile> {
+        self.packages_in_tree(package)
+            .iter()
+            .flat_map(|p| self.package_files(p))
+            .collect()
+    }
+    fn declaration_files(&self, candidate: &str) -> HashSet<ProjectFile>;
+    fn direct_member_files(&self, candidate: &str) -> HashSet<ProjectFile>;
+    fn owner_facts(&self, candidate: &str) -> ScalaWildcardOwnerFacts;
+}
+
+impl FileImportLookup for ScalaFileDependencyIndex {
+    fn package_exists(&self, candidate: &str) -> bool {
+        self.package_exists(candidate)
+    }
+    fn package_of_file(&self, file: &ProjectFile) -> Option<String> {
+        self.package_by_file.get(file).cloned()
+    }
+    fn packages_in_tree(&self, package: &str) -> Vec<String> {
+        self.packages_in_tree(package)
+    }
+    fn package_files(&self, package: &str) -> HashSet<ProjectFile> {
+        self.importable_files_by_package
+            .get(package)
+            .cloned()
+            .unwrap_or_default()
+    }
+    fn declaration_files(&self, candidate: &str) -> HashSet<ProjectFile> {
+        self.declaration_files(candidate).collect()
+    }
+    fn direct_member_files(&self, candidate: &str) -> HashSet<ProjectFile> {
+        scala_import_name_candidates(candidate)
+            .iter()
+            .flat_map(|name| {
+                self.direct_member_files
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+            })
+            .collect()
+    }
+    fn owner_facts(&self, candidate: &str) -> ScalaWildcardOwnerFacts {
+        ScalaWildcardOwnerFacts {
+            package: self.importable_files_by_package.contains_key(candidate),
+            stable_singleton: scala_import_name_candidates(candidate)
+                .iter()
+                .any(|name| self.stable_singletons.contains(name)),
+        }
+    }
+}
+
+struct PointFileImportLookup<'a> {
+    analyzer: &'a ScalaAnalyzer,
+    index: super::ScalaRelationalDefinitionIndex,
+}
+
+impl PointFileImportLookup<'_> {
+    fn new(analyzer: &ScalaAnalyzer) -> PointFileImportLookup<'_> {
+        let (index, _) = super::scala_store_backed_indexes(analyzer.inner.clone());
+        PointFileImportLookup {
+            analyzer,
+            index: Arc::try_unwrap(index).ok().expect("unshared point index"),
+        }
+    }
+    fn package_declarations(&self, package: &str) -> Vec<CodeUnit> {
+        use brokk_bifrost_core::analyzer::{RelationalDefinitionQuery, RelationalDefinitionValue};
+        match self.index.unfiltered_definition_query(
+            brokk_bifrost_core::analyzer::RelationalName::stable(super::scala_package_fq_name(
+                package,
+            )),
+            RelationalDefinitionQuery::StructuralChildren,
+        ) {
+            RelationalDefinitionValue::Definitions(units) => units
+                .into_iter()
+                .filter(is_scala_importable_top_level)
+                .collect(),
+            _ => unreachable!("Scala package children query returned the wrong shape"),
+        }
+    }
+    fn definitions(&self, candidate: &str) -> Vec<CodeUnit> {
+        use brokk_bifrost_core::analyzer::fq_name::{FqName, SegmentKind, segment_interner};
+        use brokk_bifrost_core::analyzer::{
+            RelationalDefinitionQuery, RelationalDefinitionValue, RelationalName,
+        };
+        let candidates = scala_import_name_candidates(candidate);
+        let mut names = Vec::new();
+        for candidate in &candidates {
+            names.push((
+                self.index.rendered_fq(candidate),
+                RelationalDefinitionQuery::NormalizedName,
+            ));
+            let identifier = self.index.terminal_identifier(candidate);
+            if !identifier.is_empty() {
+                let mut name = FqName::new();
+                name.push(segment_interner().intern(identifier, SegmentKind::Unknown));
+                names.push((name, RelationalDefinitionQuery::Identifier { file: None }));
+            }
+        }
+        let mut units = Vec::new();
+        for (name, query) in names {
+            if name.is_empty() {
+                continue;
+            }
+            match self
+                .index
+                .unfiltered_definition_query(RelationalName::stable(name), query)
+            {
+                RelationalDefinitionValue::Definitions(found) => units.extend(found),
+                _ => unreachable!("Scala definition query returned the wrong shape"),
+            }
+        }
+        units.retain(|unit| candidates.contains(&scala_structured_name_key(unit.fq())));
+        units.sort();
+        units.dedup();
+        units
+    }
+    fn packages(&self, package: &str) -> Vec<String> {
+        use brokk_bifrost_core::analyzer::{
+            PackageRelationKind, PackageRelationValue, RelationalDefinitionQuery,
+            RelationalDefinitionValue,
+        };
+        match self.index.package_query(
+            package,
+            RelationalDefinitionQuery::PackageRelation(PackageRelationKind::Descendants),
+        ) {
+            RelationalDefinitionValue::PackageRelation(PackageRelationValue::Packages(
+                packages,
+            )) => packages,
+            _ => unreachable!("Scala package descendants query returned the wrong shape"),
+        }
+    }
+}
+impl FileImportLookup for PointFileImportLookup<'_> {
+    fn package_exists(&self, candidate: &str) -> bool {
+        !self.package_files(candidate).is_empty()
+            || self
+                .packages(candidate)
+                .iter()
+                .any(|p| !self.package_files(p).is_empty())
+    }
+    fn package_of_file(&self, file: &ProjectFile) -> Option<String> {
+        self.analyzer.inner.package_name_of(file)
+    }
+    fn packages_in_tree(&self, package: &str) -> Vec<String> {
+        let mut packages = self.packages(package);
+        packages.push(package.to_string());
+        packages.retain(|p| !self.package_files(p).is_empty());
+        packages.sort_unstable();
+        packages.dedup();
+        packages
+    }
+    fn package_files(&self, package: &str) -> HashSet<ProjectFile> {
+        self.package_declarations(package)
+            .into_iter()
+            .map(|u| u.source().clone())
+            .collect()
+    }
+    fn declaration_files(&self, candidate: &str) -> HashSet<ProjectFile> {
+        self.definitions(candidate)
+            .into_iter()
+            .map(|u| u.source().clone())
+            .collect()
+    }
+    fn direct_member_files(&self, candidate: &str) -> HashSet<ProjectFile> {
+        self.definitions(candidate)
+            .iter()
+            .flat_map(|owner| self.analyzer.inner.direct_children(owner))
+            .filter(is_scala_importable_direct_member)
+            .map(|u| u.source().clone())
+            .collect()
+    }
+    fn owner_facts(&self, candidate: &str) -> ScalaWildcardOwnerFacts {
+        ScalaWildcardOwnerFacts {
+            package: !self.package_files(candidate).is_empty(),
+            stable_singleton: self
+                .definitions(candidate)
+                .iter()
+                .any(|u| u.is_class() && u.fq_name().ends_with('$')),
+        }
+    }
+}
+
+fn resolve_file_imports(
+    lookup: &impl FileImportLookup,
+    analyzer: &ScalaAnalyzer,
+    file: &ProjectFile,
+    imports: &[ImportInfo],
+) -> HashSet<ProjectFile> {
+    let Some(source_package) = lookup.package_of_file(file) else {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
+        analyzer.record_unattributed_read();
+        analyzer.record_query_incomplete(
+            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(
+                file.clone(),
+            ),
+        );
+        return HashSet::default();
+    };
+    let wildcard_environment = resolve_scala_wildcard_import_environment(
+        imports,
+        std::slice::from_ref(&source_package),
+        |start| scala_enclosing_template_owner_fq_names(analyzer, analyzer, file, start),
+        |candidate| lookup.owner_facts(candidate),
+    );
+    let mut imported = HashSet::default();
+    for (import_index, info) in imports.iter().enumerate() {
+        let Some(path) = scala_import_path(info) else {
+            continue;
+        };
+        if info.is_wildcard {
+            for owner in wildcard_environment
+                .owners
+                .iter()
+                .filter(|owner| owner.import_index == import_index)
+            {
+                match owner.kind {
+                    ScalaWildcardOwnerKind::Package => {
+                        imported.extend(lookup.package_files(&owner.fqn))
+                    }
+                    ScalaWildcardOwnerKind::StableSingleton => {
+                        imported.extend(lookup.declaration_files(&owner.declaration_fqn()));
+                        imported.extend(lookup.direct_member_files(&owner.declaration_fqn()));
+                    }
+                }
+            }
+            continue;
+        }
+        let package_prefixes = info
+            .path
+            .as_ref()
+            .map(|path| path.lexical_prefixes.as_slice())
+            .filter(|prefixes| !prefixes.is_empty())
+            .unwrap_or(std::slice::from_ref(&source_package));
+        let Some(tier) = resolve_scala_explicit_import_tier(&path, package_prefixes, |candidate| {
+            ScalaExplicitImportFacts {
+                declaration: !lookup.declaration_files(candidate).is_empty(),
+                package: lookup.package_exists(candidate),
+            }
+        }) else {
+            if let Some(path) = &info.path {
+                for prefix_len in (1..path.segments.len()).rev() {
+                    let rendered = path.segments[..prefix_len].join(".");
+                    let files: HashSet<_> =
+                        scala_import_path_candidates(&rendered, package_prefixes)
+                            .iter()
+                            .flat_map(|candidate| lookup.declaration_files(candidate))
+                            .collect();
+                    if !files.is_empty() {
+                        imported.extend(files);
+                        break;
+                    }
+                }
+            }
+            continue;
+        };
+        if tier.declaration {
+            imported.extend(lookup.declaration_files(&tier.candidate));
+        }
+        if tier.package {
+            imported.extend(lookup.files_in_package_tree(&tier.candidate));
+        }
+    }
+    imported.remove(file);
+    imported
+}
+
 impl ScalaAnalyzer {
+    pub(super) fn workspace_units_from_infos(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        imports: &[ImportInfo],
+    ) -> HashSet<CodeUnit> {
+        let environment = self.wildcard_import_environment(file, imports);
+        imports
+            .iter()
+            .enumerate()
+            .flat_map(|(index, info)| {
+                self.resolve_import_info(token, file, index, info, &environment)
+            })
+            .collect()
+    }
+
     fn resolve_import_info(
         &self,
         token: QueryToken<'_>,
@@ -360,11 +655,12 @@ impl ScalaAnalyzer {
             imported.dedup();
             return imported;
         }
-        let Some(source_package) = self.inner.package_name_of(file) else {
+        let lookup = PointFileImportLookup::new(self);
+        let Some(source_package) = lookup.package_of_file(file) else {
             return Vec::new();
         };
         let Some(tier) =
-            self.explicit_import_tier(info, &path, std::slice::from_ref(&source_package))
+            self.explicit_import_tier(&lookup, info, &path, std::slice::from_ref(&source_package))
         else {
             return Vec::new();
         };
@@ -373,13 +669,9 @@ impl ScalaAnalyzer {
             imported.extend(self.inner.definitions(&tier.candidate));
         }
         if tier.package {
-            let descendant_prefix = format!("{}.", tier.candidate);
-            let packages = self.package_namespaces();
-            let start = packages.partition_point(|package| package < &tier.candidate);
-            for package in packages[start..].iter().take_while(|package| {
-                package.as_str() == tier.candidate || package.starts_with(&descendant_prefix)
-            }) {
-                if let Some(declarations) = self.importable_declarations_by_package().get(package) {
+            for package in lookup.packages_in_tree(&tier.candidate) {
+                if let Some(declarations) = self.importable_declarations_by_package().get(&package)
+                {
                     imported.extend(declarations.iter().cloned());
                 }
             }
@@ -451,7 +743,7 @@ impl ScalaAnalyzer {
     ) -> ScalaWildcardImportEnvironment {
         let mut package_prefixes = Vec::new();
         if package_prefixes.is_empty()
-            && let Some(package) = self.inner.package_name_of(file)
+            && let Some(package) = PointFileImportLookup::new(self).package_of_file(file)
         {
             package_prefixes.push(package.to_string());
         }
@@ -465,11 +757,14 @@ impl ScalaAnalyzer {
         )
     }
 
-    fn importable_declarations_by_package(&self) -> Arc<HashMap<String, Arc<Vec<CodeUnit>>>> {
+    fn importable_declarations_by_package(
+        &self,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, Arc<Vec<CodeUnit>>>>>
+    {
         self.importable_declarations_by_package.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
                     || {
@@ -497,11 +792,13 @@ impl ScalaAnalyzer {
         )
     }
 
-    fn package_namespaces(&self) -> Arc<Vec<String>> {
+    fn package_namespaces(
+        &self,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<String>>> {
         self.package_namespaces.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
                     || {
@@ -530,6 +827,7 @@ impl ScalaAnalyzer {
 
     fn explicit_import_tier(
         &self,
+        lookup: &impl FileImportLookup,
         info: &ImportInfo,
         path: &str,
         fallback_package_prefixes: &[String],
@@ -543,16 +841,22 @@ impl ScalaAnalyzer {
         resolve_scala_explicit_import_tier(path, package_prefixes, |candidate| {
             ScalaExplicitImportFacts {
                 declaration: self.inner.definitions(candidate).next().is_some(),
-                package: self.package_namespace_exists(candidate),
+                package: lookup.package_exists(candidate),
             }
         })
     }
 
-    fn same_package_reference_index(&self) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    fn same_package_reference_index(
+        &self,
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    > {
         self.same_package_reference_index.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
                     self,
                     memo,
                     || self.compute_same_package_reference_index(true),
@@ -604,6 +908,23 @@ impl ScalaAnalyzer {
 }
 
 impl ImportAnalysisProvider for ScalaAnalyzer {
+    fn import_packages_for_files(
+        &self,
+        files: &[ProjectFile],
+    ) -> Option<brokk_bifrost_core::hash::HashMap<ProjectFile, String>> {
+        Some(self.inner.bulk_import_packages(files.iter().cloned()))
+    }
+
+    fn jvm_import_segment_candidates(
+        &self,
+        segments: &[Vec<String>],
+        inventory: &[ProjectFile],
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<(brokk_bifrost_core::hash::HashSet<ProjectFile>, bool)> {
+        self.inner
+            .jvm_import_segment_candidates(segments, inventory, cancellation)
+    }
+
     fn file_dependency_facts_for_files(
         &self,
         files: &[ProjectFile],
@@ -629,12 +950,7 @@ impl ImportAnalysisProvider for ScalaAnalyzer {
                 file,
                 || {
                     if file_language(file) != Language::Scala {
-                        return (
-                            Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
-                                HashSet::default(),
-                            )),
-                            0,
-                        );
+                        return (HashSet::default(), 0);
                     }
                     let imported = {
                         let imports = self.inner.import_info_of(token, file);
@@ -653,13 +969,8 @@ impl ImportAnalysisProvider for ScalaAnalyzer {
                         }
                         imported
                     };
-                    let imported = Arc::new(
-                        brokk_bifrost_core::retention_budget::Accounted::uncharged(imported),
-                    );
                     let bytes =
-                        brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(
-                            &imported,
-                        ) as usize;
+                        crate::analyzer::jvm::hierarchy::retained_code_unit_set_bytes(&imported);
                     (imported, bytes)
                 },
             )
@@ -671,7 +982,7 @@ impl ImportAnalysisProvider for ScalaAnalyzer {
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
             |cache| {
                 if let Some(cached) = cache.get(file) {
-                    return (*cached).clone();
+                    return (**cached).clone();
                 }
                 if file_language(file) != Language::Scala {
                     return HashSet::default();
@@ -695,7 +1006,7 @@ impl ImportAnalysisProvider for ScalaAnalyzer {
                                 false,
                             )
                         };
-                        brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+                        brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
                             self, memo, parallel, serial,
                         )
                     },
@@ -714,7 +1025,7 @@ impl ImportAnalysisProvider for ScalaAnalyzer {
                 }
 
                 if cache_fill.is_complete() {
-                cache.insert(file.clone(), Arc::new(result.clone()));
+                cache.insert(file.clone(), result.clone());
                 }
                 result
             },
@@ -723,6 +1034,24 @@ impl ImportAnalysisProvider for ScalaAnalyzer {
                     &[Language::Java, Language::Kotlin, Language::Scala],
                 )
             },
+        )
+    }
+
+    fn package_import_facts_for_files(
+        &self,
+        files: &[ProjectFile],
+    ) -> Option<
+        brokk_bifrost_core::hash::HashMap<
+            ProjectFile,
+            (String, Vec<brokk_bifrost_core::analyzer::model::ImportInfo>),
+        >,
+    > {
+        Some(
+            self.inner
+                .bulk_import_facts(files.iter().cloned())
+                .into_iter()
+                .map(|(file, facts)| (file, (facts.package_name, facts.imports)))
+                .collect(),
         )
     }
 
@@ -737,14 +1066,36 @@ impl ImportAnalysisProvider for ScalaAnalyzer {
         self.inner.import_info_of(token, file)
     }
 
+    fn import_info_of_checked(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<Vec<ImportInfo>> {
+        self.inner.import_info_of_checked(token, file)
+    }
+
     fn imported_files_from_infos(
         &self,
         file: &ProjectFile,
         imports: &[ImportInfo],
     ) -> Option<HashSet<ProjectFile>> {
+        let owner = Arc::as_ptr(&self.file_dependency_index) as usize;
         self.file_dependency_index.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
-            |memo| memo.get().map(|index| index.resolve_imports(file, imports)),
+            |memo| {
+                let index = memo.get().or_else(|| {
+                    brokk_bifrost_core::analyzer::carried_context::pinned_file_usage_graph_prefetch::<
+                        brokk_bifrost_core::retention_budget::Accounted<ScalaFileDependencyIndex>,
+                    >(owner)
+                });
+                Some(match index {
+                    Some(index) => resolve_file_imports(&**index, self, file, imports),
+                    None => {
+                        let (index, _) = super::scala_store_backed_indexes(self.inner.clone());
+                        resolve_file_imports(&PointFileImportLookup { analyzer: self, index: Arc::try_unwrap(index).ok().expect("unshared point index") }, self, file, imports)
+                    }
+                })
+            },
             |_| {
                 brokk_bifrost_analysis::analyzer::workspace_authority::AuthorityInputs::SourceOf(&[
                     Language::Scala,
@@ -759,19 +1110,22 @@ impl ImportAnalysisProvider for ScalaAnalyzer {
         _import_infos: Option<&HashMap<ProjectFile, Vec<ImportInfo>>>,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) {
+        let owner = Arc::as_ptr(&self.file_dependency_index) as usize;
         self.file_dependency_index.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
             |memo| {
-                if memo.get().is_none()
-                    && let Some(index) =
-                        brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
-                            self,
-                            || ScalaFileDependencyIndex::build(self, files, cancellation),
-                        )
-                        .ok()
-                        .flatten()
+                if let Some(index) =
+                    brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool_while_for_pin(
+                        self,
+                        memo,
+                        &|| !cancellation.is_cancelled(),
+                        || ScalaFileDependencyIndex::build(self, files, cancellation),
+                        || ScalaFileDependencyIndex::build(self, files, cancellation),
+                    )
                 {
-                    let _ = memo.set(index);
+                    brokk_bifrost_core::analyzer::carried_context::pin_file_usage_graph_prefetch(
+                        owner, index,
+                    );
                 }
             },
             |_| {
@@ -787,10 +1141,15 @@ impl ImportAnalysisProvider for ScalaAnalyzer {
         files: &[ProjectFile],
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> Option<brokk_bifrost_core::analyzer::capabilities::AdditionalFileDependencies> {
+        let owner = Arc::as_ptr(&self.file_dependency_index) as usize;
         self.file_dependency_index.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
             |memo| {
-                let index = memo.get()?;
+                let index = memo.get().or_else(|| {
+                    brokk_bifrost_core::analyzer::carried_context::pinned_file_usage_graph_prefetch::<
+                        brokk_bifrost_core::retention_budget::Accounted<ScalaFileDependencyIndex>,
+                    >(owner)
+                })?;
                 let selected = files.iter().cloned().collect::<HashSet<_>>();
                 let mut dependencies = HashMap::default();
                 for file in files {
@@ -883,5 +1242,105 @@ impl ImportAnalysisProvider for ScalaAnalyzer {
                 package: self.package_namespace_exists(candidate),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod file_lookup_parity_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18809: Scala point and indexed file lookup primitives disagreed on generated owners and package prefixes"
+    )]
+    fn scala_file_lookup_primitives_match() {
+        let fixture = InlineTestProject::with_language(Language::Scala)
+            .file("Item.scala", "package api\ncase class Item(x: Int)\nclass Service$$\nclass Foo$\ncase class Explicit(x: Int)\nobject Explicit { def value = 1 }\nobject Empty {}\nobject Outer { object Nested { def value = 1 } }")
+            .file("Package.scala", "package ns.api.impl\nobject Leaf {}")
+            .file("Sibling.scala", "package ns.api$other\nobject Sibling {}")
+            .file("Nested.scala", "package ns.api.impl.deep\nobject Deep {}")
+            .file("PackageObject.scala", "package ns\npackage object api { def value = 1 }")
+            .build();
+        let analyzer = ScalaAnalyzer::from_project(fixture.project().clone());
+        let files: Vec<_> = analyzer.analyzed_files().to_vec();
+        let index = ScalaFileDependencyIndex::build(
+            &analyzer,
+            &files,
+            &brokk_bifrost_core::cancellation::CancellationToken::new(),
+        )
+        .unwrap();
+        let (point_index, _) = super::super::scala_store_backed_indexes(analyzer.inner.clone());
+        let point = PointFileImportLookup {
+            analyzer: &analyzer,
+            index: Arc::try_unwrap(point_index).ok().unwrap(),
+        };
+        for file in &files {
+            assert_eq!(index.package_of_file(file), point.package_of_file(file));
+        }
+        for name in ["api.Service", "api.Service$"] {
+            assert!(point.declaration_files(name).is_empty(), "{name}");
+        }
+        assert!(!point.declaration_files("api.Service$$").is_empty());
+        for name in [
+            "api",
+            "api.Item",
+            "api.Item$",
+            "api.Service$$",
+            "api.Service$",
+            "api.Service",
+            "api.Foo$",
+            "api.Foo",
+            "api.Explicit",
+            "api.Explicit$",
+            "api.Empty",
+            "api.Empty$",
+            "api.Outer",
+            "api.Outer.Nested",
+            "ns",
+            "ns.api",
+            "ns.api.impl",
+            "ns.api$other",
+            "ns.api.package",
+            "missing",
+        ] {
+            assert_eq!(
+                FileImportLookup::declaration_files(&index, name),
+                point.declaration_files(name),
+                "declarations {name}"
+            );
+            assert_eq!(
+                FileImportLookup::package_exists(&index, name),
+                point.package_exists(name),
+                "package exists {name}"
+            );
+            assert_eq!(
+                index.package_files(name),
+                point.package_files(name),
+                "package files {name}"
+            );
+            assert_eq!(
+                index.packages_in_tree(name),
+                point.packages_in_tree(name),
+                "packages {name}"
+            );
+            assert_eq!(
+                FileImportLookup::files_in_package_tree(&index, name),
+                point.files_in_package_tree(name),
+                "package tree {name}"
+            );
+            assert_eq!(
+                index.direct_member_files(name),
+                point.direct_member_files(name),
+                "members {name}"
+            );
+            let indexed = index.owner_facts(name);
+            let cold = point.owner_facts(name);
+            assert_eq!(
+                (indexed.package, indexed.stable_singleton),
+                (cold.package, cold.stable_singleton),
+                "owner {name}"
+            );
+        }
     }
 }

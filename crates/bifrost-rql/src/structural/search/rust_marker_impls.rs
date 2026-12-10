@@ -10,7 +10,7 @@ use brokk_bifrost_analysis::analyzer::usages::get_definition::{
     resolve_definition_batch_with_source_and_cancellation,
 };
 use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, memo_attribution};
-use brokk_bifrost_rust_analysis::analyzer::rust::rust_path_segments;
+use brokk_bifrost_rust::graph_support::rust_path_segments;
 use tree_sitter::Node;
 
 use super::results::CodeQueryRustMarkerUse;
@@ -221,20 +221,30 @@ impl Context<'_> {
             match provider.structural_syntax_limited(file, remaining, Some(self.cancellation)) {
                 StructuralSyntaxLimitedOutcome::Available(syntax) => syntax,
                 StructuralSyntaxLimitedOutcome::Unavailable => return Ok(None),
-                outcome => {
-                    let cause = match outcome {
+                outcome @ (StructuralSyntaxLimitedOutcome::Cancelled
+                | StructuralSyntaxLimitedOutcome::Exceeded { .. }
+                | StructuralSyntaxLimitedOutcome::Stopped(_)) => {
+                    let cause = match &outcome {
                         StructuralSyntaxLimitedOutcome::Cancelled => {
                             DerivationExecutionCause::Cancelled
                         }
                         StructuralSyntaxLimitedOutcome::Exceeded { .. } => {
                             DerivationExecutionCause::Budget
                         }
-                        _ => unreachable!("available and unavailable outcomes returned above"),
+                        StructuralSyntaxLimitedOutcome::Stopped(stop) => stop.cause(),
+                        StructuralSyntaxLimitedOutcome::Available(_)
+                        | StructuralSyntaxLimitedOutcome::Unavailable => {
+                            unreachable!("available and unavailable outcomes returned above")
+                        }
                     };
                     return Err(MarkerIncomplete {
                         message: format!(
-                            "Rust marker impl syntax unavailable for {}: {outcome:?}",
-                            file.rel_path().display()
+                            "Rust marker impl syntax unavailable for {}: {}",
+                            file.rel_path().display(),
+                            outcome
+                                .stop_reason()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("{outcome:?}"))
                         ),
 
                         incompleteness: Incompleteness::Operational(cause),
@@ -1433,11 +1443,20 @@ pub(super) fn expansions(
         Err(reason) => (Vec::new(), vec![reason.message], reason.incompleteness),
     };
     if !reasons.is_empty() {
+        // This query scans impls in the declaration's own file and every
+        // marker row it emits is anchored there. Provider stops remain global.
+        let _proof = (incompleteness == Incompleteness::Content).then(|| {
+            GapCapture::local_diagnostic_proof(
+                CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                WorkspaceRelativePath::try_from_path(declaration.source().rel_path()).ok(),
+            )
+        });
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
             origin_paths: DiagnosticOriginPaths::Global,
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness,

@@ -5,12 +5,12 @@ mod tests {
     mod go_selection_fixture {
         use crate::selection_fixture_support::write_fixture_blob;
         use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
-        use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, GenerationId};
+        use brokk_bifrost_analysis::analyzer::store::{ConcreteAnalyzerStore, GenerationId};
 use brokk_bifrost_analysis::analyzer::store::resolution_selection::selection_test_support::{SelectionFixture, parsed_fixture_state};
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
         pub(super) fn with_store(
-            store: AnalyzerStore,
+            store: ConcreteAnalyzerStore,
             mount_count: usize,
             storage_language: &str,
             semantic_language: Language,
@@ -32,19 +32,19 @@ use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
                 |store, oid, storage_language, semantic_language, generation: GenerationId| {
                     if semantic_language == Language::Go {
                         let state = parsed_fixture_state(
-                            &GoAdapter,
+                            &GoAdapter::default(),
                             "src/model.go",
                             "package demo\ntype Model struct {}\n",
                         );
                         store
                             .write_parsed_blob_at_generation(
-                                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                                     git2::Oid::from_str(oid).unwrap(),
                                     storage_language,
                                 ),
                                 generation,
-                                &GoAdapter,
+                                &GoAdapter::default(),
                                 &state,
                             )
                             .expect("persist selected-resolution fixture blob");
@@ -69,19 +69,19 @@ use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
         }
     }
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionRevalidationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionRevalidationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views;
+    use brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::selected_resolution_temp_schema_sql;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::selected_resolution_temp_schema_sql;
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
@@ -99,7 +99,7 @@ use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
             // Mount reuse does not depend on unique source contents. Publish
             // one blob so the regression measures inventory work, not parsing.
             let mut fixture = SelectionFixture::with_store(
-                AnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap(),
+                ConcreteAnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap(),
                 256,
                 storage_language,
                 semantic_language,
@@ -164,7 +164,7 @@ use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
             let removal = SelectedResolutionOverlayMask::removal(storage_language, "src/0000.java");
             drop(fixture.open_ready(std::slice::from_ref(&removal)));
             drop(fixture.open_ready(std::slice::from_ref(&removal)));
-            let conn = fixture.store.active_read_conn().unwrap();
+            let conn = fixture.store.retained_resolution_read_conn().unwrap();
             receipts.push((
                 storage_language,
                 conn.query_row(

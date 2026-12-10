@@ -801,6 +801,7 @@ fn java_definition_at(
     cancellation: Option<&CancellationToken>,
 ) -> BoundedResolution<DefinitionLookupOutcome> {
     java_resolution_outcome_at(
+        analyzer,
         definitions,
         file,
         input,
@@ -841,6 +842,7 @@ fn java_type_outcome_at(
     cancellation: Option<&CancellationToken>,
 ) -> BoundedResolution<TypeLookupOutcome> {
     java_resolution_outcome_at(
+        analyzer,
         definitions,
         file,
         input,
@@ -869,6 +871,7 @@ fn java_type_outcome_at(
 
 #[allow(clippy::too_many_arguments)]
 fn java_resolution_outcome_at<T>(
+    analyzer: &dyn IAnalyzer,
     definitions: &AnalyzerDefinitionLookup<'_>,
     file: &ProjectFile,
     input: JavaReceiverResolutionInput<'_>,
@@ -909,7 +912,12 @@ fn java_resolution_outcome_at<T>(
         };
     }
     let session = JavaResolutionSession::bounded(definitions, budget, cancellation);
-    prepend_java_preprocessing_work(resolve(&session, &site))
+    let resolution = resolve(&session, &site);
+    brokk_bifrost_analysis::analyzer::i_analyzer::join_session_verdict(
+        analyzer,
+        session.resolution(),
+    );
+    prepend_java_preprocessing_work(resolution)
 }
 
 fn prepend_java_preprocessing_work<T>(resolution: BoundedResolution<T>) -> BoundedResolution<T> {

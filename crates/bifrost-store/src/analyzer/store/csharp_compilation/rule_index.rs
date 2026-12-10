@@ -108,6 +108,30 @@ impl CSharpRuleIndexHandle {
     }
 }
 
+impl brokk_bifrost_resolution::store_csharp_api::CSharpRuleIndexHandleApi
+    for CSharpRuleIndexHandle
+{
+    fn closed_owners_for_path(
+        &self,
+        store: &dyn brokk_bifrost_resolution::store_api::AnalyzerStoreApi,
+        set: i64,
+        digest: [u8; 32],
+        rel_path: &str,
+    ) -> Result<Option<Vec<i64>>> {
+        let store = store
+            .as_store_any()
+            .and_then(|any| any.downcast_ref::<AnalyzerStore>())
+            .ok_or_else(|| {
+                StoreError::corrupt("C# rule index handle requires concrete AnalyzerStore")
+            })?;
+        let Some(index) = self.get(store, set, digest)? else {
+            return Ok(None);
+        };
+        index.validate(set, digest);
+        Ok(index.closed_owners(rel_path))
+    }
+}
+
 /// A private region and its pinned answer; no registry outlives the operation.
 pub struct CSharpRuleIndex {
     data: BudgetedValue<RuleData>,
@@ -519,10 +543,12 @@ impl CSharpRuleIndex {
             .map(|(id, chunks)| CSharpOpenPlacement {
                 compilation_id: id,
                 project_path: self.data.compilations[&id].0.clone(),
-                regions: CSharpOpenRegions {
-                    data: self.data.clone(),
-                    chunks,
-                },
+                regions: brokk_bifrost_resolution::store_csharp_api::CSharpOpenRegions(Box::new(
+                    CSharpOpenRegions {
+                        data: self.data.clone(),
+                        chunks,
+                    },
+                )),
             })
             .collect();
         CSharpMembership { proven, open }
@@ -588,6 +614,18 @@ impl std::ops::Index<usize> for CSharpOpenRegions {
 impl std::fmt::Debug for CSharpOpenRegions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl brokk_bifrost_resolution::store_csharp_api::CSharpOpenRegionsApi for CSharpOpenRegions {
+    fn iter(&self) -> Box<dyn Iterator<Item = &CSharpOpenRegion> + '_> {
+        Box::new(self.iter())
+    }
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.is_empty()
     }
 }
 

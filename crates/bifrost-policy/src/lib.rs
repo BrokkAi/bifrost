@@ -7,19 +7,19 @@
 // state and is excluded from equality and hashing.
 #![allow(clippy::mutable_key_type)]
 
-pub(crate) fn fmt_policy_json_decode_error(
-    formatter: &mut std::fmt::Formatter<'_>,
-    document: &str,
-    message: &str,
-    line: usize,
-    column: usize,
-) -> std::fmt::Result {
-    write!(
-        formatter,
-        "invalid {document} JSON at line {line}, column {column}: {message}"
-    )
-}
+// Policy unit tests link the flow backend that provides
+// `__brokk_bifrost_flow_backend_v1`.
+#[cfg(test)]
+use brokk_bifrost_flow as _;
 
+// Policy unit tests link the RQL executor that provides
+// `__brokk_bifrost_rql_backend_v1`.
+#[cfg(test)]
+use brokk_bifrost_rql as _;
+
+pub(crate) use brokk_bifrost_policy_api::fmt_policy_json_decode_error;
+
+#[cfg(test)]
 pub(crate) fn is_over_byte_limit(value: &str, max_bytes: usize) -> bool {
     value.len() > max_bytes
 }
@@ -46,37 +46,9 @@ macro_rules! impl_policy_analysis_type {
 
 pub(crate) use impl_policy_analysis_type;
 
-macro_rules! impl_finding_anchor_stability {
-    ($anchor:ident) => {
-        impl $anchor {
-            pub const fn stability(&self) -> $crate::finding_identity::FindingIdentityStability {
-                match self {
-                    Self::Strong(_) => $crate::finding_identity::FindingIdentityStability::Strong,
-                    Self::Weak(_) => $crate::finding_identity::FindingIdentityStability::Weak,
-                }
-            }
-        }
-    };
-}
-
-pub(crate) use impl_finding_anchor_stability;
-
-macro_rules! impl_policy_source_error {
-    ($error:ident) => {
-        impl std::error::Error for $error {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                match self {
-                    Self::Path(error) => Some(error),
-                    Self::TooLong { .. } => None,
-                }
-            }
-        }
-    };
-}
-
-pub(crate) use impl_policy_source_error;
-
 mod acceptance;
+mod anchor_domain;
+mod anchor_verifier;
 pub use acceptance::AcceptanceHint;
 
 mod assertion_policy;
@@ -89,14 +61,20 @@ mod catalog;
 mod classification;
 mod composition;
 mod coordinator;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use coordinator::{PolicyEvaluationProbeGuard, install_policy_evaluation_probe};
 mod cvss;
 mod definition;
 mod display_path;
+mod engine_impl;
 mod evaluator;
 mod explain;
 mod finding;
 #[cfg(test)]
 mod finding_analysis_labels_tests;
+#[cfg(test)]
+mod taint_kill_selector_test_fixtures;
 mod value_type_barrier_notes;
 pub use value_type_barrier_notes::{ValueTypeBarrierNote, ValueTypeBarrierNotes};
 mod finding_identity;
@@ -117,10 +95,12 @@ mod render;
 mod report;
 mod resolved;
 mod retained;
+mod runtime_operand;
 pub mod schema;
 mod scope;
 mod selector_compiler;
 mod semantic_identity;
+#[cfg(test)]
 mod serde_utils;
 mod source;
 mod suppression;
@@ -136,21 +116,13 @@ pub use render::is_bidi_control;
 
 /// Whether a serialized boolean is at its default, for the `skip_serializing_if`
 /// of every optional flag in this crate's report model.
-const fn is_false(value: &bool) -> bool {
-    !*value
-}
+pub(crate) use brokk_bifrost_policy_api::is_false;
 
 const fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-pub(crate) fn serialize_display_value<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
-where
-    T: std::fmt::Display,
-    S: serde::Serializer,
-{
-    serializer.collect_str(value)
-}
+pub(crate) use brokk_bifrost_policy_api::serialize_display_value;
 
 pub(crate) fn fmt_limit_error<F, H, V>(
     formatter: &mut std::fmt::Formatter<'_>,
@@ -194,6 +166,8 @@ mod policy_suppressions;
 mod store_policy_tests;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod typestate_ruby_dot_summary_tests;
 
 pub use assertion_policy::*;
 pub use baseline::*;
@@ -229,12 +203,16 @@ pub use units::*;
 // The retained plan/report pair and its phase metrics are produced by the taint
 // engine, not by policy. They are re-exported here because they are part of this
 // crate's public authoring and reporting surface.
-pub use brokk_bifrost_flow::taint::{ProductionTaintAnalysisResult, ProductionTaintPhaseMetrics};
+pub use brokk_bifrost_flow_lib::taint::{
+    ProductionTaintAnalysisResult, ProductionTaintPhaseMetrics,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use taint_policy::with_composition_taint_engine_for_test;
 #[cfg(any(test, feature = "test-support"))]
 pub use taint_policy::with_icfg_taint_engine_for_test;
+#[cfg(any(test, feature = "test-support"))]
+pub use taint_policy::{FreshCompositionFlowsGuard, force_fresh_composition_flows_for_test};
 #[cfg(any(test, feature = "test-support"))]
 pub use taint_policy::{OutputAnchorOrder, OutputOrderProbe, OutputRefusalProbe, OutputRetryProbe};
 
@@ -243,6 +221,35 @@ pub use typestate_policy::{
     TypestateEngineOverride, with_typestate_attribution_allowance_for_test,
     with_typestate_engine_for_test, with_unowned_typestate_finish_gap_for_test,
 };
+
+/// Thread-scoped test overrides that policy evaluation helpers must carry
+/// when they move work to the product's larger evaluation thread.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PolicyTestOverrides {
+    taint_engines: (bool, bool),
+    #[cfg(feature = "test-support")]
+    omit_write_gaps: bool,
+    typestate: (Option<TypestateEngineOverride>, bool, Option<usize>),
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_policy_test_overrides() -> PolicyTestOverrides {
+    PolicyTestOverrides {
+        taint_engines: taint_policy::capture_test_engine_overrides(),
+        #[cfg(feature = "test-support")]
+        omit_write_gaps: brokk_bifrost_flow_lib::taint::plan::write_gap_test_override(),
+        typestate: typestate_policy::capture_test_overrides(),
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_policy_test_overrides(overrides: PolicyTestOverrides) {
+    taint_policy::install_test_engine_overrides(overrides.taint_engines);
+    #[cfg(feature = "test-support")]
+    brokk_bifrost_flow_lib::taint::plan::install_write_gap_test_override(overrides.omit_write_gaps);
+    typestate_policy::install_test_overrides(overrides.typestate);
+}
 
 #[cfg(any(test, feature = "test-support"))]
 pub use taint_barriers::count_value_type_barrier_calls_for_test;
@@ -267,3 +274,6 @@ mod classification_contract_tests;
 mod loaded_identity_contract_tests;
 #[cfg(test)]
 mod policy_authoring_boundaries_tests;
+
+#[cfg(test)]
+use brokk_bifrost_language_registry as _;

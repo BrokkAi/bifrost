@@ -195,19 +195,62 @@ fn fold_fingerprint(
 pub(crate) fn observe_pack_documents(
     workspace_root: &Path,
 ) -> Result<PackDocumentsObservation, String> {
+    observe_pack_documents_at(Some(workspace_root), None)
+}
+
+pub(crate) fn observe_project_pack_documents(
+    project: &dyn crate::Project,
+) -> Option<Result<PackDocumentsObservation, String>> {
+    match project.host_external_context() {
+        None => Some(observe_pack_documents(project.root())),
+        Some(host)
+            if !host.allows_host_workspace_fallback()
+                || (host.host_root.is_none() && host.host_config_dir.is_none()) =>
+        {
+            None
+        }
+        Some(host) => Some(observe_pack_documents_at(
+            host.host_root.as_deref(),
+            host.host_config_dir.as_deref(),
+        )),
+    }
+}
+
+fn observe_pack_documents_at(
+    workspace_root: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Result<PackDocumentsObservation, String> {
     use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
-    let root = WorkspaceRoot::open(workspace_root).map_err(|error| error.to_string())?;
+    let root = workspace_root
+        .map(WorkspaceRoot::open)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let mut content = CanonicalHasher::new(b"bifrost.workspace-pack-documents.v1");
     let mut with_stat = CanonicalHasher::new(b"bifrost.workspace-pack-documents-stat.v1");
 
     // Open `.bifrost/packs.json` through the workspace directory capability so
     // a symlinked file or parent directory can never escape the workspace root.
-    let packs_fingerprint = root
-        .fingerprint_workspace_file(
+    let packs_fingerprint = if let Some(config_dir) = config_dir {
+        match WorkspaceRoot::open(config_dir) {
+            Ok(config) => config
+                .fingerprint_workspace_file(Path::new("packs.json"), MAX_FINGERPRINT_BYTES)
+                .map_err(|error| error.to_string())?,
+            Err(WorkspaceDocumentError::OpenWorkspace { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                WorkspaceFileFingerprint::Absent
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    } else if let Some(root) = &root {
+        root.fingerprint_workspace_file(
             Path::new(WORKSPACE_PACKS_DOCUMENT_PATH),
             MAX_FINGERPRINT_BYTES,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+    } else {
+        WorkspaceFileFingerprint::Absent
+    };
     fold_fingerprint(
         &mut content,
         &mut with_stat,
@@ -223,30 +266,30 @@ pub(crate) fn observe_pack_documents(
     // and never reads through it, so open the models directory no-follow through
     // `WorkspaceRoot`.
     let mut pending = Vec::new();
-    match root.open_directory(models_rel) {
-        Ok(models_dir) => pending.push((PathBuf::new(), models_dir)),
-        Err(WorkspaceDocumentError::OpenDirectory { source, .. })
+    match root.as_ref().map(|root| root.open_directory(models_rel)) {
+        None => {}
+        Some(Ok(models_dir)) => pending.push((PathBuf::new(), models_dir)),
+        Some(Err(WorkspaceDocumentError::OpenDirectory { source, .. }))
             if source.kind() == std::io::ErrorKind::NotFound => {}
-        Err(WorkspaceDocumentError::SymlinkNotAllowed { .. }) => {
+        Some(Err(WorkspaceDocumentError::SymlinkNotAllowed { .. })) => {
             content.field("models-root-symlink", &[]);
             with_stat.field("models-root-symlink", &[]);
         }
-        Err(WorkspaceDocumentError::NotDirectory { .. }) => {
+        Some(Err(WorkspaceDocumentError::NotDirectory { .. })) => {
             content.field("models-root-not-directory", &[]);
             with_stat.field("models-root-not-directory", &[]);
         }
-        Err(error) => return Err(error.to_string()),
+        Some(Err(error)) => return Err(error.to_string()),
     }
     let mut remaining_entries = MAX_MODEL_DIRECTORY_ENTRIES;
     while let Some((relative_dir, directory)) = pending.pop() {
         directories.insert(relative_dir);
         let entries = directory
-            .entries_up_to(remaining_entries)
+            .entries_within_budget(&mut remaining_entries)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| {
                 format!("semantic-models directory exceeded {MAX_MODEL_DIRECTORY_ENTRIES} entries")
             })?;
-        remaining_entries = remaining_entries.saturating_sub(entries.len());
         for entry in entries {
             let relative = entry
                 .relative_path()
@@ -344,6 +387,9 @@ pub(crate) fn capture_recorded_revision(
         // Joins components with `/`; a backslash in a Unix filename stays literal.
         Ok(brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path))
     };
+    snapshot
+        .require_expected_source_roster()
+        .map_err(|error| error.to_string())?;
     let mut present = Vec::new();
     let mut absent = Vec::new();
     for index in analyzer.workspace_fact_indexes() {
@@ -427,10 +473,11 @@ pub(crate) fn capture_recorded_revision(
         .project()
         .all_files_shared()
         .map_err(|error| format!("relisting workspace files: {error}"))?;
-    let (member_files, _) = analyzer
+    let member_files = analyzer
         .generation_membership()
         .listing()
-        .map_err(|error| format!("generation listing: {error}"))?;
+        .map_err(|error| format!("generation listing: {error}"))?
+        .files();
     if *relisted != **member_files {
         return Err("relisted workspace files differ from generation membership".into());
     }
@@ -464,6 +511,8 @@ pub(crate) fn capture_recorded_revision(
 /// published generation for step 5 / 5a of `update_to_revision` (#15006).
 #[derive(Debug, Default)]
 pub(crate) struct RevalidationSpec {
+    owned_paths:
+        Option<std::sync::Arc<brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths>>,
     pub(crate) present_configuration: Vec<(ProjectFile, git2::Oid)>,
     pub(crate) absent: Vec<ProjectFile>,
     pub(crate) package_identity_digests: Vec<(ProjectFile, [u8; 32])>,
@@ -478,7 +527,10 @@ pub(crate) enum RevalidationSpecError {
 pub(crate) fn collect_revalidation_spec(
     snapshot: &WorkspaceAnalyzer,
 ) -> Result<RevalidationSpec, RevalidationSpecError> {
-    let mut spec = RevalidationSpec::default();
+    let mut spec = RevalidationSpec {
+        owned_paths: Some(snapshot.analyzer().project().analyzer_owned_paths()),
+        ..RevalidationSpec::default()
+    };
     for index in snapshot.analyzer().workspace_fact_indexes() {
         let Some(inputs) = index.recorded_revision_inputs() else {
             return Err(RevalidationSpecError::StatusUnknown(format!(
@@ -524,7 +576,17 @@ pub(crate) fn stat_identity_or_absent(
     }
 }
 
-fn read_regular_file_bytes(abs: &Path) -> Result<Option<Vec<u8>>, String> {
+fn read_regular_file_bytes(
+    abs: &Path,
+    relative: &Path,
+    owned: &brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths,
+) -> Result<Option<Vec<u8>>, String> {
+    if !owned.admits_live_path(relative) {
+        return Err(format!(
+            "refusing analyzer-owned or uncontained path {}",
+            abs.display()
+        ));
+    }
     if brokk_bifrost_core::cache_db::is_open_store_file(abs) {
         return Err(format!(
             "refusing to read open cache store file {}",
@@ -555,6 +617,11 @@ pub(crate) fn capture_input_identity_map_and_revalidation_changes(
     recorded_symlinks: &BTreeMap<ProjectFile, gitblob::TrackedSymlinkTargetObservation>,
     current_symlinks: &BTreeMap<ProjectFile, gitblob::TrackedSymlinkTargetObservation>,
 ) -> Result<(InputIdentityMap, BTreeSet<ProjectFile>), String> {
+    let owned = spec.owned_paths.clone().unwrap_or_else(|| {
+        std::sync::Arc::new(
+            brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths::lexical_namespace(root),
+        )
+    });
     let mut map = InputIdentityMap::new();
     let mut revalidation_changed = BTreeSet::new();
 
@@ -579,7 +646,7 @@ pub(crate) fn capture_input_identity_map_and_revalidation_changes(
         let identity = stat_identity_or_absent(&abs)?;
         map.insert(file.rel_path().to_path_buf(), identity.clone());
         let matches = if identity.is_some() {
-            match read_regular_file_bytes(&abs)? {
+            match read_regular_file_bytes(&abs, file.rel_path(), &owned)? {
                 Some(bytes) => {
                     git2::Oid::hash_object(git2::ObjectType::Blob, &bytes)
                         .map_err(|error| error.to_string())?
@@ -618,7 +685,7 @@ pub(crate) fn capture_input_identity_map_and_revalidation_changes(
         let identity = stat_identity_or_absent(&abs)?;
         map.insert(file.rel_path().to_path_buf(), identity.clone());
         let matches = if identity.is_some() {
-            match read_regular_file_bytes(&abs)? {
+            match read_regular_file_bytes(&abs, file.rel_path(), &owned)? {
                 Some(bytes) => {
                     brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(&bytes)
                         == *expected_sha256
@@ -758,6 +825,9 @@ pub(crate) fn verify_candidate_for_revision(
         Ok(brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path))
     };
 
+    candidate
+        .require_expected_source_roster()
+        .map_err(|error| CandidateVerifyRefusal::StatusUnknown(error.to_string()))?;
     let mut present = Vec::new();
     let mut absent = Vec::new();
     for index in analyzer.workspace_fact_indexes() {
@@ -828,12 +898,13 @@ pub(crate) fn verify_candidate_for_revision(
     let relisted = analyzer.project().all_files_shared().map_err(|error| {
         CandidateVerifyRefusal::WorktreeChanged(format!("relisting workspace files: {error}"))
     })?;
-    let (member_files, _) = analyzer
+    let member_files = analyzer
         .generation_membership()
         .listing()
         .map_err(|error| {
             CandidateVerifyRefusal::StatusUnknown(format!("generation listing: {error}"))
-        })?;
+        })?
+        .files();
     if *relisted != **member_files {
         return Err(CandidateVerifyRefusal::WorktreeChanged(
             "relisted workspace files differ from candidate generation membership".into(),
@@ -888,6 +959,66 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostless_tree_never_observes_poisoned_logical_root() {
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionImageProject, RevisionObjectDatabase,
+        };
+        use brokk_bifrost_core::analyzer::tree_identity::{HostExternalContext, TreeScope};
+
+        let temp = tempfile::tempdir().unwrap();
+        let logical = temp.path().join("synthetic-tree-root");
+        std::fs::create_dir_all(logical.join(".bifrost/semantic-models")).unwrap();
+        std::fs::write(logical.join(".bifrost/packs.json"), b"poison").unwrap();
+        let objects = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let tree = objects.write_object(git2::ObjectType::Tree, b"").unwrap();
+        let make_project = |host_external| {
+            RevisionImageProject::from_tree(
+                Arc::clone(&objects),
+                tree.into(),
+                logical.clone(),
+                TreeScope::Whole,
+                host_external,
+                Vec::new(),
+                None,
+            )
+            .unwrap()
+        };
+        let project = make_project(HostExternalContext::default());
+        assert!(observe_project_pack_documents(&project).is_none());
+
+        let config = temp.path().join("host-config");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::write(config.join("packs.json"), b"host config").unwrap();
+        let project = make_project(HostExternalContext {
+            host_root: None,
+            host_config_dir: Some(config.clone()),
+            ..Default::default()
+        });
+        let before = observe_project_pack_documents(&project).unwrap().unwrap();
+        std::fs::write(logical.join(".bifrost/packs.json"), b"changed poison").unwrap();
+        assert_eq!(
+            before,
+            observe_project_pack_documents(&project).unwrap().unwrap()
+        );
+        std::fs::write(config.join("packs.json"), b"changed host config").unwrap();
+        assert_ne!(
+            before,
+            observe_project_pack_documents(&project).unwrap().unwrap()
+        );
+
+        // A committed revision image is tree-only: the host's untracked pack
+        // documents never reach its observation, even when the context names a
+        // configuration directory.
+        let project = make_project(HostExternalContext {
+            host_root: None,
+            host_config_dir: Some(config),
+            workspace_fallback:
+                brokk_bifrost_core::analyzer::tree_identity::HostWorkspaceFallback::TreeOnly,
+        });
+        assert!(observe_project_pack_documents(&project).is_none());
+    }
 
     /// A FIFO at a pack-document path must not block the observation, which
     /// runs on session assembly and in the pack warm worker.

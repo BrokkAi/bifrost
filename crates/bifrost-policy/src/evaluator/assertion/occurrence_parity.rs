@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
-use brokk_bifrost_rql::structural::search::{CodeQueryOccurrence, CodeQueryOccurrenceTarget};
+use brokk_bifrost_rql_api::structural::results::{CodeQueryOccurrence, CodeQueryOccurrenceTarget};
 
 use super::{AssertionViolation, OccurrenceAssert, RelationalPlanIr};
 
@@ -145,7 +145,12 @@ fn legacy_row_matches(assertion: &OccurrenceAssert, row: &CodeQueryOccurrence) -
     {
         return false;
     }
-    if assertion.require_target && !matches!(row.target, CodeQueryOccurrenceTarget::Resolved { .. })
+    if assertion.require_target
+        && !matches!(
+            row.target,
+            CodeQueryOccurrenceTarget::Resolved { .. }
+                | CodeQueryOccurrenceTarget::ModeledExternal { .. }
+        )
     {
         return false;
     }
@@ -161,7 +166,7 @@ mod tests {
     use brokk_bifrost_js_ts_analysis::TypescriptAnalyzer;
     use brokk_bifrost_jvm_analysis::JavaAnalyzer;
     use brokk_bifrost_python_analysis::PythonAnalyzer;
-    use brokk_bifrost_rql::structural::CodeQueryExecutionLimits;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits;
     use brokk_bifrost_rust_analysis::RustAnalyzer;
 
     use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};

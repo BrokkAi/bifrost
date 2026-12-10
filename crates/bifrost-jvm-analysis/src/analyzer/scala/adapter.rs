@@ -15,8 +15,7 @@ use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_jvm::queries::SCALA_QUERY_DIRECTORY;
 use brokk_bifrost_jvm::scala::adapter::{
-    SCALA_COGNITIVE_CONFIG, SCALA_FILE_EXTENSION, scala_extract_call_receiver,
-    scala_object_encoded_short_name_candidates,
+    SCALA_COGNITIVE_CONFIG, SCALA_FILE_EXTENSION, scala_object_encoded_short_name_candidates,
 };
 use brokk_bifrost_jvm::scala::declarations::parse_scala_file;
 use brokk_bifrost_jvm::scala::test_detection::scala_contains_tests;
@@ -32,6 +31,13 @@ use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::lookup_suffix_candid
 pub struct ScalaAdapter;
 
 impl LanguageAdapter for ScalaAdapter {
+    // #8580: Scala lowering reads inputs outside the file, so parse-time publication is unavailable.
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
         brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
             literals: &[
@@ -76,10 +82,6 @@ impl LanguageAdapter for ScalaAdapter {
         candidates
     }
 
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        scala_extract_call_receiver(reference)
-    }
-
     fn contains_tests(
         &self,
         _file: &ProjectFile,
@@ -104,18 +106,10 @@ impl LanguageAdapter for ScalaAdapter {
     }
 }
 impl StoreLanguageAdapter for ScalaAdapter {
-    // #8580: Scala lowering reads inputs outside the file, so parse-time publication is unavailable.
-    fn parse_time_semantic_lowerer(
+    fn source_fact_writer(
         &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
-
-    fn source_fact_storage(
-        &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        Some(&crate::analyzer::scala::source_publication::SOURCE_STORAGE)
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        Some(brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind::Scala)
     }
     fn requires_source_declaration_metadata_bridges(&self) -> bool {
         true

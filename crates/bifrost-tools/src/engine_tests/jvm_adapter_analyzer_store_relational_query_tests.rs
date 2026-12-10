@@ -1,16 +1,16 @@
 #[cfg(test)]
 mod jvm_extraction_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::tests::explain_query_plan;
+    use brokk_bifrost_store::analyzer::store::relational_query::tests::explain_query_plan;
     use brokk_bifrost_test_macros::hardwon;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::content_sql;
+    use brokk_bifrost_store::analyzer::store::relational_query::content_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::render_name;
+    use brokk_bifrost_store::analyzer::store::relational_query::render_name;
 
-    use brokk_bifrost_analysis::analyzer::store::relational_query::split_view_sources;
+    use brokk_bifrost_store::analyzer::store::relational_query::split_view_sources;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
@@ -90,7 +90,7 @@ mod jvm_extraction_tests {
         }
     }
     fn definition_point_queries_seek_split_view_indexes_in(state: PlannerStatisticsState) {
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let connection = store.conn.lock().expect("store mutex");
         state.install(&connection);
         let explain = |sql: String, bindings: &[&str]| {
@@ -422,7 +422,7 @@ mod jvm_extraction_tests {
     fn identifier_definition_queries_narrow_before_revision_membership_in(
         state: PlannerStatisticsState,
     ) {
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let connection = store.conn.lock().expect("store mutex");
         state.install(&connection);
         let adapter = JavaAdapter;

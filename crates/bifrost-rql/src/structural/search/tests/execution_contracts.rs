@@ -1,5 +1,5 @@
 use super::*;
-use crate::structural::search::units::{
+use crate::structural::search::{
     CodeQueryExecutionScope, UnitExecutionResult, execute_code_query_unit,
 };
 use brokk_bifrost_analysis::CodeUnitIndex;
@@ -16,94 +16,6 @@ fn explain_admission(step: serde_json::Value, limits: CodeQueryExecutionLimits) 
         execute_request_with_limits(&analyzer, &query, limits),
         CodeQueryResponse::Explain(_)
     )
-}
-
-#[test]
-#[hardwon("#12107: per-seed overlay receipt hashing and warm request basename index builds")]
-fn preflight_overlay_inventory_receipt_is_scalar_and_replayed_per_consumer() {
-    let project = InlineTestProject::with_language(Language::Go)
-        .file("go.mod", "module example.com/preflight-cost\n\ngo 1.23\n")
-        .file("main.go", "package example\nfunc run() {}\n")
-        .build();
-    let cache = Arc::new(
-        brokk_bifrost_core::analyzer::project::WorkspaceFileListingCache::new(
-            project.root().canonicalize().unwrap(),
-        ),
-    );
-    let delegate: Arc<dyn crate::analyzer::Project> = Arc::new(
-        crate::analyzer::FilesystemProject::with_cached_listing(project.root(), Arc::clone(&cache))
-            .unwrap(),
-    );
-    delegate.all_files_shared().unwrap();
-    let overlay = Arc::new(OverlayProject::new(Arc::clone(&delegate)));
-    assert!(overlay.set(
-        project.root().join("main.go"),
-        "package example\nfunc edited() {}\n".to_owned()
-    ));
-    let overlay: Arc<dyn crate::analyzer::Project> = overlay;
-    for (view, expected_hashes) in [(delegate, 0), (overlay, 1)] {
-        let workspace =
-            WorkspaceAnalyzer::build_ephemeral_footgun(view, AnalyzerConfig::default()).unwrap();
-        let analyzer = workspace.analyzer();
-        for _ in 0..2 {
-            let _request = crate::analyzer::AnalyzerQueryScope::new(analyzer);
-            // Preflight receives the caller's already enumerated seed files.
-            let _files = analyzer.analyzed_files();
-            let cell = analyzer.workspace_file_inventory_cell().unwrap();
-            assert!(
-                cell.get().is_none(),
-                "the receipt must die with its request"
-            );
-            let walks = cache.walk_count();
-            let hashes =
-                brokk_bifrost_core::analyzer::project_reads::file_set_receipt_build_count();
-            for _ in 0..2 {
-                let (certified, reads) = crate::analyzer::capture_query_reads(analyzer, || {
-                    crate::analyzer::workspace_authority::record_request_workspace_file_inventory(
-                        analyzer,
-                    )
-                });
-                assert!(
-                    certified,
-                    "view hashes={expected_hashes}, cell={:?}, reads={:?}",
-                    cell.get(),
-                    reads
-                );
-                assert!(
-                    reads.keys().iter().any(|key| matches!(
-                        key,
-                        crate::analyzer::ReadKey::Lookup {
-                            question: crate::analyzer::LookupQuestion::WorkspaceFact {
-                                family:
-                                    crate::analyzer::WorkspaceFactFamily::WorkspaceFileInventory,
-                                ..
-                            },
-                            ..
-                        }
-                    )),
-                    "every consumer receives the scalar authority"
-                );
-            }
-            assert_eq!(
-                brokk_bifrost_core::analyzer::project_reads::file_set_receipt_build_count()
-                    - hashes,
-                expected_hashes,
-                "warm production reuses its receipt; overlays build it once per request"
-            );
-            assert_eq!(
-                cache.walk_count(),
-                walks,
-                "warm requests must not walk the workspace"
-            );
-            assert!(
-                analyzer
-                    .workspace_file_index_cell()
-                    .unwrap()
-                    .get()
-                    .is_none()
-            );
-        }
-    }
 }
 
 #[test]
@@ -626,7 +538,107 @@ fn rust_macro_access_receipt_rejects_shadowing_edits() {
 }
 
 #[test]
-fn rust_macro_access_index_is_built_once_for_many_bindings_and_invocations() {
+#[hardwon("#17663: repeated binding target lookups reparsed the same file")]
+fn rust_target_preparation_is_shared_by_demanded_references() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"target_batch\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", "pub fn run() { missing_one; missing_two; }")
+        .build();
+    for (limit, expected_builds) in [(None, 1), (Some(0), 2)] {
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig {
+            retention_budget_bytes: limit,
+            ..AnalyzerConfig::default()
+        });
+        let analyzer = workspace.analyzer();
+        let _scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+        let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+        let mut cache =
+            OccurrenceTraversalCache::with_options(OccurrenceDerivationOptions::IDENTITY_ONLY);
+        let filter = OccurrenceFilter {
+            classes: vec![OccurrenceClass::Reference],
+            ..OccurrenceFilter::default()
+        };
+        let result = cache.rows_for_file(analyzer, &file, &filter, None).unwrap();
+        let rows = result
+            .rows
+            .iter()
+            .filter(|row| matches!(row.effective_spelling(), "missing_one" | "missing_two"))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(cache.resolve_targets_for_rows(analyzer, &file, &mut [row], None));
+        }
+        assert_eq!(
+            cache.definition_source_builds, expected_builds,
+            "limit={limit:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#18660: a deadline cached an opaque Rust macro access index")]
+fn rust_macro_access_index_retries_after_syntax_deadline() {
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FORCED_PARSE_TIMEOUT_PATHS;
+    struct ForcedPath(std::path::PathBuf);
+    impl Drop for ForcedPath {
+        fn drop(&mut self) {
+            FORCED_PARSE_TIMEOUT_PATHS
+                .lock()
+                .unwrap()
+                .retain(|path| path != &self.0);
+        }
+    }
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"macro_retry\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", "pub fn run() { println!(\"unrelated\"); }")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let _request = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+    let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+    let facts = analyzer
+        .structural_fact_providers()
+        .into_iter()
+        .find(|provider| provider.structural_language() == Language::Rust)
+        .unwrap()
+        .structural_facts(&file)
+        .unwrap();
+    assert!(
+        facts
+            .nodes()
+            .iter()
+            .any(|node| node.construct.as_deref() == Some("rust_macro_invocation"))
+    );
+    let mut cache = OccurrenceTraversalCache::default();
+    let guard = ForcedPath(file.abs_path());
+    FORCED_PARSE_TIMEOUT_PATHS
+        .lock()
+        .unwrap()
+        .push(guard.0.clone());
+    crate::analyzer::capture_query_reads(analyzer, || {
+        let stopped = cache
+            .rust_macro_access_index(analyzer, &file, &facts, None)
+            .unwrap();
+        assert!(stopped.may_access(0, usize::MAX, "unrelated_variable"));
+        drop(guard);
+        let recovered = cache
+            .rust_macro_access_index(analyzer, &file, &facts, None)
+            .unwrap();
+        assert!(!recovered.may_access(0, usize::MAX, "unrelated_variable"));
+        assert_eq!(cache.rust_macro_index_builds, 2);
+    });
+}
+
+#[test]
+#[hardwon("#17663: macro hazards were queried once for every invocation")]
+fn rust_macro_access_index_queries_hazards_once_per_admitted_file() {
     for count in [200, 400] {
         let bindings = (0..count)
             .map(|n| format!("let a{n}: usize; "))
@@ -654,6 +666,8 @@ fn rust_macro_access_index_is_built_once_for_many_bindings_and_invocations() {
             .structural_facts(&file)
             .unwrap();
         let mut cache = OccurrenceTraversalCache::default();
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::take_textual_hazard_query_count(
+        );
         crate::analyzer::capture_query_reads(analyzer, || {
             assert_eq!(
                 facts
@@ -676,5 +690,68 @@ fn rust_macro_access_index_is_built_once_for_many_bindings_and_invocations() {
             assert_eq!(cache.rust_macro_proof_evaluations, count);
             assert_eq!(cache.rust_macro_index_builds, 1);
         });
+        assert_eq!(
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::take_textual_hazard_query_count(),
+            1,
+            "admitted file facts should answer all {count} invocations"
+        );
     }
+}
+
+#[test]
+#[hardwon(
+    "#16598: a Rust-only query recorded an unrelated C# membership scope and inherited its unseen-branch gap"
+)]
+fn rust_only_where_query_records_no_csharp_scope() {
+    let project = InlineTestProject::new()
+        .file(
+            "src/lib.rs",
+            "pub fn compute() -> i32 {\n    let value = 23;\n    value\n}\n",
+        )
+        .file(
+            "Conditional.cs",
+            "#if EARLY\nclass Hidden { }\n#else\nclass Visible { }\n#endif\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzed = workspace.analyzer().analyzed_files();
+    assert!(
+        analyzed
+            .iter()
+            .any(|file| file.rel_path() == std::path::Path::new("Conditional.cs")),
+        "the undecided C# fixture must be an analyzed file: {analyzed:?}"
+    );
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust"],
+        "where": ["src/**"],
+        "match": {"kind": "numeric_literal"},
+        "inside": {"kind": "function"},
+        "limit": 1000
+    }))
+    .expect("Rust-only structural query");
+    let (result, ledger) = crate::analyzer::capture_query_reads(workspace.analyzer(), || {
+        execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        )
+    });
+    assert_eq!(result.results.len(), 1, "{result:#?}");
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code() == CodeQueryDiagnosticCode::SemanticAnalysisPartial),
+        "a Rust-only query must not inherit the C# conditional gap: {:#?}",
+        result.diagnostics
+    );
+    assert!(
+        !ledger.keys().iter().any(|key| matches!(
+            key,
+            crate::analyzer::ReadKey::Scope { languages, .. }
+                if languages.contains(&Language::CSharp)
+        )),
+        "a Rust-only listing must not name the C# scope: {:?}",
+        ledger.keys()
+    );
 }

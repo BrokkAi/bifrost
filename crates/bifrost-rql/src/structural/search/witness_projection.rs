@@ -1,3 +1,6 @@
+pub use brokk_bifrost_rql_api::engine::wrappers::{
+    project_output_report, project_taint_finding_report,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::value_flow::{
@@ -18,15 +21,19 @@ use crate::analyzer::{ProjectFile, WorkspaceAnalyzer};
 use crate::cancellation::CancellationToken;
 use crate::text_utils::{compute_line_starts, line_column_for_offset};
 use brokk_bifrost_analysis::analyzer::common::serialized_json_len;
-use brokk_bifrost_flow::dataflow::{
-    PathQuality, SummaryWitness, SummaryWitnessStep, SummaryWitnessStepKind,
-};
-use brokk_bifrost_flow::taint::output_product::{
-    OutputCompletenessRow, OutputOriginRow, OutputProofRow, OutputReportRow, OutputWitnessStepRow,
-};
-use brokk_bifrost_flow::taint::{
-    SourceEventKey, TaintAnalysisPlan, TaintFindingReport, TaintModelError,
-};
+use brokk_bifrost_flow_api::dataflow::quality::PathQuality;
+use brokk_bifrost_flow_api::dataflow::witness::SummaryWitness;
+use brokk_bifrost_flow_api::dataflow::witness::SummaryWitnessStep;
+use brokk_bifrost_flow_api::dataflow::witness::SummaryWitnessStepKind;
+use brokk_bifrost_flow_api::taint::model::SourceEventKey;
+use brokk_bifrost_flow_api::taint::model::TaintModelError;
+use brokk_bifrost_flow_api::taint::output_product::OutputCompletenessRow;
+use brokk_bifrost_flow_api::taint::output_product::OutputOriginRow;
+use brokk_bifrost_flow_api::taint::output_product::OutputProofRow;
+use brokk_bifrost_flow_api::taint::output_product::OutputWitnessStepRow;
+use brokk_bifrost_flow_lib::taint::finding::TaintFindingReport;
+use brokk_bifrost_flow_lib::taint::output_product::OutputReportRow;
+use brokk_bifrost_flow_lib::taint::plan::TaintAnalysisPlan;
 
 pub(super) fn retain_prefix_by_bytes<T>(
     items: impl IntoIterator<Item = T>,
@@ -330,7 +337,7 @@ pub(super) fn public_flow_fact_symbol(
 pub(super) fn public_flow_witness_step(
     workspace: &WorkspaceAnalyzer,
     step: &SummaryWitnessStep,
-    mut project_fact: impl FnMut(brokk_bifrost_flow::dataflow::FactId) -> CodeQueryFlowFactSymbol,
+    mut project_fact: impl FnMut(brokk_bifrost_flow_api::dataflow::FactId) -> CodeQueryFlowFactSymbol,
 ) -> super::CodeQueryFlowWitnessStep {
     let mut public = public_witness_step(workspace, step);
     public.source_symbol = Some(point_symbol_site(workspace, step.source()));
@@ -433,7 +440,7 @@ fn public_output_witness_step(
 
 /// Project the validated pre-projection content of one composed output site.
 /// Fresh and reused sites both enter here after encoding and decode.
-pub fn project_output_report(
+pub fn project_output_report_backend(
     workspace: &WorkspaceAnalyzer,
     report: &OutputReportRow,
     projection_scope: &str,
@@ -451,12 +458,12 @@ pub fn project_output_report(
         let site = sink.site();
         let mut reached = BTreeSet::<String>::new();
         let mut origins_by_event = BTreeMap::<
-            brokk_bifrost_flow::value_flow::ValueFlowEventKey,
+            brokk_bifrost_flow_api::value_flow::model::ValueFlowEventKey,
             (
                 BTreeSet<String>,
                 Vec<(
                     &OutputOriginRow,
-                    &brokk_bifrost_flow::taint::output_product::OutputWitnessRow,
+                    &brokk_bifrost_flow_api::taint::output_product::OutputWitnessRow,
                 )>,
             ),
         >::new();
@@ -525,7 +532,7 @@ pub fn project_output_report(
                 if !retained.iter().any(
                     |(_, existing): &(
                         _,
-                        &brokk_bifrost_flow::taint::output_product::OutputWitnessRow,
+                        &brokk_bifrost_flow_api::taint::output_product::OutputWitnessRow,
                     )| std::ptr::eq(*existing, pair.1),
                 ) {
                     retained.push(*pair);
@@ -680,7 +687,7 @@ pub(crate) fn project_output_reports_bounded(
 
 /// Project one retained diagnostic-neutral report into the public taint query
 /// envelope without invoking propagation or witness reconstruction.
-pub fn project_taint_finding_report(
+pub fn project_taint_finding_report_backend(
     workspace: &WorkspaceAnalyzer,
     plan: &TaintAnalysisPlan,
     report: &TaintFindingReport,
@@ -709,8 +716,8 @@ pub fn project_taint_finding_report(
 /// envelope without rerunning flow analysis.
 pub fn project_production_taint_findings(
     workspace: &WorkspaceAnalyzer,
-    result: &brokk_bifrost_flow::taint::ProductionTaintAnalysisResult,
-    limits: brokk_bifrost_flow::taint::TaintProjectionLimits,
+    result: &brokk_bifrost_flow_lib::taint::ProductionTaintAnalysisResult,
+    limits: brokk_bifrost_flow_api::taint::production::TaintProjectionLimits,
 ) -> Result<Vec<CodeQueryTaintFinding>, TaintModelError> {
     project_taint_finding_report(
         workspace,
@@ -1035,7 +1042,7 @@ fn public_taint_fact_symbol(
     report: &TaintFindingReport,
     projection_scope: &str,
     source_event: &CodeQueryFlowEvent,
-    fact_id: brokk_bifrost_flow::dataflow::FactId,
+    fact_id: brokk_bifrost_flow_api::dataflow::FactId,
 ) -> CodeQueryFlowFactSymbol {
     let fact = *report
         .result()
@@ -1060,8 +1067,8 @@ fn public_taint_fact_symbol(
 
 /// The phase and carrier of a source a composition matched on its frontier.
 type FrontierSourceObservation<'a> = (
-    brokk_bifrost_flow::value_flow::ValueFlowObservationPhase,
-    &'a brokk_bifrost_flow::value_flow::ValueFlowCarrier,
+    brokk_bifrost_flow_api::value_flow::model::ValueFlowObservationPhase,
+    &'a brokk_bifrost_flow_api::value_flow::model::ValueFlowCarrier,
 );
 
 /// The public event of one origin: the plan's source specification, or for a
@@ -1090,7 +1097,7 @@ fn public_taint_flow_event_for_sink(
     workspace: &WorkspaceAnalyzer,
     plan: &TaintAnalysisPlan,
     projection_scope: &str,
-    sink: brokk_bifrost_flow::value_flow::ValueFlowSinkId,
+    sink: brokk_bifrost_flow_lib::value_flow::ValueFlowSinkId,
 ) -> CodeQueryFlowEvent {
     let spec = plan
         .value_flow()
@@ -1110,9 +1117,9 @@ fn public_taint_event(
     workspace: &WorkspaceAnalyzer,
     projection_scope: &str,
     role: &str,
-    key: &brokk_bifrost_flow::value_flow::ValueFlowEventKey,
-    phase: brokk_bifrost_flow::value_flow::ValueFlowObservationPhase,
-    carrier: &brokk_bifrost_flow::value_flow::ValueFlowCarrier,
+    key: &brokk_bifrost_flow_api::value_flow::model::ValueFlowEventKey,
+    phase: brokk_bifrost_flow_api::value_flow::model::ValueFlowObservationPhase,
+    carrier: &brokk_bifrost_flow_api::value_flow::model::ValueFlowCarrier,
 ) -> CodeQueryFlowEvent {
     public_taint_event_from_key(
         workspace,
@@ -1130,9 +1137,9 @@ fn public_taint_event_from_key(
     workspace: &WorkspaceAnalyzer,
     projection_scope: &str,
     role: &str,
-    key: &brokk_bifrost_flow::value_flow::ValueFlowEventKey,
-    phase: brokk_bifrost_flow::value_flow::ValueFlowObservationPhase,
-    carrier: &brokk_bifrost_flow::value_flow::ValueFlowCarrierKey,
+    key: &brokk_bifrost_flow_api::value_flow::model::ValueFlowEventKey,
+    phase: brokk_bifrost_flow_api::value_flow::model::ValueFlowObservationPhase,
+    carrier: &brokk_bifrost_flow_api::value_flow::model::ValueFlowCarrierKey,
 ) -> CodeQueryFlowEvent {
     let locator = key.site();
     CodeQueryFlowEvent {
@@ -1141,10 +1148,10 @@ fn public_taint_event_from_key(
         path: locator.path().as_str().to_owned(),
         range: locator_range(workspace, locator),
         phase: match phase {
-            brokk_bifrost_flow::value_flow::ValueFlowObservationPhase::BeforeEffects => {
+            brokk_bifrost_flow_api::value_flow::model::ValueFlowObservationPhase::BeforeEffects => {
                 "before_effects"
             }
-            brokk_bifrost_flow::value_flow::ValueFlowObservationPhase::AfterEffects => {
+            brokk_bifrost_flow_api::value_flow::model::ValueFlowObservationPhase::AfterEffects => {
                 "after_effects"
             }
         },
@@ -1202,7 +1209,7 @@ pub(super) fn public_call_site(
 pub(super) fn public_taint_event_id(
     plan_ref: &str,
     role: &str,
-    event: &brokk_bifrost_flow::value_flow::ValueFlowEventKey,
+    event: &brokk_bifrost_flow_api::value_flow::model::ValueFlowEventKey,
 ) -> String {
     let mut digest = LengthDelimitedDigest::new(b"bifrost.code_query.taint_event.v1");
     digest.push(plan_ref.as_bytes());

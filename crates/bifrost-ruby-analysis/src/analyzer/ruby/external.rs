@@ -163,9 +163,10 @@ impl RubyGemArchivePackProducer {
             selector.artifact_sha256 = Some(artifact.sha256().to_owned());
         }
         ArtifactProduction {
+            loss_report: Default::default(),
             artifact_sha256: Some(artifact.sha256().to_owned()),
             pack: (!types.is_empty() || !members.is_empty()).then(|| AuthoredSemanticModelPack {
-                extraction: Some(brokk_bifrost_analysis::analyzer::semantic_model::ArtifactExtraction::from_artifact(request.artifact_kind, artifact)),
+                extraction: Some(<brokk_bifrost_analysis::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_artifact(request.artifact_kind, artifact)),
 schema_version: SEMANTIC_MODEL_SCHEMA_VERSION,
                 pack_id: request.pack_id.clone(),
                 version: request.pack_version.clone(),
@@ -202,6 +203,7 @@ type_forwards: Vec::new(),
                     deferred_yields: None,
                     conditional_type_refinements: None,
                     callable_values: None,
+                    macro_effects: None,
                 }],
             }),
             completeness,
@@ -322,6 +324,7 @@ impl DependencyPackAdapter for RubyDependencyPackAdapter {
             pack.producer = self.producer();
         }
         DependencyPackProduction {
+            loss_report: Default::default(),
             pack: production.pack,
             diagnostics: production.diagnostics,
             suppressed_diagnostics: production.suppressed_diagnostics,
@@ -645,6 +648,8 @@ fn member_callable_shape_key(
                 parameter_types: &parameter_types,
                 parameter_variadics: &[],
                 extension_receiver: None,
+                method_type_parameters: &[],
+                type_parameter_bounds: &[],
                 return_type: None,
             },
         );

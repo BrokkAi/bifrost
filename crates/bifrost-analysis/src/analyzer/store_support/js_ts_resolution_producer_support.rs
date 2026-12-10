@@ -1,15 +1,15 @@
-use crate::analyzer::store::*;
 use crate::analyzer::store_bridge::AnalyzerStoreEngineExt;
+use brokk_bifrost_store::analyzer::store::*;
 
 use git2::Oid;
 use rusqlite::params;
 use std::sync::Arc;
 
-use crate::analyzer::store::resolution::PreparedResolutionBundle;
-use crate::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
+use brokk_bifrost_store::analyzer::store::resolution::PreparedResolutionBundle;
+use brokk_bifrost_store::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
 
-use crate::analyzer::store::file_state::FileState;
 use crate::analyzer::tree_sitter_analyzer::LanguageAdapter;
+use brokk_bifrost_store::analyzer::store::file_state::FileState;
 
 use crate::analyzer::ProjectFile;
 
@@ -113,7 +113,7 @@ pub fn persist_alias_fixture<A: LanguageAdapter>(
     let state = parsed_fixture_state(adapter, relative_path, source);
     store
         .write_parsed_blob_at_generation(
-            &crate::analyzer::store::test_blob_file(),
+            &brokk_bifrost_store::analyzer::store::test_blob_file(),
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, storage_language),
             generation,
             adapter,
@@ -137,7 +137,7 @@ pub fn persist_alias_fixture<A: LanguageAdapter>(
     );
     store
         .write_parsed_blob_at_generation(
-            &crate::analyzer::store::test_blob_file(),
+            &brokk_bifrost_store::analyzer::store::test_blob_file(),
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, storage_language),
             generation,
             adapter,

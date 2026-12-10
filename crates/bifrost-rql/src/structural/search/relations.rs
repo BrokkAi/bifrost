@@ -11,6 +11,85 @@ use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use tree_sitter::Node;
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Force the pre-reuse second lookup for every site. Tests use it to show a
+    /// fixture answers identically with and without the dispatch carrier, and
+    /// that the carrier is what removes the resolver batch.
+    static CALLEE_BINDING_REUSE_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[allow(dead_code)] // Used by crate unit tests; the feature also enables it elsewhere.
+pub(crate) fn with_callee_binding_reuse_disabled_for_test<T>(
+    disabled: bool,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALLEE_BINDING_REUSE_DISABLED.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = CALLEE_BINDING_REUSE_DISABLED.with(|cell| cell.replace(disabled));
+    let _restore = Restore(previous);
+    run()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn callee_binding_reuse_disabled_for_test() -> bool {
+    CALLEE_BINDING_REUSE_DISABLED.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// One-shot hook run after a source dispatch answer is projected, before
+    /// the consumer decides whether to reuse its callee-token answer. Tests use
+    /// it to cancel the request in exactly that window.
+    static AFTER_SOURCE_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[allow(dead_code)] // Used by crate unit tests; the feature also enables it elsewhere.
+pub(crate) fn with_after_source_dispatch_hook_for_test<T>(
+    hook: impl FnOnce() + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_SOURCE_DISPATCH.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    AFTER_SOURCE_DISPATCH.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _restore = Restore;
+    run()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn run_after_source_dispatch_hook_for_test() {
+    AFTER_SOURCE_DISPATCH.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn run_after_source_dispatch_hook_for_test() {}
+
+#[cfg(not(any(test, feature = "test-support")))]
+const fn callee_binding_reuse_disabled_for_test() -> bool {
+    false
+}
+
 pub(super) fn direct_member_expansions(
     analyzer: &dyn IAnalyzer,
     declaration: &DeclarationValue,
@@ -70,12 +149,16 @@ pub(super) struct SourceCallInventory {
 /// each with its own range and provenance, in source order.
 type ClosuresByOwner = HashMap<(usize, usize), Vec<((usize, usize), super::ClosureProvenance)>>;
 
-/// Whether `call` passes the fact `closure` itself as a positional or named
-/// argument.
+/// Roles whose target is a callable passed to the call.
+fn is_callback_role(role: Role) -> bool {
+    matches!(role, Role::Arg | Role::Kwarg | Role::Block)
+}
+
 fn passes_as_argument(facts: &FileFacts, call: u32, closure: u32) -> bool {
-    facts.roles(call).iter().any(|target| {
-        matches!(target.role, Role::Arg | Role::Kwarg) && target.node == Some(closure)
-    })
+    facts
+        .roles(call)
+        .iter()
+        .any(|target| is_callback_role(target.role) && target.node == Some(closure))
 }
 
 /// The provenance of a closure fact: its range, and whether it is itself an
@@ -83,7 +166,7 @@ fn passes_as_argument(facts: &FileFacts, call: u32, closure: u32) -> bool {
 /// enclosing callable). A closure in the call's callee or receiver, such as
 /// the immediately invoked `(|| f())()`, or one nested inside an argument
 /// expression that evaluates to something else, is not a callback.
-fn closure_provenance(facts: &FileFacts, closure: u32) -> super::ClosureProvenance {
+pub(super) fn closure_provenance(facts: &FileFacts, closure: u32) -> super::ClosureProvenance {
     let range = facts.node(closure).range;
     let mut callback = false;
     let mut parent = facts.node(closure).parent;
@@ -99,6 +182,126 @@ fn closure_provenance(facts: &FileFacts, closure: u32) -> super::ClosureProvenan
         parent = node.parent;
     }
     super::ClosureProvenance { range, callback }
+}
+
+/// The source call refusal for a Rust macro invocation: its token tree can hide
+/// further calls that the structural inventory cannot enumerate.
+fn push_rust_macro_refusal(
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    file: &ProjectFile,
+    start_byte: usize,
+) {
+    // The invocation is a source call, but its token tree can hide
+    // further calls that the structural inventory cannot enumerate.
+    diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
+                has_non_utf8_refusal: false,
+                refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
+                call_relation_facts: None,
+                uses_omissions: Vec::new(),
+                incompleteness: Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
+                related: Vec::new(),
+                source: None,
+                code: CodeQueryDiagnosticCode::CallRelationAnalysisFailed,
+                impact: CodeQueryDiagnosticImpact::Incomplete,
+                branch: Vec::new(),
+                language: crate::analyzer::common::language_for_file(file).config_label(),
+                message: brokk_bifrost_core::bounded_prose!(
+                    "call-sites-from cannot enumerate calls inside Rust macro invocation at byte {start_byte}",
+                ),
+                exhausted_roots: Vec::new(),
+                withheld_rows_path: None,
+                step_index: None,
+                step_op: None,
+                no_rows_reason: None,
+                cause_codes: Vec::new(),
+            }));
+}
+
+/// Whether a macro invocation is a proven standard-library terminal whose token
+/// tree hides no call (#13472, census #22): a proven `std`/`core`/`alloc` macro (never an external-crate or local
+/// `macro_rules!` macro) whose single dispatch arm is proven and complete, and
+/// whose written operands are all literals, so the token tree cannot hide a
+/// call. Anything else keeps the refusal.
+fn standard_macro_literal_leaf(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    syntax: &mut Option<
+        Option<Arc<brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree>>,
+    >,
+    range: crate::analyzer::Range,
+    shape: &brokk_bifrost_analysis::analyzer::usages::call_shape::CallShapeReport,
+    answer: &super::dispatch::DispatchSiteAnswer,
+) -> bool {
+    use super::dispatch::DispatchCompleteness;
+    if shape.outcome.coverage
+        != brokk_bifrost_core::analyzer::structural::callable::CallShapeCoverage::ExactMacroDerived
+        || !answer.coverage.is_exhaustive()
+        || !answer.unnamed_boundaries.is_empty()
+    {
+        return false;
+    }
+    let [arm] = answer.arms.as_slice() else {
+        return false;
+    };
+    let Some(identity) = arm.external_callee_identity.as_ref() else {
+        return false;
+    };
+    if arm.proof != DispatchProof::Proven
+        || arm.completeness != DispatchCompleteness::Complete
+        || arm.target_unit.is_some()
+        || identity.language() != Language::Rust
+        || !matches!(
+            identity.owner_fqn().split('.').next(),
+            Some("std" | "core" | "alloc")
+        )
+    {
+        return false;
+    }
+    // Reuse the analyzer's file/content-keyed prepared syntax. Each callable
+    // borrows the same owner-budgeted tree; this path never reparses the file.
+    // Only the selected invocation's operand fragments need classification.
+    let syntax = syntax.get_or_insert_with(|| {
+        let scope = crate::analyzer::AnalyzerQueryScope::for_advisory_read(analyzer);
+        crate::analyzer::languages::language_support_for_hook(
+            Language::Rust,
+            "request_prepared_syntax",
+        )?
+        .request_prepared_syntax(analyzer, scope.token(), file)
+    });
+    let Some(syntax) = syntax else {
+        return false;
+    };
+    let source = syntax.source();
+    let tree = syntax.tree();
+    let mut invocation = tree
+        .root_node()
+        .descendant_for_byte_range(range.start_byte, range.end_byte);
+    while let Some(candidate) = invocation {
+        if candidate.kind() == "macro_invocation"
+            && candidate.start_byte() == range.start_byte
+            && candidate.end_byte() == range.end_byte
+        {
+            break;
+        }
+        invocation = candidate.parent();
+    }
+    let Some(invocation) = invocation.filter(|node| node.kind() == "macro_invocation") else {
+        return false;
+    };
+    // The syntactic layout must name the very standard member dispatch proved.
+    let Some(layout) = invocation.child_by_field_name("macro").and_then(|path| {
+        brokk_bifrost_rust::format_args::rust_macro_runtime_layout_for_path(path, source)
+    }) else {
+        return false;
+    };
+    layout.owner == identity.owner_fqn()
+        && layout.member == identity.member()
+        && brokk_bifrost_rust::format_args::rust_standard_macro_has_only_literal_operands(
+            invocation, source,
+        )
 }
 
 /// Enumerate exact structured call facts owned by this callable. Target resolution is
@@ -117,6 +320,7 @@ pub(super) fn source_call_site_expansions(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     semantic: &mut Option<SemanticQueryContext<'_>>,
     mode: SourceCallInventoryMode,
+    mut producer_unknown: Option<&mut bool>,
 ) -> (
     Vec<PipelineExpansion>,
     Result<(), Vec<DiagnosticExecutionCause>>,
@@ -167,10 +371,13 @@ pub(super) fn source_call_site_expansions(
                     if node.kind.satisfies(NormalizedKind::Call) {
                         let call = u32::try_from(id).expect("fact ids fit");
                         for target in facts.roles(call) {
-                            if matches!(target.role, Role::Arg | Role::Kwarg)
+                            if is_callback_role(target.role)
                                 && let Some(argument) = target.node
                             {
-                                debug_assert!(argument > call, "facts are in preorder");
+                                // A synthetic macro operand with no written counterpart
+                                // (`println!()`, `assert!(true)`) anchors on the
+                                // invocation itself, so it can equal `call`.
+                                debug_assert!(argument >= call, "facts are in preorder");
                                 callbacks.insert(argument);
                             }
                         }
@@ -247,6 +454,7 @@ pub(super) fn source_call_site_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: Incompleteness::Operational(cause),
@@ -256,7 +464,7 @@ pub(super) fn source_call_site_expansions(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: crate::analyzer::common::language_for_file(file).config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "call-sites-from could not read call facts for {}",
                     declaration.unit.fq_name()
                 ),
@@ -275,6 +483,8 @@ pub(super) fn source_call_site_expansions(
     };
     let mut expansions = Vec::new();
     let mut seen = HashSet::default();
+    let mut macro_leaf_sites: HashSet<(usize, usize)> = HashSet::default();
+    let mut macro_syntax = None;
     let mut causes = Vec::new();
     let facts = &inventory.facts;
     let legacy_ids = 0..if metered { 0 } else { facts.nodes().len() };
@@ -299,6 +509,7 @@ pub(super) fn source_call_site_expansions(
             .flatten()
             .map(move |id| (*id, provenance))
     });
+    let caller_revision = presentation::indexed_caller_revision(analyzer, file);
     for (node_index, owned_provenance) in legacy_ids
         .map(|id| (u32::try_from(id).expect("fact ids fit"), None))
         .chain(owned_ids)
@@ -344,35 +555,16 @@ pub(super) fn source_call_site_expansions(
             }
         }
         let is_rust_macro_invocation = node.construct.as_deref() == Some("rust_macro_invocation");
-        if is_rust_macro_invocation {
-            // The invocation is a source call, but its token tree can hide
-            // further calls that the structural inventory cannot enumerate.
-            diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                origin_paths: DiagnosticOriginPaths::Global,
-                ambiguity_sites: Vec::new(),
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-                incompleteness: Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
-                related: Vec::new(),
-                source: None,
-                code: CodeQueryDiagnosticCode::CallRelationAnalysisFailed,
-                impact: CodeQueryDiagnosticImpact::Incomplete,
-                branch: Vec::new(),
-                language: crate::analyzer::common::language_for_file(file).config_label(),
-                message: format!(
-                    "call-sites-from cannot enumerate calls inside Rust macro invocation at byte {}",
-                    node.range.start_byte
-                ),
-                exhausted_roots: Vec::new(),
-                withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-            }));
-        }
+        // The refusal for a macro invocation is decided once its dispatch
+        // answer is known: only a proven standard macro with literal-only
+        // operands skips it. Every other macro
+        // keeps the refusal, exactly as before.
         let Some(shape) =
             crate::analyzer::usages::call_shape::call_shape_for_call(facts, file, node_index, None)
         else {
+            if is_rust_macro_invocation {
+                push_rust_macro_refusal(diagnostics, file, node.range.start_byte);
+            }
             if !causes.contains(&DiagnosticExecutionCause::Provider) {
                 causes.push(DiagnosticExecutionCause::Provider);
             }
@@ -380,13 +572,45 @@ pub(super) fn source_call_site_expansions(
         };
         let range = shape.outcome.range;
         if !seen.insert((range.start_byte, range.end_byte)) {
+            if is_rust_macro_invocation
+                && !macro_leaf_sites.contains(&(node.range.start_byte, node.range.end_byte))
+            {
+                push_rust_macro_refusal(diagnostics, file, node.range.start_byte);
+            }
             continue;
         }
-        let (answer, cause) = semantic.dispatch_at_source_with_cause(file, range);
+        let (mut answer, cause) = semantic.dispatch_at_source_with_cause_and_binding(file, range);
         if answer.has_unnamed_external_import_boundary {
             semantic.push_unnamed_external_boundary_diagnostic(file);
         }
+        if answer.has_consulted_import_gap {
+            semantic.push_consulted_import_gap_diagnostic(file);
+        }
+        run_after_source_dispatch_hook_for_test();
         let execution_cause = cause.execution_cause();
+        let macro_leaf = is_rust_macro_invocation
+            && execution_cause.is_none()
+            && standard_macro_literal_leaf(
+                analyzer,
+                file,
+                &mut macro_syntax,
+                node.range,
+                &shape,
+                &answer,
+            );
+        if is_rust_macro_invocation && cancellation.is_some_and(CancellationToken::is_cancelled) {
+            push_cancelled_diagnostic(diagnostics);
+            if !causes.contains(&DiagnosticExecutionCause::Cancelled) {
+                causes.push(DiagnosticExecutionCause::Cancelled);
+            }
+            break;
+        }
+        if is_rust_macro_invocation && !macro_leaf {
+            push_rust_macro_refusal(diagnostics, file, node.range.start_byte);
+        }
+        if macro_leaf {
+            macro_leaf_sites.insert((node.range.start_byte, node.range.end_byte));
+        }
         if let Some(cause) = execution_cause
             && !causes.contains(&cause)
         {
@@ -396,29 +620,118 @@ pub(super) fn source_call_site_expansions(
             push_cancelled_diagnostic(diagnostics);
             break;
         }
-        let (semantic_identity, lookup) =
-            if execution_cause == Some(DiagnosticExecutionCause::Budget) {
-                // Retain any partial dispatch arms without starting additional
-                // semantic or binding work after dispatch exhausted its budget.
-                (None, None)
+        // The dispatch's own callee-token answer, when the producer could
+        // vouch for it. It is taken here so every path disposes of the carrier
+        // exactly once; its receipt was published when the lookup ran.
+        let callee_binding = answer.callee_binding.take();
+        let (semantic_identity, lookup) = if execution_cause
+            == Some(DiagnosticExecutionCause::Budget)
+        {
+            // Retain any partial dispatch arms without starting additional
+            // semantic or binding work after dispatch exhausted its budget.
+            drop(callee_binding);
+            (None, None)
+        } else {
+            let semantic_identity = semantic.call_site_identity_at_source(file, range);
+            // static_call_proof consumes the callee-token lookup only for a
+            // non-macro site with a Proven arm, so no other site pays for it.
+            let lookup = if is_rust_macro_invocation
+                || !answer
+                    .arms
+                    .iter()
+                    .any(|arm| arm.proof == DispatchProof::Proven)
+            {
+                drop(callee_binding);
+                None
+            } else if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                // The request can be cancelled after dispatch answered but
+                // before this consumer asks. The cold lookup is handed the
+                // token and answers Cancelled, which withholds the proof; the
+                // completed dispatch answer must not turn that cancellation
+                // into a static proof. Report the same cancellation the
+                // dispatch-cancelled branch above reports, so a cancellation
+                // that arrives at the last site is not lost.
+                drop(callee_binding);
+                push_cancelled_diagnostic(diagnostics);
+                if !causes.contains(&DiagnosticExecutionCause::Cancelled) {
+                    causes.push(DiagnosticExecutionCause::Cancelled);
+                }
+                None
             } else {
-                let semantic_identity = semantic.call_site_identity_at_source(file, range);
-                let lookup = if is_rust_macro_invocation {
+                let reuse_disabled = callee_binding_reuse_disabled_for_test();
+                // A completed answer already in this capture (or its shared
+                // prefetch) is the old cheap hit. Take it before the carrier:
+                // the hit path needs no source check, and a successful carrier
+                // reuse would not populate the cache anyway.
+                let warm = !reuse_disabled
+                    && callee_binding.is_some()
+                    && shape.outcome.callee_range.is_some_and(|callee| {
+                        cache
+                            .bindings
+                            .read(&memo_attribution(analyzer), |bindings| {
+                                bindings.has_completed_call_target(file, callee)
+                            })
+                    });
+                let reuse = if reuse_disabled || warm {
+                    drop(callee_binding);
                     None
                 } else {
-                    cache
-                        .bindings
-                        .read_mut(&memo_attribution(analyzer), |bindings| {
-                            shape.outcome.callee_range.and_then(|callee| {
-                                bindings.resolved_call_target(analyzer, file, callee, cancellation)
-                            })
+                    shape.outcome.callee_range.and_then(|callee| {
+                        callee_binding.and_then(|binding| {
+                            binding.consume_for_static_proof(
+                                analyzer,
+                                file,
+                                callee,
+                                answer.call_site_count == 1,
+                                is_rust_macro_invocation,
+                            )
                         })
+                    })
                 };
-                (semantic_identity, lookup)
+                let cancelled_after_consume =
+                    cancellation.is_some_and(CancellationToken::is_cancelled);
+                if cancelled_after_consume {
+                    // Cancellation can also arrive while the carrier reads the
+                    // live source. The cold resolver can return Cancelled in
+                    // that window, so withhold the proof and report it rather
+                    // than starting the fallback lookup after cancellation.
+                    drop(reuse);
+                    push_cancelled_diagnostic(diagnostics);
+                    if !causes.contains(&DiagnosticExecutionCause::Cancelled) {
+                        causes.push(DiagnosticExecutionCause::Cancelled);
+                    }
+                    None
+                } else {
+                    match reuse {
+                        Some(outcome) => Some(outcome),
+                        None => cache
+                            .bindings
+                            .read_mut(&memo_attribution(analyzer), |bindings| {
+                                shape.outcome.callee_range.and_then(|callee| {
+                                    bindings.resolved_call_target(
+                                        analyzer,
+                                        file,
+                                        callee,
+                                        cancellation,
+                                    )
+                                })
+                            }),
+                    }
+                }
             };
+            (semantic_identity, lookup)
+        };
         let mut emit =
             |callee: Option<CodeUnit>, target: CallSiteTargetEvidence, proof: UsageProof| {
                 if filter.proof.is_some_and(|selected| selected != proof) {
+                    if let Some(unknown) = producer_unknown.as_deref_mut()
+                        && (proof == UsageProof::Unproven
+                            || target.is_unsettled()
+                            || target.boundary_kind.is_some()
+                            || target.reason.is_some())
+                    {
+                        *unknown = true;
+                    }
                     return;
                 }
                 if expansions.len() >= max_outputs {
@@ -476,6 +789,8 @@ pub(super) fn source_call_site_expansions(
                 );
                 value.6 = Some(target);
                 value.7 = closure;
+                value.8 = caller_revision;
+                value.9 = answer.arms.len() == 1;
                 expansions.push(pipeline_expansion(PipelineValue::CallSite(Box::new(value))));
             };
         if answer.arms.is_empty() {
@@ -503,15 +818,23 @@ pub(super) fn source_call_site_expansions(
             emit(
                 arm.target_unit.clone(),
                 CallSiteTargetEvidence {
-                    static_proof: (!is_rust_macro_invocation)
-                        .then(|| {
-                            super::call_reachability::static_call_proof(
-                                lookup.as_ref(),
-                                arm,
-                                shape.outcome.receiver_range.is_none(),
-                            )
-                        })
-                        .flatten(),
+                    // A qualifying standard macro is a proven external terminal
+                    // like any proven std call: its external body (allocator,
+                    // panic hook, formatting runtime) stays an
+                    // `ExternalBodyUnavailable` Provider gap per the #12410 rule.
+                    static_proof: if macro_leaf {
+                        Some(StaticCallProof::ExactExternalProcedure)
+                    } else {
+                        (!is_rust_macro_invocation)
+                            .then(|| {
+                                super::call_reachability::static_call_proof(
+                                    lookup.as_ref(),
+                                    arm,
+                                    shape.outcome.receiver_range.is_none(),
+                                )
+                            })
+                            .flatten()
+                    },
                     target_id: Some(arm.target_id.clone()),
                     target_fq_name: arm
                         .external_callee_identity
@@ -570,6 +893,7 @@ pub(super) fn call_site_expansions(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     cache_profile: &mut Option<QueryCacheProfile>,
     semantic: &mut Option<SemanticQueryContext<'_>>,
+    mut producer_unknown: Option<&mut bool>,
 ) -> (Vec<PipelineExpansion>, bool) {
     let incoming = matches!(step, QueryStep::CallSitesTo(_));
     if !incoming
@@ -587,6 +911,7 @@ pub(super) fn call_site_expansions(
             diagnostics,
             semantic,
             SourceCallInventoryMode::Legacy,
+            producer_unknown.as_deref_mut(),
         );
         return (expansions, completion.is_err());
     }
@@ -602,8 +927,19 @@ pub(super) fn call_site_expansions(
         diagnostics,
         cache_profile,
     );
+    if let Some(unknown) = producer_unknown.as_deref_mut() {
+        *unknown |= !call_relation_result_complete(&result, incoming);
+    }
     if filter.proof == Some(UsageProof::Proven) {
         mark_proven_call_ambiguity_incomplete(&result, diagnostics);
+        if let Some(unknown) = producer_unknown
+            && result
+                .sites
+                .iter()
+                .any(|site| site.proof == UsageProof::Unproven)
+        {
+            *unknown = true;
+        }
     }
     let mut sites = result
         .sites
@@ -613,6 +949,7 @@ pub(super) fn call_site_expansions(
     let truncated = result.truncated || result.cancelled || sites.len() > max_outputs;
     sites.truncate(max_outputs);
     let mut current_caller_file: Option<ProjectFile> = None;
+    let mut current_caller_revision = CallerRevision::Missing;
     let expansions = sites
         .into_iter()
         .map(|mut site| {
@@ -625,7 +962,11 @@ pub(super) fn call_site_expansions(
             {
                 semantic.release_unreferenced_artifacts();
             }
-            current_caller_file = Some(site.file.clone());
+            if current_caller_file.as_ref() != Some(&site.file) {
+                current_caller_revision =
+                    presentation::indexed_caller_revision(analyzer, &site.file);
+                current_caller_file = Some(site.file.clone());
+            }
             let semantic_identity = semantic
                 .as_mut()
                 .and_then(|semantic| semantic.call_site_identity_at_source(&site.file, site.range));
@@ -650,6 +991,7 @@ pub(super) fn call_site_expansions(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -659,7 +1001,7 @@ pub(super) fn call_site_expansions(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "csharp",
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "recursive Equals argument or receiver identity was incomplete for {}",
                         site.caller.fq_name()
                     ),
@@ -671,12 +1013,9 @@ pub(super) fn call_site_expansions(
                     cause_codes: Vec::new(),
                 }));
             }
-            pipeline_expansion(PipelineValue::CallSite(Box::new(CallSiteValue::new(
-                site,
-                binding,
-                semantic_identity,
-                identity_facts,
-            ))))
+            let mut value = CallSiteValue::new(site, binding, semantic_identity, identity_facts);
+            value.8 = current_caller_revision;
+            pipeline_expansion(PipelineValue::CallSite(Box::new(value)))
         })
         .collect();
     (expansions, truncated)
@@ -874,6 +1213,7 @@ pub(super) fn remaining_call_scan_limits(
     limits: CodeQueryExecutionLimits,
 ) -> CallRelationLimits {
     CallRelationLimits {
+        receiver_budget: limits.receiver_budget,
         max_files: limits.max_scanned_files.saturating_sub(
             budget
                 .scanned_files
@@ -898,6 +1238,7 @@ impl IncomingCallScanGrants {
         let user = remaining_call_scan_limits(budget, limits);
         Self {
             provider: CallRelationLimits {
+                receiver_budget: user.receiver_budget,
                 max_files: user.max_files.min(
                     limits
                         .max_call_scanned_files
@@ -952,9 +1293,12 @@ pub(super) fn push_call_scan_budget_diagnostic(
         CodeQueryDiagnosticCode::SemanticBudgetExhausted,
         Incompleteness::Operational(DiagnosticExecutionCause::Budget),
         "callers",
-        format!(
-            "callers expansion physical-scan allowance exhausted at {}",
-            file
+        brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+            brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE,
+            format_args!(
+                "callers expansion physical-scan allowance exhausted at {}",
+                file
+            ),
         ),
         Vec::new(),
     ));
@@ -1243,7 +1587,8 @@ pub(super) fn unadmitted_call_relation(
                 && result.diagnostics.iter().all(|d| {
                     matches!(
                         d.code,
-                        CallRelationDiagnosticCode::InactiveCfgTarget
+                        CallRelationDiagnosticCode::SourceAdmissionRefused
+                            | CallRelationDiagnosticCode::InactiveCfgTarget
                             | CallRelationDiagnosticCode::InactiveCfgSite
                             | CallRelationDiagnosticCode::TargetsAmbiguous
                             | CallRelationDiagnosticCode::ExternalBoundary
@@ -1253,6 +1598,7 @@ pub(super) fn unadmitted_call_relation(
                 && result.proof_authority == UsageProofAuthority::Native
                 && result.caller_inventory != CallerInventoryCoverage::Complete
                 && !only_inactive_cfg_target
+                && !result.inventory_incomplete_only_by_source_refusals
                 && !result.truncated
                 && !result.cancelled
             {
@@ -1261,6 +1607,7 @@ pub(super) fn unadmitted_call_relation(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -1270,7 +1617,7 @@ pub(super) fn unadmitted_call_relation(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language,
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "native incoming caller inventory is {:?} for {}",
                         result.caller_inventory,
                         unit.fq_name()
@@ -1287,6 +1634,9 @@ pub(super) fn unadmitted_call_relation(
                 result
                     .diagnostics
                     .iter()
+                    .filter(|diagnostic| {
+                        diagnostic.code != CallRelationDiagnosticCode::SourceAdmissionRefused
+                    })
                     .cloned()
                     .map(|diagnostic| map_call_relation_diagnostic(language, diagnostic)),
             );
@@ -1321,11 +1671,18 @@ pub(super) fn mark_proven_call_ambiguity_incomplete(
                     .map(|source| &source.facts)
                     == Some(&source.facts)
         }) {
+            if diagnostic.impact != CodeQueryDiagnosticImpact::Incomplete {
+                GapCapture::report_unknown();
+            }
             diagnostic.impact = CodeQueryDiagnosticImpact::Incomplete;
         }
     }
 }
 
+/// Evidence-level completeness: a selected source refusal leaves the relation
+/// uncertified here even though the refusal planner, not this wrapper, reports
+/// the refusal's query-level gap, because rows and retained evidence carry no
+/// planner gap of their own.
 pub(super) fn call_relation_result_complete(result: &CallRelationResult, incoming: bool) -> bool {
     (!incoming
         || result.proof_authority != UsageProofAuthority::Native
@@ -1342,6 +1699,10 @@ pub(super) fn map_call_relation_diagnostic_code(
     code: CallRelationDiagnosticCode,
 ) -> (CodeQueryDiagnosticCode, CodeQueryDiagnosticImpact) {
     match code {
+        CallRelationDiagnosticCode::SourceAdmissionRefused => (
+            CodeQueryDiagnosticCode::SemanticResultsOmitted,
+            CodeQueryDiagnosticImpact::Incomplete,
+        ),
         CallRelationDiagnosticCode::BudgetExhausted
         | CallRelationDiagnosticCode::ScanGrantRefused(_) => (
             CodeQueryDiagnosticCode::CallRelationBudgetExhausted,
@@ -1395,6 +1756,10 @@ pub(super) fn map_call_relation_diagnostic(
     let default_incompleteness = match diagnostic.code {
         CallRelationDiagnosticCode::InactiveCfgTarget
         | CallRelationDiagnosticCode::InactiveCfgSite => Incompleteness::Content,
+        CallRelationDiagnosticCode::AnalysisFailed if matches!(diagnostic.facts.payload,
+            CallRelationDiagnosticPayload::RustInventoryIncomplete {
+                reason: crate::analyzer::usages::call_relations::CallRelationInventoryReason::RustUnownedReverseCaller, ..
+            }) => Incompleteness::Content,
         CallRelationDiagnosticCode::BudgetExhausted
         | CallRelationDiagnosticCode::CandidateLimit
         | CallRelationDiagnosticCode::ScanGrantRefused(_) => {
@@ -1453,6 +1818,7 @@ pub(super) fn map_call_relation_diagnostic(
         ambiguity_sites,
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: Some(Box::new(diagnostic)),
         uses_omissions: Vec::new(),
         incompleteness,
@@ -1650,6 +2016,7 @@ pub(super) fn report_unclassified_reference_kinds(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -1689,6 +2056,7 @@ fn report_undecided_enclosing_patterns(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -1716,7 +2084,15 @@ pub(super) fn reference_hit_matches(
     hit: &ReferenceHit,
     filter: &ReferenceTraversalFilter,
     unclassified: &mut Vec<String>,
+    producer_unknown: Option<&mut bool>,
 ) -> bool {
+    if let Some(unknown) = producer_unknown
+        && filter.proof == Some(UsageProof::Proven)
+        && hit.proof == UsageProof::Unproven
+        && hit.usage_kind.included_in(filter.surface)
+    {
+        *unknown = true;
+    }
     hit.usage_kind.included_in(filter.surface)
         && filter.proof.is_none_or(|proof| proof == hit.proof)
         && classified_reference_kind_matches(
@@ -1777,10 +2153,11 @@ pub(super) struct EnclosingPatternEvaluator<'a> {
 }
 
 struct EnclosingFile<'a> {
+    provider: &'a dyn StructuralFactProvider,
     facts: Arc<FileFacts>,
     declarations: HashMap<Range, Vec<u32>>,
     signature: Option<FileCallableSignatureOracle<'a>>,
-    local_value: Option<super::python_variables::PythonLocalValueOracle>,
+    local_value: Option<Arc<super::local_value::FileLocalValueOracle>>,
     recorded_argument_modes:
         &'static [brokk_bifrost_core::analyzer::structural::facts::ArgumentMode],
 }
@@ -1865,24 +2242,55 @@ impl<'a> EnclosingPatternEvaluator<'a> {
                     .find(|provider| provider.structural_language() == language)?;
                 analyzer.record_read(provider.structural_file_read_key(owner.source())?);
                 let facts = provider.structural_facts(owner.source())?;
-                let declarations = declaration_facts_by_range(&facts);
-                let signature = pattern
-                    .constrains_callable_signature()
-                    .then(|| FileCallableSignatureOracle::for_file(analyzer, owner.source()));
-                let local_value = (pattern.constrains_local_value()
-                    && language == Language::Python)
+                let mut oracle_refusal = None;
+                let local_value = pattern
+                    .constrains_local_value()
                     .then(|| {
-                        super::python_variables::file_local_value_oracle(
+                        super::local_value::file_local_value_oracle(
                             analyzer,
                             environment_cache,
                             owner.source(),
                             &facts,
+                            language,
                             false,
-                            diagnostics,
+                            super::local_value::OracleWork {
+                                diagnostics,
+                                admit: &mut |work, source_bytes| {
+                                    // This relation parses the owner's source independently of
+                                    // seed extraction, like receiver analysis.
+                                    let projected = super::local_value::project_work(
+                                        *budget,
+                                        work,
+                                        source_bytes,
+                                    );
+                                    if !super::local_value::work_fits(&projected, limits) {
+                                        oracle_refusal = Some(projected);
+                                        return false;
+                                    }
+                                    budget.fact_nodes = projected.fact_nodes;
+                                    budget.scanned_source_bytes = projected.scanned_source_bytes;
+                                    true
+                                },
+                            },
                         )
                     })
                     .flatten();
+                if let Some(refused) = oracle_refusal {
+                    push_budget_diagnostic(
+                        diagnostics,
+                        &refused,
+                        limits,
+                        Some(budget),
+                        "php_local_value",
+                    );
+                    return None;
+                }
+                let declarations = declaration_facts_by_range(&facts);
+                let signature = pattern
+                    .constrains_callable_signature()
+                    .then(|| FileCallableSignatureOracle::for_file(analyzer, owner.source()));
                 Some(EnclosingFile {
+                    provider,
                     facts,
                     declarations,
                     signature,
@@ -1900,6 +2308,7 @@ impl<'a> EnclosingPatternEvaluator<'a> {
             return None;
         };
         let incomplete = super::super::matcher::CallableSignatureIncomplete::default();
+        incomplete.set_provider(file.provider);
         let previous_work = budget.fact_nodes.saturating_add(budget.examined_references);
         let mut examined = u64::try_from(previous_work).unwrap_or(u64::MAX);
         let mut budget_stopped = false;
@@ -1926,7 +2335,7 @@ impl<'a> EnclosingPatternEvaluator<'a> {
                     selection_applications: None,
                     local_value_oracle: file
                         .local_value
-                        .as_ref()
+                        .as_deref()
                         .map(|oracle| oracle as &dyn super::super::matcher::LocalValueOracle),
                     incomplete: &incomplete,
                     recorded_argument_modes: file.recorded_argument_modes,
@@ -2014,6 +2423,7 @@ pub(super) fn outbound_reference_expansions(
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     cache_profile: &mut Option<QueryCacheProfile>,
+    mut producer_unknown: Option<&mut bool>,
 ) -> (Vec<PipelineExpansion>, bool) {
     let outbound = &mut cache.outbound;
     outbound.read_mut(&memo_attribution(analyzer), |outbound| {
@@ -2028,6 +2438,7 @@ pub(super) fn outbound_reference_expansions(
             profile.outbound_reference.record_miss();
         }
         let mut scan_diagnostics = Vec::new();
+        let capture = GapSiteCapture::enter();
         let (hits, exhausted) = scan_outbound_reference_hits(
             analyzer,
             source_file,
@@ -2037,14 +2448,17 @@ pub(super) fn outbound_reference_expansions(
             cancellation,
             &mut scan_diagnostics,
         );
-        let scan = CachedReferenceScan { hits, diagnostics: scan_diagnostics, exhausted };
+        let scan = CachedReferenceScan { hits, diagnostics: scan_diagnostics, gap_sites: Arc::new(capture.finish()), exhausted };
         if let Some(profile) = cache_profile {
             profile.outbound_reference.record_build(Some(scan.complete()));
         }
         outbound.entry(source_file.clone()).or_insert(scan)
     };
     if cache.reporting.outbound.insert(source_file.clone()) {
-        scan.replay_diagnostics(diagnostics);
+        scan.replay_diagnostics(GapSiteMemoKey::ReferenceOutbound(source_file.clone()), diagnostics);
+    }
+    if let Some(unknown) = producer_unknown.as_deref_mut() {
+        *unknown |= !scan.complete();
     }
     let mut exhausted = scan.exhausted;
     let mut sites = Vec::new();
@@ -2052,7 +2466,7 @@ pub(super) fn outbound_reference_expansions(
     let mut omitted = 0usize;
     for hit in scan.hits.iter()
         .filter(|hit| hit.enclosing_unit == declaration.unit)
-        .filter(|hit| reference_hit_matches(hit, filter, &mut unclassified))
+        .filter(|hit| reference_hit_matches(hit, filter, &mut unclassified, producer_unknown.as_deref_mut()))
     {
         let Some(target) = indexed.get(analyzer, &hit.resolved) else {
             omitted = omitted.saturating_add(1);
@@ -2081,6 +2495,7 @@ pub(super) fn outbound_reference_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
             uses_omissions: vec![UsesOmissionSite { range: None, evidence: UsesOmissionEvidence::TargetRangeUnavailable }],
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -2091,7 +2506,7 @@ pub(super) fn outbound_reference_expansions(
             branch: Vec::new(),
             language: crate::analyzer::common::language_for_file(declaration.unit.source())
                 .config_label(),
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "uses omitted {omitted} retained reference candidate{} from {} because the resolved target had no exact indexed range",
                 if omitted == 1 { "" } else { "s" },
                 declaration.unit.fq_name()
@@ -2235,7 +2650,7 @@ fn expand_hierarchy_in_query(
                 CodeQueryDiagnosticCode::HierarchyIncomplete,
                 brokk_bifrost_rql::Incompleteness::Content,
                 crate::analyzer::common::language_for_file(work.unit.source()).config_label(),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "hierarchy of {} is incomplete: {}",
                     work.unit.fq_name(),
                     reason.description()
@@ -2244,6 +2659,7 @@ fn expand_hierarchy_in_query(
             );
             diagnostic.source =
                 declaration_source_span(analyzer, reason.declared_by().unwrap_or(&work.unit));
+            diagnostic.record_source_gap_site();
             diagnostics.push(diagnostic);
         }
         for group in &answer.ambiguous {
@@ -2251,13 +2667,14 @@ fn expand_hierarchy_in_query(
                 CodeQueryDiagnosticCode::HierarchyIncomplete,
                 brokk_bifrost_rql::Incompleteness::Content,
                 crate::analyzer::common::language_for_file(work.unit.source()).config_label(),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "hierarchy of {} has an ambiguous boundary",
                     work.unit.fq_name()
                 ),
                 Vec::new(),
             );
             diagnostic.source = declaration_source_span(analyzer, &work.unit);
+            diagnostic.record_source_gap_site();
             diagnostic.related.extend(group.iter().filter_map(|unit| {
                 Some(CodeQueryRelatedSource {
                     source: declaration_source_span(analyzer, unit)?,
@@ -2467,7 +2884,7 @@ pub(super) fn append_semantic_omission_diagnostics(
             CodeQueryDiagnosticCode::SemanticResultsOmitted,
             brokk_bifrost_rql::Incompleteness::Content,
             language.config_label(),
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "{} omitted {count} input{} because {reason}",
                 step.label(),
                 if count == 1 { "" } else { "s" }
@@ -2477,10 +2894,48 @@ pub(super) fn append_semantic_omission_diagnostics(
     }
 }
 
+/// Report an input withheld because `enclosing_declaration_value` gave no
+/// owner. `incompleteness` is the cause that lookup returned: Content for
+/// a certified tie, Operational(Provider) for a declaration without an
+/// indexed range.
+pub(super) fn report_unproven_enclosing_owner(
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    sink: &mut guarded_paths::DiagnosticSink,
+    language: Language,
+    step: &str,
+    incompleteness: Incompleteness,
+) {
+    let reason = if incompleteness == Incompleteness::Content {
+        "its enclosing declaration is not proven unique"
+    } else {
+        "a declaration in its file had no exact indexed range"
+    };
+    guarded_paths::push_once(
+        diagnostics,
+        sink,
+        incomplete_diagnostic(
+            CodeQueryDiagnosticCode::SemanticResultsOmitted,
+            incompleteness,
+            language.config_label(),
+            brokk_bifrost_core::bounded_prose!("{step} omitted input because {reason}"),
+            Vec::new(),
+        ),
+    );
+}
+
 #[derive(Default)]
 pub(super) struct EnclosingDeclarationIndex {
     pub(super) exact: Vec<DeclarationValue>,
     pub(super) projection_omitted: bool,
+    completeness_gap: Option<(&'static str, Incompleteness)>,
+    omission_reported: bool,
+    ambiguities_reported: HashSet<Vec<usize>>,
+}
+
+enum EnclosingDeclaration {
+    None,
+    Unique(usize),
+    Tied(Vec<usize>),
 }
 
 impl EnclosingDeclarationIndex {
@@ -2517,52 +2972,167 @@ impl EnclosingDeclarationIndex {
                 .then_with(|| left.range.start_byte.cmp(&right.range.start_byte))
                 .then_with(|| left.range.end_byte.cmp(&right.range.end_byte))
         });
+        // Equal values (same unit and range) share every sort key, so they
+        // are adjacent here; one pass leaves each declaration once and keeps
+        // lookups linear in the equal-width band.
+        self.exact.dedup();
     }
 
-    pub(super) fn enclosing(&self, seed_range: Range) -> Option<DeclarationValue> {
-        self.enclosing_for_name(seed_range, None)
-    }
-
-    pub(super) fn enclosing_for_name(
-        &self,
-        seed_range: Range,
-        preferred_name: Option<&str>,
-    ) -> Option<DeclarationValue> {
-        let mut enclosing = self.exact.iter().filter(|declaration| {
-            declaration.range.start_byte <= seed_range.start_byte
-                && declaration.range.end_byte >= seed_range.end_byte
-        });
-        let first = enclosing.next()?;
-        let Some(preferred_name) = preferred_name else {
-            return Some(first.clone());
-        };
-        if first.unit.identifier() == preferred_name {
-            return Some(first.clone());
-        }
-        let smallest_span = first.range.end_byte.saturating_sub(first.range.start_byte);
-        for candidate in enclosing {
-            let candidate_span = candidate
+    // The index is sorted by span and deduplicated. Scan the whole
+    // minimum-width band, including overlapping equal-width ranges.
+    fn enclosing_candidates(&self, range: Range, exact: bool) -> Vec<usize> {
+        let mut candidates = Vec::new();
+        let mut width = None;
+        for (position, declaration) in self.exact.iter().enumerate() {
+            let span = declaration
                 .range
                 .end_byte
-                .saturating_sub(candidate.range.start_byte);
-            if candidate_span > smallest_span {
+                .saturating_sub(declaration.range.start_byte);
+            if width.is_some_and(|smallest| span > smallest) {
                 break;
             }
-            if candidate.range == first.range && candidate.unit.identifier() == preferred_name {
-                return Some(candidate.clone());
+            let matches = if exact {
+                declaration.range.start_byte == range.start_byte
+                    && declaration.range.end_byte == range.end_byte
+            } else {
+                declaration.range.start_byte <= range.start_byte
+                    && declaration.range.end_byte >= range.end_byte
+            };
+            if matches {
+                width = Some(span);
+                candidates.push(position);
             }
         }
-        Some(first.clone())
+        candidates
     }
 
-    pub(super) fn exact(&self, seed_range: Range) -> Option<DeclarationValue> {
-        self.exact
+    fn resolve_enclosing(&self, seed: Option<&SeedMatch>, range: Range) -> EnclosingDeclaration {
+        let decorator_range = seed
+            .and_then(decorator_owner_range)
+            .filter(|owner| !self.exact_candidates(*owner).is_empty());
+        let mut candidates =
+            self.enclosing_candidates(decorator_range.unwrap_or(range), decorator_range.is_some());
+        if candidates.len() > 1
+            && let Some(seed) = seed
+            && let Some(name) = projected_binding_name(seed, self)
+        {
+            let matching: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|position| self.exact[*position].unit.identifier() == name)
+                .collect();
+            if !matching.is_empty() {
+                candidates = matching;
+            }
+        }
+        if candidates.len() > 1 {
+            let is_ancestor = |parent: usize, child: usize| {
+                let parent = &self.exact[parent];
+                let child = &self.exact[child];
+                if parent.range != child.range || !parent.unit.at_same_rust_placement(&child.unit) {
+                    return false;
+                }
+                let mut name = child.unit.fq().parent();
+                while let Some(current) = name {
+                    if current == *parent.unit.fq() {
+                        return true;
+                    }
+                    name = current.parent();
+                }
+                false
+            };
+            if let Some(seed) = seed
+                && decorator_range.is_none()
+            {
+                let fact = seed.facts.node(seed.fact_match.node);
+                let matching: Vec<_> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|position| {
+                        let declaration = &self.exact[*position];
+                        fact.range == declaration.range
+                            && ((fact.kind == NormalizedKind::Module
+                                && declaration.unit.is_module())
+                                || (fact.kind == NormalizedKind::Class
+                                    && declaration.unit.is_class())
+                                || (fact.satisfies_kind(NormalizedKind::Callable)
+                                    && declaration.unit.is_callable()))
+                    })
+                    .collect();
+                if let [selected] = matching.as_slice()
+                    && candidates
+                        .iter()
+                        .all(|other| *other == *selected || is_ancestor(*selected, *other))
+                {
+                    return EnclosingDeclaration::Unique(*selected);
+                }
+            }
+            candidates = candidates
+                .iter()
+                .copied()
+                .filter(|parent| !candidates.iter().any(|child| is_ancestor(*parent, *child)))
+                .collect();
+        }
+        match candidates.as_slice() {
+            [] => EnclosingDeclaration::None,
+            [position] => EnclosingDeclaration::Unique(*position),
+            _ => EnclosingDeclaration::Tied(candidates),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn enclosing(&self, range: Range) -> Option<DeclarationValue> {
+        match self.resolve_enclosing(None, range) {
+            EnclosingDeclaration::Unique(position) => Some(self.exact[position].clone()),
+            _ => None,
+        }
+    }
+
+    /// Every distinct indexed declaration whose byte range is exactly
+    /// `range`. Several declarations can share one range: C++ comma
+    /// declarators, Scala `val a, b = ...`, or one Rust file mounted as two
+    /// modules, whose placed units share the physical range. The caller
+    /// decides what a tie means; none may take an arbitrary one (#17266).
+    ///
+    /// Equal-range declarations need not be adjacent in the sorted index
+    /// (another range of the same width can sort between them), so this
+    /// filters the whole equal-width band.
+    pub(super) fn exact_candidates(&self, range: Range) -> Vec<&DeclarationValue> {
+        let width = range.end_byte.saturating_sub(range.start_byte);
+        let span = |declaration: &DeclarationValue| {
+            declaration
+                .range
+                .end_byte
+                .saturating_sub(declaration.range.start_byte)
+        };
+        let mut candidates: Vec<&DeclarationValue> = Vec::new();
+        for declaration in self
+            .exact
             .iter()
-            .find(|declaration| {
-                declaration.range.start_byte == seed_range.start_byte
-                    && declaration.range.end_byte == seed_range.end_byte
-            })
-            .cloned()
+            .skip_while(|declaration| span(declaration) < width)
+            .take_while(|declaration| span(declaration) == width)
+        {
+            if declaration.range.start_byte == range.start_byte
+                && declaration.range.end_byte == range.end_byte
+            {
+                candidates.push(declaration);
+            }
+        }
+        candidates
+    }
+
+    /// The one callable declaration at exactly `range`, or `None` when there
+    /// is none or several share the range. A same-range non-callable (a
+    /// class or module) cannot be a callable fact's declaration.
+    fn unique_exact_callable(&self, range: Range) -> Option<&DeclarationValue> {
+        let mut callables = self
+            .exact_candidates(range)
+            .into_iter()
+            .filter(|declaration| declaration.unit.is_callable());
+        match (callables.next(), callables.next()) {
+            (Some(declaration), None) => Some(declaration),
+            _ => None,
+        }
     }
 }
 
@@ -2624,16 +3194,22 @@ pub(super) fn selection_applications_for_file(
     if let Some(probe) = candidate_probe {
         probe.record(members.len());
     }
-    bindings.prefetch_call_targets_in_file(
-        analyzer,
-        file,
-        members.iter().map(|(_, member)| *member),
-        cancellation,
-    );
+    let mut selected = members
+        .iter()
+        .map(|(_, member)| *member)
+        .collect::<Vec<_>>();
+    selected.sort();
+    selected.dedup();
+    bindings.prefetch_call_targets_in_file(analyzer, file, selected.iter().copied(), cancellation);
+    let batch = bindings.selected_call_batch(file, &selected);
     for (id, member) in members {
         applications.insert(
             id,
-            resolved_selection_application(analyzer, file, member, bindings, cancellation),
+            bindings
+                .resolved_selected_call_target(analyzer, file, member, batch.as_ref(), cancellation)
+                .map_or(SelectionApplication::Undecided, |target| {
+                    selection_application_of(&target)
+                }),
         );
     }
     applications
@@ -2710,7 +3286,7 @@ fn selection_application_of(
     let outcome = &target.outcome;
     // An exact external call proof selects one callable member by itself; the
     // navigation status beside it describes the external boundary it crosses.
-    if target.exact_external_call.is_some() {
+    if target.exact_external_call.is_some() || target.selection_callable {
         return SelectionApplication::Call;
     }
     if outcome.status != DefinitionLookupStatus::Resolved {
@@ -2860,8 +3436,44 @@ impl CallableSignatureOracle for FileCallableSignatureOracle<'_> {
     }
 
     fn lookup(&self, range: Range) -> Option<CallableSignatureFacts> {
-        let declaration = self.index.exact(range)?;
-        let entries = self.analyzer.signature_metadata(&declaration.unit);
+        // The matcher asks only about a Callable fact, so a callable
+        // declaration at the range excludes same-range non-callables. When
+        // several declarations remain (two Rust mounts, C++ `int f(int),
+        // g(char);`), keep each recorded fact only where every one agrees. A
+        // disagreement leaves that fact unrecorded, so only a constraint on
+        // it is unanswered (#17266).
+        let candidates = self.index.exact_candidates(range);
+        let callables = candidates
+            .iter()
+            .copied()
+            .filter(|declaration| declaration.unit.is_callable())
+            .collect::<Vec<_>>();
+        let candidates = if callables.is_empty() {
+            candidates
+        } else {
+            callables
+        };
+        let mut candidates = candidates.into_iter();
+        let mut agreed = self.signature_facts(&candidates.next()?.unit);
+        for declaration in candidates {
+            let facts = self.signature_facts(&declaration.unit);
+            if (facts.modifiers_recorded, facts.visibility)
+                != (agreed.modifiers_recorded, agreed.visibility)
+            {
+                agreed.modifiers_recorded = false;
+                agreed.visibility = None;
+            }
+            if facts.parameter_types != agreed.parameter_types {
+                agreed.parameter_types = None;
+            }
+        }
+        Some(agreed)
+    }
+}
+
+impl FileCallableSignatureOracle<'_> {
+    fn signature_facts(&self, unit: &CodeUnit) -> CallableSignatureFacts {
+        let entries = self.analyzer.signature_metadata(unit);
         // The metadata lookup keys on the whole CodeUnit, including its
         // signature, so overloads with distinct signatures have separate
         // entries. It still returns a list. Read every callable fact from one
@@ -2870,17 +3482,17 @@ impl CallableSignatureOracle for FileCallableSignatureOracle<'_> {
         let Some(recorded) = entries.iter().find(|entry| {
             entry.callable_modifiers_recorded() || entry.callable_parameter_types().is_some()
         }) else {
-            return Some(CallableSignatureFacts {
+            return CallableSignatureFacts {
                 modifiers_recorded: false,
                 visibility: None,
                 parameter_types: None,
-            });
+            };
         };
-        Some(CallableSignatureFacts {
+        CallableSignatureFacts {
             modifiers_recorded: recorded.callable_modifiers_recorded(),
             visibility: recorded.callable_declared_visibility(),
             parameter_types: recorded.callable_parameter_types().map(<[String]>::to_vec),
-        })
+        }
     }
 }
 
@@ -2895,9 +3507,7 @@ impl CallableSignatureOracle for FileCallableSignatureOracle<'_> {
 /// cases: the impl item's `type` field, and the qualified declarator's scope.
 /// An owner name is then not a sound source anchor for the member's file
 /// either, because an alias can spell the owner.
-pub(super) fn declaration_owner_may_be_non_lexical(language: Language) -> bool {
-    matches!(language, Language::Rust | Language::Cpp)
-}
+pub(super) use brokk_bifrost_rql_api::structural::search::declaration_owner_may_be_non_lexical;
 
 /// The declaration owner of a member whose owner is not always a lexical
 /// structural ancestor (see [`declaration_owner_may_be_non_lexical`]).
@@ -2916,6 +3526,48 @@ impl<'a> NonLexicalDeclarationOwnerOracle<'a> {
             declarations: EnclosingDeclarationIndex::for_file(analyzer, file),
         }
     }
+
+    fn non_lexical_owner(&self, member: &CodeUnit) -> Option<CodeUnit> {
+        self.analyzer
+            .parent_of(member)
+            .filter(CodeUnit::is_class)
+            .filter(|owner| {
+                declaration_owner_may_be_non_lexical(crate::analyzer::common::language_for_file(
+                    owner.source(),
+                ))
+            })
+    }
+
+    /// The one non-lexical owner of the declaration at exactly `range`:
+    /// `Ok(None)` when no declaration there has one, `Err(())` when several
+    /// declarations share the range and their owners are not proven to be
+    /// one declaration (#17266).
+    fn owner_at(&self, range: Range) -> Result<Option<CodeUnit>, ()> {
+        let members = self.declarations.exact_candidates(range);
+        let owners = members
+            .iter()
+            .map(|member| self.non_lexical_owner(&member.unit))
+            .collect::<Vec<_>>();
+        let Some(first) = owners.first() else {
+            return Ok(None);
+        };
+        if owners.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        // Two placements of one physical member can have different owners
+        // that `parent_of` resolves by rendered name to one first definition,
+        // so equal answers do not prove one owner there. A member without an
+        // owner is no evidence for another candidate's owner either.
+        let placements_tie = members.iter().enumerate().any(|(index, member)| {
+            members[index + 1..]
+                .iter()
+                .any(|other| member.unit.physical_unit() == other.unit.physical_unit())
+        });
+        if placements_tie || owners.iter().any(|owner| owner != first) {
+            return Err(());
+        }
+        Ok(first.clone())
+    }
 }
 
 impl DeclarationOwnerOracle for NonLexicalDeclarationOwnerOracle<'_> {
@@ -2928,21 +3580,11 @@ impl DeclarationOwnerOracle for NonLexicalDeclarationOwnerOracle<'_> {
         incomplete: &super::super::matcher::CallableSignatureIncomplete,
         cancellation: Option<&CancellationToken>,
         max_examined_facts: u64,
-    ) -> bool {
-        let Some(member) = self.declarations.exact(declaration) else {
-            return false;
-        };
-        let Some(owner) = self
-            .analyzer
-            .parent_of(&member.unit)
-            .filter(CodeUnit::is_class)
-        else {
-            return false;
+    ) -> Option<bool> {
+        let Some(owner) = self.owner_at(declaration).ok()? else {
+            return Some(false);
         };
         let language = crate::analyzer::common::language_for_file(owner.source());
-        if !declaration_owner_may_be_non_lexical(language) {
-            return false;
-        }
         let Some((facts, recorded_argument_modes)) = self
             .analyzer
             .structural_fact_providers()
@@ -2955,7 +3597,7 @@ impl DeclarationOwnerOracle for NonLexicalDeclarationOwnerOracle<'_> {
                     .map(|facts| (facts, modes))
             })
         else {
-            return false;
+            return Some(false);
         };
         let signature_oracle = pattern
             .constrains_callable_signature()
@@ -2963,6 +3605,7 @@ impl DeclarationOwnerOracle for NonLexicalDeclarationOwnerOracle<'_> {
         let signature_oracle = signature_oracle
             .as_ref()
             .map(|oracle| oracle as &dyn CallableSignatureOracle);
+        let _owner_gap_file = incomplete.gap_site_file(owner.source());
         let owner_ranges = self.analyzer.ranges_of(&owner);
         for node in exact_declaration_fact_nodes(&facts, &owner_ranges) {
             if super::super::matcher::match_owner_pattern(
@@ -2981,15 +3624,20 @@ impl DeclarationOwnerOracle for NonLexicalDeclarationOwnerOracle<'_> {
                     recorded_argument_modes,
                 },
             ) {
-                return true;
+                return Some(true);
             }
         }
-        false
+        Some(false)
     }
 }
 
 pub(super) fn seed_range(seed: &SeedMatch) -> Range {
-    let fact = seed.facts.node(seed.fact_match.node);
+    seed_node_range(seed, seed.fact_match.node)
+}
+
+/// The byte and line range of fact node `node` in `seed`'s file.
+pub(super) fn seed_node_range(seed: &SeedMatch, node: u32) -> Range {
+    let fact = seed.facts.node(node);
     let span = fact.span();
     Range {
         start_byte: span.start_byte,
@@ -3004,14 +3652,9 @@ fn declaration_index_for_file<'a>(
     file: &ProjectFile,
     declarations_by_file: &'a mut HashMap<ProjectFile, EnclosingDeclarationIndex>,
 ) -> &'a EnclosingDeclarationIndex {
-    declarations_by_file.entry(file.clone()).or_insert_with(|| {
-        let mut declarations = EnclosingDeclarationIndex::default();
-        for unit in analyzer.get_declarations(file) {
-            declarations.retain(unit.clone(), analyzer.ranges_of(&unit));
-        }
-        declarations.sort();
-        declarations
-    })
+    declarations_by_file
+        .entry(file.clone())
+        .or_insert_with(|| EnclosingDeclarationIndex::for_file(analyzer, file))
 }
 
 pub(super) fn declaration_index_for_seed<'a>(
@@ -3022,54 +3665,383 @@ pub(super) fn declaration_index_for_seed<'a>(
     declaration_index_for_file(analyzer, &seed.file, declarations_by_file)
 }
 
-pub(super) fn enclosing_declaration_for_range(
+/// The file and source range of a located row: any row kind in
+/// `ENCLOSING_DECL_INPUT_KINDS`. `None` for other row kinds.
+///
+/// A function, not one match arm per row kind inside the step executor, for
+/// the stack-frame reason `file_of_pipeline_value` documents (#11691).
+pub(super) fn located_range_of_pipeline_value(
+    value: &PipelineValue,
+) -> Option<(&ProjectFile, Range)> {
+    match value {
+        PipelineValue::StructuralMatch(seed) => {
+            Some((&seed.file, seed.fact_match.effective_range(&seed.facts)))
+        }
+        PipelineValue::ReceiverAnalysis(value)
+        | PipelineValue::MemberTargetAnalysis(value)
+        | PipelineValue::ReceiverOutcome(value) => {
+            Some((&value.report.site.file, value.report.site.range))
+        }
+        PipelineValue::ReceiverEvidence(value) => Some((
+            &value.receiver.report.site.file,
+            value.receiver.report.site.range,
+        )),
+        PipelineValue::CallShape(value) => {
+            Some((&value.report.outcome.file, value.report.outcome.range))
+        }
+        PipelineValue::DispatchOutcome(value) => Some((&value.file, value.range)),
+        PipelineValue::CallableApplicability(value) => {
+            Some((&value.occurrence.file, value.occurrence.range))
+        }
+        PipelineValue::OverloadSelection(value) => {
+            Some((&value.occurrence.file, value.occurrence.range))
+        }
+        PipelineValue::MemberSelection(value) => {
+            Some((&value.occurrence.file, value.occurrence.range))
+        }
+        PipelineValue::JsxAttributeValue(value) => Some((
+            &value.seed.file,
+            seed_node_range(&value.seed, value.value_node),
+        )),
+        PipelineValue::PointsToCandidate(value) => Some((&value.file, value.range)),
+        PipelineValue::AssignmentRelation(value) => Some((&value.file, value.range)),
+        PipelineValue::CallResultContract(value) => Some((&value.file, value.range)),
+        PipelineValue::CallResultObligation(value) => Some((&value.file, value.range)),
+        PipelineValue::Binding(value) => Some((&value.file, value.row().range)),
+        PipelineValue::QualifiedPath(value) => Some((&value.file, value.row().range)),
+        PipelineValue::PathSegment(value) => Some((&value.file, value.row().range)),
+        PipelineValue::BranchRelation(value) => Some((&value.file, value.anchor)),
+        PipelineValue::Directive(value) => Some((&value.file, value.anchor)),
+        PipelineValue::CppExpression(value) => Some((&value.file, value.anchor)),
+        PipelineValue::LoopRelation(value) => Some((&value.file, value.anchor)),
+        PipelineValue::FailureHandlerState(value) => Some((&value.file, value.anchor)),
+        PipelineValue::StatementReachability(value) => Some((&value.file, value.anchor)),
+        PipelineValue::PendingCleanupFlow(value) => Some((&value.file, value.anchor)),
+        PipelineValue::PythonRuleFact(value) => Some((&value.file, value.anchor)),
+        PipelineValue::DispatchTarget(target) => Some((target.file(), target.site.range)),
+        PipelineValue::ReferenceSite(site) => Some((&site.file, site.range)),
+        PipelineValue::CallSite(site) => Some((&site.0.file, site.0.range)),
+        PipelineValue::ExpressionSite(site) => Some((&site.call_site.0.file, site.range)),
+        PipelineValue::FieldWriteValue(value) => Some((
+            &value.seed.file,
+            seed_node_range(&value.seed, value.rhs_node),
+        )),
+        PipelineValue::FieldWrite(value) => Some((&value.file, value.range)),
+        PipelineValue::FieldRead(value) => Some((&value.file, value.range)),
+        PipelineValue::RuntimeKeyedReadValue(value) => Some((&value.file, value.range)),
+        PipelineValue::Occurrence(value) => Some((value.file(), value.row.range)),
+        PipelineValue::LiteralOccurrence(value) => Some((&value.file, value.source_range)),
+        PipelineValue::DecoratedParameter(value) => Some((&value.file, value.range)),
+        _ => None,
+    }
+}
+
+/// Why a located row's enclosing declaration is unknown rather than proven,
+/// or `None` when the file's declaration facts are complete.
+///
+/// The typed declaration inventory has already established availability.
+/// A found declaration does not certify the smallest one
+/// either: a partial parse can drop an inner declaration while an outer one
+/// still encloses the row, and an index that dropped a declaration for lack
+/// of a range has the same hole. So each condition makes the answer unknown
+/// whether or not a declaration was found: the index dropped a declaration or
+/// the file's parse ended in an unclosed construct.
+pub(super) fn enclosing_declaration_gap(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
-    range: Range,
+    index: &EnclosingDeclarationIndex,
+) -> Option<(&'static str, Incompleteness)> {
+    if index.projection_omitted {
+        return Some((
+            "a real declaration in the row's file had no exact indexed range",
+            Incompleteness::Operational(DiagnosticExecutionCause::Provider),
+        ));
+    }
+    // Batch membership filters ownership before resolving content identity;
+    // MultiAnalyzer::is_analyzed also probes non-owning delegates.
+    if !analyzer
+        .retain_analyzed(std::slice::from_ref(file))
+        .contains(file)
+    {
+        return Some((
+            "the row's file has no indexed declaration facts",
+            Incompleteness::Operational(DiagnosticExecutionCause::Provider),
+        ));
+    }
+    // Ordinary parser recovery can still discard declarations while reporting
+    // Complete; the missing analyzer signal is tracked in #13949.
+    if analyzer.parse_completeness(file)
+        == brokk_bifrost_core::analyzer::model::ParseCompleteness::Partial
+    {
+        return Some((
+            "the row's file parsed only partially, so its declarations are incomplete",
+            Incompleteness::Content,
+        ));
+    }
+    None
+}
+
+// Content omissions have an exhaustive file proof. Operational gaps remain
+// globally attributed by the receipt contract even though their row is local.
+fn enclosing_owner_gap_diagnostic(
+    file: &ProjectFile,
+    cause: Incompleteness,
+    language: &'static str,
+    message: brokk_bifrost_core::bounded_output::BoundedProse,
+) -> CodeQueryDiagnostic {
+    let path = WorkspaceRelativePath::try_from_path(file.rel_path()).ok();
+    if cause == Incompleteness::Content {
+        brokk_bifrost_rql_api::structural::results::incomplete_file_gap_diagnostic(
+            CodeQueryDiagnosticCode::SemanticResultsOmitted,
+            language,
+            message,
+            path,
+        )
+    } else {
+        CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
+            has_non_utf8_refusal: false,
+            refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
+            call_relation_facts: None,
+            uses_omissions: Vec::new(),
+            incompleteness: cause,
+            related: Vec::new(),
+            source: None,
+            code: CodeQueryDiagnosticCode::SemanticResultsOmitted,
+            impact: CodeQueryDiagnosticImpact::Incomplete,
+            branch: Vec::new(),
+            language,
+            message,
+            exhausted_roots: Vec::new(),
+            withheld_rows_path: path.map(|path| path.as_str().to_owned()),
+            step_index: None,
+            step_op: None,
+            no_rows_reason: None,
+            cause_codes: Vec::new(),
+        })
+    }
+}
+
+/// Return only a proven smallest owner. A file-local gap withholds this row
+/// and reports incompleteness without stopping other rows or later steps.
+pub(super) fn enclosing_declaration_of_located_row(
+    analyzer: &dyn IAnalyzer,
+    value: &PipelineValue,
     declarations_by_file: &mut HashMap<ProjectFile, EnclosingDeclarationIndex>,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Option<DeclarationValue> {
-    declaration_index_for_file(analyzer, file, declarations_by_file).enclosing(range)
+    let (file, range) = located_range_of_pipeline_value(value)?;
+    // This map belongs to one enclosing_decl step. Other steps use the
+    // range-only builder and never pay for these completeness reads.
+    let index = declarations_by_file.entry(file.clone()).or_insert_with(|| {
+        let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+        // Certify this selected reading without workspace inventory,
+        // alternate header readings or synthetic macro composition.
+        // Package-identity authority and file receipts stay producer-owned.
+        let mut declarations = EnclosingDeclarationIndex::default();
+        let answer = analyzer.selected_file_real_declarations(file);
+        match answer {
+            Ok(units) => {
+                for (unit, ranges) in units {
+                    declarations.retain(unit, ranges);
+                }
+                declarations.sort();
+                declarations.completeness_gap =
+                    enclosing_declaration_gap(analyzer, file, &declarations);
+            }
+            Err(reason) => {
+                let unavailable = (
+                    "the row's declaration inventory is unavailable",
+                    Incompleteness::Operational(
+                        reason
+                            .execution_cause()
+                            .unwrap_or(DiagnosticExecutionCause::Provider),
+                    ),
+                );
+                declarations.completeness_gap = Some(if reason.execution_cause().is_some() {
+                    unavailable
+                } else {
+                    enclosing_declaration_gap(analyzer, file, &declarations).unwrap_or(unavailable)
+                });
+            }
+        }
+        let reasons = scope.captured_read_incompleteness();
+        let captured = reasons
+            .iter()
+            .find_map(|reason| reason.execution_cause())
+            .map(Incompleteness::Operational)
+            .or_else(|| {
+                reasons
+                    .iter()
+                    .any(|reason| reason.invalidates_positive_evidence())
+                    .then_some(Incompleteness::Operational(
+                        DiagnosticExecutionCause::Provider,
+                    ))
+            })
+            .or_else(|| (!reasons.is_empty()).then_some(Incompleteness::Content));
+        if captured.is_some_and(|incompleteness| incompleteness.execution_cause().is_some()) {
+            let reuse =
+                brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+                );
+            // dual-write: reuse
+            analyzer.mark_execution_dependent();
+            analyzer.join_reuse_verdict(reuse);
+        }
+        drop(scope);
+        // A selected declaration may remain visible under a content gap, but
+        // that does not prove its smallest enclosing owner. Conditional method
+        // signatures can disagree above a shared body (#13921).
+        if let Some(incompleteness) = captured
+            && (incompleteness.execution_cause().is_some()
+                || declarations.completeness_gap.is_none())
+        {
+            declarations.completeness_gap = Some((
+                "the row's declaration proof has incomplete reads",
+                incompleteness,
+            ));
+        }
+        declarations
+    });
+    if let Some((reason, incompleteness)) = index.completeness_gap {
+        if index.omission_reported {
+            return None;
+        }
+        let path = rel_path_string(file);
+        let diagnostic = enclosing_owner_gap_diagnostic(
+            file,
+            incompleteness,
+            crate::analyzer::common::language_for_file(file).config_label(),
+            brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!("enclosing_decl omitted input in {path} because {reason}"),
+                format_args!("enclosing_decl omitted input because {reason}"),
+                std::iter::once(&path),
+            ),
+        );
+        diagnostics.push(diagnostic);
+        index.omission_reported = true;
+        return None;
+    }
+    let seed = match value {
+        PipelineValue::StructuralMatch(seed) => Some(seed.as_ref()),
+        _ => None,
+    };
+    match index.resolve_enclosing(seed, range) {
+        EnclosingDeclaration::None => None,
+        EnclosingDeclaration::Unique(position) => {
+            let declaration = index.exact[position].clone();
+            Some(match seed {
+                Some(seed) => attach_exact_structural_kind(seed, declaration),
+                None => declaration,
+            })
+        }
+        EnclosingDeclaration::Tied(candidates) => {
+            if !index.ambiguities_reported.contains(&candidates) {
+                let evidence = candidates
+                    .iter()
+                    .map(|position| {
+                        let declaration = &index.exact[*position];
+                        (
+                            declaration.unit.fq_name().to_string(),
+                            declaration.unit.declaration_id().to_string(),
+                            declaration.range,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let path = rel_path_string(file);
+                let diagnostic = enclosing_owner_gap_diagnostic(
+                    file,
+                    Incompleteness::Content,
+                    crate::analyzer::common::language_for_file(file).config_label(),
+                    brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                        format_args!(
+                            "enclosing_decl omitted ambiguous input in {path}; equally small enclosing declarations (name, id, range): {evidence:?}"
+                        ),
+                        format_args!(
+                            "enclosing_decl omitted ambiguous input; equally small enclosing declarations (name, id, range)"
+                        ),
+                        &evidence,
+                    ),
+                );
+                diagnostics.push(diagnostic);
+                index.ambiguities_reported.insert(candidates);
+            }
+            None
+        }
+    }
 }
 
 pub(super) fn enclosing_declaration_value(
     analyzer: &dyn IAnalyzer,
     seed: &SeedMatch,
     declarations_by_file: &mut HashMap<ProjectFile, EnclosingDeclarationIndex>,
-) -> (Option<DeclarationValue>, bool) {
+) -> (Option<DeclarationValue>, Option<Incompleteness>) {
     let declarations = declaration_index_for_seed(analyzer, seed, declarations_by_file);
-    let fact = seed.facts.node(seed.fact_match.node);
-    if fact.kind == NormalizedKind::Decorator
-        && crate::analyzer::common::language_for_file(&seed.file) == Language::Rust
-    {
-        // Rust outer attributes precede the declaration's indexed range.
-        // Use the structural decorator role to select the decorated owner;
-        // ordinary lexical containment cannot find this relationship.
-        let mut owners = seed
-            .facts
-            .nodes()
-            .iter()
-            .enumerate()
-            .filter(|(index, owner)| {
-                owner.satisfies_kind(NormalizedKind::Declaration)
-                    && seed
-                        .facts
-                        .role_targets(*index as u32, Role::Decorator)
-                        .any(|target| target.node == Some(seed.fact_match.node))
-            })
-            .map(|(_, owner)| owner.range)
-            .collect::<Vec<_>>();
-        owners.sort_by_key(|range| (range.start_byte, range.end_byte));
-        owners.dedup_by_key(|range| (range.start_byte, range.end_byte));
-        let selected = match owners.as_slice() {
-            [range] => declarations.exact(*range),
-            _ => None,
-        };
-        if let Some(selected) = selected {
-            return (Some(selected), declarations.projection_omitted);
-        }
+    let range = seed.fact_match.effective_range(&seed.facts);
+    // A declaration dropped for lack of a range leaves the owner unknown
+    // through the provider, not through a certified content gap (#12410).
+    let projection_gap = declarations
+        .projection_omitted
+        .then_some(Incompleteness::Operational(
+            DiagnosticExecutionCause::Provider,
+        ));
+    match declarations.resolve_enclosing(Some(seed), range) {
+        EnclosingDeclaration::None => (None, projection_gap),
+        EnclosingDeclaration::Unique(position) => (
+            Some(attach_exact_structural_kind(
+                seed,
+                declarations.exact[position].clone(),
+            )),
+            projection_gap,
+        ),
+        EnclosingDeclaration::Tied(_) => (
+            None,
+            Some(projection_gap.unwrap_or(Incompleteness::Content)),
+        ),
     }
-    let seed_effective_range = seed.fact_match.effective_range(&seed.facts);
-    let projected_binding_name = ((fact.satisfies_kind(NormalizedKind::Declaration)
+}
+
+// Rust outer attributes precede their owner's indexed range. The structural
+// decorator role, rather than lexical containment, identifies that range.
+fn decorator_owner_range(seed: &SeedMatch) -> Option<Range> {
+    if seed.facts.node(seed.fact_match.node).kind != NormalizedKind::Decorator
+        || crate::analyzer::common::language_for_file(&seed.file) != Language::Rust
+    {
+        return None;
+    }
+    let mut owners = seed
+        .facts
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter(|(index, owner)| {
+            owner.satisfies_kind(NormalizedKind::Declaration)
+                && seed
+                    .facts
+                    .role_targets(*index as u32, Role::Decorator)
+                    .any(|target| target.node == Some(seed.fact_match.node))
+        })
+        .map(|(_, owner)| owner.range)
+        .collect::<Vec<_>>();
+    owners.sort_by_key(|range| (range.start_byte, range.end_byte));
+    owners.dedup_by_key(|range| (range.start_byte, range.end_byte));
+    match owners.as_slice() {
+        [range] => Some(*range),
+        _ => None,
+    }
+}
+
+// A projected multi-binder name is evidence only when no nested binding
+// intervenes inside the candidate owner. This is shared by tie resolution and
+// the pre-existing structural declaration projection.
+fn projected_binding_name<'a>(
+    seed: &'a SeedMatch,
+    declarations: &EnclosingDeclarationIndex,
+) -> Option<&'a str> {
+    let fact = seed.facts.node(seed.fact_match.node);
+    let name = ((fact.satisfies_kind(NormalizedKind::Declaration)
         || fact.satisfies_kind(NormalizedKind::Assignment))
         && fact.has_multiple_names())
     .then(|| {
@@ -3082,20 +4054,18 @@ pub(super) fn enclosing_declaration_value(
             .any(|span| span == reported_span)
             .then(|| reported_span.text(seed.facts.source()))
     })
-    .flatten();
-    let preferred_name = projected_binding_name.filter(|_| {
-        declarations
-            .enclosing(seed_effective_range)
-            .is_some_and(|enclosing| {
-                !has_binding_ancestor_within(&seed.facts, seed.fact_match.node, enclosing.range)
-            })
-    });
-    (
-        declarations
-            .enclosing_for_name(seed_effective_range, preferred_name)
-            .map(|declaration| attach_exact_structural_kind(seed, declaration)),
-        declarations.projection_omitted,
-    )
+    .flatten()?;
+    let owners =
+        declarations.enclosing_candidates(seed.fact_match.effective_range(&seed.facts), false);
+    (!owners.is_empty()
+        && owners.iter().all(|position| {
+            !has_binding_ancestor_within(
+                &seed.facts,
+                seed.fact_match.node,
+                declarations.exact[*position].range,
+            )
+        }))
+    .then_some(name)
 }
 
 fn has_binding_ancestor_within(facts: &FileFacts, node: u32, range: Range) -> bool {
@@ -3178,9 +4148,12 @@ pub(super) fn certified_source_declaration_value(
             node = fact.parent;
         }
     };
+    // Call roots are grouped by placed declaration identity, so a range
+    // shared by several callables (two Rust mounts) withholds the source.
     declarations
-        .exact(owner)
-        .filter(|declaration| declaration.unit.is_callable() && !declaration.unit.is_synthetic())
+        .unique_exact_callable(owner)
+        .filter(|declaration| !declaration.unit.is_synthetic())
+        .cloned()
 }
 
 pub(super) fn exact_callable_declaration_value(
@@ -3195,9 +4168,11 @@ pub(super) fn exact_callable_declaration_value(
     ) {
         return None;
     }
+    // A shared range leaves the caller's range-based procedure lookup in
+    // charge rather than naming one of several callables.
     declaration_index_for_seed(analyzer, seed, declarations_by_file)
-        .exact(seed_range(seed))
-        .map(|declaration| attach_exact_structural_kind(seed, declaration))
+        .unique_exact_callable(seed_range(seed))
+        .map(|declaration| attach_exact_structural_kind(seed, declaration.clone()))
 }
 
 fn attach_exact_structural_kind(

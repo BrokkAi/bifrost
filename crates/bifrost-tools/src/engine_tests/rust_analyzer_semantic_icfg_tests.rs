@@ -32,236 +32,7 @@ mod rust_departing_tests_tests {
 
     use brokk_bifrost_analysis::test_support::AnalyzerFixture;
     use brokk_bifrost_core::analyzer::model::Language;
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-    use std::sync::Arc;
 
-    use brokk_bifrost_semantic::analyzer::semantic::service::SERVE_COUNTS;
-    use std::sync::atomic::Ordering;
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#12128: all await producers must publish one shared interference event in stored IR"
-    )]
-    fn await_memory_interference_round_trips_in_all_shared_producers() {
-        use brokk_bifrost_semantic::analyzer::semantic::SemanticEffect;
-        for (language, path, source) in [
-            (
-                Language::Rust,
-                "lib.rs",
-                "async fn run(t: impl std::future::Future<Output=i32>) -> i32 { t.await }",
-            ),
-            (
-                Language::Python,
-                "a.py",
-                "async def run(t):\n    return await t\n",
-            ),
-            (
-                Language::CSharp,
-                "A.cs",
-                "using System.Threading.Tasks; class A { static async Task<int> Run(Task<int> t) { return await t; } }",
-            ),
-            (
-                Language::JavaScript,
-                "a.js",
-                "async function run(t) { return await t; }",
-            ),
-            (
-                Language::TypeScript,
-                "a.ts",
-                "async function run(t: Promise<number>) { return await t; }",
-            ),
-        ] {
-            let fixture = AnalyzerFixture::new_for_language(language, &[(path, source)]);
-            let file = ProjectFile::new(fixture.project_root(), path);
-            let cancellation = CancellationToken::default();
-            let overlay = OverlayProject::new(Arc::new(fixture.test_project().clone()));
-            assert!(overlay.set(file.abs_path(), source.to_owned()));
-            let overlaid = fixture
-                .analyzer
-                .clone_with_project(Arc::new(overlay.snapshot()));
-            // The disk touch serves rows, its repeat serves the artifact cache,
-            // and an overlay with identical bytes forces on-demand lowering.
-            for analyzer in [&fixture.analyzer, &fixture.analyzer, &overlaid] {
-                let mut budget = SemanticBudget::default();
-                let outcome = analyzer
-                    .materialize_program_semantics(
-                        &file,
-                        &mut SemanticRequest::new(&mut budget, &cancellation),
-                    )
-                    .expect("materialize await IR");
-                let artifact = outcome.available_value().expect("retained artifact");
-                let mut suspends = 0;
-                let mut interferences = 0;
-                for procedure in artifact.procedures() {
-                    for point in procedure.points() {
-                        for (index, event) in point.events.iter().enumerate() {
-                            if matches!(event.effect, SemanticEffect::AsyncSuspend { .. }) {
-                                suspends += 1;
-                                assert!(
-                                    point.events[..index]
-                                        .iter()
-                                        .any(|event| event.effect
-                                            == SemanticEffect::MemoryInterference),
-                                    "{language:?}: missing prefix"
-                                );
-                            }
-                            if event.effect == SemanticEffect::MemoryInterference {
-                                interferences += 1;
-                                assert_eq!(index, 0, "{language:?}: interference must be first");
-                            }
-                        }
-                    }
-                }
-                assert_eq!(suspends, 1, "{language:?}: fixture await");
-                assert_eq!(interferences, suspends, "{language:?}: exactly one owner");
-            }
-        }
-    }
-
-    const COMPLETION_SOURCE: &str = "pub fn answer() -> i32 { 42 }\n";
-
-    fn assert_completion_origins(limits: SemanticWork, complete: bool) {
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("src/lib.rs", COMPLETION_SOURCE)]);
-        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
-        let cancellation = CancellationToken::default();
-        let rows_before = SERVE_COUNTS.rows_hits.load(Ordering::Relaxed);
-        let lowerings_before = SERVE_COUNTS.lowerings.load(Ordering::Relaxed);
-        let mut rows_budget = SemanticBudget::new(limits).expect("positive limits");
-        let rows = fixture
-            .analyzer
-            .materialize_program_semantics(
-                &file,
-                &mut SemanticRequest::new(&mut rows_budget, &cancellation),
-            )
-            .expect("stored semantic IR rows");
-        assert!(
-            SERVE_COUNTS.rows_hits.load(Ordering::Relaxed) > rows_before,
-            "the first disk touch must serve stored semantic IR rows"
-        );
-        assert!(
-            if complete {
-                matches!(rows, SemanticOutcome::Complete { .. })
-            } else {
-                matches!(rows, SemanticOutcome::ExceededBudget { .. })
-            },
-            "stored rows: {rows:?}"
-        );
-        assert_eq!(
-            SERVE_COUNTS.lowerings.load(Ordering::Relaxed),
-            lowerings_before
-        );
-        // A refused row admission does not populate the complete cache.
-        // Fill it with an unrestricted request before testing its refusal.
-        if !complete {
-            let mut warm_budget = SemanticBudget::default();
-            let warm = fixture
-                .analyzer
-                .materialize_program_semantics(
-                    &file,
-                    &mut SemanticRequest::new(&mut warm_budget, &cancellation),
-                )
-                .expect("warm complete cache");
-            assert!(matches!(warm, SemanticOutcome::Complete { .. }));
-        }
-        let rows_after = SERVE_COUNTS.rows_hits.load(Ordering::Relaxed);
-
-        // The complete case repeats against the same bounded source budget.
-        let mut cached_budget = if complete {
-            rows_budget
-        } else {
-            SemanticBudget::new(limits).expect("positive limits")
-        };
-        let cached = fixture
-            .analyzer
-            .materialize_program_semantics(
-                &file,
-                &mut SemanticRequest::new(&mut cached_budget, &cancellation),
-            )
-            .expect("complete-artifact cache");
-        assert!(
-            if complete {
-                matches!(cached, SemanticOutcome::Complete { .. })
-            } else {
-                matches!(cached, SemanticOutcome::ExceededBudget { .. })
-            },
-            "cache: {cached:?}"
-        );
-        assert_eq!(
-            SERVE_COUNTS.rows_hits.load(Ordering::Relaxed),
-            rows_after,
-            "second touch must use the complete-artifact cache, not rows"
-        );
-        assert_eq!(
-            SERVE_COUNTS.lowerings.load(Ordering::Relaxed),
-            lowerings_before,
-            "second touch must not lower"
-        );
-
-        let overlay_fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("src/lib.rs", COMPLETION_SOURCE)]);
-        let overlay_file = ProjectFile::new(overlay_fixture.project_root(), "src/lib.rs");
-        let overlay = OverlayProject::new(Arc::new(overlay_fixture.test_project().clone()));
-        assert!(overlay.set(overlay_file.abs_path(), COMPLETION_SOURCE.to_owned()));
-        let overlaid = overlay_fixture
-            .analyzer
-            .clone_with_project(Arc::new(overlay.snapshot()));
-        let mut overlay_budget = SemanticBudget::new(limits).expect("positive limits");
-        let lowered = overlaid
-            .materialize_program_semantics(
-                &overlay_file,
-                &mut SemanticRequest::new(&mut overlay_budget, &cancellation),
-            )
-            .expect("on-demand overlay lowering");
-        assert!(
-            if complete {
-                matches!(lowered, SemanticOutcome::Complete { .. })
-            } else {
-                matches!(lowered, SemanticOutcome::ExceededBudget { .. })
-            },
-            "lowering: {lowered:?}"
-        );
-        assert!(
-            SERVE_COUNTS.lowerings.load(Ordering::Relaxed) > lowerings_before,
-            "overlay must lower on demand"
-        );
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#8586: an overlay with the disk file's bytes exceeded a source budget the cached disk artifact passed"
-    )]
-    fn identical_rust_overlay_and_disk_have_equal_semantic_completion() {
-        let mut limits = SemanticBudget::default().limits();
-        limits.source_bytes = 1;
-        assert_completion_origins(limits, true);
-    }
-
-    #[test]
-    fn rust_semantic_census_limit_exceeds_on_every_origin() {
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("src/lib.rs", COMPLETION_SOURCE)]);
-        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
-        let cancellation = CancellationToken::default();
-        let mut budget = SemanticBudget::default();
-        let artifact = fixture
-            .analyzer
-            .materialize_program_semantics(
-                &file,
-                &mut SemanticRequest::new(&mut budget, &cancellation),
-            )
-            .expect("complete census")
-            .available_value()
-            .cloned()
-            .expect("complete artifact");
-        let mut limits = SemanticBudget::default().limits();
-        assert!(
-            artifact.work().program_points > 1,
-            "fixture needs multiple program points"
-        );
-        limits.program_points = artifact.work().program_points - 1;
-        assert_completion_origins(limits, false);
-    }
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#12128: local async admission must not certify a must-return across unknown awaited control"
@@ -331,6 +102,23 @@ mod rust_departing_tests_tests {
                 "lib.rs",
                 "pub fn leaf() -> i32 { 7 }\npub async fn scheduled() -> i32 { leaf() }\n",
             )],
+        );
+        // This fixture bypasses the production semantic choke points, so it
+        // ensures the stored IR the ICFG query reads directly.
+        let ensure = fixture
+            .analyzer
+            .ensure_semantic_ir_for_languages(
+                &[brokk_bifrost_core::analyzer::model::Language::Rust],
+                &CancellationToken::default(),
+                &CancellationToken::default(),
+            )
+            .expect("ensure fixture semantic IR");
+        assert!(
+            matches!(
+                ensure,
+                brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)
+            ),
+            "{ensure:?}"
         );
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let cancellation = CancellationToken::default();

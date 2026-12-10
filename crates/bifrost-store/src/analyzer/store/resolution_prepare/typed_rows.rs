@@ -64,8 +64,8 @@ use crate::analyzer::resolution::{
 use crate::hash::HashMap;
 
 use super::super::StoreError;
+use super::ResolutionLocalKeys;
 use super::resolution_rows::{PathBodyToken, SharedNames, code, from_code, namespace_code};
-use super::{ResolutionLocalKeys, stored_integer as integer};
 
 // ---------------------------------------------------------------------------
 // The statements this block adds
@@ -236,20 +236,16 @@ pub(crate) const DECLARATION_VISIBILITIES_BY_DEFINITION_SQL: &str = "WITH reques
 /// Questions 46 and 47 keep the tier 1 table they already have, for the same
 /// reason as question 45: it holds the fact under the key the reader holds,
 /// and a second copy of it would be the one thing the schema rules forbid.
-/// The member-type claim rides on each type-body row; a missing claim row is
+/// The member-type claim rides on each type-body row; NULL claim columns are
 /// Unknown (#9546).
 pub(crate) const MEMBER_SCOPES_BY_DEFINITION_SQL: &str = "SELECT scope.definition_semantic_key, scope.scope_head_node_key, \
-     coverage.coverage, coverage.open_reason \
+     scope.type_coverage, scope.type_open_reason \
      FROM resolution_member_scope_properties AS scope \
-     LEFT JOIN resolution_member_type_coverage AS coverage \
-       ON coverage.blob_id = scope.blob_id AND coverage.definition_semantic_key = scope.definition_semantic_key \
      WHERE scope.scope_kind='type_body' AND scope.blob_id = ?1 AND scope.definition_semantic_key IN (SELECT value FROM json_each(?2))";
 
 pub(crate) const MEMBER_SCOPES_BY_HEAD_SQL: &str = "SELECT scope.definition_semantic_key, scope.scope_head_node_key, \
-     coverage.coverage, coverage.open_reason \
+     scope.type_coverage, scope.type_open_reason \
      FROM resolution_member_scope_properties AS scope \
-     LEFT JOIN resolution_member_type_coverage AS coverage \
-       ON coverage.blob_id = scope.blob_id AND coverage.definition_semantic_key = scope.definition_semantic_key \
      WHERE scope.scope_kind='type_body' AND scope.blob_id = ?1 AND scope.scope_head_node_key IN (SELECT value FROM json_each(?2))";
 
 /// Companion declarations are persisted by source-site identity. Join both
@@ -585,6 +581,25 @@ fn local(
     keys.semantic(semantic)
 }
 
+// The selected typed columns reference the persisted semantic catalog, which
+// deliberately excludes gap-reason identities used by other local() callers.
+fn local_catalog(
+    keys: &ResolutionLocalKeys,
+    identities: &ResolutionIdentityCatalog,
+    semantic: SemanticId,
+    column: &str,
+) -> i64 {
+    let key = local(keys, identities, semantic, column);
+    assert!(
+        identities
+            .semantic_identity(semantic)
+            .expect("local checked identity")
+            .has_catalog_row(),
+        "typed {column} must reference a persisted semantic catalog row: {semantic}"
+    );
+    key
+}
+
 /// One column that always holds a shared name, as a slot the writer interns.
 fn shared(
     names: &mut SharedNames,
@@ -635,7 +650,9 @@ fn completion_body(
             | ResolutionIncompleteReason::UnsupportedSemantic(semantic) => {
                 out.push(signed(names, keys, identities, *semantic));
             }
-            ResolutionIncompleteReason::OpenBoundary { semantic, status } => {
+            ResolutionIncompleteReason::OpenBoundary {
+                semantic, status, ..
+            } => {
                 out.push(signed(names, keys, identities, *semantic));
                 out.push(PathBodyToken::Int(code(ALL_BOUNDARY_STATUSES, *status)));
             }
@@ -663,6 +680,11 @@ fn slot_values_body(
             "query-local value obligations cannot be persisted"
         );
         let ty: ResolutionTypeRef = value.ty();
+        assert_eq!(
+            ty.unwrap_indirection(),
+            0,
+            "query-local unwrap indirection cannot be persisted"
+        );
         out.push(PathBodyToken::Open);
         out.push(PathBodyToken::Int(i64::from(value.addressable().is_some())));
         out.push(signed(names, keys, identities, ty.identity()));
@@ -736,9 +758,9 @@ pub(super) fn prepare_typed_rows(
 
     for operation in typed.binary_operations() {
         rows.binary_operations.push(PreparedBinaryOperationRow {
-            output_slot: local(keys, identities, operation.output, "binary output"),
-            left_slot: local(keys, identities, operation.left, "binary left operand"),
-            right_slot: local(keys, identities, operation.right, "binary right operand"),
+            output_slot: local_catalog(keys, identities, operation.output, "binary output"),
+            left_slot: local_catalog(keys, identities, operation.left, "binary left operand"),
+            right_slot: local_catalog(keys, identities, operation.right, "binary right operand"),
             right_reference: code(
                 brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_REFERENCES,
                 operation.right_reference,
@@ -751,13 +773,13 @@ pub(super) fn prepare_typed_rows(
     }
     for production in typed.type_productions() {
         rows.type_productions.push(PreparedTypeProductionRow {
-            output_slot: local(
+            output_slot: local_catalog(
                 keys,
                 identities,
                 production.output,
                 "type production output",
             ),
-            element_slot: local(
+            element_slot: local_catalog(
                 keys,
                 identities,
                 production.element,
@@ -772,7 +794,7 @@ pub(super) fn prepare_typed_rows(
     }
     for component in typed.type_components() {
         rows.type_components.push(PreparedTypeComponentRow {
-            container_slot: local(
+            container_slot: local_catalog(
                 keys,
                 identities,
                 component.container(),
@@ -783,7 +805,7 @@ pub(super) fn prepare_typed_rows(
                 component.constructor(),
             ),
             kind: code(ALL_RESOLUTION_TYPE_COMPONENT_KINDS, component.kind()),
-            component_slot: local(
+            component_slot: local_catalog(
                 keys,
                 identities,
                 component.component(),
@@ -795,14 +817,14 @@ pub(super) fn prepare_typed_rows(
     for argument in typed.declared_type_arguments() {
         rows.declared_type_arguments
             .push(PreparedDeclaredTypeArgumentRow {
-                owner_slot: local(
+                owner_slot: local_catalog(
                     keys,
                     identities,
                     argument.owner(),
                     "declared type argument owner slot",
                 ),
                 ordinal: i64::from(argument.position()),
-                argument_slot: local(
+                argument_slot: local_catalog(
                     keys,
                     identities,
                     argument.argument(),
@@ -813,14 +835,14 @@ pub(super) fn prepare_typed_rows(
 
     for argument in typed.type_arguments() {
         rows.type_arguments.push(PreparedTypeArgumentRow {
-            application_slot: local(
+            application_slot: local_catalog(
                 keys,
                 identities,
                 argument.application(),
                 "generic application slot",
             ),
             ordinal: i64::from(argument.ordinal()),
-            argument_slot: local(
+            argument_slot: local_catalog(
                 keys,
                 identities,
                 argument.argument(),
@@ -833,33 +855,33 @@ pub(super) fn prepare_typed_rows(
 
     for underlying in typed.underlying_types() {
         rows.underlying_types.push(PreparedUnderlyingTypeRow {
-            definition: local(
+            definition: local_catalog(
                 keys,
                 identities,
                 underlying.definition(),
                 "underlying type definition",
             ),
-            slot: local(keys, identities, underlying.slot(), "underlying type slot"),
+            slot: local_catalog(keys, identities, underlying.slot(), "underlying type slot"),
         });
     }
 
     for parameter in typed.generic_type_alias_parameters() {
         rows.generic_type_alias_parameters
             .push(PreparedGenericTypeAliasParameterRow {
-                alias_definition: local(
+                alias_definition: local_catalog(
                     keys,
                     identities,
                     parameter.alias(),
                     "generic type alias definition",
                 ),
                 ordinal: i64::from(parameter.ordinal()),
-                parameter_definition: local(
+                parameter_definition: local_catalog(
                     keys,
                     identities,
                     parameter.parameter(),
                     "generic type alias parameter definition",
                 ),
-                target_slot: local(
+                target_slot: local_catalog(
                     keys,
                     identities,
                     parameter.target(),
@@ -873,14 +895,14 @@ pub(super) fn prepare_typed_rows(
     for formal in typed.generic_formal_defaults() {
         rows.generic_formal_defaults
             .push(PreparedGenericFormalDefaultRow {
-                owner_definition: local(
+                owner_definition: local_catalog(
                     keys,
                     identities,
                     formal.owner(),
                     "generic formal owner definition",
                 ),
                 ordinal: i64::from(formal.ordinal()),
-                default_slot: local(
+                default_slot: local_catalog(
                     keys,
                     identities,
                     formal.default(),
@@ -891,14 +913,14 @@ pub(super) fn prepare_typed_rows(
 
     for formal in typed.generic_formals() {
         rows.generic_formals.push(PreparedGenericFormalRow {
-            owner_definition: local(
+            owner_definition: local_catalog(
                 keys,
                 identities,
                 formal.owner(),
                 "generic formal owner definition",
             ),
             ordinal: i64::from(formal.ordinal()),
-            parameter_definition: local(
+            parameter_definition: local_catalog(
                 keys,
                 identities,
                 formal.parameter(),
@@ -908,6 +930,10 @@ pub(super) fn prepare_typed_rows(
     }
 
     for seed in typed.intrinsic_seeds() {
+        assert_ne!(
+            seed.kind(),
+            brokk_bifrost_core::analyzer::resolution_facts::IntrinsicTypeKind::ExternalOwner
+        );
         let state: &TypedFrontierState = seed.frontier();
         let slot = local(keys, identities, state.slot(), "intrinsic seed slot");
         if seed.kind()
@@ -1457,17 +1483,14 @@ impl TypedRowContext<'_> {
     pub(crate) fn node(self, key: i64) -> crate::analyzer::resolution::BindingNodeId {
         super::stored_local_node(self.ordinal, key)
     }
-
-    fn path(self, key: i64) -> PartialPathId {
-        super::stored_local_path(self.ordinal, key)
-    }
 }
 
 /// The substantial typed body structure is shared; integer identity and
 /// completion authority remain explicit at each durable/stage boundary.
 pub(crate) trait TypedBodyDecoder: Copy {
     fn semantic(self, cell: i64) -> SemanticId;
-    fn signed_semantic(self, cell: i64) -> SemanticId;
+    fn checked_semantic(self, cell: i64) -> super::super::Result<SemanticId>;
+    fn checked_signed_semantic(self, cell: i64) -> super::super::Result<SemanticId>;
     fn completion(self, body: Option<&str>) -> super::super::Result<ResolutionCompletion>;
 }
 
@@ -1475,8 +1498,22 @@ impl TypedBodyDecoder for TypedRowContext<'_> {
     fn semantic(self, cell: i64) -> SemanticId {
         self.semantic(cell)
     }
-    fn signed_semantic(self, cell: i64) -> SemanticId {
-        self.signed_semantic(cell)
+    fn checked_semantic(self, cell: i64) -> super::super::Result<SemanticId> {
+        let key = u32::try_from(cell)
+            .map_err(|_| StoreError::corrupt(format!("invalid typed semantic: {cell}")))?;
+        Ok(SemanticId::local(self.ordinal, key))
+    }
+    fn checked_signed_semantic(self, cell: i64) -> super::super::Result<SemanticId> {
+        if cell >= 0 {
+            return self.checked_semantic(cell);
+        }
+        let id = cell
+            .checked_neg()
+            .filter(|id| *id < i64::from(SharedNameId::PER_REQUEST_BASE))
+            .ok_or_else(|| StoreError::corrupt(format!("invalid typed shared semantic: {cell}")))?;
+        Ok(SemanticId::shared_name(
+            self.names.from_persisted(SharedNameId::interned(id)),
+        ))
     }
     fn completion(self, body: Option<&str>) -> super::super::Result<ResolutionCompletion> {
         decode_completion(self, body)
@@ -1485,25 +1522,44 @@ impl TypedBodyDecoder for TypedRowContext<'_> {
 
 type Element = serde_json::Value;
 
-fn array<'value>(value: &'value Element, what: &str) -> &'value [Element] {
+fn array<'a>(value: &'a Element, what: &str) -> super::super::Result<&'a [Element]> {
     super::require_array(value, |value| {
-        format!("a stored typed row's {what} is an array, got {value}")
+        format!("stored {what} is not an array: {value}")
     })
 }
-
-fn boolean(value: &Element, what: &str) -> bool {
-    value
-        .as_bool()
-        .or_else(|| value.as_i64().map(|integer| integer != 0))
-        .unwrap_or_else(|| panic!("a stored typed row's {what} is a boolean, got {value}"))
+fn arity<'a>(value: &'a Element, what: &str, n: usize) -> super::super::Result<&'a [Element]> {
+    let cells = array(value, what)?;
+    if cells.len() != n {
+        return Err(StoreError::corrupt(format!(
+            "stored {what} has invalid arity: {}",
+            cells.len()
+        )));
+    }
+    Ok(cells)
 }
-
-/// One stored JSONB body, parsed once.
-pub(crate) fn parse_body(body: &str) -> Element {
-    serde_json::from_str(body).expect("a stored typed body is the JSON this module wrote")
+fn number(value: &Element, what: &str) -> super::super::Result<i64> {
+    super::stored_integer(value, what)
 }
-
-/// `NULL` is complete; anything else is the reason array.
+fn unsigned(value: &Element, what: &str) -> super::super::Result<u32> {
+    let n = number(value, what)?;
+    u32::try_from(n).map_err(|_| StoreError::corrupt(format!("stored {what} is outside u32: {n}")))
+}
+fn boolean(value: &Element, what: &str) -> super::super::Result<bool> {
+    match value {
+        Element::Bool(value) => Ok(*value),
+        _ => match value.as_i64() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(StoreError::corrupt(format!(
+                "stored {what} is not a boolean: {value}"
+            ))),
+        },
+    }
+}
+pub(crate) fn parse_body(body: &str) -> super::super::Result<Element> {
+    serde_json::from_str(body)
+        .map_err(|error| StoreError::corrupt(format!("invalid stored typed JSON: {error}")))
+}
 pub(crate) fn decode_completion(
     context: TypedRowContext,
     body: Option<&str>,
@@ -1511,45 +1567,67 @@ pub(crate) fn decode_completion(
     let Some(body) = body else {
         return Ok(ResolutionCompletion::Complete);
     };
-    let parsed = parse_body(body);
+    let parsed = parse_body(body)?;
     let mut reasons = Vec::new();
-    for reason in array(&parsed, "completion") {
-        let cells = array(reason, "completion reason");
+    for reason in array(&parsed, "completion")? {
+        use brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind as Kind;
+        let cells = array(reason, "completion reason")?;
+        let tag = cells
+            .first()
+            .ok_or_else(|| StoreError::corrupt("missing completion tag"))?;
         let kind = from_code(
             ALL_RESOLUTION_COMPLETION_REASON_KINDS,
-            integer(&cells[0], "completion reason kind"),
+            number(tag, "completion tag")?,
             "completion reason kind",
         )?;
+        let n = if matches!(kind, Kind::OpenBoundary) {
+            3
+        } else {
+            2
+        };
+        if cells.len() != n {
+            return Err(StoreError::corrupt("invalid completion reason arity"));
+        }
+        let value = number(&cells[1], "completion payload")?;
         reasons.push(match kind {
-            brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind::CyclicExpansion => {
-                ResolutionIncompleteReason::CyclicExpansion(
-                    context.path(integer(&cells[1], "cyclic expansion path")),
-                )
+            Kind::CyclicExpansion => {
+                ResolutionIncompleteReason::CyclicExpansion(PartialPathId::local(
+                    context.ordinal,
+                    u32::try_from(value)
+                        .map_err(|_| StoreError::corrupt("invalid completion path"))?,
+                ))
             }
-            brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind::InconsistentPrecedence => {
-                ResolutionIncompleteReason::InconsistentPrecedence(
-                    context.signed_semantic(integer(&cells[1], "inconsistent precedence semantic")),
-                )
-            }
-            brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind::UnsupportedSemantic => {
-                ResolutionIncompleteReason::UnsupportedSemantic(
-                    context.signed_semantic(integer(&cells[1], "unsupported semantic")),
-                )
-            }
-            brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind::OpenBoundary => {
-                ResolutionIncompleteReason::OpenBoundary {
-                    semantic: context
-                        .signed_semantic(integer(&cells[1], "open boundary semantic")),
-                    status: from_code(
-                        ALL_BOUNDARY_STATUSES,
-                        integer(&cells[2], "open boundary status"),
-                        "boundary status",
-                    )?,
-                }
-            }
+            Kind::InconsistentPrecedence => ResolutionIncompleteReason::InconsistentPrecedence(
+                context.checked_signed_semantic(value)?,
+            ),
+            Kind::UnsupportedSemantic => ResolutionIncompleteReason::UnsupportedSemantic(
+                context.checked_signed_semantic(value)?,
+            ),
+            Kind::OpenBoundary => ResolutionIncompleteReason::OpenBoundary {
+                semantic: context.checked_signed_semantic(value)?,
+                status: from_code(
+                    ALL_BOUNDARY_STATUSES,
+                    number(&cells[2], "boundary status")?,
+                    "boundary status",
+                )?,
+                provenance: None,
+            },
         });
     }
     Ok(ResolutionCompletion::incomplete(reasons))
+}
+
+fn optional_label(value: &Element, what: &str) -> super::super::Result<Option<Box<str>>> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(
+            value
+                .as_str()
+                .ok_or_else(|| StoreError::corrupt(format!("stored {what} is not text: {value}")))?
+                .into(),
+        ))
+    }
 }
 
 pub(crate) fn decode_type_frontier(
@@ -1707,14 +1785,26 @@ pub(crate) fn decode_intrinsic_seed(
     possible_values: &str,
     completion: Option<&str>,
 ) -> super::super::Result<LoweredIntrinsicSeed> {
-    let values = decode_intrinsic_values(context, possible_values);
+    let values = decode_intrinsic_values(context, possible_values)?;
     decode_intrinsic_seed_fields(
-        context.semantic(slot),
+        context.checked_semantic(slot)?,
         kind,
         spelling,
         values,
         context.completion(completion)?,
     )
+}
+
+pub(crate) fn decode_persisted_intrinsic_kind(
+    kind: i64,
+) -> super::super::Result<brokk_bifrost_core::analyzer::resolution_facts::IntrinsicTypeKind> {
+    let kind = from_code(ALL_INTRINSIC_TYPE_KINDS, kind, "intrinsic type kind")?;
+    if kind == brokk_bifrost_core::analyzer::resolution_facts::IntrinsicTypeKind::ExternalOwner {
+        return Err(StoreError::corrupt(
+            "persisted external owner intrinsic kind",
+        ));
+    }
+    Ok(kind)
 }
 
 pub(crate) fn decode_intrinsic_seed_fields(
@@ -1725,7 +1815,7 @@ pub(crate) fn decode_intrinsic_seed_fields(
     completion: ResolutionCompletion,
 ) -> super::super::Result<LoweredIntrinsicSeed> {
     Ok(LoweredIntrinsicSeed::new(
-        from_code(ALL_INTRINSIC_TYPE_KINDS, kind, "intrinsic type kind")?,
+        decode_persisted_intrinsic_kind(kind)?,
         spelling,
         TypedFrontierState::new(slot, values, completion),
     ))
@@ -1739,7 +1829,7 @@ pub(crate) fn decode_intrinsic_type_descriptor(
 ) -> super::super::Result<LoweredIntrinsicTypeDescriptor> {
     Ok(LoweredIntrinsicTypeDescriptor::new(
         context.signed_semantic(-identity_id),
-        from_code(ALL_INTRINSIC_TYPE_KINDS, kind, "intrinsic type kind")?,
+        decode_persisted_intrinsic_kind(kind)?,
         spelling,
     ))
 }
@@ -1747,28 +1837,28 @@ pub(crate) fn decode_intrinsic_type_descriptor(
 pub(crate) fn decode_intrinsic_values(
     context: impl TypedBodyDecoder,
     possible_values: &str,
-) -> Vec<ResolutionSlotValue> {
-    let parsed = parse_body(possible_values);
-    let mut values = Vec::new();
-    for value in array(&parsed, "intrinsic seed value") {
-        let cells = array(value, "intrinsic seed value");
-        let ty = ResolutionTypeRef::new_with_reference_indirection(
-            context.signed_semantic(integer(&cells[1], "intrinsic seed type identity")),
-            u32::try_from(integer(&cells[2], "intrinsic seed indirection"))
-                .expect("a stored indirection fits u32"),
-            u32::try_from(integer(&cells[3], "intrinsic seed reference indirection"))
-                .expect("a stored reference indirection fits u32"),
-        );
-        values.push(if integer(&cells[0], "intrinsic seed category") == 0 {
-            ResolutionSlotValue::type_object(ty)
-        } else {
-            ResolutionSlotValue::runtime(
-                ty,
-                integer(&cells[4], "intrinsic seed addressability") != 0,
-            )
-        });
-    }
-    values
+) -> super::super::Result<Vec<ResolutionSlotValue>> {
+    let parsed = parse_body(possible_values)?;
+    array(&parsed, "intrinsic values")?
+        .iter()
+        .map(|value| {
+            let cells = arity(value, "intrinsic value", 5)?;
+            let ty = ResolutionTypeRef::new_with_reference_indirection(
+                context.checked_signed_semantic(number(&cells[1], "intrinsic identity")?)?,
+                unsigned(&cells[2], "indirection")?,
+                unsigned(&cells[3], "reference indirection")?,
+            );
+            let addressable = boolean(&cells[4], "addressability")?;
+            match number(&cells[0], "intrinsic category")? {
+                0 if !addressable => Ok(ResolutionSlotValue::type_object(ty)),
+                0 => Err(StoreError::corrupt("type object cannot be addressable")),
+                1 => Ok(ResolutionSlotValue::runtime(ty, addressable)),
+                tag => Err(StoreError::corrupt(format!(
+                    "invalid intrinsic category: {tag}"
+                ))),
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn decode_binding_projection(
@@ -1897,8 +1987,13 @@ pub(crate) fn decode_deferred_member_owner(
 ) -> super::super::Result<LoweredDeferredMemberOwner> {
     decode_deferred_owner_body(
         context,
-        context.semantic(definition),
-        SemanticId::shared_name(context.names.from_persisted(SharedNameId::interned(lookup))),
+        context.checked_semantic(definition)?,
+        context.checked_signed_semantic(
+            lookup
+                .checked_neg()
+                .filter(|_| lookup > 0)
+                .ok_or_else(|| StoreError::corrupt(format!("invalid lookup identity: {lookup}")))?,
+        )?,
         body,
     )
 }
@@ -1954,33 +2049,33 @@ pub(crate) fn decode_deferred_owner_body(
     lookup: SemanticId,
     body: &str,
 ) -> super::super::Result<LoweredDeferredMemberOwner> {
-    let parsed = parse_body(body);
-    let cells = array(&parsed, "deferred member owner body");
+    let parsed = parse_body(body)?;
+    let cells = arity(&parsed, "deferred member owner", 5)?;
     let owner = LoweredDeferredMemberOwner::new(
         definition,
-        context.semantic(integer(&cells[0], "deferred member owner frontier")),
+        context.checked_semantic(number(&cells[0], "owner frontier")?)?,
         lookup,
         from_code(
             ALL_RESOLUTION_MEMBER_KINDS,
-            integer(&cells[2], "member kind"),
+            number(&cells[2], "member kind")?,
             "member kind",
         )?,
         from_code(
             ALL_RESOLUTION_MEMBER_ACCESSES,
-            integer(&cells[3], "member access"),
+            number(&cells[3], "member access")?,
             "member access",
         )?,
         from_code(
             ALL_RESOLUTION_MEMBER_QUALIFIER_COMPATIBILITIES,
-            integer(&cells[4], "member qualifier compatibility"),
-            "member qualifier compatibility",
+            number(&cells[4], "member compatibility")?,
+            "member compatibility",
         )?,
     );
     Ok(if cells[1].is_null() {
         owner
     } else {
         owner.with_hierarchy_frontier(Some(
-            context.semantic(integer(&cells[1], "deferred member hierarchy frontier")),
+            context.checked_semantic(number(&cells[1], "hierarchy frontier")?)?,
         ))
     })
 }
@@ -2023,9 +2118,9 @@ pub(crate) fn decode_supertype(
     parent_ordinal: i64,
 ) -> super::super::Result<LoweredSourceSupertypeProperty> {
     decode_supertype_fields(
-        context.semantic(definition),
-        context.semantic(reference),
-        context.semantic(frontier),
+        context.checked_semantic(definition)?,
+        context.checked_semantic(reference)?,
+        context.checked_semantic(frontier)?,
         kind,
         parent_ordinal,
     )
@@ -2043,7 +2138,11 @@ pub(crate) fn decode_supertype_fields(
         reference,
         frontier,
         from_code(ALL_RESOLUTION_SUPERTYPE_KINDS, kind, "supertype kind")?,
-        u32::try_from(parent_ordinal).expect("supertype parent ordinal fits u32"),
+        u32::try_from(parent_ordinal).map_err(|_| {
+            StoreError::corrupt(format!(
+                "invalid supertype parent ordinal: {parent_ordinal}"
+            ))
+        })?,
     ))
 }
 
@@ -2100,12 +2199,14 @@ pub(crate) fn decode_call_obligation(
     decode_call_obligation_body(
         context,
         context.language,
-        context.semantic(callee_reference),
-        context.semantic(call),
-        receiver_slot.map(|slot| context.semantic(slot)),
-        context.semantic(result_slot),
+        context.checked_semantic(callee_reference)?,
+        context.checked_semantic(call)?,
+        receiver_slot
+            .map(|slot| context.checked_semantic(slot))
+            .transpose()?,
+        context.checked_semantic(result_slot)?,
         explicit_type_argument_count,
-        context.semantic(applicability_reason),
+        context.checked_semantic(applicability_reason)?,
         argument_slots,
         type_argument_slots,
         eligible_rules,
@@ -2128,82 +2229,88 @@ pub(crate) fn decode_call_obligation_body(
     eligible_rules: &str,
     completion: Option<&str>,
 ) -> super::super::Result<LoweredCallApplicabilityObligation> {
-    let parsed_arguments = parse_body(argument_slots);
-    let argument_body = array(&parsed_arguments, "call obligation argument slots");
-    assert_eq!(
-        argument_body.len(),
-        2,
-        "call obligation argument body is [arguments, argument lists]"
-    );
-    let arguments = array(&argument_body[0], "structured call arguments")
+    let parsed_arguments = parse_body(argument_slots)?;
+    let argument_body = arity(&parsed_arguments, "call arguments", 2)?;
+    let arguments = array(&argument_body[0], "call arguments")?
         .iter()
         .map(|argument| {
-            let cells = array(argument, "structured call argument");
-            let label = (!cells[3].is_null()).then(|| {
-                cells[3]
-                    .as_str()
-                    .expect("a stored call argument label is text")
-                    .to_owned()
-                    .into_boxed_str()
-            });
-            LoweredCallArgumentProperty::new(
-                u32::try_from(integer(&cells[0], "call argument list ordinal"))
-                    .expect("a stored call argument list ordinal fits u32"),
-                u32::try_from(integer(&cells[1], "call argument ordinal"))
-                    .expect("a stored call argument ordinal fits u32"),
-                context.semantic(integer(&cells[2], "call argument slot")),
+            let cells = arity(argument, "call argument", 4)?;
+            let label = optional_label(&cells[3], "call argument label")?;
+            Ok(LoweredCallArgumentProperty::new(
+                unsigned(&cells[0], "argument list")?,
+                unsigned(&cells[1], "argument ordinal")?,
+                context.checked_semantic(number(&cells[2], "argument slot")?)?,
                 label,
-            )
+            ))
         })
-        .collect::<Vec<_>>();
-    let argument_lists = array(&argument_body[1], "call argument lists")
+        .collect::<super::super::Result<Vec<_>>>()?;
+    let argument_lists = array(&argument_body[1], "argument lists")?
         .iter()
-        .map(|list| {
-            u32::try_from(integer(list, "call argument list ordinal"))
-                .expect("a stored call argument list ordinal fits u32")
-        })
-        .collect::<Vec<_>>();
+        .map(|v| unsigned(v, "argument list"))
+        .collect::<super::super::Result<Vec<_>>>()?;
+    let mut sorted_arguments = arguments.clone();
+    sorted_arguments.sort_unstable_by_key(|argument| argument.ordinal());
+    if !argument_lists
+        .iter()
+        .enumerate()
+        .all(|(i, n)| usize::try_from(*n).ok() == Some(i))
+        || !sorted_arguments
+            .iter()
+            .all(|arg| argument_lists.contains(&arg.list_ordinal()))
+        || !sorted_arguments
+            .windows(2)
+            .all(|p| p[0].ordinal() < p[1].ordinal())
+        || !sorted_arguments
+            .iter()
+            .zip(&arguments)
+            .all(|(sorted, original)| sorted.slot() == original.slot())
+    {
+        return Err(StoreError::corrupt("invalid call argument shape"));
+    }
     let argument_slots = arguments
         .iter()
         .map(LoweredCallArgumentProperty::slot)
         .collect::<Vec<_>>();
-    let parsed_type_arguments = parse_body(type_argument_slots);
-    let type_argument_cells = array(
-        &parsed_type_arguments,
-        "call obligation type argument slots",
-    );
-    assert!(
-        (4..=5).contains(&type_argument_cells.len()),
-        "call obligation type argument body has legacy or result-extended shape"
-    );
-    let [own, owner, expected, segment] = [0, 1, 2, 3].map(|cell| &type_argument_cells[cell]);
-    let slots = |cell| {
-        array(cell, "call obligation type argument slots")
+    let parsed = parse_body(type_argument_slots)?;
+    let cells = array(&parsed, "type arguments")?;
+    if !(4..=5).contains(&cells.len()) {
+        return Err(StoreError::corrupt("invalid type argument arity"));
+    }
+    let slots = |v: &Element| -> super::super::Result<Vec<SemanticId>> {
+        array(v, "type argument slots")?
             .iter()
-            .map(|slot| context.semantic(integer(slot, "call obligation type argument slot")))
-            .collect::<Vec<_>>()
+            .map(|v| context.checked_semantic(number(v, "type argument slot")?))
+            .collect()
     };
-    let (type_arguments, owner_type_arguments) = (slots(own), slots(owner));
-    let extra_result_slots = type_argument_cells.get(4).map(slots).unwrap_or_default();
-    let [expected, segment] = [expected, segment].map(|cell| {
-        (!cell.is_null()).then(|| {
-            context.semantic(integer(
-                cell,
-                "call obligation expected result or type segment slot",
-            ))
-        })
-    });
-    let parsed_rules = parse_body(eligible_rules);
-    let rules = array(&parsed_rules, "call obligation eligible rules")
+    let optional_slot = |v: &Element| -> super::super::Result<Option<SemanticId>> {
+        if v.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(context.checked_semantic(number(v, "optional slot")?)?))
+        }
+    };
+    let type_arguments = slots(&cells[0])?;
+    let owner_arguments = slots(&cells[1])?;
+    let expected = optional_slot(&cells[2])?;
+    let segment = optional_slot(&cells[3])?;
+    let extra = cells.get(4).map(slots).transpose()?.unwrap_or_default();
+    if segment.is_some() == owner_arguments.is_empty() {
+        return Err(StoreError::corrupt("invalid owner type arguments"));
+    }
+
+    let parsed = parse_body(eligible_rules)?;
+    let rules = array(&parsed, "eligible rules")?
         .iter()
-        .map(|rule| {
+        .map(|v| {
             from_code(
                 ALL_RESOLUTION_ENGINE_RULE_KINDS,
-                integer(rule, "engine rule kind"),
-                "engine rule kind",
+                number(v, "engine rule")?,
+                "engine rule",
             )
         })
         .collect::<super::super::Result<Vec<ResolutionEngineRuleKind>>>()?;
+    let count = u32::try_from(explicit_type_argument_count)
+        .map_err(|_| StoreError::corrupt("invalid type argument count"))?;
     Ok(LoweredCallApplicabilityObligation::new(
         call,
         callee_reference,
@@ -2211,13 +2318,13 @@ pub(crate) fn decode_call_obligation_body(
         result_slot,
         argument_slots,
         rules,
-        u32::try_from(explicit_type_argument_count).expect("a stored type argument count fits u32"),
+        count,
         applicability_reason,
         context.completion(completion)?,
     )
-    .with_extra_result_slots(extra_result_slots)
+    .with_extra_result_slots(extra)
     .with_type_argument_slots(type_arguments)
-    .with_owner_type_arguments(segment, owner_type_arguments)
+    .with_owner_type_arguments(segment, owner_arguments)
     .with_expected_result_slot(expected)
     .with_argument_shape(language, arguments, argument_lists))
 }
@@ -2227,7 +2334,7 @@ pub(crate) fn decode_callable_signature(
     definition: i64,
     body: &str,
 ) -> super::super::Result<LoweredCallableSignatureProperty> {
-    decode_callable_signature_body(context, context.semantic(definition), body)
+    decode_callable_signature_body(context, context.checked_semantic(definition)?, body)
 }
 
 pub(crate) fn decode_callable_signature_body(
@@ -2235,143 +2342,158 @@ pub(crate) fn decode_callable_signature_body(
     definition: SemanticId,
     body: &str,
 ) -> super::super::Result<LoweredCallableSignatureProperty> {
-    let parsed = parse_body(body);
-    let cells = array(&parsed, "callable signature body");
-    assert!(
-        (7..=12).contains(&cells.len()),
-        "callable signature body has a known shape"
-    );
-    let parameters = array(&cells[1], "callable signature parameters")
+    let parsed = parse_body(body)?;
+    let cells = array(&parsed, "callable signature")?;
+    if !(7..=12).contains(&cells.len()) {
+        return Err(StoreError::corrupt("invalid callable signature arity"));
+    }
+    let parameters = array(&cells[1], "parameters")?
         .iter()
         .enumerate()
-        .map(|(ordinal, parameter)| {
-            let parameter = array(parameter, "callable parameter");
-            LoweredCallableParameterProperty::new(
-                u32::try_from(ordinal).expect("a parameter ordinal fits u32"),
-                context.semantic(integer(&parameter[0], "callable parameter definition")),
-                context.semantic(integer(&parameter[1], "callable parameter slot")),
-                integer(&parameter[2], "callable parameter repetition") != 0,
-            )
+        .map(|(ordinal, value)| {
+            let p = arity(value, "parameter", 3)?;
+            Ok(LoweredCallableParameterProperty::new(
+                u32::try_from(ordinal).map_err(|_| StoreError::corrupt("too many parameters"))?,
+                context.checked_semantic(number(&p[0], "parameter definition")?)?,
+                context.checked_semantic(number(&p[1], "parameter slot")?)?,
+                boolean(&p[2], "parameter repetition")?,
+            ))
         })
-        .collect::<Vec<_>>();
+        .collect::<super::super::Result<Vec<_>>>()?;
     let completion = if cells[2].is_null() {
         ResolutionCompletion::Complete
     } else {
         context.completion(Some(&cells[2].to_string()))?
     };
-    let result_bindings = array(&cells[3], "callable result bindings")
+    let binding = |v: &Element| -> super::super::Result<LoweredCallableResultBinding> {
+        let v = arity(v, "result binding", 3)?;
+        Ok(LoweredCallableResultBinding::new(
+            unsigned(&v[0], "binding ordinal")?,
+            number(&v[1], "indirection")?,
+            number(&v[2], "reference indirection")?,
+        ))
+    };
+    let bindings = array(&cells[3], "result bindings")?
         .iter()
-        .map(|binding| {
-            let binding = array(binding, "callable result binding");
-            LoweredCallableResultBinding::new(
-                u32::try_from(integer(&binding[0], "callable result binding ordinal"))
-                    .expect("a stored result binding ordinal fits u32"),
-                integer(&binding[1], "callable result binding indirection delta"),
-                integer(
-                    &binding[2],
-                    "callable result binding reference indirection delta",
-                ),
-            )
-        })
-        .collect::<Vec<_>>();
-    let [result_type_parameter, result_owner_type_parameter] = [5, 6].map(|cell| {
-        (!cells[cell].is_null()).then(|| {
-            let parameter = array(&cells[cell], "callable result type parameter");
-            LoweredCallableResultBinding::new(
-                u32::try_from(integer(
-                    &parameter[0],
-                    "callable result type parameter position",
-                ))
-                .expect("a stored type parameter position fits u32"),
-                integer(&parameter[1], "callable result type parameter indirection"),
-                integer(
-                    &parameter[2],
-                    "callable result type parameter reference indirection",
-                ),
-            )
-        })
-    });
+        .map(binding)
+        .collect::<super::super::Result<Vec<_>>>()?;
+    let optional_binding =
+        |v: &Element| -> super::super::Result<Option<LoweredCallableResultBinding>> {
+            if v.is_null() {
+                Ok(None)
+            } else {
+                Ok(Some(binding(v)?))
+            }
+        };
     let receiver = if cells[4].is_null() {
         None
     } else {
         Some(from_code(
             ALL_RESOLUTION_CALLABLE_RECEIVER_FORMS,
-            integer(&cells[4], "callable receiver form"),
-            "callable receiver form",
+            number(&cells[4], "receiver form")?,
+            "receiver form",
         )?)
     };
     let result_types = cells
         .get(7)
-        .map(|cell| {
-            array(cell, "callable result types")
+        .map(|v| -> super::super::Result<Vec<_>> {
+            array(v, "result types")?
                 .iter()
-                .map(|result| {
-                    let result = array(result, "callable result type");
-                    LoweredCallableResultTypeProperty::new(
-                        u32::try_from(integer(&result[0], "callable result type ordinal"))
-                            .expect("a stored result type ordinal fits u32"),
-                        context.semantic(integer(&result[1], "callable result type slot")),
-                    )
+                .map(|v| {
+                    let v = arity(v, "result type", 2)?;
+                    Ok(LoweredCallableResultTypeProperty::new(
+                        unsigned(&v[0], "result ordinal")?,
+                        context.checked_semantic(number(&v[1], "result slot")?)?,
+                    ))
                 })
-                .collect::<Vec<_>>()
+                .collect()
         })
+        .transpose()?
         .unwrap_or_default();
+    let mut definitions = std::collections::HashSet::new();
+    if !parameters
+        .iter()
+        .all(|p| definitions.insert(p.definition()))
+        || {
+            let mut sorted = result_types.clone();
+            sorted.sort_unstable_by_key(|r| r.ordinal());
+            !sorted
+                .iter()
+                .enumerate()
+                .all(|(i, r)| usize::try_from(r.ordinal()).ok() == Some(i))
+        }
+        || {
+            let mut sorted = bindings.clone();
+            sorted.sort_unstable_by_key(|b| b.ordinal());
+            !sorted.windows(2).all(|p| p[0].ordinal() < p[1].ordinal())
+                || !sorted.iter().all(|b| {
+                    parameters
+                        .get(b.ordinal() as usize)
+                        .is_some_and(|p| !p.repeated())
+                })
+        }
+        || (!cells[5].is_null() && !cells[6].is_null())
+    {
+        return Err(StoreError::corrupt("invalid callable signature structure"));
+    }
     let signature = LoweredCallableSignatureProperty::new(
         definition,
-        u32::try_from(integer(&cells[0], "callable type parameter count"))
-            .expect("a stored type parameter count fits u32"),
+        unsigned(&cells[0], "type parameter count")?,
         parameters,
         completion,
     )
     .with_result_types(result_types)
-    .with_result_bindings(result_bindings)
+    .with_result_bindings(bindings)
     .with_receiver(receiver)
-    .with_result_type_parameter(result_type_parameter)
-    .with_result_owner_type_parameter(result_owner_type_parameter);
+    .with_result_type_parameter(optional_binding(&cells[5])?)
+    .with_result_owner_type_parameter(optional_binding(&cells[6])?);
     if cells.len() < 12 {
         return Ok(signature);
     }
-    let parameter_lists = array(&cells[8], "callable parameter lists")
+    let lists = |v: &Element| -> super::super::Result<Vec<u32>> {
+        array(v, "parameter lists")?
+            .iter()
+            .map(|v| unsigned(v, "parameter list"))
+            .collect()
+    };
+    let parameter_lists = lists(&cells[8])?;
+    let contextual_lists = lists(&cells[9])?;
+    let mut applicability = array(&cells[10], "parameter applicability")?
         .iter()
-        .map(|list| {
-            u32::try_from(integer(list, "callable parameter list ordinal"))
-                .expect("a stored parameter list ordinal fits u32")
+        .map(|v| {
+            let fields = arity(v, "parameter applicability", 5)?;
+            Ok(LoweredCallableParameterApplicability::new(
+                unsigned(&fields[0], "applicability ordinal")?,
+                unsigned(&fields[1], "applicability list")?,
+                optional_label(&fields[2], "parameter label")?,
+                boolean(&fields[3], "default flag")?,
+                boolean(&fields[4], "semantics flag")?,
+            ))
         })
-        .collect::<Vec<_>>();
-    let contextual_parameter_lists = array(&cells[9], "contextual callable parameter lists")
+        .collect::<super::super::Result<Vec<_>>>()?;
+    applicability.sort_unstable_by_key(LoweredCallableParameterApplicability::ordinal);
+    if !parameter_lists
         .iter()
-        .map(|list| {
-            u32::try_from(integer(list, "contextual callable parameter list ordinal"))
-                .expect("a stored contextual parameter list ordinal fits u32")
-        })
-        .collect::<Vec<_>>();
-    let parameter_applicability = array(&cells[10], "callable parameter applicability")
-        .iter()
-        .map(|row| {
-            let fields = array(row, "callable parameter applicability row");
-            let label = (!fields[2].is_null()).then(|| {
-                fields[2]
-                    .as_str()
-                    .expect("a stored parameter label is text")
-                    .to_owned()
-                    .into_boxed_str()
-            });
-            LoweredCallableParameterApplicability::new(
-                u32::try_from(integer(&fields[0], "callable applicability ordinal"))
-                    .expect("a stored applicability ordinal fits u32"),
-                u32::try_from(integer(&fields[1], "callable applicability list ordinal"))
-                    .expect("a stored applicability list ordinal fits u32"),
-                label,
-                boolean(&fields[3], "callable parameter default flag"),
-                boolean(&fields[4], "callable parameter semantics flag"),
-            )
-        })
-        .collect::<Vec<_>>();
-    let extension_receiver = (!cells[11].is_null())
-        .then(|| context.semantic(integer(&cells[11], "callable extension receiver slot")));
+        .enumerate()
+        .all(|(i, n)| usize::try_from(*n).ok() == Some(i))
+        || applicability.len() != signature.parameters().len()
+        || !applicability
+            .iter()
+            .zip(signature.parameters())
+            .all(|(a, p)| a.ordinal() == p.ordinal() && parameter_lists.contains(&a.list_ordinal()))
+        || !contextual_lists.windows(2).all(|p| p[0] < p[1])
+        || !contextual_lists.iter().all(|n| parameter_lists.contains(n))
+    {
+        return Err(StoreError::corrupt("invalid callable applicability shape"));
+    }
+    let extension = if cells[11].is_null() {
+        None
+    } else {
+        Some(context.checked_semantic(number(&cells[11], "extension receiver")?)?)
+    };
     Ok(signature
-        .with_applicability_shape(parameter_lists, parameter_applicability, extension_receiver)
-        .with_contextual_parameter_lists(contextual_parameter_lists))
+        .with_applicability_shape(parameter_lists, applicability, extension)
+        .with_contextual_parameter_lists(contextual_lists))
 }
 
 /// The Rust-side mapping for the member vocabularies the reused tier 1 tables
@@ -2414,6 +2536,101 @@ fn stored_member_label<T>(
 /// into the frontier completion. A missing frontier with no gap yields no row.
 pub(crate) const FRONTIER_COMPLETION_SQL: &str = "WITH requested AS (SELECT value AS slot FROM json_each(?2)), effective AS (SELECT g.subject, g.reason FROM requested k JOIN resolution_gaps g ON g.blob_id=?1 AND g.covers=7 AND g.subject=k.slot JOIN resolution_gap_reasons r ON r.blob_id=g.blob_id AND r.reason=g.reason WHERE NOT(r.origin=?3 AND EXISTS(SELECT 1 FROM resolution_qualified_routes q WHERE q.blob_id=g.blob_id AND q.coarse_gap_reason=g.reason))), declared AS (SELECT f.slot FROM requested k JOIN resolution_type_frontiers f ON f.blob_id=?1 AND f.slot=k.slot UNION SELECT subject FROM effective) SELECT d.slot, json_group_array(DISTINCT e.reason) FILTER(WHERE e.reason IS NOT NULL) FROM declared d LEFT JOIN effective e ON e.subject=d.slot GROUP BY d.slot ORDER BY d.slot";
 pub(crate) const GAP_REASON_PROVENANCE_SQL: &str = "SELECT reason, site, origin FROM resolution_gap_reasons WHERE blob_id=?1 AND reason IN (SELECT value FROM json_each(?2)) ORDER BY reason";
+
+/// The forward candidate endpoints of generated-item gap reasons: the scope
+/// head node whose unexpanded item generator each reason belongs to (covers=5
+/// is the candidate endpoint, lookup=0 the unscoped lookup).
+pub(crate) const GENERATED_ITEM_GAP_SCOPES_SQL: &str = "SELECT reason, subject FROM resolution_gaps WHERE blob_id=?1 AND covers=5 AND lookup=0 AND reason IN (SELECT value FROM json_each(?2)) ORDER BY reason, subject";
+
+/// A positioned prefix or a nonempty source-owned root route identifies a
+/// non-first segment. Bare prelude fall-throughs and extern-prelude names have
+/// no route segments (bifrost-rust/src/resolution.rs:2254, :2914, :9644);
+/// prepare_root_route puts their terminal at position zero (resolution_prepare.rs:1953).
+pub(crate) const GENERATED_ITEM_QUALIFIED_SEGMENT_SQL: &str = r#"
+SELECT EXISTS(
+  SELECT 1 FROM resolution_sites site
+  WHERE site.blob_id=?1 AND site.site=?2 AND site.role=0
+    AND (site.prefix>=0 OR EXISTS(
+      SELECT 1 FROM resolution_root_route_segments route
+      INDEXED BY resolution_root_route_segments_reference
+      WHERE route.blob_id=site.blob_id AND route.reference_source_site=site.site
+        AND route.position>0
+    ))
+)
+"#;
+
+/// The reference's continuation graph, including each node's scope and its
+/// outward continuation. The final column identifies a fallback edge only when
+/// every completion reason is a known fallback origin and its destination has
+/// no scope or ordinary continuation. Other branches remain ambiguous.
+pub(crate) const GENERATED_ITEM_ANCESTRY_SQL: &str = r#"
+WITH RECURSIVE ancestry(node) AS (
+  SELECT end_node FROM resolution_paths INDEXED BY resolution_paths_forward
+    WHERE blob_id=?1 AND start_node=?2 AND end_node>=0
+      AND (end_lead_local IS NOT NULL OR end_lead_identity IS NOT NULL)
+  UNION
+  SELECT path.end_node FROM ancestry
+    CROSS JOIN resolution_paths path INDEXED BY resolution_paths_forward
+      ON path.blob_id=?1 AND path.start_node=ancestry.node
+    WHERE path.start_lead_local IS NULL AND path.start_lead_identity IS NULL
+      AND path.end_node>=0 AND path.root_terminal IS NULL
+)
+SELECT ancestry.node, catalog.source_scope, path.end_node,
+ EXISTS(SELECT 1 FROM resolution_paths seed INDEXED BY resolution_paths_forward
+        WHERE seed.blob_id=?1 AND seed.start_node=?2 AND seed.end_node=ancestry.node
+          AND (seed.end_lead_local IS NOT NULL OR seed.end_lead_identity IS NOT NULL)),
+ catalog.local_key,
+ (path.end_node IS NOT NULL AND destination.local_key IS NOT NULL
+  AND destination.kind=1 AND destination.source_scope IS NULL
+  AND json_array_length(path.body, '$[10]') > 0
+  AND NOT EXISTS (
+    SELECT 1 FROM json_each(path.body, '$[10]') AS item
+    LEFT JOIN resolution_gap_reasons reason
+      ON reason.blob_id=?1 AND reason.reason=json_extract(item.value, '$[1]')
+    WHERE json_extract(item.value, '$[0]') IS NOT ?3
+       OR reason.origin IS NULL OR reason.origin NOT IN (SELECT value FROM json_each(?4))
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM resolution_paths continuation INDEXED BY resolution_paths_forward
+    WHERE continuation.blob_id=?1 AND continuation.start_node=path.end_node
+      AND continuation.start_lead_local IS NULL AND continuation.start_lead_identity IS NULL
+      AND continuation.end_node>=0 AND continuation.root_terminal IS NULL
+      AND json_array_length(continuation.body, '$[10]')=0
+  ))
+FROM ancestry
+LEFT JOIN resolution_node_catalog catalog ON catalog.blob_id=?1 AND catalog.local_key=ancestry.node
+LEFT JOIN resolution_paths path INDEXED BY resolution_paths_forward
+  ON path.blob_id=?1 AND path.start_node=ancestry.node
+ AND path.start_lead_local IS NULL AND path.start_lead_identity IS NULL
+ AND path.end_node>=0 AND path.root_terminal IS NULL
+LEFT JOIN resolution_node_catalog destination
+  ON destination.blob_id=?1 AND destination.local_key=path.end_node
+"#;
+
+/// Declaration and root-import candidates for the reference's exact lookup.
+/// Import paths retain the existing Rust named-versus-glob precedence rule.
+pub(crate) const GENERATED_ITEM_ENCLOSING_BINDING_SQL: &str = r#"
+WITH lookup(symbol, identity) AS (
+  SELECT DISTINCT end_lead_local, end_lead_identity
+  FROM resolution_paths INDEXED BY resolution_paths_forward
+  WHERE blob_id=?1 AND start_node=?2
+    AND (end_lead_local IS NOT NULL OR end_lead_identity IS NOT NULL)
+)
+SELECT 0, target.key, path.start_node, 0
+FROM lookup CROSS JOIN json_each(?3) target
+CROSS JOIN resolution_paths path INDEXED BY resolution_paths_reverse
+  ON path.blob_id=?1 AND path.end_node=target.value
+WHERE target.value>=0 AND path.start_node>=0 AND path.start_lead_local IS lookup.symbol
+  AND path.start_lead_identity IS lookup.identity
+UNION ALL
+SELECT 1, NULL, path.start_node,
+  CASE WHEN json_extract(path.body,'$[8][#-1][1]')=1 THEN 1 ELSE 0 END
+FROM lookup
+CROSS JOIN resolution_paths path INDEXED BY resolution_paths_root_terminal
+  ON path.blob_id=?1 AND path.root_terminal=lookup.identity
+WHERE path.start_node>=0 AND path.start_lead_local IS lookup.symbol
+  AND path.start_lead_identity IS lookup.identity
+"#;
 
 pub(crate) fn frontier_completion_sql() -> String {
     FRONTIER_COMPLETION_SQL.replace(

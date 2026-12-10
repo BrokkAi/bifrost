@@ -246,16 +246,12 @@ fn retained_subject_size_counts_both_allocations() {
     );
 
     let flow = ExplanationSubject::FlowCandidate {
-        source: ExplanationPosition {
-            path: String::from("a.ts"),
-            byte_start: 0,
-            byte_end: 0,
-        },
-        observation: ExplanationPosition {
-            path: "long-observation.ts".to_string(),
-            byte_start: 0,
-            byte_end: 0,
-        },
+        source: ExplanationPosition::from_candidate(
+            &ExplanationCandidate::at_offset("a.ts", 0).unwrap(),
+        ),
+        observation: ExplanationPosition::from_candidate(
+            &ExplanationCandidate::at_offset("long-observation.ts", 0).unwrap(),
+        ),
     };
     assert_eq!(
         flow.retained_size(),

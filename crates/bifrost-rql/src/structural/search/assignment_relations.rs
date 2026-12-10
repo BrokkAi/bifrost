@@ -20,11 +20,21 @@ use brokk_bifrost_analysis::analyzer::{
     python_overwritten_local_candidates, rust_dead_write_macro_sources_by_binding,
     single_target_overwritten_local_candidates,
 };
-use brokk_bifrost_flow::flow_state::{
-    BindingInitializationAnswer, DeadWriteAnswer, FlowCertainty, FlowRelation, FlowStateAxis,
-    FlowStateCompleteness, FlowStateDerivation, FlowStateIncompleteReason, FlowStateRequest,
-    FlowSubject, OverwrittenUnreadAnswer, SameEvaluationAnswer, StateEventClass, StateEventRow,
-};
+use brokk_bifrost_flow_api::flow_state::BindingInitializationAnswer;
+use brokk_bifrost_flow_api::flow_state::DeadWriteAnswer;
+use brokk_bifrost_flow_api::flow_state::FlowStateAxisSet;
+use brokk_bifrost_flow_api::flow_state::FlowStateCompleteness;
+use brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason;
+use brokk_bifrost_flow_api::flow_state::FlowSubject;
+use brokk_bifrost_flow_api::flow_state::OverwrittenUnreadAnswer;
+use brokk_bifrost_flow_api::flow_state::SameEvaluationAnswer;
+use brokk_bifrost_flow_api::flow_state::StateEventRow;
+use brokk_bifrost_flow_lib::flow_state::FlowCertainty;
+use brokk_bifrost_flow_lib::flow_state::FlowRelation;
+use brokk_bifrost_flow_lib::flow_state::FlowStateAxis;
+use brokk_bifrost_flow_lib::flow_state::FlowStateDerivation;
+use brokk_bifrost_flow_lib::flow_state::FlowStateRequest;
+use brokk_bifrost_flow_lib::flow_state::StateEventClass;
 
 const ASSIGNMENT_RELATION_ID_DOMAIN: &[u8] = b"bifrost.code_query.assignment_relation.v1";
 const ASSIGNMENT_RELATION_AXES: &[FlowStateAxis] = &[
@@ -65,10 +75,12 @@ fn plain_c_candidate(candidate: CAssignmentCandidate) -> PlainAssignmentCandidat
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn assignment_relation_expansions<'a>(
     workspace: &'a WorkspaceAnalyzer,
     semantic: &mut semantic::SemanticQueryContext<'_>,
     flow_state_cache: &mut FlowStateTraversalCache<'a>,
+    environment_cache: &mut EnvironmentTraversalCache,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     procedure: &semantic::SemanticProcedureValue,
@@ -121,7 +133,100 @@ pub(super) fn assignment_relation_expansions<'a>(
             procedure,
         ));
     }
+    fill_written_binding_names(&mut expansions, environment_cache, workspace, procedure);
     expansions
+}
+
+fn fill_written_binding_names(
+    expansions: &mut [PipelineExpansion],
+    environment_cache: &mut EnvironmentTraversalCache,
+    workspace: &WorkspaceAnalyzer,
+    procedure: &semantic::SemanticProcedureValue,
+) {
+    use results::BindingNameUnknownReason as Unknown;
+    let semantics = procedure.handle.semantics();
+    let mut binding_index = None;
+    let mut php_tree = None;
+    let mut php_tree_loaded = false;
+    let is_php = procedure.handle.artifact().key().language().language() == Language::Php;
+    for expansion in expansions.iter_mut() {
+        let PipelineValue::AssignmentRelation(row) = &mut expansion.value else {
+            continue;
+        };
+        // Storage decides whether the written target can name a binding.
+        if matches!(row.storage_kind, "member" | "element" | "indirect") {
+            continue;
+        }
+        let Some(id) = row.target_value_id else {
+            row.name_reason = Some(Unknown::TargetUnresolved);
+            continue;
+        };
+        let id = u32::try_from(id).expect("assignment target originated as a ValueId");
+        let target = semantics
+            .value(crate::analyzer::semantic::ValueId::new(id))
+            .expect("assignment target belongs to the procedure");
+        match &target.kind {
+            SemanticValueKind::Parameter {
+                name: Some(name), ..
+            } => {
+                row.name = Some(name.to_string());
+            }
+            SemanticValueKind::Parameter { name: None, .. } => {
+                row.name_reason = Some(Unknown::TargetUnnamed);
+            }
+            SemanticValueKind::Local => {
+                let result = (|| {
+                    let mapping = semantics
+                        .source_mapping(target.source)
+                        .expect("validated local value source mapping");
+                    if mapping.kind != SourceMappingKind::Exact {
+                        return Err(Unknown::SourceMappingInexact);
+                    }
+                    let span = mapping.locator.anchor().span();
+                    let (start, end) = (span.start_byte() as usize, span.end_byte() as usize);
+                    let (start, end) = if is_php {
+                        if !php_tree_loaded {
+                            php_tree = environment_cache
+                                .php_assignment_tree_for(workspace.analyzer(), procedure);
+                            php_tree_loaded = true;
+                        }
+                        let tree = php_tree.as_ref().ok_or(Unknown::SyntaxUnavailable)?;
+                        let node = tree
+                            .root_node()
+                            .descendant_for_byte_range(start, end)
+                            .filter(|node| node.start_byte() == start && node.end_byte() == end)
+                            .ok_or(Unknown::SyntaxUnavailable)?;
+                        let name = brokk_bifrost_php::structural::php_variable_name_node(node)
+                            .ok_or(Unknown::SyntaxUnavailable)?;
+                        (name.start_byte(), name.end_byte())
+                    } else {
+                        (start, end)
+                    };
+                    let (environment, index) = binding_index.get_or_insert_with(|| {
+                        let environment = environment_cache
+                            .environment_for(workspace.analyzer(), procedure.file());
+                        let index = environment_cache.assignment_binding_index_for(
+                            workspace.analyzer(),
+                            procedure.file(),
+                            procedure.handle.artifact().key().revision().content(),
+                            &environment,
+                        );
+                        (environment, index)
+                    });
+                    match index.get(&(start, end)) {
+                        Some(Some(i)) => Ok(environment.bindings[*i].name.clone()),
+                        Some(None) => Err(Unknown::BinderAmbiguous),
+                        None => Err(Unknown::BinderMissing),
+                    }
+                })();
+                match result {
+                    Ok(name) => row.name = Some(name),
+                    Err(reason) => row.name_reason = Some(reason),
+                }
+            }
+            _ => row.name_reason = Some(Unknown::TargetUnnamed),
+        }
+    }
 }
 
 /// Whether this language dialect publishes the requested assignment relation.
@@ -219,11 +324,17 @@ fn ordinary_assignment_relation_expansions<'a>(
         unsupported.push(AssignmentRelationKind::FailedSwap.label());
     }
     if !unsupported.is_empty() {
+        // Unsupported assignment rows for this procedure stay in its file.
+        let _proof = GapCapture::local_diagnostic_proof(
+            CodeQueryDiagnosticCode::EffectDerivationIncomplete,
+            WorkspaceRelativePath::try_from_path(procedure.file().rel_path()).ok(),
+        );
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
             origin_paths: DiagnosticOriginPaths::single_file(procedure.file()),
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -233,10 +344,18 @@ fn ordinary_assignment_relation_expansions<'a>(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: language.config_label(),
-            message: format!(
-                "{} has unsupported assignment relations {unsupported:?} for dialect {}",
-                procedure.wire_id(),
-                dialect.stable_label()
+            message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!(
+                    "{} has unsupported assignment relations {unsupported:?} for dialect {}",
+                    procedure.wire_id(),
+                    dialect.stable_label()
+                ),
+                format_args!(
+                    "{} has unsupported assignment relations for dialect {}",
+                    procedure.wire_id(),
+                    dialect.stable_label()
+                ),
+                unsupported.iter(),
             ),
             exhausted_roots: Vec::new(),
             withheld_rows_path: Some(rel_path_string(procedure.file())),
@@ -260,11 +379,8 @@ fn ordinary_assignment_relation_expansions<'a>(
         plain_assignment_candidates(workspace, &procedure.handle, cancellation)
     };
     if !candidates.complete {
-        if DerivationExecutionCause::from_reason(
-            candidates.reason.unwrap_or(derivation_reason::UNKNOWN),
-        )
-        .is_some()
-        {
+        let reason = candidates.reason.unwrap_or(derivation_reason::UNKNOWN);
+        if DerivationExecutionCause::from_reason(reason).is_some() {
             brokk_bifrost_core::profiling::note_with(|| {
                 format!(
                     "policy.units unbounded origin={}:{} cause=candidate_derivation detail={:?}",
@@ -276,6 +392,14 @@ fn ordinary_assignment_relation_expansions<'a>(
             workspace.analyzer().mark_execution_dependent();
             semantic.join_reuse(EXECUTION_DEPENDENT);
         }
+        let _proof = (candidates.reason.is_some()
+            && DerivationExecutionCause::from_reason(reason).is_none())
+        .then(|| {
+            GapCapture::local_diagnostic_proof(
+                CodeQueryDiagnosticCode::EffectDerivationIncomplete,
+                WorkspaceRelativePath::try_from_path(procedure.file().rel_path()).ok(),
+            )
+        });
         diagnostics.push(super::QueryExecutionState::diagnostic(
             workspace.analyzer(),
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
@@ -283,6 +407,7 @@ fn ordinary_assignment_relation_expansions<'a>(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -292,7 +417,7 @@ fn ordinary_assignment_relation_expansions<'a>(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: language.config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "{} has incomplete assignment syntax qualification ({})",
                     procedure.wire_id(),
                     candidates.reason.unwrap_or(derivation_reason::UNKNOWN)
@@ -376,13 +501,148 @@ fn ordinary_assignment_relation_expansions<'a>(
         report_open_candidates(procedure, &expansions, diagnostics);
         return expansions;
     };
-    let state = flow_state_cache.for_materialized_procedure(
-        workspace,
-        procedure.file(),
-        outcome,
-        &procedure.handle,
-        cancellation,
-    );
+    // A closed distinct-binding decision precedes all same-evaluation and
+    // initialization proofs in the common qualifier. Unknown candidates also
+    // return without flow proofs. Keep C/C++ and swap pairs on full flow.
+    let narrow = (!cpp_family && pairs.is_empty()).then(|| {
+        flow_state_cache.for_materialized_procedure_axes(
+            workspace,
+            procedure.file(),
+            outcome.clone(),
+            &procedure.handle,
+            FlowStateAxisSet::of(OVERWRITTEN_UNREAD_AXES),
+            cancellation,
+        )
+    });
+    let narrow_decides_all = narrow.as_ref().is_some_and(|state| {
+        let Some(derivation) = state
+            .procedures
+            .iter()
+            .find(|derived| derived.procedure == procedure.handle.id())
+        else {
+            return false;
+        };
+        let origins = BindingOriginIndex::from_semantics(procedure.handle.semantics());
+        // Full flow can add a field or property read at a candidate's RHS range;
+        // that would make the full identity join ambiguous. Collect those spans
+        // once per procedure instead of rescanning every event per candidate.
+        let semantics = procedure.handle.semantics();
+        let property_read_spans = semantics
+            .points()
+            .iter()
+            .flat_map(|point| &point.events)
+            .filter(|event| {
+                matches!(
+                    event.effect,
+                    SemanticEffect::MemoryLoad {
+                        kind: MemoryAccessKind::Field | MemoryAccessKind::Property,
+                        ..
+                    }
+                )
+            })
+            .filter_map(|event| {
+                let span = semantics
+                    .source_mapping(event.source)?
+                    .locator
+                    .anchor()
+                    .span();
+                Some((span.start_byte() as usize, span.end_byte() as usize))
+            })
+            .collect::<HashSet<_>>();
+        let blockers = derivation
+            .completeness
+            .reasons()
+            .iter()
+            .filter(|reason| {
+                reason.blocks(FlowStateAxis::BindingEvents)
+                    && !matches!(
+                        reason,
+                        FlowStateIncompleteReason::BindingWithoutEstablishment { .. }
+                    )
+            })
+            .collect::<Vec<_>>();
+        let structural_incomplete = (!candidates.complete || !blockers.is_empty())
+            && blockers.iter().all(|reason| match reason {
+                FlowStateIncompleteReason::AxisUnsupported(axis) => match axis {
+                    FlowStateAxis::BindingEvents => true,
+                    FlowStateAxis::PropertyEvents
+                    | FlowStateAxis::ReachingRelation
+                    | FlowStateAxis::DominanceRelation
+                    | FlowStateAxis::PropertyReachingRelation
+                    | FlowStateAxis::PropertyDominanceRelation
+                    | FlowStateAxis::SameEvaluationRelation => false,
+                },
+                FlowStateIncompleteReason::LoweringGap { kind, .. } => match kind {
+                    SemanticGapKind::Ambiguous
+                    | SemanticGapKind::Unknown
+                    | SemanticGapKind::Unsupported
+                    | SemanticGapKind::Unproven => true,
+                    SemanticGapKind::ExceededBudget => false,
+                },
+                FlowStateIncompleteReason::NoSemanticProvider
+                | FlowStateIncompleteReason::SemanticProviderFailed { .. }
+                | FlowStateIncompleteReason::SemanticAnalysisPartial { .. }
+                | FlowStateIncompleteReason::Cancelled
+                | FlowStateIncompleteReason::SourceGenerationChanged
+                | FlowStateIncompleteReason::BindingScopeLivenessUnavailable { .. }
+                | FlowStateIncompleteReason::ControlProjectionRejected { .. }
+                | FlowStateIncompleteReason::ModeledControlProjectionIncomplete { .. }
+                | FlowStateIncompleteReason::GoPanicTerminatorUnproven
+                | FlowStateIncompleteReason::NoStructuralFacts
+                | FlowStateIncompleteReason::BudgetExhausted { .. }
+                | FlowStateIncompleteReason::PropertyBaseNotCanonical { .. }
+                | FlowStateIncompleteReason::SelectedPropertyEndpointUnavailable { .. }
+                | FlowStateIncompleteReason::BindingWithoutEstablishment { .. }
+                | FlowStateIncompleteReason::BindingStateNotClosed { .. }
+                | FlowStateIncompleteReason::PropertyProviderUnavailable
+                | FlowStateIncompleteReason::PropertySnapshotBudgetExhausted { .. }
+                | FlowStateIncompleteReason::PropertyProviderFailed { .. }
+                | FlowStateIncompleteReason::PropertyAnalysisPartial { .. }
+                | FlowStateIncompleteReason::PropertyReaching { .. }
+                | FlowStateIncompleteReason::PropertyAxesNotDerived => false,
+            });
+        candidates
+            .rows
+            .iter()
+            .all(|candidate| match candidate.verdict {
+                PlainAssignmentVerdict::Excluded => true,
+                PlainAssignmentVerdict::Unknown => true,
+                PlainAssignmentVerdict::Supported => {
+                    let property_read_at_rhs = candidate
+                        .rhs_identifier_range
+                        .as_ref()
+                        .or(candidate.rhs_range.as_ref())
+                        .is_some_and(|rhs| {
+                            property_read_spans.contains(&(rhs.start_byte, rhs.end_byte))
+                        });
+                    let identities = exact_assignment_bindings(derivation, &origins, candidate)
+                        .filter(|&(target, rhs)| {
+                            binding_identities_are_closed(
+                                procedure,
+                                derivation,
+                                &origins,
+                                &[target, rhs],
+                            )
+                        });
+                    (structural_incomplete && identities.is_none())
+                        || (!property_read_at_rhs
+                            && identities.is_some_and(|(target, rhs)| target != rhs))
+                }
+            })
+    });
+    #[cfg(test)]
+    let narrow_decides_all = narrow_decides_all && !flow_state_cache.force_full_for_test;
+    let state = if narrow_decides_all {
+        narrow.expect("a deciding narrow state exists")
+    } else {
+        flow_state_cache.for_materialized_procedure(
+            workspace,
+            procedure.file(),
+            outcome,
+            &procedure.handle,
+            cancellation,
+        )
+    };
     let Some(derivation) = state
         .procedures
         .iter()
@@ -458,7 +718,10 @@ fn ordinary_assignment_relation_expansions<'a>(
     let uncancelled = CancellationToken::new();
     let mut request = FlowStateRequest::new(
         cancellation.unwrap_or(&uncancelled),
-        brokk_bifrost_flow::flow_state::FlowStateRequestMemos::new(workspace.retention_budget()),
+        brokk_bifrost_flow_lib::flow_state::FlowStateRequestMemos::new(
+            workspace.retention_budget(),
+        ),
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
     );
     let mut definitions = NonbindingDefinitions::default();
     let mut deferred = Vec::new();
@@ -566,22 +829,28 @@ fn ordinary_assignment_relation_expansions<'a>(
             }
         };
         let diagnostic_start = diagnostics.len();
-        flow_state_cache.report_completeness(
-            workspace.analyzer(),
-            &procedure.wire_id(),
-            Some(procedure),
-            language,
-            &completeness,
-            if cpp_family {
-                ASSIGNMENT_RELATION_AXES
-            } else {
-                &[FlowStateAxis::BindingEvents]
-            },
-            derivation.generation,
-            diagnostics,
-        );
         // These diagnostics withhold this procedure's candidate rows, and `row`
         // builds every assignment row in the procedure's file.
+        {
+            let _proof = GapCapture::local_diagnostic_proof(
+                CodeQueryDiagnosticCode::FlowStateAxisUnsupported,
+                WorkspaceRelativePath::try_from_path(procedure.file().rel_path()).ok(),
+            );
+            flow_state_cache.report_completeness(
+                workspace.analyzer(),
+                &procedure.wire_id(),
+                Some(procedure),
+                language,
+                &completeness,
+                if cpp_family {
+                    ASSIGNMENT_RELATION_AXES
+                } else {
+                    &[FlowStateAxis::BindingEvents]
+                },
+                derivation.generation,
+                diagnostics,
+            );
+        }
         for diagnostic in &mut diagnostics[diagnostic_start..] {
             diagnostic.withheld_rows_path = Some(rel_path_string(procedure.file()));
         }
@@ -649,11 +918,12 @@ fn dead_write_expansions<'a>(
         .materialized_outcome(procedure.file())
         .ok()
         .and_then(|outcome| {
-            let file_state = flow_state_cache.for_materialized_procedure(
+            let file_state = flow_state_cache.for_materialized_procedure_axes(
                 workspace,
                 procedure.file(),
                 outcome,
                 &procedure.handle,
+                FlowStateAxisSet::of(OVERWRITTEN_UNREAD_AXES),
                 cancellation,
             );
             flow_state_cache.report_completeness(
@@ -717,11 +987,21 @@ fn dead_write_expansions<'a>(
         }
     }
     if !candidates.complete {
+        let _proof = candidates.reason.and_then(|reason| {
+            DerivationExecutionCause::from_reason(reason)
+                .is_none()
+                .then(|| {
+                    GapCapture::local_diagnostic_proof(
+                        CodeQueryDiagnosticCode::EffectDerivationIncomplete,
+                        WorkspaceRelativePath::try_from_path(procedure.file().rel_path()).ok(),
+                    )
+                })
+        });
         let mut diagnostic = super::incomplete_diagnostic(
             CodeQueryDiagnosticCode::EffectDerivationIncomplete,
             brokk_bifrost_rql::Incompleteness::Content,
             dialect.language().config_label(),
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "{} has incomplete dead-write candidate discovery ({})",
                 procedure.wire_id(),
                 candidates.reason.unwrap_or(derivation_reason::UNKNOWN)
@@ -729,6 +1009,7 @@ fn dead_write_expansions<'a>(
             Vec::new(),
         );
         diagnostic.source = procedure.diagnostic_source();
+        diagnostic.record_source_gap_site();
         diagnostic.withheld_rows_path = Some(rel_path_string(procedure.file()));
         diagnostic.origin_paths = DiagnosticOriginPaths::single_file(procedure.file());
         diagnostics.push(diagnostic);
@@ -758,7 +1039,7 @@ fn dead_write_expansions<'a>(
             CodeQueryDiagnosticCode::EffectDerivationIncomplete,
             brokk_bifrost_rql::Incompleteness::Content,
             dialect.language().config_label(),
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "{} dead-write formal parameter candidates are not enumerated: {}",
                 procedure.wire_id(),
                 if dialect.language() == Language::Rust {
@@ -770,6 +1051,7 @@ fn dead_write_expansions<'a>(
             Vec::new(),
         );
         diagnostic.source = procedure.diagnostic_source();
+        diagnostic.record_source_gap_site();
         diagnostic.origin_paths = DiagnosticOriginPaths::single_file(procedure.file());
         diagnostic.related = formal_sources
             .into_iter()
@@ -811,7 +1093,10 @@ fn dead_write_expansions<'a>(
     let uncancelled = CancellationToken::new();
     let mut request = FlowStateRequest::new(
         cancellation.unwrap_or(&uncancelled),
-        brokk_bifrost_flow::flow_state::FlowStateRequestMemos::new(workspace.retention_budget()),
+        brokk_bifrost_flow_lib::flow_state::FlowStateRequestMemos::new(
+            workspace.retention_budget(),
+        ),
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
     );
     if dialect.language() == Language::Rust {
         use crate::analyzer::semantic::workspace_oracle::value_flow::{
@@ -823,12 +1108,7 @@ fn dead_write_expansions<'a>(
         let mut inert = None;
         let mut discharged = HashSet::default();
         for gap in procedure.handle.semantics().gaps() {
-            let mut all_discharged = true;
-            let mut has_obligation = false;
             for logical in procedure.handle.semantics().logical_gaps_of(gap) {
-                has_obligation = true;
-                // An unavailable proof keeps the stored gap open. In
-                // particular, one inert owner never closes its siblings.
                 match logical_gap_is_discharged(
                     &workspace.semantic_oracle_provider(),
                     logical,
@@ -836,15 +1116,17 @@ fn dead_write_expansions<'a>(
                     &mut cleanup_request,
                     &mut inert,
                 ) {
-                    Ok(GapDischargeVerdict::Discharged) => {}
-                    Ok(_) | Err(_) => {
-                        all_discharged = false;
-                        break;
+                    Ok(GapDischargeVerdict::Discharged) if !cleanup_request.stop_observed() => {
+                        discharged.insert(logical.key());
                     }
+                    Ok(_) | Err(_) => {}
+                }
+                if cleanup_request.stop_observed() {
+                    break;
                 }
             }
-            if has_obligation && all_discharged && !cleanup_request.stop_observed() {
-                discharged.insert(gap.id);
+            if cleanup_request.stop_observed() {
+                break;
             }
         }
         request = request.with_discharged_observation_gaps(procedure.handle.clone(), discharged);
@@ -994,11 +1276,16 @@ fn overwritten_unread_expansions<'a>(
             | crate::analyzer::LanguageDialect::Standard(Language::Cpp)
     );
     if !supports_relation(dialect, AssignmentRelationKind::OverwrittenUnread) {
+        let _proof = GapCapture::local_diagnostic_proof(
+            CodeQueryDiagnosticCode::EffectDerivationIncomplete,
+            WorkspaceRelativePath::try_from_path(procedure.file().rel_path()).ok(),
+        );
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
             origin_paths: DiagnosticOriginPaths::single_file(procedure.file()),
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -1008,7 +1295,7 @@ fn overwritten_unread_expansions<'a>(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: dialect.language().config_label(),
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "{} has unsupported overwritten-unread assignment relation for dialect {}",
                 procedure.wire_id(),
                 dialect.stable_label()
@@ -1067,11 +1354,8 @@ fn overwritten_unread_expansions<'a>(
         }
     }
     if !candidates.complete {
-        if DerivationExecutionCause::from_reason(
-            candidates.reason.unwrap_or(derivation_reason::UNKNOWN),
-        )
-        .is_some()
-        {
+        let reason = candidates.reason.unwrap_or(derivation_reason::UNKNOWN);
+        if DerivationExecutionCause::from_reason(reason).is_some() {
             brokk_bifrost_core::profiling::note_with(|| {
                 format!(
                     "policy.units unbounded origin={}:{} cause=candidate_derivation detail={:?}",
@@ -1083,6 +1367,14 @@ fn overwritten_unread_expansions<'a>(
             workspace.analyzer().mark_execution_dependent();
             semantic.join_reuse(EXECUTION_DEPENDENT);
         }
+        let _proof = (candidates.reason.is_some()
+            && DerivationExecutionCause::from_reason(reason).is_none())
+        .then(|| {
+            GapCapture::local_diagnostic_proof(
+                CodeQueryDiagnosticCode::EffectDerivationIncomplete,
+                WorkspaceRelativePath::try_from_path(procedure.file().rel_path()).ok(),
+            )
+        });
         diagnostics.push(super::QueryExecutionState::diagnostic(
             workspace.analyzer(),
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
@@ -1090,6 +1382,7 @@ fn overwritten_unread_expansions<'a>(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -1099,7 +1392,7 @@ fn overwritten_unread_expansions<'a>(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: dialect.language().config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "{} has incomplete overwritten-local syntax qualification ({})",
                     procedure.wire_id(),
                     candidates.reason.unwrap_or(derivation_reason::UNKNOWN)
@@ -1140,11 +1433,12 @@ fn overwritten_unread_expansions<'a>(
         report_open_candidates(procedure, &expansions, diagnostics);
         return expansions;
     };
-    let state = flow_state_cache.for_materialized_procedure(
+    let state = flow_state_cache.for_materialized_procedure_axes(
         workspace,
         procedure.file(),
         outcome,
         &procedure.handle,
+        FlowStateAxisSet::of(OVERWRITTEN_UNREAD_AXES),
         cancellation,
     );
     let Some(derivation) = state
@@ -1183,7 +1477,10 @@ fn overwritten_unread_expansions<'a>(
     let uncancelled = CancellationToken::new();
     let mut request = FlowStateRequest::new(
         cancellation.unwrap_or(&uncancelled),
-        brokk_bifrost_flow::flow_state::FlowStateRequestMemos::new(workspace.retention_budget()),
+        brokk_bifrost_flow_lib::flow_state::FlowStateRequestMemos::new(
+            workspace.retention_budget(),
+        ),
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
     );
     let mut expansions = Vec::with_capacity(candidates.rows.len());
     for candidate in candidates.rows {
@@ -1280,9 +1577,9 @@ fn overwritten_unread_expansions<'a>(
                     incomplete = Some("overwrite_proof_open");
                     incomplete_reasons.extend(reasons.iter().cloned());
                     let cause = reasons.iter().find_map(|reason| match reason {
-                        brokk_bifrost_flow::flow_state::FlowStateIncompleteReason::Cancelled => Some(DerivationExecutionCause::Cancelled),
-                        brokk_bifrost_flow::flow_state::FlowStateIncompleteReason::BudgetExhausted { .. }
-                        | brokk_bifrost_flow::flow_state::FlowStateIncompleteReason::PropertySnapshotBudgetExhausted { .. } => Some(DerivationExecutionCause::Budget),
+                        brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason::Cancelled => Some(DerivationExecutionCause::Cancelled),
+                        brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason::BudgetExhausted { .. }
+                        | brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason::PropertySnapshotBudgetExhausted { .. } => Some(DerivationExecutionCause::Budget),
                         _ => None,
                     });
                     if request.refusal_count() > 0 {
@@ -1296,6 +1593,12 @@ fn overwritten_unread_expansions<'a>(
                         workspace.analyzer().mark_execution_dependent();
                         semantic.join_reuse(EXECUTION_DEPENDENT);
                     }
+                    let _proof = (cause.is_none() && request.refusal_count() == 0).then(|| {
+                        GapCapture::local_diagnostic_proof(
+                            CodeQueryDiagnosticCode::EffectDerivationIncomplete,
+                            WorkspaceRelativePath::try_from_path(procedure.file().rel_path()).ok(),
+                        )
+                    });
                     diagnostics.push(super::QueryExecutionState::diagnostic(
                         workspace.analyzer(),
                         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
@@ -1303,6 +1606,7 @@ fn overwritten_unread_expansions<'a>(
                             ambiguity_sites: Vec::new(),
                             has_non_utf8_refusal: false,
                             refusal_sites: Default::default(),
+                            undecided_call_sites: Default::default(),
                             call_relation_facts: None,
                             uses_omissions: Vec::new(),
                             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -1396,7 +1700,7 @@ fn overwritten_row(
     proof: &'static str,
     coverage: EffectCoverage,
     reason: Option<&'static str>,
-    replacement_events: Vec<brokk_bifrost_flow::flow_state::StateEventRow>,
+    replacement_events: Vec<brokk_bifrost_flow_api::flow_state::StateEventRow>,
 ) -> PipelineExpansion {
     let storage_kind = if candidate.verdict == PlainAssignmentVerdict::Supported {
         "ordinary_local"
@@ -1494,30 +1798,31 @@ fn report_open_candidates(
     open_reasons.sort_unstable();
     open_reasons.dedup();
     if !open_reasons.is_empty() {
-        let mut diagnostic = super::incomplete_diagnostic(
-            CodeQueryDiagnosticCode::EffectDerivationIncomplete,
-            brokk_bifrost_rql::Incompleteness::Content,
-            procedure
-                .handle
-                .artifact()
-                .key()
-                .language()
-                .language()
-                .config_label(),
-            brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
-                format_args!(
-                    "{} has open assignment-relation candidates: {open_reasons:?}",
-                    procedure.wire_id()
+        let mut diagnostic =
+            brokk_bifrost_rql_api::structural::results::incomplete_file_gap_diagnostic(
+                CodeQueryDiagnosticCode::EffectDerivationIncomplete,
+                procedure
+                    .handle
+                    .artifact()
+                    .key()
+                    .language()
+                    .language()
+                    .config_label(),
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                    format_args!(
+                        "{} has open assignment-relation candidates: {open_reasons:?}",
+                        procedure.wire_id()
+                    ),
+                    format_args!(
+                        "{} has open assignment-relation candidates",
+                        procedure.wire_id()
+                    ),
+                    open_reasons.iter(),
                 ),
-                format_args!(
-                    "{} has open assignment-relation candidates",
-                    procedure.wire_id()
-                ),
-                open_reasons.iter(),
-            ),
-            Vec::new(),
-        );
+                WorkspaceRelativePath::try_from_path(procedure.file().rel_path()).ok(),
+            );
         diagnostic.source = procedure.diagnostic_source();
+        diagnostic.record_source_gap_site();
         let mut seen = HashSet::default();
         diagnostic.related = expansions
             .iter()
@@ -1565,6 +1870,10 @@ fn write_liveness_open_reason(
         ModeledControlProjectionIncomplete { detail } => Out::ModeledControlProjectionIncomplete {
             detail: detail.clone(),
         },
+        GoPanicTerminatorUnproven => Out::SemanticAnalysisPartial {
+            detail: "the Go panic terminator is not proven to refer to the predeclared builtin"
+                .into(),
+        },
         NoStructuralFacts => Out::NoStructuralFacts,
         LoweringGap {
             capability,
@@ -1605,7 +1914,8 @@ fn write_liveness_open_reason(
         | PropertyProviderFailed { .. }
         | PropertyAnalysisPartial { .. }
         | PropertySnapshotBudgetExhausted { .. }
-        | PropertyReaching { .. } => {
+        | PropertyReaching { .. }
+        | PropertyAxesNotDerived => {
             unreachable!("dead-write proof returned a nonbinding reason: {reason:?}")
         }
     }
@@ -1614,7 +1924,7 @@ fn write_liveness_open_reason(
 fn with_flow_reasons(
     mut expansion: PipelineExpansion,
     procedure: &semantic::SemanticProcedureValue,
-    reasons: &[brokk_bifrost_flow::flow_state::FlowStateIncompleteReason],
+    reasons: &[brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason],
 ) -> PipelineExpansion {
     let PipelineValue::AssignmentRelation(value) = &mut expansion.value else {
         unreachable!("assignment qualification returns an assignment row")
@@ -1890,7 +2200,16 @@ fn qualify_candidate(
             Some("different_binding"),
         );
     }
-    if identities.is_none() && !flow_complete {
+    // #18793: only a binding RHS has a binding identity to close. A static,
+    // constant or unresolved RHS has no binding origin, and the nonbinding
+    // proof below decides it from exact IR and declaration identity without
+    // reading flow state. A procedure-wide hole such as #18530's
+    // `DataDependency` value gap must not preempt that proof.
+    let rhs_has_binding_origin = candidate
+        .rhs_value
+        .and_then(|value| origins.unique_binding_origin(value))
+        .is_some();
+    if identities.is_none() && !flow_complete && rhs_has_binding_origin {
         return row(
             procedure,
             candidate,
@@ -2069,7 +2388,7 @@ fn qualify_failed_swap(
     let open =
         |rhs_read,
          reason,
-         reasons: &[brokk_bifrost_flow::flow_state::FlowStateIncompleteReason]| {
+         reasons: &[brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason]| {
             Some(with_flow_reasons(
                 swap_row(
                     procedure,
@@ -2626,6 +2945,8 @@ fn row(
     digest.push(verdict.as_bytes());
     pipeline_expansion(PipelineValue::AssignmentRelation(Box::new(
         AssignmentRelationValue {
+            name: None,
+            name_reason: None,
             related: Vec::new(),
             file: procedure.file().clone(),
             range: candidate.range,
@@ -2707,6 +3028,7 @@ mod tests {
             .file("src/other.rs", "fn other() {}\n")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
         let file = project.file("src/lib.rs");
         let mut context = semantic::SemanticQueryContext::new(
             &workspace,
@@ -2764,6 +3086,7 @@ mod tests {
             .file("src/lib.rs", source)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
         let file = project.file("src/lib.rs");
         let mut context = semantic::SemanticQueryContext::new(
             &workspace,
@@ -2805,6 +3128,7 @@ mod tests {
             &workspace,
             &mut context,
             &mut FlowStateTraversalCache::default(),
+            &mut EnvironmentTraversalCache::default(),
             None,
             &mut diagnostics,
             &procedure,
@@ -2818,6 +3142,370 @@ mod tests {
             )),
             "{diagnostics:#?}"
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18460: unknown destructuring candidates forced expensive full flow and timed out"
+    )]
+    fn unknown_assignment_uses_narrow_flow_and_preserves_open_output() {
+        for source in [
+            "fn f(mut a: i32, mut b: i32) { (a, b) = pair(); }",
+            "fn f(mut a: i32, mut b: i32) { a = a + 1; (a, b) = pair(); a = b; }",
+        ] {
+            let project = InlineTestProject::with_language(Language::Rust)
+                .file("src/lib.rs", source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+            let file = project.file("src/lib.rs");
+            let mut context = semantic::SemanticQueryContext::new(
+                &workspace,
+                None,
+                CodeQuerySemanticLimits::default(),
+            );
+            let [procedure]: [_; 1] = context
+                .procedure_of_source_range(
+                    &file,
+                    Range {
+                        start_byte: 3,
+                        end_byte: source.len(),
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    ContentIdentity::hash_bytes(source.as_bytes()),
+                )
+                .try_into()
+                .expect("one function");
+            let candidates = plain_assignment_candidates(&workspace, &procedure.handle, None);
+            assert!(
+                candidates
+                    .rows
+                    .iter()
+                    .any(|c| matches!(c.verdict, PlainAssignmentVerdict::Unknown))
+            );
+            if source.contains("a = a + 1") {
+                assert!(
+                    candidates
+                        .rows
+                        .iter()
+                        .any(|c| matches!(c.verdict, PlainAssignmentVerdict::Excluded))
+                );
+                assert!(
+                    candidates
+                        .rows
+                        .iter()
+                        .any(|c| matches!(c.verdict, PlainAssignmentVerdict::Supported))
+                );
+            }
+            let filter = AssignmentRelationFilter {
+                relations: vec![AssignmentRelationKind::SelfAssignment],
+            };
+            let mut narrow = FlowStateTraversalCache::default();
+            let mut narrow_diagnostics = Vec::new();
+            let rows = ordinary_assignment_relation_expansions(
+                &workspace,
+                &mut context,
+                &mut narrow,
+                None,
+                &mut narrow_diagnostics,
+                &procedure,
+                &filter,
+            );
+            assert_eq!(
+                narrow.requested_axes,
+                vec![FlowStateAxisSet::of(OVERWRITTEN_UNREAD_AXES)]
+            );
+            assert!(rows.iter().any(|row| matches!(&row.value, PipelineValue::AssignmentRelation(value) if value.coverage == EffectCoverage::Open && value.verdict == "unknown")));
+            assert!(
+                narrow_diagnostics
+                    .iter()
+                    .any(|d| d.code == CodeQueryDiagnosticCode::EffectDerivationIncomplete)
+            );
+            let mut full = FlowStateTraversalCache::default();
+            full.force_full_for_test = true;
+            let mut full_diagnostics = Vec::new();
+            let full_rows = ordinary_assignment_relation_expansions(
+                &workspace,
+                &mut context,
+                &mut full,
+                None,
+                &mut full_diagnostics,
+                &procedure,
+                &filter,
+            );
+            assert_eq!(
+                full.requested_axes,
+                vec![
+                    FlowStateAxisSet::of(OVERWRITTEN_UNREAD_AXES),
+                    FlowStateAxisSet::ALL
+                ]
+            );
+            assert_eq!(
+                rows.iter()
+                    .map(|r| format!("{:?}", r.value))
+                    .collect::<Vec<_>>(),
+                full_rows
+                    .iter()
+                    .map(|r| format!("{:?}", r.value))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                format!("{narrow_diagnostics:?}"),
+                format!("{full_diagnostics:?}")
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18460: a narrow cached flow derivation must not answer the full fallback"
+    )]
+    fn self_assignment_fallback_derives_full_axes() {
+        let source = "fn f(mut a: i32) { a = a; }";
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+        let file = project.file("src/lib.rs");
+        let mut context = semantic::SemanticQueryContext::new(
+            &workspace,
+            None,
+            CodeQuerySemanticLimits::default(),
+        );
+        let [procedure]: [_; 1] = context
+            .procedure_of_source_range(
+                &file,
+                Range {
+                    start_byte: 3,
+                    end_byte: source.len(),
+                    start_line: 1,
+                    end_line: 1,
+                },
+                ContentIdentity::hash_bytes(source.as_bytes()),
+            )
+            .try_into()
+            .expect("one function");
+        let mut cache = FlowStateTraversalCache::default();
+        let rows = ordinary_assignment_relation_expansions(
+            &workspace,
+            &mut context,
+            &mut cache,
+            None,
+            &mut Vec::new(),
+            &procedure,
+            &AssignmentRelationFilter {
+                relations: vec![AssignmentRelationKind::SelfAssignment],
+            },
+        );
+        assert!(rows.iter().any(|row| matches!(&row.value,
+            PipelineValue::AssignmentRelation(value) if value.verdict == "self_assignment")));
+        let expected = vec![
+            FlowStateAxisSet::of(OVERWRITTEN_UNREAD_AXES),
+            FlowStateAxisSet::ALL,
+        ];
+        assert_eq!(cache.requested_axes, expected);
+        // FlowStateCacheScope::complete_superset permits full-to-narrow reuse only.
+        assert_eq!(
+            cache.derived_axes,
+            vec![
+                FlowStateAxisSet::of(OVERWRITTEN_UNREAD_AXES).derived_for(),
+                FlowStateAxisSet::ALL
+            ]
+        );
+    }
+
+    #[test]
+    fn assignment_fixture_narrow_full_parity() {
+        // The distinct-local controls are taken from assignment_lints policy fixtures.
+        for (path, source, marker) in [
+            (
+                "Sample.java",
+                "class Safe { void check() { int a = 1; int b = 2; a = b; b = 3; } }",
+                "a = b",
+            ),
+            (
+                "sample.js",
+                "function safe() { let a = 1; let b = 2; a = b; b = 3; }",
+                "a = b",
+            ),
+            (
+                "sample.ts",
+                "function safe() { let a = 1; let b = 2; a = b; b = 3; }",
+                "a = b",
+            ),
+            (
+                "sample.py",
+                "def f(y):\n    x = 1\n    x = y\n    return x\n",
+                "x = y",
+            ),
+            (
+                "Sample.cs",
+                "class Sample { int F(int y) { int x = 1; x = y; return x; } }",
+                "x = y",
+            ),
+            (
+                "Sample.kt",
+                "fun f(y: Int): Int {\n    var x = 1\n    x = y\n    return x\n}\n",
+                "x = y",
+            ),
+            (
+                "main.go",
+                "package main\n\nfunc f(a, b int) int { a = b; return a }\n",
+                "a = b",
+            ),
+            (
+                "src/lib.rs",
+                "fn f(mut a: i32, b: i32) -> i32 { a = b; a }",
+                "a = b",
+            ),
+            (
+                "Sample.scala",
+                "object Sample { def f(y: Int): Int = { var x = 1; x = y; x } }",
+                "x = y",
+            ),
+            (
+                "sample.php",
+                "<?php function f($a, $b) { $a = $b; }",
+                "$a = $b",
+            ),
+            (
+                "sample.rb",
+                "def f(y)\n  x = 1\n  x = y\n  x\nend\n",
+                "x = y",
+            ),
+        ] {
+            let language = match path {
+                "Sample.java" => Language::Java,
+                "sample.js" => Language::JavaScript,
+                "sample.ts" => Language::TypeScript,
+                "sample.py" => Language::Python,
+                "Sample.cs" => Language::CSharp,
+                "Sample.kt" => Language::Kotlin,
+                "main.go" => Language::Go,
+                "src/lib.rs" => Language::Rust,
+                "Sample.scala" => Language::Scala,
+                "sample.php" => Language::Php,
+                "sample.rb" => Language::Ruby,
+                _ => unreachable!(),
+            };
+            let project = InlineTestProject::with_language(language)
+                .file(path, source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+            let file = project.file(path);
+            let mut context = semantic::SemanticQueryContext::new(
+                &workspace,
+                None,
+                CodeQuerySemanticLimits::default(),
+            );
+            assert!(source.contains(marker));
+            let outcome = context.materialized_outcome(&file).expect("artifact");
+            let artifact = outcome.available_value().expect("available artifact");
+            let offset = source.find(marker).unwrap();
+            let procedures = artifact.procedures();
+            let selected = procedures
+                .iter()
+                .filter(|procedure| {
+                    let span = procedure.locator().anchor().span();
+                    span.start_byte() as usize <= offset
+                        && span.end_byte() as usize >= offset + marker.len()
+                })
+                .min_by_key(|procedure| {
+                    let span = procedure.locator().anchor().span();
+                    span.end_byte() - span.start_byte()
+                })
+                .or_else(|| {
+                    procedures
+                        .iter()
+                        .filter(|procedure| {
+                            procedure.locator().anchor().span().start_byte() as usize <= offset
+                        })
+                        .max_by_key(|procedure| procedure.locator().anchor().span().start_byte())
+                })
+                .unwrap_or_else(|| panic!("{path}: no unique procedure"));
+            let handle = artifact.procedure_handle(selected.id()).expect("procedure");
+            let handle = context
+                .select_procedure(&file, handle)
+                .expect("selected procedure");
+            let procedure = semantic::SemanticProcedureValue::fixture(handle, file.clone(), source);
+            let filter = AssignmentRelationFilter {
+                relations: vec![AssignmentRelationKind::SelfAssignment],
+            };
+            let mut narrow = FlowStateTraversalCache::default();
+            let rows = ordinary_assignment_relation_expansions(
+                &workspace,
+                &mut context,
+                &mut narrow,
+                None,
+                &mut Vec::new(),
+                &procedure,
+                &filter,
+            );
+            let mut full = FlowStateTraversalCache::default();
+            full.force_full_for_test = true;
+            let full_rows = ordinary_assignment_relation_expansions(
+                &workspace,
+                &mut context,
+                &mut full,
+                None,
+                &mut Vec::new(),
+                &procedure,
+                &filter,
+            );
+            assert!(!rows.is_empty(), "{path}: production path returned no rows");
+            assert_eq!(rows.len(), full_rows.len(), "{path}");
+            for (row, full_row) in rows.iter().zip(&full_rows) {
+                let (
+                    PipelineValue::AssignmentRelation(row),
+                    PipelineValue::AssignmentRelation(full_row),
+                ) = (&row.value, &full_row.value)
+                else {
+                    panic!("{path}: unexpected row")
+                };
+                if narrow.requested_axes.len() == 1 {
+                    assert_ne!(full_row.verdict, "self_assignment", "{path}");
+                }
+                let mut normalized = full_row.clone();
+                if row.related.len() < full_row.related.len()
+                    && row.reason == Some("flow_state_incomplete")
+                    && full_row.reason == row.reason
+                {
+                    assert!(
+                        row.related
+                            .iter()
+                            .all(|r| full_row
+                                .related
+                                .iter()
+                                .any(|f| format!("{r:?}") == format!("{f:?}"))),
+                        "{path}"
+                    );
+                    normalized.related = row.related.clone();
+                }
+                if full_row.coverage == EffectCoverage::Open
+                    && full_row.reason == Some("flow_state_incomplete")
+                    && row.verdict == "different"
+                    && row.coverage == EffectCoverage::Exhaustive
+                    && row.proof == "exact"
+                {
+                    assert_eq!(narrow.requested_axes.len(), 1, "{path}");
+                    assert_eq!(full_row.verdict, "unknown", "{path}");
+                    // The row id includes the verdict; the open row also carries
+                    // incomplete-flow evidence that an exact decision no longer needs.
+                    normalized.id = row.id.clone();
+                    normalized.verdict = row.verdict;
+                    normalized.proof = row.proof;
+                    normalized.coverage = row.coverage;
+                    normalized.reason = row.reason;
+                    normalized.reason_codes = row.reason_codes.clone();
+                    normalized.open_reasons = row.open_reasons.clone();
+                    normalized.related = row.related.clone();
+                }
+                assert_eq!(format!("{row:?}"), format!("{normalized:?}"), "{path}");
+            }
+        }
     }
 
     #[test]
@@ -2869,6 +3557,7 @@ mod tests {
             brokk_bifrost_flow::flow_state::FlowStateRequestMemos::new(
                 workspace.retention_budget(),
             ),
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
         );
         let ordinary = qualify_candidate(
             &workspace,

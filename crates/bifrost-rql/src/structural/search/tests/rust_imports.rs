@@ -193,6 +193,186 @@ fn local_import_workspace() -> BuiltInlineTestProject {
         .build()
 }
 
+#[test]
+#[hardwon(
+    "fcca28debcc7: an unrelated import refresh refusal tainted a healthy forward query; 94c3bc91badc: except accepted an incomplete import operand"
+)]
+fn rust_import_refresh_refusal_is_scoped_to_the_demand() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['a','b','c']\nresolver='2'\n",
+        )
+        .file(
+            "a/Cargo.toml",
+            "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "a/src/lib.rs",
+            "mod dep; use crate::dep::Thing; pub fn healthy(_: Thing) {}\n",
+        )
+        .file("a/src/dep.rs", "pub struct Thing;\n")
+        .file(
+            "b/Cargo.toml",
+            "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "b/src/lib.rs",
+            "pub fn bad() {}\n#[cfg(custom_cfg)] pub fn unknown() {}\n",
+        )
+        .file(
+            "c/Cargo.toml",
+            "[package]\nname='c'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file("c/src/lib.rs", "pub fn empty() {}\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let query = |name: &str, path: &str, step: &str| {
+        CodeQuery::from_json(&json!({
+            "languages": ["rust"], "where": [path],
+            "match": {"kind": "function", "name": name},
+            "steps": [{"op": "file_of"}, {"op": step}], "result_detail": "full"
+        }))
+        .unwrap()
+    };
+    let run = |query: &CodeQuery, mode| {
+        execute_code_query_with_access_mode(
+            workspace.analyzer(),
+            query,
+            CodeQueryExecutionLimits::default(),
+            mode,
+            true,
+        )
+        .unwrap()
+    };
+    let healthy = query("healthy", "a/src/lib.rs", "imports_of");
+    let scan = run(&healthy, StructuralAccessMode::ScanOnly);
+    let auto = run(&healthy, StructuralAccessMode::Auto);
+    assert_eq!(scan.result.completion(), CodeQueryCompletion::Complete);
+    assert_eq!(auto.result.completion(), scan.result.completion());
+    assert_eq!(file_paths(&auto), file_paths(&scan));
+    assert!(file_paths(&auto).contains("a/src/dep.rs"));
+    assert!(
+        import_refresh_work(&auto).0 > import_refresh_work(&scan).0,
+        "Auto must attempt the refused workspace refresh before resolving the demand"
+    );
+    for query in [
+        query("bad", "b/src/lib.rs", "imports_of"),
+        query("healthy", "a/src/lib.rs", "importers_of"),
+    ] {
+        let result = run(&query, StructuralAccessMode::ScanOnly);
+        assert!(
+            matches!(result.result.completion(), CodeQueryCompletion::Incomplete { ref codes }
+            if codes.contains(&CodeQueryDiagnosticCode::SemanticAnalysisPartial)
+                && !codes.contains(&CodeQueryDiagnosticCode::UnsupportedImportAnalysis)),
+            "the demanded unavailable route must report Provider: {:?}",
+            result.result
+        );
+    }
+    let operand = |name: &str, path: &str| {
+        json!({
+            "languages": ["rust"], "where": [path],
+            "match": {"kind": "function", "name": name},
+            "steps": [{"op": "file_of"}, {"op": "imports_of"}]
+        })
+    };
+    let except = |name: &str, path: &str| {
+        CodeQuery::from_json(&json!({
+            "except": [operand("healthy", "a/src/lib.rs"), operand(name, path)],
+            "result_detail": "full"
+        }))
+        .unwrap()
+    };
+    let complete = run(
+        &except("empty", "c/src/lib.rs"),
+        StructuralAccessMode::ScanOnly,
+    );
+    assert_eq!(complete.result.completion(), CodeQueryCompletion::Complete);
+    assert_eq!(
+        file_paths(&complete),
+        BTreeSet::from(["a/src/dep.rs".to_owned()])
+    );
+    let incomplete = run(
+        &except("bad", "b/src/lib.rs"),
+        StructuralAccessMode::ScanOnly,
+    );
+    assert!(
+        file_paths(&incomplete).is_empty(),
+        "{:#?}",
+        incomplete.result
+    );
+    assert!(
+        matches!(incomplete.result.completion(), CodeQueryCompletion::Incomplete { ref codes }
+        if codes.contains(&CodeQueryDiagnosticCode::SemanticAnalysisPartial)),
+        "an unproven exclusion must report its provider gap: {:#?}",
+        incomplete.result
+    );
+
+    // A refusing source ordered before the demanded file must not spend the
+    // entire exact-fit refresh allowance on the unvisited suffix.
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['a','z']\nresolver='2'\n",
+        )
+        .file(
+            "a/Cargo.toml",
+            "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "a/src/lib.rs",
+            "pub fn bad() {}\n#[cfg(custom_cfg)] pub fn unknown() {}\n",
+        )
+        .file(
+            "z/Cargo.toml",
+            "[package]\nname='z'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "z/src/lib.rs",
+            "mod dep; use crate::dep::Thing; pub fn healthy(_: Thing) {}\n",
+        )
+        .file("z/src/dep.rs", "pub struct Thing;\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let limits = CodeQueryExecutionLimits {
+        max_scanned_files: 3,
+        ..CodeQueryExecutionLimits::default()
+    };
+    let run = |query: &CodeQuery, mode| {
+        execute_code_query_with_access_mode(workspace.analyzer(), query, limits, mode, true)
+            .unwrap()
+    };
+    let healthy = query("healthy", "z/src/lib.rs", "imports_of");
+    let scan = run(&healthy, StructuralAccessMode::ScanOnly);
+    let auto = run(&healthy, StructuralAccessMode::Auto);
+    assert_eq!(scan.result.completion(), CodeQueryCompletion::Complete);
+    assert_eq!(
+        auto.result.completion(),
+        scan.result.completion(),
+        "{:#?}",
+        auto.result
+    );
+    assert_eq!(file_paths(&auto), file_paths(&scan));
+    assert!(file_paths(&auto).contains("z/src/dep.rs"));
+    let bad = run(
+        &query("bad", "a/src/lib.rs", "imports_of"),
+        StructuralAccessMode::ScanOnly,
+    );
+    assert!(
+        matches!(bad.result.completion(), CodeQueryCompletion::Incomplete { ref codes }
+        if codes.contains(&CodeQueryDiagnosticCode::SemanticAnalysisPartial)),
+        "{:#?}",
+        bad.result
+    );
+    assert!(
+        bad.result.diagnostics.iter().any(|diagnostic| diagnostic
+            .message()
+            .contains("import route evidence unavailable")),
+        "{:#?}",
+        bad.result
+    );
+}
+
 fn file_paths(result: &DetailedCodeQueryResult) -> BTreeSet<String> {
     result
         .result
@@ -206,7 +386,7 @@ fn file_paths(result: &DetailedCodeQueryResult) -> BTreeSet<String> {
 }
 
 fn import_refresh_work(result: &DetailedCodeQueryResult) -> (u64, u64) {
-    let profile = result.profile.as_ref().expect("import query profile");
+    let profile = result.execution_profile().expect("import query profile");
     let adjacency_rows = u64::try_from(result.result.results.len()).expect("result count fits u64");
     (
         profile.work.import_files_resolved,
@@ -334,7 +514,11 @@ fn persisted_rust_import_adjacency_refreshes_after_derivation_rotation() {
     let warm = indexed_import_query(&workspace, &query);
     assert_eq!(import_refresh_work(&warm).0, 0);
     let store = workspace.store().expect("import graph store");
-    assert_eq!(store.take_import_graph_resolver_checks_for_test(), (2, 0));
+    assert_eq!(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .take_import_graph_resolver_checks_for_test(),
+        (2, 0)
+    );
     drop(workspace);
     drop(old_recipe);
 
@@ -349,7 +533,11 @@ fn persisted_rust_import_adjacency_refreshes_after_derivation_rotation() {
         import_refresh_work(&refreshed).0 > 0,
         "old graph was served without refresh"
     );
-    assert_eq!(store.take_import_graph_resolver_checks_for_test(), (2, 1));
+    assert_eq!(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .take_import_graph_resolver_checks_for_test(),
+        (2, 1)
+    );
     let fresh = indexed_import_query(
         &project.certified_workspace_analyzer(AnalyzerConfig::default()),
         &query,
@@ -404,19 +592,29 @@ fn persisted_rust_import_adjacency_refreshes_m5_reexport_origin() {
 
     // Reproduce the old writer's result for the fragment-local collision in
     // #11173. The two recipe versions share source bytes and declaration sites.
-    let collided: bool = store.conn.execute_fixture(|connection| {
-        connection
-            .query_row(
-                "SELECT EXISTS (
-                SELECT 1 FROM rust_resolution_unit_summary_exports AS export
+    use brokk_bifrost_analysis::analyzer::store::surface_relations::{RUST_RELATIONS, list_digest};
+    let rust_list = list_digest(RUST_RELATIONS);
+    let collided: bool =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .conn
+            .execute_fixture(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT EXISTS (
+                SELECT 1 FROM rust_resolution_unit_summary_exports_surface AS export
                 JOIN resolution_unit_summary_members AS declaring
                   ON declaring.summary_id = export.summary_id
                  AND declaring.member_ordinal = export.declaration_member_ordinal
                 JOIN resolution_unit_summary_members AS included
                   ON included.summary_id = export.summary_id AND included.rel_path = 'src/inc.rs'
+                JOIN surface_sets AS declaring_set
+                  ON declaring_set.blob_id = declaring.blob_id AND declaring_set.list_digest = ?1
+                JOIN surface_ids AS declaring_site
+                  ON declaring_site.set_id = declaring_set.set_id AND declaring_site.id_space = 0
+                 AND declaring_site.surface_ordinal = export.declaration_site_surface_ordinal
                 JOIN resolution_semantic_sites AS own_site
                   ON own_site.blob_id = declaring.blob_id
-                 AND own_site.source_site = export.declaration_site
+                 AND own_site.source_site = declaring_site.dense_id
                  AND own_site.semantic_role = 'definition'
                 JOIN resolution_semantic_sites AS inc_site
                   ON inc_site.blob_id = included.blob_id
@@ -432,24 +630,41 @@ fn persisted_rust_import_adjacency_refreshes_m5_reexport_origin() {
                   AND declaring.rel_path = 'src/lib.rs'
                   AND included.member_ordinal < declaring.member_ordinal
             )",
-                [],
-                |row| row.get(0),
-            )
-            .expect("check fragment-local collision")
-    });
+                        [rust_list],
+                        |row| row.get(0),
+                    )
+                    .expect("check fragment-local collision")
+            });
     assert!(
         collided,
         "old writer must prefer the included file at the colliding site"
     );
 
     let replace_origin = |from: &'static str, to: &'static str| {
-        let changed = store.conn.execute_fixture(move |connection| {
-            connection
-                .execute(
-                    "UPDATE rust_resolution_unit_summary_exports AS export
-                 SET declaration_member_ordinal = (
-                     SELECT member_ordinal FROM resolution_unit_summary_members
-                     WHERE summary_id = export.summary_id AND rel_path = ?2
+        let changed =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .conn
+                .execute_fixture(move |connection| {
+                    connection
+                        .execute(
+                            "UPDATE rust_resolution_unit_summary_exports_surface AS export
+                 SET (declaration_member_ordinal, declaration_site_surface_ordinal) = (
+                     SELECT replacement.member_ordinal, replacement_site.surface_ordinal
+                     FROM resolution_unit_summary_members AS declaring
+                     JOIN surface_sets AS declaring_set
+                       ON declaring_set.blob_id = declaring.blob_id AND declaring_set.list_digest = ?3
+                     JOIN surface_ids AS declaring_site
+                       ON declaring_site.set_id = declaring_set.set_id AND declaring_site.id_space = 0
+                      AND declaring_site.surface_ordinal = export.declaration_site_surface_ordinal
+                     JOIN resolution_unit_summary_members AS replacement
+                       ON replacement.summary_id = export.summary_id AND replacement.rel_path = ?2
+                     JOIN surface_sets AS replacement_set
+                       ON replacement_set.blob_id = replacement.blob_id AND replacement_set.list_digest = ?3
+                     JOIN surface_ids AS replacement_site
+                       ON replacement_site.set_id = replacement_set.set_id AND replacement_site.id_space = 0
+                      AND replacement_site.dense_id = declaring_site.dense_id
+                     WHERE declaring.summary_id = export.summary_id
+                       AND declaring.member_ordinal = export.declaration_member_ordinal
                  )
                  WHERE export.module_path = 'crate'
                    AND export.origin = 'declaration' AND export.name = 'Own'
@@ -457,10 +672,10 @@ fn persisted_rust_import_adjacency_refreshes_m5_reexport_origin() {
                      SELECT member_ordinal FROM resolution_unit_summary_members
                      WHERE summary_id = export.summary_id AND rel_path = ?1
                    )",
-                    [from, to],
-                )
-                .expect("install declaration member ordinal")
-        });
+                            (from, to, rust_list),
+                        )
+                        .expect("install declaration member and site ordinals")
+                });
         assert!(changed > 0, "expected Own's declaration in {from}");
     };
     replace_origin("src/lib.rs", "src/inc.rs");
@@ -471,7 +686,11 @@ fn persisted_rust_import_adjacency_refreshes_m5_reexport_origin() {
         BTreeSet::from(["src/facade.rs".to_owned(), "src/inc.rs".to_owned()])
     );
 
-    assert_eq!(store.take_import_graph_resolver_checks_for_test(), (1, 0));
+    assert_eq!(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .take_import_graph_resolver_checks_for_test(),
+        (1, 0)
+    );
     drop(workspace);
     drop(old_recipe);
 
@@ -487,7 +706,11 @@ fn persisted_rust_import_adjacency_refreshes_m5_reexport_origin() {
         file_paths(&refreshed),
         BTreeSet::from(["src/facade.rs".to_owned(), "src/lib.rs".to_owned()])
     );
-    assert_eq!(store.take_import_graph_resolver_checks_for_test(), (2, 1));
+    assert_eq!(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .take_import_graph_resolver_checks_for_test(),
+        (2, 1)
+    );
     let fresh = indexed_import_query(
         &project.certified_workspace_analyzer(AnalyzerConfig::default()),
         &query,
@@ -550,10 +773,10 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
         BTreeSet::from(["src/facade.rs".to_owned(), "src/lib.rs".to_owned()])
     );
     assert_eq!(
-        workspace_x
-            .store()
-            .expect("workspace X store")
-            .take_import_graph_resolver_checks_for_test(),
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace_x.store().expect("workspace X store").as_ref()
+        )
+        .take_import_graph_resolver_checks_for_test(),
         (1, 0)
     );
 
@@ -574,10 +797,13 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
     let old_derivation =
         brokk_bifrost_analysis::analyzer::store::rust_crates::derivation_identity_before_last_token(
         );
-    let changed = store_y.conn.execute_fixture(move |connection| {
-        let changed = connection
-            .execute(
-                "UPDATE rust_resolution_unit_summary_exports AS export
+    let changed =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_y.as_ref())
+            .conn
+            .execute_fixture(move |connection| {
+                let changed = connection
+                    .execute(
+                        "UPDATE rust_resolution_unit_summary_exports_surface AS export
                  SET declaration_member_ordinal = (
                      SELECT member_ordinal FROM resolution_unit_summary_members
                      WHERE summary_id = export.summary_id AND rel_path = 'src/inc.rs'
@@ -588,47 +814,57 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
                        SELECT summary_id FROM resolution_unit_summary_versions
                        WHERE valid_until IS NOT NULL
                    )",
-                [],
-            )
-            .expect("install pre-M5 declaration_member_ordinal on superseded X summary");
-        let walk_rows: Vec<[i64; 4]> = connection
-            .prepare(
-                "SELECT summary_id, forced, walk_unbounded, depth_capped
+                        [],
+                    )
+                    .expect("install pre-M5 declaration_member_ordinal on superseded X summary");
+                let walk_rows: Vec<[i64; 4]> = connection
+                    .prepare(
+                        "SELECT summary_id, forced, walk_unbounded, depth_capped
                  FROM rust_resolution_unit_summary_walk_state
                  WHERE summary_id IN (
                      SELECT summary_id FROM resolution_unit_summary_versions
                      WHERE valid_until IS NOT NULL
                  )",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        connection
-            .execute(
-                "UPDATE resolution_unit_summaries
+                    )
+                    .unwrap()
+                    .query_map([], |row| {
+                        Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                connection
+                    .execute(
+                        "UPDATE resolution_unit_summaries
                  SET derivation_identity = ?1
                  WHERE summary_id IN (
                      SELECT summary_id FROM resolution_unit_summary_versions
                      WHERE valid_until IS NOT NULL
                  )",
-                [old_derivation.as_slice()],
-            )
-            .expect("stamp superseded X summary with old recipe");
-        for row in walk_rows {
-            connection
-                .execute(
-                    "INSERT INTO rust_resolution_unit_summary_walk_state
+                        [old_derivation.as_slice()],
+                    )
+                    .expect("stamp superseded X summary with old recipe");
+                // The simulated old producer also published X's roster receipts.
+                let receipts = connection.execute(
+                    "INSERT INTO rust_unit_manifest_binding_receipts
+                     SELECT workspace_id, lang, generation, revision, roster, ?1, discovery_complete
+                     FROM rust_unit_manifest_binding_receipts
+                     WHERE revision = (SELECT MIN(valid_from) FROM resolution_unit_summary_versions WHERE lang = 'rust')
+                       AND discovery_complete = 1",
+                    [old_derivation.as_slice()],
+                ).expect("install historical old-recipe roster receipts");
+                assert_eq!(receipts, 2, "the simulated X roster must be certified");
+                for row in walk_rows {
+                    connection
+                        .execute(
+                            "INSERT INTO rust_resolution_unit_summary_walk_state
                      VALUES (?1, ?2, ?3, ?4)",
-                    row,
-                )
-                .expect("restore superseded X summary walk state");
-        }
-        changed
-    });
+                            row,
+                        )
+                        .expect("restore superseded X summary walk state");
+                }
+                changed
+            });
     assert!(
         changed > 0,
         "expected superseded X summary export rows for Own"
@@ -636,14 +872,14 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
 
     let query_for_hook = query.clone();
     let store_for_hook = store_y.clone();
-    store_y.set_before_import_graph_publish_hook_for_test(move || {
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_y.as_ref()).set_before_import_graph_publish_hook_for_test(move || {
         let _old_recipe = OldRustCrateRecipe::install();
         // #14928 requires an exact reconciliation marker for the selected Rust
         // revision and recipe when projecting `function` declarations. Save Y's
         // marker while simulating X's concurrent read under the older recipe,
         // then restore Y's marker before Y resumes.
         let saved: Vec<(String, i64, i64, Vec<u8>)> =
-            store_for_hook.conn.execute_fixture(move |conn| {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_for_hook.as_ref()).conn.execute_fixture(move |conn| {
                 let rows = conn
                     .prepare(
                         "SELECT workspace_id, generation, revision, derivation_identity
@@ -658,7 +894,7 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
                     .unwrap();
                 let x_rev: i64 = conn
                     .query_row(
-                        "SELECT MIN(valid_from) FROM rust_crate_versions WHERE lang = 'rust'",
+                        "SELECT MIN(valid_from) FROM resolution_unit_summary_versions WHERE lang = 'rust'",
                         [],
                         |row| row.get(0),
                     )
@@ -677,7 +913,7 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
         impl Drop for RestoreMarker {
             fn drop(&mut self) {
                 let saved = self.saved.clone();
-                self.store.conn.execute_fixture(move |conn| {
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(self.store.as_ref()).conn.execute_fixture(move |conn| {
                     for (workspace_id, generation, revision, derivation_identity) in saved {
                         conn.execute(
                             "UPDATE rust_crate_reconciliations
@@ -701,9 +937,9 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
             "older resolver replaces content X's graph with its own origin edge"
         );
         assert_eq!(
-            workspace_x
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace_x
                 .store()
-                .expect("workspace X store")
+                .expect("workspace X store").as_ref())
                 .take_import_graph_resolver_checks_for_test(),
             (2, 1),
             "older resolver misses on (X, new_resolver) before replacing it with (X, old_resolver)"
@@ -769,7 +1005,7 @@ fn persistent_rust_import_graph_reuses_edges_and_invalidates_reexport_routes() {
         serde_json::to_value(&warm.result).expect("warm result"),
         serde_json::to_value(&first.result).expect("first result")
     );
-    let warm_profile = warm.profile.as_ref().expect("warm profile");
+    let warm_profile = warm.execution_profile().expect("warm profile");
     assert_eq!(warm_profile.work.import_files_resolved, 0);
     assert_eq!(
         warm_profile.work.import_edges_resolved,
@@ -888,7 +1124,14 @@ fn auto_import_queries_reuse_persisted_sql_graph_across_workspace_builds() {
     )
     .expect("build durable import graph for Auto query");
     assert_eq!(first.result.completion(), CodeQueryCompletion::Complete);
-    assert!(first.profile.as_ref().unwrap().work.import_files_resolved > 0);
+    assert!(
+        first
+            .execution_profile()
+            .unwrap()
+            .work
+            .import_files_resolved
+            > 0
+    );
     assert!(file_paths(&first).contains("facade/src/lib.rs"));
 
     // MCP may rebuild its WorkspaceAnalyzer between requests. The durable
@@ -910,9 +1153,12 @@ fn auto_import_queries_reuse_persisted_sql_graph_across_workspace_builds() {
         serde_json::to_value(&warm.result).expect("warm result"),
         serde_json::to_value(&first.result).expect("first result")
     );
-    assert_eq!(warm.profile.as_ref().unwrap().work.import_files_resolved, 0);
     assert_eq!(
-        warm.profile.as_ref().unwrap().work.import_edges_resolved,
+        warm.execution_profile().unwrap().work.import_files_resolved,
+        0
+    );
+    assert_eq!(
+        warm.execution_profile().unwrap().work.import_edges_resolved,
         u64::try_from(file_paths(&warm).len()).expect("returned rows fit u64")
     );
 
@@ -968,8 +1214,7 @@ fn rust_candidate_dependencies_cover_add_edit_reexport_and_glob_changes() {
     assert!(file_paths(&file_added).contains("client/src/lib.rs"));
     assert_eq!(
         file_added
-            .profile
-            .as_ref()
+            .execution_profile()
             .expect("file add profile")
             .work
             .import_files_resolved,
@@ -988,8 +1233,7 @@ fn rust_candidate_dependencies_cover_add_edit_reexport_and_glob_changes() {
     assert!(file_paths(&added).contains("client/src/lib.rs"));
     assert_eq!(
         added
-            .profile
-            .as_ref()
+            .execution_profile()
             .expect("module declaration profile")
             .work
             .import_files_resolved,
@@ -1006,8 +1250,7 @@ fn rust_candidate_dependencies_cover_add_edit_reexport_and_glob_changes() {
         assert_incremental_matches_fresh(&project, &workspace, [api], &item_query);
     assert!(file_paths(&item).contains("client/src/lib.rs"));
     assert_eq!(
-        item.profile
-            .as_ref()
+        item.execution_profile()
             .expect("item profile")
             .work
             .import_files_resolved,
@@ -1026,8 +1269,7 @@ fn rust_candidate_dependencies_cover_add_edit_reexport_and_glob_changes() {
     assert!(file_paths(&inline_module).contains("client/src/lib.rs"));
     assert_eq!(
         inline_module
-            .profile
-            .as_ref()
+            .execution_profile()
             .expect("inline module profile")
             .work
             .import_files_resolved,
@@ -1047,8 +1289,7 @@ fn rust_candidate_dependencies_cover_add_edit_reexport_and_glob_changes() {
     assert!(file_paths(&reexport).contains("client/src/lib.rs"));
     assert_eq!(
         reexport
-            .profile
-            .as_ref()
+            .execution_profile()
             .expect("re-export profile")
             .work
             .import_files_resolved,
@@ -1067,8 +1308,7 @@ fn rust_candidate_dependencies_cover_add_edit_reexport_and_glob_changes() {
     assert!(file_paths(&glob_change).contains("client/src/lib.rs"));
     assert_eq!(
         glob_change
-            .profile
-            .as_ref()
+            .execution_profile()
             .expect("glob profile")
             .work
             .import_files_resolved,
@@ -1193,88 +1433,111 @@ fn rust_import_graph_includes_block_local_importers() {
 
 mod import_graph_properties {
     use super::*;
-    use proptest::prelude::*;
 
-    proptest! {
-        #![proptest_config(ProptestConfig {
-            cases: 2,
-            max_shrink_iters: 16,
-            ..ProptestConfig::default()
-        })]
-
-        #[test]
-        fn incremental_import_graph_matches_fresh_after_edit_sequences(
-            edits in prop::collection::vec(0u8..3, 1..=2)
-        ) {
-            let project = InlineTestProject::with_language(Language::Rust)
-                .file(
-                    "Cargo.toml",
-                    "[workspace]\nmembers = [\"source\", \"client\"]\nresolver = \"2\"\n",
-                )
-                .file(
-                    "source/Cargo.toml",
-                    "[package]\nname = \"source\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-                )
-                .file(
-                    "source/src/lib.rs",
-                    "pub mod first;\npub mod second;\npub mod dynamic;\n",
-                )
-                .file("source/src/first.rs", "pub fn stable() {}\n")
-                .file("source/src/second.rs", "pub fn stable() {}\n")
-                .file("source/src/dynamic.rs", "")
-                .file(
-                    "client/Cargo.toml",
-                    "[package]\nname = \"client\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nsource = { path = \"../source\" }\n",
-                )
-                .file(
-                    "client/src/lib.rs",
-                    "use source::first::stable;\nuse source::dynamic::arriving;\npub fn call() { stable(); arriving(); }\n",
-                )
-                .build();
-            let mut workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
-            let baseline = execute_code_query_with_access_mode(
-                workspace.analyzer(),
-                &importer_query_at("stable", "source/src/first.rs"),
-                CodeQueryExecutionLimits::default(),
-                StructuralAccessMode::IndexedRequired,
-                true,
-            )
-            .expect("build the baseline persisted graph");
-            prop_assert_eq!(baseline.result.completion(), CodeQueryCompletion::Complete);
-            let mut target = "source/src/first.rs";
-            for edit in edits {
-                let changed = match edit {
-                    0 => {
-                        let file = project.file("client/src/lib.rs");
-                        file.write("use source::second::stable;\nuse source::dynamic::arriving;\npub fn call() { stable(); arriving(); }\n")
-                            .expect("change the selected crate route");
-                        target = "source/src/second.rs";
-                        file
-                    }
-                    1 => {
-                        let file = project.file("source/src/dynamic.rs");
-                        file.write("pub fn arriving() {}\n")
-                            .expect("add the previously unresolved item");
-                        target = "source/src/dynamic.rs";
-                        file
-                    }
-                    _ => {
-                        let file = project.file("source/src/second.rs");
-                        file.write("pub fn stable() {}\npub fn extra_second() {}\n")
-                            .expect("edit the second target");
-                        file
-                    }
-                };
-                let query = importer_query_at("stable", target);
-                let (updated, result) = assert_incremental_matches_fresh(
-                    &project,
-                    &workspace,
-                    [changed],
-                    &query,
-                );
-                prop_assert_eq!(result.result.completion(), CodeQueryCompletion::Complete);
-                workspace = updated;
+    /// Every one- and two-edit sequence over the strategy's three edit choices.
+    ///
+    /// The old proptest drew `vec(0u8..3, 1..=2)`; its entire input space is
+    /// these twelve sequences, so random draws repeated them.
+    fn edit_sequences() -> Vec<Vec<u8>> {
+        let mut sequences = Vec::new();
+        for first in 0..3u8 {
+            sequences.push(vec![first]);
+            for second in 0..3u8 {
+                sequences.push(vec![first, second]);
             }
+        }
+        sequences
+    }
+
+    // #18818: this was a proptest at PROPTEST_CASES=96. The strategy's whole
+    // input space is the twelve sequences above, so the nightly run drew the
+    // same states about eight times, and every state rebuilds a fresh
+    // analyzer. Enumerating the twelve sequences checks every distinct state
+    // once while preserving the incremental-vs-fresh comparison at each edit.
+    // The analyzer builds make it too costly for per-push runs; the RQL
+    // property-stress step runs it with --run-ignored all.
+    #[test]
+    #[ignore = "#18818: nightly-only exhaustive import-graph edit sequences"]
+    fn incremental_import_graph_matches_fresh_after_edit_sequences() {
+        for edits in edit_sequences() {
+            check_import_graph_matches_fresh_after_edits(&edits);
+        }
+    }
+
+    fn check_import_graph_matches_fresh_after_edits(edits: &[u8]) {
+        eprintln!("checking import-graph edit sequence {edits:?}");
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"source\", \"client\"]\nresolver = \"2\"\n",
+            )
+            .file(
+                "source/Cargo.toml",
+                "[package]\nname = \"source\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "source/src/lib.rs",
+                "pub mod first;\npub mod second;\npub mod dynamic;\n",
+            )
+            .file("source/src/first.rs", "pub fn stable() {}\n")
+            .file("source/src/second.rs", "pub fn stable() {}\n")
+            .file("source/src/dynamic.rs", "")
+            .file(
+                "client/Cargo.toml",
+                "[package]\nname = \"client\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nsource = { path = \"../source\" }\n",
+            )
+            .file(
+                "client/src/lib.rs",
+                "use source::first::stable;\nuse source::dynamic::arriving;\npub fn call() { stable(); arriving(); }\n",
+            )
+            .build();
+        let mut workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let baseline = execute_code_query_with_access_mode(
+            workspace.analyzer(),
+            &importer_query_at("stable", "source/src/first.rs"),
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::IndexedRequired,
+            true,
+        )
+        .expect("build the baseline persisted graph");
+        assert_eq!(
+            baseline.result.completion(),
+            CodeQueryCompletion::Complete,
+            "baseline must complete for edits {edits:?}",
+        );
+        let mut target = "source/src/first.rs";
+        for &edit in edits {
+            let changed = match edit {
+                0 => {
+                    let file = project.file("client/src/lib.rs");
+                    file.write("use source::second::stable;\nuse source::dynamic::arriving;\npub fn call() { stable(); arriving(); }\n")
+                        .expect("change the selected crate route");
+                    target = "source/src/second.rs";
+                    file
+                }
+                1 => {
+                    let file = project.file("source/src/dynamic.rs");
+                    file.write("pub fn arriving() {}\n")
+                        .expect("add the previously unresolved item");
+                    target = "source/src/dynamic.rs";
+                    file
+                }
+                _ => {
+                    let file = project.file("source/src/second.rs");
+                    file.write("pub fn stable() {}\npub fn extra_second() {}\n")
+                        .expect("edit the second target");
+                    file
+                }
+            };
+            let query = importer_query_at("stable", target);
+            let (updated, result) =
+                assert_incremental_matches_fresh(&project, &workspace, [changed], &query);
+            assert_eq!(
+                result.result.completion(),
+                CodeQueryCompletion::Complete,
+                "incremental step {edit} must complete for edits {edits:?}",
+            );
+            workspace = updated;
         }
     }
 }
@@ -1283,16 +1546,18 @@ mod import_graph_properties {
 fn stored_import_graph_identity(
     store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
 ) -> Option<([u8; 32], [u8; 32])> {
-    store.conn.execute_fixture(|connection| {
-        connection
-            .query_row(
-                "SELECT content_identity, resolver_identity FROM workspace_import_graphs",
-                [],
-                |row| Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, [u8; 32]>(1)?)),
-            )
-            // No row: no graph has been published.
-            .ok()
-    })
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store)
+        .conn
+        .execute_fixture(|connection| {
+            connection
+                .query_row(
+                    "SELECT content_identity, resolver_identity FROM workspace_import_graphs",
+                    [],
+                    |row| Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, [u8; 32]>(1)?)),
+                )
+                // No row: no graph has been published.
+                .ok()
+        })
 }
 
 #[test]
@@ -1360,7 +1625,8 @@ fn resolver_recheck_failure_is_reported_as_the_refresh_error() {
         .expect("persisted workspace has a content identity");
     let store = updated.store().expect("store").clone();
     // The refresh's first identity read succeeds; its recheck fails.
-    store.fail_import_resolver_identity_read_after_for_test(1);
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .fail_import_resolver_identity_read_after_for_test(1);
     let outcome = updated
         .analyzer()
         .refresh_persisted_import_graph(identity, None, usize::MAX, usize::MAX)
@@ -1398,19 +1664,22 @@ fn refresh_that_loses_every_publish_race_still_reports_its_work() {
         rounds_left: usize,
     ) {
         let again = store.clone();
-        store.set_before_import_graph_publish_hook_for_test(move || {
-            again.conn.execute_fixture(|connection| {
-                connection
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .set_before_import_graph_publish_hook_for_test(move || {
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(again.as_ref())
+                    .conn
+                    .execute_fixture(|connection| {
+                        connection
                     .execute(
                         "UPDATE workspace_import_graphs SET content_identity = randomblob(32)",
                         [],
                     )
                     .expect("rival publisher moves the manifest");
+                    });
+                if rounds_left > 1 {
+                    rival(again.clone(), rounds_left - 1);
+                }
             });
-            if rounds_left > 1 {
-                rival(again.clone(), rounds_left - 1);
-            }
-        });
     }
     rival(store.clone(), 2);
     let identity = updated
@@ -1451,7 +1720,7 @@ fn refresh_retry_with_a_changed_resolver_identity_publishes_nothing() {
         .expect("body edit");
     let updated = workspace.update(&BTreeSet::from([facade]));
     let store = updated.store().expect("store").clone();
-    let before = stored_import_graph_identity(&store);
+    let before = stored_import_graph_identity(store.as_ref());
 
     // Between the two attempts a concurrent publisher both moves the manifest (this
     // refresh's first publish loses) and rotates the resolver recipe, which stays
@@ -1459,17 +1728,20 @@ fn refresh_retry_with_a_changed_resolver_identity_publishes_nothing() {
     let recipe = std::sync::Arc::new(std::sync::Mutex::new(None));
     let installed = recipe.clone();
     let again = store.clone();
-    store.set_before_import_graph_publish_hook_for_test(move || {
-        *installed.lock().unwrap() = Some(OldRustCrateRecipe::install());
-        again.conn.execute_fixture(|connection| {
-            connection
-                .execute(
-                    "UPDATE workspace_import_graphs SET content_identity = randomblob(32)",
-                    [],
-                )
-                .expect("rival publisher moves the manifest");
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .set_before_import_graph_publish_hook_for_test(move || {
+            *installed.lock().unwrap() = Some(OldRustCrateRecipe::install());
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(again.as_ref())
+                .conn
+                .execute_fixture(|connection| {
+                    connection
+                        .execute(
+                            "UPDATE workspace_import_graphs SET content_identity = randomblob(32)",
+                            [],
+                        )
+                        .expect("rival publisher moves the manifest");
+                });
         });
-    });
     let identity = updated
         .analyzer()
         .workspace_content_identity()
@@ -1482,7 +1754,7 @@ fn refresh_retry_with_a_changed_resolver_identity_publishes_nothing() {
         !outcome.durable,
         "a retry under a different resolver identity must not publish: {outcome:?}"
     );
-    let after = stored_import_graph_identity(&store);
+    let after = stored_import_graph_identity(store.as_ref());
     let rotated = after.map(|(_, resolver)| resolver);
     assert!(
         rotated.is_none() || rotated == before.map(|(_, resolver)| resolver),
@@ -1517,9 +1789,12 @@ fn refresh_store_failure_after_resolution_reports_the_consumed_work() {
     // The first publish fails on the manifest write: the refresh has already resolved its
     // dirty files, and the failure must arrive together with that work.
     let hook_store = store.clone();
-    store.set_before_import_graph_publish_hook_for_test(move || {
-        hook_store.conn.execute_fixture(|connection| {
-            connection
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .set_before_import_graph_publish_hook_for_test(move || {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(hook_store.as_ref())
+                .conn
+                .execute_fixture(|connection| {
+                    connection
                 .execute_batch(
                     "CREATE TRIGGER fail_manifest_update BEFORE UPDATE ON workspace_import_graphs
                      BEGIN SELECT RAISE(ABORT, 'injected store failure'); END;
@@ -1527,8 +1802,8 @@ fn refresh_store_failure_after_resolution_reports_the_consumed_work() {
                      BEGIN SELECT RAISE(ABORT, 'injected store failure'); END;",
                 )
                 .expect("install the failing triggers");
+                });
         });
-    });
     let identity = updated
         .analyzer()
         .workspace_content_identity()
@@ -1669,10 +1944,6 @@ impl IAnalyzer for ImportRevisionAnalyzer {
 
     fn update_all(&self) -> Self {
         unreachable!("the query cannot update the analyzer")
-    }
-
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        IAnalyzer::extract_call_receiver(self.current(), reference)
     }
 
     fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool {
@@ -1892,8 +2163,7 @@ fn import_refresh_refusal_is_scoped_to_target_revision() {
     );
     assert_eq!(
         result
-            .profile
-            .as_ref()
+            .execution_profile()
             .unwrap()
             .cache
             .import_reverse
@@ -1950,6 +2220,10 @@ fn import_refresh_refusal_retries_and_clears_on_durable_publication() {
         );
         pipeline::apply_plan_step(
             &QueryStep::ImportsOf,
+            false,
+            false,
+            PythonReceiverDemand::Full,
+            None,
             scope.token(),
             None,
             &[],
@@ -1992,14 +2266,16 @@ fn import_refresh_refusal_retries_and_clears_on_durable_publication() {
     // fixed. This models an intervening publication under another recipe.
     let (_, original_resolver) = original_base.unwrap();
     let replace_resolver = |resolver: [u8; 32]| {
-        store.conn.execute_fixture(move |connection| {
-            connection
-                .execute(
-                    "UPDATE workspace_import_graphs SET resolver_identity = ?1",
-                    [resolver.as_slice()],
-                )
-                .unwrap()
-        });
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .conn
+            .execute_fixture(move |connection| {
+                connection
+                    .execute(
+                        "UPDATE workspace_import_graphs SET resolver_identity = ?1",
+                        [resolver.as_slice()],
+                    )
+                    .unwrap()
+            });
     };
     replace_resolver([0; 32]);
     run(&mut state, 2);
@@ -2076,44 +2352,50 @@ fn read_import_graph_checks_resolver_epoch_in_the_same_snapshot_as_graph_rows() 
         baseline.rows_read > 0,
         "expected stored forward edges for single_client"
     );
-    let _ = store.take_import_graph_resolver_checks_for_test();
+    let _ = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .take_import_graph_resolver_checks_for_test();
 
     // Hide the manifest under a different content identity at T0 while leaving its
     // source/edge rows intact, then in the hook after reading analysis_epochs commit
     // both (C, H_old) and a rotated Rust analysis_epochs row at T1.
     // Neither T0 (no manifest for C) nor T1 (H_old != H_new) can legally reuse the
     // graph; only a split-snapshot read mixing T0's epoch with T1's manifest can hit.
-    store.conn.execute_fixture(|connection| {
-        connection
-            .execute(
-                "UPDATE workspace_import_graphs SET content_identity = randomblob(32)",
-                [],
-            )
-            .expect("park manifest under another content identity at T0");
-    });
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .conn
+        .execute_fixture(|connection| {
+            connection
+                .execute(
+                    "UPDATE workspace_import_graphs SET content_identity = randomblob(32)",
+                    [],
+                )
+                .expect("park manifest under another content identity at T0");
+        });
 
     let hook_store = store.clone();
     let expected_identity = *identity.as_bytes();
-    store.set_after_import_resolver_identity_read_hook_for_test(move || {
-        hook_store.conn.execute_fixture(move |connection| {
-            let tx = connection
-                .transaction()
-                .expect("start concurrent T1 transaction");
-            tx.execute(
-                "UPDATE workspace_import_graphs SET content_identity = ?1",
-                [expected_identity.as_slice()],
-            )
-            .expect("publish old-epoch manifest for C at T1");
-            tx.execute(
-                "UPDATE analysis_epochs
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .set_after_import_resolver_identity_read_hook_for_test(move || {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(hook_store.as_ref())
+                .conn
+                .execute_fixture(move |connection| {
+                    let tx = connection
+                        .transaction()
+                        .expect("start concurrent T1 transaction");
+                    tx.execute(
+                        "UPDATE workspace_import_graphs SET content_identity = ?1",
+                        [expected_identity.as_slice()],
+                    )
+                    .expect("publish old-epoch manifest for C at T1");
+                    tx.execute(
+                        "UPDATE analysis_epochs
                  SET epoch = epoch || '-rotated-14948', generation = generation + 1
                  WHERE lang = 'rust'",
-                [],
-            )
-            .expect("rotate rust analysis_epochs at T1");
-            tx.commit().expect("commit T1");
+                        [],
+                    )
+                    .expect("rotate rust analysis_epochs at T1");
+                    tx.commit().expect("commit T1");
+                });
         });
-    });
 
     let racing = workspace
         .analyzer()
@@ -2131,7 +2413,8 @@ fn read_import_graph_checks_resolver_epoch_in_the_same_snapshot_as_graph_rows() 
 
     // A subsequent read starts at T1 (post-rotation epoch vs old manifest) and must
     // also reject the stale manifest.
-    let _ = store.take_import_graph_resolver_checks_for_test();
+    let _ = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .take_import_graph_resolver_checks_for_test();
     let post_rotation = workspace
         .analyzer()
         .read_persisted_import_adjacency(
@@ -2146,7 +2429,8 @@ fn read_import_graph_checks_resolver_epoch_in_the_same_snapshot_as_graph_rows() 
         "post-rotation read must reject old-epoch manifest: {post_rotation:?}"
     );
     assert_eq!(
-        store.take_import_graph_resolver_checks_for_test(),
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .take_import_graph_resolver_checks_for_test(),
         (1, 1),
         "post-rotation read must observe and reject the stale resolver identity"
     );

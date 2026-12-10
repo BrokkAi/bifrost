@@ -121,7 +121,7 @@ impl TopologyTraversalCache {
                 "workspace",
                 CodeQueryDiagnosticCode::TopologyDerivationIncomplete,
                 "no registered build-model provider answers this topology axis",
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "no build model in this workspace declares the `{}` topology axis ({}), so \
                      the absence of a row is not evidence of an absent declaration",
                     axis.label(),
@@ -137,7 +137,7 @@ impl TopologyTraversalCache {
                 "workspace",
                 CodeQueryDiagnosticCode::TopologyDerivationIncomplete,
                 "the workspace's build model could not be read in full",
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "the declared project topology is incomplete, so the `{}` rows are not the \
                      whole set the build declares",
                     axis.label()
@@ -173,7 +173,7 @@ impl TopologyTraversalCache {
             &path,
             CodeQueryDiagnosticCode::TopologyOwnershipAmbiguous,
             "more than one declared source set claims this file",
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "more than one declared source set claims {path}, and the build model does not \
                  say which one compiles it, so no owner row is published for it"
             ),
@@ -195,7 +195,9 @@ impl TopologyTraversalCache {
             &path,
             CodeQueryDiagnosticCode::TopologyDerivationIncomplete,
             detail,
-            format!("{detail}: {path}, so no owner row is published for it"),
+            brokk_bifrost_core::bounded_prose!(
+                "{detail}: {path}, so no owner row is published for it"
+            ),
             diagnostics,
         );
     }
@@ -205,7 +207,7 @@ impl TopologyTraversalCache {
         subject: &str,
         code: CodeQueryDiagnosticCode,
         detail: &'static str,
-        message: String,
+        message: brokk_bifrost_core::bounded_output::BoundedProse,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
         if !self
@@ -220,6 +222,7 @@ impl TopologyTraversalCache {
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
@@ -278,7 +281,7 @@ impl TopologyEntityValue {
     /// The row's own completeness: the entity's, met with the whole
     /// derivation's. A complete entity read out of an incomplete topology is
     /// still evidence about a build nobody saw all of.
-    fn completeness(&self) -> TopologyCompleteness {
+    pub(super) fn completeness(&self) -> TopologyCompleteness {
         effective_completeness(self.row().completeness, &self.topology)
     }
 
@@ -310,7 +313,7 @@ impl TopologyEdgeValue {
         &self.build_file
     }
 
-    fn completeness(&self) -> TopologyCompleteness {
+    pub(super) fn completeness(&self) -> TopologyCompleteness {
         effective_completeness(self.row().completeness, &self.topology)
     }
 
@@ -488,6 +491,31 @@ pub(super) fn topology_edges_of_target(
         TopologyAxis::TargetDependencies,
         diagnostics,
     );
+    if !target
+        .topology
+        .entity_support(target.entity)
+        .is_supported(TopologyAxis::TargetDependencies)
+    {
+        // The workspace axis is a union; another provider supporting it does
+        // not certify the dependency edges of this target's build model.
+        if target
+            .topology
+            .support()
+            .is_supported(TopologyAxis::TargetDependencies)
+        {
+            cache.report(
+                &target.row().id(),
+                CodeQueryDiagnosticCode::TopologyDerivationIncomplete,
+                "the target's build model does not answer this topology axis",
+                brokk_bifrost_core::bounded_prose!(
+                    "the build model declaring target {} does not answer the `target_dependencies` topology axis, so the absence of an edge is not evidence of an absent declaration",
+                    target.row().name
+                ),
+                diagnostics,
+            );
+        }
+        return Vec::new();
+    }
     let from = target.row().name.clone();
     let from_id = target.row().id();
     target

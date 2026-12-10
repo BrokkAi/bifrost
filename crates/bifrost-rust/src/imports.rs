@@ -244,14 +244,68 @@ pub struct RustProjectedImport {
     pub source_occurrences: Option<RustImportSourceOccurrences>,
 }
 
+pub(crate) fn import_info_allocated_bytes(import: &ImportInfo) -> usize {
+    crate::cache::string_bytes(&import.raw_snippet)
+        + import
+            .identifier
+            .as_ref()
+            .map_or(0, crate::cache::string_bytes)
+        + import.alias.as_ref().map_or(0, crate::cache::string_bytes)
+        + import.path.as_ref().map_or(0, |path| {
+            crate::cache::vec_buffer_bytes(&path.segments)
+                + path
+                    .segments
+                    .iter()
+                    .map(crate::cache::string_bytes)
+                    .sum::<usize>()
+                + crate::cache::vec_buffer_bytes(&path.lexical_prefixes)
+                + path
+                    .lexical_prefixes
+                    .iter()
+                    .map(crate::cache::string_bytes)
+                    .sum::<usize>()
+                + crate::cache::vec_buffer_bytes(&path.lexical_scopes)
+        })
+}
+
+/// Owned buffers in one canonical import leaf, shared by source inventories
+/// and the lexical projection cache. Vec storage is charged by its owner.
+pub(crate) fn rust_projected_import_allocated_bytes(projected: &RustProjectedImport) -> usize {
+    let module = match &projected.owner {
+        RustImportOwner::Module { module, .. } | RustImportOwner::LocalOnly { module, .. } => {
+            module
+        }
+    };
+    import_info_allocated_bytes(&projected.import.info)
+        + projected.import.visibility.allocated_retained_bytes()
+        + projected.cfg_condition.allocated_retained_bytes()
+        + crate::cache::string_bytes(module)
+}
+
 pub(crate) fn rust_import_projection_with_source_nodes<'tree>(
     root: Node<'tree>,
     source: &str,
     base_module: &str,
 ) -> Vec<(RustProjectedImport, RustImportSourceNodes<'tree>)> {
+    rust_import_projection_with_source_nodes_while(root, source, base_module, &|| true)
+        .expect("unbounded Rust import projection cannot be cancelled")
+}
+
+pub(crate) fn rust_import_projection_with_source_nodes_while<'tree>(
+    root: Node<'tree>,
+    source: &str,
+    base_module: &str,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<
+    Vec<(RustProjectedImport, RustImportSourceNodes<'tree>)>,
+    crate::graph_support::RustCargoRouteError,
+> {
     let mut projected = Vec::new();
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
+        if !keep_going() {
+            return Err(crate::graph_support::RustCargoRouteError::Cancelled);
+        }
         let declaration = unwrap_attributes(node);
         if declaration.kind() == "extern_crate_declaration" {
             if let Some((import, source_nodes)) =
@@ -294,7 +348,10 @@ pub(crate) fn rust_import_projection_with_source_nodes<'tree>(
         let children = node.named_children(&mut cursor).collect::<Vec<_>>();
         pending.extend(children.into_iter().rev());
     }
-    projected
+    if !keep_going() {
+        return Err(crate::graph_support::RustCargoRouteError::Cancelled);
+    }
+    Ok(projected)
 }
 
 pub fn rust_import_projection<'tree>(
@@ -308,7 +365,24 @@ pub fn rust_import_projection<'tree>(
         .collect()
 }
 
-fn rust_external_crate_import<'tree>(
+/// The canonical projection with cancellation; a stopped traversal publishes nothing.
+pub fn rust_import_projection_while(
+    root: Node<'_>,
+    source: &str,
+    base_module: &str,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<Vec<RustProjectedImport>, crate::graph_support::RustCargoRouteError> {
+    rust_import_projection_with_source_nodes_while(root, source, base_module, keep_going).map(
+        |imports| {
+            imports
+                .into_iter()
+                .map(|(projected, _)| projected)
+                .collect()
+        },
+    )
+}
+
+pub(crate) fn rust_external_crate_import<'tree>(
     node: Node<'tree>,
     source: &str,
     base_module: &str,
@@ -455,7 +529,9 @@ pub(crate) fn rust_extern_crate_macro_use(
                 }
             }
             Some("cfg" | "no_link") => {}
-            Some(name) if crate::resolution::RUST_INERT_BUILTIN_ATTRIBUTES.contains(&name) => {}
+            Some(name)
+                if crate::item_free::rust_builtin_attribute_effects(name)
+                    .is_some_and(|effects| !effects.rewrites_tokens) => {}
             _ if crate::resolution::rust_tool_attribute_path(&attribute.path, source) => {}
             _ => {
                 // Unknown, qualified (e.g. `core::prelude::v1::macro_use`), or
@@ -507,6 +583,26 @@ pub(crate) fn rust_item_attribute<'tree>(
         }
     }
     None
+}
+
+/// Whether a crate-root extern declaration can import macros outside the
+/// blanket macro-use projection. The selected root is already current.
+pub fn rust_crate_root_macro_use_is_open(root: Node<'_>, source: &str) -> bool {
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor).any(|node| {
+        unwrap_attributes(node).kind() == "extern_crate_declaration"
+            && crate::resolution::rust_item_effective_attributes(node, source).is_none_or(
+                |attributes| {
+                    attributes.iter().any(|attribute| {
+                        matches!(attribute.path.as_slice(), [path]
+                            if rust_attribute_path_is(*path, source, "macro_use"))
+                            && (attribute.from_cfg_attr
+                                || attribute.arguments.is_some()
+                                || attribute.has_value)
+                    })
+                },
+            )
+    })
 }
 
 pub fn rust_module_extents(
@@ -794,9 +890,25 @@ pub(crate) struct RustUseBinding {
     path: Vec<String>,
     binding: RustImportBindingName<'static>,
     pub(crate) module_self: bool,
+    leading_absolute: bool,
 }
 
 impl RustUseBinding {
+    pub(crate) fn admitted_bytes(&self) -> usize {
+        use brokk_bifrost_core::analyzer::structural::admission::vec_bytes;
+        vec_bytes::<String>(self.path.capacity()).expect("admitted import path")
+            + self
+                .path
+                .iter()
+                .map(|part| vec_bytes::<u8>(part.capacity()).expect("admitted import segment"))
+                .sum::<usize>()
+            + match &self.binding {
+                RustImportBindingName::Named(Cow::Owned(name)) => {
+                    vec_bytes::<u8>(name.capacity()).expect("admitted import binder")
+                }
+                _ => 0,
+            }
+    }
     pub(crate) fn retained_bytes(&self) -> usize {
         brokk_bifrost_core::hash::vec_slot_bytes(&self.path)
             + self.path.iter().map(String::capacity).sum::<usize>()
@@ -823,6 +935,7 @@ impl RustUseBinding {
                 .segments,
             binding,
             module_self: import.module_self,
+            leading_absolute: import.info.is_global,
         }
     }
 
@@ -839,41 +952,355 @@ impl RustUseBinding {
     pub(crate) fn path(&self) -> &[String] {
         &self.path
     }
+
+    pub(crate) fn leading_absolute(&self) -> bool {
+        self.leading_absolute
+    }
 }
 
 /// Reuse the use-tree collector without deriving declaration-owner ancestry.
 /// Canonical scope summaries already know their parent relation and need only
 /// bindings, so rebuilding a full scope chain per use would multiply depth.
-pub(crate) fn rust_use_bindings_bounded<F, E>(
-    node: Node<'_>,
+struct NoopStructuralAdmission;
+impl brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission
+    for NoopStructuralAdmission
+{
+    fn reserve(
+        &mut self,
+        _: usize,
+    ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        Ok(())
+    }
+    fn release(&mut self, _: usize) {}
+}
+
+enum WalkStop<E> {
+    Charge(E),
+    Memory(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded),
+}
+
+fn walk_use_tree<'tree, F, E, T, P>(
+    argument: Node<'tree>,
     source: &str,
-    mut charge: F,
-) -> Result<Vec<RustUseBinding>, E>
+    charge: &mut F,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    mut project: P,
+) -> Result<Vec<T>, WalkStop<E>>
+where
+    F: FnMut(usize) -> Result<(), E>,
+    P: FnMut(
+        &[(Node<'tree>, Option<usize>)],
+        usize,
+        Node<'tree>,
+        Option<Node<'tree>>,
+        Option<Node<'tree>>,
+        bool,
+        bool,
+        bool,
+        bool,
+        &mut brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame<'_>,
+        &mut F,
+    ) -> Result<(T, usize), WalkStop<E>>,
+{
+    use brokk_bifrost_core::analyzer::structural::admission::{
+        AdmissionFrame, reserve_vec, vec_bytes,
+    };
+    let mut frame = AdmissionFrame::new(admission);
+    let mut output = Vec::new();
+    // Each path is a linked chain of borrowed syntax nodes. Siblings share
+    // their prefix without cloning strings or allocating individual paths.
+    let mut retained = 0usize;
+    let mut paths: Vec<(Node<'_>, Option<usize>)> = Vec::new();
+    let mut pending = Vec::new();
+    let mut path_work = Vec::new();
+    reserve_vec(&mut pending, 1, &mut frame).map_err(WalkStop::Memory)?;
+    pending.push((argument, None, false));
+    while let Some((node, mut prefix, mut absolute)) = pending.pop() {
+        charge(1).map_err(WalkStop::Charge)?;
+        if node.kind() == "use_list" {
+            let mut cursor = node.walk();
+            let start = pending.len();
+            if cursor.goto_first_child() {
+                loop {
+                    let child = cursor.node();
+                    if child.is_named() {
+                        charge(1).map_err(WalkStop::Charge)?;
+                        reserve_vec(&mut pending, 1, &mut frame).map_err(WalkStop::Memory)?;
+                        pending.push((child, prefix, absolute));
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+            pending[start..].reverse();
+            continue;
+        }
+        let (path_node, alias, glob, list) = match node.kind() {
+            "scoped_use_list" => {
+                let Some(list) = node.child_by_field_name("list") else {
+                    continue;
+                };
+                (node.child_by_field_name("path"), None, false, Some(list))
+            }
+            "use_as_clause" => {
+                let (Some(path), Some(alias)) = (
+                    node.child_by_field_name("path"),
+                    node.child_by_field_name("alias"),
+                ) else {
+                    continue;
+                };
+                if rust_node_text(alias, source).trim().is_empty() {
+                    continue;
+                }
+                (Some(path), Some(alias), false, None)
+            }
+            "use_wildcard" => (first_named_child(node), None, true, None),
+            "crate" | "identifier" | "metavariable" | "scoped_identifier" | "self" | "super" => {
+                (Some(node), None, false, None)
+            }
+            _ => continue,
+        };
+        let mut module_self = false;
+        let mut prefix_was_empty = prefix.is_none();
+        if let Some(path_node) = path_node {
+            let path_absolute =
+                rust_use_path_is_absolute_bounded(path_node, charge).map_err(WalkStop::Charge)?;
+            if path_absolute {
+                prefix = None;
+            }
+            absolute |= path_absolute;
+            prefix_was_empty = prefix.is_none();
+            module_self = list.is_none() && !glob && path_node.kind() == "self" && prefix.is_some();
+            if !module_self {
+                reserve_vec(&mut path_work, 1, &mut frame).map_err(WalkStop::Memory)?;
+                path_work.push(path_node);
+                while let Some(part) = path_work.pop() {
+                    charge(1).map_err(WalkStop::Charge)?;
+                    match part.kind() {
+                        "scoped_identifier" | "scoped_type_identifier" => {
+                            for child in [
+                                part.child_by_field_name("name"),
+                                part.child_by_field_name("path"),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                reserve_vec(&mut path_work, 1, &mut frame)
+                                    .map_err(WalkStop::Memory)?;
+                                path_work.push(child);
+                            }
+                        }
+                        "crate" | "identifier" | "type_identifier" | "metavariable" | "self"
+                        | "super"
+                            if !rust_node_text(part, source).trim().is_empty() =>
+                        {
+                            reserve_vec(&mut paths, 1, &mut frame).map_err(WalkStop::Memory)?;
+                            paths.push((part, prefix));
+                            prefix = Some(paths.len() - 1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(list) = list {
+            reserve_vec(&mut pending, 1, &mut frame).map_err(WalkStop::Memory)?;
+            pending.push((list, prefix, absolute));
+            continue;
+        }
+        let Some(last) = prefix else {
+            continue;
+        };
+        let (value, bytes) = project(
+            &paths,
+            last,
+            node,
+            path_node,
+            alias,
+            glob,
+            absolute,
+            module_self,
+            prefix_was_empty,
+            &mut frame,
+            charge,
+        )?;
+        retained = retained
+            .checked_add(bytes)
+            .expect("retained import size overflow");
+        reserve_vec(&mut output, 1, &mut frame).map_err(WalkStop::Memory)?;
+        output.push(value);
+    }
+    charge(0).map_err(WalkStop::Charge)?;
+    retained = retained
+        .checked_add(vec_bytes::<T>(output.capacity()).map_err(WalkStop::Memory)?)
+        .expect("retained import size overflow");
+    drop((pending, path_work, paths));
+    frame.transfer(retained);
+    Ok(output)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared walker supplies leaf syntax and accounting"
+)]
+fn binding_projection<'tree, F, E>(
+    paths: &[(Node<'tree>, Option<usize>)],
+    last: usize,
+    _node: Node<'tree>,
+    _path_node: Option<Node<'tree>>,
+    alias: Option<Node<'tree>>,
+    glob: bool,
+    absolute: bool,
+    module_self: bool,
+    _prefix_was_empty: bool,
+    frame: &mut brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame<'_>,
+    charge: &mut F,
+    source: &str,
+) -> Result<(RustUseBinding, usize), WalkStop<E>>
 where
     F: FnMut(usize) -> Result<(), E>,
 {
-    charge(1)?;
+    use brokk_bifrost_core::analyzer::structural::admission::{reserve_vec, vec_bytes};
+    use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+    let mut segments = Vec::new();
+    let mut current = Some(last);
+    let mut retained = 0usize;
+    while let Some(index) = current {
+        charge(1).map_err(WalkStop::Charge)?;
+        let text = rust_node_text(paths[index].0, source).trim();
+        reserve_vec(&mut segments, 1, frame).map_err(WalkStop::Memory)?;
+        let bytes = vec_bytes::<u8>(text.len()).map_err(WalkStop::Memory)?;
+        frame.reserve(bytes).map_err(WalkStop::Memory)?;
+        retained += bytes;
+        segments.push(text.to_owned());
+        current = paths[index].1;
+    }
+    segments.reverse();
+    retained += vec_bytes::<String>(segments.capacity()).map_err(WalkStop::Memory)?;
+    let binding = if glob {
+        RustImportBindingName::Glob
+    } else {
+        let text = alias
+            .map(|n| rust_node_text(n, source).trim())
+            .unwrap_or_else(|| rust_node_text(paths[last].0, source).trim());
+        if text == "_" && alias.is_some() {
+            RustImportBindingName::Unnamed
+        } else {
+            let text = strip_raw_identifier_prefix(text);
+            let bytes = vec_bytes::<u8>(text.len()).map_err(WalkStop::Memory)?;
+            frame.reserve(bytes).map_err(WalkStop::Memory)?;
+            retained += bytes;
+            RustImportBindingName::Named(Cow::Owned(text.to_owned()))
+        }
+    };
+    Ok((
+        RustUseBinding {
+            path: segments,
+            binding,
+            module_self,
+            leading_absolute: absolute,
+        },
+        retained,
+    ))
+}
+
+fn use_bindings_with_admission<F, E>(
+    node: Node<'_>,
+    source: &str,
+    mut charge: F,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<Vec<RustUseBinding>, WalkStop<E>>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    charge(1).map_err(WalkStop::Charge)?;
     if node.kind() != "use_declaration" {
         return Ok(Vec::new());
     }
     let Some(argument) = node.child_by_field_name("argument") else {
         return Ok(Vec::new());
     };
-    let declaration = RustUseDeclaration {
-        visibility: RustVisibility::Private,
-        lexical_scopes: Vec::new(),
-        lexical_scope_nodes: Vec::new(),
-        declaration_start_byte: node.start_byte(),
-    };
-    let mut leaves = Vec::new();
-    collect_rust_use_tree_bounded(argument, source, &declaration, &mut leaves, &mut charge)?;
-    let mut bindings = Vec::with_capacity(leaves.len());
-    for leaf in leaves {
-        charge(1)?;
-        bindings.push(RustUseBinding::from_import(leaf.import));
-    }
-    charge(0)?;
-    Ok(bindings)
+    walk_use_tree(
+        argument,
+        source,
+        &mut charge,
+        admission,
+        |paths,
+         last,
+         node,
+         path_node,
+         alias,
+         glob,
+         absolute,
+         module_self,
+         prefix_was_empty,
+         frame,
+         charge| {
+            binding_projection(
+                paths,
+                last,
+                node,
+                path_node,
+                alias,
+                glob,
+                absolute,
+                module_self,
+                prefix_was_empty,
+                frame,
+                charge,
+                source,
+            )
+        },
+    )
+}
+
+pub(crate) fn rust_use_bindings_bounded<F, E>(
+    node: Node<'_>,
+    source: &str,
+    charge: F,
+) -> Result<Vec<RustUseBinding>, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    use_bindings_with_admission(node, source, charge, &mut NoopStructuralAdmission).map_err(
+        |error| match error {
+            WalkStop::Charge(error) => error,
+            WalkStop::Memory(error) => panic!("unbounded import projection failed: {error:?}"),
+        },
+    )
+}
+
+/// Project use bindings with prospective accounting for scratch and output.
+pub(crate) fn rust_use_bindings_admitted<F>(
+    node: Node<'_>,
+    source: &str,
+    charge: F,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<Vec<RustUseBinding>, crate::lexical_scope::RustPreparationStop>
+where
+    F: FnMut(usize) -> Result<(), crate::lexical_scope::RustPreparationStop>,
+{
+    use_bindings_with_admission(node, source, charge, admission).map_err(|error| match error {
+        WalkStop::Charge(error) => error,
+        WalkStop::Memory(error) => crate::lexical_scope::RustPreparationStop::Memory(error),
+    })
+}
+
+pub(crate) fn rust_use_bindings_admitted_with_error<F, E>(
+    node: Node<'_>,
+    source: &str,
+    charge: F,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    memory_error: fn(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded) -> E,
+) -> Result<Vec<RustUseBinding>, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    use_bindings_with_admission(node, source, charge, admission).map_err(|error| match error {
+        WalkStop::Charge(error) => error,
+        WalkStop::Memory(error) => memory_error(error),
+    })
 }
 
 /// The existing use-tree projection, with interruption before traversal or
@@ -947,160 +1374,77 @@ fn collect_rust_use_tree_bounded<'tree, F, E>(
 where
     F: FnMut(usize) -> Result<(), E>,
 {
-    charge(1)?;
-    let mut pending = vec![(node, Vec::<RustUsePathSegment<'tree>>::new(), false)];
-    while let Some((node, prefix, leading_absolute)) = pending.pop() {
-        charge(1)?;
-        match node.kind() {
-            "scoped_use_list" => {
-                let mut scoped_prefix = prefix;
-                let mut scoped_absolute = leading_absolute;
-                if let Some(path) = node.child_by_field_name("path") {
-                    let path_is_absolute = rust_use_path_is_absolute_bounded(path, charge)?;
-                    if path_is_absolute {
-                        scoped_prefix.clear();
-                    }
-                    extend_use_path_bounded(&mut scoped_prefix, path, source, charge)?;
-                    scoped_absolute |= path_is_absolute;
-                }
-                if let Some(list) = node.child_by_field_name("list") {
-                    charge(1)?;
-                    pending.push((list, scoped_prefix, scoped_absolute));
-                }
+    let leaves = walk_use_tree(
+        node,
+        source,
+        charge,
+        &mut NoopStructuralAdmission,
+        |paths,
+         last,
+         node,
+         path_node,
+         alias,
+         glob,
+         absolute,
+         module_self,
+         prefix_was_empty,
+         _frame,
+         charge| {
+            let mut path = Vec::new();
+            let mut current = Some(last);
+            while let Some(index) = current {
+                charge(1).map_err(WalkStop::Charge)?;
+                let part = paths[index].0;
+                path.push(RustUsePathSegment {
+                    name: rust_node_text(part, source).trim().to_owned(),
+                    span: node_span(part),
+                    node: part,
+                });
+                current = paths[index].1;
             }
-            "use_list" => {
-                let mut cursor = node.walk();
-                let mut children = Vec::new();
-                for child in node.named_children(&mut cursor) {
-                    charge(1)?;
-                    children.push(child);
-                }
-                for child in children.into_iter().rev() {
-                    charge(1)?;
-                    for segment in &prefix {
-                        charge(1)?;
-                        charge(segment.name.len())?;
-                    }
-                    pending.push((child, prefix.clone(), leading_absolute));
-                }
-            }
-            "use_as_clause" => {
-                let Some(path_node) = node.child_by_field_name("path") else {
-                    continue;
-                };
-                let Some(alias_node) = node.child_by_field_name("alias") else {
-                    continue;
-                };
-                charge(
-                    alias_node
-                        .end_byte()
-                        .saturating_sub(alias_node.start_byte()),
-                )?;
-                let alias = rust_node_text(alias_node, source).trim();
-                if alias.is_empty() {
-                    continue;
-                }
-                let path_is_absolute = rust_use_path_is_absolute_bounded(path_node, charge)?;
-                let mut path = if path_is_absolute { Vec::new() } else { prefix };
-                // In a grouped import, `self` denotes the entity named by the
-                // prefix rather than a literal trailing path component:
-                // `use crate::service::{self as svc}` binds `svc` to
-                // `crate::service`, not to `crate::service::self`.
-                let module_self = path_node.kind() == "self" && !path.is_empty();
-                if !module_self {
-                    extend_use_path_bounded(&mut path, path_node, source, charge)?;
-                }
-                if let Some(segment) = path.last() {
-                    charge(segment.name.len())?;
-                }
-                let Some(identifier) = path.last().map(|segment| segment.name.clone()) else {
-                    continue;
-                };
-                let target_node = if module_self {
-                    Some(path_node)
+            path.reverse();
+            let identifier = if glob {
+                None
+            } else {
+                Some(path.last().expect("nonempty path").name.clone())
+            };
+            let alias_text = alias.map(|alias| rust_node_text(alias, source).trim().to_owned());
+            let binder_span = alias.map(node_span).or_else(|| {
+                if glob {
+                    None
                 } else {
-                    path.last().map(|segment| segment.node)
-                };
-                charge(1)?;
-                out.push(declaration.leaf_bounded(
+                    rust_use_leaf_binder_node(node, prefix_was_empty).map(node_span)
+                }
+            });
+            let target_node = if glob {
+                None
+            } else if module_self {
+                path_node
+            } else {
+                Some(paths[last].0)
+            };
+            let leaf = declaration
+                .leaf_bounded(
                     path,
-                    false,
-                    Some(identifier),
-                    Some({
-                        charge(alias.len())?;
-                        alias.to_string()
-                    }),
-                    Some(node_span(alias_node)),
-                    target_node,
-                    Some(alias_node),
-                    leading_absolute || path_is_absolute,
-                    module_self,
-                    charge,
-                )?);
-            }
-            "use_wildcard" => {
-                let path_node = first_named_child(node);
-                let path_is_absolute = match path_node {
-                    Some(path) => rust_use_path_is_absolute_bounded(path, charge)?,
-                    None => false,
-                };
-                let mut path = if path_is_absolute { Vec::new() } else { prefix };
-                if let Some(path_node) = path_node {
-                    extend_use_path_bounded(&mut path, path_node, source, charge)?;
-                }
-                if !path.is_empty() {
-                    charge(1)?;
-                    out.push(declaration.leaf_bounded(
-                        path,
-                        true,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        leading_absolute || path_is_absolute,
-                        false,
-                        charge,
-                    )?);
-                }
-            }
-            "crate" | "identifier" | "metavariable" | "scoped_identifier" | "self" | "super" => {
-                let path_is_absolute = rust_use_path_is_absolute_bounded(node, charge)?;
-                let mut path = if path_is_absolute { Vec::new() } else { prefix };
-                let prefix_was_empty = path.is_empty();
-                let module_self = node.kind() == "self" && !prefix_was_empty;
-                if !module_self {
-                    extend_use_path_bounded(&mut path, node, source, charge)?;
-                }
-                if let Some(segment) = path.last() {
-                    charge(segment.name.len())?;
-                }
-                let Some(identifier) = path.last().map(|segment| segment.name.clone()) else {
-                    continue;
-                };
-                let binder_span = rust_use_leaf_binder_node(node, prefix_was_empty).map(node_span);
-                let target_node = if module_self {
-                    Some(node)
-                } else {
-                    path.last().map(|segment| segment.node)
-                };
-                charge(1)?;
-                out.push(declaration.leaf_bounded(
-                    path,
-                    false,
-                    Some(identifier),
-                    None,
+                    glob,
+                    identifier,
+                    alias_text,
                     binder_span,
                     target_node,
-                    None,
-                    leading_absolute || path_is_absolute,
+                    alias,
+                    absolute,
                     module_self,
                     charge,
-                )?);
-            }
-            _ => {}
-        }
-    }
+                )
+                .map_err(WalkStop::Charge)?;
+            Ok((leaf, 0))
+        },
+    )
+    .map_err(|error| match error {
+        WalkStop::Charge(error) => error,
+        WalkStop::Memory(error) => panic!("unbounded import projection failed: {error:?}"),
+    })?;
+    out.extend(leaves);
     Ok(())
 }
 
@@ -1108,6 +1452,7 @@ where
 struct RustUsePathSegment<'tree> {
     name: String,
     span: Span,
+    #[cfg_attr(not(test), allow(dead_code))]
     node: Node<'tree>,
 }
 
@@ -1126,21 +1471,6 @@ fn rust_use_path_segments_with_spans<'tree>(
         Ok::<_, std::convert::Infallible>(())
     })
     .expect("infallible legacy use path walk")
-}
-
-fn extend_use_path_bounded<'tree, F, E>(
-    path: &mut Vec<RustUsePathSegment<'tree>>,
-    node: Node<'tree>,
-    source: &str,
-    charge: &mut F,
-) -> Result<(), E>
-where
-    F: FnMut(usize) -> Result<(), E>,
-{
-    let segments = rust_use_path_segments_with_spans_bounded(node, source, charge)?;
-    charge(segments.len())?;
-    path.extend(segments);
-    Ok(())
 }
 
 fn rust_use_path_segments_with_spans_bounded<'tree, F, E>(
@@ -1852,6 +2182,131 @@ mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
     use tree_sitter::Parser;
+
+    #[test]
+    #[hardwon("#9440: reverse cursor skipped earlier use-list leaves past raw index 255")]
+    fn wide_use_list_preserves_all_bindings_in_source_order() {
+        let names: Vec<_> = (0..320).map(|i| format!("item{i}")).collect();
+        let source = format!("mod m {{ use dep::{{{}}}; }}", names.join(", "));
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let module = tree.root_node().named_child(0).unwrap();
+        let body = module.child_by_field_name("body").unwrap();
+        let declaration = body.named_child(0).unwrap();
+        let bindings =
+            rust_use_bindings_bounded(declaration, &source, |_| Ok::<_, ()>(())).unwrap();
+        let actual: Vec<_> = bindings
+            .iter()
+            .map(|binding| match binding.binding_name() {
+                RustImportBindingName::Named(name) => name.into_owned(),
+                other => panic!("unexpected binding: {other:?}"),
+            })
+            .collect();
+        assert_eq!(actual, names);
+    }
+
+    #[test]
+    fn admitted_use_bindings_match_and_release_on_refusal() {
+        use crate::lexical_scope::RustPreparationStop;
+        use brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission;
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Budget {
+            live: usize,
+            peak: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Budget {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit.saturating_sub(self.live) {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                self.peak = self.peak.max(self.live);
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let source = "use a::{b::{c, d as e}, *}; use crate::foo::{self, self as x, super::bar, r#type as r#thing, x as _}; use ::a::b;";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut cursor = tree.root_node().walk();
+        for node in tree.root_node().named_children(&mut cursor) {
+            let expected =
+                rust_use_bindings_bounded(node, source, |_| Ok::<_, RustPreparationStop>(()))
+                    .unwrap();
+            let mut budget = Budget {
+                live: 0,
+                peak: 0,
+                limit: usize::MAX,
+            };
+            let actual = rust_use_bindings_admitted(node, source, |_| Ok(()), &mut budget).unwrap();
+            assert_eq!(actual, expected);
+            assert!(budget.peak > 0);
+            for limit in 0..budget.peak {
+                let mut limited = Budget {
+                    live: 0,
+                    peak: 0,
+                    limit,
+                };
+                assert!(matches!(
+                    rust_use_bindings_admitted(node, source, |_| Ok(()), &mut limited),
+                    Err(RustPreparationStop::Memory(_))
+                ));
+                assert_eq!(limited.live, 0);
+            }
+            let mut cancelled = Budget {
+                live: 0,
+                peak: 0,
+                limit: 0,
+            };
+            assert!(matches!(
+                rust_use_bindings_admitted(
+                    node,
+                    source,
+                    |_| Err(RustPreparationStop::Cancelled),
+                    &mut cancelled
+                ),
+                Err(RustPreparationStop::Cancelled)
+            ));
+            assert_eq!(cancelled.live, 0);
+            let mut unwound = Budget {
+                live: 0,
+                peak: 0,
+                limit: usize::MAX,
+            };
+            let mut calls = 0;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = rust_use_bindings_admitted(
+                    node,
+                    source,
+                    |_| {
+                        calls += 1;
+                        assert!(calls < 4, "exercise unwind");
+                        Ok(())
+                    },
+                    &mut unwound,
+                );
+            }));
+            assert!(result.is_err());
+            assert_eq!(unwound.live, 0);
+        }
+    }
 
     #[test]
     #[hardwon("#13934: a pub(crate) item in an enum discriminant block was reported Public")]

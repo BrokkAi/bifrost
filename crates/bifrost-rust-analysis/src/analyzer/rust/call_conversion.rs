@@ -122,7 +122,14 @@ impl CallArgumentConversionProver for RustCallArgumentConversionProver {
     ) -> Result<ArgumentTypeConversion, ConversionUnknown> {
         let rust = resolve_analyzer::<RustAnalyzer>(analyzer)
             .ok_or(ConversionUnknown::UnsupportedLanguage)?;
-        let _scope = AnalyzerQueryScope::new(rust);
+        let scope = sources
+            .query_token()
+            .is_none()
+            .then(|| AnalyzerQueryScope::new(rust));
+        let token = sources
+            .query_token()
+            .unwrap_or_else(|| scope.as_ref().expect("standalone conversion scope").token());
+        let sources = &sources.with_query_token(token);
         // A proof asks route questions (glob imports, prelude and crate roots).
         // It can run while an RQL request retains a selected Rust operation, so
         // it holds its own lazily opened query frame, as other route consumers
@@ -191,7 +198,14 @@ impl CallArgumentConversionProver for RustCallArgumentConversionProver {
     ) -> Result<ArgumentTypeConversion, ConversionUnknown> {
         let rust = resolve_analyzer::<RustAnalyzer>(analyzer)
             .ok_or(ConversionUnknown::UnsupportedLanguage)?;
-        let _scope = AnalyzerQueryScope::new(rust);
+        let scope = sources
+            .query_token()
+            .is_none()
+            .then(|| AnalyzerQueryScope::new(rust));
+        let token = sources
+            .query_token()
+            .unwrap_or_else(|| scope.as_ref().expect("standalone conversion scope").token());
+        let sources = &sources.with_query_token(token);
         let parsed = sources
             .source(analyzer, file)
             .ok_or(ConversionUnknown::UnsupportedExpression)?;
@@ -259,11 +273,15 @@ impl CallArgumentConversionProver for RustCallArgumentConversionProver {
         sources: &CallConversionCache,
         actual: ConversionSyntax<'_>,
         selected: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        proof: Option<
+            &dyn brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionProofRequest,
+        >,
     ) -> bool {
         let Some(parsed) = sources.source(analyzer, actual.file) else {
             return true;
         };
         let reference = CallConversionContext::reference(sources);
+        let reference = reference.with_proof(proof);
         let reference = reference.with_source(actual.file, &parsed);
         let context = RustTypeContext {
             operation_source: None,
@@ -282,7 +300,7 @@ impl CallArgumentConversionProver for RustCallArgumentConversionProver {
         {
             return false;
         }
-        self.unknown_conversion_may_run_user_code(analyzer, sources, Some(actual), None)
+        self.unknown_conversion_may_run_user_code(analyzer, sources, Some(actual), None, proof)
     }
 
     /// Deref coercion is the one argument coercion that runs user code (a
@@ -296,8 +314,12 @@ impl CallArgumentConversionProver for RustCallArgumentConversionProver {
         sources: &CallConversionCache,
         actual: Option<ConversionSyntax<'_>>,
         formal: Option<ConversionSyntax<'_>>,
+        proof: Option<
+            &dyn brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionProofRequest,
+        >,
     ) -> bool {
-        let sources = &CallConversionContext::reference(sources);
+        let reference = CallConversionContext::reference(sources);
+        let sources = &reference.with_proof(proof);
         // An unknown formal may hold a reference, so the actual alone
         // answers; an unknown actual may run user code whatever the formal.
         let Some(actual) = actual else {
@@ -310,7 +332,14 @@ impl CallArgumentConversionProver for RustCallArgumentConversionProver {
             return true;
         };
         let sources = &sources.with_source(actual.file, &parsed);
-        let _scope = AnalyzerQueryScope::new(rust);
+        let _scope = proof.is_none().then(|| AnalyzerQueryScope::new(rust));
+        let token = proof.map(|proof| proof.token()).unwrap_or_else(|| {
+            _scope
+                .as_ref()
+                .expect("standalone conversion scope")
+                .token()
+        });
+        let sources = &sources.with_query_token(token);
         // Like the proof, this answer asks route questions; see prove_argument.
         brokk_bifrost_rust::graph_support::with_usage_read_frame(rust, || {
             if let Some(formal) = formal {
@@ -831,6 +860,36 @@ pub(crate) fn call_qualifying_type(
                     .unique()
                     .ok_or(ConversionUnknown::AmbiguousBinding)?;
                 if callable.owner_id.as_deref() != Some(symbol.as_str()) || !callable.is_static || !callable.callable_family_complete || !brokk_bifrost_analysis::analyzer::semantic_model::overlay::member_is_callable(&callable) { return Err(ConversionUnknown::UnsupportedExpression); }
+                let active = snapshot.active_models();
+                let declaration =
+                    brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
+                        active, &owner,
+                    )
+                    .ok_or(ConversionUnknown::UnresolvedTargetType)?;
+                let mut rows = active.all_member_records_with_id(&callable.id);
+                if rows.open_for_language("rust").is_some() {
+                    return Err(ConversionUnknown::UnresolvedTargetType);
+                }
+                let fact = rows
+                    .rows
+                    .find(|row| {
+                        row.shard.manifest.semantic_sha256 == callable.provenance.pack_digest
+                    })
+                    .map(|row| row.into_record())
+                    .ok_or(ConversionUnknown::UnresolvedTargetType)?;
+                if fact.implemented_trait.is_some()
+                    && !matches!(
+                        super::trait_applicability::trait_member_applicability(
+                            &owner,
+                            &declaration,
+                            &crate::analyzer::semantic_model::TypeRef::Unknown,
+                            Some(&fact),
+                        ),
+                        super::trait_applicability::InherentMemberApplicability::Applicable
+                    )
+                {
+                    return Err(ConversionUnknown::UnresolvedTargetType);
+                }
                 let signature = callable
                     .structured_signature
                     .as_ref()
@@ -3614,29 +3673,13 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
                 reference: false,
                 innermost: Innermost::Nominal,
             },
-            "macro_invocation" if self.standard_statement_macro(node) => {
-                let Some(path) = node.child_by_field_name("macro") else {
-                    return DerefShape::UNKNOWN;
-                };
-                let Some(segments) = brokk_bifrost_rust::graph_support::rust_path_segments(path)
-                else {
-                    return DerefShape::UNKNOWN;
-                };
-                let Some(name) = segments.last() else {
-                    return DerefShape::UNKNOWN;
-                };
-                match rust_node_text(*name, self.source) {
-                    "format" | "vec" => DerefShape {
-                        reference: false,
-                        innermost: Innermost::Builtin,
-                    },
-                    "dbg" => DerefShape::UNKNOWN,
-                    _ => DerefShape {
-                        reference: false,
-                        innermost: Innermost::Builtin,
-                    },
-                }
-            }
+            "macro_invocation" => match self.statement_macro_member(node).as_deref() {
+                Some("dbg") | None => DerefShape::UNKNOWN,
+                Some(_) => DerefShape {
+                    reference: false,
+                    innermost: Innermost::Builtin,
+                },
+            },
             "integer_literal" | "float_literal" | "boolean_literal" | "char_literal" => {
                 DerefShape {
                     reference: false,
@@ -5119,6 +5162,7 @@ impl RustTypeContext<'_, '_> {
                     context.analyzer,
                     context.file,
                     scope,
+                    context.sources.proof,
                     || {
                         for child in scope.named_children(&mut scope.walk()) {
                             let invocation = if child.kind() == "macro_invocation" {
@@ -5323,30 +5367,33 @@ impl RustTypeContext<'_, '_> {
         if self.selected.is_some() {
             return self.resolved_standard_statement_macro(invocation);
         }
-        self.sources
-            .source_scope_support(self.analyzer, self.file, invocation, || {
-                if self.resolved_standard_statement_macro(invocation) {
-                    Ok(())
-                } else {
-                    Err(ConversionUnknown::UnsupportedExpression)
-                }
-            })
-            .is_ok()
+        self.statement_macro_member(invocation).is_some()
+    }
+
+    fn statement_macro_member(&self, invocation: Node<'_>) -> Option<String> {
+        if self.selected.is_some() {
+            return self.resolved_standard_statement_macro_member(invocation);
+        }
+        self.sources.rust_statement_macro_member(
+            self.analyzer,
+            self.file,
+            invocation,
+            self.sources.proof,
+            || self.resolved_standard_statement_macro_member(invocation),
+        )
     }
 
     fn resolved_standard_statement_macro(&self, invocation: Node<'_>) -> bool {
-        if self.admitted_macro(invocation) {
-            return true;
-        }
-        let Some(path) = invocation.child_by_field_name("macro") else {
-            return false;
-        };
-        let Some(segments) = brokk_bifrost_rust::graph_support::rust_path_segments(path) else {
-            return false;
-        };
-        let Some(terminal) = segments.last() else {
-            return false;
-        };
+        self.admitted_macro(invocation)
+            || self
+                .resolved_standard_statement_macro_member(invocation)
+                .is_some()
+    }
+
+    fn resolved_standard_statement_macro_member(&self, invocation: Node<'_>) -> Option<String> {
+        let path = invocation.child_by_field_name("macro")?;
+        let segments = brokk_bifrost_rust::graph_support::rust_path_segments(path)?;
+        let terminal = segments.last()?;
         let name = rust_node_text(*terminal, self.source);
         let logging_macro =
             brokk_bifrost_rust::format_args::rust_logging_macro("log", name).is_some();
@@ -5375,7 +5422,7 @@ impl RustTypeContext<'_, '_> {
                     | "unreachable"
             )
         {
-            return false;
+            return None;
         }
         let rust =
             resolve_analyzer::<RustAnalyzer>(self.analyzer).expect("Rust conversion analyzer");
@@ -5392,15 +5439,110 @@ impl RustTypeContext<'_, '_> {
                     .values()
                     .any(|binding| binding.kind == ImportKind::Glob))
         {
-            return false;
+            return None;
         }
-        let Some(parsed) = self.sources.source(self.analyzer, self.file) else {
-            return false;
-        };
+        if !logging_macro {
+            use brokk_bifrost_rust::graph_support::RustFactSource;
+            use brokk_bifrost_rust::macro_matcher::{
+                StandardMacroIdentity, StandardMacroInvocation,
+            };
+            let parsed = self.sources.source(self.analyzer, self.file)?;
+            let Ok(tree) = parsed.tree_for_range(invocation.start_byte(), invocation.end_byte())
+            else {
+                return None;
+            };
+            // Node equality includes its owning TSTree. A Tree::clone can
+            // share subtree IDs while still requiring physical rebinding.
+            let invocation = if brokk_bifrost_core::analyzer::tree_walk::root_node(invocation)
+                == tree.root_node()
+            {
+                invocation
+            } else {
+                // The conversion hook accepts independently parsed nodes. The
+                // forest and prepared inventories must only see their own Tree.
+                let range = brokk_bifrost_core::analyzer::tree_walk::node_range(invocation);
+                let Some(rebound) =
+                    brokk_bifrost_core::analyzer::tree_walk::node_for_exact_range_with_step(
+                        tree.root_node(),
+                        &range,
+                        || {
+                            self.sources
+                                .proof
+                                .is_none_or(|proof| !proof.cancellation().is_cancelled())
+                        },
+                    )
+                    .filter(|node| node.kind() == "macro_invocation")
+                else {
+                    if self
+                        .sources
+                        .proof
+                        .is_some_and(|proof| proof.cancellation().is_cancelled())
+                    {
+                        brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
+                            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+                        );
+                    }
+                    return None;
+                };
+                rebound
+            };
+            let exported = parsed.macro_inventory(tree).exported(tree);
+            let enclosing = parsed.enclosing_macro_trees(tree, invocation);
+            let inventories = std::iter::once(tree)
+                .chain(enclosing.iter().copied())
+                .map(|tree| (tree, parsed.macro_inventory(tree)))
+                .collect::<Vec<_>>();
+            let syntax = StandardMacroInvocation {
+                tree,
+                primary_tree: Some(&parsed.tree),
+                lexical_caches: rust.inner.adapter().lexical_caches(),
+                token: self.sources.query_token(),
+                invocation,
+                source: self.source,
+                exported: Some(&exported),
+                lexical_context: invocation,
+                enclosing_fragments: &enclosing,
+                import_inventories: &inventories,
+            };
+            let identity = match self.sources.proof {
+                Some(proof) => proof.standard_macro_identity(self.file, &syntax),
+                None => Some(rust.selected_standard_macro_identity(
+                    self.file,
+                    &syntax,
+                    &mut |statements| {
+                        use brokk_bifrost_core::analyzer::carried_context::{
+                            RustProducerDimension, charge_rust_producer_work,
+                        };
+                        charge_rust_producer_work(
+                            RustProducerDimension::InventoryStatements,
+                            statements,
+                        )
+                    },
+                )),
+            };
+            return match identity {
+                Some(StandardMacroIdentity::Standard { member, .. })
+                    if brokk_bifrost_rust::format_args::rust_standard_macro_written_name_matches(
+                        path, self.source, &member,
+                    ) => Some(member),
+                _ => None,
+            };
+        }
+        let parsed = self.sources.source(self.analyzer, self.file)?;
         let Ok(tree) = parsed.tree_for_range(invocation.start_byte(), invocation.end_byte()) else {
-            return false;
+            return None;
         };
-        let scope = AnalyzerQueryScope::new(rust);
+        // Third-party logging admission keeps its own package proof. A solve
+        // lends its request token and cancellation instead of opening a scope.
+        let scope = self
+            .sources
+            .proof
+            .is_none()
+            .then(|| AnalyzerQueryScope::new(rust));
+        let token = match self.sources.proof {
+            Some(proof) => proof.token(),
+            None => scope.as_ref().expect("standalone logging scope").token(),
+        };
         let range = brokk_bifrost_core::analyzer::model::Range {
             start_byte: invocation.start_byte(),
             end_byte: invocation.end_byte(),
@@ -5410,24 +5552,27 @@ impl RustTypeContext<'_, '_> {
         let mut special_dispatch_memos =
             brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos::default(
             );
-        let Some(answer) = super::format_macro_dispatch::dispatch(
+        let answer = super::format_macro_dispatch::dispatch(
             brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchLanguageRequest {
                 analyzer: self.analyzer,
-                token: scope.token(),
+                token,
                 file: self.file,
                 source: self.source,
                 tree,
                 macro_inventory: Some(parsed.macro_inventory(tree)),
+                macro_source: parsed.prepared_macro_source(),
+                macro_proof_request: self.sources.proof,
                 call_span: &range,
                 member_selection: None,
-                cancellation: None,
+                cancellation: self.sources.proof.map(|proof| proof.cancellation()),
                 work: Default::default(),
                 special_dispatch_memos: &mut special_dispatch_memos,
             },
             self.selected,
-        ) else {
-            return false;
-        };
+        )?;
+        if let Some(proof) = self.sources.proof {
+            proof.record_dispatch_work(answer.work);
+        }
         if logging_macro
             && brokk_bifrost_rust::format_args::rust_format_macro_arguments(invocation, self.source)
                 .ok()
@@ -5440,13 +5585,14 @@ impl RustTypeContext<'_, '_> {
                 })
                 .is_none()
         {
-            return false;
+            return None;
         }
-        answer.status == Some(DefinitionLookupStatus::Resolved)
+        (answer.status == Some(DefinitionLookupStatus::Resolved)
             && matches!(answer.boundaries.as_slice(),
                 [brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchBoundaryKind::External {
                     external_callee_identity: Some(_), ..
-                }])
+                }]))
+            .then(|| name.to_owned())
     }
 }
 
@@ -5459,7 +5605,7 @@ impl RustBinaryOperationTypeProvider<'_> {
     fn operand(
         &self,
         source: &dyn brokk_bifrost_analysis::analyzer::store::language_support::SelectedTypeHeadSource,
-        value: brokk_bifrost_analysis::analyzer::resolution::ResolutionSlotValue,
+        value: brokk_bifrost_resolution::resolution::ResolutionSlotValue,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<RustConversionType>> {
         use brokk_bifrost_analysis::analyzer::store::language_support::SelectedTypeOwner;
@@ -5595,7 +5741,7 @@ impl RustBinaryOperationTypeProvider<'_> {
         mut pending: Vec<(Node<'tree>, TypeNameRange)>,
         type_parameters: &[&str],
         depth: usize,
-        references: &mut Vec<brokk_bifrost_analysis::analyzer::resolution::SemanticId>,
+        references: &mut Vec<brokk_bifrost_resolution::resolution::SemanticId>,
         aliases: &mut Vec<AliasToDemand>,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<()> {
@@ -5654,13 +5800,13 @@ impl brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationT
         &self,
         source: &dyn SelectedTypeHeadSource,
         operator: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryOperator,
-        output: brokk_bifrost_analysis::analyzer::resolution::SemanticId,
-        left: brokk_bifrost_analysis::analyzer::resolution::ResolutionSlotValue,
-        right: brokk_bifrost_analysis::analyzer::resolution::ResolutionSlotValue,
+        output: brokk_bifrost_resolution::resolution::SemanticId,
+        left: brokk_bifrost_resolution::resolution::ResolutionSlotValue,
+        right: brokk_bifrost_resolution::resolution::ResolutionSlotValue,
         _right_reference: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryReference,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
-        Vec<brokk_bifrost_analysis::analyzer::resolution::SemanticId>,
+        Vec<brokk_bifrost_resolution::resolution::SemanticId>,
     > {
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryOperator as Op;
         let (Some(left), Some(right)) = (
@@ -5847,22 +5993,22 @@ impl brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationT
         &self,
         source: &mut dyn brokk_bifrost_analysis::analyzer::store::language_support::SelectedTypeHeadSource,
         operator: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryOperator,
-        output: brokk_bifrost_analysis::analyzer::resolution::SemanticId,
-        left: brokk_bifrost_analysis::analyzer::resolution::ResolutionSlotValue,
-        right: brokk_bifrost_analysis::analyzer::resolution::ResolutionSlotValue,
+        output: brokk_bifrost_resolution::resolution::SemanticId,
+        left: brokk_bifrost_resolution::resolution::ResolutionSlotValue,
+        right: brokk_bifrost_resolution::resolution::ResolutionSlotValue,
         right_reference: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryReference,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationTypeProof,
     > {
-        use brokk_bifrost_analysis::analyzer::resolution::{
-            ResolutionCompletion, ResolutionIncompleteReason, ResolutionSlotValue,
-            ResolutionTypeRef,
-        };
         use brokk_bifrost_analysis::analyzer::store::language_support::{
             BinaryOperationTypeProof, SelectedTypeOwner,
         };
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryOperator as Op;
+        use brokk_bifrost_resolution::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason, ResolutionSlotValue,
+            ResolutionTypeRef,
+        };
         let incomplete = || BinaryOperationTypeProof {
             value: None,
             completion: ResolutionCompletion::incomplete([
@@ -5948,12 +6094,20 @@ impl brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationT
                 result = referent;
             }
             let owner = match result {
-                    RustConversionType::Primitive(primitive) => brokk_bifrost_analysis::analyzer::resolution::universe::table(Language::Rust).iter()
+                    RustConversionType::Primitive(primitive) => brokk_bifrost_resolution::resolution::universe::table(Language::Rust).iter()
                         .find(|entry| primitive_for_spelling(entry.identity_spelling) == Some(*primitive))
                         .copied().map(SelectedTypeOwner::Intrinsic),
                     RustConversionType::Declaration(unit) => Some(SelectedTypeOwner::Source(unit.clone())),
                     RustConversionType::Model { symbol, arguments, .. } if arguments.is_empty() => {
-                        self.analyzer.active_semantic_model_snapshot().and_then(|snapshot| snapshot.semantic_model_overlay().and_then(|overlay| overlay.symbols_with_id_in_family(symbol, "rust").unique().map(|symbol| SelectedTypeOwner::Model(brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelSymbolRef { symbol_id: symbol.id.clone(), provider: (&symbol.provenance).into() }))))
+                        self.analyzer.active_semantic_model_snapshot().and_then(|snapshot| snapshot.semantic_model_overlay().and_then(|overlay| {
+                            let symbol = overlay.symbols_with_id_in_family(symbol, "rust").unique()?;
+                            let active = overlay.active_models()?;
+                            let reference = brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelSymbolRef { symbol_id: symbol.id.clone(), provider: (&symbol.provenance).into() };
+                            match overlay.model_canonical_ref(&reference, &active.model_provider_selection(), cancellation).ok()? {
+                                brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelRefMapping::Mapped(reference) => Some(SelectedTypeOwner::Model(reference)),
+                                _ => None,
+                            }
+                        }))
                     }
                     _ => None,
                 };
@@ -5979,6 +6133,499 @@ impl brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationT
 
 #[cfg(test)]
 mod tests {
+    use brokk_bifrost_analysis::analyzer::semantic::SemanticIrVersionCurrent;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14266: rename proof ignored opaque lowering, written path and embedded assertion kind"
+    )]
+    fn standard_macro_layout_preserves_written_path_and_constants() {
+        use super::super::test_support::{certified_analyzer, exact_analyzed_file, project};
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallDispatchLanguageRequest, SpecialDispatchMemos,
+        };
+        let mut failures = Vec::new();
+        // #14956: indexed workspace `std` (`std={path="std"}`) has no sysroot
+        // provenance, so every case through workspace `std` resolves to its exact
+        // `std/src/lib.rs` source declaration with `conversion=false` and no
+        // standard external call; the real unindexed stdlib control (`use_workspace_std=false`)
+        // preserves `conversion=true` and `exact_external_call.is_some()`.
+        for (source, spelling, conversion, source_member, use_workspace_std) in [
+            (
+                // Use Cargo-renamed indexed std in facade re-exports independently of #15419.
+                "mod core { pub use ::indexed::eprintln as println; } pub fn run(a: &str, b: &str) { core::println!(\"{} {}\", a, b); }",
+                "core::println!",
+                false,
+                Some("eprintln"),
+                true,
+            ),
+            (
+                "mod core { pub use ::indexed::assert_ne as assert_eq; } pub fn run(a: &str, b: &str) { core::assert_eq!(a, b); }",
+                "core::assert_eq!",
+                false,
+                Some("assert_ne"),
+                true,
+            ),
+            (
+                "use std::println; pub fn run(a: &str, b: &str) { println!(\"{} {}\", a, b); }",
+                "println!",
+                false,
+                Some("println"),
+                true,
+            ),
+            (
+                "pub fn run(a: &str, b: &str) { std::assert_eq!(a, b); }",
+                "std::assert_eq!",
+                false,
+                Some("assert_eq"),
+                true,
+            ),
+            (
+                "pub fn run(a: &str, b: &str) { std::assert_eq!(a, b); }",
+                "std::assert_eq!",
+                true,
+                None,
+                false,
+            ),
+            (
+                "mod facade { pub use indexed::writeln as write; } pub fn run(out: &mut String, v: &str) { facade::write!(out, \"{}\", v); }",
+                "facade::write!",
+                false,
+                Some("writeln"),
+                true,
+            ),
+            (
+                "use std::write; pub fn run(out: &mut String, v: &str) { write!(out, \"{}\", v); }",
+                "write!",
+                false,
+                Some("write"),
+                true,
+            ),
+        ] {
+            let manifest = if use_workspace_std {
+                "[package]\nname=\"layout_alias\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nstd={path=\"std\"}\nindexed={package=\"std\",path=\"std\"}\n"
+            } else {
+                "[package]\nname=\"layout_alias\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"
+            };
+            let mut files = vec![("Cargo.toml", manifest), ("src/lib.rs", source)];
+            if use_workspace_std {
+                files.extend([
+                    (
+                        "std/Cargo.toml",
+                        "[package]\nname=\"std\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                    ),
+                    (
+                        "std/src/lib.rs",
+                        "#[macro_export] macro_rules! println { ($($t:tt)*) => {} } #[macro_export] macro_rules! eprintln { ($($t:tt)*) => {} } #[macro_export] macro_rules! assert_eq { ($($t:tt)*) => {} } #[macro_export] macro_rules! assert_ne { ($($t:tt)*) => {} } #[macro_export] macro_rules! write { ($($t:tt)*) => {} } #[macro_export] macro_rules! writeln { ($($t:tt)*) => {} }",
+                    ),
+                ]);
+            }
+            let (temp, _) = project(&files);
+            let (_workspace, analyzer) = certified_analyzer(temp.path());
+            let file = exact_analyzed_file(&analyzer, "src/lib.rs");
+            let cache = CallConversionCache::default();
+            let parsed = cache.source(&analyzer, &file).unwrap();
+            let start = source.find(spelling).unwrap();
+            let tree = parsed.tree_for_range(start, start + 1).unwrap();
+            let mut invocation = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + 1)
+                .unwrap();
+            while invocation.kind() != "macro_invocation" {
+                invocation = invocation.parent().unwrap();
+            }
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let sources = CallConversionContext::reference(&cache);
+            let sources = sources.with_query_token(scope.token());
+            let context = RustTypeContext {
+                operation_source: None,
+                selected: None,
+                analyzer: &analyzer,
+                sources: &sources,
+                file: &file,
+                source,
+                root: tree.root_node(),
+            };
+            let certified = context.resolved_standard_statement_macro(invocation);
+            let range = brokk_bifrost_core::analyzer::tree_walk::node_range(invocation);
+            let mut memos = SpecialDispatchMemos::default();
+            let answer = super::super::format_macro_dispatch::dispatch(
+                CallDispatchLanguageRequest {
+                    analyzer: &analyzer,
+                    token: scope.token(),
+                    file: &file,
+                    source,
+                    tree,
+                    macro_inventory: Some(parsed.macro_inventory(tree)),
+                    macro_source: parsed.prepared_macro_source(),
+                    macro_proof_request: None,
+                    call_span: &range,
+                    member_selection: None,
+                    cancellation: None,
+                    work: Default::default(),
+                    special_dispatch_memos: &mut memos,
+                },
+                None,
+            )
+            .unwrap();
+            // Q-1: renamed endpoints use their exact source declaration;
+            // resolving that source never certifies a std conversion/model.
+            let source_agrees = source_member.is_none_or(|member| {
+                matches!(answer.targets.as_slice(), [target]
+                    if target.definition.source().rel_path() == std::path::Path::new("std/src/lib.rs")
+                        && target.definition.short_name() == member
+                        && target.proof == brokk_bifrost_core::analyzer::usages::model::UsageProof::Proven)
+                    && answer.exact_external_call.is_none()
+            });
+            if certified != conversion
+                || answer.status != Some(DefinitionLookupStatus::Resolved)
+                || !source_agrees
+            {
+                failures.push(format!(
+                    "{source}: conversion={certified} expected={conversion}, dispatch={answer:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "written lowering must match all resolved runtime bindings: {failures:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14266: conversion certified a dbg alias rejected by standard macro dispatch"
+    )]
+    fn standard_macro_conversion_requires_the_resolved_runtime_layout() {
+        use super::super::test_support::{certified_analyzer, exact_analyzed_file, project};
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallDispatchLanguageRequest, SpecialDispatchMemos,
+        };
+        let prefix = r#"pub struct Wrapper;
+impl std::ops::Deref for Wrapper { type Target = str; fn deref(&self) -> &Self::Target { "" } }
+fn sink(_: &str) {}"#;
+        let mut failures = Vec::new();
+        // #14956: workspace `std` (`std={path="std"}`) has no sysroot provenance,
+        // so even same-name `std::dbg!(w)` resolves to `std/src/lib.rs::dbg` with
+        // no standard external call; the real unindexed stdlib control below keeps
+        // `exact_external_call.is_some()`.
+        for (binding, spelling, source_member, use_workspace_std) in [
+            (
+                // Use Cargo-renamed indexed std in facade re-export independently of #15419.
+                "mod facade { pub use indexed::dbg as println; }",
+                "crate::facade::println!(w)",
+                Some("dbg"),
+                true,
+            ),
+            ("use std::dbg as println;", "println!(w)", Some("dbg"), true),
+            ("", "std::dbg!(w)", Some("dbg"), true),
+            ("", "std::dbg!(w)", None, false),
+        ] {
+            let source =
+                format!("{prefix}\n{binding}\npub fn run(w: &Wrapper) {{ sink({spelling}); }}");
+            let manifest = if use_workspace_std {
+                "[package]\nname=\"alias_conversion\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nstd={path=\"std\"}\nindexed={package=\"std\",path=\"std\"}\n"
+            } else {
+                "[package]\nname=\"alias_conversion\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"
+            };
+            let mut files = vec![("Cargo.toml", manifest), ("src/lib.rs", source.as_str())];
+            if use_workspace_std {
+                files.extend([
+                    (
+                        "std/Cargo.toml",
+                        "[package]\nname=\"std\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                    ),
+                    (
+                        "std/src/lib.rs",
+                        "#[macro_export] macro_rules! dbg { ($($t:tt)*) => {} } #[macro_export] macro_rules! println { ($($t:tt)*) => {} } pub mod ops { pub trait Deref { type Target: ?Sized; fn deref(&self) -> &Self::Target; } }",
+                    ),
+                ]);
+            }
+            let (temp, _) = project(&files);
+            let (_workspace, analyzer) = certified_analyzer(temp.path());
+            let file = exact_analyzed_file(&analyzer, "src/lib.rs");
+            let cache = CallConversionCache::default();
+            let parsed = cache.source(&analyzer, &file).unwrap();
+            let start = source.find(spelling).unwrap();
+            let end = start + spelling.len();
+            let tree = parsed.tree_for_range(start, end).unwrap();
+            let mut invocation = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, end)
+                .unwrap();
+            while invocation.kind() != "macro_invocation" {
+                invocation = invocation.parent().unwrap();
+            }
+            let start_formal = source.find("_: &str").unwrap();
+            let mut formal = parsed
+                .tree
+                .root_node()
+                .named_descendant_for_byte_range(start_formal, start_formal + 1)
+                .unwrap();
+            while formal.kind() != "parameter" {
+                formal = formal.parent().unwrap();
+            }
+            for formal in [Some(formal), None] {
+                let may_run = CALL_ARGUMENT_CONVERSION_PROVER.unknown_conversion_may_run_user_code(
+                    &analyzer,
+                    &cache,
+                    Some(ConversionSyntax {
+                        file: &file,
+                        node: invocation,
+                        source: &source,
+                    }),
+                    formal.map(|node| ConversionSyntax {
+                        file: &file,
+                        node,
+                        source: &source,
+                    }),
+                    None,
+                );
+                if !may_run {
+                    failures.push(format!(
+                        "{spelling}: formal={formal:?}, may_run_user_code=false"
+                    ));
+                }
+            }
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let range = brokk_bifrost_core::analyzer::tree_walk::node_range(invocation);
+            let mut memos = SpecialDispatchMemos::default();
+            let answer = super::super::format_macro_dispatch::dispatch(
+                CallDispatchLanguageRequest {
+                    analyzer: &analyzer,
+                    token: scope.token(),
+                    file: &file,
+                    source: &source,
+                    tree,
+                    macro_inventory: Some(parsed.macro_inventory(tree)),
+                    macro_source: parsed.prepared_macro_source(),
+                    macro_proof_request: None,
+                    call_span: &range,
+                    member_selection: None,
+                    cancellation: None,
+                    work: Default::default(),
+                    special_dispatch_memos: &mut memos,
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                answer.status,
+                Some(DefinitionLookupStatus::Resolved),
+                "{spelling}: {answer:?}"
+            );
+            // Q-1: a rename proves the actual source macro, never a std model.
+            if let Some(member) = source_member {
+                assert!(
+                    matches!(answer.targets.as_slice(), [target]
+                    if target.definition.source().rel_path() == std::path::Path::new("std/src/lib.rs")
+                        && target.definition.short_name() == member
+                        && target.proof == brokk_bifrost_core::analyzer::usages::model::UsageProof::Proven),
+                    "{answer:?}"
+                );
+                assert!(answer.exact_external_call.is_none(), "{answer:?}");
+            } else {
+                assert!(answer.targets.is_empty(), "{answer:?}");
+                assert!(answer.exact_external_call.is_some(), "{answer:?}");
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "conversion must preserve possible user Deref: {failures:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14266: a physical sibling macro was mistaken for an operand-fragment shadow"
+    )]
+    fn physical_macro_sibling_preserves_nested_matches_admission() {
+        use super::super::test_support::{certified_analyzer, exact_analyzed_file, project};
+        use brokk_bifrost_analysis::analyzer::languages::{
+            CandidateMacroAdmissionRequest, CandidateMacroDecision, CandidateMacroInvocation,
+            CandidateMacroRealization,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            AdapterSemanticsVersion, CallSiteId, CandidateAnchor, ConfigurationFingerprint,
+            ContentIdentity, DependencyFingerprint, ProcedureId, SemanticArtifactKey,
+            SemanticIrVersion, SemanticLanguage, SourceRevision, StableDigest, WorkspaceMountId,
+            WorkspaceRelativePath,
+        };
+        let mut failures = Vec::new();
+        for before in ["println!(\"before\");", ""] {
+            let source =
+                format!("pub fn run() {{ {before} std::println!(\"{{}}\", matches!(1, 1)); }}");
+            let (temp, _) = project(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"nested_admission\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", source.as_str()),
+            ]);
+            let (_workspace, analyzer) = certified_analyzer(temp.path());
+            let file = exact_analyzed_file(&analyzer, "src/lib.rs");
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let syntax = analyzer
+                .inner
+                .prepared_syntax(scope.token(), &file)
+                .unwrap();
+            let start = source.find("matches!(1, 1)").unwrap();
+            let candidate = CandidateMacroInvocation {
+                region: CallSiteId::new(0),
+                anchor: CandidateAnchor {
+                    start_byte: u32::try_from(start).unwrap(),
+                    end_byte: u32::try_from(start + "matches!(1, 1)".len()).unwrap(),
+                },
+                realization: CandidateMacroRealization::Intrinsic,
+            };
+            let key = SemanticArtifactKey::new(
+                WorkspaceMountId::hash_bytes(b"nested-admission"),
+                WorkspaceRelativePath::new("src/lib.rs").unwrap(),
+                SemanticLanguage::Standard(Language::Rust),
+                SourceRevision::Disk {
+                    content: ContentIdentity::hash_bytes(source.as_bytes()),
+                },
+                AdapterSemanticsVersion::new("rust", StableDigest::sha256(b"test")).unwrap(),
+                SemanticIrVersion::current(),
+                ConfigurationFingerprint::hash_bytes(b"cfg"),
+                DependencyFingerprint::hash_bytes(b"dep"),
+            );
+            let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+            let answers = super::super::candidate_macro_admission::admit_procedure_candidates(
+                CandidateMacroAdmissionRequest {
+                    analyzer: &analyzer,
+                    token: scope.token(),
+                    file: &file,
+                    head: &key,
+                    procedure: ProcedureId::new(0),
+                    candidates: &[candidate],
+                    syntax: &syntax,
+                    cancellation: &cancellation,
+                },
+            );
+            let [answer] = answers.as_slice() else {
+                panic!("expected one admission: {answers:?}");
+            };
+            if !matches!(answer.decision, CandidateMacroDecision::Admitted { .. }) {
+                failures.push(format!("{source}: {:?}", answer.decision));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "nested matches must stay admitted: {failures:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14266: conversion accepted a node from another Tree and panicked in the macro forest"
+    )]
+    fn independently_owned_macro_nodes_rebind_to_prepared_source() {
+        let source = "pub fn f() { std::println!(\"before\"); sink(1); }";
+        let (_temp, analyzer) = super::super::test_support::project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname=\"app\"\nversion=\"0.0.0\"\nedition=\"2021\"\n",
+            ),
+            ("src/lib.rs", source),
+        ]);
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
+        let cache = CallConversionCache::default();
+        let cached = cache.source(&analyzer, &file).unwrap();
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let independent = parser.parse(source, None).unwrap();
+        let start = source.find("std::println!").unwrap();
+        let cloned = cached
+            .tree_for_range(start, start + "std::println!(\"before\")".len())
+            .unwrap()
+            .clone();
+        let missing_source = "pub fn f() { std::println!(\"before, but a different span\"); }";
+        let missing = parser.parse(missing_source, None).unwrap();
+        for (tree, node_source, expected) in [
+            (&independent, source, true),
+            (&cloned, source, true),
+            (&missing, missing_source, false),
+        ] {
+            let mut invocation = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + 1)
+                .unwrap();
+            while invocation.kind() != "macro_invocation" {
+                invocation = invocation.parent().unwrap();
+            }
+            let sources = CallConversionContext::reference(&cache);
+            let context = RustTypeContext {
+                operation_source: None,
+                selected: None,
+                analyzer: &analyzer,
+                sources: &sources,
+                file: &file,
+                source: node_source,
+                root: tree.root_node(),
+            };
+            assert_eq!(
+                context.resolved_standard_statement_macro(invocation),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14266: operand fragments omitted the physical module's no_implicit_prelude attribute"
+    )]
+    fn embedded_module_prelude_controls_standard_macro_conversion() {
+        for disabled in [false, true] {
+            let attribute = if disabled {
+                "#![no_implicit_prelude]\n"
+            } else {
+                ""
+            };
+            let source = format!(
+                "{attribute}pub fn f(s: &str) {{ std::println!(\"{{:?}}\", println!(s)); }}"
+            );
+            let (_temp, analyzer) = super::super::test_support::project(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"app\"\nversion=\"0.0.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", "mod child;"),
+                ("src/child.rs", &source),
+            ]);
+            let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/child.rs");
+            let cache = CallConversionCache::default();
+            let parsed = cache.source(&analyzer, &file).unwrap();
+            let start = source.find("println!(s)").unwrap();
+            let tree = parsed
+                .tree_for_range(start, start + "println!(s)".len())
+                .unwrap();
+            let mut invocation = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + "println!(s)".len())
+                .unwrap();
+            while invocation.kind() != "macro_invocation" {
+                invocation = invocation.parent().unwrap();
+            }
+            let sources = CallConversionContext::reference(&cache);
+            let context = RustTypeContext {
+                operation_source: None,
+                selected: None,
+                analyzer: &analyzer,
+                sources: &sources,
+                file: &file,
+                source: &source,
+                root: tree.root_node(),
+            };
+            assert_eq!(
+                context.resolved_standard_statement_macro(invocation),
+                !disabled
+            );
+        }
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#11234: operator candidate memo hits lost typed completion and retained stopped fills"
@@ -5990,7 +6637,7 @@ mod tests {
         use brokk_bifrost_core::retention_budget::RetentionBudget;
         let source = "fn probe() {}";
         let (_temp, analyzer) = super::super::test_support::project(&[("src/lib.rs", source)]);
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6060,10 +6707,10 @@ mod tests {
 
         // The native result memo uses the same budgeted owner and preserves
         // its answer when it cannot retain it, including repeated requests.
-        use brokk_bifrost_analysis::analyzer::resolution::{
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryOperator;
+        use brokk_bifrost_resolution::resolution::{
             ResolutionSlotValue, ResolutionTypeRef, SemanticId,
         };
-        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryOperator;
         let output = SemanticId::for_test("operator-budget-output");
         let operand = ResolutionSlotValue::runtime(
             ResolutionTypeRef::new(SemanticId::for_test("operator-budget-int"), 0),
@@ -6119,7 +6766,7 @@ mod tests {
         source: &str,
         function: &str,
     ) -> Result<RustConversionType, ConversionUnknown> {
-        let file = super::super::test_support::analyzed_file(analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(analyzer, "src/lib.rs");
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6145,12 +6792,86 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#14266: operand-only macro identity lost its host function's import binder"
+    )]
+    fn embedded_macro_conversion_preserves_host_import_scope() {
+        use brokk_bifrost_core::analyzer::carried_context::RustProducerMeter;
+
+        for (import, spelling, standard) in [
+            ("", "println!(s)", true),
+            ("use crate::custom as println;", "println!(s)", false),
+            ("std::println!(\"before\");", "std::format!(s)", true),
+            ("use crate::custom as std;", "std::format!(s)", false),
+        ] {
+            let source = format!(
+                "#[macro_export] macro_rules! custom {{ ($x:expr) => {{ $x }}; }} \
+                 fn f(s: &str) {{ {import} std::println!(\"{{:?}}\", {spelling}); }}"
+            );
+            let (_temp, analyzer) = super::super::test_support::project(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"host_scope\"\nversion=\"0.0.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", &source),
+            ]);
+            let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
+            let cache = CallConversionCache::default();
+            let parsed = cache.source(&analyzer, &file).unwrap();
+            let start = source.find(spelling).unwrap();
+            let tree = parsed
+                .tree_for_range(start, start + spelling.len())
+                .unwrap();
+            let mut invocation = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + spelling.len())
+                .unwrap();
+            while invocation.kind() != "macro_invocation" {
+                invocation = invocation.parent().unwrap();
+            }
+            let sources = CallConversionContext::reference(&cache);
+            let context = RustTypeContext {
+                operation_source: None,
+                selected: None,
+                analyzer: &analyzer,
+                sources: &sources,
+                file: &file,
+                source: &source,
+                root: tree.root_node(),
+            };
+            assert_eq!(
+                context.resolved_standard_statement_macro(invocation),
+                standard
+            );
+            if standard {
+                let meter = Arc::new(RustProducerMeter::new());
+                let _meter = meter.install();
+                assert!(context.standard_statement_macro(invocation));
+                let filled = meter.performed().rust_inventory_statements;
+                assert!(
+                    filled > 0,
+                    "a cold macro proof reads the selected inventory"
+                );
+                assert!(matches!(
+                    context.expression_shape(invocation, 0).innermost,
+                    Innermost::Builtin
+                ));
+                assert_eq!(
+                    meter.performed().rust_inventory_statements,
+                    filled,
+                    "the deref shape must use the memo's resolved macro member"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#10930: embedded operands lost host bindings and fragment-local shadowing"
     )]
     fn embedded_lexical_scopes_shadow_host_bindings() {
         let source = "fn f(value: usize, outer: usize) { vec![{ let value = 1; value + outer }]; }";
         let (_temp, analyzer) = super::super::test_support::project(&[("src/lib.rs", source)]);
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let cache = CallConversionCache::default();
         let parsed = cache.source(&analyzer, &file).unwrap();
         for (spelling, start, declaration_start) in [
@@ -6215,7 +6936,7 @@ mod tests {
             ),
         ] {
             let (_temp, analyzer) = super::super::test_support::project(&[("src/lib.rs", source)]);
-            let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+            let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
             let mut parser = tree_sitter::Parser::new();
             parser
                 .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6295,7 +7016,7 @@ mod tests {
             let source =
                 format!("struct Container<T>(T); {implementation} fn run() {{ {spelling}; }}");
             let (_temp, analyzer) = super::super::test_support::project(&[("src/lib.rs", &source)]);
-            let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+            let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
             let mut parser = tree_sitter::Parser::new();
             parser
                 .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6344,7 +7065,7 @@ mod tests {
         source.push_str("fn probe(_: A5) {} fn mixed(_: (A2, A2, A2, A2)) {} fn small(_: A2) {}");
         let (_temp, analyzer) =
             super::super::test_support::project(&[("src/lib.rs", source.as_str())]);
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6403,7 +7124,8 @@ mod tests {
         );
         let (_cold_temp, cold_analyzer) =
             super::super::test_support::project(&[("src/lib.rs", source.as_str())]);
-        let cold_file = super::super::test_support::analyzed_file(&cold_analyzer, "src/lib.rs");
+        let cold_file =
+            super::super::test_support::exact_analyzed_file(&cold_analyzer, "src/lib.rs");
         let cold_sources = CallConversionCache::default();
         let cold = RustTypeContext {
             operation_source: None,
@@ -6438,7 +7160,7 @@ mod tests {
         use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
         let source = "fn probe(_: u8) {}";
         let (_temp, analyzer) = super::super::test_support::project(&[("src/lib.rs", source)]);
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6515,7 +7237,7 @@ mod tests {
         use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
         let source = "fn probe(_: u8) {}";
         let (_temp, analyzer) = super::super::test_support::project(&[("src/lib.rs", source)]);
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6557,6 +7279,9 @@ mod tests {
         "#10770: written prelude types and modeled returns disagreed on default argument identity"
     )]
     fn selected_prelude_defaults_equal_canonical_model_returns() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
         use serde_json::json;
         let source = "fn probe(_: Vec<u8>) {}";
@@ -6594,7 +7319,7 @@ mod tests {
             &pack,
         );
         let written = selected_fixture_type_with_analyzer(&analyzer, source).unwrap();
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6812,7 +7537,7 @@ mod tests {
     fn selected_alias_expansion_preserves_cancelled_and_stale_outcomes() {
         let source = "type Alias = u8; fn probe(_: Alias) {}";
         let (_temp, analyzer) = super::super::test_support::project(&[("src/lib.rs", source)]);
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6884,7 +7609,7 @@ mod tests {
     fn selected_alias_depth_is_independent_of_method_conversion_depth() {
         let source = "struct W(i32); impl W { fn inner(&self) -> &i32 { &self.0 } fn wrapped(&self) -> &W { self } } fn take(_: &i32) {} fn run(w: &W) { take(w.wrapped().inner()); }";
         let (_temp, analyzer) = super::super::test_support::project(&[("src/lib.rs", source)]);
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6958,6 +7683,9 @@ mod tests {
         "#10770: an absent alias or reexport must invalidate a retained nominal proof when added"
     )]
     fn selected_alias_absence_reads_cover_a_new_alias_and_reexport() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use brokk_bifrost_analysis::analyzer::read_ledger::IndexFamily;
         use brokk_bifrost_analysis::analyzer::{ReadKey, capture_query_reads};
         use serde_json::json;
@@ -7003,7 +7731,7 @@ mod tests {
                 "{keys:#?}"
             );
             assert!(keys.iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == "src/extra.rs")), "the negative glob lookup must record the empty module: {keys:#?}");
-            let extra = super::super::test_support::analyzed_file(&analyzer, "src/extra.rs");
+            let extra = super::super::test_support::exact_analyzed_file(&analyzer, "src/extra.rs");
             std::fs::write(extra.abs_path(), added).unwrap();
             analyzer =
                 analyzer.update_with_listing(&std::collections::BTreeSet::from([extra]), None);
@@ -7043,7 +7771,8 @@ mod tests {
             ("src/lib.rs", source),
             ("src/aliases.rs", "pub type Chosen = crate::Des;"),
         ]);
-        let alias_file = super::super::test_support::analyzed_file(&analyzer, "src/aliases.rs");
+        let alias_file =
+            super::super::test_support::exact_analyzed_file(&analyzer, "src/aliases.rs");
         for target in ["Des", "Aes", "Des"] {
             let alias = format!("pub type Chosen = crate::{target};");
             std::fs::write(alias_file.abs_path(), &alias).unwrap();
@@ -7924,7 +8653,7 @@ mod tests {
             pack["pack_id"].as_str().unwrap(),
             pack,
         );
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -8283,6 +9012,9 @@ mod tests {
         "#4967: an unproved Result success type hid an exact modeled residual error"
     )]
     fn residual_conversion_compares_external_errors_by_canonical_model_identity() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use brokk_bifrost_analysis::analyzer::{ReadKey, capture_query_reads};
         // This test owns model-error identity and pack-only invalidation.
         // Use the admitted prelude carrier; #13559 separately pins refusal
@@ -8295,7 +9027,7 @@ mod tests {
             ),
             ("src/lib.rs", source),
         ]);
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let text: Arc<str> = Arc::from(source);
         let question = |occurrence: usize| {
             let needle = "std::fs::read_to_string(\"x\")?";
@@ -8436,6 +9168,7 @@ mod tests {
             approximate_standard_libraries: vec![],
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 package: Some(CatalogCoordinate {
@@ -8467,6 +9200,9 @@ mod tests {
 
     #[test]
     fn model_alias_cycles_across_packs_are_partial_and_unwind_the_active_stack() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
         let mut packs = Vec::new();
         for (side, other) in [("left", "right"), ("right", "left")] {
@@ -8579,6 +9315,9 @@ mod tests {
 
     #[test]
     fn model_alias_pack_only_change_invalidates_memo_and_projected_receipts() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
         use brokk_bifrost_analysis::analyzer::{ReadKey, capture_query_reads};
         let mut pack = named_model_regression_pack();
@@ -8838,6 +9577,9 @@ mod tests {
     // across activation here to verify the model identity defense in depth.
     #[test]
     fn nominal_model_pack_only_change_separates_retained_memo_entries() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
         let mut pack = named_model_regression_pack();
         pack["shards"][0]["payload"]["types"][3]["type_parameter_defaults"][1]["type"] =
@@ -8914,7 +9656,7 @@ mod tests {
             ("src/lib.rs", source),
         ]);
         activate_model_packs(&analyzer, packs);
-        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let file = super::super::test_support::exact_analyzed_file(&analyzer, "src/lib.rs");
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -9307,6 +10049,9 @@ mod tests {
         "#13575: product reuse refusal dropped the request-local expression memo"
     )]
     fn external_nominal_pack_only_change_matches_cold_and_keeps_ambiguity_partial() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use brokk_bifrost_analysis::analyzer::{ReadKey, capture_query_reads};
         let pack = external_nominal_pack();
         let source =
@@ -9544,6 +10289,338 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14266: stand-in re-review: root shadow guard limited to 2-segment std paths"
+    )]
+    fn host_tree_crate_root_shadow_blocks_standard_macro_conversion() {
+        use super::super::test_support::{certified_analyzer, exact_analyzed_file, project};
+        const MANIFEST: &str =
+            "[package]\nname=\"host_tree_shadow\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
+        let cases: &[(&str, &str, &str, bool)] = &[
+            (
+                "operand_mod_std_literal",
+                "#[macro_export] macro_rules! custom_format { ($($arg:tt)*) => {} }\npub fn run() { println!(\"{}\", { mod std { pub use crate::custom_format as format; } std::format!(\"hello\") }); }",
+                "\"hello\"",
+                false,
+            ),
+            (
+                "operand_mod_std_ref",
+                "struct Foo; #[macro_export] macro_rules! custom_format { ($($arg:tt)*) => {} }\npub fn run(x: &Foo) { println!(\"{}\", { mod std { pub use crate::custom_format as format; } std::format!(\"{}\", x) }); }",
+                ", x)",
+                true,
+            ),
+            (
+                "block_struct_std_literal",
+                "pub fn run() { struct std; std::format!(\"hello\"); }",
+                "\"hello\"",
+                false,
+            ),
+            (
+                "block_struct_std_ref",
+                "struct Foo; pub fn run(x: &Foo) { struct std; std::format!(\"{}\", x); }",
+                ", x)",
+                true,
+            ),
+            (
+                "block_enum_std_literal",
+                "pub fn run() { enum std {} std::format!(\"hello\"); }",
+                "\"hello\"",
+                false,
+            ),
+            (
+                "block_enum_std_ref",
+                "struct Foo; pub fn run(x: &Foo) { enum std {} std::format!(\"{}\", x); }",
+                ", x)",
+                true,
+            ),
+            (
+                "block_type_std_literal",
+                "pub fn run() { type std = (); std::format!(\"hello\"); }",
+                "\"hello\"",
+                false,
+            ),
+            (
+                "block_type_std_ref",
+                "struct Foo; pub fn run(x: &Foo) { type std = (); std::format!(\"{}\", x); }",
+                ", x)",
+                true,
+            ),
+            (
+                "block_trait_std_literal",
+                "pub fn run() { trait std {} std::format!(\"hello\"); }",
+                "\"hello\"",
+                false,
+            ),
+            (
+                "block_trait_std_ref",
+                "struct Foo; pub fn run(x: &Foo) { trait std {} std::format!(\"{}\", x); }",
+                ", x)",
+                true,
+            ),
+            (
+                "block_mod_std_custom_literal",
+                "#[macro_export] macro_rules! custom_format { ($($arg:tt)*) => {} }\npub fn run() { mod std { pub use crate::custom_format as format; } std::format!(\"hello\"); }",
+                "\"hello\"",
+                false,
+            ),
+            (
+                "block_mod_std_custom_ref",
+                "struct Foo; #[macro_export] macro_rules! custom_format { ($($arg:tt)*) => {} }\npub fn run(x: &Foo) { mod std { pub use crate::custom_format as format; } std::format!(\"{}\", x); }",
+                ", x)",
+                true,
+            ),
+            (
+                "indexed_multisegment_std",
+                "struct Foo; pub fn run(x: &Foo) { struct std; std::prelude::v1::println!(\"{}\", x); }",
+                ", x)",
+                true,
+            ),
+            (
+                "indexed_operand_module_qualifier",
+                "struct Foo; mod m { pub use ::std::format; } #[macro_export] macro_rules! custom_format { ($($arg:tt)*) => {} } pub fn run(x: &Foo) { println!(\"{}\", { mod m { pub use crate::custom_format as format; } m::format!(\"{}\", x) }); }",
+                ", x)",
+                true,
+            ),
+            (
+                "indexed_primary_std",
+                "struct Foo; pub fn run(x: &Foo) { struct std; std::format!(\"{}\", x); }",
+                ", x)",
+                true,
+            ),
+        ];
+        for &(name, source, op_needle, expect_may_run) in cases {
+            let manifest = if name.starts_with("indexed_") {
+                "[package]\nname=\"host_tree_shadow\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nstd={path=\"std\"}\n"
+            } else {
+                MANIFEST
+            };
+            let mut files = vec![("Cargo.toml", manifest), ("src/lib.rs", source)];
+            if name.starts_with("indexed_") {
+                files.extend([
+                ("std/Cargo.toml", "[package]\nname=\"std\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"),
+                ("std/src/lib.rs", "#[macro_export] macro_rules! format { ($($t:tt)*) => {} } #[macro_export] macro_rules! println { ($($t:tt)*) => {} } pub mod prelude { pub mod v1 { pub use crate::println; } }"),
+                ]);
+            }
+            let (temp, _) = project(&files);
+            let (_workspace, analyzer) = certified_analyzer(temp.path());
+            let file = exact_analyzed_file(&analyzer, "src/lib.rs");
+            let cache = CallConversionCache::default();
+            let parsed = cache.source(&analyzer, &file).unwrap();
+            let spelling = match name {
+                "indexed_operand_module_qualifier" => "m::format!",
+                "indexed_multisegment_std" => "std::prelude::v1::println!",
+                _ => "std::format!",
+            };
+            let fmt_start = source.find(spelling).unwrap();
+            let fmt_end = source[fmt_start..].find(')').unwrap() + fmt_start + 1;
+            let fmt_tree = parsed.tree_for_range(fmt_start, fmt_end).unwrap();
+            let mut invocation = fmt_tree
+                .root_node()
+                .named_descendant_for_byte_range(fmt_start, fmt_end)
+                .unwrap();
+            while invocation.kind() != "macro_invocation" || invocation.start_byte() != fmt_start {
+                invocation = invocation.parent().unwrap();
+            }
+            let (op_start, op_end) = if op_needle == ", x)" {
+                let idx = source[fmt_start..].find(", x)").unwrap() + fmt_start + 2;
+                (idx, idx + 1)
+            } else {
+                let idx = source[fmt_start..].find(op_needle).unwrap() + fmt_start;
+                (idx, idx + op_needle.len())
+            };
+            let op_tree = parsed.tree_for_range(op_start, op_end).unwrap();
+            let operand = op_tree
+                .root_node()
+                .named_descendant_for_byte_range(op_start, op_end)
+                .unwrap();
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let sources_ref = CallConversionContext::reference(&cache);
+            let sources_tok = sources_ref.with_query_token(scope.token());
+            let sources = sources_tok.with_source(&file, &parsed);
+            let inv_context = RustTypeContext {
+                operation_source: None,
+                selected: None,
+                analyzer: &analyzer,
+                sources: &sources,
+                file: &file,
+                source,
+                root: parsed.logical_root(invocation),
+            };
+            let op_context = RustTypeContext {
+                operation_source: None,
+                selected: None,
+                analyzer: &analyzer,
+                sources: &sources,
+                file: &file,
+                source,
+                root: parsed.logical_root(operand),
+            };
+            assert!(
+                !inv_context.resolved_standard_statement_macro(invocation),
+                "{name}: shadowed std::format! must not resolve as standard macro"
+            );
+            assert!(
+                !op_context.is_standard_noncoercing_macro_operand(operand),
+                "{name}: operand of shadowed std::format! must not bypass conversion checks"
+            );
+            if expect_may_run {
+                assert!(
+                    CALL_ARGUMENT_CONVERSION_PROVER.unknown_conversion_may_run_user_code(
+                        &analyzer,
+                        &cache,
+                        Some(ConversionSyntax {
+                            file: &file,
+                            node: operand,
+                            source,
+                        }),
+                        None,
+                        None,
+                    ),
+                    "{name}: nominal reference operand of shadowed std::format! must report may_run_user_code=true"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14266: stand-in delta review: block-local non-module type item did not shadow an exactly certified macro path root"
+    )]
+    fn host_tree_crate_root_shadow_blocks_nonmodule_type_exact_certification() {
+        use super::super::test_support::{certified_analyzer, project};
+        use brokk_bifrost_analysis::CodeUnitIndex;
+        let cases: &[(&str, &str, &str, bool)] = &[
+            (
+                "outer_mod_m_struct_shadow",
+                "struct Foo; mod m { pub use ::std::format; } pub fn run(x: &Foo) { struct m; m::format!(\"{}\", x); }",
+                "m::format!",
+                false,
+            ),
+            (
+                "outer_mod_std_struct_shadow",
+                "struct Foo; mod std { pub use ::std::println; } pub fn run(x: &Foo) { struct std; std::println!(\"{}\", x); }",
+                "std::println!",
+                false,
+            ),
+            (
+                "ext_crate_m_struct_shadow",
+                "struct Foo; pub fn run(x: &Foo) { struct m; m::format!(\"{}\", x); }",
+                "m::format!",
+                true,
+            ),
+            (
+                "mod_use_fmt_struct_shadow",
+                "struct Foo; use std::fmt; pub fn run(x: &Foo) { struct fmt; fmt::println!(\"{}\", x); }",
+                "fmt::println!",
+                false,
+            ),
+        ];
+        for &(name, source, spelling, with_ext_m) in cases {
+            let manifest = if with_ext_m {
+                "[package]\nname=\"host_tree_shadow\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nstd={path=\"std\"}\nm={path=\"m\"}\n"
+            } else {
+                "[package]\nname=\"host_tree_shadow\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nstd={path=\"std\"}\n"
+            };
+            let mut files = vec![
+                ("Cargo.toml", manifest),
+                ("src/lib.rs", source),
+                (
+                    "std/Cargo.toml",
+                    "[package]\nname=\"std\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                ),
+                (
+                    "std/src/lib.rs",
+                    "#[macro_export] macro_rules! format { ($($t:tt)*) => {} } #[macro_export] macro_rules! println { ($($t:tt)*) => {} } pub mod fmt { pub use crate::println; }",
+                ),
+            ];
+            if with_ext_m {
+                files.extend([
+                    (
+                        "m/Cargo.toml",
+                        "[package]\nname=\"m\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nstd={path=\"../std\"}\n",
+                    ),
+                    ("m/src/lib.rs", "pub use ::std::format;"),
+                ]);
+            }
+            let (temp, _) = project(&files);
+            let (_workspace, analyzer) = certified_analyzer(temp.path());
+            let file = analyzer
+                .analyzed_files()
+                .into_iter()
+                .find(|file| file.rel_path() == std::path::Path::new("src/lib.rs"))
+                .expect("src/lib.rs is analyzed");
+            let cache = CallConversionCache::default();
+            let parsed = cache.source(&analyzer, &file).unwrap();
+            let fmt_start = source.find(spelling).unwrap();
+            let fmt_end = source[fmt_start..].find(')').unwrap() + fmt_start + 1;
+            let fmt_tree = parsed.tree_for_range(fmt_start, fmt_end).unwrap();
+            let mut invocation = fmt_tree
+                .root_node()
+                .named_descendant_for_byte_range(fmt_start, fmt_start + 1)
+                .unwrap();
+            while invocation.kind() != "macro_invocation" || invocation.start_byte() != fmt_start {
+                invocation = invocation.parent().unwrap_or_else(|| {
+                    panic!(
+                        "{name}: no macro_invocation at {fmt_start}..{fmt_end} in {}",
+                        fmt_tree.root_node().to_sexp()
+                    )
+                });
+            }
+            let op_start = source[fmt_start..].find(", x)").unwrap() + fmt_start + 2;
+            let op_end = op_start + 1;
+            let op_tree = parsed.tree_for_range(op_start, op_end).unwrap();
+            let operand = op_tree
+                .root_node()
+                .named_descendant_for_byte_range(op_start, op_end)
+                .unwrap();
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let sources_ref = CallConversionContext::reference(&cache);
+            let sources_tok = sources_ref.with_query_token(scope.token());
+            let sources = sources_tok.with_source(&file, &parsed);
+            let inv_context = RustTypeContext {
+                operation_source: None,
+                selected: None,
+                analyzer: &analyzer,
+                sources: &sources,
+                file: &file,
+                source,
+                root: parsed.logical_root(invocation),
+            };
+            let op_context = RustTypeContext {
+                operation_source: None,
+                selected: None,
+                analyzer: &analyzer,
+                sources: &sources,
+                file: &file,
+                source,
+                root: parsed.logical_root(operand),
+            };
+            assert!(
+                !inv_context.resolved_standard_statement_macro(invocation),
+                "{name}: shadowed {spelling} must not resolve as standard macro"
+            );
+            assert!(
+                !op_context.is_standard_noncoercing_macro_operand(operand),
+                "{name}: operand of shadowed {spelling} must not bypass conversion checks"
+            );
+            assert!(
+                CALL_ARGUMENT_CONVERSION_PROVER.unknown_conversion_may_run_user_code(
+                    &analyzer,
+                    &cache,
+                    Some(ConversionSyntax {
+                        file: &file,
+                        node: operand,
+                        source,
+                    }),
+                    None,
+                    None,
+                ),
+                "{name}: nominal reference operand of shadowed {spelling} must report may_run_user_code=true"
+            );
+        }
+    }
+
+    #[test]
     fn destructured_tuple_parameter_geometric_defaults_return_fixed_limit_without_fallback() {
         let mut type_params = vec!["T0".to_owned()];
         let mut type_param_kinds = vec!["type".to_owned()];
@@ -9690,8 +10767,7 @@ fn ok_handler(holder::Query(y): holder::Query<u8>) {
             let expired = brokk_bifrost_core::cancellation::CancellationToken::default()
                 .with_soft_deadline(std::time::Instant::now());
             {
-                let _scope =
-                    AnalyzerQueryScope::independent_answer(context.analyzer, Some(&expired));
+                let _scope = AnalyzerQueryScope::with_cancellation(context.analyzer, &expired);
                 assert_eq!(
                     context.expression_type(y_node, 0),
                     Err(ConversionUnknown::BudgetExhausted),
@@ -9703,8 +10779,7 @@ fn ok_handler(holder::Query(y): holder::Query<u8>) {
             let cancelled = brokk_bifrost_core::cancellation::CancellationToken::default();
             cancelled.cancel();
             {
-                let _scope =
-                    AnalyzerQueryScope::independent_answer(context.analyzer, Some(&cancelled));
+                let _scope = AnalyzerQueryScope::with_cancellation(context.analyzer, &cancelled);
                 assert_eq!(
                     context.expression_type(y_node, 0),
                     Err(ConversionUnknown::Cancelled),

@@ -35,25 +35,6 @@ pub(super) trait PackageBridgeRules {
         pair: &PackageBridgePair<'_, Self::Extra>,
         admission: Self::Admission,
     ) -> SelectedPackageBridgeDescriptor;
-
-    /// A set rule may only drop or annotate bridges, never reorder or add them.
-    /// Positions refer to the ordered descriptor slice and must stay ascending.
-    fn admit_set(
-        &self,
-        _name: SemanticId,
-        _descriptors: &[SelectedPackageBridgeDescriptor],
-        _positions: &mut Vec<usize>,
-    ) -> ResolutionCompletion {
-        ResolutionCompletion::Complete
-    }
-
-    fn fold_completion(
-        &self,
-        completion: &mut ResolutionCompletion,
-        descriptor: &SelectedPackageBridgeDescriptor,
-    ) {
-        *completion = completion.combine(descriptor.completion());
-    }
 }
 
 pub(super) struct PackageBridgeAssembly {
@@ -98,7 +79,7 @@ pub(super) type PackagePlan<'a, R> =
 /// Unavailable cannot enter this builder: the caller selects sources first.
 /// With no references, return before any member-read hook call. Otherwise poll
 /// cancellation per source; index hooks poll it per reference they process.
-/// Planning preserves source/member order and descriptor cardinality.
+/// The plan retains the source inventories for later pairing.
 pub(super) fn build_package_plan<'a, R: PackagePlanRules>(
     sources: &'a [R::Source],
     references: &[LoweredPackageReference],
@@ -146,7 +127,7 @@ pub(super) trait PackagePairingRules: PackagePlanRules {
 /// Plan and assemble in source-major, then reference, then matching-member
 /// order. The caller supplies unique references (deduplication errors must
 /// propagate) and bridge rules constructed after any preceding import phase.
-/// Source and member hook order and descriptor cardinality are preserved.
+/// Matching members are offered in the order supplied by their hook.
 /// Cancellation is polled per source and reference, including unmatched ones.
 /// No references means no member reads. Indices retain empty/absent evidence;
 /// Unavailable remains the caller's source-selection outcome, never an empty
@@ -202,11 +183,7 @@ pub(super) fn assemble_package_bridges<'a, R: PackageBridgeRules>(
 where
     R::Extra: 'a,
 {
-    // Names keep their first-seen order. Positions retain the original pair
-    // order after set admission, including when references interleave names.
-    let mut groups = Vec::<(SemanticId, Vec<usize>)>::new();
     let mut descriptors = Vec::new();
-    let mut by_name = HashMap::default();
     let mut completion = ResolutionCompletion::Complete;
     for pair in pairs {
         if cancellation.is_cancelled() {
@@ -220,38 +197,14 @@ where
             continue;
         };
         let descriptor = rules.descriptor(&pair, admission);
-        rules.fold_completion(&mut completion, &descriptor);
-        let group = *by_name.entry(pair.reference.lookup).or_insert_with(|| {
-            groups.push((pair.reference.lookup, Vec::new()));
-            groups.len() - 1
-        });
-        groups[group].1.push(descriptors.len());
+        completion = completion.combine(descriptor.completion());
         descriptors.push(descriptor);
-    }
-    let mut admitted = vec![false; descriptors.len()];
-    for (name, mut positions) in groups {
-        if cancellation.is_cancelled() {
-            return Ok(PackageBridgeAssembly::cancelled());
-        }
-        completion = completion.combine(&rules.admit_set(name, &descriptors, &mut positions));
-        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
-        for position in positions {
-            assert!(
-                !admitted[position],
-                "set admission retains each position once"
-            );
-            admitted[position] = true;
-        }
     }
     if cancellation.is_cancelled() {
         return Ok(PackageBridgeAssembly::cancelled());
     }
     Ok(PackageBridgeAssembly {
-        descriptors: descriptors
-            .into_iter()
-            .zip(admitted)
-            .filter_map(|(descriptor, keep)| keep.then_some(descriptor))
-            .collect(),
+        descriptors,
         completion,
     })
 }

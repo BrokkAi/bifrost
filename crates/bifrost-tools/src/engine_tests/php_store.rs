@@ -3,7 +3,7 @@ mod php_extraction_tests {
 
     use std::sync::Arc;
 
-    use brokk_bifrost_analysis::analyzer::store::epoch;
+    use brokk_bifrost_store::analyzer::store::epoch;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::assert_prior_parsed_blob_invalidated;
 

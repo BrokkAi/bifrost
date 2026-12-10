@@ -8,7 +8,7 @@ mod rust_departing_row_evidence_tests_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
+    use brokk_bifrost_store::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
@@ -25,9 +25,9 @@ mod rust_departing_row_evidence_tests_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn typed_request_plans_drive_from_requested_keys() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::plan_rows;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::plan_rows;
 
         use brokk_bifrost_analysis::analyzer::store::resolution_selection::selection_test_support::SelectionFixture;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;

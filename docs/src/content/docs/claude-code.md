@@ -140,15 +140,18 @@ path. Remove the temporary declaration after retaining the evidence.
 
 ## Native LSP
 
-The plugin does not register an LSP server. The language server is the
-separate `bifrost-lsp` program, and the Bifrost binary rejects `--lsp` with
-`the LSP server has moved out of this repository`. See [LSP Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md)
-for the status of `bifrost-lsp`.
+The plugin does not register an LSP server, and Bifrost does not ship one. The
+Bifrost binary rejects `--lsp`.
 
-Bifrost MCP tools provide workspace search, summaries, structural queries,
-policies, and other operations that do not depend on an editor position.
-Position-based navigation such as definitions and references will come from
-`bifrost-lsp` once a release exists and the plugin can register it.
+For the same questions, use the MCP `lsp` tool. `bifrost --mcp lsp`
+is an MCP server with one tool, `lsp`, that answers the questions of Claude
+Code's built-in LSP tool from Bifrost's analyzer. It gives harnesses without a
+built-in LSP tool the same interface, and in Claude Code it works without a
+configured language server. It runs no language server and needs no editor. See the [`lsp` toolset](/reference/mcp-tools/#lsp-toolset).
+
+Other Bifrost MCP tools provide workspace search, summaries, structural
+queries, policies, and location-based navigation such as
+`get_definitions_by_location` and `scan_usages_by_location`.
 
 ## Can My Agent Run RQL?
 

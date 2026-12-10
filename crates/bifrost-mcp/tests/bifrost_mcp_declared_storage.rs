@@ -14,8 +14,7 @@
 
 // `tests/common/mod.rs` is shared with the other suites and re-exports more
 // than this binary uses.
-#[allow(unused_imports)]
-mod common;
+use super::common;
 
 use std::path::Path;
 
@@ -25,7 +24,10 @@ use brokk_bifrost_analysis::Language;
 // never calls those tables, so without this import the linker omits the crate
 // that defines them. MSVC resolves the externs before /OPT:REF and fails;
 // GNU ld drops the dead sections. Keep the production assembly in the link.
-use brokk_bifrost_tools as _;
+use brokk_bifrost_language_registry as _;
+// The flow and RQL engine seams are link-time externs for the same reason.
+use brokk_bifrost_flow as _;
+use brokk_bifrost_rql as _;
 use common::InlineTestProject;
 use serde_json::{Value, json};
 

@@ -16,6 +16,13 @@
 #[serde(rename_all = "snake_case")]
 pub enum DerivationExecutionCause {
     Cancelled,
+    // An operational limit stopped the work: a deadline, a fixed work limit
+    // or a refused charge. This is the reporting cause. It does not say
+    // whether a rerun repeats the stop, so it does not decide reuse; the
+    // reuse verdict uses `ExecutionCause::BudgetRefusal` only for a typed
+    // repeatable charge refusal and `ExecutionCause::Other` otherwise.
+    // (A plain comment: JsonSchema would publish a doc comment as a variant
+    // description and change the schema.)
     Budget,
     Snapshot,
     Provider,
@@ -49,6 +56,14 @@ pub mod reason {
     pub const QUERY_INCOMPLETE: &str = "query_incomplete";
 
     reasons! {
+        RUST_ROOT_BINDING_EDITION_2015 = "rust_root_binding.edition_2015" => None,
+        RUST_ROOT_BINDING_EDITION_UNKNOWN = "rust_root_binding.edition_unknown" => None,
+        RUST_ROOT_BINDING_CFG = "rust_root_binding.cfg" => None,
+        RUST_ROOT_BINDING_KEYWORD = "rust_root_binding.keyword" => None,
+        RUST_ROOT_BINDING_TOKEN_TREE = "rust_root_binding.token_tree" => None,
+        RUST_ROOT_BINDING_AMBIGUOUS = "rust_root_binding.ambiguous" => None,
+        RUST_ROOT_BINDING_SITE_INSIDE_ATTRIBUTE_MACRO = "rust_root_binding.site_inside_attribute_macro" => None,
+        RUST_ROOT_BINDING_UNSUPPORTED = "rust_root_binding.unsupported" => None,
         JAVA_CALLER_PUBLIC_IDENTITY_MISSING = "java_caller_public_identity_missing" => Some(DerivationExecutionCause::Provider),
         JAVA_REFERENCE_EXECUTION_CONTEXT_UNKNOWN = "java_reference_execution_context_unknown" => None,
         JAVA_REFERENCE_EXECUTION_CONTEXT_CAPABILITY_ABSENT = "java_reference_execution_context_capability_absent" => Some(DerivationExecutionCause::Provider),
@@ -68,6 +83,7 @@ pub mod reason {
         RUST_COPY_MATCHING_TRAIT_IMPL = "rust_copy.matching_trait_impl" => None,
         RUST_COPY_PUBLICATION_INCOMPLETE = "rust_copy.publication_incomplete" => None,
         RUST_COPY_TARGET_UNAVAILABLE = "rust_copy.target_unavailable" => Some(DerivationExecutionCause::Provider),
+        RUST_STD_PATH_FRONTIER_NO_VERDICT = "rust_std_path_frontier.no_verdict" => None,
         JVM_INDEX_CAPPED_ENTRIES = "jvm.index.capped_entries" => None,
         ARTIFACT_MEMBERS_LIMIT = "limit.artifact_members" => None,
         KOTLIN_CLASSIFICATION_CAPPED = "kotlin.classification_capped" => None,
@@ -89,60 +105,15 @@ pub mod reason {
         CALL_ARGUMENT_MISSING = "call_argument_missing" => None,
         CALL_ARGUMENT_UNREADABLE = "call_argument_unreadable" => None,
         CALL_ARGUMENT_ALIAS_UNKNOWN = "call_argument_alias_unknown" => None,
-        // An external boundary depends on the selected external inventory, which
-        // is neither a unit-key dimension nor a ledgered read yet. Promote these
-        // reasons to content only when #7633 (and its per-language siblings) ledger it.
-        // Selected C# configuration is neither a demonstrated unit-key dimension
-        // nor a ledgered read, so compilation disagreement is operational.
-        CSHARP_COMPILATION_ACCESS_UNKNOWN = "csharp-compilation-access-unknown" => Some(DerivationExecutionCause::Provider),
-        // The unmodeled tier includes compilation-wide usings, whose selected
-        // extent is not yet ledgered. Preserve provider uncertainty.
-        CSHARP_COMPILATION_USINGS_INCOMPLETE = "csharp_compilation_usings_incomplete" => Some(DerivationExecutionCause::Provider),
         CSHARP_CONDITIONAL_BRANCH_UNSEEN = "csharp_conditional_branch_unseen" => None,
-        CSHARP_MEMBER_ACCESS_UNMODELED = "csharp_member_access_unmodeled" => Some(DerivationExecutionCause::Provider),
-        CSHARP_SOURCE_ANCHOR_UNMODELED = "csharp_source_anchor_unmodeled" => Some(DerivationExecutionCause::Provider),
-        CSHARP_SOURCE_IMPORT_UNMODELED = "csharp_source_import_unmodeled" => Some(DerivationExecutionCause::Provider),
-        PYTHON_BINDING_ROWS_MISSING = "python_binding_rows_missing" => Some(DerivationExecutionCause::Provider),
-        PYTHON_BINDING_FORMAT_STALE = "python_binding_format_stale" => Some(DerivationExecutionCause::Provider),
-        CSHARP_ALIAS_CYCLE = "csharp_alias_cycle" => Some(DerivationExecutionCause::Provider),
-        CSHARP_EXTERNAL_UNINDEXED = "csharp_external_unindexed" => Some(DerivationExecutionCause::Provider),
-        CSHARP_INHERITED_TYPES_UNMODELED = "csharp_inherited_types_unmodeled" => Some(DerivationExecutionCause::Provider),
-        CSHARP_METHOD_APPLICABILITY_UNMODELED = "csharp_method_applicability_unmodeled" => Some(DerivationExecutionCause::Provider),
         OPEN_BOUNDARY = "OpenBoundary" => Some(DerivationExecutionCause::Provider),
-        JVM_UNIT_PACKAGE_UNKNOWN = "jvm-unit-package-unknown" => Some(DerivationExecutionCause::Provider),
-        JVM_PACKAGE_PROVIDER_PARTIAL = "jvm-package-provider-partial" => Some(DerivationExecutionCause::Provider),
-        JVM_PACKAGE_PROVIDER_UNACQUIRED = "jvm-package-provider-unacquired" => Some(DerivationExecutionCause::Provider),
         JVM_EXPRESSION_PREFIX_UNPROVEN = "jvm-expression-prefix-unproven" => None,
         EXTERNAL_DECLARED_UNINDEXED = "external_declared_unindexed" => Some(DerivationExecutionCause::Provider),
-        // A Go import is incomplete when its package rows are missing or
-        // unconfirmed, which also depends on the selected external inventory.
-        GO_IMPORT_INCOMPLETE = "go-import-incomplete" => Some(DerivationExecutionCause::Provider),
-        GO_EXTERNAL_MEMBER_UNPROVIDED = "go-external-member-unprovided" => Some(DerivationExecutionCause::Provider),
-        OWNER_INVENTORY_OPEN = "OwnerInventoryOpen" => Some(DerivationExecutionCause::Provider),
-        // A missing nominal member can depend on a selected provider surface.
-        // Retain the operational barrier until its absence has a ledgered input.
-        // #7979: workspace class decorators retain candidates without member-preservation proof.
-        PYTHON_MODEL_ALLOCATOR_RESULT_UNKNOWN = "python_model_allocator_result_unknown" => Some(DerivationExecutionCause::Provider),
-        PYTHON_MODEL_MEMBER_INVENTORY_OPEN = "python_model_member_inventory_open" => Some(DerivationExecutionCause::Provider),
-        PYTHON_MODEL_DESCRIPTOR_ROLE_UNKNOWN = "python_model_descriptor_role_unknown" => Some(DerivationExecutionCause::Provider),
-        PYTHON_SOURCE_IMPLICIT_PROTOCOL_OPEN = "python_source_implicit_protocol_open" => Some(DerivationExecutionCause::Provider),
-        PYTHON_CLASS_DECORATOR_UNPROVEN = "python_class_decorator_unproven" => Some(DerivationExecutionCause::Provider),
-        PYTHON_RECEIVER_SUBCLASS_MEMBER_MISSING = "python_receiver_subclass_member_missing" => Some(DerivationExecutionCause::Provider),
-        UNACQUIRED_OBJECT_MEMBER = "UnacquiredObjectMember" => Some(DerivationExecutionCause::Provider),
-        HIERARCHY_INCOMPLETE = "hierarchy_incomplete" => None,
         HIERARCHY_AMBIGUOUS = "hierarchy_ambiguous" => None,
         COVERAGE_INCOMPLETE = "coverage_incomplete" => None,
         PROVIDER_UNAVAILABLE = "provider_unavailable" => Some(DerivationExecutionCause::Provider),
         FORWARD_SATISFACTION_INCOMPLETE = "forward_satisfaction_incomplete" => None,
         GO_ALIAS_TERMINAL_INCOMPLETE = "alias target has no complete selected terminal" => None,
-        // These explicit registrations preserve the prior unknown-label fallback.
-        JVM_IMPORT_SELECTOR_OPEN = "jvm-import-selector-open" => Some(DerivationExecutionCause::Provider),
-        JVM_IMPORT_OWNER_OPEN = "jvm-import-owner-open" => Some(DerivationExecutionCause::Provider),
-        SCALA_PACKAGE_CLAUSE_BOUNDARY_OPEN = "scala-package-clause-boundary-open" => Some(DerivationExecutionCause::Provider),
-        JVM_SOURCE_DOMAIN_OPEN = "jvm-source-domain-open" => Some(DerivationExecutionCause::Provider),
-        JVM_PACKAGE_ALIAS_ROUTE_OPEN = "jvm-package-alias-route-open" => Some(DerivationExecutionCause::Provider),
-        JVM_PACK_PACKAGE_MEMBER = "jvm-pack-package-member" => Some(DerivationExecutionCause::Provider),
-        JVM_PACK_PACKAGE_MEMBER_OPEN = "JvmPackPackageMemberOpen" => Some(DerivationExecutionCause::Provider),
         AMBIGUOUS_MEMBER = "ambiguous_member" => None,
         AMBIGUOUS_PROCEDURE = "ambiguous_procedure" => None,
         AMBIGUOUS_STATEMENT_SPAN = "ambiguous_statement_span" => None,
@@ -161,6 +132,7 @@ pub mod reason {
         CONTROL_EVIDENCE_INCOMPLETE = "control_evidence_incomplete" => None,
         CONTROL_FRONTIER_INCOMPLETE = "control_frontier_incomplete" => None,
         DEFERRED_BODY = "deferred_body" => None,
+        OPTIONAL_SYNTAX = "optional_syntax" => None,
         EFFECTFUL_BODY = "effectful_body" => None,
         EFFECTFUL_CONDITION = "effectful_condition" => None,
         HANDLER_IDENTITY_UNPROVEN = "handler_identity_unproven" => None,
@@ -190,13 +162,14 @@ pub mod reason {
         SOURCE_BUDGET_EXHAUSTED = "source_budget_exhausted" => Some(DerivationExecutionCause::Budget),
         SOURCE_IDENTITY_MISMATCH = "source_identity_mismatch" => Some(DerivationExecutionCause::Snapshot),
         SOURCE_LIMIT = "source_limit" => Some(DerivationExecutionCause::Budget),
+        SYNTAX_SOURCE_READ_FAILED = "syntax_source_read_failed" => Some(DerivationExecutionCause::Provider),
+        SYNTAX_STORE_READ_FAILED = "syntax_store_read_failed" => Some(DerivationExecutionCause::Provider),
+        SYNTAX_PREPARATION_DEADLINE = "syntax_preparation_deadline" => Some(DerivationExecutionCause::Budget),
         STALE_SOURCE = "stale_source" => Some(DerivationExecutionCause::Snapshot),
         SYNTAX_RECOVERY = "syntax_recovery" => None,
         SYNTAX_UNAVAILABLE = "syntax_unavailable" => Some(DerivationExecutionCause::Provider),
         TARGET_RECEIVER_READ_UNAVAILABLE = "target_receiver_read_unavailable" => Some(DerivationExecutionCause::Provider),
         UNKNOWN = "unknown" => Some(DerivationExecutionCause::Provider),
-        TYPESTATE_UNPROVEN_HANDOFF = "typestate-unproven-handoff" => None,
-        TYPESTATE_UNPROVEN_GUARD = "typestate-unproven-guard" => None,
         UNPROVEN_ACTIVATION = "unproven_activation" => None,
         UNSUPPORTED_CALLABLE_KIND = "unsupported_callable_kind" => None,
         UNSUPPORTED_CASE_FACT = "unsupported_case_fact" => None,
@@ -222,22 +195,7 @@ pub mod reason {
                 "{label}"
             );
         }
-        for label in [
-            JVM_IMPORT_SELECTOR_OPEN,
-            JVM_IMPORT_OWNER_OPEN,
-            QUERY_INCOMPLETE,
-        ] {
-            if label != QUERY_INCOMPLETE {
-                assert_eq!(
-                    classify_known(label),
-                    Some(Some(DerivationExecutionCause::Provider))
-                );
-            }
-            assert_eq!(
-                DerivationExecutionCause::from_reason(label),
-                DerivationExecutionCause::from_reason("future_execution_stop")
-            );
-        }
+        assert_eq!(classify_known(QUERY_INCOMPLETE), None);
         assert_eq!(
             DerivationExecutionCause::from_reason("future_execution_stop"),
             Some(DerivationExecutionCause::Provider)

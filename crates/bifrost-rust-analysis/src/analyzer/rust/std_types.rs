@@ -47,6 +47,8 @@
 
 pub(crate) mod guard_stability;
 
+use brokk_bifrost_analysis::analyzer::i_analyzer::RustFieldDeclarationRefusal;
+use brokk_bifrost_analysis::analyzer::operation::RustSelectedOperation;
 use brokk_bifrost_analysis::analyzer::semantic_model::alias_resolution::{
     AliasCursorContext, AliasExpansionFailure, AliasTypeCursor, normalize_alias_cursor,
 };
@@ -60,7 +62,6 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
 use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
 use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::RetainedRustOperationFrame;
-use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory;
 use brokk_bifrost_analysis::analyzer::usages::call_conversion::RustPrimitive;
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -70,7 +71,10 @@ use std::ops::Range as ByteRange;
 use std::sync::Arc;
 #[cfg(all(test, debug_assertions))]
 use std::time::Instant;
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 
 use brokk_bifrost_rust::graph_support::rust_path_segments;
 use brokk_bifrost_rust::prelude::{
@@ -92,13 +96,13 @@ use brokk_bifrost_core::analyzer::structural::native_obligation::{
 
 use crate::analyzer::rust::RustAnalyzer;
 
-use crate::analyzer::rust::semantic::named_children;
+use crate::analyzer::rust::semantic::{call_arguments, named_children};
 
 use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
 
 use brokk_bifrost_analysis::analyzer::languages::ImportedExternalCallee;
-use brokk_bifrost_analysis::analyzer::resolution::ExternalMemberIdentity;
 use brokk_bifrost_analysis::analyzer::usages::get_definition::CallApplicationKind;
+use brokk_bifrost_resolution::resolution::ExternalMemberIdentity;
 
 use brokk_bifrost_analysis::analyzer::lexical_definitions::LexicalBindingResolution;
 
@@ -126,7 +130,10 @@ use brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LO
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 
+use brokk_bifrost_analysis::analyzer::i_analyzer::RustCallReturn;
 use brokk_bifrost_core::analyzer::model::CodeUnit;
+use brokk_bifrost_core::analyzer::rust_facts::RustTypeSourceShape;
+use brokk_bifrost_rust::hierarchy::RustHierarchySourceFacts;
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
@@ -151,8 +158,12 @@ pub(crate) enum RustProofAttempt<T> {
     Complete(Option<T>),
     Incomplete {
         value: Option<T>,
+        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop,
         reason: &'static str,
         cause: Option<DerivationExecutionCause>,
+        /// Carried from the recorded stop so a caller that records it again
+        /// keeps its scope (#16074).
+        scope: brokk_bifrost_analysis::analyzer::ProofStopScope,
     },
 }
 
@@ -160,6 +171,25 @@ impl<T> RustProofAttempt<T> {
     pub(crate) fn into_value(self) -> Option<T> {
         match self {
             Self::Complete(value) | Self::Incomplete { value, .. } => value,
+        }
+    }
+
+    pub(crate) fn map<U>(self, convert: impl FnOnce(T) -> U) -> RustProofAttempt<U> {
+        match self {
+            Self::Complete(value) => RustProofAttempt::Complete(value.map(convert)),
+            Self::Incomplete {
+                value,
+                stop,
+                reason,
+                cause,
+                scope,
+            } => RustProofAttempt::Incomplete {
+                value: value.map(convert),
+                stop,
+                reason,
+                cause,
+                scope,
+            },
         }
     }
 }
@@ -200,7 +230,10 @@ pub(crate) fn incomplete_proof(reason: &'static str) {
             .contains(&reason),
         "unregistered deterministic proof stop {reason:?}"
     );
-    record_proof_stop(reason, None);
+    record_proof_stop(
+        brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(reason),
+        brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+    );
 }
 
 pub(crate) fn incomplete_proof_with_gap(reason: &'static str, gap_detail: Option<Box<str>>) {
@@ -212,25 +245,228 @@ pub(crate) fn incomplete_proof_with_gap(reason: &'static str, gap_detail: Option
     }
 }
 
-pub(crate) fn operational_proof_stop(reason: &'static str, cause: DerivationExecutionCause) {
-    record_proof_stop(reason, Some(cause));
+pub(crate) fn operational_proof_stop(
+    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop,
+) {
+    record_proof_stop(
+        stop,
+        brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+    );
+}
+
+/// Re-record the exact typed stop, including its provider certificate.
+fn rerecord_proof_stop(
+    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop,
+    scope: brokk_bifrost_analysis::analyzer::ProofStopScope,
+) {
+    record_proof_stop(stop, scope);
+}
+
+/// One native resolution exhausted its own per-site receiver budget. The
+/// stop stays a budget stop for every consumer of its cause, and its scope
+/// tells a query-level consumer that only this site's declaration is
+/// incomplete (#16074).
+fn per_site_resolution_limit_stop(reason: &'static str) {
+    record_proof_stop(
+        brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(reason),
+        brokk_bifrost_analysis::analyzer::ProofStopScope::PerSiteResolutionLimit,
+    );
 }
 
 // A failed input is distinct from an unsupported semantic proof. Keep its
 // typed read evidence so request-only proof reuse cannot freeze a transient
 // acquisition failure by interpreting its diagnostic text (#13871).
-pub(crate) fn unavailable_proof_input(reason: &'static str) {
+pub(crate) fn unavailable_proof_input(
+    reason: brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop,
+) {
     brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
         brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
-            reason.into(),
+            reason.as_str().into(),
         ),
     );
-    operational_proof_stop(reason, DerivationExecutionCause::Provider);
+    operational_proof_stop(
+        brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(reason),
+    );
+}
+
+/// The cfg atom sets of every crate target that compiles `file`, and whether
+/// they are all known. Without a complete set nothing is proven inactive:
+/// build output is outside Cargo's authority, and a target or its configuration
+/// can be unavailable.
+pub(crate) struct SelectedCfgContexts {
+    contexts: Vec<std::collections::BTreeSet<String>>,
+    complete: bool,
+    /// Whether the extern prelude may hold names that no manifest declares:
+    /// a target's rustc flags carry `--extern`, or a target's configuration
+    /// (or the target list) is unavailable.
+    extern_prelude_open: bool,
+}
+
+impl SelectedCfgContexts {
+    /// The contexts a store read may trust to prove an import inactive.
+    fn proving_inactivity(&self) -> Option<&[std::collections::BTreeSet<String>]> {
+        self.complete.then_some(self.contexts.as_slice())
+    }
+
+    /// Activation of `condition` over every context: `Active` or `Inactive`
+    /// only when all contexts agree, and `Unknown` for any disagreement or any
+    /// unknown context.
+    pub(crate) fn activation(
+        &self,
+        condition: &brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition,
+    ) -> brokk_bifrost_rust::selected_context::RustSelectedActivation {
+        use brokk_bifrost_rust::selected_context::RustSelectedActivation;
+        let Some(contexts) = self
+            .proving_inactivity()
+            .filter(|contexts| !contexts.is_empty())
+        else {
+            return RustSelectedActivation::Unknown;
+        };
+        let mut answers = contexts
+            .iter()
+            .map(|atoms| brokk_bifrost_rust::cfg::crate_activation(atoms, condition));
+        let first = answers.next().expect("contexts are not empty");
+        if answers.all(|answer| answer == first) {
+            first
+        } else {
+            RustSelectedActivation::Unknown
+        }
+    }
+}
+
+/// Reads the file's selected crate contexts under `operation`, admitting its
+/// routes against the operation's content. `None` is a cancelled read.
+///
+/// The caller holds `frame`, the retained operation read frame, so that the
+/// reads it makes after this one belong to the same frame.
+pub(crate) fn selected_cfg_contexts(
+    analyzer: &dyn IAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    file: &ProjectFile,
+    cancellation: &CancellationToken,
+    _frame: &super::RetainedOperationReadFrame<'_>,
+) -> brokk_bifrost_analysis::analyzer::store::Result<Option<SelectedCfgContexts>> {
+    use super::route_kinds::{RustUnitConfiguration, RustUnitConfigurationKey};
+    use brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap as Gap;
+    let file_name = super::route_kinds::route_file(file);
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::RustCfgAuthority;
+    use brokk_bifrost_semantic::analyzer::semantic::derivation::Demanded;
+    let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+        super::RustAnalyzer,
+    >(analyzer)
+    .expect("Rust import proof requires Rust analyzer");
+    let routes = match rust.file_routes(file, Some(&|| !cancellation.is_cancelled())) {
+        Ok(routes) => routes,
+        // A stopped route read is a cancelled proof, not a store failure:
+        // the empty read below records it as cancelled.
+        Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled) => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                format!("Rust import membership unavailable: {error:?}"),
+            ));
+        }
+    };
+    let host = rust
+        .inner
+        .derivations()
+        .expect("Rust analyzer owns derivations");
+    let targets = operation.rust_file_configuration_targets(file.rel_path(), cancellation)?;
+    let mut contexts = Vec::new();
+    // `membership_complete` is false when the target listing may omit a target
+    // (stale unit summary, incomplete source listing). The visible subset is then
+    // not exhaustive: an omitted target may enable an import the visible ones
+    // leave inactive, and may carry `--extern`. So partial membership neither
+    // lets cfg contexts prove inactivity nor closes the extern prelude.
+    let membership_complete = targets.membership_complete;
+    let mut complete = routes.is_complete() && membership_complete && !targets.targets.is_empty();
+    // `--extern` comes from the workspace's cargo configuration, read from an
+    // Available RustUnitConfiguration whatever the feature inventory says (its
+    // `complete` flag only reports feature and dependency topology), so feature
+    // incompleteness does not open the extern prelude. An incomplete route or
+    // target membership may omit a target, and an unavailable configuration may
+    // hold the flag, so those do.
+    let mut extern_prelude_open =
+        targets.targets.is_empty() || !routes.is_complete() || !membership_complete;
+    if !routes.is_complete() {
+        super::route_kinds::record_route_evidence_gap(analyzer, Gap::CfgRoutes(file_name.clone()));
+    }
+    if !membership_complete {
+        super::route_kinds::record_route_evidence_gap(
+            analyzer,
+            Gap::CfgTargetMembership(file_name.clone()),
+        );
+    }
+    if targets.targets.is_empty() {
+        super::route_kinds::record_route_evidence_gap(
+            analyzer,
+            Gap::CfgNoTargets(file_name.clone()),
+        );
+    }
+    for target in targets.targets {
+        let key = RustUnitConfigurationKey {
+            manifest_path: target.manifest_path,
+            target_kind: target.target_kind,
+            target_name: target.target_name,
+        };
+        let target_name = || -> Box<str> {
+            format!(
+                "file {file_name:?}, manifest {:?}, target {:?} {:?}",
+                key.manifest_path, key.target_kind, key.target_name
+            )
+            .into()
+        };
+        if target.cfg_authority == RustCfgAuthority::IncompleteBuildScript {
+            // Build output is outside configuration authority. Keep every
+            // binder rather than proving inactivity from Cargo alone.
+            complete = false;
+            super::route_kinds::record_route_evidence_gap(
+                analyzer,
+                Gap::CfgBuildScript(target_name()),
+            );
+        }
+        match host.demand_in_operation::<RustUnitConfiguration>(analyzer, operation, &key) {
+            Demanded::Available {
+                value,
+                complete: configuration_complete,
+                ..
+            } => {
+                if !configuration_complete {
+                    super::route_kinds::record_route_evidence_gap(
+                        analyzer,
+                        Gap::CfgConfigurationIncomplete(target_name()),
+                    );
+                }
+                complete &= configuration_complete;
+                extern_prelude_open |= value.0.rustflags_extern;
+                contexts.push(
+                    brokk_bifrost_rust::selected_context::merge_rust_configuration_atoms(
+                        &value.0.cfg_atoms,
+                        &value.0.features,
+                    ),
+                );
+            }
+            Demanded::Unavailable(_) => {
+                complete = false;
+                super::route_kinds::record_route_evidence_gap(
+                    analyzer,
+                    Gap::CfgConfigurationUnavailable(target_name()),
+                );
+                extern_prelude_open = true;
+            }
+        }
+    }
+    Ok(Some(SelectedCfgContexts {
+        contexts,
+        complete,
+        extern_prelude_open,
+    }))
 }
 
 pub(crate) fn selected_import_infos(
     analyzer: &dyn IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
     cancellation: &CancellationToken,
 ) -> Option<Vec<brokk_bifrost_core::analyzer::model::ImportInfo>> {
@@ -238,74 +474,104 @@ pub(crate) fn selected_import_infos(
         if !operation.selected_rust_imports_have_cfg(file, cancellation)? {
             return operation.selected_rust_import_infos(file, None, cancellation);
         }
-        use super::route_kinds::{RustUnitConfiguration, RustUnitConfigurationKey};
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::RustCfgAuthority;
-        use brokk_bifrost_semantic::analyzer::semantic::derivation::Demanded;
         let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
             super::RustAnalyzer,
         >(analyzer)
         .expect("Rust import proof requires Rust analyzer");
         // Admit routes against this operation's content; a cold miss certifies
         // membership through the distinct Main reader before replaying here.
-        let _frame = rust.retained_operation_read_frame(operation)?;
-        let routes = match rust.file_routes(file, Some(&|| !cancellation.is_cancelled())) {
-            Ok(routes) => routes,
-            // A stopped route read is a cancelled proof, not a store failure:
-            // the empty read below records it as cancelled.
-            Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled) => {
-                return Ok(None);
-            }
+        let frame = rust.retained_operation_read_frame(operation)?;
+        let Some(contexts) =
+            selected_cfg_contexts(analyzer, operation, file, cancellation, &frame)?
+        else {
+            return Ok(None);
+        };
+        operation.selected_rust_import_infos(file, contexts.proving_inactivity(), cancellation)
+    })
+}
+
+/// The activations of a file's import declarations, and whether its extern
+/// prelude may bind names no manifest declares (`--extern`). The latter is
+/// true when the contexts could not be read.
+pub(crate) struct SelectedCfgActivations {
+    pub activations: Vec<brokk_bifrost_rust::selected_context::RustSelectedActivation>,
+    pub extern_prelude_open: bool,
+}
+
+/// The activation of each declaration cfg for `file`, in order. A condition no
+/// selected context can change (always active, or unsatisfiable) needs no
+/// operation. Any other opens one selected operation, and every failure to read
+/// the file's contexts (unavailable, stale, cancelled or a store error) is
+/// `Unknown`, which callers treat as possibly active.
+pub(crate) fn selected_cfg_activations(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    conditions: &[brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition],
+    cancellation: &CancellationToken,
+) -> SelectedCfgActivations {
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
+    use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
+    use brokk_bifrost_rust::selected_context::RustSelectedActivation;
+    // Tautologies and contradictions need no crate context.
+    let needs_context = |condition: &RustCfgCondition| {
+        !brokk_bifrost_rust::cfg::is_tautology(condition)
+            && !brokk_bifrost_rust::cfg::is_unsatisfiable(condition)
+    };
+    let contexts = conditions.iter().any(needs_context).then(|| {
+        let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            super::RustAnalyzer,
+        >(analyzer)
+        .expect("Rust cfg activation requires Rust analyzer");
+        let operation = match rust.open_selected_rust_operation(cancellation).outcome {
+            Ok(SelectedOperationOpenOutcome::Ready(operation)) => operation,
+            Ok(_) => return None,
             Err(error) => {
-                return Err(brokk_bifrost_analysis::analyzer::store::StoreError::new(
-                    format!("Rust import membership unavailable: {error:?}"),
-                ));
+                rust.inner.record_store_error(error);
+                return None;
             }
         };
-        let host = rust
-            .inner
-            .derivations()
-            .expect("Rust analyzer owns derivations");
-        let targets = operation.rust_file_configuration_targets(file.rel_path(), cancellation)?;
-        let mut contexts = Vec::new();
-        let mut complete = routes.is_complete() && !targets.targets.is_empty();
-        for target in targets.targets {
-            if target.cfg_authority == RustCfgAuthority::IncompleteBuildScript {
-                // Build output is outside configuration authority. Keep every
-                // binder rather than proving inactivity from Cargo alone.
-                complete = false;
+        let frame = match rust.retained_operation_read_frame(&*operation) {
+            Ok(frame) => frame,
+            Err(error) => {
+                rust.inner.record_store_error(error);
+                return None;
             }
-            let key = RustUnitConfigurationKey {
-                manifest_path: target.manifest_path,
-                target_kind: target.target_kind,
-                target_name: target.target_name,
-            };
-            match host.demand_in_operation::<RustUnitConfiguration>(analyzer, operation, &key) {
-                Demanded::Available {
-                    value,
-                    complete: configuration_complete,
-                    ..
-                } => {
-                    complete &= configuration_complete;
-                    contexts.push(
-                        brokk_bifrost_rust::selected_context::merge_rust_configuration_atoms(
-                            &value.0.cfg_atoms,
-                            &value.0.features,
-                        ),
-                    );
-                }
-                Demanded::Unavailable(_) => complete = false,
+        };
+        match selected_cfg_contexts(analyzer, &*operation, file, cancellation, &frame) {
+            Ok(contexts) => contexts,
+            Err(error) => {
+                rust.inner.record_store_error(error);
+                None
             }
         }
-        if !complete {
-            super::route_kinds::record_route_evidence_gap(analyzer, &[]);
-        }
-        let imports = operation.selected_rust_import_infos(
-            file,
-            complete.then_some(contexts.as_slice()),
-            cancellation,
-        )?;
-        Ok(imports)
-    })
+    });
+    // No context was needed, so nothing depends on the extern prelude.
+    let extern_prelude_open = contexts.as_ref().is_some_and(|contexts| {
+        contexts
+            .as_ref()
+            .is_none_or(|contexts| contexts.extern_prelude_open)
+    });
+    let activations = conditions
+        .iter()
+        .map(|condition| {
+            if brokk_bifrost_rust::cfg::is_tautology(condition) {
+                RustSelectedActivation::Active
+            } else if brokk_bifrost_rust::cfg::is_unsatisfiable(condition) {
+                RustSelectedActivation::Inactive
+            } else {
+                contexts
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map_or(RustSelectedActivation::Unknown, |contexts| {
+                        contexts.activation(condition)
+                    })
+            }
+        })
+        .collect();
+    SelectedCfgActivations {
+        activations,
+        extern_prelude_open,
+    }
 }
 
 fn selected_import_infos_from_read(
@@ -333,9 +599,13 @@ fn selected_import_infos_from_read(
         }
         Ok(None) => {
             if cancellation.is_cancelled() {
-                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "cancelled",
+                    ),
+                );
             } else {
-                unavailable_proof_input("selected_imports_unavailable");
+                unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SelectedImportsUnavailable);
             }
             None
         }
@@ -343,27 +613,32 @@ fn selected_import_infos_from_read(
             analyzer.record_query_incomplete(
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(error),
             );
-            operational_proof_stop("store_error", DerivationExecutionCause::Provider);
+            operational_proof_stop(brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StoreError));
             None
         }
     }
 }
 
-fn record_proof_stop(reason: &'static str, cause: Option<DerivationExecutionCause>) {
+fn record_proof_stop(
+    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop,
+    scope: brokk_bifrost_analysis::analyzer::ProofStopScope,
+) {
     brokk_bifrost_analysis::analyzer::i_analyzer::record_proof_incomplete_on_current_contexts(
-        brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped { reason, cause },
+        brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped { stop, scope },
     );
 }
 
 pub(crate) fn cargo_route_proof_stop(
-    reason: &'static str,
+    reason: brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop,
     error: &brokk_bifrost_rust::graph_support::RustCargoRouteError,
 ) {
     use brokk_bifrost_rust::graph_support::RustCargoRouteError;
     match error {
-        RustCargoRouteError::Cancelled => {
-            operational_proof_stop(reason, DerivationExecutionCause::Cancelled);
-        }
+        RustCargoRouteError::Cancelled => operational_proof_stop(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                reason.as_str(),
+            ),
+        ),
         RustCargoRouteError::Unavailable => unavailable_proof_input(reason),
     }
 }
@@ -543,7 +818,11 @@ pub(crate) fn normalized_receiver_application(
             return None;
         }
         Err(SemanticModelOverlayBuildError::Cancelled) => {
-            operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+            operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "cancelled",
+                ),
+            );
             return None;
         }
         Err(
@@ -551,17 +830,26 @@ pub(crate) fn normalized_receiver_application(
             | SemanticModelOverlayBuildError::GoSurfaceTraversalExceeded,
         ) => {
             operational_proof_stop(
-                "alias_receiver_model_budget",
-                DerivationExecutionCause::Budget,
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "alias_receiver_model_budget",
+                ),
             );
             return None;
         }
         Err(SemanticModelOverlayBuildError::Open(open)) => {
             if open.is_cancellation() {
-                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "cancelled",
+                    ),
+                );
             } else {
-                unavailable_proof_input("alias_receiver_model_unavailable");
+                unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AliasReceiverModelUnavailable);
             }
+            return None;
+        }
+        Err(SemanticModelOverlayBuildError::ReadIncomplete(_)) => {
+            unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AliasReceiverModelUnavailable);
             return None;
         }
     };
@@ -645,14 +933,66 @@ fn completed_native_proof<T>(
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static NATIVE_PROOF_ROUND_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Run `run` with the Rust native proofs that read their budget from
+/// [`native_proof_budget`] allowed at most `cap` resolution rounds per
+/// resolution, so a small fixture reaches the per-site limit that production
+/// sizes in the hundreds. The cap restores on return and on unwind. It is
+/// thread-local: a resolution on another thread keeps the production budget.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_rust_native_proof_round_cap_for_test<T>(cap: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NATIVE_PROOF_ROUND_CAP.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(NATIVE_PROOF_ROUND_CAP.with(|cell| cell.replace(cap)));
+    run()
+}
+
+/// The per-resolution allowance of a Rust native proof that resolves a name:
+/// external call roots, trait applicability and the type-proof resolvers.
+pub(crate) fn native_proof_budget() -> ReceiverAnalysisBudget {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let mut budget = INTERACTIVE_TYPE_LOOKUP_BUDGET;
+        budget.max_resolution_rounds = budget
+            .max_resolution_rounds
+            .min(NATIVE_PROOF_ROUND_CAP.with(std::cell::Cell::get));
+        budget
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    INTERACTIVE_TYPE_LOOKUP_BUDGET
+}
+
 pub(crate) fn observe_proof_resolution(resolution: &BoundedResolution<DefinitionLookupOutcome>) {
     match resolution {
-        BoundedResolution::Exceeded { .. } => {
-            operational_proof_stop("exceeded", DerivationExecutionCause::Budget)
+        BoundedResolution::Exceeded { limit, .. } => {
+            use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit;
+            match limit {
+                // The resolution's own work allowances belong to this site.
+                ReceiverBudgetLimit::SummaryExpansions
+                | ReceiverBudgetLimit::ResolutionRounds
+                | ReceiverBudgetLimit::HierarchyOrderSteps => {
+                    per_site_resolution_limit_stop("exceeded")
+                }
+                // Resident rows are the shared semantic memory allowance and a
+                // total-work cap is an allowance an enclosing request lent this
+                // resolution. Other sites draw on both, so they stay global.
+                ReceiverBudgetLimit::ResidentRows | ReceiverBudgetLimit::TotalWork => {
+                    operational_proof_stop(brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget("exceeded"))
+                }
+            }
         }
-        BoundedResolution::Unavailable { .. } => unavailable_proof_input("input unavailable"),
+        BoundedResolution::Unavailable { .. } => unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::InputUnavailable),
         BoundedResolution::Cancelled { .. } => {
-            operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled)
+            operational_proof_stop(brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("cancelled"))
         }
         BoundedResolution::Complete { value, .. } => observe_complete_proof_resolution(value),
     }
@@ -665,13 +1005,17 @@ pub(crate) fn observe_complete_proof_resolution(value: &DefinitionLookupOutcome)
         | DefinitionLookupStatus::NoDefinition
         | DefinitionLookupStatus::UnresolvableImportBoundary
         | DefinitionLookupStatus::Ambiguous => {}
-        DefinitionLookupStatus::Unavailable => unavailable_proof_input("unavailable"),
-        DefinitionLookupStatus::Cancelled => {
-            operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled)
-        }
-        DefinitionLookupStatus::ExceededBudget(_) => {
-            operational_proof_stop("exceeded_budget", DerivationExecutionCause::Budget)
-        }
+        DefinitionLookupStatus::Unavailable => unavailable_proof_input(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::Unavailable,
+        ),
+        DefinitionLookupStatus::Cancelled => operational_proof_stop(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("cancelled"),
+        ),
+        DefinitionLookupStatus::ExceededBudget(_) => operational_proof_stop(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                "exceeded_budget",
+            ),
+        ),
         // The aggregate status does not certify why resolution was incomplete (#11408).
         DefinitionLookupStatus::Incomplete => observe_incomplete_lookup(value),
         DefinitionLookupStatus::UnsupportedLanguage => incomplete_proof("unsupported_language"),
@@ -691,7 +1035,9 @@ fn observe_incomplete_lookup(value: &DefinitionLookupOutcome) {
         }
     }
     if !observed {
-        unavailable_proof_input("incomplete");
+        unavailable_proof_input(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::Incomplete,
+        );
     }
 }
 
@@ -710,7 +1056,7 @@ pub(crate) fn completed_proof<T>(
         .zip(active.as_ref())
         .map(|(operation, request)| request.combined_with(operation));
     let cancellation = combined.as_ref().or(cancellation).or(active.as_ref());
-    let _completion = AnalyzerQueryScope::independent_answer(analyzer, cancellation);
+    let _completion = AnalyzerQueryScope::with_optional_cancellation(analyzer, cancellation);
     let scope = AnalyzerQueryScope::capturing_proof_completion(analyzer);
     // Type evidence is an auxiliary lookup, not another candidate for the
     // reference whose definition trace encloses this proof. Its read and stop
@@ -720,9 +1066,17 @@ pub(crate) fn completed_proof<T>(
     // A soft deadline is a time budget; explicit cancellation is its own cause.
     if let Some(token) = cancellation {
         if token.is_cancelled() {
-            operational_proof_stop("cancelled_or_deadline", DerivationExecutionCause::Cancelled);
+            operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "cancelled_or_deadline",
+                ),
+            );
         } else if token.soft_deadline_passed() {
-            operational_proof_stop("cancelled_or_deadline", DerivationExecutionCause::Budget);
+            operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "cancelled_or_deadline",
+                ),
+            );
         }
     }
     // Store adapters can report a failed read without a language-specific
@@ -734,7 +1088,11 @@ pub(crate) fn completed_proof<T>(
             brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(_)
         )
     }) {
-        operational_proof_stop("store_error", DerivationExecutionCause::Provider);
+        operational_proof_stop(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StoreError,
+            ),
+        );
     }
     if scope.captured_read_incompleteness().iter().any(|reason| {
         matches!(
@@ -742,14 +1100,15 @@ pub(crate) fn completed_proof<T>(
             brokk_bifrost_analysis::analyzer::QueryReadIncomplete::InternalInvariant(_)
         )
     }) {
-        operational_proof_stop("internal_invariant", DerivationExecutionCause::Provider);
+        operational_proof_stop(brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::InternalInvariant));
     }
-    let stop = scope
-        .captured_read_incompleteness()
-        .into_iter()
-        .filter_map(|reason| {
-            use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
-            match reason {
+    let stop =
+        scope
+            .captured_read_incompleteness()
+            .into_iter()
+            .filter_map(|reason| {
+                use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+                match reason {
                 QueryReadIncomplete::ProofStopped { .. } => Some(reason),
                 // The origin annotates an unsupported semantic: the proof
                 // stops on it, with the cause the origin certifies. A
@@ -761,33 +1120,32 @@ pub(crate) fn completed_proof<T>(
                 // label stays unregistered so older binaries refuse it.
                 QueryReadIncomplete::GapOrigin(_) => Some(match reason.execution_cause() {
                     None => QueryReadIncomplete::ProofStopped {
-                        reason:
-                            brokk_bifrost_analysis::analyzer::i_analyzer::CERTIFIED_GAP_ORIGIN_STOP,
-                        cause: None,
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(brokk_bifrost_analysis::analyzer::i_analyzer::CERTIFIED_GAP_ORIGIN_STOP), scope: QueryReadIncomplete::GLOBAL_STOP,
                     },
                     cause => QueryReadIncomplete::ProofStopped {
-                        reason: "resolution_unsupported_semantic",
-                        cause,
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic, cause.expect("uncertified gap is operational")), scope: QueryReadIncomplete::GLOBAL_STOP,
                     },
                 }),
                 _ => None,
             }
-        })
-        .reduce(|first, next| {
-            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::merge_optional(
-                Some(first),
-                Some(next),
-            )
-            .unwrap()
-        });
+            })
+            .reduce(|first, next| {
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::merge_optional(
+                    Some(first),
+                    Some(next),
+                )
+                .unwrap()
+            });
     match stop {
         Some(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-            reason,
-            cause,
+            stop,
+            scope,
         }) => RustProofAttempt::Incomplete {
             value,
-            reason,
-            cause,
+            reason: stop.reason(),
+            cause: stop.cause(),
+            stop,
+            scope,
         },
         None => RustProofAttempt::Complete(value),
         _ => unreachable!("only proof stops were selected"),
@@ -802,6 +1160,9 @@ enum CloneSelection {
     Trait {
         clone_trait: Arc<SemanticModelSymbol>,
         receiver_steps: usize,
+        /// The trait item was reached only because the receiver's own `clone`
+        /// record could not be joined, so no implementation was selected.
+        trait_item_fallback: bool,
     },
     /// Another declaration was selected: the receiver type's own record, or
     /// another trait's.
@@ -874,8 +1235,7 @@ pub enum RustCloneIncomplete {
     /// A proof stop recorded while deciding. A stop without a cause is a
     /// registered deterministic gap; one with a cause is operational.
     ProofStopped {
-        reason: &'static str,
-        cause: Option<DerivationExecutionCause>,
+        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop,
     },
 }
 
@@ -910,11 +1270,11 @@ pub struct RustCloneProof {
 pub(crate) fn rust_clone_source_unavailable(analyzer: &dyn IAnalyzer) -> RustCloneProof {
     let (verdict, receipt) = QueryReadReceipt::capture(analyzer, || {
         match completed_proof(analyzer, None, || {
-            unavailable_proof_input("source_unavailable");
+            unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceUnavailable);
             None::<()>
         }) {
-            RustProofAttempt::Incomplete { reason, cause, .. } => {
-                RustCloneVerdict::Incomplete(RustCloneIncomplete::ProofStopped { reason, cause })
+            RustProofAttempt::Incomplete { stop, .. } => {
+                RustCloneVerdict::Incomplete(RustCloneIncomplete::ProofStopped { stop })
             }
             RustProofAttempt::Complete(_) => unreachable!("the stop was just recorded"),
         }
@@ -940,8 +1300,8 @@ pub(crate) fn rust_modeled_clone_certificate(
             RustProofAttempt::Complete(Some(proof)) => {
                 proof.clone_proof_verdict(file, source, range, PROOF_DEPTH)
             }
-            RustProofAttempt::Incomplete { reason, cause, .. } => {
-                RustCloneVerdict::Incomplete(RustCloneIncomplete::ProofStopped { reason, cause })
+            RustProofAttempt::Incomplete { stop, .. } => {
+                RustCloneVerdict::Incomplete(RustCloneIncomplete::ProofStopped { stop })
             }
             // `RustTypeProof::new` records its own stop when it declines.
             RustProofAttempt::Complete(None) => {
@@ -991,8 +1351,47 @@ struct RustModeledCallShape {
     arity: usize,
     receiver_steps: usize,
     selected_external_descriptor: Option<ExternalMemberIdentity>,
+    /// Selection stopped at the open trait item because the receiver's own
+    /// member record could not be joined to its impl (#16311). The call names
+    /// a declaration, never a selected implementation.
+    trait_item_fallback: bool,
 }
-type RustProofMemo<T> = RefCell<HashMap<(usize, usize), (T, QueryReadReceipt)>>;
+
+// Share an external selection only under the exact context that produced it.
+type PrecomputedExternalCall = (
+    RustProofMemoKey,
+    Option<Arc<ImportedExternalCallee>>,
+    QueryReadReceipt,
+);
+
+/// Everything a level-one memo entry's answer depends on besides the source:
+/// the node, the call's own argument (remaining proof depth, or the callee name
+/// node for an external call), and the two thread-local depth clamps that bound
+/// every nested proof under it. A fixed-limit stop at a clamp is deterministic,
+/// so an entry computed under a spent clamp must never answer an ask under a
+/// different one (#15461).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct RustProofMemoKey {
+    node: usize,
+    argument: usize,
+    modeled_receiver_depth: Option<usize>,
+    call_argument_inference_depth: u8,
+}
+
+impl RustProofMemoKey {
+    /// The key for an ask made now: reads the ambient clamps of this thread.
+    fn current(node: usize, argument: usize) -> Self {
+        Self {
+            node,
+            argument,
+            modeled_receiver_depth: current_modeled_receiver_depth(),
+            call_argument_inference_depth:
+                super::trait_applicability::current_call_arg_inference_depth(),
+        }
+    }
+}
+
+type RustProofMemo<T> = RefCell<HashMap<RustProofMemoKey, (T, QueryReadReceipt)>>;
 
 // Query-local evidence. Keep every agreeing callable's defining providers;
 // type-only consumers need no additional provenance restriction.
@@ -1002,7 +1401,7 @@ struct RustModeledCallReturn {
 }
 
 /// One file's exact prepared source, as the proof reads it.
-struct RustSource {
+pub(crate) struct RustSource {
     file: ProjectFile,
     prepared: Arc<PreparedSyntaxTree>,
     macro_inventory: Arc<brokk_bifrost_rust::macro_matcher::MacroDefinitionInventory>,
@@ -1010,6 +1409,8 @@ struct RustSource {
         brokk_bifrost_analysis::analyzer::usages::rust_source::PreparedRustSource,
     >,
     receiver_facts: std::cell::OnceCell<Arc<super::semantic::RustReceiverTypeFacts>>,
+    prelude_module_chain: RefCell<Option<(bool, QueryReadReceipt)>>,
+    root_prelude_enabled: std::cell::OnceCell<bool>,
     expression_classes: RustProofMemo<RustValueClass>,
     modeled_call_shapes: RustProofMemo<Option<RustModeledCallShape>>,
     external_calls: RustProofMemo<Option<Arc<ImportedExternalCallee>>>,
@@ -1030,7 +1431,7 @@ impl RustSource {
         self.prepared.source()
     }
 
-    fn tree(&self) -> &Tree {
+    pub(crate) fn tree(&self) -> &Tree {
         self.prepared.tree()
     }
 
@@ -1068,6 +1469,14 @@ pub(crate) struct RustTypeProof<'a, R: RustTypeProofResolver = FactoryRustTypePr
 }
 
 pub(crate) trait RustTypeProofResolver {
+    fn macro_proof_request(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionProofRequest,
+    > {
+        None
+    }
+
     fn route_read_frame(&self) -> Result<super::RetainedOperationReadFrame<'_>, ()>;
 
     fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool;
@@ -1120,6 +1529,13 @@ pub(crate) trait RustTypeProofResolver {
         query: BoundedReceiverQuery<'_>,
     ) -> BoundedResolution<DefinitionLookupOutcome>;
 
+    fn resolve_definition_only(
+        &self,
+        query: BoundedReceiverQuery<'_>,
+    ) -> BoundedResolution<DefinitionLookupOutcome> {
+        self.resolve(query)
+    }
+
     fn external_call(
         &self,
         file: &ProjectFile,
@@ -1132,11 +1548,19 @@ pub(crate) trait RustTypeProofResolver {
     fn cancellation(&self) -> Option<&brokk_bifrost_core::cancellation::CancellationToken>;
 
     fn budget(&self) -> ReceiverAnalysisBudget {
-        INTERACTIVE_TYPE_LOOKUP_BUDGET
+        native_proof_budget()
     }
 }
 
 impl<T: RustTypeProofResolver + ?Sized> RustTypeProofResolver for &T {
+    fn macro_proof_request(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionProofRequest,
+    > {
+        (**self).macro_proof_request()
+    }
+
     fn route_read_frame(&self) -> Result<super::RetainedOperationReadFrame<'_>, ()> {
         (**self).route_read_frame()
     }
@@ -1210,6 +1634,13 @@ impl<T: RustTypeProofResolver + ?Sized> RustTypeProofResolver for &T {
         (**self).resolve(query)
     }
 
+    fn resolve_definition_only(
+        &self,
+        query: BoundedReceiverQuery<'_>,
+    ) -> BoundedResolution<DefinitionLookupOutcome> {
+        (**self).resolve_definition_only(query)
+    }
+
     fn external_call(
         &self,
         file: &ProjectFile,
@@ -1230,11 +1661,7 @@ impl<T: RustTypeProofResolver + ?Sized> RustTypeProofResolver for &T {
     }
 }
 
-type RustProofOperation<'a> =
-    brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<
-        'a,
-        'a,
-    >;
+type RustProofOperation<'a> = dyn RustSelectedOperation<'a> + 'a;
 
 /// The selected glob question's answer and the reads that established it.
 /// A consumer owns replay, so an optional proof can retain a refusal without
@@ -1246,7 +1673,7 @@ pub(crate) struct RustGlobNameAbsenceProof {
 
 pub(crate) fn selected_glob_name_absence(
     analyzer: &dyn IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
     declaration_start_byte: usize,
     segments: &[String],
@@ -1267,55 +1694,60 @@ pub(crate) fn selected_glob_name_absence(
     RustGlobNameAbsenceProof { answer, receipt }
 }
 
-fn proof_route_read_frame<'store>(
+fn proof_route_read_frame<'input>(
     analyzer: &dyn IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'store, '_>,
-) -> Result<super::RetainedOperationReadFrame<'store>, ()> {
+    operation: &dyn RustSelectedOperation<'input>,
+) -> Result<super::RetainedOperationReadFrame<'input>, ()> {
     let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust proof requires Rust");
     rust.retained_operation_read_frame(operation)
         .map_err(|error| {
             rust.inner.record_store_error(error);
-            unavailable_proof_input("operation_read_frame_unavailable");
+            unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::OperationReadFrameUnavailable);
         })
 }
 
 type DropRouteInventory<'store> = (
     read_frame::ReadFrameIdentity,
-    std::rc::Rc<SelectedResolutionMountInventory<'store>>,
+    std::rc::Rc<dyn brokk_bifrost_analysis::analyzer::inventory::SelectedMountInventory + 'store>,
 );
 
-fn drop_route_inventory<'store>(
+fn drop_route_inventory<'input>(
     rust: &RustAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'store, '_>,
-) -> Result<DropRouteInventory<'store>, UnavailableCause> {
+    operation: &dyn RustSelectedOperation<'input>,
+) -> Result<DropRouteInventory<'input>, UnavailableCause> {
     let identity = rust.operation_route_identity(operation).map_err(|error| {
         let cause = read_frame::binding_unavailable(error.clone());
         rust.inner.record_store_error(error);
-        unavailable_proof_input("operation_read_frame_unavailable");
+        unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::OperationReadFrameUnavailable);
         cause
     })?;
-    Ok((identity, std::rc::Rc::clone(&operation.ready.inventory)))
+    Ok((identity, operation.inventory_handle()))
 }
 
 fn with_drop_route_frame<'store>(
     rust: &'store RustAnalyzer,
     snapshot: Option<&WorkspaceSnapshotId>,
     acquire: impl FnOnce(
-        &RetainedRustOperationFrame,
+        &dyn RetainedRustOperationFrame,
     ) -> Result<DropRouteInventory<'store>, UnavailableCause>,
     published_cancellation: Option<&CancellationToken>,
     run: &mut dyn FnMut() -> bool,
 ) -> bool {
-    let activity = RetainedRustOperationFrame::enter();
+    let activity = brokk_bifrost_analysis::analyzer::store::store_backend()
+        .enter_retained_rust_operation_frame();
     let Some(snapshot) = snapshot else {
         // There is still an owner proof to run. With no Rust snapshot a
         // route question cannot borrow or open another selection.
         return run();
     };
-    let identity = rust_route_question_identity(rust, rust.analyzer_store(), snapshot.clone());
-    let activity = &activity;
+    let identity =
+        rust_route_question_identity(rust, rust.analyzer_store().as_ref(), snapshot.clone());
+    let activity = activity.as_ref();
     let open_published = published_cancellation
-        .filter(|_| activity.allows_deferred_open())
+        .filter(|_| {
+            brokk_bifrost_analysis::analyzer::store::store_backend()
+                .retained_rust_operation_frame_allows_deferred_open(activity)
+        })
         .map(|cancellation| {
             move || rust.require_rust_inventory_for_frame(cancellation, Some(activity))
         });
@@ -1327,9 +1759,9 @@ fn with_drop_route_frame<'store>(
     )
 }
 
-fn selected_glob_name_absent(
+pub(crate) fn selected_glob_name_absent(
     analyzer: &dyn IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
     import: &brokk_bifrost_core::analyzer::model::ImportInfo,
     namespace: brokk_bifrost_rust::graph_support::RustGlobNamespace,
@@ -1354,12 +1786,15 @@ fn selected_glob_name_absent(
 struct RustProofOperationAttempt<'a> {
     result: Result<
         Box<RustProofOperation<'a>>,
-        crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure,
+        brokk_bifrost_analysis::analyzer::native_points::NativePointOpen<std::convert::Infallible>,
     >,
     reads: QueryReadReceipt,
 }
 
 pub(crate) struct FactoryRustTypeProofResolver<'a> {
+    macro_proof_request: Option<
+        &'a dyn brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionProofRequest,
+    >,
     analyzer: &'a dyn IAnalyzer,
     definition_operation_factory:
         crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'a>,
@@ -1374,19 +1809,19 @@ impl<'a> FactoryRustTypeProofResolver<'a> {
         &self,
     ) -> Result<
         std::cell::RefMut<'_, RustProofOperation<'a>>,
-        crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure,
+        brokk_bifrost_analysis::analyzer::native_points::NativePointOpen<std::convert::Infallible>,
     > {
         self.operation_with_frame(None)
     }
 
     fn operation_with_frame(
         &self,
-        frame: Option<&RetainedRustOperationFrame>,
+        frame: Option<&dyn RetainedRustOperationFrame>,
     ) -> Result<
         std::cell::RefMut<'_, RustProofOperation<'a>>,
-        crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure,
+        brokk_bifrost_analysis::analyzer::native_points::NativePointOpen<std::convert::Infallible>,
     > {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
         let mut operation = self.operation.borrow_mut();
         if operation.is_none() {
             // One query-local attempt, including a typed unavailable/stale
@@ -1409,12 +1844,12 @@ impl<'a> FactoryRustTypeProofResolver<'a> {
                     ));
                 }
                 match opened {
-                    Ok(SelectedResolutionOperationOpenOutcome::Ready(mut opened)) => {
+                    Ok(SelectedOperationOpenOutcome::Ready(mut opened)) => {
                         opened.release_rust_operation_activity();
-                        Ok(opened)
+                        Ok(opened as Box<RustProofOperation<'a>>)
                     }
                     outcome => {
-                        use crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure;
+                        use brokk_bifrost_analysis::analyzer::native_points::NativePointOpen;
                         if let Err(error) = &outcome {
                             self.analyzer.record_query_incomplete(
                                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(
@@ -1423,24 +1858,23 @@ impl<'a> FactoryRustTypeProofResolver<'a> {
                             );
                         }
                         let failure =
-                            RustDefinitionOperationOpenFailure::from_open_outcome(outcome);
+                            crate::analyzer::rust::native_points::rust_definition_operation_open_failure(outcome);
                         match &failure {
-                            RustDefinitionOperationOpenFailure::Cancelled => {
+                            NativePointOpen::Cancelled => {
                                 operational_proof_stop(
-                                    "analyzer_unavailable",
-                                    DerivationExecutionCause::Cancelled,
-                                );
+                                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("analyzer_unavailable"));
                             }
-                            RustDefinitionOperationOpenFailure::StoreError(_) => {
+                            NativePointOpen::Unavailable {
+                                kind: "native_store_error",
+                                ..
+                            } => {
                                 operational_proof_stop(
-                                    "analyzer_unavailable",
-                                    DerivationExecutionCause::Provider,
-                                );
+                                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable));
                             }
-                            RustDefinitionOperationOpenFailure::Unavailable(_)
-                            | RustDefinitionOperationOpenFailure::Stale(_) => {
-                                unavailable_proof_input("analyzer_unavailable");
+                            NativePointOpen::Unavailable { .. } => {
+                                unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable);
                             }
+                            NativePointOpen::Ready(never) => match *never {},
                         }
                         Err(failure)
                     }
@@ -1472,6 +1906,14 @@ impl<'a> FactoryRustTypeProofResolver<'a> {
 }
 
 impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
+    fn macro_proof_request(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionProofRequest,
+    > {
+        self.macro_proof_request
+    }
+
     fn route_read_frame(&self) -> Result<super::RetainedOperationReadFrame<'_>, ()> {
         if self
             .cancellation
@@ -1482,14 +1924,18 @@ impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
                 .active_query_cancellation()
                 .is_some_and(|token| token.is_cancelled())
         {
-            operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+            operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "cancelled",
+                ),
+            );
             return Err(());
         }
         proof_route_read_frame(self.analyzer, &*self.operation().map_err(|_| ())?)
     }
 
     fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool {
-        use crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure;
+        use brokk_bifrost_analysis::analyzer::native_points::NativePointOpen;
         let rust =
             resolve_analyzer::<RustAnalyzer>(self.analyzer).expect("Rust proof requires Rust");
         let cancellation = self
@@ -1512,12 +1958,10 @@ impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
                 let operation =
                     self.operation_with_frame(Some(frame))
                         .map_err(|failure| match failure {
-                            RustDefinitionOperationOpenFailure::Cancelled => {
-                                UnavailableCause::Cancelled
-                            }
+                            NativePointOpen::Cancelled => UnavailableCause::Cancelled,
                             _ => UnavailableCause::ValidationFailed,
                         })?;
-                drop_route_inventory(rust, &operation)
+                drop_route_inventory(rust, &*operation)
             },
             published,
             run,
@@ -1534,7 +1978,7 @@ impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
         let Ok(operation) = self.operation() else {
             return false;
         };
-        selected_glob_name_absent(self.analyzer, &operation, file, import, namespace, name)
+        selected_glob_name_absent(self.analyzer, &*operation, file, import, namespace, name)
     }
 
     fn absolute_external_components(&self, file: &ProjectFile, name: &str) -> Option<Vec<String>> {
@@ -1624,7 +2068,19 @@ impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
                 return crate::analyzer::rust::native_points::resolve_rust_definition_open_failure_for_batch(query, &failure);
             }
         };
-        self.factory().resolve(&mut operation, query)
+        self.factory().resolve(&mut *operation, query)
+    }
+
+    fn resolve_definition_only(
+        &self,
+        query: BoundedReceiverQuery<'_>,
+    ) -> BoundedResolution<DefinitionLookupOutcome> {
+        let mut operation = match self.operation() {
+            Ok(operation) => operation,
+            Err(failure) => return crate::analyzer::rust::native_points::resolve_rust_definition_open_failure_for_batch(query, &failure),
+        };
+        self.factory()
+            .resolve_definition_only(&mut *operation, query)
     }
 
     fn external_call(
@@ -1659,13 +2115,9 @@ impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
 
 struct SelectedRustTypeProofResolver<'analyzer, 'factory, 'selection, 'operation, 'cancellation> {
     analyzer: &'analyzer dyn IAnalyzer,
-    factory: &'factory crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: RefCell<
-        &'operation mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<
-            'analyzer,
-            'selection,
-        >,
-    >,
+    factory:
+        &'factory crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'analyzer>,
+    operation: RefCell<&'operation mut dyn RustSelectedOperation<'selection>>,
     cancellation: Option<&'cancellation brokk_bifrost_core::cancellation::CancellationToken>,
 }
 
@@ -1679,10 +2131,14 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
                 .active_query_cancellation()
                 .is_some_and(|token| token.is_cancelled())
         {
-            operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+            operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "cancelled",
+                ),
+            );
             return Err(());
         }
-        proof_route_read_frame(self.analyzer, &self.operation.borrow())
+        proof_route_read_frame(self.analyzer, &**self.operation.borrow())
     }
 
     fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool {
@@ -1702,7 +2158,7 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
                 {
                     return Err(UnavailableCause::Cancelled);
                 }
-                drop_route_inventory(rust, &self.operation.borrow())
+                drop_route_inventory(rust, &**self.operation.borrow())
             },
             None,
             run,
@@ -1718,7 +2174,7 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
     ) -> bool {
         selected_glob_name_absent(
             self.analyzer,
-            &self.operation.borrow(),
+            &**self.operation.borrow(),
             file,
             import,
             namespace,
@@ -1729,7 +2185,7 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
     fn absolute_external_components(&self, file: &ProjectFile, name: &str) -> Option<Vec<String>> {
         crate::analyzer::rust::external_calls::absolute_external_components(
             self.analyzer,
-            &self.operation.borrow(),
+            &**self.operation.borrow(),
             file,
             name,
             self.cancellation,
@@ -1749,7 +2205,7 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
             source,
             ty,
             self.factory,
-            &mut operation,
+            &mut **operation,
             self.cancellation,
         )
     }
@@ -1761,7 +2217,7 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
             file,
             expression,
             self.factory,
-            &mut operation,
+            &mut **operation,
             self.cancellation,
         )
     }
@@ -1786,7 +2242,7 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
             has_receiver,
             parameter_count,
             self.factory,
-            &mut operation,
+            &mut **operation,
             None,
             receiver_application,
             self.cancellation,
@@ -1798,7 +2254,12 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
         _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
     ) -> Option<Vec<brokk_bifrost_core::analyzer::model::ImportInfo>> {
         let cancellation = self.cancellation.cloned().unwrap_or_default();
-        selected_import_infos(self.analyzer, &self.operation.borrow(), file, &cancellation)
+        selected_import_infos(
+            self.analyzer,
+            &**self.operation.borrow(),
+            file,
+            &cancellation,
+        )
     }
 
     fn resolve(
@@ -1806,7 +2267,16 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
         query: BoundedReceiverQuery<'_>,
     ) -> BoundedResolution<DefinitionLookupOutcome> {
         let mut operation = self.operation.borrow_mut();
-        self.factory.resolve(&mut operation, query)
+        self.factory.resolve(&mut **operation, query)
+    }
+
+    fn resolve_definition_only(
+        &self,
+        query: BoundedReceiverQuery<'_>,
+    ) -> BoundedResolution<DefinitionLookupOutcome> {
+        let mut operation = self.operation.borrow_mut();
+        self.factory
+            .resolve_definition_only(&mut **operation, query)
     }
 
     fn external_call(
@@ -1826,7 +2296,7 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
             site,
             callee_start_byte,
             self.factory,
-            &mut operation,
+            &mut **operation,
             self.cancellation,
         )
     }
@@ -1846,7 +2316,7 @@ pub(crate) fn model_proof_resolver<
     factory: &'factory crate::analyzer::rust::native_points::RustDefinitionOperationFactory<
         'analyzer,
     >,
-    operation: &'operation mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, 'selection>,
+    operation: &'operation mut dyn RustSelectedOperation<'selection>,
     cancellation: Option<&'operation brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<Box<dyn RustTypeProofResolver + 'operation>> {
     Some(Box::new(SelectedRustTypeProofResolver {
@@ -1866,7 +2336,7 @@ pub(crate) fn resolve_external_call_identity<'analyzer, 'factory, 'selection>(
     site: &ResolvedReferenceSite,
     callee_start_byte: usize,
     factory: &'factory crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, 'selection>,
+    operation: &mut dyn RustSelectedOperation<'selection>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity>{
     resolve_external_call(
@@ -1894,7 +2364,7 @@ fn resolve_external_call<'analyzer, 'factory, 'selection>(
     factory: &'factory crate::analyzer::rust::native_points::RustDefinitionOperationFactory<
         'analyzer,
     >,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, 'selection>,
+    operation: &mut dyn RustSelectedOperation<'selection>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<ImportedExternalCallee> {
     let scope = AnalyzerQueryScope::new(analyzer);
@@ -1913,22 +2383,9 @@ fn resolve_external_call<'analyzer, 'factory, 'selection>(
     )
 }
 
-/// The standard `Result` variant named by a pattern constructor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RustResultVariant {
-    Ok,
-    Err,
-}
+use brokk_bifrost_analysis::analyzer::i_analyzer::{RustStdReturnType, RustStdVariant};
 
-/// The language-native result obligation proof for one resolved Rust call
-/// target. `Open` deliberately carries a stable transport reason rather than
-/// collapsing an unresolved declaration into a clean result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RustNativeObligationProof {
-    Obligation(NativeResultObligation),
-    NoObligation,
-    Open(&'static str),
-}
+pub use brokk_bifrost_analysis::analyzer::i_analyzer::RustNativeObligationProof;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RustNativeReturnKind {
@@ -1938,25 +2395,145 @@ enum RustNativeReturnKind {
     Open(&'static str),
 }
 
-/// Resolve a Rust pattern constructor to the standard-library `Result`
-/// variant it names. Bare constructors require the resolver's prelude proof;
-/// qualified constructors require the owner type to resolve to the standard
-/// `Result` prelude item. A workspace declaration, import route, lexical
-/// shadow, or unresolved lookup therefore stays open.
-/// Proves which standard `Result` variant the pattern constructors of one
-/// file name.
+fn standard_variant_with_selected<R: RustTypeProofResolver>(
+    proof: &RustTypeProof<'_, R>,
+    rust_source: &RustSource,
+    constructor: ByteRange<usize>,
+    outcome: Option<&DefinitionLookupOutcome>,
+) -> Option<RustStdVariant> {
+    let node = rust_source
+        .tree()
+        .root_node()
+        .named_descendant_for_byte_range(constructor.start, constructor.end)
+        .filter(|node| node.byte_range() == constructor)?;
+    let node = node
+        .parent()
+        .filter(|parent| {
+            matches!(
+                parent.kind(),
+                "scoped_identifier" | "scoped_type_identifier"
+            ) && parent.child_by_field_name("name") == Some(node)
+        })
+        .unwrap_or(node);
+    let target = call_function_target(node);
+    let fact = match outcome {
+        Some(outcome) => {
+            proof.standard_constructor_fact_for_selected(rust_source, target, Some(outcome))?
+        }
+        None => proof.standard_constructor_fact(rust_source, target)?,
+    };
+    // Unit variants are values, not functions, even when written as a call.
+    let parent = node.parent();
+    let call = parent
+        .filter(|p| p.kind() == "call_expression")
+        .or_else(|| {
+            parent
+                .filter(|p| p.kind() == "generic_function")
+                .and_then(|p| p.parent())
+                .filter(|p| p.kind() == "call_expression")
+        });
+    if let Some(call) = call {
+        call.child_by_field_name("arguments")?;
+        if fact.arity == 0 || call_arguments(call).len() != fact.arity {
+            return None;
+        }
+    }
+    match fact.name {
+        "Ok" => Some(RustStdVariant::Ok),
+        "Err" => Some(RustStdVariant::Err),
+        "Some" => Some(RustStdVariant::Some),
+        "None" => Some(RustStdVariant::None),
+        _ => None,
+    }
+}
+
+/// A batch-local source and factory; all resolution uses the caller's active operation.
+pub(crate) struct SelectedRustStdVariantProver<'a> {
+    analyzer: &'a dyn IAnalyzer,
+    factory: crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'a>,
+    source: RustSource,
+}
+
+impl<'a> SelectedRustStdVariantProver<'a> {
+    pub(crate) fn new(
+        analyzer: &'a dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+        operation: &mut dyn RustSelectedOperation<'_>,
+        cancellation: &CancellationToken,
+    ) -> Option<Self> {
+        let Some(factory) =
+            crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+                analyzer,
+                cancellation,
+            )
+        else {
+            unavailable_proof_input(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable,
+            );
+            return None;
+        };
+        let proof = RustTypeProof {
+            analyzer,
+            rust: factory.rust_analyzer(),
+            resolver: SelectedRustTypeProofResolver {
+                analyzer,
+                factory: &factory,
+                operation: RefCell::new(operation),
+                cancellation: Some(cancellation),
+            },
+            drop_inventory: None,
+        };
+        let rust_source = proof.source(file)?;
+        if rust_source.text() != source {
+            unavailable_proof_input(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch,
+            );
+            return None;
+        }
+        Some(Self {
+            analyzer,
+            factory,
+            source: rust_source,
+        })
+    }
+
+    pub(crate) fn variant_for_selected(
+        &self,
+        operation: &mut dyn RustSelectedOperation<'_>,
+        cancellation: &CancellationToken,
+        constructor: ByteRange<usize>,
+        outcome: &DefinitionLookupOutcome,
+    ) -> Option<RustStdVariant> {
+        let proof = RustTypeProof {
+            analyzer: self.analyzer,
+            rust: self.factory.rust_analyzer(),
+            resolver: SelectedRustTypeProofResolver {
+                analyzer: self.analyzer,
+                factory: &self.factory,
+                operation: RefCell::new(operation),
+                cancellation: Some(cancellation),
+            },
+            drop_inventory: None,
+        };
+        standard_variant_with_selected(&proof, &self.source, constructor, Some(outcome))
+    }
+}
+
+/// Proves standard Result and Option variants and declared return type heads
+/// in one file. Unresolved and shadowed identities stay open.
 ///
 /// One selected resolution operation answers every constructor of the file.
 /// The operation owns its derive-helper decisions, macro frontiers and typed
 /// root memo, so opening one operation per constructor repeated that setup at
 /// every site; on a 9,000-line file that cost hundreds of milliseconds per
 /// constructor (#8853).
-pub(crate) struct RustResultVariantProver<'a> {
+pub(crate) struct RustStdVariantProver<'a> {
     proof: RustTypeProof<'a>,
     source: RustSource,
 }
 
-impl<'a> RustResultVariantProver<'a> {
+impl<'a> RustStdVariantProver<'a> {
     /// `None` when no proof can run against `file`; a stale or unavailable
     /// source also stops the active proof attempt.
     pub(crate) fn new(
@@ -1969,7 +2546,7 @@ impl<'a> RustResultVariantProver<'a> {
         if rust_source.text() != source {
             // Within one snapshot the caller's text equals the prepared text, so a
             // mismatch means one side is stale: an operational state, not content.
-            unavailable_proof_input("source_mismatch");
+            unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch);
             return None;
         }
         Some(Self {
@@ -1978,23 +2555,69 @@ impl<'a> RustResultVariantProver<'a> {
         })
     }
 
-    /// The standard `Result` variant the constructor at `constructor` names.
-    pub(crate) fn variant(&self, constructor: ByteRange<usize>) -> Option<RustResultVariant> {
-        let rust_source = &self.source;
-        let node = rust_source
+    /// The standard variant the constructor at `constructor` names.
+    pub(crate) fn variant(&self, constructor: ByteRange<usize>) -> Option<RustStdVariant> {
+        standard_variant_with_selected(&self.proof, &self.source, constructor, None)
+    }
+
+    /// Classify a declared type head without expanding aliases.
+    pub(crate) fn return_type(&self, range: ByteRange<usize>) -> RustStdReturnType {
+        self.return_type_proof(range)
+            .unwrap_or(RustStdReturnType::Unknown)
+    }
+
+    fn return_type_proof(&self, range: ByteRange<usize>) -> Option<RustStdReturnType> {
+        let source = &self.source;
+        let mut node = source
             .tree()
             .root_node()
-            .named_descendant_for_byte_range(constructor.start, constructor.end)
-            .filter(|node| node.byte_range() == constructor)?;
-        let fact = self.proof.standard_constructor_fact(rust_source, node)?;
-        if fact.constructs != "Result" || fact.arity != 1 {
+            .named_descendant_for_byte_range(range.start, range.end)
+            .filter(|node| node.byte_range() == range)?;
+        if source.node_text(node) == Some("Self") {
+            let mut callable_seen = false;
+            let owner = std::iter::successors(node.parent(), |n| n.parent()).find(|n| {
+                if matches!(n.kind(), "function_item" | "function_signature_item") {
+                    if callable_seen {
+                        return true;
+                    }
+                    callable_seen = true;
+                }
+                matches!(n.kind(), "impl_item" | "trait_item")
+            })?;
+            if owner.kind() != "impl_item" {
+                return None;
+            }
+            node = owner.child_by_field_name("type")?;
+        }
+        self.classify_type_head(source, node)
+    }
+
+    fn classify_type_head(
+        &self,
+        source: &RustSource,
+        mut node: Node<'_>,
+    ) -> Option<RustStdReturnType> {
+        if node.kind() == "generic_type" {
+            node = node.child_by_field_name("type")?;
+        }
+        if !matches!(
+            node.kind(),
+            "identifier" | "type_identifier" | "scoped_identifier" | "scoped_type_identifier"
+        ) {
             return None;
         }
-        match fact.name {
-            "Ok" => Some(RustResultVariant::Ok),
-            "Err" => Some(RustResultVariant::Err),
-            _ => None,
+        if let Some(unit) = self.proof.workspace_definition(source, node) {
+            let target_source = self.proof.source(unit.source())?;
+            let declaration = self.proof.declaration(&target_source, &unit)?;
+            return matches!(declaration.kind(), "struct_item" | "enum_item")
+                .then_some(RustStdReturnType::NonAliasNominal);
         }
+        if standard_result_type_path(&self.proof, source, node).is_some() {
+            return Some(RustStdReturnType::StdResult);
+        }
+        self.proof
+            .standard_option_owner(source, node)
+            .then_some(RustStdReturnType::StdOption)
     }
 }
 
@@ -2005,23 +2628,39 @@ fn standard_result_prelude_name<R: RustTypeProofResolver>(
     namespace: &str,
     expected: &str,
 ) -> Option<String> {
-    let outcome = proof.resolve(source, node)?;
-    if prelude_item_of(&outcome, namespace).as_deref() == Some(expected) {
-        return Some(expected.to_owned());
-    }
+    let outcome = proof.resolve_definition_only(source, node)?;
+    standard_result_prelude_name_for_selected(proof, source, node, namespace, expected, &outcome)
+}
+
+fn standard_result_prelude_name_for_selected<R: RustTypeProofResolver>(
+    proof: &RustTypeProof<'_, R>,
+    source: &RustSource,
+    node: Node<'_>,
+    namespace: &str,
+    expected: &str,
+    outcome: &DefinitionLookupOutcome,
+) -> Option<String> {
     // A pattern constructor has a Pattern resolution site rather than the
     // ordinary value-reference site used by calls. The selected resolver
     // still proves the important negative facts at that site: no workspace
     // definition, lexical binding, or import claim. With the reviewed Result
     // constructor table, that boundary is the implicit core/std prelude.
-    (outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary
-        && source.node_text(node) == Some(expected)
-        && outcome.definitions.is_empty()
-        && outcome.lexical_definition.is_none()
-        && outcome
-            .diagnostics
-            .iter()
-            .all(|diagnostic| diagnostic.claim.is_none()))
+    let names_prelude_item = prelude_item_of(outcome, namespace).as_deref() == Some(expected)
+        || (outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary
+            && source.node_text(node) == Some(expected)
+            && outcome.definitions.is_empty()
+            && outcome.lexical_definition.is_none()
+            && outcome
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.claim.is_none()));
+    // Callers classify every nominal head, so the module-chain proof, which
+    // reads module routes and owner roots, runs only for a name that already
+    // claims the prelude item.
+    (names_prelude_item
+        && !proof.implicit_prelude_disabled_at(source, node)
+        && proof.prelude_module_chain_enabled(source)
+        && proof.prelude_name_is_unbound(source, node.start_byte(), expected, namespace))
     .then(|| expected.to_owned())
 }
 
@@ -2057,7 +2696,7 @@ impl<'a> RustTypeProof<'a, FactoryRustTypeProofResolver<'a>> {
         file: &ProjectFile,
         root: brokk_bifrost_rust::ownership::RustStandardRoot,
     ) -> (
-        Option<brokk_bifrost_rust::ownership::RustStandardRoot>,
+        Option<super::external_calls::SelectedStandardRootProof>,
         QueryReadReceipt,
     ) {
         QueryReadReceipt::capture_deferred(self.analyzer, || {
@@ -2068,7 +2707,7 @@ impl<'a> RustTypeProof<'a, FactoryRustTypeProofResolver<'a>> {
             let operation = self.resolver.operation().ok()?;
             super::external_calls::selected_standard_root(
                 self.analyzer,
-                &operation,
+                &*operation,
                 file,
                 root.name(),
                 self.resolver.cancellation.as_ref(),
@@ -2104,7 +2743,7 @@ impl<'a> RustTypeProof<'a, FactoryRustTypeProofResolver<'a>> {
             };
             let proof = selected_glob_name_absence(
                 self.analyzer,
-                &operation,
+                &*operation,
                 file,
                 declaration_start_byte,
                 segments,
@@ -2147,7 +2786,7 @@ impl<'a> RustTypeProof<'a, FactoryRustTypeProofResolver<'a>> {
             Some((rust, factory))
         })();
         let Some((rust, factory)) = initialized else {
-            unavailable_proof_input("analyzer_unavailable");
+            unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable);
             return None;
         };
         Some(Self {
@@ -2155,22 +2794,231 @@ impl<'a> RustTypeProof<'a, FactoryRustTypeProofResolver<'a>> {
             analyzer,
             rust,
             resolver: FactoryRustTypeProofResolver {
+                macro_proof_request: None,
                 analyzer,
                 definition_operation_factory: factory,
                 operation: RefCell::new(None),
-                budget: INTERACTIVE_TYPE_LOOKUP_BUDGET,
+                budget: native_proof_budget(),
                 cancellation,
             },
         })
     }
 }
 
+/// What the persisted signature of one callable declares as its return.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclaredReturn {
+    /// The never type as the whole return type, with no reference, pointer or
+    /// array wrapper.
+    Never,
+    /// A readable return that is not the bare never type: an implicit unit or
+    /// an explicit other type. Type aliases are not followed, so an alias of
+    /// `!` (which needs the unstable `never_type` feature) reads as an
+    /// ordinary type; the cut side never uses this, and the return side uses
+    /// it only together with a closed, plain declaration.
+    Other,
+    /// A missing, repeated or unreadable join.
+    Unknown,
+}
+
+/// What the persisted signature of every function of one file declares, in one
+/// pass: the callable row of a declaration links one return type occurrence,
+/// and that occurrence is the grammar's `never_type` with no wrapper, or it is
+/// not. Every join must be unique; a missing or repeated one is `Unknown`. The
+/// grammar kind is a tag the type collector stored, not a scan of source text.
+/// Each lookup afterwards is direct, so a file with many functions is read once,
+/// not once per function.
+fn declared_returns(facts: &RustHierarchySourceFacts) -> HashMap<&CodeUnit, DeclaredReturn> {
+    // A key with more than one entry is a repeated join, kept as `None`.
+    fn insert_unique<K: Eq + std::hash::Hash, V>(
+        map: &mut HashMap<K, Option<V>>,
+        key: K,
+        value: V,
+    ) {
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Some(value));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.insert(None);
+            }
+        }
+    }
+    let mut declarations: HashMap<&CodeUnit, Option<_>> = HashMap::new();
+    for (declaration, unit) in &facts.declaration_units {
+        insert_unique(&mut declarations, unit, *declaration);
+    }
+    let mut callables: HashMap<_, Option<_>> = HashMap::new();
+    for callable in &facts.items.callables {
+        insert_unique(&mut callables, callable.declaration, callable.return_type);
+    }
+    let mut types: HashMap<_, Option<_>> = HashMap::new();
+    for ty in &facts.types {
+        insert_unique(&mut types, ty.occurrence, ty);
+    }
+    declarations
+        .into_iter()
+        .map(|(unit, declaration)| {
+            let read = (|| {
+                let Some(declaration) = declaration else {
+                    return DeclaredReturn::Unknown;
+                };
+                let Some(Some(return_type)) = callables.get(&declaration) else {
+                    return DeclaredReturn::Unknown;
+                };
+                // No written return type is the unit type.
+                let Some(occurrence) = return_type else {
+                    return DeclaredReturn::Other;
+                };
+                let Some(Some(ty)) = types.get(occurrence) else {
+                    return DeclaredReturn::Unknown;
+                };
+                let never = ty.wrappers.is_empty()
+                    && matches!(
+                        &ty.shape,
+                        RustTypeSourceShape::Unsupported { syntax_kind, .. }
+                            if syntax_kind == "never_type"
+                    );
+                if never {
+                    DeclaredReturn::Never
+                } else {
+                    DeclaredReturn::Other
+                }
+            })();
+            (unit, read)
+        })
+        .collect()
+}
+
+/// Read what the persisted signature of one `target` declares, by scanning the
+/// file's facts for that target alone. A proof asks about a handful of resolved
+/// targets, so it allocates no file-sized map; the prefilter, which asks about
+/// every function of a file, uses [`declared_returns`]. Both apply the same
+/// rule: a missing or repeated join is `Unknown`.
+fn declared_return(facts: &RustHierarchySourceFacts, target: &CodeUnit) -> DeclaredReturn {
+    fn unique<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+        let item = items.next()?;
+        items.next().is_none().then_some(item)
+    }
+    let Some(declaration) = unique(
+        facts
+            .declaration_units
+            .iter()
+            .filter(|(_, unit)| unit == target)
+            .map(|(declaration, _)| *declaration),
+    ) else {
+        return DeclaredReturn::Unknown;
+    };
+    let Some(callable) = unique(
+        facts
+            .items
+            .callables
+            .iter()
+            .filter(|callable| callable.declaration == declaration),
+    ) else {
+        return DeclaredReturn::Unknown;
+    };
+    // No written return type is the unit type.
+    let Some(occurrence) = callable.return_type else {
+        return DeclaredReturn::Other;
+    };
+    let Some(ty) = unique(facts.types.iter().filter(|ty| ty.occurrence == occurrence)) else {
+        return DeclaredReturn::Unknown;
+    };
+    let never = ty.wrappers.is_empty()
+        && matches!(
+            &ty.shape,
+            RustTypeSourceShape::Unsupported { syntax_kind, .. } if syntax_kind == "never_type"
+        );
+    if never {
+        DeclaredReturn::Never
+    } else {
+        DeclaredReturn::Other
+    }
+}
+
 impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
+    /// A bare Option needs the prelude proof. Other paths need an independent
+    /// modeled nominal identity and must not reuse a rejected prelude claim.
+    fn standard_option_owner(&self, source: &RustSource, ty: Node<'_>) -> bool {
+        let head = match ty.kind() {
+            "generic_type" | "generic_type_with_turbofish" => {
+                match ty.child_by_field_name("type") {
+                    Some(head) => head,
+                    None => return false,
+                }
+            }
+            _ => ty,
+        };
+        let bare_option = matches!(head.kind(), "identifier" | "type_identifier")
+            && source.node_text(head).is_some_and(|name| {
+                brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(name)
+                    == "Option"
+            });
+        if bare_option
+            && standard_result_prelude_name(self, source, head, "type", "Option").is_some()
+        {
+            return true;
+        }
+        let Some(outcome) = self.resolve(source, head) else {
+            return false;
+        };
+        if bare_option {
+            // A prelude-only reason cannot resurrect a rejected prelude proof.
+            // A selected definition or import boundary supplies independent
+            // evidence, which the modeled owner must still resolve uniquely.
+            let independent = !outcome.definitions.is_empty()
+                || !outcome.modeled_definitions.is_empty()
+                || outcome
+                    .lexical_definition
+                    .as_ref()
+                    .is_some_and(|definition| {
+                        definition.kind
+                            == brokk_bifrost_core::analyzer::model::DeclarationKind::ImportAlias
+                    })
+                || outcome
+                    .diagnostics
+                    .iter()
+                    .filter_map(|diagnostic| diagnostic.claim.as_ref())
+                    .any(|claim| {
+                        matches!(
+                            claim.kind,
+                            UnindexedClaimKind::ExternalBoundary
+                                | UnindexedClaimKind::ResolvedExternal
+                        )
+                    });
+            if !independent {
+                return false;
+            }
+            return matches!(self.declared_receiver_owner(source, ty),
+                Some(RustReceiverOwner::Path(ref owner)) if matches!(owner.as_str(), "core.option.Option" | "std.option.Option"));
+        }
+        if prelude_item_of(&outcome, "type").is_some() {
+            return false;
+        }
+        matches!(self.nominal_type_owner(source, ty),
+            Some((ref owner, _)) if matches!(owner.as_str(), "core.option.Option" | "std.option.Option"))
+    }
+
     /// One structured constructor proof shared by patterns and selected payloads.
     fn standard_constructor_fact(
         &self,
         source: &RustSource,
         node: Node<'_>,
+    ) -> Option<&'static brokk_bifrost_rust::prelude::RustStdConstructorFact> {
+        if matches!(node.kind(), "identifier" | "type_identifier") {
+            rust_std_constructor_fact(source.node_text(node)?)?;
+            let outcome = self.resolve_definition_only(source, node)?;
+            return self.standard_constructor_fact_for_selected(source, node, Some(&outcome));
+        }
+        self.standard_constructor_fact_for_selected(source, node, None)
+    }
+
+    fn standard_constructor_fact_for_selected(
+        &self,
+        source: &RustSource,
+        node: Node<'_>,
+        outcome: Option<&DefinitionLookupOutcome>,
     ) -> Option<&'static brokk_bifrost_rust::prelude::RustStdConstructorFact> {
         let name_node = match node.kind() {
             "identifier" | "type_identifier" => node,
@@ -2180,19 +3028,16 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let fact = rust_std_constructor_fact(source.node_text(name_node)?)?;
         match node.kind() {
             "identifier" | "type_identifier" => {
-                standard_result_prelude_name(self, source, node, "value", fact.name)?;
+                standard_result_prelude_name_for_selected(
+                    self, source, node, "value", fact.name, outcome?,
+                )?;
             }
             _ => {
                 let owner = node.child_by_field_name("path")?;
                 if fact.constructs == "Result" {
                     standard_result_type_path(self, source, owner)?;
                 } else {
-                    let RustReceiverOwner::Path(owner) =
-                        self.declared_receiver_owner(source, owner)?
-                    else {
-                        return None;
-                    };
-                    if !matches!(owner.as_str(), "core.option.Option" | "std.option.Option") {
+                    if !self.standard_option_owner(source, owner) {
                         return None;
                     }
                 }
@@ -2205,7 +3050,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         completed_proof(self.analyzer, self.resolver.cancellation(), proof)
     }
 
-    fn source(&self, file: &ProjectFile) -> Option<RustSource> {
+    pub(crate) fn source(&self, file: &ProjectFile) -> Option<RustSource> {
         let source =
             match brokk_bifrost_analysis::analyzer::usages::rust_source::request_rust_source(
                 self.analyzer,
@@ -2220,13 +3065,15 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                         ),
                     );
                     operational_proof_stop(
-                        "source_unavailable",
-                        DerivationExecutionCause::Provider,
-                    );
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceUnavailable));
                     return None;
                 }
                 Err(brokk_bifrost_analysis::analyzer::usages::rust_source::SourceCancelled) => {
-                    operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                    operational_proof_stop(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                            "cancelled",
+                        ),
+                    );
                     return None;
                 }
             };
@@ -2238,6 +3085,8 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             prepared,
             _source_owner: source,
             receiver_facts: std::cell::OnceCell::new(),
+            prelude_module_chain: RefCell::new(None),
+            root_prelude_enabled: std::cell::OnceCell::new(),
             expression_classes: RefCell::new(HashMap::new()),
             modeled_call_shapes: RefCell::new(HashMap::new()),
             external_calls: RefCell::new(HashMap::new()),
@@ -2256,6 +3105,25 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
 
     /// The resolver's complete answer for the name `node` spells.
     fn resolve(&self, source: &RustSource, node: Node<'_>) -> Option<DefinitionLookupOutcome> {
+        self.resolve_with(source, node, |resolver, query| resolver.resolve(query))
+    }
+
+    fn resolve_definition_only(
+        &self,
+        source: &RustSource,
+        node: Node<'_>,
+    ) -> Option<DefinitionLookupOutcome> {
+        self.resolve_with(source, node, |resolver, query| {
+            resolver.resolve_definition_only(query)
+        })
+    }
+
+    fn resolve_with(
+        &self,
+        source: &RustSource,
+        node: Node<'_>,
+        resolve: impl FnOnce(&R, BoundedReceiverQuery<'_>) -> BoundedResolution<DefinitionLookupOutcome>,
+    ) -> Option<DefinitionLookupOutcome> {
         // The resolver records a scoped path's reference at its last segment.
         let node = match node.kind() {
             "scoped_identifier" | "scoped_type_identifier" => node.child_by_field_name("name")?,
@@ -2278,10 +3146,13 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             budget: self.resolver.budget(),
             cancellation: None,
         };
-        let resolution = self.resolver.resolve(BoundedReceiverQuery {
-            cancellation: self.resolver.cancellation(),
-            ..query
-        });
+        let resolution = resolve(
+            &self.resolver,
+            BoundedReceiverQuery {
+                cancellation: self.resolver.cancellation(),
+                ..query
+            },
+        );
         observe_proof_resolution(&resolution);
         match resolution {
             BoundedResolution::Complete { value, .. } => Some(value),
@@ -2328,6 +3199,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             source.text(),
             reference_byte,
             name,
+            namespace,
             |import| {
                 glob_namespace.is_some_and(|namespace| {
                     self.resolver
@@ -2366,6 +3238,64 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         (node.byte_range() == (range.start_byte..range.end_byte)).then_some(node)
     }
 
+    /// What the declaration of `target` proves about an ordinary call of it.
+    /// Only a plain function or inherent method is judged (a trait item or a
+    /// trait impl member has open runtime targets, so it is `Unknown`, even
+    /// when it declares `-> !`). Such a declaration `Diverges` when it is
+    /// declared `-> !` and is not `async`, and `Returns` only when it is an
+    /// `async fn`, whose call builds a future. Any other signature is
+    /// `Unknown`: a declared return type does not show that the body returns. The signature is read from persisted facts; the declaration
+    /// syntax is parsed only to tell `async` from sync after the signature
+    /// already says `!`.
+    fn function_return(&self, target: &CodeUnit) -> RustCallReturn {
+        if !target.is_function() || target.source().declaration_language() != Language::Rust {
+            return RustCallReturn::Unknown;
+        }
+        let closed = matches!(
+            self.analyzer.signature_metadata(target).as_slice(),
+            [metadata] if metadata.dispatch_extensibility()
+                == Some(brokk_bifrost_core::analyzer::model::DispatchExtensibility::Closed)
+        );
+        if !closed {
+            return RustCallReturn::Unknown;
+        }
+        let facts = match self
+            .rust
+            .recorded_rust_hierarchy_source_facts(target.source(), &|| !self.proof_cancelled())
+        {
+            Ok(facts) => facts,
+            Err(error) => {
+                record_never_return_facts_stop(error);
+                return RustCallReturn::Unknown;
+            }
+        };
+        let declared = declared_return(&facts, target);
+        if declared == DeclaredReturn::Unknown {
+            return RustCallReturn::Unknown;
+        }
+        // `async` first: a call of an `async fn` builds a future and returns,
+        // whatever its output type says (`async fn f() -> !` included).
+        let Some(source) = self.source(target.source()) else {
+            return RustCallReturn::Unknown;
+        };
+        match self.declaration(&source, target) {
+            Some(item) if item.kind() == "function_item" => {
+                if super::semantic::function_is_async(item) {
+                    RustCallReturn::Returns
+                } else if declared == DeclaredReturn::Never {
+                    RustCallReturn::Diverges
+                } else {
+                    // An ordinary signature does not prove a normal
+                    // continuation (`fn spin() { loop {} }`, `fn f() -> u32 {
+                    // loop {} }`): it only fails to prove divergence, so it must
+                    // not read as returning.
+                    RustCallReturn::Unknown
+                }
+            }
+            _ => RustCallReturn::Unknown,
+        }
+    }
+
     /// Return the trait method whose signature governs an implementation
     /// member, when the hierarchy index proves that relationship. Trait
     /// attributes are not inherited by the implementation AST, so native
@@ -2382,13 +3312,10 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         )
         .map_err(|error| {
             use brokk_bifrost_rust::graph_support::RustCargoRouteError;
-            cargo_route_proof_stop(
-                match error {
-                    RustCargoRouteError::Cancelled => "Cancelled",
-                    RustCargoRouteError::Unavailable => "Unavailable",
-                },
-                &error,
-            );
+            match error {
+                RustCargoRouteError::Cancelled => operational_proof_stop(brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("Cancelled")),
+                RustCargoRouteError::Unavailable => unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::UnavailableCapital),
+            };
             "native_trait_signature_unknown"
         })?;
         let Some(trait_owner) = trait_owner else {
@@ -2826,6 +3753,15 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             return None;
         }
         let active = self.analyzer.active_semantic_models()?;
+        // Missing review fields in a withdrawn view are Unknown, never a
+        // clean bill of health for the intrinsic standard-owned drop model.
+        if active.shards.iter().any(|shard| {
+            shard.manifest.semantic_sha256 == symbol.provenance.pack_digest
+                && shard.stdlib_release_inventory_incomplete()
+        }) {
+            incomplete_proof("approximate_std_drop_authority_withdrawn");
+            return None;
+        }
         let declaration =
             brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
                 &active, symbol,
@@ -2888,11 +3824,17 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 // a symbol-backed lookup must have a published overlay.
                 already_verified.is_none().then_some(())
             }
-            read @ SemanticModelOverlayRead::Pending(_) => {
+            read @ (SemanticModelOverlayRead::Pending(_)
+            | SemanticModelOverlayRead::Unavailable(_)) => {
                 let _ = read.published();
                 None
             }
             SemanticModelOverlayRead::Published(overlay) => {
+                if overlay.stdlib_absence_authority_withdrawn() {
+                    incomplete_proof("approximate_std_drop_authority_withdrawn");
+                    return None;
+                }
+
                 let mut checked: Vec<(String, String)> = already_verified
                     .map(|(id, digest)| vec![(id.to_owned(), digest.to_owned())])
                     .unwrap_or_default();
@@ -3133,7 +4075,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         expression: Node<'_>,
         depth: usize,
     ) -> RustValueClass {
-        let key = (expression.id(), depth);
+        let key = RustProofMemoKey::current(expression.id(), depth);
         if let Some((class, receipt)) = source
             .expression_classes
             .borrow()
@@ -3141,8 +4083,10 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             .filter(|_| source.owns_node(expression))
         {
             receipt.replay(self.analyzer);
+            brokk_bifrost_core::profile_count!("rust_proof_memo.expression_class.hit", 1);
             return *class;
         }
+        brokk_bifrost_core::profile_count!("rust_proof_memo.expression_class.miss", 1);
         #[cfg(test)]
         {
             let evaluations = source.expression_class_evaluations.get() + 1;
@@ -3281,15 +4225,28 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         call: Node<'_>,
         name: Node<'_>,
     ) -> Option<Arc<ImportedExternalCallee>> {
-        let key = (call.id(), name.id());
-        if let Some((cached, receipt)) = source
-            .external_calls
-            .borrow()
-            .get(&key)
-            .filter(|_| source.owns_node(call))
+        let key = RustProofMemoKey::current(call.id(), name.id());
+        // This runs under the caller's attempt, not a fresh one, and the
+        // resolver returns early when that attempt already holds a stop. Its
+        // answer then depends on a stop no receipt records, so neither replay
+        // a clean answer into the stopped attempt nor store the stopped one:
+        // either would make the answer depend on ask order (#15461).
+        let enclosing_stopped = enclosing_proof_stopped();
+        if !enclosing_stopped
+            && let Some((cached, receipt)) = source
+                .external_calls
+                .borrow()
+                .get(&key)
+                .filter(|_| source.owns_node(call))
         {
             receipt.replay(self.analyzer);
+            brokk_bifrost_core::profile_count!("rust_proof_memo.external_call.hit", 1);
             return cached.clone();
+        }
+        if enclosing_stopped {
+            brokk_bifrost_core::profile_count!("rust_proof_memo.external_call.bypass", 1);
+        } else {
+            brokk_bifrost_core::profile_count!("rust_proof_memo.external_call.miss", 1);
         }
         #[cfg(test)]
         {
@@ -3316,7 +4273,8 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 )
                 .map(Arc::new)
         });
-        if source.owns_node(call)
+        if !enclosing_stopped
+            && source.owns_node(call)
             && !self
                 .resolver
                 .cancellation()
@@ -3334,13 +4292,43 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         value
     }
 
+    /// The call's external identity, shared through `resolved_external` with
+    /// the modeled call shape the same classification asks next. The shape
+    /// memoizes in a fresh attempt, so a value computed while this attempt
+    /// already held a stop must not travel there: it would be stored as the
+    /// shape's clean answer (#15461).
+    fn slotted_external_call(
+        &self,
+        source: &RustSource,
+        call: Node<'_>,
+        name: Node<'_>,
+        resolved_external: &mut Option<PrecomputedExternalCall>,
+    ) -> Option<Arc<ImportedExternalCallee>> {
+        let key = RustProofMemoKey::current(call.id(), name.id());
+        if let Some((_, cached, receipt)) = resolved_external
+            .as_ref()
+            .filter(|(stored, _, _)| *stored == key && !enclosing_proof_stopped())
+        {
+            receipt.replay(self.analyzer);
+            return cached.clone();
+        }
+        let stopped = enclosing_proof_stopped();
+        let (computed, receipt) = QueryReadReceipt::capture(self.analyzer, || {
+            self.cached_external_call(source, call, name)
+        });
+        if !stopped {
+            *resolved_external = Some((key, computed.clone(), receipt));
+        }
+        computed
+    }
+
     fn std_self_constructor_class(
         &self,
         source: &RustSource,
         call: Node<'_>,
         function: Node<'_>,
         depth: usize,
-        resolved_external: &mut Option<(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+        resolved_external: &mut Option<PrecomputedExternalCall>,
     ) -> Option<RustValueClass> {
         if function.kind() != "scoped_identifier" {
             return None;
@@ -3372,16 +4360,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         // survives next to an explicit unindexed `use other::String`, which
         // shadows the prelude, so the prelude route runs only when no
         // external identity claims the call.
-        let external = if let Some((cached, receipt)) = resolved_external.as_ref() {
-            receipt.replay(self.analyzer);
-            cached.clone()
-        } else {
-            let (computed, receipt) = QueryReadReceipt::capture(self.analyzer, || {
-                self.cached_external_call(source, call, name)
-            });
-            *resolved_external = Some((computed.clone(), receipt));
-            computed
-        };
+        let external = self.slotted_external_call(source, call, name, resolved_external);
         let identity = external
             .as_deref()
             .and_then(|callee| callee.external_callee_identity.as_ref());
@@ -3468,25 +4447,153 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
     /// standard prelude traits at `site`. Anything the attribute reader
     /// cannot evaluate counts as disabled.
     fn implicit_prelude_disabled_at(&self, source: &RustSource, site: Node<'_>) -> bool {
-        let mentions = |attribute: Node<'_>| {
-            source.node_text(attribute).is_some_and(|text| {
-                text.contains("no_implicit_prelude") || text.contains("no_core")
-            })
-        };
-        if !brokk_bifrost_rust::syntax::rust_implicit_prelude_contains_type(
-            source.tree().root_node(),
-            source.text(),
-            "Option",
-        ) {
+        if !*source.root_prelude_enabled.get_or_init(|| {
+            brokk_bifrost_rust::syntax::rust_implicit_prelude_contains_type(
+                source.tree().root_node(),
+                source.text(),
+                "Option",
+            )
+        }) {
             return true;
         }
         std::iter::successors(site.parent(), |node| node.parent()).any(|scope| match scope.kind() {
-            "mod_item" => outer_attributes(scope).any(mentions),
-            "declaration_list" => named_children(scope)
-                .into_iter()
-                .any(|child| child.kind() == "inner_attribute_item" && mentions(child)),
+            "mod_item" => outer_attributes(scope).any(|attribute| {
+                brokk_bifrost_rust::syntax::rust_attribute_may_disable_implicit_prelude(
+                    attribute,
+                    source.text(),
+                )
+            }),
+            "declaration_list" => named_children(scope).into_iter().any(|child| {
+                child.kind() == "inner_attribute_item"
+                    && brokk_bifrost_rust::syntax::rust_attribute_may_disable_implicit_prelude(
+                        child,
+                        source.text(),
+                    )
+            }),
             _ => false,
         })
+    }
+
+    /// Prove that every selected out-of-line placement reaches a crate root
+    /// through declarations that keep the implicit prelude. Memoize its read
+    /// receipt along with the answer because all constructors in a file share it.
+    fn prelude_module_chain_enabled(&self, source: &RustSource) -> bool {
+        if let Some((answer, receipt)) = source.prelude_module_chain.borrow().as_ref() {
+            receipt.replay(self.analyzer);
+            return *answer;
+        }
+        let (answer, receipt) = QueryReadReceipt::capture(self.analyzer, || {
+            self.prelude_module_chain_proof(source).unwrap_or(false)
+        });
+        if receipt.reusable_closed_component() {
+            *source.prelude_module_chain.borrow_mut() = Some((answer, receipt));
+        }
+        answer
+    }
+
+    fn prelude_module_chain_proof(&self, source: &RustSource) -> Option<bool> {
+        let read_routes = |file: &ProjectFile| {
+            let _frame = self.resolver.route_read_frame().ok()?;
+            let progress = || !self.proof_cancelled();
+            let routes = self.rust.file_routes(file, Some(&progress)).ok()?;
+            routes.is_complete().then_some(routes)
+        };
+        // Ownership coverage comes from the shared owner walk, which refuses
+        // an unavailable possible parent or an incomplete route. The certified
+        // walk answers from strict Main membership with reads a retained
+        // caller can reuse, so a file it closes keeps the enclosing memo. It
+        // also refuses what the general walk can answer: changed selected
+        // content (an overlay that keeps the topology) and possible parents
+        // that exist only as detached files. Its attempt is therefore isolated
+        // in a deferred capture; only a closed answer is replayed into this
+        // proof, and a refusal is discarded before the general walk runs, so
+        // the answer never depends on which walk was tried.
+        let roots = {
+            let _frame = self.resolver.route_read_frame().ok()?;
+            let scope = AnalyzerQueryScope::new(self.analyzer);
+            let progress = || !self.proof_cancelled();
+            let owners_of = |certified: bool| {
+                let proof = brokk_bifrost_rust::owner_proof::RustOwnerProof::new_while(
+                    self.rust,
+                    scope.token(),
+                    &progress,
+                    certified,
+                )
+                .ok()?;
+                let owners = proof.owner_roots_of(&source.file).ok()?;
+                (owners.is_closed() && !owners.is_empty()).then(|| owners.to_vec())
+            };
+            let (certified, receipt) = QueryReadReceipt::capture_deferred(self.analyzer, || {
+                let _attempt = AnalyzerQueryScope::capturing_proof_completion(self.analyzer);
+                owners_of(true)
+            });
+            match certified {
+                Some(roots) => {
+                    receipt.replay(self.analyzer);
+                    roots
+                }
+                None => owners_of(false)?,
+            }
+        };
+        let mut reached_roots = HashSet::new();
+        let mut states = HashMap::new();
+        let mut stack = vec![(source.file.clone(), false)];
+        while let Some((file, exit)) = stack.pop() {
+            if self.proof_cancelled() {
+                return None;
+            }
+            if exit {
+                states.insert(file, true);
+                continue;
+            }
+            match states.get(&file) {
+                Some(true) => continue,
+                Some(false) => return None,
+                None => {
+                    states.insert(file.clone(), false);
+                }
+            }
+            let routes = read_routes(&file)?;
+            let declarations = routes.module_declarations_targeting(&file);
+            if !declarations.complete {
+                return None;
+            }
+            let is_root = roots.contains(&file);
+            if is_root {
+                reached_roots.insert(file.clone());
+            }
+            if declarations.declarations.is_empty() {
+                if !is_root {
+                    return None;
+                }
+                states.insert(file, true);
+                continue;
+            }
+            stack.push((file, true));
+            for declaration in declarations.declarations {
+                if declaration.declared_modules.is_empty() {
+                    return None;
+                }
+                let parent_source = self.source(&declaration.declaring_file)?;
+                for declared in &declaration.declared_modules {
+                    let start = declared.declaration_start_byte;
+                    let descendant = parent_source
+                        .tree()
+                        .root_node()
+                        .named_descendant_for_byte_range(start, start.checked_add(1)?)?;
+                    let module = std::iter::successors(Some(descendant), |node| node.parent())
+                        .find(|node| node.kind() == "mod_item" && node.start_byte() == start)?;
+                    let name = module.child_by_field_name("name")?;
+                    if module.child_by_field_name("body").is_some()
+                        || self.implicit_prelude_disabled_at(&parent_source, name)
+                    {
+                        return Some(false);
+                    }
+                }
+                stack.push((declaration.declaring_file, false));
+            }
+        }
+        Some(roots.iter().all(|root| reached_roots.contains(root)))
     }
 
     /// The class of a closure value, which is the class of its environment.
@@ -3526,7 +4633,11 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 .cancellation()
                 .is_some_and(CancellationToken::is_cancelled)
             {
-                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "cancelled",
+                    ),
+                );
                 return Err(());
             }
             Ok(())
@@ -3733,7 +4844,11 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                     .cancellation()
                     .is_some_and(CancellationToken::is_cancelled)
                 {
-                    operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                    operational_proof_stop(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                            "cancelled",
+                        ),
+                    );
                     return Err(());
                 }
                 Ok(())
@@ -3846,11 +4961,10 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 });
         }
         if let Some(fact) = self.standard_constructor_fact(source, function) {
-            let arguments = named_children(
-                call.child_by_field_name("arguments")
-                    .expect("call arguments"),
-            );
-            if arguments.len() != fact.arity {
+            call.child_by_field_name("arguments")
+                .expect("call arguments");
+            let arguments = call_arguments(call);
+            if fact.arity == 0 || arguments.len() != fact.arity {
                 return RustValueClass::Unknown;
             }
             return if arguments.iter().all(|argument| {
@@ -3862,8 +4976,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 RustValueClass::Unknown
             };
         }
-        let mut resolved_external: Option<(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)> =
-            None;
+        let mut resolved_external: Option<PrecomputedExternalCall> = None;
         if let Some(class) =
             self.std_self_constructor_class(source, call, function, depth, &mut resolved_external)
         {
@@ -3976,9 +5089,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             }
             // The boolean sub-proof also returns false on operational stops.
             operational_proof_stop(
-                "async_capture_cleanup_unknown",
-                DerivationExecutionCause::Provider,
-            );
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AsyncCaptureCleanupUnknown));
             return RustValueClass::Unknown;
         }
         match callee.child_by_field_name("return_type") {
@@ -4234,7 +5345,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         &self,
         source: &RustSource,
         call: Node<'_>,
-        resolved_external: &mut Option<(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+        resolved_external: &mut Option<PrecomputedExternalCall>,
     ) -> bool {
         let Some(function) = call
             .child_by_field_name("function")
@@ -4254,16 +5365,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let Some(name) = function.child_by_field_name("name") else {
             return false;
         };
-        let external = if let Some((cached, receipt)) = resolved_external.as_ref() {
-            receipt.replay(self.analyzer);
-            cached.clone()
-        } else {
-            let (computed, receipt) = QueryReadReceipt::capture(self.analyzer, || {
-                self.cached_external_call(source, call, name)
-            });
-            *resolved_external = Some((computed.clone(), receipt));
-            computed
-        };
+        let external = self.slotted_external_call(source, call, name, resolved_external);
         let Some(identity) = external
             .as_deref()
             .and_then(|callee| callee.external_callee_identity.as_ref())
@@ -4318,9 +5420,9 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         source: &RustSource,
         call: Node<'_>,
         depth: usize,
-        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+        precomputed_external: Option<&PrecomputedExternalCall>,
     ) -> Option<RustModeledCallShape> {
-        let key = (call.id(), depth);
+        let key = RustProofMemoKey::current(call.id(), depth);
         if let Some((shape, receipt)) = source
             .modeled_call_shapes
             .borrow()
@@ -4328,8 +5430,10 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             .filter(|_| source.owns_node(call))
         {
             receipt.replay(self.analyzer);
+            brokk_bifrost_core::profile_count!("rust_proof_memo.modeled_call_shape.hit", 1);
             return shape.clone();
         }
+        brokk_bifrost_core::profile_count!("rust_proof_memo.modeled_call_shape.miss", 1);
         #[cfg(test)]
         {
             let evaluations = source.modeled_call_shape_evaluations.get() + 1;
@@ -4366,7 +5470,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         source: &RustSource,
         call: Node<'_>,
         depth: usize,
-        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+        precomputed_external: Option<&PrecomputedExternalCall>,
     ) -> Option<RustModeledCallShape> {
         if depth == 0 {
             incomplete_proof("depth_limit");
@@ -4377,85 +5481,94 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let _depth_guard = ModeledReceiverDepthGuard::enter(next_depth);
         let function = call_function_target(call.child_by_field_name("function")?);
         let arity = named_children(call.child_by_field_name("arguments")?).len();
-        let (owner, member, has_receiver, arity, receiver_steps, descriptor) = match function.kind()
-        {
-            "field_expression" => {
-                let (receiver, name) = rust_method_call_parts(function)?;
-                let owner = self.receiver_owner_bounded(source, receiver, depth - 1)?;
-                let member = source.node_text(name)?;
-                let overlay = self.analyzer.semantic_model_overlay_read().published()?;
-                let active = self.analyzer.active_semantic_models()?;
-                let mut applicability = super::trait_applicability::ModelApplicability::new(
-                    self.analyzer,
-                    self.rust,
-                    &overlay,
-                    &active,
-                    &self.resolver,
-                );
-                let declared_application = source
-                    .receiver_facts()
-                    .declared_receiver_type(source.text(), source.tree(), receiver)
-                    .and_then(|ty| self.lower_modeled_type_bounded(&mut applicability, source, ty));
-                if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop()
-                    .is_some()
-                {
-                    return None;
+        let (owner, member, has_receiver, arity, receiver_steps, descriptor, trait_item_fallback) =
+            match function.kind() {
+                "field_expression" => {
+                    let (receiver, name) = rust_method_call_parts(function)?;
+                    let owner = self.receiver_owner_bounded(source, receiver, depth - 1)?;
+                    let member = source.node_text(name)?;
+                    let overlay = self.analyzer.semantic_model_overlay_read().published()?;
+                    let active = self.analyzer.active_semantic_models()?;
+                    let mut applicability = super::trait_applicability::ModelApplicability::new(
+                        self.analyzer,
+                        self.rust,
+                        &overlay,
+                        &active,
+                        &self.resolver,
+                    );
+                    let declared_application = source
+                        .receiver_facts()
+                        .declared_receiver_type(source.text(), source.tree(), receiver)
+                        .and_then(|ty| {
+                            self.lower_modeled_type_bounded(&mut applicability, source, ty)
+                        });
+                    if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop()
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    let application = declared_application.or_else(|| {
+                        self.modeled_receiver_type_bounded(source, receiver, depth - 1)
+                    });
+                    if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop()
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    let application = application.or_else(|| {
+                        overlay
+                            .symbols_named_in_family(
+                                &owner.key(),
+                                "rust",
+                                SemanticModelNamespace::TypeOrModule,
+                            )
+                            .unique()
+                            .as_ref()
+                            .map(|owner| applicability.abstract_receiver(owner))
+                    })?;
+                    let site = ResolvedReferenceSite {
+                        path: member.to_owned(),
+                        text: member.to_owned(),
+                        range: node_range(name),
+                        focus_start_byte: name.start_byte(),
+                        focus_end_byte: name.end_byte(),
+                    };
+                    let owner = self.resolver.select_member(
+                        self.analyzer,
+                        &source.file,
+                        source.text(),
+                        &site,
+                        &owner.key(),
+                        true,
+                        u32::try_from(arity).ok()?,
+                        Some(&application),
+                    )?;
+                    let trait_item_fallback = owner.is_trait_item_fallback();
+                    (
+                        owner.owner,
+                        member.to_owned(),
+                        true,
+                        arity,
+                        owner.receiver_steps,
+                        owner.external_member_identity,
+                        trait_item_fallback,
+                    )
                 }
-                let application = declared_application
-                    .or_else(|| self.modeled_receiver_type_bounded(source, receiver, depth - 1));
-                if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop()
-                    .is_some()
-                {
-                    return None;
-                }
-                let application = application.or_else(|| {
-                    overlay
-                        .symbols_named_in_family(
-                            &owner.key(),
-                            "rust",
-                            SemanticModelNamespace::TypeOrModule,
-                        )
-                        .unique()
-                        .as_ref()
-                        .map(|owner| applicability.abstract_receiver(owner))
-                })?;
-                let site = ResolvedReferenceSite {
-                    path: member.to_owned(),
-                    text: member.to_owned(),
-                    range: node_range(name),
-                    focus_start_byte: name.start_byte(),
-                    focus_end_byte: name.end_byte(),
-                };
-                let owner = self.resolver.select_member(
-                    self.analyzer,
-                    &source.file,
-                    source.text(),
-                    &site,
-                    &owner.key(),
-                    true,
-                    u32::try_from(arity).ok()?,
-                    Some(&application),
-                )?;
-                (
-                    owner.owner,
-                    member.to_owned(),
-                    true,
-                    arity,
-                    owner.receiver_steps,
-                    owner.external_member_identity,
-                )
-            }
-            "identifier" | "scoped_identifier" => {
-                let name = function.child_by_field_name("name").unwrap_or(function);
-                let selected = if let Some((cached, receipt)) = precomputed_external {
-                    receipt.replay(self.analyzer);
-                    cached.clone()?
-                } else {
-                    self.cached_external_call(source, call, name)?
-                };
-                let identity = selected.external_callee_identity.as_ref()?;
-                let (has_receiver, arity, receiver_steps, descriptor) =
-                    if let Some(proof) = selected.exact_external_call.as_ref() {
+                "identifier" | "scoped_identifier" => {
+                    let name = function.child_by_field_name("name").unwrap_or(function);
+                    let key = RustProofMemoKey::current(call.id(), name.id());
+                    let selected = if let Some((_, cached, receipt)) = precomputed_external
+                        .filter(|(stored, _, _)| *stored == key && !enclosing_proof_stopped())
+                    {
+                        receipt.replay(self.analyzer);
+                        cached.clone()?
+                    } else {
+                        self.cached_external_call(source, call, name)?
+                    };
+                    let identity = selected.external_callee_identity.as_ref()?;
+                    let (has_receiver, arity, receiver_steps, descriptor) = if let Some(proof) =
+                        selected.exact_external_call.as_ref()
+                    {
                         (
                             matches!(proof.call_application, CallApplicationKind::BoundReceiver),
                             usize::try_from(proof.parameter_count).ok()?,
@@ -4465,17 +5578,18 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                     } else {
                         (false, arity, 0, None)
                     };
-                (
-                    identity.owner_fqn().to_owned(),
-                    identity.member().to_owned(),
-                    has_receiver,
-                    arity,
-                    receiver_steps,
-                    descriptor,
-                )
-            }
-            _ => return None,
-        };
+                    (
+                        identity.owner_fqn().to_owned(),
+                        identity.member().to_owned(),
+                        has_receiver,
+                        arity,
+                        receiver_steps,
+                        descriptor,
+                        false,
+                    )
+                }
+                _ => return None,
+            };
         Some(RustModeledCallShape {
             owner,
             member,
@@ -4483,6 +5597,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             arity,
             receiver_steps,
             selected_external_descriptor: descriptor,
+            trait_item_fallback,
         })
     }
 
@@ -4530,6 +5645,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             has_receiver,
             arity,
             receiver_steps,
+            trait_item_fallback,
             ..
         } = self.modeled_call_shape(source, call, depth)?;
         if member != "clone" || !has_receiver || arity != 0 {
@@ -4546,6 +5662,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             CloneSelection::Trait {
                 clone_trait,
                 receiver_steps,
+                trait_item_fallback,
             }
         } else {
             CloneSelection::Other {
@@ -4594,8 +5711,8 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             RustProofAttempt::Complete(None) => {
                 RustCloneVerdict::Incomplete(RustCloneIncomplete::ReceiverUnresolved)
             }
-            RustProofAttempt::Incomplete { reason, cause, .. } => {
-                RustCloneVerdict::Incomplete(RustCloneIncomplete::ProofStopped { reason, cause })
+            RustProofAttempt::Incomplete { stop, .. } => {
+                RustCloneVerdict::Incomplete(RustCloneIncomplete::ProofStopped { stop })
             }
         }
     }
@@ -4610,7 +5727,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let source = self.source(file)?;
         if source.text() != exact_source {
             // The range belongs to other bytes; it would name another call.
-            unavailable_proof_input("source_mismatch");
+            unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch);
             return None;
         }
         let call = source
@@ -4661,8 +5778,15 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             CloneSelection::Trait {
                 clone_trait,
                 receiver_steps,
+                trait_item_fallback,
             } => {
                 let result = self.modeled_call_return_type(&source, call, depth)?;
+                // An open trait item reached because the receiver's own
+                // `clone` record could not be joined selects no
+                // implementation, whatever the owner's hierarchy path says.
+                if trait_item_fallback {
+                    return Some(RustCloneVerdict::Unproven { result });
+                }
                 // The trait declaration was selected. It certifies only when
                 // the receiver type's own model has a positive implementation
                 // path to Clone. A hierarchy edge without a `clone` record is
@@ -4723,10 +5847,26 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                         &SemanticModelCallApplication::positional(0),
                     )
                     .unique()?;
-                let Some(implemented) = applicability.member(&method)?.implemented_trait.clone()
-                else {
+                let fact = applicability.member(&method)?;
+                let Some(implemented) = fact.implemented_trait.clone() else {
                     return Some(RustCloneVerdict::NotClone);
                 };
+                let declaration =
+                    brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
+                        active, &selected,
+                    )?;
+                if !matches!(
+                    super::trait_applicability::trait_member_applicability(
+                        &selected,
+                        &declaration,
+                        &TypeRef::Unknown,
+                        Some(&fact),
+                    ),
+                    super::trait_applicability::InherentMemberApplicability::Applicable
+                ) {
+                    let result = self.modeled_call_return_type(&source, call, depth)?;
+                    return Some(RustCloneVerdict::Unproven { result });
+                }
                 if applicability.owner(&implemented)?.id != clone_trait.id {
                     return Some(RustCloneVerdict::NotClone);
                 }
@@ -4858,7 +5998,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         source: &RustSource,
         call: Node<'_>,
         depth: usize,
-        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+        precomputed_external: Option<&PrecomputedExternalCall>,
     ) -> Option<TypeRef> {
         self.modeled_call_return_with_external(source, call, depth, precomputed_external)
             .map(|proof| proof.returned)
@@ -4878,7 +6018,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         source: &RustSource,
         call: Node<'_>,
         depth: usize,
-        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+        precomputed_external: Option<&PrecomputedExternalCall>,
     ) -> Option<RustModeledCallReturn> {
         match self.completed_attempt(|| {
             self.modeled_call_return_type_inner(source, call, depth, precomputed_external)
@@ -5082,7 +6222,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         source: &RustSource,
         call: Node<'_>,
         depth: usize,
-        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+        precomputed_external: Option<&PrecomputedExternalCall>,
     ) -> Option<RustModeledCallReturn> {
         let RustModeledCallShape {
             owner,
@@ -5091,6 +6231,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             arity,
             receiver_steps,
             selected_external_descriptor,
+            ..
         } = self.modeled_call_shape_with_external(source, call, depth, precomputed_external)?;
         let overlay = self.analyzer.semantic_model_overlay_read().published()?;
         let parameter_count = u32::try_from(arity).ok()?;
@@ -5713,6 +6854,23 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                     }
                     expression = self.binding_initializer(source, expression)?;
                 }
+                "field_expression" => {
+                    let overlay = self.analyzer.semantic_model_overlay_read().published()?;
+                    let active = self.analyzer.active_semantic_models()?;
+                    let mut applicability = super::trait_applicability::ModelApplicability::new(
+                        self.analyzer,
+                        self.rust,
+                        &overlay,
+                        &active,
+                        &self.resolver,
+                    );
+                    return self.field_receiver_type_bounded(
+                        source,
+                        expression,
+                        depth,
+                        &mut applicability,
+                    );
+                }
                 _ => return None,
             }
         }
@@ -5735,8 +6893,9 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         }
         let function = call_function_target(call.child_by_field_name("function")?);
         if let Some(fact) = self.standard_constructor_fact(source, function) {
-            let arguments = named_children(call.child_by_field_name("arguments")?);
-            if arguments.len() != fact.arity {
+            call.child_by_field_name("arguments")?;
+            let arguments = call_arguments(call);
+            if fact.arity == 0 || arguments.len() != fact.arity {
                 return None;
             }
             let [argument] = arguments.as_slice() else {
@@ -5814,7 +6973,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         source: &RustSource,
         call: Node<'_>,
         depth: usize,
-        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+        precomputed_external: Option<&PrecomputedExternalCall>,
     ) -> Option<RustValueClass> {
         self.type_ref_class(
             &self.modeled_call_return_type_with_external(
@@ -6043,11 +7202,19 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             .chain(active_cancellation.as_ref())
         {
             if token.is_cancelled() {
-                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "cancelled",
+                    ),
+                );
                 return TupleFieldTypeResolution::Cancelled;
             }
             if token.soft_deadline_passed() {
-                operational_proof_stop("cancelled_or_deadline", DerivationExecutionCause::Budget);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        "cancelled_or_deadline",
+                    ),
+                );
                 return TupleFieldTypeResolution::BudgetExhausted;
             }
         }
@@ -6080,10 +7247,12 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         if let RustProofAttempt::Incomplete {
             reason,
             cause: Some(cause),
+            stop,
+            scope,
             ..
         } = attempt
         {
-            operational_proof_stop(reason, cause);
+            rerecord_proof_stop(stop, scope);
             return classify_tuple_field_proof_stop(reason, Some(cause));
         }
         match bounded_error {
@@ -6097,12 +7266,14 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             None => {}
         }
         let (formal_symbol, formal_ty) = match attempt {
-            RustProofAttempt::Incomplete { reason, cause, .. } => {
-                if let Some(cause) = cause {
-                    operational_proof_stop(reason, cause);
-                } else {
-                    incomplete_proof(reason);
-                }
+            RustProofAttempt::Incomplete {
+                reason,
+                cause,
+                stop,
+                scope,
+                ..
+            } => {
+                rerecord_proof_stop(stop, scope);
                 return classify_tuple_field_proof_stop(reason, cause);
             }
             RustProofAttempt::Complete(Some(pair)) => pair,
@@ -6229,11 +7400,19 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             .chain(active_cancellation.as_ref())
         {
             if token.is_cancelled() {
-                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "cancelled",
+                    ),
+                );
                 return TupleFieldTypeResolution::Cancelled;
             }
             if token.soft_deadline_passed() {
-                operational_proof_stop("cancelled_or_deadline", DerivationExecutionCause::Budget);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        "cancelled_or_deadline",
+                    ),
+                );
                 return TupleFieldTypeResolution::BudgetExhausted;
             }
         }
@@ -6241,12 +7420,14 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             self.source(file)
         }) {
             RustProofAttempt::Complete(Some(source)) => source,
-            RustProofAttempt::Incomplete { reason, cause, .. } => {
-                if let Some(cause) = cause {
-                    operational_proof_stop(reason, cause);
-                } else {
-                    incomplete_proof(reason);
-                }
+            RustProofAttempt::Incomplete {
+                reason,
+                cause,
+                stop,
+                scope,
+                ..
+            } => {
+                rerecord_proof_stop(stop, scope);
                 return classify_tuple_field_proof_stop(reason, cause);
             }
             RustProofAttempt::Complete(None) => {
@@ -6284,11 +7465,19 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             .chain(active_cancellation.as_ref())
         {
             if token.is_cancelled() {
-                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "cancelled",
+                    ),
+                );
                 return TupleFieldTypeResolution::Cancelled;
             }
             if token.soft_deadline_passed() {
-                operational_proof_stop("cancelled_or_deadline", DerivationExecutionCause::Budget);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        "cancelled_or_deadline",
+                    ),
+                );
                 return TupleFieldTypeResolution::BudgetExhausted;
             }
         }
@@ -6450,10 +7639,29 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         owner: &str,
         member: &str,
     ) -> bool {
-        let scope = AnalyzerQueryScope::new(self.analyzer);
-        let Ok(_frame) = self.resolver.route_read_frame() else {
-            return false;
+        let macro_proof_request = self.resolver.macro_proof_request();
+        let scope = macro_proof_request.is_none().then(|| {
+            self.resolver.cancellation().map_or_else(
+                || AnalyzerQueryScope::new(self.analyzer),
+                |cancellation| AnalyzerQueryScope::with_cancellation(self.analyzer, cancellation),
+            )
+        });
+        let _frame = if macro_proof_request.is_none() {
+            let Ok(frame) = self.resolver.route_read_frame() else {
+                return false;
+            };
+            Some(frame)
+        } else {
+            None
         };
+        let token = macro_proof_request
+            .map(|proof| proof.token())
+            .unwrap_or_else(|| {
+                scope
+                    .as_ref()
+                    .expect("operationless proof owns its scope")
+                    .token()
+            });
         let span = node_range(invocation);
         let mut special_dispatch_memos =
             brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos::default(
@@ -6461,11 +7669,13 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let dispatch = crate::analyzer::rust::format_macro_dispatch::dispatch(
             brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchLanguageRequest {
                 analyzer: self.analyzer,
-                token: scope.token(),
+                token,
                 file: &source.file,
                 source: source.text(),
                 tree: source.tree(),
                 macro_inventory: Some(&source.macro_inventory),
+                macro_source: Some(&source._source_owner),
+                macro_proof_request,
                 call_span: &span,
                 member_selection: None,
                 cancellation: self.resolver.cancellation(),
@@ -6477,6 +7687,9 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let Some(dispatch) = dispatch else {
             return false;
         };
+        if let Some(proof) = macro_proof_request {
+            proof.record_dispatch_work(dispatch.work);
+        }
         let [
                 brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchBoundaryKind::External {
                     external_callee_identity: Some(identity),
@@ -6640,53 +7853,366 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         source: &RustSource,
         receiver: Node<'_>,
     ) -> Option<RustReceiverOwner> {
-        let outcome = self.resolve(source, receiver.child_by_field_name("field")?)?;
+        self.with_field_receiver_declaration(
+            source,
+            receiver,
+            |_| true,
+            |field_source, declaration| {
+                let ty = field_declaration_type(declaration)?;
+                self.nominal_type_owner(field_source, ty)
+                    .map(|(owner, _arguments)| RustReceiverOwner::Path(owner))
+            },
+        )
+        .ok()
+    }
+
+    /// The declared type of the field a method-call receiver reads, with the
+    /// enclosing struct's type parameters instantiated from the receiver
+    /// base's written type arguments (#13753). A field receiver used to keep
+    /// only its nominal owner, so selection saw `Mutex<Unknown>` for
+    /// `struct S { m: Mutex<u32> }` and refused `self.m.lock()`.
+    ///
+    /// The answer is only used when the base's own nominal declaration is the
+    /// struct that declares the field and every type argument is concrete.
+    /// Unknown, unbound, ambiguous or shape-mismatched inputs return `None`,
+    /// which keeps the caller's abstract application (the fail-closed answer).
+    fn field_receiver_type_bounded<'tree>(
+        &self,
+        source: &'tree RustSource,
+        receiver: Node<'tree>,
+        depth: usize,
+        applicability: &mut super::trait_applicability::ModelApplicability<'_, '_>,
+    ) -> Option<TypeRef> {
+        if depth == 0 {
+            incomplete_proof("depth_limit");
+            return None;
+        }
+        self.with_field_receiver_declaration(
+            source,
+            receiver,
+            |_| true,
+            |field_source, declaration| {
+                let ty = field_declaration_type(declaration)?;
+                let (container, parameters) =
+                    field_declaration_container(field_source, declaration)?;
+                let lowered = self.lower_modeled_type_bounded(applicability, field_source, ty)?;
+                // A concrete field type stands on its own: the resolver
+                // selected this declaration, so the written type is the
+                // receiver type even when the enclosing struct's parameters
+                // are unbound (`struct S<T> { m: Mutex<u32> }`).
+                if !type_ref_mentions_type_parameter(&lowered) {
+                    return Some(lowered);
+                }
+                if parameters.is_empty() {
+                    return None;
+                }
+                let base = receiver.child_by_field_name("value")?;
+                let (base_file, base_range, arguments) = self
+                    .receiver_nominal_application_bounded(source, base, depth - 1, applicability)?;
+                if (base_file, base_range) != (field_source.file.clone(), container.byte_range()) {
+                    return None;
+                }
+                let bindings = concrete_type_arguments(parameters, arguments)?;
+                if !charge_bounded_field_substitution(std::iter::once(&lowered), &bindings) {
+                    return None;
+                }
+                let substituted = super::trait_applicability::substitute(&lowered, &bindings, 16)?;
+                (!type_ref_mentions_type_parameter(&substituted)).then_some(substituted)
+            },
+        )
+        .ok()
+    }
+
+    /// The nominal declaration an expression's value has and the type
+    /// arguments that declaration is written with, after substituting the
+    /// enclosing declaration's parameters. This instantiates the generic
+    /// parameters of a field's declaring struct without inferring a value.
+    fn receiver_nominal_application_bounded<'tree>(
+        &self,
+        source: &'tree RustSource,
+        expression: Node<'tree>,
+        depth: usize,
+        applicability: &mut super::trait_applicability::ModelApplicability<'_, '_>,
+    ) -> Option<(ProjectFile, ByteRange<usize>, Vec<TypeRef>)> {
+        if depth == 0 {
+            incomplete_proof("depth_limit");
+            return None;
+        }
+        if expression.kind() == "field_expression" {
+            return self.field_receiver_nominal_application_bounded(
+                source,
+                expression,
+                depth,
+                applicability,
+            );
+        }
+        let (ty, _reference_layers) =
+            self.receiver_type_without_user_adjustment(source, expression)?;
+        self.declared_type_nominal_application_bounded(source, ty, applicability)
+    }
+
+    /// The written type of a receiver base, paired with the syntactic reference
+    /// layers around it, when the expression's value type is exactly that type
+    /// and no user `Deref` or `Index` runs to reach it (#13753).
+    ///
+    /// `RustReceiverTypeFacts::declared_receiver_type` follows unary `*` to the
+    /// operand's written type. That is the same type only for a built-in
+    /// reference dereference; on a smart pointer or a user `Deref` the value is
+    /// the target, so binding the operand's type arguments would mint a
+    /// falsely confident application (`(*s).m` on `S<u32>: Deref<Target =
+    /// S<String>>` would bind `S<u32>`'s `T = u32` for `S<String>`'s field).
+    /// Accept annotated bindings (including `self`), `&`/`&mut` around them,
+    /// parentheses, and a `*` whose operand value is a reference. Every other
+    /// form, including casts, indexes, call results and unannotated `let`
+    /// initializers, returns `None`.
+    ///
+    /// The wrappers are walked iteratively: resolution strips parentheses from
+    /// a field base, so a deeply nested `((..s..)).m` reaches this walk.
+    fn receiver_type_without_user_adjustment<'tree>(
+        &self,
+        source: &'tree RustSource,
+        expression: Node<'tree>,
+    ) -> Option<(Node<'tree>, usize)> {
+        // Borrow (`true`) and dereference (`false`) wrappers, outermost first.
+        let mut wrappers = Vec::new();
+        let mut current = expression;
+        let leaf = loop {
+            match current.kind() {
+                "parenthesized_expression" => current = current.named_child(0)?,
+                "reference_expression" => {
+                    wrappers.push(true);
+                    current =
+                        brokk_bifrost_rust::ownership::rust_reference_expression_value(current)?;
+                }
+                "unary_expression" => {
+                    wrappers.push(false);
+                    current = brokk_bifrost_rust::ownership::rust_dereference_operand(current)?;
+                }
+                "identifier" | "self" => break current,
+                _ => return None,
+            }
+        };
+        let mut ty =
+            source
+                .receiver_facts()
+                .annotated_receiver_type(source.text(), source.tree(), leaf)?;
+        let mut layers = 0usize;
+        for borrow in wrappers.into_iter().rev() {
+            if borrow {
+                layers = layers.checked_add(1)?;
+            } else if layers > 0 {
+                layers -= 1;
+            } else if ty.kind() == "reference_type" {
+                ty = ty.child_by_field_name("type")?;
+            } else {
+                return None;
+            }
+        }
+        Some((ty, layers))
+    }
+
+    /// The same application for a field-expression base such as `a.b` in
+    /// `a.b.m`. A nested field's own arguments are substituted from its
+    /// declaring struct before they instantiate the outer field's type.
+    fn field_receiver_nominal_application_bounded<'tree>(
+        &self,
+        source: &'tree RustSource,
+        receiver: Node<'tree>,
+        depth: usize,
+        applicability: &mut super::trait_applicability::ModelApplicability<'_, '_>,
+    ) -> Option<(ProjectFile, ByteRange<usize>, Vec<TypeRef>)> {
+        if depth == 0 {
+            incomplete_proof("depth_limit");
+            return None;
+        }
+        self.with_field_receiver_declaration(
+            source,
+            receiver,
+            |_| true,
+            |field_source, declaration| {
+                let ty = field_declaration_type(declaration)?;
+                let (container, parameters) =
+                    field_declaration_container(field_source, declaration)?;
+                let (site_file, site_range, arguments) = self
+                    .declared_type_nominal_application_bounded(field_source, ty, applicability)?;
+                // Written arguments that mention no struct parameter are
+                // already the application, whatever the base binds: a nested
+                // `inner: Inner<u32>` does not need `Outer<T>`'s arguments.
+                let arguments = if arguments.iter().any(type_ref_mentions_type_parameter) {
+                    if parameters.is_empty() {
+                        return None;
+                    }
+                    let base = receiver.child_by_field_name("value")?;
+                    let (base_file, base_range, base_arguments) = self
+                        .receiver_nominal_application_bounded(
+                            source,
+                            base,
+                            depth - 1,
+                            applicability,
+                        )?;
+                    if (base_file, base_range)
+                        != (field_source.file.clone(), container.byte_range())
+                    {
+                        return None;
+                    }
+                    let bindings = concrete_type_arguments(parameters, base_arguments)?;
+                    if !charge_bounded_field_substitution(arguments.iter(), &bindings) {
+                        return None;
+                    }
+                    arguments
+                        .into_iter()
+                        .map(|argument| {
+                            super::trait_applicability::substitute(&argument, &bindings, 16)
+                        })
+                        .collect::<Option<Vec<_>>>()?
+                } else {
+                    arguments
+                };
+                arguments
+                    .iter()
+                    .all(|argument| {
+                        !argument.contains_unknown() && !type_ref_mentions_type_parameter(argument)
+                    })
+                    .then_some((site_file, site_range, arguments))
+            },
+        )
+        .ok()
+    }
+
+    /// The nominal declaration a written type names, with its arguments
+    /// lowered in that type's own lexical scope. Only a workspace struct or
+    /// union can declare fields, so aliases, primitives and external types
+    /// return `None`.
+    fn declared_type_nominal_application_bounded<'tree>(
+        &self,
+        source: &'tree RustSource,
+        mut ty: Node<'tree>,
+        applicability: &mut super::trait_applicability::ModelApplicability<'_, '_>,
+    ) -> Option<(ProjectFile, ByteRange<usize>, Vec<TypeRef>)> {
+        while ty.kind() == "reference_type" {
+            ty = ty.child_by_field_name("type")?;
+        }
+        let (name, argument_nodes) = match ty.kind() {
+            "generic_type" | "generic_type_with_turbofish" => (
+                ty.child_by_field_name("type")?,
+                super::trait_applicability::source_type_arguments(
+                    ty.child_by_field_name("type_arguments")?,
+                ),
+            ),
+            "type_identifier" | "scoped_type_identifier" | "identifier" | "scoped_identifier" => {
+                (ty, Vec::new())
+            }
+            _ => return None,
+        };
+        let site = self.nominal_declaration_site(source, name)?;
+        let mut remaining = super::trait_applicability::MAX_BOUNDED_SUBSTITUTION_NODES;
+        let mut arguments = Vec::with_capacity(argument_nodes.len());
+        for argument in argument_nodes {
+            let lowered = match applicability.receiver_type_bounded_nodes(
+                &source.file,
+                source.text(),
+                source.tree(),
+                argument,
+                &mut remaining,
+            ) {
+                Ok(lowered) => lowered.unwrap_or(TypeRef::Unknown),
+                Err(super::trait_applicability::BoundedCompletionError::NodeLimitExceeded) => {
+                    incomplete_proof("depth_limit");
+                    return None;
+                }
+                Err(super::trait_applicability::BoundedCompletionError::ArityMismatch) => {
+                    TypeRef::Unknown
+                }
+            };
+            arguments.push(lowered);
+        }
+        Some((site.0, site.1, arguments))
+    }
+
+    /// The declaration site of a workspace struct or union a written name
+    /// resolves to. Ambiguous or unresolved names return `None`.
+    fn nominal_declaration_site(
+        &self,
+        source: &RustSource,
+        name: Node<'_>,
+    ) -> Option<(ProjectFile, ByteRange<usize>)> {
+        let outcome = self.resolve(source, name)?;
+        // An `Ambiguous` outcome can still display one unit (conflicting
+        // import routes to one endpoint); only a resolved base is evidence
+        // for a concrete field application (#13753 review).
         if outcome.status != DefinitionLookupStatus::Resolved {
             return None;
         }
-        let prove = |field_source: &RustSource, declaration: Node<'_>| {
-            let ty = match declaration.kind() {
-                "field_declaration" => declaration.child_by_field_name("type")?,
-                _ if declaration
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "ordered_field_declaration_list") =>
-                {
-                    declaration
-                }
-                _ => return None,
-            };
-            self.nominal_type_owner(field_source, ty)
-                .map(|(owner, _arguments)| RustReceiverOwner::Path(owner))
+        let [unit] = outcome.definitions.as_slice() else {
+            return None;
         };
+        if outcome.lexical_definition.is_some() {
+            return None;
+        }
+        let declaration_source = self.source(unit.source())?;
+        let declaration = self.declaration(&declaration_source, unit)?;
+        matches!(declaration.kind(), "struct_item" | "union_item")
+            .then(|| (declaration_source.file.clone(), declaration.byte_range()))
+    }
+
+    fn with_field_receiver_declaration<T>(
+        &self,
+        source: &RustSource,
+        receiver: Node<'_>,
+        admit_file: impl Fn(&ProjectFile) -> bool,
+        visit: impl FnOnce(&RustSource, Node<'_>) -> Option<T>,
+    ) -> Result<T, RustFieldDeclarationRefusal> {
+        use RustFieldDeclarationRefusal::{Incomplete, NotFound, Unavailable};
+        let field = receiver.child_by_field_name("field").ok_or(NotFound)?;
+        let outcome = self.resolve(source, field).ok_or(Unavailable)?;
+        match outcome.status {
+            DefinitionLookupStatus::Resolved => {}
+            DefinitionLookupStatus::Incomplete => return Err(Incomplete),
+            DefinitionLookupStatus::Unavailable
+            | DefinitionLookupStatus::Cancelled
+            | DefinitionLookupStatus::ExceededBudget(_) => return Err(Unavailable),
+            _ => return Err(NotFound),
+        }
         match (
             outcome.definitions.as_slice(),
             outcome.lexical_definition.as_ref(),
         ) {
             ([unit], None) if unit.is_field() => {
-                let field_source = self.source(unit.source())?;
-                prove(&field_source, self.declaration(&field_source, unit)?)
+                if !admit_file(unit.source()) {
+                    return Err(NotFound);
+                }
+                let field_source = self.source(unit.source()).ok_or(Unavailable)?;
+                visit(
+                    &field_source,
+                    self.declaration(&field_source, unit).ok_or(NotFound)?,
+                )
+                .ok_or(NotFound)
             }
             ([], Some(definition))
                 if definition.kind
                     == brokk_bifrost_core::analyzer::model::DeclarationKind::Field =>
             {
-                let field_source =
-                    self.source(definition.source_file.as_ref().unwrap_or(&source.file))?;
+                let field_file = definition.source_file.as_ref().unwrap_or(&source.file);
+                if !admit_file(field_file) {
+                    return Err(NotFound);
+                }
+                let field_source = self.source(field_file).ok_or(Unavailable)?;
                 let range = &definition.declaration_range;
                 let declaration = field_source
                     .tree()
                     .root_node()
                     .named_descendant_for_byte_range(range.start_byte, range.end_byte)
-                    .filter(|node| node.byte_range() == (range.start_byte..range.end_byte))?;
-                prove(&field_source, declaration)
+                    .filter(|node| node.byte_range() == (range.start_byte..range.end_byte))
+                    .ok_or(NotFound)?;
+                visit(&field_source, declaration).ok_or(NotFound)
             }
-            _ => None,
+            _ => Err(NotFound),
         }
     }
 
     /// Prove a nominal application from the resolver's head identity. A public
     /// declaration in a partial pack proves identity, not a closed member list.
-    fn nominal_type_owner<'tree>(
+    pub(crate) fn nominal_type_owner<'tree>(
         &self,
         source: &RustSource,
         mut ty: Node<'tree>,
@@ -6798,18 +8324,27 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                             let scope = AnalyzerQueryScope::new(self.analyzer);
                             let imports =
                                 self.resolver.import_infos(&source.file, scope.token())?;
+                            let root_name = source.node_text(root)?;
                             if !crate::analyzer::rust::external_calls::native_external_root_with_resolver(
-                        self.analyzer,
-                        &source.file,
-                        source.text(),
-                        source.tree(),
-                        root,
-                        self.resolver.cancellation(),
-                        &imports,
-                        |query| self.resolver.resolve(query),
-                    ) {
-                        return None;
-                    }
+                                self.analyzer,
+                                &source.file,
+                                source.text(),
+                                source.tree(),
+                                root,
+                                self.resolver.cancellation(),
+                                &imports,
+                                |import| {
+                                    self.resolver.glob_name_absent(
+                                        &source.file,
+                                        import,
+                                        brokk_bifrost_rust::graph_support::RustGlobNamespace::Type,
+                                        root_name,
+                                    )
+                                },
+                                |query| self.resolver.resolve(query),
+                            ) {
+                                return None;
+                            }
                             segments
                                 .iter()
                                 .map(|segment| source.node_text(*segment))
@@ -6893,7 +8428,11 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             .cancellation()
             .is_some_and(CancellationToken::is_cancelled);
         if cancelled {
-            operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+            operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "cancelled",
+                ),
+            );
         }
         cancelled
     }
@@ -6908,7 +8447,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             return false;
         };
         if rust_source.text() != source.as_ref() {
-            unavailable_proof_input("source_mismatch");
+            unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch);
             return false;
         }
         let Some(node) = rust_source
@@ -7082,6 +8621,132 @@ pub fn rust_native_result_obligation(
     })
 }
 
+/// A facts read that did not complete is an operational stop, not a proof
+/// that the function returns: the caller sees a cause with the answer.
+fn record_never_return_facts_stop(error: brokk_bifrost_rust::graph_support::RustCargoRouteError) {
+    use brokk_bifrost_rust::graph_support::RustCargoRouteError;
+    match error {
+        RustCargoRouteError::Cancelled => {
+            operational_proof_stop(brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("cancelled"))
+        }
+        RustCargoRouteError::Unavailable => {
+            unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::NeverReturnSignatureFactsUnavailable)
+        }
+    }
+}
+
+/// The functions of `file` whose persisted signature declares the never type.
+/// This reads one file's cached hierarchy facts once and parses nothing, so a
+/// caller can rule a name out before any resolver work. It is not by itself a
+/// proof that a call never returns: see [`rust_function_never_returns`]. The
+/// read of the file's blob is recorded, for an empty answer too.
+pub fn rust_never_return_units_in_file(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+) -> (
+    std::collections::HashSet<CodeUnit>,
+    Option<DerivationExecutionCause>,
+) {
+    let (_, cancellation) = native_proof_limits(analyzer);
+    completed_native_proof(analyzer, cancellation.as_ref(), || {
+        let Some(rust) = resolve_analyzer::<RustAnalyzer>(analyzer) else {
+            return Default::default();
+        };
+        if file.declaration_language() != Language::Rust {
+            return Default::default();
+        }
+        let keep_going = || {
+            !cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        };
+        match rust.recorded_rust_hierarchy_source_facts(file, &keep_going) {
+            Ok(facts) => declared_returns(&facts)
+                .into_iter()
+                .filter(|(unit, read)| unit.is_function() && *read == DeclaredReturn::Never)
+                .map(|(unit, _)| unit.clone())
+                .collect(),
+            Err(error) => {
+                record_never_return_facts_stop(error);
+                Default::default()
+            }
+        }
+    })
+}
+
+/// What the declaration of `target` proves about an ordinary call of it:
+/// divergence, affirmative return (only an `async fn`, whose call builds a
+/// future), or neither. See `RustTypeProof::function_return`.
+pub fn rust_function_never_returns(
+    analyzer: &dyn IAnalyzer,
+    target: &CodeUnit,
+) -> (RustCallReturn, Option<DerivationExecutionCause>) {
+    let (budget, cancellation) = native_proof_limits(analyzer);
+    completed_native_proof(analyzer, cancellation.as_ref(), || {
+        let Some(mut proof) = RustTypeProof::new(analyzer) else {
+            return RustCallReturn::Unknown;
+        };
+        proof.resolver.budget = budget;
+        proof.resolver.cancellation = cancellation.clone();
+        proof.function_return(target)
+    })
+}
+
+/// The uniquely resolved source declaration for a field receiver.
+/// Refuses incomplete resolution and operational stops.
+pub(super) fn rust_field_receiver_declaration(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    content: crate::analyzer::semantic::ContentIdentity,
+    receiver: std::ops::Range<usize>,
+) -> Result<(ProjectFile, std::ops::Range<usize>), RustFieldDeclarationRefusal> {
+    let admit_file = |file: &ProjectFile| {
+        file.rel_path() != std::path::Path::new(crate::analyzer::semantic::RUST_FIELD_MEMBER_PATH)
+    };
+    if !admit_file(file) {
+        return Err(RustFieldDeclarationRefusal::NotFound);
+    }
+    let (budget, cancellation) = native_proof_limits(analyzer);
+    let attempt = completed_proof(analyzer, cancellation.as_ref(), || {
+        let mut proof = RustTypeProof::new(analyzer)?;
+        proof.resolver.budget = budget;
+        proof.resolver.cancellation = cancellation.clone();
+        let rust_source = proof.source(file)?;
+        // Prepared syntax caches this digest, so repeated fields do not scan
+        // either source buffer to establish that their byte ranges agree.
+        if rust_source.prepared.source_sha256() != *content.as_bytes() {
+            return None;
+        }
+        let node = rust_source
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(receiver.start, receiver.end)?;
+        if node.kind() != "field_expression" || node.byte_range() != receiver {
+            return None;
+        }
+        Some(proof.with_field_receiver_declaration(
+            &rust_source,
+            node,
+            admit_file,
+            |field_source, declaration| Some((field_source.file.clone(), declaration.byte_range())),
+        ))
+    });
+    match attempt {
+        RustProofAttempt::Complete(value) => {
+            value.unwrap_or(Err(RustFieldDeclarationRefusal::Unavailable))
+        }
+        RustProofAttempt::Incomplete {
+            value: Some(Err(RustFieldDeclarationRefusal::Incomplete)),
+            reason: "resolution_unsupported_semantic" | "resolution_open_boundary",
+            ..
+        }
+        | RustProofAttempt::Incomplete { cause: None, .. } => {
+            Err(RustFieldDeclarationRefusal::Incomplete)
+        }
+        RustProofAttempt::Incomplete { .. } => Err(RustFieldDeclarationRefusal::Unavailable),
+    }
+}
+
 /// Whether `call` is the resolver-proven prelude `drop` wrapper. The wrapper
 /// itself returns unit and contributes no discarded-result obligation, while
 /// its argument call remains a separate result-use observation.
@@ -7112,7 +8777,9 @@ fn standard_drop_with_proof(
         return false;
     };
     if rust_source.text() != source {
-        unavailable_proof_input("source_mismatch");
+        unavailable_proof_input(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch,
+        );
         return false;
     }
     let Some(call) = rust_source
@@ -7149,9 +8816,17 @@ pub(crate) fn procedure_drops_run_no_user_code(
     source: &Arc<str>,
     callable: ByteRange<usize>,
     inventory: Option<&DropInventoryProof<'_>>,
+    macro_proof_request: Option<
+        &dyn brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionProofRequest,
+    >,
 ) -> bool {
-    RustTypeProof::for_request(analyzer, Some(cancellation.clone())).is_some_and(|mut proof| {
+    let effective_cancellation = macro_proof_request.map_or_else(
+        || cancellation.clone(),
+        |request| request.cancellation().clone(),
+    );
+    RustTypeProof::for_request(analyzer, Some(effective_cancellation)).is_some_and(|mut proof| {
         proof.drop_inventory = inventory;
+        proof.resolver.macro_proof_request = macro_proof_request;
         proof.procedure_drops_are_inert(file, source, callable)
     })
 }
@@ -7165,16 +8840,26 @@ pub(crate) fn try_residual_drop_runs_no_user_code(
     source: &Arc<str>,
     expression: ByteRange<usize>,
     inventory: &DropInventoryProof<'_>,
+    macro_proof_request: Option<
+        &dyn brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionProofRequest,
+    >,
 ) -> bool {
-    let Some(mut proof) = RustTypeProof::for_request(analyzer, Some(cancellation.clone())) else {
+    let effective_cancellation = macro_proof_request.map_or_else(
+        || cancellation.clone(),
+        |request| request.cancellation().clone(),
+    );
+    let Some(mut proof) = RustTypeProof::for_request(analyzer, Some(effective_cancellation)) else {
         return false;
     };
     proof.drop_inventory = Some(inventory);
+    proof.resolver.macro_proof_request = macro_proof_request;
     let Some(rust_source) = proof.source(file) else {
         return false;
     };
     if rust_source.text() != source.as_ref() {
-        unavailable_proof_input("source_mismatch");
+        unavailable_proof_input(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch,
+        );
         return false;
     }
     let Some(node) = rust_source
@@ -7258,7 +8943,7 @@ pub(crate) fn rust_expression_receiver_owner_with_operation<'analyzer>(
     source: &str,
     expression: ByteRange<usize>,
     factory: &crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<RustReceiverOwner> {
     completed_proof(analyzer, cancellation, || {
@@ -7286,7 +8971,9 @@ fn rust_expression_receiver_owner_with_proof<R: RustTypeProofResolver>(
 ) -> Option<RustReceiverOwner> {
     let rust_source = proof.source(file)?;
     if rust_source.text() != source {
-        unavailable_proof_input("source_mismatch");
+        unavailable_proof_input(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch,
+        );
         return None;
     }
     let receiver = rust_source
@@ -7305,10 +8992,7 @@ pub(crate) fn rust_method_receiver_owner_with_operation<'analyzer, 'factory, 'se
     factory: &'factory crate::analyzer::rust::native_points::RustDefinitionOperationFactory<
         'analyzer,
     >,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<
-        'analyzer,
-        'selection,
-    >,
+    operation: &mut dyn RustSelectedOperation<'selection>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<(RustReceiverOwner, usize)> {
     rust_method_receiver_owner_attempt_with_operation(
@@ -7331,15 +9015,12 @@ pub(crate) fn rust_method_receiver_owner_attempt_with_operation<'analyzer, 'fact
     factory: &'factory crate::analyzer::rust::native_points::RustDefinitionOperationFactory<
         'analyzer,
     >,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<
-        'analyzer,
-        'selection,
-    >,
+    operation: &mut dyn RustSelectedOperation<'selection>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> RustProofAttempt<(RustReceiverOwner, usize)> {
     completed_proof(analyzer, cancellation, || {
         let Some(rust) = resolve_analyzer::<RustAnalyzer>(analyzer) else {
-            unavailable_proof_input("analyzer_unavailable");
+            unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable);
             return None;
         };
         let proof = RustTypeProof {
@@ -7376,6 +9057,12 @@ impl Drop for ModeledReceiverDepthGuard {
     }
 }
 
+/// Whether the innermost enclosing proof attempt already holds any stop.
+/// External call resolution reads it without recording the read (#15461).
+fn enclosing_proof_stopped() -> bool {
+    brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop().is_some()
+}
+
 fn current_modeled_receiver_depth() -> Option<usize> {
     REMAINING_MODELED_RECEIVER_DEPTH.with(std::cell::Cell::get)
 }
@@ -7385,7 +9072,7 @@ pub(crate) fn rust_modeled_receiver_type_with_operation<'analyzer>(
     file: &ProjectFile,
     expression: Node<'_>,
     factory: &crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<TypeRef> {
     if current_modeled_receiver_depth() == Some(0) {
@@ -7419,7 +9106,7 @@ pub(crate) fn rust_nominal_receiver_owner_with_operation<'analyzer>(
     source: &str,
     ty: Node<'_>,
     factory: &crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<String> {
     rust_nominal_receiver_application_with_operation(
@@ -7442,14 +9129,14 @@ pub(crate) fn rust_nominal_receiver_application_with_operation<'analyzer, 'tree>
     source: &str,
     ty: Node<'tree>,
     factory: &crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<(String, Vec<Node<'tree>>)> {
     completed_proof(analyzer, cancellation, || {
         let prove = |proof: &RustTypeProof<'_, _>| {
             let rust_source = proof.source(file)?;
             if rust_source.text() != source {
-                unavailable_proof_input("source_mismatch");
+                unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch);
                 return None;
             }
             proof.nominal_type_owner(&rust_source, ty)
@@ -7478,7 +9165,9 @@ fn rust_method_receiver_owner_with_proof<R: RustTypeProofResolver>(
 ) -> Option<(RustReceiverOwner, usize)> {
     let rust_source = proof.source(file)?;
     if rust_source.text() != source {
-        unavailable_proof_input("source_mismatch");
+        unavailable_proof_input(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch,
+        );
         return None;
     }
     let name = rust_source
@@ -7659,7 +9348,8 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
     /// expensive part, and most calls name no reviewed operation.
     fn builtin_call(&self, source: &RustSource, call: Node<'_>) -> Option<RustStdBuiltinCall> {
         let function = call_function_target(call.child_by_field_name("function")?);
-        let arity = named_children(call.child_by_field_name("arguments")?).len();
+        call.child_by_field_name("arguments")?;
+        let arity = call_arguments(call).len();
         match function.kind() {
             "field_expression" => {
                 let (receiver, method) = rust_method_call_parts(function)?;
@@ -7691,7 +9381,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 rust_std_constructor_fact(source.node_text(function)?)?;
                 let name = self.prelude_item(source, function, "value")?;
                 let fact = rust_std_constructor_fact(&name)?;
-                (fact.arity == arity).then(|| RustStdBuiltinCall {
+                (fact.arity != 0 && fact.arity == arity).then(|| RustStdBuiltinCall {
                     operation: format!(
                         "{}.{}",
                         rust_std_type_fact(fact.constructs)
@@ -7730,7 +9420,9 @@ pub(crate) fn rust_std_builtin_call(
     let proof = RustTypeProof::new(analyzer)?;
     let rust_source = proof.source(file)?;
     if rust_source.text() != source.as_ref() {
-        unavailable_proof_input("source_mismatch");
+        unavailable_proof_input(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch,
+        );
         return None;
     }
     let node = rust_source
@@ -7754,7 +9446,7 @@ pub(crate) fn rust_std_direct_string_receiver(
         let proof = RustTypeProof::new(analyzer)?;
         let rust_source = proof.source(file)?;
         if rust_source.text() != source.as_ref() {
-            unavailable_proof_input("source_mismatch");
+            unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch);
             return None;
         }
         let node = rust_source
@@ -8573,6 +10265,116 @@ fn bind_self_projections(
     }
 }
 
+/// The written type of a resolved field declaration. A positional field's
+/// declaration node is its type; a named field carries it in the `type` field.
+fn field_declaration_type(declaration: Node<'_>) -> Option<Node<'_>> {
+    match declaration.kind() {
+        "field_declaration" => declaration.child_by_field_name("type"),
+        _ if declaration
+            .parent()
+            .is_some_and(|parent| parent.kind() == "ordered_field_declaration_list") =>
+        {
+            Some(declaration)
+        }
+        _ => None,
+    }
+}
+
+/// The struct or union that declares a field, with its declared type parameter
+/// names in declaration order. A field of an enum variant cannot be read
+/// through a field expression, and a block-local container is not a
+/// substitution site here, so both return `None`. Lifetimes and const
+/// parameters are not type parameters: a container that declares one has a
+/// different argument arity than this list, and the caller fails closed.
+fn field_declaration_container<'tree>(
+    source: &RustSource,
+    declaration: Node<'tree>,
+) -> Option<(Node<'tree>, Vec<String>)> {
+    let mut container = declaration.parent()?;
+    while !matches!(container.kind(), "struct_item" | "union_item") {
+        if matches!(
+            container.kind(),
+            "source_file" | "mod_item" | "function_item" | "enum_item"
+        ) {
+            return None;
+        }
+        container = container.parent()?;
+    }
+    let mut parameters = Vec::new();
+    if let Some(type_parameters) = container.child_by_field_name("type_parameters") {
+        let mut cursor = type_parameters.walk();
+        for parameter in type_parameters.named_children(&mut cursor) {
+            if parameter.kind() != "type_parameter" {
+                continue;
+            }
+            if let Some(name) = parameter
+                .child_by_field_name("name")
+                .and_then(|name| source.node_text(name))
+            {
+                parameters.push(name.to_owned());
+            }
+        }
+    }
+    Some((container, parameters))
+}
+
+/// Charge the post-substitution node count of `types` against the shared
+/// bounded-substitution budget before any value is cloned. A field type can
+/// mention a struct parameter many times, and a simultaneous substitution
+/// repeats the bound value for every mention at every field hop, so a type
+/// argument that lowered under its own node budget can still multiply without
+/// bound. Returning `false` has already recorded `depth_limit`, so the caller
+/// keeps the abstract application instead of expanding one field chain
+/// without bound (#13753).
+fn charge_bounded_field_substitution<'a>(
+    types: impl IntoIterator<Item = &'a TypeRef>,
+    bindings: &HashMap<String, TypeRef>,
+) -> bool {
+    let mut remaining = super::trait_applicability::MAX_BOUNDED_SUBSTITUTION_NODES;
+    let sizes = bindings
+        .iter()
+        .map(|(name, ty)| {
+            (
+                name.as_str(),
+                super::trait_applicability::bounded_type_node_size(ty, remaining),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    for ty in types {
+        let Ok((expanded, _)) =
+            super::trait_applicability::bounded_substituted_node_count(ty, &sizes, remaining)
+        else {
+            incomplete_proof("depth_limit");
+            return false;
+        };
+        if expanded > remaining {
+            incomplete_proof("depth_limit");
+            return false;
+        }
+        remaining = remaining.saturating_sub(expanded);
+    }
+    true
+}
+
+/// Pair a struct's declared type parameters with the base receiver's type
+/// arguments. Any unknown or unbound argument leaves the substitution
+/// unproven, so the caller keeps the abstract application (#13753).
+fn concrete_type_arguments(
+    parameters: Vec<String>,
+    arguments: Vec<TypeRef>,
+) -> Option<HashMap<String, TypeRef>> {
+    if parameters.len() != arguments.len() {
+        return None;
+    }
+    if arguments
+        .iter()
+        .any(|argument| argument.contains_unknown() || type_ref_mentions_type_parameter(argument))
+    {
+        return None;
+    }
+    Some(parameters.into_iter().zip(arguments).collect())
+}
+
 /// Whether `ty` still names a type parameter anywhere inside it.
 pub(super) fn type_ref_mentions_type_parameter(ty: &TypeRef) -> bool {
     let mut pending = vec![ty];
@@ -8699,6 +10501,374 @@ pub(super) fn receiver_type_parameter_dependency(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alloc_binder_cfg_disagreement_is_unknown() {
+        use brokk_bifrost_core::analyzer::rust_facts::{RustCfgCondition, RustCfgInstruction};
+        use brokk_bifrost_rust::selected_context::RustSelectedActivation;
+        let contexts = super::SelectedCfgContexts {
+            contexts: vec![
+                ["feature = \"alloc_on\"".to_owned()].into_iter().collect(),
+                Default::default(),
+            ],
+            complete: true,
+            extern_prelude_open: false,
+        };
+        let cfg = RustCfgCondition::Expression(
+            vec![RustCfgInstruction::KeyValue {
+                key: "feature".into(),
+                value: "alloc_on".into(),
+            }]
+            .into_boxed_slice(),
+        );
+        assert_eq!(contexts.activation(&cfg), RustSelectedActivation::Unknown);
+    }
+
+    #[test]
+    fn field_receiver_declaration_rejects_mismatched_source_identity() {
+        let source = "struct S { m: i32 } fn f(s: &S) { let _ = s.m; }";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let start = source.find("s.m").unwrap();
+        let span = start..start + "s.m".len();
+        let analyzer = fixture.analyzer.analyzer();
+        let content = crate::analyzer::semantic::ContentIdentity::hash_bytes(source.as_bytes());
+        let declaration = rust_field_receiver_declaration(analyzer, &file, content, span.clone());
+        assert!(declaration.is_ok(), "matching source must resolve");
+        let different = crate::analyzer::semantic::ContentIdentity::hash_bytes(b"different");
+        assert!(rust_field_receiver_declaration(analyzer, &file, different, span).is_err());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13753: a field base read through a user Deref bound the deref operand's type arguments"
+    )]
+    fn field_application_rejects_bases_that_run_user_adjustment() {
+        let source = r#"use std::ops::Deref;
+use std::sync::Mutex;
+
+pub struct S<T> {
+    pub m: Mutex<T>,
+}
+
+impl Deref for S<u32> {
+    type Target = S<String>;
+
+    fn deref(&self) -> &S<String> {
+        unimplemented!()
+    }
+}
+
+pub fn referenced(r: &S<u32>) { let _ = *r; }
+pub fn by_value(s: S<u32>) { let _ = *s; }
+pub fn boxed(p: Box<S<u32>>) { let _ = *p; }
+pub fn borrowed(s: S<u32>) { let _ = &s; }
+pub fn inferred(r: &S<u32>) { let x = *r; let _ = x; }
+pub fn grouped(r: &S<u32>) { let _ = ((*r)); }
+pub fn cast(n: u32) { let _ = (n as u32); }
+
+pub struct Holder {
+    pub s: S<String>,
+}
+
+pub fn shadowed_let(s: S<u32>, holder: Holder) {
+    let Holder { s } = holder;
+    let _ = s;
+}
+
+pub fn shadowed_if_let(s: S<u32>, holder: Option<Holder>) {
+    if let Some(Holder { s }) = holder {
+        let _ = s;
+    }
+}
+
+pub fn shadowed_match(s: S<u32>, holder: Holder) {
+    match holder {
+        Holder { s } => {
+            let _ = s;
+        }
+    }
+}
+
+pub fn shadowed_for(s: S<u32>, holders: Vec<Holder>) {
+    for Holder { s } in holders {
+        let _ = s;
+    }
+}
+
+pub fn shadowed_closure(s: S<u32>) {
+    let _f = |s: S<String>| {
+        let _ = s;
+    };
+}
+
+mod statics_a {
+    use super::*;
+
+    pub static ITEM: S<u32> = S { m: Mutex::new(0) };
+
+    pub fn use_item() {
+        let _ = ITEM;
+    }
+}
+
+mod statics_b {
+    use super::*;
+
+    pub static ITEM: S<u64> = S { m: Mutex::new(0) };
+}
+"#;
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let pack = serde_json::json!({
+            "schema_version": 45,
+            "pack_id": "fixture.rust-adjustment-probe",
+            "version": "1.0.0",
+            "producer": {"name": "test", "version": "1.0.0"},
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test-only receiver-adjustment probe"},
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{
+                "id": "declarations.probe",
+                "activation": [{}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [rust_type("probe", "module")],
+                    "members": []
+                }
+            }]
+        });
+        activate_model_pack(&fixture, pack, "fixture.rust-adjustment-probe", "std");
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let analyzer = fixture.analyzer.analyzer();
+        let proof = RustTypeProof::new(analyzer).expect("Rust type proof");
+        let prepared = proof.source(&file).expect("prepared source");
+        let overlay = analyzer
+            .semantic_model_overlay_read()
+            .published()
+            .expect("overlay");
+        let active = analyzer.active_semantic_models().expect("models");
+        let mut applicability = crate::analyzer::rust::trait_applicability::ModelApplicability::new(
+            analyzer,
+            proof.rust,
+            &overlay,
+            &active,
+            &proof.resolver,
+        );
+        let expression = |spelling: &str, length: usize| {
+            let start = source
+                .find(spelling)
+                .unwrap_or_else(|| panic!("{spelling}"))
+                + "let _ = ".len();
+            prepared
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, start + length)
+                .unwrap_or_else(|| panic!("node for {spelling}"))
+        };
+        for (spelling, length) in [
+            ("let _ = *r;", 2),
+            ("let _ = *s;", 2),
+            ("let _ = *p;", 2),
+            ("let _ = &s;", 2),
+            ("let _ = x;", 1),
+            ("let _ = ((*r));", 6),
+            ("let _ = (n as u32);", 10),
+        ] {
+            let node = expression(spelling, length);
+            let outcome = proof.receiver_nominal_application_bounded(
+                &prepared,
+                node,
+                PROOF_DEPTH,
+                &mut applicability,
+            );
+            let expected = matches!(spelling, "let _ = *r;" | "let _ = &s;" | "let _ = ((*r));");
+            match (expected, outcome) {
+                (true, Some((site_file, _, arguments))) => {
+                    assert_eq!(site_file, file, "{spelling}");
+                    assert_eq!(
+                        arguments,
+                        vec![TypeRef::named("core.primitive.u32")],
+                        "{spelling}"
+                    );
+                }
+                (false, None) => {}
+                (expected, outcome) => {
+                    panic!("{spelling}: expected accepted={expected}, got {outcome:?}")
+                }
+            }
+        }
+        // Receiver facts record only simple `let` and parameter bindings, so
+        // each shadowing form below leaves the outer parameter's fact in place.
+        // None of them may lend that parameter's written type to the proof.
+        for function in [
+            "pub fn shadowed_let",
+            "pub fn shadowed_if_let",
+            "pub fn shadowed_match",
+            "pub fn shadowed_for",
+            "pub fn shadowed_closure",
+        ] {
+            let function_start = source
+                .find(function)
+                .unwrap_or_else(|| panic!("{function}"));
+            let use_start = source[function_start..]
+                .find("let _ = s;")
+                .unwrap_or_else(|| panic!("use in {function}"))
+                + function_start
+                + "let _ = ".len();
+            let node = prepared
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(use_start, use_start + 1)
+                .unwrap_or_else(|| panic!("use node in {function}"));
+            assert!(
+                proof
+                    .receiver_nominal_application_bounded(
+                        &prepared,
+                        node,
+                        PROOF_DEPTH,
+                        &mut applicability,
+                    )
+                    .is_none(),
+                "{function}: a shadowed receiver must not bind the outer binding's type"
+            );
+        }
+        // A `static`/`const` fact uses the whole file as its scope, so a
+        // same-named item in a later sibling module wins `binding_at` even
+        // though the field resolver read this module's item. The premise is
+        // that kind, so it must not lend either item's type arguments.
+        let static_start = source.find("let _ = ITEM;").expect("static use") + "let _ = ".len();
+        let static_use = prepared
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(static_start, static_start + "ITEM".len())
+            .expect("ITEM node");
+        assert!(
+            proof
+                .receiver_nominal_application_bounded(
+                    &prepared,
+                    static_use,
+                    PROOF_DEPTH,
+                    &mut applicability,
+                )
+                .is_none(),
+            "a static binding's file-wide scope must not lend a sibling module's type"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14266: solve-time Drop macro checks used an operationless bridge instead of the caller authority"
+    )]
+    fn borrowed_macro_drop_proofs_match_operationless_fixtures() {
+        use crate::analyzer::rust::test_support::{
+            certified_analyzer, exact_analyzed_file, project,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            SemanticBudget, SemanticBudgetExceeded, SemanticRequest,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::call_conversion::{
+            ConversionMacroResolver, NativeMacroProofSession,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionBatchResolver;
+        use brokk_bifrost_analysis::analyzer::{QueryScope, languages::LanguageSupport};
+        struct Resolver<'a> {
+            native: Box<dyn DefinitionBatchResolver<'a> + 'a>,
+            macro_calls: usize,
+        }
+        impl ConversionMacroResolver for Resolver<'_> {
+            fn prepare_conversion_proofs(
+                &mut self,
+                _file: &ProjectFile,
+                cancellation: &CancellationToken,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<()> {
+                self.native.prepare_conversion_proofs(cancellation)
+            }
+            fn standard_macro_identity(
+                &mut self,
+                file: &ProjectFile,
+                syntax: &brokk_bifrost_rust::macro_matcher::StandardMacroInvocation<'_, '_>,
+                token: brokk_bifrost_analysis::analyzer::QueryToken<'_>,
+                cancellation: &CancellationToken,
+                budget: &mut SemanticBudget,
+            ) -> Result<
+                Option<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity>,
+                SemanticBudgetExceeded,
+            > {
+                self.macro_calls += 1;
+                self.native
+                    .standard_macro_identity(file, syntax, token, cancellation, budget)
+            }
+        }
+        for (source, expected) in [
+            ("pub fn run() { let values = vec![1u32]; }", true),
+            (
+                "macro_rules! vec { ($($t:tt)*) => { () } } pub fn run() { let values = vec![1u32]; }",
+                false,
+            ),
+        ] {
+            let (temp, _) = project(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"drop-proof\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", source),
+            ]);
+            let (workspace, analyzer) = certified_analyzer(temp.path());
+            let file = exact_analyzed_file(&analyzer, "src/lib.rs");
+            let source: Arc<str> = Arc::from(source);
+            let tree = brokk_bifrost_analysis::test_support::parse_fixture_tree(
+                &source,
+                tree_sitter_rust::LANGUAGE.into(),
+            );
+            let callable = tree
+                .root_node()
+                .named_children(&mut tree.root_node().walk())
+                .find(|node| node.kind() == "function_item")
+                .unwrap()
+                .byte_range();
+            let cancellation = CancellationToken::new();
+            let scope = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &cancellation);
+            let mut legacy_budget = SemanticBudget::default();
+            let legacy = crate::analyzer::rust::RustSupport.value_drop_runs_no_user_code(
+                &workspace,
+                &mut SemanticRequest::new(&mut legacy_budget, &cancellation),
+                &file,
+                &source,
+                callable.clone(),
+                None,
+            );
+            let mut resolver = Resolver {
+                native: crate::analyzer::rust::RustSupport
+                    .definition_batch_resolver(workspace.analyzer(), Some(&cancellation))
+                    .unwrap(),
+                macro_calls: 0,
+            };
+            resolver
+                .prepare_conversion_proofs(&file, &cancellation)
+                .unwrap();
+            let mut native_budget = SemanticBudget::default();
+            let native = crate::analyzer::rust::RustSupport.value_drop_runs_no_user_code(
+                &workspace,
+                &mut SemanticRequest::new(&mut native_budget, &cancellation),
+                &file,
+                &source,
+                callable,
+                Some(NativeMacroProofSession {
+                    token: scope.token(),
+                    resolver: &mut resolver,
+                }),
+            );
+            assert_eq!(legacy, expected, "legacy: {source}");
+            assert_eq!(native, legacy, "borrowed: {source}");
+            assert!(
+                resolver.macro_calls > 0,
+                "Drop proof must consume the borrowed authority"
+            );
+        }
+    }
 
     use crate::analyzer::rust::std_types::*;
     use brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity;
@@ -8785,8 +10955,10 @@ mod tests {
             analyzer,
             &cancellation,
         )?;
-        let mut operation = match factory.open(&cancellation).ok()? {
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+        let mut operation = match factory.open_for_test(&cancellation).ok()? {
+            brokk_bifrost_analysis::analyzer::operation::open::SelectedOperationOpenOutcome::Ready(
+                operation,
+            ) => operation,
             _ => return None,
         };
         let scope = AnalyzerQueryScope::new(analyzer);
@@ -8800,8 +10972,10 @@ mod tests {
             || None,
             Some(&cancellation),
             &factory,
-            &mut operation,
+            operation.as_mut(),
+            &mut Vec::new(),
         )
+        .map(|answer| (answer.proof, answer.identity))
     }
 
     #[test]
@@ -8855,7 +11029,8 @@ mod tests {
         for (gate, expected) in [
             ("my_flag", false),
             ("feature = \"x\"", true),
-            ("unix", false),
+            // #15855: Active+placed is closed for this Type lookup too.
+            ("unix", true),
             ("any()", true),
         ] {
             let edited = source(gate, "mod gated;");
@@ -8877,7 +11052,10 @@ mod tests {
         warm.analyzer = warm.analyzer.update(&BTreeSet::from([configuration]));
         let fresh = fixture(&host, WINDOWS, &[]);
         assert_eq!(answer(&warm), answer(&fresh), "configuration-only edit");
-        assert!(!answer(&warm), "active module retains its placement gap");
+        assert!(
+            answer(&warm),
+            "#15855: active placed module permits the Type proof"
+        );
 
         // Start with Linux again, then add only a second workspace and its
         // custom-target configuration. The first unit's configuration is fixed.
@@ -8953,15 +11131,10 @@ mod tests {
 
     #[test]
     #[hardwon("#11786: an inactive cfg(any()) module made an unrelated alias lookup incomplete")]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
     fn inactive_alias_portable_diagnostic() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
-        use brokk_bifrost_analysis::analyzer::store::advance_selected_rust_unit_summaries_generation_for_test;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::rust_broad_file_units;
+        use brokk_bifrost_store::analyzer::store::advance_selected_rust_unit_summaries_generation_for_test;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
         let fixture = AnalyzerFixture::new(&[
             (
                 "Cargo.toml",
@@ -8987,24 +11160,31 @@ mod tests {
             )
             .unwrap();
         let token = CancellationToken::default();
-        let operation = match rust.open_selected_rust_operation(&token).outcome.unwrap() {
+        let operation = match rust
+            .open_selected_rust_operation_for_test(&token)
+            .outcome
+            .unwrap()
+        {
             SelectedResolutionOperationOpenOutcome::Ready(operation) => operation,
             _ => panic!("ready operation"),
         };
-        let inventory = &operation.ready.inventory;
+        let inventory = &*operation.ready.inventory;
         let _lease = inventory.derivation_read().unwrap();
         let snapshot = rust.inner.selected_workspace_snapshots()["rust"].clone();
         inventory
             .with_owned_temp_write(advance_selected_rust_unit_summaries_generation_for_test)
             .unwrap();
-        let roots = rust_broad_file_units(inventory.connection(), &snapshot, "src/lib.rs").unwrap();
+        let roots = inventory
+            .rust_broad_file_units(&snapshot, "src/lib.rs")
+            .unwrap();
         assert_eq!(roots.len(), 1);
-        let other =
-            rust_broad_file_units(inventory.connection(), &snapshot, "other/src/lib.rs").unwrap();
+        let other = inventory
+            .rust_broad_file_units(&snapshot, "other/src/lib.rs")
+            .unwrap();
         assert_eq!(other.len(), 1);
         inventory.with_owned_temp_write(|c| Ok(c.execute("INSERT INTO temp.selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent) VALUES('rust','src/inactive.rs','removal')", [])?)).unwrap();
         inventory.with_owned_temp_write(|c| Ok(c.execute("DELETE FROM temp.selected_resolution_overlay_masks WHERE storage_language='rust' AND persisted_relative_path='src/inactive.rs'", [])?)).unwrap();
-        inventory.with_owned_temp_write(|c| Ok(c.execute("INSERT INTO temp.selected_rust_unplaced_placements(summary_id,container_path,member_ordinal,module_path,rel_path) SELECT p.summary_id,p.container_path,p.member_ordinal,a.module_path,m.rel_path FROM main.resolution_unit_summary_placements p JOIN main.rust_resolution_unit_summary_placement_attributes a USING(summary_id,container_path,member_ordinal) JOIN main.resolution_unit_summary_members m USING(summary_id,member_ordinal) JOIN temp.selected_rust_unit_summaries u ON u.summary_id=p.summary_id WHERE u.unit_key=?1 AND a.module_path='crate'", [roots[0].as_slice()])?)).unwrap();
+        inventory.with_owned_temp_write(|c| Ok(c.execute("INSERT INTO temp.selected_rust_unplaced_placements(summary_id,container_path,member_ordinal,module_path,rel_path) SELECT p.summary_id,p.container_path,p.member_ordinal,a.module_path,m.rel_path FROM main.resolution_unit_summary_placements p JOIN main.rust_resolution_unit_summary_placement_attributes_surface a USING(summary_id,container_path,member_ordinal) JOIN main.resolution_unit_summary_members m USING(summary_id,member_ordinal) JOIN temp.selected_rust_unit_summaries u ON u.summary_id=p.summary_id WHERE u.unit_key=?1 AND a.module_path='crate'", [roots[0].as_slice()])?)).unwrap();
         inventory.with_owned_temp_write(|c| Ok(c.execute("DELETE FROM temp.selected_rust_unplaced_placements WHERE summary_id IN (SELECT summary_id FROM temp.selected_rust_unit_summaries WHERE unit_key=?1)", [roots[0].as_slice()])?)).unwrap();
         let answer = |phase: &str, analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer| {
             eprintln!("DIAG_PHASE_BEGIN portable {phase}");
@@ -9025,12 +11205,12 @@ mod tests {
             format!("{result:?}")
         };
         let (selected_before_edge, _) = capture_query_reads(analyzer, || {
-            let _frame = rust.operation_read_frame(&operation).unwrap();
+            let _frame = rust.operation_read_frame(&*operation).unwrap();
             answer("selected-before-edge", analyzer)
         });
-        inventory.with_owned_temp_write(|c| Ok(c.execute("INSERT INTO temp.selected_rust_unit_closure SELECT ?1,unit_key,summary_id,topology_id,workspace_id,generation FROM temp.selected_rust_unit_closure WHERE root_unit_key=?2 AND unit_key=?2", rusqlite::params![roots[0].as_slice(), other[0].as_slice()])?)).unwrap();
+        inventory.with_owned_temp_write(|c| Ok(c.execute("INSERT INTO temp.selected_rust_unit_closure SELECT ?1,unit_key,summary_id,workspace_id,generation FROM temp.selected_rust_unit_closure WHERE root_unit_key=?2 AND unit_key=?2", rusqlite::params![roots[0].as_slice(), other[0].as_slice()])?)).unwrap();
         let (selected, _) = capture_query_reads(analyzer, || {
-            let _frame = rust.operation_read_frame(&operation).unwrap();
+            let _frame = rust.operation_read_frame(&*operation).unwrap();
             answer("selected-after-edge", analyzer)
         });
         let fresh = brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(brokk_bifrost_analysis::analyzer::FilesystemProject::new(fixture.project_root()).unwrap()), Default::default()).unwrap();
@@ -9044,6 +11224,208 @@ mod tests {
             "same selected/fresh answer with the same fixture and staged sequence"
         );
         assert_eq!(selected, "Some(Unit)");
+    }
+
+    const MODELED_OPTION_BOUNDARY_SOURCE: &str = "pub fn returns() -> Option<u8> { loop {} } pub fn raw() -> r#Option<u8> { loop {} } pub fn constructs() { let _ = Option::Some(1); let _ = r#Option::Some(1); let _ = Option::<u8>::Some(1); }";
+
+    fn modeled_option_boundary_answers(
+        requests: &[brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariantRequest],
+    ) -> [Vec<brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariantAnswer>; 3] {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariantRequest as R;
+        let child = MODELED_OPTION_BOUNDARY_SOURCE;
+        let prefix = "use std::option::Option; ";
+        let imported = format!("{prefix}{child}");
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='proof'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "#[no_implicit_prelude] mod child; mod enabled; mod imported;",
+                ),
+                ("src/child.rs", child),
+                ("src/enabled.rs", child),
+                ("src/imported.rs", &imported),
+            ],
+        );
+        let mut option = rust_type("std.option.Option", "enum");
+        option["type_parameters"] = serde_json::json!(["T"]);
+        let model = serde_json::json!({
+            "schema_version":45, "pack_id":"fixture.rust-option-boundary", "version":"1.0.0",
+            "producer":{"name":"rust-type-proof-test", "version":"1.0.0"},
+            "language":"rust", "ecosystem":"cargo", "compatibility":{"toolchains":[]},
+            "provenance":{"source":"test-only variant boundary"}, "license":"NOASSERTION",
+            "completeness":"complete", "safety":{"generated_code_only":false,"review_required":false},
+            "shards":[{"id":"declarations.rust-option-boundary", "activation":[{"targets":[],"configurations":[]}],
+                "payload":{"kind":"declaration_facts", "types":[rust_type("std","module"),rust_type("std.option","module"),option],"members":[],"relations":[]}}]
+        });
+        activate_model_pack(&fixture, model, "fixture.rust-option-boundary", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        ["src/child.rs", "src/enabled.rs", "src/imported.rs"].map(|path| {
+            let file = ProjectFile::new(fixture.project_root(), path);
+            let syntax = rust.prepared_syntax(scope.token(), &file).unwrap();
+            let (source, offset) = if path == "src/imported.rs" {
+                (imported.as_str(), prefix.len())
+            } else {
+                (child, 0)
+            };
+            let requests = requests
+                .iter()
+                .map(|request| match request {
+                    R::ConstructorName(range) => {
+                        R::ConstructorName(range.start + offset..range.end + offset)
+                    }
+                    R::ReturnType(range) => R::ReturnType(range.start + offset..range.end + offset),
+                })
+                .collect::<Vec<_>>();
+            analyzer
+                .rust_std_variant_identities(
+                    analyzer,
+                    &file,
+                    &syntax,
+                    source,
+                    &requests,
+                    scope.token(),
+                )
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn modeled_option_return_type_respects_out_of_line_module_boundary() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            RustStdReturnType as T, RustStdVariantAnswer as A, RustStdVariantRequest as R,
+        };
+        let source = MODELED_OPTION_BOUNDARY_SOURCE;
+        let type_start = source.find("Option<u8>").unwrap();
+        let raw_type = source.find("r#Option<u8>").unwrap();
+        let raw_constructor = source.find("r#Option::Some").unwrap();
+        let generic_constructor = source.find("Option::<u8>::Some").unwrap();
+        let requests = [
+            R::ReturnType(type_start..type_start + "Option<u8>".len()),
+            R::ReturnType(raw_type..raw_type + "r#Option<u8>".len()),
+            R::ConstructorName(raw_constructor..raw_constructor + "r#Option::Some".len()),
+            R::ConstructorName(
+                generic_constructor..generic_constructor + "Option::<u8>::Some".len(),
+            ),
+        ];
+        let [disabled, enabled, _imported] = modeled_option_boundary_answers(&requests);
+        assert_eq!(
+            disabled,
+            [
+                A::ReturnType(T::Unknown),
+                A::ReturnType(T::Unknown),
+                A::ConstructorName(None),
+                A::ConstructorName(None)
+            ]
+        );
+        assert_eq!(enabled[0], A::ReturnType(T::StdOption));
+    }
+
+    #[test]
+    fn prelude_module_chain_memo_replays_exact_receipt() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{QueryReadReceipt, capture_query_reads};
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='proof'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                ("src/lib.rs", "mod child;"),
+                ("src/child.rs", "pub fn probe() {}"),
+            ],
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let file = ProjectFile::new(fixture.project_root(), "src/child.rs");
+        let proof = RustTypeProof::new(analyzer).expect("Rust proof");
+        let source = proof.source(&file).expect("prepared Rust source");
+        let ((cold, cold_receipt), cold_reads) = capture_query_reads(analyzer, || {
+            QueryReadReceipt::capture(analyzer, || proof.prelude_module_chain_enabled(&source))
+        });
+        assert!(
+            cold,
+            "an out-of-line module under an enabled root keeps the prelude"
+        );
+        assert!(
+            source.prelude_module_chain.borrow().is_some(),
+            "a route-only ownership proof must leave a reusable receipt"
+        );
+        let ((warm, warm_receipt), warm_reads) = capture_query_reads(analyzer, || {
+            QueryReadReceipt::capture(analyzer, || proof.prelude_module_chain_enabled(&source))
+        });
+        assert_eq!(cold, warm);
+        assert_eq!(
+            cold_reads.keys(),
+            warm_reads.keys(),
+            "a memo hit must replay the read keys of the cold proof"
+        );
+        assert_eq!(cold_receipt.digest(), warm_receipt.digest());
+        assert_eq!(
+            cold_receipt.incomplete_reasons(),
+            warm_receipt.incomplete_reasons()
+        );
+        drop(scope);
+    }
+
+    #[test]
+    fn prelude_ownership_parent_edit_matches_fresh() {
+        use std::collections::BTreeSet;
+        const MANIFEST: &str = "[package]\nname='proof'\nversion='0.1.0'\nedition='2021'\n";
+        const CHILD: &str = "pub fn probe() {}";
+        fn fixture(parent: &str) -> AnalyzerFixture {
+            AnalyzerFixture::new_for_language(
+                Language::Rust,
+                &[
+                    ("Cargo.toml", MANIFEST),
+                    ("src/lib.rs", parent),
+                    ("src/child.rs", CHILD),
+                ],
+            )
+        }
+        fn answer(fixture: &AnalyzerFixture) -> bool {
+            let analyzer = fixture.analyzer.analyzer();
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            let file = ProjectFile::new(fixture.project_root(), "src/child.rs");
+            let proof = RustTypeProof::new(analyzer).expect("Rust proof");
+            let source = proof.source(&file).expect("prepared child source");
+            proof.prelude_module_chain_enabled(&source)
+        }
+        let mut current = fixture("mod child;");
+        assert!(
+            answer(&current),
+            "initial ownership proof must run and close"
+        );
+        let parent = ProjectFile::new(current.project_root(), "src/lib.rs");
+        parent.write("mod renamed;").unwrap();
+        current.analyzer = current.analyzer.update(&BTreeSet::from([parent]));
+        let incremental = answer(&current);
+        assert!(
+            !incremental,
+            "removing the owner must refresh the prelude proof"
+        );
+        let fresh = fixture("mod renamed;");
+        assert_eq!(incremental, answer(&fresh));
+    }
+
+    #[test]
+    #[hardwon("#16103: a modeled Option constructor bypassed the disabled-prelude proof")]
+    fn modeled_option_constructor_respects_out_of_line_module_boundary() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            RustStdVariant as V, RustStdVariantAnswer as A, RustStdVariantRequest as R,
+        };
+        let start = MODELED_OPTION_BOUNDARY_SOURCE.find("Option::Some").unwrap();
+        let requests = [R::ConstructorName(start..start + "Option::Some".len())];
+        let [disabled, enabled, imported] = modeled_option_boundary_answers(&requests);
+        assert_eq!(disabled, [A::ConstructorName(None)]);
+        assert_eq!(enabled, [A::ConstructorName(Some(V::Some))]);
+        assert_eq!(imported, [A::ConstructorName(Some(V::Some))]);
     }
 
     #[test]
@@ -9191,7 +11573,7 @@ mod tests {
         let analyzer = fixture.analyzer.analyzer();
         let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
         let store = rust.inner.analyzer_store();
-        store.execute_selection_publication(|conn| {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).execute_selection_publication(|conn| {
             conn.execute_batch("PRAGMA legacy_alter_table=ON; ALTER TABLE blobs RENAME TO unavailable_blobs; PRAGMA legacy_alter_table=OFF;")
                 .unwrap();
         });
@@ -9210,6 +11592,7 @@ mod tests {
                     value: None,
                     reason: "analyzer_unavailable",
                     cause: Some(DerivationExecutionCause::Provider),
+                    ..
                 }
             ),
             "{failed:?}"
@@ -9218,11 +11601,11 @@ mod tests {
             receipt
                 .incomplete_reasons()
                 .contains(&QueryReadIncomplete::ProofStopped {
-                    reason: "analyzer_unavailable",
-                    cause: Some(DerivationExecutionCause::Provider),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 })
         );
-        store.execute_selection_publication(|conn| {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).execute_selection_publication(|conn| {
             conn.execute_batch("PRAGMA legacy_alter_table=ON; ALTER TABLE unavailable_blobs RENAME TO blobs; PRAGMA legacy_alter_table=OFF;")
                 .unwrap();
         });
@@ -9250,8 +11633,8 @@ mod tests {
         let analyzer = MultiAnalyzer::default();
         let _request = AnalyzerQueryScope::new(&analyzer);
         analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-            reason: "resolution_unsupported_semantic",
-            cause: Some(DerivationExecutionCause::Provider),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         });
         let receiver = completed_proof(&analyzer, None, || {
             Some(TypeRef::Named {
@@ -9299,7 +11682,8 @@ mod tests {
                 RustProofAttempt::Incomplete {
                     value: None,
                     reason: "resolution_unsupported_semantic",
-                    cause: Some(DerivationExecutionCause::Provider)
+                    cause: Some(DerivationExecutionCause::Provider),
+                    ..
                 }
             ),
             "{attempt:?}"
@@ -9351,7 +11735,11 @@ mod tests {
                 if certified_first {
                     certified();
                 }
-                operational_proof_stop("cancelled_or_deadline", DerivationExecutionCause::Budget);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        "cancelled_or_deadline",
+                    ),
+                );
                 if !certified_first {
                     certified();
                 }
@@ -9378,7 +11766,7 @@ mod tests {
         let _request = AnalyzerQueryScope::new(&analyzer);
         let (receiver, input_receipt) = QueryReadReceipt::capture(&analyzer, || {
             completed_proof(&analyzer, None, || {
-                operational_proof_stop("source_unavailable", DerivationExecutionCause::Provider);
+                operational_proof_stop(brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceUnavailable));
                 Some(TypeRef::Named {
                     name: "alloc.string.String".into(),
                     arguments: Vec::new(),
@@ -9403,7 +11791,8 @@ mod tests {
                 RustProofAttempt::Incomplete {
                     value: Some(_),
                     reason: "source_unavailable",
-                    cause: Some(DerivationExecutionCause::Provider)
+                    cause: Some(DerivationExecutionCause::Provider),
+                    ..
                 }
             ),
             "{consumer:?}"
@@ -9412,8 +11801,8 @@ mod tests {
             receipt
                 .incomplete_reasons()
                 .contains(&QueryReadIncomplete::ProofStopped {
-                    reason: "source_unavailable",
-                    cause: Some(DerivationExecutionCause::Provider)
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceUnavailable),
+                    scope: QueryReadIncomplete::GLOBAL_STOP
                 })
         );
     }
@@ -9422,8 +11811,8 @@ mod tests {
     #[hardwon("#11970: independent receiver proof inputs must retain attributed store failures")]
     fn independent_receiver_proof_preserves_store_provenance() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::QueryLookupProvenance;
-        use brokk_bifrost_analysis::analyzer::store::StoreError;
         use brokk_bifrost_analysis::analyzer::{MultiAnalyzer, QueryReadIncomplete};
+        use brokk_bifrost_store::analyzer::store::StoreError;
         let analyzer = MultiAnalyzer::default();
         let _request = AnalyzerQueryScope::new(&analyzer);
         let error = StoreError::new("receiver input read failed");
@@ -9486,7 +11875,7 @@ mod tests {
             ),
         ] {
             let analyzer = MultiAnalyzer::default();
-            let _request = AnalyzerQueryScope::independent_answer(&analyzer, Some(&token));
+            let _request = AnalyzerQueryScope::with_cancellation(&analyzer, &token);
             for supplied in [None, Some(&token), Some(&CancellationToken::default())] {
                 let proof = completed_proof(&analyzer, supplied, || Some(7));
                 assert!(
@@ -9532,7 +11921,7 @@ mod tests {
         }
         let analyzer = MultiAnalyzer::default();
         let token = CancellationToken::default();
-        let _request = AnalyzerQueryScope::independent_answer(&analyzer, Some(&token));
+        let _request = AnalyzerQueryScope::with_cancellation(&analyzer, &token);
         nested(&analyzer, &format!("{token:?}"), 32);
     }
 
@@ -9545,7 +11934,7 @@ mod tests {
             let analyzer = MultiAnalyzer::default();
             let request = CancellationToken::default();
             let operation = CancellationToken::default();
-            let _request = AnalyzerQueryScope::independent_answer(&analyzer, Some(&request));
+            let _request = AnalyzerQueryScope::with_cancellation(&analyzer, &request);
             let proof = completed_proof(&analyzer, Some(&operation), || {
                 let nested = analyzer.active_query_cancellation().expect("proof token");
                 assert!(!nested.is_cancelled());
@@ -9574,7 +11963,7 @@ mod tests {
         ] {
             let analyzer = MultiAnalyzer::default();
             let operation = CancellationToken::default();
-            let _request = AnalyzerQueryScope::independent_answer(&analyzer, Some(&request));
+            let _request = AnalyzerQueryScope::with_cancellation(&analyzer, &request);
             let proof = completed_proof(&analyzer, Some(&operation), || {
                 let nested = analyzer.active_query_cancellation().expect("proof token");
                 assert!(
@@ -9595,8 +11984,10 @@ mod tests {
         let analyzer = MultiAnalyzer::default();
         let outer = AnalyzerQueryScope::new(&analyzer);
         let reason = QueryReadIncomplete::ProofStopped {
-            reason: "depth_limit",
-            cause: None,
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                "depth_limit",
+            ),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         };
         let receipt = {
             let candidate = AnalyzerQueryScope::capturing_candidate_classification(&analyzer);
@@ -9630,15 +12021,66 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#16074: recording a returned per-site proof stop again made it a global stop")]
+    fn a_returned_per_site_stop_keeps_its_scope_when_recorded_again() {
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, ProofStopScope, QueryReadIncomplete,
+        };
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit;
+        let analyzer = &brokk_bifrost_analysis::analyzer::MultiAnalyzer::default();
+        let exceeded = |limit| BoundedResolution::<DefinitionLookupOutcome>::Exceeded {
+            limit,
+            work: Default::default(),
+        };
+        for (limit, expected) in [
+            (
+                ReceiverBudgetLimit::SummaryExpansions,
+                ProofStopScope::PerSiteResolutionLimit,
+            ),
+            (ReceiverBudgetLimit::TotalWork, ProofStopScope::Global),
+        ] {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+            let attempt = completed_proof(analyzer, None, || {
+                observe_proof_resolution(&exceeded(limit));
+                Some(())
+            });
+            let RustProofAttempt::Incomplete {
+                stop,
+                scope: returned,
+                ..
+            } = attempt
+            else {
+                panic!("an exceeded resolution stops the proof");
+            };
+            assert_eq!(returned, expected, "{limit:?}");
+            // Record the returned stop again, as a caller that handles it does.
+            let proof = AnalyzerQueryScope::capturing_proof_completion(analyzer);
+            rerecord_proof_stop(stop, returned);
+            drop(proof);
+            let stop = QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "exceeded",
+                ),
+                scope: expected,
+            };
+            assert_eq!(
+                scope.captured_read_incompleteness(),
+                vec![stop],
+                "{limit:?}: the stop is one stop with one scope"
+            );
+        }
+    }
+
+    #[test]
     #[hardwon(
         "#11510: Unclassified and UnsupportedSemantic must have distinct Provider stop labels"
     )]
     fn unclassified_lookup_has_a_distinct_provider_label() {
-        use brokk_bifrost_analysis::analyzer::resolution::{
-            ResolutionCompletion, ResolutionIncompleteReason as Native, SemanticId,
-        };
         use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupEvidence;
         use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+        use brokk_bifrost_resolution::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason as Native, SemanticId,
+        };
         let analyzer = &brokk_bifrost_analysis::analyzer::MultiAnalyzer::default();
         let resolution = BoundedResolution::Complete {
             value: DefinitionLookupOutcome {
@@ -9653,6 +12095,7 @@ mod tests {
                     ]),
                     reasons: Vec::new(),
                     snapshot_stops: Vec::new(),
+                    frozen_reasons: Vec::new(),
                 }),
                 status: DefinitionLookupStatus::Incomplete,
                 modeled_definitions: Vec::new(),
@@ -9668,11 +12111,11 @@ mod tests {
         observe_proof_resolution(&resolution);
         drop(proof);
         let observed = scope.captured_read_incompleteness();
-        for reason in ["resolution_unclassified", "resolution_unsupported_semantic"] {
+        for reason in [brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnclassified, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic] {
             assert!(
                 observed.contains(&QueryReadIncomplete::ProofStopped {
-                    reason,
-                    cause: Some(DerivationExecutionCause::Provider)
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(reason),
+                    scope: QueryReadIncomplete::GLOBAL_STOP
                 }),
                 "{observed:?}"
             );
@@ -9683,11 +12126,11 @@ mod tests {
     #[test]
     #[hardwon("#11510: unsupported-semantic stops remain Provider even beside snapshot provenance")]
     fn unsupported_semantic_stays_provider_even_with_snapshot_provenance() {
-        use brokk_bifrost_analysis::analyzer::resolution::{
-            ResolutionCompletion, ResolutionIncompleteReason as Native, SemanticId,
-        };
         use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupEvidence;
         use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+        use brokk_bifrost_resolution::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason as Native, SemanticId,
+        };
         let analyzer = &brokk_bifrost_analysis::analyzer::MultiAnalyzer::default();
         let declared = SemanticId::for_test("declared snapshot stop");
         let undeclared = SemanticId::for_test("request or unaudited stop");
@@ -9702,6 +12145,7 @@ mod tests {
                     ]),
                     reasons: Vec::new(),
                     snapshot_stops: stops,
+                    frozen_reasons: Vec::new(),
                 }),
                 status: DefinitionLookupStatus::Incomplete,
                 modeled_definitions: Vec::new(),
@@ -9719,9 +12163,11 @@ mod tests {
             drop(proof);
             scope.captured_read_incompleteness()
         };
-        let stop = |cause| QueryReadIncomplete::ProofStopped {
-            reason: "resolution_unsupported_semantic",
-            cause,
+        let stop = |cause| {
+            QueryReadIncomplete::ProofStopped {
+            stop: match cause { Some(cause) => brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic, cause), None => brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic.as_str()) },
+            scope: QueryReadIncomplete::GLOBAL_STOP,
+        }
         };
         // Provenance alone never certifies the UnsupportedSemantic label.
         let mixed = observe(vec![declared]);
@@ -9782,6 +12228,7 @@ mod tests {
                 value: Some(9),
                 reason,
                 cause,
+                ..
             } = attempt
             else {
                 panic!("an operational stop must preserve the retained value");
@@ -9791,7 +12238,11 @@ mod tests {
         let panic = std::panic::catch_unwind(|| {
             let analyzer = &brokk_bifrost_analysis::analyzer::MultiAnalyzer::default();
             completed_proof::<()>(analyzer, None, || {
-                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "cancelled",
+                    ),
+                );
                 panic!("proof interrupted");
             })
         });
@@ -9851,8 +12302,10 @@ mod tests {
             assert!(receipt.incomplete_reasons().iter().any(|reason| matches!(
                 reason,
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                    reason: "depth_limit",
-                    cause: None
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        "depth_limit"
+                    ),
+                    ..
                 }
             )));
             let (shape, receipt) =
@@ -9861,8 +12314,10 @@ mod tests {
             assert!(receipt.incomplete_reasons().iter().any(|reason| matches!(
                 reason,
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                    reason: "depth_limit",
-                    cause: None
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        "depth_limit"
+                    ),
+                    ..
                 }
             )));
         }
@@ -9899,6 +12354,7 @@ mod tests {
                         value: Some(RustValueClass::Unknown),
                         reason: "depth_limit",
                         cause: None,
+                        ..
                     }
                 ),
                 "{attempt:?}"
@@ -9917,7 +12373,7 @@ mod tests {
     #[hardwon("#11825: scoped import consumers refused reusable configuration receipts")]
     fn selected_import_cfg_read_reuses_cold_narrowed_routes_and_refuses_removal() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
         let fixture = AnalyzerFixture::new(&[
             (
                 "Cargo.toml",
@@ -9939,7 +12395,7 @@ mod tests {
         let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
         let _scope = AnalyzerQueryScope::new(analyzer);
         let operation = match rust
-            .open_selected_rust_operation(&cancellation)
+            .open_selected_rust_operation_for_test(&cancellation)
             .outcome
             .unwrap()
         {
@@ -9952,26 +12408,25 @@ mod tests {
         // `selected_import_infos` opens the operation read frame around its own
         // route question, so this scope deliberately enters none.
         operation.with_rust_forward_crate_scope(&keys, &cancellation, |_| Ok(()), || {
-            let (imports, reads) = capture_query_reads(analyzer, || selected_import_infos(analyzer, &operation, &file, &cancellation));
+            let (imports, reads) = capture_query_reads(analyzer, || selected_import_infos(analyzer, &*operation, &file, &cancellation));
             assert_eq!(imports.unwrap().len(), 1);
             assert!(!reads.reuse_refused(), "{:?}", reads.first_refusal());
             assert_eq!(reads.execution_dependences(), 0);
             assert!(format!("{:?}", reads.keys()).contains("rust_unit_configuration"));
 
             // A Main memo now exists. Removing Rust content must refuse its replay.
-            let inventory = &operation.ready.inventory;
+            let inventory = &*operation.ready.inventory;
             inventory.with_owned_temp_write(|conn| {
                 conn.execute("INSERT INTO temp.selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent) VALUES('rust','src/other.rs','removal')", [])?;
                 Ok(())
             })?;
             let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
-            let (imports, _) = capture_query_reads(analyzer, || selected_import_infos(analyzer, &operation, &file, &cancellation));
+            let (imports, _) = capture_query_reads(analyzer, || selected_import_infos(analyzer, &*operation, &file, &cancellation));
             assert!(imports.is_none());
             assert!(scope.captured_read_incompleteness().iter().any(|reason| matches!(
                 reason,
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                    reason: "RustMembershipOverlaid",
-                    cause: Some(DerivationExecutionCause::Provider),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustMembershipOverlaid), ..
                 }
             )), "{:?}", scope.captured_read_incompleteness());
             Ok(())
@@ -10026,7 +12481,12 @@ mod tests {
         for _ in 0..2 {
             let (cancelled, reads) = QueryReadReceipt::capture_deferred(analyzer, || {
                 let _attempt = AnalyzerQueryScope::capturing_proof_completion(analyzer);
-                matches!(proof.resolver.operation(), Err(crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure::Cancelled))
+                matches!(
+                    proof.resolver.operation(),
+                    Err(
+                        brokk_bifrost_analysis::analyzer::native_points::NativePointOpen::Cancelled
+                    )
+                )
             });
             assert!(cancelled);
             assert!(reads.incomplete_reasons().iter().any(|reason| {
@@ -10272,7 +12732,7 @@ fn probe(mut input: std::string::String, Query(extracted): Query<std::string::St
         // carries `interior_mutability: absent` but omits optional `storage_exclusivity`
         // must ALSO fail closed to `GuardStorageExclusivity::Unknown`.
         {
-            use brokk_bifrost_semantic::analyzer::semantic_model::STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
+            use brokk_bifrost_semantic_model::analyzer::semantic_model::STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
             let mut string_ty = rust_type("alloc.string.String", "struct");
             string_ty["aliases"] = serde_json::json!(["std.string.String"]);
             string_ty["value_semantics"] = serde_json::json!({
@@ -10633,7 +13093,7 @@ fn probe(
         use brokk_bifrost_analysis::analyzer::semantic::{
             CancellationToken, SemanticBudget, SemanticRequest,
         };
-        use brokk_bifrost_semantic::analyzer::semantic_model::STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
 
         let source = r#"
 fn make_blowup() -> holder::Blowup<u8> {
@@ -10913,7 +13373,7 @@ fn probe(blowup: holder::Blowup<u8>, small: holder::Small<u8>) {
         use brokk_bifrost_analysis::analyzer::semantic::{
             CancellationToken, SemanticBudget, SemanticRequest,
         };
-        use brokk_bifrost_semantic::analyzer::semantic_model::STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
 
         let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn f() {}")]);
         let mut wrapper = rust_type("holder.Wrapper", "struct");
@@ -11048,8 +13508,11 @@ fn probe(blowup: holder::Blowup<u8>, small: holder::Small<u8>) {
         "#11114: unpinned stdlib activation rejected its toolchain-keyed Deref companion"
     )]
     fn unpinned_stdlib_shares_one_toolchain_with_deref_companions() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use brokk_bifrost_analysis::analyzer::semantic_model::*;
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
         const VERSION: &str = "1.100.0-nightly";
         let source = r#"fn f(s: std::string::String) { let _ = s.contains(".."); }"#;
         // The stdlib authoring version deliberately differs from Rust's version.
@@ -11151,9 +13614,13 @@ fn probe(blowup: holder::Blowup<u8>, small: holder::Small<u8>) {
                 CatalogOptions::default(),
             )
             .unwrap();
-            let store =
-                AnalyzerStore::open_persistent(&fixture.project_root().join("activation.sqlite"))
-                    .unwrap();
+            let store: std::sync::Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore> =
+                std::sync::Arc::new(
+                    AnalyzerStore::open_persistent(
+                        &fixture.project_root().join("activation.sqlite"),
+                    )
+                    .unwrap(),
+                );
             let mut companion_digest = String::new();
             for mut model in deref_models::models(Some(true), true) {
                 let stdlib = model["pack_id"] == "bifrost.rust-stdlib";
@@ -11205,7 +13672,7 @@ fn probe(blowup: holder::Blowup<u8>, small: holder::Small<u8>) {
                 } else {
                     vec![ApproximateSemanticModelExpectation {
                         pinned_release: None,
-                        reasons: brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons::only(brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReason::TargetUnknown),
+                        reasons: brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReasons::only(brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReason::TargetUnknown),
                         language: "rust".into(),
                         ecosystem: "cargo".into(),
                         selection: ApproximateStandardLibrarySelection::Pack(
@@ -11215,6 +13682,7 @@ fn probe(blowup: holder::Blowup<u8>, small: holder::Small<u8>) {
                     }]
                 },
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "rust".into(),
                     ecosystem: "cargo".into(),
                     package: None,
@@ -11226,7 +13694,7 @@ fn probe(blowup: holder::Blowup<u8>, small: holder::Small<u8>) {
                     target: None,
                     configuration: None,
                     production_input_digest: None,
-verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::RustdocJson, &sha256)).collect(),
+verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::RustdocJson, &sha256)).collect(),
                 }],
                 controls: ["bifrost.rust-stdlib", "test.std-deref-companion"]
                     .into_iter()
@@ -11305,7 +13773,11 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
                     active.activation_report()
                 );
             }
-            let persisted = store.semantic_pack_active_set().unwrap().unwrap();
+            let persisted = store
+                .semantic_pack_active_set()
+                .unwrap()
+                .unwrap()
+                .active_set;
             assert_eq!(
                 persisted
                     .members
@@ -11324,6 +13796,612 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
                 "{case}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    #[hardwon("#7415: a closed catalog family does not prove workspace Deref absence")]
+    fn selected_deref_model_step_matches_legacy_fixture_targets() {
+        use crate::analyzer::semantic_model::{ModelProvider, ModelSymbolRef, TypeRef};
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey, ReadLedger};
+        use brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport;
+        use brokk_bifrost_analysis::analyzer::store::language_support::{
+            SelectedReceiverArguments, SelectedReceiverInstantiation, SelectedReceiverSlotRead,
+            SelectedReceiverStepRead, SelectedReceiverStepRequest, SelectedReceiverStepSource,
+            SelectedTypeHeadSource, SelectedTypeOwner,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
+        use brokk_bifrost_resolution::resolution::{
+            DeclarationAccessDecision, LoweredDeclarationTypeProperty, LoweredDeferredMemberOwner,
+            ResolutionCompletion, ResolutionSlotValue, ResolutionTypeRef,
+            SelectedGapReasonProvenance, SemanticId,
+        };
+
+        struct Heads<'a>(
+            &'a dyn SelectedTypeHeadSource,
+            std::cell::Cell<usize>,
+            std::cell::Cell<usize>,
+        );
+        impl SelectedTypeHeadSource for Heads<'_> {
+            fn is_model_token(&self, id: SemanticId) -> Option<bool> {
+                self.0.is_model_token(id)
+            }
+            fn produce_language_call_context(&self, reference: SemanticId, site: brokk_bifrost_resolution::resolution::FactReferenceSiteMetadata, cancellation: &CancellationToken) -> brokk_bifrost_analysis::analyzer::store::Result<Option<brokk_bifrost_resolution::resolution::selected_type_reads::SelectedLanguageCallContext>>{
+                self.2.set(self.2.get() + 1);
+                self.0
+                    .produce_language_call_context(reference, site, cancellation)
+            }
+            fn named_reason(&self, id: SemanticId) -> Option<(&'static str, Arc<str>)> {
+                self.0.named_reason(id)
+            }
+            fn cached_external_type_import_paths(&self, id: SemanticId) -> Vec<Vec<String>> {
+                self.0.cached_external_type_import_paths(id)
+            }
+            fn external_type_import_path(
+                &mut self,
+                _: SemanticId,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<Vec<String>>> {
+                unreachable!("catalog branch")
+            }
+            fn rust_deref_models(
+                &self,
+            ) -> Option<
+                brokk_bifrost_resolution::resolution::selected_type_reads::SelectedDerefModels,
+            > {
+                self.0.rust_deref_models()
+            }
+            fn selected_owner(
+                &self,
+                id: SemanticId,
+                cancellation: &CancellationToken,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<SelectedTypeOwner>>
+            {
+                self.1.set(self.1.get() + 1);
+                self.0.selected_owner(id, cancellation)
+            }
+            fn intern_owner(
+                &self,
+                owner: &SelectedTypeOwner,
+                cancellation: &CancellationToken,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<SemanticId>> {
+                self.0.intern_owner(owner, cancellation)
+            }
+        }
+        struct Source<'a> {
+            heads: Heads<'a>,
+            cancellation: &'a CancellationToken,
+        }
+        impl SelectedReceiverStepSource for Source<'_> {
+            fn cancellation(&self) -> &CancellationToken {
+                self.cancellation
+            }
+            fn type_head_source(&mut self) -> &mut dyn SelectedTypeHeadSource {
+                &mut self.heads
+            }
+            fn poll_cancelled(&mut self) -> bool {
+                self.cancellation.is_cancelled()
+            }
+            fn model_arguments(
+                &mut self,
+                _: SemanticId,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<SelectedReceiverArguments>
+            {
+                unreachable!("nongeneric fixture")
+            }
+            fn model_formal(
+                &mut self,
+                _: SemanticId,
+                _: usize,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<SemanticId>> {
+                unreachable!("nongeneric fixture")
+            }
+            fn rust_impl_targets(
+                &mut self,
+                _: SemanticId,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<Vec<SemanticId>> {
+                Ok(Vec::new())
+            }
+            fn impl_owner(
+                &mut self,
+                _: SemanticId,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<LoweredDeferredMemberOwner>>
+            {
+                unreachable!("catalog branch")
+            }
+            fn applicability(
+                &mut self,
+                _: LoweredDeferredMemberOwner,
+                _: &SelectedReceiverStepRequest<'_>,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<ResolutionCompletion>>
+            {
+                unreachable!("catalog branch")
+            }
+            fn activation(
+                &mut self,
+                _: SemanticId,
+                _: SemanticId,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<DeclarationAccessDecision>
+            {
+                unreachable!("catalog branch")
+            }
+            fn target(
+                &mut self,
+                _: SemanticId,
+                _: &SelectedReceiverStepRequest<'_>,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<SelectedReceiverSlotRead>
+            {
+                unreachable!("catalog branch")
+            }
+            fn has_type_arguments(
+                &mut self,
+                _: SemanticId,
+                _: SemanticId,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<bool>> {
+                unreachable!("catalog branch")
+            }
+            fn slot(
+                &mut self,
+                _: SemanticId,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<SelectedReceiverSlotRead>
+            {
+                unreachable!("nongeneric fixture")
+            }
+            fn gap_origins(
+                &mut self,
+                _: &[SemanticId],
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<
+                Option<Vec<SelectedGapReasonProvenance>>,
+            > {
+                unreachable!("catalog branch")
+            }
+            fn declared_types(
+                &mut self,
+                _: SemanticId,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<
+                Option<Vec<LoweredDeclarationTypeProperty>>,
+            > {
+                unreachable!("catalog branch")
+            }
+        }
+        let fixture =
+            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "pub fn f() {}")]);
+        let mut models = deref_models::models(Some(true), true);
+        for ty in models[0]["shards"][0]["payload"]["types"]
+            .as_array_mut()
+            .unwrap()
+        {
+            match ty["name"].as_str() {
+                Some("core.ops.Deref") => ty["generic_trait_impls_complete"] = true.into(),
+                Some("std.path.Path") => ty["implemented_traits_complete"] = true.into(),
+                _ => {}
+            }
+        }
+        deref_models::activate_models(fixture.analyzer.analyzer(), models);
+        let analyzer = fixture.analyzer.analyzer();
+        let overlay = analyzer.semantic_model_overlay().expect("fixture overlay");
+        let active = analyzer.active_semantic_models().expect("fixture models");
+        let proof = RustTypeProof::new(analyzer).expect("legacy resolver");
+        let applicability = super::super::trait_applicability::ModelApplicability::new(
+            analyzer,
+            proof.rust,
+            &overlay,
+            &active,
+            &proof.resolver,
+        );
+        let mut legacy = Vec::new();
+        for owner_name in ["alloc.string.String", "std.path.PathBuf"] {
+            let owner = overlay.symbols_named(owner_name).unique().expect("owner");
+            let actual = TypeRef::Declared {
+                id: owner.id.clone(),
+                arguments: vec![],
+                nullable: false,
+            };
+            let target = applicability
+                .deref_target(&owner, &actual)
+                .expect("legacy target");
+            legacy.push((owner, target));
+        }
+        let no_impl_owner = overlay.symbols_named("std.path.Path").unique().unwrap();
+        let no_impl_subject = TypeRef::Declared {
+            id: no_impl_owner.id.clone(),
+            arguments: vec![],
+            nullable: false,
+        };
+        assert!(matches!(
+            super::super::trait_applicability::catalog_deref_step(
+                &*overlay,
+                &active,
+                &no_impl_owner,
+                &no_impl_subject,
+                &CancellationToken::default()
+            ),
+            super::super::trait_applicability::CatalogDerefAnswer::NoImpl
+        ));
+        drop(proof);
+        let cancellation = CancellationToken::default();
+        let ledger = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+        let selected_proof = RustTypeProof::new(analyzer).expect("selected proof factory");
+        let SelectedOperationOpenOutcome::Ready(operation) = selected_proof
+            .resolver
+            .factory()
+            .open(&cancellation)
+            .unwrap()
+        else {
+            panic!("selected operation")
+        };
+        let heads = operation
+            .selected_type_heads_for_test()
+            .expect("selected source");
+        let builtin = brokk_bifrost_resolution::resolution::universe::lookup(
+            Language::Rust,
+            brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type,
+            "u8",
+        )
+        .expect("Rust builtin");
+        let builtin_id = heads
+            .intern_owner(&SelectedTypeOwner::Intrinsic(builtin), &cancellation)
+            .unwrap()
+            .expect("builtin token");
+        assert!(matches!(
+            heads.selected_owner(builtin_id, &cancellation).unwrap(),
+            Some(SelectedTypeOwner::Intrinsic(_))
+        ));
+        assert!(
+            !ledger
+                .keys()
+                .iter()
+                .any(|key| matches!(key, ReadKey::Models(_))),
+            "a non-model selected read must not read model authority"
+        );
+        let mut source = Source {
+            heads: Heads(heads, std::cell::Cell::new(0), std::cell::Cell::new(0)),
+            cancellation: &cancellation,
+        };
+        let builtin_instantiation = SelectedReceiverInstantiation {
+            application_slot: builtin_id,
+            substitutions: Vec::new(),
+        };
+        let builtin_request = SelectedReceiverStepRequest {
+            reference: builtin_id,
+            call: None,
+            qualifier_slot: builtin_id,
+            value: ResolutionSlotValue::runtime(ResolutionTypeRef::new(builtin_id, 0), true),
+            instantiation: &builtin_instantiation,
+        };
+        assert!(matches!(
+            super::super::RustSupport
+                .selected_receiver_step(builtin_request, &mut source)
+                .unwrap(),
+            SelectedReceiverStepRead::ReadyNone
+        ));
+        assert_eq!(
+            source.heads.1.get(),
+            0,
+            "non-model receiver must not request selected_owner"
+        );
+        let no_impl_token = source
+            .heads
+            .intern_owner(
+                &SelectedTypeOwner::Model(ModelSymbolRef {
+                    symbol_id: no_impl_owner.id.clone(),
+                    provider: ModelProvider::from(&no_impl_owner.provenance),
+                }),
+                &cancellation,
+            )
+            .unwrap()
+            .expect("model token");
+        let no_impl_instantiation = SelectedReceiverInstantiation {
+            application_slot: no_impl_token,
+            substitutions: Vec::new(),
+        };
+        let probe_request = SelectedReceiverStepRequest {
+            reference: no_impl_token,
+            call: None,
+            qualifier_slot: no_impl_token,
+            value: ResolutionSlotValue::runtime(ResolutionTypeRef::new(no_impl_token, 0), true),
+            instantiation: &no_impl_instantiation,
+        };
+        let probe_site = brokk_bifrost_resolution::resolution::FactReferenceSiteMetadata::new(
+            brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId::new(0),
+            brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Callable,
+            brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::MemberReference,
+            0,
+            1,
+            false,
+            None,
+            None,
+        );
+        assert!(matches!(super::super::RustSupport.selected_receiver_model_members(probe_request, probe_site, None, &mut source).unwrap(), brokk_bifrost_resolution::resolution::selected_type_reads::SelectedReceiverModelMemberRead::Incomplete));
+        assert_eq!(
+            source.heads.2.get(),
+            0,
+            "the production Rust probe has no context consumer"
+        );
+        assert!(!ledger.keys().iter().any(|key| matches!(key, ReadKey::Lookup { kind: LookupKind::Derivation(id), .. } if id.0 == "derivation:rust_call_context:v1")), "the model probe must not record the context derivation");
+        let no_impl_request = SelectedReceiverStepRequest {
+            reference: no_impl_token,
+            call: None,
+            qualifier_slot: no_impl_token,
+            value: ResolutionSlotValue::runtime(ResolutionTypeRef::new(no_impl_token, 0), true),
+            instantiation: &no_impl_instantiation,
+        };
+        let SelectedReceiverStepRead::ReadyStep(no_impl_step) = super::super::RustSupport
+            .selected_receiver_step(no_impl_request, &mut source)
+            .unwrap()
+        else {
+            panic!("catalog absence must stop incomplete")
+        };
+        assert!(no_impl_step.values.is_empty());
+        assert_ne!(no_impl_step.completion, ResolutionCompletion::Complete);
+        assert_eq!(
+            no_impl_step.stop_reason,
+            Some(brokk_bifrost_resolution::resolution::model::FrozenLabel::CatalogDerefAbsenceUnproved)
+        );
+        for (owner, target) in legacy {
+            let reference = ModelSymbolRef {
+                symbol_id: owner.id.clone(),
+                provider: ModelProvider::from(&owner.provenance),
+            };
+            let token = source
+                .heads
+                .intern_owner(&SelectedTypeOwner::Model(reference), &cancellation)
+                .unwrap()
+                .expect("model token");
+            let instantiation = SelectedReceiverInstantiation {
+                application_slot: token,
+                substitutions: Vec::new(),
+            };
+            let request = SelectedReceiverStepRequest {
+                reference: token,
+                call: None,
+                qualifier_slot: token,
+                value: ResolutionSlotValue::runtime(ResolutionTypeRef::new(token, 0), true),
+                instantiation: &instantiation,
+            };
+            let SelectedReceiverStepRead::ReadyStep(step) = super::super::RustSupport
+                .selected_receiver_step(request, &mut source)
+                .unwrap()
+            else {
+                panic!("model step")
+            };
+            assert_eq!(
+                step.completion,
+                ResolutionCompletion::Complete,
+                "stop={:?}",
+                step.stop_reason
+            );
+            assert!(step.stop_reason.is_none());
+            assert!(step.certificate.is_some());
+            let [value] = step.values.as_slice() else {
+                panic!("one target")
+            };
+            let Some(SelectedTypeOwner::Model(actual)) = source
+                .heads
+                .selected_owner(value.ty().identity(), &cancellation)
+                .unwrap()
+            else {
+                panic!("target owner")
+            };
+            let expected = super::super::trait_applicability::catalog_owner(&*overlay, &target)
+                .expect("legacy target owner");
+            assert_eq!(actual.symbol_id, expected.id);
+        }
+        let recorded_models: Vec<_> = ledger
+            .keys()
+            .into_iter()
+            .filter_map(|key| match key {
+                ReadKey::Models(digest) => Some(digest),
+                _ => None,
+            })
+            .collect();
+        let replay =
+            brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_read_digest(analyzer)
+                .expect("published model read verifies");
+        assert_eq!(
+            recorded_models,
+            vec![replay],
+            "the selected snapshot must verify on replay"
+        );
+    }
+
+    #[test]
+    #[hardwon("#7415: an open modeled Deref member inventory must not certify one observed member")]
+    fn modeled_deref_open_inventory_withholds_certificate() {
+        use brokk_bifrost_analysis::analyzer::languages::ModeledExternalPackageIdentity;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
+            ModelOwnerAnswer, ModelProviderSelection, ModelSymbolRef, ModelTypeOwnerAnswer,
+            SemanticModelOverlayBuildError, SemanticModelOverlayDisposition,
+            SemanticModelOverlayMatch, SemanticModelSymbol,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{FamilyOpen, TypeRef};
+        use brokk_bifrost_analysis::analyzer::store::active_models::ResolvedActiveSemanticModels;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority;
+        use std::collections::HashSet;
+        struct OpenMembers<'a>(&'a dyn SelectedModelAuthority);
+        impl SelectedModelAuthority for OpenMembers<'_> {
+            fn rust_deref_type_named(&self, name: &str) -> Option<Arc<SemanticModelSymbol>> {
+                self.0.rust_deref_type_named(name)
+            }
+            fn rust_deref_type_id(&self, id: &str) -> Option<Arc<SemanticModelSymbol>> {
+                self.0.rust_deref_type_id(id)
+            }
+            fn rust_deref_members(&self, owner: &str) -> Option<Vec<Arc<SemanticModelSymbol>>> {
+                let records = self
+                    .0
+                    .rust_deref_members(owner)
+                    .expect("fixture inventory")
+                    .into_iter()
+                    .filter(|member| member.name == "deref")
+                    .collect::<Vec<_>>();
+                assert_eq!(records.len(), 1, "one real Deref member");
+                let inventory = SemanticModelOverlayMatch {
+                    records,
+                    disposition: SemanticModelOverlayDisposition::Open(
+                        FamilyOpen::content_for_realm("injected open members", "rust"),
+                    ),
+                };
+                brokk_bifrost_analysis::analyzer::semantic_model::overlay::jvm_external::rust_deref_members_from_inventory_for_test(inventory)
+            }
+            fn model_declared_types_named(
+                &self,
+                _: &str,
+                _: &[&str],
+            ) -> Result<Arc<HashSet<(String, String)>>, SemanticModelOverlayBuildError>
+            {
+                unreachable!()
+            }
+            fn active_models(&self) -> Option<Arc<ResolvedActiveSemanticModels>> {
+                unreachable!()
+            }
+            fn model_selected_groups(
+                &self,
+                _: &str,
+                _: &TypeRef,
+                _: &ModelProviderSelection,
+                _: &CancellationToken,
+            ) -> Result<Vec<Vec<SemanticModelSymbol>>, SemanticModelOverlayBuildError> {
+                unreachable!()
+            }
+            fn model_type_owner(
+                &self,
+                _: &str,
+                _: &TypeRef,
+                _: &ModelProviderSelection,
+                _: &CancellationToken,
+            ) -> Result<ModelTypeOwnerAnswer<SemanticModelSymbol>, SemanticModelOverlayBuildError>
+            {
+                unreachable!()
+            }
+            fn model_member_declarations(
+                &self,
+                _: &ModelSymbolRef,
+                _: &ModelProviderSelection,
+                _: &CancellationToken,
+            ) -> Result<Option<ModelOwnerAnswer>, SemanticModelOverlayBuildError> {
+                unreachable!()
+            }
+            fn model_callable_results(
+                &self,
+                _: &ModelSymbolRef,
+                _: &ModelProviderSelection,
+                _: &CancellationToken,
+            ) -> Result<Option<Vec<Option<TypeRef>>>, SemanticModelOverlayBuildError> {
+                unreachable!()
+            }
+            fn modeled_external_package_identity(
+                &self,
+                _: Language,
+                _: &str,
+            ) -> Option<ModeledExternalPackageIdentity> {
+                unreachable!()
+            }
+            fn declares_jvm_type(&self, _: &str) -> bool {
+                unreachable!()
+            }
+            fn declared_jvm_owner(
+                &self,
+                _: &str,
+            ) -> Option<brokk_bifrost_resolution::resolution::ExternalOwnerIdentity> {
+                unreachable!()
+            }
+            fn active_model_set_hash(&self) -> &str {
+                unreachable!()
+            }
+        }
+        let fixture =
+            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "pub fn f() {}")]);
+        activate_deref_fixture(&fixture, Some(true), true);
+        let analyzer = fixture.analyzer.analyzer();
+        let overlay = analyzer.semantic_model_overlay().unwrap();
+        let active = analyzer.active_semantic_models().unwrap();
+        let owner = overlay
+            .symbols_named("alloc.string.String")
+            .unique()
+            .unwrap();
+        let actual = TypeRef::Declared {
+            id: owner.id.clone(),
+            arguments: vec![],
+            nullable: false,
+        };
+        let cancellation = CancellationToken::default();
+        let closed = super::super::trait_applicability::catalog_deref_step(
+            &*overlay,
+            &active,
+            &owner,
+            &actual,
+            &cancellation,
+        );
+        assert!(
+            matches!(
+                closed,
+                super::super::trait_applicability::CatalogDerefAnswer::Proved {
+                    certificate: Some(_),
+                    ..
+                }
+            ),
+            "fixture must establish a complete certificate"
+        );
+        let open = super::super::trait_applicability::catalog_deref_step(
+            &OpenMembers(&*overlay),
+            &active,
+            &owner,
+            &actual,
+            &cancellation,
+        );
+        assert!(
+            matches!(
+                open,
+                super::super::trait_applicability::CatalogDerefAnswer::Proved {
+                    certificate: None,
+                    ..
+                }
+            ),
+            "open inventory must withhold certificate"
+        );
+    }
+
+    #[test]
+    fn selected_deref_model_absence_records_only_on_use() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::{ReadKey, ReadLedger};
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
+        let fixture =
+            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "pub fn f() {}")]);
+        let analyzer = fixture.analyzer.analyzer();
+        let cancellation = CancellationToken::default();
+        let ledger = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+        let proof = RustTypeProof::new(analyzer).expect("selected proof factory");
+        let SelectedOperationOpenOutcome::Ready(operation) =
+            proof.resolver.factory().open(&cancellation).unwrap()
+        else {
+            panic!("selected operation")
+        };
+        assert!(
+            !ledger
+                .keys()
+                .iter()
+                .any(|key| matches!(key, ReadKey::Models(_)))
+        );
+        let heads = operation
+            .selected_type_heads_for_test()
+            .expect("selected source");
+        assert!(heads.rust_deref_models().is_none());
+        let recorded_models: Vec<_> = ledger
+            .keys()
+            .into_iter()
+            .filter_map(|key| match key {
+                ReadKey::Models(digest) => Some(digest),
+                _ => None,
+            })
+            .collect();
+        let replay =
+            brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_read_digest(analyzer)
+                .expect("absent model read verifies");
+        assert_eq!(
+            recorded_models,
+            vec![replay],
+            "the absent snapshot must verify on replay"
+        );
     }
 
     #[test]
@@ -11414,9 +14492,11 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
             );
             let original = original_model_reads.get_or_insert(model_reads);
             let mut inputs = brokk_bifrost_analysis::test_support::read_ledger_test_inputs();
-            inputs.models = brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest(
-                Some(identities.last().unwrap()),
-            );
+            let snapshot = fixture.analyzer.analyzer().active_semantic_model_snapshot();
+            inputs.models = fixture
+                .analyzer
+                .analyzer()
+                .model_snapshot_digest(snapshot.as_deref());
             let verdict = verify_read_set(
                 &fixture.analyzer,
                 &ChangedFacts::between(&fixture.analyzer, &fixture.analyzer),
@@ -12017,7 +15097,8 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
             RustProofAttempt::Incomplete {
                 value: None,
                 reason: "external_receiver_generic_arity_mismatch",
-                cause: None
+                cause: None,
+                ..
             }
         ));
         assert!(matches!(
@@ -12025,7 +15106,8 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
             RustProofAttempt::Incomplete {
                 value: None,
                 reason: "external_receiver_generic_arity_mismatch",
-                cause: None
+                cause: None,
+                ..
             }
         ));
         let owners = attempts
@@ -12248,7 +15330,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
             .published()
             .expect("overlay");
         let active = analyzer.active_semantic_models().expect("models");
-        let model = super::super::trait_applicability::ModelApplicability::new(
+        let model = crate::analyzer::rust::trait_applicability::ModelApplicability::new(
             analyzer,
             proof.rust,
             &overlay,
@@ -12425,7 +15507,8 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
                     RustProofAttempt::Incomplete {
                         value: None,
                         reason: "model_alias_unresolvable_target",
-                        cause: None
+                        cause: None,
+                        ..
                     }
                 ),
                 "an opaque root still supplies no receiver facts: {attempt:?}"
@@ -12477,8 +15560,10 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
         );
         assert!(receipt.incomplete_reasons().contains(
             &brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                reason: "cancelled",
-                cause: Some(DerivationExecutionCause::Cancelled)
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "cancelled"
+                ),
+                scope: brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP
             }
         ));
     }
@@ -12643,6 +15728,9 @@ fn probe(x: &dyn Returns) {
         let callable = start..SOURCE.len() - 1;
         let source: Arc<str> = Arc::from(SOURCE);
         let routes_for = |token: &CancellationToken| {
+            let meter =
+                Arc::new(brokk_bifrost_core::analyzer::carried_context::RustProducerMeter::new());
+            let _meter = meter.install();
             let mut budget = SemanticBudget::default();
             let mut request = SemanticRequest::new(&mut budget, token);
             let before = rust.walk_caches().route_resolutions();
@@ -12652,8 +15740,15 @@ fn probe(x: &dyn Returns) {
                 &file,
                 &source,
                 callable.clone(),
+                None,
             );
-            (inert, rust.walk_caches().route_resolutions() - before)
+            let performed = meter.performed();
+            (
+                inert,
+                (rust.walk_caches().route_resolutions() - before)
+                    + performed.rust_inventory_statements as u64
+                    + performed.rust_route_questions as u64,
+            )
         };
         let cancelled = CancellationToken::default();
         cancelled.cancel();
@@ -12714,9 +15809,15 @@ fn probe(x: &dyn Returns) {
             if cancel_before_check {
                 token.cancel();
             }
+            let meter =
+                Arc::new(brokk_bifrost_core::analyzer::carried_context::RustProducerMeter::new());
+            let _meter = meter.install();
             let before = rust.walk_caches().route_resolutions();
             proof.standard_macro_matches(&prepared, invocation, "alloc", "format");
-            rust.walk_caches().route_resolutions() - before
+            let performed = meter.performed();
+            (rust.walk_caches().route_resolutions() - before)
+                + performed.rust_inventory_statements as u64
+                + performed.rust_route_questions as u64
         };
         let routes_after_stop = routes_for(true);
         let routes_uncancelled = routes_for(false);
@@ -12740,22 +15841,27 @@ fn probe(x: &dyn Returns) {
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let mut request = SemanticRequest::new(&mut budget, &cancellation);
-        crate::analyzer::rust::with_drop_inventory(&fixture.analyzer, &mut request, |inventory| {
-            let mut proof = RustTypeProof::new(fixture.analyzer.analyzer()).unwrap();
-            proof.drop_inventory = Some(inventory);
-            let prepared = proof
-                .source(&ProjectFile::new(fixture.project_root(), "lib.rs"))
-                .unwrap();
-            let start = source.rfind("Trivial(1)").unwrap();
-            let call = prepared
-                .tree()
-                .root_node()
-                .named_descendant_for_byte_range(start, start + "Trivial(1)".len())
-                .unwrap();
-            let actual =
-                proof.completed_attempt(|| Some(proof.call_class(&prepared, call, PROOF_DEPTH)));
-            assert_eq!(actual.into_value(), Some(RustValueClass::Inert));
-        });
+        crate::analyzer::rust::with_drop_inventory(
+            &fixture.analyzer,
+            &mut request,
+            None,
+            |inventory, _macro_proof| {
+                let mut proof = RustTypeProof::new(fixture.analyzer.analyzer()).unwrap();
+                proof.drop_inventory = Some(inventory);
+                let prepared = proof
+                    .source(&ProjectFile::new(fixture.project_root(), "lib.rs"))
+                    .unwrap();
+                let start = source.rfind("Trivial(1)").unwrap();
+                let call = prepared
+                    .tree()
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + "Trivial(1)".len())
+                    .unwrap();
+                let actual = proof
+                    .completed_attempt(|| Some(proof.call_class(&prepared, call, PROOF_DEPTH)));
+                assert_eq!(actual.into_value(), Some(RustValueClass::Inert));
+            },
+        );
     }
 
     #[test]
@@ -12766,7 +15872,7 @@ fn probe(x: &dyn Returns) {
     )]
     fn owner_drop_inventory_defers_routes_and_requires_a_compatible_absence_verdict() {
         use crate::analyzer::semantic::{SemanticBudget, SemanticRequest};
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
         use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
         use brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12793,7 +15899,11 @@ fn probe(x: &dyn Returns) {
             let mut request = SemanticRequest::new(&mut budget, &cancellation);
             let reads = Arc::new(AtomicUsize::new(0));
             let _subscription = subscribe_test_statements(
-                &rust.analyzer_store().read_conn().unwrap(),
+                &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    rust.analyzer_store().as_ref(),
+                )
+                .read_conn()
+                .unwrap(),
                 Arc::new({
                     let reads = Arc::clone(&reads);
                     move |sql| {
@@ -12806,7 +15916,8 @@ fn probe(x: &dyn Returns) {
             crate::analyzer::rust::with_drop_inventory(
                 &fixture.analyzer,
                 &mut request,
-                |inventory| {
+                None,
+                |inventory, _| {
                     let mut proof = RustTypeProof::new(analyzer).unwrap();
                     proof.drop_inventory = Some(inventory);
                     assert_eq!(
@@ -12825,7 +15936,7 @@ fn probe(x: &dyn Returns) {
                     }
                     drop(proof);
 
-                    let SelectedResolutionOperationOpenOutcome::Ready(operation) = rust
+                    let SelectedOperationOpenOutcome::Ready(operation) = rust
                         .open_selected_rust_operation(&cancellation)
                         .outcome
                         .unwrap()
@@ -12837,7 +15948,7 @@ fn probe(x: &dyn Returns) {
                     proof.drop_inventory = Some(inventory);
                     assert!(matches!(
                         proof.resolver.factory().open(&cancellation).unwrap(),
-                        SelectedResolutionOperationOpenOutcome::Unavailable(
+                        SelectedOperationOpenOutcome::Unavailable(
                             SelectedResolutionUnavailable::NestedRustOperation
                         )
                     ));
@@ -12856,9 +15967,9 @@ fn probe(x: &dyn Returns) {
                         assert!(
                             matches!(
                                 failure,
-                                crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure::Unavailable(
-                                    reason
-                                ) if reason == "NestedRustOperation"
+                                brokk_bifrost_analysis::analyzer::native_points::NativePointOpen::Unavailable {
+                                    kind: "native_unavailable", message
+                                } if message == "NestedRustOperation"
                             ),
                             "{failure:?}"
                         );
@@ -12878,12 +15989,12 @@ fn probe(x: &dyn Returns) {
             read_frame, rust_route_question_identity,
         };
         use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-            SelectedResolutionOperationOpenOutcome, rust_selected_operation_active,
+            SelectedOperationOpenOutcome, SelectedResolutionOperationOpenOutcome,
+            rust_selected_operation_active,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+        use brokk_bifrost_store::analyzer::store::resolution_selection::{
             SelectedResolutionLanguage, SelectedResolutionUnavailable,
         };
-        use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
 
         let text = "pub struct Trivial(u64); fn probe() -> Trivial { Trivial(1) }";
         let fixture = merged_receiver_fixture(text);
@@ -12899,7 +16010,7 @@ fn probe(x: &dyn Returns) {
         let snapshots = rust.inner.selected_workspace_snapshots();
         let snapshot = snapshots["rust"].clone();
         let mut other_operation =
-            rust_route_question_identity(rust, rust.analyzer_store(), snapshot.clone());
+            rust_route_question_identity(rust, rust.analyzer_store().as_ref(), snapshot.clone());
         other_operation.operation = Some(0);
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -12907,14 +16018,15 @@ fn probe(x: &dyn Returns) {
         crate::analyzer::rust::with_drop_inventory(
             &fixture.analyzer,
             &mut request,
-            |drop_inventory| {
+            None,
+            |drop_inventory, _| {
                 for lookup_first in [false, true] {
                     let selected = Cell::new(None);
                     let nested = |unit: &CodeUnit, source: &str, range| {
                         assert!(rust_selected_operation_active());
                         let identity = rust
                             .with_rust_route_inventory(snapshot.clone(), |inventory| {
-                                Ok(std::ptr::from_ref(inventory) as usize)
+                                Ok(std::ptr::from_ref(inventory).cast::<()>() as usize)
                             })
                             .expect("the Drop callback can borrow its operation");
                         assert!(rust.file_routes(&file, None).unwrap().is_complete());
@@ -12936,7 +16048,7 @@ fn probe(x: &dyn Returns) {
                         assert!(!report.store_open_attempted);
                         assert!(matches!(
                             report.outcome.unwrap(),
-                            SelectedResolutionOperationOpenOutcome::Unavailable(
+                            SelectedOperationOpenOutcome::Unavailable(
                                 SelectedResolutionUnavailable::NestedRustOperation
                             )
                         ));
@@ -12944,9 +16056,11 @@ fn probe(x: &dyn Returns) {
                         let input =
                             rust.selected_resolution_operation_input(&snapshots, &languages, &[]);
                         assert!(matches!(
-                            rust.analyzer_store()
-                                .open_selected_resolution_operation(input, &cancellation)
-                                .unwrap(),
+                            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                                rust.analyzer_store().as_ref(),
+                            )
+                            .open_selected_resolution_operation(input, &cancellation)
+                            .unwrap(),
                             SelectedResolutionOperationOpenOutcome::Unavailable(
                                 SelectedResolutionUnavailable::NestedRustOperation
                             )
@@ -12990,7 +16104,10 @@ fn probe(x: &dyn Returns) {
                         .expect("opened operation is ready");
                     assert_eq!(
                         selected.get(),
-                        Some(std::rc::Rc::as_ptr(&operation.ready.inventory) as usize)
+                        Some(
+                            std::rc::Rc::as_ptr(&operation.inventory_handle()) as *const ()
+                                as usize
+                        )
                     );
                     assert!(!rust_selected_operation_active());
                     assert!(
@@ -13003,11 +16120,10 @@ fn probe(x: &dyn Returns) {
     }
 
     #[test]
-    #[hardwon("#14842: a retained vec proof reopened clean routes and refused body-only overlays")]
+    #[hardwon("#14842: a retained vec proof reopened clean routes and refused a body-only edit")]
     fn first_vec_lookup_proves_inert_drop_with_one_selection() {
         use crate::inline_project::InlineTestProject;
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::take_selection_open_counts_for_test;
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::take_selection_open_counts_for_test;
 
         let disk_text = "pub fn probe() { let _values = vec![0u8]; }";
         let fixture = InlineTestProject::with_language(Language::Rust)
@@ -13047,21 +16163,19 @@ fn probe(x: &dyn Returns) {
         };
         check(&base, disk_text, "clean checkout");
 
-        let overlay = OverlayProject::new(fixture.project_dyn());
-        let overlay_text = "pub fn probe() { let _values = vec![1u8]; }";
-        assert!(overlay.set(file.abs_path(), overlay_text.to_owned()));
-        let analyzer = base.clone_with_project(Arc::new(overlay.snapshot()));
-        check(&analyzer, overlay_text, "body-only overlay");
+        let edited_text = "pub fn probe() { let _values = vec![1u8]; }";
+        file.write(edited_text).unwrap();
+        let analyzer = base.clone_with_project(fixture.certified_project_dyn());
+        check(&analyzer, edited_text, "body-only edit");
     }
 
     #[test]
-    #[hardwon("#14842: restoring a point lookup's scope refused a later overlay vec proof")]
-    fn overlay_vec_drop_proof_survives_a_preceding_nominal_lookup() {
+    #[hardwon("#14842: restoring a point lookup's scope refused a later edited vec proof")]
+    fn edited_vec_drop_proof_survives_a_preceding_nominal_lookup() {
         use crate::inline_project::InlineTestProject;
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
 
         let disk = "struct Input; fn probe(_: Input) { let _values = vec![0u8]; }";
-        let overlay_text = "struct Input; fn probe(_: Input) { let _values = vec![1u8]; }";
+        let edited_text = "struct Input; fn probe(_: Input) { let _values = vec![1u8]; }";
         let fixture = InlineTestProject::with_language(Language::Rust)
             .file(
                 "Cargo.toml",
@@ -13069,16 +16183,18 @@ fn probe(x: &dyn Returns) {
             )
             .file("src/lib.rs", disk)
             .build();
-        let (_workspace, base) =
+        let (_workspace, _base) =
             crate::analyzer::rust::test_support::certified_analyzer(fixture.root());
         let file = fixture.file("src/lib.rs");
-        let overlay = OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(file.abs_path(), overlay_text.to_owned()));
-        let analyzer = base.clone_with_project(Arc::new(overlay.snapshot()));
+        file.write(edited_text).unwrap();
+        // A fresh session over the saved file, not the warm clone: the proof
+        // observes a clean generation with no content stage already published.
+        let (_edited_workspace, analyzer) =
+            crate::analyzer::rust::test_support::certified_analyzer(fixture.root());
         for lookup_first in [false, true] {
             let proof = RustTypeProof::new(&analyzer).unwrap();
             let source = proof.source(&file).unwrap();
-            assert_eq!(source.text(), overlay_text);
+            assert_eq!(source.text(), edited_text);
             let procedure = source.tree().root_node().named_child(1).unwrap();
             let parameter = procedure
                 .child_by_field_name("parameters")
@@ -13099,18 +16215,17 @@ fn probe(x: &dyn Returns) {
                     DefinitionLookupStatus::Resolved
                 );
                 let retained = proof.resolver.operation.borrow();
-                let inventory = &retained
+                let inventory = retained
                     .as_ref()
                     .unwrap()
                     .result
                     .as_ref()
                     .unwrap()
-                    .ready
-                    .inventory;
+                    .inventory();
                 let (content_epoch, direct_epoch) = inventory.staged_read_epoch();
-                assert_eq!(
-                    content_epoch, 0,
-                    "point lookup must leave no published stage"
+                assert!(
+                    content_epoch <= 1,
+                    "point lookup published more than its source stage: {content_epoch}"
                 );
                 assert!(direct_epoch > 0, "point lookup must write its scope");
             };
@@ -13120,7 +16235,7 @@ fn probe(x: &dyn Returns) {
             let attempt = proof.completed_attempt(|| {
                 Some(proof.procedure_drops_are_inert(
                     &file,
-                    &Arc::from(overlay_text),
+                    &Arc::from(edited_text),
                     initializer.byte_range(),
                 ))
             });
@@ -13155,6 +16270,7 @@ fn probe(x: &dyn Returns) {
             &Arc::from(text),
             start..start + "1u8".len(),
             Some(&|_, _, _| panic!("primitive proof has no Drop inventory question")),
+            None,
         ));
         assert_eq!(rust_definition_operation_open_count_for_test(), 0);
     }
@@ -13353,7 +16469,7 @@ fn probe() { Factory::borrowed(&Factory); Factory::borrowed(&Other); }
         }
         let overlay = proof.analyzer.semantic_model_overlay().unwrap();
         let active = proof.analyzer.active_semantic_models().unwrap();
-        let mut applicability = super::super::trait_applicability::ModelApplicability::new(
+        let mut applicability = crate::analyzer::rust::trait_applicability::ModelApplicability::new(
             proof.analyzer,
             proof.rust,
             &overlay,
@@ -13727,7 +16843,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                     &cancellation,
                 )
                 .unwrap();
-            let mut operation = match factory.open(&cancellation).unwrap() {
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
                 brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
                 _ => panic!("selected fixture operation must open"),
             };
@@ -13789,7 +16905,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             analyzer,
             &cancellation,
         )?;
-        let mut operation=match factory.open(&cancellation).ok()? {
+        let mut operation=match factory.open_concrete_for_test(&cancellation).ok()? {
             brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation)=>*operation,
             _=>return None,
         };
@@ -13820,6 +16936,929 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             Some(application),
             Some(&cancellation),
         )
+    }
+
+    fn issue_16311_name_only_applicability(
+        analyzer: &dyn IAnalyzer,
+        owner: &str,
+    ) -> brokk_bifrost_resolution::active_models::RustExternalMemberApplicability {
+        issue_16311_name_only_target_applicability(analyzer, owner, "only", true)
+    }
+
+    fn issue_16311_name_only_target_applicability(
+        analyzer: &dyn IAnalyzer,
+        owner: &str,
+        member: &str,
+        has_receiver: bool,
+    ) -> brokk_bifrost_resolution::active_models::RustExternalMemberApplicability {
+        use brokk_bifrost_analysis::analyzer::languages::LanguageSupport;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            SemanticLanguage, UnmaterializedExternalTarget,
+        };
+        let overlay = analyzer.semantic_model_overlay_read().published().unwrap();
+        let mut target = UnmaterializedExternalTarget::new_modeled(
+            owner,
+            member,
+            SemanticLanguage::Standard(Language::Rust),
+            0,
+            has_receiver,
+        )
+        .unwrap();
+        let applicability = crate::analyzer::rust::RustSupport
+            .model_name_only_target_applicability(analyzer, &overlay, &target);
+        target.set_rust_member_applicability(applicability);
+        if applicability
+            == brokk_bifrost_resolution::active_models::RustExternalMemberApplicability::Unknown
+        {
+            let matched = analyzer
+                .active_semantic_models()
+                .unwrap()
+                .procedure_summaries_for_external_target(&target);
+            assert_eq!(matched.applicability, brokk_bifrost_analysis::analyzer::semantic_model::ProcedureSummaryApplicability::Incomplete);
+        }
+        applicability
+    }
+
+    #[test]
+    #[hardwon(
+        "#16311: a trait impl member without its self pattern matched every generic instantiation"
+    )]
+    fn issue_16311_unjoined_trait_members_stay_unknown() {
+        use serde_json::json;
+        let source = "use std::fs::Pick; fn probe(a: std::fs::Partial<i32>, b: std::fs::Partial<bool>) { a.only(); b.only(); }";
+        for (duplicate, inherent) in [(false, false), (true, false), (false, true)] {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let mut pack = opaque_receiver_pack();
+            pack["schema_version"] = json!(45);
+            let declarations = &mut pack["shards"][0]["payload"];
+            let trait_type = rust_type("std.fs.Pick", "trait");
+            let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+            let types = declarations["types"].as_array_mut().unwrap();
+            let partial = types
+                .iter_mut()
+                .find(|ty| ty["name"] == "std.fs.Partial")
+                .unwrap();
+            partial["implemented_traits"] = json!([{
+                "self_pattern":{"kind":"constructor", "owner":{"kind":"named", "name":"std.fs.Partial"}, "arguments":[{"kind":"constructor", "owner":{"kind":"named", "name":"i32"}, "arguments":[]}]},
+                "trait_type":{"kind":"named", "name":"std.fs.Pick"}
+            }]);
+            if duplicate {
+                partial["implemented_traits"].as_array_mut().unwrap().push(json!({
+                    "self_pattern":{"kind":"constructor", "owner":{"kind":"named", "name":"std.fs.Partial"}, "arguments":[{"kind":"constructor", "owner":{"kind":"named", "name":"bool"}, "arguments":[]}]},
+                    "trait_type":{"kind":"named", "name":"std.fs.Pick"}
+                }));
+            }
+            types.push(trait_type);
+            let members = declarations["members"].as_array_mut().unwrap();
+            let member = members
+                .iter_mut()
+                .find(|member| member["name"] == "only")
+                .unwrap();
+            member["implemented_trait"] = json!({"kind":"named", "name":"std.fs.Pick"});
+            let mut trait_member = member.clone();
+            trait_member["id"] = json!("member.fixture.pick-only");
+            trait_member["owner"] = json!(trait_id);
+            trait_member["locator"]["symbol"] = json!("std.fs.Pick.only");
+            trait_member
+                .as_object_mut()
+                .unwrap()
+                .remove("implemented_trait");
+            let mut duplicate_member = member.clone();
+            duplicate_member["id"] = json!("member.fixture.other-only");
+            members.push(trait_member);
+            if duplicate {
+                members.push(duplicate_member);
+            } else if inherent {
+                duplicate_member
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("implemented_trait");
+                duplicate_member["inherent_impl_self_arguments"] =
+                    json!([{"kind":"type_parameter", "name":"T"}]);
+                duplicate_member["inherent_impl_bounds"] = json!([]);
+                members.push(duplicate_member);
+            }
+            activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+            let analyzer = fixture.analyzer.analyzer();
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            assert_eq!(
+                issue_16311_name_only_applicability(analyzer, "std.fs.Partial"),
+                brokk_bifrost_resolution::active_models::RustExternalMemberApplicability::Unknown
+            );
+            for (call, argument) in [("a.only", "i32"), ("b.only", "bool")] {
+                let actual = serde_json::from_value(json!({"kind":"named", "name":"std.fs.Partial", "arguments":[{"kind":"named", "name":argument}]})).unwrap();
+                let selected = select_opaque_application(
+                    analyzer,
+                    &file,
+                    source,
+                    call,
+                    "only",
+                    "std.fs.Partial",
+                    &actual,
+                );
+                if (argument == "i32" || duplicate) && !inherent {
+                    let selected =
+                        selected.expect("positive specialized fact can select the trait item");
+                    assert_eq!(selected.owner, "std.fs.Pick");
+                    assert!(selected.external_member_identity.is_none());
+                    assert_eq!(
+                        selected.proof("only", 0).dispatch_extensibility(),
+                        Some(brokk_bifrost_core::analyzer::model::DispatchExtensibility::Open)
+                    );
+                } else {
+                    assert!(
+                        selected.is_none(),
+                        "{call}, duplicate={duplicate}, inherent={inherent}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#16311: positive trait facts cannot identify an unjoined impl member or rule out a provided method"
+    )]
+    fn issue_16311_positive_fact_selects_only_trait_item() {
+        use serde_json::json;
+        let source = "use std::fs::Pick; fn probe(x: std::fs::Partial<bool>) { x.only(); }";
+        for has_impl_member in [false, true] {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let mut pack = opaque_receiver_pack();
+            let declarations = &mut pack["shards"][0]["payload"];
+            let trait_type = rust_type("std.fs.Pick", "trait");
+            let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+            let types = declarations["types"].as_array_mut().unwrap();
+            let partial = types
+                .iter_mut()
+                .find(|ty| ty["name"] == "std.fs.Partial")
+                .unwrap();
+            partial["implemented_traits"] = json!([{
+                "type_parameters": ["T"],
+                "self_pattern": {"kind":"constructor", "owner":{"kind":"named", "name":"std.fs.Partial"}, "arguments":[{"kind":"parameter", "name":"T"}]},
+                "bounds": [{"subject":{"kind":"type_parameter", "name":"T"}, "bound":{"trait_type":{"kind":"named", "name":"core.marker.Sized"}}, "maybe":false}],
+                "trait_type":{"kind":"named", "name":"std.fs.Pick"}
+            }]);
+            types.push(trait_type);
+            let members = declarations["members"].as_array_mut().unwrap();
+            let index = members
+                .iter()
+                .position(|member| member["name"] == "only")
+                .unwrap();
+            let mut trait_member = members[index].clone();
+            trait_member["id"] = json!("member.fixture.pick-only");
+            trait_member["owner"] = json!(trait_id);
+            trait_member["locator"]["symbol"] = json!("std.fs.Pick.only");
+            if has_impl_member {
+                members[index]["implemented_trait"] = json!({"kind":"named", "name":"std.fs.Pick"});
+            } else {
+                members.remove(index);
+            }
+            members.push(trait_member);
+            activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+            let analyzer = fixture.analyzer.analyzer();
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let actual = serde_json::from_value(json!({"kind":"named", "name":"std.fs.Partial", "arguments":[{"kind":"named", "name":"bool"}]})).unwrap();
+            let selected = select_opaque_application(
+                analyzer,
+                &file,
+                source,
+                "x.only",
+                "only",
+                "std.fs.Partial",
+                &actual,
+            )
+            .expect("positive impl fact selects the trait item");
+            assert_eq!(selected.owner, "std.fs.Pick");
+            assert!(selected.external_member_identity.is_none());
+            assert_eq!(
+                selected.proof("only", 0).dispatch_extensibility(),
+                Some(brokk_bifrost_core::analyzer::model::DispatchExtensibility::Open)
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#16311: a provided trait method resolved through the erased hierarchy for an instantiation without the impl"
+    )]
+    fn issue_16311_named_trait_provided_method_proves_the_instantiation() {
+        use crate::analyzer::rust::modeled_members::{UfcsTrait, select};
+        use serde_json::json;
+        // `f` is a provided method: no impl row on Partial. The only impl is
+        // for Partial<i32>, yet the owner's erased hierarchy names the trait.
+        for (spelling, source) in [
+            (
+                "bracketed",
+                "fn probe(x: std::fs::Partial<bool>, y: std::fs::Partial<i32>) { <std::fs::Partial<bool> as std::fs::Pick>::only(x); <std::fs::Partial<i32> as std::fs::Pick>::only(y); }",
+            ),
+            (
+                "first argument",
+                "fn probe(x: std::fs::Partial<bool>, y: std::fs::Partial<i32>) { std::fs::Pick::only(x); std::fs::Pick::only(y); }",
+            ),
+        ] {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let mut pack = opaque_receiver_pack();
+            let declarations = &mut pack["shards"][0]["payload"];
+            let trait_type = rust_type("std.fs.Pick", "trait");
+            let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+            let types = declarations["types"].as_array_mut().unwrap();
+            let partial = types
+                .iter_mut()
+                .find(|ty| ty["name"] == "std.fs.Partial")
+                .unwrap();
+            partial["hierarchy"] = json!([{"hierarchy_kind":"implements","target":{"kind":"named","name":"std.fs.Pick","arguments":[]}}]);
+            partial["implemented_traits"] = json!([{
+                "type_parameters": [],
+                "self_pattern": {"kind":"constructor", "owner":{"kind":"named", "name":"std.fs.Partial"}, "arguments":[{"kind":"constructor","owner":{"kind":"named","name":"i32"},"arguments":[]}]},
+                "trait_type": {"kind":"named", "name":"std.fs.Pick"}
+            }]);
+            types.push(trait_type);
+            let members = declarations["members"].as_array_mut().unwrap();
+            let index = members
+                .iter()
+                .position(|member| member["name"] == "only")
+                .unwrap();
+            let mut trait_member = members.remove(index);
+            trait_member["id"] = json!("member.fixture.pick-only");
+            trait_member["owner"] = json!(trait_id);
+            trait_member["locator"]["symbol"] = json!("std.fs.Pick.only");
+            trait_member["self_form"] = json!({"kind":"value"});
+            members.push(trait_member);
+            activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+            let analyzer = fixture.analyzer.analyzer();
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let cancellation = CancellationToken::default();
+            let factory =
+                crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+                    analyzer,
+                    &cancellation,
+                )
+                .unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+                _ => panic!("selected fixture operation must open"),
+            };
+            let named_trait = UfcsTrait {
+                owner: "std.fs.Pick".into(),
+                arguments: None,
+            };
+            for (call, expected) in [("(x)", None), ("(y)", Some("std.fs.Pick"))] {
+                let start = source.find(&format!("only{call}")).unwrap();
+                let site = ResolvedReferenceSite {
+                    path: "only".into(),
+                    text: "only".into(),
+                    range: Range {
+                        start_byte: start,
+                        end_byte: start + 4,
+                        start_line: 0,
+                        end_line: 0,
+                    },
+                    focus_start_byte: start,
+                    focus_end_byte: start + 4,
+                };
+                let selected = select(
+                    analyzer,
+                    &file,
+                    source,
+                    &site,
+                    "std.fs.Partial",
+                    true,
+                    0,
+                    &factory,
+                    &mut operation,
+                    Some(&named_trait),
+                    None,
+                    Some(&cancellation),
+                );
+                assert_eq!(
+                    selected.as_ref().map(|member| member.owner.as_str()),
+                    expected,
+                    "{spelling}: only{call}"
+                );
+                if let Some(selected) = &selected {
+                    // Never exact: no impl header proves the body.
+                    assert_eq!(
+                        selected.proof("only", 0).dispatch_extensibility(),
+                        Some(brokk_bifrost_core::analyzer::model::DispatchExtensibility::Open)
+                    );
+                    assert!(selected.proof("only", 0).declaration_only);
+                }
+                // The caller probes the receiverless shape first. The trait has
+                // no receiverless `only`, so that probe is no candidate and
+                // leaves no stop behind for the receiver trial that follows.
+                let (probe, receipt) = QueryReadReceipt::capture(analyzer, || {
+                    select(
+                        analyzer,
+                        &file,
+                        source,
+                        &site,
+                        "std.fs.Partial",
+                        false,
+                        1,
+                        &factory,
+                        &mut operation,
+                        Some(&named_trait),
+                        None,
+                        Some(&cancellation),
+                    )
+                });
+                assert!(probe.is_none(), "{spelling}: only{call}");
+                assert!(
+                    receipt.incomplete_reasons().is_empty(),
+                    "{spelling}: only{call}: {:?}",
+                    receipt.incomplete_reasons()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#16311: a receiverless named-trait call with a fact and no row gave an exact package-function proof"
+    )]
+    fn issue_16311_named_trait_receiverless_call_is_declaration_only() {
+        use crate::analyzer::rust::modeled_members::{UfcsTrait, select};
+        use serde_json::json;
+        let source = "fn probe() { <std::fs::Partial<u8> as std::fs::Pick>::make(); }";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let mut pack = opaque_receiver_pack();
+        let declarations = &mut pack["shards"][0]["payload"];
+        let trait_type = rust_type("std.fs.Pick", "trait");
+        let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+        let types = declarations["types"].as_array_mut().unwrap();
+        let partial = types
+            .iter_mut()
+            .find(|ty| ty["name"] == "std.fs.Partial")
+            .unwrap();
+        partial["implemented_traits"] = json!([{
+            "type_parameters": ["T"],
+            "self_pattern": {"kind":"constructor", "owner":{"kind":"named", "name":"std.fs.Partial"}, "arguments":[{"kind":"parameter", "name":"T"}]},
+            "trait_type": {"kind":"named", "name":"std.fs.Pick"}
+        }]);
+        types.push(trait_type);
+        // `make` is a receiverless provided method: the owner records no row.
+        let members = declarations["members"].as_array_mut().unwrap();
+        let index = members
+            .iter()
+            .position(|member| member["name"] == "only")
+            .unwrap();
+        let mut trait_member = members.remove(index);
+        trait_member["id"] = json!("member.fixture.pick-make");
+        trait_member["name"] = json!("make");
+        trait_member["owner"] = json!(trait_id);
+        trait_member["is_static"] = json!(true);
+        trait_member.as_object_mut().unwrap().remove("receiver");
+        trait_member.as_object_mut().unwrap().remove("self_form");
+        trait_member["locator"]["symbol"] = json!("std.fs.Pick.make");
+        members.push(trait_member);
+        activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let cancellation = CancellationToken::default();
+        let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+            analyzer,
+            &cancellation,
+        )
+        .unwrap();
+        let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+            _ => panic!("selected fixture operation must open"),
+        };
+        let start = source.find("::make").unwrap() + 2;
+        let site = ResolvedReferenceSite {
+            path: "make".into(),
+            text: "make".into(),
+            range: Range {
+                start_byte: start,
+                end_byte: start + 4,
+                start_line: 0,
+                end_line: 0,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + 4,
+        };
+        let named_trait = UfcsTrait {
+            owner: "std.fs.Pick".into(),
+            arguments: None,
+        };
+        let selected = select(
+            analyzer,
+            &file,
+            source,
+            &site,
+            "std.fs.Partial",
+            false,
+            0,
+            &factory,
+            &mut operation,
+            Some(&named_trait),
+            None,
+            Some(&cancellation),
+        )
+        .expect("the proven fact selects the trait item");
+        assert_eq!(selected.owner, "std.fs.Pick");
+        let proof = selected.static_proof("make", 0);
+        assert!(proof.declaration_only);
+        assert_eq!(
+            proof.dispatch_extensibility(),
+            Some(brokk_bifrost_core::analyzer::model::DispatchExtensibility::Open)
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#16311: a proven positive fact without a hierarchy edge left the named trait item unresolved"
+    )]
+    fn issue_16311_named_trait_fact_without_hierarchy_edge_selects_the_trait_item() {
+        use crate::analyzer::rust::modeled_members::{UfcsTrait, select};
+        use serde_json::json;
+        let source = "fn probe(x: std::fs::Partial<bool>) { <std::fs::Partial<bool> as std::fs::Pick>::only(x); }";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let mut pack = opaque_receiver_pack();
+        let declarations = &mut pack["shards"][0]["payload"];
+        let trait_type = rust_type("std.fs.Pick", "trait");
+        let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+        let types = declarations["types"].as_array_mut().unwrap();
+        let partial = types
+            .iter_mut()
+            .find(|ty| ty["name"] == "std.fs.Partial")
+            .unwrap();
+        // The positive fact is the only record of the implementation: no
+        // hierarchy edge links Partial to Pick (as after a cross-document join).
+        partial["implemented_traits"] = json!([{
+            "type_parameters": ["T"],
+            "self_pattern": {"kind":"constructor", "owner":{"kind":"named", "name":"std.fs.Partial"}, "arguments":[{"kind":"parameter", "name":"T"}]},
+            "trait_type": {"kind":"named", "name":"std.fs.Pick"}
+        }]);
+        types.push(trait_type);
+        let members = declarations["members"].as_array_mut().unwrap();
+        let index = members
+            .iter()
+            .position(|member| member["name"] == "only")
+            .unwrap();
+        let mut trait_member = members[index].clone();
+        trait_member["id"] = json!("member.fixture.pick-only");
+        trait_member["owner"] = json!(trait_id);
+        trait_member["locator"]["symbol"] = json!("std.fs.Pick.only");
+        members[index]["implemented_trait"] = json!({"kind":"named", "name":"std.fs.Pick"});
+        members.push(trait_member);
+        activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let cancellation = CancellationToken::default();
+        let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+            analyzer,
+            &cancellation,
+        )
+        .unwrap();
+        let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+            _ => panic!("selected fixture operation must open"),
+        };
+        let start = source.find("::only").unwrap() + 2;
+        let site = ResolvedReferenceSite {
+            path: "only".into(),
+            text: "only".into(),
+            range: Range {
+                start_byte: start,
+                end_byte: start + 4,
+                start_line: 0,
+                end_line: 0,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + 4,
+        };
+        let named_trait = UfcsTrait {
+            owner: "std.fs.Pick".into(),
+            arguments: None,
+        };
+        let actual = serde_json::from_value(json!({"kind":"named", "name":"std.fs.Partial", "arguments":[{"kind":"named", "name":"bool"}]})).unwrap();
+        let selected = select(
+            analyzer,
+            &file,
+            source,
+            &site,
+            "std.fs.Partial",
+            true,
+            0,
+            &factory,
+            &mut operation,
+            Some(&named_trait),
+            Some(&actual),
+            Some(&cancellation),
+        )
+        .expect("the proven fact selects the named trait item");
+        assert_eq!(selected.owner, "std.fs.Pick");
+        assert_eq!(
+            selected.proof("only", 0).dispatch_extensibility(),
+            Some(brokk_bifrost_core::analyzer::model::DispatchExtensibility::Open)
+        );
+    }
+
+    #[test]
+    #[hardwon("#16311: an unjoined associated trait function cannot certify its impl record")]
+    fn issue_16311_positive_associated_function_selects_trait_item() {
+        use serde_json::json;
+        let source = "use std::fs::Pick; fn probe() { std::fs::Partial::<bool>::only(); }";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let mut pack = opaque_receiver_pack();
+        let declarations = &mut pack["shards"][0]["payload"];
+        let trait_type = rust_type("std.fs.Pick", "trait");
+        let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+        let types = declarations["types"].as_array_mut().unwrap();
+        let partial = types
+            .iter_mut()
+            .find(|ty| ty["name"] == "std.fs.Partial")
+            .unwrap();
+        partial["implemented_traits"] = json!([{
+            "type_parameters":["T"],
+            "self_pattern":{"kind":"constructor", "owner":{"kind":"named", "name":"std.fs.Partial"}, "arguments":[{"kind":"parameter", "name":"T"}]},
+            "trait_type":{"kind":"named", "name":"std.fs.Pick"}
+        }]);
+        types.push(trait_type);
+        let members = declarations["members"].as_array_mut().unwrap();
+        let member = members
+            .iter_mut()
+            .find(|member| member["name"] == "only")
+            .unwrap();
+        member["is_static"] = json!(true);
+        member.as_object_mut().unwrap().remove("receiver");
+        member.as_object_mut().unwrap().remove("self_form");
+        member["implemented_trait"] = json!({"kind":"named", "name":"std.fs.Pick"});
+        let mut declaration = member.clone();
+        declaration["id"] = json!("member.fixture.pick-only");
+        declaration["owner"] = json!(trait_id);
+        declaration["locator"]["symbol"] = json!("std.fs.Pick.only");
+        declaration
+            .as_object_mut()
+            .unwrap()
+            .remove("implemented_trait");
+        members.push(declaration);
+        activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let cancellation = CancellationToken::default();
+        let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+            analyzer,
+            &cancellation,
+        )
+        .unwrap();
+        let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+            _ => panic!("selected fixture operation must open"),
+        };
+        let start = source.find("only").unwrap();
+        let site = ResolvedReferenceSite {
+            path: "only".into(),
+            text: "only".into(),
+            range: Range {
+                start_byte: start,
+                end_byte: start + 4,
+                start_line: 0,
+                end_line: 0,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + 4,
+        };
+        let actual = serde_json::from_value(json!({"kind":"named", "name":"std.fs.Partial", "arguments":[{"kind":"named", "name":"bool"}]})).unwrap();
+        let selected = crate::analyzer::rust::modeled_members::select(
+            analyzer,
+            &file,
+            source,
+            &site,
+            "std.fs.Partial",
+            false,
+            0,
+            &factory,
+            &mut operation,
+            None,
+            Some(&actual),
+            Some(&cancellation),
+        )
+        .expect("positive impl fact selects the trait function");
+        assert_eq!(selected.owner, "std.fs.Pick");
+        assert!(selected.external_member_identity.is_none());
+        let proof = selected.static_proof("only", 0);
+        assert_eq!(proof.call_application(), brokk_bifrost_analysis::analyzer::usages::get_definition::CallApplicationKind::PackageFunction);
+        assert_eq!(
+            proof.dispatch_extensibility(),
+            Some(brokk_bifrost_core::analyzer::model::DispatchExtensibility::Open)
+        );
+    }
+
+    #[test]
+    #[hardwon("#16311: a name-only trait target applied its summary to an overriding impl")]
+    fn issue_16311_name_only_trait_target_applies_only_with_a_receiver() {
+        use brokk_bifrost_analysis::analyzer::languages::LanguageSupport;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            SemanticLanguage, UnmaterializedExternalTarget,
+        };
+        use brokk_bifrost_resolution::active_models::RustExternalMemberApplicability::{
+            Applies, Unknown,
+        };
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[("lib.rs", "fn probe() { std::fs::Pick::only(); }")],
+        );
+        let mut pack = opaque_receiver_pack();
+        pack["shards"][0]["payload"]["types"]
+            .as_array_mut()
+            .unwrap()
+            .push(rust_type("std.fs.Pick", "trait"));
+        activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let overlay = analyzer.semantic_model_overlay_read().published().unwrap();
+        for (has_receiver, expected) in [(true, Applies), (false, Unknown)] {
+            let target = UnmaterializedExternalTarget::new_modeled(
+                "std.fs.Pick",
+                "only",
+                SemanticLanguage::Standard(Language::Rust),
+                0,
+                has_receiver,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::analyzer::rust::RustSupport
+                    .model_name_only_target_applicability(analyzer, &overlay, &target),
+                expected,
+                "receiver={has_receiver}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#16311: a name-only alias or type owner applied from its declaration alone")]
+    fn issue_16311_name_only_type_and_alias_owners_stay_unknown() {
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[("lib.rs", "fn probe() { std::fs::UnknownHead::only(); }")],
+        );
+        activate_model_pack(
+            &fixture,
+            opaque_receiver_pack(),
+            "fixture.rust-opaque-receiver",
+            "std",
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        for owner in ["std.fs.UnknownHead", "std.io.Error", "std.vec.Vec"] {
+            // The helper also checks that the target admits no summary.
+            assert_eq!(
+                issue_16311_name_only_applicability(analyzer, owner),
+                brokk_bifrost_resolution::active_models::RustExternalMemberApplicability::Unknown,
+                "{owner}"
+            );
+        }
+    }
+
+    // Pins the module-owned path. This fixture's module has a selectable
+    // declaration, so it also passed before the early return; the return
+    // covers a module owner whose declaration cannot be selected (ambiguous
+    // provenance or an open record), which this fixture does not build.
+    #[test]
+    fn issue_16311_module_function_name_only_target_applies() {
+        use serde_json::json;
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[("lib.rs", "fn probe() { std::fs::read_all(); }")],
+        );
+        let mut pack = opaque_receiver_pack();
+        let declarations = &mut pack["shards"][0]["payload"];
+        declarations["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": "member.fixture.std-fs-read-all", "owner": "type.fixture.std-fs",
+                "name": "read_all", "member_kind": "function", "visibility": "public",
+                "is_static": true, "callable_family_complete": true,
+                "signature": {"parameters": [], "returns": {"kind": "named", "name": "usize"}},
+                "locator": {"kind": "artifact", "path": "library/std/src/lib.rs", "symbol": "std.fs.read_all"}
+            }));
+        activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let applicability =
+            issue_16311_name_only_target_applicability(analyzer, "std.fs", "read_all", false);
+        assert_eq!(
+            applicability,
+            brokk_bifrost_resolution::active_models::RustExternalMemberApplicability::Applies
+        );
+        // Applicable targets are not rejected as incomplete before matching.
+        let mut target =
+            brokk_bifrost_analysis::analyzer::semantic::UnmaterializedExternalTarget::new_modeled(
+                "std.fs",
+                "read_all",
+                brokk_bifrost_analysis::analyzer::semantic::SemanticLanguage::Standard(
+                    Language::Rust,
+                ),
+                0,
+                false,
+            )
+            .unwrap();
+        target.set_rust_member_applicability(applicability);
+        let matched = analyzer
+            .active_semantic_models()
+            .unwrap()
+            .procedure_summaries_for_external_target(&target);
+        assert_eq!(
+            matched.applicability,
+            brokk_bifrost_analysis::analyzer::semantic_model::ProcedureSummaryApplicability::Complete
+        );
+    }
+
+    #[test]
+    #[hardwon("#16311: missing trait impl self headers must not alter non-generic nominal owners")]
+    fn issue_16311_nongeneric_nominal_trait_member_is_unchanged() {
+        use serde_json::json;
+        let source = "use std::fs::Pick; fn probe(x: std::io::Error) { x.only(); }";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let mut pack = opaque_receiver_pack();
+        let declarations = &mut pack["shards"][0]["payload"];
+        let trait_type = rust_type("std.fs.Pick", "trait");
+        let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+        declarations["types"]
+            .as_array_mut()
+            .unwrap()
+            .push(trait_type);
+        let members = declarations["members"].as_array_mut().unwrap();
+        let mut item = members
+            .iter()
+            .find(|member| member["name"] == "only")
+            .unwrap()
+            .clone();
+        item["id"] = json!("member.fixture.error-only");
+        item["owner"] = json!("type.fixture.std-io-error");
+        item["locator"]["symbol"] = json!("std.io.Error.only");
+        item["implemented_trait"] = json!({"kind":"named", "name":"std.fs.Pick"});
+        let mut declaration = item.clone();
+        declaration["id"] = json!("member.fixture.pick-only");
+        declaration["owner"] = json!(trait_id);
+        declaration["locator"]["symbol"] = json!("std.fs.Pick.only");
+        declaration
+            .as_object_mut()
+            .unwrap()
+            .remove("implemented_trait");
+        members.extend([item, declaration]);
+        activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        // A name-only target has no evidence about its member, even on a
+        // non-generic owner; only the typed selection below applies.
+        assert_eq!(
+            issue_16311_name_only_applicability(analyzer, "std.io.Error"),
+            brokk_bifrost_resolution::active_models::RustExternalMemberApplicability::Unknown
+        );
+        let actual = TypeRef::named("std.io.Error");
+        let selected = select_opaque_application(
+            analyzer,
+            &file,
+            source,
+            "x.only",
+            "only",
+            "std.io.Error",
+            &actual,
+        )
+        .expect("non-generic nominal member remains selectable");
+        assert_eq!(selected.owner, "std.io.Error");
+    }
+
+    #[test]
+    #[hardwon("#16311: primitive owners can contain trait members from reference-self impls")]
+    fn issue_16311_primitive_trait_member_requires_its_self_header() {
+        use serde_json::json;
+        let source = "use std::fs::Pick; fn probe(x: i32) { x.only(); }";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let mut pack = opaque_receiver_pack();
+        let declarations = &mut pack["shards"][0]["payload"];
+        let trait_type = rust_type("std.fs.Pick", "trait");
+        let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+        let types = declarations["types"].as_array_mut().unwrap();
+        types.extend([
+            rust_type("core.primitive", "module"),
+            rust_type("core.primitive.i32", "struct"),
+            trait_type,
+        ]);
+        let members = declarations["members"].as_array_mut().unwrap();
+        let mut item = members
+            .iter()
+            .find(|member| member["name"] == "only")
+            .unwrap()
+            .clone();
+        item["id"] = json!("member.fixture.primitive-only");
+        item["owner"] = json!("type.fixture.core-primitive-i32");
+        item["locator"]["symbol"] = json!("core.primitive.i32.only");
+        item["implemented_trait"] = json!({"kind":"named", "name":"std.fs.Pick"});
+        let mut declaration = item.clone();
+        declaration["id"] = json!("member.fixture.pick-only");
+        declaration["owner"] = json!(trait_id);
+        declaration["locator"]["symbol"] = json!("std.fs.Pick.only");
+        declaration
+            .as_object_mut()
+            .unwrap()
+            .remove("implemented_trait");
+        members.extend([item, declaration]);
+        activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        assert_eq!(
+            issue_16311_name_only_applicability(analyzer, "core.primitive.i32"),
+            brokk_bifrost_resolution::active_models::RustExternalMemberApplicability::Unknown
+        );
+        assert!(
+            select_opaque_application(
+                analyzer,
+                &file,
+                source,
+                "x.only",
+                "only",
+                "core.primitive.i32",
+                &TypeRef::named("i32")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    #[hardwon("#16311: an unjoined trait member must stop method lookup before Deref")]
+    fn issue_16311_unknown_member_stops_deref() {
+        use serde_json::json;
+        for unknown_member in [false, true] {
+            let source = if unknown_member {
+                "use std::fs::Pick; fn probe(x: std::fs::Partial<bool>) { x.only(); }"
+            } else {
+                "fn probe(x: std::fs::Partial<bool>) { x.only(); }"
+            };
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let mut pack = opaque_receiver_pack();
+            let declarations = &mut pack["shards"][0]["payload"];
+            let types = declarations["types"].as_array_mut().unwrap();
+            let partial = types
+                .iter_mut()
+                .find(|ty| ty["name"] == "std.fs.Partial")
+                .unwrap();
+            partial["implemented_traits"] = json!([{
+                "type_parameters":["T"],
+                "self_pattern":{"kind":"constructor", "owner":{"kind":"named", "name":"std.fs.Partial"}, "arguments":[{"kind":"parameter", "name":"T"}]},
+                "trait_type":{"kind":"named", "name":"core.ops.Deref"},
+                "associated_types":[{"name":"Target", "type":{"kind":"named", "name":"std.fs.Fallback"}}]
+            }]);
+            let trait_type = rust_type("std.fs.Pick", "trait");
+            let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+            types.extend([
+                rust_type("core.ops", "module"),
+                rust_type("core.ops.Deref", "trait"),
+                rust_type("std.fs.Fallback", "struct"),
+                trait_type,
+            ]);
+            let members = declarations["members"].as_array_mut().unwrap();
+            let index = members
+                .iter()
+                .position(|member| member["name"] == "only")
+                .unwrap();
+            let mut fallback = members[index].clone();
+            fallback["id"] = json!("member.fixture.fallback-only");
+            fallback["owner"] = json!("type.fixture.std-fs-fallback");
+            fallback["locator"]["symbol"] = json!("std.fs.Fallback.only");
+            fallback["self_form"] = json!({"kind":"shared"});
+            if unknown_member {
+                members[index]["implemented_trait"] = json!({"kind":"named", "name":"std.fs.Pick"});
+                let mut trait_member = members[index].clone();
+                trait_member["id"] = json!("member.fixture.pick-only");
+                trait_member["owner"] = json!(trait_id);
+                trait_member["locator"]["symbol"] = json!("std.fs.Pick.only");
+                trait_member
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("implemented_trait");
+                members.push(trait_member);
+            } else {
+                members.remove(index);
+            }
+            members.push(fallback);
+            activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+            let analyzer = fixture.analyzer.analyzer();
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let actual = serde_json::from_value(json!({"kind":"named", "name":"std.fs.Partial", "arguments":[{"kind":"named", "name":"bool"}]})).unwrap();
+            let selected = select_opaque_application(
+                analyzer,
+                &file,
+                source,
+                "x.only",
+                "only",
+                "std.fs.Partial",
+                &actual,
+            );
+            if unknown_member {
+                assert!(
+                    selected.is_none(),
+                    "unknown trait row is a rival at the original receiver"
+                );
+            } else {
+                assert_eq!(
+                    selected.as_ref().map(|s| s.owner.as_str()),
+                    Some("std.fs.Fallback")
+                );
+            }
+        }
     }
 
     #[test]
@@ -13935,7 +17974,8 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 RustProofAttempt::Incomplete {
                     value: None,
                     reason: "external_receiver_type_arguments_unknown",
-                    cause: None
+                    cause: None,
+                    ..
                 }
             ),
             "missing impl evidence is an incomplete selection, not a proven absence"
@@ -14461,14 +18501,15 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                     })
                 });
                 assert!(
-                    matches!(attempt, RustProofAttempt::Incomplete { value: None, reason, cause: None } if reason == expected),
+                    matches!(attempt, RustProofAttempt::Incomplete { value: None, reason, cause: None, .. } if reason == expected),
                     "{case}: {attempt:?}"
                 );
                 assert!(
                     receipt.incomplete_reasons().contains(
                         &brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                            reason: expected,
-                            cause: None
+                            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(expected),
+                            scope:
+                                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP
                         }
                     ),
                     "{case}: refused expansion must remain in the receipt"
@@ -14633,6 +18674,221 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             ),
             "review restrictions must not be ignored: {attempt:?}"
         );
+    }
+
+    #[test]
+    #[hardwon("#13869: withdrawn std drop authority was mistaken for a clean intrinsic owned type")]
+    fn release_approximate_std_cannot_certify_intrinsic_owned_drop() {
+        use crate::analyzer::semantic_model::{
+            ApproximateSemanticModelExpectation, ApproximateStandardLibrarySelection,
+            ApproximationReason, ApproximationReasons, HostActivationContext,
+            SemanticModelActivationControl, SemanticModelActivationRequest,
+            SemanticModelControlAction, SemanticModelControlScope, SemanticModelPackSelector,
+            SemanticModelRuntimeLimits, acquire_active_semantic_models,
+        };
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+
+        fn assert_replayable_withdrawn_drop(
+            analyzer: &dyn IAnalyzer,
+            proof: impl FnOnce() -> Option<RustValueClass>,
+        ) {
+            const REASON: &str = "approximate_std_drop_authority_withdrawn";
+            let expected = QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    REASON,
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
+            };
+            let (attempt, receipt) =
+                QueryReadReceipt::capture(analyzer, || completed_proof(analyzer, None, proof));
+            assert!(
+                matches!(
+                    attempt,
+                    RustProofAttempt::Incomplete {
+                        value: None,
+                        reason: REASON,
+                        cause: None,
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
+                        ..
+                    }
+                ),
+                "{attempt:?}"
+            );
+            assert!(
+                receipt.incomplete_reasons().contains(&expected),
+                "{receipt:?}"
+            );
+            assert_eq!(expected.execution_cause(), None);
+            assert!(!expected.is_execution_dependent());
+            assert!(expected.has_stable_replay_reason());
+            assert!(expected.canonical_replay_key().is_some());
+            assert!(receipt.reads_allow_request_replay(), "{receipt:?}");
+            let replay = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+            receipt.replay(analyzer);
+            assert!(replay.captured_read_incompleteness().contains(&expected));
+        }
+
+        for (approximate, floor_only, omit_canonical_type) in [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (false, true, false),
+        ] {
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Rust,
+                &[("lib.rs", "fn run(value: String) {}")],
+            );
+            let pack_id = "fixture.std-absence-authority";
+            let mut types = vec![
+                rust_type("alloc", "module"),
+                rust_type("alloc.string", "module"),
+            ];
+            if !omit_canonical_type {
+                let mut owner = rust_type("alloc.string.String", "struct");
+                if floor_only {
+                    owner["value_semantics"] = serde_json::json!({"drop_glue":"inert"});
+                }
+                types.push(owner);
+            }
+            let pack = compile_source(SourceFormat::Json, &serde_json::to_vec(&serde_json::json!({
+                "schema_version": 22, "pack_id":pack_id, "version":"1.0.0",
+                "producer":{"name":"test", "version":"1.0.0"}, "language":"rust", "ecosystem":"cargo",
+                "compatibility":{"toolchains":[]}, "provenance":{"source":"test-only std absence authority"},
+                "license":"MIT", "completeness":"complete",
+                "safety":{"generated_code_only":false,"review_required":false},
+                "shards":[{"id":"types", "activation":[{}], "payload":{"kind":"declaration_facts",
+                    "types":types,
+                    "members":[],"relations":[]}}]
+            })).unwrap(), &CompilerOptions::default()).unwrap();
+            let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+            catalog
+                .register_session_pack(
+                    &pack,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::Embedded,
+                        source_id: pack_id.to_owned(),
+                    },
+                )
+                .unwrap();
+            let mut request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation: HostActivationContext::library_none(),
+                bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+                approximate_standard_libraries: if approximate {
+                    vec![ApproximateSemanticModelExpectation {
+                        language: "rust".into(),
+                        ecosystem: "cargo".into(),
+                        toolchain: Some("rust".into()),
+                        pinned_release: None,
+                        selection: ApproximateStandardLibrarySelection::Pack(pack_id.into()),
+                        reasons: ApproximationReasons::only(
+                            ApproximationReason::ToolchainVersionUnknown,
+                        ),
+                    }]
+                } else if floor_only {
+                    vec![ApproximateSemanticModelExpectation {
+                        language: "rust".into(),
+                        ecosystem: "cargo".into(),
+                        toolchain: None,
+                        pinned_release: None,
+                        selection: ApproximateStandardLibrarySelection::ToolchainFloor {
+                            pack_ecosystem: "cargo".into(),
+                            toolchain: "rust".into(),
+                            floor: semver::Version::new(1, 90, 0),
+                            ceiling: semver::Version::new(1, 91, 0),
+                        },
+                        reasons: ApproximationReasons::only(
+                            ApproximationReason::ToolchainVersionUnknown,
+                        ),
+                    }]
+                } else {
+                    vec![]
+                },
+                evidence: vec![SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "rust".into(),
+                    ecosystem: "cargo".into(),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: vec![],
+                }],
+                controls: vec![SemanticModelActivationControl {
+                    scope: SemanticModelControlScope::Workspace,
+                    action: SemanticModelControlAction::Enable,
+                    selector: SemanticModelPackSelector {
+                        pack_id: pack_id.into(),
+                        version: None,
+                        manifest_digest: None,
+                    },
+                }],
+                limits: SemanticModelRuntimeLimits::default(),
+            };
+            if floor_only {
+                request.evidence.clear();
+            }
+            let analyzer = fixture.analyzer.analyzer();
+            assert!(matches!(
+                acquire_active_semantic_models(
+                    analyzer,
+                    &catalog,
+                    None,
+                    &request,
+                    &CancellationToken::new()
+                ),
+                SemanticModelRuntimeOutcome::Ready { .. }
+            ));
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let overlay = analyzer.semantic_model_overlay_read().published().unwrap();
+            if approximate {
+                assert_replayable_withdrawn_drop(analyzer, || {
+                    proof.intrinsic_std_owned_value_class_by_name("alloc.string.String")
+                });
+            } else {
+                assert!(
+                    proof
+                        .intrinsic_std_owned_value_class_by_name("alloc.string.String")
+                        .is_some()
+                );
+            }
+            let symbol = overlay
+                .symbols_named_in_family(
+                    "alloc.string.String",
+                    "rust",
+                    SemanticModelNamespace::TypeOrModule,
+                )
+                .unique();
+            if omit_canonical_type {
+                assert!(symbol.is_none());
+            } else {
+                let symbol = symbol.unwrap();
+                if approximate {
+                    assert_replayable_withdrawn_drop(analyzer, || {
+                        proof.intrinsic_std_owned_symbol_is_clean(&symbol)
+                    });
+                } else {
+                    assert!(proof.intrinsic_std_owned_symbol_is_clean(&symbol).is_some());
+                }
+                if floor_only {
+                    assert!(
+                        proof.modeled_inert_drop_glue_owner(&symbol).is_some(),
+                        "a floor-only pack keeps its inert-drop certificate"
+                    );
+                    let active = analyzer.active_semantic_models().unwrap();
+                    assert!(
+                        active
+                            .shards
+                            .iter()
+                            .all(|shard| shard.standard_library_selection.is_none())
+                    );
+                    assert!(active.shards.iter().any(|shard| shard.approximate()));
+                }
+            }
+        }
     }
 
     #[test]
@@ -15167,8 +19423,13 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         }
 
         impl CatalogRowReader for OwnerReadFault {
-            fn row_error(&self, operation: &'static str, error: CatalogRowError) -> CatalogError {
-                catalog_row_error(operation, error)
+            fn row_error(
+                &self,
+                operation: &'static str,
+                error: CatalogRowError,
+            ) -> brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogReadError
+            {
+                catalog_row_error(operation, error).into()
             }
 
             fn owned_rows(
@@ -15176,23 +19437,28 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 statement: &str,
                 _bindings: &[(&str, CatalogParam<'_>)],
                 _cancellation: &CancellationToken,
-            ) -> Result<OwnedCatalogRows, CatalogError> {
-                let fail = match *self.mode.lock().unwrap() {
-                    FaultMode::None => false,
-                    FaultMode::TypesByIdOnly => {
-                        statement.contains(statements::TYPES_BY_ID.trim_end().trim_end_matches(';'))
+            ) -> std::result::Result<
+                OwnedCatalogRows,
+                brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogReadError,
+            > {
+                let result: Result<OwnedCatalogRows, CatalogError> = 'catalog_read: {
+                    let fail = match *self.mode.lock().unwrap() {
+                        FaultMode::None => false,
+                        FaultMode::TypesByIdOnly => statement
+                            .contains(statements::TYPES_BY_ID.trim_end().trim_end_matches(';')),
+                        FaultMode::AllQueries => true,
+                    };
+                    if fail {
+                        break 'catalog_read Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
+                            "simulated open read",
+                        )));
                     }
-                    FaultMode::AllQueries => true,
+                    Ok(OwnedCatalogRows {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                    })
                 };
-                if fail {
-                    return Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
-                        "simulated open read",
-                    )));
-                }
-                Ok(OwnedCatalogRows {
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                })
+                result.map_err(Into::into)
             }
         }
 
@@ -15261,6 +19527,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 package: Some(CatalogCoordinate {
@@ -15334,12 +19601,21 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             .unique()
             .unwrap();
 
+        let ready_input = |snapshot| {
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(snapshot),
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                ),
+            )
+        };
+
         // 1. Open `owner_declaration` read (TYPES_BY_ID fails while symbols_named succeeds):
         //    NONE of the forms may treat `owner_declaration(...) == None` as verified absence.
         {
-            let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            let _scope = AnalyzerQueryScope::with_semantic_model_input(
                 analyzer,
-                Some(Arc::clone(&faulted_snapshot)),
+                ready_input(Arc::clone(&faulted_snapshot)),
             );
             let direct = completed_proof(analyzer, None, || {
                 proof.intrinsic_std_owned_value_class(&string_sym)
@@ -15392,9 +19668,9 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         // 2. Open overlay lookup (`symbols_named_in_family` itself returns Open):
         *fault.mode.lock().unwrap() = FaultMode::AllQueries;
         {
-            let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            let _scope = AnalyzerQueryScope::with_semantic_model_input(
                 analyzer,
-                Some(Arc::clone(&faulted_snapshot)),
+                ready_input(Arc::clone(&faulted_snapshot)),
             );
             assert_eq!(
                 proof.type_class(&rust_source, prelude_node, PROOF_DEPTH),
@@ -15417,7 +19693,19 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
 
         // 3. Pending overlay read (`SemanticModelOverlayRead::Pending`):
         {
-            let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(analyzer, None);
+            let _scope = AnalyzerQueryScope::with_semantic_model_input(
+                analyzer,
+                crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                    crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                        None,
+                        crate::analyzer::semantic_model::SemanticModelOverlayStatus::Pending {
+                            stage: crate::analyzer::semantic_model::SemanticModelWarmStage::ActivatingInstalledPacks,
+                            pending_acquisitions: Vec::new(),
+                            shipped_pack_acquisition: None,
+                        },
+                    ),
+                ),
+            );
             assert!(
                 matches!(
                     analyzer.semantic_model_overlay_read(),
@@ -15466,9 +19754,9 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         // 5. Recovery: closed read returns clean classifications with complete proofs.
         *fault.mode.lock().unwrap() = FaultMode::None;
         {
-            let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            let _scope = AnalyzerQueryScope::with_semantic_model_input(
                 analyzer,
-                Some(Arc::clone(&faulted_snapshot)),
+                ready_input(Arc::clone(&faulted_snapshot)),
             );
             let recovered_string = completed_proof(analyzer, None, || {
                 Some(proof.type_class(&rust_source, prelude_node, PROOF_DEPTH))
@@ -15672,6 +19960,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
                 approximate_standard_libraries: Vec::new(),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "rust".into(),
                     ecosystem: "cargo".into(),
                     package: Some(CatalogCoordinate {
@@ -15730,9 +20019,15 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             let cancelled = CancellationToken::default();
             cancelled.cancel();
             {
-                let _overlay_scope = AnalyzerQueryScope::with_semantic_model_overlay(
+                let fresh_snapshot = snapshot.test_with_overlay(Arc::clone(&fresh_overlay));
+                let _overlay_scope = AnalyzerQueryScope::with_semantic_model_input(
                     analyzer,
-                    Some(Arc::clone(&fresh_overlay)),
+                    crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                        crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                            Some(fresh_snapshot),
+                            crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                        ),
+                    ),
                 );
                 let _cancel_scope = AnalyzerQueryScope::with_cancellation(analyzer, &cancelled);
                 assert_eq!(
@@ -15962,6 +20257,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 package: Some(CatalogCoordinate {
@@ -16057,8 +20353,13 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         // 5. Row-backed FamilyOpen operational stop during lookup returns typed BudgetExhausted.
         struct AlwaysOpen;
         impl CatalogRowReader for AlwaysOpen {
-            fn row_error(&self, operation: &'static str, error: CatalogRowError) -> CatalogError {
-                catalog_row_error(operation, error)
+            fn row_error(
+                &self,
+                operation: &'static str,
+                error: CatalogRowError,
+            ) -> brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogReadError
+            {
+                catalog_row_error(operation, error).into()
             }
 
             fn owned_rows(
@@ -16066,15 +20367,28 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 _statement: &str,
                 _bindings: &[(&str, CatalogParam<'_>)],
                 _cancellation: &CancellationToken,
-            ) -> Result<OwnedCatalogRows, CatalogError> {
-                Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
-                    "simulated operational stop",
-                )))
+            ) -> std::result::Result<
+                OwnedCatalogRows,
+                brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogReadError,
+            > {
+                let result: Result<OwnedCatalogRows, CatalogError> = {
+                    Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
+                        "simulated operational stop",
+                    )))
+                };
+                result.map_err(Into::into)
             }
         }
         let faulted = snapshot.test_with_question_reader(Arc::new(AlwaysOpen));
-        let _scope =
-            AnalyzerQueryScope::with_active_semantic_model_snapshot(analyzer, Some(faulted));
+        let _scope = AnalyzerQueryScope::with_semantic_model_input(
+            analyzer,
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(faulted),
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                ),
+            ),
+        );
         assert_eq!(
             proof.destructured_tuple_parameter_field_type_at_ranges(
                 &file,
@@ -16098,6 +20412,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                     reason: "source_unavailable",
                     cause: Some(DerivationExecutionCause::Provider),
                     value: Some(TupleFieldTypeResolution::BudgetExhausted),
+                    ..
                 }
             ),
             "unavailable source during tuple-field resolution must propagate typed Provider stop: {missing_attempt:?}"
@@ -16205,6 +20520,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 package: Some(CatalogCoordinate {
@@ -16346,12 +20662,11 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         use crate::analyzer::semantic::{SemanticBudget, SemanticRequest, StableDigest};
         use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
         use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
-        use brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::RustDropInventorySubject;
         use brokk_bifrost_core::domain_memo::DomainMemo as _;
+        use brokk_bifrost_store::analyzer::store::rust_drop_inventory::RustDropInventorySubject;
         let fixture =
             AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "struct Local;")]);
-        let store =
-            brokk_bifrost_analysis::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
         let memo = crate::analyzer::rust::semantic::drop_inventory::RustDropInventoryMemo::new(
             store.retention_budget(),
         );
@@ -16391,8 +20706,10 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             receipt
                 .incomplete_reasons()
                 .contains(&QueryReadIncomplete::ProofStopped {
-                    reason: "drop_inventory_unavailable",
-                    cause: Some(DerivationExecutionCause::Cancelled),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                        "drop_inventory_unavailable"
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 }),
             "{:?}",
             receipt.incomplete_reasons()
@@ -16401,8 +20718,10 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             !receipt
                 .incomplete_reasons()
                 .contains(&QueryReadIncomplete::ProofStopped {
-                    reason: "drop_inventory_not_absent",
-                    cause: None,
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        "drop_inventory_not_absent"
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 })
         );
     }
@@ -16442,8 +20761,8 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             assert!(receipt.incomplete_reasons().iter().any(|reason| matches!(
                 reason.base_cause(),
                 QueryReadIncomplete::ProofStopped {
-                    reason: "drop_inventory_failed",
-                    cause: Some(DerivationExecutionCause::Provider)
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::DropInventoryFailed),
+                    ..
                 }
             )));
             let errors = scope
@@ -16661,8 +20980,10 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             assert_eq!(class, RustValueClass::Unknown, "{text}");
             assert!(
                 reasons.contains(&QueryReadIncomplete::ProofStopped {
-                    reason,
-                    cause: None
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        reason
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP
                 }),
                 "{text}: {reasons:?}"
             );
@@ -16850,6 +21171,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             &source,
             callable,
             None,
+            None,
         ));
     }
 
@@ -16857,7 +21179,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     #[test]
     #[hardwon("#8893+#11259: nested receiver proofs repeated work and lost cutoff completion")]
     fn modeled_builder_chain_proof_growth() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::take_nested_rust_selected_operation_opens_for_test;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::take_nested_rust_selected_operation_opens_for_test;
 
         let length = PROOF_DEPTH + 4;
         let source = format!(
@@ -16874,7 +21196,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             &cancellation,
         )
         .expect("Rust definition factory");
-        let mut operation = match factory.open(&cancellation).expect("selected Rust opening") {
+        let mut operation = match factory.open_concrete_for_test(&cancellation).expect("selected Rust opening") {
             brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => operation,
             _ => panic!("selected Rust operation unavailable"),
         };
@@ -16885,7 +21207,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             resolver: SelectedRustTypeProofResolver {
                 analyzer,
                 factory: &factory,
-                operation: RefCell::new(&mut operation),
+                operation: RefCell::new(&mut *operation),
                 cancellation: Some(&cancellation),
             },
         };
@@ -16967,13 +21289,13 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             rust_source
                 .modeled_call_shapes
                 .borrow()
-                .get(&(receiver.id(), PROOF_DEPTH))
+                .get(&RustProofMemoKey::current(receiver.id(), PROOF_DEPTH))
                 .is_none_or(|(_, receipt)| receipt.incomplete_reasons().iter().any(
                     |reason| matches!(
                         reason,
                         brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                            reason: "depth_limit",
-                            cause: None
+                            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content("depth_limit"),
+                            ..
                         }
                     )
                 ))
@@ -17005,13 +21327,13 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 rust_source
                     .expression_classes
                     .borrow()
-                    .get(&(receiver.id(), 1))
+                    .get(&RustProofMemoKey::current(receiver.id(), 1))
                     .is_none_or(|(_, receipt)| receipt.incomplete_reasons().iter().any(
                         |reason| matches!(
                             reason,
                             brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                                reason: "depth_limit",
-                                cause: None
+                                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content("depth_limit"),
+                                ..
                             }
                         )
                     ))
@@ -17029,7 +21351,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             pending.extend(named_children(node));
         }
         let literal = literal.expect("untouched cancellation literal");
-        let key = (literal.id(), PROOF_DEPTH);
+        let key = RustProofMemoKey::current(literal.id(), PROOF_DEPTH);
         assert!(!rust_source.expression_classes.borrow().contains_key(&key));
         cancellation.cancel();
         let attempt = completed_proof(analyzer, None, || {
@@ -17044,6 +21366,458 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             }
         ));
         assert!(!rust_source.expression_classes.borrow().contains_key(&key));
+    }
+
+    // Level-one memo keys (#15461). Each pair test changes exactly one input of
+    // the key, asks in both orders on one RustSource, and compares every answer
+    // with the same ask on a fresh RustSource.
+
+    const MEMO_OPTION_SOURCE: &str = "fn f(x: Option<&str>) -> Option<usize> { Some((x?).len()) }\nfn g(y: Option<Option<&str>>) { let _ = y?.unwrap(); }\nfn h() { let _ = ((\"a\")); }\n";
+
+    fn memo_option_fixture() -> AnalyzerFixture {
+        let fixture =
+            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", MEMO_OPTION_SOURCE)]);
+        let mut option = rust_type("std.option.Option", "enum");
+        option["type_parameters"] = serde_json::json!(["T"]);
+        let model = serde_json::json!({
+            "schema_version": 45,
+            "pack_id": "fixture.rust-memo-option",
+            "version": "1.0.0",
+            "producer": { "name": "rust-type-proof-test", "version": "1.0.0" },
+            "language": "rust", "ecosystem": "cargo",
+            "compatibility": { "toolchains": [] },
+            "provenance": { "source": "test-only #15461 level-one memo keys" },
+            "license": "NOASSERTION", "completeness": "complete",
+            "safety": { "generated_code_only": false, "review_required": false },
+            "shards": [{
+                "id": "declarations.rust-memo-option",
+                "activation": [{ "targets": [], "configurations": [] }],
+                "payload": { "kind": "declaration_facts", "types": [
+                    rust_type("std", "module"), rust_type("std.option", "module"), option
+                ], "members": [{
+                    "id":"member.fixture.option-unwrap", "owner":"type.fixture.std-option-option",
+                    "name":"unwrap", "member_kind":"method", "visibility":"public",
+                    "callable_family_complete":true, "receiver":{"pointer":false},
+                    "self_form":{"kind":"value"},
+                    "inherent_impl_self_arguments":[{"kind":"type_parameter","name":"T"}],
+                    "inherent_impl_bounds":[],
+                    "signature":{"parameters":[],"returns":{"kind":"type_parameter","name":"T"}},
+                    "locator":{"kind":"artifact","path":"library/core/src/option.rs","symbol":"std.option.Option.unwrap"}
+                }], "relations": [] }
+            }]
+        });
+        activate_model_pack(&fixture, model, "fixture.rust-memo-option", "std");
+        fixture
+    }
+
+    /// One answer, with the stop its attempt recorded, in a comparable form.
+    fn memo_answer<T: std::fmt::Debug>(attempt: RustProofAttempt<T>) -> String {
+        match attempt {
+            RustProofAttempt::Complete(value) => format!("complete {value:?}"),
+            RustProofAttempt::Incomplete {
+                value,
+                reason,
+                cause,
+                ..
+            } => format!("incomplete({reason}, {cause:?}) {value:?}"),
+        }
+    }
+
+    /// One proof over one retained source: its level-one memos live and die with it.
+    struct MemoProbe<'a> {
+        analyzer: &'a dyn IAnalyzer,
+        proof: RustTypeProof<'a>,
+        source: RustSource,
+    }
+
+    impl<'a> MemoProbe<'a> {
+        fn new(fixture: &'a AnalyzerFixture) -> Self {
+            let analyzer = fixture.analyzer.analyzer();
+            let proof = RustTypeProof::new(analyzer).expect("Rust proof");
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let source = proof.source(&file).expect("prepared source");
+            Self {
+                analyzer,
+                proof,
+                source,
+            }
+        }
+
+        fn node(&self, text: &str) -> Node<'_> {
+            let start = self.source.text().find(text).expect("fixture text");
+            self.source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, start + text.len())
+                .expect("fixture node")
+        }
+
+        /// The answer of `ask` on the `text` node in a fresh attempt, with the
+        /// modeled receiver depth spent (`Some(0)`) or ambient-free.
+        fn ask<T: std::fmt::Debug>(
+            &self,
+            text: &str,
+            spent_receiver_depth: bool,
+            ask: impl FnOnce(&RustTypeProof<'a>, &RustSource, Node<'_>) -> Option<T>,
+        ) -> String {
+            let node = self.node(text);
+            let _guard = spent_receiver_depth.then(|| ModeledReceiverDepthGuard::enter(0));
+            memo_answer(completed_proof(self.analyzer, None, || {
+                ask(&self.proof, &self.source, node)
+            }))
+        }
+
+        fn class(&self, text: &str, spent_receiver_depth: bool) -> String {
+            self.ask(text, spent_receiver_depth, |proof, source, node| {
+                Some(proof.expression_class(source, node, PROOF_DEPTH))
+            })
+        }
+
+        fn shape(&self, text: &str, spent_receiver_depth: bool) -> String {
+            self.ask(text, spent_receiver_depth, |proof, source, node| {
+                Some(
+                    proof
+                        .modeled_call_shape(source, node, PROOF_DEPTH)
+                        .map(|shape| (shape.owner, shape.member, shape.has_receiver)),
+                )
+            })
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15461: a try expression asked under a spent modeled receiver depth stored its depth_limit answer, and the same node asked at top level replayed Unknown"
+    )]
+    fn expression_class_memo_is_keyed_on_the_modeled_receiver_depth() {
+        let fixture = memo_option_fixture();
+        let fresh_spent = MemoProbe::new(&fixture).class("x?", true);
+        let fresh_top = MemoProbe::new(&fixture).class("x?", false);
+        assert_ne!(
+            fresh_spent, fresh_top,
+            "the witness must be one the clamp changes"
+        );
+        for order in [[true, false], [false, true]] {
+            let probe = MemoProbe::new(&fixture);
+            for spent in order {
+                let fresh = if spent { &fresh_spent } else { &fresh_top };
+                assert_eq!(&probe.class("x?", spent), fresh, "order {order:?}");
+            }
+            let evaluations = probe.source.expression_class_evaluations.get();
+            for spent in order {
+                let fresh = if spent { &fresh_spent } else { &fresh_top };
+                assert_eq!(&probe.class("x?", spent), fresh, "replay, order {order:?}");
+            }
+            assert_eq!(
+                probe.source.expression_class_evaluations.get(),
+                evaluations,
+                "an unchanged key must hit the memo"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15461: a modeled call shape asked under a spent modeled receiver depth stored its depth_limit answer, and the same call asked at top level replayed None"
+    )]
+    fn modeled_call_shape_memo_is_keyed_on_the_modeled_receiver_depth() {
+        let fixture = memo_option_fixture();
+        let fresh_spent = MemoProbe::new(&fixture).shape("y?.unwrap()", true);
+        let fresh_top = MemoProbe::new(&fixture).shape("y?.unwrap()", false);
+        assert_ne!(
+            fresh_spent, fresh_top,
+            "the witness must be one the clamp changes"
+        );
+        for order in [[true, false], [false, true]] {
+            let probe = MemoProbe::new(&fixture);
+            for spent in order {
+                let fresh = if spent { &fresh_spent } else { &fresh_top };
+                assert_eq!(&probe.shape("y?.unwrap()", spent), fresh, "order {order:?}");
+            }
+            let evaluations = probe.source.modeled_call_shape_evaluations.get();
+            for spent in order {
+                let fresh = if spent { &fresh_spent } else { &fresh_top };
+                assert_eq!(
+                    &probe.shape("y?.unwrap()", spent),
+                    fresh,
+                    "replay, order {order:?}"
+                );
+            }
+            assert_eq!(
+                probe.source.modeled_call_shape_evaluations.get(),
+                evaluations,
+                "an unchanged key must hit the memo"
+            );
+        }
+    }
+
+    #[test]
+    fn expression_class_memo_is_keyed_on_the_depth_argument() {
+        let fixture = memo_option_fixture();
+        let ask = |probe: &MemoProbe<'_>, depth: usize| {
+            let node = probe.node("((\"a\"))");
+            memo_answer(completed_proof(probe.analyzer, None, || {
+                Some(probe.proof.expression_class(&probe.source, node, depth))
+            }))
+        };
+        let fresh_shallow = ask(&MemoProbe::new(&fixture), 1);
+        let fresh_deep = ask(&MemoProbe::new(&fixture), PROOF_DEPTH);
+        assert_ne!(fresh_shallow, fresh_deep);
+        for order in [[1, PROOF_DEPTH], [PROOF_DEPTH, 1]] {
+            let probe = MemoProbe::new(&fixture);
+            for depth in order {
+                let fresh = if depth == 1 {
+                    &fresh_shallow
+                } else {
+                    &fresh_deep
+                };
+                assert_eq!(&ask(&probe, depth), fresh, "order {order:?}");
+            }
+            let evaluations = probe.source.expression_class_evaluations.get();
+            for depth in order {
+                let fresh = if depth == 1 {
+                    &fresh_shallow
+                } else {
+                    &fresh_deep
+                };
+                assert_eq!(&ask(&probe, depth), fresh, "replay, order {order:?}");
+            }
+            assert_eq!(probe.source.expression_class_evaluations.get(), evaluations);
+        }
+    }
+
+    const MEMO_CALL_SOURCE: &str = "use std::path::Path;\nuse std::fs::read_to_string;\nfn probe() { let _ = read_to_string(\"x\"); let _ = Path::new(\"root\"); let _ = std::holder::Wrapper::new(\"a\"); let _ = std::holder::Wrapper::new(Path::new(\"root\")); }\n";
+
+    fn memo_call_fixture() -> AnalyzerFixture {
+        let fixture =
+            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", MEMO_CALL_SOURCE)]);
+        let mut wrapper = rust_type("std.holder.Wrapper", "struct");
+        wrapper["type_parameters"] = serde_json::json!(["T"]);
+        let model = serde_json::json!({
+            "schema_version": 45,
+            "pack_id": "fixture.rust-memo-call",
+            "version": "1.0.0",
+            "producer": { "name": "rust-type-proof-test", "version": "1.0.0" },
+            "language": "rust", "ecosystem": "cargo",
+            "compatibility": { "toolchains": [] },
+            "provenance": { "source": "test-only #15461 level-one memo keys" },
+            "license": "NOASSERTION", "completeness": "complete",
+            "safety": { "generated_code_only": false, "review_required": false },
+            "shards": [{
+                "id": "declarations.rust-memo-call",
+                "activation": [{ "targets": [], "configurations": [] }],
+                "payload": { "kind": "declaration_facts", "types": [
+                    rust_type("std", "module"), rust_type("std.path", "module"),
+                    rust_type("std.path.Path", "struct"), rust_type("std.holder", "module"),
+                    wrapper
+                ], "members": [rust_path_constructor(), {
+                    "id":"member.fixture.wrapper-new", "owner":"type.fixture.std-holder-wrapper",
+                    "name":"new", "member_kind":"method", "visibility":"public",
+                    "is_static": true, "callable_family_complete":true,
+                    "inherent_impl_self_arguments":[{"kind":"type_parameter","name":"T"}],
+                    "inherent_impl_bounds":[],
+                    "signature":{"parameters":[{"name":"value","type":{"kind":"type_parameter","name":"T"}}],
+                        "returns":{"kind":"declared","id":"type.fixture.std-holder-wrapper",
+                            "arguments":[{"kind":"type_parameter","name":"T"}]}},
+                    "locator":{"kind":"artifact","path":"library/std/src/holder.rs","symbol":"std.holder.Wrapper.new"}
+                }], "relations": [] }
+            }]
+        });
+        activate_model_pack(&fixture, model, "fixture.rust-memo-call", "std");
+        fixture
+    }
+
+    /// The external call `text` names, asked in a fresh attempt, summarized.
+    /// `stopped` first records a depth_limit stop in that attempt, as an
+    /// earlier sibling proof would; `call_argument_depth` runs the ask that
+    /// many call-argument refinements deep.
+    fn ask_external_call(
+        probe: &MemoProbe<'_>,
+        text: &str,
+        stopped: bool,
+        call_argument_depth: u8,
+    ) -> String {
+        let call = probe.node(text);
+        let function = call.child_by_field_name("function").expect("function");
+        let _guard = crate::analyzer::rust::trait_applicability::CallArgInferenceDepthGuard::enter(
+            call_argument_depth,
+        );
+        memo_answer(completed_proof(probe.analyzer, None, || {
+            if stopped {
+                incomplete_proof("depth_limit");
+            }
+            Some(
+                probe
+                    .proof
+                    .cached_external_call(&probe.source, call, function)
+                    .map(|callee| {
+                        (
+                            callee
+                                .exact_external_call
+                                .as_ref()
+                                .map(|proof| proof.canonical_callee().to_owned()),
+                            callee.external_callee_identity.as_ref().map(|identity| {
+                                format!("{}.{}", identity.owner_fqn(), identity.member())
+                            }),
+                        )
+                    }),
+            )
+        }))
+    }
+
+    #[test]
+    #[hardwon(
+        "#15461: an external call asked inside an attempt that already held a depth_limit stop was answered, and stored, as the resolver's early None"
+    )]
+    fn external_call_memo_ignores_the_enclosing_attempts_stop() {
+        let fixture = memo_call_fixture();
+        // std::fs is unmodeled: the exact route fails and the imported-callee
+        // fallback supplies the identity, unless the attempt already holds a stop.
+        let call = "read_to_string(\"x\")";
+        let fresh_clean = ask_external_call(&MemoProbe::new(&fixture), call, false, 0);
+        let fresh_stopped = ask_external_call(&MemoProbe::new(&fixture), call, true, 0);
+        assert_ne!(
+            fresh_clean, fresh_stopped,
+            "the witness must be one the stop changes"
+        );
+        for order in [[false, true], [true, false]] {
+            let probe = MemoProbe::new(&fixture);
+            for stopped in order {
+                let fresh = if stopped {
+                    &fresh_stopped
+                } else {
+                    &fresh_clean
+                };
+                assert_eq!(
+                    &ask_external_call(&probe, call, stopped, 0),
+                    fresh,
+                    "order {order:?}"
+                );
+            }
+            // The clean answer was stored once; the stopped one never is.
+            assert_eq!(probe.source.external_calls.borrow().len(), 1);
+            let evaluations = probe.source.external_call_evaluations.get();
+            for stopped in order {
+                let fresh = if stopped {
+                    &fresh_stopped
+                } else {
+                    &fresh_clean
+                };
+                assert_eq!(
+                    &ask_external_call(&probe, call, stopped, 0),
+                    fresh,
+                    "replay, order {order:?}"
+                );
+            }
+            assert_eq!(
+                probe.source.external_call_evaluations.get(),
+                evaluations + 1,
+                "only the stopped ask recomputes; the clean ask hits the memo"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15461: the external identity shared with the modeled call shape was computed under the enclosing attempt's stop, so the shape memoized an answer derived from it"
+    )]
+    fn shared_external_slot_is_not_filled_under_a_stop() {
+        let fixture = memo_call_fixture();
+        let probe = MemoProbe::new(&fixture);
+        let call = probe.node("read_to_string(\"x\")");
+        let function = call.child_by_field_name("function").expect("function");
+        let name = function.child_by_field_name("name").unwrap_or(function);
+        for stopped in [true, false] {
+            let mut slot = None;
+            let _ = completed_proof(probe.analyzer, None, || {
+                if stopped {
+                    incomplete_proof("depth_limit");
+                }
+                Some(
+                    probe
+                        .proof
+                        .slotted_external_call(&probe.source, call, name, &mut slot),
+                )
+            });
+            assert_eq!(slot.is_some(), !stopped);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15461: a constructor shape reused an external selection made before its tighter receiver-depth clamp"
+    )]
+    fn constructor_shape_external_slot_respects_the_shape_depth() {
+        let fixture = memo_call_fixture();
+        let text = "std::holder::Wrapper::new(Path::new(\"root\"))";
+        let ask = |probe: &MemoProbe<'_>, classify_first: bool| {
+            probe.ask(text, false, |proof, source, call| {
+                if classify_first {
+                    proof.expression_class(source, call, 1);
+                }
+                Some(
+                    proof
+                        .modeled_call_shape(source, call, 1)
+                        .map(|shape| (shape.owner, shape.member, shape.has_receiver)),
+                )
+            })
+        };
+        let fresh = ask(&MemoProbe::new(&fixture), false);
+        assert!(fresh.contains("depth_limit"), "{fresh}");
+        for classify_first in [true, false] {
+            let probe = MemoProbe::new(&fixture);
+            assert_eq!(ask(&probe, classify_first), fresh);
+            assert_eq!(ask(&probe, !classify_first), fresh);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15461: the call-argument inference depth was not part of the level-one external call key, and its skip at the bound recorded no stop"
+    )]
+    fn external_call_memo_is_keyed_on_the_call_argument_inference_depth() {
+        use crate::analyzer::rust::trait_applicability::MAX_CALL_ARG_INFERENCE_DEPTH as BOUND;
+        let fixture = memo_call_fixture();
+        let call = "std::holder::Wrapper::new(\"a\")";
+        let fresh_shallow = ask_external_call(&MemoProbe::new(&fixture), call, false, 0);
+        let fresh_bound = ask_external_call(&MemoProbe::new(&fixture), call, false, BOUND);
+        assert_ne!(
+            fresh_shallow, fresh_bound,
+            "the witness must be one the bound changes"
+        );
+        assert!(
+            fresh_bound.starts_with("incomplete(depth_limit, None)"),
+            "skipping refinement at the bound must record its stop: {fresh_bound}"
+        );
+        assert!(fresh_shallow.starts_with("complete"), "{fresh_shallow}");
+        for order in [[0, BOUND], [BOUND, 0]] {
+            let probe = MemoProbe::new(&fixture);
+            for depth in order {
+                let fresh = if depth == 0 {
+                    &fresh_shallow
+                } else {
+                    &fresh_bound
+                };
+                assert_eq!(
+                    &ask_external_call(&probe, call, false, depth),
+                    fresh,
+                    "order {order:?}"
+                );
+            }
+            let evaluations = probe.source.external_call_evaluations.get();
+            for depth in order {
+                let fresh = if depth == 0 {
+                    &fresh_shallow
+                } else {
+                    &fresh_bound
+                };
+                assert_eq!(
+                    &ask_external_call(&probe, call, false, depth),
+                    fresh,
+                    "replay, order {order:?}"
+                );
+            }
+            assert_eq!(probe.source.external_call_evaluations.get(), evaluations);
+        }
     }
 
     fn activate_imported_constructor_model(fixture: &AnalyzerFixture) {
@@ -17118,6 +21892,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 &catalog,
                 pack_id,
                 SemanticModelActivationEvidence {
+                    authored_block: None,
                     language: "rust".to_owned(),
                     ecosystem: "cargo".to_owned(),
                     package: Some(CatalogCoordinate {
@@ -17262,6 +22037,8 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             ("std.explicit.Handle", "struct", serde_json::json!([])),
             ("std.inherent", "module", serde_json::json!([])),
             ("std.inherent.Thing", "struct", serde_json::json!([])),
+            ("std.generic", "module", serde_json::json!([])),
+            ("std.generic.Gen", "struct", implements("std.clone.Clone")),
             ("std.other", "module", serde_json::json!([])),
             ("std.other.Dup", "trait", serde_json::json!([])),
             ("std.other.Widget", "struct", implements("std.other.Dup")),
@@ -17270,6 +22047,16 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             ty["hierarchy"] = hierarchy;
             // Without a complete inventory, selection cannot rule Clone out of
             // a type, so its other `clone` would stay ambiguous.
+            if name == "std.generic.Gen" {
+                // An owner-level positive fact proves Clone for every Gen<T>;
+                // its `clone` member below has no impl self header.
+                ty["type_parameters"] = serde_json::json!(["T"]);
+                ty["implemented_traits"] = serde_json::json!([{
+                    "type_parameters": ["T"],
+                    "self_pattern": {"kind": "constructor", "owner": {"kind": "named", "name": "std.generic.Gen"}, "arguments": [{"kind": "parameter", "name": "T"}]},
+                    "trait_type": {"kind": "named", "name": "std.clone.Clone", "arguments": []}
+                }]);
+            }
             if matches!(name, "std.inherent.Thing" | "std.other.Widget") {
                 ty["implemented_traits_complete"] = serde_json::json!(true);
                 ty["implemented_traits"] = serde_json::json!([]);
@@ -17307,6 +22094,15 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         explicit["implemented_trait"] =
             serde_json::json!({ "kind": "named", "name": "std.clone.Clone", "arguments": [] });
         members.push(explicit);
+        let mut headerless = method(
+            "member.fixture.gen-clone",
+            "type.fixture.std-generic-gen",
+            "std.generic.Gen.clone",
+            "std.generic.Gen",
+        );
+        headerless["implemented_trait"] =
+            serde_json::json!({ "kind": "named", "name": "std.clone.Clone", "arguments": [] });
+        members.push(headerless);
         members.push(method(
             "member.fixture.thing-clone",
             "type.fixture.std-inherent-thing",
@@ -17363,6 +22159,8 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     // `let` receivers: the first function holds the allowed forms and the second
     // each excluded form, so a certificate in the second is a regression.
     const CLONE_LET_SOURCE: &str = "use std::derived::Cookie;\nfn allowed(typed_param: Cookie) {\n    let mut mutated = Cookie::new(\"n\");\n    mutated.set_secure(true);\n    let _ = mutated.clone();\n    let plain = Cookie::new(\"n\");\n    let _ = plain.clone();\n    for _ in 0..2 {\n        let mut looped = Cookie::new(\"n\");\n        looped.set_secure(false);\n        let _ = looped.clone();\n    }\n    let moved = typed_param;\n    let _ = moved.clone();\n}\nfn excluded(typed_loop: Cookie) {\n    let mut reassigned = Cookie::new(\"n\");\n    reassigned = Cookie::new(\"m\");\n    let _ = reassigned.clone();\n    let mut borrowed_mut = Cookie::new(\"n\");\n    let _handle = &mut borrowed_mut;\n    let _ = borrowed_mut.clone();\n    let shadowed = Cookie::new(\"n\");\n    let _ = shadowed.clone();\n    let shadowed = 1;\n    let mut closure_rebound = Cookie::new(\"n\");\n    let mut rebind = || {\n        closure_rebound = Cookie::new(\"m\");\n    };\n    rebind();\n    let _ = closure_rebound.clone();\n    let macro_read = Cookie::new(\"n\");\n    println!(\"{}\", macro_read);\n    let _ = macro_read.clone();\n    let ref_init = &Cookie::new(\"n\");\n    let _ = ref_init.clone();\n    let loop_shadow = Cookie::new(\"n\");\n    for loop_shadow in 0..1 {\n        let _ = loop_shadow.clone();\n    }\n    for typed_loop in 0..1 {\n        let _ = typed_loop.clone();\n    }\n}\n";
+    const CLONE_GENERIC_SOURCE: &str =
+        "use std::generic::Gen;\nfn run(gv: Gen<i32>) {\n    let _ = gv.clone();\n}\n";
     const CLONE_OTHER_TRAIT_SOURCE: &str =
         "use std::other::{Dup, Widget};\nfn run(d: Widget) {\n    let _ = d.clone();\n}\n";
 
@@ -17384,6 +22182,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 ("lib.rs", CLONE_CERTIFICATE_SOURCE),
                 ("other.rs", CLONE_OTHER_TRAIT_SOURCE),
                 ("let.rs", CLONE_LET_SOURCE),
+                ("generic.rs", CLONE_GENERIC_SOURCE),
             ],
         );
         activate_model_pack(&fixture, pack, "fixture.rust-clone-certificate", "std");
@@ -17393,6 +22192,8 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 ("lib.rs", CLONE_CERTIFICATE_SOURCE)
             } else if CLONE_LET_SOURCE.contains(call) {
                 ("let.rs", CLONE_LET_SOURCE)
+            } else if CLONE_GENERIC_SOURCE.contains(call) {
+                ("generic.rs", CLONE_GENERIC_SOURCE)
             } else {
                 ("other.rs", CLONE_OTHER_TRAIT_SOURCE)
             };
@@ -17422,6 +22223,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         match file.rel_path().to_string_lossy().as_ref() {
             "lib.rs" => CLONE_CERTIFICATE_SOURCE,
             "let.rs" => CLONE_LET_SOURCE,
+            "generic.rs" => CLONE_GENERIC_SOURCE,
             _ => CLONE_OTHER_TRAIT_SOURCE,
         }
     }
@@ -17483,6 +22285,31 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     }
 
     #[test]
+    #[hardwon(
+        "#16311: a trait-item fallback on an unjoined Clone impl member was certified as the implementation"
+    )]
+    fn clone_certificate_refuses_an_unjoined_generic_clone_member() {
+        let mut pack = clone_certificate_pack();
+        // The trait item declares `&self`, as the fallback requires.
+        for member in pack["shards"][0]["payload"]["members"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter(|member| member["id"] == "member.fixture.clone-clone")
+        {
+            member["self_form"] = serde_json::json!({ "kind": "shared" });
+        }
+        with_clone_certificate_pack(pack, |proof, locate| {
+            let answer = certify(proof, locate, "gv.clone()", PROOF_DEPTH);
+            assert!(
+                matches!(answer.verdict, RustCloneVerdict::Unproven { .. }),
+                "the open trait item is not a selected implementation: {:?}",
+                answer.verdict
+            );
+        });
+    }
+
+    #[test]
     fn clone_certificate_refuses_other_clone_methods_and_reports_gaps() {
         with_clone_certificate_proof(|proof, locate| {
             for call in ["c.clone()", "d.clone()"] {
@@ -17500,8 +22327,9 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             assert_eq!(
                 shallow.verdict,
                 RustCloneVerdict::Incomplete(RustCloneIncomplete::ProofStopped {
-                    reason: "depth_limit",
-                    cause: None,
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        "depth_limit"
+                    ),
                 })
             );
             let (file, range) = locate("a.clone()");
@@ -17511,8 +22339,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             assert_eq!(
                 stale.verdict,
                 RustCloneVerdict::Incomplete(RustCloneIncomplete::ProofStopped {
-                    reason: "source_mismatch",
-                    cause: Some(DerivationExecutionCause::Provider),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch),
                 })
             );
             let by_function = rust_modeled_clone_certificate(
@@ -17633,8 +22460,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn run() {}")]);
         let answer = rust_clone_source_unavailable(fixture.analyzer.analyzer());
         let stop = RustCloneIncomplete::ProofStopped {
-            reason: "source_unavailable",
-            cause: Some(DerivationExecutionCause::Provider),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceUnavailable),
         };
         assert_eq!(answer.verdict, RustCloneVerdict::Incomplete(stop));
         assert!(
@@ -17694,6 +22520,9 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         "#12054: partial Rust packs rejected unique inherent declarations before method resolution"
     )]
     fn partial_inherent_declarations_preserve_trait_competition() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use brokk_bifrost_analysis::analyzer::semantic_model::{
             SemanticModelCallApplication, SemanticModelCallableDisposition,
             SemanticModelCallableIncompleteReason, SemanticModelCallableKey,
@@ -17939,6 +22768,359 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 ),
                 "manual type parameters explicitly empty: {explicit_empty}"
             );
+        }
+    }
+
+    #[test]
+    #[hardwon("#16297: reference impl rules must remain method rivals through autoref and Deref")]
+    fn reference_impl_rules_compete_with_nominal_methods() {
+        use serde_json::json;
+        for (case, receiver, self_form, rule_depth, mutable, in_family, deref, expected) in [
+            ("shared rival", "X", "value", 1, false, false, false, false),
+            ("mutable rival", "X", "value", 1, true, false, false, false),
+            (
+                "no reference rule",
+                "X",
+                "value",
+                0,
+                false,
+                false,
+                false,
+                true,
+            ),
+            (
+                "nested reference",
+                "X",
+                "value",
+                2,
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                "reference value family",
+                "&X",
+                "value",
+                1,
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                "reference shared family",
+                "&X",
+                "shared",
+                1,
+                false,
+                true,
+                false,
+                true,
+            ),
+            (
+                "mutable receiver shared family",
+                "&mut X",
+                "shared",
+                1,
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "double reference shared family",
+                "&&X",
+                "shared",
+                2,
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                "mutable receiver without reference rule",
+                "&mut X",
+                "shared",
+                0,
+                false,
+                true,
+                false,
+                true,
+            ),
+            (
+                "nominal value family",
+                "X",
+                "value",
+                1,
+                false,
+                true,
+                false,
+                true,
+            ),
+            ("deref rival", "X", "value", 1, false, false, true, false),
+            ("deref control", "X", "value", 0, false, false, true, true),
+            (
+                "earlier inherent value",
+                "X",
+                "value",
+                1,
+                false,
+                false,
+                false,
+                true,
+            ),
+            ("explicit owner", "X", "value", 1, false, false, false, true),
+            (
+                "inherent shared trait shared",
+                "X",
+                "shared",
+                1,
+                false,
+                false,
+                false,
+                true,
+            ),
+            (
+                "inherent shared trait value",
+                "X",
+                "value",
+                1,
+                false,
+                false,
+                false,
+                true,
+            ),
+            ("bound absent", "X", "value", 1, false, false, false, true),
+            (
+                "nested bound absent",
+                "X",
+                "value",
+                2,
+                false,
+                false,
+                false,
+                true,
+            ),
+            ("bound unknown", "X", "value", 1, false, false, false, false),
+            ("bound present", "X", "value", 1, false, false, false, false),
+            (
+                "implementation bound absent",
+                "X",
+                "value",
+                1,
+                false,
+                false,
+                false,
+                true,
+            ),
+            (
+                "optional bound",
+                "X",
+                "value",
+                1,
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                "borrowed bound absent",
+                "&X",
+                "value",
+                1,
+                false,
+                false,
+                false,
+                false,
+            ),
+        ] {
+            let call = if case == "explicit owner" {
+                "X::f(&x)"
+            } else {
+                "x.f()"
+            };
+            let source =
+                format!("use std::fixture::{{Tr, X}}; fn caller(mut x: {receiver}) {{ {call}; }}");
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let mut x = rust_type("std.fixture.X", "struct");
+            x["implemented_traits_complete"] = json!(true);
+            let mut tr = rust_type("std.fixture.Tr", "trait");
+            tr["generic_trait_impls_complete"] = json!(true);
+            let mut y = rust_type("std.fixture.Y", "struct");
+            y["implemented_traits_complete"] = json!(true);
+            let trait_type = json!({"kind": "named", "name": "std.fixture.Tr"});
+            let bounded = case.contains("bound");
+            let generic_rule =
+                bounded || matches!(case, "earlier inherent value" | "explicit owner");
+            let mut pattern = if generic_rule {
+                json!({"kind": "parameter", "name": "T"})
+            } else {
+                json!({"kind": "constructor", "owner": {"kind": "named", "name": "std.fixture.X"}, "arguments": []})
+            };
+            for _ in 0..rule_depth {
+                pattern = json!({"kind": "reference", "mutable": mutable, "inner": pattern});
+            }
+            if rule_depth > 0 {
+                let parameters = if generic_rule { vec!["T"] } else { vec![] };
+                let bounds = if bounded {
+                    json!([{"subject":{"kind":"type_parameter","name":"T"}, "bound":{"trait_type":{"kind":"named","name":"std.fixture.Foo"}}, "maybe":case == "optional bound"}])
+                } else {
+                    json!([])
+                };
+                let (rule_bounds, impl_bounds) = if case == "implementation bound absent" {
+                    (json!([]), bounds)
+                } else {
+                    (bounds, json!([]))
+                };
+                tr["generic_trait_impls"] = json!([{"type_parameters": parameters, "self_pattern": pattern, "bounds": rule_bounds, "implementation": {"trait_type": trait_type, "associated_types": [], "bounds": impl_bounds}}]);
+            }
+            let mut foo = rust_type("std.fixture.Foo", "trait");
+            foo["generic_trait_impls_complete"] = json!(true);
+            foo["type_parameters"] = json!([]);
+            if case == "bound unknown" {
+                x["implemented_traits_complete"] = json!(false);
+            } else if case == "bound present" {
+                x["implemented_traits"] = json!([{"trait_type":{"kind":"named","name":"std.fixture.Foo"},"associated_types":[]}]);
+            }
+            if in_family {
+                x["implemented_traits"] =
+                    json!([{"trait_type": trait_type, "associated_types": []}]);
+            }
+            if deref {
+                x["implemented_traits"] = json!([{"trait_type": {"kind":"named", "name":"std.ops.Deref"}, "associated_types": [{"name":"Target", "type":{"kind":"named", "name":"std.fixture.Y"}}]}]);
+            }
+            let method = |id: &str, owner: &str, form: &str| {
+                json!({
+                    "id": id, "owner": owner, "name": "f", "member_kind": "method", "visibility": "public",
+                    "self_form": {"kind": form}, "callable_family_complete": true,
+                    "signature": {"parameters": [], "returns": {"kind": "named", "name": "u8"}},
+                    "locator": {"kind": "artifact", "path": "test.json", "symbol": id}
+                })
+            };
+            let mut members = vec![method(
+                "member.tr.f",
+                "type.fixture.std-fixture-tr",
+                self_form,
+            )];
+            if in_family {
+                let mut member = method("member.x.f", "type.fixture.std-fixture-x", self_form);
+                member["implemented_trait"] = trait_type;
+                members.push(member);
+            } else {
+                members.push(method(
+                    "member.owner.f",
+                    if deref {
+                        "type.fixture.std-fixture-y"
+                    } else {
+                        "type.fixture.std-fixture-x"
+                    },
+                    match case {
+                        "earlier inherent value" => "value",
+                        "explicit owner"
+                        | "inherent shared trait shared"
+                        | "inherent shared trait value" => "shared",
+                        _ => "mutable",
+                    },
+                ));
+            }
+            let mut pack = json!({"schema_version": 45, "pack_id": "fixture.16297", "version": "1.0.0", "producer": {"name":"test", "version":"1.0.0"}, "language":"rust", "ecosystem":"cargo", "compatibility":{"toolchains":[]}, "provenance":{"source":"test"}, "license":"NOASSERTION", "completeness":"partial", "safety":{"generated_code_only":false,"review_required":false}, "shards":[{"id":"declarations", "activation":[{"targets":[],"configurations":[]}], "payload":{"kind":"declaration_facts", "types":[rust_type("std", "module"), rust_type("std.fixture", "module"), x, tr, foo, y, rust_type("std.ops", "module"), rust_type("std.ops.Deref", "trait")], "members":members, "relations":[]}}]});
+            let mut extracted: crate::analyzer::semantic_model::AuthoredSemanticModelPack =
+                serde_json::from_value(pack.take()).unwrap();
+            extracted.extraction = Some(
+                crate::analyzer::semantic_model::ArtifactExtraction::source_set(
+                    crate::analyzer::semantic_model::ArtifactExtractionKind::RustdocJsonSet,
+                    &"ab".repeat(32),
+                ),
+            );
+            let compiled = crate::analyzer::semantic_model::compile_pack(
+                &extracted,
+                &CompilerOptions::default(),
+            )
+            .expect("fixture compiles");
+            activate_compiled_model_pack(&fixture, &compiled, "fixture.16297", "std");
+            let analyzer = fixture.analyzer.analyzer();
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            if case == "shared rival" {
+                let overlay = analyzer.semantic_model_overlay().unwrap();
+                let active = analyzer.active_semantic_models().unwrap();
+                let owner = overlay
+                    .symbols_named_for("std.fixture.X", "rust")
+                    .unique()
+                    .unwrap();
+                let trait_ = overlay
+                    .symbols_named_for("std.fixture.Tr", "rust")
+                    .unique()
+                    .unwrap();
+                let applicability =
+                    crate::analyzer::rust::trait_applicability::ModelApplicability::new(
+                        analyzer,
+                        proof.rust,
+                        &overlay,
+                        &active,
+                        &proof.resolver,
+                    );
+                assert!(
+                    applicability.provably_absent(&owner, &trait_),
+                    "X: Tr remains absent"
+                );
+            }
+            let prepared = proof.source(&file).unwrap();
+            let start = source.find(call).unwrap();
+            let mut node = prepared
+                .tree()
+                .root_node()
+                .descendant_for_byte_range(start, start + 1)
+                .unwrap();
+            while node.kind() != "call_expression" {
+                node = node.parent().unwrap();
+            }
+            if case == "shared rival" {
+                let reason = brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        "rust_reference_method_rival_unresolved",
+                    ),
+                    scope: brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+                };
+                let before = prepared.modeled_call_shape_evaluations.get();
+                let (cold, cold_receipt) = QueryReadReceipt::capture(analyzer, || {
+                    proof.modeled_call_shape(&prepared, node, 16)
+                });
+                assert!(cold.is_none());
+                assert!(
+                    cold_receipt.incomplete_reasons().contains(&reason),
+                    "{cold_receipt:?}"
+                );
+                assert_eq!(prepared.modeled_call_shape_evaluations.get(), before + 1);
+                let (warm, warm_receipt) = QueryReadReceipt::capture(analyzer, || {
+                    proof.modeled_call_shape(&prepared, node, 16)
+                });
+                assert!(warm.is_none());
+                assert_eq!(
+                    warm_receipt.incomplete_reasons(),
+                    cold_receipt.incomplete_reasons()
+                );
+                assert_eq!(
+                    prepared.modeled_call_shape_evaluations.get(),
+                    before + 1,
+                    "memo hit"
+                );
+            }
+            let result = proof.modeled_call_return_type(&prepared, node, 16);
+            assert_eq!(result.is_some(), expected, "{case}: {result:?}");
+            if expected {
+                let shape = proof.modeled_call_shape(&prepared, node, 16).unwrap();
+                assert_eq!(
+                    shape.owner,
+                    if deref {
+                        "std.fixture.Y"
+                    } else {
+                        "std.fixture.X"
+                    },
+                    "{case}"
+                );
+            }
         }
     }
 
@@ -18329,14 +23511,14 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             &cancellation,
         )
         .expect("factory");
-        let mut operation = match factory.open(&cancellation).expect("open") {
+        let mut operation = match factory.open_concrete_for_test(&cancellation).expect("open") {
             brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(op) => op,
             _ => panic!("operation not ready"),
         };
         let resolver = SelectedRustTypeProofResolver {
             analyzer,
             factory: &factory,
-            operation: RefCell::new(&mut operation),
+            operation: RefCell::new(&mut *operation),
             cancellation: Some(&cancellation),
         };
         let model = crate::analyzer::rust::trait_applicability::ModelApplicability::new(
@@ -18502,7 +23684,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             &live_token,
         )
         .expect("factory");
-        let mut operation = match factory.open(&live_token).expect("open") {
+        let mut operation = match factory.open_concrete_for_test(&live_token).expect("open") {
             brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(op) => op,
             _ => panic!("operation not ready"),
         };
@@ -18512,7 +23694,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             &file,
             inner_call,
             &factory,
-            &mut operation,
+            &mut *operation,
             Some(&live_token),
         );
         assert!(
@@ -18527,7 +23709,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 tree,
                 &site,
                 &factory,
-                &mut operation,
+                &mut *operation,
                 Some(&live_token),
             );
         assert!(active_call.is_some(), "active token must prove scoped call");
@@ -18539,7 +23721,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             &file,
             inner_call,
             &factory,
-            &mut operation,
+            &mut *operation,
             Some(&cancelled),
         );
         assert!(
@@ -18554,7 +23736,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 tree,
                 &site,
                 &factory,
-                &mut operation,
+                &mut *operation,
                 Some(&cancelled),
             );
         assert!(
@@ -18562,7 +23744,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             "cancelled explicit token must abort exact_rust_external_type_call_with_operation"
         );
         let live_resolver =
-            model_proof_resolver(analyzer, &factory, &mut operation, Some(&live_token))
+            model_proof_resolver(analyzer, &factory, &mut *operation, Some(&live_token))
                 .expect("live model_proof_resolver");
         assert!(
             live_resolver.cancellation().is_some(),
@@ -18576,7 +23758,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         );
         drop(live_resolver);
         let cancelled_resolver =
-            model_proof_resolver(analyzer, &factory, &mut operation, Some(&cancelled))
+            model_proof_resolver(analyzer, &factory, &mut *operation, Some(&cancelled))
                 .expect("cancelled model_proof_resolver");
         assert!(
             cancelled_resolver
@@ -18649,7 +23831,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                     &cancellation,
                 )
                 .unwrap();
-            let mut operation = match factory.open(&cancellation).unwrap() {
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
                 brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
                 _ => panic!("selected fixture operation must open"),
             };
@@ -18817,10 +23999,18 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                     &cancellation,
                 )
                 .unwrap();
-            let mut operation = match factory.open(&cancellation).unwrap() {
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
                 brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
                 _ => panic!("selected fixture operation must open"),
             };
+            // Mark an operation-private TEMP write so this test exercises the
+            // per-factory fallback memo (`ModeledImportScopeMemo`) rather than
+            // the request-scoped `ModeledImportScopeRequestMemo`.
+            operation
+                .ready
+                .inventory
+                .with_owned_temp_write(|_| Ok(()))
+                .expect("owned temp write fence succeeds");
 
             let ((cold_selected, cold_receipt), cold_reads) = capture_query_reads(analyzer, || {
                 QueryReadReceipt::capture(analyzer, || {
@@ -18881,7 +24071,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                     &cancellation,
                 )
                 .unwrap();
-            let mut fresh_operation = match fresh_factory.open(&cancellation).unwrap() {
+            let mut fresh_operation = match fresh_factory.open_concrete_for_test(&cancellation).unwrap() {
                 brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
                 _ => panic!("fresh selected fixture operation must open"),
             };
@@ -18961,6 +24151,2137 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         }
     }
 
+    fn build_modeled_import_picked_pack() -> serde_json::Value {
+        use serde_json::json;
+
+        let mut pack = opaque_receiver_pack();
+        let declarations = &mut pack["shards"][0]["payload"];
+        let types = declarations["types"].as_array_mut().unwrap();
+        let mut widget = rust_type("std.fs.Widget", "struct");
+        widget["hierarchy"] = json!([
+            {"hierarchy_kind": "implements", "target": {"kind": "named", "name": "std.fs.Picked"}}
+        ]);
+        let trait_type = rust_type("std.fs.Picked", "trait");
+        let other_trait = rust_type("std.fs.OtherTrait", "trait");
+        let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+        types.extend([widget, trait_type, other_trait]);
+        let members = declarations["members"].as_array_mut().unwrap();
+        members.push(json!({
+            "id": "test.member.picked.only",
+            "owner": trait_id,
+            "name": "only",
+            "member_kind": "method",
+            "visibility": "public",
+            "is_static": true,
+            "callable_family_complete": true,
+            "signature": {"parameters": []},
+            "locator": {
+                "kind": "artifact",
+                "path": "test-only/picked.rs",
+                "symbol": "std.fs.Picked.only"
+            }
+        }));
+        pack
+    }
+
+    fn only_site_in(source: &str, start: usize) -> ResolvedReferenceSite {
+        let line = source[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+        ResolvedReferenceSite {
+            path: "only".into(),
+            text: "only".into(),
+            range: Range {
+                start_byte: start,
+                end_byte: start + 4,
+                start_line: line,
+                end_line: line,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + 4,
+        }
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test-only SQL subscription")]
+    fn selected_glob_imports_replay_receipt_in_request() {
+        use crate::analyzer::rust::external_calls::selected_glob_imports;
+        use crate::analyzer::rust::native_points::{
+            ModeledImportScopeRequestMemo, RustDefinitionOperationFactory,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, QueryReadReceipt, capture_query_reads,
+        };
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let source = "use std::fs::*;\nfn probe() { read(); read(); }\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        activate_model_pack(
+            &fixture,
+            build_modeled_import_picked_pack(),
+            "fixture.rust-opaque-receiver",
+            "std",
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let cancellation = CancellationToken::default();
+        let _request = AnalyzerQueryScope::new(analyzer);
+        let memo = rust
+            .inner
+            .active_query_request_registry()
+            .unwrap()
+            .memo::<ModeledImportScopeRequestMemo>()
+            .unwrap();
+        let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+        let operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+            SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+            _ => panic!("operation must open"),
+        };
+        let statements = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let _subscription = brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+            &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                rust.analyzer_store().as_ref(),
+            )
+            .read_conn()
+            .unwrap(),
+            std::sync::Arc::new({
+                let statements = statements.clone();
+                move |sql| statements.lock().unwrap().push(sql.to_owned())
+            }),
+        );
+        let run = || {
+            capture_query_reads(analyzer, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    selected_glob_imports(analyzer, &operation, &file, &cancellation)
+                })
+            })
+        };
+        let cancelled_first = CancellationToken::default();
+        cancelled_first.cancel();
+        assert!(selected_glob_imports(analyzer, &operation, &file, &cancelled_first).is_none());
+        assert_eq!(memo.selected_imports.stats().accounted_bytes, 0);
+        statements.lock().unwrap().clear();
+        let ((first, first_receipt), first_reads) = run();
+        let cold_sql = statements.lock().unwrap().clone();
+        statements.lock().unwrap().clear();
+        assert!(first.as_ref().is_some_and(|imports| !imports.is_empty()));
+        assert!(memo.selected_imports.stats().accounted_bytes > 0);
+        let ((second, second_receipt), second_reads) = run();
+        let warm_sql = statements.lock().unwrap().clone();
+        assert!(
+            cold_sql
+                .iter()
+                .any(|sql| sql.contains("source_rust_import_targets")),
+            "cold SQL: {cold_sql:?}"
+        );
+        assert!(
+            !warm_sql
+                .iter()
+                .any(|sql| sql.contains("source_rust_import_targets")),
+            "hit SQL: {warm_sql:?}"
+        );
+        assert_eq!(
+            memo.selected_import_hits
+                .0
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+        assert_eq!(first_reads.keys(), second_reads.keys());
+        assert_eq!(first_receipt.digest(), second_receipt.digest());
+        assert_eq!(
+            first_receipt.incomplete_reasons(),
+            second_receipt.incomplete_reasons()
+        );
+        let other_factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+        let other_operation = match other_factory.open_concrete_for_test(&cancellation).unwrap() {
+            SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+            _ => panic!("second reader must open"),
+        };
+        assert_ne!(
+            operation
+                .request_memo_caller_macro_stage_state(file.rel_path())
+                .unwrap()
+                .reader_serial,
+            other_operation
+                .request_memo_caller_macro_stage_state(file.rel_path())
+                .unwrap()
+                .reader_serial
+        );
+        let other = selected_glob_imports(analyzer, &other_operation, &file, &cancellation);
+        assert_eq!(format!("{first:?}"), format!("{other:?}"));
+        assert_eq!(
+            memo.selected_import_hits
+                .0
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        drop(other_operation);
+        let missing = ProjectFile::new(fixture.project_root(), "missing.rs");
+        assert!(
+            operation
+                .request_memo_caller_macro_stage_state(missing.rel_path())
+                .is_some()
+        );
+        let entries = memo.selected_imports.stats().entries;
+        for _ in 0..2 {
+            assert!(selected_glob_imports(analyzer, &operation, &missing, &cancellation).is_none());
+            assert_eq!(memo.selected_imports.stats().entries, entries);
+            assert_eq!(
+                memo.selected_import_hits
+                    .0
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+        }
+        operation.ready.inventory.with_owned_temp_write(|connection| {
+            connection.execute("INSERT INTO temp.selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent) VALUES('rust','other.rs','removal')", [])?;
+            Ok(())
+        }).unwrap();
+        assert!(
+            operation
+                .request_memo_caller_macro_stage_state(file.rel_path())
+                .is_none()
+        );
+        let overlaid = selected_glob_imports(analyzer, &operation, &file, &cancellation);
+        let uncached = selected_import_infos(analyzer, &operation, &file, &cancellation);
+        assert_eq!(format!("{overlaid:?}"), format!("{uncached:?}"));
+        assert!(overlaid.is_some());
+        assert_eq!(
+            memo.selected_import_hits
+                .0
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        assert!(selected_glob_imports(analyzer, &operation, &file, &cancelled).is_none());
+        assert_eq!(
+            memo.selected_import_hits
+                .0
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(selected_glob_imports(analyzer, &operation, &file, &cancellation).is_some());
+    }
+
+    #[test]
+    fn selected_imports_miss_after_source_and_configuration_edits() {
+        use crate::analyzer::rust::external_calls::selected_glob_imports;
+        use crate::analyzer::rust::native_points::{
+            ModeledImportScopeRequestMemo, RustDefinitionOperationFactory,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use std::sync::atomic::Ordering;
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cargo = "[package]\nname=\"memo_edit\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
+        let before = "use std::fs::File;\nfn probe() {}\n";
+        let after = "use std::path::Path;\nfn probe() {}\n";
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[("Cargo.toml", cargo), ("src/lib.rs", before)],
+        );
+        activate_model_pack(
+            &fixture,
+            build_modeled_import_picked_pack(),
+            "fixture.rust-opaque-receiver",
+            "std",
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let model_input = crate::analyzer::semantic_model::SemanticModelInput::capture(analyzer);
+        let _request = AnalyzerQueryScope::new(analyzer);
+        let memo = rust
+            .inner
+            .active_query_request_registry()
+            .unwrap()
+            .memo::<ModeledImportScopeRequestMemo>()
+            .unwrap();
+        {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("initial operation"),
+            };
+            let imports =
+                selected_glob_imports(analyzer, &operation, &file, &cancellation).unwrap();
+            assert!(
+                imports
+                    .iter()
+                    .any(|import| import.local_name() == Some("File"))
+            );
+            assert_eq!(memo.selected_imports.stats().entries, 1);
+        }
+        let cargo_file = ProjectFile::new(fixture.project_root(), "Cargo.toml");
+        std::fs::write(
+            fixture.project_root().join("Cargo.toml"),
+            format!("{cargo}\n[features]\nextra=[]\n"),
+        )
+        .unwrap();
+        let config_updated = rust.update(&std::collections::BTreeSet::from([cargo_file]));
+        let config_analyzer: &dyn IAnalyzer = &config_updated;
+        let _config_scope =
+            AnalyzerQueryScope::with_semantic_model_input(config_analyzer, model_input.clone());
+        let config_memo = config_updated
+            .inner
+            .active_query_request_registry()
+            .unwrap()
+            .memo::<ModeledImportScopeRequestMemo>()
+            .unwrap();
+        let hits_before_cfg = config_memo.selected_import_hits.0.load(Ordering::Relaxed);
+        {
+            let factory =
+                RustDefinitionOperationFactory::new(config_analyzer, &cancellation).unwrap();
+            let operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("config operation"),
+            };
+            let imports =
+                selected_glob_imports(config_analyzer, &operation, &file, &cancellation).unwrap();
+            assert!(
+                imports
+                    .iter()
+                    .any(|import| import.local_name() == Some("File"))
+            );
+            assert_eq!(
+                config_memo.selected_import_hits.0.load(Ordering::Relaxed),
+                hits_before_cfg
+            );
+        }
+        drop(_config_scope);
+        std::fs::write(fixture.project_root().join("src/lib.rs"), after).unwrap();
+        let updated = config_updated.update(&std::collections::BTreeSet::from([file.clone()]));
+        let updated_analyzer: &dyn IAnalyzer = &updated;
+        let _updated_scope =
+            AnalyzerQueryScope::with_semantic_model_input(updated_analyzer, model_input);
+        let updated_memo = updated
+            .inner
+            .active_query_request_registry()
+            .unwrap()
+            .memo::<ModeledImportScopeRequestMemo>()
+            .unwrap();
+        let hits = updated_memo.selected_import_hits.0.load(Ordering::Relaxed);
+        let factory = RustDefinitionOperationFactory::new(updated_analyzer, &cancellation).unwrap();
+        let operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+            SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+            _ => panic!("updated operation"),
+        };
+        let imports =
+            selected_glob_imports(updated_analyzer, &operation, &file, &cancellation).unwrap();
+        assert!(
+            imports
+                .iter()
+                .any(|import| import.local_name() == Some("Path")),
+            "{imports:?}"
+        );
+        assert!(
+            !imports
+                .iter()
+                .any(|import| import.local_name() == Some("File")),
+            "{imports:?}"
+        );
+        assert_eq!(
+            updated_memo.selected_import_hits.0.load(Ordering::Relaxed),
+            hits
+        );
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test-only SQL subscription")]
+    fn selected_imports_reused_in_call_target_batch() {
+        use crate::analyzer::rust::native_points::ModeledImportScopeRequestMemo;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupRequest, resolve_call_target_batch_with_source,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for count in [2, 32] {
+            let source = format!(
+                "enum WorkspaceMutation {{ Close }}\nfn probe() {{ {} }}",
+                "Some(WorkspaceMutation::Close); ".repeat(count)
+            );
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            activate_model_pack(
+                &fixture,
+                build_modeled_import_picked_pack(),
+                "fixture.rust-opaque-receiver",
+                "std",
+            );
+            let analyzer = fixture.analyzer.analyzer();
+            let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let requests = source
+                .match_indices("Some(")
+                .map(|(start, _)| DefinitionLookupRequest {
+                    file: file.clone(),
+                    line: None,
+                    column: None,
+                    start_byte: Some(start),
+                    end_byte: Some(start + 4),
+                })
+                .collect();
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            let memo = rust
+                .inner
+                .active_query_request_registry()
+                .unwrap()
+                .memo::<ModeledImportScopeRequestMemo>()
+                .unwrap();
+            let sql = Arc::new(AtomicUsize::new(0));
+            let _subscription =
+                brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+                    &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        rust.analyzer_store().as_ref(),
+                    )
+                    .read_conn()
+                    .unwrap(),
+                    Arc::new({
+                        let sql = Arc::clone(&sql);
+                        move |statement| {
+                            if statement.contains(
+                                "SELECT EXISTS(SELECT 1 FROM source_rust_import_targets AS import",
+                            ) {
+                                sql.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }),
+                );
+            let outcomes = resolve_call_target_batch_with_source(
+                analyzer,
+                _scope.token(),
+                requests,
+                file,
+                Arc::from(source),
+                None,
+            );
+            assert_eq!(outcomes.len(), count);
+            assert_eq!(
+                memo.selected_import_hits.0.load(Ordering::Relaxed),
+                count - 1
+            );
+            assert_eq!(sql.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn modeled_member_request_memo_replays_exact_receipt_across_factories() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::analyzer::rust::modeled_members::select;
+        use crate::analyzer::rust::native_points::{
+            ModeledImportScopeRequestMemo, RustDefinitionOperationFactory,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, QueryReadReceipt, capture_query_reads,
+        };
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use std::sync::atomic::Ordering;
+
+        for (label, source) in [
+            (
+                "complete_imports",
+                "use std::fs::{Picked, OtherTrait};\nuse std::path::Path;\nfn probe() { std::fs::Widget::only(); std::fs::Widget::only(); }\n",
+            ),
+            (
+                "unresolved_external_import",
+                "use unknown_external_crate::Cipher;\nuse std::fs::{Picked, OtherTrait};\nfn probe() { std::fs::Widget::only(); std::fs::Widget::only(); }\n",
+            ),
+        ] {
+            for via_workspace in [true, false] {
+                let fixture =
+                    AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+                activate_model_pack(
+                    &fixture,
+                    build_modeled_import_picked_pack(),
+                    "fixture.rust-opaque-receiver",
+                    "std",
+                );
+                let workspace_analyzer = fixture.analyzer.analyzer();
+                let rust = resolve_analyzer::<RustAnalyzer>(workspace_analyzer)
+                    .expect("fixture exposes RustAnalyzer");
+                let analyzer: &dyn IAnalyzer = if via_workspace {
+                    workspace_analyzer
+                } else {
+                    rust
+                };
+                let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+                let cancellation = CancellationToken::default();
+                let site_a = only_site_in(source, source.find("::only").unwrap() + 2);
+                let site_b = only_site_in(source, source.rfind("::only").unwrap() + 2);
+                assert_ne!(site_a.focus_start_byte, site_b.focus_start_byte);
+
+                let _request = if via_workspace {
+                    AnalyzerQueryScope::new(analyzer)
+                } else {
+                    AnalyzerQueryScope::with_semantic_model_input(
+                        analyzer,
+                        crate::analyzer::semantic_model::SemanticModelInput::capture(
+                            workspace_analyzer,
+                        ),
+                    )
+                };
+                let req_memo = rust
+                    .inner
+                    .active_query_request_registry()
+                    .expect("enclosing AnalyzerQueryScope activates request registry")
+                    .memo::<ModeledImportScopeRequestMemo>()
+                    .expect("request registry instantiates ModeledImportScopeRequestMemo");
+
+                // Factory 1 (cold miss) -> drop factory & operation completely.
+                let ((cold_selected, cold_receipt), cold_reads, stage_1_before, stage_1_after) = {
+                    let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation)
+                        .expect("factory 1");
+                    let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap()
+                    {
+                        SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                        _ => panic!("operation 1 must open"),
+                    };
+                    let s1_before =
+                        operation.request_memo_caller_macro_stage_state(file.rel_path());
+                    let (out, reads) = capture_query_reads(analyzer, || {
+                        QueryReadReceipt::capture(analyzer, || {
+                            select(
+                                analyzer,
+                                &file,
+                                source,
+                                &site_a,
+                                "std.fs.Widget",
+                                false,
+                                0,
+                                &factory,
+                                &mut operation,
+                                None,
+                                None,
+                                Some(&cancellation),
+                            )
+                        })
+                    });
+                    let s1_after = operation.request_memo_caller_macro_stage_state(file.rel_path());
+                    (out, reads, s1_before, s1_after)
+                };
+
+                assert_eq!(
+                    req_memo.file_import_misses.0.load(Ordering::Relaxed),
+                    1,
+                    "{label} (via_workspace={via_workspace}): first factory must miss file_imports"
+                );
+                assert_eq!(req_memo.file_import_hits.0.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    req_memo.visible_import_misses.0.load(Ordering::Relaxed),
+                    1,
+                    "{label} (via_workspace={via_workspace}): first factory must miss visible_imports"
+                );
+                assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 0);
+                assert!(
+                    req_memo.file_imports.stats().accounted_bytes > 0
+                        && req_memo.visible_imports.stats().accounted_bytes > 0,
+                    "{label}: retained entries must be charged to RetentionBudget"
+                );
+
+                // Brand-new Factory 2 + Operation 2 in the SAME request -> must HIT.
+                let ((warm_selected, warm_receipt), warm_reads, stage_2_before) = {
+                    let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation)
+                        .expect("factory 2");
+                    let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap()
+                    {
+                        SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                        _ => panic!("operation 2 must open"),
+                    };
+                    let s2_before =
+                        operation.request_memo_caller_macro_stage_state(file.rel_path());
+                    let (out, reads) = capture_query_reads(analyzer, || {
+                        QueryReadReceipt::capture(analyzer, || {
+                            select(
+                                analyzer,
+                                &file,
+                                source,
+                                &site_b,
+                                "std.fs.Widget",
+                                false,
+                                0,
+                                &factory,
+                                &mut operation,
+                                None,
+                                None,
+                                Some(&cancellation),
+                            )
+                        })
+                    });
+                    (out, reads, s2_before)
+                };
+
+                assert_eq!(
+                    req_memo.file_import_misses.0.load(Ordering::Relaxed),
+                    1,
+                    "{label} (via_workspace={via_workspace}): s1_before={stage_1_before:?} s1_after={stage_1_after:?} s2_before={stage_2_before:?}"
+                );
+                assert_eq!(
+                    req_memo.file_import_hits.0.load(Ordering::Relaxed),
+                    1,
+                    "{label} (via_workspace={via_workspace}): second factory must hit file_imports"
+                );
+                assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    req_memo.visible_import_hits.0.load(Ordering::Relaxed),
+                    1,
+                    "{label} (via_workspace={via_workspace}): second factory must hit visible_imports"
+                );
+                assert_eq!(
+                    cold_selected.as_ref().map(|m| m.owner.as_str()),
+                    Some("std.fs.Picked")
+                );
+                assert_eq!(
+                    warm_selected.as_ref().map(|m| (
+                        &m.owner,
+                        &m.external_member_identity,
+                        m.explicit_self_verified
+                    )),
+                    cold_selected.as_ref().map(|m| (
+                        &m.owner,
+                        &m.external_member_identity,
+                        m.explicit_self_verified
+                    )),
+                    "{label}: cross-factory hit must return identical SelectedMember"
+                );
+                assert_eq!(
+                    warm_reads.keys(),
+                    cold_reads.keys(),
+                    "{label}: cross-factory hit must replay exact ReadKey set"
+                );
+                assert_eq!(
+                    warm_receipt.digest(),
+                    cold_receipt.digest(),
+                    "{label}: cross-factory hit must replay exact ReadSetDigest"
+                );
+                assert_eq!(
+                    warm_receipt.incomplete_reasons(),
+                    cold_receipt.incomplete_reasons(),
+                    "{label}: cross-factory hit must replay exact incomplete_reasons"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn modeled_member_request_memo_retires_with_request_and_never_leaks_across_requests() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::analyzer::rust::modeled_members::select;
+        use crate::analyzer::rust::native_points::{
+            ModeledImportScopeRequestMemo, RustDefinitionOperationFactory,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use std::sync::atomic::Ordering;
+
+        let source =
+            "use std::fs::{Picked, OtherTrait};\nfn probe() { std::fs::Widget::only(); }\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        activate_model_pack(
+            &fixture,
+            build_modeled_import_picked_pack(),
+            "fixture.rust-opaque-receiver",
+            "std",
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let cancellation = CancellationToken::default();
+        let site = only_site_in(source, source.find("::only").unwrap() + 2);
+
+        let req_memo_1 = {
+            let _scope_1 = AnalyzerQueryScope::new(analyzer);
+            let req_memo = rust
+                .inner
+                .active_query_request_registry()
+                .unwrap()
+                .memo::<ModeledImportScopeRequestMemo>()
+                .unwrap();
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 1 must open"),
+            };
+            let selected = select(
+                analyzer,
+                &file,
+                source,
+                &site,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            assert_eq!(
+                selected.as_ref().map(|m| m.owner.as_str()),
+                Some("std.fs.Picked")
+            );
+            assert!(req_memo.file_imports.stats().entries > 0);
+            assert!(req_memo.visible_imports.stats().entries > 0);
+            assert!(req_memo.file_imports.stats().accounted_bytes > 0);
+            assert!(req_memo.visible_imports.stats().accounted_bytes > 0);
+            req_memo
+        };
+
+        // Once Scope #1 drops, the domain retires wholesale and releases all budgeted bytes.
+        assert!(
+            rust.inner.active_query_request_registry().is_none(),
+            "no request registry may remain active after AnalyzerQueryScope drops"
+        );
+        assert_eq!(req_memo_1.file_imports.stats().entries, 0);
+        assert_eq!(req_memo_1.visible_imports.stats().entries, 0);
+        assert_eq!(req_memo_1.file_imports.stats().accounted_bytes, 0);
+        assert_eq!(req_memo_1.visible_imports.stats().accounted_bytes, 0);
+        drop(req_memo_1);
+
+        // Scope #2 starts with a brand-new empty request memo (zero cross-request leakage).
+        let _scope_2 = AnalyzerQueryScope::new(analyzer);
+        let req_memo_2 = rust
+            .inner
+            .active_query_request_registry()
+            .unwrap()
+            .memo::<ModeledImportScopeRequestMemo>()
+            .unwrap();
+        let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+        let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+            SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+            _ => panic!("operation 2 must open"),
+        };
+        let selected = select(
+            analyzer,
+            &file,
+            source,
+            &site,
+            "std.fs.Widget",
+            false,
+            0,
+            &factory,
+            &mut operation,
+            None,
+            None,
+            Some(&cancellation),
+        );
+        assert_eq!(
+            selected.as_ref().map(|m| m.owner.as_str()),
+            Some("std.fs.Picked")
+        );
+        assert_eq!(req_memo_2.file_import_misses.0.load(Ordering::Relaxed), 1);
+        assert_eq!(req_memo_2.file_import_hits.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            req_memo_2.visible_import_misses.0.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(req_memo_2.visible_import_hits.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn modeled_member_request_memo_degrades_cleanly_under_tight_retention_budget() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::analyzer::rust::modeled_members::select;
+        use crate::analyzer::rust::native_points::{
+            ModeledImportScopeRequestMemo, RustDefinitionOperationFactory,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, QueryReadReceipt, capture_query_reads,
+        };
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use brokk_bifrost_core::retention_budget::AllocationCharge;
+        use std::sync::atomic::Ordering;
+
+        let source = "use std::fs::{Picked, OtherTrait};\nfn probe() { std::fs::Widget::only(); std::fs::Widget::only(); }\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        activate_model_pack(
+            &fixture,
+            build_modeled_import_picked_pack(),
+            "fixture.rust-opaque-receiver",
+            "std",
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let cancellation = CancellationToken::default();
+        let site_a = only_site_in(source, source.find("::only").unwrap() + 2);
+        let site_b = only_site_in(source, source.rfind("::only").unwrap() + 2);
+
+        // Prime lazy macro-capsule / unit-summary publications in a separate
+        // pre-request step so steady-state `PRAGMA main.data_version` does not
+        // advance mid-call during the request-scoped hit test below.
+        {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("prime operation must open"),
+            };
+            operation
+                .prepare_selected_macro_frontiers_for_files(&[file.rel_path()], &cancellation)
+                .expect("prime macro frontiers");
+            let _ = select(
+                analyzer,
+                &file,
+                source,
+                &site_a,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+        }
+
+        let _request = AnalyzerQueryScope::new(analyzer);
+        let req_memo = rust
+            .inner
+            .active_query_request_registry()
+            .unwrap()
+            .memo::<ModeledImportScopeRequestMemo>()
+            .unwrap();
+        let budget = rust.inner.analyzer_store().retention_budget();
+        let _fill = AllocationCharge::acquire_required(
+            budget,
+            usize::try_from(budget.capacity_bytes()).unwrap(),
+        );
+
+        let run_one = |site: &ResolvedReferenceSite| {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation must open"),
+            };
+            capture_query_reads(analyzer, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    select(
+                        analyzer,
+                        &file,
+                        source,
+                        site,
+                        "std.fs.Widget",
+                        false,
+                        0,
+                        &factory,
+                        &mut operation,
+                        None,
+                        None,
+                        Some(&cancellation),
+                    )
+                })
+            })
+        };
+
+        let ((first_selected, first_receipt), first_reads) = run_one(&site_a);
+        assert_eq!(req_memo.file_imports.stats().entries, 0);
+        assert_eq!(req_memo.visible_imports.stats().entries, 0);
+        assert!(req_memo.visible_imports.stats().refused_admissions >= 1);
+
+        let ((second_selected, second_receipt), second_reads) = run_one(&site_b);
+        assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 2);
+        assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            first_selected.as_ref().map(|m| m.owner.as_str()),
+            Some("std.fs.Picked")
+        );
+        assert_eq!(
+            second_selected.as_ref().map(|m| m.owner.as_str()),
+            Some("std.fs.Picked")
+        );
+        assert_eq!(second_receipt.digest(), first_receipt.digest());
+        assert_eq!(second_reads.keys(), first_reads.keys());
+    }
+
+    #[test]
+    fn modeled_member_request_memo_staged_temp_isolation_and_same_file_derive_hit() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::analyzer::rust::modeled_members::select;
+        use crate::analyzer::rust::native_points::{
+            ModeledImportScopeRequestMemo, RustDefinitionOperationFactory,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, QueryReadReceipt, capture_query_reads,
+        };
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use std::sync::atomic::Ordering;
+
+        let source = concat!(
+            "use std::fs::{Picked, OtherTrait};\n",
+            "#[derive(Debug)]\n",
+            "struct LocalHolder;\n",
+            "fn probe() { std::fs::Widget::only(); std::fs::Widget::only(); }\n",
+        );
+        let other_source = "#[derive(Debug)]\nstruct OtherHolder;\n";
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[("lib.rs", source), ("other.rs", other_source)],
+        );
+        activate_model_pack(
+            &fixture,
+            build_modeled_import_picked_pack(),
+            "fixture.rust-opaque-receiver",
+            "std",
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let other_file = ProjectFile::new(fixture.project_root(), "other.rs");
+        let cancellation = CancellationToken::default();
+        let site_a = only_site_in(source, source.find("::only").unwrap() + 2);
+        let site_b = only_site_in(source, source.rfind("::only").unwrap() + 2);
+
+        // Prime lazy macro-capsule / unit-summary publications in a separate
+        // pre-request step so steady-state `PRAGMA main.data_version` does not
+        // advance mid-call during the request-scoped hit test below.
+        {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("prime operation must open"),
+            };
+            operation
+                .prepare_selected_macro_frontiers_for_files(&[file.rel_path()], &cancellation)
+                .expect("prime macro frontiers");
+            let _ = select(
+                analyzer,
+                &file,
+                source,
+                &site_a,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+        }
+
+        let _request = AnalyzerQueryScope::new(analyzer);
+        let req_memo = rust
+            .inner
+            .active_query_request_registry()
+            .unwrap()
+            .memo::<ModeledImportScopeRequestMemo>()
+            .unwrap();
+
+        // (4a) Same-file #[derive(Debug)] macro-frontier preparation hits across two
+        // factories with exact ReadKey-set parity.
+        let (
+            (cold_selected, cold_receipt),
+            cold_reads,
+            stage_1_before,
+            stage_1_after,
+            epoch_1_before,
+            epoch_1_after,
+        ) = {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 1 must open"),
+            };
+            operation
+                .prepare_selected_macro_frontiers_for_files(&[file.rel_path()], &cancellation)
+                .expect("macro frontiers prepare");
+            let s_before = operation.request_memo_caller_macro_stage_state(file.rel_path());
+            let e_before = operation.ready.inventory.staged_read_epoch();
+            assert!(
+                s_before.is_some_and(|stage| stage.caller_macro_staged),
+                "same-file #[derive(Debug)] stage must classify as caller_macro_staged=true"
+            );
+            let (out, reads) = capture_query_reads(analyzer, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    select(
+                        analyzer,
+                        &file,
+                        source,
+                        &site_a,
+                        "std.fs.Widget",
+                        false,
+                        0,
+                        &factory,
+                        &mut operation,
+                        None,
+                        None,
+                        Some(&cancellation),
+                    )
+                })
+            });
+            let s_after = operation.request_memo_caller_macro_stage_state(file.rel_path());
+            let e_after = operation.ready.inventory.staged_read_epoch();
+            (out, reads, s_before, s_after, e_before, e_after)
+        };
+        assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 1);
+        assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            req_memo.visible_imports.stats().entries,
+            1,
+            "op_1 must admit visible_imports (file_entries={}, s_before={stage_1_before:?}, s_after={stage_1_after:?}, e_before={epoch_1_before:?}, e_after={epoch_1_after:?}, reasons={:?})",
+            req_memo.file_imports.stats().entries,
+            cold_receipt.incomplete_reasons(),
+        );
+
+        let ((warm_selected, warm_receipt), warm_reads) = {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 2 must open"),
+            };
+            operation
+                .prepare_selected_macro_frontiers_for_files(&[file.rel_path()], &cancellation)
+                .expect("macro frontiers restore");
+            let s2_before = operation.request_memo_caller_macro_stage_state(file.rel_path());
+            assert_eq!(
+                s2_before, stage_1_before,
+                "op_2 stage key must match op_1 stage key"
+            );
+            capture_query_reads(analyzer, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    select(
+                        analyzer,
+                        &file,
+                        source,
+                        &site_b,
+                        "std.fs.Widget",
+                        false,
+                        0,
+                        &factory,
+                        &mut operation,
+                        None,
+                        None,
+                        Some(&cancellation),
+                    )
+                })
+            })
+        };
+        assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            req_memo.visible_import_hits.0.load(Ordering::Relaxed),
+            1,
+            "second factory with same-file #[derive(Debug)] macro stage must hit request memo"
+        );
+        assert_eq!(
+            warm_selected.as_ref().map(|m| m.owner.as_str()),
+            Some("std.fs.Picked")
+        );
+        assert_eq!(
+            cold_selected.as_ref().map(|m| m.owner.as_str()),
+            Some("std.fs.Picked")
+        );
+        assert_eq!(warm_reads.keys(), cold_reads.keys());
+        assert_eq!(warm_receipt.digest(), cold_receipt.digest());
+        assert_eq!(
+            warm_receipt.incomplete_reasons(),
+            cold_receipt.incomplete_reasons()
+        );
+
+        // (4b) Arbitrary with_owned_temp_write bypasses request memo completely.
+        {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 3 must open"),
+            };
+            operation
+                .ready
+                .inventory
+                .with_owned_temp_write(|_| Ok(()))
+                .unwrap();
+            assert_eq!(
+                operation.request_memo_caller_macro_stage_state(file.rel_path()),
+                None
+            );
+            let selected = select(
+                analyzer,
+                &file,
+                source,
+                &site_a,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            assert_eq!(
+                selected.as_ref().map(|m| m.owner.as_str()),
+                Some("std.fs.Picked")
+            );
+            assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 1);
+            assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                factory
+                    .modeled_import_scope_memo()
+                    .lock()
+                    .unwrap()
+                    .visible_import_misses,
+                1
+            );
+        }
+
+        // (4c) Other-file macro frontier (other.rs) bypasses request memo completely.
+        {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 4 must open"),
+            };
+            operation
+                .prepare_selected_macro_frontiers_for_files(&[other_file.rel_path()], &cancellation)
+                .unwrap();
+            assert_eq!(
+                operation.request_memo_caller_macro_stage_state(file.rel_path()),
+                None
+            );
+            let selected = select(
+                analyzer,
+                &file,
+                source,
+                &site_a,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            assert_eq!(
+                selected.as_ref().map(|m| m.owner.as_str()),
+                Some("std.fs.Picked")
+            );
+            assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 1);
+            assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 1);
+        }
+
+        // (4d) Fenced savepoint rollback AFTER admission must not replay request memo.
+        {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(operation) => operation,
+                _ => panic!("operation 5 must open"),
+            };
+            operation
+                .prepare_selected_macro_frontiers_for_files(&[file.rel_path()], &cancellation)
+                .unwrap();
+            let before_rb = select(
+                analyzer,
+                &file,
+                source,
+                &site_a,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut *operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            assert_eq!(
+                before_rb.as_ref().map(|m| m.owner.as_str()),
+                Some("std.fs.Picked")
+            );
+            assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 2);
+
+            operation
+                .ready
+                .inventory
+                .with_owned_temp_transaction(|connection| {
+                    connection
+                        .execute_batch("SAVEPOINT pr2_rb; ROLLBACK TO pr2_rb; RELEASE pr2_rb")?;
+                    Ok(SelectedResolutionTempTransaction::Rollback(()))
+                })
+                .unwrap();
+            assert_eq!(
+                operation.request_memo_caller_macro_stage_state(file.rel_path()),
+                None,
+                "fenced savepoint rollback must permanently disqualify operation from request memo"
+            );
+            let after_rb = select(
+                analyzer,
+                &file,
+                source,
+                &site_b,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut *operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            assert_eq!(
+                after_rb.as_ref().map(|m| m.owner.as_str()),
+                Some("std.fs.Picked")
+            );
+            assert_eq!(
+                req_memo.visible_import_hits.0.load(Ordering::Relaxed),
+                2,
+                "call after savepoint rollback must not replay request memo"
+            );
+            assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 1);
+        }
+
+        // (4e) clear_selected_macro_overlay() bypasses request memo.
+        {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 6 must open"),
+            };
+            operation.clear_selected_macro_overlay().unwrap();
+            assert_eq!(
+                operation.request_memo_caller_macro_stage_state(file.rel_path()),
+                None
+            );
+            let _ = select(
+                analyzer,
+                &file,
+                source,
+                &site_a,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 2);
+            assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 1);
+        }
+
+        // (4f) Clean factory afterwards still hits the untouched request entry.
+        {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 7 must open"),
+            };
+            let selected = select(
+                analyzer,
+                &file,
+                source,
+                &site_a,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            assert_eq!(
+                selected.as_ref().map(|m| m.owner.as_str()),
+                Some("std.fs.Picked")
+            );
+            assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 3);
+            assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15281: request-scoped Rust modeled-import memo must miss on mid-request publication change or analyzer_input_epoch advance"
+    )]
+    fn modeled_member_request_memo_misses_on_mid_request_publication_change() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::analyzer::rust::modeled_members::select;
+        use crate::analyzer::rust::native_points::{
+            ModeledImportScopeRequestMemo, RustDefinitionOperationFactory,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture;
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+
+        // Model `std.fs.Widget` implementing the Rust 2021 prelude trait
+        // `std.convert.TryFrom` (present in edition 2021 prelude, absent in 2015).
+        let mut pack = opaque_receiver_pack();
+        {
+            let declarations = &mut pack["shards"][0]["payload"];
+            let types = declarations["types"].as_array_mut().unwrap();
+            let mut widget = rust_type("std.fs.Widget", "struct");
+            widget["hierarchy"] = json!([
+                {"hierarchy_kind": "implements", "target": {"kind": "named", "name": "std.convert.TryFrom"}}
+            ]);
+            let try_from = rust_type("std.convert.TryFrom", "trait");
+            let other_trait = rust_type("std.fs.OtherTrait", "trait");
+            let trait_id = try_from["id"].as_str().unwrap().to_owned();
+            types.extend([widget, try_from, other_trait]);
+            let members = declarations["members"].as_array_mut().unwrap();
+            members.push(json!({
+                "id": "test.member.try_from.try_from",
+                "owner": trait_id,
+                "name": "try_from",
+                "member_kind": "method",
+                "visibility": "public",
+                "is_static": true,
+                "callable_family_complete": true,
+                "signature": {"parameters": []},
+                "locator": {
+                    "kind": "artifact",
+                    "path": "test-only/try_from.rs",
+                    "symbol": "std.convert.TryFrom.try_from"
+                }
+            }));
+        }
+
+        let initial_lib = "use std::fs::OtherTrait;\nfn probe() { std::fs::Widget::try_from(); }\n";
+        let cargo_toml =
+            "[package]\nname = \"mid_req_withdraw\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[("Cargo.toml", cargo_toml), ("src/lib.rs", initial_lib)],
+        );
+        activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let start = initial_lib.find("::try_from").unwrap() + 2;
+        let line = initial_lib[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+        let site = ResolvedReferenceSite {
+            path: "try_from".into(),
+            text: "try_from".into(),
+            range: Range {
+                start_byte: start,
+                end_byte: start + "try_from".len(),
+                start_line: line,
+                end_line: line,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + "try_from".len(),
+        };
+
+        // Prime any lazy crate-summary publications before opening the request.
+        {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(operation) => operation,
+                _ => panic!("prime operation must open"),
+            };
+            let _ = select(
+                analyzer,
+                &file,
+                initial_lib,
+                &site,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut *operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+        }
+
+        let _request = AnalyzerQueryScope::new(analyzer);
+        let req_memo = rust
+            .inner
+            .active_query_request_registry()
+            .unwrap()
+            .memo::<ModeledImportScopeRequestMemo>()
+            .unwrap();
+
+        let (dv_1, selected_1) = {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 1 must open"),
+            };
+            let dv = operation
+                .request_memo_caller_macro_stage_state(file.rel_path())
+                .expect("pristine operation is eligible")
+                .main_data_version;
+            let selected = select(
+                analyzer,
+                &file,
+                initial_lib,
+                &site,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            (dv, selected)
+        };
+        assert_eq!(
+            selected_1.as_ref().map(|m| m.owner.as_str()),
+            Some("std.convert.TryFrom")
+        );
+        assert_eq!(req_memo.file_import_misses.0.load(Ordering::Relaxed), 1);
+        assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 1);
+        assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 0);
+
+        // (6a) Mid-request analyzer_input_epoch advance (#15281) with NO SQLite
+        // write (same source_oid, inventory_fingerprint, and main_data_version):
+        // must force a miss rather than replaying pre-withdrawal entries.
+        brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
+        let selected_2 = {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 2 must open"),
+            };
+            select(
+                analyzer,
+                &file,
+                initial_lib,
+                &site,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            )
+        };
+        assert_eq!(
+            selected_2.as_ref().map(|m| m.owner.as_str()),
+            Some("std.convert.TryFrom")
+        );
+        assert_eq!(
+            req_memo.file_import_misses.0.load(Ordering::Relaxed),
+            2,
+            "mid-request analyzer_input_epoch advance must miss file_imports"
+        );
+        assert_eq!(
+            req_memo.visible_import_misses.0.load(Ordering::Relaxed),
+            2,
+            "mid-request analyzer_input_epoch advance must miss visible_imports"
+        );
+        assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 0);
+
+        // (6b) Mid-request SQLite publication replacement (#14961 / #15281):
+        // republish the selected crate unit-summary context from edition 2021 -> 2015
+        // at the same revision/source_oid inside the SAME AnalyzerQueryScope.
+        // `main_data_version` moves, forcing a request-memo miss and returning
+        // the NEW answer (`None` — `TryFrom` is absent from the 2015 prelude)
+        // instead of replaying the cached 2021 prelude / `TryFrom` selection.
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            fixture.analyzer.store().unwrap().as_ref(),
+        )
+        .execute_selection_publication(|conn| {
+            let _fixture = Fixture::new(conn);
+            let updated = conn
+                .execute(
+                    "UPDATE rust_resolution_unit_summary_contexts SET edition = '2015'",
+                    [],
+                )
+                .unwrap();
+            assert!(
+                updated >= 1,
+                "expected at least one unit summary context row"
+            );
+        });
+
+        let (dv_3, selected_3) = {
+            let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 3 must open"),
+            };
+            let dv = operation
+                .request_memo_caller_macro_stage_state(file.rel_path())
+                .expect("pristine operation 3 is eligible")
+                .main_data_version;
+            let selected = select(
+                analyzer,
+                &file,
+                initial_lib,
+                &site,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            (dv, selected)
+        };
+        assert_ne!(
+            dv_3, dv_1,
+            "mid-request crate publication change must advance main_data_version"
+        );
+        assert!(
+            selected_3.is_none(),
+            "mid-request publication change to edition 2015 must return None, not cached TryFrom"
+        );
+        assert_eq!(req_memo.file_import_misses.0.load(Ordering::Relaxed), 3);
+        assert_eq!(req_memo.file_import_hits.0.load(Ordering::Relaxed), 0);
+        assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 3);
+        assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 0);
+
+        // (6c) Cross-reader publication isolation: hold reader #1 open while
+        // republishing edition 2015 -> 2021, then open a concurrent operation
+        // on a distinct pooled SQLite reader (`reader_serial` differs). Even if
+        // connection-local `PRAGMA main.data_version` happens to match an
+        // earlier reader's numeric value, scoping the witness by
+        // `(store_identity, reader_serial, main_data_version)` forces a miss
+        // and returns the new `Some("std.convert.TryFrom")` answer.
+        {
+            let factory_hold =
+                RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let op_hold = match factory_hold.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("hold operation must open"),
+            };
+            let hold_serial = op_hold
+                .request_memo_caller_macro_stage_state(file.rel_path())
+                .expect("hold operation is eligible")
+                .reader_serial;
+
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fixture.analyzer.store().unwrap().as_ref(),
+            )
+            .execute_selection_publication(|conn| {
+                let _fixture = Fixture::new(conn);
+                let updated = conn
+                    .execute(
+                        "UPDATE rust_resolution_unit_summary_contexts SET edition = '2021'",
+                        [],
+                    )
+                    .unwrap();
+                assert!(updated >= 1);
+            });
+
+            let factory_4 = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let mut op_4 = match factory_4.open_concrete_for_test(&cancellation).unwrap() {
+                SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+                _ => panic!("operation 4 on second reader must open"),
+            };
+            let reader_4_serial = op_4
+                .request_memo_caller_macro_stage_state(file.rel_path())
+                .expect("operation 4 is eligible")
+                .reader_serial;
+            assert_ne!(
+                reader_4_serial, hold_serial,
+                "concurrent operation must borrow a distinct pooled SQLite reader"
+            );
+            let selected_4 = select(
+                analyzer,
+                &file,
+                initial_lib,
+                &site,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory_4,
+                &mut op_4,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            assert_eq!(
+                selected_4.as_ref().map(|m| m.owner.as_str()),
+                Some("std.convert.TryFrom"),
+                "second pooled reader must observe republished edition 2021, not stale edition 2015 entry"
+            );
+            assert_eq!(req_memo.file_import_misses.0.load(Ordering::Relaxed), 4);
+            assert_eq!(req_memo.file_import_hits.0.load(Ordering::Relaxed), 0);
+            assert_eq!(req_memo.visible_import_misses.0.load(Ordering::Relaxed), 4);
+            assert_eq!(req_memo.visible_import_hits.0.load(Ordering::Relaxed), 0);
+            drop(op_hold);
+        }
+    }
+
+    #[test]
+    #[hardwon("#17862: re-export edits must invalidate cold and warm definition proofs")]
+    fn rust_external_reexport_incremental_definition_matches_fresh() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{QueryReadReceipt, capture_query_reads};
+        use std::collections::BTreeSet;
+
+        const SOURCE: &str = "mod bridge; mod b; pub fn run() { bridge::g(); }";
+        const WITH_DEP: &str = "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\nx=[]\n[dependencies]\next='1'\n";
+        const WITHOUT_DEP: &str =
+            "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\nx=[]\n";
+        const LOCK_DEP: &str = "version = 3\n[[package]]\nname = 'probe'\nversion = '0.1.0'\ndependencies = ['ext']\n[[package]]\nname = 'ext'\nversion = '1.0.0'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '0000000000000000000000000000000000000000000000000000000000000000'\n";
+        const LOCK_EMPTY: &str = "version = 3\n[[package]]\nname = 'probe'\nversion = '0.1.0'\n";
+        fn fixture(
+            manifest: &str,
+            bridge_path: &str,
+            bridge: &str,
+            b: &str,
+            modeled: bool,
+        ) -> AnalyzerFixture {
+            let mut files = vec![
+                ("Cargo.toml", manifest),
+                ("src/lib.rs", SOURCE),
+                (bridge_path, bridge),
+                ("src/b.rs", b),
+            ];
+            if modeled {
+                files.push((
+                    "Cargo.lock",
+                    if manifest == WITH_DEP {
+                        LOCK_DEP
+                    } else {
+                        LOCK_EMPTY
+                    },
+                ));
+            }
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &files);
+            if modeled {
+                activate_external_model(&fixture, manifest == WITH_DEP);
+            }
+            fixture
+        }
+        fn activate_external_model(fixture: &AnalyzerFixture, expected: bool) {
+            use brokk_bifrost_analysis::DependencyPackEcosystem;
+            use brokk_bifrost_analysis::analyzer::workspace::DependencyPackWorkspaceContext;
+            use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+            let model = serde_json::json!({
+                "schema_version": 32, "pack_id": "fixture.17862-ext", "version": "1.0.0",
+                "producer": {"name": "rust-reexport-test", "version": "1.0.0"},
+                "language": "rust", "ecosystem": "cargo", "compatibility": {"toolchains": []},
+                "provenance": {"source": "test"}, "license": "NOASSERTION", "completeness": "complete",
+                "safety": {"generated_code_only": false, "review_required": false},
+                "shards": [{"id": "ext", "activation": [{"package": {"name": "ext", "version": "=1.0.0"}}], "payload": {
+                    "kind": "declaration_facts", "types": [rust_type("ext", "module")],
+                    "members": [{"id": "ext.f", "owner": "type.fixture.ext", "name": "f",
+                        "member_kind": "function", "visibility": "public", "is_static": true,
+                        "callable_family_complete": true, "signature": {"parameters": []},
+                        "locator": {"kind": "artifact", "path": "src/lib.rs", "symbol": "ext.f"}}],
+                    "relations": []
+                }}]
+            });
+            let compiled = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&model).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+            brokk_bifrost_analysis::test_support::install_pre_shipped_semantic_pack(
+                &catalog,
+                &compiled,
+                "17862-test",
+            );
+            let request = crate::analyzer::semantic_model::SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation:
+                    crate::analyzer::semantic_model::HostActivationContext::library_none(),
+                bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+                approximate_standard_libraries: Vec::new(),
+                evidence: Vec::new(),
+                controls: Vec::new(),
+                limits: Default::default(),
+            };
+            let cancellation = CancellationToken::new();
+            let result = fixture.analyzer.activate_installed_dependency_packs(
+                &AnalyzerConfig::default(),
+                &[DependencyPackEcosystem::Cargo],
+                DependencyPackWorkspaceContext {
+                    catalog: &catalog,
+                    persistence: None,
+                    activation: &request,
+                    limits: Default::default(),
+                    cancellation: &cancellation,
+                },
+            );
+            let selected = match &result.outcome.runtime {
+                Some(SemanticModelRuntimeOutcome::Ready { active, .. }) => active
+                    .shards()
+                    .iter()
+                    .any(|shard| shard.manifest.pack_id == "fixture.17862-ext"),
+                _ => panic!("dependency activation did not publish a ready overlay: {result:#?}"),
+            };
+            assert_eq!(
+                selected, expected,
+                "dependency model activation: {result:#?}"
+            );
+        }
+        fn answer(
+            fixture: &AnalyzerFixture,
+            terminal: Option<&str>,
+        ) -> (
+            Option<String>,
+            Vec<brokk_bifrost_analysis::analyzer::ReadKey>,
+        ) {
+            use brokk_bifrost_analysis::analyzer::usages::call_relations::CallBindingCache;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            let analyzer = fixture.analyzer.analyzer();
+            let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+            let proof = RustTypeProof::new(analyzer).expect("proof");
+            let prepared = proof.source(&file).expect("caller source");
+            let start = SOURCE.find("bridge::g()").unwrap() + "bridge::".len();
+            let node = prepared
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, start + 1)
+                .unwrap();
+            let range = node_range(node);
+            let probe = Arc::new(AtomicU64::new(0));
+            let mut cache = CallBindingCache::default();
+            cache.set_target_lookup_probe_for_test(Some(Arc::clone(&probe)));
+            let ((cold, cold_receipt), cold_reads) = capture_query_reads(analyzer, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    cache.resolved_call_target(analyzer, &file, range, None)
+                })
+            });
+            assert!(
+                cache.has_call_target_for_test(&file, range),
+                "cold lookup must populate cache"
+            );
+            let ((warm, warm_receipt), warm_reads) = capture_query_reads(analyzer, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    cache.resolved_call_target(analyzer, &file, range, None)
+                })
+            });
+            assert_eq!(
+                probe.load(Ordering::Relaxed),
+                1,
+                "second definition lookup must hit cache"
+            );
+            assert_eq!(cold_reads.keys(), warm_reads.keys());
+            assert_eq!(cold_receipt.digest(), warm_receipt.digest());
+            let canonical = |value: &Option<
+                brokk_bifrost_analysis::analyzer::usages::get_definition::CallTargetLookupOutcome,
+            >| {
+                value
+                    .as_ref()
+                    .and_then(|v| v.exact_external_call.as_ref())
+                    .map(|v| v.canonical_callee().to_owned())
+            };
+            assert_eq!(canonical(&cold), canonical(&warm));
+            if let Some(path) = terminal {
+                assert!(cold_reads.keys().iter().any(|key| matches!(key, brokk_bifrost_analysis::analyzer::ReadKey::File { rel_path, .. } if rel_path.as_ref() == path)), "terminal file read missing: {:?}", cold_reads.keys());
+            }
+            (canonical(&cold), warm_reads.keys())
+        }
+        fn assert_rejected(
+            previous: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
+            current: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
+            reads: &[brokk_bifrost_analysis::analyzer::ReadKey],
+            label: &str,
+            require_complete: bool,
+        ) {
+            use brokk_bifrost_analysis::analyzer::invalidation::{
+                DerivedArtifactId, DerivedArtifactKind,
+            };
+            use brokk_bifrost_analysis::analyzer::{
+                ChangedFacts, LookupMemo, LookupReplayLimits, NoSummaryAnswers, ReadVerdict,
+                verify_read_set_for_artifact,
+            };
+            let facts = ChangedFacts::between(previous, current);
+            if require_complete {
+                assert!(facts.is_complete(), "{label}: {:?}", facts.incompleteness());
+            }
+            let artifact = DerivedArtifactId::new(
+                DerivedArtifactKind::PolicyEvaluationUnit,
+                brokk_bifrost_analysis::analyzer::read_ledger::read_set_digest(reads).digest(),
+            );
+            let inputs = brokk_bifrost_analysis::test_support::read_ledger_test_inputs();
+            let verdict = verify_read_set_for_artifact(
+                artifact,
+                current,
+                &facts,
+                &inputs,
+                reads,
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                &mut LookupMemo::new(),
+            );
+            assert_ne!(
+                verdict,
+                ReadVerdict::Unchanged,
+                "{label}: re-export edit accepted stale warm receipt; facts={:?}",
+                facts.incompleteness()
+            );
+        }
+        let mut current = fixture(WITH_DEP, "src/bridge.rs", "", "", false);
+        assert_eq!(answer(&current, None).0, None);
+        let root = current.project_root();
+        let mut path = "src/bridge.rs";
+        let mut manifest = WITH_DEP;
+        let mut b = "";
+        let mut modeled = false;
+        let steps = [
+            (
+                "add",
+                "pub use std::io::stdout as g;",
+                Some("std::io::stdout"),
+            ),
+            (
+                "retarget",
+                "pub use std::io::stderr as g;",
+                Some("std::io::stderr"),
+            ),
+            ("remove", "", None),
+            ("local", "pub fn g() {}", None),
+            (
+                "move",
+                "pub use std::io::stdout as g;",
+                Some("std::io::stdout"),
+            ),
+            (
+                "cfg",
+                "#[cfg(feature = \"x\")] pub use std::io::stdout as g;",
+                Some("std::io::stdout"),
+            ),
+            ("middle", "pub use crate::b::g;", None),
+            ("dependency", "pub use ext::f as g;", None),
+        ];
+        for (step, next_bridge, expected) in steps {
+            let mut previous_reads = Some(answer(&current, None).1);
+            let mut changed = BTreeSet::new();
+            if step == "move" {
+                let old = ProjectFile::new(&root, path);
+                std::fs::remove_file(old.abs_path()).unwrap();
+                changed.insert(old);
+                std::fs::create_dir_all(root.join("src/bridge")).unwrap();
+                path = "src/bridge/mod.rs";
+            }
+            let bridge = next_bridge;
+            if step != "dependency" {
+                let bridge_file = ProjectFile::new(&root, path);
+                bridge_file.write(bridge).unwrap();
+                changed.insert(bridge_file);
+            }
+            if step == "middle" {
+                b = "pub use ext::f as g;";
+                let file = ProjectFile::new(&root, "src/b.rs");
+                file.write(b).unwrap();
+                changed.insert(file);
+            }
+            if step == "dependency" {
+                modeled = true;
+                let file = ProjectFile::new(&root, path);
+                file.write(bridge).unwrap();
+                let lock = ProjectFile::new(&root, "Cargo.lock");
+                lock.write(LOCK_DEP).unwrap();
+                current.analyzer = current.analyzer.update(&BTreeSet::from([file, lock]));
+                activate_external_model(&current, true);
+                let (before, reads) = answer(&current, Some(path));
+                assert_eq!(
+                    before.as_deref(),
+                    Some("ext::f"),
+                    "dependency must prove before removal"
+                );
+                let fresh = fixture(manifest, path, bridge, b, modeled);
+                assert_eq!(
+                    before,
+                    answer(&fresh, Some(path)).0,
+                    "pre-removal fresh mismatch"
+                );
+                previous_reads = Some(reads);
+                manifest = WITHOUT_DEP;
+                let file = ProjectFile::new(&root, "Cargo.toml");
+                file.write(manifest).unwrap();
+                changed.insert(file);
+                let lock = ProjectFile::new(&root, "Cargo.lock");
+                lock.write(LOCK_EMPTY).unwrap();
+                changed.insert(lock);
+            }
+            let previous = current.analyzer.clone();
+            let updated = previous.update(&changed);
+            current.analyzer = updated;
+            if modeled {
+                activate_external_model(&current, false);
+            }
+            if let Some(reads) = previous_reads {
+                assert_rejected(
+                    &previous,
+                    &current.analyzer,
+                    &reads,
+                    step,
+                    matches!(step, "retarget" | "dependency"),
+                );
+            }
+            let fresh = fixture(manifest, path, bridge, b, modeled);
+            let terminal = expected.map(|_| path);
+            let incremental = answer(&current, terminal).0;
+            assert_eq!(
+                incremental,
+                answer(&fresh, terminal).0,
+                "{step}: fresh mismatch"
+            );
+            assert_eq!(incremental.as_deref(), expected, "{step}");
+            if step == "cfg" {
+                for (label, value, expected) in [
+                    (
+                        "inactive",
+                        "#[cfg(not(feature = \"x\"))] pub use std::io::stdout as g;",
+                        None,
+                    ),
+                    (
+                        "reactivated",
+                        "#[cfg(feature = \"x\")] pub use std::io::stdout as g;",
+                        Some("std::io::stdout"),
+                    ),
+                    (
+                        "competing unknowns",
+                        "#[cfg(bifrost_a)] pub use std::io::stdout as g; #[cfg(bifrost_b)] pub use std::io::stderr as g;",
+                        None,
+                    ),
+                ] {
+                    let prior_reads = answer(&current, None).1;
+                    let previous = current.analyzer.clone();
+                    let file = ProjectFile::new(&root, path);
+                    file.write(value).unwrap();
+                    current.analyzer = previous.update(&BTreeSet::from([file]));
+                    let fresh = fixture(manifest, path, value, b, modeled);
+                    let actual = answer(&current, expected.map(|_| path)).0;
+                    assert_eq!(
+                        actual,
+                        answer(&fresh, expected.map(|_| path)).0,
+                        "{label}: fresh mismatch"
+                    );
+                    assert_eq!(actual.as_deref(), expected, "{label}");
+                    // #18012: the native inactive-import answer does not yet
+                    // retain the source receipt; its successor must still be fresh.
+                    if label != "reactivated" {
+                        assert_rejected(&previous, &current.analyzer, &prior_reads, label, false);
+                    }
+                }
+            }
+            if step == "middle" {
+                // PR1 stops at the bridge import without reading b.rs. PR2's
+                // hop chase must record that file and reject its stale receipt.
+                b = "pub use ext::h as g;";
+                let file = ProjectFile::new(&root, "src/b.rs");
+                file.write(b).unwrap();
+                current.analyzer = current.analyzer.update(&BTreeSet::from([file]));
+                let fresh = fixture(manifest, path, bridge, b, modeled);
+                assert_eq!(
+                    answer(&current, None).0,
+                    answer(&fresh, None).0,
+                    "middle edit"
+                );
+                assert_eq!(answer(&current, None).0, None, "two-hop remains refused");
+            }
+        }
+    }
+
+    #[test]
+    fn external_glob_receipt_known_currency_gap_after_edits() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{QueryReadReceipt, capture_query_reads};
+        use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
+        use brokk_bifrost_analysis::analyzer::{
+            ChangedFacts, LookupMemo, LookupReplayLimits, NoSummaryAnswers, verify_read_set,
+        };
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+        use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
+        use std::collections::BTreeSet;
+        const MANIFEST: &str = "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n";
+        const CFG_ON: &str = "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=['x']\nx=[]\n";
+        const CFG_OFF: &str = "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=[]\nx=[]\n";
+        fn lookup(
+            fixture: &AnalyzerFixture,
+            source: &str,
+        ) -> (
+            DefinitionLookupStatus,
+            QueryReadReceipt,
+            std::sync::Arc<brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger>,
+        ) {
+            let analyzer = fixture.analyzer.analyzer();
+            let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+            let start = source.find("bridge::stdout()").unwrap() + "bridge::".len();
+            let site = brokk_bifrost_analysis::test_support::resolved_reference_site_from_range(
+                "src/lib.rs",
+                source,
+                start,
+                start + "stdout".len(),
+            );
+            let tree = brokk_bifrost_analysis::test_support::parse_fixture_tree(
+                source,
+                tree_sitter_rust::LANGUAGE.into(),
+            );
+            let ((result, receipt), ledger) = capture_query_reads(analyzer, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    super::super::native_points::resolve_rust_definition_bounded(
+                        BoundedReceiverQuery {
+                            analyzer,
+                            file: &file,
+                            source,
+                            tree: Some(&tree),
+                            site: &site,
+                            budget: ReceiverAnalysisBudget::default(),
+                            cancellation: None,
+                        },
+                    )
+                })
+            });
+            let BoundedResolution::Complete { value, .. } = result else {
+                panic!("native lookup failed: {result:?}")
+            };
+            (value.status, receipt, ledger)
+        }
+        // #18012: Until inventory reads are certified, these old receipts verify
+        // unchanged even when edits change the freshly recomputed answer.
+        for (
+            label,
+            manifest_before,
+            manifest_after,
+            source,
+            bridge_before,
+            bridge_after,
+            a_before,
+            a_after,
+            changed_path,
+        ) in [
+            (
+                "remove",
+                MANIFEST,
+                MANIFEST,
+                "mod bridge; pub fn run() { bridge::stdout(); }",
+                "pub use std::io::*;",
+                "",
+                "",
+                "",
+                "src/bridge.rs",
+            ),
+            (
+                "shadow",
+                MANIFEST,
+                MANIFEST,
+                "mod bridge; pub fn run() { bridge::stdout(); }",
+                "pub use std::io::*;",
+                "pub use std::io::*; pub fn stdout() {}",
+                "",
+                "",
+                "src/bridge.rs",
+            ),
+            (
+                "cfg",
+                CFG_ON,
+                CFG_OFF,
+                "mod bridge; pub fn run() { bridge::stdout(); }",
+                "#[cfg(feature = \"x\")] pub use std::io::*;",
+                "#[cfg(feature = \"x\")] pub use std::io::*;",
+                "",
+                "",
+                "Cargo.toml",
+            ),
+            (
+                "nested",
+                MANIFEST,
+                MANIFEST,
+                "mod a; mod bridge; pub fn run() { bridge::stdout(); }",
+                "pub use crate::a::*;",
+                "pub use crate::a::*;",
+                "pub use std::io::*;",
+                "",
+                "src/a.rs",
+            ),
+        ] {
+            let mut fixture = AnalyzerFixture::new_for_language(
+                Language::Rust,
+                &[
+                    ("Cargo.toml", manifest_before),
+                    ("src/lib.rs", source),
+                    ("src/bridge.rs", bridge_before),
+                    ("src/a.rs", a_before),
+                ],
+            );
+            let (status, receipt, ledger) = lookup(&fixture, source);
+            let keys = ledger.keys();
+            let previous = fixture.analyzer.clone();
+            let verify = |head: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
+                verify_read_set(
+                    head,
+                    &ChangedFacts::between(&previous, head),
+                    &brokk_bifrost_analysis::test_support::read_ledger_test_inputs(),
+                    &keys,
+                    LookupReplayLimits::default(),
+                    &NoSummaryAnswers,
+                    &mut LookupMemo::new(),
+                )
+            };
+            let no_edit = verify(&previous);
+            assert_eq!(
+                status,
+                DefinitionLookupStatus::UnresolvableImportBoundary,
+                "{label}"
+            );
+            assert!(receipt.reusable_closed_component(), "{label}");
+            assert!(no_edit.is_unchanged(), "{label}: {no_edit:?}");
+            let (_, replay_ledger) =
+                capture_query_reads(previous.analyzer(), || receipt.replay(previous.analyzer()));
+            assert_eq!(replay_ledger.keys(), keys, "{label}: replayed receipt keys");
+            let changed = ProjectFile::new(fixture.project_root(), changed_path);
+            let after = match changed_path {
+                "Cargo.toml" => manifest_after,
+                "src/bridge.rs" => bridge_after,
+                _ => a_after,
+            };
+            changed.write(after).unwrap();
+            fixture.analyzer = previous.update(&BTreeSet::from([changed]));
+            let verdict = verify(&fixture.analyzer);
+            let incremental = lookup(&fixture, source).0;
+            let fresh = AnalyzerFixture::new_for_language(
+                Language::Rust,
+                &[
+                    ("Cargo.toml", manifest_after),
+                    ("src/lib.rs", source),
+                    ("src/bridge.rs", bridge_after),
+                    ("src/a.rs", a_after),
+                ],
+            );
+            let fresh_status = lookup(&fresh, source).0;
+            assert!(verdict.is_unchanged(), "{label}: {verdict:?}");
+            assert_eq!(incremental, fresh_status, "{label}");
+            match label {
+                "remove" | "nested" => {
+                    assert_eq!(incremental, DefinitionLookupStatus::NoDefinition)
+                }
+                "shadow" => assert_eq!(incremental, DefinitionLookupStatus::Resolved),
+                "cfg" => assert_eq!(
+                    incremental,
+                    DefinitionLookupStatus::UnresolvableImportBoundary
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+
     #[test]
     fn rust_source_external_call_memo_deduplicates_call_class_and_replays_exact_receipt() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::{QueryReadReceipt, capture_query_reads};
@@ -19005,8 +26326,13 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             &cancellation,
         )
         .expect("Rust definition factory");
-        let mut operation = match factory.open(&cancellation).expect("selected Rust opening") {
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => operation,
+        let mut operation = match factory
+            .open_for_test(&cancellation)
+            .expect("selected Rust opening")
+        {
+            brokk_bifrost_analysis::analyzer::operation::open::SelectedOperationOpenOutcome::Ready(
+                operation,
+            ) => operation,
             _ => panic!("selected Rust operation unavailable"),
         };
         let proof = RustTypeProof {
@@ -19016,7 +26342,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             resolver: SelectedRustTypeProofResolver {
                 analyzer,
                 factory: &factory,
-                operation: RefCell::new(&mut operation),
+                operation: RefCell::new(&mut *operation),
                 cancellation: Some(&cancellation),
             },
         };
@@ -19038,8 +26364,8 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         );
         assert_eq!(
             rust_source.external_call_evaluations.get(),
-            1,
-            "call_class must evaluate external_call at most once per call site instead of 3x"
+            2,
+            "call_class and its clamped shape each need one external lookup under their distinct ambient depth keys"
         );
 
         // Verify direct cached_external_call memo hit replays exact QueryReadReceipt as cold miss.
@@ -19097,6 +26423,112 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     }
 
     #[test]
+    #[hardwon("#16153: packs-off constructor identities require the prelude proof")]
+    fn selected_prelude_constructor_identities_obey_scope_guards() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupRequest, resolve_call_target_batch_with_source,
+        };
+
+        fn identities(source: &str, calls: &[&str]) -> Vec<Option<String>> {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let requests = calls
+                .iter()
+                .map(|call| {
+                    let start = source.find(call).expect("unique call");
+                    let name = call.split('(').next().unwrap();
+                    DefinitionLookupRequest {
+                        file: file.clone(),
+                        line: None,
+                        column: None,
+                        start_byte: Some(start + name.rfind("::").map_or(0, |index| index + 2)),
+                        end_byte: Some(start + name.len()),
+                    }
+                })
+                .collect();
+            let analyzer = fixture.analyzer.analyzer();
+            let scope = AnalyzerQueryScope::new(analyzer);
+            resolve_call_target_batch_with_source(
+                analyzer,
+                scope.token(),
+                requests,
+                file,
+                Arc::from(source),
+                None,
+            )
+            .into_iter()
+            .map(|answer| {
+                answer
+                    .external_callee_identity
+                    .map(|identity| format!("{}.{}", identity.owner_fqn(), identity.member()))
+            })
+            .collect()
+        }
+
+        let source = r#"
+fn control() { Some(101); Result::Err(102); }
+mod type_only { type Some = u8; struct Ok { v: u8 } fn f() { Some(111); Ok(112); } }
+#[no_implicit_prelude] mod outer { fn f() { Some(201); Err(202); Ok(203); } }
+mod inner { #![no_implicit_prelude] fn f() { Some(301); Err(302); Ok(303); } }
+#[cfg_attr(feature = "maybe", no_implicit_prelude)] mod conditional { fn f() { Some(401); } }
+mod shadow { fn Some(_: i32) {} fn f() { Some(501); } }
+mod generated { macro_rules! define { () => { fn Some(_: i32) {} } } define!(); fn f() { Some(601); } }
+mod imported { use other::Ok; fn f() { Ok(701); } }
+"#;
+        let calls = [
+            "Some(101)",
+            "Result::Err(102)",
+            "Some(111)",
+            "Ok(112)",
+            "Some(201)",
+            "Err(202)",
+            "Ok(203)",
+            "Some(301)",
+            "Err(302)",
+            "Ok(303)",
+            "Some(401)",
+            "Some(501)",
+            "Some(601)",
+            "Ok(701)",
+        ];
+        let actual = identities(source, &calls);
+        assert_eq!(
+            actual[0].as_deref(),
+            Some("std.option.Option.Some"),
+            "{actual:#?}"
+        );
+        assert_eq!(
+            actual[1].as_deref(),
+            Some("std.result.Result.Err"),
+            "{actual:#?}"
+        );
+        // Type-only items leave the value-namespace constructor in the prelude.
+        assert_eq!(
+            actual[2].as_deref(),
+            Some("std.option.Option.Some"),
+            "{actual:#?}"
+        );
+        assert_eq!(
+            actual[3].as_deref(),
+            Some("std.result.Result.Ok"),
+            "{actual:#?}"
+        );
+        for (call, identity) in calls[4..].iter().zip(&actual[4..]) {
+            assert!(
+                !identity
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("std.option.Option.")
+                        || name.starts_with("std.result.Result.")),
+                "{call}: {identity:?}"
+            );
+        }
+        let root = "#![no_implicit_prelude]\nfn f() { Some(801); Err(802); Ok(803); }";
+        let actual = identities(root, &["Some(801)", "Err(802)", "Ok(803)"]);
+        assert_eq!(actual, [None, None, None]);
+    }
+
+    #[test]
     fn resolve_rust_external_call_matches_exact_and_caches_receiver_facts() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
         use serde_json::json;
@@ -19140,8 +26572,13 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             &cancellation,
         )
         .expect("Rust definition factory");
-        let mut operation = match factory.open(&cancellation).expect("selected Rust opening") {
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+        let mut operation = match factory
+            .open_for_test(&cancellation)
+            .expect("selected Rust opening")
+        {
+            brokk_bifrost_analysis::analyzer::operation::open::SelectedOperationOpenOutcome::Ready(
+                operation,
+            ) => operation,
             _ => panic!("selected Rust operation unavailable"),
         };
 
@@ -19182,7 +26619,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 call_start,
                 Some(&cancellation),
                 &factory,
-                &mut operation,
+                operation.as_mut(),
             );
         let exact =
             crate::analyzer::rust::external_calls::exact_rust_external_type_call_with_operation(
@@ -19192,7 +26629,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 prepared.tree(),
                 &site,
                 &factory,
-                &mut operation,
+                operation.as_mut(),
                 Some(&cancellation),
             );
         assert!(
@@ -19211,7 +26648,308 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             "resolve_rust_external_call_with_operation must match exact_rust_external_type_call_with_operation"
         );
     }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15445: Cargo.toml cfg-feature edit must miss the request-scoped modeled-import memo"
+    )]
+    fn modeled_member_request_memo_misses_on_cargo_toml_cfg_change() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::analyzer::rust::modeled_members::select;
+        use crate::analyzer::rust::native_points::{
+            ModeledImportScopeRequestMemo, RustDefinitionOperationFactory,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+
+        let mut pack = opaque_receiver_pack();
+        {
+            let declarations = &mut pack["shards"][0]["payload"];
+            let types = declarations["types"].as_array_mut().unwrap();
+            let mut widget = rust_type("std.fs.Widget", "struct");
+            widget["hierarchy"] = json!([
+                {"hierarchy_kind": "implements", "target": {"kind": "named", "name": "std.fs.Picked"}}
+            ]);
+            let picked = rust_type("std.fs.Picked", "trait");
+            let trait_id = picked["id"].as_str().unwrap().to_owned();
+            types.extend([widget, picked]);
+            let members = declarations["members"].as_array_mut().unwrap();
+            members.push(json!({
+                "id": "test.member.picked.only",
+                "owner": trait_id,
+                "name": "only",
+                "member_kind": "method",
+                "visibility": "public",
+                "is_static": true,
+                "callable_family_complete": true,
+                "signature": {"parameters": []},
+                "locator": {
+                    "kind": "artifact",
+                    "path": "test-only/picked.rs",
+                    "symbol": "std.fs.Picked.only"
+                }
+            }));
+        }
+
+        let initial_cargo = "[package]\nname = \"cfg_overlay\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\n";
+        let updated_cargo = "[package]\nname = \"cfg_overlay\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n";
+        let lib_src = "#[cfg(not(feature = \"extra\"))]\nuse std::fs::Picked;\nfn probe() { std::fs::Widget::only(); }\n";
+
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[("Cargo.toml", initial_cargo), ("src/lib.rs", lib_src)],
+        );
+
+        let base_rust = resolve_analyzer::<RustAnalyzer>(fixture.analyzer.analyzer()).unwrap();
+        let analyzer: &dyn IAnalyzer = base_rust;
+        let compiled_pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&pack).expect("serialize Rust model fixture"),
+            &CompilerOptions::default(),
+        )
+        .unwrap_or_else(|diagnostics| panic!("Rust model fixture must compile: {diagnostics:#?}"));
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default())
+            .expect("open semantic-pack catalog");
+        catalog
+            .register_session_pack(
+                &compiled_pack,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "fixture.rust-opaque-receiver".to_owned(),
+                },
+            )
+            .expect("register Rust model fixture");
+        assert!(matches!(
+            brokk_bifrost_analysis::test_support::activate_semantic_model_fixture(
+                analyzer,
+                &catalog,
+                "fixture.rust-opaque-receiver",
+                SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "rust".to_owned(),
+                    ecosystem: "cargo".to_owned(),
+                    package: Some(CatalogCoordinate {
+                        name: "std".to_owned(),
+                        version: None,
+                    }),
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                },
+            ),
+            SemanticModelRuntimeOutcome::Ready { .. }
+        ));
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let start = lib_src.find("::only").unwrap() + 2;
+        let line = lib_src[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+        let site = ResolvedReferenceSite {
+            path: "only".into(),
+            text: "only".into(),
+            range: Range {
+                start_byte: start,
+                end_byte: start + "only".len(),
+                start_line: line,
+                end_line: line,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + "only".len(),
+        };
+
+        let _request = AnalyzerQueryScope::new(analyzer);
+        let req_memo = base_rust
+            .inner
+            .active_query_request_registry()
+            .unwrap()
+            .memo::<ModeledImportScopeRequestMemo>()
+            .unwrap();
+
+        // Factory 1 / Operation 1 with `extra` disabled -> `#[cfg(not(feature = "extra"))]`
+        // import is active so `select` resolves `std.fs.Picked`, and `file_imports` caches it.
+        let factory_1 = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+        let mut op_1 = match factory_1.open_concrete_for_test(&cancellation).unwrap() {
+            SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+            _ => panic!("operation 1 must open"),
+        };
+        let sel_1 = select(
+            analyzer,
+            &file,
+            lib_src,
+            &site,
+            "std.fs.Widget",
+            false,
+            0,
+            &factory_1,
+            &mut op_1,
+            None,
+            None,
+            Some(&cancellation),
+        );
+        let imports_1 = selected_import_infos(analyzer, &op_1, &file, &cancellation);
+        let memo_imports_1 = crate::analyzer::rust::external_calls::selected_glob_imports(
+            analyzer,
+            &op_1,
+            &file,
+            &cancellation,
+        );
+        assert_eq!(format!("{memo_imports_1:?}"), format!("{imports_1:?}"));
+        assert!(
+            crate::analyzer::rust::external_calls::selected_glob_imports(
+                analyzer,
+                &op_1,
+                &file,
+                &cancellation
+            )
+            .is_some()
+        );
+        assert_eq!(
+            sel_1.as_ref().map(|m| m.owner.as_str()),
+            Some("std.fs.Picked"),
+            "feature extra is off initially; imports_1={imports_1:?}"
+        );
+        assert_eq!(req_memo.file_import_misses.0.load(Ordering::Relaxed), 1);
+        assert_eq!(req_memo.file_import_hits.0.load(Ordering::Relaxed), 0);
+
+        // Part 2: a Cargo.toml cfg-feature edit must miss the pre-edit
+        // request memo entry. The updated analyzer sees the new configuration,
+        // so the request-scoped file-import memo must not answer from the old
+        // one even though the resolved source file is unchanged.
+        assert_eq!(req_memo.file_import_hits.0.load(Ordering::Relaxed), 0);
+        drop(op_1);
+        let cargo_abs = fixture.project_root().join("Cargo.toml");
+        let cargo_file = ProjectFile::new(fixture.project_root(), "Cargo.toml");
+        std::fs::write(&cargo_abs, updated_cargo).unwrap();
+        let updated_rust = base_rust.update(&std::collections::BTreeSet::from([cargo_file]));
+        let updated_analyzer: &dyn IAnalyzer = &updated_rust;
+        assert!(matches!(
+            brokk_bifrost_analysis::test_support::activate_semantic_model_fixture(
+                updated_analyzer,
+                &catalog,
+                "fixture.rust-opaque-receiver",
+                SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "rust".to_owned(),
+                    ecosystem: "cargo".to_owned(),
+                    package: Some(CatalogCoordinate {
+                        name: "std".to_owned(),
+                        version: None,
+                    }),
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                },
+            ),
+            SemanticModelRuntimeOutcome::Ready { .. }
+        ));
+        let _request_2 = AnalyzerQueryScope::new(updated_analyzer);
+        let req_memo_2 = updated_rust
+            .inner
+            .active_query_request_registry()
+            .unwrap()
+            .memo::<ModeledImportScopeRequestMemo>()
+            .unwrap();
+        let factory_4 = RustDefinitionOperationFactory::new(updated_analyzer, &cancellation)
+            .expect("reconciled Cargo.toml must open factory");
+        let mut op_4 = match factory_4.open_concrete_for_test(&cancellation).unwrap() {
+            SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+            SelectedResolutionOperationOpenOutcome::Unavailable(reason) => {
+                panic!("operation 4 unavailable: {reason:?}")
+            }
+            SelectedResolutionOperationOpenOutcome::Stale(reason) => {
+                panic!("operation 4 stale: {reason:?}")
+            }
+            SelectedResolutionOperationOpenOutcome::Cancelled => {
+                panic!("operation 4 cancelled")
+            }
+        };
+        let sel_4 = select(
+            updated_analyzer,
+            &file,
+            lib_src,
+            &site,
+            "std.fs.Widget",
+            false,
+            0,
+            &factory_4,
+            &mut op_4,
+            None,
+            None,
+            Some(&cancellation),
+        );
+        let imports_4 = selected_import_infos(updated_analyzer, &op_4, &file, &cancellation);
+        let hits_before = req_memo_2.selected_import_hits.0.load(Ordering::Relaxed);
+        let memo_imports_4 = crate::analyzer::rust::external_calls::selected_glob_imports(
+            updated_analyzer,
+            &op_4,
+            &file,
+            &cancellation,
+        );
+        assert_eq!(format!("{memo_imports_4:?}"), format!("{imports_4:?}"));
+        assert_eq!(
+            req_memo_2.selected_import_hits.0.load(Ordering::Relaxed),
+            hits_before
+        );
+        assert!(
+            sel_4.is_none(),
+            "reconciled Cargo.toml enabling extra must disable Picked; imports_4={imports_4:?}"
+        );
+        assert_eq!(req_memo_2.file_import_misses.0.load(Ordering::Relaxed), 1);
+        assert_eq!(req_memo_2.file_import_hits.0.load(Ordering::Relaxed), 0);
+        drop(op_4);
+
+        let mut op_5 = match factory_4.open_concrete_for_test(&cancellation).unwrap() {
+            SelectedResolutionOperationOpenOutcome::Ready(op) => *op,
+            _ => panic!("operation 5 must open"),
+        };
+        let sel_5 = select(
+            updated_analyzer,
+            &file,
+            lib_src,
+            &site,
+            "std.fs.Widget",
+            false,
+            0,
+            &factory_4,
+            &mut op_5,
+            None,
+            None,
+            Some(&cancellation),
+        );
+        assert!(sel_5.is_none());
+        assert_eq!(req_memo_2.file_import_misses.0.load(Ordering::Relaxed), 1);
+        assert_eq!(req_memo_2.file_import_hits.0.load(Ordering::Relaxed), 1);
+    }
 }
 
 mod payload_projection;
 pub(super) use payload_projection::select as selected_payload_projection;
+
+#[cfg(feature = "test-support")]
+pub(super) fn legacy_deref_target_for_test(
+    analyzer: &dyn IAnalyzer,
+    overlay: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
+    active: &brokk_bifrost_analysis::analyzer::store::active_models::ResolvedActiveSemanticModels,
+    receiver: &crate::analyzer::semantic_model::SemanticModelSymbol,
+    actual: &crate::analyzer::semantic_model::TypeRef,
+) -> Option<Option<crate::analyzer::semantic_model::TypeRef>> {
+    let proof = RustTypeProof::new(analyzer)?;
+    let applicability = super::trait_applicability::ModelApplicability::new(
+        analyzer,
+        proof.rust,
+        overlay,
+        active,
+        &proof.resolver,
+    );
+    Some(applicability.deref_target(receiver, actual))
+}

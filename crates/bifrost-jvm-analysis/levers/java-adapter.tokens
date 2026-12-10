@@ -26,3 +26,18 @@
 14259-java-method-result-cast-coverage
 14540-twr-partial-init-close
 14640-java-update-expression-structural-kind
+17040-java-creation-enclosing-skip-extra
+17208-java-call-control-syntax-claims
+10989-java-integer-literal-values
+17474-shared-const-eval-java-python-jsts
+14261-java-callee-return-types
+17532-data-free-boolean-operator-results
+17578-java-anonymous-class-initializer
+12640-java-sealed-class-metadata
+17208-java-object-superclass-constructors
+17795-nonrust-value-repairs
+19036-constructor-preserves-allocation
+
+# #19040: rederive Java partial flows after handler origin validation parity
+19040-java-handler-origin-validation
+19158-paren-unwrap-skip-comment-extras

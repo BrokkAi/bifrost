@@ -91,6 +91,7 @@ fn flow_origins_publish_all_retained_references() {
                 crate::finding_identity::EvidenceRef::try_new("test", "origin-beta").unwrap(),
             );
             crate::projection::TaintProjectionPayload {
+                gap_sites: Default::default(),
                 engine: None,
                 scope: None,
                 projections: vec![projected],

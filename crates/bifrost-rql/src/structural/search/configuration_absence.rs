@@ -39,7 +39,7 @@ pub(super) fn expansions(
             CodeQueryDiagnosticCode::SemanticAnalysisPartial,
             brokk_bifrost_rql::Incompleteness::Content,
             "workspace",
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "configuration_absence cannot prove absence in partly recovered document {}",
                 rel_path_string(value.file())
             ),
@@ -95,8 +95,8 @@ pub(super) fn expansions(
                 CodeQueryDiagnosticCode::SemanticAnalysisPartial,
                 brokk_bifrost_rql::Incompleteness::Content,
                 "workspace",
-                format!(
-                    "configuration_absence cannot decode a scalar in {}",
+                brokk_bifrost_core::bounded_prose!(
+                    "configuration_absence cannot decode a scalar or has unresolved interpolation in {}",
                     rel_path_string(value.file())
                 ),
                 Vec::new(),

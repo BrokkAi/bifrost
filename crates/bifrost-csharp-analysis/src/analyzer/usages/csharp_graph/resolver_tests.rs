@@ -1,4 +1,4 @@
-//! Bounded hierarchy traversal and overlay invalidation regressions for the C# graph resolver.
+//! Bounded hierarchy traversal and changed-source invalidation regressions for the C# graph resolver.
 
 use crate::analyzer::usages::csharp_graph::csharp_graph_source;
 
@@ -205,29 +205,23 @@ fn bounded_member_hierarchy_observes_mid_walk_cancellation() {
 }
 
 #[test]
-fn csharp_inverse_scans_use_overlay_source_in_revision_a_b_a() {
+fn csharp_inverse_scans_use_changed_source_in_revision_a_b_a() {
     use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
-
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-
-    use brokk_bifrost_core::analyzer::project::Project;
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_core::analyzer::model::ProjectFile;
-    use std::sync::Arc;
 
     let disk = "class C { public void Target() {} public void Run() {} }";
     let dirty = "class C { public void Target() {} public void Run() { Target(); } }";
     let fixture = InlineTestProject::with_language(Language::CSharp)
-        .file("Overlay.cs", disk)
+        .file("Calls.cs", disk)
         .build();
-    let file = ProjectFile::new(fixture.root(), "Overlay.cs");
+    let file = ProjectFile::new(fixture.root(), "Calls.cs");
     let base = CSharpAnalyzer::from_project(fixture.project().clone());
-    let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
     let roots = HashSet::from_iter([file.clone()]);
     for (source, expected_sites) in [(disk, 0), (dirty, 1), (disk, 0)] {
-        assert!(overlay.set(file.abs_path(), source.to_owned()));
-        let analyzer = base.clone_with_project(overlay.clone() as Arc<dyn Project>);
+        file.write(source).expect("write the revision source");
+        let analyzer = base.update_all();
         let target = analyzer
             .get_definitions("C.Target")
             .into_iter()
@@ -241,7 +235,6 @@ fn csharp_inverse_scans_use_overlay_source_in_revision_a_b_a() {
             .into_fuzzy_result();
         assert_eq!(csharp_usage_sites(result, &target).len(), expected_sites);
     }
-    assert_eq!(std::fs::read_to_string(file.abs_path()).unwrap(), disk);
 }
 
 #[test]
@@ -281,4 +274,48 @@ fn csharp_batch_scans_an_empty_candidate_as_empty() {
         "an empty file has nothing to scan, so the answer stays complete: {result:?}"
     );
     assert_eq!(csharp_usage_sites(result, &target).len(), 1);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18162: C# authoritative grouped scans attributed every overload to the first target"
+)]
+fn csharp_batch_grouped_overloads_keep_separate_buckets() {
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+    use brokk_bifrost_core::analyzer::model::ProjectFile;
+
+    let fixture = InlineTestProject::with_language(Language::CSharp)
+        .file("Calls.cs", "class C { public void Target() {} public void Target(int x) {} } class D { void Run(C c) { c.Target(); c.Target(1); } }")
+        .build();
+    let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
+    let mut targets: Vec<_> = analyzer
+        .get_definitions("C.Target")
+        .into_iter()
+        .filter(CodeUnit::is_function)
+        .collect();
+    targets.sort();
+    assert_eq!(targets.len(), 2);
+    let roots = HashSet::from_iter([ProjectFile::new(fixture.root(), "Calls.cs")]);
+    let scope = AnalyzerQueryScope::new(&analyzer);
+    let batch =
+        CSharpAuthoritativeUsageBatch::new(&analyzer, scope.token(), &roots).expect("C# batch");
+    let singles: Vec<_> = targets
+        .iter()
+        .map(|target| {
+            csharp_usage_sites(
+                batch
+                    .find_usages(std::slice::from_ref(target), &roots, 100)
+                    .into_fuzzy_result(),
+                target,
+            )
+        })
+        .collect();
+    assert!(singles.iter().all(|hits| hits.len() == 1));
+    for order in [targets.clone(), targets.iter().cloned().rev().collect()] {
+        for (target, expected) in targets.iter().zip(&singles) {
+            let grouped = batch.find_usages(&order, &roots, 100).into_fuzzy_result();
+            assert_eq!(&csharp_usage_sites(grouped, target), expected);
+        }
+    }
 }

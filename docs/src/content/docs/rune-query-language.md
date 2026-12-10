@@ -177,10 +177,14 @@ Wrapper forms control the query around the root pattern:
 (not-inside (function :name "test") (call :callee (name "eval")))
 ```
 
-`where` accepts one or more globs. The globs in one `where` form are
-alternatives. Repeated `where` forms and repeated `language` forms are separate
-outer constraints and conjoin; language labels intersect, so statically
-disjoint labels fail validation.
+`where` accepts one or more path entries. An entry with no glob syntax (`*`,
+`?`, `[`) is a path prefix: it selects the path itself and every path under
+it, and a trailing `/` is ignored, so `(where "src" ...)` and
+`(where "src/" ...)` select the same files. An entry with glob syntax keeps
+the existing glob semantics. The entries in one `where` form are alternatives.
+Repeated `where` forms and repeated `language` forms are separate outer
+constraints and conjoin; language labels intersect, so statically disjoint
+labels fail validation.
 
 The language labels are `java`, `go`, `cpp`, `javascript`, `typescript`,
 `python`, `rust`, `php`, `scala`, `csharp`, `ruby`, and `kotlin`. The family
@@ -201,6 +205,24 @@ for the same declaration. A declaration row also publishes `site_id`, that
 token plus its exact byte span; joins never reconstruct either value from a
 rendered kind, name, path, or line range. The same full-detail query preserves
 these values through the CLI, MCP, and LSP transports.
+
+`join` compares established CodeUnit identities. For example:
+
+```lisp
+(join :kind inner :on (id callee_id)
+  :left (enclosing-decl (method))
+  :right (call-sites-from (enclosing-decl (method))))
+```
+
+Inner joins return full left/right pairs; `left-of` and `right-of` select a side, and field paths can descend through nested pairs. An `anti` join returns a left row only when the right side is complete and no established key matches. Missing, synthetic, anonymous, file-scope, unresolved, refused, or incomplete identity evidence is unknown. CodeUnit identity is shared by source items that collapse into one unit, including cfg-gated duplicates, so all corresponding rows can match. Absence is relative to the query's authorized paths; a narrowed per-seed execution fails closed. Incoming relations currently make joins incomplete pending their coverage audit. Joins are not yet supported in policy rules. See [Keyed Joins](/code-query-json/#keyed-joins) for the supported fields and JSON form.
+
+`site.value` keys on expression sites, call arguments, and call bindings compare decoded strings, canonical signed integers, booleans, or null without coercion; zero is normalized. The Python adapter currently reports signed literals as unknown (#17305). A defaulted or unwritten argument has no written site and cannot prove a mismatch. Both missing and unknown keys make the result incomplete; a right-side missing or unknown key blocks otherwise unmatched anti results, while inner joins retain known equal pairs.
+
+A row filter can compare `site.value` with `true`, `false`, `(site-null)`, or a quoted string. For example, `(filter :where ((site.value eq true)) QUERY)` selects a written boolean true, while `"true"` selects a string. A dynamic value remains incomplete. The older `literal_value` field stays string-only. Policy packs using typed site-value predicates must require the `rql-typed-site-values` capability.
+
+Go's `true`, `false`, and `nil` can be shadowed. Until a binding proof is available, their `site.value` is unknown even when unshadowed, so filters and joins report incomplete. PHP and C/C++ boolean/null sites are also unknown until their literal spellings are proven non-shadowable.
+
+Integer keys require an adapter that reports integer values: currently JavaScript/TypeScript, C#, PHP, Ruby, and Python (unsigned literals only). Other languages, including Rust and Java (#13708), report Unknown and fail closed.
 
 Pipeline wrappers transform the result domain. Inner wrappers execute first. The examples below show common wrappers; the reference has [every step](/reference/code-query/#steps) with its input and output domains and options:
 
@@ -344,6 +366,8 @@ Policy packs using this form must declare `rql-call-reachability` in
 The canonical JSON plan source is `call_reachability`, whose object contains
 `sources`, `sinks`, and optional `depth`.
 
+The `self_recursion_bound` call-site field is evaluated on demand in filters and projections. It returns `not-a-self-call`, `proven`, `not-proven`, or `unknown`; the last is undecided. Policy packs using it declare the `self-recursion-depth-bound` capability.
+
 A Rust `call` pattern can constrain the canonical static type qualifying an
 associated call, including a source alias and its substituted defaults:
 
@@ -396,7 +420,18 @@ and receiver-evidence rows may all be projected through `file-of`. `:json` rende
 an ordered `steps` array.
 
 `resolved-value` retains a call-binding row, Python decorator structural match, or Python/C#
-structured value node only when the selected expression resolves to one exact declaration.
+structured value node, or a TypeScript field read on an imported npm model parameter, only when the selected expression resolves to one exact declaration. The TypeScript result identifies the member declared by the annotated type; subclass overrides are outside this contract. Escaped identifiers inside the containing function make this proof incomplete. A workspace ambient declaration or augmentation matching the package, including a matching wildcard, or an incomplete TypeScript source inventory also makes the npm proof incomplete. Per-package ownership in multi-package workspaces is not yet available; multiple locked versions, a workspace `@types` package, or a manifest declaring the package or its `@types` counterpart with an alias or other non-registry source makes the proof incomplete. JS/TS `resolved-value` over call-binding actuals remains incomplete.
+The optional `:access read | write | any` filters the selected position. The default, `any`, keeps the existing behavior. Policy documents using this option require schema version 5 or newer. A policy, endpoint, or endpoint-set document that references an external `.rql` file using `:access` must explicitly pin `:schema-version 5` or newer.
+
+| Position | `read` | `write` |
+| --- | --- | --- |
+| Write (`=`, C# `out`) | no | yes |
+| ReadWrite (compound or logical assignment, `++`/`--`, C# `ref`) | yes | yes |
+| Neither (`del`/`delete`) | no | no |
+| Read | yes | no |
+
+Undecided positions report the query incomplete for `read` and `write`.
+
 Constructor calls resolve through their callee. Unresolved, ambiguous, shadowed, unsupported,
 and budget-limited values remain incomplete.
 Quoted qualified locators resolve only at a loaded-policy boundary. For example:
@@ -482,6 +517,25 @@ This CFG surface is a procedure-local inspection API. It does not cross call bou
 
 `inside-decl` is containment that can match an enclosing callable itself, but stops before searching beyond a non-matching nested function, method, constructor, or lambda. For a Rust method declared in an `impl`, it can also match the resolved type declaration that owns the impl. Ordinary `inside` remains lexical and can cross those boundaries.
 
+`(inside-iteration LOOP-PATTERN QUERY)` selects matches in regions evaluated per iteration of a matching loop. For example:
+
+```lisp
+(inside-iteration (loop :capture "region")
+  (call :callee (name "work") :capture "smell"))
+```
+
+The walk continues outward when a match is in a once-per-entry region. Thus the iterable of an inner loop can match the outer loop. Bodies, loop conditions (including do-while and Rust while-let), updates, and per-iteration bindings can qualify. Initializers and iterable expressions execute once per loop entry and do not qualify for that loop.
+
+| Languages | Loop regions |
+| --- | --- |
+| C++, C#, Java, JavaScript, TypeScript, Go, PHP | Body and condition or update where present; for-each source and C-style initializer are once per entry. C++ range-for initializers are once per entry. |
+| Python, Ruby, Kotlin, Rust | Body and while condition are per iteration; for-each source is once per entry. Python loop `else` is not per iteration. |
+| Scala | Body, condition, and later generators are per iteration. The first generator has an unrecorded frequency because its source and pattern have different frequencies. |
+
+If a loop child has an unrecorded evaluation frequency, the query reports incompleteness and does not claim a match through that child. The capability for this form is `loop-iteration-containment`.
+
+Pack authors must gate use of this form on the engine release. Released engines without it reject the unknown inline RQL form with `invalid-inline-rql`, producing `PolicyValidationFailed`; pack release selection does not reject releases for missing capabilities.
+
 `(value-flow :plan-ref namespace:name query)` maps procedure rows to diagnostic-neutral flow endpoints backed by a host-registered `ValueFlowPlan`. `(witness ...)` also accepts flow endpoints and returns retained bounded flow paths. Endpoint reachability, exact/may certainty, and ambiguity remain explicit; one public `status` plus optional `reason` preserves semantic, solver, and query termination detail. The status labels and meanings are defined in the [JSON CodeQuery value-domain table](/code-query-json/#registered-value-flow-endpoints-and-witnesses). There is no `must` column until must analysis exists, and no policy classification is implied.
 
 <!-- code-query-test:rql:value-flow-witness -->
@@ -514,6 +568,8 @@ The form cannot load or compile policies, invoke propagation, reconstruct witnes
   (occurrences-in :class reference
     (function :name "handle")))
 ```
+
+A demanded occurrence target can be `modeled_external`: its identity and semantic-model provenance describe a modeled declaration without a source location. `target_id`, `target_kind`, `target_count`, and `target_fq_name` demand target resolution; unresolved incomplete or ambiguous targets withhold target-field filters and report incompleteness. `occurrence-target` yields source declarations only, so a modeled external target produces no declaration row.
 
 `occurrences-in` also accepts a lexical scope and returns only occurrences whose exact innermost scope is that row:
 
@@ -629,6 +685,8 @@ A segment row states the adapter's namespace classification. Java and Rust quali
 ```
 
 `(candidates-of ...)` lists what the resolver considered for a reference, filtered by `:tier`, `:outcome` and `:boundary`. `:outcome` accepts the two coarse outcomes (`selected`, `rejected`) and every typed rejection reason, so `:outcome shadowed_by_nearer` is exact while `:outcome rejected` stays readable.
+
+A selected candidate records the outcome of that route; it does not by itself certify a unique occurrence target. Several selected peers can form a complete ambiguous candidate answer. If another route has a read gap, observed candidates keep their outcomes, the query reports incompleteness, and the occurrence target is withheld. Read the occurrence target and its status when a certified target is required.
 
 <!-- code-query-test:rql:candidates-of -->
 ```lisp
@@ -862,3 +920,31 @@ selects one declared method on a closed bound receiver. Refinement only fills
 or contains an enclosing function type parameter remains `unknown`, unless
 the syntax-only producer already decided its provenance. Ambiguous, gapped,
 and unresolved targets remain `unknown`.
+
+### Rust external call aliases
+
+For a modeled external function, union a name-anchored call-shape branch with
+a second branch that uses `exact-external-callee :resolves-to` with the
+qualified external callable. The `:resolves-to` form currently requires a
+Rust-only input; the untargeted step also supports Python. Calls through
+function-pointer or closure values are not selected; value flow is out of scope. The first branch keeps unresolved calls with the
+written name visible to binding diagnostics; the second selects proven aliases
+without binding unrelated unresolved calls. Then use `call-bindings` and
+`resolved-call` or `model_record_id` to prove model identity and version.
+
+```lisp
+(call-bindings
+  (union
+    (call-shape (language rust (call :callee (name "decompress_file") :arity 2)))
+    (exact-external-callee :resolves-to "sevenz_rust2.decompress_file"
+      (call-shape (language rust (call :arity 2))))))
+```
+
+An external identity is attached only when resolver reads are complete. A null
+identity is not proof that a call targets something else.
+
+A workspace-qualified re-export such as `bridge::extract_archive` may remain
+unselected even when `bridge` publicly re-exports the modeled function. This
+is a known false clean tracked by #17862.
+
+`(sibling-argument :formal-name flag :where ((site.value eq true)) QUERY)` retains the original call-binding row when the explicitly bound sibling is a matching constant. Use `:formal-index` for a positional formal. Dynamic, missing, defaulted, spread, and unproven bindings report incomplete. Policies using this step require `rql-sibling-argument`; site-value literal predicates also require `rql-typed-site-values`.

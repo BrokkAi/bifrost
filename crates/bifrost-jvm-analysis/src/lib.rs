@@ -127,7 +127,7 @@ pub mod native_resolution_test_support {
         String,
     ) {
         use brokk_bifrost_analysis::analyzer::semantic_model::*;
-        use brokk_bifrost_semantic::analyzer::semantic_model::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::{
             compiler::{CompilerOptions, compile_source},
             source::SourceFormat,
         };
@@ -173,6 +173,7 @@ pub mod native_resolution_test_support {
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "scala".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -228,6 +229,40 @@ fn __brokk_bifrost_store_language_supports_v1()
     static TABLE: std::sync::OnceLock<brokk_bifrost_analysis::analyzer::store::StoreLanguageTable> =
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| __brokk_bifrost_language_supports_v1().store_supports())
+}
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_solver_language_hooks_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<
+    &'static dyn brokk_bifrost_resolution::resolution::solver_language_hooks::SolverLanguageHooks,
+> {
+    match language {
+        brokk_bifrost_core::analyzer::Language::Java => Some(&JavaSupport),
+        brokk_bifrost_core::analyzer::Language::Kotlin => Some(&KotlinSupport),
+        brokk_bifrost_core::analyzer::Language::Scala => Some(&ScalaSupport),
+        _ => None,
+    }
+}
+
+// Only the standalone unit-test executable supplies this partial registry.
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_language_knowledge_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<&'static dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge> {
+    use brokk_bifrost_core::analyzer::Language;
+    match language {
+        Language::Java => Some(&brokk_bifrost_jvm::JavaKnowledge),
+        Language::Kotlin => Some(&brokk_bifrost_jvm::KotlinKnowledge),
+        Language::Scala => Some(&brokk_bifrost_jvm::ScalaKnowledge),
+        Language::Python => Some(&brokk_bifrost_python::PythonKnowledge),
+        Language::None => None,
+        other => panic!(
+            "standalone test registry for brokk-bifrost-jvm-analysis does not register language knowledge for {other:?}"
+        ),
+    }
 }
 
 #[cfg(test)]

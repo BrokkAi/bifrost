@@ -11,6 +11,7 @@
 //! cannot cross the crate line.
 
 use crate::analyzer::java::*;
+use crate::analyzer::jvm::external::SelectedJdkIdentity;
 
 use brokk_bifrost_core::analyzer::model::ImportInfo;
 
@@ -21,7 +22,7 @@ use crate::analyzer::java::unshadowed::{
 use crate::analyzer::jvm::external::ExplicitImportHit;
 use crate::analyzer::jvm::external::LazyExternal;
 
-use crate::analyzer::jvm::external::JvmExternalMember;
+use crate::analyzer::jvm::external::{JvmExternalMember, JvmMemberKind};
 
 use crate::analyzer::jvm::external::{LadderMisses, QueryGapRecorder};
 
@@ -32,9 +33,9 @@ use brokk_bifrost_core::analyzer::structural::resolution::RejectionReason;
 use brokk_bifrost_analysis::analyzer::usages::get_definition::trace;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_jvm::java::graph_support::{
-    JavaTypeName, compute_java_relevant_imports, compute_java_same_package_reference_index,
-    java_could_import_file, java_could_import_file_without_source, java_same_package_fqn,
-    java_source_class_by_fqn, resolve_java_import_infos,
+    JavaTypeName, java_could_import_file, java_could_import_file_without_source,
+    java_same_package_fqn, java_source_class_by_fqn, java_source_on_demand_class_by_fqn,
+    resolve_java_import_infos,
 };
 use brokk_bifrost_jvm::java::imports::{non_static_import_path, static_import_path};
 use rayon::prelude::*;
@@ -51,6 +52,23 @@ pub(crate) enum JavaTypeResolution {
 }
 
 impl ImportAnalysisProvider for JavaAnalyzer {
+    fn import_packages_for_files(
+        &self,
+        files: &[ProjectFile],
+    ) -> Option<brokk_bifrost_core::hash::HashMap<ProjectFile, String>> {
+        Some(self.inner.bulk_import_packages(files.iter().cloned()))
+    }
+
+    fn jvm_import_segment_candidates(
+        &self,
+        segments: &[Vec<String>],
+        inventory: &[ProjectFile],
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<(brokk_bifrost_core::hash::HashSet<ProjectFile>, bool)> {
+        self.inner
+            .jvm_import_segment_candidates(segments, inventory, cancellation)
+    }
+
     fn file_dependency_facts_for_files(
         &self,
         files: &[ProjectFile],
@@ -79,6 +97,24 @@ impl ImportAnalysisProvider for JavaAnalyzer {
         )
     }
 
+    fn package_import_facts_for_files(
+        &self,
+        files: &[ProjectFile],
+    ) -> Option<
+        brokk_bifrost_core::hash::HashMap<
+            ProjectFile,
+            (String, Vec<brokk_bifrost_core::analyzer::model::ImportInfo>),
+        >,
+    > {
+        Some(
+            self.inner
+                .bulk_import_facts(files.iter().cloned())
+                .into_iter()
+                .map(|(file, facts)| (file, (facts.package_name, facts.imports)))
+                .collect(),
+        )
+    }
+
     fn import_infos_for_files(
         &self,
         files: &[ProjectFile],
@@ -87,13 +123,20 @@ impl ImportAnalysisProvider for JavaAnalyzer {
 
         let mut imports_by_file = HashMap::default();
         for (file, facts) in self.inner.bulk_import_facts(files.iter().cloned()) {
+            if facts.imports.iter().any(|import| import.path.is_none()) {
+                self.record_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
+                        "Java import has no structured path".into(),
+                    ),
+                );
+            }
             {
                 let cache_key = file.clone();
-                let cache_value = Arc::from(facts.package_name);
+                let cache_value = facts.package_name;
                 if cache_fill.is_complete() {
                     self.memo_caches
                         .package_names
-                        .insert(cache_key, cache_value);
+                        .insert(cache_key, Arc::from(cache_value));
                 }
             };
             imports_by_file.insert(file, facts.imports);
@@ -102,42 +145,20 @@ impl ImportAnalysisProvider for JavaAnalyzer {
     }
 
     fn referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile> {
-        crate::analyzer::jvm::authority::source_read(
-            self,
-            brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::JavaReferencingFiles,
-        );
-
-        if let Some(cached) = self.memo_caches.referencing_files.get(file) {
-            return (*cached).clone();
-        }
-        let cache_fill = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
-
-        let reverse_index = self.reverse_import_index();
-        let mut result = reverse_index
-            .get(file)
-            .map(|files| (**files).clone())
-            .unwrap_or_default();
-        if let Some(files) = self.same_package_reference_index().get(file) {
-            result.extend(files.iter().cloned());
-        }
-
-        {
-            let cache_key = file.clone();
-            let cache_value = Arc::new(result.clone());
-            if cache_fill.is_complete() {
-                self.memo_caches
-                    .referencing_files
-                    .insert(cache_key, cache_value);
-            }
-        };
-        result
+        self.referencing_files_of_targets(
+            &HashSet::from_iter([file.clone()]),
+            &self.active_query_cancellation().unwrap_or_default(),
+        )
+        .0
+        .remove(file)
+        .unwrap_or_default()
     }
 
     fn referencing_files_of_targets(
         &self,
         targets: &HashSet<ProjectFile>,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-    ) -> HashSet<ProjectFile> {
+    ) -> (HashMap<ProjectFile, HashSet<ProjectFile>>, bool) {
         let cache_fill = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
 
         let _scope =
@@ -147,22 +168,27 @@ impl ImportAnalysisProvider for JavaAnalyzer {
             brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::JavaReferencingFiles,
         );
 
-        if targets.is_empty() || cancellation.is_cancelled() {
-            return HashSet::default();
+        let mut result = HashMap::default();
+        if cancellation.is_cancelled() {
+            return (result, false);
         }
 
-        let mut result = HashSet::default();
         let mut uncached_targets = HashSet::default();
         for target in targets {
             if let Some(cached) = self.memo_caches.referencing_files.get(target) {
-                result.extend(cached.iter().cloned());
+                result.insert(target.clone(), (**cached).clone());
             } else {
                 uncached_targets.insert(target.clone());
             }
         }
         if uncached_targets.is_empty() {
-            return result;
+            let complete = !cancellation.is_cancelled() && cache_fill.is_operationally_complete();
+            return (result, complete);
         }
+
+        let Some(universe) = self.inner.reverse_reference_universe(cancellation) else {
+            return (result, false);
+        };
 
         // The cheap half of Java reverse-import resolution is exact and fully
         // structured: an explicit import path must equal a class FQN, while a
@@ -172,6 +198,7 @@ impl ImportAnalysisProvider for JavaAnalyzer {
         // unrelated workspace files never perform definition lookup.
         let (
             exact_targets,
+            static_targets,
             wildcard_targets,
             explicit_import_segments,
             wildcard_import_segments,
@@ -179,6 +206,7 @@ impl ImportAnalysisProvider for JavaAnalyzer {
         ) = {
             let _scope = brokk_bifrost_core::profiling::scope("JavaAnalyzer::reverse.target_keys");
             let mut exact_targets = HashSet::default();
+            let mut static_targets: HashMap<String, HashSet<ProjectFile>> = HashMap::default();
             let mut wildcard_targets = HashSet::default();
             let mut explicit_import_segments = HashSet::default();
             let mut wildcard_import_segments = HashSet::default();
@@ -190,6 +218,11 @@ impl ImportAnalysisProvider for JavaAnalyzer {
                         continue;
                     }
                     exact_targets.insert(declaration.fq_name());
+                    static_targets
+                        .entry(declaration.fq_name())
+                        .or_default()
+                        .insert(target.clone());
+                    wildcard_import_segments.insert(declaration.terminal_name().to_string());
                     wildcard_targets.insert(declaration.package_name().to_string());
                     explicit_import_segments.insert(declaration.terminal_name().to_string());
                     if let Some(segment) = declaration.package_terminal_name() {
@@ -210,6 +243,7 @@ impl ImportAnalysisProvider for JavaAnalyzer {
             }
             (
                 exact_targets,
+                static_targets,
                 wildcard_targets,
                 explicit_import_segments,
                 wildcard_import_segments,
@@ -222,10 +256,11 @@ impl ImportAnalysisProvider for JavaAnalyzer {
             .flat_map(HashMap::keys)
             .cloned()
             .collect::<HashSet<_>>();
-        let plausible = {
+        let (plausible, gap_paths) = {
             let _scope =
                 brokk_bifrost_core::profiling::scope("JavaAnalyzer::reverse.candidate_lookup");
-            self.inner.reverse_reference_candidates(
+            self.inner.reverse_reference_candidates_in_universe(
+                &universe,
                 &explicit_import_segments,
                 &wildcard_import_segments,
                 &same_package_identifiers,
@@ -233,7 +268,17 @@ impl ImportAnalysisProvider for JavaAnalyzer {
             )
         };
         if cancellation.is_cancelled() {
-            return HashSet::default();
+            return (result, false);
+        }
+        let gap = self
+            .inner
+            .has_java_pathless_import_gap(&universe, gap_paths, cancellation);
+        if gap {
+            self.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
+                    "Java reverse imports contain unavailable or pathless import facts".into(),
+                ),
+            );
         }
         let plausible = plausible.into_iter().collect::<Vec<_>>();
 
@@ -250,27 +295,37 @@ impl ImportAnalysisProvider for JavaAnalyzer {
         let imports_by_file = {
             let _scope = brokk_bifrost_core::profiling::scope("JavaAnalyzer::reverse.import_facts");
             let Some(imports_by_file) = self.import_infos_for_files(&plausible) else {
-                return result;
+                return (result, false);
             };
             imports_by_file
         };
         if cancellation.is_cancelled() {
-            return HashSet::default();
+            return (result, false);
         }
         let same_packages: HashSet<String> = same_package_targets.keys().cloned().collect();
+        let same_package_candidates = plausible
+            .iter()
+            .filter(|candidate| {
+                java_package_name_of(self, candidate)
+                    .is_some_and(|package| same_packages.contains(&package))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         let identifiers_by_file = {
             let _scope =
                 brokk_bifrost_core::profiling::scope("JavaAnalyzer::reverse.type_identifiers");
-            self.inner.bulk_type_identifiers(
-                plausible
-                    .iter()
-                    .filter(|candidate| {
-                        java_package_name_of(self, candidate)
-                            .is_some_and(|package| same_packages.contains(&package))
-                    })
-                    .cloned(),
-            )
+            self.inner
+                .bulk_type_identifiers(same_package_candidates.iter().cloned())
         };
+        // Sparse bulk hydration omits files whose stored metadata is missing.
+        // An omitted file is not evidence of no imports or no same-package
+        // type references, so the batch cannot certify its answer.
+        let facts_complete = plausible
+            .iter()
+            .all(|file| imports_by_file.contains_key(file))
+            && same_package_candidates
+                .iter()
+                .all(|file| identifiers_by_file.contains_key(file));
         let target_set = &uncached_targets;
 
         let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
@@ -301,6 +356,26 @@ impl ImportAnalysisProvider for JavaAnalyzer {
                             }
                         }
 
+                        for import in imports {
+                            let Some(path) = static_import_path(import) else {
+                                continue;
+                            };
+                            let owner_len = path
+                                .segments
+                                .len()
+                                .saturating_sub(usize::from(!import.is_wildcard));
+                            let mut prefix = String::new();
+                            for segment in &path.segments[..owner_len] {
+                                if !prefix.is_empty() {
+                                    prefix.push('.');
+                                }
+                                prefix.push_str(segment);
+                                if let Some(targets) = static_targets.get(&prefix) {
+                                    matched.extend(targets.iter().cloned());
+                                }
+                            }
+                        }
+
                         let could_resolve_to_target = imports.iter().any(|import| {
                             let Some(path) = non_static_import_path(import) else {
                                 return false;
@@ -325,6 +400,9 @@ impl ImportAnalysisProvider for JavaAnalyzer {
                             );
                         }
 
+                        // The reverse index never records a file as its own
+                        // importer; the batch must agree with it.
+                        matched.remove(candidate);
                         (!matched.is_empty()).then_some((candidate.clone(), matched))
                     })
                 })
@@ -332,7 +410,7 @@ impl ImportAnalysisProvider for JavaAnalyzer {
         };
 
         if cancellation.is_cancelled() {
-            return HashSet::default();
+            return (result, false);
         }
         let mut computed: HashMap<ProjectFile, HashSet<ProjectFile>> = uncached_targets
             .iter()
@@ -348,22 +426,34 @@ impl ImportAnalysisProvider for JavaAnalyzer {
             }
         }
         for (target, referencing) in computed {
-            result.extend(referencing.iter().cloned());
+            result.insert(target.clone(), referencing.clone());
             {
                 let cache_key = target;
-                let cache_value = Arc::new(referencing);
-                if cache_fill.is_complete() {
+                let cache_value = referencing;
+                if !gap && facts_complete && cache_fill.is_complete() {
                     self.memo_caches
                         .referencing_files
                         .insert(cache_key, cache_value);
                 }
             };
         }
-        result
+        let complete = !gap
+            && facts_complete
+            && !cancellation.is_cancelled()
+            && cache_fill.is_operationally_complete();
+        (result, complete)
     }
 
     fn import_info_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Vec<ImportInfo> {
         self.inner.import_info_of(token, file)
+    }
+
+    fn import_info_of_checked(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<Vec<ImportInfo>> {
+        self.inner.import_info_of_checked(token, file)
     }
 
     fn imported_code_units_from_infos(
@@ -425,6 +515,10 @@ impl ImportAnalysisProvider for JavaAnalyzer {
             );
         }
         Some(files)
+    }
+
+    fn prefetch_preserves_point_answers(&self) -> bool {
+        true
     }
 
     fn prefetch_file_dependency_targets(
@@ -517,22 +611,6 @@ impl ImportAnalysisProvider for JavaAnalyzer {
         )
     }
 
-    fn relevant_imports_for(&self, code_unit: &CodeUnit) -> HashSet<String> {
-        let scope = AnalyzerQueryScope::new(self);
-        let token = scope.token();
-        let matched = crate::analyzer::jvm::hierarchy::derived_read(
-            &self.memo_caches.relevant_imports,
-            self,
-            code_unit,
-            || {
-                let matched = Arc::new(compute_java_relevant_imports(self, token, code_unit));
-                let bytes = super::cache::weight_string_set(code_unit, &matched) as usize;
-                (matched, bytes)
-            },
-        );
-        (*matched).clone()
-    }
-
     fn could_import_file(
         &self,
         source_file: &ProjectFile,
@@ -559,14 +637,19 @@ fn java_import_dependency_fqn(import: &ImportInfo) -> Option<String> {
 }
 
 impl JavaAnalyzer {
+    #[cfg(test)]
     pub(super) fn reverse_import_index(
         &self,
-    ) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    > {
         crate::analyzer::jvm::authority::source_read(
             self,
             brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::JavaReverseImports,
         );
-        brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+        brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
             self,
             &self.memo_caches.reverse_import_index,
             || {
@@ -586,19 +669,32 @@ impl JavaAnalyzer {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn same_package_reference_index(
         &self,
-    ) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    > {
         crate::analyzer::jvm::authority::source_read(
             self,
             brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::JavaSamePackageReferences,
         );
 
-        brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+        brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
             self,
             &self.memo_caches.same_package_reference_index,
-            || compute_java_same_package_reference_index(self, true),
-            || compute_java_same_package_reference_index(self, false),
+            || {
+                brokk_bifrost_jvm::java::graph_support::compute_java_same_package_reference_index(
+                    self, true,
+                )
+            },
+            || {
+                brokk_bifrost_jvm::java::graph_support::compute_java_same_package_reference_index(
+                    self, false,
+                )
+            },
         )
     }
 
@@ -614,13 +710,13 @@ impl JavaAnalyzer {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<HashMap<String, CodeUnit>> {
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, CodeUnit>>> {
         crate::analyzer::jvm::hierarchy::derived_read(
             &self.memo_caches.resolved_imports,
             self,
             file,
             || {
-                let resolved = Arc::new(self.resolve_imports_uncached(token, file));
+                let resolved = self.resolve_imports_uncached(token, file);
                 let bytes = super::cache::weight_import_map(file, &resolved) as usize;
                 (resolved, bytes)
             },
@@ -692,17 +788,10 @@ impl JavaAnalyzer {
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
-        selected_jdk_artifact_sha256: Option<&str>,
+        selected_jdk_identity: Option<&SelectedJdkIdentity>,
     ) -> Option<JavaTypeResolution> {
         let name = JavaTypeName::from_normalized_spelling(raw_name)?;
-        self.resolve_type_name_at(
-            token,
-            packs,
-            file,
-            &name,
-            selected_jdk_artifact_sha256,
-            None,
-        )
+        self.resolve_type_name_at(token, packs, file, &name, selected_jdk_identity, None)
     }
 
     /// Resolve a written type name through one ladder in Java's order (JLS 6.4.1
@@ -743,7 +832,7 @@ impl JavaAnalyzer {
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         name: &JavaTypeName,
-        selected_jdk_artifact_sha256: Option<&str>,
+        selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
     ) -> Option<JavaTypeResolution> {
         match self.resolve_type_name_outcome_at(
@@ -751,7 +840,7 @@ impl JavaAnalyzer {
             packs,
             file,
             name,
-            selected_jdk_artifact_sha256,
+            selected_jdk_identity,
             site,
         ) {
             TypeNameOutcome::Resolved(resolution) => Some(resolution),
@@ -770,7 +859,7 @@ impl JavaAnalyzer {
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         name: &JavaTypeName,
-        selected_jdk_artifact_sha256: Option<&str>,
+        selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
     ) -> TypeNameOutcome {
         self.with_type_ladder(
@@ -778,7 +867,7 @@ impl JavaAnalyzer {
             packs,
             file,
             name,
-            selected_jdk_artifact_sha256,
+            selected_jdk_identity,
             site,
             |ladder| ladder.resolve(name),
         )
@@ -836,7 +925,7 @@ impl JavaAnalyzer {
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         name: &JavaTypeName,
-        selected_jdk_artifact_sha256: Option<&str>,
+        selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
         read: impl FnOnce(&TypeLadder<'_, '_, '_>) -> R,
     ) -> R {
@@ -852,8 +941,8 @@ impl JavaAnalyzer {
         };
         let surface_empty = std::cell::Cell::new(false);
         let external = LazyExternal::deferred(|| {
-            let external = match selected_jdk_artifact_sha256 {
-                Some(digest) => self.external_declarations_for_source_jdk(packs.clone(), digest),
+            let external = match selected_jdk_identity {
+                Some(digest) => self.external_declarations_for_jdk_identity(packs.clone(), digest),
                 None => self.external_declarations(packs.clone()),
             };
             // Only an actual external step owns these gaps. Preparing a source
@@ -866,7 +955,7 @@ impl JavaAnalyzer {
             java: self,
             token,
             packs: packs.clone(),
-            selected_jdk_artifact_sha256,
+            selected_jdk_identity,
             file,
             external: &external,
             recorder: &recorder,
@@ -962,15 +1051,16 @@ impl JavaAnalyzer {
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
-        selected_jdk_artifact_sha256: Option<&str>,
+        selected_jdk_identity: Option<&SelectedJdkIdentity>,
     ) -> Option<JvmExternalMember> {
         self.resolve_member_name_at(
             token,
             packs,
             file,
             raw_name,
-            selected_jdk_artifact_sha256,
+            selected_jdk_identity,
             None,
+            JvmMemberKind::Unknown,
         )
     }
 
@@ -983,10 +1073,11 @@ impl JavaAnalyzer {
         file: &ProjectFile,
         owner: &ExplicitImportHit,
         member_name: &str,
-        selected_jdk_artifact_sha256: Option<&str>,
+        selected_jdk_identity: Option<&SelectedJdkIdentity>,
+        kind: JvmMemberKind,
     ) -> Option<JvmExternalMember> {
-        let external = match selected_jdk_artifact_sha256 {
-            Some(digest) => self.external_declarations_for_source_jdk(packs, digest),
+        let external = match selected_jdk_identity {
+            Some(digest) => self.external_declarations_for_jdk_identity(packs, digest),
             None => self.external_declarations(packs),
         };
         let recorder = QueryGapRecorder::new(self);
@@ -997,10 +1088,15 @@ impl JavaAnalyzer {
                 witness,
                 member_name,
                 &access_package,
+                kind,
             ),
-            None => {
-                external.resolve_member_of_owner(&recorder, owner, member_name, &access_package)
-            }
+            None => external.resolve_member_of_owner(
+                &recorder,
+                owner,
+                member_name,
+                &access_package,
+                kind,
+            ),
         }
     }
 
@@ -1008,28 +1104,32 @@ impl JavaAnalyzer {
     /// `site`; when that gives a witness-backed owner, the member lookup records
     /// only the gaps not attributed to a dependency artifact, and otherwise it
     /// records every gap.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scope and member kind are independent lookup inputs"
+    )]
     pub(crate) fn resolve_member_name_at(
         &self,
         token: QueryToken<'_>,
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
-        selected_jdk_artifact_sha256: Option<&str>,
+        selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
+        kind: JvmMemberKind,
     ) -> Option<JvmExternalMember> {
         let normalized = raw_name.trim();
         if normalized.is_empty() {
             return None;
         }
-        let external = match selected_jdk_artifact_sha256 {
-            Some(digest) => self.external_declarations_for_source_jdk(packs.clone(), digest),
+        let external = match selected_jdk_identity {
+            Some(digest) => self.external_declarations_for_jdk_identity(packs.clone(), digest),
             None => self.external_declarations(packs.clone()),
         };
         let recorder = QueryGapRecorder::new(self);
         if external.empty_surface(&recorder) {
             return None;
         }
-        let access_package = self.package_name_of(file).unwrap_or_default();
         // `Owner.member` is a canonical or already-normalized spelling: the
         // member is its last segment and the owner is read as a type name.
         let (owner_spelling, member_name) = normalized.rsplit_once('.')?;
@@ -1039,24 +1139,16 @@ impl JavaAnalyzer {
         let owner = JavaTypeName::from_normalized_spelling(owner_spelling)?;
         let JavaTypeResolution::External(hit) = self.resolve_type_name_at(
             token,
-            packs,
+            packs.clone(),
             file,
             &owner,
-            selected_jdk_artifact_sha256,
+            selected_jdk_identity,
             site,
         )?
         else {
             return None;
         };
-        match hit.witness() {
-            Some(witness) => external.resolve_member_of_unshadowed_owner(
-                &recorder,
-                witness,
-                member_name,
-                &access_package,
-            ),
-            None => external.resolve_member_of_owner(&recorder, &hit, member_name, &access_package),
-        }
+        self.resolve_member_of_hit(packs, file, &hit, member_name, selected_jdk_identity, kind)
     }
 }
 
@@ -1129,7 +1221,7 @@ struct TypeLadder<'a, 'q, 'x> {
     java: &'a JavaAnalyzer,
     token: QueryToken<'q>,
     packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-    selected_jdk_artifact_sha256: Option<&'a str>,
+    selected_jdk_identity: Option<&'a SelectedJdkIdentity>,
     file: &'a ProjectFile,
     external: &'a LazyExternal<'x>,
     recorder: &'a QueryGapRecorder<'a>,
@@ -1255,7 +1347,7 @@ impl TypeLadder<'_, '_, '_> {
                     java: self.java,
                     token: self.token,
                     packs: self.packs.clone(),
-                    selected_jdk_artifact_sha256: self.selected_jdk_artifact_sha256,
+                    selected_jdk_identity: self.selected_jdk_identity,
                     external: self.external,
                     site: self.site.map(|site| (self.file, site)),
                 };
@@ -1329,7 +1421,7 @@ impl TypeLadder<'_, '_, '_> {
             match enclosing_member_type(
                 self.java,
                 self.packs.clone(),
-                self.selected_jdk_artifact_sha256,
+                self.selected_jdk_identity,
                 self.external,
                 self.file,
                 site,
@@ -1410,7 +1502,7 @@ impl TypeLadder<'_, '_, '_> {
             UnshadowedScope::check(
                 self.java,
                 self.packs.clone(),
-                self.selected_jdk_artifact_sha256,
+                self.selected_jdk_identity,
                 self.external.get(),
                 self.file,
                 site,
@@ -1568,12 +1660,9 @@ impl TypeLadder<'_, '_, '_> {
     fn bind_on_demand(&self, name: &str) -> NameBinding {
         let recorder = self.lookup_recorder(name, LookupTier::OnDemand);
 
-        let mut found = Vec::<JavaTypeResolution>::new();
-        let mut keep = |candidate: JavaTypeResolution| {
-            let fqn = resolution_fqn(&candidate);
-            if !found.iter().any(|known| resolution_fqn(known) == fqn) {
-                found.push(candidate);
-            }
+        let mut found = Vec::<(JavaTypeResolution, bool)>::new();
+        let mut keep = |candidate: JavaTypeResolution, source_wildcard: bool| {
+            found.push((candidate, source_wildcard));
         };
         for import in self.imports.iter().filter(|import| import.is_wildcard) {
             if let Some(path) = non_static_import_path(import) {
@@ -1581,7 +1670,7 @@ impl TypeLadder<'_, '_, '_> {
                 if let Some(unit) =
                     java_source_class_by_fqn(self.java, self.token, &format!("{package}.{name}"))
                 {
-                    keep(JavaTypeResolution::Source(unit));
+                    keep(JavaTypeResolution::Source(unit), true);
                 }
                 if !self.surface_empty()
                     && let Some(external_type) = self.misses.probe_at(
@@ -1594,12 +1683,12 @@ impl TypeLadder<'_, '_, '_> {
                         ),
                     )
                 {
-                    keep(JavaTypeResolution::External(external_type.into()));
+                    keep(JavaTypeResolution::External(external_type.into()), false);
                 }
             } else if let Some(path) = static_import_path(import) {
                 let fqn = format!("{}.{name}", path.render_segments("."));
                 if let Some(unit) = java_source_class_by_fqn(self.java, self.token, &fqn) {
-                    keep(JavaTypeResolution::Source(unit));
+                    keep(JavaTypeResolution::Source(unit), false);
                 }
                 if !self.surface_empty()
                     && let Some(external_type) = self.misses.probe_at(
@@ -1611,7 +1700,7 @@ impl TypeLadder<'_, '_, '_> {
                         ),
                     )
                 {
-                    keep(JavaTypeResolution::External(external_type.into()));
+                    keep(JavaTypeResolution::External(external_type.into()), false);
                 }
             }
         }
@@ -1621,15 +1710,57 @@ impl TypeLadder<'_, '_, '_> {
                 self.external.get().resolve_java_lang(&recorder, name),
             )
         {
-            keep(JavaTypeResolution::External(external_type.into()));
+            keep(JavaTypeResolution::External(external_type.into()), false);
         }
+        // Do not read visibility for a lone indexed binding. If distinct
+        // indexed bindings compete, re-seek only source wildcard routes in the
+        // same bounded realm to retain the first accessible representative.
+        let mut indexed_names = std::collections::HashSet::new();
+        if found
+            .iter()
+            .filter(|(candidate, _)| matches!(candidate, JavaTypeResolution::Source(_)))
+            .map(|(candidate, _)| resolution_fqn(candidate))
+            .filter(|name| indexed_names.insert(name.clone()))
+            .take(2)
+            .count()
+            > 1
+        {
+            let package = self.java.package_name_of(self.file);
+            found = found
+                .into_iter()
+                .filter_map(|(candidate, source_wildcard)| {
+                    if source_wildcard {
+                        let fqn = resolution_fqn(&candidate);
+                        java_source_on_demand_class_by_fqn(
+                            self.java,
+                            self.token,
+                            package.as_deref(),
+                            &fqn,
+                        )
+                        .map(|unit| (JavaTypeResolution::Source(unit), source_wildcard))
+                    } else {
+                        Some((candidate, source_wildcard))
+                    }
+                })
+                .collect();
+        }
+        // A filtered source route must not hide another route to the same name,
+        // such as an external dependency candidate.
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|(candidate, _)| seen.insert(resolution_fqn(candidate)));
         match found.len() {
             0 => NameBinding::Unbound,
-            1 => NameBinding::Hit(found.remove(0)),
+            1 => NameBinding::Hit(found.remove(0).0),
             _ => {
-                let mut names = found.iter().map(resolution_fqn).collect::<Vec<_>>();
+                let mut names = found
+                    .iter()
+                    .map(|(candidate, _)| resolution_fqn(candidate))
+                    .collect::<Vec<_>>();
                 names.sort_unstable();
-                let candidates = found.iter().cloned().map(Some).collect::<Vec<_>>();
+                let candidates = found
+                    .iter()
+                    .map(|(candidate, _)| Some(candidate.clone()))
+                    .collect::<Vec<_>>();
                 self.stop_ambiguous(name, LookupTier::OnDemand, &names, &candidates)
             }
         }
@@ -1696,7 +1827,7 @@ impl TypeLadder<'_, '_, '_> {
         brokk_bifrost_analysis::analyzer::IAnalyzer::record_query_incomplete(
             self.java,
             brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
-                detail.into_boxed_str(),
+                detail.into_boxed_str().into(),
             ),
         );
     }
@@ -1770,6 +1901,341 @@ mod tests {
     use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryScope};
     use brokk_bifrost_core::analyzer::model::Language;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#18919: Java static-import referrers were missing from reverse import answers, so the dead-code report flagged used static members as unused"
+    )]
+    fn static_import_single_batch_and_cache_parity() {
+        for import in ["import static p.Util.f;", "import static p.Util.*;"] {
+            let project = InlineTestProject::with_language(Language::Java)
+                .file(
+                    "p/Util.java",
+                    "package p; public class Util { public static int f() { return 1; } }",
+                )
+                .file(
+                    "q/User.java",
+                    format!("package q; {import} class User {{ int x = f(); }}"),
+                )
+                .build();
+            let java = JavaAnalyzer::new(project.project_arc());
+            let target = project.file("p/Util.java");
+            let user = project.file("q/User.java");
+            let imports = java
+                .import_infos_for_files(std::slice::from_ref(&user))
+                .unwrap();
+            assert!(java.could_import_file(&user, &imports[&user], &target));
+            let targets = HashSet::from_iter([target.clone()]);
+            let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+            for _ in 0..2 {
+                let (batch, complete) = java.referencing_files_of_targets(&targets, &cancellation);
+                assert!(complete);
+                assert!(batch[&target].contains(&user));
+                assert_eq!(java.referencing_files_of(&target), batch[&target]);
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#18919: Java static-import referrers were missing from reverse import answers, so the dead-code report flagged used static members as unused"
+    )]
+    fn pathless_import_marks_each_uncached_batch_incomplete() {
+        for malformed in ["import static ;", "import p.;"] {
+            let project = InlineTestProject::with_language(Language::Java)
+                .file("p/Util.java", "package p; public class Util {}")
+                .file(
+                    "q/Broken.java",
+                    format!("package q; {malformed} class Broken {{}}"),
+                )
+                .build();
+            let java = JavaAnalyzer::new(project.project_arc());
+            let target = project.file("p/Util.java");
+            let statements = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = Arc::clone(&statements);
+            let probe = rusqlite::Connection::open_in_memory().unwrap();
+            let _subscription =
+                brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+                    &probe,
+                    Arc::new(move |sql| {
+                        if sql.contains("imports.has_structured_path = 0") {
+                            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }),
+                );
+            for _ in 0..2 {
+                let scope = AnalyzerQueryScope::new(&java);
+                let (_, complete) = java.referencing_files_of_targets(
+                    &HashSet::from_iter([target.clone()]),
+                    &brokk_bifrost_core::cancellation::CancellationToken::new(),
+                );
+                assert!(!complete);
+                assert!(scope.read_completion().is_err());
+            }
+            assert_eq!(statements.load(std::sync::atomic::Ordering::Relaxed), 2);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#18919: Java static-import referrers were missing from reverse import answers, so the dead-code report flagged used static members as unused"
+    )]
+    fn batch_reverse_lookups_share_workspace_inventory() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut builder = InlineTestProject::with_language(Language::Java);
+        for index in 0..3 {
+            builder = builder.file(
+                format!("p/Util{index}.java"),
+                format!("package p; public class Util{index} {{ public static int f() {{ return 1; }} }}"),
+            );
+        }
+        let project = builder.file(
+            "q/User.java",
+            "package q; import static p.Util0.f; import static p.Util1.f; import static p.Util2.f; class User {}",
+        ).build();
+        let java = JavaAnalyzer::new(project.project_arc());
+        let live = java.inner.live_snapshot();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&count);
+        let probe = rusqlite::Connection::open_in_memory().unwrap();
+        let _subscription = brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+            &probe,
+            Arc::new(move |sql| {
+                if sql.contains("imports.has_structured_path = 0") {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        );
+        let cancelled = brokk_bifrost_core::cancellation::CancellationToken::new();
+        cancelled.cancel();
+        let targets = HashSet::from_iter([project.file("p/Util0.java")]);
+        assert!(!java.referencing_files_of_targets(&targets, &cancelled).1);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        live.take_path_inspections_for_test();
+        let targets = (0..3)
+            .map(|index| project.file(format!("p/Util{index}.java")))
+            .collect::<HashSet<_>>();
+        let (answers, complete) = java.referencing_files_of_targets(
+            &targets,
+            &brokk_bifrost_core::cancellation::CancellationToken::new(),
+        );
+        assert!(complete);
+        for target in &targets {
+            assert!(answers[target].contains(&project.file("q/User.java")));
+        }
+        assert!(live.take_path_inspections_for_test() > 0);
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "one inventory SELECT for a three-target batch"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#18919: Java static-import referrers were missing from reverse import answers, so the dead-code report flagged used static members as unused"
+    )]
+    fn dirty_static_import_is_seen_by_a_later_uncached_target() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
+            DirtyFileStateStatus, TreeSitterAnalyzer,
+        };
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "p/A.java",
+                "package p; public class A { public static int f() { return 1; } }",
+            )
+            .file(
+                "p/B.java",
+                "package p; public class B { public static int f() { return 1; } }",
+            )
+            .file("q/User.java", "package q; class User {}")
+            .build();
+        let java = JavaAnalyzer::new(project.project_arc());
+        let user = project.file("q/User.java");
+        assert!(
+            !java
+                .referencing_files_of(&project.file("p/A.java"))
+                .contains(&user)
+        );
+
+        let edited = "package q; import static p.B.f; class User { int x = f(); }";
+        std::fs::write(user.abs_path(), edited).unwrap();
+        java.inner
+            .prepare_canonical_source_facts(&user, edited.to_owned())
+            .expect("refresh live source");
+        let oid = java.inner.content_oid_of(&user, edited).unwrap();
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_java::LANGUAGE.into())
+            .unwrap();
+        let parsed = TreeSitterAnalyzer::analyze_source(
+            &mut parser,
+            java.inner.adapter.as_ref(),
+            &user,
+            edited.to_owned(),
+        )
+        .unwrap();
+        let key = TreeSitterAnalyzer::<JavaAdapter>::transient_cache_key(oid, &user);
+        let dirty = TreeSitterAnalyzer::<JavaAdapter>::dirty_file_state(
+            Arc::new(parsed.state),
+            Arc::clone(&java.inner.store_context.generations),
+            Vec::new(),
+            1,
+            "test retained source".into(),
+            DirtyFileStateStatus::TerminalResourceBound,
+        );
+        java.inner
+            .state
+            .insert_dirty_file_state_for_test(key, dirty);
+        assert!(
+            java.referencing_files_of(&project.file("p/B.java"))
+                .contains(&user)
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#18919: Java static-import referrers were missing from reverse import answers, so the dead-code report flagged used static members as unused"
+    )]
+    fn successful_dirty_retry_does_not_hide_pathless_import() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
+            DirtyFileStateStatus, TreeSitterAnalyzer,
+        };
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("p/B.java", "package p; public class B {}")
+            .file("q/User.java", "package q; class User {}")
+            .build();
+        let java = JavaAnalyzer::new(project.project_arc());
+        let user = project.file("q/User.java");
+        let edited = "package q; import static ; class User {}";
+        std::fs::write(user.abs_path(), edited).unwrap();
+        java.inner
+            .prepare_canonical_source_facts(&user, edited.to_owned())
+            .unwrap();
+        let oid = java.inner.content_oid_of(&user, edited).unwrap();
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_java::LANGUAGE.into())
+            .unwrap();
+        let parsed = TreeSitterAnalyzer::analyze_source(
+            &mut parser,
+            java.inner.adapter.as_ref(),
+            &user,
+            edited.to_owned(),
+        )
+        .unwrap();
+        let key = TreeSitterAnalyzer::<JavaAdapter>::transient_cache_key(oid, &user);
+        let dirty = TreeSitterAnalyzer::<JavaAdapter>::dirty_file_state(
+            Arc::new(parsed.state),
+            Arc::clone(&java.inner.store_context.generations),
+            Vec::new(),
+            1,
+            "test retained source".into(),
+            DirtyFileStateStatus::Retryable,
+        );
+        java.inner
+            .state
+            .insert_dirty_file_state_for_test(key.clone(), dirty);
+        java.inner.state.force_dirty_retry_for_test(&key);
+        let scope = AnalyzerQueryScope::new(&java);
+        let (_, complete) = java.referencing_files_of_targets(
+            &HashSet::from_iter([project.file("p/B.java")]),
+            &brokk_bifrost_core::cancellation::CancellationToken::new(),
+        );
+        assert!(
+            !java.inner.state.dirty_snapshot().contains_key(&key),
+            "retry must succeed"
+        );
+        assert!(!complete);
+        assert!(scope.read_completion().is_err());
+    }
+
+    #[test]
+    #[hardwon(
+        "#18919: Java static-import referrers were missing from reverse import answers, so the dead-code report flagged used static members as unused"
+    )]
+    fn clean_transient_source_is_checked_for_imports_and_gaps() {
+        for (edited, has_gap) in [
+            ("package q; import static ; class User {}", true),
+            (
+                "package q; import static p.B.f; class User { int x = f(); }",
+                false,
+            ),
+        ] {
+            let project = InlineTestProject::with_language(Language::Java)
+                .file(
+                    "p/B.java",
+                    "package p; public class B { public static int f() { return 1; } }",
+                )
+                .file("q/User.java", "package q; class User {}")
+                .build();
+            let java = JavaAnalyzer::new(project.project_arc());
+            let user = project.file("q/User.java");
+            let indexed_oid = java
+                .inner
+                .indexed_live_snapshot
+                .oid_for_path(&user)
+                .unwrap();
+            std::fs::write(user.abs_path(), edited).unwrap();
+            java.inner
+                .prepare_canonical_source_facts(&user, edited.to_owned())
+                .expect("transient parse");
+            let live_oid = java.inner.live_snapshot().oid_for_path(&user).unwrap();
+            assert_ne!(
+                indexed_oid, live_oid,
+                "the source must differ from the selected generation"
+            );
+            assert!(
+                java.inner.state.dirty_snapshot().is_empty(),
+                "transient publication succeeded"
+            );
+            let target = project.file("p/B.java");
+            let scope = AnalyzerQueryScope::new(&java);
+            let (answers, complete) = java.referencing_files_of_targets(
+                &HashSet::from_iter([target.clone()]),
+                &brokk_bifrost_core::cancellation::CancellationToken::new(),
+            );
+            if has_gap {
+                assert!(
+                    !complete,
+                    "pathless live import cannot certify completeness"
+                );
+                assert!(scope.read_completion().is_err());
+            } else {
+                assert!(complete, "structured transient import should be complete");
+                assert!(
+                    answers[&target].contains(&user),
+                    "live importer was not admitted"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#18919: Java static-import referrers were missing from reverse import answers, so the dead-code report flagged used static members as unused"
+    )]
+    fn reverse_imports_refuse_a_selection_not_paired_with_indexed_oids() {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("p/B.java", "package p; public class B {}")
+            .build();
+        let java = JavaAnalyzer::new(project.project_arc());
+        let mut changed = java.inner.selected_workspace_snapshots().as_ref().clone();
+        changed.get_mut("java").expect("Java selection").revision += 1;
+        java.inner
+            .relational_workspace_snapshots
+            .store(Arc::new(changed));
+        let scope = AnalyzerQueryScope::new(&java);
+        let (_, complete) = java.referencing_files_of_targets(
+            &HashSet::from_iter([project.file("p/B.java")]),
+            &brokk_bifrost_core::cancellation::CancellationToken::new(),
+        );
+        assert!(
+            !complete,
+            "an unpaired Java selection must not certify reverse imports"
+        );
+        assert!(scope.read_completion().is_err());
+    }
 
     fn ladder_outcome_at(
         java: &JavaAnalyzer,

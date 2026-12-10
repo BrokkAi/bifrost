@@ -13,3 +13,16 @@
 11570-slice2a-token-files
 12965-scala-store-fault-gaps
 12745-jvm-external-receipt-carry
+17454-agreeing-collection-flow-contracts
+17764-provider-qualified-collection-deferred-yields
+17795-nonrust-value-repairs
+
+# #18802: Scala vararg splices lower as positional spreads of their inner expression.
+18802-scala-vararg-spread
+19036-constructor-preserves-allocation
+19291-constructor-chaining-special-dispatch
+# #19467: retain the gap for Scala typed catch dispatch
+19467-scala-single-typed-catch-gap
+
+# #15754: Scala infix tuple argument interpretation.
+15754-scala-infix-tuple-args

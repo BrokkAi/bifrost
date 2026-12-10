@@ -18,7 +18,9 @@ use brokk_bifrost_core::analyzer::structural::edges::{
 use brokk_bifrost_core::analyzer::structural::facts::{
     IntegerLiteralValue, Span, decode_integer_literal_digits,
 };
-use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
+use brokk_bifrost_core::analyzer::structural::kinds::{
+    NormalizedKind, Role, RoleCoverage, RoleCoverageGap, RoleCoverageGaps,
+};
 use brokk_bifrost_core::analyzer::structural::materialization::{
     DeclarationMaterializationSupport, JS_TS_MATERIALIZATION_SUPPORT,
 };
@@ -36,8 +38,11 @@ use brokk_bifrost_core::analyzer::structural::result_use::{
 use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
-use brokk_bifrost_core::analyzer::structural::spec::{EmbeddedLeafFact, RoleSink, StructuralSpec};
+use brokk_bifrost_core::analyzer::structural::spec::{
+    EmbeddedLeafFact, LoopChildFrequency, RoleSink, StructuralSpec,
+};
 use brokk_bifrost_core::analyzer::tree_walk::ParentIndex;
+use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
 use brokk_bifrost_core::analyzer::{Language, Range};
 use tree_sitter::Node;
 
@@ -68,7 +73,7 @@ pub static TYPESCRIPT_STRUCTURAL_SPEC: JsTsStructuralSpec = JsTsStructuralSpec {
 /// expression statements drop a result, while every other ordinary expression
 /// context consumes it. `void` is the one explicit discard spelling accepted
 /// by the JS/TS adapter.
-pub fn js_ts_call_result_use(call: Node<'_>, _source: &str) -> CallResultUseSite {
+pub fn js_ts_call_result_use(call: Node<'_>, source: &str) -> CallResultUseSite {
     let default =
         if call.kind() != "call_expression" || call.has_error() || has_recovery_ancestor(call) {
             CallResultUse::Open(CallResultUseOpenReason::RecoveredSyntax)
@@ -114,7 +119,42 @@ pub fn js_ts_call_result_use(call: Node<'_>, _source: &str) -> CallResultUseSite
                 }
             }
         };
-    CallResultUseSite::new(call.start_byte(), call.end_byte(), default)
+    let discarded = default == CallResultUse::Discarded;
+    let mut site = CallResultUseSite::new(call.start_byte(), call.end_byte(), default);
+    // Only discarded calls read the certificate. `Discarded` already implies a
+    // `call_expression` without errors or recovery ancestors. Nested optional
+    // receivers (a?.b.foo()) and parenthesized objects ((s).foo()) are sound:
+    // the member call itself is plain.
+    if discarded
+        && !call.is_missing()
+        && call.child_by_field_name("type_arguments").is_none()
+        && call
+            .child_by_field_name("arguments")
+            .is_some_and(|n| n.kind() == "arguments" && !n.is_missing())
+        && !call
+            .children(&mut call.walk())
+            .any(|n| matches!(n.kind(), "optional_chain" | "?."))
+        && let Some(member) = call.child_by_field_name("function")
+        && member.kind() == "member_expression"
+        && !member.has_error()
+        && !member.is_missing()
+        && !member
+            .children(&mut member.walk())
+            .any(|n| matches!(n.kind(), "optional_chain" | "?."))
+        && member
+            .child_by_field_name("object")
+            .is_some_and(|n| n.kind() != "super" && !n.is_missing() && !n.has_error())
+        && let Some(property) = member.child_by_field_name("property")
+        && property.kind() == "property_identifier"
+        && !property.is_missing()
+        && !property.has_error()
+        && let Some(name) = source.get(property.start_byte()..property.end_byte())
+        && !name.contains('\\')
+    {
+        site.static_member_callee =
+            Some((property.start_byte(), property.end_byte(), name.to_owned()));
+    }
+    site
 }
 
 fn has_recovery_ancestor(mut node: Node<'_>) -> bool {
@@ -141,9 +181,7 @@ impl JsTsCallResultUseIndex {
             if node.kind() == "call_expression" {
                 sites.push(js_ts_call_result_use(node, source));
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            push_named_children_reversed(node, &mut stack);
         }
         Self {
             inner: CallResultUseIndex::new(sites),
@@ -324,7 +362,8 @@ fn js_ts_integer_literal_value(node: Node<'_>, source: &str) -> Option<IntegerLi
     if text.is_empty() {
         return None;
     }
-    let compact = text.replace('_', "");
+    let mut compact = String::with_capacity(text.len());
+    compact.extend(text.chars().filter(|&character| character != '_'));
     let (radix, digits) = if let Some(digits) = compact
         .strip_prefix("0x")
         .or_else(|| compact.strip_prefix("0X"))
@@ -390,7 +429,7 @@ fn js_ts_is_inside_signed_numeric_wrapper<'tree>(
 
 /// Grammar steps for the shared call-callee spine. A value expression has no step.
 pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
-    use CalleeSpineStep::{Field, Name};
+    use CalleeSpineStep::{Field, Name, Operand};
     match kind {
         "identifier"
         | "property_identifier"
@@ -399,8 +438,19 @@ pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
         "member_expression" | "nested_identifier" => Some(Field("property")),
         "nested_type_identifier" | "qualified_identifier" | "generic_type" => Some(Field("name")),
         "instantiation_expression" => Some(Field("function")),
+        "parenthesized_expression"
+        | "as_expression"
+        | "satisfies_expression"
+        | "type_assertion" => Some(Operand(spine_wrapper_operand)),
         _ => None,
     }
+}
+
+fn spine_wrapper_operand(node: Node<'_>) -> Option<Node<'_>> {
+    if node.has_error() {
+        return None;
+    }
+    crate::ts_owners::ts_wrapper_operand(node)
 }
 
 fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
@@ -502,6 +552,18 @@ fn attach_jsx_element_roles(sink: &mut RoleSink<'_>, element: Node<'_>) {
             }
         }
     }
+}
+
+/// Whether a numeric key's raw text is its own ECMAScript property name: plain
+/// decimal digits without a leading zero and exactly representable as a Number.
+fn js_ts_numeric_key_is_canonical(text: &str) -> bool {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'))
+        && text
+            .parse::<u64>()
+            .is_ok_and(|value| value <= MAX_SAFE_INTEGER)
 }
 
 fn attach_object_property_roles(sink: &mut RoleSink<'_>, property: Node<'_>) {
@@ -995,7 +1057,11 @@ impl JsTsStructuralSpec {
                         function,
                         terminal_callee_leaf(function, callee_spine_step),
                     );
-                    if function.kind() == "member_expression"
+                    // Only a wrapper recovered from a parse error is refused; a
+                    // bare member callee keeps its receiver as before.
+                    if (function.kind() == "member_expression" || !function.has_error())
+                        && let Some(function) = crate::ts_owners::ts_unwrap_expression(function)
+                        && function.kind() == "member_expression"
                         && let Some(object) = function.child_by_field_name("object")
                     {
                         attach_role_with_derived_name(
@@ -1153,6 +1219,41 @@ impl JsTsStructuralSpec {
 }
 
 impl StructuralSpec for JsTsStructuralSpec {
+    fn certified_role_kinds(&self, role: Role) -> &'static [NormalizedKind] {
+        if role == Role::Element {
+            &[NormalizedKind::CollectionLiteral]
+        } else {
+            &[]
+        }
+    }
+
+    fn boolean_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn null_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn loop_child_frequency(&self, loop_node: Node<'_>, child: Node<'_>) -> LoopChildFrequency {
+        use LoopChildFrequency::{OncePerEntry, PerIteration, Unknown};
+        let is_field = |field| loop_node.child_by_field_name(field) == Some(child);
+        match loop_node.kind() {
+            "for_statement" if is_field("initializer") => OncePerEntry,
+            "for_statement"
+                if is_field("condition") || is_field("increment") || is_field("body") =>
+            {
+                PerIteration
+            }
+            "for_in_statement" if is_field("right") || is_field("value") => OncePerEntry,
+            "for_in_statement" if is_field("left") || is_field("body") => PerIteration,
+            "while_statement" | "do_statement" if is_field("condition") || is_field("body") => {
+                PerIteration
+            }
+            _ => Unknown,
+        }
+    }
+
     fn language(&self) -> Language {
         self.language
     }
@@ -1174,6 +1275,65 @@ impl StructuralSpec for JsTsStructuralSpec {
         js_ts_string_literal_value(node, source)
     }
 
+    fn try_string_literal_value(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<Option<String>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        use brokk_bifrost_core::analyzer::structural::admission::{AdmissionFrame, vec_bytes};
+        let Some(admission) = admission else {
+            return Ok(js_ts_string_literal_value(node, source));
+        };
+        let bytes = node.end_byte() - node.start_byte();
+        let unit_charge = vec_bytes::<u16>(bytes)?;
+        let mut frame = AdmissionFrame::new(admission);
+        frame.reserve(unit_charge)?;
+        let Some(units) = crate::syntax::js_ts_string_literal_code_units(node, source) else {
+            return Ok(None);
+        };
+        frame.reserve(vec_bytes::<u8>(bytes)?)?;
+        let mut value = String::with_capacity(bytes);
+        for character in char::decode_utf16(units.iter().copied()) {
+            let Ok(character) = character else {
+                return Ok(None);
+            };
+            value.push(character);
+        }
+        drop(units);
+        frame.release(unit_charge);
+        frame.transfer(vec_bytes::<u8>(value.capacity())?);
+        Ok(Some(value))
+    }
+
+    fn try_string_literal_value_may_be_absent(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<bool, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        if !matches!(node.kind(), "string" | "template_string") {
+            return Ok(false);
+        }
+        match admission {
+            Some(admission) => {
+                let mut frame =
+                    brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame::new(
+                        admission,
+                    );
+                Ok(self
+                    .try_string_literal_value(node, source, Some(&mut frame))?
+                    .is_none())
+            }
+            None => Ok(js_ts_string_literal_value(node, source).is_none()),
+        }
+    }
+
     fn supports_integer_literal_value(&self) -> bool {
         true
     }
@@ -1186,7 +1346,13 @@ impl StructuralSpec for JsTsStructuralSpec {
         &self,
         node: Node<'_>,
         source: &str,
-    ) -> Option<brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes> {
+        mut admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<
+        Option<brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes>,
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    > {
         if !matches!(
             node.kind(),
             "method_definition"
@@ -1195,12 +1361,12 @@ impl StructuralSpec for JsTsStructuralSpec {
                 | "field_definition"
                 | "public_field_definition"
         ) {
-            return None;
+            return Ok(None);
         }
-        Some(brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes {
-            modifiers: brokk_bifrost_core::analyzer::structural::adapter_helpers::declaration_modifier_words(node, source),
+        Ok(Some(brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes {
+            modifiers: brokk_bifrost_core::analyzer::structural::adapter_helpers::try_declaration_modifier_words(node, source, &mut admission)?,
             type_kind: None,
-        })
+        }))
     }
 
     fn extra_emitted_kinds(&self) -> &'static [NormalizedKind] {
@@ -1302,22 +1468,23 @@ impl StructuralSpec for JsTsStructuralSpec {
         kind: NormalizedKind,
         _source: &str,
         _cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> Vec<EmbeddedLeafFact> {
+        sink: &mut brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafSink<'_>,
+    ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
         if kind == NormalizedKind::Method
             && node.kind() == "method_definition"
             && node
                 .parent()
                 .is_some_and(|parent| parent.kind() == "object")
         {
-            vec![EmbeddedLeafFact {
+            sink.push(EmbeddedLeafFact {
                 kind: NormalizedKind::ObjectProperty,
                 range: node_range(node),
                 parent: None,
                 construct: None,
                 occurrence_role: None,
-            }]
+            })
         } else {
-            Vec::new()
+            Ok(())
         }
     }
 
@@ -1336,7 +1503,8 @@ impl StructuralSpec for JsTsStructuralSpec {
     }
 
     fn supports_role(&self, role: Role) -> bool {
-        brokk_bifrost_core::analyzer::structural::spec::supports_role_without_kwarg(role)
+        role != Role::Block
+            && brokk_bifrost_core::analyzer::structural::spec::supports_role_without_kwarg(role)
     }
 
     fn supports_kind(&self, kind: NormalizedKind) -> bool {
@@ -1498,15 +1666,63 @@ fn js_ts_assignment_operator(assignment: Node<'_>) -> Option<Node<'_>> {
 /// pairs, spreads, shorthand properties, and object methods all count toward
 /// the literal's element count.
 fn attach_collection_elements(sink: &mut RoleSink<'_>, literal: Node<'_>) {
-    for index in 0..literal.named_child_count() {
-        let Some(child) = literal.named_child(index) else {
-            continue;
-        };
+    if literal.kind() != "object" {
+        // Arrays and other origins are not certified as complete. Keep the
+        // indexed edge walk so a sparse array with no entries skips its commas.
+        sink.record_role_coverage(
+            Role::Element,
+            RoleCoverage::Incomplete(RoleCoverageGaps::new(RoleCoverageGap::UnsupportedOrigin)),
+            None,
+        );
+        for index in 0..literal.named_child_count() {
+            let child = literal
+                .named_child(index)
+                .expect("named child index in bounds");
+            if child.kind() == "comment" {
+                continue;
+            }
+            if !sink.should_continue() {
+                return;
+            }
+            attach_role_with_derived_name(sink, Role::Element, child, expression_name_node);
+        }
+        return;
+    }
+
+    let mut coverage = RoleCoverage::Complete;
+    if literal.has_error() {
+        coverage.add_gap(RoleCoverageGap::Recovery);
+    }
+    let mut cursor = literal.walk();
+    for child in literal.named_children(&mut cursor) {
         if child.kind() == "comment" {
             continue;
         }
+        if !sink.should_continue() {
+            return;
+        }
+        let plain = child.kind() == "pair"
+            && child.child_by_field_name("key").is_some_and(|key| {
+                let spelling = match key.kind() {
+                    "property_identifier" => node_text(key, sink.source()),
+                    "string" => unquoted_string_span(key)
+                        .and_then(|span| sink.source().get(span.start_byte..span.end_byte)),
+                    // A canonical integer's raw span is its property name.
+                    "number" => {
+                        return node_text(key, sink.source())
+                            .is_some_and(js_ts_numeric_key_is_canonical);
+                    }
+                    _ => None,
+                };
+                spelling.is_some_and(|s| !s.contains('\\') && s != "__proto__")
+            });
+        if !plain {
+            coverage.add_gap(RoleCoverageGap::UnrepresentedChild);
+        }
         attach_role_with_derived_name(sink, Role::Element, child, expression_name_node);
     }
+    // Certifying shorthand, methods, accessors, decoded keys and list matching is deferred.
+    sink.record_role_coverage(Role::Element, coverage, Some(literal));
 }
 
 #[cfg(test)]
@@ -1515,6 +1731,7 @@ mod result_use_tests {
     use brokk_bifrost_core::analyzer::structural::result_use::{
         CallResultUse, IntentionalDiscardKind,
     };
+    use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
     use tree_sitter::Parser;
 
     fn tree(source: &str, typescript: bool) -> tree_sitter::Tree {
@@ -1535,9 +1752,7 @@ mod result_use_tests {
             if node.kind() == "call_expression" {
                 calls.push(node);
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child"));
-            }
+            push_named_children_reversed(node, &mut stack);
         }
         calls.sort_by_key(|node| node.start_byte());
         calls
@@ -1630,6 +1845,7 @@ mod result_use_tests {
 mod qualified_path_tests {
     use super::TYPESCRIPT_STRUCTURAL_SPEC;
     use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
+    use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
     use tree_sitter::Parser;
 
     #[test]
@@ -1658,9 +1874,7 @@ mod qualified_path_tests {
                 if node.kind() == "nested_type_identifier" {
                     paths.push(node);
                 }
-                for index in (0..node.named_child_count()).rev() {
-                    stack.push(node.named_child(index).unwrap());
-                }
+                push_named_children_reversed(node, &mut stack);
             }
             let path = paths
                 .into_iter()
@@ -1850,9 +2064,7 @@ mod lexical_grammar_tests {
                 {
                     binders.push(node);
                 }
-                for i in (0..node.named_child_count()).rev() {
-                    stack.push(node.named_child(i).unwrap());
-                }
+                push_named_children_reversed(node, &mut stack);
             }
             for (name, form_kind, binding_kind) in [
                 ("hoisted", "variable_declarator", BindingKind::Local),
@@ -1962,9 +2174,7 @@ mod lexical_grammar_tests {
                 }
                 _ => {}
             }
-            for i in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(i).unwrap());
-            }
+            push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(checked, 4);
     }
@@ -2016,11 +2226,263 @@ mod lexical_grammar_tests {
                         );
                     }
                 }
-                for i in (0..node.named_child_count()).rev() {
-                    stack.push(node.named_child(i).unwrap());
-                }
+                push_named_children_reversed(node, &mut stack);
             }
         }
         assert!(ancestor_seen && descendant_seen);
+    }
+}
+
+#[cfg(test)]
+mod attribute_admission_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::structural::admission::{
+        AdmissionFrame, StructuralAdmission,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+
+    struct Budget {
+        live: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Budget {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+
+    #[test]
+    fn attributes_are_admitted_before_modifiers_and_refusal_releases_temporary_word() {
+        let source = "class C { public static x: number; }";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut found = None;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "public_field_definition" {
+                    found = Some(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let node = found.unwrap();
+        let mut budget = Budget {
+            live: 0,
+            limit: brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<u8>(6).unwrap(),
+        };
+        assert!(
+            TYPESCRIPT_STRUCTURAL_SPEC
+                .declaration_attributes(node, source, Some(&mut budget))
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        {
+            let mut frame = AdmissionFrame::new(&mut budget);
+            let attributes = TYPESCRIPT_STRUCTURAL_SPEC
+                .declaration_attributes(node, source, Some(&mut frame))
+                .unwrap()
+                .unwrap();
+            assert!(attributes.modifiers.iter().any(|word| word == "public"));
+            drop(attributes);
+        }
+        assert_eq!(budget.live, 0);
+    }
+
+    #[test]
+    fn string_decoder_admits_code_units_and_releases_on_refusal() {
+        let source = r#"const a = "a\u1234"; const b = "\uD800";"#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut literals = Vec::new();
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "string" {
+                    literals.push(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        assert_eq!(literals.len(), 2);
+        let mut budget = Budget { live: 0, limit: 0 };
+        assert!(
+            TYPESCRIPT_STRUCTURAL_SPEC
+                .try_string_literal_value(literals[0], source, Some(&mut budget))
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+        budget.limit = brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<u16>(
+            literals[0].end_byte() - literals[0].start_byte(),
+        )
+        .unwrap();
+        assert!(
+            TYPESCRIPT_STRUCTURAL_SPEC
+                .try_string_literal_value(literals[0], source, Some(&mut budget))
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        let value = TYPESCRIPT_STRUCTURAL_SPEC
+            .try_string_literal_value(literals[0], source, Some(&mut budget))
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, "a\u{1234}");
+        let retained =
+            brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<u8>(value.capacity())
+                .unwrap();
+        assert_eq!(budget.live, retained);
+        drop(value);
+        budget.release(retained);
+        assert!(
+            TYPESCRIPT_STRUCTURAL_SPEC
+                .try_string_literal_value(literals[1], source, Some(&mut budget))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(budget.live, 0);
+        assert!(
+            TYPESCRIPT_STRUCTURAL_SPEC
+                .try_string_literal_value_may_be_absent(literals[1], source, Some(&mut budget))
+                .unwrap()
+        );
+        assert_eq!(budget.live, 0);
+    }
+}
+
+#[cfg(test)]
+mod element_coverage_budget_tests {
+    use super::attach_collection_elements;
+    use brokk_bifrost_core::analyzer::source_facts::PrimarySourceFactCollector;
+    use brokk_bifrost_core::analyzer::structural::spec::{RoleSink, RoleSinkStop};
+    use brokk_bifrost_core::analyzer::tree_walk::{ParentIndex, children_iter};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19880: object coverage scanned past the structural role limit"
+    )]
+    fn object_element_coverage_stops_at_role_limit() {
+        let source = "const x = { first: 1, second: 2, ...other };";
+        for language in [
+            tree_sitter_javascript::LANGUAGE.into(),
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        ] {
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&language).unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            let mut nodes = vec![root];
+            let mut i = 0;
+            while i < nodes.len() {
+                nodes.extend(children_iter(nodes[i]));
+                i += 1;
+            }
+            let object = *nodes.iter().find(|node| node.kind() == "object").unwrap();
+            let parents = ParentIndex::new(root);
+            let mut facts = PrimarySourceFactCollector::new(source);
+            let mut sink = RoleSink::new(source, &mut facts, 1, None, &parents);
+            attach_collection_elements(&mut sink, object);
+            let (_, _, roles, _, coverage, stop) = sink.into_parts();
+            assert_eq!(roles.len(), 1);
+            assert_eq!(stop, Some(RoleSinkStop::Exceeded));
+            assert!(
+                coverage.is_empty(),
+                "a stopped walk must not certify a partial list"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19880: a trailing collection comment exhausted the element role budget"
+    )]
+    fn comments_do_not_consume_collection_role_budget() {
+        use brokk_bifrost_core::analyzer::structural::kinds::{
+            Role, RoleCoverage, RoleCoverageGap, RoleCoverageGaps,
+        };
+        for language in [
+            tree_sitter_javascript::LANGUAGE.into(),
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        ] {
+            for (source, kind, limit, count, expected) in [
+                (
+                    "const x = [1 /* c */];",
+                    "array",
+                    1,
+                    1,
+                    RoleCoverage::Incomplete(RoleCoverageGaps::new(
+                        RoleCoverageGap::UnsupportedOrigin,
+                    )),
+                ),
+                (
+                    "const x = [/* c */];",
+                    "array",
+                    0,
+                    0,
+                    RoleCoverage::Incomplete(RoleCoverageGaps::new(
+                        RoleCoverageGap::UnsupportedOrigin,
+                    )),
+                ),
+                (
+                    "const x = { a: 1 /* c */ };",
+                    "object",
+                    1,
+                    1,
+                    RoleCoverage::Complete,
+                ),
+                (
+                    "const x = { /* c */ };",
+                    "object",
+                    0,
+                    0,
+                    RoleCoverage::Complete,
+                ),
+            ] {
+                let mut parser = tree_sitter::Parser::new();
+                parser.set_language(&language).unwrap();
+                let tree = parser.parse(source, None).unwrap();
+                let root = tree.root_node();
+                let mut nodes = vec![root];
+                let mut i = 0;
+                while i < nodes.len() {
+                    nodes.extend(children_iter(nodes[i]));
+                    i += 1;
+                }
+                let literal = *nodes.iter().find(|node| node.kind() == kind).unwrap();
+                let parents = ParentIndex::new(root);
+                let mut facts = PrimarySourceFactCollector::new(source);
+                let mut sink = RoleSink::new(source, &mut facts, limit, None, &parents);
+                attach_collection_elements(&mut sink, literal);
+                let (_, _, roles, _, coverage, stop) = sink.into_parts();
+                assert_eq!(stop, None, "{source}");
+                assert_eq!(roles.len(), count, "{source}");
+                assert_eq!(coverage.len(), 1, "{source}");
+                assert_eq!(coverage[0].0, Role::Element, "{source}");
+                assert_eq!(coverage[0].1, expected, "{source}");
+            }
+        }
     }
 }

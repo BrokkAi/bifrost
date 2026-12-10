@@ -11,17 +11,19 @@ use crate::CancellationToken;
 use crate::analyzer::WorkspaceAnalyzer;
 use crate::policy::{
     PolicyBatchOutcome, PolicyCoordinatorError, PolicyEvaluationInput, PolicyEvaluationOptions,
-    PolicySourceIdentity, PolicySuppressionPreflight, evaluate_policy_inputs_for_host_session,
-    evaluate_policy_inputs_for_host_session_with_suppression_preflight,
+    PolicySourceIdentity, PolicySuppressionPreflight,
+    evaluate_policy_inputs_for_host_session_with_build_cancellation,
+    evaluate_policy_inputs_for_host_session_with_suppression_preflight_and_build_cancellation,
 };
-use brokk_bifrost_flow::FlowWorkspaceState;
-use brokk_bifrost_rql::{
+use brokk_bifrost_flow_lib::FlowWorkspaceState;
+use brokk_bifrost_rql_api::{
     CodeQuery, CodeQueryExecutionLimits, CodeQueryResponse, ProtocolRegistrationSet,
     TaintResultRegistrationSet, ValueFlowPlanRegistrationSet,
-    execute_workspace_request_with_all_analysis_registrations,
-    execute_workspace_request_with_analysis_registrations,
-    execute_workspace_request_with_cancellation, execute_workspace_request_with_limits,
-    execute_workspace_request_with_registrations_and_limits,
+    execute_workspace_request_with_all_analysis_registrations_and_build_cancellation,
+    execute_workspace_request_with_analysis_registrations_and_build_cancellation,
+    execute_workspace_request_with_cancellation_and_build_cancellation,
+    execute_workspace_request_with_limits_and_build_cancellation,
+    execute_workspace_request_with_registrations_and_limits_and_build_cancellation,
 };
 use std::path::Path;
 
@@ -35,6 +37,10 @@ pub struct CodeIntelligenceRuntime<'a> {
     workspace: &'a WorkspaceAnalyzer,
     flow_state: &'a FlowWorkspaceState,
     cancellation: Option<&'a CancellationToken>,
+    /// The host's build-phase token for semantic IR preparation. It must be
+    /// independent of `cancellation`: the ensure flight keeps lowering and
+    /// committing after the request deadline.
+    semantic_ir_build_cancellation: Option<CancellationToken>,
 }
 
 impl<'a> CodeIntelligenceRuntime<'a> {
@@ -47,7 +53,16 @@ impl<'a> CodeIntelligenceRuntime<'a> {
             workspace,
             flow_state,
             cancellation,
+            semantic_ir_build_cancellation: None,
         }
+    }
+
+    /// Carry the host's build-phase cancellation token into semantic IR
+    /// preparation for this runtime's queries and policy runs.
+    #[must_use]
+    pub fn with_semantic_ir_build_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.semantic_ir_build_cancellation = Some(cancellation);
+        self
     }
 
     /// Execute a structural query without host-specific protocol registrations.
@@ -57,18 +72,22 @@ impl<'a> CodeIntelligenceRuntime<'a> {
         limits: CodeQueryExecutionLimits,
     ) -> CodeQueryResponse {
         match self.cancellation {
-            Some(cancellation) => execute_workspace_request_with_cancellation(
+            Some(cancellation) => {
+                execute_workspace_request_with_cancellation_and_build_cancellation(
+                    self.workspace,
+                    self.flow_state,
+                    query,
+                    limits,
+                    self.semantic_ir_build_cancellation.as_ref(),
+                    cancellation,
+                )
+            }
+            None => execute_workspace_request_with_limits_and_build_cancellation(
                 self.workspace,
                 self.flow_state,
                 query,
                 limits,
-                cancellation,
-            ),
-            None => execute_workspace_request_with_limits(
-                self.workspace,
-                self.flow_state,
-                query,
-                limits,
+                self.semantic_ir_build_cancellation.as_ref(),
             ),
         }
     }
@@ -85,13 +104,14 @@ impl<'a> CodeIntelligenceRuntime<'a> {
         query: &CodeQuery,
         limits: CodeQueryExecutionLimits,
     ) -> CodeQueryResponse {
-        execute_workspace_request_with_registrations_and_limits(
+        execute_workspace_request_with_registrations_and_limits_and_build_cancellation(
             self.workspace,
             self.flow_state,
             workspace_generation,
             registrations,
             query,
             limits,
+            self.semantic_ir_build_cancellation.as_ref(),
             self.cancellation,
         )
     }
@@ -105,7 +125,7 @@ impl<'a> CodeIntelligenceRuntime<'a> {
         query: &CodeQuery,
         limits: CodeQueryExecutionLimits,
     ) -> CodeQueryResponse {
-        execute_workspace_request_with_analysis_registrations(
+        execute_workspace_request_with_analysis_registrations_and_build_cancellation(
             self.workspace,
             self.flow_state,
             workspace_generation,
@@ -113,6 +133,7 @@ impl<'a> CodeIntelligenceRuntime<'a> {
             value_flow_registrations,
             query,
             limits,
+            self.semantic_ir_build_cancellation.as_ref(),
             self.cancellation,
         )
     }
@@ -128,7 +149,7 @@ impl<'a> CodeIntelligenceRuntime<'a> {
         query: &CodeQuery,
         limits: CodeQueryExecutionLimits,
     ) -> CodeQueryResponse {
-        execute_workspace_request_with_all_analysis_registrations(
+        execute_workspace_request_with_all_analysis_registrations_and_build_cancellation(
             self.workspace,
             self.flow_state,
             workspace_generation,
@@ -137,6 +158,7 @@ impl<'a> CodeIntelligenceRuntime<'a> {
             taint_registrations,
             query,
             limits,
+            self.semantic_ir_build_cancellation.as_ref(),
             self.cancellation,
         )
     }
@@ -155,11 +177,12 @@ impl<'a> CodeIntelligenceRuntime<'a> {
         options: &PolicyEvaluationOptions,
         retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
     ) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
-        evaluate_policy_inputs_for_host_session(
+        evaluate_policy_inputs_for_host_session_with_build_cancellation(
             root,
             policy_inputs,
             self.workspace,
             options,
+            self.semantic_ir_build_cancellation.as_ref(),
             self.cancellation,
             retention_budget,
         )
@@ -175,12 +198,13 @@ impl<'a> CodeIntelligenceRuntime<'a> {
         suppression_preflight: PolicySuppressionPreflight,
         retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
     ) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
-        evaluate_policy_inputs_for_host_session_with_suppression_preflight(
+        evaluate_policy_inputs_for_host_session_with_suppression_preflight_and_build_cancellation(
             root,
             policy_inputs,
             self.workspace,
             options,
             suppression_preflight,
+            self.semantic_ir_build_cancellation.as_ref(),
             self.cancellation,
             retention_budget,
         )

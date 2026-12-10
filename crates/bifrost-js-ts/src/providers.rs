@@ -10,22 +10,23 @@
 //!
 //! # Where the caching went
 //!
-//! The memo bucket is five moka `Cache`s, and moka is deliberately not a
+//! The memo bucket is moka `Cache`s, and moka is deliberately not a
 //! dependency of this crate (the Go, Java and C# precedents: `analyzer/go/
 //! imports.rs`, `analyzer/java/imports.rs`, `analyzer/csharp/imports.rs` all
 //! keep the cache lookup on the analysis side and call the crate for the
 //! uncached work). So the trait below exposes *products* rather than the
 //! bucket: `usage_index` is the analyzer-cached resolution index, and the
 //! get-then-insert wrappers for imported code units, referencing files,
-//! relevant imports, import target files and direct ancestors stay in
+//! import target files and direct ancestors stay in
 //! `analyzer/js_ts/providers.rs`, calling the uncached functions here.
 
 use crate::hierarchy::resolve_direct_ancestors;
-use crate::imports::{import_info_tokens, resolve_js_ts_import_info_paths};
+use crate::imports::resolve_js_ts_import_info_paths;
 use crate::source_facts::JsTsFileSourceFacts;
 use crate::tsconfig::AliasResolver;
 use brokk_bifrost_core::analyzer::capabilities::{ImportAnalysisProvider, TypeHierarchyProvider};
 use brokk_bifrost_core::analyzer::model::ImportInfo;
+use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::{
     BoundedDefinitionLookup, CodeUnit, CodeUnitIndex, Language, ProjectFile,
@@ -54,9 +55,18 @@ use crate::graph::resolver::JsTsUsageIndex;
 /// ones named below are not: `all_files` is the analyzed *live* file set
 /// (`CodeUnitIndex::analyzed_files` is a different query),
 /// `bulk_import_infos` has no core counterpart,
-/// `raw_supertypes_of` returns the unresolved supertype spellings that
+/// `declared_raw_supertypes` returns the unresolved supertype spellings that
 /// [`TypeHierarchyProvider`] never exposes, and `import_statements` reads
 /// the raw import statement text the module skeleton renders.
+/// A shared analyzer receipt for one receiver-memo fill.
+pub trait JsTsReceiverMemoReceipt: Send + Sync {
+    fn replay(&self);
+    fn reusable(&self) -> bool;
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+}
+
 pub trait JsTsSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyProvider {
     /// Source identities independently of parse-product readiness. Missing
     /// inventory support cannot establish a complete workspace graph.
@@ -66,10 +76,23 @@ pub trait JsTsSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyProv
         brokk_bifrost_core::analyzer::query_batch::QueryBatch::incomplete(Vec::new(), 0)
     }
 
+    /// Capture reads and completion for a receiver-memo fill. Hosts that do
+    /// not provide replay execute the fill but do not retain its answer.
+    fn capture_receiver_memo(
+        &self,
+        build: &mut dyn FnMut(),
+    ) -> Option<Arc<dyn JsTsReceiverMemoReceipt>> {
+        build();
+        None
+    }
+
     /// Published source-owned facts for one analyzed file. An unavailable
     /// publication is a graph-build failure; callers must not reparse the
     /// file to synthesize a substitute.
-    fn source_facts(&self, _file: &ProjectFile) -> Option<Arc<JsTsFileSourceFacts>> {
+    fn source_facts(
+        &self,
+        _file: &ProjectFile,
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsFileSourceFacts>>> {
         None
     }
 
@@ -85,8 +108,8 @@ pub trait JsTsSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyProv
     /// Import facts for a group of files in one read.
     fn bulk_import_infos(&self, files: &[ProjectFile]) -> HashMap<ProjectFile, Vec<ImportInfo>>;
 
-    /// The supertype names written on `code_unit`, unresolved.
-    fn raw_supertypes_of(&self, code_unit: &CodeUnit) -> Vec<String>;
+    /// The written supertype names, or `None` when the declaration cannot be read.
+    fn declared_raw_supertypes(&self, code_unit: &CodeUnit) -> Option<Vec<String>>;
 
     /// The file's import statements as written, used to render a module skeleton.
     fn import_statements(&self, file: &ProjectFile) -> Vec<String>;
@@ -122,7 +145,10 @@ pub trait JsTsSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyProv
     ///
     /// The memo cell behind it is a `PoolSafeMemo` on the analysis-side cache
     /// bucket; this is the product, not the cell.
-    fn usage_index(&self, cancellation: Option<&CancellationToken>) -> Option<Arc<JsTsUsageIndex>>;
+    fn usage_index(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>>;
 
     /// The index only when it was built under a complete source inventory.
     ///
@@ -133,10 +159,19 @@ pub trait JsTsSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyProv
     fn complete_usage_index(
         &self,
         cancellation: Option<&CancellationToken>,
-    ) -> Option<Arc<JsTsUsageIndex>> {
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>> {
         self.usage_index(cancellation)
             .filter(|index| index.inventory.is_complete())
     }
+
+    /// Record a read gap on the query contexts the calling thread reads under.
+    ///
+    /// A source this crate could not acquire from the selected view while
+    /// answering a question outside any analyzer handle (a return-property
+    /// owner, an external factory summary) is a gap the enclosing request must
+    /// report. Deliberately without a default: a host that drops the gap would
+    /// let a clean answer stand for the file it never read.
+    fn record_read_gap(&self, reason: QueryReadIncomplete);
 }
 
 pub(crate) fn with_usage_definitions<R>(
@@ -164,10 +199,135 @@ pub fn resolve_imported_code_units(
     let language = host.language();
     let alias_resolver = host.alias_resolver();
     let mut resolved = HashSet::default();
+    // A binder span and declaration position identify a binding within this
+    // source file. Names retain identity if a malformed row has no span.
+    let import_key = |import: &ImportInfo| {
+        (
+            import
+                .binder_span
+                .map(|span| (span.start_byte, span.end_byte)),
+            import.path.as_ref().map(|path| path.declaration_start_byte),
+            import.identifier.clone(),
+            import.alias.clone(),
+        )
+    };
+    let source_facts = host.source_facts(file);
+    let default_imports = source_facts
+        .as_ref()
+        .map(|facts| {
+            use brokk_bifrost_core::analyzer::usages::model::ImportKind;
+            facts
+                .facts
+                .bindings
+                .iter()
+                .filter_map(|binding| {
+                    let row = &facts.imports[binding.import.index()];
+                    (binding.kind == ImportKind::Default
+                        || (binding.kind == ImportKind::Named
+                            && row.identifier.as_deref() == Some("default")))
+                    .then(|| import_key(&row.import_info(&facts.source)))
+                })
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let reexport_declarations = source_facts.as_ref().map(|facts| {
+        use brokk_bifrost_core::analyzer::js_ts_facts::JsTsExportKind;
+        facts
+            .facts
+            .exports
+            .iter()
+            .filter_map(|export| {
+                let import = match export.kind {
+                    JsTsExportKind::ReexportNamed { import }
+                    | JsTsExportKind::ReexportModule { import }
+                    | JsTsExportKind::Star { import } => import,
+                    _ => return None,
+                };
+                Some(
+                    facts
+                        .source
+                        .occurrence(facts.imports[import.index()].declaration)
+                        .range
+                        .start_byte,
+                )
+            })
+            .collect::<HashSet<_>>()
+    });
     for import in imports {
-        for target in resolve_js_ts_import_info_paths(file, &import, language, Some(alias_resolver))
-        {
+        if !import.is_wildcard && import.identifier.is_none() && import.alias.is_none() {
+            // A binder-less row binds no names. It projects code units only as
+            // the import half of a forwarding re-export, so classify it from the
+            // importer's source facts before reading any target declarations.
+            let Some(declarations) = &reexport_declarations else {
+                host.record_read_gap(QueryReadIncomplete::StructureUnavailable(file.clone()));
+                continue;
+            };
+            if !import
+                .path
+                .as_ref()
+                .is_some_and(|path| declarations.contains(&path.declaration_start_byte))
+            {
+                continue;
+            }
+        }
+        let is_default = default_imports.contains(&import_key(&import));
+        for target in resolve_js_ts_import_info_paths(
+            host.project(),
+            file,
+            &import,
+            language,
+            Some(alias_resolver),
+        ) {
+            // This provider has declarations and source facts for its own
+            // language. File edges still include cross-language targets; the
+            // binder route reports their unavailable export lookup separately.
+            if target.language() != language {
+                continue;
+            }
             let top_level = host.top_level_declarations(&target);
+            if is_default
+                && matches!(
+                    target.language(),
+                    Language::JavaScript | Language::TypeScript
+                )
+                && let Some(facts) = host.source_facts(&target).or_else(|| {
+                    host.record_read_gap(QueryReadIncomplete::StructureUnavailable(target.clone()));
+                    None
+                })
+            {
+                let exports = crate::graph::source::export_index_from_source_facts(
+                    &facts.facts,
+                    &facts.imports,
+                );
+                let local = exports
+                    .exports_by_name
+                    .get("default")
+                    .and_then(|entry| entry.local_binding_name());
+                if let Some(name) = local {
+                    let matches: Vec<_> = top_level
+                        .iter()
+                        .filter(|unit| unit.identifier() == name)
+                        .cloned()
+                        .collect();
+                    if !matches.is_empty() {
+                        resolved.extend(matches);
+                        continue;
+                    }
+                    if matches!(
+                        exports.exports_by_name.get("default"),
+                        Some(
+                            brokk_bifrost_core::analyzer::usages::model::ExportEntry::Default {
+                                local_name: None
+                            }
+                        )
+                    ) {
+                        host.record_read_gap(QueryReadIncomplete::StructureUnavailable(
+                            target.clone(),
+                        ));
+                        continue;
+                    }
+                }
+            }
             if import.is_wildcard {
                 resolved.extend(
                     top_level
@@ -185,6 +345,13 @@ pub fn resolve_imported_code_units(
                     resolved.insert(code_unit.clone());
                 }
                 if !matched {
+                    if source_facts.is_none()
+                        && matches!(file.language(), Language::JavaScript | Language::TypeScript)
+                    {
+                        host.record_read_gap(QueryReadIncomplete::StructureUnavailable(
+                            file.clone(),
+                        ));
+                    }
                     let module_units = top_level
                         .iter()
                         .filter(|code_unit| code_unit.is_module())
@@ -197,12 +364,8 @@ pub fn resolve_imported_code_units(
                     }
                 }
             } else {
-                resolved.extend(
-                    top_level
-                        .iter()
-                        .filter(|code_unit| !code_unit.is_module())
-                        .cloned(),
-                );
+                // Only forwarding re-exports reach here; see the classification above.
+                resolved.extend(top_level.iter().filter(|unit| !unit.is_module()).cloned());
             }
         }
     }
@@ -237,28 +400,16 @@ fn resolve_import_files(
 ) -> HashSet<ProjectFile> {
     imports
         .iter()
-        .flat_map(|import| resolve_js_ts_import_info_paths(file, import, language, Some(aliases)))
+        .flat_map(|import| {
+            resolve_js_ts_import_info_paths(
+                aliases.project(),
+                file,
+                import,
+                language,
+                Some(aliases),
+            )
+        })
         .collect()
-}
-
-/// The import snippets of `code_unit`'s file whose bound tokens the unit's own
-/// source actually spells, plus every import that binds no token at all.
-///
-/// The uncached body behind `ImportAnalysisProvider::relevant_imports_for`.
-pub fn compute_relevant_imports(
-    host: &dyn JsTsSource,
-    token: QueryToken<'_>,
-    code_unit: &CodeUnit,
-) -> HashSet<String> {
-    let source = host.get_source(code_unit, false).unwrap_or_default();
-    let mut relevant = HashSet::default();
-    for import in host.import_info_of(token, code_unit.source()) {
-        let tokens = import_info_tokens(&import);
-        if tokens.is_empty() || tokens.iter().any(|token| source.contains(token)) {
-            relevant.insert(import.raw_snippet.clone());
-        }
-    }
-    relevant
 }
 
 /// The file-path resolution targets of `file`'s own imports (module specifier ->
@@ -301,17 +452,55 @@ pub fn module_import_skeleton(host: &dyn JsTsSource, code_unit: &CodeUnit) -> Op
 /// Resolve `code_unit`'s unresolved supertype spellings to declarations.
 ///
 /// The uncached body behind `TypeHierarchyProvider::get_direct_ancestors`.
-pub fn compute_direct_ancestors(host: &dyn JsTsSource, code_unit: &CodeUnit) -> Vec<CodeUnit> {
+pub fn direct_supertype_spellings(
+    host: &dyn JsTsSource,
+    code_unit: &CodeUnit,
+) -> Option<Vec<String>> {
+    if !code_unit.is_class() {
+        return Some(Vec::new());
+    }
+    let spellings = host.declared_raw_supertypes(code_unit);
+    if spellings.is_none() {
+        host.record_read_gap(QueryReadIncomplete::StructureUnavailable(
+            code_unit.source().clone(),
+        ));
+    }
+    spellings
+}
+
+pub(crate) fn compute_direct_ancestors_with_spellings(
+    host: &dyn JsTsSource,
+    code_unit: &CodeUnit,
+    spellings: &[String],
+) -> Option<Vec<CodeUnit>> {
+    if spellings.is_empty() {
+        return Some(Vec::new());
+    }
     let Some(index) = host.complete_usage_index(None) else {
-        return Vec::new();
+        host.record_read_gap(QueryReadIncomplete::SemanticEvidenceUnavailable(
+            "JS/TS usage index unavailable".into(),
+        ));
+        return None;
     };
+    Some(compute_direct_ancestors_with_index(
+        host, code_unit, &index, spellings,
+    ))
+}
+
+/// Compute against the index and declaration facts established by the caller.
+pub fn compute_direct_ancestors_with_index(
+    host: &dyn JsTsSource,
+    code_unit: &CodeUnit,
+    index: &JsTsUsageIndex,
+    spellings: &[String],
+) -> Vec<CodeUnit> {
     resolve_direct_ancestors(
         host,
-        index.as_ref(),
+        index,
         host.language(),
         host.alias_resolver(),
         code_unit,
-        &host.raw_supertypes_of(code_unit),
+        spellings,
     )
 }
 
@@ -421,7 +610,11 @@ mod tests {
             let count = files.len();
             brokk_bifrost_core::analyzer::query_batch::QueryBatch::complete(files, count)
         }
-        fn source_facts(&self, file: &ProjectFile) -> Option<Arc<JsTsFileSourceFacts>> {
+        fn source_facts(
+            &self,
+            file: &ProjectFile,
+        ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsFileSourceFacts>>>
+        {
             if !self.source_facts_available {
                 return None;
             }
@@ -434,12 +627,14 @@ mod tests {
                     .or_default()
                     .push(unit.clone());
             }
-            Some(Arc::new(JsTsFileSourceFacts {
-                source: publication.occurrences.clone(),
-                imports: publication.imports.clone(),
-                facts: publication.js_ts.clone()?,
-                declaration_units,
-            }))
+            Some(Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::uncharged(JsTsFileSourceFacts {
+                    source: publication.occurrences.clone(),
+                    imports: publication.imports.clone(),
+                    facts: publication.js_ts.clone()?,
+                    declaration_units,
+                }),
+            ))
         }
         fn alias_resolver(&self) -> &Arc<AliasResolver> {
             &self.aliases
@@ -456,7 +651,7 @@ mod tests {
         ) -> HashMap<ProjectFile, Vec<ImportInfo>> {
             unimplemented!()
         }
-        fn raw_supertypes_of(&self, _unit: &CodeUnit) -> Vec<String> {
+        fn declared_raw_supertypes(&self, _unit: &CodeUnit) -> Option<Vec<String>> {
             unimplemented!()
         }
         fn import_statements(&self, _file: &ProjectFile) -> Vec<String> {
@@ -478,14 +673,21 @@ mod tests {
         fn usage_index(
             &self,
             _cancellation: Option<&CancellationToken>,
-        ) -> Option<Arc<JsTsUsageIndex>> {
+        ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsUsageIndex>>> {
             crate::graph::resolver::build_jsts_usage_index(
                 self,
                 &self.aliases,
                 self.language,
                 false,
             )
-            .map(Arc::new)
+            .map(|index| {
+                Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                    index,
+                ))
+            })
+        }
+        fn record_read_gap(&self, _reason: QueryReadIncomplete) {
+            unimplemented!()
         }
     }
 
@@ -692,7 +894,9 @@ mod tests {
                     "default",
                     Some(&aliases),
                     value_position,
-                );
+                )
+                .into_result(&caller, "./anonymous")
+                .expect("resolved fixture");
                 assert_eq!(
                     candidates.len(),
                     1,

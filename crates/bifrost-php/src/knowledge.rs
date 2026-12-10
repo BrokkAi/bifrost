@@ -4,7 +4,9 @@ use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::Range;
 use brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge;
 use brokk_bifrost_core::analyzer::language_knowledge::ParserFlavor;
-use brokk_bifrost_core::analyzer::model::CodeUnitType;
+use brokk_bifrost_core::analyzer::model::{
+    CodeUnitType, DeclarationNameKind, declaration_name_folds_ascii_case,
+};
 use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 
 /// Php syntax and static language rules.
@@ -28,7 +30,10 @@ impl LanguageKnowledge for PhpKnowledge {
         name: &'a str,
         kind: CodeUnitType,
     ) -> std::borrow::Cow<'a, str> {
-        if kind == CodeUnitType::Function && name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        if kind == CodeUnitType::Function
+            && declaration_name_folds_ascii_case("php", DeclarationNameKind::Function)
+            && name.bytes().any(|byte| byte.is_ascii_uppercase())
+        {
             std::borrow::Cow::Owned(name.to_ascii_lowercase())
         } else {
             std::borrow::Cow::Borrowed(name)

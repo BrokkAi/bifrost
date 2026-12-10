@@ -16,6 +16,7 @@ use crate::analyzer::semantic::workspace_oracle::common::value_handle;
 
 use crate::analyzer::semantic::workspace_oracle::value_flow::call_target_refinement_call;
 use crate::analyzer::semantic::workspace_oracle::value_flow::constructor_allocation_identity_discharges_gap;
+use crate::analyzer::semantic::workspace_oracle::value_flow::is_call_target_refinement_gap;
 
 use crate::analyzer::semantic::AbstractLocation;
 use crate::analyzer::semantic::AbstractObject;
@@ -57,6 +58,7 @@ use crate::analyzer::semantic::SemanticGap;
 use crate::analyzer::semantic::SemanticGapImpact;
 use crate::analyzer::semantic::SemanticGapSubject;
 use crate::analyzer::semantic::SemanticOutcome;
+use crate::analyzer::semantic::SemanticPlace;
 use crate::analyzer::semantic::SemanticProviderError;
 use crate::analyzer::semantic::SemanticRequest;
 use crate::analyzer::semantic::SemanticValueKind;
@@ -274,13 +276,44 @@ pub(crate) fn complete_external_summary(
 
 // Heap identity and update proofs must retire the same cleanup obligations
 // as value-flow projection. Run the shared proof in this consumer's receipt.
-fn discharged_inert_drop_gaps(
+pub(super) fn discharged_inert_drop_gaps(
     oracle: &WorkspaceSemanticOracle<'_>,
     procedure: &ProcedureHandle,
     staged: &mut WorkStager,
     cancellation: &crate::cancellation::CancellationToken,
-) -> Result<HashSet<crate::analyzer::semantic::GapKey>, InterruptionOrProvider> {
+) -> Result<super::dispatch::gap_sweep::DischargedGaps, InterruptionOrProvider> {
+    if procedure.semantics().gaps().is_empty() {
+        return Ok(super::dispatch::gap_sweep::DischargedGaps::empty());
+    }
     let cpu = crate::profiling::enabled().then(crate::profiling::thread_cpu_time);
+    let note = || {
+        if let Some(cpu) = cpu {
+            crate::profiling::note_with(|| {
+                format!(
+                    "heap.inert_drop calls=1 gaps={} cpu_ns={}",
+                    procedure.semantics().gaps().len(),
+                    crate::profiling::thread_cpu_time()
+                        .saturating_sub(cpu)
+                        .as_nanos()
+                )
+            });
+        }
+    };
+    let mut sweep = super::dispatch::GapSweep::new(oracle.workspace, procedure);
+    let before = staged.budget.used();
+    if let Some(discharged) = sweep.replay(&mut staged.request(cancellation)) {
+        staged.work = staged
+            .work
+            .conservative_add(staged.budget.used().saturating_sub(before));
+        if cancellation.is_cancelled() {
+            return Err(InterruptionOrProvider::Interruption(
+                Interruption::Cancelled,
+            ));
+        }
+        note();
+        return Ok(discharged);
+    }
+    sweep.start();
     let mut discharged = HashSet::default();
     let mut memo = None;
     for logical in procedure.semantics().logical_gaps() {
@@ -293,6 +326,7 @@ fn discharged_inert_drop_gaps(
             &mut memo,
         )
         .map_err(InterruptionOrProvider::Provider)?;
+        sweep.observe_verdict(verdict);
         staged.work = staged
             .work
             .conservative_add(staged.budget.used().saturating_sub(before));
@@ -310,17 +344,9 @@ fn discharged_inert_drop_gaps(
             discharged.insert(logical.key());
         }
     }
-    if let Some(cpu) = cpu {
-        crate::profiling::note_with(|| {
-            format!(
-                "heap.inert_drop calls=1 gaps={} cpu_ns={}",
-                procedure.semantics().gaps().len(),
-                crate::profiling::thread_cpu_time()
-                    .saturating_sub(cpu)
-                    .as_nanos()
-            )
-        });
-    }
+    note();
+    let discharged = std::sync::Arc::new(discharged);
+    let discharged = sweep.finish(discharged, &staged.request(cancellation));
     Ok(discharged)
 }
 
@@ -476,7 +502,7 @@ pub(crate) fn materialize_call_result(
     continuations: &mut Vec<(TraceState, EvidenceTrail)>,
     receiver_residency: &mut Vec<std::sync::Arc<()>>,
     expansion_depth: usize,
-    active_queries: &mut HashSet<ValueAtPoint>,
+    boundary: usize,
     limits: crate::analyzer::semantic::OracleLimits,
     staged: &mut WorkStager,
     cancellation: &crate::cancellation::CancellationToken,
@@ -519,7 +545,7 @@ pub(crate) fn materialize_call_result(
             continuations,
             receiver_residency,
             expansion_depth,
-            active_queries,
+            boundary,
             limits,
             staged,
             cancellation,
@@ -543,7 +569,7 @@ pub(crate) fn materialize_one_call_result(
     continuations: &mut Vec<(TraceState, EvidenceTrail)>,
     receiver_residency: &mut Vec<std::sync::Arc<()>>,
     expansion_depth: usize,
-    active_queries: &mut HashSet<ValueAtPoint>,
+    boundary: usize,
     limits: crate::analyzer::semantic::OracleLimits,
     staged: &mut WorkStager,
     cancellation: &crate::cancellation::CancellationToken,
@@ -687,7 +713,7 @@ pub(crate) fn materialize_one_call_result(
         resolution.absorb_coverage(bindings.coverage());
 
         let callee_context = query.context().extended(call.clone(), limits);
-        resolution.open |= callee_context.was_truncated();
+        resolution.open |= oracle.call_context_truncated(&callee_context);
         let flow_outcome = {
             let mut request = staged.request(cancellation);
             oracle
@@ -743,7 +769,7 @@ pub(crate) fn materialize_one_call_result(
             &caller_evidence,
             cyclic,
             expansion_depth,
-            active_queries,
+            boundary,
             limits,
             staged,
             cancellation,
@@ -787,7 +813,7 @@ fn call_result_pointee_coverage(
     evidence: &[EvidenceHandle],
     cyclic: &mut Option<Option<CyclicRegions>>,
     expansion_depth: usize,
-    active_queries: &mut HashSet<ValueAtPoint>,
+    boundary: usize,
     limits: crate::analyzer::semantic::OracleLimits,
     staged: &mut WorkStager,
     cancellation: &crate::cancellation::CancellationToken,
@@ -814,7 +840,7 @@ fn call_result_pointee_coverage(
         || expansion_depth >= limits.summary_depth()
         || root.return_relations().len() != 1
         || !root.binding_relation().record().is_proven_complete()
-        || root.callee_context().was_truncated()
+        || oracle.call_context_truncated(root.callee_context())
     {
         return fallback();
     }
@@ -826,7 +852,7 @@ fn call_result_pointee_coverage(
         staged,
         cancellation,
         expansion_depth,
-        active_queries,
+        boundary,
     );
     // The callee proof is a flag, not retained caller-arena data.
     staged.budget.release_scratch_since(&scratch);
@@ -865,12 +891,12 @@ fn owned_normal_return_is_fresh(
     staged: &mut WorkStager,
     cancellation: &crate::cancellation::CancellationToken,
     expansion_depth: usize,
-    active_queries: &mut HashSet<ValueAtPoint>,
+    boundary: usize,
 ) -> Result<bool, InterruptionOrProvider> {
     if expansion_depth >= limits.summary_depth()
         || root.return_relations().len() != 1
         || !root.binding_relation().record().is_proven_complete()
-        || root.callee_context().was_truncated()
+        || oracle.call_context_truncated(root.callee_context())
     {
         return Ok(false);
     }
@@ -906,6 +932,8 @@ fn owned_normal_return_is_fresh(
     };
     // Conservatively refuse every unmodeled call. Together with the address
     // and capture checks this excludes an open &mut/captured binding rebind.
+    let mut dispatch_session = oracle
+        .prepare_call_dispatch_session_retained_across_calls(root.callee().artifact().clone());
     for row in semantics.call_sites() {
         if cancellation.is_cancelled() {
             return Err(Interruption::Cancelled.into());
@@ -925,7 +953,7 @@ fn owned_normal_return_is_fresh(
         };
         let value =
             value_handle(root.callee(), result).map_err(InterruptionOrProvider::Provider)?;
-        let dispatch = oracle
+        let dispatch = dispatch_session
             .resolve_call(&handle, &mut staged.request(cancellation))
             .map_err(InterruptionOrProvider::Provider)?;
         staged.work = staged.work.conservative_add(dispatch.work());
@@ -964,7 +992,7 @@ fn owned_normal_return_is_fresh(
         staged,
         cancellation,
         expansion_depth + 1,
-        active_queries,
+        boundary,
     )?;
     if actual.coverage != CandidateCoverage::Exhaustive || actual.ambiguous {
         return Ok(false);
@@ -1080,7 +1108,7 @@ fn fresh_return_origin(
         || !call_row
             .normal_result_values()
             .any(|value| value == root.result().id())
-        || root.callee_context().was_truncated()
+        || oracle.call_context_truncated(root.callee_context())
         || !root.binding_relation().record().is_proven_complete()
     {
         return Ok(false);
@@ -1133,6 +1161,12 @@ fn fresh_return_origin(
         || bindings.call() != root.call()
         || bindings.context() != root.caller_context()
         || bindings.callee() != root.callee()
+        || bindings
+            .port_step(crate::analyzer::semantic::CallBindingPort::Result(
+                root.result(),
+            ))
+            .incomplete
+            .is_some()
     {
         return Ok(false);
     }
@@ -1163,6 +1197,7 @@ fn fresh_return_origin(
     if let Some(stop) = outcome_interruption(&flow_outcome) {
         return Err(InterruptionOrProvider::Interruption(stop));
     }
+    let boundary = staged.heap_ancestry().depth();
     if flow_outcome.available_value().is_some_and(|flow| {
         flow.coverage() != CandidateCoverage::Truncated
             && flow.procedure() == root.callee()
@@ -1174,7 +1209,7 @@ fn fresh_return_origin(
         staged,
         cancellation,
         0,
-        &mut HashSet::default(),
+        boundary,
     )? {
         return Ok(true);
     }
@@ -1626,7 +1661,7 @@ pub(crate) fn incoming_call_actual_queries(
         } else {
             context.query.extended(call.clone(), context.limits)
         };
-        result.open |= callee_context.was_truncated();
+        result.open |= oracle.call_context_truncated(&callee_context);
         result.open |= !matches!(candidate.proof(), ProofStatus::Proven)
             || !matches!(candidate.completeness(), EvidenceCompleteness::Complete);
         let bindings_outcome = oracle
@@ -1837,6 +1872,13 @@ pub fn incoming_actual_queries(
                 accounted = Some(std::sync::Arc::clone(&answer));
                 Ok::<_, InterruptionOrProvider>(answer)
             })?);
+            // Provider clones can have different work budgets within one query.
+            if !entry
+                .retainable_in(brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run)
+            {
+                brokk_bifrost_core::profile_count!("memo.not_retained.run", 1);
+                return Ok(entry);
+            }
             // Only successful enumeration is reusable. Its captured inputs must
             // accompany later hits, even when they belong to another root capture.
             let mut actuals = actuals.lock().expect("incoming actual memo poisoned");
@@ -2003,6 +2045,7 @@ fn incoming_callers(
             token,
             target,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: usize::MAX,
                 max_source_bytes: usize::MAX,
                 max_candidates,
@@ -2042,7 +2085,7 @@ pub(crate) fn compute_incoming_actual_queries(
 ) -> Result<IncomingActualSet, InterruptionOrProvider> {
     let mut result = IncomingActualSet {
         candidates: Vec::new(),
-        open: !context.calls().is_empty() || context.was_truncated(),
+        open: !context.calls().is_empty() || oracle.call_context_truncated(context),
     };
     let Some(file) = crate::analyzer::semantic::type_flow::file_for_locator(
         oracle.workspace,
@@ -2219,6 +2262,18 @@ pub(crate) fn compute_incoming_actual_queries(
     Ok(result)
 }
 
+// Re-entries of the heap oracle through dispatch nest one Rust frame chain
+// each, and every heap entry adds frames of its own. Measured in the measure
+// profile on the Go visitor shape of #18681: about 0.33 MB of stack is in use
+// at the first heap entry, a direct nested entry adds about 6.8 KB, and a
+// re-entry through dispatch about 57 KB. The smallest thread that runs policy
+// evaluation is a 2 MiB scoped policy worker. With at most 8 open re-entries
+// and 64 open entries in all, the worst case is about
+// 0.33 MB + 8 * 57 KB + 64 * 6.8 KB = 1.2 MB. The entry cap matches the
+// default `summary_depth`, which already bounded nesting inside one entry.
+const HEAP_REENTRY_CAP: usize = 8;
+const HEAP_ENTRY_CAP: usize = 64;
+
 pub(crate) fn resolve_objects(
     oracle: &WorkspaceSemanticOracle<'_>,
     query: &ValueAtPoint,
@@ -2227,7 +2282,7 @@ pub(crate) fn resolve_objects(
     cancellation: &crate::cancellation::CancellationToken,
     expansion_depth: usize,
 ) -> Result<DraftSet<ObjectDraft>, InterruptionOrProvider> {
-    let mut active_queries = HashSet::default();
+    let boundary = staged.heap_ancestry().depth();
     resolve_objects_with_active_query(
         oracle,
         query,
@@ -2235,7 +2290,7 @@ pub(crate) fn resolve_objects(
         staged,
         cancellation,
         expansion_depth,
-        &mut active_queries,
+        boundary,
     )
 }
 
@@ -2246,32 +2301,74 @@ pub(crate) fn resolve_objects_with_active_query(
     staged: &mut WorkStager,
     cancellation: &crate::cancellation::CancellationToken,
     expansion_depth: usize,
-    active_queries: &mut HashSet<ValueAtPoint>,
+    boundary: usize,
 ) -> Result<DraftSet<ObjectDraft>, InterruptionOrProvider> {
     let _active_rows =
         private_cells::retain_index_rows(staged, query.context().calls().len().saturating_add(1))?;
-    if !active_queries.insert(query.clone()) {
-        // A bounded call context eventually repeats on a recursive call cycle.
-        // Cut that cycle at the repeated semantic observation while keeping
-        // coverage open; expanding it again only grows the Rust call stack and
-        // cannot add a distinct source observation.
-        return Ok(DraftSet {
-            candidates: Vec::new(),
-            coverage: CandidateCoverage::Open,
-            ambiguous: false,
-        });
+    let ancestry = staged.heap_ancestry().clone();
+    let entry = ancestry.enter(query, HEAP_REENTRY_CAP, HEAP_ENTRY_CAP, boundary);
+    if boundary > 0 || matches!(entry, Err(crate::analyzer::semantic::HeapAncestryCut::Cap)) {
+        brokk_bifrost_resolution_api::resolution::seam_profile::record_heap_reentry(
+            || ancestry.statistics().0,
+            matches!(entry, Err(crate::analyzer::semantic::HeapAncestryCut::Cap)),
+            matches!(
+                entry,
+                Err(crate::analyzer::semantic::HeapAncestryCut::Repeated {
+                    cross_boundary: true
+                })
+            ),
+        );
     }
-    let result = resolve_objects_inner(
+    let _guard = match entry {
+        Ok(guard) => guard,
+        Err(cut) => {
+            use crate::analyzer::semantic::HeapAncestryCut;
+            use brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop;
+            let (coverage, stop) = match cut {
+                HeapAncestryCut::Repeated {
+                    cross_boundary: false,
+                } => (CandidateCoverage::Open, None),
+                HeapAncestryCut::Repeated {
+                    cross_boundary: true,
+                } => (
+                    CandidateCoverage::Open,
+                    Some(ProviderProofStop::HeapRecursionCut),
+                ),
+                // The cap answers like a cross-boundary repeat: Open, marked
+                // execution-dependent, with its own typed stop.
+                HeapAncestryCut::Cap => (
+                    CandidateCoverage::Open,
+                    Some(ProviderProofStop::HeapNestingCap),
+                ),
+            };
+            if let Some(stop) = stop {
+                crate::analyzer::i_analyzer::join_execution_dependence(oracle.workspace.analyzer());
+                crate::analyzer::i_analyzer::record_proof_incomplete_on_current_contexts(
+                    crate::analyzer::QueryReadIncomplete::ProofStopped {
+                        stop:
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                                stop,
+                            ),
+                        scope: crate::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+                    },
+                );
+            }
+            return Ok(DraftSet {
+                candidates: Vec::new(),
+                coverage,
+                ambiguous: false,
+            });
+        }
+    };
+    resolve_objects_inner(
         oracle,
         query,
         limits,
         staged,
         cancellation,
         expansion_depth,
-        active_queries,
-    );
-    assert!(active_queries.remove(query));
-    result
+        boundary,
+    )
 }
 
 pub(crate) fn resolve_objects_inner(
@@ -2281,7 +2378,7 @@ pub(crate) fn resolve_objects_inner(
     staged: &mut WorkStager,
     cancellation: &crate::cancellation::CancellationToken,
     expansion_depth: usize,
-    active_queries: &mut HashSet<ValueAtPoint>,
+    boundary: usize,
 ) -> Result<DraftSet<ObjectDraft>, InterruptionOrProvider> {
     let procedure = query.point().procedure();
     staged.charge_work(SemanticWork {
@@ -2318,7 +2415,7 @@ pub(crate) fn resolve_objects_inner(
     })
     .map_err(InterruptionOrProvider::Interruption)?;
     let mut open = points_to_capabilities_are_open(procedure) || gaps_open;
-    open |= query.context().was_truncated();
+    open |= oracle.call_context_truncated(query.context());
     let point_row = procedure
         .semantics()
         .point(query.point().id())
@@ -2449,7 +2546,7 @@ pub(crate) fn resolve_objects_inner(
                     evidence_handle(procedure, alias.evidence)
                         .map_err(InterruptionOrProvider::Provider)?,
                 );
-                let cardinality = if query.context().was_truncated() {
+                let cardinality = if oracle.call_context_truncated(query.context()) {
                     ObjectCardinality::Unknown
                 } else {
                     candidate_cardinality_for_root(&root)
@@ -2762,9 +2859,10 @@ pub(crate) fn resolve_objects_inner(
                             staged,
                             cancellation,
                             expansion_depth + 1,
-                            active_queries,
+                            boundary,
                         )?;
                         open |= bases.coverage != CandidateCoverage::Exhaustive;
+                        truncated |= bases.coverage == CandidateCoverage::Truncated;
                         if bases.candidates.is_empty() {
                             open = true;
                         }
@@ -2894,7 +2992,7 @@ pub(crate) fn resolve_objects_inner(
                 &mut stack,
                 &mut receiver_residency,
                 expansion_depth,
-                active_queries,
+                boundary,
                 limits,
                 staged,
                 cancellation,
@@ -2984,11 +3082,12 @@ pub(crate) fn resolve_objects_inner(
                     } else {
                         for actual in incoming.candidates {
                             let actual_points_to = if let Some(root) = actual.addressed_root {
-                                let cardinality = if actual.identity_context.was_truncated() {
-                                    ObjectCardinality::Unknown
-                                } else {
-                                    candidate_cardinality_for_root(&root)
-                                };
+                                let cardinality =
+                                    if oracle.call_context_truncated(&actual.identity_context) {
+                                        ObjectCardinality::Unknown
+                                    } else {
+                                        candidate_cardinality_for_root(&root)
+                                    };
                                 let object =
                                     AbstractObject::new(root, cardinality).map_err(|error| {
                                         InterruptionOrProvider::Provider(internal_contract(
@@ -3015,7 +3114,7 @@ pub(crate) fn resolve_objects_inner(
                                     staged,
                                     cancellation,
                                     expansion_depth + 1,
-                                    active_queries,
+                                    boundary,
                                 )?
                             };
                             open |= actual_points_to.coverage != CandidateCoverage::Exhaustive;
@@ -3170,7 +3269,8 @@ pub(crate) fn resolve_locations(
                     AbstractObjectIdentity::Allocation(actual) if actual == expected
                 )
             });
-            if objects.candidates.is_empty() {
+            // An emptied exhaustive set is unknown; a truncated one stays truncated.
+            if objects.candidates.is_empty() && objects.coverage == CandidateCoverage::Exhaustive {
                 objects.coverage = CandidateCoverage::Open;
             }
         }
@@ -3181,7 +3281,8 @@ pub(crate) fn resolve_locations(
                     AbstractObjectIdentity::CallResult(actual) if actual == expected
                 )
             });
-            if objects.candidates.is_empty() {
+            // An emptied exhaustive set is unknown; a truncated one stays truncated.
+            if objects.candidates.is_empty() && objects.coverage == CandidateCoverage::Exhaustive {
                 objects.coverage = CandidateCoverage::Open;
             }
         }
@@ -3201,8 +3302,9 @@ pub(crate) fn resolve_locations(
             })
         })
         .map_err(InterruptionOrProvider::Interruption)?;
-        let open =
-            location_capabilities_are_open(query) || gaps_open || query.context().was_truncated();
+        let open = location_capabilities_are_open(query)
+            || gaps_open
+            || oracle.call_context_truncated(query.context());
         let evidence = root_evidence(procedure, query.path().root())
             .map_err(InterruptionOrProvider::Provider)?;
         let mut quality = evidence_quality(&evidence);
@@ -3225,7 +3327,7 @@ pub(crate) fn resolve_locations(
                 ),
             );
         }
-        let cardinality = if query.context().was_truncated()
+        let cardinality = if oracle.call_context_truncated(query.context())
             && matches!(query.path().root(), AccessPathRoot::LexicalCell(_))
         {
             ObjectCardinality::Unknown
@@ -3421,7 +3523,10 @@ impl EscapeCallSession<'_> {
                             .semantics()
                             .memory_location(location)
                             .is_some_and(|location| {
-                                names.iter().any(|value| location.kind.uses_value(*value))
+                                location
+                                    .kind
+                                    .used_values()
+                                    .any(|value| names.contains(&value))
                             });
                         if names.contains(&value) || location_uses_formal {
                             return Ok(false);
@@ -3448,7 +3553,10 @@ impl EscapeCallSession<'_> {
                                     .semantics()
                                     .memory_location(location)
                                     .is_some_and(|location| {
-                                        names.iter().any(|value| location.kind.uses_value(*value))
+                                        location
+                                            .kind
+                                            .used_values()
+                                            .any(|value| names.contains(&value))
                                     }),
                             });
                         if captures_formal {
@@ -3548,6 +3656,15 @@ impl EscapeCallSession<'_> {
         staged: &mut WorkStager,
         cancellation: &crate::cancellation::CancellationToken,
     ) -> Result<bool, InterruptionOrProvider> {
+        let Some(row) = call.procedure().semantics().call_site(call.id()) else {
+            return Ok(false);
+        };
+        // SameInvocation includes defer, which runs within the same synchronous activation.
+        if row.invocation_mode == crate::analyzer::semantic::CallInvocationMode::Detached
+            || !row.execution_timing.is_synchronous()
+        {
+            return Ok(false);
+        }
         if !self.active_calls.insert(call.clone()) {
             return Ok(false);
         }
@@ -3595,7 +3712,7 @@ impl EscapeCallSession<'_> {
             }
 
             let callee_context = context.extended(call.clone(), *self.oracle.limits());
-            if callee_context.was_truncated() {
+            if self.oracle.call_context_truncated(&callee_context) {
                 return Ok(false);
             }
             let flow_outcome = {
@@ -3633,6 +3750,17 @@ impl EscapeCallSession<'_> {
                 return Ok(true);
             }
             for actual in touched {
+                let actual_handle = value_handle(call.procedure(), actual)
+                    .map_err(InterruptionOrProvider::Provider)?;
+                if bindings
+                    .port_step(crate::analyzer::semantic::CallBindingPort::Actual(
+                        &actual_handle,
+                    ))
+                    .incomplete
+                    .is_some()
+                {
+                    return Ok(false);
+                }
                 let formals = mapped_formals_for_actual(bindings, actual);
                 if formals.is_empty() {
                     return Ok(false);
@@ -3718,6 +3846,233 @@ pub fn object_escape_status(
     }
     let names = allocation_site_names(procedure, seed, staged, cancellation)
         .map_err(InterruptionOrProvider::Interruption)?;
+    // The bound-callable pass runs in its own scope so its indexes and their
+    // resident lease are released before the call proofs admit their rows.
+    {
+        // A callable bound to a tracked name holds the object. Count those
+        // definitions first so their three query-local indexes are admitted before
+        // they are built; a procedure without one admits nothing.
+        let bound_definition = |effect: &SemanticEffect| match effect {
+            SemanticEffect::CallableCreation { result, callable }
+            | SemanticEffect::CallableReference { result, callable } => callable
+                .bound_receiver
+                .filter(|receiver| names.contains(receiver))
+                .map(|receiver| (*result, receiver)),
+            _ => None,
+        };
+        let mut bound_count = 0usize;
+        for point in semantics.points() {
+            staged.charge_work(SemanticWork {
+                program_points: 1,
+                events: point.events.len(),
+                ..SemanticWork::default()
+            });
+            if cancellation.is_cancelled() {
+                return Err(Interruption::Cancelled.into());
+            }
+            bound_count += point
+                .events
+                .iter()
+                .filter(|event| bound_definition(&event.effect).is_some())
+                .count();
+        }
+        let _bound_rows = private_cells::retain_index_rows(staged, bound_count.saturating_mul(3))?;
+        // Each bound value maps to its receiver, or to None when its bound
+        // definitions disagree. An unbound alternative definition of the same
+        // value fails the allow-list below, which accepts only definitions
+        // binding that receiver.
+        let mut receivers: HashMap<_, Option<_>> = HashMap::default();
+        if bound_count > 0 {
+            for point in semantics.points() {
+                staged.charge_work(SemanticWork {
+                    program_points: 1,
+                    events: point.events.len(),
+                    ..SemanticWork::default()
+                });
+                if cancellation.is_cancelled() {
+                    return Err(Interruption::Cancelled.into());
+                }
+                for (result, receiver) in point
+                    .events
+                    .iter()
+                    .filter_map(|event| bound_definition(&event.effect))
+                {
+                    receivers
+                        .entry(result)
+                        .and_modify(|known| {
+                            if *known != Some(receiver) {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(Some(receiver));
+                }
+            }
+        }
+        let bound = receivers.keys().copied().collect::<HashSet<_>>();
+        if !bound.is_empty() {
+            for capture in semantics.captures() {
+                staged.charge_work(SemanticWork {
+                    events: 1,
+                    ..SemanticWork::default()
+                });
+                if cancellation.is_cancelled() {
+                    return Err(Interruption::Cancelled.into());
+                }
+                if bound.contains(&capture.callable)
+                    || match capture.captured {
+                        CaptureSource::Value(value) => bound.contains(&value),
+                        CaptureSource::Location(location) => {
+                            semantics.memory_location(location).is_none_or(|location| {
+                                location.kind.used_values().any(|v| bound.contains(&v))
+                            })
+                        }
+                    }
+                {
+                    return Ok(EscapeStatus::MayEscape);
+                }
+            }
+            // The first call each bound callable is the callee of, so a
+            // value-scoped refinement gap finds its call without a scan.
+            let mut bound_calls = HashMap::default();
+            staged.charge_work(SemanticWork {
+                events: semantics.call_sites().len(),
+                ..SemanticWork::default()
+            });
+            for call in semantics.call_sites() {
+                if bound.contains(&call.callee) {
+                    bound_calls.entry(call.callee).or_insert(call.id);
+                }
+            }
+            // Whether a call operand other than its callee names a bound
+            // callable. A LocalBinding receiver place only describes the
+            // binding that holds the receiver value; when the call records
+            // that value, the receiver slot is the exact operand, so the place
+            // is not searched (`call_names_any` would scan all of `bound` for
+            // it on every call). Without a receiver value, fall back to the
+            // shared place match.
+            let operands_name_bound = |call: &SemanticCallSite| {
+                call.receiver.is_some_and(|value| bound.contains(&value))
+                    || call
+                        .arguments
+                        .iter()
+                        .any(|argument| bound.contains(&argument.value))
+                    || call.member_selection.as_ref().is_some_and(|selection| {
+                        if selection
+                            .receiver_pointer_depth
+                            .is_some_and(|depth| depth > 0)
+                        {
+                            return false;
+                        }
+                        match selection.receiver_place.as_ref() {
+                            Some(SemanticPlace::MemoryLocation(location)) => {
+                                semantics.memory_location(*location).is_some_and(|row| {
+                                    row.kind.used_values().any(|value| bound.contains(&value))
+                                })
+                            }
+                            Some(SemanticPlace::LocalBinding(_)) => {
+                                call.receiver.is_none() && call_names_any(semantics, call, &bound)
+                            }
+                            None => false,
+                        }
+                    })
+            };
+            let call_names_bound =
+                |call: &SemanticCallSite| bound.contains(&call.callee) || operands_name_bound(call);
+            // A call is exempt when only its callee slot names a bound callable,
+            // every bound definition agrees on that callable's receiver, and the
+            // call's receiver is itself a tracked name, so the Invoke arm below
+            // proves its formal. The receiver may be a local copy of the bound
+            // one: a Go deferred call receives the registration-time receiver
+            // through a Local flow.
+            let exempt_call = |call: &SemanticCallSite| {
+                receivers.get(&call.callee).copied().flatten().is_some()
+                    && call
+                        .receiver
+                        .is_some_and(|receiver| names.contains(&receiver))
+                    && !operands_name_bound(call)
+            };
+            for point in semantics.points() {
+                staged.charge_work(SemanticWork {
+                    program_points: 1,
+                    events: point.events.len(),
+                    ..SemanticWork::default()
+                });
+                if cancellation.is_cancelled() {
+                    return Err(Interruption::Cancelled.into());
+                }
+                for event in &point.events {
+                    if let SemanticEffect::Gap { gap } = event.effect {
+                        let Some(gap) = semantics.gap(gap) else {
+                            return Ok(EscapeStatus::MayEscape);
+                        };
+                        // A gap scoped to a bound callable may stand for an
+                        // unsupported use of it. A call-target refinement gap is
+                        // answered by the exact call proof of an exempt call.
+                        // Point- and procedure-wide gaps can equally hide a
+                        // publication of the object itself, which this walk does
+                        // not check yet (#17713), so they are not special here.
+                        let unresolved = gap_impacts_heap(gap)
+                            || gap.impacts.contains(SemanticGapImpact::CallEvaluation)
+                            || gap.impacts.contains(SemanticGapImpact::ValueFlow);
+                        let callable_scoped = !matches!(
+                            gap.subject,
+                            SemanticGapSubject::Point
+                                | SemanticGapSubject::Procedure
+                                | SemanticGapSubject::FutureConstruction
+                                | SemanticGapSubject::FutureActivation
+                        );
+                        let affects_bound = match gap.subject {
+                            SemanticGapSubject::CallSite(call_site)
+                            | SemanticGapSubject::CallContinuation { call_site, .. } => {
+                                semantics.call_site(call_site).is_some_and(call_names_bound)
+                            }
+                            _ => publication_gap_affects_names(procedure, gap, &bound),
+                        };
+                        if unresolved
+                            && callable_scoped
+                            && affects_bound
+                            && !(is_call_target_refinement_gap(gap)
+                                && match gap.subject {
+                                    SemanticGapSubject::CallSite(call) => Some(call),
+                                    SemanticGapSubject::Value(value) => {
+                                        bound_calls.get(&value).copied()
+                                    }
+                                    _ => None,
+                                }
+                                .and_then(|call| semantics.call_site(call))
+                                .is_some_and(exempt_call))
+                        {
+                            return Ok(EscapeStatus::MayEscape);
+                        }
+                        continue;
+                    }
+                    let allowed = match &event.effect {
+                        SemanticEffect::Invoke { call_site }
+                        | SemanticEffect::CallContinuation { call_site, .. } => {
+                            let Some(call) = semantics.call_site(*call_site) else {
+                                continue;
+                            };
+                            if !call_names_bound(call) {
+                                continue;
+                            }
+                            exempt_call(call)
+                        }
+                        effect if !effect_names_any(semantics, effect, &bound) => continue,
+                        SemanticEffect::CallableCreation { result, callable }
+                        | SemanticEffect::CallableReference { result, callable } => receivers
+                            .get(result)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|r| callable.bound_receiver == Some(r)),
+                        _ => false,
+                    };
+                    if !allowed {
+                        return Ok(EscapeStatus::MayEscape);
+                    }
+                }
+            }
+        }
+    }
     let mut calls = EscapeCallSession {
         oracle: oracle.clone(),
         dispatch: oracle.prepare_workspace_dispatch_pool(),
@@ -3836,7 +4191,7 @@ impl ModeledFreshResultOracle for WorkspaceSemanticOracle<'_> {
     ) -> Result<Option<ModeledCallResultOrigin>, SemanticProviderError> {
         if request.cancellation.is_cancelled()
             || call.procedure() != result.procedure()
-            || context.was_truncated()
+            || self.call_context_truncated(context)
             || request.stop_observed()
         {
             return Ok(None);
@@ -4704,4 +5059,24 @@ mod memo_admission_tests {
             assert_eq!(cold.admit(scratch).is_ok(), !result.open);
         }
     }
+}
+
+/// Exercise the real heap sweep without running an unrelated points-to query.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn gap_sweep_for_test(
+    workspace: &crate::analyzer::WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    request: &mut SemanticRequest<'_>,
+) -> Result<std::sync::Arc<HashSet<crate::analyzer::semantic::GapKey>>, String> {
+    let _dependency_snapshot = request.budget.replay_snapshot();
+    let oracle = WorkspaceSemanticOracle::new(workspace);
+    let mut staged = WorkStager::new(request);
+    let result = discharged_inert_drop_gaps(&oracle, procedure, &mut staged, request.cancellation)
+        .map_err(|error| match error {
+            InterruptionOrProvider::Interruption(reason) => format!("{reason:?}"),
+            InterruptionOrProvider::Provider(error) => error.to_string(),
+        });
+    *request.budget = staged.budget;
+    result.map(|set| std::sync::Arc::new((*set).clone()))
 }

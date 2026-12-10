@@ -1,6 +1,7 @@
-use brokk_bifrost_semantic::analyzer::semantic_model::model::{
-    AssociatedTypeBinding, GenericParameterDefault, GenericTraitBound, GenericTraitImplFact,
-    GuardVersion, ImplementedTraitFact, RustSelfForm, RustSelfPattern, RustStability,
+use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
+    AssociatedTypeBinding, DeclarationTypeParameterBounds, GenericParameterDefault,
+    GenericTraitBound, GenericTraitImplFact, GuardVersion, ImplementedTraitFact, RustSelfForm,
+    RustSelfPattern, RustStability,
 };
 use std::collections::{HashMap as RandomHashMap, HashSet as RandomHashSet, VecDeque};
 
@@ -17,51 +18,51 @@ use brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string;
 
 use brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes;
 #[cfg(test)]
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactPackProducer;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactPackProducer;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowBoundaryRoot;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowBoundaryRoot;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowEntryComponent;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowEntryComponent;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowKind;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowPayload;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowPayload;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowRoot;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowRoot;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowShape;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowShape;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowTransfer;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowTransfer;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiInputBoundaryRoot;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiInputBoundaryRoot;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiInputLocation;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiInputLocation;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiInputParameterRoot;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiInputParameterRoot;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiInputPhase;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiInputPhase;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiInputReceiverRoot;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiInputReceiverRoot;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiOutputBoundaryRoot;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiOutputBoundaryRoot;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiOutputLocation;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiOutputLocation;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiOutputPhase;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiOutputPhase;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiOutputReceiverRoot;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiOutputReceiverRoot;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiParameterRootRole;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiParameterRootRole;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiProjectionStep;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiProjectionStep;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiReceiverRootRole;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiReceiverRootRole;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProduction;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProduction;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProductionRequest;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProductionRequest;
 
 use crate::analyzer::semantic_model::AuthoredPayload;
 
@@ -69,7 +70,7 @@ use crate::analyzer::semantic_model::AuthoredSemanticModelPack;
 
 use crate::analyzer::semantic_model::AuthoredShard;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
 
 use crate::analyzer::semantic_model::CollectionFlowFact;
 
@@ -77,9 +78,9 @@ use crate::analyzer::semantic_model::CollectionFlowsPayload;
 
 use crate::analyzer::semantic_model::Completeness;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
 
 use crate::analyzer::semantic_model::HierarchyFact;
 
@@ -89,7 +90,7 @@ use crate::analyzer::semantic_model::Locator;
 
 use crate::analyzer::semantic_model::MemberFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::MemberIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::MemberIdentity;
 
 use crate::analyzer::semantic_model::MemberKind;
 
@@ -97,9 +98,9 @@ use crate::analyzer::semantic_model::Parameter;
 
 use crate::analyzer::semantic_model::Producer;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnostic;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnostic;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
 
 use crate::analyzer::semantic_model::ReceiverFact;
 
@@ -107,7 +108,7 @@ use crate::analyzer::semantic_model::RelationFact;
 
 use crate::analyzer::semantic_model::RelationKind;
 use crate::analyzer::semantic_model::{RustExternalReexport, RustExternalReexportTarget};
-use brokk_bifrost_semantic::analyzer::semantic_model::model::RustReexportTargetNamespace;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::model::RustReexportTargetNamespace;
 
 use crate::analyzer::semantic_model::Signature;
 
@@ -115,7 +116,7 @@ use crate::analyzer::semantic_model::SuppressedDiagnostics;
 
 use crate::analyzer::semantic_model::TypeFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::TypeIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::TypeIdentity;
 
 use crate::analyzer::semantic_model::TypeKind;
 
@@ -129,13 +130,13 @@ use crate::analyzer::semantic_model::WildcardVariance;
 
 use crate::analyzer::semantic_model::admit_into_full_diagnostics;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::failed_artifact_production;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::member_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::member_declaration_id;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_artifact_while;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact_while;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::type_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::type_declaration_id;
 
 use brokk_bifrost_core::hash::HashMap;
 
@@ -145,11 +146,11 @@ const ARTIFACT_LOCATOR_PATH: &str = "rustdoc/api.json";
 pub(super) const RUSTDOC_FORMAT_VERSION: u32 = 61;
 const RUSTDOC_PRODUCER_CONTRACT: &str = "rustdoc-json-pack-producer/1";
 /// The highest authored schema this Rustdoc producer may write. Structural
-/// parameter kinds require schema 45, above stability at schema 40.
+/// Declaration parameter bounds require schema 50, above the earlier claims.
 /// Every generated pack is raised to this maximum, which also discharges the
 /// older conditional trait-Self schema raise without another uncancellable walk.
 pub(crate) const RUSTDOC_PACK_MAX_SCHEMA_VERSION: u32 =
-    brokk_bifrost_semantic::analyzer::semantic_model::model::RUST_GENERIC_PARAMETER_KINDS_MIN_SCHEMA_VERSION;
+    brokk_bifrost_semantic_model::analyzer::semantic_model::model::DECLARATION_TYPE_PARAMETER_BOUNDS_MIN_SCHEMA_VERSION;
 
 fn assert_pack_schema_within_producer_max(pack: Option<&AuthoredSemanticModelPack>) {
     if let Some(pack) = pack {
@@ -213,7 +214,7 @@ fn validate_conversion_certificate(
     Ok(())
 }
 
-brokk_bifrost_semantic::implement_external_artifact_pack_producer!(
+brokk_bifrost_semantic_model::implement_external_artifact_pack_producer!(
     RustdocJsonPackProducer,
     produce
 );
@@ -873,7 +874,7 @@ fn produce_loaded_json_document(
                 retain_available_alias_targets(types);
                 retain_available_inherent_impl_headers(types, members);
                 if types.iter().any(|ty| ty.alias_target.is_some()) {
-                    pack.schema_version = brokk_bifrost_semantic::analyzer::semantic_model::ALIAS_TARGET_MIN_SCHEMA_VERSION;
+                    pack.schema_version = pack.schema_version.max(brokk_bifrost_semantic_model::analyzer::semantic_model::ALIAS_TARGET_MIN_SCHEMA_VERSION);
                 }
             }
         }
@@ -905,7 +906,7 @@ fn produce_loaded_json_document(
             || pack.rust_external_reexports_glob_incomplete
         {
             pack.schema_version = pack.schema_version.max(
-                brokk_bifrost_semantic::analyzer::semantic_model::RUST_EXTERNAL_REEXPORTS_MIN_SCHEMA_VERSION);
+                brokk_bifrost_semantic_model::analyzer::semantic_model::RUST_EXTERNAL_REEXPORTS_MIN_SCHEMA_VERSION);
         }
     }
     // The generic producer treats every warning as a declaration gap. These
@@ -1918,6 +1919,28 @@ fn retain_available_alias_targets(types: &mut [TypeFact]) {
     let ids: RandomHashSet<_> = types.iter().map(|ty| ty.id.clone()).collect();
     let names: RandomHashSet<_> = types.iter().map(|ty| ty.name.clone()).collect();
     for ty in types {
+        for entry in ty.declaration_type_parameter_bounds.iter_mut().flatten() {
+            if let Some(bounds) = &entry.bounds {
+                let roots = bounds.iter().flat_map(|bound| {
+                    std::iter::once(&bound.bound.trait_type).chain(
+                        bound
+                            .bound
+                            .associated_types
+                            .iter()
+                            .map(|binding| &binding.r#type),
+                    )
+                });
+                let mut available = true;
+                brokk_bifrost_semantic::analyzer::semantic::common::visit_type_refs(roots, |ty| {
+                    if let TypeRef::Declared { id, .. } = ty {
+                        available &= ids.contains(id);
+                    }
+                });
+                if !available {
+                    entry.bounds = None;
+                }
+            }
+        }
         let mut pending = ty.alias_target.iter().collect::<Vec<_>>();
         let mut available = true;
         while let Some(target) = pending.pop() {
@@ -2405,6 +2428,46 @@ fn extract_inherent_impl_header(
 
 // Contract conversion preserves binders nested inside constructors. Existing
 // callable signature projection remains conservative about enclosing binders.
+fn contract_path_type_ref(
+    path: &rustdoc_types::Path,
+    document: &RustdocCrate,
+    type_ids: &HashMap<Id, String>,
+    limits: &ArtifactProducerLimits,
+    diagnostics: &mut BoundedProducerDiagnostics,
+    depth: usize,
+) -> TypeRef {
+    if depth >= limits.max_signature_depth {
+        diagnostics.warning(
+            "limit.signature_depth",
+            None,
+            "Rust contract type exceeded signature depth",
+        );
+        return TypeRef::Unknown;
+    }
+    let mut result = path_type_ref(path, document, type_ids, limits, diagnostics, depth);
+    if let TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } = &mut result {
+        *arguments = if let Some(GenericArgs::AngleBracketed { args, .. }) = path.args.as_deref() {
+            args.iter()
+                .filter_map(|arg| match arg {
+                    GenericArg::Type(ty) => Some(contract_type_ref(
+                        ty,
+                        document,
+                        type_ids,
+                        limits,
+                        diagnostics,
+                        depth + 1,
+                    )),
+                    GenericArg::Const(_) => Some(TypeRef::Unknown),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+    result
+}
+
 fn contract_type_ref(
     ty: &Type,
     document: &RustdocCrate,
@@ -2424,31 +2487,7 @@ fn contract_type_ref(
     match ty {
         Type::Generic(name) => TypeRef::TypeParameter { name: name.clone() },
         Type::ResolvedPath(path) => {
-            let mut result = path_type_ref(path, document, type_ids, limits, diagnostics, depth);
-            if let TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } =
-                &mut result
-            {
-                *arguments =
-                    if let Some(GenericArgs::AngleBracketed { args, .. }) = path.args.as_deref() {
-                        args.iter()
-                            .filter_map(|arg| match arg {
-                                GenericArg::Type(ty) => Some(contract_type_ref(
-                                    ty,
-                                    document,
-                                    type_ids,
-                                    limits,
-                                    diagnostics,
-                                    depth + 1,
-                                )),
-                                GenericArg::Const(_) => Some(TypeRef::Unknown),
-                                _ => None,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-            }
-            result
+            contract_path_type_ref(path, document, type_ids, limits, diagnostics, depth)
         }
         Type::Slice(element) => TypeRef::Slice {
             element: Box::new(contract_type_ref(
@@ -2663,6 +2702,80 @@ fn implemented_trait_fact(
     }
 }
 
+fn project_generic_trait_bound(
+    subject: &Type,
+    bound: &GenericBound,
+    document: &RustdocCrate,
+    type_ids: &HashMap<Id, String>,
+    limits: &ArtifactProducerLimits,
+    diagnostics: &mut BoundedProducerDiagnostics,
+) -> Option<GenericTraitBound> {
+    let GenericBound::TraitBound {
+        trait_, modifier, ..
+    } = bound
+    else {
+        return None;
+    };
+    let mut trait_type = contract_path_type_ref(trait_, document, type_ids, limits, diagnostics, 0);
+    let associated_types = match trait_.args.as_deref() {
+        Some(GenericArgs::AngleBracketed { constraints, .. }) => constraints
+            .iter()
+            .filter_map(|constraint| {
+                if let rustdoc_types::AssocItemConstraintKind::Equality(Term::Type(ty)) =
+                    &constraint.binding
+                {
+                    Some(AssociatedTypeBinding {
+                        name: constraint.name.clone(),
+                        r#type: contract_type_ref(ty, document, type_ids, limits, diagnostics, 0),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        // Fn sugar: `F: FnMut(A, B) -> R` is `FnMut<(A, B)>` with
+        // `Output = R`; a missing `-> R` is the empty tuple. Today the
+        // only caller is impl conditions, which
+        // `implementation_conditions_supported` keeps unreviewed, so this
+        // encoding is read by nothing yet; its consumer is D1b
+        // (`Signature.bounds`, #12733).
+        Some(GenericArgs::Parenthesized { inputs, output }) => {
+            let mut project =
+                |ty: &Type| contract_type_ref(ty, document, type_ids, limits, diagnostics, 0);
+            let elements = inputs.iter().map(&mut project).collect();
+            let output = output.as_ref().map_or(
+                TypeRef::Tuple {
+                    elements: Vec::new(),
+                },
+                &mut project,
+            );
+            if let TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } =
+                &mut trait_type
+            {
+                *arguments = vec![TypeRef::Tuple { elements }];
+            }
+            vec![AssociatedTypeBinding {
+                name: "Output".to_owned(),
+                r#type: output,
+            }]
+        }
+        _ => Vec::new(),
+    };
+    Some(GenericTraitBound {
+        subject: contract_type_ref(subject, document, type_ids, limits, diagnostics, 0),
+        bound: ImplementedTraitFact {
+            rust_stability: None,
+            is_negative: false,
+            type_parameters: Vec::new(),
+            self_pattern: None,
+            bounds: Vec::new(),
+            trait_type,
+            associated_types,
+        },
+        maybe: *modifier == rustdoc_types::TraitBoundModifier::Maybe,
+    })
+}
+
 fn generic_trait_bounds(
     generics: &Generics,
     document: &RustdocCrate,
@@ -2673,84 +2786,10 @@ fn generic_trait_bounds(
     let mut bounds = Vec::new();
     let mut add = |subject: &Type, constraints: &[GenericBound]| {
         for bound in constraints {
-            if let GenericBound::TraitBound {
-                trait_, modifier, ..
-            } = bound
+            if let Some(bound) =
+                project_generic_trait_bound(subject, bound, document, type_ids, limits, diagnostics)
             {
-                let mut trait_type = contract_type_ref(
-                    &Type::ResolvedPath(trait_.clone()),
-                    document,
-                    type_ids,
-                    limits,
-                    diagnostics,
-                    0,
-                );
-                let associated_types = match trait_.args.as_deref() {
-                    Some(GenericArgs::AngleBracketed { constraints, .. }) => constraints
-                        .iter()
-                        .filter_map(|constraint| {
-                            if let rustdoc_types::AssocItemConstraintKind::Equality(Term::Type(
-                                ty,
-                            )) = &constraint.binding
-                            {
-                                Some(AssociatedTypeBinding {
-                                    name: constraint.name.clone(),
-                                    r#type: contract_type_ref(
-                                        ty,
-                                        document,
-                                        type_ids,
-                                        limits,
-                                        diagnostics,
-                                        0,
-                                    ),
-                                })
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                    // Fn sugar: `F: FnMut(A, B) -> R` is `FnMut<(A, B)>` with
-                    // `Output = R`; a missing `-> R` is the empty tuple. Today the
-                    // only caller is impl conditions, which
-                    // `implementation_conditions_supported` keeps unreviewed, so this
-                    // encoding is read by nothing yet; its consumer is D1b
-                    // (`Signature.bounds`, #12733).
-                    Some(GenericArgs::Parenthesized { inputs, output }) => {
-                        let mut project = |ty: &Type| {
-                            contract_type_ref(ty, document, type_ids, limits, diagnostics, 0)
-                        };
-                        let elements = inputs.iter().map(&mut project).collect();
-                        let output = output.as_ref().map_or(
-                            TypeRef::Tuple {
-                                elements: Vec::new(),
-                            },
-                            &mut project,
-                        );
-                        if let TypeRef::Named { arguments, .. }
-                        | TypeRef::Declared { arguments, .. } = &mut trait_type
-                        {
-                            *arguments = vec![TypeRef::Tuple { elements }];
-                        }
-                        vec![AssociatedTypeBinding {
-                            name: "Output".to_owned(),
-                            r#type: output,
-                        }]
-                    }
-                    _ => Vec::new(),
-                };
-                bounds.push(GenericTraitBound {
-                    subject: contract_type_ref(subject, document, type_ids, limits, diagnostics, 0),
-                    bound: ImplementedTraitFact {
-                        rust_stability: None,
-                        is_negative: false,
-                        type_parameters: Vec::new(),
-                        self_pattern: None,
-                        bounds: Vec::new(),
-                        trait_type,
-                        associated_types,
-                    },
-                    maybe: *modifier == rustdoc_types::TraitBoundModifier::Maybe,
-                });
+                bounds.push(bound);
             }
         }
     };
@@ -2806,6 +2845,224 @@ fn generic_trait_bounds(
         });
     }
     bounds
+}
+
+/// Whether `id` names a trait (not a trait alias or other item) in this
+/// document's own index or its cross-crate path summary. Declaration bounds
+/// record only trait predicates; anything else leaves the parameter unknown.
+fn rustdoc_id_names_trait(document: &RustdocCrate, id: &Id) -> bool {
+    match document.index.get(id) {
+        Some(item) => matches!(item.inner, ItemEnum::Trait(_)),
+        None => document
+            .paths
+            .get(id)
+            .is_some_and(|summary| summary.kind == rustdoc_types::ItemKind::Trait),
+    }
+}
+
+// Contract types omit lifetime arguments. Inspect the original rustdoc shape
+// before conversion, including nested paths and associated type values.
+fn declaration_bound_arguments_exact(
+    args: &GenericArgs,
+    cancellation: Option<&CancellationToken>,
+) -> bool {
+    enum Pending<'a> {
+        Args(&'a GenericArgs, bool),
+        Type(&'a Type),
+    }
+    let mut pending = vec![Pending::Args(args, true)];
+    while let Some(next) = pending.pop() {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return false;
+        }
+        match next {
+            Pending::Args(GenericArgs::AngleBracketed { args, constraints }, top) => {
+                if !top && !constraints.is_empty() {
+                    return false;
+                }
+                for arg in args {
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return false;
+                    }
+                    match arg {
+                        GenericArg::Type(ty) => pending.push(Pending::Type(ty)),
+                        GenericArg::Lifetime(_) | GenericArg::Const(_) | GenericArg::Infer => {
+                            return false;
+                        }
+                    }
+                }
+                for constraint in constraints {
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return false;
+                    }
+                    if !constraint.args.as_deref().is_none_or(|args| matches!(args,
+                        GenericArgs::AngleBracketed { args, constraints } if args.is_empty() && constraints.is_empty())) {
+                        return false;
+                    }
+                    match &constraint.binding {
+                        rustdoc_types::AssocItemConstraintKind::Equality(Term::Type(ty)) => {
+                            pending.push(Pending::Type(ty))
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Pending::Args(GenericArgs::Parenthesized { inputs, output }, true) => {
+                pending.extend(inputs.iter().map(Pending::Type));
+                pending.extend(output.iter().map(Pending::Type));
+            }
+            Pending::Args(GenericArgs::Parenthesized { .. }, false) => return false,
+            Pending::Args(GenericArgs::ReturnTypeNotation, _) => return false,
+            Pending::Type(Type::ResolvedPath(path)) => {
+                if let Some(args) = path.args.as_deref() {
+                    pending.push(Pending::Args(args, false));
+                }
+            }
+            Pending::Type(Type::Slice(inner) | Type::Array { type_: inner, .. }) => {
+                pending.push(Pending::Type(inner))
+            }
+            Pending::Type(Type::Tuple(elements)) => {
+                pending.extend(elements.iter().map(Pending::Type))
+            }
+            Pending::Type(Type::Generic(_) | Type::Primitive(_)) => {}
+            // All remaining forms are already inexact in contract_type_ref,
+            // including references whose lifetime or mutability is erased.
+            Pending::Type(_) => return false,
+        }
+    }
+    true
+}
+
+fn declaration_parameter_bounds(
+    generics: &Generics,
+    document: &RustdocCrate,
+    type_ids: &HashMap<Id, String>,
+    limits: &ArtifactProducerLimits,
+    diagnostics: &mut BoundedProducerDiagnostics,
+    cancellation: Option<&CancellationToken>,
+) -> Option<Vec<DeclarationTypeParameterBounds>> {
+    let mut predicates: HashMap<&str, Vec<&WherePredicate>> = HashMap::default();
+    for predicate in &generics.where_predicates {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        let name = match predicate {
+            WherePredicate::BoundPredicate {
+                type_: Type::Generic(name),
+                ..
+            }
+            | WherePredicate::EqPredicate {
+                lhs: Type::Generic(name),
+                ..
+            } => name,
+            _ => continue,
+        };
+        predicates.entry(name.as_str()).or_default().push(predicate);
+    }
+    let parameter_names: RandomHashSet<_> = generic_parameters(generics)
+        .filter(|p| matches!(p.kind, rustdoc_types::GenericParamDefKind::Type { .. }))
+        .map(|p| p.name.as_str())
+        .collect();
+    let mut result = Vec::new();
+    for parameter in generic_parameters(generics) {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        let rustdoc_types::GenericParamDefKind::Type { bounds: inline, .. } = &parameter.kind
+        else {
+            continue;
+        };
+        let subject = Type::Generic(parameter.name.clone());
+        let mut projected = Vec::new();
+        let mut exact = true;
+        let mut project = |bounds: &[GenericBound]| {
+            for bound in bounds {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return false;
+                }
+                match bound {
+                    GenericBound::Outlives(_) => continue,
+                    GenericBound::TraitBound {
+                        trait_,
+                        generic_params,
+                        modifier,
+                    } => {
+                        if !generic_params.is_empty()
+                            || *modifier == rustdoc_types::TraitBoundModifier::MaybeConst
+                            || !type_ids.contains_key(&trait_.id)
+                            || !rustdoc_id_names_trait(document, &trait_.id)
+                            || trait_.args.as_deref().is_some_and(|args| {
+                                !declaration_bound_arguments_exact(args, cancellation)
+                            })
+                        {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                let Some(bound) = project_generic_trait_bound(
+                    &subject,
+                    bound,
+                    document,
+                    type_ids,
+                    limits,
+                    diagnostics,
+                ) else {
+                    unreachable!()
+                };
+                let roots = std::iter::once(&bound.bound.trait_type).chain(
+                    bound
+                        .bound
+                        .associated_types
+                        .iter()
+                        .map(|binding| &binding.r#type),
+                );
+                let mut bound_exact = roots
+                    .clone()
+                    .all(|ty| !ty.contains_unknown() && !ty.contains_erased_rust_type_equality());
+                brokk_bifrost_semantic::analyzer::semantic::common::visit_type_refs(roots, |ty| {
+                    if cancellation.is_some_and(CancellationToken::is_cancelled)
+                        || matches!(ty, TypeRef::Named { name, .. } if name == "_")
+                        || matches!(ty, TypeRef::TypeParameter { name } if !parameter_names.contains(name.as_str()))
+                    {
+                        bound_exact = false;
+                    }
+                });
+                if !bound_exact {
+                    return false;
+                }
+                projected.push(bound);
+            }
+            true
+        };
+        exact &= project(inline);
+        if let Some(where_predicates) = predicates.get(parameter.name.as_str()) {
+            for predicate in where_predicates {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return None;
+                }
+                match predicate {
+                    WherePredicate::BoundPredicate {
+                        bounds,
+                        generic_params,
+                        ..
+                    } => {
+                        exact &= generic_params.is_empty() && project(bounds);
+                    }
+                    WherePredicate::EqPredicate { .. } => exact = false,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        result.push(DeclarationTypeParameterBounds {
+            parameter: parameter.name.clone(),
+            bounds: exact.then_some(projected),
+        });
+    }
+    Some(result)
 }
 
 fn implementation_conditions_supported(generics: &Generics) -> bool {
@@ -3380,7 +3637,7 @@ fn merge_source_set_productions(
     }
     let pack = (!types.is_empty()).then(|| AuthoredSemanticModelPack {
         extraction: Some(
-            brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtraction::source_set(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtraction::source_set(
                 request.artifact_kind,
                 artifact_sha256,
             ),
@@ -3418,6 +3675,7 @@ fn merge_source_set_productions(
     }
     assert_pack_schema_within_producer_max(pack.as_ref());
     ArtifactProduction {
+        loss_report: Default::default(),
         artifact_sha256: Some(artifact_sha256.to_owned()),
         pack,
         completeness,
@@ -3485,6 +3743,7 @@ fn source_set_declaration_shards(
             deferred_yields: None,
             conditional_type_refinements: None,
             callable_values: None,
+            macro_effects: None,
         })
         .collect::<Vec<_>>();
     // Generation-local inventory: member owners and relation sources are
@@ -3860,6 +4119,29 @@ fn produce_document(
         let (type_kind, generics, hierarchy) =
             type_shape(item, document, &type_ids, limits, &mut diagnostics);
         let parameter_inventory = type_fact_parameter_inventory(item, generics);
+        let Some(mut declaration_bounds) = declaration_parameter_bounds(
+            generics,
+            document,
+            &type_ids,
+            limits,
+            &mut diagnostics,
+            cancellation,
+        ) else {
+            diagnostics.error(
+                "artifact.cancelled",
+                None,
+                "rustdoc artifact production was cancelled",
+            );
+            break;
+        };
+        // Rust does not enforce bounds written on an ordinary type alias
+        // (`type A<T: Clone> = Vec<T>` admits `A<NonClone>`), so they are not
+        // facts about the aliased type; leave every alias parameter unknown.
+        if type_kind == TypeKind::TypeAlias {
+            for entry in &mut declaration_bounds {
+                entry.bounds = None;
+            }
+        }
         let impl_ids: &[Id] = match &item.inner {
             ItemEnum::Struct(ty) => &ty.impls,
             ItemEnum::Union(ty) => &ty.impls,
@@ -3903,6 +4185,7 @@ fn produce_document(
             implemented_traits_complete: false,
             generic_trait_impls_complete: false,
             jvm_inventory: None,
+            jvm_hierarchy_only: None,
             type_parameter_defaults: generic_parameters(generics)
                 .map(|param| match &param.kind {
                     rustdoc_types::GenericParamDefKind::Type { default, .. } => {
@@ -3943,6 +4226,8 @@ fn produce_document(
                 .map(|(name, _)| name.clone())
                 .collect(),
             type_parameter_constraints: Vec::new(),
+            enclosing_type_parameters: Vec::new(),
+            declaration_type_parameter_bounds: Some(declaration_bounds),
             underlying_type: None,
             value_semantics: None,
             embedded_types: Vec::new(),
@@ -4282,6 +4567,8 @@ fn produce_document(
             parameter_types: &parameter_types,
             parameter_variadics: &[],
             extension_receiver: None,
+            method_type_parameters: &[],
+            type_parameter_bounds: &[],
             return_type: signature
                 .as_ref()
                 .and_then(|signature| signature.returns.as_ref()),
@@ -5650,9 +5937,9 @@ fn type_fact_parameter_inventory(
     generics: &Generics,
 ) -> Vec<(
     String,
-    brokk_bifrost_semantic::analyzer::semantic_model::GenericParameterKind,
+    brokk_bifrost_semantic_model::analyzer::semantic_model::GenericParameterKind,
 )> {
-    use brokk_bifrost_semantic::analyzer::semantic_model::GenericParameterKind;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::GenericParameterKind;
     if let ItemEnum::Primitive(primitive) = &item.inner {
         return match primitive.name.as_str() {
             "slice" => vec![("T".into(), GenericParameterKind::Type)],
@@ -6329,8 +6616,21 @@ fn project_impl_contract(
             return;
         };
         if compiler_derived_trait_impl(implementation, projection.document) {
-            links.auto_traits.insert(trait_name);
-            return;
+            links.auto_traits.insert(trait_name.clone());
+            // Rustdoc's conditional and generic synthetic impls do not prove a
+            // fact about every instantiation of their displayed owner. Only a
+            // fully concrete impl with a proven trait identity can be retained.
+            // The self type must be a bare path: contract types erase lifetime
+            // arguments, so `impl Unpin for Wrapper<'static>` would otherwise
+            // read as a fact about every `Wrapper<'a>`.
+            if !implementation.generics.params.is_empty()
+                || !implementation.generics.where_predicates.is_empty()
+                || !projection.type_ids.contains_key(&trait_.id)
+                || !matches!(&implementation.for_, Type::ResolvedPath(path)
+                    if path.args.is_none() && projection.type_ids.contains_key(&path.id))
+            {
+                return;
+            }
         }
         let owner_name = projection
             .names
@@ -6371,6 +6671,21 @@ fn project_impl_contract(
             diagnostics,
             0,
         );
+        if compiler_derived_trait_impl(implementation, projection.document) {
+            let mut concrete = true;
+            brokk_bifrost_semantic::analyzer::semantic::common::visit_type_refs(
+                [&self_type, &implementation_fact.trait_type],
+                |ty| {
+                    concrete &= !matches!(
+                        ty,
+                        TypeRef::Unknown | TypeRef::TypeParameter { .. } | TypeRef::Wildcard { .. }
+                    )
+                },
+            );
+            if !concrete {
+                return;
+            }
+        }
         // An erased self owner can correspond to any declaration. Preserve both
         // open inventories and a trait-owned rule even for a non-generic impl
         // whose external path summary supplies a spelling.
@@ -6469,6 +6784,11 @@ fn project_impl_contract(
                     }
                 }
             }
+        }
+        if compiler_derived_trait_impl(implementation, projection.document)
+            && (!reviewed || !pattern_reviewed)
+        {
+            return;
         }
         if !reviewed || !pattern_reviewed {
             // Retain this implementation as open applicability evidence.
@@ -6918,10 +7238,11 @@ fn finish(
             deferred_yields: None,
             conditional_type_refinements: None,
             callable_values: None,
+            macro_effects: None,
         }]
     };
     let mut production =
-        brokk_bifrost_semantic::analyzer::semantic_model::producer::finish_authored_pack_production(
+        brokk_bifrost_semantic_model::analyzer::semantic_model::producer::finish_authored_pack_production(
             request,
             artifact_sha256,
             "bifrost-rustdoc-json",
@@ -6947,12 +7268,12 @@ fn collection_flow_facts(
     })?;
     let keyed_shape = CsmiCollectionFlowShape::Keyed {
         key: Box::new(
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::collection_value_shape(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::collection_value_shape(
                 "type-parameter.K",
             ),
         ),
         value: Box::new(
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::collection_value_shape(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::collection_value_shape(
                 "type-parameter.V",
             ),
         ),
@@ -7021,7 +7342,7 @@ fn hashmap_insert_flow(
 ) -> CsmiCollectionFlowPayload {
     let key_position = 0;
     let mut value_projection =
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::entry_parameter_projection(
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::entry_parameter_projection(
             key_position,
         );
     value_projection.steps.push(CsmiProjectionStep {
@@ -7039,13 +7360,13 @@ fn hashmap_insert_flow(
             },
             CsmiCollectionFlowRoot {
                 root: CsmiCollectionFlowBoundaryRoot::Input(input_parameter(0)),
-                shape: brokk_bifrost_semantic::analyzer::semantic_model::csmi::collection_value_shape(
+                shape: brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::collection_value_shape(
                     "type-parameter.K",
                 ),
             },
             CsmiCollectionFlowRoot {
                 root: CsmiCollectionFlowBoundaryRoot::Input(input_parameter(1)),
-                shape: brokk_bifrost_semantic::analyzer::semantic_model::csmi::collection_value_shape(
+                shape: brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::collection_value_shape(
                     "type-parameter.V",
                 ),
             },
@@ -7063,7 +7384,7 @@ fn hashmap_insert_flow(
                 destination: CsmiOutputLocation {
                     root: output_receiver_root(),
                     projection: Some(
-                        brokk_bifrost_semantic::analyzer::semantic_model::csmi::entry_parameter_projection(
+                        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::entry_parameter_projection(
                             key_position,
                         ),
                     ),
@@ -7081,6 +7402,7 @@ fn hashmap_insert_flow(
             },
         ],
         invocations: Vec::new(),
+        sequence_effect: None,
     }
 }
 
@@ -7173,7 +7495,7 @@ pub(super) mod tests {
 
     use crate::analyzer::semantic_model::compile_pack;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_source_set;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_source_set;
 
     #[test]
     fn facade_fixture_documents_decode_as_rustdoc_format_61() {
@@ -7699,9 +8021,9 @@ pub(super) mod tests {
             serde_json::from_slice(&compiled.manifest_bytes).unwrap();
         old_manifest["schema_version"] = serde_json::json!(28);
         assert!(
-            brokk_bifrost_semantic::analyzer::semantic_model::artifact::decode_manifest(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::decode_manifest(
                 &serde_json::to_vec(&old_manifest).unwrap(),
-                &brokk_bifrost_semantic::analyzer::semantic_model::artifact::DecodeLimits::default(
+                &brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::DecodeLimits::default(
                 ),
             )
             .is_err()
@@ -8780,7 +9102,7 @@ pub(super) mod tests {
     )]
     fn sysroot_archive_unselected_bytes_count_against_the_limit() {
         use super::super::rustdoc_sysroot::VerifiedSysrootDocuments;
-        use brokk_bifrost_semantic::analyzer::semantic_model::model::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
             RustSysrootProvenance, RustToolchainChannel, RustToolchainIdentity, RustdocComponent,
         };
         // The selected documents total under 30 KiB and the archive is under
@@ -8834,7 +9156,7 @@ pub(super) mod tests {
     )]
     fn stability_links_require_selected_sysroot_correspondence() {
         use super::super::rustdoc_sysroot::VerifiedSysrootDocuments;
-        use brokk_bifrost_semantic::analyzer::semantic_model::model::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
             RustSysrootProvenance, RustToolchainChannel, RustToolchainIdentity, RustdocComponent,
         };
         use std::io::Write;
@@ -9106,7 +9428,7 @@ pub(super) mod tests {
     )]
     fn verified_sysroot_correspondence_boundary() {
         use super::super::rustdoc_sysroot::VerifiedSysrootDocuments;
-        use brokk_bifrost_semantic::analyzer::semantic_model::model::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
             RustSysrootProvenance, RustToolchainChannel, RustToolchainIdentity, RustdocComponent,
         };
         use std::io::Read;
@@ -9198,7 +9520,7 @@ pub(super) mod tests {
             request.activation[0].package = None;
             if scenario == "toolchain_mismatch" {
                 request.compatibility.toolchains.push(
-                    brokk_bifrost_semantic::analyzer::semantic_model::model::VersionConstraint {
+                    brokk_bifrost_semantic_model::analyzer::semantic_model::model::VersionConstraint {
                         name: "rust".into(),
                         requirement: "=2.0.0".into(),
                     },
@@ -9230,6 +9552,123 @@ pub(super) mod tests {
                 "{scenario}: {:#?}",
                 production.diagnostics
             );
+            if scenario == "verified" {
+                let owner = types.iter().find(|t| t.name == "alloc.boxed.Box").unwrap();
+                let implementation = owner.implemented_traits.iter().find(|fact|
+                    matches!(&fact.trait_type, TypeRef::Declared { id, .. } if id == &traverse.id)).unwrap();
+                assert!(
+                    implementation
+                        .associated_types
+                        .iter()
+                        .any(|binding| binding.name == "Target"
+                            && binding.r#type == TypeRef::named("u8"))
+                );
+                let bounds_owner = types
+                    .iter()
+                    .find(|t| t.name == "alloc.bounds.Bounds")
+                    .unwrap();
+                let entries = bounds_owner
+                    .declaration_type_parameter_bounds
+                    .as_ref()
+                    .unwrap();
+                let parameter = |name: &str| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.parameter == name)
+                        .unwrap()
+                };
+                let sized = types
+                    .iter()
+                    .find(|t| t.name == "core.marker.Sized")
+                    .unwrap();
+                let allocator = types
+                    .iter()
+                    .find(|t| t.name == "core.alloc.Allocator")
+                    .unwrap();
+                assert!(parameter("I").bounds.as_ref().unwrap().iter().any(|bound|
+                    bound.maybe && matches!(&bound.bound.trait_type, TypeRef::Declared { id, .. } if id == &sized.id)));
+                assert!(parameter("A").bounds.as_ref().unwrap().iter().any(|bound|
+                    !bound.maybe && matches!(&bound.bound.trait_type, TypeRef::Declared { id, .. } if id == &allocator.id)));
+                assert!(parameter("B").bounds.is_none());
+                assert!(parameter("C").bounds.is_none());
+                for name in ["D", "E", "F", "G", "H"] {
+                    assert!(parameter(name).bounds.is_none(), "{name}");
+                }
+                let example = types.iter().find(|t| t.name == "core.Example").unwrap();
+                let entries = example.declaration_type_parameter_bounds.as_ref().unwrap();
+                assert!(
+                    entries
+                        .iter()
+                        .find(|entry| entry.parameter == "T")
+                        .unwrap()
+                        .bounds
+                        .is_none()
+                );
+                assert_eq!(
+                    entries
+                        .iter()
+                        .find(|entry| entry.parameter == "U")
+                        .unwrap()
+                        .bounds
+                        .as_ref()
+                        .unwrap()
+                        .len(),
+                    0
+                );
+                let vec = types.iter().find(|t| t.name == "alloc.vec.Vec").unwrap();
+                let vec_bounds = vec.declaration_type_parameter_bounds.as_ref().unwrap();
+                let a = vec_bounds
+                    .iter()
+                    .find(|entry| entry.parameter == "A")
+                    .unwrap();
+                assert!(a.bounds.as_ref().unwrap().iter().any(|bound|
+                    !bound.maybe && matches!(&bound.bound.trait_type, TypeRef::Declared { id, .. } if id == &allocator.id)));
+                let t = vec_bounds
+                    .iter()
+                    .find(|entry| entry.parameter == "T")
+                    .unwrap();
+                assert!(t.bounds.as_ref().unwrap().iter().all(|bound| !bound.maybe));
+                let mut older_type = serde_json::to_value(owner).unwrap();
+                older_type
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("declaration_type_parameter_bounds");
+                let older_type: TypeFact = serde_json::from_value(older_type).unwrap();
+                assert!(older_type.declaration_type_parameter_bounds.is_none());
+                let mut invalid = pack.clone();
+                for shard in &mut invalid.shards {
+                    if let AuthoredPayload::DeclarationFacts { types, .. } = &mut shard.payload
+                        && let Some(owner) =
+                            types.iter_mut().find(|ty| ty.name == "alloc.bounds.Bounds")
+                    {
+                        owner.type_parameter_kinds[0] = brokk_bifrost_semantic_model::analyzer::semantic_model::GenericParameterKind::Const;
+                    }
+                }
+                assert!(
+                    compile_pack(&invalid, &CompilerOptions::default())
+                        .unwrap_err()
+                        .iter()
+                        .any(|diagnostic| diagnostic.code == "declaration.bounds_parameter_kind")
+                );
+                let mut old = pack.clone();
+                old.schema_version = 48;
+                assert!(
+                    compile_pack(&old, &CompilerOptions::default())
+                        .unwrap_err()
+                        .iter()
+                        .any(|diagnostic| diagnostic.code == "declaration.bounds_schema_version")
+                );
+                for shard in &mut old.shards {
+                    if let AuthoredPayload::DeclarationFacts { types, .. } = &mut shard.payload {
+                        for ty in types {
+                            ty.declaration_type_parameter_bounds = None;
+                        }
+                    }
+                }
+                let old = compile_pack(&old, &CompilerOptions::default()).unwrap();
+                let old = serde_json::to_value(&old.manifest).unwrap();
+                assert_eq!(old["schema_version"], 48);
+            }
             let compiled = compile_pack(&pack, &CompilerOptions::default()).unwrap();
             assert_eq!(
                 compiled.manifest.schema_version,
@@ -9250,17 +9689,17 @@ pub(super) mod tests {
                 .provenance
                 .toolchain
                 .channel = RustToolchainChannel::Nightly;
-            assert!(brokk_bifrost_semantic::analyzer::semantic_model::artifact::decode_manifest(
+            assert!(brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::decode_manifest(
                 &serde_json::to_vec(&inconsistent_manifest).unwrap(),
-                &brokk_bifrost_semantic::analyzer::semantic_model::artifact::DecodeLimits::default()).is_err());
+                &brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::DecodeLimits::default()).is_err());
             let mut curated = pack.clone();
             curated.producer.name = "curated".into();
             assert!(compile_pack(&curated, &CompilerOptions::default()).is_err());
             let mut forged_manifest = compiled.manifest.clone();
             forged_manifest.producer.name = "curated".into();
-            assert!(brokk_bifrost_semantic::analyzer::semantic_model::artifact::decode_manifest(
+            assert!(brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::decode_manifest(
                 &serde_json::to_vec(&forged_manifest).unwrap(),
-                &brokk_bifrost_semantic::analyzer::semantic_model::artifact::DecodeLimits::default()).is_err());
+                &brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::DecodeLimits::default()).is_err());
             assert_eq!(
                 compiled
                     .manifest
@@ -9353,10 +9792,10 @@ pub(super) mod tests {
         "#6704: qualified projection return types became wildcards"
     )]
     fn rustdoc_source_set_contract_survives_pack_roundtrip() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::artifact::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::{
             DecodeLimits, decode_shard,
         };
-        use brokk_bifrost_semantic::analyzer::semantic_model::compiler::lowest_schema_version;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::lowest_schema_version;
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rustdoc-contract");
         let paths = ["core.json", "alloc.json", "std.json"].map(std::path::PathBuf::from);
         let limits = ArtifactProducerLimits::default();
@@ -9419,9 +9858,10 @@ pub(super) mod tests {
             relabelled.schema_version = schema_version;
             // Legacy-schema comparison deliberately excludes the new certificate.
             for shard in &mut relabelled.shards {
-                if let brokk_bifrost_semantic::analyzer::semantic_model::AuthoredPayload::DeclarationFacts { types, members, .. } = &mut shard.payload {
+                if let brokk_bifrost_semantic_model::analyzer::semantic_model::AuthoredPayload::DeclarationFacts { types, members, .. } = &mut shard.payload {
                     for ty in types {
                         ty.rust_stability = None;
+                        ty.declaration_type_parameter_bounds = None;
                         // Old schema fixtures predate structural kind evidence.
                         ty.type_parameter_kinds.clear();
                         for implementation in &mut ty.implemented_traits { implementation.rust_stability = None; }
@@ -9441,7 +9881,7 @@ pub(super) mod tests {
                     .contains("rust_external_reexports")
             );
             let manifest =
-                brokk_bifrost_semantic::analyzer::semantic_model::artifact::decode_manifest(
+                brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::decode_manifest(
                     &compiled.manifest_bytes,
                     &DecodeLimits::default(),
                 )
@@ -9450,7 +9890,7 @@ pub(super) mod tests {
                 .shards
                 .iter()
                 .map(|shard| {
-                    let decoded = brokk_bifrost_semantic::analyzer::semantic_model::artifact::decode_shard_for_manifest(
+                    let decoded = brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::decode_shard_for_manifest(
                         &manifest,
                         &shard.descriptor,
                         &shard.bytes,
@@ -9477,7 +9917,7 @@ pub(super) mod tests {
                 &DecodeLimits::default(),
             )
             .unwrap();
-            let brokk_bifrost_semantic::analyzer::semantic_model::artifact::CompiledPayload::DeclarationFacts { types: shard_types, members: shard_members, .. } = shard.payload else { panic!("declarations") };
+            let brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::CompiledPayload::DeclarationFacts { types: shard_types, members: shard_members, .. } = shard.payload else { panic!("declarations") };
             types.extend(shard_types);
             members.extend(shard_members);
         }
@@ -9523,8 +9963,8 @@ pub(super) mod tests {
         assert_eq!(
             widget.type_parameter_kinds,
             [
-                brokk_bifrost_semantic::analyzer::semantic_model::GenericParameterKind::Type,
-                brokk_bifrost_semantic::analyzer::semantic_model::GenericParameterKind::Const,
+                brokk_bifrost_semantic_model::analyzer::semantic_model::GenericParameterKind::Type,
+                brokk_bifrost_semantic_model::analyzer::semantic_model::GenericParameterKind::Const,
             ]
         );
         assert_eq!(
@@ -9585,7 +10025,7 @@ pub(super) mod tests {
             matches!(&blanket_rule.self_pattern, RustSelfPattern::Parameter { name } if name == "T")
         );
         assert_eq!(blanket_rule.bounds.len(), 2);
-        use brokk_bifrost_semantic::analyzer::semantic_model::provably_does_not_implement;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::provably_does_not_implement;
         // Explicit negative evidence rules out the rival, independently of coverage.
         let mut open_widget = widget.clone();
         std::sync::Arc::make_mut(&mut open_widget).implemented_traits_complete = false;
@@ -10090,6 +10530,272 @@ pub(super) mod tests {
             .pack
             .expect("non-std rustdoc produces declarations");
         assert!(pack.shards[0].collection_flows.is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17789: producer dropped concrete synthetic Send/Sync/Unpin impls, leaving auto-trait bounds unprovable"
+    )]
+    fn concrete_auto_trait_impls_require_proven_unconditional_contracts() {
+        for (negative, generic, unresolved, lifetime_self) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            let mut doc = document(false);
+            if let ItemEnum::Trait(trait_) = &mut doc.index.get_mut(&Id(2)).unwrap().inner {
+                trait_.is_auto = true;
+            }
+            if let ItemEnum::Impl(implementation) = &mut doc.index.get_mut(&Id(7)).unwrap().inner {
+                implementation.is_synthetic = true;
+                implementation.is_negative = negative;
+                if generic {
+                    implementation.generics.params.push(GenericParamDef {
+                        name: "'a".into(),
+                        kind: GenericParamDefKind::Lifetime { outlives: vec![] },
+                    });
+                }
+                if unresolved {
+                    implementation.trait_.as_mut().unwrap().id = Id(999);
+                }
+                if lifetime_self {
+                    // `impl Auto for Widget<'static>` restricts a lifetime that
+                    // the contract self pattern cannot represent.
+                    let Type::ResolvedPath(self_path) = &mut implementation.for_ else {
+                        unreachable!()
+                    };
+                    self_path.args = Some(Box::new(GenericArgs::AngleBracketed {
+                        args: vec![GenericArg::Lifetime("'static".into())],
+                        constraints: vec![],
+                    }));
+                }
+            }
+            if unresolved {
+                doc.paths.insert(
+                    Id(999),
+                    ItemSummary {
+                        crate_id: 1,
+                        path: vec!["other".into(), "Auto".into()],
+                        kind: ItemKind::Trait,
+                    },
+                );
+            }
+            let file = tempfile::NamedTempFile::new().unwrap();
+            fs::write(file.path(), serde_json::to_vec(&doc).unwrap()).unwrap();
+            let production = RustdocJsonPackProducer.produce(
+                &request(file.path().to_path_buf()),
+                &ArtifactProducerLimits::default(),
+                None,
+            );
+            let pack = production.pack.unwrap();
+            let types = match &pack.shards[0].payload {
+                AuthoredPayload::DeclarationFacts { types, .. } => types,
+                _ => panic!("declarations"),
+            };
+            let owner = types.iter().find(|ty| ty.name == "widget.Widget").unwrap();
+            let retained = !generic && !unresolved && !lifetime_self;
+            assert_eq!(owner.implemented_traits.len(), usize::from(retained));
+            if retained {
+                assert_eq!(owner.implemented_traits[0].is_negative, negative);
+                assert!(matches!(
+                    owner.implemented_traits[0].trait_type,
+                    TypeRef::Declared { .. }
+                ));
+            }
+            assert!(
+                !types
+                    .iter()
+                    .find(|ty| ty.name == "widget.Display")
+                    .unwrap()
+                    .generic_trait_impls_complete
+            );
+        }
+    }
+
+    #[test]
+    fn declaration_trait_alias_bound_is_unknown_and_pack_compiles() {
+        let mut doc = document(false);
+        let ItemEnum::Module(root) = &mut doc.index.get_mut(&Id(0)).unwrap().inner else {
+            unreachable!()
+        };
+        root.items
+            .extend([Id(100), Id(101), Id(102), Id(103), Id(104)]);
+        let bound = |id, name| GenericBound::TraitBound {
+            trait_: path(id, name),
+            generic_params: Vec::new(),
+            modifier: TraitBoundModifier::None,
+        };
+        doc.index.insert(
+            Id(100),
+            item(
+                100,
+                Some("Alias"),
+                RustVisibility::Public,
+                ItemEnum::TraitAlias(rustdoc_types::TraitAlias {
+                    generics: generics(),
+                    params: vec![bound(2, "widget::Display")],
+                }),
+            ),
+        );
+        let parameter = |name: &str, bounds| GenericParamDef {
+            name: name.into(),
+            kind: GenericParamDefKind::Type {
+                bounds,
+                default: None,
+                is_synthetic: false,
+            },
+        };
+        doc.index.insert(
+            Id(101),
+            item(
+                101,
+                Some("Wrapper"),
+                RustVisibility::Public,
+                ItemEnum::Struct(Struct {
+                    kind: StructKind::Unit,
+                    generics: Generics {
+                        params: vec![
+                            parameter("T", vec![bound(100, "widget::Alias")]),
+                            parameter("U", vec![bound(2, "widget::Display")]),
+                        ],
+                        where_predicates: Vec::new(),
+                    },
+                    impls: Vec::new(),
+                }),
+            ),
+        );
+        doc.index.insert(
+            Id(103),
+            item(
+                103,
+                Some("Vec"),
+                RustVisibility::Public,
+                ItemEnum::Struct(Struct {
+                    kind: StructKind::Unit,
+                    generics: Generics {
+                        params: vec![parameter("T", Vec::new())],
+                        where_predicates: Vec::new(),
+                    },
+                    impls: Vec::new(),
+                }),
+            ),
+        );
+        doc.index.insert(
+            Id(104),
+            item(
+                104,
+                Some("Clone"),
+                RustVisibility::Public,
+                ItemEnum::Trait(Trait {
+                    is_auto: false,
+                    is_unsafe: false,
+                    is_dyn_compatible: true,
+                    items: Vec::new(),
+                    generics: generics(),
+                    bounds: Vec::new(),
+                    implementations: Vec::new(),
+                }),
+            ),
+        );
+        let mut vec_path = path(103, "widget::Vec");
+        vec_path.args = Some(Box::new(GenericArgs::AngleBracketed {
+            args: vec![GenericArg::Type(Type::Generic("T".into()))],
+            constraints: Vec::new(),
+        }));
+        doc.index.insert(
+            Id(102),
+            item(
+                102,
+                Some("OrdinaryAlias"),
+                RustVisibility::Public,
+                ItemEnum::TypeAlias(rustdoc_types::TypeAlias {
+                    type_: Type::ResolvedPath(vec_path),
+                    generics: Generics {
+                        params: vec![parameter("T", vec![bound(104, "widget::Clone")])],
+                        where_predicates: Vec::new(),
+                    },
+                }),
+            ),
+        );
+        for (id, name, kind) in [
+            (100, "Alias", ItemKind::TraitAlias),
+            (101, "Wrapper", ItemKind::Struct),
+            (102, "OrdinaryAlias", ItemKind::TypeAlias),
+            (103, "Vec", ItemKind::Struct),
+            (104, "Clone", ItemKind::Trait),
+        ] {
+            doc.paths.insert(
+                Id(id),
+                ItemSummary {
+                    crate_id: 0,
+                    path: vec!["widget".into(), name.into()],
+                    kind,
+                },
+            );
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), serde_json::to_vec(&doc).unwrap()).unwrap();
+        let production = RustdocJsonPackProducer.produce(
+            &request(file.path().to_path_buf()),
+            &ArtifactProducerLimits::default(),
+            None,
+        );
+        let pack = production
+            .pack
+            .unwrap_or_else(|| panic!("{:?}", production.diagnostics));
+        let AuthoredPayload::DeclarationFacts { types, .. } = &pack.shards[0].payload else {
+            panic!("declarations")
+        };
+        let wrapper = types.iter().find(|ty| ty.name == "widget.Wrapper").unwrap();
+        let entries = wrapper.declaration_type_parameter_bounds.as_ref().unwrap();
+        assert!(
+            entries
+                .iter()
+                .find(|entry| entry.parameter == "T")
+                .unwrap()
+                .bounds
+                .is_none()
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.parameter == "U")
+                .unwrap()
+                .bounds
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            types
+                .iter()
+                .find(|ty| ty.name == "widget.Alias")
+                .unwrap()
+                .type_kind,
+            TypeKind::TypeAlias
+        );
+        let alias = types
+            .iter()
+            .find(|ty| ty.name == "widget.OrdinaryAlias")
+            .unwrap();
+        assert_eq!(alias.type_kind, TypeKind::TypeAlias);
+        assert!(
+            alias.alias_target.is_some(),
+            "alias target must be retained"
+        );
+        let entries = alias.declaration_type_parameter_bounds.as_ref().unwrap();
+        assert!(
+            entries
+                .iter()
+                .find(|entry| entry.parameter == "T")
+                .unwrap()
+                .bounds
+                .is_none()
+        );
+        compile_pack(&pack, &CompilerOptions::default()).expect("aliases leave a valid pack");
     }
 
     fn document(blanket_impl: bool) -> RustdocCrate {
@@ -11058,7 +11764,7 @@ pub(super) mod tests {
 
     #[test]
     fn primitive_generic_parameter_kinds_preserve_array_const_position() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::GenericParameterKind;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::GenericParameterKind;
         let document = document(false);
         let mut item = document.index.values().next().unwrap().clone();
         for (name, expected) in [
@@ -11085,7 +11791,7 @@ pub(super) mod tests {
 
     #[test]
     fn generic_parameter_kinds_do_not_infer_const_from_a_default_or_name() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::GenericParameterKind;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::GenericParameterKind;
         let document = document(false);
         let item = document
             .index
@@ -11275,7 +11981,7 @@ pub(super) mod tests {
     )]
     fn scoped_fence_producer_version_misses_old_generated_pack() {
         use brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog;
-        use brokk_bifrost_semantic::analyzer::semantic_model::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::{
             CatalogOptions, GeneratedProductionKey,
         };
         // Both the global-fence predecessor and the owner-wide predecessor
@@ -11305,11 +12011,11 @@ pub(super) mod tests {
                 old_pack.schema_version,
             )
             .unwrap();
-            let slots=vec![brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(
-                brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Declarations,
-                brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::RustdocJson,&input)];
-            old_pack.extraction=Some(brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtraction::from_verified_slots(
-                brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::RustdocJson,&slots));
+            let slots=vec![brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(
+                brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Declarations,
+                brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::RustdocJson,&input)];
+            old_pack.extraction=Some(<brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_verified_slots(
+                brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::RustdocJson,&slots));
             for shard in &mut old_pack.shards {
                 for selector in &mut shard.activation {
                     selector.artifact_sha256 = None;
@@ -11317,7 +12023,7 @@ pub(super) mod tests {
                 }
             }
             let compiled =
-                brokk_bifrost_semantic::analyzer::semantic_model::compiler::compile_generated_pack(
+                brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::compile_generated_pack(
                     &old_pack,
                     &CompilerOptions::default(),
                 )
@@ -11939,7 +12645,7 @@ pub(super) mod tests {
         "#12073: a known trait implemented for an unknown self type let another owner be proven not to implement it"
     )]
     fn unknown_self_keeps_known_trait_inventories_open() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::provably_does_not_implement;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::provably_does_not_implement;
         for unknown in [false, true] {
             let mut doc = document(false);
             let mut other = doc.index[&Id(1)].clone();
@@ -12097,7 +12803,7 @@ pub(super) mod tests {
         "#12073: unresolved rustdoc IDs bound retained names and primitives"
     )]
     fn missing_rustdoc_identity_stays_unknown_across_pack_boundary() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::artifact::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::{
             DecodeLimits, decode_shard,
         };
         let pack = missing_identity_pack();
@@ -12105,7 +12811,7 @@ pub(super) mod tests {
         let shard = &compiled.shards[0];
         let decoded =
             decode_shard(&shard.descriptor, &shard.bytes, &DecodeLimits::default()).unwrap();
-        let brokk_bifrost_semantic::analyzer::semantic_model::artifact::CompiledPayload::DeclarationFacts { types, members, .. } = decoded.payload else {
+        let brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::CompiledPayload::DeclarationFacts { types, members, .. } = decoded.payload else {
             panic!("expected declaration facts")
         };
         assert!(types.iter().any(|ty| ty.name == "widget.Widget"));
@@ -13200,6 +13906,53 @@ pub(super) mod tests {
         if let ItemEnum::Module(m) = &mut alloc_doc.index.get_mut(&Id(0)).unwrap().inner {
             m.items.push(Id(181));
         }
+        // Like std::fs::File implementing a trait declared in core, this
+        // concrete owner and its trait live in different rustdoc documents.
+        alloc_doc.index.insert(
+            Id(184),
+            item(
+                184,
+                Some("FileLike"),
+                RustVisibility::Public,
+                ItemEnum::Struct(Struct {
+                    kind: StructKind::Unit,
+                    generics: generics(),
+                    impls: vec![Id(185)],
+                }),
+            ),
+        );
+        alloc_doc.paths.insert(
+            Id(184),
+            ItemSummary {
+                crate_id: 0,
+                path: vec!["alloc".into(), "FileLike".into()],
+                kind: ItemKind::Struct,
+            },
+        );
+        alloc_doc.index.insert(
+            Id(185),
+            item(
+                185,
+                None,
+                RustVisibility::Default,
+                ItemEnum::Impl(Impl {
+                    is_unsafe: false,
+                    generics: generics(),
+                    provided_trait_methods: Vec::new(),
+                    trait_: Some(path(900, "CloneLike")),
+                    for_: Type::ResolvedPath(path(184, "FileLike")),
+                    items: Vec::new(),
+                    is_negative: false,
+                    // Synthetic, like rustdoc's `impl Unpin for File`: retention
+                    // must accept a trait ID proven only across documents.
+                    is_synthetic: true,
+                    blanket_impl: None,
+                }),
+            ),
+        );
+        if let ItemEnum::Module(m) = &mut alloc_doc.index.get_mut(&Id(0)).unwrap().inner {
+            m.items.push(Id(184));
+        }
         let alloc_bytes = serde_json::to_vec(&alloc_doc).unwrap();
         let mut cross_links = SourceSetLinks::default();
         cross_links.proven_sysroot_ids.insert(
@@ -13244,11 +13997,19 @@ pub(super) mod tests {
         let joined_pack = joined.pack.expect("joined cross-crate pack");
         let AuthoredPayload::DeclarationFacts {
             members: joined_members,
+            types: joined_types,
             ..
         } = &joined_pack.shards[0].payload
         else {
             unreachable!()
         };
+        let file = joined_types
+            .iter()
+            .find(|ty| ty.name == "alloc.FileLike")
+            .expect("concrete cross-document owner");
+        assert!(file.implemented_traits.iter().any(
+            |fact| matches!(&fact.trait_type, TypeRef::Declared { id, .. } if id == &core_trait_id)
+        ));
         let dup = joined_members
             .iter()
             .find(|m| m.name == "dup")
@@ -13278,7 +14039,7 @@ pub(super) mod tests {
                     arguments: vec![TypeRef::ByRef {
                         element: Box::new(TypeRef::named("core.primitive.u8")),
                         reference_kind:
-                            brokk_bifrost_semantic::analyzer::semantic_model::TypeRefReferenceKind::Lvalue,
+                            brokk_bifrost_semantic_model::analyzer::semantic_model::TypeRefReferenceKind::Lvalue,
                     }],
                     nullable: false,
                 },

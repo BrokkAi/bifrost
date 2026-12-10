@@ -6,8 +6,7 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use crate::analyzer::semantic::{
-    DurableValueIdentity, IcfgProvider, ProcedureHandle, ReturnTransferKind, SemanticBudget,
-    SemanticLocator,
+    IcfgProvider, ProcedureHandle, ReturnTransferKind, SemanticBudget, SemanticLocator,
 };
 use crate::dataflow::{
     DataflowRequest, FactId, MemberReadReceipt, PathQuality, PathQualityFrontier,
@@ -24,22 +23,24 @@ use crate::dataflow::{
 
 use super::client::solve_typestate_with_reusable_provider_with_receipts;
 use super::{
-    CompiledProtocol, ProtocolEventKey, ProtocolExpectationKey, ProtocolStateKey,
-    TypestateBindingPlan, TypestateBindingSummaryHash, TypestateContextKey, TypestateFact,
-    TypestateObjectKey, TypestateObjectRole, TypestateProtocolHash, TypestateSolveError,
-    TypestateSubjectKey, TypestateSummaryResult, TypestateUncertainty, TypestateUncertaintySet,
+    CompiledProtocol, ProtocolStateKey, TypestateBindingPlan, TypestateBindingSummaryHash,
+    TypestateFact, TypestateProtocolHash, TypestateSubjectKey, TypestateSummaryResult,
 };
 
-pub const PROTOCOL_SUMMARY_SCHEMA_VERSION: u32 = 1;
-pub const MAX_PROTOCOL_SUMMARY_ROWS: usize = 65_536;
-pub const MAX_PROTOCOL_SUMMARY_EFFECTS: usize = 65_536;
-pub const DEFAULT_PROTOCOL_SUMMARY_REPOSITORY_ENTRIES: usize = 4_096;
-pub const DEFAULT_PROTOCOL_SUMMARY_REPOSITORY_BYTES: usize = 64 * 1024 * 1024;
+pub use brokk_bifrost_flow_api::typestate::summary::{
+    DEFAULT_PROTOCOL_SUMMARY_REPOSITORY_BYTES, DEFAULT_PROTOCOL_SUMMARY_REPOSITORY_ENTRIES,
+    MAX_PROTOCOL_SUMMARY_EFFECTS, MAX_PROTOCOL_SUMMARY_ROWS, PROTOCOL_SUMMARY_SCHEMA_VERSION,
+    ProtocolEventBindingKey, ProtocolFactKey, ProtocolReceiptVerdict, ProtocolSummaryCacheStatus,
+    ProtocolSummaryError, ProtocolSummaryPublicationError, ProtocolSummaryPublicationOutcome,
+    ProtocolSummaryRepositoryLimits, ProtocolSummarySolveError, ProtocolTerminalBindingKey,
+    ProtocolUncertaintyKey,
+};
+use brokk_bifrost_flow_api::typestate::summary::{
+    event_binding_key, protocol_fact_heap_bytes, terminal_binding_key,
+};
 
 fn receipt_is_admissible(receipt: &MemberReadReceipt) -> bool {
-    receipt.channels.unattributed_reads == 0
-        && receipt.channels.execution_dependences == 0
-        && !receipt.channels.reuse_refused
+    receipt.channels.is_bounded()
 }
 
 /// A key in a protocol receipt. The representation is private so that only
@@ -162,9 +163,7 @@ impl ProtocolMemberReceipt {
     }
 
     fn is_admissible(&self) -> bool {
-        self.channels.unattributed_reads == 0
-            && self.channels.execution_dependences == 0
-            && !self.channels.reuse_refused
+        self.channels.is_bounded()
     }
 }
 
@@ -440,198 +439,6 @@ impl<'summary> ProtocolSemanticSummarySet<'summary> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProtocolEventBindingKey {
-    event: ProtocolEventKey,
-    subject: TypestateSubjectKey,
-    site: SemanticLocator,
-    context: TypestateContextKey,
-    order: u32,
-    role: TypestateObjectRole,
-}
-
-impl ProtocolEventBindingKey {
-    pub const fn event(&self) -> &ProtocolEventKey {
-        &self.event
-    }
-
-    pub const fn subject(&self) -> &TypestateSubjectKey {
-        &self.subject
-    }
-
-    pub const fn site(&self) -> &SemanticLocator {
-        &self.site
-    }
-
-    pub const fn context(&self) -> &TypestateContextKey {
-        &self.context
-    }
-
-    pub const fn order(&self) -> u32 {
-        self.order
-    }
-
-    pub const fn role(&self) -> TypestateObjectRole {
-        self.role
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProtocolTerminalBindingKey {
-    expectation: ProtocolExpectationKey,
-    subject: TypestateSubjectKey,
-    site: SemanticLocator,
-    context: TypestateContextKey,
-    role: TypestateObjectRole,
-}
-
-impl ProtocolTerminalBindingKey {
-    pub const fn expectation(&self) -> &ProtocolExpectationKey {
-        &self.expectation
-    }
-
-    pub const fn subject(&self) -> &TypestateSubjectKey {
-        &self.subject
-    }
-
-    pub const fn site(&self) -> &SemanticLocator {
-        &self.site
-    }
-
-    pub const fn context(&self) -> &TypestateContextKey {
-        &self.context
-    }
-
-    pub const fn role(&self) -> TypestateObjectRole {
-        self.role
-    }
-}
-
-/// Canonical uncertainty identity independent of the live compact bit layout.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProtocolUncertaintyKey(Box<[TypestateUncertainty]>);
-
-impl ProtocolUncertaintyKey {
-    pub fn values(&self) -> &[TypestateUncertainty] {
-        &self.0
-    }
-
-    fn from_live(live: TypestateUncertaintySet) -> Self {
-        const ALL: [TypestateUncertainty; 7] = [
-            TypestateUncertainty::AmbiguousDispatch,
-            TypestateUncertainty::UnknownCall,
-            TypestateUncertainty::ExternalCall,
-            TypestateUncertainty::Escape,
-            TypestateUncertainty::IncompleteAnalysis,
-            TypestateUncertainty::UnmatchedEvent,
-            TypestateUncertainty::ConditionalAlias,
-        ];
-        Self(
-            ALL.into_iter()
-                .filter(|uncertainty| live.contains(*uncertainty))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        )
-    }
-
-    fn to_live(&self) -> TypestateUncertaintySet {
-        self.0
-            .iter()
-            .copied()
-            .fold(TypestateUncertaintySet::default(), |set, uncertainty| {
-                set.with(uncertainty)
-            })
-    }
-}
-
-/// Stable counterpart of every live typestate fact kind.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ProtocolFactKey {
-    Zero,
-    State {
-        subject: TypestateSubjectKey,
-        state: ProtocolStateKey,
-        uncertainty: ProtocolUncertaintyKey,
-        abstained: bool,
-    },
-    Violation {
-        event: ProtocolEventBindingKey,
-        from: ProtocolStateKey,
-        to: ProtocolStateKey,
-        uncertainty: ProtocolUncertaintyKey,
-        abstained: bool,
-    },
-    NonViolation {
-        event: ProtocolEventBindingKey,
-        uncertainty: ProtocolUncertaintyKey,
-        abstained: bool,
-    },
-    Terminal {
-        expectation: ProtocolTerminalBindingKey,
-        state: ProtocolStateKey,
-        uncertainty: ProtocolUncertaintyKey,
-        abstained: bool,
-    },
-}
-
-impl ProtocolFactKey {
-    pub fn from_live(
-        fact: TypestateFact,
-        protocol: &CompiledProtocol,
-        bindings: &TypestateBindingPlan,
-    ) -> Result<Self, ProtocolSummaryError> {
-        if let Some(plan) = fact.binding_plan_hash()
-            && plan != bindings.hash()
-        {
-            return Err(ProtocolSummaryError::FactBindingPlanMismatch);
-        }
-        let uncertainty = ProtocolUncertaintyKey::from_live(fact.uncertainty());
-        let abstained = fact.abstained();
-        if fact == TypestateFact::zero() {
-            return Ok(Self::Zero);
-        }
-        let subject_id = fact.subject().ok_or(ProtocolSummaryError::InvalidFact)?;
-        let subject = bindings
-            .subject(subject_id)
-            .ok_or(ProtocolSummaryError::UnknownSubject)?
-            .key()
-            .clone();
-        if let Some((_, state, _, _)) = fact.state_observation() {
-            return Ok(Self::State {
-                subject,
-                state: state_key(protocol, state)?,
-                uncertainty,
-                abstained,
-            });
-        }
-        if let Some(violation) = fact.violation() {
-            return Ok(Self::Violation {
-                event: event_binding_key(protocol, bindings, violation.event_binding())?,
-                from: state_key(protocol, violation.from())?,
-                to: state_key(protocol, violation.to())?,
-                uncertainty,
-                abstained,
-            });
-        }
-        if let Some(event_binding) = fact.non_violation_binding() {
-            return Ok(Self::NonViolation {
-                event: event_binding_key(protocol, bindings, event_binding)?,
-                uncertainty,
-                abstained,
-            });
-        }
-        if let Some((terminal_binding, state)) = fact.terminal_observation() {
-            return Ok(Self::Terminal {
-                expectation: terminal_binding_key(protocol, bindings, terminal_binding)?,
-                state: state_key(protocol, state)?,
-                uncertainty,
-                abstained,
-            });
-        }
-        Err(ProtocolSummaryError::InvalidFact)
-    }
-}
-
 struct ProtocolLiveRemap<'live> {
     bindings: &'live TypestateBindingPlan,
     states: HashMap<ProtocolStateKey, super::ProtocolStateId>,
@@ -781,24 +588,6 @@ impl<'live> ProtocolLiveRemap<'live> {
             .get(key)
             .copied()
             .ok_or(ProtocolSummaryError::UnknownTerminalBinding)
-    }
-}
-
-impl ProtocolFactKey {
-    pub(crate) fn retained_bytes(&self) -> usize {
-        size_of::<Self>().saturating_add(protocol_fact_heap_bytes(self))
-    }
-
-    fn is_observed_effect(&self) -> bool {
-        match self {
-            Self::Zero => false,
-            Self::State {
-                uncertainty,
-                abstained,
-                ..
-            } => !uncertainty.values().is_empty() || *abstained,
-            Self::Violation { .. } | Self::NonViolation { .. } | Self::Terminal { .. } => true,
-        }
     }
 }
 
@@ -1124,27 +913,6 @@ impl ProtocolSummaryApplication {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtocolSummaryPublicationOutcome {
-    Inserted,
-    AlreadyPresent,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProtocolSummaryRepositoryLimits {
-    pub max_entries: usize,
-    pub max_bytes: usize,
-}
-
-impl Default for ProtocolSummaryRepositoryLimits {
-    fn default() -> Self {
-        Self {
-            max_entries: DEFAULT_PROTOCOL_SUMMARY_REPOSITORY_ENTRIES,
-            max_bytes: DEFAULT_PROTOCOL_SUMMARY_REPOSITORY_BYTES,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ProtocolSummaryLookupKey {
     procedure: ProcedureSummaryKey,
@@ -1166,18 +934,11 @@ impl ProtocolSummaryLookupKey {
     }
 }
 
-/// A query-bound view; shared owners retain only CompleteProtocolSummaryStorage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtocolReceiptVerdict {
-    Current,
-    Stale,
-    Unverifiable,
-}
-
 pub trait ProtocolReceiptVerifier: fmt::Debug + Send + Sync {
     fn verify(&self, receipt: &ProtocolMemberReceipt) -> ProtocolReceiptVerdict;
 }
 
+/// A query-bound view; shared owners retain only CompleteProtocolSummaryStorage.
 #[derive(Debug, Clone)]
 pub struct CompleteProtocolSummaryRepository {
     storage: CompleteProtocolSummaryStorage,
@@ -1805,190 +1566,12 @@ impl ReusableSummaryProvider<TypestateFact> for ProtocolSummaryOracle<'_, '_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtocolSummaryPublicationError {
-    RecursiveSummaryRequiresBatch,
-    EmptyRecursiveBatch,
-    NonRecursiveSummaryInBatch,
-    IncompleteRecursiveBatch,
-    MismatchedRecursiveGroup,
-    DuplicateKey,
-    DuplicateProcedure,
-    MismatchedProtocolContract,
-    InvalidRecursiveManifest,
-    MismatchedRecursiveManifest,
-    ConflictingEntry,
-    OverlappingEntryManifest,
-    EntryLimitExceeded,
-    ByteLimitExceeded,
-}
-
-impl fmt::Display for ProtocolSummaryPublicationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::RecursiveSummaryRequiresBatch => {
-                "recursive protocol summaries require atomic SCC publication"
-            }
-            Self::EmptyRecursiveBatch => "recursive protocol summary batch is empty",
-            Self::NonRecursiveSummaryInBatch => {
-                "recursive protocol summary batch contains a non-recursive member"
-            }
-            Self::IncompleteRecursiveBatch => {
-                "recursive protocol summary batch does not contain every member"
-            }
-            Self::MismatchedRecursiveGroup => {
-                "recursive protocol summary batch mixes SCC identities"
-            }
-            Self::DuplicateKey => "protocol summary batch contains a duplicate key",
-            Self::DuplicateProcedure => {
-                "protocol summary batch contains more than one entry for a procedure"
-            }
-            Self::MismatchedProtocolContract => {
-                "recursive protocol summary batch mixes protocol or binding contracts"
-            }
-            Self::InvalidRecursiveManifest => "recursive protocol summary manifest is invalid",
-            Self::MismatchedRecursiveManifest => {
-                "recursive protocol summary batch does not match its exact semantic SCC manifest"
-            }
-            Self::ConflictingEntry => {
-                "protocol summary repository already contains a different value for this key"
-            }
-            Self::OverlappingEntryManifest => {
-                "protocol summary entry manifests overlap for one exact reusable contract"
-            }
-            Self::EntryLimitExceeded => "protocol summary repository entry limit exceeded",
-            Self::ByteLimitExceeded => "protocol summary repository byte limit exceeded",
-        })
-    }
-}
-
-impl std::error::Error for ProtocolSummaryPublicationError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProtocolSummaryError {
-    IncompleteSemanticSummary,
-    AmbiguousSemanticSummary,
-    KeyProtocolMismatch,
-    KeyBindingPlanMismatch,
-    ResultProtocolMismatch,
-    ResultBindingPlanMismatch,
-    IncompleteResult,
-    EntryFactCoverageMismatch,
-    ProcedureMismatch,
-    FactBindingPlanMismatch,
-    InvalidFact,
-    UnknownSubject,
-    UnknownState,
-    UnknownEventBinding,
-    UnknownTerminalBinding,
-    TooManyRows,
-    TooManyEffects,
-}
-
-impl fmt::Display for ProtocolSummaryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::IncompleteSemanticSummary => {
-                "protocol summaries require a complete validated semantic summary"
-            }
-            Self::AmbiguousSemanticSummary => {
-                "protocol reuse requires one exact semantic context per procedure"
-            }
-            Self::KeyProtocolMismatch => "protocol summary key was built for a different protocol",
-            Self::KeyBindingPlanMismatch => {
-                "protocol summary key was built for a different binding plan"
-            }
-            Self::ResultProtocolMismatch => "typestate result was produced by a different protocol",
-            Self::ResultBindingPlanMismatch => {
-                "typestate result was produced by a different binding plan"
-            }
-            Self::IncompleteResult => {
-                "incomplete typestate results cannot become reusable protocol summaries"
-            }
-            Self::EntryFactCoverageMismatch => {
-                "protocol summary does not cover this exact canonical entry-fact set"
-            }
-            Self::ProcedureMismatch => "protocol summary key does not identify the live procedure",
-            Self::FactBindingPlanMismatch => "typestate fact belongs to a different binding plan",
-            Self::InvalidFact => "typestate result contains an invalid fact reference",
-            Self::UnknownSubject => "protocol summary references an unknown subject",
-            Self::UnknownState => "protocol summary references an unknown state",
-            Self::UnknownEventBinding => "protocol summary references an unknown event binding",
-            Self::UnknownTerminalBinding => {
-                "protocol summary references an unknown terminal binding"
-            }
-            Self::TooManyRows => "protocol summary row limit exceeded",
-            Self::TooManyEffects => "protocol summary effect limit exceeded",
-        })
-    }
-}
-
-impl std::error::Error for ProtocolSummaryError {}
-
-#[derive(Debug)]
-pub enum ProtocolSummarySolveError {
-    Solve(TypestateSolveError),
-    Summary(ProtocolSummaryError),
-    Publication(ProtocolSummaryPublicationError),
-}
-
-impl fmt::Display for ProtocolSummarySolveError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Solve(error) => error.fmt(formatter),
-            Self::Summary(error) => error.fmt(formatter),
-            Self::Publication(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for ProtocolSummarySolveError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Solve(error) => Some(error),
-            Self::Summary(error) => Some(error),
-            Self::Publication(error) => Some(error),
-        }
-    }
-}
-
-impl From<TypestateSolveError> for ProtocolSummarySolveError {
-    fn from(error: TypestateSolveError) -> Self {
-        Self::Solve(error)
-    }
-}
-
-impl From<ProtocolSummaryError> for ProtocolSummarySolveError {
-    fn from(error: ProtocolSummaryError) -> Self {
-        Self::Summary(error)
-    }
-}
-
-impl From<ProtocolSummaryPublicationError> for ProtocolSummarySolveError {
-    fn from(error: ProtocolSummaryPublicationError) -> Self {
-        Self::Publication(error)
-    }
-}
-
 #[derive(Debug)]
 pub struct ProtocolSummarySolveResult {
     result: Box<TypestateSummaryResult>,
     application: Option<ProtocolSummaryApplication>,
     cache_status: ProtocolSummaryCacheStatus,
     published_summaries: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtocolSummaryCacheStatus {
-    Published,
-    AlreadyPresent,
-    Incomplete,
-    RecursiveBatchRequired,
-    CapacityExceeded,
-    Conflict,
-    ProjectionSkipped,
-    FragmentUnavailable,
-    ReceiptUnavailable,
 }
 
 impl ProtocolSummarySolveResult {
@@ -2555,9 +2138,11 @@ fn project_complete_protocol_summaries(
             };
             receipt.keys.extend(converted.keys);
             receipt.channels.unattributed_reads |= converted.channels.unattributed_reads;
-            receipt.channels.execution_dependences |= converted.channels.execution_dependences;
             receipt.channels.reuse_refused |= converted.channels.reuse_refused;
             receipt.channels.store_failed |= converted.channels.store_failed;
+            receipt
+                .channels
+                .join_execution_evidence(&converted.channels);
         }
         if !complete_receipt {
             receipt_refused = true;
@@ -2769,63 +2354,6 @@ fn canonicalize_effects(
     Ok(())
 }
 
-fn state_key(
-    protocol: &CompiledProtocol,
-    state: super::ProtocolStateId,
-) -> Result<ProtocolStateKey, ProtocolSummaryError> {
-    protocol
-        .state_key(state)
-        .cloned()
-        .ok_or(ProtocolSummaryError::UnknownState)
-}
-
-fn event_binding_key(
-    protocol: &CompiledProtocol,
-    bindings: &TypestateBindingPlan,
-    id: super::TypestateEventBindingId,
-) -> Result<ProtocolEventBindingKey, ProtocolSummaryError> {
-    let binding = bindings
-        .event_binding(id)
-        .ok_or(ProtocolSummaryError::UnknownEventBinding)?;
-    let event = protocol
-        .event(binding.event())
-        .ok_or(ProtocolSummaryError::UnknownEventBinding)?;
-    let subject = bindings
-        .subject(binding.subject())
-        .ok_or(ProtocolSummaryError::UnknownSubject)?;
-    Ok(ProtocolEventBindingKey {
-        event: event.key().clone(),
-        subject: subject.key().clone(),
-        site: binding.site().identity().clone(),
-        context: binding.site().context().key().clone(),
-        order: binding.order(),
-        role: binding.role(),
-    })
-}
-
-fn terminal_binding_key(
-    protocol: &CompiledProtocol,
-    bindings: &TypestateBindingPlan,
-    id: super::TypestateTerminalBindingId,
-) -> Result<ProtocolTerminalBindingKey, ProtocolSummaryError> {
-    let binding = bindings
-        .terminal_binding(id)
-        .ok_or(ProtocolSummaryError::UnknownTerminalBinding)?;
-    let expectation = protocol
-        .terminal_expectation(binding.expectation())
-        .ok_or(ProtocolSummaryError::UnknownTerminalBinding)?;
-    let subject = bindings
-        .subject(binding.subject())
-        .ok_or(ProtocolSummaryError::UnknownSubject)?;
-    Ok(ProtocolTerminalBindingKey {
-        expectation: expectation.key().clone(),
-        subject: subject.key().clone(),
-        site: binding.site().identity().clone(),
-        context: binding.site().context().key().clone(),
-        role: binding.role(),
-    })
-}
-
 fn protocol_repository_entry_bytes(summary: &ProtocolSummary) -> usize {
     summary
         .retained_bytes()
@@ -2902,153 +2430,40 @@ fn protocol_key_heap_bytes(key: &ProtocolSummaryKey) -> usize {
         }))
 }
 
-fn protocol_fact_heap_bytes(fact: &ProtocolFactKey) -> usize {
-    match fact {
-        ProtocolFactKey::Zero => 0,
-        ProtocolFactKey::State {
-            subject,
-            state,
-            uncertainty,
-            ..
-        } => subject_key_heap_bytes(subject)
-            .saturating_add(state.as_str().len())
-            .saturating_add(size_of_val(uncertainty.values())),
-        ProtocolFactKey::Violation {
-            event,
-            from,
-            to,
-            uncertainty,
-            ..
-        } => event_key_heap_bytes(event)
-            .saturating_add(from.as_str().len())
-            .saturating_add(to.as_str().len())
-            .saturating_add(size_of_val(uncertainty.values())),
-        ProtocolFactKey::NonViolation {
-            event, uncertainty, ..
-        } => event_key_heap_bytes(event).saturating_add(size_of_val(uncertainty.values())),
-        ProtocolFactKey::Terminal {
-            expectation,
-            state,
-            uncertainty,
-            ..
-        } => terminal_key_heap_bytes(expectation)
-            .saturating_add(state.as_str().len())
-            .saturating_add(size_of_val(uncertainty.values())),
-    }
-}
-
-fn event_key_heap_bytes(key: &ProtocolEventBindingKey) -> usize {
-    observation_key_heap_bytes(key.event.as_str(), &key.subject, &key.site, &key.context)
-}
-
-fn terminal_key_heap_bytes(key: &ProtocolTerminalBindingKey) -> usize {
-    observation_key_heap_bytes(
-        key.expectation.as_str(),
-        &key.subject,
-        &key.site,
-        &key.context,
-    )
-}
-
-fn observation_key_heap_bytes(
-    name: &str,
-    subject: &TypestateSubjectKey,
-    site: &SemanticLocator,
-    context: &TypestateContextKey,
-) -> usize {
-    name.len()
-        .saturating_add(subject_key_heap_bytes(subject))
-        .saturating_add(crate::value_flow::semantic_locator_heap_bytes(site))
-        .saturating_add(context_key_heap_bytes(context))
-}
-
-fn subject_key_heap_bytes(key: &TypestateSubjectKey) -> usize {
-    key.class()
-        .as_str()
-        .len()
-        .saturating_add(object_key_heap_bytes(key.object()))
-}
-
-fn object_key_heap_bytes(key: &TypestateObjectKey) -> usize {
-    match key {
-        TypestateObjectKey::FieldPath { base, member } => object_key_heap_bytes(base)
-            .saturating_add(size_of::<TypestateObjectKey>())
-            .saturating_add(crate::value_flow::semantic_locator_heap_bytes(member)),
-        TypestateObjectKey::CallSubstitution { context, base } => context_key_heap_bytes(context)
-            .saturating_add(size_of::<TypestateObjectKey>())
-            .saturating_add(object_key_heap_bytes(base)),
-        TypestateObjectKey::Value(locator)
-        | TypestateObjectKey::Allocation(locator)
-        | TypestateObjectKey::Static(locator)
-        | TypestateObjectKey::TypeSummary(locator)
-        | TypestateObjectKey::ModuleObject(locator)
-        | TypestateObjectKey::External(locator) => {
-            crate::value_flow::semantic_locator_heap_bytes(locator)
-        }
-        TypestateObjectKey::LexicalCell { locator, binding } => {
-            crate::value_flow::semantic_locator_heap_bytes(locator)
-                .saturating_add(durable_value_identity_heap_bytes(binding))
-        }
-        TypestateObjectKey::CallResult {
-            call,
-            result,
-            callee,
-            caller_context,
-            callee_context,
-        } => crate::value_flow::semantic_locator_heap_bytes(call)
-            .saturating_add(crate::value_flow::semantic_locator_heap_bytes(result))
-            .saturating_add(crate::value_flow::semantic_locator_heap_bytes(callee))
-            .saturating_add(context_key_heap_bytes(caller_context))
-            .saturating_add(context_key_heap_bytes(callee_context)),
-        TypestateObjectKey::ProcedurePort { procedure, .. }
-        | TypestateObjectKey::CaptureSlot { procedure, .. } => {
-            crate::value_flow::semantic_locator_heap_bytes(procedure)
-        }
-        TypestateObjectKey::RuntimeObject {
-            runtime_profile_digest,
-            realm,
-            exposure_id,
-            container_member,
-            state_boundary,
-            active_model_set_hash,
-            manifest_digest,
-            shard_id,
-            behavior_id,
-            activation_source,
-            ..
-        } => runtime_profile_digest
-            .len()
-            .saturating_add(realm.len())
-            .saturating_add(exposure_id.len())
-            .saturating_add(container_member.len())
-            .saturating_add(state_boundary.len())
-            .saturating_add(active_model_set_hash.len())
-            .saturating_add(manifest_digest.len())
-            .saturating_add(shard_id.len())
-            .saturating_add(behavior_id.len())
-            .saturating_add(activation_source.len())
-            .saturating_add(std::mem::size_of::<crate::analyzer::semantic::StableDigest>()),
-    }
-}
-
-fn durable_value_identity_heap_bytes(value: &DurableValueIdentity) -> usize {
-    crate::value_flow::semantic_locator_heap_bytes(&value.locator).saturating_add(value.role.len())
-}
-
-fn context_key_heap_bytes(key: &TypestateContextKey) -> usize {
-    size_of_val(key.calls()).saturating_add(
-        key.calls()
-            .iter()
-            .map(crate::value_flow::semantic_locator_heap_bytes)
-            .fold(0_usize, usize::saturating_add),
-    )
-}
-
 #[cfg(test)]
 mod attribution_tests {
     use super::*;
     use crate::analyzer::{ReadKey, capture_query_reads};
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#17818: verdict-only member receipts passed legacy admission gates")]
+    fn verdict_only_member_receipts_are_ineligible_for_publication() {
+        use crate::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let mut receipt = MemberReadReceipt::default();
+        assert!(receipt_is_admissible(&receipt));
+        assert!(
+            ProtocolMemberReceipt::from_member(&receipt, None)
+                .unwrap()
+                .is_admissible()
+        );
+        let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap);
+        receipt.channels.explicit_verdict = verdict;
+        assert!(!receipt_is_admissible(&receipt));
+        assert!(
+            !ProtocolMemberReceipt::from_member(&receipt, None)
+                .unwrap()
+                .is_admissible()
+        );
+        receipt.channels.explicit_verdict = ReuseVerdict::Content;
+        receipt.channels.verdict_causes = verdict.cause_bit();
+        assert!(!receipt_is_admissible(&receipt));
+        assert!(
+            !ProtocolMemberReceipt::from_member(&receipt, None)
+                .unwrap()
+                .is_admissible()
+        );
+    }
 
     #[test]
     fn unattributed_member_receipts_are_ineligible_for_publication() {
@@ -3439,6 +2854,17 @@ mod attribution_tests {
         });
     }
 
+    #[cfg(test)]
+    fn retained_result_receipt_bytes(
+        repository: &crate::typestate::ProductionTypestateSummaryRepository,
+    ) -> usize {
+        repository
+            .as_any()
+            .downcast_ref::<crate::typestate::production::ProductionTypestateSummaryRepository>()
+            .expect("FlowEngine handle must come from FlowEngineImpl")
+            .retained_result_receipt_bytes()
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#2445: over-budget exact-result receipts must refuse every later capture"
@@ -3453,7 +2879,7 @@ mod attribution_tests {
             assert_eq!(solve(), MissPublished);
             assert_eq!(repository.retained_result_count(), 1);
             full_bytes = repository.retained_result_bytes();
-            assert!(repository.retained_result_receipt_bytes() > 0);
+            assert!(retained_result_receipt_bytes(repository) > 0);
         });
         let limits = TypestateSummaryRepositoryLimits {
             max_result_bytes: full_bytes - 1,
@@ -3463,7 +2889,7 @@ mod attribution_tests {
             assert_eq!(solve(), MissPublished);
             assert_eq!(repository.retained_result_count(), 1);
             assert!(repository.retained_result_bytes() < full_bytes - 1);
-            assert_eq!(repository.retained_result_receipt_bytes(), 0);
+            assert_eq!(retained_result_receipt_bytes(repository), 0);
             for _ in 0..2 {
                 let (_, hit) = capture_query_reads(workspace.analyzer(), || {
                     assert_eq!(solve(), Hit);
@@ -3475,7 +2901,7 @@ mod attribution_tests {
                 );
                 assert!(!hit.is_bounded());
                 assert_eq!(
-                    repository.retained_result_receipt_bytes(),
+                    retained_result_receipt_bytes(repository),
                     0,
                     "an oversized receipt retains no keys"
                 );
@@ -3595,7 +3021,9 @@ mod attribution_tests {
         .unwrap();
         // The standalone repository test supplies complete synthetic summaries.
         // Production projection itself must refuse reusable completeness.
-        assert!(summaries.protocol_summaries().is_err());
+        assert!(
+            ProtocolSemanticSummarySet::try_new(summaries.summaries().iter().collect()).is_err()
+        );
         let complete = summaries
             .summaries()
             .iter()
@@ -4059,6 +3487,384 @@ mod attribution_tests {
             fresh_strict.result().end_summaries().len(),
             "a refused row falls back to the fresh body solve"
         );
+    }
+
+    /// #16718: a mixed Base and alternate protocol set returns
+    /// `AmbiguousSemanticSummary`. An admitted alternate root that calls
+    /// itself puts both bodies into one projection under one summary
+    /// identity. Production refuses that set instead of serving it.
+    /// Candidate-bearing procedures also refuse producer coverage, so the
+    /// production solve publishes no reusable route.
+    ///
+    /// Loosening either rule before #16287 E2b-2 makes the latent identity
+    /// alias a live soundness bug.
+    #[test]
+    #[hardwon(
+        "#16718: a mixed Base and alternate protocol set was accepted instead of AmbiguousSemanticSummary"
+    )]
+    fn recursive_alternate_root_projection_is_not_served_16718() {
+        use crate::analyzer::semantic::{CancellationToken, SemanticBudget, SemanticRequest};
+        use crate::dataflow::SummaryCompleteness;
+        use crate::typestate::{
+            ProductionTypestateExecutionContext, ProtocolSpec,
+            project_production_semantic_summaries,
+        };
+
+        let project = crate::inline_project::InlineTestProject::with_language(
+            crate::analyzer::Language::Rust,
+        )
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"summary-alias-16718\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"src/lib.rs\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "fn helper(value: bool) -> bool { value }\n\
+             pub fn subject(value: u32) -> bool {\n\
+                 if value == 0 { return false; }\n\
+                 helper(matches!(value, 1)) || subject(value - 1)\n\
+             }\n",
+        )
+        .build();
+        let filesystem =
+            crate::analyzer::FilesystemProject::new(project.root()).expect("fixture filesystem");
+        let workspace = crate::analyzer::WorkspaceAnalyzer::build_persisted(
+            std::sync::Arc::new(filesystem),
+            crate::analyzer::AnalyzerConfig::default(),
+        )
+        .expect("fixture workspace");
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let cancellation = CancellationToken::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("src/lib.rs"),
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("fixture materializes")
+            .available_value()
+            .cloned()
+            .expect("fixture artifact");
+        let base = artifact
+            .procedure_handle(
+                brokk_bifrost_analysis::test_support::procedure_named(&artifact, "subject").id(),
+            )
+            .expect("fixture procedure");
+        let selected = workspace
+            .selected_procedure_handle(
+                &base,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("standard macro selection completes");
+        let alternate = selected
+            .available_value()
+            .expect("standard macro selection admits the alternate")
+            .handle
+            .clone();
+        assert!(alternate.is_candidate_alternate());
+
+        let projection = project_production_semantic_summaries(
+            std::slice::from_ref(&alternate),
+            &workspace.icfg_provider(),
+            &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+        )
+        .expect("recursive alternate projection");
+        let subject_identities = projection
+            .summaries()
+            .iter()
+            .filter(|summary| {
+                summary.key().declaration() == base.semantics().locator().declaration()
+            })
+            .map(|summary| summary.key().identity().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            subject_identities.len(),
+            2,
+            "the recursive alternate root puts the Base body and the alternate body into one projection"
+        );
+        assert_eq!(
+            subject_identities[0], subject_identities[1],
+            "both bodies enter the projection under one summary identity"
+        );
+
+        let complete = projection
+            .summaries()
+            .iter()
+            .map(|summary| {
+                SemanticProcedureSummary::try_new_with_coverage(
+                    summary.key().clone(),
+                    summary.transfers().to_vec(),
+                    summary.effects().to_vec(),
+                    summary.dependencies().to_vec(),
+                    SummaryCompleteness::Complete,
+                    crate::test_support::complete_summary_coverage(),
+                )
+                .expect("synthetic complete protocol summary")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(
+                ProtocolSemanticSummarySet::try_new(complete.iter().collect()),
+                Err(ProtocolSummaryError::AmbiguousSemanticSummary)
+            ),
+            "a protocol set built from both bodies of one declaration must fail closed"
+        );
+
+        let protocol = ProtocolSpec::from_json(br#"{
+            "schema_version":1,"states":["ready"],"initial_state":"ready",
+            "accepting_states":["ready"],"error_states":[],"events":[],
+            "transitions":[],"terminal_expectations":[],
+            "semantics":{"analysis_mode":"may","unmatched_event":"preserve_state",
+            "uncertainty":{"ambiguous_dispatch":"preserve_uncertainty","unknown_call":"preserve_uncertainty",
+            "external_call":"preserve_uncertainty","escape":"preserve_uncertainty","incomplete_analysis":"preserve_uncertainty"}}
+        }"#).expect("fixture protocol JSON").compile().expect("fixture protocol");
+        let bindings = TypestateBindingPlan::try_new(&protocol, vec![], vec![], vec![], vec![])
+            .expect("empty bindings");
+        let provider = workspace.icfg_provider();
+        let repository = crate::typestate::production::ProductionTypestateSummaryRepository::new(
+            crate::analyzer::workspace_authority::workspace_memo_attribution(&workspace),
+        );
+        let mut solver_budget = crate::dataflow::SolverBudget::default();
+        let production = crate::typestate::solve_typestate_with_production_summaries(
+            &repository,
+            &crate::dataflow::NoSummaryReadObserver,
+            &alternate,
+            &[],
+            &provider,
+            &provider,
+            Some(&workspace),
+            ProductionTypestateExecutionContext::Workspace,
+            &protocol,
+            &bindings,
+            &mut SemanticBudget::default(),
+            &mut crate::dataflow::DataflowRequest::new(&mut solver_budget, &cancellation),
+        )
+        .expect("production typestate solve");
+        assert!(
+            production.projection_refused(),
+            "candidate-bearing coverage is refused, so the mixed projection is not published"
+        );
+        assert_eq!(production.published_protocol_summaries(), 0);
+        assert_eq!(
+            production.result().result().metrics().reusable_summary_hits,
+            0
+        );
+    }
+
+    /// #16718: candidate-bearing procedures refuse producer coverage, so
+    /// there is no reusable route. The same procedure solved first as an
+    /// admitted alternate root, then reached as a Base callee, keeps the
+    /// same caller rows as a fresh repository.
+    ///
+    /// Loosening either rule before #16287 E2b-2 makes the latent identity
+    /// alias a live soundness bug.
+    #[test]
+    #[hardwon("#16718: a candidate-bearing procedure published a reusable protocol route")]
+    fn admitted_alternate_root_and_base_callee_rows_stay_equal_16718() {
+        use crate::analyzer::semantic::{
+            AbstractObject, AccessPathRoot, CancellationToken, ObjectCardinality, ProcedureHandle,
+            SemanticBudget, SemanticRequest, SemanticValueKind,
+        };
+        use crate::dataflow::{DataflowRequest, NoSummaryReadObserver, SolverBudget};
+        use crate::typestate::production::ProductionTypestateSummaryRepository;
+        use crate::typestate::{
+            BoundTypestateSubjectSpec, ProductionTypestateExecutionContext, ProtocolSpec,
+            ProtocolStateKey, TypestateBindingContext, TypestateBindingPlan,
+            TypestateBindingQuality, TypestateInitialSeedSpec, TypestateObjectRole,
+            TypestateObservationSite, TypestateSubjectClassKey,
+            solve_typestate_with_production_summaries, with_typestate_protocol_serving_for_test,
+        };
+
+        let project = crate::inline_project::InlineTestProject::with_language(
+            crate::analyzer::Language::Rust,
+        )
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"summary-alias-16718\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"src/lib.rs\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "fn helper(value: bool) -> bool { value }\n\
+             pub fn subject(value: u32) -> bool { helper(matches!(value, 1)) }\n\
+             pub fn caller(value: u32) -> bool { subject(value) }\n",
+        )
+        .build();
+        let filesystem =
+            crate::analyzer::FilesystemProject::new(project.root()).expect("fixture filesystem");
+        let workspace = crate::analyzer::WorkspaceAnalyzer::build_persisted(
+            std::sync::Arc::new(filesystem),
+            crate::analyzer::AnalyzerConfig::default(),
+        )
+        .expect("fixture workspace");
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let _scope = crate::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let cancellation = CancellationToken::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("src/lib.rs"),
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("fixture materializes")
+            .available_value()
+            .cloned()
+            .expect("fixture artifact");
+        let handle = |name: &str| {
+            artifact
+                .procedure_handle(
+                    brokk_bifrost_analysis::test_support::procedure_named(&artifact, name).id(),
+                )
+                .expect("fixture procedure")
+        };
+        let subject_base = handle("subject");
+        let caller_base = handle("caller");
+        let selected = workspace
+            .selected_procedure_handle(
+                &subject_base,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("standard macro selection completes");
+        let subject_alternate = selected
+            .available_value()
+            .expect("standard macro selection admits the alternate")
+            .handle
+            .clone();
+        assert!(subject_alternate.is_candidate_alternate());
+
+        let protocol = ProtocolSpec::from_json(br#"{
+            "schema_version":1,"states":["ready"],"initial_state":"ready",
+            "accepting_states":["ready"],"error_states":[],"events":[],
+            "transitions":[],"terminal_expectations":[],
+            "semantics":{"analysis_mode":"may","unmatched_event":"preserve_state",
+            "uncertainty":{"ambiguous_dispatch":"preserve_uncertainty","unknown_call":"preserve_uncertainty",
+            "external_call":"preserve_uncertainty","escape":"preserve_uncertainty","incomplete_analysis":"preserve_uncertainty"}}
+        }"#).expect("fixture protocol JSON").compile().expect("fixture protocol");
+        let value = subject_base
+            .semantics()
+            .values()
+            .iter()
+            .find(|value| matches!(value.kind, SemanticValueKind::Parameter { .. }))
+            .or_else(|| subject_base.semantics().values().first())
+            .expect("subject parameter")
+            .id;
+        let object = AbstractObject::new(
+            AccessPathRoot::Value(subject_base.value_handle(value).expect("parameter handle")),
+            ObjectCardinality::Singleton,
+        )
+        .expect("parameter object");
+        let subject = BoundTypestateSubjectSpec::new(
+            TypestateSubjectClassKey::new("value").expect("class"),
+            object,
+            TypestateBindingQuality::proven_unique(),
+        );
+        let bindings = TypestateBindingPlan::try_new(
+            &protocol,
+            vec![subject.clone()],
+            vec![TypestateInitialSeedSpec::new(
+                subject.key().clone(),
+                ProtocolStateKey::new("ready").expect("state"),
+                TypestateObservationSite::program_point(
+                    subject_base
+                        .point_handle(subject_base.semantics().entry_point())
+                        .expect("entry point"),
+                    TypestateBindingContext::root(),
+                ),
+                TypestateObjectRole::MatchedValue,
+                TypestateBindingQuality::proven_unique(),
+            )],
+            vec![],
+            vec![],
+        )
+        .expect("fixture bindings");
+
+        use brokk_bifrost_analysis::analyzer::semantic::FootprintAdmission;
+        let coverage = |procedure: &ProcedureHandle| {
+            let mut coverage_budget = SemanticBudget::default();
+            let mut coverage_request = SemanticRequest::new(&mut coverage_budget, &cancellation);
+            (
+                workspace
+                    .stored_call_control_coverage(procedure, &mut coverage_request)
+                    .expect("call control coverage"),
+                workspace
+                    .stored_footprint_coverage(procedure, &mut coverage_request)
+                    .expect("footprint coverage"),
+            )
+        };
+        let (helper_call_control, helper_footprint) = coverage(&handle("helper"));
+        assert!(
+            matches!(helper_call_control, FootprintAdmission::Admitted { .. })
+                && matches!(helper_footprint, FootprintAdmission::Admitted { .. }),
+            "the fixture's plain leaf must be admitted, so the refusal below belongs to the candidate procedure"
+        );
+        for procedure in [&subject_base, &subject_alternate] {
+            let (call_control, footprint) = coverage(procedure);
+            assert!(
+                matches!(call_control, FootprintAdmission::Refused(_))
+                    && matches!(footprint, FootprintAdmission::Refused(_)),
+                "a candidate-bearing procedure refuses producer coverage: {call_control:?} {footprint:?}"
+            );
+        }
+        let provider = workspace.icfg_provider();
+        let solve = |repository: &ProductionTypestateSummaryRepository,
+                     root: &ProcedureHandle,
+                     semantic_budget: &mut SemanticBudget| {
+            let mut solver_budget = SolverBudget::default();
+            solve_typestate_with_production_summaries(
+                repository,
+                &NoSummaryReadObserver,
+                root,
+                &[],
+                &provider,
+                &provider,
+                Some(&workspace),
+                ProductionTypestateExecutionContext::Workspace,
+                &protocol,
+                &bindings,
+                semantic_budget,
+                &mut DataflowRequest::new(&mut solver_budget, &cancellation),
+            )
+            .expect("production typestate solve")
+        };
+
+        for serving in [false, true] {
+            with_typestate_protocol_serving_for_test(serving, || {
+                let repository = ProductionTypestateSummaryRepository::new(
+                    crate::analyzer::workspace_authority::workspace_memo_attribution(&workspace),
+                );
+                let first = solve(
+                    &repository,
+                    &subject_alternate,
+                    &mut SemanticBudget::default(),
+                );
+                let warm = solve(&repository, &caller_base, &mut SemanticBudget::default());
+                let fresh_repository = ProductionTypestateSummaryRepository::new(
+                    crate::analyzer::workspace_authority::workspace_memo_attribution(&workspace),
+                );
+                let fresh = solve(
+                    &fresh_repository,
+                    &caller_base,
+                    &mut SemanticBudget::default(),
+                );
+                assert_eq!(
+                    first.published_protocol_summaries(),
+                    0,
+                    "serving={serving}: a refused-coverage root publishes no protocol summaries"
+                );
+                assert_eq!(
+                    warm.result().result().metrics().reusable_summary_hits,
+                    0,
+                    "serving={serving}: the base callee must not reuse another body's summary"
+                );
+                assert_eq!(
+                    fresh.result().result().metrics().reusable_summary_hits,
+                    0,
+                    "serving={serving}: a fresh repository has nothing to reuse"
+                );
+                assert_eq!(
+                    warm.result().result().facts(),
+                    fresh.result().result().facts(),
+                    "serving={serving}: a warm repository changed the caller's rows"
+                );
+            });
+        }
     }
 
     #[test]

@@ -19,22 +19,17 @@ use crate::analyzer::rust::selected_projection::rust_selected_workspace_identity
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
 #[cfg(any(test, feature = "test-support"))]
+use brokk_bifrost_analysis::analyzer::operation::RustSelectedOperation;
+#[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_analysis::analyzer::rename::RenameResult;
 #[cfg(any(test, feature = "test-support"))]
-use brokk_bifrost_analysis::analyzer::resolution::batch::ResolutionBatchMetrics;
 #[cfg(any(test, feature = "test-support"))]
-use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
-#[cfg(any(test, feature = "test-support"))]
-use brokk_bifrost_analysis::analyzer::resolution::model::{
-    ExactCompletionAccumulator, ResolutionCompletion,
-};
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
 #[cfg(any(test, feature = "test-support"))]
-#[cfg(any(test, feature = "test-support"))]
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 #[cfg(any(test, feature = "test-support"))]
@@ -58,6 +53,14 @@ use brokk_bifrost_analysis::analyzer::structural::selected_inverse::{
 use brokk_bifrost_core::analyzer::model::Range;
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_core::analyzer::project::Project;
+#[cfg(any(test, feature = "test-support"))]
+use brokk_bifrost_resolution::resolution::batch::ResolutionBatchMetrics;
+#[cfg(any(test, feature = "test-support"))]
+use brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator;
+#[cfg(any(test, feature = "test-support"))]
+use brokk_bifrost_resolution::resolution::model::{
+    ExactCompletionAccumulator, ResolutionCompletion,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeCompleteness;
@@ -170,21 +173,22 @@ pub fn selected_rust_definition_shadow_result_with_after_open(
     {
         return RustDefinitionShadowResult::Unavailable(detail);
     }
-    let mut operation = match rust.open_selected_rust_operation(&cancellation).outcome {
-        Ok(SelectedResolutionOperationOpenOutcome::Ready(operation)) => *operation,
-        Ok(SelectedResolutionOperationOpenOutcome::Unavailable(reason)) => {
-            return RustDefinitionShadowResult::Unavailable(format!("{reason:?}"));
-        }
-        Ok(SelectedResolutionOperationOpenOutcome::Stale(reason)) => {
-            return RustDefinitionShadowResult::Stale(format!("{reason:?}"));
-        }
-        Ok(SelectedResolutionOperationOpenOutcome::Cancelled) => {
-            return RustDefinitionShadowResult::Cancelled {
-                work: ReceiverAnalysisWork::default(),
-            };
-        }
-        Err(error) => return RustDefinitionShadowResult::StoreError(error.to_string()),
-    };
+    let mut operation: Box<dyn RustSelectedOperation<'_> + '_> =
+        match rust.open_selected_rust_operation(&cancellation).outcome {
+            Ok(SelectedOperationOpenOutcome::Ready(operation)) => operation,
+            Ok(SelectedOperationOpenOutcome::Unavailable(reason)) => {
+                return RustDefinitionShadowResult::Unavailable(format!("{reason:?}"));
+            }
+            Ok(SelectedOperationOpenOutcome::Stale(reason)) => {
+                return RustDefinitionShadowResult::Stale(format!("{reason:?}"));
+            }
+            Ok(SelectedOperationOpenOutcome::Cancelled) => {
+                return RustDefinitionShadowResult::Cancelled {
+                    work: ReceiverAnalysisWork::default(),
+                };
+            }
+            Err(error) => return RustDefinitionShadowResult::StoreError(error.to_string()),
+        };
     after_open();
     let locator = SelectedSemanticLocator::for_reference_range(
         "rust",
@@ -643,19 +647,19 @@ pub fn selected_rust_workspace_binding_world(
     let input = rust
         .selected_resolution_operation_input(snapshots.as_ref(), &languages, &masks)
         .with_content_mounts(content_mounts);
-    let operation = match rust
+    let operation: Box<dyn RustSelectedOperation<'_> + '_> = match rust
         .inner
         .analyzer_store()
-        .open_selected_resolution_operation(input, cancellation)
+        .open_selected_operation(input, cancellation)
     {
-        Ok(SelectedResolutionOperationOpenOutcome::Ready(operation)) => *operation,
-        Ok(SelectedResolutionOperationOpenOutcome::Unavailable(reason)) => {
+        Ok(SelectedOperationOpenOutcome::Ready(operation)) => operation,
+        Ok(SelectedOperationOpenOutcome::Unavailable(reason)) => {
             return RustWorkspaceBindingWorldResult::Unavailable(format!("{reason:?}"));
         }
-        Ok(SelectedResolutionOperationOpenOutcome::Stale(reason)) => {
+        Ok(SelectedOperationOpenOutcome::Stale(reason)) => {
             return RustWorkspaceBindingWorldResult::Stale(format!("{reason:?}"));
         }
-        Ok(SelectedResolutionOperationOpenOutcome::Cancelled) => {
+        Ok(SelectedOperationOpenOutcome::Cancelled) => {
             return RustWorkspaceBindingWorldResult::Cancelled;
         }
         Err(error) => {

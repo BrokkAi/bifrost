@@ -1,8 +1,14 @@
 #[doc(hidden)]
+pub mod language_family;
+#[doc(hidden)]
+pub mod selected_source_gaps;
+pub use brokk_bifrost_core::analyzer::tree_identity;
+#[doc(hidden)]
 pub mod analyzer_definition_lookup;
 #[doc(hidden)]
 pub mod assignment_facts;
 pub mod derivation_host;
+pub mod generated_paths;
 #[doc(hidden)]
 pub mod loop_facts;
 #[doc(hidden)]
@@ -70,6 +76,8 @@ pub mod i_analyzer;
 #[doc(hidden)]
 pub mod index_warmer;
 pub mod invalidation;
+#[doc(hidden)]
+pub mod request_stability;
 
 pub mod java_integral_parameter;
 
@@ -78,6 +86,7 @@ pub mod languages;
 pub mod lexical_definitions;
 #[doc(hidden)]
 pub mod multi_analyzer;
+pub use common::mutation_memo;
 // Shared bounded native point-resolution machinery used by production language routes.
 pub mod native_hierarchy;
 #[doc(hidden)]
@@ -97,6 +106,9 @@ pub use native_points::probe_native_definition_trace;
 pub use native_points::probe_native_type;
 
 pub mod artifact_digest;
+pub use brokk_bifrost_resolution_api::inventory;
+pub use brokk_bifrost_resolution_api::operation;
+pub use brokk_bifrost_resolution_api::store_jvm_python_api;
 pub mod packs_document;
 pub mod read_ledger;
 pub mod read_verification;
@@ -237,16 +249,6 @@ pub(crate) use brokk_bifrost_core::complete_value_cache;
 
 #[doc(hidden)]
 pub mod workspace;
-
-/// Add a collection's shallow size to the estimates of its retained values.
-#[doc(hidden)]
-pub fn estimate_collection_bytes<T>(
-    collection_size: u64,
-    values: impl IntoIterator<Item = T>,
-    estimate_value: impl Fn(T) -> u64,
-) -> u64 {
-    collection_size + values.into_iter().map(estimate_value).sum::<u64>()
-}
 
 // The model layer moved to `brokk-bifrost-core` (the analyzer data model, the
 // project abstraction, identifier/dense-id machinery, the language-blind half
@@ -389,6 +391,10 @@ pub use brokk_bifrost_python::declarations::python_function_has_decorator;
 
 pub use i_analyzer::AnalyzerStreamingFileScope;
 
+// The native retained-point replay paths name this re-export by its short
+// path. Keep it unconditional so the path resolves in every build, and allow
+// it to be unused in a build that compiles none of those callers.
+#[cfg_attr(not(any(test, feature = "test-support")), allow(unused_imports))]
 pub(crate) use i_analyzer::replay_query_reads;
 
 pub use i_analyzer::AnalyzerBuildTierAccess;
@@ -404,15 +410,17 @@ pub use i_analyzer::PersistedImportGraphRefresh;
 pub use i_analyzer::PersistedImportGraphRefreshOutcome;
 pub use i_analyzer::PersistedImportGraphRefusal;
 pub use i_analyzer::QueryBatch;
-pub use i_analyzer::QueryReadIncomplete;
 pub use i_analyzer::SearchSymbolCandidates;
 pub use i_analyzer::SearchSymbolPatternBatch;
+pub use i_analyzer::SemanticEvidenceUnavailableCause;
 pub use i_analyzer::WorkspaceFileIndex;
 pub use i_analyzer::WorkspaceFileIndexCell;
 pub use i_analyzer::WorkspaceFileInventoryCell;
 pub use i_analyzer::WorkspaceFileListingCell;
+pub use i_analyzer::WorkspaceListingOmissions;
 pub use i_analyzer::enter_product_entry;
 pub use i_analyzer::{OuterRequest, current_outer_request, current_outer_request_or_transient};
+pub use i_analyzer::{ProofStopScope, QueryReadIncomplete};
 pub use i_analyzer::{
     capture_query_reads, capture_subsumed_query_read_receipt, capture_subsumed_query_reads,
     replay_query_read_keys, replay_query_read_receipt,
@@ -464,7 +472,6 @@ pub use model::Range;
 pub use model::RubyMethodDispatchMode;
 pub use model::ScalaExportInfo;
 pub use model::ScalaExportSelector;
-pub use model::SearchSymbolCandidate;
 pub use model::SemanticAbsenceProof;
 pub use model::SemanticDiagnostic;
 pub use model::SemanticDiagnosticDomain;
@@ -484,6 +491,7 @@ pub use model::TestAssertionSmell;
 pub use model::TestAssertionWeights;
 pub use model::metrics_from_declarations;
 pub use model::semantic_pack_realm;
+pub use model::{SearchSymbolCandidate, SearchSymbolTestVerdict};
 
 /// Select the earliest range by source line, then by byte offset.
 pub fn primary_range(ranges: &[Range]) -> Option<Range> {
@@ -508,12 +516,9 @@ pub(crate) use pool_memo::install_on_dedicated_build_pool;
 pub(crate) use pool_memo::spawn_on_dedicated_build_pool;
 
 pub use project::BIFROST_IGNORE_FILE_NAME;
-pub use project::DEFAULT_MAX_OVERLAY_BYTES;
 pub use project::FileSetProject;
 pub use project::FilesystemProject;
 pub use project::MultiRootProject;
-pub use project::OverlayProject;
-pub use project::OverlayRevision;
 pub use project::Project;
 pub use project::ProjectCoverage;
 pub use project::ProjectSourceOrigin;
@@ -571,11 +576,11 @@ pub use tree_sitter_analyzer::BuildProgress;
 pub use tree_sitter_analyzer::BuildProgressEvent;
 pub use tree_sitter_analyzer::BuildProgressPhase;
 pub use tree_sitter_analyzer::LanguageAdapter;
-pub use tree_sitter_analyzer::TreeSitterAnalyzer;
+pub use tree_sitter_analyzer::{TreeSitterAnalyzer, TreeSitterAnalyzerCore};
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub use usages::java_usage_evidence_cache::JavaUsageEvidenceCacheStats;
+pub use usages::usage_evidence_cache::UsageEvidenceCacheStats;
 
 pub use usages::workspace_graph::UsageEcosystem;
 
@@ -587,9 +592,14 @@ pub use workspace::DependencyPackEcosystemOutcome;
 pub use workspace::DependencyPackWorkspaceContext;
 pub use workspace::EmptyAnalyzer;
 pub use workspace::InstalledDependencyPackActivationOutcome;
+pub use workspace::PinnedTreeView;
+pub use workspace::PinnedTreeViewParts;
 pub use workspace::PythonSemanticModelActivationOutcome;
 pub use workspace::PythonSemanticModelWorkspaceContext;
+pub use workspace::SemanticModelActivationTransaction;
+pub use workspace::SharedAnalyzerCache;
 pub use workspace::StagedDependencyDiscoveryHandoff;
+pub use workspace::TreeViewAuthority;
 pub use workspace::WorkspaceAnalyzer;
 
 pub use brokk_bifrost_core::analyzer::language_knowledge::ParserFlavor;
@@ -661,7 +671,31 @@ pub(crate) fn repaired_grammar_gap_tree(
 #[doc(hidden)]
 pub use brokk_bifrost_core::analyzer::definition_lookup;
 
+#[doc(hidden)]
+mod backfill_flight;
+pub mod resolution_backfill;
+pub use resolution_backfill::{ResolutionEnsureOutcome, ResolutionEnsureReport};
 pub mod semantic;
+/// Languages whose resolution publication will be deferred during D2-1.
+pub fn language_defers_resolution(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Java
+            | Language::Go
+            | Language::Python
+            | Language::Kotlin
+            | Language::Scala
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Php
+            | Language::Ruby
+            | Language::Cpp
+            | Language::CSharp
+    )
+}
+#[doc(hidden)]
+pub mod semantic_ir_backfill;
+pub use semantic_ir_backfill::{SemanticIrEnsureOutcome, SemanticIrEnsureReport};
 pub mod semantic_model;
 
 #[doc(hidden)]
@@ -689,6 +723,8 @@ pub use workspace_authority::{
 };
 
 mod project_read_facade;
+#[doc(hidden)]
+pub use project_read_facade::PinnedPathIndex;
 
 /// Retry every reported path until the failed update has been reconciled.
 pub(crate) fn pending_update_paths(
@@ -711,3 +747,5 @@ pub fn session_subset(
 ) -> Option<brokk_bifrost_core::analyzer::project::SubsetCoverage> {
     analyzer.project().coverage().subset()
 }
+
+pub(crate) mod request_private_regions;

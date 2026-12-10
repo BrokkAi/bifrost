@@ -277,9 +277,9 @@ behavioral coverage. Policy results without a verdict retain the engine's exit
 Each invocation clears its SARIF and diagnostic output paths before binary or
 content acquisition, so a failed acquisition cannot retain an earlier report.
 
-The default public pin is rules `0.5.1`, descriptor SHA-256
-`e607e5c360889805bf614ab05f96feda199f6ad3009d00f49158cd9f507ada6b`, with its semantic
-dependency packs `0.6.0`, descriptor SHA-256 `dd8888f763f13732ede1f05a34c2bd205dad25705b3da967e9df949c14842570`.
+The default public pin is rules `0.15.0`, descriptor SHA-256
+`c286b91a04e0eb38f067a00d88a3508d8ce0259895fae75b8409a0e6e82009c5`, with its semantic
+dependency packs `0.14.0`, descriptor SHA-256 `e88bda17ea9fac57137ee89b704d032dedd12ca3631633b0c682d94b18f99d75`.
 Each Bifrost release requires the engine version that the action installs by
 default to admit this exact pin before the release can ship. An action tag that
 pins an older engine keeps the pin that it shipped with.

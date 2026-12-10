@@ -138,6 +138,66 @@ impl SemanticModelOverlayStatus {
     }
 }
 
+/// A graph's deliberate model input, distinct from activation status.
+/// Model-free computation never manufactures an activation result.
+#[derive(Debug, Clone)]
+pub enum SemanticModelInput {
+    Activation(SemanticModelActivationRead),
+    ModelFree,
+}
+
+impl SemanticModelInput {
+    pub fn capture(analyzer: &dyn IAnalyzer) -> Self {
+        let input = Self::capture_for_scope(analyzer);
+        if crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+            analyzer.record_read(crate::analyzer::ReadKey::Models(
+                analyzer.model_snapshot_digest(input.snapshot().map(Arc::as_ref)),
+            ));
+        }
+        input
+    }
+
+    pub(crate) fn capture_for_scope(analyzer: &dyn IAnalyzer) -> Self {
+        analyzer
+            .active_query_semantic_model_input()
+            .unwrap_or_else(|| {
+                Self::Activation(SemanticModelActivationRead::capture_owner(analyzer))
+            })
+    }
+
+    pub const fn activation_read(&self) -> Option<&SemanticModelActivationRead> {
+        match self {
+            Self::Activation(read) => Some(read),
+            Self::ModelFree => None,
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<&Arc<ActiveSemanticModelSnapshot>> {
+        self.activation_read()
+            .and_then(SemanticModelActivationRead::snapshot)
+    }
+
+    pub fn active_models(&self) -> Option<&super::ResolvedActiveSemanticModels> {
+        self.activation_read()
+            .and_then(SemanticModelActivationRead::active_models)
+    }
+
+    pub fn overlay_read(&self) -> SemanticModelOverlayRead {
+        match self {
+            Self::Activation(read) => read.overlay_read(),
+            Self::ModelFree => SemanticModelOverlayRead::NotSelected,
+        }
+    }
+
+    pub fn same_input(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Activation(left), Self::Activation(right)) => left.same_activation(right),
+            (Self::ModelFree, Self::ModelFree) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Why activation failed before any runtime outcome existed.
 #[derive(Debug, Clone, Copy)]
 pub enum SemanticModelSetupFailure<'a> {
@@ -168,22 +228,12 @@ pub enum SemanticModelActivationInput<'a> {
         pending_acquisitions: &'a [PendingDependencyPackAcquisition],
         shipped_pack_acquisition: Option<&'a str>,
     },
-    /// A settled warm that published no activation outcome.
-    NoPublishedOutcome(&'a dyn IAnalyzer),
     /// A warm that stopped with a failure, for example a panic in its
     /// worker. `cause` is the host's description of that failure.
     WarmFailed {
         analyzer: &'a dyn IAnalyzer,
         cause: &'a str,
     },
-    /// A status this reducer produced earlier and a host stored, validated
-    /// against the publication `analyzer` serves now.
-    Stored {
-        status: &'a SemanticModelOverlayStatus,
-        analyzer: &'a dyn IAnalyzer,
-    },
-    /// An analyzer read directly: its publication first, then its overlay read.
-    Detached(&'a dyn IAnalyzer),
 }
 
 /// One captured snapshot paired with the status that describes it. Fields are
@@ -192,43 +242,400 @@ pub enum SemanticModelActivationInput<'a> {
 /// `NoModels`.
 #[derive(Debug, Clone)]
 pub struct SemanticModelActivationRead {
-    snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    data: Arc<SemanticModelActivationData>,
+    origin: ActivationReadOrigin,
+    // A captured old read keeps its required metadata charge until its last
+    // request releases it, even after the publication owner advances.
+    charge: Option<Arc<brokk_bifrost_core::retention_budget::AllocationCharge>>,
+}
+
+#[derive(Debug, Clone)]
+enum ActivationReadOrigin {
+    Decision(Arc<()>),
+    Unpublished {
+        budget_owner_id: u64,
+        region_namespace: u64,
+        revision: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct SemanticModelActivationData {
+    publication: SemanticModelActivationPublication,
     status: SemanticModelOverlayStatus,
+    source: SemanticModelActivationReadSource,
+}
+
+#[derive(Debug, Clone)]
+enum SemanticModelActivationPublication {
+    Ready(Arc<ActiveSemanticModelSnapshot>),
+    Other(Option<Arc<ActiveSemanticModelSnapshot>>),
+}
+
+// Ready is constructed only by `ready(Arc<Snapshot>)`. The other constructor
+// cannot accept it, and updating a served snapshot cannot erase a Ready value.
+enum NonReadyActivationStatus {
+    NoModels,
+    Pending {
+        stage: SemanticModelWarmStage,
+        pending_acquisitions: Vec<PendingSemanticPackAcquisition>,
+        shipped_pack_acquisition: Option<String>,
+    },
+    Partial {
+        reasons: Vec<String>,
+    },
+    Unavailable {
+        reason: String,
+        budget: Option<SemanticModelOverlayBudgetExceeded>,
+    },
+}
+
+impl From<NonReadyActivationStatus> for SemanticModelOverlayStatus {
+    fn from(status: NonReadyActivationStatus) -> Self {
+        match status {
+            NonReadyActivationStatus::NoModels => Self::NoModels,
+            NonReadyActivationStatus::Pending {
+                stage,
+                pending_acquisitions,
+                shipped_pack_acquisition,
+            } => Self::Pending {
+                stage,
+                pending_acquisitions,
+                shipped_pack_acquisition,
+            },
+            NonReadyActivationStatus::Partial { reasons } => Self::Partial { reasons },
+            NonReadyActivationStatus::Unavailable { reason, budget } => {
+                Self::Unavailable { reason, budget }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticModelActivationReadSource {
+    NotSelected,
+    Activation,
 }
 
 impl SemanticModelActivationRead {
-    fn new(
+    /// Explicit test fixture state; production reads only come from the owner.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(
         snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
         status: SemanticModelOverlayStatus,
     ) -> Self {
-        assert!(
-            !matches!(status, SemanticModelOverlayStatus::Ready) || snapshot.is_some(),
-            "a ready semantic-model status owns its publication"
-        );
-        Self { snapshot, status }
+        match status {
+            SemanticModelOverlayStatus::Ready => {
+                Self::ready(snapshot.expect("a Ready test fixture supplies its snapshot"))
+            }
+            SemanticModelOverlayStatus::NoModels => {
+                Self::new(snapshot, NonReadyActivationStatus::NoModels)
+            }
+            SemanticModelOverlayStatus::Pending {
+                stage,
+                pending_acquisitions,
+                shipped_pack_acquisition,
+            } => Self::new(
+                snapshot,
+                NonReadyActivationStatus::Pending {
+                    stage,
+                    pending_acquisitions,
+                    shipped_pack_acquisition,
+                },
+            ),
+            SemanticModelOverlayStatus::Partial { reasons } => {
+                Self::new(snapshot, NonReadyActivationStatus::Partial { reasons })
+            }
+            SemanticModelOverlayStatus::Unavailable { reason, budget } => Self::new(
+                snapshot,
+                NonReadyActivationStatus::Unavailable { reason, budget },
+            ),
+        }
     }
 
-    fn status_only(status: SemanticModelOverlayStatus) -> Self {
+    fn capture_owner(analyzer: &dyn IAnalyzer) -> Self {
+        analyzer.snapshot_caches().map_or_else(
+            || Self::pending(None),
+            |caches| caches.semantic_models().capture_activation_read(),
+        )
+    }
+
+    pub(crate) fn pending(snapshot: Option<Arc<ActiveSemanticModelSnapshot>>) -> Self {
+        Self::new(
+            snapshot,
+            NonReadyActivationStatus::Pending {
+                stage: SemanticModelWarmStage::SelectedNotPublished,
+                pending_acquisitions: Vec::new(),
+                shipped_pack_acquisition: None,
+            },
+        )
+    }
+    pub(crate) fn pending_in_owner(
+        snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        budget_owner_id: u64,
+        region_namespace: u64,
+        revision: u64,
+    ) -> Self {
+        Self::new_with_origin(
+            snapshot,
+            NonReadyActivationStatus::Pending {
+                stage: SemanticModelWarmStage::SelectedNotPublished,
+                pending_acquisitions: Vec::new(),
+                shipped_pack_acquisition: None,
+            },
+            ActivationReadOrigin::Unpublished {
+                budget_owner_id,
+                region_namespace,
+                revision,
+            },
+        )
+    }
+    pub(crate) fn not_selected() -> Self {
+        Self {
+            data: Arc::new(SemanticModelActivationData {
+                publication: SemanticModelActivationPublication::Other(None),
+                status: SemanticModelOverlayStatus::NoModels,
+                source: SemanticModelActivationReadSource::NotSelected,
+            }),
+            origin: ActivationReadOrigin::Decision(Arc::new(())),
+            charge: None,
+        }
+    }
+
+    /// Identity of one producer decision or unpublished owner revision.
+    /// Clones and captures of the same unpublished owner revision retain it.
+    pub fn same_activation(&self, other: &Self) -> bool {
+        match (&self.origin, &other.origin) {
+            (ActivationReadOrigin::Decision(left), ActivationReadOrigin::Decision(right)) => {
+                Arc::ptr_eq(left, right)
+            }
+            (
+                ActivationReadOrigin::Unpublished {
+                    budget_owner_id: left_owner,
+                    region_namespace: left_region,
+                    revision: left_revision,
+                },
+                ActivationReadOrigin::Unpublished {
+                    budget_owner_id: right_owner,
+                    region_namespace: right_region,
+                    revision: right_revision,
+                },
+            ) => {
+                (left_owner, left_region, left_revision)
+                    == (right_owner, right_region, right_revision)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn active_models(&self) -> Option<&super::ResolvedActiveSemanticModels> {
+        self.snapshot()
+            .map(|snapshot| snapshot.active_models().as_ref())
+    }
+
+    pub fn source(&self) -> SemanticModelActivationReadSource {
+        self.data.source
+    }
+    pub(crate) fn retained_status_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let strings = |values: &Vec<String>| {
+            allocation_size(values.capacity() * std::mem::size_of::<String>())
+                + values
+                    .iter()
+                    .map(|value| allocation_size(value.capacity()))
+                    .sum::<usize>()
+        };
+        std::mem::size_of::<Self>()
+            + allocation_size(2 * std::mem::size_of::<usize>())
+            + allocation_size(
+                std::mem::size_of::<SemanticModelActivationData>()
+                    + 2 * std::mem::size_of::<usize>(),
+            )
+            + allocation_size(
+                std::mem::size_of::<brokk_bifrost_core::retention_budget::AllocationCharge>()
+                    + 2 * std::mem::size_of::<usize>(),
+            )
+            + match &self.data.status {
+                SemanticModelOverlayStatus::Ready | SemanticModelOverlayStatus::NoModels => 0,
+                SemanticModelOverlayStatus::Unavailable { reason, .. } => {
+                    allocation_size(reason.capacity())
+                }
+                SemanticModelOverlayStatus::Partial { reasons } => strings(reasons),
+                SemanticModelOverlayStatus::Pending {
+                    pending_acquisitions,
+                    shipped_pack_acquisition,
+                    ..
+                } => {
+                    allocation_size(
+                        pending_acquisitions.capacity()
+                            * std::mem::size_of::<PendingSemanticPackAcquisition>(),
+                    ) + pending_acquisitions
+                        .iter()
+                        .map(|entry| {
+                            allocation_size(entry.ecosystem.capacity())
+                                + allocation_size(entry.dependency_id.capacity())
+                        })
+                        .sum::<usize>()
+                        + shipped_pack_acquisition
+                            .as_ref()
+                            .map_or(0, |value| allocation_size(value.capacity()))
+                }
+            }
+    }
+
+    pub(crate) fn with_retention_charge(
+        mut self,
+        charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+    ) -> Self {
+        self.charge = Some(Arc::new(charge));
+        self
+    }
+
+    pub(crate) fn with_served_snapshot(
+        mut self,
+        snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    ) -> Self {
+        // A failed transaction can keep an earlier publication. Its typed
+        // failure remains authoritative while the read names what is served.
+        if let SemanticModelActivationPublication::Other(served) =
+            &mut Arc::make_mut(&mut self.data).publication
+        {
+            *served = snapshot;
+        }
+        self
+    }
+
+    /// Attach the snapshot completed at the irreversible provider commit.
+    pub(crate) fn with_committed_snapshot(
+        mut self,
+        snapshot: Arc<ActiveSemanticModelSnapshot>,
+    ) -> Self {
+        match &mut Arc::make_mut(&mut self.data).publication {
+            SemanticModelActivationPublication::Ready(current) => *current = snapshot,
+            SemanticModelActivationPublication::Other(served) => *served = Some(snapshot),
+        }
+        self
+    }
+
+    fn ready(snapshot: Arc<ActiveSemanticModelSnapshot>) -> Self {
+        Self {
+            data: Arc::new(SemanticModelActivationData {
+                publication: SemanticModelActivationPublication::Ready(snapshot),
+                status: SemanticModelOverlayStatus::Ready,
+                source: SemanticModelActivationReadSource::Activation,
+            }),
+            origin: ActivationReadOrigin::Decision(Arc::new(())),
+            charge: None,
+        }
+    }
+
+    fn new(
+        snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        status: NonReadyActivationStatus,
+    ) -> Self {
+        Self::new_with_origin(
+            snapshot,
+            status,
+            ActivationReadOrigin::Decision(Arc::new(())),
+        )
+    }
+
+    fn new_with_origin(
+        snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        status: NonReadyActivationStatus,
+        origin: ActivationReadOrigin,
+    ) -> Self {
+        Self {
+            data: Arc::new(SemanticModelActivationData {
+                publication: SemanticModelActivationPublication::Other(snapshot),
+                status: status.into(),
+                source: SemanticModelActivationReadSource::Activation,
+            }),
+            origin,
+            charge: None,
+        }
+    }
+
+    fn status_only(status: NonReadyActivationStatus) -> Self {
         Self::new(None, status)
     }
 
-    fn unavailable(reason: String) -> Self {
-        Self::status_only(SemanticModelOverlayStatus::Unavailable {
+    pub(crate) fn unavailable(reason: String) -> Self {
+        Self::status_only(NonReadyActivationStatus::Unavailable {
             reason,
             budget: None,
         })
     }
 
     pub fn snapshot(&self) -> Option<&Arc<ActiveSemanticModelSnapshot>> {
-        self.snapshot.as_ref()
+        match &self.data.publication {
+            SemanticModelActivationPublication::Ready(snapshot) => Some(snapshot),
+            SemanticModelActivationPublication::Other(snapshot) => snapshot.as_ref(),
+        }
     }
 
     pub fn status(&self) -> &SemanticModelOverlayStatus {
-        &self.status
+        &self.data.status
+    }
+
+    pub(crate) fn has_same_status_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data) || self.status() == other.status()
     }
 
     pub fn is_model_complete(&self) -> bool {
-        self.status.is_model_complete()
+        self.data.status.is_model_complete()
+    }
+
+    /// Typed terminal read gap when activation settled in an unavailable state.
+    pub fn activation_failure_gap(&self) -> Option<crate::analyzer::QueryReadIncomplete> {
+        match self.status() {
+            SemanticModelOverlayStatus::Unavailable { .. } => Some(
+                crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    crate::analyzer::SemanticEvidenceUnavailableCause::PackActivationFailed(
+                        self.status().cause().unwrap_or_default().into_boxed_str(),
+                    ),
+                ),
+            ),
+            _ => None,
+        }
+    }
+
+    /// The one mapping from a captured activation read to its query overlay read.
+    /// Only genuinely in-progress states map to `Pending`; terminal failures carry
+    /// their typed refusal, and only `NoModels` proves legitimate absence.
+    pub fn overlay_read(&self) -> SemanticModelOverlayRead {
+        match self
+            .snapshot()
+            .and_then(|snapshot| snapshot.semantic_model_overlay())
+        {
+            Some(overlay) => SemanticModelOverlayRead::Published(Arc::clone(overlay)),
+            None => self.overlay_read_without_published_overlay(),
+        }
+    }
+
+    pub(crate) fn overlay_read_without_published_overlay(&self) -> SemanticModelOverlayRead {
+        match self.status() {
+            SemanticModelOverlayStatus::NoModels => SemanticModelOverlayRead::NotSelected,
+            SemanticModelOverlayStatus::Pending { .. } => SemanticModelOverlayRead::Pending(
+                crate::analyzer::QueryReadIncomplete::SemanticModelsPending,
+            ),
+            SemanticModelOverlayStatus::Unavailable { .. } => {
+                SemanticModelOverlayRead::Unavailable(
+                    self.activation_failure_gap()
+                        .expect("unavailable activation status produces a typed failure gap"),
+                )
+            }
+            SemanticModelOverlayStatus::Partial { .. } => SemanticModelOverlayRead::Unavailable(
+                crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    self.status().cause().unwrap_or_default().into(),
+                ),
+            ),
+            SemanticModelOverlayStatus::Ready => SemanticModelOverlayRead::Unavailable(
+                crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "semantic-model declaration overlay was not published".into(),
+                ),
+            ),
+        }
     }
 
     pub fn into_parts(
@@ -237,12 +644,24 @@ impl SemanticModelActivationRead {
         Option<Arc<ActiveSemanticModelSnapshot>>,
         SemanticModelOverlayStatus,
     ) {
-        (self.snapshot, self.status)
-    }
-
-    /// Read an analyzer's publication. A single call to [`Self::reduce`].
-    pub fn capture(analyzer: &dyn IAnalyzer) -> Self {
-        Self::reduce(SemanticModelActivationInput::Detached(analyzer))
+        match Arc::try_unwrap(self.data) {
+            Ok(data) => (
+                match data.publication {
+                    SemanticModelActivationPublication::Ready(snapshot) => Some(snapshot),
+                    SemanticModelActivationPublication::Other(snapshot) => snapshot,
+                },
+                data.status,
+            ),
+            Err(data) => (
+                match &data.publication {
+                    SemanticModelActivationPublication::Ready(snapshot) => {
+                        Some(Arc::clone(snapshot))
+                    }
+                    SemanticModelActivationPublication::Other(snapshot) => snapshot.clone(),
+                },
+                data.status.clone(),
+            ),
+        }
     }
 
     /// The one mapping from activation evidence to status.
@@ -263,7 +682,7 @@ impl SemanticModelActivationRead {
             } => {
                 // An earlier stage may already have published usable models;
                 // the answer uses them, and the status still states the wait.
-                let status = SemanticModelOverlayStatus::Pending {
+                let status = NonReadyActivationStatus::Pending {
                     stage,
                     pending_acquisitions: pending_acquisitions
                         .iter()
@@ -276,105 +695,19 @@ impl SemanticModelActivationRead {
                 };
                 Self::new(analyzer.active_semantic_model_snapshot(), status)
             }
-            SemanticModelActivationInput::NoPublishedOutcome(analyzer) => {
-                let status = SemanticModelOverlayStatus::Unavailable {
-                    reason: "No semantic-model activation result was published for this \
-                             workspace; refresh or restart activation and retry."
-                        .to_owned(),
-                    budget: None,
-                };
-                Self::new(analyzer.active_semantic_model_snapshot(), status)
-            }
             SemanticModelActivationInput::WarmFailed { analyzer, cause } => {
                 // Earlier stages may have published models; the answer uses
                 // them, and the status states the failure.
-                let status = SemanticModelOverlayStatus::Unavailable {
+                let status = NonReadyActivationStatus::Unavailable {
                     reason: cause.to_owned(),
                     budget: None,
                 };
                 Self::new(analyzer.active_semantic_model_snapshot(), status)
             }
-            SemanticModelActivationInput::Stored { status, analyzer } => {
-                let snapshot = analyzer.active_semantic_model_snapshot();
-                // A complete status must describe the publication the answer
-                // uses. An activation that publishes nothing leaves an
-                // earlier publication in place, so a stored `no_models` can
-                // sit beside active models, and a stored `ready` beside none.
-                // The answer still uses what the analyzer serves, as the
-                // session's other queries do; the status names the mismatch.
-                if status.is_model_complete() {
-                    let serves_models = snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| !snapshot.active_models().shards().is_empty());
-                    let stored_ready = matches!(status, SemanticModelOverlayStatus::Ready);
-                    if serves_models != stored_ready {
-                        let reason = if stored_ready {
-                            "The latest semantic-model activation is ready, but this analyzer \
-                             serves no active models; refresh activation and retry."
-                        } else {
-                            "The latest semantic-model activation selected no models, but this \
-                             analyzer still serves active models from an earlier publication; \
-                             refresh activation and retry."
-                        };
-                        return Self::new(
-                            snapshot,
-                            SemanticModelOverlayStatus::Unavailable {
-                                reason: reason.to_owned(),
-                                budget: None,
-                            },
-                        );
-                    }
-                }
-                Self::new(snapshot, status.clone())
-            }
-            SemanticModelActivationInput::Detached(analyzer) => reduce_detached(analyzer),
         }
     }
 }
 
-fn reduce_detached(analyzer: &dyn IAnalyzer) -> SemanticModelActivationRead {
-    // The snapshot is read first and decides Ready/NoModels from its own
-    // shards. Only an absent snapshot consults the overlay read, whose
-    // `NotSelected` is the single authoritative proof of legitimate absence.
-    for _ in 0..2 {
-        if let Some(snapshot) = analyzer.active_semantic_model_snapshot() {
-            let status = if snapshot.active_models().shards().is_empty() {
-                SemanticModelOverlayStatus::NoModels
-            } else {
-                SemanticModelOverlayStatus::Ready
-            };
-            return SemanticModelActivationRead::new(Some(snapshot), status);
-        }
-        match analyzer.semantic_model_overlay_read() {
-            SemanticModelOverlayRead::NotSelected => {
-                return SemanticModelActivationRead::status_only(
-                    SemanticModelOverlayStatus::NoModels,
-                );
-            }
-            SemanticModelOverlayRead::Pending(_) => {
-                return SemanticModelActivationRead::status_only(
-                    SemanticModelOverlayStatus::Pending {
-                        stage: SemanticModelWarmStage::SelectedNotPublished,
-                        pending_acquisitions: Vec::new(),
-                        shipped_pack_acquisition: None,
-                    },
-                );
-            }
-            // A publication appeared between the two reads: capture again.
-            SemanticModelOverlayRead::Published(_) => {}
-        }
-    }
-    SemanticModelActivationRead::unavailable(
-        "The semantic-model publication changed while it was being captured; retry.".to_owned(),
-    )
-}
-
-/// Every explanation whose status makes the runtime incomplete: a pack the
-/// catalog could not supply (`Unavailable`), a conflicting activation control
-/// (`Conflict`), and a held approximate distributed shard
-/// (`ApproximateDistributedBlocked`). These are the statuses the runtime
-/// records when it sets its incomplete flag. Disabled, shadowed, incompatible
-/// and review-gated packs are ordinary outcomes, not gaps.
 fn failed_reasons(
     report: &crate::analyzer::semantic_model::SemanticModelActivationReport,
 ) -> Vec<&str> {
@@ -397,18 +730,17 @@ fn reduce_runtime(
     ecosystems: &[DependencyPackEcosystemOutcome],
     runtime: Option<&SemanticModelRuntimeOutcome>,
 ) -> SemanticModelActivationRead {
-    use SemanticModelOverlayStatus as Status;
+    use NonReadyActivationStatus as Status;
     match runtime {
         Some(SemanticModelRuntimeOutcome::Ready {
             active, snapshot, ..
-        }) => SemanticModelActivationRead::new(
-            Some(Arc::clone(snapshot)),
+        }) => {
             if active.shards().is_empty() {
-                Status::NoModels
+                SemanticModelActivationRead::new(Some(Arc::clone(snapshot)), Status::NoModels)
             } else {
-                Status::Ready
-            },
-        ),
+                SemanticModelActivationRead::ready(Arc::clone(snapshot))
+            }
+        }
         Some(SemanticModelRuntimeOutcome::Incomplete {
             usable: Some(_),
             report,

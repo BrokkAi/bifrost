@@ -11,25 +11,27 @@ use std::str::FromStr;
 
 use brokk_bifrost_analysis::analyzer::Language;
 use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
+use brokk_bifrost_analysis::analyzer::structural::materialization::{
+    DeclarationOrigin, GenerationKind,
+};
+use brokk_bifrost_analysis::analyzer::structural::rewrite_path::RewriteDomainKind;
+use brokk_bifrost_analysis::analyzer::structural::{
+    OwnerRelation, PrecedenceTier, RouteHopKind, SiteClass,
+    occurrences::{Namespace, OccurrenceClass, OccurrenceRole},
+};
 use brokk_bifrost_analysis::analyzer::usages::UsageHitSurface;
 use brokk_bifrost_analysis::schema_version::{SchemaVersionOrigin, SchemaVersionResolution};
-use brokk_bifrost_flow::dataflow::UnmodeledCallBehavior;
-use brokk_bifrost_rql::query::QueryStep;
-use brokk_bifrost_rql::query::sexp::{
-    QueryExprErrorOrigin, code_query_from_expr_with_scope, validate_policy_selector_expr,
-};
-use brokk_bifrost_rql::schema::{
+use brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior;
+use brokk_bifrost_rql_api::query::schema::{
     expand_language_labels, reference_kind_from_label, resolve_rql_schema_version,
     usage_kind_from_label,
 };
-use brokk_bifrost_rql::sexp::{Expr, ExprKind, SexpParseLimits, parse_sexp_with_limits};
-use brokk_bifrost_rql::structural::materialization::{DeclarationOrigin, GenerationKind};
-use brokk_bifrost_rql::structural::rewrite_path::RewriteDomainKind;
-use brokk_bifrost_rql::structural::{
-    MAX_CAPTURE_LENGTH, PrecedenceTier, RouteHopKind,
-    occurrences::{Namespace, OccurrenceClass, OccurrenceRole},
+use brokk_bifrost_rql_api::query::sexp::{
+    QueryExprErrorOrigin, code_query_from_expr_with_scope, validate_policy_selector_expr,
+    validate_policy_selector_plan,
 };
-use brokk_bifrost_rql::structural::{OwnerRelation, SiteClass};
+use brokk_bifrost_rql_api::query::{MAX_CAPTURE_LENGTH, QueryStep};
+use brokk_bifrost_rql_api::sexp::{Expr, ExprKind, SexpParseLimits, parse_sexp_with_limits};
 
 use super::classification::{TextValidationError, validate_single_line_text};
 use super::definition::*;
@@ -52,7 +54,7 @@ pub const MAX_RQLP_SEXP_DEPTH: usize = 128;
 // parser ceiling non-binding; there is no smaller policy-authoring node limit.
 pub const MAX_RQLP_SEXP_NODES: usize = MAX_RQLP_SOURCE_BYTES;
 pub const MAX_RQLP_SOURCE_DIAGNOSTICS: usize = 64;
-pub const MAX_POLICY_SOURCE_IDENTITY_BYTES: usize = 1_024;
+pub use brokk_bifrost_policy_api::MAX_POLICY_SOURCE_IDENTITY_BYTES;
 
 const MAX_HUMAN_NAME_BYTES: usize = 256;
 const MAX_DISPLAY_TEXT_BYTES: usize = MAX_POLICY_DISPLAY_TEXT_BYTES;
@@ -60,57 +62,7 @@ const MAX_STRING_VECTOR_ENTRIES: usize = MAX_POLICY_SET_ITEMS;
 const MAX_PREDICATE_DEPTH: usize = MAX_POLICY_PREDICATE_DEPTH;
 const MAX_PREDICATE_NODES: usize = MAX_POLICY_PREDICATE_NODES;
 
-/// Stable identity supplied by the embedding for source diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PolicySourceIdentity(Box<str>);
-
-impl PolicySourceIdentity {
-    pub fn new(identity: impl AsRef<str>) -> Self {
-        Self(identity.as_ref().into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<&str> for PolicySourceIdentity {
-    fn from(value: &str) -> Self {
-        Self::new(value)
-    }
-}
-
-impl From<String> for PolicySourceIdentity {
-    fn from(value: String) -> Self {
-        Self(value.into_boxed_str())
-    }
-}
-
-impl fmt::Display for PolicySourceIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// Validation failures for embedding- and workspace-supplied source labels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicySourceIdentityError {
-    Empty,
-    TooLong,
-    ControlCharacter,
-}
-
-impl fmt::Display for PolicySourceIdentityError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Empty => "policy source identity must not be empty",
-            Self::TooLong => "policy source identity must be at most 1024 bytes",
-            Self::ControlCharacter => "policy source identity must not contain control characters",
-        })
-    }
-}
-
-impl std::error::Error for PolicySourceIdentityError {}
+pub use brokk_bifrost_policy_api::{PolicySourceIdentity, PolicySourceIdentityError};
 
 pub(crate) fn validate_policy_source_identity(
     identity: &PolicySourceIdentity,
@@ -154,12 +106,7 @@ pub struct PolicySourceFix {
     pub edit: PolicySourceEdit,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PolicySourceRelatedDiagnostic {
-    pub source: PolicySourceIdentity,
-    pub range: Range<usize>,
-    pub message: String,
-}
+pub use brokk_bifrost_policy_api::PolicySourceRelatedDiagnostic;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicySourceDiagnostic {
@@ -917,12 +864,27 @@ fn keyword_completion(
     }
 }
 
+pub(crate) fn required_policy_schema_for_selector(
+    query: &brokk_bifrost_rql_api::query::CodeQuery,
+) -> u32 {
+    let mut pending = vec![&query.plan];
+    while let Some(plan) = pending.pop() {
+        if plan.steps.iter().any(|step| {
+            matches!(step, brokk_bifrost_rql_api::query::QueryStep::ResolvedValue(filter) if filter.access.is_some())
+        }) {
+            return 5;
+        }
+        pending.extend(plan.source.child_plans());
+    }
+    1
+}
+
 fn policy_document_required_schema_version(document: &RqlpDocument) -> u32 {
     fn projected(port: &PolicyPort) -> bool {
         matches!(port, PolicyPort::ReturnValue { path: Some(_) })
     }
 
-    fn taint_has_projection(spec: &TaintPolicySpec) -> bool {
+    fn taint_has_port(spec: &TaintPolicySpec, predicate: fn(&PolicyPort) -> bool) -> bool {
         let sources = spec
             .sources
             .entries
@@ -987,28 +949,52 @@ fn policy_document_required_schema_version(document: &RqlpDocument) -> u32 {
                 spec.entry_points
                     .entries
                     .iter()
-                    .map(|entry| &entry.parameter),
+                    .filter_map(|entry| match &entry.binding {
+                        TaintEntryPointBinding::ExecutionRoot => None,
+                        TaintEntryPointBinding::ParameterSource { parameter, .. } => {
+                            Some(parameter)
+                        }
+                    }),
             )
             .chain(transforms)
             .chain(models)
             .chain(writes)
             .chain(reads)
-            .any(projected)
+            .any(predicate)
     }
 
+    let sink_has_field = |spec: &TaintPolicySpec| {
+        spec.sinks
+            .entries
+            .iter()
+            .any(|sink| matches!(sink.dangerous_operand, PolicyPort::FieldOf { .. }))
+    };
+    let has_field = match document {
+        RqlpDocument::Policy { definition } => definition
+            .analysis
+            .taint_shaped_spec()
+            .is_some_and(sink_has_field),
+        RqlpDocument::EndpointSet { definition } => sink_has_field(&definition.spec),
+        RqlpDocument::Endpoint { .. } | RqlpDocument::DeclarationSelection { .. } => false,
+    };
     let has_projection = match document {
         RqlpDocument::Policy { definition } => definition
             .analysis
             .taint_shaped_spec()
-            .is_some_and(taint_has_projection),
+            .is_some_and(|spec| taint_has_port(spec, projected)),
         RqlpDocument::Endpoint { definition } => matches!(
             definition.binding,
             PolicyEndpointBinding::ReturnValue { path: Some(_) }
         ),
-        RqlpDocument::EndpointSet { definition } => taint_has_projection(&definition.spec),
+        RqlpDocument::EndpointSet { definition } => taint_has_port(&definition.spec, projected),
         RqlpDocument::DeclarationSelection { .. } => false,
     };
-    if has_projection {
+    if has_field {
+        super::schema::FIELD_PORT_SCHEMA_VERSION
+    } else if matches!(document, RqlpDocument::Policy { definition } if definition.metadata.certainty_reason.is_some())
+    {
+        3
+    } else if has_projection {
         super::schema::PROJECTED_RETURN_VALUE_SCHEMA_VERSION
     } else {
         1
@@ -1017,6 +1003,7 @@ fn policy_document_required_schema_version(document: &RqlpDocument) -> u32 {
 
 struct Decoder {
     schema_version: u32,
+    selector_required_schema: u32,
     identity: PolicySourceIdentity,
     source_map: Vec<PolicySourceMapEntry>,
     unresolved_file_selectors: Vec<UnresolvedPolicySelectorReference>,
@@ -1043,6 +1030,7 @@ impl Decoder {
     fn new(identity: PolicySourceIdentity) -> Self {
         Self {
             schema_version: super::schema::POLICY_SCHEMA_VERSION,
+            selector_required_schema: 1,
             identity,
             source_map: Vec::new(),
             unresolved_file_selectors: Vec::new(),
@@ -1120,9 +1108,11 @@ impl Decoder {
         if schema_resolution.origin == SchemaVersionOrigin::ImplicitCompatible {
             // Infer only from decoded constructs, so an additive syntax
             // version cannot rotate identities for untouched policies.
-            schema_resolution =
-                infer_policy_schema_version(policy_document_required_schema_version(&document))
-                    .expect("the decoded policy vocabulary has a compatible schema");
+            schema_resolution = infer_policy_schema_version(
+                policy_document_required_schema_version(&document)
+                    .max(self.selector_required_schema),
+            )
+            .expect("the decoded policy vocabulary has a compatible schema");
             match &mut document {
                 RqlpDocument::Policy { definition } => {
                     definition.schema_version = schema_resolution
@@ -1231,6 +1221,38 @@ impl Decoder {
                 Ok(text)
             })
             .transpose()?;
+        let certainty_reason = fields
+            .get("certainty")
+            .map(|value| {
+                if self.schema_version < 3 {
+                    return Err(source_error(
+                        "certainty-schema-version",
+                        value.range.clone(),
+                        "policy certainty requires schema 3 or newer",
+                    ));
+                }
+                let certainty = RecordCursor::parse(
+                    value,
+                    PolicyRecord::Possible,
+                    DecodeContext::policy(PolicyAnalysisKind::Match),
+                )?;
+                let reason = certainty.required("reason");
+                let text = expect_string(
+                    reason,
+                    "certainty reason",
+                    brokk_bifrost_policy_api::MAX_DECLARED_CERTAINTY_REASON_BYTES,
+                )?;
+                if text.trim().is_empty() {
+                    return Err(source_error(
+                        "empty-certainty-reason",
+                        reason.range.clone(),
+                        "certainty reason must not be blank",
+                    ));
+                }
+                self.map("/certainty/reason", reason);
+                Ok(text)
+            })
+            .transpose()?;
         let metadata = PolicyMetadata {
             id: parse_identifier(fields.required("id"), "policy ID")?,
             name: expect_string(fields.required("name"), "policy name", MAX_HUMAN_NAME_BYTES)?,
@@ -1242,6 +1264,7 @@ impl Decoder {
                 .transpose()?,
             help_uri: fields.get("help-uri").map(decode_help_uri).transpose()?,
             proven_subset_reason,
+            certainty_reason,
             tags: fields
                 .get("tags")
                 .map(|value| decode_string_set(value, "policy tags", 0, MAX_STRING_VECTOR_ENTRIES))
@@ -1658,7 +1681,7 @@ impl Decoder {
             entries_expr,
             "declaration selectors",
             0,
-            brokk_bifrost_rql::query::MAX_QUERY_BRANCHES,
+            brokk_bifrost_rql_api::query::MAX_QUERY_BRANCHES,
         )?;
         if entries.is_empty() {
             return Err(source_error(
@@ -1914,6 +1937,11 @@ impl Decoder {
             PolicyAnalysisKind::Match => PolicyAnalysis::Match {
                 spec: MatchPolicySpec {
                     guards,
+                    barrier_out_at_sinks: fields
+                        .get("barrier-out-at-sinks")
+                        .map(|value| decode_boolean(value, "barrier-out-at-sinks"))
+                        .transpose()?
+                        .unwrap_or(false),
                     selector: self.decode_selector(
                         fields.required("selector"),
                         DecodeContext::policy(kind),
@@ -3369,8 +3397,27 @@ impl Decoder {
             MAX_DISPLAY_TEXT_BYTES,
         )?;
         let categories = decode_id_set(fields.required("categories"), "sink categories", 1, 64)?;
-        let (selector, dangerous_operand) =
-            self.decode_selector_and_port(&fields, context, &selector_path, "dangerous-operand")?;
+        let selector =
+            self.decode_selector(fields.required("selector"), context, &selector_path)?;
+        let dangerous_operand = decode_binding(
+            self.schema_version,
+            fields.required("dangerous-operand"),
+            context,
+            PolicyValueShape::SinkPolicyPort,
+        )
+        .map(decoded_binding_to_port)?;
+        if let PolicyPort::FieldOf { base, .. } = &dangerous_operand
+            && !matches!(
+                base.as_ref(),
+                PolicyPort::ArgumentIndex { .. } | PolicyPort::ArgumentName { .. }
+            )
+        {
+            return Err(source_error(
+                "binding-not-allowed",
+                fields.required("dangerous-operand").range.clone(),
+                "a sink field must be of an argument",
+            ));
+        }
         Ok(TaintSinkSpec {
             id,
             display_name,
@@ -3571,11 +3618,24 @@ impl Decoder {
         let context = DecodeContext::policy(PolicyAnalysisKind::Taint);
         let fields = RecordCursor::parse(expr, PolicyRecord::EntryPoint, context)?;
         let (id, selector_path) = self.decode_local_taint_entry(&fields, path, "entry-point ID")?;
+        let binding = match (fields.get("parameter"), fields.get("labels")) {
+            (None, None) => TaintEntryPointBinding::ExecutionRoot,
+            (Some(parameter), Some(labels)) => TaintEntryPointBinding::ParameterSource {
+                parameter: decode_entry_point_parameter(parameter, context)?,
+                labels: decode_id_set(labels, "entry-point labels", 1, 64)?,
+            },
+            _ => {
+                return Err(source_error(
+                    "incomplete-entry-point-binding",
+                    expr.range.clone(),
+                    "entry-point requires both :parameter and non-empty :labels, or neither",
+                ));
+            }
+        };
         Ok(TaintEntryPointSpec {
             id,
             selector: self.decode_selector(fields.required("selector"), context, &selector_path)?,
-            parameter: decode_entry_point_parameter(fields.required("parameter"), context)?,
-            labels: decode_id_set(fields.required("labels"), "entry-point labels", 1, 64)?,
+            binding,
         })
     }
 
@@ -5320,6 +5380,21 @@ impl Decoder {
                         None => source_error("invalid-inline-rql", error.range, message),
                     }
                 })?;
+                let required_schema = required_policy_schema_for_selector(&query);
+                if self.schema_version < required_schema {
+                    return Err(source_error(
+                        "resolved-value-access-schema-version",
+                        query_expr.range.clone(),
+                        format!(
+                            "resolved-value access requires policy schema {required_schema} or newer; document is pinned to {}",
+                            self.schema_version
+                        ),
+                    ));
+                }
+                self.selector_required_schema = self.selector_required_schema.max(required_schema);
+                validate_policy_selector_plan(&query, query_expr).map_err(|error| {
+                    source_error("join-not-supported-in-policy", error.range, error.message)
+                })?;
                 self.map(
                     format!("{path}/schema_version"),
                     fields.get("schema-version").unwrap_or(&Expr {
@@ -6190,7 +6265,7 @@ fn decode_declaration_selection_language(expr: &Expr) -> Result<Language, Policy
 /// The check reads the canonical query projection, so every constraint a
 /// future RQL pattern field adds is rejected until it is admitted here.
 fn validate_exact_declaration_selector(
-    query: &brokk_bifrost_rql::structural::CodeQuery,
+    query: &brokk_bifrost_rql_api::query::CodeQuery,
     language: Language,
 ) -> Result<(), (&'static str, String)> {
     const NOT_EXACT: &str = "declaration-selection-not-exact";
@@ -6832,6 +6907,18 @@ fn decode_binding(
         ));
     }
     if record == PolicyRecord::Field {
+        if value_shape == PolicyValueShape::SinkPolicyPort
+            && schema_version < super::schema::FIELD_PORT_SCHEMA_VERSION
+        {
+            return Err(source_error(
+                "field-port-schema-version",
+                expr.range.clone(),
+                format!(
+                    "field sink ports require policy schema {} or newer; document is pinned to {schema_version}",
+                    super::schema::FIELD_PORT_SCHEMA_VERSION
+                ),
+            ));
+        }
         let name = expect_string(fields.required("name"), "field name", MAX_HUMAN_NAME_BYTES)?;
         let of = fields.required("of");
         let base = decode_binding(
@@ -6867,7 +6954,9 @@ fn decode_binding(
         }
         if !matches!(
             value_shape,
-            PolicyValueShape::PolicyPort | PolicyValueShape::EndpointBinding
+            PolicyValueShape::PolicyPort
+                | PolicyValueShape::SinkPolicyPort
+                | PolicyValueShape::EndpointBinding
         ) {
             return Err(source_error(
                 "binding-not-allowed",
@@ -7170,7 +7259,7 @@ fn decode_selector_where_atoms(field: &Expr) -> Result<Vec<Expr>, PolicySourceEr
     let mut globs = Vec::with_capacity(entries.len());
     for atom in entries {
         let text = expect_string(atom, "where glob", MAX_DISPLAY_TEXT_BYTES)?;
-        brokk_bifrost_rql::compile_path_glob(&text).map_err(|message| {
+        brokk_bifrost_rql_api::query::compile_path_entry(&text).map_err(|message| {
             source_error("invalid-shared-selector-scope", atom.range.clone(), message)
         })?;
         globs.push(atom.clone());
@@ -7184,7 +7273,7 @@ fn decode_selector_where_atoms(field: &Expr) -> Result<Vec<Expr>, PolicySourceEr
 /// errors.
 fn shared_scope_error_target(
     context: &PolicySelectorContext,
-    error: &brokk_bifrost_rql::query::sexp::QueryExprError,
+    error: &brokk_bifrost_rql_api::query::sexp::QueryExprError,
 ) -> Option<(&'static str, Range<usize>)> {
     if error.origin != QueryExprErrorOrigin::SharedScope {
         return None;
@@ -8758,11 +8847,79 @@ mod tests {
     use super::*;
     use crate::test_support::error_at as assert_error_token;
     use brokk_bifrost_analysis::schema_version::SchemaVersionOrigin;
-    use brokk_bifrost_rql::QueryStep;
+    use brokk_bifrost_rql_api::query::QueryStep;
     use brokk_bifrost_test_macros::hardwon;
 
     fn parse(source: &str) -> Result<ParsedRqlpDocument, PolicySourceError> {
         parse_rqlp_source(source, PolicySourceIdentity::new("test.rqlp"))
+    }
+
+    #[test]
+    fn policy_certainty_schema_and_reason_validation() {
+        let base = r#"(policy :id "test.certainty" :name "Test" :message "M" :severity warning :analysis (analysis :type match :selector (rql (call))))"#;
+        let declared = base.replace(
+            ":analysis",
+            ":certainty (possible :reason \"review the match\") :analysis",
+        );
+        assert_eq!(parse(&declared).unwrap().schema_resolution().version, 3);
+        assert_eq!(parse(base).unwrap().schema_resolution().version, 1);
+        for pin in [1, 2] {
+            let pinned = declared.replacen("(policy", &format!("(policy :schema-version {pin}"), 1);
+            assert_eq!(
+                parse(&pinned).unwrap_err().diagnostic.code,
+                "certainty-schema-version"
+            );
+        }
+        for invalid in ["", "   ", "line\\nnext", &"a".repeat(513)] {
+            let text = declared.replace("review the match", invalid);
+            assert!(parse(&text).is_err(), "accepted {invalid:?}");
+        }
+        assert!(parse(&declared.replace("(possible :reason", "(definite :reason")).is_err());
+    }
+
+    #[test]
+    fn resolved_value_access_requires_policy_schema_five() {
+        let query = "(rql (resolved-value :resolves-to target :proof exact :access read (language python (decorator))))";
+        let documents = [
+            (
+                "policy",
+                format!(
+                    r#"(policy :id "test.access" :name "Access" :message "m" :severity warning :analysis (analysis :type match :selector {query}))"#
+                ),
+            ),
+            (
+                "policy",
+                format!(
+                    r#"(policy :id "test.access" :name "Access" :message "m" :severity warning :analysis (analysis :type assertion (bind :name candidate :query {query})))"#
+                ),
+            ),
+            (
+                "endpoint",
+                format!(
+                    r#"(endpoint :id "test.access" :name "Access" :display-name "Access" :role source :categories [test] :selector {query} :binding matched-value :supersedes [])"#
+                ),
+            ),
+        ];
+        for (head, source) in documents {
+            assert_eq!(parse(&source).unwrap().schema_resolution().version, 5);
+            let pinned = source.replacen(
+                &format!("({head}"),
+                &format!("({head} :schema-version 4"),
+                1,
+            );
+            assert_eq!(
+                parse(&pinned).unwrap_err().diagnostic.code,
+                "resolved-value-access-schema-version"
+            );
+            let current = source.replacen(
+                &format!("({head}"),
+                &format!("({head} :schema-version 5"),
+                1,
+            );
+            assert_eq!(parse(&current).unwrap().schema_resolution().version, 5);
+            let bare = source.replace(" :access read", "");
+            assert_eq!(parse(&bare).unwrap().schema_resolution().version, 1);
+        }
     }
 
     #[test]
@@ -9509,10 +9666,10 @@ mod tests {
         assert!(matches!(
             query.plan.steps.as_slice(),
             [
-                brokk_bifrost_rql::structural::QueryStep::CallShape,
-                brokk_bifrost_rql::structural::QueryStep::CallBindings,
-                brokk_bifrost_rql::structural::QueryStep::ResolvedCall(_),
-                brokk_bifrost_rql::structural::QueryStep::CallArgument(_),
+                brokk_bifrost_rql_api::query::QueryStep::CallShape,
+                brokk_bifrost_rql_api::query::QueryStep::CallBindings,
+                brokk_bifrost_rql_api::query::QueryStep::ResolvedCall(_),
+                brokk_bifrost_rql_api::query::QueryStep::CallArgument(_),
             ]
         ));
     }
@@ -9660,6 +9817,18 @@ mod tests {
         assert_eq!(schema.version, 1);
         assert_eq!(schema.origin, SchemaVersionOrigin::Explicit);
         assert_eq!(entry_range("/analysis/selector/schema_version"), pin_range);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17890: targeted external selectors were rejected before shared Rust scope was applied"
+    )]
+    fn targeted_external_selector_uses_effective_shared_scope() {
+        let source = r#"(policy :id "shared.target" :name "Shared target" :message "m" :severity warning :analysis (analysis :type match :languages [rust] :selector (rql (exact-external-callee :resolves-to "pkg.call" (call-shape (call))))))"#;
+        parse(source).expect("shared Rust scope admits selector");
+        let python = source.replace("[rust]", "[python]");
+        let error = parse(&python).expect_err("shared Python scope must be rejected");
+        assert!(error.diagnostic.message.contains("Rust-only"), "{error:?}");
     }
 
     #[test]
@@ -10315,7 +10484,21 @@ mod tests {
                   :to (field :name "payload" :of receiver)
                   :labels [secret] :effect propagate)])])"#,
         );
-        parse(&accepted).expect("field write destinations parse");
+        assert_eq!(
+            parse(&accepted)
+                .expect("field write destinations parse")
+                .schema_resolution()
+                .version,
+            1
+        );
+        for version in [1, 2, 3, 4, 5] {
+            let pinned = accepted.replacen(
+                "(policy ",
+                &format!("(policy :schema-version {version} "),
+                1,
+            );
+            assert_eq!(parse(&pinned).unwrap().schema_resolution().version, version);
+        }
 
         // A field port is not an input port.
         let field_input = taint_policy(
@@ -10456,5 +10639,61 @@ mod tests {
                 .is_none()
         );
         assert!(canonical["analysis"]["transforms"][0].get("adds").is_none());
+    }
+}
+
+#[cfg(test)]
+mod issue_17731_sink_only_field_ports {
+    use super::{PolicySourceIdentity, parse_rqlp_source};
+
+    #[test]
+    fn field_ports_are_rejected_outside_sink_operands() {
+        let base = r#"(policy :schema-version 4 :id "test.options-object" :name "Options object" :message "Input reaches file" :severity warning
+  :analysis (analysis :type taint :mode may :call-modeling (call-modeling :unmodeled optimistic)
+    :sources (endpoint-set :entries [(source :id input :display-name "Input" :categories [input.user]
+      :selector (rql :schema-version 1 (language javascript (call :callee (name "source"))))
+      :bind return-value :labels [untrusted])])
+    :sinks (endpoint-set :entries [(sink :id file :display-name "File" :categories [sink.data]
+      :selector (rql :schema-version 1 (call-argument :formal-index 0 (call-bindings (call-shape (language javascript (call :callee (name "x")))))))
+      :dangerous-operand (field :name "file" :of (argument :index 0)) :accepts [untrusted])])))
+"#;
+        let source_bad = base.replace(
+            ":bind return-value",
+            ":bind (field :name \"file\" :of (argument :index 0))",
+        );
+        let parsed = parse_rqlp_source(base, PolicySourceIdentity::new("good")).unwrap();
+        assert_eq!(parsed.schema_resolution().version, 4);
+        let old = base.replace("(policy :schema-version 4", "(policy :schema-version 3");
+        let error = parse_rqlp_source(&old, PolicySourceIdentity::new("old")).unwrap_err();
+        assert_eq!(error.diagnostic.code, "field-port-schema-version");
+        let inferred = base.replace("(policy :schema-version 4", "(policy");
+        assert_eq!(
+            parse_rqlp_source(&inferred, PolicySourceIdentity::new("inferred"))
+                .unwrap()
+                .schema_resolution()
+                .version,
+            4
+        );
+        assert!(parse_rqlp_source(&source_bad, PolicySourceIdentity::new("bad-source")).is_err());
+        for entry in [
+            ":sanitizers (endpoint-set :entries [(sanitizer :id s :selector (rql :schema-version 1 (call)) :input PORT :output (argument :index 0) :removes [untrusted])])",
+            ":transforms (endpoint-set :entries [(transform :id t :selector (rql :schema-version 1 (call)) :input PORT :output (argument :index 0) :adds [untrusted])])",
+            ":sanitizers (endpoint-set :entries [(sanitizer :id s :selector (rql :schema-version 1 (call)) :input (argument :index 0) :output PORT :removes [untrusted])])",
+            ":transforms (endpoint-set :entries [(transform :id t :selector (rql :schema-version 1 (call)) :input (argument :index 0) :output PORT :adds [untrusted])])",
+        ] {
+            let doc = format!(
+                "(policy :schema-version 4 :id \"test.field-other\" :name \"Other\" :message \"M\" :severity warning :analysis (analysis :type taint :mode may :sources (endpoint-set) :sinks (endpoint-set) {entry}))"
+            );
+            let good = doc.replace("PORT", "(argument :index 0)");
+            let bad = doc.replace("PORT", "(field :name \"file\" :of (argument :index 0))");
+            assert!(
+                parse_rqlp_source(&good, PolicySourceIdentity::new("good")).is_ok(),
+                "{good}"
+            );
+            assert!(
+                parse_rqlp_source(&bad, PolicySourceIdentity::new("bad")).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

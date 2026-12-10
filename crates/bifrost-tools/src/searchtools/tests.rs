@@ -404,6 +404,7 @@ fn complete_symbol_index_skips_enclosing_owner_regex_scan() {
         not_found: vec![crate::searchtools::selectors::NotFoundInput {
             input: "missing.Owner.member".to_string(),
             note: None,
+            analyzer_owned: None,
         }],
         ambiguous: Vec::new(),
         ambiguous_paths: Vec::new(),
@@ -809,6 +810,7 @@ fn usage_row(path: &str, line: usize) -> UsageHitRow {
         reason_kind: None,
         snippet: "target();".to_string(),
         confidence: 1.0,
+        reference_kind: brokk_bifrost_core::analyzer::usages::model::facets_from_classified(None),
     }
 }
 
@@ -844,6 +846,47 @@ fn usage_work_entry(
         incomplete_reason: candidate_files_truncated
             .then_some(ScanUsagesIncompleteReason::CandidateFiles),
     }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15918: a folded request-wide read gap withdrew absence claims but the summary still counted them verified"
+)]
+fn a_folded_read_gap_recounts_the_scan_summary() {
+    // A request-wide gap folded into a complete scan withdraws the absence
+    // claim; the summary counts must follow the entries.
+    use crate::searchtools::summaries::{ReadCompleted, SummaryIncompleteReason};
+    let verified_absent = classify_scan_usages_entry(&usage_work_entry(
+        "target",
+        Vec::new(),
+        0,
+        Vec::new(),
+        false,
+        None,
+    ));
+    assert_eq!(ScanUsagesStatus::VerifiedAbsent, verified_absent.status);
+    let results = vec![verified_absent];
+    let mut scan = crate::searchtools::scan_usages::ScanUsagesResult {
+        surface: ScanUsagesSurface::Reference,
+        scope: crate::searchtools::scan_usages::ScanUsagesScope {
+            include_tests: false,
+            whole_workspace: true,
+            session_subset: None,
+            paths: Vec::new(),
+            paths_omitted: None,
+            ignored_paths: None,
+            unmatched_paths: Vec::new(),
+            unmatched_paths_omitted: None,
+        },
+        summary: crate::searchtools::scan_usages::build_scan_usages_summary(&results),
+        results,
+    };
+    assert_eq!(1, scan.summary.verified_absent);
+    scan.mark_read_incomplete(SummaryIncompleteReason::Cancelled);
+    assert_ne!(ScanUsagesStatus::VerifiedAbsent, scan.results[0].status);
+    assert_eq!(0, scan.summary.verified_absent, "{:?}", scan.summary);
+    assert_eq!(1, scan.summary.unverified_absent, "{:?}", scan.summary);
+    assert!(scan.summary.partial);
 }
 
 #[test]
@@ -1037,6 +1080,79 @@ fn scan_usages_classification_matrix_keeps_status_and_completeness_separate() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18371: a source failure remains visible alongside a capped scan"
+)]
+fn scan_usages_cap_with_source_failure_preserves_note() {
+    use brokk_bifrost_core::analyzer::usages::model::FuzzyResult;
+    use brokk_bifrost_core::analyzer::usages::outcome::{
+        GraphUsageOutcome, SourceAcquisitionFailure,
+    };
+    use std::collections::BTreeSet;
+    let target = CodeUnit::new(
+        brokk_bifrost_core::analyzer::ProjectFile::new(std::env::temp_dir(), "target.rs"),
+        CodeUnitType::Function,
+        "pkg",
+        "target",
+    );
+    let outcome = GraphUsageOutcome::source_incomplete(
+        &target,
+        FuzzyResult::TooManyCallsites {
+            short_name: "target".into(),
+            total_callsites: 9,
+            limit: 3,
+            sample_hits: BTreeSet::new(),
+        },
+        vec![SourceAcquisitionFailure {
+            file: target.source().clone(),
+            detail: "source failure".into(),
+        }],
+    );
+    let GraphUsageOutcome::SourceIncomplete { result, .. } = outcome else {
+        panic!("expected incomplete");
+    };
+    let (cap, note) = crate::searchtools::scan_usages::incomplete_cap_and_note(&result);
+    let cap = cap.expect("cap");
+    let state = SymbolUsageRenderState::partial_summary(
+        "target".into(),
+        None,
+        cap.total_callsites,
+        false,
+        0,
+        vec![usage_row("caller.rs", 1)],
+        0,
+        Vec::new(),
+        note,
+        None,
+        Vec::new(),
+        false,
+    );
+    let entry = classify_scan_usages_entry(&ScanUsagesWorkEntry::TooManyCallsites {
+        request: scan_usage_request("target"),
+        state,
+        short_name: "target".into(),
+        total_callsites: cap.total_callsites,
+        limit: cap.limit,
+        target_is_method: false,
+        candidate_files_sample: None,
+    });
+    assert_eq!(entry.status, ScanUsagesStatus::TooManyCallsites);
+    assert_eq!(
+        entry.completion.incomplete_reason(),
+        Some(ScanUsagesIncompleteReason::Callsites)
+    );
+    assert_eq!((entry.total_callsites, entry.limit), (Some(9), Some(3)));
+    assert!(
+        entry
+            .notes
+            .iter()
+            .any(|note| note.contains("post_admission_source_unavailable")
+                && note.contains("source failure")),
+        "{entry:#?}"
+    );
+}
+
+#[test]
 fn scan_usages_classifies_callsite_cap_and_graph_failure_rows() {
     let too_many = classify_scan_usages_entry(&ScanUsagesWorkEntry::TooManyCallsites {
         request: scan_usage_request("target"),
@@ -1057,6 +1173,7 @@ fn scan_usages_classifies_callsite_cap_and_graph_failure_rows() {
         short_name: "target".to_string(),
         total_callsites: 1001,
         limit: 1000,
+        candidate_files_sample: None,
         target_is_method: false,
     });
     assert_eq!(ScanUsagesStatus::TooManyCallsites, too_many.status);
@@ -1424,7 +1541,7 @@ impl DecoderModule {
 )]
 #[test]
 fn python_initialization_walk_stays_near_linear_in_module_size() {
-    use brokk_bifrost_analysis::analyzer::store::python_binding_rows::{
+    use brokk_bifrost_store::analyzer::store::python_binding_rows::{
         take_initialization_edges_for_test, take_initialization_references_visited_for_test,
         take_lookup_steps_for_test,
     };
@@ -1478,8 +1595,8 @@ fn python_initialization_walk_stays_near_linear_in_module_size() {
 )]
 #[test]
 fn python_initialization_walk_stops_where_cancellation_lands() {
-    use brokk_bifrost_analysis::analyzer::store::python_binding_rows::take_initialization_references_visited_for_test as take_visited;
     use brokk_bifrost_core::cancellation::CancellationToken;
+    use brokk_bifrost_store::analyzer::store::python_binding_rows::take_initialization_references_visited_for_test as take_visited;
 
     let mut module = DecoderModule::new(200);
     let warm = module.resolve(None);
@@ -1655,6 +1772,7 @@ fn terminal_navigation_status_cannot_be_resolved_by_semantic_overlay() {
         bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("crate version parses"),
         evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
             language: "go".to_owned(),
             ecosystem: "go-module".to_owned(),
             package: None,
@@ -2092,6 +2210,207 @@ fn widget_search_params(limit: usize) -> SearchSymbolsParams {
 }
 
 #[test]
+fn search_symbols_caches_only_proven_local_production_and_reports_cached_errors() {
+    use brokk_bifrost_analysis::analyzer::{
+        QueryReadIncomplete, SearchSymbolCandidate, SearchSymbolCandidates,
+        SearchSymbolPatternBatch, SearchSymbolTestVerdict,
+    };
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct VerdictAnalyzer {
+        project: Arc<CountingProject>,
+        candidates: Vec<SearchSymbolCandidate>,
+        file_calls: Arc<Mutex<HashMap<ProjectFile, usize>>>,
+        declaration_calls: Arc<AtomicUsize>,
+        errors: Arc<Mutex<Vec<QueryReadIncomplete>>>,
+    }
+    impl CodeUnitIndex for VerdictAnalyzer {
+        fn project(&self) -> &dyn Project {
+            &*self.project
+        }
+        fn languages(&self) -> BTreeSet<Language> {
+            BTreeSet::from([Language::Rust])
+        }
+        fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+            Box::new(std::iter::empty())
+        }
+        fn analyzed_files(&self) -> Vec<ProjectFile> {
+            self.project.files.iter().cloned().collect()
+        }
+        fn search_definitions(&self, _: &str, _: bool) -> BTreeSet<CodeUnit> {
+            BTreeSet::new()
+        }
+        fn enclosing_code_unit(&self, _: &ProjectFile, _: &Range) -> Option<CodeUnit> {
+            None
+        }
+        fn enclosing_code_unit_for_lines(
+            &self,
+            _: &ProjectFile,
+            _: usize,
+            _: usize,
+        ) -> Option<CodeUnit> {
+            None
+        }
+        fn get_skeleton(&self, _: &CodeUnit) -> Option<String> {
+            None
+        }
+        fn get_skeleton_header(&self, _: &CodeUnit) -> Option<String> {
+            None
+        }
+        fn get_sources(&self, _: &CodeUnit, _: bool) -> BTreeSet<String> {
+            BTreeSet::new()
+        }
+    }
+    impl IAnalyzer for VerdictAnalyzer {
+        fn update_with_listing(
+            &self,
+            _: &BTreeSet<ProjectFile>,
+            _: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+        ) -> Self {
+            self.clone()
+        }
+        fn update_all(&self) -> Self {
+            self.clone()
+        }
+        fn is_access_expression(&self, _: &ProjectFile, _: usize, _: usize) -> bool {
+            false
+        }
+        fn find_nearest_declaration(
+            &self,
+            _: &ProjectFile,
+            _: usize,
+            _: usize,
+            _: &str,
+        ) -> Option<DeclarationInfo> {
+            None
+        }
+        fn search_symbol_candidates(
+            &self,
+            _: &SearchSymbolPatternBatch,
+            _: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+        ) -> SearchSymbolCandidates {
+            SearchSymbolCandidates::complete(self.candidates.clone(), self.candidates.len())
+        }
+        fn in_test_region(&self, unit: &CodeUnit) -> Result<bool, QueryReadIncomplete> {
+            self.declaration_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(unit.short_name() == "unknown_test")
+        }
+        fn file_is_test_only(&self, file: &ProjectFile) -> Result<bool, QueryReadIncomplete> {
+            *self
+                .file_calls
+                .lock()
+                .unwrap()
+                .entry(file.clone())
+                .or_default() += 1;
+            if file.rel_path() == Path::new("src/bad.rs") {
+                Err(QueryReadIncomplete::StructureUnavailable(file.clone()))
+            } else {
+                Ok(false)
+            }
+        }
+        fn record_query_incomplete(&self, reason: QueryReadIncomplete) {
+            self.errors.lock().unwrap().push(reason);
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let paths = ["src/good.rs", "src/bad.rs", "src/unknown.rs"];
+    let project = Arc::new(CountingProject::new(
+        root.clone(),
+        paths
+            .iter()
+            .map(|path| ProjectFile::new(root.clone(), *path))
+            .collect(),
+    ));
+    let candidates = [
+        (
+            "src/good.rs",
+            "good_a",
+            SearchSymbolTestVerdict::LocalProductionNeedsFileCheck,
+        ),
+        (
+            "src/good.rs",
+            "good_b",
+            SearchSymbolTestVerdict::LocalProductionNeedsFileCheck,
+        ),
+        (
+            "src/bad.rs",
+            "bad_a",
+            SearchSymbolTestVerdict::LocalProductionNeedsFileCheck,
+        ),
+        (
+            "src/bad.rs",
+            "bad_b",
+            SearchSymbolTestVerdict::LocalProductionNeedsFileCheck,
+        ),
+        (
+            "src/unknown.rs",
+            "unknown_keep",
+            SearchSymbolTestVerdict::Unknown,
+        ),
+        (
+            "src/unknown.rs",
+            "unknown_test",
+            SearchSymbolTestVerdict::Unknown,
+        ),
+    ]
+    .into_iter()
+    .map(|(path, name, test_verdict)| SearchSymbolCandidate {
+        code_unit: CodeUnit::new(
+            ProjectFile::new(root.clone(), path),
+            CodeUnitType::Class,
+            "app",
+            name,
+        ),
+        primary_range: Some(Range {
+            start_byte: 0,
+            end_byte: 1,
+            start_line: 1,
+            end_line: 1,
+        }),
+        has_multiple_ranges: false,
+        secondary_range: None,
+        has_more_ranges: false,
+        all_ranges_are_definitions: false,
+        is_type_alias: false,
+        test_verdict,
+    })
+    .collect();
+    let analyzer = VerdictAnalyzer {
+        project,
+        candidates,
+        file_calls: Default::default(),
+        declaration_calls: Default::default(),
+        errors: Default::default(),
+    };
+    let result = search_symbols_with_cap(&analyzer, widget_search_params(100), 100, None);
+    let mut names = result
+        .files
+        .iter()
+        .flat_map(|file| file.classes.iter())
+        .map(|hit| hit.symbol.rsplit('.').next().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["good_a", "good_b", "unknown_keep"]);
+    assert!(
+        result.truncated,
+        "cached failures must make the answer incomplete"
+    );
+    let calls = analyzer.file_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[&ProjectFile::new(root.clone(), "src/good.rs")], 1);
+    assert_eq!(calls[&ProjectFile::new(root, "src/bad.rs")], 1);
+    assert_eq!(analyzer.declaration_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        analyzer.errors.lock().unwrap().len(),
+        2,
+        "each skipped candidate records the cached error"
+    );
+}
+
+#[test]
 fn search_symbols_over_candidate_cap_skips_ranking_and_reports_the_totals() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -2130,6 +2449,55 @@ fn search_symbols_under_candidate_cap_ranks_and_reports_files_as_before() {
     assert_eq!(1, result.total_files);
     assert_eq!(1, result.files.len(), "{:?}", result.files);
     assert_eq!(5, result.files[0].classes.len(), "{:?}", result.files[0]);
+}
+
+#[brokk_bifrost_test_macros::hardwon(
+    "#10746: search_symbols prefetched display symbols once per (file, kind), 100 batches per request"
+)]
+#[test]
+fn search_symbols_prefetches_display_names_across_files_and_kinds() {
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
+    use brokk_bifrost_csharp_analysis::analyzer::csharp::CSharpAdapter;
+
+    let fixture = InlineTestProject::with_language(Language::CSharp)
+        .file(
+            "A.cs",
+            "namespace N { class WidgetA<T> { public void WidgetMethodA() {} } }",
+        )
+        .file(
+            "B.cs",
+            "namespace N { class WidgetB<T> { public void WidgetMethodB() {} } }",
+        )
+        .build();
+    let analyzer = TreeSitterAnalyzer::new(fixture.project_arc(), CSharpAdapter::default());
+    analyzer
+        .test_hooks()
+        .reset_definition_prefetch_batch_count_for_test();
+    let result = search_symbols_with_cancellation(&analyzer, widget_search_params(100), None);
+    assert_eq!(
+        analyzer
+            .test_hooks()
+            .definition_prefetch_batch_count_for_test(),
+        1
+    );
+    assert_eq!(result.files.len(), 2, "{result:?}");
+    let mut names: Vec<_> = result
+        .files
+        .iter()
+        .flat_map(|file| file.classes.iter().chain(&file.functions))
+        .map(|hit| hit.symbol.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "N.WidgetA",
+            "N.WidgetA.WidgetMethodA",
+            "N.WidgetB",
+            "N.WidgetB.WidgetMethodB"
+        ]
+    );
 }
 
 /// #3279: the issue's discovery request spelled its patterns as globs
@@ -2443,4 +2811,290 @@ fn search_symbols_inherits_outer_request() {
         *analyzer.observed_search_request.lock().unwrap(),
         Some(outer.outer_request().id())
     );
+}
+
+#[test]
+fn rust_associated_type_directional_navigation() {
+    use crate::searchtools::navigation::{
+        DefinitionReferenceQuery, GetDefinitionParams, get_declarations_by_location,
+        get_definitions_by_location,
+    };
+    use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+    let source = "pub trait Runner {\n    type Output;\n}\npub struct Service;\nimpl Runner for Service {\n    type Output = i32;\n}\ntype Result = <Service as Runner>::Output;\n";
+    let fixture = AnalyzerFixture::new_for_language(
+        Language::Rust,
+        &[
+            ("src/lib.rs", source),
+            (
+                "src/other.rs",
+                "use crate::Runner; impl<T> Runner for Box<T> { type Output = (); }",
+            ),
+        ],
+    );
+    let analyzer = fixture.analyzer.analyzer();
+    let at = |line| GetDefinitionParams {
+        references: vec![DefinitionReferenceQuery {
+            path: "src/lib.rs".into(),
+            line: Some(line),
+            column: Some(10),
+        }],
+    };
+    use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey};
+    let (declarations, ledger) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
+            analyzer,
+            || get_declarations_by_location(analyzer, at(6)),
+        );
+    assert!(
+        !ledger.keys().iter().any(|key| matches!(
+            key,
+            ReadKey::Lookup {
+                kind: LookupKind::RustBoundTraitImplInventory
+                    | LookupKind::RustUnresolvedTraitImplInventory
+                    | LookupKind::RustMacroExpansionInventory,
+                ..
+            }
+        )),
+        "{:?}",
+        ledger.keys()
+    );
+    assert!(
+        declarations.results[0]
+            .declarations
+            .iter()
+            .any(|target| target.start_line == 2),
+        "{declarations:#?}"
+    );
+    let source_with_blanket = format!("{source}mod other;\n");
+    let blanket_fixture = AnalyzerFixture::new_for_language(
+        Language::Rust,
+        &[
+            ("src/lib.rs", &source_with_blanket),
+            (
+                "src/other.rs",
+                "use crate::Runner; impl<T> Runner for Box<T> { type Output = (); }",
+            ),
+        ],
+    );
+    let blanket_declarations =
+        get_declarations_by_location(blanket_fixture.analyzer.analyzer(), at(6));
+    assert!(
+        blanket_declarations.results[0]
+            .declarations
+            .iter()
+            .any(|target| target.start_line == 2),
+        "{blanket_declarations:#?}"
+    );
+    let definitions = get_definitions_by_location(
+        analyzer,
+        GetDefinitionParams {
+            references: vec![DefinitionReferenceQuery {
+                path: "src/lib.rs".into(),
+                line: Some(8),
+                column: Some(36),
+            }],
+        },
+    );
+    assert!(
+        definitions.results[0]
+            .definitions
+            .iter()
+            .any(|target| target.start_line == 6),
+        "{definitions:#?}"
+    );
+}
+
+#[test]
+fn rust_incomplete_hierarchy_go_to_implementation_notes() {
+    use crate::searchtools::lsp::{LspOperation, LspRequest, lsp};
+    use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    let fixture = AnalyzerFixture::new_for_language(
+        Language::Rust,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"partial\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod missing;\npub trait Runnable {}\npub struct Worker;\nimpl Runnable for Worker {}\n",
+            ),
+        ],
+    );
+    let request = LspRequest {
+        operation: LspOperation::GoToImplementation,
+        file_path: "src/lib.rs".into(),
+        line: 2,
+        character: 11,
+        query: None,
+    };
+    let result = lsp(
+        fixture.analyzer.analyzer(),
+        &request,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(
+        result
+            .notes
+            .iter()
+            .any(|note| note.contains("Note: incomplete (")
+                && note.contains("there may be other implementations")),
+        "{result:#?}"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "a3155833f91e: oversized navigation published resolution before its batch guard"
+)]
+fn definition_and_type_batch_limits_leave_cold_resolution_empty() {
+    use crate::searchtools::navigation::{
+        DefinitionReferenceQuery, GetDefinitionParams, GetTypeParams, TypeReferenceQuery,
+        get_definitions_by_location, get_type_by_location,
+    };
+    use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, WorkspaceAnalyzer};
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Java)
+        .file("A.java", "class A {}\n")
+        .build();
+    let workspace =
+        WorkspaceAnalyzer::build_persisted(fixture.project_dyn(), AnalyzerConfig::default())
+            .unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
+    let count = || {
+        store.conn.execute(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM resolution_fragment_interiors",
+                [],
+                |row| row.get::<_, usize>(0),
+            )
+            .unwrap()
+        })
+    };
+    assert_eq!(count(), 0);
+    let definition = get_definitions_by_location(
+        workspace.analyzer(),
+        GetDefinitionParams {
+            references: vec![
+                DefinitionReferenceQuery {
+                    path: "A.java".into(),
+                    line: Some(1),
+                    column: Some(1)
+                };
+                crate::searchtools::DEFINITION_LOOKUP_MAX_REFERENCES + 1
+            ],
+        },
+    );
+    assert_eq!(definition.results.len(), 1);
+    assert_eq!(
+        definition.results[0].diagnostics[0].kind,
+        "too_many_references"
+    );
+    let types = get_type_by_location(
+        workspace.analyzer(),
+        GetTypeParams {
+            references: vec![
+                TypeReferenceQuery {
+                    path: "A.java".into(),
+                    line: Some(1),
+                    column: Some(1)
+                };
+                crate::searchtools::TYPE_LOOKUP_MAX_REFERENCES + 1
+            ],
+        },
+    );
+    assert_eq!(types.results.len(), 1);
+    assert_eq!(types.results[0].diagnostics[0].kind, "too_many_references");
+    assert_eq!(count(), 0);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "a3155833f91e: cancelled and timed-out preparation lost definition completion reasons"
+)]
+fn definition_preparation_preserves_cancellation_and_timeout() {
+    use crate::searchtools::definitions::{
+        DefinitionContextReferenceQuery, GetDefinitionByReferenceParams,
+        get_definitions_by_reference_with_cancellation,
+    };
+    use crate::searchtools::navigation::{
+        DefinitionReferenceQuery, GetDefinitionParams,
+        get_definitions_by_location_with_cancellation,
+    };
+    use crate::searchtools::selectors::DefinitionLookupIncompleteReason as Reason;
+    use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, WorkspaceAnalyzer};
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Java)
+        .file("A.java", "class A {}\n")
+        .build();
+    let workspace =
+        WorkspaceAnalyzer::build_persisted(fixture.project_dyn(), AnalyzerConfig::default())
+            .unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
+    assert_eq!(
+        store.conn.execute(|conn| conn
+            .query_row(
+                "SELECT count(*) FROM resolution_fragment_interiors",
+                [],
+                |row| row.get::<_, usize>(0)
+            )
+            .unwrap()),
+        0
+    );
+    let pinned = workspace
+        .pin_current_view(&CancellationToken::new())
+        .unwrap();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let timeout = CancellationToken::new().with_timeout(std::time::Duration::ZERO);
+    assert!(timeout.is_cancelled());
+    assert!(timeout.is_timed_out());
+    for (token, reason, kind) in [
+        (&cancelled, Reason::Cancelled, "cancelled"),
+        (
+            &timeout,
+            Reason::TimeBudget,
+            "definition_time_budget_exceeded",
+        ),
+    ] {
+        let location = get_definitions_by_location_with_cancellation(
+            pinned.analyzer().analyzer(),
+            GetDefinitionParams {
+                references: vec![DefinitionReferenceQuery {
+                    path: "A.java".into(),
+                    line: Some(1),
+                    column: Some(7),
+                }],
+            },
+            Some(token),
+        );
+        assert_eq!(location.results[0].status, "cancelled");
+        assert_eq!(
+            location.results[0].completion.incomplete_reason(),
+            Some(reason)
+        );
+        assert_eq!(location.results[0].diagnostics[0].kind, kind);
+        let reference = get_definitions_by_reference_with_cancellation(
+            pinned.analyzer().analyzer(),
+            GetDefinitionByReferenceParams {
+                references: vec![DefinitionContextReferenceQuery {
+                    symbol: "A".into(),
+                    context: "A".into(),
+                    target: "A".into(),
+                }],
+            },
+            Some(token),
+        );
+        assert_eq!(reference.results[0].status, "cancelled");
+        assert_eq!(
+            reference.results[0].completion.incomplete_reason(),
+            Some(reason)
+        );
+        assert_eq!(reference.results[0].diagnostics[0].kind, kind);
+    }
 }

@@ -1,6 +1,6 @@
 //! Complete content publication and captured revision ownership.
 
-use git2::ObjectType;
+#[cfg(test)]
 use git2::Oid;
 
 use rusqlite::OptionalExtension;
@@ -32,190 +32,16 @@ use super::resolution_selection::SelectedResolutionStale;
 use super::resolution_selection::SelectedResolutionUnavailable;
 
 use super::AnalyzerStore;
-use super::PreparedParsedBlob;
+use super::PreparedParsedBlobRows;
 use super::Result;
+use super::StoreError;
 use super::WorkspaceSnapshotId;
 
-#[derive(Debug)]
-#[doc(hidden)]
-pub enum SelectedResolutionOverlayInputsOutcome {
-    Ready {
-        masks: Vec<super::resolution_selection::SelectedResolutionOverlayMask>,
-        content_mounts: Vec<super::resolution_selection::SelectedResolutionContentMountRequest>,
-    },
-    Cancelled,
-    Stale(SelectedResolutionStale),
-    Unavailable(SelectedResolutionUnavailable),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct ResolutionCapsuleKey {
-    pub(crate) host_content_oid: Oid,
-    #[doc(hidden)]
-    pub invocation: SourceOccurrenceId,
-    #[doc(hidden)]
-    pub definition_content_oid: Oid,
-    #[doc(hidden)]
-    pub selected_declaration: SourceDeclarationId,
-    #[doc(hidden)]
-    pub matched_arm_index: usize,
-    pub(crate) producer_epoch: String,
-}
-
-impl ResolutionCapsuleKey {
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn new(
-        host_content_oid: Oid,
-        invocation: SourceOccurrenceId,
-        definition_content_oid: Oid,
-        selected_declaration: SourceDeclarationId,
-        matched_arm_index: usize,
-        producer_epoch: String,
-    ) -> Self {
-        Self {
-            host_content_oid,
-            invocation,
-            definition_content_oid,
-            selected_declaration,
-            matched_arm_index,
-            producer_epoch,
-        }
-    }
-}
-
-impl ResolutionCapsuleKey {
-    pub(crate) fn digest(&self) -> [u8; 32] {
-        let mut hash = CanonicalHasher::new(b"bifrost-resolution-capsule-content:v1");
-        hash.field("host_content_oid", self.host_content_oid.as_bytes());
-        hash.field("invocation", &self.invocation.get().to_be_bytes());
-        hash.field(
-            "definition_content_oid",
-            self.definition_content_oid.as_bytes(),
-        );
-        hash.field(
-            "selected_declaration",
-            &self.selected_declaration.get().to_be_bytes(),
-        );
-        hash.field(
-            "matched_arm_index",
-            &u64::try_from(self.matched_arm_index)
-                .expect("a matched arm index fits u64")
-                .to_be_bytes(),
-        );
-        hash.field("producer_epoch", self.producer_epoch.as_bytes());
-        hash.finish()
-    }
-
-    #[doc(hidden)]
-    pub fn content_oid(&self) -> Result<Oid> {
-        Oid::hash_object(ObjectType::Blob, &self.digest()).map_err(|error| {
-            super::StoreError::new(format!("hash resolution capsule content: {error}"))
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum ResolutionContentInput {
-    Parsed {
-        key: super::BlobKey,
-        semantic_language: super::Language,
-    },
-    Capsule {
-        key: ResolutionCapsuleKey,
-        checkpoint_digest: [u8; 32],
-        host_module_scope: ResolutionScopeId,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct ResolutionContentWitness {
-    #[doc(hidden)]
-    pub owner: WorkspaceSnapshotId,
-    #[doc(hidden)]
-    pub blob_id: i64,
-    #[doc(hidden)]
-    pub key: super::BlobKey,
-    #[doc(hidden)]
-    pub manifest_digest: [u8; 32],
-    manifest_counts: ResolutionManifestCounts,
-    producer_epoch: String,
-    #[doc(hidden)]
-    pub logical_rows: u64,
-    #[doc(hidden)]
-    pub payload_bytes: u64,
-    #[doc(hidden)]
-    pub input: ResolutionContentInput,
-}
-
-impl ResolutionContentWitness {
-    #[doc(hidden)]
-    pub fn owner(&self) -> &WorkspaceSnapshotId {
-        &self.owner
-    }
-    #[doc(hidden)]
-    pub const fn blob_id(&self) -> i64 {
-        self.blob_id
-    }
-    #[doc(hidden)]
-    pub const fn blob_oid(&self) -> Oid {
-        self.key.oid
-    }
-    #[doc(hidden)]
-    pub const fn manifest_digest(&self) -> [u8; 32] {
-        self.manifest_digest
-    }
-    pub(crate) fn manifest_counts(&self) -> &ResolutionManifestCounts {
-        &self.manifest_counts
-    }
-    pub(crate) fn producer_epoch(&self) -> &str {
-        &self.producer_epoch
-    }
-    #[doc(hidden)]
-    pub const fn logical_rows(&self) -> u64 {
-        self.logical_rows
-    }
-    #[doc(hidden)]
-    pub const fn payload_bytes(&self) -> u64 {
-        self.payload_bytes
-    }
-    #[doc(hidden)]
-    pub fn input(&self) -> &ResolutionContentInput {
-        &self.input
-    }
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct PublishedResolutionContent {
-    #[doc(hidden)]
-    pub witness: ResolutionContentWitness,
-    membership: Vec<([u8; 32], SharedNameId)>,
-}
-
-impl PublishedResolutionContent {
-    #[doc(hidden)]
-    pub fn witness(&self) -> &ResolutionContentWitness {
-        &self.witness
-    }
-    #[doc(hidden)]
-    pub fn into_parts(self) -> (ResolutionContentWitness, Vec<([u8; 32], SharedNameId)>) {
-        (self.witness, self.membership)
-    }
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub enum ResolutionContentPublicationOutcome {
-    Ready(Box<PublishedResolutionContent>),
-    Cancelled,
-    Stale(SelectedResolutionStale),
-    Unavailable(SelectedResolutionUnavailable),
-}
-
+pub use brokk_bifrost_resolution::operation::publication::{
+    PublishedResolutionContent, ResolutionCapsuleKey, ResolutionContentInput,
+    ResolutionContentPublicationOutcome, ResolutionContentWitness,
+    SelectedResolutionOverlayInputsOutcome,
+};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolutionCapsuleDeclarationPresentation {
     pub(crate) semantic_key: ResolutionLocalKey,
@@ -403,17 +229,17 @@ fn publication_receipt_tx(
         for (index, count) in counts.iter_mut().enumerate() {
             *count = row.get(index + 4)?;
         }
-        Ok(ResolutionContentWitness {
-            owner: owner.clone(),
+        Ok(ResolutionContentWitness::new(
+            owner.clone(),
             blob_id,
             key,
-            manifest_digest: row.get(0)?,
-            producer_epoch: row.get(1)?,
-            logical_rows: row.get(2)?,
-            payload_bytes: row.get(3)?,
-            manifest_counts: ResolutionManifestCounts::from_array(counts),
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            ResolutionManifestCounts::from_array(counts),
             input,
-        })
+        ))
     })?;
     let mut statement = tx.prepare_cached(
         "SELECT identities.identity_digest, identities.id
@@ -432,10 +258,7 @@ fn publication_receipt_tx(
         membership.push(row?);
     }
     super::csharp_compilation::extent::content_available(tx, &owner.lang, blob_id)?;
-    Ok(Some(PublishedResolutionContent {
-        witness,
-        membership,
-    }))
+    Ok(Some(PublishedResolutionContent::new(witness, membership)))
 }
 
 fn current_content_head(
@@ -458,50 +281,183 @@ fn current_content_head(
     }))
 }
 
+pub(in crate::analyzer::store) fn rust_head_needs_summaries_sql() -> String {
+    let derivation_identity = super::rust_unit_summaries::rust_unit_summary_derivation_identity();
+    let list_digest = super::surface_relations::surface_list_digest("rust");
+    let identity =
+        brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&derivation_identity);
+    let list = brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&list_digest);
+    let integrity = super::rust_crates::derivation::selected_publication_rows_sql!(
+        @integrity "rv", "v", "s", "b.unit_key"
+    );
+    let members =
+        super::surface_relations::rust_members_attached_sql("rv.summary_id", "?1", "?2", "?3");
+    format!(
+        "SELECT
+           NOT EXISTS(SELECT 1 FROM main.rust_unit_manifest_binding_receipts
+             WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3
+               AND derivation_identity=x'{identity}' AND roster='cargo'
+               AND discovery_complete=1)
+           OR NOT EXISTS(SELECT 1 FROM main.rust_unit_manifest_binding_receipts
+             WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3
+               AND derivation_identity=x'{identity}' AND roster='detached'
+               AND discovery_complete=1)
+           OR EXISTS(SELECT 1 FROM main.rust_package_route_active_attempts
+             WHERE workspace_id=?1 AND generation=?2 AND revision=?3)
+           -- Step C validity, evaluated here on main tables only when the
+           -- recorded attempt tuple does not already cover this head.
+           OR EXISTS(
+             SELECT 1 FROM main.rust_unit_manifest_bindings AS invalid
+             WHERE invalid.workspace_id=?1 AND invalid.lang='rust'
+               AND invalid.generation=?2
+               AND invalid.valid_from<=?3
+               AND (invalid.valid_until IS NULL OR ?3<invalid.valid_until)
+               AND (invalid.eligible IS NULL OR invalid.eligible NOT IN (0,1)
+                 OR (invalid.manifest_file_version_id IS NULL AND invalid.eligible<>1)
+                 OR (invalid.manifest_file_version_id IS NOT NULL AND NOT EXISTS(
+                   SELECT 1 FROM main.workspace_file_versions AS f
+                   WHERE f.file_version_id=invalid.manifest_file_version_id
+                     AND f.workspace_id=?1 AND f.lang='rust' AND f.generation=?2
+                     AND f.input_kind='configuration' AND f.file_present=1
+                     AND f.valid_from<=?3
+                     AND (f.valid_until IS NULL OR ?3<f.valid_until)))))
+           OR EXISTS(
+             SELECT 1 FROM main.rust_unit_manifest_bindings AS duplicate
+             WHERE duplicate.workspace_id=?1 AND duplicate.lang='rust'
+               AND duplicate.generation=?2
+               AND duplicate.valid_from<=?3
+               AND (duplicate.valid_until IS NULL OR ?3<duplicate.valid_until)
+             GROUP BY duplicate.unit_key HAVING count(*)<>1)
+           OR EXISTS(
+             SELECT 1 FROM main.rust_unit_manifest_bindings AS b
+             WHERE b.workspace_id=?1 AND b.lang='rust' AND b.generation=?2
+               AND b.valid_from<=?3 AND (b.valid_until IS NULL OR ?3<b.valid_until)
+               AND b.eligible=1
+               AND NOT EXISTS(
+                 SELECT 1
+                 FROM main.rust_resolution_unit_summary_versions AS rv
+                 JOIN main.resolution_unit_summary_versions AS v
+                   ON v.workspace_id=rv.workspace_id AND v.lang=rv.lang
+                  AND v.generation=rv.generation AND v.unit_key=rv.unit_key
+                  AND v.profile_digest=rv.profile_digest
+                  AND v.valid_from=rv.valid_from AND v.summary_id=rv.summary_id
+                 JOIN main.resolution_unit_summaries AS s ON s.summary_id=rv.summary_id
+                 JOIN main.rust_resolution_unit_summary_contexts AS ctx
+                   ON ctx.summary_id=rv.summary_id
+                 WHERE rv.workspace_id=?1 AND rv.lang='rust' AND rv.generation=?2
+                   AND rv.unit_key=b.unit_key
+                   AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until)
+                   AND s.publication_state='complete'
+                   AND s.derivation_identity=x'{identity}'
+                   AND s.producer_epoch=(SELECT producer_epoch
+                       FROM main.resolution_producer_epochs WHERE lang='rust')
+                   AND {integrity}
+                   AND EXISTS(SELECT 1 FROM main.rust_summary_coordinate_families AS seal
+                     WHERE seal.summary_id=rv.summary_id AND seal.family='placement_impl'
+                       AND seal.list_digest=x'{list}')
+                   AND {members}
+               )
+           )"
+    )
+}
+
+/// Writer-side head summary-repair check.
+///
+/// The recorded attempt tuple is one PK read in steady state. Only when it does
+/// not name this head, derivation identity and parsed-content sequence does the
+/// single main-table `EXISTS` run. `sync_parsed_seq` is the sequence observed at
+/// publication time; a no-op cache hit never reaches this function.
 fn rust_head_needs_summaries(
     conn: &rusqlite::Connection,
     head: &WorkspaceSnapshotId,
 ) -> Result<bool> {
-    // Coverage is checked after content publication, including a cache hit:
-    // an earlier attempt can commit the withdrawal and miss its refresh.
-    Ok(conn
+    let derivation_identity = super::rust_unit_summaries::rust_unit_summary_derivation_identity();
+    let recorded = conn
         .prepare_cached(
-            "SELECT EXISTS(
-         SELECT 1 FROM rust_crate_versions AS crate
-         WHERE crate.workspace_id=?1 AND crate.lang='rust' AND crate.generation=?2
-           AND crate.valid_from<=?3 AND (crate.valid_until IS NULL OR ?3<crate.valid_until)
-           AND NOT EXISTS (
-             SELECT 1 FROM resolution_unit_summary_versions AS v
-             WHERE v.workspace_id=crate.workspace_id AND v.lang='rust'
-               AND v.generation=crate.generation AND v.unit_key=crate.crate_key
-               AND v.profile_digest=zeroblob(32)
-               AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until)))",
+            "SELECT head_parsed_seq, summary_attempted_revision,
+                    summary_attempted_derivation_identity, summary_attempted_seq
+             FROM main.rust_crate_reconciliations
+             WHERE workspace_id=?1 AND generation=?2",
         )?
         .query_row(
-            params![head.workspace_id.as_str(), head.generation.0, head.revision],
-            |row| row.get(0),
-        )?)
+            params![head.workspace_id.as_str(), head.generation.0],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((seq, Some(revision), Some(identity), Some(attempted_seq))) = &recorded
+        && *revision == head.revision
+        && identity.as_slice() == derivation_identity.as_slice()
+        && *attempted_seq == *seq
+    {
+        return Ok(false);
+    }
+    let sql = rust_head_needs_summaries_sql();
+    let needs: bool = conn.query_row(
+        &sql,
+        params![head.workspace_id.as_str(), head.generation.0, head.revision],
+        |row| row.get(0),
+    )?;
+    // The roster is complete for this content sequence, so no summary pass is
+    // needed. Record the attempt (conditionally on the observed sequence) to
+    // regain the one-PK-read steady state after later content changes.
+    if !needs && let Some(seq) = recorded.as_ref().map(|row| row.0) {
+        conn.prepare_cached(
+            "UPDATE main.rust_crate_reconciliations
+             SET summary_attempted_revision=?3,
+                 summary_attempted_derivation_identity=?4,
+                 summary_attempted_seq=head_parsed_seq
+             WHERE workspace_id=?1 AND generation=?2 AND revision=?3
+               AND head_parsed_seq=?5",
+        )?
+        .execute(params![
+            head.workspace_id.as_str(),
+            head.generation.0,
+            head.revision,
+            derivation_identity.as_slice(),
+            seq
+        ])?;
+    }
+    Ok(needs)
 }
 
 pub(super) fn publish_selected_parsed_content_conn(
     conn: &mut rusqlite::Connection,
     owner: WorkspaceSnapshotId,
     path: String,
-    prepared: PreparedParsedBlob,
+    prepared: PreparedParsedBlobRows,
     cancellation: CancellationToken,
 ) -> Result<(
     ResolutionContentPublicationOutcome,
     Option<WorkspaceSnapshotId>,
 )> {
+    let Some(resolution) = prepared.resolution.as_ref() else {
+        return Err(StoreError::corrupt(
+            "selected resolution content requires a prepared resolution bundle",
+        ));
+    };
+    if prepared
+        .additional
+        .iter()
+        .any(|fragment| fragment.resolution.is_none())
+    {
+        return Err(StoreError::corrupt(
+            "selected resolution content requires a prepared resolution bundle for each projection",
+        ));
+    }
     let mut refresh_head = None;
     let result = super::resolution::with_resolution_progress_handler(conn, &cancellation, |conn| {
         if cancellation.is_cancelled() {
             return Ok(ResolutionContentPublicationOutcome::Cancelled);
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(outcome) =
-            validate_owner_conn(&tx, &owner, prepared.resolution.producer_epoch())?
-        {
+        if let Some(outcome) = validate_owner_conn(&tx, &owner, resolution.producer_epoch())? {
             return Ok(outcome);
         }
         if prepared.generation != owner.generation || prepared.key.lang != owner.lang {
@@ -530,7 +486,7 @@ pub(super) fn publish_selected_parsed_content_conn(
             tx.rollback()?;
             return Ok(ResolutionContentPublicationOutcome::Cancelled);
         }
-        let blob_id = write?;
+        let (blob_id, known_damaged) = write?;
         root_content_tx(&tx, &owner, blob_id)?;
         let receipt = publication_receipt_tx(
             &tx,
@@ -539,7 +495,7 @@ pub(super) fn publish_selected_parsed_content_conn(
             prepared.key.clone(),
             ResolutionContentInput::Parsed {
                 key: prepared.key.clone(),
-                semantic_language: prepared.resolution.semantic_language(),
+                semantic_language: prepared.semantic_language,
             },
             &cancellation,
         )?;
@@ -556,6 +512,9 @@ pub(super) fn publish_selected_parsed_content_conn(
         {
             refresh_head = Some(head);
         }
+        if known_damaged {
+            super::source_publication::finish_damaged_repair(&tx, &cancellation)?;
+        }
         tx.commit()?;
         if cancellation.is_cancelled() {
             return Ok(ResolutionContentPublicationOutcome::Cancelled);
@@ -565,7 +524,12 @@ pub(super) fn publish_selected_parsed_content_conn(
         )))
     });
     match result {
-        Err(error) if error.is_sqlite_interrupted() && cancellation.is_cancelled() => {
+        // A damaged-source repair reports cancellation between its foreign-key
+        // checks as a cancelled store error; callers expect the typed outcome.
+        Err(error)
+            if (error.is_sqlite_interrupted() || error.is_cancelled())
+                && cancellation.is_cancelled() =>
+        {
             Ok((ResolutionContentPublicationOutcome::Cancelled, None))
         }
         result => result.map(|outcome| (outcome, refresh_head)),
@@ -573,17 +537,26 @@ pub(super) fn publish_selected_parsed_content_conn(
 }
 
 impl AnalyzerStore {
+    /// Test support for the bounded head summary-repair check.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn rust_head_needs_summaries_for_test(&self, head: &WorkspaceSnapshotId) -> Result<bool> {
+        let head = head.clone();
+        self.conn
+            .execute(move |conn| rust_head_needs_summaries(conn, &head))
+    }
+
     fn parsed_content_owner_is_head(&self, owner: &WorkspaceSnapshotId) -> Result<bool> {
         let conn = self.checkout_read_conn()?;
         Ok(current_content_head(&conn, owner)?.as_ref() == Some(owner))
     }
 
     #[doc(hidden)]
-    pub fn publish_selected_parsed_content(
+    pub fn publish_selected_parsed_content_rows(
         &self,
         owner: &WorkspaceSnapshotId,
         persisted_relative_path: &str,
-        prepared: PreparedParsedBlob,
+        prepared: PreparedParsedBlobRows,
         cancellation: &CancellationToken,
     ) -> Result<ResolutionContentPublicationOutcome> {
         // All revisions of this projection share the incarnation, including
@@ -629,7 +602,7 @@ impl AnalyzerStore {
             ResolutionContentInput::Parsed {
                 semantic_language, ..
             } => super::resolution::resolution_bundle_epoch(*semantic_language),
-            ResolutionContentInput::Capsule { key, .. } => &key.producer_epoch,
+            ResolutionContentInput::Capsule { key, .. } => key.producer_epoch(),
         };
         self.admit_cached_selected_content_for_epoch(
             owner,
@@ -673,7 +646,7 @@ impl AnalyzerStore {
                 }
                 ResolutionContentInput::Capsule { key, .. } => {
                     assert_eq!(key.content_oid()?, content_oid, "cached capsule has its derivation OID");
-                    &key.producer_epoch
+                    key.producer_epoch()
                 }
             };
             if let Some(outcome) = validate_owner_conn(&tx, &owner, expected_epoch)? { return Ok(outcome); }
@@ -742,9 +715,9 @@ impl AnalyzerStore {
                            AND definition_content_oid = ?4 AND selected_declaration = ?5
                            AND matched_arm_index = ?6 AND producer_epoch = ?7
                            AND derivation_digest = ?8 AND checkpoint_digest = ?9 AND host_module_scope = ?10)",
-                        params![blob_id, key.host_content_oid.to_string(), key.invocation.get(),
+                        params![blob_id, key.host_content_oid().to_string(), key.invocation.get(),
                             key.definition_content_oid.to_string(), key.selected_declaration.get(),
-                            super::usize_to_i64(key.matched_arm_index)?, key.producer_epoch,
+                            super::usize_to_i64(key.matched_arm_index)?, key.producer_epoch(),
                             key.digest().as_slice(), checkpoint_digest.as_slice(), host_module_scope.get()],
                         |row| row.get(0),
                     )?;
@@ -806,7 +779,7 @@ pub fn prepare_resolution_capsule(
             return Err(error);
         }
     };
-    assert_eq!(key.producer_epoch, bundle.producer_epoch());
+    assert_eq!(key.producer_epoch(), bundle.producer_epoch());
     assert_eq!(bundle.semantic_language(), super::Language::Rust);
     assert!(host_input_start_line >= 1);
     // These maps belong to this one dense capsule preparation and die here.
@@ -914,7 +887,7 @@ pub fn prepare_resolution_capsule(
     };
     let presentation_payload_bytes = 80usize
         .saturating_add(64)
-        .saturating_add(key.producer_epoch.len())
+        .saturating_add(key.producer_epoch().len())
         .saturating_add(
             declarations
                 .iter()
@@ -974,7 +947,7 @@ pub fn verify_capsule_artifact(
                 return Err(error);
             }
         };
-        if bundle.producer_epoch() != key.producer_epoch
+        if bundle.producer_epoch() != key.producer_epoch()
             || bundle.semantic_language() != super::Language::Rust
         {
             return Ok(Mismatch);
@@ -1210,12 +1183,12 @@ fn insert_capsule_presentation_tx(
     )?
     .execute(params![
         blob_id,
-        key.host_content_oid.to_string(),
+        key.host_content_oid().to_string(),
         key.invocation.get(),
         key.definition_content_oid.to_string(),
         key.selected_declaration.get(),
         super::usize_to_i64(key.matched_arm_index)?,
-        key.producer_epoch,
+        key.producer_epoch(),
         key.digest().as_slice(),
         checkpoint_digest.as_slice(),
         host_module_scope.get()
@@ -1338,7 +1311,7 @@ pub(super) fn publish_resolution_capsule_on(
                 owner.lang,
                 owner.generation.0,
                 prepared.bundle.producer_epoch(),
-                key.host_content_oid.to_string(),
+                key.host_content_oid().to_string(),
                 key.invocation.get(),
                 key.definition_content_oid.to_string(),
                 key.selected_declaration.get(),
@@ -1396,7 +1369,7 @@ pub(super) fn publish_resolution_capsule_on(
                            AND site.semantic_key = catalog.local_key AND site.semantic_role = 'definition'
                          WHERE host.blob_oid = ?1 AND host.lang = ?2 AND host.generation = ?3 AND host.parse_variant = x''
                            AND catalog.local_key = ?4 AND catalog.identity_digest IS NOT NULL)",
-                        params![key.host_content_oid.to_string(), owner.lang, owner.generation.0, local.get()],
+                        params![key.host_content_oid().to_string(), owner.lang, owner.generation.0, local.get()],
                         |row| row.get(0),
                     )?;
             if !valid {
@@ -1414,15 +1387,12 @@ pub(super) fn publish_resolution_capsule_on(
     else {
         return Ok(ResolutionContentPublicationOutcome::Cancelled);
     };
-    // A query can retire the references of this exact key only up to one
-    // standard payload statement's worth of rows. Larger work waits for GC.
-    let replacement_id = super::prepare_stale_blob_replacement(
-        &tx,
-        &blob_key,
-        owner.generation,
-        brokk_bifrost_core::cache_gc::QUERY_STALE_REFERRER_ROWS,
-    )?;
+    let replacement_id = super::prepare_stale_blob_replacement(&tx, &blob_key, owner.generation)?;
     if owner.lang == "rust" {
+        super::source_publication::invalidate_rust_head_attempts(
+            &tx,
+            std::slice::from_ref(&oid_text),
+        )?;
         super::unit_summaries::withdraw_versions_of_replaced_blob(
             &tx,
             &oid_text,
@@ -1466,6 +1436,7 @@ pub(super) fn publish_resolution_capsule_on(
             blob_id,
             &owner.lang,
             &prepared.bundle,
+            &mut Default::default(),
             cancellation,
         )?
     {
@@ -1531,14 +1502,14 @@ mod capsule_authentication_tests {
     #[test]
     fn complete_capsule_digest_is_presentation_order_independent_and_rejects_duplicate_keys() {
         let input = ResolutionContentInput::Capsule {
-            key: ResolutionCapsuleKey {
-                host_content_oid: Oid::zero(),
-                invocation: SourceOccurrenceId::new(0),
-                definition_content_oid: Oid::zero(),
-                selected_declaration: SourceDeclarationId::new(0),
-                matched_arm_index: 0,
-                producer_epoch: "test".to_owned(),
-            },
+            key: ResolutionCapsuleKey::new(
+                Oid::zero(),
+                SourceOccurrenceId::new(0),
+                Oid::zero(),
+                SourceDeclarationId::new(0),
+                0,
+                "test".to_owned(),
+            ),
             checkpoint_digest: [2; 32],
             host_module_scope: ResolutionScopeId::new(0),
         };
@@ -1604,5 +1575,113 @@ mod capsule_authentication_tests {
             ))
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod head_summary_plan_tests {
+    use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+
+    #[test]
+    fn head_summary_repair_check_plans_without_automatic_indexes() {
+        let store = super::super::AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let query =
+            super::super::planner_statistics::pinned_plans::pinned("rust_head_summary_repair");
+        let replacement = super::super::planner_statistics::pinned_plans::pinned(
+            "rust_replaced_blob_head_attempts",
+        );
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let details =
+                super::super::planner_statistics::pinned_plans::explain_pin(&conn, &query);
+            assert!(
+                details.iter().all(|detail| !detail.contains("AUTOMATIC")),
+                "{state}: {details:?}"
+            );
+            assert!(
+                details
+                    .iter()
+                    .any(|detail| detail.contains("rust_unit_manifest_bindings")
+                        && detail.contains("USING INDEX")),
+                "{state}: the roster subqueries must seek a bindings index: {details:?}"
+            );
+            let replacement_plan =
+                super::super::planner_statistics::pinned_plans::explain_pin(&conn, &replacement);
+            assert!(
+                replacement_plan
+                    .iter()
+                    .any(|line| line.contains("idx_workspace_file_versions_blob_root"))
+                    && replacement_plan
+                        .iter()
+                        .any(|line| line.contains("SEARCH rec USING PRIMARY KEY")),
+                "{state}: replacement must seek blob users and head attempts: {replacement_plan:?}"
+            );
+            let withdrawal = super::super::planner_statistics::pinned_plans::pinned(
+                "rust_withdrawn_summary_head_attempts",
+            );
+            let withdrawal_plan =
+                super::super::planner_statistics::pinned_plans::explain_pin(&conn, &withdrawal);
+            assert!(
+                withdrawal_plan
+                    .iter()
+                    .any(|line| line.contains("SEARCH rec USING PRIMARY KEY"))
+                    && withdrawal_plan
+                        .iter()
+                        .any(|line| line.contains("SEARCH heads USING PRIMARY KEY"))
+                    && withdrawal_plan
+                        .iter()
+                        .any(|line| line.contains("resolution_unit_summary_members_blob"))
+                    && withdrawal_plan
+                        .iter()
+                        .any(|line| line.contains("resolution_unit_summary_versions_summary")),
+                "{state}: withdrawn versions must seek heads and attempts: {withdrawal_plan:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod source_only_tests {
+    use super::*;
+    use crate::analyzer::store::{GenerationId, WorkspaceId};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: selected publication panicked when a source-only fragment lacked resolution"
+    )]
+    fn selected_parsed_content_rejects_source_only_fragments_before_transaction() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let owner = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId::for_session(),
+            lang: "java".to_owned(),
+            generation: GenerationId::BOOTSTRAP,
+            revision: 1,
+        };
+        let mut source = super::super::tests::empty_publication(Oid::zero(), "java");
+        source.resolution = None;
+        let result = publish_selected_parsed_content_conn(
+            &mut conn,
+            owner.clone(),
+            "Sample.java".into(),
+            source,
+            CancellationToken::new(),
+        );
+        assert!(result.unwrap_err().is_corrupt());
+        assert!(conn.is_autocommit());
+
+        let mut primary = super::super::tests::empty_publication(Oid::zero(), "java");
+        let mut projection = super::super::tests::empty_publication(Oid::zero(), "kotlin");
+        projection.resolution = None;
+        primary.additional.push(projection);
+        let result = publish_selected_parsed_content_conn(
+            &mut conn,
+            owner,
+            "Sample.java".into(),
+            primary,
+            CancellationToken::new(),
+        );
+        assert!(result.unwrap_err().is_corrupt());
+        assert!(conn.is_autocommit());
     }
 }

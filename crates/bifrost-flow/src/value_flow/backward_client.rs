@@ -433,6 +433,12 @@ impl<'plan> BackwardValueFlowProblem<'plan> {
             edge.boundary(),
             edge.kind(),
             demand.carrier,
+        ) || self.plan.closed_call_overwrites(
+            call,
+            edge.kind(),
+            demand.carrier,
+            edge.caller_conversion_may_run_user_code(),
+            edge.closed_call_eligible(),
         );
         // Boundary transfers are structured semantic relations. Enumerating
         // the bounded carrier universe is intentionally conservative but does
@@ -446,6 +452,7 @@ impl<'plan> BackwardValueFlowProblem<'plan> {
                 edge.boundary(),
                 edge.kind(),
                 edge.caller_conversion_may_run_user_code(),
+                edge.closed_call_eligible(),
                 input,
                 |transfer| {
                     if transfer.target == demand.carrier {
@@ -564,7 +571,18 @@ impl<'plan> BackwardValueFlowProblem<'plan> {
                 }
             }
             for demand in after_source {
-                if !self.append_source_meetings(edge.source(), demand.phase, demand, out) {
+                let normal_result_on_exception = self.plan.has_exact_calls()
+                    && edge.kind() == IcfgEdgeKind::CallToExceptionalContinuation
+                    && demand.phase == BackwardValueFlowPhase::AfterEffects
+                    && edge.origin().is_some_and(|call| {
+                        self.plan.is_certified_call(call)
+                            && self
+                                .plan
+                                .is_call_normal_result_carrier(call, demand.carrier)
+                    });
+                if !normal_result_on_exception
+                    && !self.append_source_meetings(edge.source(), demand.phase, demand, out)
+                {
                     return;
                 }
                 let mut before_source = Vec::new();
@@ -652,12 +670,44 @@ impl BackwardDistributiveDataflowProblem for BackwardValueFlowProblem<'_> {
         BackwardValueFlowFact::Zero
     }
 
+    fn withholds_call_entry(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        callee: &crate::analyzer::semantic::ProcedureHandle,
+    ) -> bool {
+        self.plan.withholds_callback_entry(call, callee)
+    }
+
     /// Offer resolved caller-side continuations because the forward client
     /// preserves unrelated carriers there (#2782). The shared per-carrier
     /// predicate still decides whether that identity exists for this demand;
     /// global identities replaced by complete callee transport are suppressed.
     fn resolved_call_to_return(&self) -> bool {
         true
+    }
+
+    fn snapshot_has_closed_calls(&self) -> bool {
+        self.plan.has_exact_calls()
+    }
+
+    fn snapshot_closed_call_eligible(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+        evidence: &crate::analyzer::semantic::IcfgClosedCallEvidence,
+    ) -> bool {
+        self.plan.closed_call_eligible_for_snapshot(call, evidence)
+    }
+
+    fn snapshot_closed_call_requires_evidence(
+        &self,
+        call: &crate::analyzer::semantic::CallSiteHandle,
+    ) -> bool {
+        self.plan.curated_model_for_call(call).is_none()
+            && call
+                .procedure()
+                .semantics()
+                .certified_call(call.id())
+                .is_some()
     }
 
     fn normal_predecessor_flow(
@@ -1097,7 +1147,7 @@ impl fmt::Display for BackwardValueFlowSolveError {
             }
             Self::RootMismatch => formatter.write_str("value-flow root does not match the plan"),
             Self::EdgeKillsUnsupported => formatter
-                .write_str("backward value flow does not support source-selective edge kills"),
+                .write_str("backward value flow does not support source-selective edge kills or activation probes"),
             Self::InvalidResult => formatter.write_str("backward value-flow result is invalid"),
             Self::Snapshot(error) => error.fmt(formatter),
         }

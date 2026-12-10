@@ -9,21 +9,295 @@
 
 use std::str::FromStr;
 
-use brokk_bifrost_rql::structural::search::{
-    CodeQueryCallShapeArgument, CodeQueryClassSetRow, CodeQueryDiagnostic, CodeQueryDiagnosticCode,
-    CodeQueryDiagnosticImpact, CodeQueryFlowCarrierSymbol, CodeQueryFlowCertainty,
-    CodeQueryFlowEndpoint, CodeQueryFlowEvent, CodeQueryFlowReachability, CodeQueryFlowStatus,
-    CodeQueryFlowSymbolSite, CodeQueryResultItem, CodeQueryRowCoverage, CodeQueryRowCoverageExtent,
+use brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain;
+use brokk_bifrost_rql_api::structural::results::{
+    CodeQueryCallShapeArgument, CodeQueryClassSetRow, CodeQueryCompletion, CodeQueryDiagnostic,
+    CodeQueryDiagnosticCode, CodeQueryDiagnosticImpact, CodeQueryFlowCarrierSymbol,
+    CodeQueryFlowCertainty, CodeQueryFlowEndpoint, CodeQueryFlowEvent, CodeQueryFlowReachability,
+    CodeQueryFlowStatus, CodeQueryFlowSymbolSite, CodeQueryRange, CodeQueryResultItem,
+    CodeQueryResultValue, CodeQueryRowCoverage, CodeQueryRowCoverageExtent,
     CodeQuerySemanticCompleteness, CodeQuerySemanticEvidence, CodeQuerySemanticProof,
     CodeQuerySourceSite, CodeQueryTaintFinding, CodeQueryTypestateCertainty,
     CodeQueryTypestateFinding, CodeQueryTypestateFindingKind, CodeQueryTypestateSubject,
-    DetailedCodeQueryDomain, DetailedCodeQueryKey, UnitRowEvidence, UnitRowField,
-    UnitRowIdentities, UnitRowItem, UnitRowScalar,
+    DetailedCodeQueryKey, GapAttribution, GapCapture, GapReceipt, NonEmptyPaths,
 };
-use brokk_bifrost_rql::structural::{CodeQueryCompletion, CodeQueryRange, CodeQueryResultValue};
+use brokk_bifrost_rql_api::structural::search::unit_rows::{
+    UnitRowEvidence, UnitRowField, UnitRowIdentities, UnitRowItem, UnitRowScalar,
+};
 use brokk_bifrost_test_macros::hardwon;
 
 use brokk_bifrost_flow::type_flow::ClassSetStatus;
+
+#[test]
+fn site_constant_scalar_never_equals_raw_string() {
+    use brokk_bifrost_rql_api::structural::results::{CodeQueryRowScalarRef, SiteConstantRef};
+
+    let site = RowScalar::from(CodeQueryRowScalarRef::SiteValue(SiteConstantRef::Str("1")));
+    assert_ne!(site, RowScalar::String("1".into()));
+    assert_ne!(site, RowScalar::DeclarationIdentity("1".into()));
+    let integer = RowScalar::from(CodeQueryRowScalarRef::SiteValue(
+        SiteConstantRef::integer("1", false).unwrap(),
+    ));
+    assert_ne!(site, integer);
+}
+
+#[test]
+fn unknown_site_values_keep_only_presence_per_file() {
+    use brokk_bifrost_analysis::site_context::ProviderErrorKind;
+    use brokk_bifrost_rql_api::structural::results::{
+        CodeQueryRowFieldUnknownReason, SiteValueNotAnalyzedReason, SiteValueUnknownReason,
+    };
+
+    let arg = source(0, "arg");
+    let grouped = group(
+        1,
+        "by-site",
+        &arg,
+        vec![column("arg", "site.value")],
+        vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("one-call", &grouped, "calls", AssertCardinality::Exactly(0));
+    let plan = plan(vec![arg, grouped], vec![check]);
+    let mut rows = (0..4)
+        .map(|i| argument("site", &format!("arg-{i}"), i, None, false))
+        .collect::<Vec<_>>();
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.path = format!("{i}.py").into();
+        let site = row
+            .unknown_fields
+            .iter_mut()
+            .find(|field| field.name.as_ref() == "site.value")
+            .unwrap();
+        site.reason = CodeQueryRowFieldUnknownReason::SiteValue(Box::new(
+            SiteValueUnknownReason::NotAnalyzed {
+                cause: SiteValueNotAnalyzedReason::ProviderFailed {
+                    error: ProviderErrorKind::Internal,
+                    message: "x".repeat(4096).into_boxed_str(),
+                },
+            },
+        ));
+        assert!(row.field_is_unknown("site.value"));
+    }
+    let evidence = rows.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let file_inputs = std::collections::HashMap::from([(
+        name.as_str(),
+        FilePartitionedInput {
+            owner_gaps: None,
+            evidence: &evidence,
+            coverage: None,
+        },
+    )]);
+    let evaluated =
+        evaluate_plan_ir_with_file_inputs(&plan, &inputs, None, Some(&file_inputs)).unwrap();
+    assert!(!evaluated.exhaustive, "{evaluated:?}");
+    assert!(evaluated.violations.is_empty(), "{evaluated:?}");
+    // The relation and each file entry carry no copy of the cause payload.
+    assert_eq!(super::eval::unknown_input_marker_size(), 1);
+}
+
+#[test]
+fn defaulted_site_key_cannot_prove_policy_anti_join_absence() {
+    use brokk_bifrost_rql_api::structural::results::SiteConstant;
+    let binding_row = |id: &str, value: Option<&str>| UnitRowItem {
+        domain: DetailedCodeQueryDomain::CallBinding,
+        path: "app.ts".into(),
+        range: None,
+        evidence: None,
+        coverage: None,
+        fields: std::iter::once(UnitRowField {
+            name: "site_id".into(),
+            value: UnitRowScalar::StableId(id.into()),
+        })
+        .chain(value.map(|value| UnitRowField {
+            name: "site.value".into(),
+            value: UnitRowScalar::SiteValue(SiteConstant::Str(value.into())),
+        }))
+        .collect(),
+        projected_field_names: Vec::new(),
+        unknown_fields: Vec::new(),
+        terminal: None,
+        provenance: Vec::new(),
+        provenance_truncated: false,
+    };
+    let left = domain_source(0, "left", DetailedCodeQueryDomain::CallBinding);
+    let right = domain_source(1, "right", DetailedCodeQueryDomain::CallBinding);
+    let anti = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Anti,
+        vec![IrEquiKey {
+            left: column("left", "site.value"),
+            right: column("right", "site.value"),
+        }],
+    );
+    let grouped = group(
+        3,
+        "by-site",
+        &anti,
+        vec![column("left", "site_id")],
+        vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+    );
+    let check = assertion(
+        "unmatched",
+        &grouped,
+        "calls",
+        AssertCardinality::Exactly(0),
+    );
+    let plan = plan(vec![left, right, anti, grouped], vec![check]);
+    let left_rows = [binding_row("left", Some("written"))];
+    for (right_value, violations, unavailable) in [
+        (None, 0, true),
+        (Some("written"), 0, false),
+        (Some("other"), 1, false),
+    ] {
+        let right_rows = [binding_row("default", right_value)];
+        let result = evaluate(
+            &plan,
+            &[
+                ("left", &left_rows, RelationCoverage::exhaustive()),
+                ("right", &right_rows, RelationCoverage::exhaustive()),
+            ],
+        );
+        assert_eq!(result.violations.len(), violations, "{result:?}");
+        assert_eq!(
+            !result.unmet_obligations.is_empty(),
+            unavailable,
+            "{result:?}"
+        );
+    }
+    let left_rows = [binding_row("default", None)];
+    let right_rows = [binding_row("right", Some("written"))];
+    let result = evaluate(
+        &plan,
+        &[
+            ("left", &left_rows, RelationCoverage::exhaustive()),
+            ("right", &right_rows, RelationCoverage::exhaustive()),
+        ],
+    );
+    assert!(
+        !result.exhaustive && result.violations.is_empty(),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn defaulted_sites_remain_visible_to_null_tests_but_not_group_keys() {
+    let mut row = argument("site", "default", 0, None, false);
+    row.domain = DetailedCodeQueryDomain::CallBinding;
+    row.unknown_fields.clear();
+    row.fields
+        .retain(|field| field.name.as_ref() != "site.value");
+    let rows = [row];
+    for negated in [false, true] {
+        let source = domain_source(0, "item", DetailedCodeQueryDomain::CallBinding);
+        let filtered = filter(
+            1,
+            "filtered",
+            &source,
+            vec![IrPredicate::IsNull {
+                column: column("item", "site.value"),
+                negated,
+            }],
+        );
+        let grouped = group(
+            2,
+            "by-site",
+            &filtered,
+            vec![column("item", "site_id")],
+            vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+        );
+        let check = assertion("check", &grouped, "calls", AssertCardinality::Exactly(0));
+        let plan = plan(vec![source, filtered, grouped], vec![check]);
+        let result = evaluate(&plan, &[("item", &rows, RelationCoverage::exhaustive())]);
+        assert_eq!(result.violations.len(), usize::from(!negated), "{result:?}");
+        assert!(result.exhaustive, "{result:?}");
+    }
+    let source = domain_source(0, "item", DetailedCodeQueryDomain::CallBinding);
+    let grouped = group(
+        1,
+        "by-value",
+        &source,
+        vec![column("item", "site.value")],
+        vec![fold("by-value", "calls", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("check", &grouped, "calls", AssertCardinality::Exactly(0));
+    let plan = plan(vec![source, grouped], vec![check]);
+    let result = evaluate(&plan, &[("item", &rows, RelationCoverage::exhaustive())]);
+    assert!(
+        !result.exhaustive && result.violations.is_empty(),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn defaulted_site_comparison_is_unavailable_unless_another_conjunct_is_false() {
+    use brokk_bifrost_rql_api::structural::results::SiteConstant;
+    let mut known = argument("site", "known", 0, None, false);
+    known.domain = DetailedCodeQueryDomain::CallBinding;
+    known.unknown_fields.clear();
+    known.fields.push(UnitRowField {
+        name: "site.value".into(),
+        value: UnitRowScalar::SiteValue(SiteConstant::Str("written".into())),
+    });
+    let mut missing = known.clone();
+    missing
+        .fields
+        .retain(|field| field.name.as_ref() != "site.value");
+    let left_rows = [known];
+    let right_rows = [missing];
+    for false_conjunct in [false, true] {
+        let left = domain_source(0, "left", DetailedCodeQueryDomain::CallBinding);
+        let right = domain_source(1, "right", DetailedCodeQueryDomain::CallBinding);
+        let joined = join(
+            2,
+            &left,
+            &right,
+            IrJoinKind::Inner,
+            vec![IrEquiKey {
+                left: column("left", "site_id"),
+                right: column("right", "site_id"),
+            }],
+        );
+        let mut predicates = vec![IrPredicate::Compare {
+            left: column("left", "site.value"),
+            op: IrCompareOp::Eq,
+            right: IrOperand::Column(column("right", "site.value")),
+        }];
+        if false_conjunct {
+            predicates.push(IrPredicate::Compare {
+                left: column("left", "site_id"),
+                op: IrCompareOp::Eq,
+                right: IrOperand::Literal(RowLiteral::String("different".into())),
+            });
+        }
+        let filtered = filter(3, "filtered", &joined, predicates);
+        let grouped = group(
+            4,
+            "by-site",
+            &filtered,
+            vec![column("left", "site_id")],
+            vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+        );
+        let check = assertion("check", &grouped, "calls", AssertCardinality::Exactly(0));
+        let plan = plan(vec![left, right, joined, filtered, grouped], vec![check]);
+        let result = evaluate(
+            &plan,
+            &[
+                ("left", &left_rows, RelationCoverage::exhaustive()),
+                ("right", &right_rows, RelationCoverage::exhaustive()),
+            ],
+        );
+        assert!(result.violations.is_empty(), "{result:?}");
+        assert_eq!(result.exhaustive, false_conjunct, "{result:?}");
+    }
+}
 
 use crate::definition::{AssertCardinality, PolicyAssertId, RowBindingName, RowLiteral};
 use crate::finding::PolicyIncompleteReason;
@@ -143,7 +417,13 @@ fn placeholder_site() -> brokk_bifrost_analysis::site_context::SiteContextView {
 /// One call-argument row. That domain is used throughout because it is the one
 /// registry domain carrying an identity, an integer, a nullable string and a
 /// boolean at once, which is exactly the typing surface under test.
-fn argument(site: &str, id: &str, index: usize, name: Option<&str>, spread: bool) -> UnitRowItem {
+pub(super) fn argument(
+    site: &str,
+    id: &str,
+    index: usize,
+    name: Option<&str>,
+    spread: bool,
+) -> UnitRowItem {
     UnitRowItem::project(&CodeQueryResultItem {
         value: CodeQueryResultValue::CallArgument {
             value: Box::new(CodeQueryCallShapeArgument {
@@ -319,6 +599,7 @@ fn file_row_evidence(row: &UnitRowItem) -> UnitRowEvidence {
         identities: UnitRowIdentities::None,
         source_slice_sha256: None,
         provenance: Vec::new(),
+        source_occurrence: None,
     }
 }
 
@@ -326,25 +607,34 @@ fn file_gap(path: Option<&str>) -> CodeQueryDiagnostic {
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         uses_omissions: Vec::new(),
         call_relation_facts: None,
-        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
         code: CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete,
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language: "python",
-        message: "recovered syntax".to_owned(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("recovered syntax"),
         source: None,
         related: Vec::new(),
         exhausted_roots: Vec::new(),
         withheld_rows_path: path.map(str::to_owned),
-        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
         cause_codes: Vec::new(),
     })
+}
+
+fn file_receipt(path: &str) -> GapReceipt {
+    GapReceipt::Gap(GapAttribution::Files(NonEmptyPaths::new(
+        [brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath::new(path).unwrap()]
+            .into_iter()
+            .collect(),
+    )))
 }
 
 #[test]
@@ -379,12 +669,14 @@ fn file_local_absence_uses_only_its_own_coverage() {
     let file_inputs = std::collections::HashMap::from([(
         name.as_str(),
         FilePartitionedInput {
+            owner_gaps: None,
             evidence: &evidence,
             coverage: Some(FilePartitionedCoverage::from_query(
                 &rows,
                 &evidence,
                 &completion,
                 false,
+                &file_receipt("broken.py"),
                 &diagnostics,
             )),
         },
@@ -424,9 +716,8 @@ fn file_local_absence_uses_only_its_own_coverage() {
 #[hardwon("#15246: CE3 - a dropped right row must block its own unmatched Left and Anti witness")]
 fn file_local_join_remembers_dropped_right_rows() {
     use brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionUnknown;
-    use brokk_bifrost_rql::structural::search::{
-        CodeQueryRowFieldUnknownReason, UnitRowUnknownField,
-    };
+    use brokk_bifrost_rql_api::structural::results::CodeQueryRowFieldUnknownReason;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowUnknownField;
     let mut left_rows = [
         argument("left-a", "arg-a", 0, None, false),
         argument("left-b", "arg-b", 0, None, false),
@@ -462,12 +753,14 @@ fn file_local_join_remembers_dropped_right_rows() {
             (
                 name.as_str(),
                 FilePartitionedInput {
+                    owner_gaps: None,
                     evidence,
                     coverage: Some(FilePartitionedCoverage::from_query(
                         rows,
                         evidence,
                         &CodeQueryCompletion::Complete,
                         false,
+                        &GapReceipt::NoGap,
                         &[],
                     )),
                 },
@@ -527,6 +820,7 @@ fn file_local_join_remembers_dropped_right_rows() {
             (
                 names[0].as_str(),
                 FilePartitionedInput {
+                    owner_gaps: None,
                     evidence: &evidence[0],
                     coverage: file_inputs[names[0].as_str()].coverage.clone(),
                 },
@@ -534,12 +828,14 @@ fn file_local_join_remembers_dropped_right_rows() {
             (
                 names[1].as_str(),
                 FilePartitionedInput {
+                    owner_gaps: None,
                     evidence: &unlocated_evidence,
                     coverage: Some(FilePartitionedCoverage::from_query(
                         &unlocated,
                         &unlocated_evidence,
                         &CodeQueryCompletion::Complete,
                         false,
+                        &GapReceipt::NoGap,
                         &[],
                     )),
                 },
@@ -558,6 +854,47 @@ fn file_local_join_remembers_dropped_right_rows() {
 }
 
 #[test]
+#[hardwon("#20030: a memory-only truncation must not report PipelineRowBudget")]
+fn file_coverage_distinguishes_memory_and_row_truncation() {
+    use CodeQueryDiagnosticCode::{ExecutionMemoryBudgetExhausted, PipelineBudgetExhausted};
+    use PolicyIncompleteReason::{ExecutionMemoryBudget, PipelineRowBudget};
+
+    for (codes, expected) in [
+        (
+            vec![ExecutionMemoryBudgetExhausted],
+            vec![ExecutionMemoryBudget],
+        ),
+        (vec![PipelineBudgetExhausted], vec![PipelineRowBudget]),
+        (
+            vec![ExecutionMemoryBudgetExhausted, PipelineBudgetExhausted],
+            vec![ExecutionMemoryBudget, PipelineRowBudget],
+        ),
+        (vec![], vec![PipelineRowBudget]),
+    ] {
+        let completion = CodeQueryCompletion::Incomplete {
+            codes: codes.clone(),
+        };
+        // The receipt comes from the production query path, which attributes
+        // every truncated query globally.
+        let receipt = GapCapture::current(&completion, true, &[]);
+        assert_eq!(receipt, GapReceipt::Gap(GapAttribution::Unknown));
+        let coverage =
+            FilePartitionedCoverage::from_query(&[], &[], &completion, true, &receipt, &[]);
+        let reasons = coverage
+            .effective_for_file(Some("a.py"))
+            .incomplete_reasons();
+        for reason in [ExecutionMemoryBudget, PipelineRowBudget] {
+            assert_eq!(
+                reasons.contains(&reason),
+                expected.contains(&reason),
+                "{codes:?}: {reasons:?}"
+            );
+        }
+        assert!(!coverage.file_is_exhaustive(Some("a.py")), "{codes:?}");
+    }
+}
+
+#[test]
 #[hardwon("#15246: file-local coverage cannot excuse a global or unattributed query gap")]
 fn query_file_coverage_needs_complete_attribution() {
     let code = CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete;
@@ -566,26 +903,40 @@ fn query_file_coverage_needs_complete_attribution() {
     let unaccounted = CodeQueryCompletion::Incomplete {
         codes: vec![code, CodeQueryDiagnosticCode::ExecutionBudgetExhausted],
     };
-    for (completion, truncated, diagnostics) in [
-        (&subset, false, vec![]),
-        (&incomplete, false, vec![]),
-        (&unaccounted, false, vec![file_gap(Some("a.py"))]),
-        (&incomplete, false, vec![file_gap(Some("../a.py"))]),
+    let unknown = GapReceipt::Gap(GapAttribution::Unknown);
+    for (completion, truncated, receipt, diagnostics) in [
+        (&subset, false, &GapReceipt::NoGap, vec![]),
+        (&incomplete, false, &GapReceipt::NoGap, vec![]),
+        (&unaccounted, false, &unknown, vec![file_gap(Some("a.py"))]),
         (
             &incomplete,
             false,
+            &unknown,
+            vec![file_gap(Some("../a.py"))],
+        ),
+        (
+            &incomplete,
+            false,
+            &unknown,
             vec![file_gap(Some("a.py")), file_gap(None)],
         ),
-        (&incomplete, true, vec![file_gap(Some("a.py"))]),
-        (&CodeQueryCompletion::Cancelled, false, vec![]),
+        (&incomplete, true, &unknown, vec![file_gap(Some("a.py"))]),
+        (&CodeQueryCompletion::Cancelled, false, &unknown, vec![]),
         (
             &CodeQueryCompletion::Invalid { codes: vec![code] },
             false,
+            &unknown,
             vec![],
         ),
     ] {
-        let coverage =
-            FilePartitionedCoverage::from_query(&[], &[], completion, truncated, &diagnostics);
+        let coverage = FilePartitionedCoverage::from_query(
+            &[],
+            &[],
+            completion,
+            truncated,
+            receipt,
+            &diagnostics,
+        );
         assert!(!coverage.file_is_exhaustive(Some("b.py")), "{completion:?}");
     }
     let coverage = FilePartitionedCoverage::from_query(
@@ -593,6 +944,7 @@ fn query_file_coverage_needs_complete_attribution() {
         &[],
         &incomplete,
         false,
+        &file_receipt("a.py"),
         &[file_gap(Some("a.py"))],
     );
     assert!(!coverage.file_is_exhaustive(Some("a.py")));
@@ -603,7 +955,7 @@ fn query_file_coverage_needs_complete_attribution() {
 #[test]
 #[hardwon("#15246: a file-attributed gap masked a global declared subset")]
 fn declared_subset_blocks_a_local_absence_verdict_even_with_an_attributed_gap() {
-    use brokk_bifrost_rql::structural::search::code_query_completion;
+    use brokk_bifrost_rql_api::structural::results::code_query_completion;
 
     let plan = counting_plan(AssertCardinality::AtLeast(2));
     let mut row = argument("site", "arg-0", 0, None, false);
@@ -613,10 +965,12 @@ fn declared_subset_blocks_a_local_absence_verdict_even_with_an_attributed_gap() 
     let declared_subset = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         code: CodeQueryDiagnosticCode::CallRelationCandidatesOmitted,
         impact: CodeQueryDiagnosticImpact::DeclaredNonExhaustive,
-        incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
-            brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+            brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Provider,
         ),
-        message: "the query omits candidates without an exact indexed range".to_owned(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "the query omits candidates without an exact indexed range",
+        ),
         ..file_gap(None)
     });
     let diagnostics = [file_gap(Some("other.py")), declared_subset];
@@ -628,8 +982,14 @@ fn declared_subset_blocks_a_local_absence_verdict_even_with_an_attributed_gap() 
         }
     );
 
-    let coverage =
-        FilePartitionedCoverage::from_query(&rows, &evidence, &completion, false, &diagnostics);
+    let coverage = FilePartitionedCoverage::from_query(
+        &rows,
+        &evidence,
+        &completion,
+        false,
+        &file_receipt("other.py"),
+        &diagnostics,
+    );
     // keep.py has no file-specific restriction, so this is the global extent.
     assert_eq!(
         coverage.effective_for_file(Some("keep.py")).extent(),
@@ -644,6 +1004,7 @@ fn declared_subset_blocks_a_local_absence_verdict_even_with_an_attributed_gap() 
     let file_inputs = std::collections::HashMap::from([(
         name.as_str(),
         FilePartitionedInput {
+            owner_gaps: None,
             evidence: &evidence,
             coverage: Some(coverage),
         },
@@ -690,6 +1051,7 @@ fn row_coverage_is_independent_of_the_query_completion() {
                 &[evidence],
                 &CodeQueryCompletion::Complete,
                 false,
+                &GapReceipt::NoGap,
                 &[],
             );
             assert!(!coverage.file_is_exhaustive(Some("a.py")));
@@ -704,7 +1066,8 @@ fn row_coverage_is_independent_of_the_query_completion() {
 #[test]
 #[hardwon("#15246: CE4 - an unused nonlocal binding invalidates the plan's file partition")]
 fn file_partition_proof_reads_unused_prepared_bindings() {
-    use brokk_bifrost_rql::structural::{CodeQuery, CodeQueryResultDetail};
+    use brokk_bifrost_rql_api::query::CodeQuery;
+    use brokk_bifrost_rql_api::query::CodeQueryResultDetail;
 
     let primary = domain_source(0, "primary", DetailedCodeQueryDomain::StructuralMatch);
     let unused = domain_source(1, "unused", DetailedCodeQueryDomain::Occurrence);
@@ -736,6 +1099,736 @@ fn file_partition_proof_reads_unused_prepared_bindings() {
     assert!(!prove(&primary, &nonlocal));
     primary.result_detail = CodeQueryResultDetail::Compact;
     assert!(!prove(&primary, &local));
+}
+
+#[test]
+fn owner_join_proof_requires_exact_join_and_owner_determined_group() {
+    use super::lower::prove_owner_join;
+    use brokk_bifrost_rql_api::query::CodeQuery;
+
+    let site_query = CodeQuery::from_sexp("(language python (if))").unwrap();
+    let branch_query = CodeQuery::from_sexp(
+        "(branch-relations :relation [identical-bodies] (language python (if)))",
+    )
+    .unwrap();
+    let site = domain_source(0, "site", DetailedCodeQueryDomain::StructuralMatch);
+    let branch = domain_source(1, "branch", DetailedCodeQueryDomain::BranchRelation);
+    let joined = join(
+        2,
+        &site,
+        &branch,
+        IrJoinKind::Left,
+        vec![IrEquiKey {
+            left: column("site", "ast_id"),
+            right: column("branch", "owner_id"),
+        }],
+    );
+    let grouped = group(
+        3,
+        "g",
+        &joined,
+        vec![column("site", "ast_id")],
+        vec![fold("g", "n", IrAggregateOp::Count, None)],
+    );
+    let mut ir = plan(
+        vec![site, branch, joined, grouped.clone()],
+        vec![assertion("a", &grouped, "n", AssertCardinality::AtLeast(1))],
+    );
+    let prove = |ir: &RelationalPlanIr| {
+        prove_owner_join(ir, [("site", &site_query), ("branch", &branch_query)]).is_some()
+    };
+    assert!(prove(&ir));
+    let IrRelationOp::Group { by, .. } = &mut ir.relations[3].op else {
+        unreachable!()
+    };
+    by[0] = column("branch", "id");
+    assert!(!prove(&ir));
+    let IrRelationOp::Group { by, .. } = &mut ir.relations[3].op else {
+        unreachable!()
+    };
+    by[0] = column("site", "ast_id");
+    let IrRelationOp::Join { on, .. } = &mut ir.relations[2].op else {
+        unreachable!()
+    };
+    on[0].left = column("site", "parent_ast_id");
+    assert!(!prove(&ir));
+}
+
+#[test]
+fn owner_self_join_proof_requires_both_keys_and_candidate_id() {
+    use super::lower::prove_owner_join;
+    use brokk_bifrost_rql_api::query::CodeQuery;
+
+    let query = CodeQuery::from_sexp(
+        "(branch-relations :relation [identical-bodies] (language python (if)))",
+    )
+    .unwrap();
+    let left = domain_source(0, "candidate", DetailedCodeQueryDomain::BranchRelation);
+    let right = domain_source(1, "other", DetailedCodeQueryDomain::BranchRelation);
+    let joined = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Left,
+        vec![
+            IrEquiKey {
+                left: column("candidate", "owner_id"),
+                right: column("other", "owner_id"),
+            },
+            IrEquiKey {
+                left: column("candidate", "earlier_ordinal"),
+                right: column("other", "earlier_ordinal"),
+            },
+        ],
+    );
+    let grouped = group(
+        3,
+        "g",
+        &joined,
+        vec![column("candidate", "id")],
+        vec![fold("g", "n", IrAggregateOp::Count, None)],
+    );
+    let mut ir = plan(
+        vec![left, right, joined, grouped.clone()],
+        vec![assertion("a", &grouped, "n", AssertCardinality::AtMost(0))],
+    );
+    let prove = |ir: &RelationalPlanIr| {
+        prove_owner_join(ir, [("candidate", &query), ("other", &query)]).is_some()
+    };
+    assert!(prove(&ir));
+    let IrRelationOp::Join { on, .. } = &mut ir.relations[2].op else {
+        unreachable!()
+    };
+    on.pop();
+    assert!(!prove(&ir));
+}
+
+fn owner_site(path: &str, owner: &str) -> UnitRowItem {
+    UnitRowItem {
+        domain: DetailedCodeQueryDomain::StructuralMatch,
+        path: path.into(),
+        range: None,
+        evidence: None,
+        coverage: None,
+        fields: vec![UnitRowField {
+            name: "ast_id".into(),
+            value: UnitRowScalar::StableId(owner.into()),
+        }],
+        projected_field_names: Vec::new(),
+        unknown_fields: Vec::new(),
+        terminal: None,
+        provenance: Vec::new(),
+        provenance_truncated: false,
+    }
+}
+
+fn owner_left_join_plan() -> RelationalPlanIr {
+    let left = domain_source(0, "site", DetailedCodeQueryDomain::StructuralMatch);
+    let right = domain_source(1, "branch", DetailedCodeQueryDomain::BranchRelation);
+    let joined = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Left,
+        vec![IrEquiKey {
+            left: column("site", "ast_id"),
+            right: column("branch", "owner_id"),
+        }],
+    );
+    let mut count = fold("g", "n", IrAggregateOp::Count, None);
+    count.predicates.push(IrPredicate::IsNull {
+        column: column("branch", "id"),
+        negated: true,
+    });
+    let grouped = group(3, "g", &joined, vec![column("site", "ast_id")], vec![count]);
+    let claim = assertion("a", &grouped, "n", AssertCardinality::AtLeast(1));
+    plan(vec![left, right, joined, grouped], vec![claim])
+}
+
+fn evaluate_owner_left(
+    plan: &RelationalPlanIr,
+    sites: &[UnitRowItem],
+    left_coverage: RelationCoverage,
+    right_coverage: RelationCoverage,
+    left_gaps: Option<&std::collections::BTreeSet<String>>,
+    right_gaps: Option<&std::collections::BTreeSet<String>>,
+) -> RelationalAssertionEvaluation {
+    use super::lower::OwnerJoinProof;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let left = binding("site");
+    let right = binding("branch");
+    let inputs = [
+        RelationalInput {
+            binding: &left,
+            rows: sites,
+            coverage: left_coverage,
+        },
+        RelationalInput {
+            binding: &right,
+            rows: &[],
+            coverage: right_coverage,
+        },
+    ];
+    // Production requires one evidence item per projected row.
+    let site_evidence = sites.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let evidence = std::collections::HashMap::from([
+        (
+            "site",
+            FilePartitionedInput {
+                evidence: &site_evidence,
+                coverage: None,
+                owner_gaps: left_gaps,
+            },
+        ),
+        (
+            "branch",
+            FilePartitionedInput {
+                evidence: &[],
+                coverage: None,
+                owner_gaps: right_gaps,
+            },
+        ),
+    ]);
+    let proof = OwnerJoinProof {
+        join: IrRelationId(2),
+        group: IrRelationId(3),
+        left_owner: column("site", "ast_id"),
+        right_owner: column("branch", "owner_id"),
+    };
+    super::eval::evaluate_plan_ir_with_owner_inputs(
+        plan,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::unlimited(),
+        Some(&evidence),
+        Some(&proof),
+    )
+    .unwrap()
+}
+
+#[test]
+fn owner_left_join_localizes_both_sides_but_unknown_stays_global() {
+    let plan = owner_left_join_plan();
+    let sites = [owner_site("a.py", "a"), owner_site("b.py", "b")];
+    let gaps = [String::from("a")].into_iter().collect();
+    let incomplete = RelationCoverage::incomplete(vec![PolicyIncompleteReason::PartialDiscovery]);
+    for left_gap in [true, false] {
+        let result = evaluate_owner_left(
+            &plan,
+            &sites,
+            if left_gap {
+                incomplete.clone()
+            } else {
+                RelationCoverage::exhaustive()
+            },
+            if left_gap {
+                RelationCoverage::exhaustive()
+            } else {
+                incomplete.clone()
+            },
+            left_gap.then_some(&gaps),
+            (!left_gap).then_some(&gaps),
+        );
+        assert_eq!(result.violations.len(), 1, "{result:?}");
+        assert_eq!(
+            result.violations[0].key,
+            [Some(RowScalar::StableId("b".into()))]
+        );
+        assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+        assert_eq!(
+            result.unmet_obligations[0].key,
+            [Some(RowScalar::StableId("a".into()))]
+        );
+        assert!(!result.exhaustive);
+    }
+    let unknown = evaluate_owner_left(
+        &plan,
+        &sites,
+        RelationCoverage::exhaustive(),
+        incomplete,
+        None,
+        None,
+    );
+    assert!(unknown.violations.is_empty(), "{unknown:?}");
+    assert_eq!(unknown.unmet_obligations.len(), 2);
+    let stopped = evaluate_owner_left(
+        &plan,
+        &sites,
+        RelationCoverage::exhaustive(),
+        RelationCoverage::incomplete(vec![PolicyIncompleteReason::Cancelled]),
+        None,
+        None,
+    );
+    assert!(stopped.violations.is_empty(), "{stopped:?}");
+    assert_eq!(stopped.unmet_obligations.len(), 2);
+}
+
+#[test]
+fn owner_coverage_does_not_treat_equal_content_keys_as_file_local() {
+    use brokk_bifrost_analysis::analyzer::semantic::ContentIdentity;
+    use brokk_bifrost_analysis::analyzer::structural::occurrence_rows::ast_id;
+
+    let plan = owner_left_join_plan();
+    // The two files have the same content identity and node index. The
+    // producer consequently emits the same owner scalar for each path.
+    let same = ast_id(ContentIdentity::hash_bytes(b"identical content"), 1);
+    let clean = ast_id(ContentIdentity::hash_bytes(b"other content"), 1);
+    let sites = [
+        owner_site("a.py", &same),
+        owner_site("b.py", &same),
+        owner_site("c.py", &clean),
+    ];
+    let complete = evaluate_owner_left(
+        &plan,
+        &sites,
+        RelationCoverage::exhaustive(),
+        RelationCoverage::exhaustive(),
+        None,
+        None,
+    );
+    let same_subjects = complete
+        .violations
+        .iter()
+        .filter(|violation| violation.key == [Some(RowScalar::StableId(same.clone()))])
+        .flat_map(|violation| violation.representatives.iter().flatten())
+        .map(|row| row.row)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        same_subjects,
+        std::collections::BTreeSet::from([0_usize, 1]),
+        "{complete:?}"
+    );
+    assert!(complete.exhaustive, "{complete:?}");
+    let gaps = [same.clone()].into_iter().collect();
+    let result = evaluate_owner_left(
+        &plan,
+        &sites,
+        RelationCoverage::exhaustive(),
+        RelationCoverage::incomplete(vec![PolicyIncompleteReason::PartialDiscovery]),
+        None,
+        Some(&gaps),
+    );
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(result.violations[0].key, [Some(RowScalar::StableId(clean))]);
+    // RowFile identity makes the equal scalars two groups. Since the receipt
+    // has no path, either one can be affected and both must be withheld.
+    assert_eq!(result.work.produced_groups, 3, "{result:?}");
+    assert_eq!(result.unmet_obligations.len(), 2, "{result:?}");
+    assert!(
+        result.unmet_obligations.iter().all(|obligation| {
+            obligation.key == [Some(RowScalar::StableId(same.clone()))]
+                && obligation.kind == RelationalObligationKind::VerdictRequiresWitnessedRows
+        }),
+        "{result:?}"
+    );
+    assert!(!result.exhaustive);
+}
+
+#[test]
+fn owner_coverage_does_not_override_execution_limits() {
+    let mut plan = owner_left_join_plan();
+    plan.limits.max_source_rows = 1;
+    let sites = [owner_site("a.py", "a"), owner_site("b.py", "b")];
+    let gaps = [String::from("other")].into_iter().collect();
+    let result = evaluate_owner_left(
+        &plan,
+        &sites,
+        RelationCoverage::exhaustive(),
+        RelationCoverage::incomplete(vec![PolicyIncompleteReason::PartialDiscovery]),
+        None,
+        Some(&gaps),
+    );
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert!(result.limit_exceeded);
+    assert!(!result.unmet_obligations.is_empty());
+}
+
+#[test]
+fn owner_coverage_keeps_other_groups_complete_after_a_group_value_cut() {
+    let mut plan = owner_left_join_plan();
+    plan.limits.max_values_per_group = 1;
+    let gaps = [String::from("unrelated")].into_iter().collect();
+    // Two rows have the same file-scoped group key; only that group is cut.
+    // Reverse their relative position to ensure input order does not affect
+    // the independent group's result.
+    for sites in [
+        vec![
+            owner_site("a.py", "a"),
+            owner_site("a.py", "a"),
+            owner_site("b.py", "b"),
+        ],
+        vec![
+            owner_site("b.py", "b"),
+            owner_site("a.py", "a"),
+            owner_site("a.py", "a"),
+        ],
+    ] {
+        let result = evaluate_owner_left(
+            &plan,
+            &sites,
+            RelationCoverage::exhaustive(),
+            RelationCoverage::incomplete(vec![PolicyIncompleteReason::PartialDiscovery]),
+            None,
+            Some(&gaps),
+        );
+        assert!(result.limit_exceeded && !result.exhaustive, "{result:?}");
+        assert_eq!(result.violations.len(), 1, "{result:?}");
+        assert_eq!(
+            result.violations[0].key,
+            [Some(RowScalar::StableId("b".into()))]
+        );
+        assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+        assert_eq!(
+            result.unmet_obligations[0].key,
+            [Some(RowScalar::StableId("a".into()))]
+        );
+        assert_eq!(
+            result.unmet_obligations[0].kind,
+            RelationalObligationKind::VerdictRequiresWitnessedRows
+        );
+        assert!(
+            result.unmet_obligations[0]
+                .reasons
+                .contains(&PolicyIncompleteReason::PipelineRowBudget)
+        );
+    }
+}
+
+#[test]
+fn owner_coverage_keeps_relation_wide_cuts_global() {
+    let sites = [
+        owner_site("a.py", "a"),
+        owner_site("b.py", "b"),
+        owner_site("c.py", "c"),
+    ];
+    let gaps = [String::from("unrelated")].into_iter().collect();
+    for cut in ["source", "join", "groups"] {
+        let mut plan = owner_left_join_plan();
+        match cut {
+            "source" => plan.limits.max_source_rows = 2,
+            "join" => plan.limits.max_joined_rows = 2,
+            "groups" => plan.limits.max_groups = 2,
+            _ => unreachable!(),
+        }
+        let result = evaluate_owner_left(
+            &plan,
+            &sites,
+            RelationCoverage::exhaustive(),
+            RelationCoverage::incomplete(vec![PolicyIncompleteReason::PartialDiscovery]),
+            None,
+            Some(&gaps),
+        );
+        assert!(
+            result.limit_exceeded && !result.exhaustive,
+            "{cut}: {result:?}"
+        );
+        assert!(result.violations.is_empty(), "{cut}: {result:?}");
+        assert_eq!(result.unmet_obligations.len(), 2, "{cut}: {result:?}");
+        assert!(
+            result
+                .unmet_obligations
+                .iter()
+                .all(|obligation| !obligation.key.is_empty()),
+            "{cut}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn owner_coverage_does_not_override_unavailable_input_fields() {
+    use brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionUnknown;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryRowFieldUnknownReason;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowUnknownField;
+    let plan = owner_left_join_plan();
+    let mut missing = owner_site("a.py", "unknown");
+    missing.unknown_fields.push(UnitRowUnknownField {
+        name: "ast_id".into(),
+        reason: CodeQueryRowFieldUnknownReason::CallConversion(
+            ConversionUnknown::UnresolvedSourceType,
+        ),
+    });
+    let sites = [owner_site("b.py", "clean"), missing];
+    let gaps = [String::from("other")].into_iter().collect();
+    let result = evaluate_owner_left(
+        &plan,
+        &sites,
+        RelationCoverage::exhaustive(),
+        RelationCoverage::incomplete(vec![PolicyIncompleteReason::PartialDiscovery]),
+        None,
+        Some(&gaps),
+    );
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.unmet_obligations[0].key,
+        [Some(RowScalar::StableId("clean".into()))]
+    );
+    assert!(!result.exhaustive);
+}
+
+fn owner_branch(path: &str, id: &str, owner: &str, earlier: u64, later: u64) -> UnitRowItem {
+    UnitRowItem {
+        domain: DetailedCodeQueryDomain::BranchRelation,
+        path: path.into(),
+        range: None,
+        evidence: None,
+        coverage: None,
+        fields: vec![
+            UnitRowField {
+                name: "id".into(),
+                value: UnitRowScalar::StableId(id.into()),
+            },
+            UnitRowField {
+                name: "owner_id".into(),
+                value: UnitRowScalar::StableId(owner.into()),
+            },
+            UnitRowField {
+                name: "earlier_ordinal".into(),
+                value: UnitRowScalar::Integer(earlier),
+            },
+            UnitRowField {
+                name: "later_ordinal".into(),
+                value: UnitRowScalar::Integer(later),
+            },
+            UnitRowField {
+                name: "verdict".into(),
+                value: UnitRowScalar::ConstrainedEnum("open".into()),
+            },
+        ],
+        projected_field_names: Vec::new(),
+        unknown_fields: Vec::new(),
+        terminal: None,
+        provenance: Vec::new(),
+        provenance_truncated: false,
+    }
+}
+
+#[test]
+fn owner_self_join_local_group_cut_preserves_other_group_but_global_cut_does_not() {
+    use super::lower::OwnerJoinProof;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+
+    let left = domain_source(0, "candidate", DetailedCodeQueryDomain::BranchRelation);
+    let right = domain_source(1, "other", DetailedCodeQueryDomain::BranchRelation);
+    let joined = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Left,
+        vec![
+            IrEquiKey {
+                left: column("candidate", "owner_id"),
+                right: column("other", "owner_id"),
+            },
+            IrEquiKey {
+                left: column("candidate", "earlier_ordinal"),
+                right: column("other", "earlier_ordinal"),
+            },
+        ],
+    );
+    let mut count = fold("g", "n", IrAggregateOp::Count, None);
+    count.predicates.push(IrPredicate::Compare {
+        left: column("other", "later_ordinal"),
+        op: IrCompareOp::Lt,
+        right: IrOperand::Column(column("candidate", "later_ordinal")),
+    });
+    let grouped = group(
+        3,
+        "g",
+        &joined,
+        vec![column("candidate", "id")],
+        vec![count],
+    );
+    let mut plan = plan(
+        vec![left, right, joined, grouped.clone()],
+        vec![assertion("a", &grouped, "n", AssertCardinality::AtLeast(1))],
+    );
+    let candidate = [
+        owner_branch("a.py", "candidate-a", "a", 0, 3),
+        owner_branch("b.py", "candidate-b", "b", 0, 3),
+    ];
+    // Two distinct observed right rows contribute to candidate-a's group.
+    let other = [
+        owner_branch("a.py", "other-1", "a", 0, 1),
+        owner_branch("a.py", "other-2", "a", 0, 2),
+    ];
+    let cn = binding("candidate");
+    let on = binding("other");
+    let inputs = [
+        RelationalInput {
+            binding: &cn,
+            rows: &candidate,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &on,
+            rows: &other,
+            coverage: RelationCoverage::incomplete(vec![PolicyIncompleteReason::PartialDiscovery]),
+        },
+    ];
+    let gaps = [String::from("unrelated")].into_iter().collect();
+    let candidate_evidence = candidate.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let other_evidence = other.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let evidence = std::collections::HashMap::from([
+        (
+            "candidate",
+            FilePartitionedInput {
+                coverage: None,
+                evidence: &candidate_evidence,
+                owner_gaps: None,
+            },
+        ),
+        (
+            "other",
+            FilePartitionedInput {
+                coverage: None,
+                evidence: &other_evidence,
+                owner_gaps: Some(&gaps),
+            },
+        ),
+    ]);
+    let proof = OwnerJoinProof {
+        join: IrRelationId(2),
+        group: IrRelationId(3),
+        left_owner: column("candidate", "owner_id"),
+        right_owner: column("other", "owner_id"),
+    };
+    let evaluate = |plan: &RelationalPlanIr| {
+        super::eval::evaluate_plan_ir_with_owner_inputs(
+            plan,
+            &inputs,
+            None,
+            ExecutionMemoryBudget::unlimited(),
+            Some(&evidence),
+            Some(&proof),
+        )
+        .unwrap()
+    };
+
+    plan.limits.max_values_per_group = 1;
+    let local = evaluate(&plan);
+    assert!(local.limit_exceeded && !local.exhaustive, "{local:?}");
+    assert_eq!(local.violations.len(), 1, "{local:?}");
+    assert_eq!(
+        local.violations[0].key,
+        [Some(RowScalar::StableId("candidate-b".into()))]
+    );
+    assert_eq!(local.unmet_obligations.len(), 1, "{local:?}");
+    assert_eq!(
+        local.unmet_obligations[0].key,
+        [Some(RowScalar::StableId("candidate-a".into()))]
+    );
+
+    // The first candidate consumes the join output cap, so the second might
+    // have been omitted. No observed group may claim complete coverage.
+    plan.limits.max_values_per_group = 10;
+    plan.limits.max_joined_rows = 2;
+    plan.assertions[0].cardinality = AssertCardinality::Exactly(2);
+    let global = evaluate(&plan);
+    assert!(global.limit_exceeded && !global.exhaustive, "{global:?}");
+    assert!(global.violations.is_empty(), "{global:?}");
+    assert!(!global.unmet_obligations.is_empty(), "{global:?}");
+}
+
+#[test]
+fn owner_self_join_keeps_open_rows_with_known_ordinals_as_count_witnesses() {
+    use super::lower::OwnerJoinProof;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let left = domain_source(0, "candidate", DetailedCodeQueryDomain::BranchRelation);
+    let right = domain_source(1, "other", DetailedCodeQueryDomain::BranchRelation);
+    let joined = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Left,
+        vec![
+            IrEquiKey {
+                left: column("candidate", "owner_id"),
+                right: column("other", "owner_id"),
+            },
+            IrEquiKey {
+                left: column("candidate", "earlier_ordinal"),
+                right: column("other", "earlier_ordinal"),
+            },
+        ],
+    );
+    let mut count = fold("g", "n", IrAggregateOp::Count, None);
+    count.predicates.push(IrPredicate::Compare {
+        left: column("other", "later_ordinal"),
+        op: IrCompareOp::Lt,
+        right: IrOperand::Column(column("candidate", "later_ordinal")),
+    });
+    let grouped = group(
+        3,
+        "g",
+        &joined,
+        vec![column("candidate", "id")],
+        vec![count],
+    );
+    let ir = plan(
+        vec![left, right, joined, grouped.clone()],
+        vec![assertion(
+            "inverse",
+            &grouped,
+            "n",
+            AssertCardinality::AtMost(0),
+        )],
+    );
+    let candidate = [owner_branch("a.py", "candidate", "owner", 0, 2)];
+    let other = [owner_branch("a.py", "open", "owner", 0, 1)];
+    let cn = binding("candidate");
+    let on = binding("other");
+    let inputs = [
+        RelationalInput {
+            binding: &cn,
+            rows: &candidate,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &on,
+            rows: &other,
+            coverage: RelationCoverage::incomplete(vec![PolicyIncompleteReason::PartialDiscovery]),
+        },
+    ];
+    let gaps = [String::from("owner")].into_iter().collect();
+    let candidate_evidence = candidate.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let other_evidence = other.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let evidence = std::collections::HashMap::from([
+        (
+            "candidate",
+            FilePartitionedInput {
+                coverage: None,
+                evidence: &candidate_evidence,
+                owner_gaps: None,
+            },
+        ),
+        (
+            "other",
+            FilePartitionedInput {
+                coverage: None,
+                evidence: &other_evidence,
+                owner_gaps: Some(&gaps),
+            },
+        ),
+    ]);
+    let proof = OwnerJoinProof {
+        join: IrRelationId(2),
+        group: IrRelationId(3),
+        left_owner: column("candidate", "owner_id"),
+        right_owner: column("other", "owner_id"),
+    };
+    let result = super::eval::evaluate_plan_ir_with_owner_inputs(
+        &ir,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::unlimited(),
+        Some(&evidence),
+        Some(&proof),
+    )
+    .unwrap();
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(result.violations[0].actual, 1);
+    assert!(!result.exhaustive);
 }
 
 #[test]
@@ -832,7 +1925,8 @@ fn validation_rejects_duplicate_projection_outputs() {
 #[test]
 #[hardwon("#15246: mixed identity scopes or nullable equality can match across files")]
 fn file_partition_join_needs_compatible_keys_and_a_present_operand() {
-    use brokk_bifrost_rql::structural::{CodeQuery, CodeQueryResultDetail};
+    use brokk_bifrost_rql_api::query::CodeQuery;
+    use brokk_bifrost_rql_api::query::CodeQueryResultDetail;
 
     let mut query = CodeQuery::from_sexp("(language python (function))").unwrap();
     query.result_detail = CodeQueryResultDetail::Full;
@@ -1033,7 +2127,7 @@ fn an_unsupported_relation_blocks_the_clean_verdict_with_a_capability_reason() {
 // Joins.
 // ---------------------------------------------------------------------------
 
-fn join_plan(kind: IrJoinKind, cardinality: AssertCardinality) -> RelationalPlanIr {
+pub(super) fn join_plan(kind: IrJoinKind, cardinality: AssertCardinality) -> RelationalPlanIr {
     join_plan_with_keys(
         kind,
         cardinality,
@@ -1160,6 +2254,77 @@ fn a_left_join_keeps_an_unmatched_left_row_with_null_right_fields() {
             binding: binding("arg"),
             row: 0,
         }]]
+    );
+}
+
+#[test]
+fn optional_earliest_contributor_cannot_bound_primary_language() {
+    // The source declarations determine contributor order, not join sides.
+    // An absent right row leaves the later-declared left row as the primary.
+    let optional = source(0, "optional");
+    let preserved = source(1, "preserved");
+    let joined = join(
+        2,
+        &preserved,
+        &optional,
+        IrJoinKind::Left,
+        vec![IrEquiKey {
+            left: column("preserved", "site_id"),
+            right: column("optional", "site_id"),
+        }],
+    );
+    let grouped = group(
+        3,
+        "by-site",
+        &joined,
+        vec![column("preserved", "site_id")],
+        vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+    );
+    let claim = assertion("no-calls", &grouped, "calls", AssertCardinality::Exactly(0));
+    let plan = plan(vec![optional, preserved, joined, grouped], vec![claim]);
+    assert_eq!(plan.mandatory_primary_binding(), None);
+
+    let left_rows = vec![argument("site", "left", 0, None, false)];
+    let no_right = Vec::new();
+    let missing = evaluate(
+        &plan,
+        &[
+            ("optional", &no_right, RelationCoverage::exhaustive()),
+            ("preserved", &left_rows, RelationCoverage::exhaustive()),
+        ],
+    );
+    assert_eq!(missing.violations.len(), 1);
+    assert_eq!(
+        missing.violations[0].representatives,
+        vec![vec![RelationalViolationRow {
+            binding: binding("preserved"),
+            row: 0,
+        }]],
+    );
+
+    // When that right row exists, declaration order puts it first even though
+    // the join is driven by the later source. The proof must refuse both.
+    let right_rows = vec![argument("site", "right", 0, None, false)];
+    let matched = evaluate(
+        &plan,
+        &[
+            ("optional", &right_rows, RelationCoverage::exhaustive()),
+            ("preserved", &left_rows, RelationCoverage::exhaustive()),
+        ],
+    );
+    assert_eq!(matched.violations.len(), 1);
+    assert_eq!(
+        matched.violations[0].representatives,
+        vec![vec![
+            RelationalViolationRow {
+                binding: binding("optional"),
+                row: 0,
+            },
+            RelationalViolationRow {
+                binding: binding("preserved"),
+                row: 0,
+            },
+        ]],
     );
 }
 
@@ -2433,9 +3598,8 @@ fn a_persisted_row_replays_the_coverage_the_live_row_published() {
 #[test]
 fn unavailable_conversion_inputs_survive_join_without_a_definite_assertion() {
     use brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionUnknown;
-    use brokk_bifrost_rql::structural::search::{
-        CodeQueryRowFieldUnknownReason, UnitRowUnknownField,
-    };
+    use brokk_bifrost_rql_api::structural::results::CodeQueryRowFieldUnknownReason;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowUnknownField;
 
     let source = |id, name: &str| {
         let schema = domain_schema(name, DetailedCodeQueryDomain::CallBinding);
@@ -3322,6 +4486,7 @@ fn presence_only_file_witness_ignores_foreign_unknown_inputs() {
             let file_inputs = std::collections::HashMap::from([(
                 name.as_str(),
                 FilePartitionedInput {
+                    owner_gaps: None,
                     evidence,
                     coverage: None,
                 },
@@ -3423,7 +4588,11 @@ fn cartesian_join_cuts_at_execution_bytes() {
     let result = super::evaluate_plan_ir_with_budget(&plan, &inputs, None, budget.clone()).unwrap();
     assert_eq!(result.work.input_rows, 16, "both sources fit");
     assert!(result.work.join_key_probes > 0, "the index fits");
-    assert!(result.limit_exceeded && !result.exhaustive);
+    assert!(!result.limit_exceeded && !result.exhaustive);
+    assert_eq!(
+        result.incomplete_reasons,
+        vec![PolicyIncompleteReason::ExecutionMemoryBudget]
+    );
     assert!(result.memory_budget_refused);
     assert!(result.work.materialized_rows < 16 + 64);
     assert!(result.violations.is_empty());
@@ -3472,7 +4641,11 @@ fn set_group_fold_cuts_at_execution_bytes() {
         "the source and one complete group fit"
     );
     assert_eq!(result.work.produced_groups, 2, "group indexing fits");
-    assert!(result.limit_exceeded && !result.exhaustive);
+    assert!(!result.limit_exceeded && !result.exhaustive);
+    assert_eq!(
+        result.incomplete_reasons,
+        vec![PolicyIncompleteReason::ExecutionMemoryBudget]
+    );
     assert!(result.memory_budget_refused);
     assert!(result.violations.is_empty());
     assert_eq!(result.unmet_obligations.len(), 1);
@@ -3532,7 +4705,7 @@ fn anti_join_never_witnesses_absence_after_a_byte_cut() {
     let result =
         super::evaluate_plan_ir_with_budget(&source_cut_plan, &inputs, None, budget.clone())
             .unwrap();
-    assert!(result.limit_exceeded && !result.exhaustive);
+    assert!(result.memory_budget_refused && !result.limit_exceeded && !result.exhaustive);
     assert!(result.violations.is_empty());
     assert_eq!(
         result.unmet_obligations[0].kind,
@@ -3569,7 +4742,7 @@ fn anti_join_never_witnesses_absence_after_a_byte_cut() {
         result.work.join_key_probes, 0,
         "the join aborts before probing"
     );
-    assert!(result.limit_exceeded && !result.exhaustive);
+    assert!(result.memory_budget_refused && !result.limit_exceeded && !result.exhaustive);
     assert!(result.violations.is_empty());
     assert!(!result.unmet_obligations.is_empty());
     assert_eq!(budget.local_live_bytes(), 0);
@@ -3742,7 +4915,8 @@ fn file_system_race_demand_plan(two_sided: bool) -> RelationalPlanIr {
 )]
 fn control_reaches_demand_uses_only_mandatory_inner_join_equalities() {
     use super::ControlReachesPlan;
-    use brokk_bifrost_rql::query::{CodeQuery, QueryStep};
+    use brokk_bifrost_rql_api::query::CodeQuery;
+    use brokk_bifrost_rql_api::query::QueryStep;
 
     let procedure = "(procedure-of (language javascript (function :name \"subject\")))";
     let query = |kind| {
@@ -3888,7 +5062,7 @@ fn guarded_reaches_preserves_findings_multiplicity_and_witness_order() {
                             "reaches" => edges,
                             name => panic!("unexpected binding {name}"),
                         };
-                        let Some(brokk_bifrost_rql::structural::CodeQueryRowScalarRef::StableId(id)) =
+                        let Some(brokk_bifrost_rql_api::structural::results::CodeQueryRowScalarRef::StableId(id)) =
                             input[row.row].field("id").unwrap() else { panic!("missing id") };
                         id.to_owned()
                     }).collect::<Vec<_>>()
@@ -3903,5 +5077,165 @@ fn guarded_reaches_preserves_findings_multiplicity_and_witness_order() {
                 .all(|(_, count, witnesses)| *count == 4 && witnesses.len() == 4)
         );
         assert_eq!(signature(&restricted), full);
+    }
+}
+
+#[test]
+fn recursion_bound_requires_explicit_binding_projection() {
+    use crate::definition::{PolicyAnalysis, RqlpDocument};
+    use crate::source::{PolicySourceIdentity, parse_rqlp_source};
+
+    let build = |query: &str| {
+        let source = format!(
+            r#"(policy :schema-version 1 :id "test.recursion-bound-schema" :name "Schema" :message "M" :severity warning
+          :analysis (analysis :type assertion
+            (bind :name calls :query (rql {query}))
+            (group :name by-site :by (calls.site_id)
+              (aggregate :name matches :op count :where ((calls.self_recursion_bound eq proven))))
+            (assert :group by-site :value matches :cardinality (exactly 0))))"#
+        );
+        let document = parse_rqlp_source(&source, PolicySourceIdentity::new("test.rqlp"))
+            .map_err(|error| format!("{error:?}"))?;
+        let RqlpDocument::Policy { definition } = document.into_document() else {
+            panic!("policy")
+        };
+        let PolicyAnalysis::Assertion { spec } = definition.analysis else {
+            panic!("assertion")
+        };
+        super::lower::lower_relational_assertion_plan(&spec.relational.unwrap())
+            .map_err(|error| format!("{error:?}"))
+    };
+    let unprojected = "(call-sites-from (enclosing-decl (function)))";
+    let rejected =
+        build(unprojected).expect_err("an unprojected row does not emit the demand-only field");
+    assert!(
+        format!("{rejected:?}").contains("self_recursion_bound"),
+        "{rejected:?}"
+    );
+    let projected = "(project :columns (site_id self_recursion_bound) (call-sites-from (enclosing-decl (function))))";
+    let accepted = build(projected).expect("an explicit projection supplies the predicate field");
+    validate_plan_ir(&accepted).unwrap();
+    let filtered = brokk_bifrost_rql_api::query::CodeQuery::from_sexp(
+        "(filter :where ((self_recursion_bound eq unknown)) (call-sites-from (enclosing-decl (function))))",
+    ).expect("an explicit filter can read the demand-only field");
+    assert!(
+        !filtered
+            .validate_row_fields()
+            .unwrap()
+            .1
+            .iter()
+            .any(|(name, _)| name == "self_recursion_bound")
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16266: independent row and memory stops collapsed into one reason"
+)]
+fn independent_row_and_memory_refusals() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let rows = vec![
+        argument("one", "a", 0, None, false),
+        argument("two", "b", 1, None, false),
+    ];
+    let arg = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &arg,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let mut plan = counting_plan(AssertCardinality::AtMost(0));
+    plan.limits.max_source_rows = 1;
+    let row = super::evaluate_plan_ir(&plan, &inputs, None).unwrap();
+    assert!(row.limit_exceeded);
+    assert_eq!(
+        row.incomplete_reasons,
+        vec![PolicyIncompleteReason::PipelineRowBudget]
+    );
+    let both = super::evaluate_plan_ir_with_budget(
+        &plan,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::new(1, None),
+    )
+    .unwrap();
+    assert!(both.limit_exceeded && both.memory_budget_refused && !both.exhaustive);
+    assert_eq!(both.work.input_rows, 1);
+    assert!(
+        both.incomplete_reasons
+            .contains(&PolicyIncompleteReason::PipelineRowBudget)
+    );
+    assert!(
+        both.incomplete_reasons
+            .contains(&PolicyIncompleteReason::ExecutionMemoryBudget)
+    );
+    assert_eq!(both.incomplete_reasons.len(), 2);
+    plan.limits.max_source_rows = 2;
+    let memory = super::evaluate_plan_ir_with_budget(
+        &plan,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::new(1, None),
+    )
+    .unwrap();
+    assert!(memory.memory_budget_refused && !memory.exhaustive && !memory.limit_exceeded);
+    assert_eq!(memory.work.input_rows, 1);
+    assert_eq!(
+        memory.incomplete_reasons,
+        vec![PolicyIncompleteReason::ExecutionMemoryBudget]
+    );
+}
+
+#[test]
+fn missed_row_anchor_requires_an_own_file_key_even_for_present_cross_file_ids() {
+    use brokk_bifrost_rql_api::query::{CodeQuery, CodeQueryResultDetail};
+
+    for (domain, query, key, expected) in [
+        (
+            DetailedCodeQueryDomain::Guard,
+            "(guards-of (procedure-of (language rust (function))))",
+            "procedure_id",
+            true,
+        ),
+        (
+            DetailedCodeQueryDomain::Guard,
+            "(guards-of (procedure-of (language rust (function))))",
+            "point_id",
+            true,
+        ),
+        (
+            DetailedCodeQueryDomain::CallBinding,
+            "(call-bindings (call-shape (language typescript (call))))",
+            "semantic_target_id",
+            false,
+        ),
+    ] {
+        let input = domain_source(0, "rows", domain);
+        let present = filter(
+            1,
+            "present",
+            &input,
+            vec![IrPredicate::IsNull {
+                column: column("rows", key),
+                negated: true,
+            }],
+        );
+        let grouped = group(
+            2,
+            "by-key",
+            &present,
+            vec![column("rows", key)],
+            vec![fold("by-key", "count", IrAggregateOp::Count, None)],
+        );
+        let claim = assertion("count", &grouped, "count", AssertCardinality::Exactly(0));
+        let mut ir = plan(vec![input, present, grouped], vec![claim]);
+        let mut query = CodeQuery::from_sexp(query).unwrap();
+        query.result_detail = CodeQueryResultDetail::Full;
+        super::lower::prove_prepared_relational_source_keys(&mut ir, [("rows", &query)]);
+        assert_eq!(
+            ir.anchors_missed_findings_at_missed_rows(),
+            expected,
+            "{domain:?}.{key}"
+        );
     }
 }

@@ -6,11 +6,7 @@ use super::resolution_operation::go_named::{
     GoPreparedContextCacheKey, GoPreparedImportContextSnapshot,
 };
 use super::schema_lease::{LastTemp, LastTempKey};
-use super::semantic_composition::{
-    ComposedGroup, ComposedGroupCacheKey, ComposedSearchInputs, CompositionDiscoveryCacheKey,
-    CompositionGroupKey, RequestSourceAnchorsKey, SearchCandidateKey, SearchCandidateStream,
-    SourceAnchors,
-};
+
 use crate::analyzer::resolution::SharedNameId;
 use crate::analyzer::semantic::partial_flow::fixpoint::ParseTimePartialFlowCache;
 use brokk_bifrost_core::retention_budget::{
@@ -20,14 +16,16 @@ use std::sync::Arc;
 
 pub use brokk_bifrost_core::retention_budget::{ENTRY_OVERHEAD_BYTES, RetainedBytes};
 
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
-struct PythonBindingRowsKey {
-    blob_oid: [u8; 20],
-    format: i64,
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub(super) struct PythonBindingRowsKey {
+    pub(super) blob_oid: [u8; 20],
+    pub(super) format: i64,
+    pub(super) producer_epoch: String,
+    pub(super) interior_digest: [u8; 32],
 }
 impl RetainedBytes for PythonBindingRowsKey {
     fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        std::mem::size_of::<Self>() + self.producer_epoch.capacity()
     }
 }
 
@@ -144,15 +142,7 @@ pub struct StoreCacheBudget {
         Arc<std::sync::Mutex<Vec<super::rust_unit_summaries::staged::RequestPressureMeasurement>>>,
     #[doc(hidden)]
     pub parse_time_partial_flows: ParseTimePartialFlowCache,
-    pub pinned_readers: BudgetRegion<u64, super::model_catalog::PreparedPinnedReader>,
-    pub composed_search_inputs: brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache<
-        [u8; 32],
-        ComposedSearchInputs,
-    >,
-    search_candidates: BudgetRegion<SearchCandidateKey, SearchCandidateStream>,
-    composed_groups: BudgetRegion<ComposedGroupCacheKey, ComposedGroup>,
-    composition_discovery: BudgetRegion<CompositionDiscoveryCacheKey, Vec<CompositionGroupKey>>,
-    request_source_anchors: BudgetRegion<RequestSourceAnchorsKey, SourceAnchors>,
+    pub composition: brokk_bifrost_resolution::cache_budget::SemanticCompositionCacheBudget,
     shared_names: BudgetRegion<[u8; 32], SharedNameId>,
     go_prepared_contexts: BudgetRegion<GoPreparedContextCacheKey, GoPreparedImportContextSnapshot>,
     rust_macro_include_overlays: BudgetRegion<[u8; 32], PreparedMacroIncludeOverlay>,
@@ -178,7 +168,18 @@ pub struct StoreCacheBudget {
         Arc<std::sync::Mutex<Vec<super::rust_crates::derivation::DeriveEvent>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) rust_s1_events: Arc<std::sync::Mutex<Vec<super::rust_crates::S1Event>>>,
-    pub(super) rust_seed_statements: Arc<super::rust_crates::derivation::SeedStatements>,
+    /// How many derivations the runtime verify switch checked and how many
+    /// differed from their fresh derivation.
+    pub(super) rust_derivation_verify:
+        Arc<super::rust_crates::derivation_verify::verify::VerifyCounters>,
+    /// What each verified derivation found, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_derivation_verify_outcomes:
+        Arc<std::sync::Mutex<Vec<super::rust_crates::derivation_verify::verify::VerifyOutcome>>>,
+    /// Every `main` read of every `derive_exports` of this store, for the
+    /// input read spec tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_derivation_reads: super::rust_crates::derivation_verify::recorder::ReadSet,
     // Iterations and VM steps of the carried-reuse batch statement.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) rust_carried_reuse_stats: Arc<[std::sync::atomic::AtomicU64; 2]>,
@@ -188,7 +189,6 @@ pub struct StoreCacheBudget {
     // Target rows read to build each pass's scheduled-unit set.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) rust_scheduled_unit_rows: Arc<std::sync::atomic::AtomicU64>,
-    composition_stats: Arc<CompositionCacheCounters>,
     #[cfg(any(test, feature = "test-support"))]
     allocated: Arc<std::sync::atomic::AtomicI64>,
     #[cfg(any(test, feature = "test-support"))]
@@ -216,15 +216,8 @@ impl StoreCacheBudget {
             #[cfg(any(test, feature = "test-support"))]
             rust_staged_requests: Arc::default(),
             parse_time_partial_flows: ParseTimePartialFlowCache::new(budget),
-            pinned_readers: budget.region("store.pinned-readers", Some(8)),
-            composed_search_inputs:
-                brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
-                    budget.region("store.composed-search-inputs", None),
-                ),
-            search_candidates: budget.region("store.search-candidates", None),
-            composed_groups: budget.region("store.composed-groups", None),
-            composition_discovery: budget.region("store.composition-discovery", None),
-            request_source_anchors: budget.region("store.request-source-anchors", None),
+            composition:
+                brokk_bifrost_resolution::cache_budget::SemanticCompositionCacheBudget::new(budget),
             shared_names: budget.region("store.shared-names", None),
             go_prepared_contexts: budget.region("store.go-prepared-contexts", None),
             rust_macro_include_overlays: budget.region("store.rust-macro-include-overlays", None),
@@ -243,7 +236,11 @@ impl StoreCacheBudget {
             rust_content_consumer_query_events: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             rust_derive_events: Arc::default(),
-            rust_seed_statements: Arc::default(),
+            rust_derivation_verify: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_derivation_verify_outcomes: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_derivation_reads: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             rust_carried_reuse_stats: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -252,7 +249,6 @@ impl StoreCacheBudget {
             rust_frontier_counts: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             rust_scheduled_unit_rows: Arc::default(),
-            composition_stats: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             allocated: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -264,15 +260,15 @@ impl StoreCacheBudget {
         }
     }
 
-    pub(super) fn owner(&self) -> &RetentionBudget {
-        &self.owner
-    }
-
     /// Every region's statistics, in a fixed order.
     pub fn region_stats(&self) -> Vec<(&'static str, RegionStats)> {
-        vec![
+        let composition = self.composition.region_stats();
+        let (pinned, composition) = composition
+            .split_last()
+            .expect("composition budget always reports its pinned-reader slot");
+        let mut stats = vec![
             self.parse_time_partial_flows.stats(),
-            (self.pinned_readers.name(), self.pinned_readers.stats()),
+            *pinned,
             (
                 self.rust_foreign_witnesses.name(),
                 self.rust_foreign_witnesses.stats(),
@@ -281,23 +277,9 @@ impl StoreCacheBudget {
                 self.rust_content_frontiers.name(),
                 self.rust_content_frontiers.stats(),
             ),
-            (
-                self.composed_search_inputs.region().name(),
-                self.composed_search_inputs.region().stats(),
-            ),
-            (
-                self.search_candidates.name(),
-                self.search_candidates.stats(),
-            ),
-            (self.composed_groups.name(), self.composed_groups.stats()),
-            (
-                self.request_source_anchors.name(),
-                self.request_source_anchors.stats(),
-            ),
-            (
-                self.composition_discovery.name(),
-                self.composition_discovery.stats(),
-            ),
+        ];
+        stats.extend_from_slice(composition);
+        stats.extend([
             (self.shared_names.name(), self.shared_names.stats()),
             (
                 self.go_prepared_contexts.name(),
@@ -315,105 +297,22 @@ impl StoreCacheBudget {
                 self.last_temp_schemas.name(),
                 self.last_temp_schemas.stats(),
             ),
-        ]
+        ]);
+        stats
     }
 
-    pub fn search_candidates(
+    pub(super) fn python_binding_rows(
         &self,
-        key: SearchCandidateKey,
-    ) -> Option<Retained<SearchCandidateStream>> {
-        let result = self.search_candidates.get(&key);
-        self.composition_stats.search[result.is_some() as usize]
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        result
-    }
-
-    pub fn request_source_anchors(
-        &self,
-        key: &RequestSourceAnchorsKey,
-    ) -> Option<Retained<SourceAnchors>> {
-        self.request_source_anchors.get(key)
-    }
-
-    pub fn insert_request_source_anchors(
-        &self,
-        key: RequestSourceAnchorsKey,
-        value: SourceAnchors,
-    ) -> BudgetedValue<SourceAnchors> {
-        self.request_source_anchors.insert(key, value)
-    }
-    pub fn insert_search_candidates(
-        &self,
-        key: SearchCandidateKey,
-        value: SearchCandidateStream,
-    ) -> BudgetedValue<SearchCandidateStream> {
-        self.search_candidates.insert(key, value)
-    }
-    pub fn composed_group(&self, key: &ComposedGroupCacheKey) -> Option<Retained<ComposedGroup>> {
-        let result = self.composed_groups.get(key);
-        self.composition_stats.group[result.is_some() as usize]
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        result
-    }
-    pub fn insert_composed_group(
-        &self,
-        key: ComposedGroupCacheKey,
-        value: ComposedGroup,
-    ) -> BudgetedValue<ComposedGroup> {
-        self.composed_groups.insert(key, value)
-    }
-    pub fn composition_discovery(
-        &self,
-        key: &CompositionDiscoveryCacheKey,
-    ) -> Option<Retained<Vec<CompositionGroupKey>>> {
-        let result = self.composition_discovery.get(key);
-        self.composition_stats.discovery[result.is_some() as usize]
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        result
-    }
-    pub fn insert_composition_discovery(
-        &self,
-        key: CompositionDiscoveryCacheKey,
-        value: Vec<CompositionGroupKey>,
-    ) -> BudgetedValue<Vec<CompositionGroupKey>> {
-        self.composition_discovery.insert(key, value)
-    }
-    #[doc(hidden)]
-    pub fn composition_cache_stats(&self) -> CompositionCacheStats {
-        use std::sync::atomic::Ordering::Relaxed;
-        let resident = |stats: RegionStats| stats.accounted_bytes - stats.deferred_bytes;
-        CompositionCacheStats {
-            group_hits: self.composition_stats.group[1].load(Relaxed),
-            group_misses: self.composition_stats.group[0].load(Relaxed),
-            discovery_hits: self.composition_stats.discovery[1].load(Relaxed),
-            discovery_misses: self.composition_stats.discovery[0].load(Relaxed),
-            search_hits: self.composition_stats.search[1].load(Relaxed),
-            search_misses: self.composition_stats.search[0].load(Relaxed),
-            search_retained_bytes: resident(self.search_candidates.stats()),
-            retained_bytes: self
-                .region_stats()
-                .into_iter()
-                .map(|(_, stats)| resident(stats))
-                .sum(),
-        }
-    }
-
-    pub(crate) fn python_binding_rows(
-        &self,
-        blob_oid: [u8; 20],
-        format: i64,
+        key: &PythonBindingRowsKey,
     ) -> Option<Retained<PythonBindingRows>> {
-        self.python_binding_rows
-            .get(&PythonBindingRowsKey { blob_oid, format })
+        self.python_binding_rows.get(key)
     }
-    pub(crate) fn insert_python_binding_rows(
+    pub(super) fn insert_python_binding_rows(
         &self,
-        blob_oid: [u8; 20],
-        format: i64,
+        key: PythonBindingRowsKey,
         value: PythonBindingRows,
     ) -> BudgetedValue<PythonBindingRows> {
-        self.python_binding_rows
-            .insert(PythonBindingRowsKey { blob_oid, format }, value)
+        self.python_binding_rows.insert(key, value)
     }
 
     pub(super) fn last_temp_schema(&self, key: &LastTempKey) -> Option<Retained<LastTemp>> {
@@ -522,25 +421,7 @@ pub use brokk_bifrost_store_api::cache_budget::RetainedHeap;
 
 pub use brokk_bifrost_store_api::cache_budget::{retained_lookup_question, retained_read_key};
 
-#[derive(Default)]
-struct CompositionCacheCounters {
-    search: [std::sync::atomic::AtomicU64; 2],
-    group: [std::sync::atomic::AtomicU64; 2],
-    discovery: [std::sync::atomic::AtomicU64; 2],
-}
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, serde::Serialize)]
-pub struct CompositionCacheStats {
-    pub group_hits: u64,
-    pub group_misses: u64,
-    pub discovery_hits: u64,
-    pub discovery_misses: u64,
-    pub search_hits: u64,
-    pub search_misses: u64,
-    pub search_retained_bytes: u64,
-    pub retained_bytes: u64,
-}
-
+pub use brokk_bifrost_resolution::cache_budget::CompositionCacheStats;
 impl StoreCacheBudget {
     #[cfg(test)]
     pub(super) fn for_rust_request(&self, owner: &RetentionBudget) -> Self {
@@ -558,6 +439,22 @@ impl StoreCacheBudget {
             super::rust_crates::derivation::ForeignVerificationMemo::new(owner),
         ));
         request
+    }
+
+    /// The budget of a verification derivation: its own spool permits,
+    /// resident counters and frontier memo, so it cannot wait on the permit the
+    /// candidate's spool holds, and its events stay out of the request's.
+    pub(super) fn for_rust_verification(&self, owner: &RetentionBudget) -> Self {
+        let verification = self.for_rust_request_with_memory(owner, Arc::default());
+        #[cfg(any(test, feature = "test-support"))]
+        let verification = {
+            let mut verification = verification;
+            verification.rust_derive_events = Arc::default();
+            verification.rust_s1_events = Arc::default();
+            verification.rust_publication_events = Arc::default();
+            verification
+        };
+        verification
     }
 
     pub(super) fn advance_rust_frontier_identities(
@@ -814,6 +711,39 @@ impl StoreCacheBudget {
     }
 }
 
+impl brokk_bifrost_resolution::store_api::ParsedBlobPreparationCache for StoreCacheBudget {
+    fn composition_cache_stats(
+        &self,
+    ) -> brokk_bifrost_resolution::cache_budget::CompositionCacheStats {
+        StoreCacheBudget::composition_cache_stats(self)
+    }
+    fn composition_cache(
+        &self,
+    ) -> &brokk_bifrost_resolution::cache_budget::SemanticCompositionCacheBudget {
+        &self.composition
+    }
+    fn owner(&self) -> &RetentionBudget {
+        &self.owner
+    }
+    fn partial_flows(&self) -> &ParseTimePartialFlowCache {
+        &self.parse_time_partial_flows
+    }
+}
+
+impl std::ops::Deref for StoreCacheBudget {
+    type Target = brokk_bifrost_resolution::cache_budget::SemanticCompositionCacheBudget;
+    fn deref(&self) -> &Self::Target {
+        &self.composition
+    }
+}
+
+impl StoreCacheBudget {
+    pub fn composition_cache_stats(&self) -> CompositionCacheStats {
+        self.composition
+            .composition_cache_stats_with_regions(&self.region_stats())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SummaryDigest, TopologyDigest};
@@ -922,6 +852,7 @@ mod tests {
                     reads: &[TopologyRead {
                         unit_key: [2; 32],
                         selected: Some(7),
+                        summary: None,
                         availability: TopologyAvailability::Present,
                         kind: ReadKind::ClosureBindings,
                     }],

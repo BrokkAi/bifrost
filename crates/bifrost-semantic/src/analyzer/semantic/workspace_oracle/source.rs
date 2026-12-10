@@ -70,10 +70,6 @@ use crate::analyzer::semantic::ValueAtPoint;
 use crate::analyzer::semantic::ValueHandle;
 use tree_sitter::Node;
 
-/// Domain for the digest of one dispatch answer.
-#[doc(hidden)]
-pub const DISPATCH_ANSWER_DOMAIN: &[u8] = b"bifrost-read-ledger:dispatch-answer:v1";
-
 /// The coverage a source-range dispatch answer publishes.
 ///
 /// `truncated` is set when the located call set, or any located call's own
@@ -148,25 +144,6 @@ pub fn procedure_dispatch_question(
             crate::analyzer::semantic::read_ledger::CallSiteLocator { ordinal },
         ),
     )
-}
-
-/// Whether one of `procedure`'s call rows maps exactly onto these absolute
-/// bytes: the test that both a recorded procedure-dispatch question and its
-/// replay count call ordinals by.
-#[doc(hidden)]
-pub fn call_row_has_exact_bytes(
-    procedure: &ProcedureHandle,
-    call: &SemanticCallSite,
-    start_byte: usize,
-    end_byte: usize,
-) -> bool {
-    procedure
-        .semantics()
-        .source_mapping(call.source)
-        .is_some_and(|mapping| {
-            let span = mapping.locator.anchor().span();
-            span.start_byte() as usize == start_byte && span.end_byte() as usize == end_byte
-        })
 }
 
 #[doc(hidden)]

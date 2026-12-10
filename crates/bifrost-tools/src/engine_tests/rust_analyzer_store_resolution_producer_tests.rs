@@ -14,31 +14,31 @@ mod rust_departing_root_tests {
 
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
+    use brokk_bifrost_store::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution::TypedFactRelation;
+    use brokk_bifrost_store::analyzer::store::resolution::TypedFactRelation;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    use brokk_bifrost_store::analyzer::store::GenerationId;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
-    use brokk_bifrost_analysis::analyzer::store::StructuralFactRowsRead;
+    use brokk_bifrost_store::analyzer::store::StructuralFactRowsRead;
 
     use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::parsed_fixture_state;
 
     use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::persist_alias_fixture;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::producer_test_support::MEMBER_ISOLATING_HOLDER;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::producer_test_support::MEMBER_ISOLATING_HOLDER;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::producer_test_support::ROUTE_ISOLATING_HOLDER;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::producer_test_support::ROUTE_ISOLATING_HOLDER;
 
     #[test]
     #[hardwon(
@@ -65,7 +65,9 @@ mod rust_departing_root_tests {
             .build();
         let file = fixture.file("src/lib.rs");
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
-        let store = analyzer.analyzer_store();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        );
         let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(SOURCE.as_bytes()), "rust");
         let generation = store.current_generation("rust").unwrap();
         let read = || {
@@ -86,10 +88,9 @@ mod rust_departing_root_tests {
         }
         store
             .conn
-            .execute(|conn| {
+            .execute_fixture(|conn| {
                 conn.execute_batch(
                     "PRAGMA foreign_keys = OFF;
-             DROP TRIGGER source_rust_type_segments_no_delete_after_seal;
              DELETE FROM source_rust_type_segments;
              PRAGMA foreign_keys = ON;",
                 )
@@ -136,11 +137,12 @@ mod rust_departing_root_tests {
         "#10979: a delayed integrity failure could withdraw a newer repair or a non-corrupt read"
     )]
     fn late_integrity_failure_preserves_repairs_and_nonrepairable_errors() {
-        use brokk_bifrost_analysis::analyzer::store::StoreError;
-        use brokk_bifrost_analysis::analyzer::store::derived_publication_test_support as audit;
+        use brokk_bifrost_store::analyzer::store::StoreError;
+        use brokk_bifrost_store::analyzer::store::derived_publication_test_support as audit;
 
         let directory = tempfile::tempdir().unwrap();
-        let store = AnalyzerStore::open_persistent(&directory.path().join("source.db")).unwrap();
+        let store =
+            ConcreteAnalyzerStore::open_persistent(&directory.path().join("source.db")).unwrap();
         let adapter = RustAdapter::for_tests();
         let source = "pub fn target() {}\n";
         let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(source.as_bytes()), "rust");
@@ -148,7 +150,8 @@ mod rust_departing_root_tests {
         store.write_parsed_blob(&key, &adapter, &state).unwrap();
         let generation = store.current_generation("rust").unwrap();
         let before = audit::source_publications(&store, std::slice::from_ref(&key));
-        let repair = AnalyzerStore::prepare_parsed_blob(&key, generation, &adapter, state).unwrap();
+        let repair =
+            ConcreteAnalyzerStore::prepare_parsed_blob(&key, generation, &adapter, state).unwrap();
         let result: Result<(), _> = store.read_blob_source_transaction(&key, generation, |_| {
             store.repair_prepared_blob(repair)?;
             Err(StoreError::corrupt("the old read detected damaged source"))
@@ -185,9 +188,9 @@ mod rust_departing_root_tests {
         reason = "#12820: test assertion reads raw persisted publication state"
     )]
     fn sealed_derived_admission_does_not_recount_corrupt_source() {
-        use brokk_bifrost_analysis::analyzer::store::derived_publication_test_support as audit;
+        use brokk_bifrost_store::analyzer::store::derived_publication_test_support as audit;
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let adapter = RustAdapter::for_tests();
         let source = "struct Local; type Alias = Option<Local>;\n";
         let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(source.as_bytes()), "rust");
@@ -196,13 +199,12 @@ mod rust_departing_root_tests {
         let generation = store.current_generation("rust").unwrap();
         let source = audit::source_publications(&store, std::slice::from_ref(&key));
         let prepared =
-            AnalyzerStore::prepare_parsed_blob(&key, generation, &adapter, state).unwrap();
+            ConcreteAnalyzerStore::prepare_parsed_blob(&key, generation, &adapter, state).unwrap();
         store
             .conn
-            .execute(|conn| {
+            .execute_fixture(|conn| {
                 conn.execute_batch(
                     "PRAGMA foreign_keys = OFF;
-             DROP TRIGGER source_rust_type_segments_no_delete_after_seal;
              DELETE FROM source_rust_type_segments;
              PRAGMA foreign_keys = ON;",
                 )
@@ -210,8 +212,9 @@ mod rust_departing_root_tests {
             .unwrap();
         let (outcomes, _) = audit::publish_without_source_recount(
             &store,
-            prepared.preserve_source_publications(&source),
-        );
+            prepared.preserve_source_publications(&source).unwrap(),
+        )
+        .unwrap();
         assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
         assert_eq!(
             audit::source_publications(&store, std::slice::from_ref(&key)),
@@ -278,7 +281,7 @@ include!("part.rs");
                 ResolutionScopeKind::Executable
             ]
         );
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         persist_alias_fixture(
             &store,
             oid(SOURCE),
@@ -359,11 +362,11 @@ fn bench() {}
             "fixture must retain both source mappings"
         );
 
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reference_context_sources(
-        facts,
-        &CancellationToken::default(),
-    )
-    .expect("an embedded reference with an exact primary range has source authority");
+        brokk_bifrost_store::analyzer::store::resolution_operation::rust_reference_context_sources(
+            facts,
+            &CancellationToken::default(),
+        )
+        .expect("an embedded reference with an exact primary range has source authority");
     }
 
     #[test]
@@ -382,17 +385,16 @@ fn bench() {}
             )
             .persisted_rows()
             .unwrap();
-        let version = brokk_bifrost_analysis::analyzer::structural::facts::STRUCTURAL_FACTS_VERSION;
         let work_items = canonical.structural.work_item_count();
         let generation;
         {
-            let store = AnalyzerStore::open_persistent(&db).unwrap();
+            let store = ConcreteAnalyzerStore::open_persistent(&db).unwrap();
             generation = store
                 .ensure_language_epoch_value("rust", "canonical-source-test-v1")
                 .unwrap();
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(content_oid, "rust"),
                     generation,
                     &RustAdapter::for_tests(),
@@ -404,7 +406,6 @@ fn bench() {}
                     .load_structural_facts_rows(
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(content_oid, "rust"),
                         generation,
-                        version
                     )
                     .unwrap(),
                 Some(expected.clone())
@@ -431,7 +432,7 @@ fn bench() {}
                 "native and structural readers must share actual source rows"
             );
             assert!(
-                matches!(store.load_structural_facts_rows_limited(&brokk_bifrost_core::gitblob::BlobKey::unvaried(content_oid, "rust"), generation, version, work_items - 1, None,
+                matches!(store.load_structural_facts_rows_limited(&brokk_bifrost_core::gitblob::BlobKey::unvaried(content_oid, "rust"), generation, work_items - 1, None,
         ).unwrap(), StructuralFactRowsRead::Exceeded { minimum_work_items } if minimum_work_items == work_items)
             );
             let cancellation = CancellationToken::default();
@@ -441,7 +442,6 @@ fn bench() {}
                     .load_structural_facts_rows_limited(
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(content_oid, "rust"),
                         generation,
-                        version,
                         work_items,
                         Some(&cancellation),
                     )
@@ -449,55 +449,46 @@ fn bench() {}
                 StructuralFactRowsRead::Cancelled
             ));
 
-            let mut failed = AnalyzerStore::prepare_parsed_blob(
+            let mut failed = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(content_oid, "rust"),
                 generation,
                 &RustAdapter::for_tests(),
                 Arc::clone(&state),
             )
             .unwrap();
-            failed.inject_invalid_range_for_test();
+            failed =
+                brokk_bifrost_analysis::analyzer::store::inject_invalid_prepared_range_for_test(
+                    failed,
+                )
+                .unwrap();
             let (outcomes, _) =
-                brokk_bifrost_analysis::analyzer::store::test_support::repair_prepared_blobs(
+                brokk_bifrost_store::analyzer::store::test_support::repair_prepared_blobs(
                     &store,
                     vec![failed],
                     &CancellationToken::default(),
                     PersistBatchTargets::PRODUCTION,
-                );
+                )
+                .unwrap();
             assert!(outcomes[0].error.is_some());
             assert_eq!(
                 store
                     .load_structural_facts_rows(
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(content_oid, "rust"),
                         generation,
-                        version
                     )
                     .unwrap(),
                 Some(expected.clone())
             );
         }
-        let reopened = AnalyzerStore::open_persistent(&db).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&db).unwrap();
         assert_eq!(
             reopened
                 .load_structural_facts_rows(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(content_oid, "rust"),
                     generation,
-                    version
                 )
                 .unwrap(),
             Some(expected)
-        );
-        assert!(
-            reopened.conn.execute_fixture(|conn| {
-                conn.execute(
-                    "UPDATE source_occurrence_arenas
-                    SET spans = jsonb_set(spans, '$[0][0]',
-                                          json_extract(spans, '$[0][0]') + 1)",
-                    [],
-                )
-                .is_err()
-            }),
-            "sealed canonical source rows must be immutable"
         );
     }
 
@@ -605,18 +596,18 @@ fn bench() {}
     }
 
     fn rust_fact_probe_plan(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
         oids: &[Oid],
         generation: GenerationId,
     ) -> Vec<String> {
         let oid_strings = oids.iter().map(Oid::to_string).collect::<Vec<_>>();
         let (placeholders, parameters) =
-            brokk_bifrost_analysis::analyzer::store::rust_fact_oid_query_parameters(
+            brokk_bifrost_store::analyzer::store::rust_fact_oid_query_parameters(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oids[0], "rust"),
                 generation,
                 &oid_strings,
             );
-        let sql = AnalyzerStore::blobs_with_rust_facts_sql(&placeholders);
+        let sql = ConcreteAnalyzerStore::blobs_with_rust_facts_sql(&placeholders);
         store.conn.execute(move |conn| {
             conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .expect("prepare Rust fact publication probe plan")
@@ -631,7 +622,7 @@ fn bench() {}
 
     #[test]
     fn rust_fact_probe_requires_complete_production_publication_and_route_witnesses() {
-        let store = AnalyzerStore::open_ephemeral().expect("Rust fact probe store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("Rust fact probe store");
         let generation = store
             .ensure_language_epoch_value("rust", "rust-fact-probe-test-v1")
             .expect("Rust fact probe generation");
@@ -649,7 +640,7 @@ fn bench() {}
         for content_oid in content_oids {
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(content_oid, "rust"),
                     generation,
                     &RustAdapter::for_tests(),
@@ -681,8 +672,8 @@ fn bench() {}
                 }),
                 "Rust fact probe must seek populated blobs by language/generation/OID: {plan:?}"
             );
-            // The module manifest carries its root span inline; no root occurrence join remains.
-            for alias in ["meta", "source", "module", "scope", "inventory"] {
+            // The unified manifest carries its root span inline; no root occurrence join remains.
+            for alias in ["meta", "source", "scope", "inventory"] {
                 assert!(
                 plan.iter()
                     .any(|detail| detail.contains(&format!("SEARCH {alias} USING PRIMARY KEY"))),
@@ -690,10 +681,28 @@ fn bench() {}
             );
             }
             assert!(
+                plan.iter().any(|detail| {
+                    detail.contains("SEARCH manifest USING INTEGER PRIMARY KEY (rowid=?)")
+                }),
+                "Rust fact probe must seek the unified manifest alias by rowid: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|detail| detail
+                    .contains("SEARCH source_rust_items USING PRIMARY KEY (blob_id=?")),
+                "Rust fact probe must seek Rust items by blob: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|detail| detail.starts_with("SEARCH format EXISTS USING PRIMARY KEY")),
+                "Rust fact probe must seek format by its publication key: {plan:?}"
+            );
+            assert!(
                 plan.iter().all(|detail| {
-                    ["keys", "meta", "source", "module", "scope", "inventory"]
+                    ["keys", "meta", "source", "scope", "inventory", "format"]
                         .iter()
                         .all(|alias| !detail.contains(&format!("SCAN {alias}")))
+                        && !detail.contains("SCAN source_rust_manifests")
+                        && !detail.contains("SCAN source_rust_items")
                 }),
                 "Rust publication checks must not scan their tables: {plan:?}"
             );
@@ -736,7 +745,7 @@ fn bench() {}
         // A block-scoped import binds only inside its block. Retain its predicate
         // and native binder without manufacturing a file placement boundary.
         let source = "pub fn helper() -> u8 { 1 }\npub fn spawn() -> u8 {\n    let value = {\n        #[cfg(test)]\n        use crate::helper;\n        helper()\n    };\n    value\n}\n";
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let content = oid(source);
         let snapshot = persist_alias_fixture(
             &store,
@@ -786,7 +795,7 @@ fn bench() {}
                   impl<'a, A> Mixed<'a, A, 1, Y> { fn h(&self) {} }\n\
                   impl S<_, Y> { fn inferred(&self) {} }\n";
         let state = parsed_fixture_state(&RustAdapter::for_tests(), "src/lib.rs", source);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let content = oid(source.as_bytes());
         let publication = persist_alias_fixture(
             &store,
@@ -862,7 +871,7 @@ fn bench() {}
              JOIN resolution_binding_projections projection ON projection.blob_id=gap.blob_id
                AND projection.output_slot=gap.subject AND projection.kind=?3
              WHERE gap.blob_id=?1 AND reason.origin=?2 AND gap.covers=7",
-            params![blob, brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(LoweringGapOrigin::Extracted(ResolutionGapKind::UnsupportedTypeSyntax)), projection], |row| row.get(0),
+            params![blob, brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(LoweringGapOrigin::Extracted(ResolutionGapKind::UnsupportedTypeSyntax)), projection], |row| row.get(0),
         ).unwrap();
         (formals, defaults, arguments, nested_defaults, unsupported)
     });
@@ -943,7 +952,7 @@ fn bench() {}
     #[test]
     fn a_persisted_blob_carries_only_tier_one_families_at_a_bounded_row_cost() {
         const SOURCE: &str = "pub mod inner {\n    pub struct Thing {\n        pub field: u32,\n    }\n    impl Thing {\n        pub fn make(value: u32) -> Self {\n            Self { field: value }\n        }\n        pub fn read(&self) -> u32 {\n            self.field\n        }\n    }\n    pub trait Read {\n        fn read(&self) -> u32;\n    }\n    impl Read for Thing {\n        fn read(&self) -> u32 {\n            self.field\n        }\n    }\n}\nuse inner::{Read, Thing};\npub fn use_it(thing: &Thing) -> u32 {\n    Read::read(thing) + Thing::make(1).read()\n}\n";
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let content = oid(SOURCE);
         let snapshot = persist_alias_fixture(
             &store,
@@ -991,7 +1000,7 @@ fn bench() {}
                 .expect("collect persisted resolution table inventory")
         });
         let expected =
-            brokk_bifrost_analysis::analyzer::store::resolution::PERSISTED_RESOLUTION_TABLES
+            brokk_bifrost_store::analyzer::store::resolution::PERSISTED_RESOLUTION_TABLES
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect::<std::collections::BTreeSet<_>>()
@@ -1131,11 +1140,10 @@ fn bench() {}
         ];
         assert_eq!(
             BODY_FAMILIES.len(),
-            brokk_bifrost_analysis::analyzer::store::resolution_manifest::BODY_MANIFEST_COLUMNS
-                .len()
+            brokk_bifrost_store::analyzer::store::resolution_manifest::BODY_MANIFEST_COLUMNS.len()
         );
         assert!(
-            brokk_bifrost_analysis::analyzer::store::resolution_manifest::BODY_MANIFEST_COLUMNS
+            brokk_bifrost_store::analyzer::store::resolution_manifest::BODY_MANIFEST_COLUMNS
                 .iter()
                 .all(|column| BODY_FAMILIES.iter().any(|(name, _)| name == column))
         );
@@ -1249,7 +1257,7 @@ fn bench() {}
 
     /// Every relation's shape in one persisted workspace, indexed by relation code.
     fn typed_relation_profiles(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
     ) -> Vec<(TypedFactRelation, TypedRelationProfile)> {
         let measured = store.conn.execute(|conn| {
             let mut statement = conn
@@ -1425,7 +1433,7 @@ fn bench() {}
     /// The blobs that hold a fact of one relation under one interned identity.
     /// This is the mount set a typed read of that relation opens.
     fn blobs_holding_relation(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
         relation: TypedFactRelation,
         digest: [u8; 32],
     ) -> i64 {
@@ -1446,8 +1454,8 @@ fn bench() {}
         files: usize,
         holder: &str,
         scale: fn(usize) -> String,
-    ) -> AnalyzerStore {
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+    ) -> ConcreteAnalyzerStore {
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let generation = store
             .ensure_language_epoch_value("rust", "resolution-header-family-pin-v1")
             .expect("scale workspace generation");
@@ -1460,7 +1468,7 @@ fn bench() {}
             let state = parsed_fixture_state(&RustAdapter::for_tests(), &path, &source);
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(source.as_bytes()), "rust"),
                     generation,
                     &RustAdapter::for_tests(),
@@ -1526,6 +1534,70 @@ fn bench() {}
         assert!(
             rows[1].2 > rows[0].2,
             "the selection this read walked must grow with it: {rows:?}"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+)]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15561: Go selection fixture parsing requires an existing contained root"
+)]
+fn non_rust_binary_operation_count_is_inapplicable() {
+    use brokk_bifrost_core::{analyzer::model::Language, cancellation::CancellationToken};
+    for (storage_language, language) in [("go", Language::Go), ("java", Language::Java)] {
+        let fixture = crate::selection_fixture_support::JvmSelectionFixture::with_language(
+            1,
+            storage_language,
+            language,
+            false,
+        );
+        {
+            let inventory = fixture.open_ready(&[]);
+            assert_eq!(inventory.persisted_mount_count(), 1);
+            assert_eq!(
+                fixture
+                    .store
+                    .read_conn()
+                    .unwrap()
+                    .prepare(
+                        "SELECT expected_binary_operation_count FROM resolution_fragment_interiors"
+                    )
+                    .unwrap()
+                    .query_map([], |row| row.get::<_, i64>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap(),
+                vec![0]
+            );
+        }
+        // A nonzero value would claim an inventory this producer cannot supply.
+        // The product selection gate must classify the count as inapplicable.
+        fixture.store.conn.execute_fixture(|conn| {
+            conn.execute(
+                "UPDATE resolution_fragment_interiors SET expected_binary_operation_count=1",
+                [],
+            )
+            .unwrap();
+        });
+        let result = fixture.store.open_selected_resolution_mount_inventory(
+            &fixture.workspace_id,
+            &fixture.snapshots,
+            &[fixture.language()],
+            &[],
+            &CancellationToken::new(),
+        );
+        let Err(error) = result else {
+            panic!("non-Rust operation inventory admitted")
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("inapplicable resolution family has a nonzero count"),
+            "{error}"
         );
     }
 }

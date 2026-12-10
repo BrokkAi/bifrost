@@ -21,6 +21,7 @@ use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::content_digest::{
     FILE_TIMESTAMP_GRANULARITY, FileIdentity, metadata_change_identity, open_regular_file,
 };
+use brokk_bifrost_core::path_normalization::NormalizePath;
 use brokk_bifrost_go::build_files::{BuildFileLimits, GoDirective, parse_go_mod, parse_go_work};
 use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
 
@@ -39,7 +40,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyProvenance;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::ResolvedDependency;
 
@@ -69,10 +70,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use brokk_bifrost_analysis::analyzer::store::go_package_context::GoOverlaySnapshot;
-
 const MAX_GO_ENV_STDOUT_BYTES: usize = 1024 * 1024;
-const MAX_GO_LIST_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_GO_LIST_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GO_STDERR_BYTES: usize = 1024 * 1024;
 const MAX_GO_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EXTERNAL_GO_FILE_RECEIPTS: usize = 8192;
@@ -210,41 +209,17 @@ impl GoCommandRunner for SystemGoCommandRunner {
     }
 }
 
-/// All replacement bytes and the Go mapping die together on every return,
-/// including cancellation during a bounded process. Nothing is written beside
-/// a workspace source file, even when that source does not exist on disk yet.
-struct GoOverlayDirectory {
-    directory: tempfile::TempDir,
-}
-
-impl GoOverlayDirectory {
-    fn write(root: &Path, overlays: &GoOverlaySnapshot) -> std::io::Result<Option<Self>> {
-        if overlays.files.is_empty() {
-            return Ok(None);
-        }
-        let directory = tempfile::Builder::new()
-            .prefix("bifrost-go-overlay-")
-            .tempdir()?;
-        let mut replacements = BTreeMap::new();
-        for (ordinal, file) in overlays.files.iter().enumerate() {
-            let destination = directory.path().join(format!("{ordinal}.go"));
-            std::fs::write(&destination, &file.bytes)?;
-            // Paths are native absolute paths. Portable API renderers must not
-            // normalize the path spelling consumed by the host Go tool.
-            replacements.insert(root.join(&file.path), destination);
-        }
-        let mapping = serde_json::to_vec(&serde_json::json!({"Replace": replacements}))?;
-        std::fs::write(directory.path().join("overlay.json"), mapping)?;
-        Ok(Some(Self { directory }))
-    }
-}
-
 /// Canonical source membership and the independently filtered semantic product.
 /// None means discovery was disabled or failed before decoding primary records.
 #[derive(Debug)]
 pub struct GoDiscoveryOutcome {
     pub canonical: Option<GoPackageDiscovery>,
     pub semantic_packs: DependencyDiscoveryOutcome,
+    pub(crate) failure: Option<DependencyPackDiagnostic>,
+    /// Raw `go list` stdout bytes this outcome decoded, used as the
+    /// retained-size estimate for bounded publication. Zero when discovery
+    /// failed before producing a tool record.
+    pub retained_bytes: usize,
 }
 
 impl From<DependencyDiscoveryOutcome> for GoDiscoveryOutcome {
@@ -252,7 +227,18 @@ impl From<DependencyDiscoveryOutcome> for GoDiscoveryOutcome {
         Self {
             canonical: None,
             semantic_packs,
+            failure: None,
+            retained_bytes: 0,
         }
+    }
+}
+
+impl GoDiscoveryOutcome {
+    pub(crate) fn failure_message(&self) -> Option<&str> {
+        self.failure
+            .as_ref()
+            .or_else(|| self.semantic_packs.diagnostics.first())
+            .map(|diagnostic| diagnostic.message.as_str())
     }
 }
 
@@ -357,7 +343,6 @@ fn discover_with_runner(
         runner,
         &Default::default(),
         None,
-        None,
         observed_tool.as_ref(),
         None,
         None,
@@ -379,37 +364,64 @@ fn discover_domain_with_runner(
     runner: &dyn GoCommandRunner,
     domain: &brokk_bifrost_go::package_discovery::GoDiscoveryDomain,
     environment: Option<(GoEnvironment, bool)>,
-    overlays: Option<&GoOverlaySnapshot>,
     observed_tool: Option<&FoundHostTool>,
     receipt_cache: Option<&GoReconciliationReceiptCache>,
     observed_workspace_go_sources: Option<
         &brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservation,
     >,
 ) -> GoDiscoveryOutcome {
-    let root = project.root().join(&domain.directory);
     let discovery = &config.dependency_discovery;
     if discovery.mode == GoDependencyDiscoveryMode::Disabled {
         return DependencyDiscoveryOutcome::complete(Vec::new()).into();
     }
+    let Some(host_root) =
+        brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project)
+    else {
+        refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+        return failed_outcome(
+            "go.host_inputs_unavailable",
+            "Go workspace host inputs are unavailable without a host root".to_owned(),
+            cancellation,
+            limits,
+        );
+    };
     if let Err(error) = validate_config(discovery) {
         refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
-        return failed_outcome("go.config_invalid", error, cancellation, limits).into();
+        return failed_outcome("go.config_invalid", error, cancellation, limits);
     }
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
         return cancelled_outcome().into();
     }
+    let staging = match stage_tree_go_inputs(project, cancellation) {
+        Ok(staging) => staging,
+        Err(error) => {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+                return cancelled_outcome().into();
+            }
+            refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+            return failed_outcome("go.workspace_stage_failed", error, cancellation, limits);
+        }
+    };
+    // The tool runs in the private copy when the host checkout cannot stand in
+    // for the pinned tree; every project-side read, receipt and product path
+    // stays on the project or its host root, never the copy.
+    let effective_root = staging.as_ref().map_or(host_root, |staging| staging.root());
+    let root = effective_root.join(&domain.directory);
+    let receipt_root = host_root.join(&domain.directory);
+    let product_root = project.root().join(&domain.directory);
     let executable = discovery
         .go_executable
         .as_deref()
         .unwrap_or_else(|| Path::new("go"));
-    let mut base_env = hardened_environment(discovery);
-    let gowork = if domain.gowork_path.is_empty() {
+    let command_gowork = if domain.gowork_path.is_empty() {
         OsString::from("off")
     } else {
-        project.root().join(&domain.gowork_path).into_os_string()
+        effective_root.join(&domain.gowork_path).into_os_string()
     };
-    set_env(&mut base_env, "GOWORK", &gowork);
+    let mut base_env = hardened_environment(discovery);
+    set_env(&mut base_env, "GOWORK", &command_gowork);
     let env_invocation = go_env_invocation(base_env, "Go environment discovery");
     let mut ext_receipt_count = 0usize;
     let (environment, toolchain_certified) = if let Some(environment) = environment {
@@ -420,11 +432,10 @@ fn discover_domain_with_runner(
                 Ok(bytes) => bytes,
                 Err(error) => {
                     refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
-                    return failed_outcome("go.env_failed", error.message(), cancellation, limits)
-                        .into();
+                    return failed_outcome("go.env_failed", error.message(), cancellation, limits);
                 }
             };
-        let environment: GoEnvironment = match serde_json::from_slice(&env_bytes) {
+        let mut environment: GoEnvironment = match serde_json::from_slice(&env_bytes) {
             Ok(environment) => environment,
             Err(error) => {
                 refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
@@ -433,16 +444,35 @@ fn discover_domain_with_runner(
                     format!("Go environment discovery returned invalid JSON: {error}"),
                     cancellation,
                     limits,
-                )
-                .into();
+                );
             }
         };
+        rebase_staged_gowork(
+            project,
+            effective_root,
+            &domain.gowork_path,
+            &mut environment,
+        );
         let toolchain_certified = if let Some(found) = observed_tool {
+            // The observation outlives this call and re-runs `go env`, so it
+            // records a durable working directory and the environment's own
+            // GOWORK, never the private copy's paths.
+            let receipt_gowork = if environment.gowork.is_empty() {
+                OsString::from("off")
+            } else {
+                OsString::from(environment.gowork.as_str())
+            };
+            let mut receipt_env_invocation = env_invocation.clone();
+            set_env(&mut receipt_env_invocation.env, "GOWORK", &receipt_gowork);
             record_go_toolchain_observation(
                 found,
-                &root,
-                &gowork,
-                &env_invocation,
+                if staging.is_some() {
+                    host_root
+                } else {
+                    root.as_path()
+                },
+                &receipt_gowork,
+                &receipt_env_invocation,
                 discovery,
                 &environment,
                 &mut ext_receipt_count,
@@ -462,63 +492,17 @@ fn discover_domain_with_runner(
             "Go environment discovery did not return a target GOOS and GOARCH".to_owned(),
             cancellation,
             limits,
-        )
-        .into();
+        );
     }
-    let captured;
-    let overlays = if let Some(overlays) = overlays {
-        overlays
-    } else {
-        captured = match GoOverlaySnapshot::capture(project) {
-            Ok(overlays) => overlays,
-            Err(error) => {
-                refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
-                return failed_outcome(
-                    "go.overlay_capture_failed",
-                    error.to_string(),
-                    cancellation,
-                    limits,
-                )
-                .into();
-            }
-        };
-        &captured
-    };
-    // The environment query already supplies the toolchain identity; never
-    // probe support by executing a failing list command on older toolchains.
-    if !overlays.files.is_empty()
-        && go_version(&environment.goversion)
-            .is_some_and(|version| version < Version::new(1, 16, 0))
-    {
-        refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
-        return failed_outcome(
-            "go.overlay_unsupported_toolchain",
-            format!(
-                "Go {} does not support -overlay (requires Go 1.16 or newer)",
-                environment.goversion
-            ),
-            cancellation,
-            limits,
-        )
-        .into();
-    }
-    let overlay = match GoOverlayDirectory::write(project.root(), overlays) {
-        Ok(overlay) => overlay,
-        Err(error) => {
-            refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
-            return failed_outcome(
-                "go.overlay_write_failed",
-                error.to_string(),
-                cancellation,
-                limits,
-            )
-            .into();
-        }
-    };
-    let vendor_modules_txt = root.join("vendor").join("modules.txt");
-    let vendor = vendor_modules_txt.is_file();
-    let base_certified =
-        toolchain_certified && record_workspace_file_or_absent(project, &vendor_modules_txt);
+    // Whether the pinned tree vendored its dependencies decides the module
+    // mode, so it is read from the copy the tool will see. The receipt names
+    // the durable workspace file the project holds instead.
+    let vendor = root.join("vendor").join("modules.txt").is_file();
+    let base_certified = toolchain_certified
+        && record_workspace_file_or_absent(
+            project,
+            &receipt_root.join("vendor").join("modules.txt"),
+        );
     let mut list_args = vec![
         OsString::from("list"),
         OsString::from("-deps"),
@@ -531,11 +515,6 @@ fn discover_domain_with_runner(
             "-mod=readonly"
         }),
     ];
-    if let Some(overlay) = &overlay {
-        let mut argument = OsString::from("-overlay=");
-        argument.push(overlay.directory.path().join("overlay.json"));
-        list_args.push(argument);
-    }
     if !build_configuration.tags.is_empty() {
         list_args.push(OsString::from(format!(
             "-tags={}",
@@ -552,14 +531,18 @@ fn discover_domain_with_runner(
                 .map(|(_, module)| OsString::from(format!("{module}/..."))),
         );
     }
+    let mut list_env = target_environment(
+        discovery,
+        &environment,
+        &build_configuration.goos,
+        &build_configuration.goarch,
+    );
+    // The environment's GOWORK names the project's own tree; the tool reads
+    // the private copy that this invocation runs in.
+    set_env(&mut list_env, "GOWORK", &command_gowork);
     let list_invocation = GoInvocation {
         args: list_args,
-        env: target_environment(
-            discovery,
-            &environment,
-            &build_configuration.goos,
-            &build_configuration.goarch,
-        ),
+        env: list_env,
         stdout_limit: MAX_GO_LIST_STDOUT_BYTES,
         description: "Go package discovery",
     };
@@ -569,8 +552,7 @@ fn discover_domain_with_runner(
             Err(error) => {
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
                     refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
-                    return failed_outcome("go.list_failed", error.message(), cancellation, limits)
-                        .into();
+                    return failed_outcome("go.list_failed", error.message(), cancellation, limits);
                 }
                 let exited_normally = error.exited_normally();
                 let message = error.message();
@@ -579,7 +561,7 @@ fn discover_domain_with_runner(
                         && record_failed_or_incomplete_list_receipts(
                             project,
                             domain,
-                            &root,
+                            &receipt_root,
                             &environment,
                             vendor,
                             Some(&message),
@@ -589,7 +571,7 @@ fn discover_domain_with_runner(
                     refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
                     false
                 };
-                let semantic_packs = failed_outcome_with_basis(
+                let mut outcome = failed_outcome_with_basis(
                     "go.list_failed",
                     message.clone(),
                     cancellation,
@@ -605,7 +587,7 @@ fn discover_domain_with_runner(
                     .map(|pattern| GoPackage {
                         import_path: pattern.clone(),
                         name: String::new(),
-                        dir: root.clone(),
+                        dir: receipt_root.clone(),
                         standard: false,
                         incomplete: true,
                         error: Some(GoPackageError {
@@ -625,21 +607,23 @@ fn discover_domain_with_runner(
                         test_imports: Vec::new(),
                         x_test_imports: Vec::new(),
                         deps_errors: Vec::new(),
+                        ..Default::default()
                     })
                     .collect();
-                return GoDiscoveryOutcome {
-                    canonical: Some(GoPackageDiscovery {
-                        domain: domain.clone(),
-                        input_digest: None,
-                        failure: None,
-                        packages,
-                        environment: environment.clone(),
-                        build_configuration: build_configuration.clone(),
-                        workspace_patterns: discovery.workspace_patterns.clone(),
-                        vendor,
-                    }),
-                    semantic_packs,
-                };
+                outcome.canonical = Some(GoPackageDiscovery {
+                    domain: domain.clone(),
+                    input_digest: None,
+                    failure: outcome
+                        .failure
+                        .as_ref()
+                        .map(|failure| failure.message.clone()),
+                    packages,
+                    environment: environment.clone(),
+                    build_configuration: build_configuration.clone(),
+                    workspace_patterns: discovery.workspace_patterns.clone(),
+                    vendor,
+                });
+                return outcome;
             }
         };
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -650,14 +634,42 @@ fn discover_domain_with_runner(
         Ok(packages) => packages,
         Err(error) => {
             refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
-            return failed_outcome("go.list_invalid_json", error, cancellation, limits).into();
+            return failed_outcome("go.list_invalid_json", error, cancellation, limits);
         }
     };
+    // Classify while the go-list output and its generated cache files are
+    // still one observation. Publication must not reread ephemeral cache files.
+    let tested = packages
+        .iter()
+        .filter(|p| {
+            p.for_test.is_empty() && (!p.test_go_files.is_empty() || !p.x_test_go_files.is_empty())
+        })
+        .map(|p| p.import_path.clone())
+        .collect::<BTreeSet<_>>();
+    if let Some(cache) = environment.settings.get("GOCACHE") {
+        packages.retain(|package| !synthetic_testmain(package, &tested, Path::new(cache)));
+    }
+    if project.host_external_context().is_some()
+        && !rebase_and_verify_hosted_go_packages(
+            project,
+            effective_root,
+            &environment,
+            &mut packages,
+        )
+    {
+        refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+        return failed_outcome(
+            "go.host_checkout_mismatch",
+            "Go tool package files do not match the pinned tree revision".to_owned(),
+            cancellation,
+            limits,
+        );
+    }
     let mut receipts_certified = base_certified
         && record_package_receipts(
             project,
             domain,
-            &root,
+            &receipt_root,
             &environment,
             &packages,
             vendor,
@@ -675,7 +687,7 @@ fn discover_domain_with_runner(
             receipts_certified &= record_failed_or_incomplete_list_receipts(
                 project,
                 domain,
-                &root,
+                &receipt_root,
                 &environment,
                 vendor,
                 None,
@@ -693,24 +705,28 @@ fn discover_domain_with_runner(
         workspace_patterns: discovery.workspace_patterns.clone(),
         vendor,
     };
-    let finish = |semantic_packs| GoDiscoveryOutcome {
-        canonical: Some(canonical),
-        semantic_packs,
+    let finish = |mut outcome: GoDiscoveryOutcome| {
+        outcome.canonical = Some(canonical);
+        outcome.retained_bytes = package_bytes.len();
+        outcome
     };
     if !domain.directory.is_empty() {
-        return finish(DependencyDiscoveryOutcome::complete(Vec::new()));
+        return finish(DependencyDiscoveryOutcome::complete(Vec::new()).into());
     }
     if discovery.mode == GoDependencyDiscoveryMode::CuratedPackEvidence {
-        return finish(build_curated_pack_evidence_outcome(
-            packages,
-            &environment,
-            &build_configuration.goos,
-            &build_configuration.goarch,
-            discovery,
-            vendor,
-            limits,
-            receipts_certified,
-        ));
+        return finish(
+            build_curated_pack_evidence_outcome(
+                packages,
+                &environment,
+                &build_configuration.goos,
+                &build_configuration.goarch,
+                discovery,
+                vendor,
+                limits,
+                receipts_certified,
+            )
+            .into(),
+        );
     }
     debug_assert_eq!(discovery.mode, GoDependencyDiscoveryMode::FullProduction);
     if packages.iter().any(|package| {
@@ -763,7 +779,7 @@ fn discover_domain_with_runner(
         receipts_certified &= record_package_receipts(
             project,
             domain,
-            &root,
+            &receipt_root,
             &environment,
             &packages,
             vendor,
@@ -772,18 +788,21 @@ fn discover_domain_with_runner(
             receipt_cache,
         );
     }
-    finish(build_outcome(
-        project,
-        packages,
-        &environment,
-        &root,
-        &build_configuration.goos,
-        &build_configuration.goarch,
-        discovery,
-        vendor,
-        limits,
-        receipts_certified,
-    ))
+    finish(
+        build_outcome(
+            project,
+            packages,
+            &environment,
+            &product_root,
+            &build_configuration.goos,
+            &build_configuration.goarch,
+            discovery,
+            vendor,
+            limits,
+            receipts_certified,
+        )
+        .into(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -843,6 +862,7 @@ fn build_curated_pack_evidence_outcome(
         .map(|(module_id, module)| ResolvedDependency {
             id: format!("go:curated:{module_id}"),
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "go".to_owned(),
                 ecosystem: "go-module".to_owned(),
                 package: None,
@@ -866,6 +886,7 @@ fn build_curated_pack_evidence_outcome(
         dependencies.push(ResolvedDependency {
             id: format!("go:curated:stdlib:{version}"),
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "go".to_owned(),
                 ecosystem: "go-stdlib".to_owned(),
                 package: None,
@@ -989,6 +1010,729 @@ fn go_env_invocation(env: Vec<(OsString, OsString)>, description: &'static str) 
     }
 }
 
+fn is_go_workspace_input(rel_path: &Path) -> bool {
+    rel_path.extension().is_some_and(|ext| ext == "go")
+        || matches!(
+            rel_path.file_name().and_then(|name| name.to_str()),
+            Some("go.mod" | "go.work")
+        )
+        || rel_path.ends_with(Path::new("vendor/modules.txt"))
+}
+
+/// A private, short-lived copy of the project's Go workspace inputs.
+///
+/// `go env`, `go list` and the cgo probe read a checkout. A tree-backed
+/// project's host checkout may hold edits, extra untracked `.go` files, or no
+/// working tree at all (a bare repository), so discovery runs those commands
+/// against this copy of the pinned tree instead. The copy lives only for the
+/// call that made it and is removed when the guard drops.
+struct GoWorkspaceStaging {
+    // Held only to remove the copied tree when staging ends.
+    _directory: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl GoWorkspaceStaging {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+#[cfg(test)]
+type GoStagingFileCopiedHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static GO_STAGING_FILE_COPIED_HOOK:
+        std::cell::RefCell<Option<GoStagingFileCopiedHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn on_go_staging_file_copied(hook: impl FnOnce(&Path) + 'static) {
+    GO_STAGING_FILE_COPIED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Copy a tree-backed project's Go workspace inputs into a private directory.
+///
+/// `None` means `project` is a live-disk project (`host_external_context()` is
+/// `None`), so the toolchain may run directly in `host_root`. Every tree-backed
+/// project gets private staging so untracked files, edits to manifests or
+/// `go.sum`, or modified embedded assets in the host checkout never leak into
+/// discovery—even when the project's logical root happens to match `host_root`.
+///
+/// Every relative path is validated before it is written, the directory is
+/// canonicalized so the tool's absolute package paths rebase deterministically,
+/// and nothing is created as or through a symlink. Files named by a package's
+/// `//go:embed` directives are staged too: the Go command requires the matched
+/// files on disk or it reports the package incomplete.
+fn stage_tree_go_inputs(
+    project: &dyn Project,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<GoWorkspaceStaging>, String> {
+    if project.host_external_context().is_none() {
+        return Ok(None);
+    }
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err("Go workspace staging was cancelled".to_owned());
+    }
+    let directory = tempfile::Builder::new()
+        .prefix("bifrost-go-workspace-")
+        .tempdir()
+        .map_err(|error| format!("cannot create a private Go workspace: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("cannot restrict the private Go workspace: {error}"))?;
+    }
+    let root = directory
+        .path()
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve the private Go workspace: {error}"))?;
+    let files = project
+        .all_files_shared()
+        .map_err(|error| format!("cannot list Go workspace inputs: {error}"))?;
+    #[cfg(test)]
+    let notify_staged_file = || {
+        GO_STAGING_FILE_COPIED_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook(directory.path());
+            }
+        });
+    };
+    let stage = |rel: &Path, bytes: &[u8]| -> Result<(), String> {
+        validate_staged_relative_path(rel)?;
+        let destination = root.join(rel);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "cannot create Go workspace directory {}: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+        std::fs::write(&destination, bytes).map_err(|error| {
+            format!(
+                "cannot write Go workspace input {}: {error}",
+                destination.display()
+            )
+        })?;
+        Ok(())
+    };
+    // The package directory and normalized pattern of every `//go:embed`
+    // directive in a staged Go source.
+    let mut embed_patterns: Vec<(PathBuf, String)> = Vec::new();
+    for file in files.iter() {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err("Go workspace staging was cancelled".to_owned());
+        }
+        let rel = file.rel_path();
+        if !is_staged_go_workspace_input(rel) {
+            continue;
+        }
+        let snapshot = project.read_file_snapshot(file).map_err(|error| {
+            format!("cannot read Go workspace input {}: {error}", rel.display())
+        })?;
+        stage(rel, snapshot.bytes())?;
+        #[cfg(test)]
+        notify_staged_file();
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err("Go workspace staging was cancelled".to_owned());
+        }
+        if rel.extension().and_then(OsStr::to_str) == Some("go")
+            && let Ok(source) = std::str::from_utf8(snapshot.bytes())
+        {
+            let package_dir = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+            embed_patterns.extend(
+                parse_go_embed_directives(source)
+                    .into_iter()
+                    .map(|pattern| (package_dir.clone(), pattern)),
+            );
+        }
+    }
+    // A `//go:embed` pattern names files that are not Go build inputs. Without
+    // them `go list` reports that the pattern matched no files and marks the
+    // package incomplete, so stage every listed file a directive resolves to
+    // inside its package directory. This pass runs only when a staged source
+    // actually embeds something.
+    if !embed_patterns.is_empty() {
+        for file in files.iter() {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err("Go workspace staging was cancelled".to_owned());
+            }
+            let rel = file.rel_path();
+            if is_staged_go_workspace_input(rel) {
+                continue;
+            }
+            let embedded = embed_patterns.iter().any(|(package_dir, pattern)| {
+                let Ok(package_relative) = rel.strip_prefix(package_dir) else {
+                    return false;
+                };
+                let Some(sub_rel) = go_embed_relative_path(package_relative) else {
+                    return false;
+                };
+                go_embed_pattern_matches(pattern, &sub_rel)
+            });
+            if !embedded {
+                continue;
+            }
+            let snapshot = project.read_file_snapshot(file).map_err(|error| {
+                format!("cannot read Go workspace input {}: {error}", rel.display())
+            })?;
+            stage(rel, snapshot.bytes())?;
+            #[cfg(test)]
+            notify_staged_file();
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err("Go workspace staging was cancelled".to_owned());
+            }
+        }
+    }
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err("Go workspace staging was cancelled".to_owned());
+    }
+    Ok(Some(GoWorkspaceStaging {
+        _directory: directory,
+        root,
+    }))
+}
+
+/// Whether one project file is an input the Go command reads from the
+/// workspace: module and workspace manifests, Go sources, cgo and assembly
+/// companions, and the whole `vendor` tree (its packages can embed files).
+fn is_staged_go_workspace_input(rel: &Path) -> bool {
+    if is_go_workspace_input(rel)
+        || matches!(
+            rel.file_name().and_then(OsStr::to_str),
+            Some("go.sum" | "go.work.sum")
+        )
+        || rel
+            .components()
+            .any(|component| component.as_os_str() == OsStr::new("vendor"))
+    {
+        return true;
+    }
+    matches!(
+        rel.extension().and_then(OsStr::to_str),
+        Some("c" | "h" | "hh" | "hpp" | "cc" | "cpp" | "cxx" | "s" | "S" | "syso")
+    )
+}
+
+/// The normalized `//go:embed` patterns of one Go source file.
+///
+/// Parsed from actual Go `comment` syntax nodes via `tree-sitter-go` so
+/// `//go:embed` text inside raw string literals or multiline block comments is
+/// never mistaken for an active directive. Each directive must be a line
+/// comment with `//go:embed` followed by a space or
+/// tab. Its arguments are Go string literals or unquoted tokens; a malformed or
+/// unterminated literal ends the directive's arguments. Patterns that would
+/// leave the package directory (an absolute path or a `..` segment) are dropped
+/// rather than matched.
+fn parse_go_embed_directives(source: &str) -> Vec<String> {
+    if !source.contains("//go:embed") {
+        return Vec::new();
+    }
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_go::LANGUAGE.into())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return Vec::new();
+    };
+    let mut patterns = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "comment" {
+            let Some(text) = source.get(node.byte_range()) else {
+                continue;
+            };
+            let text = text.trim_end_matches(['\r', '\n']);
+            let Some(arguments) = text.strip_prefix("//go:embed") else {
+                continue;
+            };
+            if !matches!(arguments.chars().next(), Some(' ' | '\t')) {
+                continue;
+            }
+            let Some(line_prefix_start) =
+                node.start_byte().checked_sub(node.start_position().column)
+            else {
+                continue;
+            };
+            if !source[line_prefix_start..node.start_byte()]
+                .bytes()
+                .all(|byte| matches!(byte, b' ' | b'\t'))
+            {
+                continue;
+            }
+            parse_go_embed_directive_arguments(arguments, &mut patterns);
+            continue;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    patterns
+}
+
+fn parse_go_embed_directive_arguments(arguments: &str, patterns: &mut Vec<String>) {
+    let characters: Vec<char> = arguments.chars().collect();
+    let mut index = 0;
+    while index < characters.len() {
+        if matches!(characters[index], ' ' | '\t') {
+            index += 1;
+            continue;
+        }
+        let (token, next) = match characters[index] {
+            '"' => match parse_go_embed_quoted(&characters, index) {
+                Some(parsed) => parsed,
+                None => break,
+            },
+            '`' => match parse_go_embed_raw(&characters, index) {
+                Some(parsed) => parsed,
+                None => break,
+            },
+            _ => {
+                let start = index;
+                while index < characters.len() && !matches!(characters[index], ' ' | '\t') {
+                    index += 1;
+                }
+                (characters[start..index].iter().collect(), index)
+            }
+        };
+        index = next;
+        if let Some(pattern) = normalize_go_embed_pattern(&token) {
+            patterns.push(pattern);
+        }
+    }
+}
+
+/// Decode the double-quoted Go string at `characters[start]`, returning its
+/// value and the index just past the closing quote. `None` means the literal
+/// is unterminated or holds an invalid escape.
+fn parse_go_embed_quoted(characters: &[char], start: usize) -> Option<(String, usize)> {
+    let mut decoded = Vec::new();
+    let mut index = start + 1;
+    while index < characters.len() {
+        match characters[index] {
+            '"' => return Some((String::from_utf8(decoded).ok()?, index + 1)),
+            '\\' => {
+                let (bytes, next) = parse_go_embed_escape(characters, index + 1)?;
+                decoded.extend(bytes);
+                index = next;
+            }
+            character => {
+                let mut bytes = [0; 4];
+                decoded.extend_from_slice(character.encode_utf8(&mut bytes).as_bytes());
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Decode one escape sequence of a Go string literal beginning at `start`.
+fn parse_go_embed_escape(characters: &[char], start: usize) -> Option<(Vec<u8>, usize)> {
+    let escaped = *characters.get(start)?;
+    let simple = match escaped {
+        'a' => Some('\u{7}'),
+        'b' => Some('\u{8}'),
+        'f' => Some('\u{c}'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        'v' => Some('\u{b}'),
+        '\\' => Some('\\'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        _ => None,
+    };
+    if let Some(character) = simple {
+        let mut bytes = [0; 4];
+        return Some((
+            character.encode_utf8(&mut bytes).as_bytes().to_vec(),
+            start + 1,
+        ));
+    }
+    let hex = |digits: usize| -> Option<(u32, usize)> {
+        let mut value = 0;
+        for offset in 0..digits {
+            value = value * 16 + characters.get(start + 1 + offset)?.to_digit(16)?;
+        }
+        Some((value, start + 1 + digits))
+    };
+    match escaped {
+        'x' => {
+            let (value, next) = hex(2)?;
+            Some((vec![u8::try_from(value).ok()?], next))
+        }
+        'u' | 'U' => {
+            let (value, next) = hex(if escaped == 'u' { 4 } else { 8 })?;
+            let value = char::from_u32(value)?;
+            let mut bytes = [0; 4];
+            Some((value.encode_utf8(&mut bytes).as_bytes().to_vec(), next))
+        }
+        '0'..='7' => {
+            let mut value = 0;
+            for offset in 0..3 {
+                value = value * 8 + characters.get(start + offset)?.to_digit(8)?;
+            }
+            Some((vec![u8::try_from(value).ok()?], start + 3))
+        }
+        _ => None,
+    }
+}
+
+/// Decode the backtick raw string at `characters[start]`. `None` means the
+/// literal is unterminated.
+fn parse_go_embed_raw(characters: &[char], start: usize) -> Option<(String, usize)> {
+    let mut index = start + 1;
+    while index < characters.len() {
+        if characters[index] == '`' {
+            return Some((characters[start + 1..index].iter().collect(), index + 1));
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Strip `all:`, `./` and a trailing `/` from one `//go:embed` pattern, and
+/// refuse patterns that could name a path outside the package directory.
+/// `"."` names the package directory itself.
+fn normalize_go_embed_pattern(raw: &str) -> Option<String> {
+    let mut pattern = raw.strip_prefix("all:").unwrap_or(raw);
+    if pattern.is_empty() || pattern.starts_with('/') {
+        return None;
+    }
+    while let Some(stripped) = pattern.strip_prefix("./") {
+        pattern = stripped;
+    }
+    if pattern.starts_with('/') {
+        return None;
+    }
+    let pattern = pattern.trim_end_matches('/');
+    if pattern.is_empty() || pattern == "." {
+        return Some(".".to_owned());
+    }
+    if pattern.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    Some(pattern.to_owned())
+}
+
+/// A project file path relative to a package directory, spelt with `/`
+/// separators, or `None` when it is not a plain UTF-8 relative path.
+fn go_embed_relative_path(relative: &Path) -> Option<String> {
+    let mut segments = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(segment) => segments.push(segment.to_str()?),
+            _ => return None,
+        }
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
+    }
+}
+
+/// Whether one normalized `//go:embed` pattern covers `sub_rel`, a
+/// slash-separated path under the pattern's package directory.
+///
+/// Matching any leading run of `sub_rel`'s segments counts: in Go a pattern
+/// that names a directory embeds every file in its subtree, and `"."` names
+/// the package directory itself.
+fn go_embed_pattern_matches(pattern: &str, sub_rel: &str) -> bool {
+    if sub_rel.is_empty() {
+        return false;
+    }
+    if pattern == "." {
+        return true;
+    }
+    let pattern_segments: Vec<&str> = pattern.split('/').collect();
+    let relative_segments: Vec<&str> = sub_rel.split('/').collect();
+    if pattern_segments.len() > relative_segments.len() {
+        return false;
+    }
+    pattern_segments
+        .iter()
+        .zip(&relative_segments[..pattern_segments.len()])
+        .all(|(pattern, relative)| go_embed_segment_matches(pattern, relative))
+}
+
+/// Match one `path.Match` segment pattern against one path segment. `*`
+/// matches any run of characters, `?` matches one, `[...]` is a character
+/// class, and `\` escapes the next character.
+fn go_embed_segment_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let mut pattern_index = 0;
+    let mut name_index = 0;
+    let mut star_pattern = None;
+    let mut star_name = 0;
+    while name_index < name.len() {
+        if pattern_index < pattern.len() {
+            match pattern[pattern_index] {
+                '*' => {
+                    star_pattern = Some(pattern_index);
+                    star_name = name_index;
+                    pattern_index += 1;
+                    continue;
+                }
+                '?' => {
+                    pattern_index += 1;
+                    name_index += 1;
+                    continue;
+                }
+                '[' => {
+                    if let Some((true, next)) =
+                        go_embed_character_class(&pattern[pattern_index..], name[name_index])
+                    {
+                        pattern_index += next;
+                        name_index += 1;
+                        continue;
+                    }
+                }
+                '\\' => {
+                    if pattern_index + 1 < pattern.len()
+                        && pattern[pattern_index + 1] == name[name_index]
+                    {
+                        pattern_index += 2;
+                        name_index += 1;
+                        continue;
+                    }
+                }
+                character if character == name[name_index] => {
+                    pattern_index += 1;
+                    name_index += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let Some(star) = star_pattern else {
+            return false;
+        };
+        star_name += 1;
+        name_index = star_name;
+        pattern_index = star + 1;
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+/// Match a `[...]` character class at the start of `pattern`, returning
+/// whether `character` is a member and the index just past the closing `]`.
+/// `None` reports a malformed class, as Go's `path.Match` does.
+fn go_embed_character_class(pattern: &[char], character: char) -> Option<(bool, usize)> {
+    let mut index = 1;
+    let negated = matches!(pattern.get(index), Some('^'));
+    if negated {
+        index += 1;
+    }
+    let mut matched = false;
+    let mut ranges = 0;
+    while index < pattern.len() {
+        if pattern[index] == ']' {
+            return (ranges > 0).then_some((matched != negated, index + 1));
+        }
+        let (low, after_low) = go_embed_class_character(pattern, index)?;
+        let (high, after_high) = if pattern.get(after_low) == Some(&'-')
+            && pattern.get(after_low + 1).is_some_and(|next| *next != ']')
+        {
+            go_embed_class_character(pattern, after_low + 1)?
+        } else {
+            (low, after_low)
+        };
+        if (low..=high).contains(&character) {
+            matched = true;
+        }
+        ranges += 1;
+        index = after_high;
+    }
+    None
+}
+
+/// One character of a `[...]` class: a literal, or `\` followed by a literal.
+fn go_embed_class_character(pattern: &[char], index: usize) -> Option<(char, usize)> {
+    match *pattern.get(index)? {
+        '\\' => Some((*pattern.get(index + 1)?, index + 2)),
+        ']' | '-' => None,
+        character => Some((character, index + 1)),
+    }
+}
+
+/// Refuse a relative path that is not a plain sequence of normal components.
+/// A private copy never creates or follows a symlink, so a path that could
+/// name a different directory than the project's (an absolute path, `..`, an
+/// empty component or a NUL) is not a project member.
+fn validate_staged_relative_path(rel: &Path) -> Result<(), String> {
+    if rel.as_os_str().is_empty() {
+        return Err("Go workspace input has an empty path".to_owned());
+    }
+    for component in rel.components() {
+        match component {
+            Component::Normal(part)
+                if part.to_str().is_some() && !part.as_encoded_bytes().contains(&0) => {}
+            _ => {
+                return Err(format!(
+                    "Go workspace input path {} is not a plain relative path",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The durable spelling of `go env`'s GOWORK after discovery ran in a staged
+/// copy: the staged directory dies after the call, so the environment, receipts
+/// and published context name the project's own tree instead.
+fn rebase_staged_gowork(
+    project: &dyn Project,
+    staged_root: &Path,
+    gowork_path: &str,
+    environment: &mut GoEnvironment,
+) {
+    if environment.gowork.is_empty() || environment.gowork == "off" {
+        return;
+    }
+    // Prefer the tool's own cleaned relative spelling so a later re-observation
+    // of the same toolchain folds the same environment digest. If the tool
+    // echoed another spelling, the requested project path is still the only
+    // durable one, so a private copy's path never escapes.
+    let rel = strip_source_root(Path::new(&environment.gowork), staged_root)
+        .unwrap_or_else(|| PathBuf::from(gowork_path));
+    environment.gowork = project.root().join(rel).to_string_lossy().into_owned();
+}
+
+/// The source-root-relative spelling of a path the tool reported.
+///
+/// A private copy's root is canonicalized, so on Windows it is a verbatim
+/// (`\\?\`) path while the tool may report an ordinary one. Normalization
+/// collapses that spelling difference, and no `..` can appear in a path the
+/// tool resolved beneath its own working directory.
+fn strip_source_root(path: &Path, source_root: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(source_root) {
+        return Some(rel.to_path_buf());
+    }
+    let normalized_path = path.to_path_buf().normalize();
+    let normalized_root = source_root.to_path_buf().normalize();
+    normalized_path
+        .strip_prefix(&normalized_root)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+/// Rewrite a path the tool reported beneath the root it ran in to the same
+/// coordinate beneath the project root. The root is the host checkout when no
+/// staging was needed and the private copy otherwise.
+fn rebase_path_from_source_root(
+    path: &Path,
+    source_root: &Path,
+    project_root: &Path,
+) -> Option<PathBuf> {
+    strip_source_root(path, source_root).map(|rel| project_root.join(rel))
+}
+
+fn rebase_source_root_context(module: &mut GoModule, source_root: &Path, project_root: &Path) {
+    if let Some(rebased) = rebase_path_from_source_root(&module.dir, source_root, project_root) {
+        module.dir = rebased;
+    }
+    if let Some(rebased) = rebase_path_from_source_root(&module.go_mod, source_root, project_root) {
+        module.go_mod = rebased;
+    }
+}
+
+/// Rebase the packages a tool run reported beneath `source_root` (the host
+/// checkout, or the private staged copy) to the project root, and verify that
+/// every workspace file it named is still a member of the pinned tree. A
+/// file that is not a member means the tool saw something the tree does not
+/// hold, so the caller must fail closed.
+fn rebase_and_verify_hosted_go_packages(
+    project: &dyn Project,
+    source_root: &Path,
+    environment: &GoEnvironment,
+    packages: &mut [GoPackage],
+) -> bool {
+    let project_root = project.root();
+    let gocache = environment
+        .settings
+        .get("GOCACHE")
+        .filter(|value| !value.is_empty())
+        .map(|value| PathBuf::from(value).normalize());
+    for package in packages.iter_mut() {
+        if let Some(rebased) = rebase_path_from_source_root(&package.dir, source_root, project_root)
+        {
+            let is_synthesized_test_main =
+                package.import_path.ends_with(".test") && package.name == "main";
+            if let Ok(rel_dir) = rebased.strip_prefix(project_root) {
+                for name in &package.go_files {
+                    // `go list -test` synthesizes `<pkg>.test` (`package main`)
+                    // with an absolute `_testmain.go` path inside `GOCACHE`;
+                    // `record_package_receipts` independently verifies its
+                    // canonical `GOCACHE` containment.
+                    if is_synthesized_test_main
+                        && name.is_absolute()
+                        && gocache
+                            .as_ref()
+                            .is_some_and(|cache| name.clone().normalize().starts_with(cache))
+                    {
+                        continue;
+                    }
+                    let rel = if name.is_absolute() {
+                        let Some(rel) = strip_source_root(name, source_root) else {
+                            return false;
+                        };
+                        rel
+                    } else if rel_dir.as_os_str().is_empty() {
+                        name.clone()
+                    } else {
+                        rel_dir.join(name)
+                    };
+                    if project.file_by_rel_path(&rel).is_none() {
+                        return false;
+                    }
+                }
+                for name in package
+                    .cgo_files
+                    .iter()
+                    .chain(&package.test_go_files)
+                    .chain(&package.x_test_go_files)
+                {
+                    let rel = if name.is_absolute() {
+                        let Some(rel) = strip_source_root(name, source_root) else {
+                            return false;
+                        };
+                        rel
+                    } else if rel_dir.as_os_str().is_empty() {
+                        name.clone()
+                    } else {
+                        rel_dir.join(name)
+                    };
+                    if project.file_by_rel_path(&rel).is_none() {
+                        return false;
+                    }
+                }
+            }
+            package.dir = rebased;
+        }
+        if let Some(module) = package.module.as_mut() {
+            rebase_source_root_context(module, source_root, project_root);
+            if let Some(replacement) = module.replace.as_mut() {
+                rebase_source_root_context(replacement, source_root, project_root);
+            }
+        }
+    }
+    true
+}
+
 fn validate_config(config: &GoDependencyDiscoveryConfig) -> Result<(), String> {
     if config.workspace_patterns.is_empty() {
         return Err("Go dependency discovery requires at least one workspace pattern".to_owned());
@@ -1066,6 +1810,81 @@ fn os_env(name: &str, value: &str) -> (OsString, OsString) {
 fn set_env(env: &mut Vec<(OsString, OsString)>, name: &str, value: &OsStr) {
     env.retain(|(key, _)| key != name);
     env.push((OsString::from(name), value.to_os_string()));
+}
+
+// Test binaries have no source members in the workspace. Require the actual
+// content-addressed Go cache output and its corresponding tested package; a
+// name alone is also a valid user package identity.
+fn synthetic_testmain(package: &GoPackage, tested: &BTreeSet<String>, cache: &Path) -> bool {
+    let Some(base) = package.import_path.strip_suffix(".test") else {
+        return false;
+    };
+    if package.name != "main"
+        || !tested.contains(base)
+        || !package.for_test.is_empty()
+        || package.go_files.len() != 1
+        || !package.cgo_files.is_empty()
+        || !package.test_go_files.is_empty()
+        || !package.x_test_go_files.is_empty()
+        || !package.ignored_go_files.is_empty()
+        || package.incomplete
+        || package.error.is_some()
+        || !package.deps_errors.is_empty()
+        || package.has_other_sources()
+    {
+        return false;
+    }
+    let file = &package.go_files[0];
+    if !cache.is_absolute() || !file.is_absolute() {
+        return false;
+    }
+    let (Some(prefix), Some(name)) = (file.parent().and_then(Path::file_name), file.file_name())
+    else {
+        return false;
+    };
+    let (Some(prefix), Some(name)) = (prefix.to_str(), name.to_str()) else {
+        return false;
+    };
+    let Some(hex) = name.strip_suffix("-d") else {
+        return false;
+    };
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || prefix != &hex[..2]
+    {
+        return false;
+    }
+    // Canonical containment also prevents a symlinked cache subdirectory from
+    // escaping the observed cache. The file itself must not be a symlink.
+    let (Ok(cache), Ok(parent), Ok(metadata)) = (
+        cache.canonicalize(),
+        file.parent().unwrap_or(cache).canonicalize(),
+        std::fs::symlink_metadata(file),
+    ) else {
+        return false;
+    };
+    if parent != cache.join(prefix)
+        || !metadata.file_type().is_file()
+        || metadata.len() > MAX_EXTERNAL_GO_FILE_BYTES
+    {
+        return false;
+    }
+    // The path comes from tool output, so bound the read like other external
+    // Go file reads; the file may grow after the metadata check.
+    let Ok(bytes) = std::fs::File::open(file).map_err(drop).and_then(|reader| {
+        brokk_bifrost_analysis::analyzer::dependency_support::read_bounded_bytes(
+            reader,
+            MAX_EXTERNAL_GO_FILE_BYTES,
+        )
+        .map_err(drop)
+    }) else {
+        return false;
+    };
+    brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
+        &brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(&bytes),
+    ) == hex
 }
 
 fn parse_package_stream(bytes: &[u8]) -> Result<Vec<GoPackage>, String> {
@@ -1250,7 +2069,7 @@ fn build_outcome(
                 Some(module),
             )
         };
-        let package_record = match validate_package(&package, &root) {
+        let package_record = match validate_package(project, &package, &root) {
             Ok(record) => record,
             Err(error) => {
                 diagnostics.push(error_diagnostic(
@@ -1357,6 +2176,7 @@ fn build_outcome(
         dependencies.push(ResolvedDependency {
             id: group.id,
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "go".to_owned(),
                 ecosystem: if group.module.is_some() {
                     "go-module".to_owned()
@@ -1418,16 +2238,34 @@ fn build_outcome(
     }
 }
 
-fn validate_package(package: &GoPackage, root: &Path) -> Result<DiscoveredGoPackage, String> {
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve source root {}: {error}", root.display()))?;
-    let canonical_directory = package.dir.canonicalize().map_err(|error| {
-        format!(
-            "cannot resolve package directory {}: {error}",
-            package.dir.display()
-        )
-    })?;
+fn validate_package(
+    project: &dyn Project,
+    package: &GoPackage,
+    root: &Path,
+) -> Result<DiscoveredGoPackage, String> {
+    // A tree-backed project's module and vendor roots are project coordinates,
+    // not host directories, so their canonical form is the coordinate itself.
+    // Standard-library and module-cache packages stay host paths and resolve
+    // as before.
+    let tree_coordinates = project.host_external_context().is_some()
+        && root.starts_with(project.root())
+        && package.dir.starts_with(project.root());
+    let canonical_root = if tree_coordinates {
+        root.to_path_buf()
+    } else {
+        root.canonicalize()
+            .map_err(|error| format!("cannot resolve source root {}: {error}", root.display()))?
+    };
+    let canonical_directory = if tree_coordinates {
+        package.dir.clone()
+    } else {
+        package.dir.canonicalize().map_err(|error| {
+            format!(
+                "cannot resolve package directory {}: {error}",
+                package.dir.display()
+            )
+        })?
+    };
     let directory = canonical_directory
         .strip_prefix(&canonical_root)
         .map_err(|_| {
@@ -1448,12 +2286,16 @@ fn validate_package(package: &GoPackage, root: &Path) -> Result<DiscoveredGoPack
             return Err(format!("selected Go file path {file:?} is not a file name"));
         }
         let path = canonical_directory.join(file);
-        let canonical_file = path.canonicalize().map_err(|error| {
-            format!(
-                "cannot resolve selected Go file {}: {error}",
-                path.display()
-            )
-        })?;
+        let canonical_file = if tree_coordinates {
+            path.clone()
+        } else {
+            path.canonicalize().map_err(|error| {
+                format!(
+                    "cannot resolve selected Go file {}: {error}",
+                    path.display()
+                )
+            })?
+        };
         let relative = canonical_file.strip_prefix(&canonical_root).map_err(|_| {
             format!(
                 "selected Go file {} escapes its source root",
@@ -1601,7 +2443,7 @@ fn workspace_metadata_identity(
             file_identity_in_project(project, path)?,
         );
         let sum = path.with_extension("work.sum");
-        if sum.is_file() {
+        if metadata_file_exists(project, &sum)? {
             metadata.insert(
                 "go.work.sum".to_owned(),
                 file_identity_in_project(project, &sum)?,
@@ -1618,7 +2460,7 @@ fn workspace_metadata_identity(
             file_identity_in_project(project, &module.go_mod)?,
         );
         let sum = module.go_mod.with_file_name("go.sum");
-        if sum.is_file() {
+        if metadata_file_exists(project, &sum)? {
             metadata.insert(
                 format!("module:{}:go.sum", module.path),
                 file_identity_in_project(project, &sum)?,
@@ -1628,7 +2470,7 @@ fn workspace_metadata_identity(
     if metadata.is_empty() {
         for name in ["go.mod", "go.sum"] {
             let path = project_root.join(name);
-            if path.is_file() {
+            if metadata_file_exists(project, &path)? {
                 metadata.insert(name.to_owned(), file_identity_in_project(project, &path)?);
             }
         }
@@ -1644,8 +2486,35 @@ fn workspace_metadata_identity(
     ))
 }
 
+fn workspace_relative<'a>(project: &dyn Project, path: &'a Path) -> Option<&'a Path> {
+    path.strip_prefix(project.root()).ok().or_else(|| {
+        brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project)
+            .and_then(|root| path.strip_prefix(root).ok())
+    })
+}
+
+fn metadata_file_exists(project: &dyn Project, path: &Path) -> Result<bool, String> {
+    if project.host_external_context().is_some() {
+        let Some(rel) = workspace_relative(project, path) else {
+            return Err(format!(
+                "Go workspace metadata {} is outside the selected tree",
+                path.display()
+            ));
+        };
+        return match project.lookup_literal(rel).1 {
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File => Ok(true),
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Absent => Ok(false),
+            _ => Err(format!(
+                "Go workspace metadata {} is unavailable",
+                path.display()
+            )),
+        };
+    }
+    Ok(path.is_file())
+}
+
 fn file_identity_in_project(project: &dyn Project, path: &Path) -> Result<String, String> {
-    if let Ok(rel) = path.strip_prefix(project.root()) {
+    if let Some(rel) = workspace_relative(project, path) {
         let project_file = ProjectFile::new(project.root().to_path_buf(), rel.to_path_buf());
         match project.read_source_snapshot(&project_file) {
             Ok(snapshot) => {
@@ -1667,6 +2536,12 @@ fn file_identity_in_project(project: &dyn Project, path: &Path) -> Result<String
                 ));
             }
         }
+    }
+    if project.host_external_context().is_some() && workspace_relative(project, path).is_some() {
+        return Err(format!(
+            "Go metadata file {} is unavailable in the tree",
+            path.display()
+        ));
     }
     file_identity(path)
 }
@@ -1745,7 +2620,7 @@ fn failed_outcome(
     message: String,
     cancellation: Option<&CancellationToken>,
     limits: &DependencyPackLimits,
-) -> DependencyDiscoveryOutcome {
+) -> GoDiscoveryOutcome {
     failed_outcome_with_basis(code, message, cancellation, limits, false)
 }
 
@@ -1755,25 +2630,44 @@ fn failed_outcome_with_basis(
     cancellation: Option<&CancellationToken>,
     limits: &DependencyPackLimits,
     recorded_reads: bool,
-) -> DependencyDiscoveryOutcome {
+) -> GoDiscoveryOutcome {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        return cancelled_outcome();
+        return cancelled_outcome().into();
     }
-    DependencyDiscoveryOutcome {
+    let mut diagnostics =
+        brokk_bifrost_analysis::analyzer::semantic_model::dependency::BoundedDependencyDiagnostics::new(
+            limits,
+        );
+    let failure = error_diagnostic_with_basis(code, None, message, limits, recorded_reads);
+    diagnostics.push(failure.clone());
+    let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
+    let semantic_packs = DependencyDiscoveryOutcome {
         incomplete_reason: None,
         dependencies: Vec::new(),
-        diagnostics: vec![error_diagnostic_with_basis(
-            code,
-            None,
-            message,
-            limits,
-            recorded_reads,
-        )],
-        suppressed_diagnostics: SuppressedDiagnostics::default(),
+        diagnostics,
+        suppressed_diagnostics,
         complete: false,
         cancelled: false,
         profile: DependencyDiscoveryProfile::default(),
+    };
+    GoDiscoveryOutcome {
+        canonical: None,
+        semantic_packs,
+        failure: Some(failure),
+        retained_bytes: 0,
     }
+}
+
+pub(crate) fn push_bounded_diagnostic(
+    outcome: &mut DependencyDiscoveryOutcome,
+    limits: &DependencyPackLimits,
+    diagnostic: DependencyPackDiagnostic,
+) {
+    let mut collector = brokk_bifrost_analysis::analyzer::semantic_model::dependency::BoundedDependencyDiagnostics::new(limits);
+    collector.diagnostics = std::mem::take(&mut outcome.diagnostics);
+    collector.suppressed = std::mem::take(&mut outcome.suppressed_diagnostics);
+    collector.push(diagnostic);
+    (outcome.diagnostics, outcome.suppressed_diagnostics) = collector.finish();
 }
 
 /// Append module activation rows for every module a validated
@@ -1807,12 +2701,11 @@ pub(crate) fn append_vendor_activation_rows(
         Ok(files) => files,
         Err(error) => {
             outcome.complete = false;
-            outcome.diagnostics.push(error_diagnostic(
-                "go.vendor_files",
-                None,
-                error.to_string(),
+            push_bounded_diagnostic(
+                outcome,
                 limits,
-            ));
+                error_diagnostic("go.vendor_files", None, error.to_string(), limits),
+            );
             return;
         }
     };
@@ -1832,26 +2725,34 @@ pub(crate) fn append_vendor_activation_rows(
             Ok(None) => {
                 unread_build_file = true;
                 outcome.complete = false;
-                outcome.diagnostics.push(error_diagnostic(
-                    "go.vendor_evidence_incomplete",
-                    None,
-                    format!(
-                        "{} exceeds the {}-byte evidence limit; vendored module activation may omit modules",
-                        file.rel_path().display(),
-                        evidence_limits.max_file_bytes
-                    ),
+                push_bounded_diagnostic(
+                    outcome,
                     limits,
-                ));
+                    error_diagnostic(
+                        "go.vendor_evidence_incomplete",
+                        None,
+                        format!(
+                            "{} exceeds the {}-byte evidence limit; vendored module activation may omit modules",
+                            file.rel_path().display(),
+                            evidence_limits.max_file_bytes
+                        ),
+                        limits,
+                    ),
+                );
             }
             Err(error) => {
                 unread_build_file = true;
                 outcome.complete = false;
-                outcome.diagnostics.push(error_diagnostic(
-                    "go.vendor_files",
-                    None,
-                    format!("{}: {error}", file.rel_path().display()),
+                push_bounded_diagnostic(
+                    outcome,
                     limits,
-                ));
+                    error_diagnostic(
+                        "go.vendor_files",
+                        None,
+                        format!("{}: {error}", file.rel_path().display()),
+                        limits,
+                    ),
+                );
             }
         }
     }
@@ -1874,16 +2775,20 @@ pub(crate) fn append_vendor_activation_rows(
             DependencyEvidenceGapKind::Limit | DependencyEvidenceGapKind::Cancelled
         ) {
             outcome.complete = false;
-            outcome.diagnostics.push(error_diagnostic(
-                "go.vendor_evidence_incomplete",
-                None,
-                format!(
-                    "{}: {}; vendored module activation may omit modules",
-                    gap.build_file.display(),
-                    gap.message
-                ),
+            push_bounded_diagnostic(
+                outcome,
                 limits,
-            ));
+                error_diagnostic(
+                    "go.vendor_evidence_incomplete",
+                    None,
+                    format!(
+                        "{}: {}; vendored module activation may omit modules",
+                        gap.build_file.display(),
+                        gap.message
+                    ),
+                    limits,
+                ),
+            );
         }
     }
     if !unread_build_file
@@ -1937,6 +2842,7 @@ pub(crate) fn append_vendor_activation_rows(
                 row.package
             ),
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "go".to_owned(),
                 ecosystem: super::build_evidence::GO_MODULE_ECOSYSTEM.to_owned(),
                 package: None,
@@ -2031,13 +2937,34 @@ pub(crate) fn domain_environment(
     cancellation: &CancellationToken,
 ) -> Result<(GoEnvironment, bool), String> {
     let config = &config.dependency_discovery;
-    let mut env = hardened_environment(config);
-    let gowork = if domain.gowork_path.is_empty() {
+    let Some(host_root) =
+        brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project)
+    else {
+        refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+        return Err("Go workspace host inputs are unavailable without a host root".to_owned());
+    };
+    let staging = match stage_tree_go_inputs(project, Some(cancellation)) {
+        Ok(staging) => staging,
+        Err(error) => {
+            if cancellation.is_cancelled() {
+                refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+                return Err("Go workspace staging was cancelled".to_owned());
+            }
+            refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+            return Err(error);
+        }
+    };
+    // The environment query runs in the private copy when the host checkout
+    // cannot stand in for the pinned tree. Its GOWORK result is rebased to the
+    // project's own tree before it becomes part of a profile or a receipt.
+    let effective_root = staging.as_ref().map_or(host_root, |staging| staging.root());
+    let command_gowork = if domain.gowork_path.is_empty() {
         OsString::from("off")
     } else {
-        project.root().join(&domain.gowork_path).into_os_string()
+        effective_root.join(&domain.gowork_path).into_os_string()
     };
-    set_env(&mut env, "GOWORK", &gowork);
+    let mut env = hardened_environment(config);
+    set_env(&mut env, "GOWORK", &command_gowork);
     let executable = config
         .go_executable
         .as_deref()
@@ -2054,7 +2981,7 @@ pub(crate) fn domain_environment(
             None
         }
     };
-    let root = project.root().join(&domain.directory);
+    let root = effective_root.join(&domain.directory);
     let env_invocation = go_env_invocation(env, "Go domain environment discovery");
     let bytes = match SystemGoCommandRunner.run(
         executable,
@@ -2069,20 +2996,40 @@ pub(crate) fn domain_environment(
             return Err(error.message());
         }
     };
-    let environment: GoEnvironment = match serde_json::from_slice(&bytes) {
+    let mut environment: GoEnvironment = match serde_json::from_slice(&bytes) {
         Ok(environment) => environment,
         Err(error) => {
             refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
             return Err(format!("invalid Go environment: {error}"));
         }
     };
+    rebase_staged_gowork(
+        project,
+        effective_root,
+        &domain.gowork_path,
+        &mut environment,
+    );
     let mut ext_receipt_count = 0usize;
     let toolchain_certified = if let Some(found) = found.as_ref() {
+        // The observation outlives this call and re-runs `go env`, so it
+        // records a durable working directory and the environment's own
+        // GOWORK, never the private copy's paths.
+        let receipt_gowork = if environment.gowork.is_empty() {
+            OsString::from("off")
+        } else {
+            OsString::from(environment.gowork.as_str())
+        };
+        let mut receipt_env_invocation = env_invocation.clone();
+        set_env(&mut receipt_env_invocation.env, "GOWORK", &receipt_gowork);
         record_go_toolchain_observation(
             found,
-            &root,
-            &gowork,
-            &env_invocation,
+            if staging.is_some() {
+                host_root
+            } else {
+                root.as_path()
+            },
+            &receipt_gowork,
+            &receipt_env_invocation,
             config,
             &environment,
             &mut ext_receipt_count,
@@ -2116,7 +3063,6 @@ pub(crate) fn discover_domain(
     cancellation: &CancellationToken,
     domain: &brokk_bifrost_go::package_discovery::GoDiscoveryDomain,
     environment: (GoEnvironment, bool),
-    overlays: &GoOverlaySnapshot,
     receipt_cache: Option<&GoReconciliationReceiptCache>,
     observed_workspace_go_sources: Option<
         &brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservation,
@@ -2130,7 +3076,6 @@ pub(crate) fn discover_domain(
         &SystemGoCommandRunner,
         domain,
         Some(environment),
-        Some(overlays),
         None,
         receipt_cache,
         observed_workspace_go_sources,
@@ -2402,7 +3347,7 @@ fn record_path_observation(path: &Path, op: PathObservationOp) -> bool {
 }
 
 fn record_workspace_file_or_absent(project: &dyn Project, abs_path: &Path) -> bool {
-    let Ok(rel) = abs_path.strip_prefix(project.root()) else {
+    let Some(rel) = workspace_relative(project, abs_path) else {
         refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
         return false;
     };
@@ -2410,9 +3355,16 @@ fn record_workspace_file_or_absent(project: &dyn Project, abs_path: &Path) -> bo
     match project.read_source_snapshot(&project_file) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            report_external_discovery_read(ExternalDiscoveryRead::AbsentFile {
-                absolute_path: abs_path.to_path_buf(),
-            });
+            // A live-disk project's workspace file is the host file, so its
+            // absence is a host fact worth a receipt. A tree-backed project's
+            // file set is the authority and its Go input observation records a
+            // configuration file appearing, while the host checkout may hold
+            // an unrelated file there; the host must not certify this absence.
+            if project.host_external_context().is_none() {
+                report_external_discovery_read(ExternalDiscoveryRead::AbsentFile {
+                    absolute_path: abs_path.to_path_buf(),
+                });
+            }
             true
         }
         Err(_) => {
@@ -2558,7 +3510,9 @@ fn record_ancestor_go_mod_absences(root: &Path, project: &dyn Project) -> bool {
                 });
             }
             Ok(_) => {
-                if ancestor.starts_with(project.root()) {
+                if brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project)
+                    .is_some_and(|host| ancestor.starts_with(host))
+                {
                     if !record_workspace_file_or_absent(project, &go_mod) {
                         return false;
                     }
@@ -2609,7 +3563,10 @@ fn record_package_receipts(
         return false;
     }
     if !domain.gowork_path.is_empty() {
-        let gowork = project.root().join(&domain.gowork_path);
+        let gowork =
+            brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project)
+                .expect("host root established")
+                .join(&domain.gowork_path);
         let gowork_sum = gowork.with_extension("work.sum");
         if !record_workspace_file_or_absent(project, &gowork)
             || !record_workspace_file_or_absent(project, &gowork_sum)
@@ -2620,10 +3577,13 @@ fn record_package_receipts(
         return false;
     }
 
-    let Ok(canonical_project_root) = project.root().canonicalize() else {
-        refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
-        return false;
-    };
+    // A tree-backed project classifies its workspace packages lexically, so a
+    // host root that no longer exists (a bare repository or a removed
+    // checkout) need not stop receipts for project coordinates. A path that is
+    // neither a project coordinate nor an external cache still refuses below.
+    let canonical_project_root =
+        brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project)
+            .and_then(|root| root.canonicalize().ok());
     let canonical_goroot_src = environment.goroot.join("src").canonicalize().ok();
     let canonical_gomodcache = if environment.gomodcache.as_os_str().is_empty() {
         None
@@ -2646,6 +3606,11 @@ fn record_package_receipts(
     } else {
         None
     };
+    // A rebased package directory is a project coordinate, not a host path, so
+    // the synthetic root of a tree-backed project never canonicalizes. These
+    // lexical coordinates classify its vendored and replaced packages without
+    // consulting the host checkout.
+    let workspace_vendor_root = project.root().join(&domain.directory).join("vendor");
 
     let mut record_ws = |path: &Path| -> bool {
         if !seen_workspace_files.insert(path.to_path_buf()) {
@@ -2705,11 +3670,13 @@ fn record_package_receipts(
         }
 
         if vendor
-            && let Some(vendor_root) = canonical_vendor_root.as_ref()
-            && package
-                .dir
-                .canonicalize()
-                .is_ok_and(|canonical_dir| canonical_dir.starts_with(vendor_root))
+            && (package.dir.starts_with(&workspace_vendor_root)
+                || canonical_vendor_root.as_ref().is_some_and(|vendor_root| {
+                    package
+                        .dir
+                        .canonicalize()
+                        .is_ok_and(|canonical_dir| canonical_dir.starts_with(vendor_root))
+                }))
         {
             for file in package
                 .go_files
@@ -2783,11 +3750,25 @@ fn record_package_receipts(
             refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
             return false;
         }
-        let Ok(canonical_eff_dir) = effective.dir.canonicalize() else {
-            refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
-            return false;
+        let effective_in_project = effective.dir.starts_with(project.root());
+        let canonical_eff_dir = if effective_in_project {
+            None
+        } else {
+            match effective.dir.canonicalize() {
+                Ok(dir) => Some(dir),
+                Err(_) => {
+                    refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
+                    return false;
+                }
+            }
         };
-        if canonical_eff_dir.starts_with(&canonical_project_root) {
+        if effective_in_project
+            || canonical_project_root.as_ref().is_some_and(|project_root| {
+                canonical_eff_dir
+                    .as_ref()
+                    .is_some_and(|dir| dir.starts_with(project_root))
+            })
+        {
             let mod_path = if effective.go_mod.as_os_str().is_empty() {
                 effective.dir.join("go.mod")
             } else {
@@ -2811,10 +3792,11 @@ fn record_package_receipts(
                     return false;
                 }
             }
-        } else if canonical_gomodcache
-            .as_ref()
-            .is_some_and(|mc| canonical_eff_dir.starts_with(mc))
-        {
+        } else if canonical_gomodcache.as_ref().is_some_and(|mc| {
+            canonical_eff_dir
+                .as_ref()
+                .is_some_and(|dir| dir.starts_with(mc))
+        }) {
             if seen_canon_dirs.insert(effective.dir.clone())
                 && !record_path_observation(&effective.dir, PathObservationOp::Canonicalize)
             {
@@ -2863,7 +3845,7 @@ fn record_package_receipts(
 }
 
 fn read_workspace_text(project: &dyn Project, abs_path: &Path) -> Option<String> {
-    let rel = abs_path.strip_prefix(project.root()).ok()?;
+    let rel = workspace_relative(project, abs_path)?;
     let project_file = ProjectFile::new(project.root().to_path_buf(), rel.to_path_buf());
     let snapshot = project.read_source_snapshot(&project_file).ok()?;
     Some(snapshot.source().to_owned())
@@ -2948,7 +3930,10 @@ fn record_failed_or_incomplete_list_receipts(
         return record_ancestor_go_mod_absences(root, project);
     }
 
-    let Ok(canonical_project_root) = project.root().canonicalize() else {
+    let Some(canonical_project_root) =
+        brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project)
+            .and_then(|root| root.canonicalize().ok())
+    else {
         refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
         return false;
     };
@@ -2963,8 +3948,11 @@ fn record_failed_or_incomplete_list_receipts(
     > = BTreeMap::new();
 
     if !domain.gowork_path.is_empty() {
-        let gowork_abs = project.root().join(&domain.gowork_path);
-        if !gowork_abs.starts_with(project.root()) {
+        let host_root =
+            brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project)
+                .expect("host root established");
+        let gowork_abs = host_root.join(&domain.gowork_path);
+        if !gowork_abs.starts_with(host_root) {
             refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
             return false;
         }
@@ -3027,7 +4015,12 @@ fn record_failed_or_incomplete_list_receipts(
         }
         for (dir, module_name) in &domain.modules {
             workspace_modules.insert(module_name.clone());
-            mod_paths.push(project.root().join(dir).join("go.mod"));
+            mod_paths.push(
+                brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project)
+                    .expect("host root established")
+                    .join(dir)
+                    .join("go.mod"),
+            );
         }
     }
     if go_mod_path.is_file() && !mod_paths.contains(&go_mod_path) {
@@ -3318,7 +4311,7 @@ fn record_or_skip_domain_workspace_go_sources(
     >,
 ) -> bool {
     if let Some(obs) = observed_workspace_go_sources {
-        if root.strip_prefix(project.root()).is_err() {
+        if workspace_relative(project, root).is_none() {
             refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
             return false;
         }
@@ -3331,7 +4324,7 @@ fn record_or_skip_domain_workspace_go_sources(
 }
 
 fn record_domain_workspace_go_sources(project: &dyn Project, root: &Path) -> bool {
-    let Ok(rel_root) = root.strip_prefix(project.root()) else {
+    let Some(rel_root) = workspace_relative(project, root) else {
         refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
         return false;
     };
@@ -3359,6 +4352,64 @@ fn record_domain_workspace_go_sources(project: &dyn Project, root: &Path) -> boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19356: synthetic go list testmain under GOCACHE marked Go package context incomplete"
+    )]
+    fn testmain_requires_content_addressed_cache_and_tested_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let bytes = b"generated test main";
+        let hash = brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
+            &brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(bytes),
+        );
+        let dir = cache.join(&hash[..2]);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{hash}-d"));
+        std::fs::write(&file, bytes).unwrap();
+        let mut package: GoPackage = serde_json::from_value(serde_json::json!({
+            "ImportPath": "example.com/p.test", "Name":"main", "GoFiles":[file]
+        }))
+        .unwrap();
+        let tested = BTreeSet::from(["example.com/p".to_owned()]);
+        assert!(synthetic_testmain(&package, &tested, &cache));
+        assert!(synthetic_testmain(
+            &package,
+            &tested,
+            &cache.join("..").join("cache")
+        ));
+        assert!(!synthetic_testmain(&package, &BTreeSet::new(), &cache));
+        package.go_files.push(temp.path().join("unselected.go"));
+        assert!(!synthetic_testmain(&package, &tested, &cache));
+        package.go_files.pop();
+        package.name = "p".into();
+        assert!(!synthetic_testmain(&package, &tested, &cache));
+        package.name = "main".into();
+        assert!(!synthetic_testmain(&package, &tested, temp.path()));
+        let outside = temp.path().join("user.go");
+        std::fs::write(&outside, b"package main").unwrap();
+        package.go_files[0] = outside;
+        assert!(!synthetic_testmain(&package, &tested, &cache));
+        package.go_files[0] = file.clone();
+        package.s_files.push("user.s".into());
+        assert!(!synthetic_testmain(&package, &tested, &cache));
+        package.s_files.clear();
+        std::fs::write(&file, b"wrong contents").unwrap();
+        assert!(!synthetic_testmain(&package, &tested, &cache));
+        std::fs::remove_file(&file).unwrap();
+        assert!(!synthetic_testmain(&package, &tested, &cache));
+        // A correctly named cache entry above the external read bound is
+        // refused rather than read whole into memory.
+        let big = vec![b'x'; MAX_EXTERNAL_GO_FILE_BYTES as usize + 1];
+        let big_hash = brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
+            &brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(&big),
+        );
+        std::fs::create_dir_all(cache.join(&big_hash[..2])).unwrap();
+        let big_file = cache.join(&big_hash[..2]).join(format!("{big_hash}-d"));
+        std::fs::write(&big_file, &big).unwrap();
+        package.go_files[0] = big_file;
+        assert!(!synthetic_testmain(&package, &tested, &cache));
+    }
 
     use crate::analyzer::go::dependency_discovery::*;
     #[cfg(target_os = "linux")]
@@ -3380,6 +4431,58 @@ mod tests {
     use std::collections::VecDeque;
     use std::process::Command;
     use std::time::Duration;
+
+    fn vendor_limit_case(limit: usize, already: bool) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("go.mod"), vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+        let project = TestProject::new(root.path(), Language::Go);
+        let config = GoAnalyzerConfig::default();
+        let limits = DependencyPackLimits {
+            max_diagnostics: limit,
+            ..Default::default()
+        };
+        let mut outcome = DependencyDiscoveryOutcome::complete(Vec::new());
+        if already {
+            outcome.diagnostics.push(error_diagnostic(
+                "existing",
+                None,
+                "existing".into(),
+                &limits,
+            ));
+            outcome.suppressed_diagnostics.errors = 2;
+        }
+        append_vendor_activation_rows(&mut outcome, &config, &project, &limits, None);
+        assert!(!outcome.complete);
+        assert_eq!(
+            outcome.diagnostics.len(),
+            if already { 1 } else { limit.min(1) }
+        );
+        assert_eq!(
+            outcome.suppressed_diagnostics.errors,
+            if already { 3 } else { usize::from(limit == 0) }
+        );
+        if limit > 1 {
+            assert_eq!(outcome.diagnostics[0].code, "go.vendor_evidence_incomplete");
+        }
+    }
+
+    #[test]
+    #[hardwon("#19895: vendor evidence diagnostics exceeded zero limit")]
+    fn vendor_zero_diagnostic_limit() {
+        vendor_limit_case(0, false);
+    }
+
+    #[test]
+    #[hardwon("#19895: vendor evidence diagnostics exceeded an already saturated limit")]
+    fn vendor_saturated_diagnostic_limit() {
+        vendor_limit_case(1, true);
+    }
+
+    #[test]
+    #[hardwon("#19895: vendor evidence diagnostic remains visible with budget")]
+    fn vendor_large_diagnostic_limit() {
+        vendor_limit_case(10, false);
+    }
 
     #[derive(Default)]
     struct FakeRunner {
@@ -3464,6 +4567,122 @@ mod tests {
         );
     }
 
+    #[test]
+    #[hardwon("#14706: failed discovery outcomes bypassed the diagnostic count limit")]
+    fn invalid_config_respects_diagnostic_count_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let project = TestProject::new(root.path(), Language::Go);
+        let mut config = GoAnalyzerConfig::default();
+        config.dependency_discovery.build_tags = vec!["not valid".to_owned()];
+        for max_diagnostics in [1, 0] {
+            let limits = DependencyPackLimits {
+                max_diagnostics,
+                ..DependencyPackLimits::default()
+            };
+            let outcome = discover_go_packages(&config, &project, &limits, None).semantic_packs;
+            assert!(!outcome.complete);
+            assert_eq!(outcome.diagnostics.len(), max_diagnostics, "{outcome:?}");
+            assert_eq!(outcome.suppressed_diagnostics.total(), 1 - max_diagnostics);
+            if max_diagnostics == 1 {
+                assert_eq!(outcome.diagnostics[0].code, "go.config_invalid");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#14706: suppressed go list failure lost build selection and domain failure")]
+    fn failed_list_preserves_selection_error_at_zero_diagnostic_limit() {
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root.path(), Language::Go));
+        let config = brokk_bifrost_core::analyzer::config::AnalyzerConfig::default();
+        let context =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context(
+                project.as_ref(),
+            )
+            .unwrap();
+        let analyzer = super::super::GoAnalyzer::new_with_config_store_context(
+            Arc::clone(&project),
+            config.clone(),
+            context,
+            None,
+        )
+        .unwrap();
+
+        for code in [
+            "go.list_failed",
+            "go.env_failed",
+            "go.list_invalid_json",
+            "go.config_invalid",
+        ] {
+            let mut baseline = None;
+            for max_diagnostics in [1, 0] {
+                let limits = DependencyPackLimits {
+                    max_diagnostics,
+                    max_diagnostic_message_bytes: 32,
+                    ..Default::default()
+                };
+                let mut go_config = config.go.clone();
+                let outputs = match code {
+                    "go.list_failed" => vec![
+                        Ok(environment(root.path())),
+                        Err("list failed deliberately".to_owned()),
+                    ],
+                    "go.env_failed" => vec![Err("env failed deliberately".to_owned())],
+                    "go.list_invalid_json" => {
+                        vec![Ok(environment(root.path())), Ok(b"not json".to_vec())]
+                    }
+                    _ => {
+                        go_config.dependency_discovery.build_tags = vec!["not valid".to_owned()];
+                        vec![]
+                    }
+                };
+                let runner = FakeRunner {
+                    outputs: RefCell::new(outputs.into()),
+                    ..Default::default()
+                };
+                let outcome =
+                    discover_with_runner(&go_config, project.as_ref(), &limits, None, &runner);
+                assert_eq!(
+                    outcome.semantic_packs.diagnostics.len(),
+                    max_diagnostics,
+                    "{code}"
+                );
+                assert_eq!(
+                    outcome.semantic_packs.suppressed_diagnostics.total(),
+                    1 - max_diagnostics,
+                    "{code}"
+                );
+                let failure = outcome.failure.as_ref().unwrap();
+                assert_eq!(failure.code, code);
+                let domain_failure = outcome
+                    .canonical
+                    .as_ref()
+                    .and_then(|canonical| canonical.failure.as_deref())
+                    .or_else(|| outcome.failure_message())
+                    .unwrap()
+                    .to_owned();
+                analyzer.record_build_selection(&outcome).unwrap();
+                let selection_error = analyzer.build_selection_error().unwrap();
+                assert_eq!(selection_error, domain_failure, "{code}");
+                if let Some((expected_domain, expected_selection)) = &baseline {
+                    assert_eq!(
+                        (&domain_failure, &selection_error),
+                        (expected_domain, expected_selection),
+                        "{code}"
+                    );
+                } else {
+                    assert_eq!(
+                        outcome.semantic_packs.diagnostics[0].message,
+                        domain_failure
+                    );
+                    baseline = Some((domain_failure, selection_error));
+                }
+            }
+        }
+    }
+
     impl GoCommandRunner for FakeRunner {
         fn run(
             &self,
@@ -3512,433 +4731,7 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn go_overlay_discovery_cancellation_removes_only_request_files() {
-        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Go)
-            .file("main.go", "package main\nfunc main(){}\n")
-            .build();
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        overlay.set(
-            fixture.file("main.go").abs_path(),
-            "package main\nfunc main(){ println(1) }\n".into(),
-        );
-        overlay.set(fixture.file("new.go").abs_path(), "package main\n".into());
-        struct CancelRunner {
-            directory: RefCell<Option<PathBuf>>,
-            runs: std::cell::Cell<usize>,
-        }
-        impl GoCommandRunner for CancelRunner {
-            fn run(
-                &self,
-                _executable: &Path,
-                root: &Path,
-                _config: &GoDependencyDiscoveryConfig,
-                invocation: &GoInvocation,
-                cancellation: Option<&CancellationToken>,
-            ) -> Result<Vec<u8>, GoCommandError> {
-                self.runs.set(self.runs.get() + 1);
-                if invocation.args[0] == "env" {
-                    return Ok(environment(root));
-                }
-                let argument = invocation
-                    .args
-                    .iter()
-                    .find_map(|arg| arg.to_str().and_then(|arg| arg.strip_prefix("-overlay=")))
-                    .unwrap();
-                let mapping: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(argument).unwrap()).unwrap();
-                let directory = Path::new(argument).parent().unwrap();
-                assert!(!directory.starts_with(root));
-                let replacements = mapping["Replace"].as_object().unwrap();
-                assert_eq!(replacements.len(), 2);
-                for (source, replacement) in replacements {
-                    assert!(Path::new(source).is_absolute());
-                    let replacement = Path::new(replacement.as_str().unwrap());
-                    assert!(replacement.starts_with(directory));
-                    assert!(replacement.is_file());
-                }
-                assert_eq!(
-                    std::fs::read_to_string(root.join("main.go")).unwrap(),
-                    "package main\nfunc main(){}\n"
-                );
-                assert!(!root.join("new.go").exists());
-                *self.directory.borrow_mut() = Some(directory.to_path_buf());
-                cancellation.unwrap().cancel();
-                Err(GoCommandError::ProcessFailure {
-                    message: "cancelled during discovery".into(),
-                })
-            }
-        }
-        let runner = CancelRunner {
-            directory: RefCell::new(None),
-            runs: std::cell::Cell::new(0),
-        };
-        let cancellation = CancellationToken::new();
-        let result = discover_with_runner(
-            &config(),
-            &overlay,
-            &Default::default(),
-            Some(&cancellation),
-            &runner,
-        );
-        assert!(!result.semantic_packs.complete);
-        assert_eq!(runner.runs.get(), 2, "overlay adds no tool invocations");
-        let directory = runner.directory.borrow();
-        assert!(
-            !directory.as_ref().unwrap().exists(),
-            "drop removes overlay after cancellation"
-        );
-    }
-
-    #[test]
-    fn go_overlay_rejects_old_toolchain_without_list() {
-        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Go)
-            .file("main.go", "package main\n")
-            .build();
-        let overlay =
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
-        overlay.set(
-            fixture.file("main.go").abs_path(),
-            "package main\nfunc main(){}\n".into(),
-        );
-        let mut env: serde_json::Value =
-            serde_json::from_slice(&environment(fixture.root())).unwrap();
-        for version in ["go1.15", "go1.15.15"] {
-            env["GOVERSION"] = version.into();
-            let runner = FakeRunner::with_outputs([serde_json::to_vec(&env).unwrap()]);
-            let outcome =
-                discover_with_runner(&config(), &overlay, &Default::default(), None, &runner);
-            assert!(!outcome.semantic_packs.complete);
-            assert!(
-                outcome
-                    .semantic_packs
-                    .diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.code == "go.overlay_unsupported_toolchain"),
-                "{outcome:?}"
-            );
-            assert_eq!(runner.invocations.borrow().len(), 1);
-        }
-    }
-
     #[cfg(unix)]
-    #[test]
-    #[hardwon(
-        "#13570: GC erased origin membership needed for body-only saves and overlays (#7154)"
-    )]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
-    fn installed_go_overlay_membership_discovery_and_unchanged_save_reuse() {
-        use brokk_bifrost_analysis::analyzer::workspace::{
-            DependencyPackEcosystem, WorkspaceAnalyzer,
-        };
-        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        use std::collections::BTreeSet;
-        use std::os::unix::fs::PermissionsExt;
-        use std::sync::Arc;
-        let go = if let Some(go) = std::env::var_os("BIFROST_GC_GO_CHILD_TOOL") {
-            assert!(
-                Command::new("go").arg("version").output().is_err(),
-                "the regression child must have no Go launcher on PATH"
-            );
-            PathBuf::from(go)
-        } else {
-            let Ok(output) = Command::new("go").args(["env", "GOROOT"]).output() else {
-                return;
-            };
-            if !output.status.success() {
-                return;
-            }
-            let go = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim()).join("bin/go");
-            let filtered = tempfile::tempdir().unwrap();
-            let mut search = Vec::new();
-            for (index, directory) in
-                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).enumerate()
-            {
-                if !directory.join("go").is_file() {
-                    search.push(directory);
-                    continue;
-                }
-                let clean = filtered.path().join(index.to_string());
-                std::fs::create_dir(&clean).unwrap();
-                for entry in std::fs::read_dir(directory.canonicalize().unwrap()).unwrap() {
-                    let entry = entry.unwrap();
-                    if entry.file_name() != "go" {
-                        std::os::unix::fs::symlink(entry.path(), clean.join(entry.file_name()))
-                            .unwrap();
-                    }
-                }
-                search.push(clean);
-            }
-            let result = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "analyzer::go::dependency_discovery::tests::installed_go_overlay_membership_discovery_and_unchanged_save_reuse", "--nocapture"])
-                .env("BIFROST_GC_GO_CHILD_TOOL", &go)
-                .env("PATH", std::env::join_paths(search).unwrap())
-                .output().unwrap();
-            assert!(result.status.success(), "{result:?}");
-            assert!(
-                String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed"),
-                "{result:?}"
-            );
-            return;
-        };
-        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Go)
-            .file("go.mod", "module example.test/overlay\n\ngo 1.22\n")
-            .file("consumer.go", "package overlay\nfunc Run(){}\n")
-            .file("new/new.go", "package new\nfunc New(){}\n")
-            .with_git()
-            .build();
-        let log = fixture.root().join("go-runs");
-        let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
-        let wrapper = fixture.root().join("go-wrapper");
-        let blocked = fixture.root().join("go-list-unavailable");
-        std::fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = list ]; then echo list >> {}; if [ -e {} ]; then exit 127; fi; fi\nexec {} \"$@\"\n",
-                quote(&log),
-                quote(&blocked),
-                quote(&go)
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        let mut config = AnalyzerConfig::default();
-        config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::CuratedPackEvidence;
-        config.go.dependency_discovery.go_executable = Some(wrapper);
-        let mut workspace = WorkspaceAnalyzer::build_persisted_without_automatic_gc(
-            overlay.clone(),
-            config.clone(),
-        )
-        .unwrap();
-        let outcome = workspace.resolve_dependency_discovery(
-            DependencyPackEcosystem::Go,
-            &config,
-            &Default::default(),
-            &CancellationToken::new(),
-        );
-        assert!(outcome.complete, "{outcome:?}");
-        let runs = || {
-            std::fs::read_to_string(&log)
-                .unwrap_or_default()
-                .lines()
-                .count()
-        };
-        let context = |workspace: &WorkspaceAnalyzer| {
-            let conn = workspace.store().unwrap().read_conn().unwrap();
-            conn.query_row("SELECT p.context_id FROM go_context_publications p JOIN go_context_selections s USING(selection_id) WHERE s.profile_digest<>?1 AND p.valid_until IS NULL",[brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile()],|row|row.get::<_,i64>(0)).unwrap()
-        };
-        let publications = |workspace: &WorkspaceAnalyzer| {
-            let conn = workspace.store().unwrap().read_conn().unwrap();
-            conn.query_row("SELECT count(*) FROM go_context_publications p JOIN go_context_selections s USING(selection_id) WHERE s.profile_digest<>?1",[brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile()],|row|row.get::<_,i64>(0)).unwrap()
-        };
-        // Equal-output saves move the input key without moving valid_from.
-        // A later body overlay must still compare the recorded membership.
-        fixture
-            .file("consumer.go")
-            .write("package overlay\nfunc Run(){println(0)}\n")
-            .unwrap();
-        workspace = workspace.update(&BTreeSet::from([fixture.file("consumer.go")]));
-        let original = context(&workspace);
-        let db = workspace.persisted_store_path().unwrap();
-        let repo = git2::Repository::open(fixture.root()).unwrap();
-        let collected = brokk_bifrost_core::cache_gc::force_gc(&db, &repo, fixture.root()).unwrap();
-        assert!(collected.ran);
-        let go_analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<
-            crate::analyzer::go::GoAnalyzer,
-        >(workspace.analyzer())
-        .unwrap();
-        let snapshot = go_analyzer.selected_snapshot_for_test().unwrap();
-        let store = workspace.store().unwrap();
-        let inventory = store.selected_go_context(&snapshot,
-            &brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile()).unwrap().unwrap();
-        assert!(
-            store
-                .go_source_inventory_membership_unchanged(
-                    &snapshot,
-                    &inventory,
-                    fixture.root(),
-                    &["consumer.go".to_owned()],
-                    &CancellationToken::new()
-                )
-                .unwrap(),
-            "a live context keeps the origin file versions that certify membership"
-        );
-        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = Arc::clone(&scans);
-        let conn = store.read_conn().unwrap();
-        let subscription = brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
-            &conn,
-            Arc::new(move |sql| {
-                if sql.starts_with("SELECT f.file_version_id,f.rel_path,f.blob_oid,a.package_name")
-                    && sql.ends_with(" ORDER BY f.rel_path")
-                {
-                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }),
-        );
-        drop(conn);
-        fixture
-            .file("consumer.go")
-            .write("package overlay\nfunc Run(){println(7)}\n")
-            .unwrap();
-        workspace = workspace.update(&BTreeSet::from([fixture.file("consumer.go")]));
-        assert_eq!(
-            scans.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "a second body-only edit must keep its proof without a whole inventory scan"
-        );
-        drop(subscription);
-        // Disk saves reconcile discovery inputs separately. The overlay must
-        // reuse its live context even with discovery unavailable.
-        std::fs::write(&blocked, "list is unavailable for the overlay").unwrap();
-        let before = runs();
-        let before_publications = publications(&workspace);
-        let consumer = fixture.file("consumer.go");
-        overlay.set(
-            consumer.abs_path(),
-            "package overlay\nfunc Run(){println(1)}\n".into(),
-        );
-        workspace = workspace.update(&BTreeSet::from([consumer.clone()]));
-        assert_eq!(runs(), before, "body-only overlay runs no discovery");
-        assert_eq!(context(&workspace), original);
-        assert_eq!(
-            publications(&workspace),
-            before_publications,
-            "body-only overlay publishes nothing"
-        );
-        std::fs::remove_file(&blocked).unwrap();
-        let edited =
-            "package overlay\nimport \"example.test/overlay/new\"\nfunc Run(){new.New()}\n";
-        overlay.set(consumer.abs_path(), edited.into());
-        let provider = fixture.file("new/new.go");
-        overlay.set(
-            provider.abs_path(),
-            "package new\nfunc New(){println(2)}\n".into(),
-        );
-        workspace = workspace.update(&BTreeSet::from([consumer.clone(), provider]));
-        assert_eq!(
-            runs(),
-            before + 1,
-            "one existing discovery invocation per changed domain"
-        );
-        assert_eq!(
-            publications(&workspace),
-            before_publications + 1,
-            "one tool context published for import edit"
-        );
-        let imported = context(&workspace);
-        assert_ne!(imported, original);
-        overlay.set(
-            consumer.abs_path(),
-            edited.replace("new.New()", "new.New();println(3)"),
-        );
-        workspace = workspace.update(&BTreeSet::from([consumer.clone()]));
-        assert_eq!(
-            runs(),
-            before + 1,
-            "a body edit after an unsaved import also reuses placement"
-        );
-        assert_eq!(publications(&workspace), before_publications + 1);
-        overlay.set(consumer.abs_path(), edited.into());
-        workspace = workspace.update(&BTreeSet::from([consumer.clone()]));
-        assert_eq!(runs(), before + 1);
-        consumer.write(edited).unwrap();
-        overlay.clear(&consumer.abs_path());
-        workspace = workspace.update(&BTreeSet::from([consumer.clone()]));
-        assert_eq!(runs(), before + 1, "unchanged save does no discovery");
-        assert_eq!(context(&workspace), imported);
-        let snapshot = {
-            let conn = workspace.store().unwrap().read_conn().unwrap();
-            conn.query_row("SELECT workspace_id,generation,revision FROM workspace_heads WHERE lang='go'",[],|row|Ok(brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId {
-                workspace_id:brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(fixture.root()),lang:"go".into(),
-                generation:brokk_bifrost_analysis::analyzer::store::GenerationId::from_persisted(row.get(1)?),revision:row.get(2)? })).unwrap()
-        };
-        let observe = |workspace: &WorkspaceAnalyzer| {
-            workspace
-                .store()
-                .unwrap()
-                .observe_go_context_inputs(
-                    &snapshot,
-                    workspace.analyzer().project(),
-                    &CancellationToken::new(),
-                )
-                .unwrap()
-        };
-        let observed = observe(&workspace);
-        std::fs::File::open(consumer.abs_path())
-            .unwrap()
-            .set_times(
-                std::fs::FileTimes::new()
-                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
-            )
-            .unwrap();
-        assert!(
-            matches!((observed,observe(&workspace)),(brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservationOutcome::Ready(before),brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservationOutcome::Ready(after)) if before==after),
-            "mtime does not participate in observation"
-        );
-        workspace = workspace.update(&BTreeSet::from([consumer]));
-        assert_eq!(
-            runs(),
-            before + 1,
-            "equal-byte mtime touch does no discovery"
-        );
-        assert_eq!(context(&workspace), imported);
-        let added = fixture.file("added.go");
-        overlay.set(
-            added.abs_path(),
-            "package overlay\nimport \"example.test/overlay/new\"\nfunc Added(){new.New()}\n"
-                .into(),
-        );
-        workspace = workspace.update(&BTreeSet::from([added]));
-        assert_eq!(runs(), before + 2, "missing predecessor triggers discovery");
-        assert_eq!(publications(&workspace), before_publications + 2);
-        let conn = workspace.store().unwrap().read_conn().unwrap();
-        assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM go_package_files f JOIN go_package_instances p USING(package_id) WHERE f.rel_path='added.go' AND p.context_id=?1)",[context(&workspace)],|row|row.get::<_,bool>(0)).unwrap(),"Go must list the new unsaved file");
-        drop(conn);
-        let mut latest = snapshot.clone();
-        latest.revision = workspace
-            .store()
-            .unwrap()
-            .read_conn()
-            .unwrap()
-            .query_row(
-                "SELECT revision FROM workspace_heads WHERE lang='go'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let captured = GoOverlaySnapshot::capture(workspace.analyzer().project()).unwrap();
-        let store = workspace.store().unwrap();
-        assert!(matches!(store.observe_go_context_inputs_with_overlay(&latest,workspace.analyzer().project(),&CancellationToken::new(),&captured).unwrap(),brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservationOutcome::Ready(_)));
-        overlay.set(
-            fixture.file("added.go").abs_path(),
-            "package overlay\nfunc Added(){}\n".into(),
-        );
-        assert!(matches!(store.observe_go_context_inputs_with_overlay(&latest,workspace.analyzer().project(),&CancellationToken::new(),&captured).unwrap(),brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservationOutcome::InputsChanged(_)),"a newer buffer cannot validate a captured discovery");
-        assert!(overlay.clear(&fixture.file("added.go").abs_path()));
-        assert!(!fixture.file("added.go").abs_path().exists());
-        assert!(
-            matches!(
-                store.observe_go_context_inputs_with_overlay(
-                    &latest,
-                    workspace.analyzer().project(),
-                    &CancellationToken::new(),
-                    &captured,
-                ).unwrap(),
-                brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservationOutcome::InputsChanged(
-                    brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputChange::Missing { path, .. }
-                ) if path == "added.go"
-            ),
-            "closing a new unsaved file must refuse publication without an I/O error"
-        );
-    }
-
     #[test]
     fn canonical_discovery_preserves_main_packages_imports_and_test_variants() {
         let temporary = tempfile::tempdir().unwrap();
@@ -4153,7 +4946,7 @@ mod tests {
             &environment.goos,
             &environment.goarch,
         );
-        brokk_bifrost_analysis::analyzer::store::go_package_context::base_profile_digest(
+        brokk_bifrost_store::analyzer::store::go_package_context::base_profile_digest(
             &GoPackageDiscovery {
                 domain: Default::default(),
                 input_digest: None,
@@ -4479,7 +5272,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
             );
             assert!(
                 runner
@@ -4561,14 +5353,20 @@ mod tests {
         let log = fixture.root().join("go-invocations");
         let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
         let wrapper = fixture.root().join("go-wrapper");
-        std::fs::write(&wrapper,format!("#!/bin/sh\nif [ \"$1\" = list ]; then pwd >> {}; if [ -f \"$PWD/fail-list\" ]; then echo forced-offline >&2; exit 1; fi; fi\nexec {} \"$@\"\n",quote(&log),quote(&go))).unwrap();
+        // Discovery sanitizes its child environment. Preserve an explicitly
+        // configured toolchain root when the selected Go executable is a
+        // dereferenced shim outside that root.
+        let configured_root = std::env::var_os("GOROOT")
+            .map(|root| format!("export GOROOT={}\n", quote(Path::new(&root))))
+            .unwrap_or_default();
+        std::fs::write(&wrapper,format!("#!/bin/sh\n{configured_root}if [ \"$1\" = list ]; then pwd >> {}; if [ -f \"$PWD/fail-list\" ]; then echo forced-offline >&2; exit 1; fi; fi\nexec {} \"$@\"\n",quote(&log),quote(&go))).unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut config = AnalyzerConfig::default();
         config.go.dependency_discovery.go_executable = Some(wrapper);
         config.go.dependency_discovery.timeout = Duration::from_secs(30);
         let database = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(
-            brokk_bifrost_analysis::analyzer::store::AnalyzerStore::open_persistent(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
                 &database.path().join("domains.db"),
             )
             .unwrap(),
@@ -4593,6 +5391,19 @@ mod tests {
                 &CancellationToken::new(),
             )
         };
+        let prepare = |workspace: &WorkspaceAnalyzer| {
+            let token = CancellationToken::new();
+            let outcome = workspace
+                .ensure_resolution_for_languages(&[Language::Go], &token, &token)
+                .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+                ),
+                "{outcome:?}"
+            );
+        };
         let clear = || std::fs::write(&log, "").unwrap();
         let runs = || {
             std::fs::read_to_string(&log)
@@ -4613,10 +5424,15 @@ mod tests {
             vec![fixture.root().to_path_buf()],
             "activation retries the root domain and reuses the complete sibling"
         );
+        prepare(&workspace);
         let context = |workspace: &WorkspaceAnalyzer, directory: &str| {
-            let conn = workspace.store().unwrap().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             conn.query_row("SELECT p.context_id,s.profile_digest,p.complete FROM go_context_selections s JOIN go_context_publications p USING(selection_id) WHERE s.domain_dir=?1 AND p.valid_until IS NULL AND s.profile_digest<>?2",
-                rusqlite::params![directory,brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile()],
+                rusqlite::params![directory,brokk_bifrost_store::analyzer::store::go_package_context::source_inventory_profile()],
                 |row|Ok((row.get::<_,i64>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,bool>(2)?))).unwrap()
         };
         let root = context(&workspace, "");
@@ -4638,6 +5454,7 @@ mod tests {
             nested.0,
             "body edit cuts off placement publication"
         );
+        prepare(&workspace);
         clear();
         fixture
             .file("nested/go.mod")
@@ -4650,9 +5467,14 @@ mod tests {
             nested.0,
             "module identity change publishes placement"
         );
+        prepare(&workspace);
         clear();
         let summary = |workspace: &WorkspaceAnalyzer| {
-            let conn = workspace.store().unwrap().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             conn.query_row("SELECT versions.valid_from FROM resolution_unit_summary_versions versions JOIN resolution_unit_summaries summary USING(summary_id) WHERE versions.lang='go' AND versions.valid_until IS NULL AND versions.profile_digest=?1 LIMIT 1",[&root.1],|row|row.get::<_,i64>(0)).unwrap()
         };
         let previous = summary(&workspace);
@@ -4670,6 +5492,7 @@ mod tests {
             root.0,
             "signature edit leaves placement unchanged"
         );
+        prepare(&workspace);
         assert_eq!(
             summary(&workspace),
             previous,
@@ -4683,6 +5506,7 @@ mod tests {
             root.0,
             "a new declaration leaves placement unchanged"
         );
+        prepare(&workspace);
         assert!(
             summary(&workspace) > previous,
             "a surface edit rolls the summary version despite the placement cutoff"
@@ -4774,17 +5598,15 @@ mod tests {
         .unwrap();
         replacement.packages[0].incomplete = true;
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::go_package_context::profile_digest(
-                &replacement
-            )
-            .as_slice(),
+            brokk_bifrost_store::analyzer::store::go_package_context::profile_digest(&replacement)
+                .as_slice(),
             root.1,
             "replacement must target the request's profile"
         );
         let store = workspace.store().unwrap();
         let snapshot = analyzer.selected_snapshot_for_test().unwrap();
         let cancellation = CancellationToken::new();
-        let brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservationOutcome::Ready(observation) = store.observe_go_context_inputs(&snapshot, fixture.project_dyn().as_ref(), &cancellation).unwrap() else { panic!("selected inputs") };
+        let brokk_bifrost_store::analyzer::store::go_package_context::GoInputObservationOutcome::Ready(observation) = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).observe_go_context_inputs(&snapshot, fixture.project_dyn().as_ref(), &cancellation).unwrap() else { panic!("selected inputs") };
         let stale = crate::analyzer::go::native_points::resolve_go_definition_bounded(
             brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
                 analyzer,
@@ -4796,7 +5618,7 @@ mod tests {
                 cancellation: None,
             },
             || {
-                let brokk_bifrost_analysis::analyzer::store::go_package_context::GoContextPublicationOutcome::Published(replaced) = store.publish_go_package_context(snapshot, fixture.root().to_path_buf(), None, &observation, &observation, replacement, &cancellation).unwrap() else {panic!("replacement must publish")};
+                let brokk_bifrost_store::analyzer::store::go_package_context::GoContextPublicationOutcome::Published(replaced) = store.publish_go_package_context(snapshot, fixture.root().to_path_buf(), None, &observation, &observation, replacement, &cancellation).unwrap() else {panic!("replacement must publish")};
                 assert_ne!(
                     replaced.context_id, root.0,
                     "replacement must supersede the request's context"
@@ -4861,10 +5683,10 @@ mod tests {
             let (operation, nested_id) = request.oracle_for_test("nested/nested.go");
             assert_ne!(root_id, nested_id);
             let snapshot = analyzer.selected_snapshot_for_test().unwrap();
-            workspace.store().unwrap().conn.execute(move |conn| {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref()).conn.execute(move |conn| {
                 assert_eq!(conn.execute("UPDATE go_context_publications SET valid_until=?2 WHERE context_id=?1 AND valid_until IS NULL", rusqlite::params![nested_id, snapshot.revision]).unwrap(), 1);
             });
-            assert!(matches!(operation.finish_native(Vec::<()>::new(), &brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion::Complete, &token).unwrap(), brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Stale(_)), "all bound contexts must still certify the result");
+            assert!(matches!(operation.finish_native(Vec::<()>::new(), &brokk_bifrost_resolution::resolution::model::ResolutionCompletion::Complete, &token).unwrap(), brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Stale(_)), "all bound contexts must still certify the result");
         }
         std::fs::remove_file(fixture.file("go.mod").abs_path()).unwrap();
         workspace = workspace.update(&BTreeSet::from([fixture.file("go.mod")]));
@@ -5740,6 +6562,164 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19864: vendored and produced Go dependencies share one request cap"
+    )]
+    fn go_vendored_and_produced_share_dependency_limit() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            CatalogOptions, SemanticPackCatalog,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            DependencyResolver, SemanticModelReleaseSelection,
+        };
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let mut config = AnalyzerConfig::default();
+        config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::FullProduction;
+        let vendored = ResolvedDependency {
+            id: "vendored".into(),
+            evidence: SemanticModelActivationEvidence {
+                authored_block: None,
+                language: "go".into(),
+                ecosystem: "go-module".into(),
+                package: None,
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            },
+            provenance: Vec::new(),
+            artifacts: Vec::new(),
+            scope: DependencyScope::Unknown,
+            declared_by: None,
+        };
+        let mut produced = vendored.clone();
+        produced.id = "produced".into();
+        produced.artifacts.push(ResolvedDependencyArtifact::file(
+            DependencyArtifactRole::Sources,
+            ExternalArtifactKind::GoSourceSet,
+            std::path::PathBuf::from("missing"),
+        ));
+        let limits = DependencyPackLimits {
+            max_dependencies: 1,
+            ..Default::default()
+        };
+        let outcome = crate::analyzer::go::dependency_packs::GoDependencyResolver.prepare(
+            &config,
+            &catalog,
+            &[vendored, produced],
+            &limits,
+            None,
+            &SemanticModelReleaseSelection::Unscoped,
+        );
+        assert_eq!(outcome.profile.dependencies_considered, 1, "{outcome:#?}");
+        assert!(!outcome.complete, "{outcome:#?}");
+        assert!(outcome.failures.is_empty(), "{outcome:#?}");
+        assert_eq!(
+            outcome
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "limit.dependencies")
+                .count(),
+            1,
+            "{outcome:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19864: vendored Go stale selector emits one diagnostic per request"
+    )]
+    fn go_vendored_stale_selector_reported_once() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            CatalogOptions, GENERATED_PRODUCTION_CACHE_VERSION, GeneratedProductionKey,
+            SemanticPackCatalog,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::dependency::{
+            prepare_compatible_installed_semantic_packs_for_release,
+            test_support::{CPYTHON_PACK, compiled_pack, install_fixture_pack},
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            DependencyResolver, SemanticModelReleaseSelection,
+        };
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let mut source: serde_json::Value = serde_json::from_str(CPYTHON_PACK).unwrap();
+        source["language"] = "go".into();
+        source["ecosystem"] = "go-module".into();
+        source["compatibility"]["toolchains"] = serde_json::json!([]);
+        source["shards"][0]["activation"] = serde_json::json!([
+            {"module": {"name": "example.com/stale", "version": "=1.0.0"}}
+        ]);
+        let pack = compiled_pack(&source.to_string());
+        install_fixture_pack(&catalog, &pack).unwrap();
+        let digest = &pack.manifest.content_sha256;
+        catalog.pin(digest, "retained-fixture").unwrap();
+        let key = GeneratedProductionKey::new(
+            "a".repeat(64),
+            &pack.manifest.producer.name,
+            &pack.manifest.producer.version,
+            pack.manifest.schema_version,
+        )
+        .unwrap();
+        let connection = rusqlite::Connection::open(catalog.root().join("catalog.db")).unwrap();
+        connection.execute(
+            "INSERT INTO catalog_generated_productions(production_digest,input_digest,producer_name,producer_version,schema_version,manifest_digest,created_at,generated_cache_version) VALUES(?1,?2,?3,?4,?5,?6,1,?7)",
+            rusqlite::params![key.production_digest(),key.input_digest(),key.producer_name(),key.producer_version(),key.schema_version(),digest,GENERATED_PRODUCTION_CACHE_VERSION],
+        ).unwrap();
+        let vendored = ResolvedDependency {
+            id: "vendored".into(),
+            evidence: SemanticModelActivationEvidence {
+                authored_block: None,
+                language: "go".into(),
+                ecosystem: "go-module".into(),
+                package: None,
+                module: Some(CatalogCoordinate {
+                    name: "example.com/stale".into(),
+                    version: Some(Version::new(1, 0, 0)),
+                }),
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            },
+            provenance: Vec::new(),
+            artifacts: Vec::new(),
+            scope: DependencyScope::Unknown,
+            declared_by: None,
+        };
+        let limits = DependencyPackLimits::default();
+        let release = SemanticModelReleaseSelection::Unscoped;
+        let reference = prepare_compatible_installed_semantic_packs_for_release(
+            &catalog,
+            std::slice::from_ref(&vendored),
+            &limits,
+            None,
+            &release,
+        );
+        let stale_count = |outcome: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackPreparationOutcome| {
+            outcome.diagnostics.iter().filter(|d| d.code == "StaleGeneratedSelector").count()
+        };
+        assert_eq!(stale_count(&reference), 1, "{reference:#?}");
+        let mut config = AnalyzerConfig::default();
+        config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::FullProduction;
+        let outcome = crate::analyzer::go::dependency_packs::GoDependencyResolver.prepare(
+            &config,
+            &catalog,
+            &[vendored],
+            &limits,
+            None,
+            &release,
+        );
+        assert_eq!(outcome.profile.dependencies_considered, 1, "{outcome:#?}");
+        assert_eq!(stale_count(&outcome), 1, "{outcome:#?}");
+    }
+
+    #[test]
     fn go_dependency_resolver_membership_candidate_classifies_go_and_rust_paths() {
         use brokk_bifrost_analysis::analyzer::semantic_model::DependencyResolver;
         let resolver = crate::analyzer::go::dependency_packs::GoDependencyResolver;
@@ -5827,16 +6807,23 @@ mod tests {
             cancellation: &cancellation,
         };
 
-        // Workspace construction may already have listed the module. Count only
-        // the invocations `activate_dependency_packs` adds.
+        // Workspace construction runs the build-time ExplicitRefresh discovery
+        // and captures it, so the first activation consumes that capture instead
+        // of running go list again (#17206).
         let call_log = || std::fs::read_to_string(&list_count_file).unwrap_or_default();
         let calls_before = call_log().lines().count();
+        assert_eq!(
+            calls_before,
+            1,
+            "workspace construction must discover the domain once:\n{}",
+            call_log()
+        );
         let _ = analyzer.activate_dependency_packs(&config, &[DependencyPackEcosystem::Go], ctx);
         let calls_after_first = call_log().lines().count();
         assert_eq!(
             calls_after_first,
-            calls_before + 1,
-            "first activation must run go list once (before {calls_before}):\n{}",
+            calls_before,
+            "first activation must consume the build discovery without another go list:\n{}",
             call_log()
         );
 
@@ -5865,6 +6852,412 @@ mod tests {
         assert!(
             log_after_third.contains("-tags=integration"),
             "expected -tags=integration in go list args:\n{log_after_third}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#17206: review found a different activation limit consumed the build discovery and lost the limit.dependencies diagnostic"
+    )]
+    fn go_capture_with_different_limits_rediscovers_under_the_activation_limits() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog;
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            DependencyPackLimits, HostActivationContext, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits,
+        };
+        use brokk_bifrost_analysis::analyzer::workspace::{
+            DependencyPackEcosystem, DependencyPackWorkspaceContext, WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+        use brokk_bifrost_core::cancellation::CancellationToken;
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let goroot = make_fake_goroot(temp.path(), "go1.23.1");
+        let gomodcache = temp.path().join("gomodcache");
+        let dep_dir = gomodcache.join("example.com").join("!dep@v1.0.0");
+        std::fs::create_dir_all(&dep_dir).unwrap();
+        std::fs::write(
+            dep_dir.join("go.mod"),
+            "module example.com/Dep\n\ngo 1.23\n",
+        )
+        .unwrap();
+        std::fs::write(dep_dir.join("dep.go"), "package dep\nfunc Hi() {}\n").unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("go.mod"),
+            "module example.com/app\n\ngo 1.23\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+
+        let list_count_file = temp.path().join("go_list_calls.txt");
+        let wrapper = temp.path().join("go-two-modules");
+        write_executable_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{}\",\"GOPATH\":\"{}\",\"GOMODCACHE\":\"{}\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"off\"}}'\nelse\n  printf 'call:%s\\n' \"$*\" >> \"{}\"\n  printf '{{\"ImportPath\":\"example.com/app\",\"Name\":\"main\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/app\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"main.go\"]}}\\n'\n  printf '{{\"ImportPath\":\"example.com/Dep\",\"Name\":\"dep\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/Dep\",\"Version\":\"v1.0.0\",\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"dep.go\"]}}\\n'\nfi\n",
+                goroot.display(),
+                temp.path().display(),
+                gomodcache.display(),
+                list_count_file.display(),
+                workspace.display(),
+                workspace.display(),
+                workspace.join("go.mod").display(),
+                dep_dir.display(),
+                dep_dir.display(),
+                dep_dir.join("go.mod").display(),
+            ),
+        );
+
+        let mut config = AnalyzerConfig::default();
+        config.go.dependency_discovery.go_executable = Some(wrapper);
+        config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::CuratedPackEvidence;
+        let project = Arc::new(TestProject::new(&workspace, Language::Go));
+        let analyzer = WorkspaceAnalyzer::build_ephemeral_footgun(project, config.clone())
+            .expect("ephemeral workspace");
+        let call_log = || std::fs::read_to_string(&list_count_file).unwrap_or_default();
+        let build_calls = call_log().lines().count();
+        assert_eq!(
+            build_calls,
+            1,
+            "the build must discover the single domain once:\n{}",
+            call_log()
+        );
+
+        let catalog =
+            SemanticPackCatalog::open_ephemeral(Default::default()).expect("ephemeral catalog");
+        let activation = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: Vec::new(),
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let cancellation = CancellationToken::new();
+        // The capture was discovered under the default dependency limit; an
+        // activation that asks for a different limit must not consume it.
+        let installed = analyzer.activate_installed_dependency_packs(
+            &config,
+            &[DependencyPackEcosystem::Go],
+            DependencyPackWorkspaceContext {
+                catalog: &catalog,
+                persistence: None,
+                activation: &activation,
+                limits: DependencyPackLimits {
+                    max_dependencies: 0,
+                    ..Default::default()
+                },
+                cancellation: &cancellation,
+            },
+        );
+        assert_eq!(
+            installed.outcome.ecosystems.len(),
+            1,
+            "{:#?}",
+            installed.outcome
+        );
+        let discovery = &installed.outcome.ecosystems[0].discovery;
+        assert!(
+            discovery
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "limit.dependencies"),
+            "a different activation limit must rediscover under that limit: {discovery:#?}"
+        );
+        assert!(
+            discovery.dependencies.is_empty(),
+            "the activation limit must cap the dependencies: {discovery:#?}"
+        );
+        assert_eq!(
+            call_log().lines().count(),
+            build_calls + 1,
+            "a mismatched limit must discard the build capture and run go list:\n{}",
+            call_log()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#17206: review found a build capture was consumed after the Go module cache changed, so first activation missed a new module"
+    )]
+    fn go_capture_checks_external_reads_before_first_activation() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog;
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            DependencyPackLimits, HostActivationContext, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits,
+        };
+        use brokk_bifrost_analysis::analyzer::workspace::{
+            DependencyPackEcosystem, DependencyPackWorkspaceContext, WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+        use brokk_bifrost_core::cancellation::CancellationToken;
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let goroot = make_fake_goroot(temp.path(), "go1.23.1");
+        let gomodcache = temp.path().join("gomodcache");
+        let dep_dir = gomodcache.join("example.com").join("!dep@v1.0.0");
+        std::fs::create_dir_all(&dep_dir).unwrap();
+        std::fs::write(
+            dep_dir.join("go.mod"),
+            "module example.com/Dep\n\ngo 1.23\n",
+        )
+        .unwrap();
+        std::fs::write(dep_dir.join("dep.go"), "package dep\nfunc Hi() {}\n").unwrap();
+        let extra_dir = gomodcache.join("example.com").join("!extra@v1.0.0");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("go.mod"),
+            "module example.com/app\n\ngo 1.23\n\nrequire example.com/Dep v1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+
+        let list_count_file = temp.path().join("go_list_calls.txt");
+        let wrapper = temp.path().join("go-grows-modules");
+        write_executable_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{}\",\"GOPATH\":\"{}\",\"GOMODCACHE\":\"{}\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"off\"}}'\nelse\n  printf 'call:%s\\n' \"$*\" >> \"{}\"\n  printf '{{\"ImportPath\":\"example.com/app\",\"Name\":\"main\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/app\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"main.go\"]}}\\n'\n  printf '{{\"ImportPath\":\"example.com/Dep\",\"Name\":\"dep\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/Dep\",\"Version\":\"v1.0.0\",\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"dep.go\"]}}\\n'\n  if [ -f \"{}/go.mod\" ]; then\n    printf '{{\"ImportPath\":\"example.com/Extra\",\"Name\":\"extra\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/Extra\",\"Version\":\"v1.0.0\",\"Dir\":\"{}\",\"GoMod\":\"{}/go.mod\"}},\"GoFiles\":[\"extra.go\"]}}\\n'\n  fi\nfi\n",
+                goroot.display(),
+                temp.path().display(),
+                gomodcache.display(),
+                list_count_file.display(),
+                workspace.display(),
+                workspace.display(),
+                workspace.join("go.mod").display(),
+                dep_dir.display(),
+                dep_dir.display(),
+                dep_dir.join("go.mod").display(),
+                extra_dir.display(),
+                extra_dir.display(),
+                extra_dir.display(),
+                extra_dir.display(),
+            ),
+        );
+
+        let mut config = AnalyzerConfig::default();
+        config.go.dependency_discovery.go_executable = Some(wrapper);
+        config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::CuratedPackEvidence;
+        let project = Arc::new(TestProject::new(&workspace, Language::Go));
+        let analyzer = WorkspaceAnalyzer::build_ephemeral_footgun(project, config.clone())
+            .expect("ephemeral workspace");
+        let call_log = || std::fs::read_to_string(&list_count_file).unwrap_or_default();
+        let build_calls = call_log().lines().count();
+        assert_eq!(
+            build_calls,
+            1,
+            "the build must discover the single domain once:\n{}",
+            call_log()
+        );
+
+        // The build recorded the cache files it read. Grow the cache with a new
+        // module and rewrite a recorded file: a capture that ignored its
+        // external reads would still be consumed and miss the new module.
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        std::fs::write(
+            extra_dir.join("go.mod"),
+            "module example.com/Extra\n\ngo 1.23\n",
+        )
+        .unwrap();
+        std::fs::write(
+            extra_dir.join("extra.go"),
+            "package extra\nfunc More() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dep_dir.join("go.mod"),
+            "module example.com/Dep\n\ngo 1.23\n// touched\n",
+        )
+        .unwrap();
+
+        let catalog =
+            SemanticPackCatalog::open_ephemeral(Default::default()).expect("ephemeral catalog");
+        let activation = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: Vec::new(),
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let cancellation = CancellationToken::new();
+        let installed = analyzer.activate_installed_dependency_packs(
+            &config,
+            &[DependencyPackEcosystem::Go],
+            DependencyPackWorkspaceContext {
+                catalog: &catalog,
+                persistence: None,
+                activation: &activation,
+                limits: DependencyPackLimits::default(),
+                cancellation: &cancellation,
+            },
+        );
+        assert_eq!(
+            installed.outcome.ecosystems.len(),
+            1,
+            "{:#?}",
+            installed.outcome
+        );
+        let discovery = &installed.outcome.ecosystems[0].discovery;
+        assert!(
+            discovery.dependencies.iter().any(|dependency| dependency
+                .evidence
+                .module
+                .as_ref()
+                .is_some_and(|module| module.name == "example.com/Extra")),
+            "activation must rediscover and see the new module: {discovery:#?}"
+        );
+        assert_eq!(
+            call_log().lines().count(),
+            build_calls + 1,
+            "a stale external read must discard the build capture and run go list:\n{}",
+            call_log()
+        );
+        // #13912: the rerun still records the reads it made, so activation
+        // publishes evidence from the discovery that did the work.
+        let evidence = analyzer
+            .analyzer()
+            .peek_dependency_discovery_evidence(Language::Go)
+            .expect("activation must publish Go discovery evidence");
+        assert!(
+            evidence.external_reads_complete && !evidence.external_reads.is_empty(),
+            "the rerun must record complete external reads: {evidence:#?}"
+        );
+        assert!(
+            evidence
+                .external_reads
+                .iter()
+                .all(ExternalDiscoveryRead::still_matches),
+            "the published evidence must describe the current cache: {evidence:#?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#17206: review found a build capture was consumed after a workspace source changed, so activation skipped the live input observation"
+    )]
+    fn go_capture_checks_workspace_inputs_before_first_activation() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog;
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            DependencyPackLimits, HostActivationContext, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits,
+        };
+        use brokk_bifrost_analysis::analyzer::workspace::{
+            DependencyPackEcosystem, DependencyPackWorkspaceContext, WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+        use brokk_bifrost_core::cancellation::CancellationToken;
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let goroot = make_fake_goroot(temp.path(), "go1.23.1");
+        let gomodcache = temp.path().join("gomodcache");
+        std::fs::create_dir_all(&gomodcache).unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("go.mod"),
+            "module example.com/app\n\ngo 1.23\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+
+        let list_count_file = temp.path().join("go_list_calls.txt");
+        let wrapper = temp.path().join("go-root-package");
+        write_executable_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{}\",\"GOPATH\":\"{}\",\"GOMODCACHE\":\"{}\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"off\"}}'\nelse\n  printf 'call:%s\\n' \"$*\" >> \"{}\"\n  printf '{{\"ImportPath\":\"example.com/app\",\"Name\":\"main\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/app\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"main.go\"]}}\\n'\nfi\n",
+                goroot.display(),
+                temp.path().display(),
+                gomodcache.display(),
+                list_count_file.display(),
+                workspace.display(),
+                workspace.display(),
+                workspace.join("go.mod").display(),
+            ),
+        );
+
+        let mut config = AnalyzerConfig::default();
+        config.go.dependency_discovery.go_executable = Some(wrapper);
+        config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::CuratedPackEvidence;
+        let project = Arc::new(TestProject::new(&workspace, Language::Go));
+        let analyzer = WorkspaceAnalyzer::build_ephemeral_footgun(project, config.clone())
+            .expect("ephemeral workspace");
+        let call_log = || std::fs::read_to_string(&list_count_file).unwrap_or_default();
+        let build_calls = call_log().lines().count();
+        assert_eq!(
+            build_calls,
+            1,
+            "the build must discover the single domain once:\n{}",
+            call_log()
+        );
+
+        // A source edit with no update leaves the generation listing readable
+        // and every external receipt matching; only verifying the captured
+        // project reads can tell the capture apart from the live workspace.
+        std::fs::write(
+            workspace.join("main.go"),
+            "package main\nfunc main() {}\n// edited on disk\n",
+        )
+        .unwrap();
+
+        let catalog =
+            SemanticPackCatalog::open_ephemeral(Default::default()).expect("ephemeral catalog");
+        let activation = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: Vec::new(),
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let cancellation = CancellationToken::new();
+        let installed = analyzer.activate_installed_dependency_packs(
+            &config,
+            &[DependencyPackEcosystem::Go],
+            DependencyPackWorkspaceContext {
+                catalog: &catalog,
+                persistence: None,
+                activation: &activation,
+                limits: DependencyPackLimits::default(),
+                cancellation: &cancellation,
+            },
+        );
+        assert_eq!(
+            installed.outcome.ecosystems.len(),
+            1,
+            "{:#?}",
+            installed.outcome
+        );
+        let discovery = &installed.outcome.ecosystems[0].discovery;
+        assert_eq!(
+            call_log().lines().count(),
+            build_calls + 1,
+            "a changed workspace input must discard the build capture and run go list:\n{}",
+            call_log()
+        );
+        assert!(
+            !discovery.complete,
+            "the fresh discovery must refuse the changed input: {discovery:#?}"
+        );
+        assert!(
+            discovery
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "go.native_context_inputs_changed"),
+            "the fresh discovery must report the changed input: {discovery:#?}"
         );
     }
 
@@ -6100,14 +7493,14 @@ mod tests {
 
         let store_path = temp.path().join("cache.sqlite");
         let store = Arc::new(
-            brokk_bifrost_analysis::analyzer::store::AnalyzerStore::open_persistent(&store_path)
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(&store_path)
                 .expect("open persistent store"),
         );
         let project: Arc<dyn Project> = Arc::new(TestProject::new(&workspace, Language::Go));
         let store_context =
             brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store(
                 project.as_ref(),
-                Arc::clone(&store),
+                store.clone(),
                 false,
             );
         let analyzer = WorkspaceAnalyzer::build_with_store_context_for_test(
@@ -6172,7 +7565,7 @@ mod tests {
         let fresh_store_context =
             brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store(
                 project.as_ref(),
-                Arc::clone(&store),
+                store.clone(),
                 false,
             );
         let fresh_analyzer = WorkspaceAnalyzer::build_with_store_context_for_test(
@@ -7410,5 +8803,151 @@ mod tests {
             .find(|d| d.code == "go.list_failed")
             .expect("go.list_failed diagnostic");
         assert_eq!(dep_parse_diag.basis(), DiagnosticBasis::Unrecorded);
+    }
+
+    #[test]
+    fn go_embed_directives_parse_go_string_forms_and_ignore_non_directives() {
+        let source = concat!(
+            "package pkg\n",
+            "\n",
+            "//go:embed assets/index.html templates/*.html\n",
+            "//go:embed all:static\n",
+            "//go:embed \"my assets/a.txt\" `raw/file.txt`\n",
+            "//go:embed \"quote\\\"file.txt\" \"back\\\\slash.txt\"\n",
+            "//go:embed \"hex-\\xc3\\xa9.txt\" \"octal-\\303\\251.txt\"\n",
+            "//go:embed ./nested/data.json ./\n",
+            "//go:embed .\n",
+            "//go:embed crlf.txt\r\n",
+            "//go:embed ../escape.txt /absolute.txt a/../b\n",
+            "//go:embed\n",
+            " //go:embed indented.txt\n",
+            "\t//go:embed tab-indented.txt\n",
+            "var value = 1 //go:embed trailing-code.txt\n",
+            "// go:embed spaced.txt\n",
+            "//go:embedx no_space.txt\n",
+            "var _ = \"//go:embed in_string.txt\"\n",
+            "const raw = `\n//go:embed inside_raw_string.txt\n`\n",
+            "/*\n//go:embed inside_block_comment.txt\n*/\n",
+        );
+        assert_eq!(
+            parse_go_embed_directives(source),
+            vec![
+                "assets/index.html",
+                "templates/*.html",
+                "static",
+                "my assets/a.txt",
+                "raw/file.txt",
+                "quote\"file.txt",
+                "back\\slash.txt",
+                "hex-é.txt",
+                "octal-é.txt",
+                "nested/data.json",
+                ".",
+                ".",
+                "crlf.txt",
+                "indented.txt",
+                "tab-indented.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn go_embed_patterns_match_go_path_globs_and_directories() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("assets/index.html", "assets/index.html", true),
+            ("assets/index.html", "assets/index.htm", false),
+            ("templates/*.html", "templates/home.html", true),
+            ("templates/*.html", "templates/home.tmpl", false),
+            ("templates/*.html", "templates/nested/home.html", false),
+            ("assets", "assets/index.html", true),
+            ("assets", "assets/nested/index.html", true),
+            ("assets", "other/index.html", false),
+            ("static", "static/sub/app.css", true),
+            ("static/*", "static/sub/app.css", true),
+            ("static/*", "static/app.css", true),
+            ("static/*.css", "static/sub/app.css", false),
+            ("my assets/a.txt", "my assets/a.txt", true),
+            ("raw/file.txt", "raw/file.txt", true),
+            (".", "notes.txt", true),
+            (".", "nested/notes.txt", true),
+            (".", "", false),
+            ("?", "a", true),
+            ("?", "ab", false),
+            ("[a-c].txt", "b.txt", true),
+            ("[^a-c].txt", "b.txt", false),
+            ("[^a-c].txt", "d.txt", true),
+            ("\\*.txt", "*.txt", true),
+            ("*.txt", "a/b.txt", false),
+        ];
+        for (pattern, sub_rel, expected) in cases {
+            assert_eq!(
+                go_embed_pattern_matches(pattern, sub_rel),
+                *expected,
+                "pattern {pattern:?} against {sub_rel:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#16342: //go:embed assets were dropped from staged Go workspaces")]
+    fn stage_tree_go_inputs_stages_go_embed_assets() {
+        let fixture: [(&str, &[u8]); 7] = [
+            ("go.mod", b"module example.test/embed\n\ngo 1.22\n"),
+            (
+                "pkg/embed.go",
+                b"package pkg\n\nimport _ \"embed\"\n\n//go:embed assets/index.html\nvar index string\n\n//go:embed templates/*.tmpl\nvar templates embed.FS\n\n//go:embed all:static\nvar static embed.FS\n",
+            ),
+            ("pkg/assets/index.html", b"<html>embedded</html>\n"),
+            ("pkg/templates/home.tmpl", b"hello {{.Name}}\n"),
+            ("pkg/static/sub/app.css", b"body { color: red; }\n"),
+            ("README.md", b"# unrelated\n"),
+            ("pkg/notes.txt", b"not embedded\n"),
+        ];
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        for (path, bytes) in fixture {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let repository = git2::Repository::init(root).unwrap();
+        let mut index = repository.index().unwrap();
+        for (path, _) in fixture {
+            index.add_path(Path::new(path)).unwrap();
+        }
+        let tree = repository.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Tester", "tester@example.com").unwrap();
+        repository
+            .commit(Some("HEAD"), &signature, &signature, "fixture", &tree, &[])
+            .unwrap();
+        let export = brokk_bifrost_analysis::revision_input::export_revision(root, "HEAD").unwrap();
+        let staging = stage_tree_go_inputs(&*export.project(), None)
+            .unwrap()
+            .expect("a tree-backed project is staged");
+        let staged = |path: &str| std::fs::read(staging.root().join(path)).unwrap();
+        assert_eq!(staged("go.mod"), fixture[0].1);
+        assert_eq!(staged("pkg/embed.go"), fixture[1].1);
+        assert_eq!(staged("pkg/assets/index.html"), fixture[2].1);
+        assert_eq!(staged("pkg/templates/home.tmpl"), fixture[3].1);
+        assert_eq!(staged("pkg/static/sub/app.css"), fixture[4].1);
+        assert!(!staging.root().join("README.md").exists());
+        assert!(!staging.root().join("pkg/notes.txt").exists());
+        drop(staging);
+
+        let cancellation = CancellationToken::new();
+        let staged_directory = Arc::new(std::sync::Mutex::new(None));
+        let hook_directory = Arc::clone(&staged_directory);
+        let hook_cancellation = cancellation.clone();
+        on_go_staging_file_copied(move |directory| {
+            *hook_directory.lock().unwrap() = Some(directory.to_path_buf());
+            hook_cancellation.cancel();
+        });
+        let result = stage_tree_go_inputs(&*export.project(), Some(&cancellation));
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("cancellation after staging starts aborts discovery"),
+        };
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(!staged_directory.lock().unwrap().as_ref().unwrap().exists());
     }
 }

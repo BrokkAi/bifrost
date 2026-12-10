@@ -13,7 +13,7 @@ use crate::analyzer::semantic_model::alias_resolution::{
 };
 use crate::analyzer::semantic_model::overlay::{
     ModelProvider, ModelProviderSelection, ModelTypeOwnerAnswer, SemanticModelCallableKey,
-    SemanticModelSymbol, SemanticModelSymbolKind, owner_declaration,
+    SemanticModelSymbol, SemanticModelSymbolKind, model_type_id_conflict, owner_declaration,
 };
 use crate::analyzer::semantic_model::{
     AuthoredSummaryInput, AuthoredSummaryOutput, CompiledProcedureSummary, Completeness, Parameter,
@@ -41,6 +41,8 @@ pub enum SummaryEndpointProjectionRefusal {
     AliasUnresolvableTarget,
     AliasCycle,
     AliasArityMismatch,
+    #[serde(rename = "model_type_id_conflict")]
+    ModelTypeIdConflict,
 }
 
 /// A refused transfer keeps the identities of its author, record and endpoint.
@@ -149,15 +151,20 @@ impl SummaryEndpointAdmission {
                             ))
                         } else if let Some(bound) = &bound {
                             let base = match side {
-                                SummaryEndpointProjectionSide::Input => {
-                                    input_type(overlay, active, bound, &transfer.input)
-                                }
+                                SummaryEndpointProjectionSide::Input => input_type(
+                                    overlay,
+                                    active,
+                                    bound,
+                                    &transfer.input,
+                                    cancellation,
+                                ),
                                 SummaryEndpointProjectionSide::Output => output_type(
                                     overlay,
                                     active,
                                     bound,
                                     &transfer.output,
                                     record.normal_result_count,
+                                    cancellation,
                                 ),
                             };
                             match base {
@@ -301,12 +308,24 @@ fn receiver_type(
     overlay: &SemanticModelOverlay,
     active: &ResolvedActiveSemanticModels,
     member: &SemanticModelSymbol,
+    cancellation: &CancellationToken,
 ) -> Option<TypeRef> {
-    let candidates = overlay.symbols_with_id_for(member.owner_id.as_deref()?, &member.language);
+    let reference = crate::analyzer::semantic_model::overlay::ModelSymbolRef {
+        symbol_id: member.owner_id.clone()?,
+        provider: ModelProvider::from(&member.provenance),
+    };
+    let selection = active.model_provider_selection();
+    let crate::analyzer::semantic_model::overlay::ModelRefMapping::Mapped(reference) = overlay
+        .model_canonical_ref(&reference, &selection, cancellation)
+        .ok()?
+    else {
+        return None;
+    };
+    let candidates = overlay.symbols_with_id_for(&reference.symbol_id, &member.language);
     let mut owners = candidates
         .records
         .iter()
-        .filter(|owner| owner.provenance.pack_digest == member.provenance.pack_digest);
+        .filter(|owner| ModelProvider::from(&owner.provenance) == reference.provider);
     let owner = owners.next()?;
     if owners.next().is_some() {
         return None;
@@ -328,9 +347,12 @@ fn input_type(
     active: &ResolvedActiveSemanticModels,
     member: &SemanticModelSymbol,
     input: &AuthoredSummaryInput,
+    cancellation: &CancellationToken,
 ) -> Option<TypeRef> {
     match input {
-        AuthoredSummaryInput::Receiver { .. } => receiver_type(overlay, active, member),
+        AuthoredSummaryInput::Receiver { .. } => {
+            receiver_type(overlay, active, member, cancellation)
+        }
         AuthoredSummaryInput::Parameter { ordinal, .. } => member
             .structured_signature
             .as_ref()?
@@ -346,6 +368,7 @@ fn output_type(
     member: &SemanticModelSymbol,
     output: &AuthoredSummaryOutput,
     count: Option<u32>,
+    cancellation: &CancellationToken,
 ) -> Option<TypeRef> {
     match output {
         AuthoredSummaryOutput::NormalReturn { .. } => {
@@ -361,7 +384,9 @@ fn output_type(
                 None
             }
         }
-        AuthoredSummaryOutput::Receiver { .. } => receiver_type(overlay, active, member),
+        AuthoredSummaryOutput::Receiver { .. } => {
+            receiver_type(overlay, active, member, cancellation)
+        }
         _ => None,
     }
 }
@@ -653,6 +678,26 @@ fn check_path(
                     let owner =
                         match overlay.model_type_owner(language, ty, &providers, cancellation)? {
                             ModelTypeOwnerAnswer::Unique { declaration, .. } => Some(declaration),
+                            ModelTypeOwnerAnswer::Ambiguous(owners) => {
+                                if let TypeRef::Named { name, .. } = ty
+                                    && let Some(detail) = model_type_id_conflict(
+                                        overlay,
+                                        language,
+                                        name,
+                                        &providers,
+                                        &owners,
+                                        cancellation,
+                                    )?
+                                {
+                                    return Ok(Some(SummaryEndpointProjectionFailure {
+                                        reason:
+                                            SummaryEndpointProjectionRefusal::ModelTypeIdConflict,
+                                        step: Some(index as u32),
+                                        detail,
+                                    }));
+                                }
+                                None
+                            }
                             _ => None,
                         };
                     if owner.is_none() && normalization.expanded_alias() {
@@ -692,6 +737,20 @@ fn check_path(
                                     })
                                     .collect(),
                             );
+                            // Only member-based steps read the joined inventory, so
+                            // an open member read cannot block other projections.
+                            let read_joined_members = || {
+                                let reference = owner.composed_identity().representative;
+                                Ok::<_, SemanticModelOverlayBuildError>(match overlay.model_member_declarations(&reference, &selection, cancellation)? {
+                                    Some(crate::analyzer::semantic_model::overlay::ModelOwnerAnswer::Declared(declarations))
+                                        // A joined inventory that cannot rule out an
+                                        // unlisted contributor member cannot prove a
+                                        // unique field or variant; fail closed.
+                                        if declarations.members_state == crate::analyzer::semantic_model::overlay::ModelMembersState::Exact
+                                            && declarations.joined_member_inventory_complete() => Some(declarations.members),
+                                    _ => None,
+                                })
+                            };
                             let value = match step {
                                 PatternProjectionStep::Element => {
                                     // A generic parameter's position is not element authority.
@@ -856,18 +915,39 @@ fn check_path(
                                 PatternProjectionStep::Variant {
                                     declaration: variant_id,
                                 } if declaration.type_kind == TypeKind::Enum => {
-                                    let variants =
-                                        overlay.symbols_with_id_for(variant_id, language);
-                                    let mut selected =
-                                        variants.records.into_iter().filter(|variant| {
-                                            variant.provenance.pack_digest
-                                                == owner.provenance.pack_digest
-                                        });
+                                    let variants = if owner.is_authored_joined_owner() {
+                                        let joined_members = read_joined_members()?;
+                                        joined_members
+                                            .as_ref()
+                                            .map(|members| {
+                                                members
+                                                    .iter()
+                                                    .map(|member| {
+                                                        Arc::new(member.declaration.clone())
+                                                    })
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default()
+                                    } else {
+                                        overlay
+                                            .symbols_with_id_for(variant_id, language)
+                                            .records
+                                            .into_iter()
+                                            .filter(|variant| {
+                                                variant.provenance.pack_digest
+                                                    == owner.provenance.pack_digest
+                                            })
+                                            .collect::<Vec<_>>()
+                                    };
+                                    let mut selected = variants.into_iter().filter(|variant| {
+                                        variant.id.as_str() == variant_id.as_ref()
+                                    });
                                     let variant =
                                         selected.next().filter(|_| selected.next().is_none());
                                     variant
                                         .filter(|variant| {
-                                            variant.kind == SemanticModelSymbolKind::Constant
+                                            !variant.composed_identity().ambiguous
+                                                && variant.kind == SemanticModelSymbolKind::Constant
                                                 && variant.owner_id.as_deref()
                                                     == Some(owner.id.as_str())
                                         })
@@ -892,30 +972,44 @@ fn check_path(
                                 PatternProjectionStep::Named(name)
                                     if !name.bytes().all(|byte| byte.is_ascii_digit()) =>
                                 {
-                                    overlay
-                                        .members_named_for_provider(
-                                            &owner.id,
-                                            name,
-                                            language,
-                                            &owner.provenance.pack_digest,
-                                        )
-                                        .unique()
-                                        .and_then(|field| {
-                                            if field.kind != SemanticModelSymbolKind::Field {
-                                                return None;
-                                            }
-                                            field
-                                                .value_type
-                                                .clone()
-                                                .or_else(|| {
-                                                    field
-                                                        .structured_signature
-                                                        .as_ref()?
-                                                        .returns
-                                                        .clone()
-                                                })
-                                                .map(ProjectionValue::Type)
-                                        })
+                                    let field = if owner.is_authored_joined_owner() {
+                                        let joined_members = read_joined_members()?;
+                                        let mut matching = joined_members
+                                            .as_ref()
+                                            .into_iter()
+                                            .flatten()
+                                            .filter(|member| {
+                                                member.declaration.name.as_str() == name.as_ref()
+                                            });
+                                        matching
+                                            .next()
+                                            .filter(|_| matching.next().is_none())
+                                            .filter(|member| {
+                                                !member.declaration.composed_identity().ambiguous
+                                            })
+                                            .map(|member| Arc::new(member.declaration.clone()))
+                                    } else {
+                                        overlay
+                                            .members_named_for_provider(
+                                                &owner.id,
+                                                name,
+                                                language,
+                                                &owner.provenance.pack_digest,
+                                            )
+                                            .unique()
+                                    };
+                                    field.and_then(|field| {
+                                        if field.kind != SemanticModelSymbolKind::Field {
+                                            return None;
+                                        }
+                                        field
+                                            .value_type
+                                            .clone()
+                                            .or_else(|| {
+                                                field.structured_signature.as_ref()?.returns.clone()
+                                            })
+                                            .map(ProjectionValue::Type)
+                                    })
                                 }
                                 _ => None,
                             };

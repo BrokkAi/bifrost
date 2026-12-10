@@ -33,12 +33,16 @@ mod rust_departing_root_tests {
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("build the Rust corpus workspace");
         eprintln!("MEASURE rust build {:?}", started.elapsed());
-        let conn = workspace.store().unwrap().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         for table in [
-            "rust_crate_topologies",
-            "rust_crate_versions",
-            "rust_crate_exports",
-            "rust_crate_imports",
+            "rust_resolution_unit_summary_contexts",
+            "resolution_unit_summary_versions",
+            "rust_resolution_unit_summary_exports_surface",
+            "rust_resolution_unit_summary_import_routes",
         ] {
             let count: i64 = conn
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {

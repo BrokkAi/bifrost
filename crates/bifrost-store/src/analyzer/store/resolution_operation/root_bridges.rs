@@ -25,92 +25,33 @@ pub(super) trait RootBridgeRules {
         pair: &RootBridgePair<'_, Self::Extra>,
         admission: Self::Admission,
     ) -> SelectedRootBridgeDescriptor;
-
-    /// Decide over all descriptors for one source lookup name. The positions
-    /// refer to the ordered assembly; retaining them preserves candidate order.
-    fn admit_set(
-        &self,
-        _name: &str,
-        _descriptors: &[SelectedRootBridgeDescriptor],
-        _positions: &mut Vec<usize>,
-    ) -> ResolutionCompletion {
-        ResolutionCompletion::Complete
-    }
-
-    /// Route-owned evidence must not accidentally become context-wide evidence.
-    fn fold_completion(
-        &self,
-        completion: &mut ResolutionCompletion,
-        descriptor: &SelectedRootBridgeDescriptor,
-    );
 }
 
-pub(super) struct RootBridgeAssembly {
-    pub descriptors: Vec<SelectedRootBridgeDescriptor>,
-    pub completion: ResolutionCompletion,
-}
-
-/// Consume the language's candidate order without reading inventories again.
-/// All temporary grouping and descriptors die with this request.
+/// Admit pairs lazily: admission may affect whether the next pair is offered.
+/// Completion evidence remains on each route; cancellation discards all output.
 pub(super) fn assemble_root_bridges<'a, Rules: RootBridgeRules>(
     operation: &ReadySelectedResolution<'_, '_>,
     pairs: impl Iterator<Item = RootBridgePair<'a, Rules::Extra>>,
     rules: &Rules,
     cancellation: &CancellationToken,
-) -> Result<RootBridgeAssembly> {
+) -> Result<Option<Vec<SelectedRootBridgeDescriptor>>> {
     let mut descriptors = Vec::new();
     for pair in pairs {
         if cancellation.is_cancelled() {
-            break;
+            return Ok(None);
         }
         let admission = rules.admit(operation, &pair, cancellation)?;
         if cancellation.is_cancelled() {
-            break;
+            return Ok(None);
         }
         if let Some(admission) = admission {
             descriptors.push(rules.descriptor(&pair, admission));
         }
     }
-    let mut names: HashMap<&str, Vec<usize>> = HashMap::default();
-    for (position, descriptor) in descriptors.iter().enumerate() {
-        if cancellation.is_cancelled() {
-            break;
-        }
-        names
-            .entry(descriptor.source_demand().spelling())
-            .or_default()
-            .push(position);
-    }
-    let mut admitted = vec![false; descriptors.len()];
-    let mut completion = ResolutionCompletion::Complete;
-    for (name, mut positions) in names {
-        if cancellation.is_cancelled() {
-            break;
-        }
-        completion = completion.combine(&rules.admit_set(name, &descriptors, &mut positions));
-        for position in positions {
-            assert_eq!(descriptors[position].source_demand().spelling(), name);
-            admitted[position] = true;
-        }
-    }
     if cancellation.is_cancelled() {
-        return Ok(RootBridgeAssembly {
-            descriptors: Vec::new(),
-            completion: ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
-        });
+        return Ok(None);
     }
-    let descriptors = descriptors
-        .into_iter()
-        .zip(admitted)
-        .filter_map(|(descriptor, admitted)| admitted.then_some(descriptor))
-        .collect::<Vec<_>>();
-    for descriptor in &descriptors {
-        rules.fold_completion(&mut completion, descriptor);
-    }
-    Ok(RootBridgeAssembly {
-        descriptors,
-        completion,
-    })
+    Ok(Some(descriptors))
 }
 
 /// A pairing phase preserves unavailable and cancelled as distinct outcomes.
@@ -122,7 +63,7 @@ pub(super) enum RootBridgeStep<T> {
 
 /// A language's inventory read and lazy filter/stop for one pairing unit.
 /// The inventory may be memoized and may carry read evidence. Selection must
-/// retain its encounter order and keep any state-dependent stops lazy.
+/// keep state-dependent selection and stops lazy.
 pub(super) trait RootTargetRules {
     type Exports;
     type Bridges: RootBridgeRules;
@@ -150,9 +91,9 @@ pub(super) trait RootTargetRules {
 }
 
 /// Read and pair exactly one target, then append its descriptors in order.
-/// Each call preserves one assembler invocation and its admission-set boundary;
-/// targets or members must not be grouped. Unavailable rules/reads and cancelled
-/// assembly propagate distinctly; the caller keeps its existing interpretation.
+/// Each call assembles one target, preserving its state-dependent stops.
+/// Unavailable rules/reads and cancelled assembly propagate distinctly; the
+/// caller keeps its existing interpretation.
 /// Inventory and assembly state live only for this query. The reader and lazy
 /// selection hooks preserve read evidence and filter/first-witness semantics.
 /// Return the admission rules so a caller can recover metadata accumulated by
@@ -182,13 +123,10 @@ pub(super) fn append_root_target<R: RootTargetRules>(
     if rules.unavailable(&bridge_rules) {
         return Ok(RootBridgeStep::Unavailable);
     }
-    if assembly
-        .completion
-        .contains_reason(ResolutionIncompleteReason::Cancelled)
-    {
+    let Some(assembly) = assembly else {
         return Ok(RootBridgeStep::Cancelled);
-    }
-    descriptors.extend(assembly.descriptors);
+    };
+    descriptors.extend(assembly);
     Ok(RootBridgeStep::Ready(bridge_rules))
 }
 
@@ -223,7 +161,7 @@ pub(super) trait RootImportRules {
 }
 
 /// Preserve inventory import order, preparation-before-targets, target-hook
-/// order, and each target's export order/cardinality. Poll cancellation at
+/// order, and each target's state-dependent selection. Poll cancellation at
 /// each target; preparation polls it per import at its existing read boundary.
 /// A false precheck means no import inventory read.
 /// Unavailable/cancelled preparation, inventory or pairing propagates unchanged;

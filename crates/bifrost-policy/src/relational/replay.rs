@@ -68,10 +68,12 @@ pub(crate) fn replay_candidate_ir(
         limits: plan.limits,
         comparisons: 0,
         limit_exceeded: false,
+        relation_wide_limit_exceeded: false,
         memory_budget_refused: false,
         work: RelationalEvaluationWork::default(),
         cancellation,
         file_inputs: None,
+        owner_proof: None,
     };
     state.check_cancelled()?;
     let mut observations = Vec::new();
@@ -111,9 +113,20 @@ pub(crate) fn replay_candidate_ir(
 
     let mut verdicts = Vec::new();
     for relation in &plan.relations {
-        let IrRelationOp::Group { by, aggregates, .. } = &relation.op else {
+        let IrRelationOp::Group {
+            input,
+            by,
+            aggregates,
+        } = &relation.op
+        else {
             continue;
         };
+        let group_schema = &plan.relation(*input).expect("validated group input").schema;
+        let site_group = by.iter().any(|column| {
+            group_schema
+                .field(column)
+                .is_some_and(|field| field.scalar_type == CodeQueryRowScalarType::SiteValue)
+        });
         let key_indices = by
             .iter()
             .map(|column| {
@@ -136,6 +149,22 @@ pub(crate) fn replay_candidate_ir(
         keys.dedup();
         for key in keys {
             state.check_cancelled()?;
+            if by.iter().zip(&key).any(|(column, (value, _))| {
+                value.is_none()
+                    && group_schema
+                        .field(column)
+                        .is_some_and(|field| field.scalar_type == CodeQueryRowScalarType::SiteValue)
+            }) {
+                verdicts.push(ExplanationOutcome::Unknown);
+                observations.push(ReplayObservation {
+                    label: format!("group:{}", relation.name),
+                    outcome: ExplanationOutcome::Unknown,
+                    actual: "group key has no written site".into(),
+                    reasons: vec![PolicyIncompleteReason::CapabilityIncomplete],
+                    representative: None,
+                });
+                continue;
+            }
             let candidate_witnessed = candidate.tuples.iter().any(|tuple| {
                 tuple.witness_sound
                     && key_indices.iter().zip(&key).all(|(&index, value)| {
@@ -154,10 +183,33 @@ pub(crate) fn replay_candidate_ir(
             let IrRelationOp::Source { binding, .. } = &first.op else {
                 unreachable!("a lowered row plan starts with its source")
             };
-            let peers = load(binding, &constraints)?;
+            let unfiltered = Vec::new();
+            let peers = load(
+                binding,
+                if site_group {
+                    &unfiltered
+                } else {
+                    &constraints
+                },
+            )?;
             let peers = materialize(plan, first.id, &peers, &mut state)?;
             let mut peers = replay_chain(plan, peers, load, &mut state, &mut Vec::new())?;
+            let site_indices = by
+                .iter()
+                .filter(|column| {
+                    group_schema
+                        .field(column)
+                        .is_some_and(|field| field.scalar_type == CodeQueryRowScalarType::SiteValue)
+                })
+                .filter_map(|column| peers.index_of(column))
+                .collect::<Vec<_>>();
             peers.tuples.retain(|tuple| {
+                if site_indices
+                    .iter()
+                    .any(|&index| tuple.values[index].is_none())
+                {
+                    return true;
+                }
                 key_indices
                     .iter()
                     .zip(&key)
@@ -167,10 +219,13 @@ pub(crate) fn replay_candidate_ir(
                     })
             });
             let grouped = evaluate_group(
+                plan,
                 &peers,
+                relation.id,
                 by,
                 aggregates,
                 &binding_declaration_order(plan),
+                &HashMap::new(),
                 &mut state,
             )?;
             for assertion in plan
@@ -214,6 +269,9 @@ pub(crate) fn replay_candidate_ir(
                 } else {
                     ExplanationOutcome::Unknown
                 };
+                if state.memory_budget_refused {
+                    reasons.push(PolicyIncompleteReason::ExecutionMemoryBudget);
+                }
                 reasons.sort();
                 reasons.dedup();
                 verdicts.push(outcome);
@@ -293,10 +351,15 @@ fn replay_chain(
                 coverage: RelationCoverage::exhaustive(),
             };
             let right_relation = materialize(plan, *right, &empty, state)?;
-            left = evaluate_join(&left, &right_relation, *kind, on, state)?;
+            left = evaluate_join(plan, &left, &right_relation, relation.id, *kind, on, state)?;
             continue;
         }
         let right_schema = &plan.relations[right.index()].schema;
+        let site_key = on.iter().any(|key| {
+            right_schema
+                .field(&key.right)
+                .is_some_and(|field| field.scalar_type == CodeQueryRowScalarType::SiteValue)
+        });
         let mut buckets: Vec<(ScopedReplayConstraints, Vec<EvalTuple>)> = Vec::new();
         let mut indexes = HashMap::new();
         for tuple in &left.tuples {
@@ -331,12 +394,16 @@ fn replay_chain(
                 .collect();
             let input = if state.comparisons >= state.limits.max_join_comparisons {
                 state.limit_exceeded = true;
+                state.relation_wide_limit_exceeded = true;
                 ReplayInput {
                     rows: Vec::new(),
                     coverage: RelationCoverage::row_budget(),
                 }
             } else {
-                load(binding, &constraints)?
+                // A key-constrained read can hide unwritten sites, which must
+                // still block absence for a site-value comparison.
+                let unfiltered = Vec::new();
+                load(binding, if site_key { &unfiltered } else { &constraints })?
             };
             let right_relation = materialize(plan, *right, &input, state)?;
             let scoped_left = EvalRelation {
@@ -346,12 +413,20 @@ fn replay_chain(
                 coverage: left.coverage.clone(),
                 witness_reasons: left.witness_reasons.clone(),
                 witness_partition: left.witness_partition.clone(),
-                unknown_inputs: left.unknown_inputs.clone(),
+                unknown_inputs: left.unknown_inputs,
                 file_partitioned: None,
                 _memory_reservation: MemoryReservation::empty(),
                 aggregate_contributors: None,
             };
-            let mut joined = evaluate_join(&scoped_left, &right_relation, *kind, on, state)?;
+            let mut joined = evaluate_join(
+                plan,
+                &scoped_left,
+                &right_relation,
+                relation.id,
+                *kind,
+                on,
+                state,
+            )?;
             let matching = right_relation.tuples.iter().find(|tuple| {
                 on.iter()
                     .zip(&scoped_constraints)
@@ -362,20 +437,36 @@ fn replay_chain(
                             .expect("validated join key");
                         let same_file =
                             scoped_left.scoped[left_index] && right_relation.scoped[right_index];
+                        if right_schema.field(column).is_some_and(|field| {
+                            field.scalar_type == CodeQueryRowScalarType::SiteValue
+                        }) && (expected.0.is_none() || tuple.values[right_index].is_none())
+                        {
+                            return false;
+                        }
                         scoped_value(tuple, right_index, same_file) == *expected
                     })
             });
             let outcome = if matching.is_some_and(|tuple| tuple.witness_sound) {
                 ExplanationOutcome::Satisfied
-            } else if right_relation.coverage.is_exhaustive() && !state.limit_exceeded {
+            } else if right_relation.coverage.is_exhaustive()
+                && joined.unknown_inputs.is_empty()
+                && !state.limit_exceeded
+                && !state.memory_budget_refused
+            {
                 ExplanationOutcome::Failed
             } else {
                 ExplanationOutcome::Unknown
             };
             let mut reasons = right_relation.coverage.incomplete_reasons();
+            if !joined.unknown_inputs.is_empty() {
+                reasons.push(PolicyIncompleteReason::CapabilityIncomplete);
+            }
             reasons.extend(right_relation.witness_reasons.iter().copied());
             if state.limit_exceeded {
                 reasons.push(PolicyIncompleteReason::PipelineRowBudget);
+            }
+            if state.memory_budget_refused {
+                reasons.push(PolicyIncompleteReason::ExecutionMemoryBudget);
             }
             reasons.sort();
             reasons.dedup();
@@ -430,4 +521,65 @@ fn replay_chain(
         left = combined.expect("nonempty left input has at least one key bucket");
     }
     Ok(left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::definition::AssertCardinality;
+    use crate::relational::tests::{argument, join_plan};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16266: replay join lost the reason for a memory refusal"
+    )]
+    fn replay_join_memory_refusal_reports_unknown_reason() {
+        let plan = join_plan(IrJoinKind::Inner, AssertCardinality::AtMost(0));
+        let mut state = EvalState {
+            memory_budget: ExecutionMemoryBudget::unlimited(),
+            limits: plan.limits,
+            comparisons: 0,
+            limit_exceeded: false,
+            relation_wide_limit_exceeded: false,
+            memory_budget_refused: false,
+            work: RelationalEvaluationWork::default(),
+            cancellation: None,
+            file_inputs: None,
+            owner_proof: None,
+        };
+        let seed = ReplayInput {
+            rows: vec![argument("left", "candidate", 0, None, false)],
+            coverage: RelationCoverage::exhaustive(),
+        };
+        let left = materialize(&plan, IrRelationId(0), &seed, &mut state).unwrap();
+        assert_eq!(left.tuples.len(), 1);
+        state.memory_budget = ExecutionMemoryBudget::new(1, None);
+        assert!(state.memory_budget.try_reserve(2).is_err());
+        state.truncate_relation_for_memory(RelationCoverage::exhaustive(), &mut None);
+        state.memory_budget = ExecutionMemoryBudget::unlimited();
+        let mut observations = Vec::new();
+        let result = replay_chain(
+            &plan,
+            left,
+            &mut |_, _| {
+                Ok(ReplayInput {
+                    rows: Vec::new(),
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            &mut state,
+            &mut observations,
+        )
+        .unwrap();
+        assert!(result.tuples.is_empty());
+        let join = observations
+            .iter()
+            .find(|observation| observation.label.ends_with("_join"))
+            .expect("join was replayed");
+        assert_eq!(join.outcome, ExplanationOutcome::Unknown);
+        assert_eq!(
+            join.reasons,
+            vec![PolicyIncompleteReason::ExecutionMemoryBudget]
+        );
+    }
 }

@@ -18,6 +18,23 @@ use std::any::Any;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+/// Attribution carried unchanged through policy worker and request boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyPanic {
+    pub policy_id: String,
+    pub message: String,
+}
+
+impl fmt::Display for PolicyPanic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "policy `{}` panicked: {}",
+            self.policy_id, self.message
+        )
+    }
+}
+
 /// A panic observed at a boundary, with the panic's own message preserved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportedPanic {
@@ -48,10 +65,12 @@ impl std::error::Error for ReportedPanic {}
 /// The message a panic payload carries.
 ///
 /// `panic!` produces a `&'static str` payload for a literal and a `String` for
-/// a formatted message; anything else came from `panic_any` and has no message
-/// to show.
+/// a formatted message. [`PolicyPanic`] adds attribution at the evaluator
+/// boundary; other typed payloads have no message to show.
 pub fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
+    if let Some(policy) = payload.downcast_ref::<PolicyPanic>() {
+        policy.to_string()
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {
         message.clone()

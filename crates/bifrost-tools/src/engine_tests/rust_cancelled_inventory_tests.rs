@@ -1,8 +1,8 @@
 // Synthetic cancellation regression for #14219/#14309; no product pack.
 mod cancelled_inventory {
     use super::*;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::PUBLISHED_OPEN_INVENTORY;
     use brokk_bifrost_core::cancellation::CancellationToken;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::PUBLISHED_OPEN_INVENTORY;
 
     const TOP: &str = "use mid::emit; emit! { pub fn known() {} } pub use mid::*; fn caller() { crate::missing(); }";
     const MACRO: &str = "#[macro_export] macro_rules! emit { ($($item:item)*) => { $($item)* }; }";
@@ -26,7 +26,7 @@ mod cancelled_inventory {
 
     fn inventories(conn: &rusqlite::Connection, label: &str) -> usize {
         select(conn);
-        let owners = conn.prepare("SELECT DISTINCT unit.topology_id,owner.module_path,b.namespace FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_binding_owners owner USING(summary_id) JOIN rust_resolution_unit_summary_binding_blockers b USING(summary_id,owner_handle) WHERE owner.kind='module'").unwrap()
+        let owners = conn.prepare("SELECT DISTINCT unit.summary_id,owner.module_path,b.namespace FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_binding_owners owner USING(summary_id) JOIN rust_resolution_unit_summary_binding_blockers b USING(summary_id,owner_handle) WHERE owner.kind='module'").unwrap()
             .query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         let mut queried = 0;
@@ -65,14 +65,16 @@ mod cancelled_inventory {
     )]
     fn rust_local_glob_cancelled_reconciliation_preserves_independent_and_stale_macro_obligations()
     {
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RustUnitSummaries;
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_store::analyzer::store::rust_unit_summaries::RustUnitSummaries;
+        use brokk_bifrost_store::analyzer::store::{
             RustListingInput, WorkspaceConfigurationInput, WorkspaceFileRow,
             rust_source_listing_derivation_identity,
         };
         let fixture = walk_fixture("pub use kernel::*;", TOP, &format!("{MACRO} unknown!();"));
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let snapshots = workspace
             .analyzer()
             .selected_workspace_snapshots_for_reads()
@@ -107,14 +109,23 @@ mod cancelled_inventory {
         let _updated = workspace.update(&BTreeSet::from([kernel, top]));
         let after = capture();
         assert_ne!(before, after);
-        let configuration = ["Cargo.toml", "mid/Cargo.toml", "kernel/Cargo.toml"].map(|path| {
+        let mut configuration = ["Cargo.toml", "mid/Cargo.toml", "kernel/Cargo.toml"].map(|path| {
             WorkspaceConfigurationInput::new(
                 path.into(),
                 std::fs::read(fixture.root().join(path))
                     .unwrap()
                     .into_boxed_slice(),
             )
-        });
+        }).to_vec();
+        // Capture the same real Cargo configuration authority used by the
+        // certified workspace analyzer, not just the manifest source bytes.
+        use brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport;
+        let project = fixture.certified_project_dyn();
+        brokk_bifrost_rust_analysis::analyzer::rust::RustSupport
+            .acquire_configuration_inputs(project.as_ref(), &mut configuration)
+            .unwrap();
+        assert!(WorkspaceConfigurationInput::rust_cargo_acquisition(&configuration)
+            .is_some_and(|view| view.complete));
         // Reuse authentic parsed blobs, publishing revisions through the ordinary
         // input API. No topology, summary, blocker or gap row is edited here.
         let publish = |files: &[WorkspaceFileRow]| {
@@ -163,12 +174,12 @@ mod cancelled_inventory {
                     "checks={checks}: tripped cancellation must set report.cancelled: {report:?}"
                 );
             }
-            let (stale, edited) = {
+            let (stale, edited, unanchored) = {
                 let conn = store.conn.lock().unwrap();
                 select(&conn);
-                let topology: i64 = conn.query_row("SELECT unit.topology_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name='top' AND context.target_kind='lib'",[],|r|r.get(0)).unwrap();
+                let summary_id: i64 = conn.query_row("SELECT unit.summary_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name='top' AND context.target_kind='lib'",[],|r|r.get(0)).unwrap();
                 let args =
-                    rusqlite::params![topology, "crate", "value", "missing", topology, "crate"];
+                    rusqlite::params![summary_id, "crate", "value", "missing", summary_id, "crate"];
                 let rows = conn
                     .prepare(PUBLISHED_OPEN_INVENTORY)
                     .unwrap()
@@ -184,11 +195,6 @@ mod cancelled_inventory {
                     .unwrap();
                 if rows.iter().any(|row| row.1.is_some()) {
                     use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::local_glob_stale_causes_for_test;
-                    let summary_id = conn.query_row(
-                        "SELECT summary_id FROM temp.selected_rust_unit_summaries WHERE topology_id=?1",
-                        [topology],
-                        |row| row.get(0),
-                    ).unwrap();
                     let causes = local_glob_stale_causes_for_test(
                         &conn, summary_id, "crate", "value", "missing",
                     )
@@ -205,6 +211,13 @@ mod cancelled_inventory {
                     rows.iter().any(|r| r.1.is_some()),
                     rows.iter()
                         .any(|r| r.0.as_ref().is_some_and(|s| s.contains("EditedMacroHost"))),
+                    rows.iter().filter_map(|r| r.2.as_ref()).any(|cause| {
+                        let cause: serde_json::Value = serde_json::from_str(cause).unwrap();
+                        let evidence = &cause["evidence"][0];
+                        evidence["reason"] == "UnsupportedMacroGeneratedModule"
+                            && evidence["name"] == ""
+                            && evidence.get("invocation_occurrence").is_none()
+                    }),
                 )
             };
             if stale {
@@ -221,14 +234,17 @@ mod cancelled_inventory {
                     &TOP.replace("known", "newly_generated"),
                 );
                 eprintln!("M5_INTERRUPTED_PRODUCT checks={checks}: {answer:#?}");
-                let answer =
-                    answer.expect("the interrupted head must return a typed Incomplete answer");
-                assert!(answer.edited_host, "{answer:#?}");
-                assert!(answer.unanchored_stale_macro, "{answer:#?}");
+                // The edit changes the selected surface. A native caller
+                // profile cannot use its old placement until reconciliation.
+                assert!(
+                    answer.expect("interrupted reads must not error").is_none(),
+                    "a caller cannot use coordinates from an unverified summary attachment"
+                );
                 assert!(
                     edited,
                     "stale inventory must preserve independent EditedMacroHost"
                 );
+                assert!(unanchored, "stale macro obligation must stay unanchored");
             }
             store.reconcile_rust_crates(&changed).unwrap();
             inventories(&store.conn.lock().unwrap(), "retry completed");
@@ -251,7 +267,8 @@ mod cancelled_inventory {
         // snapshot before any constructor can run recovery on that store.
         let retry_outputs = outputs(&workspace);
         let source = TOP.replace("known", "newly_generated");
-        let retry_answer = native_head_answer(store, &retried_snapshot.unwrap(), &fixture, &source)
+        let retry_answer = native_head_answer(store, retried_snapshot.as_ref().unwrap(), &fixture, &source)
+            .unwrap()
             .expect("explicit retry must produce a typed Incomplete answer without another build");
         let fresh = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
         assert_eq!(
@@ -264,9 +281,25 @@ mod cancelled_inventory {
             .selected_workspace_snapshots_for_reads()
             .unwrap()["rust"]
             .clone();
-        let fresh_answer =
-            native_head_answer(fresh.store().unwrap(), &fresh_snapshot, &fixture, &source)
-                .expect("fresh analysis must produce a typed Incomplete answer");
+        let assert_complete_receipts = |store: &ConcreteAnalyzerStore, snapshot: &brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId| {
+            let conn = store.conn.lock().unwrap();
+            let receipts = conn.prepare("SELECT roster,discovery_complete FROM rust_unit_manifest_binding_receipts WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3 AND derivation_identity=?4 ORDER BY roster").unwrap()
+                .query_map(rusqlite::params![snapshot.workspace_id.as_str(), snapshot.generation.0, snapshot.revision, brokk_bifrost_store::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity()], |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?))).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert_eq!(receipts, [("cargo".to_owned(), true), ("detached".to_owned(), true)], "both roster receipts must certify the same configuration authority");
+        };
+        assert_complete_receipts(store, retried_snapshot.as_ref().unwrap());
+        assert_complete_receipts(brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(fresh.store().unwrap().as_ref()), &fresh_snapshot);
+        let fresh_answer = native_head_answer(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref(),
+            ),
+            &fresh_snapshot,
+            &fixture,
+            &source,
+        )
+        .unwrap()
+        .expect("fresh analysis must produce a typed Incomplete answer");
         assert_eq!(
             retry_answer, fresh_answer,
             "retry and fresh typed blockers and invocation anchors converge without rebuilding the retried store"
@@ -291,22 +324,23 @@ mod cancelled_inventory {
     }
 
     fn native_head_answer(
-        store: &AnalyzerStore,
-        snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+        store: &ConcreteAnalyzerStore,
+        snapshot: &brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId,
         fixture: &crate::inline_project::BuiltInlineTestProject,
         source: &str,
-    ) -> std::result::Result<InventoryPointAnswer, String> {
+    ) -> std::result::Result<Option<InventoryPointAnswer>, String> {
         use brokk_bifrost_analysis::analyzer::resolution::{
             ResolutionCompletion, batch::ResolutionBatchMetrics,
             local_identity::SelectedSemanticLocator,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustCrateRows;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-            SelectedResolutionContextMetrics, SelectedResolutionLocated,
-            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
-            SelectedResolutionOperationOutcome, SelectedRustCallerReferenceOutcome,
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_rows::RustCrateRows;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
+            ReferenceInventoryCompleteness, SelectedResolutionContextMetrics,
+            SelectedResolutionLocated, SelectedResolutionOperationInput,
+            SelectedResolutionOperationOpenOutcome, SelectedResolutionOperationOutcome,
+            SelectedRustCallerReferenceOutcome,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
         let project = fixture.certified_project_dyn();
         let snapshots = std::iter::once(("rust".to_owned(), snapshot.clone())).collect();
         let languages = [SelectedResolutionLanguage::new(
@@ -353,7 +387,7 @@ mod cancelled_inventory {
                     answers,
                 )),
             )) => {
-                use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::public_reason_details;
+                use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::public_reason_details;
                 assert_eq!(answers.len(), 1, "fixture has one caller profile");
                 let answer = answers.into_iter().next().unwrap();
                 let (
@@ -396,8 +430,9 @@ mod cancelled_inventory {
                         .into_iter()
                         .map(|detail| ("inventory", detail)),
                 ) {
-                    let mut detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
-                    detail.sort_all_objects();
+                    let detail = brokk_bifrost_core::sorted_json::key_sorted_json(
+                        serde_json::from_str(&detail).unwrap(),
+                    );
                     normalized.evidence.push(format!("{kind}: {detail}"));
                 }
                 normalized.reasons.sort();
@@ -405,9 +440,19 @@ mod cancelled_inventory {
                 normalized.invocations.sort();
                 normalized.definitions.sort();
                 eprintln!("M5_NATIVE_NORMALIZED {normalized:#?}");
-                Ok(normalized)
+                Ok(Some(normalized))
             }
-            Ok(_) => Err("non-native or missing reference".into()),
+            Ok(
+                SelectedRustCallerReferenceOutcome::UnsupportedCallerProfile
+                | SelectedRustCallerReferenceOutcome::Operation(
+                    SelectedResolutionOperationOutcome::Unavailable(_)
+                    | SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Missing(
+                        ReferenceInventoryCompleteness::Unavailable
+                        | ReferenceInventoryCompleteness::Incomplete(_, _),
+                    )),
+                ),
+            ) => Ok(None),
+            Ok(_) => Err("unexpected reference outcome".into()),
         }
     }
 
@@ -416,11 +461,11 @@ mod cancelled_inventory {
         "#14219: a cancelled first Rust pass left an uncertified empty selection read as complete"
     )]
     fn retry_after_cancelled_first_rust_pass_discovers_and_summarizes_crate() {
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RustUnitSummaries;
-        use brokk_bifrost_analysis::analyzer::store::unit_summaries::{
+        use brokk_bifrost_store::analyzer::store::rust_unit_summaries::RustUnitSummaries;
+        use brokk_bifrost_store::analyzer::store::unit_summaries::{
             UnitSummaryDiscovery, UnitSummaryLanguage,
         };
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_store::analyzer::store::{
             RustListingInput, WorkspaceConfigurationInput, WorkspaceFileRow, WorkspaceId,
             rust_source_listing_derivation_identity,
         };
@@ -432,7 +477,9 @@ mod cancelled_inventory {
             .file("src/lib.rs", SOURCE)
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let generation = workspace
             .analyzer()
             .selected_workspace_snapshots_for_reads()
@@ -478,8 +525,8 @@ mod cancelled_inventory {
                     "SELECT
                        (SELECT count(*) FROM rust_feature_discoveries
                         WHERE workspace_id=?1 AND generation=?2 AND publication_revision=?3),
-                       (SELECT count(*) FROM rust_crate_versions JOIN rust_crate_topologies USING(topology_id)
-                        WHERE workspace_id=?1 AND generation=?2 AND valid_from=?3 AND crate_name='app'),
+                       (SELECT count(*) FROM rust_resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts c USING(summary_id)
+                        WHERE v.workspace_id=?1 AND v.generation=?2 AND v.valid_from=?3 AND c.crate_name='app'),
                        (SELECT count(*) FROM resolution_unit_summary_versions
                         WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND valid_from=?3)",
                     rusqlite::params![
@@ -496,7 +543,10 @@ mod cancelled_inventory {
             .reconcile_unit_summaries(&snapshot, RustUnitSummaries, &cancellation)
             .unwrap();
         assert!(cancellation.cancel_after_checks_tripped_for_test());
-        assert!(cancelled.cancelled && cancelled.failed.is_empty(), "{cancelled:?}");
+        assert!(
+            cancelled.cancelled && cancelled.failed.is_empty(),
+            "{cancelled:?}"
+        );
         assert_eq!(publications(), (0, 0, 0));
         assert!(matches!(
             RustUnitSummaries
@@ -518,11 +568,11 @@ mod cancelled_inventory {
         "#14219: review found a cancel after finish_pass left summary retirement committed without topology retirement"
     )]
     fn cancellation_during_rust_certificate_publication_preserves_retirements_for_retry() {
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RustUnitSummaries;
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        use brokk_bifrost_store::analyzer::store::rust_unit_summaries::RustUnitSummaries;
+        use brokk_bifrost_store::analyzer::store::{
             RustListingInput, WorkspaceSnapshotId, rust_source_listing_derivation_identity,
         };
-        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
         use std::sync::Arc;
 
         let setup = || {
@@ -539,49 +589,47 @@ mod cancelled_inventory {
                 .selected_workspace_snapshots_for_reads()
                 .unwrap()["rust"]
                 .clone();
-            let removed = workspace
-                .store()
-                .unwrap()
-                .sync_workspace_inputs_with_rust_listing(
-                    &original.workspace_id,
-                    "rust",
-                    original.generation,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    Some(RustListingInput::new(
-                        rust_source_listing_derivation_identity(),
-                        Vec::new(),
-                    )),
-                )
-                .unwrap();
+            let removed = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .sync_workspace_inputs_with_rust_listing(
+                &original.workspace_id,
+                "rust",
+                original.generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(RustListingInput::new(
+                    rust_source_listing_derivation_identity(),
+                    Vec::new(),
+                )),
+            )
+            .unwrap();
             assert!(removed.revision > original.revision);
             (fixture, workspace, original.revision, removed)
         };
-        let rows = |store: &AnalyzerStore, snapshot: &WorkspaceSnapshotId, opened: i64| {
+        let rows = |store: &ConcreteAnalyzerStore, snapshot: &WorkspaceSnapshotId, opened: i64| {
             let conn = store.conn.lock().unwrap();
             conn.query_row(
-                "SELECT topology.valid_until, summary.valid_until, marker.revision,
+                "SELECT summary.valid_until, rust.summary_id IS NOT NULL, marker.revision,
                         discovery.publication_revision
-                 FROM rust_crate_versions AS topology
-                 JOIN resolution_unit_summary_versions AS summary
-                   ON summary.workspace_id=topology.workspace_id AND summary.lang=topology.lang
-                  AND summary.generation=topology.generation AND summary.unit_key=topology.crate_key
-                  AND summary.valid_from=topology.valid_from
+                 FROM resolution_unit_summary_versions AS summary
+                 LEFT JOIN rust_resolution_unit_summary_versions AS rust
+                   USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
                  LEFT JOIN rust_crate_reconciliations AS marker
-                   ON marker.workspace_id=topology.workspace_id AND marker.generation=topology.generation
+                   ON marker.workspace_id=summary.workspace_id AND marker.generation=summary.generation
                  LEFT JOIN rust_feature_discoveries AS discovery
                    ON discovery.workspace_id=marker.workspace_id AND discovery.generation=marker.generation
                   AND discovery.publication_revision=marker.revision
-                 WHERE topology.workspace_id=?1 AND topology.lang='rust' AND topology.generation=?2
-                   AND topology.valid_from=?3",
+                 WHERE summary.workspace_id=?1 AND summary.lang='rust' AND summary.generation=?2
+                   AND summary.valid_from=?3",
                 rusqlite::params![
                     snapshot.workspace_id.as_str(),
                     snapshot.generation.get(),
@@ -590,7 +638,7 @@ mod cancelled_inventory {
                 |row| {
                     Ok((
                         row.get::<_, Option<i64>>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, bool>(1)?,
                         row.get::<_, Option<i64>>(2)?,
                         row.get::<_, Option<i64>>(3)?,
                     ))
@@ -599,9 +647,11 @@ mod cancelled_inventory {
             .unwrap()
         };
         let (_fixture, workspace, opened, snapshot) = setup();
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let before = rows(store, &snapshot, opened);
-        assert_eq!((before.0, before.1), (None, None));
+        assert_eq!((before.0, before.1), (None, true));
         assert_ne!(before.2, Some(snapshot.revision));
         assert_ne!(before.3, Some(snapshot.revision));
 
@@ -625,7 +675,10 @@ mod cancelled_inventory {
             .reconcile_unit_summaries(&snapshot, RustUnitSummaries, &cancellation)
             .unwrap();
         drop(listener);
-        assert!(interrupted.cancelled && interrupted.failed.is_empty(), "{interrupted:?}");
+        assert!(
+            interrupted.cancelled && interrupted.failed.is_empty(),
+            "{interrupted:?}"
+        );
         assert_eq!(rows(store, &snapshot, opened), before);
         assert_eq!(interrupted.closed_versions, 0, "{interrupted:?}");
         assert!(interrupted.closed.is_empty(), "{interrupted:?}");
@@ -634,16 +687,26 @@ mod cancelled_inventory {
         assert!(!retry.cancelled && retry.failed.is_empty(), "{retry:?}");
         assert_eq!(retry.closed_versions, 1, "{retry:?}");
         let (_fresh_fixture, fresh, fresh_opened, fresh_snapshot) = setup();
-        let fresh_store = fresh.store().unwrap();
-        let complete = fresh_store.reconcile_rust_unit_summaries(&fresh_snapshot).unwrap();
-        assert!(!complete.cancelled && complete.failed.is_empty(), "{complete:?}");
+        let fresh_store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            fresh.store().unwrap().as_ref(),
+        );
+        let complete = fresh_store
+            .reconcile_rust_unit_summaries(&fresh_snapshot)
+            .unwrap();
+        assert!(
+            !complete.cancelled && complete.failed.is_empty(),
+            "{complete:?}"
+        );
         assert_eq!(retry.closed, complete.closed);
         assert_eq!(
             rows(store, &snapshot, opened),
             rows(fresh_store, &fresh_snapshot, fresh_opened)
         );
         let retired = Some(snapshot.revision);
-        assert_eq!(rows(store, &snapshot, opened), (retired, retired, retired, retired));
+        assert_eq!(
+            rows(store, &snapshot, opened),
+            (retired, true, retired, retired)
+        );
     }
 
     #[test]
@@ -651,8 +714,8 @@ mod cancelled_inventory {
         "#14219: cancellation during a Rust derivation wave, carried-frontier verification, or detached-file derivation returned a generic wave error or StoreError::cancelled instead of report.cancelled"
     )]
     fn rust_topology_reconciliation_cancellation_returns_typed_report_for_detached_files() {
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RustUnitSummaries;
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_store::analyzer::store::rust_unit_summaries::RustUnitSummaries;
+        use brokk_bifrost_store::analyzer::store::{
             RustListingInput, WorkspaceFileRow, rust_source_listing_derivation_identity,
         };
 
@@ -661,7 +724,9 @@ mod cancelled_inventory {
             .file("detached_b.rs", "pub fn beta() -> i32 { 2 }\n")
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let original = workspace
             .analyzer()
             .selected_workspace_snapshots_for_reads()
@@ -749,8 +814,8 @@ mod cancelled_inventory {
         "#14219: cancelling Rust summary reconciliation after deferring crate A and before visiting crate B retired both live summary versions"
     )]
     fn cancelled_rust_reconcile_after_deferred_unit_preserves_deferred_and_unvisited_versions() {
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RustUnitSummaries;
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_store::analyzer::store::rust_unit_summaries::RustUnitSummaries;
+        use brokk_bifrost_store::analyzer::store::{
             RustListingInput, WorkspaceConfigurationInput, WorkspaceFileRow,
             rust_source_listing_derivation_identity,
         };
@@ -772,7 +837,9 @@ mod cancelled_inventory {
             .file("crate_b/src/lib.rs", "pub fn beta() -> i32 { 2 }\n")
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let original = workspace
             .analyzer()
             .selected_workspace_snapshots_for_reads()
@@ -805,14 +872,15 @@ mod cancelled_inventory {
         let _updated = workspace.update(&BTreeSet::from([a_file, b_file]));
         let after = capture();
         assert_ne!(before, after);
-        let configuration = ["Cargo.toml", "crate_a/Cargo.toml", "crate_b/Cargo.toml"].map(|path| {
-            WorkspaceConfigurationInput::new(
-                path.into(),
-                std::fs::read(fixture.root().join(path))
-                    .unwrap()
-                    .into_boxed_slice(),
-            )
-        });
+        let configuration =
+            ["Cargo.toml", "crate_a/Cargo.toml", "crate_b/Cargo.toml"].map(|path| {
+                WorkspaceConfigurationInput::new(
+                    path.into(),
+                    std::fs::read(fixture.root().join(path))
+                        .unwrap()
+                        .into_boxed_slice(),
+                )
+            });
         let publish = |files: &[WorkspaceFileRow]| {
             store
                 .sync_workspace_inputs_with_rust_listing(
@@ -900,8 +968,8 @@ mod cancelled_inventory {
         "#14219: cancelling during carried frontier verification in Rust reconciliation must return Ok(report) with cancelled=true and preserve open summaries"
     )]
     fn cancelled_rust_reconcile_during_carried_frontier_reload_returns_cancelled_report() {
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RustUnitSummaries;
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_store::analyzer::store::rust_unit_summaries::RustUnitSummaries;
+        use brokk_bifrost_store::analyzer::store::{
             RustListingInput, WorkspaceConfigurationInput, WorkspaceFileRow,
             rust_source_listing_derivation_identity,
         };
@@ -926,7 +994,9 @@ mod cancelled_inventory {
             )
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let original = workspace
             .analyzer()
             .selected_workspace_snapshots_for_reads()
@@ -959,14 +1029,15 @@ mod cancelled_inventory {
         let _updated = workspace.update(&BTreeSet::from([a_file]));
         let after = capture();
         assert_ne!(before, after);
-        let configuration = ["Cargo.toml", "crate_a/Cargo.toml", "crate_b/Cargo.toml"].map(|path| {
-            WorkspaceConfigurationInput::new(
-                path.into(),
-                std::fs::read(fixture.root().join(path))
-                    .unwrap()
-                    .into_boxed_slice(),
-            )
-        });
+        let configuration =
+            ["Cargo.toml", "crate_a/Cargo.toml", "crate_b/Cargo.toml"].map(|path| {
+                WorkspaceConfigurationInput::new(
+                    path.into(),
+                    std::fs::read(fixture.root().join(path))
+                        .unwrap()
+                        .into_boxed_slice(),
+                )
+            });
         let publish = |files: &[WorkspaceFileRow]| {
             store
                 .sync_workspace_inputs_with_rust_listing(
@@ -999,7 +1070,7 @@ mod cancelled_inventory {
         // returns Ok(report) with cancelled=true instead of Err(Cancelled).
         let mut saw_completed = false;
         let mut cancelled_points = 0usize;
-        for checks in [1, 2, 3, 5, 10, 20, 40, 80, 160, 320, 640, 1280] {
+        for checks in 1..=65_536 {
             let cancellation = CancellationToken::cancel_after_checks_for_test(checks);
             let report = store
                 .reconcile_unit_summaries(&changed, RustUnitSummaries, &cancellation)
@@ -1027,7 +1098,7 @@ mod cancelled_inventory {
         );
         assert!(
             saw_completed,
-            "expected reconciliation to complete within 1280 cancellation checks"
+            "expected reconciliation to complete within 65536 cancellation checks"
         );
     }
 
@@ -1036,7 +1107,7 @@ mod cancelled_inventory {
         "#14219: cancellation during carried-consumer provider certification held the summary-pass lease and the writer until every provider family was compared"
     )]
     fn cancellation_stops_provider_certification_between_providers() {
-        use brokk_bifrost_analysis::analyzer::store::rust_crates::RUST_PROVIDER_CERTIFICATION_PHASE;
+        use brokk_bifrost_store::analyzer::store::rust_crates::RUST_PROVIDER_CERTIFICATION_PHASE;
         let replay = KernelCommentReplay::new();
         let first = replay.first_check_after(RUST_PROVIDER_CERTIFICATION_PHASE);
         let observed = replay.run(first, RUST_PROVIDER_CERTIFICATION_PHASE);
@@ -1052,7 +1123,7 @@ mod cancelled_inventory {
         "#14219: cancellation while settling carried summaries layer by layer held the summary-pass lease and the writer until the dependency chain settled"
     )]
     fn cancellation_stops_carried_settlement_between_layers() {
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RUST_CARRIED_SETTLEMENT_PHASE;
+        use brokk_bifrost_store::analyzer::store::rust_unit_summaries::RUST_CARRIED_SETTLEMENT_PHASE;
         let replay = KernelCommentReplay::chain();
         // From the first check after settlement begins, stop each run one check
         // later until a run completes. The chain settles b, c and top in three
@@ -1074,12 +1145,15 @@ mod cancelled_inventory {
                 break;
             }
         }
-        let inside = |run: &PhaseCheck| run.recorded.as_deref() == Some(RUST_CARRIED_SETTLEMENT_PHASE);
+        let inside =
+            |run: &PhaseCheck| run.recorded.as_deref() == Some(RUST_CARRIED_SETTLEMENT_PHASE);
         assert!(inside(&observed[0].1), "{observed:#?}");
         assert!(
-            observed.windows(3).any(|runs| runs.iter().all(|(_, run)| inside(run))
-                && runs[0].1.unchanged < runs[1].1.unchanged
-                && runs[1].1.unchanged < runs[2].1.unchanged),
+            observed
+                .windows(3)
+                .any(|runs| runs.iter().all(|(_, run)| inside(run))
+                    && runs[0].1.unchanged < runs[1].1.unchanged
+                    && runs[1].1.unchanged < runs[2].1.unchanged),
             "no cancellation stopped settlement between two settled layers: {observed:#?}"
         );
     }
@@ -1098,10 +1172,10 @@ mod cancelled_inventory {
     /// carried-summary settlement and a provider transition.
     struct KernelCommentReplay {
         workspace: WorkspaceAnalyzer,
-        original: brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
-        before: Vec<brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow>,
-        after: Vec<brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow>,
-        configuration: Vec<brokk_bifrost_analysis::analyzer::store::WorkspaceConfigurationInput>,
+        original: brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId,
+        before: Vec<brokk_bifrost_store::analyzer::store::WorkspaceFileRow>,
+        after: Vec<brokk_bifrost_store::analyzer::store::WorkspaceFileRow>,
+        configuration: Vec<brokk_bifrost_store::analyzer::store::WorkspaceConfigurationInput>,
         edited: &'static str,
         _fixture: crate::inline_project::BuiltInlineTestProject,
     }
@@ -1166,7 +1240,7 @@ mod cancelled_inventory {
             edit: &str,
             manifests: &[&str],
         ) -> Self {
-            use brokk_bifrost_analysis::analyzer::store::{
+            use brokk_bifrost_store::analyzer::store::{
                 WorkspaceConfigurationInput, WorkspaceFileRow,
             };
             let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
@@ -1176,7 +1250,12 @@ mod cancelled_inventory {
                 .unwrap()["rust"]
                 .clone();
             let capture = |workspace: &WorkspaceAnalyzer| {
-                let conn = workspace.store().unwrap().conn.lock().unwrap();
+                let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref(),
+                )
+                .conn
+                .lock()
+                .unwrap();
                 select(&conn);
                 conn.prepare(
                     "SELECT rel_path, blob_oid FROM selected_workspace_file_versions WHERE lang = 'rust'",
@@ -1213,14 +1292,29 @@ mod cancelled_inventory {
                 .collect::<Vec<_>>();
             // This replay publishes exact inputs directly, so attach the
             // fixture's complete, empty Cargo acquisition as well.
-            use brokk_bifrost_rust::cargo_config::{RustCargoConfiguration, acquired::RustCargoAcquiredConfigView};
-            let empty = RustCargoConfiguration::from_files(std::iter::empty()).with_acquisition_complete(true);
-            let mut acquired = RustCargoAcquiredConfigView { complete: true, ..Default::default() };
+            use brokk_bifrost_rust::cargo_config::{
+                RustCargoConfiguration, acquired::RustCargoAcquiredConfigView,
+            };
+            let empty = RustCargoConfiguration::from_files(std::iter::empty())
+                .with_acquisition_complete(true);
+            let mut acquired = RustCargoAcquiredConfigView {
+                complete: true,
+                ..Default::default()
+            };
             for manifest in manifests {
-                let directory = std::path::Path::new(manifest).parent().unwrap().to_path_buf();
-                acquired.owners.insert(directory.clone(), empty.acquired_owner_facts(&directory, directory.clone(), Vec::new()));
+                let directory = std::path::Path::new(manifest)
+                    .parent()
+                    .unwrap()
+                    .to_path_buf();
+                acquired.owners.insert(
+                    directory.clone(),
+                    empty.acquired_owner_facts(&directory, directory.clone(), Vec::new()),
+                );
             }
-            WorkspaceConfigurationInput::attach_rust_cargo_acquisition(&mut configuration, acquired);
+            WorkspaceConfigurationInput::attach_rust_cargo_acquisition(
+                &mut configuration,
+                acquired,
+            );
             Self {
                 workspace,
                 original,
@@ -1234,34 +1328,34 @@ mod cancelled_inventory {
 
         fn publish(
             &self,
-            files: &[brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow],
-        ) -> brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId {
-            use brokk_bifrost_analysis::analyzer::store::{
+            files: &[brokk_bifrost_store::analyzer::store::WorkspaceFileRow],
+        ) -> brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId {
+            use brokk_bifrost_store::analyzer::store::{
                 RustListingInput, rust_source_listing_derivation_identity,
             };
-            self.workspace
-                .store()
-                .unwrap()
-                .sync_workspace_inputs_with_rust_listing(
-                    &self.original.workspace_id,
-                    "rust",
-                    self.original.generation,
-                    files,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &self.configuration,
-                    &[],
-                    &[],
-                    &[],
-                    Some(RustListingInput::new(
-                        rust_source_listing_derivation_identity(),
-                        Vec::new(),
-                    )),
-                )
-                .unwrap()
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                self.workspace.store().unwrap().as_ref(),
+            )
+            .sync_workspace_inputs_with_rust_listing(
+                &self.original.workspace_id,
+                "rust",
+                self.original.generation,
+                files,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &self.configuration,
+                &[],
+                &[],
+                &[],
+                Some(RustListingInput::new(
+                    rust_source_listing_derivation_identity(),
+                    Vec::new(),
+                )),
+            )
+            .unwrap()
         }
 
         /// Replay the edit, stopping at the `checks`th cancellation check, and
@@ -1269,16 +1363,14 @@ mod cancelled_inventory {
         fn run(&self, checks: usize, phase: &'static str) -> PhaseCheck {
             use std::sync::Arc;
             use std::sync::atomic::{AtomicBool, Ordering};
-            let store = self.workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                self.workspace.store().unwrap().as_ref(),
+            );
             let baseline = self.publish(&self.before);
             store.reconcile_rust_crates(&baseline).unwrap();
             let changed = self.publish(&self.after);
             let scope = store
-                .rust_crate_reconcile_scope(
-                    &changed,
-                    baseline.revision,
-                    &[self.edited.to_owned()],
-                )
+                .rust_crate_reconcile_scope(&changed, baseline.revision, &[self.edited.to_owned()])
                 .unwrap();
             let entered = Arc::new(AtomicBool::new(false));
             let seen = Arc::clone(&entered);

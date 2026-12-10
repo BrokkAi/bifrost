@@ -325,6 +325,7 @@ fn prepared_cpp(
         StructuralSyntaxLimitedOutcome::Exceeded { .. } => {
             return Err(DerivationExecutionCause::Budget);
         }
+        StructuralSyntaxLimitedOutcome::Stopped(stop) => return Err(stop.cause()),
         StructuralSyntaxLimitedOutcome::Cancelled => {
             return Err(DerivationExecutionCause::Cancelled);
         }

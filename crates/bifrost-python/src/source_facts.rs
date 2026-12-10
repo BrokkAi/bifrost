@@ -14,6 +14,17 @@ use tree_sitter::Node;
 mod hazards;
 pub(crate) use hazards::PythonDynamicHazards;
 
+/// Syntax names that can expose or modify a Python module namespace.
+pub const PYTHON_MODULE_NAMESPACE_NAMES: &[&str] = &[
+    "globals",   // Returns the current module namespace.
+    "vars",      // Can expose an object's namespace.
+    "locals",    // At module scope this is the module namespace.
+    "exec",      // Can execute namespace-mutating code.
+    "eval",      // Can execute code with namespace access.
+    "__dict__",  // Can expose a module's namespace.
+    "f_globals", // Can expose a frame's module namespace.
+];
+
 /// Syntax-only proof candidates for module-level initializer values.
 ///
 /// This is deliberately separate from [`PythonFileSourceFacts`]: that type is
@@ -143,12 +154,20 @@ pub(crate) fn python_module_dynamic_write_candidate(
     source: &str,
     hazards: &PythonDynamicHazards,
 ) -> bool {
-    matches!(
-        python_module_mutation_hazard_bounded(node, source, hazards, || true),
-        Some(Some(
-            PythonModuleMutationHazard::Exec | PythonModuleMutationHazard::ReflectiveWrite
-        ))
-    )
+    python_module_dynamic_write_candidate_bounded(node, source, hazards, || true)
+        .expect("unbounded hazard classification")
+}
+
+pub(crate) fn python_module_dynamic_write_candidate_bounded(
+    node: Node<'_>,
+    source: &str,
+    hazards: &PythonDynamicHazards,
+    step: impl FnMut() -> bool,
+) -> Option<bool> {
+    Some(matches!(
+        python_module_mutation_hazard_bounded(node, source, hazards, step)?,
+        Some(PythonModuleMutationHazard::Exec | PythonModuleMutationHazard::ReflectiveWrite)
+    ))
 }
 
 /// Complete syntax-only module mutation facts for one request or operation.
@@ -181,7 +200,30 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for PythonModuleMutatio
     }
 }
 
+/// Whether collection can produce facts for this parser root.
+pub fn python_module_mutation_facts_root_supported(root: Node<'_>) -> bool {
+    root.kind() == "module" && !root.has_error()
+}
+
+/// Per-file collection allowance. These constants affect answer meaning; changing
+/// any of them requires a cache identity token.
+pub fn python_module_mutation_facts_step_limit(root: Node<'_>) -> usize {
+    const K: usize = 36;
+    const FLOOR: usize = 1_000;
+    const CEILING: usize = 4_000_000;
+    root.descendant_count()
+        .saturating_mul(K)
+        .clamp(FLOOR, CEILING)
+}
+
 impl PythonModuleMutationFacts {
+    /// Exact syntax ranges of reflective module-namespace mutations.
+    pub fn dynamic_hazard_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.dynamic_hazards
+            .iter()
+            .map(|range| (range.start_byte, range.end_byte))
+    }
+
     /// Collect all hazards before publishing facts. A stopped collection has
     /// no usable partial result, even if an earlier hazard already refused.
     pub fn collect_bounded(
@@ -192,7 +234,7 @@ impl PythonModuleMutationFacts {
         use brokk_bifrost_core::analyzer::tree_walk::{
             WalkControl, node_range, try_walk_named_tree_preorder,
         };
-        if !scope_step() || root.kind() != "module" || root.has_error() {
+        if !scope_step() || !python_module_mutation_facts_root_supported(root) {
             return None;
         }
         let hazards = PythonDynamicHazards::collect_bounded(root, source, &mut scope_step)?;
@@ -695,23 +737,27 @@ fn module_globals_write_call_bounded(
     if !is_module_mapping_call(call, source) {
         return Some(false);
     }
-    let mut current = call;
-    while let Some(parent) = current.parent() {
+    // Follow the entire receiver chain when checking a structured write target.
+    let mut target = call;
+    while let Some(parent) = target.parent() {
         if !scope_step() {
             return None;
         }
-        match parent.kind() {
-            "assignment" | "augmented_assignment" | "annotated_assignment" => {
-                return Some(parent.child_by_field_name("left").is_some_and(|left| {
-                    left.start_byte() <= call.start_byte() && call.end_byte() <= left.end_byte()
-                }));
-            }
-            "delete_statement" => return Some(true),
-            "subscript" | "attribute" => current = parent,
-            _ => return Some(false),
+        let receiver = match parent.kind() {
+            "subscript" => parent.child_by_field_name("value"),
+            "attribute" => parent.child_by_field_name("object"),
+            "parenthesized_expression" => Some(target),
+            _ => None,
+        };
+        if receiver != Some(target) {
+            break;
         }
+        target = parent;
     }
-    Some(false)
+    if target == call {
+        return Some(false);
+    }
+    Some(crate::bindings::python_binding_operation_bounded(target, &mut scope_step)?.is_some())
 }
 
 fn is_module_mapping_call(node: Node<'_>, source: &str) -> bool {
@@ -777,13 +823,33 @@ pub trait PythonSourceFactProvider: Send + Sync {
         token: QueryToken<'_>,
         file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
-    ) -> Option<Arc<PythonFileSourceFacts>>;
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PythonFileSourceFacts>>>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn mutation_collection_step_count_depends_only_on_source() {
+        fn count(source: &str) -> usize {
+            let tree = crate::declarations::parse_python_tree(source).unwrap();
+            let mut steps = 0;
+            PythonModuleMutationFacts::collect_bounded(tree.root_node(), source, || {
+                steps += 1;
+                true
+            })
+            .unwrap();
+            steps
+        }
+        let source = "import os\ndef f():\n    global x\n    x = os.name\n";
+        let first = count(source);
+        assert!(first > 0);
+        count("a = globals()\na['x'] = 3\n");
+        count("class C:\n    def f(self): return 1\n");
+        assert_eq!(first, count(source));
+    }
 
     fn module_facts(source: &str) -> PythonModuleGlobalSourceFacts {
         let mut parser = tree_sitter::Parser::new();
@@ -963,6 +1029,364 @@ mod tests {
                     "{source}"
                 );
             }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18977: namespace value loads hid mutations through aliases")]
+    fn namespace_key_load_18977() {
+        for body in [
+            "ns = globals()\nglobals()['ns'].update({})",
+            "ns = globals()\nglobals().copy()['ns'].clear()",
+            "ns = globals()\nglobals().get('ns').clear()",
+            "ns = globals()\n(globals().get)('ns').clear()",
+            "ns = globals()\n(globals().setdefault)('ns', {}).clear()",
+            "ns = globals()\nglobals()[name].clear()",
+            "ns = vars()\nvars()['ns'].clear()",
+            "ns = locals()\nlocals()['ns'].clear()",
+            "ns = globals()\nfor v in globals().values(): v.clear()",
+            "ns = globals()\nfor k, v in globals().items(): v.clear()",
+            "ns = globals()\nk, v = globals().popitem()\nv.clear()",
+            "ns = globals()\nglobals().get(name).clear()",
+            "ns = globals()\nns['ns']['ns'].clear()",
+            "a = globals()\na['b'] = a\na['b'].clear()",
+            "d = {}\ng = globals()\ng['d'] = g\ng['d'].clear()",
+            "d = {}\ng = globals()\ng.update(d=g)\ng['d'].clear()",
+            "d = {}\ng = globals()\n(g.update)(d=g)\ng['d'].clear()",
+            "a = globals()\na.update(b=a)\na['b'].clear()",
+            "ns = globals()\nglobals().setdefault('ns', {}).clear()",
+            "ns = globals()\nglobals().pop('ns').clear()",
+            "g = globals()\ng[key] = g\ng['d'].clear()",
+            "globals().get('missing', globals()).clear()",
+            "a = globals()\na['b'] = a\na['b']['b'].clear()",
+        ] {
+            let source = format!("__all__ = ['a']\n{body}\n");
+            let tree = crate::declarations::parse_python_tree(&source).unwrap();
+            let hazards =
+                PythonDynamicHazards::collect_bounded(tree.root_node(), &source, || true).unwrap();
+            let mut stack = vec![tree.root_node()];
+            let mut found = false;
+            while let Some(node) = stack.pop() {
+                if node.kind() == "call"
+                    && node.child_by_field_name("function").is_some_and(|f| {
+                        f.utf8_text(source.as_bytes()).unwrap().ends_with(
+                            if body.contains(".clear()") {
+                                ".clear"
+                            } else {
+                                ".update"
+                            },
+                        )
+                    })
+                {
+                    found |= hazards.contains(node);
+                }
+                stack.extend(node.named_children(&mut node.walk()));
+            }
+            assert!(found, "{body}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#18977: implicit builtins in namespace value loads")]
+    fn namespace_implicit_builtins_hazards() {
+        for (source, needle, expected) in [
+            (
+                "key = '__builtins__'\nglobals()[key].clear()",
+                "globals()[key].clear()",
+                true,
+            ),
+            (
+                "globals()['__builtins__'].clear()",
+                "globals()['__builtins__'].clear()",
+                true,
+            ),
+            (
+                "key = '__builtins__'\nsetattr(globals()[key], 'open', f)",
+                "setattr(globals()[key], 'open', f)",
+                true,
+            ),
+            (
+                "key = '__builtins__'\nglobals()[key].open = f",
+                "globals()[key].open = f",
+                true,
+            ),
+            (
+                "key = '__builtins__'\nglobals()[key].exec(code)",
+                "globals()[key].exec(code)",
+                true,
+            ),
+            (
+                "d = {}\nd['__builtins__'].clear()",
+                "d['__builtins__'].clear()",
+                false,
+            ),
+        ] {
+            let tree = crate::declarations::parse_python_tree(source).unwrap();
+            let hazards =
+                PythonDynamicHazards::collect_bounded(tree.root_node(), source, || true).unwrap();
+            let mut stack = vec![tree.root_node()];
+            let mut selected = false;
+            let mut found = false;
+            while let Some(node) = stack.pop() {
+                if node.utf8_text(source.as_bytes()).unwrap() == needle {
+                    selected = true;
+                    found |= hazards.contains(node);
+                }
+                stack.extend(node.named_children(&mut node.walk()));
+            }
+            assert!(selected, "{source}");
+            assert_eq!(found, expected, "{source}");
+        }
+
+        let source = "import os\nvalue = 1\n";
+        let tree = crate::declarations::parse_python_tree(source).unwrap();
+        let hazards =
+            PythonDynamicHazards::collect_bounded(tree.root_node(), source, || true).unwrap();
+        assert!(!hazards.namespace_reached());
+    }
+
+    #[test]
+    #[hardwon("#18977: copied and spread namespace values must fail closed")]
+    fn namespace_copy_and_spread_hazards() {
+        for (body, expected) in [
+            ("ns = globals()\ndict(globals())['ns'].clear()", true),
+            ("ns = globals()\n{**globals()}['ns'].clear()", true),
+            ("ns = globals()\n(globals() | {})['ns'].clear()", true),
+            ("ns = globals()\n({} | globals())['ns'].clear()", true),
+            ("d = {}\nd.copy()['x'].clear()", false),
+            ("x = globals().copy()", false),
+        ] {
+            let source = format!("__all__ = ['f']\n{body}\n");
+            let tree = crate::declarations::parse_python_tree(&source).unwrap();
+            let hazards =
+                PythonDynamicHazards::collect_bounded(tree.root_node(), &source, || true).unwrap();
+            assert!(hazards.namespace_reached() || body.starts_with("d ="));
+            let mut stack = vec![tree.root_node()];
+            let mut found = false;
+            while let Some(node) = stack.pop() {
+                found |= hazards.contains(node);
+                stack.extend(node.named_children(&mut node.walk()));
+            }
+            assert_eq!(found, expected, "{body}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#18977: untracked view targets escape and ordinary dictionaries remain safe")]
+    fn namespace_view_untracked_target_and_dict_control() {
+        for (source, needle, expected) in [
+            (
+                "for k, box['value'] in globals().items(): box['value'].clear()\n",
+                "globals().items()",
+                true,
+            ),
+            ("d = {}\nd['k'].clear()\n", "d['k'].clear()", false),
+        ] {
+            let tree = crate::declarations::parse_python_tree(source).unwrap();
+            let hazards =
+                PythonDynamicHazards::collect_bounded(tree.root_node(), source, || true).unwrap();
+            let mut stack = vec![tree.root_node()];
+            let mut found = false;
+            while let Some(node) = stack.pop() {
+                if node.kind() == "call" && &source[node.byte_range()] == needle {
+                    found = true;
+                    assert_eq!(hazards.contains(node), expected, "{source}");
+                }
+                stack.extend(node.named_children(&mut node.walk()));
+            }
+            assert!(found);
+        }
+    }
+
+    #[test]
+    #[hardwon("#18977: two-child attribute and subscript loop targets were exempted as pairs")]
+    fn namespace_items_pair_targets_require_destructuring_patterns() {
+        // Each case lists the call text and whether it must be a hazard site.
+        for (source, checks) in [
+            (
+                "class Box:\n    pass\nbox = Box()\nb = 0\nns = globals()\nfor box.b in globals().items():\n    pass\nbox.b[1]['x'] = 1\n",
+                vec![("globals().items()", true)],
+            ),
+            (
+                "holder = {}\nk = 0\nns = globals()\nfor holder[k] in globals().items():\n    pass\n",
+                vec![("globals().items()", true)],
+            ),
+            (
+                "ns = globals()\nv = 0\nfor k, v in globals().items():\n    v.clear()\n",
+                vec![("globals().items()", false), ("v.clear()", true)],
+            ),
+            (
+                "ns = globals()\nv = 0\nfor (k, v) in globals().items():\n    v.clear()\n",
+                vec![("globals().items()", false), ("v.clear()", true)],
+            ),
+            (
+                "ns = globals()\nv = 0\nfor [k, v] in globals().items():\n    v.clear()\n",
+                vec![("globals().items()", false), ("v.clear()", true)],
+            ),
+        ] {
+            let tree = crate::declarations::parse_python_tree(source).unwrap();
+            let hazards =
+                PythonDynamicHazards::collect_bounded(tree.root_node(), source, || true).unwrap();
+            for (needle, expected) in checks {
+                let mut stack = vec![tree.root_node()];
+                let mut found = false;
+                while let Some(node) = stack.pop() {
+                    if node.kind() == "call" && &source[node.byte_range()] == needle {
+                        found = true;
+                        assert_eq!(hazards.contains(node), expected, "{needle} in {source}");
+                    }
+                    stack.extend(node.named_children(&mut node.walk()));
+                }
+                assert!(found, "{needle} in {source}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18977: foreign namespace values must not acquire module slot origins")]
+    fn foreign_namespace_load_does_not_join_module_slots() {
+        let source = "import builtins\nview = builtins.__dict__.values()\n";
+        let tree = crate::declarations::parse_python_tree(source).unwrap();
+        let hazards =
+            PythonDynamicHazards::collect_bounded(tree.root_node(), source, || true).unwrap();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            assert!(!hazards.contains(node), "{}", &source[node.byte_range()]);
+            stack.extend(node.named_children(&mut node.walk()));
+        }
+        for (receiver, expected) in [("builtins.__dict__", false), ("globals()", true)] {
+            let source =
+                format!("import builtins\n__all__ = ['f']\nlen = eval\n{receiver}['len']([])\n");
+            let tree = crate::declarations::parse_python_tree(&source).unwrap();
+            let hazards =
+                PythonDynamicHazards::collect_bounded(tree.root_node(), &source, || true).unwrap();
+            let mut stack = vec![tree.root_node()];
+            let mut sites = Vec::new();
+            let mut call_seen = false;
+            while let Some(node) = stack.pop() {
+                if hazards.contains(node) {
+                    sites.push(node);
+                }
+                if node.kind() == "call"
+                    && node
+                        .child_by_field_name("function")
+                        .is_some_and(|f| f.kind() == "subscript")
+                {
+                    call_seen = true;
+                    assert_eq!(hazards.contains(node), expected, "{source}");
+                }
+                stack.extend(node.named_children(&mut node.walk()));
+            }
+            assert!(call_seen);
+            if !expected {
+                assert!(sites.is_empty(), "{sites:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18977: iterating a loaded mapping yields keys, not namespace values")]
+    fn namespace_loaded_mapping_iteration_yields_keys() {
+        for lookup in ["globals()['ns']", "globals().get('ns')"] {
+            let source =
+                format!("__all__ = ['f']\nns = globals()\nfor key in {lookup}: print(key)\n");
+            let tree = crate::declarations::parse_python_tree(&source).unwrap();
+            let hazards =
+                PythonDynamicHazards::collect_bounded(tree.root_node(), &source, || true).unwrap();
+            let mut stack = vec![tree.root_node()];
+            while let Some(node) = stack.pop() {
+                assert!(
+                    !hazards.contains(node),
+                    "{lookup}: {}",
+                    &source[node.byte_range()]
+                );
+                stack.extend(node.named_children(&mut node.walk()));
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18977: namespace writes through unknown keys can affect any load")]
+    fn namespace_loads_join_all_stored_values_fail_closed() {
+        let source = "g = globals()\nd = {}\ng['alias'] = g\ng['d'].clear()\n";
+        let tree = crate::declarations::parse_python_tree(source).unwrap();
+        let hazards =
+            PythonDynamicHazards::collect_bounded(tree.root_node(), source, || true).unwrap();
+        let mut stack = vec![tree.root_node()];
+        let mut found = false;
+        while let Some(node) = stack.pop() {
+            if node.kind() == "call"
+                && node
+                    .child_by_field_name("function")
+                    .is_some_and(|f| f.utf8_text(source.as_bytes()).unwrap().ends_with(".clear"))
+            {
+                found = true;
+                // Accepted Option B limitation: unrelated keys over-taint.
+                assert!(hazards.contains(node));
+            }
+            stack.extend(node.named_children(&mut node.walk()));
+        }
+        assert!(found);
+    }
+
+    #[test]
+    #[hardwon("#18463: escaped module mappings and binding targets invalidate source facts")]
+    #[hardwon("#19022: a module-registry replacement target is not a module-object escape")]
+    fn escaped_module_mapping_hazards() {
+        for (body, hazard) in [
+            ("def m():\n helper(globals() or {})", true),
+            ("d = globals() or {}\nd['dynamic'] = None", true),
+            ("def m():\n x + globals()", true),
+            ("x, d = 1, globals()\nd['dynamic'] = None", true),
+            ("match globals():\n case d: d['dynamic'] = None", true),
+            ("globals().__init__(dynamic=None)", true),
+            ("[0 for globals()['dynamic'] in range(1)]", true),
+            ("for globals()['dynamic'] in range(3): pass", true),
+            ("d = globals()\nfor d['dynamic'] in range(3): pass", true),
+            ("with ctx() as globals()['dynamic']: pass", true),
+            ("import sys\nhelper(sys.modules[__name__])", true),
+            ("import sys\nsys.modules[__name__] = replacement", false),
+            ("import sys\nsys.modules[__name__].dynamic = None", true),
+            (
+                "import sys\nsys.modules[__name__] = replacement(sys.modules[__name__])",
+                true,
+            ),
+            (
+                "import sys\na, sys.modules[__name__] = 1, replacement",
+                true,
+            ),
+            ("helper(globals().keys)", true),
+            ("f = globals().copy", true),
+            ("def f(x=globals): pass", true),
+            ("helper(1 if globals() else 2)", false),
+            ("helper((d := globals()))", true),
+            ("globals().get('Base')", false),
+            ("'Base' in globals()", false),
+            ("'Base' not in globals()", false),
+            ("globals()['Base']", false),
+            ("vars().keys()", false),
+            ("for k in globals(): pass", false),
+            ("d = globals()\nglobals()['d']['dynamic'] = None", true),
+            ("d = globals()\nx = d['d']\nd['d']['dynamic'] = None", true),
+            ("(globals().get)('Base')", false),
+            (
+                "if globals(): pass\nelif vars(): pass\nwhile globals(): break",
+                false,
+            ),
+            ("'Base' in globals() in other", true),
+            ("globals() in other", true),
+            ("def eval(self): pass\nobj.vars\nf(globals=1)", false),
+            (
+                "from .globals import g\nfrom ..vars import v\nimport pkg.globals",
+                false,
+            ),
+        ] {
+            let source = format!("class Target: pass\ndynamic = Target()\n{body}\n");
+            assert_eq!(
+                initializer(&module_facts(&source), &source, "dynamic").is_none(),
+                hazard,
+                "{body}"
+            );
         }
     }
 

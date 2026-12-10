@@ -25,7 +25,7 @@ FROM selected_workspace_revisions;
 CREATE TEMP VIEW IF NOT EXISTS selected_workspace_file_versions AS
 SELECT selected.workspace_id, selected.revision,
        versions.file_version_id, versions.lang, versions.generation,
-       versions.rel_path, versions.blob_oid, COALESCE(decisions.decision_digest, x'') AS parse_variant, versions.projection_digest,
+       versions.rel_path, versions.blob_oid, COALESCE(versions.decision_digest, x'') AS parse_variant, versions.projection_digest,
        versions.valid_from
 FROM main.workspace_file_versions AS versions
 JOIN selected_workspace_revisions AS selected
@@ -34,7 +34,7 @@ JOIN selected_workspace_revisions AS selected
  AND selected.generation = versions.generation
 -- Publication asserts every current C# source version has a decision; COALESCE
 -- to x'' therefore applies only to other languages.
-LEFT JOIN main.csharp_file_version_decisions AS decisions ON decisions.file_version_id = versions.file_version_id
+
 WHERE versions.input_kind = 'source'
   AND versions.valid_from <= selected.revision
   AND (versions.valid_until IS NULL OR selected.revision < versions.valid_until);
@@ -110,12 +110,12 @@ CROSS JOIN main.workspace_file_versions AS files
  AND files.generation = selected.generation
  AND files.blob_oid = blobs.blob_oid
 
-LEFT JOIN main.csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
+
 LEFT JOIN main.analysis_epochs AS epochs
   ON epochs.lang = files.lang
 LEFT JOIN main.source_fact_readiness AS visibility
   ON visibility.blob_id = units.blob_id
-WHERE blobs.parse_variant = COALESCE(decisions.decision_digest, x'')
+WHERE blobs.parse_variant = COALESCE(files.decision_digest, x'')
   AND units.fq_anchor_kind IS NULL
   AND units.exact_fqn_tail IS NOT NULL
   AND units.exact_parent_fqn_tail IS NOT NULL
@@ -136,7 +136,7 @@ FROM main.workspace_file_anchor_rows AS anchors
 CROSS JOIN main.workspace_file_versions AS files
   ON files.input_kind = 'source'
  AND files.file_version_id = anchors.file_version_id
-LEFT JOIN main.csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
+
 CROSS JOIN selected_workspace_revisions AS selected
   ON selected.workspace_id = files.workspace_id
  AND selected.lang = files.lang
@@ -145,7 +145,7 @@ CROSS JOIN selected_workspace_revisions AS selected
 -- cannot seek the published variant as part of the blob key.
 CROSS JOIN main.blobs AS blobs INDEXED BY sqlite_autoindex_blobs_1
   ON blobs.lang = files.lang AND blobs.blob_oid = files.blob_oid
- AND blobs.parse_variant = COALESCE(decisions.decision_digest, x'')
+ AND blobs.parse_variant = COALESCE(files.decision_digest, x'')
 CROSS JOIN main.blob_meta AS meta
   ON meta.blob_id = blobs.id
 CROSS JOIN main.code_units AS units INDEXED BY idx_code_units_anchored_parent_identifier
@@ -420,6 +420,7 @@ SELECT names.lang, names.generation, names.rel_path, names.blob_oid,
        metadata.callable_modifiers_recorded,
        metadata.callable_parameter_types, metadata.callable_is_native,
        metadata.class_like_is_interface, metadata.class_like_is_static,
+       metadata.class_like_is_sealed,
        metadata.type_parameters_recorded, metadata.result_type_identities,
        metadata.parameter_type_identities,
        metadata.callable_override_modifier,
@@ -473,8 +474,8 @@ CROSS JOIN main.workspace_file_versions AS files
  AND files.lang = selected.lang
  AND files.generation = selected.generation
  AND files.blob_oid = live.blob_oid
-LEFT JOIN main.csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
-WHERE live.parse_variant = COALESCE(decisions.decision_digest, x'')
+
+WHERE live.parse_variant = COALESCE(files.decision_digest, x'')
   AND units.fq_anchor_kind IS NULL
   AND units.exact_parent_fqn_tail IS NOT NULL
   AND (units.in_declarations = 1 OR units.in_definition_lookup = 1)
@@ -496,7 +497,7 @@ FROM main.workspace_file_anchor_rows AS anchors
 CROSS JOIN main.workspace_file_versions AS files
   ON files.input_kind = 'source'
  AND files.file_version_id = anchors.file_version_id
-LEFT JOIN main.csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
+
 CROSS JOIN selected_workspace_revisions AS selected
   ON selected.workspace_id = files.workspace_id
  AND selected.lang = files.lang
@@ -505,10 +506,10 @@ CROSS JOIN selected_workspace_revisions AS selected
 -- otherwise choose the language/generation index and filter variants later.
 CROSS JOIN main.blobs AS selected_blob INDEXED BY sqlite_autoindex_blobs_1
   ON selected_blob.blob_oid = files.blob_oid AND selected_blob.lang = files.lang
- AND selected_blob.parse_variant = COALESCE(decisions.decision_digest, x'')
+ AND selected_blob.parse_variant = COALESCE(files.decision_digest, x'')
 CROSS JOIN main.live_parsed_blobs AS live
   ON live.blob_id = selected_blob.id
- AND live.parse_variant = COALESCE(decisions.decision_digest, x'')
+ AND live.parse_variant = COALESCE(files.decision_digest, x'')
 CROSS JOIN main.code_units AS units INDEXED BY idx_code_units_anchored_parent_identifier
   ON units.blob_id = live.blob_id
  AND units.fq_anchor_kind = anchors.anchor_kind
@@ -542,8 +543,8 @@ CROSS JOIN main.workspace_file_versions AS files
  AND files.lang = selected.lang
  AND files.generation = selected.generation
  AND files.blob_oid = live.blob_oid
-LEFT JOIN main.csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
-WHERE live.parse_variant = COALESCE(decisions.decision_digest, x'')
+
+WHERE live.parse_variant = COALESCE(files.decision_digest, x'')
   AND units.fq_anchor_kind IS NULL
   AND units.normalized_fqn_tail IS NOT NULL
   AND (units.in_declarations = 1 OR units.in_definition_lookup = 1)
@@ -566,7 +567,7 @@ FROM main.workspace_file_anchor_rows AS anchors
 CROSS JOIN main.workspace_file_versions AS files
   ON files.input_kind = 'source'
  AND files.file_version_id = anchors.file_version_id
-LEFT JOIN main.csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
+
 CROSS JOIN selected_workspace_revisions AS selected
   ON selected.workspace_id = files.workspace_id
  AND selected.lang = files.lang
@@ -575,10 +576,10 @@ CROSS JOIN selected_workspace_revisions AS selected
 -- otherwise choose the language/generation index and filter variants later.
 CROSS JOIN main.blobs AS selected_blob INDEXED BY sqlite_autoindex_blobs_1
   ON selected_blob.blob_oid = files.blob_oid AND selected_blob.lang = files.lang
- AND selected_blob.parse_variant = COALESCE(decisions.decision_digest, x'')
+ AND selected_blob.parse_variant = COALESCE(files.decision_digest, x'')
 CROSS JOIN main.live_parsed_blobs AS live
   ON live.blob_id = selected_blob.id
- AND live.parse_variant = COALESCE(decisions.decision_digest, x'')
+ AND live.parse_variant = COALESCE(files.decision_digest, x'')
 CROSS JOIN main.code_units AS units INDEXED BY idx_code_units_anchored_normalized_tail
   ON units.blob_id = live.blob_id
  AND units.fq_anchor_kind = anchors.anchor_kind
@@ -608,8 +609,8 @@ CROSS JOIN main.workspace_file_versions AS files
  AND files.lang = selected.lang
  AND files.generation = selected.generation
  AND files.blob_oid = live.blob_oid
-LEFT JOIN main.csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
-WHERE live.parse_variant = COALESCE(decisions.decision_digest, x'')
+
+WHERE live.parse_variant = COALESCE(files.decision_digest, x'')
   AND units.fq_anchor_kind IS NULL
   AND units.exact_fqn_tail IS NOT NULL
   AND (units.in_declarations = 1 OR units.in_definition_lookup = 1)
@@ -635,12 +636,12 @@ CROSS JOIN main.workspace_file_versions AS files
  AND files.lang = selected.lang
  AND files.generation = selected.generation
  AND files.blob_oid = live.blob_oid
-LEFT JOIN main.csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
+
 CROSS JOIN main.workspace_file_anchor_rows AS anchors
   ON anchors.file_version_id = files.file_version_id
  AND anchors.anchor_kind = units.fq_anchor_kind
  AND anchors.anchor_pop = units.fq_anchor_pop
-WHERE live.parse_variant = COALESCE(decisions.decision_digest, x'')
+WHERE live.parse_variant = COALESCE(files.decision_digest, x'')
   AND units.fq_anchor_kind IS NOT NULL
   AND units.exact_fqn_tail IS NOT NULL
   AND (units.in_declarations = 1 OR units.in_definition_lookup = 1)
@@ -695,7 +696,7 @@ FROM main.workspace_file_anchor_rows AS anchors
 CROSS JOIN main.workspace_file_versions AS files
   ON files.input_kind = 'source'
  AND files.file_version_id = anchors.file_version_id
-LEFT JOIN main.csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
+
 CROSS JOIN selected_workspace_revisions AS selected
   ON selected.workspace_id = files.workspace_id
  AND selected.lang = files.lang
@@ -704,10 +705,10 @@ CROSS JOIN selected_workspace_revisions AS selected
 -- otherwise choose the language/generation index and filter variants later.
 CROSS JOIN main.blobs AS selected_blob INDEXED BY sqlite_autoindex_blobs_1
   ON selected_blob.blob_oid = files.blob_oid AND selected_blob.lang = files.lang
- AND selected_blob.parse_variant = COALESCE(decisions.decision_digest, x'')
+ AND selected_blob.parse_variant = COALESCE(files.decision_digest, x'')
 CROSS JOIN main.live_parsed_blobs AS live
   ON live.blob_id = selected_blob.id
- AND live.parse_variant = COALESCE(decisions.decision_digest, x'')
+ AND live.parse_variant = COALESCE(files.decision_digest, x'')
 CROSS JOIN main.code_units AS units INDEXED BY idx_code_units_anchored_package_type
   ON units.blob_id = live.blob_id
  AND units.fq_anchor_kind = anchors.anchor_kind
@@ -778,51 +779,43 @@ WHERE units.in_declarations = 1
            AND anchors.anchor_pop = units.fq_anchor_pop
        ));
 
--- Crate bindings use the same half-open revision boundary as file versions.
-CREATE TEMP VIEW IF NOT EXISTS selected_rust_crates AS
-SELECT selected.workspace_id, selected.lang, selected.generation, selected.revision,
-       versions.valid_from, versions.manifest_file_version_id, topologies.*
-FROM selected_workspace_revisions AS selected
-JOIN main.rust_crate_versions AS versions
-  ON versions.workspace_id = selected.workspace_id
- AND versions.lang = selected.lang AND versions.generation = selected.generation
-JOIN main.rust_crate_topologies AS topologies
-  ON topologies.topology_id = versions.topology_id
-WHERE versions.valid_from <= selected.revision
-  AND (versions.valid_until IS NULL OR selected.revision < versions.valid_until)
-  AND topologies.publication_state = 'complete';
-
-CREATE TEMP VIEW IF NOT EXISTS selected_rust_crate_containers AS
-SELECT crates.workspace_id, crates.lang, crates.generation, crates.revision,
-       crates.crate_key, modules.*, sources.blob_id, sources.scope_ordinal, sources.enum_scope_node_key, sources.rel_path, sources.source_kind, files.file_version_id
-FROM selected_rust_crates AS crates
-JOIN main.rust_crate_containers AS modules ON modules.topology_id = crates.topology_id
-JOIN main.rust_crate_container_sources AS sources USING(topology_id, container_path)
-JOIN selected_workspace_file_versions AS files
-  ON files.workspace_id = crates.workspace_id AND files.lang = crates.lang
- AND files.generation = crates.generation AND files.revision = crates.revision
- AND files.rel_path = sources.rel_path
-JOIN main.blobs AS blobs ON blobs.id = sources.blob_id
- AND blobs.blob_oid = files.blob_oid AND blobs.lang = files.lang
- AND blobs.generation = files.generation;
-
 -- Selection-owned rows shared by ordinary and resolution readers. Fill after
 -- installing selected_workspace_revisions; clear with those selection inputs.
+CREATE TEMP TABLE IF NOT EXISTS selected_rust_unverified_summaries(
+  summary_id INTEGER PRIMARY KEY
+) STRICT;
+
 CREATE TEMP TABLE IF NOT EXISTS selected_rust_unit_summaries(
  workspace_id TEXT NOT NULL, lang TEXT NOT NULL, generation INTEGER NOT NULL,
  revision INTEGER NOT NULL, unit_key BLOB NOT NULL, valid_from INTEGER NOT NULL,
- summary_id INTEGER NOT NULL, manifest_file_version_id INTEGER,
- topology_id INTEGER NOT NULL
+ summary_id INTEGER NOT NULL, manifest_file_version_id INTEGER
 ) STRICT;
 CREATE INDEX IF NOT EXISTS temp.selected_rust_unit_summaries_key
  ON selected_rust_unit_summaries(unit_key);
 CREATE INDEX IF NOT EXISTS temp.selected_rust_unit_summaries_summary
  ON selected_rust_unit_summaries(summary_id);
-CREATE INDEX IF NOT EXISTS temp.selected_rust_unit_summaries_topology
- ON selected_rust_unit_summaries(topology_id);
 -- MODULES' detached check seeks the selected workspace before its contexts.
 CREATE INDEX IF NOT EXISTS temp.selected_rust_unit_summaries_workspace
  ON selected_rust_unit_summaries(workspace_id, generation, unit_key);
+-- P1.3 roster certificate, Step C: bindings are cached once per retained
+-- selection. Steps A (both exact receipts discovery_complete) and B (no active
+-- route attempt at this revision) stay live per request. The state row carries
+-- the cached verdict, including the zero-binding case.
+CREATE TEMP TABLE IF NOT EXISTS selected_rust_roster_bindings(
+ unit_key BLOB PRIMARY KEY CHECK(length(unit_key)=32),
+ eligible INTEGER NOT NULL CHECK(eligible IN (0,1)),
+ manifest_file_version_id INTEGER
+) STRICT;
+CREATE TEMP TABLE IF NOT EXISTS selected_rust_roster_state(
+ roster_bindings_valid INTEGER NOT NULL CHECK(roster_bindings_valid IN (0,1))
+) STRICT;
+-- Missing admitted units retain their manifest path for scoped placement gaps.
+-- A NULL path denotes an unknown workspace-wide scope (including detached).
+CREATE TEMP TABLE IF NOT EXISTS selected_rust_missing_summaries(
+ unit_key BLOB PRIMARY KEY CHECK(length(unit_key)=32),
+ manifest_path TEXT
+) WITHOUT ROWID, STRICT;
+
 -- The function increments a connection-local Rust counter outside SQLite's
 -- transaction state. A rollback must never restore an earlier memo key.
 CREATE TEMP TRIGGER IF NOT EXISTS selected_rust_unit_summaries_insert_generation
@@ -839,10 +832,8 @@ BEGIN SELECT bifrost_selected_summary_bump(); END;
 -- the fill makes cyclic and diamond graphs produce one row per root and unit.
 CREATE TEMP TABLE IF NOT EXISTS selected_rust_unit_closure(
  root_unit_key BLOB NOT NULL, unit_key BLOB NOT NULL, summary_id INTEGER NOT NULL,
- topology_id INTEGER NOT NULL, workspace_id TEXT NOT NULL, generation INTEGER NOT NULL
+ workspace_id TEXT NOT NULL, generation INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX IF NOT EXISTS temp.selected_rust_unit_closure_topology
- ON selected_rust_unit_closure(root_unit_key, topology_id);
 CREATE INDEX IF NOT EXISTS temp.selected_rust_unit_closure_summary
  ON selected_rust_unit_closure(root_unit_key, summary_id);
 CREATE INDEX IF NOT EXISTS temp.selected_rust_unit_closure_dependents
@@ -856,20 +847,21 @@ SELECT workspace_id, lang, generation, revision, unit_key, valid_from, summary_i
 FROM selected_rust_unit_summaries;
 
 -- Summary members are selected through the same revision-valid summary and
--- must still be the selected source blob at the member's workspace path.
+-- require the selected source blob to match the recorded member input.
+-- selected_unit_member_blobs proves identity or Rust surface equivalence.
+-- Path probes seek within selected summaries before opening persisted members.
 CREATE TEMP VIEW IF NOT EXISTS selected_rust_unit_members AS
 SELECT units.workspace_id, units.lang, units.generation, units.revision,
        units.unit_key, units.summary_id, members.member_ordinal,
-       members.blob_id, members.rel_path, members.source_role,
-       files.file_version_id, files.blob_oid
-FROM selected_rust_unit_summaries AS units
+       attachment.blob_id, members.rel_path, members.source_role,
+       attachment.file_version_id, attachment.blob_oid
+FROM temp.selected_rust_unit_summaries AS units
 CROSS JOIN main.resolution_unit_summary_members AS members
   ON members.summary_id = units.summary_id
-CROSS JOIN selected_workspace_file_versions AS files
-  ON files.workspace_id = units.workspace_id AND files.lang = units.lang
- AND files.generation = units.generation AND files.rel_path = members.rel_path
-CROSS JOIN main.blobs AS blobs
-  ON blobs.id = members.blob_id AND blobs.blob_oid = files.blob_oid
- AND blobs.lang = files.lang AND blobs.generation = files.generation;
+CROSS JOIN temp.selected_unit_member_blobs AS attachment
+  ON attachment.summary_id = members.summary_id
+ AND attachment.member_ordinal = members.member_ordinal
+ AND attachment.workspace_id = units.workspace_id AND attachment.lang = units.lang
+ AND attachment.generation = units.generation AND attachment.revision = units.revision;
 
 -- Re-export traversal stays bounded even for an invalid cyclic route graph.

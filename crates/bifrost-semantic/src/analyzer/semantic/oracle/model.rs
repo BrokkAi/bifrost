@@ -519,11 +519,14 @@ pub struct OracleCallContext {
 impl OracleCallContext {
     pub fn bounded(mut calls: Vec<CallSiteHandle>, limits: OracleLimits) -> Self {
         let retained = limits.call_context_depth();
-        let truncated = !brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
+        // The refusal's verdict is the context's own: `reuse_verdict` reports
+        // it from `truncated`, and every reader that observes it joins it.
+        let truncated = brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
             calls.len(),
             retained,
         )
-        .allows(0);
+        .try_allow(0)
+        .is_err();
         if truncated {
             calls.drain(..calls.len() - retained);
         }
@@ -551,18 +554,19 @@ impl OracleCallContext {
         let mut calls = self.calls.to_vec();
         calls.push(call);
         let retained = limits.call_context_depth();
-        let truncated = self.truncated
-            || !brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
+        // As in `bounded`, the refusal's verdict is carried by `truncated`.
+        // Both checks still run as before, so the ambient marks they make are
+        // unchanged until the ambient channel is retired.
+        let over_limit = || {
+            brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
                 calls.len(),
                 retained,
             )
-            .allows(0);
-        if !brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
-            calls.len(),
-            retained,
-        )
-        .allows(0)
-        {
+            .try_allow(0)
+            .is_err()
+        };
+        let truncated = self.truncated || over_limit();
+        if over_limit() {
             calls.drain(..calls.len() - retained);
         }
         Self {
@@ -597,13 +601,7 @@ impl Default for OracleCallContext {
     }
 }
 
-/// Whether an observation sees the state immediately before or after all
-/// semantic effects attached to one program point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ObservationPhase {
-    BeforeEffects,
-    AfterEffects,
-}
+pub use brokk_bifrost_semantic_api::analyzer::semantic::observation::ObservationPhase;
 
 /// Stable symbolic procedure-boundary slots used by summaries and call
 /// bindings.  They are deliberately separate from a procedure's temporary
@@ -626,6 +624,28 @@ pub struct ProcedurePortHandle {
 }
 
 impl ProcedurePortHandle {
+    /// Enumerate input ports directly from their validating semantic values.
+    pub fn inputs(procedure: &ProcedureHandle) -> impl Iterator<Item = Self> + '_ {
+        let mut seen = std::collections::HashSet::new();
+        procedure
+            .semantics()
+            .values()
+            .iter()
+            .filter_map(move |value| {
+                let kind = match value.kind {
+                    SemanticValueKind::Receiver { .. } => ProcedurePortKind::Receiver,
+                    SemanticValueKind::Parameter { ordinal, .. } => {
+                        ProcedurePortKind::Parameter { ordinal }
+                    }
+                    _ => return None,
+                };
+                seen.insert(kind).then(|| Self {
+                    procedure: procedure.clone(),
+                    kind,
+                })
+            })
+    }
+
     pub fn new(
         procedure: ProcedureHandle,
         kind: ProcedurePortKind,
@@ -1095,6 +1115,7 @@ pub(super) fn collect_retained_model(
                         }
                     }
                     AccessPathRoot::CallResult(result) => {
+                        census.call_result(result);
                         census.procedure(result.callee());
                         census.context(result.caller_context());
                         census.context(result.callee_context());
@@ -1414,13 +1435,7 @@ pub enum AccessSelector {
     Index(IndexSelector),
 }
 
-/// Whether the retained selectors describe the entire path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AccessPathTail {
-    Exact,
-    /// One or more unknown or omitted selectors remain.
-    Summary,
-}
+pub use brokk_bifrost_semantic_api::analyzer::semantic::access_path::AccessPathTail;
 
 /// A bounded root-plus-selector access path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

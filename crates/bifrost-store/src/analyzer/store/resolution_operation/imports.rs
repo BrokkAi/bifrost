@@ -646,12 +646,19 @@ pub(super) fn selected_import_selector(
     Ok(Some(decode_import_selector(kind, source_name, local_name)))
 }
 
+pub(super) type ImportRouteMemo = super::super::selected_read_memo::ExactReadMemo<
+    (i64, u32),
+    Option<(Option<String>, Option<u32>)>,
+>;
+
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(super) fn selected_import_route(
     inventory: &super::super::resolution_selection::SelectedResolutionMountInventory<'_>,
     blob_id: i64,
     source: SelectedResolutionMountOrdinal,
     token: SemanticId,
+    memo: Option<&mut ImportRouteMemo>,
+    cancellation: &CancellationToken,
 ) -> Result<Option<SelectedImportRoute>> {
     let connection = inventory.connection();
     let (runtime_key, shared_id) = super::super::resolution_stage::lexical::semantic_cells(token);
@@ -690,18 +697,39 @@ pub(super) fn selected_import_route(
     let Some(token_key) = token.local_key() else {
         return Ok(None);
     };
-    let route = connection
-        .prepare_cached(
-            "SELECT import_route_kind,import_source_site FROM main.resolution_semantic_catalog
-             WHERE blob_id=?1 AND local_key=?2",
-        )?
-        .query_row(rusqlite::params![blob_id, token_key], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<u32>>(1)?,
-            ))
-        })
-        .optional()?;
+    let load =
+        || -> Result<_> {
+            Ok(connection
+            .prepare_cached(
+                "SELECT import_route_kind,import_source_site FROM main.resolution_semantic_catalog
+                 WHERE blob_id=?1 AND local_key=?2",
+            )?
+            .query_row(rusqlite::params![blob_id, token_key], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<u32>>(1)?))
+            })
+            .optional()?)
+        };
+    // Staged coordinates are always checked above; only immutable catalog rows
+    // are remembered for the duration of a single crate-context build.
+    let route = if let Some(memo) = memo {
+        let key = (blob_id, token_key);
+        if let Some(route) = memo.get(&key) {
+            route.clone()
+        } else {
+            let route = load()?;
+            let bytes = std::mem::size_of::<((i64, u32), Option<(Option<String>, Option<u32>)>)>()
+                + route
+                    .as_ref()
+                    .and_then(|(kind, _)| kind.as_ref())
+                    .map_or(0, String::capacity);
+            if !cancellation.is_cancelled() {
+                memo.insert_bounded_weighed(key, route.clone(), bytes);
+            }
+            route
+        }
+    } else {
+        load()?
+    };
     let Some((kind, source_site)) = route else {
         return Ok(None);
     };
@@ -877,12 +905,22 @@ pub(crate) fn read_route_at(
             ))),
         ));
     }
+    let kind: String = row.get(first + 4)?;
+    if !matches!(kind.as_str(), "named" | "glob") {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            first + 4,
+            rusqlite::types::Type::Text,
+            Box::new(StoreError::corrupt(format!(
+                "invalid root import kind {kind:?}"
+            ))),
+        ));
+    }
     Ok(ImportRoute {
         site: row.get(first)?,
         scope: row.get(first + 1)?,
         anchor,
         position: row.get(first + 3)?,
-        kind: row.get(first + 4)?,
+        kind,
         bound_name: row.get(first + 5)?,
         segments,
         demands,
@@ -990,6 +1028,22 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#15702: unknown persisted root import kinds bypassed the shared route reader"
+    )]
+    fn corrupt_root_import_kind_fails_closed() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch("INSERT INTO resolution_root_imports(blob_id,import_site,root_scope,anchor,kind,bound_name) VALUES(1,7,0,'lexical','named','x');").unwrap();
+        assert_eq!(route_at_site(&conn, 1, 7).unwrap().unwrap().kind, "named");
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE resolution_root_imports SET kind='bogus_kind'; PRAGMA ignore_check_constraints=OFF;").unwrap();
+        let error = route_at_site(&conn, 1, 7).unwrap_err();
+        assert!(error.is_corrupt(), "{error:?}");
+        assert!(error.to_string().contains("bogus_kind"), "{error}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#15587: an unrecognized persisted root import demand target kind was carried into the route"
     )]
     fn corrupt_demand_target_kind_fails_closed_while_the_check_constraint_exists() {
@@ -1044,7 +1098,7 @@ mod tests {
     #[brokk_bifrost_test_macros::hardwon(
         "#15587: an unrecognized persisted root import anchor bypassed validation in shared read_route_at"
     )]
-    fn corrupt_root_import_anchor_fails_closed_while_the_check_constraint_exists() {
+    fn corrupt_root_import_anchor_fails_closed() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
         conn.pragma_update(None, "foreign_keys", false).unwrap();
@@ -1060,22 +1114,11 @@ mod tests {
                 .query_row(params![1, 7], read_route)
         };
         assert_eq!(read(&conn).unwrap().anchor, "lexical");
-        assert!(
-            conn.execute(
-                "UPDATE resolution_root_imports SET anchor='bogus_anchor'",
-                []
-            )
-            .is_err()
-        );
-        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
-            .unwrap();
         conn.execute(
             "UPDATE resolution_root_imports SET anchor='bogus_anchor'",
             [],
         )
         .unwrap();
-        conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
-            .unwrap();
         let error: crate::analyzer::store::StoreError = read(&conn).unwrap_err().into();
         assert!(error.is_corrupt(), "{error:?}");
         assert!(error.to_string().contains("bogus_anchor"), "{error}");

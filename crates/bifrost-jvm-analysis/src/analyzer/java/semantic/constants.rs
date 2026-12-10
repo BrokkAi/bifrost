@@ -12,12 +12,12 @@ use tree_sitter::Node;
 use brokk_bifrost_analysis::analyzer::semantic::ValueFlowKind;
 use brokk_bifrost_jvm::java::{decoded_char_literal_value, decoded_string_literal_value};
 
-use crate::analyzer::java::semantic::numeric::{
-    JavaNumericLiteral, java_integral_binary, java_integral_comparison, java_integral_negate,
-    java_numeric_literal,
-};
+use crate::analyzer::java::semantic::numeric::{JavaNumericLiteral, java_numeric_literal};
 use crate::analyzer::java::semantic::syntax::{first_named_child, named_children};
 use crate::analyzer::java::semantic::*;
+use brokk_bifrost_semantic::analyzer::semantic::constant_eval::{
+    self, Binary, ConstantLanguage, Expression, Unary, Value,
+};
 
 /// A compile-time value. `Str` holds UTF-16 code units, so `charAt` and
 /// `length` follow Java exactly, surrogate pairs included.
@@ -134,6 +134,175 @@ fn local_initializer_value(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Domain {
+    Int,
+    Long,
+    Char,
+}
+
+struct JavaEvaluator<'a, 'tree, 'ctx> {
+    context: &'a LoweringContext<'tree, 'ctx>,
+    calls: &'a std::collections::HashMap<usize, JavaConstant>,
+}
+
+impl<'tree> ConstantLanguage for JavaEvaluator<'_, 'tree, '_> {
+    type Node = Node<'tree>;
+    type Domain = Domain;
+
+    fn expression(&mut self, node: Self::Node) -> Option<Expression<Self::Node, Domain>> {
+        let source = self.context.prepared.source();
+        let value = if let Some(literal) = java_numeric_literal(source, node) {
+            Some(JavaConstant::from_numeric(literal)?)
+        } else {
+            match node.kind() {
+                "character_literal" => Some(JavaConstant::Char(decoded_char_literal_value(
+                    node, source,
+                )?)),
+                "identifier" => {
+                    let (binding, kind) = self.context.lexical_reference_binding(node)?;
+                    if kind != ValueFlowKind::Local {
+                        return None;
+                    }
+                    Some(self.context.constant_locals.get(&binding)?.clone())
+                }
+                "method_invocation" => Some(self.calls.get(&node.id())?.clone()),
+                "parenthesized_expression" => {
+                    return Some(Expression::Inner(first_named_child(node)?));
+                }
+                "unary_expression" => {
+                    let op = match node.child_by_field_name("operator")?.kind() {
+                        "+" => Unary::Plus,
+                        "-" => Unary::Minus,
+                        "!" => Unary::Not,
+                        _ => return None,
+                    };
+                    return Some(Expression::Unary(op, node.child_by_field_name("operand")?));
+                }
+                "binary_expression" => {
+                    let op = match node.child_by_field_name("operator")?.kind() {
+                        "+" => Binary::Add,
+                        "-" => Binary::Subtract,
+                        "*" => Binary::Multiply,
+                        "/" => Binary::Divide,
+                        "%" => Binary::Remainder,
+                        "==" => Binary::Equal,
+                        "!=" => Binary::NotEqual,
+                        "<" => Binary::Less,
+                        "<=" => Binary::LessEqual,
+                        ">" => Binary::Greater,
+                        ">=" => Binary::GreaterEqual,
+                        _ => return None,
+                    };
+                    return Some(Expression::Binary(
+                        op,
+                        node.child_by_field_name("left")?,
+                        node.child_by_field_name("right")?,
+                    ));
+                }
+                _ => return None,
+            }
+        }?;
+        Some(Expression::Value(match value {
+            JavaConstant::Int(v) => Value::Integer(v.into(), Domain::Int),
+            JavaConstant::Long(v) => Value::Integer(v.into(), Domain::Long),
+            JavaConstant::Char(v) => Value::Integer(v.into(), Domain::Char),
+            JavaConstant::Bool(v) => Value::Boolean(v),
+            JavaConstant::Str(_) => return None,
+        }))
+    }
+    fn binding_domain(&self, _: Domain, target: Domain) -> Option<Domain> {
+        Some(target)
+    }
+    fn default_domain(&self, source: Domain, _: Domain) -> Domain {
+        source
+    }
+    fn binary_domain(&self, left: Domain, right: Domain) -> Option<Domain> {
+        Some(
+            if matches!(left, Domain::Long) || matches!(right, Domain::Long) {
+                Domain::Long
+            } else {
+                Domain::Int
+            },
+        )
+    }
+    fn unary_domain(&self, _: Unary, domain: Domain) -> Option<Domain> {
+        Some(if matches!(domain, Domain::Char) {
+            Domain::Int
+        } else {
+            domain
+        })
+    }
+    fn fits(&self, domain: Domain, value: i128) -> bool {
+        match domain {
+            Domain::Int => i32::try_from(value).is_ok(),
+            Domain::Long => i64::try_from(value).is_ok(),
+            Domain::Char => u16::try_from(value).is_ok(),
+        }
+    }
+    fn represent(&self, domain: Domain, value: i128) -> Option<i128> {
+        Some(match domain {
+            Domain::Int => (value as i32).into(),
+            Domain::Long => (value as i64).into(),
+            Domain::Char => (value as u16).into(),
+        })
+    }
+    fn divide(&self, _: Domain, left: i128, right: i128) -> Option<i128> {
+        left.checked_div(right)
+    }
+    fn remainder(&self, _: Domain, left: i128, right: i128) -> Option<i128> {
+        left.checked_rem(right)
+    }
+    fn complement(&self, _: Domain, _: i128) -> Option<i128> {
+        None
+    }
+    fn shift(&self, _: Binary, _: Domain, _: i128, _: Domain, _: i128, _: bool) -> Option<i128> {
+        None
+    }
+}
+
+fn numeric_constant<'tree>(
+    context: &LoweringContext<'tree, '_>,
+    calls: &std::collections::HashMap<usize, JavaConstant>,
+    root: Node<'tree>,
+) -> Option<JavaConstant> {
+    match constant_eval::evaluate(&mut JavaEvaluator { context, calls }, root)? {
+        Value::Integer(v, Domain::Int) => Some(JavaConstant::Int(i32::try_from(v).ok()?)),
+        Value::Integer(v, Domain::Long) => Some(JavaConstant::Long(i64::try_from(v).ok()?)),
+        Value::Integer(v, Domain::Char) => Some(JavaConstant::Char(u16::try_from(v).ok()?)),
+        Value::Boolean(v) => Some(JavaConstant::Bool(v)),
+    }
+}
+
+fn string_constant<'tree>(
+    context: &LoweringContext<'tree, '_>,
+    mut node: Node<'tree>,
+) -> Option<JavaConstant> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" => node = first_named_child(node)?,
+            "string_literal" => {
+                return Some(JavaConstant::Str(
+                    decoded_string_literal_value(node, context.prepared.source())?
+                        .encode_utf16()
+                        .collect(),
+                ));
+            }
+            "identifier" => {
+                let (binding, kind) = context.lexical_reference_binding(node)?;
+                if kind != ValueFlowKind::Local {
+                    return None;
+                }
+                return match context.constant_locals.get(&binding)? {
+                    JavaConstant::Str(value) => Some(JavaConstant::Str(value.clone())),
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+}
+
 impl<'tree> LoweringContext<'tree, '_> {
     /// Evaluate every candidate constant local in declaration order. A
     /// legal initializer reads only locals declared before it, so one pass in
@@ -216,133 +385,66 @@ impl<'tree> LoweringContext<'tree, '_> {
         &self,
         root: Node<'tree>,
     ) -> Option<JavaConstant> {
-        enum Step<'tree> {
-            Visit(Node<'tree>),
-            Apply(Node<'tree>),
-        }
-        let source = self.prepared.source();
-        let mut work = vec![Step::Visit(root)];
-        let mut values: Vec<JavaConstant> = Vec::new();
-        while let Some(step) = work.pop() {
-            match step {
-                Step::Visit(node) => {
-                    if let Some(literal) = java_numeric_literal(source, node) {
-                        values.push(JavaConstant::from_numeric(literal)?);
-                        continue;
-                    }
-                    match node.kind() {
-                        "character_literal" => {
-                            values.push(JavaConstant::Char(decoded_char_literal_value(
-                                node, source,
-                            )?));
-                        }
-                        "string_literal" => {
-                            let value = decoded_string_literal_value(node, source)?;
-                            values.push(JavaConstant::Str(value.encode_utf16().collect()));
-                        }
-                        "parenthesized_expression" => {
-                            work.push(Step::Visit(first_named_child(node)?));
-                        }
-                        "identifier" => {
-                            let (binding, kind) = self.lexical_reference_binding(node)?;
-                            if kind != ValueFlowKind::Local {
-                                return None;
-                            }
-                            values.push(self.constant_locals.get(&binding)?.clone());
-                        }
-                        "unary_expression" => {
-                            let operator = node.child_by_field_name("operator")?.kind();
-                            if !matches!(operator, "+" | "-" | "!") {
-                                return None;
-                            }
-                            work.push(Step::Apply(node));
-                            work.push(Step::Visit(node.child_by_field_name("operand")?));
-                        }
-                        "binary_expression"
-                            if node
-                                .child_by_field_name("operator")
-                                .is_some_and(|operator| {
-                                    matches!(
-                                        operator.kind(),
-                                        "+" | "-"
-                                            | "*"
-                                            | "/"
-                                            | "%"
-                                            | "=="
-                                            | "!="
-                                            | "<"
-                                            | "<="
-                                            | ">"
-                                            | ">="
-                                    )
-                                }) =>
-                        {
-                            work.push(Step::Apply(node));
-                            work.push(Step::Visit(node.child_by_field_name("right")?));
-                            work.push(Step::Visit(node.child_by_field_name("left")?));
-                        }
-                        "method_invocation" => {
-                            let receiver = node.child_by_field_name("object")?;
-                            let name = node_text(source, node.child_by_field_name("name")?)?;
-                            let arguments = named_children(node.child_by_field_name("arguments")?);
-                            if !STRING_INTRINSICS
-                                .iter()
-                                .any(|m| m.name == name && m.arity == arguments.len())
-                            {
-                                return None;
-                            }
-                            work.push(Step::Apply(node));
-                            for argument in arguments.into_iter().rev() {
-                                work.push(Step::Visit(argument));
-                            }
-                            work.push(Step::Visit(receiver));
-                        }
-                        _ => return None,
-                    }
+        // Fold intrinsic calls bottom-up before the shared evaluator reads
+        // them. Descend only through the expression kinds the evaluator
+        // admits, so an unsupported root (a lambda, say) costs nothing, and
+        // stop at the shared evaluator's work bound.
+        let mut calls = std::collections::HashMap::new();
+        let mut work = vec![(root, false)];
+        let mut budget = 4096_usize;
+        while let Some((node, visited)) = work.pop() {
+            if !visited {
+                budget = budget.checked_sub(1)?;
+                work.push((node, true));
+                let descend = match node.kind() {
+                    "parenthesized_expression" | "unary_expression" | "binary_expression" => true,
+                    // Only an allowlisted intrinsic call has operands worth
+                    // folding; checking the name first keeps a wide argument
+                    // list such as `List.of(...)` from being scheduled.
+                    "method_invocation" => self.string_intrinsic(node).is_some(),
+                    "argument_list" => true,
+                    _ => false,
+                };
+                if descend {
+                    let mut cursor = node.walk();
+                    work.extend(node.named_children(&mut cursor).map(|child| (child, false)));
                 }
-                Step::Apply(node) if node.kind() == "unary_expression" => {
-                    let operand = values.pop().expect("a visited unary operand has a value");
-                    let operator = node.child_by_field_name("operator")?.kind();
-                    values.push(match (operator, operand) {
-                        ("!", JavaConstant::Bool(value)) => JavaConstant::Bool(!value),
-                        ("!", _) => return None,
-                        ("-", operand) => {
-                            JavaConstant::from_numeric(java_integral_negate(operand.promoted()?)?)?
-                        }
-                        (_, operand) => JavaConstant::from_numeric(operand.promoted()?)?,
-                    });
-                }
-                Step::Apply(node) if node.kind() == "binary_expression" => {
-                    let right = values.pop().expect("a visited right operand has a value");
-                    let left = values.pop().expect("a visited left operand has a value");
-                    let operator = node.child_by_field_name("operator")?.kind();
-                    let (left, right) = (left.promoted()?, right.promoted()?);
-                    values.push(if matches!(operator, "+" | "-" | "*" | "/" | "%") {
-                        JavaConstant::from_numeric(java_integral_binary(operator, left, right)?)?
-                    } else {
-                        JavaConstant::Bool(java_integral_comparison(operator, left, right)?)
-                    });
-                }
-                Step::Apply(node) => {
-                    debug_assert_eq!(node.kind(), "method_invocation");
-                    let name = node_text(source, node.child_by_field_name("name")?)?;
-                    let arity = named_children(node.child_by_field_name("arguments")?).len();
-                    let arguments = values.split_off(values.len() - arity);
-                    let JavaConstant::Str(receiver) =
-                        values.pop().expect("a visited receiver has a value")
-                    else {
-                        return None;
-                    };
-                    let intrinsic = STRING_INTRINSICS
-                        .iter()
-                        .find(|m| m.name == name && m.arity == arity)
-                        .expect("Visit admitted only allowlisted calls");
-                    values.push((intrinsic.fold)(&receiver, &arguments)?);
+            } else if node.kind() == "method_invocation" {
+                let Some((intrinsic, args)) = self.string_intrinsic(node) else {
+                    continue;
+                };
+                let Some(JavaConstant::Str(receiver)) = node
+                    .child_by_field_name("object")
+                    .and_then(|n| string_constant(self, n))
+                else {
+                    continue;
+                };
+                let arguments: Option<Vec<_>> = args
+                    .into_iter()
+                    .map(|n| string_constant(self, n).or_else(|| numeric_constant(self, &calls, n)))
+                    .collect();
+                if let Some(value) = arguments.and_then(|args| (intrinsic.fold)(&receiver, &args)) {
+                    calls.insert(node.id(), value);
                 }
             }
         }
-        let value = values.pop();
-        debug_assert!(values.is_empty(), "every operand was consumed: {values:?}");
-        value
+        string_constant(self, root).or_else(|| numeric_constant(self, &calls, root))
+    }
+
+    /// The allowlisted intrinsic a call names, with its arguments. The name
+    /// is checked before the argument list is collected.
+    fn string_intrinsic(
+        &self,
+        node: Node<'tree>,
+    ) -> Option<(&'static StringIntrinsic, Vec<Node<'tree>>)> {
+        let name = node_text(self.prepared.source(), node.child_by_field_name("name")?)?;
+        if !STRING_INTRINSICS.iter().any(|m| m.name == name) {
+            return None;
+        }
+        let args = named_children(node.child_by_field_name("arguments")?);
+        let intrinsic = STRING_INTRINSICS
+            .iter()
+            .find(|m| m.name == name && m.arity == args.len())?;
+        Some((intrinsic, args))
     }
 }

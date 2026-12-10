@@ -11,8 +11,12 @@ use super::usize_to_i64;
 
 use crate::CancellationToken;
 
+use brokk_bifrost_store_api::language_adapter::SourceFactWriterKind;
+use brokk_bifrost_store_api::structural_vocabulary::structural_format_identity;
+
 use crate::analyzer::store::structural_vocabulary::STRUCTURAL_FACTS_VERSION;
 
+use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_core::analyzer::parsed_file::ParsedSourceFacts;
 
 use brokk_bifrost_core::analyzer::rust_facts::RustDeclarationBoundary;
@@ -215,6 +219,8 @@ pub(crate) fn lookup_occurrence_byte_span(
 }
 
 #[doc(hidden)]
+pub mod arena_json;
+#[doc(hidden)]
 pub mod declaration_read;
 mod declaration_visibility;
 #[doc(hidden)]
@@ -235,6 +241,11 @@ pub mod declaration_visibility_tests;
 mod go_tests;
 pub use brokk_bifrost_store_api::source_storage as storage_contracts;
 
+pub mod cpp;
+pub mod cpp_publication;
+pub mod cpp_publication_context;
+pub mod go;
+pub mod go_publication;
 pub mod java;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -246,10 +257,18 @@ pub mod java_publication;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod java_tests;
+pub mod js_ts;
+pub mod js_ts_publication;
+pub mod php;
+pub mod php_publication;
 pub mod python;
 pub mod python_publication;
 pub mod ruby;
 pub mod ruby_publication;
+pub mod rust;
+pub mod rust_publication;
+pub mod scala;
+pub mod scala_publication;
 #[cfg(any(test, feature = "test-support"))]
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -428,7 +447,7 @@ pub const IMPORT_SOURCE_LOCATIONS_SQL: &str = "
       JOIN source_rust_import_targets AS imports ON imports.blob_id = keys.id
       WHERE keys.blob_oid = ?1 AND keys.lang = 'rust' AND keys.parse_variant = ?4
         AND imports.ordinal = ?2 AND manifest.publication_state = 'complete'
-        AND manifest.facts_version = ?3
+        AND manifest.facts_version = ?3 AND manifest.structural_format_identity IS ?5
     ), source_occurrences AS MATERIALIZED (
       SELECT occurrence.*
       FROM requested
@@ -454,7 +473,7 @@ pub const RUST_DECLARATION_PROPERTY_MANIFEST_SQL: &str =
              FROM rust_published_fact_blobs AS keys
              JOIN source_fact_manifests AS manifest ON manifest.blob_id = keys.blob_id
              WHERE keys.blob_oid = ?1 AND keys.lang = 'rust' AND keys.parse_variant = ?4 AND keys.generation = ?2
-               AND manifest.facts_version = ?3";
+               AND manifest.facts_version = ?3 AND manifest.structural_format_identity IS ?5";
 
 #[doc(hidden)]
 pub const RUST_DECLARATION_PROPERTIES_SQL: &str =
@@ -531,6 +550,7 @@ pub(super) const RUST_PRIMARY_OCCURRENCES_AT_SQL: &str =
 #[doc(hidden)]
 pub const RUST_PRIMARY_CONTEXTS_AT_SQL: &str = "SELECT context.occurrence_id
        FROM source_rust_item_contexts AS context
+            INDEXED BY sqlite_autoindex_source_rust_item_contexts_2
       WHERE context.blob_id = ?1 AND context.provenance = 0
         AND context.start_byte <= ?2 AND ?2 < context.end_byte
       ORDER BY context.ordinal";
@@ -545,7 +565,8 @@ pub const RUST_PRIMARY_CONTEXT_MANIFEST_SQL: &str = "SELECT keys.blob_id
       WHERE keys.blob_oid = ?1 AND keys.lang = 'rust' AND keys.parse_variant = ?8 AND keys.generation = ?2
         AND manifest.publication_state = 'complete' AND manifest.facts_version = ?3
         AND item.facts_version = ?4 AND item.macro_facts_version = ?5
-        AND item.type_forms_version = ?6 AND item.macro_contexts_version = ?7";
+        AND item.type_forms_version = ?6 AND item.macro_contexts_version = ?7
+        AND manifest.structural_format_identity IS ?9";
 
 impl super::AnalyzerStore {
     /// Select query-side lexical context identities from canonical extents.
@@ -571,15 +592,20 @@ impl super::AnalyzerStore {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         super::require_current_generation(&tx, "rust", generation)?;
+        let format = structural_format_identity(Language::Rust);
         let blob_id: i64 = tx
             .query_row(
                 RUST_PRIMARY_CONTEXT_MANIFEST_SQL,
                 params![
-                    oid.to_string(), generation.get(), SOURCE_FACTS_VERSION,
+                    oid.to_string(),
+                    generation.get(),
+                    format.facts_version,
                     rust_items::RUST_ITEM_SOURCE_FACTS_VERSION,
                     rust_items::RUST_MACRO_FACTS_VERSION,
                     rust_items::RUST_TYPE_FORMS_VERSION,
-                    rust_items::RUST_MACRO_CONTEXTS_VERSION, key.variant,
+                    rust_items::RUST_MACRO_CONTEXTS_VERSION,
+                    key.variant,
+                    format.witness.as_ref().map(|w| w.as_slice()),
                 ],
                 |row| row.get(0),
             )
@@ -621,13 +647,25 @@ impl super::AnalyzerStore {
         let tx = conn.transaction()?;
         super::require_current_generation(&tx, "rust", generation)?;
         let boundary = usize_to_i64(boundary_ordinal)?;
-        let blob_id: Option<i64> = tx
-            .query_row(
-                "SELECT b.blob_id FROM rust_published_fact_blobs b
+        let identity = structural_format_identity(Language::Rust);
+        let format_admitted = super::rust_fact_format_admission_sql("b.blob_id", "?5", "?6");
+        let sql = format!(
+            "SELECT b.blob_id FROM rust_published_fact_blobs b
              JOIN source_rust_impl_census_files f ON f.blob_id=b.blob_id AND f.arguments_version=1
              JOIN source_rust_impl_census_boundaries c ON c.blob_id=b.blob_id AND c.ordinal=?4
-             WHERE b.blob_oid=?1 AND b.generation=?2 AND b.parse_variant=?3",
-                params![key.oid.to_string(), generation.get(), key.variant, boundary],
+             WHERE b.blob_oid=?1 AND b.generation=?2 AND b.parse_variant=?3 AND {format_admitted}"
+        );
+        let blob_id: Option<i64> = tx
+            .query_row(
+                &sql,
+                params![
+                    key.oid.to_string(),
+                    generation.get(),
+                    key.variant,
+                    boundary,
+                    identity.facts_version,
+                    identity.witness.as_ref().map(|w| w.as_slice())
+                ],
                 |row| row.get(0),
             )
             .optional()?;
@@ -672,10 +710,17 @@ impl super::AnalyzerStore {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         super::require_current_generation(&tx, "rust", generation)?;
+        let format = structural_format_identity(Language::Rust);
         let blob_id: i64 = tx
             .query_row(
                 RUST_DECLARATION_PROPERTY_MANIFEST_SQL,
-                params![oid.to_string(), generation.get(), SOURCE_FACTS_VERSION, key.variant],
+                params![
+                    oid.to_string(),
+                    generation.get(),
+                    format.facts_version,
+                    key.variant,
+                    format.witness.as_ref().map(|w| w.as_slice()),
+                ],
                 |row| row.get(0),
             )
             .optional()?
@@ -707,7 +752,7 @@ impl super::AnalyzerStore {
     /// A CodeUnit can occur more than once; callers must retain every source ID.
     /// None means cancellation, never absent property publication.
     #[doc(hidden)]
-    pub fn rust_declaration_properties<A: super::StoreLanguageAdapter>(
+    pub fn rust_declaration_properties<A: super::StoreLanguageAdapter + ?Sized>(
         &self,
         key: &super::BlobKey,
         generation: super::GenerationId,
@@ -722,14 +767,16 @@ impl super::AnalyzerStore {
         }
         self.read_blob_source_transaction(key, generation, |tx| {
         let oid_text = oid.to_string();
+        let format = structural_format_identity(Language::Rust);
         let publication = tx
             .query_row(
                 RUST_DECLARATION_PROPERTY_MANIFEST_SQL,
                 params![
                     oid_text,
                     generation.get(),
-                    SOURCE_FACTS_VERSION,
-                    key.variant
+                    format.facts_version,
+                    key.variant,
+                    format.witness.as_ref().map(|w| w.as_slice())
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
@@ -929,6 +976,7 @@ impl super::AnalyzerStore {
         let tx = conn.transaction()?;
         super::require_current_generation(&tx, "rust", generation)?;
         let oid = oid.to_string();
+        let format = structural_format_identity(Language::Rust);
         let mut statement = tx.prepare_cached(IMPORT_SOURCE_LOCATIONS_SQL)?;
         let mut locations = std::collections::BTreeMap::new();
         for &ordinal in ordinals {
@@ -940,8 +988,9 @@ impl super::AnalyzerStore {
                     params![
                         oid,
                         usize_to_i64(ordinal)?,
-                        SOURCE_FACTS_VERSION,
-                        key.variant
+                        format.facts_version,
+                        key.variant,
+                        format.witness.as_ref().map(|w| w.as_slice())
                     ],
                     |row| {
                         Ok((
@@ -985,6 +1034,70 @@ impl super::AnalyzerStore {
 /// so callers do not need to know which model version owns that vocabulary.
 #[doc(hidden)]
 pub const SOURCE_FACTS_VERSION: i64 = STRUCTURAL_FACTS_VERSION;
+
+/// A well-formed foreign source format is unavailable, not a corrupt publication.
+pub(super) fn require_expected_source_format(
+    version: i64,
+    witness: Option<&[u8]>,
+    expected: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+) -> Result<()> {
+    let tag =
+        brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity::TOKENIZED_MARKER;
+    let valid = match witness {
+        None => (1..tag).contains(&version),
+        Some(bytes) => version > tag && bytes.len() == 32,
+    };
+    if !valid {
+        return Err(StoreError::corrupt(
+            "invalid stored structural format identity",
+        ));
+    }
+    if version != expected.facts_version
+        || witness != expected.witness.as_ref().map(|w| w.as_slice())
+    {
+        return Err(StoreError::missing_required_source_facts(
+            "source publication has a different structural format",
+        ));
+    }
+    Ok(())
+}
+
+/// Distinguish a complete foreign format from a missing family marker after a
+/// header lookup misses. Called only on the miss path in the same snapshot.
+fn require_expected_source_format_if_complete(
+    conn: &rusqlite::Connection,
+    key: &super::BlobKey,
+    generation: super::GenerationId,
+    expected: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+) -> Result<()> {
+    let row: Option<(String, i64, Option<Vec<u8>>)> = conn.query_row(
+        "SELECT manifest.publication_state, manifest.facts_version, manifest.structural_format_identity
+         FROM blobs AS blob JOIN source_fact_manifests AS manifest ON manifest.blob_id=blob.id
+         JOIN blob_meta AS meta ON meta.blob_id=blob.id AND meta.lang=blob.lang AND meta.is_complete=1
+           AND meta.source_facts_version=manifest.facts_version
+         WHERE blob.blob_oid=?1 AND blob.lang=?2 AND blob.parse_variant=?3 AND blob.generation=?4",
+        params![key.oid.to_string(), key.lang, key.variant, generation.get()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    if let Some((state, version, witness)) = row
+        && state == "complete"
+    {
+        require_expected_source_format(version, witness.as_deref(), expected)?;
+    }
+    Ok(())
+}
+
+/// Admission for a blob-id projection. Keep the selected row's cursor or a
+/// read transaction alive through every dependent read, pinning the snapshot.
+/// Parameters: blob id, storage language, expected marker, witness, parse variant.
+pub(super) const ADMITTED_SOURCE_BLOB_SQL: &str = "SELECT blob.id FROM blobs AS blob
+ JOIN blob_meta AS meta ON meta.blob_id = blob.id AND meta.lang = blob.lang AND meta.is_complete = 1
+ JOIN source_fact_readiness AS ready ON ready.blob_id = blob.id AND ready.available = 1
+ JOIN source_fact_manifests AS manifest ON manifest.blob_id = blob.id
+ WHERE blob.id = ?1 AND blob.lang = ?2 AND blob.parse_variant = ?5
+   AND blob.generation = COALESCE((SELECT generation FROM analysis_epochs WHERE lang = blob.lang), 0)
+   AND manifest.publication_state = 'complete' AND manifest.facts_version = ?3
+   AND manifest.structural_format_identity IS ?4";
 
 /// The code a provenance is stored under in the arena (milestone 5, lane ST).
 /// The view `source_occurrences` turns it back into the label every statement
@@ -1217,6 +1330,14 @@ fn encode_structural_facts(
             }
             node_json.push(']');
         }
+        node_json.push(',');
+        push_json_optional(
+            &mut node_json,
+            node.call_site
+                .as_ref()
+                .filter(|site| site.callee_name_fixed_by_method_syntax)
+                .map(|_| 1u8),
+        );
         node_json.push(']');
     }
     node_json.push(']');
@@ -1319,6 +1440,110 @@ pub fn check_cancelled(cancellation: &CancellationToken) -> Result<()> {
     }
 }
 
+/// A language whose source facts publish one per-blob manifest row.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceManifestLanguage {
+    Cpp,
+    Go,
+    JavaDeclarations,
+    JsTs,
+    Php,
+    Python,
+    Ruby,
+    ScalaDeclarations,
+}
+
+impl SourceManifestLanguage {
+    /// The blob's declared requirement version, or NULL, and the rows and
+    /// bytes that the language's cost view recomputes from the written rows.
+    fn inputs_sql(self) -> &'static str {
+        match self {
+            Self::Cpp => {
+                "SELECT meta.cpp_source_version, cost.logical_rows, cost.payload_bytes
+                 FROM blob_meta AS meta LEFT JOIN source_cpp_fact_costs AS cost
+                   ON cost.blob_id = meta.blob_id WHERE meta.blob_id = ?1"
+            }
+            Self::Go => {
+                "SELECT meta.go_source_version, cost.logical_rows, cost.payload_bytes
+                 FROM blob_meta AS meta LEFT JOIN source_go_fact_costs AS cost
+                   ON cost.blob_id = meta.blob_id WHERE meta.blob_id = ?1"
+            }
+            Self::JavaDeclarations => {
+                "SELECT meta.java_source_version, cost.logical_rows, cost.payload_bytes
+                 FROM blob_meta AS meta LEFT JOIN source_java_declaration_costs AS cost
+                   ON cost.blob_id = meta.blob_id WHERE meta.blob_id = ?1"
+            }
+            Self::JsTs => {
+                "SELECT meta.js_ts_source_version, cost.logical_rows, cost.payload_bytes
+                 FROM blob_meta AS meta LEFT JOIN source_js_ts_fact_costs AS cost
+                   ON cost.blob_id = meta.blob_id WHERE meta.blob_id = ?1"
+            }
+            Self::Php => {
+                "SELECT meta.php_source_version, cost.logical_rows, cost.payload_bytes
+                 FROM blob_meta AS meta LEFT JOIN source_php_fact_costs AS cost
+                   ON cost.blob_id = meta.blob_id WHERE meta.blob_id = ?1"
+            }
+            Self::Python => {
+                "SELECT meta.python_source_version, cost.logical_rows, cost.payload_bytes
+                 FROM blob_meta AS meta LEFT JOIN source_python_costs AS cost
+                   ON cost.blob_id = meta.blob_id WHERE meta.blob_id = ?1"
+            }
+            Self::Ruby => {
+                "SELECT CASE WHEN meta.lang = 'ruby' THEN meta.ruby_source_version END,
+                        cost.logical_rows, cost.payload_bytes
+                 FROM blob_meta AS meta LEFT JOIN source_ruby_costs AS cost
+                   ON cost.blob_id = meta.blob_id WHERE meta.blob_id = ?1"
+            }
+            Self::ScalaDeclarations => {
+                "SELECT meta.scala_source_version, cost.logical_rows, cost.payload_bytes
+                 FROM blob_meta AS meta LEFT JOIN source_scala_declaration_costs AS cost
+                   ON cost.blob_id = meta.blob_id WHERE meta.blob_id = ?1"
+            }
+        }
+    }
+}
+
+/// Check a language manifest against the rows already written for its blob,
+/// immediately before the manifest insert. The blob must declare this
+/// language's facts at `facts_version`, and the manifest's accounting must
+/// equal what the language's cost view recomputes from the written rows. The
+/// Rust cost function and the SQL view are separate formulas, so their
+/// agreement is not guaranteed by construction (#15587 T1).
+#[doc(hidden)]
+pub fn require_source_manifest_inputs(
+    tx: &Transaction<'_>,
+    language: SourceManifestLanguage,
+    blob_id: i64,
+    facts_version: i64,
+    logical_rows: i64,
+    payload_bytes: i64,
+) -> Result<()> {
+    let inputs: Option<(Option<i64>, Option<i64>, Option<i64>)> = tx
+        .prepare_cached(language.inputs_sql())?
+        .query_row([blob_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    let Some((required_version, cost_rows, cost_bytes)) = inputs else {
+        return Err(StoreError::corrupt(format!(
+            "{language:?} source manifest for blob {blob_id} has no blob requirement"
+        )));
+    };
+    if required_version != Some(facts_version) {
+        return Err(StoreError::corrupt(format!(
+            "{language:?} source manifest for blob {blob_id} has facts version {facts_version}, \
+             but the blob requires {required_version:?}"
+        )));
+    }
+    if (cost_rows, cost_bytes) != (Some(logical_rows), Some(payload_bytes)) {
+        return Err(StoreError::corrupt(format!(
+            "{language:?} source manifest for blob {blob_id} records {logical_rows} rows and \
+             {payload_bytes} bytes, but its written rows cost {cost_rows:?} rows and \
+             {cost_bytes:?} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Insert one source table's typed rows and retain the source cancellation error.
 pub(super) fn insert_rows<R: super::row_batch::RowBindings>(
     tx: &Transaction<'_>,
@@ -1333,18 +1558,76 @@ pub(super) fn insert_rows<R: super::row_batch::RowBindings>(
     check_cancelled(cancellation)
 }
 
+/// Stream one source table's typed rows in bounded chunks.
+pub(super) fn insert_rows_iter<R: super::row_batch::RowBindings>(
+    tx: &Transaction<'_>,
+    insert_prefix: &str,
+    row_sql: &str,
+    rows: impl IntoIterator<Item = R>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    if !super::row_batch::insert_typed_rows_iter(tx, insert_prefix, row_sql, rows, cancellation)? {
+        return Err(cancelled());
+    }
+    check_cancelled(cancellation)
+}
+
+/// Stream one source table's fallible typed rows in bounded chunks.
+pub(super) fn insert_try_rows_iter<R: super::row_batch::RowBindings>(
+    tx: &Transaction<'_>,
+    insert_prefix: &str,
+    row_sql: &str,
+    rows: impl IntoIterator<Item = Result<R>>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    if !super::row_batch::insert_typed_try_rows_iter(
+        tx,
+        insert_prefix,
+        row_sql,
+        rows,
+        cancellation,
+    )? {
+        return Err(cancelled());
+    }
+    check_cancelled(cancellation)
+}
+
 /// A language's paired accounting and insertion operations for canonical source facts.
 ///
-/// Adapters bind this capability in their language-owned publication module. The
-/// store passes its transaction to the writer and retains ownership of common
-/// manifest creation, complete cost summation, and publication sealing.
+/// Adapters name their capability with `SourceFactWriterKind`; the store maps it
+/// to one of these writers. The store passes its transaction to the writer and
+/// retains ownership of common manifest creation, complete cost summation, and
+/// publication sealing.
 #[derive(Debug)]
-pub struct SourceFactStorage {
+pub(crate) struct SourceFactStorage {
     // `None` means this capability does not own a populated family in the input.
-    #[doc(hidden)]
-    pub cost: fn(&ParsedSourceFacts) -> Option<(usize, usize)>,
-    #[doc(hidden)]
-    pub insert: fn(&Transaction<'_>, i64, &ParsedSourceFacts, &CancellationToken) -> Result<()>,
+    pub(crate) cost: fn(&ParsedSourceFacts) -> Option<(usize, usize)>,
+    pub(crate) insert:
+        fn(&Transaction<'_>, i64, &ParsedSourceFacts, &CancellationToken) -> Result<()>,
+}
+
+fn writer_storage(kind: SourceFactWriterKind) -> &'static SourceFactStorage {
+    match kind {
+        SourceFactWriterKind::Rust => &rust_publication::SOURCE_STORAGE,
+        SourceFactWriterKind::Go => &go_publication::SOURCE_STORAGE,
+        SourceFactWriterKind::Python => &python_publication::SOURCE_STORAGE,
+        SourceFactWriterKind::Java => &java_publication::SOURCE_STORAGE,
+        SourceFactWriterKind::Scala => &scala_publication::SOURCE_STORAGE,
+        SourceFactWriterKind::Cpp => &cpp_publication::SOURCE_STORAGE,
+        SourceFactWriterKind::Php => &php_publication::SOURCE_STORAGE,
+        SourceFactWriterKind::Ruby => &ruby_publication::SOURCE_STORAGE,
+        SourceFactWriterKind::JsTs => &js_ts_publication::SOURCE_STORAGE,
+    }
+}
+
+/// The family cost one writer kind reports for `facts`; `None` when the facts
+/// hold no populated family that the writer owns.
+#[doc(hidden)]
+pub fn source_fact_family_cost(
+    kind: SourceFactWriterKind,
+    facts: &ParsedSourceFacts,
+) -> Option<(usize, usize)> {
+    (writer_storage(kind).cost)(facts)
 }
 
 /// Return the admission accounting for canonical source facts.
@@ -1352,12 +1635,30 @@ pub struct SourceFactStorage {
 /// Count occurrence/declaration/structural families, canonical module rows,
 /// and the canonical import parents and children. Generic/Rust projection rows
 /// are counted separately. Exact native and metadata bridges belong to the
-/// common publication; optional declaration visibility owns its marker and rows.
+/// common publication; optional declaration visibility charges its marker row,
+/// while the labels live on declaration rows.
 /// Payload accounting includes UTF-8 labels and optional textual fields, but
 /// not source bytes or numeric attributes. Each language family writes its own
 /// manifest from the same `cost` function, so the totals agree by construction.
 #[doc(hidden)]
 pub fn source_fact_cost(
+    writer: Option<SourceFactWriterKind>,
+    facts: &ParsedSourceFacts,
+    declaration_units: &[(
+        brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId,
+        i64,
+    )],
+    metadata_links: &[(SourceDeclarationId, i64, i64)],
+) -> (usize, usize) {
+    source_fact_cost_with_storage(
+        writer.map(writer_storage),
+        facts,
+        declaration_units,
+        metadata_links,
+    )
+}
+
+fn source_fact_cost_with_storage(
     storage: Option<&SourceFactStorage>,
     facts: &ParsedSourceFacts,
     declaration_units: &[(
@@ -1483,19 +1784,49 @@ fn source_import_counts(facts: &ParsedSourceFacts) -> SourceImportCounts {
         })
 }
 
+/// Prepared links between source declarations and stored metadata.
+#[derive(Default)]
+pub(super) struct SourceDeclarationLinks<'a> {
+    pub declaration_units: &'a [(SourceDeclarationId, i64)],
+    pub metadata_links: &'a [(SourceDeclarationId, i64, i64)],
+}
+
 /// Insert and seal one complete canonical source-facts publication.
 pub(super) fn insert_source_facts_tx(
+    writer: Option<SourceFactWriterKind>,
+    tx: &Transaction<'_>,
+    blob_id: i64,
+    identity: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+    facts: &ParsedSourceFacts,
+    links: SourceDeclarationLinks<'_>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    insert_source_facts_with_storage_tx(
+        writer.map(writer_storage),
+        tx,
+        blob_id,
+        identity,
+        facts,
+        links,
+        cancellation,
+    )
+}
+
+/// Like `insert_source_facts_tx`, with the family writer given directly. Store
+/// tests supply a fixture writer that no adapter can name.
+pub(super) fn insert_source_facts_with_storage_tx(
     storage: Option<&SourceFactStorage>,
     tx: &Transaction<'_>,
     blob_id: i64,
+    identity: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
     facts: &ParsedSourceFacts,
-    declaration_units: &[(
-        brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId,
-        i64,
-    )],
-    metadata_links: &[(SourceDeclarationId, i64, i64)],
+    links: SourceDeclarationLinks<'_>,
     cancellation: &CancellationToken,
 ) -> Result<()> {
+    let SourceDeclarationLinks {
+        declaration_units,
+        metadata_links,
+    } = links;
     check_cancelled(cancellation)?;
     // Every SourceFacts table, including those the language hooks write, is a
     // child of the manifest inserted below as `building` in this transaction.
@@ -1509,19 +1840,20 @@ pub(super) fn insert_source_facts_tx(
     facts.assert_storable();
     let source_bytes = usize_to_i64(facts.source_bytes)?;
     let (logical_rows, payload_bytes) =
-        source_fact_cost(storage, facts, declaration_units, metadata_links);
+        source_fact_cost_with_storage(storage, facts, declaration_units, metadata_links);
     let imports = source_import_counts(facts);
     tx.prepare_cached(
         "INSERT INTO source_fact_manifests(
-           blob_id, facts_version, source_bytes, occurrence_count,
+           blob_id, facts_version, structural_format_identity, source_bytes, occurrence_count,
            declaration_count, declaration_unit_count, node_count, role_count,
            occurrence_role_count, import_count, import_segment_count, import_scope_count,
            import_prefix_count, logical_rows, payload_bytes, metadata_bridge_count, native_bridge_count, publication_state
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'building')",
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'building')",
     )?
     .execute(params![
             blob_id,
-            SOURCE_FACTS_VERSION,
+            identity.facts_version,
+            identity.witness.as_ref().map(|w| w.as_slice()),
             source_bytes,
             usize_to_i64(facts.occurrences.occurrence_count())?,
             usize_to_i64(facts.occurrences.declaration_count())?,
@@ -1559,104 +1891,148 @@ pub(super) fn insert_source_facts_tx(
         encode_occurrence_arena(facts.occurrences.occurrences()),
     ])?;
 
-    let mut import_statement = tx.prepare_cached(
+    insert_try_rows_iter(
+        tx,
         "INSERT INTO source_imports(blob_id, import_id, statement, is_wildcard, is_global,
             identifier, alias, path_kind, declaration_occurrence_id, target_occurrence_id,
             alias_occurrence_id, has_structured_path, is_macro_use,
             declaration_start_byte, declaration_end_byte, target_start_byte, target_end_byte,
-            alias_start_byte, alias_end_byte)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-    )?;
-    let mut segments = tx.prepare_cached(
-        "INSERT INTO source_import_segments(blob_id, import_id, ordinal, segment)
-         VALUES(?1, ?2, ?3, ?4)",
-    )?;
-    let mut scopes = tx.prepare_cached(
-        "INSERT INTO source_import_scopes(blob_id, import_id, ordinal, occurrence_id,
-            start_byte, end_byte)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-    )?;
-    let mut prefixes = tx.prepare_cached(
-        "INSERT INTO source_import_prefixes(blob_id, import_id, ordinal, prefix)
-         VALUES(?1, ?2, ?3, ?4)",
-    )?;
-    for (index, import) in facts.imports.iter().enumerate() {
-        check_cancelled(cancellation)?;
-        let import_id = usize_to_i64(index)?;
-        import_statement.execute(params![
-            blob_id,
-            import_id,
-            &import.statement,
-            i64::from(import.is_wildcard),
-            i64::from(import.is_global),
-            &import.identifier,
-            &import.alias,
-            import
-                .path
-                .as_ref()
-                .and_then(|path| path.kind)
-                .map(|kind| kind.persist_tag()),
-            i64::from(import.declaration.get()),
-            import.target.map(|id| i64::from(id.get())),
-            import.alias_occurrence.map(|id| i64::from(id.get())),
-            i64::from(import.path.is_some()),
-            i64::from(import.is_macro_use),
-            usize_to_i64(span_of(import.declaration).0)?,
-            usize_to_i64(span_of(import.declaration).1)?,
-            import
-                .target
-                .map(span_of)
-                .map(|(start, _)| start)
-                .map(usize_to_i64)
-                .transpose()?,
-            import
-                .target
-                .map(span_of)
-                .map(|(_, end)| end)
-                .map(usize_to_i64)
-                .transpose()?,
-            import
-                .alias_occurrence
-                .map(span_of)
-                .map(|(start, _)| start)
-                .map(usize_to_i64)
-                .transpose()?,
-            import
-                .alias_occurrence
-                .map(span_of)
-                .map(|(_, end)| end)
-                .map(usize_to_i64)
-                .transpose()?,
-        ])?;
-        let Some(path) = &import.path else {
-            continue;
-        };
-        for (ordinal, segment) in path.segments.iter().enumerate() {
-            check_cancelled(cancellation)?;
-            segments.execute(params![blob_id, import_id, usize_to_i64(ordinal)?, segment])?;
-        }
-        for (ordinal, scope) in path.lexical_scopes.iter().enumerate() {
-            check_cancelled(cancellation)?;
-            let (scope_start, scope_end) = span_of(*scope);
-            scopes.execute(params![
+            alias_start_byte, alias_end_byte) VALUES",
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        facts.imports.iter().enumerate().map(|(index, import)| {
+            let import_id = usize_to_i64(index)?;
+            Ok((
                 blob_id,
                 import_id,
-                usize_to_i64(ordinal)?,
-                i64::from(scope.get()),
-                usize_to_i64(scope_start)?,
-                usize_to_i64(scope_end)?,
-            ])?;
-        }
-        for (ordinal, prefix) in path.lexical_prefixes.iter().enumerate() {
-            check_cancelled(cancellation)?;
-            prefixes.execute(params![blob_id, import_id, usize_to_i64(ordinal)?, prefix])?;
-        }
-    }
-    drop(import_statement);
-    drop(segments);
-    drop(scopes);
-    drop(prefixes);
+                &import.statement,
+                i64::from(import.is_wildcard),
+                i64::from(import.is_global),
+                &import.identifier,
+                &import.alias,
+                import
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.kind)
+                    .map(|kind| kind.persist_tag()),
+                i64::from(import.declaration.get()),
+                import.target.map(|id| i64::from(id.get())),
+                import.alias_occurrence.map(|id| i64::from(id.get())),
+                i64::from(import.path.is_some()),
+                i64::from(import.is_macro_use),
+                usize_to_i64(span_of(import.declaration).0)?,
+                usize_to_i64(span_of(import.declaration).1)?,
+                import
+                    .target
+                    .map(span_of)
+                    .map(|(start, _)| start)
+                    .map(usize_to_i64)
+                    .transpose()?,
+                import
+                    .target
+                    .map(span_of)
+                    .map(|(_, end)| end)
+                    .map(usize_to_i64)
+                    .transpose()?,
+                import
+                    .alias_occurrence
+                    .map(span_of)
+                    .map(|(start, _)| start)
+                    .map(usize_to_i64)
+                    .transpose()?,
+                import
+                    .alias_occurrence
+                    .map(span_of)
+                    .map(|(_, end)| end)
+                    .map(usize_to_i64)
+                    .transpose()?,
+            ))
+        }),
+        cancellation,
+    )?;
 
+    insert_try_rows_iter(
+        tx,
+        "INSERT INTO source_import_segments(blob_id, import_id, ordinal, segment) VALUES",
+        "(?, ?, ?, ?)",
+        facts
+            .imports
+            .iter()
+            .enumerate()
+            .flat_map(|(index, import)| {
+                import.path.iter().flat_map(move |path| {
+                    path.segments
+                        .iter()
+                        .enumerate()
+                        .map(move |(ordinal, segment)| {
+                            Ok((
+                                blob_id,
+                                usize_to_i64(index)?,
+                                usize_to_i64(ordinal)?,
+                                segment,
+                            ))
+                        })
+                })
+            }),
+        cancellation,
+    )?;
+
+    insert_try_rows_iter(
+        tx,
+        "INSERT INTO source_import_scopes(blob_id, import_id, ordinal, occurrence_id,
+            start_byte, end_byte) VALUES",
+        "(?, ?, ?, ?, ?, ?)",
+        facts
+            .imports
+            .iter()
+            .enumerate()
+            .flat_map(|(index, import)| {
+                import.path.iter().flat_map(move |path| {
+                    path.lexical_scopes
+                        .iter()
+                        .enumerate()
+                        .map(move |(ordinal, scope)| {
+                            let (scope_start, scope_end) = span_of(*scope);
+                            Ok((
+                                blob_id,
+                                usize_to_i64(index)?,
+                                usize_to_i64(ordinal)?,
+                                i64::from(scope.get()),
+                                usize_to_i64(scope_start)?,
+                                usize_to_i64(scope_end)?,
+                            ))
+                        })
+                })
+            }),
+        cancellation,
+    )?;
+
+    insert_try_rows_iter(
+        tx,
+        "INSERT INTO source_import_prefixes(blob_id, import_id, ordinal, prefix) VALUES",
+        "(?, ?, ?, ?)",
+        facts
+            .imports
+            .iter()
+            .enumerate()
+            .flat_map(|(index, import)| {
+                import.path.iter().flat_map(move |path| {
+                    path.lexical_prefixes
+                        .iter()
+                        .enumerate()
+                        .map(move |(ordinal, prefix)| {
+                            Ok((
+                                blob_id,
+                                usize_to_i64(index)?,
+                                usize_to_i64(ordinal)?,
+                                prefix,
+                            ))
+                        })
+                })
+            }),
+        cancellation,
+    )?;
+
+    let visibility_labels = declaration_visibility::labels_by_declaration(facts);
     let mut declarations = Vec::new();
     for (index, declaration) in facts.occurrences.declarations().iter().enumerate() {
         check_cancelled(cancellation)?;
@@ -1694,6 +2070,7 @@ pub(super) fn insert_source_facts_tx(
                 .map(|range| usize_to_i64(range.end_line))
                 .transpose()?,
             i64::from(provenance_code(occurrence.provenance)),
+            visibility_labels[index],
         ));
     }
     insert_rows(
@@ -1703,9 +2080,9 @@ pub(super) fn insert_source_facts_tx(
            lexical_kind, lexical_identifier,
            start_byte, end_byte, start_line, end_line,
            name_start_byte, name_end_byte, name_start_line, name_end_line,
-           provenance
+           provenance, visibility
          ) VALUES",
-        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &declarations,
         cancellation,
     )?;
@@ -1785,6 +2162,25 @@ pub(super) fn insert_source_facts_tx(
     }
 
     check_cancelled(cancellation)?;
+    let identity_matches: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM source_fact_manifests AS manifest
+         JOIN blob_meta AS meta ON meta.blob_id = manifest.blob_id
+         WHERE manifest.blob_id = ?1 AND manifest.publication_state = 'building'
+           AND meta.source_facts_version = ?2 AND manifest.facts_version = ?2
+           AND manifest.structural_format_identity IS ?3)",
+        params![
+            blob_id,
+            identity.facts_version,
+            identity.witness.as_ref().map(|w| w.as_slice())
+        ],
+        |row| row.get(0),
+    )?;
+    if !identity_matches {
+        return Err(StoreError::corrupt(format!(
+            "source format identity mismatch for blob {blob_id}"
+        )));
+    }
+    crate::cache_db::seal_validation::validate_source_fact_seal(tx, blob_id)?;
     super::publication::seal(tx, "source_fact_manifests", "blob_id", blob_id, &[])?;
     check_cancelled(cancellation)?;
     Ok(())
@@ -1801,7 +2197,11 @@ pub(crate) const REFERENCE_NAMES_IN_FILES_SQL: &str = r#"
 WITH files AS MATERIALIZED (
  SELECT request.key AS ordinal, blob.id AS blob_id,
         EXISTS (SELECT 1 FROM source_fact_readiness visibility
-                WHERE visibility.blob_id=blob.id AND visibility.available=1) AS available
+                WHERE visibility.blob_id=blob.id AND visibility.available=1)
+        AND EXISTS (SELECT 1 FROM resolution_fragment_interiors interior
+                    JOIN resolution_producer_epochs epoch ON epoch.lang=interior.lang
+                    WHERE interior.blob_id=blob.id AND interior.publication_state='complete'
+                    AND interior.producer_epoch=epoch.producer_epoch) AS available
  FROM json_each(?1) request
  LEFT JOIN workspace_file_versions source
    ON source.workspace_id=json_extract(request.value,'$[0]')
@@ -1810,10 +2210,9 @@ WITH files AS MATERIALIZED (
   AND source.rel_path=json_extract(request.value,'$[4]') AND source.input_kind='source'
   AND source.valid_from<=json_extract(request.value,'$[3]')
   AND (source.valid_until IS NULL OR json_extract(request.value,'$[3]')<source.valid_until)
- LEFT JOIN csharp_file_version_decisions decisions ON decisions.file_version_id=source.file_version_id
  LEFT JOIN blobs blob ON blob.blob_oid=source.blob_oid
   AND blob.lang=source.lang AND blob.generation=source.generation
-  AND blob.parse_variant=COALESCE(decisions.decision_digest,x'')
+  AND blob.parse_variant=COALESCE(source.decision_digest,x'')
 ), references_by_name AS (
  SELECT files.ordinal,
         CASE WHEN substr(name.spelling,1,2)='r#' THEN substr(name.spelling,3)
@@ -1821,7 +2220,7 @@ WITH files AS MATERIALIZED (
  FROM files
  JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=files.blob_id
  JOIN resolution_identities name ON name.id=lookup.identity_id
- WHERE EXISTS (SELECT 1 FROM resolution_semantic_sites site
+ WHERE files.available=1 AND EXISTS (SELECT 1 FROM resolution_semantic_sites site
                WHERE site.blob_id=files.blob_id AND site.semantic_role='reference')
 )
 SELECT ordinal, NULL, available FROM files
@@ -1883,7 +2282,7 @@ impl super::AnalyzerStore {
         }
         if !unavailable.is_empty() {
             return Err(StoreError::new(format!(
-                "reference names in files: source facts are not published for {unavailable:?}"
+                "reference names in files: source facts or current resolution are not published for {unavailable:?}"
             )));
         }
         Ok(result)
@@ -1906,12 +2305,7 @@ mod roundtrip_properties {
     use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
     use brokk_bifrost_core::compact_graph::CompactRows;
 
-    #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
-    fn source_families_roundtrip_distinct_ranges_flags_and_import_counts() {
+    fn seal_fixture_facts() -> ParsedSourceFacts {
         let occurrence =
             |start_byte, end_byte, start_line, end_line, provenance| SourceOccurrence {
                 range: Range {
@@ -1992,7 +2386,7 @@ mod roundtrip_properties {
             name: Some(id(1)),
         })
         .collect();
-        let facts = ParsedSourceFacts {
+        ParsedSourceFacts {
             js_ts: None,
             php: None,
             cpp: None,
@@ -2040,7 +2434,63 @@ mod roundtrip_properties {
             }],
             generic_imports: vec![],
             rust_import_contexts: vec![],
-        };
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: publication must reject injected child corruption and roll back"
+    )]
+    fn seal_writer_fault_rolls_back() {
+        let facts = seal_fixture_facts();
+        for (fault, expected_error) in [
+            (
+                "CREATE TRIGGER inject_bad_import AFTER INSERT ON source_imports BEGIN UPDATE source_imports SET has_structured_path=0 WHERE blob_id=NEW.blob_id; END;",
+                "canonical import path availability is inconsistent",
+            ),
+            (
+                "CREATE TRIGGER inject_missing_metadata AFTER INSERT ON source_structural_facts BEGIN UPDATE blob_meta SET metadata_bridges_required=1 WHERE blob_id=NEW.blob_id; UPDATE source_fact_manifests SET metadata_bridge_count=NULL WHERE blob_id=NEW.blob_id; END;",
+                "source metadata bridge requirement is missing",
+            ),
+            (
+                "CREATE TRIGGER inject_missing_native AFTER INSERT ON source_structural_facts BEGIN UPDATE blob_meta SET native_bridges_required=1 WHERE blob_id=NEW.blob_id; UPDATE source_fact_manifests SET native_bridge_count=NULL WHERE blob_id=NEW.blob_id; END;",
+                "source native declaration bridge requirement is missing",
+            ),
+        ] {
+            let facts = facts.clone();
+            let directory = tempfile::tempdir().unwrap();
+            let store = AnalyzerStore::open_persistent(&directory.path().join("fault.db")).unwrap();
+            store.conn.execute(move |conn| {
+            // Let the injected corruption reach the final writer boundary.
+            conn.execute_batch("DROP TRIGGER common_source_requirements_are_immutable; DROP TRIGGER source_fact_metadata_bridge_count_is_immutable; DROP TRIGGER source_fact_native_bridge_count_is_immutable;").unwrap();
+            conn.execute_batch(fault).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO blobs(blob_oid,lang) VALUES('1111111111111111111111111111111111111111','fixture')", []).unwrap();
+            let blob_id = tx.last_insert_rowid();
+            tx.execute("INSERT INTO blob_meta(blob_id, lang, contains_tests, content_package,
+                stored_unit_count, range_count, signature_count, signature_metadata_count,
+                supertype_count, child_count, import_statement_count, type_identifier_count, is_complete, source_facts_version)
+                VALUES(?1, (SELECT lang FROM blobs WHERE id = ?1), 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 1, ?2)",
+                params![blob_id, SOURCE_FACTS_VERSION]).unwrap();
+            let error = insert_source_facts_tx(None, &tx, blob_id, brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity::new(SOURCE_FACTS_VERSION, None), &facts, SourceDeclarationLinks::default(), &CancellationToken::new()).unwrap_err();
+            assert_eq!(error.kind, brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt);
+            assert!(error.to_string().contains(expected_error), "{error}");
+            tx.rollback().unwrap();
+            for table in ["blobs", "source_fact_manifests"] {
+                let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+                assert_eq!(count, 0);
+            }
+        });
+        }
+    }
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn source_families_roundtrip_distinct_ranges_flags_and_import_counts() {
+        let identity = structural_format_identity(Language::Python);
+        let facts = seal_fixture_facts();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("source.db");
         let store = AnalyzerStore::open_persistent(&path).unwrap();
@@ -2049,19 +2499,23 @@ mod roundtrip_properties {
             let facts = stored_facts;
             let tx = conn.transaction().unwrap();
             tx.execute(
-                "INSERT INTO blobs(blob_oid, lang) VALUES(?1, 'fixture')",
+                "INSERT INTO blobs(blob_oid, lang) VALUES(?1, 'python')",
                 ["1111111111111111111111111111111111111111"],
             )
             .unwrap();
             let blob_id = tx.last_insert_rowid();
-            super::super::tests::roundtrip_blob_meta(&tx, blob_id, "");
+            tx.execute("INSERT INTO blob_meta(blob_id, lang, contains_tests, content_package,
+                stored_unit_count, range_count, signature_count, signature_metadata_count,
+                supertype_count, child_count, import_statement_count, type_identifier_count, is_complete, source_facts_version)
+                VALUES(?1, (SELECT lang FROM blobs WHERE id = ?1), 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 1, ?2)",
+                params![blob_id, identity.facts_version]).unwrap();
             insert_source_facts_tx(
                 None,
                 &tx,
                 blob_id,
+                identity,
                 &facts,
-                &[],
-                &[],
+                SourceDeclarationLinks::default(),
                 &CancellationToken::new(),
             )
             .unwrap();
@@ -2148,7 +2602,7 @@ mod roundtrip_properties {
         assert_eq!(storage, ("blob".to_owned(), true, "array".to_owned()));
         let encoded: serde_json::Value = serde_json::from_str(&nodes).unwrap();
         for (index, node) in encoded.as_array().unwrap().iter().enumerate() {
-            assert_eq!(node.as_array().unwrap().len(), 29);
+            assert_eq!(node.as_array().unwrap().len(), 30);
             // Position 26 is the callee spelling, absent for a written callee.
             assert!(node[26].is_null());
             // Position 27 is the optional orthogonal secondary normalized kind.
@@ -2167,7 +2621,29 @@ mod roundtrip_properties {
         assert_eq!(encoded[0][25], serde_json::json!("class"));
         assert!(encoded[1][24].is_null());
         assert!(encoded[1][25].is_null());
+        let mut with_certificate = encoded.clone();
+        with_certificate[3][29] = serde_json::json!(1);
+        let certified = decode_structural_nodes(&with_certificate.to_string()).unwrap();
+        assert!(
+            certified[3]
+                .call_site
+                .as_ref()
+                .unwrap()
+                .callee_name_fixed_by_method_syntax
+        );
+        with_certificate[3][29] = serde_json::json!(2);
+        assert!(decode_structural_nodes(&with_certificate.to_string()).is_err());
+        with_certificate[3][29] = serde_json::Value::Null;
+        with_certificate[0][29] = serde_json::json!(1);
+        assert!(decode_structural_nodes(&with_certificate.to_string()).is_err());
         let decoded_nodes = decode_structural_nodes(&nodes).unwrap();
+        assert!(
+            !decoded_nodes[3]
+                .call_site
+                .as_ref()
+                .unwrap()
+                .callee_name_fixed_by_method_syntax
+        );
         let attributes = decoded_nodes[0].declaration_attributes.as_ref().unwrap();
         assert_eq!(attributes.modifiers, ["public", "final"]);
         assert_eq!(attributes.type_kind.as_deref(), Some("class"));
@@ -2194,7 +2670,7 @@ mod roundtrip_properties {
         // A node array without trailing slot 28 reads as having no extra names.
         let mut without_extra_slot = encoded.clone();
         for node in without_extra_slot.as_array_mut().unwrap() {
-            node.as_array_mut().unwrap().pop();
+            node.as_array_mut().unwrap().truncate(28);
             assert_eq!(node.as_array().unwrap().len(), 28);
         }
         let legacy_decoded =
@@ -2247,13 +2723,13 @@ mod roundtrip_properties {
         drop(conn);
         let key = super::super::BlobKey::unvaried(
             git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap(),
-            "fixture",
+            "python",
         );
         let read = || {
-            store.load_structural_facts_rows(
+            store.load_structural_facts_rows_with_identity(
                 &key,
                 super::super::GenerationId::BOOTSTRAP,
-                SOURCE_FACTS_VERSION,
+                identity,
             )
         };
         assert_eq!(

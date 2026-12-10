@@ -1117,6 +1117,7 @@ pub(in crate::analyzer::store) struct RecordedWalk {
     rows: Vec<WalkRowEvidence>,
     /// Each row's dense scope in the current surface of its source.
     scopes: Vec<i64>,
+    admitted: std::collections::HashSet<(String, String)>,
     dependencies: Vec<DependencyEvidence>,
     dropped_edges: Vec<DroppedEdgeEvidence>,
 }
@@ -1143,7 +1144,9 @@ impl RecordedWalk {
             .collect()
     }
 
-    /// The members, in walk order, by the walk's own placement rule.
+    /// Check raw module rows and consistency with published admission.
+    /// Enum claims are not sealed in walk_rows: its STRICT placement CHECK is
+    /// closed. Published member/placement links supply admission for collisions.
     pub fn legacy_placed(&self) -> Vec<super::super::rust_crates::LegacyPlacedModule<'_>> {
         use super::super::rust_crates::{placement_counts, walk_placement_gap};
         let counts = placement_counts(self.rows.iter().map(|row| {
@@ -1157,6 +1160,10 @@ impl RecordedWalk {
             .iter()
             .filter(|row| {
                 row.frontier
+                    && row.rel_path.as_ref().is_some_and(|path| {
+                        self.admitted
+                            .contains(&(row.module_path.clone(), path.clone()))
+                    })
                     && walk_placement_gap(
                         row.activation,
                         row.parse_variant.is_some(),
@@ -1383,12 +1390,22 @@ pub(in crate::analyzer::store) fn recorded_walk(
         };
         scopes.push(scope);
     }
+    let admitted = conn
+        .prepare_cached(
+            "SELECT CASE placement.container_path WHEN '' THEN 'crate' ELSE placement.container_path END, member.rel_path
+         FROM main.resolution_unit_summary_placements AS placement
+         JOIN main.resolution_unit_summary_members AS member USING(summary_id, member_ordinal)
+         WHERE placement.summary_id=?1",
+        )?
+        .query_map([summary], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Ok(RecordedWalk {
         analysis_epoch,
         raw_inventory_complete,
         inventory_error,
         rows,
         scopes,
+        admitted,
         dependencies,
         dropped_edges,
     }))

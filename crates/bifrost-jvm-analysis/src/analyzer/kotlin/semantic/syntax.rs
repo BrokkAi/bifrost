@@ -431,6 +431,10 @@ pub(in crate::analyzer::kotlin::semantic) enum AssignmentTarget<'tree> {
         base: Node<'tree>,
         index: Option<Node<'tree>>,
     },
+    /// A target with more than one suffix after its head (`a.b[i].c = ...`).
+    /// Its member steps are not lowered yet (#17512); the whole target is
+    /// evaluated opaquely so every receiver, index and call still runs.
+    Chained(Node<'tree>),
     /// Anything else the grammar admits; evaluated opaquely.
     Opaque(Node<'tree>),
 }
@@ -445,6 +449,15 @@ pub(in crate::analyzer::kotlin::semantic) fn assignment_target(
     let Some(base) = children.first().copied() else {
         return AssignmentTarget::Opaque(node);
     };
+    if children
+        .iter()
+        .skip(1)
+        .filter(|child| child.kind().ends_with("_suffix"))
+        .count()
+        > 1
+    {
+        return AssignmentTarget::Chained(node);
+    }
     match children.get(1).copied() {
         None if base.kind() == "simple_identifier" => AssignmentTarget::Name(base),
         None => AssignmentTarget::Opaque(base),
@@ -499,7 +512,11 @@ pub(in crate::analyzer::kotlin::semantic) fn direct_backing_field_write(
         let mut ancestor = member.parent();
         while let Some(node) = ancestor {
             if matches!(node.kind(), "getter" | "setter") {
-                return accessor_property(node).is_some();
+                return accessor_property(node).is_some_and(|property| {
+                    child_of_kind(property, "binding_pattern_kind")
+                        .and_then(|keyword| node_text(source, keyword))
+                        == Some("var")
+                });
             }
             if matches!(
                 node.kind(),
@@ -519,9 +536,9 @@ pub(in crate::analyzer::kotlin::semantic) fn direct_backing_field_write(
     }
     let class =
         enclosing_type_declaration(property).expect("member property has an enclosing class");
-    // Public default properties on this in a final class and default private
-    // setters in open classes can compile to putfield too. Keep their setter
-    // abort/gap conservatively; public lateinit can still invoke a setter.
+    // This helper proves direct backing-field writes independently of the
+    // navigation property's default-setter proof. Public lateinit writes can
+    // invoke a setter unless that separate proof succeeds.
     let setter = child_of_kind(property, "setter").or_else(|| {
         let mut sibling = property.next_named_sibling();
         while let Some(accessor) = sibling {
@@ -593,10 +610,14 @@ pub(in crate::analyzer::kotlin::semantic) struct CallArgumentNode<'tree> {
     pub(in crate::analyzer::kotlin::semantic) keyword: Option<Node<'tree>>,
     /// Whether the source spread an array into the positional tail.
     pub(in crate::analyzer::kotlin::semantic) spread: bool,
+    pub(in crate::analyzer::kotlin::semantic) last_formal: bool,
 }
 
 impl CallArgumentNode<'_> {
     pub(in crate::analyzer::kotlin::semantic) fn expansion(self) -> CallArgumentExpansion {
+        if self.last_formal {
+            return CallArgumentExpansion::LastFormal;
+        }
         let domain = if self.keyword.is_some() {
             ArgumentDomain::Keyword
         } else {
@@ -635,12 +656,14 @@ pub(in crate::analyzer::kotlin::semantic) fn value_argument_parts(
             value: first_named_child(value).unwrap_or(value),
             keyword,
             spread: true,
+            last_formal: false,
         });
     }
     Some(CallArgumentNode {
         value,
         keyword,
         spread: false,
+        last_formal: false,
     })
 }
 
@@ -653,8 +676,7 @@ pub(in crate::analyzer::kotlin::semantic) fn value_argument_value(
 
 /// Argument expressions of a call, trailing lambda included.
 ///
-/// A trailing lambda is bound positionally to the callee's last parameter, so
-/// it joins the list as an ordinary direct positional argument.
+/// A trailing lambda binds to the callee's last ordinary parameter.
 pub(in crate::analyzer::kotlin::semantic) fn call_arguments(
     call: Node<'_>,
 ) -> Vec<CallArgumentNode<'_>> {
@@ -671,6 +693,7 @@ pub(in crate::analyzer::kotlin::semantic) fn call_arguments(
         value: lambda,
         keyword: None,
         spread: false,
+        last_formal: true,
     }));
     arguments
 }
@@ -747,9 +770,42 @@ pub(in crate::analyzer::kotlin::semantic) fn result_expression(node: Node<'_>) -
 }
 
 /// The scope a local binding is visible in.
+///
+/// A binder that a `for` or `when` header declares is in effect over the
+/// construct's body only, as `kotlin_binding_activation` states:
+/// - a `for` variable over the loop body, so neither its own iterable
+///   (`for (x in x)`) nor code after the loop sees it; a loop without a body
+///   gives `None`;
+/// - a `when (val x = ..)` subject from the end of the subject to the end of
+///   the `when`, so neither its own initializer nor code after the `when`
+///   sees it.
+///
+/// Every other binder is in effect to the end of its nearest enclosing block,
+/// arm, catch or callable.
 pub(in crate::analyzer::kotlin::semantic) fn kotlin_local_scope(
     node: Node<'_>,
 ) -> Option<(usize, usize)> {
+    if let Some(declaration) = node
+        .parent()
+        .filter(|parent| parent.kind() == "variable_declaration")
+    {
+        let mut owner = declaration.parent()?;
+        if owner.kind() == "multi_variable_declaration" {
+            owner = owner.parent()?;
+        }
+        match owner.kind() {
+            "for_statement" => {
+                return for_statement_parts(owner)
+                    .and_then(|(_, _, body)| body)
+                    .map(|body| (body.start_byte(), body.end_byte()));
+            }
+            "when_subject" => {
+                let when = owner.parent()?;
+                return Some((owner.end_byte(), when.end_byte()));
+            }
+            _ => {}
+        }
+    }
     brokk_bifrost_core::analyzer::tree_walk::find_ancestor(node, |parent| {
         matches!(
             parent.kind(),
@@ -767,6 +823,9 @@ pub(in crate::analyzer::kotlin::semantic) fn expression_value_kind(
     node: Node<'_>,
 ) -> SemanticValueKind {
     match node.kind() {
+        "conjunction_expression" | "disjunction_expression" => {
+            SemanticValueKind::LanguageDefined("kotlin.logical_result".into())
+        }
         "lambda_literal" | "anonymous_function" | "callable_reference" => {
             SemanticValueKind::Callable
         }

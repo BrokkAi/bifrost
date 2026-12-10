@@ -49,7 +49,6 @@ pub fn parse_javascript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
     } else {
         program_scoped_field_identity
     };
-    let mut module_has_imports = false;
     let lexical_bindings = crate::syntax::JsTsLexicalBindingIndex::build(root, source);
     let mut assignment_state = JsAssignmentDeclarations::new(root, source, &lexical_bindings);
     let exported_roots = js_exported_binding_roots(root, source, &assignment_state.state.commonjs);
@@ -72,7 +71,6 @@ pub fn parse_javascript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
                     if depth == 1 {
                         match child.kind() {
                             "import_statement" => {
-                                module_has_imports = true;
                                 parsed.add_import_syntaxes(parse_es_import_syntaxes_from_node(
                                     child, source,
                                 ));
@@ -81,7 +79,6 @@ pub fn parse_javascript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
                                 let imports =
                                     parse_commonjs_require_import_syntaxes_from_node(child, source);
                                 if !imports.is_empty() {
-                                    module_has_imports = true;
                                     parsed.add_import_syntaxes(imports);
                                 }
                             }
@@ -91,14 +88,13 @@ pub fn parse_javascript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
                             "class_declaration" => {
                                 visit_js_class(file, source, child, parsed, false);
                             }
-                            "function_declaration" => {
+                            "function_declaration" | "generator_function_declaration" => {
                                 visit_js_function(file, source, child, None, parsed, false);
                             }
                             "lexical_declaration" | "variable_declaration" => {
                                 let imports =
                                     parse_commonjs_require_import_syntaxes_from_node(child, source);
                                 if !imports.is_empty() {
-                                    module_has_imports = true;
                                     parsed.add_import_syntaxes(imports);
                                 }
                                 visit_js_variable_statement(
@@ -119,7 +115,7 @@ pub fn parse_javascript_file(file: &ProjectFile, source: &str, tree: &Tree) -> P
                 }
                 crate::primary::PrimaryEvent::Exit { node } => {
                     assignment_state.exit(node);
-                    if node.id() == root.id() && module_has_imports {
+                    if node.id() == root.id() && parsed.has_module_imports() {
                         parsed.add_code_unit(module.clone(), root, source, None, None);
                     }
                 }
@@ -142,34 +138,19 @@ fn visit_js_export(
                 {
                     visit_js_default_export_class(file, source, node, declaration, parsed);
                 } else {
-                    record_named_export(
-                        source,
-                        node,
-                        declaration,
-                        export_is_default(node, source),
-                        parsed,
-                    );
                     visit_js_class(file, source, node, parsed, true);
                 }
             }
-            "function_declaration" => {
+            "function_declaration" | "generator_function_declaration" => {
                 if declaration.child_by_field_name("name").is_none()
                     && export_is_default(node, source)
                 {
                     visit_js_default_export_function(file, source, node, declaration, parsed);
                 } else {
-                    record_named_export(
-                        source,
-                        node,
-                        declaration,
-                        export_is_default(node, source),
-                        parsed,
-                    );
                     visit_js_function(file, source, node, None, parsed, true);
                 }
             }
             "lexical_declaration" | "variable_declaration" => {
-                record_named_declarator_exports(source, node, declaration, parsed);
                 visit_js_variable_statement(
                     file,
                     source,
@@ -1706,6 +1687,11 @@ fn js_function_signature(
     } else {
         ""
     };
+    let generator_marker = if node.kind() == "generator_function_declaration" {
+        "*"
+    } else {
+        ""
+    };
     let params = js_rendered_parameter_text(node, source);
     prefix.push_str(async_prefix);
     let jsx_suffix = if exported && is_component_like_name(name) && node_returns_jsx(node, source) {
@@ -1715,7 +1701,7 @@ fn js_function_signature(
     };
     (
         with_mutation_comment(
-            format!("{prefix}function {name}{params}{jsx_suffix} ..."),
+            format!("{prefix}function{generator_marker} {name}{params}{jsx_suffix} ..."),
             node,
             source,
         ),

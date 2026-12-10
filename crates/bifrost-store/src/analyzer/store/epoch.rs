@@ -75,6 +75,35 @@ const STORE_EPOCH_SALT: &str = concat!(
     "gap-reasons-without-catalog-rows-3737-2026-09-29;bounded-declared-head-activation-j3f-2026-10"
 );
 
+/// Producer identity for persisted module-member mutation facts.
+///
+/// This identity is separate from blob publication epochs: moving it must not
+/// invalidate the source facts stored for an unchanged blob.
+pub fn module_member_mutation_producer_epoch() -> &'static str {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(epoch) = *MODULE_MUTATION_EPOCH_OVERRIDE.lock().unwrap() {
+        return epoch;
+    }
+    static IDENTITY: OnceLock<String> = OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        brokk_bifrost_core::lever_tokens::lever_label(
+            "module-member-mutation",
+            brokk_bifrost_core::lever_file!("module-member-mutation.tokens"),
+        )
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static MODULE_MUTATION_EPOCH_OVERRIDE: std::sync::Mutex<Option<&'static str>> =
+    std::sync::Mutex::new(None);
+
+/// Set the producer identity in an isolated test process.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_module_mutation_epoch_for_test(epoch: Option<&'static str>) {
+    *MODULE_MUTATION_EPOCH_OVERRIDE.lock().unwrap() = epoch;
+}
+
 #[doc(hidden)]
 pub fn base_epoch_for(language: Language, ts_language: &TsLanguage) -> &'static str {
     match language {
@@ -97,6 +126,7 @@ pub fn base_epoch_for(language: Language, ts_language: &TsLanguage) -> &'static 
 #[doc(hidden)]
 pub trait LanguageEpoch {
     const NAME: &'static str;
+    const LANGUAGE: Language;
     const QUERY_DIR: &'static str;
     /// Manual per-language invalidation knob. Bump this when an analyzer code
     /// change alters a language's emitted identities (e.g. `fq_name`) without
@@ -112,6 +142,18 @@ fn epoch_cell<L: LanguageEpoch>(ts_language: &TsLanguage) -> &'static str {
 
 #[doc(hidden)]
 pub fn compute_epoch<L: LanguageEpoch>(ts_language: &TsLanguage, language_salt: &str) -> String {
+    compute_epoch_with_format::<L>(
+        ts_language,
+        language_salt,
+        crate::analyzer::store::structural_vocabulary::structural_format_identity(L::LANGUAGE),
+    )
+}
+
+fn compute_epoch_with_format<L: LanguageEpoch>(
+    ts_language: &TsLanguage,
+    language_salt: &str,
+    format: crate::analyzer::store::structural_vocabulary::StructuralFormatIdentity,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"bifrost-analyzer-epoch-v2\n");
     hasher.update(STORE_EPOCH_SALT.as_bytes());
@@ -130,13 +172,7 @@ pub fn compute_epoch<L: LanguageEpoch>(ts_language: &TsLanguage, language_salt: 
     // repair an indexed source whose facts are at another version. A bump
     // must therefore invalidate every language's rows by itself, rather than
     // relying on a grammar, query or salt change landing beside it.
-    hasher.update(
-        format!(
-            "structural-facts-v{}",
-            crate::analyzer::store::structural_vocabulary::STRUCTURAL_FACTS_VERSION
-        )
-        .as_bytes(),
-    );
+    hasher.update(format!("structural-facts-v{}", format.epoch_frame()).as_bytes());
     hasher.update(b"\n");
     hash_grammar(&mut hasher, ts_language);
     hasher.update(b"\n");
@@ -246,6 +282,7 @@ macro_rules! lang_epoch {
         $visibility struct $struct;
         impl LanguageEpoch for $struct {
             const NAME: &'static str = $name;
+            const LANGUAGE: Language = Language::$struct;
             const QUERY_DIR: &'static str = $dir;
             const SALT: &'static str = $salt;
             fn cell() -> &'static OnceLock<String> {
@@ -259,6 +296,7 @@ macro_rules! lang_epoch {
         $visibility struct $struct;
         impl LanguageEpoch for $struct {
             const NAME: &'static str = $name;
+            const LANGUAGE: Language = Language::$struct;
             const QUERY_DIR: &'static str = $dir;
             const SALT: &'static str = concat!($salt, $append);
             fn cell() -> &'static OnceLock<String> {
@@ -360,11 +398,15 @@ macro_rules! lang_epoch {
 // operator roles, and a return statement's value carries Role::Value, so
 // persisted Java structural facts change for unchanged bytes.
 // #15165: initialized Java variable_declarators also satisfy Declaration via secondary_kind.
+// #17040: creation comments no longer add receiver sites and canonical source bridges.
+// #17096: Java resolution skips comment extras while walking syntax children.
+// #12640: reparse Java class-like metadata so migrated default values cannot
+// mistake previously indexed sealed interfaces for explicitly unsealed types.
 lang_epoch!(
     Java,
     "java",
     "treesitter/java/",
-    "java-gap-reason-mint-provenance-6803-2026-10-24;synthetic-file-scope-code-units-2026-07;no-implicit-constructor-units-2026-07;source-backed-package-modules-2026-07;ast-test-detection-2026-07;callable-arity-metadata-2026-07;annotated-spread-parameter-metadata-2026-07;compact-record-constructors-2026-07;fq-interned-segments-2026-07;field-modifier-metadata-2026-08;static-import-path-kind-2026-08;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;class-like-static-metadata-2026-08;native-callable-modifier-metadata-2026-08;local-anonymous-and-enum-body-owners-2026-08;nested-anonymous-owner-identity-2026-08;enum-constant-body-and-coordinate-local-class-owners-2026-08;same-package-type-identifier-facts-2026-08;native-resolution-visibility-eligibility-2026-09;native-resolution-root-import-anchors-2026-09;declaration-type-parameter-arity-2026-09;coordinated-canonical-source-production-2026-09;structured-package-identity-2026-09;source-owned-declaration-visibility-2026-09;canonical-visibility-storage-2026-09;shared-java-declaration-shapes-2026-09;canonical-java-declaration-types-2026-09;implicit-resource-release-3410;native-static-import-root-demands-2026-09-28;java-array-type-components-2026-09;annotation-and-class-literal-reference-sites-2026-10;java-callable-result-types-2026-10;java-callable-dispatch-extensibility-2026-10;java-same-package-type-or-value-references-2026-10;java-recovered-missing-identifier-gaps-4290-4364-4391-2026-10-03;java-underscore-pattern-identifiers-4366-2026-10;java-package-lookups-cover-placement-j1a-2026-10;java-declaration-parts-bind-nothing-j1b-2026-10;java-default-constructor-site-j1c-2026-10;java-anonymous-written-type-reference-j2a-2026-10;java-for-loop-scope-j3a-2026-10;java-enhanced-for-binder-j3b-2026-10;java-resource-binder-j3c-2026-10;java-record-pattern-arm-binders-j3d-2026-10;java-module-service-type-occurrences-j3e-2026-10;java-resource-initializer-exclusion-j3f-2026-10;java-positioned-canonical-import-segment-references-l2-2026-10;local-write-value-joins-5015-2026-10;unknown-local-incoming-values-5015-2026-10;root-import-kind-facts-5658-2026-10;java-complete-provider-inventory-absence-above-v49-2026-10;java-producer-rules-port-6291-2026-10-23;quicksilver-round5-java-local-type-return-scopes-2026-10;java-super-method-reference-7024-2026-10;java-regex-facts-4365-2026-10;java-structural-expression-statement-kinds-4365-2026-10;java-string-literal-values-7547-2026-10;java-reference-cast-types-7576-2026-10;java-condition-expression-lowering-7720-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;scala-as-instance-of-expression-type-7577-2026-10;8387-ranked-synthetic-names;java-regex-backreference-possessive-final-terminator-7274-7307-7308-2026-11;java-jvm-dependency-evidence-inputs-9325-2026-11;java-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;java-formal-roles-9447-2026-11-03;java-super-qualified-receiver-lookup-10058-2026-11-05;java-whole-raw-supertype-names-10497-2026-11;java-annotated-type-elements-12120-2026-11;java-constructor-chaining-calls-10319-2026-11;java-update-expression-and-return-value-roles-14640-2026-11;15165-binding-secondary-declaration"
+    "java-gap-reason-mint-provenance-6803-2026-10-24;synthetic-file-scope-code-units-2026-07;no-implicit-constructor-units-2026-07;source-backed-package-modules-2026-07;ast-test-detection-2026-07;callable-arity-metadata-2026-07;annotated-spread-parameter-metadata-2026-07;compact-record-constructors-2026-07;fq-interned-segments-2026-07;field-modifier-metadata-2026-08;static-import-path-kind-2026-08;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;class-like-static-metadata-2026-08;native-callable-modifier-metadata-2026-08;local-anonymous-and-enum-body-owners-2026-08;nested-anonymous-owner-identity-2026-08;enum-constant-body-and-coordinate-local-class-owners-2026-08;same-package-type-identifier-facts-2026-08;native-resolution-visibility-eligibility-2026-09;native-resolution-root-import-anchors-2026-09;declaration-type-parameter-arity-2026-09;coordinated-canonical-source-production-2026-09;structured-package-identity-2026-09;source-owned-declaration-visibility-2026-09;canonical-visibility-storage-2026-09;shared-java-declaration-shapes-2026-09;canonical-java-declaration-types-2026-09;implicit-resource-release-3410;native-static-import-root-demands-2026-09-28;java-array-type-components-2026-09;annotation-and-class-literal-reference-sites-2026-10;java-callable-result-types-2026-10;java-callable-dispatch-extensibility-2026-10;java-same-package-type-or-value-references-2026-10;java-recovered-missing-identifier-gaps-4290-4364-4391-2026-10-03;java-underscore-pattern-identifiers-4366-2026-10;java-package-lookups-cover-placement-j1a-2026-10;java-declaration-parts-bind-nothing-j1b-2026-10;java-default-constructor-site-j1c-2026-10;java-anonymous-written-type-reference-j2a-2026-10;java-for-loop-scope-j3a-2026-10;java-enhanced-for-binder-j3b-2026-10;java-resource-binder-j3c-2026-10;java-record-pattern-arm-binders-j3d-2026-10;java-module-service-type-occurrences-j3e-2026-10;java-resource-initializer-exclusion-j3f-2026-10;java-positioned-canonical-import-segment-references-l2-2026-10;local-write-value-joins-5015-2026-10;unknown-local-incoming-values-5015-2026-10;root-import-kind-facts-5658-2026-10;java-complete-provider-inventory-absence-above-v49-2026-10;java-producer-rules-port-6291-2026-10-23;quicksilver-round5-java-local-type-return-scopes-2026-10;java-super-method-reference-7024-2026-10;java-regex-facts-4365-2026-10;java-structural-expression-statement-kinds-4365-2026-10;java-string-literal-values-7547-2026-10;java-reference-cast-types-7576-2026-10;java-condition-expression-lowering-7720-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;scala-as-instance-of-expression-type-7577-2026-10;8387-ranked-synthetic-names;java-regex-backreference-possessive-final-terminator-7274-7307-7308-2026-11;java-jvm-dependency-evidence-inputs-9325-2026-11;java-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;java-formal-roles-9447-2026-11-03;java-super-qualified-receiver-lookup-10058-2026-11-05;java-whole-raw-supertype-names-10497-2026-11;java-annotated-type-elements-12120-2026-11;java-constructor-chaining-calls-10319-2026-11;java-update-expression-and-return-value-roles-14640-2026-11;15165-binding-secondary-declaration;15587-source-arenas-scala-java;17040-java-creation-enclosing-skip-extra;17096-java-resolution-comment-extras;12640-java-sealed-class-metadata"
 );
 // Package names now use the shared directive AST interpretation. Old text-based
 // names can contain comments or omit annotated declarations; reparse their units.
@@ -444,11 +486,14 @@ lang_epoch!(
 // #15165: Go initialized bindings satisfy Declaration via secondary_kind and uninitialized var/const specs emit Declaration.
 // #15197: Go multi-name var/const/short-var/assignment bindings record all bound names in extra_names.
 // Source/declaration rows use this salt; semantic IR consumes unchanged syntax.
+// #7245: Go test functions come from the shared test-detection tree walk, so
+// contains_tests requires exactly one `*testing.T` parameter (named or not) and
+// rejects a non-pointer `testing.T`.
 lang_epoch!(
     Go,
     "go",
     "treesitter/go/",
-    "go-array-length-lexical-scope-6958-2026-10-26;go-type-syntax-member-scope-exclusion-6925-2026-10-25;go-gap-reason-mint-provenance-6803-2026-10-24;go-interface-members-anonymous-owners-parenthesized-conversions-6524-2026-10-22;go-method-result-applicability-independent-2026-10;go-canonical-import-path-fqn-2026-06;synthetic-file-scope-code-units-2026-07;raw-package-qualifier-2026-07;fq-interned-segments-2026-07;return-expression-list-value-identity-2026-07;go-query-assets-in-brokk-bifrost-go-2026-08;named-type-underlying-identity-2026-08;native-resolution-root-import-anchors-2026-09;coordinated-canonical-source-production-2026-09;canonical-go-declaration-source-2026-09;empty-interface-map-key-identity-2026-09;go-1-26-new-expression-parse-2026-09;go-constant-string-values-2026-09;go-callable-modifier-metadata-2026-09;native-unnamed-signatures-and-result-arity-2026-09-28;go-container-type-components-2026-09;native-go-selector-assignment-references-2026-09-30;native-go-call-type-conversion-identities-2026-09-30;native-go-if-condition-reference-traversal-2026-09-30;go-universe-call-name-binding-2026-09;native-go-selector-callees-and-reference-owners-2026-09-30;go-exact-named-qualified-import-routes-2026-10;go-positioned-callee-projections-direct-type-switch-defaults-4284-4285-2026-10-03;go-expression-reference-type-frontiers-2026-10-04;go-function-literal-callable-scopes-2026-10-04;go-statement-binder-reference-frontiers-2026-10-04;go-interface-and-function-types-2026-10-04;go-call-composite-reference-enumeration-frontiers-2026-10-04;go-anonymous-interface-dot-import-switch-reference-routes-2026-10-04;go-indexed-generic-call-structural-names-2026-10;go-generic-navigation-formals-applications-receivers-2026-10-04;go-function-type-parameter-owner-exclusion-2026-10-04;go-type-answer-parity-2026-10-04;go-explicit-generic-type-substitution-2026-10-05;go-generic-application-frontiers-2026-10-05;go-source-membership-digest-2026-10;go-source-owned-package-lookups-and-scoped-placement-gaps-2026-10;go-argument-independent-call-reference-coverage-2026-10;go-anonymous-struct-fields-tags-and-local-owners-5074-2026-10;go-anonymous-struct-integrated-producer-5074-2026-10-17;local-write-value-joins-5015-2026-10;isolated-mutation-gaps-5015-2026-10;go-clause-static-type-isolation-5015-2026-10;unknown-local-incoming-values-5015-2026-10;go-index-slice-component-projections-stable-transfer-codes-2026-10;qualified-call-or-conversion-callees-2026-10-17;go-quicksilver-round11-survivor-fixes-2026-10;go-receiver-comment-nodes-7544-2026-10;go-type-body-selector-scope-7571-2026-10;go-func-literal-signature-types-7647-2026-10;go-field-receiver-origins-7517-2026-10;go-switch-alias-variadic-slots-7509-2026-10;go-type-assertion-results-7391-2026-10;8387-ranked-synthetic-names;go-vendored-import-path-identity-9052-2026-11-02;go-anonymous-interface-declaration-bridge-7509-2026-11-02;go-sole-alias-owner-7509-2026-11-03;go-formal-roles-9447-2026-11-03;go-return-value-structural-roles-9810-2026-11-05;12125-go-parse-recovery-declarations;15165-binding-secondary-declaration;15197-multi-name-binding-facts;14788-contained-go-module-probe"
+    "go-array-length-lexical-scope-6958-2026-10-26;go-type-syntax-member-scope-exclusion-6925-2026-10-25;go-gap-reason-mint-provenance-6803-2026-10-24;go-interface-members-anonymous-owners-parenthesized-conversions-6524-2026-10-22;go-method-result-applicability-independent-2026-10;go-canonical-import-path-fqn-2026-06;synthetic-file-scope-code-units-2026-07;raw-package-qualifier-2026-07;fq-interned-segments-2026-07;return-expression-list-value-identity-2026-07;go-query-assets-in-brokk-bifrost-go-2026-08;named-type-underlying-identity-2026-08;native-resolution-root-import-anchors-2026-09;coordinated-canonical-source-production-2026-09;canonical-go-declaration-source-2026-09;empty-interface-map-key-identity-2026-09;go-1-26-new-expression-parse-2026-09;go-constant-string-values-2026-09;go-callable-modifier-metadata-2026-09;native-unnamed-signatures-and-result-arity-2026-09-28;go-container-type-components-2026-09;native-go-selector-assignment-references-2026-09-30;native-go-call-type-conversion-identities-2026-09-30;native-go-if-condition-reference-traversal-2026-09-30;go-universe-call-name-binding-2026-09;native-go-selector-callees-and-reference-owners-2026-09-30;go-exact-named-qualified-import-routes-2026-10;go-positioned-callee-projections-direct-type-switch-defaults-4284-4285-2026-10-03;go-expression-reference-type-frontiers-2026-10-04;go-function-literal-callable-scopes-2026-10-04;go-statement-binder-reference-frontiers-2026-10-04;go-interface-and-function-types-2026-10-04;go-call-composite-reference-enumeration-frontiers-2026-10-04;go-anonymous-interface-dot-import-switch-reference-routes-2026-10-04;go-indexed-generic-call-structural-names-2026-10;go-generic-navigation-formals-applications-receivers-2026-10-04;go-function-type-parameter-owner-exclusion-2026-10-04;go-type-answer-parity-2026-10-04;go-explicit-generic-type-substitution-2026-10-05;go-generic-application-frontiers-2026-10-05;go-source-membership-digest-2026-10;go-source-owned-package-lookups-and-scoped-placement-gaps-2026-10;go-argument-independent-call-reference-coverage-2026-10;go-anonymous-struct-fields-tags-and-local-owners-5074-2026-10;go-anonymous-struct-integrated-producer-5074-2026-10-17;local-write-value-joins-5015-2026-10;isolated-mutation-gaps-5015-2026-10;go-clause-static-type-isolation-5015-2026-10;unknown-local-incoming-values-5015-2026-10;go-index-slice-component-projections-stable-transfer-codes-2026-10;qualified-call-or-conversion-callees-2026-10-17;go-quicksilver-round11-survivor-fixes-2026-10;go-receiver-comment-nodes-7544-2026-10;go-type-body-selector-scope-7571-2026-10;go-func-literal-signature-types-7647-2026-10;go-field-receiver-origins-7517-2026-10;go-switch-alias-variadic-slots-7509-2026-10;go-type-assertion-results-7391-2026-10;8387-ranked-synthetic-names;go-vendored-import-path-identity-9052-2026-11-02;go-anonymous-interface-declaration-bridge-7509-2026-11-02;go-sole-alias-owner-7509-2026-11-03;go-formal-roles-9447-2026-11-03;go-return-value-structural-roles-9810-2026-11-05;12125-go-parse-recovery-declarations;15165-binding-secondary-declaration;15197-multi-name-binding-facts;14788-contained-go-module-probe;17749-go-composite-literal-structural-facts;17946-go-value-reference-occurrences;7245-shared-test-detection"
 );
 
 /// The Go epoch immediately before nearest-module and vendor containment.
@@ -790,11 +835,17 @@ pub fn go_epoch_before_argument_independent_call_reference_coverage() -> String 
 // without an overload discriminator (#9547).
 // #15165: C/C++ init_declarator facts also satisfy Declaration via secondary_kind.
 // #15198: C++ structured_binding_declarator bindings expose every bound name via extra_names.
+// #15587: C++ class templates persist as one JSONB arena per blob instead of five relational tables.
+// #6402: comments and modifiers no longer hide declarator names used by
+// persisted C++ formal roles and canonical callable signatures.
+// #7245: C/C++ test macros are read from the tree, so test-macro text in comments
+// and string literals no longer makes contains_tests true.
 lang_epoch!(
     Cpp,
     "cpp",
     "treesitter/cpp/",
-    "synthetic-file-scope-code-units-2026-07;recovered-designator-declarations-2026-07;fielded-declarator-routing-2026-07;bare-exported-class-declarators-2026-07;function-like-exported-class-declarators-2026-07;malformed-multiple-base-exported-class-declarators-2026-07;template-alias-declarations-2026-07;structured-return-type-metadata-2026-07;class-owned-alias-identity-2026-07;templated-out-of-line-owner-identity-2026-07;macro-exported-class-field-owner-2026-07;cpp-partial-specialization-ownership-dispatch-2026-07;abstract-parameter-declarator-signatures-2026-07;cpp-template-alias-specialization-dispatch-2026-07;single-base-exported-class-identity-2026-07;callable-linkage-metadata-2026-07;callable-declaration-role-metadata-2026-07;cpp-parameter-type-qualifiers-2026-07;macro-sentinel-region-reparse-2026-07;fragmented-export-class-member-recovery-2026-07;using-directive-owner-namespace-recovery-2026-07;bare-call-global-namespace-lookup-2026-07;nested-class-out-of-line-owner-identity-2026-07;fq-interned-segments-2026-07;recovered-typedef-base-alias-identity-2026-07;inline-classlike-and-macro-prefix-declarations-2026-08;template-parameter-pack-binding-and-qualified-base-initializers-2026-08;recovered-partial-specialization-member-ownership-2026-08;macro-field-terminator-scope-2026-08;complete-sentinel-class-tail-2026-08;sentinel-class-before-member-callable-2026-08;fragmented-class-signature-error-members-2026-08;plain-fragmented-class-constraint-constructor-2026-08;plain-fragmented-class-sibling-ownership-2026-08;fragmented-export-constructor-initializer-2026-08;fragmented-export-constructor-structured-sibling-boundary-2026-08;fragmented-export-sibling-class-parent-scope-2026-08;macro-decorated-template-class-scope-2026-08;conditional-alias-physical-ranges-2026-08;macro-argument-typedef-declarator-2026-08;enum-enumerator-child-ownership-2026-08;sentinel-error-envelope-sibling-recovery-2026-08;cpp-query-assets-in-brokk-bifrost-cpp-2026-08;structural-declarator-qualifier-suffix-and-top-level-parameter-cv-2026-08;macro-fragmented-plain-class-member-signatures-2026-08;namespaced-plain-fragment-boundary-2026-08;templated-plain-fragment-prefix-and-sibling-ownership-2026-08;macro-displaced-scalar-return-callable-name-2026-08;explicit-object-callable-arity-2026-08;structured-callable-parameter-types-2026-08;macro-template-return-free-function-ownership-2026-08;abstract-reference-declarator-identity-2026-08;c-tag-scope-2026-08;c-header-projection-2026-08;temporal-macro-definition-identity-2026-08;nested-include-claims-2026-08;recovered-named-class-member-linkage-2026-09;positional-export-macro-class-names-2026-09;collapsed-namespace-head-scope-2026-09;collapsed-aggregate-definition-ranges-2026-09;lexical-container-partition-2026-09;function-macro-replacement-local-scope-2026-09;canonical-primary-source-ownership-2026-09;canonical-field-activation-and-recovered-context-2026-09;canonical-generated-field-types-and-context-2026-09;canonical-recovered-field-types-and-callable-bodies-2026-09;forward-declared-class-declaration-ranges-2026-09;unterminated-macro-invocation-fields-2026-09;anonymous-aggregate-members-in-both-dialects-2026-09;recovered-namespace-header-ranges-2026-09;unproven-brace-pairing-extents-2026-09;free-function-callee-value-references-2026-09;cpp-callable-modifier-metadata-2026-09;cpp-declared-access-separate-from-linkage-2026-09;cpp-source-member-prototype-units-2026-09;cpp-member-dispatch-extensibility-2026-09;namespace-recovery-ancestry-authority-2026-09;cpp-completed-callable-guard-proof-2771-2026-09-26;raw-quoted-include-header-paths-3806-2026-10;unclosed-construct-recovery-3501-2026-10;unclosed-construct-partial-completeness-3501-2026-10;cpp-recovered-namespace-name-tokens-4292-2026-10-03;cpp-direct-linkage-body-declarations-4414-2026-10-03;c-projection-keeps-tags-nested-in-cpp-classes-4427-2026-10-04;cpp-base-specifier-access-4343-2026-10;brokk-tree-sitter-cpp-0.24.2-abi15-4407-2026-10;structured-callee-spine-5019-2026-10;split-linkage-closing-guard-grammar-0.24.3-4966-2026-10;cpp-alias-declaration-occurrence-role-2430-2026-10;structural-line-numeric-data-admission-5408-2026-10;cpp-recovered-literal-namespace-head-5868-2026-10;cpp-canonical-lexical-owner-5868-2026-10;macro-declaration-grammar-adapter-parity-6309-2026-10;macro-initialized-constructor-field-6346-2026-10;macro-swallowed-access-label-members-3298-2026-10;displaced-else-branch-guards-6325-2026-10;recovered-pointer-default-type-parameter-6373-2026-10;function-like-export-class-no-base-head-2928-2026-10;macro-modifier-return-same-file-alias-2184-2026-10;parsed-namespace-level-source-facts-3093-2026-10;quicksilver-round4-cpp-source-facts-structure-declarations-2026-10;quicksilver-round4-batch2-6898-2026-10;cpp-opaque-guard-implication-6902-2026-10;cpp-namespace-alias-source-facts-6902-2026-10;cpp-class-template-owners-6902-item7-7033-2026-10;cpp-function-local-classes-6902-2026-10;brokk-tree-sitter-cpp-0.24.8-6902-items-1-3-5-6-7082-2026-10;cpp-template-member-owners-6902-item7-2026-10;canonical-overload-discriminator-7505-v1;8387-ranked-synthetic-names;cpp-formal-roles-9447-2026-11-03;cpp-proven-recovered-formals-9779-2026-11-05;15165-binding-secondary-declaration;15198-multi-name-binding-facts"
+    // #6398: recover file-covering include guard context for callable facts.
+    "synthetic-file-scope-code-units-2026-07;recovered-designator-declarations-2026-07;fielded-declarator-routing-2026-07;bare-exported-class-declarators-2026-07;function-like-exported-class-declarators-2026-07;malformed-multiple-base-exported-class-declarators-2026-07;template-alias-declarations-2026-07;structured-return-type-metadata-2026-07;class-owned-alias-identity-2026-07;templated-out-of-line-owner-identity-2026-07;macro-exported-class-field-owner-2026-07;cpp-partial-specialization-ownership-dispatch-2026-07;abstract-parameter-declarator-signatures-2026-07;cpp-template-alias-specialization-dispatch-2026-07;single-base-exported-class-identity-2026-07;callable-linkage-metadata-2026-07;callable-declaration-role-metadata-2026-07;cpp-parameter-type-qualifiers-2026-07;macro-sentinel-region-reparse-2026-07;fragmented-export-class-member-recovery-2026-07;using-directive-owner-namespace-recovery-2026-07;bare-call-global-namespace-lookup-2026-07;nested-class-out-of-line-owner-identity-2026-07;fq-interned-segments-2026-07;recovered-typedef-base-alias-identity-2026-07;inline-classlike-and-macro-prefix-declarations-2026-08;template-parameter-pack-binding-and-qualified-base-initializers-2026-08;recovered-partial-specialization-member-ownership-2026-08;macro-field-terminator-scope-2026-08;complete-sentinel-class-tail-2026-08;sentinel-class-before-member-callable-2026-08;fragmented-class-signature-error-members-2026-08;plain-fragmented-class-constraint-constructor-2026-08;plain-fragmented-class-sibling-ownership-2026-08;fragmented-export-constructor-initializer-2026-08;fragmented-export-constructor-structured-sibling-boundary-2026-08;fragmented-export-sibling-class-parent-scope-2026-08;macro-decorated-template-class-scope-2026-08;conditional-alias-physical-ranges-2026-08;macro-argument-typedef-declarator-2026-08;enum-enumerator-child-ownership-2026-08;sentinel-error-envelope-sibling-recovery-2026-08;cpp-query-assets-in-brokk-bifrost-cpp-2026-08;structural-declarator-qualifier-suffix-and-top-level-parameter-cv-2026-08;macro-fragmented-plain-class-member-signatures-2026-08;namespaced-plain-fragment-boundary-2026-08;templated-plain-fragment-prefix-and-sibling-ownership-2026-08;macro-displaced-scalar-return-callable-name-2026-08;explicit-object-callable-arity-2026-08;structured-callable-parameter-types-2026-08;macro-template-return-free-function-ownership-2026-08;abstract-reference-declarator-identity-2026-08;c-tag-scope-2026-08;c-header-projection-2026-08;temporal-macro-definition-identity-2026-08;nested-include-claims-2026-08;recovered-named-class-member-linkage-2026-09;positional-export-macro-class-names-2026-09;collapsed-namespace-head-scope-2026-09;collapsed-aggregate-definition-ranges-2026-09;lexical-container-partition-2026-09;function-macro-replacement-local-scope-2026-09;canonical-primary-source-ownership-2026-09;canonical-field-activation-and-recovered-context-2026-09;canonical-generated-field-types-and-context-2026-09;canonical-recovered-field-types-and-callable-bodies-2026-09;forward-declared-class-declaration-ranges-2026-09;unterminated-macro-invocation-fields-2026-09;anonymous-aggregate-members-in-both-dialects-2026-09;recovered-namespace-header-ranges-2026-09;unproven-brace-pairing-extents-2026-09;free-function-callee-value-references-2026-09;cpp-callable-modifier-metadata-2026-09;cpp-declared-access-separate-from-linkage-2026-09;cpp-source-member-prototype-units-2026-09;cpp-member-dispatch-extensibility-2026-09;namespace-recovery-ancestry-authority-2026-09;cpp-completed-callable-guard-proof-2771-2026-09-26;raw-quoted-include-header-paths-3806-2026-10;unclosed-construct-recovery-3501-2026-10;unclosed-construct-partial-completeness-3501-2026-10;cpp-recovered-namespace-name-tokens-4292-2026-10-03;cpp-direct-linkage-body-declarations-4414-2026-10-03;c-projection-keeps-tags-nested-in-cpp-classes-4427-2026-10-04;cpp-base-specifier-access-4343-2026-10;brokk-tree-sitter-cpp-0.24.2-abi15-4407-2026-10;structured-callee-spine-5019-2026-10;split-linkage-closing-guard-grammar-0.24.3-4966-2026-10;cpp-alias-declaration-occurrence-role-2430-2026-10;structural-line-numeric-data-admission-5408-2026-10;cpp-recovered-literal-namespace-head-5868-2026-10;cpp-canonical-lexical-owner-5868-2026-10;macro-declaration-grammar-adapter-parity-6309-2026-10;macro-initialized-constructor-field-6346-2026-10;macro-swallowed-access-label-members-3298-2026-10;displaced-else-branch-guards-6325-2026-10;recovered-pointer-default-type-parameter-6373-2026-10;function-like-export-class-no-base-head-2928-2026-10;macro-modifier-return-same-file-alias-2184-2026-10;parsed-namespace-level-source-facts-3093-2026-10;quicksilver-round4-cpp-source-facts-structure-declarations-2026-10;quicksilver-round4-batch2-6898-2026-10;cpp-opaque-guard-implication-6902-2026-10;cpp-namespace-alias-source-facts-6902-2026-10;cpp-class-template-owners-6902-item7-7033-2026-10;cpp-function-local-classes-6902-2026-10;brokk-tree-sitter-cpp-0.24.8-6902-items-1-3-5-6-7082-2026-10;cpp-template-member-owners-6902-item7-2026-10;canonical-overload-discriminator-7505-v1;8387-ranked-synthetic-names;cpp-formal-roles-9447-2026-11-03;cpp-proven-recovered-formals-9779-2026-11-05;15165-binding-secondary-declaration;15198-multi-name-binding-facts;15587-source-arenas-cpp;15587-m3e-cpp-templates;7245-shared-test-detection;18801-cpp-parameter-pack-spread;6402-cpp-commented-declarator-name;6398-cpp-recovery-include-guard;19562-cpp-callable-elif-guards;19730-cpp-paren-member-call-facts"
 );
 
 /// The C and C++ epoch before a parse left inside an unclosed construct was
@@ -903,11 +954,94 @@ pub fn cpp_epoch_before_macro_template_return_free_function_ownership() -> Strin
 #[cfg(test)]
 mod query_content_tests {
     use super::{
-        Language, LanguageEpoch, Rust, base_epoch_for, compute_epoch_before_bump,
-        normalized_query_contents,
+        Cpp, JavaScript, Language, LanguageEpoch, Rust, TypeScript, base_epoch_for,
+        compute_epoch_before_bump, normalized_query_contents,
     };
 
+    #[test]
+    fn projection_impl_self_rotates_rust_source_epoch() {
+        const BUMP: &str = "13453-rust-projection-impl-self";
+        let language = &tree_sitter_rust::LANGUAGE.into();
+        assert!(Rust::SALT.split(';').any(|entry| entry == BUMP));
+        assert_ne!(
+            base_epoch_for(Language::Rust, language),
+            compute_epoch_before_bump::<Rust>(language, BUMP)
+        );
+    }
+
+    #[test]
+    fn cpp_parenthesized_member_call_facts_rotate_source_epoch() {
+        const BUMP: &str = "19730-cpp-paren-member-call-facts";
+        let language = &tree_sitter_cpp::LANGUAGE.into();
+        assert!(Cpp::SALT.split(';').any(|entry| entry == BUMP));
+        assert_ne!(
+            base_epoch_for(Language::Cpp, language),
+            compute_epoch_before_bump::<Cpp>(language, BUMP)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19880: changed JS/TS structural coverage requires fresh epochs"
+    )]
+    fn jsts_object_element_coverage_rotates_source_epochs() {
+        const BUMP: &str = "19880-jsts-object-literal-element-coverage";
+        let js = &tree_sitter_javascript::LANGUAGE.into();
+        let ts = &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+        assert_eq!(
+            JavaScript::SALT
+                .split(';')
+                .filter(|entry| *entry == BUMP)
+                .count(),
+            1
+        );
+        assert_eq!(
+            TypeScript::SALT
+                .split(';')
+                .filter(|entry| *entry == BUMP)
+                .count(),
+            1
+        );
+        assert_ne!(
+            base_epoch_for(Language::JavaScript, js),
+            compute_epoch_before_bump::<JavaScript>(js, BUMP)
+        );
+        assert_ne!(
+            base_epoch_for(Language::TypeScript, ts),
+            compute_epoch_before_bump::<TypeScript>(ts, BUMP)
+        );
+    }
+
+    #[test]
+    fn jsts_object_numeric_keys_rotate_source_epochs() {
+        const BUMP: &str = "20001-jsts-object-literal-numeric-keys";
+        let js = &tree_sitter_javascript::LANGUAGE.into();
+        let ts = &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+        for salt in [JavaScript::SALT, TypeScript::SALT] {
+            assert_eq!(salt.split(';').filter(|entry| *entry == BUMP).count(), 1);
+        }
+        assert_ne!(
+            base_epoch_for(Language::JavaScript, js),
+            compute_epoch_before_bump::<JavaScript>(js, BUMP)
+        );
+        assert_ne!(
+            base_epoch_for(Language::TypeScript, ts),
+            compute_epoch_before_bump::<TypeScript>(ts, BUMP)
+        );
+    }
+
     #[cfg(test)]
+    #[test]
+    fn rust_builtin_attribute_effects_rotate_source_epoch() {
+        const BUMP: &str = "16645-rust-builtin-attribute-effects";
+        let language = &tree_sitter_rust::LANGUAGE.into();
+        assert!(Rust::SALT.split(';').any(|entry| entry == BUMP));
+        assert_ne!(
+            base_epoch_for(Language::Rust, language),
+            compute_epoch_before_bump::<Rust>(language, BUMP)
+        );
+    }
+
     #[test]
     fn normalizes_embedded_query_crlf_for_cross_platform_epochs() {
         assert_eq!(
@@ -929,8 +1063,65 @@ mod query_content_tests {
     }
 
     #[test]
+    fn cfg_attr_macro_export_expanding_attribute_rotates_rust_salt() {
+        const BUMP: &str = "16577-cfg-attr-macro-export-expanding";
+        let language = &tree_sitter_rust::LANGUAGE.into();
+        assert!(Rust::SALT.split(';').any(|entry| entry == BUMP));
+        assert_ne!(
+            base_epoch_for(Language::Rust, language),
+            compute_epoch_before_bump::<Rust>(language, BUMP)
+        );
+    }
+
+    #[test]
+    fn startup_macro_boundary_rotates_rust_source_epoch() {
+        const BUMP: &str = "15814-startup-macro-boundary";
+        let language = &tree_sitter_rust::LANGUAGE.into();
+        // Later salt bumps append after this one, so check registration, not position.
+
+        assert!(Rust::SALT.split(';').any(|entry| entry == BUMP));
+        assert_ne!(
+            base_epoch_for(Language::Rust, language),
+            compute_epoch_before_bump::<Rust>(language, BUMP)
+        );
+    }
+
+    #[test]
     fn shorthand_and_match_binder_candidates_rotate_only_rust_salt() {
         const BUMP: &str = "rust-shorthand-field-and-match-binder-candidates-9863-2026-11-06";
+        let language = &tree_sitter_rust::LANGUAGE.into();
+        assert!(Rust::SALT.split(';').any(|entry| entry == BUMP));
+        assert_ne!(
+            base_epoch_for(Language::Rust, language),
+            compute_epoch_before_bump::<Rust>(language, BUMP)
+        );
+    }
+
+    #[test]
+    fn cfg_attr_item_activation_rotates_rust_source_epoch() {
+        const BUMP: &str = "16619-rust-cfg-attr-cfg";
+        let language = &tree_sitter_rust::LANGUAGE.into();
+        assert!(Rust::SALT.split(';').any(|entry| entry == BUMP));
+        assert_ne!(
+            base_epoch_for(Language::Rust, language),
+            compute_epoch_before_bump::<Rust>(language, BUMP)
+        );
+    }
+
+    #[test]
+    fn rust_grammar_inferred_reference_types_rotate_source_epoch() {
+        const BUMP: &str = "rust-grammar-0.24.8-inferred-reference-types";
+        let language = &tree_sitter_rust::LANGUAGE.into();
+        assert!(Rust::SALT.split(';').any(|entry| entry == BUMP));
+        assert_ne!(
+            base_epoch_for(Language::Rust, language),
+            compute_epoch_before_bump::<Rust>(language, BUMP)
+        );
+    }
+
+    #[test]
+    fn scoped_pattern_path_terminal_rotates_rust_source_epoch() {
+        const BUMP: &str = "16682-rust-scoped-pattern-path-not-binder";
         let language = &tree_sitter_rust::LANGUAGE.into();
         assert!(Rust::SALT.split(';').any(|entry| entry == BUMP));
         assert_ne!(
@@ -1028,11 +1219,23 @@ mod query_content_tests {
 // Salt bumped again: quicksilver round 7 fixes change persisted JS/TS declarations, structural facts, import facts and component props for unchanged bytes.
 // #15165: JS variable_declarators satisfy Declaration via secondary_kind when initialized and Declaration alone when uninitialized.
 // #15197: JS destructuring variable_declarators record all bound names in extra_names.
+// #17176: a binding spelled `undefined` parses as node kind `undefined`; it now
+// gets a binder identity, scope completeness and a formal parameter slot.
+// #17397: wrapped write targets such as `(e as any) = x` now count as reassignments,
+// so CommonJS alias recognition and the source facts it feeds can change.
+// #7245: JS/TS test cases come from the shared test-detection tree walk, so
+// contains_tests now admits callbacks before a timeout argument, generator callbacks
+// and known modifier chains such as `test.concurrent.only`.
+// #18247: empty named imports now publish their direct dependency fact.
+// #19309: decoded lexical binding keys change JS/TS receiver source facts.
+// #19494: invalid escaped identifiers no longer produce receiver binding facts.
+// #19880: object literals persist Element role coverage (arrays UnsupportedOrigin).
+// #20001: canonical decimal integer object-literal keys certify Element coverage.
 lang_epoch!(
     JavaScript,
     "javascript",
     "treesitter/javascript/",
-    "synthetic-file-scope-code-units-2026-07;anonymous-default-export-units-2026-07;fq-interned-segments-2026-07;js-ts-drift-parity-2026-07;js-ts-query-assets-in-brokk-bifrost-js-ts-2026-08;structured-class-field-properties-2026-08;ts-overload-declaration-only-metadata-2026-08;program-scope-plain-value-identities-2026-08;js-ts-callable-modifier-metadata-2026-08;js-private-name-assignment-is-not-a-declaration-2026-08;structured-rule-tester-test-detection-2026-08;structured-js-ts-test-classification-2026-08;canonical-primary-source-ownership-2026-09;js-nested-object-literal-property-indexing-2026-09;jsx-dialect-parsed-with-tsx-grammar-2026-09;js-grammar-reserved-word-jsx-names-2026-09;js-ts-augmented-template-operand-flows-3386;js-primary-walk-alias-and-local-object-metadata-2771-2026-09-26;tsx-literal-ampersands-0.23.5;js-ts-codeql-parity-facts-4385-2026-10;js-ts-source-bearing-reexport-file-dependencies-3843-2026-10;js-jsx-literal-ampersands-0.25.3-4409;ts-tsx-raw-nul-content-0.23.6-4479;structured-callee-spine-5019-2026-10;jsts-lexical-owner-code-unit-identity-3864-2026-10;ts-tsx-contextual-using-grammar-0.23.7-5336;js-ts-decoded-static-property-keys-5295;js-ts-var-binding-scopes-5574-2026-10;js-assignment-structural-owners-5589-2026-10;jsts-commonjs-lexical-export-owners-3864-2026-10;jsts-commonjs-lexical-export-owners-3864-landing-2026-10-17;js-ts-quicksilver-round7-survivor-fixes-2026-10;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;15165-binding-secondary-declaration;15197-multi-name-binding-facts"
+    "synthetic-file-scope-code-units-2026-07;anonymous-default-export-units-2026-07;fq-interned-segments-2026-07;js-ts-drift-parity-2026-07;js-ts-query-assets-in-brokk-bifrost-js-ts-2026-08;structured-class-field-properties-2026-08;ts-overload-declaration-only-metadata-2026-08;program-scope-plain-value-identities-2026-08;js-ts-callable-modifier-metadata-2026-08;js-private-name-assignment-is-not-a-declaration-2026-08;structured-rule-tester-test-detection-2026-08;structured-js-ts-test-classification-2026-08;canonical-primary-source-ownership-2026-09;js-nested-object-literal-property-indexing-2026-09;jsx-dialect-parsed-with-tsx-grammar-2026-09;js-grammar-reserved-word-jsx-names-2026-09;js-ts-augmented-template-operand-flows-3386;js-primary-walk-alias-and-local-object-metadata-2771-2026-09-26;tsx-literal-ampersands-0.23.5;js-ts-codeql-parity-facts-4385-2026-10;js-ts-source-bearing-reexport-file-dependencies-3843-2026-10;js-jsx-literal-ampersands-0.25.3-4409;ts-tsx-raw-nul-content-0.23.6-4479;structured-callee-spine-5019-2026-10;jsts-lexical-owner-code-unit-identity-3864-2026-10;ts-tsx-contextual-using-grammar-0.23.7-5336;js-ts-decoded-static-property-keys-5295;js-ts-var-binding-scopes-5574-2026-10;js-assignment-structural-owners-5589-2026-10;jsts-commonjs-lexical-export-owners-3864-2026-10;jsts-commonjs-lexical-export-owners-3864-landing-2026-10-17;js-ts-quicksilver-round7-survivor-fixes-2026-10;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;15165-binding-secondary-declaration;15197-multi-name-binding-facts;15587-source-arenas-js-php-py-rb;17176-undefined-binding-identifier;17397-jsts-wrapped-assignment-targets;7245-shared-test-detection;18247-empty-named-import-file-edge;18300-js-ts-export-statement-facts;19309-jsts-decoded-lexical-binding-keys;19494-jsts-identifier-escape-validity;19880-jsts-object-literal-element-coverage;20001-jsts-object-literal-numeric-keys"
 );
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1095,11 +1298,22 @@ pub fn javascript_epoch_before_private_name_assignment_declarations() -> String 
 // Salt bumped again: quicksilver round 7 fixes change persisted JS/TS declarations, structural facts, import facts and component props for unchanged bytes.
 // #15165: TS variable_declarators satisfy Declaration via secondary_kind when initialized and Declaration alone when uninitialized.
 // #15197: TS destructuring variable_declarators record all bound names in extra_names.
+// #17176: a binding spelled `undefined` parses as node kind `undefined`; it now
+// gets a binder identity, scope completeness and a formal parameter slot.
+// #17397: wrapped write targets such as `(e as any) = x` now count as reassignments,
+// so CommonJS alias recognition and the source facts it feeds can change.
+// #7245: JS/TS test cases come from the shared test-detection tree walk, so
+// contains_tests now admits callbacks before a timeout argument, generator callbacks
+// and known modifier chains such as `test.concurrent.only`.
+// #18247: empty named imports now publish their direct dependency fact.
+// #19494: invalid escaped identifiers no longer produce receiver binding facts.
+// #19880: object literals persist Element role coverage (arrays UnsupportedOrigin).
+// #20001: canonical decimal integer object-literal keys certify Element coverage.
 lang_epoch!(
     TypeScript,
     "typescript",
     "treesitter/typescript/",
-    "synthetic-file-scope-code-units-2026-07;anonymous-default-export-units-2026-07;fq-interned-segments-2026-07;js-ts-drift-parity-2026-07;js-ts-query-assets-in-brokk-bifrost-js-ts-2026-08;ts-overload-declaration-only-metadata-2026-08;program-scope-plain-value-identities-2026-08;ts-inline-return-type-members-2026-08;js-ts-callable-modifier-metadata-2026-08;structured-rule-tester-test-detection-2026-08;structured-js-ts-test-classification-2026-08;ts-type-alias-type-identity-2026-09;canonical-primary-source-ownership-2026-09;js-ts-augmented-template-operand-flows-3386;ts-grammar-declaration-correctness-3502;ts-import-type-compositions-3502;tsx-literal-ampersands-0.23.5;js-ts-codeql-parity-facts-4385-2026-10;js-ts-source-bearing-reexport-file-dependencies-3843-2026-10;ts-tsx-raw-nul-content-0.23.6-4479;structured-callee-spine-5019-2026-10;ts-tsx-contextual-using-grammar-0.23.7-5336;js-ts-decoded-static-property-keys-5295;js-ts-var-binding-scopes-5574-2026-10;js-assignment-structural-owners-5589-2026-10;jsts-commonjs-lexical-export-owners-3864-2026-10;jsts-commonjs-lexical-export-owners-3864-landing-2026-10-17;js-ts-quicksilver-round7-survivor-fixes-2026-10;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;js-ts-override-method-modifiers-2026-11-05;15165-binding-secondary-declaration;15197-multi-name-binding-facts"
+    "synthetic-file-scope-code-units-2026-07;anonymous-default-export-units-2026-07;fq-interned-segments-2026-07;js-ts-drift-parity-2026-07;js-ts-query-assets-in-brokk-bifrost-js-ts-2026-08;ts-overload-declaration-only-metadata-2026-08;program-scope-plain-value-identities-2026-08;ts-inline-return-type-members-2026-08;js-ts-callable-modifier-metadata-2026-08;structured-rule-tester-test-detection-2026-08;structured-js-ts-test-classification-2026-08;ts-type-alias-type-identity-2026-09;canonical-primary-source-ownership-2026-09;js-ts-augmented-template-operand-flows-3386;ts-grammar-declaration-correctness-3502;ts-import-type-compositions-3502;tsx-literal-ampersands-0.23.5;js-ts-codeql-parity-facts-4385-2026-10;js-ts-source-bearing-reexport-file-dependencies-3843-2026-10;ts-tsx-raw-nul-content-0.23.6-4479;structured-callee-spine-5019-2026-10;ts-tsx-contextual-using-grammar-0.23.7-5336;js-ts-decoded-static-property-keys-5295;js-ts-var-binding-scopes-5574-2026-10;js-assignment-structural-owners-5589-2026-10;jsts-commonjs-lexical-export-owners-3864-2026-10;jsts-commonjs-lexical-export-owners-3864-landing-2026-10-17;js-ts-quicksilver-round7-survivor-fixes-2026-10;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;js-ts-override-method-modifiers-2026-11-05;15165-binding-secondary-declaration;15197-multi-name-binding-facts;15587-source-arenas-js-php-py-rb;17176-undefined-binding-identifier;17397-jsts-wrapped-assignment-targets;7245-shared-test-detection;18247-empty-named-import-file-edge;18300-js-ts-export-statement-facts;19309-jsts-decoded-lexical-binding-keys;19494-jsts-identifier-escape-validity;19880-jsts-object-literal-element-coverage;20001-jsts-object-literal-numeric-keys"
 );
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1181,7 +1395,10 @@ lang_epoch!(
     // #10621: transparent attribute-root parentheses publish lexical prefix routes.
     // #15199: single-name Python assignments populate fact name from the left target.
     // #15198: Python tuple/list/starred unpacking assignments expose every bound name via extra_names.
-    "python-declaration-commit-points-7735-2026-10;python-type-attribute-roots-7673-2026-10;python-callable-receiver-origins-7672-2026-10;python-decorator-reference-owners-7671-2026-10;python-native-definition-presentation-5658-m2-2026-10-26;python-member-operation-names-7182-2026-10;python-recovered-root-module-scope-5658-2026-10;python-conditional-guard-operands-6982-2026-10;python-module-assignment-occurrences-6509-2026-10;python-gap-reason-mint-provenance-6803-2026-10-24;synthetic-file-scope-code-units-2026-07;structured-python-import-paths-2026-07;fq-interned-segments-2026-07;python-query-assets-in-brokk-bifrost-python-2026-08;python-setuptools-import-roots-2026-08;python-class-rebinding-navigation-ranges-2026-08;python-setup-py-import-roots-2026-09;coordinated-python-source-production-2026-09;canonical-python-declaration-annotations-2026-09;python-source-only-callable-annotations-2026-09;python-subscripted-and-unnameable-bases-2026-09;python-bracketed-unpacking-self-attributes-2026-09;python-chained-assignment-targets-2026-09;python-class-qualified-call-binding-2026-09;python-type-flow-builtin-class-identities-2026-09;python-type-flow-unmodeled-guards-2026-09;python-scoped-dynamic-writes-3129;python-declared-diverging-calls-3135;python-structured-refinement-targets-3196;canonical-python-generic-return-owner-2026-09;python-implicit-resource-release-3410;python-augmented-string-operand-flows-3386;python-callable-modifier-metadata-2026-09;python-replacement-owned-metadata-links-2771-2026-09-26;python-await-structural-kind-3851-2026-10;python-explicit-export-precedence-and-constructor-attribution-3390-4416-4417-2026-10-03;python-binding-parameter-roles-4323-2026-10;python-comparison-binary-structural-facts-4334-2026-10-03;python-structural-literal-collection-facts-2026-10;python-direct-assignment-shapes-2026-10;python-integer-literal-bounded-values-2026-10;python-decoded-duplicate-dictionary-keys-4335-2026-10;python-callable-arity-4332-2026-10-03;python-decoded-string-values-and-list-literals-4342-2026-10;python-origin-merge-facts-2026-10-04;python-crlf-formal-offsets-2026-10-04;python-regex-zero-width-ranges-4454-2026-10;python-empty-regex-sequence-ranges-2026-10-04;python-node-derived-parameter-offsets-4455-2026-10-04;python-exact-factory-and-access-results-4321-2026-10-06;python-exact-call-result-class-flow-4321-2026-10-06;python-codeql-regex-facts-4650-2026-10;structured-callee-spine-5019-2026-10;python-lexical-loop-initializer-proof-5339-2026-10;python-branch-local-hostname-like-separators-5293-2026-10;python-literal-call-pack-arguments-4648-2026-10;python-typed-variadic-parameter-binders-5658-m4-1-2026-10;python-authored-typed-owners-receiver-roles-and-assignment-values-5658-m4-4c-2026-10;quicksilver-round6-python-regex-structural-annotation-facts-2026-10;python-contains-tests-from-tree-6961-2026-10;python-regex-backreference-possessive-final-terminator-7274-7307-7308-2026-11;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;python-native-production-switch-5658-2026-10;python-parenthesized-attribute-roots-10621-2026-11;python-assignment-name-15199-2026-11;15198-multi-name-binding-facts"
+    // #17023: coalescing private slots shifts site ordinals in source_native_declaration_bridges.
+    // #18485: site ordinals shift for annotations containing binder-introducing expressions.
+    // #18540: hazard sites shift bridged receiver-field ordinals; added in #19222.
+    "python-declaration-commit-points-7735-2026-10;python-type-attribute-roots-7673-2026-10;python-callable-receiver-origins-7672-2026-10;python-decorator-reference-owners-7671-2026-10;python-native-definition-presentation-5658-m2-2026-10-26;python-member-operation-names-7182-2026-10;python-recovered-root-module-scope-5658-2026-10;python-conditional-guard-operands-6982-2026-10;python-module-assignment-occurrences-6509-2026-10;python-gap-reason-mint-provenance-6803-2026-10-24;synthetic-file-scope-code-units-2026-07;structured-python-import-paths-2026-07;fq-interned-segments-2026-07;python-query-assets-in-brokk-bifrost-python-2026-08;python-setuptools-import-roots-2026-08;python-class-rebinding-navigation-ranges-2026-08;python-setup-py-import-roots-2026-09;coordinated-python-source-production-2026-09;canonical-python-declaration-annotations-2026-09;python-source-only-callable-annotations-2026-09;python-subscripted-and-unnameable-bases-2026-09;python-bracketed-unpacking-self-attributes-2026-09;python-chained-assignment-targets-2026-09;python-class-qualified-call-binding-2026-09;python-type-flow-builtin-class-identities-2026-09;python-type-flow-unmodeled-guards-2026-09;python-scoped-dynamic-writes-3129;python-declared-diverging-calls-3135;python-structured-refinement-targets-3196;canonical-python-generic-return-owner-2026-09;python-implicit-resource-release-3410;python-augmented-string-operand-flows-3386;python-callable-modifier-metadata-2026-09;python-replacement-owned-metadata-links-2771-2026-09-26;python-await-structural-kind-3851-2026-10;python-explicit-export-precedence-and-constructor-attribution-3390-4416-4417-2026-10-03;python-binding-parameter-roles-4323-2026-10;python-comparison-binary-structural-facts-4334-2026-10-03;python-structural-literal-collection-facts-2026-10;python-direct-assignment-shapes-2026-10;python-integer-literal-bounded-values-2026-10;python-decoded-duplicate-dictionary-keys-4335-2026-10;python-callable-arity-4332-2026-10-03;python-decoded-string-values-and-list-literals-4342-2026-10;python-origin-merge-facts-2026-10-04;python-crlf-formal-offsets-2026-10-04;python-regex-zero-width-ranges-4454-2026-10;python-empty-regex-sequence-ranges-2026-10-04;python-node-derived-parameter-offsets-4455-2026-10-04;python-exact-factory-and-access-results-4321-2026-10-06;python-exact-call-result-class-flow-4321-2026-10-06;python-codeql-regex-facts-4650-2026-10;structured-callee-spine-5019-2026-10;python-lexical-loop-initializer-proof-5339-2026-10;python-branch-local-hostname-like-separators-5293-2026-10;python-literal-call-pack-arguments-4648-2026-10;python-typed-variadic-parameter-binders-5658-m4-1-2026-10;python-authored-typed-owners-receiver-roles-and-assignment-values-5658-m4-4c-2026-10;quicksilver-round6-python-regex-structural-annotation-facts-2026-10;python-contains-tests-from-tree-6961-2026-10;python-regex-backreference-possessive-final-terminator-7274-7307-7308-2026-11;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;python-native-production-switch-5658-2026-10;python-parenthesized-attribute-roots-10621-2026-11;python-assignment-name-15199-2026-11;15198-multi-name-binding-facts;15587-source-arenas-js-php-py-rb;17023-python-mangled-slot-ordinals;16756-python-final-dispatch;18485-python-annotation-binder-gap;18540-python-escaped-module-mapping-sites"
 );
 
 /// The Python epoch as it stood before the #3451 callable-modifier bump.
@@ -1589,14 +1806,26 @@ pub fn python_epoch_before_callable_modifier_metadata() -> String {
 // #14875: `source_rust_import_contexts` records `macro_use_scope` and `macro_use_names`
 // for `extern crate` declarations (`source_rust_import_contexts` is keyed by the Rust
 // source-fact generation with no narrower row-format identity lever).
+// #16145: #15611 added synthetic tuple-pattern sites, shifting dense native
+// site IDs stored by canonical source bridges. As in #14724, rederive Source.
 // #13210 (#13019 step 3a): Rust function_type parameter labels no longer emit
 // OccurrenceRole::Binder in persisted source_structural_facts.occurrence_roles.
+// #16619: `#[cfg_attr(predicate, cfg(...))]` item activation is read
+// structurally as `any(not(predicate), all(cfg payloads))` instead of
+// unconditional, so persisted source facts and resolution routes change for
+// unchanged bytes. The resolution bundle and adapter levers rotate with it.
+// #16682: the terminal segment of a scoped path pattern (`E::Variant`,
+// `std::cmp::Ordering::Less`) is a value path, not a Binder; persisted
+// occurrence_roles change for unchanged bytes.
+// #16645: built-in crate controls no longer allocate spurious expanding
+// attribute sites or poison source item contexts. Rebuild canonical source
+// facts and dense site identities as well as derived resolution rows.
 lang_epoch!(
     Rust,
     "rust",
     "treesitter/rust/",
     "synthetic-file-scope-code-units-2026-07;embedded-macro-rules-code-units-2026-07;ast-test-detection-2026-07;canonical-impl-owner-identities-2026-07;macro-invocation-item-reparse-2026-07;proven-macro-definition-replay-2026-07;per-declaration-test-taint-2026-07;raw-identifier-normalization-2026-07;inline-module-const-static-type-items-2026-07;fq-interned-segments-2026-07;structural-macro-invocation-arguments-2026-08;structural-attributes-and-fields-2026-08;anchored-fq-encoding-2026-08;crate-aware-packages-2026-08;rust-query-assets-in-brokk-bifrost-rust-2026-08;renamed-import-impl-owner-route-2026-08;per-file-usage-facts-2026-08;cargo-route-facts-2026-08;include-edge-facts-2026-08;import-cfg-and-extern-crate-2026-08;enum-variant-named-fields-2026-08;callable-parameter-type-spellings-2026-08;raw-identifier-cargo-module-routes-2026-08;bounded-declaration-labels-2026-08;nested-and-extern-crate-import-facts-2026-08;declaration-type-parameter-arity-2026-09;rust-type-alias-type-identity-2026-09;unnamed-rust-import-binding-facts-2026-09;source-external-module-signatures-2026-09;proc-macro-kind-and-macro-use-extern-facts-2026-09;module-cfg-and-exported-macro-facts-2026-09;native-resolution-first-tranche-2026-09;native-resolution-root-route-halves-2026-09;native-resolution-cfg-fail-closed-2026-09;native-resolution-root-glob-demands-2026-09;native-resolution-type-references-2026-09;native-resolution-item-macros-2026-09;native-resolution-definition-unit-crosswalks-2026-09;native-resolution-point-gap-authority-2026-09;native-resolution-proc-macro-member-boundaries-2026-09;native-resolution-const-static-values-2026-09;native-resolution-extern-crate-routes-2026-09;native-resolution-local-pattern-scopes-2026-09;native-resolution-direct-let-condition-scopes-2026-09;native-resolution-or-pattern-binders-2026-09;native-resolution-foreign-functions-2026-09;native-resolution-union-types-2026-09;native-resolution-unprojectable-item-boundaries-2026-09;native-resolution-bare-condition-assignment-references-2026-09;native-resolution-struct-value-constructors-2026-09;native-resolution-generic-item-interiors-2026-09;native-resolution-const-generic-boundaries-2026-09;native-resolution-declared-rule-authority-2026-09;native-resolution-qualified-reference-boundaries-2026-09;native-resolution-item-macro-surface-boundaries-2026-09;native-resolution-cfg-route-placement-boundaries-2026-09;native-resolution-exact-reference-enumeration-gaps-2026-09;native-resolution-builtin-test-attribute-2026-09;cargo-manifest-default-target-inventory-2026-09;native-resolution-module-cycle-guard-2026-09;native-resolution-include-cycle-guard-2026-09;native-resolution-inline-module-ancestry-2026-09;native-resolution-inline-visibility-and-parent-cfg-2026-09;native-resolution-inline-include-scope-2026-09;native-resolution-inline-module-root-bridge-2026-09;native-resolution-inline-import-scope-2026-09;native-resolution-let-chain-scopes-2026-09;native-resolution-leading-absolute-imports-2026-09;native-resolution-positioned-call-callees-2026-09;native-resolution-member-scope-gaps-2026-09|native-resolution-root-references-2026-09;native-resolution-inherent-callable-bodies-2026-09;canonical-source-facts-2026-09;structured-extern-crate-import-form-2026-09;canonical-import-source-occurrences-2026-09;canonical-import-module-segments-2026-09;canonical-generic-import-spans-2026-09;canonical-import-properties-2026-09;canonical-rust-import-contexts-2026-09;canonical-embedded-declaration-identities-2026-09;canonical-rust-declaration-properties-2026-09;canonical-rust-declaration-classification-2026-09;canonical-rust-declaration-boundaries-2026-09;canonical-primary-module-properties-2026-09;shared-secondary-module-properties-2026-09;canonical-module-source-links-2026-09;ast-signature-header-boundaries-2026-09;source-owned-impl-type-construction-2026-09;shared-embedded-source-occurrences-2026-09;ast-parameter-label-spans-2026-09;primary-item-source-inventory-2026-09;secondary-item-source-inventory-2026-09;embedded-import-source-contexts-2026-09;normalized-item-syntax-2026-09;canonical-item-type-source-publication-2026-09;canonical-recovered-tree-root-contexts-2026-09;canonical-macro-source-position-2026-09;canonical-declaration-annotations-2026-09;canonical-generic-type-contexts-2026-09;canonical-macro-definition-patterns-2026-09;canonical-trait-type-forms-2026-09;canonical-macro-contexts-2026-09;canonical-native-declaration-bridge-publication-2026-09;native-resolution-reference-indirection-provenance-2026-09;native-resolution-let-initialization-2026-09;native-resolution-exact-import-demand-targets-2026-09;native-resolution-generic-argument-type-syntax-2026-09;native-resolution-wrapper-payload-projection-and-unwraps-2026-09;native-resolution-block-local-cfg-route-binders-2026-09;native-resolution-path-prefix-and-field-chain-occurrences-2026-09;native-resolution-qualified-type-projection-references-2026-09;native-resolution-detached-crate-module-trees-2026-09;native-resolution-enum-variant-members-2026-09;canonical-local-field-source-projections-2026-09;native-resolution-qualified-value-projections-2026-09;native-resolution-producer-reference-enumeration-b3-2026-09;native-resolution-census-ch-lexical-import-bindings-2026-09;native-resolution-selected-cfg-activation-2026-09;native-resolution-scoped-single-name-imports-and-serde-helpers-2026-09;native-resolution-trait-impl-bodies-ty-a-2026-09;native-resolution-type-alias-frontiers-ty-b-2026-09;native-resolution-associated-types-ty-c-2026-09;native-resolution-trait-bound-receivers-ty-d-2026-09-r2;native-resolution-macro-matcher-replay-mc-a-2026-09;native-resolution-macro-routes-mc-canonical-inputs-2026-09;native-resolution-include-splice-scopes-and-macros-mc-b-2026-09;transfer-owned-type-identity-observations-2026-09-13;native-resolution-enum-constructor-members-2026-09;native-resolution-terminal-prefix-qualifiers-ec-2026-09;native-resolution-enum-runtime-receivers-ec-2026-09;native-resolution-expression-name-focus-ec-2026-09;native-resolution-explicit-module-anchor-preservation-ec-2026-09;native-resolution-macro-callee-prefix-preservation-ec-2026-09;native-resolution-compound-member-receiver-enumeration-2026-09-13;native-resolution-initializer-field-reference-enumeration-2026-09-13;native-resolution-pattern-path-and-field-enumeration-2026-09-13;native-resolution-compound-type-operand-enumeration-2026-09-13;native-resolution-use-module-prefix-enumeration-2026-09-13;native-resolution-macro-use-module-body-enumeration-2026-09-13;native-resolution-literal-receiver-reference-enumeration-2026-09-13;native-resolution-unified-pending-receivers-reconciliation-2026-09-13;rust-crate-row-schema-cr-r8-1-2026-09;rust-crate-reconcile-cr-r8-2-2026-09;rust-crate-derivation-cr-r8-3-2026-09;rust-single-name-import-binder-cr-2026-09;rust-source-visibility-cr-2026-09;rust-conditional-module-definition-sites-cr-2026-09;rust-signature-source-links-cr-2026-09;rust-crate-target-dependencies-cr-2026-09;rust-canonical-visibility-evidence-cr-2026-09;rust-lexical-macro-access-cr-2026-09;rust-crate-blob-repair-cr-2026-09;rust-crate-held-blob-repair-cr-2026-09;rust-crate-module-sources-and-scoped-imports-cr-2026-09-13;rust-crate-glob-reexport-subtype-cr-2026-09-13;tuple-positional-field-receivers-2026-09-13;tuple-field-empty-name-anchors-2026-09-13;macro-fragment-source-node-identity-2026-09-13;rust-crate-public-use-binders-fw-2026-09-13;rust-crate-reexport-alias-identity-fw-2026-09-13;rust-crate-transitive-import-namespaces-fw-2026-09-13;rust-crate-inline-declaration-names-fw-2026-09-13;rust-crate-open-export-inventory-fw-2026-09-13;rust-crate-file-naming-fw-2026-09-13;rust-crate-local-reexport-inventory-routes-fw-2026-09-13;rust-crate-unknown-export-activation-fw-2026-09-13;rust-crate-2015-explicit-self-routes-fw-2026-09-13;rust-crate-import-placement-keys-fw-2026-09-13;rust-crate-canonical-restricted-visibility-fw-2026-09-13;rust-crate-external-import-gap-classification-fw-2026-09-13;rust-crate-external-bare-import-gap-fw-2026-09-13;rust-enum-export-containers-v1;native-resolution-tier-1-discovery-headers-li3-2026-09-14;native-resolution-root-demand-headers-rv-2026-09;native-resolution-crate-import-reexport-namespaces-rv-2026-09;native-resolution-sparse-reverse-lookup-identities-rv-2026-09;rust-crate-relative-import-roots-rv-2026-09;rust-crate-import-placement-key-rv-2026-09;root-path-route-segments-rv-2026-09;rust-crate-root-reference-routes-rv-2026-09;rust-generic-type-alias-substitution-3828-2026-10-01;rust-generic-type-argument-source-ordinals-3828-2026-10-02;rust-reference-pointer-alias-transfer-input-4389-2026-10-02;rust-non-generic-alias-applied-identity-2026-10-02;rust-plain-extern-crate-import-frontier-3828-2026-10;rust-target-scoped-gap-ast-names-3828-2026-10-05;5522-tuple-callable-field-2026-10;canonical-overload-discriminator-7505-v1",
-    ";rust-crate-per-blob-declaration-candidates-rc-2026-09-14;rust-crate-import-head-staging-rc-2026-09-14;native-resolution-dense-rekey-source-identities-dg-2026-09-14;native-resolution-inline-cfg-module-placement-mr-2026-09-14;native-resolution-tier-2-families-not-persisted-li4-2026-09-15;native-resolution-tier-1-root-routes-li5-2026-09-15;native-resolution-definition-less-macro-argument-enumeration-mc2-2026-09-15;native-resolution-self-receiver-value-reference-g6-2026-09-16;native-resolution-struct-literal-let-initializer-dc-2026-09-16;native-resolution-block-local-item-scopes-pr-2026-09-17;native-resolution-member-bodies-and-item-macro-arguments-pm-2026-09-17;m8-batch-one-self-root-routes-anchors-derive-surface-lifetime-args-initializers-root-scopes-2026-09-21;m8-batch-two-conditional-binder-sites-cfg-inline-module-exports-2026-09-22;m8-batch-three-trait-body-self-sites-open-member-surface-type-bindings-item-groups-2026-09-22;m8-batch-four-impl-declaration-rows-decided-macro-decorations-inline-modules-owning-traits-2026-09-24;capital-self-type-references-2026-09;primitive-spelled-impl-owners-2026-09;scoped-generated-rust-model-declarations-2026-09;attributed-impl-member-declarations-2026-09;rust-stack-graph-batch-five-macro-export-context-2771-2026-09-26;rust-method-values-enum-field-visibility-2771-2026-09-27;rust-attributed-member-owner-2771-2026-09-27;rust-self-constructor-binding-2771-2026-09-27;rust-conditional-file-module-exports-2771-2026-09-27;rust-inert-test-attributes-2771-2026-09-27;rust-alias-nominal-identity-2771-2026-09-27;rust-projection-outputs-unsafe-attributes-2771-2026-09-27;rust-import-anchor-occurrences-2771-2026-09-27;rust-function-signature-owners-2771-2026-09-27;rust-trait-signature-owners-2771-2026-09-27;rust-declaration-reference-owners-2771-2026-09-27;rust-shared-unit-type-identity-2771-2026-09-27;rust-impl-bound-and-turbofish-reference-owners-2771-2026-09-27;rust-computed-receiver-members-enumerated-3764-2026-09-29;rust-struct-constructor-root-exports-3746-2026-09;rust-struct-pattern-variant-field-owner-3746-2026-09;rust-unit-self-value-identity-3746-2026-09-29;rust-unwrapped-member-receivers-3746-2026-09-29;rust-u1-3746-producer-2026-09-29;rust-u1-3746-parenthesized-types-2026-09-29;rust-impl-subject-frontier-resolution-gap-3746-2026-09-29;rust-tt-binding-runs-3746-2026-09-29;rust-attributed-inline-module-macros-3746-2026-09-29;rust-tt-static-call-facts-3746-2026-09-29;rust-tt-transcriber-output-proof-3746-2026-09-30;rust-closure-parameter-declared-types-3746-2026-09-30;rust-impl-generic-parameter-owner-c-2026-09-30;rust-macro-scope-f-3746-2026-09-30;rust-u2-bare-transcriber-references-matches-pattern-2026-09-30-a;rust-generic-alias-target-identity-3746-2026-09-30;rust-unindexed-macro-argument-enumeration-restored-2026-09-30-a;rust-unindexed-matches-refutable-patterns-2026-09-30-a;rust-qualified-macro-root-routes-3828-2026-10-02;rust-recovered-syntax-and-type-position-call-lowering-4279-4286-4289-4291-2026-10-03;rust-async-callable-await-structural-facts-3851-2026-10;rust-qualified-task-spawn-structural-facts-3853-2026-10-02;rust-call-type-argument-role-4314-2026-10-02;rust-matched-macro-closed-member-surface-2026-10-04;rust-crate-member-path-identity-4449-2026-10;rust-malformed-string-literal-absence-4450-2026-10-04;rust-struct-pattern-field-attributes-2026-10-05;rust-named-gap-wrapper-candidates-3828-2026-10-05;rust-empty-recovered-inner-attribute-and-source-visibility-4448-2026-10-04;rust-source-declaration-metadata-visibility-alternatives-4451-2026-10;rust-embedded-primary-reference-publication-4451-2026-10;rust-macro-positional-field-token-occurrences-4457-2026-10-05;rust-cq06-log-macro-lowering-2026-10;rust-macro-qualified-call-receivers-4310-2026-10;rust-attribute-source-declaration-bridges-4459-2026-10;rust-import-module-self-route-4460-2026-10-07;rust-cfg-attr-derived-surface-4460-2026-10-07;rust-transforming-attribute-surface-boundary-4460-2026-10-07;rust-selected-macro-type-path-fragment-root-4626-2026-10-08;rust-macro-ident-impl-context-2026-10-08;rust-recovered-macro-fragment-bindings-2026-10-09;rust-interior-path-anchors-4289-2026-10-08;rust-cfg-attr-effective-item-attributes-4458-2026-10;rust-reference-impl-member-owners-4458-2026-10;rust-conditional-derive-helper-attributes-4458-2026-10;rust-summary-import-route-completeness-4955-2026-10;structured-callee-spine-5019-2026-10;rust-generic-formal-defaults-and-impl-subject-arguments-4964-2026-10;rust-impl-argument-applicability-4964-2026-10;generated-surface-bindings-5205-2026-10;receiver-generated-surfaces-and-reverse-inventory-5205-2026-10;rust-additive-helper-bindings-5205-2026-10;native-macro-operand-fragments-5239-2026-10;rust-primitive-shadowing-5235-2026-10;rust-item-macro-guess-scope-5375-2026-10;rust-item-macro-reverse-inventory-5375-2026-10-v2;native-resolution-positioned-unknown-self-call-gap-2026-10-17;rust-composite-primitive-shadowing-5243-2026-10;rust-item-macro-reverse-inventory-5375-2026-10-v3-enumerated-inputs-5517;cfg-if-ordered-native-items-and-imports-5172-2026-10-17;cfg-if-conditional-macro-frontiers-5172-2026-10-17;cfg-if-guessed-item-operands-5172-2026-10-17;local-write-value-joins-5015-2026-10;rust-borrowed-runtime-values-5015-2026-10;unknown-local-incoming-values-5015-2026-10;rust-first-hop-reexports-and-constructor-visibility-5133-2026-10;rust-positional-field-attributes-5133-2026-10;rust-unique-macro-reference-gaps-5133-2026-10;rust-macro-input-invocation-names-5437-2026-10;rust-expanding-attribute-contexts-6140-2026-10;rust-cfg-import-glob-alternatives-6242-2026-10;rust-turbofish-type-path-6393-2026-10;rust-impl-body-metavariables-6389-2026-10;rust-compound-assignment-target-6415-2026-10;rust-exact-producer-facts-6409-m2;rust-inherent-impl-subjects-6394;rust-grammar-0.24.7-range-to-inclusive;quicksilver-round3-rust-macro-scope-signatures-test-cfg-include-extents-2026-10;rust-callee-provenance-local-aliases-6235-2026-10;rust-macro-replay-certified-arms-attribute-heads-6861-2026-10;rust-macro-item-attributes-and-derive-sites-6912-2026-10;rust-wrapper-identity-conditional-payload-6844-2026-10;rust-attributed-trait-member-payloads-7217-2026-10;rust-trait-alias-decl-macro-declarations-3074-2026-10;rust-typed-self-receiver-form-9203-2026-11;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;rust-formal-roles-9447-2026-11-03;rust-expression-slots-9687-m8b-2026-11-05;rust-shorthand-field-and-match-binder-candidates-9863-2026-11-06;rust-bare-log-macro-candidates-10930-2026-11-10;rust-qualified-tuple-struct-pattern-11397-2026-11-10;rust-builtin-derive-surfaces-11325-2026-11;rust-matches-intrinsic-candidates-11251-2026-11-10;11906-canonical-rust-binding-preparation;12363-linear-macro-operands;13316-macro-argument-keys;12964-impl-anonymous-owners;13333-enum-variant-visibility;11183-include-invocation-occurrences;13934-discriminant-block-visibility;14724-rust-native-source-coordinates;11183-extern-crate-native-import-scope;15153-rust-const-static-declaration;15120-rust-ufcs-receiver-binding;15197-multi-name-binding-facts;14875-extern-crate-macro-use-gaps;13019-fn-type-labels"
+    ";rust-crate-per-blob-declaration-candidates-rc-2026-09-14;rust-crate-import-head-staging-rc-2026-09-14;native-resolution-dense-rekey-source-identities-dg-2026-09-14;native-resolution-inline-cfg-module-placement-mr-2026-09-14;native-resolution-tier-2-families-not-persisted-li4-2026-09-15;native-resolution-tier-1-root-routes-li5-2026-09-15;native-resolution-definition-less-macro-argument-enumeration-mc2-2026-09-15;native-resolution-self-receiver-value-reference-g6-2026-09-16;native-resolution-struct-literal-let-initializer-dc-2026-09-16;native-resolution-block-local-item-scopes-pr-2026-09-17;native-resolution-member-bodies-and-item-macro-arguments-pm-2026-09-17;m8-batch-one-self-root-routes-anchors-derive-surface-lifetime-args-initializers-root-scopes-2026-09-21;m8-batch-two-conditional-binder-sites-cfg-inline-module-exports-2026-09-22;m8-batch-three-trait-body-self-sites-open-member-surface-type-bindings-item-groups-2026-09-22;m8-batch-four-impl-declaration-rows-decided-macro-decorations-inline-modules-owning-traits-2026-09-24;capital-self-type-references-2026-09;primitive-spelled-impl-owners-2026-09;scoped-generated-rust-model-declarations-2026-09;attributed-impl-member-declarations-2026-09;rust-stack-graph-batch-five-macro-export-context-2771-2026-09-26;rust-method-values-enum-field-visibility-2771-2026-09-27;rust-attributed-member-owner-2771-2026-09-27;rust-self-constructor-binding-2771-2026-09-27;rust-conditional-file-module-exports-2771-2026-09-27;rust-inert-test-attributes-2771-2026-09-27;rust-alias-nominal-identity-2771-2026-09-27;rust-projection-outputs-unsafe-attributes-2771-2026-09-27;rust-import-anchor-occurrences-2771-2026-09-27;rust-function-signature-owners-2771-2026-09-27;rust-trait-signature-owners-2771-2026-09-27;rust-declaration-reference-owners-2771-2026-09-27;rust-shared-unit-type-identity-2771-2026-09-27;rust-impl-bound-and-turbofish-reference-owners-2771-2026-09-27;rust-computed-receiver-members-enumerated-3764-2026-09-29;rust-struct-constructor-root-exports-3746-2026-09;rust-struct-pattern-variant-field-owner-3746-2026-09;rust-unit-self-value-identity-3746-2026-09-29;rust-unwrapped-member-receivers-3746-2026-09-29;rust-u1-3746-producer-2026-09-29;rust-u1-3746-parenthesized-types-2026-09-29;rust-impl-subject-frontier-resolution-gap-3746-2026-09-29;rust-tt-binding-runs-3746-2026-09-29;rust-attributed-inline-module-macros-3746-2026-09-29;rust-tt-static-call-facts-3746-2026-09-29;rust-tt-transcriber-output-proof-3746-2026-09-30;rust-closure-parameter-declared-types-3746-2026-09-30;rust-impl-generic-parameter-owner-c-2026-09-30;rust-macro-scope-f-3746-2026-09-30;rust-u2-bare-transcriber-references-matches-pattern-2026-09-30-a;rust-generic-alias-target-identity-3746-2026-09-30;rust-unindexed-macro-argument-enumeration-restored-2026-09-30-a;rust-unindexed-matches-refutable-patterns-2026-09-30-a;rust-qualified-macro-root-routes-3828-2026-10-02;rust-recovered-syntax-and-type-position-call-lowering-4279-4286-4289-4291-2026-10-03;rust-async-callable-await-structural-facts-3851-2026-10;rust-qualified-task-spawn-structural-facts-3853-2026-10-02;rust-call-type-argument-role-4314-2026-10-02;rust-matched-macro-closed-member-surface-2026-10-04;rust-crate-member-path-identity-4449-2026-10;rust-malformed-string-literal-absence-4450-2026-10-04;rust-struct-pattern-field-attributes-2026-10-05;rust-named-gap-wrapper-candidates-3828-2026-10-05;rust-empty-recovered-inner-attribute-and-source-visibility-4448-2026-10-04;rust-source-declaration-metadata-visibility-alternatives-4451-2026-10;rust-embedded-primary-reference-publication-4451-2026-10;rust-macro-positional-field-token-occurrences-4457-2026-10-05;rust-cq06-log-macro-lowering-2026-10;rust-macro-qualified-call-receivers-4310-2026-10;rust-attribute-source-declaration-bridges-4459-2026-10;rust-import-module-self-route-4460-2026-10-07;rust-cfg-attr-derived-surface-4460-2026-10-07;rust-transforming-attribute-surface-boundary-4460-2026-10-07;rust-selected-macro-type-path-fragment-root-4626-2026-10-08;rust-macro-ident-impl-context-2026-10-08;rust-recovered-macro-fragment-bindings-2026-10-09;rust-interior-path-anchors-4289-2026-10-08;rust-cfg-attr-effective-item-attributes-4458-2026-10;rust-reference-impl-member-owners-4458-2026-10;rust-conditional-derive-helper-attributes-4458-2026-10;rust-summary-import-route-completeness-4955-2026-10;structured-callee-spine-5019-2026-10;rust-generic-formal-defaults-and-impl-subject-arguments-4964-2026-10;rust-impl-argument-applicability-4964-2026-10;generated-surface-bindings-5205-2026-10;receiver-generated-surfaces-and-reverse-inventory-5205-2026-10;rust-additive-helper-bindings-5205-2026-10;native-macro-operand-fragments-5239-2026-10;rust-primitive-shadowing-5235-2026-10;rust-item-macro-guess-scope-5375-2026-10;rust-item-macro-reverse-inventory-5375-2026-10-v2;native-resolution-positioned-unknown-self-call-gap-2026-10-17;rust-composite-primitive-shadowing-5243-2026-10;rust-item-macro-reverse-inventory-5375-2026-10-v3-enumerated-inputs-5517;cfg-if-ordered-native-items-and-imports-5172-2026-10-17;cfg-if-conditional-macro-frontiers-5172-2026-10-17;cfg-if-guessed-item-operands-5172-2026-10-17;local-write-value-joins-5015-2026-10;rust-borrowed-runtime-values-5015-2026-10;unknown-local-incoming-values-5015-2026-10;rust-first-hop-reexports-and-constructor-visibility-5133-2026-10;rust-positional-field-attributes-5133-2026-10;rust-unique-macro-reference-gaps-5133-2026-10;rust-macro-input-invocation-names-5437-2026-10;rust-expanding-attribute-contexts-6140-2026-10;rust-cfg-import-glob-alternatives-6242-2026-10;rust-turbofish-type-path-6393-2026-10;rust-impl-body-metavariables-6389-2026-10;rust-compound-assignment-target-6415-2026-10;rust-exact-producer-facts-6409-m2;rust-inherent-impl-subjects-6394;rust-grammar-0.24.7-range-to-inclusive;quicksilver-round3-rust-macro-scope-signatures-test-cfg-include-extents-2026-10;rust-callee-provenance-local-aliases-6235-2026-10;rust-macro-replay-certified-arms-attribute-heads-6861-2026-10;rust-macro-item-attributes-and-derive-sites-6912-2026-10;rust-wrapper-identity-conditional-payload-6844-2026-10;rust-attributed-trait-member-payloads-7217-2026-10;rust-trait-alias-decl-macro-declarations-3074-2026-10;rust-typed-self-receiver-form-9203-2026-11;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;rust-formal-roles-9447-2026-11-03;rust-expression-slots-9687-m8b-2026-11-05;rust-shorthand-field-and-match-binder-candidates-9863-2026-11-06;rust-bare-log-macro-candidates-10930-2026-11-10;rust-qualified-tuple-struct-pattern-11397-2026-11-10;rust-builtin-derive-surfaces-11325-2026-11;rust-matches-intrinsic-candidates-11251-2026-11-10;11906-canonical-rust-binding-preparation;12363-linear-macro-operands;13316-macro-argument-keys;12964-impl-anonymous-owners;13333-enum-variant-visibility;11183-include-invocation-occurrences;13934-discriminant-block-visibility;14724-rust-native-source-coordinates;11183-extern-crate-native-import-scope;15153-rust-const-static-declaration;15120-rust-ufcs-receiver-binding;15197-multi-name-binding-facts;14875-extern-crate-macro-use-gaps;13019-fn-type-labels;16145-rust-tuple-pattern-source-coordinates;15814-startup-macro-boundary;16619-rust-cfg-attr-cfg;16577-cfg-attr-macro-export-expanding;16682-rust-scoped-pattern-path-not-binder;rust-grammar-0.24.8-inferred-reference-types;16645-rust-builtin-attribute-effects;13453-rust-projection-impl-self"
 );
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1718,11 +1947,14 @@ pub fn rust_epoch_before_enum_variant_visibility() -> String {
 // had no such inputs and would publish an empty project for unchanged bytes.
 // #15165: PHP property_element and const_element satisfy Declaration via secondary_kind when initialized and Declaration alone when uninitialized.
 // #15198: PHP list(...) and [...] destructuring assignments expose every bound name via extra_names.
+// #7245: PHP test classes are class declarations named *Test/*TestCase or extending
+// TestCase; interfaces, traits, enums, implements and trait use no longer count
+// toward contains_tests.
 lang_epoch!(
     Php,
     "php",
     "treesitter/php/",
-    "synthetic-file-scope-code-units-2026-07;ast-test-detection-2026-07;fq-interned-segments-2026-07;conditional-free-function-declarations-2026-07;php-query-assets-in-brokk-bifrost-php-2026-08;structured-declared-return-identities-2026-08;php-callable-modifier-metadata-2026-09;php-imported-type-names-2026-09;php-per-statement-namespace-scope-2026-09;canonical-primary-source-ownership-2026-09;php-canonical-import-projection-order-4288-2026-10-03;php-trait-relative-names-from-ast-scope-3390-2026-10-03;php-promoted-asymmetric-grammar-0.24.3-3503;php-clone-with-grammar-0.24.4-4408;php-include-edge-facts-3840-2026-10;structured-callee-spine-5019-2026-10;php-case-insensitive-constructor-kinds-2026-10;php-quicksilver-round9-survivor-fixes-2026-10;php-include-dirname-binding-7233-2026-10;php-composer-configuration-inputs-9328-2026-11;decorator-argument-roles-9438-2026-11;15165-binding-secondary-declaration;15198-multi-name-binding-facts"
+    "synthetic-file-scope-code-units-2026-07;ast-test-detection-2026-07;fq-interned-segments-2026-07;conditional-free-function-declarations-2026-07;php-query-assets-in-brokk-bifrost-php-2026-08;structured-declared-return-identities-2026-08;php-callable-modifier-metadata-2026-09;php-imported-type-names-2026-09;php-per-statement-namespace-scope-2026-09;canonical-primary-source-ownership-2026-09;php-canonical-import-projection-order-4288-2026-10-03;php-trait-relative-names-from-ast-scope-3390-2026-10-03;php-promoted-asymmetric-grammar-0.24.3-3503;php-clone-with-grammar-0.24.4-4408;php-include-edge-facts-3840-2026-10;structured-callee-spine-5019-2026-10;php-case-insensitive-constructor-kinds-2026-10;php-quicksilver-round9-survivor-fixes-2026-10;php-include-dirname-binding-7233-2026-10;php-composer-configuration-inputs-9328-2026-11;decorator-argument-roles-9438-2026-11;15165-binding-secondary-declaration;15198-multi-name-binding-facts;15587-source-arenas-js-php-py-rb;17115-php-structural-facts-and-constructs;17745-php-parameter-structural-facts;17745-php-relative-attribute-names;7245-shared-test-detection;18787-php-unpacked-argument-roles"
 );
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1830,11 +2062,17 @@ pub fn php_epoch_before_conditional_free_function_declarations() -> String {
 // before lacks those inputs and would publish no runtime pin.
 // #15165: Scala val/var definitions satisfy Declaration via secondary_kind and abstract val/var declarations emit Declaration.
 // #15197: Scala multi-name and destructuring val/var bindings record all bound names in extra_names.
+// #15754: infix tuple operands publish separate argument roles.
+// #15745: a `:`-ending infix operator's receiver role is its right operand and
+// its argument role its left operand, so call-site roles and operand occurrence
+// roles change for unchanged source.
+// #7245: Scala test DSL calls are read from the tree, so contains_tests finds
+// `"x" in {...}` and no longer matches ` should ` / ` in ` text in other infix code.
 lang_epoch!(
     pub Scala,
     "scala",
     "treesitter/scala/",
-    "synthetic-file-scope-code-units-2026-07;scala-raw-supertypes-and-traits-2026-07;ast-test-detection-2026-07;curried-constructor-and-parameter-field-semantics-2026-07;recovered-indentation-type-ownership-2026-07;parser-backed-export-facts-2026-07;parameterized-enum-case-declarations-2026-07;supertype-package-prefix-context-2026-07;supertype-lexical-scope-context-2026-07;tree-sitter-scala-bifrost-patches-1016-1068-1073-2026-07;comment-immune-tuple-pattern-binding-names-2026-07;fq-interned-segments-2026-07;scalachess-fqn-recovery-2026-07;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;tree-sitter-scala-0.26.2-2026-08;scala-anonymous-template-code-units-2026-08;package-object-package-scope-2026-08;same-package-type-identifier-facts-2026-08;top-level-extension-declarations-2026-08;declaration-type-parameter-arity-2026-09;scala-type-alias-type-identity-2026-09;callable-modifiers-parameter-types-and-trait-marker-2026-09;canonical-primary-source-ownership-2026-09;recovered-type-header-one-based-range-2026-09;named-given-declarations-2026-09;abstract-val-var-declarations-export-selector-3499-2026-09;scala-native-root-route-facts-2026-10;scala-trait-source-routes-and-scoped-jvm-aliases-2026-10;scala-case-class-companion-routes-2026-10;scala-positioned-import-references-and-scoped-given-routes-2026-10;scala-package-object-module-aliases-2026-10;scala-unqualified-extractor-type-or-value-2026-10;scala-complete-positioned-import-routes-2026-10;scala-qualified-terminal-type-or-value-member-routes-2026-10;scala-owner-continued-type-or-value-routes-2026-10;scala-same-file-imports-and-deduplicated-package-object-exports-3499-4412-2026-10-03;scala-call-argument-state-with-shared-applicability-2026-10;scala-external-provider-type-identity-frontiers-2026-10;scala-contextual-private-protected-visibility-2026-10;scala-singleton-receiver-without-inferred-gap-2026-10;scala-argument-expression-value-transfers-2026-10;scala-selection-value-is-selected-member-2026-10;scala-singleton-owner-selection-root-reference-2026-10;scala-head-ambiguity-only-without-root-reference-2026-10;scala-selection-argument-uses-projected-member-value-2026-10;scala-root-import-activation-ordinal-2026-10;scala-package-segment-demands-term-namespaces-2026-10;scala-value-slot-producer-facts-2026-10;scala-untyped-initializer-value-slots-2026-10;scala-supertype-edges-in-java-shape-2026-10;scala-contextual-parameters-bind-like-ordinary-ones-2026-10;scala-lexical-declarations-for-unitless-binders-2026-10;scala-implicit-case-class-parents-2026-10;scala-primary-constructor-own-declaration-2026-10;scala-case-class-synthesized-members-2026-10;scala-extractor-role-on-head-reference-2026-10;scala-jvm-reconciliation-merge-3-2026-10;scala-jvm-batch-2-merge-2026-10;scala-import-path-qualified-reference-producers-2026-10;scala-object-term-and-lexical-type-path-head-2026-10;scala-this-current-instance-receiver-2026-10;scala-constructor-and-scoped-extension-facts-2026-10-16;scala-lexical-import-qualifier-reference-2026-10;scala-companion-module-constructor-extension-and-anonymous-owner-facts-2026-10-16;local-write-value-joins-5015-2026-10;isolated-mutation-gaps-5015-2026-10;unknown-local-incoming-values-5015-2026-10;jvm-callable-values-local-write-integration-5015-2026-10;scala-qualified-access-boundaries-2026-10;scala-complete-provider-inventory-absence-above-v78-2026-10;scala-ast-type-names-and-lexical-case-class-companions-5177-2026-10;quicksilver-round5-scala-anonymous-template-members-and-recovered-headers-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;8387-ranked-synthetic-names;scala-import-scope-8279-2026-10;scala-bare-term-bindings-6792-2026-11;scala-jvm-dependency-evidence-inputs-9325-2026-11;scala-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;15165-binding-secondary-declaration;15197-multi-name-binding-facts"
+    "synthetic-file-scope-code-units-2026-07;scala-raw-supertypes-and-traits-2026-07;ast-test-detection-2026-07;curried-constructor-and-parameter-field-semantics-2026-07;recovered-indentation-type-ownership-2026-07;parser-backed-export-facts-2026-07;parameterized-enum-case-declarations-2026-07;supertype-package-prefix-context-2026-07;supertype-lexical-scope-context-2026-07;tree-sitter-scala-bifrost-patches-1016-1068-1073-2026-07;comment-immune-tuple-pattern-binding-names-2026-07;fq-interned-segments-2026-07;scalachess-fqn-recovery-2026-07;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;tree-sitter-scala-0.26.2-2026-08;scala-anonymous-template-code-units-2026-08;package-object-package-scope-2026-08;same-package-type-identifier-facts-2026-08;top-level-extension-declarations-2026-08;declaration-type-parameter-arity-2026-09;scala-type-alias-type-identity-2026-09;callable-modifiers-parameter-types-and-trait-marker-2026-09;canonical-primary-source-ownership-2026-09;recovered-type-header-one-based-range-2026-09;named-given-declarations-2026-09;abstract-val-var-declarations-export-selector-3499-2026-09;scala-native-root-route-facts-2026-10;scala-trait-source-routes-and-scoped-jvm-aliases-2026-10;scala-case-class-companion-routes-2026-10;scala-positioned-import-references-and-scoped-given-routes-2026-10;scala-package-object-module-aliases-2026-10;scala-unqualified-extractor-type-or-value-2026-10;scala-complete-positioned-import-routes-2026-10;scala-qualified-terminal-type-or-value-member-routes-2026-10;scala-owner-continued-type-or-value-routes-2026-10;scala-same-file-imports-and-deduplicated-package-object-exports-3499-4412-2026-10-03;scala-call-argument-state-with-shared-applicability-2026-10;scala-external-provider-type-identity-frontiers-2026-10;scala-contextual-private-protected-visibility-2026-10;scala-singleton-receiver-without-inferred-gap-2026-10;scala-argument-expression-value-transfers-2026-10;scala-selection-value-is-selected-member-2026-10;scala-singleton-owner-selection-root-reference-2026-10;scala-head-ambiguity-only-without-root-reference-2026-10;scala-selection-argument-uses-projected-member-value-2026-10;scala-root-import-activation-ordinal-2026-10;scala-package-segment-demands-term-namespaces-2026-10;scala-value-slot-producer-facts-2026-10;scala-untyped-initializer-value-slots-2026-10;scala-supertype-edges-in-java-shape-2026-10;scala-contextual-parameters-bind-like-ordinary-ones-2026-10;scala-lexical-declarations-for-unitless-binders-2026-10;scala-implicit-case-class-parents-2026-10;scala-primary-constructor-own-declaration-2026-10;scala-case-class-synthesized-members-2026-10;scala-extractor-role-on-head-reference-2026-10;scala-jvm-reconciliation-merge-3-2026-10;scala-jvm-batch-2-merge-2026-10;scala-import-path-qualified-reference-producers-2026-10;scala-object-term-and-lexical-type-path-head-2026-10;scala-this-current-instance-receiver-2026-10;scala-constructor-and-scoped-extension-facts-2026-10-16;scala-lexical-import-qualifier-reference-2026-10;scala-companion-module-constructor-extension-and-anonymous-owner-facts-2026-10-16;local-write-value-joins-5015-2026-10;isolated-mutation-gaps-5015-2026-10;unknown-local-incoming-values-5015-2026-10;jvm-callable-values-local-write-integration-5015-2026-10;scala-qualified-access-boundaries-2026-10;scala-complete-provider-inventory-absence-above-v78-2026-10;scala-ast-type-names-and-lexical-case-class-companions-5177-2026-10;quicksilver-round5-scala-anonymous-template-members-and-recovered-headers-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;8387-ranked-synthetic-names;scala-import-scope-8279-2026-10;scala-bare-term-bindings-6792-2026-11;scala-jvm-dependency-evidence-inputs-9325-2026-11;scala-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;15165-binding-secondary-declaration;15197-multi-name-binding-facts;15745-scala-right-associative-operand-roles;15587-source-arenas-scala-java;7245-shared-test-detection;18802-scala-vararg-spread;15754-scala-infix-tuple-args"
 );
 // Salt bumped (#1548 stage 3 fleet): the C# `.scm` query assets moved from this
 // crate's `resources/treesitter/c_sharp/` into `brokk-bifrost-csharp`, so the
@@ -2005,12 +2243,17 @@ pub fn csharp_epoch_before_structured_runnable_test_classification() -> String {
 // Salt bumped again (#9321): a class or module reopened in the same file is
 // one declaration with one range per block. A generation persisted before
 // kept only the last block and dropped every declaration in the earlier ones.
+// #17741: literal blocks are not positional argument roles in Ruby call facts.
 // #15198: Ruby multiple assignments expose every bound name via extra_names.
+// Salt bumped again (#7287): persisted superclass and mixin facts now record
+// whether the written path is absolute and the `Module.nesting` it was written
+// in. A generation persisted before has neither; its facts no longer decode,
+// so every Ruby class would lose its superclass and mixins.
 lang_epoch!(
     Ruby,
     "ruby",
     "treesitter/ruby/",
-    "synthetic-file-scope-code-units-2026-07;attr-macro-accessor-identities-2026-07;fq-interned-segments-2026-07;ruby-query-assets-in-brokk-bifrost-ruby-2026-08;ruby-callable-modifier-metadata-2026-09;canonical-ruby-primary-load-runtime-source-2026-09-static-loads;ruby-constant-receiver-value-kind-2026-09;structured-callee-spine-5019-2026-10;ruby-literal-escapes-and-iterable-calls-2026-10;ruby-quicksilver-round10-survivor-fixes-2026-10;ruby-dependency-configuration-inputs-9318-2026-11;ruby-kernel-function-receivers-9334-2026-11;ruby-merged-reopened-namespaces-9321-2026-11;15198-multi-name-binding-facts"
+    "synthetic-file-scope-code-units-2026-07;attr-macro-accessor-identities-2026-07;fq-interned-segments-2026-07;ruby-query-assets-in-brokk-bifrost-ruby-2026-08;ruby-callable-modifier-metadata-2026-09;canonical-ruby-primary-load-runtime-source-2026-09-static-loads;ruby-constant-receiver-value-kind-2026-09;structured-callee-spine-5019-2026-10;ruby-literal-escapes-and-iterable-calls-2026-10;ruby-quicksilver-round10-survivor-fixes-2026-10;ruby-dependency-configuration-inputs-9318-2026-11;ruby-kernel-function-receivers-9334-2026-11;ruby-merged-reopened-namespaces-9321-2026-11;15198-multi-name-binding-facts;ruby-owner-relation-lexical-context-7287-2026-11;15587-source-arenas-js-php-py-rb;17741-ruby-literal-block-not-argument"
 );
 // The live grammar fingerprint does not include parser tables. Keep the exact
 // Kotlin crate release in the salt so parser-only grammar changes cannot reuse
@@ -2097,3 +2340,40 @@ lang_epoch!(
     "treesitter/kotlin/",
     "kotlin-gap-reason-mint-provenance-6803-2026-10-24;brokk-tree-sitter-kotlin-0.4.9-2026-11;kotlin-core-indexing-2026-07;kotlin-class-parameter-default-arity-2026-07;kotlin-backtick-identifier-names-2026-07;kotlin-jvm-realm-imports-supertypes-2026-07;kotlin-signature-returns-receivers-2026-07;kotlin-companion-object-marker-2026-07;kotlin-structured-signature-types-2026-08;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;kotlin-constructor-callable-metadata-2026-08;declaration-type-parameter-arity-2026-09;kotlin-type-alias-type-identity-2026-09;kotlin-coordinated-source-facts-parameter-names-enum-types-2026-09;kotlin-call-binding-constructor-identity-2026-09;kotlin-callable-modifier-metadata-2026-09;kotlin-call-navigation-receiver-facts-2026-10;kotlin-class-type-expression-receiver-2026-10;kotlin-scalar-additive-expression-and-file-private-visibility-2026-10;kotlin-labeled-this-receiver-2026-10;local-write-value-joins-5015-2026-10;unknown-local-incoming-values-5015-2026-10;jvm-callable-values-local-write-integration-5015-2026-10;root-import-kind-facts-5658-2026-10;kotlin-jvm-annotation-identity-facade-2026-10;kotlin-class-literal-smart-cast-evidence-2026-10;kotlin-when-subject-lexical-presentation-2026-10;kotlin-constructor-initialization-scope-header-aliases-2026-10;kotlin-complete-provider-inventory-absence-above-v52-2026-10;kotlin-native-point-default-implicit-receiver-frames-above-v53-2026-10;kotlin-intrinsic-root-hierarchy-above-v54-2026-10;kotlin-dispatch-this-argument-value-above-v55-2026-10;kotlin-anonymous-dispatch-this-above-v56-2026-10;kotlin-absolute-class-literal-reflection-above-v57-2026-10;kotlin-local-constructor-initialization-above-v58-2026-10;kotlin-narrow-nullable-function-invoke-property-callable-namespace-above-v59-2026-10;kotlin-for-loop-lexical-bindings-6603-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;8387-ranked-synthetic-names;8651-kotlin-shared-annotation-test-evidence;kotlin-jvm-dependency-evidence-inputs-9325-2026-11;kotlin-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;kotlin-formal-roles-9447-2026-11-03;15165-binding-secondary-declaration;15197-multi-name-binding-facts"
 );
+
+#[cfg(test)]
+mod structural_format_epoch_tests {
+    use super::*;
+    use crate::analyzer::store::structural_vocabulary::{
+        StructuralFormatIdentity, structural_format_identity,
+    };
+
+    #[test]
+    fn epochs_include_full_format_without_changing_baseline() {
+        let grammar = tree_sitter_rust::LANGUAGE.into();
+        let baseline = structural_format_identity(Language::Rust);
+        let epoch = compute_epoch::<Rust>(&grammar, Rust::SALT);
+        assert_eq!(
+            epoch,
+            compute_epoch_with_format::<Rust>(&grammar, Rust::SALT, baseline)
+        );
+        let a = StructuralFormatIdentity::new(61, Some([1; 32]));
+        let mut witness = [1; 32];
+        witness[31] = 2;
+        let b = StructuralFormatIdentity::new(61, Some(witness));
+        let changed = compute_epoch_with_format::<Rust>(&grammar, Rust::SALT, a);
+        assert_ne!(epoch, changed);
+        assert_ne!(
+            changed,
+            compute_epoch_with_format::<Rust>(&grammar, Rust::SALT, b)
+        );
+        assert_ne!(
+            changed,
+            compute_epoch_with_format::<Rust>(
+                &grammar,
+                Rust::SALT,
+                StructuralFormatIdentity::new(62, Some([1; 32]))
+            )
+        );
+    }
+}

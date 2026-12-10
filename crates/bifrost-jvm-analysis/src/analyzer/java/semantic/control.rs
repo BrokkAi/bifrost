@@ -10,7 +10,7 @@ use crate::analyzer::java::semantic::numeric::java_numeric_literal;
 
 use crate::analyzer::java::semantic::syntax::*;
 
-use crate::analyzer::java::semantic::values::JavaDeclarationInventory;
+use crate::analyzer::java::semantic::values::{JavaDeclarationInventory, SourceFieldLookup};
 
 use crate::analyzer::java::semantic::*;
 
@@ -19,11 +19,6 @@ use brokk_bifrost_analysis::analyzer::java_integral_parameter::JavaIntegralDomai
 use brokk_bifrost_analysis::analyzer::java_integral_parameter::JavaScalarType;
 
 use brokk_bifrost_analysis::analyzer::java_integral_parameter::decimal_integer_value;
-
-/// How many elements of one array initializer are stored. A generated lookup
-/// table can hold far more, and every stored element is a memory location the
-/// flow solver tracks, so the elements past the cap are left to a write gap.
-const JAVA_ARRAY_INITIALIZER_ELEMENT_CAP: usize = 1024;
 
 #[derive(Clone, Copy)]
 enum JavaCompoundType {
@@ -56,6 +51,12 @@ struct JavaCompoundContext {
     concatenation_call_free: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BOOLEAN_PROOF_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ANNOTATION_PROOF_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn java_numeric_compound_can_throw(context: JavaCompoundContext) -> bool {
     // The left operand was already unboxed before evaluation of the RHS.
     context.right.may_unbox()
@@ -72,6 +73,31 @@ fn java_add_compound_can_throw(context: JavaCompoundContext) -> bool {
 fn java_divide_compound_can_throw(context: JavaCompoundContext) -> bool {
     java_numeric_compound_can_throw(context)
         || (!context.left.is_floating() && !context.right.is_floating() && !context.divisor_nonzero)
+}
+
+fn invocation_has_covered_context(node: Node<'_>) -> bool {
+    let mut value = node;
+    while let Some(parent) = value
+        .parent()
+        .filter(|p| p.kind() == "parenthesized_expression")
+    {
+        value = parent;
+    }
+    value.parent().is_some_and(|parent| match parent.kind() {
+        "expression_statement" | "return_statement" => true,
+        "argument_list" => parent
+            .parent()
+            .is_some_and(|call| call.kind() == "method_invocation"),
+        "method_invocation" => parent.child_by_field_name("object") == Some(value),
+        "variable_declarator" => {
+            parent.child_by_field_name("value") == Some(value)
+                && parent
+                    .parent()
+                    .is_some_and(|p| p.kind() == "local_variable_declaration")
+        }
+        "assignment_expression" => parent.child_by_field_name("right") == Some(value),
+        _ => false,
+    })
 }
 
 const JAVA_COMPOUND_OPERATORS: &[CompoundAssignmentOperator<JavaCompoundContext>] = &[
@@ -121,6 +147,68 @@ const JAVA_COMPOUND_OPERATORS: &[CompoundAssignmentOperator<JavaCompoundContext>
     },
 ];
 
+/// Whether `callable` is a constructor whose implicit `super()` invokes
+/// `java.lang.Object()` and runs no other code before its body (#17208).
+///
+/// A class declaration without an `extends` clause has `java.lang.Object` as
+/// its direct superclass whatever names are in scope (JLS 8.1.4), and
+/// `Object()` runs no code. Instance variable initializers and instance
+/// initializers would run between `super()` and the body (JLS 12.5), so a class
+/// with either keeps the refusal, as do enums and records (their implicit
+/// constructors pass state), inner, local and anonymous classes (they capture
+/// enclosing state), and every constructor with an explicit `this(...)` or
+/// `super(...)` invocation.
+fn object_superclass_constructor(callable: Node<'_>) -> bool {
+    if callable.kind() != "constructor_declaration" {
+        return false;
+    }
+    let Some(body) = callable.child_by_field_name("body") else {
+        return false;
+    };
+    if named_children(body)
+        .into_iter()
+        .any(|child| child.kind() == "explicit_constructor_invocation")
+    {
+        return false;
+    }
+    let Some(class) = callable
+        .parent()
+        .filter(|members| members.kind() == "class_body")
+        .and_then(|members| members.parent())
+        .filter(|class| class.kind() == "class_declaration")
+    else {
+        return false;
+    };
+    let nested_static = has_modifier(class, "static")
+        && class
+            .parent()
+            .and_then(|members| members.parent())
+            .is_some_and(|owner| owner.kind() == "class_declaration");
+    if class.child_by_field_name("superclass").is_some()
+        || !(class
+            .parent()
+            .is_some_and(|parent| parent.kind() == "program")
+            || nested_static)
+    {
+        return false;
+    }
+    let Some(members) = class.child_by_field_name("body") else {
+        return false;
+    };
+    named_children(members)
+        .into_iter()
+        .all(|member| match member.kind() {
+            "block" => false,
+            "field_declaration" => {
+                has_modifier(member, "static")
+                    || children_by_field_name(member, "declarator")
+                        .into_iter()
+                        .all(|declarator| declarator.child_by_field_name("value").is_none())
+            }
+            _ => true,
+        })
+}
+
 pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
     prepared: &'tree PreparedSyntaxTree,
     spec: &ProcedureSpec<'tree>,
@@ -136,6 +224,7 @@ pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
         spec.kind,
         SourceMappingId::new(0),
         EvidenceId::new(0),
+        spec.properties,
     );
     parts.lexical_parent = spec.lexical_parent;
     parts.properties = spec.properties;
@@ -153,10 +242,16 @@ pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
         session,
         return_type: spec.callable.child_by_field_name("type"),
         expression_values: HashMap::default(),
+        deferred_invocation_points: Vec::new(),
         constant_index_values: HashMap::default(),
         field_declaration_anchors: &declaration_inventory.field_anchors,
         source_type_nodes: &declaration_inventory.type_nodes,
         type_name_roots: &declaration_inventory.type_roots,
+        source_method_nodes: &declaration_inventory.method_nodes,
+        has_static_import: declaration_inventory.has_static_import,
+        boolean_claim_cache: std::cell::RefCell::new(HashMap::default()),
+        non_throwing_concat_nodes: HashSet::default(),
+        modifier_coverage: JavaModifierCoverage::default(),
         local_types: HashMap::default(),
         local_type_nodes: HashMap::default(),
         constant_locals: HashMap::default(),
@@ -185,12 +280,12 @@ pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
     context.emit_captured_receiver(&mut builder, entry, spec)?;
     context.emit_lexical_capture_inputs(&mut builder, entry, spec)?;
     context.emit_local_bindings(&mut builder, spec.body)?;
-    // Annotations, type parameters, constructors, lambdas and anonymous
+    // Type parameters, constructors, lambdas and anonymous
     // classes remain refused. Synchronized methods have no monitor lowering;
     // native/abstract methods have no executable body and get no footprint.
-    // Annotations cannot be swallowed with keyword modifiers. The implicit
-    // receiver is emitted as an input.
-    let footprint_method = spec.callable.kind() == "method_declaration"
+    // The implicit receiver is emitted as an input.
+    let object_constructor = object_superclass_constructor(spec.callable);
+    let footprint_method = (spec.callable.kind() == "method_declaration" || object_constructor)
         && spec
             .callable
             .parent()
@@ -207,21 +302,19 @@ pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
         for child in spec.callable.named_children(&mut cursor) {
             match child.kind() {
                 "modifiers"
-                    if named_children(child).is_empty()
-                        && brokk_bifrost_jvm::java::declarations::java_modifier_keywords(
-                            spec.callable,
+                    if context.modifier_coverage.claimable(
+                        child,
+                        prepared.source(),
+                        &declaration_inventory.annotation_shadows,
+                    ) && brokk_bifrost_jvm::java::declarations::java_modifier_keywords(
+                        spec.callable,
+                    )
+                    .all(|keyword| {
+                        matches!(
+                            keyword,
+                            "public" | "protected" | "private" | "static" | "final" | "strictfp"
                         )
-                        .all(|keyword| {
-                            matches!(
-                                keyword,
-                                "public"
-                                    | "protected"
-                                    | "private"
-                                    | "static"
-                                    | "final"
-                                    | "strictfp"
-                            )
-                        }) =>
+                    }) =>
                 {
                     context
                         .session
@@ -279,7 +372,7 @@ pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
                         .session
                         .footprint_consume_subtree(child, BranchClass::Type);
                 }
-                "block" => {}
+                "block" | "constructor_body" => {}
                 _ => signature_complete = false,
             }
         }
@@ -330,15 +423,6 @@ pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
                 FootprintDisposition::Excluded(FootprintExclusion::NoInstance)
             },
         );
-        // Class initialization and conversions remain outside this slice.
-        context.session.footprint_class(
-            FootprintClass::ConversionInitialization,
-            if has_call {
-                FootprintDisposition::Refused(FootprintRefusal::RelevantGap)
-            } else {
-                FootprintDisposition::Excluded(FootprintExclusion::NoInstance)
-            },
-        );
     }
 
     // #2553: "source-order composition across initializer fragments" is the
@@ -366,6 +450,7 @@ pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
         )?;
     }
     let implicit_super = spec.kind == ProcedureKind::Constructor
+        && !object_constructor
         && !named_children(spec.body)
             .into_iter()
             .any(|child| child.kind() == "explicit_constructor_invocation");
@@ -441,15 +526,120 @@ pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
         )?;
     }
 
-    let (mut parts, work) = drive_and_finish_procedure(
-        builder,
+    drive_procedure_work(
+        &mut builder,
         pending,
-        entry,
-        normal_exit,
-        exceptional_exit,
         cancellation,
         |builder, work, stack| context.step(builder, work, stack),
     )?;
+    let mut has_call = false;
+    let mut claimed = true;
+    let mut can_defer_calls = false;
+    if footprint_method {
+        let mut pending = vec![spec.body];
+        let mut conversions_covered = true;
+        let mut has_creation = false;
+        let mut call_ids = HashSet::default();
+        while let Some(node) = pending.pop() {
+            has_creation |= node.kind() == "object_creation_expression";
+            if node.kind() == "method_invocation" {
+                has_call = true;
+                call_ids.insert(node.id());
+                let operand_allowed = |operand, receiver| {
+                    let own_field = |field: Node<'_>| {
+                        crate::analyzer::java::residual_conversion::own_plain_field_operand(field, context.prepared.source())
+                            .and_then(|declarator| declarator.parent()?.parent()?.parent())
+                            .is_some_and(|declaring_owner| {
+                                let name = if field.kind() == "field_access" { field.child_by_field_name("field") } else { Some(field) };
+                                name.and_then(|name| node_text(context.prepared.source(), name))
+                                    .is_some_and(|name| matches!(context.source_unqualified_field(name, field), SourceFieldLookup::Found { owner, .. } if owner == declaring_owner))
+                            })
+                    };
+                    crate::analyzer::java::residual_conversion::call_operand_allowed(
+                        operand,
+                        |identifier| {
+                            context.lexical_reference_binding(identifier).is_some()
+                                || own_field(identifier)
+                                || (receiver
+                                    && context.receiver_names_initialization_free_type(identifier))
+                        },
+                        own_field,
+                        |_| true, // The walk requires a separate covered site for every nested call.
+                    )
+                };
+                conversions_covered &= node
+                    .child_by_field_name("object")
+                    .is_none_or(|receiver| operand_allowed(receiver, true));
+                conversions_covered &=
+                    crate::analyzer::usages::get_definition::java::java_invocation_arguments(node)
+                        .is_some_and(|arguments| {
+                            arguments
+                                .into_iter()
+                                .all(|argument| operand_allowed(argument, false))
+                        });
+                let mut value = node;
+                while let Some(parent) = value
+                    .parent()
+                    .filter(|p| p.kind() == "parenthesized_expression")
+                {
+                    value = parent;
+                }
+                conversions_covered &= value.parent().is_some_and(|parent| match parent.kind() {
+                    "expression_statement" => true,
+                    "argument_list" => parent
+                        .parent()
+                        .is_some_and(|call| call.kind() == "method_invocation"),
+                    "method_invocation" => parent
+                        .child_by_field_name("object")
+                        .is_some_and(|object| object.id() == value.id()),
+                    "variable_declarator" => {
+                        parent
+                            .child_by_field_name("value")
+                            .is_some_and(|rhs| rhs.id() == value.id())
+                            && parent.parent().is_some_and(|p| p.kind() == "local_variable_declaration")
+                            && context.session.footprint_subtree_claimed(parent)
+                    }
+                    "assignment_expression" => {
+                        parent
+                            .child_by_field_name("right")
+                            .is_some_and(|rhs| rhs.id() == value.id())
+                            && parent.child_by_field_name("left").is_some_and(|left| {
+                                let left = brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(left);
+                                left.kind() == "identifier" && matches!(context.lexical_reference_binding(left), Some((_, ValueFlowKind::Local)))
+                            })
+                            && context.session.footprint_subtree_claimed(parent)
+                    }
+                    "return_statement" => context.session.footprint_subtree_claimed(parent),
+                    _ => false,
+                });
+                claimed &= node
+                    .child_by_field_name("object")
+                    .is_none_or(|receiver| context.session.footprint_subtree_claimed(receiver));
+            }
+            if !matches!(node.kind(), "lambda_expression" | "class_declaration") {
+                pending.extend(named_children(node));
+            }
+        }
+        let anchored = context
+            .deferred_invocation_points
+            .iter()
+            .map(|(node, _)| node.id())
+            .collect::<HashSet<_>>();
+        can_defer_calls = has_call
+            && !has_creation
+            && conversions_covered
+            && context.session.has_deferred_residual_conversion()
+            && call_ids.is_subset(&anchored);
+        if can_defer_calls {
+            for (node, _) in &context.deferred_invocation_points {
+                if call_ids.contains(&node.id()) {
+                    context.session.footprint_defer_call(*node);
+                }
+            }
+        }
+    }
+    let (mut parts, work) =
+        finish_procedure(builder, entry, normal_exit, exceptional_exit, cancellation)?;
     if footprint_method {
         context.session.footprint_classes_from_rows(
             &parts,
@@ -459,22 +649,6 @@ pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
                 FootprintClass::StaticGlobal,
             ],
         );
-    }
-    if footprint_method {
-        let mut pending = vec![spec.body];
-        let mut has_call = false;
-        let mut claimed = true;
-        while let Some(node) = pending.pop() {
-            if node.kind() == "method_invocation" {
-                has_call = true;
-                claimed &= node
-                    .child_by_field_name("object")
-                    .is_none_or(|receiver| context.session.footprint_subtree_claimed(receiver));
-            }
-            if !matches!(node.kind(), "lambda_expression" | "class_declaration") {
-                pending.extend(named_children(node));
-            }
-        }
         context.session.footprint_class(
             FootprintClass::CallTarget,
             if !has_call {
@@ -485,11 +659,75 @@ pub(in crate::analyzer::java::semantic) fn lower_procedure<'tree, 'targets>(
                 FootprintDisposition::Refused(FootprintRefusal::UnaccountedSourceNode)
             },
         );
+        // The workspace may prove call conversions and initialization only
+        // when every invocation is in a covered context and owns a residual
+        // obligation. Object creation retains the ordinary refusal.
+        context.session.footprint_class(
+            FootprintClass::ConversionInitialization,
+            if !has_call {
+                FootprintDisposition::Excluded(FootprintExclusion::NoInstance)
+            } else if can_defer_calls {
+                FootprintDisposition::Refused(FootprintRefusal::DeferredCallResultConversion)
+            } else {
+                FootprintDisposition::Refused(FootprintRefusal::RelevantGap)
+            },
+        );
     }
+    let modifiers = &context.modifier_coverage;
     context
         .session
-        .assemble_footprint(&mut parts, spec.callable, java_call_control_branch);
+        .assemble_footprint(&mut parts, spec.callable, |node| {
+            java_call_control_branch(node, modifiers)
+        });
     Ok((parts, work))
+}
+
+/// Java array initializers (JLS 10.6) on the shared array-initializer model.
+impl<'tree, 'targets> ArrayInitializerHooks<'targets> for LoweringContext<'tree, 'targets> {
+    type Element = Node<'tree>;
+    type Error = JavaLoweringError;
+
+    fn session(&mut self) -> &mut ProcedureLoweringSession<'targets> {
+        &mut self.session
+    }
+
+    fn element_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        element: Node<'tree>,
+    ) -> Result<ValueId, JavaLoweringError> {
+        let value = self.expression_value(builder, element, expression_value_kind(element))?;
+        if element.kind() != "array_initializer" {
+            return Ok(value);
+        }
+        // An initializer nested in an initializer is an implicit array
+        // creation (JLS 10.6), so the element is the creation's result: the
+        // nested array through an identity transfer, as `new T[] { ... }`
+        // gives.
+        let creation = self.value(builder, point, SemanticValueKind::Temporary)?;
+        self.emit_identity_flow(builder, point, value, creation)?;
+        Ok(creation)
+    }
+
+    /// The canonical value of array position `ordinal`, the one every
+    /// `array[ordinal]` access that spells that decimal literal shares (see
+    /// [`LoweringContext::index_value`]), so a later constant-index read finds
+    /// the stored location.
+    fn ordinal_index_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        ordinal: usize,
+    ) -> Result<ValueId, JavaLoweringError> {
+        let spelling = ordinal.to_string();
+        if let Some(value) = self.constant_index_values.get(spelling.as_str()) {
+            return Ok(*value);
+        }
+        let value = self.value(builder, point, SemanticValueKind::Constant)?;
+        self.constant_index_values.insert(spelling.into(), value);
+        Ok(value)
+    }
 }
 
 impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
@@ -575,13 +813,26 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 .ok_or_else(|| {
                     JavaLoweringError::Invalid("local declaration was not preindexed".into())
                 })?;
-            if self
-                .local_type_nodes
-                .get(&target)
-                .is_some_and(|ty| self.footprint_conversion_is_identity(*ty, *initializer))
+            let declared_type = self.local_type_nodes.get(&target).copied();
+            if declared_type
+                .is_some_and(|ty| self.footprint_conversion_is_identity(ty, *initializer))
             {
                 self.session
                     .footprint_register(*declarator, BoundaryDisposition::Lowered);
+            } else if declarator.kind() == "variable_declarator"
+                && declarator
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "local_variable_declaration")
+                && declarator.child_by_field_name("dimensions").is_none()
+                && !self.array_values.contains(&target)
+                && declared_type
+                    .is_some_and(|ty| self.deferred_call_result_conversion(ty, *initializer))
+            {
+                // The callee's declared return type lives in another file or
+                // is not resolvable while lowering one file. Claim the write
+                // and keep the conversion as a query-time residual obligation
+                // instead of leaving the declarator unaccounted (#14261).
+                self.session.footprint_register_deferred_write(*declarator);
             }
             self.session
                 .footprint_consume_subtree(*name, BranchClass::Identifier);
@@ -625,10 +876,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         );
         let right = required_field(node, "right")?;
         let lexical_target = self.lexical_reference_binding(left);
+        let this_field_type = self.claimable_this_field_type(left);
         let target_type = match left.kind() {
-            "identifier" => {
-                lexical_target.and_then(|(target, _)| self.local_type_nodes.get(&target).copied())
-            }
+            "identifier" => lexical_target
+                .and_then(|(target, _)| self.local_type_nodes.get(&target).copied())
+                .or(this_field_type),
             "field_access" => self
                 .source_field_declaration(left)
                 .filter(|(_, field)| !field.is_static)
@@ -636,7 +888,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "array_access" => self.compound_declared_type(left),
             _ => None,
         };
-        if target_type.is_some_and(|ty| self.footprint_conversion_is_identity(ty, right)) {
+        let identity =
+            target_type.is_some_and(|ty| self.footprint_conversion_is_identity(ty, right));
+        if identity {
             self.session
                 .footprint_register(node, BoundaryDisposition::Lowered);
             if left.kind() == "identifier" {
@@ -644,7 +898,37 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     .footprint_consume_subtree(left, BranchClass::Identifier);
             }
         }
+        // A call result stored into a lexical local is the same deferred
+        // conversion as a declarator initializer: lowering cannot resolve the
+        // callee's declared return type, so the write stays claimed and the
+        // conversion becomes a query-time residual obligation (#14261). Field
+        // and element stores keep their ordinary unaccounted-node refusal.
+        let deferred_target = if identity {
+            None
+        } else {
+            match (left.kind(), lexical_target) {
+                ("identifier", Some((target, ValueFlowKind::Local)))
+                    if !self.array_values.contains(&target)
+                        && crate::analyzer::java::residual_conversion::write_conversion(
+                            node,
+                            self.prepared.source(),
+                        )
+                        .is_some() =>
+                {
+                    target_type
+                        .filter(|ty| self.deferred_call_result_conversion(*ty, right))
+                        .map(|_| target)
+                }
+                _ => None,
+            }
+        };
+        if deferred_target.is_some() {
+            self.session.footprint_register_deferred_write(node);
+            self.session
+                .footprint_consume_subtree(left, BranchClass::Identifier);
+        }
         let terminal = self.point(builder, node, Vec::new())?;
+
         // Initialization and store checks follow the RHS; only success writes.
         let instance_field_can_fault = left.kind() == "field_access"
             && self.static_field_locator(left).is_none()
@@ -710,6 +994,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             value,
                         },
                     )?;
+                    if kind == MemoryAccessKind::Field
+                        && this_field_type
+                            .is_some_and(|ty| self.footprint_conversion_is_identity(ty, right))
+                    {
+                        self.session
+                            .footprint_register(node, BoundaryDisposition::Lowered);
+                        self.session
+                            .footprint_consume_subtree(left, BranchClass::Identifier);
+                    }
                     if kind != MemoryAccessKind::Static
                         && matches!(left.kind(), "field_access" | "array_access")
                     {
@@ -877,6 +1170,41 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         }
         if let Some((target, carrier)) = self.assignment_target(builder, write, left)? {
+            let left_scalar = self
+                .claimable_this_field_type(left)
+                .and_then(JavaScalarType::from_type);
+            let right_scalar = match self.compound_value_type(right) {
+                JavaCompoundType::Primitive(scalar) => Some(scalar),
+                _ => None,
+            };
+            let numeric = |scalar| {
+                matches!(
+                    scalar,
+                    Some(
+                        JavaScalarType::Integral(_)
+                            | JavaScalarType::Float
+                            | JavaScalarType::Double
+                    )
+                )
+            };
+            let integral = |scalar| matches!(scalar, Some(JavaScalarType::Integral(_)));
+            let primitive_operation = match operator {
+                "+=" | "-=" | "*=" | "/=" | "%=" => numeric(left_scalar) && numeric(right_scalar),
+                "&=" | "|=" | "^=" => {
+                    integral(left_scalar) && integral(right_scalar)
+                        || left_scalar == Some(JavaScalarType::Boolean)
+                            && right_scalar == Some(JavaScalarType::Boolean)
+                }
+                "<<=" | ">>=" | ">>>=" => integral(left_scalar) && integral(right_scalar),
+                _ => false,
+            };
+            let claim_field = matches!(
+                &target,
+                CompoundAssignmentTarget::Memory {
+                    kind: MemoryAccessKind::Field,
+                    ..
+                }
+            ) && primitive_operation;
             let offset = self.compound_integer_offset(node, left, right);
             let can_throw = self.session.append_compound_assignment(
                 builder,
@@ -891,11 +1219,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     concatenation_call_free,
                 },
                 CompoundAssignment {
-                    operation,
-                    write,
-                    old,
-                    right: operand,
-                    result: computed,
+                    update: CompoundOperation {
+                        operation,
+                        write,
+                        old,
+                        right: operand,
+                        result: computed,
+                    },
                     target,
                 },
                 |session, builder, point, old, right, result| {
@@ -916,6 +1246,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     }
                 },
             )?;
+            if claim_field {
+                self.session
+                    .footprint_register(node, BoundaryDisposition::Lowered);
+                self.session
+                    .footprint_consume_subtree(left, BranchClass::Identifier);
+            }
             if let Some(carrier) = carrier {
                 self.assign_implicit_field_carrier(builder, write, carrier, computed)?;
             }
@@ -1313,15 +1649,25 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), JavaLoweringError> {
+        if matches!(node.kind(), "unary_expression" | "parenthesized_expression")
+            && self.claimable_primitive_boolean(node)
+        {
+            self.session
+                .footprint_register(node, BoundaryDisposition::Lowered);
+        }
         match (node.kind(), binary_operator(node)) {
             // A folded literal keeps exactly one arm. Recording the guard is
             // the whole point of this slice: after the fold, nothing else in
             // the artifact says the branch was constant (#2443).
             ("true", _) => {
+                self.session
+                    .footprint_consume_subtree(node, BranchClass::Literal);
                 self.edge(builder, entry, when_true)?;
                 self.record_guard(builder, entry, node, Some(when_true), None)
             }
             ("false", _) => {
+                self.session
+                    .footprint_consume_subtree(node, BranchClass::Literal);
                 self.edge(builder, entry, when_false)?;
                 self.record_guard(builder, entry, node, None, Some(when_false))
             }
@@ -1426,7 +1772,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     self.edge(builder, decision, target)?;
                 }
                 self.record_guard(builder, decision, node, when_true, when_false)?;
-                if !self.is_primitive_boolean_expression(node) {
+                if !self.is_primitive_boolean_expression(node)
+                    && !(java_null_comparison(node) && java_direct_if_condition(node))
+                {
                     // Boolean conversion happens after expression side effects,
                     // including inside a short-circuit operand.
                     self.implicit_abort_edge(builder, node, decision, scope, None, stack)?;
@@ -1879,6 +2227,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     // inferred types also remain unclaimed until their lowering is audited.
     fn footprint_conversion_is_identity(&self, target: Node<'tree>, source: Node<'tree>) -> bool {
         let target_scalar = JavaScalarType::from_type(target);
+        if target_scalar == Some(JavaScalarType::Boolean)
+            && java_has_outer_negation(source)
+            && self.claimable_primitive_boolean(source)
+        {
+            return true;
+        }
+        if target_scalar.is_none()
+            && node_text(self.prepared.source(), target) != Some("var")
+            && self.claimable_literal_string_concat(source)
+        {
+            return true;
+        }
         match self.compound_value_type(source) {
             JavaCompoundType::Primitive(scalar) => target_scalar == Some(scalar),
             JavaCompoundType::Boxed(_) | JavaCompoundType::String | JavaCompoundType::Null => {
@@ -1941,6 +2301,22 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             && target.kind() == "type_identifier"
             && node_text(self.prepared.source(), target)
                 .is_some_and(|name| name != "var" && !BOXING_TARGETS.contains(&name))
+    }
+
+    /// A method-call result stored into a plain reference target whose
+    /// conversion this file cannot prove. Lowering resolves no callee, so it
+    /// records a deferrable residual conversion instead: the workspace
+    /// resolver reads the callee's declared return type and discharges the gap
+    /// only for identity or reference widening with no caller-side checkcast
+    /// (#14261). Only a plain `type_identifier` target qualifies; `var`, an
+    /// array, a generic or a scoped type keeps the ordinary unknown-call
+    /// handling, as does every non-call expression.
+    fn deferred_call_result_conversion(&self, target: Node<'tree>, source: Node<'tree>) -> bool {
+        let source =
+            brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(source);
+        source.kind() == "method_invocation"
+            && target.kind() == "type_identifier"
+            && node_text(self.prepared.source(), target) != Some("var")
     }
 
     fn assignment_literal_kind(
@@ -2149,14 +2525,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     break_target: next.point,
                     break_edge_kind: next.kind,
                 },
-            )
+            )?
         } else {
             scope
         };
 
         match node.kind() {
             "block" | "constructor_body" | "program" => {
-                if node.kind() == "block" {
+                // A constructor body's explicit `this(...)`/`super(...)`
+                // invocation is claimed, or not, by its own lowering.
+                if matches!(node.kind(), "block" | "constructor_body") {
                     self.session
                         .footprint_register(node, BoundaryDisposition::Lowered);
                 }
@@ -2182,12 +2560,25 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 }
             }
             "return_statement" => {
-                if first_named_child(node).is_none_or(|operand| {
+                let identity = first_named_child(node).is_none_or(|operand| {
                     self.return_type
                         .is_some_and(|ty| self.footprint_conversion_is_identity(ty, operand))
-                }) {
+                });
+                if identity {
                     self.session
                         .footprint_register(node, BoundaryDisposition::Lowered);
+                }
+                // A call result returned through a reference return type is a
+                // deferred conversion for the same reason as a local store:
+                // only a query-time resolver can read the callee's declared
+                // return type (#14261).
+                let deferred = !identity
+                    && first_named_child(node).is_some_and(|operand| {
+                        self.return_type
+                            .is_some_and(|ty| self.deferred_call_result_conversion(ty, operand))
+                    });
+                if deferred {
+                    self.session.footprint_register_deferred_write(node);
                 }
                 let terminal = if let Some(value_node) = first_named_child(node) {
                     let point = self.point(builder, node, Vec::new())?;
@@ -2262,7 +2653,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     next: EdgeTarget::normal(terminal),
                     scope,
                 });
-                self.abrupt_throw(builder, terminal, scope, value, stack)
+                self.abrupt_throw(builder, terminal, scope, value, stack)?;
+                if value_node.kind() == "object_creation_expression" {
+                    self.session
+                        .footprint_register(node, BoundaryDisposition::Lowered);
+                }
+                Ok(())
             }
             "yield_statement" => {
                 let value_node = first_named_child(node)
@@ -2271,12 +2667,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 // The operand is the value of the switch expression the yield
                 // completes (JLS 14.21). Java evaluates it before any `finally`
                 // on the way out runs, so the flow sits ahead of the route.
-                if let Some(route) = builder
-                    .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Yield, None))
-                    && let Some(result) = self
-                        .yield_results
-                        .get(&route.destination().target())
-                        .copied()
+                if let Some(route) = builder.resolve_completion(
+                    scope,
+                    &CompletionRequest::new(CompletionKind::Yield, None),
+                )? && let Some(result) = self
+                    .yield_results
+                    .get(&route.destination().target())
+                    .copied()
                 {
                     let operand = self.expression_value(
                         builder,
@@ -2346,23 +2743,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         next,
                         scope,
                     });
-                    EdgeTarget {
-                        point: alternative_entry,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    }
+                    EdgeTarget::conditional_false(alternative_entry)
                 } else {
-                    EdgeTarget {
-                        point: next.point,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    }
+                    EdgeTarget::conditional_false(next.point)
                 };
                 stack.push(Work::Condition {
                     node: condition,
                     entry,
-                    when_true: EdgeTarget {
-                        point: consequence_entry,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
+                    when_true: EdgeTarget::conditional_true(consequence_entry),
                     when_false: false_target,
                     scope,
                 });
@@ -2383,27 +2771,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         continue_target: entry,
                         continue_edge_kind: ControlEdgeKind::LoopBack,
                     },
-                );
+                )?;
                 stack.push(Work::Statement {
                     node: body,
                     entry: body_entry,
-                    next: EdgeTarget {
-                        point: entry,
-                        kind: ControlEdgeKind::LoopBack,
-                    },
+                    next: EdgeTarget::loop_back(entry),
                     scope: loop_scope,
                 });
                 stack.push(Work::Condition {
                     node: condition,
                     entry,
-                    when_true: EdgeTarget {
-                        point: body_entry,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: next.point,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(body_entry),
+                    when_false: EdgeTarget::conditional_false(next.point),
                     scope: loop_scope,
                 });
                 Ok(())
@@ -2423,18 +2802,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         continue_target: condition_entry,
                         continue_edge_kind: ControlEdgeKind::Normal,
                     },
-                );
+                )?;
                 stack.push(Work::Condition {
                     node: condition,
                     entry: condition_entry,
-                    when_true: EdgeTarget {
-                        point: entry,
-                        kind: ControlEdgeKind::LoopBack,
-                    },
-                    when_false: EdgeTarget {
-                        point: next.point,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::loop_back(entry),
+                    when_false: EdgeTarget::conditional_false(next.point),
                     scope: loop_scope,
                 });
                 stack.push(Work::Statement {
@@ -2547,6 +2920,277 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
     }
 
+    // This proof is deliberately stricter than the type hints used for CFG
+    // construction: a boxed Boolean would add a hidden booleanValue call.
+    fn claimable_primitive_boolean(&self, mut node: Node<'tree>) -> bool {
+        let mut visited = Vec::new();
+        let result = loop {
+            if let Some(result) = self.boolean_claim_cache.borrow().get(&node.id()).copied() {
+                break result;
+            }
+            visited.push(node.id());
+            #[cfg(test)]
+            BOOLEAN_PROOF_NODES.with(|count| count.set(count.get() + 1));
+            match node.kind() {
+                "parenthesized_expression" => {
+                    let Some(inner) = first_named_child(node) else {
+                        break false;
+                    };
+                    node = inner;
+                }
+                "unary_expression"
+                    if node
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| op.kind() == "!") =>
+                {
+                    let Some(inner) = node.child_by_field_name("operand") else {
+                        break false;
+                    };
+                    node = inner;
+                }
+                "true" | "false" => break true,
+                "identifier" => {
+                    break self
+                        .lexical_reference_binding(node)
+                        .and_then(|(binding, _)| self.local_type_nodes.get(&binding).copied())
+                        .or_else(|| self.claimable_this_field_type(node))
+                        .is_some_and(|ty| ty.kind() == "boolean_type");
+                }
+                "method_invocation" => break self.same_class_boolean_call(node),
+                "binary_expression" => break self.claimable_primitive_comparison(node),
+                "instanceof_expression" => break self.claimable_instanceof(node),
+                _ => break false,
+            }
+        };
+        let mut cache = self.boolean_claim_cache.borrow_mut();
+        for id in visited {
+            cache.insert(id, result);
+        }
+        result
+    }
+
+    /// The operator itself needs no exceptional edge. Its operands are still
+    /// lowered separately, so their calls and other exceptions are retained.
+    fn admitted_operator_is_non_throwing(&self, node: Node<'tree>) -> bool {
+        match node.kind() {
+            "unary_expression" => {
+                java_expression_operator(node) == Some("!")
+                    && self.claimable_primitive_boolean(node)
+            }
+            "binary_expression" => {
+                self.non_throwing_concat_nodes.contains(&node.id())
+                    || java_inside_negation(node) && self.claimable_primitive_comparison(node)
+                    || java_direct_if_condition(node) && java_null_comparison(node)
+            }
+            _ => false,
+        }
+    }
+
+    fn claimable_instanceof(&self, node: Node<'tree>) -> bool {
+        let (Some(left), Some(ty)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) else {
+            return false;
+        };
+        java_footprint_type(ty)
+            && named_children(node)
+                .iter()
+                .all(|child| child.id() == left.id() || child.id() == ty.id())
+    }
+
+    fn claimable_primitive_comparison(&self, node: Node<'tree>) -> bool {
+        let Some(operator @ ("==" | "!=" | "<" | "<=" | ">" | ">=")) =
+            java_expression_operator(node)
+        else {
+            return false;
+        };
+        let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) else {
+            return false;
+        };
+        let scalar = |operand| match self.compound_value_type(operand) {
+            JavaCompoundType::Primitive(value) => Some(value),
+            _ => None,
+        };
+        let (left_scalar, right_scalar) = (scalar(left), scalar(right));
+        let numeric = |value| {
+            matches!(
+                value,
+                Some(JavaScalarType::Integral(_) | JavaScalarType::Float | JavaScalarType::Double)
+            )
+        };
+        if matches!(operator, "==" | "!=") {
+            return numeric(left_scalar) && numeric(right_scalar)
+                || left_scalar == Some(JavaScalarType::Boolean)
+                    && right_scalar == Some(JavaScalarType::Boolean)
+                || self.claimable_reference_comparison_operand(left)
+                    && self.claimable_reference_comparison_operand(right);
+        }
+        numeric(left_scalar) && numeric(right_scalar)
+    }
+
+    fn claimable_reference_comparison_operand(&self, node: Node<'tree>) -> bool {
+        if node.kind() == "null_literal"
+            || node.kind() == "string_literal" && !has_child_kind(node, "string_interpolation")
+            || node.kind() == "this" && self.receiver.is_some()
+        {
+            return true;
+        }
+        if node.kind() != "identifier" {
+            return false;
+        }
+        if let Some((value, _)) = self.lexical_reference_binding(node) {
+            return self.array_values.contains(&value)
+                || self.local_type_nodes.get(&value).is_some_and(|ty| {
+                    JavaScalarType::from_type(*ty).is_none()
+                        && node_text(self.prepared.source(), *ty) != Some("var")
+                });
+        }
+        self.claimable_this_field_type(node)
+            .is_some_and(|ty| JavaScalarType::from_type(ty).is_none())
+    }
+
+    // A unique same-class declaration with exactly matched argument types
+    // establishes both primitive return and call-free argument conversion.
+    // Every call and argument still needs its own footprint claim.
+    fn same_class_boolean_call(&self, call: Node<'tree>) -> bool {
+        if call
+            .child_by_field_name("object")
+            .is_some_and(|object| object.kind() != "this")
+            || call.child_by_field_name("type_arguments").is_some()
+        {
+            return false;
+        }
+        let Some(name) = call
+            .child_by_field_name("name")
+            .and_then(|name| node_text(self.prepared.source(), name))
+        else {
+            return false;
+        };
+        if matches!(
+            name,
+            "getClass"
+                | "hashCode"
+                | "equals"
+                | "clone"
+                | "toString"
+                | "notify"
+                | "notifyAll"
+                | "wait"
+                | "finalize"
+        ) {
+            return false;
+        }
+        let mut parent = call.parent();
+        let owner = loop {
+            let Some(node) = parent else { return false };
+            if node.kind() == "method_declaration"
+                && node.child_by_field_name("type_parameters").is_some()
+            {
+                return false;
+            }
+            if node.kind() == "class_declaration" {
+                break node;
+            }
+            if matches!(
+                node.kind(),
+                "interface_declaration"
+                    | "enum_declaration"
+                    | "record_declaration"
+                    | "object_creation_expression"
+            ) {
+                return false;
+            }
+            parent = node.parent();
+        };
+        if self.has_static_import {
+            return false;
+        }
+        let Some(method) = self
+            .source_method_nodes
+            .get(&(owner.id(), name.into()))
+            .copied()
+            .flatten()
+        else {
+            return false;
+        };
+        if method.child_by_field_name("type_parameters").is_some()
+            || !method
+                .child_by_field_name("type")
+                .is_some_and(|ty| ty.kind() == "boolean_type")
+        {
+            return false;
+        }
+        let (Some(parameters), Some(arguments)) = (
+            method.child_by_field_name("parameters"),
+            call.child_by_field_name("arguments"),
+        ) else {
+            return false;
+        };
+        let parameters = named_children(parameters);
+        let arguments = named_children(arguments);
+        parameters.len() == arguments.len() && parameters.into_iter().zip(arguments).all(|(parameter, argument)| {
+            if parameter.kind() != "formal_parameter" || parameter.child_by_field_name("dimensions").is_some() {
+                return false;
+            }
+            let Some(target) = parameter.child_by_field_name("type") else { return false };
+            if let Some(expected) = JavaScalarType::from_type(target) {
+                return matches!(self.compound_value_type(argument), JavaCompoundType::Primitive(actual) if actual == expected);
+            }
+            if target.kind() != "type_identifier" || argument.kind() != "identifier" { return false; }
+            let Some((binding, ValueFlowKind::Parameter)) = self.lexical_reference_binding(argument) else { return false };
+            if self.array_values.contains(&binding) { return false; }
+            self.local_type_nodes.get(&binding).is_some_and(|actual| {
+                actual.kind() == "type_identifier" && node_text(self.prepared.source(), *actual) == node_text(self.prepared.source(), target)
+            })
+        })
+    }
+
+    // Literal String operands have an unambiguous type even without resolving
+    // imports or same-package declarations. All other leaves must be known
+    // primitive values; otherwise concatenation can invoke user toString().
+    fn claimable_literal_string_concat(&self, node: Node<'tree>) -> bool {
+        if node.kind() != "binary_expression" || java_expression_operator(node) != Some("+") {
+            return false;
+        }
+        let mut pending = vec![node];
+        let mut string_seen = false;
+        while let Some(part) = pending.pop() {
+            match part.kind() {
+                "binary_expression" if java_expression_operator(part) == Some("+") => {
+                    let (Some(left), Some(right)) = (
+                        part.child_by_field_name("left"),
+                        part.child_by_field_name("right"),
+                    ) else {
+                        return false;
+                    };
+                    pending.extend([left, right]);
+                }
+                "string_literal" if !has_child_kind(part, "string_interpolation") => {
+                    string_seen = true
+                }
+                "identifier"
+                    if self.lexical_reference_binding(part).is_some()
+                        || self.claimable_this_field_type(part).is_some() =>
+                {
+                    if !matches!(
+                        self.compound_value_type(part),
+                        JavaCompoundType::Primitive(_)
+                    ) {
+                        return false;
+                    }
+                }
+                "true" | "false" | "character_literal" => {}
+                _ if java_numeric_literal(self.prepared.source(), part).is_some() => {}
+                _ => return false,
+            }
+        }
+        string_seen
+    }
+
     /// A condition the `if` claim covers: a primitive boolean literal or
     /// local, or an `==`/`!=` comparison with `null`, which compares
     /// references and never unboxes. A boxed `Boolean` condition stays
@@ -2558,6 +3202,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         match condition.kind() {
             "true" | "false" => true,
             "identifier" => self.is_primitive_boolean_expression(condition),
+            "unary_expression" => self.claimable_primitive_boolean(condition),
             "binary_expression" => java_null_comparison(condition),
             _ => false,
         }
@@ -2584,14 +3229,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let enabled = self.point(builder, condition, Vec::new())?;
         let failure = self.point(builder, node, Vec::new())?;
         let throwing = self.point(builder, node, Vec::new())?;
-        let enabled_arm = EdgeTarget {
-            point: enabled,
-            kind: ControlEdgeKind::ConditionalTrue,
-        };
-        let disabled_arm = EdgeTarget {
-            point: continuation,
-            kind: ControlEdgeKind::ConditionalFalse,
-        };
+        let enabled_arm = EdgeTarget::conditional_true(enabled);
+        let disabled_arm = EdgeTarget::conditional_false(continuation);
         self.edge(builder, entry, enabled_arm)?;
         self.edge(builder, entry, disabled_arm)?;
         // Assertion enablement belongs to the analyzed class/host. Retaining
@@ -2612,14 +3251,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 kind: disabled_arm.kind,
             }),
         )?;
-        let success_arm = EdgeTarget {
-            point: continuation,
-            kind: ControlEdgeKind::ConditionalTrue,
-        };
-        let failure_arm = EdgeTarget {
-            point: failure,
-            kind: ControlEdgeKind::ConditionalFalse,
-        };
+        let success_arm = EdgeTarget::conditional_true(continuation);
+        let failure_arm = EdgeTarget::conditional_false(failure);
         stack.push(Work::Condition {
             node: condition,
             entry: enabled,
@@ -2680,6 +3313,37 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), JavaLoweringError> {
+        if node.parent().is_none_or(|parent| {
+            parent.kind() != "binary_expression" || java_expression_operator(parent) != Some("+")
+        }) && self.claimable_literal_string_concat(node)
+        {
+            let mut pending = vec![node];
+            while let Some(part) = pending.pop() {
+                if part.kind() == "binary_expression" && java_expression_operator(part) == Some("+")
+                {
+                    self.session
+                        .footprint_register(part, BoundaryDisposition::Lowered);
+                    // Every `+` in this proven tree has only String or
+                    // primitive operands, including numeric subexpressions.
+                    self.non_throwing_concat_nodes.insert(part.id());
+                    pending.extend(part.child_by_field_name("left"));
+                    pending.extend(part.child_by_field_name("right"));
+                }
+            }
+        }
+        if matches!(node.kind(), "unary_expression" | "parenthesized_expression")
+            && self.claimable_primitive_boolean(node)
+        {
+            self.session
+                .footprint_register(node, BoundaryDisposition::Lowered);
+        }
+        if node.kind() == "binary_expression"
+            && java_inside_negation(node)
+            && self.claimable_primitive_comparison(node)
+        {
+            self.session
+                .footprint_register(node, BoundaryDisposition::Lowered);
+        }
         let result = self.expression_value(builder, node, expression_value_kind(node))?;
         if matches!(
             node.kind(),
@@ -2795,14 +3459,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 stack.push(Work::Condition {
                     node: condition,
                     entry,
-                    when_true: EdgeTarget {
-                        point: consequence_entry,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: alternative_entry,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(consequence_entry),
+                    when_false: EdgeTarget::conditional_false(alternative_entry),
                     scope,
                 });
                 Ok(())
@@ -2811,29 +3469,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 let left = required_field(node, "left")?;
                 let right = required_field(node, "right")?;
                 let right_entry = self.point(builder, right, Vec::new())?;
-                // The result is the left operand when it decides the outcome
-                // and the right operand otherwise (JLS 15.23, 15.24). Each way
-                // out therefore leaves through its own point, which carries
-                // that one flow, as the conditional expression's branches do.
-                // The left operand is lowered as a condition, so a nested
-                // `&&`, `||`, conditional or parenthesized operand has no
-                // value of its own; the leaves that can decide it stand in.
                 let decided = self.point(builder, node, Vec::new())?;
                 let right_merge = self.point(builder, node, Vec::new())?;
-                let deciders = short_circuit_decider_leaves(left)
-                    .into_iter()
-                    .map(|leaf| self.expression_value(builder, leaf, expression_value_kind(leaf)))
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.session
-                    .append_language_defined_value_flows(builder, decided, deciders, result)?;
-                let right_value =
-                    self.expression_value(builder, right, expression_value_kind(right))?;
-                self.session.append_language_defined_value_flows(
-                    builder,
-                    right_merge,
-                    [right_value],
-                    result,
-                )?;
                 self.edge(builder, decided, next)?;
                 self.edge(builder, right_merge, next)?;
                 stack.push(Work::Expression {
@@ -2844,25 +3481,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 });
                 let (when_true, when_false) = if binary_operator(node) == Some("&&") {
                     (
-                        EdgeTarget {
-                            point: right_entry,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        EdgeTarget {
-                            point: decided,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        EdgeTarget::conditional_true(right_entry),
+                        EdgeTarget::conditional_false(decided),
                     )
                 } else {
                     (
-                        EdgeTarget {
-                            point: decided,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        EdgeTarget {
-                            point: right_entry,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        EdgeTarget::conditional_true(decided),
+                        EdgeTarget::conditional_false(right_entry),
                     )
                 };
                 stack.push(Work::Condition {
@@ -3080,7 +3705,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             target: result,
                         },
                     )?;
-                } else {
+                } else if !java_operator_result_is_data_free(node) {
                     let operands = children
                         .iter()
                         .map(|child| {
@@ -3091,7 +3716,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         .append_language_defined_value_flows(builder, terminal, operands, result)?;
                 }
                 self.edge(builder, terminal, next)?;
-                if operation_can_throw_implicitly(node) {
+                if operation_can_throw_implicitly(node)
+                    && !self.admitted_operator_is_non_throwing(node)
+                {
                     // ArithmeticException on integral division, and
                     // NullPointerException on unboxing. Neither message embeds
                     // an operand value.
@@ -3172,13 +3799,22 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 // also binds the operand to new variables; a reference to one
                 // of them carries the gap, not the test.
                 let operand = required_field(node, "left")?;
-                self.derive_result_from_operands(
+                if java_inside_negation(node) && self.claimable_instanceof(node) {
+                    self.session
+                        .footprint_register(node, BoundaryDisposition::Lowered);
+                    self.session.footprint_consume_subtree(
+                        required_field(node, "right")?,
+                        BranchClass::Type,
+                    );
+                }
+                let terminal = self.point(builder, node, Vec::new())?;
+                self.edge(builder, terminal, next)?;
+                self.schedule_expressions(
                     builder,
-                    node,
                     entry,
-                    next,
-                    scope,
                     &[operand],
+                    EdgeTarget::normal(terminal),
+                    scope,
                     stack,
                 )?;
                 Ok(())
@@ -3231,61 +3867,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 // `array[i] = element` (JLS 10.6). The stores follow the
                 // elements' evaluation, so they sit on the terminal point.
                 let terminal = self.point(builder, node, Vec::new())?;
-                self.session
-                    .add_allocation(builder, terminal, result, AllocationKind::Array)?;
                 let elements = runtime_expression_children(node);
-                for (ordinal, element) in elements
-                    .iter()
-                    .take(JAVA_ARRAY_INITIALIZER_ELEMENT_CAP)
-                    .enumerate()
-                {
-                    let mut value =
-                        self.expression_value(builder, *element, expression_value_kind(*element))?;
-                    if element.kind() == "array_initializer" {
-                        // An initializer nested in an initializer is an
-                        // implicit array creation (JLS 10.6), so the element
-                        // is the creation's result: the nested array through
-                        // an identity transfer, as `new T[] { ... }` gives.
-                        let creation =
-                            self.value(builder, terminal, SemanticValueKind::Temporary)?;
-                        self.emit_identity_flow(builder, terminal, value, creation)?;
-                        value = creation;
-                    }
-                    let index = self.ordinal_index_value(builder, terminal, ordinal)?;
-                    let location = self.session.add_memory_location(
-                        builder,
-                        terminal,
-                        MemoryLocationKind::Index {
-                            base: result,
-                            index: Some(index),
-                            constant_index: None,
-                            identity: brokk_bifrost_analysis::analyzer::semantic::IndexedLocationIdentity::Element,
-                        },
-                    )?;
-                    self.append_effect(
-                        builder,
-                        terminal,
-                        SemanticEffect::MemoryStore {
-                            kind: MemoryAccessKind::Index,
-                            location,
-                            value,
-                        },
-                    )?;
-                }
-                if elements.len() > JAVA_ARRAY_INITIALIZER_ELEMENT_CAP {
-                    // The array is complete as an allocation, but its later
-                    // elements are not stored. The gap is discharged when
-                    // nothing ever reads or publishes the array.
-                    self.session.add_partitioned_gap(
-                        builder,
-                        terminal,
-                        SemanticGapSubject::Value(result),
-                        SemanticCapability::IndexMemory,
-                        SemanticGapImpacts::single(SemanticGapImpact::HeapWrite),
-                        SemanticGapKind::Unsupported,
-                        "array initializer elements past the per-initializer cap are not stored",
-                    )?;
-                }
+                lower_array_initializer(self, builder, terminal, result, &elements)?;
                 self.edge(builder, terminal, next)?;
                 self.schedule_expressions(
                     builder,
@@ -3488,7 +4071,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: test,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         // Every test acquires or advances the iteration (JLS 14.14.2), and
         // each can abort: a null array or `Iterable`, or an exception from
         // `iterator()`, `hasNext()` or `next()`. The binding assignment after
@@ -3506,31 +4089,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 "enhanced-for iteration calls iterator(), hasNext() and next() user code whose value and effect semantics are not modeled",
             )?;
         }
-        self.edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: binding_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
-        self.edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
+        self.edge(builder, test, EdgeTarget::conditional_true(binding_entry))?;
+        self.edge(builder, test, EdgeTarget::conditional_false(next.point))?;
         self.establish_enhanced_for_variable(builder, iterable, binding, binding_entry)?;
         self.edge(builder, binding_entry, EdgeTarget::normal(body_entry))?;
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: test,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            next: EdgeTarget::loop_back(test),
             scope: loop_scope,
         });
         stack.push(Work::Expression {
@@ -3649,7 +4215,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     yield_target: switch_next.point,
                     yield_edge_kind: switch_next.kind,
                 },
-            )
+            )?
         } else {
             builder.push_scope(
                 Some(scope),
@@ -3659,7 +4225,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     break_target: next.point,
                     break_edge_kind: next.kind,
                 },
-            )
+            )?
         };
         let arms = java_switch_arms(body);
         if arms.is_empty() {
@@ -3904,14 +4470,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 }
                 let case_edge_source = if let Some(guard) = switch_label_guard(*switch_label) {
                     let guard_entry = self.point(builder, guard, Vec::new())?;
-                    self.edge(
-                        builder,
-                        selected,
-                        EdgeTarget {
-                            point: guard_entry,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                    )?;
+                    self.edge(builder, selected, EdgeTarget::conditional_true(guard_entry))?;
                     // A guard branches from wherever its lowering ends (after a
                     // call, or from each operand of `||`), so the case edge
                     // leaves a dedicated point that every true outcome joins
@@ -3928,14 +4487,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     stack.push(Work::Condition {
                         node: guard,
                         entry: guard_entry,
-                        when_true: EdgeTarget {
-                            point: guard_passed,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        when_false: EdgeTarget {
-                            point: no_match.point,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        when_true: EdgeTarget::conditional_true(guard_passed),
+                        when_false: EdgeTarget::conditional_false(no_match.point),
                         scope: switch_scope,
                     });
                     guard_passed
@@ -3977,10 +4530,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     self.edge(
                         builder,
                         comparison,
-                        EdgeTarget {
-                            point: next.point,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
+                        EdgeTarget::conditional_true(next.point),
                     )?;
                 }
                 // A fact row names an edge that exists, so a label whose case
@@ -4008,10 +4558,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     self.edge(
                         builder,
                         comparison,
-                        EdgeTarget {
-                            point: no_match.point,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        EdgeTarget::conditional_false(no_match.point),
                     )?;
                 }
                 no_match = EdgeTarget::normal(comparison);
@@ -4097,7 +4644,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 outer_scope: scope,
             });
             (
-                builder.push_scope(Some(scope), ScopeBinding::Cleanup { region }),
+                builder.push_scope(Some(scope), ScopeBinding::Cleanup { region })?,
                 Some(region),
             )
         } else {
@@ -4113,7 +4660,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             next.point
         };
         let normal_route = cleanup_region
-            .map(|region| builder.normal_cleanup_completion(region, normal_destination));
+            .map(|region| builder.normal_cleanup_completion(region, normal_destination))
+            .transpose()?;
 
         let catch_bodies = catches
             .iter()
@@ -4172,14 +4720,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 )?;
             }
             let unmatched = self.point(builder, node, Vec::new())?;
-            self.edge(
-                builder,
-                dispatcher,
-                EdgeTarget {
-                    point: unmatched,
-                    kind: ControlEdgeKind::Exceptional,
-                },
-            )?;
+            self.edge(builder, dispatcher, EdgeTarget::exceptional(unmatched))?;
             self.abrupt(
                 builder,
                 unmatched,
@@ -4191,7 +4732,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             builder.push_scope(
                 Some(cleanup_scope),
                 ScopeBinding::Handler { entry: dispatcher },
-            )
+            )?
         };
 
         for (catch_body, catch_entry) in catch_bodies.iter().zip(&catch_entries) {
@@ -4293,15 +4834,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         },
                         outer_scope: resource_scope,
                     });
-                    resource_scope =
-                        builder.push_scope(Some(resource_scope), ScopeBinding::Cleanup { region });
+                    resource_scope = builder
+                        .push_scope(Some(resource_scope), ScopeBinding::Cleanup { region })?;
                     initializer_entry = initialized;
                 }
                 let resource_normal_route = builder.normal_cleanup_completion_until(
                     resource_scope,
                     try_scope,
                     after_resource,
-                );
+                )?;
                 (
                     resource_boundary,
                     resource_scope,
@@ -4358,7 +4899,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             body: CleanupBody::OpaqueMonitor(node),
             outer_scope: scope,
         });
-        let synchronized_scope = builder.push_scope(Some(scope), ScopeBinding::Cleanup { region });
+        let synchronized_scope =
+            builder.push_scope(Some(scope), ScopeBinding::Cleanup { region })?;
         self.add_gap(
             builder,
             monitor,
@@ -4378,7 +4920,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.edge(builder, monitor, EdgeTarget::normal(body_entry))?;
         let cleanup_destination = self.session.cleanup_next_target(builder, node, next)?.point;
         let body_exit = self.point(builder, body, Vec::new())?;
-        let normal_route = builder.normal_cleanup_completion(region, cleanup_destination);
+        let normal_route = builder.normal_cleanup_completion(region, cleanup_destination)?;
         self.route(builder, body_exit, &normal_route, stack)?;
         stack.push(Work::Statement {
             node: body,
@@ -4480,6 +5022,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // whole-program-dispatch gap pair emitted below; the claims that rely
         // on it (a type-name receiver, `new`) are sound only with that gap.
         assert!(matches!(resolution, CallableTargetResolution::Unknown));
+        if node.kind() == "method_invocation" && invocation_has_covered_context(node) {
+            self.deferred_invocation_points.push((node, invoke));
+        }
         if node.kind() == "method_invocation" {
             // Claim only call syntax here. Receiver and arguments must earn
             // their own claims when their evaluation is actually lowered.
@@ -4577,15 +5122,37 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session
                 .add_allocation(builder, normal, result, AllocationKind::Object)?;
         }
+        let class_body = match node.kind() {
+            "object_creation_expression" => named_children(node)
+                .into_iter()
+                .find(|child| child.kind() == "class_body"),
+            "enum_constant" => node.child_by_field_name("body"),
+            _ => None,
+        };
+        if class_body.is_some_and(|body| {
+            named_children(body)
+                .into_iter()
+                .any(|member| initializer_fragment_count(member, false) > 0)
+        }) {
+            self.add_gap(
+                builder,
+                normal,
+                SemanticGapSubject::Procedure,
+                SemanticCapability::LocalFlow,
+                SemanticGapKind::Unsupported,
+                "class body instance initializers are not lowered at construction",
+            )?;
+            self.add_gap(
+                builder,
+                normal,
+                SemanticGapSubject::Point,
+                SemanticCapability::Calls,
+                SemanticGapKind::Unsupported,
+                "class body instance initializer calls are not represented as call sites",
+            )?;
+        }
         self.edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.edge(builder, normal, next)?;
         // The call's thrown value binds a catch parameter that handles it,
         // like any other throw.
@@ -5096,7 +5663,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         label: Option<&str>,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), JavaLoweringError> {
-        let Some(route) = builder.resolve_completion(scope, &CompletionRequest::new(kind, label))
+        let Some(route) =
+            builder.resolve_completion(scope, &CompletionRequest::new(kind, label))?
         else {
             if matches!(
                 kind,
@@ -5132,8 +5700,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         value: ValueId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), JavaLoweringError> {
-        let Some(route) =
-            builder.resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))
+        let Some(route) = builder
+            .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))?
         else {
             return Err(JavaLoweringError::Invalid(
                 "throw completion has no matching structured continuation".into(),
@@ -5196,13 +5764,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )? {
             match step.region.body {
                 CleanupBody::Statement(body) => {
-                    let statement_next = if step.next.kind == ControlEdgeKind::Normal {
-                        step.next
-                    } else {
-                        let relay = self.point(builder, body, Vec::new())?;
-                        self.edge(builder, relay, step.next)?;
-                        EdgeTarget::normal(relay)
-                    };
+                    let statement_next =
+                        self.session.cleanup_next_target(builder, body, step.next)?;
                     stack.push(Work::Statement {
                         node: body,
                         entry: step.entry,
@@ -5334,14 +5897,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             &CallableTargetResolution::Unknown,
         )?;
         self.edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.edge(builder, normal, step.next)?;
         self.abrupt(
             builder,
@@ -5399,34 +5955,6 @@ fn try_with_resources_values(node: Node<'_>) -> Vec<Node<'_>> {
                 .or_else(|| first_runtime_named_child(resource))
         })
         .collect()
-}
-
-/// The operands that can decide the value of the left operand of a
-/// short-circuit `&&` or `||`.
-///
-/// `condition` splits a nested `&&`, `||`, conditional expression, or
-/// parenthesized expression into control edges and never evaluates the nested
-/// node as a value, so only its leaves have values to flow from. A literal
-/// `true` or `false` is folded away and contributes no operand.
-fn short_circuit_decider_leaves(operand: Node<'_>) -> Vec<Node<'_>> {
-    let mut leaves = Vec::new();
-    let mut pending = vec![operand];
-    while let Some(node) = pending.pop() {
-        match (node.kind(), binary_operator(node)) {
-            ("true" | "false", _) => {}
-            ("parenthesized_expression", _) => pending.extend(first_named_child(node)),
-            ("binary_expression", Some("&&" | "||")) => {
-                pending.extend(node.child_by_field_name("right"));
-                pending.extend(node.child_by_field_name("left"));
-            }
-            ("ternary_expression", _) => {
-                pending.extend(node.child_by_field_name("alternative"));
-                pending.extend(node.child_by_field_name("consequence"));
-            }
-            _ => leaves.push(node),
-        }
-    }
-    leaves
 }
 
 /// Whether `statement`, the last statement of a switch-expression rule block
@@ -5507,6 +6035,182 @@ fn java_footprint_type(node: Node<'_>) -> bool {
     true
 }
 
+/// Per-procedure annotation proof. Eligible modifier descendants are indexed
+/// once so footprint classification does not repeatedly walk their ancestors.
+#[derive(Default)]
+pub(super) struct JavaModifierCoverage {
+    eligibility: std::cell::RefCell<HashMap<usize, bool>>,
+    annotation_nodes: std::cell::RefCell<HashSet<usize>>,
+}
+
+impl JavaModifierCoverage {
+    fn claimable(&self, node: Node<'_>, source: &str, shadows: &HashSet<Box<str>>) -> bool {
+        if let Some(result) = self.eligibility.borrow().get(&node.id()).copied() {
+            return result;
+        }
+        let annotations = named_children(node);
+        let mut eligible = annotations.iter().all(|annotation| {
+            matches!(annotation.kind(), "marker_annotation" | "annotation")
+                && annotation
+                    .child_by_field_name("name")
+                    .is_some_and(|name| java_audited_annotation_name(name, source, shadows))
+        });
+        let mut pending = annotations;
+        let mut descendants = Vec::new();
+        while eligible && let Some(child) = pending.pop() {
+            #[cfg(test)]
+            ANNOTATION_PROOF_WORK.with(|count| count.set(count.get() + 1));
+            if !matches!(
+                child.kind(),
+                "marker_annotation"
+                    | "annotation"
+                    | "annotation_argument_list"
+                    | "element_value_pair"
+                    | "element_value_array_initializer"
+                    | "identifier"
+                    | "scoped_identifier"
+                    | "field_access"
+                    | "decimal_integer_literal"
+                    | "hex_integer_literal"
+                    | "octal_integer_literal"
+                    | "binary_integer_literal"
+                    | "decimal_floating_point_literal"
+                    | "hex_floating_point_literal"
+                    | "character_literal"
+                    | "string_literal"
+                    | "string_fragment"
+                    | "escape_sequence"
+                    | "true"
+                    | "false"
+            ) {
+                eligible = false;
+                break;
+            }
+            if child.kind() == "field_access"
+                && child.child_by_field_name("object").is_none_or(|object| {
+                    !matches!(
+                        object.kind(),
+                        "identifier" | "scoped_identifier" | "field_access"
+                    )
+                })
+            {
+                eligible = false;
+                break;
+            }
+            // Nested annotations could run a processor; only the declaration's
+            // already-audited annotations can head this traversal.
+            if matches!(child.kind(), "annotation" | "marker_annotation")
+                && child.parent().is_none_or(|parent| parent.id() != node.id())
+            {
+                eligible = false;
+                break;
+            }
+            descendants.push(child.id());
+            pending.extend(named_children(child));
+        }
+        if eligible {
+            self.annotation_nodes.borrow_mut().extend(descendants);
+        }
+        self.eligibility.borrow_mut().insert(node.id(), eligible);
+        eligible
+    }
+}
+
+fn java_audited_annotation_name(node: Node<'_>, source: &str, shadows: &HashSet<Box<str>>) -> bool {
+    let is_audited = |name| {
+        matches!(
+            name,
+            "Override" | "Deprecated" | "SuppressWarnings" | "SafeVarargs" | "FunctionalInterface"
+        )
+    };
+    if node.kind() == "identifier" {
+        // A transforming same-package annotation in another file could shadow
+        // java.lang; we accept that non-ordinary case without cross-file lookup.
+        return node_text(source, node)
+            .is_some_and(|name| is_audited(name) && !shadows.contains(name));
+    }
+    if node.kind() != "scoped_identifier" {
+        return false;
+    }
+    let Some(name) = node.child_by_field_name("name") else {
+        return false;
+    };
+    let Some(scope) = node.child_by_field_name("scope") else {
+        return false;
+    };
+    if scope.kind() != "scoped_identifier" {
+        return false;
+    }
+    let Some(lang) = scope.child_by_field_name("name") else {
+        return false;
+    };
+    let Some(java) = scope.child_by_field_name("scope") else {
+        return false;
+    };
+    // A type named `java` declared or imported in this file would make the
+    // qualifier name that type instead of the package.
+    java.kind() == "identifier"
+        && node_text(source, java) == Some("java")
+        && !shadows.contains("java")
+        && node_text(source, lang) == Some("lang")
+        && node_text(source, name).is_some_and(is_audited)
+}
+
+pub(super) fn java_operator_result_is_data_free(node: Node<'_>) -> bool {
+    match node.kind() {
+        "binary_expression" => matches!(
+            java_expression_operator(node),
+            Some("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
+        ),
+        "unary_expression" => java_expression_operator(node) == Some("!"),
+        "instanceof_expression" => true,
+        _ => false,
+    }
+}
+
+fn java_expression_operator(node: Node<'_>) -> Option<&'static str> {
+    node.child_by_field_name("operator")
+        .map(|operator| operator.kind())
+}
+
+fn java_has_outer_negation(mut node: Node<'_>) -> bool {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = first_named_child(node) else {
+            return false;
+        };
+        node = inner;
+    }
+    node.kind() == "unary_expression" && java_expression_operator(node) == Some("!")
+}
+
+fn java_inside_negation(mut node: Node<'_>) -> bool {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "parenthesized_expression" {
+            node = parent;
+        } else {
+            return parent.kind() == "unary_expression"
+                && java_expression_operator(parent) == Some("!");
+        }
+    }
+    false
+}
+
+/// Whether this expression is the direct condition of an `if`, through
+/// parentheses. Only this null-comparison shape is claimed outside `!`.
+fn java_direct_if_condition(mut node: Node<'_>) -> bool {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "parenthesized_expression" {
+            node = parent;
+        } else {
+            return parent.kind() == "if_statement"
+                && parent
+                    .child_by_field_name("condition")
+                    .is_some_and(|condition| condition.id() == node.id());
+        }
+    }
+    false
+}
+
 /// `a == null` or `a != null`: a reference comparison with no conversion.
 fn java_null_comparison(node: Node<'_>) -> bool {
     node.child_by_field_name("operator")
@@ -5517,11 +6221,16 @@ fn java_null_comparison(node: Node<'_>) -> bool {
         })
 }
 
-fn java_call_control_branch(node: Node<'_>) -> (CallControlKind, CallControlDisposition) {
+fn java_call_control_branch(
+    node: Node<'_>,
+    modifiers: &JavaModifierCoverage,
+) -> (CallControlKind, CallControlDisposition) {
     use CallControlDisposition as D;
     use FootprintExclusion as E;
     use FootprintRefusal as R;
-    match node.kind() {
+    #[cfg(test)]
+    ANNOTATION_PROOF_WORK.with(|count| count.set(count.get() + 1));
+    let result = match node.kind() {
         // An anonymous class declares a class and captures its environment.
         "object_creation_expression" if has_child_kind(node, "class_body") => (
             CallControlKind::InitializationConversion,
@@ -5530,17 +6239,46 @@ fn java_call_control_branch(node: Node<'_>) -> (CallControlKind, CallControlDisp
         "method_invocation" | "object_creation_expression" => {
             (CallControlKind::ExplicitCall, D::Represented)
         }
-        "binary_expression" if java_null_comparison(node) => (
+        "unary_expression"
+            if node
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "!") =>
+        {
+            (
+                CallControlKind::Syntax,
+                D::AffirmativelyExcluded(E::NoInstance),
+            )
+        }
+        "instanceof_expression" => (
             CallControlKind::Syntax,
             D::AffirmativelyExcluded(E::NoInstance),
         ),
-        "return_statement" | "if_statement" | "try_statement" | "catch_clause"
-        | "finally_clause" => (CallControlKind::Control, D::Represented),
+        "binary_expression"
+            if java_null_comparison(node)
+                || matches!(
+                    java_expression_operator(node),
+                    Some("+" | "==" | "!=" | "<" | "<=" | ">" | ">=")
+                ) =>
+        {
+            (
+                CallControlKind::Syntax,
+                D::AffirmativelyExcluded(E::NoInstance),
+            )
+        }
+        "return_statement" | "throw_statement" | "if_statement" | "try_statement"
+        | "catch_clause" | "finally_clause" => (CallControlKind::Control, D::Represented),
         "method_declaration" | "constructor_declaration" | "lambda_expression" => (
             CallControlKind::NestedCallable,
             D::Refused(R::UnclassifiedBranch),
         ),
         "method_reference" => (CallControlKind::Callback, D::Refused(R::UnclassifiedBranch)),
+        "field_access"
+            if node
+                .child_by_field_name("object")
+                .is_some_and(|object| object.kind() == "this") =>
+        {
+            (CallControlKind::ImplicitAccess, D::Represented)
+        }
         "field_access" | "array_access" => (
             CallControlKind::ImplicitAccess,
             D::Refused(R::UnclassifiedBranch),
@@ -5579,6 +6317,7 @@ fn java_call_control_branch(node: Node<'_>) -> (CallControlKind, CallControlDisp
         | "formal_parameters"
         | "void_type"
         | "block"
+        | "constructor_body"
         | "parenthesized_expression"
         | "expression_statement"
         | "decimal_integer_literal"
@@ -5587,7 +6326,16 @@ fn java_call_control_branch(node: Node<'_>) -> (CallControlKind, CallControlDisp
             D::AffirmativelyExcluded(E::NoInstance),
         ),
         _ => (CallControlKind::Syntax, D::Refused(R::UnclassifiedBranch)),
+    };
+    if matches!(result.1, D::Refused(_)) && modifiers.annotation_nodes.borrow().contains(&node.id())
+    {
+        // Valid annotation metadata has no runtime effect in this procedure.
+        return (
+            CallControlKind::Syntax,
+            D::AffirmativelyExcluded(E::NoInstance),
+        );
     }
+    result
 }
 
 #[cfg(test)]
@@ -5607,7 +6355,7 @@ mod java_call_control_tests {
             if node.kind() == "static_initializer" {
                 found = true;
                 assert!(!matches!(
-                    java_call_control_branch(node).1,
+                    java_call_control_branch(node, &JavaModifierCoverage::default()).1,
                     CallControlDisposition::AffirmativelyExcluded(_)
                 ));
             }

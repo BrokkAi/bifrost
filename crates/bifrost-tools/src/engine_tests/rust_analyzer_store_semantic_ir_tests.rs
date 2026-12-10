@@ -2,8 +2,9 @@
 pub(crate) mod rust_departing_root_tests {
     use crate::analyzer::semantic::SemanticWork;
     use brokk_bifrost_analysis::analyzer::LanguageAdapter;
-    use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
+    use brokk_bifrost_analysis::analyzer::semantic::SemanticIrVersionCurrent;
     use brokk_bifrost_semantic::analyzer::semantic::service::primary_declarations::lower_with_primary_declarations;
+    use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
 
     use brokk_bifrost_analysis::analyzer::semantic::service::ProgramSemanticsLowerer;
 
@@ -12,18 +13,18 @@ pub(crate) mod rust_departing_root_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use brokk_bifrost_analysis::analyzer::store::semantic_ir::PreparedSemanticIr;
+    use brokk_bifrost_store::analyzer::store::semantic_ir::PreparedSemanticIr;
 
-    use brokk_bifrost_analysis::analyzer::store::semantic_ir::SemanticIrLoweringOutcome;
+    use brokk_bifrost_store::analyzer::store::semantic_ir::SemanticIrLoweringOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::semantic_ir::SemanticIrMountScope;
+    use brokk_bifrost_store::analyzer::store::semantic_ir::SemanticIrMountScope;
 
-    use brokk_bifrost_analysis::analyzer::store::semantic_ir::SemanticIrPublicationOutcome;
+    use brokk_bifrost_store::analyzer::store::semantic_ir::SemanticIrPublicationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::semantic_ir::insert_semantic_ir_tx;
+    use brokk_bifrost_store::analyzer::store::semantic_ir::insert_semantic_ir_tx;
 
-    use brokk_bifrost_analysis::analyzer::store::prepare_parse_time_semantic_ir;
-    use brokk_bifrost_analysis::analyzer::store::semantic_ir::semantic_ir_producer_epoch;
+    use brokk_bifrost_store::analyzer::store::prepare_parse_time_semantic_ir;
+    use brokk_bifrost_store::analyzer::store::semantic_ir::semantic_ir_producer_epoch;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -46,6 +47,7 @@ pub(crate) mod rust_departing_root_tests {
 
     use crate::analyzer::semantic::SemanticBudget;
     use crate::analyzer::semantic::SemanticCapability;
+    use crate::analyzer::semantic::SemanticGapKind;
     use crate::analyzer::semantic::SemanticIrVersion;
     use crate::analyzer::semantic::SemanticOutcome;
     use crate::analyzer::semantic::SemanticRequest;
@@ -55,7 +57,7 @@ pub(crate) mod rust_departing_root_tests {
     use crate::analyzer::semantic::WorkspaceRelativePath;
     use brokk_bifrost_semantic::analyzer::semantic::ids::SemanticArtifactKey;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceOrigin;
 
@@ -77,6 +79,27 @@ pub(crate) mod rust_departing_root_tests {
     use brokk_bifrost_core::analyzer::model::ProjectFile;
 
     use brokk_bifrost_core::text_utils::compute_line_starts;
+
+    /// Several fixtures below materialize or select Rust procedures directly,
+    /// bypassing the production semantic choke points, so they must persist the
+    /// stored IR the candidate selection reads.
+    fn ensure_rust_semantic_ir(workspace: &brokk_bifrost_analysis::WorkspaceAnalyzer) {
+        let outcome = workspace
+            .ensure_semantic_ir_for_languages(
+                &[Language::Rust],
+                &CancellationToken::default(),
+                &CancellationToken::default(),
+            )
+            .expect("ensure Rust semantic IR");
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#11069: declaration_facts hits dropped their fill's reads"
@@ -120,9 +143,8 @@ pub(crate) mod rust_departing_root_tests {
             "Cargo.toml",
             "src/lib.rs",
             "src/Cargo.toml",
-            "PathAbsent",
+            "WorkspaceMetadata",
             "RustDeclarationPlacements",
-            "WorkspaceOverlayMembership",
         ] {
             assert!(
                 rendered.contains(dependency),
@@ -141,6 +163,148 @@ pub(crate) mod rust_departing_root_tests {
         );
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17822: dense fragment scratch must survive parse-time and SQLite peak replay"
+    )]
+    fn parse_time_and_query_construction_peaks_round_trip() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        use brokk_bifrost_store::analyzer::store::semantic_ir::SemanticIrMountFields;
+
+        let file = ProjectFile::new(std::env::temp_dir().join("bifrost-9440-peak"), "lib.rs");
+        let operand = format!("{}x{}", "(".repeat(32), ")".repeat(32));
+        let list = std::iter::repeat_n(operand.as_str(), 24)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source: Arc<str> = Arc::from(format!(
+            "fn f(x: u32) -> u32 {{ let _ = vec![{list}]; x }}\n"
+        ));
+        let prepared = prepare(&file, &source);
+        let cancel = CancellationToken::default();
+        let owner = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let cache =
+            brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(&owner);
+        let oid = Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+        let blob = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust");
+        let parsed = prepare_parse_time_semantic_ir(
+            &RustSemanticLowerer,
+            &file,
+            &prepared,
+            &blob,
+            &cancel,
+            &cache,
+        )
+        .unwrap()
+        .expect("parse-time preparation");
+        let parsed_peak = parsed.lowered.as_ref().unwrap().0.construction_peak();
+        let wrapped = "fn __bifrost_frag() {  }".len() + operand.len();
+        let native_window =
+            brokk_bifrost_rust::macro_matcher::rust_fragment_retained_bytes(wrapped)
+                + brokk_bifrost_rust::macro_matcher::rust_fragment_scratch_bytes(wrapped)
+                + brokk_bifrost_core::allocation_size::conservative_heap_bytes(wrapped);
+        assert!(
+            parsed_peak >= native_window as u64,
+            "the construction peak includes the fragment parse window"
+        );
+
+        let memory = ExecutionMemoryBudget::new(64 * 1024 * 1024, None);
+        let mut query_budget = SemanticBudget::producer().with_execution_memory(memory);
+        let lowered = RustSemanticLowerer
+            .lower(&file, &prepared, &query_budget, &cancel, &owner)
+            .unwrap();
+        assert!(lowered.is_complete());
+        let content =
+            ContentIdentity::from_digest(StableDigest::from_array(prepared.source_sha256()));
+        let key = semantic_artifact_key_from_content(
+            &file,
+            prepared.dialect(),
+            content,
+            None,
+            RustSemanticLowerer.identity(),
+        )
+        .unwrap();
+        let staged = query_budget.clone();
+        let mut request = SemanticRequest::new(&mut query_budget, &cancel);
+        let result = brokk_bifrost_analysis::analyzer::semantic::service::publish_lowered(
+            &owner,
+            key,
+            RustSemanticLowerer.capabilities(),
+            None,
+            None,
+            lowered,
+            SemanticWork::default(),
+            SemanticWork::default(),
+            staged,
+            &mut request,
+        )
+        .unwrap();
+        let query_peak = result.available_value().unwrap().construction_peak();
+        assert_eq!(query_peak, parsed_peak);
+
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        let epoch = semantic_ir_producer_epoch(
+            brokk_bifrost_core::analyzer::model::Language::Rust,
+            &RustSemanticLowerer.identity(),
+        );
+        store
+            .ensure_semantic_ir_producer_epoch("rust", &epoch)
+            .unwrap();
+        let blob_id = {
+            let mut conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 0)",
+                [oid.to_string()],
+            )
+            .unwrap();
+            let blob_id = conn.last_insert_rowid();
+            let tx = conn.transaction().unwrap();
+            assert!(insert_semantic_ir_tx(&tx, blob_id, "rust", &parsed.rows, &cancel).unwrap());
+            tx.commit().unwrap();
+            blob_id
+        };
+        let fields = SemanticIrMountFields {
+            mount: WorkspaceMountId::from_root(file.root()),
+            path: WorkspaceRelativePath::try_from_path(file.rel_path()).unwrap(),
+            language: LanguageDialect::for_path(Language::Rust, file.rel_path()),
+        };
+        let (_, decoded) = store.read_semantic_ir_with_peak(&blob, &fields).unwrap();
+        let (_, stored_peak) = decoded.expect("stored artifact");
+        assert_eq!(stored_peak, query_peak);
+
+        // A malformed body would fail decoding if admission were late. Under a
+        // tight request it must instead return the typed memory stop first.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE semantic_ir_procedures SET body=jsonb('{}') WHERE blob_id=?1",
+                [blob_id],
+            )
+            .unwrap();
+        let tiny = ExecutionMemoryBudget::new(1, None);
+        let mut guard =
+            brokk_bifrost_core::execution_memory_budget::MemoryReservation::new(tiny.clone());
+        let (head, refused) = store
+            .read_semantic_ir_with_peak_admitted(&blob, &fields, &mut |bytes| guard.reserve(bytes))
+            .unwrap();
+        assert!(matches!(
+            head,
+            brokk_bifrost_store::analyzer::store::semantic_ir::SemanticIrHeadObservation::Present { .. }
+        ));
+        assert!(
+            matches!(refused, Some(Err(_))),
+            "tight SQLite hit must stop before decoding"
+        );
+        assert_eq!(tiny.local_live_bytes(), 0);
+        assert!(
+            store
+                .read_semantic_ir_with_peak_admitted(&blob, &fields, &mut |_| Ok(()))
+                .is_err(),
+            "the body is indeed invalid"
+        );
+    }
+
     const CANDIDATE_SOURCE: &str = r#"
 fn sink(value: u32) -> u32 { value }
 fn emit(mut target: u32, value: u32) {
@@ -149,7 +313,7 @@ fn emit(mut target: u32, value: u32) {
 "#;
 
     struct CandidatePublication {
-        store: AnalyzerStore,
+        store: ConcreteAnalyzerStore,
         blob_id: i64,
         key: crate::analyzer::store::BlobKey,
         scope: SemanticIrMountScope,
@@ -170,7 +334,150 @@ fn emit(mut target: u32, value: u32) {
         candidate_publication_for_file(source, file)
     }
 
+    #[test]
+    fn parse_time_candidate_publication_matches_legacy_cells_and_seal() {
+        use rusqlite::types::Value;
+
+        let source = CANDIDATE_SOURCE;
+        let file = ProjectFile::new(
+            std::env::temp_dir().join("bifrost-16999-candidate-parity"),
+            PathBuf::from("lib.rs"),
+        );
+        let syntax = prepare(&file, &Arc::from(source));
+        let cancellation = CancellationToken::default();
+        let parts = match RustSemanticLowerer.lower(
+            &file,
+            &syntax,
+            &SemanticBudget::default(),
+            &cancellation,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+        ) {
+            Ok(SemanticOutcome::Complete { value, .. }) => value,
+            other => panic!("candidate source lowers completely: {other:?}"),
+        };
+        assert!(
+            parts
+                .iter()
+                .any(|part| part.candidate_macro_alternate_parts().is_some())
+        );
+        let content =
+            ContentIdentity::from_digest(StableDigest::from_array(syntax.source_sha256()));
+        let oid = Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+        let key = crate::analyzer::store::BlobKey::unvaried(oid, "rust");
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        let epoch = semantic_ir_producer_epoch(
+            brokk_bifrost_core::analyzer::model::Language::Rust,
+            &RustSemanticLowerer.identity(),
+        );
+        store
+            .ensure_semantic_ir_producer_epoch("rust", &epoch)
+            .unwrap();
+        let staged = prepare_parse_time_semantic_ir(
+            &RustSemanticLowerer,
+            &file,
+            &syntax,
+            &key,
+            &cancellation,
+            &store.cache_budget,
+        )
+        .unwrap()
+        .expect("candidate preparation completes");
+        let (artifact, flows) = staged
+            .lowered
+            .as_ref()
+            .expect("complete artifact and flows");
+        assert!(flows.iter().any(|flow| !flow.flows.is_empty()));
+        for (part, procedure) in parts.iter().zip(artifact.procedures().iter()) {
+            assert_eq!(procedure.gaps(), part.gaps.as_slice(), "frozen gap rows");
+        }
+        let legacy = PreparedSemanticIr::prepare(
+            SemanticIrLoweringOutcome::Complete { parts },
+            Some(flows),
+            &epoch,
+            content,
+            source.len(),
+            Some(artifact.construction_peak()),
+        );
+
+        assert_eq!(staged.rows.table_census(), legacy.table_census());
+        let mut conn = store.conn.lock().unwrap();
+        let mut ids = Vec::new();
+        for (seed, rows) in [
+            ("legacy candidate parity", &legacy),
+            ("staged candidate parity", &staged.rows),
+        ] {
+            let oid = Oid::hash_object(git2::ObjectType::Blob, seed.as_bytes()).unwrap();
+            conn.execute(
+                "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 0)",
+                [oid.to_string()],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            let tx = conn.transaction().unwrap();
+            assert!(insert_semantic_ir_tx(&tx, id, "rust", rows, &cancellation).unwrap());
+            tx.commit().unwrap();
+            ids.push(id);
+        }
+        for table in [
+            "semantic_ir_publications",
+            "semantic_ir_procedures",
+            "candidate_macro_semantic_ir_publications",
+            "candidate_macro_semantic_ir_procedures",
+            "candidate_macro_semantic_ir_candidates",
+        ] {
+            let mut pragma = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let columns = pragma
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|column| column != "blob_id")
+                .collect::<Vec<_>>();
+            let sql = format!(
+                "SELECT {} FROM {table} WHERE blob_id = ?1 ORDER BY {}",
+                columns.join(", "),
+                (1..=columns.len())
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let mut statement = conn.prepare(&sql).unwrap();
+            let read = |statement: &mut rusqlite::Statement<'_>, id| {
+                statement
+                    .query_map([id], |row| {
+                        (0..columns.len())
+                            .map(|i| row.get::<_, Value>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            let old = read(&mut statement, ids[0]);
+            let new = read(&mut statement, ids[1]);
+            if table == "candidate_macro_semantic_ir_candidates" {
+                assert!(!old.is_empty(), "candidate rows participate in the seal");
+            }
+            assert_eq!(old, new, "{table}");
+        }
+    }
+
     fn candidate_publication_for_file(source: &str, file: ProjectFile) -> CandidatePublication {
+        candidate_publication_with_expectation(source, file, CandidateExpectation::Present)
+            .expect("candidate fixture is published")
+    }
+
+    enum CandidateExpectation {
+        Present,
+        OpaqueShadowedRoot,
+    }
+
+    fn candidate_publication_with_expectation(
+        source: &str,
+        file: ProjectFile,
+        expectation: CandidateExpectation,
+    ) -> Option<CandidatePublication> {
         let source: Arc<str> = Arc::from(source);
         let prepared = prepare(&file, &source);
         let cancellation = CancellationToken::default();
@@ -204,14 +511,40 @@ fn emit(mut target: u32, value: u32) {
             &artifact, &prepared, &cancellation, OracleLimits::default(),
         )
         .expect("candidate flows solve");
-        assert!(!candidate_flows.is_empty(), "fixture has candidate macros");
-        let epoch = semantic_ir_producer_epoch(&RustSemanticLowerer.identity());
+        match expectation {
+            CandidateExpectation::Present => {
+                assert!(!candidate_flows.is_empty(), "fixture has candidate macros");
+            }
+            CandidateExpectation::OpaqueShadowedRoot => {
+                // The shadowed std::format! is a user macro whose operands are
+                // opaque tokens, so nested log::info!/debug! are not candidates.
+                assert!(
+                    candidate_flows.is_empty(),
+                    "opaque tokens have no candidates"
+                );
+                assert!(
+                    parts.iter().flat_map(|part| &part.gaps).any(|gap| {
+                        gap.capability == SemanticCapability::NormalControlFlow
+                            && gap.kind == SemanticGapKind::Unsupported
+                            && gap.detail.starts_with("unknown macro expansion")
+                    }),
+                    "opaque macro expansion must report incomplete control flow"
+                );
+                // No candidate alternate exists to publish or invalidate.
+                return None;
+            }
+        }
+        let epoch = semantic_ir_producer_epoch(
+            brokk_bifrost_core::analyzer::model::Language::Rust,
+            &RustSemanticLowerer.identity(),
+        );
         let rows = PreparedSemanticIr::prepare(
             SemanticIrLoweringOutcome::Complete { parts },
             Some(&flows),
             &epoch,
             content,
             source.len(),
+            Some(0),
         );
         let oid = Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
         let scope = SemanticIrMountScope::new(
@@ -220,7 +553,7 @@ fn emit(mut target: u32, value: u32) {
             LanguageDialect::for_path(Language::Rust, file.rel_path()),
             content,
         );
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         assert!(
             store
                 .ensure_semantic_ir_producer_epoch("rust", &epoch)
@@ -242,7 +575,7 @@ fn emit(mut target: u32, value: u32) {
             tx.commit().unwrap();
             blob_id
         };
-        CandidatePublication {
+        Some(CandidatePublication {
             key: crate::analyzer::store::BlobKey {
                 oid,
                 lang: "rust".into(),
@@ -254,7 +587,7 @@ fn emit(mut target: u32, value: u32) {
             artifact,
             syntax: prepared,
             candidate_flows,
-        }
+        })
     }
 
     /// Solve one decoded alternate's flows on demand, as a selecting query does.
@@ -275,7 +608,7 @@ fn emit(mut target: u32, value: u32) {
 
     fn artifact_with_guarded_parts(
         publication: &CandidatePublication,
-        guarded: &[brokk_bifrost_analysis::analyzer::store::semantic_ir::GuardedProcedure],
+        guarded: &[brokk_bifrost_store::analyzer::store::semantic_ir::GuardedProcedure],
     ) -> SemanticArtifact {
         let mut parts = publication
             .store
@@ -339,7 +672,6 @@ fn emit(mut target: u32, value: u32) {
             compute_line_starts(source),
             LanguageDialect::for_path(Language::Rust, file.rel_path()),
             PreparedSourceOrigin::Disk,
-            None,
         )
     }
 
@@ -494,7 +826,7 @@ fn emit(mut target: u32, value: u32) {
         let lowerer = lowerer.lowerer();
         let identity = lowerer.identity();
         let capabilities = lowerer.capabilities();
-        let epoch = semantic_ir_producer_epoch(&identity);
+        let epoch = semantic_ir_producer_epoch(adapter.language(), &identity);
         let storage_language = adapter.language().config_label();
         // Each file's check reads only that file's rows, so each file gets its
         // own store, dropped before the next file. One store per worker for
@@ -502,7 +834,7 @@ fn emit(mut target: u32, value: u32) {
         // Windows gate's disk out (#10813); emptying it per file with a
         // cascading delete cost more CPU than the rest of the test together.
         let open_store = || {
-            let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+            let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
             assert!(
                 store
                     .ensure_semantic_ir_producer_epoch(storage_language, &epoch)
@@ -539,7 +871,6 @@ fn emit(mut target: u32, value: u32) {
                 &file,
                 PreparedSyntaxSource::Exact(Arc::clone(&source)),
                 PreparedSourceOrigin::Disk,
-                None,
                 None,
                 std::time::Instant::now() + std::time::Duration::from_secs(10),
             ) {
@@ -600,7 +931,7 @@ fn emit(mut target: u32, value: u32) {
                 &prepared,
                 &blob_key,
                 &cancellation,
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
                 ),
             )
@@ -614,7 +945,7 @@ fn emit(mut target: u32, value: u32) {
             // a second time would only repeat the most expensive work of the
             // full-corpus walk, which then exceeds its time limit (#8739).
             let comparison = if let Some(primary_lowerer) = lowerer.primary_declaration_lowerer() {
-                let mut budget = SemanticBudget::default();
+                let mut budget = SemanticBudget::producer();
                 budget
                     .admit(SemanticWork {
                         source_bytes: source.len(),
@@ -663,24 +994,36 @@ fn emit(mut target: u32, value: u32) {
                     identity.configuration,
                     identity.dependencies,
                 );
-                let lowered =
-                    match SemanticArtifact::try_new(key, capabilities.clone(), parts.clone()) {
-                        Ok(lowered) => Arc::new(lowered),
-                        Err(error) => {
-                            report
-                                .invalid_lowering
-                                .push((path.clone(), error.to_string()));
-                            continue;
-                        }
-                    };
+                let lowered = match SemanticArtifact::try_new_with_budget(
+                    key,
+                    capabilities.clone(),
+                    parts.clone(),
+                    &mut budget,
+                    &cancellation,
+                ) {
+                    Ok(lowered) => Arc::new(lowered),
+                    Err(error) => {
+                        report
+                            .invalid_lowering
+                            .push((path.clone(), error.to_string()));
+                        continue;
+                    }
+                };
                 let flows = parse_time_partial_flows(&lowered, &prepared, &cancellation)
                     .expect("partial flows");
+                let _scratch = lowered
+                    .reserve_publication_scratch(&budget)
+                    .expect("producer publication scratch");
                 let expected_rows = PreparedSemanticIr::prepare(
                     SemanticIrLoweringOutcome::Complete { parts },
                     Some(&flows),
                     &epoch,
                     content,
                     source.len(),
+                    Some(
+                        u64::try_from(budget.lowering_memory().unwrap().lock().unwrap().peak())
+                            .unwrap(),
+                    ),
                 );
                 Some((lowered, flows, expected_rows))
             } else {
@@ -867,7 +1210,7 @@ fn emit(mut target: u32, value: u32) {
     /// head whose outcome is not complete reports that outcome.
     #[test]
     pub(crate) fn semantic_ir_publication_applies_the_validity_rule() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let source = "fn f() {}\n";
         let oid = Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
         let content = ContentIdentity::hash_bytes(source.as_bytes());
@@ -885,6 +1228,7 @@ fn emit(mut target: u32, value: u32) {
                 "epoch-a",
                 content,
                 source.len(),
+                Some(0),
             );
             assert_eq!(prepared.logical_rows(), 1);
             let tx = conn.transaction().unwrap();
@@ -953,9 +1297,28 @@ fn emit(mut target: u32, value: u32) {
             .build();
         let workspace = project
             .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
-        let store = workspace
-            .store()
-            .expect("the ephemeral workspace has a store");
+        // Semantic IR is persisted by a semantic entry point, not by the cold
+        // parse, so this fixture publishes it the way production does.
+        let outcome = workspace
+            .ensure_semantic_ir_for_languages(
+                &[Language::Rust],
+                &CancellationToken::default(),
+                &CancellationToken::default(),
+            )
+            .expect("ensure Rust semantic IR");
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace
+                .store()
+                .expect("the ephemeral workspace has a store")
+                .as_ref(),
+        );
         let conn = store.read_conn().expect("a read connection");
         let rust_blobs: i64 = conn
             .query_row(
@@ -995,7 +1358,6 @@ fn emit(mut target: u32, value: u32) {
             &file,
             PreparedSyntaxSource::Exact(Arc::from(LIB)),
             PreparedSourceOrigin::Disk,
-            None,
             None,
             std::time::Instant::now() + std::time::Duration::from_secs(10),
         ) {
@@ -1143,9 +1505,12 @@ fn emit(mut target: u32, value: u32) {
         parts: Vec<ProcedureSemanticsParts>,
         flows: &[ProcedurePartialFlows],
     ) -> Vec<ProcedurePartialFlows> {
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral store");
         let identity = RustSemanticLowerer.identity();
-        let epoch = semantic_ir_producer_epoch(&identity);
+        let epoch = semantic_ir_producer_epoch(
+            brokk_bifrost_core::analyzer::model::Language::Rust,
+            &identity,
+        );
         assert!(
             store
                 .ensure_semantic_ir_producer_epoch("rust", &epoch)
@@ -1165,6 +1530,7 @@ fn emit(mut target: u32, value: u32) {
             &epoch,
             content,
             source.len(),
+            Some(0),
         );
         let blob_id = {
             let mut conn = store.conn.lock().unwrap();
@@ -1204,8 +1570,8 @@ fn emit(mut target: u32, value: u32) {
         "9485f66233f5: a flow larger than the optional allowance reached cache admission"
     )]
     fn rust_partial_flow_reuse_matches_fresh_rows_across_comment_edits() {
-        use brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget;
         use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget;
 
         let base = "pub fn id(x: u32) -> u32 { x }\n\
             pub fn second(x: u32) -> u32 { let y = x; y }\n";
@@ -1217,9 +1583,13 @@ fn emit(mut target: u32, value: u32) {
             .build();
         let file = project.file("lib.rs");
         let budget = RetentionBudget::new(64 * 1024 * 1024);
-        let warm = AnalyzerStore::open_ephemeral_with_config(&AnalyzerConfig::default(), &budget)
-            .expect("warm store");
-        let epoch = semantic_ir_producer_epoch(&RustSemanticLowerer.identity());
+        let warm =
+            ConcreteAnalyzerStore::open_ephemeral_with_config(&AnalyzerConfig::default(), &budget)
+                .expect("warm store");
+        let epoch = semantic_ir_producer_epoch(
+            brokk_bifrost_core::analyzer::model::Language::Rust,
+            &RustSemanticLowerer.identity(),
+        );
         warm.ensure_semantic_ir_producer_epoch("rust", &epoch)
             .unwrap();
         let prepare_rows =
@@ -1241,7 +1611,7 @@ fn emit(mut target: u32, value: u32) {
             };
 
         let write_and_render =
-            |store: &AnalyzerStore, source: &str, prepared: &PreparedSemanticIr| {
+            |store: &ConcreteAnalyzerStore, source: &str, prepared: &PreparedSemanticIr| {
                 let oid = Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
                 let (blob_id, seal) =
                     {
@@ -1301,7 +1671,7 @@ fn emit(mut target: u32, value: u32) {
             (&interior, 1, &running),
             (&shifted, 1, &running),
         ] {
-            let fresh = AnalyzerStore::open_ephemeral_with_config(
+            let fresh = ConcreteAnalyzerStore::open_ephemeral_with_config(
                 &AnalyzerConfig::default(),
                 &RetentionBudget::retain_nothing(),
             )
@@ -1367,8 +1737,8 @@ fn emit(mut target: u32, value: u32) {
             SemanticProviderError,
         };
         use brokk_bifrost_analysis::analyzer::semantic::service::SemanticAdapterIdentity;
-        use brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget;
         use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget;
 
         // The Rust parse-time lowerer leaves ordinary dispatch unresolved.
         // Supply one proven local call in the fixture, and keep the bodies,
@@ -1707,7 +2077,7 @@ fn callee(pair: &mut Pair, value: u32) {
         let publication = candidate_publication("fn emit() { log::info!(\"hello\"); }");
         let (parts, guarded) = publication
             .store
-            .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+            .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope)
             .unwrap()
             .1
             .unwrap();
@@ -1770,7 +2140,7 @@ fn callee(pair: &mut Pair, value: u32) {
         );
         let (parts, guarded) = publication
             .store
-            .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+            .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope)
             .unwrap()
             .1
             .unwrap();
@@ -1855,7 +2225,7 @@ fn callee(pair: &mut Pair, value: u32) {
         let publication = candidate_publication_for_file(&source, file.clone());
         let (parts, guarded) = publication
             .store
-            .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+            .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope)
             .unwrap()
             .1
             .unwrap();
@@ -2013,6 +2383,8 @@ fn emit(value: u32) {
     log::debug!(unknown: "audit", "{}", value);
 }
 "#;
+        const SHADOWED_STANDARD_ROOT: &str = r#"mod std { macro_rules! format { ($($t:tt)*) => { 1 } } pub(crate) use format; }
+fn emit() { std::format!("{} {}", { log::info!("x"); 1 }, { log::debug!("y"); 2 }); }"#;
         for (source, registry_admitted) in [
             (CANDIDATE_SOURCE, 2),
             (UNREALIZED, 0),
@@ -2023,11 +2395,7 @@ fn emit(value: u32) {
                 }"#,
                 2,
             ),
-            (
-                r#"mod std { macro_rules! format { ($($t:tt)*) => { 1 } } pub(crate) use format; }
-fn emit() { std::format!("{} {}", { log::info!("x"); 1 }, { log::debug!("y"); 2 }); }"#,
-                0,
-            ),
+            (SHADOWED_STANDARD_ROOT, 0),
             (
                 r#"fn emit() { std::format!("{} {}", { log::info!("x"); 1 }, { log::debug!("y"); 2 }); }"#,
                 2,
@@ -2077,6 +2445,19 @@ fn emit(mut target: u32, value: u32) {
                 )
                 .file("src/lib.rs", source)
                 .build();
+            if source == SHADOWED_STANDARD_ROOT {
+                assert!(
+                    candidate_publication_with_expectation(
+                        source,
+                        project.file("src/lib.rs"),
+                        CandidateExpectation::OpaqueShadowedRoot,
+                    )
+                    .is_none()
+                );
+                // The remaining steps exercise candidate publication and
+                // overlay invalidation, which require a candidate alternate.
+                continue;
+            }
             let mut prior_head = None;
             for (dependency, expected_admitted) in [
                 ("log=\"0.4\"", registry_admitted),
@@ -2094,11 +2475,15 @@ fn emit(mut target: u32, value: u32) {
                     AnalyzerConfig::default(),
                 )
                 .unwrap();
+                ensure_rust_semantic_ir(&workspace);
                 let file = project.file("src/lib.rs");
                 let publication = candidate_publication_for_file(source, file.clone());
                 let (parts, guarded) = publication
                     .store
-                    .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+                    .semantic_ir_candidate_macro_alternate_decoded(
+                        &publication.key,
+                        &publication.scope,
+                    )
                     .unwrap()
                     .1
                     .unwrap();
@@ -2372,7 +2757,47 @@ fn emit(mut target: u32, value: u32) {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#11612: dependent frame entry error retained unpaid prepared syntax"
+        "#15936: a stale first file disabled native standard macro identity for later files in the same solve"
+    )]
+    fn stale_dispatch_file_does_not_disable_later_standard_macro() {
+        dispatch_failure_fixture(&[Some("native_stale"), None]);
+    }
+
+    #[test]
+    fn repeated_stale_dispatch_files_remain_incomplete_without_retry() {
+        dispatch_failure_fixture(&[Some("native_stale"), Some("native_stale")]);
+    }
+
+    #[test]
+    fn store_error_dispatch_file_keeps_macro_session_disabled() {
+        dispatch_failure_fixture(&[Some("native_store_error"), None]);
+    }
+
+    fn dispatch_failure_fixture(faults: &[Option<&'static str>]) {
+        let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"dispatch-isolation\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", "mod first; mod second;\n"),
+                (
+                    "src/first.rs",
+                    "fn target() {}\npub fn invoke() { target(); let _ = vec![1]; }\n",
+                ),
+                (
+                    "src/second.rs",
+                    "fn target() {}\npub fn invoke() { target(); let _ = vec![1]; }\n",
+                ),
+            ],
+        );
+        brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::assert_dispatch_failure_isolation(&fixture.analyzer, faults);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11612+#14266: unpaid syntax survived frame failure and unused macro preparation blocked dispatch"
     )]
     fn prepared_dispatch_frame_entry_error_discards_unpaid_source_and_recovers() {
         // Hard-won: #11595 8f32: frame-entry error skipped the source cleanup
@@ -2444,6 +2869,7 @@ fn emit(mut target: u32, value: u32) {
                 AnalyzerConfig::default(),
             )
             .unwrap();
+            ensure_rust_semantic_ir(&workspace);
             let caller_file = project.file("src/lib.rs");
             let cancellation = CancellationToken::default();
             let mut materialization_budget = SemanticBudget::default();
@@ -2531,7 +2957,7 @@ fn emit(mut target: u32, value: u32) {
             let retained_digest = brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::source::procedure_dispatch_answer_digest(quality, Some(&value));
             drop(session);
             assert!(
-                !brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_selected_operation_active(),
+                !brokk_bifrost_store::analyzer::store::resolution_operation::rust_selected_operation_active(),
                 "ordinary comparison starts after the retained operation is released"
             );
             // Compare the full semantic answer, including honest generic-family
@@ -2597,7 +3023,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
             let publication = candidate_publication(source);
             let (_, guarded) = publication
                 .store
-                .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+                .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope)
                 .unwrap()
                 .1
                 .unwrap();
@@ -2631,7 +3057,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
         let publication = candidate_publication(source);
         let (parts, guarded) = publication
             .store
-            .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+            .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope)
             .unwrap()
             .1
             .unwrap();
@@ -2691,7 +3117,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
             candidate_publication_for_file(CANDIDATE_SOURCE, project.file("src/lib.rs"));
         let (parts, guarded) = publication
             .store
-            .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+            .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope)
             .unwrap()
             .1
             .unwrap();
@@ -2718,6 +3144,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        ensure_rust_semantic_ir(&workspace);
         let oracle = brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::WorkspaceSemanticOracle::new(&workspace);
         let live = CancellationToken::default();
         let dispatch = SemanticOutcome::Complete {
@@ -2779,7 +3206,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
         let publication = candidate_publication_for_file(CANDIDATE_SOURCE, file.clone());
         let (parts, guarded) = publication
             .store
-            .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+            .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope)
             .unwrap()
             .1
             .unwrap();
@@ -2813,10 +3240,12 @@ fn emit(target: &mut Target, value: u32) -> u32 {
                 .unwrap()
             };
             let workspace = incremental_workspace.get_or_insert_with(build_workspace);
+            ensure_rust_semantic_ir(workspace);
             if retained.is_some() {
                 *workspace = workspace.update(&std::collections::BTreeSet::from([
                     project.file("Cargo.toml")
                 ]));
+                ensure_rust_semantic_ir(workspace);
             }
             let live = CancellationToken::default();
             let select = |handle: &crate::analyzer::semantic::ProcedureHandle| {
@@ -2864,6 +3293,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
                 );
                 let selected_pair = pair(retained);
                 let fresh_workspace = build_workspace();
+                ensure_rust_semantic_ir(&fresh_workspace);
                 let mut fresh_budget = SemanticBudget::default();
                 let CandidateProcedureOutcome::Selected(fresh_pair) = fresh_workspace
                     .selected_procedure_and_flows(
@@ -2909,7 +3339,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
         let publication = candidate_publication(&source);
         let decoded = publication
             .store
-            .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+            .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope)
             .unwrap()
             .1
             .unwrap();
@@ -3131,7 +3561,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
         assert_eq!(tiny.accounted_bytes(), 0);
         let guarded = publication
             .store
-            .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+            .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope)
             .unwrap()
             .1
             .unwrap()
@@ -3263,7 +3693,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
         }
         let corrupted = publication
             .store
-            .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope);
+            .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope);
         assert!(
             matches!(corrupted, Err(error) if error.kind == crate::analyzer::store::StoreErrorKind::Corrupt)
         );
@@ -3275,7 +3705,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
         let publication = candidate_publication(CANDIDATE_SOURCE);
         let guarded = publication
             .store
-            .semantic_ir_candidate_macro_alternate(&publication.key, &publication.scope)
+            .semantic_ir_candidate_macro_alternate_decoded(&publication.key, &publication.scope)
             .unwrap()
             .1
             .unwrap()
@@ -3372,7 +3802,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
             clippy::disallowed_methods,
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
         )]
-        fn guarded_counts(store: &AnalyzerStore) -> Vec<(String, i64)> {
+        fn guarded_counts(store: &ConcreteAnalyzerStore) -> Vec<(String, i64)> {
             let conn = store.read_conn().unwrap();
             let tables = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'candidate_macro_%' ORDER BY name")
@@ -3397,7 +3827,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
         let before_gc = guarded_counts(&collected.store);
         assert!(before_gc.iter().any(|(_, count)| *count > 0));
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::collect_ephemeral_candidates_for_test(
+            brokk_bifrost_store::analyzer::store::collect_ephemeral_candidates_for_test(
                 &collected.store,
                 |_| false
             )
@@ -3410,5 +3840,1246 @@ fn emit(target: &mut Target, value: u32) -> u32 {
             after_gc.iter().all(|(_, count)| *count == 0),
             "{after_gc:?}"
         );
+    }
+
+    /// The decoded base of a stored publication, bound to the head it was read
+    /// under and charged to `budget`, as the semantic service publishes a root.
+    fn stored_root(
+        publication: &CandidatePublication,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Arc<SemanticArtifact> {
+        use brokk_bifrost_analysis::analyzer::store::semantic_ir::SemanticIrHeadObservation;
+        let (head, parts) = publication
+            .store
+            .read_semantic_ir_with_observation(&publication.key, &publication.scope)
+            .unwrap();
+        let SemanticIrHeadObservation::Present { row_digest, .. } = head else {
+            panic!("the publication has a complete head");
+        };
+        let mut semantic_budget = SemanticBudget::default();
+        let staged = semantic_budget.clone();
+        let cancellation = CancellationToken::default();
+        let mut request = SemanticRequest::new(&mut semantic_budget, &cancellation);
+        let outcome = brokk_bifrost_analysis::analyzer::semantic::service::publish_lowered(
+            budget,
+            publication.artifact.key().clone(),
+            publication.artifact.capabilities().clone(),
+            Some(row_digest),
+            Some(0),
+            SemanticOutcome::Complete {
+                value: parts.expect("the head has rows"),
+                work: SemanticWork::default(),
+            },
+            SemanticWork::default(),
+            SemanticWork::default(),
+            staged,
+            &mut request,
+        )
+        .unwrap();
+        let SemanticOutcome::Complete { value, .. } = outcome else {
+            panic!("the stored base publishes completely");
+        };
+        value
+    }
+
+    /// The guarded child of `root`, built the way the service builds it from a
+    /// head whose sealed digest is the resident base's.
+    fn shared_child(
+        publication: &CandidatePublication,
+        root: &SemanticArtifact,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> (
+        Arc<SemanticArtifact>,
+        Vec<brokk_bifrost_analysis::analyzer::store::semantic_ir::GuardedProcedure>,
+    ) {
+        use brokk_bifrost_analysis::analyzer::store::semantic_ir::GuardedBaseRead;
+        let (_, rows) = publication
+            .store
+            .semantic_ir_candidate_macro_alternate(
+                &publication.key,
+                &publication.scope,
+                root.base_publication(),
+            )
+            .unwrap();
+        let Some(GuardedBaseRead::Reused(guarded)) = rows else {
+            panic!("a base bound to this head is reused, not decoded again");
+        };
+        let mut budget_used = SemanticBudget::default();
+        let mut child = SemanticArtifact::try_new_over_shared_base(
+            root,
+            guarded.iter().map(|decoded| {
+                (
+                    decoded.parts.clone(),
+                    decoded.candidates.clone().into_boxed_slice(),
+                )
+            }),
+            &mut budget_used,
+            &CancellationToken::default(),
+        )
+        .expect("decoded alternates validate over the shared base");
+        child.charge_guarded_arena(budget);
+        let child = Arc::new(child);
+        budget_used.charge_complete_artifact(&child).unwrap();
+        assert_eq!(budget_used.used(), child.work());
+        (child, guarded)
+    }
+
+    fn lease_file() -> ProjectFile {
+        ProjectFile::new(
+            std::env::temp_dir().join("bifrost-10972-candidate-publication"),
+            std::path::PathBuf::from("lib.rs"),
+        )
+    }
+
+    /// Bytes and first refusal of one lease window that observes the artifacts in order.
+    fn observed_lease_bytes(
+        cap: usize,
+        artifacts: &[&Arc<SemanticArtifact>],
+    ) -> (
+        usize,
+        Option<brokk_bifrost_analysis::analyzer::semantic::leases::SemanticArtifactLeaseError>,
+    ) {
+        use brokk_bifrost_analysis::analyzer::semantic::leases::SemanticArtifactLeaseSet;
+        let leases = SemanticArtifactLeaseSet::new(cap);
+        let mut child = leases.snapshot().into_child();
+        let window = child.begin_window(0);
+        let file = lease_file();
+        let collector = window.collector();
+        for artifact in artifacts {
+            collector.observe_complete(&file, artifact);
+        }
+        (window.retained_bytes(), window.overflow())
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15820: guarded candidate child deep-copied the base artifact, double-charging the lease"
+    )]
+    fn guarded_candidate_child_shares_and_charges_the_resident_base_once() {
+        use brokk_bifrost_analysis::analyzer::semantic::leases::{
+            LEASE_STORAGE_BASE_BYTES, retained_artifact_bytes,
+        };
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        assert!(root.base_publication().is_some() && root.base_charged_bytes() > 0);
+        let (child, guarded) = shared_child(&publication, &root, &budget);
+
+        // One base allocation, and the child is the artifact a full decode builds.
+        assert!(child.shares_base_with(&root));
+        let oracle = artifact_with_guarded_parts(&publication, &guarded);
+        assert_eq!(child.materialization_id(), oracle.materialization_id());
+        assert_eq!(child.work(), oracle.work());
+        assert_eq!(child.base_work(), oracle.base_work());
+        assert_eq!(child.procedures().len(), oracle.procedures().len());
+        let mut alternates = 0;
+        for expected in oracle.procedures() {
+            let actual = child
+                .procedure(expected.id())
+                .expect("same procedure table");
+            assert_eq!(
+                actual.parts_materialization_id(),
+                expected.parts_materialization_id()
+            );
+            assert_eq!(
+                actual.candidate_macro_alternate_materialization_id(),
+                expected.candidate_macro_alternate_materialization_id()
+            );
+            assert_eq!(
+                actual
+                    .candidate_macro_alternate()
+                    .map(|(_, records)| records),
+                expected
+                    .candidate_macro_alternate()
+                    .map(|(_, records)| records)
+            );
+            alternates += usize::from(actual.candidate_macro_alternate().is_some());
+            assert!(
+                root.procedure(expected.id())
+                    .unwrap()
+                    .candidate_macro_alternate()
+                    .is_none(),
+                "the root never carries the alternate"
+            );
+        }
+        assert_eq!(alternates, guarded.len());
+        for expected in oracle.procedures() {
+            let hull = expected.locator().anchor().span();
+            let range = brokk_bifrost_core::analyzer::model::Range {
+                start_byte: hull.start_byte() as usize,
+                end_byte: hull.end_byte() as usize,
+                start_line: 0,
+                end_line: 0,
+            };
+            for owners in [false, true] {
+                assert_eq!(
+                    child.source_call_candidate_procedures(range, owners),
+                    oracle.source_call_candidate_procedures(range, owners)
+                );
+            }
+        }
+
+        // The lease charges the union: a cap between the once- and the
+        // twice-charged sizes admits both, whichever is observed first.
+        let (once, overflow) = observed_lease_bytes(usize::MAX, &[&root, &child]);
+        assert_eq!(overflow, None);
+        let file = lease_file();
+        let twice = LEASE_STORAGE_BASE_BYTES
+            + retained_artifact_bytes(&file, &root).unwrap()
+            + retained_artifact_bytes(&file, &child).unwrap();
+        assert!(once < twice, "once {once} twice {twice}");
+        assert_eq!(observed_lease_bytes(usize::MAX, &[&child, &root]).0, once);
+        for order in [[&root, &child], [&child, &root]] {
+            let (bytes, overflow) = observed_lease_bytes(twice - 1, &order);
+            assert_eq!((bytes, overflow), (once, None));
+        }
+        let (_, refused) = observed_lease_bytes(once - 1, &[&root, &child]);
+        assert!(refused.is_some(), "the cap still bounds the union");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15993: a pinned root charge kept the root's exclusive bytes accounted after the root dropped"
+    )]
+    fn guarded_child_keeps_only_the_base_charged_after_its_root_is_released() {
+        use brokk_bifrost_analysis::analyzer::semantic::service::{
+            artifact_base_retained_bytes, artifact_exclusive_retained_bytes,
+        };
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        let base_bytes = artifact_base_retained_bytes(root.base_allocation().unwrap());
+        // The root charges its container and what it holds alone, as two parts.
+        let root_exclusive = artifact_exclusive_retained_bytes(&root);
+        assert_eq!(budget.accounted_bytes(), base_bytes + root_exclusive);
+        let (child, _) = shared_child(&publication, &root, &budget);
+        let child_exclusive = artifact_exclusive_retained_bytes(&child);
+        assert_eq!(
+            budget.accounted_bytes(),
+            base_bytes + root_exclusive + child_exclusive,
+            "the child pays only for what it holds alone"
+        );
+
+        // The root drops first: its exclusive bytes leave the budget at once, and
+        // exactly the container the child still holds stays charged.
+        drop(root);
+        let rows: usize = child
+            .procedures()
+            .iter()
+            .map(|procedure| procedure.values().len() + procedure.points().len())
+            .sum();
+        assert!(rows > 0, "the child still reaches every base body");
+        assert_eq!(budget.accounted_bytes(), base_bytes + child_exclusive);
+        drop(child);
+        assert_eq!(budget.accounted_bytes(), 0);
+
+        // The child drops first: the root still holds the container.
+        let root = stored_root(&publication, &budget);
+        let (child, _) = shared_child(&publication, &root, &budget);
+        drop(child);
+        assert_eq!(budget.accounted_bytes(), base_bytes + root_exclusive);
+        drop(root);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    /// The first procedure's body as parts: an executable body that replaces it.
+    fn projection_parts(
+        publication: &CandidatePublication,
+    ) -> brokk_bifrost_analysis::analyzer::semantic::ProcedureSemanticsParts {
+        publication
+            .store
+            .read_semantic_ir(publication.blob_id, &publication.scope)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the fixture has procedures")
+    }
+
+    fn executable_projection(
+        base: &Arc<SemanticArtifact>,
+        parts: brokk_bifrost_analysis::analyzer::semantic::ProcedureSemanticsParts,
+    ) -> SemanticArtifact {
+        SemanticArtifact::try_executable_projection(
+            Arc::clone(base),
+            parts,
+            &mut SemanticBudget::default(),
+            &CancellationToken::default(),
+        )
+        .expect("a body that replaces the first procedure validates")
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16289: every lease registration of a reused artifact walked all of its guarded alternates again"
+    )]
+    fn guarded_alternates_are_weighed_once_per_artifact() {
+        use brokk_bifrost_analysis::analyzer::semantic::service::{
+            artifact_exclusive_retained_bytes, guarded_alternate_walks_on_this_thread,
+        };
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        let (child, guarded) = shared_child(&publication, &root, &budget);
+        assert!(!guarded.is_empty(), "the child holds alternates to weigh");
+
+        // Building the child already weighed it for its charge.
+        let walks = guarded_alternate_walks_on_this_thread();
+        let weight = artifact_exclusive_retained_bytes(&child);
+        // Registering the same artifact in leases repeatedly weighs it again.
+        let (first, _) = observed_lease_bytes(usize::MAX, &[&root, &child]);
+        let (second, _) = observed_lease_bytes(usize::MAX, &[&root, &child]);
+        assert_eq!(first, second);
+        assert_eq!(artifact_exclusive_retained_bytes(&child), weight);
+        assert_eq!(
+            guarded_alternate_walks_on_this_thread(),
+            walks,
+            "a second weighing must reuse the memoized alternates"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16289: each ownership projection walked every row of the original body it shares"
+    )]
+    fn ownership_projections_weigh_a_shared_body_once() {
+        use brokk_bifrost_analysis::analyzer::semantic::service::{
+            body_weight_walks_on_this_thread, frozen_procedure_row_bytes,
+            semantic_artifact_retained_bytes,
+        };
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        // The base charge walks every body once and stores each body's
+        // standalone weight in its own rows memo, so the value a projection
+        // deducts needs no second walk.
+        let walks = body_weight_walks_on_this_thread();
+        let weight = frozen_procedure_row_bytes(root.procedures().first().unwrap());
+        assert_eq!(
+            body_weight_walks_on_this_thread(),
+            walks,
+            "the base charge must have filled the body's rows memo"
+        );
+
+        // A projection's own alternate body is new, so its indexes are walked
+        // once; the shared original body is not walked again.
+        let first = Arc::new(executable_projection(&root, projection_parts(&publication)));
+        let first_bytes = semantic_artifact_retained_bytes(&first);
+        let first_walks = body_weight_walks_on_this_thread() - walks;
+        assert_eq!(
+            first_walks, 1,
+            "only the projection's own alternate may be walked"
+        );
+        // Registering the same projection again, in leases or by weight, never
+        // rescans either body.
+        let (lease, _) = observed_lease_bytes(usize::MAX, &[&root, &first]);
+        let (again, _) = observed_lease_bytes(usize::MAX, &[&root, &first]);
+        assert_eq!(lease, again);
+        assert_eq!(semantic_artifact_retained_bytes(&first), first_bytes);
+        assert_eq!(body_weight_walks_on_this_thread() - walks, first_walks);
+
+        // A second projection over the same shared body costs the same: only
+        // its own alternate.
+        let second = executable_projection(&root, projection_parts(&publication));
+        assert_eq!(semantic_artifact_retained_bytes(&second), first_bytes);
+        assert_eq!(
+            body_weight_walks_on_this_thread() - walks,
+            2 * first_walks,
+            "a second projection must not rescan the shared body"
+        );
+        assert_eq!(
+            frozen_procedure_row_bytes(root.procedures().first().unwrap()),
+            weight
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16289: an ownership projection cloned the artifact key but charged only its inline bytes"
+    )]
+    fn ownership_projections_charge_their_own_key_strings() {
+        use brokk_bifrost_analysis::analyzer::semantic::procedure_parts_retained_bytes;
+        use brokk_bifrost_analysis::analyzer::semantic::service::{
+            frozen_procedure_row_bytes, semantic_artifact_retained_bytes,
+        };
+        // The same source under a short and a long path. A projection's weight
+        // moves with the path through the alternate's parts, the shared
+        // original's rows and the key clone it owns; the first two are
+        // weighed by their own public functions, so the key must account for
+        // the rest of the difference.
+        let weigh = |relative: &str| {
+            let file = ProjectFile::new(
+                std::env::temp_dir().join("bifrost-16289-projection-key"),
+                std::path::PathBuf::from(relative),
+            );
+            let publication = candidate_publication_for_file(CANDIDATE_SOURCE, file);
+            let budget =
+                brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+            let root = stored_root(&publication, &budget);
+            let parts = projection_parts(&publication);
+            let rows_bytes = frozen_procedure_row_bytes(root.procedure(parts.id).unwrap());
+            // Weigh the exact parts each projection receives.
+            let (for_first, for_second) = (parts.clone(), parts.clone());
+            let parts_bytes = procedure_parts_retained_bytes(&for_first) as u64;
+            let first = executable_projection(&root, for_first);
+            let second = executable_projection(&root, for_second);
+            assert_eq!(first.key().path().as_str(), relative);
+            // Each projection owns its key clone, so each is charged for it.
+            let weight = semantic_artifact_retained_bytes(&first);
+            assert_eq!(weight, semantic_artifact_retained_bytes(&second));
+            (weight, parts_bytes + rows_bytes)
+        };
+        let short = "lib.rs";
+        let long = format!("{}/lib.rs", "d".repeat(300));
+        let heap = brokk_bifrost_core::allocation_size::conservative_heap_bytes;
+        let key_difference = (heap(long.len()) - heap(short.len())) as u64;
+        assert!(key_difference > 0);
+        let ((short_weight, short_rows), (long_weight, long_rows)) = (weigh(short), weigh(&long));
+        assert_eq!(
+            long_weight - short_weight,
+            (long_rows - short_rows) + key_difference,
+            "short {short_weight} long {long_weight}: the key's path is charged once more"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16289: the call-gap index reservation rounded its five separate slices as one allocation"
+    )]
+    fn call_gap_reservation_covers_the_built_index_slice_by_slice() {
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        let mut built = 0;
+        for procedure in root.procedures() {
+            let Some(call) = procedure.call_sites().first() else {
+                continue;
+            };
+            let _ = procedure.call_gap_candidates(call);
+            let actual = procedure
+                .call_gap_index_built_bytes()
+                .expect("the first query builds the index");
+            assert!(
+                procedure.call_gap_index_reserved_bytes() >= actual,
+                "reserved {} built {actual}",
+                procedure.call_gap_index_reserved_bytes()
+            );
+            built += 1;
+        }
+        assert!(built > 0, "the fixture has procedures with calls");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16289: parts were weighed by length although their vectors retain spare capacity"
+    )]
+    fn parts_weigh_the_capacity_their_vectors_retain() {
+        use brokk_bifrost_analysis::analyzer::semantic::procedure_parts_retained_bytes;
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let mut parts = projection_parts(&publication);
+        parts.values.shrink_to_fit();
+        let tight = procedure_parts_retained_bytes(&parts);
+        parts.values.reserve_exact(1_000);
+        let spare = parts.values.capacity() - parts.values.len();
+        assert!(spare >= 1_000);
+        let loose = procedure_parts_retained_bytes(&parts);
+        assert!(
+            loose - tight
+                >= spare * std::mem::size_of::<crate::analyzer::semantic::SemanticValue>(),
+            "tight {tight} loose {loose} spare rows {spare}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15993: an ownership projection charged the shared original body again"
+    )]
+    fn ownership_projection_leaves_its_shared_original_body_to_the_base_charge() {
+        use brokk_bifrost_analysis::analyzer::semantic::service::{
+            frozen_procedure_row_bytes, semantic_artifact_retained_bytes,
+        };
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        let parts = projection_parts(&publication);
+        let original = root.procedure(parts.id).unwrap();
+        // What the original body weighs, which the container's charge holds.
+        let original_bytes = frozen_procedure_row_bytes(original)
+            + original.call_indexes_retained_bytes()
+            + original.cleanup_chains().index_retained_bytes() as u64
+            + original.callable_selection_dominance_reserved_bytes()
+            + original.call_gap_index_reserved_bytes()
+            + original.used_values_index_reserved_bytes()
+            + original.value_identity_index_retained_bytes();
+        assert!(original_bytes > 0);
+
+        // The projection shares the original's body allocation, and its native
+        // artifact's container charges that body.
+        let mut projection = executable_projection(&root, parts.clone());
+        assert!(
+            projection
+                .procedure(parts.id)
+                .unwrap()
+                .shares_body_with(original)
+        );
+        let before = budget.accounted_bytes();
+        let estimate = semantic_artifact_retained_bytes(&projection);
+        projection.charge_guarded_arena(&budget);
+        let charged = budget.accounted_bytes() - before;
+        assert_eq!(charged, estimate - original_bytes);
+        assert!(charged > 0, "the alternate body is still charged");
+
+        // The projection holds its native artifact, and through it the container
+        // that charges the original body: the body stays charged exactly as long
+        // as the projection lives, and everything is released with it.
+        let native_total = before;
+        let projection = Arc::new(projection);
+        drop(root);
+        assert_eq!(budget.accounted_bytes(), native_total + charged);
+        drop(projection);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15993: an ownership projection charged the shared original body again"
+    )]
+    fn ownership_projection_still_charges_a_body_no_container_charge_covers() {
+        use brokk_bifrost_analysis::analyzer::semantic::service::semantic_artifact_retained_bytes;
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+
+        // A native artifact no charge covers: its container holds no charge.
+        let uncharged = Arc::clone(&publication.artifact);
+        assert_eq!(uncharged.base_charged_bytes(), 0);
+        let mut projection = executable_projection(&uncharged, projection_parts(&publication));
+        let estimate = semantic_artifact_retained_bytes(&projection);
+        projection.charge_guarded_arena(&budget);
+        assert_eq!(budget.accounted_bytes(), estimate);
+        drop(projection);
+        assert_eq!(budget.accounted_bytes(), 0);
+
+        // A container charged to another budget does not pay for this one's projection.
+        let other = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &other);
+        let mut projection = executable_projection(&root, projection_parts(&publication));
+        let estimate = semantic_artifact_retained_bytes(&projection);
+        projection.charge_guarded_arena(&budget);
+        assert_eq!(budget.accounted_bytes(), estimate);
+    }
+
+    #[test]
+    fn lease_storage_recomputes_which_shared_base_is_still_reached() {
+        use brokk_bifrost_analysis::analyzer::semantic::leases::{
+            LEASE_STORAGE_BASE_BYTES, SemanticArtifactCollector, retained_artifact_bytes,
+        };
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        let (child, _) = shared_child(&publication, &root, &budget);
+        let root_file = lease_file();
+        let child_file = ProjectFile::new(root_file.root().to_path_buf(), "other.rs");
+
+        let collector = SemanticArtifactCollector::new();
+        collector.observe_complete(&root_file, &root);
+        collector.observe_complete(&child_file, &child);
+        let child_alone =
+            LEASE_STORAGE_BASE_BYTES + retained_artifact_bytes(&child_file, &child).unwrap();
+        assert!(
+            collector.unbounded_retained_bytes()
+                < child_alone
+                    + LEASE_STORAGE_BASE_BYTES
+                    + retained_artifact_bytes(&root_file, &root).unwrap(),
+            "the shared base is charged once"
+        );
+
+        // The root goes first: the base stays charged while the child holds it.
+        assert_eq!(collector.take_complete(&root_file).len(), 1);
+        assert_eq!(collector.unbounded_retained_bytes(), child_alone);
+        assert_eq!(collector.take_complete(&child_file).len(), 1);
+        assert_eq!(collector.unbounded_retained_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15993: an unbounded collector skipped a root observed again after its candidate arena attached, underreporting and not draining the arena"
+    )]
+    fn unbounded_collector_picks_up_an_arena_attached_after_the_root_was_observed() {
+        use brokk_bifrost_analysis::analyzer::semantic::leases::SemanticArtifactCollector;
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        let (child, _) = shared_child(&publication, &root, &budget);
+        let file = lease_file();
+
+        // The root is observed before it has an arena, then observed again.
+        let collector = SemanticArtifactCollector::new();
+        collector.observe_complete(&file, &root);
+        let without_arena = collector.unbounded_retained_bytes();
+        let arena = root.canonical_candidate_arena(child);
+        collector.observe_complete(&file, &root);
+
+        // A collector that first sees the root after the attachment charges the
+        // root and its arena; the re-observing one must charge the same.
+        let fresh = SemanticArtifactCollector::new();
+        fresh.observe_complete(&file, &root);
+        assert!(fresh.unbounded_retained_bytes() > without_arena);
+        assert_eq!(
+            collector.unbounded_retained_bytes(),
+            fresh.unbounded_retained_bytes()
+        );
+        let drained = collector.take_all_complete();
+        assert_eq!(drained.len(), 2, "the root and its arena are both drained");
+        assert!(
+            drained
+                .iter()
+                .any(|lease| Arc::ptr_eq(lease.artifact(), &arena))
+        );
+        assert_eq!(collector.unbounded_retained_bytes(), 0);
+
+        // Observing the same root again with nothing new changes nothing.
+        let steady = SemanticArtifactCollector::new();
+        steady.observe_complete(&file, &root);
+        let bytes = steady.unbounded_retained_bytes();
+        steady.observe_complete(&file, &root);
+        assert_eq!(steady.unbounded_retained_bytes(), bytes);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15993: a shared-base child committed its row admission after cancellation, leaving rows charged to an ending request"
+    )]
+    fn shared_child_does_not_commit_rows_after_cancellation() {
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        let (_, guarded) = shared_child(&publication, &root, &budget);
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        // With no alternates, validation never runs and never sees the token.
+        for alternates in [0, guarded.len()] {
+            let mut request = SemanticBudget::default();
+            let before = request.used();
+            let outcome = SemanticArtifact::try_new_over_shared_base(
+                &root,
+                guarded.iter().take(alternates).map(|decoded| {
+                    (
+                        decoded.parts.clone(),
+                        decoded.candidates.clone().into_boxed_slice(),
+                    )
+                }),
+                &mut request,
+                &cancelled,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    Err(brokk_bifrost_analysis::analyzer::semantic::SemanticArtifactBuildError::Cancelled)
+                ),
+                "alternates {alternates}: {:?}",
+                outcome.as_ref().map(|_| ())
+            );
+            assert_eq!(request.used(), before, "alternates {alternates}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15993: the census classified a shared base by the visiting artifact's charge, reporting a conflicting observation after a refused child charge"
+    )]
+    fn census_classifies_a_shared_base_by_its_own_pin() {
+        use brokk_bifrost_core::retention_budget::SelfCharged;
+        use brokk_bifrost_core::retention_census::{
+            AllocationAccounting, RetentionCensus, UnknownKind,
+        };
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        assert!(root.base_charged_bytes() > 0, "the root pinned the base");
+        // A child whose own charge was refused: it shares the pinned base. An
+        // artifact is charged once (#16225), so the refusal is its only charge.
+        let tiny = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024);
+        let (child, _) = shared_child(&publication, &root, &tiny);
+        assert!(!child.allocation_charge().is_charged());
+
+        let mut census = RetentionCensus::new();
+        root.retention_census_for_test(&mut census, "test.family");
+        child.retention_census_for_test(&mut census, "test.family");
+        let report = census.finish();
+        assert!(
+            report.allocation_groups.iter().all(|group| group
+                .unknown_reasons
+                .iter()
+                .all(|reason| reason.kind != UnknownKind::ConflictingObservation)),
+            "{:?}",
+            report.allocation_groups
+        );
+        // The base is charged by its own pin; the uncharged child is outside the budget.
+        assert!(
+            report
+                .allocation_groups
+                .iter()
+                .any(|group| group.kind == Some("semantic-artifact-base")
+                    && group.accounting == Some(AllocationAccounting::AlreadyBudgeted))
+        );
+        assert!(
+            report
+                .allocation_groups
+                .iter()
+                .any(|group| group.kind == Some("semantic-artifact")
+                    && group.accounting == Some(AllocationAccounting::OutsideBudget))
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15993: the census reported a base as outside the budget when a charged standalone child's charge paid for it"
+    )]
+    fn census_classifies_a_base_charged_through_a_standalone_child() {
+        use brokk_bifrost_core::retention_census::{
+            AllocationAccounting, RetentionCensus, UnknownKind,
+        };
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        // The root's own charge was refused, so its base has no pin.
+        let tiny = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024);
+        let root = stored_root(&publication, &tiny);
+        assert_eq!(root.base_charged_bytes(), 0);
+        // The child is charged standalone, its charge including the base, and
+        // the root retains it as its arena.
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let (child, _) = shared_child(&publication, &root, &budget);
+        let child = root.canonical_candidate_arena(child);
+        assert_eq!(
+            budget.accounted_bytes(),
+            child.exclusive_retained_bytes() + child.base_retained_bytes()
+        );
+
+        let mut census = RetentionCensus::new();
+        root.retention_census_for_test(&mut census, "test.family");
+        let report = census.finish();
+        assert!(
+            report.allocation_groups.iter().all(|group| group
+                .unknown_reasons
+                .iter()
+                .all(|reason| reason.kind != UnknownKind::ConflictingObservation)),
+            "{:?}",
+            report.allocation_groups
+        );
+        let base_groups: Vec<_> = report
+            .allocation_groups
+            .iter()
+            .filter(|group| group.kind == Some("semantic-artifact-base"))
+            .collect();
+        assert_eq!(base_groups.len(), 1, "one base, counted once");
+        assert_eq!(
+            base_groups[0].accounting,
+            Some(AllocationAccounting::AlreadyBudgeted),
+            "the child's standalone charge pays for the base"
+        );
+    }
+
+    #[test]
+    fn guarded_rows_are_never_paired_with_a_base_of_another_publication() {
+        use brokk_bifrost_analysis::analyzer::store::semantic_ir::{
+            GuardedBaseRead, SemanticIrHeadObservation,
+        };
+        let digest_of = |publication: &CandidatePublication| {
+            let SemanticIrHeadObservation::Present { row_digest, .. } = publication
+                .store
+                .semantic_ir_head_observation(&publication.key)
+                .unwrap()
+            else {
+                panic!("the publication has a complete head");
+            };
+            row_digest
+        };
+        let older = candidate_publication(CANDIDATE_SOURCE);
+        let newer = candidate_publication(&format!(
+            "{CANDIDATE_SOURCE}\nfn appended() -> u32 {{ 1 }}\n"
+        ));
+        assert_ne!(digest_of(&older), digest_of(&newer));
+
+        // A resident base of the older publication is offered to the newer head.
+        let (_, rows) = newer
+            .store
+            .semantic_ir_candidate_macro_alternate(
+                &newer.key,
+                &newer.scope,
+                Some(digest_of(&older)),
+            )
+            .unwrap();
+        let Some(GuardedBaseRead::Fresh((base, guarded))) = rows else {
+            panic!("a base of another publication must be decoded afresh");
+        };
+        assert_eq!(base.len(), newer.artifact.procedures().len());
+        assert_ne!(base.len(), older.artifact.procedures().len());
+        assert!(!guarded.is_empty());
+        let (_, rows) = newer
+            .store
+            .semantic_ir_candidate_macro_alternate(&newer.key, &newer.scope, None)
+            .unwrap();
+        assert!(matches!(rows, Some(GuardedBaseRead::Fresh(_))));
+
+        // The newer head's own digest reuses the resident base.
+        let (_, rows) = newer
+            .store
+            .semantic_ir_candidate_macro_alternate(
+                &newer.key,
+                &newer.scope,
+                Some(digest_of(&newer)),
+            )
+            .unwrap();
+        assert!(matches!(rows, Some(GuardedBaseRead::Reused(_))));
+    }
+
+    #[test]
+    fn analyzer_guarded_child_shares_the_base_of_its_stored_root() {
+        use brokk_bifrost_analysis::analyzer::semantic::leases::{
+            LEASE_STORAGE_BASE_BYTES, retained_artifact_bytes,
+        };
+        let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"shared-base\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                ),
+                ("src/lib.rs", CANDIDATE_SOURCE),
+            ],
+        );
+        ensure_rust_semantic_ir(&fixture.analyzer);
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let root = fixture
+            .analyzer
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("materialize the candidate fixture")
+            .available_value()
+            .cloned()
+            .expect("Rust artifact");
+        assert!(
+            root.base_publication().is_some(),
+            "a root served from stored rows is bound to the publication it was decoded under"
+        );
+        let emit = root
+            .procedures()
+            .iter()
+            .find(|procedure| procedure.locator().declaration().last_segment_name() == Some("emit"))
+            .expect("emit procedure");
+        let handle = root.procedure_handle(emit.id()).expect("emit handle");
+        let selected = fixture
+            .analyzer
+            .selected_procedure_handle(
+                &handle,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("candidate selection");
+        assert!(selected.is_complete(), "selection: {selected:?}");
+        let mut arenas = Vec::new();
+        root.for_each_retained_candidate_arena(|arena| arenas.push(Arc::clone(arena)));
+        assert_eq!(arenas.len(), 1, "the guarded child is retained by its root");
+        let child = &arenas[0];
+        assert!(
+            child.shares_base_with(&root),
+            "the child reuses the resident base"
+        );
+        assert!(
+            child
+                .procedure(emit.id())
+                .unwrap()
+                .candidate_macro_alternate()
+                .is_some()
+        );
+
+        // Observing the root alone already charges its retained child, with the
+        // base once: no more than the two standalone weights, and less.
+        let (once, overflow) = observed_lease_bytes(usize::MAX, &[&root]);
+        assert_eq!(overflow, None);
+        assert_eq!(observed_lease_bytes(usize::MAX, &[&root, child]).0, once);
+        let lease_file = lease_file();
+        assert!(
+            once < LEASE_STORAGE_BASE_BYTES
+                + retained_artifact_bytes(&lease_file, &root).unwrap()
+                + retained_artifact_bytes(&lease_file, child).unwrap()
+        );
+    }
+
+    /// The accounts one scenario run observed before the arena step, returned
+    /// when a run cannot assert so the caller can size the next capacity from
+    /// them and, at the retry bound, see every account.
+    #[derive(Debug)]
+    #[expect(
+        dead_code,
+        reason = "the window accounts are read through Debug in the retry-bound panic message"
+    )]
+    struct ArenaAccounts {
+        /// Accounted bytes before the fixture's root materialized.
+        unloaded: u64,
+        /// Accounted bytes once the root was published.
+        published: u64,
+        /// The process-wide required account at the publication check.
+        process: u64,
+        /// The published root artifact's exclusive retained bytes.
+        root: u64,
+        /// The measured one-arena weight the window is sized from.
+        arena: u64,
+        /// The free room under the capacity at the window check.
+        free: u64,
+        /// The 1.25-1.75 arena window bounds on that free room.
+        window_min: u64,
+        window_max: u64,
+    }
+
+    enum ArenaScenario {
+        /// The step ran and every assertion passed; carries the published
+        /// account and the measured one-arena weight.
+        Done { published: u64, one_arena: u64 },
+        /// A precondition failed before the assertions could run; carries the
+        /// accounts observed before the step so the caller can size the next
+        /// capacity from fresh observations.
+        Retry(ArenaAccounts),
+    }
+
+    /// Select two procedures of one file, each with a macro alternate, and check
+    /// that the file's candidate arena is built once, retained, charged once and
+    /// released. On success returns the budget level after the file's root was
+    /// published and the arena's own weight.
+    ///
+    /// With `window_arena` set, the budget must have room for one arena of that
+    /// weight but not two once the root is published. Every admission also counts
+    /// the process-wide required memory that other tests in the process grow, so
+    /// when that moved the room out of the window the scenario stops and returns
+    /// the accounts it observed before the step; the caller sizes the capacity
+    /// again from them.
+    fn candidate_arena_scenario(
+        retention_bytes: Option<u64>,
+        window_arena: Option<u64>,
+    ) -> ArenaScenario {
+        use brokk_bifrost_analysis::analyzer::semantic::service::artifact_exclusive_retained_bytes;
+        let source = r#"
+fn first(mut target: u32, value: u32) {
+    log::info!("first={value}", { target = value; value });
+}
+fn second(mut target: u32, value: u32) {
+    log::info!("second={value}", { target = value; value });
+}
+"#;
+        let mut config = brokk_bifrost_analysis::test_support::no_host_jdk_config();
+        config.retention_budget_bytes = retention_bytes.or(config.retention_budget_bytes);
+        let fixture =
+            brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language_with_config(
+                Language::Rust,
+                &[
+                    (
+                        "Cargo.toml",
+                        "[package]\nname=\"arena-charge\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                    ),
+                    ("src/lib.rs", source),
+                ],
+                config,
+            );
+        ensure_rust_semantic_ir(&fixture.analyzer);
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let retention = fixture.analyzer.retention_budget().clone();
+        let unloaded = retention.accounted_bytes();
+        let root = fixture
+            .analyzer
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("materialize the fixture")
+            .available_value()
+            .cloned()
+            .expect("Rust artifact");
+        let select = |name: &str, budget: &mut SemanticBudget| {
+            let procedure = root
+                .procedures()
+                .iter()
+                .find(|procedure| {
+                    procedure.locator().declaration().last_segment_name() == Some(name)
+                })
+                .unwrap_or_else(|| panic!("{name} procedure"));
+            assert!(procedure.candidate_macro_alternate().is_none());
+            let handle = root.procedure_handle(procedure.id()).expect("handle");
+            let selected = fixture
+                .analyzer
+                .selected_procedure_handle(
+                    &handle,
+                    &mut SemanticRequest::new(budget, &cancellation),
+                )
+                .expect("candidate selection");
+            assert!(selected.is_complete(), "selection: {selected:?}");
+        };
+        let retained = || {
+            let mut arenas = Vec::new();
+            root.for_each_retained_candidate_arena(|arena| arenas.push(Arc::clone(arena)));
+            arenas
+        };
+
+        let published = retention.accounted_bytes();
+        let process = brokk_bifrost_core::retention_budget::ProcessRequiredMemory::global();
+        // Read before the arena step, so a retry's capacity never depends on
+        // what the step under test did.
+        let process_at_publication = process.bytes();
+        let accounts = |free: u64, arena: u64| ArenaAccounts {
+            unloaded,
+            published,
+            process: process_at_publication,
+            root: artifact_exclusive_retained_bytes(&root),
+            arena,
+            free,
+            window_min: arena + arena / 4,
+            window_max: arena + arena * 3 / 4,
+        };
+        // The room the arena may lose to concurrent growth of the process-wide
+        // account before it no longer fits, and that account's size at the check.
+        let mut spare = u64::MAX;
+        let required_at_check = process.bytes();
+        if let Some(arena) = window_arena {
+            let free = retention
+                .capacity_bytes()
+                .saturating_sub(retention.occupied_bytes());
+            if free < arena + arena / 4 || free >= arena + arena * 3 / 4 {
+                return ArenaScenario::Retry(accounts(free, arena));
+            }
+            spare = free - arena;
+        }
+        select("first", &mut budget);
+        let mut arenas = retained();
+        if arenas.is_empty() && process.bytes().saturating_sub(required_at_check) > spare {
+            // Another test grew the monotonic process-wide account past the
+            // room the arena had, so refusing it is correct. Set the capacity
+            // again. Without that growth the refusal is a failure below.
+            let arena = window_arena.expect("a refusal retry only happens in a window run");
+            let free = retention
+                .capacity_bytes()
+                .saturating_sub(retention.occupied_bytes());
+            return ArenaScenario::Retry(accounts(free, arena));
+        }
+        assert_eq!(arenas.len(), 1, "an arena that fits the budget is retained");
+        let arena = arenas.pop().unwrap();
+        let one_arena = artifact_exclusive_retained_bytes(&arena);
+        assert!(one_arena > 0);
+        let while_retained = retention.accounted_bytes();
+        assert!(
+            while_retained - published >= one_arena,
+            "the retained arena is charged"
+        );
+
+        // The second procedure of the file reuses the arena: one fill.
+        select("second", &mut budget);
+        let again = retained();
+        assert_eq!(again.len(), 1);
+        assert!(Arc::ptr_eq(&arena, &again[0]), "the arena was filled again");
+        assert_eq!(retention.accounted_bytes(), while_retained);
+
+        // The slot on the root holds the arena's only strong reference. Drop every
+        // handle, then ask the budget for all of its room so that it evicts the
+        // cached root. The arena then dies and returns its charge: nothing the
+        // load charged is left (eviction also takes the file's other state).
+        let dead = Arc::downgrade(&arena);
+        drop(again);
+        drop(arena);
+        drop(root);
+        drop(budget);
+        let pressure = brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+            &retention,
+            usize::try_from(retention.capacity_bytes()).unwrap(),
+        );
+        assert!(dead.upgrade().is_none(), "the arena outlived its root");
+        drop(pressure);
+        assert!(
+            retention.accounted_bytes() <= unloaded,
+            "the dead arena's charge was not released"
+        );
+        ArenaScenario::Done {
+            published,
+            one_arena,
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16225: the candidate arena was charged twice to the retention budget, so it was never retained and was refilled for every procedure"
+    )]
+    fn candidate_arena_is_charged_once_and_retained_across_procedures() {
+        // The capacity is sized per fixture because the unrelated cache entries
+        // a constrained publication keeps or evicts vary with the capacity.
+        let ArenaScenario::Done {
+            published,
+            one_arena,
+        } = candidate_arena_scenario(None, None)
+        else {
+            panic!("the unconstrained measurement run has no window to fail")
+        };
+        // Room for the published root and one arena, but not for a second charge
+        // of the same arena while the first is held: everything already occupied,
+        // including the process-wide required account, plus 1.5 arenas. Other
+        // tests in this process can move that account between runs, and a
+        // constrained publication retains different unrelated entries, so each
+        // retry derives the capacity again from the published and process
+        // accounts its own run observed before the arena step.
+        let process = brokk_bifrost_core::retention_budget::ProcessRequiredMemory::global();
+        let mut capacity = published + process.bytes() + one_arena * 3 / 2;
+        let mut last = None;
+        for _ in 0..8 {
+            match candidate_arena_scenario(Some(capacity), Some(one_arena)) {
+                ArenaScenario::Done { .. } => return,
+                ArenaScenario::Retry(accounts) => {
+                    capacity = accounts.published + accounts.process + one_arena * 3 / 2;
+                    last = Some(accounts);
+                }
+            }
+        }
+        panic!(
+            "the budget room never settled into the one-arena window: {:?}",
+            last.expect("every retry left its accounts")
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15820: an alternate's separate body allocation was not charged"
+    )]
+    fn every_guarded_alternate_charges_its_own_body_allocation() {
+        use brokk_bifrost_analysis::analyzer::semantic::service::artifact_exclusive_retained_bytes;
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        let (child, guarded) = shared_child(&publication, &root, &budget);
+        let body = std::mem::size_of::<crate::analyzer::semantic::ProcedureBody>()
+            + 2 * std::mem::size_of::<usize>();
+        assert!(!guarded.is_empty());
+        // The child holds the alternates' rows in their own allocations, on top of
+        // the wrappers: its exclusive weight reaches at least their fixed bodies.
+        // ...and the child's own slice of per-alternate wrappers.
+        let wrapper = std::mem::size_of::<crate::analyzer::semantic::ProcedureSemantics>();
+        assert_eq!(
+            child.guarded_slice_retained_bytes(),
+            (guarded.len() * wrapper) as u64
+        );
+        assert!(
+            artifact_exclusive_retained_bytes(&child) >= (guarded.len() * (body + wrapper)) as u64,
+            "exclusive {} guarded {} body {body}",
+            artifact_exclusive_retained_bytes(&child),
+            guarded.len()
+        );
+        for procedure in child.procedures() {
+            assert_eq!(
+                procedure.guarded_alternate_wrapper_bytes() >= body as u64,
+                procedure.guarded_alternate().is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn shared_child_checks_the_row_limit_before_validating_or_freezing() {
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        let (_, guarded) = shared_child(&publication, &root, &budget);
+        // A cancelled token would stop validation; the limit is checked first.
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let mut refused = SemanticBudget::uniform(1).unwrap();
+        let before = refused.used();
+        let error = SemanticArtifact::try_new_over_shared_base(
+            &root,
+            guarded.iter().map(|decoded| {
+                (
+                    decoded.parts.clone(),
+                    decoded.candidates.clone().into_boxed_slice(),
+                )
+            }),
+            &mut refused,
+            &cancelled,
+        )
+        .expect_err("a request without row budget is refused");
+        assert!(error.budget_exceeded().is_some(), "{error:?}");
+        assert_eq!(refused.used(), before);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15820: one guarded child got a different census weight depending on which artifact the census saw first"
+    )]
+    fn census_weight_of_an_artifact_does_not_depend_on_traversal_order() {
+        use brokk_bifrost_analysis::analyzer::semantic::service::ArtifactRetentionCensus;
+        let publication = candidate_publication(CANDIDATE_SOURCE);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+        let root = stored_root(&publication, &budget);
+        let (child, _) = shared_child(&publication, &root, &budget);
+        let records = |artifacts: &[&Arc<SemanticArtifact>]| {
+            let mut census = ArtifactRetentionCensus::default();
+            for artifact in artifacts {
+                census.artifact(artifact);
+            }
+            let mut records: Vec<(usize, u64)> = census.artifact_allocation_records().collect();
+            records.extend(
+                census
+                    .shared_allocation_records()
+                    .map(|(identity, bytes)| (identity, bytes as u64)),
+            );
+            records.sort_unstable();
+            records
+        };
+        // Overlapping selected-entry views: the child alone, the root and the
+        // child in either order. One live lease per allocation address.
+        let views = [
+            records(&[&child]),
+            records(&[&root, &child]),
+            records(&[&child, &root]),
+            records(&[&root]),
+        ];
+        let mut live = Vec::new();
+        let mut weights = std::collections::HashMap::new();
+        for view in &views {
+            for &(identity, bytes) in view {
+                let known = *weights.entry(identity).or_insert(bytes);
+                assert_eq!(
+                    known, bytes,
+                    "address {identity:#x} weighs differently across views"
+                );
+                live.push(
+                    budget
+                        .shared_backing_for(identity, bytes)
+                        .expect("a second view of the same allocation is admitted"),
+                );
+            }
+        }
+        // The base container is an artifact-budget allocation: it travels with
+        // the artifact records, once, under its own address, and never with the
+        // shared (plan-budget) records.
+        let base = Arc::as_ptr(root.base_allocation().unwrap()) as usize;
+        for artifacts in [&[&child][..], &[&root, &child], &[&child, &root]] {
+            let mut census = ArtifactRetentionCensus::default();
+            for artifact in artifacts {
+                census.artifact(artifact);
+            }
+            assert_eq!(
+                census
+                    .artifact_allocation_records()
+                    .filter(|(identity, _)| *identity == base)
+                    .count(),
+                1,
+                "the base is one artifact record"
+            );
+            assert!(
+                census
+                    .shared_allocation_records()
+                    .all(|(identity, _)| identity != base),
+                "the base never reaches the plan budget"
+            );
+        }
+        // Whatever the order, the union is the same: base once.
+        let total = |view: &Vec<(usize, u64)>| view.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        assert_eq!(total(&views[1]), total(&views[2]));
+        drop(live);
     }
 }

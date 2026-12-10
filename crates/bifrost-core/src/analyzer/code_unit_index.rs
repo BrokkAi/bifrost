@@ -22,8 +22,9 @@ use crate::analyzer::query_batch::LimitedQueryRows;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// Return the candidate with the narrowest range enclosing the requested line
-/// span. When a candidate has multiple enclosing ranges, its first one is used.
+/// Return the unique candidate with the narrowest range enclosing the requested
+/// line span, or None if no candidate qualifies or the narrowest span is tied.
+/// When a candidate has multiple enclosing ranges, its first one is used.
 pub fn narrowest_enclosing_by_lines<T, R>(
     candidates: impl IntoIterator<Item = (T, R)>,
     start_line: usize,
@@ -32,16 +33,23 @@ pub fn narrowest_enclosing_by_lines<T, R>(
 where
     R: IntoIterator<Item = Range>,
 {
-    candidates
-        .into_iter()
-        .filter_map(|(candidate, ranges)| {
-            let range = ranges
-                .into_iter()
-                .find(|range| range.start_line <= start_line && range.end_line >= end_line)?;
-            Some((range.end_line - range.start_line, candidate))
-        })
-        .min_by_key(|(span, _)| *span)
-        .map(|(_, candidate)| candidate)
+    let mut best: Option<(usize, Option<T>)> = None;
+    for (candidate, ranges) in candidates {
+        let Some(range) = ranges
+            .into_iter()
+            .find(|range| range.start_line <= start_line && range.end_line >= end_line)
+        else {
+            continue;
+        };
+        let span = range.end_line - range.start_line;
+        match &mut best {
+            None => best = Some((span, Some(candidate))),
+            Some((smallest, _)) if span < *smallest => best = Some((span, Some(candidate))),
+            Some((smallest, unique)) if span == *smallest => *unique = None,
+            _ => {}
+        }
+    }
+    best.and_then(|(_, candidate)| candidate)
 }
 
 /// Return the candidate with the narrowest range enclosing the requested byte
@@ -145,6 +153,26 @@ pub trait CodeUnitIndex: Send + Sync {
             .filter(|file| crate::analyzer::common::language_for_file(file) == language)
             .collect();
         files.sort();
+        files
+    }
+
+    /// The analyzed files of `languages`, in path order.
+    ///
+    /// An empty set is the whole workspace. The default asks each language's
+    /// own listing, which for a persisted multi-language analyzer costs one
+    /// fenced store read per language. A multi-language analyzer overrides
+    /// this to answer the whole set from one batched listing read, so a warm
+    /// multi-language query keeps one transaction (#16598 review).
+    fn analyzed_files_for_languages(&self, languages: &[Language]) -> Vec<ProjectFile> {
+        if languages.is_empty() {
+            return self.analyzed_files();
+        }
+        let mut files: Vec<ProjectFile> = languages
+            .iter()
+            .flat_map(|language| self.analyzed_files_for_language(*language))
+            .collect();
+        files.sort();
+        files.dedup();
         files
     }
 
@@ -401,6 +429,20 @@ pub trait CodeUnitIndex: Send + Sync {
         BTreeSet::new()
     }
 
+    /// Identifier candidates restricted to the source language, using the
+    /// same `language_for_file` identity as declaration-side procedure keys.
+    /// Composite indexes route this question before doing identifier work.
+    fn lookup_candidates_by_identifier_for_language(
+        &self,
+        language: Language,
+        identifier: &str,
+    ) -> BTreeSet<CodeUnit> {
+        self.lookup_candidates_by_identifier(identifier)
+            .into_iter()
+            .filter(|unit| crate::analyzer::common::language_for_file(unit.source()) == language)
+            .collect()
+    }
+
     fn search_definitions(&self, pattern: &str, auto_quote: bool) -> BTreeSet<CodeUnit>;
 
     /// `search_definitions` for one language's suffix `pattern`, the shape
@@ -466,6 +508,12 @@ pub trait CodeUnitIndex: Send + Sync {
             .collect()
     }
 
+    /// Children for a location declaration walk, using the same source view
+    /// as `location_declarations` when the analyzer provides one.
+    fn location_children_in_file(&self, code_unit: &CodeUnit) -> Vec<CodeUnit> {
+        self.direct_children_in_file(code_unit)
+    }
+
     fn get_members_in_class(&self, class_unit: &CodeUnit) -> Vec<CodeUnit> {
         if !class_unit.is_class() && !class_unit.is_module() {
             return Vec::new();
@@ -497,7 +545,9 @@ pub trait CodeUnitIndex: Send + Sync {
     fn enclosing_code_unit(&self, file: &ProjectFile, range: &Range) -> Option<CodeUnit>;
 
     /// [`CodeUnitIndex::enclosing_code_unit`] over a line span, for callers
-    /// holding row positions rather than byte offsets.
+    /// holding only 1-based line positions. Callers with a node or byte span
+    /// must use [`CodeUnitIndex::enclosing_code_unit`]. Returns `None` when
+    /// no declaration covers the span or the narrowest candidates are tied.
     fn enclosing_code_unit_for_lines(
         &self,
         file: &ProjectFile,
@@ -585,6 +635,29 @@ pub trait CodeUnitIndex: Send + Sync {
     /// verified bytes return None and record typed query incompleteness.
     fn indexed_source(&self, _file: &ProjectFile) -> Option<String> {
         None
+    }
+
+    /// Parse source already read by the caller. Each language defines one
+    /// stable ID per ParseSpec; identical IDs must denote identical specs.
+    fn shared_usage_parse(
+        &self,
+        _file: &ProjectFile,
+        source: std::borrow::Cow<'_, str>,
+        _spec_id: &'static str,
+        spec: crate::analyzer::usages::parsed_tree::ParseSpec<'_>,
+        cancellation: &crate::cancellation::CancellationToken,
+    ) -> Result<
+        std::sync::Arc<dyn crate::analyzer::usages::parsed_tree::ParsedTreeHandle>,
+        crate::analyzer::usages::parsed_tree::UsageParseFailure,
+    > {
+        if cancellation.is_cancelled() {
+            return Err(crate::analyzer::usages::parsed_tree::UsageParseFailure::Cancelled);
+        }
+        let parsed = crate::analyzer::usages::parsed_tree::parse_tree_sitter_source_result(
+            source.into_owned(),
+            spec,
+        )?;
+        Ok(std::sync::Arc::new(parsed))
     }
 
     /// Whether this generation's adapters own a candidate path. Uses the same
@@ -1011,10 +1084,10 @@ mod narrowest_enclosing_properties {
     use brokk_bifrost_test_macros::hardwon;
     use proptest::prelude::*;
 
-    fn lines(start_line: usize, length: usize) -> Range {
+    fn lines(start_line: usize, length: usize, byte_length: usize) -> Range {
         Range {
             start_byte: 0,
-            end_byte: 0,
+            end_byte: byte_length,
             start_line,
             end_line: start_line + length,
         }
@@ -1065,6 +1138,16 @@ mod narrowest_enclosing_properties {
     }
 
     #[test]
+    #[hardwon("#12545: line-only lookup cannot distinguish a same-line class and member")]
+    fn same_line_line_lookup_reports_ambiguity() {
+        let candidates = [
+            ("class", vec![bytes(0, 120)]),
+            ("member", vec![bytes(10, 30)]),
+        ];
+        assert_eq!(narrowest_enclosing_by_lines(candidates, 1, 1), None);
+    }
+
+    #[test]
     #[should_panic(expected = "precedes start")]
     fn narrowest_enclosing_by_bytes_rejects_inverted_span() {
         let _ = narrowest_enclosing_by_bytes([("outer", vec![bytes(0, 50)])], 20, 10);
@@ -1075,12 +1158,11 @@ mod narrowest_enclosing_properties {
 
         /// Brute-force reference: a candidate qualifies through the first of its
         /// ranges that covers the whole query line span; the qualifying
-        /// candidate with the fewest lines wins, and the earliest candidate wins
-        /// a tie.
+        /// candidate with the fewest lines wins only when unique.
         #[test]
         fn picks_the_candidate_with_the_fewest_enclosing_lines(
             candidates in proptest::collection::vec(
-                proptest::collection::vec((0usize..20, 0usize..15), 0..4),
+                proptest::collection::vec((0usize..20, 0usize..15, 0usize..100), 0..4),
                 0..8,
             ),
             query in (0usize..25, 0usize..6),
@@ -1091,26 +1173,18 @@ mod narrowest_enclosing_properties {
                 .iter()
                 .enumerate()
                 .map(|(id, ranges)| {
-                    (id, ranges.iter().map(|&(s, l)| lines(s, l)).collect())
+                    (id, ranges.iter().map(|&(s, l, b)| lines(s, l, b)).collect())
                 })
                 .collect();
 
-            let mut best: Option<(usize, usize)> = None;
-            for (id, ranges) in candidates.iter().enumerate() {
-                for &(start, length) in ranges {
-                    if start <= query_start && start + length >= query_end {
-                        if best.is_none_or(|(_, fewest)| length < fewest) {
-                            best = Some((id, length));
-                        }
-                        break;
-                    }
-                }
-            }
-
-            prop_assert_eq!(
-                narrowest_enclosing_by_lines(input, query_start, query_end),
-                best.map(|(id, _)| id)
-            );
+            let qualified: Vec<_> = candidates.iter().enumerate().filter_map(|(id, ranges)| {
+                ranges.iter().find(|&&(start, length, _)| start <= query_start && start + length >= query_end)
+                    .map(|&(_, length, _)| (id, length))
+            }).collect();
+            let minimum = qualified.iter().map(|&(_, length)| length).min();
+            let winners: Vec<_> = qualified.iter().filter(|&&(_, length)| Some(length) == minimum).collect();
+            let expected = if winners.len() == 1 { Some(winners[0].0) } else { None };
+            prop_assert_eq!(narrowest_enclosing_by_lines(input, query_start, query_end), expected);
         }
 
         /// Brute-force reference: a candidate qualifies through its narrowest

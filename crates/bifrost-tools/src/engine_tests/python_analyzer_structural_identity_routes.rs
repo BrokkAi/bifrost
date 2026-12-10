@@ -26,6 +26,20 @@ mod python_residency_tests {
     /// hop on the module reference. The expansion stays the import machinery's
     /// answer, so the producer records the hop and enumerates nothing.
     #[test]
+    fn python_export_routes_report_cancellation() {
+        use brokk_bifrost_analysis::analyzer::structural::identity_routes::{
+            RoutesCancelled, route_relations_for_file,
+        };
+        use brokk_bifrost_analysis::cancellation::CancellationToken;
+        let fixture = python_facade("__all__ = ['Widget']\nfrom pkg.impl import Widget\n");
+        let token = CancellationToken::new();
+        token.cancel();
+        assert!(matches!(
+            route_relations_for_file(fixture.analyzer(), &fixture.files[2], &token),
+            Err(RoutesCancelled)
+        ));
+    }
+    #[test]
     fn python_star_import_is_one_reexport_hop() {
         let fixture = Fixture::new(
             Language::Python,
@@ -51,6 +65,21 @@ mod python_residency_tests {
     /// site-anchored relations report incomplete instead of guessing. The
     /// nested-owner relations are untouched by that gap, and the site still
     /// carries the plain import its occurrence role already states.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18914: reflective replacement must not certify export edges"
+    )]
+    fn python_reflective_all_has_no_definite_export() {
+        let rows =
+            python_facade("class Widget: pass\n__all__ = ['Widget']\nglobals()['__all__'] = []\n")
+                .rows(2);
+        assert!(!rows.completeness.covers(RouteHopKind::Export));
+        assert!(
+            rows_of_kind(&rows, RouteHopKind::Export).is_empty(),
+            "{:?}",
+            rows.rows
+        );
+    }
     #[test]
     fn python_computed_all_leaves_site_relations_incomplete() {
         let rows = python_facade("__all__ = build_exports()\nimport pkg.impl as impl\n").rows(2);

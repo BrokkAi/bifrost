@@ -4,11 +4,13 @@
 //! publications do not overwrite each other. Both share the fake Python adapter.
 
 use super::*;
-use crate::analyzer::store::StoreLanguageAdapter;
-use crate::analyzer::store::file_state::FileState;
-use crate::analyzer::store::{CandidateFlags, HydratedCandidateRow, RelationalUnitFq};
 use crate::analyzer::tree_sitter_analyzer::ParsedFile;
 use crate::analyzer::{CodeUnit, CodeUnitType, Language, Project, ProjectFile, TestProject};
+use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
+use brokk_bifrost_store::analyzer::store::file_state::FileState;
+use brokk_bifrost_store::analyzer::store::{
+    CandidateFlags, HydratedCandidateRow, RelationalUnitFq,
+};
 use brokk_bifrost_test_macros::hardwon;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,15 +30,19 @@ struct PythonAdapter {
     /// Declare one class per file, named by its stem, so that adding a file
     /// changes the published path-symbol revision.
     declare_file_classes: bool,
+    /// Count `package_identity_available` probes so a test can prove the
+    /// request memo admits one file once (#17009).
+    package_identity_calls: Option<Arc<AtomicUsize>>,
+    package_identity_unavailable: bool,
+    /// Count `record_file_identity_inputs` probes so a test can prove one
+    /// file's inputs are recorded once per request (#17009).
+    identity_input_calls: Option<Arc<AtomicUsize>>,
+    workspace_package_identity_inputs: bool,
+    directory_probe_scope: bool,
 }
 
 impl StoreLanguageAdapter for PythonAdapter {
     // Test adapter.
-    fn parse_time_semantic_lowerer(
-        &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
     fn language(&self) -> Language {
         self.language_override.unwrap_or(Language::Python)
     }
@@ -68,6 +74,12 @@ impl StoreLanguageAdapter for PythonAdapter {
 }
 
 impl LanguageAdapter for PythonAdapter {
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
         brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
             literals: &[],
@@ -75,9 +87,13 @@ impl LanguageAdapter for PythonAdapter {
             composites: &[],
         }
     }
+    fn supports_cross_file_children(&self) -> bool {
+        true
+    }
+
     fn cross_file_children(
         &self,
-        _analyzer: &TreeSitterAnalyzer<Self>,
+        _analyzer: &TreeSitterAnalyzerCore,
         owner: &CodeUnit,
         _limit: usize,
     ) -> Option<crate::analyzer::tree_sitter_analyzer::CrossFileChildren> {
@@ -105,10 +121,6 @@ impl LanguageAdapter for PythonAdapter {
 
     fn file_extension(&self) -> &'static str {
         "py"
-    }
-
-    fn extract_call_receiver(&self, _reference: &str) -> Option<String> {
-        None
     }
 
     fn parse_file(
@@ -140,6 +152,32 @@ impl LanguageAdapter for PythonAdapter {
         }
         parsed
     }
+
+    fn package_identity_available(&self, _file: &ProjectFile) -> bool {
+        if let Some(calls) = &self.package_identity_calls {
+            calls.fetch_add(1, Ordering::Relaxed);
+        }
+        !self.package_identity_unavailable
+    }
+
+    fn record_file_identity_inputs(&self, _analyzer: &TreeSitterAnalyzerCore, _file: &ProjectFile) {
+        if let Some(calls) = &self.identity_input_calls {
+            calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn has_workspace_package_identity_inputs(&self) -> bool {
+        self.workspace_package_identity_inputs
+    }
+
+    fn workspace_identity_probe_scope(&self, file: &ProjectFile) -> Option<std::path::PathBuf> {
+        self.directory_probe_scope.then(|| {
+            file.rel_path()
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(""))
+                .to_path_buf()
+        })
+    }
 }
 
 fn analyzer(sources: &[(&str, &str)]) -> (tempfile::TempDir, TreeSitterAnalyzer<PythonAdapter>) {
@@ -164,7 +202,7 @@ fn request_workspace_selection_is_bound_before_the_first_read() {
     use crate::analyzer::AnalyzerQueryScope;
 
     let _rules =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("sample.py", "value = 1\n")]);
@@ -204,7 +242,7 @@ fn stored_publication_read_distinguishes_absent_head_from_missing_authority() {
     use crate::analyzer::semantic::read_ledger::StoredSemanticIrPublicationAnswer;
 
     let _rules =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
 
@@ -228,12 +266,16 @@ fn stored_publication_read_distinguishes_absent_head_from_missing_authority() {
         if matches!(classify(&observation, [0; 32]), StoredSemanticIrPublicationAnswer::NoHead))
     );
 
-    let overlay = Arc::new(crate::OverlayProject::new(Arc::clone(&analyzer.project)));
-    assert!(overlay.set(file.abs_path(), "value = 2\n".to_owned()));
-    let overlay_analyzer = analyzer.clone_with_project(Arc::new(overlay.snapshot()));
+    // A source this generation never indexed has no reusable live identity,
+    // so the read refuses instead of answering for different bytes.
+    let other_root = tempfile::tempdir().unwrap();
+    std::fs::write(other_root.path().join("sample.py"), "value = 2\n").unwrap();
+    let outside = ProjectFile::new(other_root.path().canonicalize().unwrap(), "sample.py");
+    let outside_analyzer =
+        analyzer.clone_with_project(Arc::new(TestProject::new(outside.root(), Language::Python)));
     let read = crate::analyzer::semantic::service::stored_semantic_ir_publication_read(
-        &overlay_analyzer,
-        &file,
+        &outside_analyzer,
+        &outside,
         |store, key| {
             store
                 .semantic_ir_head_observation(key)
@@ -250,7 +292,7 @@ fn stored_publication_read_refuses_selection_drift() {
     use crate::analyzer::semantic::StoredSemanticIrRead;
 
     let _rules =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let temp = tempfile::tempdir().unwrap();
@@ -334,12 +376,15 @@ fn parsed_state(
 #[hardwon("#8474: retained fill admitted a dirty parse-incomplete file state")]
 fn retained_fill_must_refuse_dirty_parse_incomplete_state() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("main.py", "value = 1\n")]);
     let file = analyzer.analyzed_live_files().pop().expect("selected file");
-    let source = file.read_to_string().expect("fixture source");
+    let source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+    )
+    .unwrap();
     let mut state = parsed_state(&analyzer, &file, &source);
     state.parse_complete = false;
     dirty_state(&analyzer, &file, &source, state);
@@ -361,9 +406,78 @@ fn unit(file: &ProjectFile, name: &str, kind: CodeUnitType) -> CodeUnit {
 }
 
 #[test]
+#[hardwon("#17009: declaration range reads re-probed package identity per declaration")]
+fn declaration_ranges_admit_package_identity_once_per_probe_scope_per_request() {
+    use crate::analyzer::AnalyzerQueryScope;
+
+    let _language_hooks =
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+            Language::Python,
+        ]);
+    let temp = tempfile::tempdir().expect("temporary workspace");
+    let root = temp.path().canonicalize().expect("absolute workspace root");
+    std::fs::write(root.join("many.py"), "").expect("write fixture source");
+    std::fs::write(root.join("other.py"), "").expect("write fixture source");
+    let project: Arc<dyn Project> = Arc::new(TestProject::new(root.clone(), Language::Python));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let identity_calls = Arc::new(AtomicUsize::new(0));
+    let analyzer = TreeSitterAnalyzer::new(
+        project,
+        PythonAdapter {
+            package_identity_calls: Some(Arc::clone(&calls)),
+            identity_input_calls: Some(Arc::clone(&identity_calls)),
+            workspace_package_identity_inputs: true,
+            directory_probe_scope: true,
+            ..PythonAdapter::default()
+        },
+    )
+    .update_all();
+    let file = ProjectFile::new(root.clone(), "many.py");
+    let sibling = ProjectFile::new(root, "other.py");
+    let declarations: Vec<CodeUnit> = (0..8)
+        .map(|index| unit(&file, &format!("C{index}"), CodeUnitType::Class))
+        .chain((0..8).map(|index| unit(&sibling, &format!("S{index}"), CodeUnitType::Class)))
+        .collect();
+    let baseline = calls.load(Ordering::Relaxed);
+    let identity_baseline = identity_calls.load(Ordering::Relaxed);
+    {
+        let ledger = Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+        let _request = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger);
+        for declaration in &declarations {
+            let _ = analyzer.ranges(declaration);
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed) - baseline,
+            1,
+            "one file is admitted once per request, not once per declaration range read"
+        );
+        assert_eq!(
+            identity_calls.load(Ordering::Relaxed) - identity_baseline,
+            1,
+            "one file records its package-identity inputs once per request"
+        );
+    }
+    {
+        let ledger = Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+        let _request = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger);
+        let _ = analyzer.ranges(&declarations[0]);
+        assert_eq!(
+            calls.load(Ordering::Relaxed) - baseline,
+            2,
+            "a new request admits the file again"
+        );
+        assert_eq!(
+            identity_calls.load(Ordering::Relaxed) - identity_baseline,
+            2,
+            "a new request records the file's identity inputs again"
+        );
+    }
+}
+
+#[test]
 fn workspace_import_budget_never_inspects_an_extra_file() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("a.py", "import os\na = 1\n"), ("b.py", "b = 2\n")]);
@@ -374,7 +488,10 @@ fn workspace_import_budget_never_inspects_an_extra_file() {
         .into_iter()
         .find(|file| file.rel_path() == std::path::Path::new("a.py"))
         .expect("first file");
-    let source = first.read_to_string().expect("read fixture");
+    let source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(first.root(), first.rel_path()).unwrap(),
+    )
+    .unwrap();
     let mut state = parsed_state(&analyzer, &first, &source);
     state.imports.push(crate::analyzer::ImportInfo {
         raw_snippet: "import os".to_string(),
@@ -399,12 +516,15 @@ fn workspace_import_budget_never_inspects_an_extra_file() {
 #[test]
 fn workspace_imports_use_dirty_selected_state_in_both_readers() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("A.py", "value = 1\n")]);
     let file = analyzer.analyzed_live_files().pop().expect("selected file");
-    let source = file.read_to_string().expect("fixture source");
+    let source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+    )
+    .unwrap();
     let mut state = parsed_state(&analyzer, &file, &source);
     state.imports.push(crate::analyzer::ImportInfo {
         raw_snippet: "import dirty".to_owned(),
@@ -426,7 +546,7 @@ fn workspace_imports_use_dirty_selected_state_in_both_readers() {
 #[test]
 fn bulk_query_file_state_hydration_respects_its_file_cap() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let sources = (0..=BULK_FILE_STATE_QUERY_LIMIT)
@@ -477,7 +597,7 @@ fn bulk_query_file_state_hydration_respects_its_file_cap() {
 #[test]
 fn limited_children_reports_more_children_at_the_page_boundary() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("main.py", "value = 1\n")]);
@@ -500,7 +620,7 @@ fn limited_children_reports_more_children_at_the_page_boundary() {
 #[test]
 fn limited_dirty_declaration_scan_never_inspects_past_its_budget() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("main.py", "value = 1\n")]);
@@ -511,7 +631,10 @@ fn limited_dirty_declaration_scan_never_inspects_past_its_budget() {
         .into_iter()
         .next()
         .expect("one file");
-    let source = file.read_to_string().expect("read fixture");
+    let source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+    )
+    .unwrap();
     let mut state = parsed_state(&analyzer, &file, &source);
     state
         .declarations
@@ -530,7 +653,7 @@ fn limited_dirty_declaration_scan_never_inspects_past_its_budget() {
 #[test]
 fn candidate_alias_walk_stops_at_the_caller_budget() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("a.py", "same = 1\n"), ("b.py", "same = 1\n")]);
@@ -576,7 +699,7 @@ fn candidate_alias_walk_stops_at_the_caller_budget() {
 #[test]
 fn cancelled_reverse_identifier_lookup_does_not_return_workspace_fallback() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("a.py", "a = 1\n"), ("b.py", "b = 2\n")]);
@@ -591,7 +714,7 @@ fn cancelled_reverse_identifier_lookup_does_not_return_workspace_fallback() {
 #[test]
 fn cancelled_reverse_reference_walk_discards_accumulated_candidates() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let sources = (0..4)
@@ -618,7 +741,10 @@ fn cancelled_reverse_reference_walk_discards_accumulated_candidates() {
     let analyzer = TreeSitterAnalyzer::new(project, adapter);
     let files = analyzer.project().all_files().expect("workspace files");
     for file in &files {
-        let source = file.read_to_string().expect("read fixture");
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let state = parsed_state(&analyzer, file, &source);
         dirty_state(&analyzer, file, &source, state);
     }
@@ -647,7 +773,7 @@ fn cancelled_reverse_reference_walk_discards_accumulated_candidates() {
 #[test]
 fn cancelled_symbol_search_is_incomplete_before_candidate_enumeration() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("main.py", "value = 1\n")]);
@@ -666,7 +792,7 @@ fn cancelled_symbol_search_is_incomplete_before_candidate_enumeration() {
 #[test]
 fn incomplete_signature_metadata_does_not_record_a_complete_lookup_digest() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("main.py", "def value(): pass\n")]);
@@ -677,7 +803,10 @@ fn incomplete_signature_metadata_does_not_record_a_complete_lookup_digest() {
         .into_iter()
         .next()
         .expect("one file");
-    let source = file.read_to_string().expect("read fixture");
+    let source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+    )
+    .unwrap();
     let code_unit = unit(&file, "value", CodeUnitType::Function);
     let mut state = parsed_state(&analyzer, &file, &source);
     state.signature_metadata.insert(
@@ -703,13 +832,17 @@ fn incomplete_signature_metadata_does_not_record_a_complete_lookup_digest() {
 #[test]
 fn prepared_syntax_limit_matches_unlimited_at_the_byte_boundary() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("main.py", "value = 1\n")]);
     let files = analyzer.project().all_files().expect("workspace files");
     let file = files.iter().next().cloned().expect("one file");
-    let source_len = file.read_to_string().expect("read fixture").len();
+    let source_len = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+    )
+    .unwrap()
+    .len();
     let scope = crate::analyzer::AnalyzerQueryScope::new(&analyzer);
 
     let unlimited = analyzer.prepared_syntax_limited(scope.token(), &file, usize::MAX);
@@ -724,7 +857,7 @@ fn prepared_syntax_limit_matches_unlimited_at_the_byte_boundary() {
 #[test]
 fn cancelled_fact_mount_collection_is_unavailable_and_retryable() {
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("a.py", "a = 1\n"), ("b.py", "b = 2\n")]);
@@ -754,14 +887,12 @@ fn failed_package_class_build_is_not_published_to_a_later_request() {
     use crate::analyzer::AnalyzerQueryScope;
 
     let _language_hooks =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("model.py", "class Model: pass\n")]);
     let keeper = AnalyzerQueryScope::new(&analyzer);
-    analyzer
-        .store_context
-        .store
+    crate::analyzer::store::concrete_store_for_test(analyzer.store_context.store.as_ref())
         .execute_selection_publication(|conn| {
             conn.execute(
                 "UPDATE analysis_epochs SET generation = generation + 1 WHERE lang = 'python'",
@@ -787,9 +918,7 @@ fn failed_package_class_build_is_not_published_to_a_later_request() {
             .is_none()
     );
     drop(failed);
-    analyzer
-        .store_context
-        .store
+    crate::analyzer::store::concrete_store_for_test(analyzer.store_context.store.as_ref())
         .execute_selection_publication(|conn| {
             conn.execute(
                 "UPDATE analysis_epochs SET generation = generation - 1 WHERE lang = 'python'",
@@ -826,21 +955,66 @@ fn failed_package_class_build_is_not_published_to_a_later_request() {
 }
 
 #[test]
+fn cancelled_and_failed_package_fills_are_not_retained() {
+    use crate::analyzer::AnalyzerQueryScope;
+
+    let _language_hooks = brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+    let (_temp, analyzer) = analyzer(&[("model.py", "class Model: pass\n")]);
+    let keeper = AnalyzerQueryScope::new(&analyzer);
+    let token = CancellationToken::new();
+    token.cancel();
+    {
+        let cancelled =
+            AnalyzerQueryScope::capturing_read_incompleteness_with_cancellation(&analyzer, &token);
+        analyzer.persisted_top_level_classes_in_package("");
+        assert!(
+            analyzer
+                .query_read_cache_lock()
+                .top_level_class_units_by_package
+                .get()
+                .is_none()
+        );
+        drop(cancelled);
+    }
+    let store =
+        crate::analyzer::store::concrete_store_for_test(analyzer.store_context.store.as_ref());
+    store.inject_declaration_read_failure_for_test("model.py");
+    let before = analyzer.package_declaration_scan_count_for_test();
+    for _ in 0..2 {
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        analyzer.persisted_top_level_classes_in_package("");
+        assert!(scope.store_error().is_some());
+        assert!(
+            analyzer
+                .query_read_cache_lock()
+                .top_level_class_units_by_package
+                .get()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        analyzer.package_declaration_scan_count_for_test() - before,
+        2
+    );
+    drop(keeper);
+}
+
+#[test]
 #[hardwon(
     "#11098: the project's parse-variant reader held the analyzer's retention budget, so a dropped workspace kept its catalog files open"
 )]
 fn project_read_recorder_does_not_retain_the_analyzer_budget() {
     let _rules =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let (_temp, analyzer) = analyzer(&[("main.py", "x = 1\n")]);
     // A project routinely outlives the analyzers built over it.
     let project = Arc::clone(&analyzer.project);
-    let overlay_variants = analyzer.overlay_variants.downgrade();
+    let source_parseability = analyzer.source_parseability.downgrade();
     drop(analyzer);
     assert!(
-        overlay_variants.upgrade().is_none(),
+        source_parseability.upgrade().is_none(),
         "the project's read slot still holds the analyzer's budget region"
     );
     drop(project);
@@ -926,7 +1100,7 @@ fn construction_selects_its_own_publication() {
     use std::rc::Rc;
 
     let _rules =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let adapter = || PythonAdapter {
@@ -989,7 +1163,7 @@ fn dependency_evidence_reads_use_the_request_pin() {
     use crate::analyzer::AnalyzerQueryScope;
 
     let _rules =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Ruby,
         ]);
     let temp = tempfile::tempdir().expect("temporary workspace");
@@ -1031,7 +1205,7 @@ fn dependency_evidence_reads_use_the_request_pin() {
 )]
 fn concurrent_additional_mount_publications_both_survive() {
     let _rules =
-        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
             Language::Python,
         ]);
     let temp = tempfile::tempdir().expect("temporary workspace");
@@ -1082,4 +1256,756 @@ fn concurrent_additional_mount_publications_both_survive() {
         "the first published a new revision"
     );
     assert_eq!(selected.get("python:b"), Some(&competing));
+}
+
+struct ContainedPythonSupport;
+impl crate::analyzer::store::StoreLanguageSupport for ContainedPythonSupport {}
+impl crate::analyzer::languages::LanguageSupport for ContainedPythonSupport {
+    fn build_analyzer(
+        &self,
+        _: Arc<dyn Project>,
+        _: AnalyzerConfig,
+        _: AnalyzerStoreContext,
+        _: Option<BuildProgress>,
+    ) -> Result<crate::analyzer::multi_analyzer::AnalyzerDelegate, StoreError> {
+        unimplemented!("the fixture constructs its adapter directly")
+    }
+    fn forward_query_provider<'a>(
+        &self,
+        _: &'a dyn crate::analyzer::IAnalyzer,
+    ) -> Option<&'a dyn crate::analyzer::ForwardQueryProvider> {
+        None
+    }
+    fn declaration_ranges_limited(
+        &self,
+        _: &dyn crate::analyzer::IAnalyzer,
+        _: &CodeUnit,
+        _: usize,
+    ) -> Option<crate::analyzer::store::LimitedQueryRows<Range>> {
+        None
+    }
+    fn knowledge(
+        &self,
+    ) -> &'static dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge {
+        &brokk_bifrost_python::PythonKnowledge
+    }
+    fn ecosystem(&self) -> crate::analyzer::usages::workspace_graph::UsageEcosystem {
+        crate::analyzer::usages::workspace_graph::UsageEcosystem::Unknown
+    }
+    fn reference_usage_strategy(&self) -> &'static dyn crate::analyzer::usages::GraphUsageAnalyzer {
+        unimplemented!("no usage queries")
+    }
+    fn reference_graph_backend(&self) -> crate::analyzer::languages::LanguageGraphBackend {
+        unimplemented!("no graph queries")
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon(
+    "#14723: point, batch and build snapshots admitted a listed path after an escaping substitution"
+)]
+fn live_oid_point_batch_and_build_snapshot_refuse_escape() {
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+    use std::os::unix::fs::symlink;
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .with_git()
+        .file("victim.py", "value = 1\n")
+        .build();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("victim.py");
+    std::fs::write(&outside_file, "value = 2\n").unwrap();
+    let file = fixture.file("victim.py");
+    let stamp = std::fs::metadata(file.abs_path()).unwrap();
+    std::fs::File::open(&outside_file)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(stamp.modified().unwrap()))
+        .unwrap();
+    let project = FilesystemProject::new(fixture.root()).unwrap();
+    let mut context = ephemeral_store_context(&project).unwrap();
+    let listing = project.all_files_with_omissions().unwrap();
+    let snapshot = WorkspaceBuildSnapshot::from_listing(
+        &project,
+        context.liveness.as_deref(),
+        &[Language::Python],
+        listing.clone(),
+    );
+    for replace in [false, true] {
+        let healthy = TreeSitterAnalyzer::<PythonAdapter>::resolve_live_oids(
+            &project,
+            std::slice::from_ref(&file),
+            &context,
+            replace,
+        )
+        .unwrap();
+        assert_eq!(healthy.oids.len(), 1);
+        assert!(healthy.incomplete.is_empty());
+    }
+    let store_path = fixture.root().join("store.py");
+    let store_connection = brokk_bifrost_core::cache_db::open_owned_sqlite(
+        &store_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+    )
+    .unwrap();
+    store_connection
+        .execute_batch("CREATE TABLE sample(value INTEGER)")
+        .unwrap();
+    fixture.commit("track live store control");
+    let fresh_liveness = Liveness::new(git2::Repository::open(fixture.root()).unwrap()).unwrap();
+    assert!(matches!(
+        fresh_liveness
+            .oid_for_path(&fixture.file("store.py"))
+            .unwrap(),
+        LiveOidOutcome::OpenStore
+    ));
+    assert!(matches!(
+        fresh_liveness
+            .oids_and_stats_for_files(&[fixture.file("store.py")])
+            .unwrap()[&fixture.file("store.py")],
+        LiveOidOutcome::OpenStore
+    ));
+    for dirty in [false, true] {
+        if dirty {
+            std::fs::write(file.abs_path(), "value = 9\n").unwrap();
+        }
+        let race_liveness = Liveness::new(git2::Repository::open(fixture.root()).unwrap()).unwrap();
+        let swap = file.abs_path();
+        let target = outside_file.clone();
+        let outcomes = brokk_bifrost_core::gitblob::with_before_working_tree_post_stat_for_test(
+            move || {
+                std::fs::remove_file(&swap).unwrap();
+                symlink(&target, &swap).unwrap();
+            },
+            || {
+                race_liveness
+                    .oids_and_stats_for_files(std::slice::from_ref(&file))
+                    .unwrap()
+            },
+        );
+        assert!(
+            matches!(outcomes[&file], LiveOidOutcome::Refused(_)),
+            "post-stat denial wins over clean or hashed identity: {outcomes:?}"
+        );
+        std::fs::remove_file(file.abs_path()).unwrap();
+        std::fs::write(file.abs_path(), "value = 1\n").unwrap();
+    }
+    std::fs::remove_file(file.abs_path()).unwrap();
+    symlink(&outside_file, file.abs_path()).unwrap();
+    for captured in [
+        None,
+        Some(snapshot),
+        Some(WorkspaceBuildSnapshot::from_listing(
+            &project,
+            context.liveness.as_deref(),
+            &[Language::Python],
+            listing,
+        )),
+    ] {
+        context.workspace_snapshot = captured;
+        for replace in [false, true] {
+            let plan = TreeSitterAnalyzer::<PythonAdapter>::resolve_live_oids(
+                &project,
+                std::slice::from_ref(&file),
+                &context,
+                replace,
+            )
+            .unwrap();
+            assert!(plan.oids.is_empty());
+            assert!(plan.refused.contains_key(&file));
+            assert!(plan.incomplete.contains(&file));
+            assert!(plan.retired.contains(&file));
+            assert_eq!(context.live_paths.snapshot().oid_for_path(&file), None);
+        }
+    }
+    // A repaired path is observed afresh, rather than carrying a build negative.
+    context.workspace_snapshot = None;
+    std::fs::remove_file(file.abs_path()).unwrap();
+    std::fs::write(file.abs_path(), "value = 3\n").unwrap();
+    let repaired = TreeSitterAnalyzer::<PythonAdapter>::resolve_live_oids(
+        &project,
+        std::slice::from_ref(&file),
+        &context,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        repaired.oids[&file],
+        Oid::hash_object(ObjectType::Blob, b"value = 3\n").unwrap()
+    );
+    assert!(repaired.incomplete.is_empty());
+    // Immutable revision input remains authorized even when disk refuses it.
+    let oid = repaired.oids[&file];
+    context.revision_blobs = Some(Arc::new(RevisionBlobIdentities::new(
+        vec![],
+        vec![(file.rel_path().to_path_buf(), oid)],
+    )));
+    std::fs::remove_file(file.abs_path()).unwrap();
+    symlink(&outside_file, file.abs_path()).unwrap();
+    let revision = TreeSitterAnalyzer::<PythonAdapter>::resolve_live_oids(
+        &project,
+        std::slice::from_ref(&file),
+        &context,
+        true,
+    )
+    .unwrap();
+    assert_eq!(revision.oids[&file], oid);
+    assert!(revision.incomplete.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon(
+    "#14723: incremental refusal left old selected rows and sticky incompleteness after repair"
+)]
+fn incremental_refusal_retires_old_binding_and_selected_rows() {
+    use crate::analyzer::CodeUnitIndex;
+    use crate::analyzer::read_verification::WorkspaceFactIndex;
+    use std::os::unix::fs::symlink;
+    let _rules = crate::analyzer::languages::neutral_fixture::language_rules_fixture(
+        &ContainedPythonSupport,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("victim.py"), "class Example: pass\n").unwrap();
+    std::fs::write(root.join("healthy.py"), "class Example: pass\n").unwrap();
+    std::fs::write(outside.path().join("victim.py"), "class Outside: pass\n").unwrap();
+    let repo = brokk_bifrost_core::gitblob::test_repo::init_repo(&root);
+    brokk_bifrost_core::gitblob::test_repo::commit_all(&repo, "seed tracked sources");
+    let project = crate::inline_project::certified_project_at(&root);
+    let adapter = || PythonAdapter {
+        declare_file_classes: true,
+        ..Default::default()
+    };
+    let store_dir = tempfile::tempdir().unwrap();
+    let db = store_dir.path().join("analysis.db");
+    let context = store_context_from_store(
+        project.as_ref(),
+        Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_persistent(&db).unwrap()),
+        false,
+    );
+    let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+        Arc::clone(&project),
+        adapter(),
+        AnalyzerConfig::default(),
+        context,
+        None,
+    )
+    .unwrap();
+    let file = ProjectFile::new(&root, "victim.py");
+    let healthy = ProjectFile::new(&root, "healthy.py");
+    let old = analyzer.indexed_live_snapshot.clone();
+    let old_oid = old.oid_for_path(&file).unwrap();
+    assert_eq!(old.oid_for_path(&healthy), Some(old_oid));
+    let file_read = crate::analyzer::ReadKey::File {
+        language: Language::Python,
+        rel_path: "victim.py".into(),
+        blob: old_oid,
+        parse_variant: brokk_bifrost_core::gitblob::ParseVariant::Empty,
+    };
+    assert_eq!(
+        crate::analyzer::derivation_host::head_read_verifies_for_test(&analyzer, &file_read),
+        (true, true)
+    );
+    assert!(analyzer.indexed_source_files().complete);
+    let definitions_before = analyzer.get_definitions("healthy");
+    assert!(
+        !definitions_before.is_empty(),
+        "prime the workspace name query"
+    );
+    let negative = crate::analyzer::ReadKey::PathAbsent {
+        language: Language::Python,
+        rel_path: "negative.py".into(),
+    };
+    assert_eq!(
+        crate::analyzer::derivation_host::head_read_verifies_for_test(&analyzer, &negative),
+        (true, true)
+    );
+    assert_eq!(
+        crate::analyzer::read_verification::selected_head_path_blob(
+            &analyzer,
+            Language::Python,
+            "negative.py"
+        )
+        .unwrap(),
+        None
+    );
+    let negative_path = root.join("negative.py");
+    symlink(outside.path().join("victim.py"), &negative_path).unwrap();
+    assert_eq!(
+        crate::analyzer::derivation_host::head_read_verifies_for_test(&analyzer, &negative),
+        (false, false)
+    );
+    assert_eq!(
+        crate::analyzer::read_verification::selected_head_path_blob(
+            &analyzer,
+            Language::Python,
+            "negative.py"
+        )
+        .unwrap_err()
+        .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    std::fs::remove_file(negative_path).unwrap();
+    let before_identity = analyzer.language_content_identity_with_omissions();
+    let absent = crate::analyzer::ReadKey::PathAbsent {
+        language: Language::Python,
+        rel_path: "victim.py".into(),
+    };
+    let swap = file.abs_path();
+    let target = outside.path().join("victim.py");
+    before_next_captured_selection(move || {
+        std::fs::remove_file(&swap).unwrap();
+        symlink(&target, &swap).unwrap();
+    });
+    let refused = analyzer.update(&BTreeSet::from([file.clone()]));
+    assert_eq!(
+        old.oid_for_path(&file),
+        Some(old_oid),
+        "old indexed generation remains history"
+    );
+    assert_eq!(refused.indexed_live_snapshot.oid_for_path(&file), None);
+    assert_eq!(
+        refused.indexed_live_snapshot.oid_for_path(&healthy),
+        Some(old_oid)
+    );
+    assert!(matches!(
+        refused.selected_source_membership(&file),
+        SelectedSourceMembership::Unavailable
+    ));
+    assert!(!refused.indexed_source_files().complete);
+    assert!(refused.analyzed_blobs().is_none());
+    assert!(refused.declarations(&file).is_empty());
+    assert!(!refused.declarations(&healthy).is_empty());
+    assert_eq!(
+        crate::analyzer::derivation_host::head_read_verifies_for_test(&refused, &file_read),
+        (false, false)
+    );
+    assert!(refused.resolve_live_source_for_file(&file).is_none());
+    let definitions_after = refused.get_definitions("healthy");
+    assert!(!definitions_after.is_empty());
+    assert!(
+        definitions_after.iter().all(|unit| unit.source() != &file),
+        "name and alias SQL cannot select the retired placement: {definitions_after:?}"
+    );
+    let failed = analyzer.failed_configured_update_with_observations(
+        StoreError::new("injected unrelated publication failure"),
+        &refused.state,
+    );
+    assert!(failed.live_oid_path_denied(&file));
+    assert_eq!(failed.indexed_live_snapshot.oid_for_path(&file), None);
+    assert_eq!(
+        failed.indexed_live_snapshot.oid_for_path(&healthy),
+        Some(old_oid)
+    );
+
+    assert_ne!(
+        before_identity,
+        refused.language_content_identity_with_omissions()
+    );
+    assert_eq!(
+        crate::analyzer::derivation_host::head_read_verifies_for_test(&refused, &absent),
+        (false, false)
+    );
+    assert!(
+        crate::analyzer::read_verification::selected_head_path_blob(
+            &refused,
+            Language::Python,
+            "victim.py"
+        )
+        .is_err()
+    );
+    let snapshots = refused.selected_workspace_snapshots();
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test diagnostics inspect temporal SQL selection, not a product answer"
+        )]
+        let conn =
+            crate::analyzer::store::concrete_store_for_test(refused.store_context.store.as_ref())
+                .read_conn_for_workspace(&snapshots)
+                .unwrap();
+        let selected: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM selected_workspace_file_versions WHERE rel_path = ?1",
+                ["victim.py"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            selected, 0,
+            "the current SQL revision closes the refused path"
+        );
+        let healthy_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM selected_workspace_file_versions WHERE rel_path = ?1",
+                ["healthy.py"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(healthy_count, 1);
+    }
+    let cold_project = crate::inline_project::certified_project_at(&root);
+    let cold_context = store_context_from_store(
+        cold_project.as_ref(),
+        Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_persistent(&db).unwrap()),
+        false,
+    );
+    let cold = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+        cold_project,
+        adapter(),
+        AnalyzerConfig::default(),
+        cold_context,
+        None,
+    )
+    .unwrap();
+    assert!(!cold.indexed_source_files().complete);
+    assert!(matches!(
+        cold.selected_source_membership(&file),
+        SelectedSourceMembership::Unavailable
+    ));
+    assert!(cold.resolve_live_source_for_file(&file).is_none());
+    drop(cold);
+    std::fs::remove_file(file.abs_path()).unwrap();
+    std::fs::write(file.abs_path(), "class Repaired: pass\n").unwrap();
+    let repaired = refused.update(&BTreeSet::from([file.clone()]));
+    assert!(!repaired.live_oid_path_denied(&file));
+    assert!(
+        repaired.indexed_source_files().complete,
+        "ordinary incremental repair heals the per-path cause"
+    );
+    assert!(matches!(
+        repaired.selected_source_membership(&file),
+        SelectedSourceMembership::Selected(_)
+    ));
+    // Healing one path must preserve another path's independent refusal.
+    let first_swap = file.abs_path();
+    let second_swap = healthy.abs_path();
+    let target = outside.path().join("victim.py");
+    before_next_captured_selection(move || {
+        for swap in [first_swap, second_swap] {
+            std::fs::remove_file(&swap).unwrap();
+            symlink(&target, &swap).unwrap();
+        }
+    });
+    let both_refused = repaired.update(&BTreeSet::from([file.clone(), healthy.clone()]));
+    assert!(both_refused.live_oid_path_denied(&file));
+    assert!(both_refused.live_oid_path_denied(&healthy));
+    std::fs::remove_file(file.abs_path()).unwrap();
+    std::fs::write(file.abs_path(), "class HealedFirst: pass\n").unwrap();
+    let one_refused = both_refused.update(&BTreeSet::from([file.clone()]));
+    assert!(!one_refused.live_oid_path_denied(&file));
+    assert!(one_refused.live_oid_path_denied(&healthy));
+    assert!(!one_refused.indexed_source_files().complete);
+    {
+        let snapshots = one_refused.selected_workspace_snapshots();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test diagnostics inspect temporal SQL selection, not a product answer"
+        )]
+        let conn = crate::analyzer::store::concrete_store_for_test(
+            one_refused.store_context.store.as_ref(),
+        )
+        .read_conn_for_workspace(&snapshots)
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM selected_workspace_file_versions WHERE rel_path = ?1",
+                ["healthy.py"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "retained refusals outside the explicit edit stay closed in SQL"
+        );
+    }
+    std::fs::remove_file(healthy.abs_path()).unwrap();
+    std::fs::write(healthy.abs_path(), "class HealedSecond: pass\n").unwrap();
+    let repaired = one_refused.update(&BTreeSet::from([healthy.clone()]));
+    assert!(
+        repaired.indexed_source_files().complete,
+        "completeness heals after the last per-path cause clears"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon(
+    "#15713: landed merge (#16232) fails the whole live-OID batch on one refused source and retires every file"
+)]
+fn refused_source_does_not_fail_the_live_oid_batch() {
+    use std::os::unix::fs::symlink;
+    let _rules = crate::analyzer::languages::neutral_fixture::language_rules_fixture(
+        &ContainedPythonSupport,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("healthy.py"), "class Healthy: pass\n").unwrap();
+    std::fs::write(root.join("good.py"), "class Good: pass\n").unwrap();
+    std::fs::write(root.join("refused.py"), "class Refused: pass\n").unwrap();
+    std::fs::write(outside.path().join("x.py"), "class Outside: pass\n").unwrap();
+    let project: Arc<dyn Project> = Arc::new(TestProject::new(root.clone(), Language::Python));
+    let analyzer = TreeSitterAnalyzer::new(
+        project,
+        PythonAdapter {
+            declare_file_classes: true,
+            ..Default::default()
+        },
+    );
+    let healthy = ProjectFile::new(&root, "healthy.py");
+    let good = ProjectFile::new(&root, "good.py");
+    let refused = ProjectFile::new(&root, "refused.py");
+    let opened = analyzer.update(&BTreeSet::from([
+        healthy.clone(),
+        good.clone(),
+        refused.clone(),
+    ]));
+    assert!(
+        opened
+            .indexed_live_snapshot
+            .oid_for_path(&refused)
+            .is_some()
+    );
+    // One disk path then becomes a link that leaves the workspace, so its
+    // read is refused while it stays listed.
+    std::fs::remove_file(refused.abs_path()).unwrap();
+    symlink(outside.path().join("x.py"), refused.abs_path()).unwrap();
+    let updated = opened.update(&BTreeSet::from([
+        healthy.clone(),
+        good.clone(),
+        refused.clone(),
+    ]));
+    for file in [&healthy, &good] {
+        assert!(
+            updated.indexed_live_snapshot.oid_for_path(file).is_some(),
+            "{file:?} keeps its identity"
+        );
+        assert!(!updated.live_oid_path_denied(file), "{file:?}");
+    }
+    assert!(!updated.get_definitions("healthy").is_empty());
+    assert!(!updated.get_definitions("good").is_empty());
+    assert!(updated.live_oid_path_denied(&refused));
+    assert!(!updated.indexed_source_files().complete);
+    let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&updated);
+    assert!(updated.file_source(&refused).is_none());
+    assert!(
+        scope
+            .captured_read_incompleteness()
+            .contains(&QueryReadIncomplete::StructureUnavailable(refused.clone()))
+    );
+}
+
+#[test]
+#[hardwon(
+    "#14723: bounded prepared reads bypassed a retained selected-path denial after disk repair"
+)]
+fn bounded_source_reads_preserve_selected_path_denial_after_disk_repair() {
+    let _rules = crate::analyzer::languages::neutral_fixture::language_rules_fixture(
+        &ContainedPythonSupport,
+    );
+    let (_temp, analyzer) = analyzer(&[("victim.py", "value = 1\n")]);
+    assert!(analyzer.indexed_source_inventory_is_complete());
+    let file = ProjectFile::new(analyzer.project.root(), "victim.py");
+    assert_eq!(
+        analyzer.indexed_source_inventory_is_complete(),
+        analyzer.indexed_source_files().complete
+    );
+    let (_, inventory_reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+        analyzer.indexed_source_inventory_is_complete()
+    });
+    assert!(inventory_reads.keys().is_empty());
+    let warm = crate::analyzer::AnalyzerQueryScope::new(&analyzer);
+    assert!(
+        analyzer
+            .source_snapshot_limited(&file, 1024)
+            .unwrap()
+            .is_some()
+    );
+    analyzer
+        .state
+        .live_oid_refusals
+        .lock()
+        .unwrap()
+        .insert(file.clone(), "selected authority refused".into());
+    std::fs::write(file.abs_path(), "value = 2\n").unwrap();
+    assert!(!analyzer.indexed_source_inventory_is_complete());
+    assert_eq!(
+        analyzer.indexed_source_inventory_is_complete(),
+        analyzer.indexed_source_files().complete
+    );
+    {
+        let (_, reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+            let scope =
+                crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            assert!(
+                analyzer
+                    .source_snapshot_limited(&file, 1024)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                analyzer.prepared_syntax_limited_cancellable(scope.token(), &file, 1024, None),
+                PreparedSyntaxLimitedOutcome::Unavailable
+            ));
+            assert!(
+                scope
+                    .captured_read_incompleteness()
+                    .contains(&QueryReadIncomplete::StructureUnavailable(file.clone()))
+            );
+        });
+        assert!(
+            reads
+                .keys()
+                .iter()
+                .all(|key| !matches!(key, crate::analyzer::ReadKey::File { .. }))
+        );
+    }
+    drop(warm);
+    let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+    let (_, reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+        assert!(
+            analyzer
+                .source_snapshot_limited(&file, 1024)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            analyzer.prepared_syntax_limited_cancellable(scope.token(), &file, 1024, None),
+            PreparedSyntaxLimitedOutcome::Unavailable
+        ));
+    });
+    assert!(
+        scope
+            .captured_read_incompleteness()
+            .contains(&QueryReadIncomplete::StructureUnavailable(file.clone()))
+    );
+    assert!(
+        reads
+            .keys()
+            .iter()
+            .all(|key| !matches!(key, crate::analyzer::ReadKey::File { .. }))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon(
+    "#14723: a shared startup disk batch error blocked immutable revisions in resolve_live_oids"
+)]
+fn resolve_live_oids_preserves_revisions_when_disk_batch_fails() {
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+    use std::os::unix::fs::symlink;
+
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .with_git()
+        .file("revision.py", "disk_revision = 1\n")
+        .file("broken.py", "disk_broken = 1\n")
+        .build();
+    let revision_file = fixture.file("revision.py");
+    let broken_file = fixture.file("broken.py");
+
+    let base: Arc<dyn Project> = Arc::new(FilesystemProject::new(fixture.root()).unwrap());
+    let listing = base.all_files_with_omissions().unwrap();
+    let revision_oid = Oid::hash_object(ObjectType::Blob, b"pinned_revision = 3\n").unwrap();
+
+    // Cause an operational I/O error (ELOOP) on broken.py so the shared startup
+    // disk batch fails while immutable revisions stay authorized.
+    std::fs::remove_file(broken_file.abs_path()).unwrap();
+    symlink("broken.py", broken_file.abs_path()).unwrap();
+
+    let mut context = ephemeral_store_context(base.as_ref()).unwrap();
+    context.revision_blobs = Some(Arc::new(RevisionBlobIdentities::new(
+        vec![],
+        vec![(revision_file.rel_path().to_path_buf(), revision_oid)],
+    )));
+    let snapshot = WorkspaceBuildSnapshot::from_listing_with_revisions(
+        base.as_ref(),
+        context.liveness.as_deref(),
+        &[Language::Python],
+        listing,
+        context.revision_blobs.as_deref(),
+    );
+    assert!(
+        snapshot.batch_error.is_some(),
+        "expected operational ELOOP disk error in shared startup batch"
+    );
+    context.workspace_snapshot = Some(snapshot);
+
+    // A language/call with only immutable revisions must succeed cleanly.
+    let authorized_only = TreeSitterAnalyzer::<PythonAdapter>::resolve_live_oids(
+        base.as_ref(),
+        std::slice::from_ref(&revision_file),
+        &context,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        authorized_only.oids.get(&revision_file),
+        Some(&revision_oid)
+    );
+    assert!(authorized_only.incomplete.is_empty());
+    let live = context.live_paths.snapshot();
+    assert_eq!(live.oid_for_path(&revision_file), Some(revision_oid));
+
+    // A mixed call with immutable revisions and a failing disk file must still
+    // preserve revisions and isolate incompleteness to broken.py.
+    let mixed = TreeSitterAnalyzer::<PythonAdapter>::resolve_live_oids(
+        base.as_ref(),
+        &[revision_file.clone(), broken_file.clone()],
+        &context,
+        true,
+    )
+    .unwrap();
+    assert_eq!(mixed.oids.get(&revision_file), Some(&revision_oid));
+    assert!(!mixed.oids.contains_key(&broken_file));
+    assert!(!mixed.incomplete.contains(&revision_file));
+    assert!(mixed.incomplete.contains(&broken_file));
+    assert!(mixed.retired.contains(&broken_file));
+    let live = context.live_paths.snapshot();
+    assert_eq!(live.oid_for_path(&revision_file), Some(revision_oid));
+    assert_eq!(live.oid_for_path(&broken_file), None);
+}
+
+#[test]
+#[hardwon("#19173: a missing snapshot entry must not retire a live unplaceable source")]
+fn live_unplaceable_file_without_snapshot_withdraws_inventory() {
+    let _rules =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+    let (temp, analyzer) = analyzer(&[("sample.py", "value = 1\n")]);
+    let file = ProjectFile::new(temp.path().canonicalize().unwrap(), "sample.py");
+    let context = analyzer.store_context.clone();
+    context.live_paths.remove(std::iter::once(file.clone()));
+    assert!(context.live_paths.snapshot().oid_for_path(&file).is_none());
+    let mut snapshots = analyzer.selected_workspace_snapshots().as_ref().clone();
+    let incarnations = context
+        .store
+        .capture_workspace_projection_incarnations(&snapshots)
+        .unwrap();
+    let mut inventory = WorkspaceInventoryCompleteness::COMPLETE;
+    let adapter = PythonAdapter {
+        package_identity_unavailable: true,
+        ..Default::default()
+    };
+    TreeSitterAnalyzerCore::refresh_path_symbol_units(
+        analyzer.project.as_ref(),
+        &adapter,
+        &BTreeSet::from([file.clone()]),
+        &context,
+        &mut snapshots,
+        &incarnations,
+        &mut HashMap::default(),
+        &mut inventory,
+        analyzer.state.refused_sources.as_ref(),
+        &mut None,
+        &HashMap::default(),
+        &mut HashMap::default(),
+        None,
+        &Mutex::new(BTreeMap::new()),
+        &Mutex::new(BTreeSet::new()),
+    )
+    .expect("refresh path symbol units for the live unplaceable source");
+    assert!(!inventory.is_listed());
+    assert!(!inventory.indexed);
 }

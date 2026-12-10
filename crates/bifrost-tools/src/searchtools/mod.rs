@@ -126,7 +126,7 @@ use brokk_bifrost_analysis::path_utils::WorkspacePathSelector;
 
 use brokk_bifrost_core::path_utils::has_drive_letter_prefix;
 
-use brokk_bifrost_core::path_utils::contains_glob_syntax as is_glob_pattern;
+use brokk_bifrost_core::path_utils::selector_has_glob_syntax;
 
 use brokk_bifrost_core::path_utils::normalize_pattern;
 
@@ -170,6 +170,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 mod definitions;
+pub mod lsp;
 pub(crate) mod navigation;
 #[cfg(test)]
 mod navigation_schema_tests;
@@ -294,7 +295,7 @@ pub use crate::searchtools::scan_usages::ClassifyTestFilesParams;
 
 pub use crate::searchtools::scan_usages::ClassifyTestFilesResult;
 
-pub use brokk_bifrost_analysis::analyzer::store::resolution_operation::graph_stage::GraphFileSkipReason;
+pub use brokk_bifrost_store::analyzer::store::resolution_operation::graph_stage::GraphFileSkipReason;
 
 pub use crate::searchtools::scan_usages::ScanUsagesAbsenceCaveat;
 
@@ -438,7 +439,15 @@ pub use crate::searchtools::summaries::MostRelevantFilesResult;
 
 pub use crate::searchtools::summaries::SkimFile;
 
+pub use crate::searchtools::summaries::ReadCompleted;
+
 pub use crate::searchtools::summaries::SkimFilesResult;
+
+pub use crate::searchtools::summaries::SummaryIncompleteReason;
+
+pub use crate::searchtools::summaries::enforce_root_read_completion;
+
+pub use crate::searchtools::summaries::read_incomplete_notice;
 
 pub use crate::searchtools::summaries::SummariesParams;
 
@@ -461,6 +470,11 @@ pub use crate::searchtools::summaries::most_relevant_files_history_only;
 pub use crate::searchtools::summaries::most_relevant_files_with_cancellation;
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::searchtools::summaries::most_relevant_files_with_selected_exact_graph_builder;
+#[doc(hidden)]
+pub use crate::searchtools::summaries::{
+    MostRelevantFilesPreparationError, MostRelevantResolutionPreparation,
+    most_relevant_files_with_cancellation_and_prepare,
+};
 
 // Only the moved `#[cfg(test)]` test module reaches this name through the
 // `crate::searchtools::` path today; without a non-test crate consumer, a
@@ -889,19 +903,21 @@ fn resolve_file_patterns(
     let mut ambiguous_paths = Vec::new();
 
     for pattern in patterns {
-        let normalized = normalize_pattern(pattern.trim());
+        let trimmed = pattern.trim();
+        let normalized = normalize_pattern(trimmed);
         if normalized.is_empty() {
             continue;
         }
 
-        if is_glob_pattern(&normalized) {
+        if selector_has_glob_syntax(trimmed) {
             if let Ok(glob) = Pattern::new(&normalized) {
                 globs.push(glob);
             }
             continue;
         }
 
-        match resolver.resolve_literal(&normalized) {
+        // The literal keeps its native spelling, as `classify_selector` does.
+        match resolver.resolve_literal(trimmed) {
             ResolvedFileInput::File(file) => {
                 matched.insert(file);
                 continue;
@@ -910,6 +926,12 @@ fn resolve_file_patterns(
                 ambiguous_paths.push(item);
                 continue;
             }
+            // Owned paths select nothing; the typed refusal is reported by the
+            // tools whose result shape carries it. A blocked input claims the
+            // pattern: no module, directory or glob fallback runs for a refused
+            // or uncertain path.
+            ResolvedFileInput::AnalyzerOwned(_) => continue,
+            ResolvedFileInput::Blocked { .. } => continue,
             ResolvedFileInput::NotFound(_) => {
                 let module_resolution = has_go
                     .then(|| {
@@ -927,7 +949,12 @@ fn resolve_file_patterns(
                         ambiguous_paths.push(item);
                         continue;
                     }
-                    Some(ResolvedFileInput::NotFound(_)) | None => {}
+                    Some(
+                        ResolvedFileInput::AnalyzerOwned(_)
+                        | ResolvedFileInput::NotFound(_)
+                        | ResolvedFileInput::Blocked { .. },
+                    )
+                    | None => {}
                 }
             }
         }

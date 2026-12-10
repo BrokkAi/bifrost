@@ -4,22 +4,22 @@ mod tests {
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStageOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStageOutcome;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
 
     use crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::DenseSelectedMacroFixture;
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
 
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId;
 
@@ -70,12 +70,12 @@ mod tests {
             params![host.blob_id(),fixture.key.invocation.get()],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
             let source = SelectedResolutionLexicalSource::new_on_demand(&selection);
             let mut expected = source
-            .unsupported_gap_reasons(host.ordinal(), ResolutionSiteId::new(site), &live)
-            .unwrap()
-            .unwrap()
-            .into_iter()
-            .map(brokk_bifrost_analysis::analyzer::store::resolution_stage::codec::encode_semantic)
-            .collect::<Vec<_>>();
+                .unsupported_gap_reasons(host.ordinal(), ResolutionSiteId::new(site), &live)
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .map(brokk_bifrost_store::analyzer::store::resolution_stage::codec::encode_semantic)
+                .collect::<Vec<_>>();
             expected.sort_unstable();
             expected.dedup();
             assert!(!expected.is_empty());

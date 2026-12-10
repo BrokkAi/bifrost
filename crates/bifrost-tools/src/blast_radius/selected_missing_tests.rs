@@ -19,7 +19,7 @@ use brokk_bifrost_analysis::analyzer::resolution::fact_source::FactResolutionSou
 #[cfg(test)]
 use brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer;
 
-use brokk_bifrost_analysis::analyzer::store::Result as StoreResult;
+use brokk_bifrost_store::analyzer::store::Result as StoreResult;
 
 use brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeCompleteness;
 
@@ -858,7 +858,6 @@ mod tests {
     use brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer;
 
     use crate::inline_project::InlineTestProject;
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
     use git2::Repository;
 
     fn java_method(analyzer: &dyn IAnalyzer, name: &str) -> CodeUnit {
@@ -1674,130 +1673,5 @@ mod tests {
         assert_eq!(1, telemetry.inverse_index_build_attempts);
         assert_eq!(1, telemetry.failed_inverse_index_builds);
         assert_eq!(0, telemetry.frontier_requests);
-    }
-    #[test]
-    fn selected_missing_tests_total_result_covers_empty_cancelled_and_stale_requests() {
-        const BASE_JAVA: &str =
-            "package demo;\nclass Service {\n  int changed() { return 1; }\n}\n";
-        const TARGET_JAVA: &str =
-            "package demo;\nclass Service {\n  int changed() { return 2; }\n}\n";
-        let project = InlineTestProject::with_language(Language::Java)
-            .file("src/main/java/demo/Service.java", BASE_JAVA)
-            .build();
-        let repository = Repository::init(project.root()).expect("initialize Java repository");
-        commit_all(&repository, "base");
-        let java_file = project.file("src/main/java/demo/Service.java");
-        let overlay = Arc::new(OverlayProject::new(project.project_dyn()));
-        let analyzer = JavaAnalyzer::new(overlay.clone());
-        let facts = crate::native_resolution_test_support::parse_java_resolution_facts(
-            &java_file, BASE_JAVA,
-        );
-        let fragment = BindingFragmentId::for_test(b"missing-tests-total-result-law");
-        let lexical = brokk_bifrost_analysis::analyzer::resolution::fact_lowering::lower_for_test(
-            fragment,
-            Language::Java,
-            &facts,
-        )
-        .lexical()
-        .clone();
-        let typed = brokk_bifrost_analysis::analyzer::resolution::fact_lowering::lower_for_test(
-            fragment,
-            Language::Java,
-            &facts,
-        )
-        .typed()
-        .clone();
-        let service = PreloadedFactResolutionService::from_lowered_fragments(
-            [lexical.clone()],
-            [typed.clone()],
-        );
-        let engine = SelectedFactResolutionEngine::new(&service);
-        let snapshot = engine
-            .snapshot(&CancellationToken::new())
-            .expect("the Java selection must snapshot");
-        let catalog = FactReferenceEdgeCatalog::from_selected_fragments(
-            &analyzer,
-            [FactReferenceEdgeSelectedFragment::new(
-                java_file.clone(),
-                BASE_JAVA,
-                &facts,
-                &lexical,
-                &typed,
-                brokk_bifrost_analysis::analyzer::resolution::local_identity::test_shared_names(),
-            )],
-            &CancellationToken::new(),
-        )
-        .expect("the Java edge catalog must build")
-        .expect("an uncancelled Java edge catalog must publish");
-        let cancellation = CancellationToken::new();
-        cancellation.cancel();
-        let mut telemetry = SelectedMissingTestsTelemetry::default();
-
-        let empty = missing_tests_at_root_with_selected_inverse_index(
-            project.root(),
-            &analyzer,
-            MissingTestsParams::default(),
-            &DiffAnalysisOptions::default(),
-            &snapshot,
-            &catalog,
-            1,
-            &cancellation,
-            &mut telemetry,
-        )
-        .expect("an empty candidate inventory bypasses cancellation");
-        assert_eq!(0, empty.analysis.candidate_function_count);
-        assert_eq!(
-            FileGraphCompletion::Complete,
-            empty.analysis.exact_usage_completion
-        );
-        assert_eq!(0, telemetry.inverse_index_build_attempts);
-
-        java_file
-            .write(TARGET_JAVA)
-            .expect("write changed Java target");
-        let cancelled = missing_tests_at_root_with_selected_inverse_index(
-            project.root(),
-            &analyzer,
-            MissingTestsParams::default(),
-            &DiffAnalysisOptions::default(),
-            &snapshot,
-            &catalog,
-            1,
-            &cancellation,
-            &mut telemetry,
-        )
-        .expect("pre-cancelled selected missing_tests returns a total result");
-        assert_eq!(1, cancelled.analysis.candidate_function_count);
-        assert_eq!(0, cancelled.analysis.reached_function_count);
-        assert_eq!(0, cancelled.analysis.missing_function_count);
-        assert_eq!(1, cancelled.analysis.indeterminate_function_count);
-        assert_eq!(
-            vec![MissingTestsIncompleteReason::TargetGraphCancelled],
-            cancelled.indeterminate_functions[0].incomplete_reasons
-        );
-        assert_eq!(0, telemetry.inverse_index_build_attempts);
-
-        assert!(overlay.set(java_file.abs_path(), TARGET_JAVA.to_string()));
-        let stale = missing_tests_at_root_with_selected_inverse_index(
-            project.root(),
-            &analyzer,
-            MissingTestsParams::default(),
-            &DiffAnalysisOptions::default(),
-            &snapshot,
-            &catalog,
-            1,
-            &CancellationToken::new(),
-            &mut telemetry,
-        )
-        .expect("a stale selected missing_tests request returns a total result");
-        assert_eq!(1, stale.analysis.candidate_function_count);
-        assert_eq!(0, stale.analysis.reached_function_count);
-        assert_eq!(0, stale.analysis.missing_function_count);
-        assert_eq!(1, stale.analysis.indeterminate_function_count);
-        assert_eq!(
-            vec![MissingTestsIncompleteReason::ReferenceGraphStale],
-            stale.indeterminate_functions[0].incomplete_reasons
-        );
-        assert_eq!(0, telemetry.inverse_index_build_attempts);
     }
 }

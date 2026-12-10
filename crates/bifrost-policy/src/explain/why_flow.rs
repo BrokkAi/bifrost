@@ -283,9 +283,8 @@ pub(super) fn witness_node(witness: &BoundedWitness) -> RawNode {
 
 /// The finding's certainty as one obligation.
 ///
-/// A `possible` finding is may-evidence: the solver reported a path it could
-/// not prove exactly. That is `unknown` and never `failed`, and the reasons it
-/// carries are named rather than flattened into "possible".
+/// A possible finding may reflect solver uncertainty or a policy declaration.
+/// It is unknown, never failed, and its reasons remain visible.
 pub(super) fn certainty_node(finding: &PolicyFinding) -> RawNode {
     let reasons = finding.certainty().reasons();
     let outcome = if reasons.is_empty() {
@@ -297,13 +296,29 @@ pub(super) fn certainty_node(finding: &PolicyFinding) -> RawNode {
         finding.certainty().label(),
         reasons.iter().map(CertaintyReason::label),
     );
-    RawNode::new(
+    let mut node = RawNode::new(
         ExplanationNodeKind::CoverageObligation,
         outcome,
         "finding_certainty",
     )
     .with_expected("the reported path is definite")
-    .with_actual(actual)
+    .with_actual(actual);
+    // The authored reason gets its own node so other labels cannot consume
+    // its text allowance.
+    for reason in reasons {
+        if let CertaintyReason::PolicyDeclared { reason } = reason {
+            node.push_child(
+                RawNode::new(
+                    ExplanationNodeKind::CoverageObligation,
+                    ExplanationOutcome::Unknown,
+                    "policy_declared_certainty",
+                )
+                .with_expected("the policy reports definite findings")
+                .with_actual(reason),
+            );
+        }
+    }
+    node
 }
 
 /// The finding's proof state as one obligation.

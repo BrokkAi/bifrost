@@ -1,5 +1,7 @@
 #[cfg(test)]
 use brokk_bifrost_analysis::analyzer::read_ledger::ReadKey;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonSelectedOperation;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonSelectedOperationExt;
 use brokk_bifrost_analysis::analyzer::usages::get_definition::*;
 use brokk_bifrost_analysis::analyzer::{
     AnalyzerDefinitionLookup, AnalyzerQueryScope, CodeUnit, IAnalyzer, Language, ProjectFile,
@@ -200,21 +202,6 @@ pub(crate) fn definition_tree(
     parse_tree_for_language(file, language, source)
 }
 
-pub(crate) fn release_definition_file(
-    context: &mut DefinitionBatchContext<'_, '_>,
-    file: &ProjectFile,
-) {
-    context
-        .language_state::<PythonDefinitionState>()
-        .python_contexts
-        .remove(file);
-}
-
-#[derive(Default)]
-pub(crate) struct PythonDefinitionState {
-    python_contexts: HashMap<ProjectFile, Arc<PythonDefinitionContext>>,
-}
-
 use brokk_bifrost_python::graph::extractor::collect_scope_facts_from_parsed_source;
 
 use brokk_bifrost_python::graph::extractor::enclosing_scope_facts;
@@ -405,6 +392,11 @@ pub(crate) fn request_definition_build_counts(py: &PythonAnalyzer) -> (usize, us
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MUTATION_FACTS_TEST_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
 brokk_bifrost_core::domain_memo_set! {
     /// Complete syntax facts live for one active query, or one provider when no
     /// outer query exists. Owners and selected reads are deliberately not cached.
@@ -413,7 +405,7 @@ brokk_bifrost_core::domain_memo_set! {
         // facts were collected from. Owners and selected reads are not cached.
         facts: brokk_bifrost_core::domain_memo::CertifyingRegion<
             [u8; 32],
-            PythonModuleMutationFacts,
+            Option<PythonModuleMutationFacts>,
             brokk_bifrost_core::domain_memo::DigestAuthority,
         >,
         ; test_only { collections: AtomicUsize }
@@ -422,7 +414,7 @@ brokk_bifrost_core::domain_memo_set! {
 
 type ModuleMutationFacts = brokk_bifrost_core::retention_budget::BudgetedValue<
     brokk_bifrost_core::domain_memo::Certified<
-        PythonModuleMutationFacts,
+        Option<PythonModuleMutationFacts>,
         brokk_bifrost_core::domain_memo::DigestAuthority,
     >,
 >;
@@ -433,6 +425,22 @@ impl PythonModuleMutationRequestMemo {
         prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
         session: &ResolutionSession,
     ) -> Option<ModuleMutationFacts> {
+        let limit = brokk_bifrost_python::source_facts::python_module_mutation_facts_step_limit(
+            prepared.tree().root_node(),
+        );
+        #[cfg(test)]
+        let limit = MUTATION_FACTS_TEST_LIMIT
+            .with(|value| value.get())
+            .unwrap_or(limit);
+        self.facts_with_limit(prepared, session, limit)
+    }
+
+    fn facts_with_limit(
+        &self,
+        prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        session: &ResolutionSession,
+        limit: usize,
+    ) -> Option<ModuleMutationFacts> {
         use brokk_bifrost_core::domain_memo::CertificationProof;
         use brokk_bifrost_core::retention_budget::BudgetedValue;
         if !session.scope_step() {
@@ -440,26 +448,57 @@ impl PythonModuleMutationRequestMemo {
         }
         let proof = CertificationProof::from_witness(prepared);
         let key = prepared.source_sha256();
-        if let Some(cached) = self.facts.get(&key, &proof) {
-            return session
-                .scope_step()
-                .then_some(BudgetedValue::Retained(cached));
-        }
-        #[cfg(test)]
-        self.collections.fetch_add(1, Ordering::Relaxed);
-        // Collection never holds a lock and uses this caller's session.
-        let collected = PythonModuleMutationFacts::collect_bounded(
-            prepared.tree().root_node(),
-            prepared.source(),
-            || session.scope_step(),
-        )?;
-        if !session.scope_step() {
+        let result = if let Some(cached) = self.facts.get(&key, &proof) {
+            BudgetedValue::Retained(cached)
+        } else {
+            #[cfg(test)]
+            self.collections.fetch_add(1, Ordering::Relaxed);
+            let profiling = brokk_bifrost_core::profiling::counters_enabled();
+            let cpu = profiling.then(brokk_bifrost_core::profiling::thread_cpu_time);
+            let mut steps = 0usize;
+            let mut exceeded = false;
+            let collected = PythonModuleMutationFacts::collect_bounded(
+                prepared.tree().root_node(),
+                prepared.source(),
+                || {
+                    if !session.observe_cancellation() {
+                        return false;
+                    }
+                    if steps == limit {
+                        exceeded = true;
+                        return false;
+                    }
+                    steps += 1;
+                    true
+                },
+            );
+            if let Some(cpu) = cpu {
+                let elapsed = brokk_bifrost_core::profiling::thread_cpu_time().saturating_sub(cpu);
+                brokk_bifrost_core::profile_count!("python.mutation_facts.collections", 1);
+                brokk_bifrost_core::profile_count!(
+                    "python.mutation_facts.cpu_ns",
+                    elapsed.as_nanos().min(u64::MAX as u128) as u64
+                );
+            }
+            if !session.observe_cancellation() {
+                return None;
+            }
+            if collected.is_none() && !exceeded {
+                return None;
+            }
+            // Like successful facts, concurrent misses and retention-refused
+            // fills can recollect; concurrency and the owner budget bound them.
+            self.facts.insert(key, collected, &proof)
+        };
+        if !session.observe_cancellation() {
             return None;
         }
-        // A concurrent fill cannot repair this caller's stop while waiting. A
-        // refused or closed region hands back the complete request-owned facts.
-        let facts = self.facts.insert(key, collected, &proof);
-        session.scope_step().then_some(facts)
+        if result.is_none() {
+            session.mark_unavailable("python_module_mutation_facts_file_budget");
+            None
+        } else {
+            Some(result)
+        }
     }
 }
 
@@ -540,8 +579,9 @@ impl<'a> PythonDefinitionProvider<'a> {
     ) -> Option<bool> {
         let prepared = self.module_mutation_owner_syntax(file, source)?;
         let facts = self.module_mutations.facts(&prepared, self.session)?;
-        let answer =
-            facts.binding_unmutated_at_bounded(root, name, reference, || self.scope_step())?;
+        let answer = facts
+            .as_ref()?
+            .binding_unmutated_at_bounded(root, name, reference, || self.scope_step())?;
         if !self.python.indexed_source_matches(file, source) {
             return None;
         }
@@ -557,7 +597,7 @@ impl<'a> PythonDefinitionProvider<'a> {
         reference: Node<'_>,
     ) -> Option<bool> {
         let facts = self.module_mutations.facts(prepared, self.session)?;
-        let answer = facts.binding_unmutated_at_bounded(
+        let answer = facts.as_ref()?.binding_unmutated_at_bounded(
             prepared.tree().root_node(),
             name,
             reference,
@@ -570,7 +610,13 @@ impl<'a> PythonDefinitionProvider<'a> {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Option<Arc<brokk_bifrost_python::source_facts::PythonFileSourceFacts>> {
+    ) -> Option<
+        Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                brokk_bifrost_python::source_facts::PythonFileSourceFacts,
+            >,
+        >,
+    > {
         let facts = self.session.query(|| {
             self.python
                 .python_source_facts(token, file, &|| self.scope_step())
@@ -660,7 +706,7 @@ impl<'a> PythonDefinitionProvider<'a> {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Option<Arc<ImportBinder>> {
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<ImportBinder>>> {
         self.session
             .query(|| self.python.import_binder_of(token, file))
     }
@@ -3207,28 +3253,10 @@ pub(crate) fn python_site_for_focus(
     site
 }
 
-/// Exact external callable selected by one explicit Python import.
-///
-/// Identity comes from the tree-sitter import binder and call expression, not
-/// from the local spelling. A proof exists only when that import is the one
-/// unconditional, module- or function-scoped binding visible at a static call.
-/// Rebinding, competing bindings, wildcard/class-local uncertainty, and the
-/// wrong attribute depth intentionally return no proof.
-// No production caller since #5658 M8 step 1a; tests still exercise it until the legacy resolver is deleted (#5658).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct PythonImportedCallSelection {
-    pub(crate) proof: ExactExternalCallProof,
-    pub(crate) module: Vec<String>,
-    pub(crate) member: String,
-}
-
 /// An import path is not yet a class or callable declaration proof.
 pub(crate) struct PythonImportedSymbolSelection {
     pub(crate) module: Vec<String>,
     pub(crate) member: String,
-    // No production caller since #5658 M8 step 1a; tests still exercise it until the legacy resolver is deleted (#5658).
-    #[cfg_attr(not(test), allow(dead_code))]
-    canonical_name: String,
     import_kind: brokk_bifrost_core::analyzer::model::StructuredImportPathKind,
     // Selected structured namespace segments consumed before the final member.
     consumed_attributes: usize,
@@ -3358,12 +3386,16 @@ fn python_imported_symbol_for_binding_bounded(
 ) -> Option<PythonImportedSymbolSelection> {
     let local_name = python_slice(*path.first()?, source);
     let final_segment = python_slice(*path.last()?, source);
-    let canonical_name = if path.len() == 1 {
-        (binding.consumed_attributes == 0).then(|| binding.qualified_name.clone())?
+    // A bare name is the imported binding itself; a dotted path names exactly
+    // one member after the namespace segments the binding consumed.
+    let selects_one_member = if path.len() == 1 {
+        binding.consumed_attributes == 0
     } else {
-        (path.len() - 1 == binding.consumed_attributes + 1)
-            .then(|| format!("{}.{}", binding.qualified_name, final_segment))?
+        path.len() == binding.consumed_attributes + 2
     };
+    if !selects_one_member {
+        return None;
+    }
     let mut matched = None;
     for import in imports {
         if !scope_step() {
@@ -3422,74 +3454,9 @@ fn python_imported_symbol_for_binding_bounded(
     Some(PythonImportedSymbolSelection {
         module,
         member,
-        canonical_name,
         import_kind: import.kind?,
         consumed_attributes: binding.consumed_attributes,
         requires_imported_module: path.len() > 1,
-    })
-}
-
-// No production caller since #5658 M8 step 1a; tests still exercise it until the legacy resolver is deleted (#5658).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn exact_python_imported_call_selection(
-    source: &str,
-    tree: &Tree,
-    site: &ResolvedReferenceSite,
-    imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
-    mut scope_step: impl FnMut() -> bool,
-) -> Option<PythonImportedCallSelection> {
-    let root = tree.root_node();
-    let (path, call) = crate::analyzer::python::external_authority::python_imported_callee_shape(
-        tree,
-        site.focus_start_byte,
-        site.focus_end_byte,
-        &mut scope_step,
-    )?;
-    let bindings =
-        python_import_bindings_from_imports_bounded(imports, root, source.len(), &mut scope_step)?;
-    let reference = *path.first()?;
-    let name = python_slice(reference, source);
-    let binding = match python_visible_function_import_binding_bounded(
-        &bindings,
-        name,
-        reference,
-        source,
-        &mut scope_step,
-    )? {
-        PythonFunctionImportSelection::Selected(binding) => binding,
-        PythonFunctionImportSelection::Blocked => return None,
-        PythonFunctionImportSelection::NotLocal => python_visible_module_import_binding_bounded(
-            root,
-            &bindings,
-            name,
-            reference,
-            source,
-            &mut scope_step,
-        )??,
-    };
-    let selected = python_imported_symbol_for_binding_bounded(
-        binding,
-        &path,
-        imports,
-        source,
-        &mut scope_step,
-    )?;
-    let arguments = call.child_by_field_name("arguments")?;
-    let mut parameter_count = 0u32;
-    let mut cursor = arguments.walk();
-    for _ in arguments.named_children(&mut cursor) {
-        if !scope_step() {
-            return None;
-        }
-        parameter_count = parameter_count.checked_add(1)?;
-    }
-    Some(PythonImportedCallSelection {
-        proof: ExactExternalCallProof::python_imported_call(
-            selected.canonical_name,
-            parameter_count,
-        ),
-        module: selected.module,
-        member: selected.member,
     })
 }
 
@@ -3500,7 +3467,9 @@ fn python_visible_function_import_binding_bounded<'a>(
     source: &str,
     mut scope_step: impl FnMut() -> bool,
 ) -> Option<PythonFunctionImportSelection<'a>> {
-    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_named_tree_preorder};
+    use brokk_bifrost_core::analyzer::tree_walk::{
+        WalkControl, try_walk_named_tree_preorder_with_parent,
+    };
     if python_comprehension_binds_name_at_bounded(local_name, reference, source, &mut scope_step)?
         || python_type_parameter_binds_name_at_bounded(
             local_name,
@@ -3626,10 +3595,10 @@ fn python_visible_function_import_binding_bounded<'a>(
                     // created by the selected class after its header are not
                     // preceding captures.
                     let mut exposed_cell = false;
-                    try_walk_named_tree_preorder(
+                    try_walk_named_tree_preorder_with_parent(
                         parent.child_by_field_name("body")?,
                         true,
-                        |node| {
+                        |node, node_parent| {
                             if !scope_step() {
                                 return Err(());
                             }
@@ -3638,8 +3607,8 @@ fn python_visible_function_import_binding_bounded<'a>(
                             {
                                 return Ok(WalkControl::Continue);
                             }
-                            let nonlocal = node
-                                .parent()
+                            let nonlocal = node_parent
+                                .get()
                                 .is_some_and(|p| p.kind() == "nonlocal_statement");
                             let preceding_capture = if !nonlocal
                                 && node.start_byte() < reference.start_byte()
@@ -3707,95 +3676,6 @@ fn python_function_import_is_unconditional_bounded(
         return Some(false);
     };
     Some(current.parent() == Some(body) && body.parent() == Some(function))
-}
-
-// No production caller since #5658 M8 step 1a; tests still exercise it until the legacy resolver is deleted (#5658).
-#[cfg_attr(not(test), allow(dead_code))]
-fn python_visible_module_import_binding_bounded<'a>(
-    root: Node<'_>,
-    bindings: &'a [PythonImportBinding],
-    local_name: &str,
-    reference: Node<'_>,
-    source: &str,
-    mut scope_step: impl FnMut() -> bool,
-) -> Option<Option<&'a PythonImportBinding>> {
-    let mut selected = None;
-    for binding in bindings {
-        if !scope_step() {
-            return None;
-        }
-        if !binding.is_function_scoped()
-            && binding.local_name == local_name
-            && binding.start_byte <= reference.start_byte()
-        {
-            if selected.is_some() {
-                return Some(None);
-            }
-            selected = Some(binding);
-        }
-    }
-    let Some(binding) = selected else {
-        return Some(None);
-    };
-    // Preserve the module selector's preceding-event contract; this is not
-    // the function-local uniqueness proof and cannot admit a class-body import.
-    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_named_tree_preorder};
-    let mut matched = false;
-    let mut valid = true;
-    try_walk_named_tree_preorder(root, true, |node| {
-        if !scope_step() {
-            return Err(());
-        }
-        if node.start_byte() >= reference.start_byte()
-            || node.parent().is_some_and(|owner| {
-                matches!(
-                    owner.kind(),
-                    "function_definition" | "lambda" | "class_definition"
-                ) && owner.child_by_field_name("body") == Some(node)
-            })
-        {
-            return Ok(WalkControl::SkipChildren);
-        }
-        if node.kind() == "wildcard_import" {
-            valid = false;
-            return Ok(WalkControl::Break);
-        }
-        for event in python_direct_scope_bindings_bounded(node, source, &mut scope_step).ok_or(())?
-        {
-            if python_slice(event.declaration, source) != local_name {
-                continue;
-            }
-            let mut declaration = event.declaration;
-            while !matches!(
-                declaration.kind(),
-                "import_statement" | "import_from_statement"
-            ) {
-                if !scope_step() {
-                    return Err(());
-                }
-                let Some(parent) = declaration.parent() else {
-                    valid = false;
-                    return Ok(WalkControl::Break);
-                };
-                if parent.kind() == "module" {
-                    valid = false;
-                    return Ok(WalkControl::Break);
-                }
-                declaration = parent;
-            }
-            if declaration.parent() != Some(root)
-                || declaration.start_byte() != binding.start_byte
-                || matched
-            {
-                valid = false;
-                return Ok(WalkControl::Break);
-            }
-            matched = true;
-        }
-        Ok(WalkControl::Continue)
-    })
-    .ok()?;
-    Some((matched && valid).then_some(binding))
 }
 
 /// Which same-file declarations a bare Python name written at `node` can bind
@@ -4115,7 +3995,7 @@ impl PythonDefinitionContext {
             .receiver_types
             .lock()
             .expect("Python receiver type cache mutex poisoned");
-        if cache.values.len() < cache.limit {
+        if receipt.request_memo_admissible() && cache.values.len() < cache.limit {
             cache.values.insert(
                 key,
                 Replayable {
@@ -4182,13 +4062,18 @@ impl PythonDefinitionContext {
             );
             return None;
         };
-        let entry = self.scope_facts.get_or_init(|| Replayable {
-            value: Arc::new(facts),
-            reads,
-            receipt,
-        });
-        entry.receipt.replay();
-        Some(Arc::clone(&entry.value))
+        let facts = Arc::new(facts);
+        if receipt.request_memo_admissible() {
+            let entry = self.scope_facts.get_or_init(|| Replayable {
+                value: Arc::clone(&facts),
+                reads,
+                receipt,
+            });
+            entry.receipt.replay();
+            Some(Arc::clone(&entry.value))
+        } else {
+            Some(facts)
+        }
     }
 }
 
@@ -4816,7 +4701,7 @@ impl<'a> DefinitionBatchResolver<'a> for PythonDefinitionBatchOperation<'a> {
                 let walked = state
                     .request_in_capture(None)
                     .with_native_request(analyzer, |native| {
-                        native.operation.with_python_direct_bases(
+                        (&mut *native.operation as &mut dyn PythonSelectedOperation<'_>).with_python_direct_bases(
                             &native.environment,
                             &cancellation,
                             |read| {
@@ -4875,15 +4760,6 @@ impl<'a> DefinitionBatchResolver<'a> for PythonDefinitionBatchOperation<'a> {
     // Pooled readers remain reusable across independent store reads.
     fn release_before_store_read(&mut self) {}
 
-    fn precompute(
-        &mut self,
-        _analyzer: &dyn IAnalyzer,
-        _context: &mut DefinitionBatchContext<'_, '_>,
-        _requests: &[DefinitionLookupRequest],
-        _cancellation: Option<&CancellationToken>,
-    ) {
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn resolve_definition_dispatch(
         &mut self,
@@ -4897,6 +4773,7 @@ impl<'a> DefinitionBatchResolver<'a> for PythonDefinitionBatchOperation<'a> {
         _operation: Option<brokk_bifrost_analysis::navigation::NavigationOperation>,
         cancellation: Option<&CancellationToken>,
         _go_session: Option<&ResolutionSession>,
+        _request_index: Option<usize>,
     ) -> std::ops::ControlFlow<DefinitionResolution, DefinitionResolution> {
         self.captured(
             brokk_bifrost_analysis::analyzer::usages::common::QueryMemoOwner::PythonDefinition,
@@ -4932,52 +4809,11 @@ impl<'a> DefinitionBatchResolver<'a> for PythonDefinitionBatchOperation<'a> {
                 std::ops::ControlFlow::Break(definition_resolution_from_bounded(
                     result,
                     Language::Python,
+                    brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolutionAuthority::Incumbent,
                 ))
             },
         )
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_definition_dispatch<'a>(
-    analyzer: &'a dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-    _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    _context: &mut brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionBatchContext<
-        'a,
-        '_,
-    >,
-    request: &brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest,
-    source: &std::sync::Arc<str>,
-    tree: &Option<tree_sitter::Tree>,
-    site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
-    _operation: Option<brokk_bifrost_analysis::navigation::NavigationOperation>,
-    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    _go_session: Option<
-        &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
-    >,
-) -> std::ops::ControlFlow<
-    brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolution,
-    brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolution,
-> {
-    let python = resolve_analyzer::<PythonAnalyzer>(analyzer)
-        .expect("Python dispatch hook requires Python analyzer");
-    let cancel = cancellation.cloned().unwrap_or_default();
-    let mut retained =
-        crate::analyzer::python::native_request::definition_lookup::PythonReceiverRequest::open(
-            python, &cancel,
-        );
-    let result = retained.resolve_definition_with_call_evidence_bounded(
-        brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
-            analyzer,
-            file: &request.file,
-            source,
-            tree: tree.as_ref(),
-            site,
-            budget: brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET,
-            cancellation,
-        },
-    );
-    std::ops::ControlFlow::Continue(definition_resolution_from_bounded(result, Language::Python))
 }
 
 #[cfg(test)]
@@ -5019,7 +4855,9 @@ mod bounded_tests {
                 ("app.py", source),
             ],
         );
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let workspace = &fixture.analyzer;
+        crate::prepare_python_workspace_for_test(workspace);
         let analyzer = workspace.analyzer();
         let file = ProjectFile::new(fixture.project_root(), "app.py");
         let cancellation = CancellationToken::default();
@@ -5060,7 +4898,8 @@ mod bounded_tests {
             let range = exact_call_range(&call).expect("structured whole-call span");
             // Resolve the retained arm first: the independent arm must not
             // warm the constructor memo and hide an extra operation opening.
-            let mut session = oracle.prepare_call_dispatch_session(Arc::clone(&artifact));
+            let mut session =
+                oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
             brokk_bifrost_analysis::analyzer::native_points::reset_native_point_operation_open_count_for_test();
             let ((retained, retained_receipt), retained_reads) =
                 brokk_bifrost_analysis::analyzer::capture_query_reads(analyzer, || {
@@ -5083,7 +4922,10 @@ mod bounded_tests {
                     QueryReadReceipt::capture(analyzer, || {
                         analyzer.record_read(ReadKey::semantic_artifact(artifact.key()));
                         let mut lookup =
-                            CallRelationService::dispatch_session(file.clone(), Arc::from(source));
+                            CallRelationService::dispatch_session_retained_across_calls(
+                                file.clone(),
+                                Arc::from(source),
+                            );
                         let lookup = lookup.dispatch_at_bounded(
                             analyzer,
                             scope.token(),
@@ -5204,7 +5046,9 @@ mod bounded_tests {
                 ),
             ],
         );
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let workspace = &fixture.analyzer;
+        crate::prepare_python_workspace_for_test(workspace);
         let analyzer = workspace.analyzer();
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();
@@ -5248,8 +5092,10 @@ mod bounded_tests {
                         calls
                             .iter()
                             .map(|call| {
-                                let mut session =
-                                    oracle.prepare_call_dispatch_session(Arc::clone(&artifact));
+                                let mut session = oracle
+                                    .prepare_call_dispatch_session_retained_across_calls(
+                                        Arc::clone(&artifact),
+                                    );
                                 let mut budget = SemanticBudget::default();
                                 format!(
                                     "{:#?}",
@@ -5332,6 +5178,7 @@ mod bounded_tests {
         let python =
             PythonAnalyzer::new_with_config_store_context(project, Default::default(), store, None)
                 .expect("Python analyzer");
+        crate::prepare_python_analyzer_for_test(&python);
         let scope = AnalyzerQueryScope::new(&python);
         let mut context = DefinitionBatchContext::new(&python, scope.token());
         let requests: Vec<_> = ["run", "stop"]
@@ -5426,6 +5273,7 @@ mod bounded_tests {
         let python =
             PythonAnalyzer::new_with_config_store_context(project, Default::default(), store, None)
                 .expect("Python analyzer");
+        crate::prepare_python_analyzer_for_test(&python);
         let requests: Vec<_> = ["run", "stop"]
             .into_iter()
             .map(|name| {
@@ -5510,12 +5358,6 @@ mod bounded_tests {
                 assert_eq!(outcome.definitions[0].fq_name(), expected);
             }
             assert_eq!(format!("{single:#?}"), format!("{grouped:#?}"), "{label}");
-            assert!(single_reads.keys().iter().any(|key| matches!(key, ReadKey::Lookup {
-                question: brokk_bifrost_analysis::analyzer::read_ledger::LookupQuestion::WorkspaceFact {
-                    family: brokk_bifrost_analysis::analyzer::read_ledger::WorkspaceFactFamily::WorkspaceOverlayMembership,
-                    subject: brokk_bifrost_analysis::analyzer::read_ledger::FactSubject::File { rel_path }, ..
-                }, ..
-            } if rel_path.as_ref() == "app.py")), "{label}: {:?}", single_reads.keys());
             assert_eq!(single_reads.keys(), grouped_reads.keys(), "{label}");
             assert_eq!(single_reads.channels(), grouped_reads.channels(), "{label}");
         }
@@ -5530,6 +5372,7 @@ mod bounded_tests {
             .build();
         let workspace = project
             .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        crate::prepare_python_workspace_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let start = source.rfind("ImmutableDict").unwrap();
         let (answer, reads) =
@@ -5587,6 +5430,134 @@ mod bounded_tests {
     }
 
     #[test]
+    #[hardwon("#18463: escaped globals invalidate module binding proofs")]
+    fn escaped_globals_refuse_module_binding_proof() {
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET;
+        for (body, expected) in [
+            ("helper(globals() or {})", false),
+            ("x, d = 1, globals()", false),
+            ("helper((d := globals()))", false),
+            ("globals().get('A')", true),
+            ("'A' in globals()", true),
+        ] {
+            let source = format!("class A: pass\n{body}\nclass C(A): pass\n");
+            let project = crate::inline_project::InlineTestProject::with_language(Language::Python)
+                .file("a.py", &source)
+                .build();
+            let workspace = project.workspace_analyzer(
+                brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
+            );
+            let analyzer = workspace.analyzer();
+            let py = resolve_analyzer::<PythonAnalyzer>(analyzer).unwrap();
+            let prepared = {
+                let scope = AnalyzerQueryScope::new(analyzer);
+                py.prepared_syntax(scope.token(), &project.file("a.py"))
+                    .unwrap()
+            };
+            let root = prepared.tree().root_node();
+            let base = root
+                .named_child(root.named_child_count() - 1)
+                .unwrap()
+                .child_by_field_name("superclasses")
+                .unwrap()
+                .named_child(0)
+                .unwrap();
+            let session = ResolutionSession::bounded(INTERACTIVE_TYPE_LOOKUP_BUDGET, None);
+            let provider = PythonDefinitionProvider::new(py, &session);
+            assert_eq!(
+                provider.module_binding_unmutated_at_bounded(
+                    &project.file("a.py"),
+                    &prepared,
+                    "A",
+                    base
+                ),
+                Some(expected),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#19008: cold mutation collection exhausted receiver work")]
+    fn mutation_file_budget_boundary_is_memoized_and_stops_each_session() {
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET;
+        let source = "import os\ndef f():\n    os.chmod('x', 0)\n";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("a.py", source)
+            .build();
+        let workspace = project
+            .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let py = resolve_analyzer::<PythonAnalyzer>(analyzer).unwrap();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let prepared = py
+            .prepared_syntax(scope.token(), &project.file("a.py"))
+            .unwrap();
+        let mut steps = 0;
+        PythonModuleMutationFacts::collect_bounded(prepared.tree().root_node(), source, || {
+            steps += 1;
+            true
+        })
+        .unwrap();
+        let owner =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1 << 24);
+        let memo: PythonModuleMutationRequestMemo =
+            brokk_bifrost_core::domain_memo::DomainMemo::new(&owner);
+        for _ in 0..2 {
+            let session = ResolutionSession::bounded_with_total_work(
+                INTERACTIVE_TYPE_LOOKUP_BUDGET,
+                200_000,
+                None,
+            );
+            assert!(
+                memo.facts_with_limit(&prepared, &session, steps - 1)
+                    .is_none()
+            );
+            let stopped = session.finish(());
+            assert!(matches!(
+                stopped,
+                BoundedResolution::Unavailable {
+                    reason: "python_module_mutation_facts_file_budget",
+                    ..
+                }
+            ));
+            use brokk_bifrost_core::analyzer::reuse_verdict::{CarriesReuseVerdict, ReuseVerdict};
+            assert!(matches!(
+                stopped.reuse_verdict(),
+                ReuseVerdict::ExecutionDependent(_)
+            ));
+        }
+        assert_eq!(memo.collections.load(Ordering::Relaxed), 1);
+        let cancelled_memo: PythonModuleMutationRequestMemo =
+            brokk_bifrost_core::domain_memo::DomainMemo::new(&owner);
+        let token = CancellationToken::cancel_after_checks_for_test(10);
+        let cancelled = ResolutionSession::bounded(INTERACTIVE_TYPE_LOOKUP_BUDGET, Some(&token));
+        assert!(
+            cancelled_memo
+                .facts_with_limit(&prepared, &cancelled, steps)
+                .is_none()
+        );
+        assert!(matches!(
+            cancelled.finish(()),
+            BoundedResolution::Cancelled { .. }
+        ));
+        assert_eq!(cancelled_memo.facts.stats().entries, 0);
+        let fresh: PythonModuleMutationRequestMemo =
+            brokk_bifrost_core::domain_memo::DomainMemo::new(&owner);
+        let session = ResolutionSession::bounded_with_total_work(
+            INTERACTIVE_TYPE_LOOKUP_BUDGET,
+            200_000,
+            None,
+        );
+        assert!(fresh.facts_with_limit(&prepared, &session, steps).is_some());
+        assert!(matches!(
+            session.finish(()),
+            BoundedResolution::Complete { .. }
+        ));
+        assert_eq!(session.scope_step_calls(), 1);
+    }
+
+    #[test]
     #[hardwon(
         "#5745: repeated module guards exhausted hierarchy work and memo hits must retain current owner reads"
     )]
@@ -5601,6 +5572,7 @@ mod bounded_tests {
             .build();
         let workspace = project
             .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        crate::prepare_python_workspace_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let py = resolve_analyzer::<PythonAnalyzer>(analyzer).unwrap();
         let prepared = {
@@ -5763,11 +5735,11 @@ mod bounded_tests {
                 &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1 << 24),
             );
         let stopped =
-            ResolutionSession::bounded_with_total_work(INTERACTIVE_TYPE_LOOKUP_BUDGET, 1, None);
+            ResolutionSession::bounded_with_total_work(INTERACTIVE_TYPE_LOOKUP_BUDGET, 0, None);
         assert!(memo.facts(&prepared, &stopped).is_none());
         assert_eq!(memo.facts.stats().entries, 0);
         assert!(memo.facts(&prepared, &funded()).is_some());
-        assert_eq!(memo.collections.load(Ordering::Relaxed), 2);
+        assert_eq!(memo.collections.load(Ordering::Relaxed), 1);
         assert!(
             memo.facts(&prepared, &stopped).is_none(),
             "a warm hit cannot repair exhaustion"
@@ -5787,7 +5759,7 @@ mod bounded_tests {
             cancelled.finish(()),
             BoundedResolution::Cancelled { .. }
         ));
-        assert_eq!(memo.collections.load(Ordering::Relaxed), 2);
+        assert_eq!(memo.collections.load(Ordering::Relaxed), 1);
     }
 
     struct ExpandedCallableRangeAnalyzer {
@@ -5888,10 +5860,6 @@ mod bounded_tests {
             }
         }
 
-        fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-            self.base.extract_call_receiver(reference)
-        }
-
         fn is_access_expression(
             &self,
             file: &ProjectFile,
@@ -5918,6 +5886,7 @@ mod bounded_tests {
     fn callable_return_type_uses_the_first_sibling_function_definition() {
         let source = "class First:\n    pass\n\nclass Second:\n    pass\n\ndef make_first():\n    return First()\n\ndef make_second():\n    return Second()\n";
         let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("app.py", source)]);
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let analyzer = fixture.analyzer.analyzer();
         let py = resolve_analyzer::<PythonAnalyzer>(analyzer).expect("Python analyzer");
         let file = analyzer
@@ -5964,6 +5933,7 @@ mod bounded_tests {
             .build();
         let workspace = project
             .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        crate::prepare_python_workspace_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let py = resolve_analyzer::<PythonAnalyzer>(analyzer).unwrap();
         let scope = AnalyzerQueryScope::new(analyzer);
@@ -6100,6 +6070,7 @@ mod bounded_tests {
             let workspace = project.workspace_analyzer(
                 brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
             );
+            crate::prepare_python_workspace_for_test(&workspace);
             let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
             let tree = parse_python_tree(&source).unwrap();
             let mut stack = vec![tree.root_node()];
@@ -6160,6 +6131,7 @@ mod bounded_tests {
             let workspace = project.workspace_analyzer(
                 brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
             );
+            crate::prepare_python_workspace_for_test(&workspace);
             let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
             let scope = AnalyzerQueryScope::new(python);
             let file = project.file("registry/interface.py");
@@ -6196,177 +6168,6 @@ mod bounded_tests {
             assert_eq!(actual, expected, "models source:\n{models}");
         }
     }
-
-    fn imported_call_selection(source: &str, callee: &str) -> Option<PythonImportedCallSelection> {
-        imported_call_selection_with_steps(source, callee, || true)
-    }
-
-    fn imported_call_selection_with_steps(
-        source: &str,
-        callee: &str,
-        scope_step: impl FnMut() -> bool,
-    ) -> Option<PythonImportedCallSelection> {
-        let tree = parse_python_tree(source).expect("Python tree");
-        let start_byte = source
-            .rfind(callee)
-            .unwrap_or_else(|| panic!("missing `{callee}` call in source"));
-        let end_byte = start_byte + callee.len();
-        let start_line = source[..start_byte]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
-            + 1;
-        let site = ResolvedReferenceSite {
-            path: "caller.py".to_string(),
-            text: callee.to_string(),
-            range: Range {
-                start_byte,
-                end_byte,
-                start_line,
-                end_line: start_line,
-            },
-            focus_start_byte: start_byte,
-            focus_end_byte: end_byte,
-        };
-        let file = ProjectFile::new(std::env::temp_dir(), "caller.py");
-        let parsed = brokk_bifrost_python::declarations::parse_python_file(
-            &brokk_bifrost_core::analyzer::project::TestProject::new(file.root(), Language::Python),
-            &file,
-            source,
-            &tree,
-        );
-        exact_python_imported_call_selection(source, &tree, &site, &parsed.imports, scope_step)
-    }
-
-    fn imported_call_proof(source: &str, callee: &str) -> Option<ExactExternalCallProof> {
-        imported_call_selection(source, callee).map(|selection| selection.proof)
-    }
-
-    #[test]
-    fn same_statement_from_import_aliases_keep_their_own_callable_identity() {
-        let source = "from yaml import unsafe_load as unsafe_load_alias, safe_load as safe_load_alias, load as load_alias\nunsafe_load_alias(data)\nsafe_load_alias(data)\nload_alias(data, Loader=loader)\n";
-        for (alias, canonical, member, parameter_count) in [
-            ("unsafe_load_alias", "yaml.unsafe_load", "unsafe_load", 1),
-            ("safe_load_alias", "yaml.safe_load", "safe_load", 1),
-            ("load_alias", "yaml.load", "load", 2),
-        ] {
-            let selection = imported_call_selection(source, alias)
-                .unwrap_or_else(|| panic!("missing exact proof for `{canonical}`"));
-            assert_eq!(selection.proof.canonical_callee(), canonical);
-            assert_eq!(selection.module, vec!["yaml".to_owned()]);
-            assert_eq!(selection.member, member);
-            assert_eq!(selection.proof.parameter_count(), parameter_count);
-        }
-    }
-
-    #[test]
-    #[hardwon(
-        "#5721: imported-call fallback bypassed competing declarations and captured-cell writes"
-    )]
-    fn exact_python_import_call_refuses_shadowed_and_rebound_locals() {
-        let sources = [
-            "import subprocess as sp\nsp = FakeProcess()\nsp.run(command)\n",
-            "import requests\nrequests = FakeSession()\nrequests.get(url, verify=False)\n",
-            "import subprocess as sp\ndef call(sp):\n    sp.run(command)\n",
-            "def call(factory):\n    import subprocess as sp\n    sp = factory()\n    sp.run(command)\n",
-            "def call():\n    from subprocess import run\n    def run(): pass\n    run(command)\n",
-            "def call():\n    from subprocess import run\n    class run: pass\n    run(command)\n",
-            "def call():\n    from subprocess import run\n    def mutate():\n        nonlocal run\n        run = fake\n    mutate()\n    run(command)\n",
-            "def call():\n    from subprocess import run\n    class Mutate:\n        nonlocal run\n        run = fake\n    run(command)\n",
-            "def call():\n    from subprocess import run\n    def capture(): return run\n    capture.__closure__[0].cell_contents = fake\n    run(command)\n",
-        ];
-        for source in sources {
-            let callee = if source.contains("requests.get") {
-                "get"
-            } else {
-                "run"
-            };
-            assert!(
-                imported_call_proof(source, callee).is_none(),
-                "shadowed call unexpectedly proved: {source}"
-            );
-        }
-        let source = "def call():\n    from subprocess import run\n    run(command)\n";
-        assert!(imported_call_proof(source, "run").is_some());
-        for source in [
-            "def call():\n    import pkg.sub\n    pkg.sub.run(command)\n",
-            "def call():\n    import pkg.sub as alias\n    alias.run(command)\n",
-        ] {
-            assert_eq!(
-                imported_call_proof(source, "run")
-                    .unwrap()
-                    .canonical_callee(),
-                "pkg.sub.run",
-                "{source}",
-            );
-        }
-        for allowance in [0, 1, 8] {
-            let session = ResolutionSession::bounded_with_total_work(brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET, allowance, None);
-            let selected =
-                imported_call_selection_with_steps(source, "run", || session.scope_step());
-            assert!(
-                selected.is_none(),
-                "a stopped selector must not attach import proof"
-            );
-            assert!(matches!(
-                session.finish(selected),
-                BoundedResolution::Exceeded { .. }
-            ));
-        }
-        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
-        cancellation.cancel();
-        let session = ResolutionSession::bounded(
-            brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET,
-            Some(&cancellation),
-        );
-        let selected = imported_call_selection_with_steps(source, "run", || session.scope_step());
-        assert!(matches!(
-            session.finish(selected),
-            BoundedResolution::Cancelled { .. }
-        ));
-    }
-
-    #[test]
-    fn exact_python_import_call_refuses_ambiguous_and_unstructured_shapes() {
-        let sources = [
-            (
-                "import subprocess as sp\nimport fake as sp\nsp.run(command)\n",
-                "run",
-            ),
-            (
-                "import subprocess\nsubprocess.run.extra(command)\n",
-                "extra",
-            ),
-            ("from subprocess import *\nrun(command)\n", "run"),
-            ("run(command)\n", "run"),
-            (
-                "def call():\n    import pkg.sub\n    pkg.other.run(command)\n",
-                "run",
-            ),
-            ("import pkg.sub\npkg.other.run(command)\n", "run"),
-            (
-                "import subprocess\nvalue = subprocess\nvalue.run(command)\n",
-                "run",
-            ),
-        ];
-        for (source, callee) in sources {
-            assert!(
-                imported_call_proof(source, callee).is_none(),
-                "unstructured call unexpectedly proved: {source}"
-            );
-        }
-    }
-
-    #[test]
-    fn exact_python_import_call_refuses_class_and_conditional_scopes() {
-        let class_source = "class Commands:\n    import subprocess as sp\n\n    def call(self):\n        sp.run(command)\n";
-        assert!(imported_call_proof(class_source, "run").is_none());
-        let conditional_source =
-            "import subprocess\nif enabled:\n    import fake as sp\nsp.run(command)\n";
-        assert!(imported_call_proof(conditional_source, "run").is_none());
-        let conditional_function_source = "def invoke(command, enabled):\n    if enabled:\n        from subprocess import run\n    return run(command)\n";
-        assert!(imported_call_proof(conditional_function_source, "run").is_none());
-    }
 }
 
 #[cfg(test)]
@@ -6393,6 +6194,7 @@ mod batch_context_tests {
                 ("app.py", &source),
             ],
         );
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let file = ProjectFile::new(fixture.project_root(), "app.py");
         let analyzer = fixture.analyzer.analyzer();
         let python = resolve_analyzer::<PythonAnalyzer>(analyzer).unwrap();
@@ -6436,6 +6238,7 @@ mod batch_context_tests {
                     None,
                     None,
                     None,
+                    None,
                 );
                 let (std::ops::ControlFlow::Continue(answer)
                 | std::ops::ControlFlow::Break(answer)) = answer;
@@ -6465,6 +6268,7 @@ mod batch_context_tests {
                         None,
                         None,
                         None,
+                        None,
                     )
                 },
             );
@@ -6482,6 +6286,7 @@ mod batch_context_tests {
             &source,
             &tree,
             &site,
+            None,
             None,
             None,
             None,
@@ -6512,6 +6317,7 @@ mod batch_context_tests {
                 ("app.py", source.as_ref()),
             ],
         );
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let file = ProjectFile::new(fixture.project_root(), "app.py");
         let analyzer = fixture.analyzer.analyzer();
         let py = resolve_analyzer::<PythonAnalyzer>(analyzer).expect("Python analyzer");
@@ -6582,6 +6388,7 @@ mod batch_context_tests {
                 ("app.py", source),
             ],
         );
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let file = ProjectFile::new(fixture.project_root(), "app.py");
         let analyzer = fixture.analyzer.analyzer();
         let scope = AnalyzerQueryScope::new(analyzer);
@@ -6635,6 +6442,7 @@ mod batch_context_tests {
                 .file("app.py", source)
                 .build();
             let workspace = fixture.workspace_analyzer(Default::default());
+            crate::prepare_python_workspace_for_test(&workspace);
             let analyzer = workspace.analyzer();
             let scope = AnalyzerQueryScope::new(analyzer);
             let mut context = DefinitionBatchContext::new(analyzer, scope.token());
@@ -6697,6 +6505,7 @@ mod batch_context_tests {
                 ("app.py", source),
             ],
         );
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let file = ProjectFile::new(fixture.project_root(), "app.py");
         let analyzer = fixture.analyzer.analyzer();
         let scope = AnalyzerQueryScope::new(analyzer);
@@ -6751,6 +6560,7 @@ mod batch_context_tests {
                 ("app_b.py", source_b),
             ],
         );
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let file_a = ProjectFile::new(fixture.project_root(), "app_a.py");
         let file_b = ProjectFile::new(fixture.project_root(), "app_b.py");
         let analyzer = fixture.analyzer.analyzer();

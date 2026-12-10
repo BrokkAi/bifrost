@@ -20,12 +20,15 @@ name = "brokk_bifrost_jvm_analysis"
 workspace = true
 
 [dependencies]
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5" }
-brokk-bifrost-semantic = { path = "../bifrost-semantic", version = "=0.15.5" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5" }
-brokk-bifrost-jvm = { path = "../bifrost-jvm", version = "=0.15.5" }
+brokk-bifrost-semantic-model = { path = "../bifrost-semantic-model", version = "=0.16.0" }
+brokk-bifrost-resolution = { path = "../bifrost-resolution", version = "=0.16.0" }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0" }
+brokk-bifrost-semantic = { path = "../bifrost-semantic", version = "=0.16.0" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
+brokk-bifrost-jvm = { path = "../bifrost-jvm", version = "=0.16.0" }
+cesu8 = "1.1.0"
+
 git2 = { version = "0.20.2", default-features = false }
-moka = { version = "0.12.11", features = ["sync"] }
 rayon = "1.10.0"
 rusqlite = { version = "0.40.2", default-features = false, features = [
 "bundled",
@@ -43,15 +46,16 @@ tempfile = "3.23.0"
 toml_edit = "0.22.27"
 tree-sitter = "0.25.10"
 tree-sitter-java = "0.23.5"
-jclassfile = "0.6.0"
-zip = { version = "9.0.3", default-features = false, features = ["deflate-flate2", "deflate-zopfli"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2", "deflate-zopfli"] }
 workspace-hack.workspace = true
 
 [dev-dependencies]
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-python = { path = "../bifrost-python", version = "=0.16.0" }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0", features = ["test-support"] }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5", features = ["test-support"] }
-brokk-bifrost-jvm = { path = "../bifrost-jvm", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-jvm = { path = "../bifrost-jvm", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-store = { path = "../bifrost-store", version = "=0.16.0", features = ["test-support"] }
 rusqlite = { version = "0.40.2", default-features = false, features = [
 "bundled",
 "cache",

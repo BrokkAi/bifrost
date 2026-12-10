@@ -1,5 +1,13 @@
 //! Request-local proofs from selected Rust type identities and enum syntax.
 
+const BUDGET_STOP: brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason =
+    brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason::OperationalStop {
+        cause: brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget,
+    };
+
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::operation::open::SelectedOperationOpenOutcome as SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::operation::{RustSelectedOperation, SelectedOperationExt};
 use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, memo_attribution};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -10,31 +18,29 @@ use crate::analyzer::rust::native_points::RustDefinitionOperationFactory;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
-use brokk_bifrost_analysis::analyzer::resolution::batch::ResolutionBatchMetrics;
+use brokk_bifrost_resolution::resolution::batch::ResolutionBatchMetrics;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionTypeRef;
+use brokk_bifrost_resolution::resolution::model::ResolutionTypeRef;
 
 use crate::analyzer::semantic::{
     BarrierObservation, ObservedValueType, SemanticProviderError, SemanticRequest, SemanticWork,
-    SourceMappingKind, ValueHandle, ValueTypeBarrierContext, ValueTypeBarrierDecision,
+    SourceMappingKind, ValueHandle, ValueShape, ValueTypeBarrierContext, ValueTypeBarrierDecision,
     ValueTypeBarrierReason, ValueTypePredicate, prepare_value_type_barrier_source,
     value_type_barrier_source_matches,
 };
 use brokk_bifrost_analysis::analyzer::lexical_definitions::{
     LexicalBindingResolution, resolve_lexical_binding,
 };
-use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
 use brokk_bifrost_core::analyzer::Language;
+use brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
@@ -64,8 +70,8 @@ use brokk_bifrost_rust::selected_context::RustSelectedActivation;
 
 use ValueTypeBarrierDecision::{ProvenMatch, ProvenNonMatch, Undecided};
 use ValueTypeBarrierReason::{
-    AmbiguousType, BudgetExceeded, Cancelled, IncompleteEnumSurface, IncompleteType,
-    UnavailableObservation, UnknownType,
+    AmbiguousType, Cancelled, IncompleteEnumSurface, IncompleteType, UnavailableObservation,
+    UnknownType,
 };
 
 struct RustBarrierContext<'a> {
@@ -76,8 +82,16 @@ struct RustBarrierContext<'a> {
     state: CaptureScopedMemo<RefCell<RustBarrierState<'a>>>,
 }
 
+enum ObservedTypeDeferredProof {
+    NominalSyntax(std::ops::Range<usize>),
+    DestructuredTupleParam {
+        decl_range: std::ops::Range<usize>,
+        binder_range: std::ops::Range<usize>,
+    },
+}
+
 struct RustBarrierState<'a> {
-    operation: Option<Box<SelectedResolutionOperation<'a, 'a>>>,
+    operation: Option<Box<dyn RustSelectedOperation<'a> + 'a>>,
     unavailable: ValueTypeBarrierReason,
     values: HashMap<(ValueHandle, ValueTypePredicate), ValueTypeBarrierDecision>,
     // Native refusals use every receiver limit. Semantic refusals additionally
@@ -111,16 +125,16 @@ pub(crate) fn open<'a>(
             .open(cancellation)
             .map_err(|error| SemanticProviderError::source_access(error.to_string()))?
         {
-            SelectedResolutionOperationOpenOutcome::Ready(mut operation) => {
+            SelectedOperationOpenOutcome::Ready(mut operation) => {
                 operation.release_rust_operation_activity();
-                Some(operation)
+                Some(operation as Box<dyn RustSelectedOperation<'a> + 'a>)
             }
-            SelectedResolutionOperationOpenOutcome::Cancelled => {
+            SelectedOperationOpenOutcome::Cancelled => {
                 unavailable = Cancelled;
                 None
             }
-            SelectedResolutionOperationOpenOutcome::Unavailable(_)
-            | SelectedResolutionOperationOpenOutcome::Stale(_) => None,
+            SelectedOperationOpenOutcome::Unavailable(_)
+            | SelectedOperationOpenOutcome::Stale(_) => None,
         },
         None => None,
     };
@@ -178,230 +192,517 @@ impl RustBarrierContext<'_> {
             return Ok(undecided());
         }
         self.state.read(&memo_attribution(self.analyzer), |state| {
-            let mut state = state.borrow_mut();
-            let prepared = match prepare_value_type_barrier_source(
-                &self.rust.inner,
-                &mut state.syntax,
-                &file,
-                request,
-            ) {
-                Ok(prepared) => prepared,
-                Err(reason) => return Ok(ObservedValueType::Undecided(reason)),
-            };
-            if !value_type_barrier_source_matches(observation, &prepared)
-                || !self
-                    .rust
-                    .inner
-                    .source_matches_selected_native_content(&file, prepared.source())
-            {
-                return Ok(undecided());
-            }
-            let span = mapping.locator.anchor().span();
-            let Some(expression) = prepared.tree().root_node().named_descendant_for_byte_range(
-                span.start_byte() as usize,
-                span.end_byte() as usize,
-            ) else {
-                return Ok(undecided());
-            };
-            if expression.start_byte() != span.start_byte() as usize
-                || expression.end_byte() != span.end_byte() as usize
-                || expression.has_error()
-                || expression.is_missing()
-            {
-                return Ok(undecided());
-            }
-            let source = prepared.source();
-            let literal = match expression.kind() {
-                "boolean_literal" | "true" | "false" => Some("bool"),
-                "char_literal" => Some("char"),
-                "integer_literal" => {
-                    super::semantic::rust_integer_literal_parts(source, expression)
-                        .and_then(|(_, suffix)| (!suffix.is_empty()).then_some(suffix))
-                }
-                _ => None,
-            };
-            if let Some(canonical) = literal {
-                return Ok(ObservedValueType::Named {
-                    canonical: canonical.to_owned(),
-                });
-            }
-            let Some(name) = brokk_bifrost_rust::structural::expression_name_node(expression)
-                .or_else(|| {
-                    guard_binding
-                        .then(|| expression.child_by_field_name("pattern"))
-                        .flatten()
-                        .filter(|pattern| pattern.kind() == "identifier")
-                })
-            else {
-                return Ok(undecided());
-            };
-            let declaration = guard_binding
-                .then(|| super::std_types::binding_pattern_owner(name, name.byte_range()))
-                .flatten()
-                .filter(|owner| {
-                    owner.child_by_field_name("pattern").is_some_and(|pattern| {
-                        pattern.kind() == "identifier" && pattern.byte_range() == name.byte_range()
-                    })
-                });
-            let Some(identifier) = source.get(name.start_byte()..name.end_byte()) else {
-                return Ok(undecided());
-            };
-            // At its own declaration the name resolves outward past the `let`
-            // being declared, so an unannotated `let n = ...` must stay
-            // undecided rather than take a shadowed binding's type.
-            let declared = match declaration {
-                Some(owner) => owner.child_by_field_name("type"),
-                None => (|| {
-                    let binding = resolve_lexical_binding(
-                        Language::Rust,
-                        prepared.tree().root_node(),
-                        source,
-                        name.start_byte(),
-                        name.end_byte(),
-                        identifier,
-                    )?;
-                    let (LexicalBindingResolution::Parameter(definition)
-                    | LexicalBindingResolution::OtherLocal(definition)) = binding;
-                    prepared
-                        .tree()
-                        .root_node()
-                        .named_descendant_for_byte_range(
-                            definition.declaration_range.start_byte,
-                            definition.declaration_range.end_byte,
-                        )
-                        .and_then(|declaration| {
-                            super::std_types::binding_pattern_owner(
-                                declaration,
-                                definition.name_range.start_byte..definition.name_range.end_byte,
-                            )
-                        })
-                        .and_then(|owner| owner.child_by_field_name("type"))
-                })(),
-            };
-            let Some(ty) = declared else {
-                return Ok(undecided());
-            };
-            let primitive = if ty.kind() == "primitive_type" {
-                Some(ty)
-            } else if ty.kind() == "reference_type"
-                && !(0..ty.named_child_count())
-                    .filter_map(|index| ty.named_child(index))
-                    .any(|child| child.kind() == "mutable_specifier")
-            {
-                ty.child_by_field_name("type")
-                    .filter(|inner| inner.kind() == "primitive_type")
-            } else {
-                None
-            };
-            let Some(primitive) = primitive else {
-                return Ok(undecided());
-            };
-            let Some(spelling) = source.get(primitive.start_byte()..primitive.end_byte()) else {
-                return Ok(undecided());
-            };
-            let Some(operation) = state.operation.as_mut() else {
-                return Ok(undecided());
-            };
-            // The Rust resolver replaces primitive intrinsic seeds when lexical
-            // declarations shadow their spelling. Only its selected intrinsic
-            // identity can establish that this occurrence denotes a builtin.
-            let focus = if declaration.is_some() {
-                primitive
-            } else {
-                name
-            };
-            let locator = SelectedSemanticLocator::for_reference_range(
-                "rust",
-                mapping.locator.path().as_str(),
-                focus.start_byte(),
-                focus.end_byte(),
-            );
-            let answer = operation
-                .resolve_rust_type_for_caller_bounded(
-                    file.rel_path(),
-                    &locator,
-                    ReceiverAnalysisBudget::default(),
-                    request.cancellation,
-                    &mut SelectedResolutionContextMetrics,
-                    &mut ResolutionBatchMetrics::default(),
-                )
-                .map_err(|error| SemanticProviderError::source_access(error.to_string()))?;
-            let work = answer.work();
-            request.budget.charge_work(SemanticWork {
-                events: work.scope_nodes,
-                ..Default::default()
-            });
-            if !request.charge_execution_traversal(work.scope_nodes) {
-                return Ok(ObservedValueType::Undecided(BudgetExceeded));
-            }
-            let BoundedResolution::Complete {
-                value:
-                    SelectedRustCallerReferenceOutcome::Operation(
-                        SelectedResolutionOperationOutcome::Native(
-                            SelectedResolutionLocated::Found(answers),
-                        ),
-                    ),
-                ..
-            } = answer
-            else {
-                return Ok(match answer {
-                    BoundedResolution::Cancelled { .. } => ObservedValueType::Undecided(Cancelled),
-                    BoundedResolution::Exceeded { .. } => {
-                        ObservedValueType::Undecided(BudgetExceeded)
-                    }
-                    BoundedResolution::Unavailable { .. } => {
-                        ObservedValueType::Undecided(UnavailableObservation)
-                    }
-                    BoundedResolution::Complete { .. } => undecided(),
-                });
-            };
-            if answers.is_empty() {
-                return Ok(undecided());
-            }
-            let mut selection =
-                brokk_bifrost_analysis::analyzer::native_points::BarrierValueTypeSelection::default(
-                );
-            let mut proven = true;
-            for answer in &answers {
-                if !answer.macro_expansion_gaps.is_empty()
-                    || !answer.generated_surface_gaps.is_empty()
-                    || answer.resolution.binding().targets().len() > 1
+            let deferred = 'fast: {
+                let mut state = state.borrow_mut();
+                let prepared = match prepare_value_type_barrier_source(
+                    &self.rust.inner,
+                    &mut state.syntax,
+                    &file,
+                    request,
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(reason) => return Ok(ObservedValueType::Undecided(reason)),
+                };
+                if !value_type_barrier_source_matches(observation, &prepared)
+                    || !self
+                        .rust
+                        .inner
+                        .source_matches_selected_native_content(&file, prepared.source())
                 {
-                    proven = false;
-                    break;
+                    return Ok(undecided());
                 }
-                let ty = match selection.observe(&answer.resolution, None) {
-                    Ok(Some(ty)) => ty,
-                    _ => {
+                let span = mapping.locator.anchor().span();
+                let Some(expression) = prepared.tree().root_node().named_descendant_for_byte_range(
+                    span.start_byte() as usize,
+                    span.end_byte() as usize,
+                ) else {
+                    return Ok(undecided());
+                };
+                if expression.start_byte() != span.start_byte() as usize
+                    || expression.end_byte() != span.end_byte() as usize
+                    || expression.has_error()
+                    || expression.is_missing()
+                {
+                    return Ok(undecided());
+                }
+                let source = prepared.source();
+                let literal = match expression.kind() {
+                    "boolean_literal" | "true" | "false" => Some("bool"),
+                    "char_literal" => Some("char"),
+                    "integer_literal" => {
+                        super::semantic::rust_integer_literal_parts(source, expression)
+                            .and_then(|(_, suffix)| (!suffix.is_empty()).then_some(suffix))
+                    }
+                    _ => None,
+                };
+                if let Some(canonical) = literal {
+                    return Ok(ObservedValueType::Named {
+                        canonical: canonical.to_owned(),
+                    });
+                }
+                let Some(name) = brokk_bifrost_rust::structural::expression_name_node(expression)
+                    .or_else(|| {
+                        guard_binding
+                            .then(|| expression.child_by_field_name("pattern"))
+                            .flatten()
+                            .filter(|pattern| pattern.kind() == "identifier")
+                    })
+                else {
+                    return Ok(undecided());
+                };
+                let direct_decl_owner = guard_binding
+                    .then(|| super::std_types::binding_pattern_owner(name, name.byte_range()))
+                    .flatten();
+                let Some(identifier) = source.get(name.start_byte()..name.end_byte()) else {
+                    return Ok(undecided());
+                };
+                // At its own declaration the name resolves outward past the
+                // `let`/parameter being declared, so an unannotated `let n = ...`
+                // or destructuring pattern must stay on its own declaration and
+                // never take a shadowed outer binding's type.
+                let (declared, declaration_is_direct) = match direct_decl_owner {
+                    Some(owner) => {
+                        let is_direct = owner.child_by_field_name("pattern").is_some_and(|p| {
+                            super::std_types::pattern_is_direct_binding(p, name.byte_range())
+                        });
+                        if is_direct {
+                            (owner.child_by_field_name("type"), true)
+                        } else if owner.kind() == "parameter" {
+                            break 'fast ObservedTypeDeferredProof::DestructuredTupleParam {
+                                decl_range: owner.byte_range(),
+                                binder_range: name.byte_range(),
+                            };
+                        } else {
+                            return Ok(undecided());
+                        }
+                    }
+                    None => {
+                        let Some(binding) = resolve_lexical_binding(
+                            Language::Rust,
+                            prepared.tree().root_node(),
+                            source,
+                            name.start_byte(),
+                            name.end_byte(),
+                            identifier,
+                        ) else {
+                            return Ok(undecided());
+                        };
+                        let is_parameter =
+                            matches!(binding, LexicalBindingResolution::Parameter(_));
+                        let (LexicalBindingResolution::Parameter(definition)
+                        | LexicalBindingResolution::OtherLocal(definition)) = binding;
+                        let Some(decl_node) =
+                            prepared.tree().root_node().named_descendant_for_byte_range(
+                                definition.declaration_range.start_byte,
+                                definition.declaration_range.end_byte,
+                            )
+                        else {
+                            return Ok(undecided());
+                        };
+                        let name_range =
+                            definition.name_range.start_byte..definition.name_range.end_byte;
+                        let Some(owner) =
+                            super::std_types::binding_pattern_owner(decl_node, name_range.clone())
+                        else {
+                            return Ok(undecided());
+                        };
+                        let is_direct = owner.child_by_field_name("pattern").is_some_and(|p| {
+                            super::std_types::pattern_is_direct_binding(p, name_range.clone())
+                        });
+                        if is_direct {
+                            (owner.child_by_field_name("type"), false)
+                        } else if is_parameter && owner.kind() == "parameter" {
+                            break 'fast ObservedTypeDeferredProof::DestructuredTupleParam {
+                                decl_range: definition.declaration_range.start_byte
+                                    ..definition.declaration_range.end_byte,
+                                binder_range: name_range,
+                            };
+                        } else {
+                            return Ok(undecided());
+                        }
+                    }
+                };
+                let Some(ty) = declared else {
+                    return Ok(undecided());
+                };
+                // Gate reference, pointer, and other non-named shapes BEFORE any
+                // nominal helper (which strips `&`/`&mut` syntax). Only immutable
+                // `&str` proceeds to the selected-intrinsic primitive check.
+                let primitive = match ty.kind() {
+                    "primitive_type" => Some(ty),
+                    "reference_type" => {
+                        let is_mut = (0..ty.named_child_count())
+                            .filter_map(|index| ty.named_child(index))
+                            .any(|child| child.kind() == "mutable_specifier");
+                        let inner_str = (!is_mut)
+                            .then(|| ty.child_by_field_name("type"))
+                            .flatten()
+                            .filter(|inner| {
+                                inner.kind() == "primitive_type"
+                                    && source.get(inner.start_byte()..inner.end_byte())
+                                        == Some("str")
+                            });
+                        if let Some(str_node) = inner_str {
+                            Some(str_node)
+                        } else {
+                            return Ok(ObservedValueType::NonNamed(ValueShape::Pointer));
+                        }
+                    }
+                    "pointer_type" => {
+                        return Ok(ObservedValueType::NonNamed(ValueShape::Pointer));
+                    }
+                    "array_type" => {
+                        return Ok(ObservedValueType::NonNamed(ValueShape::Array));
+                    }
+                    "slice_type" => {
+                        return Ok(ObservedValueType::NonNamed(ValueShape::Slice));
+                    }
+                    "function_type" => {
+                        return Ok(ObservedValueType::NonNamed(ValueShape::Function));
+                    }
+                    "dynamic_type" => {
+                        return Ok(ObservedValueType::NonNamed(ValueShape::Interface));
+                    }
+                    "type_identifier"
+                    | "scoped_type_identifier"
+                    | "generic_type"
+                    | "generic_type_with_turbofish"
+                    | "identifier"
+                    | "scoped_identifier" => None,
+                    _ => return Ok(ObservedValueType::Undecided(UnknownType)),
+                };
+                let Some(primitive) = primitive else {
+                    break 'fast ObservedTypeDeferredProof::NominalSyntax(ty.byte_range());
+                };
+                let Some(spelling) = source.get(primitive.start_byte()..primitive.end_byte())
+                else {
+                    return Ok(undecided());
+                };
+                let Some(operation) = state.operation.as_mut() else {
+                    return Ok(undecided());
+                };
+                // The Rust resolver replaces primitive intrinsic seeds when lexical
+                // declarations shadow their spelling. Only its selected intrinsic
+                // identity can establish that this occurrence denotes a builtin.
+                let focus = if declaration_is_direct {
+                    primitive
+                } else {
+                    name
+                };
+                let locator = SelectedSemanticLocator::for_reference_range(
+                    "rust",
+                    mapping.locator.path().as_str(),
+                    focus.start_byte(),
+                    focus.end_byte(),
+                );
+                let answer = operation
+                    .resolve_rust_type_for_caller_bounded(
+                        file.rel_path(),
+                        &locator,
+                        ReceiverAnalysisBudget::default(),
+                        request.cancellation,
+                        &mut SelectedResolutionContextMetrics,
+                        &mut ResolutionBatchMetrics::default(),
+                    )
+                    .map_err(|error| SemanticProviderError::source_access(error.to_string()))?;
+                let work = answer.work();
+                request.budget.charge_work(SemanticWork {
+                    events: work.scope_nodes,
+                    ..Default::default()
+                });
+                if !request.charge_execution_traversal(work.scope_nodes) {
+                    return Ok(ObservedValueType::Undecided(BUDGET_STOP));
+                }
+                let BoundedResolution::Complete {
+                    value:
+                        SelectedRustCallerReferenceOutcome::Operation(
+                            SelectedResolutionOperationOutcome::Native(
+                                SelectedResolutionLocated::Found(answers),
+                            ),
+                        ),
+                    ..
+                } = answer
+                else {
+                    return Ok(match answer {
+                        BoundedResolution::Cancelled { .. } => {
+                            ObservedValueType::Undecided(Cancelled)
+                        }
+                        BoundedResolution::Exceeded { .. } => {
+                            ObservedValueType::Undecided(BUDGET_STOP)
+                        }
+                        BoundedResolution::Unavailable { .. } => {
+                            ObservedValueType::Undecided(UnavailableObservation)
+                        }
+                        BoundedResolution::Complete { .. } => undecided(),
+                    });
+                };
+                if answers.is_empty() {
+                    return Ok(undecided());
+                }
+                for answer in &answers {
+                    brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
+                        self.analyzer, answer.resolution.binding().completion(), &[],
+                    );
+                }
+                let mut selection =
+                    brokk_bifrost_analysis::analyzer::native_points::BarrierValueTypeSelection::default();
+                let mut proven = true;
+                for answer in &answers {
+                    if !answer.macro_expansion_gaps.is_empty()
+                        || !answer.generated_surface_gaps.is_empty()
+                        || answer.resolution.binding().targets().len() > 1
+                    {
                         proven = false;
                         break;
                     }
+                    let ty = match selection.observe(&answer.resolution, None) {
+                        Ok(Some(ty)) => ty,
+                        _ => {
+                            proven = false;
+                            break;
+                        }
+                    };
+                    if !answer.projection.intrinsic_types.iter().any(|intrinsic| {
+                        intrinsic.identity() == ty.identity()
+                            && intrinsic.kind() == IntrinsicTypeKind::Primitive
+                            && intrinsic.spelling() == spelling
+                    }) {
+                        proven = false;
+                        break;
+                    }
+                }
+                proven &= selection.finish().is_ok();
+                let canonical = if proven {
+                    if ty.kind() == "reference_type" {
+                        (spelling == "str").then_some("&str")
+                    } else {
+                        Some(spelling)
+                    }
+                } else {
+                    None
                 };
-                if !answer.projection.intrinsic_types.iter().any(|intrinsic| {
-                    intrinsic.identity() == ty.identity()
-                        && intrinsic.kind() == IntrinsicTypeKind::Primitive
-                        && intrinsic.spelling() == spelling
-                }) {
-                    proven = false;
-                    break;
+                return Ok(
+                    canonical.map_or_else(undecided, |canonical| ObservedValueType::Named {
+                        canonical: canonical.to_owned(),
+                    }),
+                );
+            };
+            Ok(self.resolve_deferred_observed_type(&file, deferred, request))
+        })
+    }
+
+    fn resolve_deferred_observed_type(
+        &self,
+        file: &ProjectFile,
+        deferred: ObservedTypeDeferredProof,
+        request: &mut SemanticRequest<'_>,
+    ) -> ObservedValueType {
+        match deferred {
+            ObservedTypeDeferredProof::NominalSyntax(ty_range) => {
+                self.observed_nominal_syntax(file, ty_range, request)
+            }
+            ObservedTypeDeferredProof::DestructuredTupleParam {
+                decl_range,
+                binder_range,
+            } => self.observed_destructured_tuple_param(file, decl_range, binder_range, request),
+        }
+    }
+
+    fn observed_nominal_syntax(
+        &self,
+        file: &ProjectFile,
+        ty_range: std::ops::Range<usize>,
+        request: &mut SemanticRequest<'_>,
+    ) -> ObservedValueType {
+        use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+        if request.cancellation.is_cancelled() {
+            return ObservedValueType::Undecided(Cancelled);
+        }
+        if !request.charge_execution_traversal(1) {
+            return ObservedValueType::Undecided(BUDGET_STOP);
+        }
+        let Some(proof) = super::std_types::RustTypeProof::for_request(
+            self.analyzer,
+            Some(request.cancellation.clone()),
+        ) else {
+            return ObservedValueType::Undecided(UnavailableObservation);
+        };
+        let attempt =
+            super::std_types::completed_proof(self.analyzer, Some(request.cancellation), || {
+                let rust_source = proof.source(file)?;
+                let ty_node = rust_source
+                    .tree()
+                    .root_node()
+                    .named_descendant_for_byte_range(ty_range.start, ty_range.end)
+                    .filter(|node| node.byte_range() == ty_range && !node.has_error())?;
+                proof
+                    .nominal_type_owner(&rust_source, ty_node)
+                    .map(|(owner, _)| owner)
+            });
+        match attempt {
+            super::std_types::RustProofAttempt::Complete(Some(canonical)) => {
+                ObservedValueType::Named { canonical }
+            }
+            super::std_types::RustProofAttempt::Complete(None) => {
+                ObservedValueType::Undecided(UnknownType)
+            }
+            super::std_types::RustProofAttempt::Incomplete { cause, .. } => match cause {
+                Some(DerivationExecutionCause::Cancelled) => {
+                    ObservedValueType::Undecided(Cancelled)
+                }
+                Some(DerivationExecutionCause::Budget) => ObservedValueType::Undecided(BUDGET_STOP),
+                Some(DerivationExecutionCause::Provider | DerivationExecutionCause::Snapshot) => {
+                    ObservedValueType::Undecided(UnavailableObservation)
+                }
+                None => ObservedValueType::Undecided(IncompleteType),
+            },
+        }
+    }
+
+    fn observed_destructured_tuple_param(
+        &self,
+        file: &ProjectFile,
+        decl_range: std::ops::Range<usize>,
+        binder_range: std::ops::Range<usize>,
+        request: &mut SemanticRequest<'_>,
+    ) -> ObservedValueType {
+        if request.cancellation.is_cancelled() {
+            return ObservedValueType::Undecided(Cancelled);
+        }
+        if !request.charge_execution_traversal(1) {
+            return ObservedValueType::Undecided(BUDGET_STOP);
+        }
+        let Some(proof) = super::std_types::RustTypeProof::for_request(
+            self.analyzer,
+            Some(request.cancellation.clone()),
+        ) else {
+            return ObservedValueType::Undecided(UnavailableObservation);
+        };
+        match proof.destructured_tuple_parameter_field_type_at_ranges(
+            file,
+            decl_range,
+            binder_range,
+        ) {
+            super::std_types::TupleFieldTypeResolution::Resolved(ty) => {
+                self.observed_type_from_model_type_ref(&ty)
+            }
+            super::std_types::TupleFieldTypeResolution::ContentUnknown => {
+                ObservedValueType::Undecided(UnknownType)
+            }
+            super::std_types::TupleFieldTypeResolution::FixedLimit => {
+                ObservedValueType::Undecided(IncompleteType)
+            }
+            super::std_types::TupleFieldTypeResolution::BudgetExhausted => {
+                ObservedValueType::Undecided(BUDGET_STOP)
+            }
+            super::std_types::TupleFieldTypeResolution::Cancelled => {
+                ObservedValueType::Undecided(Cancelled)
+            }
+        }
+    }
+
+    fn observed_type_from_model_type_ref(
+        &self,
+        ty: &crate::analyzer::semantic_model::TypeRef,
+    ) -> ObservedValueType {
+        use crate::analyzer::semantic_model::{
+            SemanticModelNamespace, SemanticModelSymbolKind, TypeRef,
+        };
+        match ty {
+            // `TypeRef::ByRef` does not distinguish `&T` from `&mut T`, so it
+            // must never be promoted to referent-immutable `Named("&str")`.
+            TypeRef::ByRef { .. } | TypeRef::Pointer { .. } => {
+                ObservedValueType::NonNamed(ValueShape::Pointer)
+            }
+            TypeRef::Array { .. } | TypeRef::FixedArray { .. } => {
+                ObservedValueType::NonNamed(ValueShape::Array)
+            }
+            TypeRef::Slice { .. } => ObservedValueType::NonNamed(ValueShape::Slice),
+            TypeRef::Map { .. } => ObservedValueType::NonNamed(ValueShape::Map),
+            TypeRef::Channel { .. } => ObservedValueType::NonNamed(ValueShape::Channel),
+            TypeRef::Function { .. } => ObservedValueType::NonNamed(ValueShape::Function),
+            TypeRef::Named {
+                name, arguments, ..
+            } => {
+                if arguments.is_empty() {
+                    let prim = name.strip_prefix("std.primitive.").unwrap_or(name.as_str());
+                    if super::call_conversion::primitive_for_spelling(prim).is_some() {
+                        return ObservedValueType::Named {
+                            canonical: prim.to_owned(),
+                        };
+                    }
+                }
+                let Some(overlay) = self.analyzer.semantic_model_overlay_read().published() else {
+                    return ObservedValueType::Undecided(UnknownType);
+                };
+                let Some(symbol) = overlay
+                    .symbols_named_in_family(
+                        name,
+                        Language::Rust.config_label(),
+                        SemanticModelNamespace::TypeOrModule,
+                    )
+                    .unique()
+                else {
+                    return ObservedValueType::Undecided(UnknownType);
+                };
+                if !symbol.provenance.ambiguous
+                    && symbol.externally_visible()
+                    && symbol.language == Language::Rust.config_label()
+                    && matches!(
+                        symbol.kind,
+                        SemanticModelSymbolKind::Struct
+                            | SemanticModelSymbolKind::Enum
+                            | SemanticModelSymbolKind::Union
+                    )
+                {
+                    ObservedValueType::Named {
+                        canonical: symbol.qualified_name.clone(),
+                    }
+                } else {
+                    ObservedValueType::Undecided(UnknownType)
                 }
             }
-            proven &= selection.finish().is_ok();
-            let canonical = if proven {
-                if ty.kind() == "reference_type" {
-                    (spelling == "str").then_some("&str")
-                } else {
-                    Some(spelling)
+            TypeRef::Declared { id, arguments, .. } => {
+                let Some(overlay) = self.analyzer.semantic_model_overlay_read().published() else {
+                    return ObservedValueType::Undecided(UnknownType);
+                };
+                let Some(symbol) = overlay
+                    .symbols_with_id_in_family(id, Language::Rust.config_label())
+                    .unique()
+                else {
+                    return ObservedValueType::Undecided(UnknownType);
+                };
+                if arguments.is_empty()
+                    && let Some(prim) = symbol.qualified_name.strip_prefix("std.primitive.")
+                    && super::call_conversion::primitive_for_spelling(prim).is_some()
+                {
+                    return ObservedValueType::Named {
+                        canonical: prim.to_owned(),
+                    };
                 }
-            } else {
-                None
-            };
-            Ok(
-                canonical.map_or_else(undecided, |canonical| ObservedValueType::Named {
-                    canonical: canonical.to_owned(),
-                }),
-            )
-        })
+                if !symbol.provenance.ambiguous
+                    && symbol.externally_visible()
+                    && symbol.language == Language::Rust.config_label()
+                    && matches!(
+                        symbol.kind,
+                        SemanticModelSymbolKind::Struct
+                            | SemanticModelSymbolKind::Enum
+                            | SemanticModelSymbolKind::Union
+                    )
+                {
+                    ObservedValueType::Named {
+                        canonical: symbol.qualified_name.clone(),
+                    }
+                } else {
+                    ObservedValueType::Undecided(UnknownType)
+                }
+            }
+            TypeRef::Unknown
+            | TypeRef::TypeParameter { .. }
+            | TypeRef::Wildcard { .. }
+            | TypeRef::Tuple { .. }
+            | TypeRef::Projection { .. } => ObservedValueType::Undecided(UnknownType),
+        }
     }
 }
 
@@ -515,7 +816,7 @@ impl ValueTypeBarrierContext for RustBarrierContext<'_> {
                 // Later native cache warming deliberately does not retry that budget.
                 state.observation_hits += 1;
                 state.budget_hits += 1;
-                return Ok(Undecided(BudgetExceeded));
+                return Ok(Undecided(BUDGET_STOP));
             }
             state.observation_misses += 1;
             let decision =
@@ -539,9 +840,11 @@ impl ValueTypeBarrierContext for RustBarrierContext<'_> {
             } else {
                 decision
             };
-            if decision == Undecided(BudgetExceeded) {
+            if decision == Undecided(BUDGET_STOP) {
                 state.semantic_failures.insert(semantic_key);
-            } else if decision != Undecided(Cancelled) {
+            } else if !matches!(decision, Undecided(reason) if reason.is_operational()) {
+                // A provider stop is transient: a later classification in the
+                // same request must retry rather than replay the failure.
                 state.values.insert(key, decision);
             }
             Ok(decision)
@@ -679,7 +982,7 @@ impl RustBarrierContext<'_> {
         );
         if state.budget_failures.contains(&failure_key) {
             state.budget_hits += 1;
-            return Ok(Undecided(BudgetExceeded));
+            return Ok(Undecided(BUDGET_STOP));
         }
         state.native_type_lookups += 1;
         let answer = operation
@@ -697,7 +1000,7 @@ impl RustBarrierContext<'_> {
             BoundedResolution::Exceeded { work, .. } => {
                 state.budget_refusals += 1;
                 state.budget_failures.insert(failure_key);
-                (Undecided(BudgetExceeded), work)
+                (Undecided(BUDGET_STOP), work)
             }
             BoundedResolution::Unavailable { work, .. } => {
                 (Undecided(UnavailableObservation), work)
@@ -709,7 +1012,7 @@ impl RustBarrierContext<'_> {
                             SelectedResolutionLocated::Found(answers),
                         ),
                     ) => self.classify_answers(
-                        operation,
+                        &mut **operation,
                         &mut state.types,
                         &mut state.syntax,
                         &answers,
@@ -736,20 +1039,27 @@ impl RustBarrierContext<'_> {
         if !request
             .charge_execution_traversal(work.scope_nodes.saturating_add(work.hierarchy_order_steps))
         {
-            return Ok(Undecided(BudgetExceeded));
+            return Ok(Undecided(BUDGET_STOP));
         }
         Ok(decision)
     }
 
     fn classify_answers(
         &self,
-        operation: &mut SelectedResolutionOperation<'_, '_>,
+        operation: &mut dyn RustSelectedOperation<'_>,
         types: &mut HashMap<(ResolutionTypeRef, ValueTypePredicate), ValueTypeBarrierDecision>,
         syntax: &mut HashMap<ProjectFile, Arc<PreparedSyntaxTree>>,
         answers: &[SelectedRustReferenceAnswer<SelectedRustTypeProjection>],
         predicate: ValueTypePredicate,
         request: &mut SemanticRequest<'_>,
     ) -> Result<ValueTypeBarrierDecision, SemanticProviderError> {
+        for answer in answers {
+            brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
+                self.analyzer,
+                answer.resolution.binding().completion(),
+                &[],
+            );
+        }
         let mut selection =
             brokk_bifrost_analysis::analyzer::native_points::BarrierValueTypeSelection::default();
         let mut selected = None;
@@ -891,7 +1201,7 @@ impl RustBarrierContext<'_> {
         } else {
             Undecided(IncompleteType)
         };
-        if !matches!(decision, Undecided(BudgetExceeded | Cancelled)) {
+        if !matches!(decision, Undecided(reason) if reason.is_operational()) {
             types.insert((ty, predicate), decision);
         }
         Ok(decision)
@@ -899,7 +1209,7 @@ impl RustBarrierContext<'_> {
 }
 
 fn enum_surface(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
     node: tree_sitter::Node<'_>,
     source: &str,
@@ -922,7 +1232,7 @@ fn enum_surface(
             ..Default::default()
         });
         if !request.charge_execution_traversal(1) {
-            return Ok(Undecided(BudgetExceeded));
+            return Ok(Undecided(BUDGET_STOP));
         }
         if !enum_attributes_are_source_preserving(child, source) {
             return Ok(Undecided(IncompleteEnumSurface));
@@ -1010,6 +1320,115 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    #[hardwon("#18694: Rust barrier discarded a selected binding stop")]
+    fn selected_rust_barrier_binding_stop_reaches_policy_capture() {
+        use brokk_bifrost_analysis::analyzer::{EvaluationExecution, capture_query_reads};
+        use brokk_bifrost_store::analyzer::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason, SemanticId,
+        };
+        let source = "fn observe(_: bool) {} fn run(flag: bool) { observe(flag); }";
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='barrier-stop'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let rust = RustAnalyzer::new(fixture.project_dyn());
+        let cancellation = CancellationToken::default();
+        let factory = RustDefinitionOperationFactory::new(&rust, &cancellation).unwrap();
+        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) =
+            factory.open_for_test(&cancellation).unwrap()
+        else {
+            panic!("native operation must open")
+        };
+        let context = RustBarrierContext {
+            analyzer: &rust,
+            rust: &rust,
+            state: CaptureScopedMemo::new(RefCell::new(RustBarrierState {
+                operation: None,
+                unavailable: IncompleteType,
+                values: HashMap::default(),
+                budget_failures: HashSet::default(),
+                semantic_failures: HashSet::default(),
+                distinct_values: HashSet::default(),
+                budget_hits: 0,
+                budget_refusals: 0,
+                types: HashMap::default(),
+                syntax: HashMap::default(),
+                observation_hits: 0,
+                observation_misses: 0,
+                native_type_lookups: 0,
+                budget_short_circuits: 0,
+            })),
+        };
+        let start = source.rfind("flag").unwrap();
+        let locator =
+            SelectedSemanticLocator::for_reference_range("rust", "src/lib.rs", start, start + 4);
+        for (reason, stopped) in [
+            (
+                ResolutionIncompleteReason::ReceiverBudgetExhausted(SemanticId::for_test(
+                    "barrier budget",
+                )),
+                true,
+            ),
+            (
+                ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(
+                    "barrier content",
+                )),
+                false,
+            ),
+        ] {
+            let BoundedResolution::Complete {
+                value:
+                    SelectedRustCallerReferenceOutcome::Operation(
+                        SelectedResolutionOperationOutcome::Native(
+                            SelectedResolutionLocated::Found(mut answers),
+                        ),
+                    ),
+                ..
+            } = operation
+                .resolve_rust_type_for_caller_bounded(
+                    std::path::Path::new("src/lib.rs"),
+                    &locator,
+                    Default::default(),
+                    &cancellation,
+                    &mut SelectedResolutionContextMetrics,
+                    &mut ResolutionBatchMetrics::default(),
+                )
+                .unwrap()
+            else {
+                panic!("selected type answer must exist")
+            };
+            assert!(!answers.is_empty());
+            answers[0]
+                .resolution
+                .combine_binding_completion(&ResolutionCompletion::incomplete([reason]));
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let mut types = HashMap::default();
+            let mut syntax = HashMap::default();
+            let execution = Arc::new(EvaluationExecution::default());
+            let _execution = execution.install();
+            let (decision, receipt) = capture_query_reads(&rust, || {
+                context
+                    .classify_answers(
+                        &mut *operation,
+                        &mut types,
+                        &mut syntax,
+                        &answers,
+                        ValueTypePredicate::IntrinsicBool,
+                        &mut request,
+                    )
+                    .unwrap()
+            });
+            assert_eq!(decision, Undecided(IncompleteType));
+            assert_eq!(!execution.verdict().is_content(), stopped);
+            assert_eq!(receipt.publishable_keys().is_none(), stopped);
+        }
+    }
+
+    #[test]
     #[hardwon("#14842: a barrier observation reopened a selected transaction on a syntax memo hit")]
     #[expect(
         clippy::disallowed_methods,
@@ -1064,7 +1483,11 @@ mod tests {
 
         let reads = Arc::new(AtomicUsize::new(0));
         let _subscription = subscribe_test_statements(
-            &rust.analyzer_store().read_conn().unwrap(),
+            &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                rust.analyzer_store().as_ref(),
+            )
+            .read_conn()
+            .unwrap(),
             Arc::new({
                 let reads = Arc::clone(&reads);
                 move |sql| {
@@ -1138,7 +1561,7 @@ fn run(flag: bool, alias: AliasBool, lookalike: Bool, state: State,
         let cancellation = CancellationToken::default();
         let factory = RustDefinitionOperationFactory::new(&rust, &cancellation).unwrap();
         let SelectedResolutionOperationOpenOutcome::Ready(mut operation) =
-            factory.open(&cancellation).unwrap()
+            factory.open_for_test(&cancellation).unwrap()
         else {
             panic!("native operation must be admitted");
         };
@@ -1231,7 +1654,7 @@ fn run(flag: bool, alias: AliasBool, lookalike: Bool, state: State,
             };
             let decision = context
                 .classify_answers(
-                    &mut operation,
+                    &mut *operation,
                     &mut types,
                     &mut syntax,
                     &answers,
@@ -1254,7 +1677,7 @@ fn run(flag: bool, alias: AliasBool, lookalike: Bool, state: State,
         let node = tree.root_node().named_child(0).unwrap();
         assert_eq!(
             enum_surface(
-                &operation,
+                &*operation,
                 &fixture.file("src/lib.rs"),
                 node,
                 generated,
@@ -1266,6 +1689,129 @@ fn run(flag: bool, alias: AliasBool, lookalike: Bool, state: State,
         assert!(
             failures.is_empty(),
             "native identity decisions: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn observed_type_gates_reference_shapes_and_never_uses_trait_bounds_or_pollutes_classify() {
+        use crate::analyzer::semantic::ObservationPhase;
+
+        let source = r#"
+enum Payload { Unit, Data(u8) }
+struct LocalString;
+trait MyTrait {}
+fn observe<T>(_v: T) {}
+pub fn probe<T: MyTrait>(
+    s_ref: &str,
+    b_ref: &bool,
+    u_ref: &u8,
+    mut_s: &mut str,
+    raw_p: *const u8,
+    arr: [u8; 4],
+    func: fn(u8) -> u8,
+    impl_t: impl MyTrait,
+    generic_t: T,
+    local_s: LocalString,
+    payload: Payload,
+) {
+    let unannotated = s_ref;
+    observe(s_ref);
+    observe(b_ref);
+    observe(u_ref);
+    observe(mut_s);
+    observe(raw_p);
+    observe(arr);
+    observe(func);
+    observe(impl_t);
+    observe(generic_t);
+    observe(local_s);
+    observe(unannotated);
+    observe(payload);
+}
+"#;
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='barrier_observed_c9'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let (workspace, rust) =
+            crate::analyzer::rust::test_support::certified_analyzer(project.root());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| procedure.call_sites().len() == 12)
+            .unwrap();
+        let procedure = artifact.procedure_handle(procedure.id()).unwrap();
+        let context = open(&rust, &cancellation).unwrap();
+        let obs_for = |index: usize| {
+            let call = &procedure.semantics().call_sites()[index];
+            BarrierObservation::new(
+                procedure.point_handle(call.point).unwrap(),
+                call.arguments[0].value,
+                ObservationPhase::BeforeEffects,
+            )
+        };
+
+        assert_eq!(
+            context.observed_type(&obs_for(0), &mut request).unwrap(),
+            ObservedValueType::Named {
+                canonical: "&str".to_owned(),
+            },
+            "&str remains Named(\"&str\")"
+        );
+        for (idx, label) in [(1, "&bool"), (2, "&u8"), (3, "&mut str"), (4, "*const u8")] {
+            assert_eq!(
+                context.observed_type(&obs_for(idx), &mut request).unwrap(),
+                ObservedValueType::NonNamed(ValueShape::Pointer),
+                "{label} must classify as NonNamed(Pointer)"
+            );
+        }
+        assert_eq!(
+            context.observed_type(&obs_for(5), &mut request).unwrap(),
+            ObservedValueType::NonNamed(ValueShape::Array),
+        );
+        assert_eq!(
+            context.observed_type(&obs_for(6), &mut request).unwrap(),
+            ObservedValueType::NonNamed(ValueShape::Function),
+        );
+        for (idx, label) in [
+            (7, "impl MyTrait"),
+            (8, "T: MyTrait"),
+            (9, "LocalString"),
+            (10, "unannotated let"),
+        ] {
+            assert!(
+                matches!(
+                    context.observed_type(&obs_for(idx), &mut request).unwrap(),
+                    ObservedValueType::Undecided(_)
+                ),
+                "{label} must stay Undecided"
+            );
+        }
+        // Observing nominal/other types must not pollute `classify` caches for
+        // a field-bearing enum (`Payload`).
+        let _ = context.observed_type(&obs_for(11), &mut request).unwrap();
+        assert_eq!(
+            context
+                .classify(
+                    &obs_for(11),
+                    ValueTypePredicate::FieldlessEnum,
+                    &mut request
+                )
+                .unwrap(),
+            ProvenNonMatch,
+            "Payload enum must remain ProvenNonMatch for FieldlessEnum after observed_type"
         );
     }
 }

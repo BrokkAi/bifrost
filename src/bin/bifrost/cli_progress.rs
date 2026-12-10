@@ -225,10 +225,563 @@ impl Drop for CliProgress {
     }
 }
 
+// Windows keeps its default Ctrl-C/process termination behavior. Unix handlers
+// belong only to the active query; reedline owns Ctrl-C between queries.
+/// The one word through which the query guard and the signal handler hand a
+/// signal to each other (#16036).
+///
+/// A process-directed signal runs the handler on any thread that does not
+/// block it, so the handler can still be running, or about to run, when the
+/// guard is torn down. Both sides therefore update this word with a single
+/// read-modify-write, and the word decides who owns a signal:
+///
+/// - bits 0..8: the first signal number recorded for the query, 0 if none;
+/// - bits 8..16: the latest later signal number, 0 if none. A second signal
+///   always escalates;
+/// - [`TORN_DOWN`]: set by teardown, after the dispositions are restored.
+///
+/// A handler whose update lands before teardown's leaves its signal in the
+/// word, and teardown reads it from the value its own update returned. A
+/// handler whose update lands after teardown's sees [`TORN_DOWN`] and gives
+/// the signal back to the restored disposition. There is no third case, so
+/// no signal is lost and none is handled twice, however late a handler runs.
+#[cfg(unix)]
+static QUERY_SIGNAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(TORN_DOWN);
+
+/// Set while no query guard is live, which is also the initial state.
+#[cfg(unix)]
+const TORN_DOWN: u32 = 1 << 31;
+
+/// Whether a SIGINT that arrives after the query finished terminates the
+/// process. The one-shot CLI does; the REPL keeps its prompt. Read by the
+/// handler, so it is a static; set before the handlers are installed.
+#[cfg(unix)]
+static LATE_SIGINT_TERMINATES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(unix)]
+fn first_signal(state: u32) -> libc::c_int {
+    (state & 0xff) as libc::c_int
+}
+
+#[cfg(unix)]
+fn later_signal(state: u32) -> libc::c_int {
+    ((state >> 8) & 0xff) as libc::c_int
+}
+
+/// Async-signal-safe: atomics, `raise` and nothing else.
+#[cfg(unix)]
+extern "C" fn query_signal(signal: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    #[cfg(test)]
+    tests::pause_handler_before_update();
+    let mut current = QUERY_SIGNAL.load(Ordering::SeqCst);
+    loop {
+        if current & TORN_DOWN != 0 {
+            // Teardown has finished and restored the dispositions, so it no
+            // longer reads this word, and this signal is ours to hand on.
+            // If the word records a first signal, this guard's query already
+            // saw one, so this is a later signal and, as in Drop, a later
+            // signal always escalates: terminate by signal even in the REPL,
+            // whose restored disposition may not be the default. Otherwise
+            // the query is simply over and the signal gets the late-signal
+            // treatment: the REPL keeps its prompt on SIGINT, and any other
+            // signal is raised again under the restored disposition. The
+            // signal is blocked while this handler runs (SA_NODEFER is not
+            // set), so the raise stays pending and is delivered on return.
+            if first_signal(current) != 0 {
+                default_and_raise(signal);
+            } else if signal != libc::SIGINT || LATE_SIGINT_TERMINATES.load(Ordering::SeqCst) {
+                unsafe { libc::raise(signal) };
+            }
+            return;
+        }
+        let next = if first_signal(current) == 0 {
+            current | signal as u32
+        } else {
+            (current & !(0xff << 8)) | ((signal as u32) << 8)
+        };
+        match QUERY_SIGNAL.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Restore the default disposition of `signal` and raise it. Async-signal-safe:
+/// two system calls and no allocation. Returns whether both succeeded.
+#[cfg(unix)]
+fn default_and_raise(signal: libc::c_int) -> bool {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_DFL;
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    unsafe {
+        libc::sigaction(signal, &action, std::ptr::null_mut()) == 0 && libc::raise(signal) == 0
+    }
+}
+
+#[cfg(unix)]
+fn terminate_by_signal(signal: libc::c_int) {
+    assert!(default_and_raise(signal));
+}
+
+pub(super) struct QuerySignals {
+    #[cfg(unix)]
+    token: CancellationToken,
+    #[cfg(unix)]
+    late_sigint_terminates: bool,
+    #[cfg(unix)]
+    previous: [libc::sigaction; 2],
+    /// Signals that were ignored when the guard was created. The guard never
+    /// installs a handler for these, so it never reads, resets or restores
+    /// them (#16036).
+    #[cfg(unix)]
+    ignored: [bool; 2],
+    #[cfg(unix)]
+    stop: std::sync::mpsc::Sender<()>,
+    #[cfg(unix)]
+    watcher: Option<JoinHandle<()>>,
+}
+
+impl QuerySignals {
+    /// The REPL keeps its prompt when SIGINT arrives after the query finished.
+    pub(super) fn for_repl(token: CancellationToken) -> Result<Self, String> {
+        Self::install(token, false)
+    }
+
+    pub(super) fn new(token: CancellationToken) -> Result<Self, String> {
+        Self::install(token, true)
+    }
+
+    fn install(token: CancellationToken, late_sigint_terminates: bool) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use std::sync::atomic::Ordering;
+            // One query guard is live at a time: the previous one tore down.
+            LATE_SIGINT_TERMINATES.store(late_sigint_terminates, Ordering::SeqCst);
+            assert!(
+                QUERY_SIGNAL.swap(0, Ordering::SeqCst) & TORN_DOWN != 0,
+                "a query signal guard is already live"
+            );
+            // A signal that is ignored on entry (a background job started by a
+            // non-interactive shell, a nohup-style launcher) is the parent's
+            // choice that this signal must not act on the process. Installing
+            // a handler would override it, and a late handler's raise() would
+            // then be discarded by the restored SIG_IGN while the live path
+            // terminates through SIG_DFL, so the two paths would disagree.
+            // The guard leaves such a signal alone, so neither the handler
+            // nor Drop ever sees it (POSIX convention for background jobs).
+            // The signals' state is read and then replaced below, one thread
+            // at a time: install runs only while no other guard is live.
+            let mut ignored = [false; 2];
+            for (index, signal) in [libc::SIGINT, libc::SIGTERM].into_iter().enumerate() {
+                let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+                assert_eq!(
+                    unsafe { libc::sigaction(signal, std::ptr::null(), &mut current) },
+                    0
+                );
+                ignored[index] = current.sa_sigaction == libc::SIG_IGN;
+            }
+            // SA_RESETHAND makes the next occurrence terminate by signal even
+            // before the polling thread runs. The poller resets both signals,
+            // so switching from SIGINT to SIGTERM also terminates immediately.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = query_signal as *const () as usize;
+            action.sa_flags = libc::SA_RESETHAND;
+            unsafe { libc::sigemptyset(&mut action.sa_mask) };
+            let mut previous: [libc::sigaction; 2] = unsafe { std::mem::zeroed() };
+            for (index, signal) in [libc::SIGINT, libc::SIGTERM].into_iter().enumerate() {
+                if ignored[index] {
+                    continue;
+                }
+                if unsafe { libc::sigaction(signal, &action, &mut previous[index]) } != 0 {
+                    let error = std::io::Error::last_os_error();
+                    if index == 1 && !ignored[0] {
+                        assert_eq!(
+                            unsafe {
+                                libc::sigaction(libc::SIGINT, &previous[0], std::ptr::null_mut())
+                            },
+                            0
+                        );
+                    }
+                    QUERY_SIGNAL.store(TORN_DOWN, Ordering::SeqCst);
+                    return Err(format!("install query signal handler: {error}"));
+                }
+            }
+            let (stop, receiver) = mpsc::channel();
+            let mut guard = Self {
+                token: token.clone(),
+                late_sigint_terminates,
+                previous,
+                ignored,
+                stop,
+                watcher: None,
+            };
+            guard.watcher = Some(
+                std::thread::Builder::new()
+                    .name("query-signals".into())
+                    .spawn(move || {
+                        loop {
+                            if first_signal(QUERY_SIGNAL.load(Ordering::SeqCst)) != 0 {
+                                token.cancel();
+                                let mut default: libc::sigaction = unsafe { std::mem::zeroed() };
+                                default.sa_sigaction = libc::SIG_DFL;
+                                unsafe { libc::sigemptyset(&mut default.sa_mask) };
+                                for (signal, ignored) in
+                                    [libc::SIGINT, libc::SIGTERM].into_iter().zip(ignored)
+                                {
+                                    if ignored {
+                                        continue;
+                                    }
+                                    assert_eq!(
+                                        unsafe {
+                                            libc::sigaction(signal, &default, std::ptr::null_mut())
+                                        },
+                                        0
+                                    );
+                                }
+                                let later = later_signal(QUERY_SIGNAL.load(Ordering::SeqCst));
+                                if later != 0 {
+                                    assert_eq!(unsafe { libc::raise(later) }, 0);
+                                }
+                                return;
+                            }
+                            match receiver.recv_timeout(Duration::from_millis(10)) {
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                _ => return,
+                            }
+                        }
+                    })
+                    .map_err(|error| format!("start query signal watcher: {error}"))?,
+            );
+            Ok(guard)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (token, late_sigint_terminates);
+            Ok(Self {})
+        }
+    }
+}
+
+impl Drop for QuerySignals {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // A watcher which already observed cancellation has exited.
+            self.stop.send(()).unwrap_or(());
+            let joined = self.watcher.take().map(JoinHandle::join);
+            for ((signal, previous), ignored) in [libc::SIGINT, libc::SIGTERM]
+                .into_iter()
+                .zip(&self.previous)
+                .zip(self.ignored)
+            {
+                if ignored {
+                    continue;
+                }
+                assert_eq!(
+                    unsafe { libc::sigaction(signal, previous, std::ptr::null_mut()) },
+                    0
+                );
+            }
+            // Teardown takes ownership of the word, after the dispositions
+            // are restored. The value this update returns is every signal a
+            // handler recorded before it; a handler that updates later sees
+            // TORN_DOWN and gives its signal to the restored disposition
+            // itself, so nothing here waits for a handler.
+            let state = QUERY_SIGNAL.fetch_or(TORN_DOWN, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(test)]
+            tests::teardown_has_updated_state();
+            let (first, later) = (first_signal(state), later_signal(state));
+            // A later signal always escalates: it raced the watcher's switch
+            // to default dispositions, whether or not the work acknowledged
+            // the first one.
+            if later != 0 {
+                terminate_by_signal(later);
+            }
+            if first != 0
+                && !self.token.cancellation_acknowledged()
+                && (first != libc::SIGINT || self.late_sigint_terminates)
+            {
+                terminate_by_signal(first);
+            }
+            if let Some(joined) = joined {
+                joined.expect("query signal watcher panicked");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    // Test seam for #16036. A handler armed here pauses before it updates the
+    // shared word, on a thread other than the one tearing the query down,
+    // until teardown has updated the word.
+    #[cfg(unix)]
+    static PAUSE_HANDLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(unix)]
+    static HANDLER_PAUSED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    #[cfg(unix)]
+    static TEARDOWN_UPDATED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(unix)]
+    pub(super) fn pause_handler_before_update() {
+        use std::sync::atomic::Ordering;
+        if PAUSE_HANDLER.swap(false, Ordering::SeqCst) {
+            HANDLER_PAUSED.store(true, Ordering::SeqCst);
+            while !TEARDOWN_UPDATED.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn teardown_has_updated_state() {
+        TEARDOWN_UPDATED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(unix)]
+    fn wait_for(what: &str, condition: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !condition() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "timed out waiting for {what}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Child half of the two tests below. A real SIGTERM enters the handler on
+    /// a thread other than this one, which blocks it. `before_teardown`: the
+    /// handler updates the word, then this thread tears the query down.
+    /// `after_teardown`: the handler is paused before its update until teardown
+    /// has updated the word.
+    #[cfg(unix)]
+    #[test]
+    fn late_signal_child() {
+        use std::sync::atomic::Ordering;
+        let Ok(ordering) = std::env::var("BIFROST_TEST_LATE_SIGNAL_CHILD") else {
+            return;
+        };
+        let token = CancellationToken::new();
+        // Block SIGTERM here before installing the guard: this thread and the
+        // watcher thread it spawns (which inherits the mask) then never take
+        // it, so the kernel delivers it to the process's first thread.
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGTERM);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
+                0
+            );
+        }
+        let signals = QuerySignals::new(token.clone()).unwrap();
+        PAUSE_HANDLER.store(ordering == "after_teardown", Ordering::SeqCst);
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        if ordering == "after_teardown" {
+            wait_for("the handler to pause", || {
+                HANDLER_PAUSED.load(Ordering::SeqCst)
+            });
+            assert_eq!(first_signal(QUERY_SIGNAL.load(Ordering::SeqCst)), 0);
+        } else {
+            wait_for("the handler to record its signal", || {
+                first_signal(QUERY_SIGNAL.load(Ordering::SeqCst)) != 0
+            });
+        }
+        assert!(!token.cancellation_acknowledged());
+        unsafe {
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()),
+                0
+            );
+        }
+        drop(signals);
+        if ordering == "after_teardown" {
+            // Teardown found no signal. The paused handler now sees the word
+            // torn down and raises its signal again under the restored
+            // disposition, which terminates this process on its return.
+            wait_for("the re-raised SIGTERM", || false);
+        }
+        unreachable!("the SIGTERM was lost");
+    }
+
+    /// Child half of `later_signal_after_teardown_still_escalates`. A REPL
+    /// guard sees SIGTERM, which the work observes. A SIGINT then enters the
+    /// handler on another thread but pauses before its update until teardown
+    /// has set TORN_DOWN. The word still records the SIGTERM, so the SIGINT
+    /// is a later signal and must terminate the process by SIGINT even though
+    /// a late SIGINT alone keeps the REPL prompt.
+    #[cfg(unix)]
+    #[test]
+    fn later_signal_child() {
+        use std::sync::atomic::Ordering;
+        if std::env::var_os("BIFROST_TEST_LATER_SIGNAL_CHILD").is_none() {
+            return;
+        }
+        let token = CancellationToken::new();
+        // Both signals are blocked on this thread and the watcher it spawns,
+        // so the kernel delivers them to the process's first thread, where
+        // the SIGTERM handler nests inside the paused SIGINT handler.
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGINT);
+            libc::sigaddset(&mut mask, libc::SIGTERM);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
+                0
+            );
+        }
+        let signals = QuerySignals::for_repl(token.clone()).unwrap();
+        PAUSE_HANDLER.store(true, Ordering::SeqCst);
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGINT) }, 0);
+        wait_for("the SIGINT handler to pause", || {
+            HANDLER_PAUSED.load(Ordering::SeqCst)
+        });
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        // The watcher cancels the token for the SIGTERM; the work observes it.
+        wait_for("the work to observe the SIGTERM", || token.is_cancelled());
+        assert_eq!(
+            first_signal(QUERY_SIGNAL.load(Ordering::SeqCst)),
+            libc::SIGTERM
+        );
+        drop(signals);
+        // Teardown found only an observed first signal. The resumed SIGINT
+        // handler sees the word torn down with a first signal recorded and
+        // terminates this process by SIGINT on its return.
+        std::thread::sleep(Duration::from_secs(5));
+        std::process::exit(0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#16036: a later signal resumed after teardown was dropped by the REPL late-SIGINT policy"
+    )]
+    fn later_signal_after_teardown_still_escalates() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli_progress::tests::later_signal_child",
+                "--nocapture",
+            ])
+            .env("BIFROST_TEST_LATER_SIGNAL_CHILD", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.signal(), Some(libc::SIGINT), "{output:?}");
+    }
+
+    /// Child half of `ignored_signal_is_left_alone`. The process starts with
+    /// SIGINT ignored, as a background job of a non-interactive shell does.
+    #[cfg(unix)]
+    #[test]
+    fn ignored_signal_child() {
+        use std::sync::atomic::Ordering;
+        if std::env::var_os("BIFROST_TEST_IGNORED_SIGNAL_CHILD").is_none() {
+            return;
+        }
+        fn disposition(signal: libc::c_int) -> usize {
+            let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(signal, std::ptr::null(), &mut current) },
+                0
+            );
+            current.sa_sigaction
+        }
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) },
+            libc::SIG_ERR
+        );
+        let token = CancellationToken::new();
+        let signals = QuerySignals::new(token.clone()).unwrap();
+        // SIGINT stays ignored while the guard is live, and SIGTERM is still
+        // handled by it.
+        assert_eq!(disposition(libc::SIGINT), libc::SIG_IGN);
+        assert_eq!(
+            disposition(libc::SIGTERM),
+            query_signal as *const () as usize
+        );
+        // The kernel discards an ignored signal when it is sent, so the
+        // handler cannot have run and nothing was recorded or cancelled.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGINT) }, 0);
+        assert_eq!(QUERY_SIGNAL.load(Ordering::SeqCst), 0);
+        assert!(!token.is_cancelled());
+        drop(signals);
+        // Teardown leaves the parent's choice in place, and a late SIGINT is
+        // still discarded.
+        assert_eq!(disposition(libc::SIGINT), libc::SIG_IGN);
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGINT) }, 0);
+        assert!(!token.cancellation_observed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#16036: a guard installed a handler over a signal the parent ignored, so a late raise was discarded while the live path terminated"
+    )]
+    fn ignored_signal_is_left_alone() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli_progress::tests::ignored_signal_child",
+                "--nocapture",
+            ])
+            .env("BIFROST_TEST_IGNORED_SIGNAL_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[cfg(unix)]
+    fn late_signal_child_status(ordering: &str) -> std::process::ExitStatus {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli_progress::tests::late_signal_child",
+                "--nocapture",
+            ])
+            .env("BIFROST_TEST_LATE_SIGNAL_CHILD", ordering)
+            .output()
+            .unwrap();
+        assert!(
+            output
+                .stderr
+                .windows(9)
+                .all(|window| window != b"timed out"),
+            "{output:?}"
+        );
+        output.status
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#16036: a signal handler that ran after teardown read the marker lost its signal")]
+    fn handler_updating_after_teardown_hands_its_signal_back() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            late_signal_child_status("after_teardown").signal(),
+            Some(libc::SIGTERM)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#16036: a signal handler that ran before teardown must stay owned by teardown")]
+    fn handler_updating_before_teardown_is_terminated_by_teardown() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            late_signal_child_status("before_teardown").signal(),
+            Some(libc::SIGTERM)
+        );
+    }
 
     struct BlockedOutput {
         entered: mpsc::SyncSender<()>,

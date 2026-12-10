@@ -21,14 +21,13 @@ pub(in crate::analyzer::store) const SOURCE_ENUMERATION_SQL: &str = "SELECT m.re
  FROM csharp_compilation_members m INDEXED BY idx_csharp_members_snapshot
  JOIN workspace_file_versions f ON f.file_version_id=m.file_version_id
  JOIN blobs b ON b.blob_oid=f.blob_oid AND b.lang='csharp' AND b.generation=m.generation
- AND b.parse_variant=COALESCE((SELECT decision_digest FROM csharp_file_version_decisions d
- WHERE d.file_version_id=f.file_version_id),x'')
+ AND b.parse_variant=COALESCE(f.decision_digest,x'')
  WHERE m.workspace_id=?1 AND m.lang='csharp' AND m.generation=?2 AND m.compilation_id=?3
  AND m.valid_from<=?4 AND (m.valid_until IS NULL OR m.valid_until>?4)
+ AND EXISTS(SELECT 1 FROM resolution_fragment_interiors interior JOIN resolution_producer_epochs epoch ON epoch.lang=interior.lang WHERE interior.blob_id=b.id AND interior.lang='csharp' AND interior.publication_state='complete' AND interior.producer_epoch=epoch.producer_epoch)
  AND EXISTS(SELECT 1 FROM resolution_gaps g JOIN resolution_gap_reasons r ON r.blob_id=g.blob_id AND r.reason=g.reason WHERE g.blob_id=b.id AND g.covers=1 AND r.origin=29)";
-pub(in crate::analyzer::store) const BLOB_COVERING_GAP_SQL: &str = "SELECT EXISTS(SELECT 1 FROM resolution_gaps g JOIN resolution_gap_reasons r ON r.blob_id=g.blob_id AND r.reason=g.reason WHERE g.blob_id=?1 AND g.covers=1 AND r.origin=29)";
-pub(in crate::analyzer::store) const STORED_SOURCE_ENUMERATION_SQL: &str = "SELECT coalesce((
- SELECT json_extract(j.value,'$.paths') FROM json_each(reasons) j WHERE json_extract(j.value,'$.kind')='source_enumeration'),'[]')
+pub(in crate::analyzer::store) const BLOB_COVERING_GAP_SQL: &str = "SELECT EXISTS(SELECT 1 FROM resolution_fragment_interiors interior JOIN resolution_producer_epochs epoch ON epoch.lang=interior.lang WHERE interior.blob_id=?1 AND interior.lang='csharp' AND interior.publication_state='complete' AND interior.producer_epoch=epoch.producer_epoch) AND EXISTS(SELECT 1 FROM resolution_gaps g JOIN resolution_gap_reasons r ON r.blob_id=g.blob_id AND r.reason=g.reason WHERE g.blob_id=?1 AND g.covers=1 AND r.origin=29)";
+pub(in crate::analyzer::store) const STORED_SOURCE_ENUMERATION_SQL: &str = "SELECT json(reasons)
  FROM csharp_compilation_using_coverage WHERE workspace_id=?1 AND compilation_id=?2 AND valid_from=?3";
 
 pub(in crate::analyzer::store) const FILES_SQL: &str = "SELECT file_version_id,rel_path,blob_oid
@@ -44,11 +43,10 @@ pub(in crate::analyzer::store) const COUNTS_SQL: &str = "SELECT count(*),coalesc
  SELECT 1 FROM blobs b JOIN resolution_fragment_interiors h ON h.blob_id=b.id
  JOIN blob_meta meta ON meta.blob_id=b.id AND meta.lang=b.lang AND meta.is_complete=1
  WHERE b.blob_oid=f.blob_oid AND b.lang='csharp' AND b.generation=m.generation
- AND b.parse_variant=COALESCE(decisions.decision_digest,x'') AND b.id<>?6 AND h.publication_state='complete' AND h.producer_epoch=?5
+ AND b.parse_variant=COALESCE(f.decision_digest,x'') AND b.id<>?6 AND h.publication_state='complete' AND h.producer_epoch=?5
  AND EXISTS(SELECT 1 FROM source_fact_readiness s WHERE s.blob_id=b.id AND s.available=1))),0)
  FROM csharp_compilation_members m INDEXED BY idx_csharp_members_snapshot
  JOIN workspace_file_versions f ON f.file_version_id=m.file_version_id
- LEFT JOIN csharp_file_version_decisions decisions ON decisions.file_version_id=f.file_version_id
  WHERE m.workspace_id=?1 AND m.lang='csharp' AND m.generation=?2 AND m.compilation_id=?3
  AND m.valid_from<=?4 AND (m.valid_until IS NULL OR m.valid_until>?4)";
 pub(in crate::analyzer::store) const PUBLICATION_MEMBERS_SQL: &str = "SELECT m.workspace_id,m.generation,m.compilation_id,m.rel_path,m.valid_from,m.valid_until
@@ -56,9 +54,8 @@ pub(in crate::analyzer::store) const PUBLICATION_MEMBERS_SQL: &str = "SELECT m.w
  CROSS JOIN blobs b ON b.id=?1 AND b.lang='csharp' AND b.generation=owners.generation
  CROSS JOIN workspace_file_versions f INDEXED BY idx_workspace_file_versions_snapshot_blob
  ON f.workspace_id=owners.workspace_id AND f.lang='csharp' AND f.generation=owners.generation AND f.blob_oid=b.blob_oid
- LEFT JOIN csharp_file_version_decisions decisions ON decisions.file_version_id=f.file_version_id
  JOIN csharp_compilation_members m INDEXED BY idx_csharp_members_file ON m.file_version_id=f.file_version_id
- WHERE b.parse_variant=COALESCE(decisions.decision_digest,x'')";
+ WHERE b.parse_variant=COALESCE(f.decision_digest,x'')";
 
 pub(in crate::analyzer::store) fn affected_certificates_sql() -> &'static str {
     static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -100,6 +97,46 @@ fn installed_epoch(tx: &Transaction<'_>) -> Result<Option<String>> {
         );
     }
     Ok(epoch)
+}
+
+pub(in crate::analyzer::store) fn decode_coverage_paths(encoded: &str) -> Result<Vec<String>> {
+    let reasons: Vec<serde_json::Value> =
+        serde_json::from_str(encoded).map_err(|error| StoreError::corrupt(error.to_string()))?;
+    let mut source_enumeration: Option<Vec<String>> = None;
+    for reason in reasons {
+        match reason.get("kind").and_then(serde_json::Value::as_str) {
+            Some("membership" | "metadata" | "publications") => {}
+            Some("source_enumeration") => {
+                // coverage_reasons writes at most one source_enumeration entry.
+                if source_enumeration.is_some() {
+                    return Err(StoreError::corrupt(format!(
+                        "duplicate source enumeration coverage reason in {encoded}"
+                    )));
+                }
+                let paths = reason
+                    .get("paths")
+                    .cloned()
+                    .ok_or_else(|| StoreError::corrupt("missing source enumeration paths"))?;
+                let paths: Vec<String> = serde_json::from_value(paths)
+                    .map_err(|error| StoreError::corrupt(error.to_string()))?;
+                // source_enumeration_paths sorts member paths, which are unique
+                // per compilation revision; adjust_certificates binary-searches
+                // them and keeps that order.
+                if !paths.windows(2).all(|pair| pair[0] < pair[1]) {
+                    return Err(StoreError::corrupt(format!(
+                        "unsorted or duplicate source enumeration paths: {paths:?}"
+                    )));
+                }
+                source_enumeration = Some(paths);
+            }
+            _ => {
+                return Err(StoreError::corrupt(format!(
+                    "invalid coverage reason: {reason}"
+                )));
+            }
+        }
+    }
+    Ok(source_enumeration.unwrap_or_default())
 }
 
 pub(super) fn coverage_reasons(
@@ -269,7 +306,7 @@ fn install_path(
             ],
         )?;
     }
-    let file: Option<(i64,String,super::super::ParseVariant)> = tx.query_row("SELECT file_version_id,blob_oid,COALESCE((SELECT decision_digest FROM csharp_file_version_decisions decisions WHERE decisions.file_version_id=workspace_file_versions.file_version_id),x'') FROM workspace_file_versions
+    let file: Option<(i64,String,super::super::ParseVariant)> = tx.query_row("SELECT file_version_id,blob_oid,COALESCE(decision_digest,x'') FROM workspace_file_versions
         WHERE workspace_id=?1 AND lang='csharp' AND generation=?2 AND rel_path=?3 AND input_kind='source'
         AND valid_from<=?4 AND (valid_until IS NULL OR valid_until>?4)",
         params![snapshot.workspace_id.as_str(),snapshot.generation.0,path,snapshot.revision],
@@ -440,9 +477,9 @@ pub(in crate::analyzer::store) fn content_available(
     tx: &Transaction<'_>,
     language: &str,
     blob: i64,
-) -> Result<()> {
+) -> Result<bool> {
     if language != STORAGE_LANGUAGE {
-        return Ok(());
+        return Ok(false);
     }
     let identity = tx
         .query_row(
@@ -459,10 +496,10 @@ pub(in crate::analyzer::store) fn content_available(
         )
         .optional()?;
     let Some((oid, generation, variant)) = identity else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(epoch) = installed_epoch(tx)? else {
-        return Ok(());
+        return Ok(false);
     };
     if tx
         .query_row(
@@ -473,7 +510,7 @@ pub(in crate::analyzer::store) fn content_available(
         .optional()?
         != Some(blob)
     {
-        return Ok(());
+        return Ok(false);
     }
     let previous: Option<String> = tx
         .query_row(RETIRE_MARK_SQL, params![blob, epoch], |r| r.get(0))
@@ -482,7 +519,7 @@ pub(in crate::analyzer::store) fn content_available(
         adjust_certificates(tx, blob, -1)?;
     }
     if tx.execute(MARK_SQL, params![blob, epoch])? == 0 {
-        return Ok(());
+        return Ok(previous.is_some());
     }
     adjust_certificates(tx, blob, 1)?;
     let members = tx
@@ -499,7 +536,7 @@ pub(in crate::analyzer::store) fn content_available(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if members.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     for (workspace, generation, compilation, path, revision, until) in members {
         install_imports(
@@ -517,7 +554,7 @@ pub(in crate::analyzer::store) fn content_available(
         )?;
     }
 
-    Ok(())
+    Ok(true)
 }
 
 struct Certificate {
@@ -530,7 +567,11 @@ struct Certificate {
     multiplicity: i64,
 }
 
-fn adjust_certificates(tx: &Transaction<'_>, blob: i64, direction: i64) -> Result<()> {
+pub(in crate::analyzer::store) fn adjust_certificates(
+    tx: &Transaction<'_>,
+    blob: i64,
+    direction: i64,
+) -> Result<()> {
     let covering_gap: bool = tx.query_row(BLOB_COVERING_GAP_SQL, [blob], |r| r.get(0))?;
     // Sweep the changed blob's intervals once in certificate revision order.
     // Indexing by owner avoids repeating unrelated aliases or retained history.
@@ -606,10 +647,13 @@ fn adjust_certificates(tx: &Transaction<'_>, blob: i64, direction: i64) -> Resul
         let encoded: String = tx.query_row(
             STORED_SOURCE_ENUMERATION_SQL,
             params![c.workspace, c.compilation, c.revision],
-            |r| r.get(0),
-        )?;
-        let mut source_enumeration: Vec<String> = serde_json::from_str(&encoded)
-            .expect("stored source enumeration paths are a JSON array");
+            |r| {
+                Ok(crate::analyzer::store::stored_json_column::<_, String>(
+                    r, 0,
+                ))
+            },
+        )??;
+        let mut source_enumeration = decode_coverage_paths(&encoded)?;
         for path in &changes.active {
             let present = source_enumeration.binary_search(path);
             if !covering_gap && present.is_err() {
@@ -667,6 +711,87 @@ fn certificates(tx: &Transaction<'_>, blob: i64) -> Result<Vec<Certificate>> {
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+pub(in crate::analyzer::store) const RETAINED_MARK_MEMBERS_SQL: &str = "SELECT m.rel_path,b.id FROM csharp_compilation_members m INDEXED BY idx_csharp_members_snapshot JOIN workspace_file_versions f ON f.file_version_id=m.file_version_id JOIN blobs b ON b.blob_oid=f.blob_oid AND b.lang='csharp' AND b.generation=m.generation AND b.parse_variant=COALESCE(f.decision_digest,x'') JOIN csharp_using_publications p ON p.blob_id=b.id AND p.producer_epoch=?5 WHERE m.workspace_id=?1 AND m.lang='csharp' AND m.generation=?2 AND m.compilation_id=?3 AND m.valid_from<=?4 AND (m.valid_until IS NULL OR m.valid_until>?4)";
+
+// The same read unit as PUBLICATION_SQL; the mark is the idempotence key.
+pub(in crate::analyzer::store) const UNMARKED_CURRENT_PUBLICATIONS_SQL: &str = "SELECT b.id FROM blobs b JOIN resolution_fragment_interiors h ON h.blob_id=b.id JOIN blob_meta meta ON meta.blob_id=b.id AND meta.lang=b.lang AND meta.is_complete=1 WHERE b.lang='csharp' AND h.lang='csharp' AND h.publication_state='complete' AND h.producer_epoch=?1 AND EXISTS(SELECT 1 FROM source_fact_readiness s WHERE s.blob_id=b.id AND s.available=1) AND NOT EXISTS(SELECT 1 FROM csharp_using_publications p WHERE p.blob_id=b.id AND p.producer_epoch=?1)";
+
+pub(in crate::analyzer::store) fn has_obsolete_epoch_accounting(
+    tx: &Connection,
+    epoch: &str,
+) -> Result<bool> {
+    Ok(tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM csharp_using_publications p WHERE p.producer_epoch<>?1 OR NOT EXISTS(SELECT 1 FROM resolution_fragment_interiors i WHERE i.blob_id=p.blob_id AND i.lang='csharp' AND i.publication_state='complete' AND i.producer_epoch=?1)) OR EXISTS(SELECT 1 FROM csharp_global_using_extent e WHERE NOT EXISTS(SELECT 1 FROM csharp_using_publications p WHERE p.blob_id=e.blob_id AND p.producer_epoch=?1)) OR EXISTS({UNMARKED_CURRENT_PUBLICATIONS_SQL})"), [epoch], |r| r.get(0))?)
+}
+
+pub(in crate::analyzer::store) fn retire_obsolete_epoch(
+    tx: &Transaction<'_>,
+    epoch: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM csharp_using_publications WHERE producer_epoch<>?1 OR NOT EXISTS(SELECT 1 FROM resolution_fragment_interiors i WHERE i.blob_id=csharp_using_publications.blob_id AND i.lang='csharp' AND i.publication_state='complete' AND i.producer_epoch=?1)",
+        [epoch],
+    )?;
+    tx.execute("DELETE FROM csharp_global_using_extent WHERE blob_id NOT IN (SELECT blob_id FROM csharp_using_publications WHERE producer_epoch=?1)", [epoch])?;
+    let has_survivors: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM csharp_using_publications WHERE producer_epoch=?1)",
+        [epoch],
+        |r| r.get(0),
+    )?;
+    let certificates = tx.prepare_cached("SELECT workspace_id,generation,compilation_id,valid_from,membership_complete,metadata_complete,publications_expected FROM csharp_compilation_using_coverage")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, i64>(3)?,r.get::<_, bool>(4)?,r.get::<_, bool>(5)?,r.get::<_, i64>(6)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut members = tx.prepare_cached(RETAINED_MARK_MEMBERS_SQL)?;
+    let mut gap = tx.prepare_cached(BLOB_COVERING_GAP_SQL)?;
+    let mut update = tx.prepare_cached(UPDATE_INSTALLED_SQL)?;
+    for (workspace, generation, compilation, revision, membership, metadata, expected) in
+        certificates
+    {
+        let mut installed = 0i64;
+        let mut source_enumeration = Vec::new();
+        if has_survivors {
+            let rows = members.query_map(
+                params![workspace, generation, compilation, revision, epoch],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )?;
+            for row in rows {
+                let (path, blob) = row?;
+                installed += 1;
+                if gap.query_row([blob], |r| r.get::<_, bool>(0))? {
+                    source_enumeration.push(path);
+                }
+            }
+        }
+        if installed > expected {
+            return Err(StoreError::corrupt(format!(
+                "C# certificate {workspace}/{compilation}@{revision}: {installed} marked members exceed expected {expected}"
+            )));
+        }
+        source_enumeration.sort_unstable();
+        let reasons = coverage_reasons(
+            membership,
+            metadata,
+            expected,
+            installed,
+            &source_enumeration,
+        );
+        update.execute(params![
+            workspace,
+            compilation,
+            revision,
+            installed,
+            reasons
+        ])?;
+    }
+    let unmarked = tx
+        .prepare_cached(UNMARKED_CURRENT_PUBLICATIONS_SQL)?
+        .query_map([epoch], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for blob in unmarked {
+        content_available(tx, STORAGE_LANGUAGE, blob)?;
+    }
+    Ok(())
+}
+
 /// Content parents cannot disappear while extent history references them.
 pub(in crate::analyzer::store) fn before_blob_delete(
     tx: &Transaction<'_>,
@@ -710,6 +835,7 @@ pub(in crate::analyzer::store) const OVERLAY_AFFECTED_SQL: &str =
 pub(in crate::analyzer::store) const OVERLAY_COUNTS_SQL: &str =
     "SELECT count(*),coalesce(sum(m.blob_id IS NOT NULL),0),
  json_group_array(m.rel_path) FILTER (WHERE m.blob_id IS NOT NULL
+ AND EXISTS(SELECT 1 FROM main.resolution_fragment_interiors interior JOIN main.resolution_producer_epochs epoch ON epoch.lang=interior.lang WHERE interior.blob_id=m.blob_id AND interior.lang='csharp' AND interior.publication_state='complete' AND interior.producer_epoch=epoch.producer_epoch)
  AND EXISTS(SELECT 1 FROM main.resolution_gaps g JOIN main.resolution_gap_reasons r ON r.blob_id=g.blob_id AND r.reason=g.reason WHERE g.blob_id=m.blob_id AND g.covers=1 AND r.origin=29))
  FROM temp.selected_csharp_compilation_members m WHERE m.compilation_id=?1";
 
@@ -742,8 +868,7 @@ CREATE TEMP VIEW IF NOT EXISTS selected_csharp_compilation_members AS
  JOIN main.csharp_compilation_selections cs ON cs.workspace_id=v.workspace_id AND cs.lang=v.lang
  AND cs.generation=v.generation AND cs.revision=v.revision AND cs.set_id=c.set_id
  JOIN main.workspace_file_versions f ON f.file_version_id=m.file_version_id
- LEFT JOIN main.csharp_file_version_decisions decisions ON decisions.file_version_id=f.file_version_id
- LEFT JOIN main.blobs b ON b.blob_oid=f.blob_oid AND b.lang='csharp' AND b.generation=m.generation AND b.parse_variant=COALESCE(decisions.decision_digest,x'')
+ LEFT JOIN main.blobs b ON b.blob_oid=f.blob_oid AND b.lang='csharp' AND b.generation=m.generation AND b.parse_variant=COALESCE(f.decision_digest,x'')
  LEFT JOIN main.resolution_fragment_interiors h ON h.blob_id=b.id AND h.publication_state='complete'
  AND h.producer_epoch=(SELECT expected_producer_epoch FROM temp.selected_resolution_languages WHERE storage_language='csharp')
  LEFT JOIN main.blob_meta meta ON meta.blob_id=b.id AND meta.lang=b.lang

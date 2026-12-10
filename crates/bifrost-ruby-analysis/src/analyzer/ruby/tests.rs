@@ -138,11 +138,126 @@ mod canonical_source_tests {
     use crate::analyzer::ruby::tests::*;
 
     use crate::inline_project::InlineTestProject;
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
     use brokk_bifrost_ruby::graph_support::RubySource;
 
     #[test]
-    fn ruby_dirty_load_and_autoload_facts_are_isolated_across_a_b_a() {
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19176: binary require targets must report an unindexed boundary, not a store failure"
+    )]
+    fn binary_require_target_is_partial_with_and_without_outer_capture() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::{QueryReadIncomplete, capture_query_reads};
+        use brokk_bifrost_ruby::graph::resolver::RubySemanticIndex;
+
+        let fixture = InlineTestProject::with_language(Language::Ruby)
+            .file("main.rb", "require_relative 'ext/native.so'\n")
+            .build();
+        let analyzer = RubyAnalyzer::new(fixture.project_dyn());
+        let main = fixture.file("main.rb");
+        let binary = fixture.file("ext/native.so");
+        std::fs::create_dir_all(binary.abs_path().parent().unwrap()).unwrap();
+        std::fs::write(binary.abs_path(), [0xff, 0xfe, 0x00]).unwrap();
+        let run = || {
+            crate::analyzer::usages::ruby_graph::with_ruby_graph_source(&analyzer, |graph| {
+                let semantic = RubySemanticIndex::build_for_lookup(graph, &analyzer);
+                let query = AnalyzerQueryScope::new(&analyzer);
+                assert!(semantic.visible_files_from(&main).unwrap().partial);
+                assert_eq!(
+                    query.read_completion(),
+                    Err(QueryReadIncomplete::StructureUnavailable(binary.clone()))
+                );
+                assert!(
+                    query.store_error().is_none(),
+                    "unexpected store failure: {:?}",
+                    query.store_error()
+                );
+            });
+        };
+        run();
+        let outer = AnalyzerQueryScope::new(&analyzer);
+        capture_query_reads(&analyzer, run);
+        assert_eq!(
+            outer.read_completion(),
+            Err(QueryReadIncomplete::StructureUnavailable(binary))
+        );
+        assert!(
+            outer.store_error().is_none(),
+            "unexpected outer store failure: {:?}",
+            outer.store_error()
+        );
+    }
+
+    #[test]
+    fn require_probe_records_dirty_target_oid() {
+        use brokk_bifrost_analysis::analyzer::capture_query_reads;
+
+        let fixture = InlineTestProject::with_language(Language::Ruby)
+            .file("main.rb", "require_relative 'dep'\n")
+            .file("dep.rb", "class Before; end\n")
+            .build();
+        let analyzer = RubyAnalyzer::new(fixture.project_dyn());
+        let dep = fixture.file("dep.rb");
+        let edited = "class ChangedAfterIndex; end\n";
+        dep.write(edited).unwrap();
+        let (_, reads) = capture_query_reads(&analyzer, || {
+            assert!(analyzer.required_file_exists(&dep));
+        });
+        let expected = git2::Oid::hash_object(git2::ObjectType::Blob, edited.as_bytes()).unwrap();
+        assert!(reads.keys().iter().any(|key| matches!(key,
+            ReadKey::File { rel_path, blob, .. } if rel_path.as_ref() == "dep.rb" && *blob == expected
+        )), "dirty target OID missing: {:?}", reads.keys());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19176: a memo hit must report the unindexed require in a nested query"
+    )]
+    fn require_memo_hit_reports_unindexed_target_in_nested_query() {
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_ruby::graph::resolver::RubySemanticIndex;
+
+        let fixture = InlineTestProject::with_language(Language::Ruby)
+            .file("main.rb", "require_relative 'hidden'\n")
+            .build();
+        let analyzer = RubyAnalyzer::new(fixture.project_dyn());
+        let main = fixture.file("main.rb");
+        let hidden = fixture.file("hidden.rb");
+        std::fs::write(hidden.abs_path(), "class Hidden; end\n").unwrap();
+        crate::analyzer::usages::ruby_graph::with_ruby_graph_source(&analyzer, |graph| {
+            let semantic = RubySemanticIndex::build_for_lookup(graph, &analyzer);
+            assert!(semantic.visible_files_from(&main).unwrap().partial);
+            let nested = AnalyzerQueryScope::new(&analyzer);
+            assert!(semantic.visible_files_from(&main).unwrap().partial);
+            assert_eq!(
+                nested.read_completion(),
+                Err(QueryReadIncomplete::StructureUnavailable(hidden.clone()))
+            );
+        });
+    }
+
+    #[test]
+    fn same_ruby_source_at_different_paths_resolves_its_own_relative_load() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        let fixture = InlineTestProject::with_language(Language::Ruby)
+            .file("a/main.rb", "require_relative 'dep'\n")
+            .file("b/main.rb", "require_relative 'dep'\n")
+            .file("a/dep.rb", "class First; end\n")
+            .file("b/dep.rb", "class Second; end\n")
+            .build();
+        let analyzer = RubyAnalyzer::new(fixture.project_dyn());
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let first = analyzer.required_files(scope.token(), &fixture.file("a/main.rb"));
+        let second = analyzer.required_files(scope.token(), &fixture.file("b/main.rb"));
+        assert!(first.contains(&fixture.file("a/dep.rb")));
+        assert!(!first.contains(&fixture.file("b/dep.rb")));
+        assert!(second.contains(&fixture.file("b/dep.rb")));
+        assert!(!second.contains(&fixture.file("a/dep.rb")));
+    }
+
+    #[test]
+    fn ruby_saved_load_and_autoload_facts_are_isolated_across_a_b_a() {
         let source_a = "module Outer\n  autoload :First, \"first\"\nend\n";
         let source_b = "module Outer\n  autoload :Second, \"second\"\nend\n";
         let fixture = InlineTestProject::with_language(Language::Ruby)
@@ -160,10 +275,9 @@ mod canonical_source_tests {
                 .unwrap()
                 .contains_key("Outer$First")
         );
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(file.abs_path(), source_b.to_owned()));
-        let dirty = analyzer.clone_with_project(Arc::clone(&overlay) as Arc<dyn Project>);
-        // Ordinary primary preparation establishes the dirty source authority.
+        file.write(source_b).unwrap();
+        let dirty = analyzer.clone_with_project(fixture.certified_project_dyn());
+        // Ordinary primary preparation establishes the edited source authority.
         dirty
             .inner
             .prepare_canonical_source_facts(&file, source_b.to_owned())
@@ -182,8 +296,8 @@ mod canonical_source_tests {
                 .unwrap()
                 .contains_key("Outer$First")
         );
-        assert!(overlay.set(file.abs_path(), source_a.to_owned()));
-        let again = analyzer.clone_with_project(overlay as Arc<dyn Project>);
+        file.write(source_a).unwrap();
+        let again = analyzer.clone_with_project(fixture.certified_project_dyn());
         assert_eq!(
             again.source_facts(&file).unwrap().loads[0]
                 .autoload_constant
@@ -197,6 +311,58 @@ mod canonical_source_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17843: incomplete Ruby importer reads produced MultiAnalyzer receipts"
+    )]
+    fn incomplete_ruby_importers_do_not_produce_multi_receipts() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::{AnalyzerDelegate, MultiAnalyzer};
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey, ReadLedger};
+        use std::collections::BTreeMap;
+        let source = "autoload :Ready, \"ready\"\n";
+        let fixture = InlineTestProject::with_language(Language::Ruby)
+            .file("main.rb", source)
+            .build();
+        let file = fixture.file("main.rb");
+        let mut ruby = RubyAnalyzer::new(fixture.project_dyn());
+        ruby.inner.clear_retained_file_states_for_test();
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            ruby.inner.analyzer_store().as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(
+            &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
+        );
+        let multi = MultiAnalyzer::new(BTreeMap::from([(
+            Language::Ruby,
+            AnalyzerDelegate::new(ruby),
+        )]));
+        for batch in [false, true] {
+            let reads = Arc::new(ReadLedger::new());
+            {
+                let _scope = AnalyzerQueryScope::with_read_ledger(&multi, Arc::clone(&reads));
+                if batch {
+                    let (_, complete) = multi.referencing_files_of_targets(
+                        &[file.clone()].into_iter().collect(),
+                        &brokk_bifrost_core::cancellation::CancellationToken::new(),
+                    );
+                    assert!(!complete);
+                } else {
+                    multi.referencing_files_of(&file);
+                }
+            }
+            assert!(reads.unattributed_reads() > 0);
+            assert!(!reads.keys().iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::Importers,
+                    ..
+                }
+            )));
+        }
+    }
+
+    #[test]
     fn ruby_cold_missing_publication_does_not_parse_or_cache_failed_autoload() {
         let source = "autoload :Ready, \"ready\"\n";
         let fixture = InlineTestProject::with_language(Language::Ruby)
@@ -206,12 +372,12 @@ mod canonical_source_tests {
         let mut analyzer = RubyAnalyzer::new(fixture.project_dyn());
         analyzer.inner.clear_retained_file_states_for_test();
         let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
-        analyzer
-            .inner
-            .analyzer_store()
-            .mark_parsed_blob_incomplete_for_test(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                oid, "ruby",
-            ));
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(
+            &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
+        );
         analyzer.inner.reset_full_hydration_count_for_test();
         assert!(analyzer.source_facts(&file).is_none());
         assert!(analyzer.autoload_constant_files().is_none());
@@ -228,7 +394,7 @@ mod canonical_source_tests {
         assert!(analyzer.import_info_of(scope.token(), &file).is_empty());
         assert!(analyzer.autoload_constant_files.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(&analyzer),
-            |(memo, _)| memo.get().is_none(),
+            |memo| memo.get().is_none(),
             |_| brokk_bifrost_analysis::analyzer::workspace_authority::AuthorityInputs::SourceOf(
                 &[Language::Ruby]
             ),
@@ -275,13 +441,15 @@ mod canonical_lookup_tests {
         let mut analyzer = RubyAnalyzer::new(fixture.project_dyn());
         analyzer.inner.clear_retained_file_states_for_test();
         assert!(analyzer.canonical_sources_ready());
-        analyzer
-            .inner
-            .analyzer_store()
-            .mark_parsed_blob_incomplete_for_test(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(
+            &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                 git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap(),
                 "ruby",
-            ));
+            ),
+        );
         analyzer.inner.reset_full_hydration_count_for_test();
         let edges = crate::analyzer::usages::ruby_graph::build_ruby_usage_edges(
             &analyzer,
@@ -301,13 +469,15 @@ mod canonical_lookup_tests {
         let file = fixture.file("main.rb");
         let mut analyzer = RubyAnalyzer::new(fixture.project_dyn());
         analyzer.inner.clear_retained_file_states_for_test();
-        analyzer
-            .inner
-            .analyzer_store()
-            .mark_parsed_blob_incomplete_for_test(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(
+            &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                 git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap(),
                 "ruby",
-            ));
+            ),
+        );
         analyzer.inner.reset_full_hydration_count_for_test();
         let tree = parse_ruby_tree(source).unwrap();
         let start = source.rfind("Ready").unwrap();
@@ -412,21 +582,189 @@ mod load_certificate_tests {
         assert_reads(&reverse);
         analyzer.autoload_constant_files.read(
             &memo_attribution(&analyzer),
-            |(_, inputs)| {
-                inputs.invalidate_all();
-                inputs.run_pending_tasks();
+            |memo| {
+                memo.invalidate_all();
+                analyzer
+                    .inner
+                    .analyzer_store()
+                    .retention_budget()
+                    .run_pending_tasks();
             },
             |_| AuthorityInputs::SourceOf(&[Language::Ruby]),
         );
         analyzer.reverse_import_index.read(
             &memo_attribution(&analyzer),
-            |(_, inputs)| {
-                inputs.invalidate_all();
-                inputs.run_pending_tasks();
+            |memo| {
+                memo.invalidate_all();
+                analyzer
+                    .inner
+                    .analyzer_store()
+                    .retention_budget()
+                    .run_pending_tasks();
             },
             |_| AuthorityInputs::SourceOf(&[Language::Ruby]),
         );
         assert_reads(&autoload);
         assert_reads(&reverse);
+    }
+}
+
+#[cfg(test)]
+mod retention_budget_tests {
+    use brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache;
+    use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+    #[test]
+    fn evicted_ruby_mutation_result_stays_charged_until_last_holder_drops() {
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let baseline = budget.accounted_bytes();
+        let cache = BudgetedKeyedCache::with_entry_cap(
+            &budget,
+            "ruby.test_mutation",
+            Some(8),
+            |key: &(Box<str>, Box<str>)| key.0.len() + key.1.len(),
+            |_| 0,
+        );
+        let answer = cache.insert(("Widget".into(), "run".into()), true);
+        cache.region().evict_all_for_test();
+        assert!(budget.accounted_bytes() > baseline);
+        drop(cache);
+        assert!(budget.accounted_bytes() > baseline);
+        drop(answer);
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), baseline);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7210: ruby constants_by_identifier weigher omitted HashMap table slots"
+    )]
+    fn constants_by_identifier_charge_includes_table_slots_and_releases() {
+        use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::retention_budget::{RetainedBytes, SelfCharged};
+        use std::sync::Arc;
+
+        let source: String = (0..64).map(|i| format!("class Widget{i}\nend\n")).collect();
+        let fixture = AnalyzerFixture::new_for_language(Language::Ruby, &[("widgets.rb", &source)]);
+        let analyzer =
+            crate::analyzer::ruby::RubyAnalyzer::from_project(fixture.test_project().clone());
+        let budget = analyzer.inner.analyzer_store().retention_budget().clone();
+        let map = analyzer.constants_by_identifier();
+        // This cell's own allocation charge, isolated from the rest of the budget.
+        let charged = map.allocation_charge().bytes();
+        let shared_estimate = (**map).retained_bytes();
+        let entry_only: usize = map
+            .iter()
+            .map(|(name, units)| {
+                name.capacity()
+                    + units.capacity()
+                        * std::mem::size_of::<brokk_bifrost_core::analyzer::CodeUnit>()
+                    + units
+                        .iter()
+                        .map(|unit| unit.retained_bytes() - std::mem::size_of_val(unit))
+                        .sum::<usize>()
+            })
+            .sum();
+        assert!(map.len() >= 64, "{:?}", map.keys().collect::<Vec<_>>());
+        // The old charge: the `Accounted` allocation holding the inline map,
+        // plus the entry-only weigher result.
+        let accounted_allocation = brokk_bifrost_core::allocation_size::allocation_size(
+            std::mem::size_of::<
+                brokk_bifrost_core::retention_budget::Accounted<
+                    std::collections::HashMap<String, Vec<brokk_bifrost_core::analyzer::CodeUnit>>,
+                >,
+            >() + 2 * std::mem::size_of::<usize>(),
+        );
+        assert!(
+            charged >= shared_estimate as u64,
+            "charged {charged} < shared estimate {shared_estimate}"
+        );
+        let old_charge = (accounted_allocation + entry_only) as u64;
+        assert!(
+            charged > old_charge + 4096,
+            "charged {charged} omits table slots over old entry-only charge {old_charge}"
+        );
+
+        // Releasing: once the cell is invalidated and no holder remains, the
+        // allocation carrying that charge is freed and the region is empty.
+        let released = Arc::downgrade(&map);
+        drop(map);
+        analyzer.constants_by_identifier.read(
+            &memo_attribution(&analyzer),
+            |memo| memo.invalidate_all(),
+            |_| crate::analyzer::ruby::AuthorityInputs::SourceOf(&[Language::Ruby]),
+        );
+        let region = budget
+            .snapshot()
+            .regions
+            .into_iter()
+            .find(|region| region.name == "ruby.constants_by_identifier")
+            .expect("constants_by_identifier region registered");
+        assert_eq!(region.stats.entries, 0, "{region:?}");
+        assert!(
+            released.upgrade().is_none(),
+            "invalidated map allocation stayed charged"
+        );
+        assert!(analyzer.constants_by_identifier().contains_key("Widget0"));
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#19515: ledger-free Ruby authority hits hid unavailable Gemfile inputs"
+)]
+fn pinned_authority_inputs_are_replayed() {
+    use brokk_bifrost_analysis::analyzer::{
+        AnalyzerQueryScope, capture_query_reads, multi_analyzer::resolve_analyzer,
+        workspace::WorkspaceAnalyzer,
+    };
+    use brokk_bifrost_core::analyzer::project::FileSetProject;
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, atomic::Ordering},
+    };
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("app.rb"), "class App; end\n").unwrap();
+    std::fs::write(root.path().join("Gemfile"), "gem 'zeitwerk'\n").unwrap();
+    let project = Arc::new(FileSetProject::new(root.path(), [PathBuf::from("app.rb")]));
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(project, Default::default()).unwrap();
+    for _ in 0..2 {
+        let view = workspace
+            .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+            .unwrap();
+        let analyzer = view.analyzer().analyzer();
+        let ruby = resolve_analyzer::<RubyAnalyzer>(analyzer).unwrap();
+        let before = ruby.pinned_probe_count.load(Ordering::Relaxed);
+        {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            assert!(!analyzer.read_ledger_attached());
+            assert!(ruby.canonical_sources_ready());
+            assert_eq!(scope.read_completion(), Ok(()));
+            let ((ready, receipt), _) = capture_query_reads(analyzer, || {
+                brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture(
+                    analyzer,
+                    || ruby.canonical_sources_ready(),
+                )
+            });
+            assert!(ready);
+            assert!(receipt.incomplete_reasons().is_empty());
+        }
+        assert_eq!(ruby.pinned_probe_count.load(Ordering::Relaxed), before);
+        for _ in 0..2 {
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            assert!(!analyzer.read_ledger_attached());
+            ruby.semantic_facts();
+            assert!(
+                matches!(analyzer.current_query_read_completion(), Err(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(file)) if file.rel_path() == Path::new("Gemfile"))
+            );
+        }
+        assert_eq!(ruby.pinned_probe_count.load(Ordering::Relaxed), before + 1);
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let (_, reads) = capture_query_reads(analyzer, || ruby.semantic_facts());
+        assert!(reads.unattributed_reads() > 0);
+        assert!(!reads.store_failed());
     }
 }

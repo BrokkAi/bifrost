@@ -38,7 +38,29 @@ impl From<Range> for LanguageRuleMatch {
     }
 }
 
+pub(super) fn declaration_name_range(node: tree_sitter::Node<'_>) -> Option<Range> {
+    let name = node.child_by_field_name("name")?;
+    if name.is_missing() || name.is_error() || name.has_error() {
+        return None;
+    }
+    Some(Range {
+        start_byte: name.start_byte(),
+        end_byte: name.end_byte(),
+        start_line: name.start_position().row + 1,
+        end_line: name.end_position().row + 1,
+    })
+}
+
 impl LanguageRuleMatch {
+    pub(super) fn anchored(select: Range, report: Range) -> Self {
+        Self {
+            select,
+            report,
+            selected_pattern_source: Default::default(),
+            heuristic: None,
+        }
+    }
+
     pub(super) fn heuristic(range: Range, reason: &'static str) -> Self {
         Self {
             heuristic: Some(reason),
@@ -210,7 +232,7 @@ impl LanguageRuleMatches {
     pub(super) fn incomplete<T: Into<LanguageRuleMatch>>(
         ranges: Vec<T>,
         language: &'static str,
-        message: String,
+        message: brokk_bifrost_core::bounded_output::BoundedProse,
     ) -> Self {
         Self {
             matches: ranges.into_iter().map(Into::into).collect(),
@@ -219,6 +241,7 @@ impl LanguageRuleMatches {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -306,6 +329,14 @@ impl LanguageRuleMatches {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test makes syntax acquisition fail with the given cause, as an
+    /// exceeded budget, a cancellation or an unavailable provider would.
+    pub(super) static FORCED_SYNTAX_FAILURE: std::cell::Cell<Option<DerivationExecutionCause>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Acquire the exact indexed reading instead of parsing source without its configuration.
 pub(super) fn selected_syntax(
     analyzer: &dyn crate::analyzer::IAnalyzer,
@@ -325,6 +356,16 @@ pub(super) fn selected_syntax(
         .map_or(StructuralSyntaxLimitedOutcome::Unavailable, |provider| {
             provider.structural_syntax_limited(file, source.len(), None)
         });
+    #[cfg(test)]
+    let outcome = FORCED_SYNTAX_FAILURE
+        .with(std::cell::Cell::get)
+        .map_or(outcome, |forced| match forced {
+            DerivationExecutionCause::Budget => StructuralSyntaxLimitedOutcome::Exceeded {
+                minimum_source_bytes: source.len() + 1,
+            },
+            DerivationExecutionCause::Cancelled => StructuralSyntaxLimitedOutcome::Cancelled,
+            _ => StructuralSyntaxLimitedOutcome::Unavailable,
+        });
     let (cause, reason) = match outcome {
         StructuralSyntaxLimitedOutcome::Available(syntax)
             if syntax.prepared().source() == source =>
@@ -338,6 +379,10 @@ pub(super) fn selected_syntax(
         StructuralSyntaxLimitedOutcome::Exceeded { .. } => (
             DerivationExecutionCause::Budget,
             "selected syntax exceeds the source budget",
+        ),
+        outcome @ StructuralSyntaxLimitedOutcome::Stopped(_) => (
+            outcome.stop_cause().expect("stopped syntax has a cause"),
+            outcome.stop_reason().expect("stopped syntax has a reason"),
         ),
         StructuralSyntaxLimitedOutcome::Cancelled => (
             DerivationExecutionCause::Cancelled,
@@ -354,7 +399,7 @@ pub(super) fn selected_syntax(
     let mut result = LanguageRuleMatches::incomplete(
         Vec::<Range>::new(),
         language.config_label(),
-        format!("{reason} for {}", super::rel_path_string(file)),
+        brokk_bifrost_core::bounded_prose!("{reason} for {}", super::rel_path_string(file)),
     );
     for diagnostic in &mut result.diagnostics {
         diagnostic.incompleteness = super::results::Incompleteness::Operational(cause);

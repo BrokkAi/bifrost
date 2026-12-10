@@ -7,7 +7,7 @@ use brokk_bifrost_core::analyzer::model::Range;
 
 use crate::analyzer::python::runtime_artifact::PythonRuntimeArtifactIdentity;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiDescriptorRole;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiDescriptorRole;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Locator;
 
@@ -1067,17 +1067,17 @@ fn require_import_binding_scope(
         ));
     };
     let complete = match statement.status {
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete => {
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete => {
             statement.limitations.is_empty()
         }
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCoverageStatus::Partial => {
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCoverageStatus::Partial => {
             !statement.limitations.is_empty()
                 && statement
                     .limitations
                     .iter()
                     .all(|limitation| limitation.kind == "coverage-limited")
         }
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCoverageStatus::Unknown => {
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCoverageStatus::Unknown => {
             false
         }
     };
@@ -1088,7 +1088,7 @@ fn require_import_binding_scope(
     }
     require_provenance(profile, &statement.provenance, artifact)?;
     Ok(statement.status
-        == brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete)
+        == brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete)
 }
 
 /// CSMI binding targets use portable symbol IDs; declaration facts use native
@@ -1106,9 +1106,11 @@ fn identity_parts(id: &str, locator: &Locator) -> Result<Option<ProfileIdentityP
     else {
         return Ok(None);
     };
-    brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::validate_identity(identity)?;
+    brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::validate_identity(
+        identity,
+    )?;
     let native_id =
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::native_id(identity);
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::native_id(identity);
     if native_id.as_str() != id {
         return Err(format!(
             "CSMI portable symbol {symbol:?} maps to native declaration ID {native_id:?}, not {id:?}"
@@ -1121,7 +1123,7 @@ fn identity_parts(id: &str, locator: &Locator) -> Result<Option<ProfileIdentityP
         .digests
         .iter()
         .find(|digest| {
-            digest.algorithm == brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiDigestAlgorithm::Sha256
+            digest.algorithm == brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiDigestAlgorithm::Sha256
                 && digest.coverage == "artifact"
                 && digest.canonicalization.is_none()
         })
@@ -1331,7 +1333,9 @@ fn class_identity_parts(
         })
         .collect::<Result<Vec<_>, _>>()?;
     if class.name
-        != brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::qualified_name(identity)
+        != brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::qualified_name(
+            identity,
+        )
     {
         return Err("native class name disagrees with its exact CSMI descriptor path".into());
     }
@@ -1471,7 +1475,7 @@ fn require_complete(
         .collect::<Vec<_>>();
     if statements.len() != 1
         || statements[0].status
-            != brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete
+            != brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete
         || !statements[0].limitations.is_empty()
     {
         return Err(format!("{family} scope {scope} is not uniquely complete"));
@@ -1513,7 +1517,7 @@ fn require_provenance(
 }
 
 fn require_artifact_provenance_records(
-    provenance_records: &[brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiProvenanceRecord],
+    provenance_records: &[brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiProvenanceRecord],
     ids: &[String],
     artifact: &PythonRuntimeArtifactIdentity,
 ) -> Result<(), String> {
@@ -1533,7 +1537,7 @@ fn require_class_declaration_records_coverage(
     artifact: &PythonRuntimeArtifactIdentity,
 ) -> Result<(), String> {
     require_class_declaration_records_evidence(
-        shard.manifest.completeness,
+        shard.completeness(),
         shard.manifest.python_correspondence.as_ref(),
         profile,
         artifact,
@@ -1570,7 +1574,7 @@ fn require_class_declaration_records_evidence(
             .collect::<Vec<_>>();
         if statements.len() != 1
             || statements[0].status
-                != brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete
+                != brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete
             || !statements[0].limitations.is_empty()
         {
             return Err(
@@ -1612,16 +1616,16 @@ fn require_callable_shape_evidence(
         || statement.scope
             != serde_json::json!({"symbol":portable_symbol,"aspect":"callable-shape"})
         || statement.status
-            != brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete
+            != brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete
         || !statement.limitations.is_empty()
         || !statement.extensions.is_empty()
     {
         return Err("callable-shape statement is not exact complete core coverage".into());
     }
     let native_digest =
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::native_callable_shape_digest(member);
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::native_callable_shape_digest(member);
     let evidence_digest =
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(evidence);
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(evidence);
     if evidence.native_sha256 != native_digest || evidence.evidence_sha256 != evidence_digest {
         return Err("callable-shape evidence is not bound to the exact native declaration".into());
     }
@@ -1662,10 +1666,10 @@ fn require_callable_shape_evidence(
 }
 
 fn provenance_for_ids<'a>(
-    records: &'a [brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiProvenanceRecord],
+    records: &'a [brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiProvenanceRecord],
     ids: &[String],
 ) -> Result<
-    Vec<&'a brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiProvenanceRecord>,
+    Vec<&'a brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiProvenanceRecord>,
     String,
 > {
     if ids.is_empty() {
@@ -1686,7 +1690,7 @@ fn provenance_for_ids<'a>(
 }
 
 fn provenance_matches_artifact(
-    record: &brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiProvenanceRecord,
+    record: &brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiProvenanceRecord,
     artifact: &PythonRuntimeArtifactIdentity,
 ) -> bool {
     record.inputs.iter().any(|input| {
@@ -1694,7 +1698,7 @@ fn provenance_matches_artifact(
             && input.purl.as_deref() == Some(artifact.purl())
             && input.digest.as_ref().is_some_and(|digest| {
                 digest.algorithm
-                    == brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiDigestAlgorithm::Sha256
+                    == brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiDigestAlgorithm::Sha256
                     && digest.coverage == "artifact"
                     && digest.canonicalization.is_none()
                     && digest.value == artifact.archive_sha256()
@@ -1753,33 +1757,33 @@ mod tests {
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CSMI_PACK_FORMAT_VERSION;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CSMI_PACK_FORMAT_VERSION;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CSMI_PYTHON_PROFILE_ID;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CSMI_PYTHON_PROFILE_ID;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CSMI_PYTHON_PROFILE_SCHEMA;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CSMI_PYTHON_PROFILE_SCHEMA;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CSMI_PYTHON_PROFILE_VERSION;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CSMI_PYTHON_PROFILE_VERSION;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CSMI_SCHEMA_URI;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CSMI_SCHEMA_URI;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiContentDigest;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiContentDigest;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiContentDigestAlgorithm;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiContentDigestAlgorithm;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiPackManifest;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiPackManifest;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiProducerIdentity;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiProducerIdentity;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiResourceDescriptor;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiResourceDescriptor;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiResourceRole;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiResourceRole;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiVocabularySupport;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiVocabularySupport;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::InMemoryCsmiResourceResolver;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::InMemoryCsmiResourceResolver;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::import_logical_csmi_pack;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::import_logical_csmi_pack;
 
     use brokk_bifrost_analysis::analyzer::semantic_model::CatalogCoordinate;
 
@@ -1816,14 +1820,16 @@ mod tests {
 
     fn logical_pack_from_semantic(
         bytes: &[u8],
-    ) -> brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiLogicalPack {
+    ) -> brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiLogicalPack {
         let semantic_bytes =
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::canonical_json_bytes(bytes)
-                .expect("fixture semantic document canonicalizes");
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::canonical_json_bytes(
+                bytes,
+            )
+            .expect("fixture semantic document canonicalizes");
         let path = "models/profile.csmi.json".to_owned();
         let resources = InMemoryCsmiResourceResolver::new([(path.clone(), semantic_bytes.clone())])
             .expect("fixture resource path is valid");
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiLogicalPack::new(
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiLogicalPack::new(
             CsmiPackManifest {
                 document_type: "pack-manifest".to_owned(),
                 schema: CSMI_SCHEMA_URI.to_owned(),
@@ -1838,12 +1844,12 @@ mod tests {
                     path,
                     role: CsmiResourceRole::SemanticDocument,
                     media_type:
-                        brokk_bifrost_semantic::analyzer::semantic_model::csmi::CSMI_SEMANTIC_DOCUMENT_MEDIA_TYPE
+                        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CSMI_SEMANTIC_DOCUMENT_MEDIA_TYPE
                             .to_owned(),
                     size: semantic_bytes.len() as u64,
                     digest: CsmiContentDigest {
                         algorithm: CsmiContentDigestAlgorithm::Sha256,
-                        value: brokk_bifrost_semantic::analyzer::semantic_model::csmi::sha256_hex(&semantic_bytes),
+                        value: brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::sha256_hex(&semantic_bytes),
                     },
                     license: None,
                     schema_identifier: None,
@@ -1857,6 +1863,7 @@ mod tests {
 
     fn exact_evidence() -> SemanticModelActivationEvidence {
         SemanticModelActivationEvidence {
+            authored_block: None,
             language: "python".to_owned(),
             ecosystem: "python".to_owned(),
             package: Some(CatalogCoordinate {
@@ -1868,7 +1875,7 @@ mod tests {
             target: None,
             configuration: None,
             production_input_digest: None,
-verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
+verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
         }
     }
 
@@ -2218,7 +2225,7 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
         missing_profile_provenance.default_provenance = None;
         assert!(
             require_class_declaration_records_evidence(
-                shard.manifest.completeness,
+                shard.completeness(),
                 None,
                 &missing_profile_provenance,
                 &artifact,
@@ -2234,7 +2241,7 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
             .value = "b".repeat(64);
         assert!(
             require_class_declaration_records_evidence(
-                shard.manifest.completeness,
+                shard.completeness(),
                 None,
                 &wrong_profile_provenance,
                 &artifact,
@@ -2258,12 +2265,12 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
             extension_facts: Vec::new(),
             completeness_statements: Vec::new(),
             core_completeness_statements: vec![
-                brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCompletenessStatement {
+                brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCompletenessStatement {
                     vocabulary: None,
                     version: None,
                     family: "declaration-records".to_owned(),
                     scope: json!({"scheme":"csmi.python", "schemeVersion":"0.1.0"}),
-                    status: brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete,
+                    status: brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCoverageStatus::Complete,
                     limitations: Vec::new(),
                     provenance: Vec::new(),
                     extensions: Vec::new(),
@@ -2274,7 +2281,7 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
         };
         assert!(
             require_class_declaration_records_evidence(
-                shard.manifest.completeness,
+                shard.completeness(),
                 Some(&correspondence),
                 &profile,
                 &artifact,
@@ -2285,7 +2292,7 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
         correspondence.default_provenance = None;
         assert!(
             require_class_declaration_records_evidence(
-                shard.manifest.completeness,
+                shard.completeness(),
                 Some(&correspondence),
                 &profile,
                 &artifact,
@@ -2301,7 +2308,7 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
             .value = "b".repeat(64);
         assert!(
             require_class_declaration_records_evidence(
-                shard.manifest.completeness,
+                shard.completeness(),
                 Some(&correspondence),
                 &profile,
                 &artifact,
@@ -2362,8 +2369,9 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
             panic!("fixture class has a CSMI identity");
         };
         identity.artifact_selectors[0].digests[0].value = "b".repeat(64);
-        class.id =
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::native_id(identity);
+        class.id = brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::native_id(
+            identity,
+        );
         assert!(matches!(
             profile_resolution_error(resolve(&wrong_artifact).unwrap_err()),
             PythonRuntimeBindingError::Incomplete(_)
@@ -2442,9 +2450,9 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
 
     #[test]
     fn binding_conditions_require_matching_declared_inputs() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiArtifactDigest;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiArtifactDigest;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiDigestAlgorithm;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiDigestAlgorithm;
         let digest = CsmiArtifactDigest {
             algorithm: CsmiDigestAlgorithm::Sha256,
             coverage: "resolver-affecting-config".into(),
@@ -2487,11 +2495,11 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
 
     #[test]
     fn declared_provider_requires_a_matching_model_project_config() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiArtifactDigest;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiArtifactDigest;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCompatibilityConstraint;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCompatibilityConstraint;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiDigestAlgorithm;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiDigestAlgorithm;
         let (active, selected) = activate_fixture(|_| {});
         let (mut profile, types, members) = profile_parts(&active);
         let digest = CsmiArtifactDigest {
@@ -2739,7 +2747,7 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
                 .expect("fixture retains default callable-shape provenance"),
         ];
         shape.evidence_sha256 =
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(shape);
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(shape);
         assert!(
             resolve_profile(
                 &profile,
@@ -2767,9 +2775,9 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
             panic!("fixture callable has validated shape evidence");
         };
         shape.statement.status =
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCoverageStatus::Partial;
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCoverageStatus::Partial;
         shape.evidence_sha256 =
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(shape);
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(shape);
         assert!(fails_incomplete(&partial));
 
         let mut unproven = members.clone();
@@ -2788,7 +2796,7 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
         shape.default_provenance = None;
         shape.provenance_records.clear();
         shape.evidence_sha256 =
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(shape);
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(shape);
         assert!(fails_incomplete(&unproven));
 
         let mut wrong_artifact = members.clone();
@@ -2809,7 +2817,7 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
             .expect("fixture provenance identifies an artifact")
             .value = "b".repeat(64);
         shape.evidence_sha256 =
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(shape);
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(shape);
         assert!(fails_incomplete(&wrong_artifact));
 
         let mut wrong_symbol = members.clone();
@@ -2826,7 +2834,7 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
         };
         shape.statement.scope = json!({"symbol":"other","aspect":"callable-shape"});
         shape.evidence_sha256 =
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(shape);
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::callable_shape_evidence_digest(shape);
         assert!(fails_incomplete(&wrong_symbol));
     }
 

@@ -1,10 +1,10 @@
 //! Package activation rows for the exact PyPI distributions a workspace pins.
 
-use std::collections::BTreeMap;
-
-use brokk_bifrost_analysis::analyzer::dependency_support::dependency_diagnostic;
 use brokk_bifrost_analysis::analyzer::dependency_support::dependency_provenance_entry as provenance_entry;
-use brokk_bifrost_analysis::analyzer::dependency_support::select_dependency_input_snapshots;
+use brokk_bifrost_analysis::analyzer::dependency_support::{
+    PackageVersionActivation, dependency_diagnostic, select_dependency_input_snapshots,
+    workspace_version_activations,
+};
 use brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogCoordinate;
 use brokk_bifrost_analysis::analyzer::semantic_model::dependency::{
     BoundedDependencyDiagnostics, DependencyPackLimits, ResolvedDependency,
@@ -222,14 +222,10 @@ pub fn python_lock_activation_rows(
         return (Vec::new(), false);
     }
 
-    let mut by_distribution = BTreeMap::<&str, BTreeMap<Pin, Vec<&DependencyEvidence>>>::new();
+    let mut observations = Vec::new();
     for row in &manifest_blockers {
-        by_distribution
-            .entry(row.package.as_str())
-            .or_default()
-            .entry(Pin::Other)
-            .or_default()
-            .push(row);
+        // Manifest sources outside PyPI block but cannot activate.
+        observations.push((row.package.as_str(), Pin::Other, None));
     }
     for row in &evidence.rows {
         // A requirement with an environment marker may not be installed where
@@ -244,26 +240,27 @@ pub fn python_lock_activation_rows(
             Some(pin) => pin,
             None => continue,
         };
-        by_distribution
-            .entry(row.package.as_str())
-            .or_default()
-            .entry(pin)
-            .or_default()
-            .push(row);
+        // Other sources and marker-only pins block but cannot activate.
+        let activating = matches!(pin, Pin::PyPi(_)).then_some(row);
+        observations.push((row.package.as_str(), pin, activating));
     }
     let mut rows = Vec::new();
-    for (distribution, versions) in by_distribution {
-        let (version, pins) = match versions.into_iter().collect::<Vec<_>>().as_slice() {
-            [(Pin::PyPi(version), pins)] => (version.clone(), pins.clone()),
-            // A distribution only some other source supplies is not on PyPI.
-            [(Pin::Other, _)] => continue,
-            pinned => {
+    for (distribution, activation) in workspace_version_activations(observations) {
+        let (version, pins) = match activation {
+            PackageVersionActivation::Unique {
+                version: Pin::PyPi(version),
+                rows,
+            } => (version, rows),
+            PackageVersionActivation::Unique {
+                version: Pin::Other,
+                ..
+            } => unreachable!("other sources cannot activate"),
+            PackageVersionActivation::Ambiguous(versions) => {
                 diagnostics.push(dependency_diagnostic(
                     "python.lockfile.ambiguous_activation",
                     None,
                     format!(
-                        "the workspace pins distribution {distribution} as {:?}; no pin activates package-scoped semantic models",
-                        pinned.iter().map(|(pin, _)| pin).collect::<Vec<_>>()
+                        "the workspace pins distribution {distribution} as {versions:?}; no pin activates package-scoped semantic models"
                     ),
                 ));
                 continue;
@@ -299,6 +296,7 @@ pub fn python_lock_activation_rows(
         rows.push(ResolvedDependency {
             id: format!("pypi:pin:{distribution}@{version}"),
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "python".to_owned(),
                 ecosystem: "python".to_owned(),
                 package: Some(CatalogCoordinate {

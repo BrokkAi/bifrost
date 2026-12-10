@@ -77,7 +77,11 @@ pub(crate) fn resolve_php_type_bounded(
                 && symbol.language == "php"
                 && symbol.kind == SemanticModelSymbolKind::Class
                 && symbol.owner_id.is_none()
-                && symbol.qualified_name == resolution.fqn
+                && brokk_bifrost_core::analyzer::model::declaration_name_folds_ascii_case(
+                    "php",
+                    brokk_bifrost_core::analyzer::model::DeclarationNameKind::Type,
+                )
+                && symbol.qualified_name.eq_ignore_ascii_case(&resolution.fqn)
                 && !symbol.provenance.ambiguous
             {
                 return session.finish(TypeLookupOutcome {

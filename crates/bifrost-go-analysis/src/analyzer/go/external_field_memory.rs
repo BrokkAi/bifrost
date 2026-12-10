@@ -10,8 +10,8 @@ use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
 use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
 use brokk_bifrost_analysis::analyzer::semantic_model::Visibility;
 use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
-    ModelMembersState, ModelOwnerAnswer, ModelProvider, ModelProviderSelection,
-    ModelTypeOwnerAnswer, SemanticModelOverlayBuildError,
+    ModelMembersState, ModelOwnerAnswer, ModelProvider, ModelProviderSelection, ModelRefMapping,
+    ModelSymbolRef, ModelTypeOwnerAnswer, SemanticModelOverlayBuildError,
 };
 
 use crate::analyzer::go::GoOuterTypeShape;
@@ -46,7 +46,7 @@ use brokk_bifrost_analysis::analyzer::semantic::ValueHandle;
 
 use brokk_bifrost_analysis::analyzer::semantic::ValueId;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness;
 
@@ -95,6 +95,7 @@ pub struct GoExternalField<'a> {
 #[derive(Debug, Clone)]
 struct BoundGoExternalFieldLayout<'a> {
     owner: String,
+    owner_providers: Vec<String>,
     field_index: usize,
     fields: Box<[BoundGoExternalField<'a>]>,
 }
@@ -196,7 +197,8 @@ pub fn resolve_go_external_field<'a>(
         || owner.provenance.proof != SemanticModelProof::ExactArtifact
         || field.provenance.active_model_set_hash != overlay.active_model_set_hash()
         || owner.provenance.active_model_set_hash != field.provenance.active_model_set_hash
-        || owner.provenance.pack_digest != field.provenance.pack_digest
+        || (owner.provenance.pack_digest != field.provenance.pack_digest
+            && !owner.is_authored_joined_owner())
         || owner
             .provenance
             .activation
@@ -238,10 +240,13 @@ fn model_overlay_gap(error: SemanticModelOverlayBuildError) -> GoExternalFieldGa
         | SemanticModelOverlayBuildError::GoSurfaceTraversalExceeded => {
             GoExternalFieldGap::BudgetExhausted
         }
+        // Only `build` produces this, and a member read builds nothing; keep
+        // the field's storage open rather than guess if one ever arrives.
+        SemanticModelOverlayBuildError::ReadIncomplete(_) => GoExternalFieldGap::StorageUnknown,
     }
 }
 
-fn selected_go_struct_owner(
+pub(super) fn selected_go_struct_owner(
     overlay: &SemanticModelOverlay,
     selection: &ModelProviderSelection,
     owner: &str,
@@ -268,16 +273,24 @@ fn selected_go_struct_owner(
     Ok(std::sync::Arc::new(declaration))
 }
 
-fn selected_go_direct_field(
+fn go_model_field_inventory(
     overlay: &SemanticModelOverlay,
     selection: &ModelProviderSelection,
     owner: &SemanticModelSymbol,
-    member: &str,
     cancellation: &CancellationToken,
-) -> Result<std::sync::Arc<SemanticModelSymbol>, GoExternalFieldGap> {
+) -> Result<
+    brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelOwnerDeclarations,
+    GoExternalFieldGap,
+> {
     let reference = brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelSymbolRef {
         symbol_id: owner.id.clone(),
         provider: ModelProvider::from(&owner.provenance),
+    };
+    let ModelRefMapping::Mapped(reference) = overlay
+        .model_canonical_ref(&reference, selection, cancellation)
+        .map_err(model_overlay_gap)?
+    else {
+        return Err(GoExternalFieldGap::DeclarationUnresolved);
     };
     let Some(ModelOwnerAnswer::Declared(declarations)) = overlay
         .model_member_declarations(&reference, selection, cancellation)
@@ -285,10 +298,32 @@ fn selected_go_direct_field(
     else {
         return Err(GoExternalFieldGap::DeclarationUnresolved);
     };
+    Ok(declarations)
+}
+
+fn is_direct_go_model_field(field: &SemanticModelSymbol) -> bool {
+    field.kind == SemanticModelSymbolKind::Field
+        && field.visibility == Visibility::Public
+        && !field.is_static()
+        && !field.has_receiver()
+        && field.promoted_from.is_none()
+        && !field.composed_identity().ambiguous
+}
+
+fn selected_go_direct_field(
+    overlay: &SemanticModelOverlay,
+    selection: &ModelProviderSelection,
+    owner: &SemanticModelSymbol,
+    member: &str,
+    cancellation: &CancellationToken,
+) -> Result<std::sync::Arc<SemanticModelSymbol>, GoExternalFieldGap> {
+    let declarations = go_model_field_inventory(overlay, selection, owner, cancellation)?;
     // MayIncludePromotionCopies: an embedding the composition could not
     // resolve can leave promoted copies without promoted_from, so filtering
     // marked copies cannot prove the named field is in the owner's own layout.
-    if declarations.members_state != ModelMembersState::Exact {
+    if declarations.members_state != ModelMembersState::Exact
+        || !declarations.joined_member_inventory_complete()
+    {
         return Err(GoExternalFieldGap::FieldLayoutIncomplete);
     }
     let mut named = declarations
@@ -304,17 +339,74 @@ fn selected_go_direct_field(
             },
         );
     };
-    if named.next().is_some()
-        || field.declaration.kind != SemanticModelSymbolKind::Field
-        || field.declaration.visibility != Visibility::Public
-        || field.declaration.is_static()
-        || field.declaration.has_receiver()
-        || field.declaration.promoted_from.is_some()
-        || field.declaration.provenance.ambiguous
-    {
+    if named.next().is_some() || !is_direct_go_model_field(&field.declaration) {
         return Err(GoExternalFieldGap::DeclarationUnresolved);
     }
     Ok(std::sync::Arc::new(field.declaration))
+}
+
+pub(super) struct GoDirectFieldIndex {
+    fields: brokk_bifrost_core::hash::HashMap<String, Option<std::sync::Arc<SemanticModelSymbol>>>,
+}
+
+impl GoDirectFieldIndex {
+    pub(super) fn get(&self, name: &str) -> Option<std::sync::Arc<SemanticModelSymbol>> {
+        self.fields.get(name).and_then(Clone::clone)
+    }
+}
+
+// The closure is intentionally lazy: exhausted work must not touch the overlay.
+fn with_go_inventory_budget<T>(
+    limit: usize,
+    load: impl FnOnce() -> Result<T, GoExternalFieldGap>,
+) -> Result<T, GoExternalFieldGap> {
+    if limit == 0 {
+        return Err(GoExternalFieldGap::BudgetExhausted);
+    }
+    load()
+}
+
+pub(super) fn selected_go_direct_fields_bounded(
+    overlay: &SemanticModelOverlay,
+    selection: &ModelProviderSelection,
+    owner: &SemanticModelSymbol,
+    limit: usize,
+    cancellation: &CancellationToken,
+) -> (Result<GoDirectFieldIndex, GoExternalFieldGap>, usize) {
+    let mut visited = 0;
+    let result = with_go_inventory_budget(limit, || {
+        let declarations = go_model_field_inventory(overlay, selection, owner, cancellation)?;
+        if declarations.members.len() > limit {
+            visited = limit;
+            return Err(GoExternalFieldGap::BudgetExhausted);
+        }
+        visited = declarations.members.len();
+        let mut fields = brokk_bifrost_core::hash::HashMap::default();
+        // Cache the incomplete inventory too: no field from it is a proof.
+        if declarations.members_state != ModelMembersState::Exact
+            || !declarations.joined_member_inventory_complete()
+        {
+            return Ok(GoDirectFieldIndex { fields });
+        }
+        for entry in declarations.members {
+            if cancellation.is_cancelled() {
+                return Err(GoExternalFieldGap::Cancelled);
+            }
+            let field = entry.declaration;
+            let valid = is_direct_go_model_field(&field);
+            let name = field.name.clone();
+            match fields.entry(name) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(valid.then(|| std::sync::Arc::new(field)));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    slot.insert(None);
+                }
+            }
+        }
+        Ok(GoDirectFieldIndex { fields })
+    });
+    (result, visited)
 }
 
 fn field_value_copy(
@@ -561,10 +653,10 @@ impl GoAggregateOwner {
         layout.owner == self.fqn()
             && match self {
                 Self::Source(_) => false,
-                Self::ExternalModel(owner) => {
-                    layout.fields[0].field.owner.provenance.pack_digest
-                        == owner.provider_id.as_ref()
-                }
+                Self::ExternalModel(owner) => layout
+                    .owner_providers
+                    .iter()
+                    .any(|provider| provider == owner.provider_id.as_ref()),
             }
     }
 }
@@ -901,8 +993,22 @@ pub fn bind_go_external_field_source(
     charge_route_work(&mut remaining, cancellation)?;
     let owner = &field.owner;
     charge_route_work(&mut remaining, cancellation)?;
+    if owner.provenance.pack_digest != field.symbol().provenance.pack_digest {
+        let reference = ModelSymbolRef {
+            symbol_id: owner.id.clone(),
+            provider: ModelProvider::from(&field.symbol().provenance),
+        };
+        let mapped = overlay
+            .model_canonical_ref(&reference, selection, cancellation)
+            .map_err(model_overlay_gap)?;
+        if !matches!(mapped, ModelRefMapping::Mapped(ref mapped) if *mapped == owner.composed_identity().representative)
+        {
+            return Err(GoExternalFieldGap::DeclarationUnresolved);
+        }
+    }
     if owner.provenance.ambiguous
-        || owner.provenance.pack_digest != field.symbol().provenance.pack_digest
+        || (owner.provenance.pack_digest != field.symbol().provenance.pack_digest
+            && !owner.is_authored_joined_owner())
         || owner.provenance.active_model_set_hash != overlay.active_model_set_hash()
         || owner.provenance.active_model_set_hash != field.symbol().provenance.active_model_set_hash
         || owner.provenance.proof != SemanticModelProof::ExactArtifact
@@ -1000,11 +1106,33 @@ fn bind_go_external_field_layout<'a>(
         return Err(GoExternalFieldGap::EffectiveStateIncomplete);
     }
     let owner = selected_go_struct_owner(overlay, selection, &owner_fqn, cancellation)?;
-    if let GoAggregateOwner::ExternalModel(identity) = selected_owner
-        && (owner.provenance.pack_digest != identity.provider_id.as_ref()
-            || owner.qualified_name != identity.owner_fqn.as_ref())
-    {
-        return Err(GoExternalFieldGap::FieldLayoutIncomplete);
+    if let GoAggregateOwner::ExternalModel(identity) = selected_owner {
+        let active = overlay
+            .active_models()
+            .ok_or(GoExternalFieldGap::FieldLayoutIncomplete)?;
+        let shards = active.shards();
+        let mut matching = shards
+            .iter()
+            .filter(|shard| shard.manifest.semantic_sha256 == identity.provider_id.as_ref());
+        let Some(shard) = matching.next() else {
+            return Err(GoExternalFieldGap::FieldLayoutIncomplete);
+        };
+        let reference = ModelSymbolRef {
+            symbol_id: owner.id.clone(),
+            provider: ModelProvider {
+                pack_id: shard.manifest.pack_id.clone(),
+                pack_version: shard.manifest.version.clone(),
+                pack_digest: shard.manifest.semantic_sha256.clone(),
+            },
+        };
+        let mapped = overlay
+            .model_canonical_ref(&reference, selection, cancellation)
+            .map_err(model_overlay_gap)?;
+        if !matches!(mapped, ModelRefMapping::Mapped(ref mapped) if *mapped == owner.composed_identity().representative)
+            || owner.qualified_name != identity.owner_fqn.as_ref()
+        {
+            return Err(GoExternalFieldGap::FieldLayoutIncomplete);
+        }
     }
     if owner.provenance.completeness != SemanticModelCompleteness::Complete {
         return Err(GoExternalFieldGap::FieldLayoutIncomplete);
@@ -1126,8 +1254,15 @@ fn bind_go_external_field_layout<'a>(
         return Err(GoExternalFieldGap::FieldLayoutIncomplete);
     }
     let field = field.with_source_shape(&source)?;
+    let joined = owner.is_authored_joined_owner();
+    let composed = owner.composed_identity();
+    let owner_providers = std::iter::once(composed.representative)
+        .chain(composed.contributors.into_iter().filter(|_| joined))
+        .map(|reference| reference.provider.pack_digest)
+        .collect();
     Ok(BoundGoExternalFieldLayout {
         owner: owner_fqn.to_owned(),
+        owner_providers,
         field_index,
         fields: vec![BoundGoExternalField { source, field }].into_boxed_slice(),
     })
@@ -2939,6 +3074,25 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_model_inventory_budget_does_not_read_overlay() {
+        let called = std::cell::Cell::new(false);
+        let result = with_go_inventory_budget(0, || {
+            called.set(true);
+            Ok(())
+        });
+        assert_eq!(result, Err(GoExternalFieldGap::BudgetExhausted));
+        assert!(!called.get());
+        assert_eq!(
+            with_go_inventory_budget(1, || {
+                called.set(true);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert!(called.get());
+    }
+
+    #[test]
     fn external_field_memory_route_checks_actual_cfg_and_materialization() {
         use brokk_bifrost_analysis::analyzer::semantic::ProgramPointId;
         let source = std::sync::Arc::new(artifact());
@@ -3099,6 +3253,17 @@ mod tests {
             .file("main.go", SOURCE)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let token = CancellationToken::new();
+        let ready = workspace
+            .ensure_resolution_for_languages(&[Language::Go], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(
+                ready,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{ready:?}"
+        );
         let file = project.file("main.go");
         let cancellation = CancellationToken::new();
         let mut budget = SemanticBudget::default();
@@ -3443,7 +3608,7 @@ mod tests {
             go_extra_support_0::go_callback_source_field_test_overlay,
             test_support::{class, overlay},
         };
-        use brokk_bifrost_semantic::analyzer::semantic_model::producer::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::{
             ArtifactProducerLimits, read_exact_source_set,
         };
 
@@ -3503,14 +3668,15 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#16723: a joined contributor field must crosswalk only under its selected owner")]
     fn external_field_memory_source_crosswalk_requires_actual_owner_locator() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
         use brokk_bifrost_analysis::analyzer::semantic_model::Visibility;
 
         use brokk_bifrost_analysis::analyzer::semantic_model::overlay::go_extra_support_0::go_callback_source_field_test_overlay;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_source_set;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_source_set;
         let project = crate::inline_project::InlineTestProject::with_language(
             brokk_bifrost_core::analyzer::model::Language::Go,
         )
@@ -3558,6 +3724,80 @@ mod tests {
             anchor.outer_type_shape,
             crate::analyzer::go::GoOuterTypeShape::Function(_)
         ));
+        // A joined owner can retain a field declared only by a contributor.
+        // The source crosswalk must verify that contributor under the current
+        // selection before accepting the same exact artifact.
+        let mut joined_symbols = complete_symbols(&overlay)
+            .into_iter()
+            .map(|symbol| (*symbol).clone())
+            .collect::<Vec<_>>();
+        let owner_index = joined_symbols
+            .iter()
+            .position(|symbol| symbol.owner_id.is_none())
+            .unwrap();
+        let member_index = joined_symbols
+            .iter()
+            .position(|symbol| symbol.name == "Callback")
+            .unwrap();
+        let mut contributor = joined_symbols[owner_index].provenance.clone();
+        contributor.pack_digest = "joined-field-contributor".into();
+        contributor.record_id = joined_symbols[owner_index].id.clone();
+        joined_symbols[owner_index]
+            .semantic_contributors
+            .push(contributor.clone());
+        joined_symbols[member_index].provenance.pack_digest = contributor.pack_digest.clone();
+        let joined =
+            brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::overlay(
+                joined_symbols,
+                Vec::new(),
+            );
+        let joined_symbols = complete_symbols(&joined);
+        let joined_owner = joined_symbols
+            .iter()
+            .find(|symbol| symbol.owner_id.is_none())
+            .unwrap()
+            .clone();
+        let joined_member = joined_symbols
+            .iter()
+            .find(|symbol| symbol.name == "Callback")
+            .unwrap()
+            .clone();
+        let joined_field = GoExternalField {
+            symbol: joined_member,
+            owner: joined_owner.clone(),
+            artifact_sha256: artifact.sha256(),
+            copy: MemoryValueCopy::Reference,
+        };
+        let joined_selection = selection(&joined);
+        assert_eq!(
+            bind_go_external_field_source(
+                &joined_field,
+                &joined,
+                &joined_selection,
+                &artifact,
+                &package,
+                100_000,
+                &cancellation
+            )
+            .unwrap()
+            .name_anchors[0]
+                .text,
+            "Callback"
+        );
+        let representative_only =
+            ModelProviderSelection::new([ModelProvider::from(&joined_owner.provenance)]);
+        assert_eq!(
+            bind_go_external_field_source(
+                &joined_field,
+                &joined,
+                &representative_only,
+                &artifact,
+                &package,
+                100_000,
+                &cancellation
+            ),
+            Err(GoExternalFieldGap::DeclarationUnresolved)
+        );
         let wrong_locator = brokk_bifrost_analysis::analyzer::semantic_model::overlay::go_extra_support_0::go_callback_field_test_overlay(
             artifact.sha256(),
             Visibility::Public,
@@ -3612,14 +3852,53 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#16723: joined Go owner inventory gaps must not prove a field missing")]
+    fn joined_owner_incomplete_inventory_does_not_prove_field_missing() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::go_extra_support_0::go_joined_incomplete_inventory_test_overlay;
+
+        let overlay = go_joined_incomplete_inventory_test_overlay();
+        let selection = selection(&overlay);
+        let owner = complete_symbols(&overlay)
+            .into_iter()
+            .find(|symbol| symbol.owner_id.is_none())
+            .unwrap();
+        let answer = overlay
+            .model_member_declarations(
+                &brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelSymbolRef {
+                    symbol_id: owner.id.clone(),
+                    provider: ModelProvider::from(&owner.provenance),
+                },
+                &selection,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let Some(ModelOwnerAnswer::Declared(declarations)) = answer else {
+            panic!("owner must resolve")
+        };
+        assert_eq!(declarations.members.len(), 1);
+        assert!(!declarations.joined_member_inventory_complete());
+        assert_eq!(
+            selected_go_direct_field(
+                &overlay,
+                &selection,
+                &owner,
+                "Missing",
+                &CancellationToken::new()
+            )
+            .unwrap_err(),
+            GoExternalFieldGap::FieldLayoutIncomplete
+        );
+    }
+
+    #[test]
     fn external_field_memory_binds_exact_artifact_and_abstains_on_private_conflict_and_lookalike() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
         use brokk_bifrost_analysis::analyzer::semantic_model::Visibility;
 
         use brokk_bifrost_analysis::analyzer::semantic_model::overlay::go_extra_support_0::go_callback_field_test_overlay;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_source_set;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_source_set;
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join("api.go"),

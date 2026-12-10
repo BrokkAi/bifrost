@@ -23,9 +23,12 @@
 //! not parse are gaps, so a missing lock is never a complete empty answer
 //! (#8357).
 
-use std::collections::{BTreeMap, BTreeSet};
+use brokk_bifrost_core::hash::{HashMap, HashSet};
+use brokk_bifrost_core::path_utils::normalize_relative_path_from;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ops::Range;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use brokk_bifrost_analysis::analyzer::configuration::{
     DocumentRouteStep, DocumentSpans, decode_json_document,
@@ -40,6 +43,7 @@ use brokk_bifrost_analysis::analyzer::topology::{
 };
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot;
+use brokk_bifrost_core::path_utils::workspace_relative_slash_path;
 use serde_json::Value;
 
 pub use brokk_bifrost_php::version::{
@@ -58,14 +62,175 @@ const LINKS: [(&str, DependencyScope); 5] = [
     ("conflict", DependencyScope::Unknown),
 ];
 
+pub(super) fn in_vendor(path: &Path) -> bool {
+    path.components()
+        .any(|part| part == Component::Normal("vendor".as_ref()))
+}
+
+pub(super) struct ComposerLayout {
+    pub(super) projects: HashSet<PathBuf>,
+    pub(super) vendor_roots: HashSet<PathBuf>,
+}
+
+/// The first manifest, in path order, whose layout cannot be decided. The
+/// `vendor_roots` of the active projects decided anyway stay proven.
+pub(super) struct ComposerLayoutError {
+    path: PathBuf,
+    kind: DependencyEvidenceGapKind,
+    pub(super) vendor_roots: HashSet<PathBuf>,
+}
+
+fn vendor_root(
+    directory: &Path,
+    source: Option<&str>,
+) -> Result<PathBuf, DependencyEvidenceGapKind> {
+    let source = source.ok_or(DependencyEvidenceGapKind::Missing)?;
+    // The same decoder as the evidence producer, so a manifest it rejects
+    // (invalid JSON, duplicate keys) never decides an exclusion.
+    let (value, _) = decode_json_document(Path::new(MANIFEST), source)
+        .map_err(|_| DependencyEvidenceGapKind::Malformed)?;
+    let object = value
+        .as_object()
+        .ok_or(DependencyEvidenceGapKind::Malformed)?;
+    let vendor = match object.get("config") {
+        None => "vendor",
+        Some(config) => match config
+            .as_object()
+            .ok_or(DependencyEvidenceGapKind::Malformed)?
+            .get("vendor-dir")
+        {
+            None => "vendor",
+            Some(value) => value.as_str().ok_or(DependencyEvidenceGapKind::Malformed)?,
+        },
+    };
+    if vendor.is_empty() || vendor.contains('$') || vendor.starts_with('~') || vendor.contains('\0')
+    {
+        return Err(DependencyEvidenceGapKind::Unsupported);
+    }
+    // A drive-shaped component is a prefix only on Windows; `d:packages` is a
+    // valid directory name on Unix.
+    #[cfg(windows)]
+    if Path::new(vendor).components().any(|component| {
+        matches!(component, Component::Normal(part) if brokk_bifrost_core::path_utils::has_drive_letter_prefix(&part.to_string_lossy()))
+    }) {
+        return Err(DependencyEvidenceGapKind::UnsafePath);
+    }
+    normalize_relative_path_from(directory, Path::new(vendor))
+        .ok_or(DependencyEvidenceGapKind::UnsafePath)
+}
+
+pub(super) fn composer_layout<'a>(
+    inputs: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
+) -> Result<ComposerLayout, ComposerLayoutError> {
+    let mut candidates: Vec<_> = inputs
+        .into_iter()
+        .map(|(path, source)| {
+            let directory = path.parent().expect("manifest has a parent").to_path_buf();
+            let root = vendor_root(&directory, source);
+            (path.to_path_buf(), directory, root)
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut roots = HashMap::<_, Vec<usize>>::default();
+    for (index, (_, _, root)) in candidates.iter().enumerate() {
+        if let Ok(root) = root {
+            roots.entry(root.as_path()).or_default().push(index);
+        }
+    }
+    let mut children = vec![Vec::new(); candidates.len()];
+    let mut remaining = vec![0_usize; candidates.len()];
+    for (index, (path, _, _)) in candidates.iter().enumerate() {
+        for ancestor in path.ancestors() {
+            if let Some(containers) = roots.get(ancestor) {
+                for &container in containers {
+                    children[container].push(index);
+                    remaining[index] += 1;
+                }
+            }
+        }
+    }
+    // An active container excludes its child immediately, even if another
+    // container is undecided. Only a child with no active container and
+    // no undecided containers can become active.
+    let mut ready = BinaryHeap::new();
+    let mut states = vec![None; candidates.len()];
+    for (index, count) in remaining.iter().enumerate() {
+        if *count == 0 {
+            states[index] = Some(true);
+            ready.push(Reverse(index));
+        }
+    }
+    let mut decided = 0;
+    let mut failed = None::<usize>;
+    let mut projects = HashSet::default();
+    let mut vendor_roots = HashSet::default();
+    while let Some(Reverse(index)) = ready.pop() {
+        decided += 1;
+        let active = states[index].expect("only decided manifests are queued");
+        if active {
+            let (_, directory, root) = &candidates[index];
+            // Invariant: only a manifest queued as active reaches here, and
+            // activity needs every container decided inactive (parent before
+            // child), so each recorded root is proven even on a later error.
+            if let Ok(root) = root {
+                projects.insert(directory.clone());
+                vendor_roots.insert(root.clone());
+            } else {
+                // An undecidable root contains nothing known, so the scan
+                // continues to prove the other roots.
+                failed = Some(failed.map_or(index, |first| first.min(index)));
+            }
+        }
+        for &child in &children[index] {
+            if states[child].is_some() {
+                continue;
+            }
+            if active {
+                states[child] = Some(false);
+                ready.push(Reverse(child));
+            } else {
+                remaining[child] -= 1;
+                if remaining[child] != 0 {
+                    continue;
+                }
+                states[child] = Some(true);
+                ready.push(Reverse(child));
+            }
+        }
+    }
+    let error = match failed {
+        Some(index) => {
+            let kind = *candidates[index].2.as_ref().expect_err("recorded failure");
+            Some((index, kind))
+        }
+        None if decided != candidates.len() => Some((
+            states
+                .iter()
+                .position(Option::is_none)
+                .expect("undecided manifest"),
+            DependencyEvidenceGapKind::Cycle,
+        )),
+        None => None,
+    };
+    if let Some((index, kind)) = error {
+        return Err(ComposerLayoutError {
+            path: candidates[index].0.clone(),
+            kind,
+            vendor_roots,
+        });
+    }
+    Ok(ComposerLayout {
+        projects,
+        vendor_roots,
+    })
+}
+
 /// Whether `path` is a file this producer reads. An installed package's own
 /// manifest under `vendor` describes that package, not the project.
 pub(crate) fn is_composer_dependency_input(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name == MANIFEST || name == LOCKFILE || name == RUNTIME_FILE)
-        && !path
-            .components()
-            .any(|part| part == Component::Normal("vendor".as_ref()))
+        && !in_vendor(path)
 }
 
 /// Whether `path` declares or locks a Composer project, so its directory's
@@ -80,7 +245,7 @@ pub(crate) fn is_composer_project_input(path: &Path) -> bool {
 /// Shared topology identity convention for the Composer project rooted at
 /// `directory`, so its manifest and lock name one owner.
 pub fn composer_project(directory: &Path, provenance: &Path) -> TopologyEntity {
-    let text = directory.to_string_lossy().replace('\\', "/");
+    let text = workspace_relative_slash_path(directory);
     TopologyEntity {
         kind: TopologyEntityKind::BuildProject,
         name: format!("composer:{}", if text.is_empty() { "." } else { &text }),
@@ -92,6 +257,56 @@ pub fn composer_project(directory: &Path, provenance: &Path) -> TopologyEntity {
         )],
         completeness: TopologyCompleteness::Complete,
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+#[brokk_bifrost_test_macros::hardwon("#17978: Unix backslash collided with a directory separator")]
+fn composer_project_preserves_unix_backslash() {
+    let project = |path| composer_project(Path::new(path), Path::new("composer.json"));
+    assert_eq!(project("").name, "composer:.");
+    assert_eq!(project(".").name, "composer:.");
+    assert_eq!(project("sub/dir").name, "composer:sub/dir");
+    assert_eq!(project("a\\b").name, "composer:a\\b");
+    assert_eq!(project("a/b").name, "composer:a/b");
+    assert_ne!(project("a\\b").id(), project("a/b").id());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+#[brokk_bifrost_test_macros::hardwon("#17978: Composer evidence owners collided on Unix")]
+fn composer_evidence_owners_match_project_identities() {
+    // The persisted two-project variant is blocked by #13053.
+    let directories = ["a\\b", "a/b"];
+    let selected: Vec<_> = directories
+        .iter()
+        .map(|directory| {
+            let path = Path::new(directory).join("composer.json");
+            (
+                ProjectFile::new(std::env::temp_dir(), path),
+                ProjectSourceSnapshot::disk(r#"{"require":{"acme/pkg":"^1"}}"#),
+            )
+        })
+        .collect();
+    let evidence =
+        collect_composer_dependency_evidence(&selected, &DependencyFileEvidenceLimits::default());
+    let mut ids = Vec::new();
+    for directory in directories {
+        let manifest = Path::new(directory).join("composer.json");
+        let id = composer_project(Path::new(directory), &manifest).id();
+        let rows: Vec<_> = evidence
+            .rows
+            .iter()
+            .filter(|row| row.build_file == manifest)
+            .collect();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|row| row.declared_by.as_deref() == Some(id.as_str()))
+        );
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
 }
 
 /// Composer's platform package names: the PHP runtime and its variants,
@@ -206,8 +421,35 @@ pub(crate) fn collect_composer_dependency_evidence(
         .collect::<Vec<_>>();
     result.files_read = inputs.len();
     result.bytes_read = inputs.iter().map(|input| input.source.len()).sum();
+    let layout = composer_layout(
+        inputs
+            .iter()
+            .filter(|input| input.path.file_name().is_some_and(|name| name == MANIFEST))
+            .map(|input| (input.path, Some(input.source))),
+    );
+    let vendor_roots = match layout {
+        Ok(layout) => layout.vendor_roots,
+        Err(err) => {
+            result.gaps.push(DependencyEvidenceGap {
+                kind: err.kind,
+                build_file: err.path.clone(),
+                byte_range: 0..0,
+                message: format!(
+                    "cannot determine Composer vendor-dir exclusion for {}",
+                    workspace_relative_slash_path(&err.path)
+                ),
+            });
+            err.vendor_roots
+        }
+    };
     let mut by_directory = BTreeMap::<&Path, Vec<&Input<'_>>>::new();
-    for input in &inputs {
+    for input in inputs.iter().filter(|input| {
+        !input
+            .path
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| vendor_roots.contains(ancestor))
+    }) {
         by_directory
             .entry(input.path.parent().unwrap_or(Path::new("")))
             .or_default()
@@ -342,7 +584,10 @@ fn json_object(collector: &mut Collector<'_>) -> Option<(Value, DocumentSpans)> 
             collector.gap(
                 DependencyEvidenceGapKind::Malformed,
                 0..collector.input.source.len(),
-                format!("{} is not a JSON object", collector.input.path.display()),
+                format!(
+                    "{} is not a JSON object",
+                    workspace_relative_slash_path(collector.input.path)
+                ),
             );
             None
         }
@@ -350,7 +595,10 @@ fn json_object(collector: &mut Collector<'_>) -> Option<(Value, DocumentSpans)> 
             collector.gap(
                 DependencyEvidenceGapKind::Malformed,
                 0..collector.input.source.len(),
-                format!("{} does not parse: {error}", collector.input.path.display()),
+                format!(
+                    "{} does not parse: {error}",
+                    workspace_relative_slash_path(collector.input.path)
+                ),
             );
             None
         }
@@ -686,4 +934,245 @@ pub fn composer_dependency_version_matches(
         .exact_version
         .as_deref()
         .and_then(|version| range.matches_exact(version)))
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon("#17950: custom vendor manifests were reported as projects")]
+fn custom_vendor_evidence_excludes_installed() {
+    let inputs = [
+        (
+            "composer.json",
+            r#"{"config":{"vendor-dir":"third_party"},"require":{"acme/root":"^1"}}"#,
+        ),
+        ("composer.lock", r#"{"packages":[],"packages-dev":[]}"#),
+        (
+            "third_party/installed/composer.json",
+            r#"{"require":{"acme/installed":"^1"}}"#,
+        ),
+    ]
+    .map(|(path, source)| {
+        (
+            ProjectFile::new(std::env::temp_dir(), path),
+            ProjectSourceSnapshot::disk(source),
+        )
+    });
+    let evidence =
+        collect_composer_dependency_evidence(&inputs, &DependencyFileEvidenceLimits::default());
+    assert!(evidence.gaps.is_empty(), "{:?}", evidence.gaps);
+    assert!(evidence.rows.iter().any(|row| row.package == "acme/root"));
+    assert!(
+        !evidence
+            .rows
+            .iter()
+            .any(|row| row.package == "acme/installed")
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17950: invalid vendor layouts must not produce complete dependency evidence"
+)]
+fn vendor_layout_rejects_undecidable_and_ignores_inactive() {
+    let layout = |entries: &[(&str, Option<&str>)]| {
+        composer_layout(
+            entries
+                .iter()
+                .map(|(path, source)| (Path::new(path), *source)),
+        )
+    };
+    for (source, kind) in [
+        (
+            r#"{"config":{"vendor-dir":"."}}"#,
+            DependencyEvidenceGapKind::Cycle,
+        ),
+        (
+            r#"{"config":{"vendor-dir":123}}"#,
+            DependencyEvidenceGapKind::Malformed,
+        ),
+        (
+            r#"{"config":{"vendor-dir":"../outside"}}"#,
+            DependencyEvidenceGapKind::UnsafePath,
+        ),
+        (
+            r#"{"config":{"vendor-dir":"{$cache-dir}/x"}}"#,
+            DependencyEvidenceGapKind::Unsupported,
+        ),
+    ] {
+        let error = layout(&[("composer.json", Some(source))]).err().unwrap();
+        assert_eq!(error.kind, kind);
+        assert_eq!(error.path, Path::new("composer.json"));
+    }
+    let error = layout(&[
+        (
+            "b/composer.json",
+            Some(r#"{"config":{"vendor-dir":"../a"}}"#),
+        ),
+        (
+            "a/composer.json",
+            Some(r#"{"config":{"vendor-dir":"../b"}}"#),
+        ),
+    ])
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, DependencyEvidenceGapKind::Cycle);
+    assert_eq!(error.path, Path::new("a/composer.json"));
+    let layout = layout(&[
+        ("third_party/installed/composer.json", Some("{")),
+        (
+            "composer.json",
+            Some(r#"{"config":{"vendor-dir":"third_party/"}}"#),
+        ),
+    ])
+    .ok()
+    .unwrap();
+    assert!(layout.vendor_roots.contains(Path::new("third_party")));
+    assert_eq!(layout.projects.len(), 1);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17950: a duplicate vendor-dir key the evidence producer rejects decided an exclusion"
+)]
+fn vendor_layout_rejects_duplicate_keys() {
+    let error = composer_layout([(
+        Path::new("composer.json"),
+        Some(r#"{"config":{"vendor-dir":"vendor","vendor-dir":"third_party"}}"#),
+    )])
+    .err()
+    .expect("duplicate keys fail closed");
+    assert_eq!(error.kind, DependencyEvidenceGapKind::Malformed);
+    assert_eq!(error.path, Path::new("composer.json"));
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17950: drive-shaped vendor-dir names are prefixes only on Windows"
+)]
+fn vendor_dir_drive_shape_is_platform_specific() {
+    let root = |vendor: &str| {
+        let source = format!(r#"{{"config":{{"vendor-dir":"{vendor}"}}}}"#);
+        composer_layout([(Path::new("composer.json"), Some(source.as_str()))])
+    };
+    #[cfg(unix)]
+    assert!(
+        root("d:packages")
+            .ok()
+            .unwrap()
+            .vendor_roots
+            .contains(Path::new("d:packages"))
+    );
+    #[cfg(windows)]
+    for vendor in ["d:packages", "sub/d:packages", "D:/packages"] {
+        assert_eq!(
+            root(vendor).err().unwrap().kind,
+            DependencyEvidenceGapKind::UnsafePath,
+            "{vendor}"
+        );
+    }
+    assert_eq!(
+        root("/abs/vendor").err().unwrap().kind,
+        DependencyEvidenceGapKind::UnsafePath
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17950: one undecidable manifest discarded the proven vendor-dir exclusions of other projects"
+)]
+fn undecidable_manifest_keeps_proven_vendor_exclusions() {
+    let inputs = [
+        (
+            "composer.json",
+            r#"{"config":{"vendor-dir":"third_party"},"require":{"acme/root":"^1"}}"#,
+        ),
+        ("composer.lock", r#"{"packages":[],"packages-dev":[]}"#),
+        (
+            "third_party/installed/composer.json",
+            r#"{"require":{"acme/installed":"^1"}}"#,
+        ),
+        (
+            "bad/composer.json",
+            r#"{"config":{"vendor-dir":"../../outside"}}"#,
+        ),
+        ("ok/composer.json", r#"{"require":{"acme/ok":"^1"}}"#),
+    ]
+    .map(|(path, source)| {
+        (
+            ProjectFile::new(std::env::temp_dir(), path),
+            ProjectSourceSnapshot::disk(source),
+        )
+    });
+    let evidence =
+        collect_composer_dependency_evidence(&inputs, &DependencyFileEvidenceLimits::default());
+    assert!(
+        evidence.gaps.iter().any(|gap| {
+            gap.kind == DependencyEvidenceGapKind::UnsafePath
+                && gap.build_file == Path::new("bad/composer.json")
+        }),
+        "{:?}",
+        evidence.gaps
+    );
+    let packages: BTreeSet<_> = evidence
+        .rows
+        .iter()
+        .map(|row| row.package.as_str())
+        .collect();
+    assert!(packages.contains("acme/root") && packages.contains("acme/ok"));
+    assert!(!packages.contains("acme/installed"), "{packages:?}");
+    assert!(
+        evidence
+            .rows
+            .iter()
+            .all(|row| !row.build_file.starts_with("third_party"))
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17950: an error must carry only vendor roots of cleanly decided active projects"
+)]
+fn layout_error_carries_only_decided_active_roots() {
+    let custom = r#"{"config":{"vendor-dir":"third_party"}}"#;
+    let bad = r#"{"config":{"vendor-dir":"../../outside"}}"#;
+    let error = |entries: &[(&str, &str)]| {
+        composer_layout(
+            entries
+                .iter()
+                .map(|(path, source)| (Path::new(path), Some(*source))),
+        )
+        .err()
+        .expect("layout fails")
+    };
+    // The error sorts after the decided project, and before it.
+    for entries in [
+        [("a/composer.json", custom), ("b/composer.json", bad)],
+        [("a/composer.json", bad), ("b/composer.json", custom)],
+    ] {
+        let error = error(&entries);
+        assert_eq!(error.kind, DependencyEvidenceGapKind::UnsafePath);
+        let decided = if error.path == Path::new("a/composer.json") {
+            "b/third_party"
+        } else {
+            "a/third_party"
+        };
+        assert_eq!(
+            error.vendor_roots,
+            HashSet::from_iter([PathBuf::from(decided)])
+        );
+    }
+    // A manifest inside an active root is excluded, not a source of errors,
+    // and the erroring manifest contributes no root of its own. A cycle
+    // keeps the roots decided before it.
+    let error = error(&[
+        ("composer.json", custom),
+        ("third_party/x/composer.json", bad),
+        ("p/composer.json", r#"{"config":{"vendor-dir":"../q"}}"#),
+        ("q/composer.json", r#"{"config":{"vendor-dir":"../p"}}"#),
+    ]);
+    assert_eq!(error.kind, DependencyEvidenceGapKind::Cycle);
+    assert_eq!(error.path, Path::new("p/composer.json"));
+    assert_eq!(
+        error.vendor_roots,
+        HashSet::from_iter([PathBuf::from("third_party")])
+    );
 }

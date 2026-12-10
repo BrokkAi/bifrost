@@ -474,14 +474,9 @@ fn production_rust_cfg_boundaries_distinguish_disabled_and_unknown_modules() {
         "enabled_call",
         ReceiverAnalysisBudget::default(),
     );
-    let RustDefinitionShadowResult::Incomplete { definitions, .. } = native else {
-        panic!("the inactive module route remains an explicit lexical boundary")
-    };
-    assert_eq!(definitions.len(), 1);
-    assert_eq!(
-        definitions[0].source().rel_path(),
-        Path::new("src/enabled.rs")
-    );
+    // #15855: all selected module placements are decided and current, so
+    // their placement terminals cannot obscure this non-Macro lookup.
+    assert_complete_definition(&native, "src/lib.rs", "enabled_call", "src/enabled.rs");
     let native = shadow_results(
         &fixture,
         &analyzer,
@@ -493,7 +488,11 @@ fn production_rust_cfg_boundaries_distinguish_disabled_and_unknown_modules() {
     assert!(
         matches!(
             &native,
-            RustDefinitionShadowResult::Incomplete { definitions, .. } if definitions.is_empty()
+            RustDefinitionShadowResult::Complete {
+                status: DefinitionLookupStatus::NoDefinition,
+                definitions,
+                ..
+            } if definitions.is_empty()
         ),
         "unexpected native cfg-disabled result: {native:#?}"
     );

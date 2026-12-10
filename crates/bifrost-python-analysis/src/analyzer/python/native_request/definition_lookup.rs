@@ -9,18 +9,22 @@ use crate::analyzer::python::external_authority::native::{
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
 use brokk_bifrost_analysis::analyzer::native_points::{
-    adapt_definition_answer, adapt_type_answer, unavailable_definition, unavailable_type,
+    NativePointOpen, adapt_definition_answer, adapt_type_answer, native_operation_outcome,
+    record_native_point_failure, retained_native_point_result, unavailable_definition,
+    unavailable_type, with_retained_native_point_session,
 };
 use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
 use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
 use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
 use brokk_bifrost_analysis::analyzer::resolve_analyzer;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonSelectedOperation;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
     SelectedResolutionContextMetrics, SelectedResolutionLocated,
     SelectedResolutionOperationOutcome, native_units::SelectedNativeDefinitions,
 };
 use brokk_bifrost_analysis::analyzer::usages::get_definition::{
-    CallEvidence, DefinitionLookupOutcome, DefinitionLookupStatus,
+    CallEvidence, DefinitionLookupDiagnostic, DefinitionLookupOutcome, DefinitionLookupReason,
+    DefinitionLookupStatus,
 };
 use brokk_bifrost_analysis::analyzer::usages::get_type::{
     TypeLookupOutcome, TypeLookupStatus, candidates_outcome_with_target_kind,
@@ -30,10 +34,43 @@ use brokk_bifrost_analysis::analyzer::usages::target_kind::TypeLookupTargetKind;
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::model::CodeUnitType;
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind;
+use brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression;
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisWork;
+use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
 use brokk_bifrost_core::analyzer::usages::resolution_session::{
     BoundedResolution, ResolutionSession,
 };
+use brokk_bifrost_semantic_model::analyzer::semantic_model::ModelProvider;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SELECTED_BINDING_STOP: std::cell::Cell<Option<brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason>> = const { std::cell::Cell::new(None) };
+    static TEST_SELECTED_BINDING_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_ROOT_BINDING_STOP: std::cell::Cell<Option<brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason>> = const { std::cell::Cell::new(None) };
+    static TEST_ROOT_BINDING_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn imported_member_call(
+    analyzer: &dyn IAnalyzer,
+    canonical: &[String],
+    routes: &[Vec<String>],
+    count: u32,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Result<
+    brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallProof,
+    crate::analyzer::python::external_authority::ExternalMemberMutation,
+> {
+    use crate::analyzer::python::external_authority::{
+        ExternalMemberMutation, external_member_unreplaced,
+    };
+    let mut paths = Vec::with_capacity(routes.len() + 1);
+    paths.push(canonical);
+    paths.extend(routes.iter().map(Vec::as_slice));
+    match external_member_unreplaced(analyzer, &paths, cancellation) {
+        ExternalMemberMutation::Unreplaced => Ok(brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallProof::python_imported_call(canonical.join("."), count)),
+        other => Err(other),
+    }
+}
 
 /// Add work done earlier in the same request to every outcome's work.
 fn with_prior_work<T>(
@@ -59,6 +96,87 @@ fn with_prior_work<T>(
     }
 }
 
+/// Count computed receiver-prefix steps (calls and subscripts) leading to the
+/// focused member reference. Pure attribute qualifiers settle lexically and do
+/// not count.
+fn python_receiver_prefix_computed_steps(
+    tree: &tree_sitter::Tree,
+    start_byte: usize,
+    end_byte: usize,
+) -> usize {
+    use crate::analyzer::python::type_flow::MAX_PYTHON_EXACT_ORIGIN_STEPS;
+    let Some(node) = tree
+        .root_node()
+        .named_descendant_for_byte_range(start_byte, end_byte)
+    else {
+        return 0;
+    };
+    let mut focus = unwrap_parenthesized_expression(node);
+    if focus.kind() == "identifier"
+        && let Some(parent) = focus.parent()
+        && parent.kind() == "attribute"
+    {
+        focus = parent;
+    }
+    let attribute = match focus.kind() {
+        "attribute" => focus,
+        "call" => match focus.child_by_field_name("function") {
+            Some(function) if function.kind() == "attribute" => function,
+            _ => return 0,
+        },
+        _ => return 0,
+    };
+    let mut steps = 0;
+    let mut value = attribute.child_by_field_name("object");
+    while let Some(node) = value {
+        let node = unwrap_parenthesized_expression(node);
+        match node.kind() {
+            "call" => {
+                steps += 1;
+                value = node.child_by_field_name("function");
+            }
+            "subscript" => {
+                steps += 1;
+                value = node.child_by_field_name("value");
+            }
+            "attribute" => value = node.child_by_field_name("object"),
+            _ => break,
+        }
+        if steps >= MAX_PYTHON_EXACT_ORIGIN_STEPS {
+            return steps;
+        }
+    }
+    steps
+}
+
+/// A receiver prefix past the shared exact-origin bound is a deterministic
+/// content stop, not an operational budget: the native demand walk would
+/// re-resolve every earlier call-result prefix and exhaust the request's
+/// resolution rounds before it could answer.
+fn python_receiver_prefix_bound_outcome(site: &ResolvedReferenceSite) -> DefinitionLookupOutcome {
+    use crate::analyzer::python::type_flow::MAX_PYTHON_EXACT_ORIGIN_STEPS;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::PYTHON_RECEIVER_PREFIX_BOUND_REASON;
+    let mut outcome = DefinitionLookupOutcome {
+        selected_sites: Vec::new(),
+        inventory_evidence: None,
+        incomplete_evidence: None,
+        modeled_definitions: Vec::new(),
+        status: DefinitionLookupStatus::Incomplete,
+        reference: Some(site.clone()),
+        definitions: Vec::new(),
+        lexical_definition: None,
+        diagnostics: vec![DefinitionLookupDiagnostic {
+            claim: None,
+            kind: PYTHON_RECEIVER_PREFIX_BOUND_REASON.into(),
+            message: format!(
+                "Python receiver prefix reaches the {MAX_PYTHON_EXACT_ORIGIN_STEPS}-step exact-origin content bound"
+            ),
+        }],
+    };
+    outcome.add_incomplete_reason(DefinitionLookupReason::ReceiverPrefixBound);
+    outcome
+}
+
 /// Selected operation or its explicit opening refusal, retained for one query.
 /// Opening failures are answers too; they never trigger legacy recovery.
 /// A store error also records a query failure on the current request, so a
@@ -70,7 +188,8 @@ pub(crate) struct PythonReceiverRequest<'a> {
     python: &'a PythonAnalyzer,
     cancellation: brokk_bifrost_core::cancellation::CancellationToken,
     opened: Option<OpenedPythonRequest<'a>>,
-    artifacts: brokk_bifrost_analysis::analyzer::resolution::batch::ForwardCandidateArtifactCache,
+    artifacts:
+        brokk_bifrost_analysis::analyzer::operation::cache::ForwardCandidateArtifactCacheHandle,
 }
 
 /// The opened operation and the receipt of the reads that opened it. A
@@ -95,7 +214,10 @@ impl<'a> PythonReceiverRequest<'a> {
                     brokk_bifrost_analysis::analyzer::usages::common::capture_memo_reads(
                         brokk_bifrost_analysis::analyzer::usages::common::QueryMemoOwner::PythonDefinitionAnswer,
                         analyzer,
-                        || open_native(python, cancellation),
+                        || retained_native_point_result(
+                            analyzer,
+                            open_python_native_request(python, cancellation),
+                        ),
                     );
                 OpenedPythonRequest {
                     native,
@@ -404,23 +526,6 @@ pub(crate) fn request_definition_answers() -> Option<std::sync::Arc<PythonDefini
         .ok()
 }
 
-fn open_native<'a>(
-    python: &'a PythonAnalyzer,
-    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-) -> PythonNativeOpen<'a> {
-    match open_python_native_request(python, cancellation) {
-        Ok(opened) => opened,
-        Err(error) => {
-            let message = error.to_string();
-            python.record_query_failure(error);
-            PythonNativeOpen::Unavailable {
-                kind: "native_store_error",
-                message,
-            }
-        }
-    }
-}
-
 impl PythonReceiverRequest<'_> {
     pub(crate) fn begin_receiver_query(&mut self) {
         self.artifacts.reset_owner_expansions();
@@ -486,8 +591,7 @@ impl PythonReceiverRequest<'_> {
             locator
         };
         let cancellation = query.cancellation.cloned().unwrap_or_default();
-        request
-            .operation
+        (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
             .resolve_native_reference_types_bounded_for_python_request(
                 &request.environment,
                 &locator,
@@ -516,13 +620,11 @@ impl<'a> PythonReceiverRequest<'a> {
         else {
             return Ok(None);
         };
-        request
-            .operation
+        (&*request.operation as &dyn PythonSelectedOperation<'_>)
             .python_exact_model_type_owner(fqn, cancellation)
             .map(|owner| owner.map(|owner| owner.id))
             .map_err(|error| {
-                let message = error.to_string();
-                self.python.record_query_failure(error);
+                let (_, message) = record_native_point_failure(analyzer, error);
                 message
             })
     }
@@ -588,7 +690,17 @@ impl<'a> PythonReceiverRequest<'a> {
     ) -> BoundedResolution<TypeLookupOutcome> {
         // The supplied source must be the selected source before any selected
         // fact is read, including the class fast path below.
-        let session = ResolutionSession::bounded(query.budget, query.cancellation);
+        with_retained_native_point_session(query, |session| {
+            self.resolve_native_type_in_session(query, prior, session)
+        })
+    }
+
+    fn resolve_native_type_in_session(
+        &mut self,
+        query: BoundedReceiverQuery<'_>,
+        prior: &mut ReceiverAnalysisWork,
+        session: &ResolutionSession,
+    ) -> BoundedResolution<TypeLookupOutcome> {
         match self.native(query.analyzer) {
             PythonNativeOpen::Ready(_) => {}
             PythonNativeOpen::Unavailable { kind, message } => {
@@ -725,8 +837,7 @@ impl<'a> PythonReceiverRequest<'a> {
                     query.site.focus_start_byte,
                     query.site.focus_end_byte,
                 );
-                request
-                    .operation
+                (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
                     .resolve_native_reference_types_bounded_for_python_request(
                         &request.environment,
                         &locator,
@@ -742,10 +853,8 @@ impl<'a> PythonReceiverRequest<'a> {
             Ok(BoundedResolution::Complete { value, work }) => {
                 let mut has_nominal_or_external_owner = false;
                 let mut value_identities = Vec::new();
-                let mut value = match value {
-                    SelectedResolutionOperationOutcome::Native(
-                        SelectedResolutionLocated::Found(answer),
-                    ) => {
+                let mut value = match native_operation_outcome(value) {
+                    NativePointOpen::Ready(SelectedResolutionLocated::Found(answer)) => {
                         if matches!(answer.value_types, brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeTypes::Cancelled) {
                             return BoundedResolution::Cancelled { work };
                         }
@@ -760,11 +869,9 @@ impl<'a> PythonReceiverRequest<'a> {
                                 .flat_map(|frontier| frontier.possible_values())
                                 .map(|value| value.ty().identity()),
                         );
-                        adapt_type_answer(query.site, Language::Python, answer)
+                        adapt_type_answer(query.analyzer, query.site, Language::Python, answer)
                     }
-                    SelectedResolutionOperationOutcome::Native(
-                        SelectedResolutionLocated::Missing(_),
-                    ) => {
+                    NativePointOpen::Ready(SelectedResolutionLocated::Missing(_)) => {
                         let mut outcome = unavailable_type(
                             query.site,
                             "native_reference_missing",
@@ -773,15 +880,10 @@ impl<'a> PythonReceiverRequest<'a> {
                         outcome.status = TypeLookupStatus::NotFound;
                         outcome
                     }
-                    SelectedResolutionOperationOutcome::Unavailable(reason) => {
-                        unavailable_type(query.site, "native_unavailable", format!("{reason:?}"))
+                    NativePointOpen::Unavailable { kind, message } => {
+                        unavailable_type(query.site, kind, message)
                     }
-                    SelectedResolutionOperationOutcome::Stale(reason) => {
-                        unavailable_type(query.site, "native_stale", format!("{reason:?}"))
-                    }
-                    SelectedResolutionOperationOutcome::Cancelled(_) => {
-                        return BoundedResolution::Cancelled { work };
-                    }
+                    NativePointOpen::Cancelled => return BoundedResolution::Cancelled { work },
                 };
                 if has_nominal_or_external_owner
                     && value.status == brokk_bifrost_analysis::analyzer::usages::get_type::TypeLookupStatus::Resolved
@@ -792,15 +894,14 @@ impl<'a> PythonReceiverRequest<'a> {
                     // A modeled type carries the synthetic compatibility
                     // declaration that type flow seeds from.
                     for identity in value_identities {
-                        match request.operation.python_model_value_owner(identity, &cancellation) {
+                        match (&*request.operation as &dyn PythonSelectedOperation<'_>).python_model_value_owner(identity, &cancellation) {
                             Ok(Some(owner)) if owner.qualified_name == ty.fqn => {
                                 *ty = semantic_model_lookup_type(query.file, &owner);
                                 break;
                             }
                             Ok(_) => {}
                             Err(error) => {
-                                let message = error.to_string();
-                                self.python.record_query_failure(error);
+                                let (_, message) = record_native_point_failure(query.analyzer, error);
                                 return BoundedResolution::Complete {
                                     value: unavailable_type(query.site, "native_store_error", message),
                                     work,
@@ -822,8 +923,7 @@ impl<'a> PythonReceiverRequest<'a> {
             }
             Ok(BoundedResolution::Cancelled { work }) => BoundedResolution::Cancelled { work },
             Err(error) => {
-                let message = error.to_string();
-                self.python.record_query_failure(error);
+                let (_, message) = record_native_point_failure(query.analyzer, error);
                 session.finish(unavailable_type(query.site, "native_store_error", message))
             }
         }
@@ -917,7 +1017,28 @@ impl<'a> PythonReceiverRequest<'a> {
         self.begin_receiver_query();
         // The operation is reusable, but work and sticky stops belong to one
         // query. A warm request must still charge the current query's reads.
-        let session = ResolutionSession::bounded(query.budget, query.cancellation);
+        with_retained_native_point_session(query, |session| {
+            self.resolve_definition_in_session(query, session)
+        })
+    }
+
+    fn resolve_definition_in_session(
+        &mut self,
+        query: BoundedReceiverQuery<'_>,
+        session: &ResolutionSession,
+    ) -> BoundedResolution<(DefinitionLookupOutcome, CallEvidence)> {
+        if let Some(tree) = query.tree
+            && python_receiver_prefix_computed_steps(
+                tree,
+                query.site.focus_start_byte,
+                query.site.focus_end_byte,
+            ) >= crate::analyzer::python::type_flow::MAX_PYTHON_EXACT_ORIGIN_STEPS
+        {
+            return session.finish((
+                python_receiver_prefix_bound_outcome(query.site),
+                CallEvidence::default(),
+            ));
+        }
         self.native(query.analyzer);
         let request = match &mut self.opened.as_mut().expect("opened above").native {
             PythonNativeOpen::Ready(request) => request,
@@ -933,26 +1054,41 @@ impl<'a> PythonReceiverRequest<'a> {
                 };
             }
         };
-        let result = request.operation.python_definition_at(
-            &request.environment,
-            query.file,
-            query.site.focus_start_byte..query.site.focus_end_byte,
-            &session,
-        );
+        let result = (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+            .python_definition_at(
+                &request.environment,
+                query.file,
+                query.site.focus_start_byte..query.site.focus_end_byte,
+                session,
+            );
         match result {
             Ok(BoundedResolution::Complete { value, work }) => {
                 let mut evidence = CallEvidence::default();
-                let outcome = match value {
-                    SelectedResolutionOperationOutcome::Native(
-                        SelectedResolutionLocated::Found(mut answer),
-                    ) => {
+                let outcome = match native_operation_outcome(value) {
+                    NativePointOpen::Ready(SelectedResolutionLocated::Found(mut answer)) => {
+                        #[cfg(test)]
+                        TEST_SELECTED_BINDING_STOP.with(|stop| {
+                            if let Some(reason) = stop.get() {
+                                TEST_SELECTED_BINDING_OBSERVATIONS
+                                    .with(|count| count.set(count.get() + 1));
+                                answer.reference.answer.combine_binding_completion(
+                                    &ResolutionCompletion::incomplete([reason]),
+                                );
+                            }
+                        });
                         if matches!(
                             answer.reference.definitions,
                             SelectedNativeDefinitions::Cancelled
                         ) {
+                            brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
+                                query.analyzer, answer.reference.answer.binding().completion(), &[],
+                            );
                             return BoundedResolution::Cancelled { work };
                         }
                         if let Some((import_target, spellings)) = &answer.source_root_gap {
+                            brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
+                                query.analyzer, answer.reference.answer.binding().completion(), &[],
+                            );
                             let reference = &query.site.text;
                             let outcome = brokk_bifrost_analysis::analyzer::usages::get_definition::no_definition(
                                 "python_source_root_resolution_gap",
@@ -1035,7 +1171,12 @@ impl<'a> PythonReceiverRequest<'a> {
                         for (target, key, declaration) in &models {
                             assert!(answer.reference.answer.binding().targets().contains(target));
                             assert_eq!(key.symbol_id, declaration.id);
-                            assert_eq!(key.provider, (&declaration.provenance).into());
+                            let provider = ModelProvider::from(&declaration.provenance);
+                            let contributed = declaration
+                                .semantic_contributors
+                                .iter()
+                                .any(|p| ModelProvider::from(p) == key.provider);
+                            assert!(key.provider == provider || contributed);
                         }
                         let mut outcome = adapt_definition_answer(
                             query.analyzer,
@@ -1043,6 +1184,94 @@ impl<'a> PythonReceiverRequest<'a> {
                             Language::Python,
                             answer.reference,
                         );
+                        // Typed member routes retain value qualifiers rather than
+                        // lexical root links. Select the static source root through
+                        // the same native operation for definition projection only.
+                        if (models.is_empty() || models.iter().any(|(_, _, symbol)| symbol.kind == brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind::Function))
+                            && selected_imports.is_empty()
+                            && outcome.definitions.is_empty()
+                            && outcome.lexical_definition.is_none()
+                            && outcome.status != DefinitionLookupStatus::Ambiguous
+                            && let Some((root, members)) = static_import_root(&query, session)
+                        {
+                            match (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+                                .python_definition_at(
+                                    &request.environment,
+                                    query.file,
+                                    root,
+                                    session,
+                                ) {
+                                Ok(BoundedResolution::Complete {
+                                    value:
+                                        SelectedResolutionOperationOutcome::Native(
+                                            SelectedResolutionLocated::Found(root),
+                                        ),
+                                    ..
+                                }) => {
+                                    #[cfg(test)]
+                                    let mut root = root;
+                                    #[cfg(test)]
+                                    TEST_ROOT_BINDING_STOP.with(|stop| {
+                                        if let Some(reason) = stop.get() {
+                                            TEST_ROOT_BINDING_OBSERVATIONS.with(|count| count.set(count.get() + 1));
+                                            root.reference.answer.combine_binding_completion(&ResolutionCompletion::incomplete([reason]));
+                                        }
+                                    });
+                                    brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
+                                        query.analyzer, root.reference.answer.binding().completion(), &[],
+                                    );
+                                    selected_imports = root.selected_external_imports;
+                                    for selected in &mut selected_imports {
+                                        selected.remaining_member_path.extend_from_slice(&members);
+                                    }
+                                }
+                                Ok(BoundedResolution::Complete { .. }) => {}
+                                Ok(BoundedResolution::Exceeded { limit, work }) => {
+                                    return BoundedResolution::Exceeded { limit, work };
+                                }
+                                Ok(BoundedResolution::Unavailable { reason, work }) => {
+                                    return BoundedResolution::Unavailable { reason, work };
+                                }
+                                Ok(BoundedResolution::Cancelled { work }) => {
+                                    return BoundedResolution::Cancelled { work };
+                                }
+                                Err(error) => {
+                                    let (_, message) =
+                                        record_native_point_failure(query.analyzer, error);
+                                    return session.finish((
+                                        unavailable_definition(
+                                            query.site,
+                                            "native_store_error",
+                                            message,
+                                        ),
+                                        CallEvidence::default(),
+                                    ));
+                                }
+                            }
+                        }
+                        let selected_routes = selected_imports.iter()
+                            .filter(|selected| selected.boundary.relative_level == 0)
+                            .map(|selected| crate::analyzer::python::external_authority::native::imported_spelling(&selected.boundary, &selected.remaining_member_path))
+                            .collect::<Vec<_>>();
+                        macro_rules! selected_member_call {
+                            ($canonical:expr, $count:expr) => {{
+                                let canonical: Vec<String> = $canonical;
+                                let cancellation = query.cancellation.cloned().unwrap_or_default();
+                                match imported_member_call(query.analyzer, &canonical, &selected_routes, $count, &cancellation) {
+                                    Ok(proof) => proof,
+                                    Err(crate::analyzer::python::external_authority::ExternalMemberMutation::Cancelled) => return BoundedResolution::Cancelled { work: session.finish(()).work() },
+                                    Err(_) => {
+                                        let mut refused = unavailable_definition(query.site, "python_runtime_provider_incomplete", format!("module member {} or selected routes {:?} may be replaced by a workspace write or module escape", canonical.join("."), selected_routes));
+                                        refused.status = if selected_imports.len() > 1 || outcome.status == DefinitionLookupStatus::Ambiguous {
+                                            DefinitionLookupStatus::Ambiguous
+                                        } else {
+                                            DefinitionLookupStatus::Incomplete
+                                        };
+                                        return session.finish((refused, CallEvidence::default()));
+                                    }
+                                }
+                            }};
+                        }
                         // A loaded-library symbol has source-proven callable identity
                         // even when native member lookup has an open receiver frontier.
                         // Use the same proof as symbol aliases; it also rejects lexical
@@ -1073,13 +1302,46 @@ impl<'a> PythonReceiverRequest<'a> {
                                 .into_iter()
                                 .map(|(_, _, declaration)| std::sync::Arc::new(declaration))
                                 .collect();
+                            let runtime_slot = model_binding_complete
+                                && brokk_bifrost_analysis::analyzer::semantic_model::overlay::runtime_slot_family_id(&outcome.modeled_definitions).is_some()
+                                && outcome.modeled_definitions.iter().all(|symbol| {
+                                    !symbol.composed_identity().ambiguous
+                                });
                             brokk_bifrost_analysis::analyzer::usages::get_definition::trace::record_selected_modeled(&outcome);
                             if model_binding_complete || descriptor_binding_unknown {
-                                outcome.status = if outcome.modeled_definitions.len() == 1 {
-                                    DefinitionLookupStatus::Resolved
-                                } else {
-                                    DefinitionLookupStatus::Ambiguous
-                                };
+                                outcome.status =
+                                    if outcome.modeled_definitions.len() == 1 || runtime_slot {
+                                        DefinitionLookupStatus::Resolved
+                                    } else {
+                                        DefinitionLookupStatus::Ambiguous
+                                    };
+                            }
+                            if runtime_slot {
+                                outcome
+                                    .diagnostics
+                                    .retain(|diagnostic| diagnostic.kind != "ambiguous_definition");
+                                let symbol = &outcome.modeled_definitions[0];
+                                let mut reference = query.site.clone();
+                                reference.text = symbol.qualified_name.clone();
+                                outcome.reference = Some(reference);
+                                if let Some((owner, member)) = brokk_bifrost_analysis::analyzer::semantic::split_canonical_qualified_callee(&symbol.qualified_name, Language::Python)
+                                    && let Some(count) = query.tree.and_then(|tree| crate::analyzer::python::external_authority::python_selected_callee_call(tree, query.site.focus_start_byte, query.site.focus_end_byte, || query.cancellation.is_none_or(|token| !token.is_cancelled()))).and_then(|(_, call)| call.child_by_field_name("arguments")).map(|arguments| u32::try_from(arguments.named_child_count()).expect("call arguments fit u32"))
+                                {
+                                    use brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallProof;
+                                    let proof = if symbol.has_receiver() && !symbol.is_static {
+                                        ExactExternalCallProof::python_bound_external_member(&owner, &member, count)
+                                    } else {
+                                        if symbol.kind == brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind::Function {
+                                            selected_member_call!(symbol.qualified_name.split('.').map(str::to_owned).collect(), count)
+                                        } else {
+                                            ExactExternalCallProof::python_imported_call(symbol.qualified_name.clone(), count)
+                                        }
+                                    };
+                                    evidence.call_application = proof.call_application();
+                                    evidence.dispatch_extensibility = proof.dispatch_extensibility();
+                                    evidence.external_callee_identity = Some(brokk_bifrost_analysis::analyzer::semantic::ResolverOwnedExternalCalleeIdentity::new(Language::Python, owner, member));
+                                    evidence.exact_external_call = Some(proof);
+                                }
                             }
                             if let [symbol] = outcome.modeled_definitions.as_slice() {
                                 let mut reference = query.site.clone();
@@ -1102,7 +1364,11 @@ impl<'a> PythonReceiverRequest<'a> {
                                 let proof = if symbol.has_receiver() && !symbol.is_static {
                                     ExactExternalCallProof::python_bound_external_member(&owner, &member, count)
                                 } else {
-                                    ExactExternalCallProof::python_imported_call(symbol.qualified_name.clone(), count)
+                                    if symbol.kind == brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind::Function {
+                                            selected_member_call!(symbol.qualified_name.split('.').map(str::to_owned).collect(), count)
+                                        } else {
+                                            ExactExternalCallProof::python_imported_call(symbol.qualified_name.clone(), count)
+                                        }
                                 };
                                 let mut reference = query.site.clone();
                                 reference.text = symbol.qualified_name.clone();
@@ -1122,63 +1388,12 @@ impl<'a> PythonReceiverRequest<'a> {
                             return session.finish((outcome, evidence));
                         }
 
-                        // Typed member routes retain value qualifiers rather than
-                        // lexical root links. Select the static source root through
-                        // the same native operation for definition projection only.
-                        if selected_imports.is_empty()
-                            && outcome.definitions.is_empty()
-                            && outcome.lexical_definition.is_none()
-                            && outcome.status != DefinitionLookupStatus::Ambiguous
-                            && let Some((root, members)) = static_import_root(&query, &session)
-                        {
-                            match request.operation.python_definition_at(
-                                &request.environment,
-                                query.file,
-                                root,
-                                &session,
-                            ) {
-                                Ok(BoundedResolution::Complete {
-                                    value:
-                                        SelectedResolutionOperationOutcome::Native(
-                                            SelectedResolutionLocated::Found(root),
-                                        ),
-                                    ..
-                                }) => {
-                                    selected_imports = root.selected_external_imports;
-                                    for selected in &mut selected_imports {
-                                        selected.remaining_member_path.extend_from_slice(&members);
-                                    }
-                                }
-                                Ok(BoundedResolution::Complete { .. }) => {}
-                                Ok(BoundedResolution::Exceeded { limit, work }) => {
-                                    return BoundedResolution::Exceeded { limit, work };
-                                }
-                                Ok(BoundedResolution::Unavailable { reason, work }) => {
-                                    return BoundedResolution::Unavailable { reason, work };
-                                }
-                                Ok(BoundedResolution::Cancelled { work }) => {
-                                    return BoundedResolution::Cancelled { work };
-                                }
-                                Err(error) => {
-                                    let message = error.to_string();
-                                    self.python.record_query_failure(error);
-                                    return session.finish((
-                                        unavailable_definition(
-                                            query.site,
-                                            "native_store_error",
-                                            message,
-                                        ),
-                                        CallEvidence::default(),
-                                    ));
-                                }
-                            }
-                        }
                         if outcome.definitions.is_empty()
                             && outcome.lexical_definition.is_none()
                             && outcome.status != DefinitionLookupStatus::Ambiguous
                             && let [selected] = selected_imports.as_slice()
                             && let Some(mut foreign) =
-                                cross_language_import_definition(&query, selected, &session)
+                                cross_language_import_definition(&query, selected, session)
                         {
                             foreign.diagnostics.extend(outcome.diagnostics);
                             return session.finish((foreign, evidence));
@@ -1201,6 +1416,7 @@ impl<'a> PythonReceiverRequest<'a> {
                             .with_selected_snapshot(&request.snapshot);
                             let mut checked = Vec::new();
                             let mut ambiguous = selected_imports.len() > 1;
+                            let mut replaced = false;
                             for selected in &selected_imports {
                                 // A relative provider-open route proves only the
                                 // missing-package-module boundary, never external identity.
@@ -1220,13 +1436,17 @@ impl<'a> PythonReceiverRequest<'a> {
                                 {
                                     continue;
                                 }
-                                let admitted = authority.check(&selected.boundary, &path);
+                                let admitted = authority.check_selected(&selected.boundary, &path);
                                 match admitted.as_ref() {
                                     PythonExternalAuthorityResult::Cancelled => {
                                         return BoundedResolution::Cancelled { work };
                                     }
                                     PythonExternalAuthorityResult::Checked(_) => {
                                         checked.push((selected, admitted))
+                                    }
+                                    PythonExternalAuthorityResult::Replaced(refusal) => {
+                                        replaced = true;
+                                        outcome.diagnostics.push(brokk_bifrost_analysis::analyzer::native_points::project_named_definition_reason(refusal.kind.code(), refusal));
                                     }
                                     PythonExternalAuthorityResult::Open(refusal) => {
                                         if outcome.status != DefinitionLookupStatus::Ambiguous {
@@ -1239,8 +1459,12 @@ impl<'a> PythonReceiverRequest<'a> {
                                                 && outcome.lexical_definition.is_none()
                                                 && let Some(count) = parameter_count
                                             {
-                                                let canonical = crate::analyzer::python::external_authority::native::imported_spelling(&selected.boundary, &selected.remaining_member_path).join(".");
-                                                let proof = brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallProof::python_imported_call(canonical.clone(), count);
+                                                let canonical_path = crate::analyzer::python::external_authority::native::imported_spelling(&selected.boundary, &selected.remaining_member_path);
+                                                let proof = selected_member_call!(
+                                                    canonical_path.clone(),
+                                                    count
+                                                );
+                                                let canonical = canonical_path.join(".");
                                                 let mut reference = query.site.clone();
                                                 reference.text = canonical;
                                                 outcome.reference = Some(reference);
@@ -1264,6 +1488,16 @@ impl<'a> PythonReceiverRequest<'a> {
                                         outcome.diagnostics.push(brokk_bifrost_analysis::analyzer::native_points::project_named_definition_reason(refusal.kind.code(), refusal));
                                     }
                                 }
+                            }
+                            if replaced {
+                                if ambiguous || outcome.status == DefinitionLookupStatus::Ambiguous
+                                {
+                                    outcome.status = DefinitionLookupStatus::Ambiguous;
+                                } else {
+                                    outcome.status = DefinitionLookupStatus::Incomplete;
+                                }
+                                outcome.modeled_definitions.clear();
+                                return session.finish((outcome, CallEvidence::default()));
                             }
                             if ambiguous {
                                 outcome.status = DefinitionLookupStatus::Ambiguous;
@@ -1290,6 +1524,10 @@ impl<'a> PythonReceiverRequest<'a> {
                                         PythonExternalIdentityKind::Callable => {
                                             outcome.status =
                                                 DefinitionLookupStatus::UnresolvableImportBoundary;
+                                            if let Some(family) = identity.generic_callable_family()
+                                            {
+                                                outcome.modeled_definitions = family.to_vec();
+                                            }
                                             if let Some(count) = parameter_count {
                                                 let proof = identity
                                                     .call_proof(count)
@@ -1404,7 +1642,7 @@ impl<'a> PythonReceiverRequest<'a> {
                                 if !relative {
                                     reference.text = canonical.join(".");
                                     if let Some(count) = parameter_count {
-                                        let proof = brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallProof::python_imported_call(reference.text.clone(), count);
+                                        let proof = selected_member_call!(canonical.clone(), count);
                                         evidence.call_application = proof.call_application();
                                         evidence.dispatch_extensibility = proof.dispatch_extensibility();
                                         evidence.exact_external_call = Some(proof);
@@ -1415,9 +1653,7 @@ impl<'a> PythonReceiverRequest<'a> {
                         }
                         outcome
                     }
-                    SelectedResolutionOperationOutcome::Native(
-                        SelectedResolutionLocated::Missing(_),
-                    ) => {
+                    NativePointOpen::Ready(SelectedResolutionLocated::Missing(_)) => {
                         let non_reference = query.tree.and_then(|tree| {
                             brokk_bifrost_core::analyzer::usages::reference_site::smallest_named_node_covering_with_scope(
                                 tree.root_node(), query.site.focus_start_byte, query.site.focus_end_byte,
@@ -1438,19 +1674,10 @@ impl<'a> PythonReceiverRequest<'a> {
                             )
                         }
                     }
-                    SelectedResolutionOperationOutcome::Unavailable(reason) => {
-                        unavailable_definition(
-                            query.site,
-                            "native_unavailable",
-                            format!("{reason:?}"),
-                        )
+                    NativePointOpen::Unavailable { kind, message } => {
+                        unavailable_definition(query.site, kind, message)
                     }
-                    SelectedResolutionOperationOutcome::Stale(reason) => {
-                        unavailable_definition(query.site, "native_stale", format!("{reason:?}"))
-                    }
-                    SelectedResolutionOperationOutcome::Cancelled(_) => {
-                        return BoundedResolution::Cancelled { work };
-                    }
+                    NativePointOpen::Cancelled => return BoundedResolution::Cancelled { work },
                 };
                 session.finish((outcome, evidence))
             }
@@ -1462,8 +1689,7 @@ impl<'a> PythonReceiverRequest<'a> {
             }
             Ok(BoundedResolution::Cancelled { work }) => BoundedResolution::Cancelled { work },
             Err(error) => {
-                let message = error.to_string();
-                self.python.record_query_failure(error);
+                let (_, message) = record_native_point_failure(query.analyzer, error);
                 session.finish((
                     unavailable_definition(query.site, "native_store_error", message),
                     CallEvidence::default(),
@@ -1769,6 +1995,7 @@ mod native_type_reader_tests {
     fn python_published_call_and_attribute_value_slots_reach_shared_reader() {
         let source = "class Widget:\n    pass\n\nclass Holder:\n    value: Widget\n    def make(self) -> Widget:\n        return Widget()\n\ndef build() -> Widget:\n    return Widget()\n\nholder = Holder()\nleft = Holder().make()\nx = build()\nright = holder.value\n";
         let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("sample.py", source)]);
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let analyzer = fixture.analyzer.analyzer();
         let python = resolve_analyzer::<PythonAnalyzer>(analyzer).expect("Python analyzer");
         let file = ProjectFile::new(fixture.project_root(), "sample.py");
@@ -2067,6 +2294,7 @@ mod native_type_reader_tests {
     fn python_callee_type_query_selects_the_user_addressable_reference() {
         let source = "class Holder:\n    def load(self, other):\n        self.__dict__.update(other)\n\ndef read(obj):\n    return getattr(obj, \"name\")\n";
         let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("sample.py", source)]);
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let analyzer = fixture.analyzer.analyzer();
         let python = resolve_analyzer::<PythonAnalyzer>(analyzer).expect("Python analyzer");
         let file = ProjectFile::new(fixture.project_root(), "sample.py");
@@ -2130,6 +2358,188 @@ mod definition_answer_tests {
     use brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET;
     use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#18694: Python root retry discarded a binding stop")]
+    fn selected_python_import_root_retry_keeps_binding_stop() {
+        use brokk_bifrost_analysis::analyzer::resolution::{
+            ResolutionIncompleteReason, SemanticId,
+        };
+        use brokk_bifrost_analysis::analyzer::{EvaluationExecution, capture_query_reads};
+        let source = "def run(obj):\n    obj.call()\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("sample.py", source)]);
+        let analyzer = fixture.analyzer.analyzer();
+        let python = resolve_analyzer::<PythonAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "sample.py");
+        let tree =
+            crate::analyzer::usages::get_definition::python::parse_python_tree(source).unwrap();
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+        python
+            .prepare_native_environment_for_test(&cancellation)
+            .unwrap();
+        let start = source.rfind("call").unwrap();
+        let site = ResolvedReferenceSite {
+            path: "sample.py".into(),
+            text: "call".into(),
+            range: brokk_bifrost_core::analyzer::Range {
+                start_byte: start,
+                end_byte: start + 4,
+                start_line: 3,
+                end_line: 3,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + 4,
+        };
+        for (reason, stopped) in [
+            (
+                ResolutionIncompleteReason::ReceiverBudgetExhausted(SemanticId::for_test(
+                    "root budget",
+                )),
+                true,
+            ),
+            (
+                ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(
+                    "root content",
+                )),
+                false,
+            ),
+        ] {
+            TEST_ROOT_BINDING_STOP.with(|slot| slot.set(Some(reason)));
+            TEST_ROOT_BINDING_OBSERVATIONS.with(|count| count.set(0));
+            let execution = std::sync::Arc::new(EvaluationExecution::default());
+            let _execution = execution.install();
+            let (result, receipt) = capture_query_reads(analyzer, || {
+                PythonReceiverRequest::open(python, &cancellation)
+                    .resolve_definition_with_call_evidence_bounded(BoundedReceiverQuery {
+                        analyzer,
+                        file: &file,
+                        source,
+                        tree: Some(&tree),
+                        site: &site,
+                        budget: INTERACTIVE_TYPE_LOOKUP_BUDGET,
+                        cancellation: Some(&cancellation),
+                    })
+            });
+            assert!(
+                matches!(result, BoundedResolution::Complete { .. }),
+                "definition must complete"
+            );
+            assert!(
+                TEST_ROOT_BINDING_OBSERVATIONS.with(|count| count.get()) > 0,
+                "the root retry must run"
+            );
+            assert_eq!(!execution.verdict().is_content(), stopped);
+            assert_eq!(receipt.publishable_keys().is_none(), stopped);
+            TEST_ROOT_BINDING_STOP.with(|slot| slot.set(None));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18694: Python source-root replacement discarded a binding stop"
+    )]
+    fn selected_python_stop_survives_source_root_and_request_memo() {
+        use brokk_bifrost_analysis::analyzer::resolution::{
+            ResolutionIncompleteReason, SemanticId,
+        };
+        use brokk_bifrost_analysis::analyzer::{EvaluationExecution, capture_query_reads};
+        let source = "from core.lib.common import AbsentMember\ndef run():\n    AbsentMember()\n";
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Python,
+            &[
+                ("dependency/__init__.py", ""),
+                ("dependency/core/__init__.py", ""),
+                ("dependency/core/lib/__init__.py", ""),
+                (
+                    "dependency/core/lib/common/__init__.py",
+                    "class Present: pass\n",
+                ),
+                ("backend/app.py", source),
+            ],
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let python = resolve_analyzer::<PythonAnalyzer>(analyzer).expect("Python analyzer");
+        let file = ProjectFile::new(fixture.project_root(), "backend/app.py");
+        let tree =
+            crate::analyzer::usages::get_definition::python::parse_python_tree(source).unwrap();
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+        python
+            .prepare_native_environment_for_test(&cancellation)
+            .unwrap();
+        let start = source.rfind("AbsentMember").unwrap();
+        let site = ResolvedReferenceSite {
+            path: "backend/app.py".into(),
+            text: "AbsentMember".into(),
+            range: brokk_bifrost_core::analyzer::Range {
+                start_byte: start,
+                end_byte: start + 12,
+                start_line: 3,
+                end_line: 3,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + 12,
+        };
+        for (reason, stopped) in [
+            (
+                ResolutionIncompleteReason::ReceiverBudgetExhausted(SemanticId::for_test(
+                    "python budget",
+                )),
+                true,
+            ),
+            (
+                ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(
+                    "python content",
+                )),
+                false,
+            ),
+        ] {
+            let outer = OuterRequest::new();
+            let _scope =
+                AnalyzerQueryScope::with_outer_request(analyzer, std::sync::Arc::clone(&outer));
+            TEST_SELECTED_BINDING_STOP.with(|slot| slot.set(Some(reason)));
+            TEST_SELECTED_BINDING_OBSERVATIONS.with(|count| count.set(0));
+            for _ in 0..2 {
+                let execution = std::sync::Arc::new(EvaluationExecution::default());
+                let _execution = execution.install();
+                let (result, receipt) = capture_query_reads(analyzer, || {
+                    PythonReceiverRequest::open(python, &cancellation)
+                        .resolve_definition_with_call_evidence_bounded(BoundedReceiverQuery {
+                            analyzer,
+                            file: &file,
+                            source,
+                            tree: Some(&tree),
+                            site: &site,
+                            budget: INTERACTIVE_TYPE_LOOKUP_BUDGET,
+                            cancellation: Some(&cancellation),
+                        })
+                });
+                let BoundedResolution::Complete {
+                    value: (outcome, _),
+                    ..
+                } = result
+                else {
+                    panic!("Python definition did not complete");
+                };
+                assert!(
+                    outcome
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.kind == "python_source_root_resolution_gap"),
+                    "{outcome:?}"
+                );
+                assert_eq!(!execution.verdict().is_content(), stopped, "{outcome:?}");
+                assert_eq!(receipt.publishable_keys().is_none(), stopped, "{outcome:?}");
+            }
+            if stopped {
+                assert_eq!(
+                    TEST_SELECTED_BINDING_OBSERVATIONS.with(|count| count.get()),
+                    2,
+                    "a stopped answer must not be served from the request memo"
+                );
+            }
+            TEST_SELECTED_BINDING_STOP.with(|slot| slot.set(None));
+        }
+    }
+
     /// The owner's state is one outer request: its answers are the memo.
     #[test]
     fn request_definition_answer_memo_completion_conformance() {
@@ -2148,6 +2558,7 @@ mod definition_answer_tests {
                 ("app.py", source),
             ],
         );
+        crate::prepare_python_workspace_for_test(&fixture.analyzer);
         let analyzer = fixture.analyzer.analyzer();
         let python = resolve_analyzer::<PythonAnalyzer>(analyzer).expect("Python analyzer");
         let file = ProjectFile::new(fixture.project_root(), "app.py");

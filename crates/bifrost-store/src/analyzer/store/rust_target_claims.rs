@@ -63,6 +63,10 @@ pub(super) const ADD_SQL: &str = "INSERT INTO rust_claim_added(unit_key,rel_path
  WHERE p.workspace_id=?1 AND p.generation=?2 AND p.unit_key=n.unit_key AND p.rel_path=n.rel_path
  AND p.derivation_identity=?4 AND p.valid_from<=?3 AND (p.valid_until IS NULL OR ?3<p.valid_until))";
 
+/// A claim MISS reads as "no unit claims this path" only under a complete route
+/// receipt, so the reader takes one (#15954). The invalidation readers
+/// `INVALIDATED_READS_SQL` and `INVALIDATED_PROBES_SQL` are the same kind: a
+/// reader built on them must also take a `CompleteRouteReceipt`.
 #[expect(
     dead_code,
     reason = "#13926 phase 2 replaces the legacy flattened membership lookup"
@@ -70,8 +74,11 @@ pub(super) const ADD_SQL: &str = "INSERT INTO rust_claim_added(unit_key,rel_path
 pub(super) fn effective_claim_exists(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
+    receipt: &super::CompleteRouteReceipt,
     path: &str,
 ) -> Result<bool> {
+    let producer = derivation_identity();
+    receipt.assert_covers(snapshot, &producer);
     #[cfg(any(test, feature = "test-support"))]
     super::super::super::rust_claim_work::observe("membership", |work| work.membership_probes += 1);
     Ok(conn.prepare_cached(MEMBERSHIP_SQL)?.query_row(
@@ -80,7 +87,7 @@ pub(super) fn effective_claim_exists(
             snapshot.generation.0,
             path,
             snapshot.revision,
-            derivation_identity()
+            producer
         ],
         |row| row.get(0),
     )?)

@@ -1,5 +1,5 @@
 //! Found-defect pins that require this binary's registered language rules.
-use brokk_bifrost_analysis::analyzer::resolution::fact_source;
+use brokk_bifrost_resolution::resolution::fact_source;
 mod fact_resolution {
     mod tests {
 
@@ -21,7 +21,7 @@ mod fact_resolution {
         )]
         fn go_embedded_interface_methods_and_function_typed_fields_resolve_natively() {
             use super::super::fact_source::{
-                GoMemberDeclaration, GoMemberDeclarationKind, GoStructField,
+                GoInterfaceMethod, GoMemberDeclaration, GoMemberDeclarationKind, GoStructField,
             };
 
             let source = r#"package p
@@ -90,11 +90,26 @@ func use(e Embedded, k Kata) { e.Run(); _ = k.Check(1) }
                 })
                 .expect("function field call's callable lookup route")
                 .lookup();
+            let run_position = source.find("e.Run").expect("embedded method call") + "e.".len();
+            let run_reference = go_reference_at(&fixture, run_position);
+            let run_lookup = fixture
+                .typed
+                .qualified_routes()
+                .iter()
+                .find(|route| {
+                    route.reference() == run_reference
+                        && route.namespace() == ResolutionNamespace::Callable
+                })
+                .expect("embedded method's callable lookup route")
+                .lookup();
             fixture.service.set_go_member_declarations([
                 GoMemberDeclaration {
                     definition: base,
                     kind: GoMemberDeclarationKind::Interface {
-                        methods: Vec::new(),
+                        methods: vec![GoInterfaceMethod {
+                            callable_lookup: run_lookup,
+                            definition: Some(run),
+                        }],
                     },
                 },
                 GoMemberDeclaration {
@@ -116,17 +131,15 @@ func use(e Embedded, k Kata) { e.Run(); _ = k.Check(1) }
                 },
             ]);
 
-            let run_position = source.find("e.Run").expect("embedded method call") + "e.".len();
-            let run_reference = go_reference_at(&fixture, run_position);
             let run_answer = fixture
                 .service
                 .resolve_reference(run_reference, &CancellationToken::new())
                 .expect("embedded interface method lookup");
             assert_eq!(run_answer.binding().targets(), &[run]);
-            assert!(matches!(
+            assert_eq!(
                 run_answer.binding().completion(),
-                ResolutionCompletion::Incomplete(_)
-            ));
+                &ResolutionCompletion::Complete
+            );
 
             let (call_answer, _) = resolve_go_call_expression_at(
                 &fixture,

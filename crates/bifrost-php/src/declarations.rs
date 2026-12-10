@@ -399,8 +399,9 @@ impl<'a> PhpVisitor<'a> {
                     .expect("complete PHP preparation has no structural admission limit");
                 let mut sink = structural.role_sink(&mut self.source_facts);
                 PHP_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
+                let parts = sink.into_parts();
                 structural
-                    .accept_roles(id, sink.into_parts())
+                    .accept_roles(id, parts)
                     .expect("complete PHP preparation has no structural admission limit");
                 structural_parent = Some(id);
             }

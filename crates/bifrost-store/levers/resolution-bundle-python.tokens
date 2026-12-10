@@ -16,3 +16,13 @@
 12070-pep695-generic-base
 10621-parenthesized-attribute-roots
 12323-python-dynamic-exec-gaps
+17023-python-mangled-slot-ordinals
+12614-python-parent-mutations
+8380-canonical-completion-reasons
+18463-python-escaped-module-mapping
+18485-python-annotation-binder-gap
+18542-python-annotation-scope-containment
+18977-python-namespace-key-load-hazards
+# #19022: a plain module-registry replacement target is not a module-object escape; retire hazard-derived answers for unchanged Python bytes.
+19022-python-module-replacement-target
+18891-python-reflective-all-writes

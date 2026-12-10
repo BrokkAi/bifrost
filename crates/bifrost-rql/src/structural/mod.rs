@@ -1,8 +1,8 @@
 pub mod analysis_context;
-pub(crate) mod capabilities;
+pub(crate) use brokk_bifrost_rql_api::structural::capabilities;
 mod execution;
-pub mod identifier_dictionary;
-pub mod identifier_typos;
+pub use brokk_bifrost_rql_api::structural::identifier_dictionary;
+pub use brokk_bifrost_rql_api::structural::identifier_typos;
 mod matcher;
 mod planner;
 pub mod rune_ir;
@@ -14,8 +14,8 @@ pub use crate::query::*;
 #[doc(hidden)]
 pub use brokk_bifrost_analysis::analyzer::structural::test_support;
 pub use brokk_bifrost_analysis::analyzer::structural::*;
-pub use brokk_bifrost_flow::flow_state;
-pub use brokk_bifrost_flow::scalar_state;
+pub use brokk_bifrost_flow_lib::flow_state;
+pub use brokk_bifrost_flow_lib::scalar_state;
 
 pub use analysis_context::*;
 pub use execution::*;

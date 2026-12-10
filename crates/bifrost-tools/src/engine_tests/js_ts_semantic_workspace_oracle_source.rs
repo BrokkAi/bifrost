@@ -763,6 +763,7 @@ mod js_ts_extraction_tests {
             observations: Box::new([SourceDispatchObservation {
                 quality: SourceOutcomeQuality::from_outcome(&outcome),
                 call,
+                callee_binding: Default::default(),
                 dispatch: outcome
                     .available_value()
                     .expect("workspace call retains dispatch")

@@ -5,10 +5,7 @@
 //! reachable re-export relation and publishes one immutable query relation.
 //! Outgoing and graph-stage operations share these published binding readers.
 
-use super::super::demand_closure::{
-    Admission, DemandRules, EndpointAdmission, Read, RootFrame, SharedDemand,
-};
-use super::super::source_demand::SourceDemandKey as RustSourceDemandKey;
+use super::super::demand_closure::{DemandRules, EndpointAdmission, Read, RootFrame, SharedDemand};
 use super::super::*;
 use super::relations::ClosedRelations;
 use crate::analyzer::resolution::DemandReferenceKey;
@@ -36,8 +33,9 @@ pub(crate) struct RustDemandPreparation {
 struct RustDemandInstaller;
 
 /// Rust point construction; other consumers retain their own provider lifetimes.
-pub const RUST_DEMAND_INSTALLER: NativeDemandInstaller =
-    NativeDemandInstaller(&RustDemandInstaller);
+pub const RUST_DEMAND_INSTALLER: NativeDemandInstaller = NativeDemandInstaller::new_opaque(
+    &crate::analyzer::store::resolution_operation::StoreDemandInstaller(&RustDemandInstaller),
+);
 
 impl DemandInstall for RustDemandInstaller {
     fn prepare_caller(
@@ -427,6 +425,8 @@ impl<'a, 'store, 'input> DemandRules for RustRules<'a, 'store, 'input> {
         scopes: &'b crate::analyzer::store::resolution_lexical::NodeSourceScopes,
         lexical: &'b dyn super::super::demand_closure::HalfSource,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &'b dyn super::super::demand_closure::PollDemandReads,
     ) -> Result<super::super::demand_closure::HalfRowsOutcome<Self::Half<'b>>> {
         super::rows::EndpointRows {
             ready: self.prepared.ready,
@@ -482,6 +482,7 @@ impl<'a, 'store, 'input> DemandRules for RustRules<'a, 'store, 'input> {
         &mut self,
         endpoint: &EndpointSignature,
         _retained_completion: Option<&ResolutionCompletion>,
+        _reads: &dyn super::super::demand_closure::PollDemandReads,
     ) -> Result<Read<EndpointAdmission>> {
         {
             let arena = self.arena.borrow();
@@ -542,44 +543,6 @@ impl<'a, 'store, 'input> DemandRules for RustRules<'a, 'store, 'input> {
             return Ok(Read::ready(EndpointAdmission::Context(admission)));
         }
         Ok(Read::ready(EndpointAdmission::Discover))
-    }
-    fn describe_source(
-        &mut self,
-        endpoint: &EndpointSignature,
-        source: Option<RustSourceDemandKey>,
-        halves: Vec<SelectedRootPathHalf>,
-        _completion: ResolutionCompletion,
-    ) -> Result<Read<Admission>> {
-        let Some(source) = source else {
-            return Ok(Read::Unavailable {
-                reason: DemandRootUnavailableReason::MissingSourceProvenance,
-                completion: _completion,
-            });
-        };
-        // Provisional path evidence stays with the base evaluator, which may
-        // discharge it using typed facts. Crate rows own closure evidence.
-        Ok(Read::ready(Admission::SourceOwned(RootFrame::positioned(
-            endpoint, source, halves,
-        ))))
-    }
-    fn root_starts<'b>(
-        &self,
-        rules: &mut Self::Half<'b>,
-        owner: &<Self::Half<'b> as super::super::demand_closure::HalfRules>::Placement,
-        facts: &mut super::super::demand_closure::PlacementFacts<
-            <Self::Half<'b> as super::super::demand_closure::HalfRules>::Target,
-        >,
-    ) -> Result<
-        Vec<
-            super::super::demand_closure::PlacementStart<
-                <Self::Half<'b> as super::super::demand_closure::HalfRules>::Member,
-            >,
-        >,
-    >
-    where
-        Self: 'b,
-    {
-        super::super::demand_closure::HalfRules::root_starts(rules, owner, facts)
     }
     fn prefix_operands(
         &self,

@@ -176,6 +176,7 @@ pub(crate) mod tests {
             ProcedureKind::Function,
             SourceMappingId::new(0),
             EvidenceId::new(0),
+            ProcedureSemanticsParts::may_replace_properties(),
         )
     }
 
@@ -191,8 +192,9 @@ pub(crate) mod tests {
         } = ProcedureLoweringSession::start(parts(), &SemanticBudget::default(), &cancellation)
             .expect("lowering start");
         let region = CleanupRegionId::new(0);
-        let cleanup_scope =
-            builder.push_scope(Some(function_scope), ScopeBinding::Cleanup { region });
+        let cleanup_scope = builder
+            .push_scope(Some(function_scope), ScopeBinding::Cleanup { region })
+            .unwrap();
         let place = SemanticPlace::MemoryLocation(MemoryLocationId::new(0));
         let action_metadata = session
             .add_mapping(
@@ -213,7 +215,9 @@ pub(crate) mod tests {
             )
             .expect("drop action");
         // A capture splits subsequent registration into a new immutable chunk.
-        let earlier = builder.normal_cleanup_completion(region, normal_exit);
+        let earlier = builder
+            .normal_cleanup_completion(region, normal_exit)
+            .unwrap();
         builder
             .register_scope_cleanup_action(
                 cleanup_scope,
@@ -224,7 +228,9 @@ pub(crate) mod tests {
                 },
             )
             .expect("scope-end action");
-        let route = builder.normal_cleanup_completion(region, normal_exit);
+        let route = builder
+            .normal_cleanup_completion(region, normal_exit)
+            .unwrap();
         assert_ne!(earlier.segment.head, route.segment.head);
         let region_metadata = session
             .add_mapping(
@@ -492,6 +498,7 @@ pub(crate) mod tests {
                 loop_scope,
                 &CompletionRequest::new(CompletionKind::Continue, None),
             )
+            .unwrap()
             .expect("continue route");
         assert_eq!(continue_route.destination().target(), *update_one);
         assert_eq!(
@@ -516,23 +523,28 @@ pub(crate) mod tests {
             .expect("lowering start");
         let outer_region = CleanupRegionId::new(1);
         let inner_region = CleanupRegionId::new(2);
-        let outer_scope = builder.push_scope(
-            Some(function_scope),
-            ScopeBinding::Cleanup {
-                region: outer_region,
-            },
-        );
-        let inner_scope = builder.push_scope(
-            Some(outer_scope),
-            ScopeBinding::Cleanup {
-                region: inner_region,
-            },
-        );
+        let outer_scope = builder
+            .push_scope(
+                Some(function_scope),
+                ScopeBinding::Cleanup {
+                    region: outer_region,
+                },
+            )
+            .unwrap();
+        let inner_scope = builder
+            .push_scope(
+                Some(outer_scope),
+                ScopeBinding::Cleanup {
+                    region: inner_region,
+                },
+            )
+            .unwrap();
         let route = builder
             .resolve_completion(
                 inner_scope,
                 &CompletionRequest::new(CompletionKind::Throw, None),
             )
+            .unwrap()
             .expect("throw route");
         assert_eq!(route.destination().target(), exceptional_exit);
 
@@ -597,8 +609,12 @@ pub(crate) mod tests {
         } = ProcedureLoweringSession::start(parts(), &SemanticBudget::default(), &cancellation)
             .expect("lowering start");
         let region_id = CleanupRegionId::new(1);
-        builder.push_scope(None, ScopeBinding::Cleanup { region: region_id });
-        let route = builder.normal_cleanup_completion(region_id, normal_exit);
+        builder
+            .push_scope(None, ScopeBinding::Cleanup { region: region_id })
+            .unwrap();
+        let route = builder
+            .normal_cleanup_completion(region_id, normal_exit)
+            .unwrap();
 
         let mut parser = tree_sitter::Parser::new();
         parser

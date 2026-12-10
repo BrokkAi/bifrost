@@ -46,21 +46,279 @@ impl fmt::Write for CapacityWriter<'_> {
 /// The policy diagnostic prose limit, shared with diagnostic producers.
 pub const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 4_096;
 
+/// One union leaf and one policy merge can annotate the same diagnostic.
+pub const MAX_SKIPPED_ANNOTATIONS: usize = 2;
+const MAX_USIZE_DIGITS: usize = (usize::BITS as usize * 30_103 / 100_000) + 1;
+const SKIPPED_SUFFIX_MAX: usize = "; skipped ".len() + MAX_USIZE_DIGITS + " units".len();
+const SEMANTIC_SUFFIX_MAX: usize =
+    "; resident_refusals=".len() + 20 + " effective_capacity=".len() + 20;
+/// Space for either supported sequence of budget annotations.
+pub const BUDGET_ANNOTATION_RESERVE: usize =
+    if SEMANTIC_SUFFIX_MAX > MAX_SKIPPED_ANNOTATIONS * SKIPPED_SUFFIX_MAX {
+        SEMANTIC_SUFFIX_MAX
+    } else {
+        MAX_SKIPPED_ANNOTATIONS * SKIPPED_SUFFIX_MAX
+    };
+
+/// Immutable diagnostic prose bounded by [`MAX_DIAGNOSTIC_MESSAGE_BYTES`].
+///
+/// Collections must use `bounded_diagnostic_items*`. Formatting and
+/// `bounded_prose!` are for scalar interpolation; overflow is a backstop.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct BoundedProse(String);
+
+impl BoundedProse {
+    pub fn fixed(text: &'static str) -> Self {
+        assert!(text.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        Self(text.to_owned())
+    }
+
+    /// Formats once, preserving fitting text and digesting all overflow bytes.
+    pub fn format(args: fmt::Arguments<'_>) -> Self {
+        Self::format_reserving(0, args)
+    }
+
+    /// Formats a base with room for a known bounded suffix.
+    pub fn format_reserving(reserve: usize, args: fmt::Arguments<'_>) -> Self {
+        let limit = MAX_DIAGNOSTIC_MESSAGE_BYTES
+            .checked_sub(reserve)
+            .expect("reserve exceeds message limit");
+        assert!(limit >= 73);
+        let mut output = String::new();
+        let mut hasher = crate::analyzer::canonical_hash::Sha256::default();
+        crate::analyzer::canonical_hash::write_length_prefixed(
+            &mut hasher,
+            b"bifrost-diagnostic-message:v1",
+        );
+        let mut writer = ContextPrefixDigest {
+            output: &mut output,
+            max_len: limit,
+            prefix_closed: false,
+            total_bytes: 0,
+            hasher,
+        };
+        fmt::write(&mut writer, args).expect("diagnostic formatting");
+        let ContextPrefixDigest {
+            output,
+            total_bytes,
+            hasher,
+            ..
+        } = writer;
+        if total_bytes > limit as u64 {
+            crate::profile_count!("diagnostic.message_overflow", 1);
+            // The marker with u64::MAX is shorter than this reserve.
+            const RESERVE: usize = 73;
+            output.truncate(output.floor_char_boundary(limit - RESERVE));
+            let digest = crate::analyzer::canonical_hash::finish_sha256(hasher);
+            write!(output, "... (message_bytes={total_bytes}, message_digest=")
+                .expect("string formatting");
+            for byte in &digest[..8] {
+                write!(output, "{byte:02x}").expect("string formatting");
+            }
+            output.push(')');
+        }
+        assert!(output.len() <= limit);
+        Self(std::mem::take(output))
+    }
+
+    /// Consumes a base whose construction reserved room for this suffix.
+    /// If the base was cut, its marker still describes the base and the
+    /// reserved suffix is kept whole. Missing reservations are counted and
+    /// handled by the ordinary overflow backstop.
+    pub fn with_reserved_suffix(self, suffix: fmt::Arguments<'_>) -> Self {
+        let suffix = fmt::format(suffix);
+        if self.len().saturating_add(suffix.len()) <= MAX_DIAGNOSTIC_MESSAGE_BYTES {
+            let mut value = self.0;
+            value.push_str(&suffix);
+            assert!(value.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+            Self(value)
+        } else {
+            crate::profile_count!("bounded_prose.unreserved_suffix", 1);
+            Self::format(format_args!("{}{suffix}", self.0))
+        }
+    }
+
+    /// Take a UTF-8 prefix of this bounded value.
+    pub fn prefix(&self, end: usize) -> Self {
+        let value = self.0[..end].to_owned();
+        assert!(value.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        Self(value)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    /// Allocated bytes for memory accounting.
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl PartialEq<str> for BoundedProse {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+impl PartialEq<&str> for BoundedProse {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+impl std::ops::Deref for BoundedProse {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl AsRef<str> for BoundedProse {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl fmt::Display for BoundedProse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+impl fmt::Debug for BoundedProse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+impl<'de> serde::Deserialize<'de> for BoundedProse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+        if value.len() > MAX_DIAGNOSTIC_MESSAGE_BYTES {
+            return Err(serde::de::Error::custom(
+                "diagnostic message exceeds byte limit",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+impl schemars::JsonSchema for BoundedProse {
+    fn inline_schema() -> bool {
+        <String as schemars::JsonSchema>::inline_schema()
+    }
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        <String as schemars::JsonSchema>::schema_name()
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        <String as schemars::JsonSchema>::schema_id()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <String as schemars::JsonSchema>::json_schema(generator)
+    }
+}
+
+#[macro_export]
+macro_rules! bounded_prose {
+    ($($arg:tt)*) => { $crate::bounded_output::BoundedProse::format(format_args!($($arg)*)) };
+}
+
+/// Bytes the fallback context may occupy, including a truncation marker.
+const MAX_DIAGNOSTIC_CONTEXT_BYTES: usize = 768;
+
+/// Room after a truncated context prefix for its marker:
+/// `... (context_bytes=<u64>, context_digest=<16 hex>)` is at most 73 bytes.
+const CONTEXT_TRUNCATION_MARKER_RESERVE: usize = 80;
+
+/// Retains the longest whole-character prefix of a context that fits in
+/// `max_prefix` bytes while digesting every byte, so contexts that differ only
+/// past the prefix (an overlong path, a long symbol) stay distinct.
+struct ContextPrefixDigest<'a> {
+    output: &'a mut String,
+    max_len: usize,
+    prefix_closed: bool,
+    total_bytes: u64,
+    hasher: crate::analyzer::canonical_hash::Sha256,
+}
+
+impl fmt::Write for ContextPrefixDigest<'_> {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        use crate::analyzer::canonical_hash::Digest as _;
+        self.hasher.update(value.as_bytes());
+        self.total_bytes += u64::try_from(value.len()).expect("usize fits u64");
+        if !self.prefix_closed {
+            let room = self.max_len.saturating_sub(self.output.len());
+            let end = value.floor_char_boundary(room);
+            self.output.push_str(&value[..end]);
+            self.prefix_closed = end < value.len();
+        }
+        Ok(())
+    }
+}
+
+/// Write a context that exceeds [`MAX_DIAGNOSTIC_CONTEXT_BYTES`] as a bounded
+/// prefix plus its exact byte length and a digest of the whole context.
+fn write_truncated_context(output: &mut String, context: fmt::Arguments<'_>) {
+    let context_start = output.len();
+    let mut hasher = crate::analyzer::canonical_hash::Sha256::default();
+    crate::analyzer::canonical_hash::write_length_prefixed(
+        &mut hasher,
+        b"bifrost-diagnostic-context:v1",
+    );
+    let mut writer = ContextPrefixDigest {
+        output,
+        max_len: context_start + MAX_DIAGNOSTIC_CONTEXT_BYTES - CONTEXT_TRUNCATION_MARKER_RESERVE,
+        prefix_closed: false,
+        total_bytes: 0,
+        hasher,
+    };
+    fmt::write(&mut writer, context).expect("context formatting");
+    let ContextPrefixDigest {
+        output,
+        total_bytes,
+        hasher,
+        ..
+    } = writer;
+    let digest = crate::analyzer::canonical_hash::finish_sha256(hasher);
+    output.push_str("... (context_bytes=");
+    write!(output, "{total_bytes}, context_digest=").expect("string formatting");
+    for byte in &digest[..8] {
+        write!(output, "{byte:02x}").expect("string formatting");
+    }
+    output.push(')');
+    debug_assert!(output.len() - context_start <= MAX_DIAGNOSTIC_CONTEXT_BYTES);
+}
+
 /// Preserve a complete diagnostic when it fits; otherwise retain whole items
 /// with exact total/omitted counts. Formatting is transactional, including
 /// Debug implementations that write an item in multiple fragments. A context
-/// that cannot fit is omitted as one whole context item with its own count.
+/// that cannot fit keeps its leading bytes (put reason labels and identities
+/// first) followed by its exact length and a digest of the whole context, so
+/// distinct contexts never collapse into one diagnostic.
 pub fn bounded_diagnostic_items<I>(
     original: fmt::Arguments<'_>,
     context: fmt::Arguments<'_>,
     items: I,
-) -> String
+) -> BoundedProse
 where
     I: IntoIterator,
     I::IntoIter: ExactSizeIterator,
     I::Item: fmt::Debug,
 {
     bounded_diagnostic_items_with_summary(original, "", context, items)
+}
+
+/// Like `bounded_diagnostic_items`, reserving space for a bounded suffix.
+pub fn bounded_diagnostic_items_reserving<I>(
+    reserve: usize,
+    original: fmt::Arguments<'_>,
+    context: fmt::Arguments<'_>,
+    items: I,
+) -> BoundedProse
+where
+    I: IntoIterator,
+    I::IntoIter: ExactSizeIterator,
+    I::Item: fmt::Debug,
+{
+    bounded_diagnostic_items_with_summary_reserving(reserve, original, "", context, items)
 }
 
 /// Like [`bounded_diagnostic_items`], but an overflow preserves a compact typed
@@ -72,27 +330,52 @@ pub fn bounded_diagnostic_items_with_summary<I>(
     summary: &str,
     context: fmt::Arguments<'_>,
     items: I,
-) -> String
+) -> BoundedProse
 where
     I: IntoIterator,
     I::IntoIter: ExactSizeIterator,
     I::Item: fmt::Debug,
 {
+    bounded_diagnostic_items_with_summary_reserving(0, original, summary, context, items)
+}
+
+/// Like `bounded_diagnostic_items_with_summary`, with room for a suffix.
+pub fn bounded_diagnostic_items_with_summary_reserving<I>(
+    reserve: usize,
+    original: fmt::Arguments<'_>,
+    summary: &str,
+    context: fmt::Arguments<'_>,
+    items: I,
+) -> BoundedProse
+where
+    I: IntoIterator,
+    I::IntoIter: ExactSizeIterator,
+    I::Item: fmt::Debug,
+{
+    let limit = MAX_DIAGNOSTIC_MESSAGE_BYTES
+        .checked_sub(reserve)
+        .expect("reserve exceeds message limit");
     assert!(
         summary.len() <= 3_072,
         "diagnostic summary vocabulary grew beyond its reserve"
     );
+    let count_digits = usize::MAX.ilog10() as usize + 1;
+    let header = "; total_items=".len() + count_digits + ", retained_items=[".len();
+    let trailer_reserve = MAX_DIAGNOSTIC_MESSAGE_BYTES - 3_900;
+    let summary_bytes = summary.len() + if summary.is_empty() { 0 } else { 2 };
+    assert!(limit > summary_bytes + MAX_DIAGNOSTIC_CONTEXT_BYTES + header + trailer_reserve);
     let mut output = String::new();
     let complete = {
         let mut writer = CapacityWriter {
             output: &mut output,
-            max_len: MAX_DIAGNOSTIC_MESSAGE_BYTES,
+            max_len: limit,
             rejected: false,
         };
         fmt::write(&mut writer, original).is_ok() && !writer.rejected
     };
     if complete {
-        return output;
+        assert!(output.len() <= limit);
+        return BoundedProse(output);
     }
     output.clear();
     if !summary.is_empty() {
@@ -103,16 +386,14 @@ where
     let context_fits = {
         let mut writer = CapacityWriter {
             output: &mut output,
-            max_len: context_start + 768,
+            max_len: context_start + MAX_DIAGNOSTIC_CONTEXT_BYTES,
             rejected: false,
         };
         fmt::write(&mut writer, context).is_ok() && !writer.rejected
     };
     if !context_fits {
         output.truncate(context_start);
-        output.push_str(
-            "diagnostic context omitted (total_context_items=1, omitted_context_items=1)",
-        );
+        write_truncated_context(&mut output, context);
     }
     let items = items.into_iter();
     let total = items.len();
@@ -123,7 +404,7 @@ where
         let fits = {
             let mut writer = CapacityWriter {
                 output: &mut output,
-                max_len: 3_900,
+                max_len: limit - (MAX_DIAGNOSTIC_MESSAGE_BYTES - 3_900),
                 rejected: false,
             };
             let result = if retained == 0 {
@@ -140,8 +421,8 @@ where
         retained += 1;
     }
     write!(output, "], omitted_items={}", total - retained).expect("string formatting");
-    debug_assert!(output.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
-    output
+    assert!(output.len() <= limit);
+    BoundedProse(output)
 }
 
 impl BalancedWriter {
@@ -331,7 +612,7 @@ impl fmt::Display for Quoted<'_> {
 /// JSON string escaping the renderers promise.
 #[cfg(test)]
 mod bounded_output_properties {
-    use super::{BalancedWriter, TruncationStyle, quoted};
+    use super::{BalancedWriter, BoundedProse, TruncationStyle, quoted};
     use proptest::prelude::*;
 
     #[test]
@@ -347,7 +628,7 @@ mod bounded_output_properties {
                 format_args!("reasons"),
                 &short
             ),
-            "reasons: [\"one\", \"two\"]"
+            BoundedProse::fixed("reasons: [\"one\", \"two\"]")
         );
         let items = [
             "first".to_owned(),
@@ -369,8 +650,64 @@ mod bounded_output_properties {
             &short,
         );
         assert!(message.len() <= super::MAX_DIAGNOSTIC_MESSAGE_BYTES);
-        assert!(message.contains("omitted_context_items=1"));
+        assert!(message.contains("... (context_bytes=5000, context_digest="));
         assert!(message.ends_with("omitted_items=0"));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17777: an overlong fallback context was replaced by one anonymous marker, so distinct files collapsed into one diagnostic"
+    )]
+    fn overlong_context_keeps_prefix_and_distinguishing_digest() {
+        use super::{MAX_DIAGNOSTIC_CONTEXT_BYTES, bounded_diagnostic_items};
+        let items = ["d".repeat(5_000)];
+        let render = |context: &str| {
+            bounded_diagnostic_items(
+                format_args!("{context}: {items:?}"),
+                format_args!("{context}"),
+                &items,
+            )
+        };
+        let shared = format!("reason_label: {}", "p/".repeat(400));
+        let left = render(&format!("{shared}Left.cs"));
+        let right = render(&format!("{shared}Right.cs"));
+        assert_ne!(left, right);
+        for message in [&left, &right] {
+            assert!(message.starts_with("reason_label: p/p/"));
+            assert!(message.len() <= super::MAX_DIAGNOSTIC_MESSAGE_BYTES);
+            let context = message.split("; total_items=").next().unwrap();
+            assert!(context.len() <= MAX_DIAGNOSTIC_CONTEXT_BYTES);
+        }
+        assert!(left.contains("... (context_bytes=821, context_digest="));
+        assert!(right.contains("... (context_bytes=822, context_digest="));
+
+        let at_limit = "x".repeat(MAX_DIAGNOSTIC_CONTEXT_BYTES);
+        assert!(render(&at_limit).starts_with(&format!("{at_limit}; total_items=1")));
+        let over_limit = "x".repeat(MAX_DIAGNOSTIC_CONTEXT_BYTES + 1);
+        assert!(render(&over_limit).contains("... (context_bytes=769, context_digest="));
+    }
+
+    #[test]
+    fn truncated_context_is_char_safe_and_independent_of_fragmentation() {
+        use super::bounded_diagnostic_items;
+        let items = ["d".repeat(5_000)];
+        let head = "\u{e9}".repeat(500);
+        let tail = "\u{1f600}".repeat(100);
+        let whole = format!("{head}{tail}");
+        let fragmented = bounded_diagnostic_items(
+            format_args!("{whole}: {items:?}"),
+            format_args!("{head}{tail}"),
+            &items,
+        );
+        let single = bounded_diagnostic_items(
+            format_args!("{whole}: {items:?}"),
+            format_args!("{whole}"),
+            &items,
+        );
+        assert_eq!(fragmented, single);
+        let prefix = fragmented.split("... (context_bytes=").next().unwrap();
+        assert!(prefix.chars().all(|character| character == '\u{e9}'));
+        assert!(fragmented.contains(&format!("context_bytes={}", whole.len())));
     }
 
     #[test]
@@ -388,9 +725,9 @@ mod bounded_output_properties {
             format_args!("{context}"),
             &items,
         );
-        assert!(message.starts_with(summary));
+        assert!(message.starts_with(&format!("{summary}; cccc")));
         assert!(message.len() <= super::MAX_DIAGNOSTIC_MESSAGE_BYTES);
-        assert!(message.contains("omitted_context_items=1"));
+        assert!(message.contains("... (context_bytes=5000, context_digest="));
         assert!(message.contains("total_items=2, retained_items=[]"));
         assert!(message.ends_with("omitted_items=2"));
         assert_eq!(
@@ -400,7 +737,7 @@ mod bounded_output_properties {
                 format_args!("context"),
                 &items,
             ),
-            "complete"
+            BoundedProse::fixed("complete")
         );
     }
 
@@ -670,6 +1007,106 @@ mod bounded_output_properties {
         assert_eq!(
             output,
             "(f\n(truncated :reason \"output byte limit reached\")\n)\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bounded_prose_tests {
+    use super::*;
+
+    #[test]
+    fn semantic_counter_suffix_keeps_reserved_base_marker() {
+        let suffix = format!(
+            "; resident_refusals={} effective_capacity={}",
+            u64::MAX,
+            u64::MAX
+        );
+        assert!(suffix.len() <= BUDGET_ANNOTATION_RESERVE);
+        assert!(format!("; skipped {} units", usize::MAX).len() <= BUDGET_ANNOTATION_RESERVE);
+        let input = "x".repeat(MAX_DIAGNOSTIC_MESSAGE_BYTES * 2);
+        let base =
+            BoundedProse::format_reserving(BUDGET_ANNOTATION_RESERVE, format_args!("{input}"));
+        let marker = base
+            .as_str()
+            .split_once("... (message_bytes=")
+            .unwrap()
+            .1
+            .to_owned();
+        let combined = base.with_reserved_suffix(format_args!("{suffix}"));
+        assert!(combined.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        assert!(combined.ends_with(&format!("{marker}{suffix}")));
+        crate::profiling::FORCE_COUNTERS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let before = crate::profiling::counters_snapshot()
+            .unwrap()
+            .get("bounded_prose.unreserved_suffix")
+            .copied()
+            .unwrap_or(0);
+        let skipped = format!("; skipped {} units", usize::MAX);
+        let base_text = "b".repeat(MAX_DIAGNOSTIC_MESSAGE_BYTES - BUDGET_ANNOTATION_RESERVE);
+        let mut reserved =
+            BoundedProse::format_reserving(BUDGET_ANNOTATION_RESERVE, format_args!("{base_text}"));
+        for _ in 0..MAX_SKIPPED_ANNOTATIONS {
+            reserved = reserved.with_reserved_suffix(format_args!("{skipped}"));
+        }
+        assert_eq!(
+            reserved.as_str(),
+            format!("{base_text}{}", skipped.repeat(MAX_SKIPPED_ANNOTATIONS))
+        );
+        assert_eq!(
+            crate::profiling::counters_snapshot()
+                .unwrap()
+                .get("bounded_prose.unreserved_suffix")
+                .copied()
+                .unwrap_or(0),
+            before
+        );
+        let unreserved =
+            BoundedProse::format(format_args!("{}", "x".repeat(MAX_DIAGNOSTIC_MESSAGE_BYTES)));
+        let result = unreserved.with_reserved_suffix(format_args!("{suffix}"));
+        assert!(result.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        assert!(result.contains("message_bytes="));
+        let after =
+            crate::profiling::counters_snapshot().unwrap()["bounded_prose.unreserved_suffix"];
+        assert!(after > before);
+    }
+
+    #[test]
+    fn bounded_format_and_wire() {
+        let fitting = format!("path={} count={}", "example", 42);
+        assert_eq!(
+            BoundedProse::format(format_args!("path={} count={}", "example", 42)).as_str(),
+            fitting
+        );
+        let prefix = "a".repeat(MAX_DIAGNOSTIC_MESSAGE_BYTES - 74);
+        let a = format!("{prefix}é{}x", "z".repeat(100));
+        let b = format!("{prefix}é{}y", "z".repeat(100));
+        crate::profiling::FORCE_COUNTERS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let before = crate::profiling::counters_snapshot()
+            .unwrap()
+            .get("diagnostic.message_overflow")
+            .copied()
+            .unwrap_or(0);
+        let first = BoundedProse::format(format_args!("{a}"));
+        let second = BoundedProse::format(format_args!("{b}"));
+        assert!(first.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        assert!(first.contains(&format!("message_bytes={}", a.len())));
+        assert_ne!(first, second);
+        assert!(first.starts_with(&prefix));
+        assert!(first.as_str()[prefix.len()..].starts_with("... (message_bytes="));
+        let after = crate::profiling::counters_snapshot().unwrap()["diagnostic.message_overflow"];
+        assert!(after >= before + 2);
+        let max = "x".repeat(MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        let json = serde_json::to_string(&max).unwrap();
+        let parsed: BoundedProse = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        assert!(
+            serde_json::from_str::<BoundedProse>(&serde_json::to_string(&(max + "x")).unwrap())
+                .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(schemars::schema_for!(BoundedProse)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(String)).unwrap()
         );
     }
 }

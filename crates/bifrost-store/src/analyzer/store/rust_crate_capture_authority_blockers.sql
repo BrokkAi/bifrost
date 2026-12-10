@@ -1,3 +1,5 @@
+-- SQLite may auto-index m: multiplicity is built only from selected summary-keyed blockers.
+-- SQLite may auto-index found: blockers is built only from selected summary-keyed owners and blockers.
 -- Only published symbolic interface facts. Neither evidence placement nor a
 -- topology fallback participates in a dependent derivation.
 WITH selected AS MATERIALIZED (
@@ -47,7 +49,7 @@ WITH selected AS MATERIALIZED (
  AND m.reason=b.reason AND m.evidence_kind=b.evidence_kind AND m.namespace=b.namespace
 )
 SELECT ordinal,1,
- json_array(summary_id,NULL,module_path,namespace,name,reason,boundary,hex(evidence_unit_key),
+ json_array(summary_id,module_path,namespace,name,reason,boundary,hex(evidence_unit_key),
  evidence_module_path,'',evidence_kind,0,evidence_reason,evidence_name,evidence_namespace,evidence_occurrences),
  json_array(namespace,name,reason,boundary,hex(evidence_unit_key),evidence_module_path,
  evidence_kind,evidence_reason,evidence_name,evidence_namespace,evidence_occurrences)

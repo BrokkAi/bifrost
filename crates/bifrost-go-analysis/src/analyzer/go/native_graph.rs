@@ -1,5 +1,8 @@
 //! Native Go workspace graph projection.
 
+use brokk_bifrost_analysis::analyzer::operation::SelectedOperationExt;
+use brokk_bifrost_analysis::analyzer::operation::go::GoSelectedOperation;
+
 use crate::analyzer::go::GoAnalyzer;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -14,7 +17,7 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResol
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
@@ -147,8 +150,7 @@ pub fn build_go_native_workspace_graph_for_files(
         SelectedResolutionOverlayInputsOutcome::Cancelled => {
             return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled);
         }
-        SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
-            let _ = reason;
+        SelectedResolutionOverlayInputsOutcome::Stale(_) => {
             return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Stale);
         }
         SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
@@ -165,25 +167,27 @@ pub fn build_go_native_workspace_graph_for_files(
         &languages,
         &masks,
     )
-    .with_content_mounts(content_mounts);
+    .with_content_mounts(content_mounts)
+        .with_model_authority(super::selected_go_model_overlay(go).map(|overlay| overlay as std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>));
     let mut operation = match go
         .inner
         .analyzer_store()
-        .open_selected_resolution_operation(input, cancellation)?
+        .open_selected_operation(input, cancellation)?
     {
-        SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
-        SelectedResolutionOperationOpenOutcome::Cancelled => {
+        SelectedOperationOpenOutcome::Ready(operation) => operation,
+        SelectedOperationOpenOutcome::Cancelled => {
             return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled);
         }
-        SelectedResolutionOperationOpenOutcome::Stale(_) => {
+        SelectedOperationOpenOutcome::Stale(_) => {
             return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Stale);
         }
-        SelectedResolutionOperationOpenOutcome::Unavailable(reason) => {
+        SelectedOperationOpenOutcome::Unavailable(reason) => {
             return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(
                 format!("{reason:?}"),
             ));
         }
     };
+    let operation: &mut dyn GoSelectedOperation<'_> = &mut *operation;
 
     let mut admitted_callers = HashSet::default();
     for file in caller_files {
@@ -196,16 +200,15 @@ pub fn build_go_native_workspace_graph_for_files(
     }
     let mut receiver_type_file = None::<(ProjectFile, Box<[(usize, usize)]>)>;
 
-    let mut completion =
-        brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete;
-    let projection = brokk_bifrost_analysis::analyzer::store_bridge::native_graph::project_native_workspace_graph(
-        go, &mut operation, &admitted_callers, UsageEcosystem::Go, cancellation,
+    let mut completion = brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete;
+    let projection = brokk_bifrost_analysis::analyzer::store_bridge::native_graph::project_native_workspace_graph_with_operation(
+        go, operation, &admitted_callers, UsageEcosystem::Go, cancellation,
         |operation, builder| {
     let staged = operation.stage_go_graph_reference_edge_batches_in_files(
         go,
         base_profile,
         &admitted_callers,
-        brokk_bifrost_analysis::analyzer::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
+        brokk_bifrost_resolution::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
         go.inner.analyzer_config().parallelism(),
         cancellation,
         &mut SelectedResolutionContextMetrics,
@@ -231,7 +234,7 @@ pub fn build_go_native_workspace_graph_for_files(
                 receiver_type_file = Some((
                     file.clone(),
                     crate::analyzer::go::selected_reverse::go_receiver_type_reference_ranges(
-                        &source,
+                        go, &source,
                     ),
                 ));
             }
@@ -313,18 +316,110 @@ pub fn build_go_native_workspace_graph_for_files(
     if go.inner.project().analysis_generation() != generation {
         return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Stale);
     }
-    Ok(
-        match operation.finish_native(projection, &completion, cancellation)? {
-            SelectedResolutionOperationOutcome::Native(projection) => projection,
-            SelectedResolutionOperationOutcome::Cancelled(_) => {
-                SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled
+    Ok(finished_projection_outcome(operation.finish_native(
+        projection,
+        &completion,
+        cancellation,
+    )?))
+}
+
+/// The operation's final authority check settles the projection: a changed
+/// selection is `Stale`, the same outcome the open path reports.
+fn finished_projection_outcome(
+    outcome: SelectedResolutionOperationOutcome<SelectedWorkspaceUsageGraphProjectionOutcome>,
+) -> SelectedWorkspaceUsageGraphProjectionOutcome {
+    match outcome {
+        SelectedResolutionOperationOutcome::Native(projection) => projection,
+        SelectedResolutionOperationOutcome::Cancelled(_) => {
+            SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled
+        }
+        SelectedResolutionOperationOutcome::Stale(_) => {
+            SelectedWorkspaceUsageGraphProjectionOutcome::Stale
+        }
+        SelectedResolutionOperationOutcome::Unavailable(reason) => {
+            SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(format!("{reason:?}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionStale;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20283: a final-authority Stale was reported as Unavailable, unlike the open path"
+    )]
+    fn finish_native_stale_projects_as_stale() {
+        assert!(matches!(
+            finished_projection_outcome(SelectedResolutionOperationOutcome::Stale(
+                SelectedResolutionStale::MountInventoryChanged
+            )),
+            SelectedWorkspaceUsageGraphProjectionOutcome::Stale
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20283: the Go graph operation was opened without the published model authority"
+    )]
+    fn go_graph_resolves_model_declared_imports_with_published_models() {
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.com/lifecycle\n\ngo 1.22\n")
+            .file(
+                "app.go",
+                "package lifecycle\nimport \"example.com/resfs\"\nfunc inspectFile(f *resfs.File) { _ = f }\nfunc Read(path string) {\n f, err := resfs.Open(path)\n if err != nil { return }\n inspectFile(f)\n}\n",
+            )
+            .build();
+        let go = GoAnalyzer::new(project.project_dyn());
+        crate::analyzer::go::persist_live_go_sources_for_test(&go);
+        let files = [project.file("app.go")];
+        let open_names = |go: &GoAnalyzer| {
+            match build_go_native_workspace_graph_for_files(
+            go,
+            &files,
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        {
+            SelectedWorkspaceUsageGraphProjectionOutcome::Complete(graph)
+            | SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph) => graph
+                .withheld_references
+                .iter()
+                .filter_map(|withheld| match &withheld.callee {
+                    brokk_bifrost_resolution::resolution::reference_vocabulary::WithheldCallee::Named(name) => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>(),
+            other => panic!("the Go graph must project: {}", outcome_label(&other)),
+        }
+        };
+        let expected = ["File", "Open", "resfs"].map(String::from);
+        let without_models = open_names(&go);
+        assert!(
+            expected.iter().all(|name| without_models.contains(name)),
+            "without models the import is an open binding: {without_models:?}"
+        );
+        crate::analyzer::go::resfs_model_fixture::activate_resfs_model_packs(&go);
+        let with_models = open_names(&go);
+        assert!(
+            expected.iter().all(|name| !with_models.contains(name)),
+            "the published model declares the import: {with_models:?}"
+        );
+    }
+
+    fn outcome_label(outcome: &SelectedWorkspaceUsageGraphProjectionOutcome) -> String {
+        match outcome {
+            SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(reason) => {
+                format!("unavailable: {reason}")
             }
-            SelectedResolutionOperationOutcome::Stale(reason) => {
-                SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(format!("{reason:?}"))
-            }
-            SelectedResolutionOperationOutcome::Unavailable(reason) => {
-                SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(format!("{reason:?}"))
-            }
-        },
-    )
+            SelectedWorkspaceUsageGraphProjectionOutcome::Stale => "stale".into(),
+            SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled => "cancelled".into(),
+            _ => "projected".into(),
+        }
+    }
 }

@@ -148,7 +148,7 @@ fn owner_for_declaration(
 
 fn undecodable_scalar(configuration: &ConfigurationFactValue) -> JoinDecision {
     JoinDecision::Incomplete(format!(
-        "configuration scalar in {} could not be decoded",
+        "configuration scalar in {} could not be decoded or contains unresolved interpolation",
         rel_path_string(configuration.file())
     ))
 }
@@ -168,7 +168,7 @@ fn matches_declaration(
             ScalarValue::Decoded(value) if value == declaration.unit.fq_name_str() => {
                 JoinDecision::Match
             }
-            ScalarValue::Undecodable => undecodable_scalar(configuration),
+            ScalarValue::Undecodable(_) => undecodable_scalar(configuration),
             ScalarValue::Decoded(_) | ScalarValue::Absent => JoinDecision::NoMatch,
         },
         ConfigurationCodeMatch::ScalarOwner => {
@@ -183,7 +183,7 @@ fn matches_declaration(
                     Err(false) => unreachable!("owner lookup only reports true exhaustion"),
                 };
             match (configuration.scalar_value(), owner) {
-                (ScalarValue::Undecodable, _) => undecodable_scalar(configuration),
+                (ScalarValue::Undecodable(_), _) => undecodable_scalar(configuration),
                 (ScalarValue::Decoded(value), Some(owner)) if value == owner.unit.fq_name_str() => {
                     JoinDecision::Match
                 }
@@ -193,7 +193,7 @@ fn matches_declaration(
         ConfigurationCodeMatch::ScalarMember => {
             let property = match property_name(configuration) {
                 ScalarValue::Decoded(property) => property,
-                ScalarValue::Undecodable => return undecodable_scalar(configuration),
+                ScalarValue::Undecodable(_) => return undecodable_scalar(configuration),
                 ScalarValue::Absent => return JoinDecision::NoMatch,
             };
             let Some(expected_member) = transformed_member_name(&property) else {
@@ -204,7 +204,7 @@ fn matches_declaration(
             }
             let class_name = match enclosing_class(configuration) {
                 ScalarValue::Decoded(class_name) => class_name,
-                ScalarValue::Undecodable => return undecodable_scalar(configuration),
+                ScalarValue::Undecodable(_) => return undecodable_scalar(configuration),
                 ScalarValue::Absent => return JoinDecision::NoMatch,
             };
             let owner =
@@ -244,8 +244,12 @@ fn config_key(relation: ConfigurationCodeMatch, value: &ConfigurationFactValue) 
 }
 
 #[allow(clippy::too_many_arguments)]
+// Scalar-member's unknowns and bounded owner lookup depend on a preceding
+// member-name match. Precomputing one key per row would change which absent
+// results are withheld, so this tri-state relation is not a keyed equality join.
 pub(super) fn execute(
     relation: &ConfigurationCodeRelation,
+    code_complete: bool,
     code: PlanExecution,
     configuration: PlanExecution,
     terminal_cap: Option<usize>,
@@ -258,6 +262,7 @@ pub(super) fn execute(
     let owner_work_limit = limits.max_pipeline_rows.saturating_mul(64).max(1_024);
     let mut owner_work = 0;
     let mut incomplete_reasons = Vec::new();
+    let mut code_incomplete_withheld = false;
     let mut rows = Vec::new();
     let mut indexes = HashMap::default();
     let mut reservation = MemoryReservation::new(state.memory_budget.clone());
@@ -347,7 +352,12 @@ pub(super) fn execute(
             }
         }
 
-        if relation.absence && !matched && !configuration_incomplete && !code.is_truncated() {
+        if relation.absence
+            && !matched
+            && !configuration_incomplete
+            && !code.is_truncated()
+            && code_complete
+        {
             if rows.len() >= desired_rows {
                 truncated = true;
                 break;
@@ -373,11 +383,20 @@ pub(super) fn execute(
                 break;
             }
         }
+        // Only a row without a code match depends on the code input's
+        // completeness; record the reason once for the whole join.
+        code_incomplete_withheld |= relation.absence && !matched && !code_complete;
         if truncated {
             break;
         }
     }
 
+    if code_incomplete_withheld {
+        incomplete_reasons.push(
+            "configuration-code code input reported incomplete diagnostics, so absence is not provable"
+                .to_string(),
+        );
+    }
     if relation.absence && (code.is_truncated() || configuration.is_truncated()) {
         incomplete_reasons.push(
             "configuration-code anti-join inputs were truncated, so absence is not provable"

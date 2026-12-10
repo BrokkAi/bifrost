@@ -8,6 +8,7 @@
 //! `LanguageSupport` SPI block.
 
 use brokk_bifrost_analysis::analyzer::read_ledger::{FactSubject, WorkspaceFactFamily};
+use brokk_bifrost_analysis::analyzer::structural::identity::wrapper_content;
 use brokk_bifrost_analysis::analyzer::workspace_authority::record_workspace_authority_read;
 use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
 
@@ -50,6 +51,7 @@ mod trial_certification_controls;
 mod workspace_facts;
 
 use brokk_bifrost_core::analyzer::model::Range;
+use brokk_bifrost_core::analyzer::tree_walk::first_named_child_matching;
 
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
@@ -175,7 +177,6 @@ use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_core::analyzer::model::CloneSmell;
 
 use brokk_bifrost_core::analyzer::model::CloneSmellWeights;
-use moka::sync::Cache;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -218,21 +219,19 @@ pub(crate) use crate::analyzer::csharp::dependency_discovery::is_csharp_dependen
 
 fn cached_file_value<T: Clone + Send + Sync + 'static>(
     analyzer: &dyn IAnalyzer,
-    cache: &Cache<ProjectFile, Arc<T>>,
+    cache: &brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<ProjectFile, T>,
     file: &ProjectFile,
     compute: impl FnOnce() -> T,
 ) -> T {
     if let Some(cached) = cache.get(file) {
-        return (*cached).clone();
+        return (**cached).clone();
     }
-    let value =
-        brokk_bifrost_analysis::analyzer::common::query_cache_moka(analyzer, cache, file, || {
-            brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(analyzer, || {
-                Arc::new(compute())
-            })
-        })
-        .unwrap_or_else(|value| Arc::clone(value.as_ref()));
-    (*value).clone()
+    let fill = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(analyzer);
+    let value = compute();
+    if fill.is_complete() {
+        cache.insert(file.clone(), value.clone());
+    }
+    value
 }
 
 fn cached_limited_query_rows<T>(
@@ -307,6 +306,7 @@ pub struct CSharpAnalyzer {
     csharp_config: CSharpAnalyzerConfig,
     external_index: Arc<CSharpExternalIndexMemo>,
     external_carry: CSharpExternalCarry,
+    shared_external_indexes: Arc<external::SharedExternalIndexes>,
 }
 
 impl_forward_query_provider!(CSharpAnalyzer);
@@ -334,11 +334,13 @@ impl CSharpAnalyzer {
     ) -> bool {
         use brokk_bifrost_csharp::preprocessor::{PreprocessorScan, scan_preprocessor};
 
-        let prepared = self
-            .inner
-            .prepared_syntax_limited(token, file, source.len())
-            .ok()
-            .flatten();
+        // Keep stop variants explicit so new operational failures require review.
+        #[allow(clippy::manual_unwrap_or_default)]
+        let prepared = match self.inner.prepared_syntax_limited(token, file, source.len()) {
+            Ok(prepared) => prepared,
+            Err(brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Exceeded(_)
+                | brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Stopped(_)) => None,
+        };
         if let Some((_, prepared)) = prepared
             && (std::ptr::eq(prepared.source(), source) || prepared.source() == source)
             && let Some(scan) = prepared
@@ -370,9 +372,12 @@ impl CSharpAnalyzer {
         brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
             Self::assemble(
                 self.inner.update_all_with_progress(progress),
-                Arc::new(CSharpMemoCaches::new(self.memo_caches.budget_bytes())),
+                Arc::new(CSharpMemoCaches::new(
+                    self.inner.analyzer_store().retention_budget(),
+                    self.memo_caches.budget_bytes(),
+                )),
                 self.csharp_config.clone(),
-                Self::empty_external_index(),
+                Self::empty_external_index(self.inner.analyzer_store().retention_budget()),
                 CSharpExternalCarry::default(),
             )
         })
@@ -391,9 +396,12 @@ impl CSharpAnalyzer {
         let clone = self.clone_for_index_warm(project);
         Self::assemble(
             clone.inner,
-            Arc::new(CSharpMemoCaches::new(self.memo_caches.budget_bytes())),
+            Arc::new(CSharpMemoCaches::new(
+                self.inner.analyzer_store().retention_budget(),
+                self.memo_caches.budget_bytes(),
+            )),
             clone.csharp_config,
-            Self::empty_external_index(),
+            Self::empty_external_index(self.inner.analyzer_store().retention_budget()),
             CSharpExternalCarry::default(),
         )
     }
@@ -426,11 +434,16 @@ impl CSharpAnalyzer {
         csharp_config: CSharpAnalyzerConfig,
         memo_budget: u64,
     ) -> Self {
+        let memo_caches = Arc::new(CSharpMemoCaches::new(
+            inner.analyzer_store().retention_budget(),
+            memo_budget,
+        ));
+        let external_index = Self::empty_external_index(inner.analyzer_store().retention_budget());
         Self::assemble(
             inner,
-            Arc::new(CSharpMemoCaches::new(memo_budget)),
+            memo_caches,
             csharp_config,
-            Self::empty_external_index(),
+            external_index,
             CSharpExternalCarry::default(),
         )
     }
@@ -450,12 +463,15 @@ impl CSharpAnalyzer {
                 memo_caches: Arc::clone(&memo_caches),
             },
         ));
+        let shared_external_indexes =
+            external::SharedExternalIndexes::for_budget(inner.analyzer_store().retention_budget());
         Self {
             inner,
             memo_caches,
             csharp_config,
             external_index,
             external_carry,
+            shared_external_indexes,
         }
     }
 
@@ -552,7 +568,7 @@ impl CSharpAnalyzer {
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.inner.try_persisted_package_may_exist(namespace)
                     })
-                    .is_none_or(|exists| *exists)
+                    .is_none_or(|exists| **exists)
             },
             |_| AuthorityInputs::SourceOf(&[Language::CSharp]),
         )
@@ -583,7 +599,7 @@ impl CSharpAnalyzer {
                         self.inner
                             .try_lookup_declarations_by_persisted_fqn(&key.name, key.normalized)
                     })
-                    .map_or_else(BTreeSet::new, |candidates| (*candidates).clone())
+                    .map_or_else(BTreeSet::new, |candidates| (**candidates).clone())
             },
             |_| AuthorityInputs::SourceOf(&[Language::CSharp]),
         )
@@ -641,7 +657,7 @@ impl CSharpAnalyzer {
             &memo_attribution(self),
             |namespace_by_file_memo| {
                 if let Some(cached) = namespace_by_file_memo.get(file) {
-                    return limited_known_rows(1, std::iter::once((*cached).clone()), limit);
+                    return limited_known_rows(1, std::iter::once((**cached).clone()), limit);
                 }
                 let cache_fill =
                     brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
@@ -649,7 +665,7 @@ impl CSharpAnalyzer {
                 if batch.complete {
                     let namespace = batch.rows.first().cloned().unwrap_or_default();
                     if cache_fill.is_complete() {
-                        namespace_by_file_memo.insert(file.clone(), Arc::new(namespace));
+                        namespace_by_file_memo.insert(file.clone(), namespace);
                     }
                 }
                 batch
@@ -712,6 +728,33 @@ impl CSharpAnalyzer {
                 };
                 self.record_external_inputs(&inputs);
                 let fill = self.external_carry.resolve(inputs, sample.reusable, || {
+                    let cache_fill =
+                        brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
+                    let _guard = self.shared_external_indexes.lock_build();
+                    let key = external::ExternalIndexKey {
+                        dependency: sample.dependency,
+                        artifact: sample.artifact,
+                        producer: external::csharp_pack_producer_version(),
+                    };
+                    if sample.reusable
+                        && let Some(index) = self.shared_external_indexes.get(&key)
+                    {
+                        let after =
+                            brokk_bifrost_core::analyzer::project_reads::without_project_reads(
+                                || {
+                                    input_identity::fresh_sample(
+                                        self,
+                                        &self.csharp_config,
+                                        project.as_ref(),
+                                    )
+                                },
+                            );
+                        if !sample.same_inputs(&after) {
+                            self.record_unattributed_read();
+                            self.refuse_read_reuse();
+                        }
+                        return index;
+                    }
                     let (index, exact) = build(&mut sample);
                     let after =
                         brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
@@ -721,11 +764,29 @@ impl CSharpAnalyzer {
                                 project.as_ref(),
                             )
                         });
-                    if !exact || !sample.same_inputs(&after) {
+                    let reusable = exact && sample.same_inputs(&after);
+                    if !reusable {
                         self.record_unattributed_read();
                         self.refuse_read_reuse();
                     }
-                    Arc::new(index)
+                    if !index
+                        .ensure_retention_charge(self.inner.analyzer_store().retention_budget())
+                    {
+                        self.record_unattributed_read();
+                        self.refuse_read_reuse();
+                    }
+                    let index = Arc::new(index);
+                    let has_execution_dependent =
+                        index.production_diagnostics().iter().any(|diagnostic| {
+                            brokk_bifrost_analysis::analyzer::common::external_index_incompleteness(
+                                diagnostic,
+                            )
+                            .is_execution_dependent()
+                        });
+                    if reusable && cache_fill.is_complete() && !has_execution_dependent {
+                        self.shared_external_indexes.insert(key, Arc::clone(&index));
+                    }
+                    index
                 });
                 for diagnostic in fill.value().production_diagnostics() {
                     self.record_query_incomplete(
@@ -740,7 +801,7 @@ impl CSharpAnalyzer {
         self.record_external_inputs(fill.inputs());
         if self
             .external_index
-            .get()
+            .get_cloned()
             .is_some_and(|entry| Arc::ptr_eq(entry.value(), &fill))
         {
             self.external_carry.settle();
@@ -749,8 +810,8 @@ impl CSharpAnalyzer {
     }
 
     /// The diagnostic ladder peeks without discovering or decoding assemblies.
-    pub(crate) fn retained_external_index(&self) -> Option<&CSharpExternalDeclarationIndex> {
-        let Some(entry) = self.external_index.get() else {
+    pub(crate) fn retained_external_index(&self) -> Option<Arc<CSharpExternalDeclarationIndex>> {
+        let Some(entry) = self.external_index.get_cloned() else {
             // Readiness is operational, not a fact about assembly content.
             // A diagnostic that consumes the unbuilt state has no certificate.
             self.record_unattributed_read();
@@ -758,7 +819,7 @@ impl CSharpAnalyzer {
         };
         let fill = entry.replay();
         self.record_external_inputs(fill.inputs());
-        Some(fill.value().as_ref())
+        Some(Arc::clone(fill.value()))
     }
 
     pub fn external_type_candidates(
@@ -992,13 +1053,13 @@ impl CSharpAnalyzer {
             &memo_attribution(self),
             |using_namespaces_memo| {
                 if let Some(cached) = using_namespaces_memo.get(file) {
-                    return (*cached).clone();
+                    return (**cached).clone();
                 }
                 let cache_fill =
                     brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
                 let namespaces = graph_support::compute_using_namespaces_of(self, token, file);
                 if cache_fill.is_complete() {
-                    using_namespaces_memo.insert(file.clone(), Arc::new(namespaces.clone()));
+                    using_namespaces_memo.insert(file.clone(), namespaces.clone());
                 }
                 namespaces
             },
@@ -1029,7 +1090,7 @@ impl CSharpAnalyzer {
                     &mut continue_query,
                 );
                 if batch.complete && cache_fill.is_complete() {
-                    using_namespaces_memo.insert(file.clone(), Arc::new(batch.rows.clone()));
+                    using_namespaces_memo.insert(file.clone(), batch.rows.clone());
                 }
                 batch
             },
@@ -1041,7 +1102,7 @@ impl CSharpAnalyzer {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<HashMap<String, String>> {
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>> {
         self.memo_caches.using_aliases.read(
             &memo_attribution(self),
             |using_aliases_memo| {
@@ -1050,11 +1111,11 @@ impl CSharpAnalyzer {
                 }
                 let cache_fill =
                     brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
-                let aliases = Arc::new(graph_support::compute_using_aliases_of(self, token, file));
+                let aliases = graph_support::compute_using_aliases_of(self, token, file);
                 if cache_fill.is_complete() {
-                    using_aliases_memo.insert(file.clone(), Arc::clone(&aliases));
+                    return using_aliases_memo.insert(file.clone(), aliases);
                 }
-                aliases
+                cache::charge_global_using(self, using_aliases_memo.budget(), aliases)
             },
             |_| AuthorityInputs::SourceOf(&[Language::CSharp]),
         )
@@ -1094,7 +1155,7 @@ impl CSharpAnalyzer {
                         )
                     },
                     |rows| {
-                        cache.insert(file.clone(), Arc::new(rows.iter().cloned().collect()));
+                        cache.insert(file.clone(), rows.iter().cloned().collect());
                     },
                 )
             },
@@ -1111,22 +1172,28 @@ impl CSharpAnalyzer {
     pub(crate) fn global_using_namespaces(
         &self,
         token: QueryToken<'_>,
-    ) -> std::sync::Arc<HashSet<String>> {
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<String>>> {
         self.memo_caches.global_using_namespaces.read(
             &memo_attribution(self),
             |global_using_namespaces_memo| {
-                brokk_bifrost_analysis::analyzer::common::replayable_query_cache_cell(
+                brokk_bifrost_analysis::analyzer::common::replayable_budgeted_arc_cell(
                     self,
                     global_using_namespaces_memo,
                     || {
                         #[cfg(test)]
                         self.memo_caches.global_using_build_counts[0]
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        Arc::new(self.fenced_global_using_full(|| {
-                            graph_support::compute_global_using_namespaces(self, token)
-                        }))
+                        cache::charge_global_using(
+                            self,
+                            global_using_namespaces_memo.budget(),
+                            self.fenced_global_using_full(|| {
+                                graph_support::compute_global_using_namespaces(self, token)
+                            }),
+                        )
                     },
                 )
+                .value()
+                .clone()
             },
             |_| AuthorityInputs::SourceOf(&[Language::CSharp]),
         )
@@ -1167,10 +1234,10 @@ impl CSharpAnalyzer {
     fn successor_external_index(&self) -> (Arc<CSharpExternalIndexMemo>, CSharpExternalCarry) {
         let filled = self
             .external_index
-            .get()
+            .get_cloned()
             .map(|entry| Arc::clone(entry.value()));
         (
-            Self::empty_external_index(),
+            Self::empty_external_index(self.inner.analyzer_store().retention_budget()),
             self.external_carry.successor(filled.as_ref()),
         )
     }
@@ -1182,8 +1249,18 @@ impl CSharpAnalyzer {
         self.external_carry = external_carry;
     }
 
-    fn empty_external_index() -> Arc<CSharpExternalIndexMemo> {
-        Arc::new(CSharpExternalIndexMemo::new())
+    fn empty_external_index(
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Arc<CSharpExternalIndexMemo> {
+        Arc::new(CSharpExternalIndexMemo::new_budgeted_replayable(
+            budget,
+            "csharp.external_index.view",
+            |_| {
+                brokk_bifrost_core::allocation_size::allocation_size(
+                    std::mem::size_of::<CSharpExternalFill>() + 2 * std::mem::size_of::<usize>(),
+                )
+            },
+        ))
     }
 
     fn global_alias_inputs(aliases: &HashMap<String, String>) -> AuthorityInputs<'static> {
@@ -1239,22 +1316,29 @@ impl CSharpAnalyzer {
     fn global_using_aliases(
         &self,
         token: QueryToken<'_>,
-    ) -> std::sync::Arc<HashMap<String, String>> {
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>>
+    {
         self.memo_caches.global_using_aliases.read(
             &memo_attribution(self),
             |global_using_aliases_memo| {
-                brokk_bifrost_analysis::analyzer::common::replayable_query_cache_cell(
+                brokk_bifrost_analysis::analyzer::common::replayable_budgeted_arc_cell(
                     self,
                     global_using_aliases_memo,
                     || {
                         #[cfg(test)]
                         self.memo_caches.global_using_build_counts[1]
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        Arc::new(self.fenced_global_using_full(|| {
-                            graph_support::compute_global_using_aliases(self, token)
-                        }))
+                        cache::charge_global_using(
+                            self,
+                            global_using_aliases_memo.budget(),
+                            self.fenced_global_using_full(|| {
+                                graph_support::compute_global_using_aliases(self, token)
+                            }),
+                        )
                     },
                 )
+                .value()
+                .clone()
             },
             |answer| Self::global_alias_inputs(answer),
         )
@@ -1293,19 +1377,25 @@ impl CSharpAnalyzer {
     pub(crate) fn global_static_using_type_names(
         &self,
         token: QueryToken<'_>,
-    ) -> std::sync::Arc<Vec<String>> {
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<String>>> {
         self.memo_caches.global_static_using_type_names.read(
             &memo_attribution(self),
             |global_static_using_type_names_memo| {
-                brokk_bifrost_analysis::analyzer::common::replayable_query_cache_cell(
+                brokk_bifrost_analysis::analyzer::common::replayable_budgeted_arc_cell(
                     self,
                     global_static_using_type_names_memo,
                     || {
-                        Arc::new(self.fenced_global_using_full(|| {
-                            graph_support::compute_global_static_using_type_names(self, token)
-                        }))
+                        cache::charge_global_using(
+                            self,
+                            global_static_using_type_names_memo.budget(),
+                            self.fenced_global_using_full(|| {
+                                graph_support::compute_global_static_using_type_names(self, token)
+                            }),
+                        )
                     },
                 )
+                .value()
+                .clone()
             },
             |_| AuthorityInputs::SourceOf(&[Language::CSharp]),
         )
@@ -1342,19 +1432,25 @@ impl CSharpAnalyzer {
     pub(crate) fn global_static_using_types(
         &self,
         token: QueryToken<'_>,
-    ) -> std::sync::Arc<Vec<CodeUnit>> {
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>> {
         self.memo_caches.global_static_using_types.read(
             &memo_attribution(self),
             |global_static_using_types_memo| {
-                brokk_bifrost_analysis::analyzer::common::replayable_query_cache_cell(
+                brokk_bifrost_analysis::analyzer::common::replayable_budgeted_arc_cell(
                     self,
                     global_static_using_types_memo,
                     || {
-                        Arc::new(self.fenced_global_using_full(|| {
-                            graph_support::compute_global_static_using_types(self, token)
-                        }))
+                        cache::charge_global_using(
+                            self,
+                            global_static_using_types_memo.budget(),
+                            self.fenced_global_using_full(|| {
+                                graph_support::compute_global_static_using_types(self, token)
+                            }),
+                        )
                     },
                 )
+                .value()
+                .clone()
             },
             |_| self.membership_authority_inputs(),
         )
@@ -1363,19 +1459,25 @@ impl CSharpAnalyzer {
     pub(crate) fn usage_global_static_using_types(
         &self,
         token: QueryToken<'_>,
-    ) -> std::sync::Arc<Vec<CodeUnit>> {
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>> {
         self.memo_caches.usage_global_static_using_types.read(
             &memo_attribution(self),
             |usage_global_static_using_types_memo| {
-                brokk_bifrost_analysis::analyzer::common::replayable_query_cache_cell(
+                brokk_bifrost_analysis::analyzer::common::replayable_budgeted_arc_cell(
                     self,
                     usage_global_static_using_types_memo,
                     || {
-                        Arc::new(self.fenced_global_using_full(|| {
-                            graph_support::compute_usage_global_static_using_types(self, token)
-                        }))
+                        cache::charge_global_using(
+                            self,
+                            usage_global_static_using_types_memo.budget(),
+                            self.fenced_global_using_full(|| {
+                                graph_support::compute_usage_global_static_using_types(self, token)
+                            }),
+                        )
                     },
                 )
+                .value()
+                .clone()
             },
             |_| self.membership_authority_inputs(),
         )
@@ -1609,7 +1711,10 @@ impl CSharpSource for CSharpAnalyzer {
         CSharpAnalyzer::using_namespaces_of_limited(self, token, file, limit, continue_query)
     }
 
-    fn using_aliases_of(&self, file: &ProjectFile) -> Arc<HashMap<String, String>> {
+    fn using_aliases_of(
+        &self,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>> {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
         CSharpAnalyzer::using_aliases_of(self, token, file)
@@ -1626,7 +1731,9 @@ impl CSharpSource for CSharpAnalyzer {
         CSharpAnalyzer::using_aliases_of_limited(self, token, file, limit, continue_query)
     }
 
-    fn global_static_using_type_names(&self) -> std::sync::Arc<Vec<String>> {
+    fn global_static_using_type_names(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<String>>> {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
         CSharpAnalyzer::global_static_using_type_names(self, token)
@@ -1640,19 +1747,25 @@ impl CSharpSource for CSharpAnalyzer {
         CSharpAnalyzer::global_static_using_type_names_limited(self, limit, continue_query)
     }
 
-    fn global_static_using_types(&self) -> std::sync::Arc<Vec<CodeUnit>> {
+    fn global_static_using_types(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>> {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
         CSharpAnalyzer::global_static_using_types(self, token)
     }
 
-    fn usage_global_static_using_types(&self) -> std::sync::Arc<Vec<CodeUnit>> {
+    fn usage_global_static_using_types(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>> {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
         CSharpAnalyzer::usage_global_static_using_types(self, token)
     }
 
-    fn global_using_namespaces(&self) -> std::sync::Arc<HashSet<String>> {
+    fn global_using_namespaces(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<String>>> {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
         CSharpAnalyzer::global_using_namespaces(self, token)
@@ -1674,26 +1787,32 @@ impl CSharpSource for CSharpAnalyzer {
         self.memo_caches.sorted_global_using_namespaces.read(
             &memo_attribution(self),
             |sorted_global_using_namespaces_memo| {
-                brokk_bifrost_analysis::analyzer::common::replayable_query_cache_cell(
+                brokk_bifrost_analysis::analyzer::common::replayable_budgeted_arc_cell(
                     self,
                     sorted_global_using_namespaces_memo,
                     || {
                         #[cfg(test)]
                         self.memo_caches.global_using_build_counts[2]
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        Arc::new(self.fenced_global_using_full(|| {
-                            let mut namespaces: Vec<_> =
-                                CSharpSource::global_using_namespaces(self)
-                                    .iter()
-                                    .cloned()
-                                    .collect();
-                            namespaces.sort();
-                            namespaces
-                        }))
+                        cache::charge_global_using(
+                            self,
+                            sorted_global_using_namespaces_memo.budget(),
+                            self.fenced_global_using_full(|| {
+                                let mut namespaces: Vec<_> =
+                                    CSharpSource::global_using_namespaces(self)
+                                        .iter()
+                                        .cloned()
+                                        .collect();
+                                namespaces.sort();
+                                namespaces
+                            }),
+                        )
                     },
                 )
-                .as_ref()
-                .clone()
+                .value()
+                .iter()
+                .cloned()
+                .collect()
             },
             |_| AuthorityInputs::SourceOf(&[Language::CSharp]),
         )
@@ -1707,7 +1826,10 @@ impl CSharpSource for CSharpAnalyzer {
         CSharpAnalyzer::global_using_namespaces_limited(self, limit, continue_query)
     }
 
-    fn global_using_aliases(&self) -> std::sync::Arc<HashMap<String, String>> {
+    fn global_using_aliases(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>>
+    {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
         CSharpAnalyzer::global_using_aliases(self, token)
@@ -1766,6 +1888,14 @@ use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
 impl CodeUnitIndex for CSharpAnalyzer {
     delegate_inner_methods! {
+        fn shared_usage_parse(
+            &self, file: &ProjectFile, source: std::borrow::Cow<'_, str>, spec_id: &'static str,
+            spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+            cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        ) -> Result<std::sync::Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>, brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure>;
+    }
+
+    delegate_inner_methods! {
         /// Forwarded so the request-scoped memo on the inner analyzer answers
         /// (#2679); the trait default would rebuild uncached per call.
         fn class_range_index(
@@ -1804,6 +1934,8 @@ impl CodeUnitIndex for CSharpAnalyzer {
 
     delegate_inner_methods! {
         fn analyzed_files(&self) -> Vec<ProjectFile>;
+        fn analyzed_files_for_language(&self, language: Language) -> Vec<ProjectFile>;
+        fn analyzed_files_for_languages(&self, languages: &[Language]) -> Vec<ProjectFile>;
     }
 
     delegate_inner_methods! {
@@ -1859,6 +1991,7 @@ impl CodeUnitIndex for CSharpAnalyzer {
 
     delegate_inner_methods! {
         fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
+        fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool;
     }
 
     fn definitions(&self, fq_name: &str) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
@@ -1950,6 +2083,17 @@ impl CodeUnitIndex for CSharpAnalyzer {
 }
 
 impl IAnalyzer for CSharpAnalyzer {
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &brokk_bifrost_analysis::CancellationToken,
+        wait: &brokk_bifrost_analysis::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        self.inner.ensure_resolution_for_tool(build, wait)
+    }
+
     fn catch_facts(
         &self,
         workspace: &dyn IAnalyzer,
@@ -1958,11 +2102,12 @@ impl IAnalyzer for CSharpAnalyzer {
         catch: Range,
         regions: &brokk_bifrost_core::analyzer::structural::conditional_regions::ConditionalRegions,
     ) -> Option<CSharpCatchFacts> {
-        let scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_overlay(
-                self,
-                workspace.semantic_model_overlay_read().published(),
-            );
+        let scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+            self,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+                workspace,
+            ),
+        );
         Some(csharp_catch_facts(
             self,
             scope.token(),
@@ -1998,10 +2143,9 @@ impl IAnalyzer for CSharpAnalyzer {
         language: Language,
         snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
         input_identity: &[u8; 32],
-        connection: &rusqlite::Connection,
+        connection: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
     ) -> brokk_bifrost_analysis::analyzer::store::resolution_operation::ConfigurationCertificate
     {
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
         use brokk_bifrost_analysis::analyzer::store::resolution_operation::ConfigurationCertificate;
         use brokk_bifrost_analysis::analyzer::store::workspace_inputs::NativeConfigurationOverlayAuthority;
         assert_eq!(language, Language::CSharp);
@@ -2016,23 +2160,20 @@ impl IAnalyzer for CSharpAnalyzer {
             self.refuse_read_reuse();
             return ConfigurationCertificate::Uncertified;
         }
-        let snapshots =
-            brokk_bifrost_core::hash::HashMap::from_iter([("csharp".to_owned(), snapshot.clone())]);
+        let snapshots = [("csharp", snapshot.as_pinned_ref())];
         // Certification records the configuration fact and the overlay
         // membership only. The raw readers record their own dependencies: a
         // path's selected version for membership, and the compilation's
         // `CSharpCompilationGlobalUsings` fact for the global-using inventory,
         // so an edit that adds no global using keeps a receipt (#13276).
-        let overlay = self.record_configuration_read(
-            AnalyzerStore::native_configuration_overlay_mismatch_on_connection(
-                connection,
+        let overlay =
+            self.record_configuration_read(connection.native_configuration_overlay_mismatch(
                 self.inner.project(),
                 &snapshots,
                 "csharp",
                 language,
                 &brokk_bifrost_analysis::CancellationToken::new(),
-            ),
-        );
+            ));
         if overlay != Some(NativeConfigurationOverlayAuthority::Current)
             || identity.as_bytes() != input_identity
         {
@@ -2087,10 +2228,11 @@ impl IAnalyzer for CSharpAnalyzer {
         self.memo_caches
             .statement_facts
             .read(&memo_attribution(self), |memo, capture| -> Result<_, ()> {
-                if let Some(rows) = memo.get(&key) {
-                    return Ok(rows);
+                let lookup = brokk_bifrost_analysis::analyzer::common::BudgetedKey::lookup(key.clone());
+                if let Some(rows) = memo.get(&lookup).or_else(|| memo.revive(&lookup)) {
+                    return Ok(Arc::clone(rows.arc()));
                 }
-                let rows = Arc::new(capture.try_build_weighted(|| {
+                let rows = capture.try_build_weighted(|| {
                     self.record_read(
                         brokk_bifrost_analysis::analyzer::read_ledger::ReadKey::file(
                             Language::CSharp,
@@ -2106,11 +2248,15 @@ impl IAnalyzer for CSharpAnalyzer {
                         source,
                         &scan.conditional_regions(source),
                     ));
-                    let bytes = rows.estimated_retained_bytes();
-                    Ok((rows, bytes))
-                })?);
-                memo.insert(key, Arc::clone(&rows));
-                Ok(rows)
+                    rows.charge_to_budget(&self.memo_caches.budget);
+                    Ok((rows, 0))
+                })?;
+                let bytes = key.1.allocated_heap_bytes()
+                    + std::mem::size_of_val(&key);
+                Ok(brokk_bifrost_analysis::analyzer::common::charge_and_insert_replaying_self_charged_entry(
+                    &self.memo_caches.budget, memo,
+                    brokk_bifrost_analysis::analyzer::common::BudgetedKey::new(key, bytes), rows,
+                ))
             })
             .ok()
             .map(|rows| Arc::clone(&rows))
@@ -2144,7 +2290,7 @@ impl IAnalyzer for CSharpAnalyzer {
     }
 
     fn query_indexes_warm(&self) -> bool {
-        self.external_index.get().is_some()
+        self.external_index.is_resident()
     }
 
     fn semantic_diagnostics(
@@ -2168,7 +2314,7 @@ impl IAnalyzer for CSharpAnalyzer {
         self.inner.begin_query(context);
         if let Some(snapshot) = self.inner.selected_workspace_snapshots().get("csharp")
             && let Err(error) =
-                CSharpAdapter::validate_decisions(&self.inner.store_context.store, snapshot)
+                CSharpAdapter::validate_decisions(&*self.inner.store_context.store, snapshot)
         {
             context.record_store_error(error);
         }
@@ -2268,7 +2414,10 @@ impl IAnalyzer for CSharpAnalyzer {
             (
                 Self::assemble(
                     inner,
-                    Arc::new(CSharpMemoCaches::new(self.memo_caches.budget_bytes())),
+                    Arc::new(CSharpMemoCaches::new(
+                        self.inner.analyzer_store().retention_budget(),
+                        self.memo_caches.budget_bytes(),
+                    )),
                     self.csharp_config.clone(),
                     external_index,
                     external_carry,
@@ -2287,10 +2436,6 @@ impl IAnalyzer for CSharpAnalyzer {
         file: &ProjectFile,
     ) -> Option<Vec<brokk_bifrost_core::analyzer::model::ParseError>> {
         self.inner.parse_errors(file)
-    }
-
-    delegate_inner_methods! {
-        fn extract_call_receiver(&self, reference: &str) -> Option<String>;
     }
 
     delegate_inner_methods! {
@@ -2316,7 +2461,7 @@ impl IAnalyzer for CSharpAnalyzer {
     }
 
     fn contains_tests(&self, file: &ProjectFile) -> bool {
-        self.inner.contains_tests(file) || self.hierarchy_test_files().contains(file)
+        self.inner.contains_tests(file) || self.hierarchy_test_files().value().contains(file)
     }
 
     fn in_test_region(
@@ -2421,6 +2566,10 @@ impl brokk_bifrost_analysis::analyzer::usages::member_family::MemberFamilyProvid
 
 #[cfg(any(test, feature = "test-support"))]
 impl brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks for CSharpAnalyzer {
+    delegate_inner_test_hook_methods! {
+        fn mark_workspace_inventory_unaccounted_for_test(&self);
+    }
+
     delegate_inner_test_hook_methods! {
         fn reset_definition_candidates_query_count_for_test(&self);
     }
@@ -2575,6 +2724,118 @@ impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
 }
 
 impl LanguageSupport for CSharpSupport {
+    fn focus_resolves_lexically(&self, focus: tree_sitter::Node<'_>) -> bool {
+        !brokk_bifrost_csharp::structural::is_csharp_initializer_label(focus)
+            && !brokk_bifrost_csharp::structural::csharp_is_member_position(focus)
+    }
+
+    fn positional_width(
+        &self,
+        argument: &brokk_bifrost_analysis::analyzer::semantic::SemanticCallArgument,
+        later_positional: bool,
+    ) -> brokk_bifrost_analysis::analyzer::languages::PositionalWidth {
+        use brokk_bifrost_analysis::analyzer::languages::{
+            PositionalWidth, default_positional_width,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::CallArgumentExpansion;
+        // C# permits a positional argument after a named one only when the
+        // named argument occupies its own slot. Trailing by-ref arguments
+        // remain unclassified, so they may be either named or positional.
+        match argument.expansion {
+            CallArgumentExpansion::Unclassified => {
+                if later_positional {
+                    PositionalWidth::One
+                } else {
+                    PositionalWidth::Unknown
+                }
+            }
+            _ => default_positional_width(argument, later_positional),
+        }
+    }
+
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &["initializer_expression"]
+    }
+
+    fn identity_keeps_child_wrapper(&self, node: tree_sitter::Node<'_>) -> Option<bool> {
+        fn operand(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+            match node.kind() {
+                "member_access_expression" | "element_access_expression" => {
+                    node.child_by_field_name("expression")
+                }
+                "invocation_expression" => node.child_by_field_name("function"),
+                "postfix_unary_expression"
+                    if node
+                        .child(node.child_count() - 1)
+                        .is_some_and(|c| c.kind() == "!") =>
+                {
+                    first_named_child_matching(node, |child| !child.is_extra())
+                }
+                _ => None,
+            }
+        }
+        let Some(mut spine) =
+            wrapper_content(operand(node), self.identity_transparent_wrapper_kinds())?
+        else {
+            return Some(false);
+        };
+        for _ in
+            0..brokk_bifrost_analysis::analyzer::structural::identity::MAX_COMPARISON_TREE_NODES
+        {
+            if spine.kind() == "conditional_access_expression" {
+                return Some(true);
+            }
+            let Some(next) = operand(spine) else {
+                return Some(false);
+            };
+            spine = next;
+        }
+        None
+    }
+
+    fn identity_literal_text_kinds(&self) -> &'static [&'static str] {
+        &["raw_string_literal", "interpolation_format_clause"]
+    }
+
+    fn csharp_selected_usage_graph_configurations(
+        &self,
+        analyzer: &dyn IAnalyzer,
+    ) -> Option<brokk_bifrost_analysis::analyzer::languages::CSharpUsageGraphSelection> {
+        Some(resolve_analyzer::<CSharpAnalyzer>(analyzer)?.selected_usage_graph_configurations())
+    }
+
+    fn is_main_entry_point(
+        &self,
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+        candidate: &brokk_bifrost_core::analyzer::model::CodeUnit,
+    ) -> bool {
+        crate::analyzer::usages::csharp_graph::csharp_main_entry_point(analyzer, candidate)
+    }
+
+    fn is_implicit_entry_point_at_declaration(
+        &self,
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+        candidate: &brokk_bifrost_core::analyzer::model::CodeUnit,
+        declaration: tree_sitter::Node<'_>,
+        source: &str,
+    ) -> bool {
+        crate::analyzer::usages::csharp_graph::csharp_implicit_entry_point_at_declaration(
+            analyzer,
+            candidate,
+            declaration,
+            source,
+        )
+    }
+
+    fn declaration_has_modifier(
+        &self,
+        source: &str,
+        declaration: tree_sitter::Node<'_>,
+        modifier: &str,
+    ) -> bool {
+        brokk_bifrost_csharp::syntax::csharp_has_modifier(source, declaration, modifier)
+    }
+
     fn prepare_call_result_use(
         &self,
         root: tree_sitter::Node<'_>,
@@ -3303,7 +3564,10 @@ impl StructuralReceiverResolver for CSharpSupport {
 struct CSharpDeadCodeMemo {
     file_count: Option<usize>,
     overloaded_fqns: HashMap<String, bool>,
-    unsafe_using_member_forms_present: Option<bool>,
+    /// The failure is memoized with the answer: every candidate after the
+    /// first still reports it to the active request.
+    unsafe_using_member_forms_present:
+        Option<Result<bool, brokk_bifrost_analysis::analyzer::QueryReadIncomplete>>,
 }
 
 struct CSharpDeadCodeBulk;
@@ -3351,8 +3615,19 @@ impl DeadCodeBulkProof for CSharpDeadCodeBulk {
             false
         };
         let has_unsafe_using_member_forms = candidate.is_function()
-            && *unsafe_using_member_forms_present
-                .get_or_insert_with(|| csharp_unsafe_using_member_forms_present(analyzer));
+            && match unsafe_using_member_forms_present
+                .get_or_insert_with(|| csharp_unsafe_using_member_forms_present(analyzer))
+            {
+                Ok(present) => *present,
+                // The proof could not cover every C# file. Record it on the
+                // active request for every candidate, memo hits included, and
+                // route to the precise scan, which does not trust the bulk
+                // edges.
+                Err(reason) => {
+                    analyzer.record_query_incomplete(reason.clone());
+                    true
+                }
+            };
 
         candidate.is_function() && (overloaded || has_unsafe_using_member_forms)
     }
@@ -3385,6 +3660,14 @@ impl DeadCodeBulkProof for CSharpDeadCodeBulk {
 }
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for CSharpAnalyzer {
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider,
+    > {
+        Some(&self.inner)
+    }
+
     fn analyzer(&self) -> &dyn IAnalyzer {
         self
     }
@@ -3515,7 +3798,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for CSharpSup
 
     fn selected_conditional_type_seed(
         &self,
-        _selection: &brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>,
+        _selection: &dyn brokk_bifrost_analysis::analyzer::inventory::SelectedMountInventory,
         slot: brokk_bifrost_analysis::analyzer::resolution::SemanticId,
         context: &brokk_bifrost_analysis::analyzer::resolution::ConditionalTypeSeedContext<'_>,
         cancellation: &brokk_bifrost_analysis::CancellationToken,
@@ -3568,9 +3851,9 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for CSharpSup
     #[cfg(any(test, feature = "test-support"))]
     fn demand_installer(
         &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::store::resolution_operation::NativeDemandInstaller>
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::language_support::NativeDemandInstaller>
     {
-        Some(brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::CSHARP_DEMAND_INSTALLER)
+        brokk_bifrost_analysis::analyzer::store::store_backend().csharp_demand_installer()
     }
 
     fn precedence_rules(
@@ -3638,7 +3921,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for CSharpSup
         files: &std::collections::BTreeSet<ProjectFile>,
         inputs: &mut std::collections::BTreeSet<ProjectFile>,
     ) -> std::io::Result<()> {
-        compilation::capture_ancestor_configuration_paths(project, files, inputs);
+        compilation::capture_ancestor_configuration_paths(project, files, inputs)?;
         Ok(())
     }
 
@@ -3665,119 +3948,6 @@ mod dead_code_cache_tests {
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_core::analyzer::usages::inverted_edges::UsageEdges;
-    use brokk_bifrost_test_macros::hardwon;
-
-    #[test]
-    fn overlay_unseen_branch_census_distinguishes_empty_scan_from_evicted_receipt() {
-        let source = "class Only {}";
-        let fixture = InlineTestProject::with_language(Language::CSharp)
-            .file("Only.cs", source)
-            .build();
-        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
-        let overlay = std::sync::Arc::new(
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn()),
-        );
-        assert!(overlay.set(fixture.file("Only.cs").abs_path(), source.to_owned()));
-        let mut request = analyzer.clone_with_project(
-            std::sync::Arc::new(overlay.snapshot()) as std::sync::Arc<dyn Project>
-        );
-        assert_eq!(
-            request.inner.csharp_overlay_unseen_branch_census_for_test(),
-            Some((true, 0))
-        );
-        request.inner.set_overlay_variant_cache_capacity_for_test(0);
-        assert_eq!(
-            request.inner.csharp_overlay_unseen_branch_census_for_test(),
-            Some((false, 0))
-        );
-    }
-
-    #[test]
-    #[hardwon(
-        "#8826: selected-content publication dropped the C# undecided-chain scan, so its reason was lost"
-    )]
-    fn selected_content_publication_preserves_undecided_chains() {
-        let fixture = InlineTestProject::with_language(Language::CSharp)
-            .file("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />")
-            .file(
-                "App/Only.cs",
-                "#if UNKNOWN\nclass Hidden {}\n#else\nclass Visible {}\n#endif\n",
-            )
-            .build();
-        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
-        let snapshot = analyzer.inner.selected_workspace_snapshots()["csharp"].clone();
-        let initial = analyzer
-            .inner
-            .store_context
-            .store
-            .unseen_branch_files(&snapshot)
-            .unwrap();
-        assert_eq!(initial.len(), 1, "fixture must publish one undecided chain");
-        assert_eq!(initial[0].rel_path, "App/Only.cs");
-        let oid = fixture
-            .project()
-            .read_source_snapshot(&ProjectFile::new(fixture.project().root(), "App/Only.cs"))
-            .unwrap()
-            .oid();
-        let deleted = analyzer
-            .inner
-            .store_context
-            .store
-            .execute_selection_publication(move |conn| {
-                let removed = conn.execute(
-                    "DELETE FROM csharp_undecided_chains WHERE blob_id IN (SELECT id FROM blobs WHERE blob_oid=?1 AND lang='csharp' AND parse_variant<>x'')",
-                    [oid.to_string()],
-                )?;
-                conn.execute(
-                    "UPDATE blob_meta SET is_complete=0 WHERE blob_id IN (SELECT id FROM blobs WHERE blob_oid=?1 AND lang='csharp' AND parse_variant<>x'')",
-                    [oid.to_string()],
-                )?;
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(removed)
-            })
-            .unwrap();
-        assert_eq!(deleted, 1);
-        assert!(
-            analyzer
-                .inner
-                .store_context
-                .store
-                .unseen_branch_files(&snapshot)
-                .unwrap()
-                .is_empty()
-        );
-        let overlay = std::sync::Arc::new(
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn()),
-        );
-        assert!(overlay.set(
-            fixture.file("App/Only.cs").abs_path(),
-            "#if UNKNOWN\nclass Hidden {}\n#else\nclass Visible {}\n#endif\n".to_owned()
-        ));
-        let request = analyzer.clone_with_project(
-            std::sync::Arc::new(overlay.snapshot()) as std::sync::Arc<dyn Project>
-        );
-        let snapshots = request.inner.selected_workspace_snapshots();
-        let outcome = request
-            .inner
-            .selected_resolution_overlay_inputs(
-                &snapshots,
-                &brokk_bifrost_core::CancellationToken::new(),
-            )
-            .unwrap();
-        assert!(
-            matches!(outcome, brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome::Ready { ref content_mounts, .. } if !content_mounts.is_empty()),
-            "{outcome:?}"
-        );
-        let published = analyzer
-            .inner
-            .store_context
-            .store
-            .unseen_branch_files(&snapshot)
-            .unwrap();
-        assert_eq!(
-            published, initial,
-            "selected-content publication must retain the undecided reason"
-        );
-    }
 
     #[test]
     fn reconstructed_mask_disagreement_makes_syntax_unreadable() {
@@ -3786,19 +3956,18 @@ mod dead_code_cache_tests {
             .build();
         let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
         let snapshot = analyzer.inner.selected_workspace_snapshots()["csharp"].clone();
-        let changed = analyzer
-            .inner
-            .store_context
-            .store
-            .execute_selection_publication(move |conn| {
-                conn.execute(
-                    "UPDATE csharp_file_version_decisions SET decision_digest = zeroblob(32)
+        let changed = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.store_context.store.as_ref(),
+        )
+        .execute_selection_publication(move |conn| {
+            conn.execute(
+                "UPDATE workspace_file_versions SET decision_digest = zeroblob(32), assignment_digest = zeroblob(32)
                      WHERE file_version_id IN (SELECT file_version_id FROM workspace_file_versions
                      WHERE workspace_id = ?1 AND lang = 'csharp' AND rel_path = 'Only.cs')",
-                    [snapshot.workspace_id.as_str()],
-                )
-            })
-            .unwrap();
+                [snapshot.workspace_id.as_str()],
+            )
+        })
+        .unwrap();
         assert_eq!(changed, 1);
         let file = ProjectFile::new(fixture.project().root(), "Only.cs");
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
@@ -3830,19 +3999,18 @@ mod dead_code_cache_tests {
             "count must be cold"
         );
         let workspace = snapshot.workspace_id.clone();
-        let deleted = analyzer
-            .inner
-            .store_context
-            .store
-            .execute_selection_publication(move |conn| {
-                conn.execute(
-                    "DELETE FROM csharp_file_version_decisions WHERE file_version_id IN
+        let deleted = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.store_context.store.as_ref(),
+        )
+        .execute_selection_publication(move |conn| {
+            conn.execute(
+                "UPDATE workspace_file_versions SET decision_digest = NULL, assignment_digest = NULL WHERE file_version_id IN
                 (SELECT file_version_id FROM workspace_file_versions WHERE workspace_id = ?1
                  AND lang = 'csharp' AND rel_path = 'Only.cs')",
-                    [workspace.as_str()],
-                )
-            })
-            .unwrap();
+                [workspace.as_str()],
+            )
+        })
+        .unwrap();
         assert_eq!(deleted, 1);
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         let _answer = analyzer.search_definitions("Only", true);
@@ -3881,19 +4049,18 @@ mod dead_code_cache_tests {
         );
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         let snapshot = analyzer.inner.selected_workspace_snapshots()["csharp"].clone();
-        let deleted = analyzer
-            .inner
-            .store_context
-            .store
-            .execute_selection_publication(move |conn| {
-                conn.execute(
-                    "DELETE FROM csharp_file_version_decisions WHERE file_version_id IN
+        let deleted = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.store_context.store.as_ref(),
+        )
+        .execute_selection_publication(move |conn| {
+            conn.execute(
+                "UPDATE workspace_file_versions SET decision_digest = NULL, assignment_digest = NULL WHERE file_version_id IN
                 (SELECT file_version_id FROM workspace_file_versions WHERE workspace_id = ?1
                  AND lang = 'csharp' AND rel_path = 'Only.cs')",
-                    [snapshot.workspace_id.as_str()],
-                )
-            })
-            .unwrap();
+                [snapshot.workspace_id.as_str()],
+            )
+        })
+        .unwrap();
         assert_eq!(deleted, 1);
         assert_eq!(analyzer.selected_parse_variant(unit.source()), None);
         let answer = analyzer.inner.direct_children_limited(&unit, 10);
@@ -3927,19 +4094,18 @@ mod dead_code_cache_tests {
             assert!(scope.read_completion().is_ok());
         }
         let snapshot = analyzer.inner.selected_workspace_snapshots()["csharp"].clone();
-        let deleted = analyzer
-            .inner
-            .store_context
-            .store
-            .execute_selection_publication(move |conn| {
-                conn.execute(
-                    "DELETE FROM workspace_file_versions WHERE workspace_id = ?1
+        let deleted = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.store_context.store.as_ref(),
+        )
+        .execute_selection_publication(move |conn| {
+            conn.execute(
+                "DELETE FROM workspace_file_versions WHERE workspace_id = ?1
                 AND lang = 'csharp' AND input_kind = 'source' AND rel_path = 'Only.cs'
                 AND valid_until IS NULL",
-                    [snapshot.workspace_id.as_str()],
-                )
-            })
-            .unwrap();
+                [snapshot.workspace_id.as_str()],
+            )
+        })
+        .unwrap();
         assert_eq!(deleted, 1);
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         let files = analyzer.inner.analyzed_live_files();
@@ -4013,7 +4179,7 @@ mod dead_code_cache_tests {
     }
 
     #[test]
-    fn update_all_update_and_overlay_clone_start_with_empty_dead_code_caches() {
+    fn update_all_update_and_project_clone_start_with_empty_dead_code_caches() {
         let fixture = InlineTestProject::with_language(Language::CSharp)
             .file("A.cs", "class A {}")
             .build();
@@ -4046,92 +4212,6 @@ mod package_inventory_gate_tests {
     use crate::analyzer::csharp::*;
 
     use crate::inline_project::InlineTestProject;
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-
-    #[test]
-    fn incomplete_package_inventory_cannot_suppress_an_exact_csharp_fqn() {
-        let fixture = InlineTestProject::with_language(Language::CSharp)
-            .file(
-                "Shared/Widget.cs",
-                "namespace Shared { public class Widget { } }",
-            )
-            .file(
-                "Consumer.cs",
-                "using Shared; public class Consumer { private Widget value; }",
-            )
-            .file(
-                "Other/Marker.cs",
-                "namespace Other { public class Marker { } }",
-            )
-            .build();
-        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
-
-        assert!(analyzer.inner.workspace_package_inventory_complete());
-        assert_eq!(
-            analyzer.inner.try_persisted_package_may_exist("Shared"),
-            Some(true),
-            "a persisted package witness remains immediately authoritative"
-        );
-
-        analyzer
-            .inner
-            .delete_workspace_package_membership_for_test("Shared");
-        assert_eq!(
-            analyzer.inner.try_persisted_package_may_exist("Shared"),
-            Some(false),
-            "a complete package inventory may publish an exact negative"
-        );
-
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        let marker = fixture.file("Other/Marker.cs");
-        assert!(overlay.set(
-            marker.abs_path(),
-            "namespace Other { public class EditedMarker { } }".to_string(),
-        ));
-        let overlay_project: Arc<dyn Project> = Arc::new(overlay.snapshot());
-        let request = analyzer.clone_with_project(overlay_project);
-        assert!(!request.inner.workspace_package_inventory_complete());
-        assert_eq!(
-            request.inner.try_persisted_package_may_exist("Shared"),
-            Some(true),
-            "an absent partial package projection must conservatively preserve the exact probe"
-        );
-
-        request.reset_visible_type_store_build_counts_for_test();
-        let consumer = fixture.file("Consumer.cs");
-        let resolve = || {
-            let scope = AnalyzerQueryScope::new(&request);
-            graph_support::visible_type_candidates(&request, scope.token(), &consumer, "Widget")
-        };
-        let candidates = resolve();
-        assert_eq!(
-            candidates.iter().map(CodeUnit::fq_name).collect::<Vec<_>>(),
-            vec!["Shared.Widget"],
-            "C# must perform the exact structured FQN probe when package absence is uncertain"
-        );
-        assert_eq!(
-            resolve(),
-            candidates,
-            "a warm repeat must preserve the exact C# answer"
-        );
-        assert_eq!(
-            request.visible_type_store_build_counts_for_test(),
-            (1, 1),
-            "the conservative package answer and exact FQN result must each cache after one computation"
-        );
-
-        assert!(overlay.set(
-            marker.abs_path(),
-            "namespace Shared { public class DirtyMarker { } }".to_string(),
-        ));
-        let dirty_project: Arc<dyn Project> = Arc::new(overlay.snapshot());
-        let dirty = analyzer.clone_with_project(dirty_project);
-        assert_eq!(
-            dirty.inner.try_persisted_package_may_exist("Shared"),
-            Some(true),
-            "a dirty structured declaration is positive evidence even when persistence misses"
-        );
-    }
 
     #[test]
     fn csharp_using_namespace_reads_follow_file_and_global_directives() {
@@ -4219,7 +4299,6 @@ mod native_producer_tests {
             return;
         }
         use crate::inline_project::InlineTestProject;
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
             TreeSitterAnalyzer, store_context_from_store,
         };
@@ -4232,10 +4311,13 @@ mod native_producer_tests {
         let expected = project.analyzable_files(Language::CSharp).unwrap().len();
         assert_eq!(expected, 2);
         let directory = tempfile::tempdir().unwrap();
-        let store = AnalyzerStore::open_persistent(&directory.path().join("cold.db")).unwrap();
-        let context = store_context_from_store(project.as_ref(), store, false);
+        let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
+            &directory.path().join("cold.db"),
+        )
+        .unwrap();
+        let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
         let store = context.store.clone();
-        let _analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+        let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
             project,
             super::adapter::CSharpAdapter,
             Default::default(),
@@ -4243,7 +4325,38 @@ mod native_producer_tests {
             None,
         )
         .unwrap();
-        let sql = store.read_conn().unwrap();
+        {
+            let sql =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .read_conn()
+                    .unwrap();
+            let cold: usize = sql
+                .query_row(
+                    "SELECT count(*) FROM resolution_fragment_interiors",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(cold, 0, "cold C# indexing defers resolution");
+        }
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+        let outcome =
+            brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer::ensure_resolution_for_tool(
+                &analyzer,
+                &cancellation,
+                &cancellation,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+        let sql = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .read_conn()
+            .unwrap();
         let indexed: usize = sql
             .query_row(
                 "SELECT count(*) FROM blobs WHERE lang='csharp'",
@@ -4428,8 +4541,150 @@ mod global_using_enumeration_tests {
     use super::*;
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::{QueryReadIncomplete, ReadKey, capture_query_reads};
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#9019: an incomplete class index was rebuilt for every package")]
+    fn incomplete_package_class_index_replays_across_packages() {
+        let fixture = InlineTestProject::with_language(Language::CSharp)
+            .file("A.cs", "namespace A { public class One {} }")
+            .file("B.cs", "namespace B { public class Two {} }")
+            .file(
+                "Conditional.cs",
+                "#if UNKNOWN\nclass Hidden {}\n#else\nclass Visible {}\n#endif\n",
+            )
+            .build();
+        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
+        let cold = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let expected = analyzer.inner.class_declarations_in_package("B");
+        let reasons = cold.captured_read_incompleteness();
+        assert!(format!("{reasons:?}").contains("csharp_conditional_branch_unseen"));
+        assert!(expected.iter().any(|unit| unit.identifier() == "Two"));
+        drop(cold);
+        let request = AnalyzerQueryScope::new(&analyzer);
+        let baseline = analyzer.inner.package_declaration_scan_count_for_test();
+        let a = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let first = analyzer.inner.class_declarations_in_package("A");
+        assert!(first.iter().any(|unit| unit.identifier() == "One"));
+        drop(a);
+        let b = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let (actual, reads) = capture_query_reads(&analyzer, || {
+            analyzer.inner.class_declarations_in_package("B")
+        });
+        assert_eq!(actual, expected);
+        assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::Scope { languages, .. } if languages.contains(&Language::CSharp))));
+        assert_eq!(b.captured_read_incompleteness(), reasons);
+        for i in 0..32 {
+            analyzer
+                .inner
+                .class_declarations_in_package(&format!("Missing{i}"));
+        }
+        assert_eq!(
+            analyzer.inner.package_declaration_scan_count_for_test() - baseline,
+            1
+        );
+        drop(b);
+        drop(request);
+    }
+
+    #[test]
+    fn overlapping_incomplete_package_requests_share_fill_until_all_close() {
+        let fixture = InlineTestProject::with_language(Language::CSharp)
+            .file("A.cs", "namespace A { public class One {} }")
+            .file(
+                "Conditional.cs",
+                "#if UNKNOWN\nclass Hidden {}\n#else\nclass Visible {}\n#endif\n",
+            )
+            .build();
+        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
+        let cold = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let expected = analyzer.inner.class_declarations_in_package("A");
+        let expected_reasons = cold.captured_read_incompleteness();
+        assert!(format!("{expected_reasons:?}").contains("csharp_conditional_branch_unseen"));
+        drop(cold);
+        let barrier = std::sync::Barrier::new(2);
+        let baseline = analyzer.inner.package_declaration_scan_count_for_test();
+        // Every worker reaches both barriers even if its own work panics: the
+        // panic is caught, the peer is released, and the panic is resumed after
+        // the second barrier so the join reports it instead of hanging. Nothing
+        // is asserted until both workers have joined.
+        let observed = std::thread::scope(|threads| {
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    threads.spawn(|| {
+                        let request =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                AnalyzerQueryScope::capturing_read_incompleteness(&analyzer)
+                            }));
+                        barrier.wait();
+                        let observed =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let request = request
+                                    .as_ref()
+                                    .unwrap_or_else(|_| panic!("query scope creation panicked"));
+                                (
+                                    analyzer.inner.class_declarations_in_package("A"),
+                                    request.captured_read_incompleteness(),
+                                )
+                            }));
+                        barrier.wait();
+                        match (request, observed) {
+                            (Ok(_request), Ok(observed)) => observed,
+                            (Err(panic), _) | (_, Err(panic)) => std::panic::resume_unwind(panic),
+                        }
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("worker panicked"))
+                .collect::<Vec<_>>()
+        });
+        for (units, reasons) in observed {
+            assert_eq!(units, expected);
+            assert_eq!(reasons, expected_reasons);
+        }
+        assert_eq!(
+            analyzer.inner.package_declaration_scan_count_for_test() - baseline,
+            1
+        );
+        let next = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        assert_eq!(analyzer.inner.class_declarations_in_package("A"), expected);
+        assert_eq!(next.captured_read_incompleteness(), expected_reasons);
+        assert_eq!(
+            analyzer.inner.package_declaration_scan_count_for_test() - baseline,
+            2
+        );
+    }
+
+    #[test]
+    fn edited_package_is_read_from_new_analyzer() {
+        let fixture = InlineTestProject::with_language(Language::CSharp)
+            .file("A.cs", "namespace A { public class One {} }")
+            .build();
+        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
+        let first = AnalyzerQueryScope::new(&analyzer);
+        assert!(
+            analyzer
+                .inner
+                .class_declarations_in_package("A")
+                .iter()
+                .any(|unit| unit.identifier() == "One")
+        );
+        std::fs::write(
+            fixture.root().join("A.cs"),
+            "namespace A { public class Two {} }",
+        )
+        .unwrap();
+        let updated = analyzer.update(&std::collections::BTreeSet::from([fixture.file("A.cs")]));
+        let next = AnalyzerQueryScope::new(&updated);
+        let units = updated.inner.class_declarations_in_package("A");
+        assert!(units.iter().any(|unit| unit.identifier() == "Two"));
+        assert!(!units.iter().any(|unit| unit.identifier() == "One"));
+        assert_eq!(updated.inner.package_declaration_scan_count_for_test(), 1);
+        drop(next);
+        drop(first);
+    }
 
     #[test]
     #[hardwon(
@@ -4538,6 +4793,52 @@ mod global_using_enumeration_tests {
     }
 
     #[test]
+    #[hardwon(
+        "#19358: transient C# publication rehashed a captured blob after a lossy source collision"
+    )]
+    fn transient_reparse_keeps_captured_oid_when_lossy_text_collides() {
+        use brokk_bifrost_core::gitblob::BlobKey;
+        let raw = b"// \xff\n#if UNKNOWN\nclass Hidden {}\n#endif\nclass Visible {}\n";
+        let source = String::from_utf8_lossy(raw).into_owned();
+        let fixture = InlineTestProject::with_language(Language::CSharp)
+            .file("Collision.cs", &source)
+            .build();
+        let file = fixture.file("Collision.cs");
+        let captured = fixture.project().read_source_snapshot(&file).unwrap().oid();
+        std::fs::write(file.abs_path(), raw).unwrap();
+        let selected = fixture.project().read_source_snapshot(&file).unwrap().oid();
+        assert_ne!(captured, selected);
+        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
+        assert_eq!(
+            analyzer.inner.content_oid_of(&file, &source),
+            Some(selected)
+        );
+        let variant = analyzer.selected_parse_variant(&file).unwrap();
+        let state = analyzer
+            .inner
+            .parse_and_store_transient_for_test(&file, captured, source.clone())
+            .expect("transient reparse ran");
+        assert_eq!(state.source, source);
+        let key = BlobKey {
+            oid: captured,
+            lang: "csharp".to_owned(),
+            variant,
+        };
+        let generations = [(
+            "csharp".to_owned(),
+            analyzer.inner.language_generation("csharp").unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        let present = analyzer
+            .inner
+            .analyzer_store()
+            .parsed_blob_keys_at_generations(std::slice::from_ref(&key), &generations)
+            .unwrap();
+        assert!(present.contains(&key), "captured blob must be published");
+    }
+
+    #[test]
     fn certified_file_and_scope_reasons_ignore_transient_parse_history() {
         let source = "#if UNKNOWN\nclass Hidden {}\n#else\nclass Visible {}\n#endif\n";
         let fixture = InlineTestProject::with_language(Language::CSharp)
@@ -4597,6 +4898,30 @@ mod global_using_enumeration_tests {
     }
 
     #[test]
+    fn oversized_scope_gaps_keep_each_file_path() {
+        let symbol = "X".repeat(5000);
+        let source =
+            format!("#if {symbol}\nclass Hidden {{}}\n#else\nclass Visible {{}}\n#endif\n");
+        let fixture = InlineTestProject::with_language(Language::CSharp)
+            .file("A.cs", &source)
+            .file("B.cs", &source)
+            .build();
+        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        analyzer.inner.record_csharp_unseen_branch_obligation(None);
+        let reasons = scope.captured_read_incompleteness();
+        let gaps: Vec<_> = reasons
+            .iter()
+            .map(|reason| format!("{reason:?}"))
+            .filter(|reason| reason.contains("conditional chains incomplete"))
+            .collect();
+        assert_eq!(gaps.len(), 2, "{gaps:?}");
+        assert!(gaps.iter().any(|gap| gap.contains("A.cs")), "{gaps:?}");
+        assert!(gaps.iter().any(|gap| gap.contains("B.cs")), "{gaps:?}");
+    }
+
+    #[test]
+    #[hardwon("#16461: uncertified C# scope reads named only one undecided file")]
     fn missing_selected_decision_refuses_gap_fill_retention() {
         let fixture = InlineTestProject::with_language(Language::CSharp)
             .file("Globals.cs", "global using N;")
@@ -4605,22 +4930,25 @@ mod global_using_enumeration_tests {
                 "Conditional.cs",
                 "#if UNKNOWN\nclass Hidden {}\n#else\nclass Visible {}\n#endif\n",
             )
+            .file(
+                "Other.cs",
+                "#if OTHER_UNKNOWN\nclass OtherHidden {}\n#else\nclass OtherVisible {}\n#endif\n",
+            )
             .build();
         let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
         let snapshot = analyzer.inner.selected_workspace_snapshots()["csharp"].clone();
-        analyzer
-            .inner
-            .store_context
-            .store
-            .execute_selection_publication(move |conn| {
-                conn.execute(
-                    "DELETE FROM csharp_file_version_decisions WHERE file_version_id IN
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.store_context.store.as_ref(),
+        )
+        .execute_selection_publication(move |conn| {
+            conn.execute(
+                "UPDATE workspace_file_versions SET decision_digest = NULL, assignment_digest = NULL WHERE file_version_id IN
                      (SELECT file_version_id FROM workspace_file_versions WHERE workspace_id = ?1
                       AND lang = 'csharp' AND rel_path = 'Plain.cs')",
-                    [snapshot.workspace_id.as_str()],
-                )
-            })
-            .unwrap();
+                [snapshot.workspace_id.as_str()],
+            )
+        })
+        .unwrap();
         let cell = brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new();
         for _ in 0..2 {
             let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
@@ -4636,12 +4964,48 @@ mod global_using_enumeration_tests {
                     },
                 )
             });
-            assert!(scope.captured_read_incompleteness().iter().any(|reason| {
-                format!("{reason:?}").contains("csharp_conditional_branch_unseen")
-            }));
+            let reasons = format!("{:?}", scope.captured_read_incompleteness());
+            assert!(
+                reasons.contains("csharp_conditional_branch_unseen"),
+                "{reasons}"
+            );
+            assert!(reasons.contains("Conditional.cs"), "{reasons}");
+            assert!(reasons.contains("Other.cs"), "{reasons}");
             assert!(reads.execution_dependences() > 0);
             assert!(cell.get().is_none());
         }
+    }
+
+    #[test]
+    #[hardwon("#16461: empty uncertified C# scope needlessly refused retained fills")]
+    fn empty_uncertified_scope_does_not_refuse_gap_fill() {
+        let fixture = InlineTestProject::with_language(Language::CSharp)
+            .file("Plain.cs", "class Plain {}")
+            .build();
+        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
+        let snapshot = analyzer.inner.selected_workspace_snapshots()["csharp"].clone();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let (_, reads) = capture_query_reads(&analyzer, || {
+            let undecided = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.inner.store_context.store.as_ref(),
+            )
+            .execute_selection_publication(move |conn| {
+                conn.execute(
+                    "UPDATE workspace_file_versions SET decision_digest = NULL, assignment_digest = NULL
+                     WHERE workspace_id = ?1 AND lang = 'csharp' AND rel_path = 'Plain.cs'",
+                    [snapshot.workspace_id.as_str()],
+                )
+            })
+            .unwrap();
+            assert_eq!(undecided, 1, "Plain.cs must lose its parse decision");
+            analyzer.inner.record_csharp_unseen_branch_obligation(None);
+        });
+        let reasons = format!("{:?}", scope.captured_read_incompleteness());
+        assert!(
+            !reasons.contains("csharp_conditional_branch_unseen"),
+            "{reasons}"
+        );
+        assert_eq!(reads.execution_dependences(), 0, "{reasons}");
     }
 
     fn observed<T>(
@@ -4748,7 +5112,7 @@ mod global_using_enumeration_tests {
         let full = analyzer.global_using_aliases(scope.token());
         let fresh = graph_support::compute_global_using_aliases(analyzer, scope.token());
         assert!(fresh.contains_key("X"), "fresh full walk lost alias X");
-        assert_eq!(*full, fresh);
+        assert_eq!(**full, fresh);
     }
 
     #[test]
@@ -4778,7 +5142,7 @@ mod global_using_enumeration_tests {
             analyzer.global_using_namespaces_limited(100, || true)
         });
         assert!(limited.complete, "{limited:?}");
-        assert_eq!(limited.rows.into_iter().collect::<HashSet<_>>(), *full);
+        assert_eq!(limited.rows.into_iter().collect::<HashSet<_>>(), **full);
         assert!(
             full_keys
                 .iter()
@@ -4798,12 +5162,12 @@ mod global_using_enumeration_tests {
         assert!(limited_aliases.complete, "{limited_aliases:?}");
         assert_eq!(
             limited_aliases.rows.into_iter().collect::<HashMap<_, _>>(),
-            *full_aliases
+            **full_aliases
         );
         let full_statics = analyzer.global_static_using_type_names(scope.token());
         let limited_statics = analyzer.global_static_using_type_names_limited(100, || true);
         assert!(limited_statics.complete, "{limited_statics:?}");
-        assert_eq!(limited_statics.rows, *full_statics);
+        assert_eq!(limited_statics.rows, **full_statics);
 
         let capped = analyzer.global_using_namespaces_limited(1, || true);
         assert_eq!(capped.inspected, 1);
@@ -4823,29 +5187,6 @@ mod global_using_enumeration_tests {
         );
         let zero = analyzer.global_using_namespaces_limited(0, || true);
         assert!(!zero.complete);
-    }
-
-    #[test]
-    fn bounded_walk_uses_snapshot_oid_without_publishing_an_overlay() {
-        let fixture = InlineTestProject::with_language(Language::CSharp)
-            .file("A.cs", "global using Alpha;")
-            .file("B.cs", "global using Beta;")
-            .build();
-        let base = CSharpAnalyzer::from_project(fixture.project().clone());
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(
-            fixture.file("B.cs").abs_path(),
-            "global using Changed;".to_owned(),
-        ));
-        let request = base.clone_with_project(Arc::new(overlay.snapshot()));
-        let limited = request.global_using_namespaces_limited(100, || true);
-        assert!(limited.rows.contains(&"Beta".to_owned()), "{limited:?}");
-        assert!(!limited.rows.contains(&"Changed".to_owned()), "{limited:?}");
-        assert!(request.memo_caches.global_using_namespaces.read(
-            &memo_attribution(&request),
-            |cell| cell.get().is_none(),
-            |_| AuthorityInputs::SourceOf(&[Language::CSharp]),
-        ));
     }
 }
 
@@ -4870,34 +5211,36 @@ mod global_using_generation_fence_tests {
         // has already recorded an execution-dependent failure of its own.
         let enclosing = AnalyzerQueryScope::for_retained_fill(&analyzer);
         let failure = QueryReadIncomplete::ProofStopped {
-            reason: "test_enclosing_stop",
-            cause: Some(
-                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider,
-            ),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         };
         analyzer.record_query_incomplete(failure.clone());
         let (answer, retained) = analyzer.memo_caches.global_using_namespaces.read(
             &memo_attribution(&analyzer),
             |cell| {
-                let answer = brokk_bifrost_analysis::analyzer::common::replayable_query_cache_cell(
+                let answer = brokk_bifrost_analysis::analyzer::common::replayable_budgeted_arc_cell(
                     &analyzer,
                     cell,
                     || {
-                        Arc::new(analyzer.fenced_global_using_full(|| {
-                            let answer = graph_support::compute_global_using_namespaces(
-                                &analyzer,
-                                enclosing.token(),
-                            );
-                            analyzer
-                                .inner
-                                .analyzer_store()
+                        cache::charge_global_using(
+                            &analyzer,
+                            cell.budget(),
+                            analyzer.fenced_global_using_full(|| {
+                                let answer = graph_support::compute_global_using_namespaces(
+                                    &analyzer,
+                                    enclosing.token(),
+                                );
+                                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                                    analyzer.inner.analyzer_store().as_ref(),
+                                )
                                 .ensure_language_epoch_value("csharp", "11701-test-next-generation")
                                 .expect("advance C# store generation");
-                            answer
-                        }))
+                                answer
+                            }),
+                        )
                     },
                 );
-                (answer, cell.get().is_some())
+                (answer.value().clone(), cell.get().is_some())
             },
             |_| AuthorityInputs::SourceOf(&[Language::CSharp]),
         );
@@ -4924,25 +5267,29 @@ mod global_using_generation_fence_tests {
         let (answer, retained) = analyzer.memo_caches.global_using_namespaces.read(
             &memo_attribution(&analyzer),
             |cell| {
-                let answer = brokk_bifrost_analysis::analyzer::common::replayable_query_cache_cell(
+                let answer = brokk_bifrost_analysis::analyzer::common::replayable_budgeted_arc_cell(
                     &analyzer,
                     cell,
                     || {
-                        Arc::new(analyzer.fenced_global_using_full(|| {
-                            let answer = graph_support::compute_global_using_namespaces(
-                                &analyzer,
-                                scope.token(),
-                            );
-                            analyzer
-                                .inner
-                                .analyzer_store()
+                        cache::charge_global_using(
+                            &analyzer,
+                            cell.budget(),
+                            analyzer.fenced_global_using_full(|| {
+                                let answer = graph_support::compute_global_using_namespaces(
+                                    &analyzer,
+                                    scope.token(),
+                                );
+                                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                                    analyzer.inner.analyzer_store().as_ref(),
+                                )
                                 .ensure_language_epoch_value("csharp", "8826-test-next-generation")
                                 .expect("advance C# store generation");
-                            answer
-                        }))
+                                answer
+                            }),
+                        )
                     },
                 );
-                (answer, cell.get().is_some())
+                (answer.value().clone(), cell.get().is_some())
             },
             |_| AuthorityInputs::SourceOf(&[Language::CSharp]),
         );
@@ -4961,11 +5308,11 @@ mod global_using_generation_fence_tests {
         let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         let batch = analyzer.global_using_namespaces_limited(100, || {
-            analyzer
-                .inner
-                .analyzer_store()
-                .ensure_language_epoch_value("csharp", "8826-test-cut-generation")
-                .expect("advance C# store generation");
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.inner.analyzer_store().as_ref(),
+            )
+            .ensure_language_epoch_value("csharp", "8826-test-cut-generation")
+            .expect("advance C# store generation");
             false
         });
         assert!(!batch.complete);
@@ -5191,7 +5538,7 @@ mod complete_external_index_tests {
             let retained = analyzer
                 .retained_external_index()
                 .expect("stable failure retained");
-            assert!(std::ptr::eq(retained, failed.as_ref()));
+            assert!(Arc::ptr_eq(&retained, &failed));
             assert!(
                 scope.read_completion().is_err(),
                 "diagnostics peek replays the reason"
@@ -5360,7 +5707,7 @@ mod complete_external_index_tests {
         });
         assert!(reads.reuse_refused(), "raced fill was admitted: {reads:?}");
         assert!(
-            base.external_index.get().is_none(),
+            base.external_index.get_cloned().is_none(),
             "raced fill was retained"
         );
         std::fs::write(&assembly, original).unwrap();
@@ -5538,14 +5885,14 @@ mod complete_external_index_tests {
 
 #[cfg(test)]
 mod trial_epoch_reopen_tests {
-    use brokk_bifrost_analysis::analyzer::store::{
-        AnalyzerStore, resolution::csharp_trial_bundle_epoch, resolution::resolution_bundle_epoch,
-    };
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
         TreeSitterAnalyzer, store_context_from_store,
     };
     use brokk_bifrost_core::analyzer::config::{AnalyzerConfig, CSharpNativeTrial};
     use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_store::analyzer::store::{
+        AnalyzerStore, resolution::csharp_trial_bundle_epoch, resolution::resolution_bundle_epoch,
+    };
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
@@ -5566,7 +5913,8 @@ mod trial_epoch_reopen_tests {
             let path = root.path().join(name);
             for &mode in modes {
                 let store = AnalyzerStore::open_persistent(&path).unwrap();
-                let context = store_context_from_store(project.as_ref(), store, false);
+                let context =
+                    store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
                 let mut config = AnalyzerConfig::default();
                 config.csharp.native_trial = mode;
                 let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
@@ -5577,6 +5925,15 @@ mod trial_epoch_reopen_tests {
                     None,
                 )
                 .unwrap();
+                let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+                let outcome = brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer::ensure_resolution_for_tool(&analyzer, &cancellation, &cancellation).unwrap();
+                assert!(
+                    matches!(
+                        outcome,
+                        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+                    ),
+                    "{outcome:?}"
+                );
                 drop(analyzer);
             }
             let store = AnalyzerStore::open_persistent(&path).unwrap();
@@ -5619,6 +5976,300 @@ mod trial_epoch_reopen_tests {
                 &[CSharpNativeTrial::Off, CSharpNativeTrial::On]
             ),
             on
+        );
+    }
+}
+
+#[cfg(test)]
+mod dead_code_unsafe_using_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+    use brokk_bifrost_test_macros::hardwon;
+
+    /// An immutable revision view over `root` with exactly `files` visible.
+    /// The view answers from its own tree, so the disk bytes under `root`
+    /// stay unchanged while an analyzer reads the selected content.
+    fn revision_project(root: &std::path::Path, files: &[(&str, &str)]) -> Arc<dyn Project> {
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionImageProject, RevisionObjectDatabase,
+        };
+        use brokk_bifrost_analysis::revision_input::tree_builder::{
+            SyntheticTreeBuilder, TreeChange,
+        };
+        use brokk_bifrost_core::analyzer::tree_identity::{HostExternalContext, TreeScope};
+        let objects =
+            Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).expect("revision object database"));
+        let changes = files
+            .iter()
+            .map(|(rel_path, source)| TreeChange::UpsertBytes {
+                rel_path: std::path::PathBuf::from(rel_path),
+                bytes: source.as_bytes().to_vec(),
+                mode: 0o100644,
+            })
+            .collect::<Vec<_>>();
+        let tree = SyntheticTreeBuilder::build(&objects, None, &changes).expect("revision tree");
+        Arc::new(
+            RevisionImageProject::from_tree(
+                objects,
+                tree,
+                root.to_path_buf(),
+                TreeScope::Whole,
+                HostExternalContext {
+                    host_root: Some(root.to_path_buf()),
+                    host_config_dir: None,
+                    ..Default::default()
+                },
+                Vec::new(),
+                None,
+            )
+            .expect("revision project"),
+        )
+    }
+
+    fn method_candidate(analyzer: &CSharpAnalyzer) -> CodeUnit {
+        analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.is_function() && unit.identifier() == "M")
+            .expect("method M")
+    }
+
+    fn needs_precise_scan(
+        analyzer: &CSharpAnalyzer,
+        candidate: &CodeUnit,
+        memo: &mut (dyn std::any::Any + Send),
+    ) -> bool {
+        CSharpDeadCodeBulk.needs_precise_scan(DeadCodeRouting {
+            analyzer,
+            candidate,
+            file_cap: 1000,
+            memo,
+        })
+    }
+
+    fn fixture() -> crate::inline_project::BuiltInlineTestProject {
+        InlineTestProject::with_language(Language::CSharp)
+            .file("Svc.cs", "namespace N { class Svc { void M() {} } }")
+            .file("Plain.cs", "namespace N { class Plain {} }")
+            .build()
+    }
+
+    #[test]
+    #[hardwon(
+        "#14869: an unreadable C# file was skipped by the unsafe-using scan, so dead-code proof treated the workspace as clean"
+    )]
+    fn an_unreadable_csharp_file_routes_precisely_and_reports_on_every_memo_hit() {
+        let fixture = fixture();
+        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
+        let candidate = method_candidate(&analyzer);
+        let bad = fixture.file("Plain.cs");
+        // Overwrite a listed C# file with NUL-bearing invalid UTF-8 so its
+        // selected-view source read fails during the unsafe-using scan.
+        std::fs::write(bad.abs_path(), [0xff_u8, 0x00, 0x80]).expect("binary fixture");
+        let mut memo = CSharpDeadCodeBulk.new_memo();
+
+        // The second pass is a memo hit and must still reach its own scope.
+        for _ in 0..2 {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            assert!(needs_precise_scan(&analyzer, &candidate, &mut *memo));
+            assert!(
+                scope
+                    .captured_read_incompleteness()
+                    .contains(&QueryReadIncomplete::StructureUnavailable(bad.clone())),
+                "{:?}",
+                scope.captured_read_incompleteness()
+            );
+        }
+    }
+
+    #[test]
+    fn readable_csharp_files_without_unsafe_forms_stay_on_the_bulk_route() {
+        let fixture = fixture();
+        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
+        let candidate = method_candidate(&analyzer);
+        let mut memo = CSharpDeadCodeBulk.new_memo();
+
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        assert!(!needs_precise_scan(&analyzer, &candidate, &mut *memo));
+        assert!(
+            !scope
+                .captured_read_incompleteness()
+                .iter()
+                .any(|reason| matches!(reason, QueryReadIncomplete::StructureUnavailable(_))),
+            "{:?}",
+            scope.captured_read_incompleteness()
+        );
+    }
+
+    #[test]
+    #[hardwon("#14869: the unsafe-using scan read live disk bytes instead of the selected view")]
+    fn a_selected_view_only_unsafe_using_form_routes_precisely() {
+        let fixture = fixture();
+        let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
+        let request = analyzer.clone_with_project(revision_project(
+            fixture.root(),
+            &[
+                ("Svc.cs", "namespace N { class Svc { void M() {} } }"),
+                (
+                    "Plain.cs",
+                    "using static System.Math;\nnamespace N { class Plain {} }",
+                ),
+            ],
+        ));
+        let candidate = method_candidate(&request);
+
+        // The disk bytes of every file are clean, so only the selected view
+        // can supply the witness.
+        assert!(needs_precise_scan(
+            &request,
+            &candidate,
+            &mut *CSharpDeadCodeBulk.new_memo()
+        ));
+        assert!(!needs_precise_scan(
+            &analyzer,
+            &candidate,
+            &mut *CSharpDeadCodeBulk.new_memo()
+        ));
+    }
+}
+
+#[cfg(test)]
+mod demand_scope_ledger_tests {
+    #[test]
+    fn csharp_scope_hook_cache_hit_preserves_selected_read_ledger() {
+        if std::env::var_os("BIFROST_TRIAL_NATIVE_CSHARP").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "analyzer::csharp::demand_scope_ledger_tests::csharp_scope_hook_cache_hit_preserves_selected_read_ledger", "--nocapture"])
+                .env("BIFROST_TRIAL_NATIVE_CSHARP", "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            return;
+        }
+        use crate::analyzer::csharp::CSharpAnalyzer;
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::resolution::{
+            FactDemandResolution, SelectedSemanticLocator,
+        };
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerConfig, AnalyzerQueryScope, WorkspaceAnalyzer, capture_query_reads,
+        };
+        use brokk_bifrost_core::{analyzer::Language, cancellation::CancellationToken};
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+            csharp_demand::with_recorded_scope_probe,
+        };
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+        let source = "namespace Cases { public class C { public class Nested {} } public class Use { C.Nested a; C.Nested b; } }";
+        let fixture = InlineTestProject::with_language(Language::CSharp)
+            .file("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />")
+            .file("App/Caller.cs", source)
+            .build();
+        let project = fixture.project_dyn();
+        let context = ephemeral_store_context(project.as_ref()).unwrap();
+        let workspace_id = context.workspace_id.clone();
+        let store = std::sync::Arc::clone(&context.store);
+        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            project.clone(),
+            AnalyzerConfig::default(),
+            context,
+        )
+        .unwrap();
+        brokk_bifrost_analysis::test_support::ensure_workspace_resolution(&workspace);
+        let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<CSharpAnalyzer>(
+            workspace.analyzer(),
+        )
+        .unwrap();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let services =
+            brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test(
+                analyzer,
+            );
+        let snapshots = store
+            .workspace_snapshots_for_current_languages(&workspace_id, &["csharp".to_owned()])
+            .unwrap();
+        let languages = [SelectedResolutionLanguage::with_epoch(
+            "csharp",
+            Language::CSharp,
+            brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        )];
+        let cancellation = CancellationToken::new();
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        project.as_ref(),
+                        &workspace_id,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services),
+                    &cancellation,
+                )
+                .unwrap()
+        else {
+            panic!("selected C# operation")
+        };
+        let locators: Vec<_> = source
+            .match_indices("C.Nested")
+            .map(|(start, _)| {
+                SelectedSemanticLocator::for_reference_range(
+                    "csharp",
+                    "App/Caller.cs",
+                    start + 2,
+                    start + 8,
+                )
+            })
+            .collect();
+        assert_eq!(locators.len(), 2);
+        let run = |warm| {
+            with_recorded_scope_probe(
+                &operation,
+                &snapshots["csharp"],
+                &locators,
+                &cancellation,
+                |resolve| {
+                    let first = if warm { Some(resolve(0)?) } else { None };
+                    let (second, ledger) = capture_query_reads(analyzer, || resolve(1));
+                    Ok((first, second?, ledger))
+                },
+            )
+            .unwrap()
+        };
+        let (_, (cold, cold_reads), cold_ledger) = run(false);
+        let (warmup, (warm, warm_reads), warm_ledger) = run(true);
+        let (_, warmup_reads) = warmup.unwrap();
+        let (FactDemandResolution::Ready(cold), FactDemandResolution::Ready(warm)) = (cold, warm)
+        else {
+            panic!("answers ready")
+        };
+        assert_eq!(cold.binding().targets(), warm.binding().targets());
+        assert_eq!(cold.completion(), warm.completion());
+        assert!(!cold.binding().targets().is_empty());
+        assert!(!cold_ledger.keys().is_empty());
+        assert_eq!(cold_ledger.keys(), warm_ledger.keys());
+        assert_eq!(
+            cold_ledger.unattributed_reads(),
+            warm_ledger.unattributed_reads()
+        );
+        assert_eq!(
+            cold_ledger.execution_dependences(),
+            warm_ledger.execution_dependences()
+        );
+        assert!(cold_reads.iter().any(|(_, hit)| !hit), "{cold_reads:?}");
+        assert!(
+            warm_reads.iter().any(|(keys, hit)| *hit
+                && warmup_reads
+                    .iter()
+                    .any(|(prior, _)| keys.iter().any(|key| prior.contains(key)))),
+            "{warmup_reads:?} {warm_reads:?}"
         );
     }
 }

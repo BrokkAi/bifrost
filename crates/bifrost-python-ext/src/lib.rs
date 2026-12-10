@@ -171,6 +171,9 @@ fn code_query_variant_inventory_json() -> PyResult<String> {
     let result_types = brokk_bifrost::rql::search::ALL_DETAILED_CODE_QUERY_DOMAINS
         .iter()
         .map(|domain| domain.label())
+        // A pair has a query-local recursive shape rather than a native
+        // detailed-domain entry, but is still a public result variant.
+        .chain(std::iter::once("pair"))
         .collect::<Vec<_>>();
     let inventory = serde_json::json!({
         "result_types": result_types,

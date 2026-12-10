@@ -459,6 +459,7 @@ pub fn derive_source_normal_result(
         .dependency_discovery
         .discover_workspace_lockfiles = false;
     let languages = BTreeSet::from([input.language]);
+    let language_list = languages.iter().copied().collect::<Vec<_>>();
     let analyzer = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun_with_budget(
         Arc::clone(&project),
         config,
@@ -466,6 +467,24 @@ pub fn derive_source_normal_result(
         retention_budget,
     )
     .map_err(|error| SourceDerivationError::Analyzer(error.to_string()))?;
+    // The isolated session owns its analyzer, so it is the host boundary that
+    // prepares the deferred per-file resolution the semantic materialization
+    // below reads. No external host can prepare this throwaway workspace.
+    match analyzer.ensure_resolution_for_languages(&language_list, cancellation, cancellation) {
+        Ok(crate::analyzer::ResolutionEnsureOutcome::Ready(_)) => {}
+        Ok(crate::analyzer::ResolutionEnsureOutcome::Cancelled) => {
+            result
+                .frontiers
+                .push(SourceDerivationFrontier::SolverCancelled);
+            return Ok(result);
+        }
+        Ok(other) => {
+            return Err(SourceDerivationError::Analyzer(format!(
+                "isolated source resolution was not ready: {other:?}"
+            )));
+        }
+        Err(error) => return Err(SourceDerivationError::Analyzer(error.to_string())),
+    }
     let entry_file = project
         .file_by_rel_path(&input.entrypoint.relative_path)
         .expect("a supplied source was materialized into the isolated project");

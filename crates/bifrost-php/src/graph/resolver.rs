@@ -1,7 +1,7 @@
 use crate::aliases::PhpFileContext;
 use crate::graph::PhpGraphSource;
 use crate::graph::syntax::{
-    declared_member_family, is_relative_scope_keyword, static_member_parts,
+    declared_member_family, instanceof_type_node, is_relative_scope_keyword, static_member_parts,
     static_scope_type_fq_name,
 };
 use crate::graph_support::PhpSource;
@@ -299,61 +299,99 @@ pub fn is_object_creation_type_name(node: Node<'_>) -> bool {
     semantic_parent(node).is_some_and(|parent| parent.kind() == "object_creation_expression")
 }
 
-/// Whether a PHP name is a bare constant reference rather than a name in
-/// another syntactic role.
+/// Whether a PHP `name`, `qualified_name` or `relative_scope` node (or the
+/// `name` leaf of a `relative_name`) is a bare constant reference rather than a
+/// name in another syntactic role.
+///
+/// The grammar reaches a name node in exactly two ways. A slot typed
+/// `expression`, `primary_expression` or `_dereferencable_expression` yields a
+/// constant reference, so those parents are open ended and the default answer
+/// is `true`. Every other slot names the node directly in its rule: a
+/// declaration name, a type or class position, a callee, a member name, a
+/// namespace path or import, a variable name (`$route` is a `variable_name`
+/// whose child is the `name` `route`), a label or an attribute name. Those
+/// slots are a finite list, enumerated below from the rules in the pinned
+/// grammar, and a slot shared by a declaration and an expression is split by
+/// field or child position.
 pub fn is_bare_constant_reference(node: Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return false;
     };
-    if parent.kind() == "argument" && parent.child_by_field_name("name") == Some(node) {
-        return false;
-    }
-    !matches!(
-        parent.kind(),
+    let is_field = |field: &str| parent.child_by_field_name(field) == Some(node);
+    match parent.kind() {
+        // The whole slot is a non-expression name. A braced static member
+        // `C::{EXPR}()` also stays here until #20162 (see the member arms).
         "function_call_expression"
-            | "member_access_expression"
-            | "nullsafe_member_access_expression"
-            | "member_call_expression"
-            | "nullsafe_member_call_expression"
-            | "scoped_call_expression"
-            | "class_constant_access_expression"
-            | "named_type"
-            | "object_creation_expression"
-            | "function_definition"
-            | "method_declaration"
-            | "const_element"
-            | "namespace_use_clause"
-            | "namespace_definition"
-            | "class_declaration"
-            | "interface_declaration"
-            | "trait_declaration"
-            | "qualified_name"
-            | "base_clause"
-            | "class_interface_clause"
-    )
+        | "scoped_call_expression"
+        | "scoped_property_access_expression"
+        | "class_constant_access_expression"
+        | "named_type"
+        | "object_creation_expression"
+        | "attribute"
+        | "base_clause"
+        | "class_interface_clause"
+        | "use_declaration"
+        | "use_as_clause"
+        | "use_instead_of_clause"
+        | "namespace_use_clause"
+        | "namespace_definition"
+        | "namespace_name"
+        | "qualified_name"
+        | "variable_name"
+        | "function_definition"
+        | "method_declaration"
+        | "class_declaration"
+        | "interface_declaration"
+        | "trait_declaration"
+        | "enum_declaration"
+        | "goto_statement"
+        | "named_label_statement" => false,
+        // `namespace\FOO` is one name; its leaf takes the envelope's role.
+        "relative_name" => is_bare_constant_reference(parent),
+        // `f(name: FOO)` and `case X = FOO;` hold a binder beside an expression.
+        "argument" | "enum_case" => !is_field("name"),
+        // `get => FOO;` holds the hook's name (a plain child) beside its body.
+        "property_hook" => is_field("body"),
+        "const_element" => !is_const_declaration_name(node),
+        // `$x instanceof Foo` names a class; `$a ?? FOO` and the rest do not.
+        "binary_expression" => instanceof_type_node(parent) != Some(node),
+        // `FOO->bar` reads a constant object; the member name is not one. A
+        // braced `$o->{EXPR}` name stays non-constant here because every
+        // member consumer still reads it as a literal member name; classifying
+        // it here alone would make the constant and member consumers disagree
+        // until the shared name-role classifier of #20162 lands.
+        "member_access_expression"
+        | "nullsafe_member_access_expression"
+        | "member_call_expression"
+        | "nullsafe_member_call_expression" => is_field("object"),
+        // `"$a[key]"` indexes with the string `key`; `"{$a[KEY]}"` and `$a[KEY]`
+        // index with a constant.
+        "subscript_expression" => {
+            !(parent
+                .parent()
+                .is_some_and(|text| matches!(text.kind(), "encapsed_string" | "heredoc_body"))
+                && parent
+                    .prev_sibling()
+                    .is_none_or(|opening| opening.kind() != "{"))
+        }
+        _ => true,
+    }
 }
 
 pub fn is_function_call_name(node: Node<'_>) -> bool {
     semantic_parent(node).is_some_and(|parent| parent.kind() == "function_call_expression")
 }
 
-pub fn is_member_or_scoped_access_name(node: Node<'_>) -> bool {
-    semantic_parent(node).is_some_and(|parent| {
-        matches!(
-            parent.kind(),
-            "member_access_expression"
-                | "nullsafe_member_access_expression"
-                | "member_call_expression"
-                | "nullsafe_member_call_expression"
-                | "class_constant_access_expression"
-                | "scoped_call_expression"
-        )
-    })
-}
-
+/// The binder of `const B = A;`: the first child of its `const_element`. The
+/// value `A` is a constant reference in an expression position.
 pub fn is_const_declaration_name(node: Node<'_>) -> bool {
-    node.parent()
-        .is_some_and(|parent| parent.kind() == "const_element")
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "const_element"
+            && parent
+                .named_children(&mut parent.walk())
+                .find(|child| !child.is_extra())
+                == Some(node)
+    })
 }
 
 /// Whether this terminal is a PHP namespace or constant declaration name.
@@ -442,6 +480,7 @@ fn semantic_parent(node: Node<'_>) -> Option<Node<'_>> {
 #[cfg(test)]
 mod grammar_boundary_tests {
     use super::*;
+    use brokk_bifrost_test_macros::hardwon;
 
     #[test]
     fn qualified_name_leaves_retain_the_grammar_envelope_and_role() {
@@ -483,7 +522,6 @@ mod grammar_boundary_tests {
                             assert_eq!(semantic_parent(leaf), node.parent());
                             assert_eq!(is_object_creation_type_name(leaf), role == "type");
                             assert_eq!(is_function_call_name(leaf), role == "function");
-                            assert_eq!(is_member_or_scoped_access_name(leaf), role == "member");
                         }
                         for i in 0..leaf.named_child_count() {
                             names.push(leaf.named_child(i).unwrap());
@@ -514,7 +552,7 @@ mod grammar_boundary_tests {
                     node_text(node, source),
                     node.parent().unwrap().kind(),
                     is_bare_constant_reference(node),
-                    is_member_or_scoped_access_name(node),
+                    is_function_call_name(node),
                 ));
             }
             for i in (0..node.named_child_count()).rev() {
@@ -524,15 +562,112 @@ mod grammar_boundary_tests {
         assert_eq!(
             roles,
             vec![
-                ("go", "function_call_expression", false, false),
+                ("go", "function_call_expression", false, true),
                 ("go", "echo_statement", true, false),
-                ("Box", "class_constant_access_expression", false, true),
-                ("VALUE", "class_constant_access_expression", false, true),
-                ("Box", "scoped_call_expression", false, true),
-                ("go", "scoped_call_expression", false, true),
-                ("obj", "variable_name", true, false),
-                ("go", "member_call_expression", false, true),
+                ("Box", "class_constant_access_expression", false, false),
+                ("VALUE", "class_constant_access_expression", false, false),
+                ("Box", "scoped_call_expression", false, false),
+                ("go", "scoped_call_expression", false, false),
+                ("obj", "variable_name", false, false),
+                ("go", "member_call_expression", false, false),
             ]
         );
+    }
+
+    /// Every grammar slot that can hold a `name`, `qualified_name` or the leaf
+    /// of a `relative_name`, with a unique spelling per slot. The listed
+    /// spellings are the constant references; each other spelling sits in a
+    /// declaration, type, callee, member, namespace, import, variable, label
+    /// or attribute slot, and must not be probed as a constant. The callers
+    /// visit the leaf of `namespace\RELC`, so both it and its envelope appear.
+    #[test]
+    #[hardwon(
+        "#7830: variable names and namespace segments were probed as constants, and `const B = A` dropped A"
+    )]
+    fn only_expression_slots_are_bare_constant_references() {
+        let source = r#"<?php
+namespace NsDecl\SubDecl;
+use ImpA\ImpB;
+use function ImpF\impFn;
+use const ImpC\IMP_CONST;
+use ImpG\{GrpA, GrpB as GrpAlias};
+const DECL1 = VAL1, DECL2 = Ns\VAL2;
+#[AttrName(ARGCONST)]
+function fnDecl(TypeOne $param = DEFAULT1, $other = self::CLSCONST): RetType {
+    $route = LOCALC;
+    echo $route, $this, \ROOTC, Ns\QUALC, namespace\RELC;
+    calleeFn(named: NAMEDV, POSV, ...SPREADV);
+    $x instanceof InstClass;
+    $x instanceof (INSTEXPR);
+    $o->memberProp; $o->memberCall(); FOOOBJ->objProp; FOOOBJ2?->objCall();
+    ClsScope::SCCONST; ClsStatic::staticCall(); ClsProp::$staticProp;
+    new NewCls(); new Ns\NewQual(); namespace\relFn();
+    FOOARR[IDX]; "$a[strkey] {$a[INTERPK]}";
+    goto labelName; labelName:
+    try {} catch (CatchOne | Ns\CatchQual $e) {}
+    $a ?? NULLCO;
+}
+class ClassDecl extends BaseCls implements IfaceCls {
+    use TraitUse { traitMethod as protected traitAlias; }
+    const KEY1 = KVAL;
+    public $prop = PROPV;
+    public int $hooked { get => HOOKV; set { $this->v = $value; } }
+    public function __construct(private int $promoted = PROMO) {}
+}
+enum EnumDecl: int { case CaseName = ENUMV; }
+interface IfaceDecl {}
+trait TraitDecl {}
+"#;
+        let tree = crate::aliases::parse_php_tree(source).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut stack = vec![tree.root_node()];
+        let mut constants = Vec::new();
+        let mut candidates = 0;
+        while let Some(node) = stack.pop() {
+            if matches!(
+                node.kind(),
+                "name" | "qualified_name" | "relative_name" | "relative_scope"
+            ) {
+                candidates += 1;
+                if is_bare_constant_reference(node) {
+                    constants.push(node_text(node, source));
+                }
+            }
+            for i in (0..node.child_count()).rev() {
+                stack.push(node.child(i).unwrap());
+            }
+        }
+        assert_eq!(
+            constants,
+            [
+                "VAL1",
+                "Ns\\VAL2",
+                "ARGCONST",
+                "DEFAULT1",
+                "LOCALC",
+                "\\ROOTC",
+                "Ns\\QUALC",
+                "namespace\\RELC",
+                "RELC",
+                "NAMEDV",
+                "POSV",
+                "SPREADV",
+                "INSTEXPR",
+                "FOOOBJ",
+                "FOOOBJ2",
+                "FOOARR",
+                "IDX",
+                "INTERPK",
+                "NULLCO",
+                "KVAL",
+                "PROPV",
+                "HOOKV",
+                "PROMO",
+                "ENUMV",
+            ]
+            .map(str::to_string)
+        );
+        // The walk reached the declaration-heavy parts of the source too.
+        assert!(candidates > 100, "{candidates}");
     }
 }

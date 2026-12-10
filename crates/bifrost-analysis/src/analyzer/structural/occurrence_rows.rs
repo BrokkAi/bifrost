@@ -53,8 +53,8 @@ use crate::analyzer::usages::get_definition::DefinitionLookupStatus;
 use crate::analyzer::usages::get_definition::ResolutionTraceResult;
 use crate::analyzer::usages::get_definition::TraceCandidate;
 use crate::analyzer::usages::get_definition::TraceCandidateRef;
-use crate::analyzer::usages::get_definition::resolve_definition_batch_with_source_and_cancellation;
-use crate::analyzer::usages::get_definition::resolve_definition_batch_with_trace;
+use crate::analyzer::usages::get_definition::resolve_occurrence_definition_batch;
+use crate::analyzer::usages::get_definition::trace::resolve_occurrence_definition_batch_with_trace;
 
 use crate::analyzer::CodeUnit;
 use crate::analyzer::IAnalyzer;
@@ -175,7 +175,13 @@ pub struct OccurrenceRow {
     /// `None` means resolution was not attempted, including undemanded rows,
     /// target-disabled derivation, and non-reference rows.
     pub resolution_status: Option<DefinitionLookupStatus>,
+    /// A read gap that prevented this occurrence's target from being certified.
+    pub resolution_incompleteness: Option<crate::analyzer::QueryReadIncomplete>,
     pub target: OccurrenceTarget,
+    /// Source candidates retained only for unproven forward-edge derivation.
+    /// They are not certified occurrence targets and must never be serialized.
+    #[doc(hidden)]
+    pub forward_candidates: Vec<CodeUnit>,
     /// The candidates the resolver considered for this reference, present only
     /// when the caller asked for them and only on reference-class rows. `None`
     /// means "not derived", never "none considered".
@@ -208,6 +214,8 @@ pub enum OccurrenceTarget {
     Resolved(Vec<CodeUnit>),
     /// Resolved to a binder local to the file rather than to a declaration.
     Lexical(Box<LexicalDefinition>),
+    /// A uniquely resolved declaration supplied by an active semantic model.
+    ModeledExternal(Arc<crate::analyzer::semantic_model::SemanticModelSymbol>),
     /// Reference-class row whose resolution failed or stopped at a boundary.
     Unresolved(DefinitionLookupStatus),
     /// Reference-class row the caller did not ask to resolve.
@@ -219,6 +227,42 @@ pub enum OccurrenceTarget {
     NotDerived,
 }
 
+impl OccurrenceTarget {
+    pub fn is_undecided(&self) -> bool {
+        match self {
+            Self::Unresolved(status) => match status {
+                DefinitionLookupStatus::Resolved
+                | DefinitionLookupStatus::Incomplete
+                | DefinitionLookupStatus::Ambiguous
+                | DefinitionLookupStatus::Unavailable
+                | DefinitionLookupStatus::Cancelled
+                | DefinitionLookupStatus::ExceededBudget(_)
+                | DefinitionLookupStatus::UnresolvableImportBoundary
+                | DefinitionLookupStatus::UnsupportedLanguage
+                | DefinitionLookupStatus::InvalidLocation
+                | DefinitionLookupStatus::NotFound => true,
+                DefinitionLookupStatus::NoDefinition | DefinitionLookupStatus::NotAReference => {
+                    false
+                }
+            },
+            Self::None
+            | Self::Resolved(_)
+            | Self::Lexical(_)
+            | Self::ModeledExternal(_)
+            | Self::NotDerived => false,
+        }
+    }
+
+    /// Whether a source-only projection must withhold completeness for this target.
+    pub fn source_projection_incomplete(&self) -> bool {
+        match self {
+            Self::ModeledExternal(_) | Self::NotDerived => true,
+            Self::Unresolved(_) => self.is_undecided(),
+            Self::None | Self::Resolved(_) | Self::Lexical(_) => false,
+        }
+    }
+}
+
 /// Why a file's occurrence rows are less than the whole truth.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OccurrenceIncompleteReason {
@@ -228,6 +272,12 @@ pub enum OccurrenceIncompleteReason {
     /// The adapter classified tokens with this role but cannot say which
     /// namespace they resolve in, so those rows were dropped.
     NamespaceUnknown(OccurrenceRole),
+    /// Tokens whose role cannot be decided, grouped by role and source arena.
+    AmbiguousRole {
+        role: OccurrenceRole,
+        content_identity: ContentIdentity,
+        nodes: Box<[u32]>,
+    },
     /// No structural adapter is registered for the file's language.
     NoStructuralAdapter,
     /// The analyzer holds no structural facts for the file.
@@ -259,9 +309,10 @@ impl OccurrenceCompleteness {
                 !unsupported_roles.contains(&role)
                     && !reasons.iter().any(|reason| match reason {
                         OccurrenceIncompleteReason::RoleUnsupported(unsupported)
-                        | OccurrenceIncompleteReason::NamespaceUnknown(unsupported) => {
-                            *unsupported == role
-                        }
+                        | OccurrenceIncompleteReason::NamespaceUnknown(unsupported)
+                        | OccurrenceIncompleteReason::AmbiguousRole {
+                            role: unsupported, ..
+                        } => *unsupported == role,
                         OccurrenceIncompleteReason::NoStructuralAdapter
                         | OccurrenceIncompleteReason::FactsUnavailable => true,
                     })
@@ -402,8 +453,44 @@ pub fn resolve_occurrence_targets_for_rows(
 
     resolve_reference_targets(
         analyzer,
-        file,
-        &facts,
+        TargetSource {
+            file,
+            facts: &facts,
+            prepared: None,
+        },
+        rows,
+        OccurrenceDerivationOptions::ROWS_ONLY,
+        None,
+        cancellation,
+    )
+}
+
+#[doc(hidden)]
+pub fn resolve_occurrence_targets_for_rows_prepared(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    rows: &mut [OccurrenceRow],
+    facts: &FileFacts,
+    prepared: &crate::analyzer::usages::get_definition::PreparedDefinitionSource,
+    cancellation: &CancellationToken,
+) -> Result<(), OccurrencesCancelled> {
+    if cancellation.is_cancelled() {
+        return Err(OccurrencesCancelled);
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for row in rows.iter() {
+        assert_eq!(row.file, *file);
+        assert_eq!(row.content_identity, facts.source_identity());
+    }
+    resolve_reference_targets(
+        analyzer,
+        TargetSource {
+            file,
+            facts,
+            prepared: Some(prepared),
+        },
         rows,
         OccurrenceDerivationOptions::ROWS_ONLY,
         None,
@@ -486,8 +573,11 @@ fn occurrences_for_file_scoped(
     }
     resolve_reference_targets(
         analyzer,
-        file,
-        &facts,
+        TargetSource {
+            file,
+            facts: &facts,
+            prepared: None,
+        },
         &mut rows,
         options,
         lines,
@@ -541,6 +631,7 @@ fn classify_rows(
     let content_identity = facts.source_identity();
     let source = facts.source();
     let mut rows = Vec::new();
+    let mut ambiguous = std::collections::HashMap::<OccurrenceRole, Vec<u32>>::new();
     for node in 0..facts.nodes().len() {
         let node = u32::try_from(node).expect("facts arena node count fits in u32");
         let roles = facts.occurrence_roles(node);
@@ -550,6 +641,12 @@ fn classify_rows(
             || selected_ast_ids
                 .is_some_and(|selected| !selected.contains(&ast_id(content_identity, node)))
         {
+            continue;
+        }
+        if spec.withholds_ambiguous_occurrence_roles(roles) {
+            for &role in roles {
+                ambiguous.entry(role).or_default().push(node);
+            }
             continue;
         }
         if spec.language() == crate::Language::Rust
@@ -597,11 +694,22 @@ fn classify_rows(
                 raw_spelling,
                 decoded_spelling,
                 resolution_status: None,
+                resolution_incompleteness: None,
                 target: OccurrenceTarget::None,
+                forward_candidates: Vec::new(),
                 candidates: None,
             });
         }
     }
+    let mut ambiguous: Vec<_> = ambiguous.into_iter().collect();
+    ambiguous.sort_unstable_by_key(|(role, _)| *role);
+    reasons.extend(ambiguous.into_iter().map(|(role, nodes)| {
+        OccurrenceIncompleteReason::AmbiguousRole {
+            role,
+            content_identity,
+            nodes: nodes.into_boxed_slice(),
+        }
+    }));
     rows
 }
 
@@ -646,15 +754,25 @@ fn attach_enclosing(
 /// One definition-resolution batch per file, the shape the LSP semantic-tokens
 /// pass already uses, restricted to the rows whose class means "points at
 /// something".
+struct TargetSource<'a> {
+    file: &'a ProjectFile,
+    facts: &'a FileFacts,
+    prepared: Option<&'a crate::analyzer::usages::get_definition::PreparedDefinitionSource>,
+}
+
 fn resolve_reference_targets(
     analyzer: &dyn IAnalyzer,
-    file: &ProjectFile,
-    facts: &FileFacts,
+    source: TargetSource<'_>,
     rows: &mut [OccurrenceRow],
     options: OccurrenceDerivationOptions,
     lines: Option<&std::collections::BTreeSet<usize>>,
     cancellation: &CancellationToken,
 ) -> Result<(), OccurrencesCancelled> {
+    let TargetSource {
+        file,
+        facts,
+        prepared,
+    } = source;
     let (reference_indices, undemanded_indices): (Vec<usize>, Vec<usize>) = {
         let mut demanded = Vec::new();
         let mut undemanded = Vec::new();
@@ -674,6 +792,7 @@ fn resolve_reference_targets(
     // like the identity-only derivation below -- not "resolved to nothing".
     for &index in &undemanded_indices {
         rows[index].resolution_status = None;
+        rows[index].forward_candidates.clear();
         rows[index].target = OccurrenceTarget::NotDerived;
     }
     if !options.targets {
@@ -682,6 +801,7 @@ fn resolve_reference_targets(
         // class has nothing to resolve" and would be a different claim.
         for &index in &reference_indices {
             rows[index].resolution_status = None;
+            rows[index].forward_candidates.clear();
             rows[index].target = OccurrenceTarget::NotDerived;
         }
         return Ok(());
@@ -700,32 +820,42 @@ fn resolve_reference_targets(
             end_byte: Some(rows[index].range.end_byte),
         })
         .collect();
-    let source: Arc<str> = Arc::from(facts.source());
-    let (outcomes, traces): (Vec<_>, Vec<_>) = if options.candidates {
-        resolve_definition_batch_with_trace(analyzer, requests, file.clone(), source, cancellation)
-            .into_iter()
-            .map(|(outcome, trace)| (outcome, Some(trace)))
-            .unzip()
-    } else {
-        (
-            resolve_definition_batch_with_source_and_cancellation(
-                analyzer,
-                requests,
-                file.clone(),
-                source,
-                cancellation,
-            ),
-            Vec::new(),
+    let source: Arc<str> = prepared.map_or_else(
+        || Arc::from(facts.source()),
+        |prepared| Arc::clone(prepared.source()),
+    );
+    let results = if options.candidates {
+        resolve_occurrence_definition_batch_with_trace(
+            analyzer,
+            requests,
+            file.clone(),
+            source,
+            cancellation,
         )
+        .into_iter()
+        .map(|(outcome, trace, gap)| (outcome, Some(trace), gap))
+        .collect::<Vec<_>>()
+    } else {
+        resolve_occurrence_definition_batch(
+            analyzer,
+            requests,
+            file.clone(),
+            source,
+            prepared,
+            cancellation,
+        )
+        .into_iter()
+        .map(|(outcome, gap)| (outcome, None, gap))
+        .collect()
     };
     if cancellation.is_cancelled() {
         return Err(OccurrencesCancelled);
     }
     assert_eq!(
-        outcomes.len(),
+        results.len(),
         reference_indices.len(),
         "definition batch returned {} outcomes for {} reference rows",
-        outcomes.len(),
+        results.len(),
         reference_indices.len()
     );
 
@@ -737,23 +867,123 @@ fn resolve_reference_targets(
         .then(|| environment_for_file(analyzer, file));
 
     for (position, &index) in reference_indices.iter().enumerate() {
-        let outcome = &outcomes[position];
-        rows[index].resolution_status = Some(outcome.status);
-        rows[index].target = if !outcome.definitions.is_empty() {
-            OccurrenceTarget::Resolved(outcome.definitions.clone())
-        } else if let Some(lexical) = outcome.lexical_definition.clone() {
-            OccurrenceTarget::Lexical(Box::new(lexical))
+        let (outcome, trace, gap) = &results[position];
+        rows[index].resolution_incompleteness = gap.clone();
+        rows[index].target = if let Some(gap) = gap {
+            analyzer.record_query_incomplete(gap.clone());
+            OccurrenceTarget::Unresolved(DefinitionLookupStatus::Incomplete)
         } else {
-            OccurrenceTarget::Unresolved(outcome.status)
+            occurrence_target(outcome)
         };
-        if let Some(mut trace) = traces.get(position).cloned().flatten() {
-            if let Some(environment) = environment.as_ref() {
-                append_shadowed_bindings(environment, &rows[index], &mut trace);
+        rows[index].resolution_status = Some(match &rows[index].target {
+            OccurrenceTarget::Unresolved(status) => *status,
+            _ => outcome.status,
+        });
+        rows[index].forward_candidates =
+            if matches!(rows[index].target, OccurrenceTarget::Unresolved(_)) {
+                outcome.definitions.clone()
+            } else {
+                Vec::new()
+            };
+        if let Some(mut trace) = trace.clone() {
+            if let Some(gap) = gap {
+                trace.read_incompleteness = Some(gap.clone());
+            } else if let Some(environment) = environment.as_ref()
+                && !append_shadowed_bindings(environment, &rows[index], &mut trace)
+            {
+                let gap = crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "lexical import facts unavailable".into(),
+                );
+                analyzer.record_query_incomplete(gap.clone());
+                trace.read_incompleteness = Some(gap);
             }
             rows[index].candidates = Some(trace);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::inject_incomplete_singleton(&mut rows[index]);
     }
     Ok(())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
+    use super::*;
+    use std::sync::Mutex;
+
+    // Lookups may run on worker threads. Scope the injection to one source
+    // position and serialize the entire callback, not just the slot update.
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static FAULT: Mutex<Option<(ProjectFile, usize, usize)>> = Mutex::new(None);
+
+    pub fn with_incomplete_singleton<T>(
+        file: &ProjectFile,
+        start_byte: usize,
+        run: impl FnOnce() -> T,
+    ) -> (T, usize) {
+        let _guard = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *FAULT.lock().unwrap() = Some((file.clone(), start_byte, 0));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                drop(FAULT.lock().unwrap().take());
+            }
+        }
+        let reset = Reset;
+        let result = run();
+        let (_, _, hits) = FAULT.lock().unwrap().take().unwrap();
+        drop(reset);
+        (result, hits)
+    }
+
+    pub(super) fn inject_incomplete_singleton(row: &mut OccurrenceRow) {
+        let mut slot = FAULT.lock().unwrap();
+        let Some((file, start, hits)) = slot.as_mut() else {
+            return;
+        };
+        if &row.file != file || row.range.start_byte != *start {
+            return;
+        }
+        match &row.target {
+            OccurrenceTarget::Resolved(units) if units.len() == 1 => {
+                row.forward_candidates = units.clone()
+            }
+            OccurrenceTarget::Lexical(_) => {}
+            _ => return,
+        }
+        row.target = OccurrenceTarget::Unresolved(DefinitionLookupStatus::Incomplete);
+        row.resolution_status = Some(DefinitionLookupStatus::Incomplete);
+        *hits += 1;
+    }
+}
+
+fn occurrence_target(
+    outcome: &crate::analyzer::usages::get_definition::DefinitionLookupOutcome,
+) -> OccurrenceTarget {
+    if outcome.status != DefinitionLookupStatus::Resolved {
+        return OccurrenceTarget::Unresolved(outcome.status);
+    }
+    if !outcome.definitions.is_empty()
+        && outcome.modeled_definitions.is_empty()
+        && outcome.lexical_definition.is_none()
+    {
+        return OccurrenceTarget::Resolved(outcome.definitions.clone());
+    }
+    if outcome.definitions.is_empty()
+        && outcome.modeled_definitions.is_empty()
+        && let Some(lexical) = outcome.lexical_definition.clone()
+    {
+        return OccurrenceTarget::Lexical(Box::new(lexical));
+    }
+    if outcome.definitions.is_empty()
+        && outcome.lexical_definition.is_none()
+        && let [symbol] = outcome.modeled_definitions.as_slice()
+    {
+        return OccurrenceTarget::ModeledExternal(Arc::clone(symbol));
+    }
+    OccurrenceTarget::Unresolved(DefinitionLookupStatus::Incomplete)
 }
 
 /// Add the bindings the lexical environment says are shadowed at this position.
@@ -768,20 +998,24 @@ fn append_shadowed_bindings(
     environment: &EnvironmentFileResult,
     row: &OccurrenceRow,
     trace: &mut ResolutionTraceResult,
-) {
+) -> bool {
     let OccurrenceTarget::Lexical(selected) = &row.target else {
-        return;
+        return true;
     };
+    // Shadowing evidence for a lexical target needs the import binders too.
+    if environment.imports_unavailable() {
+        return false;
+    }
     let BindingOfOutcome::Shadowed { winner, shadowed } = binding_of(
         environment,
         row.effective_spelling(),
         row.range.start_byte,
         Some(row.namespace),
     ) else {
-        return;
+        return true;
     };
     if environment.bindings[winner].range != selected.name_range {
-        return;
+        return true;
     }
     trace.candidates.extend(shadowed.into_iter().map(|index| {
         let binding = &environment.bindings[index];
@@ -795,6 +1029,7 @@ fn append_shadowed_bindings(
             RejectionReason::ShadowedByNearer,
         )
     }));
+    true
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -804,6 +1039,27 @@ pub mod js_ts_tests_support;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17902: an incomplete resolver result with one candidate must not become a resolved target"
+    )]
+    fn incomplete_single_candidate_is_not_a_resolved_occurrence() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(temp.path(), "fixture.php");
+        let unit = CodeUnit::new(file, crate::analyzer::CodeUnitType::Class, "", "Widget");
+        let mut outcome = crate::analyzer::usages::get_definition::candidates_outcome(vec![unit]);
+        assert_eq!(outcome.status, DefinitionLookupStatus::Resolved);
+        outcome.status = DefinitionLookupStatus::Incomplete;
+        assert!(matches!(
+            occurrence_target(&outcome),
+            OccurrenceTarget::Unresolved(DefinitionLookupStatus::Incomplete)
+        ));
+        outcome.status = DefinitionLookupStatus::Ambiguous;
+        assert!(matches!(
+            occurrence_target(&outcome),
+            OccurrenceTarget::Unresolved(DefinitionLookupStatus::Ambiguous)
+        ));
+    }
 
     use super::*;
 

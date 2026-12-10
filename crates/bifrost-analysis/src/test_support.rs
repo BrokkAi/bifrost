@@ -6,6 +6,10 @@
 #[doc(hidden)]
 pub use brokk_bifrost_core::test_support::write_file;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use crate::analyzer::semantic_model::runtime::before_catalog_publication_for_test;
+
 /// Engine fixture shared with surface regression tests in the tools crate.
 pub const RUST_CFG_DECORATED_MACROS_SOURCE: &str =
     include_str!("../fixtures/rust_cfg_decorated_macros.rs");
@@ -222,6 +226,7 @@ pub fn discovery_declaring(
             .map(|module| ResolvedDependency {
                 id: format!("test:distribution:{module}"),
                 evidence: SemanticModelActivationEvidence {
+                    authored_block: None,
                     language: language.to_owned(),
                     ecosystem: "test".to_owned(),
                     package: None,
@@ -259,6 +264,17 @@ pub fn incomplete_discovery_declaring(
     outcome
 }
 
+/// Preserve an explicitly constructed test model set and overlay as one pair.
+/// The caller states activation status separately with Read::for_test.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn test_snapshot_from_overlay(
+    active: std::sync::Arc<crate::analyzer::semantic_model::ResolvedActiveSemanticModels>,
+    overlay: std::sync::Arc<crate::analyzer::semantic_model::SemanticModelOverlay>,
+) -> std::sync::Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot> {
+    crate::analyzer::semantic_model::runtime::snapshot_from_overlay_fixture(active, overlay)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[track_caller]
 #[doc(hidden)]
@@ -268,10 +284,25 @@ pub fn activate_semantic_model_fixture(
     pack_id: &str,
     evidence: crate::analyzer::semantic_model::SemanticModelActivationEvidence,
 ) -> crate::analyzer::semantic_model::SemanticModelRuntimeOutcome {
+    activate_semantic_model_fixture_with_read(analyzer, catalog, pack_id, evidence).0
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[track_caller]
+#[doc(hidden)]
+pub fn activate_semantic_model_fixture_with_read(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
+    catalog: &crate::analyzer::semantic_model::SemanticPackCatalog,
+    pack_id: &str,
+    evidence: crate::analyzer::semantic_model::SemanticModelActivationEvidence,
+) -> (
+    crate::analyzer::semantic_model::SemanticModelRuntimeOutcome,
+    crate::analyzer::semantic_model::SemanticModelActivationRead,
+) {
     use crate::analyzer::semantic_model::{
         SemanticModelActivationControl, SemanticModelActivationRequest, SemanticModelControlAction,
         SemanticModelControlScope, SemanticModelPackSelector, SemanticModelRuntimeLimits,
-        acquire_active_semantic_models,
+        acquire_active_semantic_models_with_read,
     };
 
     let request = SemanticModelActivationRequest {
@@ -292,7 +323,7 @@ pub fn activate_semantic_model_fixture(
         }],
         limits: SemanticModelRuntimeLimits::default(),
     };
-    acquire_active_semantic_models(
+    acquire_active_semantic_models_with_read(
         analyzer,
         catalog,
         None,
@@ -321,6 +352,7 @@ pub fn activate_rust_declaration_pack(
             &catalog,
             pack_id,
             SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "rust".to_owned(),
                 ecosystem: "cargo".to_owned(),
                 package: Some(CatalogCoordinate {
@@ -392,6 +424,7 @@ pub fn minimal_semantic_procedure(
         kind,
         source,
         evidence,
+        crate::analyzer::semantic::ProcedureSemanticsParts::may_replace_properties(),
     );
     parts.source_mappings.push(SourceMapping {
         id: source,
@@ -546,6 +579,41 @@ pub fn no_host_jdk_config() -> AnalyzerConfig {
     let mut config = AnalyzerConfig::default();
     config.jvm.standard_library_discovery.discover_java_home = false;
     config
+}
+
+/// Publish the deferred per-file resolution a fixture's semantic queries read.
+///
+/// Languages that defer resolution index source only; product hosts ensure
+/// resolution before a semantic query, and unresolved readers fail closed.
+/// A test that drives an analyzer below the host layer must ensure it too.
+#[cfg(any(test, feature = "test-support"))]
+pub fn ensure_analyzer_resolution(analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer) {
+    let cancellation = crate::CancellationToken::new();
+    let outcome = analyzer
+        .ensure_resolution_for_tool(&cancellation, &cancellation)
+        .expect("fixture resolution");
+    assert!(
+        matches!(outcome, crate::analyzer::ResolutionEnsureOutcome::Ready(_)),
+        "{outcome:?}"
+    );
+}
+
+/// [`ensure_analyzer_resolution`] for every language of a workspace.
+#[cfg(any(test, feature = "test-support"))]
+pub fn ensure_workspace_resolution(workspace: &crate::analyzer::WorkspaceAnalyzer) {
+    let cancellation = crate::CancellationToken::new();
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let outcome = workspace
+        .ensure_resolution_for_languages(&languages, &cancellation, &cancellation)
+        .expect("fixture resolution");
+    assert!(
+        matches!(outcome, crate::analyzer::ResolutionEnsureOutcome::Ready(_)),
+        "{outcome:?}"
+    );
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -996,6 +1064,7 @@ pub fn go_semantic_model_activation_request(
         approximate_standard_libraries: Vec::new(),
         bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
         evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
             language: "go".to_owned(),
             ecosystem: "go".to_owned(),
             package: None,
@@ -1209,6 +1278,7 @@ pub fn unscoped_activation_evidence(
     use crate::analyzer::semantic_model::SemanticModelActivationEvidence;
 
     SemanticModelActivationEvidence {
+        authored_block: None,
         language: language.to_owned(),
         ecosystem: ecosystem.to_owned(),
         package: None,
@@ -1323,15 +1393,16 @@ pub fn commit_all(repo: &git2::Repository, message: &str) -> git2::Oid {
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
 pub fn store_read_connection(
-    store: &crate::analyzer::store::AnalyzerStore,
+    store: &brokk_bifrost_store::analyzer::store::AnalyzerStore,
 ) -> impl std::ops::Deref<Target = rusqlite::Connection> + '_ {
     store.read_conn().expect("open the analyzer store reader")
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn cache_row_count(root: &Path, table: &str) -> i64 {
-    let connection = rusqlite::Connection::open(crate::analyzer::store::analyzer_db_path(root))
-        .expect("open the shared analyzer cache");
+    let connection =
+        rusqlite::Connection::open(brokk_bifrost_store::analyzer::store::analyzer_db_path(root))
+            .expect("open the shared analyzer cache");
     cache_row_count_for_connection(&connection, table)
 }
 
@@ -1348,7 +1419,7 @@ pub fn cache_row_count_for_connection(connection: &rusqlite::Connection, table: 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn block_shared_analyzer_cache(root: &Path) -> PathBuf {
-    let path = crate::analyzer::store::analyzer_db_path(root);
+    let path = brokk_bifrost_store::analyzer::store::analyzer_db_path(root);
     fs::create_dir_all(&path).expect("block the cache path");
     path
 }
@@ -1441,13 +1512,21 @@ impl AnalyzerFixture {
     }
 
     pub fn new_for_language(language: Language, files: &[(&str, &str)]) -> Self {
+        Self::new_for_language_with_config(language, files, no_host_jdk_config())
+    }
+
+    pub fn new_for_language_with_config(
+        language: Language,
+        files: &[(&str, &str)],
+        config: AnalyzerConfig,
+    ) -> Self {
         let mut builder = InlineTestProject::with_language(language);
         for (rel, content) in files {
             builder = builder.file(*rel, *content);
         }
         let owner = builder.build();
         let project = owner.project().clone();
-        let analyzer = owner.workspace_analyzer(no_host_jdk_config());
+        let analyzer = owner.workspace_analyzer(config);
         Self {
             _owner: AnalyzerFixtureOwner::Inline(owner),
             analyzer,
@@ -1553,8 +1632,8 @@ pub(crate) fn source_acquisition_refused(
 /// Raw input-slot metadata for synthetic generated-pack catalog fixtures only.
 #[cfg(any(test, feature = "test-support"))]
 pub fn generated_input_slots()
--> Vec<brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact> {
-    use brokk_bifrost_semantic::analyzer::semantic_model::{
+-> Vec<brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact> {
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::{
         ExternalArtifactKind, dependency::DependencyArtifactRole, runtime::VerifiedRawArtifact,
     };
     vec![VerifiedRawArtifact::from_sha256(
@@ -1567,11 +1646,11 @@ pub fn generated_input_slots()
 /// Convert synthetic declaration fixtures to the trusted generated compiler path.
 #[cfg(any(test, feature = "test-support"))]
 pub fn generated_pack_fixture(
-    pack: &brokk_bifrost_semantic::analyzer::semantic_model::CompiledSemanticModelPack,
+    pack: &brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledSemanticModelPack,
     input_digest: &str,
-    slots: &[brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact],
-) -> brokk_bifrost_semantic::analyzer::semantic_model::CompiledSemanticModelPack {
-    use brokk_bifrost_semantic::analyzer::semantic_model::{
+    slots: &[brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact],
+) -> brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledSemanticModelPack {
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::{
         ArtifactExtraction, DecodeLimits, SEMANTIC_MODEL_SCHEMA_VERSION,
         artifact::authored_pack_from_compiled_shard, catalog::validate_pack,
         compiler::compile_generated_pack,
@@ -1588,7 +1667,7 @@ pub fn generated_pack_fixture(
     }
     authored.schema_version = SEMANTIC_MODEL_SCHEMA_VERSION;
     authored.compatibility.bifrost = None;
-    authored.extraction = Some(ArtifactExtraction::from_verified_slots(
+    authored.extraction = Some(<ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_verified_slots(
         slots[0].kind,
         slots,
     ));
@@ -1599,4 +1678,32 @@ pub fn generated_pack_fixture(
         }
     }
     compile_generated_pack(&authored, &Default::default()).unwrap()
+}
+
+/// See [`crate::analyzer::tree_sitter_analyzer::disable_manual_listing_offer_for_test`].
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::analyzer::tree_sitter_analyzer::{
+    ManualListingOfferDisabledGuard, disable_manual_listing_offer_for_test,
+};
+
+#[doc(hidden)]
+pub fn prepare_python_resolution_for_test(workspace: &crate::analyzer::WorkspaceAnalyzer) {
+    let token = crate::CancellationToken::new();
+    let result = workspace
+        .ensure_resolution_for_languages(&[crate::analyzer::Language::Python], &token, &token)
+        .unwrap();
+    assert!(
+        matches!(result, crate::analyzer::ResolutionEnsureOutcome::Ready(_)),
+        "{result:?}"
+    );
+}
+
+#[doc(hidden)]
+pub fn prepare_standalone_python_resolution_for_test(analyzer: &dyn crate::analyzer::IAnalyzer) {
+    let token = crate::CancellationToken::new();
+    let outcome = analyzer.ensure_resolution_for_tool(&token, &token).unwrap();
+    assert!(
+        matches!(outcome, crate::analyzer::ResolutionEnsureOutcome::Ready(_)),
+        "{outcome:?}"
+    );
 }
